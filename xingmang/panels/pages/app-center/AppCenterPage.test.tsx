@@ -42,6 +42,14 @@ describe('AppCenterPage', () => {
     expect(html).toContain('aria-label="打开邮件汇报，3 封待回复"')
   })
 
+  it('reads out the specific mail failure or the exact reply count', () => {
+    const message = 'Gmail 的应用专用密码已失效，请重新连接'
+    const failed = render({ attention: { mail: { kind: 'error', message } } })
+    expect(failed).toContain(`aria-label="打开邮件汇报，${message}"`)
+    expect(failed).not.toContain('封待回复')
+    expect(render({ attention: { mail: { kind: 'waiting', count: 120 } } })).toContain('aria-label="打开邮件汇报，120 封待回复"')
+  })
+
   it('offers to pin or unpin depending on what the sidebar shows', () => {
     const html = render()
     expect(html).toContain('aria-label="从侧边栏移除：智能编程"')

@@ -21,6 +21,7 @@ import { isAppCenterAppId, type AppChoiceStore } from './choice-store'
 export interface AppActivity {
   readonly tasks?: readonly AppCenterActiveTaskSummary[]
   readonly approvals?: readonly AppCenterPendingApprovalSummary[]
+  readonly mailPendingReplyCount?: number
   readonly alerts?: readonly Omit<AppCenterBackgroundAlert, 'acknowledged'>[]
 }
 
@@ -166,6 +167,9 @@ export function createAppCenterService(options: AppCenterServiceOptions): AppCen
     const domainId = appDomainIds[appId]
     // 没读到就说没读到。回一份空的，客户会以为没有等着点头的事。
     if (domainId !== null && report.failedDomainIds.includes(domainId)) throw new Error(`没有读到 ${appId} 正在做的事`)
+    const mailPendingReplyCount = appId === 'mail'
+      ? report.items.find((item) => item.mailPendingReplyCount !== undefined)?.mailPendingReplyCount
+      : undefined
     return {
       appId,
       displayName: APP_CENTER_DISPLAY_NAMES[appId],
@@ -173,6 +177,7 @@ export function createAppCenterService(options: AppCenterServiceOptions): AppCen
       isViewActive: visibleAppIds.includes(appId),
       activeTasks: report.items.flatMap(({ tasks = [] }) => tasks.filter((task) => task.appId === appId)),
       pendingApprovals: report.items.flatMap(({ approvals = [] }) => approvals.filter((approval) => approval.appId === appId)),
+      ...(mailPendingReplyCount !== undefined && mailPendingReplyCount > 0 ? { mailPendingReplyCount } : {}),
       recentAlerts: report.items.flatMap(({ alerts = [] }) => alerts
         .filter((alert) => alert.appId === appId)
         .map((alert) => ({ ...alert, acknowledged: acknowledgedAlertIds.has(alert.alertId) }))),

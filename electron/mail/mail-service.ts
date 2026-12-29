@@ -65,8 +65,10 @@ export interface MailService extends MailDomainService {
 
 interface Run {
   readonly reportId: string
-  /** 单独补收重新连接的邮箱，其他邮箱等原来的时间。 */
+  /** 只补收这几家，其他邮箱等原来的时间。 */
   readonly only?: ReadonlySet<string>
+  /** 客户刚重新连上了哪一家，不是网络自己恢复的。 */
+  readonly isReconnect: boolean
   pendingAnalysis?: Pick<StoredReport, 'status' | 'aiFamily'>
   readonly controller: AbortController
   readonly isScheduled: boolean
@@ -458,7 +460,7 @@ export function createMailService(options: MailServiceOptions): MailService {
       const after = profile.after > resumeAt ? profile.after : resumeAt
       if (profile.skipCatchUp || profile.owed || after !== profile.after) {
         const { skipCatchUp: _expired, ...saved } = profile
-        const resumed = { ...saved, after, owed: null }
+        const resumed = { ...saved, after, owed: null, owedMailboxIds: undefined }
         if (session.store.sessionOnly) session.profile = resumed
         else await writeProfile(session, resumed)
       }
@@ -646,11 +648,22 @@ export function createMailService(options: MailServiceOptions): MailService {
   async function readNotices(): Promise<MailNotices> {
     const session = current
     if (!session || session.isClosing) throw new MailStoreError('账号还没有准备好')
-    await load(session)
+    try {
+      await load(session)
+    } catch (error) {
+      // 不能把读失败当作空邮箱去写。消息中心仍能收到故障，心跳读好后由 emitState 撤下。
+      requireActive(session)
+      const isOff = await checkFeature(session) !== null
+      requireActive(session)
+      const readIssue = error instanceof MailStoreError && error.storageUnavailable ? 'storage-unavailable' : 'records-unavailable'
+      return { isOff, readIssue, settingsLost: false, failing: [], reports: [] }
+    }
     requireActive(session)
     if (needsNotices(session)) await checkFeature(session)
     requireActive(session)
-    return buildNotices(session.profile, buildState(session).settingsLost, [...session.reports.values()], session.isSwitchedOff)
+    const state = buildState(session)
+    const notices = buildNotices(session.profile, state.settingsLost, [...session.reports.values()], session.isSwitchedOff)
+    return state.historyNotice && session.profile.enabled ? { ...notices, readIssue: 'records-unavailable' } : notices
   }
 
   async function requireFeature(session: Session): Promise<void> {
@@ -722,8 +735,8 @@ export function createMailService(options: MailServiceOptions): MailService {
   }
 
   /** 占住。一次只整理一份，占住到做完之间再点都是“正在整理”。 */
-  function claimRun(session: Session, reportId: string, phase: MailRunPhase, isScheduled: boolean, only?: ReadonlySet<string>): Run {
-    const run: Run = { reportId, controller: new AbortController(), isScheduled, phase, only }
+  function claimRun(session: Session, reportId: string, phase: MailRunPhase, isScheduled: boolean, only?: ReadonlySet<string>, isReconnect = false): Run {
+    const run: Run = { reportId, controller: new AbortController(), isScheduled, phase, only, isReconnect }
     session.run = run
     session.lastAttemptAt = now().getTime()
     return run
@@ -771,8 +784,9 @@ export function createMailService(options: MailServiceOptions): MailService {
     }
     // 收到信以前只在内存里：这时候退出，什么都没花，也没有可丢的。
     session.reports.set(report.reportId, report)
+    const isReconnect = session.reconnected.size > 0
     session.reconnected.clear()
-    const run = claimRun(session, report.reportId, 'receiving', isScheduled, only)
+    const run = claimRun(session, report.reportId, 'receiving', isScheduled, only, isReconnect)
     launchRun(session, run, () => receiveAndAnalyze(session, run, started))
     return report
   }
@@ -784,7 +798,7 @@ export function createMailService(options: MailServiceOptions): MailService {
   async function receiveMailbox(session: Session, run: Run, mailbox: StoredMailbox, started: Date, budget: { remainingBytes: number }, known: ReadonlyMap<string, KnownMail>): Promise<MailboxOutcome> {
     const { mailboxId } = mailbox
     // 授权码失效的不再连：反复拿错的去试，客户的邮箱会被锁。
-    if (mailbox.health === 'credential-invalid') return { mailboxId, failure: 'credential', received: [], knownIds: [], skipped: 0 }
+    if (mailbox.health === 'credential-invalid') return { mailboxId, failure: mailbox.serviceOff ? 'service-off' : 'credential', received: [], knownIds: [], skipped: 0 }
     const received: (StoredMail | StoredFilteredMail)[] = []
     const rules = buildRules(session)
     const important = new Set(session.profile.importantSenders)
@@ -874,12 +888,20 @@ export function createMailService(options: MailServiceOptions): MailService {
       const mode = run.isScheduled ? 'automatic' : pausedForHistory(session, started) ? 'warned' : 'manual'
       let restored = restoreHistory(merged, session.history, mode)
       for (const other of session.reports.values()) if (other !== report) restored = adoptOutcomes(restored, other)
-      // 其他邮箱上次没分析成的信不能跟着补发，也不能因为这一家成功就失去原来的重试入口。
-      if (run.only && previous && resolveRerun(previous).kind !== 'none') {
-        run.pendingAnalysis = { status: previous.status, aiFamily: previous.aiFamily }
+      if (run.only && !run.isReconnect && previous && resolveRerun(previous).kind !== 'none') {
+        // 网络自己恢复后的补收不能替客户点「重新分析」。保留原汇报和提醒编号，尤其不能重发上一次结果不明的信。
+        const { reportId, createdAt, rerunAt, status, aiFamily } = previous
+        await writeReport(session, { ...restored, reportId, createdAt, rerunAt, status, aiFamily })
+        session.reports.delete(run.reportId)
+        emitReport(session, reportId)
+      } else {
+        // 客户自己重新连上的那一家，补到的信接着分析。其他邮箱上次没分析成的不能跟着补发，也不能因为这一家成功就失去原来的重试入口。
+        if (run.only && previous && resolveRerun(previous).kind !== 'none') {
+          run.pendingAnalysis = { status: previous.status, aiFamily: previous.aiFamily }
+        }
+        await writeReport(session, restored)
+        for (const { reportId } of sameDay) await dropReport(session, reportId)
       }
-      await writeReport(session, restored)
-      for (const { reportId } of sameDay) await dropReport(session, reportId)
     } else if (previous) {
       // 一封都没收到，今天早些时候那份还在，不能拿一份空的盖掉它。
       session.reports.delete(run.reportId)
@@ -889,10 +911,14 @@ export function createMailService(options: MailServiceOptions): MailService {
     } else {
       await writeReport(session, { ...report, status: 'mailbox-failed', failedMailboxIds: outcomes.map(({ mailboxId }) => mailboxId) })
     }
-    const isWorthRetrying = outcomes.some(({ failure }) => failure === 'unreachable')
+    const missing = outcomes.filter(({ failure }) => failure === 'unreachable').map(({ mailboxId }) => mailboxId)
+    // 一家收到了（哪怕没有新信）不能替另一家销账。补收失败仍沿用最初的 24 小时期限。
+    const partial = run.only !== undefined || (isReceived && outcomes.length > 1)
+    const owed = missing.length === 0 || (isReceived && !partial) ? null : session.profile.owed ?? (partial ? started.toISOString() : null)
     await writeProfile(session, {
       ...session.profile,
-      owed: isReceived || !isWorthRetrying ? null : session.profile.owed,
+      owed,
+      owedMailboxIds: owed && partial ? missing : undefined,
       mailboxes: session.profile.mailboxes.map((mailbox) => {
         const outcome = outcomes.find(({ mailboxId }) => mailboxId === mailbox.mailboxId)
         if (!outcome) return mailbox
@@ -902,12 +928,13 @@ export function createMailService(options: MailServiceOptions): MailService {
           return {
             ...mailbox, retryMailIds: outcome.retryMailIds ?? mailbox.retryMailIds, missedSince,
             health: outcome.failure === 'unreachable' ? 'unreachable' as const : 'credential-invalid' as const,
+            serviceOff: outcome.failure === 'service-off' || undefined,
             failingSince: mailbox.failingSince ?? started.toISOString(),
           }
         }
         // 连接时数过最近 30 天的，第一次收到的这些已经在里面了。
         const isCounted = mailbox.receivedUntil === null && mailbox.senders.length > 0
-        const { missedSince: _missedSince, failingSince: _failingSince, retryMailIds: _retryMailIds, ...rest } = mailbox
+        const { missedSince: _missedSince, failingSince: _failingSince, retryMailIds: _retryMailIds, serviceOff: _serviceOff, ...rest } = mailbox
         return {
           ...rest, health: 'ok' as const, receivedUntil: started.toISOString(),
           // 延迟到达或暂时缺日期的邮件，收信时间可能早于上次成功收取。保留本次实际查过的起点。
@@ -917,7 +944,7 @@ export function createMailService(options: MailServiceOptions): MailService {
         }
       }),
     })
-    return isReceived
+    return isReceived && session.reports.has(run.reportId)
   }
 
   async function dropReport(session: Session, reportId: string): Promise<void> {
@@ -1016,7 +1043,7 @@ export function createMailService(options: MailServiceOptions): MailService {
       if (!profile.enabled || schedule.frequency !== 'daily' || schedule.time !== profile.dailyTime) return false
       // 读坏那天的计划也要领号，不能在跨过午夜或重启后又补发。
       const skip = pausedForHistory(session, now()) || pausedForHistory(session, scheduledFor)
-      await writeProfile(session, { ...profile, after: slot, owed: skip ? null : scheduledFor.toISOString() })
+      await writeProfile(session, { ...profile, after: slot, owed: skip ? null : scheduledFor.toISOString(), owedMailboxIds: undefined })
       return !skip
     })
     if (isClaimed) await retryOwed(session)
@@ -1026,7 +1053,7 @@ export function createMailService(options: MailServiceOptions): MailService {
   /** 领了号还没收到信的那一次。只有收信会重来，跟模型没关系，不会重复扣费。 */
   async function retryOwed(session: Session): Promise<void> {
     if (current !== session || session.isClosing || (session.profile.owed === null && !session.reconnected.size) || await options.readFeatureOff() !== null) return
-    const { owed, enabled, consent, mailboxes } = session.profile
+    const { owed, owedMailboxIds, enabled, consent, mailboxes } = session.profile
     if (!enabled || !consent || session.run || session.isClosing || current !== session) return
     // 全部失效时保留已领的时间，等重新连接再收。反复生成空汇报会把能看的那份顶下去。
     if (!mailboxes.some(({ health }) => health !== 'credential-invalid')) return
@@ -1046,11 +1073,15 @@ export function createMailService(options: MailServiceOptions): MailService {
       return
     }
     const waited = now().getTime() - Date.parse(owed)
-    if (waited > DAY_MS || waited < -DAY_MS || pausedForHistory(session, now()) || pausedForHistory(session, new Date(owed))) {
-      await changeProfile(session, (profile) => profile.owed === owed ? { ...profile, owed: null } : profile)
+    // 重新检查连接成功只说明能登录，欠下的那一批信还没有取。
+    const only = owedMailboxIds && new Set(mailboxes.filter(({ mailboxId, health }) => (
+      health !== 'credential-invalid' && (owedMailboxIds.includes(mailboxId) || session.reconnected.has(mailboxId))
+    )).map(({ mailboxId }) => mailboxId))
+    if (only?.size === 0 || waited > DAY_MS || waited < -DAY_MS || pausedForHistory(session, now()) || pausedForHistory(session, new Date(owed))) {
+      await changeProfile(session, (profile) => profile.owed === owed ? { ...profile, owed: null, owedMailboxIds: undefined } : profile)
       return
     }
-    startRun(session, true, waited > LATE_AFTER_MS)
+    startRun(session, true, waited > LATE_AFTER_MS, only)
   }
 
   function startHeartbeat(): void {
@@ -1309,7 +1340,7 @@ export function createMailService(options: MailServiceOptions): MailService {
       try {
         mailbox = await change(session, async () => {
           const existing = findExisting()
-          const { failingSince: _failingSince, ...previous } = existing ?? {}
+          const { failingSince: _failingSince, serviceOff: _serviceOff, ...previous } = existing ?? {}
           // 续授权和设置丢失后的恢复沿用旧记录。主动断开重连后，同一邮箱的交接编号仍然一致。
           const fresh = !existing && !session.isProfileLost && !session.profile.former?.includes(access.mailboxId)
           const next: StoredMailbox = { ...previous, ...access, ...(fresh && { connectionId: randomUUID() }), health: 'ok', receivedUntil: existing?.receivedUntil ?? null, senders: existing?.senders ?? [] }
@@ -1358,7 +1389,12 @@ export function createMailService(options: MailServiceOptions): MailService {
       const providers = new Map([...session.reports.values()].flatMap(({ mails }) => mails.map((mail) => [mail.mailboxId, mail.providerId] as const)))
       const gone = [mailboxId, ...former.filter((id) => !others.some((mailbox) => mailbox.mailboxId === id) && (providers.get(id) ?? leaving.providerId) === leaving.providerId)]
       // 先确认连接状态真的落盘。否则重启后仍显示已连接，手动更新就会把原来交过的信当成重连后的新信。
-      const nextProfile = isLast ? { ...rest, mailboxes: [], enabled: false, after: null, owed: null } : { ...session.profile, mailboxes: others, ...(former.length && { former: former.filter((id) => !gone.includes(id)) }) }
+      // 主动断开后再添加属于新连接，不能把原来欠的收信任务交给它。
+      const owedMailboxIds = session.profile.owedMailboxIds?.filter((id) => !gone.includes(id))
+      const nextProfile = isLast ? { ...rest, mailboxes: [], enabled: false, after: null, owed: null, owedMailboxIds: undefined } : {
+        ...session.profile, mailboxes: others, ...(former.length && { former: former.filter((id) => !gone.includes(id)) }),
+        ...(owedMailboxIds?.length === 0 ? { owed: null, owedMailboxIds: undefined } : { owedMailboxIds }),
+      }
       try {
         await session.store.saveProfile(nextProfile)
       } catch (error) {
@@ -1593,7 +1629,7 @@ export function createMailService(options: MailServiceOptions): MailService {
         // 排在已有的设置写入之后，收尾仍受原来的时限约束。没有读到设置不能拿默认值盖掉它。
         void change(session, async () => {
           if (session.isLoaded && session.profile.enabled && session.profile.after !== null) {
-            await writeProfile(session, { ...session.profile, skipCatchUp: true, owed: null })
+            await writeProfile(session, { ...session.profile, skipCatchUp: true, owed: null, owedMailboxIds: undefined })
           }
         }).catch(onError)
       }

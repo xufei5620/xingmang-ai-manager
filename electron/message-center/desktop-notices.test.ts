@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import type { NativeChatTurnOrigin } from '../native-chat/service'
 import type { ChatDomainEvent } from '../ui-bridge/core/chat-contract'
@@ -56,6 +57,20 @@ describe('desktop notices from the message centre', () => {
     expect(build('bots', [message()])[0]?.kind).toBe('task')
     expect(build('bots', [message({ category: 'waiting' })])[0]?.kind).toBe('task')
     expect(build('groupChat', [inGroup('a', { interrupted: true })])).toMatchObject([{ kind: 'cliTrouble', body: '未完成，请返回星芒查看原因。' }])
+  })
+
+  it('groups mail failures without copying account or message text to the lock screen', () => {
+    const target = { kind: 'page', page: 'mail' } as const
+    const keys = ['mailbox:m1:credential:since', 'stopped:r1:analysis-failed:since', 'records-unavailable', 'storage-unavailable', 'settings-lost']
+    fc.assert(fc.property(fc.string(), fc.string(), (title, detail) => {
+      const failures = keys.map((key) => message({ key, title, detail, category: 'waiting', target }))
+      const report = message({ key: 'report:2026-12-27', target })
+      const quiet = message({ key: 'silent', category: 'waiting', quiet: true, target })
+      expect(build('mail', [...failures, report, quiet])).toEqual([{
+        kind: 'task', title: '邮件汇报', body: '待处理，请返回星芒查看。', target,
+        topic: 'mail:waiting', key: 'mail:settings-lost', keys,
+      }])
+    }))
   })
 
   it('leaves out what tells the customer by itself, and what is not over yet', () => {

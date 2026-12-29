@@ -9,6 +9,8 @@ export interface SourceMessage {
   /** 说不出是什么时候的给 null，由消息中心写第一次看见它的时间。 */
   readonly at: string | null
   readonly target: MessageTarget
+  /** 只由每日邮件最新的已完成汇报提供。待处理消息是故障，不能拿来数信。 */
+  readonly mailPendingReplyCount?: number
   /** 自己记已读的来源才给。 */
   readonly read?: boolean
   /** 没做成的、中断的。桌面通知按这个归到「任务中断」那个开关。 */

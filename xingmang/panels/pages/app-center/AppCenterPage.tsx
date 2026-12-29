@@ -38,7 +38,7 @@ function PinButton({ name, pinned, busy, onToggle }: PinButtonProps) {
 
 interface ApplicationCardProps {
   readonly name: string
-  readonly card: Pick<AppPresentation, 'summary' | 'icon' | 'background' | 'pictureUrl'> & Pick<AppCard, 'unavailableReason'>
+  readonly card: Pick<AppPresentation, 'summary' | 'icon' | 'background' | 'pictureUrl'> & Partial<Pick<AppCard, 'appId' | 'unavailableReason'>>
   readonly attention?: AppAttention
   /** 等客户处理的几项，或者出了什么错。没有就是 null。 */
   readonly notice?: string | null
@@ -51,7 +51,7 @@ function ApplicationCard({ name, card, attention, notice, onOpen, pin }: Applica
     <>
       <span className="app-card-picture" style={{ backgroundImage: `url("${card.pictureUrl}")` }}>
         {notice && (
-          <span className={classNames('app-card-notice', attention?.kind)}>
+          <span className={classNames('app-card-notice', attention?.kind, card.appId === 'mail' && 'mail')}>
             {attention?.kind === 'error' ? <Icon name="triangle-alert" size={14} /> : <i />}{notice}
           </span>
         )}

@@ -348,6 +348,17 @@ describe('mail store', () => {
     expect(await listFiles()).toEqual([])
   })
 
+  it('does not invite a fresh setup when system encryption becomes unavailable for an existing profile', async () => {
+    await open().saveProfile(profile)
+    const locked = open({ storage: fakeStorage(7, false) })
+    await expect(locked.load()).rejects.toThrow('系统暂时无法解锁')
+    const bench = await createMailBench({ createStore: () => locked })
+    expect(await bench.service.readNotices()).toMatchObject({ readIssue: 'storage-unavailable', reports: [] })
+    expect((await bench.service.getState()).ok).toBe(false)
+    await bench.service.dispose()
+    expect((await open().load()).profile).toEqual(profile)
+  })
+
   it('keeps accounts apart, even when a folder was copied over', async () => {
     await open().saveReport(report)
     const other = { realmId: 'xm-account', userId: '43' } as const

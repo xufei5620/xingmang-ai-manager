@@ -17,7 +17,7 @@ const MAX_HISTORY_BYTES = 64 * 1024 * 1024
 
 /** 系统和 JSON 的报错里会带路径和内容，不往外带（I13）。 */
 export class MailStoreError extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly storageUnavailable = false) {
     super(message)
     this.name = 'MailStoreError'
   }
@@ -192,9 +192,13 @@ export function createMailStore(options: MailStoreOptions): MailStore {
       })
     },
     load() {
-      if (sessionOnly) return Promise.resolve({ profile: null, isProfileLost: false, reports: [], reminders: [] })
       return guard('邮件汇报读取失败', async () => {
         if (findReparseComponent(directory)) throw new MailStoreError('邮件汇报读取失败')
+        if (sessionOnly) {
+          // 曾经连过的邮箱不能被当作第一次使用，否则重连后可能重复分析已经交过的信。
+          if (localPathPresentSync(profileFile)) throw new MailStoreError('系统暂时无法解锁邮箱设置，请恢复系统加密后重启星芒', true)
+          return { profile: null, isProfileLost: false, reports: [], reminders: [] }
+        }
         const history = await loadHistory()
         const profile = await read(profileFile, MAX_PROFILE_BYTES, parseMailProfile)
         const reminders = await read(remindersFile, MAX_REMINDERS_BYTES, parseMailReminders)
