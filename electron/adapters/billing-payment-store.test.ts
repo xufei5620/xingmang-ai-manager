@@ -17,6 +17,15 @@ function saved(...payments: unknown[]): string {
   return JSON.stringify({ version: 1, payments })
 }
 
+function longOrders(size: number, item: (index: number) => StoredPayment) {
+  const orders = Array.from({ length: maximumStoredPayments }, (_, i) => ({
+    ...item(i), tradeNo: '单'.repeat(183) + i, methodName: '付'.repeat(80), planTitle: '包'.repeat(200),
+  }))
+  const extra = size - Buffer.byteLength(saved(...orders) + '\n')
+  orders[0].tradeNo += '单'.repeat(Math.floor(extra / 3)) + 'x'.repeat(extra % 3)
+  return orders
+}
+
 describe('billing payment history recovery', () => {
   let directory: string
   let file: string
@@ -125,6 +134,91 @@ describe('billing payment history recovery', () => {
     expect(review).toHaveBeenCalledWith(expect.any(String), 'content')
   })
 
+  it('keeps a complete receipt before a broken order full of quoted braces and nested objects', async () => {
+    const fake = { ...receipt, tradeNo: 'not-an-order' }
+    const partial = saved(receipt, {
+      methodName: '支付 " \\ },{' + '}'.repeat(70), nested: [fake], unfinished: '末笔',
+    })
+    const original = Buffer.from(partial).subarray(0, -5) // 截在末笔中文名的多字节字符里。
+    fs.writeFileSync(file, original)
+    const review = vi.fn()
+    expect(await createBillingPaymentStore(directory).read(owner, review)).toEqual([receipt])
+    expect(review).toHaveBeenCalledWith(expect.any(String), 'content')
+  })
+
+  it('stops at the first broken separator without taking a nested receipt from the tail', async () => {
+    const prefix = saved(null, receipt).slice(0, -2)
+    const fake = { ...receipt, tradeNo: 'not-an-order' }
+    fs.writeFileSync(file, prefix + 'oops' + saved(fake))
+    const review = vi.fn()
+    expect(await createBillingPaymentStore(directory).read(owner, review)).toEqual([receipt])
+    expect(review).toHaveBeenCalledWith(expect.any(String), 'content')
+  })
+
+  it('keeps unread receipts and unacknowledged orders ahead of more recent dismissed orders', async () => {
+    const quote = { ...payment, tradeNo: 'price', confirmation: { quoted: null } }
+    const dismissed = Array.from({ length: maximumStoredPayments }, (_, i) => ({
+      ...payment, tradeNo: 'dismissed-' + i, acknowledged: true,
+    }))
+    const original = saved(receipt, quote, ...dismissed, missingMethod)
+    fs.writeFileSync(file, original)
+    const review = vi.fn()
+    const expected = [receipt, quote, ...dismissed.slice(2)]
+    expect(await createBillingPaymentStore(directory).read(owner, review)).toEqual(expected)
+    expect(review).toHaveBeenCalledWith(expect.any(String), 'entry')
+    const restarted = createBillingPaymentStore(directory)
+    await restarted.confirmHistory(owner, review.mock.calls[0][0])
+    expect(await restarted.read(owner)).toEqual(expected)
+    await restarted.write(owner, [receipt, ...dismissed])
+    expect(await restarted.read(owner)).toEqual([receipt, ...dismissed.slice(1)])
+  })
+
+  it('protects earlier unread receipts even if no newer order has been dismissed', async () => {
+    const pending = Array.from({ length: maximumStoredPayments }, (_, i) => ({ ...payment, tradeNo: 'pending-' + i }))
+    fs.writeFileSync(file, saved(receipt, ...pending))
+    const review = vi.fn()
+    expect(await createBillingPaymentStore(directory).read(owner, review)).toEqual([receipt, ...pending.slice(1)])
+    expect(review).toHaveBeenCalledWith(expect.any(String), 'entry')
+  })
+
+  it.each([32_713, 32_714, 32_728, 32_768])('recovers a truncated %i-byte history and keeps all unread receipts through review', async size => {
+    const orders = longOrders(size, () => receipt)
+    const store = createBillingPaymentStore(directory)
+    await store.write(owner, orders)
+    expect(fs.statSync(file).size).toBe(size)
+    const original = fs.readFileSync(file).subarray(0, -3)
+    fs.writeFileSync(file, original)
+    const review = vi.fn()
+    expect(await store.read(owner, review)).toEqual(orders)
+    expect(review).toHaveBeenCalledWith(expect.any(String), 'content')
+    const id = review.mock.calls[0][0]
+    expect(fs.statSync(file).size).toBeLessThanOrEqual(32 * 1024)
+    const restarted = createBillingPaymentStore(directory)
+    expect(await restarted.read(owner, review)).toEqual(orders)
+    expect(review).toHaveBeenLastCalledWith(id, undefined)
+    await restarted.confirmHistory(owner, id)
+    expect(await createBillingPaymentStore(directory).read(owner)).toEqual(orders)
+    expect(fs.existsSync(file + '.recovering')).toBe(false)
+    const copies = fs.readdirSync(directory).filter(name => name.startsWith('xm-3.json.damaged-'))
+    expect(copies).toHaveLength(1)
+    expect(fs.readFileSync(path.join(directory, copies[0]))).toEqual(original)
+  })
+
+  it('resumes an interrupted full-size recovery and makes space for review before returning any orders', async () => {
+    const orders = longOrders(32_768, i => i === 0 ? receipt : i === 1 ? payment : { ...receipt, acknowledged: true })
+    await createBillingPaymentStore(directory).write(owner, orders)
+    fs.truncateSync(file, 32_765)
+    fs.renameSync(file, file + '.recovering')
+    const review = vi.fn()
+    const kept = await createBillingPaymentStore(directory).read(owner, review)
+    expect(kept).toEqual([orders[0], orders[1], ...orders.slice(3)])
+    expect(fs.statSync(file).size).toBeLessThanOrEqual(32 * 1024)
+    const restarted = createBillingPaymentStore(directory)
+    expect(await restarted.read(owner)).toEqual(kept)
+    await restarted.confirmHistory(owner, review.mock.calls[0][0])
+    expect(await restarted.read(owner)).toEqual(kept)
+  })
+
   it('waits for a failed final rename and will not replace an earlier recovery file', async () => {
     const pending = file + '.recovering'
     fs.writeFileSync(pending, 'earlier')
@@ -159,6 +253,11 @@ describe('billing payment history recovery', () => {
     }))
     await expect(store.write(owner, large)).rejects.toThrow(/上限/)
     expect(fs.readFileSync(file, 'utf8')).toBe(original)
+    fs.writeFileSync(file, original.slice(0, -1))
+    const review = vi.fn()
+    expect(await store.read(owner, review)).toEqual([receipt])
+    await expect(store.write(owner, large)).rejects.toThrow(/上限/)
+    expect(await store.read(owner)).toEqual([receipt])
   })
 
   it('rejects invalid UTF-8 even inside an otherwise valid order number', async () => {

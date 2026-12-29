@@ -396,9 +396,10 @@ export function AccountRecharge({
     setPaymentTerminal(null)
     setSubscriptionTools(null)
     setPayment(result)
+    const previousFollowUp = followUp.current
     for (const event of buffered) acceptPaymentTerminal(event)
-    // 新的一笔开了窗，主进程就不再替上一笔在后台问了（payment-window 的 stopFollowUp），上一笔交给「我的订单」。
-    followUp.current = null
+    // 主进程开新窗时只停止上一笔的后台确认。关窗通知可能比开窗回复先到，回放时刚记下的新订单要继续跟。
+    if (followUp.current === previousFollowUp) followUp.current = null
   }
   // 下单没成（报错、账号刚换）：创建那几秒里缓下来的结果没有新的一笔可对，照常过一遍，
   // 不然关了窗、还在后台确认的上一笔到账了也没人说（M3）。

@@ -3,7 +3,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { test } from 'node:test'
 import { openFixturePage } from './fixture-readiness.mjs'
-import { projectRoot, withBrowserFixture } from './harness.mjs'
+import { actionTimeoutMs, navigationTimeoutMs, projectRoot, withBrowserFixture } from './harness.mjs'
 
 async function withFixture(run, { viewport = { width: 1100, height: 760 } } = {}) {
   await withBrowserFixture({ viewport }, async (fixture) => {
@@ -170,6 +170,29 @@ test('top-up payment reports a manually closed payment window without cancelling
     assert.equal(await page.getByText('正在等待支付结果', { exact: true }).count(), 0)
     assert.match(await page.getByRole('status').filter({ hasText: '支付窗口已关闭' }).innerText(), /订单没有取消/)
     assert.match(await page.getByTestId('toast').innerText(), /支付窗口已手动关闭/)
+  })
+})
+
+test('a top-up window closed before its open reply still reports settlement after dismissal', async () => {
+  await withBrowserFixture({ sameOriginOnly: true, actionTimeoutMs, navigationTimeoutMs }, async (fixture) => {
+    const page = await fixture.newPage()
+    await visit(page, `${fixture.baseUrl}/e2e/v2-business-fixture.html?page=account&accountTab=recharge`)
+    await page.getByRole('button', { name: '到账 $10，实付 ¥10.00', exact: true }).waitFor()
+    await page.evaluate(() => window.topupQuoteHarness.holdNextPayment())
+    await page.getByTestId('account-recharge-submit').click()
+    await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.calls ?? '[]').some((call) => call.name === 'create-topup-payment'))
+    await page.evaluate(() => {
+      window.emitPaymentWindowTerminal({ status: 'closed', tradeNo: 'XM-VISUAL-TOPUP', confirming: true })
+      window.topupQuoteHarness.releasePayment()
+    })
+    const notice = page.getByTestId('account-payment-notice')
+    await notice.getByText('正在确认订单 XM-VISUAL-TOPUP 是否到账…', { exact: true }).waitFor()
+    await notice.getByRole('button', { name: '收起提示', exact: true }).click()
+    await page.evaluate(() => window.emitPaymentWindowTerminal({ status: 'success', tradeNo: 'OTHER-ORDER' }))
+    assert.equal(await notice.count(), 0)
+    await page.evaluate(() => window.emitPaymentWindowTerminal({ status: 'success', tradeNo: 'XM-VISUAL-TOPUP' }))
+    await notice.getByText('订单 XM-VISUAL-TOPUP 已到账，余额已更新。', { exact: true }).waitFor()
+    await page.getByText('当前余额 $14.00', { exact: true }).waitFor()
   })
 })
 

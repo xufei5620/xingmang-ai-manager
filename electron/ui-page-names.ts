@@ -21,6 +21,7 @@ export interface UiPageNames {
   readonly retryInstaller: string
   /** 看余额、充值的地方。 */
   readonly topup: string
+  readonly orders: string
   /** 装、更新、重装工具的地方，后面接要做的事。 */
   readonly tools: string
   readonly updateTools: string
@@ -129,6 +130,7 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     openInstaller: '安装新版本',
     retryInstaller: '安装新版本',
     topup: '个人中心',
+    orders: '我的订单',
     tools: '在首页',
     updateTools: '请返回星芒首页逐个更新',
     installGrokAlone: '从首页单独安装 Grok CLI',
@@ -195,6 +197,7 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     openInstaller: '重启更新',
     retryInstaller: '重新安装',
     topup: '「设置 › 余额充值」',
+    orders: '订单发票',
     tools: '在「AI 智能体」中',
     updateTools: '请返回星芒，在「AI 智能体」中逐个更新',
     installGrokAlone: '在「AI 智能体」中单独安装 Grok',

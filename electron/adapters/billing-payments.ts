@@ -198,6 +198,7 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
       return
     }
     const hadConfirmation = !!target.confirmation
+    const removedFromList = !!target.reopen && background.has(target) && (stage === 'expired' || stage === 'failed')
     const received = mayBePaid(stage) || stage === 'success'
     if (received) {
       delete target.expiryPending
@@ -221,7 +222,8 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
       const saved = record(target)
       void updateStore(lease, payments => [...payments.filter(item => item.tradeNo !== saved.tradeNo), saved])
     }
-    if (tracked === target || (hadConfirmation && !target.confirmation)) emit()
+    // 当前单没变，最近订单里原来还能继续付的另一笔也要及时撤下。
+    if (tracked === target || (removedFromList && tracked && !unread(tracked))) emit()
     if (stage === 'success' && refreshes) options.onPaid(lease)
   }
 
@@ -239,12 +241,18 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
       if (opened) move(target, 'success', lease)
       return false
     }
+    return checkOrder(target, lease, status => {
+      if (reopening && status === 'unknown') rejectUnknownPayment()
+      applyStatus(target, lease, status)
+    })
+  }
+  /** 后台查询和客户从列表选回旧单共用计数。所有回话都处理过，才能把过期当成最终结果。 */
+  async function checkOrder(target: Tracked, lease: BillingLease, receive: (status: PaymentOrderProgress) => void) {
     target.checks = (target.checks ?? 0) + 1
     try {
       const status = await options.readStatus(target.payment.tradeNo)
       scope.check(lease)
-      if (reopening && status === 'unknown') rejectUnknownPayment()
-      applyStatus(target, lease, status)
+      receive(status)
       return status === 'pending'
     } finally {
       target.checks -= 1
@@ -313,17 +321,32 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
     if (disposed || !scope.active(lease)) return
     historyReview = review
     loadedOwner = owner
-    // 付款前重读不能丢掉内存里的付款入口。恢复时只把之前没在跟的那几笔接回来。
-    const followingOrders = new Set([...background, tracked, held].map(item => item?.payment.tradeNo).filter(Boolean))
+    const followingOrders = new Map<string, Tracked>()
+    for (const target of [...background, tracked, held]) {
+      if (target) followingOrders.set(target.payment.tradeNo, target)
+    }
     if (followingOrders.size && !review) return
     const fresh = payments.filter(({ createdAt, receipt, acknowledged }) =>
       (receipt && !acknowledged) || now() - Date.parse(createdAt) < storedPaymentLifetimeMs)
     if (fresh.length !== payments.length) void updateStore(lease, current => current.filter(({ tradeNo }) => fresh.some(item => item.tradeNo === tradeNo)))
-    const targets = fresh.filter(item => !followingOrders.has(item.tradeNo)).map(({ receipt, confirmation, ...payment }): Tracked => ({
-      owner, payment, confirmation,
-      stage: receipt ?? (confirmation ? 'unconfirmed' : isBalancePurchase(payment) ? 'review' : 'confirming'),
-      statusRevision: ++statusRevision, reopen: null, timer: null,
-    }))
+    const targets: Tracked[] = []
+    for (const { receipt, confirmation, ...payment } of fresh) {
+      const known = followingOrders.get(payment.tradeNo)
+      if (known) {
+        // 同一单的未读收款不能因为内存里还有付款入口就被跳过。撤掉旧跟踪，让在途的旧查询失效。
+        if (!receipt || payment.acknowledged || known.stage === 'success' || (unread(known) && receipt !== 'success')) continue
+        stopTimer(known)
+        background.delete(known)
+        if (tracked === known) tracked = null
+        if (held === known) held = null
+        if (known.stage === 'waiting' || known.reopening) options.cancelWindow(lease, payment.tradeNo)
+      }
+      targets.push({
+        owner, payment, confirmation,
+        stage: receipt ?? (confirmation ? 'unconfirmed' : isBalancePurchase(payment) ? 'review' : 'confirming'),
+        statusRevision: ++statusRevision, reopen: null, timer: null,
+      })
+    }
     const last = targets.at(-1)
     if (!last) return
     if (followingOrders.size) {
@@ -335,8 +358,10 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
       if (targets.some(unread)) emit()
       return
     }
-    tracked = targets.find(unread) ?? last
-    if (tracked !== last && !unread(last)) held = last
+    // 重开旧单不会改变建单顺序，后来到账的回执也可能排在待核对的单子后面。
+    const pending = [...targets].reverse().find(target => !target.payment.acknowledged && payable(target.stage))
+    tracked = targets.find(unread) ?? pending ?? last
+    if (unread(tracked)) held = pending ?? (unread(last) ? null : last)
     for (const target of targets) if (target !== tracked && target !== held) background.add(target)
     // 已看过的旧单不用弹出。若此时先发它的消息，界面会把同一次读取的核对提醒当作过期回话。
     if (!review || !tracked.payment.acknowledged) emit()
@@ -399,20 +424,25 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
   /** 先查客户点的那一笔。查单期间来了收款结果、换了单或换了账号，都不能顶掉眼前的提示。 */
   async function selectQuote(lease: BillingLease, current: Tracked, tradeNo: string) {
     const target = [...background].find(item => item.owner === current.owner && item.payment.tradeNo === tradeNo && resumable(item))
-    if (!target || !canSwitchQuote(current)) return rejectBilling('INVALID_INPUT')
+    if (!target || !canSwitchQuote(current)) return rejectChangedPayment()
     const revision = current.statusRevision
-    const status = await options.readStatus(tradeNo)
-    scope.check(lease)
-    if (tracked !== current || current.statusRevision !== revision || !canSwitchQuote(current)
-      || !background.has(target) || !resumable(target)) return rejectChangedPayment()
-    if (status === 'unknown') return rejectUnknownPayment()
-    background.delete(target)
-    target.statusRevision = ++statusRevision
-    // 已经打开过的单不再展示首次报价。先让客户看清是哪一笔，再由本人重新打开。
-    if (status === 'pending' && !target.confirmation) target.stage = 'confirming'
-    // 已查到新结果时由 move 一次发出，不先发一份还能确认的旧报价。
-    replaceTracked(target, status === 'pending')
-    applyStatus(target, lease, status)
+    await checkOrder(target, lease, status => {
+      if (tracked !== current || current.statusRevision !== revision || !canSwitchQuote(current)
+        || !background.has(target) || !resumable(target)) {
+        // 选回动作已经失效，但这次查到的到账结果仍算数。
+        applyStatus(target, lease, status)
+        if (tracked === target && unread(target)) return
+        return rejectChangedPayment()
+      }
+      if (status === 'unknown') return rejectUnknownPayment()
+      background.delete(target)
+      target.statusRevision = ++statusRevision
+      // 已经打开过的单不再展示首次报价。先让客户看清是哪一笔，再由本人重新打开。
+      if (status === 'pending' && !target.confirmation) target.stage = 'confirming'
+      // 已查到新结果时由 move 一次发出，不先发一份还能确认的旧报价。
+      replaceTracked(target, status === 'pending')
+      applyStatus(target, lease, status)
+    })
     return snapshot(target)
   }
 
@@ -440,7 +470,7 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
         if (historyReview) rejectUnreviewedHistory(historyReview)
         if (changed()) rejectChangedPayment()
         // 收起报价允许另下单。客户又点了确认时，查单到开窗之间仍须占住这次付款。
-        if (held || (tracked?.owner === owner && !settled(tracked.stage)
+        if (held || [...background].some(checkingExpiry) || (tracked?.owner === owner && !settled(tracked.stage)
           && (checkingExpiry(tracked) || !tracked.payment.acknowledged || (tracked.confirmation && tracked.reopening?.revision === lease.sessionRevision)))) rejectUnfinishedPayment()
       }
       check()
@@ -588,7 +618,6 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
         }
         // 在查单之前就合并连点，直到开窗结束。同一人重新登录后不能接上旧请求。
         if (target.reopening?.revision === lease.sessionRevision) return target.reopening.result
-        const confirmingQuote = !!target.confirmation
         const confirmedRevision = target.statusRevision
         const result: Promise<PaymentSnapshot> = Promise.resolve().then(async () => {
           scope.check(lease)
@@ -596,15 +625,15 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
           if (!await ask(target, lease, true) || !payable(target.stage)) return snapshot(target)
           if (tracked !== target || !target.reopen || !snapshot(target).canReopen) return rejectReopen()
           if (target.confirmation && confirmedRevision !== target.statusRevision) return rejectChangedPayment()
-          // 查单期间点过“暂不支付”，即使随后又确认了同一单，这次旧请求也不能再开窗。
-          if (confirmingQuote && target.reopening?.result !== result) return snapshot(target)
+          // 查单期间点过“关闭”或“暂不支付”，即使随后又确认了同一单，这次旧请求也不能再开窗。
+          if (target.reopening?.result !== result) return snapshot(target)
           await target.reopen(lease)
           scope.check(lease)
           if (tracked !== target || target.reopening?.result !== result || target.statusRevision !== confirmedRevision) return snapshot(target)
           // 又打开付款页了，客户看过的是上一次；这一次没有结果之前不能再下新的。
           setAcknowledged(target, lease, false)
           move(target, 'waiting', lease)
-          if (confirmingQuote) await storeTail
+          await storeTail
           return snapshot(target)
         })
         target.reopening = { revision: lease.sessionRevision, result }
@@ -638,7 +667,7 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
             void updateStore(lease, payments => payments.filter(item => item.tradeNo !== target.payment.tradeNo))
           }
         } else {
-          if (target.confirmation && target.reopening) {
+          if (target.reopening) {
             delete target.reopening
             options.cancelWindow(lease, target.payment.tradeNo)
           }

@@ -109,24 +109,51 @@ export function isHistoryReview(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
 }
 
-function knownPayments(items: unknown[]): StoredPayment[] {
-  return items.map(parseStoredPayment).filter(item => item !== null).slice(-maximumStoredPayments)
+/** 同一档先让最早的腾位，保留下来的回执仍按原顺序展示。 */
+function discardLowestPriority(payments: StoredPayment[]) {
+  const dismissed = payments.findIndex(item => item.acknowledged)
+  const index = dismissed >= 0 ? dismissed : payments.findIndex(item => !item.receipt)
+  payments.splice(Math.max(0, index), 1)
 }
 
-/** 写到一半就断了时，只补最外层的两个括号。只认文件开头到某一笔结尾能完整解析、逐笔核过的那段。 */
+/** 只从本模块写出的 version + payments 开头往后读。每段最多解析一次，字符串和嵌套对象都不能分隔订单。 */
 function readCompletePrefix(bytes: Buffer): StoredPayment[] {
-  let end = bytes.length
-  // 限制尝试次数，不能因为文件里有大量右括号而反复解析。
-  for (let attempt = 0; attempt < maximumStoredPayments && end > 0; attempt += 1) {
-    end = bytes.lastIndexOf('}', end - 1)
-    if (end < 0) break
-    try {
-      const prefix = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, end + 1))
-      const state: unknown = JSON.parse(prefix + ']}')
-      if (isRecord(state) && state.version === 1 && Array.isArray(state.payments)) return knownPayments(state.payments)
-    } catch { /* 可能是金额里的右括号，或订单名里的一部分。 */ }
-  }
-  return []
+  // Latin-1 仅用于按字节找 JSON 界符。末尾可能截在汉字中间，完整条目仍逐段严格解码。
+  const source = bytes.toString('latin1')
+  let start = source.indexOf('[') + 1
+  if (!start) return []
+  const decoder = new TextDecoder('utf-8', { fatal: true })
+  const payments: StoredPayment[] = []
+  try {
+    const header: unknown = JSON.parse(decoder.decode(bytes.subarray(0, start)) + ']}')
+    if (!isRecord(header) || header.version !== 1 || !Array.isArray(header.payments)) return []
+    let quoted = false
+    let depth = 0
+    for (let i = start; i < source.length; i += 1) {
+      const ch = source[i]
+      if (quoted) {
+        if (ch === '\\') i += 1
+        else if (ch === '"') quoted = false
+      } else if (ch === '"') quoted = true
+      else if (ch === '{' || ch === '[') depth += 1
+      else if (!depth && ch === ',') {
+        // null 等非对象条目可以跳过，但不能越过坏掉的语法继续捡订单。
+        JSON.parse(decoder.decode(bytes.subarray(start, i)))
+        start = i + 1
+      } else if (ch === '}' || ch === ']') {
+        if (!depth) break
+        depth -= 1
+        if (depth) continue
+        const item = parseStoredPayment(JSON.parse(decoder.decode(bytes.subarray(start, i + 1))))
+        if (item) payments.push(item)
+        while (' \r\n\t'.includes(source[i + 1])) i += 1
+        if (source[i + 1] !== ',') break
+        i += 1
+        start = i + 1
+      }
+    }
+  } catch { /* 只取第一个无法解析的片段之前的完整记录。 */ }
+  return payments
 }
 
 async function readHistory(file: string): Promise<History | null> {
@@ -146,18 +173,35 @@ async function readHistory(file: string): Promise<History | null> {
     state = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
   } catch { return { payments: readCompletePrefix(bytes), damage: 'content' } }
   if (!isRecord(state) || !Array.isArray(state.payments)) return { payments: [], damage: 'content' }
-  const payments = knownPayments(state.payments)
+  const payments = state.payments.map(parseStoredPayment).filter(item => item !== null)
   if (state.version !== 1) return { payments, damage: 'version' }
-  if (payments.length !== state.payments.length) return { payments, damage: 'entry' }
+  if (payments.length !== state.payments.length || payments.length > maximumStoredPayments) return { payments, damage: 'entry' }
   if (isHistoryReview(state.historyReview)) return { payments, historyReview: state.historyReview }
   if (state.historyReview !== undefined || !payments.length) return { payments, damage: 'content' }
   return { payments }
 }
 
-function encode(payments: readonly StoredPayment[], historyReview?: string): string {
-  const content = `${JSON.stringify({ version: 1, payments: payments.slice(-maximumStoredPayments), historyReview })}\n`
-  if (Buffer.byteLength(content) > maximumBytes) throw new Error(`${label}超过安全上限`)
-  return content
+function historyText(items: readonly StoredPayment[], historyReview?: string, compact = false): string {
+  const payments = compact ? items.map(item => item.acknowledged ? item : { ...item, acknowledged: undefined }) : items
+  return `${JSON.stringify({ version: 1, payments, historyReview })}\n`
+}
+
+function encode(items: readonly StoredPayment[], historyReview?: string, recovering = false) {
+  const payments = [...items]
+  while (payments.length > maximumStoredPayments) discardLowestPriority(payments)
+  let content = historyText(payments, historyReview)
+  while (Buffer.byteLength(content) > maximumBytes) {
+    // 核对标记本身也占空间。先用旧格式省略默认的 false，且确保核对后按正常格式也写得回去。
+    if (historyReview && Buffer.byteLength(historyText(payments)) <= maximumBytes) {
+      content = historyText(payments, historyReview, true)
+      if (Buffer.byteLength(content) <= maximumBytes) break
+    }
+    // 只有保留了原件的恢复才可为标记腾位。普通写回超限仍拒绝，不能覆盖已有记录。
+    if (!recovering || !payments.length) throw new Error(`${label}超过安全上限`)
+    discardLowestPriority(payments)
+    content = historyText(payments, historyReview)
+  }
+  return { payments, content }
 }
 
 async function moveAside(source: string, destination: string, unchanged: () => boolean) {
@@ -186,8 +230,10 @@ async function loadHistory(file: string, onReview?: OnReview): Promise<History> 
       const broken = await readHistory(pending)
       if (!broken?.damage) unavailable()
       damage = broken.damage
-      state = { payments: broken.payments, historyReview: randomUUID() }
-      await writeAtomicSafeUtf8File(file, encode(state.payments, state.historyReview), label, {
+      const historyReview = randomUUID()
+      const { payments, content } = encode(broken.payments, historyReview, true)
+      state = { payments, historyReview }
+      await writeAtomicSafeUtf8File(file, content, label, {
         beforeReplace() { if (!original() || localPathPresentSync(file)) unavailable() },
       })
     }
@@ -231,7 +277,7 @@ export function createBillingPaymentStore(rootDirectory: string): Required<Billi
       return
     }
     ensureSafeDataDirectory(root, label)
-    await writeAtomicSafeUtf8File(file, encode(next, review), label, { beforeReplace: check })
+    await writeAtomicSafeUtf8File(file, encode(next, review).content, label, { beforeReplace: check })
   }
 
   return {

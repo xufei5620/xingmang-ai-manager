@@ -210,7 +210,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
       setPickedMethodId(payment.methodType)
       props.showToast({ text: '请重新选择充值金额和付款方式，核对后再付款。' })
     },
-    onSettled: refreshOrders,
+    refreshOrders,
   })
 
   const recentOrders = useMemo(
