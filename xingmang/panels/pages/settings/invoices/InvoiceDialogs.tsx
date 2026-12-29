@@ -6,6 +6,7 @@ import { Dialog } from '../../../ui/Dialog'
 import { Icon, type IconName } from '../../../ui/Icon'
 import { Popover, PopoverCard } from '../../../ui/Popover'
 import { ScrollArea } from '../../../ui/ScrollArea'
+import { useUnsavedText } from '../../shared/unsaved-text'
 import { describeRecentDay, toLocalDay, type Day } from '../records/calendar'
 import { formatFen } from '../records/money'
 import { Working } from '../records/RecordParts'
@@ -318,7 +319,9 @@ export function InvoiceProfileDialog({ draft, canRemove, saving, error, onChange
 }
 
 export function InvoiceEmailDialog({ email, onSave, onClose }: { email: string; onSave(email: string): void; onClose(): void }) {
-  const [value, setValue] = useState(email)
+  const [opened] = useState(email)
+  const [value, setValue] = useState(opened)
+  useUnsavedText('接收邮箱', value !== opened)
   const [rejected, setRejected] = useState(false)
   function save() {
     if (isValidEmail(value.trim())) onSave(value.trim())

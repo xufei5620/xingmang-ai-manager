@@ -42,9 +42,10 @@ import { hasWaitingMessage } from './first-run/pending-control'
 import { restartComputer, useFirstRunHome } from './first-run/use-first-run'
 import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState } from './host-state'
 import { countWaiting } from './messages/count-waiting'
+import { useLatestRequest } from './latest-request'
 import { MessagesPopover } from './messages/MessagesPopover'
 import { openMessageTarget, useMessages, watchRequestedMessage } from './messages/use-messages'
-import { settingsRequest } from './page-request'
+import { diagnosisRequest, settingsRequest } from './page-request'
 import { useOpenActions } from './open-actions'
 import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
 import { teamworkEntryPrefix, toTeamworkHistoryEntry } from './pages/teamwork/to-teamwork'
@@ -143,6 +144,7 @@ export function HostApp(props: HostAppProps) {
   const [panel, setPanel] = useState<'account' | 'switch-account' | 'messages' | 'search' | null>(null)
   const [openSettings, setOpenSettings] = useState<OpenSettings | null>(props.initialSettingsSection ? { section: props.initialSettingsSection, intent: null, key: 0 } : null)
   const settingsKey = useRef(0)
+  const [settingsVisit, setSettingsVisit] = useState(0)
   /** 登录着的时候又去登录页：加一个账号，或者存着的那个已经过期。没登成随时能回来。 */
   const [signingInTo, setSigningInTo] = useState<SignInRequest | null>(null)
   /** 登录过期时改去登录页的原因。没有就是那张“登录已过期”的卡片。 */
@@ -158,8 +160,10 @@ export function HostApp(props: HostAppProps) {
   const agentsRef = useRef<HTMLButtonElement>(null)
   const messagesRef = useRef<HTMLButtonElement>(null)
   const session = useRef<HostSession | null>(null)
-  const requestPage = useRef<(page: UiRequestedPage) => void>(() => undefined)
+  const requestPage = useRef<(page: UiRequestedPage, onOpened?: () => void) => void>(() => undefined)
   const requestMessage = useRef<(target: MessageTarget) => void>(() => undefined)
+  const notification = useLatestRequest()
+  const afterHelpOpens = useRef<(() => void) | undefined>(undefined)
 
   const activeBridge = props.bridge === undefined ? readXingmangUiBridge() : props.bridge
   const chat = useMemo(() => activeBridge && createChatSession({
@@ -246,13 +250,18 @@ export function HostApp(props: HostAppProps) {
 
   useEffect(() => {
     if (!activeBridge || !chat) return
-    const mounted = mountHostSession(activeBridge, { updateState: setHostState, chat, onPageRequested: (page) => requestPage.current(page) })
+    const mounted = mountHostSession(activeBridge, {
+      updateState: setHostState,
+      chat,
+      onPageRequested: (page, onOpened) => requestPage.current(page, onOpened),
+      onNotificationAccountMismatch: () => notify('这是另一个账号的消息'),
+    })
     session.current = mounted
     return () => {
       session.current = null
       mounted.dispose()
     }
-  }, [activeBridge, chat])
+  }, [activeBridge, chat, notify])
 
   useEffect(() => {
     if (!activeBridge) return undefined
@@ -378,9 +387,12 @@ export function HostApp(props: HostAppProps) {
     setOpenSettings({ section, intent, key: settingsKey.current })
   }
 
-  /** 自定义指令写了一半的，关设置前先问一句。 */
-  function leaveSettings(then?: () => void): void {
+  /** 设置里有没写完的，关设置前先问一句。 */
+  function leaveSettings(then?: () => void, current?: () => boolean): void {
     settingsText.tracker.guard(() => {
+      if (current && !current()) return
+      // 通知可能在同一次渲染里关掉设置再打开另一项，不能带回刚选了「不保存」的草稿。
+      if (openSettings) setSettingsVisit(openSettings.key + 1)
       setOpenSettings(null)
       then?.()
     })
@@ -401,14 +413,46 @@ export function HostApp(props: HostAppProps) {
     else notify(isWorkPage(id) ? '这个作品已经不在了' : pendingFeatureText)
   }
 
+  // 确认框还在时可能已经换人或过期，旧的「不保存」不能接着替新账号跳页。
+  useEffect(() => notification.invalidate, [notification, owner, hostState.phase, hostState.sessionRevision, switchingAccount, signingInTo])
+
+  // 同一帧里可能又点了一条。只在帮助页真正显示后才交给它，没到这一页就作废。
   useEffect(() => {
-    requestPage.current = (page) => {
-      if (hostState.phase !== 'starting') openPage(page, 'page')
+    const opened = afterHelpOpens.current
+    afterHelpOpens.current = undefined
+    if (place.trail.current === 'help' && hostState.authenticated && workingFeatures.has('help')) opened?.()
+  }, [place])
+
+  useEffect(() => {
+    function followNotice(target: 'local-settings' | 'settings' | 'page', open: () => void): void {
+      if (signingInTo || switchingAccount || hostState.phase === 'expired' || leftRelogin) return notify('请先完成登录或切换账号')
+      if (hostState.phase === 'starting') return notify('星芒正在启动，请稍后再试')
+      if (!hostState.authenticated && target !== 'local-settings') return notify('请先登录')
+      if (pageText.question || settingsText.question || leaving) return notify('请先处理当前提示')
+      setPanel(null)
+      const current = notification.begin()
+      leaveSettings(() => {
+        if (target === 'page') pageText.tracker.guard(() => { if (current()) open() })
+        else open()
+      }, current)
+    }
+    requestPage.current = (page, onOpened) => {
+      // 托盘在登录前也能打开本机设置和版本更新。
+      const target = page === 'settings' || page === 'updates' ? 'local-settings' : isReady(page) ? 'page' : 'settings'
+      followNotice(target, () => {
+        if (page === 'help' && onOpened && workingFeatures.has('help')) {
+          const current = notification.capture()
+          afterHelpOpens.current = () => { if (current()) onOpened() }
+        }
+        openPage(page, 'sidebar')
+      })
     }
     requestMessage.current = (target) => {
       if (target.kind === 'announcement') return
-      setPanel(null)
-      leaveSettings(() => openMessageTarget(target, { navigate: (id) => openPage(id, 'sidebar'), openConversation }))
+      if (target.kind === 'diagnosis') return requestPage.current('help', () => diagnosisRequest.ask(true))
+      followNotice(target.kind === 'settings' ? 'settings' : 'page', () => {
+        openMessageTarget(target, { navigate: (id) => openPage(id, 'sidebar'), openConversation })
+      })
     }
   })
 
@@ -485,6 +529,7 @@ export function HostApp(props: HostAppProps) {
 
   const settingsDialog = openSettings && activeBridge && domains && (hostState.authenticated || hostState.phase === 'restoring' || hostState.phase === 'signed-out') && (
     <UnsavedTextProvider tracker={leavingText}><HostSettingsDialog
+      key={settingsVisit}
       pages={settingsPages}
       open={openSettings}
       authenticated={hostState.authenticated}

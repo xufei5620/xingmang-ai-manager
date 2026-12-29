@@ -1,5 +1,6 @@
 import { accelerationExpiryWarningSeconds } from '../acceleration-contract'
 import { uiPageNames } from '../ui-page-names'
+import { deliverNotificationClick, type NotificationAccount } from './renderer-delivery-bridge'
 import type {
   PlatformActivityDetail,
   PlatformActivityKind,
@@ -386,7 +387,8 @@ export function createPlatformNotifications(
     readPreferences: () => PlatformNotificationPreferences
     focusMainWindow: () => void
     /** 缺省时点通知只把窗口叫出来（旧行为）。 */
-    openPage?: (target: PlatformNotificationTarget) => void
+    openPage?: (target: PlatformNotificationTarget, isCurrent?: () => boolean) => void
+    captureAccount?: () => NotificationAccount | null
     /** 经典界面的工具和活动都在首页，1.0 的工具另有一页。 */
     openTools?: () => void
     onError: (error: unknown) => void
@@ -394,7 +396,7 @@ export function createPlatformNotifications(
   runtime: PlatformNotificationRuntime,
 ) {
   const seen = new Set<string>()
-  const active = new Set<PlatformNotificationHandle>()
+  const active = new Map<PlatformNotificationHandle, () => void>()
   const report = (error: unknown) => {
     try {
       options.onError(error)
@@ -402,11 +404,21 @@ export function createPlatformNotifications(
       /* Native events must not throw. */
     }
   }
+  const close = (notice: PlatformNotificationHandle) => {
+    active.get(notice)?.()
+    try { notice.close() } catch (error) { report(error) }
+  }
+  const openTarget = (target: PlatformNotificationTarget | null) => {
+    const open = options.openPage
+    if (!target || !open) return undefined
+    return (current?: () => boolean) => current ? open(target, current) : open(target)
+  }
   const present = (
     kind: PlatformNotificationKind | 'test' | null,
-    key: string,
+    eventKey: string,
     message: NotificationMessage,
-    onClick?: () => void,
+    scoped: boolean,
+    onClick?: (isCurrent?: () => boolean) => void,
   ): PlatformNotificationResult => {
     if (
       !options.readEnabled() ||
@@ -414,22 +426,23 @@ export function createPlatformNotifications(
     )
       return 'disabled'
     if (!runtime.supported()) return 'unsupported'
+    const account = scoped ? options.captureAccount?.() : undefined
+    if (account === null) return 'disabled'
+    const key = account ? `${account.generation}:${eventKey}` : eventKey
     if (kind !== 'test' && seen.has(key)) return 'duplicate'
     const notification = runtime.create({ ...message, silent: true })
-    while (active.size >= 4) {
-      const oldest = active.values().next().value!
-      active.delete(oldest)
-      oldest.removeAllListeners()
-      oldest.close()
-    }
+    while (active.size >= 4) close(active.keys().next().value!)
+    const forget = account?.onLeave(() => close(notification))
     const release = () => {
+      forget?.()
       active.delete(notification)
       notification.removeAllListeners()
     }
     notification.on('click', () => {
       try {
         options.focusMainWindow()
-        onClick?.()
+        if (onClick) onClick(account?.isCurrent)
+        else if (account && !account.isCurrent()) deliverNotificationClick(() => undefined, account.isCurrent)
       } catch (error) {
         report(error)
       }
@@ -446,7 +459,7 @@ export function createPlatformNotifications(
         ),
       )
     })
-    active.add(notification)
+    active.set(notification, release)
     if (kind !== 'test') {
       seen.add(key)
       while (seen.size > 64) seen.delete(seen.values().next().value!)
@@ -467,13 +480,13 @@ export function createPlatformNotifications(
       detail?: PlatformActivityDetail,
     ) => {
       const target = resolveNotificationTarget(kind, eventKey)
-      const openPage = options.openPage
       const tools = kind === 'install' || kind === 'cliUpdate' ? options.openTools : undefined
       return present(
         kind,
         `${kind}:${eventKey}`,
         buildActivityNotificationMessage(kind, eventKey, detail),
-        tools ?? (target && openPage ? () => openPage(target) : undefined),
+        kind !== 'test' && kind !== 'install' && kind !== 'cliUpdate',
+        tools ?? openTarget(target),
       )
     },
     notifyHost: (
@@ -483,23 +496,24 @@ export function createPlatformNotifications(
     ) => {
       // 只把标题与正文交给系统通知：kind 是偏好开关的键，不该出现在通知参数里。
       const { kind, title, body } = hostMessages[event]
-      return present(kind, `${event}:${eventKey}`, { title, body }, onClick)
+      const scoped = event !== 'hiddenToTray' && event !== 'hiddenToMenuBar' && event !== 'hiddenToPanel'
+      const click = onClick
+        ? (current?: () => boolean) => deliverNotificationClick(() => onClick(), current)
+        : openTarget(event === 'paymentSettled' ? 'topup' : null)
+      return present(kind, `${event}:${eventKey}`, { title, body }, scoped, click)
     },
     notifyTerminal: (notice: TerminalNotice, eventKey: string) => {
       const target = resolveTerminalNotificationTarget(notice)
-      const openPage = options.openPage
       return present(
         terminalNotificationKind(notice),
         `terminal:${eventKey}`,
         buildTerminalNotificationMessage(notice),
-        target && openPage ? () => openPage(target) : undefined,
+        true,
+        openTarget(target),
       )
     },
     dispose: () => {
-      for (const notification of active) {
-        notification.removeAllListeners()
-        notification.close()
-      }
+      for (const notification of active.keys()) close(notification)
       active.clear()
       seen.clear()
     },

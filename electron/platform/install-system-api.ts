@@ -25,7 +25,7 @@ import {
 import { notifyPrivacyChanged } from './privacy-change-bridge'
 import { notifyAppearanceChanged } from './appearance-change-bridge'
 import { proxyBypassActive, proxySiteDirectActive } from './proxy-bypass-bridge'
-import { deliverToMainRenderer, requestUiPage } from './renderer-delivery-bridge'
+import { captureNotificationAccount, deliverNotificationClick, requestUiPage } from './renderer-delivery-bridge'
 import { trayAvailability } from './tray-availability-bridge'
 import { createLinuxAutostart } from '../linux-autostart'
 import {
@@ -164,6 +164,7 @@ export function installPlatformSystemApi(
         notifications = createPlatformNotifications(
           {
             readEnabled: () => existing.read().desktopNotifications !== false,
+            captureAccount: captureNotificationAccount,
             readPreferences: () => ({
               install: true,
               balance: true,
@@ -183,12 +184,12 @@ export function installPlatformSystemApi(
             // 界面缩在托盘里被关掉的，先存着，重新加载好了再发（renderer-delivery-bridge.ts）；
             // 地址到发的那一刻再看。
             openTools: renderer ? undefined : () => requestUiPage('agents'),
-            openPage: (target) => {
-              if (!renderer) return requestUiPage(notificationPages[target])
+            openPage: (target, isCurrent) => {
+              if (!renderer) return requestUiPage(notificationPages[target], isCurrent)
               const page: RendererNavigationTarget = target
-              deliverToMainRenderer('onNavigate', () => {
+              deliverNotificationClick(() => {
                 if (isTrustedOwner(owner)) owner.send(ipcEventChannels.onNavigate, page)
-              })
+              }, isCurrent)
             },
             onError: (error) => options.onError?.(error),
           },

@@ -8,6 +8,7 @@ import { checkInvoiceDraft, createInvoiceDraft, createRepeatDraft, createReplace
 import { canUseSpecialInvoice, isValidEmail, listAvailableOrders } from '../../../pages/settings/invoices/invoice-view'
 import { createProfileDraft, type InvoiceProfileDraft } from '../../../pages/settings/invoices/profile-draft'
 import type { Day } from '../../../pages/settings/records/calendar'
+import { useUnsavedText } from '../../../pages/shared/unsaved-text'
 import type { ToastMessage } from '../../../ui/Toast'
 import type { UiDomainApis } from '../../bridge'
 import { useLatestRequest } from '../../latest-request'
@@ -22,7 +23,20 @@ type InvoiceStep =
   | { readonly kind: 'request' }
   | { readonly kind: 'profiles' }
   | { readonly kind: 'email' }
-  | { readonly kind: 'profile'; readonly draft: InvoiceProfileDraft; readonly from: 'request' | 'profiles' | 'settings' }
+  | { readonly kind: 'profile'; readonly draft: InvoiceProfileDraft; readonly opened: InvoiceProfileDraft; readonly from: 'request' | 'profiles' | 'settings' }
+
+const profileFields = ['kind', 'title', 'taxId', 'address', 'phone', 'bankName', 'bankAccount', 'email', 'pasted'] as const
+
+/** 补抬头时申请弹窗暂时卸载，申请里的修改还在。只比较客户填的内容，展开月份、查看详情和校验税号都不算修改。 */
+export function unsavedInvoiceLabel(step: InvoiceStep | null, draft: InvoiceDraft | null, opened: InvoiceDraft | null): string | null {
+  if (step?.kind === 'profile' && profileFields.some((field) => step.draft[field] !== step.opened[field])) return '发票抬头'
+  const inRequest = step?.kind === 'request' || (step?.kind === 'profile' && step.from === 'request')
+  if (!inRequest || !draft || !opened) return null
+  if (draft.email !== opened.email || draft.profileId !== opened.profileId || draft.type !== opened.type) return '开票申请'
+  if (draft.selectedRefs === opened.selectedRefs) return null
+  const selected = new Set(draft.selectedRefs)
+  return selected.size !== opened.selectedRefs.length || opened.selectedRefs.some((ref) => !selected.has(ref)) ? '开票申请' : null
+}
 
 export interface InvoicesTabProps {
   readonly invoice: InvoiceApi
@@ -93,6 +107,9 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
   const [busyRequestId, setBusyRequestId] = useState<string | null>(null)
   const [step, setStep] = useState<InvoiceStep | null>(null)
   const [draft, setDraft] = useState<InvoiceDraft | null>(null)
+  const [openedDraft, setOpenedDraft] = useState<InvoiceDraft | null>(null)
+  const unsaved = unsavedInvoiceLabel(step, draft, openedDraft)
+  useUnsavedText(unsaved ?? '', unsaved !== null)
   const [submitting, setSubmitting] = useState(false)
   const submissionPending = useRef(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
@@ -110,6 +127,7 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
   }), [invoice, refreshRequests, refreshOverview])
 
   function openDraft(next: InvoiceDraft) {
+    setOpenedDraft(next)
     setDraft(next)
     setSubmitError(null)
     setOutcomeUnknown(false)
@@ -146,7 +164,7 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
 
   function editProfile(from: 'request' | 'profiles' | 'settings', next: InvoiceProfileDraft) {
     setProfileError(null)
-    setStep({ kind: 'profile', from, draft: next })
+    setStep({ kind: 'profile', from, draft: next, opened: next })
   }
 
   function requireDetails(profile: InvoiceProfile | null, from: 'request' | 'settings') {

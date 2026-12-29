@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   createDesktopNotificationController,
   getDesktopNotificationCapability,
@@ -9,8 +9,12 @@ import {
   type DesktopNotificationRuntime,
 } from './desktop-notifications'
 import type { UpdateSnapshot } from './updater'
+import { attachRendererDelivery, detachRendererDelivery, setNotificationAccount } from './platform/renderer-delivery-bridge'
 
 vi.mock('electron', () => ({ Notification: vi.fn() }))
+
+beforeEach(() => { setNotificationAccount('xm:1', () => true) })
+afterEach(() => { setNotificationAccount(null) })
 
 function update(overrides: Partial<UpdateSnapshot> = {}): UpdateSnapshot {
   return { phase: 'available', currentVersion: '0.1.31', availableVersion: '0.2.0', releaseName: null, releaseNotesText: null, checkedAt: null, progress: null, error: null, development: false, ...overrides }
@@ -70,6 +74,37 @@ describe('desktop update notification content', () => {
 })
 
 describe('notifications a feature writes itself', () => {
+  it('closes account reminders on sign-out and rechecks a queued click after focus without disturbing installs or updates', async () => {
+    const calls: string[] = []
+    const open = vi.fn()
+    const mismatch = vi.fn()
+    const sendNow = (_key: string, send: () => void) => send()
+    attachRendererDelivery(sendNow, open, mismatch)
+    const { controller, notifications } = fixture({ focusMainWindow: () => { calls.push('focus') } })
+    try {
+      setNotificationAccount('xm:1', () => true)
+      const notice = { key: 'mail:1', kind: 'task', title: '邮件提醒', body: '明日到期', onClick: () => { calls.push('mail') } } as const
+      expect(controller.notifyCustomer(notice)).toBe('requested')
+      expect(controller.notifyCustomer({ key: 'install:1', kind: 'install', title: '安装完成', body: '已安装' })).toBe('requested')
+      expect(controller.handleUpdate(update())).toBe('requested')
+      notifications[0].emit('click')
+      setNotificationAccount(null)
+      expect(notifications[0].close).toHaveBeenCalledOnce()
+      expect(notifications[1].close).not.toHaveBeenCalled()
+      expect(notifications[2].close).not.toHaveBeenCalled()
+      expect(controller.notifyCustomer(notice)).toBe('ignored')
+      setNotificationAccount('xm:2', () => true)
+      expect(controller.notifyCustomer(notice)).toBe('requested')
+      await vi.waitFor(() => expect(mismatch).toHaveBeenCalledExactlyOnceWith())
+      expect(calls).toEqual(['focus'])
+      expect(open).not.toHaveBeenCalled()
+    } finally {
+      detachRendererDelivery(sendNow)
+      controller.dispose()
+      setNotificationAccount(null)
+    }
+  })
+
   it('shows each key once and goes to the feature after bringing the window back', async () => {
     const calls: string[] = []
     const { controller, notifications, runtime } = fixture({ focusMainWindow: () => { calls.push('focus') } })

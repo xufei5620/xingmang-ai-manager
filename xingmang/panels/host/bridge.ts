@@ -32,6 +32,7 @@ export type UiWindowEvent =
       readonly type: 'page-requested'
       readonly page: UiRequestedPage
     }
+  | { readonly type: 'notification-account-mismatch' }
 
 export interface UiWindowActivity {
   readonly busy: boolean

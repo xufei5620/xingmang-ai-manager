@@ -132,7 +132,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
           return result
         } : undefined}
         nameDraft={nameDraft}
-        onNameDraftChange={setNameDraft}
+        onNameDraftChange={(draft) => setNameDraft(draft, draft !== undefined && draft !== name ? '昵称' : undefined)}
         onChangeAvatar={() => {
           setPhoto(undefined)
           setDialog('avatar')

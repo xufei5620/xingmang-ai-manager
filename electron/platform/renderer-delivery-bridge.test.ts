@@ -12,6 +12,25 @@ function attach(sink: RendererDelivery) {
 }
 
 describe('renderer delivery bridge', () => {
+  it('reports a stale click and a change during restore without opening either page', () => {
+    const held: (() => void)[] = []
+    const hold = (_key: string, send: () => void) => { held.push(send) }
+    const open = vi.fn()
+    const mismatch = vi.fn()
+    attached.push(hold)
+    attachRendererDelivery(hold, open, mismatch)
+    let current = false
+    requestUiPage('mail', () => current)
+    current = true
+    held.shift()?.()
+    expect(mismatch).toHaveBeenCalledExactlyOnceWith()
+    requestUiPage('automations', () => current)
+    current = false
+    held.shift()?.()
+    expect(mismatch).toHaveBeenCalledTimes(2)
+    expect(open).not.toHaveBeenCalled()
+  })
+
   it('drops a notification held for an old window after replacement', () => {
     const held: (() => void)[] = []
     const hold = (_key: string, send: () => void) => { held.push(send) }

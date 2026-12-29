@@ -9,25 +9,70 @@ export type RendererDelivery = (key: string, send: () => void) => void
 let sink: RendererDelivery | null = null
 type PageOpener = (page: UiRequestedPage) => void
 let openUiPage: PageOpener | undefined
+let reportMismatch: (() => void) | undefined
+
+/** 只留在主进程。换人和退出使旧通知永久失效，即使后来又切回同一账号。 */
+export interface NotificationAccount {
+  readonly generation: number
+  isCurrent(): boolean
+  onLeave(close: () => void): () => void
+}
+
+let generation = 0
+let account: (NotificationAccount & { owner: string; closeAll(): void }) | null = null
+
+export function setNotificationAccount(owner: string | null, isCurrent: () => boolean = () => false): void {
+  if ((account?.owner ?? null) === owner) return
+  const previous = account
+  const closeNotices = new Set<() => void>()
+  const next = ++generation
+  account = owner === null ? null : {
+    owner,
+    generation: next,
+    isCurrent: () => generation === next && isCurrent(),
+    onLeave(close) {
+      closeNotices.add(close)
+      return () => { closeNotices.delete(close) }
+    },
+    closeAll() {
+      for (const close of closeNotices) close()
+      closeNotices.clear()
+    },
+  }
+  previous?.closeAll()
+}
+
+export function captureNotificationAccount(): NotificationAccount | null {
+  return account?.isCurrent() ? account : null
+}
 
 export function deliverToMainRenderer(key: string, send: () => void): void {
   if (sink) sink(key, send)
   else send()
 }
 
-/** 1.0 没有经典界面的 onNavigate 通道。点开和窗口恢复之间也可能换了人或换了窗口。 */
-export function requestUiPage(page: UiRequestedPage, isCurrent?: () => boolean): void {
+/** 点击时已换人就只投递提示。窗口加载期间也可能换人，真正交给界面前再查一次。 */
+export function deliverNotificationClick(send: (open?: PageOpener) => void, isCurrent?: () => boolean): void {
   const open = openUiPage
   const deliver = sink
-  if (!open || !deliver || (isCurrent && !isCurrent())) return
-  deliver('onNavigate', () => {
-    if (deliver === sink && open === openUiPage && (!isCurrent || isCurrent())) open(page)
+  const mismatch = reportMismatch
+  const allowed = !isCurrent || isCurrent()
+  if (!allowed && !mismatch) return
+  deliverToMainRenderer('onNavigate', () => {
+    if (deliver !== sink || open !== openUiPage || mismatch !== reportMismatch) return
+    if (!allowed || (isCurrent && !isCurrent())) mismatch?.()
+    else send(open)
   })
 }
 
-export function attachRendererDelivery(next: RendererDelivery, open?: PageOpener): void {
+export function requestUiPage(page: UiRequestedPage, isCurrent?: () => boolean): void {
+  if (openUiPage) deliverNotificationClick((open) => open?.(page), isCurrent)
+}
+
+export function attachRendererDelivery(next: RendererDelivery, open?: PageOpener, mismatch?: () => void): void {
   sink = next
   openUiPage = open
+  reportMismatch = mismatch
 }
 
 export function detachRendererDelivery(previous: RendererDelivery): void {
@@ -35,4 +80,5 @@ export function detachRendererDelivery(previous: RendererDelivery): void {
   if (sink !== previous) return
   sink = null
   openUiPage = undefined
+  reportMismatch = undefined
 }

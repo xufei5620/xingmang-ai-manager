@@ -9,7 +9,7 @@ import type {
   IpcMainInvokeEvent,
   NativeTheme,
 } from 'electron'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { installPlatformSystemApi } from './install-system-api'
 import * as appearanceBridge from './appearance-change-bridge'
 import { PlatformSettingsStore } from './settings-store'
@@ -17,29 +17,31 @@ import { platformChannels } from './contract'
 import { notificationSettingsTarget } from './system-service'
 import { hostNotifier } from './host-notification-bridge'
 import { platformSystemService } from './system-service-bridge'
-import { attachRendererDelivery, detachRendererDelivery } from './renderer-delivery-bridge'
+import { attachRendererDelivery, detachRendererDelivery, setNotificationAccount } from './renderer-delivery-bridge'
 import { ipcEventChannels } from '../ipc-contract'
 import { watchMainWindowRecovery } from '../window-recovery'
 
 const roots: string[] = []
+beforeEach(() => { setNotificationAccount('xm:1', () => true) })
 afterEach(() => {
+  setNotificationAccount(null)
   for (const root of roots.splice(0))
     fs.rmSync(root, { recursive: true, force: true })
 })
 
 function notificationRuntimeFixture() {
-  const created: { title: string; body: string; click?: () => void }[] = []
+  const created: { title: string; body: string; click?: () => void; close: () => void }[] = []
   return {
     created,
     runtime: {
       supported: () => true,
       create: (options: { title: string; body: string; silent: boolean }) => {
-        const entry: { title: string; body: string; click?: () => void } = { title: options.title, body: options.body }
+        const entry: (typeof created)[number] = { title: options.title, body: options.body, close: vi.fn() }
         created.push(entry)
         return {
           on: (event: string, listener: (...args: unknown[]) => void) => { if (event === 'click') entry.click = () => listener() },
           show: () => undefined,
-          close: () => undefined,
+          close: entry.close,
           removeAllListeners: () => undefined,
         }
       },
@@ -233,6 +235,85 @@ describe('additional sandbox preload registration', () => {
 })
 
 describe('host activity notifications', () => {
+  it.each([
+    { activity: 'balance', eventKey: 'balance' },
+    { activity: 'spend', eventKey: 'spend', detail: { cents: 400, multiple: 5 } },
+    { activity: 'announcement', eventKey: 'promo:spring' },
+    { activity: 'announcement', eventKey: 'notice' },
+    { activity: 'task', eventKey: 'chat:a' },
+    { terminal: { tool: 'claude', event: 'failed', reason: 'billing' }, eventKey: 'terminal' },
+    { terminal: { tool: 'codex', event: 'finished' }, eventKey: 'finished' },
+    { event: 'paymentSettled', eventKey: 'payment' },
+  ] as const)('closes $eventKey for the old account and never opens it under another account', async (request) => {
+    const notices = notificationRuntimeFixture()
+    const { app, window, dispose } = installFixture(notices.runtime, undefined, false)
+    Object.assign(window, { isMinimized: () => false, show: vi.fn(), focus: vi.fn() })
+    app.emit('browser-window-created', {}, window as unknown as BrowserWindow)
+    await Promise.resolve()
+    const held: (() => void)[] = []
+    const hold = (_key: string, send: () => void) => { held.push(send) }
+    const open = vi.fn()
+    const mismatch = vi.fn()
+    attachRendererDelivery(hold, open, mismatch)
+    try {
+      setNotificationAccount('xm:1', () => true)
+      expect(hostNotifier()(request)).toBe('requested')
+      const notice = notices.created[0]
+      setNotificationAccount('xm:1', () => true)
+      expect(notice.close).not.toHaveBeenCalled()
+      setNotificationAccount('api:1', () => true)
+      expect(notice.close).toHaveBeenCalledOnce()
+      // The OS may already have dispatched a click before we closed its notification.
+      notice.click!()
+      expect(mismatch).not.toHaveBeenCalled()
+      for (const send of held) send()
+      expect(open).not.toHaveBeenCalled()
+      expect(mismatch).toHaveBeenCalledExactlyOnceWith()
+      expect(hostNotifier()(request)).toBe('requested')
+      setNotificationAccount(null)
+      expect(notices.created[1].close).toHaveBeenCalledOnce()
+    } finally {
+      detachRendererDelivery(hold)
+      dispose()
+      setNotificationAccount(null)
+    }
+  })
+
+  it('checks payment clicks again at delivery even after switching away and back, preserving global notices', async () => {
+    const notices = notificationRuntimeFixture()
+    const { app, window, dispose } = installFixture(notices.runtime, undefined, false)
+    Object.assign(window, { isMinimized: () => false, show: vi.fn(), focus: vi.fn() })
+    app.emit('browser-window-created', {}, window as unknown as BrowserWindow)
+    await Promise.resolve()
+    const held: (() => void)[] = []
+    const hold = (_key: string, send: () => void) => { held.push(send) }
+    const open = vi.fn()
+    const mismatch = vi.fn()
+    attachRendererDelivery(hold, open, mismatch)
+    try {
+      setNotificationAccount('xm:1', () => true)
+      expect(hostNotifier()({ event: 'paymentSettled', eventKey: 'p1' })).toBe('requested')
+      expect(hostNotifier()({ activity: 'cliUpdate', eventKey: 'tools' })).toBe('requested')
+      notices.created[0].click!()
+      notices.created[1].click!()
+      setNotificationAccount('xm:2', () => true)
+      setNotificationAccount('xm:1', () => true)
+      for (const send of held.splice(0)) send()
+      expect(open.mock.calls).toEqual([['agents']])
+      expect(mismatch).toHaveBeenCalledOnce()
+      expect(notices.created[1].close).not.toHaveBeenCalled()
+      expect(hostNotifier()({ activity: 'cliUpdate', eventKey: 'tools' })).toBe('duplicate')
+      expect(hostNotifier()({ event: 'paymentSettled', eventKey: 'p2' })).toBe('requested')
+      notices.created[2].click!()
+      for (const send of held.splice(0)) send()
+      expect(open.mock.calls).toEqual([['agents'], ['recharge']])
+    } finally {
+      detachRendererDelivery(hold)
+      dispose()
+      setNotificationAccount(null)
+    }
+  })
+
   it('opens the matching 1.0 page after restore without calling the classic renderer', async () => {
     const notifications = notificationRuntimeFixture()
     const { app, window, contents, dispose } = installFixture(notifications.runtime, undefined, false)

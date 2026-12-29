@@ -535,6 +535,18 @@ describe('ui-services bootstrap host', () => {
     expect(retrySignIn).toHaveBeenCalledTimes(3)
   })
 
+  it('tells the window about an old notification without sending any account or page details', async () => {
+    const dir = await makeTempUserDataDir()
+    const { host } = createHostHarness(dir, '1.0', true)
+    const events: UiWindowEvent[] = []
+    host.windowService!.subscribe((event) => events.push(event))
+    host.notificationAccountMismatch()
+    expect(events).toEqual([{ type: 'notification-account-mismatch' }])
+    host.dispose()
+    host.notificationAccountMismatch()
+    expect(events).toHaveLength(1)
+  })
+
   it('saves the theme choice, reports it back, and never hands a link failure to the page', async () => {
     const dir = await makeTempUserDataDir()
     let choice: 'light' | 'dark' | 'auto' = 'light'

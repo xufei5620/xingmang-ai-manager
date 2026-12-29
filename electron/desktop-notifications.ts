@@ -1,6 +1,7 @@
 import { Notification, type NotificationConstructorOptions } from 'electron'
 import { describeUpdateDiskShortfall } from './disk-space-copy'
 import type { PlatformNotificationKind } from './platform/contract'
+import { captureNotificationAccount, deliverNotificationClick } from './platform/renderer-delivery-bridge'
 import { uiPageNames } from './ui-page-names'
 import type { UpdateSnapshot } from './updater'
 
@@ -175,10 +176,12 @@ export function createDesktopNotificationController(
   const customerTimes: { readonly at: number; readonly topic: string }[] = []
   let customerLimited = false
   /** 按说的是哪件事记，不按编号。 */
-  const customerActive = new Map<string, DesktopNotificationHandle>()
+  const customerActive = new Map<string, { notification: DesktopNotificationHandle; forget?: () => void }>()
   const closeCustomer = (topic: string) => {
-    const notification = customerActive.get(topic)
-    if (!notification) return
+    const active = customerActive.get(topic)
+    if (!active) return
+    const { notification, forget } = active
+    forget?.()
     customerActive.delete(topic)
     notification.removeAllListeners()
     try { notification.close() } catch (error) { report(error) }
@@ -267,7 +270,12 @@ export function createDesktopNotificationController(
       try {
         if (!options.readEnabled()) return 'ignored'
         if (!getDesktopNotificationCapability(runtime).supported) return 'unsupported'
-        const { key, topic = key } = notice
+        const global = notice.kind === 'install' || notice.kind === 'cliUpdate'
+        const account = global ? undefined : captureNotificationAccount()
+        if (account === null) return 'ignored'
+        const scope = account ? `${account.generation}:` : 'global:'
+        const key = scope + notice.key
+        const topic = scope + (notice.topic ?? notice.key)
         if (customerSeen.has(key)) return 'duplicate'
         // 用只增不减的计时：客户把电脑时间往回调，也不会一直说到上限了。
         const now = performance.now()
@@ -283,13 +291,15 @@ export function createDesktopNotificationController(
         closeCustomer(topic)
         while (customerActive.size >= 4) closeCustomer(customerActive.keys().next().value!)
         const notification = runtime.create({ title: notice.title.slice(0, 80), body: notice.body.slice(0, 240), silent: true, urgency: 'normal', ...(options.iconPath ? { icon: options.iconPath } : {}) })
-        customerActive.set(topic, notification)
+        const forget = account?.onLeave(() => closeCustomer(topic))
+        customerActive.set(topic, { notification, forget })
         customerSeen.add(key)
         while (customerSeen.size > 256) customerSeen.delete(customerSeen.values().next().value!)
         const spent = { at: now, topic }
         if (!counted) customerTimes.push(spent)
         const release = (): boolean => {
-          if (customerActive.get(topic) !== notification) return false
+          if (customerActive.get(topic)?.notification !== notification) return false
+          forget?.()
           customerActive.delete(topic)
           notification.removeAllListeners()
           return true
@@ -304,7 +314,17 @@ export function createDesktopNotificationController(
         }
         notification.on('click', () => {
           if (disposed) return
-          void Promise.resolve().then(async () => { await options.focusMainWindow(); if (!disposed) await notice.onClick?.() }).catch(report)
+          const allowed = !account || account.isCurrent()
+          void Promise.resolve().then(async () => {
+            if (disposed) return
+            await options.focusMainWindow()
+            if (disposed) return
+            if (!account) return notice.onClick?.()
+            deliverNotificationClick(() => {
+              if (disposed) return
+              try { void Promise.resolve(notice.onClick?.()).catch(report) } catch (error) { report(error) }
+            }, () => allowed && account.isCurrent())
+          }).catch(report)
         })
         notification.on('close', () => { release() })
         notification.on('failed', (_event, message) => failed(new Error(typeof message === 'string' ? message.slice(0, 500) : '系统通知显示失败')))

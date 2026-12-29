@@ -10,11 +10,37 @@ function mount({ bridge }: FakeBridge, scheduleReadyFrame = (draw: () => void) =
   const view = { state: createInitialHostState() as HostUiState }
   const chat = { disconnect: vi.fn(), connect: vi.fn(() => chat.disconnect), signIn: vi.fn(), catalogSettled: vi.fn(async () => undefined), noteBalance: vi.fn(), unsent: false, listeners: new Set<() => void>(), subscribe(listener: () => void) { chat.listeners.add(listener); return () => { chat.listeners.delete(listener) } }, hasUnsentWords: () => chat.unsent }
   const pages: string[] = []
-  const session = mountHostSession(bridge, { updateState: (updater) => { view.state = updater(view.state) }, chat, scheduleReadyFrame, onPageRequested: (page) => { pages.push(page) } })
+  const session = mountHostSession(bridge, { updateState: (updater) => { view.state = updater(view.state) }, chat, scheduleReadyFrame, onPageRequested: (page, opened) => { pages.push(page); opened?.() } })
   return { view, chat, session, pages }
 }
 
 describe('host session', () => {
+  it('reports a notification for another account without navigating or changing window state', async () => {
+    const fake = createFakeBridge()
+    const requested = vi.fn()
+    const mismatch = vi.fn()
+    const updateState = vi.fn()
+    const session = mountHostSession(fake.bridge, { updateState, onPageRequested: requested, onNotificationAccountMismatch: mismatch })
+    await settle()
+    updateState.mockClear()
+    fake.emit.window({ type: 'notification-account-mismatch' })
+    expect(mismatch).toHaveBeenCalledOnce()
+    expect(requested).not.toHaveBeenCalled()
+    expect(updateState).not.toHaveBeenCalled()
+    session.dispose()
+  })
+
+  it('leaves no pending diagnosis when the host cannot leave the current page', async () => {
+    const fake = createFakeBridge()
+    const requested = vi.fn()
+    const session = mountHostSession(fake.bridge, { updateState: () => undefined, onPageRequested: requested })
+    await settle()
+    fake.emit.window({ type: 'page-requested', page: 'help' })
+    expect(requested).toHaveBeenCalledTimes(1)
+    expect(diagnosisRequest.take()).toBeNull()
+    session.dispose()
+  })
+
   it('opens diagnostics inside help once for a system notification', async () => {
     const fake = createFakeBridge()
     const { pages, session } = mount(fake)

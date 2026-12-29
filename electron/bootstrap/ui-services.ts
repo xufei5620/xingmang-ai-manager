@@ -152,6 +152,7 @@ export interface UiServicesHost {
   onThemeChanged(theme: 'light' | 'dark'): void
   /** 托盘、系统通知点了要打开某一页。界面没在时由调用的一方等它回来再发。 */
   requestPage(page: UiRequestedPage): void
+  notificationAccountMismatch(): void
   onOnline(): void
   /** 换了线路要重开工具、Codex 的对话太大：可能有新的话要告诉客户。 */
   onToolNotice(): void
@@ -373,6 +374,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       attachWindow: noOpUnsubscribe,
       onThemeChanged: noOpUnsubscribe,
       requestPage: noOpUnsubscribe,
+      notificationAccountMismatch: noOpUnsubscribe,
       onOnline: noOpUnsubscribe,
       onToolNotice: noOpUnsubscribe,
       onResumed: noOpUnsubscribe,
@@ -716,6 +718,9 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     },
     requestPage(page) {
       emitWindowEvent({ type: 'page-requested', page })
+    },
+    notificationAccountMismatch() {
+      emitWindowEvent({ type: 'notification-account-mismatch' })
     },
     onResumed() {
       domains?.onResumed()
