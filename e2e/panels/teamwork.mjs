@@ -195,9 +195,9 @@ export default function register({ check, open, visit }) {
     await page.keyboard.press('Escape')
     await field.fill('这句话怎么改？')
     await field.press('Enter')
-    // 这个夹具只接了分工，普通对话由假主程序明确回「尚未接入」。
-    await page.getByText('当前版本尚未接入', { exact: true }).waitFor()
-    assert.deepEqual(await page.evaluate(() => window.appsHost.calls), [['teamwork', original]])
+    // 夹具里新建普通对话一律回「不能发送」：走到这一步，说明没有再当成分工交出去。
+    await page.getByText('预览不能发送', { exact: true }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.appsHost.calls), [['teamwork', original], ['createConversation']])
   })
 
   check('teamwork creation survives leaving the page and opens the submitted task only once', async (page) => {
