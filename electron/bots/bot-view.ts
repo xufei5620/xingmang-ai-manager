@@ -30,6 +30,7 @@ export interface ViewContext extends FolderGuardContext, SummaryContext {
 const stopLabels: Readonly<Record<CompanionStopReason, readonly [status: string, attention: string]>> = {
   customer: ['已停止', ''],
   'insufficient-balance': ['余额不足', '余额不足，充值后继续'],
+  'subscription-limit': ['订阅额度暂不可用', '订阅额度暂不可用，已暂停'],
   'failed-repeatedly': ['3 次未完成，已暂停', '连续 3 次未完成，已暂停'],
   'ran-too-long': ['运行满 1 小时', '运行满 1 小时，已暂停'],
   'ai-unavailable': ['所选 AI 暂不可用', '所选 AI 暂不可用，已暂停'],

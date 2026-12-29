@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { readModelFailure } from './mail-ai'
 import { parseMailReport, type StoredReport } from './mail-records'
 import { mailboxA, mailboxB, mailRules, storedConclusion, storedMail, storedReport } from './mail-records.test-support'
 import {
@@ -118,6 +119,15 @@ describe('choosing what to send', () => {
 describe('writing down the result', () => {
   const batch = [storedMail('1'), storedMail('2')]
   const report = storedReport({ mails: [...batch, storedMail('3', { state: 'done', conclusion: storedConclusion() })] })
+
+  it.each([['subscription-limit', 'subscription-limit'], ['unavailable', 'model-unavailable']])('keeps a refused mail batch for manual retry without a top-up for %s', (reason, status) => {
+    const refused = readModelFailure({ kind: 'rejected', reason }, true)
+    const stopped = applyModelFailure(markSent(report, batch), batch, refused)
+    expect(stopped.status).toBe(status)
+    expect(parseMailReport(stopped)).toEqual(stopped)
+    expect(stopped.mails.map(({ state }) => state)).toEqual(['waiting', 'waiting', 'done'])
+    expect(resolveFailedStatus(readModelFailure({ kind: 'unknown', reason }, true))).toBe('result-unknown')
+  })
 
   it('marks what it could not conclude instead of leaving it out', () => {
     const { mails, status } = applyConclusions(markSent(report, batch), batch, [{ bucket: 'due', summary: '周五前报价', quote: '请在周五下班前提供报价', deadline: '周五下班前', replies: ['可以'], scam: null }, null])

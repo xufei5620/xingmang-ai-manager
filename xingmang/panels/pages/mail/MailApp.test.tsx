@@ -133,6 +133,19 @@ describe('MailApp', () => {
     expect(html).toContain('杂志申请刊登茶碗照片')
   })
 
+  it('keeps the mail report off the top-up path when the model or subscription cannot be used', () => {
+    const html = drawStopped({ status: 'model-unavailable', rerun: { kind: 'any-model', mayHaveCharged: false } })
+    expect(html).toContain('暂时无法使用')
+    expect(html).not.toMatch(/余额不足|去充值|订阅额度/)
+    const subscription = drawStopped({ status: 'subscription-limit', rerun: { kind: 'any-model', mayHaveCharged: false } })
+    expect(subscription).toContain('订阅额度暂不可用')
+    expect(subscription).toContain('检查订阅')
+    expect(subscription).not.toMatch(/余额不足|去充值/)
+    const previous = drawStopped({ status: 'subscription-limit', rerun: { kind: 'any-model', mayHaveCharged: true } })
+    expect(previous).toContain('订阅额度暂不可用')
+    expect(previous).toContain('上次分析可能已扣费')
+  })
+
   it('never offers another model when the balance ran out or the charge is unknown', () => {
     const balance = drawStopped({ status: 'insufficient-balance', rerun: { kind: 'same-model', mayHaveCharged: false } })
     expect(balance).toContain('去充值')

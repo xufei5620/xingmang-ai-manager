@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { createFakeMailbox, encodeWord } from './mailbox-server.test-support'
+import { buildMailMessages } from './mail-notices'
 import {
   addressOf, answerNormally, codeOf, createFakeDisk, createMailBench, credential, digestAnswer, leaseA, leaseB, mailFrom, nextRequestId, unwrap, type MailBench, type MailBenchOptions,
 } from './mail-service.test-support'
@@ -836,6 +837,33 @@ describe('what the model said', () => {
 })
 
 describe('when the model does not answer', () => {
+  it('retains a subscription refusal after reopening, without a top-up or a second request', async () => {
+    const bench = await createConnected()
+    bench.model.answer = () => ({ kind: 'rejected', reason: 'subscription-limit' })
+    const { reportId } = await bench.accept()
+    expect(bench.model.calls).toHaveLength(1)
+    await bench.service.dispose()
+    const reopened = await createMailBench({ disk: bench.disk, now: bench.clock })
+    expect(unwrap(await reopened.service.getReport({ reportId }))).toMatchObject({
+      status: 'subscription-limit', receivedCount: 2, rerun: { kind: 'any-model', mayHaveCharged: false },
+    })
+    const messages = buildMailMessages(await reopened.service.readNotices())
+    expect(messages.some(({ detail }) => detail.includes('订阅额度'))).toBe(true)
+    expect(JSON.stringify(messages)).not.toMatch(/充值|余额不足/)
+    expect(reopened.model.calls).toHaveLength(0)
+  })
+
+  it('identifies the subscription refusal when drafting an answer without suggesting a top-up', async () => {
+    const bench = await createConnected(1)
+    await bench.accept()
+    const { ref } = await mailOf(bench, '茶杯 1')
+    bench.model.answer = () => ({ kind: 'rejected', reason: 'subscription-limit' })
+    const result = await bench.service.draftReply({ ...ref, source: { instruction: '好的' } })
+    expect(result).toMatchObject({ ok: false, error: { code: 'SUBSCRIPTION_LIMIT', customerMessage: expect.stringContaining('订阅额度') } })
+    expect(JSON.stringify(result)).not.toMatch(/topup|充值/)
+    expect(bench.model.calls).toHaveLength(2)
+  })
+
   it('stops after one request and asks the customer', async () => {
     for (const [answer, status, rerun] of [
       [{ kind: 'rejected', reason: 'insufficient-balance' }, 'insufficient-balance', { kind: 'same-model', mayHaveCharged: false }],

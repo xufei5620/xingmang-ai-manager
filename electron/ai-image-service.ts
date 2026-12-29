@@ -21,7 +21,8 @@ import type { AiOperationProgressObserver, AiOperationProgressStage } from './ai
 import { readRelayRequestId, reportRelayAnswer, reportRelayDispatch } from './relay-request-id'
 import { observeAiOperation, type AiOperationStartedObserver } from './ai-operation-lifecycle'
 import { networkFailureMessages } from './network-failure'
-import { classifyRelayQuotaFailure, classifySub2apiBillingFailure, extractRelayErrorDetail, relayQuotaFailureMessages } from './relay-quota-failure'
+import { extractRelayErrorDetail } from './relay-quota-failure'
+import { AiRequestQuotaError, resolveAiRequestQuota } from './ai-request-quota'
 import { unsentRequestFailure } from './relay-line-fetch'
 
 const DEFAULT_TIMEOUT_MS = 320_000
@@ -234,9 +235,14 @@ const imageModerationPattern = /content_policy_violation|moderation_blocked|safe
 // 客户换了尺寸照样失败。只认带「文件」或字节单位的说法：尺寸不对的原话写的是 1024x1024 这类，不带 MB。
 const referenceTooLargePattern = /\bfile\b[^.]{0,40}\b(?:size|large|limit)|\d+(?:\.\d+)?\s*(?:mb|kb|mib|kib|bytes)\b|payload too large|entity too large|文件[^。]{0,10}(?:过大|太大|超过)|图片[^。]{0,6}(?:过大|太大)/i
 
-// `evidence` carries the error code next to the message; it is only matched,
-// never shown, because `detail` alone is what may reach the screen below.
-function imageRequestFailure(status: number, detail: string, evidence = detail): Error {
+// Both the code and the text are evidence only. An unexpected reply can even
+// quote one of our own prompts, so only locally authored messages reach the UI.
+function imageRequestFailure(status: number, payload?: unknown, backend?: 'new-api' | 'sub2api'): Error {
+  const error = payload && typeof payload === 'object'
+    ? (payload as { error?: { message?: unknown }; message?: unknown })
+    : {}
+  const detail = safeUpstreamMessage(error.error?.message ?? error.message)
+  const evidence = extractRelayErrorDetail(payload)
   const normalized = detail.toLowerCase()
   if (status >= 400 && status < 500 && imageModerationPattern.test(`${detail} ${evidence}`)) {
     return new Error('本次描述或参考图未通过安全审核，未生成图片。请调整描述或更换图片后重试。')
@@ -250,14 +256,14 @@ function imageRequestFailure(status: number, detail: string, evidence = detail):
   if (status === 400 && normalized.includes('quality')) {
     return new Error('当前模型不支持这个画质档位，请更换画质后重试')
   }
-  const quota = classifyRelayQuotaFailure(status, `${detail} ${evidence}`)
-  if (quota) return new Error(relayQuotaFailureMessages[quota])
+  const quota = resolveAiRequestQuota(status, payload, backend)
+  if (quota) return new AiRequestQuotaError(quota)
   if (status === 403 && /access to model|permission|forbidden|无权限/.test(normalized)) {
     return new Error('当前账号暂无该生图模型权限，请切换其他模型')
   }
   if (status === 429) return new Error('生图服务繁忙，请稍后重试')
   if (status >= 500) return new Error('生图服务暂时不可用，请稍后重试')
-  return new Error(detail || `生图失败，服务返回 ${status}`)
+  return new Error('生图请求未被接受，请检查生成设置后重试')
 }
 
 /**
@@ -478,26 +484,19 @@ export function createAiImageService(options: {
           })
         } catch {
           if (signal.aborted) throw signal.reason
-          if (!response.ok && response.status < 500) throw imageRequestFailure(response.status, '')
+          if (!response.ok && response.status < 500) throw imageRequestFailure(response.status)
           throw ambiguousImageSubmission()
         }
         let payload: unknown
         try {
           payload = JSON.parse(bytes.toString('utf8')) as unknown
         } catch {
-          if (!response.ok && response.status < 500) throw imageRequestFailure(response.status, '')
+          if (!response.ok && response.status < 500) throw imageRequestFailure(response.status)
           throw ambiguousImageSubmission()
         }
         if (!response.ok) {
-          const error = payload && typeof payload === 'object'
-            ? (payload as { error?: { message?: unknown }; message?: unknown })
-            : {}
-          const detail = safeUpstreamMessage(error.error?.message ?? error.message)
           if (response.status >= 500) throw ambiguousImageSubmission()
-          // 历史账号站提交前计费复查没过回 403「insufficient balance」，以前英文原话直接上屏（#1240）。
-          const billing = options.backend === 'sub2api' && response.status === 403 ? classifySub2apiBillingFailure(payload) : null
-          if (billing) throw new Error(relayQuotaFailureMessages[billing])
-          throw imageRequestFailure(response.status, detail, extractRelayErrorDetail(payload))
+          throw imageRequestFailure(response.status, payload, options.backend)
         }
         let entries: ReturnType<typeof responseEntries>
         try {

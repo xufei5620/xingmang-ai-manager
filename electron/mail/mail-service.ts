@@ -172,6 +172,7 @@ function toFailure({ kind, reason }: MailModelFailure): MailFailure {
   if (kind === 'unknown') return new MailFailure('RESULT_UNKNOWN', '未收到结果，可能已扣费。再次点击将重新发送并扣费。')
   switch (reason) {
     case 'insufficient-balance': return new MailFailure('INSUFFICIENT_BALANCE', '余额不足，请充值后重试', { actionHint: 'topup' })
+    case 'subscription-limit': return new MailFailure('SUBSCRIPTION_LIMIT', '订阅额度暂不可用，请检查订阅或调整扣费方式')
     case 'unavailable': return new MailFailure('MODEL_UNAVAILABLE', '所选模型暂时无法使用，请在设置中更换')
     case 'signed-out': return new MailFailure('UNAUTHENTICATED', '登录已失效，请重新登录', { actionHint: 'sign-in' })
     default: return new MailFailure('MODEL_BUSY', '服务繁忙，请稍后重试', { retryable: true })

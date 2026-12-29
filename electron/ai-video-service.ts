@@ -22,7 +22,8 @@ import type { AiOperationProgressObserver, AiOperationProgressUpdate } from './a
 import { reportRelayAnswer, reportRelayDispatch } from './relay-request-id'
 import { aiVideoDiskFullMessage, aiVideoTaskRecordLostPrefix, aiVideoUnconfirmedSubmissionMessage } from './ai-video-submission'
 import { isServiceUnavailableResponse, networkFailureMessages } from './network-failure'
-import { classifyRelayQuotaFailure, relayQuotaFailureMessages } from './relay-quota-failure'
+import { AiRequestQuotaError, resolveAiRequestQuota } from './ai-request-quota'
+import { matchRelayQuotaFailureMessage } from './relay-quota-failure'
 import { unsentRequestFailure } from './relay-line-fetch'
 import { classifyStorageFailure } from './startup-failure'
 import { routeRecoveryVideos, type RecoveryVideoOptions } from './recovery-video-router'
@@ -183,15 +184,18 @@ function safeUpstreamMessage(value: unknown): string {
 
 function videoRequestFailure(
   status: number,
-  detail: string,
+  payload: Record<string, unknown> | undefined,
   retryAfter?: string | null,
   provider?: VideoModelProvider,
 ): Error {
+  const detail = payload ? errorDetail(payload) : ''
   if (provider === 'minimax-h3' && /invalid\s+url\s*\(\s*post\b.*(?:video_generation|\[本地路径\])/i.test(detail)) {
     return new Error('MiniMax 视频渠道协议配置错误：当前渠道仍在使用旧 Hailuo 接口，请管理员改为 Sora/OpenAI Video 透传后重试；本次未创建任务')
   }
-  const quota = classifyRelayQuotaFailure(status, detail)
-  if (quota) return new Error(relayQuotaFailureMessages[quota])
+  // 视频只在星芒账号站开放。保留嵌套消息供辨认，不能拿它冒充站点自己的拒单。
+  const quota = resolveAiRequestQuota(status, payload, 'new-api', detail)
+  if (quota) return new AiRequestQuotaError(quota)
+  if (matchRelayQuotaFailureMessage(detail) === 'balance') return new Error('视频请求未被接受，请检查生成设置后重试')
   if (status === 403) return new Error('当前账号暂无该视频模型权限，请切换其他模型')
   if (status === 413) return new Error('视频参考素材超过接口大小限制，请压缩或减少素材后重试')
   if (status === 422) return new Error(detail ? `视频参数或参考素材不合法：${detail}` : '视频参数或参考素材不合法，请检查生成模式和素材数量')
@@ -690,7 +694,7 @@ function createVideoQueue(options: AiVideoServiceOptions) {
       } catch (error) {
         if (guard.signal.aborted) throw error
       }
-      const failure = videoRequestFailure(response.status, payload ? errorDetail(payload) : '', response.headers.get('retry-after'))
+      const failure = videoRequestFailure(response.status, payload, response.headers.get('retry-after'))
       if (!payload || response.status >= 500 || response.status === 408 || response.status === 429
         || isServiceUnavailableResponse({ status: response.status, json: true, headers: response.headers })) throw failure
       throw new VideoPollRejected(failure.message)
@@ -823,7 +827,7 @@ function createVideoQueue(options: AiVideoServiceOptions) {
               return {}
             })
             assertCurrent?.()
-            throw videoRequestFailure(response.status, errorDetail(payload), response.headers.get('retry-after'))
+            throw videoRequestFailure(response.status, payload, response.headers.get('retry-after'))
           }
           const declaredType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
           if (declaredType && declaredType !== 'video/mp4' && declaredType !== 'application/octet-stream') {
@@ -1237,14 +1241,14 @@ function createVideoQueue(options: AiVideoServiceOptions) {
       if (!payload) {
         if (!response.ok && response.status < 500) {
           await forgetSubmission()
-          throw videoRequestFailure(response.status, '', response.headers.get('retry-after'))
+          throw videoRequestFailure(response.status, payload, response.headers.get('retry-after'))
         }
         throw await unclearSubmission()
       }
       if (!response.ok) {
         if (response.status >= 500) throw await unclearSubmission()
         await forgetSubmission()
-        throw videoRequestFailure(response.status, errorDetail(payload), response.headers.get('retry-after'), capability.provider)
+        throw videoRequestFailure(response.status, payload, response.headers.get('retry-after'), capability.provider)
       }
       let taskId: string
       try {
