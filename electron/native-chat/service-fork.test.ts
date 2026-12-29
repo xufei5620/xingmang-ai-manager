@@ -71,6 +71,43 @@ describe('continuing after the project folder was lost', () => {
     expect((await f.store.read(account)).conversations[0]).toEqual(f.original)
   })
 
+  it.each([false, true])('forks a new question from the original once after using a copy (moved again: %s)', async again => {
+    const f = await movedProject()
+    await f.refuse()
+    const first = take(await f.fork())
+    if (!first.forked) throw new Error('missing first copy')
+    // The panel assigns a separate request number when actually sending on the copy.
+    take(await f.send(first.forkedSessionRef, 'copy-first'))
+    await f.idle()
+    const before = (await f.store.read(account)).conversations
+    await f.refuse()
+    expect(await f.fork()).toMatchObject({ error: { code: 'BACKEND_GUARD_BLOCKED' } })
+
+    if (again) {
+      const next = f.target.projectPath + '-again'
+      renameSync(f.target.projectPath, next)
+      take(await f.chat.hosted.grantFolder(next))
+      f.target.projectPath = next
+    }
+    const nextQuestion = () => f.send(f.conversationId, 'next-question')
+    expect(await nextQuestion()).toMatchObject({ error: { code: 'PROJECT_FOLDER_NOT_FOUND' } })
+    const second = take(await f.fork())
+    if (!second.forked) throw new Error('missing next copy')
+    expect(second.forkedSessionRef).not.toBe(first.forkedSessionRef)
+    expect(await nextQuestion()).toMatchObject({ error: { code: 'PROJECT_FOLDER_NOT_FOUND' } })
+    expect(take(await f.fork())).toEqual(second)
+    expect(f.beginTurn).toHaveBeenCalledTimes(2)
+    expect((await f.read(second.forkedSessionRef)).messages).toContainEqual(f.prior)
+    take(await f.send(second.forkedSessionRef, 'copy-next'))
+    await f.idle()
+    expect(await f.fork()).toMatchObject({ error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    expect(f.beginTurn).toHaveBeenCalledTimes(3)
+    expect((await f.store.read(account)).conversations).toEqual([...before, expect.objectContaining({
+      conversationId: second.forkedSessionRef, projectPath: f.target.projectPath,
+      receipts: [expect.objectContaining({ requestId: 'copy-next' })],
+    })])
+  })
+
   it.each(['codex', 'claude', 'dsh'] as const)('gives an empty %s chat a new binding without opening a tool', async providerId => {
     const f = await movedProject(providerId, 'empty')
     await f.refuse()

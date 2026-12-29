@@ -84,6 +84,8 @@ export interface ConversationForkSource {
   lease: UiAccountLease
   reason: 'occupied' | 'missing-folder'
   nativeSessionId: string | null
+  /** The original refusal and the eventual send on the copy have different request IDs. */
+  requestId?: string
   selection?: ServicePreferences
   copy?: { conversationId: string; nativeSessionId: string | null; projectPath: string; folderIdentity: string | null }
   forkedId?: string
@@ -582,8 +584,9 @@ function begin(
           !stopping && !dispatched && !unconfirmed && toolClosed && scope.isCurrent(lease)) {
         const previous = forks.get(room)
         const { nativeSessionId } = room.record
-        if (previous?.reason !== 'missing-folder' || previous.lease !== lease || previous.nativeSessionId !== nativeSessionId) {
-          forks.set(room, { reason: 'missing-folder', lease, nativeSessionId })
+        if (previous?.reason !== 'missing-folder' || previous.lease !== lease ||
+            previous.nativeSessionId !== nativeSessionId || previous.requestId !== requestId) {
+          forks.set(room, { reason: 'missing-folder', lease, nativeSessionId, requestId })
         }
       }
       throw unconfirmed || cause instanceof UnconfirmedSend ? new UnconfirmedSend() : new ServiceFault(dispatched ? error : describeUnsent(error))

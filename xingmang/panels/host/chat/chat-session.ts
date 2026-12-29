@@ -75,7 +75,7 @@ export interface OpenConversation {
   /** 重选期间菜单只改原句，不动下一句的权限。 */
   selectingRetry?: boolean
   /** replacementId 只属于这一句。尚未查过是 undefined，查过但没有可用目录是 null。 */
-  outgoing?: OutgoingMessage & { retrySlots?: readonly RetrySlot[]; refusedModel?: string; replacementId?: string | null }
+  outgoing?: OutgoingMessage & { retrySlots?: readonly RetrySlot[]; refusedModel?: string; replacementId?: string | null; retryFolder?: boolean }
   /** 正在为未发出的这句新开对话，原处仍可接着写下一句。 */
   forking?: boolean
   /** 跟着 `outgoing` 一起的附件，再点一次发送还是这几个。 */
@@ -595,12 +595,18 @@ export function createChatSession(options: ChatSessionOptions) {
     return buffer
   }
 
-  // 占用的判断只在这一次登录里有效。保留原句和编号，等客户重试后再判断能不能接续。
+  // 占用和目录的判断只在这一次登录里有效。重新发送要用原句的选项和编号，不能带走下一句。
   function expireFork(id: string) {
-    const outgoing = conversation(id)?.outgoing
-    if (outgoing?.status.kind === 'blocked' && outgoing.status.code === 'CONVERSATION_IN_USE') {
-      patch(id, current => ({ ...current, outgoing: { ...outgoing, status: { kind: 'unsent' } } }))
-    }
+    const view = conversation(id)
+    const outgoing = view?.outgoing
+    if (outgoing?.status.kind !== 'blocked') return
+    const retryFolder = outgoing.status.code === 'PROJECT_FOLDER_NOT_FOUND' && view?.detail?.projectFolder.isDefaultWorkspace === false
+    if (!retryFolder && outgoing.status.code !== 'CONVERSATION_IN_USE') return
+    patch(id, current => ({
+      ...current,
+      retryChoice: current.retryChoice ?? ledgers.get(id)?.choice,
+      outgoing: { ...outgoing, replacementId: undefined, retryFolder, status: { kind: 'unsent' } },
+    }))
   }
 
   function expireForks() {
@@ -1030,9 +1036,11 @@ export function createChatSession(options: ChatSessionOptions) {
     try {
       const result = await ask(() => chat.forkConversationToCli({ conversationId: id, ...(replacementId !== undefined && { replacementId }) }))
       if (!current()) return
-      if (replacementId === undefined && !result.ok && result.error.code === 'UNSUPPORTED') {
+      if (source.providerId === 'codex' && !result.ok && result.error.code === 'UNSUPPORTED') {
         expireFork(id)
-        return failed('请在原对话点「重新发送」，确认是否仍被占用')
+        return failed(replacementId === undefined
+          ? '请在原对话点「重新发送」，确认是否仍被占用'
+          : '请在原对话点「重新发送」，重新核对项目文件夹')
       }
       if (!result.ok) return failed(result.error.customerMessage)
       if (!result.data.forked) return failed(result.data.customerMessage)
@@ -1119,7 +1127,7 @@ export function createChatSession(options: ChatSessionOptions) {
     const outgoingRepeats = keepBaseline ? view.outgoingRepeats : countRepeats(view.detail, text)
     ledgers.set(id, { ...ledger, choice })
     inFlight.add(id)
-    if (view.outgoing?.status.kind === 'blocked' && view.outgoing.status.code === 'PROJECT_FOLDER_NOT_FOUND') retryingFolder.add(id)
+    if (view.outgoing?.retryFolder || (view.outgoing?.status.kind === 'blocked' && view.outgoing.status.code === 'PROJECT_FOLDER_NOT_FOUND')) retryingFolder.add(id)
     const returned = previous ? { heldQuestions: [...view.heldQuestions ?? [], previous] } : keepUnsent({ ...view, ...composer }, text, attachments, skills)
     if (returned && !previous) {
       // 说不准的那一句可能已经到了、扣过钱，不能说成没发送，客户会照着再发一遍。
