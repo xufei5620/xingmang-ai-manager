@@ -110,6 +110,9 @@ const VALID_SAMPLE_ARGS: Record<(typeof uiBridgeInvokeChannels)[keyof typeof uiB
   'xingmang-ui:chat.removeAttachment': [{ attachmentId: 'att-1', conversationId: 'conv-1' }],
   'xingmang-ui:chat.selectProjectFolder': [{ conversationId: 'conv-1' }],
   'xingmang-ui:chat.openProjectFolder': [{ folderId: 'folder-1' }],
+  'xingmang-ui:chat.getProjectFolderStatus': [{ projectId: 'a'.repeat(64) }],
+  'xingmang-ui:chat.getToolColumnPreferences': [{ providerId: 'claude' }],
+  'xingmang-ui:chat.updateToolColumnPreferences': [{ providerId: 'dsh', collapsed: false, order: 'project' }],
   'xingmang-ui:chat.listDrafts': [],
   'xingmang-ui:chat.saveDraft': [{ owner: { siteId: 'xm', userId: 314 }, conversationId: null, text: '还没写完' }],
   'xingmang-ui:chat.listConversations': [{ providerId: 'claude', limit: 20 }],
@@ -276,6 +279,9 @@ function createBridgeFixture(overrides?: {
     removeAttachment: okAsync() as never,
     selectProjectFolder: okAsync() as never,
     openProjectFolder: okAsync() as never,
+    getProjectFolderStatus: okAsync() as never,
+    getToolColumnPreferences: okAsync() as never,
+    updateToolColumnPreferences: okAsync() as never,
     listDrafts: okAsync() as never,
     saveDraft: okAsync() as never,
     listConversations: okAsync() as never,
@@ -386,14 +392,14 @@ function createBridgeFixture(overrides?: {
 }
 
 describe('1.0 UI bridge contracts, policies, validators, and registration', () => {
-  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 9 window and 6 recovery methods (92 total)', () => {
+  it('aligns every non-subscribe account/billing/chat method from UI_BACKEND_METHOD_IDS plus 9 window and 6 recovery methods', () => {
     const expectedDomainChannels = UI_BACKEND_METHOD_IDS
       .filter((id) => /^(?:account|billing|chat)\./.test(id) && !id.endsWith('.subscribe'))
       .map((id) => `xingmang-ui:${id}`)
       .sort()
     const registeredChannels = Object.values(uiBridgeInvokeChannels).sort()
 
-    expect(registeredChannels).toHaveLength(94)
+    expect(registeredChannels).toHaveLength(97)
     expect(registeredChannels).toEqual([
       ...expectedDomainChannels,
       'xingmang-ui:recovery.exportReport',
@@ -425,7 +431,7 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     const fixture = createBridgeFixture()
     expect([...fixture.handlers.keys()].sort()).toEqual(registeredChannels)
     fixture.dispose()
-    expect(fixture.removeHandler).toHaveBeenCalledTimes(94)
+    expect(fixture.removeHandler).toHaveBeenCalledTimes(97)
     expect(fixture.listeners.account.size).toBe(0)
     expect(fixture.listeners.billing.size).toBe(0)
     expect(fixture.listeners.chat.size).toBe(0)
@@ -615,6 +621,78 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     fixture.dispose()
   })
 
+  it('accepts one project or folder ID and never falls back to a default folder for a malformed project', async () => {
+    const fixture = createBridgeFixture()
+    const ev = fixture.trustedEvent()
+    const create = fixture.handlers.get('xingmang-ui:chat.createConversation')!
+    const open = fixture.handlers.get('xingmang-ui:chat.openProjectFolder')!
+    const status = fixture.handlers.get('xingmang-ui:chat.getProjectFolderStatus')!
+    const projectId = '0123456789abcdef'.repeat(4)
+    const providerId = 'codex'
+    const invalid = { ok: false, error: { code: 'INVALID_INPUT' } }
+    for (const id of [undefined, null, 7, 'a'.repeat(63), 'a'.repeat(65), 'g'.repeat(64), projectId.toUpperCase(), ' ' + projectId, '/tmp/project']) {
+      await expect(create(ev, { providerId, projectId: id })).resolves.toMatchObject(invalid)
+      await expect(open(ev, { projectId: id })).resolves.toMatchObject(invalid)
+      await expect(status(ev, { projectId: id })).resolves.toMatchObject(invalid)
+    }
+    for (const id of [undefined, null, 'folder-1']) {
+      await expect(create(ev, { providerId, projectId, projectFolderId: id })).resolves.toMatchObject(invalid)
+      await expect(open(ev, { projectId, folderId: id })).resolves.toMatchObject(invalid)
+    }
+    for (const extra of [{ siteId: 'xm' }, { userId: 7 }, { folderPath: '/tmp' }, { path: '/tmp' }]) {
+      await expect(create(ev, { providerId, projectId, ...extra })).resolves.toMatchObject(invalid)
+      await expect(open(ev, { projectId, ...extra })).resolves.toMatchObject(invalid)
+      await expect(status(ev, { projectId, ...extra })).resolves.toMatchObject(invalid)
+    }
+    await expect(create(ev, { providerId: 'grok', projectId })).resolves.toMatchObject(invalid)
+    await expect(open(ev, { folderId: '/tmp' })).resolves.toMatchObject(invalid)
+    await expect(status(ev, { folderId: 'folder-1' })).resolves.toMatchObject(invalid)
+    expect(fixture.chat.createConversation).not.toHaveBeenCalled()
+    expect(fixture.chat.openProjectFolder).not.toHaveBeenCalled()
+    expect(fixture.chat.getProjectFolderStatus).not.toHaveBeenCalled()
+
+    for (const input of [{ providerId, projectId }, { providerId, projectFolderId: null }, { providerId, projectFolderId: 'folder-1' }]) {
+      await create(ev, input)
+      expect(fixture.chat.createConversation).toHaveBeenLastCalledWith(input)
+    }
+    for (const input of [{ projectId }, { folderId: 'folder-1' }]) {
+      await open(ev, input)
+      expect(fixture.chat.openProjectFolder).toHaveBeenLastCalledWith(input)
+    }
+    await status(ev, { projectId })
+    expect(fixture.chat.getProjectFolderStatus).toHaveBeenCalledExactlyOnceWith({ projectId })
+    fixture.dispose()
+  })
+
+  it('accepts only supported tools and nonempty, typed tool column changes', async () => {
+    const fixture = createBridgeFixture()
+    const ev = fixture.trustedEvent()
+    const get = fixture.handlers.get('xingmang-ui:chat.getToolColumnPreferences')!
+    const update = fixture.handlers.get('xingmang-ui:chat.updateToolColumnPreferences')!
+    const invalid = { ok: false, error: { code: 'INVALID_INPUT' } }
+    for (const providerId of [undefined, null, 7, 'grok', 'deepseek', 'claude ', 'CODEX', '../dsh']) {
+      await expect(get(ev, { providerId })).resolves.toMatchObject(invalid)
+      await expect(update(ev, { providerId, order: 'time' })).resolves.toMatchObject(invalid)
+    }
+    for (const patch of [
+      {}, { collapsed: undefined }, { order: undefined }, { collapsed: null }, { collapsed: 0 }, { collapsed: 'false' },
+      { order: null }, { order: ' time' }, { order: 'title' }, { order: 'time', collapsed: 1 }, { collapsed: true, userId: 7 },
+    ]) await expect(update(ev, { providerId: 'codex', ...patch })).resolves.toMatchObject(invalid)
+    await expect(get(ev, { providerId: 'codex', order: 'time' })).resolves.toMatchObject(invalid)
+    expect(fixture.chat.getToolColumnPreferences).not.toHaveBeenCalled()
+    expect(fixture.chat.updateToolColumnPreferences).not.toHaveBeenCalled()
+
+    for (const providerId of ['codex', 'claude', 'dsh']) {
+      await get(ev, { providerId })
+      expect(fixture.chat.getToolColumnPreferences).toHaveBeenLastCalledWith({ providerId })
+      for (const patch of [{ collapsed: false }, { order: 'time' }, { collapsed: true, order: 'project' }]) {
+        await update(ev, { providerId, ...patch })
+        expect(fixture.chat.updateToolColumnPreferences).toHaveBeenLastCalledWith({ providerId, ...patch })
+      }
+    }
+    fixture.dispose()
+  })
+
   it('rejects arbitrary extra fields on all project actions and folder reselection', () => {
     const projectId = 'a'.repeat(64)
     const update = uiBridgeValidators['xingmang-ui:chat.updateProject']
@@ -625,6 +703,11 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
       expect(() => update([{ projectId, action: 'pin', providerId: 'dsh', pinned: false, ...extra }])).toThrow('未知字段')
       expect(() => update([{ projectId, action: 'remove', providerId: 'codex', ...extra }])).toThrow('未知字段')
       expect(() => reselect([{ projectId, ...extra }])).toThrow('未知字段')
+      expect(() => uiBridgeValidators['xingmang-ui:chat.createConversation']([{ providerId: 'codex', projectId, ...extra }])).toThrow('未知字段')
+      expect(() => uiBridgeValidators['xingmang-ui:chat.openProjectFolder']([{ projectId, ...extra }])).toThrow('未知字段')
+      expect(() => uiBridgeValidators['xingmang-ui:chat.getProjectFolderStatus']([{ projectId, ...extra }])).toThrow('未知字段')
+      expect(() => uiBridgeValidators['xingmang-ui:chat.getToolColumnPreferences']([{ providerId: 'dsh', ...extra }])).toThrow('未知字段')
+      expect(() => uiBridgeValidators['xingmang-ui:chat.updateToolColumnPreferences']([{ providerId: 'claude', collapsed: false, ...extra }])).toThrow('未知字段')
     }))
   })
 
@@ -650,6 +733,34 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     const logged = JSON.stringify(fixture.runtimeLog.log.mock.calls)
     expect(logged).not.toContain(projectId)
     expect(logged).not.toContain(displayName)
+    expect(fixture.runtimeLog.exception).not.toHaveBeenCalled()
+    fixture.dispose()
+  })
+
+  it('keeps project access and tool column changes private and discards results after account switches', async () => {
+    const fixture = createBridgeFixture()
+    const ev = fixture.trustedEvent()
+    const projectId = 'd'.repeat(64)
+    for (const channel of [
+      'xingmang-ui:chat.openProjectFolder', 'xingmang-ui:chat.createConversation', 'xingmang-ui:chat.getProjectFolderStatus',
+      'xingmang-ui:chat.getToolColumnPreferences', 'xingmang-ui:chat.updateToolColumnPreferences',
+    ] as const) expect(uiBridgeChannelPolicies[channel]).toEqual({ account: 'scoped', log: 'secret' })
+    vi.mocked(fixture.chat.openProjectFolder).mockRejectedValueOnce(new Error(projectId))
+    await expect(fixture.handlers.get('xingmang-ui:chat.openProjectFolder')!(ev, { projectId }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'PROVIDER_RESPONSE_FAILED' } })
+    vi.mocked(fixture.chat.getProjectFolderStatus).mockImplementationOnce(async () => {
+      fixture.setRevision(2)
+      return uiOk({ available: true })
+    })
+    await expect(fixture.handlers.get('xingmang-ui:chat.getProjectFolderStatus')!(ev, { projectId }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    vi.mocked(fixture.chat.updateToolColumnPreferences).mockImplementationOnce(async () => {
+      fixture.setRevision(3)
+      return uiOk({ collapsed: true, order: 'time' as const })
+    })
+    await expect(fixture.handlers.get('xingmang-ui:chat.updateToolColumnPreferences')!(ev, { providerId: 'dsh', order: 'time' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(JSON.stringify(fixture.runtimeLog.log.mock.calls)).not.toContain(projectId)
     expect(fixture.runtimeLog.exception).not.toHaveBeenCalled()
     fixture.dispose()
   })

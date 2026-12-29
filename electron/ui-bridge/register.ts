@@ -8,8 +8,10 @@ import {
   type ChatDomainService,
   type ChatListProjectsInput,
   type ChatMarkReadInput,
+  type ChatOpenProjectFolderInput,
   type ChatStatusInput,
   type ChatUpdateProjectInput,
+  type ChatUpdateToolColumnPreferencesInput,
   type UiBridgeEventChannel,
   type UiBridgeInvokeChannel,
   type UiRecoveryService,
@@ -145,7 +147,10 @@ export function registerUiBridgeHandlers(options: RegisterUiBridgeOptions): () =
   handle(uiBridgeInvokeChannels.chatSelectAttachments, (input: Parameters<ChatDomainService['selectAttachments']>[0]) => chat.selectAttachments(input))
   handle(uiBridgeInvokeChannels.chatRemoveAttachment, (input: Parameters<ChatDomainService['removeAttachment']>[0]) => chat.removeAttachment(input))
   handle(uiBridgeInvokeChannels.chatSelectProjectFolder, (input: Parameters<ChatDomainService['selectProjectFolder']>[0]) => chat.selectProjectFolder(input))
-  handle(uiBridgeInvokeChannels.chatOpenProjectFolder, (input: Parameters<ChatDomainService['openProjectFolder']>[0]) => chat.openProjectFolder(input))
+  handle(uiBridgeInvokeChannels.chatOpenProjectFolder, (input: ChatOpenProjectFolderInput) => chat.openProjectFolder(input))
+  handle(uiBridgeInvokeChannels.chatGetProjectFolderStatus, (input: Parameters<ChatBridgeService['getProjectFolderStatus']>[0]) => chat.getProjectFolderStatus(input))
+  handle(uiBridgeInvokeChannels.chatGetToolColumnPreferences, (input: Parameters<ChatBridgeService['getToolColumnPreferences']>[0]) => chat.getToolColumnPreferences(input))
+  handle(uiBridgeInvokeChannels.chatUpdateToolColumnPreferences, (input: ChatUpdateToolColumnPreferencesInput) => chat.updateToolColumnPreferences(input))
   handle(uiBridgeInvokeChannels.chatListDrafts, () => chat.listDrafts())
   handle(uiBridgeInvokeChannels.chatSaveDraft, (input: Parameters<ChatDomainService['saveDraft']>[0]) => chat.saveDraft(input))
   handle(uiBridgeInvokeChannels.chatListConversations, (input: Parameters<ChatDomainService['listConversations']>[0]) => chat.listConversations(input))

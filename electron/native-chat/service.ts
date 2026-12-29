@@ -8,6 +8,8 @@ import { createNativeChatGuard, type NativeChatGuard, type NativeChatGuardOption
 import { createNativeChatAttachments, type NativeChatAttachmentHost } from './service-attachments'
 import { createNativeChatCatalog, type NativeChatCatalogDeps } from './service-catalog'
 import type {
+  ChatConversationDetail,
+  ChatCreateConversationInput,
   ChatDomainService,
   ChatInteractiveResponseInput,
   ChatInteractiveResponseResult,
@@ -18,7 +20,7 @@ import type {
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { checkRoom, createConversations } from './service-conversations'
 import { buildConversationMarkdown, exportFileName } from './service-export'
-import { createNativeChatFolders } from './service-folders'
+import { createNativeChatFolders, type NativeChatProjectTarget } from './service-folders'
 import { createNativeChatHistoryReader } from './history'
 import { buildHistoryPathScope } from './history/transcript'
 import { createNativeChatIndexStore, nativeChatIndexLimits } from './service-index'
@@ -35,12 +37,15 @@ import type { NativeChatTiming } from './types'
 
 export type { NativeChatActiveTurn, NativeChatHoldUntil, NativeChatSubmitOutcome, NativeChatTurnOrigin }
 
-/** For `internal/` only. It takes and returns full paths, so nothing here may be offered to a renderer. */
+/** Main process only. It takes and returns full paths, so nothing here may be offered to a renderer. */
 export interface NativeChatHostedAccess {
   submitTurn(input: ChatSendMessageInput, origin: NativeChatTurnOrigin, extras: NativeChatTurnExtras): Promise<NativeChatSubmitOutcome>
   grantFolder(projectPath: string): Promise<ChatResult<ChatProjectFolderRef>>
   /** What the customer has picked, without using the selection up. Carries the full path. */
   inspectFolder(folderId: string | null): Promise<ChatResult<{ projectPath: string; projectFolder: ChatProjectFolderRef }>>
+  checkProjectFolder(target: NativeChatProjectTarget): Promise<ChatResult<{ available: boolean }>>
+  openProjectFolder(target: NativeChatProjectTarget): Promise<ChatResult<{ opened: true }>>
+  createProjectConversation(target: NativeChatProjectTarget, input: ChatCreateConversationInput): Promise<ChatResult<ChatConversationDetail>>
   restore(conversationId: string, projectPath: string | null): Promise<ChatResult<IndexedConversation>>
   respond(input: ChatInteractiveResponseInput, by: { origin: NativeChatTurnOrigin; reason?: string }): Promise<ChatResult<ChatInteractiveResponseResult>>
   /** Both act only on a turn that the same origin has asked for. */
@@ -244,7 +249,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
   const { questions, drafts } = deps
   const rooms = createRooms({ scope, store, history: deps.history, questions, busy: id => turns.busy(id) })
   const turns = createTurns({ scope, rooms, store, catalog, folders, createRuntime, questions, attachments, openLog, onTiming: deps.onTiming })
-  const { restore, ...conversations } = createConversations({
+  const { restore, createProjectConversation, ...conversations } = createConversations({
     scope, rooms, store, catalog, folders, questions, drafts, busy: turns.busy, forkSource: turns.forkSource,
     async forkSession(lease, conversationId, projectFolder, source) {
       // No beginTurn: the copy must never acquire a credential or be able to ask the model.
@@ -275,10 +280,22 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     const found = validId(id) ? rooms.rooms.get(id) : undefined
     return found ?? reject('CONVERSATION_NOT_FOUND')
   }
+  async function openFolder(directory: string) {
+    if (!deps.openFolder) reject('UNSUPPORTED')
+    try {
+      await deps.openFolder(directory)
+    } catch {
+      reject('BACKEND_GUARD_BLOCKED', '文件夹没有打开，请重试。')
+    }
+    return { opened: true as const }
+  }
   const hosted: NativeChatHostedAccess = {
     submitTurn: turns.submitTurn, respond: turns.respond,
     grantFolder: projectPath => scope.scoped(async lease => take(folders.grant(lease, projectPath))),
     inspectFolder: folderId => scope.scoped(async lease => take(folders.inspect(lease, folderId))),
+    checkProjectFolder: target => scope.scoped(async lease => ({ available: folders.inspectProject(lease, target) !== null })),
+    openProjectFolder: target => scope.scoped(lease => openFolder(folders.inspectProject(lease, target) ?? reject('PROJECT_FOLDER_NOT_FOUND'))),
+    createProjectConversation,
     restore: (id, projectPath) => scope.scoped(async lease => {
       if (!validId(id)) reject('INVALID_INPUT')
       return restore(lease, id, projectPath)
@@ -337,12 +354,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       checkFields(input, ['folderId'])
       if (!deps.openFolder) reject('UNSUPPORTED')
       const directory = take(folders.locate(lease, validId(input.folderId) ? input.folderId : reject('INVALID_INPUT')))
-      try {
-        await deps.openFolder(directory)
-      } catch {
-        reject('BACKEND_GUARD_BLOCKED', '文件夹没有打开，请重试。')
-      }
-      return { opened: true as const }
+      return openFolder(directory)
     }),
     exportConversation: input => scope.scoped(async lease => {
       checkFields(input, ['conversationId'])

@@ -10,8 +10,9 @@ import { checkFields, createChatScope, reject, take, validId } from '../native-c
 import { redactSecretPatterns } from '../redaction-patterns'
 import { findReparseComponent } from '../safe-local-data'
 import {
-  applyChatProjectUpdate, buildChatProjectPage, groupChatProjects, isChatProjectDisplayName,
-  type ChatListProjectsInput, type ChatProjectPreference, type ChatUpdateProjectInput,
+  applyChatProjectUpdate, buildChatProjectPage, CHAT_PROJECT_CONVERSATION_FIELDS, groupChatProjects, isChatProjectDisplayName,
+  type ChatCreateConversationInput, type ChatListProjectsInput, type ChatProjectPreference,
+  type ChatToolColumnPreferences, type ChatUpdateProjectInput, type ChatUpdateToolColumnPreferencesInput,
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { createChatProjectStore } from './chat-project-store'
@@ -22,9 +23,64 @@ interface ProjectOptions {
 }
 
 type Preferences = Record<string, ChatProjectPreference>
+type Columns = Record<string, ChatToolColumnPreferences>
+interface FolderLocation {
+  projectPath: string
+  folderIdentity: string
+}
+type Locations = Record<string, FolderLocation>
+
+const defaultColumn: ChatToolColumnPreferences = { collapsed: false, order: 'project' }
+
+function decodeColumns(value: unknown): Columns {
+  if (!isRecord(value)) reject('INVALID_INPUT')
+  const columns: Columns = {}
+  for (const [key, state] of Object.entries(value)) {
+    if (!isRecord(state)) reject('INVALID_INPUT')
+    checkFields(state, ['collapsed', 'order'])
+    const { collapsed, order } = state
+    if (typeof collapsed !== 'boolean' || (order !== 'project' && order !== 'time')) reject('INVALID_INPUT')
+    columns[provider(key)] = { collapsed, order }
+  }
+  return columns
+}
 
 function isProjectId(id: unknown): id is string {
   return typeof id === 'string' && /^[0-9a-f]{64}$/.test(id)
+}
+
+// A new selection may not have a conversation in the index yet. Keep its
+// location in the host's private account store, never in display preferences.
+function decodeLocations(value: unknown): Locations {
+  if (!isRecord(value)) reject('INVALID_INPUT')
+  const locations: Locations = {}
+  for (const [key, entry] of Object.entries(value)) {
+    if (!isProjectId(key) || !isRecord(entry)) reject('INVALID_INPUT')
+    checkFields(entry, ['projectPath', 'folderIdentity'])
+    const { projectPath, folderIdentity } = entry
+    if (typeof projectPath !== 'string' || projectPath.length > nativeChatIndexLimits.projectPath
+      || !path.isAbsolute(projectPath) || path.resolve(projectPath) !== projectPath
+      || typeof folderIdentity !== 'string' || !/^\d{1,40}:\d{1,40}$/.test(folderIdentity)) reject('INVALID_INPUT')
+    locations[key] = { projectPath, folderIdentity }
+  }
+  return locations
+}
+
+function isFolderName(name: unknown): name is string {
+  return typeof name === 'string' && name.length > 0 && name.length <= 255 && name.trim() === name
+    && !/[\\/\x00-\x1f\x7f-\x9f\p{Bidi_Control}\u2028\u2029\ufffd\ud800-\udfff]/u.test(name)
+    && !/^(?:[a-z]:|file:|\.{1,2}$)/i.test(name) && redactSecretPatterns(name) === name
+}
+
+function parentName(directory: string): string | undefined {
+  const paths = directory.startsWith('/') ? path.posix : path.win32
+  const parent = paths.basename(paths.dirname(directory))
+  return isFolderName(parent) && !/\b(?:sk-|gh[pousr]_|AKIA|Bearer\s+)/i.test(parent) ? parent : undefined
+}
+
+function currentDirectoryId(settings: Preferences, projectId: string): string {
+  const linked = settings[projectId]?.linked
+  return linked?.currentId ?? linked?.ids.at(-1) ?? projectId
 }
 
 function isPreference(value: unknown): value is ChatProjectPreference {
@@ -46,12 +102,9 @@ function isPreference(value: unknown): value is ChatProjectPreference {
   }
   if (linked !== undefined) {
     if (!isRecord(linked)) return false
-    checkFields(linked, ['ids', 'displayName'])
-    const name = linked.displayName
-    if (typeof name !== 'string' || !name || name.length > 255 || name.trim() !== name
-      || /[\\/\x00-\x1f\x7f-\x9f\p{Bidi_Control}\ufffd\ud800-\udfff]/u.test(name)
-      || /^(?:[a-z]:|file:|\.{1,2}$)/i.test(name) || redactSecretPatterns(name) !== name
-      || !isStringArray(linked.ids) || !linked.ids.every(isProjectId)) return false
+    checkFields(linked, ['ids', 'displayName', 'currentId'])
+    if (linked.currentId !== undefined && !isProjectId(linked.currentId)) return false
+    if (!isFolderName(linked.displayName) || !isStringArray(linked.ids) || !linked.ids.every(isProjectId)) return false
   }
   return true
 }
@@ -63,6 +116,8 @@ function decodePreferences(value: unknown): Preferences {
   const result: Preferences = {}
   for (const [id, settings] of Object.entries(value)) {
     if (!isProjectId(id) || !isPreference(settings)) reject('INVALID_INPUT')
+    const active = settings.linked?.currentId
+    if (active && active !== id && !settings.linked?.ids.includes(active)) reject('INVALID_INPUT')
     for (const linked of settings.linked?.ids ?? []) {
       if (seen.has(linked)) reject('INVALID_INPUT')
       seen.add(linked)
@@ -77,9 +132,9 @@ function decodePreferences(value: unknown): Preferences {
 // the list must also work with an unplugged drive and gives no file access.
 function projectIds(lease: UiAccountLease) {
   const ids = new Map<string | null, string>()
-  return (record: Pick<IndexedConversation, 'projectPath' | 'projectFolder' | 'folderIdentity'>, pathOnly = false) => {
+  return (record: Pick<IndexedConversation, 'projectPath' | 'folderIdentity'> & { projectFolder?: IndexedConversation['projectFolder'] }, pathOnly = false) => {
     const location = record.projectPath
-    const directory = record.projectFolder.isDefaultWorkspace ? null
+    const directory = record.projectFolder?.isDefaultWorkspace ? null
       : location.startsWith('/') ? path.posix.resolve(location) : path.win32.resolve(location).toLowerCase()
     // Reusing a path after a move must not give the replacement the old
     // project's settings. Older records have only the path to go by.
@@ -112,6 +167,9 @@ function resolveOldProjectIds(settings: Preferences, records: readonly IndexedCo
   }
   if (!resolved.size) return
   for (const [old, item] of Object.entries(settings)) {
+    // An explicit target is already bound to an identity, even if the old
+    // project contained only path-based records when it was reselected.
+    if (item.linked?.currentId) continue
     // An explicit empty link is a checked but unverified legacy group.
     // Removing its last chat does not make the remaining directory its owner.
     if (item.linked?.ids.length === 0) continue
@@ -194,12 +252,93 @@ export function createChatProjects(
 ) {
   const scope = createChatScope(currentLease)
   const preferences = options && createChatProjectStore<Preferences>(options.dataDirectory, decodePreferences, () => ({}))
+  const columns = options && createChatProjectStore<Columns>(options.dataDirectory, decodeColumns, () => ({}), 'toolColumns')
+  const locations = options && createChatProjectStore<Locations>(options.dataDirectory, decodeLocations, () => ({}), 'projectFolders')
   const chat = options?.nativeChat
+
+  async function projectTarget(lease: UiAccountLease, projectId: unknown) {
+    if (!isProjectId(projectId)) reject('INVALID_INPUT')
+    if (!preferences || !locations) reject('UNSUPPORTED')
+    const [settings, { conversations }] = await Promise.all([preferences.read(lease), store.read(lease)])
+    scope.check(lease)
+    const identify = projectIds(lease)
+    resolveOldProjectIds(settings, conversations, identify)
+    const members = groupChatProjects(conversations, identify, settings).get(projectId)
+    if (!members?.length || members[0].projectFolder.isDefaultWorkspace) reject('PROJECT_FOLDER_NOT_FOUND')
+    // An older chat can be more recent than the one in the reselected folder.
+    // Never fall back to that old location when the active folder is missing.
+    const targetId = currentDirectoryId(settings, projectId)
+    let entry: Pick<IndexedConversation, 'projectPath' | 'folderIdentity'> | undefined =
+      members.find(record => identify(record) === targetId)
+    if (!entry && settings[projectId]?.linked?.currentId) {
+      const selected = (await locations.read(lease))[targetId]
+      scope.check(lease)
+      if (selected && identify(selected) === targetId) entry = selected
+    }
+    return entry?.folderIdentity ? { owner: lease, projectPath: entry.projectPath, folderIdentity: entry.folderIdentity } : null
+  }
 
   return {
     pause: scope.pause,
     settle() { scope.settle(() => {}) },
     close: scope.close,
+    getToolColumnPreferences(input: { readonly providerId: string }) {
+      return scope.scoped(async lease => {
+        checkFields(input, ['providerId'])
+        const id = provider(input.providerId)
+        if (!columns) reject('UNSUPPORTED')
+        return (await columns.read(lease))[id] ?? defaultColumn
+      })
+    },
+    updateToolColumnPreferences(input: ChatUpdateToolColumnPreferencesInput) {
+      return scope.scoped(async lease => {
+        checkFields(input, ['providerId', 'collapsed', 'order'])
+        const id = provider(input.providerId)
+        const { collapsed, order } = input
+        if ((collapsed === undefined && order === undefined)
+          || (collapsed !== undefined && typeof collapsed !== 'boolean')
+          || (order !== undefined && order !== 'project' && order !== 'time')) reject('INVALID_INPUT')
+        if (!columns) reject('UNSUPPORTED')
+        let saved = defaultColumn
+        await columns.update(lease, draft => {
+          const previous = draft[id] ?? defaultColumn
+          saved = { collapsed: collapsed ?? previous.collapsed, order: order ?? previous.order }
+          draft[id] = saved
+        }, () => scope.check(lease))
+        return saved
+      })
+    },
+    getProjectFolderStatus(input: { readonly projectId: string }) {
+      return scope.scoped(async lease => {
+        checkFields(input, ['projectId'])
+        if (!chat) reject('UNSUPPORTED')
+        const target = await projectTarget(lease, input.projectId)
+        scope.check(lease)
+        return target ? take(await chat.hosted.checkProjectFolder(target)) : { available: false }
+      })
+    },
+    openProjectFolder(input: { readonly projectId: string }) {
+      return scope.scoped(async lease => {
+        checkFields(input, ['projectId'])
+        if (!chat) reject('UNSUPPORTED')
+        const target = await projectTarget(lease, input.projectId)
+        scope.check(lease)
+        if (!target) reject('PROJECT_FOLDER_NOT_FOUND')
+        return take(await chat.hosted.openProjectFolder(target))
+      })
+    },
+    createConversation(input: ChatCreateConversationInput) {
+      return scope.scoped(async lease => {
+        checkFields(input, CHAT_PROJECT_CONVERSATION_FIELDS)
+        const { projectId, ...options } = input
+        provider(options.providerId)
+        if (!chat) reject('UNSUPPORTED')
+        const target = await projectTarget(lease, projectId)
+        scope.check(lease)
+        if (!target) reject('PROJECT_FOLDER_NOT_FOUND')
+        return take(await chat.hosted.createProjectConversation(target, options))
+      })
+    },
     listProjects(input: ChatListProjectsInput = {}) {
       return scope.scoped(async lease => {
         checkFields(input, ['providerId', 'cursor', 'limit'])
@@ -207,13 +346,29 @@ export function createChatProjects(
         if (providerId !== undefined) provider(providerId)
         if (!Number.isInteger(limit) || limit < 1 || limit > 200 || (cursor !== undefined && !validId(cursor))) reject('INVALID_INPUT')
         // The optional display settings cannot make the customer's conversations inaccessible.
-        const [{ conversations }, settings = {}] = await Promise.all([
-          store.read(lease), preferences?.read(lease).catch(() => ({})),
+        const [{ conversations }, stored] = await Promise.all([
+          store.read(lease), preferences?.read(lease).catch((): Preferences => ({})),
         ])
         scope.check(lease)
+        const settings: Preferences = stored ?? {}
         const identify = projectIds(lease)
         resolveOldProjectIds(settings, conversations, identify)
-        const page = buildChatProjectPage(conversations, { providerId, cursor, limit }, identify, settings)
+        const paths = new Map<string, string>()
+        if (Object.values(settings).some(item => item.linked)) {
+          for (const entry of conversations) paths.set(identify(entry), entry.projectPath)
+          // Only consult account metadata, never stat every folder in the list.
+          if (locations && Object.values(settings).some(({ linked }) => linked?.currentId && !paths.has(linked.currentId))) {
+            const selected = await locations.read(lease).catch((): Locations => ({}))
+            scope.check(lease)
+            for (const [id, location] of Object.entries(selected)) {
+              if (!paths.has(id) && identify(location) === id) paths.set(id, location.projectPath)
+            }
+          }
+        }
+        const page = buildChatProjectPage(conversations, { providerId, cursor, limit }, identify, settings, (id, record) => {
+          const directory = settings[id]?.linked ? paths.get(currentDirectoryId(settings, id)) : record.projectPath
+          return directory ? parentName(directory) : undefined
+        })
         return page ?? reject('INVALID_INPUT')
       })
     },
@@ -249,7 +404,7 @@ export function createChatProjects(
         checkFields(input, ['projectId'])
         const { projectId } = input
         if (!isProjectId(projectId)) reject('INVALID_INPUT')
-        if (!chat || !preferences) reject('UNSUPPORTED')
+        if (!chat || !preferences || !locations) reject('UNSUPPORTED')
         const identify = projectIds(lease)
         const before = await preferences.read(lease)
         scope.check(lease)
@@ -274,6 +429,8 @@ export function createChatProjects(
         scope.check(lease)
         const { folderIdentity } = inspectProjectDirectory(selected.projectPath)
         const target = identify({ ...selected, folderIdentity })
+        const keep = new Set<string>()
+        let remember = !initial.conversations.some(record => identify(record) === target)
         await preferences.update(lease, settings => {
           resolveOldProjectIds(settings, initial.conversations, identify)
           const current = settings[projectId] ?? {}
@@ -285,9 +442,22 @@ export function createChatProjects(
             }
             ids.add(target)
           }
-          settings[projectId] = { ...current, linked: { ids: [...ids], displayName: selected.projectFolder.displayName } }
+          for (const { linked } of Object.values(settings)) {
+            if (linked?.currentId) keep.add(linked.currentId)
+          }
+          settings[projectId] = { ...current, linked: { ids: [...ids], currentId: target, displayName: selected.projectFolder.displayName } }
         }, () => scope.check(lease), async () => {
           scope.check(lease)
+          // Publish the reference only after its location is durable. Retain
+          // every still-published target through a failed commit or a retry.
+          if (remember) {
+            await locations.update(lease, draft => {
+              for (const id of Object.keys(draft)) if (!keep.has(id)) delete draft[id]
+              draft[target] = { projectPath: selected.projectPath, folderIdentity }
+            }, () => scope.check(lease))
+            scope.check(lease)
+            remember = false
+          }
           const verified = take(await chat.hosted.inspectFolder(folder.folderId))
           scope.check(lease)
           // A different grant can start a chat while either check is pending.

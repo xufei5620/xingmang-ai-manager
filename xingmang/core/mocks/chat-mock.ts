@@ -8,6 +8,7 @@ import {
   CHAT_CONVERSATION_TITLE_MAX_LENGTH,
   CHAT_FILE_CHANGE_SCAN_LIMITS,
   CHAT_PLAN_DECISIONS,
+  CHAT_PROJECT_CONVERSATION_FIELDS,
   CHAT_QUESTION_LIMITS,
   CHAT_VOICE_INPUT_STATES,
   isSafeSystemOpenFileName,
@@ -77,11 +78,13 @@ import {
   type ChatStopTurnResult,
   type ChatStopVoiceInputInput,
   type ChatStopVoiceInputResult,
+  type ChatToolColumnPreferences,
   type ChatToolInstallation,
   type ChatTurnFileChanges,
   type ChatTurnStopReason,
   type ChatUpdateConversationOptionsInput,
   type ChatUpdateDefaultsInput,
+  type ChatUpdateToolColumnPreferencesInput,
   type ChatVoiceInputSnapshot,
   type ChatVoiceInputState,
 } from '../chat-contract'
@@ -140,6 +143,7 @@ interface StagedAttachmentState {
 
 interface StagedProjectFolderState {
   readonly ref: ChatProjectFolderRef
+  readonly parentName: string
   readonly ownerSlot: string
   readonly sessionRevision: number
 }
@@ -1234,6 +1238,10 @@ function isPlainObjectMap(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null
 }
 
+function isProjectIdentifier(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-z0-9][a-z0-9._-]{0,255}$/i.test(value) && !value.includes('..')
+}
+
 function validateQuestionAnswers(
   request: ChatQuestionPromptRequest,
   input: {
@@ -1372,6 +1380,7 @@ export interface MockChatController {
   resolveStagedAttachmentInputs(attachmentIds: readonly string[]): readonly ChatMessageAttachmentInput[]
   inspectStagedAttachmentsStrict(attachmentIds: readonly string[]): UiResult<readonly ChatMessageAttachmentInput[], ChatErrorCode>
   hasStagedFolder(folderId: string): boolean
+  simulateProjectFolderRemoval(folderId: string): void
   hasValidProjectFolder(folderId: string): UiResult<true, ChatErrorCode>
   getEffectiveOptionsSnapshot(providerId: string): {
     readonly modelId: string | null
@@ -1454,6 +1463,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
   const removedAttachments = new Set<string>()
   const stagedFolders = new Map<string, StagedProjectFolderState>()
   const projectSettings = new Map<string, Record<string, ChatProjectPreference>>()
+  const columnSettings = new Map<string, ChatToolColumnPreferences>()
   const drafts = new Map<string, Map<string | null, ChatDraft>>()
   const retiredFolders = new Map<string, number>()
   const activeTurns = new Map<string, ActiveTurnHandle>()
@@ -2231,15 +2241,56 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
     return { ok: false, error: uiErr('FILE_CHANGE_NOT_FOUND', '未找到对应的文件改动记录。') }
   }
 
+  function selectedFolder(lease: UiAccountLease, folderId: string) {
+    const staged = stagedFolders.get(folderId)
+    return staged?.ownerSlot === accountSlot(lease) && staged.sessionRevision === lease.sessionRevision ? staged : undefined
+  }
+
   function projectView(lease: UiAccountLease) {
     const slot = accountSlot(lease)
     const preferences = projectSettings.get(slot) ?? {}
     projectSettings.set(slot, preferences)
     const records = [...conversations.values()].map(entry => entry.detail)
       .filter(item => item.owner.siteId === lease.siteId && item.owner.userId === lease.userId)
+    const prefix = `mock-${lease.siteId}-${lease.userId}-`
     const identify = ({ projectFolder }: { projectFolder: ChatProjectFolderRef }) =>
-      `mock-${lease.siteId}-${lease.userId}-${projectFolder.isDefaultWorkspace ? 'default' : projectFolder.folderId}`
-    return { records, identify, preferences }
+      prefix + (projectFolder.isDefaultWorkspace ? 'default' : projectFolder.folderId)
+    // 重选后即使还没有在新目录开过对话，也只用最后选中的目录。旧对话保留原目录。
+    const folderFor = (projectId: string, record: { projectFolder: ChatProjectFolderRef }) => {
+      const linked = preferences[projectId]?.linked?.ids.at(-1)
+      return selectedFolder(lease, linked ? linked.slice(prefix.length) : record.projectFolder.folderId)
+    }
+    return { records, identify, preferences, folderFor }
+  }
+
+  function resolveProjectFolder(lease: UiAccountLease, projectId: unknown): UiResult<ChatProjectFolderRef | null, ChatErrorCode> {
+    if (!isProjectIdentifier(projectId)) return uiErr('INVALID_INPUT', '请选择有效的项目。')
+    const { records, identify, preferences, folderFor } = projectView(lease)
+    const record = groupChatProjects(records, identify, preferences).get(projectId)?.[0]
+    if (!record || record.projectFolder.isDefaultWorkspace) return uiErr('PROJECT_FOLDER_NOT_FOUND', '找不到这个项目的文件夹。')
+    return uiOk(folderFor(projectId, record)?.ref ?? null)
+  }
+
+  function toolColumnPreferences(input: ChatUpdateToolColumnPreferencesInput, update: boolean): UiResult<ChatToolColumnPreferences, ChatErrorCode> {
+    const lease = requireAuthenticated()
+    if (!lease) return unauthenticatedErr()
+    const fields = update ? ['providerId', 'collapsed', 'order'] : ['providerId']
+    if (!isPlainObjectMap(input) || Object.keys(input).some(field => !fields.includes(field))
+      || !isProjectIdentifier(input.providerId)
+      || (update && input.collapsed === undefined && input.order === undefined)
+      || (input.collapsed !== undefined && typeof input.collapsed !== 'boolean')
+      || (input.order !== undefined && input.order !== 'project' && input.order !== 'time')) {
+      return uiErr('INVALID_INPUT', '请检查工具栏的折叠和排序设置。')
+    }
+    if (!STATUS_PROVIDERS.includes(input.providerId)) return uiErr('UNSUPPORTED', '暂不支持这个工具。')
+    const slot = defaultsSlot(lease, input.providerId)
+    const current = columnSettings.get(slot)
+    const next: ChatToolColumnPreferences = {
+      collapsed: input.collapsed ?? current?.collapsed ?? false,
+      order: input.order ?? current?.order ?? 'project',
+    }
+    if (update) columnSettings.set(slot, next)
+    return uiOk({ ...next })
   }
 
   const service: ChatBridgeService = {
@@ -2711,6 +2762,7 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       }
       stagedFolders.set(folderId, {
         ref,
+        parentName: `示例目录 ${sequence}`,
         ownerSlot: accountSlot(lease),
         sessionRevision: lease.sessionRevision,
       })
@@ -2724,14 +2776,35 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       })
     },
 
-    async openProjectFolder(input: { readonly folderId: string }) {
+    async openProjectFolder(input) {
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
-      const staged = stagedFolders.get(input?.folderId)
-      if (!staged || staged.ownerSlot !== accountSlot(lease) || staged.sessionRevision !== lease.sessionRevision) {
-        return uiErr('PROJECT_FOLDER_NOT_FOUND', '这次选择已过期，请重新选择文件夹。')
+      if (!isPlainObjectMap(input) || Object.keys(input).length !== 1) return uiErr('INVALID_INPUT', '请选择一个项目或文件夹。')
+      if ('projectId' in input) {
+        const folder = resolveProjectFolder(lease, input.projectId)
+        if (!folder.ok) return folder
+        if (!folder.data) return uiErr('PROJECT_FOLDER_NOT_FOUND', '找不到项目文件夹，请重新选择。')
+      } else {
+        if (!isProjectIdentifier(input.folderId)) return uiErr('INVALID_INPUT', '请选择有效的文件夹。')
+        if (!selectedFolder(lease, input.folderId)) return uiErr('PROJECT_FOLDER_NOT_FOUND', '这次选择已过期，请重新选择文件夹。')
       }
       return uiOk({ opened: true as const })
+    },
+
+    async getProjectFolderStatus(input) {
+      const lease = requireAuthenticated()
+      if (!lease) return unauthenticatedErr()
+      if (!isPlainObjectMap(input) || Object.keys(input).length !== 1) return uiErr('INVALID_INPUT', '请选择有效的项目。')
+      const folder = resolveProjectFolder(lease, input.projectId)
+      return folder.ok ? uiOk({ available: folder.data !== null }) : folder
+    },
+
+    async getToolColumnPreferences(input) {
+      return toolColumnPreferences(input, false)
+    },
+
+    async updateToolColumnPreferences(input) {
+      return toolColumnPreferences(input, true)
     },
 
     async listDrafts() {
@@ -2756,8 +2829,8 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       const lease = requireAuthenticated()
       if (!lease) return unauthenticatedErr()
       if (input.providerId !== undefined && !findProvider(input.providerId)) return uiErr('UNSUPPORTED', '暂不支持这个工具。')
-      const { records, identify, preferences } = projectView(lease)
-      const page = buildChatProjectPage(records, input, identify, preferences)
+      const { records, identify, preferences, folderFor } = projectView(lease)
+      const page = buildChatProjectPage(records, input, identify, preferences, (id, record) => folderFor(id, record)?.parentName)
       return page ? uiOk(page) : uiErr('INVALID_INPUT', '请检查项目列表的分页参数。')
     },
 
@@ -3039,7 +3112,15 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       }
 
       let resolvedFolder: ChatProjectFolderRef
-      if (input.projectFolderId !== undefined && input.projectFolderId !== null) {
+      if ('projectId' in input) {
+        if (!isPlainObjectMap(input) || Object.keys(input).some(field => !CHAT_PROJECT_CONVERSATION_FIELDS.includes(field))) {
+          return uiErr('INVALID_INPUT', '请检查新建对话的项目和参数。')
+        }
+        const folder = resolveProjectFolder(lease, input.projectId)
+        if (!folder.ok) return folder
+        if (!folder.data) return uiErr('PROJECT_FOLDER_NOT_FOUND', '找不到项目文件夹，请重新选择。')
+        resolvedFolder = { ...folder.data }
+      } else if (input.projectFolderId !== undefined && input.projectFolderId !== null) {
         const cleanFolderId = typeof input.projectFolderId === 'string' ? input.projectFolderId.trim() : ''
         if (!cleanFolderId) {
           return uiErr('INVALID_INPUT', '项目目录标识不能为空。')
@@ -4750,6 +4831,10 @@ export function createMockChatService(reader: MockChatStateReader): MockChatCont
       if (!lease) return false
       const staged = stagedFolders.get(folderId)
       return Boolean(staged && staged.ownerSlot === accountSlot(lease))
+    },
+    simulateProjectFolderRemoval(folderId) {
+      const lease = requireAuthenticated()
+      if (lease && selectedFolder(lease, folderId)) stagedFolders.delete(folderId)
     },
     hasValidProjectFolder(folderId) {
       const lease = requireAuthenticated()

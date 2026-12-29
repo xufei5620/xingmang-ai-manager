@@ -31,6 +31,19 @@ export interface GrantedProject extends Project {
   folderIdentity: string | null
 }
 
+/** Resolved by the main process from the owner's project index, never from IPC. */
+export interface NativeChatProjectTarget {
+  readonly owner: UiAccountLease
+  readonly projectPath: string
+  readonly folderIdentity: string
+}
+
+export interface PreparedProject {
+  readonly project: GrantedProject
+  check(): void
+  bind(conversationId: string): void
+}
+
 export interface NativeChatFolders extends Pick<ChatDomainService, 'selectProjectFolder'> {
   defaultProjectFolder(lease: UiAccountLease): ChatProjectFolderRef
   resolve(lease: UiAccountLease, folderId?: string | null, conversationId?: string): Promise<UiResult<GrantedProject, ChatErrorCode>>
@@ -44,6 +57,8 @@ export interface NativeChatFolders extends Pick<ChatDomainService, 'selectProjec
   inspect(lease: UiAccountLease, folderId: string | null): UiResult<Project, ChatErrorCode>
   /** Where a folder that was just chosen is, to show it to the customer. Says which of the things that can be wrong with it is. */
   locate(lease: UiAccountLease, folderId: string): UiResult<string, ChatErrorCode>
+  inspectProject(lease: UiAccountLease, target: NativeChatProjectTarget): string | null
+  prepareProject(lease: UiAccountLease, target: NativeChatProjectTarget): PreparedProject
   verify(lease: UiAccountLease, conversation: IndexedConversation): Promise<boolean>
   /** The same, but fails with the reason to tell the customer. */
   confirm(lease: UiAccountLease, conversation: IndexedConversation): Promise<void>
@@ -313,6 +328,31 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
     return grant && !grant.conversationId && age >= 0 && age < selectionLifetime ? grant : undefined
   }
 
+  function checkProject(lease: UiAccountLease, { owner, projectPath, folderIdentity }: NativeChatProjectTarget) {
+    const scope = current()
+    if (!scope || !sameLease(lease, scope.lease) || !sameLease(lease, owner)) reject('ACCOUNT_SWITCHED')
+    // When running elevated, even a plausible path and identity in the index
+    // are untrusted. Do not touch the path without a live grant for it.
+    const allowed = new Set<string>()
+    if (deps.rememberFolders !== true) {
+      for (const grant of scope.bound.values()) {
+        if (grant.conversationId && grant.projectPath === projectPath) allowed.add(grant.fingerprint)
+      }
+      for (const [id, grant] of scope.staged) {
+        if (grant.projectPath === projectPath && unusedSelection(scope, id)) allowed.add(grant.fingerprint)
+      }
+      if (!allowed.size) return null
+    }
+    try {
+      const fingerprint = directoryIdentity(projectPath)
+      if (lastingIdentity(fingerprint) !== folderIdentity || (allowed.size && !allowed.has(fingerprint))) return null
+      fs.opendirSync(projectPath).closeSync()
+      return { scope, fingerprint }
+    } catch {
+      return null
+    }
+  }
+
   return {
     selectProjectFolder,
     defaultProjectFolder(lease) {
@@ -369,6 +409,27 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
         return directoryIdentity(grant.projectPath) === grant.fingerprint ? { ok: true, data: grant.projectPath } : invalid()
       } catch {
         return invalid()
+      }
+    },
+    inspectProject(lease, target) {
+      return checkProject(lease, target) ? target.projectPath : null
+    },
+    prepareProject(lease, target) {
+      const { scope, fingerprint } = checkProject(lease, target) ?? reject('PROJECT_FOLDER_NOT_FOUND')
+      const { projectPath, folderIdentity } = target
+      const projectFolder = Object.freeze({ folderId: randomUUID(), displayName: path.basename(projectPath), isDefaultWorkspace: false })
+      return {
+        project: { projectPath, projectFolder, folderIdentity },
+        check() {
+          const proof = checkProject(lease, { owner: lease, projectPath, folderIdentity })
+          if (proof?.scope !== scope || proof.fingerprint !== fingerprint) reject('PROJECT_FOLDER_NOT_FOUND')
+        },
+        bind(conversationId) {
+          // Only after a successful index write. Never put this private grant
+          // in the bounded queue of folders waiting for a customer to use them.
+          remember(scope.bound, { projectPath, projectFolder, fingerprint, conversationId, createdAt: Date.now() },
+            nativeChatIndexLimits.conversations)
+        },
       }
     },
     release(lease, conversationId) {

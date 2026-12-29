@@ -9,7 +9,7 @@ import type { App, BrowserWindow, IpcMain, NativeTheme } from 'electron'
 import { createAccountWorkGate } from '../account-work-gate'
 import type { BillingAdapterOptions } from '../adapters/billing'
 import type { HostedChats } from '../native-chat/internal/types'
-import { cleanUpServices, fixture as createChatFixture } from '../native-chat/service.test-support'
+import { account as chatOwner, cleanUpServices, fixture as createChatFixture } from '../native-chat/service.test-support'
 import { NativeChatAdapterError } from '../native-chat/types'
 import type { PaymentWindowTerminalEvent } from '../payment-window'
 import * as safeData from '../safe-local-data'
@@ -601,6 +601,10 @@ describe('ui-services bootstrap host', () => {
       chat.removeAttachment({ attachmentId: 'att-1' }),
       chat.selectProjectFolder(),
       chat.openProjectFolder({ folderId: 'folder-1' }),
+      chat.openProjectFolder({ projectId: 'a'.repeat(64) }),
+      chat.getProjectFolderStatus({ projectId: 'a'.repeat(64) }),
+      chat.getToolColumnPreferences({ providerId: 'codex' }),
+      chat.updateToolColumnPreferences({ providerId: 'codex', order: 'time' }),
       chat.listDrafts(),
       chat.saveDraft({ owner: { siteId: 'xm', userId: 1 }, conversationId: null, text: '字' }),
       chat.listConversations(),
@@ -957,6 +961,48 @@ describe('ui-services bootstrap host', () => {
     expect(host.activeWork()).toEqual([{ label: '自动任务', count: 2, mayCost: true }])
     host.dispose()
     expect(calls).toEqual(['begin-quiesce', 'hold-chat', 'quiesced', 'quiesced', 'quiesce-chat', 'account-changed', 'quiesce-chat', 'settled', 'chat-online', 'online', 'tool-notice', 'resumed', 'released', 'hold-chat', 'quiesce-chat', 'prepare-to-quit', 'quiesce-chat', 'quit-aborted', 'dispose'])
+  })
+
+  it('routes project actions to the public index while keeping the original picker and new chat flow', async () => {
+    let chosen = ''
+    const openFolder = vi.fn(async (_directory: string) => {})
+    const tools = createChatFixture({}, { chooseFolder: async () => chosen, openFolder })
+    chosen = path.join(tools.root, 'example')
+    await fs.mkdir(chosen)
+    const chat = createUiChatHost({
+      service: tools.chat, hostedChats: { dispose: async () => undefined } as unknown as HostedChats,
+      onInstallationQueueChange: () => () => undefined, onRouteChange: () => () => undefined, onError: vi.fn(),
+    })
+    let api!: ChatBridgeService
+    const { host } = createHostHarness(tools.root, '1.0', true, {
+      chat, accountSessionReady: new Promise<void>(() => undefined),
+      domains: { nativeChat: tools.chat, readAccountLease: () => chatOwner } as NonNullable<UiServicesHostOptions['domains']>,
+      createDomains: given => createUiDomainsHost({
+        ...given, definitions: {}, factories: {}, ipcMain: { handle() {}, removeHandler() {} },
+      }),
+      registerBridge({ chat }) { api = chat; return () => {} },
+    })
+    try {
+      const selection = await api.selectProjectFolder()
+      if (!selection.ok || !selection.data.folder) throw new Error('expected a folder')
+      const { folderId } = selection.data.folder
+      const options = { providerId: 'codex', permissionMode: 'ask' as const }
+      expect(await api.openProjectFolder({ folderId })).toMatchObject({ ok: true })
+      expect(await api.createConversation({ ...options, projectFolderId: folderId })).toMatchObject({ ok: true })
+      const projects = await api.listProjects()
+      if (!projects.ok) throw new Error(projects.error.code)
+      const { projectId } = projects.data.items[0]
+      expect(await api.getProjectFolderStatus({ projectId })).toEqual({ ok: true, data: { available: true } })
+      expect(await api.openProjectFolder({ projectId })).toMatchObject({ ok: true })
+      expect(openFolder.mock.calls).toEqual([[chosen], [chosen]])
+      expect(await api.createConversation({ ...options, projectId })).toMatchObject({ ok: true })
+      expect(await api.listProjects()).toMatchObject({ data: { items: [{ projectId, conversationCount: 2 }] } })
+      expect(await api.updateToolColumnPreferences({ providerId: 'codex', collapsed: true })).toMatchObject({ ok: true })
+      expect(await api.getToolColumnPreferences({ providerId: 'codex' })).toMatchObject({ data: { collapsed: true } })
+      expect(tools.beginTurn).not.toHaveBeenCalled()
+    } finally {
+      host.dispose()
+    }
   })
 
   it('gives the home page a fresh list of tools when the network is back, not only a fresh balance', async () => {

@@ -293,6 +293,9 @@ export function createUnsupportedChatService(): ChatBridgeService {
     removeAttachment: () => unsupportedResult(),
     selectProjectFolder: () => unsupportedResult(),
     openProjectFolder: () => unsupportedResult(),
+    getProjectFolderStatus: () => unsupportedResult(),
+    getToolColumnPreferences: () => unsupportedResult(),
+    updateToolColumnPreferences: () => unsupportedResult(),
     listDrafts: () => unsupportedResult(),
     saveDraft: () => unsupportedResult(),
     listConversations: () => unsupportedResult(),
@@ -600,6 +603,15 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     billing: billingAdapter.service,
     chat: chat ? {
       ...chat.service,
+      createConversation: input => 'projectId' in input
+        ? projects?.createConversation(input) ?? unsupportedResult()
+        : chat.service.createConversation(input),
+      openProjectFolder: input => input.projectId !== undefined
+        ? projects?.openProjectFolder(input) ?? unsupportedResult()
+        : chat.service.openProjectFolder(input),
+      getProjectFolderStatus: projects?.getProjectFolderStatus ?? (() => unsupportedResult()),
+      getToolColumnPreferences: projects?.getToolColumnPreferences ?? (() => unsupportedResult()),
+      updateToolColumnPreferences: projects?.updateToolColumnPreferences ?? (() => unsupportedResult()),
       listProjects: projects?.listProjects ?? (() => unsupportedResult()),
       ...(status?.methods ?? {
         getConversationStatus: () => unsupportedResult(),
