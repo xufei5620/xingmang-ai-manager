@@ -25,7 +25,8 @@
 .group-chat-unreadable { margin: 10px 12px; font-size: 13px; line-height: 1.6; color: var(--ink-3); }
 
 /* 新建 */
-.group-chat-new { position: absolute; inset: 0; overflow: hidden; }
+/* 保留稿子里示例图的起点。大字换行或文件夹提示撑高输入区时，图跟着往下排。 */
+.group-chat-new { display: flow-root; min-height: 514px; padding-bottom: 24px; }
 .group-chat-new > h1 { margin: 104px 24px 45px; text-align: center; font-size: 36px; letter-spacing: .01em; }
 .group-chat-new > .composer { width: min(840px, 100% - 48px); z-index: 3; }
 .group-chat-new .composer-input textarea { height: 45px; }
@@ -33,10 +34,11 @@
 .group-chat-examples { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 69px; position: relative; z-index: 3; }
 .group-chat-examples button { height: 36px; padding: 0 13px; border-radius: 11px; background: var(--fill); font-size: 14px; font-weight: 500; transition: .14s; }
 .group-chat-examples button:hover { background: var(--fill-2); }
-.group-chat-fan { position: absolute; left: 50%; top: 506px; }
-.group-chat-fan img { position: absolute; left: -420px; top: 36px; width: 320px; height: 460px; object-fit: cover; object-position: 50% 0; border-radius: 16px; box-shadow: 0 0 0 1px #14284a14, 0 24px 54px #12294d33; rotate: -5deg; transform-origin: 50% 120%; }
-.group-chat-fan img:nth-child(2) { left: -160px; top: 8px; z-index: 2; rotate: none; }
-.group-chat-fan img:nth-child(3) { left: 100px; rotate: 5deg; }
+/* 中间那张两边各叠住 60 / 960，给两侧转出来的边角和底部阴影留空。 */
+.group-chat-fan { display: flex; justify-content: center; align-items: flex-start; width: min(960px, 100% - 24px); margin: 0 auto; padding-bottom: 40px; }
+.group-chat-fan img { width: calc(100% / 3); aspect-ratio: 320 / 460; margin-top: min(28px, 3cqi); object-fit: cover; object-position: 50% 0; border-radius: 16px; box-shadow: 0 0 0 1px #14284a14, 0 24px 54px #12294d33; rotate: -5deg; transform-origin: 50% 120%; }
+.group-chat-fan img:nth-child(2) { margin: 0 -6.25%; z-index: 2; rotate: none; }
+.group-chat-fan img:nth-child(3) { rotate: 5deg; }
 
 .group-chat-picker { display: flex; align-items: center; gap: 3px; }
 .group-chat-picker.named { flex-wrap: wrap; gap: 8px; padding: 0 8px; margin-top: 6px; }
@@ -248,9 +250,9 @@
   .group-chat-card.aside > header { gap: 6px; padding-inline: 9px 6px; }
 }
 @container group-chat (max-height: 640px) {
+  .group-chat-new { min-height: 408px; }
   .group-chat-new > h1 { margin: 64px 24px 26px; font-size: 30px; }
   .group-chat-examples { margin-top: 30px; }
-  .group-chat-fan { top: 400px; }
   .group-chat-footer { margin: 16px auto 14px; }
   .group-chat-answers { margin-bottom: 0; }
   :is(.group-chat-cards, .group-chat-chosen):has(~ .group-chat-footer .group-chat-plan) { min-height: 110px; }
@@ -259,6 +261,9 @@
 }
 /* 最小窗口、再放大到 125% 时只剩四百多高：各家的卡片最少只露名字那一行，要确认的按钮和输入框不能被挤出去。 */
 @container group-chat (max-height: 500px) {
+  /* 新建时露出示例图的上沿，提醒还能往下滚。 */
+  .group-chat-new { min-height: 396px; }
+  .group-chat-new > h1 { margin: 32px 24px 24px; }
   .group-chat-footer { margin: 8px auto 10px; }
   :is(.group-chat-cards, .group-chat-chosen), :is(.group-chat-cards, .group-chat-chosen):has(~ .group-chat-footer .group-chat-plan) { min-height: 78px; }
 }
