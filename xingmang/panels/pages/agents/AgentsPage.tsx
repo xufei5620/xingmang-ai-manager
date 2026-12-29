@@ -30,7 +30,11 @@ const moreToolsShown = 15
 type CardActions = Pick<AgentsPageProps, 'onOpenTool' | 'onInstall' | 'onRetry' | 'onCancel' | 'onUpdate' | 'onLaunch' | 'onRecheck' | 'onRestartComputer' | 'onSourceChange' | 'switchingAccountIds'>
 
 function AccountReminder({ tool, onSourceChange, switchingAccountIds }: { tool: AgentTool } & Pick<CardActions, 'onSourceChange' | 'switchingAccountIds'>) {
-  if (tool.status.kind !== 'installed' || !tool.usesAnotherAccount) return null
+  if (tool.status.kind !== 'installed') return null
+  // 两个桌面客户端只能由客户自己退出，关掉窗口还不算。
+  if (!tool.usesAnotherAccount) return tool.needsRestart && (tool.id === 'claude-desktop' || tool.id === 'workbuddy')
+    ? <div className="agents-account-reminder" role="status">完全退出后重新打开，新设置才生效</div>
+    : null
   const busy = switchingAccountIds?.has(tool.id)
   return (
     <div className="agents-account-reminder">

@@ -242,14 +242,14 @@ interface LaunchSuccess {
   warning?: true
 }
 
-type ChangeResult = Pick<AccountSourceSwitchResult, 'message' | 'runningTools'> & { target?: AccountSourceTarget }
+type ChangeResult = Pick<AccountSourceSwitchResult, 'message' | 'runningTools'> & { target?: AccountSourceTarget; verified?: boolean }
 
 function sourceMessage(provider: ActiveProviderId, target: AccountSourceTarget, result: AccountSourceSwitchResult): ChangeResult {
   // 经典版把两段放在一起。只拆掉同一份检测结果生成的完整后缀，官方登录指引照留。
-  const { message, runningTools } = result
+  const { message, runningTools, verified } = result
   const suffix = runningTools ? describeRunningTools(runningTools, target) : restartHint(provider)
-  if (!suffix || !message.endsWith(suffix)) return { message, runningTools }
-  return { message: message.slice(0, -suffix.length), runningTools, target }
+  if (!suffix || !message.endsWith(suffix)) return { message, runningTools, verified }
+  return { message: message.slice(0, -suffix.length), runningTools, verified, target }
 }
 
 export function createAgentsService(deps: AgentsServiceDependencies): AgentsService {
@@ -387,6 +387,13 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         loaded = { system }
       }
       facts = { ...facts, ...loaded, officialProviders: deps.system.officialProviders() }
+      // 看到它已经退出了，下次打开用的就是新设置，不再提醒重开。平常那次盘点几分钟内是复用的，开没开着不算数。
+      for (const { tool } of (force && loaded.externals?.filter(({ running }) => !running)) || []) {
+        for (const id of needsRestart) {
+          const { target } = agentTools[id]
+          if (target.kind === 'external' && target.tool === tool) needsRestart.delete(id)
+        }
+      }
       for (const id of AGENT_TOOL_IDS) {
         const { kind } = detectedStatus(id, facts)
         const { target } = agentTools[id]
@@ -818,8 +825,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       if (guard && outcome === 'no-model') throw new Error('当前账号不支持这个工具正在使用的型号，请检查型号后重试。')
       if (outcome !== 'connected') throw new Error(outcome === 'stale' ? '账号已变化，请重试。' : '当前账号没有适用于该工具的模型，请联系客服。')
     }
-    if (previous?.running && (!guard || guard.isCurrent())) needsRestart.add(id)
     return { message }
+  }
+
+  function quitToApply(id: AgentToolId): string {
+    return `请完全退出 ${spaced(id)}后重新打开，让新的账号设置生效。`
   }
 
   async function applyChange(
@@ -830,12 +840,22 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     if (!account.isCurrent()) return
     const result = await work(account)
     if (!account.isCurrent()) return
-    const hint = provider ? await afterConfigChange(provider, before, account.isCurrent, result) : undefined
+    let hint = provider ? await afterConfigChange(provider, before, account.isCurrent, result) : undefined
     if (!account.isCurrent()) return
     await refresh(partsFor(id))
     if (!account.isCurrent()) return
+    // 以写完以后现看的为准：选来源、核对型号的这段时间里，客户可能刚打开或刚关掉它。看不出来就当开着。
+    const { target } = agentTools[id]
+    const running = target.kind === 'external' && await deps.inspectExternalClient(target.tool).then((status) => status.running, () => true)
+    if (!account.isCurrent()) return
+    if (running) {
+      needsRestart.add(id)
+      hint = quitToApply(id)
+      publish()
+    } else if (target.kind === 'external') needsRestart.delete(id)
     if (verifyAccount && currentSource(id, facts) !== 'account') throw new Error(unverifiedSourceMessage)
-    return { message: customerSentence(result.message, '已切换'), hint }
+    const unverified = result.verified === false ? customerSentence(result.message, '已换成当前账号，但未能确认可用') : undefined
+    return { message: customerSentence(result.message, '已切换'), hint, unverified }
   }
 
   /** 改配置的活一个工具一次只做一件；Codex 两端共用一份配置，算同一个。 */
@@ -1021,7 +1041,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     }
     if (!usesAnotherAccount(id, current)) {
       if (needsRestart.has(id) && current.externals?.[0]?.running) {
-        throw new Error(`请完全退出 ${agentTools[id].name} 后重新打开，让新的账号设置生效。`)
+        throw new Error(quitToApply(id))
       }
       return mayUseAnotherAccount(id, current) ? '。该工具可能未使用当前账号，请在「…」（管理）中确认「账号来源」' : ''
     }
@@ -1042,19 +1062,17 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       }
       return ''
     }
+    let unverified: string | undefined
     try {
-      await applyChange(id, account, active => changeSource(id, 'account', active), true)
+      unverified = (await applyChange(id, account, active => changeSource(id, 'account', active), true))?.unverified
       assertCurrent()
     } catch (error) {
       if (account.isCurrent()) await refresh(partsFor(id))
       throw new Error(describeChangeFailure(error, '未能换成当前账号，请重新检测。'))
     }
-    const { target } = agentTools[id]
-    if (target.kind === 'external' && facts.externals?.some(status => status.tool === target.tool && status.running)) {
-      needsRestart.add(id)
-      throw new Error(`请完全退出 ${agentTools[id].name} 后重新打开，让新的账号设置生效。`)
-    }
-    return ''
+    if (agentTools[id].target.kind === 'external' && needsRestart.has(id)) throw new Error(quitToApply(id))
+    // 换好了、也打开了，但自检说现在还用不了，跟单点「换成当前账号」说一样的话。
+    return unverified ? '。' + unverified.replace(/。$/, '') : ''
   }
 
   /** 只有核实过是默认工作区才沿用原来的打开方式。排队、弹框以后要重新核对，目录变了不能替客户换一个。 */

@@ -1529,6 +1529,51 @@ describe('agents service', () => {
       expect(open).toHaveBeenCalledOnce()
     })
 
+    it.each([true, false])('says to quit an external tool that was open when its card switched the account, and stops once it is closed (open: %s)', async (open) => {
+      // It was opened or closed after the page last looked, so only a fresh look tells.
+      let running = !open
+      let switched = false
+      const app = createFixture({
+        'external-clients:scan': () => [{ tool: 'claudeDesktop', installed: true, running, configured: switched, usesAnotherAccount: !switched, configurationSource: switched ? 'xingmang' : 'other' }],
+        'models:list-configured': () => ['claude-opus-5'],
+        'config:configure-external-tool': () => { switched = true },
+      })
+      await app.ready()
+      running = open
+      const finished = new Promise<AgentsDomainEvent>((resolve) => app.service.subscribe((event) => {
+        if (event.type === 'notice' && event.action === 'change') resolve(event)
+      }))
+      expect(await app.service.setSource({ toolId: 'claude-desktop', source: 'account', onlyIfAnotherAccount: true })).toMatchObject({ ok: true })
+      const notice = await finished
+      expect(notice).toMatchObject({ tone: 'success', message: '已切换' })
+      if (open) expect(notice).toMatchObject({ restartHint: '请完全退出 Claude 桌面端后重新打开，让新的账号设置生效。' })
+      else expect(notice).not.toHaveProperty('restartHint')
+      const pending = async () => {
+        const state = await app.service.getSnapshot()
+        return state.ok && state.data.tools.find(({ id }) => id === 'claude-desktop')?.needsRestart
+      }
+      expect(await pending()).toBe(open)
+      running = false
+      await app.service.recheck()
+      await vi.waitFor(async () => expect(await pending()).toBe(false))
+    })
+
+    it('keeps what the self-check found when switching and opening in one go', async () => {
+      let switched = false
+      const app = createFixture({
+        'config:get': () => ({ providers: { claude: switched ? { hasApiKey: true, matchesRelay: true, configurationOwnership: 'account' } : anotherAccount() } }),
+        'config:switch-account-source': () => {
+          switched = true
+          return { message: '已改用当前账号，但余额不足。请充值后重试。', verified: false }
+        },
+      }, undefined, { confirmAnotherAccount: async () => 'replace' })
+      await app.ready()
+      await launch(app, 'claude')
+      expect(app.run.mock.calls.filter(([channel]) => channel === 'cli:launch')).toHaveLength(1)
+      expect(app.notices()).toEqual(['已打开 Claude Code。已改用当前账号，但余额不足。请充值后重试'])
+      expect(app.events.at(-1)).toMatchObject({ action: 'launch', tone: 'success', warning: true })
+    })
+
     it('does not overwrite a manual edit made while the card was visible', async () => {
       let current = anotherAccount()
       const write = vi.fn(() => ({ message: '已换成当前账号' }))

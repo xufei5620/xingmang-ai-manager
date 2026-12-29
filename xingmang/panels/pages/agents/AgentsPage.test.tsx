@@ -36,6 +36,14 @@ function card(html: string, name: string): string {
 }
 
 describe('AgentsPage', () => {
+  it('says on the card itself that an open desktop client must be quit before the new account applies', () => {
+    const waiting = agentTools.map((tool) => ({ ...tool, status: { kind: 'installed' } as const, needsRestart: true }))
+    const html = renderToStaticMarkup(<AgentsPage {...base} tools={waiting} />)
+    expect(html.match(/完全退出后重新打开，新设置才生效/g)).toHaveLength(2)
+    const closed = waiting.map((tool) => ({ ...tool, needsRestart: false }))
+    expect(renderToStaticMarkup(<AgentsPage {...base} tools={closed} />)).not.toContain('完全退出')
+  })
+
   it('keeps the original launch next to a switch only on installed cards using another account', () => {
     const tools = agentTools.map((tool) => tool.id === 'claude' ? tool : { ...tool, sourceId: undefined, usesAnotherAccount: true as const })
     const html = renderToStaticMarkup(<AgentsPage {...base} tools={tools} />)
