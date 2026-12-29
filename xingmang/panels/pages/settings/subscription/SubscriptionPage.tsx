@@ -9,7 +9,7 @@ import type { OrderRecord } from '../orders/orders-view'
 import { MethodPicker, PayPanel, type MethodOption } from '../purchase/PurchaseParts'
 import type { Day } from '../records/calendar'
 import { formatMoney, type Currency } from '../records/money'
-import { RecordsFailed, RecordsSkeleton, Working } from '../records/RecordParts'
+import { RecordsFailed, RecordsSkeleton, Working, type RecordsFailure } from '../records/RecordParts'
 import { SettingsPage } from '../../../app/SettingsDialog'
 import { SettingsSubdialog } from '../SettingsSubdialog'
 import { SettingsHeading } from '../records/SettingsRows'
@@ -39,7 +39,7 @@ export interface PlanOption {
 
 export type SubscriptionData =
   | { status: 'loading' }
-  | { status: 'failed' }
+  | RecordsFailure
   | {
       status: 'ready'
       plans: ReadonlyArray<PlanOption>
@@ -108,7 +108,7 @@ function SubscriptionCard({ subscription, source, today, currency }: { subscript
 export function SubscriptionPage({ data, today, quotaCurrency, balance, selectedPlanId, paymentMethodId, paying, refreshing, missingPurchase, onSelectPlan, onSelectPaymentMethod, onPreferenceChange, onPay, onRecharge, onShowOrders, onOpenOrder, onContinuePayment, onRetry }: SubscriptionPageProps) {
   const [confirming, setConfirming] = useState<{ plan: PlanOption; method: PlanPaymentMethod } | null>(null)
   if (data.status === 'loading') return <SettingsPage section="subscription"><RecordsSkeleton rows={8} /></SettingsPage>
-  if (data.status === 'failed') return <SettingsPage section="subscription"><RecordsFailed onRetry={onRetry} /></SettingsPage>
+  if (data.status === 'failed') return <SettingsPage section="subscription"><RecordsFailed message={data.message} onRetry={onRetry} /></SettingsPage>
   const { plans, subscriptions, preference, preferenceStatus, recentOrders } = data
   const confirmed = preferenceStatus ? null : preference
   const current = subscriptions.map((subscription) => <SubscriptionCard key={subscription.id} subscription={subscription} source={describeChargeSource(subscription, subscriptions, confirmed, today)} today={today} currency={quotaCurrency} />)

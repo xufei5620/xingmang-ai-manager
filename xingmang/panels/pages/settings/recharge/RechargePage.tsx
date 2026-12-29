@@ -8,14 +8,14 @@ import { estimateTextWidth, MethodPicker, PayPanel, type BillRow } from '../purc
 import { useCountedAmount } from '../purchase/use-counted-amount'
 import type { Day } from '../records/calendar'
 import { formatMoney, type Currency } from '../records/money'
-import { EmptyRecords, RecordsFailed, RecordsSkeleton, Working } from '../records/RecordParts'
+import { EmptyRecords, RecordsFailed, RecordsSkeleton, Working, type RecordsFailure } from '../records/RecordParts'
 import { cleanCustomAmount, describeTier, describeTopupResult, findCustomAmountProblem, formatTidyMoney, resolveTopupAmount, resolveTopupStep, type AmountChoice, type TopupMethod, type TopupQuote } from './recharge-view'
 import '../records/records.css'
 import './recharge.css'
 
 export type RechargeData =
   | { status: 'loading' }
-  | { status: 'failed' }
+  | RecordsFailure
   | {
       status: 'ready'
       /** 金额选项、最低金额和支付方式都照站点返回的写。一种支付方式都没有就是暂时不能充值。 */
@@ -62,7 +62,7 @@ export function RechargePage(props: RechargePageProps) {
   const customInput = useRef<HTMLInputElement>(null)
   const pressed = useRef<{ amount: number | null; methodId: string | null; payable: number | null } | null>(null)
   if (data.status === 'loading') return <SettingsPage section="recharge"><RecordsSkeleton rows={6} /></SettingsPage>
-  if (data.status === 'failed') return <SettingsPage section="recharge"><RecordsFailed onRetry={props.onRetry} /></SettingsPage>
+  if (data.status === 'failed') return <SettingsPage section="recharge"><RecordsFailed message={data.message} onRetry={props.onRetry} /></SettingsPage>
 
   const { amounts, minimum, methods, supportsCodes, recentOrders } = data
   // 按档位预留千分位和两位小数，不能等报价陆续回来才换列、把鼠标下面的档位换掉。
@@ -150,7 +150,7 @@ export function RechargePage(props: RechargePageProps) {
                 rows={rows}
                 result={{ label: '充值后余额', value: after === null ? '—' : <CountedMoney amount={after} currency={balanceCurrency} /> }}
                 summary={selected ? describeTopupResult(quote, balanceCurrency) : null}
-                note={checking ? '这是上次报价，正在核对。' : null}
+                note={step.kind === 'retry-quote' && quote.status === 'failed' ? quote.message : checking ? '这是上次报价，正在核对。' : null}
                 disabled={step.kind === 'blocked' || step.kind === 'working'}
                 onPressStart={() => { pressed.current = { amount, methodId, payable } }}
                 onPay={act}

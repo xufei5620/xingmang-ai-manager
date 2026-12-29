@@ -160,7 +160,7 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
     return (
       <CodeLayout {...frame}>
         {state.status === 'loading' && <div className="code-panel-note" role="status">正在读取</div>}
-        {state.status === 'failed' && <div className="code-panel-note" role="alert"><span>项目读取失败</span><Button onClick={() => void code.reload()}><Icon name="refresh-cw" size={16} />重新读取</Button></div>}
+        {state.status === 'failed' && <div className="code-panel-note" role="alert"><span>{state.workspaceError?.trim() || '项目读取失败'}</span><Button onClick={() => void code.reload()}><Icon name="refresh-cw" size={16} />重新读取</Button></div>}
       </CodeLayout>
     )
   }

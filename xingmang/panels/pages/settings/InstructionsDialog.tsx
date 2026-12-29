@@ -19,15 +19,17 @@ interface InstructionsDialogProps {
   value: string
   /** 上次没存就关掉的那份。 */
   draft?: string
+  retryText?: string
   /** 点“取消”是不要了，给 undefined；按 Esc 或右上角关掉的留着。 */
   onDraftChange(draft: string | undefined): void
   onSave(text: string): Promise<SettingsActionResult>
   onClose(): void
 }
 
-export function InstructionsDialog({ value, draft: savedDraft, onDraftChange, onSave, onClose }: InstructionsDialogProps) {
+export function InstructionsDialog({ value, draft: savedDraft, retryText, onDraftChange, onSave, onClose }: InstructionsDialogProps) {
   const draft = savedDraft ?? value
   const [failure, setFailure] = useState<string>()
+  const retryWrite = retryText === draft.trim()
   const { pending, run } = useSettingsAction()
   const length = [...draft].length
 
@@ -49,7 +51,15 @@ export function InstructionsDialog({ value, draft: savedDraft, onDraftChange, on
       width={600}
       top={190}
       onClose={onClose}
-      footer={<><Button variant="quiet" onClick={discard}>取消</Button><span className="xm-spacer" /><Button variant="primary" disabled={pending || length > maximumLength || draft.trim() === value.trim()} onClick={() => void save()}>保存</Button></>}
+      footer={(
+        <>
+          <Button variant="quiet" onClick={discard}>取消</Button>
+          <span className="xm-spacer" />
+          <Button variant="primary" disabled={pending || length > maximumLength || (!retryWrite && draft.trim() === value.trim())} onClick={() => void save()}>
+            {retryWrite ? '重试写入' : '保存'}
+          </Button>
+        </>
+      )}
     >
       <h2>自定义指令</h2>
       <p className="settings-lead">写入 Claude Code、Codex 和 Grok 的全局指令，对新对话生效。不适用于内置 DeepSeek。</p>
@@ -71,7 +81,10 @@ export function InstructionsDialog({ value, draft: savedDraft, onDraftChange, on
       <div className="settings-suggestions">
         <span>添加</span>
         {suggestions.filter((sentence) => !draft.includes(sentence)).map((sentence) => (
-          <button key={sentence} type="button" disabled={pending} onClick={() => onDraftChange(appendInstruction(draft, sentence))}><Icon name="plus" size={14} />{sentence}</button>
+          <button key={sentence} type="button" disabled={pending} onClick={() => {
+            onDraftChange(appendInstruction(draft, sentence))
+            setFailure(undefined)
+          }}><Icon name="plus" size={14} />{sentence}</button>
         ))}
       </div>
       <FailureLine message={failure} />

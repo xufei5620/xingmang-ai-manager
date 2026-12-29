@@ -7,6 +7,7 @@ import { RechargeCodeDialog } from '../../../pages/settings/recharge/RechargeCod
 import { RechargePage, type RechargeData } from '../../../pages/settings/recharge/RechargePage'
 import { resolveTopupAmount, type AmountChoice, type TopupQuote } from '../../../pages/settings/recharge/recharge-view'
 import { formatMoney } from '../../../pages/settings/records/money'
+import { readResult } from '../../../pages/shared/read-result'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle, useLoaded } from '../use-loaded'
 import { useKnownPrices } from './known-prices'
@@ -48,7 +49,7 @@ interface CodeState {
 const emptyCode: CodeState = { code: '', busy: false, error: null, done: null }
 
 /** 核价失败后只保留一个供对照的数，不能再把它当作已核实的应付。 */
-type Price = number | { status: 'failed' | 'loading'; previous?: number }
+type Price = number | { status: 'failed' | 'loading'; previous?: number; message?: string }
 
 /**
  * 预取、自己填的金额和付款前复核排同一队。一次只排下一档，刚选中的金额不必等整排。
@@ -73,7 +74,7 @@ function createQuoteQueue(billing: HostSettingsProps['billing'], initial: TopupI
     return result
   }
   async function fetchPrice(amount: number, current: () => boolean) {
-    const answer = await settle(() => billing.topup.quoteTopupAmount({ amount }))
+    const answer = await readResult(() => billing.topup.quoteTopupAmount({ amount }))
     if (!current()) return null
     const value = answer.ok && answer.data.amount === amount ? answer.data.payableAmount : null
     if (value !== null && Number.isFinite(value) && value >= 0.01) {
@@ -81,7 +82,11 @@ function createQuoteQueue(billing: HostSettingsProps['billing'], initial: TopupI
       return value
     }
     const last = store.getState().prices.get(amount)
-    setPrice(amount, { status: 'failed', previous: typeof last === 'number' ? last : last?.previous })
+    setPrice(amount, {
+      status: 'failed',
+      previous: typeof last === 'number' ? last : last?.previous,
+      message: answer.ok ? undefined : answer.error.customerMessage,
+    })
     return null
   }
   function read(amount: number, current: () => boolean) {
@@ -218,7 +223,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
     [orders, siteId, flow.openTradeNos],
   )
   const data: RechargeData = !info || !siteId
-    ? { status: loaded.status === 'failed' ? 'failed' : 'loading' }
+    ? loaded.status === 'failed' ? loaded : { status: 'loading' }
     : { status: 'ready', amounts, tiers, minimum: info.minTopup, methods, supportsCodes: info.redemptionEnabled, recentOrders }
 
   function pay(value: number, paymentMethod: string) {

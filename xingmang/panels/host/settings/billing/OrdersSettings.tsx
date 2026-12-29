@@ -118,7 +118,7 @@ function OrdersSettings(props: HostSettingsProps) {
   const start = (Math.min(filter.page, countPages(filtered.length, filter.pageSize)) - 1) * filter.pageSize
   const data: OrdersData = value && !older.searching
     ? { status: 'ready', orders: filtered.slice(start, start + filter.pageSize), total: filtered.length, summary: summarizeOrders(filtered), hasAny: orders.length > 0, recentOnly: value.partial ? value.orders.length : undefined }
-    : { status: loaded.status === 'failed' ? 'failed' : 'loading' }
+    : loaded.status === 'failed' ? loaded : { status: 'loading' }
 
   // 付完款直接点“开发票”过来的，要等能开的订单读到了才知道是哪一笔。
   const paidTradeNo = intent?.kind === 'invoice-order' ? intent.tradeNo : null

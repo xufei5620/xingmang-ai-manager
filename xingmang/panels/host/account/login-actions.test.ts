@@ -31,7 +31,7 @@ describe('login actions', () => {
       const fail = async () => ({ ok: false as const, error: { code: 'NETWORK_ERROR' as const, customerMessage, retryable: true, problemCode } })
       const { actions } = open({ login: fail, switchSavedAccount: fail }, site)
       for (const result of [await actions.onSubmit({ ...typed, site }), await actions.onSubmit({ ...typed, site, useSavedPassword: true, password: '' }), await actions.onSelectSavedAccount('s8')]) {
-        expect(result).toMatchObject({ error: { message: customerMessage, problemCode, highlightBox: false } })
+        expect(result).toMatchObject({ error: { message: customerMessage, problemCode, highlightBox: false, action: { kind: 'network-settings' } } })
         expect(result).not.toHaveProperty('clearSavedPassword')
       }
     })
@@ -69,7 +69,23 @@ describe('login actions', () => {
   it('keeps what was typed and the saved password when the network is down', async () => {
     const { actions } = open({ login: async () => uiErr('NETWORK_ERROR', '') })
     const result = await actions.onSubmit({ ...typed, useSavedPassword: true })
-    expect(result).toMatchObject({ error: { highlightBox: false } })
+    expect(result).toMatchObject({ error: { message: '网络未连接，请检查后重试', highlightBox: false, action: { label: '网络设置' } } })
+    expect(result).not.toHaveProperty('clearSavedPassword')
+  })
+
+  it('keeps the network diagnosis and offers network settings without blaming the password', async () => {
+    const message = '系统中设置的代理无法连接，请检查代理或加速设置后重试。'
+    const { actions, onSignedIn } = open({ login: async () => uiErr('NETWORK_ERROR', message) })
+    await expect(actions.onSubmit(typed)).resolves.toEqual({
+      error: { message, field: 'pwd', highlightBox: false, action: { label: '网络设置', kind: 'network-settings' } },
+    })
+    expect(onSignedIn).not.toHaveBeenCalled()
+  })
+
+  it('does not mark a password invalid when the saved account has expired', async () => {
+    const { actions } = open({ switchSavedAccount: async () => uiErr('SAVED_ACCOUNT_EXPIRED', '该账号登录已过期') })
+    const result = await actions.onSelectSavedAccount('s8')
+    expect(result).toMatchObject({ error: { message: '该账号登录已过期', highlightBox: false } })
     expect(result).not.toHaveProperty('clearSavedPassword')
   })
 
@@ -112,6 +128,23 @@ describe('login actions', () => {
   it('offers the website for what the app cannot do yet', async () => {
     const { actions } = open({})
     await expect(actions.onSubmit({ ...typed, step: 'fp' })).resolves.toMatchObject({ error: { action: { kind: 'open-website' } } })
+  })
+
+  it.each(['lnk', 'npw'] as const)('shows reset failures on the visible new password field at %s', async (step) => {
+    const payload = { ...typed, step, resetToken: 'example-reset' }
+    const { actions, onSignedIn } = open({ resetPassword: async () => uiErr('NETWORK_ERROR', '无法连接账号服务') })
+    await expect(actions.onSubmit(payload)).resolves.toMatchObject({
+      error: { field: 'npw', message: '无法连接账号服务', highlightBox: false, action: { kind: 'network-settings' } },
+    })
+    expect(onSignedIn).not.toHaveBeenCalled()
+    const rejected = open({ resetPassword: async () => uiErr('INVALID_INPUT', '请重新获取重置链接') })
+    await expect(rejected.actions.onSubmit(payload)).resolves.toMatchObject({
+      error: { field: 'npw', message: '请重新获取重置链接' }, focusField: 'npw',
+    })
+    const expired = open({ resetPassword: async () => uiErr('EMAIL_CODE_INVALID', '重置链接已过期') })
+    await expect(expired.actions.onSubmit(payload)).resolves.toMatchObject({
+      error: { field: 'npw', message: '重置链接已过期', highlightBox: false, action: { kind: 'forgot-password' } },
+    })
   })
 
   it('does not say the registration failed when only the sign-in after it did', async () => {

@@ -1,7 +1,7 @@
 import type { UsageOverview as UsageOverviewData, UsageSourceId } from '../../../../core/usage-contract'
 import { Segmented } from '../../../ui/controls'
 import { addDays, resolveDayRange, type Day, type DayRange } from '../records/calendar'
-import { EmptyRecords, RecordsFailed, RecordsSkeleton } from '../records/RecordParts'
+import { EmptyRecords, RecordsFailed, RecordsSkeleton, type RecordsFailure } from '../records/RecordParts'
 import { SettingsPage } from '../../../app/SettingsDialog'
 import { clearUsageFilter, type UsageRecordsFilter } from './usage-view'
 import { UsageOverview, type RecentUsage } from './UsageOverview'
@@ -21,7 +21,7 @@ export interface UsagePageState {
 
 export type UsageOverviewState =
   | { status: 'loading' }
-  | { status: 'failed' }
+  | RecordsFailure
   | { status: 'ready'; overview: UsageOverviewData; recent: RecentUsage }
 
 export interface UsagePageProps {
@@ -56,7 +56,7 @@ export function UsagePage({ state, overview, records, sources, today, onStateCha
     <SettingsPage section="usage" actions={<Segmented label="用量明细" options={tabs} value={tab} onChange={(next) => change({ tab: next })} />}>
       {neverUsed && <EmptyRecords title="暂无使用记录" />}
       {!neverUsed && tab === 'overview' && overview.status === 'loading' && <RecordsSkeleton rows={9} />}
-      {!neverUsed && tab === 'overview' && overview.status === 'failed' && <RecordsFailed onRetry={onRetry} />}
+      {!neverUsed && tab === 'overview' && overview.status === 'failed' && <RecordsFailed message={overview.message} onRetry={onRetry} />}
       {!neverUsed && tab === 'overview' && overview.status === 'ready' && (
         <UsageOverview
           overview={overview.overview}
@@ -77,7 +77,7 @@ export function UsagePage({ state, overview, records, sources, today, onStateCha
       )}
       {!neverUsed && tab === 'records' && (
         <UsageRecords
-          data={overview.status === 'ready' ? records : { status: overview.status, known: null }}
+          data={overview.status === 'ready' ? records : { ...overview, known: null }}
           filter={filter}
           sources={sources}
           supportsConversations={ready?.capabilities.supportsConversations ?? false}
