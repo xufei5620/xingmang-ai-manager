@@ -1411,6 +1411,9 @@ export interface ChatDraft {
 /** 这些字是谁的。换账号时晚到的一次保存，凭它才不会记到新账号名下。 */
 export type ChatDraftOwner = Pick<UiAccountLease, 'siteId' | 'userId'>
 
+/** 没发出去的字一段最多存这么多。往输入框里放字以前也照它量，放不下就不动原来的。 */
+export const CHAT_DRAFT_MAX_TEXT_LENGTH = 200_000
+
 export interface ChatDraftsSnapshot {
   readonly owner: ChatDraftOwner
   /** 首页草稿的项目仍在且已核对时，给这次登录一份新的选择。null 表示没有，旧主程序不回这一项。 */

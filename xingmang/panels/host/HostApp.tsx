@@ -40,7 +40,7 @@ import { HostHistory } from './chat/HostHistory'
 import { HostHome } from './chat/HostHome'
 import { describeMissingProvider } from './chat/provider-options'
 import { useUnfinishedConversation } from './chat/unfinished-conversation'
-import { addToDraft } from './composer-draft'
+import { fitToDraft } from './composer-draft'
 import { HostPendingMessage } from './first-run/HostPendingMessage'
 import { hasWaitingMessage } from './first-run/pending-control'
 import { restartComputer, useFirstRunHome } from './first-run/use-first-run'
@@ -828,8 +828,14 @@ export function HostApp(props: HostAppProps) {
         showToast,
         navigate: (id) => openPage(id, 'page'),
         fillComposer: (offered) => {
-          chat?.setHomeText(addToDraft(chat.getState().homeText, offered))
+          const words = fitToDraft(chat?.getState().homeText ?? '', offered)
+          if (words === null) {
+            showToast({ text: '内容太长，输入框放不下，请选一段复制' })
+            return false
+          }
+          chat?.setHomeText(words)
           openPage('home', 'sidebar')
+          return true
         },
         restartComputer: deviceNotices && (() => void restartComputer(deviceNotices, notify)),
         installAccount,

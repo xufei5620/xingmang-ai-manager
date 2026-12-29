@@ -9,6 +9,7 @@ import {
   assertSafeDataFile, ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, removeSafeDataFile, SafeDataReadLimitError,
   writeAtomicSafeUtf8File,
 } from '../safe-local-data'
+import { CHAT_DRAFT_MAX_TEXT_LENGTH } from '../ui-bridge/core/chat-contract'
 import type { ChatDomainService, ChatDraft, ChatDraftContinuation, ChatDraftExtra, ChatDraftOwner, ChatDraftsSnapshot, ChatHeldQuestion, ChatSaveDraftInput, ChatSaveDraftResult } from '../ui-bridge/core/chat-contract'
 import { isCatalogId, isCatalogModel } from './service-catalog-options'
 import type { NativeChatFolders, NativeChatProjectTarget } from './service-folders'
@@ -28,7 +29,7 @@ const noWords = '{"version":1,"draft":null}\n'
 // The read limit applies to the complete file, including the version, wrapper and newline.
 const draftEnvelopeBytes = Buffer.byteLength(noWords) - 'null'.length
 const replacementMarkerBytes = Buffer.byteLength(',"instead":""') + 64
-const maximumTextLength = 200_000
+const maximumTextLength = CHAT_DRAFT_MAX_TEXT_LENGTH
 const maximumDrafts = 500
 const maximumExtras = 64
 const maximumHeldQuestions = 200

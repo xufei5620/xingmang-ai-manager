@@ -85,6 +85,25 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await page.evaluate(() => window.appsHost.calls.filter(([name]) => ['createConversation', 'sendMessage'].includes(name))), [])
   })
 
+  check('classic works: a conversation too long for the box leaves the draft and the details alone', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    const history = await previousWorks(page)
+    const draft = '长'.repeat(199_990)
+    await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
+    await page.locator('.composer textarea').fill(draft)
+    await page.locator('.xm-sidebar').getByRole('button', { name: '应用中心' }).click()
+    await history.getByRole('searchbox').fill('计划31')
+    await history.getByRole('button', { name: '查看旅行计划31' }).click()
+    const dialog = page.getByRole('dialog', { name: '旅行计划31' })
+    await dialog.getByRole('button', { name: '接着聊' }).click()
+    await page.getByText('内容太长，输入框放不下，请选一段复制').waitFor()
+    await dialog.getByRole('button', { name: '复制文字' }).waitFor()
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+    await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
+    assert.equal(await page.locator('.composer textarea').inputValue(), draft)
+  })
+
   check('classic works: open archived canvas, editing notes and isolated media without adding items', async (page) => {
     const history = await previousWorks(page)
     const select = (name) => history.getByRole('radio', { name }).click()

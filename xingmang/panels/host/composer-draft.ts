@@ -1,3 +1,5 @@
+import { CHAT_DRAFT_MAX_TEXT_LENGTH } from '../../core/chat-contract'
+
 /**
  * 别的页面（灵感的“做同款”、插件的“示例”）往首页输入框里放一段话。
  * 客户写了一半的话不盖掉，接在后面；同一段连着点两次只放一次。
@@ -8,4 +10,10 @@ export function addToDraft(draft: string, offered: string): string {
   if (!written) return addition
   if (!addition || written === addition || written.endsWith(`\n\n${addition}`)) return draft
   return `${written}\n\n${addition}`
+}
+
+/** 接上以后还存得下才给，存不下是 null：硬放进去，这台电脑上原来存着的那几句也跟着没了。 */
+export function fitToDraft(draft: string, offered: string): string | null {
+  const words = addToDraft(draft, offered)
+  return words !== draft && words.length > CHAT_DRAFT_MAX_TEXT_LENGTH ? null : words
 }

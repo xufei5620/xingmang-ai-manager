@@ -92,7 +92,7 @@ function HistoryDetail({ detail, onClose, onOpen, onCopy, onContinue }: WorkHist
     <Dialog label={item.title} width={640} className="app-history-detail" onClose={onClose} closeOnScrim>
       <h2 title={item.title}>{item.title}</h2>
       {failed
-        ? <p role="alert">{damagedMessage}</p>
+        ? <p role="alert">这一件现在读不出来，请重新读取</p>
         : text === undefined
           ? <WorkingLabel>正在读取内容</WorkingLabel>
           : <div className="app-history-text" role="region" aria-label={`${kinds[item.kind].label}内容`} tabIndex={0}>{text || '没有文字内容'}</div>}

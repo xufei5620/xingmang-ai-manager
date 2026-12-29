@@ -24,7 +24,7 @@ export function useWorkHistory(
   api: WorksApi | undefined,
   accountScope: object,
   showToast: (message: ToastMessage) => void,
-  fillComposer: ((text: string) => void) | undefined,
+  fillComposer: ((text: string) => boolean) | undefined,
 ) {
   const [view, setView] = useState<HistoryView>()
   // 接口绑在本次登录上。切换时当前这一帧就要藏起旧记录，不能等下一次读取完成。
@@ -123,8 +123,7 @@ export function useWorkHistory(
     onList: (section, query, offset) => void load({ section, query, offset }),
     onContinue(text) {
       if (!fillComposer) return showToast({ text: '暂时不能开始对话，请先复制文字' })
-      close()
-      fillComposer(text)
+      if (fillComposer(text)) close()
     },
   }
   return { history, media: visible?.media, close, save }

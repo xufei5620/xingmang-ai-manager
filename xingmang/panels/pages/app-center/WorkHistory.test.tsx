@@ -138,7 +138,7 @@ describe('work history in the app center', () => {
     expect(loading).toContain('关闭')
     expect(loading).not.toContain('接着聊')
     const failed = render({ detail: { item: conversation, failed: true } })
-    expect(failed).toContain('这一件读不出来，原文件还在')
+    expect(failed).toContain('这一件现在读不出来，请重新读取')
     expect(failed).toContain('重新读取')
     expect(failed).toContain('关闭')
     expect(failed).not.toContain('复制文字')

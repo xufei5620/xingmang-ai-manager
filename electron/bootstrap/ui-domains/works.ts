@@ -246,7 +246,7 @@ export function createWorksRuntime(
       }
     } catch (error) {
       if (work) fail(error, '这个作品的文件找不到了')
-      else fail('history', '这一件读不出来，原文件还在')
+      else fail('history', '这一件现在读不出来，请重新读取')
       return
     }
     if (!isMine()) return
@@ -312,7 +312,7 @@ export function createWorksRuntime(
         try {
           return { ok: true, data: { text: await history.read(id) } }
         } catch {
-          return failure('NOT_FOUND', '这一件读不出来，原文件还在', true)
+          return failure('NOT_FOUND', '这一件现在读不出来，请重新读取', true)
         }
       },
       async saveHistory({ id }) {
