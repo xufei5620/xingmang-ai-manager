@@ -130,6 +130,9 @@ function TurnContent(props: TurnViewProps) {
   const showsPlan = planMarkdown !== undefined && !items.some((item) => item.type === 'text' && item.text.trim() === planMarkdown.trim())
   const waitingSubagent = items.some((item) => item.type === 'subagents' && item.agents.some(({ status }) => status === 'awaiting-approval'))
   const last = items.at(-1)
+  // 帮手可能没有单独一行，工具运行中也能插入进度文字。只在本轮没有活动进行、末条原始消息仍是这段正文时计时。
+  const writing = last?.type === 'text' && last.streaming && messages.at(-1)?.messageId === last.key
+    && !messages.some(({ activity }) => activity?.status === 'running')
   const idle = active && !waiting && !isMoving(last)
   const unanswered = items.some((item) => item.type === 'question' && item.entry.result.kind === 'unanswered' && isReopenable(item.entry))
   // 答过的记录靠右，把 AI 的话分成前后几段。
@@ -158,7 +161,7 @@ function TurnContent(props: TurnViewProps) {
           {waiting === 'approval' && !waitingSubagent && <div className="conversation-step-row waiting"><Icon name="hand" size={16} />等待批准</div>}
           {/* 这里的每一轮都已经交给工具了，等的是回答；还在打开工具时显示的是没发完的那一条。 */}
           {idle && <Shimmer>正在处理</Shimmer>}
-          {props.responding && !waiting && !waitingSubagent && last?.type === 'text' && last.streaming && <StalledReplyHint key={last.key} text={last.text} />}
+          {props.responding && !waiting && !waitingSubagent && writing && <StalledReplyHint key={last.key} text={last.text} />}
           {fileChanges && <FileChanges changes={fileChanges} diffs={props.diffs} isSystemOpenable={props.isSystemOpenable} onRequestDiff={actions.onRequestDiff} onOpenFile={actions.onOpenFile} onRevealFile={actions.onRevealFile} onOpenFolder={actions.onOpenFolder} />}
           {/* 主动停止时提问卡已有按钮。意外中断仍需说明原因和重试风险。 */}
           {stop && !(unanswered && latest && stop.byCustomer) && (stop.byCustomer

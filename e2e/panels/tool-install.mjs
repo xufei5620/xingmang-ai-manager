@@ -65,8 +65,8 @@ async function installFakeHost(platform) {
     port2.postMessage(null)
   })
   /** 首页那一条现在该是什么样。 */
-  world.showInstall = (providerId, phase, extra) => {
-    firstRun = { ...firstRun, defaultTool: { ...defaultTool, effectiveProviderId: providerId, showInstallAction: extra?.interrupted === true }, installState: installState(providerId, phase, extra) }
+  world.showInstall = (providerId, phase, extra, notice = null) => {
+    firstRun = { ...firstRun, defaultTool: { ...defaultTool, effectiveProviderId: providerId, showInstallAction: extra?.interrupted === true, notice }, installState: installState(providerId, phase, extra) }
     firstRunEvents.emit({ type: 'default-tool-changed', sessionRevision: 1, defaultTool: firstRun.defaultTool })
     firstRunEvents.emit({ type: 'install-state-changed', sessionRevision: 1, installState: firstRun.installState })
     return inOwnTask()
@@ -336,6 +336,33 @@ export default function register({ check, open, visit }) {
     await shoot(page, '5-恢复以后')
   }))
 
+  for (const [id, name] of Object.entries({ dsh: 'DeepSeek', codex: 'Codex', claude: 'Claude Code' })) {
+    check(`re-reading models clears only the old connection notice for ${name}`, shared => withHost(shared, async page => {
+      const notice = `${name} 暂时无法连接，请稍后重试。`
+      await page.evaluate(async ({ id, notice }) => {
+        await window.world.finish(id)
+        await window.world.readListAgain(false)
+        await window.world.showInstall(id, 'idle', { retryable: true, actionHint: 'retry', customerMessage: notice }, notice)
+      }, { id, notice })
+      await page.getByRole('button', { name: `切换 AI，当前：${name}` }).waitFor()
+      const box = page.getByRole('textbox').first()
+      await box.fill('保留这句话')
+      const reload = page.locator('.composer').getByRole('button', { name: '重新读取', exact: true })
+      await reload.waitFor()
+      await page.evaluate(() => window.world.reconnect())
+      await reload.click()
+      await reload.waitFor({ state: 'detached' })
+      assert.equal(await page.getByRole('button', { name: '开始', exact: true }).isEnabled(), true)
+      assert.equal(await page.getByText(notice, { exact: true }).count(), 0)
+      // 同一工具的其他提醒仍然要看得到，不能因为读到了型号就一律过滤。
+      const fallback = `所选工具暂时无法使用，已改用 ${name}。`
+      await page.evaluate(({ id, fallback }) => window.world.showInstall(id, 'ready', {}, fallback), { id, fallback })
+      await page.getByText(fallback, { exact: true }).waitFor()
+      assert.equal(await box.inputValue(), '保留这句话')
+      assert.deepEqual(await calls(page), [])
+    }))
+  }
+
   check('an unreachable default tool only re-reads models and never queues the draft', (shared) => withHost(shared, async (page) => {
     const box = page.getByRole('textbox').first()
     const send = page.getByRole('button', { name: '开始', exact: true })
@@ -345,8 +372,12 @@ export default function register({ check, open, visit }) {
     await page.getByText(/DeepSeek 模型读取失败.*未连接网络/).waitFor()
     assert.equal(await send.isDisabled(), true)
     await box.press('Enter')
-    const reads = await page.evaluate(() => { window.world.reconnect(); return window.world.catalogReads })
     const reload = page.locator('.composer').getByRole('button', { name: '重新读取', exact: true })
+    await reload.click()
+    await reload.waitFor()
+    assert.equal(await send.isDisabled(), true)
+    assert.equal(await page.getByText(/DeepSeek 模型读取失败.*未连接网络/).count(), 1)
+    const reads = await page.evaluate(() => { window.world.reconnect(); return window.world.catalogReads })
     await reload.click()
     await reload.waitFor({ state: 'detached' })
     assert.equal(await page.evaluate(() => window.world.catalogReads), reads + 1)

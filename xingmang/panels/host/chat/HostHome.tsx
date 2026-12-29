@@ -63,10 +63,12 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
   const models = modelReadStatus(catalog, provider, chat)
   const queues = sendsWhenReady(firstRun?.snapshot ?? null, providerId)
   const defaultTool = firstRun?.snapshot.defaultTool
-  const defaultNotice = defaultTool?.effectiveProviderId === providerId ? defaultTool.notice ?? undefined : undefined
   const picked = firstRun ? pickHomeInstall(firstRun, provider) : undefined
-  // 主程序的安装状态可能还停在断网那一刻，清单有自己的重读按钮，读回来也不再显示旧的断网提示。
-  const install = picked?.view.status === 'unreachable' && (models.block || !provider.unavailable) ? undefined : picked
+  // 首次启动把同一句连接提示放在安装状态和默认工具里。重读只更新清单，两处旧提示一起收起，改用其他工具等提醒照留。
+  const unreachable = picked?.view.status === 'unreachable'
+  const install = unreachable && (models.block || !provider.unavailable) ? undefined : picked
+  const staleNotice = unreachable && !provider.unavailable && defaultTool?.notice === firstRun?.snapshot.installState.customerMessage
+  const defaultNotice = defaultTool?.effectiveProviderId === providerId && !staleNotice ? defaultTool.notice ?? undefined : undefined
   // 选着的这一家正在「AI 智能体」那边装：底边那一条说着进度，这里就不能再说它没安装。
   const installingElsewhere = install?.providerId !== undefined && (install.view.status === 'installing' || install.view.status === 'queued')
   const pending = firstRun?.snapshot.pendingSend
