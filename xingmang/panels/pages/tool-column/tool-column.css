@@ -11,6 +11,7 @@
 .tool-switcher:is(:hover, [aria-expanded='true']) { background: var(--hover-soft); }
 .tool-switcher b { font-size: 16px; white-space: nowrap; }
 .tool-switcher > svg { color: var(--ink-3); margin-left: -4px; }
+.tool-switcher-others { margin-left: auto; display: grid; flex: none; }
 .tool-tile { width: 28px; height: 28px; border-radius: 9px; background: #fff; box-shadow: 0 0 0 1px var(--line-2), 0 2px 5px #12294d1a; display: grid; place-items: center; flex: none; }
 
 .tool-search { height: 38px; padding: 0 4px 0 11px; border-radius: 10px; display: flex; align-items: center; gap: 11px; flex: none; background: var(--card); box-shadow: 0 0 0 1px var(--line-2); color: var(--ink-3); }
@@ -46,16 +47,16 @@
 .tool-project.missing :is(.tool-project-name, .tool-project-icon) { color: var(--ink-3); }
 .tool-project-missing { font-size: 12px; font-weight: 400; color: var(--gold); flex: none; }
 
-/* 停上去、用 Tab 走到时，记号的位置换成“更多” */
+/* 停上去、用 Tab 走到时，记号的位置换成“更多”。选中后正文可能没读到，蓝点留在按钮旁。 */
 .tool-more.xm-icon-button { position: absolute; right: 4px; width: 26px; height: 24px; border-radius: 7px; opacity: 0; }
 :is(.tool-project-row, .tool-talk):is(:hover, :focus-within, .menu-open) > .tool-more { opacity: 1; }
 :is(.tool-project-row, .tool-talk):is(:hover, :focus-within, .menu-open):has(> .tool-more) > button:first-child { padding-right: 34px; }
-:is(.tool-project-row, .tool-talk):is(:hover, :focus-within, .menu-open):has(> .tool-more) > button:first-child > :is(.tool-label ~ *) { display: none; }
+:is(.tool-project-row, .tool-talk):is(:hover, :focus-within, .menu-open):has(> .tool-more) > button:first-child > :is(.tool-label ~ *):not(.selected > button > .tool-unread) { display: none; }
 
 .tool-pin { width: 16px; display: grid; place-items: center; color: var(--ink-3); flex: none; }
 .tool-native-mark { display: grid; color: var(--blue); flex: none; }
 .tool-unread { width: 7px; height: 7px; margin-right: 4px; border-radius: 50%; background: var(--blue); flex: none; }
-:is(.tool-project-row, .tool-talk) .xm-waiting-dot { margin-right: 3px; }
+:is(.tool-project-row, .tool-talk, .tool-switcher-others, .tool-switcher-row) .xm-waiting-dot { margin-right: 3px; }
 .tool-rename { flex: 1; min-width: 0; height: 26px; margin: 0 -5px 0 -7px; padding: 0 7px; border-radius: 7px; background: var(--card); box-shadow: 0 0 0 1.5px var(--blue); font-size: 14px; color: var(--ink); outline: 0; }
 
 .tool-rest { height: 28px; padding: 0 11px 0 37px; border-radius: 8px; font-size: 13px; color: var(--ink-3); }

@@ -68,6 +68,7 @@ import { countRunningConversations } from './settings/running-tasks'
 import { HostToolStart } from './tools/HostToolStart'
 import { findGroupId, findProject, findSummary, listProjectConversations, pickConversation } from './tools/to-tool-column'
 import { ToolFrame, type ToolColumnView } from './tools/ToolFrame'
+import { useTalkStatuses } from './tools/use-talk-status'
 import { useToolLists } from './tools/use-tool-lists'
 import { useAppUpdate } from './updates/use-app-update'
 import { useLeftoverClicks } from './use-leftover-clicks'
@@ -507,6 +508,10 @@ export function HostApp(props: HostAppProps) {
   const talk = talkId === null ? undefined : chatState.conversations[talkId]?.detail ?? chatState.list.items.find(({ conversationId: id }) => id === talkId) ?? findSummary(toolLists?.getState(), talkId)
   /** 对话页左边是哪个工具的一栏。从通知点开、还没读到的，读到以前不知道。 */
   const columnToolId = startingTool ?? (showingPending ? pendingSend?.draft?.providerId : talk?.providerId)
+  const opened = talkId === null ? undefined : chatState.conversations[talkId]
+  const showingTalk = hostState.phase === 'signed-in' && signingInTo === null && !switchingAccount && openSettings === null && panel === null
+  const shownDetail = showingTalk && opened?.status === 'ready' && !opened.detailStale && !opened.outgoing ? opened.detail : undefined
+  const talkStatuses = useTalkStatuses(activeBridge?.chat, owner, shownDetail, chat?.refreshAnswer)
   const shownTalk = useRef(talkId)
   useEffect(() => {
     shownTalk.current = talkId
@@ -565,6 +570,7 @@ export function HostApp(props: HostAppProps) {
     theme: hostState.theme,
     windowActions,
     maximized: hostState.maximized,
+    fullScreen: hostState.fullScreen,
     toast: expiredWorkToast ? undefined : toast,
     onToastDismiss: dismissToast,
   }
@@ -1017,6 +1023,7 @@ export function HostApp(props: HostAppProps) {
             <ToolFrame
               chat={chat}
               lists={toolLists}
+              statuses={talkStatuses}
               provider={findProvider(columnToolId)}
               providers={chatState.providers}
               activeId={talk?.conversationId}

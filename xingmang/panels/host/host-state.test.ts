@@ -112,6 +112,15 @@ describe('host session', () => {
     expect(view.state).toMatchObject({ maximized: true, theme: 'dark', themeChoice: 'dark' })
   })
 
+  it('takes a window that no longer says it is full screen as not full screen', async () => {
+    const fake = createFakeBridge({ window: { getState: async () => uiOk({ ...fakeWindowState, fullScreen: true }) } })
+    const { view } = mount(fake)
+    await settle()
+    expect(view.state.fullScreen).toBe(true)
+    fake.emit.window({ type: 'state-changed', state: fakeWindowState })
+    expect(view.state.fullScreen).toBe(false)
+  })
+
   it('says it is busy while words are waiting to be sent, once per change', async () => {
     const reportReady = vi.fn(async (_activity: { readonly busy: boolean }) => uiOk({ recorded: true as const }))
     const { chat, session } = mount(createFakeBridge({ window: { reportReady } }))

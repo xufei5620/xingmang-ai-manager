@@ -23,6 +23,7 @@ interface AppShellProps {
   version: VersionBarProps
   windowActions: WindowActions
   maximized?: boolean
+  fullScreen?: boolean
   children: ReactNode
   overlays?: ReactNode
   toast?: ToastMessage & { key: number }
@@ -76,6 +77,7 @@ export function AppShell(props: AppShellProps) {
       collapsed={collapsed}
       windowActions={props.windowActions}
       maximized={props.maximized}
+      fullScreen={props.fullScreen}
       overlayRef={overlayRoot}
       overlays={props.overlays}
       toast={props.toast}

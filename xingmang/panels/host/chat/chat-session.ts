@@ -29,6 +29,7 @@ import type { ComposerAttachment, ComposerFolder, ComposerProvider, ComposerSele
 import { findSendBlock, isFlashModel } from '../../pages/home/composer-state'
 import { createObservable } from '../observable'
 import { createOpenActions } from '../open-actions'
+import { deliversReply } from '../tools/reply-visibility'
 import { describeMissing, joinExtras, noExtras, toExtras, withoutChosen, type DraftExtras } from './draft-extras'
 import { createDraftKeeper, joinWords, outgoingExtrasOf } from './draft-keeper'
 import { replayEvents } from './pending-events'
@@ -47,6 +48,8 @@ export interface OpenConversation {
   detail?: ChatConversationDetail
   /** 仅旧对话可以在发送前确认分组。不能把这份候选给到首页或别的对话。 */
   resumedProvider?: { base: ComposerProvider; provider: ComposerProvider; modelId: string }
+  /** 续期时保留上次的正文。重读成功或收到新回答前，不能用它确认已读。 */
+  detailStale?: boolean
   /** 没读到时主程序说的原因。 */
   failedMessage?: string
   text: string
@@ -509,6 +512,8 @@ export function createChatSession(options: ChatSessionOptions) {
     patch(id, (current) => events.reduce<OpenConversation>((view, event) => {
       if (!view.detail) return view
       const next = { ...view, ...followQuestion(view, view.detail, event), detail: applyChatEvent(view.detail, event, now) }
+      // 重读没成功时，状态通知不能替旧正文作证，但这一轮的完整回答能直接画出来。
+      if (view.detailStale && deliversReply(event)) return { ...next, detailStale: false }
       return event.type === 'turn-started' ? { ...next, outgoing: undefined, rechargedBalanceLabel: undefined } : next
     }, current))
   }
@@ -570,7 +575,9 @@ export function createChatSession(options: ChatSessionOptions) {
     if (superseded) applyEvents(id, superseded.events)
     loads.set(id, load)
     const shown = conversation(id)?.detail
-    patch(id, (current) => current.status === 'failed' ? { ...current, status: 'loading' } : current)
+    patch(id, (current) => current.detail
+      ? { ...current, detailStale: true }
+      : current.status === 'failed' ? { ...current, status: 'loading' } : current)
     const result = await ask(() => chat.getConversation({ conversationId: id }))
     if (started !== generation || loads.get(id) !== load) return
     loads.delete(id)
@@ -589,7 +596,7 @@ export function createChatSession(options: ChatSessionOptions) {
       const questions = load.events.reduce<OpenConversation>((view, event) => view.detail
         ? { ...view, ...followQuestion(view, view.detail, event), detail: applyChatEvent(view.detail, event, now) }
         : view, current)
-      return { ...current, status: 'ready', detail, outgoing, questionLog: questions.questionLog, closedQuestion: questions.closedQuestion }
+      return { ...current, status: 'ready', detail, detailStale: false, outgoing, questionLog: questions.questionLog, closedQuestion: questions.closedQuestion }
     })
     void loadResumedProvider(id, detail)
   }
@@ -684,7 +691,7 @@ export function createChatSession(options: ChatSessionOptions) {
   function open(id: string) {
     const known = conversation(id)
     if (!known) show(id)
-    if (!known || known.status === 'failed') void readConversation(id)
+    if (!known || known.status === 'failed' || (known.detailStale && !loads.has(id))) void readConversation(id)
     else if (known.detail?.providerId === 'dsh' && known.resumedProvider?.base !== providerOf('dsh')) {
       void loadResumedProvider(id, known.detail)
     }
@@ -1538,6 +1545,10 @@ export function createChatSession(options: ChatSessionOptions) {
 
     open,
     reload: (id: string) => readConversation(id),
+    refreshAnswer(id: string) {
+      // 没打开过的留到打开时读，也不打断正在读的那一次。
+      if (conversation(id)?.detail && !loads.has(id)) void readConversation(id)
+    },
 
     setText(id: string, text: string) {
       patch(id, (current) => ({ ...current, text, missing: text.trim() === '' ? undefined : current.missing }))
