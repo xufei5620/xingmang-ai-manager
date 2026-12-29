@@ -1199,6 +1199,45 @@ describe('every day at the same time', () => {
     expect(reopened.model.calls).toHaveLength(1)
   })
 
+  it('respects the wake grace for a previously failed collection, including a reconnect and a heartbeat', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    bench.servers.qq.options.greeting = '* BYE'
+    await bench.advance(23 * HOUR + 29 * 60_000 + 59_000)
+    expect((await bench.latest()).status).toBe('mailbox-failed')
+    const visits = bench.servers.qq.hosts.length
+    bench.servers.qq.options.greeting = '* OK'
+    arrive(bench, 9)
+    bench.service.wake()
+    bench.service.resumed()
+    await bench.advance(20_000)
+    bench.service.wake()
+    await bench.advance(9_999)
+    expect(bench.servers.qq.hosts).toHaveLength(visits)
+    await bench.advance(1)
+    expect(bench.servers.qq.hosts).toHaveLength(visits + 1)
+    expect((await bench.latest()).status).toBe('ready')
+    expect(bench.model.calls).toHaveLength(2)
+  })
+
+  it('cancels the pending wake retry when the account changes', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    bench.servers.qq.options.greeting = '* BYE'
+    await bench.advance(23 * HOUR)
+    expect((await bench.latest()).status).toBe('mailbox-failed')
+    const visits = bench.servers.qq.hosts.length
+    bench.servers.qq.options.greeting = '* OK'
+    bench.service.resumed()
+    await bench.advance(1_000)
+    await bench.service.switchAccount(leaseB)
+    await bench.advance(30_000)
+    expect(bench.servers.qq.hosts).toHaveLength(visits)
+    expect(unwrap(await bench.service.getState()).reports).toEqual([])
+    await bench.service.dispose()
+    expect(bench.timers.size).toBe(0)
+  })
+
   it('reads again later when the network was not up yet', async () => {
     const bench = await createConnected()
     await bench.accept()

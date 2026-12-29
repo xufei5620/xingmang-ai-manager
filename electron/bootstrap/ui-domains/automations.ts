@@ -5,6 +5,7 @@ import { createHostedConversations } from '../../automations/hosted-conversation
 import { createAutomationService } from '../../automations/service'
 import { createAutomationStore } from '../../automations/store'
 import { buildAutomationMessages, unwrapMessages } from '../../message-center/source-messages'
+import { requestUiPage } from '../../platform/renderer-delivery-bridge'
 import type { AutomationDomainService } from '../../ui-bridge/core/automation-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 import { resolveUnattendedParts } from './unattended'
@@ -34,9 +35,13 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
     store: createAutomationStore(files),
     conversations: createHostedConversations(() => environment.hostedChats()?.port('automation') ?? null, folders),
     host: {
-      notify: ({ key, kind, title, body }) => void environment.notifyCustomer({
-        key: `automations:${key}`, kind: kind === 'failed' ? 'cliTrouble' : 'task', title, body,
-      }),
+      notify({ key, kind, title, body }) {
+        const account = environment.captureAccount()
+        environment.notifyCustomer({
+          key: `automations:${key}`, kind: kind === 'failed' || kind === 'paused' ? 'cliTrouble' : 'task', title, body,
+          onClick: () => { if (account) requestUiPage('automations', account.isCurrent) },
+        })
+      },
       async chooseFolder(lease) {
         const folder = await chooseFolder()
         // 选的时候换了账号，服务那边会丢掉结果；文件夹仍记在当时那个账号名下。

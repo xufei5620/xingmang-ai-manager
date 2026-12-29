@@ -23,7 +23,7 @@ export type UiThemeChoice = 'light' | 'dark' | 'auto'
 export type UiWindowLinkTarget = 'account-website' | 'terms' | 'privacy' | 'support'
 
 /** 托盘菜单、系统通知要界面打开的那一页。 */
-export type UiRequestedPage = 'recharge' | 'settings' | 'updates'
+export type UiRequestedPage = 'recharge' | 'settings' | 'updates' | 'home' | 'messages' | 'agents' | 'usage' | 'automations' | 'mail' | 'help'
 
 export type UiWindowEvent =
   | {
@@ -33,7 +33,9 @@ export type UiWindowEvent =
   | {
       readonly type: 'page-requested'
       readonly page: UiRequestedPage
+      readonly source?: 'notification'
     }
+  | { readonly type: 'notification-account-mismatch' }
 
 export interface UiWindowActivity {
   readonly busy: boolean

@@ -2,9 +2,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import fc from 'fast-check'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { TaskRollbackDomainEvent, TaskRollbackExecuteInput, TaskRollbackFileItem } from '../ui-bridge/core/task-rollback-contract'
 import { createTaskRollbackService, type PrepareWriteInput, type TaskReviewRunner, type TaskRollbackServiceOptions } from './service'
+import { CopySpaceError, createTaskStore } from './store'
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 
 const taskId = 'team-1'
@@ -91,7 +92,66 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.restoreAllMocks()
   fs.rmSync(base, { recursive: true, force: true })
+})
+
+describe('cleanup of locked task snapshots', () => {
+  async function savedCopy() {
+    const service = create()
+    write('a.txt', '123456')
+    await begin(service)
+    await change(service, 'a.txt', 'new')
+    await service.recorder.finishTask(taskId, 'completed')
+    const root = path.join(base, 'data', 'task-rollback')
+    const store = createTaskStore(root, { maxSingleFileBytes: 100, maxTotalBackupBytes: 10, retentionDays: 30 })
+    const [task] = await store.load({ siteId: 'xm', userId: 7 })
+    const copy = task.changes[0].copy
+    if (!copy) throw new Error('missing test copy')
+    const file = store.copyPath(task, copy)
+    return { store, task, copy, file, copies: path.dirname(file), directory: path.dirname(path.dirname(file)) }
+  }
+
+  it('waits out a lock when clearing old copies to make room', async () => {
+    const { store, copies } = await savedCopy()
+    const remove = vi.spyOn(fs.promises, 'rm').mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EPERM' }))
+    await store.makeRoom(6, () => false)
+    expect(remove).toHaveBeenCalledTimes(2)
+    expect(fs.existsSync(copies)).toBe(false)
+    await store.makeRoom(10, () => true)
+  })
+
+  it('waits out a lock on a single copy before releasing its space', async () => {
+    const { store, task, copy, file } = await savedCopy()
+    const remove = vi.spyOn(fs.promises, 'rm').mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EBUSY' }))
+    await store.dropCopies(task, [copy])
+    expect(remove).toHaveBeenCalledTimes(2)
+    expect(fs.existsSync(file)).toBe(false)
+    await store.makeRoom(10, () => true)
+  })
+
+  it('reports an expired task once after a transient directory lock', async () => {
+    const { store, directory } = await savedCopy()
+    const remove = vi.spyOn(fs.promises, 'rm').mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EBUSY' }))
+    const later = new Date(Date.now() + 31 * 24 * 60 * 60 * 1000)
+    expect(await store.prune(later, () => false)).toEqual([`xm-7/${taskId}`])
+    expect(remove).toHaveBeenCalledTimes(2)
+    expect(fs.existsSync(directory)).toBe(false)
+  })
+
+  it('keeps a replacement directory and the space charge after a blocked cleanup', async () => {
+    const { store, copies } = await savedCopy()
+    const remove = vi.spyOn(fs.promises, 'rm').mockImplementationOnce(async () => {
+      fs.renameSync(copies, copies + '.old')
+      fs.mkdirSync(copies)
+      fs.writeFileSync(path.join(copies, 'other'), 'keep')
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+    })
+    await expect(store.makeRoom(6, () => false)).rejects.toThrow('发生变化')
+    expect(remove).toHaveBeenCalledTimes(1)
+    expect(fs.readFileSync(path.join(copies, 'other'), 'utf8')).toBe('keep')
+    await expect(store.makeRoom(6, () => true)).rejects.toBeInstanceOf(CopySpaceError)
+  })
 })
 
 describe('keeping the original before a write', () => {
