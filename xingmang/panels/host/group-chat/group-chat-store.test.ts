@@ -352,16 +352,23 @@ describe('the group chat page on real data', () => {
     expect(stop).toHaveBeenCalledExactlyOnceWith({ groupId: group.groupId, afterAdoption })
   })
 
-  it('keeps direct undo independent from stopping the remaining AIs', async () => {
+  it('keeps undo independent from stopping the remaining AIs', async () => {
     const stop = vi.fn()
     const undoAdoption = vi.fn(async () => ok({ group, restored: 1, kept: [], blocked: [] }))
+    const preview = { groupId: group.groupId, folderName: '花店', previewId: 'undo-1', restore: ['a'], remove: [], kept: [], blocked: [] }
     const adopted = later({ adoption: { ...ref, stopOthersId: 'abcdef123456' } })
-    const live = await open(createDomain({ previewAdoption: async () => ok(mockGroupChatAdoptionPreview), adopt: async () => ok(adopted), stop, undoAdoption }).domain)
+    const live = await open(createDomain({
+      previewAdoption: async () => ok(mockGroupChatAdoptionPreview), adopt: async () => ok(adopted), stop, previewUndo: async () => ok(preview), undoAdoption,
+    }).domain)
     await live.previewAdoption(group.groupId, ref)
     await live.adopt({ previewId: mockGroupChatAdoptionPreview.previewId })
     toasts.at(-1)?.secondaryAction?.onAction()
     await nextTask()
-    expect(undoAdoption).toHaveBeenCalledExactlyOnceWith({ groupId: group.groupId })
+    // 撤销照样先列清单，点了确认才动文件。
+    expect(live.getState().dialog).toMatchObject({ kind: 'confirm-undo', preview: { previewId: 'undo-1' } })
+    expect(undoAdoption).not.toHaveBeenCalled()
+    await live.confirmUndo('undo-1')
+    expect(undoAdoption).toHaveBeenCalledExactlyOnceWith({ groupId: group.groupId, previewId: 'undo-1' })
     expect(stop).not.toHaveBeenCalled()
   })
 
