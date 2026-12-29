@@ -590,6 +590,71 @@ describe('realm account service', () => {
       expect(restarted.client.getSessionState().authenticated).toBe(false)
     }
   })
+  describe('stalled startup during a two-factor login', () => {
+    async function stalledLogin() {
+      const f = fixture()
+      await f.vault.activate(saved('solov', '42'))
+      const active = vi.fn(f.vault.active)
+      const service = createRealmAccountService({ ...f.options, vault: { ...f.vault, active } })
+      f.restoredIdentity(() => { throw new RealmAccountError('UNAVAILABLE') })
+      await expect(service.restoreActive()).rejects.toMatchObject({ code: 'UNAVAILABLE' })
+      f.restoredIdentity((siteId, value) => saved(siteId, value.userId, 'test-rotated-once'))
+      return { ...f, active, service }
+    }
+
+    it('does not reconnect the previous account while entering or correcting the code', async () => {
+      const { service, active, vault, quiesce } = await stalledLogin()
+      await expect(service.login({ ...login, password: 'needs-2fa' })).rejects.toBeInstanceOf(NewApiTwoFactorRequiredError)
+      active.mockClear()
+      quiesce.mockClear()
+      await expect(service.restoreActive()).resolves.toBe(false)
+      expect(service.client.getSessionState().authenticated).toBe(false)
+      expect(quiesce).not.toHaveBeenCalled()
+      await expect(service.completeTwoFactorLogin('wrong')).rejects.toThrow('验证码错误')
+      await expect(service.restoreActive()).resolves.toBe(false)
+      expect(active).not.toHaveBeenCalled()
+      expect((await vault.active())?.userId).toBe('42')
+      await expect(service.completeTwoFactorLogin('123456')).resolves.toMatchObject({ account: { userId: 7 } })
+      expect(service.stalledAccount()).toBeNull()
+      expect((await vault.active())?.userId).toBe('7')
+    })
+
+    it('discards a retry still reading the previous account when verification begins', async () => {
+      const { service, active, vault, quiesce } = await stalledLogin()
+      const reading = deferred<void>()
+      const release = deferred<void>()
+      active.mockImplementationOnce(async () => {
+        reading.resolve()
+        await release.promise
+        return vault.active()
+      })
+      const retry = service.restoreActive()
+      await reading.promise
+      await expect(service.login({ ...login, password: 'needs-2fa' })).rejects.toBeInstanceOf(NewApiTwoFactorRequiredError)
+      quiesce.mockClear()
+      release.resolve()
+      await expect(retry).resolves.toBe(false)
+      expect(quiesce).not.toHaveBeenCalled()
+      expect(await vault.active()).toEqual(saved('solov', '42'))
+      await expect(service.completeTwoFactorLogin('123456')).resolves.toMatchObject({ account: { userId: 7 } })
+    })
+
+    for (const exit of ['cancel', 'expire'] as const) it(`resumes the saved login after the challenge ends (${exit})`, async () => {
+      vi.useFakeTimers()
+      try {
+        const { service } = await stalledLogin()
+        await expect(service.login({ ...login, password: 'needs-2fa' })).rejects.toBeInstanceOf(NewApiTwoFactorRequiredError)
+        await expect(service.restoreActive()).resolves.toBe(false)
+        expect(service.stalledAccount()).toEqual({ siteId: 'solov', userId: 42 })
+        if (exit === 'cancel') service.cancelTwoFactorLogin()
+        else vi.advanceTimersByTime(300_001)
+        await expect(service.restoreActive()).resolves.toBe(true)
+        expect(service.client.getSessionState().account?.userId).toBe(42)
+        await expect(service.completeTwoFactorLogin('123456')).rejects.toBeInstanceOf(NewApiTwoFactorExpiredError)
+      } finally { vi.useRealTimers() }
+    })
+  })
+
   it('keeps an unreachable login as retrying and settles it on the next restore', async () => {
     for (const outcome of ['restored', 'expired'] as const) {
       const f = fixture()
@@ -773,7 +838,7 @@ describe('realm account service', () => {
     expect(() => createRealmAccountService({ ...f.options, startupRetryDelayMs: 10001 })).toThrow(RealmAccountError)
   })
   // 全面检测 Q9：等重试的那段网络请求不占账号锁，工具页的读取、打开、保存照常。
-  for (const interrupt of ['none', 'login'] as const) {
+  for (const interrupt of ['none', 'login', 'two-factor'] as const) {
     it(`keeps tool work running while a stalled login retries (${interrupt})`, async () => {
       const f = fixture()
       await f.vault.activate(saved('solov-api', '42'))
@@ -799,6 +864,16 @@ describe('realm account service', () => {
       await vi.waitFor(() => expect(f.clients.at(-1)!.restore).toHaveBeenCalled())
       expect(() => restarted.assertReady()).not.toThrow()
       expect(restarted.client.getSessionRevision!()).toBe(revision)
+      if (interrupt === 'two-factor') {
+        await expect(restarted.login({ ...login, password: 'needs-2fa' })).rejects.toBeInstanceOf(NewApiTwoFactorRequiredError)
+        f.quiesce.mockClear()
+        release()
+        await expect(retry).resolves.toBe(false)
+        expect(f.quiesce).not.toHaveBeenCalled()
+        expect(await f.vault.active()).toEqual(saved('solov-api', '42', 'test-rotated-once'))
+        await expect(restarted.completeTwoFactorLogin('123456')).resolves.toMatchObject({ account: { userId: 7 } })
+        return
+      }
       if (interrupt === 'login') {
         // 用户在等的时候自己登录了：那一次说了算，重试不再改动当前身份。
         await restarted.login(login)
