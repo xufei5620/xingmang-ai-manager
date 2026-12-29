@@ -1,28 +1,66 @@
 .xm-problem-notice {
-  position: absolute;
-  bottom: 18px;
-  right: 20px;
   display: flex;
   align-items: center;
   gap: 12px;
-  width: min(550px, 100% - 40px);
-  padding: 14px 16px;
+  padding: 8px 14px;
   border: 1px solid var(--line-2);
   border-radius: 16px;
-  box-shadow: var(--shadow-popover);
+  box-shadow: var(--shadow-card);
   background: var(--card);
   color: var(--ink-2);
   font-size: 14px;
-  line-height: 1.6;
+  line-height: 1.45;
   -webkit-app-region: no-drag;
 }
 .xm-problem-notice > svg { flex: none; color: var(--blue); }
+.xm-problem-notice > p { flex: 1; }
 .xm-problem-notice > button { flex: none; }
+
+/* 浮层仍铺满窗口。让说明的实际高度撑开第二行，主面板从下一行开始。 */
+.xm-app:has(> .xm-overlay-root:not([data-signed-out]) > .xm-problem-notice) {
+  display: grid;
+  grid-template-rows: var(--bar) auto minmax(0, 1fr);
+
+  & > .xm-overlay-root {
+    position: relative;
+    grid-row: 1 / -1;
+    display: grid;
+    grid-template-rows: subgrid;
+  }
+  & > .xm-main { grid-row: 3; top: 0; }
+  & .xm-problem-notice { grid-row: 2; margin: 0 8px 8px 236px; }
+  &[data-collapsed='true'] .xm-problem-notice { margin-left: 68px; }
+
+  /* 说明占了一行后，群聊原来至少 180px 的预览会把追问挤出窗口。 */
+  @container xm-main (max-height: 560px) {
+    & .group-chat-new > h1 { margin-block: 14px; }
+    & .group-chat-new > .composer { max-height: calc(100% - 76px); overflow-y: auto; padding-block: 10px; }
+    & :is(.group-chat-chosen, .group-chat-cards) { min-height: 110px; }
+    & .group-chat-card:not(.zoomed) > :is(header, footer) { height: 46px; }
+    & .group-chat-aside > .group-chat-card { min-height: 100%; }
+
+    /* 长计划和确认卡优先露出底部操作。保持原来的阅读顺序，滚动起点放在下边。 */
+    & .group-chat-main:has(> .group-chat-footer) {
+      overflow-y: auto;
+      flex-direction: column-reverse;
+      & > .xm-page-header { order: 3; height: 48px; padding-top: 4px; }
+      & > .group-chat-bar { order: 2; height: 40px; margin-block: 2px 6px; }
+      & > .group-chat-unrestored { order: 1; }
+      & > .group-chat-footer { order: -1; flex: none; margin-block: 10px; }
+      & .group-chat-plan { max-height: 28cqh; }
+    }
+  }
+}
+
 /* 登录表单在右边，始终给它留出最小宽度和两边的间距。 */
 .xm-overlay-root[data-signed-out='true'] > .xm-problem-notice {
+  position: absolute;
+  bottom: 18px;
   left: 20px;
-  right: auto;
   width: min(550px, 50% - 40px, 100% - 492px);
+  padding: 14px 16px;
+  line-height: 1.6;
+  box-shadow: var(--shadow-popover);
 }
-/* 不让被弹窗或菜单盖住的按钮进入键盘的焦点顺序。 */
-.xm-overlay-root:has(.xm-dialog-layer, .xm-popover) > .xm-problem-notice { display: none; }
+/* 保留行高，打开菜单时触发按钮不挪位，说明按钮也不再接收焦点。 */
+.xm-overlay-root:has(.xm-dialog-layer, .xm-popover) > .xm-problem-notice { visibility: hidden; }
