@@ -1367,10 +1367,12 @@ export interface ChatDraftContinuation extends Pick<ChatConversationDefaultsSnap
   readonly retryExtras?: readonly ChatDraftExtra[]
 }
 
-/** 较早被占用挡下的一句。放弃重试后仍保留原话，供客户复制。 */
+/** 较早被占用挡下或还没确认送达的一句。放弃重试后仍保留原话，供客户复制。 */
 export interface ChatHeldQuestion extends ChatDraftContinuation {
   readonly retryText: string
   readonly dismissed?: boolean
+  /** 送达情况不明，只能复制或移除，不能重试。和 dismissed 不能同时为真。 */
+  readonly unconfirmed?: boolean
 }
 
 /** 输入框里还没发出去的字。附件、文件夹、技能本身不在里面，只记当时带着哪几样，下次好说要重新选。 */
@@ -1389,6 +1391,8 @@ export interface ChatDraft {
   /** 交出去之前，客户在这段对话最后已经连着说过几遍一样的话。没说过就不写。下次多出来一遍，才算这一句到了。 */
   readonly unconfirmedRepeats?: number
   readonly continuation?: ChatDraftContinuation
+  /** 输入框里的接续草稿用自己的选项，不跟着另一句正在发送或等待重试的话走。 */
+  readonly forkDraftChoice?: Omit<ChatDraftContinuation, 'retryText' | 'retryExtras'>
   /** 只在对话里保存，和当前正在处理的那一句分开。 */
   readonly heldQuestions?: readonly ChatHeldQuestion[]
 }

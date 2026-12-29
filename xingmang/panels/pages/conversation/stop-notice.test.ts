@@ -19,6 +19,15 @@ describe('why an answer stopped', () => {
     expect(describeStop({ ...cause, customerMessage: customerMessage + ' private' }).actions.map(action => action.id)).toEqual(['configure'])
   })
 
+  it('offers a manual retry after switching models and never restarts completed work', () => {
+    const card = { code: 'MODEL_UNAVAILABLE', providerName: 'Codex', inConversation: true, requestSent: true } as const
+    const stopped = describeStop({ ...card, hasProgress: false })
+    expect(stopped.actions.map(action => action.id)).toEqual(['change-model', 'retry'])
+    expect(stopped.detail).toContain('重试可能再次扣费')
+    expect(describeStop({ ...card, hasProgress: true }).actions.map(action => action.id)).toEqual(['change-model', 'continue'])
+    expect(buttons('MODEL_UNAVAILABLE', false)).toEqual(['change-model'])
+  })
+
   it('distinguishes an invalid chat key from other missing configuration', () => {
     const cause = { providerName: 'Codex', code: 'TOOL_NOT_CONFIGURED', requestSent: true, hasProgress: false } as const
     const customerMessage = '当前账号的密钥已失效，重新发送后将自动更换新密钥'

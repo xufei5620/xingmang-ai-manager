@@ -145,6 +145,7 @@ describe('DeepSeek model selection', () => {
     session.resend('old')
     expect(sent).toHaveLength(1)
     session.changeSelection('old', { modelId: pro })
+    session.selectRetryModel('old', false)
     expect(sent).toHaveLength(1)
     expect(session.choiceFor('old')).toMatchObject({ modelId: pro, permissionMode: 'auto' })
     session.resend('old')
@@ -445,6 +446,88 @@ describe('words that were not sent', () => {
     expect(reopened.sent[0]).toMatchObject({ text: '甲', permissionMode: 'auto', modelId: 'codex-large', reasoningEffort: 'high' })
     expect(reopened.view(id)?.heldQuestions).toMatchObject([{ retryText: '丙', modelId: 'codex-small', permissionMode: 'ask' }])
     expect(reopened.view(id)?.text).toBe('乙')
+  })
+
+  async function restoreDuringSend(draft: ChatDraft) {
+    let finish!: () => void
+    const context = await openWithDrafts([], {
+      listDrafts: () => new Promise(resolve => { finish = () => resolve(uiOk({ owner, maxTextLength: 50, drafts: [draft] })) }),
+    })
+    const id = 'talk-1'
+    context.stored.set(id, createFakeConversation(id))
+    context.session.open(id)
+    await settle()
+    let reply!: (result: SendResult) => void
+    context.sendMessage.mockImplementationOnce(() => new Promise(resolve => { reply = resolve }))
+    context.session.setText(id, '刚发的')
+    context.session.send(id)
+    finish()
+    await settle()
+    return { ...context, id, reply }
+  }
+
+  it('keeps a late unconfirmed question separate and never offers it as an unsent retry', async () => {
+    const extras = [{ kind: 'attachment', name: '示意图.png' }, { kind: 'skill', name: '检查' }] as const
+    const { session, id, view, sent, reply, handed } = await restoreDuringSend({
+      conversationId: 'talk-1', text: '草稿', unconfirmedText: '旧问题', unconfirmedExtras: extras,
+    })
+    const held = { retryText: '旧问题', retryExtras: extras, unconfirmed: true }
+    expect(view(id)).toMatchObject({ text: '草稿', outgoing: { text: '刚发的' }, heldQuestions: [held] })
+    expect(handed.at(-1)).toMatchObject({ unconfirmedText: '刚发的', heldQuestions: [held] })
+    reply(uiErr('CONVERSATION_IN_USE', '占用'))
+    await settle()
+    expect(sent).toHaveLength(1)
+    const saved = handed.at(-1)!
+    expect(saved).toMatchObject({ continuation: { retryText: '刚发的' }, heldQuestions: [held] })
+    const again = await openWithDrafts([saved])
+    again.stored.set(id, createFakeConversation(id))
+    again.session.open(id)
+    await settle()
+    const item = again.view(id)!.heldQuestions![0]
+    again.session.retryHeld(id, item)
+    again.session.dismissRetry(id, item)
+    expect(again.sent).toHaveLength(0)
+    expect(again.view(id)).toMatchObject({ heldQuestions: [held], text: '草稿', outgoing: { text: '刚发的' } })
+    again.session.removeDismissed(id, item)
+    expect(again.view(id)?.heldQuestions).toBeUndefined()
+    expect(session.getState().conversations[id].heldQuestions).toMatchObject([held])
+  })
+
+  it('requires a model for a late fork draft even while a different question is being saved', async () => {
+    const choice = { ...emptyChoice, permissionMode: 'ask' } as const
+    const { session, id, view, sent, reply, handed } = await restoreDuringSend({
+      conversationId: 'talk-1', text: '接着写', continuation: choice,
+    })
+    expect(view(id)).toMatchObject({ text: '接着写', forkDraft: true, outgoing: { text: '刚发的' } })
+    const inFlight = handed.at(-1)!
+    expect(inFlight).toMatchObject({ unconfirmedText: '刚发的', forkDraftChoice: choice })
+    reply(uiErr('CONVERSATION_IN_USE', '占用'))
+    await settle()
+    session.send(id)
+    expect(sent).toHaveLength(1)
+    for (const saved of [inFlight, handed.at(-1)!]) {
+      const again = await openWithDrafts([saved])
+      again.stored.set(id, createFakeConversation(id))
+      again.session.open(id)
+      await settle()
+      expect(again.session.choiceFor(id).modelId).toBeNull()
+      again.session.send(id)
+      expect(again.sent).toHaveLength(0)
+      expect(again.view(id)?.text).toBe('接着写')
+    }
+  })
+
+  it('saves a model change for a restored fork without changing the pending question', async () => {
+    const id = 'talk-1'
+    const continuation = { ...emptyChoice, modelId: 'codex-large', permissionMode: 'ask', retryText: '先前的问题' } as const
+    const draft = { conversationId: id, text: '接着写', continuation, forkDraftChoice: emptyChoice }
+    const { session, stored, handed, sent } = await openWithDrafts([draft])
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    session.changeSelection(id, { modelId: 'codex-small' })
+    expect(handed.at(-1)).toMatchObject({ text: draft.text, continuation, forkDraftChoice: { modelId: 'codex-small' } })
+    expect(sent).toHaveLength(0)
   })
 
   it('keeps dismissed text copyable after reopening without rearming the question or losing the next draft', async () => {
@@ -1841,6 +1924,20 @@ describe('chat session in a conversation', () => {
     expect(session.choiceFor('talk-1')).toMatchObject({ modelId: 'codex-small', permissionMode: 'auto' })
   })
 
+  it('changes the original model directly when there is no separate draft and never selects a fallback', async () => {
+    const { session, sent, view } = await occupied()
+    const id = 'talk-1'
+    session.setText(id, '')
+    session.changeSelection(id, { modelId: 'codex-small' })
+    expect(view(id)?.retryChoice).toMatchObject({ modelId: 'codex-small', permissionMode: 'ask' })
+    session.changeSelection(id, { modelId: 'no-longer-listed' })
+    session.resend(id)
+    expect(sent).toHaveLength(1)
+    session.changeSelection(id, { modelId: 'codex-small' })
+    session.resend(id)
+    expect(sent[1]).toMatchObject({ modelId: 'codex-small', text: '接着写' })
+  })
+
   it.each([false, true])('retries the occupied question with its own options and request number (sign in again: %s)', async signInAgain => {
     const { session, sent, view } = await occupied()
     session.changeSelection('talk-1', { permissionId: 'full-access', modelId: 'codex-small', planMode: true })
@@ -1851,6 +1948,40 @@ describe('chat session in a conversation', () => {
     expect(sent).toEqual([sent[0], sent[0]])
     expect(view('talk-1')?.text).toBe('刚刚打的字')
     expect(session.choiceFor('talk-1')).toMatchObject({ modelId: 'codex-small', permissionMode: 'full-access' })
+  })
+
+  it.each(['TURN_NOT_RUNNING', 'TURN_ALREADY_RUNNING', 'SKILL_UNAVAILABLE', 'SKILL_UNSUPPORTED'] as const)('leaves a retry rejected with %s on its own bubble', async code => {
+    const { session, sendMessage, sent, view } = await occupied()
+    const id = 'talk-1'
+    session.changeSelection(id, { permissionId: 'full-access', modelId: 'codex-small' })
+    sendMessage.mockResolvedValueOnce(uiErr(code, '没有发出'))
+    session.resend(id)
+    await settle()
+    expect(view(id)).toMatchObject({
+      text: '刚刚打的字', outgoing: { text: '接着写', status: { kind: 'unsent' } },
+      retryChoice: { modelId: 'codex-large', permissionMode: 'ask' },
+    })
+    session.resend(id)
+    expect(sent).toEqual([sent[0], sent[0], sent[0]])
+  })
+
+  it.each([false, true])('uses the replacement model for the original retry without borrowing the next permission (card: %s)', async card => {
+    const { session, sendMessage, sent, view } = await occupied()
+    const id = 'talk-1'
+    session.changeSelection(id, { permissionId: 'full-access' })
+    sendMessage.mockResolvedValueOnce(uiErr('MODEL_TEMPORARILY_UNAVAILABLE', '暂不可用'))
+    session.resend(id)
+    await settle()
+    if (card) session.selectRetryModel(id)
+    session.changeSelection(id, { modelId: 'codex-small' })
+    expect(view(id)?.selectingRetry).toBeFalsy()
+    expect(session.choiceFor(id).permissionMode).toBe('full-access')
+    expect(sent).toHaveLength(2)
+    session.resend(id)
+    session.resend(id)
+    expect(sent).toHaveLength(3)
+    expect(sent[2]).toMatchObject({ text: '接着写', permissionMode: 'ask', modelId: 'codex-small' })
+    expect(view(id)?.text).toBe('刚刚打的字')
   })
 
   it('keeps the retry button when the original model is refused during a manual retry', async () => {
@@ -2208,6 +2339,43 @@ describe('chat session in a conversation', () => {
     expect(view('talk-1')?.outgoing?.status).toMatchObject({ kind: 'blocked', code })
     expect(view('talk-1')?.rechargedBalanceLabel).toBeUndefined()
     expect(sendMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['TURN_NOT_RUNNING', 'TURN_ALREADY_RUNNING', 'SKILL_UNAVAILABLE', 'SKILL_UNSUPPORTED', 'CONVERSATION_IN_USE'] as const)('keeps the successful recharge after %s until a new turn is accepted', async code => {
+    const { session, stored, view, sendMessage, start } = await openTalk()
+    const id = 'talk-2'
+    stored.set(id, createFakeConversation(id, {
+      lastStopReason: 'insufficient-balance', lastStopHasProgress: false,
+      messages: [createFakeMessage('m', 'previous', 'user', '原来的话')],
+    }))
+    session.open(id)
+    await settle()
+    session.noteBalance(0, '$0.00')
+    session.noteBalance(20, '$20.00')
+    sendMessage.mockResolvedValueOnce(uiErr(code, '没有开始'))
+    session.retry(id, 'previous')
+    await settle()
+    if (code === 'CONVERSATION_IN_USE') session.dismissRetry(id)
+    expect(view(id)?.rechargedBalanceLabel).toBe('$20.00')
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+    start(id, 'new', '新问题')
+    expect(view(id)?.rechargedBalanceLabel).toBeUndefined()
+  })
+
+  it.each(['accepted', 'insufficient'] as const)('retires an old recharge when the next receipt is %s without a start event', async outcome => {
+    const { session, stored, view, sendMessage } = await openTalk()
+    const id = 'talk-2'
+    stored.set(id, createFakeConversation(id, { lastStopReason: 'insufficient-balance' }))
+    session.open(id)
+    await settle()
+    session.noteBalance(0, '$0.00')
+    session.noteBalance(20, '$20.00')
+    if (outcome === 'insufficient') sendMessage.mockResolvedValueOnce(uiErr('INSUFFICIENT_BALANCE', '余额不足'))
+    session.say(id, '再问')
+    expect(view(id)?.rechargedBalanceLabel).toBe('$20.00')
+    await settle()
+    expect(view(id)?.rechargedBalanceLabel).toBeUndefined()
+    if (outcome === 'insufficient') expect(view(id)?.outgoing?.status).toMatchObject({ code: 'INSUFFICIENT_BALANCE' })
   })
 
   it('offers to go on after a recharge only in the conversation that ran out of balance', async () => {
@@ -2771,6 +2939,32 @@ describe('attachments', () => {
     expect(sent).toHaveLength(1)
     expect(sent[0].attachments).toEqual([selected])
     expect(view('talk-1')?.attachments).toEqual([picture])
+  })
+
+  it('unlocks the next draft after choosing an image-capable model for the original retry', async () => {
+    const id = 'talk-1'
+    const { session, sendMessage, stored, sent, view, emit } = await openWithPicture()
+    stored.set(id, createFakeConversation(id))
+    session.open(id)
+    await settle()
+    await session.addAttachments(id, 'dialog')
+    sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '占用'))
+    session.setText(id, '带图的问题')
+    session.send(id)
+    await settle()
+    const provider = createFakeProvider('codex')
+    const models = [{ ...provider.models[0], supportsImages: false }, { ...provider.models[1], supportsImages: true }]
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([{ ...provider, models }]) })
+    session.setText(id, '另一份草稿')
+    session.selectRetryModel(id)
+    session.changeSelection(id, { modelId: 'codex-large' })
+    expect(view(id)?.selectingRetry).toBe(true)
+    session.changeSelection(id, { modelId: 'codex-small' })
+    expect(view(id)?.selectingRetry).toBe(false)
+    expect(sent).toHaveLength(1)
+    session.resend(id)
+    expect(sent[1]).toMatchObject({ text: '带图的问题', modelId: 'codex-small', attachments: [picture] })
+    expect(view(id)?.text).toBe('另一份草稿')
   })
 
   it('allows leaving an incompatible picture retry without losing the text or sending its picture with the next message', async () => {
