@@ -46,9 +46,14 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
       return { ok: false, error: { code, customerMessage: refusal, retryable: false } }
     },
     getReport: async () => ok((await fixtures()).todayReport),
-    readMail: async ({ mailId }) => ok((await fixtures()).mailBodies[mailId]),
+    readMail: async ({ mailId }) => {
+      const { mailBodies, sampleDraft } = await fixtures()
+      const replyDrafts = window.savedReplies?.[mailId]?.map((source) => sampleDraft(mailId, source))
+      return ok({ ...mailBodies[mailId], replyDrafts })
+    },
     draftReply: async ({ mailId, source }) => {
       const done = await new Promise((resolve) => { window.finishDraft = resolve })
+      if (done === 'lost') throw new Error('Lost draft reply')
       return done ? ok((await fixtures()).sampleDraft(mailId, source)) : { ok: false, error: { code: 'SERVER_ERROR', customerMessage: '草稿未生成' } }
     },
     translateMail: async () => {
@@ -340,6 +345,70 @@ export default function register({ check, open, visit }) {
     assert.equal(await page.getByText('草稿未生成').isVisible(), true)
     assert.equal(await page.getByText(/您好，来信收到/).isVisible(), true)
     assert.equal(await calls('draftReply'), 2)
+  })
+
+  checkReader('mail reopens an edited custom draft while a different instruction is pending across pages', async (page, button, calls) => {
+    await button(/订购 40 只茶杯/).click()
+    const instruction = page.getByLabel('自定义回复要求')
+    const editor = page.getByRole('textbox', { name: '回复草稿，可编辑' })
+    await instruction.fill('周四联系')
+    await button('生成草稿').click()
+    await page.evaluate(() => window.finishDraft(true))
+    await editor.fill('这是我改过的第一稿。')
+    await instruction.fill('周五联系')
+    await button('生成草稿').click()
+    await page.getByText('生成中', { exact: true }).waitFor()
+    await button('首页').first().click()
+    await page.locator('.mail-panel').waitFor({ state: 'detached' })
+    await button('邮件汇报').click()
+    await page.locator('.mail-instruction input:disabled').waitFor()
+    const first = button(/周四联系/)
+    assert.equal(await first.count(), 1)
+    await first.click()
+    assert.equal(await editor.textContent(), '这是我改过的第一稿。')
+    assert.equal(await instruction.inputValue(), '周五联系')
+    assert.equal(await button('生成草稿').isDisabled(), true)
+    await page.locator('.mail-instruction').evaluate((form) => form.requestSubmit())
+    await page.evaluate(() => window.finishDraft(true))
+    await page.locator('.mail-instruction input:enabled').waitFor()
+    assert.equal(await editor.textContent(), '这是我改过的第一稿。')
+    await button('查看草稿').click()
+    assert.match(await editor.textContent(), /来信收到/)
+    await first.click()
+    assert.equal(await editor.textContent(), '这是我改过的第一稿。')
+    assert.equal(await calls('draftReply'), 2)
+  })
+
+  checkReader('mail reopens saved replies in a fresh reader and ties a lost result to its own option', async (page, button, calls) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.evaluate(() => { window.savedReplies = { chen: [{ optionId: 'accept' }, { instruction: '周四联系' }, { instruction: '长'.repeat(200) }] } })
+    await button(/订购 40 只茶杯/).click()
+    await page.getByText(/计划为 12 间客房/).waitFor()
+    await button('婉拒').click()
+    await page.getByText('生成中', { exact: true }).waitFor()
+    assert.equal(await button('接受并报价').isEnabled(), true)
+    assert.equal(await button('接受，延后交付').isDisabled(), true)
+    await button('接受并报价').click()
+    await page.getByLabel('填写价格').fill('58')
+    await button(/周四联系/).click()
+    await page.getByText(/您好，来信收到/).waitFor()
+    await page.evaluate(() => window.finishDraft('lost'))
+    await page.locator('.mail-reader-foot [role="alert"]').waitFor()
+    await button('首页').first().click()
+    await page.locator('.mail-panel').waitFor({ state: 'detached' })
+    await button('邮件汇报').click()
+    await page.getByText(/计划为 12 间客房/).waitFor()
+    assert.equal(await page.locator('.mail-reader-foot').evaluate(async (foot) => {
+      const warning = foot.querySelector('[role="alert"]')
+      await Promise.all(warning.getAnimations().map((animation) => animation.finished))
+      return foot.scrollWidth <= foot.clientWidth && warning.getBoundingClientRect().bottom <= foot.getBoundingClientRect().bottom
+    }), true)
+    await button('接受并报价').click()
+    assert.equal(await page.getByLabel('填写价格').inputValue(), '58')
+    const warning = await page.locator('.mail-reader-foot [role="alert"]').textContent()
+    assert.match(warning, /婉拒.*可能已扣费/)
+    assert.doesNotMatch(warning, /再次点击/)
+    assert.equal(await calls('draftReply'), 1)
   })
 
   checkReader('mail shows a pending translation across pages and switches to the result without a second request', async (page, button, calls) => {

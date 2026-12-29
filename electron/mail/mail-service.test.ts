@@ -1319,6 +1319,36 @@ describe('private mail', () => {
 })
 
 describe('drafts and translations', () => {
+  it.each(['xm', 'api'] as const)('reads saved replies on %s after restart without starting or queuing another draft', async (siteId) => {
+    const bench = await createMailBench()
+    const lease = { ...leaseA, siteId }
+    await bench.service.switchAccount(lease)
+    bench.servers.qq.options.mails = [mailFrom(1, new Date(bench.clock.getTime() - HOUR))]
+    await bench.connect()
+    const { reportId, items } = await bench.accept()
+    const ref = { reportId, mailId: items[0]!.mailId }
+    const [first, next] = items[0]!.replyOptions
+    const quick = unwrap(await bench.service.draftReply({ ...ref, source: { optionId: first!.optionId } }))
+    const custom = unwrap(await bench.service.draftReply({ ...ref, source: { instruction: '周四联系' } }))
+    await bench.service.dispose()
+
+    const reopened = await createMailBench({ disk: bench.disk, now: bench.clock })
+    await reopened.service.switchAccount(lease)
+    expect(await reopened.latest()).not.toHaveProperty('items.0.replyDrafts')
+    let finish = (_answer: string) => { /* 模拟第二份快捷回复还在生成 */ }
+    reopened.model.answer = () => new Promise<string>((resolve) => { finish = resolve })
+    const pending = reopened.service.draftReply({ ...ref, source: { optionId: next!.optionId } })
+    await reopened.until(() => reopened.model.calls.length === 1)
+    const bodies = await Promise.all([1, 2, 3].map(() => reopened.service.readMail(ref)))
+    finish(JSON.stringify({ draft: '谢谢，暂时不需要。', meaning: null }))
+    unwrap(await pending)
+    await reopened.settle()
+    expect(reopened.model.calls.map(({ kind }) => kind)).toEqual(['draft'])
+    expect(reopened.acquired).toEqual([])
+    for (const body of bodies) expect(unwrap(body)).toHaveProperty('replyDrafts', [quick, custom])
+    await reopened.service.dispose()
+  })
+
   it('asks the model once per wording and only when clicked', async () => {
     const bench = await createConnected(1)
     const { reportId, items } = await bench.accept()

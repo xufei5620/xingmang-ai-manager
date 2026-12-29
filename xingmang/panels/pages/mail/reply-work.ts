@@ -1,4 +1,5 @@
 import type { MailBlankKind, MailReplyDraft, MailTranslation } from '../../../core/mail-contract'
+import { draftKey } from './mail-view'
 
 /** 草稿里的一段。客户改过的字、填过的空都记在这里。 */
 export type DraftPiece =
@@ -27,6 +28,19 @@ export interface ReplyWork {
 
 export function requestedDraft(work: ReplyWork): DraftState | undefined {
   return work.requested === undefined ? undefined : work.drafts[work.requested]
+}
+
+export function readyDraft(draft: MailReplyDraft): DraftState {
+  return { status: 'ready', pieces: toDraftPieces(draft), chineseMeaning: draft.chineseMeaning }
+}
+
+/** 只收这封信的存稿。要求里的重复空格和生成时一样只算一个。 */
+export function savedDraftsFor(mailId: string, drafts?: readonly MailReplyDraft[]): Readonly<Record<string, DraftState>> {
+  const saved: Record<string, DraftState> = {}
+  for (const draft of drafts ?? []) {
+    if (draft.mailId === mailId) saved[draftKey(draft.source)] = readyDraft(draft)
+  }
+  return saved
 }
 
 /**

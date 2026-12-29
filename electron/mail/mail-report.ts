@@ -110,6 +110,9 @@ export function buildMailBody(mail: StoredMail): MailBody {
     suspiciousQuote: conclusion?.scam ? locateQuote(paragraphs, conclusion.scam.quote) : null,
     hiddenLinkCount: mail.linkCount,
     translation: mail.translation,
+    ...(mail.drafts.length > 0 && !isSuspicious(mail) && {
+      replyDrafts: mail.drafts.map(({ source, parts, chineseMeaning }) => ({ mailId: mail.mailId, source, parts, chineseMeaning })),
+    }),
   }
 }
 

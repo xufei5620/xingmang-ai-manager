@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { MailAppState, MailReport } from '../../../core/mail-contract'
-import { mailBodies, mailNow, mailState, miaTranslation, partlyFailedReport, stoppedReport, todayReport } from '../../fixtures/mail'
+import { mailBodies, mailNow, mailState, miaTranslation, partlyFailedReport, sampleDraft, stoppedReport, todayReport } from '../../fixtures/mail'
 import { MailApp, settleMailView } from './MailApp'
 import { createReplyWorkStore, readDraft, toDraftPieces, type ReplyWorkStore } from './reply-work'
 import type { MailActions, MailData, MailView } from './types'
@@ -224,6 +224,42 @@ describe('MailApp', () => {
     expect(html).toMatch(/<input(?=[^>]*自定义回复要求)[^>]*disabled=""/)
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>生成草稿</)
     expect(draw({ ...reportView, mailId: 'lin' }, { body: mailBodies.lin! }, store)).not.toMatch(/<button[^>]*disabled=""[^>]*>生成草稿</)
+  })
+
+  it('offers earlier custom drafts while the edited request is pending and names the failed request', () => {
+    const store = createReplyWorkStore()
+    const view = { ...reportView, mailId: 'chen' }
+    store.change('chen', () => ({
+      instruction: '周五联系', chosen: 'custom:周五联系', requested: 'custom:周五联系',
+      drafts: {
+        'custom:周四联系': { status: 'ready', pieces: [{ kind: 'text', text: '手改过的回复' }], chineseMeaning: null },
+        'custom:周五联系': { status: 'writing' },
+      },
+    }))
+    const waiting = draw(view, { body: mailBodies.chen! }, store)
+    expect(waiting).toContain('周四联系')
+    expect(waiting).toContain('value="周五联系"')
+    expect(waiting).toMatch(/<button[^>]*disabled=""[^>]*>生成草稿</)
+    store.change('chen', (work) => ({
+      ...work, chosen: 'custom:周四联系', instruction: '另一份要求',
+      drafts: { ...work.drafts, 'custom:周五联系': { status: 'failed', error: '未收到结果，可能已扣费。再次点击将重新发送并扣费。' } },
+    }))
+    const failed = draw(view, { body: mailBodies.chen! }, store)
+    expect(failed).toContain('手改过的回复')
+    expect(failed).toMatch(/role="alert"[^]*?周五联系[^]*?可能已扣费/)
+  })
+
+  it('recognizes a saved reply even if its earlier response was lost, without accepting one from another mail', () => {
+    const store = createReplyWorkStore()
+    store.change('chen', () => ({
+      instruction: '下个月交付', chosen: 'custom:下个月交付', requested: 'custom:下个月交付',
+      drafts: { 'option:accept': { status: 'failed', error: '未收到结果' }, 'custom:下个月交付': { status: 'writing' } },
+    }))
+    const replyDrafts = [sampleDraft('chen', { optionId: 'accept' }), sampleDraft('lin', { optionId: 'decline' })]
+    const html = draw({ ...reportView, mailId: 'chen' }, { body: { ...mailBodies.chen!, replyDrafts } }, store)
+    expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*>接受并报价</)
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>婉拒</)
+    expect(html).toContain('生成中')
   })
 
   it('says a report or a mail could not be read instead of loading forever, and offers no paid run meanwhile', () => {

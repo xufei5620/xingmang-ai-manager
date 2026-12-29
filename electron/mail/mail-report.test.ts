@@ -57,6 +57,14 @@ describe('what leaves the main process', () => {
     expect(buildReportSummary(report)).toEqual({ reportId: 'report-0001', date: '2026-12-23', status: 'ready', pendingReplyCount: 1, startedAt: report.createdAt, analyzedCount: report.mails.filter(({ conclusion }) => conclusion !== null).length })
   })
 
+  it('exposes only the reply fields of the opened mail and none on a suspicious message', () => {
+    const reply = { source: { instruction: '周五联系' }, parts: [{ kind: 'text' as const, text: '周五见' }], chineseMeaning: null }
+    const mail = storedMail('1', { state: 'done', conclusion: storedConclusion(), drafts: [{ ...reply, key: 'custom:周五联系' }] })
+    expect(buildMailBody(mail)).toHaveProperty('replyDrafts', [{ mailId: mail.mailId, ...reply }])
+    expect(buildMailBody({ ...mail, impersonation: '来信地址不符' })).not.toHaveProperty('replyDrafts')
+    expect(JSON.stringify(buildMailItem(mail, [], now))).not.toContain('周五联系')
+  })
+
   it('allows doing it again only where that makes sense', () => {
     expect((['running', 'ready', 'mailbox-failed'] as const).map((status) => resolveRerun({ status, mails: [] }).kind)).toEqual(['none', 'none', 'none'])
     const mails = [storedMail('1')]
