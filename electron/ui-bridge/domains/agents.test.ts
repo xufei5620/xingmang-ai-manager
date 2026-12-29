@@ -20,7 +20,7 @@ describe('agents domain input', () => {
   it('only accepts a conversation id for opening a matching native tool', () => {
     for (const toolId of AGENT_TOOL_IDS) {
       const request = { toolId, conversationId: 'talk-123' }
-      if (['codex', 'claude', 'codex-desktop'].includes(toolId)) expect(methods.launch.input(request)).toEqual(request)
+      if (['codex', 'claude', 'codex-desktop', 'deepseek', 'deepseek-desktop'].includes(toolId)) expect(methods.launch.input(request)).toEqual(request)
       else expect(() => methods.launch.input(request)).toThrow()
       for (const name of toolMethods) {
         if (name !== 'launch') expect(() => methods[name].input(request)).toThrow()

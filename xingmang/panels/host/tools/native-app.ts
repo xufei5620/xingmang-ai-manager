@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react'
-import type { AgentsDomainService, AgentsSnapshot, AgentToolId, AgentToolStatus } from '../../../core/agents-contract'
+import type { AgentsDomainService, AgentsSnapshot, AgentToolStatus, ConversationToolId } from '../../../core/agents-contract'
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApi } from '../bridge'
 import { launchTool } from '../pages/launch-tool'
 
 /** 每家的原版是哪一个，前面的先用。 */
-const nativeTools: Readonly<Record<string, ReadonlyArray<AgentToolId>>> = {
+const nativeTools: Readonly<Record<string, ReadonlyArray<ConversationToolId>>> = {
   codex: ['codex-desktop', 'codex'], claude: ['claude'], dsh: ['deepseek-desktop', 'deepseek'],
 }
 
@@ -14,7 +14,7 @@ function isInstalled(status: AgentToolStatus): boolean {
 }
 
 /** 没装、还没检测出来的都不算有。 */
-export function findNativeTool(snapshot: AgentsSnapshot | null, providerId: string): AgentToolId | undefined {
+export function findNativeTool(snapshot: AgentsSnapshot | null, providerId: string): ConversationToolId | undefined {
   return nativeTools[providerId]?.find((toolId) => snapshot?.tools.some(({ id, status }) => id === toolId && isInstalled(status)))
 }
 
