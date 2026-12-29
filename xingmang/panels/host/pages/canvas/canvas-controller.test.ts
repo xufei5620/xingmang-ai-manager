@@ -3,7 +3,7 @@ import type {
   CanvasAssetSummary, CanvasBoardDocument, CanvasDomainEvent, CanvasDomainService, CanvasErrorCode, CanvasGenerationOptions, CanvasOutput, CanvasProjectSnapshot, CanvasProjectSummary, CanvasTurn, CanvasTurnPlace,
 } from '../../../../core/canvas-contract'
 import { uiErr, uiOk, type UiResult } from '../../../../core/common'
-import { redo, restoreRemoved, undo } from '../../../pages/canvas/board/board-history'
+import { record, redo, restoreRemoved, undo } from '../../../pages/canvas/board/board-history'
 import { addNodes, createNode, removeNodes, savedDocument } from '../../../pages/canvas/board/board-model'
 import type { BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
 import type { ToastMessage } from '../../../ui/Toast'
@@ -1128,6 +1128,67 @@ describe('canvas controller, boards', () => {
     expect(toasts).toHaveLength(shown)
   })
 
+  it('protects the last edit while the file picker is importing a reference and releases the undo notice afterwards', async () => {
+    const { controller, fake, nodes, toasts } = await open()
+    controller.board.create()
+    const note = createNode('text', 'note', { x: 0, y: 0 }, { text: '原文' })
+    controller.board.update((history) => record(history, addNodes(history.present, [note], [])))
+    let finish = () => undefined as void
+    fake.service.importPictures.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve(uiOk({ assets: [sampleAsset('picked')], skipped: 0 }))
+    }))
+    const picking = controller.board.importPictures(undefined, { x: 1, y: 1 })
+    controller.board.update(undo)
+    expect(nodes().map(({ text }) => text)).toEqual(['原文'])
+    const notice = toasts.at(-1)
+    expect(notice?.signal?.aborted).toBe(false)
+    finish()
+    await picking
+    expect(nodes()).toHaveLength(2)
+    expect(notice?.signal?.aborted).toBe(true)
+    controller.board.update(undo)
+    expect(nodes().map(({ text }) => text)).toEqual(['原文'])
+    await settleWork()
+    expect(fake.snapshot(controller.getState().board!.projectId!).document.nodes).toEqual([expect.objectContaining({ text: '原文' })])
+  })
+
+  it.each(['return', 'cancel'] as const)('retains a saved board only until the pending import settles on leaving (%s)', async (action) => {
+    const { controller, fake, disconnect } = await open()
+    const projectId = fake.addProject('原画布')
+    controller.board.open(projectId)
+    await settleWork()
+    const scope = {}
+    const hide = showCanvas(scope, controller)
+    let finish = () => undefined as void
+    fake.service.importPictureBytes.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve(action === 'return' ? uiOk(sampleAsset('late')) : uiErr('CANCELLED', '已取消'))
+    }))
+    const pending = controller.board.importPictures([new File(['x'], '晚到.png', { type: 'image/png' })], { x: 0, y: 0 })
+    await settleWork()
+    hide()
+    disconnect()
+    const back = canvasOf(scope)
+    expect(back).toBe(controller)
+    if (action === 'cancel') {
+      finish()
+      await pending
+      expect(canvasOf(scope)).toBeUndefined()
+      return
+    }
+    const leave = showCanvas(scope, back!)
+    const stop = back!.connect(fake.service)
+    back!.board.open(projectId)
+    await settleWork()
+    finish()
+    await pending
+    await settleWork()
+    expect(back!.getState().board!.history.present.nodes.map(({ assetId }) => assetId)).toEqual(['late'])
+    expect(fake.snapshot(projectId).document.nodes.map(({ assetId }) => assetId)).toEqual(['late'])
+    leave()
+    stop()
+    expect(canvasOf(scope)).toBeUndefined()
+  })
+
   it('keeps undo on the importing board safe through overlapping pastes and a failed import', async () => {
     const { fake, controller, nodes } = await open()
     const [first, second] = [fake.addProject('甲'), fake.addProject('乙')]
@@ -1198,6 +1259,30 @@ describe('canvas controller, boards', () => {
       await settleWork()
       return { ...opened, slow, quick, async finish() { answer(); await settleWork() } }
     }
+
+    it('allows paste immediately after signing back in without waiting for the previous read', async () => {
+      const { controller, fake, quick, disconnect, finish } = await slowBoard('board')
+      const key = controller.getState().board!.key
+      disconnect()
+      const stop = controller.connect({ ...fake.service })
+      expect(controller.board.canPaste(key)).toBe(true)
+      await finish()
+      expect(shown(controller)).toEqual(['board', quick])
+      stop()
+    })
+
+    it.each([false, true])('keeps a drop off the old board while opening its destination (abandoned: %s)', async (abandoned) => {
+      const { controller, fake, slow, quick, finish } = await slowBoard('board')
+      const dropping = controller.board.importPictures([new File(['x'], '拖入.png', { type: 'image/png' })], { x: 0, y: 0 })
+      await settleWork()
+      if (abandoned) controller.board.open(quick)
+      await finish()
+      await dropping
+      await settleWork()
+      expect(fake.snapshot(quick).document.nodes).toEqual([])
+      expect(fake.snapshot(slow).document.nodes.map(({ title }) => title)).toEqual(abandoned ? [] : ['拖入.png'])
+      expect(fake.service.importPictureBytes).toHaveBeenCalledTimes(abandoned ? 0 : 1)
+    })
 
     it('stays on the board that was chosen last, also when that one was open before', async () => {
       const { controller, quick, slow, finish } = await slowBoard()

@@ -427,8 +427,84 @@ export default function register({ check, open, visit }) {
     assert.equal(await words(page).textContent(), '没存上')
   })
 
+  const other = { projectId: 'slow', place: 'C 盘 · 星芒AI素材', name: '乙', updatedAt: '2026-12-27T00:00:00.000Z', document: { nodes: [], edges: [] } }
+
+  async function leaveDeletionNotice(page, hold) {
+    await openHost(page, { hold, projects: [other] })
+    await openCanvas(page)
+    await draw(page, '甲')
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[1]?.document.nodes[0]?.text === '甲')
+    await page.locator('[data-node]').click()
+    await page.keyboard.press('ControlOrMeta+d')
+    await page.keyboard.press('Delete')
+    const restore = page.locator('.xm-toast').getByRole('button', { name: '撤销' })
+    await restore.waitFor()
+    await copyPicture(page)
+    return restore
+  }
+
+  for (const next of ['retry', 'leave', 'wait']) {
+    check(`canvas queued paste notice follows the intended board and the next paste: ${next}`, async (page) => {
+      const restore = await leaveDeletionNotice(page, 'openProject')
+      await page.locator('.canvas-recent', { hasText: '乙' }).click()
+      await page.keyboard.press('ControlOrMeta+v')
+      await page.evaluate(() => window.fakeHost.release())
+      await page.getByRole('region', { name: '画布，乙' }).waitFor()
+      assert.deepEqual(await called(page, 'importPictureBytes'), [])
+      if (next === 'retry') {
+        await page.keyboard.press('ControlOrMeta+v')
+        await page.locator('[data-node] img').waitFor()
+        await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0].document.nodes.length === 1)
+      } else if (next === 'leave') await allBoards(page).click()
+      assert.equal(await restore.isVisible(), true)
+      await restore.click()
+      const reminders = await page.locator('.xm-toast').allTextContents()
+      if (next === 'wait') assert.match(reminders.join(), /刚才.*没.*贴.*重新粘贴/)
+      else assert.deepEqual(reminders, [])
+      assert.deepEqual(await savedWords(page), ['', '甲'])
+      const pasted = await page.evaluate(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0].document.nodes.map(({ assetId }) => assetId))
+      assert.deepEqual(pasted, next === 'retry' ? ['grabbed'] : [])
+      assert.equal((await called(page, 'importPictureBytes')).length, next === 'retry' ? 1 : 0)
+    })
+  }
+
+  check('canvas queued undo notice expires when the image is undone without losing the delete action', async (page) => {
+    const restore = await leaveDeletionNotice(page, 'importPictureBytes')
+    await page.keyboard.press('ControlOrMeta+v')
+    await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'importPictureBytes'))
+    await page.keyboard.press('ControlOrMeta+z')
+    assert.deepEqual(await words(page).allTextContents(), ['甲'])
+    await page.evaluate(() => window.fakeHost.release())
+    const image = page.locator('[data-node] img')
+    await image.waitFor()
+    await page.keyboard.press('ControlOrMeta+z')
+    await image.waitFor({ state: 'detached' })
+    assert.deepEqual(await words(page).allTextContents(), ['甲'])
+    await restore.click()
+    assert.deepEqual(await page.locator('.xm-toast').allTextContents(), [])
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[1]?.document.nodes.length === 2)
+    assert.deepEqual(await savedWords(page), ['', '甲,甲'])
+  })
+
+  check('canvas drops a picture on the chosen board even while the previous one is still visible', async (page) => {
+    await openHost(page, { hold: 'openProject', projects: [other] })
+    await openCanvas(page)
+    await draw(page, '甲')
+    await page.locator('.canvas-recent', { hasText: '乙' }).click()
+    await page.locator('.canvas-board').evaluate((element) => {
+      const dataTransfer = new DataTransfer()
+      dataTransfer.items.add(new File(['picture'], '拖入.png', { type: 'image/png' }))
+      element.dispatchEvent(new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true, clientX: 700, clientY: 400 }))
+    })
+    await page.evaluate(() => window.fakeHost.release())
+    await page.getByRole('region', { name: '画布，乙' }).waitFor()
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects.some(({ document }) => document.nodes.some(({ assetId }) => assetId === 'grabbed')))
+    assert.equal(await page.locator('[data-node] img').count(), 1)
+    assert.deepEqual(await savedWords(page), ['', '甲'])
+    assert.equal((await called(page, 'importPictureBytes')).length, 1)
+  })
+
   check('canvas paste waits for the chosen board instead of writing to the previous one', async (page) => {
-    const other = { projectId: 'slow', place: 'C 盘 · 星芒AI素材', name: '乙', updatedAt: '2026-12-27T00:00:00.000Z', document: { nodes: [], edges: [] } }
     await openHost(page, { hold: 'openProject', projects: [other] })
     await openCanvas(page)
     await draw(page, '甲')
@@ -440,7 +516,7 @@ export default function register({ check, open, visit }) {
     assert.equal(await page.locator('[data-node]').count(), 1)
     await copyPicture(page)
     await page.keyboard.press('ControlOrMeta+v')
-    await page.getByText('正在打开画布，请打开后重新粘贴。').waitFor({ timeout: 5000 })
+    await page.getByText('刚才画布还没打开，没能贴上。请在画布打开后重新粘贴。').waitFor({ timeout: 5000 })
     await page.evaluate(() => window.fakeHost.release())
     await page.getByRole('region', { name: '画布，乙' }).waitFor()
     assert.deepEqual(await called(page, 'importPictureBytes'), [])
@@ -477,6 +553,29 @@ export default function register({ check, open, visit }) {
     await cards(page).first().click()
     await words(page).getByText('存好了').waitFor()
     assert.equal(await page.locator('[data-node]').count(), 1)
+  })
+
+  check('canvas shows a paste that finished after returning home and reopening the board', async (page) => {
+    await openHost(page, { hold: 'importPictureBytes' })
+    await openCanvas(page)
+    await draw(page, '保留')
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0]?.document.nodes[0]?.text === '保留')
+    await copyPicture(page)
+    await page.keyboard.press('ControlOrMeta+v')
+    await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'importPictureBytes'))
+    await page.getByRole('button', { name: '首页' }).first().click()
+    await page.locator('.composer').waitFor()
+    await openCanvas(page)
+    await page.locator('.canvas-recent').first().click()
+    await words(page).getByText('保留').waitFor()
+    await page.evaluate(() => window.fakeHost.release())
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0].document.nodes.length === 2)
+    assert.equal(await page.locator('[data-node] img').count(), 1)
+    assert.equal(await saveFailed(page).count(), 0)
+    await reopen(page)
+    await cards(page).first().click()
+    await page.locator('[data-node] img').waitFor()
+    assert.deepEqual(await words(page).allTextContents(), ['保留'])
   })
 
   check('the canvas asks for a folder before anything can be drawn, and opens once there is one', async (page) => {
