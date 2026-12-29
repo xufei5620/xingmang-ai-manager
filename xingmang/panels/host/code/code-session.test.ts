@@ -643,12 +643,12 @@ describe('coding page session', () => {
     const text = '无法使用该文件夹，可能已被移动或删除。'
     vi.mocked(api.listChanges).mockResolvedValueOnce(refused('FOLDER_MISSING', text))
     await session.loadChanges('shop')
-    expect(session.getState().changes.shop).toEqual({ status: 'failed', text })
+    expect(session.getState().changes.shop).toEqual({ status: 'failed', message: text })
     await session.loadChanges('shop')
     expect(session.getState().changes.shop).toMatchObject({ status: 'ready', files: [{ name: 'a.txt' }] })
     vi.mocked(api.listChanges).mockResolvedValueOnce(refused('READ_FAILED', '读取失败'))
     await session.loadChanges('shop')
-    expect(session.getState().changes.shop).toEqual({ status: 'failed' })
+    expect(session.getState().changes.shop).toEqual({ status: 'failed', message: '读取失败' })
     expect(notify).not.toHaveBeenCalled()
   })
 
@@ -675,11 +675,11 @@ describe('coding page session', () => {
     const text = '无法使用该文件夹，可能已被移动或删除。'
     vi.mocked(api.openFolder).mockResolvedValueOnce(refused('FOLDER_MISSING', text))
     await session.openFolder('shop')
-    expect(session.getState().changes.shop).toEqual({ status: 'failed', text })
+    expect(session.getState().changes.shop).toEqual({ status: 'failed', message: text })
     expect(notify).toHaveBeenCalledExactlyOnceWith(text)
     finish()
     await pending
-    expect(session.getState().changes.shop).toEqual({ status: 'failed', text })
+    expect(session.getState().changes.shop).toEqual({ status: 'failed', message: text })
   })
 
   it('keeps a newer successful read if a previous attempt to open the folder fails late', async () => {
@@ -731,7 +731,31 @@ describe('coding page session', () => {
 
     vi.mocked(api.listChanges).mockResolvedValueOnce(refused('READ_FAILED', '读取失败'))
     await session.loadChanges('site')
-    expect(session.getState().changes.site).toEqual({ status: 'failed' })
+    expect(session.getState().changes.site).toEqual({ status: 'failed', message: '读取失败' })
+    await session.loadChanges('site')
+    expect(session.getState().changes.site.status).toBe('ready')
+    expect(session.getState().changes.site).not.toHaveProperty('message')
+  })
+
+  it('drops a late failure from the previous connection after the panel requests fresh changes', async () => {
+    const { session, api } = createFixture()
+    const disconnect = session.connect(api)
+    let finish!: () => void
+    vi.mocked(api.listChanges).mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve(refused('FOLDER_MISSING', '上次连接的错误'))
+    }))
+    const old = session.loadChanges('shop')
+    disconnect()
+    const stop = session.connect({ ...api })
+    expect(session.getState().changes).toEqual({})
+    expect(api.listChanges).toHaveBeenCalledTimes(1)
+    await session.loadChanges('shop')
+    finish()
+    await old
+    await settle()
+    expect(session.getState().changes.shop.status).toBe('ready')
+    expect(api.listChanges).toHaveBeenCalledTimes(2)
+    stop()
   })
 
   it('draws only the last reading of the changes, and reads again when a mark was made meanwhile', async () => {
@@ -783,11 +807,30 @@ describe('coding page session', () => {
 
   it('offers to read again when the projects could not be read', async () => {
     const { session, api } = createFixture()
-    vi.mocked(api.getWorkspace).mockResolvedValueOnce(refused('READ_FAILED', '读取失败'))
+    const message = '读取失败，请重试。'
+    vi.mocked(api.getWorkspace).mockResolvedValueOnce(refused('READ_FAILED', message))
     session.connect(api)
     await settle()
     expect(session.getState().status).toBe('failed')
-    await session.reload()
+    expect(session.getState().workspaceError).toBe(message)
+    const pending = session.reload()
+    expect(session.getState().status).toBe('loading')
+    expect(session.getState().workspaceError).toBeUndefined()
+    await pending
     expect(session.getState().status).toBe('ready')
+    expect(session.getState().workspaceError).toBeUndefined()
+  })
+
+  it('clears the error on a workspace update and keeps that update after a background failure', async () => {
+    const { session, api, emit } = createFixture()
+    vi.mocked(api.getWorkspace).mockResolvedValue(refused('READ_FAILED', '无法读取此项目'))
+    session.connect(api)
+    await settle()
+    expect(session.getState().workspaceError).toBe('无法读取此项目')
+    const snapshot = { projects: [project('shop')], tasks: [] }
+    emit(snapshot)
+    await session.reload()
+    expect(session.getState()).toMatchObject({ status: 'ready', snapshot })
+    expect(session.getState().workspaceError).toBeUndefined()
   })
 })

@@ -172,7 +172,7 @@ function installFakeBridge() {
           subscribe: listen('closeWindow'),
         },
         storage: {
-          getState: async () => ok(folderSnapshot()),
+          getState: async () => disk.folderReadFails ? fail('UNAVAILABLE', '暂时读不到素材目录') : ok(folderSnapshot()),
           recheck: record('recheck', async () => { setFolder(disk.gone === 'lost' ? { folder: 'unavailable' } : {}); return ok(folderSnapshot()) }),
           listPlaces: async () => ok([{ placeId: 'place-d', displayLocation: 'D 盘 · 星芒AI素材', availableBytes: 412 * 1024 ** 3, onSystemDisk: false, syncedBy: null }]),
           browseForPlace: async () => ok(null),
@@ -477,6 +477,21 @@ export default function register({ check, open, visit }) {
     await cards(page).first().click()
     await words(page).getByText('存好了').waitFor()
     assert.equal(await page.locator('[data-node]').count(), 1)
+  })
+
+  check('a failed canvas folder read shows its cause and retries without reopening the page', async (page) => {
+    await openHost(page, { folder: 'missing', folderReadFails: true })
+    await openCanvas(page)
+    const view = folderPage(page)
+    await view.getByText('暂时读不到素材目录').waitFor()
+    await view.getByRole('heading', { name: '未能读取素材文件夹' }).waitFor()
+    assert.equal(await view.getByText('正在检查素材文件夹').count(), 0)
+    assert.equal(await view.getByText('正在读取').count(), 0)
+    await page.evaluate(() => window.fakeHost.change({ folderReadFails: false }))
+    await view.getByRole('button', { name: '重试', exact: true }).click()
+    await view.getByRole('heading', { name: '先选好素材文件夹' }).waitFor()
+    await view.getByRole('button', { name: '选择位置' }).waitFor()
+    assert.equal(await view.getByText('暂时读不到素材目录').count(), 0)
   })
 
   check('the canvas asks for a folder before anything can be drawn, and opens once there is one', async (page) => {

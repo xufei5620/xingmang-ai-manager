@@ -1,7 +1,8 @@
 import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from 'react'
 import { useUnsavedText } from '../../../pages/shared/unsaved-text'
 
-type DraftName = 'instructions' | 'display-name'
+// 待补写的是已保存的那一稿。换设置页要保留，编辑或取消新草稿也不应把它清掉。
+type DraftName = 'instructions' | 'instructions-retry' | 'display-name'
 interface Draft {
   readonly text: string
   readonly unsaved?: string
@@ -34,6 +35,8 @@ export function useSettingsDraft(name: DraftName): [string | undefined, (draft: 
     update((current) => {
       // 旧的保存回话只能清自己提交的那份。取消后重写的昵称即使字一样，也是另一份。
       if (name === 'display-name' && text === undefined && current[name] !== draft) return current
+      // 收到已保存的指令后只清一次离开提醒，避免同一稿反复触发同步。
+      if (name === 'instructions' && current[name]?.text === text && current[name]?.unsaved === unsaved) return current
       return { ...current, [name]: text === undefined ? undefined : { text, unsaved } }
     })
   }, [name, draft, update])

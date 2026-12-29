@@ -1,5 +1,5 @@
 import type { AccountDomainService, AccountLoginError, AccountLoginOutcome, AccountSessionSnapshot } from '../../../core/account-contract'
-import { buildPasswordMismatchError, deriveUsernameFromEmail, requestFailureMessage } from '../../pages/login/login-state'
+import { buildLoginNetworkError, buildPasswordMismatchError, deriveUsernameFromEmail } from '../../pages/login/login-state'
 import type { LoginActionResult, LoginErrorState, LoginPageProps, LoginSite } from '../../pages/login/types'
 
 export interface LoginActionsOptions {
@@ -19,15 +19,18 @@ export function describeFailure({ code, customerMessage, actionHint, problemCode
   switch (code) {
     // 连不上不是客户填错了，不标红，填好的和存好的密码都留着。
     case 'NETWORK_ERROR':
-      return { error: { ...error, message: customerMessage || requestFailureMessage, highlightBox: false } }
-    case 'SERVER_ERROR':
-    case 'BUSY':
-    case 'ACCOUNT_SWITCHED':
-      return { error: { ...error, highlightBox: false } }
+      return { error: buildLoginNetworkError(customerMessage, field, problemCode) }
     case 'UNSUPPORTED':
       return { error: { ...error, highlightBox: false, action: { label: '去官网', kind: 'open-website', external: true } } }
-    default:
+    case 'INVALID_INPUT':
+    case 'INVALID_CREDENTIALS':
+    case 'EMAIL_CODE_REQUIRED':
+    case 'EMAIL_CODE_INVALID':
+    case 'TWO_FACTOR_INVALID_CODE':
+    case 'ACCOUNT_ALREADY_EXISTS':
       return { error, focusField: field }
+    default:
+      return { error: { ...error, highlightBox: false } }
   }
 }
 
@@ -106,7 +109,13 @@ export function createLoginActions({ account, site, codeLoginEnabled, onSignedIn
       }
       if (step === 'lnk' || step === 'npw') {
         const result = await account.resetPassword({ email: identifier, resetInput: payload.resetToken, newLoginPassword: password, rememberLogin: rememberPassword })
-        if (!result.ok) return describeFailure(result.error, 'lnk')
+        // 链接被识别后，两个入口都只显示新密码框。
+        if (!result.ok) {
+          if (result.error.code === 'EMAIL_CODE_INVALID') {
+            return { error: { message: result.error.customerMessage, field: 'npw', highlightBox: false, action: { kind: 'forgot-password', label: '重新获取' } } }
+          }
+          return describeFailure(result.error, 'npw')
+        }
         const { data } = result
         if (data.status === 'signed-in') return finish(data.session, '密码已重置')
         if (data.status === 'needs-two-factor') return { nextStep: 'code', codePurpose: '2fa', error: null, toast: '请完成两步验证，新密码才会生效', focusField: 'c6' }

@@ -56,6 +56,13 @@ describe('invite page', () => {
 
   it('offers to read again when reading failed', () => {
     expect(isDisabled(draw({ status: 'failed' }), '重新读取')).toBe(false)
+    expect(draw({ status: 'failed' })).toContain('暂时读不到邀请数据')
+    const message = '账号已变化，请重新打开这一页'
+    const markup = draw({ status: 'failed', message })
+    expect(markup).toContain(message)
+    expect(markup).not.toContain('暂时读不到邀请数据')
+    expect(isDisabled(markup, '重新读取')).toBe(false)
+    expect(isDisabled(markup, '复制邀请链接')).toBe(true)
   })
 
   it('does not name a percentage when the server did not give one', () => {

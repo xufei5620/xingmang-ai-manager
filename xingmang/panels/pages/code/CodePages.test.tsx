@@ -143,6 +143,12 @@ describe('the coding pages', () => {
     expect(changes({ status: 'unsupported', reason: 'no-history' })).toContain('未启用版本记录')
     expect(changes({ status: 'unsupported', reason: 'git-missing' })).toContain('未安装 Git')
     expect(changes({ status: 'failed' })).toContain('重新读取')
+    expect(changes({ status: 'failed' })).toContain('改动读取失败')
+    const message = '不能使用该文件夹，请选择其他文件夹。'
+    const failed = changes({ status: 'failed', message })
+    expect(failed).toContain(message)
+    expect(failed).not.toContain('改动读取失败')
+    expect(failed).toContain('重新读取')
     expect(changes({ status: 'ready', files: [] })).toContain('暂无改动')
     const files = [{ id: 'a', name: 'a.ts', added: 1, removed: 0, lines: [], notice: '文件过大，无法显示改动' }]
     expect(changes({ status: 'ready', files })).toContain('文件过大')
@@ -165,7 +171,7 @@ describe('the coding pages', () => {
     expect(html).toContain('重新读取')
     expect(html.match(/>过大</g)).toHaveLength(1)
     expect(html).not.toContain('文件过大，无法显示改动')
-    const moved = changes({ status: 'failed', text: '无法使用该文件夹，可能已被移动或删除。' })
+    const moved = changes({ status: 'failed', message: '无法使用该文件夹，可能已被移动或删除。' })
     expect(moved).toContain('可能已被移动或删除')
     expect(moved).toContain('重新读取')
   })

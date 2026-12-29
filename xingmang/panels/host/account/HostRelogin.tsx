@@ -4,7 +4,11 @@ import { useAccountLeave } from '../../app/account-leave'
 import { ReloginDialog } from '../../app/ReloginDialog'
 import { LeaveUnsavedDialog } from '../../pages/account/LeaveUnsavedDialog'
 import { describeSupportAfterRelogin, useSupportWarning } from '../../pages/account/SupportDraftWarning'
-import { restartAppLabel } from './login-actions'
+import { buildLoginNetworkError } from '../../pages/login/login-state'
+import type { LoginErrorState } from '../../pages/login/types'
+import { readXingmangUiBridge } from '../bridge'
+import { useLoginNetworkDialog } from './LoginNetworkDialog'
+import { describeFailure } from './login-actions'
 
 export interface HostReloginProps {
   readonly account: AccountDomainService
@@ -20,7 +24,8 @@ export interface HostReloginProps {
 
 export function HostRelogin({ account, name, accountLabel, onSignedIn, onTwoFactor, onForgotPassword, onSwitchAccount, onRestartApp }: HostReloginProps) {
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<{ message: string; problemCode?: string; restartNeeded?: boolean }>()
+  const [error, setError] = useState<LoginErrorState | null>()
+  const network = useLoginNetworkDialog(readXingmangUiBridge()?.domains)
   const { pending } = useSupportWarning()
   const { guard, question } = useAccountLeave('none')
   const [leaving, setLeaving] = useState<{ proceed(): void; switching: boolean }>()
@@ -39,18 +44,23 @@ export function HostRelogin({ account, name, accountLabel, onSignedIn, onTwoFact
     setError(undefined)
     const result = await account.reauthenticate({ loginPassword }).catch(() => undefined)
     setBusy(false)
-    if (!result) setError({ message: '登录失败，请重试' })
-    else if (!result.ok) {
-      const { code, customerMessage, actionHint, problemCode } = result.error
-      setError({
-        message: code === 'INVALID_CREDENTIALS' ? '密码错误' : customerMessage,
-        problemCode,
-        restartNeeded: actionHint === 'restart-app',
-      })
-    }
-    else if (result.data.status === 'authenticated') onSignedIn(result.data.session)
+    if (!result) {
+      setError(typeof navigator !== 'undefined' && navigator.onLine === false
+        ? buildLoginNetworkError('', 'pwd')
+        : { message: '登录失败，请重试', highlightBox: false })
+    } else if (!result.ok) {
+      const { code, actionHint, problemCode } = result.error
+      setError(code === 'INVALID_CREDENTIALS' && actionHint !== 'restart-app'
+        ? { message: '密码错误', problemCode }
+        : describeFailure(result.error, 'pwd').error)
+    } else if (result.data.status === 'authenticated') onSignedIn(result.data.session)
     else leave(onTwoFactor)
   }
+
+  const action = error?.action
+  const errorAction = action?.kind === 'restart-app'
+    ? { label: action.label, onSelect: onRestartApp }
+    : action?.kind === 'network-settings' ? { label: action.label, onSelect: network.show } : undefined
 
   return (
     <>
@@ -61,11 +71,16 @@ export function HostRelogin({ account, name, accountLabel, onSignedIn, onTwoFact
         busy={busy}
         error={error?.message}
         problemCode={error?.problemCode}
-        errorAction={error?.restartNeeded ? { label: restartAppLabel, onSelect: onRestartApp } : undefined}
+        highlightBox={error?.highlightBox}
+        errorAction={errorAction}
         onSubmit={(password) => void submit(password)}
         onForgotPassword={() => leave(onForgotPassword)}
         onSwitchAccount={() => leave(onSwitchAccount, true)}
-      />
+      >
+        {/* 用重登弹窗自己的嵌套层，外壳的提示条不能改变两个弹窗的先后顺序。 */}
+        {network.notice}
+        {network.dialog}
+      </ReloginDialog>
       {leaving && pending && (
         <LeaveUnsavedDialog
           switching={leaving.switching}

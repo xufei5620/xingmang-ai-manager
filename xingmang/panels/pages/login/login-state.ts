@@ -34,6 +34,17 @@ export const defaultPasswordMaxLength = 20
 export const offlineFailureMessage = '网络未连接，请检查后重试'
 export const requestFailureMessage = '请求未完成，请重试'
 
+/** 主进程已按原因给出安全的提示，只有没拿到内容才用离线兜底。 */
+export function buildLoginNetworkError(customerMessage: string, field: LoginErrorState['field'], problemCode?: string): LoginErrorState {
+  return {
+    message: customerMessage.trim() ? customerMessage : offlineFailureMessage,
+    field,
+    problemCode,
+    highlightBox: false,
+    action: { kind: 'network-settings', label: '网络设置' },
+  }
+}
+
 export function normalizeEmailInput(raw: string): string {
   return raw.trim().replace(/[＠﹫]/g, '@').replace(/[。．｡]/g, '.')
 }
