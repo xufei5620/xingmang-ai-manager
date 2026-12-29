@@ -157,6 +157,43 @@ describe('changing the waiting message', () => {
 describe('sending again', () => {
   const failed = (failureCode: string, change: Partial<FirstRunPendingSendSnapshot> = {}) => pendingOf({ phase: 'dispatch-failed', failureCode, ...change })
 
+  it('keeps additions local after a failure until the customer explicitly retries the whole message', async () => {
+    const { control, firstRun } = setup(snapshotOf('ready', failed('NETWORK_ERROR')))
+    expect(await control.append('加上日期')).toBe(false)
+    expect(firstRun.beginEditPendingSend).not.toHaveBeenCalled()
+    expect(firstRun.commitEditPendingSend).not.toHaveBeenCalled()
+    expect(firstRun.retryDispatchPendingSend).not.toHaveBeenCalled()
+
+    await control.resend('加上日期')
+    expect(firstRun.commitEditPendingSend).toHaveBeenCalledExactlyOnceWith({ pendingSendId: 'p1', text: '做周报\n加上日期' })
+    expect(firstRun.retryDispatchPendingSend).not.toHaveBeenCalled()
+  })
+
+  it('does not bypass a missing model or permission when retrying with extra words', async () => {
+    for (const code of ['MODEL_UNAVAILABLE', 'PERMISSION_MODE_REQUIRED']) {
+      const { control, firstRun, page } = setup(snapshotOf('ready', failed(code)))
+      await control.resend('加上日期')
+      expect(page.notify).toHaveBeenCalledOnce()
+      expect(firstRun.beginEditPendingSend).not.toHaveBeenCalled()
+      expect(firstRun.retryDispatchPendingSend).not.toHaveBeenCalled()
+    }
+  })
+
+  it('does not commit additions while an earlier dispatch is still unconfirmed', async () => {
+    const { control, firstRun } = setup(snapshotOf('ready', failed('DISPATCH_UNCONFIRMED', { canEdit: false })))
+    expect(await control.append('加上日期')).toBe(false)
+    expect(firstRun.beginEditPendingSend).not.toHaveBeenCalled()
+    expect(firstRun.commitEditPendingSend).not.toHaveBeenCalled()
+    expect(firstRun.retryDispatchPendingSend).not.toHaveBeenCalled()
+  })
+
+  it('still appends to the single waiting message while the tool is being installed', async () => {
+    const { control, firstRun } = setup(snapshotOf('installing-tool'))
+    expect(await control.append('加上日期')).toBe(true)
+    expect(firstRun.commitEditPendingSend).toHaveBeenCalledExactlyOnceWith({ pendingSendId: 'p1', text: '做周报\n加上日期' })
+    expect(firstRun.retryDispatchPendingSend).not.toHaveBeenCalled()
+  })
+
   it('carries the permission the customer chose', async () => {
     const { control, firstRun } = setup(snapshotOf('ready', failed('PERMISSION_MODE_REQUIRED')), { choice: chosen })
     await control.resend()

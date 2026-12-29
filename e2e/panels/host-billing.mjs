@@ -21,6 +21,7 @@ function installFakeBridge() {
     ? new Promise((resolve) => pendingDismissals.push(() => resolve(reply())))
     : reply()
   let balance = 12.5
+  let billingPreference = 'subscription_first'
   let purchases = 0
   let orderNumber = 0
   const snapshot = () => ({ siteId: 'xm', quota: balance * 500_000, usedQuota: 0, quotaPerUnit: 500_000, quotaDisplayType: 'USD', usdExchangeRate: 7, displayAmount: balance })
@@ -59,6 +60,9 @@ function installFakeBridge() {
     }
     return act(...args)
   }
+  const read = (name, act) => record(name, (...args) => window.fakeHost.offline
+    ? { ok: false, error: { code: 'NETWORK_ERROR', customerMessage: '暂时连不上服务', retryable: true } }
+    : act(...args))
   // 首页和登录不归这里管，没写的方法一律说不支持。
   const partly = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => fail('UNSUPPORTED', '当前版本尚未接入')) })
   const session = { authenticated: true, sessionRevision: 1, lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, account: { userId: 7, username: '示例', displayName: '示例', group: 'default' }, restoring: null, expiredNotice: null, pendingTwoFactor: null, pendingNewPasswordSetup: false, sessionOnly: false, capabilities: { accountKind: 'xingmang' } }
@@ -68,15 +72,19 @@ function installFakeBridge() {
     window: { getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }), reportReady: async () => ok({ recorded: true }), restartApp: record('restartApp', async () => ok({ restarting: true })), subscribe: quiet },
     billing: {
       getCapabilities: async () => ok({ siteId: setup.siteId ?? 'xm', supportsTopup: true, supportsRedemption: true, supportsAffiliateTransfer: true, affiliateTransferFullBalanceOnly: false, supportsInvoicePortal: true, supportsSubscriptions: true, supportsSubscriptionPreference: true, supportsSubscriptionOnlinePayment: true, supportsSubscriptionBalancePurchase: true, supportedSubscriptionProviders: ['epay'] }),
-      getBalance: async () => {
+      getBalance: read('getBalance', async () => {
+        if (window.fakeHost.holdBalance) {
+          await new Promise((resolve) => { window.fakeHost.finishBalance = resolve })
+          return ok({ ...snapshot(), displayAmount: 1, quota: 500_000 })
+        }
         if (setup.holdPaidBalance && payment?.stage === 'success') {
           await new Promise((resolve) => { window.fakeHost.showBalance = resolve })
         }
         return ok(snapshot())
-      },
+      }),
       subscribe: listen('billing'),
       topup: {
-        getTopupInfo: async () => ok({ onlineTopupEnabled: true, stripeTopupEnabled: false, creemTopupEnabled: false, waffoPancakeTopupEnabled: false, redemptionEnabled: true, paymentComplianceConfirmed: true, paymentComplianceTermsVersion: null, paymentMethods: [{ type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 3 }, { type: 'wxpay', displayName: 'wxpay', provider: 'epay', minTopup: 7 }], minTopup: 2, amountOptions: [20, 60], discounts: {}, ...window.fakeHost.offer }),
+        getTopupInfo: read('getTopupInfo', async () => ok({ onlineTopupEnabled: true, stripeTopupEnabled: false, creemTopupEnabled: false, waffoPancakeTopupEnabled: false, redemptionEnabled: true, paymentComplianceConfirmed: true, paymentComplianceTermsVersion: null, paymentMethods: [{ type: 'alipay', displayName: '支付宝', provider: 'epay', minTopup: 3 }, { type: 'wxpay', displayName: 'wxpay', provider: 'epay', minTopup: 7 }], minTopup: 2, amountOptions: [20, 60], discounts: {}, ...window.fakeHost.offer })),
         quoteTopupAmount: record('quote', async ({ amount }) => {
           if (window.fakeHost.failQuote === amount) return fail('NETWORK_ERROR', '报价失败')
           if (setup.holdQuotes) return new Promise((resolve) => {
@@ -111,7 +119,7 @@ function installFakeBridge() {
           if (payment?.stage === 'waiting') setPayment({ ...payment, stage: 'confirming' })
           return ok({ closed: true })
         })),
-        listTopupOrders: record('listOrders', async ({ page, pageSize, keyword }) => {
+        listTopupOrders: read('listOrders', async ({ page, pageSize, keyword }) => {
           if (keyword) return ok({ page, pageSize, total: 1, orders: [{ ...orders[0], id: 1, tradeNo: 'USR-OLD-1', paidAmount: 66 }].filter(({ tradeNo }) => tradeNo === keyword) })
           return ok({ page, pageSize, total: setup.manyOrders ? 2001 : orders.length, orders })
         }),
@@ -122,8 +130,8 @@ function installFakeBridge() {
         }),
       },
       subscription: {
-        listPlans: async () => ok(setup.twoPlans ? [plan, { ...plan, id: 4, title: '基础套餐', priceAmount: 5 }] : [plan]),
-        getSelf: async () => {
+        listPlans: read('listPlans', async () => ok(setup.twoPlans ? [plan, { ...plan, id: 4, title: '基础套餐', priceAmount: 5 }] : [plan])),
+        getSelf: read('getSelf', async () => {
           if (purchases && setup.balanceRefresh === 'hold') {
             await new Promise((resolve) => { window.fakeHost.finishRefresh = resolve })
           }
@@ -134,8 +142,14 @@ function installFakeBridge() {
           const records = Array.from({ length: setup.balanceRefresh === 'stale' ? 1 : purchases }, (_, index) => ({
             id: index + 1, planId: plan.id, planTitle: plan.title, status: 'active', amountTotal: plan.totalAmount, amountUsed: 0, endsAt: '2030-01-01T00:00:00Z',
           }))
-          return ok({ state: records.length ? 'subscribed' : 'unsubscribed', billingPreference: 'subscription_first', activeSubscriptions: records, allSubscriptions: records })
-        },
+          return ok({ state: records.length ? 'subscribed' : 'unsubscribed', billingPreference, activeSubscriptions: records, allSubscriptions: records })
+        }),
+        updateBillingPreference: record('updatePreference', async ({ preference }) => {
+          if (window.fakeHost.offline) return fail('NETWORK_ERROR', '扣费顺序保存失败')
+          billingPreference = preference
+          if (setup.offlineAfterSave) window.fakeHost.offline = true
+          return ok({ billingPreference })
+        }),
         purchaseWithBalance: record('buyWithBalance', async () => {
           if (!setup.lostBalancePurchase) {
             if (setup.balanceRefresh) purchases += 1
@@ -1164,6 +1178,88 @@ export default function register({ check, open, visit }) {
     await dialog.getByRole('button', { name: '使用', exact: true }).click()
     await dialog.getByText('$5.00 已到账，当前余额 $17.50').waitFor()
     assert.equal((await called(page, 'redeem')).length, 2)
+  })
+
+  check('a failed billing preference change restores the last confirmed choice even when the readback fails', async (page) => {
+    await openRecharge(page, { balanceRefresh: 'stale', offlineAfterSave: true })
+    await tier(page, '订阅套餐').click()
+    const confirmed = settings(page).getByRole('radio', { name: '仅使用余额' })
+    await confirmed.waitFor()
+    await page.evaluate(() => { window.fakeHost.calls.length = 0 })
+    await confirmed.click()
+    await page.waitForFunction(() => window.fakeHost.calls.filter(([name]) => name === 'getSelf').length === 1)
+    assert.equal(await confirmed.isChecked(), true)
+    await settings(page).getByRole('radio', { name: '优先使用余额' }).click()
+    await page.getByText('扣费顺序保存失败').waitFor()
+    assert.equal((await called(page, 'getSelf')).length, 2)
+    assert.equal(await confirmed.isChecked(), true)
+    assert.deepEqual(await called(page, 'updatePreference'), [[{ preference: 'wallet_only' }], [{ preference: 'wallet_first' }]])
+  })
+
+  check('a pending billing preference change cannot be displaced by a second click', async (page) => {
+    await openRecharge(page, { balanceRefresh: 'stale', hold: 'updatePreference' })
+    await tier(page, '订阅套餐').click()
+    const pending = settings(page).getByRole('radio', { name: '仅使用余额' })
+    await pending.click()
+    await page.waitForFunction(() => !!window.fakeHost.release)
+    await settings(page).getByRole('radio', { name: '优先使用余额' }).click()
+    assert.equal(await pending.isChecked(), true)
+    await page.evaluate(() => window.fakeHost.release())
+    assert.deepEqual(await called(page, 'updatePreference'), [[{ preference: 'wallet_only' }]])
+  })
+
+  for (const section of ['recharge', 'subscription']) {
+    check(`retrying the offline ${section} page reloads the balance and recent orders once without paying`, async (page) => {
+      await openHost(page)
+      await page.evaluate(() => { window.fakeHost.offline = true })
+      await page.getByRole('button', { name: /充值/ }).first().click()
+      if (section === 'subscription') await tier(page, '订阅套餐').click()
+      const retry = tier(page, '重试')
+      await retry.waitFor()
+      await page.evaluate(() => {
+        const { orders, calls } = window.fakeHost
+        orders.push({ ...orders[0], id: 10, tradeNo: 'SUBUSR1000', paidAmount: 29 })
+        calls.length = 0
+        window.fakeHost.offline = false
+      })
+      await retry.click()
+      const panel = settings(page).locator('.purchase-pay')
+      await panel.waitFor()
+      const expected = ['getBalance', 'getTopupInfo', 'listOrders']
+      if (section === 'subscription') expected.push('listPlans', 'getSelf')
+      const reads = await page.evaluate(() => window.fakeHost.calls.map(([name]) => name).filter((name) => name !== 'quote'))
+      assert.deepEqual(reads.sort(), expected.sort())
+      const orders = settings(page).locator('.order-table')
+      if (section === 'subscription') {
+        await orders.getByText('¥29.00').waitFor()
+        await settings(page).getByRole('radio', { name: /余额.*\$12\.50/ }).click()
+        assert.equal(await tier(page, '立即支付 $10').isEnabled(), true)
+      } else {
+        await orders.getByText('¥18.00').waitFor()
+        await option(page, '$20').click()
+        assert.equal(await panel.locator('strong').innerText(), '$12.50')
+        await panel.getByText('$32.50', { exact: true }).waitFor()
+        assert.equal(await tier(page, '立即支付 ¥18').isEnabled(), true)
+      }
+    })
+  }
+
+  check('a late balance read on retry cannot replace a newer balance event', async (page) => {
+    await openHost(page)
+    await page.evaluate(() => { window.fakeHost.offline = true })
+    await page.getByRole('button', { name: /充值/ }).first().click()
+    const retry = tier(page, '重试')
+    await retry.waitFor()
+    await page.evaluate(() => { window.fakeHost.offline = false; window.fakeHost.holdBalance = true })
+    await retry.click()
+    await option(page, '$20').waitFor()
+    assert.equal(await page.evaluate(() => !!window.fakeHost.finishBalance), true)
+    await page.evaluate(() => {
+      window.fakeHost.settleEarlier()
+      window.fakeHost.finishBalance()
+    })
+    await option(page, '$20').click()
+    await settings(page).locator('.purchase-pay').getByText('$32.50').waitFor()
   })
 
   check('same-frame balance payments stay busy until the single purchase finishes', async (page) => {
