@@ -715,6 +715,7 @@ export interface ChatMessageAttachmentInput {
 }
 
 export const CHAT_CONVERSATION_IN_USE_MESSAGE = '这段对话正在 Codex 里打开着，请完全退出 Codex 后再试。'
+export const CHAT_MODEL_UNAVAILABLE_MESSAGE = '这个模型暂时用不了，换一个模型试试'
 
 export type ChatErrorCode =
   | 'UNAUTHENTICATED'

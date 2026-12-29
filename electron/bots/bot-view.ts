@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { nextRunAt } from '../automations/schedule'
+import { CHAT_MODEL_UNAVAILABLE_MESSAGE } from '../ui-bridge/core/chat-contract'
 import type { ModelFamilyOption } from '../unattended-model/client'
 import type { StoredBot, StoredSite, StoredTidy } from './bot-schema'
 import type { ChatQuestionPromptRequest, CompanionCustomResult, CompanionDetail, CompanionDraft, CompanionNewsResult, CompanionProgress, CompanionRunRecord, CompanionSite, CompanionSourceFile, CompanionState, CompanionStopReason, CompanionSummary, CompanionTidyPlan } from './contract'
@@ -32,7 +33,7 @@ const stopLabels: Readonly<Record<CompanionStopReason, readonly [status: string,
   'insufficient-balance': ['余额不足', '余额不足，充值后继续'],
   'failed-repeatedly': ['3 次未完成，已暂停', '连续 3 次未完成，已暂停'],
   'ran-too-long': ['运行满 1 小时', '运行满 1 小时，已暂停'],
-  'ai-unavailable': ['所选 AI 暂不可用', '所选 AI 暂不可用，已暂停'],
+  'ai-unavailable': ['模型暂不可用，已暂停', CHAT_MODEL_UNAVAILABLE_MESSAGE],
   'folder-unavailable': ['找不到文件夹', '找不到文件夹，已暂停'],
   'result-unknown': ['没有收到 AI 的回复', '没有收到 AI 的回复，已暂停'],
 }

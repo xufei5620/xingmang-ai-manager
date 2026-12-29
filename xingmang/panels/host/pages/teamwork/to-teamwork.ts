@@ -93,7 +93,9 @@ function listTaskOptions(task: StoredTask, snapshot: TeamworkSnapshot): Readonly
 function describeTrouble(task: StoredTask, name: string): Pick<TeamworkRequest, 'title' | 'tone' | 'detail'> | null {
   if (task.interruption) {
     const { kind, customerMessage } = task.interruption
-    const title = kind === 'insufficient-balance' ? '余额不足' : kind === 'local-network-offline' ? '网络已断开' : `${name} 已中断`
+    const title = kind === 'insufficient-balance' ? '余额不足'
+      : kind === 'local-network-offline' ? '网络已断开'
+        : kind === 'model-unavailable' ? `${name} 的模型暂不可用` : `${name} 已中断`
     return { tone: 'error', title, detail: `「${task.title}」${customerMessage}` }
   }
   return task.decision && { tone: 'ask', title: `「${task.title}」待处理`, detail: task.decision.customerMessage }
@@ -179,18 +181,30 @@ function toTask(task: StoredTask, files: ReadonlyArray<TaskRollbackFileItem>): T
 /** 主程序给的快照换成画面要的样子。只换样子，不替客户定任何事。 */
 export function toTeamwork(snapshot: TeamworkSnapshot, rollback: TaskRollbackSnapshot | null): Teamwork {
   const files = rollback?.files ?? []
+  const failed = snapshot.status === 'plan-failed'
+  // 仅能当主 AI 的也能列清单，领子任务时才不能选。
+  const providers = snapshot.providers.map(({ providerId, displayName, available, unavailableLabel }) => ({
+    id: providerId, name: displayName, logo: resolveProviderLogo(providerId),
+    unavailableLabel: failed ? available ? undefined : unavailableLabel ?? '暂不可用' : unavailableLabel ?? undefined,
+  }))
+  if (failed && !providers.some(({ id }) => id === snapshot.coordinatorProviderId)) {
+    const { id, name, logo } = describeMissingProvider(snapshot.coordinatorProviderId)
+    providers.push({ id, name, logo, unavailableLabel: '暂不可用' })
+  }
   return {
     title: snapshot.title,
     request: snapshot.request,
     phase: phases[snapshot.status],
     coordinatorId: snapshot.coordinatorProviderId,
     permissionMode: snapshot.permissionMode,
+    coordinatorRejected: failed && (snapshot.coordinatorRejected === true || snapshot.rejectedCoordinatorIds?.includes(snapshot.coordinatorProviderId) === true),
     folderLabel: snapshot.folderName,
     reviewEnabled: snapshot.reviewEnabled,
     reviewAvailable: snapshot.reviewAvailable,
     consentedFiles: snapshot.consentedFiles,
     startBlockedReason: snapshot.startBlockedReason ?? undefined,
-    providers: snapshot.providers.map(({ providerId, displayName, unavailableLabel }) => ({ id: providerId, name: displayName, logo: resolveProviderLogo(providerId), unavailableLabel: unavailableLabel ?? undefined })),
+    planMayHaveCharged: failed && snapshot.planMayHaveCharged === true,
+    providers,
     tasks: snapshot.tasks.map((task) => toTask(task, files)),
     entries: snapshot.entries.map(toEntry),
     requests: listRequests(snapshot).map(({ request }) => request),

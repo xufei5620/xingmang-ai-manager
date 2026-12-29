@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { AgentToolId } from '../../../core/agents-contract'
+import type { TeamworkListItem } from '../../../core/teamwork-contract'
 import type { OpenFeatures } from '../../app/features'
 import { HomePage } from '../../pages/home/HomePage'
 import { quickStartItems } from '../../pages/home/quick-start-items'
@@ -12,6 +13,7 @@ import { countBirds } from '../../pages/first-run/install-copy'
 import type { DesktopPlatform } from '../../app/types'
 import { findAgentToolId } from '../pages/agents-view'
 import { useTeamworkCreation, type TeamworkStarter } from '../pages/teamwork/start-teamwork'
+import { useTeamworkCoordinator } from '../pages/teamwork/teamwork-list'
 import { hasWaitingMessage, sendsWhenReady } from '../first-run/pending-control'
 import { markUnfinishedInstall, pickHomeInstall, type FirstRunHome } from '../first-run/use-first-run'
 import { useLatestRequest } from '../latest-request'
@@ -33,7 +35,8 @@ export interface HostHomeProps {
   /** 上次的登录还没连上：AI 名单读不了，说清原因，给「重试」。连上了就没有。 */
   readonly offline?: { readonly title: string; readonly retrying: boolean; onRetry(): void }
   /** 没接上时没有「多 AI 分工」开关。 */
-  readonly startTeamwork?: () => Promise<string | undefined>
+  readonly teamworks?: readonly TeamworkListItem[]
+  readonly startTeamwork?: (coordinator: string) => Promise<string | undefined>
   readonly teamworkStarter?: TeamworkStarter
   readonly dark: boolean
   readonly hero: HeroPreferences
@@ -59,11 +62,13 @@ const maximumHeroBytes = 10 * 1024 * 1024
 
 function doNothing() {}
 
-export function HostHome({ chat, state, firstRun, platform, openFeatures, offline, startTeamwork, teamworkStarter, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onOpenAgents, onOpenSkills, onNotify }: HostHomeProps) {
+export function HostHome({ chat, state, firstRun, platform, openFeatures, offline, teamworks, startTeamwork, teamworkStarter, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onOpenAgents, onOpenSkills, onNotify }: HostHomeProps) {
   const [now] = useState(() => new Date())
   useFreshSkills(chat, null)
-  const { catalog, providerId, choices, notices, homeText, homeAttachments, creating, folders, folderId } = state
+  const { catalog, choices, notices, homeText, homeAttachments, creating, folders, folderId } = state
   const providers = firstRun ? state.providers.map((each) => markUnfinishedInstall(firstRun, each)) : state.providers
+  const [teamworkEnabled, setTeamworkEnabled] = useState(() => teamworkStarter?.isHomeTeamworkEnabled() ?? false)
+  const { providerId, choose } = useTeamworkCoordinator(chat, { providerId: state.providerId, providers, catalog }, teamworks, teamworkEnabled)
   const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
 
   const queues = sendsWhenReady(firstRun?.snapshot ?? null, providerId)
@@ -76,7 +81,6 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
   const [queueing, setQueueing] = useState(false)
 
   const { starting: startingTeamwork, recovery } = useTeamworkCreation(teamworkStarter, 'home', onOpenTeamwork)
-  const [teamworkEnabled, setTeamworkEnabled] = useState(() => teamworkStarter?.isHomeTeamworkEnabled() ?? false)
   const visit = useLatestRequest()
 
   const attachmentBlock = teamworkEnabled ? '多 AI 分工暂不支持附件' : queues ? `${provider.name} 就绪后才能发送附件` : undefined
@@ -93,7 +97,7 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
 
   async function send() {
     if (missing || startingTeamwork) return
-    if (startTeamwork && teamworkEnabled) return startTeamwork()
+    if (startTeamwork && teamworkEnabled) return startTeamwork(providerId)
     if (queues && firstRun) {
       setQueueing(true)
       await firstRun.control.send()
@@ -150,8 +154,11 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
         ),
         onTextChange: chat.setHomeText,
         // 没装成的只是先看一眼，不记成默认。
-        onProviderChange: (id) => chat.selectProvider(id, providers.find((each) => each.id === id)?.installable),
-        onSelectionChange: chat.changeHomeSelection,
+        onProviderChange: (id) => teamworkEnabled ? choose(id) : chat.selectProvider(id, providers.find((each) => each.id === id)?.installable),
+        onSelectionChange: (change) => {
+          if (teamworkEnabled) choose(providerId)
+          chat.changeHomeSelection(change, providerId)
+        },
         onSend: () => void send(),
         onFolderChange: chat.selectFolder,
         onBrowseFolder: () => void chat.browseFolder(),

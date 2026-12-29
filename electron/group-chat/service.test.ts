@@ -7,6 +7,7 @@ import { createFakeHostedChatPort } from '../native-chat/internal/fake.test-supp
 import { connectHostedChats } from '../native-chat/internal/hosted-chats'
 import { createChatDomain } from '../native-chat/service'
 import { createNativeChatIndexStore } from '../native-chat/service-index'
+import { failure } from '../native-chat/service-scope'
 import { until } from '../until.test-support'
 import { FakeFolders, FakeGroupChatPort } from './fake-port.test-support'
 import { createHostedGroupChatPort } from './hosted-port'
@@ -150,6 +151,33 @@ describe('sending to several AIs at once', () => {
     expect(port.sends).toHaveLength(3)
   })
 
+  it.each(['open', 'send', 'reply'])('shows the model hint without retrying when the model is unavailable during %s', async (stage) => {
+    const chats = createFakeHostedChatPort({ origin: 'group', lease })
+    const open = vi.spyOn(chats.port, 'open')
+    const send = vi.spyOn(chats.port, 'send')
+    const unavailable = failure('MODEL_TEMPORARILY_UNAVAILABLE', '上游返回的原文')
+    if (stage === 'open') open.mockResolvedValue({ ok: false, error: failure('MODEL_UNAVAILABLE') })
+    if (stage === 'send') send.mockResolvedValue({ outcome: 'not-sent', error: unavailable })
+    const hosted = createHostedGroupChatPort({ port: chats.port, readImage: vi.fn() })
+    service.dispose()
+    service = createService({ port: { ...hosted, listMembers: () => port.listMembers() } })
+    const { groupId } = data(await service.start(startInput({ providerIds: ['codex'], folder: { kind: 'none' } })))
+    if (stage === 'reply') {
+      await until(() => expect(chats.turns).toHaveLength(1))
+      chats.turns[0].text('已经写下的部分')
+      chats.turns[0].fail(unavailable)
+    }
+    const [member] = (await untilStates(groupId, { codex: 'failed' })).members
+    expect(member.failure?.customerMessage).toContain('这个模型暂时用不了，换一个模型试试')
+    expect(member.failure?.customerMessage).not.toContain('上游返回的原文')
+    expect(member.failure?.customerMessage.includes('扣费')).toBe(stage === 'reply')
+    expect(member.hasProgress).toBe(stage === 'reply')
+    expect(member.answer).toBe(stage === 'reply' ? '已经写下的部分' : null)
+    expect(open).toHaveBeenCalledTimes(1)
+    expect(send).toHaveBeenCalledTimes(stage === 'open' ? 0 : 1)
+    hosted.dispose()
+  })
+
   it('counts a repeated click once and rejects a reused number with other content', async () => {
     const input = startInput()
     const [first, second] = await Promise.all([service.start(input), service.start(input)])
@@ -241,6 +269,7 @@ describe('sending to several AIs at once', () => {
     const group = data(await service.start(startInput({ providerIds: ['codex'] })))
     const stuck = await untilStates(group.groupId, { codex: 'interrupted' })
     expect(stuck.members[0]).toMatchObject({ hasProgress: true, failure: { code: 'SEND_UNCONFIRMED' } })
+    expect(stuck.members[0].failure?.customerMessage).toContain('可能已扣费')
     expect(port.sends).toHaveLength(1)
     expect(port.stops).toHaveLength(1)
   })

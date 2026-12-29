@@ -113,7 +113,7 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
         selectedTaskId={selectedTaskId}
         composer={question && asking && askerName !== undefined
           ? <QuestionCard key={question.questionId} questions={question.questions} providerName={askerName} owner={{ name: askerName, logo: resolveProviderLogo(question.providerId), task: asking.title, position: 1, total: snapshot.questions.length }} onSubmit={(response) => answer(question.questionId, response)} onStop={stop} />
-          : <TeamworkComposer {...composer} text={draft.text} onTextChange={changeText} onSend={() => void send()} onStop={stop} />}
+          : <TeamworkComposer {...composer} blockedBy={state.planPending ? '正在重新生成任务清单，请稍后发送' : composer.blockedBy} text={draft.text} onTextChange={changeText} onSend={() => void send()} onStop={stop} />}
         back={back}
         onNewConversation={startOver}
         onTabChange={setTab}
@@ -123,7 +123,9 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
           if (file) void session.showInFolder(file.relativeLocation)
         }}
         onResume={() => void session.act('resume', ({ revision }, api) => api.resume({ teamworkId, revision }))}
-        onPlanAgain={() => void session.act('plan', ({ revision }, api) => api.regeneratePlan({ teamworkId, revision }))}
+        planAttempt={`${teamworkId}:${snapshot.revision}`}
+        planPending={state.planPending || snapshot.coordinatorBusy}
+        onPlanAgain={(providerId) => void session.regeneratePlan(snapshot, providerId)}
         onChangeProvider={changeProvider}
         onRemoveTask={(taskId) => void session.act(`remove:${taskId}`, ({ revision }, api) => api.changePlan({ teamworkId, revision, removeTaskIds: [taskId] }))}
         onReviewChange={(reviewEnabled) => void session.act('review', ({ revision }, api) => api.changePlan({ teamworkId, revision, reviewEnabled }))}

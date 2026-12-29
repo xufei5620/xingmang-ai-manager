@@ -4,11 +4,15 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createFakeNativeChatAdapter, type FakeNativeChatAdapter, type FakeNativeChatAdapterConfig } from '../fake-adapter.test-support'
 import { createChatDomain, type NativeChatService } from '../service'
+import { createHostedAgents } from '../../orchestration/hosted-agents'
+import { createTeamworkService } from '../../orchestration/service'
+import { createTaskRollbackService } from '../../task-rollback'
 import type { ChatDomainEvent } from '../../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import { createNativeChatIndexStore } from '../service-index'
 import type { NativeChatRuntimeFactory } from '../service-model'
 import { take } from '../service-scope'
+import { mapErrorToNativeChatError } from '../types'
 import { connectHostedChats } from './hosted-chats'
 import type { HostedChatEvent, HostedChatOrigin, HostedChatPort, HostedChatSendInput } from './types'
 
@@ -17,7 +21,7 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) awai
 
 const account: UiAccountLease = { siteId: 'xm', userId: 314, sessionRevision: 6 }
 
-function fixture(config: FakeNativeChatAdapterConfig = {}, keepRecords?: number) {
+function fixture(config: FakeNativeChatAdapterConfig = {}, keepRecords?: number, beginTurn = async () => {}) {
   const root = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'xm-hosted-unit-')))
   const project = path.join(root, 'project')
   mkdirSync(project)
@@ -38,7 +42,7 @@ function fixture(config: FakeNativeChatAdapterConfig = {}, keepRecords?: number)
       adapters.push(adapter)
       opened.push(input)
     }
-    return { adapter, beginTurn: async () => {}, endTurn: () => {}, hasForwarded, getSensitiveValues: () => [] }
+    return { adapter, beginTurn, endTurn: () => {}, hasForwarded, getSensitiveValues: () => [] }
   }
   const stores = { home: createNativeChatIndexStore(root), hidden: createNativeChatIndexStore(path.join(root, 'hidden')) }
   function build() {
@@ -83,6 +87,44 @@ function writeRequest(file: string) {
 }
 
 describe('hosted chats', () => {
+  it.each(['unknown', 'not-sent'] as const)('persists the final %s receipt from a real hosted plan turn', async (expected) => {
+    const preparing = vi.fn(async () => {})
+    if (expected === 'not-sent') preparing.mockImplementation(() => new Promise<void>(() => {}))
+    const f = fixture({ defaultScript: { rejectWith: new Error('gone') }, closeReturnsFalse: expected === 'unknown', forceTerminateError: new Error('stuck') }, undefined, preparing)
+    f.hasForwarded.mockReturnValue(false)
+    const getLease = () => account
+    const { recorder } = createTaskRollbackService({ rootDirectory: path.join(f.root, 'rollback'), getLease, trashItem: async () => undefined })
+    const build = () => {
+      const agents = createHostedAgents({ chats: f.chats.port('teamwork'), getLease, isOnline: () => true, platform: 'win32' })
+      const sent = vi.spyOn(agents, 'send')
+      const service = createTeamworkService({ rootDirectory: path.join(f.root, 'teamwork'), getLease, agents, recorder, resolveProject: async () => ({ folder: f.project, displayName: '项目' }) })
+      cleanups.push(() => service.dispose())
+      return { service, sent }
+    }
+    const { service, sent } = build()
+    const conversationId = 'plan'
+    const created = await service.domain.create({ conversationId, clientRequestId: 'request', projectId: 'project', coordinatorProviderId: 'codex', permissionMode: 'ask', text: '列一份清单' })
+    if (!created.ok) throw new Error(created.error.code)
+    await vi.waitFor(() => expect(preparing).toHaveBeenCalled(), { timeout: 5000 })
+    if (expected === 'not-sent') expect(await service.domain.stop({ teamworkId: created.data.teamworkId })).toMatchObject({ ok: true })
+    expect(sent).toHaveBeenCalledTimes(1)
+    expect(await sent.mock.results[0].value).toMatchObject({ outcome: expected })
+    await service.dispose()
+    const reopened = build()
+    const result = await reopened.service.domain.getByConversation({ conversationId })
+    expect(result).toMatchObject({ ok: true, data: { status: 'plan-failed', planMayHaveCharged: expected === 'unknown' } })
+    if (expected === 'unknown') expect(result).toMatchObject({ data: { startBlockedReason: expect.stringContaining('未能确认') } })
+    expect(f.adapters.flatMap((adapter) => adapter.getCalls().sendMessage)).toHaveLength(expected === 'unknown' ? 1 : 0)
+    expect(reopened.sent).not.toHaveBeenCalled()
+  })
+
+  it('keeps the request receipt when a hosted model rejects the turn before any text', async () => {
+    const f = fixture({ defaultScript: { deltas: [], emitTurnFailed: mapErrorToNativeChatError({ statusCode: 402 }) } })
+    const { port, input, until } = await f.start()
+    expect(await port.send(input())).toMatchObject({ outcome: 'accepted' })
+    expect(await until('failed')).toMatchObject({ requestSent: true, error: { code: 'MODEL_TEMPORARILY_UNAVAILABLE' } })
+  })
+
   it('sends once, keeps this permission out of the settings, and ends each turn with one event after the tool is gone', async () => {
     const f = fixture({ defaultScript: { deltas: ['好', '了'], completionText: '好了' } })
     const { port, events, input, until, ref } = await f.start('automation')

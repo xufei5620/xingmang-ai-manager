@@ -44,6 +44,33 @@ describe('teamwork on screen', () => {
     expect(plan.permissionMode).toBe(permissionMode)
   })
 
+  it('keeps the failed coordinator and uses coordinator availability when planning again', () => {
+    const providers = [
+      provider('grok', 'Grok', { canWork: false, canReview: false, unavailableLabel: '仅限主 AI' }),
+      provider('codex', 'Codex', { available: false }),
+    ]
+    const failed = toTeamwork(snapshot({ status: 'plan-failed', providers, startBlockedReason: '这个模型暂时用不了。', planMayHaveCharged: true }), null)
+    expect(failed).toMatchObject({ coordinatorId: 'claude', startBlockedReason: '这个模型暂时用不了。', planMayHaveCharged: true })
+    expect(failed.providers.find(({ id }) => id === 'claude')).toMatchObject({ name: 'Claude Code', unavailableLabel: '暂不可用' })
+    expect(failed.providers.find(({ id }) => id === 'grok')?.unavailableLabel).toBeUndefined()
+    expect(failed.providers.find(({ id }) => id === 'codex')?.unavailableLabel).toBe('暂不可用')
+    const plan = toTeamwork(snapshot({ status: 'awaiting-start', providers }), null)
+    expect(plan.providers[0].unavailableLabel).toBe('仅限主 AI')
+  })
+
+  it('does not preselect a previously refused coordinator after a different kind of plan failure', () => {
+    const failed = toTeamwork(snapshot({ status: 'plan-failed', coordinatorRejected: false, rejectedCoordinatorIds: ['claude', 'codex'] }), null)
+    expect(failed.coordinatorRejected).toBe(true)
+    expect(failed.providers.find(({ id }) => id === 'claude')?.unavailableLabel).toBeUndefined()
+  })
+
+  it('explains which AI lost access to its model and keeps its task actions', () => {
+    const trouble = interruption({ kind: 'model-unavailable', customerMessage: '这个模型暂时用不了，请换一个 AI。' })
+    const [{ request }] = listRequests(snapshot({ tasks: [task({ status: 'interrupted', interruption: trouble })] }))
+    expect(request).toMatchObject({ title: 'Codex 的模型暂不可用', detail: '「销售汇总」这个模型暂时用不了，请换一个 AI。' })
+    expect(request.actions.map(({ label }) => label)).toEqual(['由 DeepSeek 继续', '继续', '跳过此任务'])
+  })
+
   it('shows a command as it is and answers only with the choices it was given', () => {
     const [{ request, commands }] = listRequests(snapshot({ approvals: [command] }))
     expect(request).toMatchObject({ title: '运行命令？', command: 'npm test', providerId: 'codex' })

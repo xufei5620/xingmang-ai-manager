@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { ChatProviderAvailability } from '../../../../core/chat-contract'
+import type { TeamworkListItem } from '../../../../core/teamwork-contract'
 import { emptyChatState, type ChatSession, type ChatSessionState } from '../../chat/chat-session'
 import { toComposerProvider } from '../../chat/provider-options'
 import { createFakeProvider } from '../../fake-bridge'
@@ -8,15 +9,32 @@ import { TeamworkStart } from './TeamworkStart'
 
 const report = { id: 'report', name: '周报整理', summary: '整理一周的工作' }
 
-function render(change: Partial<ChatSessionState>, availability: ChatProviderAvailability = 'ready'): string {
+function render(change: Partial<ChatSessionState>, availability: ChatProviderAvailability = 'ready', items: TeamworkListItem[] = []): string {
   const provider = toComposerProvider(createFakeProvider('codex', { availability }))
   const state = { ...emptyChatState, catalog: 'ready' as const, providers: [provider], providerId: provider.id, homeText: '做周报', ...change }
   return renderToStaticMarkup(
-    <TeamworkStart chat={{} as ChatSession} state={state} entrance={{ items: [], start: async () => undefined, open: () => undefined }} back={{ label: '应用中心', shortcut: 'Alt ←', onBack: () => undefined }} onOpenAgents={() => undefined} />,
+    <TeamworkStart chat={{} as ChatSession} state={state} entrance={{ items, start: async () => undefined, open: () => undefined }} back={{ label: '应用中心', shortcut: 'Alt ←', onBack: () => undefined }} onOpenAgents={() => undefined} />,
   )
 }
 
 describe('teamwork start', () => {
+  it('prefers the last working coordinator and skips a more recent refusal even if still listed as ready', () => {
+    const providers = [toComposerProvider(createFakeProvider('codex')), toComposerProvider(createFakeProvider('claude'))]
+    const last: TeamworkListItem = { teamworkId: '1', conversationId: 'one', title: '甲', status: 'completed', folderName: '旧目录', updatedAt: '2026-12-27T01:00:00Z', coordinatorProviderId: 'claude' }
+    const refusal: TeamworkListItem = { ...last, teamworkId: '2', conversationId: 'two', updatedAt: '2026-12-28T01:00:00Z', status: 'plan-failed', coordinatorRejected: true }
+    expect(render({ providers }, 'ready', [last])).toContain(`切换 AI，当前：${providers[1].name}`)
+    expect(render({ providers, providerId: 'claude' }, 'ready', [last, refusal])).toContain(`切换 AI，当前：${providers[0].name}`)
+    expect(render({ providers: [providers[1]], providerId: 'claude' }, 'ready', [refusal])).toContain('选择 AI')
+  })
+
+  it('does not suggest either coordinator after consecutive refusals in one team', () => {
+    const providers = [toComposerProvider(createFakeProvider('codex')), toComposerProvider(createFakeProvider('claude'))]
+    const failed = { teamworkId: '1', conversationId: 'one', title: '甲', status: 'plan-failed' as const, folderName: '目录', updatedAt: '2026-12-28T01:00:00Z', coordinatorProviderId: 'claude', coordinatorRejected: true, rejectedCoordinatorIds: ['codex', 'claude'] }
+    expect(render({ providers }, 'ready', [failed])).toContain('选择 AI')
+    const success = { ...failed, teamworkId: '2', conversationId: 'two', updatedAt: '2026-12-28T02:00:00Z', status: 'awaiting-start' as const, coordinatorRejected: false, rejectedCoordinatorIds: [] }
+    expect(render({ providers }, 'ready', [failed, success])).toContain('切换 AI，当前：Claude Code')
+  })
+
   it('shows a skill chosen on the home page and asks to remove it, instead of dropping it silently', () => {
     const page = render({ homeSkills: [report] })
     expect(page).toContain('周报整理')

@@ -1066,6 +1066,26 @@ describe('stopping', () => {
 })
 
 describe('failures', () => {
+  it('keeps an unavailable model paused and explains how to proceed without resending', async () => {
+    kit.write('a.pdf')
+    kit.answer = async (request) => {
+      await request.onHandedOver({ group: 'g', model: 'm' })
+      throw new UnattendedModelError('rejected', 'unavailable', '内部详情 /private/notes')
+    }
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    expect(kit.requests).toHaveLength(0)
+    unwrap(await service.updateSettings({ companionId, scheduleEnabled: true }))
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+    const failed = await until(read(companionId), ({ state }) => state === 'stopped')
+    const summary = '这个模型暂时用不了，换一个模型试试'
+    expect(failed).toMatchObject({ stopReason: 'ai-unavailable', attentionText: summary, currentRun: { outcome: 'failed', summary } })
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toMatchObject([{ category: 'waiting', detail: summary }])
+    await restart()
+    await kit.clock.advance(8 * day)
+    expect(kit.requests).toHaveLength(1)
+  })
+
   it.each([
     ['tidy', 'API key 额度已用完', `请求未发出。${relayQuotaFailureMessages.keyLimit}`],
     ['draft', 'API key 额度已用完', `请求未发出。${relayQuotaFailureMessages.keyLimit}`],
@@ -1195,6 +1215,7 @@ describe('failures', () => {
   it.each([
     [new UnattendedModelError('rejected', 'insufficient-balance', '余额不足'), 'insufficient-balance'],
     [new UnattendedModelError('not-sent', 'unavailable', '没有型号'), 'ai-unavailable'],
+    [new UnattendedModelError('unknown', 'unavailable', '未确认是否扣费'), 'result-unknown'],
     [new UnattendedModelError('unknown', 'other', 'AI 没有给出回答'), 'result-unknown'],
     [new UnattendedModelError('unknown', 'other', '断了'), 'result-unknown'],
     [new UnattendedModelError('unknown', 'other', relayQuotaFailureMessages.keyLimit), 'result-unknown'],
