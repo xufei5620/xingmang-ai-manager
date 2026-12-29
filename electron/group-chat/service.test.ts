@@ -63,6 +63,11 @@ function data<TData>(result: GroupChatResult<TData>): TData {
 async function undoAsShown(groupId: string, earlier = false): ReturnType<GroupChatService['undoAdoption']> {
   const { unrestoredNoticeId, unrestoredReason, earlierFolder } = await view(groupId)
   const [noticeId, reason] = earlier ? [earlierFolder?.noticeId, earlierFolder?.reason] : [unrestoredNoticeId, unrestoredReason]
+  if (!earlier && !noticeId) {
+    const preview = await service.previewUndo({ groupId })
+    if (!preview.ok) return preview
+    return service.undoAdoption({ groupId, previewId: preview.data.previewId })
+  }
   return service.undoAdoption({ groupId, ...(earlier ? { earlierFolder: true } : {}), ...(noticeId && reason ? { notice: { noticeId, reason } } : {}) })
 }
 
@@ -1499,6 +1504,62 @@ describe('writing a version into the project', () => {
     await untilStates(groupId, { codex: 'ready', claude: 'ready' })
     return { project, groupId, page: path.join(project, 'index.html') }
   }
+
+  it('leaves the project and the adoption intact until the customer confirms the undo preview', async () => {
+    const { groupId, page, project } = await twoVersions({ 'extra.css': 'new', 'notes.txt': 'draft' })
+    data(await adoptVersion(groupId, 'codex'))
+    const notes = path.join(project, 'notes.txt')
+    fs.writeFileSync(notes, 'mine')
+    const result = await service.undoAdoption({ groupId })
+    expect(fs.readFileSync(page, 'utf8')).toBe('codex')
+    expect(fs.existsSync(path.join(project, 'extra.css'))).toBe(true)
+    expect(result).toMatchObject({ ok: false, error: { code: 'PREVIEW_EXPIRED' } })
+    const preview = data(await service.previewUndo({ groupId }))
+    expect(preview).toMatchObject({ groupId, restore: ['index.html'], remove: ['extra.css'], kept: ['notes.txt'], blocked: [] })
+    expect(JSON.stringify(preview)).not.toContain(JSON.stringify(project).slice(1, -1))
+    expect(fs.readFileSync(page, 'utf8')).toBe('codex')
+    expect(fs.existsSync(path.join(project, 'extra.css'))).toBe(true)
+    expect((await view(groupId)).adoption?.providerId).toBe('codex')
+    const input = { groupId, previewId: preview.previewId }
+    expect(data(await service.undoAdoption(input))).toMatchObject({ restored: 2, kept: ['notes.txt'], blocked: [], group: { adoption: null } })
+    expect(fs.readFileSync(page, 'utf8')).toBe('old')
+    expect(fs.existsSync(path.join(project, 'extra.css'))).toBe(false)
+    expect(fs.readFileSync(notes, 'utf8')).toBe('mine')
+    expect(await service.undoAdoption(input)).toMatchObject({ ok: false, error: { code: 'PREVIEW_EXPIRED' } })
+  })
+
+  it('requires a fresh confirmation if even one file changed after the undo preview', async () => {
+    const { project, groupId, page } = await twoVersions({ 'new.css': 'new' })
+    data(await adoptVersion(groupId, 'codex'))
+    const { previewId } = data(await service.previewUndo({ groupId }))
+    const extra = path.join(project, 'new.css')
+    fs.writeFileSync(extra, 'mine')
+    expect(await service.undoAdoption({ groupId, previewId })).toMatchObject({ ok: false, error: { code: 'PREVIEW_EXPIRED' } })
+    expect(fs.readFileSync(page, 'utf8')).toBe('codex')
+    const next = data(await service.previewUndo({ groupId }))
+    expect(next).toMatchObject({ restore: ['index.html'], remove: [], kept: ['new.css'] })
+    fs.writeFileSync(extra, 'new')
+    expect(await service.undoAdoption({ groupId, previewId: next.previewId })).toMatchObject({ ok: false, error: { code: 'PREVIEW_EXPIRED' } })
+    expect(fs.readFileSync(extra, 'utf8')).toBe('new')
+    expect(fs.readFileSync(page, 'utf8')).toBe('codex')
+  })
+
+  it('does not let a confirmation undo another version, a new login or the preceding write', async () => {
+    const { groupId, page } = await twoVersions()
+    data(await adoptVersion(groupId, 'codex'))
+    const first = data(await service.previewUndo({ groupId }))
+    data(await adoptVersion(groupId, 'claude'))
+    expect(await service.undoAdoption({ groupId, previewId: first.previewId })).toMatchObject({ ok: false, error: { code: 'PREVIEW_EXPIRED' } })
+    const next = data(await service.previewUndo({ groupId }))
+    lease = { siteId: 'xm', userId: 7, sessionRevision: 2 }
+    await service.handleAccountChange()
+    expect(await service.undoAdoption({ groupId, previewId: next.previewId })).toMatchObject({ ok: false, error: { code: 'PREVIEW_EXPIRED' } })
+    expect(fs.readFileSync(page, 'utf8')).toBe('claude')
+    const { previewId } = data(await service.previewUndo({ groupId }))
+    const twice = await Promise.all([service.undoAdoption({ groupId, previewId }), service.undoAdoption({ groupId, previewId })])
+    expect(twice.filter((result) => result.ok)).toHaveLength(1)
+    expect(fs.readFileSync(page, 'utf8')).toBe('codex')
+  })
 
   it('writes the chosen one when two changed the same file, then switches and undoes in order', async () => {
     const { project, groupId, page } = await twoVersions()

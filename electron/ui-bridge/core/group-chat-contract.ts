@@ -377,7 +377,19 @@ export interface GroupChatAdoptInput {
   readonly deletePaths?: readonly string[]
 }
 
+/** 主进程核对写入记录和项目后给出的相对路径。已经恢复的文件不列出。 */
+export interface GroupChatUndoPreview extends GroupChatGroupInput {
+  readonly previewId: string
+  readonly folderName: string
+  readonly restore: readonly string[]
+  readonly remove: readonly string[]
+  readonly kept: readonly string[]
+  readonly blocked: readonly string[]
+}
+
 export interface GroupChatUndoInput extends GroupChatGroupInput {
+  /** 撤销已完成的写入必须带这一份预览的编号。处理未完成写入的提示时不带。 */
+  readonly previewId?: string
   /** 恢复 GroupChatView.earlierFolder 写着的那个文件夹，不撤销现在这个。 */
   readonly earlierFolder?: true
   /**
@@ -453,6 +465,7 @@ export interface GroupChatDomainService {
   getPagePicture(input: GroupChatPagePictureInput): Promise<UiResult<GroupChatPagePicture | null, GroupChatErrorCode>>
   previewAdoption(input: GroupChatPreviewAdoptionInput): Promise<UiResult<GroupChatAdoptionPreview, GroupChatErrorCode>>
   adopt(input: GroupChatAdoptInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
+  previewUndo(input: GroupChatGroupInput): Promise<UiResult<GroupChatUndoPreview, GroupChatErrorCode>>
   undoAdoption(input: GroupChatUndoInput): Promise<UiResult<GroupChatUndoResult, GroupChatErrorCode>>
   previewDeletion(input: GroupChatGroupInput): Promise<UiResult<GroupChatDeletionPreview, GroupChatErrorCode>>
   deleteGroup(input: GroupChatGroupInput): Promise<UiResult<{ readonly groupId: string }, GroupChatErrorCode>>

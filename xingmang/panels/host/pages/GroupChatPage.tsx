@@ -80,6 +80,7 @@ function LiveGroupChat({ store, openFeatures, showToast, navigate }: Pick<HostPa
       onBrowseDestination={(groupId, version) => void store.browseDestination(groupId, version)}
       onAdopt={(input) => void store.adopt(input)}
       onUndo={(groupId, notice) => void store.undo(groupId, notice)}
+      onConfirmUndo={(previewId) => void store.confirmUndo(previewId)}
       onKeepAsIs={(groupId, noticeId) => void store.keepAsIs(groupId, noticeId)}
       onRequestDelete={(groupId) => void store.requestDelete(groupId)}
       onDelete={(groupId) => void store.deleteGroup(groupId)}

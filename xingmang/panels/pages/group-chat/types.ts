@@ -6,6 +6,7 @@ import type {
   GroupChatFolderInspection,
   GroupChatMemberOption,
   GroupChatNoticeRef,
+  GroupChatUndoPreview,
   GroupChatVersionFile,
   GroupChatVersionRef,
   GroupChatView,
@@ -58,6 +59,7 @@ export interface UndoNotice extends GroupChatNoticeRef {
 
 export type GroupChatDialog =
   | { kind: 'adopt'; preview: GroupChatAdoptionPreview }
+  | { kind: 'confirm-undo'; title: string; preview: GroupChatUndoPreview }
   | { kind: 'undo'; groupId: string; notice?: UndoNotice; restored: number; kept: ReadonlyArray<string>; blocked: ReadonlyArray<string> }
   | { kind: 'delete'; title: string; preview: GroupChatDeletionPreview }
 
@@ -101,10 +103,10 @@ export interface GroupChatActions {
   onPreviewAdoption(groupId: string, version: GroupChatVersionRef, destination?: Exclude<GroupChatFolderInput, { kind: 'none' }>): void
   onBrowseDestination(groupId: string, version: GroupChatVersionRef): void
   onAdopt(input: GroupChatAdoptInput): void
-  /** 撤销刚才的写入。写到一半没成的，也用它把剩下的恢复完。 */
-  /** earlierFolder：恢复另存以前那个文件夹。 */
-  /** notice 是横条上客户看到的那一条；从菜单撤销的没有。 */
+  /** 普通撤销先看清单。只有恢复上次未完成的写入时，才带上客户看到的那条提示。 */
   onUndo(groupId: string, notice?: UndoNotice): void
+  /** 客户确认的是这一份清单，文件变了要重新确认。 */
+  onConfirmUndo(previewId: string): void
   /** 「保留现状」，点过确认才来。 */
   onKeepAsIs(groupId: string, noticeId: string): void
   onRequestDelete(groupId: string): void
