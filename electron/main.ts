@@ -1429,6 +1429,7 @@ if (!hasSingleInstanceLock) {
     }
     const networkRoutes = createNetworkRoutes({
       managerDataDirectory,
+      startupLogSite: accountSiteFor(packageSite),
       settingsStore,
       runtimeLog,
       chromiumSessionFetch,
@@ -2852,6 +2853,7 @@ if (!hasSingleInstanceLock) {
       return proxyBypass.active() ? 'direct' : 'system'
     }
     const paymentWindow = createPaymentWindowController({
+      packageSite,
       iconPath: path.join(app.getAppPath(), 'assets', 'brand', 'v3', 'app-icon.png'),
       createOrderStatusReader: (tradeNo) => createPaymentOrderStatusReader({
         client: accountService,

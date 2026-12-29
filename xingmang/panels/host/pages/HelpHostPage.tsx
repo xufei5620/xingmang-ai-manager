@@ -11,6 +11,7 @@ import { LogsPage } from '../../pages/logs/LogsPage'
 import type { LogEntry } from '../../pages/logs/types'
 import type { HostActionResult } from '../../pages/shared/host-action'
 import type { LoadState } from '../../pages/shared/load-state'
+import { readResult } from '../../pages/shared/read-result'
 import { Dialog } from '../../ui/Dialog'
 import { readXingmangUiBridge, type UiDomainApi } from '../bridge'
 import { useOpenActions } from '../open-actions'
@@ -36,6 +37,45 @@ const emptyCheck: DiagnosticsCheckState = { revision: -1, run: { status: 'idle' 
 const loading = { status: 'loading' } as const
 const homeScreen: HelpScreen = { id: 'home' }
 
+/** 设置和帮助只共用这张日志页。主进程负责脱敏、复制和导出，界面只交回条目编号。 */
+export function HostLogsPage({ domains: { diagnostics }, back, showToast }: Pick<HostPageProps<'diagnostics'>, 'domains' | 'back' | 'showToast'>) {
+  const [logs, setLogs] = useState<LoadState<ReadonlyArray<LogEntry>>>(loading)
+  const [logsAttempt, setLogsAttempt] = useState(0)
+  const exportId = useRef<string | null>(null)
+
+  useEffect(() => {
+    let current = true
+    setLogs(loading)
+    // 严格模式会立即卸载再挂一次，等本轮挂载确定后只读一次。
+    queueMicrotask(async () => {
+      if (!current) return
+      const result = await readResult(() => diagnostics.listLogs(), '日志读取失败')
+      if (current) setLogs(result.ok ? { status: 'ready', data: presentLogs(result.data, new Date()) } : { status: 'failed', message: result.error.customerMessage })
+    })
+    return () => { current = false }
+  }, [diagnostics, logsAttempt])
+
+  return (
+    <LogsPage
+      back={back}
+      sessionRevision={0}
+      sources={logSources}
+      entries={logs}
+      onReload={() => setLogsAttempt((attempt) => attempt + 1)}
+      onOpenFolder={() => runHostAction(diagnostics.openLogFolder())}
+      onExport={async (entryIds) => {
+        const result = await diagnostics.exportLogs({ entryIds })
+        if (!result.ok) return failureOf(result)
+        exportId.current = result.data.exportId
+        return { ok: true, count: result.data.count, folderLabel: result.data.folderLabel }
+      }}
+      onOpenExported={() => exportId.current === null ? { ok: false } : runHostAction(diagnostics.revealExport({ exportId: exportId.current }))}
+      onCopy={(_text, entryId) => runHostAction(diagnostics.copyLog({ entryId }))}
+      onNotify={showToast}
+    />
+  )
+}
+
 /** 帮助、解决步骤、检测修复、运行日志是一页里的四屏：来回走时草稿和检测结果都还在。 */
 function HelpHostPage(props: HostPageProps<'diagnostics'>) {
   const { domains, openFeatures, showToast, navigate } = props
@@ -46,8 +86,6 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
   const [check, setCheck] = useState(emptyCheck)
   const [services, setServices] = useState<LoadState<HelpServiceStatus>>(loading)
   const [servicesAttempt, setServicesAttempt] = useState(0)
-  const [logs, setLogs] = useState<LoadState<ReadonlyArray<LogEntry>>>(loading)
-  const [logsAttempt, setLogsAttempt] = useState(0)
   const [solved, setSolved] = useState<ReadonlyArray<string>>([])
   const [contact, setContact] = useState<{ readonly lines: ReadonlyArray<string>; readonly qrUrl?: string }>({ lines: [] })
   const support = useSupportDraft(props)
@@ -57,7 +95,6 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
   const [report, setReport] = useState<LoadState<string>>(loading)
   const [waiter] = useState(createActionWaiter)
   const reportId = useRef<string | null>(null)
-  const exportId = useRef<string | null>(null)
   const screen = trail.at(-1) ?? homeScreen
   const previous = trail.at(-2)
   const [account, setAccount] = useState<{ source: typeof diagnostics; kind: AccountKind }>()
@@ -106,17 +143,6 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
     openRequested()
     return diagnosisRequest.watch(openRequested)
   }, [supportOpen, support.opening])
-
-  const showingLogs = screen.id === 'logs'
-  useEffect(() => {
-    if (!showingLogs) return undefined
-    let current = true
-    setLogs(loading)
-    void diagnostics.listLogs().then((result) => {
-      if (current) setLogs(result.ok ? { status: 'ready', data: presentLogs(result.data, new Date()) } : { status: 'failed', message: result.error.customerMessage })
-    }).catch(() => { if (current) setLogs({ status: 'failed' }) })
-    return () => { current = false }
-  }, [diagnostics, showingLogs, logsAttempt])
 
   useEffect(() => {
     if (!supportOpen) return undefined
@@ -217,26 +243,7 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
       />
     )
   } else if (screen.id === 'logs') {
-    page = (
-      <LogsPage
-        back={back(backLabel())}
-        sessionRevision={0}
-        sources={logSources}
-        entries={logs}
-        onReload={() => setLogsAttempt((attempt) => attempt + 1)}
-        onOpenFolder={() => runHostAction(diagnostics.openLogFolder())}
-        onExport={async (entryIds) => {
-          const result = await diagnostics.exportLogs({ entryIds })
-          if (!result.ok) return failureOf(result)
-          exportId.current = result.data.exportId
-          return { ok: true, count: result.data.count, folderLabel: result.data.folderLabel }
-        }}
-        onOpenExported={() => exportId.current === null ? { ok: false } : runHostAction(diagnostics.revealExport({ exportId: exportId.current }))}
-        // 页面拼的那份带着原话，复制出去的由主进程另写。
-        onCopy={(_text, entryId) => runHostAction(diagnostics.copyLog({ entryId }))}
-        onNotify={showToast}
-      />
-    )
+    page = <HostLogsPage domains={domains} back={back(backLabel())} showToast={showToast} />
   } else {
     page = (
       <HelpPage

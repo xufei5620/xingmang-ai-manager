@@ -11,7 +11,7 @@ import { createSiteRouting } from '../proxy-bypass'
 import { createRelayLineFetch, createRelayObservedFetch } from '../relay-line-fetch'
 import { createRelayReconnectWatch } from '../relay-reconnect-watch'
 import { createRelayRouteConclusionStore, createRelayRouteController, probeRelayLineHealth } from '../relay-route-controller'
-import { createRelayEndpointRoutingSnapshot, createToolRouteRoutingSnapshot, requireRelaySite, resolveRelayRoutePreferences, type RelayEndpointId } from '../relay-sites'
+import { createRelayEndpointRoutingSnapshot, createToolRouteRoutingSnapshot, requireRelaySite, resolveRelayRoutePreferences, type RelayEndpointId, type RelayRouteSiteId } from '../relay-sites'
 import { createRouteStatusReader, type RouteStatus } from '../route-status-file'
 import type { RuntimeLogStore } from '../runtime-log'
 import { readWindowsProxyScopes } from '../stale-proxy-environment'
@@ -23,6 +23,8 @@ import { createToolRouteStatusBoard, type ToolRouteProbeRecord } from '../tool-r
 
 export interface NetworkRoutesOptions {
   managerDataDirectory: string
+  /** 账号服务尚未建立，开机日志按安装包选站，不参与探测或线路选择。 */
+  startupLogSite: RelayRouteSiteId
   settingsStore: Pick<AppSettingsStore, 'read'>
   runtimeLog: RuntimeLogStore
   chromiumSessionFetch: (target: Electron.Session) => typeof fetch
@@ -37,7 +39,7 @@ export interface NetworkRoutesOptions {
 export function createNetworkRoutes(options: NetworkRoutesOptions) {
   const {
     managerDataDirectory, settingsStore, runtimeLog, chromiumSessionFetch, readStoredConfig, accelerationRunning,
-    readAccountSiteId, onRelayRouteChanged: notifyRelayRouteChanged,
+    startupLogSite, readAccountSiteId, onRelayRouteChanged: notifyRelayRouteChanged,
   } = options
   // 线路选项开机时定下，这次运行里不再变（设置里改了要重启才生效）。选「自动」的站这次运行里会
   // 换线路：先用上次存下的结论，开机后在后台查一次，先走的那条连不上改走备用那条，好了再切回来
@@ -60,8 +62,8 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
   const relayRouting = createRelayEndpointRoutingSnapshot(relayPreferences, () => relayRouteController.lines())
   // 客服要从日志看出这次走的是哪条：只记线路 id，不记地址。
   runtimeLog.log('info', 'config', 'relay.route.active', '本次运行用的连接线路', {
-    preferences: relayRouting.preferences,
-    lines: relayRouting.lines(),
+    preferences: { [startupLogSite]: relayRouting.preferences[startupLogSite] },
+    lines: { [startupLogSite]: relayRouting.lines()[startupLogSite] },
   })
   const sessionFetch = chromiumSessionFetch(session.defaultSession)
   // 代理软件活着、只是不转发星芒站点时，连星芒站点的请求（账号、余额、AI 聊天画图、连通
@@ -244,7 +246,9 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
   })
   // 写进工具配置、给工具自检对账用的线路：星芒账号读工具线路，历史账号照旧读应用线路。
   const toolRouting = createToolRouteRoutingSnapshot(relayPreferences, () => relayRouteController.lines(), () => toolRouteController.snapshot())
-  runtimeLog.log('info', 'config', 'relay.route.active', '本次运行写进工具配置的线路', { kind: 'tool', lines: { solov: toolRouteController.line() } })
+  runtimeLog.log('info', 'config', 'relay.route.active', '本次运行写进工具配置的线路', {
+    kind: 'tool', lines: { [startupLogSite]: toolRouting.lines()[startupLogSite].line },
+  })
   // 写配置前查模型、工具自检：星芒账号在工具线路上没走通报给工具线路，历史账号报先走的那条（默认线路）给应用线路。
   const observedRelayFetch = createRelayObservedFetch(relayRouteController, relayFetch, {
     log: logRelayLine,

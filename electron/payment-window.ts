@@ -6,6 +6,7 @@ import {
 import { randomUUID } from 'node:crypto'
 import type { NewApiPaymentForm, NewApiPaymentFormField } from './new-api-client'
 import { networkFailureCode } from './network-failure'
+import { accountSiteFor, type PackageSite } from './package-site'
 import {
   buildPaymentQrPage,
   choosePaymentQrSize,
@@ -16,15 +17,9 @@ import {
 } from './payment-qr-page'
 import type { PaymentOrderStatusReader } from './payment-status-reader'
 import { RealmAccountError } from './realm-account'
+import { relayEndpointOrigin, relayRouteSiteIds, relaySiteKnownOrigins } from './relay-sites'
 
-const accountOrigin = 'https://xm.solov.cc'
-const paymentCallbackOrigin = 'https://api.solov.cc'
 const paymentWindowTitle = '安全支付 - 星芒AI'
-// 星芒自己的两个站点不把域名写进标题：界面上不出现站点名，这两个站点被冒充时标题也帮不上忙。
-const ownSiteHostnames: ReadonlySet<string> = new Set([
-  new URL(accountOrigin).hostname,
-  new URL(paymentCallbackOrigin).hostname,
-])
 const paymentWindowMonitorIntervalMs = 1_000
 const paymentOrderMonitorIntervalMs = 3_000
 const paymentWindowMaxLifetimeMs = 10 * 60_000
@@ -115,6 +110,8 @@ export interface PaymentNavigationAllowList {
 }
 
 export interface PaymentWindowControllerOptions {
+  /** 付款回跳和标题只认当前包的账号站，缺省是星芒站。 */
+  packageSite?: PackageSite
   iconPath?: string
   createWindow?: (options: BrowserWindowConstructorOptions) => BrowserWindow
   onBlockedNavigation?: (url: string) => void
@@ -337,11 +334,28 @@ export function resolvePaymentHostSuffixes(origin: string): readonly string[] {
   return officialAlipayGatewayOrigins.has(origin) ? Object.freeze([officialAlipayCashierHostSuffix]) : Object.freeze([])
 }
 
-export function validatePaymentUrl(value: string): ValidatedPaymentUrl {
+function paymentAccountOrigin(packageSite?: PackageSite): string {
+  const origin = relayEndpointOrigin(accountSiteFor(packageSite), 'primary')
+  if (!origin) throw new PaymentCheckoutRejected('支付来源异常')
+  return origin
+}
+
+function paymentAllowedOrigins(checkout: URL, packageSite?: PackageSite): ReadonlySet<string> {
+  const origins = new Set([paymentAccountOrigin(packageSite)])
+  // The server chooses the provider, but another account site's hosts must
+  // never become payment providers. Line aliases are for recognition only.
+  const host = checkout.hostname.replace(/\.+$/u, '')
+  const otherSite = relayRouteSiteIds.some((site) => site !== accountSiteFor(packageSite)
+    && relaySiteKnownOrigins(site).some((origin) => new URL(origin).hostname === host))
+  if (!otherSite) origins.add(checkout.origin)
+  return origins
+}
+
+export function validatePaymentUrl(value: string, packageSite?: PackageSite): ValidatedPaymentUrl {
   const parsed = parseCredentialFreeHttpsUrl(value, '支付地址', true)
   return Object.freeze({
     url: parsed.href,
-    allowedOrigins: new Set([accountOrigin, parsed.origin]),
+    allowedOrigins: paymentAllowedOrigins(parsed, packageSite),
     allowedHostSuffixes: resolvePaymentHostSuffixes(parsed.origin),
   })
 }
@@ -376,7 +390,7 @@ function validateFields(value: unknown): readonly Readonly<NewApiPaymentFormFiel
  * Revalidates the server-returned form at the BrowserWindow trust boundary.
  * The renderer never builds payment HTML or receives a scriptable payload.
  */
-export function validatePaymentForm(form: NewApiPaymentForm): ValidatedPaymentForm {
+export function validatePaymentForm(form: NewApiPaymentForm, packageSite?: PackageSite): ValidatedPaymentForm {
   if (!form || typeof form !== 'object') throw new PaymentCheckoutRejected('支付表单格式异常')
   if (form.method !== 'POST') throw new PaymentCheckoutRejected('支付表单仅允许 POST 提交')
 
@@ -405,7 +419,7 @@ export function validatePaymentForm(form: NewApiPaymentForm): ValidatedPaymentFo
   return Object.freeze({
     action: action.href,
     actionOrigin: action.origin,
-    allowedOrigins: new Set([accountOrigin, action.origin]),
+    allowedOrigins: paymentAllowedOrigins(action, packageSite),
     allowedHostSuffixes: resolvePaymentHostSuffixes(action.origin),
     encodedBody,
     fields: Object.freeze(fields),
@@ -419,14 +433,14 @@ export function validatePaymentForm(form: NewApiPaymentForm): ValidatedPaymentFo
  * 域名照 URL 解析后的写法：中文域名显示成 xn-- 开头的那种，长得像的字混不过去。
  * 星芒自己画的扫码页是 data: 地址，没有域名，照旧只写「安全支付 - 星芒AI」。
  */
-export function buildPaymentWindowTitle(url: string): string {
+export function buildPaymentWindowTitle(url: string, packageSite?: PackageSite): string {
   let parsed: URL
   try {
     parsed = new URL(url)
   } catch {
     return paymentWindowTitle
   }
-  if (parsed.host === '' || ownSiteHostnames.has(parsed.hostname)) return paymentWindowTitle
+  if (parsed.host === '' || parsed.origin === paymentAccountOrigin(packageSite)) return paymentWindowTitle
   return `${paymentWindowTitle}（当前网页：${parsed.host}）`
 }
 
@@ -442,7 +456,6 @@ export function isAllowedPaymentNavigationUrl(
       && parsed.password === ''
       && (
         allowedOrigins.has(parsed.origin)
-        || parsed.origin === paymentCallbackOrigin
         // Suffix grants are host-only: an explicit port would let a different
         // service on the same host through, so only the default HTTPS port counts.
         || (parsed.port === '' && allowedHostSuffixes.some((suffix) => suffix.startsWith('.') && parsed.hostname.endsWith(suffix)))
@@ -505,6 +518,7 @@ export function waitForPaymentPage(
 export function createPaymentWindowController(
   options: PaymentWindowControllerOptions = {},
 ): PaymentWindowController {
+  const { packageSite } = options
   const createWindow = options.createWindow ?? ((windowOptions) => new BrowserWindow(windowOptions))
   let paymentWindow: BrowserWindow | null = null
   let monitorTimer: NodeJS.Timeout | null = null
@@ -635,13 +649,21 @@ export function createPaymentWindowController(
 
   async function openTarget(
     targetUrl: string,
-    navigation: PaymentNavigationAllowList,
+    navigation: PaymentNavigationAllowList | 'qr',
     parent?: BrowserWindow,
     loadOptions?: Electron.LoadURLOptions,
     tradeNo: string | null = null,
     expiresAt: string | null = null,
   ): Promise<void> {
-    const { allowedOrigins, allowedHostSuffixes } = navigation
+    // billing-checkout prevalidates the payload without knowing the package.
+    // Enforce the package's own list here, before loadURL or replacing an order.
+    // Only the locally drawn QR page starts outside the HTTPS allowlist.
+    const { allowedOrigins, allowedHostSuffixes } = navigation === 'qr'
+      ? { allowedOrigins: new Set([paymentAccountOrigin(packageSite)]), allowedHostSuffixes: [] }
+      : navigation
+    if (navigation !== 'qr' && !allowedOrigins.has(new URL(targetUrl).origin)) {
+      throw new PaymentCheckoutRejected('支付地址与当前站点不匹配')
+    }
     stopMonitoring()
     // 一次只跟一笔订单：开了新的付款，上一笔关窗后的后台确认就交给「我的订单」。
     stopFollowUp()
@@ -655,7 +677,7 @@ export function createPaymentWindowController(
       return
     }
     const generation = monitorGeneration
-    let windowTitle = buildPaymentWindowTitle(targetUrl)
+    let windowTitle = buildPaymentWindowTitle(targetUrl, packageSite)
     const window = createWindow({
       // 挂在主窗口上（总在主窗口前面），但不做模态：模态在 Windows 上把主窗口整个禁掉，在 Mac 上变成
       // 贴在主窗口顶上、没有关闭按钮的面板。付款页卡住时客户关不掉它，主窗口里「关闭支付窗口」也点不到，
@@ -753,7 +775,7 @@ export function createPaymentWindowController(
     // 跳转、重定向落地以后按实际地址换标题。同一个网页里改地址（did-navigate-in-page）换不了域名，不用听。
     window.webContents.on('did-navigate', (_event, url) => {
       endPageWait()
-      windowTitle = buildPaymentWindowTitle(url)
+      windowTitle = buildPaymentWindowTitle(url, packageSite)
       if (!window.isDestroyed()) window.setTitle(windowTitle)
     })
     window.webContents.setWindowOpenHandler(({ url }) => {
@@ -864,7 +886,7 @@ export function createPaymentWindowController(
   return {
     async open(form, parent) {
       openRequestGeneration += 1
-      const validated = validatePaymentForm(form)
+      const validated = validatePaymentForm(form, packageSite)
       await openTarget(validated.action, validated, parent, {
           extraHeaders: 'Content-Type: application/x-www-form-urlencoded\r\nCache-Control: no-store\r\n',
           postData: [{
@@ -875,7 +897,7 @@ export function createPaymentWindowController(
     },
     async openUrl(url, parent, tradeNo = null) {
       openRequestGeneration += 1
-      const validated = validatePaymentUrl(url)
+      const validated = validatePaymentUrl(url, packageSite)
       await openTarget(validated.url, validated, parent, undefined, tradeNo)
     },
     async openQrCode(input, parent) {
@@ -896,7 +918,7 @@ export function createPaymentWindowController(
         amount: validated.priceUnknown ? null : formatPaymentQrAmount(validated.amount, validated.currency),
       })
       const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(html)}`
-      await openTarget(dataUrl, { allowedOrigins: new Set([accountOrigin]), allowedHostSuffixes: [] }, parent, undefined, validated.tradeNo, validated.expiresAt)
+      await openTarget(dataUrl, 'qr', parent, undefined, validated.tradeNo, validated.expiresAt)
     },
     close() {
       openRequestGeneration += 1

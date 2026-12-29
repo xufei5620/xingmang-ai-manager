@@ -64,9 +64,7 @@ const EDIT_MAX_LONG_SIDE = 2048
 // line on every sync, so a retired test entry never needs to stay trusted here.
 const ALLOWED_RELAY_ORIGINS = new Set([
   'https://xm.solov.cc',
-  'https://api.solov.cc',
   'https://xm-direct.solov.cc',
-  'https://api-direct.solov.cc',
 ])
 // 这几种状态换一把 Key 可能就过了（这把 Key 失效、所在分组没有这个型号、限流、上游忙），与生图技能一致。
 const SWITCH_KEY_STATUSES = new Set([401, 403, 429, 503])
