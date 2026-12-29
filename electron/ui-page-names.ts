@@ -225,7 +225,7 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     codexDesktopVersionUnreadable: '已检测到 Codex 桌面端，但无法读取已安装的版本，请点击「重试」',
     codexDesktopLaunchHelp: (name) => '关闭 Codex 后点击「打开原版」。'
       + `仍失败，请在开始菜单搜索「${name}」打开。能打开请联系客服，打不开可用「AI 智能体」里「命令行」的 Codex，等商店更新。`,
-    useCodexCli: '可先打开「AI 智能体」，使用「命令行」下的 Codex',
+    useCodexCli: '可先打开「AI 智能体」，使用「命令行」的 Codex',
     installButton: '「重试」',
     installAgain: '点击「重试」',
     installOnceMore: '点击「重试」',

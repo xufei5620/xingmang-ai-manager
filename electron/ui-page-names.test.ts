@@ -331,8 +331,8 @@ afterEach(() => setPageNamesUi('classic'))
 
 it('points to the command-line Codex card when the desktop app cannot open', () => {
   setPageNamesUi('1.0')
-  expect(uiPageNames().useCodexCli).toContain('「命令行」下的 Codex')
-  expect(uiPageNames().codexDesktopLaunchHelp('Codex')).toContain('「命令行」下的 Codex')
+  expect(uiPageNames().useCodexCli).toContain('「命令行」的 Codex')
+  expect(uiPageNames().codexDesktopLaunchHelp('Codex')).toContain('「命令行」的 Codex')
 })
 
 describe('update actions in the new interface', () => {
