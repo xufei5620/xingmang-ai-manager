@@ -56,8 +56,11 @@ export interface NativeChatDrafts {
    * be read, or they would be replaced unseen.
    */
   save(owner: ChatDraftOwner, draft: ChatDraft): Promise<ChatSaveDraftResult>
-  /** Without numbers, those of every conversation. The home page keeps its words. */
-  forget(owner: ChatDraftOwner, conversationIds?: readonly string[]): Promise<void>
+  /** Protect the drafts of unreadable records before the list starts over. */
+  keepForReset(owner: ChatDraftOwner): Promise<void>
+  /** Only an actual removal, not a reset, should discard an unmatched draft. */
+  removedSinceReset(owner: ChatDraftOwner, unmatched: readonly string[]): Promise<string[]>
+  forget(owner: ChatDraftOwner, conversationIds: readonly string[]): Promise<void>
   /** Resolves once everything is on the disk, or cannot be put there. */
   flush(): Promise<void>
 }
@@ -454,6 +457,10 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
     return path.join(root, 'native-chat', 'v1', siteId, 'user-' + userId, 'drafts')
   }
 
+  function resetList(owner: ChatDraftOwner): string {
+    return path.join(folderOf(owner), 'before-reset')
+  }
+
   function open(owner: ChatDraftOwner): Promise<Shelf> {
     const folder = folderOf(owner)
     const known = shelves.get(folder)
@@ -573,12 +580,32 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       await written
       return isKept(slot) ? { kept: true } : { kept: false, problem: 'not-written', ...(slot.cause ? { cause: slot.cause } : {}) }
     },
+    async keepForReset(owner) {
+      // Include unread files and edits still waiting to be written, also on a second reset.
+      // Only the conversation numbers go here. Words and display names stay in their own files.
+      const shelf = await open(owner)
+      const ids = [...shelf.values()].flatMap(({ conversationId, entry, written }) =>
+        conversationId !== null && (entry || written === undefined) ? [conversationId] : [])
+      if (ids.length > maximumDrafts) throw new Error('too many drafts')
+      if (ids.length) await store(resetList(owner), JSON.stringify(ids))
+    },
+    async removedSinceReset(owner, unmatched) {
+      const file = resetList(owner)
+      if (findReparseComponent(file)) throw new Error('redirected')
+      // validId accepts at most 256 ASCII characters, none requiring JSON escapes.
+      const content = await readSafeUtf8File(file, label, 2 + maximumDrafts * (256 + 3))
+      if (content === null) return [...unmatched]
+      const ids: unknown = JSON.parse(content)
+      if (!Array.isArray(ids) || ids.length > maximumDrafts || !ids.every(validId)) throw new Error('invalid list')
+      const kept = new Set(ids)
+      return unmatched.filter(id => !kept.has(id))
+    },
     async forget(owner, conversationIds) {
       const shelf = await open(owner).catch(() => null)
       // Words of a conversation that is gone are never shown to anybody.
       if (!shelf) return
-      for (const id of conversationIds ?? [...shelf.keys()]) {
-        const slot = id === null ? undefined : shelf.get(id)
+      for (const id of conversationIds) {
+        const slot = shelf.get(id)
         if (!slot) continue
         // One that could not be read goes unread.
         slot.filling ??= Promise.resolve(true)
@@ -600,9 +627,17 @@ export function createDraftMethods(scope: ChatScope, store: Pick<NativeChatIndex
       // The app was killed between removing a conversation and removing its words. Read after the
       // words, or a conversation that has just begun would look like one that is gone.
       const index = await store.read(lease).catch(() => null)
-      const gone = index ? found.drafts.flatMap(({ conversationId: id }) => id !== null && !index.conversations.some(({ conversationId }) => conversationId === id) ? [id] : []) : []
-      if (gone.length) await drafts.forget(owner, gone)
-      return { ...found, owner, maxTextLength: maximumTextLength, drafts: found.drafts.filter(({ conversationId }) => conversationId === null || !gone.includes(conversationId)) }
+      const unmatched = index ? found.drafts.flatMap(({ conversationId: id }) => id !== null && !index.conversations.some(({ conversationId }) => conversationId === id) ? [id] : []) : []
+      const gone = unmatched.length ? await drafts.removedSinceReset(owner, unmatched).catch(() => null) : []
+      if (gone?.length) await drafts.forget(owner, gone)
+      // An unreadable list tells us nothing about the missing conversations.
+      // Leave them for a retry without holding back the home page or a new conversation.
+      const hidden = new Set(gone ?? unmatched)
+      return {
+        ...found, owner, maxTextLength: maximumTextLength,
+        ...(gone === null && { unread: [...(found.unread ?? []), ...unmatched] }),
+        drafts: found.drafts.filter(({ conversationId }) => conversationId === null || !hidden.has(conversationId)),
+      }
     }),
     // Goes by whose words they are and not by the login of the moment. Somebody
     // whose login has run out is still typing into their own page; once another

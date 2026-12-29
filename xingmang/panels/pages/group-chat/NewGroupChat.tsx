@@ -75,7 +75,7 @@ export function NewGroupChat({ openFeatures, members, projects, draft, inspectio
           <button type="button" className="composer-send" title={block ?? '发送'} aria-label="发送" disabled={!ready} onClick={onStart}><Icon name="arrow-up" size={20} /></button>
         </div>
       </div>
-      {notices.length === 0 && (
+      {notices.length === 0 && draft.text === '' && (
         <div className="group-chat-examples">
           {examples.map((example) => <button key={example} type="button" onClick={() => onDraftChange({ text: example })}>{example}</button>)}
         </div>

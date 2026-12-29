@@ -1073,6 +1073,88 @@ describe('unsent words in the chat service', () => {
     expect(take(await chat.listDrafts()).drafts.map(({ conversationId }) => conversationId)).toEqual([null, second])
   })
 
+  it('keeps the old drafts and attachment names across a fresh start, a site switch and a restart', async () => {
+    const { chat, build, root: base, switchTo } = fixture()
+    const extras = [{ kind: 'attachment', name: '订单.pdf' }] as const
+    const saved = [
+      { conversationId: null, text: '首页的' },
+      { conversationId: 'old-1', text: '还没写完', extras, unconfirmedText: '没收到回执', unconfirmedExtras: extras },
+      { conversationId: 'old-2', text: '', extras },
+    ]
+    await Promise.all(saved.map(async draft => expect(take(await chat.saveDraft({ owner, ...draft }))).toEqual({ kept: true })))
+    writeFileSync(path.join(path.dirname(folderOf(owner, base)), 'index.json'), '坏了')
+    expect(take(await chat.resetConversationRecords())).toEqual({ reset: true })
+    expect(take(await chat.listConversations()).items).toEqual([])
+    expect(take(await chat.listDrafts()).drafts).toEqual(expect.arrayContaining(saved))
+
+    expect(await chat.getConversation({ conversationId: 'old-1' })).toMatchObject({ ok: false, error: { code: 'CONVERSATION_NOT_FOUND' } })
+    await switchTo({ ...account, siteId: 'api', sessionRevision: 7 })
+    expect(take(await chat.listDrafts()).drafts).toEqual([])
+    await switchTo({ ...account, sessionRevision: 8 })
+    await chat.dispose()
+    const again = build()
+    const drafts = take(await again.listDrafts()).drafts
+    expect(drafts).toHaveLength(saved.length)
+    expect(drafts).toEqual(expect.arrayContaining(saved))
+    await again.dispose()
+    expect(readSaved(owner, base)).toEqual(expect.arrayContaining(saved))
+    expect(readSaved(owner, base)).toHaveLength(saved.length)
+  })
+
+  it('keeps the old drafts without reviving later deletions, even after interrupted cleanup', async () => {
+    const { chat, create, build, root: base } = fixture()
+    const saved = { conversationId: 'old-1', text: '', unconfirmedText: '没收到回执' }
+    expect(take(await chat.saveDraft({ owner, ...saved }))).toEqual({ kept: true })
+    writeFileSync(path.join(path.dirname(folderOf(owner, base)), 'index.json'), '坏了')
+    expect(take(await chat.resetConversationRecords())).toEqual({ reset: true })
+    const conversationId = await create()
+    expect(take(await chat.saveDraft({ owner, conversationId, text: '', unconfirmedText: '后来删的' }))).toEqual({ kept: true })
+    const file = path.join(folderOf(owner, base), 'talk-' + conversationId + '.json')
+    const beforeRemoval = readFileSync(file)
+    take(await chat.removeConversation({ conversationId }))
+    await chat.dispose()
+    expect(existsSync(file)).toBe(false)
+    // A crash between updating the index and erasing the draft leaves exactly this file.
+    writeFileSync(file, beforeRemoval)
+    const again = build()
+    expect(take(await again.listDrafts()).drafts).toEqual([saved])
+    await again.dispose()
+    expect(readSaved(owner, base)).toEqual([saved])
+  })
+
+  it('leaves the broken index in place if the list of old drafts cannot be saved, and retries before reading them', async () => {
+    const { chat, create, build, root: base } = fixture()
+    const draft = { conversationId: await create(), text: '未发送的消息' }
+    expect(take(await chat.saveDraft({ owner, ...draft }))).toEqual({ kept: true })
+    await chat.dispose()
+    const index = path.join(path.dirname(folderOf(owner, base)), 'index.json')
+    writeFileSync(index, '坏了')
+    const again = build()
+    vi.mocked(safeLocalData.writeAtomicSafeUtf8File).mockRejectedValueOnce(new Error('disk full'))
+    expect(await again.resetConversationRecords()).toMatchObject({ ok: false })
+    expect(readFileSync(index, 'utf8')).toBe('坏了')
+    expect(take(await again.resetConversationRecords())).toEqual({ reset: true })
+    await again.dispose()
+    expect(take(await build().listDrafts()).drafts).toEqual([draft])
+  })
+
+  it('does not discard old words or block home drafts while their reset list is unreadable', async () => {
+    const { chat, root: base } = fixture()
+    const home = { conversationId: null, text: '首页的内容' }
+    const saved = { conversationId: 'old-1', text: '上次的内容' }
+    await Promise.all([home, saved].map(draft => chat.saveDraft({ owner, ...draft })))
+    const folder = folderOf(owner, base)
+    writeFileSync(path.join(path.dirname(folder), 'index.json'), '坏了')
+    take(await chat.resetConversationRecords())
+    const list = path.join(folder, 'before-reset')
+    const content = readFileSync(list, 'utf8')
+    expect(JSON.parse(content)).toEqual([saved.conversationId])
+    writeFileSync(list, '{')
+    expect(take(await chat.listDrafts())).toMatchObject({ drafts: [home], unread: [saved.conversationId] })
+    writeFileSync(list, content)
+    expect(take(await chat.listDrafts()).drafts).toEqual([home, saved])
+  })
+
   it('throws away words of a conversation that is no longer in the records, and nothing while those cannot be read', async () => {
     const { create, build, root: base } = fixture()
     const known = await create()

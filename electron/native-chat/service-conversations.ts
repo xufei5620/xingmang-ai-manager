@@ -414,10 +414,14 @@ export function createConversations({
     },
     resetConversationRecords() {
       return scope.scoped(async lease => {
-        if (!await store.reset(lease)) reject('INVALID_INPUT', '对话列表可以正常打开，不需要重新开始。')
+        const reset = await store.reset(lease, async () => {
+          scope.check(lease)
+          await drafts?.keepForReset(lease)
+          scope.check(lease)
+        })
+        if (!reset) reject('INVALID_INPUT', '对话列表可以正常打开，不需要重新开始。')
         rooms.rooms.clear()
         catalog.forget()
-        await drafts?.forget(lease)
         return { reset: true as const }
       })
     },

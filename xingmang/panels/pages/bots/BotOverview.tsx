@@ -1,11 +1,13 @@
 import type { ChatQuestionItem, ChatQuestionPromptRequest } from '../../../core/chat-contract'
 import type { CompanionOverview, CompanionSummary } from '../../../core/companion-contract'
 import type { UiDomainError } from '../../../core/common'
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { Button } from '../../ui/controls'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { Button, SettlingButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
-import { useUnsavedText } from '../shared/unsaved-text'
+import { useSubmitOnceShown } from '../../ui/use-submit-once'
+import { SettingsSubdialog } from '../settings/SettingsSubdialog'
+import { useLeaveGuard, useUnsavedText } from '../shared/unsaved-text'
 import { ActionButton, usePending } from './ActionButton'
 import { BirdTile } from './BotParts'
 import { BotScene, type PerchedBird } from './BotScene'
@@ -24,6 +26,7 @@ interface DescribeBoxProps {
   initialRequest?: string
   failedRequest?: string
   requestDraft?: RequestDraft
+  replacing?: { original: string; onBack(): void }
   voiceButton?: ReactNode
   onDescribe(request: string): ActionResult
 }
@@ -49,10 +52,12 @@ function sameRequest(text: string, returned: string): boolean {
 }
 
 /** 用一句话说清让 Bot 做什么。 */
-export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDescribe, requestDraft }: DescribeBoxProps) {
+export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDescribe, requestDraft, replacing }: DescribeBoxProps) {
   // 旧失败回执里的字可能已被清空。只有没接主程序的预览用它代替实际保存的描述。
   const [returned] = useState(initialRequest ?? (requestDraft ? undefined : failedRequest))
-  const [request, setRequest] = useState(returned ?? '')
+  // 重新描述时保留整张工牌。原话只用来填空，不覆盖上次改到一半的描述。
+  const [fallback] = useState(replacing?.original)
+  const [request, setRequest] = useState(returned ?? fallback ?? '')
   const [status, setStatus] = useState<RequestStatus>({ kind: requestDraft ? 'reading' : 'editing' })
   const [readAttempt, setReadAttempt] = useState(0)
   const latestWrite = useRef<Promise<boolean> | null>(null)
@@ -60,6 +65,8 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDesc
   const [pending, run] = usePending()
   const empty = request.trim() === ''
   const busy = pending || status.kind === 'reading'
+  const leave = useLeaveGuard()
+  const confirm = useSubmitOnceShown({ replaces: !!replacing, submitting: busy })
   useEffect(() => {
     if (!requestDraft) return
     let current = true
@@ -82,7 +89,7 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDesc
       } else if (returned !== undefined && (reply.data === null || !sameRequest(reply.data, returned))) {
         change(returned)
       } else {
-        setRequest(reply.data ?? '')
+        setRequest(reply.data ?? fallback ?? '')
         setStatus({ kind: 'saved' })
       }
     }
@@ -91,7 +98,7 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDesc
       current = false
       latestWrite.current = null
     }
-  }, [requestDraft, returned, readAttempt])
+  }, [requestDraft, returned, fallback, readAttempt])
 
   function save(drafts: RequestDraft, text: string): Promise<boolean> {
     setStatus({ kind: 'editing' })
@@ -123,8 +130,7 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDesc
     return requestDraft.showFailure(status.writing)
   }, [askBeforeLeaving, requestDraft, status])
 
-  function submit(event: FormEvent) {
-    event.preventDefault()
+  function submit() {
     if (!busy && !empty) run(async () => {
       // 续期时最后一笔可能根本没到 Bot 服务。只补存输入框里的原文，不重发生成请求。
       if (requestDraft && status.kind !== 'saved') {
@@ -134,13 +140,8 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDesc
       await onDescribe(request.trim())
     })
   }
-  return (
+  const feedback = (
     <>
-      <form className="bots-describe" onSubmit={submit}>
-        <input ref={input} className="bots-grow" autoComplete="off" maxLength={limits.maxRequestLength} aria-label="描述 Bot 的任务" placeholder="描述 Bot 的任务，例如：每天 21:30 汇总销售表" value={request} readOnly={busy} onChange={(event) => change(event.target.value)} />
-        {voiceButton}
-        <button type="submit" className="bots-send" title="生成配置" aria-label="生成配置" disabled={empty || busy}><Icon name="arrow-up" size={20} /></button>
-      </form>
       {status.kind === 'unreadable' && (
         <p role="status">上次的描述没有读出来。{status.reason} <Button disabled={busy} onClick={() => {
           setStatus({ kind: 'reading' })
@@ -153,13 +154,47 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, onDesc
           <Button disabled={busy} onClick={() => change(request)}>{request === '' ? '重试清除' : '重试保存'}</Button>
         </p>
       )}
-      <div className="bots-examples">
-        {examples.map((example) => <button key={example} type="button" className="bots-chip" disabled={busy} onClick={() => {
+    </>
+  )
+  if (replacing) {
+    const back = () => leave(replacing.onBack)
+    const unreadable = status.kind === 'unreadable'
+    return (
+      <SettingsSubdialog
+        label="重新描述"
+        width={560}
+        top={170}
+        onClose={pending ? undefined : back}
+        footer={<>
+          <Button variant="quiet" disabled={pending} onClick={back}>返回原配置</Button>
+          <span className="xm-spacer" />
+          <SettlingButton variant="primary" disabled={empty || busy || unreadable} guard={confirm} onSubmit={submit}>重新生成</SettlingButton>
+        </>}
+      >
+        <h2>重新描述</h2>
+        <p className="settings-lead">重新生成会替换当前配置，原来的名称、时间、文件选择和网站设置将无法恢复。本次生成可能产生费用。</p>
+        <div className="bots-describe">
+          <input data-autofocus className="bots-grow" autoComplete="off" aria-label="描述 Bot 的任务" maxLength={limits.maxRequestLength} value={request} readOnly={busy || unreadable} onChange={(event) => change(event.target.value)} />
+        </div>
+        {feedback}
+      </SettingsSubdialog>
+    )
+  }
+  return (
+    <>
+      <form className="bots-describe" onSubmit={(event) => { event.preventDefault(); submit() }}>
+        <input ref={input} className="bots-grow" autoComplete="off" maxLength={limits.maxRequestLength} aria-label="描述 Bot 的任务" placeholder="描述 Bot 的任务，例如：每天 21:30 汇总销售表" value={request} readOnly={busy} onChange={(event) => change(event.target.value)} />
+        {voiceButton}
+        <button type="submit" className="bots-send" title="生成配置" aria-label="生成配置" disabled={empty || busy}><Icon name="arrow-up" size={20} /></button>
+      </form>
+      {feedback}
+      {request === '' && <div className="bots-examples">
+        {examples.map((example) => <button key={example} type="button" className="bots-chip" disabled={busy || status.kind === 'unreadable'} onClick={() => {
           // 只填进输入框，客户看过、点了生成才用 AI。
           change(example)
           input.current?.focus()
         }}>{example}</button>)}
-      </div>
+      </div>}
     </>
   )
 }

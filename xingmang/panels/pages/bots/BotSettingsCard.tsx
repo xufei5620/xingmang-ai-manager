@@ -11,6 +11,7 @@ import type { BotsActions, SettingsChange } from './types'
 function MemoryEditor({ initial, onSave, onCancel }: { initial: string; onSave(text: string): unknown; onCancel(): void }) {
   const [text, setText] = useState(initial)
   const [pending, run] = usePending()
+  const leave = useLeaveGuard()
   useUnsavedText('Bot 的记忆', !pending && text.trim() !== '' && text.trim() !== initial)
   function submit(event: FormEvent) {
     event.preventDefault()
@@ -18,7 +19,11 @@ function MemoryEditor({ initial, onSave, onCancel }: { initial: string; onSave(t
     else run(() => onSave(text.trim()))
   }
   return (
-    <form className="bots-memory-editor" onSubmit={submit} onKeyDown={(event) => { if (event.key === 'Escape') onCancel() }}>
+    <form className="bots-memory-editor" onSubmit={submit} onKeyDown={(event) => {
+      if (event.key !== 'Escape' || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+      event.stopPropagation()
+      if (!pending) leave(onCancel)
+    }}>
       <input autoFocus autoComplete="off" maxLength={limits.maxMemoryLength} aria-label={initial ? '编辑记忆' : '添加记忆'} placeholder="例如：标题保持简短" value={text} onChange={(event) => setText(event.target.value)} />
       <Button type="submit" variant="quiet" disabled={pending}>保存</Button>
     </form>
