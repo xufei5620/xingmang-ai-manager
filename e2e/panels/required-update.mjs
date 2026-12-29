@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
 // 正式入口配假主程序。只发更新通知，下载、安装与打开客服都记下参数就返回。
-function installHost({ signedOut, initial, holdRead, bots, dark }) {
+function installHost({ signedOut, initial, holdRead, bots, dark, settings }) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const unsupported = async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '暂不支持', retryable: false } })
@@ -34,6 +34,19 @@ function installHost({ signedOut, initial, holdRead, bots, dark }) {
     install: async ({ version }) => { calls.push(['install', version]); return ok({ started: true }) },
   }
   const domains = { updates }
+  if (settings) {
+    const local = { settings: { scale: '100', omitAiSignature: false, autoUpdateTools: false }, unavailable: [], pendingRestart: [], instructions: '原来的指令' }
+    domains.settings = service({
+      subscribe: quiet,
+      getSettings: async () => ok(local),
+      saveInstructions: async ({ text }) => {
+        calls.push(['save', text])
+        if (window.saveError) return { ok: false, error: { customerMessage: window.saveError } }
+        local.instructions = text
+        return ok(local)
+      },
+    })
+  }
   if (bots) domains.bots = service({
     subscribe: quiet,
     getOverview: async () => ok((await import('/xingmang/panels/fixtures/bots.ts')).emptyOverview),
@@ -83,6 +96,157 @@ export default function register({ check, open, visit }) {
   const ready = { status: 'ready', version: '1.0.1' }
   const change = (page, state, extra) => page.evaluate(([next, options]) => window.changeUpdate(next, options), [state, extra])
   const waitForConfirmation = (page) => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 600)))))
+
+  const withSettings = { initial: { status: 'current' }, settings: true }
+  const instructionText = '原稿'.repeat(1000)
+  const unsaved = (page) => page.getByRole('dialog', { name: '有没保存的内容' })
+  const instructions = (page) => page.getByRole('dialog', { name: '自定义指令' })
+  async function writeInstructions(page) {
+    await page.getByRole('button', { name: /客户甲/ }).first().click()
+    await page.getByRole('menuitem', { name: '设置' }).click()
+    const settings = page.getByRole('dialog', { name: '设置', exact: true })
+    await settings.getByRole('button', { name: '对话偏好', exact: true }).click()
+    await settings.getByRole('button', { name: '编辑', exact: true }).click()
+    await instructions(page).getByRole('textbox').fill(instructionText)
+    return settings
+  }
+
+  checkUpdate('a required update lets only the unfinished instructions be edited and saved before restarting', withSettings, async (page, dialog) => {
+    await writeInstructions(page)
+    await change(page, ready)
+    const restart = dialog.getByRole('button', { name: '重启更新' })
+    await restart.click()
+    await unsaved(page).getByRole('button', { name: '继续编辑' }).click()
+    await unsaved(page).waitFor({ state: 'detached' })
+    const editor = instructions(page)
+    const text = editor.getByRole('textbox')
+    assert.equal(await text.count(), 1)
+    assert.equal(await text.inputValue(), instructionText)
+    assert.equal(await text.evaluate((field) => field === document.activeElement), true)
+    await page.keyboard.press('Control+k')
+    assert.equal(await page.getByRole('dialog', { name: '搜索' }).count(), 0)
+    assert.equal(await page.locator('.xm-sidebar').evaluate((item) => !!item.closest('[inert]')), true)
+    assert.equal(await page.locator('.xm-settings').evaluate((item) => !!item.closest('[inert]')), true)
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [])
+    await text.fill('改过的原稿')
+    await page.evaluate(() => { window.saveError = '暂时无法保存' })
+    await editor.getByRole('button', { name: '保存' }).click()
+    await editor.getByText('暂时无法保存').waitFor()
+    assert.equal(await text.inputValue(), '改过的原稿')
+    await page.evaluate(() => { window.saveError = null })
+    await editor.getByRole('button', { name: '保存' }).click()
+    await restart.waitFor()
+    await restart.click()
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [['save', '改过的原稿'], ['save', '改过的原稿'], ['install', '1.0.1']])
+  })
+
+  checkUpdate('a required update keeps an earlier leave question reachable and reopens a dismissed editor', withSettings, async (page, dialog) => {
+    const settings = await writeInstructions(page)
+    await page.keyboard.press('Escape')
+    await settings.getByRole('button', { name: '关闭', exact: true }).click()
+    const question = unsaved(page)
+    await question.waitFor()
+    await change(page, available)
+    await page.locator('.settings-required').waitFor()
+    assert.equal(await question.evaluate((item) => item.contains(document.activeElement)), true)
+    await question.getByRole('button', { name: '继续编辑' }).click()
+    assert.equal(await instructions(page).getByRole('textbox').inputValue(), instructionText)
+    await page.keyboard.press('Escape')
+    await dialog.getByRole('button', { name: '立即更新' }).click()
+    await change(page, ready)
+    await dialog.getByRole('button', { name: '重启更新' }).click()
+    await question.getByText(/自定义指令还没保存/).waitFor()
+    await waitForConfirmation(page)
+    await question.getByRole('button', { name: '不保存' }).dblclick()
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), ['download', ['install', '1.0.1']])
+  })
+
+  checkUpdate('a required update still blocks the host when an earlier discard closes settings', withSettings, async (page, dialog) => {
+    const settings = await writeInstructions(page)
+    await page.keyboard.press('Escape')
+    await settings.getByRole('button', { name: '关闭', exact: true }).click()
+    await unsaved(page).waitFor()
+    await change(page, ready)
+    await page.locator('.settings-required').waitFor()
+    await waitForConfirmation(page)
+    await unsaved(page).getByRole('button', { name: '不保存' }).click()
+    await settings.waitFor({ state: 'detached' })
+    const blocked = () => page.locator('.xm-sidebar').evaluate((item) => !!item.closest('[inert]'))
+    assert.equal(await blocked(), true)
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [])
+    await dialog.getByRole('button', { name: '重启更新' }).click()
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [['install', '1.0.1']])
+    await change(page, { status: 'current' })
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal(await blocked(), false)
+  })
+
+  checkUpdate('a required update recovers the instructions from another section without reopening a cancelled question', withSettings, async (page, dialog) => {
+    const settings = await writeInstructions(page)
+    await page.keyboard.press('Escape')
+    await settings.getByRole('button', { name: '通用设置', exact: true }).click()
+    await change(page, ready)
+    await dialog.getByRole('button', { name: '重启更新' }).click()
+    await unsaved(page).getByRole('button', { name: '继续编辑' }).click()
+    const input = instructions(page).getByRole('textbox')
+    assert.equal(await input.inputValue(), instructionText)
+    await input.fill('原来的指令')
+    await input.fill('换页后改的原稿')
+    await change(page, { status: 'current' })
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal(await unsaved(page).count(), 0)
+    await settings.getByRole('button', { name: '编辑', exact: true }).click()
+    assert.equal(await input.inputValue(), '换页后改的原稿')
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [])
+  })
+
+  checkUpdate('a required update never buries a restart question or reuses its answer after reconnecting', withSettings, async (page, dialog) => {
+    await writeInstructions(page)
+    await change(page, ready)
+    const restart = dialog.getByRole('button', { name: '重启更新' })
+    await restart.click()
+    const question = unsaved(page)
+    await question.waitFor()
+    await page.context().setOffline(true)
+    await page.locator('.settings-required').waitFor({ state: 'detached' })
+    await page.context().setOffline(false)
+    await page.locator('.settings-required').waitFor()
+    assert.equal(await question.evaluate((item) => item.contains(document.activeElement)), true)
+    await waitForConfirmation(page)
+    await question.getByRole('button', { name: '不保存' }).click()
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [])
+    await restart.click()
+    await question.waitFor()
+    await waitForConfirmation(page)
+    await question.getByRole('button', { name: '不保存' }).click()
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [['install', '1.0.1']])
+  })
+
+  checkUpdate('a required update waits for both drafts and never approves a new package with the second answer', { ...withSettings, bots: true }, async (page, dialog) => {
+    await page.getByRole('button', { name: /^Bot/ }).first().click()
+    await page.getByRole('textbox', { name: '描述 Bot 的任务' }).fill('还没保存的任务')
+    await page.getByText(/任务描述没有保存/).waitFor()
+    await writeInstructions(page)
+    await change(page, ready)
+    const discard = async (label) => {
+      const question = unsaved(page)
+      await question.getByText(label).waitFor()
+      await waitForConfirmation(page)
+      await question.getByRole('button', { name: '不保存' }).click()
+    }
+    const restart = dialog.getByRole('button', { name: '重启更新' })
+    await restart.click()
+    await discard(/自定义指令还没保存/)
+    await unsaved(page).getByText(/Bot 的描述还没保存/).waitFor()
+    await change(page, { ...ready, version: '1.0.2' })
+    await discard(/Bot 的描述还没保存/)
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [])
+    await restart.click()
+    await discard(/自定义指令还没保存/)
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [])
+    await discard(/Bot 的描述还没保存/)
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [['install', '1.0.2']])
+  })
 
   checkUpdate('a required update covers the host and offers support, download and restart', { initial: available }, async (page, dialog) => {
     await page.getByText('版本 1.0.0', { exact: true }).waitFor({ timeout: 5000 })

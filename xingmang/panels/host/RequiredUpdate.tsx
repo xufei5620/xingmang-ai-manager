@@ -1,13 +1,15 @@
-import { useContext, useLayoutEffect, useState, useSyncExternalStore } from 'react'
+import { useContext, useLayoutEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
 import type { UiUpdateSnapshot, UiUpdateState } from '../../core/updates-contract'
 import { RequiredUpdateDialog, RestartNoteDialog, type RequiredUpdateState } from '../pages/settings/UpdateDialogs'
 import { useSettingsAction } from '../pages/settings/use-settings-action'
+import { EditingBeforeUpdate } from '../pages/shared/unsaved-text'
 import { OverlayRootContext } from '../ui/Popover'
 import type { UiDomainApis } from './bridge'
 import { useLatestRequest } from './latest-request'
 import type { AppUpdate } from './updates/use-app-update'
 
 interface RequiredUpdateProps {
+  children: ReactNode
   appUpdate: AppUpdate
   updates: UiDomainApis['updates']
   dark: boolean
@@ -62,12 +64,12 @@ export function RequiredUpdate(props: RequiredUpdateProps) {
   const online = useSyncExternalStore(watchNetwork, () => navigator.onLine, () => true)
   const { snapshot } = props.appUpdate
   const offer = readRequiredUpdate(snapshot, online)
-  if (!offer || !snapshot) return null
+  if (!offer || !snapshot) return props.children
   // 换包时保留原来的弹窗层级，不能重新挂载盖住客户正在回答的「有没保存的内容」。
   return <UpdatePrompt {...props} offer={offer} snapshot={snapshot} />
 }
 
-function UpdatePrompt({ appUpdate, updates, dark, guard, onSupport, offer, snapshot }: RequiredUpdateProps & { offer: Offer; snapshot: UiUpdateSnapshot }) {
+function UpdatePrompt({ appUpdate, updates, dark, guard, onSupport, offer, snapshot, children }: RequiredUpdateProps & { offer: Offer; snapshot: UiUpdateSnapshot }) {
   useBlockEarlierDialogs()
   const { pending, run } = useSettingsAction()
   const [failure, setFailure] = useState<{ snapshot: UiUpdateSnapshot; state: RequiredUpdateState }>()
@@ -96,20 +98,21 @@ function UpdatePrompt({ appUpdate, updates, dark, guard, onSupport, offer, snaps
   }
 
   return (
-    <>
-      <RequiredUpdateDialog
-        version={offer.version}
-        state={failure?.snapshot === snapshot ? failure.state : offer}
-        dark={dark}
-        pending={pending}
-        needsSystemInstaller={snapshot.needsSystemInstaller}
-        onDownload={() => void start('download')}
-        onRestart={() => snapshot.installNote ? setAsking(snapshot) : restart()}
-        onSupport={onSupport}
-      />
+    <RequiredUpdateDialog
+      version={offer.version}
+      state={failure?.snapshot === snapshot ? failure.state : offer}
+      dark={dark}
+      pending={pending}
+      needsSystemInstaller={snapshot.needsSystemInstaller}
+      onDownload={() => void start('download')}
+      onRestart={() => snapshot.installNote ? setAsking(snapshot) : restart()}
+      onSupport={onSupport}
+    >
       {asking === snapshot && snapshot.installNote && (
         <RestartNoteDialog version={offer.version} note={snapshot.installNote} onRestart={restart} onClose={() => setAsking(undefined)} />
       )}
-    </>
+      {/* 先开的确认框和断网后恢复的确认框也必须在更新层里面，不能靠挂载顺序。 */}
+      <EditingBeforeUpdate value>{children}</EditingBeforeUpdate>
+    </RequiredUpdateDialog>
   )
 }

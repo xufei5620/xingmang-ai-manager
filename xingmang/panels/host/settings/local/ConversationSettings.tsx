@@ -1,4 +1,6 @@
 import { ConversationPage } from '../../../pages/settings/ConversationPage'
+import { SettingsSubdialog } from '../../../pages/settings/SettingsSubdialog'
+import { OverlayRootContext } from '../../../ui/Popover'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle } from '../use-loaded'
 import { SettingsState } from './SettingsState'
@@ -10,8 +12,16 @@ function doNothing() {}
 // 默认的 AI、分工、对话方式要等对话和分工的接口能存这几样，到时把 `providers`、`teamwork`、`style` 传进去就有了。
 function ConversationSettings({ domains, showToast }: HostSettingsProps<'settings'>) {
   const { data, retry, change, adopt } = useSettings(domains.settings, showToast)
-  const [draft, setDraft] = useSettingsDraft('instructions')
-  if (data.status !== 'ready') return <SettingsState section="conversation" failure={data.status === 'failed' ? data.message : undefined} onRetry={retry} />
+  const [draft, setDraft, editor] = useSettingsDraft('instructions')
+  if (data.status !== 'ready') {
+    const state = <SettingsState section="conversation" failure={data.status === 'failed' ? data.message : undefined} onRetry={retry} />
+    if (!editor) return state
+    return (
+      <OverlayRootContext value={editor.root}>
+        <SettingsSubdialog label="自定义指令" width={600} top={190} onClose={editor.close}>{state}</SettingsSubdialog>
+      </OverlayRootContext>
+    )
+  }
   const { settings, workFolderName, instructions, unavailable } = data.value
 
   async function pickFolder() {
@@ -33,6 +43,7 @@ function ConversationSettings({ domains, showToast }: HostSettingsProps<'setting
       onWorkChange={change}
       onPickFolder={() => void pickFolder()}
       instructionsDraft={draft}
+      instructionsEditor={editor}
       onInstructionsDraftChange={(text) => setDraft(text, text !== undefined && text.trim() !== instructions.trim() ? '自定义指令' : undefined)}
       onSaveInstructions={async (text) => {
         const result = await settle(() => domains.settings.saveInstructions({ text }))

@@ -1,4 +1,4 @@
-import { useContext, useState } from 'react'
+import { useContext, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import symbolDark from '../../assets/brand/symbol-dark.svg'
 import symbolStandard from '../../assets/brand/symbol-standard.svg'
@@ -58,6 +58,7 @@ export type RequiredUpdateState =
   | { status: 'failed'; message: string; failedStep?: 'install' }
 
 interface RequiredUpdateDialogProps {
+  children?: ReactNode
   version: string
   state: RequiredUpdateState
   dark: boolean
@@ -69,7 +70,7 @@ interface RequiredUpdateDialogProps {
 }
 
 /** 这一版已经停用，不更新什么都用不了，所以关不掉；出路是更新或联系客服。 */
-export function RequiredUpdateDialog({ version, state, dark, pending, needsSystemInstaller, onDownload, onRestart, onSupport }: RequiredUpdateDialogProps) {
+export function RequiredUpdateDialog({ version, state, dark, pending, needsSystemInstaller, onDownload, onRestart, onSupport, children }: RequiredUpdateDialogProps) {
   const install = state.status === 'ready' || (state.status === 'failed' && state.failedStep === 'install')
   const action = install
     ? needsSystemInstaller ? '打开安装窗口' : state.status === 'failed' ? '重新安装' : '重启更新'
@@ -92,6 +93,7 @@ export function RequiredUpdateDialog({ version, state, dark, pending, needsSyste
         </div>
       )}
       {state.status === 'failed' && <FailureLine message={state.message} />}
+      {children}
     </SettingsSubdialog>
   )
 }

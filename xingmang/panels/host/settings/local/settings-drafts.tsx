@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from 'react'
-import { useUnsavedText } from '../../../pages/shared/unsaved-text'
+import { useUnsavedText, type DraftEditor } from '../../../pages/shared/unsaved-text'
 
 type DraftName = 'instructions' | 'display-name'
 interface Draft {
@@ -9,13 +9,31 @@ interface Draft {
 
 type Drafts = Readonly<Partial<Record<DraftName, Draft>>>
 
-const DraftContext = createContext<{ readonly drafts: Drafts; update(change: (current: Drafts) => Drafts): void }>({ drafts: {}, update: () => undefined })
+interface SettingsDraftState {
+  readonly drafts: Drafts
+  readonly editor: DraftEditor | null
+  update(change: (current: Drafts) => Drafts): void
+}
+
+interface SettingsDraftsProps {
+  children: ReactNode
+  onEditingChange?(editing: boolean): void
+  onResumeInstructions?(): void
+}
+
+const DraftContext = createContext<SettingsDraftState>({ drafts: {}, editor: null, update: () => undefined })
 
 /** 改到一半去看别的页，回来还在。设置关掉、换了人就没了；字多的那一样给个名字，关之前先问一句。 */
-export function SettingsDrafts({ children, onEditingChange }: { children: ReactNode; onEditingChange?(editing: boolean): void }) {
+export function SettingsDrafts({ children, onEditingChange, onResumeInstructions }: SettingsDraftsProps) {
   const [drafts, setDrafts] = useState<Drafts>({})
-  const unsaved = Object.values(drafts).find((draft) => draft?.unsaved !== undefined)?.unsaved
-  useUnsavedText(unsaved ?? '', unsaved !== undefined)
+  const [editor, setEditor] = useState<DraftEditor | null>(null)
+  const unsaved = Object.values(drafts).find((draft) => draft?.unsaved !== undefined)
+  // 修改过程中可能暂时和原文一样，等客户关掉或保存编辑框再结束这次确认。
+  const instructions = editor !== null || (unsaved !== undefined && unsaved === drafts.instructions)
+  useUnsavedText(instructions ? '自定义指令' : unsaved?.unsaved ?? '', unsaved !== undefined || editor !== null, false, instructions ? setEditor : undefined)
+  useLayoutEffect(() => {
+    if (editor) onResumeInstructions?.()
+  }, [editor, onResumeInstructions])
   // 切到设置里的别页也还在编辑。外壳只需要知道是不是该等，不需要拿走草稿。
   const editing = drafts['display-name'] !== undefined || unsaved !== undefined
   useLayoutEffect(() => {
@@ -23,12 +41,12 @@ export function SettingsDrafts({ children, onEditingChange }: { children: ReactN
     onEditingChange(true)
     return () => onEditingChange(false)
   }, [editing, onEditingChange])
-  const value = useMemo(() => ({ drafts, update: setDrafts }), [drafts])
+  const value = useMemo(() => ({ drafts, editor, update: setDrafts }), [drafts, editor])
   return <DraftContext value={value}>{children}</DraftContext>
 }
 
-export function useSettingsDraft(name: DraftName): [string | undefined, (draft: string | undefined, unsaved?: string) => void] {
-  const { drafts, update } = useContext(DraftContext)
+export function useSettingsDraft(name: DraftName): [string | undefined, (draft: string | undefined, unsaved?: string) => void, DraftEditor | null] {
+  const { drafts, editor, update } = useContext(DraftContext)
   const draft = drafts[name]
   const change = useCallback((text: string | undefined, unsaved?: string) => {
     update((current) => {
@@ -37,5 +55,5 @@ export function useSettingsDraft(name: DraftName): [string | undefined, (draft: 
       return { ...current, [name]: text === undefined ? undefined : { text, unsaved } }
     })
   }, [name, draft, update])
-  return [draft?.text, change]
+  return [draft?.text, change, name === 'instructions' ? editor : null]
 }

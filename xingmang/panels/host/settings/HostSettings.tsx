@@ -33,7 +33,7 @@ export function HostSettingsDialog({ pages: readyPages, open, authenticated, acc
   const inSettings = new Set(settingsFeatures(pages))
   const sections = new Set([...props.openFeatures].filter((feature) => inSettings.has(feature) || !sectionFeatures.has(feature)))
   return (
-    <SettingsDrafts key={accountKey} onEditingChange={onEditingChange}><SettingsDialog
+    <SettingsDrafts key={accountKey} onEditingChange={onEditingChange} onResumeInstructions={open.section === 'conversation' ? undefined : () => props.openSection('conversation')}><SettingsDialog
       section={open.section}
       openFeatures={sections}
       onlySections={authenticated ? undefined : new Set(pages.map(({ section }) => section))}
