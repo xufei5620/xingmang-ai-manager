@@ -4,7 +4,7 @@ import { resolve } from 'node:path'
 import { preprocessCSS, resolveConfig } from 'vite'
 
 // 在正式页面里打开消息，列表和公告正文只来自这里的假主程序。
-function installMessageHost(platform) {
+function installMessageHost({ platform, remote }) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const service = (methods) => new Proxy({ subscribe: quiet, ...methods }, {
@@ -16,6 +16,7 @@ function installMessageHost(platform) {
   }
   const common = { category: 'announcement', detail: '', at: new Date().toISOString(), unread: true }
   const items = [
+    ...(remote ? [{ ...common, id: 'r', title: '手机遥控已打开', detail: '可以在右下角图标里关掉', source: 'settings', target: { kind: 'notice' } }] : []),
     { ...common, id: 's', title: '隐私提醒', source: 'settings', target: { kind: 'settings', section: 'privacy' } },
     { ...common, id: 'a', title: '示例通知', source: 'announcements', target: { kind: 'announcement', announcementId: 'a' } },
   ]
@@ -83,7 +84,7 @@ export default function register({ check, open, visit }) {
     assert.equal(await button.isDisabled(), true)
   })
 
-  function checkHost(name, platform, run) {
+  function checkHost(name, platform, run, remote = false) {
     check(name, async (shared) => {
       const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
       const errors = []
@@ -94,7 +95,7 @@ export default function register({ check, open, visit }) {
           const local = url.hostname === '127.0.0.1' && (route.request().isNavigationRequest() || url.origin === new URL(page.url()).origin)
           return local ? route.continue() : route.abort()
         })
-        await page.addInitScript(installMessageHost, platform)
+        await page.addInitScript(installMessageHost, { platform, remote })
         await visit(page, '/xingmang/panels/host/index.html', 'button[aria-label^="消息，"]')
         await run(page)
         assert.deepEqual(errors, [])
@@ -179,6 +180,20 @@ export default function register({ check, open, visit }) {
     await page.locator('.app-center-body').waitFor({ timeout: 3000 })
     assert.equal(await center.count(), 0)
   })
+
+  checkHost('a remote notice tells where to turn it off and marks read without leaving messages', 'windows', async (page) => {
+    await page.getByRole('button', { name: '消息，3 条未读' }).click()
+    await page.getByText('可以在右下角图标里关掉', { exact: true }).waitFor()
+    await page.getByRole('button', { name: '查看全部消息' }).click()
+    const row = page.locator('.message-center-row').filter({ hasText: '手机遥控已打开' })
+    await row.getByText('可以在右下角图标里关掉', { exact: true }).waitFor()
+    await row.click()
+    await page.getByRole('button', { name: '消息，2 条未读' }).waitFor()
+    assert.equal(await row.isVisible(), true)
+    assert.equal(await row.getByRole('img', { name: '未读' }).count(), 0)
+    await page.getByRole('radio', { name: '公告' }).click()
+    assert.deepEqual(await page.locator('.message-center-row b').allTextContents(), ['示例通知'])
+  }, true)
 
   checkHost('closing privacy settings returns to the page behind the bell or the message center', 'macos', async (page) => {
     await page.getByRole('button', { name: '应用中心' }).click()

@@ -218,6 +218,9 @@ export function createSettingsRuntime(
       return state ? state.preferences.privacy?.anonymousUsage !== false : null
     },
   })
+  const stopRemoteNotices = hostOptions.codexRemote?.watchAutoStartNotice((notice) => {
+    messages.setRemoteNotice(notice, environment.platform)
+  })
 
   function emit(): void {
     messages.refresh()
@@ -341,8 +344,9 @@ export function createSettingsRuntime(
     },
     messages,
     toolNoticed: () => messages.refresh(),
-    accountChanged: ({ userChanged }) => { if (userChanged) messages.forget() },
+    accountChanged: ({ userChanged, previous }) => { if (userChanged) messages.forget(previous !== null) },
     dispose() {
+      stopRemoteNotices?.()
       unsubscribePlatform?.()
       unsubscribePlatform = null
       messages.dispose()
