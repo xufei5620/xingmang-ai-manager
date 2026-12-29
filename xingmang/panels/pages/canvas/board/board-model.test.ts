@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  connectionProblem, connectionTarget, positionNewNode,
   addNodes, boundsOf, bringNodes, canConnect, connect, createNode, fitView, groupNodes, layoutEdges, linkedTexts, moveNodes, nearestNode, nodeRect, nodesInRect, overlaps, pasteNodes, pickNodes, placePictures, rectBetween,
   limitText, maximumEdges, maximumNodes, maximumNodeText, referencesOf, regroup, removeNodes, resizeNode, restoreNodes, savedDocument, textHeight, titleHeight, toBoard, zoomAt, zoomLabel, type BoardDocument, type BoardNode,
 } from './board-model'
@@ -95,6 +96,64 @@ describe('board editing', () => {
     expect(canConnect(chain, 'c', 'a')).toBe(false)
     expect(canConnect(grouped, 'b', 'g')).toBe(false)
     expect(connect(chain, 'ca', 'c', 'a')).toBe(chain)
+  })
+
+  it('allows text to text and explains rejected connections without changing the board', () => {
+    const board = addNodes(chain, [node('more', 200, 200, { kind: 'text' })], [])
+    expect(connect(board, 'n', 'note', 'more').edges.at(-1)).toEqual({ id: 'n', from: 'note', to: 'more' })
+    expect(connectionProblem(chain, 'a', 'b')).toContain('已经连')
+    expect(connectionProblem(chain, 'a', 'a')).toContain('自己')
+    expect(connectionProblem(chain, 'c', 'a')).toContain('绕圈')
+    expect(connectionProblem(groupNodes(chain, 'g', new Set(['a'])), 'b', 'g')).toContain('分组')
+    expect(connectionProblem({ ...chain, edges: Array(maximumEdges).fill(chain.edges[0]) }, 'a', 'c')).toContain(String(maximumEdges))
+  })
+
+  it('snaps within twelve screen pixels on every side at any board scale', () => {
+    const item = node('target', 0, 0)
+    for (const scale of [.25, 1, 2.5]) {
+      const near = 11 / scale
+      for (const point of [{ x: -near, y: 50 }, { x: 100 + near, y: 50 }, { x: 50, y: -near }, { x: 50, y: 100 + near }]) {
+        expect(connectionTarget([item], point, scale)).toBe(item)
+      }
+      expect(connectionTarget([item], { x: 50, y: 100 + 13 / scale }, scale)).toBeUndefined()
+    }
+  })
+
+  it('snaps to the adjacent box even when the source is closer or wins a tie', () => {
+    const source = node('source', 0, 0)
+    const target = node('target', 124, 0)
+    for (const [scale, x] of [[1, 112], [.8, 110], [.25, 104]]) {
+      expect(connectionTarget([target, source], { x, y: 50 }, scale, source.id)).toBe(target)
+    }
+    expect(connectionTarget([source, target], { x: 105, y: 50 }, 1, source.id)).toBeUndefined()
+  })
+
+  it('still hits the source inside its box even beside a touching node', () => {
+    const source = node('source', 0, 0)
+    const below = node('below', 0, 100)
+    expect(connectionTarget([source, below], { x: 50, y: 99 }, .25, source.id)).toBe(source)
+    expect(connectionTarget([source, below], { x: 50, y: 101 }, .25, source.id)).toBe(below)
+  })
+
+  it('prefers the nearest box, the topmost on ties and group backgrounds last', () => {
+    const left = node('left', 0, 0)
+    const right = node('right', 110, 0)
+    const group = node('g', 0, 0, { kind: 'group', width: 300 })
+    const nodes = [left, right, group]
+    expect(connectionTarget(nodes, { x: 102, y: 50 }, 1)).toBe(left)
+    expect(connectionTarget(nodes, { x: 105, y: 50 }, 1)).toBe(right)
+    expect(connectionTarget(nodes, { x: 111, y: 50 }, 1)).toBe(right)
+    expect(connectionTarget(nodes, { x: 250, y: 50 }, 1)).toBe(group)
+  })
+
+  it('finds visible space on a panned board even when only an exact fit remains', () => {
+    const area = { x: -700, y: 800, width: 300, height: 200 }
+    const existing = [node('left', -700, 800, { height: 175 }), node('top', -600, 800, { width: 200 }), node('right', -500, 900)]
+    const placed = positionNewNode(existing, node('text', -600, 850, { kind: 'text' }), area)
+    expect(nodeRect(placed)).toEqual({ x: -600, y: 900, width: 100, height: 100 })
+    const full = [...existing, placed]
+    const next = positionNewNode(full, node('new', -600, 850), area)
+    expect(full.some((other) => overlaps(nodeRect(other), nodeRect(next)))).toBe(false)
   })
 
   it('copies nodes with the lines between them but not the unfinished generation', () => {
