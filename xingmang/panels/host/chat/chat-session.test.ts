@@ -3441,6 +3441,73 @@ describe('the conversation list', () => {
     return { ...opened, all, listConversations, remove, shown: () => opened.session.getState().list.items.map(({ conversationId }) => conversationId) }
   }
 
+  it('keeps the failed page for an explicit retry even if the end stays visible', async () => {
+    const { session, all, listConversations, shown } = await openPaged(101)
+    const firstPage = shown()
+    listConversations.mockRejectedValueOnce(new Error('failed to read page'))
+    await session.loadMore()
+    expect(shown()).toEqual(firstPage)
+    await session.loadMore()
+    expect(listConversations).toHaveBeenCalledTimes(2)
+    expect(session.getState().list).toMatchObject({ status: 'ready', nextCursor: 'talk-50', loadingMore: false, loadMoreFailed: true })
+
+    listConversations.mockResolvedValueOnce(uiErr('INVALID_INPUT', '操作未完成，请重试。') as never)
+    await Promise.all([session.loadMore('retry'), session.loadMore('retry')])
+    await session.loadMore()
+    expect(listConversations).toHaveBeenCalledTimes(3)
+    expect(shown()).toEqual(firstPage)
+    expect(session.getState().list.loadMoreFailed).toBe(true)
+
+    await session.loadMore('retry')
+    expect(listConversations.mock.calls.slice(1).map(([input]) => input?.cursor)).toEqual(['talk-50', 'talk-50', 'talk-50'])
+    expect(shown()).toHaveLength(100)
+    await session.loadMore()
+    expect(shown()).toEqual(all.map(({ conversationId }) => conversationId))
+    expect(session.getState().list.loadMoreFailed).toBeFalsy()
+  })
+
+  it.each(['before', 'during'])('ignores a page failure started %s a refresh while a newer page is pending', async (when) => {
+    const { session, listConversations, shown } = await openPaged(60)
+    let fail!: () => void
+    let resume!: () => void
+    const refresh = when === 'during' ? session.reloadList() : undefined
+    listConversations.mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error('old page')) }))
+    const old = session.loadMore()
+    await (refresh ?? session.reloadList())
+    const readPage = listConversations.getMockImplementation()!
+    const pending = new Promise<void>((resolve) => { resume = resolve })
+    listConversations.mockImplementationOnce(async input => {
+      await pending
+      return readPage(input)
+    })
+    const fresh = session.loadMore()
+    fail()
+    await old
+    expect(session.getState().list.loadingMore).toBe(true)
+    expect(session.getState().list.loadMoreFailed).toBeFalsy()
+    await session.loadMore()
+    expect(listConversations).toHaveBeenCalledTimes(4)
+    resume()
+    await fresh
+    expect(shown()).toHaveLength(60)
+  })
+
+  it('discards a failed page after a different account signs in', async () => {
+    const { session, listConversations } = await openPaged(60)
+    let fail!: () => void
+    listConversations.mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error('old account')) }))
+    const old = session.loadMore()
+    listConversations.mockResolvedValueOnce(uiOk({ items: [], nextCursor: null, hasMore: false }) as never)
+    session.signIn('xm:8')
+    await settle()
+    fail()
+    await old
+    await session.loadMore('retry')
+    expect(session.getState().list).toMatchObject({ status: 'ready', items: [], nextCursor: null, loadingMore: false })
+    expect(session.getState().list.loadMoreFailed).toBeFalsy()
+    expect(listConversations).toHaveBeenCalledTimes(3)
+  })
+
   it('still reads the older conversations after the one paging continues from is removed', async () => {
     const { session, all, remove, shown } = await openPaged(60)
     remove('talk-50')

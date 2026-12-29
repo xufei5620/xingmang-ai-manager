@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { allFeatures } from '../../fixtures/open-features'
 import { conversationScenarios } from '../../fixtures/conversation'
 import { ConversationPreview } from '../../fixtures/ConversationPreview'
+import { questionScenarios } from '../../fixtures/questions'
 import { formatDuration, formatFileSize, iconForFile, revealHidden } from './format'
 import { Markdown } from './Markdown'
 
@@ -29,6 +30,17 @@ describe('the conversation page', () => {
     expect(render('对话状态06_正在回答')).toContain('aria-label="停止"')
     expect(render('对话状态06_正在回答')).not.toContain('aria-label="发送"')
     expect(render('对话状态08_回答完成')).toContain('aria-label="发送"')
+  })
+
+  it.each([
+    { scenario: questionScenarios.AI提问01_单选, actions: ['跳过', '提交'] },
+    { scenario: conversationScenarios.对话状态12_批准运行命令, actions: ['拒绝', '允许一次'] },
+    { scenario: conversationScenarios.对话状态41_计划待确认, actions: ['继续完善', '开始执行'] },
+  ])('shows stop progress and disables $actions while a prompt is stopping', ({ scenario, actions }) => {
+    const html = renderToStaticMarkup(<ConversationPreview scenario={{ ...scenario, detail: { ...scenario.detail, runState: 'stopping' } }} openFeatures={allFeatures} onNotify={() => undefined} />)
+    const disabled = html.match(/<button[^>]* disabled=""[^>]*>.*?<\/button>/g) ?? []
+    expect(disabled.map(button => button.replace(/<[^>]+>/g, ''))).toEqual(expect.arrayContaining(['正在停止', ...actions]))
+    expect(html).not.toContain('正在提交')
   })
 
   it('lets the customer change models and explicitly retry a message rejected before dispatch', () => {

@@ -331,16 +331,16 @@ export function ConversationPage(props: ConversationPageProps) {
   }, [openedId])
 
   const folder = detail && !detail.projectFolder.isDefaultWorkspace ? { name: detail.projectFolder.displayName, onOpen: actions.onOpenFolder } : undefined
-  const busy = promptId !== undefined && (props.answeringRequestId === promptId || stopping)
+  const promptActions = { busy: promptId !== undefined && props.answeringRequestId === promptId, stopping, onStop: composer.onStop }
 
   // 更早的还没读，或本轮改动记录不全，都不能当作没改过。
   const hasPanel = props.header !== undefined && (changes.items.length > 0 || !changes.complete || hasEarlier)
 
   function drawFooter(): ReactNode {
     if (!detail) return undefined
-    if (request?.kind === 'permission') return <ApprovalCard key={request.requestId} approval={request.approval} {...identity} busy={busy} onOpenFolder={actions.onOpenFolder} onStop={composer.onStop} onDeny={() => actions.onApproval(request.requestId, 'deny')} onAllow={() => actions.onApproval(request.requestId, 'allow-once')} />
-    if (request?.kind === 'plan') return <PlanCard key={request.requestId} folder={folder} busy={busy} onStop={composer.onStop} onRefine={() => actions.onPlanDecision(request.requestId, 'continue-refining')} onExecute={() => actions.onPlanDecision(request.requestId, 'start-execution')} />
-    if (request?.kind === 'question') return <QuestionCard key={request.requestId} questions={request.questions} providerName={provider.name} resumes={request.replyAsMessage} busy={busy} onStop={composer.onStop} onSubmit={(response) => actions.onQuestion(request.requestId, response)} />
+    if (request?.kind === 'permission') return <ApprovalCard key={request.requestId} approval={request.approval} {...identity} {...promptActions} onOpenFolder={actions.onOpenFolder} onDeny={() => actions.onApproval(request.requestId, 'deny')} onAllow={() => actions.onApproval(request.requestId, 'allow-once')} />
+    if (request?.kind === 'plan') return <PlanCard key={request.requestId} folder={folder} {...promptActions} onRefine={() => actions.onPlanDecision(request.requestId, 'continue-refining')} onExecute={() => actions.onPlanDecision(request.requestId, 'start-execution')} />
+    if (request?.kind === 'question') return <QuestionCard key={request.requestId} questions={request.questions} providerName={provider.name} resumes={request.replyAsMessage} {...promptActions} onSubmit={(response) => actions.onQuestion(request.requestId, response)} />
     if (reopened) {
       const { requestId, questions } = reopened
       return (

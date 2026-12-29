@@ -18,6 +18,7 @@ export interface QuestionCardProps {
   /** 停下来过、答完要接着跑的，按钮写“回答并继续”。 */
   resumes?: boolean
   busy?: boolean
+  stopping?: boolean
   /** 按钮左边再放一样东西，例如 Bot 的“以后按此处理”。 */
   children?: ReactNode
   initialAnswers?: QuestionAnswers
@@ -34,7 +35,8 @@ const advanceMilliseconds = 260
  * AI 停下来问的问题，占的是输入框的位置。什么都不替客户选；没答的如实说没答。
  * 一次提问一张，换一条提问时要换 key。
  */
-export function QuestionCard({ questions, providerName, owner, mode = 'waiting', resumes, busy, children, initialAnswers = {}, initialIndex = 0, onSubmit, onStop, onCancel }: QuestionCardProps) {
+export function QuestionCard({ questions, providerName, owner, mode = 'waiting', resumes, busy: submitting, stopping, children, initialAnswers = {}, initialIndex = 0, onSubmit, onStop, onCancel }: QuestionCardProps) {
+  const busy = submitting || stopping
   const [answers, setAnswers] = useState(initialAnswers)
   const [index, setIndex] = useState(initialIndex)
   const [revealed, setRevealed] = useState(false)
@@ -122,7 +124,7 @@ export function QuestionCard({ questions, providerName, owner, mode = 'waiting',
     }
   }
 
-  const submitLabel = next !== undefined ? '下一题' : busy ? '正在提交' : mode === 'late' ? '发送' : resumes ? '回答并继续' : '提交'
+  const submitLabel = next !== undefined ? '下一题' : submitting && !stopping ? '正在提交' : mode === 'late' ? '发送' : resumes ? '回答并继续' : '提交'
   const inputProps = { value: text, autoComplete: 'off', maxLength: 2_000, readOnly: busy, onChange: (event: { target: { value: string } }) => write(event.target.value) }
   return (
     <div ref={card} className="conversation-prompt question" role="group" aria-labelledby={titleId} tabIndex={-1} onKeyDown={onKeyDown}>
@@ -165,11 +167,11 @@ export function QuestionCard({ questions, providerName, owner, mode = 'waiting',
         </>
       )}
       <div className="conversation-prompt-actions">
-        {mode === 'late' ? <Button variant="quiet" onClick={onCancel}>取消</Button> : <Button variant="quiet" onClick={onStop}><i className="conversation-stop-mark" />停止</Button>}
+        {mode === 'late' ? <Button variant="quiet" onClick={onCancel}>取消</Button> : <Button variant="quiet" disabled={stopping} onClick={onStop}><i className="conversation-stop-mark" />{stopping ? '正在停止' : '停止'}</Button>}
         <span className="xm-spacer" />
         {children}
-        {mode === 'waiting' && !question.required && <Button variant="quiet" aria-disabled={busy || undefined} onClick={skip}>跳过</Button>}
-        <Button variant="primary" disabled={!answered} aria-disabled={busy || undefined} onClick={submit}>{submitLabel}</Button>
+        {mode === 'waiting' && !question.required && <Button variant="quiet" disabled={stopping} aria-disabled={submitting || undefined} onClick={skip}>跳过</Button>}
+        <Button variant="primary" disabled={!answered || stopping} aria-disabled={submitting || undefined} onClick={submit}>{submitLabel}</Button>
       </div>
     </div>
   )
