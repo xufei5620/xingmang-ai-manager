@@ -192,12 +192,49 @@ function hasDuplicateFields(text) {
   return false
 }
 
-// 状态文件里会有的字段，跟客户端 electron/service-status.ts 读的那些一致，加上两份签名。
-const STATUS_FIELDS = new Set([
-  'updatedAt', 'maintenance', 'badVersions', 'badVersionPlatforms', 'rollout', 'minimumVersion', 'minimumVersionPlatforms',
-  'toolRouteRewrite', 'accountGroups', 'cliModels', 'knownIssues', 'paymentMethodsOff', 'featuresOff', 'switchesUpdatedAt',
-  'serviceSwitchesSignature', SIGNATURE_FIELD,
-])
+function statusTime(value) {
+  return typeof value === 'string' && /^\d{4}-\d\d-\d\dT/.test(value) && Number.isFinite(Date.parse(value))
+}
+
+function validStatusEntries(value, names, check) {
+  if (!isRecord(value)) return false
+  const present = names.filter(name => Object.hasOwn(value, name))
+  return present.length > 0 && present.every(name => check(value[name], name))
+}
+
+function validModelHints(models, tool) {
+  return validStatusEntries(models, CLI_MODEL_FIELDS, (value, field) => {
+    if (field === 'default') return cliModelName(tool, value)
+    const limit = field === 'previous' ? MAX_PREVIOUS_CLI_MODELS : MAX_RETIRED_CLI_MODELS
+    return Array.isArray(value) && value.length <= limit && value.every(name => cliModelName(tool, name))
+  })
+}
+
+// 服务报错也可能带 updatedAt 或 maintenance。只认字段名会把这种响应当成「没有撤回」。
+// 这里只核对文件的结构，不要求旧版已有签名，也不把过期的维护通知当成坏文件。
+const statusFieldChecks = {
+  updatedAt: statusTime,
+  maintenance: value => isRecord(value) && typeof value.active === 'boolean'
+    && (value.message === undefined || typeof value.message === 'string')
+    && (value.until === undefined || statusTime(value.until)),
+  rollout: value => isRecord(value) && clientVersion(value.version)
+    && Number.isFinite(value.percent) && value.percent >= 0 && value.percent <= 100
+    && (value.platforms === undefined || validReleasePlatforms(value.platforms)),
+  minimumVersion: value => PLAIN_VERSION.test(clientVersion(value)),
+  minimumVersionPlatforms: (value, status) => status.minimumVersion !== undefined && validReleasePlatforms(value),
+  toolRouteRewrite: value => value === 'merge' || value === 'targeted',
+  accountGroups: value => validStatusEntries(value, ACCOUNT_GROUP_ROLES, (names, role) =>
+    Array.isArray(names) && names.length > 0 && names.length <= MAX_GROUP_CANDIDATES && names.every(name => groupName(role, name))),
+  cliModels: value => validStatusEntries(value, CLI_MODEL_TOOLS, validModelHints),
+  knownIssues: value => Array.isArray(value) && readKnownIssues(value).size === value.length,
+  paymentMethodsOff: value => Array.isArray(value) && readPaymentMethodsOff(value).size === value.length,
+  featuresOff: value => Array.isArray(value) && readFeaturesOff(value).size === value.length,
+  switchesUpdatedAt: statusTime,
+  serviceSwitchesSignature: value => typeof value === 'string',
+  [SIGNATURE_FIELD]: value => value === null || typeof value === 'string',
+}
+const STATUS_FIELDS = new Set(['badVersions', 'badVersionPlatforms', ...Object.keys(statusFieldChecks)])
+const STATUS_METADATA = new Set(['updatedAt', 'switchesUpdatedAt', 'serviceSwitchesSignature', SIGNATURE_FIELD])
 
 // 只有发布流程需要据此断言某个版本「从未撤回」。保留空对象、扩展字段和嵌套的维护通知，
 // 但不能把服务报错、解码损坏或相互矛盾的记录当成空名单。错误不携带远端内容。
@@ -212,18 +249,35 @@ function parseReleaseWithdrawals(input) {
   } catch {
     throw unreadable
   }
-  if (status.success === false || status.ok === false ||
-      Object.keys(status).some(key => /^(?:errors?|error_?(?:code|message|description)|status(?:_?code)?|code|message)$/i.test(key))) {
+  const fields = Object.keys(status)
+  if (!fields.length) return []
+  if (fields.some(key => /^(?:errors?|error_?(?:code|message|description)|status(?:_?code)?|code|message|msg|detail|title|reason|result|success|ok)$/i.test(key))) {
     throw unreadable
   }
-  // 报错的写法列不完。空对象是合法的「什么都没有」；有内容却一个认识的字段都没有，就不是状态文件。
-  const fields = Object.keys(status)
-  if (fields.length > 0 && !fields.some(key => STATUS_FIELDS.has(key))) throw unreadable
-  const { badVersions = [] } = status
-  if (!Array.isArray(badVersions) || badVersions.some(entry => !clientVersion(entry))) {
+  // 清空最后一项后会只剩更新时间和签名。陌生的响应即使也带了时间，仍不能拿来判定撤回。
+  if (!fields.some(key => STATUS_FIELDS.has(key) && !STATUS_METADATA.has(key))
+    && !(status.updatedAt !== undefined && fields.every(key => key === 'updatedAt' || key === SIGNATURE_FIELD))) {
+    throw unreadable
+  }
+  const { badVersions = [], badVersionPlatforms } = status
+  const versions = Array.isArray(badVersions) ? badVersions.map(clientVersion) : null
+  if (!versions || versions.includes(null)) {
     throw new StatusInputError('service-status.json 的撤回名单格式不对')
   }
-  return badVersions.map(clientVersion)
+  if (badVersionPlatforms !== undefined) {
+    const listed = new Set(versions)
+    if (!isRecord(badVersionPlatforms) || !listed.size || Object.entries(badVersionPlatforms).some(([key, platforms]) =>
+      !listed.has(clientVersion(key)) || !validReleasePlatforms(platforms))) throw unreadable
+  }
+  try {
+    for (const [field, check] of Object.entries(statusFieldChecks)) {
+      if (Object.hasOwn(status, field) && !check(status[field], status)) throw unreadable
+    }
+  } catch {
+    // 复用的字段校验会在异常中带上输入，不能把远端原文带到发布日志里。
+    throw unreadable
+  }
+  return versions
 }
 
 /** 「mac-x64|linux」这样的平台表。写错直接报错：客户端遇到认不出的会当成对所有平台生效，发布者得当场知道。 */

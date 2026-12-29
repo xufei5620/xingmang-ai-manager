@@ -39,7 +39,7 @@ const offline = `
 set -euo pipefail
 gh() {
   case "$*" in
-    *matching-refs*) if [[ "$FAULT" != substitute* ]]; then echo "refs/tags/v$PACKAGE_VERSION commit $SHIPPED_SHA"; fi ;;
+    *matching-refs*) if [[ "$FAULT" != substitute* || "$KEEP_TAG" == yes ]]; then echo "refs/tags/v$PACKAGE_VERSION commit $SHIPPED_SHA"; fi ;;
     *'--method POST'*) echo 'create tag' >> operations ;;
     *) return 90 ;;
   esac
@@ -114,7 +114,7 @@ function macManifest(version) {
   return YAML.stringify({ version, files, path: files[0].url, sha512: files[0].sha512, releaseNotes: '- 第一条\n- 第二条' })
 }
 
-function fixture(t, sites) {
+function fixture(t, sites, { keepTag = false } = {}) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'release-sites-'))
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }))
   const version = sites === 'xm' ? '1.0.0' : sites === 'api' ? '0.2.29' : '0.2.27'
@@ -156,7 +156,7 @@ function fixture(t, sites) {
         PATH: process.platform === 'win32' ? path.resolve(path.dirname(bash), '../usr/bin') : '/usr/bin:/bin',
         TEST_NODE: process.execPath.replaceAll('\\', '/'), SCRIPTS: __dirname.replaceAll('\\', '/'),
         HOME: cwd, RUNNER_TEMP: path.basename(temp),
-        SITES: sites, PACKAGE_VERSION: version, ROLLOUT: '20', FAULT: fault,
+        SITES: sites, PACKAGE_VERSION: version, ROLLOUT: '20', FAULT: fault, KEEP_TAG: keepTag ? 'yes' : 'no',
         OBJECT_PREFIX: publish.env.OBJECT_PREFIX, API_OBJECT_PREFIX: publish.env.API_OBJECT_PREFIX,
         PUBLIC_BASE: `https://updates.test/${prefixes.xm}`, API_PUBLIC_BASE: `https://updates.test/${prefixes.api}`,
         GITHUB_OUTPUT: 'out', GITHUB_STEP_SUMMARY: 'summary', GITHUB_REPOSITORY: 'test/fixture',
@@ -232,11 +232,38 @@ test('a failed installer readback stops before switching feeds and can be retrie
   job.verify()
 })
 
+for (const [selected, excluded, version] of [['xm', 'api', '1.0.0'], ['api', 'xm', '0.2.29']]) {
+  for (const keepTag of [true, false]) {
+    test(`stops a late withdrawal on ${excluded} before uploading ${selected} with a ${keepTag ? 'reserved' : 'missing'} tag`, needsBash, (t) => {
+      const job = fixture(t, selected, { keepTag })
+      const status = JSON.stringify({ badVersions: ['0.2.3', ` V${version} `] })
+      const result = job.substitute(excluded, 'service-status.json', status, 'before')
+      assert.equal(result.status, 1, result.output)
+      assert.match(result.output, /已.*撤回/)
+      assert.ok(result.output.includes(version))
+      assert.ok(result.operations.includes(`get before ${prefixes[excluded]}/service-status.json`))
+      assert.ok(!result.operations.includes('create tag'))
+      assert.deepEqual(result.writes, [])
+      assert.deepEqual(snapshot(job.feed(selected)), job.before[selected])
+    })
+  }
+  test(`reports a withdrawal first seen during the final check of ${excluded}`, needsBash, (t) => {
+    const job = fixture(t, selected, { keepTag: true })
+    const result = job.substitute(excluded, 'service-status.json', JSON.stringify({ badVersions: [version] }), 'after')
+    assert.equal(result.status, 1, result.output)
+    assert.match(result.output, /已.*撤回/)
+    assert.ok(result.writes.length > 0)
+    assert.ok(result.operations.indexOf(`get after ${prefixes[excluded]}/service-status.json`) > result.operations.indexOf(result.writes.at(-1)))
+  })
+}
+
 for (const phase of ['before', 'after']) {
   for (const [problem, excluded, name, bytes] of [
     ['Windows manifest in place of Mac', 'xm', 'latest-mac.yml', artifacts('xm', '0.2.28')['latest.yml']],
     ['Mac manifest in place of Windows', 'api', 'latest.yml', macManifest('0.2.27')],
     ['JSON error', 'api', 'service-status.json', '{"error":"Service Unavailable","code":503}'],
+    ['an error carrying a timestamp', 'api', 'service-status.json', '{"updatedAt":"2026-12-29T00:00:00Z","detail":"Service Unavailable"}'],
+    ['a malformed maintenance notice', 'xm', 'service-status.json', '{"maintenance":{"active":"Service Unavailable"}}'],
     ['duplicate withdrawals', 'xm', 'service-status.json', '{"badVersions":["0.2.29"],"bad\\u0056ersions":[]}'],
     ['invalid UTF-8', 'xm', 'service-status.json', Buffer.concat([Buffer.from('{"note":"'), Buffer.from([0xff]), Buffer.from('"}')])],
   ]) {
