@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { AccountDomainService, AccountSessionSnapshot } from '../../../core/index'
 import { useAccountLeave } from '../../app/account-leave'
 import { ReloginDialog } from '../../app/ReloginDialog'
@@ -7,6 +7,7 @@ import { describeSupportAfterRelogin, useSupportWarning } from '../../pages/acco
 import { buildLoginNetworkError } from '../../pages/login/login-state'
 import type { LoginErrorState } from '../../pages/login/types'
 import { readXingmangUiBridge } from '../bridge'
+import { useLatestRequest } from '../latest-request'
 import { useLoginNetworkDialog } from './LoginNetworkDialog'
 import { describeFailure } from './login-actions'
 
@@ -24,6 +25,8 @@ export interface HostReloginProps {
 
 export function HostRelogin({ account, name, accountLabel, onSignedIn, onTwoFactor, onForgotPassword, onSwitchAccount, onRestartApp }: HostReloginProps) {
   const [busy, setBusy] = useState(false)
+  const submitting = useRef(false)
+  const request = useLatestRequest()
   const [error, setError] = useState<LoginErrorState | null>()
   const network = useLoginNetworkDialog(readXingmangUiBridge()?.domains)
   const { pending } = useSupportWarning()
@@ -33,6 +36,7 @@ export function HostRelogin({ account, name, accountLabel, onSignedIn, onTwoFact
 
   // 原地续登不用问。去登录页后能改登别的账号，退出这一页前先提醒。
   function leave(proceed: () => void, switching = false) {
+    if (submitting.current) return
     guard(() => {
       if (pending) setLeaving({ proceed, switching })
       else proceed()
@@ -40,9 +44,15 @@ export function HostRelogin({ account, name, accountLabel, onSignedIn, onTwoFact
   }
 
   async function submit(loginPassword: string) {
+    if (submitting.current) return
+    submitting.current = true
+    const current = request.begin()
     setBusy(true)
     setError(undefined)
     const result = await account.reauthenticate({ loginPassword }).catch(() => undefined)
+    // 新会话的通知可能先关掉弹窗，随后才到的旧快照不能再交给外壳。
+    if (!current()) return
+    submitting.current = false
     setBusy(false)
     if (!result) {
       setError(typeof navigator !== 'undefined' && navigator.onLine === false

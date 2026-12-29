@@ -50,6 +50,18 @@ describe('login actions', () => {
     await expect(actions.onVerifyCode('123456', 'two-factor')).resolves.toMatchObject({ nextStep: 'in', error: { problemCode, field: 'pwd', highlightBox: false } })
   })
 
+  it.each(['BUSY', 'SERVER_ERROR', 'INVALID_CREDENTIALS', 'INVALID_INPUT', 'TWO_FACTOR_INVALID_CODE'] as const)(
+    'only marks the six-digit code as wrong for a rejected code (%s)', async (code) => {
+      const { actions, onSignedIn } = open({
+        submitTwoFactorCode: async () => ({ ok: false, error: { code, customerMessage: '验证失败', retryable: false } }),
+      })
+      const result = await actions.onVerifyCode('123456', 'two-factor')
+      expect(result.error?.field).toBe('c6')
+      expect(result.error?.highlightBox !== false).toBe(code === 'TWO_FACTOR_INVALID_CODE')
+      expect(onSignedIn).not.toHaveBeenCalled()
+    },
+  )
+
   it('signs in with the typed password', async () => {
     const login = vi.fn(async () => uiOk({ status: 'authenticated' as const, session }))
     const { actions, onSignedIn } = open({ login })

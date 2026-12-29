@@ -2,15 +2,19 @@ import assert from 'node:assert/strict'
 import { actionTimeoutMs } from '../harness.mjs'
 
 /** 正式登录入口只接假服务。切换线路只记下改了哪一项，不碰本机的设置。 */
-function installLoginNetworkBridge({ expired, diagnosis, withToast, twoFactor, delaySave }) {
+function installLoginNetworkBridge({ expired, diagnosis, withToast, twoFactor, delaySave, delayRelogin, addAccount }) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const unsupported = async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '暂不可用', retryable: false } })
   const accountListeners = new Set()
   const state = window.loginNetwork = {
     attempts: 0,
+    cancellations: 0,
     updates: [],
     verifications: [],
+    restore: (session) => {
+      for (const notify of accountListeners) notify({ type: 'session-changed', sessionRevision: session.sessionRevision, session })
+    },
     expire: () => {
       for (const notify of accountListeners) notify({ type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' } })
     },
@@ -36,18 +40,30 @@ function installLoginNetworkBridge({ expired, diagnosis, withToast, twoFactor, d
   window.xingmangUi = {
     account: {
       getSession: async () => ok({
-        authenticated: expired,
+        authenticated: Boolean(expired || addAccount),
         sessionRevision: 1,
-        account: expired ? { userId: 7, username: 'demo' } : null,
-        capabilities: { accountKind: 'xingmang', supportsPasswordLogin: true, supportsPasswordReset: true },
+        account: expired || addAccount ? { userId: 7, username: 'demo' } : null,
+        capabilities: { accountKind: 'xingmang', supportsPasswordLogin: true, supportsPasswordReset: true, supportsSavedAccountSwitch: addAccount },
         pendingTwoFactor: twoFactor ? { identifierHint: 'demo' } : null,
       }),
       getRememberedLogin: async () => ok({ identifier: null, hasStoredCredential: false }),
       getProfile: unsupported,
-      login,
-      reauthenticate: login,
+      listSavedAccounts: async () => ok([]),
+      login: addAccount ? async () => ok({ status: 'two-factor-required' }) : login,
+      reauthenticate: delayRelogin ? async () => {
+        state.attempts += 1
+        return new Promise((resolve) => { state.finishRelogin = resolve })
+      } : login,
+      cancelTwoFactorLogin: async () => {
+        state.cancellations += 1
+        return ok({})
+      },
       submitTwoFactorCode: async ({ twoFactorCode }) => {
         state.verifications.push(twoFactorCode)
+        if (addAccount && state.verifications.length === 1) {
+          await new Promise((resolve) => { state.finishVerification = resolve })
+          return { ok: false, error: { code: 'SERVER_ERROR', customerMessage: '服务暂时无法响应', retryable: true } }
+        }
         return twoFactorCode === '123456'
           ? { ok: false, error: { code: 'NETWORK_ERROR', customerMessage: diagnosis, retryable: true } }
           : { ok: false, error: { code: 'TWO_FACTOR_INVALID_CODE', customerMessage: '验证码不正确', retryable: false } }
@@ -77,7 +93,7 @@ export default function register({ check, open, visit }) {
       try {
         await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
         await page.addInitScript(installLoginNetworkBridge, { ...setup, diagnosis })
-        await visit(page, '/xingmang/panels/host/index.html', setup.expired ? '.composer' : '.login-form')
+        await visit(page, '/xingmang/panels/host/index.html', setup.expired || setup.addAccount ? '.composer' : '.login-form')
         if (setup.withToast) await page.locator('.xm-toast').waitFor()
         if (setup.expired) await page.evaluate(() => window.loginNetwork.expire())
         await run(page, diagnosis)
@@ -87,6 +103,77 @@ export default function register({ check, open, visit }) {
       }
     })
   }
+
+  checkLogin('slow relogin locks the password and all exits until the reply', { expired: true, delayRelogin: true }, async (page) => {
+    const dialog = page.getByRole('dialog', { name: '重新登录' })
+    const password = dialog.locator('input[type="password"]')
+    const submit = dialog.locator('button[type="submit"]')
+    const change = dialog.getByRole('button', { name: '切换账号' })
+    const forgot = dialog.getByRole('button', { name: '忘记密码？' })
+    await password.fill('fixture-password')
+    await password.press('Enter')
+    await page.waitForFunction(() => Boolean(window.loginNetwork.finishRelogin))
+    for (const control of [password, submit, change, forgot]) assert.equal(await control.isDisabled(), true)
+    assert.equal(await submit.innerText(), '正在登录')
+    await dialog.locator('form').evaluate((form) => form.requestSubmit())
+    assert.equal(await page.evaluate(() => window.loginNetwork.attempts), 1)
+    await page.evaluate(() => window.loginNetwork.finishRelogin({ ok: false, error: { code: 'BUSY', customerMessage: '请稍后再试', retryable: true } }))
+    await dialog.getByText('请稍后再试').waitFor()
+    for (const control of [password, submit, change, forgot]) assert.equal(await control.isEnabled(), true)
+    assert.equal(await password.inputValue(), 'fixture-password')
+    assert.equal(await submit.innerText(), '登录')
+  })
+
+  checkLogin('a late relogin result cannot replace a newer session after the prompt closes', { expired: true, delayRelogin: true }, async (page) => {
+    const dialog = page.getByRole('dialog', { name: '重新登录' })
+    await dialog.locator('input[type="password"]').fill('fixture-password')
+    await dialog.getByRole('button', { name: '登录', exact: true }).click()
+    await page.waitForFunction(() => Boolean(window.loginNetwork.finishRelogin))
+    await page.evaluate(async () => {
+      const { data } = await window.xingmangUi.account.getSession()
+      window.loginNetwork.restore({ ...data, sessionRevision: 4, account: { userId: 8, username: 'newer' } })
+    })
+    await dialog.waitFor({ state: 'detached' })
+    const current = page.getByRole('button', { name: /newer/ }).first()
+    await current.waitFor()
+    await page.evaluate(async () => {
+      const { data } = await window.xingmangUi.account.getSession()
+      window.loginNetwork.finishRelogin({ ok: true, data: { status: 'authenticated', session: { ...data, sessionRevision: 3 } } })
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    })
+    assert.equal(await current.isVisible(), true)
+  })
+
+  checkLogin('adding an account waits for two-factor verification and keeps the code on server errors', { addAccount: true }, async (page) => {
+    await page.getByRole('button', { name: /demo/ }).first().click()
+    await page.getByTitle('切换账号').click()
+    await page.getByRole('menuitem', { name: '添加账号' }).click()
+    await page.locator('[data-login-field="u"]').fill('member@example.test')
+    await page.locator('[data-login-field="pwd"]').fill('fixture-password')
+    await page.locator('.login-submit').click()
+    const input = page.getByRole('textbox', { name: '6 位验证码' })
+    const previous = page.getByRole('button', { name: '返回', exact: true })
+    const original = page.getByRole('button', { name: '返回 demo' })
+    await input.fill('654321')
+    await page.getByText('正在验证').waitFor()
+    for (const button of [original, previous]) {
+      assert.equal(await button.isDisabled(), true)
+      await button.evaluate((element) => element.click())
+    }
+    assert.equal(await page.evaluate(() => window.loginNetwork.cancellations), 0)
+    await page.evaluate(() => window.loginNetwork.finishVerification())
+    await page.getByText('服务暂时无法响应').waitFor()
+    assert.equal(await input.inputValue(), '654321')
+    assert.equal(await previous.isEnabled(), true)
+    assert.equal(await original.isEnabled(), true)
+    await page.getByRole('button', { name: '重试验证' }).click()
+    await page.getByText('验证码不正确').waitFor()
+    assert.equal(await input.inputValue(), '')
+    assert.deepEqual(await page.evaluate(() => window.loginNetwork.verifications), ['654321', '654321'])
+    await original.click()
+    await page.locator('.composer').waitFor()
+    assert.equal(await page.evaluate(() => window.loginNetwork.cancellations), 1)
+  })
 
   checkLogin('one held Enter or double click retries two-factor verification only once after a fast network failure', { twoFactor: true }, async (page, diagnosis) => {
     const input = page.getByRole('textbox', { name: '6 位验证码' })

@@ -44,6 +44,7 @@ export function ReloginDialog({ name, avatarUrl, accountLabel, draftNotice, erro
           icon="lock"
           label="密码"
           autoComplete="current-password"
+          disabled={busy}
           value={password}
           feedback={error ? {
             kind: 'error',
@@ -54,13 +55,13 @@ export function ReloginDialog({ name, avatarUrl, accountLabel, draftNotice, erro
               <ProblemCode code={problemCode} />
             </>,
           } : undefined}
-          action={<button type="button" className="xm-link" onClick={onForgotPassword}>忘记密码？</button>}
+          action={<button type="button" className="xm-link" disabled={busy} onClick={onForgotPassword}>忘记密码？</button>}
           onValueChange={setPassword}
         />
         <p>{draftNotice ?? '当前页面与未发送的内容会保留'}</p>
         <div className="xm-dialog-actions">
-          <Button onClick={onSwitchAccount}>切换账号</Button>
-          <Button variant="primary" type="submit">登录</Button>
+          <Button disabled={busy} onClick={onSwitchAccount}>切换账号</Button>
+          <Button variant="primary" type="submit" disabled={busy} aria-busy={busy || undefined}>{busy ? '正在登录' : '登录'}</Button>
         </div>
       </form>
       {children}
