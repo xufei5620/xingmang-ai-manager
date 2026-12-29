@@ -8,6 +8,7 @@ import {
 import type { SafeStorageLike } from './account-session-store'
 import { isSafeStorageUsable } from './safe-storage-backend'
 import { isRecord } from './input-guards'
+import { requireAccountRealm, requireRealmUserId, type RealmAccountOwner } from './realm-account'
 
 // Persists the "记住密码" login credential -- the identifier + password the
 // user asked the login dialog to keep. Same posture as account-session-store:
@@ -27,6 +28,14 @@ export interface PersistedAccountCredentials {
   version: 1
   identifier: string
   password: string
+  // Older readers accept extra fields in v1, but rebuild the account vault
+  // with just the most recent site for an identifier shared by both sites.
+  readonly owner?: RealmAccountOwner
+}
+
+function credentialOwner(value: unknown): RealmAccountOwner {
+  if (!isRecord(value)) throw new Error('无法确认记住的登录凭据。')
+  return { realmId: requireAccountRealm(value.realmId), userId: requireRealmUserId(value.userId) }
 }
 
 export function isPersistedAccountCredentials(value: unknown): value is PersistedAccountCredentials {
@@ -34,6 +43,9 @@ export function isPersistedAccountCredentials(value: unknown): value is Persiste
   if (value.version !== CURRENT_VERSION) return false
   if (typeof value.identifier !== 'string' || value.identifier.length === 0) return false
   if (typeof value.password !== 'string' || value.password.length === 0) return false
+  if (value.owner !== undefined) {
+    try { credentialOwner(value.owner) } catch { return false }
+  }
   return true
 }
 
@@ -84,42 +96,58 @@ export class AccountCredentialStore {
       if (content === null) return null
       const record = decodePersistedAccountCredentials(content, this.storage)
       if (!record) throw new Error()
-      return record
+      return purpose === 'profile' ? record : { version: record.version, identifier: record.identifier, password: record.password }
     } catch {
       if (purpose === 'profile') throw new Error('暂时无法确认是否已记住密码。')
       return null
     }
   }
 
-  save(identifier: string, password: string): Promise<void> {
+  async save(identifier: string, password: string, owner?: RealmAccountOwner): Promise<void> {
+    const captured = owner && credentialOwner(owner)
+    return this.enqueue(() => this.write({ version: CURRENT_VERSION, identifier, password, owner: captured }))
+  }
+
+  /** Only upgrade the exact legacy record that was checked. A queued save or
+   * clear wins, even if it used the same identifier on the same site. */
+  bindOwner(expected: PersistedAccountCredentials, confirm: () => Promise<RealmAccountOwner | null>): Promise<boolean> {
     return this.enqueue(async () => {
-      // 记住密码 stores the account password itself, so a plaintext backend is
-      // refused outright rather than downgraded to obfuscation.
-      if (!isSafeStorageUsable(this.storage)) return
-      const record: PersistedAccountCredentials = {
-        version: CURRENT_VERSION,
-        identifier,
-        password,
-      }
-      ensureSafeDataDirectory(path.dirname(this.filePath), FILE_LABEL)
-      await writeAtomicSafeUtf8File(
-        this.filePath,
-        encodePersistedAccountCredentials(record, this.storage),
-        FILE_LABEL,
-      )
+      const owner = await confirm()
+      if (!owner) return false
+      const current = await this.read('profile')
+      if (!current || current.owner || current.identifier !== expected.identifier || current.password !== expected.password) return false
+      // A read-only disk must not hide an otherwise verified credential.
+      await this.write({ ...current, owner: credentialOwner(owner) }).catch(() => undefined)
+      return true
     })
   }
 
-  clear(assertCurrent?: (identifier: string | null) => void | Promise<void>): Promise<void> {
+  private async write(record: PersistedAccountCredentials): Promise<void> {
+    // 记住密码 stores the account password itself, so a plaintext backend is
+    // refused outright rather than downgraded to obfuscation.
+    if (!isSafeStorageUsable(this.storage)) return
+    const encoded = encodePersistedAccountCredentials(record, this.storage)
+    // An upgrade must not turn a readable v1 file into an unreadable one.
+    if (encoded.length > MAX_FILE_BYTES || JSON.stringify(decodePersistedAccountCredentials(encoded, this.storage)) !== JSON.stringify(record)) {
+      throw new Error('无法安全保存记住的登录凭据。')
+    }
+    ensureSafeDataDirectory(path.dirname(this.filePath), FILE_LABEL)
+    await writeAtomicSafeUtf8File(this.filePath, encoded, FILE_LABEL)
+  }
+
+  clear(assertCurrent?: (identifier: string | null, owner?: RealmAccountOwner) => void | Promise<void>): Promise<void> {
     return this.enqueue(async () => {
       // A save already in the queue may replace the credential after the
       // profile checked ownership. Recheck inside the same queue as removal.
-      if (assertCurrent) await assertCurrent((await this.read())?.identifier ?? null)
+      if (assertCurrent) {
+        const current = await this.read('profile').catch(() => null)
+        await assertCurrent(current?.identifier ?? null, current?.owner)
+      }
       await removeSafeDataFile(this.filePath, FILE_LABEL)
     })
   }
 
-  private enqueue(operation: () => Promise<void>): Promise<void> {
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
     const next = this.writeQueue.then(operation, operation)
     this.writeQueue = next.then(() => undefined, () => undefined)
     return next
