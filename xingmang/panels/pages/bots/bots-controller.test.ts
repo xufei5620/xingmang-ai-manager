@@ -67,6 +67,30 @@ function shownBot(controller: ReturnType<typeof setUp>['controller']): Companion
 }
 
 describe('createBotsController', () => {
+  it('opens one custom picker and never replays a run or the old selection against its replacement', async () => {
+    const id = salesDoneBot.companionId
+    const folder = { folderId: 'new', displayName: '新销售表', allowed: true }
+    const files = salesDoneBot.files.map((file) => ({ ...file, selected: false }))
+    const replacement = { ...salesDoneBot, folder, files }
+    const { actions, calls, controller } = await openBot(salesDoneBot, {
+      updateSettings: async () => { await settle(); return ok(replacement) },
+      runNow: () => ok(salesDoneBot),
+      continueRun: () => ok(salesDoneBot),
+    })
+    await Promise.all([
+      actions.onChangeSettings(id, { chooseFolder: true }),
+      actions.onChangeSettings(id, { chooseFolder: true }),
+      actions.onChangeSettings(id, { folderId: salesDoneBot.folder!.folderId, selectedFileIds: [files[0]!.fileId] }),
+      actions.onRun(id),
+      actions.onContinue(id),
+    ])
+    expect(calls).toEqual([['updateSettings', { companionId: id, chooseFolder: true }]])
+    expect(shownBot(controller)).toEqual(replacement)
+    expect(await actions.onChangeSettings(id, { folderId: salesDoneBot.folder!.folderId, selectedFileIds: [files[0]!.fileId] })).toBe(false)
+    await actions.onChangeSettings(id, { folderId: folder.folderId, selectedFileIds: [files[1]!.fileId] })
+    expect(calls[1]).toEqual(['updateSettings', { companionId: id, folderId: 'new', selectedFileIds: [files[1]!.fileId] }])
+  })
+
   it('never queues paid work for a folder the customer has not seen yet', async () => {
     const { actions, names } = await openBot(tidyBot, {
       chooseTidyFolder: async () => { await settle(); return ok({ ...tidyBot, folder: { folderId: 'next', displayName: '新文件夹', allowed: true } }) },

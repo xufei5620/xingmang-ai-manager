@@ -33,17 +33,19 @@ export interface SettingsChange {
   readonly schedule?: CompanionSchedule
   readonly scheduleEnabled?: boolean
   readonly ai?: CompanionAiFamily
+  readonly chooseFolder?: true
+  readonly folderId?: string
+  readonly selectedFileIds?: ReadonlyArray<string>
   readonly folderAllowed?: boolean
   readonly webAllowed?: boolean
   readonly removeSiteId?: string
   readonly addSite?: string
 }
 
-export interface DraftChange extends Omit<SettingsChange, 'scheduleEnabled'> {
+export interface DraftChange extends Omit<SettingsChange, 'scheduleEnabled' | 'chooseFolder' | 'folderId'> {
   readonly name?: string
   readonly avatar?: CompanionAvatar
   readonly description?: string
-  readonly selectedFileIds?: ReadonlyArray<string>
 }
 
 export interface NewsChange {

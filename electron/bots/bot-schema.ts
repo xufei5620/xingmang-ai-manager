@@ -314,9 +314,10 @@ export function serializeStoredBot(bot: StoredBot): string {
 }
 
 /** 读不懂的一律不认，也不猜着修。 */
-export function parseStoredBot(content: string): StoredBot | null {
+export function parseStoredBot(content: string): StoredBot | 'newerVersion' | null {
   try {
     const value: unknown = JSON.parse(content)
+    if (isRecord(value) && typeof value.version === 'number' && Number.isSafeInteger(value.version) && value.version > 1) return 'newerVersion'
     if (!isBot(value) && !isConfiguredPreset(value)) return null
     const bot = value as StoredBot
     return bot.stopReason === 'ai-unavailable' && (bot.stopDetail === subscriptionStopDetail || bot.stopDetail === legacySubscriptionStopDetail)

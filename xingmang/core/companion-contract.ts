@@ -153,7 +153,7 @@ export type CompanionResultBlock =
 export interface CompanionCustomResult {
   readonly kind: 'custom'
   readonly blocks: readonly CompanionResultBlock[]
-  readonly outputFiles: readonly { readonly fileId: string; readonly name: string }[]
+  readonly outputFiles: readonly { readonly fileId: string; readonly name: string; readonly unsaved?: true }[]
   readonly printable: boolean
 }
 
@@ -243,6 +243,9 @@ export interface CompanionDetail extends CompanionSummary {
 
 export interface CompanionOverview {
   readonly sessionRevision: number
+  /** 只传数量。来自更高版本的单独计数，不算进 unreadable。 */
+  readonly unreadable?: number
+  readonly newerVersion?: number
   readonly companions: readonly CompanionSummary[]
   readonly needsCustomerCount: number
   readonly recentRuns: readonly CompanionRunRecord[]
@@ -345,6 +348,10 @@ export interface CompanionDomainService {
   discardDraft(input: { readonly draftId: string }): Reply<null | { readonly useSavedRequest: true }>
 
   updateSettings(input: Target & {
+    /** 由主进程打开系统选择框。换过文件夹后，原来勾选的同名文件不再算数。 */
+    readonly chooseFolder?: true
+    readonly folderId?: string
+    readonly selectedFileIds?: readonly string[]
     readonly schedule?: CompanionSchedule
     readonly scheduleEnabled?: boolean
     readonly ai?: CompanionAiFamily

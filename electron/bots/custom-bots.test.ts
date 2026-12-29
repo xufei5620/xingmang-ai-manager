@@ -6,7 +6,8 @@ import { createBotStore } from './bot-store'
 import type { BotsService } from './bots-service'
 import { createBotsKit, settle, until, unwrap } from './bots.test-support'
 import type { CompanionCustomResult, CompanionDetail, CompanionDraft, CompanionNewsResult } from './contract'
-import { buildZip } from './office-files'
+import { buildZip, readWorkbook } from './office-files'
+import * as sources from './source-files'
 import { createWebReader, type WebReader } from './web-reader'
 
 const day = 86_400_000
@@ -92,6 +93,131 @@ async function enabled(): Promise<CompanionDetail> {
   const { draftId, revision } = await tried()
   return unwrap(await service.enableDraft({ draftId, revision }))
 }
+
+describe('live bot recovery', () => {
+  it('does not return a restored draft when the account changes during its file scan', async () => {
+    const { draftId } = await tried()
+    kit.signOut()
+    kit.signIn('7')
+    const scanning = vi.spyOn(sources, 'listSourceFiles').mockImplementationOnce(async () => {
+      kit.signIn('8')
+      return []
+    })
+    try {
+      expect(await service.getOverview()).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+      expect(unwrap(await service.getOverview()).draft).toBeNull()
+      kit.signIn('7')
+      expect(unwrap(await service.getOverview()).draft?.draftId).toBe(draftId)
+    } finally {
+      scanning.mockRestore()
+    }
+  })
+
+  it('does not resume an earlier failure with unconfirmed files in a new folder', async () => {
+    const { companionId } = await enabled()
+    answers(JSON.stringify({ type: 'cannot', reason: '请补充资料' }))
+    for (let i = 0; i < 3; i += 1) {
+      unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+      await until(read(companionId), ({ currentRun, state }) => currentRun?.outcome === 'failed' && state !== 'running')
+    }
+    expect(unwrap(await read(companionId)()).stopReason).toBe('failed-repeatedly')
+    kit.chosen = kit.downloads
+    const changed = unwrap(await service.updateSettings({ companionId, chooseFolder: true }))
+    expect(changed.state).toBe('setup-required')
+    expect(await service.continueRun({ companionId, clientRequestId: requestId() })).toMatchObject({ ok: false })
+    expect(kit.requests).toHaveLength(5)
+  })
+
+  it('keeps an unenabled paid trial through sign-in expiry and a round trip to a different account', async () => {
+    const { draftId, revision, request, files, result: saved } = await tried(result('对账单'))
+    kit.signOut()
+    expect(await service.getOverview()).toMatchObject({ ok: false })
+    kit.signIn('7')
+    expect(unwrap(await service.getOverview()).draft).toMatchObject({ draftId, revision, request, files, result: saved })
+    kit.signIn('8')
+    expect(unwrap(await service.getOverview()).draft).toBeNull()
+    expect(await service.discardDraft({ draftId })).toMatchObject({ ok: false })
+    kit.signIn('7')
+    await kit.clock.advance(day)
+    expect(unwrap(await service.getOverview()).draft).toMatchObject({ draftId, revision, request, files, result: saved })
+    expect(unwrap(await service.enableDraft({ draftId, revision })).result).toEqual(saved)
+    expect(kit.requests).toHaveLength(2)
+  })
+
+  it('requires a fresh choice even for the same file name in a replacement source folder', async () => {
+    const original = await enabled()
+    const { companionId } = original
+    unwrap(await service.saveMemory({ companionId, text: '按商品分组' }))
+    fs.renameSync(shop, path.join(kit.home, '已搬家'))
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+    await until(read(companionId), ({ stopReason }) => stopReason === 'folder-unavailable')
+    kit.chosen = kit.downloads
+    kit.write('a.csv', '商品,金额\n面包,3.00')
+    kit.write('b.csv', '商品,金额\n其他客户,100.00')
+    const replaced = unwrap(await service.updateSettings({ companionId, chooseFolder: true }))
+    expect(replaced.folder?.folderId).not.toBe(original.folder!.folderId)
+    expect(replaced).toMatchObject({ description: original.description, memories: [{ text: '按商品分组' }], result: original.result, nextRunAt: null })
+    expect(replaced.files.map(({ selected }) => selected)).toEqual([false, false])
+    expect(JSON.stringify(replaced)).not.toContain(kit.home)
+    const fileId = replaced.files.find(({ name }) => name === 'a.csv')!.fileId
+    const folderId = replaced.folder!.folderId
+    for (const input of [
+      { folderId: original.folder!.folderId, selectedFileIds: [fileId] },
+      { folderId, selectedFileIds: [] }, { folderId, selectedFileIds: ['missing'] },
+    ]) expect(await service.updateSettings({ companionId, ...input })).toMatchObject({ ok: false })
+    expect(await service.runNow({ companionId, clientRequestId: requestId() })).toMatchObject({ ok: false })
+    await kit.clock.advance(day)
+    expect(kit.requests).toHaveLength(2)
+    const chosen = unwrap(await service.updateSettings({ companionId, folderId, selectedFileIds: [fileId] }))
+    expect(chosen.files.find(({ name }) => name === 'a.csv')?.selected).toBe(true)
+    expect(chosen.nextRunAt).not.toBeNull()
+    expect(kit.requests).toHaveLength(2)
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+    const done = await until(read(companionId), ({ currentRun, state }) => state === 'idle' && currentRun?.outcome === 'completed')
+    expect(done.history.some(({ outcome }) => outcome === 'failed')).toBe(true)
+    expect(sent().at(-1)).toContain('面包')
+    expect(sent().at(-1)).not.toMatch(/其他客户|杯子/)
+  })
+
+  it('ignores a late picker after a user switch and will not run or open a second picker while waiting', async () => {
+    const { companionId, folder } = await enabled()
+    await service.dispose()
+    let opened!: () => void
+    let choose!: (directory: string) => void
+    const started = new Promise<void>((resolve) => { opened = resolve })
+    const selection = new Promise<string>((resolve) => { choose = resolve })
+    const chooseFolder = vi.fn(() => { opened(); return selection })
+    service = kit.createService({ chooseFolder })
+    const pick = () => service.updateSettings({ companionId, chooseFolder: true })
+    const pending = pick()
+    await started
+    expect(await pick()).toMatchObject({ ok: false })
+    expect(await service.runNow({ companionId, clientRequestId: requestId() })).toMatchObject({ ok: false })
+    kit.signIn('8')
+    choose(kit.downloads)
+    expect(await pending).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(unwrap(await service.getOverview()).companions).toEqual([])
+    kit.signIn('7')
+    expect(unwrap(await read(companionId)()).folder).toEqual(folder)
+    expect(chooseFolder).toHaveBeenCalledTimes(1)
+    expect(kit.requests).toHaveLength(2)
+  })
+
+  it('leaves the old grant in place on cancellation or refusal and cannot change folders mid-question', async () => {
+    const { companionId, folder } = await enabled()
+    const replace = () => service.updateSettings({ companionId, chooseFolder: true })
+    kit.chosen = null
+    expect(unwrap(await replace()).folder).toEqual(folder)
+    kit.chosen = kit.home
+    expect(await replace()).toMatchObject({ ok: false, error: { code: 'FOLDER_NOT_ALLOWED' } })
+    answers(question)
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+    const pending = await until(read(companionId), ({ question }) => !!question)
+    kit.chosen = kit.downloads
+    expect(await replace()).toMatchObject({ ok: false })
+    expect(unwrap(await read(companionId)())).toMatchObject({ folder, question: pending.question })
+  })
+})
 
 describe('unsent bot requests', () => {
   const text = '  每天  核对销售表 📊  '
@@ -485,6 +611,105 @@ describe('building a bot', () => {
     expect(kit.requests).toHaveLength(3)
   })
 
+  describe('while the documents folder exists but the workbook cannot be saved', () => {
+    async function failedOutput(code: string) {
+      const { companionId } = await enabled()
+      const directory = path.join(kit.documents!, '星芒 Bot', '销售对账')
+      fs.mkdirSync(directory, { recursive: true })
+      const write = fs.promises.writeFile
+      const blocked = vi.spyOn(fs.promises, 'writeFile').mockImplementation(async (file, data, options) => {
+        if (typeof file === 'string' && path.dirname(file) === directory) throw Object.assign(new Error(`private: ${file}`), { code })
+        return write(file, data, options)
+      })
+      try {
+        answers(result('对账单'))
+        unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+        const done = await until(read(companionId), ({ state, currentRun }) => state === 'idle' && currentRun !== null)
+        expect(done).toMatchObject({
+          needsCustomer: true, nextRunAt: null, stopReason: null, olderResult: null, currentRun: { outcome: 'completed' },
+          result: { kind: 'custom', outputFiles: [{ name: '对账单.xlsx', unsaved: true }] },
+        })
+        expect((done.result as CompanionCustomResult).blocks[0]).toMatchObject({ value: '¥30.30' })
+        expect(JSON.stringify([done, kit.logs])).not.toContain('private:')
+        expect(kit.reasons).toEqual([])
+        return done
+      } finally {
+        blocked.mockRestore()
+      }
+    }
+
+    it.each([
+      ['EACCES', '权限'], ['ENOSPC', '空间不足'], ['EEXIST', '同名文件太多'],
+    ])('retains the paid result and a safe explanation after %s', async (code, reason) => {
+      const done = await failedOutput(code)
+      expect(done.stopDetail).toContain(reason)
+      expect(done.currentRun?.summary).toContain(reason)
+      expect(kit.requests).toHaveLength(3)
+    })
+
+    it('survives restart, prevents replacement and exports the same rows to another folder without charging twice', async () => {
+      const done = await failedOutput('ENOSPC')
+      const { companionId } = done
+      const file = { companionId, fileId: (done.result as CompanionCustomResult).outputFiles[0]!.fileId }
+      await service.dispose()
+      service = start()
+      await service.start()
+      await kit.clock.advance(day)
+      expect(await service.runNow({ companionId, clientRequestId: requestId() })).toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('保存') } })
+      kit.chosen = null
+      expect(await service.openOutput(file)).toMatchObject({ ok: false })
+      kit.chosen = kit.downloads
+      fs.writeFileSync(path.join(kit.downloads, '星芒 Bot'), '不可覆盖')
+      expect(await service.openOutput(file)).toMatchObject({ ok: false })
+      expect(kit.opened).toEqual([])
+      expect(unwrap(await read(companionId)())).toMatchObject({ result: done.result, stopDetail: done.stopDetail, nextRunAt: null })
+      kit.chosen = path.join(kit.home, '另存')
+      const folder = path.join(kit.chosen, '星芒 Bot', '销售对账')
+      fs.mkdirSync(folder, { recursive: true })
+      const existing = path.join(folder, '对账单.xlsx')
+      fs.writeFileSync(existing, '旧表')
+      const clicks = await Promise.all([service.openOutput(file), service.openOutput(file)])
+      for (const click of clicks) unwrap(click)
+      unwrap(await service.openOutput(file))
+      unwrap(await service.openOutput({ companionId }))
+      const saved = path.join(folder, '对账单 (2).xlsx')
+      expect(kit.opened).toEqual([saved, saved, folder])
+      expect(fs.readFileSync(existing, 'utf8')).toBe('旧表')
+      expect(readWorkbook(fs.readFileSync(saved))[0]!.rows).toContainEqual(['杯子', '10.1'])
+      expect(kit.reasons).toHaveLength(3)
+      const recovered = unwrap(await read(companionId)())
+      expect(recovered).toMatchObject({ needsCustomer: false, stopDetail: null, currentRun: { summary: '¥30.30' } })
+      expect(recovered.nextRunAt).not.toBeNull()
+      expect((recovered.result as CompanionCustomResult).outputFiles[0]).not.toHaveProperty('unsaved')
+      await kit.clock.advance(60_000)
+      expect(kit.requests).toHaveLength(3)
+      await kit.clock.advance(day)
+      expect(kit.requests).toHaveLength(4)
+    })
+
+    it('keeps trial exports optional and offers a different folder when the trial file cannot be written', async () => {
+      const { draftId, revision, result: trial } = await tried(result('对账单'))
+      const output = trial!.outputFiles[0]!
+      expect(output).not.toHaveProperty('unsaved')
+      fs.mkdirSync(kit.documents!)
+      fs.writeFileSync(path.join(kit.documents!, '星芒 Bot'), '不可覆盖')
+      kit.chosen = kit.downloads
+      unwrap(await service.openDraftOutput({ draftId, fileId: output.fileId }))
+      expect(kit.opened).toEqual([path.join(kit.downloads, '星芒 Bot', '销售对账', '对账单.xlsx')])
+      expect(unwrap(await service.enableDraft({ draftId, revision })).nextRunAt).not.toBeNull()
+      expect(kit.requests).toHaveLength(2)
+    })
+
+    it('does not treat a preview left unexported at activation as a failed export', async () => {
+      const { draftId, revision } = await tried(result('对账单'))
+      const bot = unwrap(await service.enableDraft({ draftId, revision }))
+      expect((bot.result as CompanionCustomResult).outputFiles[0]).not.toHaveProperty('unsaved')
+      expect(bot.nextRunAt).not.toBeNull()
+      await kit.clock.advance(day)
+      expect(kit.requests).toHaveLength(3)
+    })
+  })
+
   describe('while the documents folder cannot be found', () => {
     const notFound = { ok: false, error: { code: 'FOLDER_UNAVAILABLE', customerMessage: '没有找到“文档”文件夹，请检查所在的硬盘是否接好' } }
 
@@ -516,6 +741,45 @@ describe('building a bot', () => {
       expect(kit.opened[2]).toBe(saved)
       expect(kit.reasons).toEqual(Array(2).fill('没有找到“文档”文件夹，请选择其他保存位置'))
       expect(kit.requests).toHaveLength(paid)
+    })
+
+    it('recognizes a pending export saved before stopDetail was recorded', async () => {
+      const file = await finished()
+      await service.dispose()
+      const store = createBotStore({ userDataPath: kit.userData, storage: kit.storage })
+      const owner = { realmId: 'xm-account' as const, userId: '7' }
+      const { bots } = await store.load(owner)
+      await store.save(owner, { ...bots[0]!, stopDetail: null }, () => true)
+      service = start()
+      await service.start()
+      await kit.clock.advance(day)
+      expect(unwrap(await read(file.companionId)())).toMatchObject({
+        nextRunAt: null, stopDetail: '文件未保存：没有找到“文档”文件夹',
+        result: { outputFiles: [{ fileId: file.fileId, unsaved: true }] },
+      })
+      kit.chosen = kit.downloads
+      unwrap(await service.openOutput(file))
+      expect(unwrap(await read(file.companionId)()).currentRun?.summary).toBe('¥30.30')
+      expect(kit.requests).toHaveLength(3)
+    })
+
+    it('does not write a workbook if the account changed in the folder picker', async () => {
+      const file = await finished()
+      await service.dispose()
+      service = kit.createService({ chooseFolder: async () => { kit.signIn('8'); return kit.downloads } })
+      await service.start()
+      expect(await service.openOutput(file)).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+      expect(fs.existsSync(path.join(kit.downloads, '星芒 Bot'))).toBe(false)
+      expect(kit.opened).toEqual([])
+    })
+
+    it('does not reuse a folder chosen by a different account', async () => {
+      const file = await finished()
+      kit.chosen = kit.downloads
+      unwrap(await service.openOutput(file))
+      kit.signIn('8')
+      await finished()
+      expect(fs.readdirSync(path.join(kit.downloads, '星芒 Bot', '销售对账'))).toEqual(['对账单.xlsx'])
     })
 
     it('uses it again as soon as the disk is back', async () => {
