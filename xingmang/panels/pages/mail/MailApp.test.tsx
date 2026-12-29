@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import type { MailAppState, MailReport } from '../../../core/mail-contract'
 import { mailBodies, mailNow, mailState, miaTranslation, partlyFailedReport, sampleDraft, stoppedReport, todayReport } from '../../fixtures/mail'
 import { MailApp, settleMailView } from './MailApp'
-import { createReplyWorkStore, readDraft, toDraftPieces, type ReplyWorkStore } from './reply-work'
+import { createReplyWorkStore, editDraft, readDraft, readyDraft, toDraftPieces, type ReplyWorkStore } from './reply-work'
 import type { MailActions, MailData, MailView } from './types'
 
 const nothing = () => {}
@@ -41,6 +41,15 @@ describe('settleMailView', () => {
       expect(settleMailView(view, state)).toEqual({ screen: 'setup', step: 'privacy', providerId: first.providerId, from: 'setup' })
       expect(draw(view, { state })).toContain('同意并开始')
     }
+  })
+
+  it('offers a way to replace the connected mailbox before consent, even without a model', () => {
+    const first = mailState.mailboxes[0]!
+    const html = draw(reportView, { state: { ...empty, mailboxes: [first], aiOptions: [] } })
+    expect(html).toContain(first.maskedAddress)
+    expect(html).toMatch(/<button(?![^>]*disabled)[^>]*>断开并更换邮箱<\/button>/)
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>同意并开始/)
+    expect(draw(reportView, { state: empty })).not.toContain('断开并更换邮箱')
   })
 
   it('leaves the first setup once reports are on, but lets another mailbox be added', () => {
@@ -317,6 +326,16 @@ describe('MailApp', () => {
 })
 
 describe('reply drafts in progress', () => {
+  it('tracks text and blank edits until the original draft has been restored', () => {
+    const original = readyDraft(sampleDraft('chen', { optionId: 'accept' }))
+    const filled = editDraft(original, original.pieces.map((piece) => piece.kind === 'blank' ? { ...piece, value: '58' } : piece))
+    expect(filled.editedFrom).toBe(original.pieces)
+    const rewritten = editDraft(filled, [{ kind: 'text', text: '改写的回复' }])
+    expect(rewritten.editedFrom).toBe(original.pieces)
+    expect(editDraft(rewritten, original.pieces.map((piece) => ({ ...piece })))).toEqual(original)
+    expect(editDraft(original, [])).toHaveProperty('editedFrom', original.pieces)
+  })
+
   it('names the blanks that are still open and joins the rest in order', () => {
     const pieces = toDraftPieces({ mailId: 'chen', source: { optionId: 'accept' }, chineseMeaning: null, parts: [{ kind: 'text', text: '单价 ' }, { kind: 'blank', blankId: 'price', blank: 'price', label: '价格' }, { kind: 'text', text: ' 元' }] })
     expect(readDraft(pieces)).toMatchObject({ missing: ['价格'] })

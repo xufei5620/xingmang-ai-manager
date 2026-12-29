@@ -77,6 +77,16 @@ describe('Toast', () => {
     expect([first, success, second].reduce(receiveToast, emptyToastLine)).toEqual(line)
   })
 
+  it('queues important actions in order and resumes them after a time-sensitive undo', () => {
+    const first = { key: 1, text: '报价', important: true, actionLabel: '查看' }
+    const second = { key: 2, text: '续费', important: true, actionLabel: '查看' }
+    const undo = { key: 3, text: '已删除', actionLabel: '撤销' }
+    const line = { shown: first, waiting: [second] }
+    expect([first, second].reduce(receiveToast, emptyToastLine)).toEqual(line)
+    expect([undo, first, second].reduce(receiveToast, emptyToastLine)).toEqual({ shown: undo, waiting: [first, second] })
+    expect(dismissToast(receiveToast(line, undo))).toEqual(line)
+  })
+
   it('keeps distinct next steps for the same check result, without clipping either part', () => {
     const text = `已保存。“${'请核对账号。'.repeat(7)}余额不足${'请查看用量。'.repeat(7)}”`
     const first = { key: 1, text, important: true, detail: '完全退出 Codex 再打开。' }

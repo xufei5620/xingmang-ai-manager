@@ -6,6 +6,7 @@ import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import type { ToastMessage } from '../../ui/Toast'
+import { useLeaveGuard } from '../shared/unsaved-text'
 import { mailProviderIds, mailProviderNames, showTime, stepDailyTime } from './mail-view'
 import { MailLogo, ModelLogo } from './MailLogo'
 import { PrivacyFilters } from './PrivacyFilters'
@@ -21,7 +22,7 @@ interface MailSettingsProps {
 }
 
 /** 断开就找不回来了，先问一句，停在“取消”上。 */
-function DisconnectDialog({ mailbox, last, onCancel, onConfirm }: { mailbox: MailboxSummary; last: boolean; onCancel(): void; onConfirm(): void }) {
+export function DisconnectDialog({ mailbox, last, onCancel, onConfirm }: { mailbox: MailboxSummary; last: boolean; onCancel(): void; onConfirm(): void }) {
   const name = mailProviderNames[mailbox.providerId]
   const gap = /^[A-Za-z]/.test(name) ? ' ' : ''
   return (
@@ -35,6 +36,7 @@ function DisconnectDialog({ mailbox, last, onCancel, onConfirm }: { mailbox: Mai
 
 export function MailSettings({ data, actions, onView, notify }: MailSettingsProps) {
   const { mailboxes, settings, aiOptions, frequentSenders, sessionOnly } = data.state
+  const leave = useLeaveGuard()
   const [leaving, setLeaving] = useState<string>()
   const [disconnecting, setDisconnecting] = useState<string>()
   const [dailyTime, changeDailyTime] = useSentValue(settings.dailyTime, actions.setDailyTime)
@@ -64,7 +66,7 @@ export function MailSettings({ data, actions, onView, notify }: MailSettingsProp
                     <MailLogo providerId={providerId} size={28} />
                     <span className="mail-row-text"><b>{mailProviderNames[providerId]}</b><small className={health === 'ok' ? undefined : 'failed'}>{health === 'ok' ? maskedAddress : health === 'credential-invalid' ? '授权码已失效' : '暂时无法连接'}</small></span>
                     {health === 'credential-invalid' && <Button onClick={() => onView({ screen: 'setup', step: 'credential', providerId, mailboxId, from: 'settings' })}>重新连接</Button>}
-                    <Button variant="quiet" disabled={disconnecting === mailboxId} onClick={() => setLeaving(mailboxId)}>断开</Button>
+                    <Button variant="quiet" disabled={disconnecting !== undefined} onClick={() => mailboxes.length === 1 ? leave(() => setLeaving(mailboxId)) : setLeaving(mailboxId)}>断开</Button>
                   </div>
                 ))}
                 {unconnected.length > 0 && (

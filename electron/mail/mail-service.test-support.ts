@@ -115,6 +115,11 @@ function createDiskStore(disk: FakeDisk, owner: string, isCurrent: () => boolean
   const write = (name: string, content: unknown) => run(() => { disk.files.set(`${owner}/${name}`, JSON.stringify(content)) })
   return {
     sessionOnly: !disk.isEncrypted,
+    async readProfile() {
+      onUse()
+      if (disk.isBroken || disk.isProfileLost) throw new MailStoreError('邮箱设置读取失败')
+      return read('profile', parseMailProfile)
+    },
     async load() {
       onUse()
       await Promise.resolve()

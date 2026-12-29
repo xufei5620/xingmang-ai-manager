@@ -7,8 +7,10 @@ import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ScrollArea } from '../../ui/ScrollArea'
 import type { ToastMessage } from '../../ui/Toast'
+import { useLeaveGuard } from '../shared/unsaved-text'
 import { checkCredential, credentialGuides, describeDay, findMailOwner, isKnownMailAddress, localDate, mailProviderIds, mailProviderNames, needsGoogleConfirmation, stepDailyTime, type CredentialProblems } from './mail-view'
 import { MailLogo, ModelLogo } from './MailLogo'
+import { DisconnectDialog } from './MailSettings'
 import { PrivacyFilters } from './PrivacyFilters'
 import { TimeStepper } from './TimeStepper'
 import type { MailActions, MailData, MailSetupStep, MailView } from './types'
@@ -299,25 +301,49 @@ function ModelPicker({ data, actions }: Pick<MailSetupProps, 'data' | 'actions'>
   )
 }
 
-function PrivacyStep({ data, actions, onView, onLeave }: MailSetupProps) {
+function PrivacyStep({ data, actions, onView, onLeave, onMisplacedAddress }: MailSetupProps) {
   const { settings, frequentSenders, aiOptions, settingsLost } = data.state
+  const mailbox = data.state.mailboxes[0]
   const model = aiOptions.find(({ family, available }) => family === settings.aiFamily && available)
   const [dailyTime, changeDailyTime] = useSentValue(settings.dailyTime, actions.setDailyTime)
-  const [starting, setStarting] = useState(false)
+  const leave = useLeaveGuard()
+  const [asking, setAsking] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const pending = useRef(false)
+  useEffect(() => () => { pending.current = false }, [])
   const [error, setError] = useState<string>()
-  async function start(family: MailAiFamily) {
-    setStarting(true)
+  async function finish(choice: { start: MailAiFamily } | { disconnect: string }) {
+    if (pending.current || !mailbox) return
+    pending.current = true
+    setBusy(true)
     setError(undefined)
-    const result = await actions.acceptAndStart(family)
-    setStarting(false)
+    if ('disconnect' in choice) {
+      setAsking(false)
+      onMisplacedAddress('')
+      // 连接时可能停在另一家的表单。先记下断开后要去的地方，邮箱还在时仍由 settleMailView 留在第三步。
+      onView({ screen: 'setup', step: 'choose', providerId: mailbox.providerId, from: 'setup' })
+    }
+    const result = 'start' in choice ? await actions.acceptAndStart(choice.start) : await actions.disconnect(choice.disconnect)
+    if (!pending.current) return
+    pending.current = false
+    setBusy(false)
     if (result.error !== undefined) setError(result.error)
-    else onView({ screen: 'report', reportId: null, mailId: null })
+    else if ('start' in choice) onView({ screen: 'report', reportId: null, mailId: null })
   }
   return (
     <div className="mail-privacy">
       <section>
         <h1>隐私过滤</h1>
         <p>已过滤的邮件不会发送给 AI，汇报中仅显示数量。</p>
+        {mailbox && (
+          <div className="mail-card mail-rows mail-filters">
+            <div>
+              <MailLogo providerId={mailbox.providerId} size={28} />
+              <span className="mail-row-text"><b>{mailProviderNames[mailbox.providerId]}</b><small style={{ overflowWrap: 'anywhere' }}>{mailbox.maskedAddress}</small></span>
+              <Button variant="quiet" disabled={busy} onClick={() => leave(() => setAsking(true))}>断开并更换邮箱</Button>
+            </div>
+          </div>
+        )}
         {settingsLost && <LostNotice title="请重新设置过滤" text="以前指定的发件人和关键词无法读取。" />}
         <PrivacyFilters settings={settings} senders={frequentSenders} showKeywords={settingsLost} onFilteredChange={actions.setFiltered} onSenderBlocked={actions.setSenderBlocked} onKeywordsChange={actions.setKeywords} />
       </section>
@@ -329,10 +355,11 @@ function PrivacyStep({ data, actions, onView, onLeave }: MailSetupProps) {
           <p>{model ? data.disclosure(model.displayName) : '请选择分析模型。'}</p>
           {data.state.historyNotice && <p role="status">{data.state.historyNotice}</p>}
           {error && <p className="mail-start-error" role="alert">{error}</p>}
-          <Button variant="primary" disabled={!model || starting} onClick={() => { if (model) void start(model.family) }}>同意并开始</Button>
+          <Button variant="primary" disabled={!model || busy} onClick={() => { if (model) leave(() => void finish({ start: model.family })) }}>同意并开始</Button>
           <Button variant="quiet" onClick={onLeave}>暂不使用</Button>
         </div>
       </div>
+      {asking && mailbox && <DisconnectDialog mailbox={mailbox} last={false} onCancel={() => setAsking(false)} onConfirm={() => void finish({ disconnect: mailbox.mailboxId })} />}
     </div>
   )
 }
@@ -355,7 +382,7 @@ export function MailSetup(props: MailSetupProps) {
         {data.connectionFailure && <p className="mail-connect-error" role="status">上次连接未成功。{data.connectionFailure}</p>}
         {view.step === 'choose' && <ChooseStep sampleDay={describeDay(localDate(data.now))} state={data.state} connecting={data.connecting} onChoose={(providerId) => onView({ ...view, step: 'credential', providerId })} />}
         {view.step === 'credential' && <CredentialStep key={view.providerId} {...props} />}
-        {view.step === 'privacy' && <PrivacyStep {...props} />}
+        {view.step === 'privacy' && <PrivacyStep key={data.state.mailboxes[0]?.mailboxId} {...props} />}
       </div>
     </ScrollArea>
   )

@@ -124,6 +124,13 @@ describe('findMailTextParts', () => {
     expect(findMailTextParts(structure(plain))).toEqual([{ section: '1', kind: 'plain', charset: 'gb2312', encoding: 'base64', size: 400 }])
   })
 
+  it('defaults only a NIL transfer encoding to 7bit', () => {
+    const body = (encoding: string) => structure(plain.replace('"BASE64"', encoding))
+    expect(findMailTextParts(body('NIL'))).toMatchObject([{ section: '1', encoding: '7bit', size: 400 }])
+    for (const invalid of ['""', '"  "', '()']) expect(findMailTextParts(body(invalid))).toEqual([])
+    expect(findMailTextParts(body('"NIL"'))[0]?.encoding).toBe('nil')
+  })
+
   it('distinguishes a zero size from an absent or invalid octet count in a child', () => {
     for (const size of ['NIL', '-2', '4.5', '1e2', 'bad', '12345678901234567890']) {
       const nested = structure(`(${plain.replace('400', size)}${html} "ALTERNATIVE")`)

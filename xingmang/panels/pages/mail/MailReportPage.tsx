@@ -158,10 +158,12 @@ export function MailReportPage({ data, report, mailId, actions, replyWork, onVie
   const { headline, note } = reportBanner(report, hasPending, today)
   const page = useRef<HTMLDivElement>(null)
   const failed = state.mailboxes.filter(({ mailboxId }) => report.failedMailboxIds.includes(mailboxId))
-  const recovered = report.date < today && failed.length > 0 && failed.every(({ health }) => health === 'ok')
+  const recovered = failed.length > 0 && failed.every(({ health }) => health === 'ok')
+  const recoveryText = report.date < today ? '当时未能收取邮件'
+    : state.runningReportId !== null ? '正在补收邮件' : '可点“立即更新”补收邮件'
   const waitingText = running ? '正在分析邮件'
     : report.status !== 'mailbox-failed' ? '分析完成后可查看原文'
-      : recovered ? '当时未能收取邮件' : '重新连接后可查看邮件'
+      : recovered ? recoveryText : '重新连接后可查看邮件'
   const mail = hidden ? undefined : report.items.find((item) => item.mailId === mailId)
   const open = (id: string | null) => onView({ screen: 'report', reportId: report.reportId, mailId: id })
   function markImportant(chosen: MailItem) {
@@ -195,9 +197,9 @@ export function MailReportPage({ data, report, mailId, actions, replyWork, onVie
                 {note && <p>{note}</p>}
               </div>
               {state.historyNotice && <div className="mail-notice" role="status"><span>{state.historyNotice}</span></div>}
-              {failed.map(({ mailboxId, providerId, health }) => report.date < today && health === 'ok' ? (
+              {failed.map(({ mailboxId, providerId, health }) => health === 'ok' ? (
                 <div key={mailboxId} className="mail-notice" role="status">
-                  <div><Icon name="check" size={21} /><div><b>{mailProviderNames[providerId]}当时连接失败</b><span>邮箱已重新连接。</span></div></div>
+                  <div><Icon name="check" size={21} /><div><b>{mailProviderNames[providerId]}已重新连接</b><span>{recoveryText}。</span></div></div>
                 </div>
               ) : (
                 <div key={mailboxId} className="mail-notice" role="status">

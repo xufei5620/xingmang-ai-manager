@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { MailConnectionError, openMailSession, type MailHeader, type OpenMailSocket, type ReadOnlyMailSession } from './imap-session'
+import { MailConnectionError, MAX_TEXT_BYTES, openMailSession, type MailHeader, type OpenMailSocket, type ReadOnlyMailSession } from './imap-session'
 import { localDay } from './mail-dates'
 import type { StoredFilteredMail, StoredMail, StoredMailbox, StoredSender } from './mail-records'
 import { classifyMail, detectImpersonation, findBlockReason, type MailRuleSettings } from './mail-rules'
@@ -125,19 +125,44 @@ function chooseMail(fresh: ReadonlyMap<string, number>, retryQueue: Set<string>,
 }
 
 async function readText(session: ReadOnlyMailSession, { uid, parts, incompleteStructure }: MailHeader): Promise<{ readonly text: string; readonly linkCount: number; readonly truncated: boolean } | null> {
+  const alternatives = parts[0]?.alternative !== undefined && parts[0].alternative === parts[1]?.alternative
+  const texts = new Set<string>()
+  let remaining = MAX_TEXT_BYTES
+  let linkCount = 0
+  let truncated = false
   let missing = incompleteStructure === true
   for (const part of parts) {
-    const body = await session.fetchText(uid, part)
+    if (remaining === 0) {
+      missing = true
+      break
+    }
+    const body = await session.fetchText(uid, part, remaining)
     const decoded = body && tryDecodeMailPart(body.bytes, part, body.truncated)
     if (!body || decoded === null) {
       missing = true
       continue
     }
     const cleaned = part.kind === 'html' ? cleanHtmlText(decoded) : cleanPlainText(decoded)
-    // 同一种格式也可能有多份。只取到开头的空白时，后面仍可能有字。
-    if (cleaned.text) return { ...cleaned, truncated: body.truncated }
-    if (body.truncated || /\ufffd|&#(?:x0*fffd|0*65533);/i.test(decoded)) missing = true
+    if (!cleaned.text) {
+      // 混合邮件有时只够取一种版本。其余版本还没试过，不能据此说这一段是空的。
+      if (body.truncated || /\ufffd|&#(?:x0*fffd|0*65533);/i.test(decoded) || (!alternatives && part.alternative !== undefined)) missing = true
+      continue
+    }
+    if (alternatives) {
+      // 编码后超过 80 字节的纯文字也可能只是一句查看提示。先留着，网页那份拿不到时还能用。
+      const tryPage = part.kind === 'plain' && parts[1].kind === 'html'
+        && (cleaned.text.length < 80 || /\bhtml\b|网页(?:版|格式)/i.test(cleaned.text))
+      if (!tryPage) return { ...cleaned, truncated: body.truncated }
+    }
+    // 备选格式只留一份，合并的独立段落共同使用原来一封信的额度。
+    if (!alternatives) remaining -= body.bytes.length
+    truncated ||= body.truncated
+    if (!texts.has(cleaned.text)) {
+      texts.add(cleaned.text)
+      linkCount += cleaned.linkCount
+    }
   }
+  if (texts.size) return { text: [...texts].join('\n\n'), linkCount, truncated: truncated || missing }
   // 备用那份也空时，不能用它证明没拿到的正文是空的。只有附件的信照旧收下。
   return missing ? null : { text: '', linkCount: 0, truncated: false }
 }

@@ -119,6 +119,8 @@ export function isImapList(value: ImapValue | undefined): value is readonly Imap
 export interface MailTextPart {
   /** BODY.PEEK[…] 里的编号，例如 1.2。 */
   readonly section: string
+  /** 同一组 ALTERNATIVE 的几个版本共用父段编号。最外层用空字符串。 */
+  readonly alternative?: string
   readonly kind: 'plain' | 'html'
   readonly charset: string | null
   readonly encoding: string
@@ -153,11 +155,12 @@ function isAttachment(node: readonly ImapValue[], parameters: number, extensions
 
 /** 只认正文里的文字，附件、图片、转发进来的整封信都不下载。残缺的子项不占用备用正文的位置。 */
 export function findMailTextParts(structure: ImapValue | undefined, onIncomplete?: () => void): readonly MailTextPart[] {
-  const parts: MailTextPart[] = []
+  const groups = new Map<string, MailTextPart[]>()
+  let textParts = 0
   let visited = 0
 
-  function visit(node: ImapValue | undefined, section: string, depth: number): void {
-    if (!isBodyStructure(node) || depth > MAX_DEPTH || visited >= MAX_VALUES || parts.length >= 20) return onIncomplete?.()
+  function visit(node: ImapValue | undefined, section: string, depth: number, alternative?: string): void {
+    if (!isBodyStructure(node) || depth > MAX_DEPTH || visited >= MAX_VALUES || textParts >= 20) return onIncomplete?.()
     visited += 1
     if (isImapList(node[0])) {
       // 先排除整个附件，再进入子项。fetchText 只接受每段最多三位的编号。
@@ -167,9 +170,12 @@ export function findMailTextParts(structure: ImapValue | undefined, onIncomplete
         if (children > 999) return onIncomplete?.()
       }
       if (isAttachment(node, children + 1, children + 2)) return
-      if (!imapText(node[children]).trim()) return onIncomplete?.()
-      for (let index = 0; index < children && parts.length < 20 && visited < MAX_VALUES; index += 1) {
-        visit(node[index], section ? `${section}.${index + 1}` : String(index + 1), depth + 1)
+      const subtype = imapText(node[children]).trim().toLowerCase()
+      if (!subtype) return onIncomplete?.()
+      const group = alternative ?? (subtype === 'alternative' ? section : undefined)
+      for (let index = 0; index < children; index += 1) {
+        if (textParts >= 20 || visited >= MAX_VALUES) return onIncomplete?.()
+        visit(node[index], section ? `${section}.${index + 1}` : String(index + 1), depth + 1, group)
       }
       return
     }
@@ -178,24 +184,44 @@ export function findMailTextParts(structure: ImapValue | undefined, onIncomplete
     const subtype = imapText(node[1]).trim().toLowerCase()
     if (!type || !subtype) return onIncomplete?.()
     if (type !== 'text' || (subtype !== 'plain' && subtype !== 'html')) return
-    const encoding = imapText(node[5]).trim().toLowerCase()
+    const encoding = node[5] === null ? '7bit' : imapText(node[5]).trim().toLowerCase()
     const octets = imapText(node[6])
     if (!encoding || !/^\d+$/.test(octets) || !Number.isSafeInteger(Number(octets))) return onIncomplete?.()
-    parts.push({
+    textParts += 1
+    const key = alternative ?? section
+    const versions = groups.get(key) ?? []
+    versions.push({
       section: section || '1',
       kind: subtype,
       charset: readCharset(node[2]),
       encoding,
       size: Number(octets),
     })
+    groups.set(key, versions)
   }
 
   visit(structure, '', 1)
-  // 一封最多取两份。还有没试到的正文时，前两份空也不能断定是空信。
+  // 一封最多取两段。公司邮箱可能把提醒横幅作为独立的第一段，不能把另一个名额也用在它的副本上。
+  if (groups.size > 1) {
+    const candidates = [...groups].map(([alternative, versions]) => {
+      if (versions.length === 1) return versions[0]
+      const preferred = versions.find(({ kind, size }) => kind === 'html' && size > 0) ?? versions.find(({ size }) => size > 0) ?? versions[0]
+      return { ...preferred, alternative }
+    })
+    if (candidates.length <= 2) return candidates
+    // 多层网关会加不止一条横幅。优先保留较长的段，仍按原文顺序读，未读全一定标出。
+    onIncomplete?.()
+    const longest = [...candidates].sort((a, b) => b.size - a.size).slice(0, 2)
+    return candidates.filter((part) => longest.includes(part))
+  }
+  const [group] = groups
+  if (!group) return []
+  const [alternative, parts] = group
+  if (parts.length === 1) return parts
   if (parts.length > 2) onIncomplete?.()
   const plain = parts.find(({ kind }) => kind === 'plain')
   const html = parts.find(({ kind }) => kind === 'html')
-  if (!plain || !html) return parts.slice(0, 2)
   // 纯文字那份常常只有一句“请用支持网页的软件查看”，太短的先看网页那份。
-  return plain.size < 80 ? [html, plain] : [plain, html]
+  const selected = plain && html ? (plain.size < 80 ? [html, plain] : [plain, html]) : parts.slice(0, 2)
+  return selected.map((part) => ({ ...part, alternative }))
 }

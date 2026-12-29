@@ -13,10 +13,13 @@ export interface UnsavedWork extends UnsavedSource {
   /** 截图不能写盘，不参加画布的计数和自动重存。 */
   readonly supportDraft?: PendingSupportDraft
   setSupportDraft(draft?: PendingSupportDraft): void
+  readonly mailDraft: boolean
+  trackMailDraft(): () => void
 }
 
 function createUnsavedWork(): UnsavedWork {
   let supportDraft: PendingSupportDraft | undefined
+  const mailDrafts = new Set<symbol>()
   const sources = new Map<UnsavedSource, () => void>()
   const listeners = new Set<() => void>()
 
@@ -25,6 +28,15 @@ function createUnsavedWork(): UnsavedWork {
   }
 
   return {
+    get mailDraft() { return mailDrafts.size > 0 },
+    trackMailDraft() {
+      const token = Symbol()
+      mailDrafts.add(token)
+      if (mailDrafts.size === 1) changed()
+      return () => {
+        if (mailDrafts.delete(token) && !mailDrafts.size) changed()
+      }
+    },
     get supportDraft() { return supportDraft },
     setSupportDraft(next) {
       if (next === supportDraft) return

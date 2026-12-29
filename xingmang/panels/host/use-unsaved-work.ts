@@ -33,7 +33,7 @@ export function useUnsavedWork({ accountScope, closeWindow, atCanvas, showToast,
   const latest = useRef({ showToast, onBackToCanvas })
   useEffect(() => { latest.current = { showToast, onBackToCanvas } })
   const { report: reportSupport } = useSupportWarning()
-  const reported = useRef<{ boardCount: number; supportDraft?: PendingSupportDraft } | null>({ boardCount: 0 })
+  const reported = useRef<{ boardCount: number; supportDraft?: PendingSupportDraft; mailDraft?: boolean } | null>({ boardCount: 0 })
 
   useLayoutEffect(() => {
     function report(): void {
@@ -41,8 +41,9 @@ export function useUnsavedWork({ accountScope, closeWindow, atCanvas, showToast,
       reportSupport(supportDraft)
       if (!closeWindow) return
       const boardCount = work.count()
-      if (boardCount === reported.current?.boardCount && supportDraft === reported.current.supportDraft) return
-      const next = supportDraft ? { boardCount, supportDraft } : { boardCount }
+      const mailDraft = work.mailDraft
+      if (boardCount === reported.current?.boardCount && supportDraft === reported.current.supportDraft && mailDraft === !!reported.current.mailDraft) return
+      const next = { boardCount, ...(supportDraft && { supportDraft }), ...(mailDraft && { mailDraft }) }
       reported.current = next
       // 没报成，缩到托盘或回到窗口时补报。晚到的失败不能撤掉新状态。
       const failed = () => { if (reported.current === next) reported.current = null }

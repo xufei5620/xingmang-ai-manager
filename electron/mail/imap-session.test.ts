@@ -53,6 +53,26 @@ describe('reading a mailbox', () => {
     expect(allowedMailCommands.join(' ')).not.toMatch(/SELECT|STORE|APPEND|EXPUNGE|COPY|MOVE|CREATE|DELETE|RENAME/)
   })
 
+  it('accepts extra spaces in SEARCH without accepting malformed UID lists', async () => {
+    const mailbox = createMailbox({ answer: (command) => command === 'UID SEARCH' ? [
+      '*  SEARCH   11  12  12   0  ',
+      '* SEARCH 13  14',
+      '* SEARCH 15  -16',
+      '* SEARCH 17  12345678901',
+      '* SEARCH 18  1e2',
+      '* SEARCH 19  BAD',
+      '* SEARCH',
+      'OK done',
+    ].join('\r\n') : undefined })
+    const session = await open(mailbox)
+    try {
+      expect(await session.searchSince(receivedAt)).toEqual([14, 13, 12, 11])
+      expect(mailbox.forbidden).toEqual([])
+    } finally {
+      session.close()
+    }
+  })
+
   it('reads the same thing however the bytes are cut', async () => {
     await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 40 }), async (chunkSize) => {
       const session = await open(createMailbox({ chunkSize }))

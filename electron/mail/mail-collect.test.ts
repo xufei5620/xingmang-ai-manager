@@ -224,6 +224,90 @@ describe('collecting alternative mail bodies', () => {
     })
   }
 
+  it('reads a plain body after a security banner, skipping named text and filtering both sections', async () => {
+    const banner = 'External mail. Check https://security.test/report?id=1'
+    const message = '下周五答复。见 https://desk.test/private 关于离婚的资料。'
+    const body = Buffer.from(message).toString('base64')
+    const attachment = '("TEXT" "PLAIN" ("NAME" "notes.txt") NIL NIL "8BIT" 3 1)'
+    const structure = `(${part('PLAIN', banner.length)}${attachment}${part('PLAIN', body.length, 'BASE64')} "MIXED")`
+    const { received, server, skipped } = await collectParts(structure, { 1: banner, 2: 'bad', 3: body })
+    expect(received).toMatchObject([{
+      fullText: 'External mail. Check [链接：security.test]\n\n下周五答复。见 [链接：desk.test] 关于离婚的资料。',
+      linkCount: 2, truncated: false,
+    }])
+    expect(screenMail(mailbox, received[0]!, rules, () => false)).toMatchObject({ reason: 'custom' })
+    expect(skipped).toBe(0)
+    expect(server.commands.some((line) => line.includes('BODY.PEEK[2]'))).toBe(false)
+    expect(server.forbidden).toEqual([])
+  })
+
+  it('uses the HTML alternative when a short placeholder is long on the wire', async () => {
+    const text = '请使用支持网页格式的邮件客户端来阅读这封邮件。'
+    expect(Buffer.from(text).toString('base64').length).toBeGreaterThan(80)
+    const { received } = await collect([mail(1, 1, text, { html: '<p>请在周五下班前提供报价。</p>' })])
+    expect(received).toMatchObject([{ fullText: '请在周五下班前提供报价。', truncated: false }])
+  })
+
+  it('recognizes a long HTML placeholder and retains the plain version if the page is unreadable', async () => {
+    const text = 'This message is only available in HTML. Please use a mail client that supports HTML to view it.'
+    const { received } = await collect([
+      mail(1, 1, text, { html: '<p>Meet at 10.</p>' }),
+      mail(2, 2, text, { html: '<p>Missing</p>' }),
+    ], undefined, (command, parameters) => {
+      if (command === 'UID FETCH' && parameters.startsWith('2 (UID BODY.PEEK[2]')) return 'NO missing section'
+    })
+    expect(received.map(({ fullText }) => fullText)).toEqual(['Meet at 10.', text])
+  })
+
+  it('leaves room for one nested alternative next to a banner and never appends both views', async () => {
+    const banner = 'External'
+    const plain = 'Please read this message in a mail client that supports HTML display.'.repeat(2)
+    const html = '<p>Meet in room 304</p>'
+    const structure = `(${part('PLAIN', banner.length)}(${part('PLAIN', plain.length)}${part('HTML', html.length)} "ALTERNATIVE") "MIXED")`
+    const { received, server } = await collectParts(structure, { 1: banner, '2.1': plain, '2.2': html })
+    expect(received).toMatchObject([{ fullText: 'External\n\nMeet in room 304', truncated: false }])
+    expect(server.commands.filter((line) => /BODY\.PEEK\[\d/.test(line))).toHaveLength(2)
+  })
+
+  it('keeps one copy of repeated content and counts its links once', async () => {
+    const body = 'Agenda https://desk.test/private'
+    const plain = part('PLAIN', body.length)
+    const { received } = await collectParts(`(${plain}${plain} "MIXED")`, { 1: body, 2: body })
+    expect(received).toMatchObject([{ fullText: 'Agenda [链接：desk.test]', linkCount: 1, truncated: false }])
+  })
+
+  it('shares the body limit between independent sections even if the server sends more', async () => {
+    const first = 'Banner'.padEnd(limit - 4)
+    const rest = 'MailExtra'
+    const { received, server } = await collectParts(`(${part('PLAIN', first.length)}${part('PLAIN', rest.length)} "MIXED")`, { 1: first, 2: rest })
+    expect(server.commands).toContain('UID FETCH 1 (UID BODY.PEEK[2]<0.4>)')
+    expect(received).toMatchObject([{ fullText: 'Banner\n\nMail', truncated: true }])
+  })
+
+  it('does not spend both reads on banners before the actual body', async () => {
+    const short = part('PLAIN', 4)
+    const third = 'Please confirm the quote by Friday.'
+    const { received, server } = await collectParts(`(${short}${short}${part('PLAIN', third.length)} "MIXED")`, { 1: 'Note', 2: 'Info', 3: third })
+    expect(received).toMatchObject([{ fullText: `Note\n\n${third}`, truncated: true }])
+    expect(server.commands.filter((line) => /BODY\.PEEK\[\d/.test(line))).toHaveLength(2)
+  })
+
+  it('does not claim to have checked a missing section or a third independent body', async () => {
+    const plain = part('PLAIN', 4)
+    for (const count of [2, 3]) {
+      const { received, server } = await collectParts(`(${plain.repeat(count)} "MIXED")`, count === 2 ? { 1: 'Part' } : { 1: 'Part', 2: 'More', 3: 'Last' })
+      expect(received).toMatchObject([{ truncated: true }])
+      expect(screenMail(mailbox, received[0]!, rules, () => false)).toMatchObject({ isPartial: true, checkedKeywords: [] })
+      expect(server.commands.filter((line) => /BODY\.PEEK\[\d/.test(line))).toHaveLength(2)
+    }
+  })
+
+  it('collects an unencoded section with a NIL transfer encoding', async () => {
+    const { received, skipped } = await collectParts(part('PLAIN', 4).replace('"8BIT"', 'NIL'), { 1: 'Mail' })
+    expect(received).toMatchObject([{ fullText: 'Mail', truncated: false }])
+    expect(skipped).toBe(0)
+  })
+
   describe.each(['PLAIN', 'HTML'])('second %s part', (kind) => {
     const alternative = kind === 'HTML' ? '<p>Agenda</p>' : 'Agenda'
     const attachment = '("TEXT" "PLAIN" ("NAME" "notes.txt") NIL NIL "8BIT" 3 1)'
