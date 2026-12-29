@@ -375,7 +375,7 @@ export function GroupChatPage(props: GroupChatPageProps) {
       </div>
       {dialog?.kind === 'adopt' && <AdoptDialog key={dialog.preview.previewId} preview={dialog.preview} group={groups.find(({ groupId }) => groupId === dialog.preview.groupId)} writePercent={groups.find(({ groupId }) => groupId === dialog.preview.groupId)?.writePercent} replacesMissingFolder={groups.some(({ groupId, folder }) => groupId === dialog.preview.groupId && folder.missing)} members={props.members} busy={props.busy} onAdopt={props.onAdopt} onClose={props.onDialogClose} />}
       {dialog?.kind === 'confirm-undo' && <ConfirmUndoDialog key={dialog.preview.previewId} title={dialog.title} preview={dialog.preview} busy={props.busy} onConfirm={props.onConfirmUndo} onClose={props.onDialogClose} />}
-      {dialog?.kind === 'undo' && <UndoDialog restored={dialog.restored} kept={dialog.kept} blocked={dialog.blocked} busy={props.busy} onRetry={() => props.onUndo(dialog.groupId, dialog.notice)} onOpenFile={props.onOpenProjectFile} onClose={props.onDialogClose} />}
+      {dialog?.kind === 'undo' && <UndoDialog restored={dialog.restored} summary={dialog.summary} kept={dialog.kept} blocked={dialog.blocked} busy={props.busy} onRetry={() => props.onUndo(dialog.groupId, dialog.notice)} onOpenFile={props.onOpenProjectFile} onClose={props.onDialogClose} />}
       {dialog?.kind === 'delete' && <DeleteDialog title={dialog.title} preview={dialog.preview} members={props.members} busy={props.busy} onDelete={() => props.onDelete(dialog.preview.groupId)} onClose={props.onDialogClose} />}
     </AppLayout>
   )

@@ -157,11 +157,13 @@ export function ConfirmUndoDialog(props: ConfirmUndoProps) {
 }
 
 export function UndoConfirmation({ title, preview, busy, writing, onConfirm, onClose }: ConfirmUndoProps & { writing?: boolean }) {
-  const { folderName, restore, remove, kept, blocked } = preview
+  const { folderName, restore, remove, removeDirectories = [], kept, blocked } = preview
+  const deleting = remove.length + removeDirectories.length > 0
   const guard = useSubmitOnceShown({ submitting: busy })
   const groups = [
     { action: '改回写入前', names: restore },
     { action: '永久删除', names: remove, danger: true },
+    { action: '上次写入时新建的文件夹', names: removeDirectories, danger: true },
     { action: '保留当前版本', names: kept },
     { action: '暂时无法处理', names: blocked },
   ].filter(({ names }) => names.length > 0)
@@ -169,8 +171,12 @@ export function UndoConfirmation({ title, preview, busy, writing, onConfirm, onC
     <>
       <h2>撤销“{revealHidden(title)}”的上次写入？</h2>
       <p>
-        {restore.length + remove.length === 0 ? `不会改动“${revealHidden(folderName)}”中的文件。` : `将按以下清单处理“${revealHidden(folderName)}”中的文件。`}
-        {remove.length > 0 && <strong>其中 {remove.length} 个文件将永久删除，不进回收站。</strong>}
+        {restore.length === 0 && !deleting ? `不会改动“${revealHidden(folderName)}”中的文件。` : `将按以下清单处理“${revealHidden(folderName)}”中的内容。`}
+        {deleting && <strong>
+          {remove.length > 0 && `其中 ${remove.length} 个文件将永久删除。`}
+          {removeDirectories.length > 0 && '下列文件夹空了才会删除。'}
+          删除后不进回收站。
+        </strong>}
       </p>
       {groups.length > 0 && (
         <div className="group-chat-dialog-paths" tabIndex={0} role="group" aria-label="撤销涉及的文件">
@@ -185,7 +191,7 @@ export function UndoConfirmation({ title, preview, busy, writing, onConfirm, onC
       <p>{blocked.length > 0 ? '有文件暂时无法处理。将保留备份和“已采用”状态，可稍后重试。' : '确认后，这个版本将不再标为“已采用”。'}</p>
       <div className="group-chat-dialog-actions">
         <Button data-autofocus disabled={writing} onClick={onClose}>取消</Button>
-        <SettlingButton variant={remove.length > 0 ? 'danger' : 'primary'} guard={guard} disabled={busy} onSubmit={() => onConfirm(preview.previewId)}>{writing ? '正在撤销' : '确认撤销'}</SettlingButton>
+        <SettlingButton variant={deleting ? 'danger' : 'primary'} guard={guard} disabled={busy} onSubmit={() => onConfirm(preview.previewId)}>{writing ? '正在撤销' : '确认撤销'}</SettlingButton>
       </div>
     </>
   )
@@ -193,6 +199,7 @@ export function UndoConfirmation({ title, preview, busy, writing, onConfirm, onC
 
 interface UndoDialogProps {
   restored: number
+  summary?: string
   kept: ReadonlyArray<string>
   blocked: ReadonlyArray<string>
   busy?: boolean
@@ -205,11 +212,12 @@ export function UndoDialog(props: UndoDialogProps) {
   return <Dialog label="撤销" width={720} className="group-chat-dialog" onClose={props.onClose}><UndoReport {...props} /></Dialog>
 }
 
-export function UndoReport({ restored, kept, blocked, busy, onOpenFile, onRetry, onClose }: UndoDialogProps) {
+export function UndoReport({ restored, summary, kept, blocked, busy, onOpenFile, onRetry, onClose }: UndoDialogProps) {
   const first = kept.length > 0 ? 'group-chat-dialog-files' : 'group-chat-dialog-files first'
   return (
     <>
       <h2>已撤销 {restored} 个文件，{kept.length + blocked.length} 个未撤销</h2>
+      {summary && <p>{summary}。</p>}
       {kept.length > 0 && (
         <>
           <p>以下文件在写入后又有修改，已保留当前版本。</p>

@@ -573,11 +573,11 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
    * 上次写入没成、撤销到一半断了，还没退干净的，先退干净。退不干净就到此为止：接着写会把这一笔盖掉，
    * 删群聊会把客户原来那份文件唯一的备份删掉。没有要恢复的给 null。confirmed 是客户点了「重试」。
    */
-  async function settlePending(scope: Scope, group: LiveGroup, confirmed = false): Promise<Pick<RevertResult, 'restored' | 'changed'> | null> {
+  async function settlePending(scope: Scope, group: LiveGroup, confirmed = false): Promise<Omit<RevertResult, 'blocked'> | null> {
     const { record } = group
     const pending = record.pendingAdoption ?? record.adoptions.at(-1)
     if (!pending) return null
-    let reverted: Pick<RevertResult, 'restored' | 'changed'> = { restored: 0, changed: [] }
+    let reverted: Omit<RevertResult, 'blocked'> = { restored: 0, changed: [] }
     const adoptionRoot = scope.store.adoptionRoot(record.groupId, pending.adoptionId)
     const journal = await readJournal(adoptionRoot)
     if (requireUndoPreview(group, journal)) {
@@ -586,8 +586,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     }
     if (!record.pendingAdoption && journal?.phase !== 'undoing') return null
     if (journal?.phase === 'applying' || journal?.phase === 'undoing') {
-      const { blocked, restored, changed, reason, journal: recovered } = await folders.withExclusiveWrite(journal.targetRoot, () => recoverAdoption(adoptionRoot, { confirmed: confirmed && !group.unseen.has(pending.adoptionId) }))
-      reverted = { restored, changed }
+      const { blocked, restored, removed, removedDirectories, changed, reason, journal: recovered } = await folders.withExclusiveWrite(journal.targetRoot, () => recoverAdoption(adoptionRoot, { confirmed: confirmed && !group.unseen.has(pending.adoptionId) }))
+      reverted = { restored, removed, removedDirectories, changed }
       group.holdReason = noteHold(group, pending.adoptionId, reason)
       group.unrestored = blocked
       if (requireUndoPreview(group, recovered)) {
@@ -2541,7 +2541,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       const { groupId, previewId, earlierFolder, keepNoticeId, notice } = parseUndoInput(value)
       const scope = await openScope()
       const group = findGroup(scope, groupId)
-      const { restored, changed, blocked } = await exclusively(group, async () => {
+      const { restored, removed, removedDirectories, changed, blocked } = await exclusively<RevertResult>(group, async () => {
         findGroup(scope, groupId)
         const { record } = group
         // 客户点的是他看到的那一条。连点两下时第二下到这里，情况已经换了，什么都不做，把最新的还给他看。
@@ -2590,7 +2590,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
         await visitEarlier(scope, group).catch((error: unknown) => log('earlier-folder', error))
         return result
       }).finally(() => emit(scope, group))
-      return { restored, kept: changed, blocked, group: viewGroup(group) }
+      return { restored, removed, removedDirectories, kept: changed, blocked, group: viewGroup(group) }
     }),
 
     previewDeletion: (value) => answer('preview-deletion', async () => {

@@ -1767,7 +1767,7 @@ describe('writing a version into the project', () => {
     expect(fs.existsSync(path.join(project, 'extra.css'))).toBe(true)
     expect((await view(groupId)).adoption?.providerId).toBe('codex')
     const input = { groupId, previewId: preview.previewId }
-    expect(data(await service.undoAdoption(input))).toMatchObject({ restored: 2, kept: ['notes.txt'], blocked: [], group: { adoption: null } })
+    expect(data(await service.undoAdoption(input))).toMatchObject({ restored: 2, removed: 1, kept: ['notes.txt'], blocked: [], group: { adoption: null } })
     expect(fs.readFileSync(page, 'utf8')).toBe('old')
     expect(fs.existsSync(path.join(project, 'extra.css'))).toBe(false)
     expect(fs.readFileSync(notes, 'utf8')).toBe('mine')
@@ -1788,6 +1788,23 @@ describe('writing a version into the project', () => {
     expect(await service.undoAdoption({ groupId, previewId: next.previewId })).toMatchObject({ ok: false, error: { code: 'PREVIEW_EXPIRED' } })
     expect(fs.readFileSync(extra, 'utf8')).toBe('new')
     expect(fs.readFileSync(page, 'utf8')).toBe('codex')
+  })
+
+  it('asks again when the folder cleanup list changes without changing any file', async () => {
+    const { project, groupId, page } = await twoVersions({ 'pages/new.css': 'new' })
+    data(await adoptVersion(groupId, 'codex'))
+    const pages = path.join(project, 'pages')
+    fs.unlinkSync(path.join(pages, 'new.css'))
+    const first = data(await service.previewUndo({ groupId }))
+    expect(first).toMatchObject({ remove: [], removeDirectories: ['pages'] })
+    fs.renameSync(pages, path.join(project, 'other'))
+    fs.mkdirSync(pages)
+    expect(await service.undoAdoption({ groupId, previewId: first.previewId })).toMatchObject({ ok: false, error: { code: 'PREVIEW_EXPIRED' } })
+    expect(fs.readFileSync(page, 'utf8')).toBe('codex')
+    const next = data(await service.previewUndo({ groupId }))
+    expect(next.removeDirectories).toBeUndefined()
+    expect(data(await service.undoAdoption({ groupId, previewId: next.previewId }))).toMatchObject({ restored: 1, removedDirectories: 0 })
+    expect(fs.readdirSync(pages)).toEqual([])
   })
 
   it('does not let a confirmation undo another version, a new login or the preceding write', async () => {
