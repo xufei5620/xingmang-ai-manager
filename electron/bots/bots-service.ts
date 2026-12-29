@@ -124,7 +124,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     describe: generation.engine,
   }
   /** 每个 Bot 的文件夹里最近一次看到有什么。只有名字和大小，不存盘。 */
-  const scans = new Map<string, { folderId: string; files: readonly CompanionSourceFile[] }>()
+  const scans = new Map<string, { folder: NonNullable<StoredBot['folder']>; files: readonly CompanionSourceFile[] | null }>()
   /** 建草稿时还没有编号可记，先在这里认重复点的那一下。 */
   const describing = new Map<string, Promise<string>>()
   let current: { readonly key: string; readonly owner: RealmAccountOwner; lease: UiAccountLease; readonly session: BotSession; readonly ready: Promise<void> } | null = null
@@ -135,7 +135,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   let disposed = false
   let suspended = false
   /** 过期重登、暂时切号或取消更新都没有退出软件。只记原账号在用的编号，重新读成后再放下。 */
-  const keptDrafts = new Map<string, ReadonlySet<string>>()
+  const keptDrafts = new Map<string, Set<string>>()
   /** 前面几次收尾都做完了才算完。整理文件要等手上这一个搬好，不能两份一起动。 */
   let closing: Promise<unknown> = Promise.resolve()
 
@@ -156,7 +156,10 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   function rememberDrafts(): void {
     if (!current) return
     const drafts = current.session.drafts()
-    if (drafts.length) keptDrafts.set(current.key, new Set(drafts.map(({ bot }) => bot.botId)))
+    if (!drafts.length) return
+    const kept = keptDrafts.get(current.key) ?? new Set<string>()
+    for (const { bot } of drafts) kept.add(bot.botId)
+    keptDrafts.set(current.key, kept)
   }
 
   /** 换账号不作废，只有原账号在删除后一分钟内能用。 */
@@ -203,7 +206,13 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       },
     })
     current = { key: key!, owner, lease, session, ready: session.load() }
-    current.ready.then(() => { if (current?.session === session) keptDrafts.delete(key) }, onError)
+    current.ready.then(() => {
+      // load 成功也可能有个别存档暂时读不到。它们还没交回会话，下一次重登仍要保留。
+      const kept = keptDrafts.get(key)
+      if (current?.session !== session || !kept) return
+      for (const id of kept) if (session.peek(id)) kept.delete(id)
+      if (!kept.size) keptDrafts.delete(key)
+    }, onError)
     return current
   }
 
@@ -233,6 +242,10 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
 
   function detailOf(live: LiveBot): CompanionDetail {
     const detail = buildDetail(live.bot, live.activity, contextOf(live))
+    if (detail.kind === 'custom' && detail.folder?.allowed) {
+      const listing = currentScan(live.bot)
+      return { ...detail, fileScan: !listing ? 'pending' : listing.files === null ? 'failed' : 'ready' }
+    }
     if (detail.kind !== 'tidy') return detail
     const count = lastCount && lastCount.folderId === detail.folder?.folderId ? lastCount.count : live.bot.preset?.tidyFileCount ?? null
     // 旧版本把选空目录记作完成一次任务，现在只在当前目录旁显示最近核实的数量。
@@ -243,17 +256,22 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     return buildDraft(live.bot, live.activity, contextOf(live))
   }
 
-  function scannedFiles({ botId, folder }: StoredBot): readonly CompanionSourceFile[] {
-    const scan = scans.get(botId)
-    return scan && folder?.folderId === scan.folderId ? scan.files : []
+  function currentScan({ botId, folder }: StoredBot) {
+    const listing = scans.get(botId)
+    // 重新开启权限时目录编号不变，但上一次授权期间看到的文件不能再用。
+    return folder?.allowed && listing?.folder === folder ? listing : undefined
+  }
+
+  function scannedFiles(bot: StoredBot): readonly CompanionSourceFile[] {
+    return currentScan(bot)?.files ?? []
   }
 
   /** 文件编号由名字算出。迟到的旧目录名单不能用于新目录，即便两边文件同名。 */
   async function scan({ botId, kind, folder, source }: StoredBot): Promise<void> {
     if (kind !== 'custom' || !folder?.allowed) return
     const opened = current
-    const files = await listSourceFiles(folder.path, folders, new Set(source?.selected)).catch(() => [])
-    if (opened === current && opened?.session.peek(botId)?.bot.folder === folder) scans.set(botId, { folderId: folder.folderId, files })
+    const files = await listSourceFiles(folder.path, folders, new Set(source?.selected)).catch(() => null)
+    if (opened === current && opened?.session.peek(botId)?.bot.folder === folder) scans.set(botId, { folder, files })
   }
 
   function listedBots(session: BotSession): readonly LiveBot[] {
@@ -446,7 +464,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         }
       })
       session.find(botId)
-      scans.set(botId, { folderId: nextFolder.folderId, files })
+      scans.set(botId, { folder: nextFolder, files })
     } finally {
       live.selecting = false
     }
@@ -766,7 +784,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         ...bot, folder: { folderId: randomUUID(), path: target, allowed: true }, source: { selected: [], known: files.map(({ name }) => name) },
         draft: { ...requireDraft(bot, revision), revision: revision + 1 },
       }))
-      scans.set(draftId, { folderId: session.find(draftId).bot.folder!.folderId, files })
+      scans.set(draftId, { folder: session.find(draftId).bot.folder!, files })
     }),
     tryDraft: (input) => actDraft(input, async (session, draftId, fields) => {
       const requestId = readId(fields, 'clientRequestId')
@@ -862,6 +880,13 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         const current = localSlot(now())
         return { ...next, after: bot.kind !== 'custom' && bot.after > current ? bot.after : current, before: null }
       })
+      if (allowed) {
+        const { bot } = session.find(botId)
+        if (bot.kind === 'custom' && bot.folder?.allowed) {
+          await scan(bot)
+          if (session.find(botId).bot.folder === bot.folder) announce(session, botId)
+        }
+      }
     }),
     updateNewsSettings: (input) => act(input, async (session, botId, fields) => {
       if (session.find(botId).bot.kind !== 'news' || fields.recommendedSourcesEnabled === true) throw invalid()
@@ -968,6 +993,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       const names = readIds(fields.fileIds, tidyLimits.files).flatMap((fileId) => fresh.get(fileId) ?? [])
       await session.update(botId, (bot) => {
         if (!bot.source || bot.folder !== scanned.folder) throw invalid()
+        if (hasUnsavedOutput(bot)) throw invalid('请先保存上次生成的表格，再确认新文件')
         const selected = decision === 'allow' ? [...new Set([...bot.source.selected, ...names])] : bot.source.selected
         if (selected.length > COMPANION_LIMITS.maxSourceFiles) throw new BotRequestError('LIMIT_REACHED', `一次最多读取 ${COMPANION_LIMITS.maxSourceFiles} 个文件`)
         return { ...bot, source: { selected, known: [...new Set([...bot.source.known, ...names])] } }

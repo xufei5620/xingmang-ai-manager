@@ -108,7 +108,7 @@ export interface BotsActions {
   onSaveMemory(companionId: string, text: string, memoryId?: string): ActionResult
   onRemoveMemory(companionId: string, memoryId: string): ActionResult
   onAnswer(companionId: string, requestId: string, answer: QuestionAnswer): ActionResult
-  onDecideNewFiles(companionId: string, decision: 'allow' | 'ignore'): ActionResult
+  onDecideNewFiles(bot: Pick<CompanionDetail, 'companionId' | 'newFiles'>, decision: 'allow' | 'ignore'): ActionResult
   onOpenOutput(companionId: string, fileId?: string): ActionResult
   onPrint(companionId: string, runId: string): ActionResult
 

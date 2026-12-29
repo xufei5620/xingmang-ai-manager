@@ -58,6 +58,16 @@ describe('Bot folder permissions', () => {
     }
   })
 
+  it('never reports an unverified source folder as empty', () => {
+    const bot = { ...salesDoneBot, state: 'setup-required' as const, files: [] }
+    const pending = render({ ...bot, fileScan: 'pending' })
+    const failed = render({ ...bot, fileScan: 'failed' })
+    expect(pending).toContain('正在检查文件夹')
+    expect(failed).toContain('未能读取文件夹')
+    expect(pending + failed).not.toContain('没有能读取的文件')
+    expect(render({ ...bot, fileScan: 'ready' })).toContain('这个文件夹里没有能读取的文件')
+  })
+
   it('keeps normal controls when an existing folder has no current scan', () => {
     expect(buttons(render({ ...salesDoneBot, files: [] }), '立即运行')).toHaveLength(1)
     expect(buttons(render({ ...salesRunningBot, files: [] }), '暂停计划')).toHaveLength(1)
