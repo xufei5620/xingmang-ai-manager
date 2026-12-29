@@ -203,45 +203,28 @@ index cf7fb9e..81857ae 100644
  export const extractSync = (opt, files) => coreExtractSync(fill(opt, fsSync, true), files);
  export function create(opt, files) {
 diff --git a/package.json b/package.json
-index 027a9f2..b83ad6b 100644
+index cea7096..cf4b1fe 100644
 --- a/package.json
 +++ b/package.json
-@@ -67,11 +67,11 @@
-       ".": {
-         "import": {
-           "types": "./dist/esm/server/index.d.ts",
--          "default": "./dist/esm/server/index.min.js"
-+          "default": "./dist/esm/server/index.js"
-         },
-         "require": {
-           "types": "./dist/commonjs/server/index.d.ts",
--          "default": "./dist/commonjs/server/index.min.js"
-+          "default": "./dist/commonjs/server/index.js"
-         }
-       },
-       "./core/raw": "./src/index.ts",
-@@ -94,11 +94,11 @@
+@@ -97,18 +97,18 @@
      ".": {
        "import": {
          "types": "./dist/esm/server/index.d.ts",
--        "default": "./dist/esm/server/index.min.js"
+-        "default": "./dist/esm/index.min.js"
 +        "default": "./dist/esm/server/index.js"
        },
        "require": {
          "types": "./dist/commonjs/server/index.d.ts",
--        "default": "./dist/commonjs/server/index.min.js"
+-        "default": "./dist/commonjs/index.min.js"
 +        "default": "./dist/commonjs/server/index.js"
        }
-     },
-     "./core/raw": {
-@@ -123,9 +123,9 @@
      }
    },
    "type": "module",
--  "main": "./dist/commonjs/server/index.min.js",
+-  "main": "./dist/commonjs/index.min.js",
 +  "main": "./dist/commonjs/server/index.js",
    "types": "./dist/commonjs/server/index.d.ts",
--  "module": "./dist/esm/server/index.min.js",
+-  "module": "./dist/esm/index.min.js",
 +  "module": "./dist/esm/server/index.js",
    "allowScripts": {
      "esbuild@0.28.0": true,
