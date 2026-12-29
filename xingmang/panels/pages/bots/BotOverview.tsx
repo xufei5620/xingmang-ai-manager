@@ -13,8 +13,8 @@ import type { ActionResult, BotsActions, MailBot, SuggestedKind } from './types'
 
 export const suggestedBots: Readonly<Record<SuggestedKind, { readonly name: string; readonly description: string; readonly action: string }>> = {
   mail: { name: '邮件助手', description: '每天早上汇总待回复和即将到期的邮件', action: '连接邮箱' },
-  news: { name: '每日资讯', description: '按关注主题每日精选资讯，附原文链接', action: '设置关注主题' },
-  tidy: { name: '文件整理', description: '自动整理文件夹，执行前先确认方案', action: '选择文件夹' },
+  news: { name: '每日资讯', description: '按关注主题精选资讯，附原文链接', action: '设置关注主题' },
+  tidy: { name: '文件整理', description: '生成整理方案，你确认后再移动文件', action: '选择文件夹' },
 }
 
 const examples = ['每天 21:30 汇总销售表', '每天生成 10 道口算题', '每月 1 日汇总支出']

@@ -505,6 +505,7 @@ describe('news', () => {
     expect(unwrap(await service.updateNewsSettings({ companionId, topics: ['手机'] }))).toMatchObject({ state: 'setup-required', statusLabel: '未添加网站' })
     expect(await service.updateNewsSettings({ companionId, addSite: '192.168.1.1' })).toMatchObject({ ok: false, error: { code: 'SITE_NOT_ALLOWED' } })
     expect(unwrap(await service.updateNewsSettings({ companionId, addSite: 'example.com' })).state).toBe('idle')
+    unwrap(await service.updateSettings({ companionId, scheduleEnabled: true }))
     expect(kit.requests).toHaveLength(0)
     answers(JSON.stringify({ items: [1, 2, 3].map((article) => ({ article, topic: '手机', title: `标题${article}`, summary: '便宜了', quote: '折叠屏手机今天开卖' })) }))
     return companionId

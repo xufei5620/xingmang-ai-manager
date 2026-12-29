@@ -36,6 +36,8 @@ function sortInto(name: string): void {
 async function planned(): Promise<CompanionDetail> {
   const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
   unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+  unwrap(await service.updateSettings({ companionId, scheduleEnabled: true }))
+  unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
   return until(read(companionId), ({ state }) => state === 'awaiting-confirmation')
 }
 
@@ -120,6 +122,7 @@ describe('names and accounts', () => {
     }
     const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
     unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
     while (!release) await settle()
     const before = unwrap(await service.getOverview()).sessionRevision
     kit.signIn('7')
@@ -136,7 +139,9 @@ describe('names and accounts', () => {
     const { planId, revision } = planOf(unwrap(await read(companionId)()))
     unwrap(await service.confirmTidyPlan({ companionId, planId, revision }))
     await until(read(companionId), ({ state }) => state === 'idle')
-    unwrap(await service.updateSettings({ companionId, schedule: { frequency: 'daily', time: '10:01' } }))
+    await kit.clock.advance(day)
+    const scheduled = unwrap(await service.updateSettings({ companionId, schedule: { frequency: 'daily', time: '10:01' } }))
+    expect(scheduled.nextRunAt).toBe(new Date(kit.clock.now().getTime() + 60_000).toISOString())
     kit.write('b.pdf')
     const change = service.updateSettings({ companionId, schedule: { frequency: 'daily', time: '23:00' } })
     await kit.clock.advance(2 * 60_000)

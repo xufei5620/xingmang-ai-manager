@@ -8,6 +8,7 @@ import './bots.css'
 
 export function BotsPage({ view, overview, mail, mailOpen = true, now, newCompanionId, voiceButton, back, actions }: BotsPageProps) {
   const empty = overview.companions.length === 0 && mail === null
+  const joined = view.page === 'detail' && (view.bot.kind === 'custom' || overview.companions.some(({ companionId }) => companionId === view.bot.companionId))
   const column = (
     <BotColumn
       bots={overview.companions}
@@ -26,7 +27,7 @@ export function BotsPage({ view, overview, mail, mailOpen = true, now, newCompan
             ? <BotWelcome kinds={mailOpen ? presetKinds : presetKinds.filter((kind) => kind !== 'mail')} voiceButton={voiceButton} actions={actions} />
             : <BotOverview overview={overview} mail={mail} now={now} newCompanionId={newCompanionId} actions={actions} />)}
           {view.page === 'create' && <BotCreate draft={view.draft} request={view.request} suggestedKinds={overview.suggestedKinds} voiceButton={voiceButton} actions={actions} />}
-          {view.page === 'detail' && <BotDetail key={view.bot.companionId} bot={view.bot} startsAtLogin={overview.runsWithoutOpening} now={now} actions={actions} />}
+          {view.page === 'detail' && <BotDetail key={view.bot.companionId} bot={view.bot} joined={joined} startsAtLogin={overview.runsWithoutOpening} now={now} actions={actions} />}
         </div>
       </AppLayout>
     </div>

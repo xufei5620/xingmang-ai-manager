@@ -2,10 +2,11 @@ import type { CompanionDetail } from '../../../core/companion-contract'
 import { useState, type FormEvent } from 'react'
 import { Button, IconButton, Switch } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
+import { SettingsSubdialog } from '../settings/SettingsSubdialog'
 import { useLeaveGuard, useUnsavedText } from '../shared/unsaved-text'
 import { ActionButton, isRepeatedClick, usePending } from './ActionButton'
 import { AiMenu, Bird, FrequencyMenu, SettingRow, SiteRows, TimeStepper } from './BotParts'
-import { limits, resolvePose, resolveTone } from './bot-state'
+import { limits, resolveHeaderActions, resolvePose, resolvePresetSchedule, resolveTone } from './bot-state'
 import type { BotsActions, SettingsChange } from './types'
 
 function MemoryEditor({ initial, onSave, onCancel }: { initial: string; onSave(text: string): unknown; onCancel(): void }) {
@@ -61,37 +62,52 @@ function Memories({ bot, actions }: { bot: CompanionDetail; actions: BotsActions
 interface ScheduleCardProps {
   bot: CompanionDetail
   startsAtLogin: boolean
-  onChange(change: SettingsChange): void
-  onStartAtLoginChange(enabled: boolean): void
+  firstNews: boolean
+  actions: BotsActions
 }
 
-export function ScheduleCard({ bot, startsAtLogin, onChange, onStartAtLoginChange }: ScheduleCardProps) {
+function ScheduleCard({ bot, startsAtLogin, firstNews, actions }: ScheduleCardProps) {
   /** 已经开着的不占地方；在这里打开的留在原处，点错了能马上关。 */
   const [offered] = useState(!startsAtLogin)
+  const [saving, save] = usePending()
+  const preset = bot.kind === 'custom' ? null : resolvePresetSchedule(bot)
+  const ai = bot.aiOptions.find(({ family }) => family === bot.ai)?.displayName ?? '所选 AI'
+  const onChange = (change: SettingsChange) => actions.onChangeSettings(bot.companionId, change)
   return (
     <div className="bots-card bots-schedule">
       <div><FrequencyMenu plain schedule={bot.schedule} onChange={(schedule) => onChange({ schedule })} /><span className="xm-spacer" /><TimeStepper time={bot.schedule.time} onChange={(time) => onChange({ schedule: { ...bot.schedule, time } })} /></div>
       <div><span className="bots-grow">使用的 AI</span><AiMenu ai={bot.ai} options={bot.aiOptions} onChange={(ai) => onChange({ ai })} /></div>
+      {preset && (
+        <div className="bots-automatic">
+          <div id="bots-run-disclosure">
+            <p>{preset.hint}每次使用 AI 都会产生费用。</p>
+            {bot.kind === 'tidy' && <p>运行时会把文件编号、文件名、大小、修改日期和你设置的记忆发送给 {ai}，不发送文件内容或完整路径。确认前不会移动文件，整理后可还原。</p>}
+          </div>
+          <div className="bots-auto-switch">
+            <span className="bots-grow">自动运行{!preset.enabled && <small>{preset.ready ? '已关闭' : bot.kind === 'news' ? '默认关闭，设置主题和来源后可开启' : '默认关闭，选择文件夹后可开启'}</small>}</span>
+            <button type="button" role="switch" className="xm-switch" aria-label="自动运行" aria-describedby="bots-run-disclosure" aria-checked={preset.enabled} disabled={saving || (!preset.enabled && !preset.ready)} onClick={() => save(() => onChange({ scheduleEnabled: !preset.enabled }))} />
+          </div>
+          {(firstNews || resolveHeaderActions(bot).run) && (
+            <ActionButton variant="primary" className="bots-first-run" aria-describedby="bots-run-disclosure" disabled={!preset.ready} onAction={() => actions.onRun(bot.companionId)}>{firstNews ? '生成首份资讯' : '立即运行'}</ActionButton>
+          )}
+        </div>
+      )}
       {(offered || !startsAtLogin) && (
         <div className="bots-startup">
           <span className="bots-grow">开机自动启动{!startsAtLogin && <small>重启电脑后，需打开星芒 AI 才会运行</small>}</span>
-          <Switch checked={startsAtLogin} label="开机自动启动" onChange={onStartAtLoginChange} />
+          <Switch checked={startsAtLogin} label="开机自动启动" onChange={actions.onChangeStartAtLogin} />
         </div>
       )}
     </div>
   )
 }
 
-/** 每个 Bot 右边那一栏：样子、时间、记住的、能碰的。 */
-export function BotSettingsCard({ bot, startsAtLogin, actions }: { bot: CompanionDetail; startsAtLogin: boolean; actions: BotsActions }) {
-  const pose = resolvePose(resolveTone(bot))
+function Permissions({ bot, actions }: { bot: CompanionDetail; actions: BotsActions }) {
   const { companionId, folder, kind } = bot
   const change = (next: SettingsChange) => actions.onChangeSettings(companionId, next)
+  if (kind === 'tidy' && !folder) return null
   return (
     <>
-      <div className="bots-portrait" data-bird={bot.avatar}><Bird avatar={bot.avatar} pose={pose} scale={bot.avatar === 'crane' ? .92 : 1.24} /></div>
-      <ScheduleCard bot={bot} startsAtLogin={startsAtLogin} onChange={change} onStartAtLoginChange={actions.onChangeStartAtLogin} />
-      <Memories bot={bot} actions={actions} />
       <h3 className="bots-side-heading">权限</h3>
       <div className="bots-card bots-settings">
         {folder && (
@@ -110,7 +126,39 @@ export function BotSettingsCard({ bot, startsAtLogin, actions }: { bot: Companio
           </>
         )}
       </div>
-      <ActionButton variant="quiet" className="bots-remove" onAction={() => actions.onRemove(companionId)}>删除 Bot</ActionButton>
+    </>
+  )
+}
+
+/** 是否已经加入以“我的 Bot”为准。删掉最后一个主题后也要能删掉 Bot。 */
+export function BotSettingsCard({ bot, joined, startsAtLogin, firstNews, actions }: ScheduleCardProps & { joined: boolean }) {
+  const [asking, setAsking] = useState(false)
+  const [removing, run] = usePending()
+  const pose = resolvePose(resolveTone(bot))
+  return (
+    <>
+      {(bot.kind !== 'tidy' || bot.result) && <div className="bots-portrait" data-bird={bot.avatar}><Bird avatar={bot.avatar} pose={pose} scale={bot.avatar === 'crane' ? .92 : 1.24} /></div>}
+      <ScheduleCard bot={bot} startsAtLogin={startsAtLogin} firstNews={firstNews} actions={actions} />
+      {joined ? (
+        <>
+          <Memories bot={bot} actions={actions} />
+          <Permissions bot={bot} actions={actions} />
+          <Button variant="quiet" className="bots-remove" disabled={removing} aria-busy={removing || undefined} onClick={() => setAsking(true)}>删除 Bot</Button>
+        </>
+      ) : <Button variant="quiet" className="bots-remove" onClick={actions.onOpenOverview}>稍后设置</Button>}
+      {joined && asking && (
+        <SettingsSubdialog label="删除 Bot" width={420} top={270} className="small centered" onClose={() => setAsking(false)} footer={<>
+          <Button data-autofocus onClick={() => setAsking(false)}>取消</Button>
+          <Button variant="danger" onClick={(event) => {
+            if (isRepeatedClick(event)) return
+            setAsking(false)
+            run(() => actions.onRemove(bot.companionId))
+          }}>删除</Button>
+        </>}>
+          <h2>删除 Bot？</h2>
+          <p style={{ overflowWrap: 'anywhere' }}>“{bot.name}”将停止运行，设置、记忆和运行记录也会一起删除。</p>
+        </SettingsSubdialog>
+      )}
     </>
   )
 }

@@ -59,8 +59,171 @@ async function planned(): Promise<CompanionDetail> {
   kit.answer = (request) => handOver(request, planFor(['合同', [1]], ['照片', [2]]))
   const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
   unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+  unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
   return until(read(companionId), ({ state }) => state === 'awaiting-confirmation')
 }
+
+describe('preset setup and explicit scheduling', () => {
+  it('keeps previews out of My Bots and does not probe either Mac shortcut', async () => {
+    await service.dispose()
+    const findPlace = vi.fn(() => null)
+    service = kit.createService({ folders: { platform: 'darwin', home: kit.home, ownFolders: [] }, findPlace })
+    const first = unwrap(await service.addPreset({ kind: 'tidy' }))
+    expect(unwrap(await read(first.companionId)()).tidyPlaces).toEqual([{ place: 'downloads', fileCount: null }, { place: 'desktop', fileCount: null }])
+    expect.soft(findPlace).not.toHaveBeenCalled()
+    expect(unwrap(await service.addPreset({ kind: 'tidy' })).companionId).toBe(first.companionId)
+    unwrap(await service.addPreset({ kind: 'news' }))
+    expect.soft(unwrap(await service.getOverview())).toMatchObject({ companions: [], suggestedKinds: ['mail', 'news', 'tidy'] })
+    expect.soft(fs.existsSync(kit.userData)).toBe(false)
+    findPlace.mockClear()
+    expect(await service.chooseTidyFolder({ companionId: first.companionId, place: 'desktop', clientRequestId: requestId() })).toMatchObject({ ok: false })
+    expect(findPlace.mock.calls).toEqual([['desktop']])
+    expect(unwrap(await read(first.companionId)()).tidyPlaces).toHaveLength(2)
+    expect(kit.requests).toEqual([])
+  })
+
+  it.each(['downloads', 'desktop'] as const)('keeps both shortcuts when macOS denies access to %s', async (place) => {
+    await service.dispose()
+    const findPlace = vi.fn(() => kit.downloads)
+    service = kit.createService({ folders: { platform: 'darwin', home: kit.home, ownFolders: [] }, findPlace })
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    const stat = vi.spyOn(fs, 'statSync').mockImplementationOnce(() => { throw Object.assign(new Error(kit.downloads), { code: 'EPERM' }) })
+    try {
+      const result = await service.chooseTidyFolder({ companionId, place, clientRequestId: requestId() })
+      expect(result).toMatchObject({ ok: false, error: { code: 'FOLDER_UNAVAILABLE', customerMessage: expect.stringContaining('系统设置 → 隐私与安全性 → 文件与文件夹') } })
+      expect(JSON.stringify(result)).not.toContain(JSON.stringify(kit.downloads).slice(1, -1))
+    } finally {
+      stat.mockRestore()
+    }
+    expect(unwrap(await read(companionId)()).tidyPlaces.map(({ place }) => place)).toEqual(['downloads', 'desktop'])
+    expect(findPlace.mock.calls).toEqual([[place]])
+    expect(unwrap(await service.getOverview()).companions).toEqual([])
+  })
+
+  it('only counts files when choosing a folder and sends once on an explicit run', async () => {
+    kit.write('合同.pdf')
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    const picked = unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    await until(read(companionId), ({ state }) => state === 'idle')
+    expect.soft(kit.requests).toHaveLength(0)
+    expect.soft(picked).toMatchObject({ folder: { displayName: '下载' }, tidyFileCount: 1, currentRun: null, state: 'idle', nextRunAt: null, scheduleEnabled: false })
+    expect(unwrap(await service.getOverview()).companions.map((bot) => bot.companionId)).toEqual([companionId])
+    await restart()
+    await kit.clock.advance(8 * day)
+    expect(kit.requests).toHaveLength(0)
+    const click = { companionId, clientRequestId: requestId() }
+    await Promise.all([service.runNow(click), service.runNow(click)])
+    const done = await until(read(companionId), ({ state }) => state === 'idle')
+    expect(done.nextRunAt).toBeNull()
+    expect(kit.requests).toHaveLength(1)
+  })
+
+  it('never schedules partial news setup or catches up a slot from before consent', async () => {
+    kit.clock.jump('2026-12-24T07:00:00')
+    const { companionId } = unwrap(await service.addPreset({ kind: 'news' }))
+    unwrap(await service.updateNewsSettings({ companionId, topics: ['天气'] }))
+    expect.soft(unwrap(await service.getOverview()).companions).toEqual([])
+    expect.soft(await service.updateSettings({ companionId, scheduleEnabled: true })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    kit.clock.jump('2026-12-25T09:00:00')
+    const ready = unwrap(await service.updateNewsSettings({ companionId, addSite: 'example.com' }))
+    expect.soft(ready.nextRunAt).toBeNull()
+    expect.soft(kit.clock.timerCount()).toBe(0)
+    await kit.clock.advance(60_000)
+    expect.soft(unwrap(await read(companionId)()).currentRun).toBeNull()
+    const on = unwrap(await service.updateSettings({ companionId, scheduleEnabled: true }))
+    expect(on.nextRunAt).toBe(new Date('2026-12-26T08:00:00').toISOString())
+    await restart()
+    await kit.clock.advance(60_000)
+    expect(unwrap(await read(companionId)()).currentRun).toBeNull()
+    const off = unwrap(await service.updateSettings({ companionId, scheduleEnabled: false }))
+    expect(off.nextRunAt).toBeNull()
+    await kit.clock.advance(day * 2)
+    expect(unwrap(await read(companionId)()).currentRun).toBeNull()
+  })
+
+  it('does not treat the automatic start time of an old preset as consent', async () => {
+    const { companionId } = unwrap(await service.addPreset({ kind: 'news' }))
+    unwrap(await service.updateNewsSettings({ companionId, topics: ['天气'], addSite: 'example.com' }))
+    await service.dispose()
+    editStored(companionId, (bot) => {
+      delete bot.preset
+      bot.after = '2026-12-20 08:00'
+    })
+    service = kit.createService()
+    await service.start()
+    await kit.clock.advance(day)
+    expect(unwrap(await read(companionId)())).toMatchObject({ nextRunAt: null, currentRun: null, news: { topics: ['天气'] } })
+  })
+
+  it('keeps a configured preset available to remove when the last source is removed', async () => {
+    const { companionId } = unwrap(await service.addPreset({ kind: 'news' }))
+    const ready = unwrap(await service.updateNewsSettings({ companionId, topics: ['天气'], addSite: 'example.com' }))
+    unwrap(await service.updateSettings({ companionId, scheduleEnabled: true }))
+    unwrap(await service.updateNewsSettings({ companionId, removeSiteId: ready.news!.sites[0]!.siteId }))
+    await restart()
+    expect(unwrap(await service.getOverview()).companions).toMatchObject([{ companionId, state: 'setup-required' }])
+    const restored = unwrap(await service.updateNewsSettings({ companionId, addSite: 'example.com' }))
+    expect(restored.nextRunAt).toBeNull()
+    unwrap(await service.remove({ companionId }))
+    expect(unwrap(await service.getOverview()).companions).toEqual([])
+  })
+
+  it('starts no earlier than tomorrow even if enabled before the default time', async () => {
+    kit.clock.jump('2026-12-24T07:00:00')
+    const { companionId } = unwrap(await service.addPreset({ kind: 'news' }))
+    unwrap(await service.updateNewsSettings({ companionId, topics: ['天气'], addSite: 'example.com' }))
+    const on = unwrap(await service.updateSettings({ companionId, scheduleEnabled: true }))
+    expect(on.nextRunAt).toBe(new Date('2026-12-25T08:00:00').toISOString())
+    await kit.clock.advance(day)
+    expect(unwrap(await read(companionId)()).currentRun).toBeNull()
+    await kit.clock.advance(3_600_001)
+    expect((await until(read(companionId), ({ currentRun }) => currentRun !== null)).currentRun?.scheduledFor).toBe(on.nextRunAt)
+  })
+
+  it('skips yesterday after sleep and requires fresh consent for a replacement folder', async () => {
+    kit.write('合同.pdf')
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    const scheduled = unwrap(await service.updateSettings({ companionId, scheduleEnabled: true, schedule: { frequency: 'daily', time: '12:00' } }))
+    expect(scheduled.nextRunAt).toBe(new Date('2026-12-25T12:00:00').toISOString())
+    kit.clock.jump('2026-12-26T09:00:00')
+    await kit.clock.advance(120_000)
+    await restart()
+    await kit.clock.advance(120_000)
+    expect(unwrap(await read(companionId)())).toMatchObject({ currentRun: null, nextRunAt: new Date('2026-12-26T12:00:00').toISOString() })
+    expect(kit.requests).toHaveLength(0)
+    const changed = unwrap(await service.chooseTidyFolder({ companionId, place: 'desktop', clientRequestId: requestId() }))
+    expect(changed).toMatchObject({ scheduleEnabled: false, nextRunAt: null, tidyFileCount: 0, folder: { displayName: '桌面' } })
+    await kit.clock.advance(day)
+    expect(unwrap(await read(companionId)()).currentRun).toBeNull()
+  })
+
+  it('does not apply a late folder selection or arm a timer for another account', async () => {
+    await service.dispose()
+    let started!: () => void
+    const opened = new Promise<void>((resolve) => { started = resolve })
+    let complete!: (path: string) => void
+    const choosing = new Promise<string>((resolve) => { complete = resolve })
+    const chooseFolder = () => {
+      started()
+      return choosing
+    }
+    service = kit.createService({ chooseFolder })
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    const pending = service.chooseTidyFolder({ companionId, place: 'other', clientRequestId: requestId() })
+    await opened
+    expect(await service.runNow({ companionId, clientRequestId: requestId() })).toMatchObject({ ok: false })
+    expect.soft(await service.updateSettings({ companionId, scheduleEnabled: true })).toMatchObject({ ok: false })
+    kit.signIn('8')
+    complete(kit.desktop!)
+    expect(await pending).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(unwrap(await service.getOverview()).companions).toEqual([])
+    kit.signIn('7')
+    expect(unwrap(await read(companionId)())).toMatchObject({ scheduleEnabled: false, folder: { displayName: '下载' } })
+    expect(kit.requests).toHaveLength(0)
+  })
+})
 
 describe('when the desktop cannot be found', () => {
   const desktop = (companionId: string) => service.chooseTidyFolder({ companionId, place: 'desktop', clientRequestId: requestId() })
@@ -121,16 +284,16 @@ describe('requests to the model', () => {
     expect(unwrap(await service.getCompanion({ companionId })).state).toBe('setup-required')
   })
 
-  it('sends one request per click, even when the click arrives twice', async () => {
+  it('deduplicates folder choices without turning them into runs, even after a restart', async () => {
     kit.write('a.pdf')
     const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
     const click = { companionId, place: 'downloads', clientRequestId: 'same' } as const
     await Promise.all([service.chooseTidyFolder(click), service.chooseTidyFolder(click)])
-    await until(read(companionId), ({ state }) => state === 'idle')
-    unwrap(await service.chooseTidyFolder(click))
+    const { folder } = await until(read(companionId), ({ state }) => state === 'idle')
+    expect(unwrap(await service.chooseTidyFolder(click)).folder).toEqual(folder)
     await restart()
-    unwrap(await service.chooseTidyFolder(click))
-    expect(kit.requests).toHaveLength(1)
+    expect(unwrap(await service.chooseTidyFolder(click)).folder).toEqual(folder)
+    expect(kit.requests).toHaveLength(0)
     expect(await service.runNow({ companionId, clientRequestId: 'same' })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
   })
 
@@ -138,7 +301,7 @@ describe('requests to the model', () => {
     const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
     unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
     const choice = await until(read(companionId), ({ state }) => state === 'idle')
-    expect(choice.currentRun?.summary).toBe('这个文件夹里没有可整理的文件，请选择其他文件夹')
+    expect(choice).toMatchObject({ tidyFileCount: 0, currentRun: null })
     expect(kit.requests).toHaveLength(0)
 
     // 「立即运行」仍是一次任务，不是又选了一次文件夹。
@@ -158,24 +321,23 @@ describe('tidy', () => {
     const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
     unwrap(await service.chooseTidyFolder({ companionId, place, clientRequestId: requestId() }))
     const get = read(companionId)
-    const hint = '这个文件夹里没有可整理的文件，请选择其他文件夹'
-    expect((await until(get, ({ state }) => state === 'idle')).currentRun?.summary).toBe(hint)
+    expect(await until(get, ({ state }) => state === 'idle')).toMatchObject({ tidyFileCount: 0, currentRun: null })
     await restart()
-    expect(unwrap(await get()).currentRun?.summary).toBe(hint)
+    expect(unwrap(await get())).toMatchObject({ tidyFileCount: 0, currentRun: null })
 
     const file = path.join(folder, '合同.pdf')
     fs.writeFileSync(file, '合同')
     const filled = unwrap(await get())
-    expect.soft(filled.currentRun?.summary).not.toBe(hint)
+    expect.soft(filled).toMatchObject({ tidyFileCount: 1, currentRun: null })
     expect(filled.tidyPlaces).toEqual([
       { place: 'downloads', fileCount: place === 'downloads' ? 1 : 0 },
       { place: 'desktop', fileCount: place === 'desktop' ? 1 : 0 },
     ])
     fs.unlinkSync(file)
-    expect(unwrap(await get()).currentRun?.summary).toBe(hint)
+    expect(unwrap(await get())).toMatchObject({ tidyFileCount: 0, currentRun: null })
     fs.rmdirSync(folder)
     const missing = unwrap(await get())
-    expect(missing.currentRun?.summary).not.toBe(hint)
+    expect(missing).toMatchObject({ tidyFileCount: null, currentRun: null })
     expect(missing.tidyPlaces).toHaveLength(2)
     if (place !== 'other') expect(missing.tidyPlaces.find((entry) => entry.place === place)?.fileCount).toBeNull()
     expect(kit.requests).toHaveLength(0)
@@ -192,7 +354,7 @@ describe('tidy', () => {
     unwrap(await service.chooseTidyFolder({ companionId, place: 'other', clientRequestId: requestId() }))
     const detail = await until(read(companionId), ({ state }) => state === 'paused')
     expect(detail.folder?.displayName).toBe('空目录')
-    expect(detail.currentRun?.summary).toBe('这个文件夹里没有可整理的文件，请选择其他文件夹')
+    expect(detail).toMatchObject({ tidyFileCount: 0, currentRun: null })
     expect(detail.tidyPlaces.map(({ place }) => place)).toEqual(['downloads', 'desktop'])
     expect(kit.requests).toHaveLength(0)
     expect(buildBotMessages(unwrap(await service.getOverview()))).toEqual([])
@@ -220,20 +382,23 @@ describe('tidy', () => {
     const { companionId, tidyPlaces } = unwrap(await service.addPreset({ kind: 'tidy' }))
     expect(tidyPlaces.map(({ fileCount }) => fileCount)).toEqual([1, 1])
     scans = 0
+    const selected = unwrap(await service.chooseTidyFolder({ companionId, place, clientRequestId: requestId() }))
+    expect(selected).toMatchObject({ tidyFileCount: 1, currentRun: null })
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toEqual([])
     const completed = new Promise<CompanionDetail>((resolve) => {
       service.subscribe((event) => {
         if (event.type === 'companion-changed' && event.detail.state === 'idle') resolve(event.detail)
       })
     })
-    unwrap(await service.chooseTidyFolder({ companionId, place, clientRequestId: requestId() }))
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
     const detail = await completed
-    expect(detail.currentRun?.summary).toBe('这个文件夹里没有可整理的文件，请选择其他文件夹')
+    expect(detail).toMatchObject({ tidyFileCount: 0, currentRun: { summary: '没有需要整理的文件' } })
     expect(detail.tidyPlaces).toEqual([{ place: 'downloads', fileCount: 0 }, { place: 'desktop', fileCount: 1 }])
     const beforeReopen = scans
     expect(unwrap(await read(companionId)()).tidyPlaces).toEqual(detail.tidyPlaces)
     expect(scans - beforeReopen).toBe(1)
     expect(kit.requests).toHaveLength(0)
-    expect(buildBotMessages(unwrap(await service.getOverview()))).toEqual([])
+    expect(buildBotMessages(unwrap(await service.getOverview()))).toMatchObject([{ category: 'task', detail: '没有需要整理的文件' }])
   })
 
   it('keeps both shortcuts after empty and nested-only choices, then plans the next folder', async () => {
@@ -263,6 +428,7 @@ describe('tidy', () => {
     kit.chosen = nested
     kit.answer = (request) => handOver(request, planFor(['合同', [1]]))
     unwrap(await choose('other'))
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
     const plan = await until(read(companionId), ({ state }) => state === 'awaiting-confirmation')
     expect(tidyOf(plan).files.map(({ name }) => name)).toEqual(['示例合同.pdf'])
     expect(kit.requests).toHaveLength(1)
@@ -273,8 +439,10 @@ describe('tidy', () => {
     kit.write('资料.pdf')
     const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
     unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
     const detail = await until(read(companionId), ({ state }) => state === 'idle')
-    expect(detail.tidyPlaces).toEqual([])
+    expect(detail.tidyFileCount).toBe(1)
+    expect(detail.tidyPlaces).toEqual([{ place: 'downloads', fileCount: 1 }, { place: 'desktop', fileCount: 0 }])
     expect(kit.requests).toHaveLength(1)
     expect(buildBotMessages(unwrap(await service.getOverview()))).toMatchObject([{ category: 'task', detail: '没有找到能归类的文件' }])
   })
@@ -289,6 +457,7 @@ describe('tidy', () => {
     kit.write('发票.pdf')
     expect(buildBotMessages(unwrap(await service.getOverview()))).toEqual([])
     expect(unwrap(await read(companionId)()).tidyPlaces).toEqual([{ place: 'downloads', fileCount: 1 }, { place: 'desktop', fileCount: 0 }])
+    unwrap(await service.updateSettings({ companionId, scheduleEnabled: true }))
     await kit.clock.advance(8 * day)
     expect(buildBotMessages(unwrap(await service.getOverview()))).toMatchObject([{ category: 'task', detail: '没有需要整理的文件' }])
   })
@@ -384,7 +553,8 @@ function editStored(botId: string, edit: (bot: Record<string, unknown>) => void)
 describe('schedule', () => {
   it('runs on time, then skips while the plan waits for the customer', async () => {
     const { companionId } = await planned()
-    unwrap(await service.updateSettings({ companionId, schedule: { frequency: 'daily', time: '12:00' } }))
+    unwrap(await service.updateSettings({ companionId, scheduleEnabled: true, schedule: { frequency: 'daily', time: '12:00' } }))
+    kit.clock.jump('2026-12-25T10:00:00')
     await kit.clock.advance(day)
     const detail = unwrap(await service.getCompanion({ companionId }))
     expect(kit.requests).toHaveLength(1)
@@ -394,7 +564,7 @@ describe('schedule', () => {
   it('makes up only the latest missed run and does not repeat it after a restart', async () => {
     const { companionId } = await planned()
     const { planId } = tidyOf(unwrap(await service.getCompanion({ companionId })))
-    unwrap(await service.updateSettings({ companionId, schedule: { frequency: 'daily', time: '12:00' } }))
+    unwrap(await service.updateSettings({ companionId, scheduleEnabled: true, schedule: { frequency: 'daily', time: '12:00' } }))
     unwrap(await service.confirmTidyPlan({ companionId, planId, revision: 1 }))
     await until(read(companionId), ({ state }) => state === 'idle')
     kit.write('c.txt')
@@ -411,7 +581,7 @@ describe('schedule', () => {
   it('keeps running after the clock was wrong for a while', async () => {
     const { companionId } = await planned()
     kit.clock.jump('2027-12-26T10:00:00')
-    unwrap(await service.updateSettings({ companionId, schedule: { frequency: 'daily', time: '12:00' } }))
+    unwrap(await service.updateSettings({ companionId, scheduleEnabled: true, schedule: { frequency: 'daily', time: '12:00' } }))
     kit.clock.jump('2026-12-26T10:00:00')
     await kit.clock.advance(2 * day)
     await restart()
@@ -422,6 +592,7 @@ describe('schedule', () => {
 
   it('does not run or make up anything while paused', async () => {
     const { companionId } = await planned()
+    unwrap(await service.updateSettings({ companionId, scheduleEnabled: true }))
     const { planId } = tidyOf(unwrap(await service.getCompanion({ companionId })))
     unwrap(await service.confirmTidyPlan({ companionId, planId, revision: 1 }))
     await until(read(companionId), ({ state }) => state === 'idle')
@@ -444,6 +615,7 @@ async function waiting(): Promise<{ companionId: string; release: (answer: strin
   }
   const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
   unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+  unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
   await until(read(companionId), () => release !== undefined)
   return { companionId, release: (answer) => release(answer) }
 }
@@ -467,7 +639,8 @@ describe('a quit that was called off', () => {
       }),
     } as unknown as UiDomainEnvironment)
     try {
-      const { companionId } = unwrap(await runtime.service.addPreset({ kind: 'tidy' }))
+      const { companionId } = unwrap(await runtime.service.addPreset({ kind: 'news' }))
+      unwrap(await runtime.service.updateNewsSettings({ companionId, topics: ['天气'], addSite: 'example.com' }))
       const events: CompanionDomainEvent[] = []
       runtime.service.subscribe((event) => { events.push(event) })
       const told = vi.fn()
@@ -512,12 +685,13 @@ describe('a quit that was called off', () => {
     kit.write('a.pdf')
     const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
     unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
     await until(read(companionId), ({ state }) => state === 'idle')
-    unwrap(await service.updateSettings({ companionId, schedule: { frequency: 'daily', time: '12:00' } }))
+    unwrap(await service.updateSettings({ companionId, scheduleEnabled: true, schedule: { frequency: 'daily', time: '12:00' } }))
     expect(kit.requests).toHaveLength(1)
 
     await service.suspend()
-    kit.clock.jump('2026-12-24T12:01:00')
+    kit.clock.jump('2026-12-25T12:01:00')
     service.wake()
     await service.start()
     kit.signIn('7')
@@ -534,7 +708,8 @@ describe('a quit that was called off', () => {
   })
 
   it('opens nothing when nobody is signed in by then, and the next customer sees only their own', async () => {
-    unwrap(await service.addPreset({ kind: 'tidy' }))
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
     const events: CompanionDomainEvent[] = []
     service.subscribe((event) => { events.push(event) })
     await service.suspend()
@@ -555,7 +730,7 @@ describe('a quit that was called off', () => {
 
   it('stops for good when the customer really quits afterwards', async () => {
     const { companionId } = await planned()
-    unwrap(await service.updateSettings({ companionId, schedule: { frequency: 'daily', time: '12:00' } }))
+    unwrap(await service.updateSettings({ companionId, scheduleEnabled: true, schedule: { frequency: 'daily', time: '12:00' } }))
     await service.suspend()
     await service.reopen()
     expect(kit.clock.timerCount()).toBe(1)
@@ -648,6 +823,8 @@ describe('failures', () => {
     kit.answer = () => Promise.reject(error)
     const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
     unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    unwrap(await service.updateSettings({ companionId, scheduleEnabled: true }))
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
     expect((await until(read(companionId), ({ state }) => state === 'stopped')).stopReason).toBe(stopReason)
     await kit.clock.advance(8 * day)
     expect(kit.requests).toHaveLength(1)
@@ -658,6 +835,7 @@ describe('failures', () => {
     kit.answer = (request) => handOver(request, '做不到')
     const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
     unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
     const failed = await until(read(companionId), ({ state, currentRun }) => state === 'idle' && currentRun !== null)
     expect(failed).toMatchObject({ stopReason: null, stopDetail: '分析文件：AI 的回复无法识别', currentRun: { outcome: 'failed' }, result: null, olderResult: null })
   })
@@ -667,7 +845,8 @@ describe('failures', () => {
     kit.answer = (request) => handOver(request, '做不到')
     const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
     unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
-    unwrap(await service.updateSettings({ companionId, schedule: { frequency: 'daily', time: '12:00' } }))
+    unwrap(await service.updateSettings({ companionId, scheduleEnabled: true, schedule: { frequency: 'daily', time: '12:00' } }))
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
     await kit.clock.advance(5 * day)
     expect(kit.requests).toHaveLength(3)
     expect(unwrap(await service.getCompanion({ companionId }))).toMatchObject({ stopReason: 'failed-repeatedly', stopDetail: '分析文件：AI 的回复无法识别' })
@@ -717,6 +896,7 @@ describe('what stays on disk and in the log', () => {
 
   it('keeps at most 200 memories', async () => {
     const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
     await service.dispose()
     editStored(companionId, (bot) => { bot.memories = Array.from({ length: 200 }, (_, index) => ({ memoryId: `m${index}`, text: '记' })) })
     service = kit.createService()

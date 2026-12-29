@@ -6,8 +6,8 @@ import { Icon } from '../../ui/Icon'
 import { PendingTag } from '../../ui/marks'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { ActionButton } from './ActionButton'
-import { AiMenu, Bird, Notice, Skeleton } from './BotParts'
-import { BotSettingsCard, ScheduleCard } from './BotSettingsCard'
+import { AiMenu, Notice, Skeleton } from './BotParts'
+import { BotSettingsCard } from './BotSettingsCard'
 import { describeOlderResult, formatDate, formatWeekday, readRunDate, resolveHeaderActions, resolveNotice, type NoticeAction } from './bot-state'
 import { NewsPaper, NewsSettings, NewsWorking } from './NewsBoard'
 import { QuestionCard } from './QuestionCard'
@@ -27,7 +27,7 @@ function DetailHeader({ bot, actions }: Omit<BotDetailProps, 'now'>) {
     <header className="bots-header">
       <h1 title={bot.name}>{bot.name}</h1>
       <span className="xm-spacer" />
-      {run && <ActionButton onAction={() => actions.onRun(bot.companionId)}><Icon name="refresh-cw" size={16} />立即运行</ActionButton>}
+      {run && bot.kind === 'custom' && <ActionButton onAction={() => actions.onRun(bot.companionId)}><Icon name="refresh-cw" size={16} />立即运行</ActionButton>}
       {pause && <ActionButton title="暂停 Bot" onAction={() => actions.onPause(bot.companionId)}><Icon name="pause" size={16} />暂停</ActionButton>}
       {resume && <ActionButton variant="primary" onAction={() => actions.onResume(bot.companionId)}><Icon name="play" size={16} />恢复运行</ActionButton>}
     </header>
@@ -132,32 +132,14 @@ function NewsBody({ bot, now, settingsOpen, onSettings, actions }: BotDetailProp
   )
 }
 
-interface SideProps {
-  bot: CompanionDetail
-  startsAtLogin: boolean
-  actions: BotsActions
-}
-
-/** 每日资讯还没设置主题时，右边是第一份的时间和生成按钮。 */
-function NewsStart({ bot, startsAtLogin, actions }: SideProps) {
-  const { news } = bot
-  if (!news) return null
-  const ready = news.topics.length > 0 && (news.sites.length > 0 || (news.recommendedSources.available && news.recommendedSources.enabled))
-  return (
-    <>
-      <div className="bots-portrait tall" data-bird={bot.avatar}><Bird avatar={bot.avatar} pose="rest" scale={1.6} /></div>
-      <ScheduleCard bot={bot} startsAtLogin={startsAtLogin} onChange={(change) => actions.onChangeSettings(bot.companionId, change)} onStartAtLoginChange={actions.onChangeStartAtLogin} />
-      <ActionButton variant="primary" className="bots-first-run" disabled={!ready} onAction={() => actions.onRun(bot.companionId)}>生成首份资讯</ActionButton>
-    </>
-  )
-}
-
-export function BotDetail({ bot, startsAtLogin, now, actions }: BotDetailProps & { startsAtLogin: boolean }) {
+export function BotDetail({ bot, joined, startsAtLogin, now, actions }: BotDetailProps & { joined: boolean; startsAtLogin: boolean }) {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const notice = resolveNotice(bot)
   const { result, state, news } = bot
   const plan = result?.kind === 'tidy' ? result : null
   const setup = state === 'setup-required'
+  // 主题和网站刚填齐时，状态已经是 idle，留在原处等客户点第一份。
+  const firstNews = bot.kind === 'news' && !result && !bot.currentRun && (setup || state === 'idle')
   const past = bot.kind === 'tidy' ? bot.history.filter(({ restorable }) => restorable) : []
   const noticeCard = notice && !(settingsOpen && bot.kind === 'news') && (
     <Notice tone={notice.tone} icon={notice.icon} title={notice.title} detail={notice.detail}>
@@ -170,7 +152,6 @@ export function BotDetail({ bot, startsAtLogin, now, actions }: BotDetailProps &
       <History runs={past} onRestore={(runId) => actions.onRestoreTidy(bot.companionId, runId)} />
     </>
   )
-  if (bot.kind === 'tidy' && plan === null) return <><DetailHeader bot={bot} actions={actions} /><div className="bots-under-header"><TidyStart bot={bot} notice={noticeCard} history={history} actions={actions} /></div></>
   return (
     <>
       <DetailHeader bot={bot} actions={actions} />
@@ -181,17 +162,20 @@ export function BotDetail({ bot, startsAtLogin, now, actions }: BotDetailProps &
               <div className="bots-main-content">
                 {noticeCard}
                 {bot.kind === 'custom' && <CustomBody bot={bot} now={now} actions={actions} />}
-                {bot.kind === 'news' && (setup && news
+                {bot.kind === 'news' && ((setup || firstNews) && news
                   ? <NewsSettings news={news} onChange={(change) => actions.onChangeNews(bot.companionId, change)} onNotify={actions.onNotify} />
                   : <NewsBody bot={bot} now={now} settingsOpen={settingsOpen} onSettings={setSettingsOpen} actions={actions} />)}
+                {bot.kind === 'tidy' && !plan && <TidyStart bot={bot} actions={actions} />}
                 {plan && <TidyBoard bot={bot} plan={plan} actions={actions} />}
-                {plan && plan.phase !== 'moving' && plan.phase !== 'restoring' && history}
+                {plan?.phase !== 'moving' && plan?.phase !== 'restoring' && history}
               </div>
             </ScrollArea>
           </div>
           <div className="bots-side-column">
-            <ScrollArea>
-              <div className="bots-side-content">{setup && bot.kind === 'news' ? <NewsStart bot={bot} startsAtLogin={startsAtLogin} actions={actions} /> : <BotSettingsCard bot={bot} startsAtLogin={startsAtLogin} actions={actions} />}</div>
+            <ScrollArea flashOnOverflow>
+              <div className="bots-side-content">
+                <BotSettingsCard bot={bot} joined={joined} firstNews={firstNews} startsAtLogin={startsAtLogin} actions={actions} />
+              </div>
             </ScrollArea>
           </div>
         </div>

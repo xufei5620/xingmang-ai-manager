@@ -30,6 +30,7 @@ export type BotsView =
 
 export interface SettingsChange {
   readonly schedule?: CompanionSchedule
+  readonly scheduleEnabled?: boolean
   readonly ai?: CompanionAiFamily
   readonly folderAllowed?: boolean
   readonly webAllowed?: boolean
@@ -37,7 +38,7 @@ export interface SettingsChange {
   readonly addSite?: string
 }
 
-export interface DraftChange extends SettingsChange {
+export interface DraftChange extends Omit<SettingsChange, 'scheduleEnabled'> {
   readonly name?: string
   readonly avatar?: CompanionAvatar
   readonly description?: string
@@ -64,7 +65,7 @@ export interface BotsActions {
   onOpenBot(companionId: string): ActionResult
   onOpenMail(): void
   onCreate(): void
-  /** 点推荐里的那几个：还没有就加上，再打开它。邮件的去连接邮箱。 */
+  /** 打开推荐的 Bot，设置完成才加入“我的 Bot”。邮件的去连接邮箱。 */
   onAddSuggested(kind: SuggestedKind): ActionResult
   onChangeStartAtLogin(enabled: boolean): void
   onRecharge(): void

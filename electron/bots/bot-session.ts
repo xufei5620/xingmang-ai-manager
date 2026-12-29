@@ -34,6 +34,7 @@ export interface BotSessionOptions {
 export interface LiveBot {
   bot: StoredBot
   activity: BotActivity | null
+  selecting: boolean
   /** 重新打开软件以后还没答的那个问题。 */
   readonly restoredQuestion: string | null
 }
@@ -139,12 +140,17 @@ export function createBotSession(options: BotSessionOptions) {
 
   async function onClockCorrected(botId: string, { after, before }: SlotMark): Promise<void> {
     const entry = entries.get(botId)
-    if (entry) await update(entry, (bot) => ({ ...bot, after, before: before ?? null }))
+    if (entry) {
+      const armed = entry.armed
+      await update(entry, (bot) => !armed || entry.armed !== armed ? bot : { ...bot, after, before: before ?? null })
+    }
   }
 
-  /** 改时间、启用、恢复都从现在算起。 */
+  /** 当天暂停再恢复、撤销删除，也不能把首次自动运行提前到今天。 */
   function rearmed(bot: StoredBot): Pick<StoredBot, 'after' | 'before'> {
-    return { after: bot.after === null ? null : localSlot(now()), before: null }
+    if (bot.after === null) return { after: null, before: null }
+    const current = localSlot(now())
+    return { after: bot.kind !== 'custom' && bot.after > current ? bot.after : current, before: null }
   }
 
   /** 先写进硬盘，写成了才算数。同一个 Bot 的改动一个接一个。 */
@@ -211,6 +217,7 @@ export function createBotSession(options: BotSessionOptions) {
 
   /** 领号写进硬盘就返回，后面的接着跑。 */
   async function startRun(entry: Entry, { due, resume = false, change = (bot) => bot }: StartOptions = {}): Promise<void> {
+    if (entry.selecting) throw invalid('请先确认要整理的文件夹')
     if (!options.isEnabled()) throw new BotRequestError('FEATURE_OFF', 'Bot 暂时不能运行，请稍后再试')
     const engine = engineOf(change(entry.bot))
     if (!engine) throw new BotRequestError('FEATURE_OFF', '这个 Bot 暂时不能运行')
@@ -372,6 +379,13 @@ export function createBotSession(options: BotSessionOptions) {
   async function claimDue(due: DueTask): Promise<DueTaskOutcome> {
     const entry = entries.get(due.taskId)
     if (!entry || !isCurrent()) return 'retry'
+    if (entry.selecting || !entry.armed) return 'retry'
+    // 打开软件时错过的昨天不再扣费。只推进这个预设的记录，不影响自建 Bot 和自动任务。
+    if (entry.bot.kind !== 'custom' && due.slot.slice(0, 10) < localSlot(now()).slice(0, 10)) {
+      const { armed } = entry
+      await update(entry, (bot) => entry.armed === armed ? { ...bot, after: due.slot } : bot)
+      return 'claimed'
+    }
     const waiting = describeWaiting(entry.bot)
     if (entry.active || waiting !== null) {
       const { schedule, after } = entry.bot
@@ -481,7 +495,7 @@ export function createBotSession(options: BotSessionOptions) {
   }
 
   function add(bot: StoredBot, restoredQuestion: string | null = null): Entry {
-    const entry: Entry = { bot, activity: null, restoredQuestion, active: null, queue: Promise.resolve(), armed: null, requests: new Map(bot.requests.map(({ id, action }) => [id, action])) }
+    const entry: Entry = { bot, activity: null, restoredQuestion, active: null, selecting: false, queue: Promise.resolve(), armed: null, requests: new Map(bot.requests.map(({ id, action }) => [id, action])) }
     entries.set(bot.botId, entry)
     return entry
   }
@@ -519,7 +533,12 @@ export function createBotSession(options: BotSessionOptions) {
           await store.remove(owner, bot.botId).catch(onError)
           continue
         }
-        const entry = add(bot, bot.question?.requestId ?? null)
+        // 旧版会在只填了主题或选目录时写入 after，升级不能把它当成同意定时。
+        const loaded = bot.kind === 'custom' || bot.preset ? bot : {
+          ...bot, after: null, before: null,
+          ...((isSetUp(bot) || bot.last || bot.run || bot.history.length) && { preset: { tidyFileCount: null } }),
+        }
+        const entry = add(loaded, bot.question?.requestId ?? null)
         await recover(entry).catch(onError)
         if (!disposed) arm(entry)
       }
@@ -529,6 +548,37 @@ export function createBotSession(options: BotSessionOptions) {
     drafts: (): readonly LiveBot[] => [...entries.values()].filter(({ bot }) => bot.draft !== null),
     peek: (botId: string): LiveBot | undefined => entries.get(botId),
     find: (botId: string): LiveBot => find(botId),
+    preview(bot: StoredBot): LiveBot {
+      assertCurrent()
+      return add(bot)
+    },
+    /** 选择期间不排队运行。延迟回来的选择不能覆盖正在搬动的方案或已删除的 Bot。 */
+    async selectFolder(botId: string, requestId: string, action: string, select: () => Promise<{ path: string; count: number } | null>): Promise<void> {
+      const entry = find(botId)
+      if (entry.active || entry.selecting) throw new BotRequestError('ALREADY_RUNNING', '正在处理，请稍后再试')
+      if (noteRequest(entry, requestId, action)) return
+      entry.selecting = true
+      try {
+        const selected = await select()
+        if (!selected) return
+        await update(entry, (previous) => {
+          find(botId)
+          if (entry.active || previous.tidy?.phase === 'awaiting-confirmation') throw invalid('请先处理当前的整理方案')
+          const bot = archiveTidy(previous)
+          return {
+            ...bot, preset: { tidyFileCount: selected.count },
+            folder: { folderId: randomUUID(), path: selected.path, allowed: true },
+            // 原来同意的是上一个目录。保留时间偏好，换了目录重新确认。
+            after: null, before: null, run: null, tidy: null, failures: null, stopReason: null, stopDetail: null,
+            history: bot.last ? pushHistory(bot, bot.last, now().getTime()) : bot.history, last: null,
+            requests: savedRequests(entry),
+          }
+        })
+      } finally {
+        entry.selecting = false
+        if (!entry.bot.requests.some(({ id }) => id === requestId)) entry.requests.delete(requestId)
+      }
+    },
     async create(bot: StoredBot): Promise<void> {
       assertCurrent()
       await store.save(owner, bot, isCurrent)
