@@ -156,7 +156,7 @@ export default function register({ check, open, visit }) {
       assert.match(await settings.innerText(), /读取超时/)
       assert.doesNotMatch(await settings.innerText(), /待支付|暂无订单|已支付 0 笔/)
       await page.evaluate(() => { window.orderHistory.mode = 'paid' })
-      await settings.getByRole('button', { name: '重试', exact: true }).click()
+      await settings.getByRole('button', { name: '重新读取', exact: true }).click()
       await settings.getByText('已支付', { exact: true }).first().waitFor()
       await page.evaluate(() => window.orderHistory.release())
       await page.clock.fastForward(1000)
@@ -206,7 +206,7 @@ export default function register({ check, open, visit }) {
   checkBilling('billing reads keep the usage records error until retry succeeds', async (page, settings) => {
     await settings.getByRole('button', { name: '用量明细' }).click()
     await settings.getByRole('radio', { name: '使用记录' }).click()
-    const retry = settings.getByRole('button', { name: '重试' })
+    const retry = settings.getByRole('button', { name: '重新读取' })
     await retry.waitFor()
     assert.match(await settings.innerText(), /暂时读不到明细，请恢复连接后重试。/)
     await retry.click()

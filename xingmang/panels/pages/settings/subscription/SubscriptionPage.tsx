@@ -9,7 +9,7 @@ import type { OrderRecord } from '../orders/orders-view'
 import { MethodPicker, PayPanel, type MethodOption } from '../purchase/PurchaseParts'
 import type { Day } from '../records/calendar'
 import { formatMoney, type Currency } from '../records/money'
-import { RecordsFailed, RecordsSkeleton, Working, type RecordsFailure } from '../records/RecordParts'
+import { ReadNotice, RecordsFailed, RecordsSkeleton, Working, type RecordsFailure } from '../records/RecordParts'
 import { SettingsPage } from '../../../app/SettingsDialog'
 import { SettingsSubdialog } from '../SettingsSubdialog'
 import { SettingsHeading } from '../records/SettingsRows'
@@ -62,6 +62,7 @@ export interface SubscriptionPageProps {
   /** 正在下单，按钮先不让再点。 */
   paying: boolean
   refreshing?: boolean
+  readFailure?: string
   /** 已确认买成，但列表里还没有这次购买。 */
   missingPurchase?: boolean
   onSelectPlan(id: string): void
@@ -105,7 +106,7 @@ function SubscriptionCard({ subscription, source, today, currency }: { subscript
   )
 }
 
-export function SubscriptionPage({ data, today, quotaCurrency, balance, selectedPlanId, paymentMethodId, paying, refreshing, missingPurchase, onSelectPlan, onSelectPaymentMethod, onPreferenceChange, onPay, onRecharge, onShowOrders, onOpenOrder, onContinuePayment, onRetry }: SubscriptionPageProps) {
+export function SubscriptionPage({ data, today, quotaCurrency, balance, selectedPlanId, paymentMethodId, paying, refreshing, readFailure, missingPurchase, onSelectPlan, onSelectPaymentMethod, onPreferenceChange, onPay, onRecharge, onShowOrders, onOpenOrder, onContinuePayment, onRetry }: SubscriptionPageProps) {
   const [confirming, setConfirming] = useState<{ plan: PlanOption; method: PlanPaymentMethod } | null>(null)
   if (data.status === 'loading') return <SettingsPage section="subscription"><RecordsSkeleton rows={8} /></SettingsPage>
   if (data.status === 'failed') return <SettingsPage section="subscription"><RecordsFailed message={data.message} onRetry={onRetry} /></SettingsPage>
@@ -128,6 +129,7 @@ export function SubscriptionPage({ data, today, quotaCurrency, balance, selected
           </div>
         </>
       )}
+      <ReadNotice message={readFailure} onRetry={onRetry} />
       <RecentOrders title="订阅记录" orders={recentOrders} today={today} onShowAll={onShowOrders} onOpenOrder={onOpenOrder} onContinuePayment={onContinuePayment} />
     </>
   )

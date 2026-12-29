@@ -92,6 +92,17 @@ describe('plugins page', () => {
     expect(markup).not.toContain('role="switch"')
   })
 
+  it('disables the retry button while rereading and leaves the current list visible', () => {
+    const state = ready([samplePlugins[0]], ['Codex 的插件没有读全'])
+    const pending = draw({ state: { ...state, refreshing: true } })
+    expect(pending).toContain(samplePlugins[0].name)
+    expect(pending).toContain('Codex 的插件没有读全')
+    const button = pending.match(/<button[^>]*>正在读取<\/button>/)?.[0]
+    expect(button).toContain('disabled')
+    expect(button).toContain('aria-busy="true"')
+    expect(draw({ state })).toMatch(/<button[^>]*>重新读取<\/button>/)
+  })
+
   it('says which tools could not be read instead of pretending nothing is there', () => {
     expect(draw({ state: ready([], ['暂时读不到 Codex 的插件，请稍后重试。']) })).toContain('暂时读不到 Codex 的插件')
     const failed = draw({ state: { status: 'failed', message: '暂时读不到插件和技能' } })

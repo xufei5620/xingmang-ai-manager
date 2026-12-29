@@ -2686,7 +2686,7 @@ export function codexDesktopChineseLocaleAfterPlainFallback(
 }
 
 export interface CodexDesktopService {
-  inspectCodexDesktop(): Promise<DesktopAppStatus>
+  inspectCodexDesktop(options?: { localOnly?: boolean }): Promise<DesktopAppStatus>
   inspectCodexDesktopUpdate(forceRefresh?: boolean): Promise<DesktopAppStatus>
   /** request 只有 Mac 上首页「可更新到 v…」那一下才传：换掉装着的那一份。缺省 = 安装（旧行为）。 */
   installCodexDesktop(target: RendererMessageTarget, request?: DesktopAppUpdateRequest): Promise<CodexDesktopInstallResult>
@@ -2870,14 +2870,14 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
   // 每次打开都是新查的。不放进 DesktopAppStatus：那份要跨进程交给渲染层，渲染层用不上它。
   const codexDesktopStartMenuNames = new WeakMap<DesktopAppStatus, string>()
 
-  async function inspectCodexDesktop(): Promise<DesktopAppStatus> {
+  async function inspectCodexDesktop({ localOnly = false }: { localOnly?: boolean } = {}): Promise<DesktopAppStatus> {
     if (platform === 'darwin') {
       // A local application inspection failure must not block the system
       // scan, but it also must not silently read as "not installed" — see
       // buildCodexDesktopDarwinStatus.
       const [result] = await Promise.allSettled([detectMacosCodexApp()])
       const status = buildCodexDesktopDarwinStatus(result)
-      if (!status.installed || !latestMacosDesktopVersions) return status
+      if (localOnly || !status.installed || !latestMacosDesktopVersions) return status
       const lookup = latestMacosDesktopVersions
       const latestVersion = await withinMacosDesktopLatestVersionBudget(resolveMacosInstallArchitecture()
         .then((architecture) => lookup.latest('codexDesktop', architecture)))
@@ -2902,7 +2902,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     }
     const [probeResult, mirrorResult] = await Promise.allSettled([
       runCodexDesktopCombinedProbe(),
-      inspectCodexDesktopMirrorVersion(),
+      localOnly ? { version: null, checkedAt: new Date().toISOString(), error: null } : inspectCodexDesktopMirrorVersion(),
     ])
     // 开始菜单、进程、Appx 三段现在由一条 PowerShell 脚本一次跑完，段内失败
     // 已经在脚本里各自隔离，所以到这里三段都是「有结果」的；国内下载线路的版本
@@ -2965,7 +2965,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     const appVersion = installedPackage
       ? await inspectCodexDesktopAppVersion(installedPackage)
       : null
-    const update = installedPackage
+    const update = localOnly ? desktopUpdateFields('skipped', null, null) : installedPackage
       ? buildDesktopUpdateStatus(
           installedPackage.version,
           await inspectCodexDesktopLatestVersion(),

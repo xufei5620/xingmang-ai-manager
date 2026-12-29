@@ -58,6 +58,7 @@ export function ModelBar({ task, options }: GenerationControlProps) {
   const modelRef = useRef<HTMLButtonElement>(null)
   const resolutionRef = useRef<HTMLButtonElement>(null)
   const { providers, selection, provider, model } = useGeneration({ task, options })
+  if (!model && (options.block === 'models-not-read' || options.block === 'offline' && !options.loading)) return null
   if (!provider || !model) return <span className="canvas-model-empty">{options.loading ? '正在读取模型' : '暂无可用模型'}</span>
   function choose(change: Partial<typeof selection>) {
     options.onSelectionChange(task, settleGeneration(providers, task, { ...selection, ...change }))
@@ -142,7 +143,7 @@ export function BlockNotice({ options }: { options: GenerationOptions }) {
   const { text, action } = blockTexts[options.block]
   return (
     <div className="canvas-block" role="status">
-      <Icon name={options.block === 'insufficient-balance' ? 'wallet' : 'circle-alert'} size={16} /><span>{text}</span>
+      <Icon name={options.block === 'insufficient-balance' ? 'wallet' : 'circle-alert'} size={16} /><span>{options.block === 'models-not-read' && options.loading ? '正在读取模型…' : text}</span>
       {action && <Button small onClick={options.block === 'insufficient-balance' ? options.onRecharge : options.onChooseFolder}>{action}</Button>}
     </div>
   )

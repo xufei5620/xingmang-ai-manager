@@ -11,6 +11,7 @@ import { LogsPage } from '../../pages/logs/LogsPage'
 import type { LogEntry } from '../../pages/logs/types'
 import type { HostActionResult } from '../../pages/shared/host-action'
 import type { LoadState } from '../../pages/shared/load-state'
+import { readResult } from '../../pages/shared/read-result'
 import { Dialog } from '../../ui/Dialog'
 import { readXingmangUiBridge, type UiDomainApi } from '../bridge'
 import { useOpenActions } from '../open-actions'
@@ -88,11 +89,39 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
 
   useEffect(() => {
     let current = true
-    setServices(loading)
-    void diagnostics.getServiceStatus().then((result) => {
-      if (current) setServices(result.ok ? { status: 'ready', data: presentServices(result.data, new Date()) } : { status: 'failed' })
-    }).catch(() => { if (current) setServices({ status: 'failed' }) })
-    return () => { current = false }
+    let reading = false
+    let recovered = false
+    let retryIfFailed = false
+    async function read() {
+      reading = true
+      setServices(loading)
+      const result = await readResult(() => diagnostics.getServiceStatus())
+      if (!current) return
+      reading = false
+      // 主进程会复用还没结束的查询。断网那次晚回来时，等它失败才补读。
+      const retry = retryIfFailed && !result.ok
+      retryIfFailed = false
+      if (retry) return void read()
+      setServices(result.ok ? { status: 'ready', data: presentServices(result.data, new Date()) } : { status: 'failed' })
+    }
+    function offline() {
+      recovered = false
+      retryIfFailed = false
+    }
+    function online() {
+      if (recovered) return
+      recovered = true
+      if (reading) retryIfFailed = true
+      else void read()
+    }
+    window.addEventListener('offline', offline)
+    window.addEventListener('online', online)
+    void read()
+    return () => {
+      current = false
+      window.removeEventListener('offline', offline)
+      window.removeEventListener('online', online)
+    }
   }, [diagnostics, servicesAttempt])
 
   // 从消息里点进来的直接看检测结果；这一页本来就开着时也要换过去。

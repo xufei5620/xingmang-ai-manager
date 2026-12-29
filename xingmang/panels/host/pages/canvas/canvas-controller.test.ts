@@ -187,6 +187,150 @@ function shown(controller: Awaited<ReturnType<typeof open>>['controller']): (str
 
 const draw: BoardGenerateRequest = { prompt: '一杯咖啡', linkedTexts: [], task: 'image', fromIds: [], referenceAssetIds: [], center: { x: 0, y: 0 } }
 
+describe('canvas controller, recovering the model list', () => {
+  const missed = uiErr('READ_FAILED', '没有读到能用的模型，请检查网络后再试。')
+
+  it('rereads only the models once when back online and keeps the draft, reference and choices made before the first list arrived', async () => {
+    const fake = createFakeCanvas()
+    const notify = vi.fn()
+    const controller = createCanvasController({ notify })
+    controller.setOnline(false)
+    fake.service.getGenerationOptions.mockResolvedValueOnce(missed)
+    controller.connect(fake.service)
+    await settleWork()
+    controller.open('image')
+    controller.image.setPrompt('雨后山林')
+    await controller.image.addReference()
+    controller.select('image', { ...controller.getState().selections.image, ratio: '9:16', amount: 2 })
+    const { references } = controller.getState()
+    expect(references).toHaveLength(1)
+    expect(controller.getState().optionsFailure).toBe('all')
+    expect(notify).not.toHaveBeenCalled()
+    controller.setOnline(true)
+    controller.setOnline(true)
+    await settleWork()
+    controller.setOnline(false)
+    controller.setOnline(true)
+    await settleWork()
+    expect(fake.service.getGenerationOptions).toHaveBeenCalledTimes(2)
+    expect(fake.service.getOverview).toHaveBeenCalledTimes(1)
+    expect(fake.service.listTurns).toHaveBeenCalledTimes(1)
+    expect(controller.getState()).toMatchObject({
+      section: 'image', prompt: '雨后山林', references, options: sampleOptions, readingOptions: false,
+      selections: { image: { providerId: 'openai', modelIds: { openai: 'gpt-image-2' }, ratio: '9:16', amount: 2 } },
+    })
+    expect(controller.getState().optionsFailure).toBeUndefined()
+    expect(fake.turns).toEqual([])
+    expect(fake.service.generateImages).not.toHaveBeenCalled()
+    expect(fake.service.editImage).not.toHaveBeenCalled()
+    expect(fake.service.generateKit).not.toHaveBeenCalled()
+    expect(fake.service.generateVideo).not.toHaveBeenCalled()
+  })
+
+  it('can still retry by hand after a failed automatic read, without replaying earlier work or losing a known model', async () => {
+    const { controller, fake } = await open()
+    controller.open('image')
+    controller.image.setPrompt('已提交一次')
+    await controller.image.submit()
+    controller.image.setPrompt('下一张的草稿')
+    controller.select('image', { ...controller.getState().selections.image, providerId: 'google', amount: 4 })
+    const { selections } = controller.getState()
+    controller.setOnline(false)
+    fake.service.getGenerationOptions.mockRejectedValueOnce(new Error()).mockResolvedValueOnce(missed)
+    await controller.checkFolder()
+    controller.setOnline(true)
+    await settleWork()
+    controller.setOnline(true)
+    await settleWork()
+    expect(fake.service.getGenerationOptions).toHaveBeenCalledTimes(3)
+    expect(controller.getState()).toMatchObject({ optionsFailure: 'all', options: sampleOptions, selections })
+    controller.retryOptions()
+    controller.retryOptions()
+    expect(controller.getState().readingOptions).toBe(true)
+    await settleWork()
+    expect(fake.service.getGenerationOptions).toHaveBeenCalledTimes(4)
+    expect(controller.getState().optionsFailure).toBeUndefined()
+    expect(controller.getState()).toMatchObject({ selections, prompt: '下一张的草稿', readingOptions: false })
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(1)
+    expect(fake.turns).toHaveLength(1)
+  })
+
+  it('remembers a reconnect during a pending read only if that read fails', async () => {
+    for (const success of [false, true]) {
+      let answer!: () => void
+      const { controller, fake } = await open(({ service }) => {
+        service.getGenerationOptions.mockImplementationOnce(() => new Promise((resolve) => {
+          answer = () => resolve(success ? uiOk(sampleOptions) : missed)
+        }))
+      })
+      controller.setOnline(false)
+      controller.setOnline(true)
+      controller.setOnline(true)
+      expect(fake.service.getGenerationOptions).toHaveBeenCalledTimes(1)
+      answer()
+      await settleWork()
+      expect(fake.service.getGenerationOptions).toHaveBeenCalledTimes(success ? 1 : 2)
+      expect(controller.getState()).toMatchObject({ readingOptions: false, options: sampleOptions })
+      expect(controller.getState().optionsFailure).toBeUndefined()
+    }
+  })
+
+  it('does not turn a real empty list into a network problem', async () => {
+    const { controller, fake } = await open(({ service }) => {
+      service.getGenerationOptions.mockResolvedValue(uiOk({ image: [], video: [], videoUnavailable: '当前账号没有能用的视频模型。' }))
+    })
+    controller.setOnline(false)
+    controller.setOnline(true)
+    await settleWork()
+    expect(controller.getState().optionsFailure).toBeUndefined()
+    expect(fake.service.getGenerationOptions).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not reread for a signed-out session or let its delayed overview trigger another request on the next connection', async () => {
+    const { controller, fake, disconnect } = await open(({ service }) => {
+      service.getGenerationOptions.mockResolvedValueOnce(missed)
+    })
+    let answer!: () => void
+    const overview = await fake.service.getOverview()
+    fake.service.getOverview.mockImplementationOnce(() => new Promise((resolve) => { answer = () => resolve(overview) }))
+    const checking = controller.checkFolder()
+    controller.setOnline(false)
+    disconnect()
+    controller.setOnline(true)
+    controller.retryOptions()
+    await settleWork()
+    expect(fake.service.getGenerationOptions).toHaveBeenCalledTimes(1)
+    const next = createFakeCanvas()
+    controller.connect(next.service)
+    await settleWork()
+    answer()
+    await checking
+    expect(next.service.getGenerationOptions).toHaveBeenCalledTimes(1)
+    expect(controller.getState().optionsFailure).toBeUndefined()
+  })
+
+  it('ignores a previous connection even when the old model request is still pending and the service object is reused', async () => {
+    let answer!: () => void
+    const { controller, fake, disconnect } = await open(({ service }) => {
+      service.getGenerationOptions.mockImplementationOnce(() => new Promise((resolve) => {
+        answer = () => resolve(uiOk({ image: [], video: [] }))
+      }))
+    })
+    controller.setOnline(false)
+    disconnect()
+    controller.setOnline(true)
+    await settleWork()
+    expect(fake.service.getGenerationOptions).toHaveBeenCalledTimes(1)
+    controller.connect(fake.service)
+    await settleWork()
+    expect(controller.getState()).toMatchObject({ readingOptions: false, options: sampleOptions })
+    answer()
+    await settleWork()
+    expect(controller.getState()).toMatchObject({ readingOptions: false, options: sampleOptions })
+    expect(fake.service.getGenerationOptions).toHaveBeenCalledTimes(2)
+  })
+})
+
 describe('canvas controller, creating copies and templates once', () => {
   it('guards the initial save and both template entry points, then allows retry after cancellation or failure', async () => {
     const { controller, fake, texts } = await open()
@@ -3305,6 +3449,28 @@ describe('canvas controller, video', () => {
     answer()
     await settleWork()
     expect(opened.controller.getState().readingOptions).toBe(false)
+  })
+
+  it('recovers a video-only read failure without losing the video draft or asking to generate it', async () => {
+    const { fake, controller } = await open(({ service }) => {
+      service.getOverview.mockResolvedValue(uiOk({
+        features: { image: true, video: true, kit: false, upscale: false, cutout: false, prompts: false, templates: false, assistant: false, classicImport: false }, folderReady: true, maximumNodes: 500,
+      }))
+      service.getGenerationOptions.mockResolvedValue(uiOk(videoOptions))
+    })
+    controller.open('video')
+    controller.video.setPrompt('慢慢旋转')
+    controller.select('video', { providerId: 'grok', modelIds: {}, amount: 10, ratio: '9:16' })
+    const { selections } = controller.getState()
+    controller.setOnline(false)
+    fake.service.getGenerationOptions.mockResolvedValueOnce(uiOk({ image: [], video: [], videoUnavailable: '没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。' }))
+    await controller.checkFolder()
+    expect(controller.getState().optionsFailure).toBe('video')
+    controller.setOnline(true)
+    await settleWork()
+    expect(controller.getState()).toMatchObject({ options: videoOptions, videoPrompt: '慢慢旋转', selections })
+    expect(controller.getState().optionsFailure).toBeUndefined()
+    expect(fake.service.generateVideo).not.toHaveBeenCalled()
   })
 
   it('puts a clip on a board as a video that plays, and stores neither its cover nor its address', async () => {

@@ -50,7 +50,7 @@ interface CodeState {
 const emptyCode: CodeState = { code: '', busy: false, error: null, done: null }
 
 /** 核价失败后只保留一个供对照的数，不能再把它当作已核实的应付。 */
-type Price = number | { status: 'failed' | 'loading'; previous?: number; message?: string }
+type Price = number | { status: 'failed' | 'loading'; previous?: number; message?: string; retryOnReconnect?: boolean }
 
 /**
  * 预取、自己填的金额和付款前复核排同一队。一次只排下一档，刚选中的金额不必等整排。
@@ -60,6 +60,7 @@ function createQuoteQueue(billing: HostSettingsProps['billing'], initial: TopupI
   const store = createObservable<{ info: TopupInfo | null; prices: ReadonlyMap<number, Price> }>({ info: initial, prices: known })
   const unchecked = new Set(known.keys())
   let tail = Promise.resolve()
+  let reading: { amount: number; reconnected: boolean } | null = null
 
   function setPrice(amount: number, price: Price) {
     store.setState(({ info, prices }) => ({ info, prices: new Map(prices).set(amount, price) }))
@@ -87,20 +88,36 @@ function createQuoteQueue(billing: HostSettingsProps['billing'], initial: TopupI
       status: 'failed',
       previous: typeof last === 'number' ? last : last?.previous,
       message: answer.ok ? undefined : answer.error.customerMessage,
+      retryOnReconnect: !answer.ok && answer.error.code === 'NETWORK_ERROR' && answer.error.retryable,
     })
     return null
   }
-  function read(amount: number, current: () => boolean) {
+  function read(amount: number, current: () => boolean, afterReconnect = false) {
     return enqueue(async () => {
       if (!current() || isChecked(amount)) return
       // 预取失败的旧档位，客户选中时再核一次。等待期间仍能看到上次的价格。
       const last = store.getState().prices.get(amount)
       if (typeof last === 'object' && last.status === 'failed' && last.previous !== undefined) setPrice(amount, last.previous)
+      const active = { amount, reconnected: false }
+      reading = active
       const price = await fetchPrice(amount, current)
+      reading = null
       if (current() && price !== null) setPrice(amount, price)
+      else if (current() && active.reconnected && !afterReconnect) retryFailed(amount, current)
     })
   }
-  return { store, read, setPrice, isChecked, enqueue, fetchPrice }
+  function retryFailed(amount: number, current: () => boolean) {
+    const price = store.getState().prices.get(amount)
+    if (typeof price !== 'object' || price.status !== 'failed' || !price.retryOnReconnect) return
+    setPrice(amount, { ...price, status: 'loading' })
+    void read(amount, current, true)
+  }
+  // 跟付款前核价共用队列，但只重新问价格，绝不重放队列里的付款操作。
+  function reconnect(visible: ReadonlySet<number>, current: () => boolean) {
+    if (reading && visible.has(reading.amount)) reading.reconnected = true
+    for (const value of visible) retryFailed(value, current)
+  }
+  return { store, read, setPrice, isChecked, enqueue, fetchPrice, reconnect }
 }
 
 function useQuotes(billing: HostSettingsProps['billing'], initial: TopupInfo | null, siteId: BillingCapabilities['siteId'] | null, amount: number | null, custom: boolean) {
@@ -140,6 +157,12 @@ function useQuotes(billing: HostSettingsProps['billing'], initial: TopupInfo | n
     const timer = setTimeout(() => void queue.read(amount, current), quoteDelayMs)
     return () => clearTimeout(timer)
   }, [amount, minimum, custom, queue, latest, info])
+  useEffect(() => {
+    const visible = new Set(amount === null ? amounts : [amount, ...amounts])
+    const online = () => queue.reconnect(visible, latest.capture())
+    window.addEventListener('online', online)
+    return () => window.removeEventListener('online', online)
+  }, [amount, amounts, queue, latest])
 
   function quoteFor(value: number, offer: TopupInfo): TopupQuote {
     const price = prices.get(value)
@@ -174,16 +197,16 @@ function stopPayment(customerMessage: string) {
 function RechargeSettings(props: HostSettingsProps<'payments'>) {
   const { billing, intent, openSection } = props
   const today = useToday()
-  const { balance, read: readBalance, refresh: refreshBalance } = useBalance(billing)
   const load = useCallback(async () => {
     const [info, capabilities] = await Promise.all([billing.topup.getTopupInfo(), billing.getCapabilities()])
     if (!info.ok) return info
     if (!capabilities.ok) return capabilities
     return uiOk({ info: info.data, capabilities: capabilities.data })
   }, [billing])
-  const { data: loaded, retry } = useLoaded(load)
+  const { data: loaded, retry } = useLoaded(load, { retryOnReconnect: true })
+  const { balance, read: readBalance, refresh: refreshBalance, failure: balanceFailure } = useBalance(billing)
   const loadOrders = useCallback(() => readRecentOrders(billing), [billing])
-  const { data: orders, refresh: refreshOrders } = useLoaded(loadOrders)
+  const { data: orders, refresh: refreshOrders, refreshFailure: ordersFailure } = useLoaded(loadOrders, { retryOnReconnect: true })
   const locatingOrders = useContext(settingTarget)?.label === '充值记录'
 
   const initial = loaded.status === 'ready' ? loaded.value.info : null
@@ -220,9 +243,10 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
     onSettled: refreshOrders,
   })
 
+  const orderFailure = orders.status === 'failed' ? orders.message : ordersFailure
   const recentOrders = useMemo(
-    () => (orders.status === 'ready' && siteId ? toOrderRecords(orders.value, siteId, flow.openTradeNos).filter(({ kind }) => kind !== 'subscription') : []),
-    [orders, siteId, flow.openTradeNos],
+    () => (orders.status === 'ready' && !orderFailure && siteId ? toOrderRecords(orders.value, siteId, flow.openTradeNos).filter(({ kind }) => kind !== 'subscription') : []),
+    [orders, orderFailure, siteId, flow.openTradeNos],
   )
   const data: RechargeData = !info || !siteId
     ? loaded.status === 'failed' ? loaded : { status: 'loading' }
@@ -305,6 +329,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
       <RechargePage
         data={data}
         orderStatus={locatingOrders ? orders.status : undefined}
+        readFailure={balanceFailure || orderFailure}
         today={today}
         amountCurrency={info ? resolveTopupCurrency(info) : accountCurrency}
         balance={balance}
@@ -325,7 +350,12 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
         onOpenOrder={({ number }) => openSection('orders', { kind: 'show-order', tradeNo: number })}
         onContinuePayment={flow.resume}
         onRetry={() => {
-          retry()
+          if (loaded.status === 'ready' && methods.length > 0) {
+            if (balanceFailure) void refreshBalance()
+            if (orderFailure) void refreshOrders()
+            return
+          }
+          if (!retry()) return
           refreshBalance()
           refreshOrders()
         }}
