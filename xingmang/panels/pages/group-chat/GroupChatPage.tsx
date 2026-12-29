@@ -18,6 +18,7 @@ import {
   currentVersionOf,
   describeAttachments,
   describeOmitted,
+  describeUnfinished,
   canKeepAsIs,
   isClickTooSoon,
   listUnrestored,
@@ -43,7 +44,6 @@ const contentViews = [{ value: 'versions', label: '成品' }, { value: 'rounds',
 
 interface GroupDisplay {
   content?: 'versions' | 'rounds'
-  chosenIds?: ReadonlyArray<string>
   device?: GroupChatDevice
 }
 
@@ -108,7 +108,8 @@ function PreparingGroup({ group, inspection, onCancel }: { group: GroupChatView;
 
 function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, positions, ...props }: OpenGroupProps) {
   const { groupId } = group
-  const { device = 'desktop', chosenIds = group.members.map(({ providerId }) => providerId), content = 'versions' } = display
+  const { device = 'desktop', content = 'versions' } = display
+  const followUpDraft = props.followUpDraftOf(groupId)
   const setDevice = (device: GroupChatDevice) => onDisplayChange({ device })
   /** 点了“重新选择”以后先并排摆开，项目里的那一版不动。 */
   const [reselecting, setReselecting] = useState(false)
@@ -116,6 +117,8 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
   const [promptId, setPromptId] = useState<string | null>(null)
   const [closedReply, setClosedReply] = useState<string | null>(null)
   const [destination, setDestination] = useState<GroupChatVersionRef | null>(null)
+  // 主程序切版还会改变下次继续时用的工作文件。没做完时，翻看旧版只影响预览和明确选中的那次采用。
+  const [previews, setPreviews] = useState<ReadonlyMap<string, { round: number; version: number }>>(() => new Map())
   const [keepingId, setKeepingId] = useState<string | null>(null)
   const adoptButton = useRef<HTMLButtonElement | null>(null)
   const input = useRef<HTMLTextAreaElement>(null)
@@ -170,7 +173,25 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
     setDestination(null)
   }
 
-  function drawCard(member: GroupChatMemberView, layout: VersionCardLayout) {
+  function resume(providerId: string) {
+    // 在成品卡和「全部问答」里都能继续。继续后又停下时，轮号可能没变。
+    if (previews.has(providerId)) {
+      setPreviews((current) => {
+        const next = new Map(current)
+        next.delete(providerId)
+        return next
+      })
+    }
+    props.onResume(groupId, providerId)
+  }
+
+  function drawCard(source: GroupChatMemberView, layout: VersionCardLayout) {
+    const { providerId, round } = source
+    const unfinished = describeUnfinished(source)
+    const preview = unfinished && previews.get(providerId)
+    const member = preview?.round === round && source.versions.some(({ number }) => number === preview.version)
+      ? { ...source, currentVersion: preview.version }
+      : source
     const version = currentVersionOf(member)
     // 接着问了一句、没动文件的，不会多出一版，所以不看版本，有话就显示。
     const reply = member.answer !== null && member.answer !== closedReply ? member.answer : undefined
@@ -192,11 +213,17 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
         onUseColors={() => { props.onFollowUpDraftChange(groupId, { text: appendColorRequest(props.followUpDraftOf(groupId).text, member.displayName) }); input.current?.focus() }}
         onReselect={() => setReselecting(true)}
         onKeepAdopted={() => setReselecting(false)}
-        onSelectVersion={(number) => props.onSelectVersion(groupId, { providerId: member.providerId, version: number })}
+        onSelectVersion={(number) => {
+          if (number === member.currentVersion) return
+          if (unfinished) {
+            props.onDropAdoptionPreview(groupId, providerId)
+            setPreviews((current) => new Map(current).set(providerId, { round, version: number }))
+          } else props.onSelectVersion(groupId, { providerId, version: number })
+        }}
         onOpenFolder={() => props.onOpenFolder(groupId)}
         onOpenFile={(path) => version && props.onOpenVersionFile(groupId, version, path)}
         onStop={() => props.onStop(groupId, member.providerId)}
-        onResume={() => props.onResume(groupId, member.providerId)}
+        onResume={() => resume(providerId)}
         onShowRequest={() => {
           // 要答的那张卡片在下面，全屏时被盖着点不到，先退出来。
           onZoom(null)
@@ -207,7 +234,7 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
     )
   }
 
-  const roundList = <GroupChatRounds group={group} covered={covered} positions={positions} answersOf={props.answersOf} onCopy={props.onCopy} onStop={(providerId) => props.onStop(groupId, providerId)} onResume={(providerId) => props.onResume(groupId, providerId)} onShowRequest={setPromptId} />
+  const roundList = <GroupChatRounds group={group} covered={covered} positions={positions} answersOf={props.answersOf} onCopy={props.onCopy} onStop={(providerId) => props.onStop(groupId, providerId)} onResume={resume} onShowRequest={setPromptId} />
 
   if (isPreparing(group)) return <PreparingGroup group={group} inspection={props.inspection} onCancel={() => props.onCancelStart(groupId)} />
 
@@ -240,10 +267,10 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
               openFeatures={props.openFeatures}
               group={group}
               members={props.members}
-              chosenIds={chosenIds}
-              onChosenChange={(chosenIds) => onDisplayChange({ chosenIds })}
+              chosenIds={followUpDraft.chosenIds ?? group.members.map(({ providerId }) => providerId)}
+              onChosenChange={(chosenIds) => props.onFollowUpDraftChange(groupId, { chosenIds })}
               focusedId={featured?.providerId ?? null}
-              draft={props.followUpDraftOf(groupId)}
+              draft={followUpDraft}
               onDraftChange={(change) => props.onFollowUpDraftChange(groupId, change)}
               inputRef={input}
               tuning={props.tuning}
@@ -328,7 +355,7 @@ export function GroupChatPage(props: GroupChatPageProps) {
           )
           : <NewGroupChat openFeatures={props.openFeatures} members={props.members} projects={projects} draft={props.draft} inspection={props.inspection} busy={props.busy} starting={props.starting} onDraftChange={props.onDraftChange} onBrowseFolder={props.onBrowseFolder} onUpload={props.onUpload} onPasteFiles={props.onPasteFiles} onStart={props.onStart} onVoice={props.onVoice} />}
       </div>
-      {dialog?.kind === 'adopt' && <AdoptDialog key={dialog.preview.previewId} preview={dialog.preview} writePercent={groups.find(({ groupId }) => groupId === dialog.preview.groupId)?.writePercent} replacesMissingFolder={groups.some(({ groupId, folder }) => groupId === dialog.preview.groupId && folder.missing)} members={props.members} busy={props.busy} onAdopt={props.onAdopt} onClose={props.onDialogClose} />}
+      {dialog?.kind === 'adopt' && <AdoptDialog key={dialog.preview.previewId} preview={dialog.preview} group={groups.find(({ groupId }) => groupId === dialog.preview.groupId)} writePercent={groups.find(({ groupId }) => groupId === dialog.preview.groupId)?.writePercent} replacesMissingFolder={groups.some(({ groupId, folder }) => groupId === dialog.preview.groupId && folder.missing)} members={props.members} busy={props.busy} onAdopt={props.onAdopt} onClose={props.onDialogClose} />}
       {dialog?.kind === 'confirm-undo' && <ConfirmUndoDialog key={dialog.preview.previewId} title={dialog.title} preview={dialog.preview} busy={props.busy} onConfirm={props.onConfirmUndo} onClose={props.onDialogClose} />}
       {dialog?.kind === 'undo' && <UndoDialog restored={dialog.restored} kept={dialog.kept} blocked={dialog.blocked} busy={props.busy} onRetry={() => props.onUndo(dialog.groupId, dialog.notice)} onOpenFile={props.onOpenProjectFile} onClose={props.onDialogClose} />}
       {dialog?.kind === 'delete' && <DeleteDialog title={dialog.title} preview={dialog.preview} members={props.members} busy={props.busy} onDelete={() => props.onDelete(dialog.preview.groupId)} onClose={props.onDialogClose} />}

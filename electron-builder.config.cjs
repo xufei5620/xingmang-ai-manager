@@ -17,28 +17,47 @@ const { feedReleaseNotes } = require('./scripts/extract-release-notes.cjs')
 const { NOTICES_FILE_NAME, OUTPUT_DIRECTORY_NAME: THIRD_PARTY_DIRECTORY, copyMacElectronLicenses } = require('./scripts/third-party-notices.cjs')
 const macDmgLayout = require('./scripts/macos-dmg-layout.cjs')
 const { stageSpeechEngine } = require('./scripts/stage-speech-engine.cjs')
-const { resolveDeveloperIdSigning, createNotaryHooks } = require('./scripts/macos-notarize.cjs')
+const { resolveDeveloperIdSigning, createNotaryHooks, recordBuilderStage } = require('./scripts/macos-notarize.cjs')
 const developerIdSigning = resolveDeveloperIdSigning(process.env)
 const accelerationBundle = resolveAccelerationBundleResources(process.env.XINGMANG_ACCELERATION_BUNDLE_DIR)
 
 // 哪个站的包（yoyo 2026-12-03 选「两包」）：不写是星芒站那套，跟以前一样；XINGMANG_PACKAGE_SITE=api 是历史站那套。
-// 两套的应用身份、名字、图标、安装文件名、Mac 签名都一样，一台电脑上只有一个星芒，两套都能登两种账号。
-// 历史站那套不一样的只有两处：更新目录（下面的 publish.url，另开一个目录），和写进包里的 xingmangPackageSite
-// （主进程据此把登录框默认的账号来源、没登录时的客服、下载页换成历史站的，见 electron/package-site.ts）。
+// 两套的应用身份相同，账号、更新目录和随包画图工具按站点分开（见 electron/package-site.ts）。
 const packageSite = resolvePackageSite(process.env)
 // 这一包默认进经典界面还是 1.0 新界面（M1-26a 第 2 条，scripts/package-ui-utils.cjs）：
 // 不设 XINGMANG_UI 时看版本号，1.0 起是新界面；新界面的包才写 xingmangUi 并带上 dist-panels/。
 const packageUi = resolvePackageUi(process.env, packageVersion)
 
 function resolveUpdateUrl() {
+  // Squirrel.Mac cannot cross the self-signed / Developer ID boundary.
+  // Only xm publishes Developer ID updates. Never inherit a feed override.
+  if (developerIdSigning && packageSite === 'xm') {
+    return new URL('developer-id/', resolvePackageUpdateUrl({ XINGMANG_PACKAGE_SITE: 'xm' }, packageVersion)).href
+  }
   return resolvePackageUpdateUrl(process.env, packageVersion, { allowLocalHttp: process.env.XINGMANG_UPDATE_DEV === '1' })
 }
 
-// 更新清单里的说明只带这一版那一节，为什么见 scripts/extract-release-notes.cjs 的 feedReleaseNotes。
-// 首节对不上这一版（测试包临时调高了版本号）才照原来把整份文件交给 electron-builder。
+// 两套包共用源码。只替换已拷进当前包的文件，不能原地写穿打包器建的硬链接。
+function stageApiImageServer(resourcesDirectory) {
+  const file = path.join(resourcesDirectory, 'bundled-skills', 'xingmang-ai', 'scripts', 'mcp-server.mjs')
+  const source = fs.readFileSync(file, 'utf8')
+  const addresses = source.match(/https:\/\/[\w.-]*solov\.cc/gi) ?? []
+  if (addresses.length !== 2 || addresses[0] !== 'https://xm.solov.cc' || addresses[1] !== 'https://xm-direct.solov.cc') {
+    throw new Error('画图工具的线路与打包模板不一致，请核对随包脚本。')
+  }
+  const output = source.replace(addresses[0], 'https://api.solov.cc').replace(addresses[1], 'https://api-direct.solov.cc')
+  const pending = file + '.tmp'
+  fs.writeFileSync(pending, output, { flag: 'wx', mode: fs.statSync(file).mode })
+  fs.renameSync(pending, file)
+}
+
 function resolveReleaseInfo() {
-  const releaseNotes = feedReleaseNotes(fs.readFileSync(path.join(__dirname, 'release-notes.md'), 'utf8'), packageVersion)
-  return releaseNotes ? { releaseNotes } : { releaseNotesFile: 'release-notes.md' }
+  const source = fs.readFileSync(path.join(__dirname, 'release-notes.md'), 'utf8')
+  // 提取器只认版本号，会跳过「未发布」。和发布前置检查一样，先核对首个非空行。
+  const firstLine = source.trimStart().split('\n', 1)[0].trimEnd()
+  const releaseNotes = firstLine === packageVersion ? feedReleaseNotes(source, packageVersion) : null
+  // null 或省略字段都会让 electron-builder 自动查找整份历史说明。
+  return { releaseNotes: releaseNotes ?? '' }
 }
 
 const outputDirectory = process.env.XINGMANG_OUTPUT_DIR?.trim() || 'release'
@@ -414,6 +433,7 @@ module.exports = {
   // 要排在最前面：Linux 的权限收口得管到它，Mac 在这一步之后才签名，里面的 .dylib 和 .node 由
   // @electron/osx-sign 从最深一层起逐个签上，再签整个应用，跟 Electron 自己的原生文件一样。
   afterPack: async (context) => {
+    if (packageSite === 'api') stageApiImageServer(context.packager.getResourcesDir(context.appOutDir))
     if (packageUi === '1.0') {
       const engine = await stageSpeechEngine({
         projectRoot: __dirname,
@@ -424,6 +444,7 @@ module.exports = {
       const runtimeNote = engine.windowsRuntime ? `，带微软 VC++ 运行库 ${engine.windowsRuntime}` : ''
       console.log(`  • 语音识别库 ${engine.packages.map(({ name, version, downloaded }) => `${name}@${version}${downloaded ? '（按锁文件从 npm 取）' : ''}`).join('、')}，${engine.files} 个文件 ${(engine.bytes / 1024 / 1024).toFixed(1)} MB${runtimeNote}`)
     }
+    if (developerIdSigning) recordBuilderStage(developerIdSigning, '应用签名')
     if (context.electronPlatformName === 'win32') {
       writePackageEntriesInclude({
         appOutDir: context.appOutDir,

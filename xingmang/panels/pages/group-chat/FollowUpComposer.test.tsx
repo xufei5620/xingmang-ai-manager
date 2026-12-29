@@ -19,11 +19,11 @@ interface Editor {
   }): void
 }
 
-function composer(text = code, busy = false) {
+function composer(text = code, busy = false, unconfirmed = false) {
   const onSend = vi.fn()
   const view = FollowUpComposer({
     group: createMockGroupChatView(), members: mockGroupChatMembers, openFeatures: allFeatures,
-    chosenIds: ['codex'], focusedId: null, draft: { text, attachments }, inputRef: { current: null }, busy,
+    chosenIds: ['codex'], focusedId: null, draft: { text, attachments, unconfirmed }, inputRef: { current: null }, busy,
     onSend, onDraftChange: doNothing, onChosenChange: doNothing, onStopAll: doNothing, onUpload: doNothing, onPasteFiles: doNothing, onVoice: doNothing,
   })
   const field = Children.toArray(view.props.children).find((child) => isValidElement(child) && (child.type === 'input' || child.type === 'textarea'))
@@ -38,6 +38,13 @@ function composer(text = code, busy = false) {
 }
 
 describe('FollowUpComposer', () => {
+  it('keeps a visible warning when the previous follow-up may have gone through', () => {
+    const html = renderToStaticMarkup(composer('改过的字', false, true).view)
+    expect(html).toContain('上次追问可能已发出')
+    expect(html).toContain('修改后再发会作为新问题')
+    expect(renderToStaticMarkup(composer().view)).not.toContain('上次追问可能已发出')
+  })
+
   it('shows the entire multiline draft in an editable text area', () => {
     const html = renderToStaticMarkup(composer().view)
     expect(html.match(/<textarea\b[^>]*>(.*?)<\/textarea>/s)?.[1]).toBe(code)

@@ -67,45 +67,85 @@ function joinMessages(first: string, next: string): string {
   return first + '\n' + next
 }
 
-/**
- * 聊天结束事件只带最后一条消息。分工另存此前连续交来的文字，不拼工具之前的进度，
- * 也不把最后一条的流式副本再拼一次。这里保留开头，和续做用的末尾 24,000 字分开。
- */
-export function createResultStream() {
+const resultMark = /^[ \t]*\[XM正文\][ \t]*$/m
+
+/** 无标记时仍保留能交付的前半段，另留末尾识别跨片段的正文标记。 */
+function bufferResult(text: string): string {
   const limit = 2 * maximumResultLength
+  if (text.length <= limit) return text
+  const mark = resultMark.exec(text)
+  if (mark) return text.slice(mark.index, mark.index + limit)
+  return text.slice(0, limit - 32) + text.slice(-32)
+}
+
+/** 结束事件通常重发最后一条。工具分开两段进度，但不能抹掉已经明确交出的正文。 */
+export function createResultStream() {
   let previous = ''
   let current = ''
+  let delivered = ''
   let id: string | undefined
+
+  function combined(): string {
+    return bufferResult(joinMessages(previous, current))
+  }
+
   return {
     append(messageId: string, delta: string, afterTool = false) {
-      if (afterTool) {
-        previous = ''
-        current = ''
-      } else if (messageId !== id) {
-        previous = joinMessages(previous, current).slice(0, limit)
+      // 同一条消息中间迟到的工具完成通知不是新消息的开头。
+      if (messageId !== id) {
+        const messages = combined()
+        if (afterTool && resultMark.test(messages)) delivered = messages
+        previous = afterTool ? '' : messages
         current = ''
       }
       id = messageId
-      current += delta.slice(0, limit - current.length)
+      current = bufferResult(current + delta)
     },
     beforeLast() {
       return previous
+    },
+    interrupted(blockId: string, partial?: string) {
+      const messages = combined()
+      if (resultMark.test(messages)) return readResultText(messages, blockId)
+      if (delivered) return readResultText(delivered, blockId)
+      return partial ? readResultText(messages, blockId, '', partial) : undefined
+    },
+    read(blockId: string, answer: string, partial?: string) {
+      // 结束事件有时只剩回执，没有对应的最后一条增量。此时当前消息也是正文的一部分。
+      const receiptOnly = /^\s*\[\[XM-/.test(answer) && answer !== current
+      const messages = answer ? joinMessages(receiptOnly ? combined() : previous, answer) : combined()
+      if (delivered && !resultMark.test(messages)) return readResultText(delivered, blockId, '', partial)
+      return readResultText(messages, blockId, '', partial)
     },
   }
 }
 
 /** 只留本轮的回答正文。末尾的约定段即使没写完或写了两遍，也不能转交给下一家。 */
-export function readResultText(answer: string, blockId: string, previous = ''): string {
-  const messages = joinMessages(previous, answer)
-  const end = messages.indexOf(openingMark(blockId))
-  const body = end < 0 ? answer : messages.slice(0, end)
-  const start = /^[ \t]*\[XM正文\][ \t]*$/m.exec(body)
-  const text = (start ? body.slice(start.index + start[0].length) : body)
+export function readResultText(answer: string, blockId: string, previous = '', partial = ''): string {
+  let messages = joinMessages(previous, answer)
+  if (messages.trimStart().startsWith(openingMark(blockId))) {
+    const closing = closingMark(blockId)
+    const end = messages.indexOf(closing)
+    if (end >= 0) {
+      messages = messages.slice(end + closing.length)
+      answer = messages
+    }
+  }
+  // 错号、截断的回执不能当作有效说明，也不能混进正文。无标记无回执时仍只认最后一句。
+  const receipt = messages.search(/^[ \t]*\[\[XM-/m)
+  const own = messages.indexOf(openingMark(blockId))
+  const end = own < 0 || receipt >= 0 && receipt < own ? receipt : own
+  const body = end >= 0 ? messages.slice(0, end) : resultMark.test(messages) ? messages : answer
+  const start = resultMark.exec(body)
+  const written = (start ? body.slice(start.index + start[0].length) : body)
     .replace(/\r\n?|\u2028|\u2029/g, '\n')
     .replace(/(?![\n\t])[\p{Cc}\p{Bidi_Control}]/gu, '')
     .replace(stepMarkPattern, '')
+    .replace(/^[ \t]*\[XM正文\][ \t]*(?:\n|$)/gm, '')
     .replace(/^(?:[ \t]*\n)+/, '')
     .trimEnd()
+  // 续做要求重新交全文。只给了未标记的后半篇时，接回此前明确交过的部分。
+  const text = partial && !start && !written.startsWith(partial) ? joinMessages(partial, written) : written
   if (text.length <= maximumResultLength) return text
   const notice = '\n\n（正文过长，已截断）'
   const limit = maximumResultLength - notice.length

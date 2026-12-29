@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { agentMoreTools, agentTools, withStatus } from '../../fixtures/agents'
-import { announceProgress, describeProgress, describeStatus, filterMoreTools, filterTools, installStepsFor, missingToolIds, spaceAfter } from './agents-state'
+import { announceProgress, describeProgress, describeStatus, filterMoreTools, filterTools, installStepsFor, missingToolIds, requiresManualInstall, spaceAfter } from './agents-state'
 
 describe('agents state', () => {
   it('names the pending cancellation and real Claude Desktop fallback progress', () => {
@@ -14,6 +14,15 @@ describe('agents state', () => {
     expect(describeProgress({ kind: 'running', percent: null, step: 'install', updating: true })).toBe('正在更新')
     expect(describeProgress({ kind: 'waiting', percent: 0, step: 'runtime' })).toBe('等待安装')
     expect(describeProgress({ kind: 'running', percent: null, step: 'configure' })).toBe('正在配置 API Key')
+  })
+
+  it('says an uninstall is waiting its turn until it really starts', () => {
+    const queued = { kind: 'waiting', percent: null, step: 'install', uninstalling: true, uncancellable: true } as const
+    const started = { ...queued, kind: 'running' } as const
+    expect([describeProgress(queued), describeStatus(queued)]).toEqual(['等待卸载', '等待卸载'])
+    expect([describeProgress(started), describeStatus(started)]).toEqual(['正在卸载', '正在卸载'])
+    expect(announceProgress([{ name: 'DeepSeek 桌面版', status: queued }])).toBe('DeepSeek 桌面版等待卸载')
+    expect(announceProgress([{ name: 'DeepSeek 桌面版', status: started }])).toBe('DeepSeek 桌面版正在卸载')
   })
 
   it('has something to read out only when the step changes, not for every percent', () => {
@@ -36,6 +45,18 @@ describe('agents state', () => {
     expect(missingToolIds(agentTools)).toEqual(['antigravity'])
     const partly = withStatus(withStatus(withStatus(agentTools, 'codex', { status: { kind: 'unknown' } }), 'claude', { status: { kind: 'checking' } }), 'grok', { status: { kind: 'not-installed' } })
     expect(missingToolIds(partly)).toEqual(['grok', 'antigravity'])
+  })
+
+  it('finds both DeepSeek tools but never installs the desktop app in bulk', () => {
+    const both = filterTools(agentTools, ' deepseek ')
+    expect(both.map(({ id }) => id)).toEqual(['deepseek', 'deepseek-desktop'])
+    expect(requiresManualInstall('deepseek-desktop')).toBe(false)
+    expect(requiresManualInstall('workbuddy')).toBe(true)
+    const missing = both.map((tool) => ({ ...tool, status: { kind: 'not-installed' } as const }))
+    expect(missingToolIds(missing)).toEqual(['deepseek'])
+    expect(missingToolIds(withStatus(missing, 'deepseek-desktop', { desktopUnsupported: true }))).toEqual(['deepseek'])
+    const failed = { kind: 'failed', shortLabel: '下载失败', title: '安装未完成', detail: '请重试', retryLabel: '重试' } as const
+    expect(missingToolIds(withStatus(both, 'deepseek-desktop', { status: failed }))).toEqual([])
   })
 
   it('treats a failed update as still installed', () => {

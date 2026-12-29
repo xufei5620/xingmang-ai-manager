@@ -1,6 +1,6 @@
 # 星芒AI管理工具发布手册
 
-本手册只描述**当前生效**的发布流程：Windows 走无签名发布，macOS 走免费签名分发。历史签名方案（`npm run release:build`、`.github/workflows/release-build.yml` 的「CI 发布」配置、证书与固定发布者要求）已整段移到 [`docs/archive/RELEASING-signed.md`](archive/RELEASING-signed.md)，保留待 CA 证书到手，不适用于当前发布。
+Windows 走无签名发布，macOS 从星芒站 1.0 起同时保留自签更新和正式签名更新。历史 Windows 签名方案见 [`docs/archive/RELEASING-signed.md`](archive/RELEASING-signed.md)。
 
 ## 1. 当前 Windows 发布策略
 
@@ -92,19 +92,21 @@ CI 上也走这条带线路的路径。`--ci-temporary-signing` 与两个加速�
 
 除了 `verify-macos-free-artifacts.cjs`，发布者还须检查每个最终应用的 ASAR 资源 pins、内核/节点文件哈希、原生组件路径与架构，以及组件签名。包内 `--xingmang-acceleration-worker` 入口必须能通过 IPC 完成初始化、返回仅含显示信息的线路列表并正常退出。GitHub 只收录已授权的清洗后共用节点及校验文件，不加入运营者原始 Clash 配置、订阅地址或本机控制凭据；R2 发布顺序沿用先安装包和 blockmap、后 `latest-mac.yml`。
 
-### 2.1 拿到 Developer ID 之后要撤回的一条
+### 2.1 Mac 双线路发布
 
-当前所有 macOS 构建都走 `build/entitlements.mac.adhoc.plist`，比正式 entitlements 多授予一个
-`com.apple.security.cs.disable-library-validation`。原因是 team identifier 只有苹果签发的证书才有，
-自签包不关掉 library validation 就会在启动时被 dyld 杀掉（2026-09-19 的 0.2.7 测试包就是这么崩的，
-原委见 [macOS 开发说明](MACOS_DEVELOPMENT.md)）。
+星芒站 1.0 及预发布版选中 Mac 后，审批一次出两套同版包，再按原流程审批上传。签名材料、取消清理和客户覆盖安装说明见 [Developer ID 手册](MACOS_DEVELOPER_ID.md)。旧自签包继续用 `build/entitlements.mac.adhoc.plist`，正式签名包用 `build/entitlements.mac.plist`。历史站和其他平台保持原有范围。
 
-**一旦买到 Apple 开发者账号、拿到 Developer ID Application 证书，同一个改动里要做完这几件事**：把
-`electron-builder.config.cjs` 的 `macEntitlementsPrefix` 切回 `build/entitlements.mac`、更新
-`scripts/macos-build-config.test.cjs` 的断言、`scripts/verify-macos-free-artifacts.cjs` 会按签名自己的
-`TeamIdentifier` 自动改判允许清单（不必改），并补 notarization。
+| 客户正在使用的包 | 更新目录 | 回退备份相对该目录的位置 |
+|---|---|---|
+| 原自签版 | `xingmang-manager/` | `manifests/<版本>/latest-mac.yml` |
+| Developer ID 正式版 | `xingmang-manager/developer-id/` | `manifests/<版本>/latest-mac.yml` |
 
-### 2.2 已发布的 macOS 签名身份不可更换
+1. 第一次发 1.0 前，先在具备本流程的 0.2.28 提交上按原批准流程只存档。除原有两站四份清单，还要有同一张 Developer ID 证书签的星芒站 Mac 双架构包和第五份清单。存档只补缺件，已有对象必须逐字节相同。保留发布作业摘要。
+2. 正常发布时，两条线路先核版本、说明、两种芯片的 DMG、ZIP 和差分文件，再分别给更新清单双签。正式版 ZIP 名有 `Developer-ID` 标识。上传前核对 0.2.28 正式归档及回退包。任一套缺件就停。两套都上传并通过下载核对、清单备份与读回后，才切换根清单。两套共用星芒站根目录的撤回名单与放量比例。
+3. 更新目录的根清单逐份写入。写入中断时先查两份根清单和对应发布摘要，核对两个目录实际提供的版本，再按第 8 节处理。正式线路用 `npm run update:verify-feed -- --platform=macos --site=xm --developer-id` 复核。
+4. GitHub Release 和教程页使用的 COS 镜像只收正式版 Mac 安装包。重跑镜像用这次发布的 `cos-sync` 作业。独立 `dl:publish` 需要 `--mac-dir` 指向包含两种架构和归档双签清单的正式产物目录，`--checksums` 中的 `latest-mac.yml  N bytes  SHA256=<hex>` 从本次发布摘要取得。
+
+### 2.2 原自签线路的签名身份不可更换
 
 macOS 的自动更新不是本程序自己校验的：`electron-updater` 只在 Windows 上校验安装包签名
 （`verifyUpdateCodeSignature` 只存在于它的 `NsisUpdater`），macOS 那一侧它把下载好的 ZIP 通过本地
@@ -318,7 +320,7 @@ git push origin v0.2.6
 
 两站各自存放带版本号的 Windows 安装包、两种芯片的 Mac DMG 和 ZIP、EXE 和 ZIP 对应的差分文件。两站都核对完下载内容后，各自保存已按站签名的 `manifests/<版本>/latest.yml` 和 `manifests/<版本>/latest-mac.yml`。直链可以下载，请按正式包保管。根清单和 `service-status.json` 保持原样，自动和手动检查都不会因此看到新版本。不会创建或移动 tag、创建 GitHub Release、同步 COS 下载页、签发出处证明或上传 Sentry 对照表。
 
-上传前先核对两站全部同名对象。内容一致就复用，只补缺件。内容不同或无法确认时停下，保留已有对象。中断后优先在**原运行中只重跑 archive 作业**，重新出包即使版本号相同也可能产生不同的字节。保存成功摘要里的提交、运行编号、四份清单的链接、大小和摘要。按第 8 节使用 `rollback-release` 时，填入要切换的站所对应的 `xm_mac_sha256`、`api_mac_sha256`，无需先让客户收到这版。
+星芒站的正式签名回退包另存到 `developer-id/`。上传前先核对两站全部同名对象。内容一致就复用，只补缺件。内容不同或无法确认时停下，保留已有对象。中断后优先在**原运行中只重跑 archive 作业**，重新出包即使版本号相同也可能产生不同的字节。0.2.28 保存成功摘要里的提交、运行编号、五份清单的链接、大小和摘要。按第 8 节使用 `rollback-release` 时，按选站和线路提供相应的清单摘要，无需先让客户收到这版。
 
 #### 正常发布
 占 tag 前，`release-tag` 根据当前提交的版本和站点表确定要出的包。按所选平台走 Windows 发布检查、macOS 双架构签名和 Linux 出包。上传前核对未选站的两份清单和状态文件。**先传安装包与 blockmap，逐字节复核下载内容，再写好分批放量并核对，最后才替换更新清单。** 每个平台分别运行 `update:verify-feed`。未选站的文件复核通过后，核对本版的 tag。发了星芒站那套才建 GitHub Release。
@@ -643,7 +645,9 @@ npm run update:verify-feed -- http://127.0.0.1:8123/ --allow-local --platform=wi
 
 最低版本为什么要跟着改成 `none`（#1114）：最低版本还指着坏版本时，低于它的电脑每次检查更新（打开时、每 3 小时）都会先盖上「必须更新」，查完发现没有能装的新版本才放行；网不好检查失败时会一直盖着，只剩「重试」「打开下载页」。退回以后，比退回目标还旧的电脑还会被这层提示逼着装上退回的那一版，提示里写的却是坏版本号（按 `electron/updater.ts` 的 `decideUpdateOffer`、`src/renderer-v2/features/app/required-update.ts` 看是这样，没在真机上演过）。修好版发出去以后还需要强制更新，再把最低版本设成修好版。
 
-退回依赖 publish-release 在每次发布时存到 `manifests/<版本>/` 的清单备份，并在 `service-status.json` 里撤回坏版本——只有被撤回版本上的客户端才会接受更低的版本号。
+退回依赖 publish-release 在每次发布时存到 `manifests/<版本>/` 的清单备份，并在 `service-status.json` 里撤回坏版本。只有被撤回版本上的客户端才会接受更低的版本号。
+
+星芒站 Mac 1.0 起两条线路一起退。在 `rollback-release` 用目标版发布摘要的 `xm_mac_sha256`、`xm_developer_id_sha256` 填同名项，另把**当前线上版**发布摘要的 `xm_developer_id_sha256` 填进 `xm_live_developer_id_sha256`。先核两套线上版本和存档，正式包还要比对当前与目标版签名证书。缺档、版本不同或证书不同就停止。切换后分别读回两条线路核对。
 另外要知道的：
 
 - 0.2.27 起两个站各有各的清单、备份和状态文件，service-status 和 rollback-release 都多了一项「改哪套包」/「退哪套包」，默认两套一起（`docs/SERVICE-STATUS.md`「两个站各一份」）。历史站的备份从 0.2.27 起才有。

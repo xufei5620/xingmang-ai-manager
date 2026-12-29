@@ -26,11 +26,18 @@ export function keepFailedOpen(apps: readonly AppCenterAppDescriptor[], failedFe
   return apps.map((app) => failed.has(app) ? { ...app, availability: { status: 'available', reason: null } } : app)
 }
 
-/** 卡片上只说一件事。有等客户点头的先说它，没有再说出了什么错；看过的错不再提。 */
-export function attentionOf({ pendingApprovals, recentAlerts }: Pick<AppCenterAppResumeSnapshot, 'pendingApprovals' | 'recentAlerts'>): AppAttention | undefined {
-  if (pendingApprovals.length > 0) return { kind: 'waiting', count: pendingApprovals.length }
+/** 邮件的待处理项是邮箱或汇报故障。先说清故障，没有故障才显示最新汇报里的待回复封数。 */
+export function attentionOf({ appId, pendingApprovals, recentAlerts, mailPendingReplyCount = 0 }: Pick<
+  AppCenterAppResumeSnapshot, 'appId' | 'pendingApprovals' | 'recentAlerts' | 'mailPendingReplyCount'
+>): AppAttention | undefined {
+  if (pendingApprovals.length > 0) {
+    if (appId === 'mail') return { kind: 'error', message: pendingApprovals[0].summary || '邮件汇报遇到问题，请查看详情' }
+    return { kind: 'waiting', count: pendingApprovals.length }
+  }
   const alert = recentAlerts.find(({ severity, acknowledged }) => severity === 'error' && !acknowledged)
-  return alert && { kind: 'error', message: alert.customerMessage }
+  if (alert) return { kind: 'error', message: alert.customerMessage }
+  if (appId === 'mail' && mailPendingReplyCount > 0) return { kind: 'waiting', count: mailPendingReplyCount }
+  return undefined
 }
 
 /** 客户选的几个在左侧栏里叫什么。先后只认左侧栏自己的，不跟着接口变。 */

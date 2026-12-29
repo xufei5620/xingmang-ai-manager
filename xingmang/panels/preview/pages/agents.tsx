@@ -42,10 +42,14 @@ function AgentsPreview({ data, context, still }: { data: AgentsPreviewData; cont
     const { percent, updating } = next.status
     const timer = window.setTimeout(() => {
       const reached = (percent ?? 0) + 4
-      if (reached < 100) setStatus(next.id, progressAt(reached, updating))
-      else {
+      const deepSeekDesktop = next.id === 'deepseek-desktop'
+      if (reached < 100) {
+        // 桌面版只装程序，不替客户配置账号。
+        const progress = progressAt(reached, updating)
+        setStatus(next.id, deepSeekDesktop && (progress.step === 'install' || progress.step === 'configure') ? { ...progress, step: 'install', uncancellable: true } : progress)
+      } else {
         setStatus(next.id, { kind: 'installed', version: updating ? '1.43.0' : '1.0.0' })
-        context.notify({ text: `${spaceAfter(nameOf(next.id))}${updating ? '已更新' : '已安装并完成配置'}` })
+        context.notify({ text: `${spaceAfter(nameOf(next.id))}${updating ? '已更新' : deepSeekDesktop ? '已安装' : '已安装并完成配置'}` })
       }
     }, 170)
     return () => window.clearTimeout(timer)
@@ -54,6 +58,7 @@ function AgentsPreview({ data, context, still }: { data: AgentsPreviewData; cont
   return (
     <>
       <AgentsPage
+        platform={context.platform}
         tools={tools}
         moreTools={moreTools}
         openToolId={openToolId}

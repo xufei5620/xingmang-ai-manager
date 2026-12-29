@@ -24,6 +24,9 @@ import type { UiDomainEnvironment } from './types'
 
 const operations = vi.hoisted(() => ({ run: null as ((channel: string, args: readonly unknown[], target: unknown) => Promise<unknown>) | null }))
 vi.mock('electron', () => ({ app: { on: vi.fn(), removeListener: vi.fn() }, dialog: {}, shell: {} }))
+vi.mock('../../agents/deepseek-desktop', () => ({
+  createDeepSeekDesktop: () => ({ inspect: async () => ({ supported: true, installed: false }), launch: vi.fn() }),
+}))
 vi.mock('../../agents/host-operations', () => ({
   createHostOperations: () => ({
     run: (channel: string, args: readonly unknown[], target: unknown) => operations.run!(channel, args, target), assertInstallAccount: async () => undefined, dispose: vi.fn(),
@@ -66,7 +69,7 @@ interface RunningInstall {
 type CancelOutcome = { cancelled: boolean; reason: string | null }
 
 function openApp(computer: ReturnType<typeof createComputer>) {
-  const lease: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
+  let lease: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
   const installs: RunningInstall[] = []
   const listeners = new Set<() => void>()
   let tail: Promise<void> = Promise.resolve()
@@ -157,6 +160,17 @@ function openApp(computer: ReturnType<typeof createComputer>) {
   })
   const agents = createAgentsRuntime(environment)
 
+  async function changeLogin(userChanged: boolean) {
+    const previous = lease
+    await home.quiesce?.()
+    lease = { ...previous, sessionRevision: previous.sessionRevision + 1, userId: userChanged ? 8 : previous.userId }
+    const change = { previous, lease, userChanged }
+    home.accountChanged?.(change)
+    agents.accountChanged?.(change)
+    home.transitionSettled?.()
+    agents.transitionSettled?.()
+  }
+
   async function onHome(): Promise<FirstRunInstallState> {
     const result = await home.service.getState()
     if (!result.ok) throw new Error(result.error.code)
@@ -200,10 +214,117 @@ function openApp(computer: ReturnType<typeof createComputer>) {
     return seen
   }
   const told = () => notifyWhenAway.mock.calls.map(([{ title }]) => title)
-  return { home, agents, installs, systemService, onHome, onHomeOther, setOnline, onAgents, detected, watchAgents, told, observeOperation, remoteFeatures, assertCanInstall, quit }
+  return { home, agents, installs, systemService, onHome, onHomeOther, setOnline, onAgents, detected, watchAgents, told, observeOperation, remoteFeatures, assertCanInstall, changeLogin, quit }
 }
 
 describe('installing a tool while two pages show it', () => {
+  it.each(['login', 'recharge'] as const)('does not keep a %s block after signing in or moving to another account', async (gate) => {
+    const computer = createComputer()
+    computer.openedBefore = true
+    computer.chosen = 'codex'
+    const app = openApp(computer)
+    try {
+      await app.onHome()
+      await app.detected()
+      app.assertCanInstall.mockRejectedValueOnce(new InstallAccountGateError(gate))
+      await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+      await vi.waitFor(async () => expect((await app.onHome()).phase).toBe('failed'))
+      await app.changeLogin(gate === 'recharge')
+      expect((await app.onHome()).phase).not.toBe('failed')
+      expect(await app.onAgents('codex')).not.toHaveProperty('kind', 'failed')
+      expect(app.installs).toHaveLength(0)
+    } finally {
+      await app.quit()
+    }
+  })
+
+  it('does not erase a home failure on a scan that still finds the tool missing', async () => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    try {
+      await app.onHome()
+      await app.detected()
+      await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+      await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+      app.installs[0].fail(new Error('ETIMEDOUT'))
+      await vi.waitFor(async () => expect((await app.onHome()).networkTimeout).toBe(true))
+      await app.home.service.retryDefaultToolInstall({ providerId: 'dsh' })
+      await app.agents.service.recheck()
+      await app.detected()
+      expect(await app.onHomeOther('codex')).toMatchObject({ phase: 'failed', networkTimeout: true })
+      computer.installed.add('codex')
+      await app.agents.service.recheck()
+      await vi.waitFor(async () => expect((await app.onAgents('codex'))?.kind).toBe('installed'))
+      expect(await app.onHomeOther('codex')).toBeUndefined()
+    } finally {
+      await app.quit()
+    }
+  })
+
+  it.each([
+    ['login', 'sign-in'], ['recharge', 'topup'],
+  ] as const)('points both pages to the account action after a %s refusal from either installer', async (gate, actionHint) => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    try {
+      await app.onHome()
+      await app.detected()
+      app.assertCanInstall.mockRejectedValueOnce(new InstallAccountGateError(gate))
+      await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+      await vi.waitFor(async () => expect((await app.onHome()).phase).toBe('failed'))
+      expect(app.installs).toHaveLength(0)
+      expect(await app.onHome()).toMatchObject({ actionHint })
+      expect(await app.onAgents('codex')).toMatchObject({ kind: 'failed', actionHint })
+
+      await app.agents.service.install({ toolIds: ['claude'] })
+      await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+      app.installs[0].fail(new InstallAccountGateError(gate))
+      await vi.waitFor(async () => expect((await app.onAgents('claude'))?.kind).toBe('failed'))
+      expect(await app.onAgents('claude')).toMatchObject({ actionHint })
+      expect(await app.onHomeOther('claude')).toMatchObject({ phase: 'failed', actionHint })
+    } finally {
+      await app.quit()
+    }
+  })
+
+  it.each(['before', 'after'])('remembers a home timeout %s switching tools until the retry is cancelled or succeeds', async (when) => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    try {
+      await app.onHome()
+      await app.detected()
+      await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+      await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+      const codex = app.installs[0]
+      codex.target.send('cli:install-progress', { provider: 'codex', stage: 'download', percent: 20 })
+      if (when === 'before') {
+        codex.fail(new Error('ETIMEDOUT'))
+        await vi.waitFor(async () => expect((await app.onHome()).networkTimeout).toBe(true))
+      }
+      await app.home.service.retryDefaultToolInstall({ providerId: 'claude' })
+      if (when === 'after') codex.fail(new Error('ETIMEDOUT'))
+      await vi.waitFor(() => expect(app.installs[1]?.name).toBe('claude'))
+      app.installs[1].finish()
+      await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ providerId: 'claude', phase: 'ready' }))
+      expect(await app.onAgents('codex')).toMatchObject({ kind: 'failed', reason: 'network', networkTimeout: true })
+      const other = await app.onHomeOther('codex')
+      expect(other).toMatchObject({ phase: 'failed', failureKind: 'network', networkTimeout: true })
+      expect(other).not.toHaveProperty('retryPage')
+
+      await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+      await vi.waitFor(() => expect(app.installs[2]?.name).toBe('codex'))
+      if (when === 'before') await app.agents.service.cancelInstall({ toolId: 'codex' })
+      else app.installs[2].finish()
+      await vi.waitFor(async () => expect((await app.onHome()).phase).toBe(when === 'before' ? 'idle' : 'ready'))
+      expect(await app.onAgents('codex')).not.toHaveProperty('kind', 'failed')
+    } finally {
+      await app.quit()
+    }
+  })
+
   it.each([
     ['relocated app data', 'D:\\private\\data', 'D 盘', 700],
     ['a tighter temporary volume', 'E:\\private\\app', 'E 盘', 400],

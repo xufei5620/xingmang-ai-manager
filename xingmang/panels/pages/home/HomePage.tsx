@@ -27,6 +27,7 @@ export interface HomePageProps {
   composer: Omit<ComposerProps, 'containerRef' | 'openFeatures'>
   /** 从输入框后面探出头的东西，例如安装时的小鸟。 */
   composerPerch?: ReactNode
+  unfinished?: { title: string; onOpen(): void; onDismiss(): void }
   quickStart: ReadonlyArray<QuickStartItem>
   recentWorks: ReadonlyArray<RecentWork>
   onHeroChange(change: Partial<HeroPreferences>): void
@@ -64,6 +65,15 @@ export function HomePage(props: HomePageProps) {
           />
           <div className="home-lead">
             <h1>想做什么，交给星芒</h1>
+            {props.unfinished && (
+              <div className="home-unfinished">
+                <button type="button" title={props.unfinished.title} onClick={props.unfinished.onOpen}>
+                  <span>上次没写完：{props.unfinished.title}</span>
+                  <Icon name="chevron-right" size={16} />
+                </button>
+                <IconButton icon="x" iconSize={16} label="关闭上次没写完的提示" onClick={props.unfinished.onDismiss} />
+              </div>
+            )}
             <div className="home-composer">
               {props.composerPerch}
               <Composer

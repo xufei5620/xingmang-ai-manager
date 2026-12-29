@@ -20,7 +20,7 @@ export type UiUpdateState =
   /** 查到或已下载的版本过低。交给系统后暂时不能换包时，显示 blockedMessage，不给重新检查入口。 */
   | { readonly status: 'outdated'; readonly version: string; readonly blockedMessage?: string }
   /** 没写哪一步的是下载。只能手动安装时保留提示，不提供重试。 */
-  | { readonly status: 'failed'; readonly version: string; readonly message: string; readonly failedStep?: 'install'; readonly manualInstallOnly?: boolean }
+  | { readonly status: 'failed'; readonly version: string; readonly message: string; readonly failedStep?: 'install'; readonly manualInstallOnly?: boolean; readonly canOpenDownloadPage?: boolean }
 
 export interface UiReleaseNote {
   readonly version: string
@@ -60,5 +60,7 @@ export interface UpdatesDomainService {
   download(): Promise<UiResult<{ readonly started: true }, UiUpdateErrorCode>>
   /** 只安装客户点击的那一版。有没做完的活，主进程会先问客户一句。 */
   install(input: { readonly version: string }): Promise<UiResult<{ readonly started: true }, UiUpdateErrorCode>>
+  /** Mac 拒绝签名后可用。主进程按安装包选站，界面不传网址。 */
+  openDownloadPage(): Promise<UiResult<{ readonly opened: true }, UiUpdateErrorCode>>
   subscribe(listener: (event: UiUpdateChangedEvent) => void): UiUnsubscribe
 }

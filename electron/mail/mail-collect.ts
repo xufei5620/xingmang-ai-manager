@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { MailConnectionError, openMailSession, type MailHeader, type OpenMailSocket, type ReadOnlyMailSession } from './imap-session'
+import { MailConnectionError, MAX_TEXT_BYTES, openMailSession, type MailHeader, type OpenMailSocket, type ReadOnlyMailSession } from './imap-session'
 import { localDay } from './mail-dates'
 import type { StoredFilteredMail, StoredMail, StoredMailbox, StoredSender } from './mail-records'
 import { classifyMail, detectImpersonation, findBlockReason, type MailRuleSettings } from './mail-rules'
@@ -74,6 +74,8 @@ export interface ReceivedMail {
   readonly receivedAt: Date
   readonly subject: string
   readonly fullText: string
+  /** 另一种格式里读过、没用上的那一份。只拿来过滤。 */
+  readonly alsoRead?: string
   /** 太大，没有下载全：后面还有什么不知道。 */
   readonly truncated: boolean
   readonly linkCount: number
@@ -124,20 +126,69 @@ function chooseMail(fresh: ReadonlyMap<string, number>, retryQueue: Set<string>,
   return [...first, ...retries.slice(0, MAX_NEW_MAILS - first.length)]
 }
 
-async function readText(session: ReadOnlyMailSession, { uid, parts, incompleteStructure }: MailHeader): Promise<{ readonly text: string; readonly linkCount: number; readonly truncated: boolean } | null> {
+interface MailText {
+  readonly text: string
+  readonly linkCount: number
+  readonly truncated: boolean
+  /** 两种格式都读过，没有用的那一份。只拿来过滤，不给客户看，也不发。 */
+  readonly alsoRead?: string
+}
+
+/** “请用网页版查看”“点击查看通知”里的字都不算内容，剩下的才说明这一份写了多少。 */
+const promptWords = /您的|邮件|邮箱|客户端|软件|浏览器|网页|格式|版本?|支持|不|无法|显示|阅读|使用|点击|点此|此处|这里|链接|查看|打开|浏览|通知|详情|全文|完整|内容|正文|正常|[请在用的来以这该此封]|\b(?:html|view|open|click|here|see|read|this|the|an?|e?-?mail|message|content|in|on|of|to|is|it|your|you|web|browser|client|program|reader|viewer|cannot|can|not|does|do|only|available|display(?:ed)?|support(?:ed|s)?|enabled?|please|use|with|that|version|format|online)\b|[\s\p{P}\p{S}]/giu
+
+function countContent(text: string): number {
+  return text.replace(promptWords, '').length
+}
+
+/** 同一封信的两种格式，留写了内容的那一份。都写了就用网页那份。 */
+function chooseVersion(plain: MailText, page: MailText): MailText {
+  const [kept, dropped] = countContent(plain.text) > countContent(page.text) ? [plain, page] : [page, plain]
+  return dropped.text === kept.text ? kept : { ...kept, alsoRead: dropped.text }
+}
+
+async function readText(session: ReadOnlyMailSession, { uid, parts, incompleteStructure }: MailHeader): Promise<MailText | null> {
+  const alternatives = parts[0]?.alternative !== undefined && parts[0].alternative === parts[1]?.alternative
+  const texts = new Set<string>()
+  let held: { readonly kind: MailHeader['parts'][number]['kind']; readonly version: MailText } | undefined
+  let remaining = MAX_TEXT_BYTES
+  let linkCount = 0
+  let truncated = false
   let missing = incompleteStructure === true
   for (const part of parts) {
-    const body = await session.fetchText(uid, part)
+    if (remaining === 0) {
+      missing = true
+      break
+    }
+    const body = await session.fetchText(uid, part, remaining)
     const decoded = body && tryDecodeMailPart(body.bytes, part, body.truncated)
     if (!body || decoded === null) {
       missing = true
       continue
     }
     const cleaned = part.kind === 'html' ? cleanHtmlText(decoded) : cleanPlainText(decoded)
-    // 同一种格式也可能有多份。只取到开头的空白时，后面仍可能有字。
-    if (cleaned.text) return { ...cleaned, truncated: body.truncated }
-    if (body.truncated || /\ufffd|&#(?:x0*fffd|0*65533);/i.test(decoded)) missing = true
+    if (!cleaned.text) {
+      // 混合邮件有时只够取一种版本。其余版本还没试过，不能据此说这一段是空的。
+      if (body.truncated || /\ufffd|&#(?:x0*fffd|0*65533);/i.test(decoded) || (!alternatives && part.alternative !== undefined)) missing = true
+      continue
+    }
+    if (alternatives) {
+      const version: MailText = { ...cleaned, truncated: body.truncated }
+      if (held) return held.kind === 'plain' ? chooseVersion(held.version, version) : chooseVersion(version, held.version)
+      // 太短的或提到网页版的，可能只是一句查看提示。先留着，再看另一种格式，拿不到时还能用。
+      const mayBePrompt = cleaned.text.length < 80 || /\bhtml\b|网页(?:版|格式)/i.test(cleaned.text)
+      if (!mayBePrompt || part === parts[1]) return version
+      held = { kind: part.kind, version }
+    }
+    // 不管取的是哪种格式、哪一段，一封信共用一个读取额度。
+    remaining -= body.bytes.length
+    truncated ||= body.truncated
+    if (!texts.has(cleaned.text)) {
+      texts.add(cleaned.text)
+      linkCount += cleaned.linkCount
+    }
   }
+  if (texts.size) return { text: [...texts].join('\n\n'), linkCount, truncated: truncated || missing }
   // 备用那份也空时，不能用它证明没拿到的正文是空的。只有附件的信照旧收下。
   return missing ? null : { text: '', linkCount: 0, truncated: false }
 }
@@ -194,8 +245,8 @@ export async function collectMailbox(options: CollectMailboxOptions): Promise<Ma
           const title = maskLinks(subject)
           const body = await readText(session, header)
           if (!body) continue
-          const { text, linkCount, truncated } = body
-          onMail({ mailId, sender, receivedAt, subject: title.text, fullText: text, truncated: truncated || header.truncated, linkCount: linkCount + title.count })
+          const { text, linkCount, truncated, alsoRead } = body
+          onMail({ mailId, sender, receivedAt, subject: title.text, fullText: text, ...(alsoRead ? { alsoRead } : {}), truncated: truncated || header.truncated, linkCount: linkCount + title.count })
           retryQueue.delete(mailId)
           downloaded += 1
         }
@@ -213,8 +264,10 @@ export async function collectMailbox(options: CollectMailboxOptions): Promise<Ma
 /** 标题和正文都先拿全文过滤，再裁：账单的字样、客户加的关键词常在最后一段。没下载全的不敢说查过。 */
 export function screenMail(mailbox: MailboxAccess, mail: ReceivedMail, rules: MailRuleSettings, isImportant: (address: string) => boolean): StoredMail | StoredFilteredMail {
   const { mailId, sender, subject, fullText } = mail
-  const matched = classifyMail(subject, fullText, sender)
-  const reason = findBlockReason({ subject, text: fullText, sender, matched }, rules)
+  // 没用上的那一份也读过了，里面碰到要过滤的，整封都不发。
+  const readText = mail.alsoRead ? `${fullText}\n\n${mail.alsoRead}` : fullText
+  const matched = classifyMail(subject, readText, sender)
+  const reason = findBlockReason({ subject, text: readText, sender, matched }, rules)
   if (reason) return toFilteredMail({ mailId, mailboxId: mailbox.mailboxId }, reason, rules)
   const text = trimToLength(fullText, MAX_MAIL_TEXT).trimEnd()
   return {

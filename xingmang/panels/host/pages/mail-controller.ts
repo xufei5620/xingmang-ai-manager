@@ -15,7 +15,9 @@ interface MailConnection { readonly mailboxId: string }
 export interface MailPageMemory {
   view: MailView
   readonly replyWork: ReplyWorkStore
-  /** 首次连接跨页、跨登录续期。只记哪家在等，不存邮箱地址和授权码。 */
+  /** 只跟当前账号正在填的表单走，不落盘。授权码永远只留在表单里。 */
+  addressDraft?: string
+  /** 首次连接跨页、跨登录续期。 */
   connecting: MailProviderId | null
   connectionPage?: {
     recheck(): Promise<void>
@@ -24,6 +26,8 @@ export interface MailPageMemory {
   /** 去别页再回来时也要能认出断开的邮箱，保留其余邮箱的草稿。 */
   readonly connections: Map<string, MailConnection>
   readonly draftOwners: Map<string, string>
+  /** 同一账号换页时不重复弹已经看过的提醒。 */
+  readonly shownReminders: Set<string>
 }
 
 export interface MailSnapshot {
@@ -43,11 +47,8 @@ export interface MailSnapshot {
 export interface MailControllerOptions {
   readonly api: MailApi
   readonly memory: MailPageMemory
-  /** 提醒过的编号，同一条只说一次。 */
-  readonly shownReminders: Set<string>
-  readonly pasteKeys: string
-  readonly readClipboard: () => Promise<string>
   readonly writeClipboard: (text: string) => Promise<void>
+  leave(open: () => void): void
   notify(message: ToastMessage): void
   openRecharge(): void
 }
@@ -72,7 +73,7 @@ const lostStart = '未能确认是否已开始，请先查看汇报'
 const lostAnswer = '未收到结果，可能已扣费。再次点击将重新发送并扣费。'
 
 export function createMailPageMemory(): MailPageMemory {
-  return { view: latestView, replyWork: createReplyWorkStore(), connecting: null, connections: new Map(), draftOwners: new Map() }
+  return { view: latestView, replyWork: createReplyWorkStore(), connecting: null, connections: new Map(), draftOwners: new Map(), shownReminders: new Set() }
 }
 
 async function settle<T>(call: Promise<Reply<T>>, fallback = lostReply): Promise<Reply<T>> {
@@ -93,6 +94,7 @@ export function createMailController(options: MailControllerOptions): MailContro
   const reports = new Map<string, MailReport>()
   const bodies = new Map<string, MailBody>()
   const disconnected = new Set<string>()
+  let reminders = new AbortController()
   let reading = new Set<string>()
   let isRunning = false
   let readingState: symbol | undefined
@@ -217,6 +219,9 @@ export function createMailController(options: MailControllerOptions): MailContro
   }
 
   function forgetDisconnected(gone: ReadonlySet<string>): void {
+    // 主进程断开邮箱时会清掉本次登录的提醒。重连后同一封信仍可能用原编号。
+    reminders.abort()
+    memory.shownReminders.clear()
     for (const id of gone) disconnected.add(id)
     const { view } = memory
     if (view.screen === 'report' && view.mailId !== null) {
@@ -234,6 +239,7 @@ export function createMailController(options: MailControllerOptions): MailContro
     stateFailure = null
     unconfirmedSetup = null
     if (next.mailboxes.length) connectionFailure = null
+    if (!next.enabled && next.mailboxes.length) delete memory.addressDraft
     // 连接状态先落盘，随后清理有可能失败。收到状态就要清，不能等断开操作报成功。
     const gone = new Set(memory.connections.keys())
     for (const { mailboxId } of next.mailboxes) {
@@ -250,6 +256,9 @@ export function createMailController(options: MailControllerOptions): MailContro
     const { view } = memory
     // 看着的那份被新的一份顶掉了：跟到最新的，点开的信还在就接着看。
     if (view.screen === 'report' && view.reportId !== null && !listed.has(view.reportId)) memory.view = { ...view, reportId: null }
+    // 设置读不出来时仍保留以前的汇报。真正全部断开后，晚到的提醒不能再露出摘要。
+    if (!next.mailboxes.length && !next.settingsLost) reminders.abort()
+    else if (reminders.signal.aborted) reminders = new AbortController()
     for (const reminder of next.reminders) remind(reminder)
     publish()
     readMissing()
@@ -268,11 +277,30 @@ export function createMailController(options: MailControllerOptions): MailContro
   }
 
   function remind({ reminderId, summary, dueDate, mail }: MailReminder): void {
-    if (options.shownReminders.has(reminderId)) return
-    options.shownReminders.add(reminderId)
+    const { signal } = reminders
+    if (signal.aborted || memory.shownReminders.has(reminderId)) return
+    memory.shownReminders.add(reminderId)
+    // 两封信即使摘要相同也各有一份监听。一起撤回时，尚未看完的下次进页再补。
+    function until(remove: () => void) {
+      signal.addEventListener('abort', remove)
+      return () => {
+        signal.removeEventListener('abort', remove)
+        if (signal.aborted) memory.shownReminders.delete(reminderId)
+      }
+    }
+    const notice = { important: true, until, signal }
     const text = `${summary}，${describeDay(dueDate).monthDay}到期`
-    if (mail) notify({ text, actionLabel: '查看', onAction: () => { show({ screen: 'report', ...mail }) } })
-    else notify({ text: `${text}。原汇报已清理，请到邮箱中查看` })
+    if (!mail) return notify({ ...notice, text: `${text}。原汇报已清理，请到邮箱中查看` })
+    notify({
+      ...notice, text, actionLabel: '查看',
+      onAction() {
+        if (signal.aborted) return
+        // 确认放弃编辑的这段时间，邮箱也可能已经断开或换了人。
+        options.leave(() => {
+          if (!signal.aborted) show({ screen: 'report', ...locate(mail) })
+        })
+      },
+    })
   }
 
   async function readState(after?: 'connect' | 'disconnect'): Promise<void> {
@@ -291,6 +319,7 @@ export function createMailController(options: MailControllerOptions): MailContro
       }
       // 断开的回音丢失，又读不到现状时先收起旧内容；确认断开后才丢草稿。
       if (after === 'disconnect') {
+        reminders.abort()
         clearContent()
         state = null
       }
@@ -310,6 +339,8 @@ export function createMailController(options: MailControllerOptions): MailContro
   }
 
   function show(view: MailView): void {
+    // 切到其他应用时不走这里；主动换邮箱、返回选邮箱或结束设置才放下原来的地址。
+    delete memory.addressDraft
     memory.view = view
     bodyFailure = null
     publish()
@@ -409,6 +440,11 @@ export function createMailController(options: MailControllerOptions): MailContro
       connectionFailure = null
       publish()
     },
+    rememberAddress(address) {
+      if (!isRunning || memory.view.screen !== 'setup' || memory.view.step !== 'credential') return
+      if (address) memory.addressDraft = address
+      else delete memory.addressDraft
+    },
     async connect(input) {
       if (memory.connecting) return { error: '正在连接，请稍候' }
       if (!state) return { error: '请先重新读取邮箱状态' }
@@ -420,6 +456,7 @@ export function createMailController(options: MailControllerOptions): MailContro
         publish()
       }
       const result = await settle(api.connectMailbox(input))
+      if (result.ok && memory.view === form) delete memory.addressDraft
       if (first) {
         // 旧表单已经离开时，交给同一账号当前打开的页面重读。失败也不要标红后来填的内容。
         if (result.ok || result.isLost || result.error.code === 'MAILBOX_ALREADY_CONNECTED') await memory.connectionPage?.recheck()
@@ -443,16 +480,6 @@ export function createMailController(options: MailControllerOptions): MailContro
         else if (isRunning) await readState('disconnect')
       }
       return result.ok ? { data: null } : { error: result.error.customerMessage }
-    },
-    async readClipboard() {
-      try {
-        const text = await options.readClipboard()
-        if (text) return text
-      } catch {
-        // 主窗口不放开读剪贴板：放开了，界面随时能看到客户复制过的密码。
-      }
-      notify({ text: `请按 ${options.pasteKeys} 粘贴` })
-      return ''
     },
     openWebmail(providerId, page) { void settle(api.openWebmail({ providerId, page })).then(tell) },
     async copy(text) {
@@ -546,7 +573,11 @@ export function createMailController(options: MailControllerOptions): MailContro
       })
       void readState()
       return () => {
+        if (!isRunning) return
         isRunning = false
+        reminders.abort()
+        // 结果不明时只能在本页重新核对，离开后不复用未确认的表单。
+        if (unconfirmedSetup) delete memory.addressDraft
         readingState = undefined
         if (memory.connectionPage === connectionPage) delete memory.connectionPage
         unsubscribe()

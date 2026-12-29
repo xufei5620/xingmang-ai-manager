@@ -217,7 +217,7 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
       setPickedMethodId(payment.methodType)
       props.showToast({ text: '请重新选择充值金额和付款方式，核对后再付款。' })
     },
-    onSettled: refreshOrders,
+    refreshOrders,
   })
 
   const recentOrders = useMemo(
@@ -272,6 +272,8 @@ function RechargeSettings(props: HostSettingsProps<'payments'>) {
         }
         if (price !== null && price !== quote.payable) return stopPayment('应付金额已变，请核对后重新付款。')
         const result = await billing.topup.createTopupPayment({ amount: value, paymentMethod })
+        // 实付和报价不同时，站点已经建单，只是还没开付款窗。暂不支付后也要能在本页找到它。
+        if (current() && (result.ok || result.error.code === 'BACKEND_GUARD_BLOCKED')) refreshOrders()
         if (current() && !result.ok && (result.error.code === 'BACKEND_GUARD_BLOCKED' || result.error.code === 'PAYMENT_METHOD_UNAVAILABLE')) retry()
         return result
       })

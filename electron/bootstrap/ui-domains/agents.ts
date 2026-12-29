@@ -4,6 +4,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { createAgentsService, type ExpiredKeyChoice } from '../../agents/agents-service'
 import { createMacCodexSettings, readToolSettings } from '../../agents/codex-settings'
+import { createDeepSeekDesktop } from '../../agents/deepseek-desktop'
+import { launchDeepSeekTerminal } from '../../agents/deepseek-terminal'
 import { createHostOperations } from '../../agents/host-operations'
 import { probeMacosCodexLaunchTime } from '../../macos-codex-app'
 import { createExternalShellLauncher } from '../../system-shell'
@@ -33,6 +35,28 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
   const installs = resolveToolInstalls(environment)
   const agents = createAgentsService({
     platform: environment.platform,
+    deepSeekDesktop: createDeepSeekDesktop({
+      platform: environment.platform,
+      userHome: hostOptions.providerRoots?.userHome,
+      macTranslated: environment.platform === 'darwin' && app.runningUnderARM64Translation,
+      windowsExecutionMode: systemService.windowsExecutionMode,
+      enqueue: launch => systemService.enqueueDeepSeekDesktopLaunch(launch),
+      enqueueChange: systemService.enqueueDeepSeekDesktopChange,
+    }),
+    async openDeepSeekTerminal(workspace, isCurrent, verify) {
+      const work = environment.accountWork.queue()
+      try {
+        await systemService.harnessRuntime.launch(work, async (runtime) => {
+          await verify?.()
+          await launchDeepSeekTerminal(runtime, {
+            platform: environment.platform, windowsExecutionMode: systemService.windowsExecutionMode ?? 'trusted-only',
+            workspace, isCurrent: () => isCurrent() && work.isCurrent(),
+          })
+        })
+      } finally {
+        work.release()
+      }
+    },
     readSettings: provider => readToolSettings(provider, hostOptions.providerRoots),
     macCodexLaunchTime: probeMacosCodexLaunchTime,
     macCodexSettings: createMacCodexSettings(environment.userDataDirectory, hostOptions.providerRoots),
@@ -109,7 +133,10 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
       agents.accountSettled()
     },
     online: () => setup?.networkRecovered(),
-    activeWork: () => [{ label: toolInstallWorkLabel, count: agents.activeCount(), mayCost: false }],
+    activeWork() {
+      const count = agents.activeCount()
+      return [{ label: toolInstallWorkLabel, count, mayCost: false, keepsRunning: count - agents.accountBoundCount() }]
+    },
     prepareToQuit() {
       agents.stopUninstallChecks()
       return closeToolInstalls(installs)

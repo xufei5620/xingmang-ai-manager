@@ -7,6 +7,7 @@ import type { AgentsPageProps } from './types'
 function doNothing() {}
 
 const base: AgentsPageProps = {
+  platform: 'windows',
   tools: agentTools,
   moreTools: agentMoreTools,
   onOpenTool: doNothing,
@@ -48,12 +49,75 @@ describe('AgentsPage', () => {
     for (const tool of tools) {
       const shown = card(html, tool.name)
       const labels = Array.from(shown.matchAll(/>([^<>]+)<\/button>/g), (match) => match[1])
-      const expected = ['codex', 'claude', 'codex-desktop'].includes(tool.id)
+      const expected = ['deepseek', 'codex', 'claude', 'codex-desktop'].includes(tool.id)
         ? ['在星芒里用', '打开原版']
-        : tool.id === 'deepseek' ? ['在星芒里用'] : ['打开']
+        : tool.id === 'deepseek-desktop' ? ['打开原版'] : ['打开']
       expect(labels, tool.name).toEqual(expected)
       expect(shown).toContain(`管理 ${tool.name}`)
     }
+  })
+
+  it('shows each DeepSeek version on its own card and never invents an unread version', () => {
+    const tools = withStatus(agentTools, 'deepseek-desktop', { status: { kind: 'installed', version: '2.7.1' } })
+    const html = renderToStaticMarkup(<AgentsPage {...base} tools={tools} />)
+    expect(card(html, 'DeepSeek Harness')).toContain('版本 0.8.2')
+    expect(card(html, 'DeepSeek Harness')).not.toContain('2.7.1')
+    expect(card(html, 'DeepSeek 桌面版')).toContain('版本 2.7.1')
+    expect(card(html, 'DeepSeek 桌面版')).not.toContain('0.8.2')
+    expect(card(html, 'DeepSeek 桌面版')).not.toMatch(/候选版|更新|重新安装/)
+    const unknown = withStatus(tools, 'deepseek-desktop', { status: { kind: 'installed' } })
+    expect(card(renderToStaticMarkup(<AgentsPage {...base} tools={unknown} />), 'DeepSeek 桌面版')).not.toContain('版本')
+  })
+
+  it('offers an individual DeepSeek desktop install with the release candidate notice', () => {
+    const tools = withStatus(agentTools, 'deepseek-desktop', { status: { kind: 'not-installed' } })
+    const desktop = card(renderToStaticMarkup(<AgentsPage {...base} tools={tools} />), 'DeepSeek 桌面版')
+    expect(desktop).toContain('>安装</button>')
+    expect(desktop).toContain('DeepSeek 目前提供的是候选版')
+    expect(desktop).not.toMatch(/安装说明|需自行安装|打开原版|重新安装|账号来源|更新|href=/)
+    const onlyDesktop = tools.filter(({ id }) => id === 'deepseek-desktop')
+    expect(renderToStaticMarkup(<AgentsPage {...base} tools={onlyDesktop} />)).toMatch(/<button[^>]*disabled=""[^>]*>(?:(?!<\/button>).)*全部安装/)
+  })
+
+  it('keeps the candidate notice next to resume and retry without offering to update or launch', () => {
+    for (const [status, label, reason] of [
+      [{ kind: 'not-installed', interrupted: true }, '继续安装', '上次没装完'],
+      [{ kind: 'failed', shortLabel: '下载失败', title: '安装未完成', detail: '请重试', retryLabel: '重试' }, '重试', '下载失败'],
+    ] as const) {
+      const tools = withStatus(agentTools, 'deepseek-desktop', { status })
+      const desktop = card(renderToStaticMarkup(<AgentsPage {...base} tools={tools} />), 'DeepSeek 桌面版')
+      expect(desktop).toContain('DeepSeek 目前提供的是候选版')
+      expect(desktop).toContain(`>${label}</button>`)
+      expect(desktop).toContain(reason)
+      expect(desktop).not.toMatch(/更新|打开原版|配置 API Key/)
+    }
+  })
+
+  it('shows real DeepSeek desktop progress and stops offering cancel at handoff', () => {
+    const running = { kind: 'running', step: 'download', percent: 37 } as const
+    const tools = withStatus(agentTools, 'deepseek-desktop', { status: running })
+    const desktop = card(renderToStaticMarkup(<AgentsPage {...base} tools={tools} />), 'DeepSeek 桌面版')
+    expect(desktop).toContain('正在下载 37%')
+    expect(desktop).toContain('aria-valuenow="37"')
+    expect(desktop).toContain('取消安装 DeepSeek 桌面版')
+    const installing = withStatus(tools, 'deepseek-desktop', { status: { ...running, step: 'install', percent: null, uncancellable: true } })
+    const handedOff = card(renderToStaticMarkup(<AgentsPage {...base} tools={installing} />), 'DeepSeek 桌面版')
+    expect(handedOff).toContain('正在安装，请稍等')
+    expect(handedOff).not.toMatch(/aria-valuenow|取消安装|打开原版|配置 API Key/)
+  })
+
+  it('offers only the CLI on computers without a supported DeepSeek desktop build', () => {
+    const tools = withStatus(agentTools, 'deepseek-desktop', { status: { kind: 'not-installed' } })
+    const unsupported = withStatus(tools, 'deepseek-desktop', { desktopUnsupported: true })
+    const fallback = card(renderToStaticMarkup(<AgentsPage {...base} tools={unsupported} />), 'DeepSeek 桌面版')
+    expect(fallback).toContain('DeepSeek 还没有这种电脑的桌面版')
+    expect(fallback).toContain('查看命令行版</button>')
+    expect(fallback).not.toMatch(/安装|重新检测|打开原版|候选版|href=/)
+    const linux = card(renderToStaticMarkup(<AgentsPage {...base} platform="linux" tools={unsupported} />), 'DeepSeek 桌面版')
+    expect(linux).toContain('星芒暂不支持在 Linux 上打开 DeepSeek 桌面版')
+    expect(linux).toContain('查看命令行版</button>')
+    expect(linux).not.toContain('还没有这种电脑的桌面版')
+    expect(linux).not.toMatch(/安装|候选版|打开原版|href=/)
   })
 
   it('keeps both destinations off cards that cannot be opened', () => {

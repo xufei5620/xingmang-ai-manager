@@ -1,6 +1,11 @@
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { isRecord } from '../input-guards'
-import { ensureSafeDataDirectory, readSafeUtf8File, removeSafeDataFile, writeAtomicSafeUtf8File } from '../safe-local-data'
+import { resolveRelocatedPath } from '../relocated-folders'
+import {
+  assertSafeDataFile, createUnchangedFileCheck, ensureSafeDataDirectory, localPathPresentSync, readSafeFileBytes,
+  removeSafeDataFile, renameWithTransientRetry, SafeDataReadLimitError, writeAtomicSafeUtf8File,
+} from '../safe-local-data'
 
 const label = '付款确认记录'
 const maximumBytes = 32 * 1024
@@ -38,9 +43,14 @@ export interface PaymentOwner {
   readonly userId: number
 }
 
+type Damage = 'content' | 'version' | 'entry' | 'size'
+type OnReview = (id: string, damage?: Damage) => void
+
 export interface BillingPaymentStore {
-  read(owner: PaymentOwner): Promise<StoredPayment[]>
+  /** 只有能提醒客户核对订单的读取才允许恢复。后台写回不能把坏记录当成空文件。 */
+  read(owner: PaymentOwner, onReview?: OnReview): Promise<StoredPayment[]>
   write(owner: PaymentOwner, payments: readonly StoredPayment[]): Promise<void>
+  confirmHistory?(owner: PaymentOwner, id: string): Promise<void>
 }
 
 function text(value: unknown, limit: number): value is string {
@@ -84,9 +94,161 @@ export function parseStoredPayment(value: unknown): StoredPayment | null {
   }
 }
 
+function unavailable(): never {
+  // 解析异常里可能带有原文，不能传给日志。
+  throw new Error(`${label}暂时无法读取，请稍后重试。`)
+}
+
+interface History {
+  payments: StoredPayment[]
+  historyReview?: string
+  damage?: Damage
+}
+
+export function isHistoryReview(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
+}
+
+/** 同一档先让最早的腾位，保留下来的回执仍按原顺序展示。 */
+function discardLowestPriority(payments: StoredPayment[]) {
+  const dismissed = payments.findIndex(item => item.acknowledged)
+  const index = dismissed >= 0 ? dismissed : payments.findIndex(item => !item.receipt)
+  payments.splice(Math.max(0, index), 1)
+}
+
+/** 只从本模块写出的 version + payments 开头往后读。每段最多解析一次，字符串和嵌套对象都不能分隔订单。 */
+function readCompletePrefix(bytes: Buffer): StoredPayment[] {
+  // Latin-1 仅用于按字节找 JSON 界符。末尾可能截在汉字中间，完整条目仍逐段严格解码。
+  const source = bytes.toString('latin1')
+  let start = source.indexOf('[') + 1
+  if (!start) return []
+  const decoder = new TextDecoder('utf-8', { fatal: true })
+  const payments: StoredPayment[] = []
+  try {
+    const header: unknown = JSON.parse(decoder.decode(bytes.subarray(0, start)) + ']}')
+    if (!isRecord(header) || header.version !== 1 || !Array.isArray(header.payments)) return []
+    let quoted = false
+    let depth = 0
+    for (let i = start; i < source.length; i += 1) {
+      const ch = source[i]
+      if (quoted) {
+        if (ch === '\\') i += 1
+        else if (ch === '"') quoted = false
+      } else if (ch === '"') quoted = true
+      else if (ch === '{' || ch === '[') depth += 1
+      else if (!depth && ch === ',') {
+        // null 等非对象条目可以跳过，但不能越过坏掉的语法继续捡订单。
+        JSON.parse(decoder.decode(bytes.subarray(start, i)))
+        start = i + 1
+      } else if (ch === '}' || ch === ']') {
+        if (!depth) break
+        depth -= 1
+        if (depth) continue
+        const item = parseStoredPayment(JSON.parse(decoder.decode(bytes.subarray(start, i + 1))))
+        if (item) payments.push(item)
+        while (' \r\n\t'.includes(source[i + 1])) i += 1
+        if (source[i + 1] !== ',') break
+        i += 1
+        start = i + 1
+      }
+    }
+  } catch { /* 只取第一个无法解析的片段之前的完整记录。 */ }
+  return payments
+}
+
+async function readHistory(file: string): Promise<History | null> {
+  let bytes: Buffer | null
+  try {
+    bytes = await readSafeFileBytes(file, label, maximumBytes)
+  } catch (error) {
+    if (error instanceof SafeDataReadLimitError) return { payments: [], damage: 'size' }
+    unavailable()
+  }
+  if (bytes === null) {
+    if (localPathPresentSync(file)) unavailable()
+    return null
+  }
+  let state: unknown
+  try {
+    state = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+  } catch { return { payments: readCompletePrefix(bytes), damage: 'content' } }
+  if (!isRecord(state) || !Array.isArray(state.payments)) return { payments: [], damage: 'content' }
+  const payments = state.payments.map(parseStoredPayment).filter(item => item !== null)
+  if (state.version !== 1) return { payments, damage: 'version' }
+  if (payments.length !== state.payments.length || payments.length > maximumStoredPayments) return { payments, damage: 'entry' }
+  if (isHistoryReview(state.historyReview)) return { payments, historyReview: state.historyReview }
+  if (state.historyReview !== undefined || !payments.length) return { payments, damage: 'content' }
+  return { payments }
+}
+
+function historyText(items: readonly StoredPayment[], historyReview?: string, compact = false): string {
+  const payments = compact ? items.map(item => item.acknowledged ? item : { ...item, acknowledged: undefined }) : items
+  return `${JSON.stringify({ version: 1, payments, historyReview })}\n`
+}
+
+function encode(items: readonly StoredPayment[], historyReview?: string, recovering = false) {
+  const payments = [...items]
+  while (payments.length > maximumStoredPayments) discardLowestPriority(payments)
+  let content = historyText(payments, historyReview)
+  while (Buffer.byteLength(content) > maximumBytes) {
+    // 核对标记本身也占空间。先用旧格式省略默认的 false，且确保核对后按正常格式也写得回去。
+    if (historyReview && Buffer.byteLength(historyText(payments)) <= maximumBytes) {
+      content = historyText(payments, historyReview, true)
+      if (Buffer.byteLength(content) <= maximumBytes) break
+    }
+    // 只有保留了原件的恢复才可为标记腾位。普通写回超限仍拒绝，不能覆盖已有记录。
+    if (!recovering || !payments.length) throw new Error(`${label}超过安全上限`)
+    discardLowestPriority(payments)
+    content = historyText(payments, historyReview)
+  }
+  return { payments, content }
+}
+
+async function moveAside(source: string, destination: string, unchanged: () => boolean) {
+  await renameWithTransientRetry(source, destination, () => {
+    if (!unchanged() || assertSafeDataFile(destination, label) || localPathPresentSync(destination)) unavailable()
+  })
+}
+
+/** 两次改名之间断电，固定的中间文件就是尚未完成的标志。没有核对标记时绝不把它当成已恢复。 */
+async function loadHistory(file: string, onReview?: OnReview): Promise<History> {
+  const pending = file + '.recovering'
+  const unchanged = createUnchangedFileCheck(file, label)
+  const existed = unchanged()
+  let state = await readHistory(file)
+  if (state?.damage || localPathPresentSync(pending)) {
+    if (!onReview) unavailable()
+    if (state?.damage) {
+      if (!existed) unavailable()
+      await moveAside(file, pending, unchanged)
+      state = null
+    }
+    const original = createUnchangedFileCheck(pending, label)
+    if (!original()) unavailable()
+    let damage: Damage | undefined
+    if (!state) {
+      const broken = await readHistory(pending)
+      if (!broken?.damage) unavailable()
+      damage = broken.damage
+      const historyReview = randomUUID()
+      const { payments, content } = encode(broken.payments, historyReview, true)
+      state = { payments, historyReview }
+      await writeAtomicSafeUtf8File(file, content, label, {
+        beforeReplace() { if (!original() || localPathPresentSync(file)) unavailable() },
+      })
+    }
+    if (!state.historyReview) unavailable()
+    await moveAside(pending, `${file}.damaged-${randomUUID()}`, original)
+    onReview(state.historyReview, damage)
+  } else if (state?.historyReview) {
+    onReview?.(state.historyReview, undefined)
+  }
+  return state ?? { payments: [] }
+}
+
 /** 每个账号一个文件，换账号时谁也读不到别人的。 */
-export function createBillingPaymentStore(rootDirectory: string): BillingPaymentStore {
-  const root = path.resolve(rootDirectory)
+export function createBillingPaymentStore(rootDirectory: string): Required<BillingPaymentStore> {
+  const root = resolveRelocatedPath(path.resolve(rootDirectory))
   let tail: Promise<unknown> = Promise.resolve()
 
   function fileFor({ siteId, userId }: PaymentOwner): string {
@@ -99,21 +261,28 @@ export function createBillingPaymentStore(rootDirectory: string): BillingPayment
     return result
   }
 
+  async function save(file: string, payments: readonly StoredPayment[] | null, confirmation?: string) {
+    const unchanged = createUnchangedFileCheck(file, label)
+    const existed = unchanged()
+    const state = await loadHistory(file)
+    if (confirmation !== undefined && (!isHistoryReview(confirmation) || confirmation !== state.historyReview)) unavailable()
+    const review = confirmation ? undefined : state.historyReview
+    const next = payments ?? state.payments
+    function check() {
+      if (unchanged() !== existed || localPathPresentSync(file + '.recovering')) unavailable()
+    }
+    if (!next.length && !review) {
+      check()
+      if (existed) await removeSafeDataFile(file, label)
+      return
+    }
+    ensureSafeDataDirectory(root, label)
+    await writeAtomicSafeUtf8File(file, encode(next, review).content, label, { beforeReplace: check })
+  }
+
   return {
-    read: owner => queued(async () => {
-      const content = await readSafeUtf8File(fileFor(owner), label, maximumBytes)
-      if (content === null) return []
-      let state: unknown
-      // 坏掉的记录当作没有：订单都在站点上，丢的只是「重启后自动去问一次」。
-      try { state = JSON.parse(content) } catch { return [] }
-      if (!isRecord(state) || state.version !== 1 || !Array.isArray(state.payments)) return []
-      return state.payments.slice(-maximumStoredPayments).flatMap(item => parseStoredPayment(item) ?? [])
-    }),
-    write: (owner, payments) => queued(async () => {
-      const file = fileFor(owner)
-      if (payments.length === 0) return removeSafeDataFile(file, label)
-      ensureSafeDataDirectory(root, label)
-      await writeAtomicSafeUtf8File(file, `${JSON.stringify({ version: 1, payments: payments.slice(-maximumStoredPayments) })}\n`, label)
-    }),
+    read: (owner, onReview) => queued(async () => (await loadHistory(fileFor(owner), onReview).catch(unavailable)).payments),
+    write: (owner, payments) => queued(() => save(fileFor(owner), payments)),
+    confirmHistory: (owner, id) => queued(() => save(fileFor(owner), null, id).catch(unavailable)),
   }
 }

@@ -44,7 +44,10 @@ async function mount(which) {
     root.render(codePage.render({ ...props, chat: {}, chatState: { options: [] }, domains: { coding } }))
   } else {
     const { HostTeamwork } = await import('/xingmang/panels/host/pages/teamwork/HostTeamwork.tsx')
-    const teamwork = { subscribe, getByConversation: reader('无法读取任务，请检查剩余空间。', null) }
+    const teamwork = {
+      subscribe, getByConversation: reader('无法读取任务，请检查剩余空间。', null),
+      listFollowUpDrafts: async () => ({ ok: true, data: [] }), saveFollowUpDraft: async () => ({ ok: true, data: null }),
+    }
     root.render(React.createElement(HostTeamwork, { ...props, openedId: 'one', domains: { teamwork, taskRollback: { subscribe } } }))
   }
 }

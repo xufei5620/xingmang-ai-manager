@@ -67,6 +67,33 @@ beforeEach(async () => {
 afterEach(async () => { await rm(directory, { recursive: true, force: true }) })
 
 describe('mail store', () => {
+  it('stores an early expiry only for the rejected account without loading its reports', async () => {
+    const owed = new Date(2026, 11, 27, 8).toISOString()
+    await open().saveProfile({ ...profile, owed })
+    const other = { realmId: 'api-account', userId: owner.userId } as const
+    await open({ owner: other }).saveProfile({ ...profile, owed })
+    const bench = await createMailBench({ createStore: (target, isCurrent) => open({ owner: target, isCurrent }) })
+    await bench.service.switchAccount(null)
+    void bench.service.pause('expired', owner)
+    await bench.service.dispose()
+    expect((await open().load()).profile).toEqual({ ...profile, skipCatchUp: true })
+    expect((await open({ owner: other }).load()).profile).toEqual({ ...profile, owed })
+    expect(bench.errors).toEqual([])
+  })
+
+  it('does not rewrite a newer profile when startup login has expired', async () => {
+    await open().saveProfile(profile)
+    const [file] = await listFiles()
+    const original = fakeStorage().encryptString(JSON.stringify({ version: 1, ...owner, content: { ...profile, version: 2 } })).toString('base64')
+    await writeFile(file!, original)
+    const bench = await createMailBench({ createStore: (target, isCurrent) => open({ owner: target, isCurrent }) })
+    await bench.service.pause('expired', owner)
+    expect(await readFile(file!, 'utf8')).toEqual(original)
+    expect(bench.errors).toHaveLength(1)
+    expect(unwrap(await bench.service.getState()).mailboxes).toEqual([])
+    await bench.service.dispose()
+  })
+
   it('keeps a charged recheck visible to a reader that only knows filtered mail, without counting it twice', async () => {
     const recheck = { mailId: 'e'.repeat(32), mailboxId: mail.mailboxId, wasSent: true }
     const retrying = { ...report, rechecks: [recheck] }
@@ -319,6 +346,17 @@ describe('mail store', () => {
       expect(await store.load()).toEqual({ profile: null, isProfileLost: false, reports: [], reminders: [] })
     }
     expect(await listFiles()).toEqual([])
+  })
+
+  it('does not invite a fresh setup when system encryption becomes unavailable for an existing profile', async () => {
+    await open().saveProfile(profile)
+    const locked = open({ storage: fakeStorage(7, false) })
+    await expect(locked.load()).rejects.toThrow('系统暂时无法解锁')
+    const bench = await createMailBench({ createStore: () => locked })
+    expect(await bench.service.readNotices()).toMatchObject({ readIssue: 'storage-unavailable', reports: [] })
+    expect((await bench.service.getState()).ok).toBe(false)
+    await bench.service.dispose()
+    expect((await open().load()).profile).toEqual(profile)
   })
 
   it('keeps accounts apart, even when a folder was copied over', async () => {

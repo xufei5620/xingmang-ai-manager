@@ -1,5 +1,5 @@
 import { CHAT_PERMISSION_MODES } from '../core/chat-contract'
-import { TEAMWORK_LIMITS, type TeamworkApprovalChoice, type TeamworkDomainService, type TeamworkTaskAction } from '../core/teamwork-contract'
+import { TEAMWORK_LIMITS, type TeamworkApprovalChoice, type TeamworkUiService, type TeamworkTaskAction } from '../core/teamwork-contract'
 import {
   fail,
   optionalBoolean,
@@ -22,7 +22,7 @@ const maximumTextLength = 20_000
 const maximumReasonLength = 2_000
 const permissionModes = new Set(CHAT_PERMISSION_MODES)
 const approvalChoices: ReadonlySet<TeamworkApprovalChoice> = new Set<TeamworkApprovalChoice>(['allow-once', 'deny', 'edit-copy'])
-const actionKinds: ReadonlySet<TeamworkTaskAction['kind']> = new Set<TeamworkTaskAction['kind']>(['switch-provider', 'resume', 'skip', 'accept', 'return', 'review-again'])
+const actionKinds: ReadonlySet<TeamworkTaskAction['kind']> = new Set<TeamworkTaskAction['kind']>(['switch-provider', 'resume', 'skip', 'accept', 'accept-without-note', 'return', 'review-again'])
 
 function readTarget(input: Record<string, unknown>): { readonly teamworkId: string; readonly revision: number } {
   return { teamworkId: requireIdentifier(input.teamworkId, '分工编号'), revision: requireSafeIntInRange(input.revision, '清单版本', 0, Number.MAX_SAFE_INTEGER) }
@@ -52,10 +52,25 @@ function readAction(value: unknown): TeamworkTaskAction {
   return { kind: chosen }
 }
 
-export const teamworkDomain = defineUiDomain<TeamworkDomainService>()({
+export const teamworkDomain = defineUiDomain<TeamworkUiService>()({
   id: 'teamwork',
   events: 'account',
   methods: {
+    listFollowUpDrafts: { log: 'secret', input: 'none' },
+    saveFollowUpDraft: {
+      log: 'secret',
+      input(value) {
+        const input = requirePlainObject(value, ['conversationId', 'clientRequestId', 'text', 'unconfirmed'], '分工追问草稿')
+        if (typeof input.text !== 'string' || input.text.length > maximumTextLength || input.text.includes('\0')) fail('草稿内容格式错误')
+        if (input.unconfirmed !== undefined && input.unconfirmed !== true) fail('草稿状态格式错误')
+        return {
+          conversationId: requireIdentifier(input.conversationId, '对话编号'),
+          clientRequestId: requireIdentifier(input.clientRequestId, '请求编号'),
+          text: input.text,
+          ...(input.unconfirmed && { unconfirmed: true as const }),
+        }
+      },
+    },
     create: {
       log: 'secret',
       input(value) {

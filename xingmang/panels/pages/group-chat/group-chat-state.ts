@@ -325,7 +325,14 @@ export function canAdopt(group: GroupChatView, member: GroupChatMemberView): boo
 export function adoptLabel(group: GroupChatView, member: GroupChatMemberView): string {
   // 采用过的那个文件夹找不到了，这一版还拿得出来。
   if (isAdopted(group, member)) return '保存到新文件夹'
+  if (member.currentVersion !== null && describeUnfinished(member)) return `采用第 ${member.currentVersion} 版`
   return group.adoption?.providerId === member.providerId ? '采用新版本' : '采用此版本'
+}
+
+/** 确认写入时说的是哪一版。这一家只做过一版的不写第几版。 */
+export function versionLabel(group: Pick<GroupChatView, 'members'> | undefined, { providerId, version }: GroupChatVersionRef): string {
+  const versions = group?.members.find((member) => member.providerId === providerId)?.versions ?? []
+  return versions.length > 1 ? `第 ${version} 版` : '版本'
 }
 
 export function isAdopted({ adoption }: GroupChatView, { providerId, currentVersion }: GroupChatMemberView): boolean {

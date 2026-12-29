@@ -140,6 +140,30 @@ describe('teamwork on screen', () => {
     expect(listRequests(state)[0].commands['1']).toEqual({ kind: 'task', taskId: 'a', action: { kind: 'return', reason: '缺少退款' } })
   })
 
+  it('keeps a denied review open and separates pending notes from older customer text', () => {
+    const denied = task({
+      status: 'needs-decision', phase: 'review', customerNote: '补上日期',
+      decision: { kind: 'review-denied', customerMessage: '检查没有完成。' },
+      reviews: [{ reviewId: 'r', round: 1, reviewerProviderId: 'claude', verdict: 'failed', summary: '检查没有完成。' }],
+    })
+    const ordinary = snapshot({ tasks: [denied] })
+    expect(labels(ordinary)).toEqual(['直接采用', '重新检查', '由 DeepSeek 检查', '跳过此任务'])
+    expect(listRequests(ordinary)[0].commands['0']).toMatchObject({ action: { kind: 'accept' } })
+    const pending = snapshot({ tasks: [{ ...denied, hasPendingNote: true }] })
+    const [{ request, commands }] = listRequests(pending)
+    expect(request.detail).toContain('补充要求')
+    expect(commands['0']).toMatchObject({ action: { kind: 'accept-without-note' } })
+    expect(commands['1']).toMatchObject({ action: { kind: 'resume' } })
+  })
+
+  it('does not promote an immediate restart when another task needs the file', () => {
+    const conflict = task({ status: 'needs-decision', phase: 'work', decision: { kind: 'file-conflict', customerMessage: '请先核对文件。' } })
+    const [{ request, commands }] = listRequests(snapshot({ tasks: [conflict] }))
+    expect(request.actions[0]).toMatchObject({ label: '核对文件后继续', variant: 'plain' })
+    expect(commands['0']).toMatchObject({ action: { kind: 'resume' } })
+    expect(commands['1']).toMatchObject({ action: { kind: 'skip' } })
+  })
+
   it('puts requests away while everything is stopped', () => {
     expect(listRequests(snapshot({ status: 'stopped', approvals: [command], tasks: [task({ status: 'stopped', interruption: interruption() })] }))).toEqual([])
   })
@@ -172,6 +196,34 @@ describe('teamwork on screen', () => {
     const record = (rollbackRecordId: string, createdAt: string, change: Partial<TaskRollbackRecordSummary> = {}) => ({ rollbackRecordId, createdAt, canUndoRollback: true, undone: false, ...change })
     expect(findRestorable({ rollbackHistory: [record('1', '2026-01-01'), record('2', '2026-01-03'), record('3', '2026-01-04', { undone: true })] } as unknown as TaskRollbackSnapshot)).toBe('2')
     expect(findRestorable(null)).toBeUndefined()
+  })
+
+  it('never falls back past a failed or superseded batch even with identical timestamps', () => {
+    const first = { rollbackRecordId: 'first', createdAt: '1', canUndoRollback: true, undone: false, affectedFileChangeIds: ['a'], failedFiles: [] }
+    const second = { ...first, rollbackRecordId: 'second', affectedFileChangeIds: ['b'] }
+    const read = (last: Partial<TaskRollbackRecordSummary>) => ({ rollbackHistory: [first, { ...second, ...last }] } as unknown as TaskRollbackSnapshot)
+    expect(findRestorable(read({ outcome: 'all-failed', canUndoRollback: false, affectedFileChangeIds: [] }))).toBeUndefined()
+    expect(findRestorable(read({ canUndoRollback: false }))).toBeUndefined()
+    expect(findRestorable(read({ outcome: 'partial-succeeded' }))).toBe('second')
+    expect(findRestorable({ ...read({}), taskStatus: 'running' })).toBeUndefined()
+  })
+
+  it('keeps every failed location and reason and counts only the batch on the restore button', () => {
+    const files = ['a', 'b', 'c', 'd'].map((fileChangeId, index) => file({ fileChangeId, relativeLocation: fileChangeId, rollbackStatus: index < 2 ? 'rolled-back' : 'active' }))
+    const failedFiles = [
+      { fileChangeId: 'c', relativeLocation: '甲/材料.txt', reasonMessage: '文件正在使用中' },
+      { fileChangeId: 'd', relativeLocation: '乙/材料.txt', reasonMessage: '没有权限' },
+    ]
+    const rollbackHistory = [
+      { rollbackRecordId: 'old', affectedFileChangeIds: ['a'], canUndoRollback: true, failedFiles: [] },
+      { rollbackRecordId: 'new', affectedFileChangeIds: ['b'], canUndoRollback: true, failedFiles, undoFailedFiles: [] },
+    ]
+    const team = toTeamwork(snapshot(), { files, rollbackHistory } as unknown as TaskRollbackSnapshot)
+    expect(team.restoreCount).toBe(1)
+    expect(team.undoFailures).toEqual([
+      { id: 'c', name: '甲/材料.txt', reason: '文件正在使用中' },
+      { id: 'd', name: '乙/材料.txt', reason: '没有权限' },
+    ])
   })
 
   it('finds its place in the history', () => {

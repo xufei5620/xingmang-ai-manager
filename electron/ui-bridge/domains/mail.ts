@@ -1,4 +1,4 @@
-import { MAIL_LIMITS, type MailAiFamily, type MailBucket, type MailChange, type MailDomainService, type MailPrivacyCategory, type MailProviderId, type MailRef } from '../core/mail-contract'
+import { MAIL_LIMITS, type MailAiFamily, type MailBucket, type MailChange, type MailDomainService, type MailPrivacyCategory, type MailProviderId, type MailRef, type MailWebPage } from '../core/mail-contract'
 import {
   requireBoolean, requireBoundedStringArray, requireEnumValue, requireIdentifier, requireLiteralTrue, requireNonEmptyString, requirePlainObject, requireRawSecretString, requireSafeIntInRange, UiBridgeValidationError,
 } from '../validators'
@@ -8,7 +8,13 @@ const providers: ReadonlySet<MailProviderId> = new Set(['qq', 'netease', 'icloud
 const families: ReadonlySet<MailAiFamily> = new Set(['deepseek', 'gpt', 'claude', 'grok', 'gemini'])
 const categories: ReadonlySet<MailPrivacyCategory> = new Set(['bank', 'medical', 'payroll'])
 const buckets: ReadonlySet<MailBucket> = new Set(['reply', 'due', 'other'])
-const pages: ReadonlySet<'inbox' | 'credential'> = new Set(['inbox', 'credential'])
+const commonPages: ReadonlySet<MailWebPage> = new Set(['inbox', 'credential'])
+const pages: Readonly<Record<MailProviderId, ReadonlySet<MailWebPage>>> = {
+  qq: commonPages,
+  icloud: commonPages,
+  netease: new Set([...commonPages, 'credential-126', 'credential-yeah']),
+  gmail: new Set([...commonPages, 'two-step']),
+}
 
 function readRef({ reportId, mailId }: Record<string, unknown>): MailRef {
   return { reportId: requireIdentifier(reportId, '汇报编号'), mailId: requireIdentifier(mailId, '邮件编号') }
@@ -123,8 +129,9 @@ export const mailDomain = defineUiDomain<MailDomainService>()({
     openWebmail: {
       log: 'normal',
       input(value) {
-        const { providerId, page } = requirePlainObject(value, ['providerId', 'page'], '邮箱网页')
-        return { providerId: requireEnumValue(providerId, providers, '邮箱类型'), page: requireEnumValue(page, pages, '网页') }
+        const input = requirePlainObject(value, ['providerId', 'page'], '邮箱网页')
+        const providerId = requireEnumValue(input.providerId, providers, '邮箱类型')
+        return { providerId, page: requireEnumValue(input.page, pages[providerId], '网页') }
       },
     },
   },

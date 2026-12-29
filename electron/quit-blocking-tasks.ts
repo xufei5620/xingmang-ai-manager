@@ -112,9 +112,16 @@ export const supportDraftLabels: Readonly<Record<PendingSupportDraft, string>> =
   both: '客服截图和未保存的文字',
 }
 
+export const mailDraftLabel = '邮件回复或过滤关键词'
+
+export function describeMailDraftLoss(action: '退出' | '重启'): string {
+  return `${mailDraftLabel}还没保存，${action}后会丢失。请先复制回复或添加关键词。`
+}
+
 function describeUnsaved(work: readonly UnfinishedDomainWork[], action: '退出' | '重启'): string[] {
   return work.flatMap(({ label, count, unsaved }) => {
     if (!unsaved || count <= 0) return []
+    if (label === mailDraftLabel) return [describeMailDraftLoss(action)]
     // 客服截图只在内存里，没有“存好”按钮。
     if (Object.values(supportDraftLabels).includes(label)) return [`${label}在${action}后不会保留，请先回到帮助与客服复制。`]
     return [`有 ${count} 个${label}还没存上，${action}后就没了，请先回去存好。`]

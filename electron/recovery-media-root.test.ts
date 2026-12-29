@@ -381,6 +381,18 @@ describe('recovery media root', () => {
     expect(fs.existsSync(next.file)).toBe(false)
   })
 
+  it.each([2, 3])('rejects fallback generation %i when the active generation is 2', async (generation) => {
+    const f = fixture()
+    const next = f.migrate()
+    fs.unlinkSync(next.file)
+    // Keep the object consistent with its manifest so only the generation ordering is wrong.
+    save(f.header, { ...f.manifest, generation })
+    save(f.item, { ...f.entry, generation })
+    const root = await f.resolve()
+    await expect(resolveRecoveryAsset(root, deliveryId, asset)).rejects.toThrow(/清单无法核实/)
+    expect(fs.readFileSync(f.file, 'utf8')).toBe('abc')
+  })
+
   it('abandons a fallback read if the active row was deleted during that lookup', async () => {
     const f = fixture()
     save(f.item, f.entry)

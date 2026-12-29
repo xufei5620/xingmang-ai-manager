@@ -1,8 +1,16 @@
 import { installMinimumFreeBytes, type DiskSpaceReading } from '../disk-space'
+import type { InstallAccountGateError } from '../install-account-gate'
 import type { InstallFailureReason } from '../install-failure-codes'
 import { classifyNetworkFailure, networkFailureMessages, officialRegistryUnreachableMarker } from '../network-failure'
 import { npmDownloadTimedOutReason, npmFailureReasonFor } from '../npm-failure-reasons'
 import type { FirstRunDiskSpace, FirstRunInstallFailureKind } from '../ui-bridge/core/first-run-contract'
+import type { AgentToolFailure } from '../ui-bridge/core/agents-contract'
+
+export function describeInstallAccountFailure(error: InstallAccountGateError, task: AgentToolFailure['task']): AgentToolFailure {
+  const login = error.gate === 'login'
+  const title = login ? '请先登录' : '余额不足'
+  return { kind: 'failed', task, title, shortLabel: title, detail: error.message, actionHint: login ? 'sign-in' : 'topup' }
+}
 
 export type FirstRunInstallFailure = { readonly restart: true } | {
   readonly restart: false

@@ -51,6 +51,27 @@ describe('the conversation page', () => {
     expect(html).not.toContain('>继续</')
   })
 
+  it.each([true, false])('warns before retrying a sent request after recharge (standalone: %s)', (standalone) => {
+    function draw(requestSent: boolean | undefined, hasProgress: boolean, lastStopRequestSent?: boolean) {
+      const user = { messageId: 'question', turnId: 't1', role: 'user', content: '写通知', createdAt: '2025-12-26T06:32:00.000Z', status: 'completed' } as const
+      const answer = { ...user, messageId: 'answer', role: 'assistant', content: '', status: 'stopped', stopReason: 'insufficient-balance', hasProgress, requestSent } as const
+      const scenario = { rechargedBalanceLabel: '$12.00', detail: { messages: [user, answer], lastStopRequestSent } }
+      const back = standalone ? { label: '历史对话', onBack: () => undefined } : undefined
+      return renderToStaticMarkup(<ConversationPreview scenario={scenario} openFeatures={allFeatures} back={back} onNotify={() => undefined} />)
+    }
+    for (const html of [draw(true, false), draw(undefined, false, true)]) {
+      expect(html).toContain('充值成功，当前余额 $12.00')
+      expect(html).toContain('>重试</')
+      expect(html.match(/重试可能再次扣费/g)).toHaveLength(1)
+    }
+    const unsent = draw(false, false)
+    expect(unsent).toContain('>重试</')
+    expect(unsent).not.toContain('重试可能再次扣费')
+    const working = draw(true, true)
+    expect(working).toContain('>继续</')
+    expect(working).not.toContain('重试可能再次扣费')
+  })
+
   it('names only the model refused on this attempt, never the previous turn or next selection', () => {
     function notice(modelId?: string) {
       const outgoing = { text: '这次的问题', attachments: [], status: { kind: 'blocked', code: 'MODEL_UNAVAILABLE', modelId } } as const

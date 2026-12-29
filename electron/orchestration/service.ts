@@ -35,6 +35,7 @@ import {
   buildReviewPrompt,
   buildSummaryPrompt,
   buildWorkPrompt,
+  digestEarlierResults,
 } from './prompts'
 import {
   activeTasks,
@@ -50,7 +51,7 @@ import {
   type StoredTeamwork,
 } from './state'
 import { createTeamworkStore, type TeamworkStore } from './store'
-import { buildSnapshot, buildTeamSummary, canWork, describeDenial, describePlanFailure, findArtifact, findStartBlock, primaryTaskId, resolveTeamStatus, type OpenRequests } from './view'
+import { buildSnapshot, buildTeamSummary, canWork, describeDenial, describePlanFailure, findArtifact, findStartBlock, primaryTaskId, resolveTeamStatus, usesBalance, type OpenRequests } from './view'
 
 const unclosedNotice = '未能确认程序已完全停止，继续前请先查看文件。'
 const maximumListedFiles = 200
@@ -125,6 +126,9 @@ interface LiveRound {
   readonly teamworkId: string
   readonly round: StoredRound
   readonly sessionId: string
+  readonly notesAtSend: number
+  /** 发这一轮时，前面几项是哪一稿。 */
+  readonly earlierAtSend?: string
   text: string
   readonly resultStream?: ReturnType<typeof createResultStream>
   readonly granted: Map<string, GrantedAction>
@@ -170,10 +174,10 @@ interface PendingQuestion {
 /** 在等别人放开文件的一次写入。 */
 interface WaitingWrite {
   readonly live: LiveRound
-  readonly portApprovalId: string
-  readonly files: ReadonlyArray<ResolvedFileAction>
-  readonly accepted: AcceptedRisks
-  readonly timer: NodeJS.Timeout
+  readonly blockers: () => ReadonlyArray<string>
+  readonly retry: () => Promise<void>
+  readonly shorten: (limit: number) => void
+  timer: NodeJS.Timeout
 }
 
 interface LaunchInput {
@@ -554,6 +558,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         return null
       }
       round.sessionId = opened.sessionId
+      round.billingSource = providerOf(team, round.providerId)?.billingSource
       sessions.set(opened.sessionId, { teamworkId: team.teamworkId, lease })
       if (round.taskId === null) {
         if (round.purpose !== 'extra-review') team.coordinatorSessionId = opened.sessionId
@@ -562,8 +567,12 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       round.state = 'sending'
       // 如果此刻退出，来不及收到回执，重开时仍要提示客户核对用量。
       if (round.purpose === 'plan') round.requestSent = true
-      const resultStream = !readOnly && input.task?.plan.writes.length === 0 ? createResultStream() : undefined
-      lives.set(opened.sessionId, { lease, teamworkId: team.teamworkId, round, sessionId: opened.sessionId, text: '', resultStream, granted: new Map() })
+      const resultStream = !readOnly ? createResultStream() : undefined
+      lives.set(opened.sessionId, {
+        lease, teamworkId: team.teamworkId, round, sessionId: opened.sessionId, text: '', resultStream,
+        notesAtSend: input.task?.notes.length ?? 0, granted: new Map(),
+        ...input.task && round.purpose !== 'review' ? { earlierAtSend: digestEarlierResults(team, input.task) } : {},
+      })
       try {
         await commit(team)
       } catch (error) {
@@ -590,8 +599,19 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     await enqueue(team.teamworkId, async () => {
       if (round.state !== 'sending') {
         // 失败事件、客户点停止都可能早于最终回执。只更正原来那张失败卡，不重跑失败处理，更不能盖掉下一轮。
-        if (round.purpose !== 'plan' || sent.outcome === 'accepted' || failedPlan(team) !== round) return
-        if (teams.get(team.teamworkId) !== team || !isCurrent(lease)) return
+        if (sent.outcome === 'accepted' || teams.get(team.teamworkId) !== team || !isCurrent(lease)) return
+        if (round.taskId !== null) {
+          const task = taskOf(team, round.taskId)
+          if (sent.outcome !== 'unknown' || round.state !== 'failed' || task?.status !== 'interrupted' || !task.interruption) return
+          if (team.rounds.filter((item) => item.taskId === round.taskId).at(-1) !== round) return
+          round.state = 'unconfirmed'
+          // 沿用失败原因和充值入口。不能确定没做过时，只允许客户核对后接着做。
+          task.interruption = { ...task.interruption, hasProgress: true, unconfirmed: true }
+          if (task.phase === 'work') task.next = 'continue'
+          await commit(team)
+          return
+        }
+        if (round.purpose !== 'plan' || failedPlan(team) !== round) return
         if (sent.outcome === 'unknown') {
           round.requestSent = true
           round.state = 'unconfirmed'
@@ -771,17 +791,28 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   /** 这一轮到此为止：没答的请求作废，答应过的去核对。 */
   async function retire(team: StoredTeamwork, live: LiveRound): Promise<void> {
     if (lives.get(live.sessionId) === live) lives.delete(live.sessionId)
-    for (const [id, pending] of approvals) if (pending.live === live) approvals.delete(id)
+    const task = taskOf(team, live.round.taskId)
+    for (const [id, pending] of approvals) {
+      if (pending.live !== live) continue
+      approvals.delete(id)
+      if (task) cancelReservation(holderOf(team, task), pending.portApprovalId)
+    }
     for (const [id, pending] of questions) if (pending.live === live) questions.delete(id)
     for (const waiting of waitingWrites) {
       if (waiting.live !== live) continue
       clearTimeout(waiting.timer)
       waitingWrites.delete(waiting)
     }
-    const task = taskOf(team, live.round.taskId)
     if (task && live.round.purpose !== 'review') {
       locks.stopWaiting(holderOf(team, task))
-      if (live.text) task.lastText = stripAnswerBlock(live.text, live.round.blockId)
+      if (live.text) {
+        task.lastText = stripAnswerBlock(live.text, live.round.blockId)
+        // 答了话才算收到这一稿。没收下就断的，下次照样再交。
+        task.earlierSeen = live.earlierAtSend
+      }
+      if (live.round.state !== 'completed' && !task.plan.writes.length) {
+        task.partialText = live.resultStream?.interrupted(live.round.blockId, task.partialText)
+      }
     }
     const actions = [...live.granted.values()]
     live.granted.clear()
@@ -824,6 +855,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     const running = liveRoundsOf(team, task.plan.taskId)
     if (task.phase === 'work' && task.sessionId !== null) task.next = 'continue'
     for (const live of running) await stopLive(team, live)
+    endRunningReview(task)
     await holdForCustomer(team, task, kind, customerMessage)
   }
 
@@ -831,6 +863,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     task.status = 'needs-decision'
     task.interruption = null
     task.decision = { kind, customerMessage }
+    releaseTaskFiles(team, task)
     await commit(team)
   }
 
@@ -839,7 +872,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     if (review?.verdict === 'running') task.reviews[task.reviews.length - 1] = { ...review, verdict: 'failed' }
   }
 
-  function interruptTask(task: StoredTask, kind: AgentFailureKind, progress: { readonly hasProgress: boolean; readonly unconfirmed: boolean }): void {
+  function interruptTask(team: StoredTeamwork, task: StoredTask, kind: AgentFailureKind, progress: { readonly hasProgress: boolean; readonly unconfirmed: boolean }): void {
     task.status = 'interrupted'
     task.decision = null
     // 之前的轮次改过文件的，这一轮哪怕什么都没做，也不能当成从头开始。
@@ -847,23 +880,27 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     if (hasProgress && task.phase === 'work') task.next = 'continue'
     task.interruption = { kind, hasProgress, unconfirmed: progress.unconfirmed }
     endRunningReview(task)
+    releaseTaskFiles(team, task)
   }
 
   async function failRound(team: StoredTeamwork, round: StoredRound, kind: AgentFailureKind, progress: { readonly hasProgress: boolean; readonly unconfirmed: boolean }): Promise<void> {
     round.state = progress.unconfirmed ? 'unconfirmed' : 'failed'
     const task = taskOf(team, round.taskId)
-    if (kind === 'local-network-offline' || kind === 'insufficient-balance') {
+    if (kind === 'insufficient-balance' && usesBalance(team, round)) {
+      // 余额只挡住还没发的收费请求。已经交给工具的要等各自的回执和结果，不能替它们判成做过一半。
       if (team.hold !== 'local-network-offline') team.hold = kind
+    } else if (kind === 'local-network-offline') {
+      team.hold = kind
       for (const live of liveRoundsOf(team)) {
-        if (live.round === round || !isHeld(team, live.round.providerId)) continue
+        if (live.round === round) continue
         const other = taskOf(team, live.round.taskId)
         await stopLive(team, live)
-        if (other) interruptTask(other, kind, { hasProgress: true, unconfirmed: false })
+        if (other) interruptTask(team, other, kind, { hasProgress: true, unconfirmed: false })
         else await finishWithoutCoordinator(team, live.round, kind)
       }
     }
     if (task) {
-      interruptTask(task, kind, progress)
+      interruptTask(team, task, kind, progress)
       await commit(team)
       return
     }
@@ -878,9 +915,10 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       team.status = 'plan-failed'
       round.coordinatorRejected = kind === 'model-unavailable' || kind === 'no-available-account' || kind === 'insufficient-balance'
         || kind === 'subscription-limit' || kind === 'chat-allowance-limit' || kind === 'tool-not-installed' || kind === 'tool-not-configured'
-      team.planProblem = describePlanFailure(kind, round.state === 'unconfirmed')
+      team.planProblem = describePlanFailure(kind, round.state === 'unconfirmed', usesBalance(team, round))
     } else if (round.purpose === 'message') {
-      addEntry(team, { kind: 'notice', icon: 'kept', text: kind === 'insufficient-balance' ? '余额不足，主 AI 未能回复。请充值后重新发送。'
+      const balanceNotice = usesBalance(team, round) ? '余额不足，主 AI 未能回复。请充值后重新发送。' : '主 AI 的余额不足，请检查扣费方式后重新发送。'
+      addEntry(team, { kind: 'notice', icon: 'kept', text: kind === 'insufficient-balance' ? balanceNotice
         : kind === 'local-network-offline' ? '网络已断开，主 AI 未能回复。请检查网络后重新发送。' : reason ?? '主 AI 未能回复，请重新发送。' })
       await commit(team)
       await pump(team)
@@ -935,7 +973,13 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
 
   async function startWork(team: StoredTeamwork, task: StoredTask, whenLost: LaunchInput['whenLost'] = 'use-new'): Promise<void> {
     const purpose = task.next
-    if (purpose === 'work' || purpose === 'note') {
+    // 能接回对话不代表它收到了原任务，尤其是余额不足和没拿到回执的那一轮。
+    const includeAssignment = task.interruption?.kind === 'insufficient-balance' || task.interruption?.unconfirmed === true
+    if (purpose !== 'continue') {
+      task.partialText = undefined
+      task.lastText = ''
+    }
+    if (purpose === 'work' || purpose === 'note' || (purpose === 'rework' && !task.plan.writes.length && !task.changed.length)) {
       task.execution = { changed: [], denied: [], uncertain: false }
       initialVersions.delete(task)
     }
@@ -943,7 +987,6 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     task.status = purpose === 'rework' ? 'reworking' : 'running'
     task.interruption = null
     task.decision = null
-    if (purpose === 'note') task.noteWaiting = false
     if (purpose === 'work') task.stepsDone = 0
     await launch(team, {
       purpose,
@@ -952,7 +995,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       sessionId: task.sessionId,
       whenLost,
       buildText: (blockId, fresh) => {
-        const prompt = buildWorkPrompt(team, task, purpose, blockId, fresh)
+        const prompt = buildWorkPrompt(team, task, purpose, blockId, fresh, includeAssignment)
         task.contextOmitted = prompt.contextOmitted
         return prompt.text
       },
@@ -1032,7 +1075,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     if (!tasks.every(({ status }) => finishedStatuses.has(status))) {
       // 只剩被挡着的：标出来，不然客户没有东西可点。
       if (team.hold === null || tasks.some(({ status }) => !finishedStatuses.has(status) && status !== 'waiting')) return
-      for (const task of tasks) if (task.status === 'waiting' && isHeld(team, task.providerId)) interruptTask(task, team.hold, { hasProgress: false, unconfirmed: false })
+      for (const task of tasks) if (task.status === 'waiting' && isHeld(team, task.providerId)) interruptTask(team, task, team.hold, { hasProgress: false, unconfirmed: false })
       await commit(team)
       return
     }
@@ -1124,10 +1167,24 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   async function finishWork(team: StoredTeamwork, task: StoredTask, answer: string, live: LiveRound): Promise<void> {
     const { blockId } = live.round
     const block = readAnswerBlock(answer, blockId)
-    task.resultText = readResultText(answer, blockId, live.resultStream?.beforeLast()) || undefined
-    task.resultSummary = cleanLine(block?.summary, 80) || cleanLine(task.resultText, 80) || task.resultSummary || '已完成'
+    // 文件没写成时仍给客户看原文，但文件任务的对话不能代替文件发给下一家。
+    const fileTask = task.plan.writes.length > 0
+    const readText = (partial?: string) => live.resultStream?.read(blockId, answer, partial) ?? readResultText(answer, blockId)
+    if (!fileTask && task.partialText && !readText()) {
+      // 接着做的这一轮只回了说明。半篇草稿不能当成定稿往下交，带去的补充也不算落实。
+      await holdForCustomer(team, task, 'text-missing', '没有收到续写的正文，写到一半的草稿已保留。请继续，或换一个 AI。')
+      return
+    }
+    const text = readText(task.partialText)
+    task.resultText = fileTask && task.changed.length > 0 ? undefined : text || undefined
+    task.resultSummary = cleanLine(block?.summary, 80) || (!fileTask && cleanLine(task.resultText, 80)) || '已完成'
+    task.partialText = undefined
+    if (!fileTask) task.lastText = ''
     task.stepsDone = task.plan.steps.length
     task.next = 'continue'
+    // 只核销这一轮真的带出去且做完的补充。发送后才到的原话还要交给执行方。
+    task.noteWaiting = task.notes.length > live.notesAtSend
+    task.notesDone = live.notesAtSend
     if (task.noteWaiting) {
       task.next = 'note'
       await startWork(team, task)
@@ -1140,15 +1197,21 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   async function finishReview(team: StoredTeamwork, task: StoredTask, answer: string, blockId: string, deniedCheck?: string): Promise<void> {
     const reading = readVerdict(readAnswerBlock(answer, blockId))
     const review = task.reviews.at(-1)
-    if (review) task.reviews[task.reviews.length - 1] = deniedCheck && reading?.verdict === 'passed'
+    if (review) task.reviews[task.reviews.length - 1] = deniedCheck
       ? { ...review, verdict: 'failed', summary: deniedCheck }
       : { ...review, verdict: reading?.verdict ?? 'unreadable', summary: reading?.summary || null }
+    if (deniedCheck) {
+      await holdForCustomer(team, task, 'review-denied', deniedCheck + '请直接采用当前结果，或重新检查。')
+      return
+    }
     if (!reading) {
       // 读不出来不自动重查，免得再花一次钱。
       await holdForCustomer(team, task, 'review-unreadable', '未能读取检查结果。可当作通过，或再检查一次。')
       return
     }
     if (reading.verdict === 'passed') {
+      // 重查通过只解除此前检查的提示，写手被拒的操作仍要保留。
+      if (!deniedCheck && task.execution) task.execution.reviewDenied = undefined
       if (task.noteWaiting) {
         task.next = 'note'
         await startWork(team, task)
@@ -1232,12 +1295,13 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
 
   // ---- 批准和提问 ----
 
-  async function answerPort(live: LiveRound, approvalId: string, allow: boolean, reason?: string): Promise<boolean> {
+  async function answerPort(live: LiveRound, approvalId: string, allow: boolean, reason?: string): Promise<boolean | null> {
     try {
       return await agents.respondApproval({ lease: live.lease, sessionId: live.sessionId, approvalId, allow, ...(reason ? { reason } : {}) })
     } catch (error) {
       report('teamwork-approval-failed', error)
-      return false
+      // 工具可能已经收到同意、正在写入，只是回执丢了。只有明确说没收到才能撤回占用。
+      return null
     }
   }
 
@@ -1269,19 +1333,18 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     task.status = pending ? 'awaiting-approval' : asked ? 'awaiting-answer' : describeWorking(live)
   }
 
+  function cancelReservation(holder: string, approvalId: string): void {
+    if (locks.cancelReservation(holder, approvalId)) retryWaitingWrites()
+  }
+
   function retryWaitingWrites(): void {
-    for (const waiting of [...waitingWrites]) {
-      const team = teams.get(waiting.live.teamworkId)
-      if (!team) continue
-      void enqueue(team.teamworkId, async () => {
-        if (!waitingWrites.has(waiting) || lives.get(waiting.live.sessionId) !== waiting.live) return
-        clearTimeout(waiting.timer)
-        waitingWrites.delete(waiting)
-        const task = taskOf(team, waiting.live.round.taskId)
-        if (task) locks.stopWaiting(holderOf(team, task))
-        await grantFiles(team, waiting.live, waiting.portApprovalId, waiting.files, waiting.accepted)
-        await commit(team)
-      }).catch((error) => report('teamwork-wait-failed', error))
+    for (const waiting of waitingWrites) {
+      const blockers = waiting.blockers()
+      if (blockers.length === 0) void waiting.retry().catch((error) => report('teamwork-wait-failed', error))
+      else if (blockers.some((blocker) => leftovers.has(blocker))) {
+        // 工具未关的提醒可以提前，但无关任务结束、只放开一部分文件都不能延长原来的等待。
+        waiting.shorten(Math.min(options.fileWaitTimeoutMs ?? TEAMWORK_LIMITS.fileWaitTimeoutMs, unclosedWaitTimeoutMs))
+      }
     }
   }
 
@@ -1291,30 +1354,55 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     if (!task) return
     const holder = holderOf(team, task)
     const wanted = files.flatMap(({ file, destination }) => destination ? [file.key, destination.key] : [file.key]).map((key) => lockKey(team, key))
-    const blockers = locks.acquire(holder, wanted)
+    const blockers = locks.acquire(holder, wanted, portApprovalId)
     if (blockers.length > 0) {
-      const haltForConflict = async (): Promise<void> => {
-        const left = [...new Set(wanted.map((key) => locks.holderOf(key)))].filter((value): value is string => value !== null && value !== holder && leftovers.has(value))
+      const blockersNow = () => locks.blockersOf(holder, wanted)
+      const haltForConflict = async (cycle: boolean): Promise<void> => {
+        const left = blockersNow().filter((blocker) => leftovers.has(blocker))
         if (left.length > 0) blockedByLeftovers.set(holder, left)
         await haltTask(team, task, 'file-conflict', left.length > 0
           ? '另一项任务已停止，但未能确认其程序已关闭，文件可能仍在变化。请查看文件，确认无误后继续。'
-          : '要修改的文件正被另一项任务使用，请等那一项完成后继续。')
+          : cycle ? '几项任务互相等待文件，已暂停这一项。请等其他任务完成后查看文件，再决定是否继续。'
+            : '要修改的文件正被另一项任务使用，请等那一项完成后继续。')
       }
-      if (!locks.wait(holder, blockers)) {
+      if (!locks.wait(holder, blockersNow, portApprovalId)) {
         await answerPort(live, portApprovalId, false, '此文件正被另一项任务使用。')
-        await haltForConflict()
+        await haltForConflict(true)
         return
       }
       const limit = options.fileWaitTimeoutMs ?? TEAMWORK_LIMITS.fileWaitTimeoutMs
-      const timer = setTimeout(() => {
-        void enqueue(team.teamworkId, async () => {
-          if (!waitingWrites.delete(waiting) || lives.get(live.sessionId) !== live) return
+      const delay = blockers.some((blocker) => leftovers.has(blocker)) ? Math.min(limit, unclosedWaitTimeoutMs) : limit
+      let deadline = Date.now() + delay
+      const resume = (expired: boolean) => enqueue(team.teamworkId, async () => {
+        if (!waitingWrites.has(waiting) || lives.get(live.sessionId) !== live) return
+        // 同时被叫醒的几项可能又抢到了同一个文件。没轮到的保留原来的计时器。
+        const blocked = blockersNow().length > 0
+        if (blocked && !expired) return
+        waitingWrites.delete(waiting)
+        clearTimeout(waiting.timer)
+        locks.stopWaiting(holder, portApprovalId)
+        if (blocked) {
           await answerPort(live, portApprovalId, false, '等待时间过长，此文件仍被另一项任务使用。')
-          await haltForConflict()
-        }).catch((error) => report('teamwork-wait-failed', error))
-      }, blockers.some((blocker) => leftovers.has(blocker)) ? Math.min(limit, unclosedWaitTimeoutMs) : limit)
-      timer.unref()
-      const waiting: WaitingWrite = { live, portApprovalId, files, accepted, timer }
+          await haltForConflict(false)
+          return
+        }
+        await grantFiles(team, live, portApprovalId, files, accepted)
+        await commit(team)
+      })
+      const expire = () => void resume(true).catch((error) => report('teamwork-wait-failed', error))
+      const waiting: WaitingWrite = {
+        live,
+        blockers: blockersNow,
+        retry: () => resume(false),
+        timer: setTimeout(expire, delay).unref(),
+        shorten(ms) {
+          const earlier = Date.now() + ms
+          if (earlier >= deadline) return
+          deadline = earlier
+          clearTimeout(waiting.timer)
+          waiting.timer = setTimeout(expire, ms).unref()
+        },
+      }
       waitingWrites.add(waiting)
       return
     }
@@ -1330,6 +1418,9 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         providerName: provider?.displayName ?? live.round.providerId,
         customerAcceptedNoCopy: accepted.noCopy,
         customerAcceptedEdit: accepted.edits[file.key],
+      }).catch((error: unknown) => {
+        report('teamwork-backup-failed', error)
+        return { ok: false, reason: 'copy-failed', customerMessage: '未能备份文件，请检查电脑剩余空间后重试。' } as const
       })
       if (prepared.ok) {
         const target = destination ?? file
@@ -1366,22 +1457,28 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         }, { ...accepted, edits: { ...accepted.edits, [file.key]: prepared.currentVersion } })
         return
       }
+      cancelReservation(holder, portApprovalId)
       await answerPort(live, portApprovalId, false, prepared.customerMessage)
       // 副本没留成就不许写，并把原因和办法告诉客户；别的原因让 AI 自己换个办法。
       if (prepared.reason === 'copy-failed' || prepared.reason === 'task-unavailable') await haltTask(team, task, 'backup-failed', prepared.customerMessage)
       return
     }
     live.granted.set(portApprovalId, { changes, commandRunId: null })
-    if (await answerPort(live, portApprovalId, true)) return
+    if (await answerPort(live, portApprovalId, true) !== false) {
+      locks.acquire(holder, wanted)
+      return
+    }
     // 工具已经不等这次回答了：没写，按没发生处理。
     live.granted.delete(portApprovalId)
     await settleAction(team, live, { changes, commandRunId: null })
+    cancelReservation(holder, portApprovalId)
   }
 
-  function recordDenial(task: StoredTask, notice: string, replied: boolean): void {
+  function recordDenial(task: StoredTask, notice: string, replied: boolean | null, review: boolean): void {
     const execution = task.execution ??= { changed: [], denied: [], uncertain: true }
     if (!replied) execution.uncertain = true
-    if (!execution.denied.includes(notice) && execution.denied.length < 8) execution.denied.push(notice)
+    const denied = review ? execution.reviewDenied ??= [] : execution.denied
+    if (!denied.includes(notice) && denied.length < 8) denied.push(notice)
   }
 
   async function handleApproval(team: StoredTeamwork, live: LiveRound, event: Extract<AgentEvent, { type: 'approval-requested' }>): Promise<void> {
@@ -1401,7 +1498,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       if (live.round.purpose === 'review' || live.round.purpose === 'extra-review') {
         live.deniedCheck = '系统未执行这一步，未能完整检查。'
         if (task) {
-          recordDenial(task, live.deniedCheck, replied)
+          recordDenial(task, live.deniedCheck, replied, true)
           await commit(team)
         }
       }
@@ -1448,7 +1545,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     let copy: ReturnType<typeof resolveFolderFile> | null = null
     for (let attempt = 1; attempt <= 50 && !copy; attempt += 1) {
       const candidate = resolveFolderFile(folder, buildCopyName(file.relative, attempt))
-      if (!fs.existsSync(candidate.absolute) && locks.acquire(holderOf(team, task), [lockKey(team, candidate.key)]).length === 0) copy = candidate
+      if (!fs.existsSync(candidate.absolute) && locks.acquire(holderOf(team, task), [lockKey(team, candidate.key)], pending.portApprovalId).length === 0) copy = candidate
     }
     if (!copy) throw new Error('没有可用的副本名')
     const provider = providerOf(team, live.round.providerId)
@@ -1462,6 +1559,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     versionsOf(task).set(copy.key, null)
     noteChange(task, copy.relative)
     task.consented = [...task.consented, copy.key]
+    locks.acquire(holderOf(team, task), [lockKey(team, copy.key)])
+    cancelReservation(holderOf(team, task), pending.portApprovalId)
     addEntry(team, { kind: 'notice', icon: 'copied', text: `已复制「${file.relative}」，将修改「${copy.relative}」` })
     await answerPort(live, pending.portApprovalId, false, `客户要求不改原文件。已经复制了一份，请改这一份：${copy.relative}`)
   }
@@ -1473,12 +1572,13 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     const files = decision.verdict === 'ask' && (decision.kind === 'write' || decision.kind === 'delete') ? decision.files : []
     const names = files.map(({ file }) => file.relative)
     if (choice === 'deny') {
+      cancelReservation(holderOf(team, task), portApprovalId)
       const replied = await answerPort(live, portApprovalId, false, '客户没有同意这次操作。')
       const { deletions, edits, mixed } = groupFileOperations(files)
       const notice = mixed
         ? describeDenial({ ...pending.view, kind: 'delete', fileNames: deletions }) + describeDenial({ ...pending.view, kind: 'write', fileNames: edits })
         : describeDenial(pending.view)
-      recordDenial(task, notice, replied)
+      recordDenial(task, notice, replied, live.round.purpose === 'review')
       if (live.round.purpose === 'review') live.deniedCheck = '有检查命令未获同意，未能完整检查。'
       if (deletions.length > 0) addEntry(team, { kind: 'notice', icon: 'kept', text: `已保留 ${names.length} 个文件` })
       if (pending.view.kind === 'oversized-file') addEntry(team, { kind: 'notice', icon: 'skipped', text: `已跳过「${names.join('、')}」` })
@@ -1489,6 +1589,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         await editCopy(team, task, live, pending, files[0].file)
       } catch (error) {
         report('teamwork-copy-failed', error)
+        cancelReservation(holderOf(team, task), portApprovalId)
         await answerPort(live, portApprovalId, false, '没能复制这个文件，先不要改它。')
         await haltTask(team, task, 'backup-failed', '文件未能复制，请检查电脑剩余空间后继续。')
       }
@@ -1501,7 +1602,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     // 说不清会不会改文件的操作，跟命令一样前后各看一遍文件夹。
     const commandRunId = await recorder.beginCommand(team.teamworkId)
     live.granted.set(portApprovalId, { changes: [], commandRunId })
-    if (!await answerPort(live, portApprovalId, true)) {
+    if (await answerPort(live, portApprovalId, true) === false) {
       live.granted.delete(portApprovalId)
       await settleAction(team, live, { changes: [], commandRunId })
     }
@@ -1539,7 +1640,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     const team = teams.get(live.teamworkId)
     if (!team) return
     if (event.type === 'text') {
-      if (event.messageId) live.resultStream?.append(event.messageId, event.delta, event.afterTool)
+      live.resultStream?.append(event.messageId ?? event.roundId, event.delta, event.afterTool)
       live.text = (live.text + event.delta).slice(-maximumLiveText)
       const task = taskOf(team, live.round.taskId)
       if (!task || live.round.purpose === 'review') return
@@ -1670,6 +1771,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     }
     leftovers.delete(holder)
     locks.release(holder)
+  }
+
+  function releaseTaskFiles(team: StoredTeamwork, task: StoredTask): void {
+    releaseHolder(holderOf(team, task))
+    retryWaitingWrites()
   }
 
   /** 客户看过文件、点了继续：不再等那个确认不了的工具。 */
@@ -2177,8 +2283,18 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       }
       if (!stuck) return notNow()
       await refreshProviders(team)
-      if (action.kind === 'accept') {
+      if (action.kind === 'accept' || action.kind === 'accept-without-note') {
         if (task.phase !== 'review') return notNow()
+        if (team.revision !== input.revision) return stale()
+        if (isCoordinatorBusy(team)) return refuse('ACTION_NOT_ALLOWED', '主 AI 正在处理消息，请等它回复后再采用。')
+        if (task.noteWaiting && action.kind === 'accept') return refuse('ACTION_NOT_ALLOWED', '还有补充要求未落实，请确认是否忽略后再采用。')
+        if (!task.noteWaiting && action.kind === 'accept-without-note') return notNow()
+        if (task.noteWaiting) {
+          // 说好不再按这几条改，以后追问、重做和检查都不能再带上。
+          const from = task.notesDone ?? task.notes.length - 1
+          task.ignoredNotes = [...task.ignoredNotes ?? [], ...task.notes.flatMap((_note, index) => index >= from ? [index] : [])]
+        }
+        task.noteWaiting = false
         const review = task.reviews.at(-1)
         if (review && review.verdict !== 'passed') task.reviews[task.reviews.length - 1] = { ...review, summary: review.summary ?? '由您确认通过' }
         allowMore(team)

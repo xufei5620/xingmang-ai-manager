@@ -1,15 +1,17 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import type { FirstRunSnapshot } from '../../../core/first-run-contract'
+import type { FirstRunInstallState, FirstRunSnapshot } from '../../../core/first-run-contract'
+import { readInstallView } from '../../pages/first-run/install-copy'
+import { InstallMark } from '../../pages/first-run/InstallMark'
 import type { InstallView } from '../../pages/first-run/types'
 import { createChatSession, emptyChatState, type ChatSessionState } from '../chat/chat-session'
 import { HostHome } from '../chat/HostHome'
-import { toComposerProvider } from '../chat/provider-options'
+import { emptyChoice, toComposerProvider } from '../chat/provider-options'
 import { createFakeBridge, createFakeProvider } from '../fake-bridge'
 import { defaultHostHeroPreferences } from '../host-state'
 import { HostPendingMessage } from './HostPendingMessage'
 import { createPendingControl } from './pending-control'
-import { restartComputer, type FirstRunHome } from './use-first-run'
+import { markUnfinishedInstall, restartComputer, type FirstRunHome } from './use-first-run'
 
 const { bridge } = createFakeBridge()
 const chat = createChatSession({ chat: bridge.chat, createId: () => 'id', now: () => new Date(0), notify: () => undefined })
@@ -30,9 +32,9 @@ const waiting = {
   draft: { providerId: 'codex', text: '做周报', attachmentIds: [], skillIds: [], folderId: null },
 }
 
-function drawHome(firstRun: FirstRunHome | null): string {
+function drawHome(firstRun: FirstRunHome | null, current = state): string {
   return renderToStaticMarkup(
-    <HostHome chat={chat} state={state} firstRun={firstRun} platform="windows" openFeatures={new Set()} dark={false} hero={defaultHostHeroPreferences} onHeroChange={() => undefined} onOpenConversation={() => undefined} onOpenPending={() => undefined} onNotify={() => undefined} onOpenTeamwork={() => undefined} onOpenAgents={() => undefined} onOpenSkills={() => undefined} />,
+    <HostHome chat={chat} state={current} firstRun={firstRun} platform="windows" openFeatures={new Set()} dark={false} hero={defaultHostHeroPreferences} onHeroChange={() => undefined} onOpenConversation={() => undefined} onOpenPending={() => undefined} onNotify={() => undefined} onOpenTeamwork={() => undefined} onOpenAgents={() => undefined} onOpenSkills={() => undefined} />,
   )
 }
 
@@ -40,7 +42,27 @@ function sendButton(html: string): string {
   return /<button[^>]*composer-send[^>]*>/.exec(html)?.[0] ?? ''
 }
 
+function drawPending(home: FirstRunHome): string {
+  return renderToStaticMarkup(
+    <HostPendingMessage home={home} chat={chat} state={state} platform="windows" openFeatures={new Set()} header={{ back: { label: '首页', shortcut: 'Alt ←', onBack: () => undefined } }} onRecharge={() => undefined} onOpenConversation={() => undefined} />,
+  )
+}
+
+function preparing(patch: Partial<FirstRunInstallState>): FirstRunHome {
+  const home = homeOf({ status: 'queued' }, { ...waiting, phase: patch.phase === 'failed' ? 'paused-on-install-failed' : 'queued-for-install' })
+  const installState = { ...home.snapshot.installState, providerId: 'codex', ...patch }
+  const install = readInstallView(installState, false)!
+  return { ...home, snapshot: { ...home.snapshot, installState }, install, notice: install }
+}
+
 describe('the home page during the first run', () => {
+  it('keeps the account reason on the tool selector when the catalog goes offline', () => {
+    const home = homeOf({ status: 'failed', failure: 'unknown', actionHint: 'topup', percent: null })
+    const installState = { ...home.snapshot.installState, phase: 'failed', providerId: 'codex', actionHint: 'topup' } as const
+    const shown = markUnfinishedInstall({ snapshot: { ...home.snapshot, installState } }, { ...missing, unavailable: true })
+    expect(shown.stateLabel).toBe('余额不足')
+  })
+
   it('stays as it was while the guide is not connected', () => {
     const html = drawHome(null)
     expect(sendButton(html)).toContain('disabled')
@@ -53,6 +75,83 @@ describe('the home page during the first run', () => {
     expect(sendButton(html)).not.toContain('disabled')
     expect(html).toContain('正在安装 Codex')
     expect(html).not.toContain('Codex 未安装')
+  })
+
+  it('keeps the message waiting while the installed tool is being configured', () => {
+    const home = preparing({ phase: 'verifying', step: 'configure' })
+    expect(markUnfinishedInstall(home, missing)).toEqual({ ...missing, stateLabel: '正在配置' })
+    const bar = drawHome(home)
+    expect(sendButton(bar)).not.toContain('disabled')
+    const card = drawPending(home)
+    for (const html of [bar, card, renderToStaticMarkup(<InstallMark name="Codex" view={home.install} />)]) {
+      expect(html).toContain('正在配置')
+      expect(html).not.toMatch(/正在安装|已就绪|正在发送/)
+    }
+    expect(card).toContain('完成后自动发送')
+  })
+
+  it('does not promise automatic dispatch while the customer is editing the paused text', () => {
+    const home = preparing({ phase: 'failed', actionHint: 'configure-tool', failureKind: 'unknown', retryable: true, customerMessage: '请重试配置。' })
+    const pendingSend = { ...home.snapshot.pendingSend, phase: 'editing' } as const
+    const html = drawPending({ ...home, snapshot: { ...home.snapshot, pendingSend } })
+    expect(html).toContain('修改内容')
+    expect(html).not.toContain('成功后自动发送')
+  })
+
+  it('keeps the save requirement visible while configuration is running during an edit', () => {
+    const home = preparing({ phase: 'verifying', step: 'configure' })
+    const pendingSend = { ...home.snapshot.pendingSend, phase: 'editing' } as const
+    const html = drawPending({ ...home, snapshot: { ...home.snapshot, pendingSend } })
+    expect(html).toContain('保存后')
+    expect(html).not.toContain('完成后自动发送')
+  })
+
+  it('offers a catalog recheck instead of another installation after setup', () => {
+    const home = preparing({ phase: 'failed', catalogUnavailable: true, actionHint: 'configure-tool', failureKind: 'unknown', retryable: false, customerMessage: '暂时未能读取模型列表。' })
+    for (const html of [drawHome(home), drawPending(home), renderToStaticMarkup(<InstallMark name="Codex" view={home.install} />)]) {
+      expect(html).toContain('模型列表')
+      expect(html).not.toMatch(/安装未完成|配置未完成|已就绪/)
+    }
+    expect(drawHome(home)).toContain('重新检测')
+  })
+
+  it('keeps sending blocked even if the tool list already has models for the unconfigured tool', () => {
+    const home = preparing({ phase: 'failed', actionHint: 'configure-tool', failureKind: 'unknown', retryable: true })
+    const installed = toComposerProvider(createFakeProvider('codex'))
+    const choices = { codex: { ...emptyChoice, modelId: installed.models[0].id, permissionMode: 'ask' as const } }
+    const current = { ...state, providers: [installed], choices }
+    expect(sendButton(drawHome(null, current))).not.toContain('disabled')
+    const html = drawHome(home, current)
+    expect(sendButton(html)).toContain('Codex 配置未完成')
+    expect(sendButton(html)).toContain('disabled')
+  })
+
+  it.each([
+    [true, '重试配置', '请稍后重试。'],
+    [false, '重新检测', '请先检查文件夹权限。'],
+  ] as const)('explains a configuration failure on the home page, waiting card and sidebar (retryable=%s)', (retryable, label, customerMessage) => {
+    const home = preparing({ phase: 'failed', actionHint: 'configure-tool', failureKind: 'unknown', retryable, customerMessage })
+    const bar = drawHome(home)
+    const card = drawPending(home)
+    for (const html of [bar, card, renderToStaticMarkup(<InstallMark name="Codex" view={home.install} />)]) {
+      expect(html).toContain('Codex 配置未完成')
+      expect(html).not.toMatch(/未安装|安装未完成|已就绪|服务暂时不可用/)
+    }
+    for (const html of [bar, card]) {
+      expect(html).toContain(customerMessage.slice(0, -1))
+      expect(html).toContain(`>${label}</button>`)
+    }
+    expect(sendButton(bar)).toContain('Codex 配置未完成')
+    expect(sendButton(bar)).toContain('disabled')
+    expect(card).toContain('未发送')
+    expect(card).toContain('成功后自动发送')
+    expect(bar).not.toContain('成功后自动发送')
+  })
+
+  it('offers a manual resend with configuration and keeps the addition field after a dispatch failure', () => {
+    const html = drawPending(homeOf({ status: 'ready' }, { ...waiting, phase: 'dispatch-failed', failureCode: 'TOOL_NOT_CONFIGURED' }))
+    for (const text of ['配置未完成', '先重新配置', '重新发送', '补充要求', '做周报']) expect(html).toContain(text)
+    expect(html).not.toMatch(/服务暂时不可用|已就绪|正在发送/)
   })
 
   it('says only once that the picked tool is not installed, in the line that can install it', () => {
@@ -84,14 +183,11 @@ describe('the home page during the first run', () => {
   })
 
   it('draws the waiting message as a conversation and nothing once it is gone', () => {
-    const draw = (home: FirstRunHome) => renderToStaticMarkup(
-      <HostPendingMessage home={home} chat={chat} state={state} platform="windows" openFeatures={new Set()} header={{ back: { label: '首页', shortcut: 'Alt ←', onBack: () => undefined } }} onRecharge={() => undefined} onOpenConversation={() => undefined} />,
-    )
-    const html = draw(homeOf({ status: 'installing', stage: 'download', percent: 36 }, { ...waiting, draft: { ...waiting.draft, skillIds: ['PDF 处理'] } }))
+    const html = drawPending(homeOf({ status: 'installing', stage: 'download', percent: 36 }, { ...waiting, draft: { ...waiting.draft, skillIds: ['PDF 处理'] } }))
     expect(html).toContain('做周报')
     expect(html).toContain('PDF 处理')
     expect(html).toContain('撤回')
     expect(html).toContain('补充要求')
-    expect(draw(homeOf({ status: 'ready' }, { ...waiting, phase: 'dispatched' }))).toBe('')
+    expect(drawPending(homeOf({ status: 'ready' }, { ...waiting, phase: 'dispatched' }))).toBe('')
   })
 })

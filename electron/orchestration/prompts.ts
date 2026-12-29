@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { createBlockId, describeBlockFormat } from './answer-block'
 import { TEAMWORK_LIMITS } from '../ui-bridge/core/teamwork-contract'
 import { activeTasks, type StoredTask, type StoredTeamwork } from './state'
@@ -49,16 +50,26 @@ export function buildPlanPrompt(team: StoredTeamwork, blockId: string, fresh: bo
 function answerMaterials(tasks: readonly StoredTask[]): string[] {
   // Choose the delimiter after the text arrives, independently of the reply
   // protocol, so a quoted closing mark stays inside the material.
-  return tasks.flatMap((task) => task.resultText && task.status !== 'skipped'
+  return tasks.flatMap((task) => !task.plan.writes.length && task.resultText && task.status !== 'skipped'
     ? [material(`回答正文 ${createBlockId()}`, `「${task.plan.title}」\n${task.resultText}`)]
     : [])
 }
 
-function describeEarlierResults(team: StoredTeamwork, task: StoredTask): string[] {
-  const earlier = task.blockedBy.flatMap((id) => {
+function earlierTasks(team: StoredTeamwork, task: StoredTask): StoredTask[] {
+  return task.blockedBy.flatMap((id) => {
     const item = team.tasks.find(({ plan }) => plan.taskId === id)
     return item && !item.removed ? [item] : []
   })
+}
+
+/** 前面几项现在是哪一稿。两稿的一句话说明可能一样，正文也要算进去。 */
+export function digestEarlierResults(team: StoredTeamwork, task: StoredTask): string {
+  const drafts = earlierTasks(team, task).map(({ plan, status, resultSummary, resultText, changed }) => [plan.taskId, status === 'skipped', resultSummary, resultText ?? null, changed])
+  return createHash('sha256').update(JSON.stringify(drafts)).digest('hex')
+}
+
+function describeEarlierResults(team: StoredTeamwork, task: StoredTask): string[] {
+  const earlier = earlierTasks(team, task)
   if (!earlier.length) return []
   const lines = earlier.map((item) => item.status === 'skipped'
     ? `「${item.plan.title}」已跳过，没有结果。`
@@ -66,16 +77,22 @@ function describeEarlierResults(team: StoredTeamwork, task: StoredTask): string[
   return [material('前面几项的结果', lines.join('\n')), ...answerMaterials(earlier)]
 }
 
-function describeTask(team: StoredTeamwork, task: StoredTask): string {
+/** 还算数的补充。客户点过忽略的只留在记录里。 */
+function standingNotes(task: StoredTask): ReadonlyArray<string> {
+  return task.notes.filter((_note, index) => !task.ignoredNotes?.includes(index))
+}
+
+function describeTask(team: StoredTeamwork, task: StoredTask, includeEarlier = true): string {
   const { plan } = task
+  const notes = standingNotes(task)
   return [
     `任务：${plan.title}`,
     `目标：${plan.goal}`,
     `要求：\n${plan.requirements.map((item) => `- ${item}`).join('\n')}`,
     ...plan.reads.length > 0 ? [`会用到的文件：${plan.reads.join('、')}`] : [],
     plan.writes.length > 0 ? `要新建或修改的文件：${plan.writes.map(({ relative }) => relative).join('、')}` : '',
-    ...task.notes.length > 0 ? [material('客户后来补充的', task.notes.join('\n'))] : [],
-    ...describeEarlierResults(team, task),
+    ...notes.length > 0 ? [material('客户后来补充的', notes.join('\n'))] : [],
+    ...includeEarlier ? describeEarlierResults(team, task) : [],
     material('整件事的由来', team.request),
   ].filter(Boolean).join('\n\n')
 }
@@ -107,26 +124,42 @@ export interface WorkPrompt {
 }
 
 /** fresh：新开的对话，前面聊过什么都不知道，要把来龙去脉带全。 */
-export function buildWorkPrompt(team: StoredTeamwork, task: StoredTask, purpose: StoredTask['next'], blockId: string, fresh: boolean): WorkPrompt {
+export function buildWorkPrompt(team: StoredTeamwork, task: StoredTask, purpose: StoredTask['next'], blockId: string, fresh: boolean, includeAssignment: boolean): WorkPrompt {
   const started = purpose !== 'work'
   // 退回或追问要改的是上一版成品；中断续做才用还没写完的片段。
-  const previous = fresh && (purpose === 'rework' || purpose === 'note') && task.resultText
-  const carried = fresh && started && !previous ? clip(task.lastText, maximumMaterialLength) : null
+  const textOnly = task.plan.writes.length === 0
+  const previous = fresh && started && textOnly && task.resultText
+  const partial = purpose === 'continue' && task.partialText
+  const carried = fresh && started && !partial && (!previous || purpose === 'continue') ? clip(task.lastText, maximumMaterialLength) : null
   const parts: string[] = []
-  if (fresh || purpose === 'work') parts.push(describeTask(team, task), workRules)
-  // 客户可以同时要求重做前后两项，原来的对话里只有上一次的结果。
-  else parts.push(...describeEarlierResults(team, task))
-  if (fresh && started) {
+  const isAssigned = fresh || includeAssignment || purpose === 'work'
+  if (isAssigned) {
+    // 原对话已经有回答、前面几项又没改过稿时，续做只补本项要求。换人、重开、换了稿或不确定有没有收到时仍交齐前置结果。
+    const hasContext = !fresh && purpose === 'continue' && !!task.lastText && task.earlierSeen === digestEarlierResults(team, task)
+    parts.push(describeTask(team, task, !hasContext), workRules)
+  } else {
+    // 客户可以同时要求重做前后两项，原来的对话里只有上一次的结果。
+    parts.push(...describeEarlierResults(team, task))
+  }
+  if (fresh && started && !textOnly) {
     parts.push(task.changed.length > 0
       ? `这一项之前已经做过一部分，改过这些文件：${task.changed.join('、')}。先看它们现在什么样，接着做，不要从头再来。`
       : '这一项之前已经开始过。先看文件夹现在什么样，接着做，不要重复做过的。')
   }
   if (previous) parts.push(...answerMaterials([task]))
-  if (carried?.text) parts.push(material('之前做到哪里', carried.text))
-  if (purpose === 'continue' && !fresh) parts.push('刚才中断了。先看文件现在什么样，从断开的地方接着做，不要从头再来。')
-  if (purpose === 'continue' && fresh && task.returnReason) parts.push(material('上一次检查没有通过的原因', task.returnReason))
+  if (partial) parts.push(material(`中断时的草稿 ${createBlockId()}`, partial))
+  else if (carried?.text) parts.push(material('之前做到哪里', carried.text))
+  if (purpose === 'continue') {
+    if (textOnly) parts.push('刚才中断了。请保留已经写好的内容，补齐后从 [XM正文] 开始重新交成品全文，不要只交后半篇。')
+    else if (!fresh) parts.push('刚才中断了。先看文件现在什么样，从断开的地方接着做，不要从头再来。')
+  }
+  if (purpose === 'continue' && (fresh || includeAssignment) && task.returnReason) parts.push(material('上一次检查没有通过的原因', task.returnReason))
   if (purpose === 'rework') parts.push(material('检查没有通过的原因', task.returnReason ?? ''), '请按上面的原因修改，其余的不要动。')
-  if (purpose === 'note') parts.push(material('客户后来补充的', task.notes.join('\n')), '请按客户补充的调整，其余的不要动。')
+  if (purpose === 'note' || task.noteWaiting) {
+    // 带了整份要求的，describeTask 已把补充原文带上。
+    if (!isAssigned) parts.push(material('客户后来补充的', standingNotes(task).join('\n')))
+    parts.push('请一并落实客户的补充要求，其余的不要动。')
+  }
   parts.push(describeResultFormat(task, blockId))
   return { text: parts.join('\n\n'), contextOmitted: carried?.omitted ?? false }
 }
@@ -154,8 +187,8 @@ export function buildExtraReviewPrompt(team: StoredTeamwork, focusNote: string, 
   return [
     '请检查下面这件事做得合不合格。' + readOnlyRule,
     material('客户的要求', team.request),
-    material('各项结果', tasks.map((task) => `「${task.plan.title}」：${task.status === 'skipped' ? '已跳过' : task.resultSummary ?? '没有说明'}`).join('\n')),
-    ...answerMaterials(tasks),
+    material('各项结果', tasks.map((task) => `「${task.plan.title}」：${task.status === 'skipped' ? '已跳过' : task.status === 'completed' ? task.resultSummary ?? '没有说明' : '尚未完成'}`).join('\n')),
+    ...answerMaterials(tasks.filter((task) => task.status === 'completed')),
     changed.length > 0 ? `改过的文件：${changed.slice(0, 200).join('、')}` : '没有改过文件。',
     ...focusNote ? [material('客户想重点看的', focusNote)] : [],
     describeBlockFormat(blockId, '{"passed":true,"summary":"合格写核对了什么；不合格写哪里要改，写给不懂技术的客户，不超过 60 个字"}'),
@@ -164,9 +197,11 @@ export function buildExtraReviewPrompt(team: StoredTeamwork, focusNote: string, 
 
 export function buildMessagePrompt(team: StoredTeamwork, text: string, blockId: string): string {
   const states: Readonly<Record<string, string>> = { waiting: '还没开始', completed: '已完成', skipped: '已跳过' }
+  const tasks = activeTasks(team)
   return [
     '任务正在进行，客户又说了一句话。请决定要转告给哪几项任务。这一轮不要修改文件，也不要运行命令。',
-    material('任务', activeTasks(team).map((task) => `${numberOf(task.plan.taskId)}. ${task.plan.title}（${states[task.status] ?? '正在做'}）`).join('\n')),
+    material('任务', tasks.map((task) => `${numberOf(task.plan.taskId)}. ${task.plan.title}（${states[task.status] ?? '正在做'}）`).join('\n')),
+    ...answerMaterials(tasks.filter((task) => task.status === 'completed')),
     material('客户说的话', text),
     '客户的原话会由软件转告，你只选序号。只是提问、不用改什么的，tasks 写空数组，在 reply 里回答。',
     describeBlockFormat(blockId, '{"reply":"回复客户的话，一两句","tasks":[1]}'),

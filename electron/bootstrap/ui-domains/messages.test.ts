@@ -3,10 +3,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CustomerNotification } from '../../desktop-notifications'
+import type { SourceMessage, SourceMessages } from '../../message-center/types'
 import type { NativeChatService } from '../../native-chat/service'
 import type { ChatDomainEvent } from '../../ui-bridge/core/chat-contract'
 import { messagesDomain } from '../../ui-bridge/domains/messages'
-import { createDomainFixture } from './domain-fixture.test-support'
+import { createDomainFixture, deferred } from './domain-fixture.test-support'
 import { createMessagesRuntime } from './messages'
 
 vi.mock('electron', () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() }, shell: {} }))
@@ -48,6 +49,63 @@ describe('messages domain', () => {
     }
     for (const name of ['getSnapshot', 'markAllRead', 'takeRequested']) expect(await fixture.call(name, {})).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
     fixture.host.dispose()
+  })
+
+  it('opens mail from the tray for the right account and marks only the failures in the notice', async () => {
+    const notices: CustomerNotification[] = []
+    const target = { kind: 'page', page: 'mail' } as const
+    const report: SourceMessage = { key: 'report:today', category: 'task', title: '邮件汇报', detail: '汇报已生成', at: '2026-12-28T08:00:00.000Z', target }
+    const failure: SourceMessage = { ...report, category: 'waiting', key: 'stopped:today', title: '私密标题', detail: 'private@example.test' }
+    let push: (messages: readonly SourceMessage[]) => void = () => undefined
+    const mail: SourceMessages = {
+      read: async () => [report],
+      subscribe(listener) {
+        push = listener
+        return () => { push = () => undefined }
+      },
+    }
+    let visible = true
+    const marked = deferred<void>()
+    const fixture = createDomainFixture({
+      definition: messagesDomain,
+      create(environment) {
+        Object.assign(environment.mainWindow()!, { isVisible: () => visible })
+        const runtime = createMessagesRuntime({ ...environment, messageSources: () => new Map([['mail', mail]]) })
+        const unsubscribe = runtime.service.subscribe((event) => {
+          if (event.type !== 'changed' || !event.snapshot.items.some((item) => item.id === 'mail:stopped:today' && !item.unread)) return
+          unsubscribe()
+          marked.resolve()
+        })
+        return runtime
+      },
+      parts: { userDataDirectory: directory, notifyCustomer: (notice) => { notices.push(notice); return 'requested' } },
+    })
+    try {
+      fixture.windowState.focused = true
+      await fixture.call('getSnapshot')
+      push([report, { ...failure, key: 'stopped:earlier' }])
+      expect(notices).toEqual([])
+      visible = false
+      push([report, failure])
+      push([report, failure])
+      expect(notices).toMatchObject([{ kind: 'task', title: '邮件汇报', body: '待处理，请返回星芒查看。' }])
+      expect(JSON.stringify(notices)).not.toMatch(/私密标题|private@example.test/)
+      notices[0].onClick?.()
+      expect(await fixture.call('takeRequested')).toEqual({ ok: true, data: { target } })
+      // 点击后的已读标记异步写盘，等消息中心确认落盘再看剩下哪条未读。
+      await marked.promise
+      expect(await fixture.call('getSnapshot')).toMatchObject({
+        ok: true, data: { unreadCount: 1, items: expect.arrayContaining([expect.objectContaining({ id: 'mail:report:today', unread: true })]) },
+      })
+      push([report, { ...failure, key: 'stopped:later' }])
+      expect(notices).toHaveLength(2)
+      fixture.beginSwitch()
+      fixture.finishSwitch({ siteId: 'xm', userId: 8, sessionRevision: 3 })
+      notices[1].onClick?.()
+      expect(await fixture.call('takeRequested')).toEqual({ ok: true, data: { target: null } })
+    } finally {
+      fixture.host.dispose()
+    }
   })
 
   it('raises a notice for a finished answer while the customer is elsewhere, and opens that conversation on a click', async () => {

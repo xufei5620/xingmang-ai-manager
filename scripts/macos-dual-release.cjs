@@ -1,0 +1,152 @@
+// The old and the notarized build share a version and public DMG names. Only
+// the protected macOS build may label its verified output, before the signing
+// job receives it. Never infer the channel from which files happened to arrive.
+const fs = require('node:fs')
+const path = require('node:path')
+const { createHash } = require('node:crypto')
+const { isDeepStrictEqual } = require('node:util')
+const YAML = require('yaml')
+const { ARCHITECTURES, releaseArtifactNames, developerIdArtifactNames } = require('./macos-artifact-names.cjs')
+const { assertMacosReleaseManifest } = require('./merge-macos-free-artifacts.cjs')
+const {
+  assertBlockmap, MAX_ARTIFACT_BYTES, MAX_BLOCKMAP_BYTES, MAX_METADATA_BYTES, sha512File,
+  parseLatestMetadata, resolveUpdateUrlForVersion, verifyManifestArtifacts,
+} = require('./update-release-utils.cjs')
+
+const manifest = 'latest-mac.yml'
+
+function sizeOf(file, limit) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false })
+  if (!stat?.isFile() || stat.nlink !== 1 || !stat.size || stat.size > limit) {
+    throw new Error('Mac 缺少有效的 ' + path.basename(file))
+  }
+  return stat.size
+}
+
+function readCandidate(directory, version, official) {
+  if (!fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) throw new Error('缺少 Mac 产物目录')
+  const file = path.join(directory, manifest)
+  sizeOf(file, MAX_METADATA_BYTES)
+  const doc = YAML.parse(fs.readFileSync(file, 'utf8'), { uniqueKeys: true, maxAliasCount: 0 })
+  if (doc?.version !== version || Object.hasOwn(doc, 'xingmangDeveloperIdSha1') !== official) {
+    throw new Error('Mac 清单的版本或签名线路不符')
+  }
+  assertMacosReleaseManifest(doc, { requireSignatures: false })
+  return doc
+}
+
+async function dmgRecord(file) {
+  const size = sizeOf(file, MAX_ARTIFACT_BYTES)
+  const hash = createHash('sha256')
+  for await (const chunk of fs.createReadStream(file)) hash.update(chunk)
+  return { size, sha256: hash.digest('hex') }
+}
+
+async function prepareDeveloperId(directory, version, fingerprint) {
+  const doc = readCandidate(directory, version, false)
+  if (doc.files.some(file => Object.hasOwn(file, 'xingmangSignature') || Object.hasOwn(file, 'xingmangSiteSignature'))) {
+    throw new Error('已签发的 Mac 清单不能改名')
+  }
+  doc.xingmangDeveloperIdSha1 = fingerprint
+  doc.xingmangDeveloperIdDmgs = {}
+  const renames = []
+  for (const arch of ARCHITECTURES) {
+    const before = releaseArtifactNames(version, arch)
+    const after = developerIdArtifactNames(version, arch)
+    doc.xingmangDeveloperIdDmgs[after.dmg] = await dmgRecord(path.join(directory, before.dmg))
+    doc.files.find(file => file.url === before.zip).url = after.zip
+    if (doc.path === before.zip) doc.path = after.zip
+    for (const key of ['zip', 'blockmap']) {
+      const source = path.join(directory, before[key])
+      const destination = path.join(directory, after[key])
+      sizeOf(source, key === 'zip' ? MAX_ARTIFACT_BYTES : MAX_BLOCKMAP_BYTES)
+      if (fs.lstatSync(destination, { throwIfNoEntry: false })) throw new Error('正式线路的文件已存在')
+      renames.push([source, destination])
+    }
+  }
+  assertMacosReleaseManifest(doc, { requireSignatures: false })
+  for (const [source, destination] of renames) fs.renameSync(source, destination)
+  fs.writeFileSync(path.join(directory, manifest), YAML.stringify(doc, { lineWidth: 0 }))
+}
+
+async function checkPair(classic, official, version) {
+  const previous = readCandidate(classic, version, false)
+  const current = readCandidate(official, version, true)
+  for (const field of ['releaseNotes', 'releaseName', 'minimumSystemVersion']) {
+    if (!isDeepStrictEqual(previous[field], current[field])) throw new Error('Mac 两条线路的更新说明或系统要求不同')
+  }
+  const digests = new Set(previous.files.map(file => file.sha512))
+  if (current.files.some(file => digests.has(file.sha512))) throw new Error('Mac 两条线路的更新包相同')
+  const classicImages = new Set()
+  const officialImages = {}
+  for (const [dir, doc, names] of [[classic, previous, releaseArtifactNames], [official, current, developerIdArtifactNames]]) {
+    const allowed = new Set([manifest])
+    for (const arch of ARCHITECTURES) {
+      const files = names(version, arch)
+      for (const name of Object.values(files)) allowed.add(name)
+      const entry = doc.files.find(file => file.url === files.zip)
+      const zip = path.join(dir, files.zip)
+      if (sizeOf(zip, MAX_ARTIFACT_BYTES) !== entry.size || await sha512File(zip) !== entry.sha512) {
+        throw new Error(files.zip + ' 与清单不符')
+      }
+      const map = path.join(dir, files.blockmap)
+      sizeOf(map, MAX_BLOCKMAP_BYTES)
+      assertBlockmap(fs.readFileSync(map), files.blockmap, 'MACOS_BLOCKMAP_INVALID')
+      const image = await dmgRecord(path.join(dir, files.dmg))
+      if (dir === classic) classicImages.add(image.sha256)
+      else {
+        if (classicImages.has(image.sha256)) throw new Error('Mac 两条线路的安装包相同')
+        officialImages[files.dmg] = image
+      }
+    }
+    // The legacy directory can contain the Windows and Linux artifacts too.
+    if (fs.readdirSync(dir).some(name => !allowed.has(name) && (dir === official || /\.(dmg|zip)(\.blockmap)?$/i.test(name)))) {
+      throw new Error('Mac 目录夹带了未核对的安装包')
+    }
+  }
+  if (!isDeepStrictEqual(current.xingmangDeveloperIdDmgs, officialImages)) throw new Error('正式版安装包与构建记录不符')
+}
+
+async function checkRecovery(current, text, { verifySignature, verifyAssets }) {
+  verifySignature(text)
+  const target = parseLatestMetadata(text, manifest)
+  if (target.version !== '0.2.28' || !target.xingmangDeveloperIdSha1
+    || target.xingmangDeveloperIdSha1 !== current.xingmangDeveloperIdSha1) {
+    throw new Error('正式版缺少同一张证书签发的 0.2.28 回退包')
+  }
+  await verifyAssets({
+    baseUrl: new URL('developer-id/', resolveUpdateUrlForVersion(current.version)).href,
+    metadataText: text, metadataFile: manifest, timeoutMs: 900_000,
+  })
+}
+
+async function main(action) {
+  const { version } = require('../package.json')
+  if (version !== process.env.PACKAGE_VERSION) throw new Error('Mac 打包版本与检出版本不符')
+  if (action === 'prepare') {
+    const directory = path.join(process.env.RUNNER_TEMP, 'developer-id-xm-' + version)
+    const proof = directory + '.sha1'
+    if (sizeOf(proof, 40) !== 40) throw new Error('正式版缺少本次签名的证书记录')
+    await prepareDeveloperId(directory, version, fs.readFileSync(proof, 'utf8'))
+  } else if (action === 'check') {
+    await checkPair('release-artifacts', 'release-artifacts-developer-id', version)
+  } else if (action === 'rollback') {
+    const { readPinnedPublicKeys, verifyManifestText } = require('./update-manifest-signature.cjs')
+    const current = readCandidate('release-artifacts-developer-id', version, true)
+    const file = path.join(process.env.RUNNER_TEMP, 'developer-id-rollback.yml')
+    sizeOf(file, MAX_METADATA_BYTES)
+    await checkRecovery(current, fs.readFileSync(file, 'utf8'), {
+      verifySignature: text => verifyManifestText(text, readPinnedPublicKeys(), { name: manifest, site: 'xm' }),
+      verifyAssets: verifyManifestArtifacts,
+    })
+  } else throw new Error('未指定 Mac 正式版核对步骤')
+}
+
+if (require.main === module) {
+  main(process.argv[2]).catch(error => {
+    console.error('::error::Mac 两条线路核对失败，请检查签名、版本、清单及双架构文件')
+    process.exitCode = 1
+  })
+}
+
+module.exports = { prepareDeveloperId, checkPair, checkRecovery }

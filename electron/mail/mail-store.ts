@@ -17,7 +17,7 @@ const MAX_HISTORY_BYTES = 64 * 1024 * 1024
 
 /** 系统和 JSON 的报错里会带路径和内容，不往外带（I13）。 */
 export class MailStoreError extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly storageUnavailable = false) {
     super(message)
     this.name = 'MailStoreError'
   }
@@ -39,6 +39,8 @@ export interface StoredMailData {
 export interface MailStore {
   /** 系统不能加密：什么都不写，只留在内存，退出就没了。 */
   readonly sessionOnly: boolean
+  /** 开机恢复登录被拒时只读这份，不读邮件、清理汇报或恢复历史。 */
+  readProfile(): Promise<StoredProfile | null>
   /** 解不开、读不懂的汇报和提醒当没有，设置读不懂要说出来；硬盘读不出来就报错，不能当成空的又写回去。 */
   load(): Promise<StoredMailData>
   saveProfile(profile: StoredProfile): Promise<void>
@@ -180,10 +182,23 @@ export function createMailStore(options: MailStoreOptions): MailStore {
 
   return {
     sessionOnly,
+    readProfile() {
+      return guard('邮箱设置读取失败', async () => {
+        if (sessionOnly) return null
+        if (findReparseComponent(directory)) throw new MailStoreError('邮箱设置读取失败')
+        const profile = await read(profileFile, MAX_PROFILE_BYTES, parseMailProfile)
+        if (profile?.newer || profile?.value === null) throw new MailStoreError('邮箱设置读取失败')
+        return profile?.value ?? null
+      })
+    },
     load() {
-      if (sessionOnly) return Promise.resolve({ profile: null, isProfileLost: false, reports: [], reminders: [] })
       return guard('邮件汇报读取失败', async () => {
         if (findReparseComponent(directory)) throw new MailStoreError('邮件汇报读取失败')
+        if (sessionOnly) {
+          // 曾经连过的邮箱不能被当作第一次使用，否则重连后可能重复分析已经交过的信。
+          if (localPathPresentSync(profileFile)) throw new MailStoreError('系统暂时无法解锁邮箱设置，请恢复系统加密后重启星芒', true)
+          return { profile: null, isProfileLost: false, reports: [], reminders: [] }
+        }
         const history = await loadHistory()
         const profile = await read(profileFile, MAX_PROFILE_BYTES, parseMailProfile)
         const reminders = await read(remindersFile, MAX_REMINDERS_BYTES, parseMailReminders)

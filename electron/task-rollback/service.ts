@@ -68,6 +68,7 @@ const previewLifetimeMs = 5 * 60_000
 const maximumCommandItems = 200
 const stillWritingMessage = '未能确认程序已关闭，文件可能仍在变化，请稍后再试。仍然不行时，请重启电脑。'
 const uncheckedCommandNotice = '文件太多，没有逐个核对'
+const rewrittenMessage = '其中的文件已有变化，无法恢复这次撤销。'
 
 const failureMessages: Readonly<Record<TaskRollbackFailureReason, string>> = {
   'file-in-use': '文件正被其他软件使用，请关闭后重试。',
@@ -292,10 +293,45 @@ function parseIds(raw: readonly string[] | undefined): ReadonlyArray<string> | n
   return raw
 }
 
+/** 部分恢复后再写可能沿用旧编号。只在看见实际改动时整批作废，免得重试时把其余旧文件放回去。 */
+function noteRewrite(task: StoredTask, keys: readonly string[], changeId?: string): void {
+  for (const rollback of task.rollbacks) {
+    if (rollback.rewritten || !rollback.files.some(({ state }) => state === 'done')) continue
+    rollback.rewritten = rollback.files.some((file) => {
+      if (file.state === 'failed' || file.state === 'pending') return false
+      if (file.changeId === changeId) return true
+      const paths = file.moved ? [file.moved.from, file.moved.to] : file.steps.map(({ path }) => path)
+      return paths.some((relative) => keys.includes(fileKey(relative)))
+    })
+  }
+}
+
+/** 旧存档按追加顺序认后来的同名文件。部分恢复后再写可能复用原编号，此时核对撤销前留下的位置和内容。 */
+function inferRewrite(task: StoredTask, rollback: StoredRollback): boolean {
+  if (!rollback.files.some(({ state }) => state === 'done')) return false
+  const affected = new Map(rollback.files.filter(({ state }) => state !== 'failed' && state !== 'pending').map((file) => [file.changeId, file]))
+  const paths = new Set<string>()
+  for (const change of task.changes) {
+    const file = affected.get(change.changeId)
+    if (file) {
+      if (file.state === 'undone') {
+        if (file.moved) {
+          if (!isMoveOnly(change) || change.currentPath !== file.moved.from || change.originalPath !== file.moved.to) return true
+        } else if (file.steps.some((step) => !sameContent(step.saved, expectedAt(change, step.path)))) return true
+      }
+      for (const relative of changePaths(change)) paths.add(fileKey(relative))
+    } else if (!change.pending && changePaths(change).some((relative) => paths.has(fileKey(relative)))) {
+      return true
+    }
+  }
+  return false
+}
+
 function toRecordSummary(task: StoredTask, rollback: StoredRollback): TaskRollbackRecordSummary {
   const affected = rollback.files.filter(({ state }) => state !== 'failed' && state !== 'pending')
   const remaining = affected.filter(({ state }) => state === 'done')
   const undone = affected.length > 0 && remaining.length === 0
+  const rewritten = rollback.rewritten === true
   const undoStarted = undone || rollback.undoFailed.length > 0 || affected.some(({ state }) => state === 'undone')
   return {
     rollbackRecordId: rollback.rollbackId,
@@ -307,12 +343,13 @@ function toRecordSummary(task: StoredTask, rollback: StoredRollback): TaskRollba
     recycleBinFileChangeIds: affected.filter(({ recycled }) => recycled).map(({ changeId }) => changeId),
     failedFiles: rollback.failed,
     canRetryFailedFiles: rollback.failed.some(({ retryable }) => retryable),
-    canUndoRollback: remaining.length > 0,
-    undoUnavailableReason: remaining.length > 0 ? null : undone ? '这次撤销已经恢复。' : '没有撤销任何文件，无需恢复。',
+    canUndoRollback: remaining.length > 0 && !rewritten,
+    undoUnavailableReason: rewritten ? rewrittenMessage
+      : remaining.length > 0 ? null : undone ? '这次撤销已经恢复。' : '没有撤销任何文件，无需恢复。',
     undone,
     undoOutcome: undoStarted ? classifyOutcome(affected.length - remaining.length, rollback.undoFailed.length) : null,
     undoFailedFiles: rollback.undoFailed,
-    canRetryUndoFailedFiles: rollback.undoFailed.some(({ retryable }) => retryable),
+    canRetryUndoFailedFiles: !rewritten && rollback.undoFailed.some(({ retryable }) => retryable),
     createdAt: rollback.createdAt,
   }
 }
@@ -418,6 +455,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   /** 上次没正常收尾的：文件以磁盘上现在的样子为准，什么都不替客户改。 */
   async function recover(task: StoredTask): Promise<void> {
     let changed = false
+    for (const rollback of task.rollbacks) rollback.rewritten ??= inferRewrite(task, rollback)
     if (task.status === 'running') {
       task.status = 'interrupted'
       task.interruptionReason = 'app-crash-or-power-loss'
@@ -484,7 +522,9 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     const moved = destination === null ? null : resolveFolderFile(folder, destination)
     const atDestination = moved ? await inspect(moved) : null
     const found = moved && atDestination ? moved : current
-    change.after = atDestination ?? await inspect(current)
+    const after = atDestination ?? await inspect(current)
+    if (found.key !== current.key || !sameContent(change.after, after)) noteRewrite(task, [current.key, found.key], change.changeId)
+    change.after = after
     change.currentPath = change.after ? found.relative : null
     change.pending = null
     change.uncertain = false
@@ -610,14 +650,13 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     return null
   }
 
-  async function buildItem(task: StoredTask, change: StoredChange, folder: ProjectFolder | null): Promise<TaskRollbackFileItem> {
+  async function buildItem(task: StoredTask, change: StoredChange, folder: ProjectFolder | null, applied: StoredRollbackFile | 'rewritten' | undefined): Promise<TaskRollbackFileItem> {
     const block = folder ? await findBlock(task, change) : ['backup-missing-or-expired', '找不到原来的文件夹，无法撤销。'] as const
     const later = change.operation === null ? await laterEdits(task, change) : []
-    const applied = task.rollbacks.flatMap(({ files }) => files).filter(({ changeId, state }) => changeId === change.changeId && state === 'done').at(-1)
     const settled = folder !== null && change.operation === null && change.pending === null
     const edited = settled && change.status !== 'rolled-back' && change.supersededBy === null
       && (change.uncertain || await wasEdited(folder, change, later).catch(() => true))
-    const editedAfterRollback = settled && applied !== undefined && await wasEditedAfterRollback(folder, change, applied).catch(() => true)
+    const editedAfterRollback = settled && applied !== undefined && applied !== 'rewritten' && await wasEditedAfterRollback(folder, change, applied).catch(() => true)
     const relativeLocation = shownPath(change)
     const operation = describeOperation(change)
     const subsequentAiEdits: TaskFileSubsequentEdit[] = later.map((item) => ({
@@ -638,7 +677,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       changeSource: change.source,
       canRollback: block === null,
       cannotRollbackCode: block?.[0] ?? null,
-      cannotRollbackReason: block?.[1] ?? null,
+      cannotRollbackReason: applied === 'rewritten' && block?.[0] === 'already-rolled-back' ? rewrittenMessage : block?.[1] ?? null,
       modifiedByCustomerAfterTask: edited,
       customerModifiedNotice: !edited ? null : change.uncertain ? '软件曾意外关闭，无法确认此文件是否改完' : '完成后您修改过此文件',
       modifiedByCustomerAfterRollback: editedAfterRollback,
@@ -662,11 +701,17 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   async function buildItems(task: StoredTask): Promise<ReadonlyArray<TaskRollbackFileItem>> {
     const folder = openFolder(task)
     const items: TaskRollbackFileItem[] = []
+    const applied = new Map<string, StoredRollbackFile | 'rewritten'>()
+    for (const rollback of task.rollbacks) {
+      for (const file of rollback.files) {
+        if (file.state === 'done') applied.set(file.changeId, rollback.rewritten ? 'rewritten' : file)
+      }
+    }
     for (const change of task.changes) {
       // 新建以后又没了的，没有东西可列；撤销记录还指着它，所以留在盘上。
       if (change.operation === null && change.pending === null && changePaths(change).length === 0) continue
       // 答应了还没写的不列：列出来就等于说已经改了。
-      if (change.pending === null || change.originalPath !== null && change.after !== null) items.push(await buildItem(task, change, folder))
+      if (change.pending === null || change.originalPath !== null && change.after !== null) items.push(await buildItem(task, change, folder, applied.get(change.changeId)))
     }
     return items
   }
@@ -1058,6 +1103,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
           await discardIfUnchanged(task, change)
           continue
         }
+        noteRewrite(task, [fileKey(item.relative)])
         const known = task.changes.find((entry) => entry.operation !== null && locationKey(task.folder, shownPath(entry)) === key)
         if (known) {
           known.operation = item.operation
@@ -1296,6 +1342,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         rollbackId: randomUUID(),
         scope: input.scope,
         createdAt: timestamp(),
+        rewritten: false,
         skippedIds: items.filter(({ fileChangeId }) => !wantedIds.has(fileChangeId)).map(({ fileChangeId }) => fileChangeId),
         files: [],
         failed: [],

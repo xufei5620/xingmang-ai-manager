@@ -208,7 +208,13 @@ describe('the original app of a tool', () => {
   it('offers nothing when it is not installed, not known yet, or the tool has no app of its own', () => {
     expect(findNativeTool(snapshotOf({ codex: { kind: 'not-installed' }, 'codex-desktop': { kind: 'checking' } }), 'codex')).toBeUndefined()
     expect(findNativeTool(snapshotOf({ claude: { kind: 'failed', task: 'install' } }), 'claude')).toBeUndefined()
-    expect(findNativeTool(snapshotOf({ deepseek: installed }), 'dsh')).toBeUndefined()
+    expect(findNativeTool(snapshotOf({ deepseek: { kind: 'not-installed' } }), 'dsh')).toBeUndefined()
     expect(findNativeTool(null, 'codex')).toBeUndefined()
+  })
+
+  it('opens the DeepSeek desktop first and falls back to its installed CLI', () => {
+    expect(findNativeTool(snapshotOf({ deepseek: installed, 'deepseek-desktop': installed }), 'dsh')).toBe('deepseek-desktop')
+    expect(findNativeTool(snapshotOf({ 'deepseek-desktop': installed }), 'dsh')).toBe('deepseek-desktop')
+    expect(findNativeTool(snapshotOf({ deepseek: installed }), 'dsh')).toBe('deepseek')
   })
 })

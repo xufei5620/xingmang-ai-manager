@@ -409,17 +409,22 @@ export function createAccountToolSetup(options: AccountToolSetupOptions): Accoun
         continue
       }
       const state = states[provider]
-      // 刚在智能体页修复过的配置不必等下一轮登录；到期确认等其他状态仍要保留。
-      if (state.kind === 'needs-attention' && !state.blockLaunch) return { status: 'needs-attention', reason: state.reason, action: state.action }
+      // 选择来源后只读复核，不能重跑签发或把到期确认当作已经同意。
+      const recheckSource = (provider === 'codex' || provider === 'claude') && state.kind === 'needs-attention' && state.action === 'switch-source'
+      if (state.kind === 'needs-attention' && !state.blockLaunch && !recheckSource) return { status: 'needs-attention', reason: state.reason, action: state.action }
       // 客户可能刚在别处改过配置，发之前以文件里眼下的为准。
       const bound = ports
       const owner = bound.account()?.scope
       const config = await bound.readConfig()
-      if (bound.account()?.scope !== owner) continue
+      if (ports !== bound || bound.account()?.scope !== owner || states[provider] !== state) continue
       if (config.providers[provider].configReadFailed) return { status: 'needs-attention', ...configReadFailure }
       const repair = configRepairAttention(config.providers[provider])
       if (repair) return { status: 'needs-attention', ...repair }
-      if (options.officialProviders().includes(provider) || toolConnectionConfigured(config.providers[provider], provider)) return { status: 'ready' }
+      const ready = options.officialProviders().includes(provider) || toolConnectionConfigured(config.providers[provider], provider)
+      if (recheckSource && (!ready || config.ownershipPending || config.providers[provider].configurationKeyReplaced)) {
+        return { status: 'needs-attention', reason: state.reason, action: state.action }
+      }
+      if (ready) return { status: 'ready' }
       return { status: 'needs-attention', reason: '工具尚未接好账号，请重试。', action: 'retry' }
     }
   }

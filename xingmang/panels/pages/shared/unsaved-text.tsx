@@ -1,16 +1,28 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useState, type ReactNode } from 'react'
 import { Button } from '../../ui/controls'
 import { useDeliberateClick } from '../../ui/deliberate-click'
+import { OverlayRootContext } from '../../ui/Popover'
 import { SettingsSubdialog } from '../settings/SettingsSubdialog'
+
+export const EditingBeforeUpdate = createContext(false)
+
+/** 只把更新弹窗里的位置交给原稿所在的页面。草稿和保存逻辑仍留在原处。 */
+export interface DraftEditor {
+  readonly root: HTMLElement
+  close(): void
+}
+
+type Resume = (editor: DraftEditor | null) => void
 
 interface TrackedText {
   readonly label: string
   readonly saving: boolean
+  readonly resume?: Resume
 }
 
 interface UnsavedTextTracker {
   /** 已经提交的保存不会随离开撤销，不能再让客户选「不保存」。 */
-  track(label: string, saving?: boolean): () => void
+  track(label: string, saving?: boolean, resume?: Resume): () => void
   /** 没有待处理的内容就直接走，否则等客户确认离开。先问的那次没有返回值。 */
   guard<T>(leave: () => T): T | undefined
 }
@@ -28,10 +40,10 @@ export function useLeaveGuard(): UnsavedTextTracker['guard'] {
 }
 
 /** 只给字写得多的几处用。邮箱授权码、充值码这类不能留的不要用它。 */
-export function useUnsavedText(label: string, dirty: boolean, saving = false): void {
+export function useUnsavedText(label: string, dirty: boolean, saving = false, resume?: Resume): void {
   const { track } = useContext(UnsavedTextContext)
   const active = dirty || saving
-  useEffect(() => active ? track(label, saving) : undefined, [active, label, saving, track])
+  useEffect(() => active ? track(label, saving, resume) : undefined, [active, label, saving, track, resume])
 }
 
 function createTracker(ask: (asking: Asking | null) => void): UnsavedTextTracker {
@@ -39,8 +51,8 @@ function createTracker(ask: (asking: Asking | null) => void): UnsavedTextTracker
   /** 客户已经答应离开，接着走的这一下，路上再碰到别的关口不再问一遍。 */
   let answered = false
   return {
-    track(label, saving = false) {
-      const entry = { label, saving }
+    track(label, saving = false, resume) {
+      const entry = { label, saving, resume }
       entries.add(entry)
       return () => {
         entries.delete(entry)
@@ -72,7 +84,8 @@ function createTracker(ask: (asking: Asking | null) => void): UnsavedTextTracker
 export function useUnsavedTextGuard(): { readonly tracker: UnsavedTextTracker; readonly question: ReactNode } {
   const [asking, setAsking] = useState<Asking | null>(null)
   const [tracker] = useState(() => createTracker(setAsking))
-  return { tracker, question: asking && <UnsavedTextDialog asking={asking} onStay={() => setAsking(null)} /> }
+  const stay = useCallback(() => setAsking((current) => current === asking ? null : current), [asking])
+  return { tracker, question: asking && <UnsavedTextDialog asking={asking} onStay={stay} /> }
 }
 
 /** 盖在页面上的那一层用：写了一半的只记自己的；要连底下那一页一起离开时，两处挨个问，都答应了才走。 */
@@ -87,12 +100,29 @@ export function UnsavedTextProvider({ tracker, children }: { tracker: UnsavedTex
 /** 双击离开的那个按钮时，第二下不能正好确认离开。 */
 function UnsavedTextDialog({ asking, onStay }: { asking: Asking; onStay(): void }) {
   const confirm = useDeliberateClick()
-  const { label, saving, leave } = asking
+  const { label, saving, leave, resume } = asking
+  const updating = useContext(EditingBeforeUpdate)
+  const root = useContext(OverlayRootContext)
+  const [editing, setEditing] = useState(false)
+  useLayoutEffect(() => {
+    if (!editing || !resume || !root) return
+    resume({ root, close: onStay })
+    return () => {
+      resume(null)
+      // 撤回更新、断网时也取消原来的离开请求，不能重新弹出已经回答过的问题。
+      onStay()
+    }
+  }, [editing, resume, root, onStay])
+  if (editing) return null
+  function stay() {
+    if (updating && resume && !saving) setEditing(true)
+    else onStay()
+  }
   const title = saving ? label : '有没保存的内容'
   const footer = (
     <>
       <Button onClick={(event) => confirm(event, leave)}>{saving ? '仍然离开' : '不保存'}</Button>
-      <Button variant="primary" onClick={onStay}>{saving ? '留在这里' : '继续编辑'}</Button>
+      <Button variant="primary" onClick={stay}>{saving ? '留在这里' : '继续编辑'}</Button>
     </>
   )
   return (

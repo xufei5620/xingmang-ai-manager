@@ -4,7 +4,7 @@ const http = require('node:http')
 const { copyFile, mkdir, mkdtemp, readFile, readdir, realpath, writeFile, rm, symlink } = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
-const { spawn } = require('node:child_process')
+const { spawn, spawnSync } = require('node:child_process')
 const { pathToFileURL } = require('node:url')
 const test = require('node:test')
 const zlib = require('node:zlib')
@@ -127,7 +127,7 @@ async function withServer(config, respond, run, options = {}) {
   await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve))
   const port = httpServer.address().port
   await writeFile(configPath, JSON.stringify({ baseUrl: `http://127.0.0.1:${port}`, ...config }))
-  let entry = serverPath
+  let entry = options.serverPath ?? serverPath
   if (options.withoutHelpers) {
     // A skill folder that holds the server alone, as after a customer deleted or edited the other scripts.
     await mkdir(path.join(root, 'scripts'))
@@ -236,14 +236,60 @@ function ok() {
   return { status: 200, body: { data: [{ b64_json: fixture }] } }
 }
 
-test('MCP server accepts only the registered HTTPS origins', async () => {
-  for (const baseUrl of ['https://xm.solov.cc', 'https://api.solov.cc', 'https://xm-direct.solov.cc', 'https://api-direct.solov.cc']) {
+// Run the actual packaging hook on a private copy. No binaries, signing or downloads.
+async function packagedServer(t, site) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'image-skill-package-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const scripts = path.join(directory, 'bundled-skills', 'xingmang-ai', 'scripts')
+  await mkdir(scripts, { recursive: true })
+  for (const file of await readdir(scriptsRoot)) await copyFile(path.join(scriptsRoot, file), path.join(scripts, file))
+  const result = spawnSync(process.execPath, ['-e', `
+    require('./scripts/stage-speech-engine.cjs').stageSpeechEngine = async () => ({ packages: [], files: 0, bytes: 0 })
+    const config = require('./electron-builder.config.cjs')
+    const packager = { getResourcesDir: () => process.argv[1] }
+    config.afterPack({ electronPlatformName: 'darwin', packager })
+  `, directory], {
+    cwd: path.resolve(__dirname, '..'), encoding: 'utf8',
+    env: { SystemRoot: process.env.SystemRoot, XINGMANG_UI: '1.0', XINGMANG_PACKAGE_SITE: site, XINGMANG_LOCAL_BUILD: '1' },
+  })
+  assert.equal(result.status, 0, result.stderr)
+  return path.join(scripts, 'mcp-server.mjs')
+}
+
+const siteOrigins = {
+  xm: ['https://xm.solov.cc', 'https://xm-direct.solov.cc'],
+  api: ['https://api.solov.cc', 'https://api-direct.solov.cc'],
+}
+
+for (const [site, origins] of Object.entries(siteOrigins)) {
+  test(`MCP server in the ${site} package accepts only its own registered HTTPS origins`, async (t) => {
+    const entry = await packagedServer(t, site)
+    assert.deepEqual((await readFile(entry, 'utf8')).match(/https:\/\/[a-z0-9.-]*solov\.cc/g), origins)
+    for (const baseUrl of Object.values(siteOrigins).flat()) {
+      await withServer({ apiKey: 'sk-fixture-not-real', baseUrl }, ok, async ({ call, requests }) => {
+        const result = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'fixture' } })
+        if (!origins.includes(baseUrl)) {
+          assert.equal(result.result.isError, true, baseUrl)
+          assert.match(result.result.content[0].text, /服务地址无效/)
+          assert.equal(requests.length, 0)
+          return
+        }
+        assert.equal(result.result.isError, undefined, baseUrl)
+        assert.equal(result.result.content[0].data, fixture)
+        assert.equal(requests[0].originalUrl, `${baseUrl}/v1/images/generations`)
+        assert.equal(requests[0].authorization, 'Bearer sk-fixture-not-real')
+      }, { mockFetch: true, serverPath: entry })
+    }
+  })
+}
+
+test('the default MCP server refuses the other site without sending a request', async () => {
+  for (const baseUrl of siteOrigins.api) {
     await withServer({ apiKey: 'sk-fixture-not-real', baseUrl }, ok, async ({ call, requests }) => {
       const result = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'fixture' } })
-      assert.equal(result.result.isError, undefined, baseUrl)
-      assert.equal(result.result.content[0].data, fixture)
-      assert.equal(requests[0].originalUrl, `${baseUrl}/v1/images/generations`)
-      assert.equal(requests[0].authorization, 'Bearer sk-fixture-not-real')
+      assert.equal(result.result.isError, true, baseUrl)
+      assert.match(result.result.content[0].text, /服务地址无效/)
+      assert.equal(requests.length, 0)
     }, { mockFetch: true })
   }
 })
@@ -2216,7 +2262,7 @@ test('bundled image skill names neither the brand nor a site address where the A
   }
   const expectedAddresses = {
     'generate.mjs': ['https://xm.solov.cc'],
-    'mcp-server.mjs': ['https://xm.solov.cc', 'https://api.solov.cc', 'https://xm-direct.solov.cc', 'https://api-direct.solov.cc'],
+    'mcp-server.mjs': siteOrigins.xm,
     'image-download.mjs': null,
     'image-preview.mjs': null,
     'jpeg-js-decoder.cjs': null,

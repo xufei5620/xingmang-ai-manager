@@ -9,7 +9,7 @@ import type { MailActions } from './types'
 const nothing = () => {}
 const done = async () => ({ data: null })
 const actions: MailActions = {
-  connect: done, disconnect: done, readClipboard: async () => '', openWebmail: nothing, copy: async () => true,
+  connect: done, disconnect: done, openWebmail: nothing, copy: async () => true,
   setDailyTime: done, setAiFamily: nothing, setFiltered: nothing, setSenderBlocked: nothing, setKeywords: done,
   acceptAndStart: done, runNow: nothing, rerun: nothing, recharge: nothing, reloadReport: nothing, reloadMail: nothing,
   setDone: nothing, setBucket: nothing, setImportant: nothing, setReminder: done,
@@ -19,8 +19,8 @@ const empty: MailReport = {
   ...todayReport, receivedCount: 0, items: [], filtered: { verification: 0, bank: 0, medical: 0, payroll: 0, custom: 0 },
 }
 
-function draw(report: MailReport): string {
-  const data = { state: mailState, now: mailNow, report, reportFailure: null, body: null, bodyFailure: null, disclosure: () => '' }
+function draw(report: MailReport, state = mailState): string {
+  const data = { state, now: mailNow, report, reportFailure: null, body: null, bodyFailure: null, disclosure: () => '' }
   return renderToStaticMarkup(<MailReportPage data={data} report={report} mailId={null} actions={actions} replyWork={createReplyWorkStore()} onView={nothing} notify={nothing} />)
 }
 
@@ -68,7 +68,18 @@ describe('MailReportPage counts', () => {
     const html = draw({ ...failed, date: quietReport.date })
     expect(html).toContain('当时')
     expect(html).not.toMatch(/重试|重新连接后/)
-    expect(draw(failed)).toContain('请检查网络后重试')
+    const offline = { ...mailState, mailboxes: mailState.mailboxes.map((box) => ({ ...box, health: 'unreachable' as const })) }
+    expect(draw(failed, offline)).toContain('请检查网络后重试')
+  })
+
+  it('does not report a network failure for a mailbox already reconnected today', () => {
+    const failed = { ...empty, status: 'mailbox-failed' as const, failedMailboxIds: ['box-qq'] }
+    const html = draw(failed)
+    expect(html).toContain('已重新连接')
+    expect(html).not.toMatch(/请检查网络|重新连接后可查看|连接失败/)
+    const catchingUp = draw(failed, { ...mailState, runningReportId: 'new-run' })
+    expect(catchingUp).toContain('正在')
+    expect(catchingUp).not.toContain('请检查网络')
   })
 
   it('keeps the count when all received tasks have been marked done', () => {

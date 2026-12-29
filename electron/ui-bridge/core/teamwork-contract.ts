@@ -115,7 +115,7 @@ export interface TeamworkInterruption {
   readonly switchChoices: readonly TeamworkProviderChoice[]
 }
 
-export type TeamworkDecisionKind = 'rework-limit' | 'review-unreadable' | 'file-conflict' | 'session-lost' | 'backup-failed' | 'round-limit'
+export type TeamworkDecisionKind = 'rework-limit' | 'review-unreadable' | 'review-denied' | 'file-conflict' | 'session-lost' | 'backup-failed' | 'round-limit' | 'text-missing'
 
 export interface TeamworkTask {
   readonly taskId: string
@@ -139,6 +139,8 @@ export interface TeamworkTask {
   /** 有未获同意的操作时，文件实况优先于 AI 的说法。 */
   readonly executionNotice?: string
   readonly customerNote: string | null
+  /** 已经落实的补充仍留在记录里，只有未落实的才需要在直接采用前提醒。 */
+  readonly hasPendingNote?: boolean
   readonly reviews: readonly TeamworkReviewRound[]
   readonly interruption: TeamworkInterruption | null
   readonly decision: { readonly kind: TeamworkDecisionKind; readonly customerMessage: string } | null
@@ -264,6 +266,7 @@ export type TeamworkTaskAction =
   | { readonly kind: 'resume' }
   | { readonly kind: 'skip' }
   | { readonly kind: 'accept' }
+  | { readonly kind: 'accept-without-note' }
   | { readonly kind: 'return'; readonly reason: string }
   | { readonly kind: 'review-again'; readonly providerId: string }
 
@@ -286,6 +289,20 @@ export interface TeamworkListItem {
   readonly updatedAt: string
   /** 停下来等客户、或者做完了，是哪一次：时间变了不变，又停下来、又做完才换一个。消息中心靠它分辨读没读过，还在做的不写。 */
   readonly stopId?: string
+}
+
+export interface TeamworkFollowUpDraft {
+  readonly conversationId: string
+  readonly clientRequestId: string
+  readonly text: string
+  /** 上次没收到回执，恢复时仍要先提醒核对。 */
+  readonly unconfirmed?: true
+}
+
+/** 草稿留在本机，不交给派活服务。 */
+export interface TeamworkUiService extends TeamworkDomainService {
+  listFollowUpDrafts(): Promise<UiResult<readonly TeamworkFollowUpDraft[], TeamworkErrorCode>>
+  saveFollowUpDraft(input: TeamworkFollowUpDraft): Promise<UiResult<null, TeamworkErrorCode>>
 }
 
 export interface TeamworkDomainService {

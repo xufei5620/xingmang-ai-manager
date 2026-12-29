@@ -341,7 +341,7 @@ export function createChatProjects(
       })
     },
     // Internal only. The renderer can request a launch but can neither supply nor read the path.
-    async resolveConversationWorkspace(conversationId: string, providerId: 'codex' | 'claude') {
+    async resolveConversationWorkspace(conversationId: string, providerId: 'codex' | 'claude' | 'dsh') {
       const result = await scope.scoped(async lease => {
         const { source, target } = await lookupProject(lease, { conversationId })
         scope.check(lease)

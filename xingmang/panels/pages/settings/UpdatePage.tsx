@@ -16,11 +16,12 @@ export type UpdateState =
   | { status: 'downloading'; version: string; percent: number; progressLabel: string }
   | { status: 'ready'; version: string }
   | { status: 'outdated'; version: string; blockedMessage?: string }
-  | { status: 'failed'; version: string; message: string; failedStep?: 'install'; manualInstallOnly?: boolean }
+  | { status: 'failed'; version: string; message: string; failedStep?: 'install'; manualInstallOnly?: boolean; canOpenDownloadPage?: boolean }
 
 export interface UpdateHandlers {
   onCheck(): void
   onDownload(): void
+  onOpenDownloadPage?(): void
   /** 不给就不能中途取消，按钮显示“正在下载”。 */
   onCancelDownload?(): void
   onRestart(): void
@@ -67,7 +68,7 @@ export function describeUpdate(state: UpdateState, currentVersion: string, pause
   }
 }
 
-function UpdateAction({ state, onRestart, ...handlers }: { state: UpdateState; onRestart(): void } & Pick<UpdateHandlers, 'onCheck' | 'onDownload' | 'onCancelDownload'>) {
+function UpdateAction({ state, onRestart, ...handlers }: { state: UpdateState; onRestart(): void } & Pick<UpdateHandlers, 'onCheck' | 'onDownload' | 'onCancelDownload' | 'onOpenDownloadPage'>) {
   switch (state.status) {
     case 'idle':
     case 'current':
@@ -78,7 +79,11 @@ function UpdateAction({ state, onRestart, ...handlers }: { state: UpdateState; o
     case 'ready': return <Button variant="primary" onClick={onRestart}>重启更新</Button>
     case 'outdated': return state.blockedMessage ? null : <Button variant="primary" onClick={handlers.onCheck}>检查更新</Button>
     case 'failed':
-      if (state.manualInstallOnly) return null
+      if (state.manualInstallOnly) {
+        return state.canOpenDownloadPage && handlers.onOpenDownloadPage
+          ? <Button variant="primary" onClick={handlers.onOpenDownloadPage}>打开下载页</Button>
+          : null
+      }
       return state.failedStep === 'install'
         ? <Button variant="primary" onClick={onRestart}>重新安装</Button>
         : <Button variant="primary" onClick={handlers.onDownload}>重新下载</Button>
@@ -97,10 +102,20 @@ export function UpdatePage(props: UpdatePageProps) {
           <img src={props.dark ? symbolDark : symbolStandard} height={62} alt="" />
           <div role="status"><b>{summary.title}</b><small className={summary.failed ? 'failed' : undefined}>{summary.detail}</small></div>
           <Button variant="quiet" onClick={() => setDialog('notes')}>更新内容</Button>
-          <UpdateAction state={state} onCheck={props.onCheck} onDownload={props.onDownload} onCancelDownload={props.onCancelDownload} onRestart={() => props.onRestartAfterTasks && props.runningTaskCount > 0 ? setDialog('restart') : props.onRestart()} />
+          <UpdateAction
+            state={state}
+            onCheck={props.onCheck}
+            onDownload={props.onDownload}
+            onCancelDownload={props.onCancelDownload}
+            onOpenDownloadPage={props.onOpenDownloadPage}
+            onRestart={() => props.onRestartAfterTasks && props.runningTaskCount > 0 ? setDialog('restart') : props.onRestart()}
+          />
         </div>
         {pausedAfterRollback && <p className="settings-update-note">{props.rollbackRecordUnreadable ? '无法确认上次运行的版本' : '您已装回旧版'}，自动更新已暂停。您仍可手动更新。</p>}
         {state.status === 'ready' && props.installNote && <p className="settings-update-note">{props.installNote}</p>}
+        {state.status === 'failed' && state.canOpenDownloadPage && (
+          <p className="settings-update-note">首次打开新版时，Mac 可能会请求访问钥匙串。如果拒绝，可能需要重新登录。</p>
+        )}
         {state.status === 'downloading' && <ProgressBar percent={state.percent} label="下载进度" />}
       </SettingsCard>
       {!pausedAfterRollback && (

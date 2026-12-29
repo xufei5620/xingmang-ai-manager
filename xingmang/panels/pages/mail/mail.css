@@ -174,16 +174,19 @@ button.mail-entry:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294
 .mail-choose > .mail-lost { margin-top: 24px; }
 .mail-choose > small { margin-top: 26px; font-size: 14px; color: var(--ink-3); }
 .mail-providers { display: flex; flex-wrap: wrap; justify-content: center; gap: 16px; margin-top: 32px; }
-.mail-providers button { width: 172px; height: 150px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; transition: .16s; }
+.mail-providers button { width: 172px; min-height: 150px; padding: 14px 8px; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; gap: 8px; transition: .16s; }
 .mail-providers button:hover { transform: translateY(-3px); box-shadow: 0 0 0 1px var(--line-2), 0 14px 30px #12294d24; }
 .mail-providers b { font-size: 16px; }
+.mail-providers small { color: var(--ink-3); font-size: 12px; line-height: 1.45; text-align: center; white-space: normal; overflow-wrap: anywhere; }
 .mail-sample { width: min(600px, 100%); margin: 53px 0 -400px; padding: 14px; border-radius: 24px; box-shadow: 0 0 0 1px var(--line), 0 20px 60px #12294d26; pointer-events: none; height: 460px; }
+.mail-sample .mail-banner strong { margin-left: auto; padding: 2px 9px; border-radius: 6px; background: var(--card); color: var(--ink-2); font-size: 13px; font-weight: 600; }
 .mail-sample .mail-list { margin-top: 12px; }
 
 .mail-credential { display: flex; justify-content: space-between; gap: 40px; padding: 24px 24px 0 40px; }
 .mail-credential > section { flex: 1 1 556px; max-width: 556px; }
 .mail-credential h1 { font-size: 28px; }
 .mail-credential p { margin-top: 6px; color: var(--ink-2); }
+.mail-credential .mail-renew { overflow-wrap: anywhere; }
 .mail-credential ol { list-style: none; padding: 0; margin: 30px 0 0; }
 .mail-credential li { display: flex; gap: 16px; padding-bottom: 26px; position: relative; }
 .mail-credential li:not(:last-child)::before { content: ''; position: absolute; left: 14px; top: 34px; bottom: 4px; width: 1.5px; background: var(--line-2); }
@@ -191,6 +194,7 @@ button.mail-entry:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294
 .mail-credential li b { display: block; font-size: 16px; font-weight: 500; line-height: 30px; }
 .mail-credential li span { display: block; font-size: 14px; color: var(--ink-3); }
 .mail-credential li .xm-button { margin-top: 10px; }
+.mail-guide-links { display: flex; flex-wrap: wrap; column-gap: 8px; }
 .mail-credential-side { width: 420px; flex: none; padding-top: 6px; }
 .mail-browser { height: 276px; border-radius: 16px; overflow: hidden; background: var(--card); box-shadow: 0 0 0 1px var(--line-2), var(--shadow-card); }
 .mail-browser > div:first-child { height: 38px; display: flex; align-items: center; gap: 7px; padding: 0 14px; background: var(--fill); }
@@ -210,10 +214,8 @@ button.mail-entry:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294
 .mail-connect { padding: 20px 22px 22px; margin-top: 28px; }
 .mail-connect label { display: block; font-size: 14px; font-weight: 500; margin-bottom: 14px; }
 .mail-connect label > input, .mail-connect label > span { display: flex; align-items: center; width: 100%; height: 44px; margin-top: 7px; border-radius: 12px; background: var(--fill); box-shadow: inset 0 0 0 1px var(--line-2); font-weight: 400; font-size: 15px; padding: 0 14px; }
-.mail-connect label > span { padding-right: 6px; }
-.mail-connect label > span input { flex: 1; height: 44px; }
-.mail-connect label > span button { height: 32px; padding: 0 12px; border-radius: 9px; color: var(--blue); font-weight: 500; font-size: 14px; }
-.mail-connect label > span button:hover { background: var(--fill-2); }
+.mail-connect label > small { margin-left: 8px; font-size: 12px; font-weight: 400; color: var(--ink-3); white-space: nowrap; }
+.mail-connect label > span input { flex: 1; min-width: 0; height: 44px; }
 .mail-connect label > .invalid { box-shadow: inset 0 0 0 1.5px #cf5a4e; }
 .mail-connect label > input:focus, .mail-connect label > span:focus-within { box-shadow: inset 0 0 0 2px #4a86d8; }
 /* 光标在错的那一格里，红框也还看得见 */
@@ -278,6 +280,7 @@ button.mail-entry:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294
 .mail-settings h2:first-child { margin-top: 4px; }
 .mail-settings .mail-add { flex-wrap: wrap; padding-block: 12px; }
 .mail-add > span { flex: 1; color: var(--ink-2); }
+.mail-add > small { flex-basis: 100%; color: var(--ink-3); font-size: 13px; }
 .mail-add .xm-button { padding: 0 12px 0 9px; }
 .mail-time { padding: 18px 20px; }
 .mail-time > div { display: flex; align-items: center; justify-content: space-between; }
@@ -294,7 +297,7 @@ button.mail-entry:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294
 /* 窗口窄的时候只留一列，点开的信盖住列表 */
 @container xm-main (max-width: 1080px) {
   .mail-providers { gap: 12px; }
-  .mail-providers button { width: 140px; height: 128px; }
+  .mail-providers button { width: 140px; min-height: 136px; padding-block: 10px; gap: 5px; }
   .mail-report { display: block; overflow: hidden auto; scrollbar-width: none; }
   .mail-report .mail-main, .mail-report .mail-main > .xm-scroll, .mail-report .mail-main > .xm-scroll > .xm-scroll-view { position: static; }
   .mail-report .mail-main .xm-scroll-view { overflow: visible; }

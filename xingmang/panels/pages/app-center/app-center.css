@@ -14,6 +14,7 @@
 /* 压在图上的字，深色界面里也是白底黑字 */
 .app-card-notice { position: absolute; left: 12px; bottom: 12px; max-width: calc(100% - 24px); height: 30px; padding: 0 12px 0 10px; border-radius: 10px; background: #fffffff2; color: #16243d; font-size: 13px; font-weight: 500; display: flex; align-items: center; gap: 7px; box-shadow: 0 4px 12px #12294d2e; white-space: nowrap; }
 .app-card-notice.error { color: #a92c22; }
+.app-card-notice.error.mail { white-space: normal; height: auto; min-height: 30px; padding-block: 5px; line-height: 20px; }
 .app-card-notice i { width: 8px; height: 8px; border-radius: 50%; background: #e0a53a; flex: none; }
 .app-card-text { display: flex; align-items: center; gap: 13px; padding: 15px 16px 17px; }
 .app-card-text > span:last-child { flex: 1; }

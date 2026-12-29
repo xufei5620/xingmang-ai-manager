@@ -3,7 +3,7 @@ import type { ExternalClientStatus } from '../external-client-contract'
 import type { SystemService, SystemSnapshot } from '../system-service'
 import type { AgentToolId } from '../ui-bridge/core/agents-contract'
 import type { ChatProviderAvailability, ChatProviderCatalogSnapshot } from '../ui-bridge/core/chat-contract'
-import { buildAgentsSnapshot, cliUpdateTarget, describeLocation, readChatToolInstallations, type AgentToolFacts } from './tool-facts'
+import { buildAgentsSnapshot, cliUpdateTarget, currentSource, describeLocation, readChatToolInstallations, type AgentToolFacts } from './tool-facts'
 
 const home = 'C:\\Users\\zhang'
 
@@ -163,6 +163,26 @@ describe('chat tool installations', () => {
 })
 
 describe('agent tool facts', () => {
+  it('reports the signed DeepSeek desktop separately from the command line and its account', () => {
+    const both = facts({ rest: { deepSeekDesktop: { supported: true, installed: true, version: '0.4.0-rc.2', path: 'D:\\Apps\\DeepSeek Harness.exe' } } })
+    expect(tool('deepseek-desktop', both)).toMatchObject({
+      status: { kind: 'installed', version: '0.4.0-rc.2', updateVersion: null },
+      source: null, sources: [], canReinstall: false, canUninstall: false,
+    })
+    expect(tool('deepseek-desktop', { ...both, deepSeekDesktopUninstallSupported: true })).toMatchObject({
+      canUninstall: true, canReinstall: false, source: null, sources: [],
+    })
+    expect(tool('deepseek-desktop', {
+      ...both, deepSeekDesktopUninstallSupported: true, deepSeekDesktop: { supported: true, installed: false },
+    })?.canUninstall).toBe(false)
+    expect(tool('deepseek', both)?.status).toMatchObject({ kind: 'installed', version: '0.8.2' })
+    expect(tool('deepseek-desktop', facts())?.status.kind).toBe('checking')
+    expect(tool('deepseek-desktop', facts({ rest: { deepSeekDesktop: null } }))?.status.kind).toBe('unknown')
+    expect(tool('deepseek-desktop', facts({ rest: { deepSeekDesktop: { supported: false } } }), 'linux')).toMatchObject({
+      desktopUnsupported: true, status: { kind: 'not-installed' },
+    })
+  })
+
   it('keeps "not checked yet", "could not tell", and "not installed" apart', () => {
     expect(tool('codex', { officialProviders: [] })?.status).toEqual({ kind: 'checking' })
     expect(tool('codex', facts({ rest: { system: null } }))?.status).toEqual({ kind: 'unknown' })
@@ -225,6 +245,14 @@ describe('agent tool facts', () => {
     expect(describeLocation('D:\\AI', home, 'win32')).toBe('D:\\AI')
     expect(describeLocation('C:\\Program Files\\WindowsApps\\OpenAI.Codex_1', home, 'win32')).toBeNull()
     expect(JSON.stringify(tool('codex', facts()))).not.toContain('zhang')
+  })
+
+  it('selects no account while Antigravity runs on settings from elsewhere', () => {
+    const status = { supported: true, cliInstalled: true, desktopInstalled: true, configured: false } as const
+    for (const id of ['antigravity', 'antigravity-desktop'] as const) {
+      expect(currentSource(id, facts({ rest: { antigravity: { ...status, external: true } } }))).toBeNull()
+      expect(currentSource(id, facts({ rest: { antigravity: { ...status, official: true } } }))).toBe('official')
+    }
   })
 
   it('lists only the tools this computer can run', () => {

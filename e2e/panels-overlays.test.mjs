@@ -20,6 +20,8 @@ let page
 before(async () => {
   await fixture.start()
   page = await fixture.newPage()
+  // 虚拟时钟属于整个浏览器上下文，装上就卸不掉：后面的用例连浏览器记下的已载入文件都读不到。当场报错，好过红在别的用例上。
+  Object.defineProperty(page, 'clock', { get() { throw new Error('大家共用的这一页不能装虚拟时钟，请用 context().browser().newPage() 另开一页') } })
 })
 after(async () => { await fixture.stop(); fixture.assertNoPageErrors() })
 

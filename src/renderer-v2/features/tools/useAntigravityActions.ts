@@ -58,7 +58,7 @@ export function useAntigravityActions(options: AntigravityActionsOptions) {
    * 没记住过或客户点了「选择其他文件夹…」就先弹选择窗口；记住的那个不在了，提示一句再弹（openAntigravityCliIn）。
    */
   async function open(target: AntigravityTarget, chooseFolder = false) {
-    const official = toolbox.antigravity?.official === true
+    const official = toolbox.antigravity?.official === true || toolbox.antigravity?.external === true
     if (!official && (!session.authenticated || !session.account)) { setAuth('login'); return }
     const epoch = accountEpoch.capture()
     const key = `launch:${antigravityJobKey(target)}`

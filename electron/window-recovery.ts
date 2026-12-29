@@ -73,6 +73,40 @@ export function revealMainWindow(window: BrowserWindow): void {
   revealChecks.get(window)?.()
 }
 
+type MenuBarWindow = Pick<BrowserWindow, 'isDestroyed' | 'isVisible' | 'isMinimized'>
+
+/** ⌘Tab 也会激活应用。只认主动收到菜单栏的那一次，后台启动、安装时隐藏的窗口不动。 */
+export function createMenuBarRecovery(
+  main: MenuBarWindow, windows: () => readonly MenuBarWindow[], quitting: () => boolean, show: () => void,
+) {
+  let hidden = false
+  let pending: ReturnType<typeof setImmediate> | undefined
+  function cancel() {
+    if (pending) clearImmediate(pending)
+    pending = undefined
+  }
+  function reset() {
+    hidden = false
+    cancel()
+  }
+  return {
+    hidden() { cancel(); hidden = true },
+    reset,
+    deactivated: cancel,
+    activated() {
+      if (!hidden || pending) return
+      // 程序坞、付款页等也能带来激活。等这一轮原来的显示动作结束，再看有没有窗口。
+      pending = setImmediate(() => {
+        pending = undefined
+        if (quitting() || main.isDestroyed() || main.isVisible() || main.isMinimized()) return
+        if (windows().some(other => other !== main && !other.isDestroyed() && (other.isVisible() || other.isMinimized()))) return
+        hidden = false
+        show()
+      })
+    },
+  }
+}
+
 /**
  * 把够不着的窗口挪回工作区；返回挪到了哪里，不用挪返回 null。
  *

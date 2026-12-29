@@ -212,8 +212,8 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   function showOverview(overview: CompanionOverview): void {
     const reopened = !draftKnown
     if (reopened) kept = overview.draft ?? null
-    // 续期换监听时可能错过最后一次通知，只接回还在等的那一份。
-    else if (overview.draft && (generation || kept?.phase === 'writing')) showDraft(overview.draft)
+    // 续期可能错过进度，可选的 AI 也会变。showDraft 只收正在等的或手上这一份，放弃的不接回。
+    else if (overview.draft) showDraft(overview.draft)
     draftKnown = true
     // AI 还在写、还在试运行的，回来就直接看到，能停。
     const running = kept?.phase === 'writing' || kept?.phase === 'trying'

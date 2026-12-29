@@ -306,7 +306,7 @@ describe('skills domain', () => {
     expect(await fixture.call('addItem', { itemId: id })).toEqual({ ok: true, data: { started: true } })
     expect(await fixture.call('addItem', { itemId: id })).toMatchObject({ ok: false, error: { code: 'BUSY' } })
     expect(fixture.item('代码审查').busy).toBe(true)
-    expect(fixture.host.activeWork()).toEqual([{ label: '插件和技能', count: 1, mayCost: false }])
+    expect(fixture.host.activeWork()).toEqual([{ label: '插件和技能', count: 1, mayCost: false, keepsRunning: 1 }])
     installing.resolve()
     await vi.waitFor(() => expect(fixture.finished()).toEqual([{ type: 'finished', ok: true, message: '已添加“代码审查”' }]))
     expect(fixture.mutate).toHaveBeenCalledExactlyOnceWith({ provider: 'claude', kind: 'plugin', action: 'install', source: 'code-review@claude-plugins-official' })
@@ -414,7 +414,7 @@ describe('skills domain', () => {
     picking.resolve('skill.zip')
     expect(await first).toEqual({ ok: true, data: { started: true } })
     expect(await fixture.call('importSkill', { from: 'archive' })).toMatchObject(busy)
-    expect(fixture.host.activeWork()).toEqual([{ label: '插件和技能', count: 2, mayCost: false }])
+    expect(fixture.host.activeWork()).toEqual([{ label: '插件和技能', count: 2, mayCost: false, keepsRunning: 2 }])
     expect(extractArchive).not.toHaveBeenCalled()
 
     adding.resolve()

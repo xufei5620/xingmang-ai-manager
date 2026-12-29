@@ -59,7 +59,6 @@ function MailPreview({ sample, context }: { sample: MailSample; context: Preview
       setState((current) => ({ ...current, mailboxes: current.mailboxes.filter((box) => box.mailboxId !== mailboxId), enabled: current.mailboxes.length > 1 }))
       return { data: null }
     },
-    readClipboard: async () => 'abcdefghijklmnop',
     openWebmail: () => {},
     copy: async () => true,
     setDailyTime: async (dailyTime) => settings({ dailyTime }),

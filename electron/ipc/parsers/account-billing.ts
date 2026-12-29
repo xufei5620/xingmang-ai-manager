@@ -33,6 +33,17 @@ export function parseAccountTopupPaymentInput(value: unknown): NewApiTopupPaymen
   }
 }
 
+// 经典界面的报价仅用于向客户核对。账号服务和 1.0 桥仍只接受原来的两个下单字段。
+export function parseAccountTopupCheckoutInput(value: unknown): { order: NewApiTopupPaymentInput; shownPayable: number | null } {
+  if (!isRecord(value)) throw new Error('充值支付信息格式错误')
+  const { shownPayable = null, ...order } = value
+  if (shownPayable !== null && (typeof shownPayable !== 'number' || !Number.isFinite(shownPayable)
+    || shownPayable <= 0 || shownPayable > Number.MAX_SAFE_INTEGER / 100 || Number(shownPayable.toFixed(2)) !== shownPayable)) {
+    throw new Error('充值报价格式错误')
+  }
+  return { order: parseAccountTopupPaymentInput(order), shownPayable }
+}
+
 export function parseAccountTopupOrdersQuery(value: unknown): NewApiTopupOrdersQuery {
   if (value === undefined) return {}
   if (!isRecord(value)) throw new Error('订单查询参数格式错误')

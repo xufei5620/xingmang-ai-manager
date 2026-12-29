@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
 import { InstallCancelledError } from '../install-cancellation'
+import { InstallAccountGateError } from '../install-account-gate'
 import { npmDownloadTimedOutReason } from '../npm-failure-reasons'
 import type { FirstRunCustomerProfile, FirstRunProvider } from './default-tool'
-import { createFirstRunDispatcher, type FirstRunChatPort, type FirstRunDispatchOutcome } from './dispatch'
+import { createFirstRunDispatcher, type FirstRunChatPort, type FirstRunDispatchOutcome, type FirstRunToolReadiness } from './dispatch'
 import { createFirstRunService, type FirstRunServiceOptions } from './first-run-service'
 import { createCliInstaller, type FirstRunInstaller, type FirstRunInstallProgress } from './installers'
 import type { UiAccountLease } from '../ui-bridge/core/common'
@@ -46,10 +47,12 @@ function createWorld(overrides: Partial<FirstRunServiceOptions> = {}) {
     permissions: undefined as FirstRunProvider['permissionSupport'],
     models: undefined as FirstRunProvider['models'],
     conversations: 0,
+    created: [] as Array<Parameters<FirstRunChatPort['createConversation']>[0]>,
     events: [] as FirstRunDomainEvent[],
   }
   const chat: FirstRunChatPort = {
-    async createConversation() {
+    async createConversation(input) {
+      world.created.push(input)
       world.conversations += 1
       return { ok: true, data: { conversationId: `chat-${world.conversations}` } }
     },
@@ -73,21 +76,25 @@ function createWorld(overrides: Partial<FirstRunServiceOptions> = {}) {
       },
     }
   }
+  const whenToolReady = overrides.whenToolReady ?? (async () => ({ status: 'ready' as const }))
   const host = createFirstRunService({
     getLease: () => world.lease,
     listProviders: async () => Object.entries(world.availability).map(([id, availability]) => ({
       id, displayName: id === 'dsh' ? 'DeepSeek' : id, homepageFeatured: true, availability,
       billingSource: { activeSource: world.billing[id] ?? 'xingmang-account' }, models: world.models,
-      permissionSupport: world.permissions,
+      permissionSupport: world.permissions ?? (availability === 'ready' && (id === 'codex' || id === 'claude')
+        ? { supported: true, modes: ['ask'], defaultMode: 'ask' } : undefined),
     })),
     readProfile: async () => world.profile,
     saveExplicitDefault: async (_lease, explicitDefaultProviderId) => { world.profile = { ...world.profile, explicitDefaultProviderId } },
     installerFor,
     readInstallDiskSpace: async () => ({ availableBytes: 50 * gib, totalBytes: 100 * gib, measuredPath: 'C:\\Users\\someone', deviceId: 1 }),
     whenChatReady: () => world.chatReady,
+    whenToolReady,
+    retryToolSetup: async () => undefined,
     dispatch: createFirstRunDispatcher({
       chat,
-      whenToolReady: async () => ({ status: 'ready' }),
+      whenToolReady,
       resolveAttachments: (ids) => ids.map((attachmentId) => ({ attachmentId, name: 'a.txt', kind: 'text', sizeBytes: 3 })),
     }),
     upgradeNotice: {
@@ -132,6 +139,346 @@ function createWorld(overrides: Partial<FirstRunServiceOptions> = {}) {
 }
 
 describe('first run journey', () => {
+  it.each(['codex', 'claude'])('uses the displayed permission from the pending controller through %s conversation creation', async (id) => {
+    const whenToolReady = vi.fn<() => Promise<FirstRunToolReadiness>>()
+      .mockResolvedValueOnce({ status: 'needs-attention', reason: '重新选择来源', action: 'switch-source' })
+      .mockResolvedValue({ status: 'ready' })
+    const { world, state, enqueue, service, finishInstall } = createWorld({ whenToolReady })
+    world.profile = { ...world.profile, explicitDefaultProviderId: id }
+    await state()
+    await enqueue({ ...message, permissionMode: 'full-access' })
+    world.permissions = { supported: true, modes: ['full-access', 'ask'], defaultMode: 'full-access' }
+    await finishInstall(id)
+    const snapshot = await state()
+    const choice = { permissionMode: 'ask' as const }
+    const providers = [{ id, permissions: [{ id: 'ask' }, { id: 'full-access' }] }]
+    const ports = {
+      firstRun: service, getSnapshot: () => snapshot,
+      chat: {
+        getState: () => ({ providerId: id, providers, choices: { [id]: choice } }),
+        sendFromHome: vi.fn(), reloadCatalog: vi.fn(), clearHome: vi.fn(), returnToHome: vi.fn(),
+      },
+      notify: vi.fn(), onOpenConversation: vi.fn(), onOpenPending: vi.fn(), onLeavePending: vi.fn(),
+    }
+    // 跑真正的界面控制器，但不把整个 JSX 组件树并进主进程的编译范围。
+    const { createPendingControl } = await vi.importActual<{
+      createPendingControl(input: typeof ports): { install(): Promise<void> }
+    }>('../../xingmang/panels/host/first-run/pending-control')
+    const control = createPendingControl(ports)
+    await Promise.all([control.install(), control.install()])
+    await settle()
+    expect(world.created).toEqual([expect.objectContaining({ providerId: id, permissionMode: 'ask' })])
+    expect(world.paid).toHaveLength(1)
+  })
+
+  it.each(['codex', 'claude'])('requires a fresh selection if the queued %s permission disappeared', async (id) => {
+    const { world, state, enqueue, finishInstall } = createWorld()
+    world.profile = { ...world.profile, explicitDefaultProviderId: id }
+    await state()
+    await enqueue({ ...message, permissionMode: 'full-access' })
+    world.permissions = { supported: true, modes: ['ask'], defaultMode: 'ask' }
+    await finishInstall(id)
+    expect((await state()).pendingSend).toMatchObject({ phase: 'dispatch-failed', failureCode: 'PERMISSION_MODE_REQUIRED' })
+    expect(world.created).toEqual([])
+  })
+
+  it('stops when an installed tool cannot confirm any permissions', async () => {
+    const { world, state, enqueue, finishInstall } = createWorld()
+    world.profile = { ...world.profile, explicitDefaultProviderId: 'codex' }
+    await state()
+    await enqueue()
+    world.permissions = { supported: false }
+    await finishInstall('codex')
+    expect((await state()).pendingSend.failureCode).toBe('PERMISSION_MODE_REQUIRED')
+    expect(world.created).toEqual([])
+  })
+
+  it.each(['offline', 'empty', 'unavailable'])('only rereads the catalog after configuration succeeds but the catalog is %s', async (failure) => {
+    const whenToolReady = vi.fn<() => Promise<FirstRunToolReadiness>>()
+      .mockResolvedValueOnce({ status: 'needs-attention', reason: '重试', action: 'retry' })
+      .mockResolvedValue({ status: 'ready' })
+    const retryToolSetup = vi.fn(async () => undefined)
+    const { world, state, service, enqueue, finishInstall } = createWorld({ whenToolReady, retryToolSetup })
+    world.profile = { ...world.profile, explicitDefaultProviderId: 'codex' }
+    await state()
+    await enqueue()
+    await finishInstall('codex')
+    const catalog = deferred<void>()
+    world.chatReady = catalog.promise
+    if (failure === 'empty') world.models = []
+    if (failure === 'unavailable') world.availability.codex = 'unavailable'
+    await service.retryDefaultToolInstall()
+    if (failure === 'offline') catalog.reject(new Error('ECONNRESET'))
+    else catalog.resolve()
+    await settle()
+    expect((await state()).installState).toMatchObject({ phase: 'failed', catalogUnavailable: true, customerMessage: expect.stringContaining('模型') })
+    expect(world.created).toEqual([])
+    world.chatReady = Promise.resolve()
+    world.models = [{ id: 'model-1', isDefault: true }]
+    world.availability.codex = 'ready'
+    await service.retryDefaultToolInstall()
+    await settle()
+    expect(world.installs).toHaveLength(1)
+    expect(retryToolSetup).toHaveBeenCalledOnce()
+    expect(world.paid).toHaveLength(1)
+  })
+
+  it.each(['codex', 'claude'])('waits for %s configuration before reporting success and retries without reinstalling', async (id) => {
+    const initial = deferred<FirstRunToolReadiness>()
+    const repair = deferred<void>()
+    let configured = false
+    const whenToolReady = vi.fn(async (): Promise<FirstRunToolReadiness> => configured ? { status: 'ready' } : initial.promise)
+    const retryToolSetup = vi.fn(async () => { await repair.promise; configured = true })
+    const onInstallFinished = vi.fn()
+    const { world, state, host, service, enqueue, finishInstall } = createWorld({ whenToolReady, retryToolSetup, onInstallFinished })
+    world.profile = { customerKind: 'new', explicitDefaultProviderId: id, lastUsedProviderId: null }
+    await state()
+    const pendingSendId = await enqueue()
+    await finishInstall(id)
+    await host.onToolsChanged()
+    expect((await state()).installState).toMatchObject({ providerId: id, phase: 'verifying', step: 'configure' })
+    expect(whenToolReady).toHaveBeenCalledWith(id)
+    initial.resolve({ status: 'needs-attention', reason: '请重试。', action: 'retry' })
+    await settle()
+    await host.onToolsChanged()
+    expect(await state()).toMatchObject({
+      installState: { phase: 'failed', actionHint: 'configure-tool', retryable: true },
+      pendingSend: { pendingSendId, phase: 'paused-on-install-failed', draft: { text: message.text } },
+    })
+    expect(world.events.some(event => event.type === 'install-state-changed' && event.installState.phase === 'ready')).toBe(false)
+    expect(retryToolSetup).not.toHaveBeenCalled()
+    expect(onInstallFinished).not.toHaveBeenCalled()
+    const clicks = await Promise.all([service.retryDefaultToolInstall(), service.retryDefaultToolInstall()])
+    expect(clicks.filter(result => result.ok)).toHaveLength(1)
+    await settle()
+    expect(retryToolSetup).toHaveBeenCalledExactlyOnceWith(id)
+    expect(world.conversations).toBe(0)
+    repair.resolve()
+    await settle()
+    expect((await state()).pendingSend.phase).toBe('dispatched')
+    expect(world.installs).toHaveLength(1)
+    expect(world.paid).toEqual([{ clientRequestId: world.attempts[0], text: message.text, attachments: ['att-1'] }])
+  })
+
+  it('keeps a manual setup choice intact and only reports ready after a successful recheck', async () => {
+    const whenToolReady = vi.fn<() => Promise<FirstRunToolReadiness>>()
+      .mockResolvedValueOnce({ status: 'needs-attention', reason: '请重新选择账号来源。', action: 'switch-source' })
+      .mockResolvedValue({ status: 'ready' })
+    const retryToolSetup = vi.fn()
+    const onInstallFinished = vi.fn()
+    const { world, state, service, finishInstall } = createWorld({ whenToolReady, retryToolSetup, onInstallFinished })
+    world.profile = { customerKind: 'new', explicitDefaultProviderId: 'codex', lastUsedProviderId: null }
+    await state()
+    await finishInstall('codex')
+    expect((await state()).installState).toMatchObject({ phase: 'failed', actionHint: 'configure-tool', retryable: false, customerMessage: '请重新选择账号来源。' })
+    expect(onInstallFinished).not.toHaveBeenCalled()
+    await service.retryDefaultToolInstall()
+    await settle()
+    expect((await state()).installState.phase).toBe('ready')
+    expect(retryToolSetup).not.toHaveBeenCalled()
+    expect(world.installs).toHaveLength(1)
+    expect(onInstallFinished).toHaveBeenCalledExactlyOnceWith({ name: 'codex', task: 'install', succeeded: true })
+  })
+
+  it.each([false, true])('retries a setup failure at dispatch before resending, edited=%s', async (edited) => {
+    let checks = 0
+    let repaired = false
+    const whenToolReady = async (): Promise<FirstRunToolReadiness> => ++checks === 1 || repaired
+      ? { status: 'ready' }
+      : { status: 'needs-attention', reason: '配置未完成。', action: 'retry' }
+    const retryToolSetup = vi.fn(async () => { repaired = true })
+    const { world, state, service, enqueue, finishInstall } = createWorld({ whenToolReady, retryToolSetup })
+    world.profile = { customerKind: 'new', explicitDefaultProviderId: 'claude', lastUsedProviderId: null }
+    await state()
+    const pendingSendId = await enqueue()
+    await finishInstall('claude')
+    expect((await state()).pendingSend).toMatchObject({ phase: 'dispatch-failed', failureCode: 'TOOL_NOT_CONFIGURED' })
+    expect(world.conversations).toBe(0)
+    expect(retryToolSetup).not.toHaveBeenCalled()
+    if (edited) {
+      await service.beginEditPendingSend({ pendingSendId })
+      await service.commitEditPendingSend({ pendingSendId, text: '补上日期' })
+    } else {
+      await service.retryDispatchPendingSend({ pendingSendId })
+    }
+    expect(retryToolSetup).toHaveBeenCalledExactlyOnceWith('claude')
+    expect(world.paid.map(item => item.text)).toEqual([edited ? '补上日期' : message.text])
+  })
+
+  it.each(['codex', 'claude'])('stops before creation if %s loses the chosen permission during a dispatch repair', async (id) => {
+    const whenToolReady = vi.fn<() => Promise<FirstRunToolReadiness>>()
+      .mockResolvedValueOnce({ status: 'ready' })
+      .mockResolvedValueOnce({ status: 'needs-attention', reason: '配置未完成。', action: 'retry' })
+      .mockResolvedValueOnce({ status: 'needs-attention', reason: '配置未完成。', action: 'retry' })
+      .mockResolvedValue({ status: 'ready' })
+    const { world, state, enqueue, finishInstall, service } = createWorld({
+      whenToolReady, retryToolSetup: async () => {
+        world.permissions = { supported: true, modes: ['ask'], defaultMode: 'ask' }
+      },
+    })
+    world.profile = { ...world.profile, explicitDefaultProviderId: id }
+    await state()
+    const pendingSendId = await enqueue({ ...message, permissionMode: 'auto' })
+    world.permissions = { supported: true, modes: ['auto', 'ask'], defaultMode: 'ask' }
+    await finishInstall(id)
+    expect((await state()).pendingSend.failureCode).toBe('TOOL_NOT_CONFIGURED')
+    await service.retryDispatchPendingSend({ pendingSendId })
+    expect((await state()).pendingSend.failureCode).toBe('PERMISSION_MODE_REQUIRED')
+    expect(world.created).toEqual([])
+    await service.beginEditPendingSend({ pendingSendId })
+    await service.commitEditPendingSend({ pendingSendId, text: message.text, permissionMode: 'ask' })
+    expect(world.created).toEqual([expect.objectContaining({ permissionMode: 'ask' })])
+    expect(world.paid).toHaveLength(1)
+  })
+
+  it.each(['codex', 'claude'])('checks the latest %s list even if the customer fixed the source before resending', async (id) => {
+    const whenToolReady = vi.fn<() => Promise<FirstRunToolReadiness>>()
+      .mockResolvedValueOnce({ status: 'ready' })
+      .mockResolvedValueOnce({ status: 'needs-attention', reason: '请重新选择来源。', action: 'switch-source' })
+      .mockResolvedValue({ status: 'ready' })
+    const retryToolSetup = vi.fn()
+    const { world, state, enqueue, finishInstall, service } = createWorld({ whenToolReady, retryToolSetup })
+    world.profile = { ...world.profile, explicitDefaultProviderId: id }
+    await state()
+    const pendingSendId = await enqueue({ ...message, permissionMode: 'auto' })
+    world.permissions = { supported: true, modes: ['auto', 'ask'], defaultMode: 'ask' }
+    await finishInstall(id)
+    expect((await state()).pendingSend.failureCode).toBe('TOOL_NOT_CONFIGURED')
+    world.permissions = { supported: true, modes: ['ask'], defaultMode: 'ask' }
+    await service.retryDispatchPendingSend({ pendingSendId })
+    expect(retryToolSetup).not.toHaveBeenCalled()
+    expect((await state()).pendingSend.failureCode).toBe('PERMISSION_MODE_REQUIRED')
+    expect(world.created).toEqual([])
+  })
+
+  it('never dispatches a withdrawn draft or the previous account message after a delayed setup retry', async () => {
+    for (const withdraw of [true, false]) {
+      const repair = deferred<void>()
+      const whenToolReady = vi.fn<() => Promise<FirstRunToolReadiness>>()
+        .mockResolvedValueOnce({ status: 'needs-attention', reason: '配置未完成。', action: 'retry' })
+        .mockResolvedValue({ status: 'ready' })
+      const retryToolSetup = vi.fn(() => repair.promise)
+      const { world, state, service, enqueue, finishInstall, switchAccount } = createWorld({ whenToolReady, retryToolSetup })
+      world.profile = { customerKind: 'new', explicitDefaultProviderId: 'codex', lastUsedProviderId: null }
+      await state()
+      const pendingSendId = await enqueue()
+      await finishInstall('codex')
+      await service.retryDefaultToolInstall()
+      await settle()
+      expect(retryToolSetup).toHaveBeenCalledExactlyOnceWith('codex')
+      if (withdraw) {
+        expect(await service.withdrawPendingSend({ pendingSendId })).toMatchObject({
+          ok: true, data: { snapshot: { phase: 'withdrawn' }, returnedDraft: { text: message.text } },
+        })
+      } else await switchAccount({ siteId: 'xm', userId: 9, sessionRevision: 2 }, true)
+      repair.resolve()
+      await settle()
+      expect(world.paid).toEqual([])
+      expect((await state()).pendingSend.phase).toBe('none')
+    }
+  })
+
+  it('keeps a failed repair paused through a refresh and checks the billing source after recovery', async () => {
+    let attempts = 0
+    const { world, host, service, state, finishInstall, enqueue } = createWorld({
+      whenToolReady: async () => attempts === 2 ? { status: 'ready' } : { status: 'needs-attention', action: 'retry', reason: '请重试。' },
+      retryToolSetup: async () => {
+        attempts += 1
+        if (attempts === 1) throw new Error('unavailable')
+        world.billing.codex = 'customer-own-credential'
+      },
+    })
+    world.profile = { customerKind: 'new', explicitDefaultProviderId: 'codex', lastUsedProviderId: null }
+    await state()
+    await enqueue()
+    await finishInstall('codex')
+    await service.retryDefaultToolInstall()
+    await host.onToolsChanged()
+    expect(await state()).toMatchObject({
+      installState: { phase: 'failed', actionHint: 'configure-tool' },
+      pendingSend: { phase: 'paused-on-install-failed', draft: { text: message.text } },
+    })
+    await service.retryDefaultToolInstall()
+    await settle()
+    expect((await state()).pendingSend).toMatchObject({ phase: 'withdrawn', restoreToComposer: true, draft: { text: message.text } })
+    expect(attempts).toBe(2)
+    expect(world.installs).toHaveLength(1)
+    expect(world.attempts).toEqual([])
+  })
+
+  it('checks the current billing source after the first setup finishes', async () => {
+    const setup = deferred<FirstRunToolReadiness>()
+    const { world, state, enqueue, finishInstall } = createWorld({ whenToolReady: () => setup.promise })
+    world.profile = { customerKind: 'new', explicitDefaultProviderId: 'codex', lastUsedProviderId: null }
+    await state()
+    await enqueue()
+    await finishInstall('codex')
+    world.billing.codex = 'customer-own-credential'
+    setup.resolve({ status: 'ready' })
+    await settle()
+    expect(world.attempts).toEqual([])
+    expect((await state()).pendingSend).toMatchObject({ phase: 'withdrawn', restoreToComposer: true, draft: { text: message.text } })
+  })
+
+  it('returns the message if the payer changes during an explicit setup retry at dispatch', async () => {
+    let checks = 0
+    let configured = false
+    const { world, state, service, enqueue, finishInstall } = createWorld({
+      whenToolReady: async () => ++checks === 1 || configured
+        ? { status: 'ready' }
+        : { status: 'needs-attention', reason: '请重试。', action: 'retry' },
+      retryToolSetup: async () => {
+        world.billing.claude = 'customer-own-credential'
+        configured = true
+      },
+    })
+    world.profile = { customerKind: 'new', explicitDefaultProviderId: 'claude', lastUsedProviderId: null }
+    await state()
+    const pendingSendId = await enqueue()
+    await finishInstall('claude')
+    await service.retryDispatchPendingSend({ pendingSendId })
+    expect(world.attempts).toEqual([])
+    expect((await state()).pendingSend).toMatchObject({ phase: 'withdrawn', restoreToComposer: true, draft: { text: message.text } })
+  })
+
+  it('does not lose a failed setup when a second setup check throws at dispatch', async () => {
+    const retryToolSetup = vi.fn(async () => { throw new Error('unavailable') })
+    const whenToolReady = vi.fn<() => Promise<FirstRunToolReadiness>>()
+      .mockResolvedValueOnce({ status: 'ready' })
+      .mockResolvedValue({ status: 'needs-attention', reason: '请重试。', action: 'retry' })
+    const { world, state, service, enqueue, finishInstall } = createWorld({ whenToolReady, retryToolSetup })
+    world.profile = { customerKind: 'new', explicitDefaultProviderId: 'claude', lastUsedProviderId: null }
+    await state()
+    const pendingSendId = await enqueue()
+    await finishInstall('claude')
+    await service.retryDispatchPendingSend({ pendingSendId })
+    expect(retryToolSetup).toHaveBeenCalledExactlyOnceWith('claude')
+    expect(world.attempts).toEqual([])
+    expect((await state()).pendingSend).toMatchObject({ phase: 'dispatch-failed', failureCode: 'TOOL_NOT_CONFIGURED' })
+  })
+
+  it('keeps the queued first message and checks permission again before continuing after credit', async () => {
+    const checking = deferred<void>()
+    const assertInstallAllowed = vi.fn(async () => {}).mockReturnValueOnce(checking.promise)
+    const { world, service, state, enqueue, finishInstall } = createWorld({ assertInstallAllowed })
+    await state()
+    const id = await enqueue()
+    checking.reject(new InstallAccountGateError('recharge'))
+    await settle()
+    const blocked = await state()
+    expect(blocked.installState).toMatchObject({ phase: 'failed', actionHint: 'topup' })
+    expect(blocked.pendingSend).toMatchObject({ pendingSendId: id, phase: 'paused-on-install-failed', draft: message })
+    expect(world.installs).toHaveLength(0)
+    expect(world.attempts).toHaveLength(0)
+    await service.retryDefaultToolInstall({ providerId: 'dsh' })
+    await settle()
+    expect(assertInstallAllowed).toHaveBeenCalledTimes(2)
+    expect(world.installs).toHaveLength(1)
+    expect((await state()).pendingSend).toMatchObject({ pendingSendId: id, phase: 'queued-for-install', draft: message })
+    await finishInstall()
+    expect(world.paid).toMatchObject([{ text: message.text, attachments: message.attachmentIds }])
+  })
+
   it('walks a zero-balance customer from sign-in through a top-up to exactly one paid message', async () => {
     const { world, host, service, state, finishInstall, enqueue } = createWorld()
     world.balance = 0

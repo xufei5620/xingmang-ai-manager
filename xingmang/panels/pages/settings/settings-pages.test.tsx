@@ -118,6 +118,23 @@ describe('update actions', () => {
     expect(html).not.toMatch(/重启|重新安装|重新下载/)
   })
 
+  it('offers the download page instead of a retry only when the Mac installer requires it', () => {
+    const message = '请下载新的安装包，退出星芒后盖上去，登录和作品都在。'
+    const failed = { status: 'failed', version: '1.0.1', failedStep: 'install', manualInstallOnly: true, message } as const
+    function draw(state: UpdateState) {
+      return renderToStaticMarkup(<UpdatePage state={state} currentVersion="1.0.0" dark={false} releases={[]}
+        downloadAutomatically runningTaskCount={0} onCheck={doNothing} onDownload={doNothing}
+        onOpenDownloadPage={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
+    }
+    const html = draw({ ...failed, canOpenDownloadPage: true })
+    expect(html).toContain(message)
+    expect(html).toMatch(/首次打开新版.*钥匙串.*拒绝.*重新登录/)
+    expect(html).toMatch(/<button\b(?![^>]*disabled)[^>]*>打开下载页<\/button>/)
+    expect(html).not.toMatch(/联系客服|重新安装|重新下载|重启更新/)
+    expect(draw({ ...failed, message: '请手动安装。' })).not.toContain('打开下载页')
+    expect(draw({ status: 'ready', version: '1.0.1' })).not.toMatch(/打开下载页|盖上去|首次打开新版/)
+  })
+
   it.each(['install', 'download'] as const)('hides the %s retry only for manual installation', step => {
     function draw(manualInstallOnly: boolean) {
       const state = {

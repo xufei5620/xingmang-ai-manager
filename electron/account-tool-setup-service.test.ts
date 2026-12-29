@@ -56,6 +56,39 @@ describe('account tool setup service', () => {
   beforeEach(() => { vi.useFakeTimers() })
   afterEach(() => { vi.useRealTimers() })
 
+  it.each(['codex', 'claude'] as const)('rechecks a repaired %s source without writing or replacing the customer choice', async (id) => {
+    const f = fixture()
+    f.configs[id] = { ...summary('manual'), model: '' }
+    f.configs[id === 'claude' ? 'codex' : 'claude'] = summary('manual')
+    f.setup.bind(f.ports)
+    f.setup.start()
+    await settle()
+    expect(await f.setup.whenReady(id)).toMatchObject({ status: 'needs-attention', action: 'switch-source' })
+    const before = vi.mocked(f.ports.readConfig).mock.calls.length
+    f.configs[id] = { ...summary('manual'), model: 'my-choice' }
+    expect(await f.setup.whenReady(id)).toEqual({ status: 'ready' })
+    expect(f.ports.readConfig).toHaveBeenCalledTimes(before + 1)
+    expect(f.configure).not.toHaveBeenCalled()
+    expect(f.configs[id].model).toBe('my-choice')
+    f.configs[id] = { ...summary('manual'), configReadFailed: true }
+    expect(await f.setup.whenReady(id)).toMatchObject({ status: 'needs-attention', blockLaunch: true })
+    f.setup.dispose()
+  })
+
+  it('keeps an expired key blocked even when the old configuration still looks usable', async () => {
+    const f = fixture()
+    f.configs.codex = summary('account')
+    f.configure.mockImplementation(async ({ provider }) => ({ configured: [], failed: [{ provider, message: inheritedKeyExpiredMessage }] }))
+    f.state.scope = null
+    f.setup.bind(f.ports)
+    f.setup.start()
+    f.state.scope = 'a'
+    f.setup.accountChanged()
+    await settle()
+    expect(await f.setup.whenReady('codex')).toMatchObject({ status: 'needs-attention', action: 'confirm-key' })
+    f.setup.dispose()
+  })
+
   it('leaves an unreadable Grok alone while configuring the other installed tools and can retry it', async () => {
     const f = fixture()
     f.installed.add('grok')

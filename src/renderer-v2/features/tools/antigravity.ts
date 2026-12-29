@@ -17,7 +17,8 @@ export function presentAntigravity(status: AntigravityStatus | null) {
     installed: definition.target === 'cli' ? status.cliInstalled : status.desktopInstalled,
     configured: status.configured,
     // 两张卡读同一份设置，切回官方账号是一起切的。
-    official: status.official === true,
+    // 选了官方账号、可还连着外部配置的，经典界面照旧归在官方账号里：打开时一样不用登录星芒。
+    official: status.official === true || status.external === true,
   }))
 }
 
@@ -65,6 +66,7 @@ export function antigravityInstallNotice(
 ): { text: string; tone: 'ok' | 'warn' } {
   const name = spacedName(antigravityName(target))
   // 选了官方账号：主进程装好就完，没写设置，打开后客户自己登录谷歌账号。
+  if (result.status?.external) return { text: `${name}已安装，当前使用外部配置`, tone: 'ok' }
   if (result.status?.official) return { text: `${name}已安装，打开后请使用您自己的 Google 账号登录`, tone: 'ok' }
   if (result.configureError) {
     const reason = userFacingErrorMessage(result.configureError)

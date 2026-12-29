@@ -3,6 +3,7 @@ import type { MailFrequentSender, MailPrivacyCategory, MailSettings } from '../.
 import { Button, IconButton, Switch } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon, type IconName } from '../../ui/Icon'
+import { useUnsavedMail } from './unsaved-mail'
 import { useSentValue } from './use-sent-value'
 
 const categories: ReadonlyArray<{ id: MailPrivacyCategory; label: string; hint: string; icon: IconName }> = [
@@ -24,6 +25,7 @@ interface PrivacyFiltersProps {
 function KeywordFilter({ saved, onChange }: { saved: ReadonlyArray<string>; onChange(keywords: ReadonlyArray<string>): Promise<unknown> }) {
   const [keywords, changeKeywords] = useSentValue(saved, onChange)
   const [text, setText] = useState('')
+  useUnsavedMail('邮件过滤关键词', text.trim() !== '')
   const input = useRef<HTMLInputElement>(null)
   function add() {
     const word = text.trim()

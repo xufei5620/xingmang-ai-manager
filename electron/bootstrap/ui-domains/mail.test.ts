@@ -39,6 +39,7 @@ vi.mock('electron', () => ({
 const alice: UiAccountLease = { siteId: 'xm', userId: 1, sessionRevision: 1 }
 const bob: UiAccountLease = { siteId: 'xm', userId: 2, sessionRevision: 2 }
 const directories: string[] = []
+const runtimes: Array<ReturnType<typeof createMailRuntime>> = []
 
 async function createFixture(savedDirectory?: string, expiredOwner?: RealmAccountOwner) {
   const userDataDirectory = savedDirectory ?? fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-mail-')))
@@ -80,6 +81,7 @@ async function createFixture(savedDirectory?: string, expiredOwner?: RealmAccoun
       return socket
     },
   })
+  runtimes.push(runtime)
   const events: MailEvent[] = []
   runtime.service.subscribe((event) => { events.push(event) })
   await until(async () => expect((await runtime.service.getState()).ok).toBe(true))
@@ -137,6 +139,11 @@ async function createFixture(savedDirectory?: string, expiredOwner?: RealmAccoun
 
 afterEach(async () => {
   system.canEncrypt = true
+  // 连上邮箱以后它在后台接着写存档。先停下来等写完，不然删文件夹时又多出一份，删不掉。
+  for (const runtime of runtimes.splice(0)) {
+    await runtime.prepareToQuit?.()
+    runtime.dispose?.()
+  }
   for (const directory of directories.splice(0)) await fs.promises.rm(directory, { recursive: true, force: true })
 })
 
@@ -337,6 +344,25 @@ describe('mail runtime', () => {
     await fixture.finish()
     expect(unwrap(await fixture.runtime.service.getState()).reports).toMatchObject([{ status: 'ready' }])
     expect(fixture.events.at(-1)?.sessionRevision).toBe(9)
+  })
+
+  it.each([
+    ['163.com', 'credential', 'https://mail.163.com/'],
+    ['126.com', 'credential-126', 'https://mail.126.com/'],
+    ['yeah.net', 'credential-yeah', 'https://mail.yeah.net/'],
+  ] as const)('opens the matching setup and connected inbox for %s', async (suffix, page, url) => {
+    const fixture = await createFixture()
+    const { service } = fixture.runtime
+    unwrap(await service.openWebmail({ providerId: 'netease', page }))
+    unwrap(await service.connectMailbox({ providerId: 'netease', address: `lin@${suffix.toUpperCase()}`, credential }))
+    unwrap(await service.openWebmail({ providerId: 'netease', page: 'inbox' }))
+    expect(fixture.openExternal.mock.calls).toEqual([[url], [url]])
+  })
+
+  it('opens Google account security separately from creating an app password', async () => {
+    const fixture = await createFixture()
+    for (const page of ['two-step', 'credential'] as const) unwrap(await fixture.runtime.service.openWebmail({ providerId: 'gmail', page }))
+    expect(fixture.openExternal.mock.calls).toEqual([['https://myaccount.google.com/security'], ['https://myaccount.google.com/apppasswords']])
   })
 
   it('opens only the pages on its own list', async () => {

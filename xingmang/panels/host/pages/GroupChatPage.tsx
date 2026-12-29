@@ -77,6 +77,7 @@ function LiveGroupChat({ store, openFeatures, showToast, navigate }: Pick<HostPa
       onRespond={(groupId, providerId, response) => void store.respond(groupId, providerId, response)}
       onSelectVersion={(groupId, version) => void store.selectVersion(groupId, version)}
       onPreviewAdoption={(groupId, version, destination) => void store.previewAdoption(groupId, version, destination)}
+      onDropAdoptionPreview={store.dropAdoptionPreview}
       onBrowseDestination={(groupId, version) => void store.browseDestination(groupId, version)}
       onAdopt={(input) => void store.adopt(input)}
       onUndo={(groupId, notice) => void store.undo(groupId, notice)}
@@ -98,7 +99,7 @@ function LiveGroupChat({ store, openFeatures, showToast, navigate }: Pick<HostPa
 }
 
 function GroupChatHostPage({ domains, accountScope, openFeatures, showToast, navigate }: HostPageProps<'groupChat'>) {
-  const [store, setStore] = useState<GroupChatStore | null>(null)
+  const [active, setActive] = useState<{ scope: object; domain: typeof domains.groupChat; store: GroupChatStore } | null>(null)
   const notify = useRef<(message: ToastMessage) => void>(showToast)
   useEffect(() => {
     notify.current = showToast
@@ -107,12 +108,12 @@ function GroupChatHostPage({ domains, accountScope, openFeatures, showToast, nav
     const keeper = keepers.get(accountScope) ?? createGroupChatKeeper()
     keepers.set(accountScope, keeper)
     const created = createGroupChatStore({ domain: domains.groupChat, keeper, notify: (message) => notify.current(message) })
-    setStore(created)
+    setActive({ scope: accountScope, domain: domains.groupChat, store: created })
     void created.load()
     return () => created.dispose()
-  }, [domains, accountScope])
-  if (!store) return <PageStatus loading="正在读取群聊" onRetry={() => undefined} />
-  return <LiveGroupChat store={store} openFeatures={openFeatures} showToast={showToast} navigate={navigate} />
+  }, [domains.groupChat, accountScope])
+  if (active?.scope !== accountScope || active.domain !== domains.groupChat) return <PageStatus loading="正在读取群聊" onRetry={() => undefined} />
+  return <LiveGroupChat store={active.store} openFeatures={openFeatures} showToast={showToast} navigate={navigate} />
 }
 
 export const groupChatPage = defineHostPage({

@@ -10,7 +10,7 @@ import { isImeComposing } from '../../ui/ime'
 import { ScrollArea } from '../../ui/ScrollArea'
 import type { ToastMessage } from '../../ui/Toast'
 import {
-  avatarColor, avatarLetter, countUnanalyzed, describeDay, describeDeadline, formatReceivedAt, groupMails, hasAnalyzedMail, localDate, mailProviderNames, reportHeadline, reportTitle,
+  avatarColor, avatarLetter, countUnanalyzed, credentialGuides, describeDay, describeDeadline, formatReceivedAt, groupMails, hasAnalyzedMail, localDate, mailboxName, reportHeadline, reportTitle,
 } from './mail-view'
 import { MailLogo, ModelLogo } from './MailLogo'
 import { MailReader } from './MailReader'
@@ -158,11 +158,14 @@ export function MailReportPage({ data, report, mailId, actions, replyWork, onVie
   const { headline, note } = reportBanner(report, hasPending, today)
   const page = useRef<HTMLDivElement>(null)
   const failed = state.mailboxes.filter(({ mailboxId }) => report.failedMailboxIds.includes(mailboxId))
-  const recovered = report.date < today && failed.length > 0 && failed.every(({ health }) => health === 'ok')
+  const recovered = failed.length > 0 && failed.every(({ health }) => health === 'ok')
+  const recoveryText = report.date < today ? '当时未能收取邮件'
+    : state.runningReportId !== null ? '正在补收邮件' : '可点“立即更新”补收邮件'
   const waitingText = running ? '正在分析邮件'
     : report.status !== 'mailbox-failed' ? '分析完成后可查看原文'
-      : recovered ? '当时未能收取邮件' : '重新连接后可查看邮件'
+      : recovered ? recoveryText : '重新连接后可查看邮件'
   const mail = hidden ? undefined : report.items.find((item) => item.mailId === mailId)
+  const selectedMailbox = state.mailboxes.find(({ mailboxId }) => mailboxId === mail?.mailboxId)
   const open = (id: string | null) => onView({ screen: 'report', reportId: report.reportId, mailId: id })
   function markImportant(chosen: MailItem) {
     const mailRef = { reportId: report.reportId, mailId: chosen.mailId }
@@ -199,15 +202,15 @@ export function MailReportPage({ data, report, mailId, actions, replyWork, onVie
                 {note && <p>{note}</p>}
               </div>
               {state.historyNotice && <div className="mail-notice" role="status"><span>{state.historyNotice}</span></div>}
-              {failed.map(({ mailboxId, providerId, health }) => report.date < today && health === 'ok' ? (
+              {failed.map(({ mailboxId, providerId, health, maskedAddress }) => health === 'ok' ? (
                 <div key={mailboxId} className="mail-notice" role="status">
-                  <div><Icon name="check" size={21} /><div><b>{mailProviderNames[providerId]}当时连接失败</b><span>邮箱已重新连接。</span></div></div>
+                  <div><Icon name="check" size={21} /><div><b>{mailboxName(providerId, maskedAddress)}已重新连接</b><span>{recoveryText}。</span></div></div>
                 </div>
               ) : (
                 <div key={mailboxId} className="mail-notice" role="status">
                   <div>
                     <Icon name="unplug" size={21} />
-                    <div><b>{mailProviderNames[providerId]}连接失败</b><span>{health === 'credential-invalid' ? '授权码已失效，请重新获取。' : '请检查网络后重试。'}</span></div>
+                    <div><b>{mailboxName(providerId, maskedAddress)}连接失败</b><span>{health === 'credential-invalid' ? `${credentialGuides[providerId].credentialName}已失效，请重新获取。` : '请检查网络后重试。'}</span></div>
                     {health === 'credential-invalid' ? <Button variant="primary" onClick={() => onView({ screen: 'setup', step: 'credential', providerId, mailboxId, from: 'report' })}>重新连接</Button> : <Button disabled={state.runningReportId !== null} onClick={actions.runNow}>重试</Button>}
                   </div>
                 </div>
@@ -226,7 +229,7 @@ export function MailReportPage({ data, report, mailId, actions, replyWork, onVie
         </div>
         <div className="mail-side">
           {hidden ? <div className="mail-card mail-panel mail-waiting"><Icon name="mail-open" size={30} /><span>{waitingText}</span></div>
-            : mail ? <MailReader key={mail.mailId} mail={mail} reportId={report.reportId} body={body?.mailId === mail.mailId ? body : null} bodyFailure={bodyFailure} now={now} actions={actions} replyWork={replyWork} notify={notify} onClose={closeMail} />
+            : mail ? <MailReader key={mail.mailId} mail={mail} mailboxLabel={mailboxName(mail.providerId, selectedMailbox?.maskedAddress ?? '')} reportId={report.reportId} body={body?.mailId === mail.mailId ? body : null} bodyFailure={bodyFailure} now={now} actions={actions} replyWork={replyWork} notify={notify} onClose={closeMail} />
               : <OtherMails report={report} others={other} onOpen={open} onImportant={markImportant} onFilters={() => onView({ screen: 'settings' })} />}
         </div>
       </div>

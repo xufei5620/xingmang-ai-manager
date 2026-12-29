@@ -7,7 +7,7 @@ import { createUiAccountHost, type UiAccountHostOptions } from './ui-account'
 
 const savedId = '8'.repeat(64)
 
-function createFixture(startup?: UiAccountHostOptions['startup'], supportsRememberLogin = false, realmId: keyof typeof accountRealms = 'xm-account') {
+function createFixture(startup?: UiAccountHostOptions['startup'], supportsRememberLogin = false, realmId: keyof typeof accountRealms = 'xm-account', activeWork?: UiAccountHostOptions['activeWork']) {
   const { origin, siteId } = accountRealms[realmId]
   const read = vi.fn<() => Promise<{ version: 1; identifier: string; password: string } | null>>().mockResolvedValue(null)
   let userId: number | null = startup ? null : 7
@@ -24,6 +24,7 @@ function createFixture(startup?: UiAccountHostOptions['startup'], supportsRememb
 
   const switchSavedAccount = vi.fn(async (_id: string) => signIn())
   const realmAccounts = {
+    isTransitioning: vi.fn(() => false),
     switchSavedAccount,
     listSavedAccounts: async () => [{ id: savedId, username: 'user-8', origin, userId: 8, updatedAt: '2026-12-26T00:00:00.000Z' }],
     getSiteId: () => siteId,
@@ -49,16 +50,38 @@ function createFixture(startup?: UiAccountHostOptions['startup'], supportsRememb
 
   const clearSkillSecrets = vi.fn(async () => { order.push('clear') })
   const host = createUiAccountHost({
-    realmAccounts, startup,
+    realmAccounts, startup, activeWork,
     supportsRememberLogin: () => supportsRememberLogin,
     credentialsStore: () => ({ read, save: vi.fn(), clear: vi.fn() }),
     stopAccountWork: () => { order.push('stop') },
     clearSkillSecrets,
   })
-  return { host, read, login: realmAccounts.login, signIn, switchSavedAccount, clearSkillSecrets, order, setNext(next: number | Error) { nextUserId = next } }
+  return { host, read, realmAccounts, login: realmAccounts.login, signIn, switchSavedAccount, clearSkillSecrets, order, setNext(next: number | Error) { nextUserId = next } }
 }
 
 describe('1.0 account host', () => {
+  it('reads current running work for account changes without returning drafts, task details or stopped work', async () => {
+    const work = [
+      { label: '多 AI 分工', count: 2, mayCost: true, title: 'private task' },
+      { label: '邮件汇报', count: 1, mayCost: false },
+      { label: '安装', count: 2, mayCost: false, keepsRunning: 2 },
+      { label: '画布', count: 1, mayCost: false, unsaved: true as const },
+      { label: '消息', count: 1, mayCost: true, message: 'maybe-sent' as const },
+      { label: 'Bot', count: 0, mayCost: true },
+    ]
+    const { host, order } = createFixture(undefined, false, 'xm-account', () => work)
+    const first = await host.service.getSession()
+    expect(first.ok && first.data.runningWork).toEqual([
+      { label: '多 AI 分工', count: 2, mayCost: true },
+      { label: '邮件汇报', count: 1, mayCost: false },
+      { label: '安装', count: 2, mayCost: false, keepsRunning: 2 },
+    ])
+    work.length = 0
+    expect(await host.service.getSession()).toMatchObject({ ok: true, data: { runningWork: [] } })
+    expect(order).toEqual([])
+    host.dispose()
+  })
+
   describe.each(['xm-account', 'api-account'] as const)('%s login failures', (realmId) => {
     const identifier = 'user-7@example.test'
     const stored = { version: 1 as const, identifier, password: 'fixture-saved-password' }
@@ -242,6 +265,14 @@ describe('1.0 account host', () => {
     expect(await host.service.switchSavedAccount({ savedAccountId: savedId })).toMatchObject({ ok: true })
     expect(switchSavedAccount).toHaveBeenCalledExactlyOnceWith(savedId)
     expect(clearSkillSecrets).toHaveBeenCalledOnce()
+  })
+
+  it('does not stop the current work for a concurrent sign-out during account verification', async () => {
+    const fixture = createFixture()
+    vi.mocked(fixture.realmAccounts.isTransitioning!).mockReturnValue(true)
+    expect(await fixture.host.service.logout()).toMatchObject({ ok: false, error: { code: 'BUSY' } })
+    expect(fixture.order).toEqual([])
+    fixture.host.dispose()
   })
 
   it('stops the running work before signing out and clears afterwards', async () => {

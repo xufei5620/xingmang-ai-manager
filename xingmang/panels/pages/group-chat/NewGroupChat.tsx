@@ -7,6 +7,7 @@ import type { OpenFeatures } from '../../app/features'
 import { classNames } from '../../ui/class-names'
 import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
+import { isImeComposing } from '../../ui/ime'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { pasteFiles } from '../home/Composer'
 import { AttachmentChips } from './AttachmentChips'
@@ -41,7 +42,7 @@ export function NewGroupChat({ openFeatures, members, projects, draft, inspectio
   const ready = block === undefined && !busy && !starting
 
   function sendOnEnter(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
+    if (event.key !== 'Enter' || event.shiftKey || isImeComposing(event.nativeEvent)) return
     event.preventDefault()
     if (ready) onStart()
   }

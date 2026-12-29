@@ -35,13 +35,13 @@ function assertPrivatePath(file: string): void {
 
 export function createChatProjectStore<T>(
   dataDirectory: string, decode: (value: unknown) => T, empty: () => T,
-  section: 'projects' | 'toolColumns' | 'projectFolders' = 'projects',
+  section: 'projects' | 'toolColumns' | 'projectFolders' | 'unfinished' = 'projects',
 ) {
   if (!path.isAbsolute(dataDirectory) || dataDirectory.includes('\0') || dataDirectory.split(/[\\/]/).includes('..')
     || path.resolve(dataDirectory) === path.parse(dataDirectory).root
     || (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(dataDirectory))) throw new Error('项目显示设置的保存位置无效')
   const root = resolveRelocatedPath(dataDirectory)
-  const filename = { projects: 'projects.json', toolColumns: 'tool-columns.json', projectFolders: 'project-folders.json' }[section]
+  const filename = { projects: 'projects.json', toolColumns: 'tool-columns.json', projectFolders: 'project-folders.json', unfinished: 'unfinished.json' }[section]
 
   async function access(lease: UiAccountLease, edit?: ProjectEdit<T>): Promise<T> {
     const { siteId, userId, sessionRevision } = lease

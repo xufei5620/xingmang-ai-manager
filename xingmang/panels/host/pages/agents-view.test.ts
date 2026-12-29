@@ -5,6 +5,13 @@ import { describeInstall, readInstallView } from '../../pages/first-run/install-
 import { agentLooks, blankSnapshot, findAgentToolId, isAgentToolId, toAgentStatus, toAgentTools } from './agents-view'
 
 describe('agents page view', () => {
+  it.each([
+    ['topup', '余额不足', '去充值'], ['sign-in', '请先登录', '去登录'],
+  ] as const)('uses the %s action for an account refusal on the tools page', (actionHint, title, retryLabel) => {
+    const failed = { kind: 'failed', task: 'install', actionHint, shortLabel: title, title, detail: '请先处理账号。' } as const
+    expect(toAgentStatus(failed, 'macos')).toMatchObject({ title, retryLabel })
+  })
+
   it('lets a customer choose the same official source to repair a damaged configuration', () => {
     const [base] = blankSnapshot('checking').tools
     const [tool] = toAgentTools({
@@ -19,6 +26,18 @@ describe('agents page view', () => {
     const unread = blankSnapshot('unknown').tools
     expect(unread.map(({ id }) => id)).toEqual(Object.keys(agentLooks))
     expect(unread.every(({ status }) => status.kind === 'unknown')).toBe(true)
+  })
+
+  it('keeps DeepSeek desktop separate from the command line and preserves older snapshots', () => {
+    const base = blankSnapshot('checking')
+    expect(base.tools.filter(({ id }) => id.startsWith('deepseek')).map(({ id }) => id)).toEqual(['deepseek', 'deepseek-desktop'])
+    const cli = { ...base.tools[0], id: 'deepseek', status: { kind: 'installed', version: '0.8.2', updateVersion: null } } as const
+    const desktop = { ...cli, id: 'deepseek-desktop', status: { kind: 'not-installed' }, desktopUnsupported: true } as const
+    const tools = toAgentTools({ ...base, tools: [cli, desktop] }, {}, 'windows')
+    expect(tools[0]).toMatchObject({ id: 'deepseek', group: 'command-line', status: { version: '0.8.2' } })
+    expect(tools[1]).toMatchObject({ id: 'deepseek-desktop', name: 'DeepSeek 桌面版', group: 'desktop', sources: [], desktopUnsupported: true, canReinstall: false })
+    expect(toAgentTools({ ...base, tools: [cli] }, {}, 'windows')).toEqual([tools[0]])
+    expect(findAgentToolId('dsh')).toBe('deepseek')
   })
 
   it('names the sources in customer words and keeps the model in use even when it is not listed', () => {

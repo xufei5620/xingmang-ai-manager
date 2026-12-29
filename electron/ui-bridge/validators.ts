@@ -670,14 +670,20 @@ function validateSaveDraft(args: readonly unknown[]): ChatSaveDraftInput {
   }
 }
 
-function validateListConversations(args: readonly unknown[]): {
+function validateListConversations(args: readonly unknown[], allowUnfinished = false): {
+  readonly unfinishedOnly?: true
   readonly providerId?: string
   readonly cursor?: string
   readonly limit?: number
 } | undefined {
   const raw = optionalSingleArg(args)
   if (raw === undefined) return undefined
-  const obj = requirePlainObject(raw, ['providerId', 'cursor', 'limit'], '对话列表查询参数')
+  const fields = ['providerId', 'cursor', 'limit']
+  const obj = requirePlainObject(raw, allowUnfinished ? [...fields, 'unfinishedOnly'] : fields, '对话列表查询参数')
+  if (Object.hasOwn(obj, 'unfinishedOnly')) {
+    if (obj.unfinishedOnly !== true || Object.keys(obj).length !== 1) fail('对话列表查询参数格式错误')
+    return { unfinishedOnly: true }
+  }
   const providerId = obj.providerId === undefined ? undefined : requireProviderId(obj.providerId)
   const cursor = obj.cursor === undefined ? undefined : requireSingleLineId(obj.cursor, '分页游标', 256)
   const limit = obj.limit === undefined ? undefined : requireSafeIntInRange(obj.limit, '分页大小', 1, 200)
@@ -929,7 +935,14 @@ function validateSendMessage(args: readonly unknown[]): ChatSendMessageInput {
 }
 
 function validateUpdateConversation(args: readonly unknown[]): ChatUpdateConversationInput {
-  const obj = requirePlainObject(requireSingleArg(args), ['conversationId', 'title', 'pinned'], '对话更新参数')
+  const obj = requirePlainObject(requireSingleArg(args), ['conversationId', 'title', 'pinned', 'dismissUnfinishedTurnId'], '对话更新参数')
+  if (Object.hasOwn(obj, 'dismissUnfinishedTurnId')) {
+    if (Object.keys(obj).length !== 2) fail('对话更新参数格式错误')
+    return {
+      conversationId: requireIdentifier(obj.conversationId, '对话标识'),
+      dismissUnfinishedTurnId: requireIdentifier(obj.dismissUnfinishedTurnId, '轮次标识'),
+    }
+  }
   const title = obj.title === undefined ? undefined : requireDisplayLabel(obj.title, '对话标题', 256)
   const pinned = optionalBoolean(obj.pinned, '置顶')
   if (title === undefined && pinned === undefined) fail('对话更新参数格式错误')
@@ -1158,7 +1171,7 @@ export const uiBridgeValidators: Readonly<Record<UiBridgeInvokeChannel, UiBridge
   'xingmang-ui:chat.updateToolColumnPreferences': validateUpdateToolColumnPreferences,
   'xingmang-ui:chat.listDrafts': assertNoArgs,
   'xingmang-ui:chat.saveDraft': validateSaveDraft,
-  'xingmang-ui:chat.listConversations': validateListConversations,
+  'xingmang-ui:chat.listConversations': args => validateListConversations(args, true),
   'xingmang-ui:chat.listProjects': validateListConversations,
   'xingmang-ui:chat.getConversationStatus': validateGetConversationStatus,
   'xingmang-ui:chat.markConversationRead': validateMarkConversationRead,

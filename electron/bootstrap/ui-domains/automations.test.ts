@@ -63,7 +63,7 @@ function createHostParts(parts: Partial<UiDomainHostParts> = {}): UiDomainHostPa
     platform: process.platform,
     runtimeLog: { log: vi.fn(), exception: vi.fn() },
     accountWork: unused, accountSessionReady: Promise.resolve(), readAccountLease: () => null, mainWindow: () => null,
-    showMainWindow: unused, systemService: unused, nativeChat: null, whenChatReady: unused, hostedChats: () => null, launch: unused, accountClient: unused,
+    showMainWindow: unused, systemService: unused, nativeChat: null, resolveConversationWorkspace: undefined, whenChatReady: unused, hostedChats: () => null, launch: unused, accountClient: unused,
     hostOptions: unused, authorizeAccountRequest: unused, unattendedModel: () => null, windowsExecution: { mode: 'same-user' }, remoteFeatures: unused,
     support: unused, billing: unused, currentBusiness: unused, notify: unused, sessionFetch: unused, routedRelayFetch: unused,
     notifyCustomer: () => 'requested',

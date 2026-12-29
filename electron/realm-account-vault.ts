@@ -22,6 +22,10 @@ function exceedsRealmLimit(accounts: readonly RealmAccountOwner[]): boolean {
   return [...counts.values()].some((count) => count > maxAccounts)
 }
 
+function assertRoomForAccount(others: readonly RealmAccountOwner[], realmId: AccountRealmId): void {
+  if (others.filter(entry => entry.realmId === realmId).length >= maxAccounts) throw new RealmAccountError('ACCOUNT_LIMIT')
+}
+
 /** Inject safeStorage and safe-local-data here; never supply unbounded raw fs writes. */
 export interface RealmVaultStorage {
   isEncryptionAvailable(): boolean
@@ -101,7 +105,8 @@ export interface RealmAccountVault {
   recoverUnreadable(): Promise<boolean>
   list(): Promise<RealmAccountSummary[]>
   active(): Promise<RealmSavedAccount | null>
-  get(owner: RealmAccountOwner): Promise<RealmSavedAccount | null>
+  /** 'activate' 同时核对新增账号有没有位置，不预留；提交时仍由 activate 在同一次写入里复核。 */
+  get(owner: RealmAccountOwner, purpose?: 'activate'): Promise<RealmSavedAccount | null>
   activate(account: RealmSavedAccount, identifier?: string): Promise<void>
   /** Routing preference only; this must never restore credentials or authenticate. */
   preferredLoginSite(identifier: string): Promise<'solov' | 'solov-api' | null>
@@ -360,9 +365,15 @@ export function createRealmAccountVault(storage: RealmVaultStorage): RealmAccoun
       const data = await read()
       return data.accounts.find((account) => realmOwnerKey(account) === data.activeId) ?? null
     }),
-    get: (owner: RealmAccountOwner) => {
+    get: (owner: RealmAccountOwner, purpose?: 'activate') => {
       const key = realmOwnerKey(owner)
-      return enqueue(async () => (await read()).accounts.find((account) => realmOwnerKey(account) === key) ?? null)
+      const realmId = owner.realmId
+      return enqueue(async () => {
+        const { accounts } = await read()
+        const stored = accounts.find((account) => realmOwnerKey(account) === key) ?? null
+        if (purpose === 'activate' && !stored) assertRoomForAccount(accounts, realmId)
+        return stored
+      })
     },
     activate: (account: RealmSavedAccount, identifier?: string) => {
       const captured = parseRealmSavedAccount(account)
@@ -371,7 +382,7 @@ export function createRealmAccountVault(storage: RealmVaultStorage): RealmAccoun
         const data = await read()
         const id = realmOwnerKey(captured)
         const accounts = data.accounts.filter((entry) => realmOwnerKey(entry) !== id)
-        if (accounts.filter((entry) => entry.realmId === captured.realmId).length >= maxAccounts) throw new RealmAccountError('ACCOUNT_LIMIT')
+        assertRoomForAccount(accounts, captured.realmId)
         const hints = normalized === undefined ? {} : recordLoginHint(data, {
           identifier: normalized, realmId: captured.realmId, userId: captured.userId,
         })

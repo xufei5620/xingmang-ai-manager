@@ -3,8 +3,8 @@ import { classNames } from '../../ui/class-names'
 import { Button, IconButton } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
-import { ChoiceButton, ProgressBar } from './AgentParts'
-import { agentChatProvider, deepSeekInstalled, describeProgress, describeStatus, installLabel, installSpaceHint, installStepsFor, isBusy, requiresManualInstall, spaceAfter } from './agents-state'
+import { ChoiceButton, DeepSeekAlternative, ProgressBar } from './AgentParts'
+import { agentChatProvider, deepSeekDesktopNotice, describeProgress, describeStatus, installLabel, installSpaceHint, installStepsFor, isBusy, requiresManualInstall, spaceAfter } from './agents-state'
 import type { AgentProgress, AgentsPageProps, AgentSourceId, AgentTool, MoreTool } from './types'
 
 interface AgentDialogProps extends AgentsPageProps {
@@ -22,6 +22,8 @@ function Plain({ children }: { children: ReactNode }) {
   return <span className="agents-plain">{children}</span>
 }
 
+const deepSeekOriginal = '原版使用自己的账号设置，星芒不会代填账号。'
+
 /** 卡片和管理弹窗给出同样的去处，命令行的管理弹窗保留「在终端中打开」。 */
 export function LaunchButtons({ id, onLaunch, onOpenInTerminal, primary }: {
   id: string
@@ -30,15 +32,16 @@ export function LaunchButtons({ id, onLaunch, onOpenInTerminal, primary }: {
   primary?: boolean
 }) {
   const variant = primary ? 'primary' : undefined
+  if (id === 'deepseek-desktop') return <Button variant={variant} title={deepSeekOriginal} onClick={() => onLaunch(id, 'original')}>打开原版</Button>
   if (!agentChatProvider(id)) return <Button variant={variant} onClick={() => onLaunch(id, 'original')}>打开</Button>
   const home = <Button variant={variant} onClick={() => onLaunch(id, 'home')}>在星芒里用</Button>
-  if (id === 'deepseek') return home
   if (onOpenInTerminal) return <><Button onClick={() => onOpenInTerminal(id)}>在终端中打开</Button>{home}</>
-  return <>{home}<Button onClick={() => onLaunch(id, 'original')}>打开原版</Button></>
+  return <>{home}<Button title={id === 'deepseek' ? deepSeekOriginal : undefined} onClick={() => onLaunch(id, 'original')}>打开原版</Button></>
 }
 
 function OpeningHint({ tool }: { tool: AgentTool }) {
-  if (tool.id === 'deepseek') return <p className="agents-opening-hint">{deepSeekInstalled}</p>
+  if (tool.id === 'deepseek') return <p className="agents-opening-hint">「在星芒里用」会开始新对话。「打开原版」优先打开桌面版，没装桌面版就打开终端。{deepSeekOriginal}</p>
+  if (tool.id === 'deepseek-desktop') return <p className="agents-opening-hint">{deepSeekOriginal}</p>
   const inChat = agentChatProvider(tool.id)
   if (tool.group === 'desktop' && !inChat) return null
   return (
@@ -53,9 +56,9 @@ function InstallSteps({ status, ownAccount }: { status: AgentProgress; ownAccoun
   const steps = installStepsFor(ownAccount)
   const stage = status.step === 'cancelling' ? 'runtime' : status.step === 'official-download' ? 'download' : status.step
   const current = steps.findIndex(({ id }) => id === stage)
-  const title = status.step === 'cancelling' || status.step === 'official-download' || (status.step === 'install' && status.uncancellable)
+  const title = status.uninstalling || status.step === 'cancelling' || status.step === 'official-download' || (status.step === 'install' && status.uncancellable)
     ? describeProgress({ ...status, percent: null })
-    : status.uninstalling ? '正在卸载' : status.updating ? '正在更新' : '正在安装'
+    : status.updating ? '正在更新' : '正在安装'
   return (
     <div className="agents-card agents-installing">
       <div className="agents-installing-title"><b>{title}</b>{status.percent !== null && <span className="xm-number">{status.percent}%</span>}</div>
@@ -107,7 +110,7 @@ function InstalledDetails({ tool, title, ...props }: AgentDialogProps & { tool: 
   )
 }
 
-function ConfirmUninstall({ title, onCancel, onConfirm }: { title: string; onCancel(): void; onConfirm(): void }) {
+function ConfirmUninstall({ title, note, onCancel, onConfirm }: { title: string; note: string; onCancel(): void; onConfirm(): void }) {
   const box = useRef<HTMLDivElement>(null)
   useEffect(() => {
     box.current?.scrollIntoView({ block: 'nearest' })
@@ -115,7 +118,7 @@ function ConfirmUninstall({ title, onCancel, onConfirm }: { title: string; onCan
   }, [])
   return (
     <div ref={box} className="agents-uninstall" role="group" aria-label={`卸载 ${title}`}>
-      <div><b>卸载 {title}？</b><span>配置与历史对话会保留在本机</span></div>
+      <div><b>卸载 {title}？</b><span>{note}</span></div>
       <Button variant="quiet" onClick={onCancel}>取消</Button>
       <Button variant="danger" onClick={onConfirm}>卸载</Button>
     </div>
@@ -128,22 +131,35 @@ export function AgentDialog(props: AgentDialogProps) {
   const [confirming, setConfirming] = useState(false)
   const { status } = tool
   const managed = 'sources' in tool ? tool : undefined
+  const deepSeekDesktop = tool.id === 'deepseek-desktop'
   const close = () => props.onOpenTool(undefined)
   const install = () => props.onInstall(tool.id)
   const launchButtons = <LaunchButtons id={tool.id} onLaunch={props.onLaunch} onOpenInTerminal={managed?.canOpenInTerminal ? props.onOpenInTerminal : undefined} primary={status.kind === 'installed'} />
-  const showsUninstall = confirming && status.kind === 'installed'
+  const showsUninstall = confirming && status.kind === 'installed' && managed?.canUninstall && !managed.desktopUnsupported
 
   const body = (() => {
-    if (isBusy(status)) return <InstallSteps status={status} ownAccount={!managed} />
+    if (managed?.desktopUnsupported) return <DeepSeekAlternative {...props} />
+    if (isBusy(status)) return <InstallSteps status={status} ownAccount={!managed || deepSeekDesktop} />
     switch (status.kind) {
       case 'checking': return <div className="agents-card agents-message"><Icon name="loader-circle" size={21} /><div><b>正在检测</b></div></div>
       case 'unknown': return <div className="agents-card agents-message"><Icon name="circle-alert" size={21} /><div><b>未能检测安装状态</b><p>现有的安装和配置没有改动</p></div></div>
-      case 'failed': return <div className="agents-card agents-message failed" role="alert"><Icon name="circle-alert" size={21} /><div><b>{status.title}</b><p>{status.detail}</p></div></div>
+      case 'failed': return (
+        <div className="agents-card agents-message failed" role="alert">
+          <Icon name="circle-alert" size={21} />
+          <div><b>{status.title}</b><p>{status.detail}</p>{deepSeekDesktop && !status.installed && status.retryLabel && <p>{deepSeekDesktopNotice}</p>}</div>
+        </div>
+      )
       case 'not-installed': {
+        if (deepSeekDesktop) return (
+          <div className="agents-card agents-message">
+            <Icon name="info" size={21} />
+            <div><b>{deepSeekDesktopNotice}</b><p>{deepSeekOriginal}</p></div>
+          </div>
+        )
         if (requiresManualInstall(tool.id)) return (
           <div className="agents-card agents-message">
             <Icon name="info" size={21} />
-            <div><b>请自行安装 WorkBuddy</b><p>安装完成后，点「重新检测」查看是否已识别。</p></div>
+            <div><b>请自行安装 {title}</b><p>安装完成后，点「重新检测」查看是否已识别。</p></div>
           </div>
         )
         if (!managed) return <div className="agents-card"><Row title="账号"><Plain>使用官方账号登录</Plain></Row><Row title="费用"><Plain>由服务商收取，不使用星芒余额</Plain></Row></div>
@@ -162,6 +178,7 @@ export function AgentDialog(props: AgentDialogProps) {
   })()
 
   const footer = (() => {
+    if (managed?.desktopUnsupported) return null
     if (isBusy(status) && status.step === 'cancelling') return <span className="agents-background">可关闭此窗口</span>
     if (isBusy(status)) return <><span className="agents-background">可关闭此窗口，{status.uninstalling ? '卸载' : status.updating ? '更新' : '安装'}将在后台继续</span>{!status.uncancellable && <Button onClick={() => props.onCancel(tool.id)}>{status.updating ? '取消更新' : '取消安装'}</Button>}</>
     switch (status.kind) {
@@ -191,7 +208,12 @@ export function AgentDialog(props: AgentDialogProps) {
       <button type="button" className="agents-dialog-close" title="关闭 Esc" aria-label="关闭" onClick={close}><Icon name="x" size={19} /></button>
       <div className="agents-dialog-body">
         {body}
-        {showsUninstall && <ConfirmUninstall title={title} onCancel={() => setConfirming(false)} onConfirm={() => { setConfirming(false); props.onUninstall(tool.id) }} />}
+        {showsUninstall && <ConfirmUninstall
+          title={title}
+          note={deepSeekDesktop ? '只卸载程序，保留设置和历史对话。' : '配置与历史对话会保留在本机'}
+          onCancel={() => setConfirming(false)}
+          onConfirm={() => { setConfirming(false); props.onUninstall(tool.id) }}
+        />}
       </div>
       {footer && <div className="agents-dialog-foot">{footer}</div>}
     </Dialog>

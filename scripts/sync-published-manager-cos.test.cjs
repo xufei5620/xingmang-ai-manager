@@ -107,6 +107,15 @@ test('only latest or a regular v0.x.x tag can be selected without a repository o
   assert.throws(() => parseArguments(['--tag', TAG], { MANAGER_RELEASE_TAG: TAG }))
 })
 
+test('an implicit latest 1.0 release cannot enter the legacy installer-only importer', async (t) => {
+  const local = fixture(t, publishedRelease(['macos']))
+  local.release.value.tag_name = 'v1.0.0'
+  local.release.value.html_url = local.release.value.html_url.replace(TAG, 'v1.0.0')
+  await assert.rejects(syncPublishedManagerRelease({ ...local.options, tag: undefined }), /v0\.x\.x.*Developer ID/)
+  assert.deepEqual(local.calls.map((call) => call.kind), ['metadata'])
+  assert.deepEqual(local.events, [])
+})
+
 test('history-only imports name an exact older tag and pass the mode on to the publisher', async (t) => {
   assert.deepEqual(parseArguments([], { MANAGER_RELEASE_TAG: TAG, MANAGER_HISTORY_ONLY: 'false' }), { tag: TAG })
   assert.deepEqual(parseArguments([], { MANAGER_RELEASE_TAG: TAG, MANAGER_HISTORY_ONLY: 'true' }), { tag: TAG, historyOnly: true })
@@ -363,6 +372,7 @@ test('the manual import workflow stays owner-main gated, read-only and serialize
   assert.equal(upload.env.MANAGER_RELEASE_TAG, "${{ inputs.tag || '' }}")
   assert.equal(upload.env.MANAGER_HISTORY_ONLY, "${{ inputs.history_only && 'true' || 'false' }}")
   assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs), ['tag', 'history_only'])
+  assert.match(workflow.on.workflow_dispatch.inputs.tag.description, /1\.0.*publish-release/)
   assert.equal(workflow.on.workflow_dispatch.inputs.history_only.type, 'boolean')
   assert.equal(workflow.on.workflow_dispatch.inputs.history_only.default, false)
   assert.equal(steps.filter((step) => step.env?.COS_SECRET_KEY).length, 1)

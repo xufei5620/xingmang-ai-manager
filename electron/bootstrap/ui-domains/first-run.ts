@@ -52,7 +52,10 @@ function createSharedInstalls(board: ToolInstallBoard): FirstRunSharedInstalls {
   return {
     current: (providerId) => find(providerId, board.current) ?? null,
     interrupted: (providerId) => find(providerId, board.interrupted) ?? false,
-    failure: (providerId) => find(providerId, (id) => board.failure(id, 'agents')) ?? null,
+    failure: (providerId) => find(providerId, (id) => {
+      const home = board.failure(id, 'home')
+      return home ? { ...home, fromHome: true } : board.failure(id, 'agents')
+    }) ?? null,
     deepSeekCancelled: board.deepSeekCancelled,
     forget: (providerId) => { find(providerId, board.forget) },
     start: (providerId, cancel) => find(providerId, (id) => board.start(id, 'home', cancel)) ?? null,
@@ -126,6 +129,10 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
       return { customerKind: launch.hadPriorRun ? 'returning' : 'new', explicitDefaultProviderId: chosen, lastUsedProviderId: newest }
     },
     whenChatReady: () => ports.chat.whenReady(),
+    whenToolReady: ports.whenToolReady,
+    async retryToolSetup(providerId) {
+      if (providerId === 'codex' || providerId === 'claude') await systemService.accountToolSetup?.retry(providerId)
+    },
     saveExplicitDefault: (lease, providerId) => ports.chat.saveDefaultProvider(lease, providerId),
     installs: createSharedInstalls(installs),
     installerFor: (providerId) => (Object.hasOwn(installers, providerId) ? installers[providerId] : null),
@@ -176,7 +183,14 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
   return {
     service: host.service,
     quiesce: () => host.quiesce(),
-    accountChanged: ({ userChanged }) => host.onAccountChanged({ userChanged }),
+    accountChanged({ userChanged }) {
+      // 安装记录是整台电脑共用的，账号拦截只对原来的登录成立。不能依赖另一页先收到换人通知。
+      for (const id of installToolIds.values()) {
+        const hint = installs.failure(id)?.actionHint
+        if (hint && (userChanged || hint === 'sign-in')) installs.clearFailure(id)
+      }
+      host.onAccountChanged({ userChanged })
+    },
     transitionSettled: () => host.transitionSettled(),
     online: refreshTools,
     // 正在装的由安装队列那一问管，这里再报就要连问两次。

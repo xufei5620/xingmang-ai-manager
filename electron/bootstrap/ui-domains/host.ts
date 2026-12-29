@@ -111,6 +111,7 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     showMainWindow: options.showMainWindow,
     systemService: options.systemService,
     nativeChat: options.nativeChat,
+    resolveConversationWorkspace: options.resolveConversationWorkspace,
     whenChatReady: options.whenChatReady,
     hostedChats: options.hostedChats,
     launch: options.launch,

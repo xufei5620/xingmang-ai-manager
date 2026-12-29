@@ -1,23 +1,29 @@
 // @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
 import type { PackageSite } from '../package-site'
 import { credentialArgumentValues, isSecretFree, isSensitiveField, maskEmailAddresses, redactSecretPatterns } from '../redaction-patterns'
+import { sub2ApiSupportServiceUrl, supportServiceUrl } from '../relay-sites'
 import { cutAtBreak, decodePercent, redactTruncatedSuffix, redactWrappedSecrets, unescapeOnce } from '../wrapped-secrets'
 
-// 崩溃报告也会在启动时用到这里。只依赖文本规则，不加载诊断服务和它依赖的各个工具。
+// 崩溃报告也会在启动时用到这里。只依赖文本规则和静态站点表，不加载诊断服务和它依赖的各个工具。
 
-export const bundleRedactorVersion = 9
+export const bundleRedactorVersion = 11
 
 // 代号也是域名的一部分。只认独立的代号和完整的主机名，不能把本站或第三方的地址一起遮掉。
 // 网址的参数和片段已经过通用脱敏，另一站的下载路径也不应留作安装指引。
-function packageReferences(labels: RegExp, ids: RegExp, hosts: RegExp): RegExp {
+function packageReferences(labels: RegExp, ids: RegExp, hosts: RegExp, supportUrl: string): RegExp {
   const boundary = String.raw`(?![\w-]|\.[\w-])`
   const address = String.raw`(?:https?://)?(?:${hosts.source})\.solov\.cc${boundary}(?::\d{1,5})?(?:/[\w./%~+-]*)?(?:\?\[REDACTED\])?`
-  return new RegExp(String.raw`${labels.source}|(?<![\w.-])(?:(?:${ids.source})${boundary}|${address})`, 'gi')
+  // 两站共用客服域名，路径末尾的标识也可能单独出现在旧日志里。
+  const supportId = supportUrl.slice(supportUrl.lastIndexOf('/') + 1)
+  const support = escapeRegExp(supportUrl) + '|' + escapeRegExp(supportId)
+  return new RegExp(String.raw`${labels.source}|(?<![\w.-])(?:(?:${ids.source}|${support})${boundary}|${address})`, 'gi')
 }
 
 const otherPackageReferences: Readonly<Record<PackageSite, RegExp>> = {
-  xm: packageReferences(/历史账[号户]|历史站|老站/, /solov-api|sub2api/, /api(?:-direct)?|invoice-api|docs-sub/),
-  api: packageReferences(/星芒账[号户]/, /solov|new-api/, /xm(?:-direct)?|invoice-xm|docs-new/),
+  xm: packageReferences(/历史账[号户]|历史站|老站|旧站/, /solov-api|sub2api|api-account|xingmang-manager-api/,
+    /api(?:-direct)?|invoice-api|docs-sub/, sub2ApiSupportServiceUrl),
+  api: packageReferences(/星芒账[号户]|星芒站/, /solov|new-api|xm-account|xingmang-manager/,
+    /xm(?:-direct)?|invoice-xm|docs-new/, supportServiceUrl),
 }
 
 // 正文能否外带由原始分类决定。分类显示时仍要脱敏，不能用遮过的名字反推权限。
@@ -292,6 +298,12 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
     })
   }
 
+  function hideNames(value: string): string {
+    if (!patterns.some((pattern) => value.search(pattern) !== -1)) return value
+    return value.split(new RegExp('(' + reservedText.source + ')', 'g'))
+      .map((part, index) => index % 2 ? part : patterns.reduce((shown, pattern) => shown.replace(pattern, userLabel), part)).join('')
+  }
+
   function text(value: string, limit = maximumValue): string {
     value = redactTruncatedSuffix(value, secretForms)
     // 先在有界输入上认完跨越显示上限的字段，再决定展示多少字。
@@ -312,20 +324,24 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
     result = redactReportNetwork(redactSecretPatterns(hideKnownSecrets(result)))
     result = result.replace(signedUrlParameter, '$1' + redacted)
     for (const shape of botCredentialShapes) result = result.replace(shape, redacted)
-    if (patterns.some((pattern) => result.search(pattern) !== -1)) {
-      result = result.split(new RegExp('(' + reservedText.source + ')', 'g'))
-        .map((part, index) => index % 2 ? part : patterns.reduce((shown, pattern) => shown.replace(pattern, userLabel), part)).join('')
-    }
+    result = hideNames(result)
     result = maskEmailAddresses(result.replace(gluedLabel, userLabel))
     // 路径换成记号之后，左右两段可能连成新的参数或编码片段。
-    if (result !== source) result = protect(result)
+    // 最后这一遍可能把转义还原，名字又认得出来，所以再认一次名字。
+    if (result !== source) result = hideNames(protect(result))
     // 提前替换域名会让邮箱失去可识别的后缀，反而留下完整的用户名。
     if (otherPackage) result = result.replace(otherPackage, redacted)
     return result.length > limit || source.length < value.length ? cutAtBreak(result, limit) + ' [TRUNCATED]' : result
   }
 
+  /** 藏完还过不了检查的，整段不写。只藏这一段，不能让它连累整份报告做不出来。 */
+  function checkedText(input: string): string {
+    const shown = text(input)
+    return shown === redacted || isClean(JSON.stringify(shown)) ? shown : redacted
+  }
+
   function redactValue(input: unknown, ancestors: Set<object>): unknown {
-    if (typeof input === 'string') return text(input)
+    if (typeof input === 'string') return checkedText(input)
     if (typeof input === 'number') return Number.isFinite(input) ? input : null
     if (typeof input === 'boolean' || input === null) return input
     if (typeof input !== 'object') return null
@@ -337,7 +353,7 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
         const privateArgs = new Set(credentialArgumentValues(input.map((arg) => typeof arg === 'string' ? arg : '')))
         return input.map((entry) => privateArgs.has(entry) ? redacted : redactValue(entry, ancestors))
       }
-      // 启动日志同时记录两站的偏好和实际线路。只遮键名仍会多显示一条线路。
+      // 旧版启动日志同时记录两站的偏好和实际线路。只遮键名仍会多显示一条线路。
       return Object.fromEntries(Object.entries(input).filter(([key]) => key !== otherRoute).map(([key, entry]) => [
         text(key),
         isSensitiveField(key, entry) ? redacted : redactValue(entry, ancestors),

@@ -47,15 +47,17 @@ export interface RealmAccountClientHandle {
 export interface RealmAccountServiceOptions {
   vault: RealmAccountVault
   createClient(siteId: RealmAccountSiteId, onSessionChange: (account: RealmSavedAccount | null) => void): RealmAccountClientHandle
-  /** Drain the host's real work before preparing a different identity. */
+  /** Drain the host's real work before handing off to a different identity. */
   quiesce(): Promise<void>
+  /** 1.0：已有登录时先单独验证目标账号。经典界面仍按原约定从尝试登录开始换代。 */
+  verifyBeforeSwitch?: boolean
   prepareTimeoutMs?: number
   /** 开机恢复第一次超时后，隔多久悄悄再试一次。缺省 3 秒；0 = 立即再试。 */
   startupRetryDelayMs?: number
   onChanged?(siteId: RealmAccountSiteId, session: RealmAccountSessionState): void
   /**
-   * 一次登录、切换、退出、恢复做完了，成没成都叫（在 onChanged 之后，这时已经不忙了）。quiesce 叫停的东西
-   * 账号最后没换成时据此接着做（付款窗口，payment-window.ts 的 resume）。说「忙」被拒的那次没有 quiesce，也不叫。
+   * 一次账号交接做完了，成没成都叫（在 onChanged 之后，这时已经不忙了）。quiesce 叫停的东西
+   * 账号最后没换成时据此接着做（付款窗口，payment-window.ts 的 resume）。因忙或预先验证没过而没进入交接的不叫。
    */
   onTransitionSettled?(): void
   /**
@@ -73,6 +75,8 @@ export interface RealmAccountService {
   readonly client: RelayBackendClient
   getSiteId(): RealmAccountSiteId
   assertReady(): void
+  /** 仅供身份操作互斥。验证目标期间，当前账号的业务照常走 assertReady。 */
+  isTransitioning?(): boolean
   getPublicClient(siteId: RealmAccountSiteId): RelayBackendClient
   /**
    * expectedUserId：「重新登录」要登回的是哪个账号。登上的不是它就在采用之前拒绝（OTHER_ACCOUNT），
@@ -137,6 +141,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
   let active: RuntimeHandle
   let revision = 0
   let busy = false
+  let verifyingAt: number | null = null
   let quiescing = false
   let notifyPending = false
   let prepareDeadline = 0
@@ -174,6 +179,9 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
   }
   function assertReady(): void {
     if (busy) throw new RealmAccountError('BUSY')
+  }
+  function isTransitioning(): boolean {
+    return busy || verifyingAt !== null
   }
   function metadata(handle = active) {
     return { siteId: handle.siteId, realmId: realmForExplicitSite(handle.siteId), capabilities: handle.client.capabilities,
@@ -325,23 +333,36 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     return migration
   }
 
-  async function transition<T>(operation: () => Promise<T>, recoverForLogin = false): Promise<T> {
-    if (busy) throw new RealmAccountError('BUSY')
+  function beginHandoff(): void {
+    // 预先验证只阻止另一笔身份变动。期间原账号若已失效，迟到的候选不能再接管。
+    if (verifyingAt !== null && verifyingAt !== revision) throw new RealmAccountError('STALE')
     advance()
+    verifyingAt = null
     busy = true
     quiescing = true
+  }
+  async function drain(): Promise<void> {
+    prepareDeadline = Date.now() + prepareTimeoutMs
+    await prepare(options.quiesce)
+    // A previous failed refresh write must not permanently prevent a new
+    // login after the OS storage service becomes available again.
+    await active.persistence.catch(() => undefined)
+    quiescing = false
+  }
+  async function transition<T>(operation: () => Promise<T>, kind: 'login' | 'switch' | 'other' = 'other'): Promise<T> {
+    if (isTransitioning()) throw new RealmAccountError('BUSY')
+    if (options.verifyBeforeSwitch && kind !== 'other' && active.saved && active.client.getSessionState().authenticated) {
+      verifyingAt = revision
+    } else {
+      beginHandoff()
+    }
     try {
       // Only an explicit login without an active identity may replace an
       // unreadable vault. Startup and account switching must preserve it.
-      if (recoverForLogin && active.saved === null && !active.client.getSessionState().authenticated
+      if (kind === 'login' && active.saved === null && !active.client.getSessionState().authenticated
         && await options.vault.recoverUnreadable()) migration = undefined
       await migrateLegacy()
-      prepareDeadline = Date.now() + prepareTimeoutMs
-      await prepare(options.quiesce)
-      // A previous failed refresh write must not permanently prevent a new
-      // login after the OS storage service becomes available again.
-      await active.persistence.catch(() => undefined)
-      quiescing = false
+      if (busy) await drain()
       // 等手头的活收尾和这一次账号请求各算各的期限（0.2.25 总单第 72 项，11-18 复核 D25）：以前
       // 共用一段，收尾等了 27 秒，登录只剩 3 秒，服务器 5 秒后登上了，这边却先报了超时。账号请求
       // 照样可能超出自己那一段：那时不掐断请求（掐断也证明不了服务器没登上，还丢了唯一能找到这次
@@ -350,11 +371,14 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
       prepareDeadline = Date.now() + prepareTimeoutMs
       return await operation()
     } finally {
-      busy = false
-      quiescing = false
-      if (notifyPending) { notifyPending = false; changed() }
-      // Same as changed(): a host callback cannot undo or fail the transition that already ended.
-      try { options.onTransitionSettled?.() } catch { /* the transition result stands */ }
+      verifyingAt = null
+      if (busy) {
+        busy = false
+        quiescing = false
+        if (notifyPending) { notifyPending = false; changed() }
+        // Same as changed(): a host callback cannot undo or fail the transition that already ended.
+        try { options.onTransitionSettled?.() } catch { /* the transition result stands */ }
+      }
     }
   }
   async function promote(handle: RuntimeHandle, expected?: RealmSavedAccount, identifier?: string, fresh = false): Promise<void> {
@@ -364,10 +388,16 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     // 所以提交成功后把它注销掉。切换已保存账号、开机恢复用的就是库里那份，不能动。
     // 读不出库里原来那份就不往下写：写了就把它盖掉，那个旧会话再也没人能注销（#476
     // 复核 F05）。这里报错后 login 的 finally 会把刚登上的新会话注销，本机什么都没变。
-    const stored = fresh ? await options.vault.get(saved).catch((error: unknown) => {
-      // 是系统钥匙串没放行还是盘满了，要留着告诉客户。
-      throw error instanceof RealmAccountError && error.code === 'STORAGE' ? error : new RealmAccountError('STORAGE')
+    const stored = fresh ? await options.vault.get(saved, verifyingAt !== null ? 'activate' : undefined).catch((error: unknown) => {
+      // 本机账号数已满、系统钥匙串没放行还是盘满了，要留着告诉客户。
+      if (error instanceof RealmAccountError && (error.code === 'STORAGE' || error.code === 'ACCOUNT_LIMIT')) throw error
+      throw new RealmAccountError('STORAGE')
     }) : null
+    if (verifyingAt !== null) {
+      // 候选已验证、要被覆盖的旧凭据也读到了。现在才停原账号；原子落库仍须等它收尾。
+      beginHandoff()
+      await drain()
+    }
     await options.vault.activate(saved, identifier)
     // No await between durable commit and the synchronous pointer swap.
     const previous = active
@@ -413,6 +443,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
             ...(captured.turnstileToken === undefined ? {} : { turnstileToken: captured.turnstileToken }) }))
         } catch (error) {
           if (error instanceof NewApiTwoFactorRequiredError) {
+            if (verifyingAt !== null && verifyingAt !== revision) throw new RealmAccountError('STALE')
             twoFactor = { siteId, identifier: captured.identifier, flowToken: error.flowToken, expiresAt: error.expiresAt, expectedUserId }
           }
           throw error
@@ -429,7 +460,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
           dispose(candidate)
         }
       }
-    }, true)
+    }, 'login')
   }
   async function completeTwoFactorLogin(code: string): Promise<RealmAccountLoginResult> {
     const pending = twoFactor
@@ -448,6 +479,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
           throw error
         }
         // 服务端这时已经作废了 flow token；后面存本机失败也只能从输密码重来。
+        if (twoFactor !== pending) throw new NewApiTwoFactorExpiredError()
         twoFactor = null
         assertExpectedOwner(result, pending.expectedUserId)
         await promote(candidate, undefined, pending.identifier, true)
@@ -459,7 +491,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
           dispose(candidate)
         }
       }
-    }, true)
+    }, 'login')
   }
   async function logout(): Promise<void> {
     return transition(async () => {
@@ -489,7 +521,12 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     const candidate = createHandle(savedSite(saved))
     try {
       if (!await prepare(() => candidate.restore(saved))) return false
-      await promote(candidate, saved)
+      const verifiedSwitch = verifyingAt !== null
+      try { await promote(candidate, saved) } catch (error) {
+        // 换来的续期凭据已在服务端生效，即使交接没成，下次再切也得用新的那份。
+        if (verifiedSwitch) await keepRotatedCredential(candidate, saved)
+        throw error
+      }
       return true
     } finally { if (active !== candidate) dispose(candidate) }
   }
@@ -635,7 +672,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
       }
       if (!restored) throw new RealmAccountError('SAVED_EXPIRED')
       return session()
-    })
+    }, 'switch')
   }
   async function listSavedAccounts(): Promise<SavedAccountSummary[]> {
     await migrateLegacy()
@@ -643,10 +680,10 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
       origin: entry.origin, userId: Number(entry.userId), username: entry.username, updatedAt: '' }))
   }
   async function removeSavedAccount(id: string): Promise<void> {
-    if (busy) throw new RealmAccountError('BUSY')
+    if (isTransitioning()) throw new RealmAccountError('BUSY')
     await migrateLegacy()
     const saved = await findSaved(id)
-    if (busy || (active.saved && realmOwnerKey(saved) === realmOwnerKey(active.saved))) throw new RealmAccountError('BUSY')
+    if (isTransitioning() || (active.saved && realmOwnerKey(saved) === realmOwnerKey(active.saved))) throw new RealmAccountError('BUSY')
     await options.vault.forget(saved)
     // 本机删掉以后，这份凭据再也没人能用来恢复或注销，服务端那次登录就一直挂在「登录设备」
     // 里，攒到 50 个就登不进了（全面检测 Q11）。所以删成功后拿它注销一次，和重登同一账号覆盖掉
@@ -705,7 +742,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
       }
     },
   })
-  return Object.freeze({ client, getSiteId: () => active.siteId, assertReady, getPublicClient, login, completeTwoFactorLogin, cancelTwoFactorLogin: () => { twoFactor = null }, logout, listSavedAccounts,
+  return Object.freeze({ client, getSiteId: () => active.siteId, assertReady, isTransitioning, getPublicClient, login, completeTwoFactorLogin, cancelTwoFactorLogin: () => { twoFactor = null }, logout, listSavedAccounts,
     switchSavedAccount, removeSavedAccount, restoreActive, onSessionExpired, migrateLegacy,
     hasExpiredRestore: () => expiredRestore,
     restoringAccount: () => restoring ? { ...restoring } : null,

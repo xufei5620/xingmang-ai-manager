@@ -11,7 +11,7 @@ import { Icon } from '../../../ui/Icon'
 import { ScrollArea } from '../../../ui/ScrollArea'
 import { toComposerAttachment, type ChatSession, type ChatSessionState } from '../../chat/chat-session'
 import { unfinishedComposerProps } from '../../chat/composer-props'
-import { describeMissing } from '../../chat/draft-extras'
+import { describeMissing, missingChoiceHint } from '../../chat/draft-extras'
 import { toComposerSkills } from '../../chat/skill-props'
 import { describeMissingProvider, emptyChoice, toSelection } from '../../chat/provider-options'
 import { useTeamworkCreation, type TeamworkStarter } from './start-teamwork'
@@ -53,6 +53,9 @@ export function TeamworkStart({ chat, state, entrance, back, onOpenAgents }: Tea
   useLayoutEffect(() => chat.leaveProject(), [chat])
   const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
   const missing = describeMissing(state.homeMissing)
+  const blockedBy = starting ? '正在创建分工' : state.creating ? '正在新建对话' : catalogBlocks[catalog]
+    ?? (missing ? missingChoiceHint : undefined)
+    ?? (homeAttachments.length > 0 ? '多 AI 分工暂不支持附件' : homeSkills.length > 0 ? '多 AI 分工暂不支持使用技能' : undefined)
 
   return (
     <div className="page-surface teamwork-start">
@@ -78,7 +81,7 @@ export function TeamworkStart({ chat, state, entrance, back, onOpenAgents }: Tea
               selection={toSelection(provider, choices[providerId] ?? emptyChoice, null, notices[providerId])}
               folders={folders}
               folderId={folderId}
-              sendBlockedBy={starting ? '正在创建分工' : catalogBlocks[catalog] ?? (homeAttachments.length > 0 ? '多 AI 分工暂不支持附件' : homeSkills.length > 0 ? '多 AI 分工暂不支持使用技能' : undefined)}
+              sendBlockedBy={blockedBy}
               footer={(
                 <>
                   {recovery && <div className="composer-notice">上次提交的分工<Button variant="quiet" small onClick={recovery.restore}>{recovery.label}</Button></div>}

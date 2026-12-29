@@ -22,6 +22,14 @@ function pendingSend(patch: Partial<FirstRunPendingSendSnapshot>): FirstRunPendi
 }
 
 describe('reading the install state', () => {
+  it.each([
+    ['sign-in', '请先登录', '去登录'], ['topup', '余额不足', '去充值'],
+  ] as const)('shows the %s action instead of another installation attempt', (actionHint, title, label) => {
+    const state = installState({ phase: 'failed', failureKind: 'unknown', actionHint, customerMessage: '请先处理账号。' })
+    const view = readInstallView(state, false)
+    expect(describeInstall(view!, 'Codex', 'windows')).toMatchObject({ title, actions: [{ id: actionHint, label }] })
+  })
+
   it('passes the host problem code only for a failed installation and never derives it from the message', () => {
     const problemCode = 'P01-ds-dl-cut'
     const failed = installState({ phase: 'failed', failureKind: 'network', customerMessage: '网络连接中断' })

@@ -71,8 +71,11 @@ export interface UiDomainHostParts {
   readonly systemService: SystemService
   /** 首页和对话页用的那一份对话服务，不要另建。经典界面里是 null。换账号时先停它、先换它，再轮到各领域。 */
   readonly nativeChat: NativeChatService | null
-  /** 仅确认是默认工作区时返回 null。项目失效、对话找不到或换了账号均抛错。 */
-  resolveConversationWorkspace?(conversationId: string, providerId: 'codex' | 'claude'): Promise<string | null>
+  /**
+   * 仅确认是默认工作区时返回 null。项目失效、对话找不到或换了账号均抛错。
+   * 没有对话服务的写 undefined，不能省：省了编译不报，从对话里「打开原版」就一直打不开（M88 真机查出）。
+   */
+  readonly resolveConversationWorkspace: ((conversationId: string, providerId: 'codex' | 'claude' | 'dsh') => Promise<string | null>) | undefined
   /** 上面那一份从换账号里恢复好了没有。没好就去读、去发，只会得到「账号已切换」。平时立刻回，没登录时一直等到登录好。 */
   readonly whenChatReady: () => Promise<void>
   /**
@@ -157,6 +160,11 @@ export interface UiDomainActiveWork {
   readonly count: number
   /** 停下来钱可能已经扣了的写 true，退出时多提醒一句。必须写，免得忘了写就少提醒。 */
   readonly mayCost: boolean
+  /**
+   * `count` 里有几项不随账号停：换账号、退出登录以后照样做完，例如装到一半的工具。
+   * 不写就是全都会停。只管换账号、退出登录那两句提示，关掉软件时一样都会断。
+   */
+  readonly keepsRunning?: number
   /** 客户写好的消息，不是在做的任务：`unsent` 退出就没了；`maybe-sent` 可能已经发出，不能叫他重发。 */
   readonly message?: 'unsent' | 'maybe-sent'
   /** 客户做好了、还没存上的东西，退出就没了。`label` 是它叫什么，例如「画布」。 */

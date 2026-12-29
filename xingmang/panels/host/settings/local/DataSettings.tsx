@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import type { UiResult } from '../../../../core/common'
 import type { UiStorageUsage, UiToolBackup, UiToolBackupList } from '../../../../core/device-data-contract'
 import type { ToolBackup } from '../../../pages/settings/BackupDialog'
@@ -6,7 +6,9 @@ import { DataPage, type StorageSegment, type StorageUsage } from '../../../pages
 import { settingsSections } from '../../../app/settings'
 import { StorageFolderSection } from '../../../pages/storage/StorageFolderSection'
 import type { SettingsActionResult } from '../../../pages/settings/use-settings-action'
+import { Dialog } from '../../../ui/Dialog'
 import { resolveProviderLogo } from '../../chat/provider-options'
+import { HostLogsPage } from '../../pages/HelpHostPage'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle, useLoaded } from '../use-loaded'
 import { SettingsState } from './SettingsState'
@@ -62,8 +64,12 @@ function toActionResult(result: UiResult<unknown, string>): SettingsActionResult
   return result.ok ? { ok: true } : { ok: false, message: result.error.customerMessage }
 }
 
-function DataSettings({ domains, readyDomains, platform, openFeatures, openSection, showToast }: HostSettingsProps<'deviceData' | 'settings' | 'storage'>) {
+type DataDomains = 'deviceData' | 'settings' | 'storage' | 'diagnostics'
+
+function DataSettings({ domains, readyDomains, platform, openFeatures, openSection, showToast }: HostSettingsProps<DataDomains>) {
   const { deviceData } = domains
+  const [showingLogs, setShowingLogs] = useState(false)
+  const logsReady = readyDomains.includes('diagnostics') && openFeatures.has('help')
   const { data: settings, retry: retrySettings, change, savingPrivacy } = useSettings(domains.settings, showToast)
   const loadUsage = useCallback(() => deviceData.getStorageUsage(), [deviceData])
   const loadBackups = useCallback(() => deviceData.listBackups(), [deviceData])
@@ -97,12 +103,16 @@ function DataSettings({ domains, readyDomains, platform, openFeatures, openSecti
     return toActionResult(result)
   }
 
-  async function openLogs() {
-    const result = await settle(() => deviceData.openLogs())
-    if (!result.ok) showToast({ text: result.error.customerMessage })
+  function openLogs() {
+    if (!logsReady) return showToast({ text: '运行日志暂时无法查看，请重新打开星芒后再试' })
+    setShowingLogs(true)
   }
 
-  return (
+  function closeLogs() {
+    setShowingLogs(false)
+  }
+
+  const page = (
     <DataPage
       storage={usage.data.status === 'ready' ? toStorageUsage(usage.data.value) : null}
       storageFailure={usage.data.status === 'failed' ? usage.data.message : undefined}
@@ -127,10 +137,24 @@ function DataSettings({ domains, readyDomains, platform, openFeatures, openSecti
       usageUnavailable={settings.value.unavailable.includes('shareUsageStatistics')}
       onCleanUp={cleanUp}
       onPrivacyChange={change}
-      onOpenLogs={() => void openLogs()}
+      onOpenLogs={openLogs}
       backupHandlers={{ onRestore: restore, onBackUpNow: async () => toActionResult(await settle(() => deviceData.createBackup())) }}
     />
   )
+
+  // 保留设置里的草稿和搜索位置，不必为了查看日志先离开当前页面。
+  return (
+    <>
+      {page}
+      {showingLogs && logsReady && (
+        <Dialog label="运行日志" width={1040} onClose={closeLogs}>
+          <div style={{ position: 'relative', container: 'xm-main / size', height: 'min(720px, 100cqb - 64px)' }}>
+            <HostLogsPage domains={domains} back={{ label: settingsSections.privacy.label, onBack: closeLogs }} showToast={showToast} />
+          </div>
+        </Dialog>
+      )}
+    </>
+  )
 }
 
-export const dataSettings = defineSettingsPage<'deviceData' | 'settings' | 'storage'>({ section: 'privacy', requires: ['deviceData', 'settings'], Page: DataSettings })
+export const dataSettings = defineSettingsPage<DataDomains>({ section: 'privacy', requires: ['deviceData', 'settings'], Page: DataSettings })

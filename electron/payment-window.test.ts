@@ -11,10 +11,12 @@ import { createPaymentController } from '../xingmang/panels/host/settings/billin
 import { createAccountWorkGate } from './account-work-gate'
 import { createBillingAdapter } from './adapters/billing'
 import type { BillingPaymentStore, StoredPayment } from './adapters/billing-payment-store'
+import { openSubscriptionCheckout, openTopupCheckout } from './billing-checkout'
 import { classifyNetworkFailure } from './network-failure'
 import type { NewApiPaymentForm, NewApiTopupInfo, NewApiTopupOrderStatus } from './new-api-client'
 import { createPaymentOrderStatusReader } from './payment-status-reader'
 import { RealmAccountError } from './realm-account'
+import type { RelayTopupCheckout } from './relay-backend'
 import {
   PaymentCheckoutRejected,
   applyPageProxyMode,
@@ -58,7 +60,7 @@ function paymentForm(overrides: Partial<NewApiPaymentForm> = {}): NewApiPaymentF
 const alipayAppLaunchUrl = 'alipays://platformapi/startapp?saId=10000007&clientVersion=3.7.0.0718&qrcode=https%3A%2F%2Fqr.alipay.com%2Ffake'
 const weixinAppLaunchUrl = 'weixin://wxpay/bizpayurl?pr=fake'
 
-function createHarness(loadError?: Error, terminalSnapshot = '', options: Pick<PaymentWindowControllerOptions, 'createOrderStatusReader' | 'iconPath' | 'proxyMode'> = {}) {
+function createHarness(loadError?: Error, terminalSnapshot = '', options: Pick<PaymentWindowControllerOptions, 'createOrderStatusReader' | 'iconPath' | 'proxyMode' | 'packageSite'> = {}) {
   const windowEvents = new Map<string, (...args: any[]) => void>()
   const webContentsEvents = new Map<string, (...args: any[]) => void>()
   const sessionEvents = new Map<string, (...args: any[]) => void>()
@@ -302,13 +304,95 @@ describe('payment window title', () => {
       .toBe('安全支付 - 星芒AI（当前网页：xn--fsqu00a.xn--0zwm56d）')
   })
 
-  it('keeps the plain title for our own sites, the drawn QR page and unparsable addresses', () => {
+  it('keeps the plain title for the package site, the drawn QR page and unparsable addresses', () => {
+    expect(buildPaymentWindowTitle('https://api.solov.cc/payment/return', 'api')).toBe('安全支付 - 星芒AI')
     for (const url of [
       'https://xm.solov.cc/console/topup',
-      'https://api.solov.cc/payment/return',
       'data:text/html;charset=utf-8,%3Ctitle%3E',
       'not a url',
     ]) expect(buildPaymentWindowTitle(url)).toBe('安全支付 - 星芒AI')
+  })
+})
+
+describe.each([
+  [undefined, 'xm', 'api'],
+  ['xm', 'xm', 'api'],
+  ['api', 'api', 'xm'],
+] as const)('payment isolation for package %s', (packageSite, own, other) => {
+  const account = `https://${own}.solov.cc`
+  const foreign = `https://${other}.solov.cc`
+
+  it('only hides the host of the exact package origin', () => {
+    expect(buildPaymentWindowTitle(`${account}/return`, packageSite)).toBe('安全支付 - 星芒AI')
+    for (const origin of [foreign, `${account}:8443`]) {
+      expect(buildPaymentWindowTitle(origin, packageSite)).toBe(`安全支付 - 星芒AI（当前网页：${new URL(origin).host}）`)
+    }
+  })
+
+  it('only grants the package origin and the provider for GET and POST with random return paths', () => {
+    const provider = 'https://pay.example.com'
+    const url = validatePaymentUrl(`${provider}/checkout`, packageSite)
+    const form = validatePaymentForm(paymentForm(), packageSite)
+    for (const checkout of [url, form]) {
+      expect([...checkout.allowedOrigins]).toEqual([account, provider])
+      fc.assert(fc.property(fc.string(), (path) => {
+        const suffix = `/payment/return?q=${encodeURIComponent(path)}`
+        return isAllowedPaymentNavigationUrl(account + suffix, checkout.allowedOrigins)
+          && !isAllowedPaymentNavigationUrl(foreign + suffix, checkout.allowedOrigins)
+      }))
+    }
+  })
+
+  it.each(['form', 'url', 'qr'])('isolates %s callbacks, redirects, popups and committed titles', async (kind) => {
+    const harness = createHarness(undefined, '', { packageSite })
+    if (kind === 'form') await harness.controller.open(paymentForm())
+    else if (kind === 'url') await harness.controller.openUrl('https://openapi.alipay.com/gateway.do')
+    else await harness.controller.openQrCode(qrPayment())
+
+    for (const name of ['will-navigate', 'will-redirect']) {
+      const navigate = harness.webContentsEvents.get(name)!
+      const allowed = { preventDefault: vi.fn() }
+      navigate(allowed, `${account}/payment/return`)
+      if (kind === 'form') navigate(allowed, 'https://pay.example.com/result')
+      if (kind === 'url') navigate(allowed, 'https://excashier.alipay.com/result')
+      expect(allowed.preventDefault).not.toHaveBeenCalled()
+      const blocked = { preventDefault: vi.fn() }
+      navigate(blocked, `${foreign}/payment/return`)
+      expect(blocked.preventDefault).toHaveBeenCalledOnce()
+    }
+    const popup = harness.webContents.setWindowOpenHandler.mock.calls[0]![0]
+    expect(popup({ url: account })).toEqual({ action: 'deny' })
+    expect(popup({ url: foreign })).toEqual({ action: 'deny' })
+    expect(harness.onBlockedNavigation).toHaveBeenCalledTimes(3)
+    expect(harness.onBlockedNavigation).toHaveBeenLastCalledWith(foreign)
+    harness.webContentsEvents.get('did-navigate')!({}, account)
+    expect(harness.window.setTitle).toHaveBeenLastCalledWith('安全支付 - 星芒AI')
+    harness.webContentsEvents.get('did-navigate')!({}, foreign)
+    expect(harness.window.setTitle).toHaveBeenLastCalledWith(`安全支付 - 星芒AI（当前网页：${other}.solov.cc）`)
+    harness.controller.destroy()
+  })
+
+  it('keeps checkouts on the package site working through billing prevalidation', async () => {
+    const target = `${account}/payment/checkout`
+    const link = createHarness(undefined, '', { packageSite })
+    await openSubscriptionCheckout({ kind: 'url', url: target, tradeNo: null, expiresAt: null }, link.controller)
+    expect(link.window.loadURL).toHaveBeenCalledWith(target, undefined)
+    expect(link.createWindow).toHaveBeenCalledWith(expect.objectContaining({ title: '安全支付 - 星芒AI' }))
+    link.controller.destroy()
+    const form = createHarness(undefined, '', { packageSite })
+    await openTopupCheckout(paymentForm({ action: target, allowedOrigin: account }), form.controller)
+    expect(form.window.loadURL).toHaveBeenCalledWith(target, expect.objectContaining({ postData: expect.any(Array) }))
+    form.controller.destroy()
+  })
+
+  it('never treats the other account site as a checkout provider', async () => {
+    const harness = createHarness(undefined, '', { packageSite })
+    for (const origin of [foreign, `https://${other}-direct.solov.cc`, `${foreign}.:8443`]) {
+      const action = `${origin}/checkout`
+      await expect(harness.controller.openUrl(action)).rejects.toBeInstanceOf(PaymentCheckoutRejected)
+      await expect(harness.controller.open(paymentForm({ action, allowedOrigin: origin }))).rejects.toBeInstanceOf(PaymentCheckoutRejected)
+    }
+    expect(harness.createWindow).not.toHaveBeenCalled()
   })
 })
 
@@ -817,7 +901,7 @@ describe('authenticated payment order monitoring', () => {
         minTopup: 1, amountOptions: [1], discounts: {}, topupLink: null, creditMultiplier: 1, rechargeFeeRate: 0,
         paymentMethods: [{ name: '支付宝', type: 'alipay', provider: 'epay', currency: 'CNY', color: null, icon: null, minTopup: 1 }],
       }),
-      createTopupPayment: vi.fn(async () => ({ kind: 'qrcode' as const, ...qr })),
+      createTopupPayment: vi.fn(async (): Promise<RelayTopupCheckout> => ({ kind: 'qrcode', ...qr })),
       getTopupOrderStatus: vi.fn<() => Promise<NewApiTopupOrderStatus>>()
         .mockReturnValueOnce(pending.promise).mockRejectedValue(new Error('offline')),
       getBalance: vi.fn(async () => ({ quota: 2, usedQuota: 0, quotaPerUnit: 1, quotaDisplayType: 'USD', usdExchangeRate: 7, displayAmount: 2 })),
@@ -837,14 +921,33 @@ describe('authenticated payment order monitoring', () => {
     harness.onTerminalState.mockImplementation(event => billing.onPaymentTerminal(event))
     if (!billing.paymentService) throw new Error('payments are off')
     const onSettled = vi.fn()
+    const notify = vi.fn()
     const page = createPaymentController({
       payments: billing.paymentService, dismissed: new Map(), readBalance: async () => 2,
-      closePaymentWindow: billing.service.topup.closePaymentWindow, notify: vi.fn(), onKept: vi.fn(), onSettled,
+      closePaymentWindow: billing.service.topup.closePaymentWindow, notify, onKept: vi.fn(), onSettled,
     })
     const disconnect = page.connect()
     const pay = () => page.place(() => billing.service.topup.createTopupPayment({ amount: 1, paymentMethod: 'alipay' }))
-    return { client, harness, billing, page, disconnect, pay, onSettled, readStatus, qr, pending }
+    return { client, harness, billing, page, disconnect, pay, onSettled, notify, readStatus, qr, pending }
   }
+
+  it('asks the customer to check the order instead of reporting an expired unnumbered QR as open', async () => {
+    const { client, harness, billing, page, disconnect, pay, notify, readStatus, qr } =
+      expiringQrCheckout({ read: async () => [], write: async () => undefined })
+    try {
+      client.createTopupPayment.mockResolvedValueOnce({ kind: 'qrcode', ...qr, tradeNo: null, expiresAt: new Date().toISOString() })
+      await pay()
+      expect(notify).toHaveBeenCalledExactlyOnceWith('无法打开付款页面，请先查看订单状态。')
+      expect(harness.createWindow).not.toHaveBeenCalled()
+      expect(harness.onTerminalState).not.toHaveBeenCalled()
+      expect(readStatus).not.toHaveBeenCalled()
+      expect(page.getState()).toMatchObject({ placing: false, open: false, payment: null })
+    } finally {
+      disconnect()
+      billing.dispose()
+      harness.controller.destroy()
+    }
+  })
 
   it.each(['before', 'after'])('shows the authenticated receipt once when the customer retries %s the reply that crossed QR expiry', async retry => {
     vi.setSystemTime(new Date('2026-12-26T10:00:00Z'))
@@ -1164,6 +1267,37 @@ describe('authenticated payment order monitoring', () => {
     expect(harness.onTerminalState).toHaveBeenLastCalledWith({ status: 'success', tradeNo: 'sub2-qr-1' }, afterClose)
   })
 
+  it.each(['image', 'proxy', 'load'])('does not claim an unnumbered QR opened when it expires during %s preparation', async step => {
+    const reader = vi.fn()
+    const harness = createHarness(undefined, '', { createOrderStatusReader: reader })
+    const started = deferred<void>()
+    const pending = deferred<undefined>()
+    const pause = () => {
+      started.resolve()
+      return pending.promise
+    }
+    if (step === 'image') vi.mocked(QRCode.toDataURL).mockImplementationOnce(async () => {
+      await pause()
+      return 'data:image/png;base64,AA=='
+    })
+    else if (step === 'proxy') harness.session.setProxy.mockImplementationOnce(pause)
+    else harness.window.loadURL.mockImplementationOnce(pause)
+    const expiresAt = new Date(Date.now() + 200).toISOString()
+    const opening = harness.controller.openQrCode({ ...qrPayment(), tradeNo: null, expiresAt })
+    const result = opening.catch((error: unknown) => error)
+    await started.promise
+    await vi.advanceTimersByTimeAsync(200)
+    pending.resolve(undefined)
+    const error = await result
+    expect(error).toBeInstanceOf(Error)
+    expect(error).toMatchObject({ message: expect.stringMatching(/付款码已过期.*核对.*订单/) })
+    expect(reader).not.toHaveBeenCalled()
+    expect(harness.controller.isOpen()).toBe(false)
+    expect(harness.window.show).not.toHaveBeenCalled()
+    if (step === 'image') expect(harness.createWindow).not.toHaveBeenCalled()
+    if (step !== 'load') expect(harness.window.loadURL).not.toHaveBeenCalled()
+  })
+
   it('does not load a QR page that expired during proxy setup', async () => {
     const harness = createHarness()
     const expiry = Date.now() + 125
@@ -1300,6 +1434,53 @@ describe('authenticated payment order monitoring', () => {
 
 describe('payment page opening', () => {
   beforeEach(() => vi.useFakeTimers())
+
+  it.each(['proxy', 'load'])('returns on close during a stalled %s and keeps following the same order once', async step => {
+    const reader = vi.fn(async (): Promise<NewApiTopupOrderStatus> => 'success')
+    const harness = createHarness(undefined, '', { createOrderStatusReader: () => reader })
+    const started = deferred<void>()
+    const pending = deferred<undefined>()
+    const pause = () => {
+      started.resolve()
+      return pending.promise
+    }
+    if (step === 'proxy') harness.session.setProxy.mockImplementationOnce(pause)
+    else harness.window.loadURL.mockImplementationOnce(pause)
+    const settled = vi.fn()
+    const opening = harness.controller.open(paymentForm()).then(settled)
+    await started.promise
+    harness.controller.close()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(settled).toHaveBeenCalledOnce()
+    expect(harness.onTerminalState).toHaveBeenCalledExactlyOnceWith(
+      { status: 'closed', tradeNo: 'XM-20260815-1', confirming: true }, inWindow,
+    )
+    pending.reject(new Error('ERR_ABORTED'))
+    await opening
+    await vi.advanceTimersByTimeAsync(5_000)
+    if (step === 'proxy') expect(harness.window.loadURL).not.toHaveBeenCalled()
+    expect(harness.window.show).not.toHaveBeenCalled()
+    expect(reader).toHaveBeenCalledOnce()
+    expect(harness.onTerminalState).toHaveBeenCalledTimes(2)
+    expect(harness.onTerminalState).toHaveBeenLastCalledWith({ status: 'success', tradeNo: 'XM-20260815-1' }, afterClose)
+  })
+
+  it('keeps a close with confirmation authoritative when navigation aborts in the same turn', async () => {
+    const harness = createHarness(undefined, '', { createOrderStatusReader: () => async () => 'success' })
+    const load = deferred<void>()
+    harness.window.loadURL.mockReturnValueOnce(load.promise)
+    const opening = harness.controller.open(paymentForm())
+    await vi.advanceTimersByTimeAsync(0)
+    expect(harness.window.loadURL).toHaveBeenCalledOnce()
+    load.reject(new Error('ERR_ABORTED'))
+    harness.window.close()
+    await expect(opening).resolves.toBeUndefined()
+    expect(harness.onTerminalState).toHaveBeenCalledExactlyOnceWith(
+      { status: 'closed', tradeNo: 'XM-20260815-1', confirming: true }, inWindow,
+    )
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(harness.onTerminalState).toHaveBeenLastCalledWith({ status: 'success', tradeNo: 'XM-20260815-1' }, afterClose)
+  })
 
   it('counts the page as opened once the main frame commits, ignoring a late load failure', async () => {
     const load = deferred<void>()

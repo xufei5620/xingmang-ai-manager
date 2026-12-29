@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
 /** 正式入口用的假主程序：连着一个邮箱，登录着谁由用例换。不联网。`refusal` 是还没连邮箱，一连就这样回，`code` 是哪一类。 */
-function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJECTED', holdConnection = false } = {}) {
+function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJECTED', holdConnection = false, updateReady = false, holdMailCard = false } = {}) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const fixtures = () => import('/xingmang/panels/fixtures/mail.ts')
@@ -12,13 +12,14 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
   })
   const sessionOf = (userId, sessionRevision) => ({
     authenticated: true, sessionRevision, lease: { siteId: 'xm', userId, sessionRevision }, account: { userId, username: `member-${userId}`, displayName: `客户 ${userId}`, group: 'default' },
-    restoring: null, expiredNotice: null, pendingTwoFactor: null, pendingNewPasswordSetup: false, sessionOnly: false, capabilities: { accountKind: 'xingmang' },
+    restoring: null, expiredNotice: null, pendingTwoFactor: null, pendingNewPasswordSetup: false, sessionOnly: false, capabilities: { accountKind: 'xingmang', supportsSavedAccountSwitch: true },
   })
   const mailCalls = []
   window.mailCalls = mailCalls
   /** 交给主程序去连的，不记授权码。 */
   const mailConnections = []
   window.mailConnections = mailConnections
+  window.mailPages = []
   let connected
   let loseNextState = false
   const mail = new Proxy(service({
@@ -29,10 +30,15 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
         throw new Error('Lost state reply')
       }
       const { mailState } = await fixtures()
-      if (connected) return ok({ ...mailState, enabled: false, mailboxes: [connected], reports: [], reminders: [], nextRunAt: null })
+      if (connected) return ok({ ...mailState, enabled: false, mailboxes: [connected], reports: [], reminders: [], nextRunAt: null, settingsLost: Boolean(window.mailSettingsLost) })
       return ok(agreed && refusal === null ? mailState : { ...mailState, enabled: false, reports: [], reminders: [], nextRunAt: null, ...(refusal === null ? {} : { mailboxes: [], aiOptions: [] }) })
     },
-    connectMailbox: async ({ providerId, address }) => {
+    openWebmail: async (input) => {
+      window.mailPages.push(input)
+      return ok(null)
+    },
+    connectMailbox: async ({ providerId, address, credential }) => {
+      window.mailCodeNormalized = credential === 'abcdefghijklmnop'
       mailConnections.push(`${providerId} ${address}`)
       const outcome = holdConnection && await new Promise((resolve) => { window.finishConnection = resolve })
       if (outcome === true || outcome === 'lost-connected') {
@@ -45,6 +51,12 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
       if (outcome === true) return ok(connected)
       return { ok: false, error: { code, customerMessage: refusal, retryable: false } }
     },
+    disconnectMailbox: async ({ mailboxId }) => {
+      if (!connected || connected.mailboxId !== mailboxId || window.failDisconnect) return { ok: false, error: { code: 'SERVER_ERROR', customerMessage: '未能断开，请重试' } }
+      connected = undefined
+      return ok({ ...(await fixtures()).mailState, enabled: false, mailboxes: [], reports: [], reminders: [], nextRunAt: null })
+    },
+    updateSettings: async ({ blockedKeywords }) => ok({ ...(await fixtures()).mailState.settings, blockedKeywords }),
     getReport: async () => ok((await fixtures()).todayReport),
     readMail: async ({ mailId }) => {
       const { mailBodies, sampleDraft } = await fixtures()
@@ -77,6 +89,17 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
   const appCenter = service({
     subscribe: (listener) => { appListeners.add(listener); return () => appListeners.delete(listener) },
     listApps,
+    async getAppResumeSnapshot({ appId }) {
+      const snapshot = { appId, recentAlerts: [], pendingApprovals: [] }
+      if (appId !== 'mail' || !holdMailCard) return ok(snapshot)
+      return new Promise((resolve) => {
+        window.releaseMailCard = () => resolve(ok({ ...snapshot, mailPendingReplyCount: 3 }))
+        window.updateMailCard = (summary, mailPendingReplyCount) => {
+          const pendingApprovals = summary ? [{ appId, summary }] : []
+          for (const listener of appListeners) listener({ type: 'app-resume-updated', sessionRevision: 1, snapshot: { ...snapshot, pendingApprovals, mailPendingReplyCount } })
+        }
+      })
+    },
     setMyApps: async ({ appIds }) => {
       myAppIds = appIds
       const saved = await listApps()
@@ -87,13 +110,23 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
   window.signInAs = (userId, sessionRevision) => {
     for (const listener of [...accountListeners]) listener({ type: 'session-changed', session: sessionOf(userId, sessionRevision) })
   }
+  const updates = service({
+    subscribe: quiet,
+    getState: async () => ok({ currentVersion: '1.0.0', state: { status: 'ready', version: '1.0.1' }, installNote: null }),
+    install: async () => { window.updateInstalled = true; return ok(null) },
+  })
+  window.mailDraftReports = []
+  const closeWindow = service({
+    subscribe: quiet,
+    reportUnsaved: async (input) => { window.mailDraftReports.push(input); return ok({ noted: true }) },
+  })
   window.xingmangUi = {
     window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
     account: service({ getSession: async () => ok(sessionOf(7, 1)), subscribe: (listener) => { accountListeners.add(listener); return () => accountListeners.delete(listener) } }),
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
     // 续上登录会换成新的一份，跟真的一样。
-    domains: { list: async () => ok({ ready: refusal === null ? ['mail'] : ['mail', 'appCenter'], failed: [] }), forSession: () => ({ mail, appCenter }) },
+    domains: { list: async () => ok({ ready: ['mail', 'closeWindow', ...(refusal === null && !holdMailCard ? [] : ['appCenter']), ...(updateReady ? ['updates'] : [])], failed: [] }), forSession: () => ({ mail, appCenter, updates, closeWindow }) },
   }
 }
 
@@ -272,12 +305,12 @@ export default function register({ check, open, visit }) {
     assert.equal(await page.getByLabel('自定义回复要求').inputValue(), '再客气一点')
   })
 
-  function checkReader(name, run) {
+  function checkReader(name, run, options = {}) {
     check(name, async (shared) => {
       await openMail('应用4_邮件汇报_4今日汇报')
       const page = await shared.context().browser().newPage({ viewport: { width: 1440, height: 900 } })
       try {
-        await page.addInitScript(installFakeHost)
+        await page.addInitScript(installFakeHost, options)
         await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
         const button = (name) => page.getByRole('button', { name, exact: typeof name === 'string' })
         const entry = button('邮件汇报')
@@ -289,6 +322,109 @@ export default function register({ check, open, visit }) {
       }
     })
   }
+
+  async function answerUnsaved(page, label, discard = false) {
+    const question = page.getByRole('dialog', { name: '有没保存的内容' })
+    await question.getByText(label + '还没保存').waitFor()
+    // 防连点的确认按钮画出来半秒后才接受点击。
+    if (discard) await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 600)))))
+    await question.getByRole('button', { name: discard ? '不保存' : '继续编辑' }).click()
+    await question.waitFor({ state: 'detached' })
+  }
+
+  async function expectMailDraftFlag(page, dirty) {
+    const reports = await page.evaluate(() => window.mailDraftReports)
+    // 关窗通道只能看到有没有改动，看不到回复、填空、关键词或邮箱。
+    for (const report of reports) assert.deepEqual(report, { boardCount: 0, ...('mailDraft' in report ? { mailDraft: Boolean(report.mailDraft) } : {}) })
+    assert.equal(reports.at(-1)?.mailDraft ?? false, dirty)
+  }
+
+  checkReader('mail protects edited replies and filled blanks before leaving, but not untouched or restored drafts', async (page, button, calls) => {
+    await button(/订购 40 只茶杯/).click()
+    await button('接受并报价').click()
+    await page.evaluate(() => window.finishDraft(true))
+    const price = page.getByLabel('填写价格')
+    await price.waitFor()
+    await expectMailDraftFlag(page, false)
+    await price.fill('58')
+    await expectMailDraftFlag(page, true)
+    for (const leave of [
+      () => button(/申请将周六课程改到下午/).click(),
+      () => button('汇报设置').click(),
+      () => button('立即更新').click(),
+      () => button('标为已回复').click(),
+      () => page.locator('.mail-panel').getByRole('button', { name: '关闭' }).click(),
+      () => button('首页').first().click(),
+      async () => {
+        await button(/的账号$/).click()
+        await page.getByRole('menuitem', { name: '退出登录' }).click()
+      },
+      async () => {
+        await button(/的账号$/).click()
+        await page.getByTitle('切换账号').click()
+      },
+      () => button('重启更新到 1.0.1').click(),
+    ]) {
+      await leave()
+      await answerUnsaved(page, '邮件回复草稿')
+      assert.equal(await price.inputValue(), '58')
+    }
+    assert.equal(await calls('changeMail'), 0)
+    assert.equal(await calls('runNow'), 0)
+    assert.equal(await page.evaluate(() => Boolean(window.updateInstalled)), false)
+    await price.fill('')
+    await expectMailDraftFlag(page, false)
+    await button('汇报设置').click()
+    await page.getByLabel('添加关键词').waitFor()
+    await page.locator('.xm-column').getByRole('button', { name: /24/ }).first().click()
+    await button(/订购 40 只茶杯/).click()
+    await button('婉拒').click()
+    await page.evaluate(() => window.finishDraft(true))
+    const editor = page.getByRole('textbox', { name: '回复草稿，可编辑' })
+    const original = await editor.textContent()
+    await editor.fill('手改后的回复')
+    await expectMailDraftFlag(page, true)
+    await editor.press('Escape')
+    await answerUnsaved(page, '邮件回复草稿')
+    assert.equal(await editor.textContent(), '手改后的回复')
+    await editor.fill(original)
+    await expectMailDraftFlag(page, false)
+    await editor.press('Escape')
+    await editor.waitFor({ state: 'detached' })
+    assert.equal(await calls('draftReply'), 2)
+  }, { updateReady: true })
+
+  checkReader('mail asks before losing an unadded keyword on internal and host navigation', async (page, button, calls) => {
+    await button('汇报设置').click()
+    const keyword = page.getByLabel('添加关键词')
+    await keyword.fill('合同')
+    await expectMailDraftFlag(page, true)
+    await button('汇报设置').click()
+    assert.equal(await page.getByRole('dialog').count(), 0)
+    for (const leave of [
+      () => page.locator('.mail-add').getByRole('button', { name: 'iCloud' }).click(),
+      () => page.locator('.xm-column').getByRole('button', { name: /24/ }).first().click(),
+      () => button('首页').first().click(),
+    ]) {
+      await leave()
+      await answerUnsaved(page, '邮件过滤关键词')
+      assert.equal(await keyword.inputValue(), '合同')
+    }
+    assert.equal(await calls('updateSettings'), 0)
+    await keyword.press('Enter')
+    await button('移除“合同”').waitFor()
+    await expectMailDraftFlag(page, false)
+    await button('首页').first().click()
+    await keyword.waitFor({ state: 'detached' })
+    assert.equal(await calls('updateSettings'), 1)
+    await button('邮件汇报').click()
+    await keyword.fill('不添加')
+    await page.locator('.mail-add').getByRole('button', { name: 'iCloud' }).click()
+    await answerUnsaved(page, '邮件过滤关键词', true)
+    await page.getByLabel('邮箱地址').waitFor()
+    await expectMailDraftFlag(page, false)
+    assert.equal(await calls('updateSettings'), 1)
+  })
 
   checkReader('mail allows reading a finished draft but blocks a second request until success or failure', async (page, button, calls) => {
     await button(/订购 40 只茶杯/).click()
@@ -359,6 +495,7 @@ export default function register({ check, open, visit }) {
     await button('生成草稿').click()
     await page.getByText('生成中', { exact: true }).waitFor()
     await button('首页').first().click()
+    await answerUnsaved(page, '邮件回复草稿', true)
     await page.locator('.mail-panel').waitFor({ state: 'detached' })
     await button('邮件汇报').click()
     await page.locator('.mail-instruction input:disabled').waitFor()
@@ -395,6 +532,7 @@ export default function register({ check, open, visit }) {
     await page.evaluate(() => window.finishDraft('lost'))
     await page.locator('.mail-reader-foot [role="alert"]').waitFor()
     await button('首页').first().click()
+    await answerUnsaved(page, '邮件回复草稿', true)
     await page.locator('.mail-panel').waitFor({ state: 'detached' })
     await button('邮件汇报').click()
     await page.getByText(/计划为 12 间客房/).waitFor()
@@ -483,6 +621,33 @@ export default function register({ check, open, visit }) {
       await page.evaluate(() => { window.signInAs(7, 4) })
       await openReply()
       assert.equal(await instruction.inputValue(), '')
+    } finally {
+      await page.close()
+    }
+  })
+
+  check('mail card keeps a new warning over a late reply count and clears it on recovery', async (shared) => {
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await page.addInitScript(installFakeHost, { holdMailCard: true })
+      await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
+      await page.locator('.xm-sidebar').getByRole('button', { name: '应用中心' }).click()
+      await page.waitForFunction(() => !!window.updateMailCard)
+      const card = page.getByRole('button', { name: /^打开邮件汇报/ })
+      const warning = '邮件记录读取失败，自动整理已暂停，请检查本机存储后重试'
+      await page.evaluate((text) => window.updateMailCard(text, 3), warning)
+      const notice = card.locator('.app-card-notice.error')
+      await notice.waitFor()
+      assert.equal(await notice.evaluate((element) => element.scrollWidth <= element.clientWidth + 1 && element.scrollHeight <= element.clientHeight + 1), true)
+      await page.evaluate(() => {
+        window.releaseMailCard()
+        return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      })
+      assert.equal(await card.getAttribute('aria-label'), `打开邮件汇报，${warning}`)
+      await page.evaluate(() => window.updateMailCard(null, 2))
+      await page.getByRole('button', { name: '打开邮件汇报，2 封待回复', exact: true }).waitFor()
+      await page.evaluate(() => window.updateMailCard(null, 0))
+      await page.getByRole('button', { name: '打开邮件汇报', exact: true }).waitFor()
     } finally {
       await page.close()
     }
@@ -605,6 +770,55 @@ export default function register({ check, open, visit }) {
     })
   }
 
+  checkGmail('mail setup flags Outlook on blur, clears the warning on edit and submits only the compact code', async (page, address, credential) => {
+    for (const suffix of ['OUTLOOK.COM', 'hotmail.co.uk', 'live.com', 'msn.com']) {
+      await address.fill(`lin@${suffix}`)
+      await address.press('Tab')
+      assert.equal(await address.getAttribute('aria-invalid'), 'true')
+      assert.equal(await page.locator('#mail-address-note').textContent(), '暂不支持 Outlook 邮箱')
+      assert.deepEqual(await page.evaluate(() => window.mailConnections), [])
+      await address.fill('lin@gmail.com')
+      assert.equal(await address.getAttribute('aria-invalid'), 'false')
+    }
+    await credential.fill('abcd-efgh ijkl-\u3000mnop')
+    await credential.press('Enter')
+    await page.waitForFunction(() => typeof window.finishConnection === 'function')
+    assert.equal(await page.evaluate(() => window.mailCodeNormalized), true)
+    await page.evaluate(() => window.finishConnection(false))
+  })
+
+  checkGmail('mail guides switch fixed links by suffix and never forward an address to the browser', async (page, address) => {
+    const links = page.locator('.mail-credential ol button')
+    assert.equal(await links.count(), 2)
+    await links.nth(0).click()
+    await links.nth(1).click()
+    await page.locator('.xm-column').getByRole('button', { name: '163 邮箱' }).click()
+    assert.equal(await links.count(), 3)
+    for (const suffix of ['126.com', 'YEAH.NET', '163.com']) {
+      await address.fill(`lin@${suffix}`)
+      assert.equal(await links.count(), 1)
+      assert.equal(await links.first().textContent(), `前往 mail.${suffix.toLowerCase()}`)
+      await links.first().click()
+    }
+    assert.deepEqual(await page.evaluate(() => window.mailPages), [
+      { providerId: 'gmail', page: 'two-step' }, { providerId: 'gmail', page: 'credential' },
+      { providerId: 'netease', page: 'credential-126' }, { providerId: 'netease', page: 'credential-yeah' },
+      { providerId: 'netease', page: 'credential' },
+    ])
+  })
+
+  checkGmail('mail setup handles invisible address characters and a long formatted paste without reading the clipboard', async (page, address, credential) => {
+    await address.fill('lin\u200b@gmail.co\u200dm')
+    await address.press('Tab')
+    assert.equal(await address.inputValue(), 'lin@gmail.com')
+    await credential.fill(`abcd${' '.repeat(140)}efgh-ijkl mnop`)
+    await page.getByRole('button', { name: '连接', exact: true }).click()
+    await page.waitForFunction(() => typeof window.finishConnection === 'function')
+    assert.deepEqual(await page.evaluate(() => window.mailConnections), ['gmail lin@gmail.com'])
+    assert.equal(await page.evaluate(() => window.mailCodeNormalized), true)
+    await page.evaluate(() => window.finishConnection(false))
+  })
+
   async function beginConnection(page, address, credential) {
     await address.fill('lin@gmail.com')
     await credential.fill('abcdefghijklmnop')
@@ -618,6 +832,80 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await page.evaluate(() => window.mailConnections), connections)
     assert.deepEqual(await page.evaluate(() => [...new Set(window.mailCalls)].sort()), ['connectMailbox', 'getState', 'subscribe'])
   }
+
+  checkGmail('first mailbox setup can disconnect and choose another provider without consent or analysis', async (page, address, credential) => {
+    await beginConnection(page, address, credential)
+    await page.evaluate(() => window.finishConnection(true))
+    await expectPrivacy(page)
+    const replace = page.getByRole('button', { name: '断开并更换邮箱' })
+    const dialog = page.getByRole('dialog', { name: '断开 Gmail' })
+    await replace.click()
+    assert.match(await dialog.textContent(), /a\*\*\*x@gmail\.com/)
+    await page.keyboard.press('Enter')
+    await dialog.waitFor({ state: 'detached' })
+    await expectPrivacy(page)
+    await page.evaluate(() => { window.failDisconnect = true })
+    await replace.click()
+    await dialog.getByRole('button', { name: '断开' }).click()
+    await page.getByText('未能断开，请重试').waitFor()
+    await page.evaluate(() => { window.failDisconnect = false })
+    await replace.click()
+    await dialog.getByRole('button', { name: '断开' }).click()
+    await page.locator('.mail-providers').waitFor()
+    assert.equal(await page.locator('.mail-steps [aria-current]').textContent(), '1选择邮箱')
+    await page.locator('.mail-providers').getByRole('button', { name: 'QQ 邮箱' }).click()
+    assert.equal(await address.inputValue(), '')
+    assert.equal(await page.getByPlaceholder('16 位授权码').inputValue(), '')
+    const calls = await page.evaluate(() => window.mailCalls)
+    assert.equal(calls.filter((call) => call === 'disconnectMailbox').length, 2)
+    assert.deepEqual([...new Set(calls)].sort(), ['connectMailbox', 'disconnectMailbox', 'getState', 'subscribe'])
+  })
+
+  checkGmail('a replacement keyword during setup is protected before consent, disconnect and leaving', async (page, address, credential) => {
+    await beginConnection(page, address, credential)
+    await page.locator('.mail-column-setup').getByRole('button', { name: 'QQ 邮箱' }).click()
+    await page.evaluate(() => { window.mailSettingsLost = true; window.finishConnection(true) })
+    await expectPrivacy(page)
+    const keyword = page.getByLabel('添加关键词')
+    await keyword.fill('报价')
+    for (const name of ['同意并开始', '断开并更换邮箱', '暂不使用']) {
+      await page.getByRole('button', { name }).click()
+      await answerUnsaved(page, '邮件过滤关键词')
+      assert.equal(await keyword.inputValue(), '报价')
+    }
+    await expectPrivacy(page)
+    await page.getByRole('button', { name: '断开并更换邮箱' }).click()
+    await answerUnsaved(page, '邮件过滤关键词', true)
+    await page.getByRole('dialog', { name: '断开 Gmail' }).getByRole('button', { name: '断开' }).click()
+    await page.locator('.mail-providers').waitFor()
+    await expectMailDraftFlag(page, false)
+    assert.deepEqual(await page.evaluate(() => [...new Set(window.mailCalls)].sort()), ['connectMailbox', 'disconnectMailbox', 'getState', 'subscribe'])
+  })
+
+  checkGmail('returning to the same unfinished mailbox keeps the address alone, including while connecting', async (page, address, credential) => {
+    const sidebar = page.locator('.xm-sidebar')
+    async function roundTrip() {
+      await sidebar.getByRole('button', { name: '首页', exact: true }).click()
+      await address.waitFor({ state: 'detached' })
+      await sidebar.getByRole('button', { name: '邮件汇报' }).click()
+      await credential.waitFor()
+      assert.equal(await credential.inputValue(), '')
+    }
+    await address.fill('draft@gmail.com')
+    await credential.fill('abcdefghijklmnop')
+    await roundTrip()
+    assert.equal(await address.inputValue(), 'draft@gmail.com')
+    assert.deepEqual(await page.evaluate(() => window.mailConnections), [])
+    await beginConnection(page, address, credential)
+    await roundTrip()
+    assert.equal(await address.inputValue(), 'lin@gmail.com')
+    await page.evaluate(() => window.finishConnection(false))
+    await page.getByText(/上次连接未成功/).waitFor()
+    await address.clear()
+    await roundTrip()
+    assert.equal(await address.inputValue(), '')
+    assert.deepEqual(await page.evaluate(() => window.mailConnections), ['gmail lin@gmail.com'])
+  })
 
   checkGmail('first mailbox setup resumes at privacy when the connection finished on the home page', async (page, address, credential) => {
     await beginConnection(page, address, credential)
@@ -857,15 +1145,18 @@ export default function register({ check, open, visit }) {
 
   for (const succeeds of [true, false]) {
     checkGmail(`Gmail locks the submitted fields until a delayed ${succeeds ? 'success' : 'failure'}`, async (page, address, credential) => {
-      const paste = page.locator('.mail-connect').getByRole('button', { name: '粘贴' })
+      const hint = page.getByText('按 Ctrl+V（⌘V）粘贴', { exact: true })
       await address.fill('lin@gmail.com')
-      await credential.fill('abcdefghijklmnop')
       await page.evaluate(() => {
+        window.mailClipboardReads = 0
         Object.defineProperty(navigator, 'clipboard', { value: {
-          readText: () => new Promise((resolve) => { window.finishPaste = () => resolve('ponmlkjihgfedcba') }),
+          readText: async () => { window.mailClipboardReads++; throw new Error('denied') },
         } })
       })
-      await paste.click()
+      await hint.click()
+      assert.equal(await credential.evaluate((input) => input === document.activeElement), true)
+      await page.keyboard.insertText('abcdefghijklmnop')
+      assert.equal(await page.locator('.mail-connect').getByRole('button', { name: '粘贴' }).count(), 0)
       const connect = page.getByRole('button', { name: '连接', exact: true })
       if (succeeds) await connect.click()
       else await connect.evaluate((button) => {
@@ -876,9 +1167,11 @@ export default function register({ check, open, visit }) {
       assert.deepEqual(await page.evaluate(() => window.mailConnections), ['gmail lin@gmail.com'])
       assert.equal(await address.isEditable(), false)
       assert.equal(await credential.isEditable(), false)
-      assert.equal(await paste.isDisabled(), true)
+      assert.equal(await hint.isVisible(), true)
       await page.locator('.mail-connect').evaluate((form) => form.requestSubmit())
-      if (succeeds) await page.evaluate(() => window.finishPaste())
+      await credential.focus()
+      await page.keyboard.insertText('ponmlkjihgfedcba')
+      assert.equal(await page.evaluate(() => window.mailClipboardReads), 0)
       assert.equal(await address.inputValue(), 'lin@gmail.com')
       assert.equal(await credential.inputValue(), 'abcdefghijklmnop')
       await page.evaluate((success) => window.finishConnection(success), succeeds)
@@ -886,11 +1179,11 @@ export default function register({ check, open, visit }) {
         await page.getByRole('heading', { name: '隐私过滤' }).waitFor()
       } else {
         await page.getByRole('alert').getByText('授权码不正确', { exact: true }).waitFor()
-        await page.evaluate(() => window.finishPaste())
+        assert.equal(await page.evaluate(() => window.mailClipboardReads), 0)
         assert.equal(await page.getByRole('alert').textContent(), '授权码不正确')
         assert.equal(await address.inputValue(), 'lin@gmail.com')
         assert.equal(await credential.inputValue(), 'abcdefghijklmnop')
-        assert.equal(await paste.isEnabled(), true)
+        assert.equal(await credential.isEditable(), true)
         assert.equal(await credential.evaluate((input) => input === document.activeElement), true)
         await credential.fill('ponmlkjihgfedcba')
         await address.fill('mei@gmail.com')
@@ -909,7 +1202,7 @@ export default function register({ check, open, visit }) {
       await page.locator('.mail-providers').getByRole('button', { name: 'Gmail' }).click()
       const address = page.getByLabel('邮箱地址')
       const credential = page.getByPlaceholder('16 位应用专用密码')
-      const paste = page.locator('.mail-connect').getByRole('button', { name: '粘贴' })
+      const hint = page.getByText('按 Ctrl+V（⌘V）粘贴', { exact: true })
       const connect = page.getByRole('button', { name: '连接', exact: true })
       const question = page.getByText('这个邮箱由 Google 提供吗？', { exact: true })
       const confirm = page.getByRole('button', { name: '是，由 Google 提供' })
@@ -924,7 +1217,8 @@ export default function register({ check, open, visit }) {
       assert.deepEqual(await connections(), [])
       assert.equal(await question.isVisible(), true)
       assert.equal(await credential.count(), 0)
-      assert.equal(await paste.count(), 0)
+      assert.equal(await hint.count(), 0)
+      assert.equal(await page.locator('.mail-connect').getByRole('button', { name: '粘贴' }).count(), 0)
       assert.equal(await connect.isDisabled(), true)
       await page.getByRole('button', { name: '修改地址' }).click()
       assert.equal(await address.evaluate((element) => element === document.activeElement), true)
@@ -932,20 +1226,22 @@ export default function register({ check, open, visit }) {
       assert.equal(await credential.inputValue(), '')
       assert.equal(await credential.evaluate((element) => element === document.activeElement), true)
 
-      // 只改 @ 前面的字再改回来，也要重问。旧的粘贴结果此时才到，不能替客户填上。
-      await credential.fill('abcdefghijklmnop')
+      // 只改 @ 前面的字再改回来，也要重问，不从剪贴板取回旧密码。
       await page.evaluate(() => {
+        window.mailClipboardReads = 0
         Object.defineProperty(navigator, 'clipboard', { value: {
-          readText: () => new Promise((resolve) => { window.finishPaste = () => resolve('abcdefghijklmnop') }),
+          readText: async () => { window.mailClipboardReads++; return 'abcdefghijklmnop' },
         } })
       })
-      await paste.click()
+      await hint.click()
+      await page.keyboard.insertText('abcdefghijklmnop')
+      assert.equal(await credential.inputValue(), 'abcdefghijklmnop')
       await address.fill('mei@company.example')
       assert.equal(await question.isVisible(), true)
       await address.fill('lin@company.example')
       assert.equal(await question.isVisible(), true)
       await confirm.press('Enter')
-      await page.evaluate(() => window.finishPaste())
+      assert.equal(await page.evaluate(() => window.mailClipboardReads), 0)
       assert.equal(await credential.inputValue(), '')
       assert.deepEqual(await connections(), [])
       await credential.fill('abcdefghijklmnop')
@@ -1038,7 +1334,7 @@ export default function register({ check, open, visit }) {
           await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
           await page.locator('.xm-sidebar').getByRole('button', { name: '邮件汇报' }).click()
           await page.locator('.mail-providers').getByRole('button', { name }).click()
-          await page.getByRole('heading', { name: `获取 ${name}` }).waitFor()
+          await page.getByRole('heading', { name: `获取 ${name === '163 邮箱' ? '网易邮箱' : name}` }).waitFor()
           const hidden = await page.evaluate(() => {
             // 从最上面看起，不替客户滚动。
             const view = document.querySelector('.xm-app-content .xm-scroll-view')

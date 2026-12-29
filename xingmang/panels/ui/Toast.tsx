@@ -9,7 +9,7 @@ export interface ToastMessage {
   onAction?(): void
   /** 主按钮之外还能做的另一件事，例如采用群聊版本后的撤销。 */
   secondaryAction?: { label: string; onAction(): void }
-  /** 有下一步要做的提示不能被普通成功消息盖掉。 */
+  /** 重要提示依次展示，带按钮的也排队。普通的“撤销”等操作可以临时插到前面。 */
   important?: boolean
   /** 同一份监听函数代表同一个有效期，到期时连排队的也一起撤回。 */
   until?(remove: () => void): () => void
@@ -48,7 +48,7 @@ export const emptyToastLine: ToastLine = { waiting: [] }
 export function receiveToast(line: ToastLine, message: KeyedToast): ToastLine {
   if (message.signal?.aborted) return line
   const { shown, waiting } = line
-  if (message.actionLabel) return { shown: message, waiting: shown?.important && !shown.actionLabel ? [shown, ...waiting] : waiting }
+  if (message.actionLabel && !message.important) return { shown: message, waiting: shown?.important ? [shown, ...waiting] : waiting }
   if (!shown || (!shown.actionLabel && !shown.important && waiting.length === 0)) return { shown: message, waiting }
   if ([shown, ...waiting].some((toast) => toast.text === message.text && toast.detail === message.detail && toast.until === message.until && toast.important === message.important && toast.signal === message.signal)) return line
   const before = message.important ? waiting.findIndex((item) => !item.important) : -1

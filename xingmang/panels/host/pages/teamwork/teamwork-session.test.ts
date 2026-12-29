@@ -1,11 +1,32 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { TaskRollbackDomainEvent, TaskRollbackPreviewResult, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
+import type { TaskRollbackDomainEvent, TaskRollbackPreviewResult, TaskRollbackRecordSummary, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
 import type { TeamworkEvent, TeamworkSnapshot } from '../../../../core/teamwork-contract'
 import { settle } from '../../fake-bridge'
 import { createTeamworkSession, type TeamworkDomains } from './teamwork-session'
 
 function snapshot(revision: number, change: Partial<TeamworkSnapshot> = {}): TeamworkSnapshot {
   return { teamworkId: 't', conversationId: 'c', revision, status: 'running', ...change } as TeamworkSnapshot
+}
+
+function batch(rollbackRecordId: string, change: Partial<TaskRollbackRecordSummary> = {}): TaskRollbackRecordSummary {
+  return {
+    taskId: 't', rollbackRecordId, scope: 'whole-task', outcome: 'all-succeeded', createdAt: '1',
+    affectedFileChangeIds: ['a'], skippedFileChangeIds: [], recycleBinFileChangeIds: [], failedFiles: [],
+    canRetryFailedFiles: false, canUndoRollback: true, undone: false, undoUnavailableReason: null,
+    undoOutcome: null, undoFailedFiles: [], canRetryUndoFailedFiles: false, ...change,
+  }
+}
+
+function rollbackState(...rollbackHistory: TaskRollbackRecordSummary[]): TaskRollbackSnapshot {
+  return {
+    taskId: 't', projectId: 'p', conversationId: 'c', owner: { siteId: 'xm', userId: 7 }, title: '周报',
+    executedByProviderId: 'codex', executedByDisplayName: 'Codex', taskStatus: 'completed', updatedAt: '1',
+    changedFileCount: 0, rollbackableFileCount: 0, hasCustomerEditsAfterTask: false, ranCommands: false,
+    interrupted: false, interruptionSummary: null, canRollbackWholeTask: false, latestReviewVerdict: null, latestReviewerDisplayName: null,
+    interruptionProgress: { interrupted: false, interruptionReason: null, completedSteps: 1, totalSteps: 1, completedFileCount: 1, plannedFileCount: 1, summary: '' },
+    commandSummary: { ranCommands: false, commandCount: 0, untrackedDiffCount: 0, notice: null },
+    files: [], nonRollbackableExternalItems: [], wholeTaskCannotRollbackReason: null, rollbackHistory, latestReview: null, reviews: [],
+  }
 }
 
 function failedPlan(): TeamworkSnapshot {
@@ -15,21 +36,127 @@ function failedPlan(): TeamworkSnapshot {
   })
 }
 
-async function fixture(teamwork: Partial<TeamworkDomains['teamwork']> = {}, taskRollback: Partial<TeamworkDomains['taskRollback']> = {}) {
+async function fixture(teamwork: Partial<TeamworkDomains['teamwork']> = {}, taskRollback: Partial<TeamworkDomains['taskRollback']> = {}, accountScope = {}) {
   const listeners = new Set<(event: TeamworkEvent) => void>()
   const undoListeners = new Set<(event: TaskRollbackDomainEvent) => void>()
   const notify = vi.fn()
   const domains = {
-    teamwork: { getByConversation: async () => ({ ok: true, data: snapshot(2) }), subscribe: (listener: (event: TeamworkEvent) => void) => { listeners.add(listener); return () => listeners.delete(listener) }, ...teamwork },
+    teamwork: {
+      getByConversation: async () => ({ ok: true, data: snapshot(2) }),
+      listFollowUpDrafts: async () => ({ ok: true, data: [] }),
+      saveFollowUpDraft: async () => ({ ok: true, data: null }),
+      subscribe: (listener: (event: TeamworkEvent) => void) => { listeners.add(listener); return () => listeners.delete(listener) },
+      ...teamwork,
+    },
     taskRollback: { getTaskSnapshot: async () => ({ ok: false, error: { code: 'TASK_NOT_FOUND', customerMessage: '没有' } }), subscribe: (listener: (event: TaskRollbackDomainEvent) => void) => { undoListeners.add(listener); return () => undoListeners.delete(listener) }, ...taskRollback },
   } as unknown as TeamworkDomains
-  const session = createTeamworkSession({ domains, conversationId: 'c', notify })
+  const session = createTeamworkSession({ accountScope, domains, conversationId: 'c', notify })
   const stop = session.start()
   await vi.waitFor(() => expect(session.getState().status).not.toBe('loading'))
   return { session, stop, notify, listeners, undoListeners, emit: (next: TeamworkSnapshot) => { for (const listener of listeners) listener({ type: 'teamwork-updated', sessionRevision: 1, snapshot: next }) } }
 }
 
 describe('teamwork page session', () => {
+  it('delivers a message receipt to the reopened conversation even after the login API changed', async () => {
+    const scope = {}
+    const first = await fixture({}, {}, scope)
+    first.session.changeDraft('只统计已发货')
+    let finish!: () => void
+    const pending = first.session.act('message', async () => {
+      await new Promise<void>((resolve) => { finish = resolve })
+      return { ok: true, data: snapshot(3) }
+    })
+    first.stop()
+    const reopened = await fixture({}, {}, scope)
+    const otherAccount = await fixture()
+    expect(reopened.session.getState().draft).toMatchObject({ sending: true, text: '' })
+    reopened.session.changeDraft('追加地区筛选')
+    const duplicate = vi.fn(async () => ({ ok: true as const, data: snapshot(4) }))
+    expect(await reopened.session.act('message', duplicate)).toBe(false)
+    expect(duplicate).not.toHaveBeenCalled()
+    otherAccount.session.changeDraft('只统计已发货')
+    finish()
+    expect(await pending).toBe(true)
+    expect(reopened.session.getState().snapshot?.revision).toBe(3)
+    expect(reopened.session.getState().draft).toMatchObject({ sending: false, text: '追加地区筛选' })
+    expect(otherAccount.session.getState().snapshot?.revision).toBe(2)
+    expect(otherAccount.session.getState().draft.text).toBe('只统计已发货')
+    expect(first.notify).not.toHaveBeenCalled()
+    reopened.stop()
+    otherAccount.stop()
+  })
+
+  it('uses the saved request id after a restart, consumes a late receipt once and ignores a stale click', async () => {
+    const scope = {}
+    const listFollowUpDrafts = vi.fn<TeamworkDomains['teamwork']['listFollowUpDrafts']>().mockResolvedValue({
+      ok: true, data: [{ conversationId: 'c', clientRequestId: 'from-disk', text: '  昨天没发的  ' }],
+    })
+    const sendMessage = vi.fn<TeamworkDomains['teamwork']['sendMessage']>().mockResolvedValue({ ok: true, data: snapshot(3) })
+    const first = await fixture({ listFollowUpDrafts, sendMessage }, {}, scope)
+    const draft = first.session.getState().draft
+    expect(draft.text).toBe('  昨天没发的  ')
+    const sending = first.session.sendFollowUp('t', draft.requestId)
+    first.stop()
+    expect(await sending).toBe(true)
+    const next = await fixture({ listFollowUpDrafts, sendMessage }, {}, scope)
+    expect(next.session.getState().draft.text).toBe('')
+    next.session.changeDraft('下一句')
+    expect(await next.session.sendFollowUp('t', draft.requestId)).toBe(false)
+    expect(await next.session.sendFollowUp('another', next.session.getState().draft.requestId)).toBe(false)
+    expect(sendMessage).toHaveBeenCalledExactlyOnceWith({ teamworkId: 't', clientRequestId: 'from-disk', text: '昨天没发的' })
+    next.stop()
+  })
+
+  it('keeps a lost follow-up with the same request id and refreshes the current page without resending', async () => {
+    const scope = {}
+    let reject!: (error: Error) => void
+    const sendMessage = vi.fn<TeamworkDomains['teamwork']['sendMessage']>()
+      .mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail }))
+      .mockResolvedValueOnce({ ok: true, data: snapshot(6) })
+    const first = await fixture({ sendMessage }, {}, scope)
+    first.session.changeDraft('核对税率')
+    const { requestId } = first.session.getState().draft
+    const pending = first.session.sendFollowUp('t', requestId)
+    first.stop()
+    const getByConversation = vi.fn<TeamworkDomains['teamwork']['getByConversation']>()
+      .mockResolvedValueOnce({ ok: true, data: snapshot(2) })
+      .mockResolvedValue({ ok: true, data: snapshot(5) })
+    const next = await fixture({ sendMessage, getByConversation }, {}, scope)
+    reject(new Error('gone'))
+    expect(await pending).toBe(false)
+    await vi.waitFor(() => expect(next.session.getState().snapshot?.revision).toBe(5))
+    expect(next.session.getState().draft).toMatchObject({ text: '核对税率', requestId, sending: false })
+    expect(next.session.getState().draft.notice).toContain('未能确认')
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+    expect(await next.session.sendFollowUp('t', requestId)).toBe(true)
+    expect(sendMessage.mock.calls[1]).toEqual(sendMessage.mock.calls[0])
+    expect(next.session.getState().draft.text).toBe('')
+    next.stop()
+  })
+
+  it('keeps both pieces on refusal and saves the restored draft using the renewed API', async () => {
+    const scope = {}
+    const first = await fixture({}, {}, scope)
+    first.session.changeDraft('上一句')
+    let finish!: () => void
+    const pending = first.session.act('message', async () => {
+      await new Promise<void>((resolve) => { finish = resolve })
+      return { ok: false, error: { customerMessage: '任务暂时不能继续' } }
+    })
+    first.stop()
+    const saveFollowUpDraft = vi.fn<TeamworkDomains['teamwork']['saveFollowUpDraft']>().mockResolvedValue({ ok: true, data: null })
+    const next = await fixture({ saveFollowUpDraft }, {}, scope)
+    next.session.changeDraft('后来写的')
+    finish()
+    expect(await pending).toBe(false)
+    const draft = next.session.getState().draft
+    expect(draft.text).toBe('上一句\n后来写的')
+    expect(draft.notice).toContain('任务暂时不能继续')
+    expect(saveFollowUpDraft).toHaveBeenLastCalledWith({ conversationId: 'c', clientRequestId: draft.requestId, text: draft.text })
+    expect(first.notify).not.toHaveBeenCalled()
+    next.stop()
+  })
+
   it('requests just the completed revision and falls back quietly when it cannot be pictured', async () => {
     const picture = { url: 'data:image/webp;base64,UklGRg==', width: 1280, height: 720 }
     const getResultPicture = vi.fn<TeamworkDomains['teamwork']['getResultPicture']>()
@@ -226,6 +353,7 @@ describe('teamwork page session', () => {
 
   it('does one thing once, but does not make an approval wait for a message', async () => {
     const f = await fixture()
+    f.session.changeDraft('改个字')
     let finish!: () => void
     const send = vi.fn(async () => { await new Promise<void>((resolve) => { finish = resolve }); return { ok: true as const, data: snapshot(3) } })
     const approve = vi.fn(async () => ({ ok: true as const, data: snapshot(3) }))
@@ -293,25 +421,79 @@ describe('teamwork page session', () => {
     f.stop()
   })
 
-  it('undoes exactly what was chosen from the list on screen', async () => {
-    const executeRollback = vi.fn(async (_input: unknown) => ({ ok: true, data: { snapshot: { taskId: 't' }, customerNotice: '已撤销 1 项修改' } }))
+  it('closes the undo list when completed work starts again and ignores a late list even after completion', async () => {
+    const preview = { taskId: 't', previewId: 'p' } as TaskRollbackPreviewResult
+    const f = await fixture({}, { previewRollback: async () => ({ ok: true, data: preview }) })
+    f.emit(snapshot(3, { status: 'completed' }))
+    await f.session.openUndo()
+    expect(f.session.getState().preview).toBe(preview)
+    f.emit(snapshot(4))
+    expect(f.session.getState().preview).toBeNull()
+    f.emit(snapshot(5, { status: 'completed' }))
+    const late = f.session.openUndo()
+    f.emit(snapshot(6))
+    f.emit(snapshot(7, { status: 'completed' }))
+    await late
+    expect(f.session.getState().preview).toBeNull()
+    f.stop()
+  })
+
+  it('does not offer a restore or use an earlier successful batch when every file failed', async () => {
+    const record = batch('failed', { canUndoRollback: false, outcome: 'all-failed', affectedFileChangeIds: [] })
+    const rollback = rollbackState(batch('earlier'), record)
+    const undoRollback = vi.fn()
     const f = await fixture({}, {
-      previewRollback: async () => ({ ok: true, data: { previewId: 'p', taskId: 't', rollbackableFiles: [{ fileChangeId: 'a' }, { fileChangeId: 'b' }], nonRollbackableFiles: [] } }),
+      previewRollback: async () => ({ ok: true, data: { previewId: 'p', taskId: 't', rollbackableFiles: [{ fileChangeId: 'a', subsequentAiEdits: [] }] } }),
+      executeRollback: async () => ({ ok: true, data: { record, outcome: 'all-failed', snapshot: rollback, customerNotice: '1 个文件未能撤销' } }),
+      undoRollback,
+    } as never)
+    f.emit(snapshot(3, { status: 'completed' }))
+    await f.session.openUndo()
+    expect(await f.session.undo(['a'])).toEqual({ text: '1 个文件未能撤销', rollbackRecordId: undefined })
+    await f.session.restore('earlier')
+    await f.session.restore('failed')
+    expect(undoRollback).not.toHaveBeenCalled()
+    f.stop()
+  })
+
+  it('never redirects an old restore action after a second undo or after the page closes', async () => {
+    const undoRollback = vi.fn(async () => ({ ok: false as const, error: { code: 'ROLLBACK_CANNOT_BE_UNDONE' as const, customerMessage: '已过期', retryable: false } }))
+    const f = await fixture({}, { undoRollback })
+    f.emit(snapshot(3, { status: 'completed' }))
+    const current = rollbackState(batch('new'))
+    for (const receive of f.undoListeners) receive({ type: 'task-updated', sessionRevision: 1, snapshot: current })
+    await f.session.restore('old')
+    expect(undoRollback).not.toHaveBeenCalled()
+    await Promise.all([f.session.restore('new'), f.session.restore('new')])
+    expect(undoRollback).toHaveBeenCalledExactlyOnceWith({ taskId: 't', rollbackRecordId: 'new' })
+    f.stop()
+    await f.session.restore('new')
+    expect(undoRollback).toHaveBeenCalledTimes(1)
+  })
+
+  it('undoes exactly what was chosen from the list on screen', async () => {
+    const record = batch('selected')
+    const executeRollback = vi.fn(async (_input: unknown) => ({ ok: true, data: { record, outcome: record.outcome, snapshot: rollbackState(record), customerNotice: '已撤销 1 项修改' } }))
+    const f = await fixture({}, {
+      previewRollback: async () => ({ ok: true, data: { previewId: 'p', taskId: 't', rollbackableFiles: [{ fileChangeId: 'a', subsequentAiEdits: [] }, { fileChangeId: 'b', operation: 'created', subsequentAiEdits: [{ laterTaskId: 'later' }] }], nonRollbackableFiles: [] } }),
       executeRollback,
     } as never)
+    f.emit(snapshot(3, { status: 'completed' }))
     await f.session.openUndo()
-    expect(await f.session.undo(['a'])).toBe('已撤销 1 项修改')
+    expect(await f.session.undo(['a'])).toEqual({ text: '已撤销 1 项修改', rollbackRecordId: 'selected' })
     expect(executeRollback.mock.calls[0][0]).toMatchObject({ previewId: 'p', customerFileChoices: [{ fileChangeId: 'a', decision: 'overwrite' }, { fileChangeId: 'b', decision: 'skip' }] })
+    expect(executeRollback.mock.calls[0][0]).toMatchObject({ confirmCascadeLaterAiEdits: false, confirmRecycleBinDelete: false })
     expect(f.session.getState().preview).toBeNull()
   })
 
   it('keeps what the customer changed after an undo when restoring', async () => {
     const undoRollback = vi.fn(async (input: { customerFileChoices?: unknown }) => ({ ok: true, data: input.customerFileChoices ? { executed: true, snapshot: { taskId: 't' }, customerNotice: '已恢复' } : { executed: false, customerModifiedFiles: [{ fileChangeId: 'a' }] } }))
     const f = await fixture({}, {
-      getTaskSnapshot: async () => ({ ok: true, data: { taskId: 't', rollbackHistory: [{ rollbackRecordId: 'r', canUndoRollback: true, undone: false, createdAt: '1' }] } }), undoRollback,
+      getTaskSnapshot: async () => ({ ok: true, data: rollbackState(batch('r')) }), undoRollback,
     } as never)
     await vi.waitFor(() => expect(f.session.getState().rollback).not.toBeNull())
-    await f.session.restore()
+    f.emit(snapshot(3, { status: 'stopped' }))
+    await f.session.restore('r')
     expect(undoRollback).toHaveBeenLastCalledWith({ taskId: 't', rollbackRecordId: 'r', customerFileChoices: [{ fileChangeId: 'a', decision: 'skip' }] })
     expect(f.notify).toHaveBeenCalledWith('1 个文件在撤销后修改过，已保留您的版本')
   })

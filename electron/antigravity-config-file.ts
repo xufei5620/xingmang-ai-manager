@@ -30,6 +30,7 @@ const modelsKey = 'models'
 const maximumConfigBytes = 2 * 1024 * 1024
 // 同 Mac 以前那两个设置文件的名字：报错里的「Antigravity 的设置…」不出新字。
 const label = 'Antigravity 的设置'
+const configChangedMessage = 'Antigravity 的设置已变化，未覆盖新设置，请重试。'
 // 文件在、读得出，可不是一个 JSON 对象：星芒不替它重写，请客户让 Antigravity 自己再存一次（yoyo 12-15「反重力设置提示」）。
 // 以前跟读不出文件是同一句「无法读取 Antigravity 的设置」，客户没有下一步，客服也分不出是哪一种（0.2.27 发版前复查 A2）。
 export const antigravityConfigMalformedMessage = 'Antigravity 的设置文件格式有误，星芒未做改动。请在 Antigravity 中重新保存一次设置后重试。'
@@ -258,8 +259,13 @@ export function sameJsonValue(left: unknown, right: unknown): boolean {
  * 写这一份设置要把文件换成什么：两项都已经一字不差时 null（不写，也不算改写过）。文件里别的键原样，
  * gateway、models 原来在哪个位置还在哪个位置，没有的接在最后。
  */
-export function planAntigravityConfigWrite(current: string | null, environment: AntigravityGatewayEnvironment): string | null {
+export function planAntigravityConfigWrite(
+  current: string | null,
+  environment: AntigravityGatewayEnvironment,
+  canReplace?: (blocks: AntigravityConfigBlocks) => boolean,
+): string | null {
   const config = parseAntigravityConfig(current) ?? {}
+  if (canReplace && !canReplace(antigravityConfigBlocks(config))) throw new Error(configChangedMessage)
   const blocks = buildAntigravityConfigBlocks(environment)
   if (sameJsonValue(config[gatewayKey], blocks.gateway) && sameJsonValue(config[modelsKey], blocks.models)) return null
   config[gatewayKey] = blocks.gateway
@@ -319,18 +325,18 @@ async function replaceConfigText(filePath: string, content: string, beforeReplac
 // 读出来、算好、写下去之间，开着的 Antigravity 可能自己存了一次这个文件（加 sidecars、userSettings，见文件头）。
 // 照先前读到的那份算出来的整份一换名，就把它刚存的冲掉（0.2.27 发版前复查 A4）。所以新内容落到旁边以后、换名之前，
 // 再同步读一遍（中间不让出去，别的程序插不进来）：跟算的时候读到的不一样，这次不换，照最新的那份重算再写。
-// 最后一次不再比、照算好的写：它要是一直在存，等下去也没有头，那就跟以前一样。
+// 有归属或备份要求时最后一次也要核对，宁可请客户重试，也不能盖掉刚换过的网关。
 const rewriteAttempts = 3
 
 class ConfigChangedBeforeReplace extends Error {}
 
 /** 读、照 plan 算出新的整份、写；plan 答 null 是不用写（答 false）。写了答 true。 */
-async function rewriteConfigText(filePath: string, plan: (current: string | null) => string | null): Promise<boolean> {
+async function rewriteConfigText(filePath: string, plan: (current: string | null) => string | null, requireUnchanged = true): Promise<boolean> {
   for (let attempt = 1; ; attempt += 1) {
     const current = await readConfigText(filePath)
     const content = plan(current)
     if (content === null) return false
-    const checked = attempt < rewriteAttempts
+    const checked = requireUnchanged || attempt < rewriteAttempts
     try {
       await replaceConfigText(filePath, content, checked ? function assertUnchanged() {
         if (readSafeUtf8FileSync(filePath, label, maximumConfigBytes) !== current) throw new ConfigChangedBeforeReplace()
@@ -338,6 +344,7 @@ async function rewriteConfigText(filePath: string, plan: (current: string | null
       return true
     } catch (error) {
       if (!(error instanceof ConfigChangedBeforeReplace)) throw error
+      if (attempt >= rewriteAttempts) throw new Error(configChangedMessage)
     }
   }
 }
@@ -355,12 +362,16 @@ export async function readAntigravityConfigFile(options: AntigravityConfigFileOp
  */
 export async function writeAntigravityConfigFile(
   environment: AntigravityGatewayEnvironment,
-  options: AntigravityConfigFileOptions,
+  options: AntigravityConfigFileOptions & { canReplace?: (blocks: AntigravityConfigBlocks) => boolean },
 ): Promise<AntigravityEnvironmentWriteOutcome> {
   assertCompleteAntigravityEnvironment(environment)
   const filePath = antigravityConfigFilePath(options.homeDirectory, options.platform)
   await refusingLinks(filePath, async () => ensureSafeDataDirectory(path.dirname(filePath), label))
-  return await rewriteConfigText(filePath, (current) => planAntigravityConfigWrite(current, environment)) ? 'written' : 'unchanged'
+  const written = await rewriteConfigText(filePath,
+    (current) => planAntigravityConfigWrite(current, environment, options.canReplace),
+    options.canReplace !== undefined,
+  )
+  return written ? 'written' : 'unchanged'
 }
 
 /** 切回官方账号：拿掉星芒写的那份网关（planAntigravityConfigClear），别的不动。没有文件不建。 */

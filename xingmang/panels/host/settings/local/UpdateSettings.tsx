@@ -3,6 +3,7 @@ import type { UiResult } from '../../../../core/common'
 import type { UiUpdateSnapshot, UiUpdateState } from '../../../../core/updates-contract'
 import { UpdatePage, type UpdateState } from '../../../pages/settings/UpdatePage'
 import { useLeaveGuard } from '../../../pages/shared/unsaved-text'
+import { useOpenActions } from '../../open-actions'
 import { describeChangedUpdate } from '../../updates/use-app-update'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle, type Loaded } from '../use-loaded'
@@ -25,6 +26,7 @@ export function toUpdateState(state: UiUpdateState): UpdateState {
 
 function UpdateSettings({ domains, dark, runningTaskCount, showToast }: HostSettingsProps<'updates' | 'settings'>) {
   const { updates } = domains
+  const open = useOpenActions(updates)
   const [update, setUpdate] = useState<Loaded<UiUpdateSnapshot>>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
   /** 最近一次听到的，离开前那几问答完时拿它核对还是不是客户点的那一版。 */
@@ -87,6 +89,7 @@ function UpdateSettings({ domains, dark, runningTaskCount, showToast }: HostSett
       installNote={update.value.installNote}
       onCheck={() => void start(() => updates.check())}
       onDownload={() => void start(() => updates.download())}
+      onOpenDownloadPage={() => void open('download-page', () => updates.openDownloadPage(), (text) => showToast({ text }), '下载页未能打开，请重试')}
       onRestart={() => leave(() => restart(update.value.state))}
       onPreferencesChange={({ downloadAutomatically }) => change({ downloadUpdatesAutomatically: downloadAutomatically })}
     />

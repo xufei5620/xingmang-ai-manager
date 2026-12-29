@@ -66,6 +66,19 @@ describe('mail domain', () => {
     for (const source of [{}, { optionId: 'r1', instruction: '好的' }, { instruction: ' ' }, { instruction: '字'.repeat(201) }]) expect(() => parse('draftReply', { ...ref, source })).toThrow()
   })
 
+  it('accepts only the fixed page names for the chosen provider, never a URL or an address', () => {
+    for (const [providerId, page] of [['netease', 'credential-126'], ['netease', 'credential-yeah'], ['gmail', 'two-step']]) {
+      expect(parse('openWebmail', { providerId, page })).toEqual({ providerId, page })
+      for (const other of ['qq', 'icloud', providerId === 'gmail' ? 'netease' : 'gmail']) {
+        expect(() => parse('openWebmail', { providerId: other, page })).toThrow()
+      }
+      expect(() => parse('openWebmail', { providerId, page, address: 'lin@126.com' })).toThrow()
+    }
+    for (const page of ['credential-126.com', 'https://mail.126.com/', 'credential-yeah/']) {
+      expect(() => parse('openWebmail', { providerId: 'netease', page })).toThrow()
+    }
+  })
+
   it('refuses names and addresses it does not know', () => {
     expect(() => parse('connectMailbox', { ...inputs.connectMailbox, providerId: 'outlook' })).toThrow()
     expect(() => parse('openWebmail', { providerId: 'qq', page: 'https://evil.test' })).toThrow()

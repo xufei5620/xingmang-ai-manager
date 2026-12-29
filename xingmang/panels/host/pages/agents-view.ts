@@ -2,7 +2,7 @@ import type { AgentsSnapshot, AgentToolFailure, AgentToolId, AgentToolSnapshot, 
 import type { DesktopPlatform } from '../../app/types'
 import { agentChatProvider } from '../../pages/agents/agents-state'
 import type { AgentCover, AgentFailure, AgentSource, AgentStatus, AgentTool } from '../../pages/agents/types'
-import { describeFailure, describeInstall, installFailures, toInstallDisk } from '../../pages/first-run/install-copy'
+import { describeFailure, describeInstall, installAccountAction, installFailures, toInstallDisk } from '../../pages/first-run/install-copy'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
 
 interface AgentLook {
@@ -21,6 +21,7 @@ export const agentLooks: Readonly<Record<AgentToolId, AgentLook>> = {
   claude: { name: 'Claude Code', group: 'command-line', logo: 'claude-code', cover: 'claude', official: 'Claude 账号' },
   grok: { name: 'Grok', group: 'command-line', logo: 'grok', cover: 'grok', official: 'xAI 账号' },
   antigravity: { name: 'Antigravity', group: 'command-line', logo: 'antigravity', cover: 'antigravity', official: 'Google 账号' },
+  'deepseek-desktop': { name: 'DeepSeek 桌面版', group: 'desktop', logo: 'deepseek', cover: 'deepseek' },
   'codex-desktop': { name: 'Codex 桌面端', shortName: 'Codex', group: 'desktop', logo: 'openai', cover: 'codex', official: 'ChatGPT 账号' },
   'claude-desktop': { name: 'Claude Desktop', group: 'desktop', logo: 'claude', cover: 'claude', official: 'Claude 账号' },
   workbuddy: { name: 'WorkBuddy', group: 'desktop', logo: 'workbuddy' },
@@ -37,8 +38,12 @@ export function findAgentToolId(chatProviderId: string): AgentToolId | undefined
 }
 
 /** 认得出原因的，标题、说明、按钮都用首页那一份。 */
-function toFailure({ reason, networkTimeout, diskSpace, task, installed, shortLabel, title, detail }: AgentToolFailure, platform: DesktopPlatform): AgentFailure {
+function toFailure({ reason, actionHint, networkTimeout, diskSpace, task, installed, shortLabel, title, detail }: AgentToolFailure, platform: DesktopPlatform, credited: boolean): AgentFailure {
   const kept = installed ? { installed } : {}
+  if (actionHint) {
+    const copy = installAccountAction(actionHint, credited)
+    return { kind: 'failed', shortLabel: copy.title, title: copy.title, detail: copy.detail ?? detail, retryLabel: copy.label, ...kept }
+  }
   if (!reason) return { kind: 'failed', shortLabel, title, detail, retryLabel: '重试', ...kept }
   const copy = reason === 'needs-restart'
     ? describeInstall({ status: 'restart' }, '', platform)
@@ -53,7 +58,7 @@ function toFailure({ reason, networkTimeout, diskSpace, task, installed, shortLa
   }
 }
 
-export function toAgentStatus(status: AgentToolStatus, platform: DesktopPlatform): AgentStatus {
+export function toAgentStatus(status: AgentToolStatus, platform: DesktopPlatform, credited = false): AgentStatus {
   switch (status.kind) {
     case 'checking':
     case 'unknown': return { kind: status.kind }
@@ -67,7 +72,7 @@ export function toAgentStatus(status: AgentToolStatus, platform: DesktopPlatform
       uninstalling: status.task === 'uninstall',
       uncancellable: !status.cancellable,
     }
-    case 'failed': return toFailure(status, platform)
+    case 'failed': return toFailure(status, platform, credited)
     case 'installed': return { kind: 'installed', version: status.version ?? undefined, updateVersion: status.updateVersion ?? undefined }
   }
 }
@@ -82,7 +87,7 @@ function toSources(tool: AgentToolSnapshot, accountLabel: string): AgentSource[]
   })
 }
 
-export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<Record<AgentToolId, readonly string[]>>>, platform: DesktopPlatform): AgentTool[] {
+export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<Record<AgentToolId, readonly string[]>>>, platform: DesktopPlatform, credited?: (toolId: string) => boolean): AgentTool[] {
   return snapshot.tools.map((tool) => {
     const { official: _official, ...look } = agentLooks[tool.id]
     // 型号还没读到时先只列现在用的这个；现在用的不在名单里也照样列出来。
@@ -90,7 +95,8 @@ export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<
     return {
       id: tool.id,
       ...look,
-      status: toAgentStatus(tool.status, platform),
+      status: toAgentStatus(tool.status, platform, credited?.(tool.id)),
+      desktopUnsupported: tool.desktopUnsupported,
       sources: toSources(tool, snapshot.accountLabel),
       configIssue: tool.configIssue,
       sourceId: tool.configIssue ? undefined : tool.source === 'customer-own-credential' ? 'own-key' : tool.source ?? undefined,
@@ -99,7 +105,7 @@ export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<
       modelId: tool.modelId ?? undefined,
       locationLabel: tool.locationLabel ?? undefined,
       canOpenLocation: tool.canOpenLocation,
-      // DeepSeek 只在对话里用，没有自己的终端界面。
+      // DeepSeek 的「打开原版」优先用桌面版，不能固定写成「在终端中打开」。
       canOpenInTerminal: look.group === 'command-line' && agentChatProvider(tool.id) !== undefined && tool.id !== 'deepseek',
       canReinstall: tool.canReinstall,
       canUninstall: tool.canUninstall,
@@ -107,7 +113,7 @@ export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<
   })
 }
 
-/** 九个都是同一种状态：还没读到第一份时是检测中，读不到时是未知，卡片上能点重新检测。 */
+/** 还没读到第一份时是检测中，读不到时是未知，卡片上能点重新检测。 */
 export function blankSnapshot(kind: 'checking' | 'unknown'): AgentsSnapshot {
   return {
     accountLabel: '当前账号',

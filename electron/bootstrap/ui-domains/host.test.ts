@@ -31,6 +31,7 @@ function createFixture(overrides: {
   extraFactories?: Parameters<typeof createUiDomainsHost>[0]['factories']
   definitions?: Parameters<typeof createUiDomainsHost>[0]['definitions']
   accountSessionReady?: Promise<void>
+  resolveConversationWorkspace?: UiDomainEnvironment['resolveConversationWorkspace']
   window?: { isVisible(): boolean; isMinimized(): boolean; isFocused(): boolean }
 } = {}) {
   let lease: UiAccountLease | null = exampleLease()
@@ -69,6 +70,7 @@ function createFixture(overrides: {
     showMainWindow: vi.fn(),
     systemService: {} as never,
       nativeChat: null,
+      resolveConversationWorkspace: overrides.resolveConversationWorkspace,
       whenChatReady: async () => undefined,
       hostedChats: () => null,
     launch: { currentVersion: '1.0.0', hadPriorRun: false, installedRelease: { justUpdated: false, previousVersion: null, notes: null } },
@@ -141,6 +143,15 @@ describe('1.0 UI domains host', () => {
     }))
     fixture.host.dispose()
     expect(fixture.handlers.size).toBe(0)
+  })
+
+  it('hands the conversation folder lookup on to the domains', async () => {
+    // 漏传时每个领域自己的用例都照样绿，只有真客户端里从对话点「打开原版」才打不开（M88）。
+    const resolveConversationWorkspace = vi.fn(async () => '/project/talk')
+    let given: UiDomainEnvironment | undefined
+    const fixture = createFixture({ resolveConversationWorkspace, extra(runtime, environment) { given = environment; return runtime } })
+    expect(await given?.resolveConversationWorkspace?.('talk-1', 'claude')).toBe('/project/talk')
+    fixture.host.dispose()
   })
 
   it('refuses senders other than the main frame of the main window', async () => {

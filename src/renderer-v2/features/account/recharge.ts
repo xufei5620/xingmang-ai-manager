@@ -7,6 +7,7 @@ import type {
   AccountSubscriptionSelf,
   AccountTopupInfo,
   AccountTopupOrdersPage,
+  AccountTopupPaymentInput,
 } from '../../../../electron/ipc-contract'
 import { orderStates, subscriptionStates } from '../../registry/business'
 import { dollars } from '../../business-common'
@@ -33,6 +34,19 @@ export type PaymentKind = 'topup' | 'subscription'
  */
 export function topupPaymentMethods(methods: readonly PaymentMethod[]): PaymentMethod[] {
   return methods.filter((method) => method.provider === 'epay')
+}
+
+/** 只核对客户看到的人民币金额，保留与档位和确认框一致的两位小数。 */
+export function buildTopupPaymentInput(
+  amount: number,
+  method: Pick<PaymentMethod, 'provider' | 'type'>,
+  shownPayable: number | null,
+): AccountTopupPaymentInput {
+  return {
+    amount,
+    paymentMethod: method.type,
+    shownPayable: method.provider === 'epay' && shownPayable !== null ? Number(shownPayable.toFixed(2)) : null,
+  }
 }
 
 /** 历史站试算没有渠道参数，且只计手续费。所有渠道都明确收人民币、这一档没有未知优惠时才可展示。 */

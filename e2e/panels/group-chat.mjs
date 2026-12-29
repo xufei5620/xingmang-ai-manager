@@ -1,17 +1,21 @@
 import assert from 'node:assert/strict'
 
-/** 正式窗口接假主程序。把选好文件夹后的第一次回话留到切完页再给。 */
-function installGroupChatHost() {
+/** 正式窗口接假主程序。新建和追问的回话都可以留到切完页再给。 */
+function installGroupChatHost(withGroup = false) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '当前版本尚未接入' } })) })
   const sample = () => import('/xingmang/panels/fixtures/group-chat.ts')
   const groups = []
+  const ready = withGroup && sample().then(({ groupChatFixtures }) => groups.push(groupChatFixtures.done.groups[0]))
+  const drafts = new Map()
   window.groupStarts = []
+  window.groupFollowUps = []
   const calls = window.groupActions = []
   const groupChat = service({
     subscribe: quiet,
-    getSnapshot: async () => {
+    async getSnapshot() {
+      await ready
       if (location.search === '?adopt-others' && !groups.length) {
         const { groupChatFixtures, groupChatUndrawnFixtures } = await sample()
         const [group] = groupChatUndrawnFixtures.awaiting.groups
@@ -19,6 +23,10 @@ function installGroupChatHost() {
         const codex = group.members.find(member => member.providerId === 'codex')
         const pendingRequest = { ...codex.pendingRequest, approval: { ...codex.pendingRequest.approval, kind: 'command', files: [], command: 'ls', aiPurpose: '查看页面文件' } }
         groups[0] ??= { ...group, members: [claude, { ...codex, pendingRequest, activity: '正在运行命令' }] }
+      }
+      if (location.search === '?two-versions' && !groups.length) {
+        const [group] = (await sample()).groupChatUndrawnFixtures.versionRounds.groups
+        groups.push({ ...group, members: group.members.map((member) => member.providerId === 'codex' ? { ...member, state: 'stopped' } : member) })
       }
       return ok({ lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, groups: [...groups], unreadable: 0 })
     },
@@ -28,7 +36,14 @@ function installGroupChatHost() {
       groups[0] = { ...groups[0], members: [claude, { ...codex, state: 'running', activity: '已拒绝，等待 AI 回复', pendingRequest: null }] }
       return ok(groups[0])
     },
-    previewAdoption: async (input) => ok({ ...input, folderName: '花店', previewId: 'abcdef012345', added: ['index.html'], modified: [], conflicts: [], deletions: [] }),
+    previewAdoption: async (input) => {
+      // 停下的那一家有两版，读清单要等测试放行。
+      if (location.search === '?two-versions') {
+        calls.push(input.version)
+        await new Promise((resolve) => { window.finishAdoptionPreview = resolve })
+      }
+      return ok({ ...input, folderName: '花店', previewId: 'abcdef012345', added: ['index.html'], modified: [], conflicts: [], deletions: [] })
+    },
     adopt: async () => {
       groups[0] = { ...groups[0], adoption: { providerId: 'claude', version: 1, stopOthersId: '012345abcdef' } }
       return ok(groups[0])
@@ -38,6 +53,19 @@ function installGroupChatHost() {
       const [claude, codex] = groups[0].members
       groups[0] = { ...groups[0], members: [claude, { ...codex, state: 'stopped', pendingRequest: null, activity: null }] }
       return ok({ group: groups[0], stopped: ['codex'], unconfirmed: [] })
+    },
+    listFollowUpDrafts: async () => ok(structuredClone([...drafts.values()])),
+    async saveFollowUpDraft(input) {
+      if (input.text || input.attachments.length) drafts.set(input.groupId, structuredClone(input))
+      else drafts.delete(input.groupId)
+      return ok(null)
+    },
+    chooseImages: async () => ok({ images: [{ attachmentId: 'picture2', name: '门头.png', kind: 'image', sizeBytes: 3 }] }),
+    async followUp(input) {
+      window.groupFollowUps.push(input)
+      await new Promise((resolve) => { window.finishGroupFollowUp = resolve })
+      if (drafts.get(input.groupId)?.clientRequestId === input.clientRequestId) drafts.delete(input.groupId)
+      return ok(groups.find((group) => group.groupId === input.groupId))
     },
     listMembers: async () => ok((await sample()).groupChatMembers),
     listFolders: async () => ok([{ folderId: 'flower-shop', name: '花店' }]),
@@ -69,14 +97,18 @@ function installGroupChatHost() {
 export default function register({ check, open, visit }) {
   const openGroupChat = (scenario) => open(`应用3_AI群聊_${scenario}`, '.group-chat-main')
 
+  async function visitGroupHost(page, shared, withGroup = false, search = '') {
+    const origin = new URL(shared.url()).origin
+    await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+    await page.addInitScript(installGroupChatHost, withGroup)
+    await visit(page, `/xingmang/panels/host/index.html${search}`, '.xm-sidebar')
+  }
+
   check('a group approval identifies the task and adoption lets the customer stop only its peers', async (shared) => {
     await openGroupChat('1新建')
-    const origin = new URL(shared.url()).origin
     const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
     try {
-      await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
-      await page.addInitScript(installGroupChatHost)
-      await visit(page, '/xingmang/panels/host/index.html?adopt-others', '.xm-sidebar')
+      await visitGroupHost(page, shared, false, '?adopt-others')
       await page.locator('.xm-sidebar').getByRole('button', { name: /^AI 群聊/ }).click()
       await page.locator('.group-chat-entry').click()
       const owner = page.locator('.group-chat-prompt-owner')
@@ -104,6 +136,34 @@ export default function register({ check, open, visit }) {
       await codex.getByText('已停止', { exact: true }).waitFor()
       assert.deepEqual((await calls()).slice(1), [{ groupId: 'a1b2c3d4e5f6', afterAdoption: '012345abcdef' }])
       await page.locator('.group-chat-card.featured[data-provider="claude"]').waitFor()
+    } finally {
+      await page.close()
+    }
+  })
+
+  check('switching versions while the file list is read adopts what was clicked last', async (shared) => {
+    await openGroupChat('5已完成')
+    const page = await shared.context().browser().newPage({ viewport: { width: 1280, height: 800 } })
+    try {
+      await visitGroupHost(page, shared, false, '?two-versions')
+      await page.locator('.xm-sidebar').getByRole('button', { name: 'AI 群聊' }).click()
+      await page.locator('.group-chat-entry').first().click()
+      const card = page.locator('.group-chat-card[data-provider="codex"]')
+      const dialog = page.getByRole('dialog')
+      const finish = () => page.evaluate(() => { const done = window.finishAdoptionPreview; delete window.finishAdoptionPreview; done() })
+      await card.getByRole('radio', { name: '版本 2' }).click()
+      await card.getByRole('button', { name: '采用第 2 版' }).click()
+      await page.waitForFunction(() => window.finishAdoptionPreview)
+      await card.getByRole('radio', { name: '版本 1' }).click()
+      // 切走以后，先点的那一版读完了也不弹出来。
+      await finish()
+      await page.waitForTimeout(100)
+      assert.equal(await dialog.count(), 0)
+      await card.getByRole('button', { name: '采用第 1 版' }).click()
+      await page.waitForFunction(() => window.finishAdoptionPreview)
+      await finish()
+      await dialog.getByRole('heading', { name: '将 Codex 的第 1 版写入“花店”', exact: true }).waitFor()
+      assert.deepEqual(await page.evaluate(() => window.groupActions), [2, 1])
     } finally {
       await page.close()
     }
@@ -148,12 +208,9 @@ export default function register({ check, open, visit }) {
   for (const away of [false, true]) {
     check(`a group start survives leaving the page when the answer comes ${away ? 'while away' : 'after returning'}`, async (shared) => {
       await openGroupChat('1新建')
-      const origin = new URL(shared.url()).origin
       const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
       try {
-        await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
-        await page.addInitScript(installGroupChatHost)
-        await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
+        await visitGroupHost(page, shared)
         const sidebar = page.locator('.xm-sidebar')
         const entry = sidebar.getByRole('button', { name: /^AI 群聊/ })
         const leave = async () => {
@@ -212,12 +269,9 @@ export default function register({ check, open, visit }) {
 
   check('the host asks again after an undo expires and sends only the confirmed preview id', async (shared) => {
     await openGroupChat('6已采用')
-    const origin = new URL(shared.url()).origin
     const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
     try {
-      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
-      await page.addInitScript(installGroupChatHost)
-      await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
+      await visitGroupHost(page, shared)
       const groupId = await page.evaluate(async () => {
         const { groupChat } = window.xingmangUi.domains.forSession()
         const [group] = (await import('/xingmang/panels/fixtures/group-chat.ts')).groupChatFixtures.adopted.groups
@@ -251,6 +305,58 @@ export default function register({ check, open, visit }) {
       await confirm.click()
       await dialog.getByRole('heading', { name: '已撤销 1 个文件，1 个未撤销' }).waitFor()
       assert.deepEqual(await requests(), [{ groupId, previewId: 'aaaabbbbcccc' }, { groupId, previewId: 'dddd11112222' }])
+    } finally {
+      await page.close()
+    }
+  })
+
+  check('a group follow-up accepted after returning keeps the new words and picture', async (shared) => {
+    await openGroupChat('5已完成')
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await visitGroupHost(page, shared, true)
+      const sidebar = page.locator('.xm-sidebar')
+      const entry = sidebar.getByRole('button', { name: /^AI 群聊/ })
+      const composer = page.locator('.group-chat-composer')
+      const input = composer.locator('textarea')
+      const reopen = async () => {
+        await sidebar.getByRole('button', { name: '首页', exact: true }).click()
+        await composer.waitFor({ state: 'detached' })
+        await entry.click()
+        await input.waitFor()
+      }
+      await entry.click()
+      await page.locator('.group-chat-entry', { hasText: '花店官网' }).click()
+      await input.fill('标题放大')
+      await input.press('Enter')
+      await page.waitForFunction(() => typeof window.finishGroupFollowUp === 'function')
+      await reopen()
+      assert.equal(await input.inputValue(), '')
+      await input.fill('换用这张图')
+      await composer.getByRole('button', { name: '添加附件' }).click()
+      const picture = composer.getByRole('button', { name: '移除 门头.png' })
+      await picture.waitFor()
+      assert.equal(await composer.locator('.composer-send:disabled').count(), 1)
+      await page.evaluate(() => window.finishGroupFollowUp())
+      await composer.locator('.composer-send:enabled').waitFor()
+      await reopen()
+      assert.equal(await input.inputValue(), '换用这张图')
+      assert.equal(await picture.count(), 1)
+      const saved = await page.evaluate(async () => (await window.xingmangUi.domains.forSession().groupChat.listFollowUpDrafts()).data)
+      assert.deepEqual(saved.map(({ text, attachments }) => [text, attachments.map(({ name }) => name)]), [['换用这张图', ['门头.png']]])
+      assert.deepEqual(await page.evaluate(() => window.groupFollowUps.map(({ text }) => text)), ['标题放大'])
+      // 只问一家：换页回来还是那一家，按一次只交给它。
+      const chosen = () => composer.locator('[role="checkbox"][aria-checked="true"]').evaluateAll((ticks) => ticks.map((tick) => tick.getAttribute('aria-label')))
+      while ((await chosen()).length > 1) await composer.locator('[role="checkbox"][aria-checked="true"]').last().click()
+      const only = await chosen()
+      assert.equal(only.length, 1)
+      await reopen()
+      assert.deepEqual(await chosen(), only)
+      await input.press('Enter')
+      await page.waitForFunction(() => window.groupFollowUps.length === 2)
+      const [everyone, one] = await page.evaluate(() => window.groupFollowUps.map(({ providerIds }) => providerIds.length))
+      assert.ok(everyone > 1)
+      assert.equal(one, 1)
     } finally {
       await page.close()
     }

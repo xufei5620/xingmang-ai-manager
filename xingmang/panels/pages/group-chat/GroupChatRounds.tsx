@@ -1,11 +1,12 @@
 import { useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import type { GroupChatMemberState, GroupChatMemberView, GroupChatRoundView, GroupChatView } from '../../../core/group-chat-contract'
-import { Button, IconButton } from '../../ui/controls'
+import { Button, IconButton, SettlingButton } from '../../ui/controls'
 import { PendingTag } from '../../ui/marks'
 import { ProviderBadge } from '../../ui/ProviderLogo'
 import { ScrollArea } from '../../ui/ScrollArea'
+import { useSubmitOnceSettled } from '../../ui/use-submit-once'
 import { UserBubble } from '../conversation/Bubbles'
-import { describeUnfinished, isBusy, logoOf, needsRoundRead } from './group-chat-state'
+import { describeUnfinished, isBusy, logoOf, needsRoundRead, noticeSettleMs } from './group-chat-state'
 import type { GroupChatPageProps } from './types'
 
 export interface ReadingPosition {
@@ -83,6 +84,7 @@ function LatestStatus({ member, onStop, onResume, onShowRequest }: { member: Gro
   const unfinished = describeUnfinished(member)
   const { state, displayName } = member
   const busy = isBusy(member) && !unfinished
+  const resume = useSubmitOnceSettled(unfinished?.actionLabel ?? 'stop', noticeSettleMs)
   return (
     <>
       {busy && (
@@ -96,7 +98,9 @@ function LatestStatus({ member, onStop, onResume, onShowRequest }: { member: Gro
       {unfinished && (
         <div className="group-chat-answer-row">
           <span className="group-chat-unfinished">{unfinished.title}{unfinished.detail && `，${unfinished.detail}`}</span>
-          <Button small onClick={member.stopUnconfirmed ? onStop : onResume}>{unfinished.actionLabel}</Button>
+          {member.stopUnconfirmed
+            ? <Button small onClick={onStop}>{unfinished.actionLabel}</Button>
+            : <SettlingButton small guard={resume} onSubmit={onResume}>{unfinished.actionLabel}</SettlingButton>}
         </div>
       )}
     </>

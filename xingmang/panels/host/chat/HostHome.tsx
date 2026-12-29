@@ -23,10 +23,12 @@ import { modelReadStatus, unfinishedComposerProps } from './composer-props'
 import { describeMissing, missingChoiceHint } from './draft-extras'
 import { buildSkillProps } from './skill-props'
 import { useFreshSkills } from './use-fresh-skills'
+import type { UnfinishedConversation } from './unfinished-conversation'
 import { describeMissingProvider, emptyChoice, toSelection } from './provider-options'
 
 export interface HostHomeProps {
   readonly chat: ChatSession
+  readonly unfinished?: UnfinishedConversation
   readonly state: ChatSessionState
   /** 第一次打开的引导。没接通时是 null，首页照平常那样用。 */
   readonly firstRun: FirstRunHome | null
@@ -56,7 +58,7 @@ const maximumHeroBytes = 10 * 1024 * 1024
 
 function doNothing() {}
 
-export function HostHome({ chat, state, firstRun, platform, openFeatures, offline, teamworks, startTeamwork, teamworkStarter, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onOpenAgents, onOpenSkills, onNotify }: HostHomeProps) {
+export function HostHome({ chat, state, firstRun, platform, openFeatures, offline, teamworks, startTeamwork, teamworkStarter, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onOpenAgents, onOpenSkills, onNotify, unfinished }: HostHomeProps) {
   const [now] = useState(() => new Date())
   useFreshSkills(chat, null)
   useLayoutEffect(() => chat.leaveProject(), [chat])
@@ -117,7 +119,12 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
       now={now}
       hero={hero}
       cities={[]}
-      composerPerch={install && <FirstRunBirds layout="home" count={countBirds(install.view)} mood={resolveBirdMood(install.view)} />}
+      unfinished={unfinished && {
+        title: unfinished.title,
+        onOpen: () => onOpenConversation(unfinished.conversationId),
+        onDismiss: unfinished.dismiss,
+      }}
+      composerPerch={!unfinished && install && <FirstRunBirds layout="home" count={countBirds(install.view)} mood={resolveBirdMood(install.view)} />}
       quickStart={quickStartItems}
       recentWorks={[]}
       composer={{
@@ -150,7 +157,11 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
             {recovery && <div className="composer-notice">上次提交的分工<Button variant="quiet" small onClick={() => { recovery.restore(); setTeamworkEnabled(teamworkStarter?.isHomeTeamworkEnabled() ?? false) }}>{recovery.label}</Button></div>}
             {offline && <div className="composer-notice"><Button variant="quiet" small disabled={offline.retrying} onClick={offline.onRetry}>{offline.retrying ? '正在重试' : '重试'}</Button></div>}
             {hasWaitingMessage(pending) && <div className="composer-notice">{pending?.phase === 'dispatch-failed' ? '有一条消息未发送' : '有一条消息等待发送'}<Button variant="quiet" small onClick={onOpenPending}>查看</Button></div>}
-            {firstRun && install && <InstallBar target={install.target} view={install.view} platform={platform} actions={{ ...firstRun.actions, onInstall: () => install.view.status === 'failed' && install.view.onAgentsPage ? onOpenAgents(findAgentToolId(provider.id)) : firstRun.control.install(install.providerId) }} />}
+            {firstRun && install && <InstallBar target={install.target} view={install.view} platform={platform} actions={{
+              ...firstRun.actions,
+              onTopup: firstRun.actions.onTopup && (() => firstRun.actions.onTopup?.(provider.id)),
+              onInstall: () => install.view.status === 'failed' && install.view.onAgentsPage ? onOpenAgents(findAgentToolId(provider.id)) : firstRun.control.install(install.providerId),
+            }} />}
           </>
         ),
         onTextChange: chat.setHomeText,

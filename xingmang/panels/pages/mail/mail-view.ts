@@ -1,4 +1,4 @@
-import type { MAIL_DOMAINS, MAIL_REGIONAL_DOMAINS, MailBucket, MailDomain, MailItem, MailProviderId, MailReport, MailReportSummary } from '../../../core/mail-contract'
+import type { MAIL_DOMAINS, MAIL_REGIONAL_DOMAINS, MailBucket, MailDomain, MailItem, MailProviderId, MailReport, MailReportSummary, MailWebPage } from '../../../core/mail-contract'
 
 export const mailProviderIds: ReadonlyArray<MailProviderId> = ['qq', 'netease', 'icloud', 'gmail']
 
@@ -12,27 +12,47 @@ interface CredentialGuide {
   picture: { title: string; subtitle: string; rows: readonly [string, string]; target: 0 | 1; action: string }
 }
 
-/** 各家拿授权码的步骤。菜单名还没有拿真账号走过一遍，见 docs/1.0/13-mail-digest.md 第 8.3 节。 */
+/** 不同版本菜单位置会变，用各家帮助页里的服务名称指路。窄窗口没有右边的示意图。 */
 export const credentialGuides: Readonly<Record<MailProviderId, CredentialGuide>> = {
   qq: {
     host: 'mail.qq.com', credentialName: '授权码', addressPlaceholder: 'QQ 号@qq.com',
-    steps: [{ title: '登录网页版 QQ 邮箱' }, { title: '进入 设置 › 账号与安全 › 安全设置' }, { title: '开启 IMAP/SMTP 服务', note: '需使用绑定手机发送短信验证' }, { title: '复制 16 位授权码' }],
-    picture: { title: '安全设置', subtitle: 'POP3/IMAP/SMTP 服务', rows: ['POP3/SMTP 服务', 'IMAP/SMTP 服务'], target: 1, action: '开启' },
+    steps: [
+      { title: '登录网页版 QQ 邮箱' },
+      { title: '在设置中找到 IMAP/SMTP 服务', note: '部分版本在“账户”里。' },
+      { title: '开启服务，按提示验证', note: '已经开启过？选择“生成授权码”。' },
+      { title: '复制 16 位授权码，回到这里粘贴' },
+    ],
+    picture: { title: '设置', subtitle: '邮箱服务', rows: ['POP3/SMTP 服务', 'IMAP/SMTP 服务'], target: 1, action: '开启' },
   },
   netease: {
     host: 'mail.163.com', credentialName: '授权码', addressPlaceholder: '名字@163.com',
-    steps: [{ title: '登录网页版 163 邮箱' }, { title: '进入 设置 › POP3/SMTP/IMAP' }, { title: '开启 IMAP/SMTP 服务', note: '需扫码发送短信验证' }, { title: '复制授权码', note: '仅显示一次，请先粘贴再关闭窗口' }],
-    picture: { title: 'POP3/SMTP/IMAP', subtitle: '开启服务', rows: ['POP3/SMTP 服务', 'IMAP/SMTP 服务'], target: 1, action: '开启' },
+    steps: [
+      { title: '按邮箱后缀登录网易邮箱网页版' },
+      { title: '在设置中选择“POP/SMTP/IMAP”', note: '也可能显示为“POP3/SMTP/IMAP”。' },
+      { title: '开启 IMAP，按提示验证', note: '已经开启过？选择“新增授权密码”。' },
+      { title: '复制 16 位授权码', note: '只显示一次，请先粘贴再关闭网页。' },
+    ],
+    picture: { title: '设置', subtitle: 'POP/SMTP/IMAP', rows: ['POP3', 'IMAP'], target: 1, action: '开启' },
   },
   icloud: {
     host: 'account.apple.com', credentialName: 'App 专用密码', addressPlaceholder: '名字@icloud.com',
-    steps: [{ title: '登录 Apple 账户网页' }, { title: '进入“登录与安全 › App 专用密码”' }, { title: '新建密码，名称填写“星芒”' }, { title: '复制生成的密码' }],
-    picture: { title: '登录与安全', subtitle: 'App 专用密码', rows: ['星芒', '其他 App'], target: 0, action: '生成' },
+    steps: [
+      { title: '先为 Apple 账户开启双重认证' },
+      { title: '在“登录和安全”中选择“App 专用密码”' },
+      { title: '选择“生成 App 专用密码”，按提示操作' },
+      { title: '填写 @icloud.com 邮箱地址，粘贴生成的密码', note: '请用实际收信地址，别填登录 Apple 账户的手机号或其他邮箱。密码里的横线可以保留。' },
+    ],
+    picture: { title: '登录和安全', subtitle: 'Apple 账户', rows: ['双重认证', 'App 专用密码'], target: 1, action: '生成' },
   },
   gmail: {
     host: 'myaccount.google.com', credentialName: '应用专用密码', addressPlaceholder: '名字@gmail.com',
-    steps: [{ title: '登录 Google 账号网页', note: '需能访问 Google' }, { title: '进入“安全性”，开启两步验证' }, { title: '新建应用专用密码，名称填写“星芒”', note: '企业版 Gmail 可能不支持' }, { title: '复制 16 位授权码' }],
-    picture: { title: '安全性', subtitle: '应用专用密码', rows: ['两步验证', '应用专用密码'], target: 1, action: '开启' },
+    steps: [
+      { title: '先为 Google 账号开启两步验证', note: '在“安全性与登录”中开启。已开启可直接做下一步。' },
+      { title: '打开应用专用密码页面', note: '工作或学校账号找不到此选项时，请联系管理员。' },
+      { title: '为星芒创建应用专用密码' },
+      { title: '复制 16 位应用专用密码，回到这里粘贴' },
+    ],
+    picture: { title: 'Google 账号', subtitle: '登录前准备', rows: ['两步验证', '应用专用密码'], target: 1, action: '创建' },
   },
 }
 
@@ -104,6 +124,37 @@ function mailSuffix(address: string): string {
   return address.slice(address.lastIndexOf('@') + 1).trim().toLowerCase()
 }
 
+export const outlookNotice = '暂不支持 Outlook、Hotmail、Live 和 MSN 邮箱'
+
+export function supportedMailSuffixes(providerId: MailProviderId): string {
+  return Object.entries(mailDomains).filter(([, owner]) => owner.providerId === providerId).map(([domain]) => `@${domain}`).join(' ')
+}
+
+export function mailboxName(providerId: MailProviderId, address: string): string {
+  if (providerId !== 'netease') return mailProviderNames[providerId]
+  const found = findDomain(address)
+  return found?.providerId === 'netease' ? found.name : '网易邮箱'
+}
+
+interface GuideLink {
+  readonly page: MailWebPage
+  readonly host: string
+}
+
+const neteaseLinks: readonly GuideLink[] = [
+  { page: 'credential', host: credentialGuides.netease.host },
+  { page: 'credential-126', host: 'mail.126.com' },
+  { page: 'credential-yeah', host: 'mail.yeah.net' },
+]
+
+/** 还没填地址时给出三家入口。只把固定的网页编号交给主进程。 */
+export function credentialLinks(providerId: MailProviderId, address: string): readonly GuideLink[] {
+  if (providerId !== 'netease') return [{ page: 'credential', host: credentialGuides[providerId].host }]
+  const suffix = mailSuffix(address)
+  const selected = neteaseLinks.find(({ host }) => host === `mail.${suffix}`)
+  return selected ? [selected] : neteaseLinks
+}
+
 /** 看地址的后缀认，认不出的是 null。跟主进程的是同一套（electron/mail/providers.ts）。 */
 function findDomain(address: string): MailDomain | null {
   const domain = mailSuffix(address)
@@ -142,6 +193,10 @@ function nameAddress(name: string): string {
   return `${name}${name.endsWith('箱') ? '' : ' '}的地址`
 }
 
+function unsupportedMessage(name: string): string {
+  return `暂不支持${/^[A-Za-z0-9]/.test(name) ? ' ' : ''}${name}`
+}
+
 /** 换一家在哪里选：第一次设置时就在左侧，从设置里添加的要先返回；没有别处可选的是 null。 */
 export type SwitchPlace = 'left' | 'back' | null
 
@@ -151,10 +206,17 @@ function describeAddressProblem(providerId: MailProviderId, address: string, pla
   const wanted = nameAddress(mailProviderNames[providerId])
   if (found === null) return providerId === 'gmail' ? null : `请输入 ${wanted}，例如 ${credentialGuides[providerId].addressPlaceholder}`
   const { providerId: owner, name } = found
-  if (owner === null) return `暂不支持${/^[A-Za-z0-9]/.test(name) ? ' ' : ''}${name}`
+  if (owner === null) return unsupportedMessage(name)
   if (owner === providerId) return null
   const advice = place === null ? `请输入 ${wanted}` : `${place === 'left' ? '请在左侧选择' : '请返回后选择'} ${mailProviderNames[owner]}`
   return `这是 ${nameAddress(name)}，${advice}`
+}
+
+/** 已经确定不能用的后缀在离开地址框时说明，不等客户找来授权码。 */
+export function unsupportedMailAddress(address: string): string | undefined {
+  if (!isCompleteAddress(address)) return undefined
+  const found = findDomain(address)
+  return found?.providerId === null ? unsupportedMessage(found.name) : undefined
 }
 
 /** 两格各自错在哪，没错的不写。 */
@@ -163,11 +225,15 @@ export interface CredentialProblems {
   readonly credential?: string
 }
 
+/** 和主进程 normalizeMailCredential 一样，校验和提交都用去掉分隔符的值。 */
+export function compactMailCredential(value: string): string {
+  return value.replace(/[\s\p{Cc}\p{Cf}-]/gu, '')
+}
+
 /** 填的像不像授权码，最常见的错是填成了登录密码。 */
 function describeCredentialProblem(providerId: MailProviderId, credential: string): string | null {
   const { credentialName } = credentialGuides[providerId]
-  // 去掉的跟主进程一样（electron/mail/providers.ts），另外横线不算位数。
-  const compact = credential.replace(/[\s\p{Cc}\p{Cf}-]/gu, '')
+  const compact = compactMailCredential(credential)
   if (compact === '') return `请输入${credentialName}`
   if (providerId !== 'netease' && /[^a-z]/i.test(compact)) return `这可能是登录密码，请输入 16 位${credentialName}`
   if (compact.length !== 16) return `${credentialName}应为 16 位，当前 ${compact.length} 位`

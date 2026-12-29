@@ -16,6 +16,7 @@ import * as safeData from '../safe-local-data'
 import { attachAppearanceChangeListener } from '../platform/appearance-change-bridge'
 import { installPlatformSystemApi } from '../platform/install-system-api'
 import { uiBridgeEventChannels, uiBridgeInvokeChannels, type ChatBridgeService, type UiWindowEvent } from '../ui-bridge/contract'
+import type { AccountDomainService } from '../ui-bridge/core/account-contract'
 import { exampleDomain } from '../ui-bridge/domains/example.test-support'
 import { registerUiBridgeHandlers } from '../ui-bridge/register'
 import { readUiTrialPreferenceSync, writeUiTrialPreference } from '../ui-trial-preference'
@@ -429,6 +430,43 @@ describe('ui-services bootstrap host', () => {
     expect(relaunchApp).toHaveBeenCalledOnce()
     expect(readUiTrialPreferenceSync(dir)).toBe('1.0')
     host.dispose()
+  })
+
+  it('reports the same live home and background work to the account bridge and quit prompt', async () => {
+    let api!: AccountDomainService
+    const background = [{ label: '多 AI 分工', count: 2, mayCost: true }, { label: '邮件汇报', count: 1, mayCost: false }]
+    const billing = createFakeAccountClient()
+    const client = {
+      ...billing,
+      capabilities: { ...billing.capabilities, supportsRegistration: true, supportsPasswordReset: true,
+        supportsProfileUpdate: true, supportsSessionManagement: true, supportsAccountSession: true },
+      getSessionState: vi.fn().mockReturnValue({ authenticated: true, account: { userId: 7, username: 'u', group: null } }),
+      getStatus: vi.fn(),
+    }
+    const { host } = createHostHarness(await makeTempUserDataDir(), '1.0', true, {
+      accountClient: client,
+      account: {
+        realmAccounts: { client, getSiteId: () => 'solov', assertReady() {}, login: vi.fn(), logout: vi.fn(), completeTwoFactorLogin: vi.fn(), cancelTwoFactorLogin() {} },
+        stopAccountWork() {}, clearSkillSecrets: async () => undefined,
+      },
+      registerBridge({ account }) { api = account; return () => {} },
+      chat: {
+        service: createUnsupportedChatService(), getActiveTurnCount: () => 1, holdNewTurns: () => () => undefined,
+        quiesce: async () => undefined, accountSwitched: async () => undefined, onOnline() {}, onSiteAnswered() {}, dispose: async () => undefined,
+      },
+      domains: {} as NonNullable<UiServicesHostOptions['domains']>,
+      createDomains: () => ({
+        beginQuiesce() {}, quiesced: async () => undefined, onAccountChanged() {}, onTransitionSettled() {}, onOnline() {}, onToolNotice() {}, onResumed() {}, onRendererReleased() {},
+        activeWork: () => background, prepareToQuit: async () => undefined, resumeAfterAbortedQuit() {}, dispose() {},
+      }),
+    })
+    try {
+      const home = { label: '对话', count: 1, mayCost: true }
+      expect(host.activeWork()).toEqual([home, ...background])
+      expect(await api.getSession()).toMatchObject({ ok: true, data: { runningWork: host.activeWork() } })
+      background.length = 0
+      expect(await api.getSession()).toMatchObject({ ok: true, data: { runningWork: [home] } })
+    } finally { host.dispose() }
   })
 
   it('stops the running chat before an account change and only reopens it once the change has settled', async () => {
@@ -987,6 +1025,72 @@ describe('ui-services bootstrap host', () => {
     expect(host.activeWork()).toEqual([{ label: '自动任务', count: 2, mayCost: true }])
     host.dispose()
     expect(calls).toEqual(['begin-quiesce', 'hold-chat', 'quiesced', 'quiesced', 'quiesce-chat', 'account-changed', 'quiesce-chat', 'settled', 'chat-online', 'online', 'tool-notice', 'resumed', 'released', 'hold-chat', 'quiesce-chat', 'prepare-to-quit', 'quiesce-chat', 'quit-aborted', 'dispose'])
+  })
+
+  it.each(['xm', 'api'] as const)('offers only the %s home turn interrupted by quitting, without replaying it', async siteId => {
+    const owner = { ...chatOwner, siteId }
+    const tools = createChatFixture({ defaultScript: { deltas: ['已经写好第一行'], requireApproval: {
+      approvalId: 'approval', toolName: 'bash', summary: '查看状态',
+      arguments: { command: 'git status' }, allowedDecisions: ['allow-once', 'deny'],
+    } } })
+    await tools.switchTo(owner)
+    function open(service: typeof tools.chat) {
+      let api!: ChatBridgeService
+      const { host } = createHostHarness(tools.root, '1.0', true, {
+        chat: {
+          service, getActiveTurnCount: service.getActiveTurnCount, holdNewTurns: service.holdNewTurns,
+          quiesce: service.quiesce, accountSwitched: service.accountSwitched, dispose: service.dispose,
+          onOnline() {}, onSiteAnswered() {},
+        },
+        accountSessionReady: new Promise<void>(() => undefined),
+        domains: { nativeChat: service, readAccountLease: () => owner } as NonNullable<UiServicesHostOptions['domains']>,
+        createDomains: given => createUiDomainsHost({
+          ...given, definitions: {}, factories: {}, ipcMain: { handle() {}, removeHandler() {} },
+        }),
+        registerBridge({ chat }) { api = chat; return () => {} },
+      })
+      return { host, api }
+    }
+    const first = open(tools.chat)
+    expect(await first.api.listConversations({ unfinishedOnly: true })).toMatchObject({ data: { items: [] } })
+    const id = await tools.create('claude')
+    const sent = await first.api.sendMessage(tools.input(id))
+    if (!sent.ok) throw new Error(sent.error.code)
+    if (!sent.data.accepted) throw new Error('expected a live reply')
+    const other = await tools.create()
+    expect(await tools.send(other)).toMatchObject({ ok: true })
+    expect(await first.api.stopTurn({ conversationId: other })).toMatchObject({ ok: true })
+    await first.host.prepareToQuit()
+    first.host.dispose()
+
+    const saved = await fs.readFile(path.join(tools.root, 'native-chat', 'v1', siteId, 'user-' + owner.userId, 'unfinished.json'), 'utf8')
+    expect(JSON.parse(saved)).toEqual({
+      version: 1, siteId, userId: owner.userId, unfinished: { turn: { conversationId: id, turnId: sent.data.turnId } },
+    })
+    const next = open(tools.build())
+    const previous = () => next.api.listConversations({ unfinishedOnly: true })
+    try {
+      expect(await previous()).toMatchObject({ ok: true, data: {
+        items: [{ conversationId: id, title: tools.input(id).text }], unfinishedTurnId: sent.data.turnId,
+      } })
+      const history = await next.api.listConversations()
+      if (!history.ok) throw new Error(history.error.code)
+      expect(history.data.items.map(item => item.conversationId).sort()).toEqual([id, other].sort())
+      expect(history.data.unfinishedTurnId).toBeUndefined()
+      expect(await next.api.updateConversation({ conversationId: id, dismissUnfinishedTurnId: 'older' })).toMatchObject({ ok: false })
+      expect(await previous()).toMatchObject({ data: { unfinishedTurnId: sent.data.turnId } })
+      expect(await next.api.updateConversation({ conversationId: id, dismissUnfinishedTurnId: sent.data.turnId })).toMatchObject({ ok: true })
+      expect(await previous()).toMatchObject({ data: { items: [] } })
+      expect(tools.operations).toHaveLength(2)
+    } finally {
+      next.host.dispose()
+    }
+    const again = open(tools.build())
+    try {
+      expect(await again.api.listConversations({ unfinishedOnly: true })).toMatchObject({ data: { items: [] } })
+    } finally {
+      again.host.dispose()
+    }
   })
 
   it('routes project actions to the public index while keeping the original picker and new chat flow', async () => {

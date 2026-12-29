@@ -173,6 +173,20 @@ describe('connecting a mailbox', () => {
     }
   })
 
+  it.each(['qq', 'netease', 'icloud', 'gmail'] as const)('signs in to %s with the code the provider issued, however it was typed', async (providerId) => {
+    const bench = await createMailBench()
+    const result = await bench.service.connectMailbox({ providerId, address: addressOf[providerId], credential: 'abcd-efgh \u3000ijkl-\u200bmnop' })
+    expect(result.ok).toBe(true)
+    expect(JSON.stringify(result)).not.toContain(credential)
+  })
+
+  it('explains the difference between browser access and a Gmail connection', async () => {
+    const bench = await createMailBench()
+    bench.servers.gmail.options.greeting = '* BYE'
+    const result = await bench.service.connectMailbox({ providerId: 'gmail', address: addressOf.gmail, credential })
+    expect(result).toMatchObject({ ok: false, error: { code: 'MAILBOX_UNREACHABLE', retryable: true, customerMessage: expect.stringContaining('只在浏览器里能上 Google 还不够，网络工具要对整台电脑生效') } })
+  })
+
   it('says what to do next when it cannot connect', async () => {
     const bench = await createMailBench()
     async function sayFor(providerId: 'qq' | 'netease' | 'icloud' | 'gmail', change: { greeting?: string; login?: string }) {
@@ -191,7 +205,7 @@ describe('connecting a mailbox', () => {
     const off = '邮箱未开启 IMAP/SMTP 服务。请按页面步骤开启服务，再粘贴新的授权码。'
     expect(await sayFor('qq', { login: 'NO Login fail. IMAP service is not open.' })).toBe(off)
     expect(await sayFor('netease', { login: 'NO LOGIN IMAP service disabled' })).toBe(off)
-    expect(await sayFor('gmail', { login: 'NO [ALERT] Your account is not enabled for IMAP use. (Failure)' })).toBe('邮箱未开启 IMAP 服务。请在邮箱网页的设置中开启，然后重试。')
+    expect(await sayFor('gmail', { login: 'NO [ALERT] Your account is not enabled for IMAP use. (Failure)' })).toBe('这个 Google 账号不允许通过 IMAP 收信。工作或学校账号请联系管理员。')
 
     // 断网、服务器忙，跟授权码没关系。
     for (const change of [{ greeting: '* BYE' }, { login: 'NO [UNAVAILABLE] busy' }, { login: 'close' }]) expect(await sayFor('qq', change)).toBe('暂时无法连接邮箱，请检查网络后重试')
@@ -681,7 +695,222 @@ describe('updating again', () => {
     expect(await bench.accept()).toMatchObject({ status: 'ready', receivedCount: 2, failedMailboxIds: [netease] })
   })
 
-  it('reads what came while one mailbox was down, once it is back', async () => {
+  it('retries only the missing mailbox after a partial collection survives a restart', async () => {
+    const bench = await createConnected(0)
+    const missing = await bench.connect('netease')
+    await bench.accept()
+    await bench.advance(HOUR)
+    arrive(bench, 1)
+    bench.servers.netease.options.mails = [mailFrom(2, bench.clock)]
+    bench.servers.netease.options.greeting = '* BYE'
+    await bench.advance(22 * HOUR)
+    expect(await bench.latest()).toMatchObject({ receivedCount: 1, failedMailboxIds: [missing] })
+    const visits = bench.servers.qq.hosts.length
+    const issues = buildMailMessages(await bench.service.readNotices()).filter(({ category }) => category === 'waiting')
+    await bench.service.dispose()
+    const reopened = await createMailBench({ disk: bench.disk, now: bench.clock, servers: bench.servers })
+    await reopened.advance(30 * 60_000)
+    expect(buildMailMessages(await reopened.service.readNotices()).filter(({ category }) => category === 'waiting')).toEqual(issues)
+    reopened.servers.netease.options.greeting = '* OK'
+    reopened.service.wake()
+    await reopened.settle()
+    expect(await reopened.latest()).toMatchObject({ status: 'ready', receivedCount: 2, failedMailboxIds: [] })
+    expect(reopened.servers.qq.hosts).toHaveLength(visits)
+    expect(reopened.model.calls.map(({ mails }) => mails.length)).toEqual([1])
+    const attempts = reopened.servers.netease.hosts.length
+    await reopened.advance(HOUR)
+    expect(reopened.servers.netease.hosts).toHaveLength(attempts)
+  })
+
+  it('recovers a second inbox on the heartbeat even when the first inbox was empty', async () => {
+    const bench = await createConnected(0)
+    const missing = await bench.connect('netease')
+    bench.servers.netease.options.mails = [mailFrom(2, bench.clock)]
+    bench.servers.netease.options.greeting = '* BYE'
+    expect(await bench.accept()).toMatchObject({ receivedCount: 0, failedMailboxIds: [missing] })
+    bench.servers.netease.options.greeting = '* OK'
+    await bench.advance(30 * 60_000)
+    expect(await bench.latest()).toMatchObject({ receivedCount: 1, failedMailboxIds: [] })
+    expect(bench.model.calls).toHaveLength(1)
+  })
+
+  it('does not retry a rejected analysis when a second inbox recovers', async () => {
+    const bench = await createConnected(1)
+    await bench.connect('netease')
+    bench.servers.netease.options.mails = [mailFrom(2, bench.clock)]
+    bench.servers.netease.options.greeting = '* BYE'
+    bench.model.answer = () => ({ kind: 'rejected', reason: 'insufficient-balance' })
+    expect(await bench.accept()).toMatchObject({ status: 'insufficient-balance' })
+    const notices = buildMailMessages(await bench.service.readNotices())
+    const stopped = notices.find(({ key }) => key.startsWith('stopped:'))
+    bench.servers.netease.options.greeting = '* OK'
+    bench.service.wake()
+    await bench.settle()
+    expect(await bench.latest()).toMatchObject({ status: 'insufficient-balance', receivedCount: 2, failedMailboxIds: [] })
+    expect(buildMailMessages(await bench.service.readNotices())).toEqual([stopped])
+    expect(bench.model.calls).toHaveLength(1)
+  })
+
+  it.each([
+    ['insufficient-balance', { kind: 'rejected', reason: 'insufficient-balance' }],
+    ['model-busy', { kind: 'rejected', reason: 'other' }],
+    ['result-unknown', { kind: 'unknown', reason: 'other' }],
+  ] as const)('hands over only the original batch when a %s report is retried after more mail was caught up', async (status, answer) => {
+    for (const isReopened of [false, true]) {
+      let bench = await createConnected(1)
+      await bench.connect('netease')
+      bench.servers.netease.options.greeting = '* BYE'
+      bench.model.answer = () => answer
+      expect(await bench.accept()).toMatchObject({ status })
+      // 补到的十几封加起来超过一次能发的字数，原来那封不能被挤掉。
+      bench.servers.netease.options.mails = Array.from({ length: 14 }, (_, index) => mailFrom(20 + index, bench.clock, { text: `${'报价明细'.repeat(1_100)}${index}` }))
+      bench.servers.netease.options.greeting = '* OK'
+      bench.service.wake()
+      await bench.settle()
+      expect(await bench.latest()).toMatchObject({ status, receivedCount: 15, failedMailboxIds: [] })
+      expect(bench.model.calls).toHaveLength(1)
+      if (isReopened) {
+        await bench.service.dispose()
+        bench = await createMailBench({ disk: bench.disk, now: bench.clock, servers: bench.servers })
+        await bench.settle()
+      }
+      bench.model.answer = answerNormally
+      const before = bench.model.calls.length
+      unwrap(await bench.service.rerun({ reportId: (await bench.latest()).reportId, aiFamily: 'deepseek', clientRequestId: nextRequestId() }))
+      await bench.settle()
+      expect(bench.model.calls.slice(before).map(({ mails }) => mails.map(({ subject }) => subject))).toEqual([['茶杯 1']])
+      const report = await bench.latest()
+      expect(report).toMatchObject({ status: 'ready', receivedCount: 15 })
+      // 补到的不说成“无需处理”，列出来请客户看原文；客户再点“立即更新”才发。
+      expect(report.items.filter(({ summary }) => summary !== null).map(({ subject }) => subject)).toEqual(['茶杯 1'])
+      expect(report.items.filter(({ needsLook }) => needsLook)).toHaveLength(14)
+      await bench.runNow()
+      expect(bench.model.calls).toHaveLength(before + 2)
+      expect(bench.model.calls.at(-1)!.mails.map(({ subject }) => subject)).not.toContain('茶杯 1')
+    }
+  })
+
+  it.each([
+    ['insufficient-balance', { kind: 'rejected', reason: 'insufficient-balance' }],
+    ['result-unknown', { kind: 'unknown', reason: 'other' }],
+  ] as const)('analyses only the mailbox the customer reconnected while a %s batch waits, whichever recovers first', async (status, answer) => {
+    for (const [isCaughtUpFirst, hasNewMail] of [[true, false], [false, false], [true, true], [false, true]] as const) {
+      const bench = await createConnected(1)
+      const rejected = await bench.connect('netease')
+      await bench.connect('gmail')
+      bench.servers.netease.options.credential = 'changedchangedxx'
+      bench.servers.gmail.options.greeting = '* BYE'
+      bench.model.answer = () => answer
+      expect(await bench.accept()).toMatchObject({ status })
+      bench.model.answer = answerNormally
+      bench.servers.gmail.options.greeting = '* OK'
+      bench.servers.gmail.options.mails = [mailFrom(30, bench.clock)]
+      if (hasNewMail) bench.servers.netease.options.mails = [mailFrom(40, bench.clock)]
+      if (isCaughtUpFirst) {
+        bench.service.wake()
+        await bench.settle()
+        expect(bench.model.calls).toHaveLength(1)
+      }
+      unwrap(await bench.service.connectMailbox({ providerId: 'netease', address: addressOf.netease, credential: 'changedchangedxx', mailboxId: rejected }))
+      await bench.settle()
+      bench.service.wake()
+      await bench.advance(30 * 60_000)
+      expect(bench.model.calls.slice(1).map(({ mails }) => mails.map(({ subject }) => subject))).toEqual(hasNewMail ? [['茶杯 40']] : [])
+      const report = await bench.latest()
+      expect(report).toMatchObject({ status, receivedCount: hasNewMail ? 3 : 2, failedMailboxIds: [] })
+      unwrap(await bench.service.rerun({ reportId: report.reportId, aiFamily: 'deepseek', clientRequestId: nextRequestId() }))
+      await bench.settle()
+      expect(bench.model.calls.at(-1)!.mails.map(({ subject }) => subject)).toEqual(['茶杯 1'])
+    }
+  })
+
+  it('keeps a partial retry after a successful connection check and leaves a disabled third inbox alone', async () => {
+    const bench = await createConnected(0)
+    const missing = await bench.connect('netease')
+    const disabled = await bench.connect('gmail')
+    bench.servers.gmail.options.answer = (command) => command === 'LOGIN' ? 'NO IMAP service disabled' : undefined
+    bench.servers.netease.options.mails = [mailFrom(2, bench.clock)]
+    bench.servers.netease.options.greeting = '* BYE'
+    expect((await bench.accept()).failedMailboxIds).toEqual([missing, disabled])
+    const visits = bench.servers.gmail.hosts.length
+    bench.servers.netease.options.greeting = '* OK'
+    unwrap(await bench.service.connectMailbox({ providerId: 'netease', address: addressOf.netease, credential, mailboxId: missing }))
+    await bench.advance(30 * 60_000)
+    expect(await bench.latest()).toMatchObject({ receivedCount: 1, failedMailboxIds: [disabled] })
+    expect(bench.servers.gmail.hosts).toHaveLength(visits)
+    expect(bench.model.calls).toHaveLength(1)
+  })
+
+  it('collects the inbox that was still owed together with the one the customer reconnects', async () => {
+    const bench = await createConnected(0)
+    const missing = await bench.connect('netease')
+    await bench.connect('gmail')
+    await bench.accept()
+    const { mailboxId } = unwrap(await bench.service.getState()).mailboxes[0]
+    bench.servers.qq.options.credential = 'changedchangedxx'
+    bench.servers.netease.options.greeting = '* BYE'
+    await bench.advance(DAY)
+    expect((await bench.latest()).failedMailboxIds).toEqual([mailboxId, missing])
+    const visits = bench.servers.gmail.hosts.length
+    bench.servers.netease.options.greeting = '* OK'
+    bench.servers.netease.options.mails = [mailFrom(2, bench.clock)]
+    arrive(bench, 3)
+    unwrap(await bench.service.connectMailbox({ providerId: 'qq', address: addressOf.qq, credential: 'changedchangedxx', mailboxId }))
+    await bench.settle()
+    expect(await bench.latest()).toMatchObject({ status: 'ready', receivedCount: 2, failedMailboxIds: [] })
+    expect(bench.servers.gmail.hosts).toHaveLength(visits)
+    expect(bench.model.calls).toHaveLength(1)
+    expect(diskText(bench)).not.toContain('owedMailboxIds')
+  })
+
+  it('drops the retry when a missing inbox is disconnected and added as a new connection', async () => {
+    const bench = await createConnected(0)
+    const missing = await bench.connect('netease')
+    bench.servers.netease.options.greeting = '* BYE'
+    await bench.accept()
+    unwrap(await bench.service.disconnectMailbox({ mailboxId: missing }))
+    bench.servers.netease.options.greeting = '* OK'
+    await bench.connect('netease')
+    const visits = bench.servers.netease.hosts.length
+    bench.servers.netease.options.mails = [mailFrom(2, bench.clock)]
+    await bench.advance(HOUR)
+    expect(bench.servers.netease.hosts).toHaveLength(visits)
+    expect(bench.model.calls).toHaveLength(0)
+    expect(diskText(bench)).not.toContain('owedMailboxIds')
+  })
+
+  it('shows a disabled inbox service separately from a rejected credential across restarts', async () => {
+    const bench = await createConnected()
+    bench.servers.qq.options.answer = (command) => command === 'LOGIN' ? 'NO IMAP service disabled' : undefined
+    await bench.accept()
+    await bench.service.dispose()
+    const reopened = await createMailBench({ disk: bench.disk, now: bench.clock, servers: bench.servers })
+    await reopened.advance(DAY)
+    const [issue] = buildMailMessages(await reopened.service.readNotices())
+    expect(issue?.detail).toContain('开启')
+    expect(issue?.detail).not.toContain('已失效')
+  })
+
+  it('reports an unreadable store without claiming a new empty account and clears the warning on recovery', async () => {
+    const bench = await createConnected()
+    await bench.accept()
+    await bench.service.dispose()
+    const files = new Map(bench.disk.files)
+    bench.disk.isBroken = true
+    const reopened = await createMailBench({ disk: bench.disk })
+    const warning = [{ key: 'records-unavailable', category: 'waiting', at: null }]
+    expect(buildMailMessages(await reopened.service.readNotices())).toMatchObject(warning)
+    await reopened.advance(5 * 60_000)
+    expect(buildMailMessages(await reopened.service.readNotices())).toMatchObject(warning)
+    expect(bench.disk.files).toEqual(files)
+    expect((await reopened.service.getState()).ok).toBe(false)
+    bench.disk.isBroken = false
+    await reopened.advance(5 * 60_000)
+    expect(buildMailMessages(await reopened.service.readNotices())).toMatchObject([{ category: 'task', mailPendingReplyCount: 2 }])
+    expect(reopened.model.calls).toHaveLength(0)
+  })
+
+  it.each([0, 12])('reads what came while one mailbox was down, once it is back after %i extra hours', async (extraHours) => {
     const bench = await createConnected()
     await bench.connect('netease')
     await bench.accept()
@@ -691,12 +920,19 @@ describe('updating again', () => {
     // 连着两天都没连上，QQ 那边照常。
     await bench.advance(2 * DAY)
     expect(await bench.latest()).toMatchObject({ date: '2026-12-25', status: 'ready', failedMailboxIds: [expect.any(String)] })
+    // 中午就恢复的，当天看得到。过了午夜才恢复的，还是归到次日那一份。
+    await bench.advance(extraHours * HOUR)
     bench.servers.netease.options.greeting = '* OK'
-    await bench.advance(DAY)
+    await bench.advance(30 * 60_000)
+    const caughtUp = await bench.latest()
+    expect(caughtUp.date).toBe(extraHours ? '2026-12-26' : '2026-12-25')
+    expect(caughtUp.items.map(({ subject }) => subject)).toEqual(['断线时的信'])
+    await bench.advance(DAY - extraHours * HOUR - 30 * 60_000)
     const report = await bench.latest()
     expect(report).toMatchObject({ date: '2026-12-26', failedMailboxIds: [] })
     // QQ 那两封早就在第一天的汇报里了，不再列一遍。
-    expect(report.items.map(({ subject }) => subject)).toEqual(['断线时的信'])
+    expect(report.items.map(({ subject }) => subject)).toEqual(extraHours ? ['断线时的信'] : [])
+    expect(bench.model.calls).toHaveLength(2)
     await bench.advance(DAY)
     expect((await bench.latest()).items).toEqual([])
   })
@@ -1200,6 +1436,147 @@ describe('closing and opening the app', () => {
 })
 
 describe('every day at the same time', () => {
+  it('remembers a rejected startup login across a quit without opening the mailbox first', async () => {
+    const bench = await createConnected(0)
+    await bench.accept()
+    await bench.service.switchAccount(null)
+    await bench.service.pause('expired', { realmId: 'xm-account', userId: '1' })
+    await bench.service.dispose()
+    const visits = bench.servers.qq.hosts.length
+    const now = new Date(2026, 11, 26, 10, 15)
+    const reopened = await createMailBench({ disk: bench.disk, now, servers: bench.servers })
+    arrive(reopened, 9)
+    await reopened.advance(HOUR)
+    expect(reopened.servers.qq.hosts).toHaveLength(visits)
+    expect(reopened.model.calls).toHaveLength(0)
+    expect(unwrap(await reopened.service.getState()).nextRunAt).toBe(new Date(2026, 11, 27, 8).toISOString())
+    arrive(reopened, 10)
+    await reopened.advance(DAY)
+    expect(reopened.model.calls).toHaveLength(1)
+  })
+
+  it('collects missed mail once when a rejected mailbox is reconnected on the same day', async () => {
+    const bench = await createConnected(1)
+    await bench.accept()
+    const [{ mailboxId }] = unwrap(await bench.service.getState()).mailboxes
+    bench.servers.qq.options.credential = 'changedchangedxx'
+    await bench.advance(DAY)
+    expect(await bench.latest()).toMatchObject({ status: 'mailbox-failed', failedMailboxIds: [mailboxId] })
+    arrive(bench, 9)
+    unwrap(await bench.service.connectMailbox({ providerId: 'qq', address: addressOf.qq, credential: 'changedchangedxx', mailboxId }))
+    await bench.settle()
+    expect(await bench.latest()).toMatchObject({ date: '2026-12-24', status: 'ready', failedMailboxIds: [] })
+    expect(bench.model.calls.map(({ mails }) => mails.map(({ subject }) => subject))).toEqual([['茶杯 1'], ['茶杯 9']])
+    bench.service.wake()
+    await bench.advance(HOUR)
+    expect(bench.model.calls).toHaveLength(2)
+    expect(unwrap(await bench.service.getState()).reports).toHaveLength(2)
+  })
+
+  it('catches up only the reconnected mailbox without erasing another failure', async () => {
+    const bench = await createConnected(0)
+    await bench.connect('netease')
+    const gmail = await bench.connect('gmail')
+    await bench.accept()
+    const [{ mailboxId }] = unwrap(await bench.service.getState()).mailboxes
+    bench.servers.qq.options.credential = bench.servers.gmail.options.credential = 'changedchangedxx'
+    await bench.advance(DAY)
+    expect((await bench.latest()).failedMailboxIds).toEqual([mailboxId, gmail])
+    const visits = bench.servers.netease.hosts.length
+    bench.servers.netease.options.mails.push(mailFrom(12, bench.clock))
+    arrive(bench, 13)
+    unwrap(await bench.service.connectMailbox({ providerId: 'qq', address: addressOf.qq, credential: 'changedchangedxx', mailboxId }))
+    await bench.settle()
+    expect(bench.servers.netease.hosts).toHaveLength(visits)
+    expect((await bench.latest()).failedMailboxIds).toEqual([gmail])
+    expect(bench.model.calls.map(({ mails }) => mails.map(({ subject }) => subject))).toEqual([['茶杯 13']])
+  })
+
+  it('records the first rejection but does not create daily empty reports while all credentials are invalid', async () => {
+    const bench = await createConnected(0)
+    await bench.accept()
+    bench.servers.qq.options.credential = 'changedchangedxx'
+    await bench.advance(DAY)
+    const first = await bench.latest()
+    expect(first.status).toBe('mailbox-failed')
+    await bench.advance(2 * DAY)
+    expect((await bench.latest()).reportId).toBe(first.reportId)
+    expect(unwrap(await bench.service.getState()).reports).toHaveLength(2)
+    arrive(bench, 10)
+    const [{ mailboxId }] = unwrap(await bench.service.getState()).mailboxes
+    unwrap(await bench.service.connectMailbox({ providerId: 'qq', address: addressOf.qq, credential: 'changedchangedxx', mailboxId }))
+    await bench.settle()
+    expect(await bench.latest()).toMatchObject({ date: '2026-12-26', status: 'ready', failedMailboxIds: [] })
+    expect(bench.model.calls).toHaveLength(1)
+  })
+
+  it('preserves a pending retry from another mailbox without handing it over on reconnection', async () => {
+    const bench = await createConnected(0)
+    await bench.connect('netease')
+    await bench.accept()
+    const [{ mailboxId }] = unwrap(await bench.service.getState()).mailboxes
+    bench.servers.qq.options.credential = 'changedchangedxx'
+    bench.servers.netease.options.mails.push(mailFrom(6, new Date(bench.clock.getTime() + HOUR)))
+    bench.model.answer = () => ({ kind: 'rejected', reason: 'insufficient-balance' })
+    await bench.advance(DAY)
+    expect(await bench.latest()).toMatchObject({ status: 'insufficient-balance', failedMailboxIds: [mailboxId] })
+    bench.model.answer = answerNormally
+    arrive(bench, 7)
+    unwrap(await bench.service.connectMailbox({ providerId: 'qq', address: addressOf.qq, credential: 'changedchangedxx', mailboxId }))
+    await bench.settle()
+    expect(bench.model.calls.map(({ mails }) => mails.map(({ subject }) => subject))).toEqual([['茶杯 6'], ['茶杯 7']])
+    expect(await bench.latest()).toMatchObject({ status: 'insufficient-balance', failedMailboxIds: [], rerun: { kind: 'same-model' } })
+  })
+
+  it.each([
+    ['insufficient-balance', { kind: 'rejected', reason: 'insufficient-balance' }, { kind: 'same-model', mayHaveCharged: false }],
+    ['result-unknown', { kind: 'unknown', reason: 'other' }, { kind: 'any-model', mayHaveCharged: true }],
+  ] as const)('analyses only what was missed after a reconnection and leaves the %s batch and its model to the customer', async (status, answer, rerun) => {
+    for (const other of [false, true]) {
+      const bench = await createConnected(1)
+      if (other) await bench.connect('netease')
+      bench.model.answer = () => answer
+      await bench.accept()
+      const [{ mailboxId }] = unwrap(await bench.service.getState()).mailboxes
+      const lost = other ? 'netease' : 'qq'
+      const lostId = other ? unwrap(await bench.service.getState()).mailboxes[1]!.mailboxId : mailboxId
+      // 同一天里授权码失效，客户又把默认模型换成了别的。
+      bench.servers[lost].options.credential = 'changedchangedxx'
+      await bench.runNow()
+      const { settings } = unwrap(await bench.service.getState())
+      unwrap(await bench.service.updateSettings({ expectedRevision: settings.revision, aiFamily: 'claude' }))
+      bench.servers[lost].options.mails.push(mailFrom(9, bench.clock))
+      bench.model.answer = answerNormally
+      const before = bench.model.calls.length
+      unwrap(await bench.service.connectMailbox({ providerId: lost, address: addressOf[lost], credential: 'changedchangedxx', mailboxId: lostId }))
+      await bench.settle()
+      expect(bench.model.calls.slice(before)).toMatchObject([{ family: 'claude', mails: [{ subject: '茶杯 9' }] }])
+      const report = await bench.latest()
+      expect(report).toMatchObject({ status, aiFamily: 'deepseek', rerun })
+      expect(report.items.map(({ subject, summary }) => [subject, summary !== null])).toEqual([['茶杯 9', true], ['茶杯 1', false]])
+    }
+  })
+
+  it('keeps the first model for the retry when the missed mail could not be analysed either', async () => {
+    const bench = await createConnected(1)
+    bench.model.answer = () => ({ kind: 'rejected', reason: 'insufficient-balance' })
+    await bench.accept()
+    const { mailboxes: [{ mailboxId }], settings } = unwrap(await bench.service.getState())
+    bench.servers.qq.options.credential = 'changedchangedxx'
+    await bench.runNow()
+    unwrap(await bench.service.updateSettings({ expectedRevision: settings.revision, aiFamily: 'claude' }))
+    arrive(bench, 9)
+    unwrap(await bench.service.connectMailbox({ providerId: 'qq', address: addressOf.qq, credential: 'changedchangedxx', mailboxId }))
+    await bench.settle()
+    const report = await bench.latest()
+    expect(report).toMatchObject({ status: 'insufficient-balance', aiFamily: 'deepseek', rerun: { kind: 'same-model' } })
+    bench.model.answer = answerNormally
+    unwrap(await bench.service.rerun({ reportId: report.reportId, aiFamily: 'deepseek', clientRequestId: nextRequestId() }))
+    await bench.settle()
+    expect(bench.model.calls.at(-1)).toMatchObject({ family: 'deepseek', mails: [{ subject: '茶杯 9' }, { subject: '茶杯 1' }] })
+    expect((await bench.latest()).status).toBe('ready')
+  })
+
   it('runs once a day and waits its turn', async () => {
     const bench = await createConnected()
     await bench.accept()

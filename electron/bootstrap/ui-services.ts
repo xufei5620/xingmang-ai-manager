@@ -149,7 +149,7 @@ export interface UiServicesHostOptions {
   readonly billingAdapterFactory?: (options: BillingAdapterOptions) => ReturnType<typeof createBillingAdapter>
   readonly registerBridge?: typeof registerUiBridgeHandlers
   /** 各领域公用的环境（ui-domains/types.ts）。不给就一个领域都不接。 */
-  readonly domains?: Omit<UiDomainHostParts, 'accountClient' | 'billing'>
+  readonly domains?: Omit<UiDomainHostParts, 'accountClient' | 'billing' | 'resolveConversationWorkspace'>
   readonly createDomains?: typeof createUiDomainsHost
 }
 
@@ -574,8 +574,13 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     },
   }
 
-  const account = options.account ? createUiAccountHost(options.account) : null
+  const account = options.account ? createUiAccountHost({ ...options.account, activeWork }) : null
   const chat = options.chat ?? null
+  function activeWork(): readonly UiDomainActiveWork[] {
+    const replying = chat?.getActiveTurnCount() ?? 0
+    return [...(replying > 0 ? [{ label: '对话', count: replying, mayCost: true }] : []), ...(domains?.activeWork() ?? [])]
+  }
+
   // Only the main window's public index belongs in the sidebar. Its store
   // shares the native chat read/write queue and never loads tool histories.
   const index = chat && options.domains ? createNativeChatIndexStore(options.userDataDirectory) : null
@@ -587,7 +592,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
   const status = index && chat && options.domains
     ? createChatStatus({
         index, service: chat.service, currentLease: options.domains.readAccountLease,
-        reads: createChatReadStore(options.userDataDirectory),
+        reads: createChatReadStore(options.userDataDirectory), dataDirectory: options.userDataDirectory,
         platform: options.platform, system: options.domains.systemService,
       })
     : null
@@ -811,16 +816,17 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       await Promise.all([chatStopped, domains?.quiesced()])
       await status?.drain()
     },
-    activeWork() {
-      const replying = chat?.getActiveTurnCount() ?? 0
-      return [...(replying > 0 ? [{ label: '对话', count: replying, mayCost: true }] : []), ...(domains?.activeWork() ?? [])]
-    },
+    activeWork,
     async prepareToQuit(reason = 'quit') {
+      // 在停对话之前取一份。等停稳了再看，就分不出客户点的停止和退出时的停止了。
+      const remembered = !disposed && !releaseQuitHold ? status?.rememberForQuit().catch(error => {
+        options.runtimeLog.exception('ipc', 'ui-chat.remember-for-quit.failed', error)
+      }) : undefined
       if (!disposed) {
         releaseQuitHold ??= chat?.holdNewTurns('released') ?? null
         pauseChat()
       }
-      await Promise.all([chatStopped, domains?.prepareToQuit({ reason, chatStopped: chat ? chatStopped : undefined })])
+      await Promise.all([remembered, chatStopped, domains?.prepareToQuit({ reason, chatStopped: chat ? chatStopped : undefined })])
       await status?.drain()
     },
     resumeAfterAbortedQuit() {

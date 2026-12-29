@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useReducer, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import type { TeamworkResultPicture } from '../../../../core/teamwork-contract'
 import { PageHeader } from '../../../app/PageHeader'
 import { QuestionCard } from '../../../pages/conversation/QuestionCard'
@@ -7,12 +7,13 @@ import { EmptyResult, ResultInFolder, UndoDialog } from '../../../pages/teamwork
 import { hasFileResult } from '../../../pages/teamwork/task-state'
 import { TeamworkPage } from '../../../pages/teamwork/TeamworkPage'
 import type { TeamworkTab } from '../../../pages/teamwork/types'
-import { Button } from '../../../ui/controls'
+import { Button, SettlingButton } from '../../../ui/controls'
+import { Dialog } from '../../../ui/Dialog'
+import { useSubmitOnceShown } from '../../../ui/use-submit-once'
 import { describeMissingProvider, resolveProviderLogo } from '../../chat/provider-options'
 import { copyText } from '../../settings/billing/copy'
 import type { HostPageProps } from '../define'
 import { describeComposer } from './composer-state'
-import { teamworkDraftsOf } from './drafts'
 import { TeamworkComposer } from './TeamworkComposer'
 import { createTeamworkSession, type TeamworkSession } from './teamwork-session'
 import { findArtifactLocation, findRestorable, listRequests, toFileChange, toTeamwork } from './to-teamwork'
@@ -33,15 +34,29 @@ function ResultPicture({ session }: { session: TeamworkSession }) {
   return <img className="teamwork-result-picture" src={picture.url} width={picture.width} height={picture.height} alt="网页预览" onError={() => setPicture(null)} />
 }
 
-export function HostTeamwork({ domains, openedId, back, platform, showToast, navigate }: HostPageProps<'teamwork' | 'taskRollback'>) {
+function AcceptWithoutNoteDialog({ title, onClose, onAccept }: { title: string; onClose(): void; onAccept(): void }) {
+  const guard = useSubmitOnceShown()
+  return (
+    <Dialog label="确认直接采用" width={420} className="teamwork-switch" onClose={onClose}>
+      <h2>直接采用「{title}」的当前结果？</h2>
+      <p>还有补充要求未落实。采用后，这一项不会再按这些要求修改。</p>
+      <div className="xm-dialog-actions">
+        <Button data-autofocus onClick={onClose}>取消</Button>
+        <SettlingButton guard={guard} variant="primary" onSubmit={onAccept}>忽略补充并采用</SettlingButton>
+      </div>
+    </Dialog>
+  )
+}
+
+export function HostTeamwork({ accountScope, domains, openedId, back, platform, showToast, navigate }: HostPageProps<'teamwork' | 'taskRollback'>) {
   const session = useMemo(
-    () => openedId === null ? null : createTeamworkSession({ domains, conversationId: openedId, notify: (text) => showToast({ text }) }),
-    [domains, openedId, showToast],
+    () => openedId === null ? null : createTeamworkSession({ accountScope, domains, conversationId: openedId, notify: (text) => showToast({ text }) }),
+    [accountScope, domains, openedId, showToast],
   )
   const state = useSyncExternalStore(session?.subscribe ?? noSubscription, session?.getState ?? readNothing, session?.getState ?? readNothing)
   const [tab, setTab] = useState<TeamworkTab>()
   const [selectedTaskId, setSelectedTaskId] = useState<string>()
-  const [, redraw] = useReducer((count: number) => count + 1, 0)
+  const [acceptance, setAcceptance] = useState<{ teamworkId: string; revision: number; taskId: string }>()
 
   useEffect(() => session?.start(), [session])
 
@@ -58,35 +73,24 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
     )
   }
 
-  const { teamworkId } = snapshot
-  const drafts = teamworkDraftsOf(domains)
-  const draft = drafts.read(openedId)
+  const { teamworkId, revision } = snapshot
+  // 确认只对眼前的补充有效。换了分工或又来一条，不能替客户确认新的那一份。
+  const pending = acceptance?.teamworkId === teamworkId && acceptance.revision === revision
+    ? snapshot.tasks.find((task) => task.taskId === acceptance.taskId && task.hasPendingNote)
+    : undefined
+  const { draft } = state
   const [question] = snapshot.questions
   const asking = question && snapshot.tasks.find(({ taskId }) => taskId === question.taskId)
   const askerName = question && (snapshot.providers.find(({ providerId }) => providerId === question.providerId)?.displayName ?? describeMissingProvider(question.providerId).name)
   const composer = describeComposer(snapshot)
-
-  function changeText(next: string) {
-    if (openedId === null) return
-    drafts.change(openedId, next)
-    redraw()
-  }
-
-  async function send(): Promise<void> {
-    if (openedId === null) return
-    const { text, requestId } = draft
-    if (await session?.act('message', (_, api) => api.sendMessage({ teamworkId, clientRequestId: requestId, text: text.trim() }))) {
-      drafts.sent(openedId, requestId)
-      redraw()
-    }
-  }
 
   function respond(requestId: string, actionId: string): void {
     const command = snapshot && listRequests(snapshot).find(({ request }) => request.id === requestId)?.commands[actionId]
     if (!command) return
     if (command.kind === 'recharge') navigate('recharge')
     else if (command.kind === 'approval') void session?.act(requestId, (_, api) => api.respondApproval({ teamworkId, approvalId: command.approvalId, choice: command.choice }))
-    else void session?.act(requestId, ({ revision }, api) => api.actOnTask({ teamworkId, revision, taskId: command.taskId, action: command.action }))
+    else if (command.action.kind === 'accept-without-note') setAcceptance({ teamworkId, revision, taskId: command.taskId })
+    else void session?.act(requestId, (_, api) => api.actOnTask({ teamworkId, revision, taskId: command.taskId, action: command.action }))
   }
 
   function changeProvider(taskId: string, providerId: string): void {
@@ -104,12 +108,22 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
   }
 
   async function undo(ids: ReadonlyArray<string>): Promise<void> {
-    const notice = await session?.undo(ids)
-    if (notice !== undefined) showToast({ text: notice, actionLabel: '恢复', onAction: () => void session?.restore() })
+    if (!session) return
+    const notice = await session.undo(ids)
+    if (!notice) return
+    const { text, rollbackRecordId } = notice
+    if (rollbackRecordId === undefined) return showToast({ text })
+    showToast({
+      text,
+      actionLabel: '恢复',
+      onAction: () => void session.restore(rollbackRecordId),
+      until: (remove) => session.subscribe(() => { if (!session.canRestore(rollbackRecordId)) remove() }),
+    })
   }
 
   const stop = () => void session.act('stop', (_, api) => api.stop({ teamworkId }))
   const { preview, rollback } = state
+  const restoreId = findRestorable(rollback)
   const teamwork = toTeamwork(snapshot, rollback)
   return (
     <>
@@ -122,7 +136,17 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
         selectedTaskId={selectedTaskId}
         composer={question && asking && askerName !== undefined
           ? <QuestionCard key={question.questionId} questions={question.questions} providerName={askerName} owner={{ name: askerName, logo: resolveProviderLogo(question.providerId), task: asking.title, position: 1, total: snapshot.questions.length }} onSubmit={(response) => answer(question.questionId, response)} onStop={stop} />
-          : <TeamworkComposer {...composer} blockedBy={state.planPending ? '正在重新生成任务清单，请稍后发送' : composer.blockedBy} text={draft.text} onTextChange={changeText} onSend={() => void send()} onStop={stop} />}
+          : <TeamworkComposer
+              {...composer}
+              blockedBy={state.planPending ? '正在重新生成任务清单，请稍后发送' : composer.blockedBy}
+              text={draft.text}
+              loading={draft.loading}
+              sending={draft.sending}
+              draftNotice={[draft.notice, draft.saveWarning].filter(Boolean).join(' ')}
+              onTextChange={session.changeDraft}
+              onSend={() => void session.sendFollowUp(teamworkId, draft.requestId)}
+              onStop={stop}
+            />}
         back={back}
         onNewConversation={startOver}
         onTabChange={setTab}
@@ -133,7 +157,7 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
         }}
         onResume={() => void session.act('resume', ({ revision }, api) => api.resume({ teamworkId, revision }))}
         planAttempt={`${teamworkId}:${snapshot.revision}`}
-        planPending={state.planPending || snapshot.coordinatorBusy}
+        planPending={state.planPending || draft.sending || snapshot.coordinatorBusy}
         onPlanAgain={(providerId) => void session.regeneratePlan(snapshot, providerId)}
         onChangeProvider={changeProvider}
         switchProviderIds={snapshot.tasks.find(({ taskId }) => taskId === selectedTaskId)?.interruption?.switchChoices.map(({ providerId }) => providerId)}
@@ -148,8 +172,18 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
         onRespond={respond}
         onOpenFolder={() => void session.showInFolder(null)}
         onUndo={() => void session.openUndo()}
-        onRestore={findRestorable(rollback) === undefined ? undefined : () => void session.restore()}
+        onRestore={restoreId === undefined ? undefined : () => void session.restore(restoreId)}
       />
+      {pending && (
+        <AcceptWithoutNoteDialog
+          title={pending.title}
+          onClose={() => setAcceptance(undefined)}
+          onAccept={() => {
+            setAcceptance(undefined)
+            void session.act(`task-${pending.taskId}`, (_, api) => api.actOnTask({ teamworkId, revision, taskId: pending.taskId, action: { kind: 'accept-without-note' } }))
+          }}
+        />
+      )}
       {preview && (
         <UndoDialog
           key={preview.previewId}

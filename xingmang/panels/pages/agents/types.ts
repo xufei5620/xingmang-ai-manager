@@ -1,3 +1,4 @@
+import type { DesktopPlatform } from '../../app/types'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
 
 /** 封面图的编号，图在 `assets/agents/`。 */
@@ -74,6 +75,8 @@ export interface AgentTool {
   /** 没有封面的（WorkBuddy）详情顶上是一块素色。 */
   cover?: AgentCover
   status: AgentStatus
+  /** 这台电脑没有对应的桌面版，改为引导客户使用命令行版。 */
+  readonly desktopUnsupported?: true
   /** 能选的账号来源。只有一种时只写出来，不给选。 */
   sources: ReadonlyArray<AgentSource>
   /** 现在用的是哪一种。认不出来时不给，一个都不亮。 */
@@ -102,6 +105,7 @@ export interface MoreTool {
 export type MoreToolId = keyof typeof import('./more-tools').moreToolCatalog
 
 export interface AgentsPageProps {
+  platform: DesktopPlatform
   tools: ReadonlyArray<AgentTool>
   /** 自己有账号、不走星芒余额的那些。没接好就传空的，整段不显示。 */
   moreTools: ReadonlyArray<MoreTool>

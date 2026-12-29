@@ -61,15 +61,40 @@ test('the update feed carries only the section being released, without its versi
   assert.equal(feedReleaseNotes('0.2.7\r\n\r\n- 唯一一条。\r\n', '0.2.7'), '- 唯一一条。')
 })
 
-test('the update feed falls back to the whole file when the newest section is not this version', () => {
-  // 升级冒烟、出测试包会把版本号临时调到比所有已发版本都高，首节对不上是正常的，照原来整份写进去；
-  // 真发版首行必须等于版本号，由发布前置检查拦（P-14），走不到这里。
+test('the feed extractor returns null when the current section is unavailable', () => {
   assert.equal(feedReleaseNotes(sample, '0.2.9'), null)
   assert.equal(feedReleaseNotes(sample, '0.2.6'), null)
   assert.equal(feedReleaseNotes('0.2.7\n\n0.2.6\n\n- 旧的。\n', '0.2.7'), null)
   assert.equal(feedReleaseNotes('未发布\n\n- 还没汇总。\n', '0.2.7'), null)
   assert.equal(feedReleaseNotes(sample, 'v0.2.7'), null)
 })
+
+for (const [reason, version, source] of [
+  ['a test build ahead of the notes', '0.2.9', sample],
+  ['a prerelease', '0.2.7-rc.1', sample],
+  ['a matching version below an unreleased heading', '0.2.7', '未发布\n\n- 待汇总。\n\n' + sample],
+  ['an empty first section', '0.2.8', '0.2.8\n\n' + sample],
+]) {
+  test(`the packaging config explicitly leaves the feed notes empty for ${reason}`, () => {
+    // 只在子进程里换掉版本和说明，加载真实配置，不改工作区里的发版文件。
+    const result = spawnSync(process.execPath, ['-e', `
+      const fs = require('node:fs')
+      const notesPath = require('node:path').resolve('release-notes.md')
+      const read = fs.readFileSync
+      fs.readFileSync = (file, ...args) => file === notesPath ? process.argv[2] : read(file, ...args)
+      require('./package.json').version = process.argv[1]
+      process.stdout.write(JSON.stringify(require('./electron-builder.config.cjs').releaseInfo))
+    `, version, source], {
+      cwd: projectRoot,
+      encoding: 'utf8',
+      env: { CSC_IDENTITY_AUTO_DISCOVERY: 'false' },
+    })
+    assert.equal(result.status, 0, result.stderr)
+    const info = JSON.parse(result.stdout)
+    assert.equal(info.releaseNotesFile, undefined)
+    assert.equal(info.releaseNotes, '')
+  })
+}
 
 test('the packaging config hands electron-builder only this version of the release notes', () => {
   const version = JSON.parse(fs.readFileSync(path.join(projectRoot, 'package.json'), 'utf8')).version

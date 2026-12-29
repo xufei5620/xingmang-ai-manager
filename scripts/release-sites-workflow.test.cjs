@@ -6,7 +6,7 @@ const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
 const YAML = require('yaml')
-const { ARCHITECTURES, releaseArtifactNames } = require('./macos-artifact-names.cjs')
+const { ARCHITECTURES, releaseArtifactNames, developerIdArtifactNames } = require('./macos-artifact-names.cjs')
 
 const bash = process.platform === 'win32' ? process.env.XINGMANG_TEST_GIT_BASH : '/bin/bash'
 const needsBash = { skip: !bash && '需要 Bash，Windows 可指定 XINGMANG_TEST_GIT_BASH' }
@@ -46,6 +46,9 @@ gh() {
 }
 node() {
   case "$1 $2" in
+    'scripts/macos-dual-release.cjs rollback')
+      [ -s "$RUNNER_TEMP/developer-id-rollback.yml" ] || return 95
+      echo 'checked rollback' >> operations ;;
     'scripts/service-status-signature.cjs sign')
       [[ "$3" == --file && "$#" == 4 && -f "$4" ]] || return 93
       echo "sign \${4##*/}" >> operations
@@ -54,6 +57,20 @@ node() {
       "$TEST_NODE" "$SCRIPTS/\${1#scripts/}" "\${@:2}" ;;
     *) echo "Unexpected node invocation: $*" >&2; return 90 ;;
   esac
+}
+bash() {
+  [ "$1" = scripts/read-macos-manifest.sh ] && [ "$3" = archive ] || return 96
+  case "$2" in
+    xm) folder=xingmang-manager ;;
+    developer-id) folder=xingmang-manager/developer-id ;;
+    *) return 97 ;;
+  esac
+  local key="$folder/manifests/$PACKAGE_VERSION/latest-mac.yml"
+  # macOS runner 的 /usr/bin 里没有 sha256sum。
+  local digest
+  digest=$("$TEST_NODE" -p 'require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex")' "served/$key")
+  [ "$digest" = "$4" ] || return 98
+  echo "archive $key" >> operations
 }
 aws() {
   [[ "$1 $2" == 's3 cp' && "$4" == s3://test/* ]] || return 91
@@ -114,10 +131,10 @@ function macManifest(version) {
   return YAML.stringify({ version, files, path: files[0].url, sha512: files[0].sha512, releaseNotes: '- 第一条\n- 第二条' })
 }
 
-function fixture(t, sites, { keepTag = false } = {}) {
+function fixture(t, sites, { keepTag = false, dualVersion } = {}) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'release-sites-'))
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }))
-  const version = sites === 'xm' ? '1.0.0' : sites === 'api' ? '0.2.29' : '0.2.27'
+  const version = dualVersion ?? (sites === 'xm' ? '1.0.0' : sites === 'api' ? '0.2.29' : '0.2.27')
   const selected = sites.split(' ')
   const feed = (site) => path.join(cwd, 'served', prefixes[site])
   const before = {}
@@ -133,6 +150,29 @@ function fixture(t, sites, { keepTag = false } = {}) {
     const dir = path.join(cwd, site === 'xm' ? 'release-artifacts' : 'release-artifacts-api')
     fs.mkdirSync(dir)
     for (const [name, content] of Object.entries(artifacts(site, version))) fs.writeFileSync(path.join(dir, name), content)
+  }
+
+  const mac = {}
+  if (dualVersion) {
+    const rollback = path.join(feed('xm'), 'developer-id/manifests/0.2.28')
+    fs.mkdirSync(rollback, { recursive: true })
+    fs.writeFileSync(path.join(rollback, 'latest-mac.yml'), 'frozen')
+    for (const official of [false, true]) {
+      const dir = path.join(cwd, official ? 'release-artifacts-developer-id' : 'release-artifacts')
+      fs.mkdirSync(dir, { recursive: true })
+      const files = ARCHITECTURES.map(arch => {
+        const names = (official ? developerIdArtifactNames : releaseArtifactNames)(version, arch)
+        const bytes = Buffer.from(version + arch + official)
+        for (const name of Object.values(names)) fs.writeFileSync(path.join(dir, name), bytes)
+        return { url: names.zip, size: bytes.length, sha512: createHash('sha512').update(bytes).digest('base64') }
+      })
+      const text = YAML.stringify({
+        version, files, path: files[0].url, sha512: files[0].sha512, ...(official ? { xingmangDeveloperIdSha1: 'AB'.repeat(20) } : {}),
+      })
+      fs.writeFileSync(path.join(dir, 'latest-mac.yml'), text)
+      mac[official ? 'XM_DEVELOPER_ID_SHA256' : 'XM_MAC_SHA256'] = createHash('sha256').update(text).digest('hex')
+    }
+    mac.DEVELOPER_ID = 'true'
   }
 
   function run(fault = '', only = stages) {
@@ -156,10 +196,11 @@ function fixture(t, sites, { keepTag = false } = {}) {
         PATH: process.platform === 'win32' ? path.resolve(path.dirname(bash), '../usr/bin') : '/usr/bin:/bin',
         TEST_NODE: process.execPath.replaceAll('\\', '/'), SCRIPTS: __dirname.replaceAll('\\', '/'),
         HOME: cwd, RUNNER_TEMP: path.basename(temp),
-        SITES: sites, PACKAGE_VERSION: version, ROLLOUT: '20', FAULT: fault, KEEP_TAG: keepTag ? 'yes' : 'no',
+        SITES: sites, PACKAGE_VERSION: version, ROLLOUT: '20', FAULT: fault, KEEP_TAG: keepTag ? 'yes' : 'no', ...mac,
         OBJECT_PREFIX: publish.env.OBJECT_PREFIX, API_OBJECT_PREFIX: publish.env.API_OBJECT_PREFIX,
         PUBLIC_BASE: `https://updates.test/${prefixes.xm}`, API_PUBLIC_BASE: `https://updates.test/${prefixes.api}`,
         GITHUB_OUTPUT: 'out', GITHUB_STEP_SUMMARY: 'summary', GITHUB_REPOSITORY: 'test/fixture',
+        GITHUB_SHA: 'a'.repeat(40), GITHUB_RUN_ID: '158', GITHUB_RUN_ATTEMPT: '1',
         SHIPPED_SHA: 'a'.repeat(40), R2_ACCOUNT_ID: 'test', R2_BUCKET: 'test',
       },
     })
@@ -213,6 +254,35 @@ function fixture(t, sites, { keepTag = false } = {}) {
     return run(`substitute ${phase === 'after' ? 'after ' : ''}${prefixes[site]}/${name}`)
   }
   return { run, verify, feed, before, substitute }
+}
+
+test('the two xm Mac feeds use different objects and both archives precede either switch', needsBash, t => {
+  const { run, feed } = fixture(t, 'xm', { dualVersion: '1.0.0' })
+  const result = run()
+  assert.equal(result.status, 0, result.output)
+  const roots = ['xingmang-manager', 'xingmang-manager/developer-id']
+  const firstSwitch = Math.min(...roots.map(root => result.operations.indexOf('put ' + root + '/latest-mac.yml')))
+  for (const root of roots) {
+    const archive = result.operations.indexOf('archive ' + root + '/manifests/1.0.0/latest-mac.yml')
+    assert.ok(archive > 0 && archive < firstSwitch)
+  }
+  const read = file => YAML.parse(fs.readFileSync(path.join(feed('xm'), file), 'utf8'))
+  assert.equal(read('latest-mac.yml').path, releaseArtifactNames('1.0.0', 'arm64').zip)
+  assert.equal(read('developer-id/latest-mac.yml').path, developerIdArtifactNames('1.0.0', 'arm64').zip)
+  assert.ok(result.operations.indexOf('checked rollback') < result.operations.indexOf(result.writes[0]))
+  assert.ok(!result.writes.includes('put xingmang-manager/developer-id/service-status.json'))
+})
+
+for (const [channel, names] of [['', releaseArtifactNames], ['developer-id/', developerIdArtifactNames]]) {
+  test(`a missing ${channel || 'classic'} Mac ZIP stops all live switches`, needsBash, t => {
+    const version = '1.0.1'
+    const { run } = fixture(t, 'xm', { dualVersion: version })
+    const key = 'xingmang-manager/' + channel + names(version, 'x64').zip
+    const result = run('missing publish ' + key)
+    assert.notEqual(result.status, 0)
+    assert.ok(result.operations.includes('get publish ' + key), result.output)
+    assert.ok(!result.writes.some(line => line.endsWith('.yml') || line.endsWith('service-status.json')))
+  })
 }
 
 for (const sites of ['xm', 'api', 'xm api']) {
@@ -338,6 +408,11 @@ for (const [sites, version] of [['xm', '1.0.0'], ['api', '0.2.29'], ['xm api', '
       "const apiOnlyHotfixes = new Set(['0.2.29', '1.0.0'])"))
     const selected = sites.split(' ')
     const expected = []
+    if (version === '1.0.0') {
+      fs.mkdirSync(path.join(cwd, 'release-artifacts-developer-id'))
+      fs.writeFileSync(path.join(cwd, 'release-artifacts-developer-id/latest-mac.yml'), `version: ${version}\n`)
+      expected.push('sign --manifest release-artifacts-developer-id/latest-mac.yml --site xm')
+    }
     for (const site of selected) {
       const directory = site === 'xm' ? 'release-artifacts' : 'release-artifacts-api'
       fs.mkdirSync(path.join(cwd, directory))
@@ -377,6 +452,7 @@ for (const [sites, version] of [['xm', '1.0.0'], ['api', '0.2.29'], ['xm api', '
       }
       node() {
         case "$1" in
+          scripts/macos-dual-release.cjs) [ "$2" = check ] && [ -s release-artifacts-developer-id/latest-mac.yml ] || return 91 ;;
           scripts/update-manifest-signature.cjs) shift; echo "$*" >> routed ;;
           -p|scripts/release-sites.cjs|scripts/changelog-collect.cjs|scripts/release-tag-plan.cjs) "$TEST_NODE" "$@" ;;
           *) return 90 ;;
@@ -389,6 +465,7 @@ for (const [sites, version] of [['xm', '1.0.0'], ['api', '0.2.29'], ['xm api', '
       export GITHUB_OUTPUT=feed
       ( ${feed.run} )
       SITES=$(sed -n 's/^sites=//p' feed)
+      DEVELOPER_ID=$(sed -n 's/^developer_id=//p' feed)
       ${sign.map(step => step.run).join('\n')}
     `
     function run(oldTag, otherVersion, hasRelease = 'no') {
@@ -417,6 +494,7 @@ for (const [sites, version] of [['xm', '1.0.0'], ['api', '0.2.29'], ['xm api', '
     assert.deepEqual(JSON.parse(matrix.slice('windows_matrix='.length)).include.map(entry => entry.site), selected)
     assert.ok(lines('plan').includes('action=create'))
     assert.ok(lines('feed').includes('sites=' + sites))
+    assert.ok(lines('feed').includes('developer_id=' + (version === '1.0.0')))
     assert.deepEqual(lines('routed').sort(), expected.sort())
     for (const [site, prefix] of Object.entries(prefixes)) {
       const reads = lines('reads').filter(url => url.includes('/' + prefix + '/'))

@@ -1883,10 +1883,16 @@ export interface StripeTopupCandidate extends NewApiTopupOrder {
   userId: number | null
 }
 
-/** 空白和 unknown 都等于没写渠道。 */
-function normalizeTopupChannel(value: string): string {
-  const name = value.trim().toLowerCase()
-  return name === 'unknown' ? '' : name
+// 新增或写坏的渠道（包括夹了不可见字符的 Stripe）都不能用来排除一笔新单。
+const otherTopupChannels = new Set([
+  'epay', 'alipay', 'wxpay', 'wechat', 'wechatpay', 'creem', 'waffo', 'waffo_pancake', 'waffo-pancake',
+])
+
+function isClearlyOtherTopup(order: StripeTopupCandidate): boolean {
+  const channels = [order.paymentProvider, order.paymentMethod]
+    .map((value) => value.trim().toLowerCase())
+    .filter((name) => name && name !== 'unknown')
+  return channels.length > 0 && channels.every((name) => otherTopupChannels.has(name))
 }
 
 /** 最近一页订单。不是要的那一页、条数对不上、有坏行、有重号都回 null：看不全就不能说哪一笔是新的。 */
@@ -1897,7 +1903,8 @@ export function parseRecentTopups(payload: unknown): StripeTopupCandidate[] | nu
   if (total === null || payload.items.length !== Math.min(total, recentTopupsPageSize)) return null
   const orders: StripeTopupCandidate[] = []
   for (const item of payload.items) {
-    const order = parseTopupOrder(item)
+    // 展示时截短的渠道名可能只剩前导空白或半个单词，认单必须看全。
+    const order = parseFullTopupOrder(item)
     if (!order || !isRecord(item)) return null
     orders.push({ ...order, userId: finiteNumberFromWire(item.user_id) })
   }
@@ -1922,10 +1929,7 @@ export function findNewStripeTopup(
   if (after.some(({ id, tradeNo }) => (tradeNos.get(id) ?? tradeNo) !== tradeNo || (ids.get(tradeNo) ?? id) !== id)) return null
   const latestId = Math.max(0, ...before.map(({ id }) => id))
   // 只有写明是别的渠道的才跳过；分不清渠道的那一行可能正是自己这笔。
-  const added = after.filter(({ id, paymentProvider, paymentMethod }) => {
-    const channels = [normalizeTopupChannel(paymentProvider), normalizeTopupChannel(paymentMethod)]
-    return id > latestId && (channels.includes('stripe') || channels.every((name) => name === ''))
-  })
+  const added = after.filter((order) => order.id > latestId && !isClearlyOtherTopup(order))
   if (added.length !== 1) return null
   const [order] = added
   if (order.paymentProvider !== 'stripe' || order.paymentMethod !== 'stripe') return null
@@ -2049,7 +2053,7 @@ export function parseAccountProfileDetail(payload: unknown): NewApiAccountProfil
   }
 }
 
-export function parseTopupOrder(payload: unknown): NewApiTopupOrder | null {
+function parseFullTopupOrder(payload: unknown): NewApiTopupOrder | null {
   if (!isRecord(payload)) return null
   const id = finiteNumberFromWire(payload.id)
   const tradeNo = asString(payload.trade_no, '').trim()
@@ -2063,11 +2067,21 @@ export function parseTopupOrder(payload: unknown): NewApiTopupOrder | null {
     amount: finiteNumberFromWire(payload.amount) ?? 0,
     money: finiteNumberFromWire(payload.money) ?? 0,
     tradeNo,
-    paymentMethod: asString(payload.payment_method, '').slice(0, 64),
-    paymentProvider: asString(payload.payment_provider, '').slice(0, 64),
+    paymentMethod: asString(payload.payment_method, ''),
+    paymentProvider: asString(payload.payment_provider, ''),
     createdAt: unixSecondsToIso(payload.create_time) ?? '',
     completedAt: unixSecondsToIso(payload.complete_time),
     status,
+  }
+}
+
+export function parseTopupOrder(payload: unknown): NewApiTopupOrder | null {
+  const order = parseFullTopupOrder(payload)
+  if (!order) return null
+  return {
+    ...order,
+    paymentMethod: order.paymentMethod.slice(0, 64),
+    paymentProvider: order.paymentProvider.slice(0, 64),
   }
 }
 

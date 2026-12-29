@@ -518,10 +518,15 @@ export interface AccountUsageChangedEvent {
 export type AccountTopupInfo = NewApiTopupInfo
 export type AccountTopupAmountInput = NewApiTopupAmountInput
 export type AccountTopupAmountQuote = NewApiTopupAmountQuote
-export type AccountTopupPaymentInput = NewApiTopupPaymentInput
+export interface AccountTopupPaymentInput extends NewApiTopupPaymentInput {
+  /** 本次展示过的人民币报价。未展示或旧界面没传时不猜金额，不发给账号服务。 */
+  shownPayable?: number | null
+}
 export interface AccountTopupPaymentResult {
   opened: true
   tradeNo: string | null
+  /** 仅在订单变价并经客户确认后返回，供等待付款时替换原报价。 */
+  confirmedPayableText?: string
 }
 export interface AccountPaymentWindowTerminalEvent {
   /** unconfirmed：窗口关掉后在后台问满 15 分钟仍没有结果。 */
@@ -1707,7 +1712,7 @@ export interface XingmangInvokeContract {
   createAccountTopupPayment: IpcInvokeDefinition<
     'account:create-topup-payment',
     [input: AccountTopupPaymentInput],
-    AccountTopupPaymentResult
+    AccountTopupPaymentResult | { opened: false; tradeNo: null }
   >
   closeAccountPaymentWindow: IpcInvokeDefinition<'account:close-payment-window', [], void>
   // 「我的订单」的「开发票」：主进程按当前账号打开开票窗口（invoice-portal-window.ts），入参为空，地址和账号都不经渲染层。

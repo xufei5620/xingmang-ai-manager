@@ -7,6 +7,10 @@ const { Console } = require('node:console')
 const { createRequire } = require('node:module')
 const { Writable } = require('node:stream')
 const { compileFunction } = require('node:vm')
+const { createHash } = require('node:crypto')
+const { gzipSync } = require('node:zlib')
+const YAML = require('yaml')
+const { developerIdArtifactNames } = require('./macos-artifact-names.cjs')
 
 function loadPublisherWithCapturedOutput() {
   const filePath = path.join(__dirname, 'publish-dl-landing.cjs')
@@ -260,6 +264,91 @@ test('plans scp destinations under the landing files directory', () => {
   assert.equal(plan.uploads[0].remoteDir, '/srv/dl-landing/files/latest')
   assert.equal(plan.manifestRemote, '/srv/dl-landing/latest.json')
   assert.equal(plan.manifest.win, `/files/latest/${names.win}`)
+})
+
+test('the 1.0 landing page never searches ordinary release directories for a same-name Mac installer', async (t) => {
+  const directory = scratch()
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
+  for (const version of ['1.0.0-beta.1', '1.0.0', '2.1.0']) {
+    const names = installerFileNames(version)
+    for (const file of [names.win, names.macArm64, names.macX64]) fs.writeFileSync(path.join(directory, file), 'free')
+    const options = { ...TARGET, version, localDir: directory, sources: NO_SOURCES }
+    await assert.rejects(publishDlLanding(options), /--mac-dir/)
+    await assert.rejects(publishDlLanding({ ...options, macDir: directory }), /--checksums/)
+  }
+})
+
+test('the 1.0 landing page binds both Mac installers to the approved Developer ID manifest', async (t) => {
+  const directory = fs.realpathSync(scratch())
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
+  const version = '1.0.0'
+  const names = installerFileNames(version)
+  const macDir = path.join(directory, 'formal')
+  const checksums = path.join(directory, 'checksums.txt')
+  fs.mkdirSync(macDir)
+  fs.writeFileSync(path.join(directory, names.win), 'windows')
+  fs.writeFileSync(path.join(directory, 'latest.yml'), 'windows manifest')
+  const files = []
+  const dmgs = {}
+  for (const arch of ['arm64', 'x64']) {
+    const { dmg, zip, blockmap } = developerIdArtifactNames(version, arch)
+    fs.writeFileSync(path.join(directory, dmg), 'free')
+    const bytes = Buffer.from('formal ' + arch)
+    fs.writeFileSync(path.join(macDir, dmg), bytes)
+    dmgs[dmg] = { size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }
+    fs.writeFileSync(path.join(macDir, zip), bytes)
+    files.push({ url: zip, size: bytes.length, sha512: createHash('sha512').update(bytes).digest('base64') })
+    fs.writeFileSync(path.join(macDir, blockmap), gzipSync(JSON.stringify({
+      version: '2', files: [{ name: 'file', offset: 0, sizes: [1], checksums: ['YQ=='] }],
+    })))
+  }
+  const manifest = YAML.stringify({
+    version, files, path: files[0].url, sha512: files[0].sha512,
+    xingmangDeveloperIdSha1: 'AB'.repeat(20), xingmangDeveloperIdDmgs: dmgs,
+  })
+  fs.writeFileSync(path.join(macDir, 'latest-mac.yml'), manifest)
+  const approved = 'latest-mac.yml  100 bytes  SHA256=' + createHash('sha256').update(manifest).digest('hex')
+  fs.writeFileSync(checksums, approved)
+  const options = { ...TARGET, version, localDir: directory, macDir, checksums, sources: NO_SOURCES }
+  const verified = []
+  const deps = {
+    validateLocalRelease() {},
+    verifyManifestText(text, keys, opts) {
+      assert.ok(keys.length)
+      assert.deepEqual(opts, { name: 'latest-mac.yml', site: 'xm' })
+      verified.push(text)
+    },
+    runTool() { assert.fail('a preview must not contact the origin') },
+  }
+  const preview = await publishDlLanding(options, deps)
+  assert.equal(preview.found.macArm64, path.join(macDir, names.macArm64))
+  assert.equal(preview.found.macX64, path.join(macDir, names.macX64))
+  assert.deepEqual(verified, [manifest])
+  const key = path.join(directory, 'mock-key')
+  fs.writeFileSync(key, 'test')
+  const transfers = []
+  await publishDlLanding({ ...options, yes: true, key, knownHosts: writeKnownHosts(directory) }, {
+    ...deps,
+    runTool(command, args) {
+      if (command === 'scp') transfers.push(...args.filter((arg) => arg.endsWith('.dmg')))
+      return { stdout: '' }
+    },
+    writeFile() {},
+  })
+  assert.deepEqual(transfers, [path.join(macDir, names.macArm64), path.join(macDir, names.macX64)])
+  await assert.rejects(publishDlLanding({ ...options, yes: true }, { ...deps, verifyManifestText: undefined }), /签名/)
+  fs.writeFileSync(checksums, 'latest-mac.yml  100 bytes  SHA256=' + 'f'.repeat(64))
+  await assert.rejects(publishDlLanding({ ...options, yes: true }, deps), /SHA-256/)
+  fs.writeFileSync(checksums, approved)
+  await assert.rejects(publishDlLanding({ ...options, yes: true }, {
+    ...deps,
+    async verifyUploadCandidates(input, plan) {
+      const result = await verifyUploadCandidates(input, plan, deps)
+      fs.copyFileSync(path.join(directory, names.macX64), path.join(macDir, names.macX64))
+      return result
+    },
+  }), /核验后发生变化/)
+  await assert.rejects(publishDlLanding({ ...options, yes: true }, deps), /DMG/)
 })
 
 test('does not scp until --yes and writes the local manifest only after a successful upload', async () => {

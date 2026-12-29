@@ -1,5 +1,5 @@
 import type {
-  MailAiFamily, MailAppState, MailBody, MailBucket, MailPrivacyCategory, MailProviderId, MailRef, MailReplyDraft, MailReport, MailTranslation,
+  MailAiFamily, MailAppState, MailBody, MailBucket, MailPrivacyCategory, MailProviderId, MailRef, MailReplyDraft, MailReport, MailTranslation, MailWebPage,
 } from '../../../core/mail-contract'
 
 /** 失败时带一句能直接给客户看的话。 */
@@ -18,13 +18,13 @@ export type MailView =
 
 /** 改设置的几个等存好了（或没存成）才算完；没存成的提示由接数据的那一层给。 */
 export interface MailActions {
+  rememberAddress?(address: string): void
   /** 本次提交可能在本页就被拦下，仍要收掉上一次的结果。 */
   clearConnectionFailure?(): void
   connect(input: { providerId: MailProviderId; address: string; credential: string; mailboxId?: string }): Promise<ConnectResult>
   disconnect(mailboxId: string): Promise<ActionResult>
-  readClipboard(): Promise<string>
   /** 打开这家邮箱的网页，地址写死在主进程。 */
-  openWebmail(providerId: MailProviderId, page: 'inbox' | 'credential'): void
+  openWebmail(providerId: MailProviderId, page: MailWebPage): void
   copy(text: string): Promise<boolean>
   setDailyTime(time: string): Promise<unknown>
   setAiFamily(family: MailAiFamily): void
@@ -51,6 +51,7 @@ export interface MailActions {
 
 export interface MailData {
   readonly state: MailAppState
+  readonly initialAddress?: string
   readonly connecting?: MailProviderId | null
   readonly connectionFailure?: string | null
   readonly connectionCheck?: { readonly failure: string | null; reload(): void }

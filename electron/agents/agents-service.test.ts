@@ -10,7 +10,7 @@ import type { ActiveProviderId } from '../catalog'
 import { providerRoots, removeTemporaryHomes, temporaryHome } from '../config-files.test-support'
 import { createConfigReadCache } from '../config-read-cache'
 import { classifyConnectionResponse } from '../connection-check'
-import { createInstallAccountCheck, type InstallAccountCheckDependencies } from '../install-account-gate'
+import { createInstallAccountCheck, InstallAccountGateError, type InstallAccountCheckDependencies } from '../install-account-gate'
 import { handOffInstallCancellation, InstallCancellationRegistry, InstallCancelledError } from '../install-cancellation'
 import { registerAntigravityHandlers } from '../ipc/handlers/antigravity'
 import { createIpcHandlerContext, type IpcHandlerContext } from '../ipc/handlers/context'
@@ -19,10 +19,12 @@ import { registerExternalClientHandlers } from '../ipc/handlers/external-clients
 import { registerToolHandlers } from '../ipc/handlers/tools'
 import type { RendererMessageTarget } from '../system-service'
 import { createToolInstallBoard } from '../tool-install-board'
-import type { AgentsDomainEvent, AgentToolId } from '../ui-bridge/core/agents-contract'
+import type { AgentsDomainEvent, AgentToolId, ConversationToolId } from '../ui-bridge/core/agents-contract'
+import { agentsDomain } from '../ui-bridge/domains/agents'
 import { createInstallFailureObserver } from '../usage-stats'
 import { createAgentsService, describeOwnKeyFailure, type ExpiredKeyChoice } from './agents-service'
 import { createMacCodexSettings, readToolSettings } from './codex-settings'
+import type { DeepSeekDesktopChange, DeepSeekDesktopStatus, DeepSeekDesktopUninstall } from './deepseek-desktop'
 import type { HostOperations } from './host-operations'
 
 vi.mock('electron', () => ({ clipboard: {}, shell: {} }))
@@ -80,7 +82,7 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
     macCodexLaunchTime: async () => 'stopped',
     macCodexSettings: async () => 'unknown',
     homeDirectory: '/home/x',
-    operations: { run: run as never, assertInstallAccount, launchProject },
+    operations: { run: run as never, assertInstallAccount, launchProject, confirmNewLaunchWorkspace: async (_target, folder) => folder },
     system: {
       scan, cliInstalled,
       subscribeToolsChanged(listener) { toolsChanged = listener; return () => { toolsChanged = () => {} } },
@@ -149,7 +151,307 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+describe('DeepSeek desktop changes', () => {
+  const toolId = 'deepseek-desktop'
+  const request = { toolIds: [toolId] } as const
+  const installed = { supported: true, installed: true, version: '0.4.0-rc.2', path: 'D:\\Apps\\DeepSeek Harness.exe' } as const
+  const missing = { supported: true, installed: false } as const
+
+  async function fixture(status: DeepSeekDesktopStatus = missing) {
+    const gate = createAccountWorkGate({ assertReady() {}, revision: () => 1 })
+    const inspect = vi.fn(async () => status)
+    const install = vi.fn<(change: DeepSeekDesktopChange) => Promise<void>>()
+    const uninstall = vi.fn<(change: DeepSeekDesktopUninstall) => Promise<void>>()
+    const finished = vi.fn()
+    const app = createFixture({}, undefined, {
+      deepSeekDesktop: { inspect, install, uninstall, launch: vi.fn() },
+      beginAccountWork: gate.queue, onInstallFinished: finished,
+    })
+    onTestFinished(() => app.service.dispose())
+    await app.ready()
+    return { ...app, inspect, install, uninstall, finished, gate }
+  }
+
+  it('installs only on an individual request, reads the real version and never prepares an account', async () => {
+    const f = await fixture()
+    f.install.mockImplementation(async change => {
+      await change.assertAllowed()
+      change.report('downloading', 37)
+      await change.assertAllowed()
+      change.report('installing')
+      f.inspect.mockResolvedValue(installed)
+    })
+    expect(await f.service.install({ toolIds: [toolId, 'codex'] })).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(f.service.activeCount()).toBe(0))
+    expect(f.install).not.toHaveBeenCalled()
+    expect(f.installed.has('codex')).toBe(true)
+    f.whenReady.mockClear()
+    f.run.mockClear()
+    expect(await f.service.install(request)).toMatchObject({ ok: true })
+    await vi.waitFor(async () => expect(await f.statusOf(toolId)).toEqual({ kind: 'installed', version: installed.version, updateVersion: null }))
+    expect(f.assertInstallAccount).toHaveBeenCalledTimes(2)
+    expect(f.assertInstallAccount).toHaveBeenCalledWith(toolId, f.install.mock.calls[0][0].signal)
+    expect(f.whenReady).not.toHaveBeenCalled()
+    expect(f.run).not.toHaveBeenCalled()
+    expect(f.installHarness).not.toHaveBeenCalled()
+    expect(f.notices().at(-1)).toMatch(/DeepSeek 桌面版已安装.*原版.*账号设置/)
+    expect(await f.service.install(request)).toMatchObject({ ok: false })
+    expect(await f.service.reinstall({ toolId })).toMatchObject({ ok: false })
+    expect(await f.service.update({ toolId })).toMatchObject({ ok: false })
+    expect(await f.service.setSource({ toolId, source: 'account' })).toMatchObject({ ok: false })
+    expect(f.install).toHaveBeenCalledOnce()
+  })
+
+  it('refuses an unsupported or inconclusive desktop check even if the installer exists', async () => {
+    const f = await fixture({ supported: false })
+    expect(await f.service.install(request)).toMatchObject({ ok: false, error: { code: 'NOT_SUPPORTED' } })
+    f.inspect.mockRejectedValue(new Error('识别失败'))
+    await f.service.recheck()
+    await vi.waitFor(async () => expect(await f.statusOf(toolId)).toEqual({ kind: 'unknown' }))
+    expect(await f.service.install(request)).toMatchObject({ ok: false })
+    expect(f.install).not.toHaveBeenCalled()
+    expect(f.assertInstallAccount).not.toHaveBeenCalled()
+  })
+
+  it('keeps the card busy until the cancelled download stops, ignores late progress and seals the retry', async () => {
+    const f = await fixture()
+    const cleaning = deferred<void>()
+    const writing = deferred<void>()
+    f.install.mockImplementationOnce(async change => {
+      change.report('downloading', 42)
+      await cleaning.promise
+      change.assertCurrent()
+    }).mockImplementationOnce(async change => {
+      change.report('verifying')
+      change.report('installing')
+      await writing.promise
+      f.inspect.mockResolvedValue(installed)
+    })
+    expect(await f.service.install(request)).toMatchObject({ ok: true })
+    expect(await f.statusOf(toolId)).toMatchObject({ step: 'download', percent: 42, cancellable: true })
+    const first = f.install.mock.calls[0][0]
+    expect(await f.service.cancelInstall({ toolId })).toMatchObject({ ok: true })
+    expect(first.signal.aborted).toBe(true)
+    expect(await f.statusOf(toolId)).toMatchObject({ step: 'cancelling', cancellable: false })
+    await f.service.install(request)
+    expect(f.install).toHaveBeenCalledOnce()
+    cleaning.resolve()
+    await vi.waitFor(() => expect(f.service.activeCount()).toBe(0))
+    expect(f.finished).not.toHaveBeenCalled()
+    expect(await f.service.install(request)).toMatchObject({ ok: true })
+    first.report('queued')
+    expect(await f.statusOf(toolId)).toMatchObject({ kind: 'running', step: 'install', percent: null, cancellable: false })
+    expect(await f.service.cancelInstall({ toolId })).toMatchObject({ ok: false, error: { code: 'NOT_CANCELLABLE' } })
+    expect(f.install.mock.calls[1][0].signal.aborted).toBe(false)
+    writing.resolve()
+    await vi.waitFor(() => expect(f.service.activeCount()).toBe(0))
+    expect(f.finished).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ succeeded: true }))
+  })
+
+  it('detaches a cancelled account check and stops on a second refusal before writing', async () => {
+    const f = await fixture()
+    const late = deferred<void>()
+    const download = vi.fn()
+    const write = vi.fn()
+    f.assertInstallAccount.mockReturnValueOnce(late.promise).mockResolvedValueOnce().mockRejectedValueOnce(new InstallAccountGateError('recharge'))
+    f.install.mockImplementation(async change => {
+      await change.assertAllowed()
+      download()
+      await change.assertAllowed()
+      write()
+    })
+    expect(await f.service.install(request)).toMatchObject({ ok: true })
+    expect(f.assertInstallAccount).toHaveBeenCalledOnce()
+    await f.service.cancelInstall({ toolId })
+    await vi.waitFor(() => expect(f.service.activeCount()).toBe(0))
+    await f.service.install(request)
+    late.resolve()
+    await vi.waitFor(async () => expect(await f.statusOf(toolId)).toMatchObject({ kind: 'failed', task: 'install', title: '余额不足' }))
+    expect(download).toHaveBeenCalledOnce()
+    expect(write).not.toHaveBeenCalled()
+    expect(f.finished).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ succeeded: false }))
+    f.switchUser()
+    expect(await f.statusOf(toolId)).toEqual({ kind: 'not-installed' })
+  })
+
+  it.each(['install', 'uninstall'] as const)('drops a queued %s on an account switch without notifying the next person', async task => {
+    const f = await fixture(task === 'install' ? missing : installed)
+    const wait = deferred<void>()
+    const write = vi.fn()
+    f[task].mockImplementation(async change => {
+      change.report('queued')
+      await wait.promise
+      await change.assertAllowed()
+      write()
+    })
+    const result = await (task === 'install' ? f.service.install(request) : f.service.uninstall({ toolId }))
+    expect(result).toMatchObject({ ok: true })
+    expect(await f.statusOf(toolId)).toMatchObject({ kind: 'waiting', task })
+    expect([f.service.activeCount(), f.service.accountBoundCount()]).toEqual([1, 1])
+    f.gate.abortQueued()
+    expect(f[task].mock.calls[0][0].signal.aborted).toBe(true)
+    f.switchUser()
+    wait.resolve()
+    await vi.waitFor(() => expect(f.service.activeCount()).toBe(0))
+    expect(write).not.toHaveBeenCalled()
+    expect(f.assertInstallAccount).not.toHaveBeenCalled()
+    expect(f.finished).not.toHaveBeenCalled()
+    expect(f.notices()).toEqual([])
+    expect(await f.statusOf(toolId)).not.toMatchObject({ kind: 'failed' })
+  })
+
+  it('lets an installer already writing finish after a switch without sending its result to the next user', async () => {
+    const f = await fixture()
+    const writing = deferred<void>()
+    f.install.mockImplementation(async change => {
+      change.report('installing')
+      await writing.promise
+      f.inspect.mockResolvedValue(installed)
+    })
+    expect(await f.service.install(request)).toMatchObject({ ok: true })
+    // 系统已经接手，退出登录的提示不能再说它会停。
+    await vi.waitFor(() => expect([f.service.activeCount(), f.service.accountBoundCount()]).toEqual([1, 0]))
+    f.gate.abortQueued()
+    f.switchUser()
+    expect(f.install.mock.calls[0][0].signal.aborted).toBe(false)
+    writing.resolve()
+    await vi.waitFor(async () => expect(await f.statusOf(toolId)).toMatchObject({ kind: 'installed', version: installed.version }))
+    expect(f.finished).not.toHaveBeenCalled()
+    expect(f.notices()).toEqual([])
+  })
+
+  it('asks to remove the copy the customer was looking at, even if another one turns up while waiting', async () => {
+    const f = await fixture(installed)
+    const moved = '安装已变动，请重新检测。'
+    const wait = deferred<void>()
+    f.uninstall.mockImplementationOnce(async change => {
+      change.report('queued')
+      await wait.promise
+      change.report('checking')
+      throw new Error(moved)
+    })
+    expect(await f.service.uninstall({ toolId })).toMatchObject({ ok: true })
+    expect(await f.statusOf(toolId)).toMatchObject({ kind: 'waiting', task: 'uninstall' })
+    const other = { ...installed, version: '0.5.0', path: 'E:\\Tools\\DeepSeek Harness.exe' }
+    f.inspect.mockResolvedValue(other)
+    wait.resolve()
+    await vi.waitFor(() => expect(f.notices()).toContain(moved))
+    expect(f.uninstall.mock.calls[0][0].confirmed).toEqual({ path: installed.path, version: installed.version })
+    await vi.waitFor(async () => expect(await f.statusOf(toolId)).toEqual({ kind: 'installed', version: other.version, updateVersion: null }))
+    // 重新看过、再点一次，才轮到现在这一份。
+    f.uninstall.mockResolvedValueOnce()
+    expect(await f.service.uninstall({ toolId })).toMatchObject({ ok: true })
+    expect(f.uninstall.mock.calls[1][0].confirmed).toEqual({ path: other.path, version: other.version })
+    await vi.waitFor(() => expect(f.service.activeCount()).toBe(0))
+  })
+
+  it('uninstalls only the program, keeping the running-app hint and never checking balance', async () => {
+    const f = await fixture(installed)
+    const exit = '请先退出 DeepSeek 桌面版，再试一次。'
+    const removing = deferred<void>()
+    f.uninstall.mockRejectedValueOnce(new Error(exit)).mockImplementationOnce(async change => {
+      await change.assertAllowed()
+      change.report('installing')
+      await removing.promise
+      f.inspect.mockResolvedValue(missing)
+    })
+    expect(await f.service.uninstall({ toolId })).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(f.notices()).toContain(exit))
+    expect(await f.statusOf(toolId)).toMatchObject({ kind: 'installed' })
+    expect(await f.service.uninstall({ toolId })).toMatchObject({ ok: true })
+    await vi.waitFor(async () => expect(await f.statusOf(toolId)).toMatchObject({ task: 'uninstall', step: 'install', cancellable: false }))
+    expect(await f.service.cancelInstall({ toolId })).toMatchObject({ ok: false, error: { code: 'NOT_CANCELLABLE' } })
+    expect(await f.service.uninstall({ toolId })).toMatchObject({ ok: false, error: { code: 'TOOL_BUSY' } })
+    removing.resolve()
+    await vi.waitFor(async () => expect(await f.statusOf(toolId)).toEqual({ kind: 'not-installed' }))
+    expect(f.notices().at(-1)).toMatch(/已卸载.*设置.*对话/)
+    expect(f.assertInstallAccount).not.toHaveBeenCalled()
+    expect(f.finished).not.toHaveBeenCalled()
+    expect(f.whenReady).not.toHaveBeenCalled()
+  })
+})
+
 describe('agents service', () => {
+  it('waits for a slower DeepSeek desktop check before committing to the CLI fallback', async () => {
+    const result = deferred<{ supported: true; installed: true; version: string; path: string }>()
+    const desktop = { inspect: vi.fn(() => result.promise), launch: vi.fn(async () => {}) }
+    const openDeepSeekTerminal = vi.fn()
+    const f = createFixture({}, undefined, { deepSeekDesktop: desktop, openDeepSeekTerminal })
+    await f.ready()
+    expect(desktop.inspect).toHaveBeenCalledOnce()
+    await f.service.launch({ toolId: 'deepseek' })
+    result.resolve({ supported: true, installed: true, version: '0.4.0-rc.2', path: 'D:\\Apps\\DeepSeek Harness.exe' })
+    await vi.waitFor(() => expect(f.notices()).toEqual(['已打开 DeepSeek 桌面版']))
+    expect(desktop.launch).toHaveBeenCalledOnce()
+    expect(openDeepSeekTerminal).not.toHaveBeenCalled()
+    // The renderer can still be showing its earlier CLI-only snapshot.
+    await f.service.launch({ toolId: 'deepseek' })
+    await vi.waitFor(() => expect(desktop.launch).toHaveBeenCalledTimes(2))
+    expect(f.run.mock.calls.some(([channel]) => channel === 'workspace:choose')).toBe(false)
+  })
+
+  it('opens the verified DeepSeek desktop once without choosing a folder or preparing account settings', async () => {
+    const opened = deferred<void>()
+    const desktop = {
+      inspect: vi.fn(async () => ({ supported: true, installed: true, version: '0.4.0-rc.2', path: 'D:\\Apps\\DeepSeek Harness.exe' } as const)),
+      launch: vi.fn(() => opened.promise),
+    }
+    const f = createFixture({}, undefined, { deepSeekDesktop: desktop })
+    await f.ready()
+    expect(await f.statusOf('deepseek-desktop')).toEqual({ kind: 'installed', version: '0.4.0-rc.2', updateVersion: null })
+    const request = { toolId: 'deepseek-desktop' } as const
+    expect(await f.service.uninstall(request)).toMatchObject({ ok: false, error: { code: 'NOT_SUPPORTED' } })
+    await Promise.all([f.service.launch(request), f.service.launch(request)])
+    expect(desktop.launch).toHaveBeenCalledTimes(1)
+    opened.reject(new Error('请先核对桌面版的安装位置。'))
+    await vi.waitFor(() => expect(f.notices()).toContain('请先核对桌面版的安装位置。'))
+    expect(f.run.mock.calls.some(([channel]) => channel === 'workspace:choose')).toBe(false)
+    expect(f.whenReady).not.toHaveBeenCalled()
+  })
+
+  it('looks again right after a failed open, so a desktop app removed in the system gives way to the CLI', async () => {
+    const inspect = vi.fn(async () => ({ supported: true, installed: true, version: '0.4.0-rc.2' as string | null, path: 'D:\\Apps\\DeepSeek Harness.exe' }))
+    const desktop = { inspect, launch: vi.fn(async () => { throw new Error('未找到 DeepSeek 桌面版，请安装后重新检测。') }) }
+    const f = createFixture({}, undefined, { deepSeekDesktop: desktop as never })
+    await f.ready()
+    inspect.mockResolvedValue({ supported: true, installed: false } as never)
+    await f.service.launch({ toolId: 'deepseek-desktop' })
+    await vi.waitFor(async () => expect((await f.statusOf('deepseek-desktop'))?.kind).toBe('not-installed'))
+    expect(inspect).toHaveBeenCalledTimes(2)
+  })
+
+  it('never installs or configures a DeepSeek desktop through a stale request', async () => {
+    const f = createFixture({}, undefined, {
+      deepSeekDesktop: { inspect: async () => ({ supported: true, installed: false }), launch: vi.fn() },
+    })
+    await f.ready()
+    const toolId = 'deepseek-desktop'
+    expect(await f.service.install({ toolIds: [toolId] })).toMatchObject({ ok: false, error: { code: 'NOT_SUPPORTED' } })
+    expect(await f.service.setSource({ toolId, source: 'account' })).toMatchObject({ ok: false })
+    expect(await f.service.uninstall({ toolId })).toMatchObject({ ok: false })
+    expect(f.installHarness).not.toHaveBeenCalled()
+    expect(f.assertInstallAccount).not.toHaveBeenCalled()
+  })
+
+  it('hands only the chosen workspace to the original DeepSeek CLI and honors cancellation and account changes', async () => {
+    const folder = deferred<string>()
+    const choose = vi.fn().mockResolvedValueOnce('/work/first').mockResolvedValueOnce(null).mockReturnValueOnce(folder.promise)
+    const openDeepSeekTerminal = vi.fn(async () => {})
+    const f = createFixture({ 'workspace:choose': choose }, undefined, { openDeepSeekTerminal })
+    const request = { toolId: 'deepseek' } as const
+    expect((await f.service.launch(request)).ok).toBe(true)
+    await vi.waitFor(() => expect(f.notices()).toContain('已打开 DeepSeek Harness'))
+    expect(openDeepSeekTerminal).toHaveBeenCalledWith('/work/first', expect.any(Function), undefined)
+    await f.service.launch(request)
+    await vi.waitFor(() => expect(f.events.some(event => event.type === 'launch-cancelled')).toBe(true))
+    await f.service.launch(request)
+    f.switchUser()
+    folder.resolve('/work/late')
+    await vi.waitFor(() => expect(f.runtimeLog.exception).toHaveBeenCalled())
+    expect(openDeepSeekTerminal).toHaveBeenCalledTimes(1)
+    expect(f.whenReady).not.toHaveBeenCalled()
+  })
+
   it('counts a failed background install once, but never a cancellation or a successful retry', async () => {
     const observe = vi.fn()
     let failure: Error | null = new Error('EACCES in a private folder')
@@ -639,6 +941,35 @@ describe('agents service', () => {
       expect(app.notices()[0]).toContain('只读')
       expect(app.notices()[0]).toContain('可能未使用当前账号')
       expect(app.notices()[0]).not.toContain('/project/talk')
+    })
+
+    it('opens the DeepSeek CLI in the verified project and only brings the desktop app forward', async () => {
+      // 页面点下去先经过正式入口的核对，再到这里。入口不收的，这里做得再对客户也打不开。
+      const fromPage = (toolId: ConversationToolId) => agentsDomain.methods.launch.input({ ...request, toolId })
+      const resolveConversationWorkspace = vi.fn().mockResolvedValueOnce('/project/talk').mockResolvedValueOnce('/project/talk')
+        .mockResolvedValueOnce('/project/talk').mockResolvedValueOnce('/project/other')
+      const openDeepSeekTerminal = vi.fn(async () => {})
+      const choose = vi.fn()
+      const app = createFixture({ 'workspace:choose': choose }, undefined, { resolveConversationWorkspace, openDeepSeekTerminal })
+      await app.service.launch(fromPage('deepseek'))
+      await vi.waitFor(() => expect(app.notices()).toEqual(['已打开 DeepSeek Harness']))
+      expect(resolveConversationWorkspace.mock.calls).toEqual([['talk-1', 'dsh'], ['talk-1', 'dsh']])
+      expect(openDeepSeekTerminal).toHaveBeenCalledWith('/project/talk', expect.any(Function), expect.any(Function))
+      // 打开前项目换了位置，不能悄悄开到旧文件夹。
+      await app.service.launch(fromPage('deepseek'))
+      await vi.waitFor(() => expect(app.notices()).toContain('这段对话的项目文件夹已更改，请重新打开。'))
+      expect(openDeepSeekTerminal).toHaveBeenCalledTimes(1)
+      expect(choose).not.toHaveBeenCalled()
+
+      const launchDesktop = vi.fn(async () => {})
+      const resolve = vi.fn(async () => '/project/talk')
+      const desktop = createFixture({}, undefined, {
+        resolveConversationWorkspace: resolve,
+        deepSeekDesktop: { inspect: vi.fn(async () => ({ supported: true, installed: true, version: null })), launch: launchDesktop } as never,
+      })
+      await desktop.service.launch(fromPage('deepseek-desktop'))
+      await vi.waitFor(() => expect(launchDesktop).toHaveBeenCalledTimes(1))
+      expect(resolve).not.toHaveBeenCalled()
     })
 
     it('uses the ordinary opener only for a confirmed default workspace', async () => {

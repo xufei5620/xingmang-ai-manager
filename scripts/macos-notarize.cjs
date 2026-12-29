@@ -6,6 +6,10 @@ const { spawnSync } = require('node:child_process')
 
 const CHANNEL = 'XINGMANG_MAC_DEVELOPER_ID_RELEASE'
 const PROFILE = 'xingmang-notary'
+const BUILDER_STAGES = new Set([
+  '应用打包', '应用签名', '复核 Developer ID 签名', '准备应用公证包', 'Apple 公证',
+  '贴公证票据', '核对公证票据', 'Gatekeeper 核验',
+])
 const SECRET_NAMES = [
   'XINGMANG_MAC_DEVELOPER_ID_P12_BASE64',
   'XINGMANG_MAC_DEVELOPER_ID_P12_PASSWORD',
@@ -61,7 +65,37 @@ function resolveDeveloperIdSigning(env) {
   if (!/^[A-F0-9]{40}$/.test(identity) || !path.isAbsolute(env.CSC_KEYCHAIN || '')) {
     throw new BuildError('Developer ID 缺少临时钥匙串或证书指纹')
   }
-  return { identity, keychain: env.CSC_KEYCHAIN }
+  return { identity, keychain: env.CSC_KEYCHAIN, stageFile: builderStageFile(env.CSC_KEYCHAIN) }
+}
+
+function builderStageFile(keychain) {
+  return path.join(path.dirname(keychain), 'builder-stage')
+}
+
+// electron-builder can fail before afterSign runs. Mark the handoff to the
+// signer in afterPack and reset after each successful architecture. Never
+// store stdout, thrown messages, or even a string supplied by the packager.
+function recordBuilderStage(signing, stage) {
+  if (!signing.stageFile) return
+  if (!BUILDER_STAGES.has(stage)) throw new BuildError('无法识别应用打包步骤')
+  const temporary = signing.stageFile + '.tmp'
+  fs.writeFileSync(temporary, stage, { flag: 'wx', mode: 0o600 })
+  fs.renameSync(temporary, signing.stageFile)
+}
+
+function readBuilderStage(keychain) {
+  const file = builderStageFile(keychain)
+  try {
+    const stat = fs.lstatSync(file)
+    if (stat.isFile() && stat.nlink === 1 && stat.size <= 128) {
+      const stage = fs.readFileSync(file, 'utf8')
+      if (BUILDER_STAGES.has(stage)) return stage
+    }
+  } catch {
+    // A crash before the first hook, or an unreadable marker, is a build
+    // failure. Diagnostics from a child are never an alternate source.
+  }
+  return '应用打包'
 }
 
 // Child errors, tool output and builder identity logs can all contain private
@@ -124,8 +158,12 @@ function notarize(file, submission, signing, run) {
   verifyTicket(file, signing.identity, run)
 }
 
-function createNotaryHooks(signing, run = createRunner(process.env)) {
+function createNotaryHooks(signing, execute = createRunner(process.env)) {
   const verified = new Set()
+  function run(label, ...args) {
+    recordBuilderStage(signing, label)
+    return execute(label, ...args)
+  }
   return {
     async afterSign({ appOutDir, packager, arch }) {
       const app = path.join(appOutDir, packager.appInfo.productFilename + '.app')
@@ -138,6 +176,7 @@ function createNotaryHooks(signing, run = createRunner(process.env)) {
         run('准备应用公证包', '/usr/bin/ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', app, zip])
         notarize(app, zip, signing, run)
         verified.add(arch)
+        recordBuilderStage(signing, '应用打包')
       } finally {
         fs.rmSync(directory, { recursive: true, force: true })
       }
@@ -150,5 +189,5 @@ function createNotaryHooks(signing, run = createRunner(process.env)) {
 
 module.exports = {
   BuildError, CHANNEL, PROFILE, assertChannel, assertHostedMac, requireSecrets, resolveDeveloperIdSigning,
-  createRunner, createNotaryHooks, verifySignature, verifyTicket, notarize,
+  createRunner, createNotaryHooks, verifySignature, verifyTicket, notarize, recordBuilderStage, readBuilderStage,
 }

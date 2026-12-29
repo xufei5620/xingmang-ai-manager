@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { buildMailMessages } from '../mail/mail-notices'
-import { addressOf, createMailBench, credential, leaseA, leaseB, mailFrom, unwrap, type MailBench } from '../mail/mail-service.test-support'
+import { addressOf, answerNormally, createMailBench, credential, leaseA, leaseB, mailFrom, unwrap, type MailBench } from '../mail/mail-service.test-support'
 import { createFakeMailbox } from '../mail/mailbox-server.test-support'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { createMessageCenter } from './center'
@@ -67,6 +67,37 @@ describe('messages of the daily mail report', () => {
     await bench.connect()
     expect(await messages()).toEqual({ unreadCount: 0, items: [] })
     expect(onError).not.toHaveBeenCalled()
+  })
+
+  it('exposes a structured reply count on the latest digest only', async () => {
+    const { bench } = await createFixture()
+    await bench.connect()
+    await bench.accept()
+    expect(buildMailMessages(await bench.service.readNotices())).toMatchObject([{ mailPendingReplyCount: 2 }])
+    bench.featureOff = '暂停使用'
+    expect(buildMailMessages(await bench.service.readNotices())[0]).not.toHaveProperty('mailPendingReplyCount')
+    bench.featureOff = null
+    await bench.advance(day)
+    const messages = buildMailMessages(await bench.service.readNotices())
+    expect(messages[0]).toMatchObject({ category: 'task', mailPendingReplyCount: 0 })
+    expect(messages[1]).not.toHaveProperty('mailPendingReplyCount')
+  })
+
+  it('keeps a balance warning across an empty day without sending or ringing again', async () => {
+    const { bench, center, messages } = await createFixture()
+    await bench.connect()
+    bench.model.answer = () => ({ kind: 'rejected', reason: 'insufficient-balance' })
+    const { reportId } = await bench.accept()
+    const issue = ['waiting', '余额不足，汇报未完成']
+    expect((await messages()).items).toContainEqual(issue)
+    await center.service.markAllRead()
+    await bench.advance(day)
+    expect(await messages()).toEqual({ unreadCount: 1, items: [['task', '汇报已生成'], issue] })
+    expect(bench.model.calls).toHaveLength(1)
+    bench.model.answer = answerNormally
+    unwrap(await bench.service.rerun({ reportId, aiFamily: 'deepseek', clientRequestId: 'after-top-up' }))
+    await bench.settle()
+    expect((await messages()).items).not.toContainEqual(issue)
   })
 
   it('keeps one message a day, and a second look at the same day is not new', async () => {

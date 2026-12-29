@@ -28,6 +28,8 @@ export interface ArrivalNotice extends DesktopNotice {
 
 /** 同一个群聊、同一组分工、同一个对话里的几条说的是一件事；Bot 各是各的。 */
 function topicOf(source: MessageSource, { key, target }: SourceMessage): string {
+  // 一次整理可能有多个邮箱同时连不上，都到每日邮件里处理。
+  if (source === 'mail') return 'mail:waiting'
   switch (target.kind) {
     case 'group-chat': return `${source}:${target.groupId}`
     case 'teamwork':
@@ -50,12 +52,13 @@ function titleOf(source: MessageSource, { title }: SourceMessage): string | null
     case 'settings': return title
     case 'teamwork': return '多 AI 分工'
     case 'groupChat': return 'AI 群聊'
+    case 'mail': return '邮件汇报'
     default: return null
   }
 }
 
 /**
- * 消息中心新来的几条要不要弹。同一件事一次来了几条只弹一条。自动任务、邮件、公告各自弹过了；
+ * 消息中心新来的几条要不要弹。同一件事一次来了几条只弹一条。自动任务、邮件到期提醒、公告各自弹过了；
  * 对话的做完、没做完不进消息中心，在下面另外听。
  */
 export function buildArrivalNotices(source: MessageSource, messages: readonly SourceMessage[]): readonly ArrivalNotice[] {
@@ -63,6 +66,7 @@ export function buildArrivalNotices(source: MessageSource, messages: readonly So
   for (const message of messages) {
     // 还有别的 AI 在做的先不弹，最后一家停下时一起说。
     if (message.category === 'announcement' || message.quiet) continue
+    if (source === 'mail' && message.category !== 'waiting') continue
     const topic = topicOf(source, message)
     topics.set(topic, [...topics.get(topic) ?? [], message])
   }

@@ -16,7 +16,7 @@ const REQUEST_HEADERS = { 'user-agent': 'xingmang-published-cos-sync', accept: '
 
 function validateTag(tag) {
   if (typeof tag !== 'string' || tag.length > 64 || !/^v0\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(tag)) {
-    throw new Error('只能导入正式 v0.x.x 版本标签')
+    throw new Error('只能导入正式 v0.x.x 版本标签。1.0 起请使用 publish-release 的 cos-sync 作业核验 Developer ID 正式产物')
   }
   return tag
 }

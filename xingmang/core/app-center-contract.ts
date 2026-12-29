@@ -126,6 +126,8 @@ export interface AppCenterAppResumeSnapshot {
   readonly isViewActive: boolean
   readonly activeTasks: readonly AppCenterActiveTaskSummary[]
   readonly pendingApprovals: readonly AppCenterPendingApprovalSummary[]
+  /** 仅邮件汇报。最新一份已生成且还有待回复的邮件时才有，和邮箱故障等待处理项分开。 */
+  readonly mailPendingReplyCount?: number
   readonly recentAlerts: readonly AppCenterBackgroundAlert[]
   readonly draftPolicy: AppCenterDraftPolicy
   readonly snapshotAt: string

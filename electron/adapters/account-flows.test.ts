@@ -170,7 +170,7 @@ function createFakeAccountServer() {
   }
 }
 
-function createFlowFixture() {
+function createFlowFixture(verifyBeforeSwitch = false) {
   const server = createFakeAccountServer()
   let vaultContent: string | null = null
   let vaultWritesFail = false
@@ -190,9 +190,11 @@ function createFlowFixture() {
   const clipboard = vi.fn(async (_text: string) => undefined)
   let adapter: ReturnType<typeof createAccountAdapter>
 
+  const quiesce = vi.fn(async () => undefined)
   const realm = createRealmAccountService({
     vault,
-    quiesce: async () => undefined,
+    verifyBeforeSwitch,
+    quiesce,
     onChanged: () => adapter?.onSessionChanged(),
     onTransitionSettled: () => adapter?.onSessionChanged(),
     createClient: (siteId, onSessionChange) => {
@@ -228,7 +230,7 @@ function createFlowFixture() {
   const service: AccountDomainService = adapter.service
   const events: AccountDomainEvent[] = []
   service.subscribe(event => events.push(event))
-  return { server, realm, adapter, service, events, remembered, clipboard, legacyChange, failVaultWrites: (value: boolean) => { vaultWritesFail = value } }
+  return { server, realm, adapter, service, events, remembered, clipboard, legacyChange, quiesce, failVaultWrites: (value: boolean) => { vaultWritesFail = value } }
 }
 
 function createLegacyHandle(onSessionChange: (account: RealmSavedAccount | null) => void, changePassword: RelayBackendClient['changePassword']) {
@@ -267,8 +269,8 @@ describe('account flows on the real client and account service', () => {
   const cleanups: Array<() => void> = []
   afterEach(() => { while (cleanups.length) cleanups.pop()?.() })
 
-  function fixture() {
-    const f = createFlowFixture()
+  function fixture(verifyBeforeSwitch = false) {
+    const f = createFlowFixture(verifyBeforeSwitch)
     cleanups.push(() => { expectNoSecrets(f.events); f.adapter.dispose() })
     return f
   }
@@ -279,6 +281,86 @@ describe('account flows on the real client and account service', () => {
     f.events.length = 0
     return f
   }
+
+  describe('verified account switches', () => {
+    const target = { identifier: 'chen@example.com', loginPassword: 'old-password-1' }
+
+    async function online() {
+      const f = fixture(true)
+      await expect(f.service.login({ identifier: 'lin@example.com', loginPassword: 'old-password-1' })).resolves.toMatchObject({ ok: true })
+      // 先让界面记下昵称，下面的资料查询不会因第一次拿到昵称另外发布一次会话更新。
+      await expect(f.service.getProfile()).resolves.toMatchObject({ ok: true, data: { userId: 7 } })
+      f.events.length = 0
+      f.quiesce.mockClear()
+      return f
+    }
+
+    it.each(['bad password', 'offline'] as const)('keeps the current request and lease intact when login fails (%s)', async reason => {
+      const f = await online()
+      const before = await f.service.getSession()
+      const profile = f.server.holdReply(path => path === '/api/user/self')
+      const reading = f.service.getProfile()
+      await profile.arrived
+      if (reason === 'offline') f.server.setRule(path => path === '/api/user/login' ? 'never-sent' : undefined)
+      const result = await f.service.login({ ...target, loginPassword: 'wrong' })
+      profile.release()
+      expect(result).toMatchObject({ ok: false, error: { code: reason === 'offline' ? 'NETWORK_ERROR' : 'INVALID_CREDENTIALS' } })
+      await expect(reading).resolves.toMatchObject({ ok: true, data: { userId: 7 } })
+      expect(await f.service.getSession()).toEqual(before)
+      expect(f.quiesce).not.toHaveBeenCalled()
+      expect(f.events).toEqual([])
+    })
+
+    it('keeps the current account usable until the second factor succeeds and rejects overlapping sign-ins', async () => {
+      const f = await online()
+      const revision = f.realm.client.getSessionRevision!()
+      f.server.user(8).twoFactor = true
+      await expect(f.service.login(target)).resolves.toMatchObject({ ok: true, data: { status: 'two-factor-required' } })
+      const waiting = f.server.holdReply(path => path === '/api/user/login/2fa')
+      const rejected = f.service.submitTwoFactorCode({ twoFactorCode: '000000' })
+      await waiting.arrived
+      try {
+        await expect(f.service.getProfile()).resolves.toMatchObject({ ok: true, data: { userId: 7 } })
+        await expect(f.service.login(target)).resolves.toMatchObject({ ok: false, error: { code: 'BUSY' } })
+        await expect(f.service.logout()).resolves.toMatchObject({ ok: false, error: { code: 'BUSY' } })
+      } finally { waiting.release() }
+      await expect(rejected).resolves.toMatchObject({ ok: false, error: { code: 'TWO_FACTOR_INVALID_CODE' } })
+      expect(f.realm.client.getSessionRevision!()).toBe(revision)
+      expect(f.events.map(event => event.type)).toEqual(['two-factor-required', 'session-changed'])
+      expect(f.quiesce).not.toHaveBeenCalled()
+      await expect(f.service.submitTwoFactorCode({ twoFactorCode: '123456' })).resolves.toMatchObject({ ok: true, data: { lease: { userId: 8 } } })
+      expect(f.quiesce).toHaveBeenCalledOnce()
+      expect(f.events.filter(event => event.type === 'account-scope-reset')).toHaveLength(1)
+    })
+
+    it.each(['expired', 'offline'] as const)('preserves the working session when saved-account verification fails (%s)', async reason => {
+      const f = await online()
+      await expect(f.service.login(target)).resolves.toMatchObject({ ok: true })
+      const before = await f.service.getSession()
+      f.quiesce.mockClear()
+      f.events.length = 0
+      if (reason === 'offline') f.server.setRule(path => path === '/api/user/auth/refresh' ? 'never-sent' : undefined)
+      else for (const [key, value] of f.server.sessions) if (value.userId === 7) f.server.sessions.delete(key)
+      const result = await f.service.switchSavedAccount({ savedAccountId: savedAccountId(origin, 7) })
+      expect(result).toMatchObject({ ok: false, error: { code: reason === 'offline' ? 'NETWORK_ERROR' : 'SAVED_ACCOUNT_EXPIRED' } })
+      await expect(f.service.getProfile()).resolves.toMatchObject({ ok: true, data: { userId: 8 } })
+      expect(await f.service.getSession()).toEqual(before)
+      expect(f.quiesce).not.toHaveBeenCalled()
+      expect(f.events.map(event => event.type)).toEqual(['saved-accounts-changed'])
+    })
+
+    it('does not send a second credential operation while a switch is being verified', async () => {
+      const f = await online()
+      const waiting = f.server.holdReply(path => path === '/api/user/login')
+      const pending = f.service.login(target)
+      await waiting.arrived
+      let registration
+      try { registration = await f.service.register(registerInput) } finally { waiting.release() }
+      await expect(pending).resolves.toMatchObject({ ok: true, data: { session: { lease: { userId: 8 } } } })
+      expect(registration).toMatchObject({ ok: false, error: { code: 'BUSY' } })
+      expect(f.server.count('POST /api/user/register')).toBe(0)
+    })
+  })
 
   describe('registration', () => {
     it('tells an address that already has an account apart from an accepted request', async () => {

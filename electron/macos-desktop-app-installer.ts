@@ -568,7 +568,7 @@ async function lstatOrNull(target: string): Promise<fs.Stats | null> {
  * 管理员（Mac 上第一个账号默认就是）能写 /Applications，放那里，访达侧边栏的「应用程序」
  * 就是它；不是管理员就放进自己的 ~/Applications，启动台照样能找到。首页检测这两处都看。
  */
-async function resolveApplicationsDirectory(userHome: string, systemDirectory: string): Promise<string> {
+export async function resolveApplicationsDirectory(userHome: string, systemDirectory: string): Promise<string> {
   try {
     const stats = await fs.promises.lstat(systemDirectory)
     if (stats.isDirectory() && !stats.isSymbolicLink()) {
@@ -683,6 +683,22 @@ function isDiskFull(error: unknown): boolean {
   return (error as NodeJS.ErrnoException | null)?.code === 'ENOSPC'
 }
 
+// /usr/bin/tar is bsdtar under SIP, and it reads zip archives as well as gzip'd tar.
+// Its defaults strip leading "/", reject ".." and refuse extraction through symlinks.
+// Never pass -P or -U: the archive isn't signed code until the bundle checks pass.
+export async function extractMacosDesktopArchive(
+  format: 'zip' | 'tar.gz',
+  archive: string,
+  extractDirectory: string,
+  runProcess: InstallMacosDesktopAppOptions['runProcess'],
+): Promise<void> {
+  await runProcess({
+    executable: '/usr/bin/tar',
+    argv: [format === 'zip' ? '-xf' : '-xzf', archive, '-C', extractDirectory],
+    timeoutMs: extractTimeoutMs,
+  })
+}
+
 async function verifyExtractedBundle(
   source: MacosDesktopAppSource,
   extractDirectory: string,
@@ -695,9 +711,20 @@ async function verifyExtractedBundle(
     throw new MacosDesktopInstallError(macosDesktopNotOfficialMessage, `压缩包内容不是单独一个 ${bundleName}：${entries.slice(0, 5).join('、')}`)
   }
   const bundle = path.posix.join(extractDirectory, bundleName)
+  await verifyMacosDesktopBundle(source, bundle, runProcess, readSystemVersion)
+  return bundle
+}
+
+/** 同一份签名与公证检查也用于卸载前复核，卸载不要求当前系统能运行这款应用。 */
+export async function verifyMacosDesktopBundle(
+  source: Pick<MacosDesktopAppSource, 'name' | 'bundleIdentifier' | 'teamIdentifier'>,
+  bundle: string,
+  runProcess: InstallMacosDesktopAppOptions['runProcess'],
+  readSystemVersion?: () => Promise<string>,
+): Promise<Record<string, unknown>> {
   const stats = await fs.promises.lstat(bundle)
   if (!stats.isDirectory() || stats.isSymbolicLink()) {
-    throw new MacosDesktopInstallError(macosDesktopNotOfficialMessage, `压缩包里的 ${bundleName} 不是普通目录`)
+    throw new MacosDesktopInstallError(macosDesktopNotOfficialMessage, `压缩包里的 ${path.posix.basename(bundle)} 不是普通目录`)
   }
 
   const info = await runProcess({
@@ -714,7 +741,7 @@ async function verifyExtractedBundle(
   if (!isRecord(plist) || plist.CFBundleIdentifier !== source.bundleIdentifier) {
     throw new MacosDesktopInstallError(macosDesktopNotOfficialMessage, `bundle identifier 不是 ${source.bundleIdentifier}`)
   }
-  if (typeof plist.LSMinimumSystemVersion === 'string') {
+  if (readSystemVersion && typeof plist.LSMinimumSystemVersion === 'string') {
     const system = await readSystemVersion()
     if (isMacosVersionBelow(system, plist.LSMinimumSystemVersion)) {
       throw new MacosDesktopInstallError(
@@ -740,7 +767,7 @@ async function verifyExtractedBundle(
     if (rejectedByCheck(error)) throw new MacosDesktopInstallError(macosDesktopNotOfficialMessage, 'Gatekeeper 没有放行（没有公证或签名已被吊销）', error)
     throw error
   }
-  return bundle
+  return plist
 }
 
 /** 跨卷时先拷到「应用程序」里这个隐藏名字下（后面接 12 位十六进制），拷完再改名。 */
@@ -1175,8 +1202,7 @@ async function unpackFromBucket(
     if (format === 'pkg') {
       await expandPackageBundle(source, archive, workDirectory, extractDirectory, options.runProcess)
     } else {
-      // Same bsdtar extraction as the vendor archive below, with the same guarantees.
-      await options.runProcess({ executable: '/usr/bin/tar', argv: [format === 'zip' ? '-xf' : '-xzf', archive, '-C', extractDirectory], timeoutMs: extractTimeoutMs })
+      await extractMacosDesktopArchive(format, archive, extractDirectory, options.runProcess)
     }
     const bundle = await verifyExtractedBundle(source, extractDirectory, bundleName, options.runProcess, readSystemVersion)
     return { version: release.version, bundle }
@@ -1276,18 +1302,7 @@ export async function installMacosDesktopApp(input: InstallMacosDesktopAppOption
     options.signal?.throwIfAborted()
     const extractDirectory = path.posix.join(staging, 'extract')
     await fs.promises.mkdir(extractDirectory, { mode: 0o700 })
-    // /usr/bin/tar is bsdtar under SIP, and it reads zip archives as well as gzip'd tar.
-    // By default it strips a leading "/", refuses entries containing ".." and will not
-    // extract through a symlink, so the archive cannot write outside the staging directory
-    // before its signature is checked. A failed extraction says nothing about who made the
-    // archive (a read error or a full disk looks the same), so it is reported as a failed
-    // install, not as an unofficial package: a swapped archive that does unpack still meets
-    // the checks below.
-    await options.runProcess({
-      executable: '/usr/bin/tar',
-      argv: [source.archiveFormat === 'zip' ? '-xf' : '-xzf', archive, '-C', extractDirectory],
-      timeoutMs: extractTimeoutMs,
-    })
+    await extractMacosDesktopArchive(source.archiveFormat, archive, extractDirectory, options.runProcess)
     const bundle = await verifyExtractedBundle(source, extractDirectory, bundleName, options.runProcess, readSystemVersion)
     return { version: release.version, bundle }
   }

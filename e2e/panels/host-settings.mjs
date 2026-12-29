@@ -99,7 +99,7 @@ function installFakeBridge() {
         : ok({ restarting: !setup.switchCancelled })),
     },
     account: {
-      getSession: async () => ok(session()),
+      getSession: async () => ok({ ...session(), runningWork: setup.runningWork }),
       getProfile: async () => setup.profileFails ? fail('NETWORK_ERROR', '网络连接失败，请稍后重试。') : read('profile', ok(profile())),
       getRememberedLogin: async () => {
         if (setup.rememberedReadFails) return fail('SERVER_ERROR', '暂时读不到')
@@ -189,6 +189,18 @@ function installFakeBridge() {
     domains: {
       list: async () => ok({ ready: setup.domains ?? ['access', 'avatars', 'closeWindow', 'deviceData', 'settings', 'updates'], failed: setup.failedDomains ?? [] }),
       forSession: () => ({
+        diagnostics: {
+          getCheckState: async () => ok({ revision: 0, run: { status: 'idle' }, issues: [], fixed: [], optional: [], healthy: [] }),
+          getSupportContact: async () => ok({ accountLines: [] }),
+          getServiceStatus: async () => ok({ maintenance: false, checkedAt: new Date().toISOString() }),
+          listLogs: record('listLogs', async () => setup.logsFail
+            ? fail('UNAVAILABLE', '暂时无法读取运行日志')
+            : ok([{ id: 'entry-1', at: new Date().toISOString(), level: 'info', sourceId: 'tools', message: '工具检查已完成', detail: '检查结果正常' }])),
+          copyLog: record('copyLog', async () => ok({ copied: true })),
+          exportLogs: record('exportLogs', async () => ok({ exportId: 'logs-1', folderLabel: '下载', count: 1 })),
+          openLogFolder: record('openLogFolder', async () => ok({ opened: true })),
+          subscribe: quiet,
+        },
         deviceData: {
           getStorageUsage: record('getStorageUsage', async () => {
             if (setup.usageFails) return fail('UNAVAILABLE', '暂时无法计算占用空间')
@@ -322,6 +334,7 @@ function installFakeBridge() {
           check: record('check', async () => { setUpdate({ status: 'available', version: '1.0.1' }); return ok({ started: true }) }),
           download: record('download', async () => { setUpdate({ status: 'downloading', version: '1.0.1', percent: 25, transferredBytes: 26214400, totalBytes: 104857600, bytesPerSecond: 2097152 }); return ok({ started: true }) }),
           install: record('install', async () => ok({ started: true })),
+          openDownloadPage: record('openDownloadPage', async () => setup.downloadPageFails ? fail('FAILED', '下载页未能打开，请重试') : ok({ opened: true })),
           subscribe: listen('updates'),
         },
         bots: { subscribe: quiet, getOverview: async () => ok((await import('/xingmang/panels/fixtures/bots.ts')).emptyOverview) },
@@ -333,6 +346,7 @@ function installFakeBridge() {
     setup.profileFails = false
     setup.usageFails = false
     setup.backupsFail = false
+    setup.logsFail = false
     setup.accountsFail = false
   }
   // `waitForFunction` 不等 async 判断的结果，要等一项写进去就同步看这一份。
@@ -870,6 +884,112 @@ export default function register({ check, open, visit }) {
     await page.evaluate(() => window.fakeHost.emit('closeWindow', { type: 'close-withdrawn', requestId: 'late' }))
     await dialog.waitFor({ state: 'detached' })
     assert.deepEqual(await called(page, 'answerClose'), [])
+  })
+
+  check('account changes check live background work even without an open conversation', async (page) => {
+    await openHost(page)
+    const work = ['多 AI 分工', 'AI 群聊', '自动任务', 'Bot', '邮件汇报']
+    await page.evaluate((labels) => {
+      const getSession = window.xingmangUi.account.getSession
+      window.xingmangUi.account.getSession = async () => {
+        const result = await getSession()
+        return { ...result, data: { ...result.data, runningWork: labels.map((label) => ({ label, count: 1, mayCost: true })) } }
+      }
+    }, work)
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    const dialog = page.getByRole('dialog', { name: '退出登录' })
+    await dialog.or(page.locator('.login-form')).first().waitFor()
+    assert.deepEqual(await called(page, 'logout'), [])
+    const warning = await dialog.innerText()
+    for (const label of work) assert.ok(warning.includes(label), label)
+    assert.match(warning, /可能已扣费/)
+    await dialog.getByRole('button', { name: '取消' }).click()
+    await openAccountMenu(page)
+    await page.getByTitle('切换账号').click()
+    const ask = page.getByRole('alertdialog', { name: '切换账号' })
+    for (const target of [page.getByRole('menuitemradio', { name: /小林/ }), page.getByRole('menuitem', { name: '添加账号' })]) {
+      await target.click()
+      const message = await ask.innerText()
+      for (const label of work) assert.ok(message.includes(label), label)
+      assert.match(message, /可能已扣费/)
+      await ask.getByRole('button', { name: '取消' }).click()
+      assert.deepEqual(await called(page, 'switchAccount'), [])
+    }
+    await page.getByRole('menuitemradio', { name: /小林/ }).click()
+    await ask.waitFor()
+    await readTheQuestion(page)
+    await ask.getByRole('button', { name: '继续切换' }).click()
+    await page.getByText('已切换到 小林').waitFor()
+    assert.deepEqual(await called(page, 'switchAccount'), [[{ savedAccountId: 's8' }]])
+  })
+
+  check('failed activity reads do not sign out or switch, and closing the menu cancels a slow check', async (page) => {
+    await openHost(page)
+    await page.evaluate(() => {
+      window.xingmangUi.account.getSession = async () => { throw new Error('disconnected') }
+    })
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    await page.getByText(/暂时无法确认哪些任务正在进行/).first().waitFor()
+    assert.deepEqual(await called(page, 'logout'), [])
+    await openAccountMenu(page)
+    await page.getByTitle('切换账号').click()
+    const other = page.getByRole('menuitemradio', { name: /小林/ })
+    await other.click()
+    await page.locator('.account-switcher-failure').filter({ hasText: '暂时无法确认哪些任务正在进行' }).waitFor()
+    assert.deepEqual(await called(page, 'switchAccount'), [])
+    await page.evaluate(() => {
+      window.xingmangUi.account.getSession = () => new Promise(resolve => {
+        window.finishCheck = () => resolve({ ok: true, data: { authenticated: true, runningWork: [] } })
+      })
+    })
+    await other.click()
+    await page.waitForFunction(() => typeof window.finishCheck === 'function')
+    await page.keyboard.press('Escape')
+    await other.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.finishCheck())
+    await openAccountMenu(page)
+    assert.deepEqual(await called(page, 'switchAccount'), [])
+  })
+
+  check('an install that carries on never holds up leaving and is told apart from the reply that stops', async (page) => {
+    await openHost(page)
+    const report = (runningWork) => page.evaluate((work) => {
+      const { account } = window.xingmangUi
+      window.readSession ??= account.getSession
+      account.getSession = async () => {
+        const result = await window.readSession()
+        return { ...result, data: { ...result.data, runningWork: work } }
+      }
+    }, runningWork)
+    const install = { label: '安装', count: 1, mayCost: false, keepsRunning: 1 }
+    await report([{ label: '对话', count: 1, mayCost: true }, install])
+    const dialog = page.getByRole('dialog', { name: '退出登录' })
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    await dialog.getByText('对话 1 项还在进行，退出登录后将停止。正在进行的任务可能已扣费。安装 1 项会继续，不受影响。', { exact: true }).waitFor()
+    await dialog.getByRole('button', { name: '取消' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'logout'), [])
+    await report([install])
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    await page.locator('.login-form').waitFor()
+    assert.equal(await dialog.count(), 0)
+    assert.equal((await called(page, 'logout')).length, 1)
+  })
+
+  check('profile sign-out describes the work that will stop and keeps local-only work separate from charges', async (page) => {
+    await openSettings(page, { runningWork: [{ label: '邮件汇报', count: 2, mayCost: false }] })
+    await settings(page).getByRole('button', { name: '退出登录' }).click()
+    const dialog = page.getByRole('dialog', { name: '退出登录' })
+    const warning = await dialog.innerText()
+    assert.match(warning, /邮件汇报/)
+    assert.match(warning, /2/)
+    assert.doesNotMatch(warning, /扣费/)
+    await dialog.getByRole('button', { name: '取消' }).click()
+    assert.deepEqual(await called(page, 'logout'), [])
   })
 
   check('the account menu confirms an active reply before signing out and allows cancellation', async (page) => {
@@ -1916,12 +2036,95 @@ export default function register({ check, open, visit }) {
     assert.equal((await called(page, 'readLicenses')).length, 0)
   })
 
+  const logDomains = ['settings', 'deviceData', 'diagnostics']
+
+  check('privacy settings show the runtime logs and open a folder only on request', async (page) => {
+    await openSettings(page, { domains: logDomains }, '数据隐私')
+    const view = settings(page).getByRole('button', { name: '查看运行日志' })
+    await view.click()
+    assert.deepEqual(await called(page, 'openLogs'), [])
+    const logs = page.getByRole('dialog', { name: '运行日志' }).locator('.logs-page')
+    await logs.getByText('工具检查已完成').waitFor()
+    assert.equal(await settings(page).evaluate((dialog) => dialog.inert), true)
+    assert.deepEqual(await called(page, 'listLogs'), [[]])
+    assert.deepEqual(await called(page, 'openLogFolder'), [])
+    await logs.getByRole('button', { name: '打开文件夹' }).click()
+    assert.deepEqual(await called(page, 'openLogFolder'), [[]])
+    await logs.getByRole('button', { name: '返回数据隐私' }).click()
+    await view.waitFor()
+    await page.setViewportSize({ width: 960, height: 560 })
+    await view.click()
+    await logs.getByText('工具检查已完成').waitFor()
+    const folder = await logs.getByRole('button', { name: '打开文件夹' }).boundingBox()
+    assert.ok(folder && folder.x >= 0 && folder.y >= 0 && folder.x + folder.width <= 960 && folder.y + folder.height <= 560)
+    await page.keyboard.press('Escape')
+    await view.waitFor()
+    assert.deepEqual(await called(page, 'listLogs'), [[], []])
+    assert.deepEqual(await called(page, 'openLogFolder'), [[]])
+    assert.deepEqual(await called(page, 'openLogs'), [])
+    await page.keyboard.press('Escape')
+    await settings(page).waitFor({ state: 'detached' })
+    await page.keyboard.press('F1')
+    await page.locator('.help-page').waitFor()
+    assert.equal(await page.locator('.logs-page').count(), 0)
+  })
+
+  check('a pending runtime log read cannot bring back logs from the previous account', async (page) => {
+    await openSettings(page, { domains: logDomains, held: 'listLogs' }, '数据隐私')
+    await settings(page).getByRole('button', { name: '查看运行日志' }).click()
+    await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'listLogs'))
+    await page.evaluate(async () => {
+      const session = (await window.xingmangUi.account.getSession()).data
+      window.fakeHost.emit('account', { type: 'session-changed', sessionRevision: 2, session: {
+        ...session, sessionRevision: 2, account: { userId: 8, username: 'lin', displayName: '小林', group: null },
+      } })
+    })
+    await page.getByRole('button', { name: /小林/ }).first().waitFor()
+    await page.evaluate(() => window.fakeHost.release())
+    await page.keyboard.press('F1')
+    await page.locator('.help-page').waitFor()
+    assert.equal(await page.locator('.logs-page').count(), 0)
+    assert.deepEqual(await called(page, 'listLogs'), [[]])
+    assert.deepEqual(await called(page, 'openLogs'), [])
+  })
+
+  check('runtime logs retry in place, send only entry IDs and leave settings drafts intact', async (page) => {
+    await openSettings(page, { domains: logDomains, logsFail: true }, '对话偏好')
+    const panel = settings(page)
+    const editor = page.getByRole('dialog', { name: '自定义指令' }).getByRole('textbox', { name: '自定义指令' })
+    await panel.getByRole('button', { name: '编辑' }).click()
+    await editor.fill('请使用短句')
+    await page.keyboard.press('Escape')
+    await panel.getByRole('button', { name: '数据隐私', exact: true }).click()
+    await panel.getByRole('button', { name: '查看运行日志' }).click()
+    const logs = page.getByRole('dialog', { name: '运行日志' })
+    await logs.getByText('暂时无法读取运行日志').waitFor()
+    await page.evaluate(() => window.fakeHost.reconnect())
+    await logs.getByRole('button', { name: '重新读取' }).click()
+    await logs.getByText('工具检查已完成').click()
+    await logs.getByRole('button', { name: '复制这条日志的细节' }).click()
+    await logs.getByRole('button', { name: '导出', exact: true }).click()
+    assert.deepEqual(await called(page, 'listLogs'), [[], []])
+    assert.deepEqual(await called(page, 'copyLog'), [[{ entryId: 'entry-1' }]])
+    assert.deepEqual(await called(page, 'exportLogs'), [[{ entryIds: ['entry-1'] }]])
+    assert.deepEqual(await called(page, 'openLogFolder'), [])
+    assert.deepEqual(await called(page, 'openLogs'), [])
+    await page.keyboard.press('Escape')
+    await panel.getByRole('button', { name: '对话偏好', exact: true }).click()
+    await panel.getByRole('button', { name: '编辑' }).click()
+    assert.equal(await editor.inputValue(), '请使用短句')
+    assert.deepEqual(await called(page, 'saveInstructions'), [])
+  })
+
   check('backups that cannot be read are not called missing', async (page) => {
     await openSettings(page, { backupsFail: true }, '数据隐私')
     await settings(page).getByText('暂时无法读取备份').waitFor()
     assert.equal(await settings(page).getByText('尚未备份').count(), 0)
     await settings(page).getByRole('button', { name: '查看运行日志' }).click()
-    assert.equal((await called(page, 'openLogs')).length, 1)
+    await page.getByText('运行日志暂时无法查看，请重新打开星芒后再试').waitFor()
+    assert.deepEqual(await called(page, 'openLogs'), [])
+    assert.deepEqual(await called(page, 'listLogs'), [])
+    assert.equal(await settings(page).count(), 1)
   })
 
   check('a rollback pauses automatic updates without changing preferences or blocking manual installation', async (page) => {
@@ -1950,6 +2153,33 @@ export default function register({ check, open, visit }) {
     await automatic.waitFor()
     assert.equal(await automatic.getAttribute('aria-checked'), 'true')
     assert.equal((await called(page, 'updateSettings')).length, 0)
+  })
+
+  check('a Mac signature rejection opens the download page only on request, even before sign-in', async (page) => {
+    await openHost(page, { platform: 'macos', signedOut: true, held: 'openDownloadPage', downloadPageFails: true })
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.evaluate(() => window.fakeHost.emit('window', { type: 'page-requested', page: 'updates' }))
+    const panel = settings(page)
+    const openPage = panel.getByRole('button', { name: '打开下载页', exact: true })
+    await panel.getByRole('button', { name: '检查更新' }).waitFor()
+    assert.equal(await openPage.count(), 0)
+    const message = '请下载新的安装包，退出星芒后盖上去，登录和作品都在。'
+    await page.evaluate((message) => window.fakeHost.setUpdate({
+      status: 'failed', version: '1.0.1', failedStep: 'install', manualInstallOnly: true, canOpenDownloadPage: true, message,
+    }), message)
+    await panel.getByText(message, { exact: true }).waitFor()
+    await panel.getByText(/首次打开新版.*钥匙串.*拒绝.*重新登录/).waitFor()
+    assert.equal(await panel.getByRole('button', { name: /重启更新|重新安装|重新下载/ }).count(), 0)
+    assert.deepEqual(await called(page, 'openDownloadPage'), [])
+    assert.equal(await openPage.count(), 1)
+    await openPage.dblclick()
+    assert.deepEqual(await called(page, 'openDownloadPage'), [[]])
+    await page.evaluate(() => window.fakeHost.release())
+    await page.getByText('下载页未能打开，请重试').waitFor()
+    await openPage.click()
+    assert.deepEqual(await called(page, 'openDownloadPage'), [[], []])
+    await page.evaluate(() => window.fakeHost.release())
+    for (const name of ['check', 'download', 'install']) assert.deepEqual(await called(page, name), [])
   })
 
   check('an update is checked, downloaded and installed from the same page', async (page) => {

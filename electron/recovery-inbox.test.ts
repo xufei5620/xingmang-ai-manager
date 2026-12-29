@@ -142,11 +142,39 @@ describe('0.2.28 main process recovery', () => {
     const altered = fs.readFileSync(target)
     altered[0] ^= 0x51
     fs.writeFileSync(target, altered)
-    const results = await f.video.resumeUser(7).catch(() => [])
-    expect(results.some(result => result.assetId)).toBe(false)
+    await expect(f.video.resumeUser(7)).resolves.toEqual([])
     expect(f.fetchImpl).not.toHaveBeenCalled()
     expect(fs.lstatSync(target).nlink).toBe(2)
     expect(fs.readFileSync(temp)).toEqual(altered)
+  })
+
+  it.each(['prepared', 'pending'])('delivers the good clip when a %s clip fails in the same batch', async (phase) => {
+    const f = fixture()
+    f.takeover()
+    f.prepared('file')
+    const bad = { taskId: 'paid-2', requestId: 'request-2' }
+    const deliveryId = randomUUID()
+    const receipt = recoveryRecordPath(f.inbox, deliveryId)
+    const record = { ...f.record, ...bad, deliveryId }
+    save(f.chatFile, { ...f.oldQueue, tasks: [{ ...task, ...bad }, task] })
+    if (phase === 'prepared') {
+      const asset = { ...f.asset, relativePath: 'recovered/v1/' + deliveryId + '/asset.mp4' }
+      save(receipt, { ...record, phase, attempt: { ...f.attempt, attemptId: randomUUID() }, asset })
+      save(path.join(f.root, asset.relativePath), Buffer.alloc(mp4.length))
+    } else {
+      save(receipt, record)
+      f.fetchImpl.mockResolvedValueOnce(Response.json({ id: bad.taskId, status: 'failed' }))
+    }
+
+    const locate = vi.spyOn(f.manager, 'video')
+    onTestFinished(() => locate.mockRestore())
+    await expect(f.video.resumeUser(7)).resolves.toMatchObject([{ taskId: task.taskId, assetId: recoveryVideoId(f.deliveryId) }])
+    expect(locate.mock.calls.map(([, , item]) => item.taskId).sort()).toEqual([task.taskId, bad.taskId])
+    expect(read(f.recordFile)).toMatchObject({ phase: 'delivered', asset: f.asset })
+    expect(read(receipt)).toMatchObject({ ...bad, phase })
+    expect(f.fetchImpl.mock.calls.map(([url]) => String(url))).toEqual(
+      phase === 'pending' ? ['https://relay.example.test/v1/videos/paid-2'] : [],
+    )
   })
 
   it.each(['part', 'file', 'manifest'] as const)('completes a prepared %s once and opens the original receipt', async (step) => {

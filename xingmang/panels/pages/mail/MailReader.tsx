@@ -5,14 +5,17 @@ import { Button, IconButton, Segmented } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import type { ToastMessage } from '../../ui/Toast'
-import { avatarColor, avatarLetter, describeDay, draftKey, formatReceivedAt, mailProviderNames } from './mail-view'
-import { readDraft, readyDraft, requestedDraft, savedDraftsFor, type DraftPiece, type DraftState, type ReplyWorkStore } from './reply-work'
+import { useLeaveGuard } from '../shared/unsaved-text'
+import { useUnsavedMail } from './unsaved-mail'
+import { avatarColor, avatarLetter, describeDay, draftKey, formatReceivedAt } from './mail-view'
+import { editDraft, readDraft, readyDraft, requestedDraft, savedDraftsFor, type DraftPiece, type DraftState, type ReplyWorkStore } from './reply-work'
 import type { MailActions } from './types'
 
 type DraftSource = MailReplyDraft['source']
 
 interface MailReaderProps {
   mail: MailItem
+  mailboxLabel: string
   /** 这封信在哪一份汇报里。 */
   reportId: string
   body: MailBody | null
@@ -61,7 +64,7 @@ function DraftText({ pieces, textRef, onEdit }: { pieces: ReadonlyArray<DraftPie
   )
 }
 
-interface ReplyAreaProps extends Pick<MailReaderProps, 'mail' | 'actions' | 'replyWork' | 'notify'> {
+interface ReplyAreaProps extends Pick<MailReaderProps, 'mail' | 'mailboxLabel' | 'actions' | 'replyWork' | 'notify'> {
   mailRef: MailRef
   replyDrafts: MailBody['replyDrafts']
   /** 不用先生成草稿：客户可能在手机上已经回过了。 */
@@ -73,10 +76,12 @@ function draftLabel(key: string, mail: MailItem): string {
   return mail.replyOptions.find((option) => draftKey(option) === key)?.label ?? '快捷回复'
 }
 
-function ReplyArea({ mail, mailRef, replyDrafts, actions, replyWork, notify, marks }: ReplyAreaProps) {
+function ReplyArea({ mail, mailboxLabel, mailRef, replyDrafts, actions, replyWork, notify, marks }: ReplyAreaProps) {
   const { mailId } = mail
   const reply = useSyncExternalStore(replyWork.subscribe, () => replyWork.get(mailId), () => replyWork.get(mailId))
   const { chosen, instruction } = reply
+  // 正在看另一稿，或刚提交了新要求，前一稿里改过的字也只在本机内存里。
+  useUnsavedMail('邮件回复草稿', Object.values(reply.drafts).some((draft) => draft.status === 'ready' && draft.editedFrom !== undefined))
   const saved = useMemo(() => savedDraftsFor(mailId, replyDrafts), [mailId, replyDrafts])
   const input = useRef<HTMLInputElement>(null)
   const text = useRef<HTMLDivElement>(null)
@@ -143,8 +148,7 @@ function ReplyArea({ mail, mailRef, replyDrafts, actions, replyWork, notify, mar
       return
     }
     actions.openWebmail(mail.providerId, 'inbox')
-    const name = mailProviderNames[mail.providerId]
-    notify({ text: `已复制，并打开${/^[A-Za-z]/.test(name) ? ' ' : ''}${name}` })
+    notify({ text: `已复制，并打开${/^[A-Za-z0-9]/.test(mailboxLabel) ? ' ' : ''}${mailboxLabel}` })
   }
 
   return (
@@ -179,7 +183,7 @@ function ReplyArea({ mail, mailRef, replyDrafts, actions, replyWork, notify, mar
       )}
       {current?.status === 'ready' && chosen !== null && (
         <>
-          <div className="mail-draft"><DraftText key={chosen} pieces={current.pieces} textRef={text} onEdit={(pieces) => keepDraft(chosen, { ...current, pieces })} />{current.chineseMeaning && <small>{current.chineseMeaning}</small>}</div>
+          <div className="mail-draft"><DraftText key={chosen} pieces={current.pieces} textRef={text} onEdit={(pieces) => keepDraft(chosen, editDraft(current, pieces))} />{current.chineseMeaning && <small>{current.chineseMeaning}</small>}</div>
           <div className="mail-reader-buttons"><Button variant="primary" onClick={() => void copy(current.pieces)}><Icon name="copy" size={16} />复制并打开邮箱</Button></div>
         </>
       )}
@@ -187,7 +191,8 @@ function ReplyArea({ mail, mailRef, replyDrafts, actions, replyWork, notify, mar
   )
 }
 
-export function MailReader({ mail, reportId, body, bodyFailure, now, actions, replyWork, notify, onClose }: MailReaderProps) {
+export function MailReader({ mail, mailboxLabel, reportId, body, bodyFailure, now, actions, replyWork, notify, onClose }: MailReaderProps) {
+  const leave = useLeaveGuard()
   const mailRef: MailRef = { reportId, mailId: mail.mailId }
   const panel = useRef<HTMLElement>(null)
   const [language, setLanguage] = useState<'original' | 'chinese'>('chinese')
@@ -245,7 +250,7 @@ export function MailReader({ mail, reportId, body, bodyFailure, now, actions, re
     <section ref={panel} tabIndex={-1} className="mail-card mail-panel" aria-label={mail.subject}>
       <header>
         <span className="mail-avatar" style={{ background: mail.bucket === 'other' ? '#e4eaf2' : avatarColor(mail.senderName) }}>{avatarLetter(mail.senderName)}</span>
-        <div><b>{mail.senderName}</b><small>{formatReceivedAt(mail.receivedAt, now)}，{mailProviderNames[mail.providerId]}</small></div>
+        <div><b>{mail.senderName}</b><small>{formatReceivedAt(mail.receivedAt, now)}，{mailboxLabel}</small></div>
         {translation && <Segmented<'original' | 'chinese'> label="语言" value={language} options={[{ value: 'original', label: '原文' }, { value: 'chinese', label: '中文' }]} onChange={setLanguage} />}
         <IconButton icon="x" label="关闭" title="关闭 Esc" onClick={onClose} />
       </header>
@@ -279,7 +284,7 @@ export function MailReader({ mail, reportId, body, bodyFailure, now, actions, re
         </ScrollArea>
       </div>
       {mail.bucket === 'reply' && !mail.done && !mail.suspicious
-        ? <ReplyArea mail={mail} mailRef={mailRef} replyDrafts={body?.replyDrafts} actions={actions} replyWork={replyWork} notify={notify} marks={<>{reminder}<Button small variant="quiet" onClick={finish}>标为已回复</Button></>} />
+        ? <ReplyArea mail={mail} mailboxLabel={mailboxLabel} mailRef={mailRef} replyDrafts={body?.replyDrafts} actions={actions} replyWork={replyWork} notify={notify} marks={<>{reminder}<Button small variant="quiet" onClick={() => leave(finish)}>标为已回复</Button></>} />
         : mail.bucket === 'other' ? !mail.suspicious && (
           <div className="mail-reader-foot row">
             <Button onClick={markImportant}>标为重要</Button>

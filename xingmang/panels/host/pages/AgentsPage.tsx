@@ -6,6 +6,7 @@ import { agentChatProvider, deepSeekInstalled } from '../../pages/agents/agents-
 import { OwnKeyDialog } from '../../pages/agents/OwnKeyDialog'
 import type { UiDomainApi } from '../bridge'
 import { useOpenActions } from '../open-actions'
+import { findNativeTool } from '../tools/native-app'
 import { agentLooks, blankSnapshot, isAgentToolId, toAgentTools } from './agents-view'
 import { defineHostPage, type HostPageProps } from './define'
 import { launchTool, untilLoginEnds } from './launch-tool'
@@ -16,7 +17,7 @@ declare module '../bridge' {
 
 function doNothing() {}
 
-function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navigate, startConversation, restartComputer }: HostPageProps<'agents'>) {
+function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navigate, startConversation, restartComputer, installAccount }: HostPageProps<'agents'>) {
   const { agents } = domains
   const openLocation = useOpenActions(agents)
   const [snapshot, setSnapshot] = useState(() => blankSnapshot('checking'))
@@ -95,6 +96,12 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
     startConversation(providerId)
   })
 
+  function launch(id: string, destination: 'home' | 'original') {
+    if (destination === 'home') return openInChat(id)
+    // 只对 Harness 卡片按安装情况选原版。桌面卡片始终指向桌面版。
+    openOwnWindow(id === 'deepseek' ? findNativeTool(snapshot, 'dsh') ?? id : id)
+  }
+
   // 请求发出去前就认准这次登录。受理前的拒绝直接返回，受理后的结果走上面的 notice。
   async function changeSetting(request: () => Promise<UiResult<AgentsAccepted>>, kind: 'change' | 'save-key'): Promise<string | undefined> {
     let current = true
@@ -127,7 +134,8 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
   return (
     <>
       <AgentsPage
-        tools={toAgentTools(snapshot, models, platform)}
+        platform={platform}
+        tools={toAgentTools(snapshot, models, platform, installAccount?.credited)}
         moreTools={[]}
         openToolId={openToolId}
         arrivedToolId={openedId !== null && isAgentToolId(openedId) ? openedId : undefined}
@@ -140,6 +148,12 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
         }}
         onRetry={forTool((toolId) => {
           const status = snapshot.tools.find(({ id }) => id === toolId)?.status
+          if (status?.kind === 'failed' && status.actionHint) {
+            setOpenToolId(undefined)
+            if (status.actionHint === 'sign-in') installAccount?.signIn()
+            else installAccount?.topup({ toolId, task: status.task })
+            return
+          }
           if (status?.kind === 'failed' && status.task === 'update') send(agents.update({ toolId }))
           else install(toolId)
         })}
@@ -147,7 +161,7 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
         onUpdate={forTool((toolId) => send(agents.update({ toolId })))}
         onReinstall={forTool((toolId) => send(agents.reinstall({ toolId })))}
         onUninstall={forTool((toolId) => send(agents.uninstall({ toolId })))}
-        onLaunch={(id, destination) => destination === 'home' ? openInChat(id) : openOwnWindow(id)}
+        onLaunch={launch}
         onOpenInTerminal={openOwnWindow}
         onRestart={openOwnWindow}
         onRestartComputer={restartComputer}

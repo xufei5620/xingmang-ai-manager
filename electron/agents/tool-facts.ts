@@ -1,4 +1,5 @@
-// 九个工具各是哪一家、眼下装没装、用的是哪种账号。只读检测和配置的结果，拼成界面要的样子，不碰文件和网络。
+// 各工具眼下装没装、用的是哪种账号。只读检测和配置的结果，拼成界面要的样子，不碰文件和网络。
+import type { DeepSeekDesktopStatus } from './deepseek-desktop'
 import type { AntigravityStatus } from '../antigravity-service'
 import type { ActiveProviderId } from '../catalog'
 import { configRepairIssue } from '../account-tool-setup-plan'
@@ -25,6 +26,7 @@ export type AgentToolTarget =
   | { readonly kind: 'external'; readonly tool: ActiveExternalToolId }
   | { readonly kind: 'antigravity'; readonly target: 'cli' | 'desktop' }
   | { readonly kind: 'deepseek' }
+  | { readonly kind: 'deepseek-desktop' }
 
 export interface AgentToolDefinition {
   readonly name: string
@@ -38,6 +40,7 @@ const withOwnKey = ['account', 'official', 'customer-own-credential'] as const
 
 export const agentTools: Readonly<Record<AgentToolId, AgentToolDefinition>> = {
   deepseek: { name: 'DeepSeek Harness', target: { kind: 'deepseek' }, sources: ['account'] },
+  'deepseek-desktop': { name: 'DeepSeek 桌面版', target: { kind: 'deepseek-desktop' }, sources: [] },
   codex: { name: 'Codex', target: { kind: 'cli', provider: 'codex' }, sources: withOwnKey },
   claude: { name: 'Claude Code', target: { kind: 'cli', provider: 'claude' }, sources: withOwnKey },
   grok: { name: 'Grok', target: { kind: 'cli', provider: 'grok' }, sources: withOwnKey },
@@ -54,6 +57,8 @@ export interface AgentToolFacts {
   readonly externals?: readonly ExternalClientStatus[] | null
   readonly antigravity?: AntigravityStatus | null
   readonly harness?: HarnessRuntimeStatus | null
+  readonly deepSeekDesktop?: DeepSeekDesktopStatus | null
+  readonly deepSeekDesktopUninstallSupported?: boolean
   readonly config?: AppConfigSummary | null
   readonly officialProviders: readonly string[]
 }
@@ -141,6 +146,12 @@ export function detectedStatus(id: AgentToolId, facts: AgentToolFacts): AgentToo
       if (!facts.antigravity) return unknown
       return (target.target === 'cli' ? facts.antigravity.cliInstalled : facts.antigravity.desktopInstalled) ? installedStatus(null, null) : notInstalled
     }
+    case 'deepseek-desktop': {
+      const desktop = facts.deepSeekDesktop
+      if (desktop === undefined) return checking
+      if (!desktop) return unknown
+      return desktop.supported && desktop.installed ? installedStatus(desktop.version, null) : notInstalled
+    }
     case 'deepseek': {
       if (facts.harness === undefined) return checking
       if (!facts.harness) return unknown
@@ -221,6 +232,7 @@ export function currentSource(id: AgentToolId, facts: AgentToolFacts): AgentSour
       if (facts.antigravity?.official) return 'official'
       return facts.antigravity?.configured ? 'account' : null
     case 'deepseek': return 'account'
+    case 'deepseek-desktop': return null
   }
 }
 
@@ -259,6 +271,7 @@ function canUninstall(id: AgentToolId, facts: AgentToolFacts): boolean {
   const { target } = agentTools[id]
   if (target.kind === 'cli') return facts.system?.clis[target.provider]?.uninstall.available === true
   if (target.kind === 'codex-desktop') return facts.system?.desktopApps.codex.uninstall?.available === true
+  if (target.kind === 'deepseek-desktop') return facts.deepSeekDesktopUninstallSupported === true
   return false
 }
 
@@ -294,6 +307,7 @@ function toolSnapshot(id: AgentToolId, facts: AgentToolFacts, options: AgentTool
   return {
     id,
     status,
+    ...(id === 'deepseek-desktop' && facts.deepSeekDesktop?.supported === false ? { desktopUnsupported: true } : {}),
     sources,
     source,
     needsRestart: installed && options.needsRestart.has(id),

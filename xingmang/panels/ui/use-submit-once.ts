@@ -26,12 +26,12 @@ export interface SubmitOnceShown {
 }
 
 /**
- * 弹窗里会花钱的按钮：弹窗出来满一秒才能点。
+ * 弹窗里会花钱的按钮：默认弹窗出来满一秒才能点。settleMs 只管刚换上来时等多久。
  * 连点把弹窗点出来的那个按钮时，第二下正好落在它上面，客户还没看见问的是什么。
  * 就地换掉别的按钮的也用它；`replaces` 是 false 的没有顶替谁，一出来就收。
  * 点过以后按钮还留着的，跟 `useSubmitOnce` 一样停手一秒才再收。`place` 变了就当又换了一次，重新数。
  */
-export function useSubmitOnceShown({ replaces = true, submitting = false, place = '' } = {}): SubmitOnceShown {
+export function useSubmitOnceShown({ replaces = true, submitting = false, place = '', settleMs = quietMilliseconds } = {}): SubmitOnceShown {
   const [ready, setReady] = useState(!replaces)
   const readyAt = useRef(replaces ? Infinity : -Infinity)
   const lastAttempt = useRef(-Infinity)
@@ -46,14 +46,14 @@ export function useSubmitOnceShown({ replaces = true, submitting = false, place 
         timer = window.setTimeout(() => {
           readyAt.current = performance.now()
           setReady(true)
-        }, quietMilliseconds)
+        }, settleMs)
       })
     })
     return () => {
       cancelAnimationFrame(frame)
       window.clearTimeout(timer)
     }
-  }, [replaces, place])
+  }, [replaces, place, settleMs])
   return {
     ready,
     submit({ timeStamp }, action) {
@@ -67,12 +67,12 @@ export function useSubmitOnceShown({ replaces = true, submitting = false, place 
 }
 
 /**
- * 一片会增减、会换按钮的地方：`place` 写明现在的排法，跟刚打开时不一样以后，每变一次都要停手一秒才收。
+ * 一片会增减、会换按钮的地方：`place` 写明现在的排法，跟刚打开时不一样以后，每变一次都要等它停稳才收。
  * 一打开就在那里、还没变过的，一点就收。
  */
-export function useSubmitOnceSettled(place: string): SubmitOnceShown {
+export function useSubmitOnceSettled(place: string, settleMs = quietMilliseconds): SubmitOnceShown {
   const [firstPlace] = useState(place)
   const [moved, setMoved] = useState(false)
   if (!moved && place !== firstPlace) setMoved(true)
-  return useSubmitOnceShown({ replaces: moved, place })
+  return useSubmitOnceShown({ replaces: moved, place, settleMs })
 }

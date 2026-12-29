@@ -106,6 +106,44 @@ describe('close window domain', () => {
     expect(active.contents.eventNames()).toEqual([])
   })
 
+  it('accepts only a flag for unsaved mail and warns on quit and restart without counting it as a running task', async () => {
+    active = fixture()
+    const { runtime, lastAsked, contents } = active
+    const parse = closeWindowDomain.methods.reportUnsaved.input
+    if (typeof parse !== 'function') throw new Error('missing validator')
+    const value = { boardCount: 1, supportDraft: 'text', mailDraft: true }
+    expect(parse(value)).toEqual(value)
+    for (const mailDraft of ['private', 1, {}, null]) expect(() => parse({ boardCount: 0, mailDraft })).toThrow()
+    await runtime.service.reportUnsaved(parse(value))
+    const work = runtime.activeWork?.()
+    expect(buildChatReplyQuitPrompt([], work)?.message).toContain('邮件')
+    expect(buildUnfinishedRestartWorkPrompt([], work)?.detail).toContain('邮件')
+    const asked = askUiCloseChoice({ runningTaskCount: 4, quitWarning: '安装会中断。' })
+    expect(lastAsked()).toMatchObject({ runningTaskCount: 1, supportDraft: 'text', unsavedBoardCount: 1 })
+    expect(lastAsked().quitWarning).toContain('安装会中断。')
+    expect(lastAsked().quitWarning).toContain('邮件')
+    await runtime.service.answer({ requestId: lastAsked().requestId, choice: 'background', remember: false })
+    expect(await asked).toMatchObject({ decision: 'hide' })
+    expect(buildChatReplyQuitPrompt([], runtime.activeWork?.())?.message).toContain('邮件')
+    contents.emit('did-navigate')
+    expect(buildChatReplyQuitPrompt([], runtime.activeWork?.())).toBeNull()
+  })
+
+  it('asks again if unsaved mail appeared after the close prompt opened', async () => {
+    active = fixture()
+    const { runtime, lastAsked } = active
+    const pending = askUiCloseChoice({ runningTaskCount: 0 })
+    const first = lastAsked()
+    await runtime.service.reportUnsaved({ boardCount: 0, mailDraft: true })
+    await runtime.service.answer({ requestId: first.requestId, choice: 'quit', remember: false })
+    expect(lastAsked().requestId).not.toBe(first.requestId)
+    expect(lastAsked().quitWarning).toContain('邮件')
+    await runtime.service.answer({ requestId: lastAsked().requestId, choice: 'cancel', remember: false })
+    expect(await pending).toMatchObject({ decision: 'cancel' })
+    await runtime.service.reportUnsaved({ boardCount: 0 })
+    expect(buildUnfinishedRestartWorkPrompt([], runtime.activeWork?.())).toBeNull()
+  })
+
   it('keeps a pending support screenshot in the tray and warns before quitting or restarting', async () => {
     active = fixture()
     const { runtime, lastAsked, contents } = active

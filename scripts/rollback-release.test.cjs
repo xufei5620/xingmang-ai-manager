@@ -8,9 +8,9 @@ const zlib = require('node:zlib')
 const { createHash, generateKeyPairSync } = require('node:crypto')
 const YAML = require('yaml')
 const { spawnSync } = require('node:child_process')
-const { RollbackInputError, inspectBackup, manifestVersion, planPlatform, requirePlainVersion, verifyBackup } = require('./rollback-release.cjs')
+const { RollbackInputError, checkMacArchive, inspectBackup, macMode, manifestVersion, planPlatform, requirePlainVersion, verifyBackup } = require('./rollback-release.cjs')
 const { SITE_SIGNATURE_FIELD, signManifestText, verifyManifestText } = require('./update-manifest-signature.cjs')
-const { releaseArtifactNames } = require('./macos-artifact-names.cjs')
+const { developerIdArtifactNames, releaseArtifactNames } = require('./macos-artifact-names.cjs')
 const { SIGNATURE_FIELD } = require('./service-status-signature.cjs')
 
 const root = path.resolve(__dirname, '..')
@@ -84,8 +84,7 @@ test('the rollback workflow checks everything first, withdraws the bad version, 
 test('the release environment supplies the expected Mac archive digests to the read-only plan per site', () => {
   const workflow = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'rollback-release.yml'), 'utf8'))
   const plan = workflow.jobs.rollback.steps.find((step) => step.id === 'plan')
-  for (const site of ['xm', 'api']) {
-    const input = `${site}_mac_sha256`
+  for (const input of ['xm_mac_sha256', 'api_mac_sha256', 'xm_developer_id_sha256', 'xm_live_developer_id_sha256']) {
     assert.equal(workflow.on.workflow_dispatch.inputs[input]?.type, 'string')
     assert.equal(workflow.on.workflow_dispatch.inputs[input].required, false)
     assert.equal(plan.env[input.toUpperCase()], '${{ inputs.' + input + ' }}')
@@ -206,7 +205,7 @@ const planOnly = { skip: planBash ? false : '预检需 Bash，Windows 可指定 
 function runPlanStep({
   live = {}, backups = {}, releaseAssets, signedBackups = false, sites = 'xm',
   historyLive = {}, historyBackups = {}, historySignedBackups = true, target = '0.2.10',
-  macSha256 = {}, editMacBackup = (text) => text,
+  macSha256 = {}, editMacBackup = (text) => text, developerId, freeBackupIdentity,
 }) {
   const workflow = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'rollback-release.yml'), 'utf8'))
   const step = workflow.jobs.rollback.steps.find((entry) => /Check the backups/.test(String(entry.name)))
@@ -258,10 +257,16 @@ global.fetch = async (url) => {
 `)
   const macArchives = {}
   for (const [directory, liveSet, backupSet, signed, site] of [[feed, live, backups, signedBackups, 'xm'], [historyFeed, historyLive, historyBackups, historySignedBackups, 'api']]) {
-    for (const [name, version] of Object.entries(liveSet)) fs.writeFileSync(path.join(directory, name), manifestFixture(version, name, site))
+    for (const [name, version] of Object.entries(liveSet)) {
+      const text = manifestFixture(version, name, site)
+      // 保留旧版线上清单尚未签名的场景，只给新增的双线路预检提供已签名的当前版。
+      const paired = site === 'xm' && name === 'latest-mac.yml' && !version.startsWith('0.')
+      const stored = paired ? signManifestText(text, privateKey, [pinned], { name, site }) : text
+      fs.writeFileSync(path.join(directory, name), stored)
+    }
     for (const [name, version] of Object.entries(backupSet)) {
       fs.mkdirSync(path.join(directory, 'manifests', version), { recursive: true })
-      const text = manifestFixture(version, name, site, directory)
+      const text = manifestFixture(version, name, site, directory, name === 'latest-mac.yml' && site === 'xm' ? freeBackupIdentity : undefined)
       let stored = signed || name === 'latest-mac.yml' ? signManifestText(text, privateKey, [pinned], { name, site }) : text
       if (name === 'latest-mac.yml') {
         // 先冻结可信记录，再模拟下载时的字节变化。
@@ -269,6 +274,23 @@ global.fetch = async (url) => {
         stored = editMacBackup(stored, site, directory)
       } else if (signed === 'legacy') stored = withoutSiteSignature(stored)
       fs.writeFileSync(path.join(directory, 'manifests', version, name), stored)
+    }
+  }
+  if (developerId) {
+    const name = 'latest-mac.yml'
+    const directory = path.join(feed, 'developer-id')
+    fs.mkdirSync(directory)
+    for (const [key, version, identity, edit] of [
+      ['liveDeveloper', developerId.live, developerId.liveIdentity, developerId.editLive],
+      ['developer', developerId.backup, developerId.identity, developerId.editBackup],
+    ]) {
+      if (!version) continue
+      const text = manifestFixture(version, name, 'xm', directory, identity === undefined ? 'A'.repeat(40) : identity)
+      const stored = signManifestText(text, privateKey, [pinned], { name, site: 'xm' })
+      macArchives[key] = stored
+      const archive = key === 'developer' ? path.join(directory, 'manifests', version) : directory
+      fs.mkdirSync(archive, { recursive: true })
+      fs.writeFileSync(path.join(archive, name), edit ? edit(stored, directory) : stored)
     }
   }
   const digest = (site) => macSha256[site] ?? (macArchives[site] ? createHash('sha256').update(macArchives[site]).digest('hex') : '')
@@ -308,6 +330,8 @@ ${step.run}`
       TO_VERSION: target,
       XM_MAC_SHA256: digest('xm'),
       API_MAC_SHA256: digest('api'),
+      XM_DEVELOPER_ID_SHA256: digest('developer'),
+      XM_LIVE_DEVELOPER_ID_SHA256: digest('liveDeveloper'),
       GITHUB_REPOSITORY: 'xufei5620/xingmang-ai-manager',
       XINGMANG_UPDATE_SIGNING_KEY: privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64'),
     },
@@ -315,7 +339,7 @@ ${step.run}`
   const outputs = fs.existsSync(path.join(workspace, 'output')) ? fs.readFileSync(path.join(workspace, 'output'), 'utf8') : ''
   const restoredFiles = {}
   const historyRestoredFiles = {}
-  for (const name of Object.keys(FIXTURE_INSTALLERS)) {
+  for (const name of [...Object.keys(FIXTURE_INSTALLERS), 'developer-id/latest-mac.yml']) {
     for (const [site, files] of [['xm', restoredFiles], ['api', historyRestoredFiles]]) {
       const restoredPath = path.join(workspace, 'restore', site, name)
       if (fs.existsSync(restoredPath)) files[name] = fs.readFileSync(restoredPath, 'utf8')
@@ -341,9 +365,10 @@ const FIXTURE_INSTALLERS = {
   'latest-linux-arm64.yml': (version) => `xingmang-ai-manager_${version}_arm64.deb`,
 }
 
-function manifestFixture(version, name, site, directory) {
+function manifestFixture(version, name, site, directory, identity) {
   const mac = name === 'latest-mac.yml'
-  const urls = mac ? ['arm64', 'x64'].map((arch) => releaseArtifactNames(version, arch).zip) : [FIXTURE_INSTALLERS[name](version)]
+  const macNames = identity ? developerIdArtifactNames : releaseArtifactNames
+  const urls = mac ? ['arm64', 'x64'].map((arch) => macNames(version, arch).zip) : [FIXTURE_INSTALLERS[name](version)]
   const files = urls.map((url) => {
     const bytes = Buffer.from(mac ? `${site} ${url}` : version)
     if (directory) {
@@ -355,7 +380,8 @@ function manifestFixture(version, name, site, directory) {
     return { url, sha512: createHash('sha512').update(bytes).digest('base64'), size: bytes.length }
   })
   return YAML.stringify({
-    version, ...(mac ? { minimumSystemVersion: '22.0.0' } : {}), files,
+    version, ...(mac ? { minimumSystemVersion: '22.0.0' } : {}),
+    ...(identity ? { xingmangDeveloperIdSha1: identity } : {}), files,
     path: files[0].url, sha512: files[0].sha512, releaseDate: '2026-09-23T00:00:00.000Z',
   })
 }
@@ -369,7 +395,37 @@ const classicMacPlan = {
   backups: { 'latest-mac.yml': '0.2.28' },
   historyLive: { 'latest-mac.yml': '1.0.0' },
   historyBackups: { 'latest-mac.yml': '0.2.28' },
+  developerId: { live: '1.0.0', backup: '0.2.28' },
 }
+
+test('pairs xm Mac feeds from 1.0 only and compares the two independently recorded Developer ID identities', (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-mac-identity-'))
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }))
+  const write = (name, version, identity) => {
+    const file = path.join(workspace, name)
+    const text = manifestFixture(version, 'latest-mac.yml', 'xm', undefined, identity)
+    fs.writeFileSync(file, text)
+    return [file, createHash('sha256').update(text).digest('hex').toUpperCase()]
+  }
+  const identity = '1234567890ABCDEF1234567890ABCDEF12345678'
+  const [old] = write('old', '0.2.28')
+  const [free] = write('free', '1.0.0')
+  const live = write('current', '1.0.0', identity)
+  const target = write('target', '0.2.28', identity)
+  assert.equal(macMode(old, ''), 'single')
+  assert.equal(macMode(free, live[0]), 'paired')
+  assert.throws(() => macMode(free, ''), RollbackInputError)
+  assert.throws(() => macMode('', live[0]), RollbackInputError)
+  assert.throws(() => macMode(old, live[0]), RollbackInputError)
+  assert.throws(() => macMode(live[0], free), RollbackInputError)
+  checkMacArchive(...target, ...live)
+  assert.throws(() => checkMacArchive(...target), /自签/)
+  assert.throws(() => checkMacArchive(...target, ...write('renewed', '1.0.0', 'B'.repeat(40))), /证书/)
+  const malformed = write('malformed', '0.2.28', identity.toLowerCase())
+  assert.throws(() => checkMacArchive(...malformed, ...malformed), /指纹/)
+  fs.appendFileSync(live[0], '\n')
+  assert.throws(() => checkMacArchive(...target, ...live), /SHA-256/)
+})
 
 test('only verifies pre-signed Windows 0.2.28 archives at both sites alongside their Mac archives', planOnly, () => {
   const live = { 'latest.yml': '1.0.0', ...classicMacPlan.live }
@@ -379,7 +435,7 @@ test('only verifies pre-signed Windows 0.2.28 archives at both sites alongside t
   })
   assert.equal(run.status, 0, run.log)
   assert.deepEqual(run.ghCalls, [])
-  assert.match(run.outputs, /^platforms= latest\.yml latest-mac\.yml$/m)
+  assert.match(run.outputs, /^platforms= latest\.yml latest-mac\.yml developer-id\/latest-mac\.yml$/m)
   assert.match(run.outputs, /^api_platforms= latest\.yml latest-mac\.yml$/m)
   for (const [site, restored] of [['xm', run.restoredFiles], ['api', run.historyRestoredFiles]]) {
     assert.ok(run.log.includes(`restore/${site}/latest.yml：1 个文件签名校验通过`), run.log)
@@ -413,14 +469,86 @@ test('restores both classic Mac archives byte for byte after verifying both ZIPs
   const run = runPlanStep(classicMacPlan)
   assert.equal(run.status, 0, run.log)
   assert.deepEqual(run.ghCalls, [])
-  assert.match(run.outputs, /^platforms= latest-mac\.yml$/m)
+  assert.match(run.outputs, /^platforms= latest-mac\.yml developer-id\/latest-mac\.yml$/m)
   assert.match(run.outputs, /^api_platforms= latest-mac\.yml$/m)
+  assert.match(run.outputs, /^withdrawn=1\.0\.0 $/m)
+  assert.equal(run.restoredFiles['developer-id/latest-mac.yml'], run.macArchives.developer)
+  assert.equal(verifyManifestText(run.macArchives.developer, [run.pinned], { name: 'latest-mac.yml', site: 'xm' }), 2)
+  assert.match(run.requests, /xingmang-manager\/developer-id\/manifests\/0\.2\.28\/latest-mac\.yml/)
+  assert.doesNotMatch(run.requests, /xingmang-manager-api\/developer-id/)
+  assert.match(run.log, /VERIFY latest-mac\.yml https:\/\/updates\.example\.test\/xingmang-manager\/developer-id/)
+  assert.match(run.log, /restore\/xm\/developer-id\/latest-mac\.yml：2 个文件签名校验通过/)
   assert.notEqual(run.macArchives.xm, run.macArchives.api)
   for (const [site, restored] of [['xm', run.restoredFiles], ['api', run.historyRestoredFiles]]) {
     const name = 'latest-mac.yml'
     assert.equal(restored[name], run.macArchives[site])
     assert.equal(verifyManifestText(restored[name], [run.pinned], { name, site }), 2)
     assert.ok(run.log.includes(`restore/${site}/${name}：2 个文件签名校验通过`), run.log)
+  }
+})
+
+test('blocks the entire rollback if xm 1.0 has no live Developer ID feed', planOnly, () => {
+  const run = runPlanStep({ ...classicMacPlan, developerId: null })
+  assert.notEqual(run.status, 0, run.log)
+  assert.match(run.log, /::error::.*Developer ID/)
+  assert.equal(run.outputs, '')
+})
+
+test('rejects incomplete or divergent xm Mac pairs before withdrawal, including a missing target outside 0.2.28', planOnly, () => {
+  const current = '1.0.2'
+  const target = '1.0.1'
+  const pair = {
+    target, live: { 'latest-mac.yml': current }, backups: { 'latest-mac.yml': target },
+    developerId: { live: current, backup: target },
+  }
+  const ready = runPlanStep(pair)
+  assert.equal(ready.status, 0, ready.log)
+  assert.match(ready.outputs, /^platforms= latest-mac\.yml developer-id\/latest-mac\.yml$/m)
+  assert.match(ready.outputs, /^withdrawn=1\.0\.2 $/m)
+  for (const [options, reason] of [
+    [{ live: {} }, /::error::.*Developer ID/],
+    [{ backups: {} }, /::error::.*latest-mac\.yml 备份/],
+    [{ developerId: { live: current } }, /::error::.*Developer ID.*备份/],
+    [{ developerId: { live: target, backup: target } }, /::error::.*Developer ID.*版本/],
+    [{ developerId: { ...pair.developerId, identity: 'B'.repeat(40) } }, /::error::.*Developer ID.*证书/],
+    [{ developerId: { ...pair.developerId, identity: null } }, /::error::.*Developer ID/],
+    [{ developerId: { ...pair.developerId, liveIdentity: null } }, /::error::.*Developer ID/],
+    [{ freeBackupIdentity: 'A'.repeat(40) }, /::error::.*自签.*Developer ID/],
+  ]) {
+    const run = runPlanStep({ ...pair, ...options })
+    assert.notEqual(run.status, 0, run.log)
+    assert.match(run.log, reason)
+    assert.equal(run.outputs, '')
+    assert.deepEqual(run.ghCalls, [])
+  }
+})
+
+test('checks both published Developer ID digests, both signatures and both ZIPs without repairing the archive', planOnly, () => {
+  const current = classicMacPlan.developerId
+  for (const [options, reason] of [
+    [{ macSha256: { developer: '' } }, /SHA-256/],
+    [{ macSha256: { liveDeveloper: '' } }, /SHA-256/],
+    [{ developerId: { ...current, editBackup: (text) => text + '\n' } }, /SHA-256/],
+    [{ developerId: { ...current, liveIdentity: 'B'.repeat(40), editLive: (text) => text.replace('B'.repeat(40), 'A'.repeat(40)) } }, /SHA-256/],
+    [{ developerId: { ...current, editBackup: withoutSiteSignature } }, /没有分站签名/],
+    [{ developerId: { ...current, editLive: withoutSiteSignature } }, /没有分站签名/],
+    [{ developerId: { ...current, editBackup(text, directory) {
+      const zip = path.join(directory, YAML.parse(text).files[1].url)
+      const contents = fs.readFileSync(zip)
+      contents[0] ^= 0xff
+      fs.writeFileSync(zip, contents)
+      return text
+    } } }, /Developer-ID-Intel-x64\.zip 远端 SHA-512 不匹配/],
+    [{ developerId: { ...current, editBackup(text, directory) {
+      fs.unlinkSync(path.join(directory, YAML.parse(text).files[0].url + '.blockmap'))
+      return text
+    } } }, /Developer-ID-Apple-Silicon-arm64\.zip\.blockmap 返回 HTTP 404/],
+  ]) {
+    const run = runPlanStep({ ...classicMacPlan, ...options })
+    assert.notEqual(run.status, 0, run.log)
+    assert.match(run.log, reason)
+    assert.equal(run.outputs, '')
+    assert.deepEqual(run.ghCalls, [])
   }
 })
 
@@ -561,19 +689,49 @@ test('the rollback plan rolls Linux back with the others and leaves it alone whe
   assert.match(firstLinux.outputs, /^platforms= latest\.yml$/m)
 })
 
-function runReverifyStep(platforms, { sites = 'xm', historyPlatforms = '' } = {}) {
+function runReverifyStep(platforms, { sites = 'xm', historyPlatforms = '', changeDeveloperReadback = false } = {}) {
   const workflow = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'rollback-release.yml'), 'utf8'))
-  const step = workflow.jobs.rollback.steps.find((entry) => /Re-verify/.test(String(entry.name)))
+  const job = workflow.jobs.rollback
+  const put = job.steps.find((entry) => /Put the backup manifests/.test(String(entry.name)))
+  const step = job.steps.find((entry) => /Re-verify/.test(String(entry.name)))
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-rollback-reverify-'))
-  const bin = path.join(workspace, 'bin')
-  fs.mkdirSync(bin)
   const log = path.join(workspace, 'npm.log')
-  fs.writeFileSync(path.join(bin, 'npm'), `#!/bin/bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\n`)
-  fs.chmodSync(path.join(bin, 'npm'), 0o755)
-  const result = spawnSync('/bin/bash', ['-c', step.run], {
+  for (const [site, names] of [['xm', platforms], ['api', historyPlatforms]]) {
+    for (const name of names.split(' ').filter(Boolean)) {
+      const file = path.join(workspace, 'restore', site, name)
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, site + '/' + name)
+    }
+  }
+  // Run the actual upload and readback scripts against a private local directory.
+  const offline = `aws() {
+  local file="bucket/\${4#s3://bucket/}"
+  mkdir -p "$(dirname "$file")"
+  cp "$3" "$file"
+}
+npm() { printf '%s\\n' "$*" >> npm.log; }
+curl() {
+  local output=''
+  while [ "$#" -gt 1 ]; do
+    if [ "$1" = '--output' ]; then output=$2; shift; fi
+    shift
+  done
+  cp "bucket/\${1#https://updates.example.test/}" "$output" || return 1
+  if [[ "$CHANGE" = yes && "$1" = *developer-id/* ]]; then printf '\\n' >> "$output"; fi
+  printf 200
+}
+${put.run}
+${step.run}`
+  const result = spawnSync(planBash, ['-c', offline], {
     cwd: workspace,
     encoding: 'utf8',
-    env: { PATH: `${bin}:/usr/bin:/bin`, HOME: workspace, SITES: sites, PLATFORMS: platforms, API_PLATFORMS: historyPlatforms },
+    env: {
+      PATH: process.platform === 'win32' ? path.resolve(path.dirname(planBash), '../usr/bin') : '/usr/bin:/bin',
+      HOME: workspace, RUNNER_TEMP: '.', SITES: sites, PLATFORMS: platforms, API_PLATFORMS: historyPlatforms,
+      ...job.env, R2_ACCOUNT_ID: 'account', R2_BUCKET: 'bucket', CHANGE: changeDeveloperReadback ? 'yes' : 'no',
+      PUBLIC_BASE: 'https://updates.example.test/xingmang-manager',
+      API_PUBLIC_BASE: 'https://updates.example.test/xingmang-manager-api',
+    },
   })
   const calls = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : []
   fs.rmSync(workspace, { recursive: true, force: true })
@@ -581,7 +739,7 @@ function runReverifyStep(platforms, { sites = 'xm', historyPlatforms = '' } = {}
   return calls
 }
 
-test('after a rollback each restored platform is re-verified, and Linux is never mistaken for Windows', posixOnly, () => {
+test('after a rollback each restored platform is re-verified, and Linux is never mistaken for Windows', planOnly, () => {
   const verify = (platform, site = 'xm') => `run update:verify-feed -- --platform=${platform} --site=${site}`
   assert.deepEqual(runReverifyStep(' latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml'), [verify('windows'), verify('macos'), verify('linux')])
   // 「latest-linux.yml」里没有「latest.yml」这个子串，只退回 Linux 时不该去复核 Windows。
@@ -590,6 +748,10 @@ test('after a rollback each restored platform is re-verified, and Linux is never
   // 两个站各复核各的：历史站只退了 Windows，就只复核历史站的 Windows。
   assert.deepEqual(runReverifyStep(' latest.yml latest-mac.yml', { sites: 'xm api', historyPlatforms: ' latest.yml' }), [verify('windows'), verify('macos'), verify('windows', 'api')])
   assert.deepEqual(runReverifyStep('', { sites: 'xm api', historyPlatforms: ' latest-mac.yml' }), [verify('macos', 'api')])
+  const paired = ' latest-mac.yml developer-id/latest-mac.yml'
+  assert.deepEqual(runReverifyStep(paired, { sites: 'xm api', historyPlatforms: ' latest-mac.yml' }),
+    [verify('macos'), verify('macos') + ' --developer-id', verify('macos', 'api')])
+  assert.throws(() => runReverifyStep(paired, { changeDeveloperReadback: true }), /developer-id\/latest-mac\.yml 读回结果与回退原件不一致/)
 })
 
 test('a Windows rollback to a pre-signature version is re-signed once GitHub Release has the same installer', planOnly, () => {

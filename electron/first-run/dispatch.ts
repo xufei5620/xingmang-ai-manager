@@ -1,3 +1,4 @@
+import type { ToolSetupAttention } from '../account-tool-setup-plan'
 import type { ChatBillingSourceKind, ChatMessageAttachmentInput } from '../ui-bridge/core/chat-contract'
 import type { UiActionHint, UiResult } from '../ui-bridge/core/common'
 import type { FirstRunPendingSendDraft } from '../ui-bridge/core/first-run-contract'
@@ -10,6 +11,10 @@ export interface FirstRunDispatchRequest {
   readonly conversationId: string | null
   /** 发出去之前最后问一次：账号还在、这条还没被撤回。 */
   readonly isCurrent: () => boolean
+  /** 读取修复配置后的最新权限，不拿安装前的名单或另一份默认值代替。 */
+  readonly allowsPermission?: (mode: NonNullable<FirstRunPendingSendDraft['permissionMode']>) => boolean
+  /** 上次配置失败后主动重发。客户已修好时只更新名单，不再写配置。 */
+  readonly retryToolSetup?: (repair: boolean) => Promise<void>
   /** 等着的时候在这台电脑上留了一份的。只是核对上一次的不给：那时候已经没有这一份了。 */
   readonly held?: {
     /** 交出去之前先拿掉。没拿掉就不能发，不然发过、扣过钱的话下次打开又回到输入框里。 */
@@ -68,7 +73,16 @@ interface FirstRunChatError {
 }
 
 /** 工具的密钥写好没有。没写好就发，只会得到一句看不懂的错误。 */
-export type FirstRunToolReadiness = { readonly status: 'ready' } | { readonly status: 'needs-attention'; readonly reason: string }
+export type FirstRunToolReadiness = { readonly status: 'ready' } | {
+  readonly status: 'needs-attention'
+  readonly reason: string
+  readonly action?: ToolSetupAttention['action']
+}
+
+/** 确认更换、切换来源这些要由客户自己处理，重发消息不代表同意改配置。 */
+export function canRetryToolSetup(readiness: FirstRunToolReadiness): boolean {
+  return readiness.status === 'needs-attention' && (readiness.action === undefined || readiness.action === 'retry')
+}
 
 export const unconfirmedCode = 'DISPATCH_UNCONFIRMED'
 export const dispatchFailedMessage = '消息未发送，内容已保留。'
@@ -100,10 +114,23 @@ export function createFirstRunDispatcher(options: {
     if (!attachments) return failed('ATTACHMENT_REJECTED', '附件已失效，请重新添加后再发送。', 'none')
     if (draft.modelId === null) return failed('MODEL_UNAVAILABLE', '请先选择模型。', 'none')
     if (draft.permissionMode === null) return failed('PERMISSION_MODE_REQUIRED', '请先选择权限。', 'none')
-    const readiness = await options.whenToolReady(draft.providerId)
-    if (readiness.status !== 'ready') return failed('TOOL_NOT_CONFIGURED', readiness.reason, 'configure-tool')
+    let readiness: FirstRunToolReadiness
+    try {
+      readiness = await options.whenToolReady(draft.providerId)
+      if (request.retryToolSetup && (readiness.status === 'ready' || canRetryToolSetup(readiness)) && request.isCurrent()) {
+        await request.retryToolSetup(readiness.status !== 'ready')
+        if (!request.isCurrent()) return failed('ACCOUNT_SWITCHED', dispatchFailedMessage, 'none')
+        readiness = await options.whenToolReady(draft.providerId)
+      }
+    } catch {
+      return failed('TOOL_NOT_CONFIGURED', '配置未完成，请重试。', 'configure-tool')
+    }
     if (!request.isCurrent()) return failed('ACCOUNT_SWITCHED', dispatchFailedMessage, 'none')
+    if (readiness.status !== 'ready') return failed('TOOL_NOT_CONFIGURED', readiness.reason, 'configure-tool')
     if (conversationId === null) {
+      if (request.allowsPermission && !request.allowsPermission(draft.permissionMode)) {
+        return failed('PERMISSION_MODE_REQUIRED', '请重新选择权限。', 'none')
+      }
       const created = await options.chat.createConversation({
         providerId: draft.providerId,
         billingSourceKind: draft.billingSourceKind,

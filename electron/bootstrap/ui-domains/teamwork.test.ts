@@ -14,7 +14,10 @@ import type { UiDomainEnvironment } from './types'
 const electron = vi.hoisted(() => ({ showItemInFolder: vi.fn(), trashItem: vi.fn() }))
 /** 领域公用的那一个：什么身份走哪条路，在 external-shell.test.ts 里查。 */
 const openPath = vi.fn(async (_folder: string) => undefined)
-vi.mock('electron', () => ({ net: { isOnline: () => true }, shell: electron, safeStorage: {} }))
+vi.mock('electron', () => ({
+  net: { isOnline: () => true }, shell: electron,
+  safeStorage: { isEncryptionAvailable: () => true, encryptString: (value: string) => Buffer.from(value), decryptString: (value: Buffer) => value.toString() },
+}))
 const first: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
 let base: string
 let folder: string
@@ -70,6 +73,73 @@ const plan = { title: '周报', main: 1, tasks: [{ title: '甲', goal: '写', re
 const request = { clientRequestId: 'r', conversationId: 'c', projectId: 'picked', coordinatorProviderId: 'claude', permissionMode: 'ask', text: '写周报' } as const
 
 describe('teamwork domain', () => {
+  it('validates follow-up drafts without trimming the text or accepting account fields', () => {
+    const { saveFollowUpDraft, listFollowUpDrafts } = teamworkDomain.methods
+    expect([saveFollowUpDraft.log, listFollowUpDrafts.log]).toEqual(['secret', 'secret'])
+    const draft = { conversationId: 'c', text: '  保留换行\n', clientRequestId: 'request' }
+    expect(saveFollowUpDraft.input(draft)).toEqual(draft)
+    expect(saveFollowUpDraft.input({ ...draft, unconfirmed: true })).toEqual({ ...draft, unconfirmed: true })
+    for (const change of [{ conversationId: '../x' }, { clientRequestId: '' }, { text: null }, { text: 'a'.repeat(20_001) }, { siteId: 'api' }, { unconfirmed: 'yes' }]) {
+      expect(() => saveFollowUpDraft.input({ ...draft, ...change })).toThrow()
+    }
+  })
+
+  it('keeps unsent follow-ups through restart and re-login, isolated by both site and user', async () => {
+    const draft = { conversationId: 'c', text: '  下个月的收支\n', clientRequestId: 'new-request' }
+    const original = fixture(() => undefined)
+    const saving = original.teamwork.service.saveFollowUpDraft(draft)
+    await original.teamwork.prepareToQuit?.()
+    expect(await saving).toMatchObject({ ok: true })
+    original.teamwork.dispose?.()
+    original.rollback.dispose?.()
+    const next = fixture(() => undefined)
+    try {
+      for (const other of [{ ...first, userId: 9 }, { ...first, siteId: 'api' as const }]) {
+        next.signIn(other)
+        expect(await next.teamwork.service.listFollowUpDrafts()).toEqual({ ok: true, data: [] })
+      }
+      next.signIn({ ...first, sessionRevision: 9 })
+      expect(await next.teamwork.service.listFollowUpDrafts()).toEqual({ ok: true, data: [draft] })
+      expect(await next.teamwork.service.saveFollowUpDraft({ ...draft, text: '' })).toMatchObject({ ok: true })
+      expect(await next.teamwork.service.listFollowUpDrafts()).toEqual({ ok: true, data: [] })
+      expect(next.chats.turns).toHaveLength(0)
+    } finally {
+      next.teamwork.dispose?.()
+      next.rollback.dispose?.()
+    }
+  })
+
+  it('removes only a confirmed teamwork draft, even without a page listening for the receipt', async () => {
+    const f = fixture((turn) => finish(turn, plan))
+    try {
+      const service = f.teamwork.service
+      expect(await service.create(request)).toMatchObject({ ok: true })
+      const { teamworkId, conversationId } = await f.until('awaiting-start')
+      const draft = { conversationId, clientRequestId: 'follow-up', text: '再补充一项' }
+      const input = { teamworkId, text: draft.text, clientRequestId: draft.clientRequestId }
+      expect(await service.saveFollowUpDraft(draft)).toMatchObject({ ok: true })
+      expect(await service.sendMessage({ ...input, teamworkId: 'missing' })).toMatchObject({ ok: false })
+      expect(await service.listFollowUpDrafts()).toEqual({ ok: true, data: [draft] })
+      expect(await service.sendMessage(input)).toMatchObject({ ok: true })
+      expect(await service.listFollowUpDrafts()).toEqual({ ok: true, data: [] })
+      await f.until('awaiting-start')
+    } finally {
+      await f.teamwork.prepareToQuit?.()
+      f.teamwork.dispose?.()
+      f.rollback.dispose?.()
+    }
+  })
+
+  it('accepts the explicit pending-note confirmation only for a versioned task without extra input', () => {
+    const parse = teamworkDomain.methods.actOnTask.input
+    const action = { kind: 'accept-without-note' }
+    const target = { teamworkId: 't', taskId: 'a', revision: 3, action }
+    expect(parse(target)).toEqual(target)
+    expect(() => parse({ ...target, revision: undefined })).toThrow()
+    expect(() => parse({ ...target, action: { ...action, reason: '跳过' } })).toThrow()
+    expect(() => parse({ ...target, action: { ...action, providerId: 'codex' } })).toThrow()
+  })
+
   it('allows the customer to change only the coordinator when retrying a plan', () => {
     const parse = teamworkDomain.methods.regeneratePlan.input
     const target = { teamworkId: 't', revision: 3 }

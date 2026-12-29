@@ -68,17 +68,21 @@ export function createAppWaiting({ sources, onReadFailed, onChange }: AppWaiting
       const failedDomainIds: string[] = []
       const items = await Promise.all(connect().map(async ({ id, appId, source }) => {
         try {
-          const approvals = (await readInTime(source)).filter(({ category }) => category === 'waiting').map((message): AppCenterPendingApprovalSummary => ({
+          const messages = await readInTime(source)
+          const approvals = messages.filter(({ category }) => category === 'waiting').map((message): AppCenterPendingApprovalSummary => ({
             approvalId: `${id}:${message.key}`,
             appId,
-            // 消息里只分得出在等客户，分不出等的是哪一种；卡片只数件数。
+            // 邮件的待处理项是故障，卡片要用原有提示，不能拿件数当待回复封数。
             kind: 'question',
             title: message.title,
             summary: message.detail,
             stepLabel: message.detail,
             createdAt: message.at ?? new Date().toISOString(),
           }))
-          return { approvals }
+          const mailPendingReplyCount = id === 'mail'
+            ? messages.find((message) => message.category === 'task' && message.mailPendingReplyCount !== undefined)?.mailPendingReplyCount
+            : undefined
+          return { approvals, mailPendingReplyCount }
         } catch (error) {
           failedDomainIds.push(id)
           onReadFailed(id, error)

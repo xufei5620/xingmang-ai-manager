@@ -25,12 +25,28 @@ interface DialogProps {
   children: ReactNode
 }
 
-/** 弹窗后面的内容要点不到、也念不到。只收回自己加上的 inert，叠着开两个弹窗时互不影响。 */
+// 先开的设置可能先关，此时遮住主页的更新窗口还在。只在最后一层关掉时恢复。
+const backgroundLocks = new WeakMap<Element, number>()
+
 function silenceBackground(root: HTMLElement): () => void {
-  const silenced = [...(root.parentElement?.children ?? [])].filter((element) => element !== root && !element.hasAttribute('inert'))
-  for (const element of silenced) element.setAttribute('inert', '')
+  const silenced: Element[] = []
+  for (const element of root.parentElement?.children ?? []) {
+    if (element === root) continue
+    const count = backgroundLocks.get(element) ?? 0
+    // 外壳自己禁用的元素不归弹窗恢复。
+    if (count === 0 && element.hasAttribute('inert')) continue
+    if (count === 0) element.setAttribute('inert', '')
+    backgroundLocks.set(element, count + 1)
+    silenced.push(element)
+  }
   return () => {
-    for (const element of silenced) element.removeAttribute('inert')
+    for (const element of silenced) {
+      const count = backgroundLocks.get(element)
+      if (count === 1) {
+        backgroundLocks.delete(element)
+        element.removeAttribute('inert')
+      } else if (count) backgroundLocks.set(element, count - 1)
+    }
   }
 }
 

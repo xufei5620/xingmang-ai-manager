@@ -158,6 +158,9 @@ export interface Teamwork {
   /** 最后交给客户的那一份在哪一项里。没写就用最后一步的最后一项。 */
   primaryTaskId?: string
   changes: ReadonlyArray<TeamworkFileChange>
+  /** 恢复只对应一次撤销，文件清单还包括其他批次的历史。 */
+  restoreCount?: number
+  undoFailures?: ReadonlyArray<{ id: string; name: string; reason: string }>
 }
 
 export type TeamworkTab = 'graph' | 'result' | 'files'

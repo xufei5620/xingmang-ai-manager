@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { AccountMenu } from '../app/AccountMenu'
+import { useAccountLeave } from '../app/account-leave'
 import { AppShell, narrowWindowQuery } from '../app/AppShell'
 import { isWorkPage, type SidebarAppId, type SidebarPageId } from '../app/features'
 import { pageSearchEntries, sidebarApps, sidebarEntries } from '../app/navigation'
@@ -38,10 +39,12 @@ import { HostConversation } from './chat/HostConversation'
 import { HostHistory } from './chat/HostHistory'
 import { HostHome } from './chat/HostHome'
 import { describeMissingProvider } from './chat/provider-options'
+import { useUnfinishedConversation } from './chat/unfinished-conversation'
 import { addToDraft } from './composer-draft'
 import { HostPendingMessage } from './first-run/HostPendingMessage'
 import { hasWaitingMessage } from './first-run/pending-control'
 import { restartComputer, useFirstRunHome } from './first-run/use-first-run'
+import { useInstallAccount } from './first-run/use-install-account'
 import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState, type MountHostSessionOptions } from './host-state'
 import { countWaiting } from './messages/count-waiting'
 import { useLatestRequest } from './latest-request'
@@ -56,6 +59,7 @@ import { failedHostPages, readyHostPages, sortHostPages, type HostPage } from '.
 import { resolveOpenFeatures } from './pages/open-features'
 import * as shippedPages from './pages/registry'
 import { useAutomationCount } from './pages/use-automation-count'
+import { RequiredUpdate } from './RequiredUpdate'
 import { KnownPricesContext, useAccountPrices } from './settings/billing/known-prices'
 import { availableSettingsPages, failedSettingsPages, findSettingsPage, firstSettingsPage, readySettingsPages, type HostSettingsPage, type SettingsIntent } from './settings/define'
 import { HostSettingsDialog, type OpenSettings } from './settings/HostSettings'
@@ -64,7 +68,7 @@ import { useAvatar } from './settings/local/use-avatar'
 import { useDisplayPreferences } from './settings/local/use-display-preferences'
 import { StorageNotice } from './settings/storage/StorageNotice'
 import * as shippedSettings from './settings/registry'
-import { countRunningConversations } from './settings/running-tasks'
+import { countRunningConversations, readAccountTasks, taskReadFailure, type AccountTasks } from './settings/running-tasks'
 import { HostToolStart } from './tools/HostToolStart'
 import { findGroupId, findProject, findRealProject, findSummary, listProjectConversations, nameOfProject, pickConversation } from './tools/to-tool-column'
 import { ToolFrame } from './tools/ToolFrame'
@@ -95,7 +99,7 @@ export interface HostAppProps {
 }
 
 type LeftRelogin = 'switch-account' | 'forgot-password' | 'code'
-type Leaving = { readonly unsavedBoardCount: number } & ({ readonly by: 'sign-out'; readonly supportDraft?: PendingSupportDraft } | { readonly by: 'relogin'; readonly to: LeftRelogin })
+type Leaving = { readonly unsavedBoardCount: number } & ({ readonly by: 'sign-out'; readonly supportDraft?: PendingSupportDraft; readonly tasks: AccountTasks } | { readonly by: 'relogin'; readonly to: LeftRelogin })
 
 /** 走到了哪里。换了人整份重来，不留上一个人打开过的页面。 */
 interface Place {
@@ -370,11 +374,14 @@ export function HostApp(props: HostAppProps) {
   async function signOutOfAccount(warned?: PendingSupportDraft): Promise<void> {
     const current = signOutRequest.begin()
     const unsavedBoardCount = await saveBeforeLeaving(unsaved)
+    if (!current() || !activeBridge) return
+    const tasks = await readAccountTasks(activeBridge.account, '退出登录', countRunningConversations(chat?.getState() ?? chatState))
     if (!current()) return
+    if (!tasks) return notify(taskReadFailure)
     // 等画布保存时，可能有新对话开始回答，或者有一张客服截图刚回来。
     const supportDraft = warned === 'both' || warned === unsaved.supportDraft ? undefined : unsaved.supportDraft
-    if (unsavedBoardCount > 0 || supportDraft || hostState.phase === 'restoring' || countRunningConversations(chat?.getState() ?? chatState) > 0) {
-      return setLeaving({ by: 'sign-out', unsavedBoardCount, supportDraft })
+    if (unsavedBoardCount > 0 || supportDraft || hostState.phase === 'restoring' || tasks.runningTaskCount > 0) {
+      return setLeaving({ by: 'sign-out', unsavedBoardCount, supportDraft, tasks })
     }
     const result = await signOut()
     if (current() && !result.ok) notify(result.message)
@@ -575,7 +582,20 @@ export function HostApp(props: HostAppProps) {
 
   const showingPending = place.trail.current === 'conversation' && place.conversationId === pendingMessageId
   const deviceNotices = readyDomains.includes('deviceNotices') ? domains?.deviceNotices : undefined
+  const installLogin = useAccountLeave('none')
+  function signInToInstall(): void {
+    const current = signOutRequest.capture()
+    pageText.tracker.guard(() => installLogin.guard(() => {
+      if (!current()) return
+      // 登录页也能换人。有任务或没存下的内容时，走账号菜单原有的保存和确认流程。
+      if (unsaved.count() || unsaved.supportDraft || countRunningConversations(chat?.getState() ?? chatState)) {
+        setPanel('switch-account')
+      } else setSigningInTo({ kind: 'add' })
+    }))
+  }
+  const installAccount = useInstallAccount(activeBridge?.billing, domains, hostState, signInToInstall, () => openPage('recharge', 'page'), notify)
   const firstRun = useFirstRunHome({
+    installAccount,
     owner,
     firstRun: hostState.phase === 'signed-in' && readyDomains.includes('firstRun') ? domains?.firstRun : undefined,
     deviceNotices,
@@ -596,8 +616,12 @@ export function HostApp(props: HostAppProps) {
   const columnToolId = startingTool ?? (showingPending ? pendingSend?.draft?.providerId : talk?.providerId)
   const opened = talkId === null ? undefined : chatState.conversations[talkId]
   const showingTalk = hostState.phase === 'signed-in' && signingInTo === null && !switchingAccount && openSettings === null && panel === null
-  const shownDetail = showingTalk && opened?.status === 'ready' && !opened.detailStale && !opened.outgoing ? opened.detail : undefined
+  const visibleDetail = showingTalk && opened?.status === 'ready' && !opened.detailStale ? opened.detail : undefined
+  const shownDetail = opened?.outgoing ? undefined : visibleDetail
   const talkStatuses = useTalkStatuses(activeBridge?.chat, owner, shownDetail, chat?.refreshAnswer)
+  const unfinished = useUnfinishedConversation(
+    activeBridge?.chat, hostState.phase === 'signed-in' ? owner : null, hostState.sessionRevision, visibleDetail?.conversationId, notify,
+  )
   const shownTalk = useRef(talkId)
   useEffect(() => {
     shownTalk.current = talkId
@@ -710,14 +734,25 @@ export function HostApp(props: HostAppProps) {
     /></UnsavedTextProvider></KnownPricesContext>
   )
 
-  // 没登录时一样能关窗口，三种样子都要放。
-  const closePrompt = domains && readyDomains.includes('closeWindow') && <CloseWindowPrompt service={domains.closeWindow} platform={hostState.platform} />
+  // 必须更新和关窗口都跟账号无关，启动、登录和主界面共用。
+  function windowPrompts(questions?: ReactNode) {
+    return (
+      <>
+        {domains && readyDomains.includes('updates') ? (
+          <RequiredUpdate appUpdate={appUpdate} updates={domains.updates} dark={hostState.theme === 'dark'} guard={leavingText.guard} onSupport={() => openLink('support')}>
+            {questions}
+          </RequiredUpdate>
+        ) : questions}
+        {domains && readyDomains.includes('closeWindow') && <CloseWindowPrompt service={domains.closeWindow} platform={hostState.platform} />}
+      </>
+    )
+  }
 
   // 还没问到登没登录时先空着，免得登录页一闪就没了。
-  if (hostState.phase === 'starting') return <SignedOutShell {...shell} overlays={closePrompt}>{null}</SignedOutShell>
+  if (hostState.phase === 'starting') return <SignedOutShell {...shell} overlays={windowPrompts()}>{null}</SignedOutShell>
   if (hostState.phase === 'signed-out' || (hostState.phase === 'expired' && leftRelogin !== null)) {
     return (
-      <SignedOutShell {...shell} overHero overlays={<>{hostState.phase === 'signed-out' && <>{settingsDialog}{settingsText.question}</>}{closePrompt}</>}>
+      <SignedOutShell {...shell} overHero overlays={<>{hostState.phase === 'signed-out' && settingsDialog}{windowPrompts(hostState.phase === 'signed-out' && settingsText.question)}</>}>
         {activeBridge && (
           <HostLogin
             bridge={activeBridge}
@@ -735,7 +770,7 @@ export function HostApp(props: HostAppProps) {
 
   if (signingInTo !== null && activeBridge) {
     return (
-      <SignedOutShell {...shell} overHero overlays={closePrompt}>
+      <SignedOutShell {...shell} overHero overlays={windowPrompts()}>
         <HostLogin
           bridge={activeBridge}
           host={hostState}
@@ -793,6 +828,7 @@ export function HostApp(props: HostAppProps) {
           openPage('home', 'sidebar')
         },
         restartComputer: deviceNotices && (() => void restartComputer(deviceNotices, notify)),
+        installAccount,
         openConversation,
         startConversation,
         chat,
@@ -874,6 +910,7 @@ export function HostApp(props: HostAppProps) {
     return (
       <HostHome
         chat={chat}
+          unfinished={unfinished}
         state={chatState}
         firstRun={firstRun}
         platform={hostState.platform}
@@ -1095,7 +1132,7 @@ export function HostApp(props: HostAppProps) {
               restoring={hostState.phase === 'restoring'}
               name={hostState.accountName}
               avatarUrl={avatarUrl}
-              runningTaskCount={runningTaskCount}
+              {...leaving.tasks}
               unsavedBoardCount={leaving.unsavedBoardCount}
               supportDraft={leaving.supportDraft}
               onSignOut={signOut}
@@ -1133,9 +1170,7 @@ export function HostApp(props: HostAppProps) {
               onOpen={() => openSection('privacy')}
             />
           )}
-          {pageText.question}
-          {settingsText.question}
-          {closePrompt}
+          {windowPrompts(<>{pageText.question}{installLogin.question}{settingsText.question}</>)}
         </>
       )}
     >

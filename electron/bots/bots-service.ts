@@ -127,14 +127,13 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   /** 建草稿时还没有编号可记，先在这里认重复点的那一下。 */
   const describing = new Map<string, Promise<string>>()
   let current: { readonly key: string; readonly owner: RealmAccountOwner; lease: UiAccountLease; readonly session: BotSession; readonly ready: Promise<void> } | null = null
-  let aiOptions: readonly ModelFamilyOption[] = modelFamilies.map((family) => ({ family, displayName: modelFamilyName(family), available: false, unavailableReason: '正在读取' }))
+  const pendingOptions: readonly ModelFamilyOption[] = modelFamilies.map((family) => ({ family, displayName: modelFamilyName(family), available: false, unavailableReason: '正在读取' }))
+  let aiOptions = pendingOptions
   let tidyPlaces: CompanionDetail['tidyPlaces'] = shortcuts.map((place) => ({ place, fileCount: null }))
   let placesRevision = 0
   let lastCount: { folderId: string; count: number | null } | null = null
   let disposed = false
   let suspended = false
-  /** 停下的那一刻还没启用的草稿。没退成、还是同一个人，配置页开着的那份要能接着用。重新读成了才放下。 */
-  let keptDrafts: { readonly key: string; readonly ids: ReadonlySet<string> } | null = null
   /** 前面几次收尾都做完了才算完。整理文件要等手上这一个搬好，不能两份一起动。 */
   let closing: Promise<unknown> = Promise.resolve()
 
@@ -161,6 +160,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       return current
     }
     current?.session.dispose()
+    aiOptions = pendingOptions
     placesRevision += 1
     lastCount = null
     tidyPlaces = shortcuts.map((place) => ({ place, fileCount: null }))
@@ -172,11 +172,9 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       return null
     }
     const { lease, owner } = account
-    if (keptDrafts?.key !== key) keptDrafts = null
     const session = createBotSession({
       owner, store, model: generation.model, limiter: options.limiter, engines, isEnabled, now, onError,
       ...(options.timers ? { timers: options.timers } : {}),
-      ...(keptDrafts ? { keptDrafts: keptDrafts.ids } : {}),
       isCurrent() {
         const latest = options.currentAccount()
         return !disposed && latest !== null && accountKey(latest) === key
@@ -184,7 +182,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       onChange: (botId) => announce(session, botId),
     })
     current = { key: key!, owner, lease, session, ready: session.load() }
-    current.ready.then(() => { if (current?.session === session) keptDrafts = null }, onError)
+    void current.ready.catch(onError)
     return current
   }
 
@@ -419,11 +417,15 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   }
 
   async function refreshOptions(): Promise<void> {
+    const opened = current
+    let choices: readonly ModelFamilyOption[]
     try {
-      aiOptions = await model.listOptions()
+      choices = await model.listOptions()
     } catch {
-      aiOptions = modelFamilies.map((family) => ({ family, displayName: modelFamilyName(family), available: false, unavailableReason: '暂时无法读取' }))
+      choices = modelFamilies.map((family) => ({ family, displayName: modelFamilyName(family), available: false, unavailableReason: '暂时无法读取' }))
     }
+    if (current !== opened) throw new BotRequestError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试')
+    aiOptions = choices
   }
 
   function onCount(bot: StoredBot, count: number): void {
@@ -495,7 +497,15 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   function getOverview(): Promise<UiResult<CompanionOverview, CompanionErrorCode>> {
     return reply(async () => {
       const { session, lease } = await open()
-      await Promise.all([...session.list(), ...session.drafts()].map(({ bot }) => scan(bot)))
+      const drafts = session.drafts()
+      const draft = drafts.at(-1)?.bot.draft
+      // 恢复草稿不会经过生成配置时的选型。只在能选 AI 的页面补读列表，不替客户试运行。
+      const choosing = draft?.phase === 'configuring' || (draft?.phase === 'failed' && draft.failedAt === 'trying')
+      await Promise.all([
+        ...[...session.list(), ...drafts].map(({ bot }) => scan(bot)),
+        choosing ? refreshOptions() : null,
+      ])
+      if (current?.session !== session) throw new BotRequestError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试')
       return overviewOf(session, lease)
     })
   }
@@ -524,8 +534,6 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     },
     suspend() {
       suspended = true
-      // 上一次的还没读回来就又停下：那份名单接着用，手上这份是空的。
-      if (current && !keptDrafts) keptDrafts = { key: current.key, ids: new Set(current.session.drafts().map(({ bot }) => bot.botId)) }
       return close()
     },
     async reopen() {
@@ -686,7 +694,8 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       if (bot.draft) {
         await session.update(draftId, (latest) => {
           if (requireDraft(latest, revision).phase !== 'reviewing' || !latest.result) throw invalid('请先试运行')
-          return { ...latest, draft: null, requests: [], after: localSlot(now()), before: null }
+          // 重新生成失败时，客户仍可启用上一次的结果。那次试运行的暂停原因不能带过去。
+          return { ...latest, draft: null, stopReason: null, stopDetail: null, requests: [], after: localSlot(now()), before: null }
         })
       }
       await scan(session.find(draftId).bot)

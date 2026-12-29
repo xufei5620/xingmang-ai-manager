@@ -416,6 +416,35 @@ describe('xingmang-ai-skill', () => {
     })
   })
 
+  it('updates a managed image server to the current site at startup but preserves edits', async () => {
+    const userHome = await temporaryHome()
+    const priorBundle = await temporaryHome()
+    await copyDirectory(bundledRoot, priorBundle)
+    const relative = path.join('scripts', 'mcp-server.mjs')
+    const previous = await readFile(path.join(priorBundle, relative), 'utf8')
+    const shared = previous.replace(/const ALLOWED_RELAY_ORIGINS = new Set\(\[[\s\S]*?\]\)/, [
+      'const ALLOWED_RELAY_ORIGINS = new Set([',
+      "  'https://xm.solov.cc',", "  'https://api.solov.cc',",
+      "  'https://xm-direct.solov.cc',", "  'https://api-direct.solov.cc',",
+      '])',
+    ].join('\n'))
+    await writeFile(path.join(priorBundle, relative), shared)
+    await mkdir(path.join(userHome, '.claude'))
+    await installXingmangAiSkillFiles(priorBundle, userHome)
+    const [managed, customized] = resolveXingmangAiSkillDirectories(userHome)
+    const edited = shared + '\n// customer edit\n'
+    await writeFile(path.join(customized, relative), edited)
+
+    const result = await installXingmangAiSkillFiles(bundledRoot, userHome)
+    expect(result.warnings).toEqual([])
+    const current = await readFile(path.join(managed, relative), 'utf8')
+    expect(current).not.toMatch(/https:\/\/api(?:-direct)?\.solov\.cc/)
+    expect(current).toBe(await readFile(path.join(bundledRoot, relative), 'utf8'))
+    expect(await readFile(path.join(customized, relative), 'utf8')).toBe(edited)
+    expect(result.staleCopies).toEqual([{ directory: customized, kind: 'modified', files: ['scripts/mcp-server.mjs'] }])
+    expect((await installXingmangAiSkillFiles(bundledRoot, userHome)).installed).toBe(0)
+  })
+
   it('keeps a user-edited skill file and still writes missing official files', async () => {
     const userHome = await temporaryHome()
     await installXingmangAiSkillFiles(bundledRoot, userHome)

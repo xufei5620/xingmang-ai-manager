@@ -140,12 +140,14 @@ const uiDomainMethods = {
 
   // 多 AI 分工（teamwork）
   teamwork: [
+    'listFollowUpDrafts', 'saveFollowUpDraft',
     'create', 'regeneratePlan', 'getByConversation', 'list', 'changePlan', 'start', 'sendMessage',
     'respondApproval', 'respondQuestion', 'actOnTask', 'stop', 'showInFolder', 'getResultPicture', 'resume',
   ],
 
   // AI 群聊（groupChat）
   groupChat: [
+    'listFollowUpDrafts', 'saveFollowUpDraft',
     'listFolders', 'chooseFolder', 'chooseImages', 'showInFolder', 'getSnapshot', 'listMembers', 'inspectFolder', 'start', 'cancelStart',
     'followUp', 'resume', 'stop', 'respond', 'readAnswers', 'readRound', 'selectVersion', 'describeVersion', 'getPagePicture', 'previewAdoption', 'adopt',
     'previewUndo', 'undoAdoption', 'previewDeletion', 'deleteGroup',
@@ -247,7 +249,7 @@ const uiDomainMethods = {
   ],
 
   // 软件更新（updates）
-  updates: ['getState', 'check', 'download', 'install'],
+  updates: ['getState', 'check', 'download', 'install', 'openDownloadPage'],
 
   // 帮助和诊断（diagnostics）
   diagnostics: [

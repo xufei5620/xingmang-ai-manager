@@ -1,13 +1,14 @@
-import { useRef, useState, type RefObject } from 'react'
+import { useContext, useRef, useState, type RefObject } from 'react'
 import { EffortMenu, ModelMenu, PermissionMenu } from '../home/ComposerMenus'
 import { resolveComposer } from '../home/composer-state'
 import type { ComposerProvider, ComposerSelection } from '../home/types'
 import { classNames } from '../../ui/class-names'
 import { Button, Segmented, Switch } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
-import { Popover, PopoverCard } from '../../ui/Popover'
+import { OverlayRootContext, Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { InstructionsDialog } from './InstructionsDialog'
+import type { DraftEditor } from '../shared/unsaved-text'
 import { SettingsCard, SettingsHeading, SettingsPage, SettingsRow } from './SettingsLayout'
 import type { SettingsActionResult } from './use-settings-action'
 import '../home/home.css'
@@ -55,6 +56,7 @@ interface ConversationPageProps {
   /** 没存就关掉的自定义指令。放在外面，去看别的页再回来还在。 */
   instructionsDraft?: string
   instructionsRetryText?: string
+  instructionsEditor?: DraftEditor | null
   onInstructionsDraftChange(draft: string | undefined): void
   onSaveInstructions(text: string): Promise<SettingsActionResult>
 }
@@ -99,6 +101,7 @@ export function ConversationPage(props: ConversationPageProps) {
   const [menu, setMenu] = useState<{ providerId: string; kind: SelectionMenuKind } | null>(null)
   const [stylesOpen, setStylesOpen] = useState(false)
   const [editing, setEditing] = useState(false)
+  const root = useContext(OverlayRootContext)
   const anchor = useRef<HTMLButtonElement | null>(null)
   const openProvider = providers.find(({ id }) => id === menu?.providerId)
   const separate = providers.filter(({ id }) => styleOverrides[id] !== undefined && styleOverrides[id] !== style)
@@ -221,7 +224,14 @@ export function ConversationPage(props: ConversationPageProps) {
           </PopoverCard>
         </Popover>
       )}
-      {editing && <InstructionsDialog value={work.instructions} draft={props.instructionsDraft} retryText={props.instructionsRetryText} onDraftChange={props.onInstructionsDraftChange} onSave={props.onSaveInstructions} onClose={() => setEditing(false)} />}
+      {(editing || props.instructionsEditor) && (
+        <OverlayRootContext value={props.instructionsEditor?.root ?? root}>
+          <InstructionsDialog value={work.instructions} draft={props.instructionsDraft} retryText={props.instructionsRetryText} onDraftChange={props.onInstructionsDraftChange} onSave={props.onSaveInstructions} onClose={() => {
+            setEditing(false)
+            props.instructionsEditor?.close()
+          }} />
+        </OverlayRootContext>
+      )}
     </SettingsPage>
   )
 }

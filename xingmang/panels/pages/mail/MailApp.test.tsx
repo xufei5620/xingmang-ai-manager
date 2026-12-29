@@ -3,13 +3,13 @@ import { describe, expect, it } from 'vitest'
 import type { MailAppState, MailReport } from '../../../core/mail-contract'
 import { mailBodies, mailNow, mailState, miaTranslation, partlyFailedReport, sampleDraft, stoppedReport, todayReport } from '../../fixtures/mail'
 import { MailApp, settleMailView } from './MailApp'
-import { createReplyWorkStore, readDraft, toDraftPieces, type ReplyWorkStore } from './reply-work'
+import { createReplyWorkStore, editDraft, readDraft, readyDraft, toDraftPieces, type ReplyWorkStore } from './reply-work'
 import type { MailActions, MailData, MailView } from './types'
 
 const nothing = () => {}
 const done = async () => ({ data: null })
 const actions: MailActions = {
-  connect: done, disconnect: done, readClipboard: async () => '', openWebmail: nothing, copy: async () => true, setDailyTime: done, setAiFamily: nothing, setFiltered: nothing,
+  connect: done, disconnect: done, openWebmail: nothing, copy: async () => true, setDailyTime: done, setAiFamily: nothing, setFiltered: nothing,
   setSenderBlocked: nothing, setKeywords: done, acceptAndStart: done, runNow: nothing, rerun: nothing, recharge: nothing, reloadReport: nothing, reloadMail: nothing, setDone: nothing, setBucket: nothing, setImportant: nothing,
   setReminder: done, draftReply: async () => ({ error: '' }), translate: async () => ({ error: '' }),
 }
@@ -43,6 +43,15 @@ describe('settleMailView', () => {
     }
   })
 
+  it('offers a way to replace the connected mailbox before consent, even without a model', () => {
+    const first = mailState.mailboxes[0]!
+    const html = draw(reportView, { state: { ...empty, mailboxes: [first], aiOptions: [] } })
+    expect(html).toContain(first.maskedAddress)
+    expect(html).toMatch(/<button(?![^>]*disabled)[^>]*>断开并更换邮箱<\/button>/)
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>同意并开始/)
+    expect(draw(reportView, { state: empty })).not.toContain('断开并更换邮箱')
+  })
+
   it('leaves the first setup once reports are on, but lets another mailbox be added', () => {
     expect(settleMailView({ screen: 'setup', step: 'privacy', providerId: 'qq', from: 'setup' }, mailState)).toEqual(reportView)
     expect(settleMailView({ screen: 'setup', step: 'credential', providerId: 'icloud', from: 'settings' }, mailState)).toMatchObject({ screen: 'setup' })
@@ -50,6 +59,64 @@ describe('settleMailView', () => {
 })
 
 describe('MailApp', () => {
+  const initial = { state: { ...mailState, enabled: false, mailboxes: [], reports: [] }, report: null }
+
+  it('names every supported personal mail suffix and sets expectations for Outlook before setup', () => {
+    const html = draw(reportView, initial)
+    for (const suffix of ['qq.com', 'vip.qq.com', 'foxmail.com', '163.com', '126.com', 'yeah.net', 'icloud.com', 'me.com', 'mac.com', 'gmail.com', 'googlemail.com']) {
+      expect(html, suffix).toContain(`@${suffix}`)
+    }
+    expect(html).toContain('暂不支持 Outlook')
+    expect(draw({ screen: 'settings' })).toContain('暂不支持 Outlook')
+  })
+
+  it.each(['qq', 'netease', 'icloud', 'gmail'] as const)('shows keyboard paste instructions with no clipboard button for %s', (providerId) => {
+    const html = draw({ screen: 'setup', step: 'credential', from: 'setup', providerId }, initial)
+    expect(html).toContain('按 Ctrl+V（⌘V）粘贴')
+    expect(html).not.toContain('>粘贴</button>')
+    expect(html).toContain('type="password"')
+  })
+
+  it('offers all NetEase sites before typing and the correct one when renewing', () => {
+    const view = { screen: 'setup', step: 'credential', from: 'setup', providerId: 'netease' } as const
+    const first = draw(view, initial)
+    for (const host of ['mail.163.com', 'mail.126.com', 'mail.yeah.net']) expect(first).toContain(host)
+    const mailbox = { mailboxId: 'box-126', providerId: 'netease', health: 'credential-invalid', maskedAddress: 'l***n@126.com' } as const
+    const renew = draw({ ...view, from: 'settings', mailboxId: mailbox.mailboxId }, { state: { ...mailState, mailboxes: [mailbox] } })
+    expect(renew).toContain(mailbox.maskedAddress)
+    expect(renew).not.toContain('mail-steps')
+    expect(renew).toContain('mail.126.com')
+    expect(renew).not.toContain('mail.163.com')
+    expect(renew).not.toContain('mail.yeah.net')
+  })
+
+  it('keeps the masked address and the right password name visible when the mailbox has to be connected again', () => {
+    for (const [providerId, domain, label] of [['gmail', 'gmail.com', '应用专用密码'], ['icloud', 'icloud.com', 'App 专用密码']] as const) {
+      const mailbox = { mailboxId: 'renew', providerId, maskedAddress: `l***n@${domain}`, health: 'credential-invalid' as const }
+      const state = { ...mailState, mailboxes: [mailbox] }
+      const settings = draw({ screen: 'settings' }, { state })
+      expect(settings).toContain(mailbox.maskedAddress)
+      expect(settings).toContain(`${label}已失效`)
+      const report = { ...todayReport, status: 'mailbox-failed' as const, failedMailboxIds: [mailbox.mailboxId] }
+      expect(draw(reportView, { state, report })).toContain(`${label}已失效`)
+    }
+  })
+
+  it('labels only the sample inbox shown before the first connection', () => {
+    const state = { ...mailState, enabled: false, mailboxes: [], reports: [] }
+    const sample = draw(reportView, { state, report: null })
+    expect(sample).toMatch(/mail-sample[^]*?>示例<[^]*?23 封新邮件，3 封待回复/)
+    expect(draw()).not.toContain('>示例<')
+  })
+
+  it('restores just the address when reopening the connection form', () => {
+    const state = { ...mailState, enabled: false, mailboxes: [], reports: [] }
+    const view = { screen: 'setup', step: 'credential', providerId: 'qq', from: 'setup' } as const
+    const html = draw(view, { state, report: null, initialAddress: 'draft@qq.com' })
+    expect(html).toMatch(/type="email"[^>]+value="draft@qq.com"/)
+    expect(html).toMatch(/type="password"[^>]+value=""/)
+  })
+
   it('offers cleanup retry in reports, settings and setup after the last mailbox leaves', () => {
     const cleanupNotice = '邮箱已断开，部分本机记录未能清理'
     const state = { ...mailState, cleanupNotice }
@@ -123,6 +190,14 @@ describe('MailApp', () => {
     expect(html).toContain(miaTranslation.subject)
     expect(html).toContain('由 AI 翻译，请以原文为准')
     expect(html).not.toContain('翻译为中文')
+  })
+
+  it.each(['126.com', 'yeah.net'])('shows the connected %s mailbox in the reader without labeling it as 163', (domain) => {
+    const mailbox = { mailboxId: 'box-netease', providerId: 'netease', maskedAddress: `a***x@${domain}`, health: 'ok' } as const
+    const report = { ...todayReport, items: todayReport.items.map((entry) => entry.mailId === 'mia' ? { ...entry, mailboxId: mailbox.mailboxId, providerId: mailbox.providerId } : entry) }
+    const html = draw({ ...reportView, mailId: 'mia' }, { state: { ...mailState, mailboxes: [mailbox] }, report, body: mailBodies.mia! })
+    expect(html).toContain(domain === '126.com' ? '，126 邮箱' : '，yeah.net 邮箱')
+    expect(html).not.toContain('，163 邮箱')
   })
 
   it('names the mailbox that failed and still shows the mail of the others', () => {
@@ -317,6 +392,16 @@ describe('MailApp', () => {
 })
 
 describe('reply drafts in progress', () => {
+  it('tracks text and blank edits until the original draft has been restored', () => {
+    const original = readyDraft(sampleDraft('chen', { optionId: 'accept' }))
+    const filled = editDraft(original, original.pieces.map((piece) => piece.kind === 'blank' ? { ...piece, value: '58' } : piece))
+    expect(filled.editedFrom).toBe(original.pieces)
+    const rewritten = editDraft(filled, [{ kind: 'text', text: '改写的回复' }])
+    expect(rewritten.editedFrom).toBe(original.pieces)
+    expect(editDraft(rewritten, original.pieces.map((piece) => ({ ...piece })))).toEqual(original)
+    expect(editDraft(original, [])).toHaveProperty('editedFrom', original.pieces)
+  })
+
   it('names the blanks that are still open and joins the rest in order', () => {
     const pieces = toDraftPieces({ mailId: 'chen', source: { optionId: 'accept' }, chineseMeaning: null, parts: [{ kind: 'text', text: '单价 ' }, { kind: 'blank', blankId: 'price', blank: 'price', label: '价格' }, { kind: 'text', text: ' 元' }] })
     expect(readDraft(pieces)).toMatchObject({ missing: ['价格'] })

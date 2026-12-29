@@ -8,6 +8,8 @@ import {
   locateDirectUpdateFeed,
   packagedUpdateFeed,
   resolveDirectUpdateFeed,
+  macReleaseFeed,
+  usesMacReleaseFeed,
   updateFeedLineFor,
   type UpdateFeedRouteOptions,
 } from './update-feed-route'
@@ -21,6 +23,29 @@ const directWindows: UpdateFeedRouteOptions = {
   platform: 'win32',
   isPackaged: true,
 }
+
+describe('Mac release feeds', () => {
+  it('chooses separate fixed package directories with one shared release guard', () => {
+    for (const [kind, base] of [['free', primaryUrl], ['developer-id', primaryUrl + 'developer-id/']] as const) {
+      expect(macReleaseFeed(kind)).toEqual({
+        feed: { provider: 'generic', url: base },
+        serviceStatusUrl: primaryUrl + 'service-status.json',
+      })
+    }
+  })
+
+  it('leaves other platforms, the history site and development packages alone', () => {
+    const release = { platform: 'darwin', isPackaged: true, packageSite: 'xm' as const, version: '1.0.0' }
+    expect(usesMacReleaseFeed(release)).toBe(true)
+    expect(usesMacReleaseFeed({ ...release, version: '0.2.28' })).toBe(true)
+    expect(usesMacReleaseFeed({ ...release, version: '1.0.0-rc.1' })).toBe(true)
+    for (const options of [
+      { platform: 'win32' }, { platform: 'linux' }, { packageSite: 'api' as const },
+      { isPackaged: false }, { localBuild: true }, { testingBuild: true }, { version: '0.2.27' },
+      { version: '0.2.29' }, { version: '0.2.28-rc.1' }, { version: '0.2.28+local' },
+    ]) expect(usesMacReleaseFeed({ ...release, ...options })).toBe(false)
+  })
+})
 
 describe('resolveDirectUpdateFeed', () => {
   it('selects only the fixed HTTPS mirror and carries no credentials or signature options', () => {

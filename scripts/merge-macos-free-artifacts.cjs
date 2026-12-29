@@ -9,7 +9,7 @@
 // final ZIP names and verify them before this candidate can be archived.
 const fs = require('node:fs')
 const path = require('node:path')
-const { ARCHITECTURES, builderArtifactNames, releaseArtifactNames } = require('./macos-artifact-names.cjs')
+const { ARCHITECTURES, builderArtifactNames, macosManifestNames } = require('./macos-artifact-names.cjs')
 
 const METADATA_FILE = 'latest-mac.yml'
 const MAX_METADATA_BYTES = 1024 * 1024
@@ -42,7 +42,8 @@ function isCanonicalBase64Of64Bytes(value) {
 // each signature with the pinned keys for the requested site. Keep the
 // build-only verifier (and its native-package dependencies) out of that job.
 function assertMacosReleaseManifest(document, { requireSignatures = true } = {}) {
-  const urls = ARCHITECTURES.map((arch) => releaseArtifactNames(document?.version, arch).zip)
+  const names = macosManifestNames(document)
+  const urls = ARCHITECTURES.map((arch) => names(document.version, arch).zip)
   const files = document.files
   if (!Array.isArray(files) || files.length !== urls.length || urls.some((url) => !files.some((file) => file?.url === url))) {
     throw new Error(`${METADATA_FILE} 必须精确引用当前版本的 arm64、x64 各一个发行 ZIP`)

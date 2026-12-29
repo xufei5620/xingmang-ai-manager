@@ -5,6 +5,10 @@ import { usePendingAction } from './use-pending-action'
 
 function findAction(id: InstallAction, actions: InstallActions): (() => void | Promise<void>) | undefined {
   switch (id) {
+    case 'sign-in':
+      return actions.onSignIn
+    case 'topup':
+      return actions.onTopup
     case 'install':
       return actions.onInstall
     case 'restart':
