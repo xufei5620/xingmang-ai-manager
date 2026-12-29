@@ -16,7 +16,8 @@ import type { CanvasLibrary } from './canvas-library'
 import type { CanvasPictureOutcome } from './canvas-picture-sender'
 import type { CanvasVideoSender } from './canvas-video-sender'
 import {
-  appendTurn, buildTurnView, conflictingClicks, customerReason, describeOutput, inspectBackupTurns, isOpenStatus, outputMessages, turnsFormat, updateOutput,
+  appendTurn, buildTurnView, conflictingClicks, customerReason, describeOutput, inspectBackupTurns, isOpenStatus, outputMessages,
+  recoverPromptOverflow, turnsFormat, updateOutput,
   type LiveState, type OutputEnding, type StoredOutput, type StoredTurn,
 } from './canvas-turns'
 import { readKeptJson, writeKeptJson } from './kept-json-file'
@@ -117,6 +118,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       ...turnsFormat,
       // 通过完整的轮次校验，点击、图片和操作编号都在。另存过的画布仍要按原来的 deskProjectId 查账。
       canRecoverText: ({ turns }) => turns.every((turn) => turn.place === place && turn.projectId === projectId),
+      recoverOverflow: recoverPromptOverflow,
       assertConsistent(current, previous) {
         if (conflictingClicks(current, previous)) {
           throw new CanvasFailure('DAMAGED', '生成记录和备份不一致。为避免重复扣费，这次没有重新发送，请联系客服。')

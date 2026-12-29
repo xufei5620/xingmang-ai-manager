@@ -21,6 +21,8 @@ export interface KeptJsonFormat<T> {
   read(text: string): KeptReading<T>
   /** 仅用于正文损坏但结构、编号仍完整的生成记录。其他文件不能把替代字符当成原文。 */
   canRecoverText?(value: T): boolean
+  /** 正文因错误解码而超长时，原始字节可用于核对损坏位置。 */
+  recoverOverflow?(bytes: Buffer): KeptReading<T>
   /** 轮换备份会抹掉两份记录之间的分歧。持锁核对后才能替换任意一份。 */
   assertConsistent?(current: T, previous: T): void
 }
@@ -61,6 +63,7 @@ async function readSource<T>(file: string, format: KeptJsonFormat<T>): Promise<S
     let decoded = format.read(text)
     if (decoded.state === 'damaged' && format.canRecoverText && text.includes('\ufffd\ufffd')) {
       decoded = format.read(decodeBrokenText(bytes))
+      if (decoded.state === 'damaged' && format.recoverOverflow) decoded = format.recoverOverflow(bytes)
     }
     if (decoded.state !== 'ready') return decoded
     return format.canRecoverText?.(decoded.value)

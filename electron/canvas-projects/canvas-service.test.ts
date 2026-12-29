@@ -682,6 +682,44 @@ describe('canvas service: generating pictures', () => {
     expect(fs.readFileSync(path.join(path.dirname(file), kept[0]))).toEqual(broken)
   })
 
+  it.each([
+    ['solov', 'board'], ['solov-api', 'board'], ['solov', 'image'], ['solov-api', 'image'],
+  ] as const)('recovers a full prompt with the high bit of its leading byte lost on %s in %s', async (siteId, place) => {
+    const f = await canvasServiceFixture({ siteId })
+    const first = f.open()
+    const projectId = place === 'board' ? dataOf(await first.service.createProject({})).projectId : undefined
+    const prompt = '首' + '甲'.repeat(7996) + 'i\ufffd尾'
+    const input = draw({ projectId, prompt })
+    const answer = hold<Response>()
+    f.relay.mockReturnValueOnce(answer.promise)
+    const { turnId, outputs: [{ outputId }] } = dataOf(await first.service.generateImages(input))
+    await f.seen(() => expect(f.relay).toHaveBeenCalledOnce())
+    const file = path.join(f.account(), 'projects', 'v1', projectId ?? '', projectId ? 'turns.json' : 'turns-image.json')
+    const broken = fs.readFileSync(file)
+    const at = broken.indexOf(prompt)
+    expect(at).toBeGreaterThan(0)
+    broken[at] ^= 0x80
+    expect(JSON.parse(broken.toString()).turns[0].prompt).toHaveLength(8002)
+    fs.writeFileSync(file, broken)
+    // 升级前的备份还没有这一轮。只能靠损坏的原件和请求记录找它。
+    fs.writeFileSync(file + '.bak', '{"version":1,"turns":[]}')
+    answer.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
+    await f.idle(first.host)
+    const again = f.open()
+    const checked = dataOf(await again.service.checkOutput({ turnId, outputId, projectId }))
+    const replay = dataOf(await again.service.generateImages(input))
+    await f.idle(again.host)
+    const { assetId } = checked.outputs[0]
+    expect(assetId).toEqual(expect.any(String))
+    expect(replay).toMatchObject({ turnId, prompt: '\ufffd' + prompt.slice(1), outputs: [{ outputId, status: 'done', assetId }] })
+    expect(dataOf(await again.service.listTurns({ place, projectId }))).toHaveLength(1)
+    expect(dataOf(await again.service.listAssets({ limit: 10 })).assets).toMatchObject([{ assetId }])
+    expect(f.relay).toHaveBeenCalledOnce()
+    const saved = fs.readdirSync(path.dirname(file)).filter((name) => name.startsWith(path.parse(file).name + '.damaged-'))
+    expect(saved).toHaveLength(1)
+    expect(fs.readFileSync(path.join(path.dirname(file), saved[0]))).toEqual(broken)
+  })
+
   it('can still identify the click if writing the recovered turns fails', async () => {
     const fixture = await canvasServiceFixture()
     const first = fixture.open()

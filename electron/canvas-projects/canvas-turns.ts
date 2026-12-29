@@ -1,10 +1,11 @@
+import { isUtf8 } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { hasExactKeys, isArrayOf, isBoundedText, isIntegerBetween, isOneOf, isUnique } from '../cloud-config/shape'
 import type { GenerationRequest } from '../generation-records'
 import { isRecoveryUuid } from '../recovery-inbox-v1'
 import type { CanvasKitItemId, CanvasOutput, CanvasTurn, CanvasTurnPlace, CanvasTurnVideo } from '../ui-bridge/core/canvas-contract'
 import { isCanvasTimestamp } from './canvas-document'
-import type { KeptJsonFormat } from './kept-json-file'
+import type { KeptJsonFormat, KeptReading } from './kept-json-file'
 
 export const maximumPromptLength = 8_000
 export const canvasPlaces = ['image', 'edit', 'kit', 'video', 'board'] as const
@@ -104,6 +105,31 @@ export function inspectBackupTurns(text: string): StoredTurns | null {
   const turns = value.turns === undefined ? [] : value.turns
   if (!isArrayOf(turns, 0, maximumTurns, isTurn) || !isUnique(turns.map(({ turnId }) => turnId))) return null
   return { version: 1, turns }
+}
+
+/** 三字节汉字的首字节丢了最高位，会多出一个英文字母和两个替代字符。只修满长描述里的这一处。 */
+export function recoverPromptOverflow(bytes: Buffer): KeptReading<StoredTurns> {
+  const damaged = { state: 'damaged' } as const
+  for (let i = 0; i + 2 < bytes.length; i++) {
+    if ((bytes[i] & 0xf0) !== 0x60 || (bytes[i + 1] & 0xc0) !== 0x80 || (bytes[i + 2] & 0xc0) !== 0x80) continue
+    const copy = Buffer.from(bytes)
+    copy[i] |= 0x80
+    if (!isUtf8(copy)) return damaged
+    // 不猜客户写了哪个字。只有这一处改动，且确实落在超长的 prompt 里，其他字段仍按原来的规则逐项验。
+    copy.write('\ufffd', i)
+    const recovered = turnsFormat.read(copy.toString('utf8'))
+    if (recovered.state !== 'ready') return damaged
+    let original: unknown
+    try { original = JSON.parse(bytes.toString('utf8')) } catch { return damaged }
+    if (!hasExactKeys(original, ['version', 'turns']) || !Array.isArray(original.turns)) return damaged
+    const turns = original.turns
+    return recovered.value.turns.some(({ prompt }, index) => {
+      const before: unknown = turns[index]
+      return typeof before === 'object' && before !== null && 'prompt' in before && typeof before.prompt === 'string'
+        && before.prompt !== prompt && !isBoundedText(before.prompt, 0, maximumPromptLength)
+    }) ? recovered : damaged
+  }
+  return damaged
 }
 
 export const turnsFormat: KeptJsonFormat<StoredTurns> = {
