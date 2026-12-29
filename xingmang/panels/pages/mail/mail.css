@@ -179,6 +179,7 @@ button.mail-entry:hover { box-shadow: 0 0 0 1px var(--line-2), 0 8px 20px #12294
 .mail-providers b { font-size: 16px; }
 .mail-providers small { color: var(--ink-3); font-size: 12px; line-height: 1.45; text-align: center; white-space: normal; overflow-wrap: anywhere; }
 .mail-sample { width: min(600px, 100%); margin: 53px 0 -400px; padding: 14px; border-radius: 24px; box-shadow: 0 0 0 1px var(--line), 0 20px 60px #12294d26; pointer-events: none; height: 460px; }
+.mail-sample .mail-banner strong { margin-left: auto; padding: 2px 9px; border-radius: 6px; background: var(--card); color: var(--ink-2); font-size: 13px; font-weight: 600; }
 .mail-sample .mail-list { margin-top: 12px; }
 
 .mail-credential { display: flex; justify-content: space-between; gap: 40px; padding: 24px 24px 0 40px; }

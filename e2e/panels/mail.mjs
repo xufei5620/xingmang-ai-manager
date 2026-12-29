@@ -882,6 +882,31 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await page.evaluate(() => [...new Set(window.mailCalls)].sort()), ['connectMailbox', 'disconnectMailbox', 'getState', 'subscribe'])
   })
 
+  checkGmail('returning to the same unfinished mailbox keeps the address alone, including while connecting', async (page, address, credential) => {
+    const sidebar = page.locator('.xm-sidebar')
+    async function roundTrip() {
+      await sidebar.getByRole('button', { name: '首页', exact: true }).click()
+      await address.waitFor({ state: 'detached' })
+      await sidebar.getByRole('button', { name: '邮件汇报' }).click()
+      await credential.waitFor()
+      assert.equal(await credential.inputValue(), '')
+    }
+    await address.fill('draft@gmail.com')
+    await credential.fill('abcdefghijklmnop')
+    await roundTrip()
+    assert.equal(await address.inputValue(), 'draft@gmail.com')
+    assert.deepEqual(await page.evaluate(() => window.mailConnections), [])
+    await beginConnection(page, address, credential)
+    await roundTrip()
+    assert.equal(await address.inputValue(), 'lin@gmail.com')
+    await page.evaluate(() => window.finishConnection(false))
+    await page.getByText(/上次连接未成功/).waitFor()
+    await address.clear()
+    await roundTrip()
+    assert.equal(await address.inputValue(), '')
+    assert.deepEqual(await page.evaluate(() => window.mailConnections), ['gmail lin@gmail.com'])
+  })
+
   checkGmail('first mailbox setup resumes at privacy when the connection finished on the home page', async (page, address, credential) => {
     await beginConnection(page, address, credential)
     await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()

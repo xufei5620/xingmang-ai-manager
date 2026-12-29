@@ -102,6 +102,21 @@ describe('MailApp', () => {
     }
   })
 
+  it('labels only the sample inbox shown before the first connection', () => {
+    const state = { ...mailState, enabled: false, mailboxes: [], reports: [] }
+    const sample = draw(reportView, { state, report: null })
+    expect(sample).toMatch(/mail-sample[^]*?>示例<[^]*?23 封新邮件，3 封待回复/)
+    expect(draw()).not.toContain('>示例<')
+  })
+
+  it('restores just the address when reopening the connection form', () => {
+    const state = { ...mailState, enabled: false, mailboxes: [], reports: [] }
+    const view = { screen: 'setup', step: 'credential', providerId: 'qq', from: 'setup' } as const
+    const html = draw(view, { state, report: null, initialAddress: 'draft@qq.com' })
+    expect(html).toMatch(/type="email"[^>]+value="draft@qq.com"/)
+    expect(html).toMatch(/type="password"[^>]+value=""/)
+  })
+
   it('offers cleanup retry in reports, settings and setup after the last mailbox leaves', () => {
     const cleanupNotice = '邮箱已断开，部分本机记录未能清理'
     const state = { ...mailState, cleanupNotice }

@@ -77,6 +77,10 @@ export function watchAutomations(
   }
 }
 
+export function expiredPlanAt(overview: AutomationOverview | null, now: Date): string | null {
+  return overview?.tasks.find((task) => task.enabled && !task.pause && task.nextRunAt && Date.parse(task.nextRunAt) <= now.getTime())?.nextRunAt ?? null
+}
+
 function AutomationsHostPage({ domains, accountScope, platform, openFeatures, showToast, navigate, openConversation }: HostPageProps<'automations'>) {
   const api = domains.automations
   const [overview, setOverview] = useState<AutomationOverview | null>(null)
@@ -106,6 +110,12 @@ function AutomationsHostPage({ domains, accountScope, platform, openFeatures, sh
     const timer = window.setInterval(() => setNow(new Date()), clockMs)
     return () => window.clearInterval(timer)
   }, [])
+
+  // 任务错峰启动，计划时间到了不一定马上有推送。只在过点时重读，同一过期时间不反复请求。
+  const expired = expiredPlanAt(overview, now)
+  useEffect(() => {
+    if (expired) setAttempt((count) => count + 1)
+  }, [expired])
 
   return (
     <AutomationsView

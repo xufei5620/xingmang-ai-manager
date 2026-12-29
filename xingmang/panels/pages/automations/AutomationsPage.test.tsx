@@ -1,7 +1,9 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { createSampleActions, emptyOverview, everythingAvailable, sampleNow, sampleOverview, waitingAnswerOverview } from '../../fixtures/automations'
+import { nextRunAt } from '../../../../electron/automations/schedule'
 import { AutomationsPage } from './AutomationsPage'
+import { AiInstallItem } from './TaskEditor'
 import type { AutomationsPageProps } from './types'
 
 function doNothing() {}
@@ -24,6 +26,32 @@ function render(change: Partial<AutomationsPageProps> = {}): string {
 }
 
 describe('automations page', () => {
+  it('offers installation inside the AI menu before typing, only for a missing tool and a reachable tools page', () => {
+    const missing = { providerId: 'codex', displayName: 'Codex', available: false, unavailableReason: '当前对话工具尚未安装或缺少运行文件，请先完成安装。' }
+    const menu = renderToStaticMarkup(<AiInstallItem options={[missing]} busy={false} onOpenAgents={doNothing} />)
+    expect(menu).toContain('role="menuitem"')
+    expect(menu).toContain('去安装')
+    expect(renderToStaticMarkup(<AiInstallItem options={[missing]} busy onOpenAgents={doNothing} />)).toContain('aria-disabled="true"')
+    expect(renderToStaticMarkup(<AiInstallItem options={[missing]} busy={false} />)).toBe('')
+    for (const options of [[], sampleOverview.aiOptions, [{ ...missing, unavailableReason: '网络中断' }]]) {
+      expect(renderToStaticMarkup(<AiInstallItem options={options} busy={false} onOpenAgents={doNothing} />)).toBe('')
+    }
+  })
+
+  it('does not show a past or just reached slot as upcoming while waiting for the scheduler', () => {
+    const now = new Date(2027, 0, 31, 20)
+    const schedule = { frequency: 'monthly', day: 31, time: '20:00' } as const
+    const task = { ...sampleOverview.tasks[0], schedule }
+    for (const date of [now, new Date(2026, 11, 31, 20)]) {
+      const html = render({ now, overview: { ...emptyOverview, tasks: [{ ...task, nextRunAt: date.toISOString() }] } })
+      expect(html).not.toContain('下次计划')
+      expect(html).toContain('下次时间待确认')
+    }
+    const next = nextRunAt(schedule, '2026-12-31 20:00', now)
+    const refreshed = render({ now, overview: { ...emptyOverview, tasks: [{ ...task, nextRunAt: next }] } })
+    expect(refreshed).toContain('下次计划 2 月 28 日 20:00')
+  })
+
   it('does not promise a future run after an unsaved, disabled or separately paused task times out in a trial', () => {
     const task = { ...sampleOverview.tasks[0], enabled: false, nextRunAt: null, attentionRunId: null }
     const trial = {

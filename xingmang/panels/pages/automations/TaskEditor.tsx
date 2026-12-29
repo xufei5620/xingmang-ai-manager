@@ -3,14 +3,14 @@ import type { AutomationAiOption, AutomationFolder, AutomationTaskDraft } from '
 import newTaskImage from '../../assets/automations/new-task.webp'
 import type { DesktopPlatform } from '../../app/types'
 import { classNames } from '../../ui/class-names'
-import { Button, IconButton, Segmented, Switch } from '../../ui/controls'
+import { Button, IconButton, MenuRow, Segmented, Switch } from '../../ui/controls'
 import { isRepeatedClick } from '../../ui/deliberate-click'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { SettingsSubdialog } from '../settings/SettingsSubdialog'
-import { changeFrequency, describeWaiting, findAi, findDraftProblem, frequencyOptions, resolveAiLogo, shiftDay, shiftTime, showTime, weekdays } from './automation-state'
+import { changeFrequency, describeWaiting, findAi, findDraftProblem, findToolProblem, frequencyOptions, resolveAiLogo, shiftDay, shiftTime, showTime, weekdays } from './automation-state'
 import { findTemplate } from './templates'
 
 /** 对应主进程接口里的长度上限。 */
@@ -64,13 +64,23 @@ function Stepper({ label, value, lessLabel, moreLabel, onLess, onMore }: Stepper
   )
 }
 
-interface AiPickerProps {
+interface AiInstallProps {
   options: ReadonlyArray<AutomationAiOption>
+  busy: boolean
+  onOpenAgents?(): void
+}
+
+export function AiInstallItem({ options, busy, onOpenAgents }: AiInstallProps) {
+  if (!onOpenAgents || findToolProblem(options)?.field !== 'install') return null
+  return <PopoverCard><MenuRow icon="download" label="去安装" disabled={busy} onSelect={onOpenAgents} /></PopoverCard>
+}
+
+interface AiPickerProps extends AiInstallProps {
   providerId: string
   onSelect(providerId: string): void
 }
 
-function AiPicker({ options, providerId, onSelect }: AiPickerProps) {
+function AiPicker({ options, providerId, onSelect, busy, onOpenAgents }: AiPickerProps) {
   const anchor = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
   const current = findAi(options, providerId)
@@ -104,6 +114,7 @@ function AiPicker({ options, providerId, onSelect }: AiPickerProps) {
               )
             })}
           </PopoverCard>
+          <AiInstallItem options={options} busy={busy} onOpenAgents={onOpenAgents} />
         </Popover>
       )}
     </>
@@ -158,7 +169,7 @@ export function TaskEditor(props: TaskEditorProps) {
               : <button type="button" className="automations-chip" onClick={props.onChooseFolder}><Icon name="folder" size={16} />选择文件夹</button>)}
             {props.onAddPlugin && <button type="button" className="automations-chip" onClick={props.onAddPlugin}><Icon name="puzzle" size={16} />添加插件<Icon name="chevron-down" size={15} /></button>}
             <span className="xm-spacer" />
-            <AiPicker options={aiOptions} providerId={draft.providerId} onSelect={(providerId) => onChange({ providerId })} />
+            <AiPicker options={aiOptions} providerId={draft.providerId} busy={busy} onOpenAgents={props.onOpenAgents} onSelect={(providerId) => onChange({ providerId })} />
           </div>
         </div>
         {waiting && <span className="automations-hint">{waiting}</span>}
