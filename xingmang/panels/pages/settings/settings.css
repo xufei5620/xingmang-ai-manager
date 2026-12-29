@@ -264,6 +264,8 @@
 .settings-keys-empty b { margin-top: 6px; font-size: 16px; }
 .settings-keys-empty span { font-size: 14px; color: var(--ink-3); }
 .settings-keys-empty .xm-button { margin-top: 10px; }
+.settings-key-refresh { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.settings-key-refresh .settings-failure { margin-top: 0; flex: 1; overflow-wrap: anywhere; }
 .settings-key-group .settings-heading { margin: 18px 0 8px; }
 .settings-key-group:first-child .settings-heading { margin-top: 0; }
 .settings-key-group h2 button { display: flex; align-items: center; gap: 6px; min-height: 30px; width: 100%; border-radius: 8px; font-weight: 600; }

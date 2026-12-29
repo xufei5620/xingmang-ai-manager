@@ -15,6 +15,27 @@ export default function register({ check, open, visit }) {
   const notice = (page) => composer(page).locator('.composer-notice.blocked')
   const sendButton = (page) => composer(page).locator('.composer-send')
 
+  check('home: a disabled chat key opens the stopped group without enabling it or resending the draft', async (page) => {
+    await enter(page)
+    await page.evaluate(() => { window.homeHost.disabledChatKey = true })
+    await composer(page).locator('textarea').fill('继续整理周报')
+    await sendButton(page).click()
+    await page.getByText('对话用的 API Key 被你停用了', { exact: true }).waitFor()
+    await page.getByRole('button', { name: '去启用', exact: true }).click()
+    const enable = page.getByRole('button', { name: '启用 我的对话' })
+    await enable.waitFor()
+    assert.deepEqual(await calls(page, 'enable'), [])
+    assert.deepEqual(await calls(page, 'saveGroups'), [])
+    await enable.click()
+    await enable.waitFor({ state: 'detached' })
+    assert.deepEqual(await calls(page, 'enable'), [{ entryId: '3' }])
+    await page.getByRole('dialog', { name: '设置' }).getByRole('button', { name: '关闭', exact: true }).click()
+    assert.equal((await calls(page, 'send')).length, 1)
+    await page.getByRole('button', { name: '重试', exact: true }).click()
+    await page.waitForFunction(() => window.homeHost.calls.filter(([name]) => name === 'send').length === 2)
+    assert.deepEqual((await calls(page, 'send')).map(input => input.text), ['继续整理周报', '继续整理周报'])
+  })
+
   async function openSkills(page) {
     await page.getByRole('button', { name: '添加内容' }).click()
     await page.getByRole('menuitem', { name: '使用技能' }).click()

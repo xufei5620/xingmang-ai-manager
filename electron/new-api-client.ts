@@ -2997,6 +2997,15 @@ export interface NewApiExistingCliKeyMatch {
 
 const chatKeyNameSuffix = '对话'
 
+export const chatKeyDisabledMessage = '对话用的 API Key 被你停用了'
+
+export class ChatKeyDisabledError extends Error {
+  constructor() {
+    super(chatKeyDisabledMessage)
+    this.name = 'ChatKeyDisabledError'
+  }
+}
+
 // 分组名很长时，50 字节一截「-对话」就没了，可能跟同组工具那把同名：这种不用，照旧用随机的 xingmang-chat-*。
 function buildChatKeyName(username: string, group: string): string | null {
   const name = buildAccountKeyName(username, group, chatKeyNameSuffix)
@@ -3007,6 +3016,15 @@ function buildChatKeyName(username: string, group: string): string | null {
 // 历史账号那套固定叫 xingmang-chat。对话缓存里不是这几种的，是以前按分组复用拿到的工具那把（#1077）。
 export function isChatKeyName(name: string, username: string, group: string): boolean {
   return name === buildChatKeyName(username, group) || /^xingmang-chat(?:-|$)/.test(name)
+}
+
+// 本机没有缓存时也要尊重停用。只有能证明可用的那把更新，才能越过同组对话的停用记录。
+function hasDisabledChatKey(records: readonly unknown[], group: string, isChatName: (name: string) => boolean, usableId = 0): boolean {
+  return records.some((entry) => {
+    if (!isRecord(entry) || entry.group !== group || entry.status !== 2 || !isChatName(asString(entry.name, ''))) return false
+    const id = entry.id
+    return typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0 || id >= usableId
+  })
 }
 
 // reusable: which names this caller may take over. Matching on group alone
@@ -4520,8 +4538,9 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
         && !expired(final.expired_time) && (final.unlimited_quota || final.remain_quota > 0)
         ? 'enabled' : 'needs-enable'
     }).catch((cause: unknown) => {
+      // 续期成功后查询仍被拒绝，诊断里也有 401，但登录仍有效，且尚未发送 PUT。
       if (!readingBeforeWrite || cause instanceof NewApiAuthenticationError || cause instanceof NewApiSessionChangedError
-        || cause instanceof NewApiCredentialPersistenceError || requestDiagnosticsOf(cause)?.status === 401) throw cause
+        || cause instanceof NewApiCredentialPersistenceError) throw cause
       assertCurrent()
       throw new KeyQuotaReadError(cause)
     })
@@ -4547,8 +4566,8 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
   // ValidateUserToken) -- reporting 「已启用」 for that would send the customer
   // off with a key that still does not work. So both conditions are checked
   // here first, on the same Unix-seconds boundary hasStoppedCliKey uses, and
-  // the customer is told what to change before trying again. A key that is
-  // already enabled is left as it is.
+  // the customer is told what to change before trying again. Status 1 can
+  // also be stale until first use, so it only skips the write.
   const enableKey = (id: number): Promise<void> => (
     withSession(async (current) => {
       if (!Number.isInteger(id) || id <= 0) throw new Error('密钥 ID 格式错误')
@@ -4568,11 +4587,11 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
       ) {
         throw new Error('未能获取该密钥的当前状态，暂未启用。请稍后重试。')
       }
-      if (existing.status === 1) return
       if (existing.expired_time !== -1 && existing.expired_time <= Math.floor(Date.now() / 1_000)) {
         throw new Error(accountKeyEnableExpiredMessage)
       }
       if (!existing.unlimited_quota && existing.remain_quota <= 0) throw new Error(accountKeyEnableUsedUpMessage)
+      if (existing.status === 1) return
       const raw = await performRequest(
         ctx,
         `${tokenCollectionPath}?status_only=true`,
@@ -4757,6 +4776,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
           ? (candidate: string) => isChatKeyName(candidate, current.profile.username, group)
           : (candidate: string) => names.includes(candidate) || candidate.startsWith('xingmang-desktop-')
         const existing = input.fresh ? null : findNewestUsableCliKeyByGroup(records, group, reusable)
+        if (chat && hasDisabledChatKey(records, group, reusable, existing?.id)) throw new ChatKeyDisabledError()
         // Only a usable key under this very name, newer than the used-up cap,
         // outranks it. A capped key being created never lifts a cap, so it is
         // not stopped. A newer username-group key does not count as that reset:
@@ -4766,7 +4786,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
           throw new Error(managedKeyQuotaExhaustedMessage)
         }
         // 网页上停用了、到期了的那把（D3）同样不拿新 Key 顶上。fresh 是撤销一把在用的 Key 以后照抄原限制换新，
-        // 那把是用户自己撤的；对话那把归 chat-credential-coordinator.ts 管。
+        // 那把是用户自己撤的。对话的停用已在上面按新旧两种名字单独检查。
         if (!chat && !input.fresh && hasStoppedCliKey(records, names, group, existing?.id ?? 0)) {
           throw new Error(managedKeyStoppedMessage)
         }

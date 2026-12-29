@@ -1,7 +1,7 @@
 import { clipboard } from 'electron'
-import { accountKeyAmount, accountKeyQuota, resolveHistoricalKeyTotal } from '../../account-key-quota'
+import { accountKeyAmount, accountKeyEnableExpiredMessage, accountKeyEnableUsedUpMessage, accountKeyQuota, resolveHistoricalKeyTotal } from '../../account-key-quota'
 import { AccountKeyRevokeRefusedError, revokeAccountKey } from '../../account-key-revoke'
-import { accountKeyNameMaxBytes, buildAccountKeyName, cliCatalog, accountKeyNameTooLongMessage, managedCliKeyProfiles, providerIds, utf8Length, type ProviderId } from '../../catalog'
+import { accountKeyNameMaxBytes, accountKeyNameTooLongMessage, cliCatalog, utf8Length, type ProviderId } from '../../catalog'
 import { createMemoryManagedKeyReplacementStore } from '../../managed-key-replacement-store'
 import { isChatKeyName, type NewApiAccountKey } from '../../new-api-client'
 import { KeyQuotaReadError, type RelayBackendClient } from '../../relay-backend'
@@ -14,14 +14,13 @@ import type {
   UiAccessModelScope,
 } from '../../ui-bridge/core/access-contract'
 import type { UiResult } from '../../ui-bridge/core/common'
+import { inspectXingmangAiSkillKeyIds } from '../../xingmang-ai-skill'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 const pageSize = 100
 const maximumPages = 5
 const tailLength = 4
 const secondsPerDay = 24 * 60 * 60
-
-const statusByCode: Readonly<Record<number, UiAccessEntry['status']>> = { 1: 'enabled', 2: 'disabled', 3: 'expired', 4: 'exhausted' }
 
 class AccessError extends Error {
   constructor(readonly code: UiAccessErrorCode, message: string, readonly retryable = false) {
@@ -32,15 +31,6 @@ class AccessError extends Error {
 /** 服务端回的是掩码，取星号后面那一小段；没有星号的不当成末几位，防止把整段带出去。 */
 export function readMaskedTail(masked: string): string {
   return /[*•.…]([A-Za-z0-9_-]+)$/.exec(masked)?.[1].slice(-tailLength) ?? ''
-}
-
-// 旧版签的是固定名或时间戳加 12 位随机串，不能把同前缀的自定义名称一起改掉。
-const legacyChatName = /^xingmang-chat(?:-[a-z0-9]+-[a-f0-9]{12})?$/
-
-function describeEntryName(name: string): string {
-  if (legacyChatName.test(name)) return 'AI 对话（自动创建）'
-  const provider = providerIds.find((id) => managedCliKeyProfiles[id].keyName === name)
-  return provider ? `${toolNames[provider]}（自动创建）` : name
 }
 
 const scopeLabels: ReadonlyArray<readonly [RegExp, string]> = [
@@ -81,19 +71,22 @@ export function describeModelScopes(groups: ReadonlyArray<{ name: string; descri
   })
 }
 
+function accessStatus(entry: NewApiAccountKey, now: number): UiAccessEntry['status'] {
+  // 停用的也可能到期或超额。补足额度、延长有效期后若状态仍未恢复，保留手动启用的入口。
+  if (entry.expiredAt && Date.parse(entry.expiredAt) <= now) return 'expired'
+  if (!entry.unlimitedQuota && entry.remainQuota <= 0) return 'exhausted'
+  return entry.status === 1 ? 'enabled' : 'disabled'
+}
+
 export function toAccessEntry(entry: NewApiAccountKey, quotaPerUnit: number | null, now = Date.now()): UiAccessEntry {
-  const expired = entry.expiredAt && Date.parse(entry.expiredAt) <= now
-  let status = statusByCode[entry.status] ?? 'disabled'
-  if (status === 'enabled' && expired) status = 'expired'
-  if (status === 'enabled' && !entry.unlimitedQuota && entry.remainQuota <= 0) status = 'exhausted'
   return {
     entryId: String(entry.id),
-    name: describeEntryName(entry.name),
+    name: entry.name,
     tail: readMaskedTail(entry.maskedKey),
     usedAmount: quotaPerUnit === null ? null : accountKeyAmount(entry.usedQuota, quotaPerUnit),
     remainingAmount: entry.unlimitedQuota || quotaPerUnit === null ? null : accountKeyAmount(entry.remainQuota, quotaPerUnit),
     unlimited: entry.unlimitedQuota,
-    status,
+    status: accessStatus(entry, now),
     createdAt: entry.createdAt,
     expiresAt: entry.expiredAt,
   }
@@ -137,10 +130,11 @@ export function createAccessRuntime(
   function requireAccount() {
     const account = environment.captureAccount()
     if (!account) throw new AccessError('UNAVAILABLE', '账号正在切换，请稍后重试', true)
-    const { userId, sessionRevision } = account.lease
+    const { userId, sessionRevision, siteId } = account.lease
     return {
       userId,
       sessionRevision,
+      siteId: siteId === 'api' ? 'solov-api' as const : 'solov' as const,
       isCurrent: account.isCurrent,
       assertCurrent() {
         if (!account.isCurrent()) throw new AccessError('UNAVAILABLE', '账号已切换，请重新操作', true)
@@ -177,17 +171,21 @@ export function createAccessRuntime(
   }
 
   async function localKeyUsage(account: Account, entries: NewApiAccountKey[]) {
-    const { userId } = account
+    if (!entries.length) return { usage: () => undefined, expandedGroups: undefined }
+    const { userId, siteId } = account
     const stored = systemService.readStoredConfig()
-    const { managedCliKeys, chatKeyStore, previewOnboarding } = hostOptions
+    const { chatKeyStore, previewOnboarding, xingmangAiSkill } = hostOptions
+    const byId = new Map(entries.map((entry) => [entry.id, entry]))
+    const { managedCliKeyStore } = environment.currentBusiness()
+    if (managedCliKeyStore.getSiteId() !== siteId) return { usage: () => undefined, expandedGroups: stored.accessKeyGroups }
     // A missing local cache must not trigger a reveal or a new credential.
     // Match only records from the active realm and recheck the lease after I/O.
-    const [tools, chat, skills] = await Promise.all([
-      managedCliKeys?.read(userId).catch(() => []),
+    const [managed, chat] = await Promise.all([
+      managedCliKeyStore.readUsage(userId, byId).catch(() => undefined),
       chatKeyStore?.read?.(userId).catch(() => []),
-      managedCliKeys?.readSkillKeys?.(userId).catch(() => undefined),
     ])
     account.assertCurrent()
+    const { tools, skills } = managed ?? { tools: [], skills: undefined }
     const consumers = new Map<number, Set<string>>()
     const automatic = new Set<number>()
     function mark(id: number, consumer: string) {
@@ -195,24 +193,25 @@ export function createAccessRuntime(
       uses.add(consumer)
       consumers.set(id, uses)
     }
-    const byId = new Map(entries.map((entry) => [entry.id, entry]))
     // 配置摘要已经按当前账号、站点和本机配置逐一核过。不要再取一遍工具里的明文。
     let configured: ReturnType<typeof systemService.getConfig>['providers'] | undefined
-    if (!previewOnboarding && tools?.some(({ provider }) => provider !== 'gemini')) {
+    if (!previewOnboarding && tools.some(({ provider }) => provider !== 'gemini')) {
       try {
         configured = systemService.getConfig(false, tools).providers
       } catch {
         // 配置读不出时仍列出账号里的密钥。
       }
     }
-    for (const entry of tools ?? []) {
+    for (const entry of tools) {
       if (!byId.has(entry.id)) continue
       automatic.add(entry.id)
       if (previewOnboarding || !entry.key) continue
       if (entry.provider === 'gemini') {
         // inspect() 还会迁移旧设置。这里仅使用工作台的只读检查。
         if (stored.antigravityOfficial) continue
-        const current = await systemService.antigravity?.inspectForWorkbench().catch(() => undefined)
+        const current = await systemService.antigravity?.inspectForWorkbench({
+          cachedAccountKey: { owner: JSON.stringify([siteId, userId]), key: entry.key },
+        }).catch(() => undefined)
         if (current?.cli.configuration === 'xingmang' || current?.desktop.configuration === 'xingmang') mark(entry.id, toolNames.gemini)
       } else if (!stored.officialProviders?.includes(entry.provider) && configured?.[entry.provider]?.configurationAccountMatched) {
         mark(entry.id, toolNames[entry.provider])
@@ -226,22 +225,20 @@ export function createAccessRuntime(
       if (record.userId !== userId || seenGroups.has(record.group) || !isChatKeyName(record.keyName, username, record.group)) continue
       seenGroups.add(record.group)
       const entry = byId.get(record.keyId)
-      if (!entry || record.group !== entry.group) continue
+      if (!entry || record.group !== entry.group || record.keyName !== entry.name) continue
       automatic.add(entry.id)
       mark(entry.id, chatConsumer(entry.group))
     }
-    for (const skill of [skills?.codex, skills?.image]) {
-      if (skill && byId.has(skill.id)) {
-        automatic.add(skill.id)
-        mark(skill.id, '画图技能')
+    if (skills && (skills.codex || skills.image)) {
+      for (const skill of [skills.codex, skills.image]) if (skill) automatic.add(skill.id)
+      if (!previewOnboarding && xingmangAiSkill) {
+        const ids = await inspectXingmangAiSkillKeyIds(xingmangAiSkill.userHome, siteId, skills).catch(() => [])
+        account.assertCurrent()
+        for (const id of ids) mark(id, '画图技能')
       }
     }
-    // 名字只作自动创建的提示，不作为本机正在使用的依据。
-    const owner = client?.getActiveSiteId?.() === 'solov-api' ? '' : username
-    function usage({ id, name, group }: NewApiAccountKey): UiAccessEntry['usage'] {
-      if (!automatic.has(id) && describeEntryName(name) === name && name !== 'xingmang-ai'
-        && name !== buildAccountKeyName(owner, group)
-        && !(name.endsWith('-对话') && name === buildAccountKeyName(owner, group, '对话'))) return undefined
+    function usage({ id }: NewApiAccountKey): UiAccessEntry['usage'] {
+      if (!automatic.has(id)) return undefined
       return { automatic: true, consumers: [...(consumers.get(id) ?? [])] }
     }
     return { usage, expandedGroups: stored.accessKeyGroups }
@@ -378,7 +375,19 @@ export function createAccessRuntime(
       enable: ({ entryId }) => settle('enable', new AccessError('UNCONFIRMED', '未能启用，请确认它没有到期、额度没有用完'), async () => {
         const account = requireAccount()
         if (!client.enableKey) throw new AccessError('UNAVAILABLE', '当前账号暂不支持在此启用')
-        await client.enableKey(Number(entryId))
+        try {
+          await client.enableKey(Number(entryId))
+        } catch (error) {
+          account.assertCurrent()
+          if (error instanceof Error && error.message === accountKeyEnableExpiredMessage) {
+            throw new AccessError('REFUSED', '这把 API Key 已过期，请先在账号网站延长有效期，再启用。')
+          }
+          if (error instanceof Error && error.message === accountKeyEnableUsedUpMessage) {
+            throw new AccessError('REFUSED', '这把 API Key 的额度已用完，请先调高额度或改为不限额，再启用。')
+          }
+          throw error
+        }
+        account.assertCurrent()
         account.announce()
         return { enabled: true as const }
       }),

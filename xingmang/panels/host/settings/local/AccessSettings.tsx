@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { UiAccessEntry, UiAccessGroups, UiAccessList, UiAccessModelScope, UiChangeQuotaInput } from '../../../../core/access-contract'
 import type { UiResult } from '../../../../core/common'
 import type { KeyModelScope, NewKeyRequest } from '../../../pages/settings/ApiKeyDialogs'
@@ -8,7 +8,6 @@ import { useLatestRequest } from '../../latest-request'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle, useLoaded } from '../use-loaded'
 
-const stoppedLabels: Readonly<Record<Exclude<UiAccessEntry['status'], 'enabled'>, string>> = { disabled: '已停用', expired: '已到期', exhausted: '额度已用完' }
 const daysByLifetime = { forever: null, 30: 30, 90: 90, 365: 365 } as const
 
 function describeRemaining(amount: number | null, unlimited: boolean): string {
@@ -21,6 +20,9 @@ function describeRemaining(amount: number | null, unlimited: boolean): string {
 
 export function toAccessSummary({ entryId, name, tail, usedAmount, remainingAmount, unlimited, status, expiresAt, createdAt, usage }: UiAccessEntry): AccessKeySummary {
   const expiry = expiresAt === null ? null : new Date(expiresAt)
+  // 手动停用后服务端仍可能只标「停用」。过期优先，补额度也不能延长有效期。
+  const expired = status === 'expired' || (expiry !== null && expiry.getTime() <= Date.now())
+  const exhausted = status === 'exhausted' || (!unlimited && remainingAmount !== null && remainingAmount <= 0)
   return {
     id: entryId,
     name,
@@ -30,9 +32,9 @@ export function toAccessSummary({ entryId, name, tail, usedAmount, remainingAmou
     usedAmount,
     usedLabel: usedAmount === null ? undefined : `$${usedAmount.toFixed(2)}`,
     remainingLabel: describeRemaining(remainingAmount, unlimited),
-    enabled: status === 'enabled',
-    stoppedLabel: status === 'enabled' ? undefined : stoppedLabels[status],
-    expiryLabel: expiry && status !== 'expired' ? `${expiry.getFullYear()} 年 ${expiry.getMonth() + 1} 月 ${expiry.getDate()} 日到期` : undefined,
+    enabled: status === 'enabled' && !expired && !exhausted,
+    stoppedReason: expired ? 'expired' : exhausted ? 'exhausted' : undefined,
+    expiryLabel: expiry && !expired ? `${expiry.getFullYear()} 年 ${expiry.getMonth() + 1} 月 ${expiry.getDate()} 日到期` : undefined,
   }
 }
 
@@ -40,16 +42,18 @@ function toActionResult(result: UiResult<unknown, string>): SettingsActionResult
   return result.ok ? { ok: true } : { ok: false, message: result.error.customerMessage }
 }
 
-function AccessSettings({ domains, showToast }: HostSettingsProps<'access'>) {
+function AccessSettings({ domains, intent, showToast }: HostSettingsProps<'access'>) {
   const { access } = domains
   const load = useCallback(() => access.list(), [access])
-  const { data, refresh, retry } = useLoaded<UiAccessList, string>(load)
+  const { data, refresh, refreshFailure, refreshAfterWrite, retry } = useLoaded<UiAccessList, string>(load)
   const [scopes, setScopes] = useState<ReadonlyArray<KeyModelScope> | null>(null)
   /** 每开一次新建就重新读一遍可选的模型，0 是还没开过。 */
   const [opened, setOpened] = useState(0)
   const list = data.status === 'ready' ? data.value : null
   const sessionRevision = list?.sessionRevision
   const quotaRequest = useLatestRequest()
+  const disableRequest = useLatestRequest()
+  const disabling = useRef(false)
   const groupRequest = useLatestRequest()
   const [expandedGroups, setExpandedGroups] = useState<UiAccessGroups>()
 
@@ -57,14 +61,19 @@ function AccessSettings({ domains, showToast }: HostSettingsProps<'access'>) {
     const unsubscribe = access.subscribe((event) => {
       if (sessionRevision !== undefined && event.sessionRevision !== sessionRevision) {
         quotaRequest.invalidate()
+        disableRequest.invalidate()
+        groupRequest.invalidate()
+        setExpandedGroups(undefined)
         retry()
-      } else refresh()
+      } else if (!disabling.current) refresh()
     })
     return () => {
       quotaRequest.invalidate()
+      disableRequest.invalidate()
+      disabling.current = false
       unsubscribe()
     }
-  }, [access, sessionRevision, quotaRequest, refresh, retry])
+  }, [access, sessionRevision, quotaRequest, disableRequest, groupRequest, refresh, retry])
 
   useEffect(() => {
     if (opened === 0) return
@@ -77,6 +86,25 @@ function AccessSettings({ domains, showToast }: HostSettingsProps<'access'>) {
 
   async function act(call: () => Promise<UiResult<unknown, string>>): Promise<SettingsActionResult> {
     return toActionResult(await settle(call))
+  }
+
+  async function disable(entryId: string): Promise<SettingsActionResult> {
+    const switched = { ok: false, message: '登录状态已变化，请重新选择密钥' } as const
+    if (sessionRevision === undefined) return switched
+    // 主进程可能先发变更通知，再返回停用结果。等这次写完一起读，避免抢先读到旧列表。
+    const current = disableRequest.begin()
+    disabling.current = true
+    const result = await settle(() => access.disable({ entryId, sessionRevision }))
+    if (!current()) return switched
+    disabling.current = false
+    if (result.ok) {
+      refreshAfterWrite((shown) => shown.sessionRevision !== sessionRevision ? shown : {
+        ...shown,
+        entries: shown.entries.map((entry) => entry.entryId === entryId && entry.status === 'enabled'
+          ? { ...entry, status: 'disabled' } : entry),
+      })
+    } else refresh()
+    return toActionResult(result)
   }
 
   async function saveGroups(next: UiAccessGroups) {
@@ -126,19 +154,21 @@ function AccessSettings({ domains, showToast }: HostSettingsProps<'access'>) {
     <ApiKeysPage
       keys={list ? list.entries.map(toAccessSummary) : null}
       expandedGroups={expandedGroups ?? list?.expandedGroups}
+      showStoppedInitially={intent?.kind === 'show-disabled-keys'}
       onExpandedGroupsChange={(next) => void saveGroups(next)}
       loadFailure={data.status === 'failed' ? data.message : undefined}
+      refreshFailure={list ? refreshFailure : undefined}
       note={list?.incomplete ? `仅显示前 ${list.entries.length} 个` : undefined}
       modelScopes={scopes}
       onOpenNew={() => {
         setScopes(null)
         setOpened((count) => count + 1)
       }}
-      onReload={retry}
+      onReload={list ? refresh : retry}
       onCreate={create}
       quota={list ? { sessionRevision: list.sessionRevision, rules: list.quotaRules, save: changeQuota } : undefined}
       onEnable={list?.canEnable ? (entryId) => act(() => access.enable({ entryId })) : undefined}
-      onDisable={list?.canDisable ? (entryId) => act(() => access.disable({ entryId, sessionRevision: list.sessionRevision })) : undefined}
+      onDisable={list?.canDisable ? disable : undefined}
       onDelete={(entryId) => act(() => access.remove({ entryId }))}
       onCopySecret={(entryId) => copy(() => access.copyContent({ entryId }), '已复制，1 分钟后从剪贴板清除')}
       onCopyAddress={(kind) => copy(() => access.copyAddress({ kind }), '已复制')}

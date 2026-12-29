@@ -262,6 +262,29 @@ describe('chat credential coordinator', () => {
     expect(context.store.upsert).toHaveBeenCalledTimes(1)
   })
 
+  it.each([
+    ['模型查询失败，服务返回 401', 25],
+    ['模型查询失败，服务返回 403：令牌已禁用', 0],
+  ] as const)('keeps the same disabled key and its cap until the owner re-enables it after %s', async (message, remainQuota) => {
+    const cached = { userId: 7, group: 'codex-pro', keyId: 3, keyName: 'tester-codex-pro-对话', key: 'fixture-only-local' }
+    const record = {
+      id: 3, name: cached.keyName, maskedKey: '', group: cached.group, status: 2, remainQuota,
+      unlimitedQuota: false, usedQuota: 500, createdAt: '', expiredAt: null, accessedAt: null,
+    }
+    const context = setup({ cached: [cached], keys: [record] })
+    vi.mocked(context.modelService.fetchAvailableModels).mockRejectedValueOnce(new Error(message))
+
+    await expect(context.coordinator.resolveCredential(cached.group)).rejects.toThrow('对话用的 API Key 被你停用了')
+    expect(context.store.remove).not.toHaveBeenCalled()
+    expect(context.accountService.provisionCliKey).not.toHaveBeenCalled()
+    expect(context.modelService.fetchAvailableModels).toHaveBeenCalledTimes(1)
+
+    record.status = 1
+    await expect(context.coordinator.resolveCredential(cached.group)).resolves.toMatchObject({ keyCreated: false, keyId: 3 })
+    expect(context.store.upsert).not.toHaveBeenCalled()
+    expect(context.accountService.provisionCliKey).not.toHaveBeenCalled()
+  })
+
   it('stops instead of replacing a cached key whose own cap is used up (401 like a deleted key)', async () => {
     const cached: StoredChatKey = { userId: 7, group: 'codex-pro', keyId: 3, keyName: 'xingmang-chat-1', key: 'sk-capped-secret' }
     const context = setup({

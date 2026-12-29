@@ -35,8 +35,8 @@ describe('API key groups', () => {
     const keys = [
       entry('工作', { usage: localUse }),
       entry('旧电脑', { enabled: false }),
-      entry('临时', { enabled: false, stoppedLabel: '已到期', usage: automatic }),
-      entry('原来在用', { enabled: false, stoppedLabel: '额度已用完', usage: localUse }),
+      entry('临时', { enabled: false, stoppedReason: 'expired', usage: automatic }),
+      entry('原来在用', { enabled: false, stoppedReason: 'exhausted', usage: localUse }),
     ]
     const initial = draw(keys)
     expect(initial).toMatch(/aria-expanded="false"[^>]*>.*?停用和过期的.*?3 把/s)
@@ -44,7 +44,8 @@ describe('API key groups', () => {
     const saved = draw(keys, { expandedGroups: { local: false, other: false, stopped: true } })
     expect(saved).not.toMatch(/工作|可能是另一台电脑在用/)
     expect(saved).toMatch(/已停用.*已到期.*额度已用完/s)
-    expect(saved).toContain('启用 原来在用')
+    expect(saved).toContain('启用 旧电脑')
+    expect(saved).not.toMatch(/启用 临时|启用 原来在用/)
   })
 
   it('shows the five newest other keys without changing the source order or treating a partial list as complete', () => {
@@ -66,6 +67,29 @@ describe('API key groups', () => {
     expect(draw([...keys, entry('停用', { enabled: false })])).toContain('搜索名称或尾号')
   })
 
+  it('temporarily opens the stopped group when arriving from chat without saving that choice', () => {
+    const keys = [entry('本机', { usage: localUse }), entry('别处'), entry('对话', { enabled: false })]
+    const saved = { local: true, other: true, stopped: false }
+    const remember = vi.fn()
+    const html = draw(keys, { expandedGroups: saved, onExpandedGroupsChange: remember, showStoppedInitially: true })
+    expect(html).toContain('启用 对话')
+    expect(html).not.toMatch(/本机 的接入信息|别处 的接入信息/)
+    expect(remember).not.toHaveBeenCalled()
+    expect(draw(keys, { expandedGroups: saved })).not.toContain('启用 对话')
+  })
+
+  it('keeps the original name searchable without inferring automatic creation from its prefix', () => {
+    const keys = [entry('xingmang-desktop-codex'), entry('xingmang-chat-team', { usage: localUse })]
+    const html = draw(keys)
+    expect(html).toContain('xingmang-desktop-codex')
+    expect(draw([keys[0]])).not.toContain('星芒自动创建')
+    expect(html.match(/星芒自动创建/g)).toHaveLength(1)
+    expect(html).toContain('星芒自动创建，用于 Codex、Claude Code')
+    expect(html).toContain('xingmang-chat-team 的接入信息')
+    expect(groupAccessKeys(keys, 'Desktop-CODEX').other).toEqual([keys[0]])
+    expect(groupAccessKeys(keys, 'chat-TEAM').local).toEqual([keys[1]])
+  })
+
   it('finds hidden and stopped keys by name or tail, never by id, consumer or quota', () => {
     const keys = [
       ...Array.from({ length: 5 }, (_, i) => entry(`最近${i}`)),
@@ -85,6 +109,13 @@ describe('API key groups', () => {
 })
 
 describe('disable confirmation', () => {
+  it.each(['首页对话（GPT 模型）', 'AI 对话与画布'])('warns about interrupted chat and preserved limits before disabling %s', (consumer) => {
+    const key = entry('聊天', { usage: { consumers: ['Codex', consumer], automatic: true } })
+    const html = renderToStaticMarkup(<DisableKeyDialog entry={key} onDisable={vi.fn()} onClose={vi.fn()} />)
+    expect(html).toContain(`Codex、${consumer}`)
+    expect(html).toMatch(/对话将暂停.*不会自动换.*保留.*额度.*有效期/s)
+  })
+
   it('identifies the key and every affected local tool before asking, with cancellation focused', () => {
     const onDisable = vi.fn()
     const key = entry('工作', { usage: localUse, tail: 'f003' })

@@ -4,7 +4,7 @@ import * as TOML from '@iarna/toml'
 import { IMAGE_SKILL_GROUP_NAMES } from './ai-chat-protocol'
 import { cliCatalog, managedCliKeyProfiles, providerIds, type ProviderId } from './catalog'
 import { resolveManagedCliGroup, resolveMappedGroup, type AccountGroupHints } from './managed-cli-groups'
-import { sameManagedSkillKey, type ManagedSkillKeys, type StoredManagedCliKey } from './managed-cli-key-store'
+import { managedKeyDigest, sameManagedSkillKey, type ManagedSkillKeys, type ManagedSkillUsage, type StoredManagedCliKey } from './managed-cli-key-store'
 import { NewApiSessionChangedError, type NewApiKnownCliKey } from './new-api-client'
 import { RealmAccountError } from './realm-account'
 import type { RelayBackendClient } from './relay-backend'
@@ -1779,27 +1779,60 @@ interface XingmangAiSkillRouteOptions {
   account: XingmangAiSkillRouteAccount | null
 }
 
+function matchesSkillSecret(expected: { key: string } | { digest: string }, actual: string | undefined): boolean {
+  if (!actual) return false
+  return 'key' in expected ? expected.key === actual : expected.digest === managedKeyDigest(actual)
+}
+
 // 两个脚本都可能依次用到两把密钥。一个编号对得上，不能证明另一个也属于这次登录的账号。
 // 只认这个站、这个账号给技能记下的对应那一把；CLI 的同号记录和手改过明文的旧编号都不算。
 function verifiedSkillKeyIds(
   record: Record<string, unknown>,
   config: XingmangAiSkillConfig,
-  keys: ManagedSkillKeys | undefined,
+  keys: ManagedSkillKeys | ManagedSkillUsage | undefined,
 ): number[] | null {
   const ids: number[] = []
   if ('keyId' in record || 'apiKey' in record) {
     const image = keys?.image
     if (!image || !Number.isSafeInteger(image.id) || image.id !== config.keyId
-      || image.key !== config.apiKey || image.group !== config.group) return null
+      || !matchesSkillSecret(image, config.apiKey) || image.group !== config.group) return null
     ids.push(image.id)
   }
   if ('codexKeyId' in record || 'codexApiKey' in record) {
     const codex = keys?.codex
     if (!codex || !Number.isSafeInteger(codex.id) || codex.id !== config.codexKeyId
-      || codex.key !== config.codexApiKey || codex.group !== config.codexGroup) return null
+      || !matchesSkillSecret(codex, config.codexApiKey) || codex.group !== config.codexGroup) return null
     ids.push(codex.id)
   }
   return ids.length ? ids : null
+}
+
+/** 缓存早于配置写入。只认现在仍装好、站点和每个密钥都能核实的受管副本，不触发同步或补写。 */
+export async function inspectXingmangAiSkillKeyIds(
+  userHome: string,
+  siteId: 'solov' | 'solov-api',
+  keys: ManagedSkillUsage,
+): Promise<number[]> {
+  if (!keys.image && !keys.codex) return []
+  const ids = new Set<number>()
+  for (const directory of skillDirectoriesForConfig(userHome)) {
+    try {
+      if (!isXingmangAiSkillInstalled(directory)) continue
+      const manifest = await readSafeUtf8File(path.join(directory, XINGMANG_AI_MANAGED_MANIFEST_FILE), '星芒AI Skill 清单', 16 * 1024)
+      if (!parseManagedManifest(manifest)) continue
+      const raw = await readSafeUtf8File(path.join(directory, XINGMANG_AI_CONFIG_FILE), '星芒AI Skill 配置', MAX_SKILL_CONFIG_BYTES)
+      if (!raw) continue
+      const record: unknown = JSON.parse(raw)
+      if (!isRecord(record) || record.unsupported === true || ('baseUrl' in record && typeof record.baseUrl !== 'string')) continue
+      if (siteId === 'solov-api' && ('codexKeyId' in record || 'codexApiKey' in record)) continue
+      const config = parseXingmangAiSkillConfig(record)
+      if (relaySiteEndpointIdForBaseUrl(siteId, 'claude', config.baseUrl) === null) continue
+      for (const id of verifiedSkillKeyIds(record, config, keys) ?? []) ids.add(id)
+    } catch {
+      // 单个副本损坏或被占用时仍可检查其他副本，不记录配置或异常原文。
+    }
+  }
+  return [...ids]
 }
 
 class SkillRouteSkipped extends Error {

@@ -1,7 +1,7 @@
 import type { ChatBlockedDecision, ChatErrorCode, ChatTurnStopReason } from '../../../core/chat-contract'
 import type { IconName } from '../../ui/Icon'
 
-export type NoticeActionId = 'retry' | 'fork' | 'continue' | 'recharge' | 'install' | 'configure' | 'sign-in' | 'compact' | 'new-conversation' | 'choose-folder' | 'change-model'
+export type NoticeActionId = 'retry' | 'fork' | 'continue' | 'recharge' | 'install' | 'configure' | 'enable-key' | 'sign-in' | 'compact' | 'new-conversation' | 'choose-folder' | 'change-model'
 export type NoticeTone = 'danger' | 'warning' | 'success' | 'busy'
 
 export interface StopNotice {
@@ -43,6 +43,7 @@ const codesByReason: Readonly<Partial<Record<ChatTurnStopReason, StopCode>>> = {
 }
 
 const actionLabels: Readonly<Record<NoticeActionId, string>> = {
+  'enable-key': '去启用',
   fork: '新开一条接着聊',
   retry: '重试', continue: '继续', recharge: '充值', install: '安装', configure: '配置', 'sign-in': '重新登录', compact: '压缩并继续', 'new-conversation': '新建对话', 'choose-folder': '重新选择文件夹', 'change-model': '更换模型',
 }
@@ -104,6 +105,9 @@ function describeCause(cause: StopCause): StopNotice {
     case 'TOOL_NOT_INSTALLED':
       return { tone: 'warning', icon: 'package', title: `未安装 ${providerName}`, detail: '安装后可继续此对话', actions: actions('install') }
     case 'TOOL_NOT_CONFIGURED':
+      if (cause.customerMessage === '对话用的 API Key 被你停用了') {
+        return { tone: 'warning', icon: 'settings', title: cause.customerMessage, detail: '在设置中启用原来的 API Key 后，回到这里重试', actions: actions('enable-key', resume) }
+      }
       if (cause.customerMessage === '当前账号的密钥已失效，重新发送后将自动更换新密钥') {
         return { tone: 'warning', icon: 'settings', title: '当前账号的密钥已失效', detail: '重新发送后将自动更换新密钥', actions: actions(resume) }
       }

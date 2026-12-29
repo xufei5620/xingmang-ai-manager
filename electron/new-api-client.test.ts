@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import fc from 'fast-check'
 import { BillingRejection } from './billing-rejection'
 import { KeyQuotaReadError } from './relay-backend'
 import {
@@ -3454,7 +3455,7 @@ describe('changeKeyQuota', () => {
     const client = await authenticatedClient(fetchImpl)
     const writes = () => fetchImpl.mock.calls.filter(([, init]) => init?.method === 'PUT')
       .map(([url, init]) => [new URL(String(url)).search, JSON.parse(String(init?.body))])
-    return { fetchImpl, change: client.changeKeyQuota!, writes }
+    return { fetchImpl, client, change: client.changeKeyQuota!, writes }
   }
 
   it('keeps pre-write network failures distinguishable from an uncertain PUT, with the cause for diagnostics', async () => {
@@ -3475,6 +3476,41 @@ describe('changeKeyQuota', () => {
     await expect(change(input, vi.fn())).resolves.toBe('unconfirmed')
     expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'POST', 'GET', 'PUT'])
     expect(writes()).toHaveLength(1)
+  })
+
+  it('reports a read failure without signing out if the quota GET is refused again after refresh', async () => {
+    const { fetchImpl, client, change, writes } = await prepare()
+    fetchImpl.mockResolvedValueOnce(refreshRejectedResponse()).mockResolvedValueOnce(reply({ access_token: 'refreshed' }))
+      .mockResolvedValueOnce(refreshRejectedResponse())
+    const error = await change(input, vi.fn()).catch((cause: unknown) => cause)
+    expect(error).toBeInstanceOf(KeyQuotaReadError)
+    expect(error).toMatchObject({
+      message: '暂时无法读取额度，尚未修改，请稍后重试',
+      cause: { message: readRefusedAfterRefreshMessage },
+    })
+    expect(requestDiagnosticsOf(error instanceof KeyQuotaReadError ? error.cause : null)).toMatchObject({ status: 401 })
+    expect(client.isAuthenticated()).toBe(true)
+    expect(fetchImpl.mock.calls.map(([url, init]) => [init?.method, new URL(String(url)).pathname])).toEqual([
+      ['GET', '/api/token/42'], ['POST', '/api/user/auth/refresh'], ['GET', '/api/token/42'],
+    ])
+    expect(writes()).toEqual([])
+  })
+
+  it('keeps a rejected refresh and a changed session distinct from quota read failures', async () => {
+    const { fetchImpl, client, change, writes } = await prepare()
+    fetchImpl.mockResolvedValueOnce(refreshRejectedResponse()).mockResolvedValueOnce(refreshRejectedResponse())
+    await expect(change(input, vi.fn())).rejects.toBeInstanceOf(NewApiAuthenticationError)
+    expect(client.isAuthenticated()).toBe(false)
+    expect(writes()).toEqual([])
+
+    const switched = await prepare()
+    switched.fetchImpl.mockResolvedValueOnce(refreshRejectedResponse()).mockResolvedValueOnce(reply({ access_token: 'refreshed' }))
+      .mockImplementationOnce(async () => {
+        switched.client.logout()
+        return refreshRejectedResponse()
+      })
+    await expect(switched.change(input, vi.fn())).rejects.toBeInstanceOf(NewApiSessionChangedError)
+    expect(switched.writes()).toEqual([])
   })
 
   it('preserves the network failure when a pre-write 401 needs a refresh but cannot reach the service', async () => {
@@ -3917,7 +3953,7 @@ describe('enableKey', () => {
   it('stops with what to change first when the key is past its expiry, whatever its status says', async () => {
     // The server only refuses status 3; a disabled (status 2) key past its
     // expiry would be switched on and flipped straight back on first use.
-    for (const status of [2, 3]) {
+    for (const status of [1, 2, 3]) {
       const fetchImpl = vi.fn<NewApiFetch>()
       const client = await authenticatedClient(fetchImpl)
       fetchImpl.mockClear()
@@ -3930,7 +3966,7 @@ describe('enableKey', () => {
   })
 
   it('stops with what to change first when a capped key has no quota left, whatever its status says', async () => {
-    for (const status of [2, 4]) {
+    for (const status of [1, 2, 4]) {
       const fetchImpl = vi.fn<NewApiFetch>()
       const client = await authenticatedClient(fetchImpl)
       fetchImpl.mockClear()
@@ -3940,6 +3976,14 @@ describe('enableKey', () => {
       expect(fetchImpl.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false)
     }
     expect(accountKeyEnableUsedUpMessage).toBe('该密钥的额度已用完。请先点击该行右侧的「⋯」，选择「编辑」调高额度或改为「不限额度」，再点击「启用」。')
+  })
+
+  it('rejects negative remaining quota even if the key is still marked enabled', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    fetchImpl.mockResolvedValueOnce(tokenDetail({ status: 1, unlimited_quota: false, remain_quota: -1 }))
+    await expect(client.enableKey(42)).rejects.toThrow(accountKeyEnableUsedUpMessage)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
   })
 
   it('leaves an already enabled key alone', async () => {
@@ -4566,10 +4610,10 @@ describe('provisionCliKey with a tool key stopped on the web', () => {
     })).resolves.toEqual({ id: 12, name: 'tester-codex-pro', key: 'sk-revoked-replacement' })
   })
 
-  it('leaves AI chat keys to the chat side', async () => {
+  it('still issues a chat key when only another group has a disabled chat key', async () => {
     const fetchImpl = vi.fn<NewApiFetch>()
     const client = await authenticatedClient(fetchImpl)
-    const stoppedChat = { ...disabled, id: 6, name: 'tester-codex-pro-对话' }
+    const stoppedChat = { ...disabled, id: 6, name: 'tester-codex-pro-对话', group: 'vip' }
     fetchImpl
       .mockResolvedValueOnce(usableGroupsResponse())
       .mockResolvedValueOnce(listing([stoppedChat]))
@@ -4579,6 +4623,52 @@ describe('provisionCliKey with a tool key stopped on the web', () => {
 
     await expect(client.provisionCliKey({ name: 'xingmang-chat-abc', group: 'codex-pro', purpose: 'chat' }))
       .resolves.toEqual({ id: 10, name: 'tester-codex-pro-对话', key: 'sk-chat-value' })
+  })
+
+  it.each(['tester-codex-pro-对话', 'xingmang-chat-older', 'xingmang-chat'])(
+    'does not create an unlimited replacement for disabled chat key %s with no local cache', async (keyName) => {
+      const fetchImpl = vi.fn<NewApiFetch>()
+      const client = await authenticatedClient(fetchImpl)
+      fetchImpl.mockResolvedValueOnce(usableGroupsResponse()).mockResolvedValueOnce(listing([
+        { ...disabled, name: keyName, unlimited_quota: false, remain_quota: 20 },
+        { ...enabled, id: 10 },
+      ])).mockResolvedValueOnce(failureResponse('Unexpected key creation'))
+      const result = await client.provisionCliKey({ name: 'xingmang-chat-abc', group: 'codex-pro', purpose: 'chat' })
+        .catch((error: unknown) => error)
+      expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'GET'])
+      expect(result).toMatchObject({ name: 'ChatKeyDisabledError', message: '对话用的 API Key 被你停用了' })
+    },
+  )
+
+  it('never falls back past a newer disabled chat key, with random inputs', async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 1_000_000 }), fc.boolean(), fc.boolean(),
+      async (id, legacy, reversed) => {
+        const fetchImpl = vi.fn<NewApiFetch>()
+        const client = await authenticatedClient(fetchImpl)
+        const names = ['tester-codex-pro-对话', 'xingmang-chat-older']
+        if (legacy) names.reverse()
+        const items = [{ ...enabled, id, name: names[0] }, { ...disabled, id: id + 1, name: names[1] }]
+        fetchImpl.mockResolvedValueOnce(usableGroupsResponse()).mockResolvedValueOnce(listing(reversed ? items.reverse() : items))
+          .mockResolvedValueOnce(failureResponse('Unexpected key reveal'))
+        const result = await client.provisionCliKey({ name: 'xingmang-chat-abc', group: 'codex-pro', purpose: 'chat' })
+          .catch((error: unknown) => error)
+        expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'GET'])
+        expect(result).toMatchObject({ name: 'ChatKeyDisabledError', message: '对话用的 API Key 被你停用了' })
+      }))
+  })
+
+  it('reuses a newer chat key despite older disabled chat keys and unrelated disabled keys', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    const active = { ...enabled, id: 8, name: 'tester-codex-pro-对话' }
+    fetchImpl.mockResolvedValueOnce(usableGroupsResponse()).mockResolvedValueOnce(listing([
+      { ...disabled, name: 'xingmang-chat-old' }, active,
+      { ...disabled, id: 9 }, { ...disabled, id: 10, name: 'xingmang-chat-other', group: 'vip' },
+      { ...disabled, id: 11, name: 'xingmang-chatter' },
+    ])).mockResolvedValueOnce(jsonResponse({ success: true, data: { key: 'sk-chat-value' } }))
+    await expect(client.provisionCliKey({ name: 'xingmang-chat-abc', group: 'codex-pro', purpose: 'chat' }))
+      .resolves.toEqual({ id: 8, name: active.name, key: 'sk-chat-value' })
+    expect(String(fetchImpl.mock.calls[2][0])).toBe(`${testBaseUrl}/api/token/8/key`)
   })
 })
 

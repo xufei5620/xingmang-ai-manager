@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import emptyBird from '../../assets/illustrations/empty-bird.png'
 import { Button, IconButton, MenuRow } from '../../ui/controls'
 import { useDeliberateClick } from '../../ui/deliberate-click'
@@ -24,8 +24,8 @@ export interface AccessKeySummary {
   enabled: boolean
   createdAt?: string | null
   usage?: { readonly consumers: readonly string[]; readonly automatic: boolean }
-  /** 不能用的原因，不给写“已停用”。 */
-  stoppedLabel?: string
+  /** 手动停用仍可启用，已到期或额度用完的不能直接启用。 */
+  stoppedReason?: 'expired' | 'exhausted'
   /** 一直有效的不给。 */
   expiryLabel?: string
 }
@@ -43,9 +43,12 @@ interface ApiKeysPageProps extends AccessKeyHandlers {
   /** 还在读是 null。 */
   keys: ReadonlyArray<AccessKeySummary> | null
   loadFailure?: string
+  refreshFailure?: string
   /** 没列全时在最下面写一句。 */
   note?: string
   expandedGroups?: AccessKeyExpandedGroups
+  /** 从对话的「去启用」进来，只为这次打开临时展开停用组。 */
+  showStoppedInitially?: boolean
   onExpandedGroupsChange?(next: AccessKeyExpandedGroups): void
   modelScopes: ReadonlyArray<KeyModelScope> | null
   /** 点了新建才去读可选的模型。 */
@@ -90,17 +93,26 @@ export function groupAccessKeys(keys: readonly AccessKeySummary[], search: strin
 }
 
 function describeUsage({ enabled, usage }: AccessKeySummary): string | undefined {
-  if (usage?.consumers.length) return `用于 ${usage.consumers.join('、')}`
-  if (enabled && usage?.automatic) return '星芒自动创建，可能是另一台电脑在用'
+  if (usage?.consumers.length) return `${usage.automatic ? '星芒自动创建，' : ''}用于 ${usage.consumers.join('、')}`
+  if (usage?.automatic) return enabled ? '星芒自动创建，可能是另一台电脑在用' : '星芒自动创建'
 }
 
-interface GroupedKeysProps extends Pick<ApiKeysPageProps, 'expandedGroups' | 'onExpandedGroupsChange' | 'note'> {
+function canEnable(key: AccessKeySummary): boolean {
+  return !key.enabled && !key.stoppedReason
+}
+
+const stoppedLabels = { expired: '已到期', exhausted: '额度已用完' }
+
+interface GroupedKeysProps extends Pick<ApiKeysPageProps, 'expandedGroups' | 'onExpandedGroupsChange' | 'showStoppedInitially' | 'note'> {
   keys: readonly AccessKeySummary[]
   renderKey(key: AccessKeySummary): ReactNode
 }
 
-function GroupedKeys({ keys, renderKey, note, expandedGroups, onExpandedGroupsChange }: GroupedKeysProps) {
-  const [expanded, setExpanded] = useState({ local: true, other: true, stopped: false })
+function GroupedKeys({ keys, renderKey, note, expandedGroups, onExpandedGroupsChange, showStoppedInitially }: GroupedKeysProps) {
+  const [expanded, setExpanded] = useState(() => showStoppedInitially && keys.some((key) => !key.enabled)
+    ? { local: false, other: false, stopped: true }
+    : { local: true, other: true, stopped: false })
+  const shown = showStoppedInitially ? expanded : expandedGroups ?? expanded
   const [showAll, setShowAll] = useState(false)
   const [search, setSearch] = useState('')
   const [beforeComposition, setBeforeComposition] = useState<string>()
@@ -120,9 +132,9 @@ function GroupedKeys({ keys, renderKey, note, expandedGroups, onExpandedGroupsCh
       setSearchExpanded({ ...searchExpanded, [id]: open })
       return
     }
-    const next = { ...(expandedGroups ?? expanded), [id]: open }
+    const next = { ...shown, [id]: open }
     setExpanded(next)
-    onExpandedGroupsChange?.(next)
+    if (!showStoppedInitially) onExpandedGroupsChange?.(next)
   }
 
   return (
@@ -143,7 +155,7 @@ function GroupedKeys({ keys, renderKey, note, expandedGroups, onExpandedGroupsCh
       {groups.map(({ id, name }) => {
         const rows = matching[id]
         if (!rows.length) return null
-        const open = query ? searchExpanded[id] ?? true : (expandedGroups ?? expanded)[id]
+        const open = query ? searchExpanded[id] ?? true : shown[id]
         const limited = id === 'other' && !query && rows.length > previewCount
         const visible = limited && !showAll ? rows.slice(0, previewCount) : rows
         return (
@@ -187,6 +199,7 @@ export function DisableKeyDialog({ entry, onDisable, onClose }: DisableKeyDialog
   const { pending, run } = useSettingsAction()
   const [failure, setFailure] = useState<string>()
   const consumers = entry.usage?.consumers.join('、')
+  const usedForChat = entry.usage?.consumers.some((name) => name.startsWith('首页对话') || name === 'AI 对话与画布')
 
   async function confirm() {
     setFailure(undefined)
@@ -212,6 +225,7 @@ export function DisableKeyDialog({ entry, onDisable, onClose }: DisableKeyDialog
       <p>{consumers
         ? `停用后，${consumers} 和其他使用这把密钥的软件都将无法通过它连接。`
         : '停用后，所有使用这把密钥的软件都将无法通过它连接，包括其他电脑上的软件。'}</p>
+      {usedForChat && <p>使用这把密钥的对话将暂停，不会自动换用新密钥。重新启用后，仍保留原来的额度限制和有效期。</p>}
       <FailureLine message={failure} />
     </SettingsSubdialog>
   )
@@ -233,6 +247,11 @@ function SessionKeysPage(props: ApiKeysPageProps) {
   const menuAnchor = useRef<HTMLButtonElement | null>(null)
   const menuKey = keys?.find(({ id }) => id === menuId)
 
+  // 别处先停用或删除后必须丢弃确认，日后同一把重新启用也不能弹回旧问题。
+  useEffect(() => {
+    if (dialog?.kind === 'disable' && (!editing?.enabled || !onDisable)) setDialog(undefined)
+  }, [dialog, editing?.enabled, onDisable])
+
   function openNew() {
     props.onOpenNew?.()
     setDialog({ kind: 'new' })
@@ -250,7 +269,7 @@ function SessionKeysPage(props: ApiKeysPageProps) {
     if (props.loadFailure) return <div className="settings-card settings-keys-empty"><b>加载失败</b><span role="alert">{props.loadFailure}</span><Button onClick={props.onReload}><Icon name="refresh-cw" size={16} />重试</Button></div>
     if (!keys) return <div className="settings-card settings-keys-empty" role="status"><span>正在读取</span></div>
     if (keys.length === 0) return <div className="settings-card settings-keys-empty"><img src={emptyBird} height={96} alt="" /><b>暂无 API Key</b><span>用于在其他软件中使用当前账号</span></div>
-    return <GroupedKeys keys={keys} renderKey={renderKey} note={props.note} expandedGroups={props.expandedGroups} onExpandedGroupsChange={props.onExpandedGroupsChange} />
+    return <GroupedKeys keys={keys} renderKey={renderKey} note={props.note} expandedGroups={props.expandedGroups} onExpandedGroupsChange={props.onExpandedGroupsChange} showStoppedInitially={props.showStoppedInitially} />
   }
 
   function renderKey(key: AccessKeySummary) {
@@ -259,7 +278,7 @@ function SessionKeysPage(props: ApiKeysPageProps) {
       <div key={key.id} className="settings-row settings-key">
         <IconTile icon="key-round" dimmed={!key.enabled} />
         <div className="settings-row-text">
-          <span>{key.name}{!key.enabled && <em className="settings-tag">{key.stoppedLabel ?? '已停用'}</em>}</span>
+          <span>{key.name}{!key.enabled && <em className="settings-tag">{key.stoppedReason ? stoppedLabels[key.stoppedReason] : '已停用'}</em>}</span>
           {usage && <small className="settings-key-usage">{usage}</small>}
           <small>{describeKey(key)}</small>
           {key.id === deletingId && <small className="settings-key-warning">使用中的软件将无法连接</small>}
@@ -273,9 +292,9 @@ function SessionKeysPage(props: ApiKeysPageProps) {
           )
           : (
             <>
-              {key.enabled
-                ? <Button aria-label={`${key.name} 的接入信息`} onClick={() => setDialog({ kind: 'access', key })}>接入信息</Button>
-                : onEnable && <Button disabled={pending} aria-label={`启用 ${key.name}`} onClick={() => void submit(() => onEnable(key.id))}>启用</Button>}
+              {key.enabled && <Button aria-label={`${key.name} 的接入信息`} onClick={() => setDialog({ kind: 'access', key })}>接入信息</Button>}
+              {canEnable(key) && onEnable && <Button disabled={pending} aria-label={`启用 ${key.name}`} onClick={() => void submit(() => onEnable(key.id))}>启用</Button>}
+              {key.stoppedReason === 'exhausted' && quota && <Button disabled={pending} aria-label={`先改额度 ${key.name}`} onClick={() => setDialog({ kind: 'quota', id: key.id })}>先改额度</Button>}
               <IconButton
                 icon="ellipsis"
                 label={`更多 ${key.name}`}
@@ -296,6 +315,12 @@ function SessionKeysPage(props: ApiKeysPageProps) {
 
   return (
     <SettingsPage section="api-keys" actions={<Button variant="primary" onClick={openNew}><Icon name="plus" size={16} />新建</Button>}>
+      {props.refreshFailure && (
+        <div className="settings-key-refresh">
+          <FailureLine message={props.refreshFailure} />
+          <Button onClick={props.onReload}><Icon name="refresh-cw" size={16} />重试</Button>
+        </div>
+      )}
       {renderKeys()}
       {props.note && <p className="settings-faint settings-keys-note">{props.note}</p>}
       <FailureLine message={failure} />
@@ -324,7 +349,7 @@ function SessionKeysPage(props: ApiKeysPageProps) {
               setMenu(undefined)
               setDialog({ kind: 'disable', id: menuKey.id })
             }} />}
-            {!menuKey.enabled && onEnable && <MenuRow icon="circle-play" label="启用" onSelect={() => {
+            {canEnable(menuKey) && onEnable && <MenuRow icon="circle-play" label="启用" onSelect={() => {
               setMenu(undefined)
               void submit(() => onEnable(menuKey.id))
             }} />}

@@ -425,6 +425,22 @@ describe('createAntigravityService inspect', () => {
     }
   })
 
+  it('reuses only a matching owner’s key for the access list without decrypting again', async () => {
+    const owner = JSON.stringify(['solov', 7])
+    const cachedAccountKeys = vi.fn(async () => [managedKey.key])
+    const h = harness({ files: [windowsCli], stored: writtenEnvironment, overrides: { accountOwner: () => owner, cachedAccountKeys } })
+    const inspect = async (candidate: string, key = managedKey.key) => (
+      await h.service.inspectForWorkbench({ cachedAccountKey: { owner: candidate, key } })
+    ).cli.configuration
+    await expect(inspect(owner)).resolves.toBe('xingmang')
+    await expect(inspect(JSON.stringify(['solov-api', 7]))).resolves.toBe('unknown')
+    await expect(inspect(JSON.stringify(['solov', 8]))).resolves.toBe('unknown')
+    await expect(inspect(owner, 'wrong')).resolves.toBe('unknown')
+    expect(cachedAccountKeys).not.toHaveBeenCalled()
+    expect(h.writes).toEqual([])
+    expect(h.deps.fetch).not.toHaveBeenCalled()
+  })
+
   it('reads settings for a PATH-only agy without giving an absent desktop an account source', async () => {
     const readSettingsFile = vi.fn(async () => writtenEnvironment)
     const h = harness({ overrides: {

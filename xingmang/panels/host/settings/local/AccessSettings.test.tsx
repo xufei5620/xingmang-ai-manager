@@ -16,10 +16,38 @@ const key: UiAccessEntry = {
 function drawKey(changes: Partial<UiAccessEntry> = {}) {
   const summary = toAccessSummary({ ...key, ...changes })
   const unused = async () => ({ ok: false as const, message: '' })
-  return renderToStaticMarkup(<ApiKeysPage keys={[summary]} expandedGroups={{ local: true, other: true, stopped: true }} modelScopes={null} onReload={vi.fn()} onCreate={unused} onDelete={unused} onCopySecret={unused} onCopyAddress={unused} onTest={unused} />)
+  return renderToStaticMarkup(<ApiKeysPage keys={[summary]} expandedGroups={{ local: true, other: true, stopped: true }} modelScopes={null} onReload={vi.fn()} onCreate={unused} onDelete={unused} onCopySecret={unused} onCopyAddress={unused} onTest={unused} onEnable={unused} quota={{ sessionRevision: 1, save: unused }} />)
 }
 
 describe('API Key remaining quota', () => {
+  it('checks expiration before quota even when the service reports a manual stop', () => {
+    for (const changes of [
+      { status: 'expired' },
+      { status: 'disabled', expiresAt: '2001-01-01T00:00:00Z', remainingAmount: 0 },
+    ] as const) {
+      const html = drawKey(changes)
+      expect(html).toContain('已到期')
+      expect(html).not.toMatch(/启用 自动创建|先改额度/)
+    }
+  })
+
+  it('offers quota editing instead of enabling a depleted key, including a manual stop', () => {
+    for (const changes of [
+      { status: 'exhausted', remainingAmount: null },
+      { status: 'disabled', remainingAmount: 0 },
+      { status: 'disabled', remainingAmount: -0.000002 },
+    ] as const) {
+      const html = drawKey(changes)
+      expect(html).not.toContain('启用 自动创建')
+      expect(html).toContain('先改额度')
+    }
+  })
+
+  it('keeps enable available for an ordinary stop with a positive or unlimited allowance', () => {
+    expect(drawKey({ status: 'disabled', remainingAmount: 0.000002 })).toContain('启用 自动创建')
+    expect(drawKey({ status: 'disabled', remainingAmount: 0, unlimited: true })).toContain('启用 自动创建')
+  })
+
   it('distinguishes an overdrawn allowance from zero even below one cent', () => {
     expect(drawKey({ remainingAmount: -2.25 })).toContain('剩余 -$2.25')
     expect(drawKey({ remainingAmount: -0.000002 })).toContain('超出额度不到 $0.01')

@@ -57,7 +57,17 @@ function installFakeBridge() {
   let entries = setup.accessEntries ?? (setup.exhaustedKey
     ? [{ ...entry('1', 'Codex（自动创建）', 'exhausted'), remainingAmount: 0, unlimited: false }]
     : [entry('1', '编辑器'), entry('2', '旧电脑', 'disabled')])
-  const setEntries = (next) => { entries = next; emit('access', { type: 'access-changed', sessionRevision: 1 }) }
+  let accessRevision = 1
+  let holdNextAccessList = false
+  const holdAccessRefresh = () => {
+    holdNextAccessList = true
+    emit('access', { type: 'access-changed', sessionRevision: accessRevision })
+  }
+  const setEntries = (next, revision = accessRevision) => {
+    entries = next
+    accessRevision = revision
+    emit('access', { type: 'access-changed', sessionRevision: accessRevision })
+  }
   let backups = [{ backupId: 'b1', providerId: 'codex', reason: 'before-change', createdAt: '2025-12-19T01:20:00.000Z', owner: 'other', ownerName: 'lin' }]
   let reclaimable = 1181116006
   const conversation = (change) => ({ conversationId: 'c1', providerId: 'codex', title: '周报', projectLabel: null, runState: 'running', activeTurnId: 't1', hasPendingRequest: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), ...change })
@@ -159,17 +169,25 @@ function installFakeBridge() {
           subscribe: listen('deviceData'),
         },
         access: {
-          list: async () => ok({
-            entries, sessionRevision: 1, incomplete: setup.incomplete ?? false, canEnable: true, canDisable: setup.canDisable ?? false,
-            expandedGroups, quotaRules: setup.quotaRules ?? { unit: 500000, historical: false },
+          list: record('listAccess', async () => {
+            const result = ok({
+              entries, sessionRevision: accessRevision, incomplete: setup.incomplete ?? false, canEnable: true, canDisable: setup.canDisable ?? false,
+              expandedGroups, quotaRules: setup.quotaRules ?? { unit: 500000, historical: false },
+            })
+            if (setup.offlineAfterDisable && !setup.networkBack && calls.some(([name]) => name === 'disableAccess')) return fail('UNAVAILABLE', '暂时无法读取列表')
+            if (holdNextAccessList) {
+              holdNextAccessList = false
+              await new Promise((resolve) => { release = resolve })
+            }
+            return result
           }),
           saveGroups: record('saveGroups', async (groups) => { expandedGroups = groups; return ok({ saved: true }) }),
-          disable: record('disableAccess', async ({ entryId }) => {
-            setEntries(entries.map((item) => item.entryId === entryId ? { ...item, status: 'disabled' } : item))
+          disable: record('disableAccess', async ({ entryId, sessionRevision }) => {
+            if (sessionRevision === accessRevision) setEntries(entries.map((item) => item.entryId === entryId ? { ...item, status: 'disabled' } : item))
             return ok({ disabled: true })
           }),
           changeQuota: record('changeQuota', async ({ entryId, remainingAmount, unlimited }) => {
-            setEntries(entries.map((item) => item.entryId === entryId ? { ...item, remainingAmount, unlimited } : item))
+            setEntries(entries.map((item) => item.entryId === entryId ? { ...item, remainingAmount, unlimited, status: setup.exhaustedKey ? 'disabled' : item.status } : item))
             return ok({ outcome: setup.exhaustedKey ? 'needs-enable' : 'saved' })
           }),
           listModelScopes: async () => ok(setup.scopes ?? [{ scopeId: 'default', label: '全部模型' }, { scopeId: 'media', label: '图片' }]),
@@ -249,7 +267,7 @@ function installFakeBridge() {
     },
   }
   // `waitForFunction` 不等 async 判断的结果，要等一项写进去就同步看这一份。
-  window.fakeHost = { release: () => release(), settings: () => snapshot.settings, capabilities, emit, calls, conversation, setFolder, setUpdate, networkBack: () => { setup.networkBack = true }, reconnect: () => { setup.profileFails = false } }
+  window.fakeHost = { release: () => release(), settings: () => snapshot.settings, capabilities, emit, calls, conversation, setFolder, setUpdate, setEntries, holdAccessRefresh, networkBack: () => { setup.networkBack = true }, reconnect: () => { setup.profileFails = false } }
 }
 
 export default function register({ check, open, visit }) {
@@ -748,7 +766,9 @@ export default function register({ check, open, visit }) {
     await openSettings(page, { exhaustedKey: true }, 'API Key')
     await settings(page).getByRole('button', { name: /停用和过期的/ }).click()
     const menu = settings(page).getByRole('button', { name: '更多 Codex（自动创建）' })
+    assert.equal(await settings(page).getByRole('button', { name: '启用 Codex（自动创建）' }).count(), 0)
     await menu.click()
+    assert.equal(await page.getByRole('menuitem', { name: '启用' }).count(), 0)
     await page.getByRole('menuitem', { name: '改额度' }).click()
     const dialog = page.getByRole('dialog', { name: '改额度' })
     await dialog.getByRole('button', { name: '保存' }).click()
@@ -1039,6 +1059,107 @@ export default function register({ check, open, visit }) {
       usage: { consumers: index === 0 ? ['Codex', '画图技能'] : [], automatic: index === 0 || index === 11 },
     }))
   }
+
+  check('API key expiry and quota checks apply to both enable controls and still allow quota edits', async (page) => {
+    const entries = accessEntries().slice(0, 4).map((item, index) => ({
+      ...item, name: ['已过期', '过期后停用', '额度为零', '超出限额'][index], status: index === 0 ? 'expired' : 'disabled',
+      expiresAt: index === 1 ? '2001-01-01T00:00:00Z' : null, remainingAmount: [5, 5, 0, -1][index], unlimited: false,
+    }))
+    await openSettings(page, { accessEntries: entries }, 'API Key')
+    const panel = settings(page)
+    await panel.getByRole('button', { name: /停用和过期的/ }).click()
+    assert.equal(await panel.getByRole('button', { name: /^启用 / }).count(), 0)
+    assert.equal(await panel.getByText('已到期', { exact: true }).count(), 2)
+    for (const { name } of entries) {
+      await panel.getByRole('button', { name: `更多 ${name}` }).click()
+      await page.getByRole('menuitem', { name: '改额度' }).waitFor()
+      assert.equal(await page.getByRole('menuitem', { name: '启用' }).count(), 0)
+      await page.keyboard.press('Escape')
+    }
+    await panel.getByRole('button', { name: /先改额度/ }).last().click()
+    const dialog = page.getByRole('dialog', { name: '改额度' })
+    await dialog.getByRole('textbox', { name: '新的剩余额度（美元）' }).fill('3')
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await panel.getByRole('button', { name: '启用 超出限额' }).click()
+    await panel.getByRole('button', { name: '超出限额 的接入信息' }).waitFor()
+    assert.deepEqual(await called(page, 'enableAccess'), [[{ entryId: '4' }]])
+  })
+
+  check('API key disable survives an offline refresh and an older list, and retry only reads', async (page) => {
+    const entries = accessEntries()
+    entries[0].name = 'xingmang-chat-team'
+    entries[0].usage.consumers = ['首页对话（GPT 模型）']
+    await openSettings(page, { accessEntries: entries, canDisable: true, offlineAfterDisable: true }, 'API Key')
+    const panel = settings(page)
+    const search = panel.getByRole('textbox', { name: '搜索名称或尾号' })
+    await search.fill('chat-team')
+    await page.evaluate(() => window.fakeHost.holdAccessRefresh())
+    await panel.getByRole('button', { name: '更多 xingmang-chat-team' }).click()
+    await page.getByRole('menuitem', { name: '停用' }).click()
+    const dialog = page.getByRole('dialog', { name: '停用密钥' })
+    await readTheQuestion(page)
+    await dialog.getByRole('button', { name: '确认停用' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    const available = panel.getByRole('button', { name: 'xingmang-chat-team 的接入信息' })
+    assert.equal(await available.count(), 0)
+    await panel.getByRole('button', { name: /停用和过期的.*匹配 1 把/ }).waitFor()
+    await panel.getByRole('button', { name: '启用 xingmang-chat-team' }).waitFor()
+    await panel.getByRole('alert').filter({ hasText: '暂时无法读取列表' }).waitFor()
+    await page.evaluate(() => { window.fakeHost.release(); window.fakeHost.networkBack() })
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await available.count(), 0)
+    const retry = panel.getByRole('button', { name: '重试' })
+    const reads = (await called(page, 'listAccess')).length
+    await retry.click()
+    await retry.waitFor({ state: 'detached' })
+    assert.equal((await called(page, 'listAccess')).length, reads + 1)
+    assert.equal(await search.inputValue(), 'chat-team')
+    assert.equal(await available.count(), 0)
+    await panel.getByRole('button', { name: '启用 xingmang-chat-team' }).click()
+    await available.waitFor()
+    assert.equal(await dialog.count(), 0)
+    assert.deepEqual(await called(page, 'disableAccess'), [[{ entryId: '1', sessionRevision: 1 }]])
+  })
+
+  check('API key confirmation stays closed after an external stop and later reactivation', async (page) => {
+    const entries = accessEntries()
+    await openSettings(page, { accessEntries: entries, canDisable: true }, 'API Key')
+    const panel = settings(page)
+    await panel.getByRole('button', { name: '更多 工作' }).click()
+    await page.getByRole('menuitem', { name: '停用' }).click()
+    const dialog = page.getByRole('dialog', { name: '停用密钥' })
+    await dialog.waitFor()
+    entries[0].status = 'disabled'
+    await page.evaluate((list) => window.fakeHost.setEntries(list), entries)
+    await dialog.waitFor({ state: 'detached' })
+    await panel.getByRole('button', { name: /停用和过期的/ }).click()
+    await panel.getByRole('button', { name: '启用 工作' }).click()
+    await panel.getByRole('button', { name: '工作 的接入信息', includeHidden: true }).waitFor()
+    assert.equal(await dialog.count(), 0)
+    assert.deepEqual(await called(page, 'disableAccess'), [])
+  })
+
+  check('API key disable for a former session cannot stop the same entry number in a new session', async (page) => {
+    const entries = accessEntries()
+    await openSettings(page, { accessEntries: entries, canDisable: true, held: 'disableAccess' }, 'API Key')
+    const panel = settings(page)
+    await panel.getByRole('button', { name: '更多 工作' }).click()
+    await page.getByRole('menuitem', { name: '停用' }).click()
+    const dialog = page.getByRole('dialog', { name: '停用密钥' })
+    await readTheQuestion(page)
+    await dialog.getByRole('button', { name: '确认停用' }).click()
+    await dialog.getByRole('button', { name: '正在停用' }).waitFor()
+    entries[0].name = '另一把'
+    await page.evaluate((list) => window.fakeHost.setEntries(list, 2), entries)
+    const available = panel.getByRole('button', { name: '另一把 的接入信息' })
+    await available.waitFor()
+    const reads = (await called(page, 'listAccess')).length
+    await page.evaluate(() => window.fakeHost.release())
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await available.count(), 1)
+    assert.equal((await called(page, 'listAccess')).length, reads)
+    assert.equal(await dialog.count(), 0)
+  })
 
   check('API key search reaches hidden entries without overwriting saved groups or the five-row preview', async (page) => {
     await openSettings(page, { accessEntries: accessEntries(), incomplete: true }, 'API Key')
