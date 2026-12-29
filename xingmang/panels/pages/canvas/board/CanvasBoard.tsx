@@ -202,6 +202,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
   const spacePanned = useRef(false)
   const hadFocus = useRef(false)
   const ownChange = useRef(false)
+  const deletionNotice = useRef<{ ids: ReadonlySet<string>; controller: AbortController } | null>(null)
   const [boardToken] = useState(newId)
   const [justOpened, setJustOpened] = useState(true)
   useEffect(() => {
@@ -245,6 +246,19 @@ export function CanvasBoard(props: CanvasBoardProps) {
     window.addEventListener('blur', release)
     return () => window.removeEventListener('blur', release)
   }, [])
+
+  // 只撤销了后来的编辑时，仍可单独找回格子。等它们全部回来再收掉这一条。
+  useLayoutEffect(() => {
+    const deletion = deletionNotice.current
+    if (!deletion) return
+    const present = new Set(nodes.map(({ id }) => id))
+    if (![...deletion.ids].every((id) => present.has(id))) return
+    deletionNotice.current = null
+    deletion.controller.abort()
+  }, [nodes])
+
+  // 历史记录跟着画布保留，窗口底部的撤销按钮却只属于当前画板。
+  useLayoutEffect(() => () => deletionNotice.current?.controller.abort(), [])
 
   // 外面放上来的（生成的、拖进来的）落在看不见的地方时，缩到都看得见，不让人以为没做成。
   const seenIds = useRef(new Set(nodes.map(({ id }) => id)))
@@ -359,12 +373,15 @@ export function CanvasBoard(props: CanvasBoardProps) {
     edit((current) => removeNodes(current, selected))
     select(nothing)
     if (removed.size === 0) return
+    const controller = new AbortController()
+    deletionNotice.current = { ids: removed, controller }
     const text = action === 'cut' && queued.length > 0
       ? '剪切会取消排队，想移动图片请直接拖动。' + (paid ? '已提交的图片做好后会在“我的素材”里。' : '')
       : paid ? '已删除，生成好的图片会在“我的素材”里' : removed.size > 1 ? `已删除 ${removed.size} 项` : '已删除'
     onNotify({
       text,
       actionLabel: '撤销',
+      signal: controller.signal,
       onAction: () => {
         for (const id of removed) seenIds.current.add(id)
         onHistoryChange((current) => restoreRemoved(current, removed))

@@ -535,6 +535,50 @@ export default function register({ check, open, visit }) {
     assert.equal(await page.locator('[data-node]').count(), 86)
   })
 
+  for (const viaLibrary of [true, false]) {
+    check(`canvas drops the old deletion notice when switching via ${viaLibrary ? 'all boards' : 'a recent board'} and undoing`, async (page) => {
+      const place = 'C 盘 · 星芒AI素材'
+      const project = (projectId) => ({
+        projectId, place, name: projectId, updatedAt: '2026-12-26T02:00:00.000Z',
+        document: {
+          nodes: ['left', 'right'].map((id, index) => ({
+            id, kind: 'text', title: '文字', text: id, x: index * 340, y: 0, width: 200, height: 120,
+          })),
+          edges: [{ id: 'link', from: 'left', to: 'right' }],
+        },
+      })
+      await openHost(page, { place, projects: [project('画布甲'), project('画布乙')] })
+      await openCanvas(page)
+      await allBoards(page).click()
+      await cards(page).filter({ hasText: '画布甲' }).click()
+      const left = page.locator('[data-node="left"]')
+      const right = page.locator('[data-node="right"]')
+      const notice = page.locator('.xm-toast', { hasText: '已删除' })
+      await left.click()
+      const x = () => left.evaluate((item) => item.offsetLeft)
+      const start = await x()
+      await page.keyboard.press('ArrowRight')
+      await page.keyboard.press('Delete')
+      await notice.getByRole('button', { name: '撤销' }).waitFor()
+      assert.equal(await left.count(), 0)
+      if (viaLibrary) {
+        await allBoards(page).click()
+        await cards(page).filter({ hasText: '画布甲' }).click()
+      } else {
+        await page.locator('.canvas-recent', { hasText: '画布乙' }).click()
+        await left.waitFor()
+        await page.locator('.canvas-recent', { hasText: '画布甲' }).click()
+        await left.waitFor({ state: 'detached' })
+      }
+      await right.click()
+      if (viaLibrary) await page.keyboard.press('Control+z')
+      else await page.locator('.canvas-board-header').getByRole('button', { name: '撤销' }).click()
+      assert.equal(await x(), start + 4)
+      assert.equal(await page.locator('[data-edge="link"]').count(), 1)
+      assert.equal(await notice.count(), 0)
+    })
+  }
+
   check('boards that could not be saved are all kept, and closing the app asks first', async (page) => {
     await openHost(page, { full: true })
     await openCanvas(page)

@@ -88,6 +88,21 @@ describe('Toast', () => {
     expect(html).toContain(first.detail)
   })
 
+  it('dismisses only the matching deletion notice and releases the next one once', () => {
+    const shown: Array<string | undefined> = []
+    const queue = createToastQueue((toast) => shown.push(toast?.text))
+    queue.show({ text: '已删除', actionLabel: '撤销' })
+    queue.show({ text: '没有存上' })
+    queue.show({ text: '已删除 2 项', actionLabel: '撤销' })
+    queue.dismiss(1)
+    expect(shown.at(-1)).toBe('已删除 2 项')
+    queue.dismiss(3)
+    queue.dismiss(3)
+    expect(shown.at(-1)).toBe('没有存上')
+    expect(shown.filter((text) => text === '没有存上')).toHaveLength(1)
+    queue.dispose()
+  })
+
   it('withdraws a login’s entire queue without promoting its pending failure even once', () => {
     const seen: Array<string | undefined> = []
     const queue = createToastQueue((toast) => seen.push(toast?.text))
