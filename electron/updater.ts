@@ -1060,7 +1060,8 @@ const windowsInstallLaunchFailedMessage = '新版本安装失败：安装程序�
 // 换成「打开下载页」，两边字面量要一致。字 2026-11-25 贴给 yoyo 确认。
 export const updateHandoffBlockedCode = 'UPDATE_HANDOFF_BLOCKED'
 export const updateHandoffBlockedMessage = `新版本已下载，但本机的安全设置不允许自动安装，重试也无法解决。${uiPageNames().updateByHand}。`
-const updatePackageMissingMessage = '未找到已下载的安装包，可能已被清理软件删除。请点击「重新下载」重试。'
+const macPackageMissingMessage = '未找到已下载的安装包。请重新下载。'
+const updatePackageCheckFailedMessage = '已下载的安装包未能完成校验，为确保安全已停止安装。请点击「重新下载」重试。'
 
 const updateSignatureRejectedMessage = `新版本已下载，但未通过本机系统校验，无法自动安装，重试也无法解决。${uiPageNames().updateByHand}。`
 
@@ -1114,10 +1115,28 @@ function safeError(error: unknown, platform: NodeJS.Platform): { code: string; m
       : `更新服务器返回了网页而不是 ${channelFile}`
     return { code, message, detail }
   }
-  const translated = describeUnrecognizedUpdateFailure(redacted)
+  const translated = describeUnrecognizedUpdateFailure(redacted, platform, code)
   return translated === redacted
     ? { code, message: translated || '更新操作失败' }
     : { code, message: translated, ...(redacted ? { detail: redacted } : {}) }
+}
+
+function macUpdateFileFailure(source: string, retry: '重试' | '重新下载'): string | null {
+  if (/\bEBUSY\b|resource busy/i.test(source)) {
+    return `更新文件正被占用。请退出正在使用该文件的应用后${retry}。`
+  }
+  if (/\b(?:EPERM|EACCES)\b|operation not permitted|permission denied/i.test(source)) {
+    return `星芒无法读写更新文件。请检查当前账户对更新文件夹的读写权限后${retry}。`
+  }
+  if (/\bENOENT\b|no such file/i.test(source)) return macPackageMissingMessage
+  if (/sha-?512|checksum/i.test(source)) return '已下载的安装包未通过校验。请重新下载。'
+  return null
+}
+
+// 两次校验都可能只是读不到文件。保留原来的拦截和错误码，提示按实际原因引导重新下载。
+function macPackageCheckFailure(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code
+  return macUpdateFileFailure(typeof code === 'string' ? code : '', '重新下载') ?? updatePackageCheckFailedMessage
 }
 
 /**
@@ -1127,13 +1146,15 @@ function safeError(error: unknown, platform: NodeJS.Platform): { code: string; m
  * 是不是中文要去掉路径再看：Windows 的中文用户名、Mac 上的「星芒AI管理工具.app」都在
  * 路径里，以前带着它们的英文原话整句上屏，脱敏后成了「…, open '本机路径」（第三十批跟进项）。
  */
-export function describeUnrecognizedUpdateFailure(source: string): string {
+export function describeUnrecognizedUpdateFailure(source: string, platform: NodeJS.Platform = process.platform, code = ''): string {
   if (!source || isChineseSentence(source)) return source
   if (/\bENOSPC\b|no space left/i.test(source)) return '磁盘空间不足，请清理部分空间后重试。'
-  if (/\b(?:EPERM|EACCES|EBUSY)\b|operation not permitted|permission denied|resource busy/i.test(source)) {
+  if (platform === 'darwin') {
+    const message = macUpdateFileFailure(`${code} ${source}`, '重试')
+    if (message) return message
+  } else if (/\b(?:EPERM|EACCES|EBUSY)\b|operation not permitted|permission denied|resource busy/i.test(source)) {
     return '新版本安装包无法写入或已被占用，通常是被安全软件拦截。请重新打开软件后重试；如仍无法解决，请联系客服。'
-  }
-  if (/\bENOENT\b|no such file|sha512|checksum/i.test(source)) {
+  } else if (/\bENOENT\b|no such file|sha512|checksum/i.test(source)) {
     return '已下载的安装包不完整或已被删除，通常是被安全软件拦截。请重新下载。'
   }
   // 这句会出现在更新页、首页气泡和强制更新那道门三处，三处的按钮不一样（门里没有
@@ -1206,6 +1227,9 @@ export function createUpdaterService(
 ): UpdaterService {
   const development = !runtime.isPackaged || runtime.localBuild === true
   const platform = runtime.platform ?? process.platform
+  const updatePackageMissingMessage = platform === 'darwin'
+    ? macPackageMissingMessage
+    : '未找到已下载的安装包，可能已被清理软件删除。请点击「重新下载」重试。'
   const installMethod = runtime.installMethod ?? null
   const systemInstaller = installMethod === 'system-installer'
   // 'manual' 的装法 electron-updater 不认（checkForUpdates 什么事件都不发就返回），
@@ -1865,7 +1889,8 @@ export function createUpdaterService(
         if ((error as { code?: unknown } | null)?.code === 'ENOENT') {
           rejectDownloadedUpdate('UPDATE_PACKAGE_PATH_MISSING', updatePackageMissingMessage)
         } else {
-          rejectDownloadedUpdate('UPDATE_PACKAGE_CHANGED', updatePackageChangedMessage, `安装前复核没有完成：${digestFailureDetail(error)}`)
+          const message = platform === 'darwin' ? macPackageCheckFailure(error) : updatePackageChangedMessage
+          rejectDownloadedUpdate('UPDATE_PACKAGE_CHANGED', message, `安装前复核没有完成：${digestFailureDetail(error)}`)
         }
         return
       }
@@ -2029,7 +2054,7 @@ export function createUpdaterService(
       if (disposed || download !== latestDownload) return
       rejectDownloadedUpdate(
         'UPDATE_PACKAGE_DIGEST_FAILED',
-        '已下载的安装包未能完成校验，为确保安全已停止安装。请点击「重新下载」重试。',
+        platform === 'darwin' ? macPackageCheckFailure(error) : updatePackageCheckFailedMessage,
         `安装包完整性校验没有完成：${digestFailureDetail(error)}`,
       )
       return

@@ -3888,7 +3888,11 @@ if (!hasSingleInstanceLock) {
     // 「显示」菜单的实际大小、放大、缩小（深查 TR-3）：主窗口在前时交给界面，跟按键盘一样改「界面缩放」设置；
     // 画布、付款、开票这些窗口在前时不做事，跟 Windows 上没有这个菜单时一样，画布不会整个跟着变大变小。
     // 不叫出主窗口、界面没开着也不存着补发：缩放只对眼前这一下有意义。
-    uiScaleFromAppMenu = (shortcut, focusedWindow) => { if (focusedWindow === mainWindow) sendToMainWindow('onUiScaleShortcut', shortcut) }
+    uiScaleFromAppMenu = (shortcut, focusedWindow) => {
+      if (focusedWindow !== mainWindow) return
+      if (uiShell.activeUi === '1.0') uiServices?.requestUiScale(shortcut)
+      else sendToMainWindow('onUiScaleShortcut', shortcut)
+    }
     // 退出、重启安装更新都会把正在装的工具打断，两处问同一句（已知31）。true = 点了「仍然退出」。
     const closeTitle = uiShell.activeUi === '1.0' ? '关闭星芒 AI' : '关闭星芒AI管理工具'
     const confirmInterruptingInstall = async (task: InterruptibleInstallTask): Promise<boolean> => {

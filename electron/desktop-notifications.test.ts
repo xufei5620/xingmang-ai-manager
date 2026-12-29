@@ -10,6 +10,7 @@ import {
 } from './desktop-notifications'
 import type { UpdateSnapshot } from './updater'
 import { attachRendererDelivery, detachRendererDelivery, setNotificationAccount } from './platform/renderer-delivery-bridge'
+import { setPageNamesUi } from './ui-page-names'
 
 vi.mock('electron', () => ({ Notification: vi.fn() }))
 
@@ -60,16 +61,16 @@ describe('desktop update notification content', () => {
     expect(updateDesktopNotification(update({ ...linux, phase: 'downloaded' }), false)?.body).toBe('新版 0.2.0 已下载，请前往「设置 › 版本更新」点击「安装新版本」。')
     expect(updateDesktopNotification(update(linux), true)?.body).toBe('新版 0.2.0 正在后台下载，下载完成后请前往「设置 › 版本更新」点击「安装新版本」。')
     expect(updateDesktopNotification(update(linux), false)?.body).toBe('版本 0.2.0 已可下载。')
-    expect(updateDesktopNotification(update({ phase: 'downloaded' }), true)?.body).toBe('新版 0.2.0 已下载，可立即安装，也可在关闭软件或下次启动时安装。')
+    expect(updateDesktopNotification(update({ phase: 'downloaded' }), true, 'win32')?.body).toBe('新版 0.2.0 已下载，可立即安装，也可在关闭软件或下次启动时安装。')
   })
 
   // 下好以后 3 秒就跳框问要不要装（update-install-prompt.ts），通知不能再说「不打断你现在用」；
   // 能闲时装的 Mac 多说一句，跟跳框里那句一个意思（0.2.22 发版前回归检查第 6 条）。
   it('mentions the idle install on a Mac that can install without a prompt', () => {
-    expect(updateDesktopNotification(update({ phase: 'downloaded', idleInstall: true }), true)?.body)
-      .toBe('新版 0.2.0 已下载，可立即安装，也可在关闭软件或下次启动时安装。电脑空闲时星芒也会自动安装。')
-    expect(updateDesktopNotification(update({ phase: 'downloaded', idleInstall: true }), false)?.body).toBe('版本 0.2.0 已下载，可在「设置 › 版本更新」重启并安装。')
-    expect(updateDesktopNotification(update({ idleInstall: true }), true)?.body).not.toContain('自己装好')
+    expect(updateDesktopNotification(update({ phase: 'downloaded', idleInstall: true }), true, 'darwin')?.body)
+      .toBe('新版 0.2.0 已下载，可立即安装，也可在退出星芒或下次启动时安装。电脑空闲时星芒也会自动安装。')
+    expect(updateDesktopNotification(update({ phase: 'downloaded', idleInstall: true }), false, 'darwin')?.body).toBe('版本 0.2.0 已下载，可在「设置 › 版本更新」重启并安装。')
+    expect(updateDesktopNotification(update({ idleInstall: true }), true, 'darwin')?.body).not.toContain('自己装好')
   })
 })
 
@@ -301,10 +302,28 @@ describe('desktop notification lifecycle', () => {
 })
 
 describe('auto-update wording', () => {
+  it.each(['available', 'downloaded'] as const)('says to quit the app for an automatic %s update on a Mac', (phase) => {
+    const notice = updateDesktopNotification(update({ phase }), true, 'darwin')!
+    expect(notice.body).toContain('退出星芒')
+    expect(notice.body).not.toContain('关闭软件')
+  })
+
+  it('uses the active interface button for a manual update on a Mac', () => {
+    try {
+      const downloaded = update({ phase: 'downloaded' })
+      setPageNamesUi('classic')
+      expect(updateDesktopNotification(downloaded, false, 'darwin')?.body).toBe('版本 0.2.0 已下载，可在「设置 › 版本更新」重启并安装。')
+      setPageNamesUi('1.0')
+      expect(updateDesktopNotification(downloaded, false, 'darwin')?.body).toBe('版本 0.2.0 已下载，可在「设置 › 版本更新」重启更新。')
+    } finally {
+      setPageNamesUi('classic')
+    }
+  })
+
   it('tells the user the update installs itself when auto-update is on', () => {
-    const available = updateDesktopNotification(update(), true)!
+    const available = updateDesktopNotification(update(), true, 'win32')!
     expect(available.body).toBe('新版 0.2.0 正在后台下载，下载完成后将在关闭软件时自动安装。')
-    const downloaded = updateDesktopNotification(update({ phase: 'downloaded' }), true)!
+    const downloaded = updateDesktopNotification(update({ phase: 'downloaded' }), true, 'win32')!
     expect(downloaded.body).toContain('可立即安装')
     expect(downloaded.body).not.toContain('重启并安装')
   })
@@ -359,7 +378,7 @@ describe('Windows account outside the administrators group', () => {
     // 他 2026-10-06 回「改」批的原话。
     expect(updateDesktopNotification(update({ installNeedsAdminPassword: true }), true)!.body).toBe('新版 0.2.0 正在后台下载；本机安装更新需要输入管理员密码，下载完成后不会自动安装。')
     expect(updateDesktopNotification(update({ installNeedsAdminPassword: true }), false)!.body).toBe('版本 0.2.0 已可下载。')
-    expect(updateDesktopNotification(update(), true)!.body).toBe('新版 0.2.0 正在后台下载，下载完成后将在关闭软件时自动安装。')
+    expect(updateDesktopNotification(update(), true, 'win32')!.body).toBe('新版 0.2.0 正在后台下载，下载完成后将在关闭软件时自动安装。')
   })
 
   it('replaces a downloaded notice shown before the account was known, once', () => {

@@ -1,6 +1,34 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import { ShellOverlayRoot } from '../../app/ShellOverlayRoot'
 import { ApprovalCard } from './ApprovalCard'
+
+describe('file deletion in the approval card shared by conversations and group chats', () => {
+  it.each([
+    ['macos', 'trash', '移到废纸篓'],
+    ['macos', 'permanent', '直接删除，不进入废纸篓'],
+    ['windows', 'trash', '移到回收站'],
+    ['windows', 'permanent', '直接删除，不进入回收站'],
+  ] as const)('names the %s destination for a %s deletion', (platform, trashDisposition, wording) => {
+    const html = renderToStaticMarkup(
+      <ShellOverlayRoot platform={platform} theme="light" windowActions={{ minimize() {}, toggleMaximize() {}, close() {} }}>
+        <ApprovalCard
+          approval={{
+            kind: 'delete-file', complete: true, files: [{ displayName: '旧稿.txt', outsideProjectFolder: false }],
+            trashDisposition, queuePosition: 1, queueTotal: 1, showCommandReasons: [],
+          }}
+          providerName="Codex"
+          providerLogo="openai"
+          onStop={() => undefined}
+          onDeny={() => undefined}
+          onAllow={() => undefined}
+        />
+      </ShellOverlayRoot>,
+    )
+    expect(html).toContain(`title="${wording}">${wording}<`)
+    expect(html).not.toContain(platform === 'macos' ? '回收站' : '废纸篓')
+  })
+})
 
 function renderBlockedEdit(outsideProjectFolder: boolean) {
   return renderToStaticMarkup(

@@ -230,7 +230,23 @@ describe('main process window events', () => {
     expect(assignments).toHaveLength(1)
     expect(assignments[0].owner).toBe(callback)
     // 不叫出主窗口，也不经 deliverToMainWindow 存着补发：界面没开着时这一下就算了。
-    expect(assignments[0].value).toBe("(shortcut, focusedWindow) => { if (focusedWindow === mainWindow) sendToMainWindow('onUiScaleShortcut', shortcut) }")
+    for (const activeUi of ['1.0', 'classic']) {
+      const mainWindow = {}
+      const sendToMainWindow = vi.fn()
+      const requestUiScale = vi.fn()
+      const handle = vm.runInNewContext(assignments[0].value, {
+        mainWindow, sendToMainWindow, uiShell: { activeUi }, uiServices: { requestUiScale },
+      })
+      for (const shortcut of ['larger', 'smaller', 'reset']) {
+        handle(shortcut, undefined)
+        handle(shortcut, {})
+        handle(shortcut, mainWindow)
+      }
+      expect(requestUiScale.mock.calls).toEqual(activeUi === '1.0' ? [['larger'], ['smaller'], ['reset']] : [])
+      expect(sendToMainWindow.mock.calls).toEqual(activeUi === 'classic'
+        ? [['onUiScaleShortcut', 'larger'], ['onUiScaleShortcut', 'smaller'], ['onUiScaleShortcut', 'reset']]
+        : [])
+    }
   })
 })
 

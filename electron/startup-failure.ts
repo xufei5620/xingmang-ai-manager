@@ -71,13 +71,21 @@ export interface StartupFailureDialogOptions {
   appVersion?: string | null
 }
 
+function blockedStartupMessage(error: unknown, platform: NodeJS.Platform): string {
+  if (platform !== 'darwin') return '软件文件被其他程序（通常为杀毒软件）拦截。请将星芒AI管理工具加入杀毒软件的信任名单，然后重新打开。'
+  return errorCodes(error).includes('EBUSY')
+    ? '星芒启动所需的文件正被占用。请退出正在使用该文件的应用，然后重新打开星芒。'
+    : '星芒无法读写启动所需的文件。请检查当前账户对星芒数据文件夹的读写权限，然后重新打开星芒。'
+}
+
 export function buildStartupFailureDialog(error: unknown, options: StartupFailureDialogOptions): StartupFailureDialog {
   const kind = classifyStartupFailure(error)
   const drive = dataDriveLabel(options.dataDirectory, options.platform)
+  const trash = options.platform === 'darwin' ? '废纸篓' : '回收站'
   const message = kind === 'disk-full'
-    ? `${drive}空间不足，软件无法保存设置。请先清理${drive}（例如清空回收站、删除不再使用的大文件），然后重新打开。`
+    ? `${drive}空间不足，软件无法保存设置。请先清理${drive}（例如清空${trash}、删除不再使用的大文件），然后重新打开。`
     : kind === 'blocked'
-      ? '软件文件被其他程序（通常为杀毒软件）拦截。请将星芒AI管理工具加入杀毒软件的信任名单，然后重新打开。'
+      ? blockedStartupMessage(error, options.platform)
       : kind === 'incomplete'
         ? '软件文件不完整，请重新下载安装包并安装。您的登录信息和设置不会丢失。'
         : '软件启动时出现异常，请尝试重新打开。'

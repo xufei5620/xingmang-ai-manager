@@ -15,6 +15,22 @@ function mount({ bridge }: FakeBridge, scheduleReadyFrame = (draw: () => void) =
 }
 
 describe('host session', () => {
+  it('delivers scale shortcuts without replacing window state or navigating', async () => {
+    const fake = createFakeBridge()
+    const onScaleRequested = vi.fn()
+    const onPageRequested = vi.fn()
+    const updateState = vi.fn()
+    const session = mountHostSession(fake.bridge, { updateState, onScaleRequested, onPageRequested })
+    await settle()
+    updateState.mockClear()
+    fake.emit.window({ type: 'scale-requested', shortcut: 'larger' })
+    session.dispose()
+    fake.emit.window({ type: 'scale-requested', shortcut: 'reset' })
+    expect(onScaleRequested.mock.calls).toEqual([['larger']])
+    expect(onPageRequested).not.toHaveBeenCalled()
+    expect(updateState).not.toHaveBeenCalled()
+  })
+
   it('reports a notification for another account without navigating or changing window state', async () => {
     const fake = createFakeBridge()
     const requested = vi.fn()

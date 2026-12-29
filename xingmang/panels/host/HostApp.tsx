@@ -260,7 +260,7 @@ export function HostApp(props: HostAppProps) {
   const automationCount = useAutomationCount(domains && hostState.authenticated && readyDomains.includes('automations') ? domains.automations : null, owner)
   const messages = useMessages(domains && hostState.authenticated && workingFeatures.has('messages') ? domains.messages : null, owner)
   const messagesApi = domains && hostState.authenticated && readyDomains.includes('messages') ? domains.messages : null
-  useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null)
+  const requestScale = useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null, notify)
   const appUpdate = useAppUpdate(domains && readyDomains.includes('updates') ? domains.updates : null, { notify, onInstallFailed: () => openSection('updates') })
   const readyUpdate = appUpdate.ready
   /** 重启前还有一句要先告诉客户，正写在屏幕上的是哪一版的。 */
@@ -284,6 +284,7 @@ export function HostApp(props: HostAppProps) {
       updateState: setHostState,
       chat,
       onPageRequested: (...args) => requestPage.current(...args),
+      onScaleRequested: (shortcut) => requestScale.current(shortcut),
       onNotificationAccountMismatch: () => notify('这是另一个账号的消息'),
     })
     session.current = mounted
@@ -291,7 +292,7 @@ export function HostApp(props: HostAppProps) {
       session.current = null
       mounted.dispose()
     }
-  }, [activeBridge, chat, notify])
+  }, [activeBridge, chat, notify, requestScale])
 
   useEffect(() => {
     if (!activeBridge) return undefined

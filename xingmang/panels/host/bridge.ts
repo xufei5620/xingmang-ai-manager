@@ -25,6 +25,8 @@ export type UiWindowLinkTarget = 'account-website' | 'terms' | 'privacy' | 'supp
 /** 托盘菜单、系统通知要界面打开的那一页。 */
 export type UiRequestedPage = 'recharge' | 'settings' | 'updates' | 'home' | 'messages' | 'agents' | 'usage' | 'automations' | 'mail' | 'help'
 
+export type UiScaleShortcut = 'larger' | 'smaller' | 'reset'
+
 export type UiWindowEvent =
   | {
       readonly type: 'state-changed'
@@ -35,6 +37,7 @@ export type UiWindowEvent =
       readonly page: UiRequestedPage
       readonly source?: 'notification'
     }
+  | { readonly type: 'scale-requested'; readonly shortcut: UiScaleShortcut }
   | { readonly type: 'notification-account-mismatch' }
 
 export interface UiWindowActivity {
