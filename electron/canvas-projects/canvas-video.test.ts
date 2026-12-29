@@ -6,6 +6,7 @@ import * as recoveryFiles from '../recovery-files'
 import * as safeLocalData from '../safe-local-data'
 import type { CanvasDomainEvent, CanvasGenerateVideoInput, CanvasOutput, CanvasTurn } from '../ui-bridge/core/canvas-contract'
 import { until } from '../until.test-support'
+import { addPictureToFolder, addVideoToFolder, copyPickedVideo } from './canvas-files'
 import { plainVideo, removeCanvasFixtures, solidPng } from './canvas-fixture.test-support'
 import { canvasServiceFixture, dataOf, hold, relayAnswer } from './canvas-service.test-support'
 import type { CanvasServiceOptions } from './canvas-service'
@@ -925,6 +926,64 @@ describe('canvas video', () => {
       { status: 'failed', charge: 'unknown', customerMessage: '这个模型现在生成不了视频，请换一个模型，或联系客服。' },
     ])
     expect(f.sent).toHaveLength(2)
+  })
+
+  describe('exporting unlisted works', () => {
+    async function changeDrive() {
+      const f = await videoFixture()
+      const { service, host } = f.open()
+      dataOf(await service.generateVideo(f.input()))
+      await f.idle(host)
+      const [{ assetId }] = dataOf(await service.listAssets({ limit: 9 })).assets
+      const png = await solidPng(4, 4)
+      const picture = dataOf(await service.importPictureBytes({ name: '杯子.png', bytes: png }))
+      const unplugged = path.join(f.base, '已断开')
+      await replug(f.mediaRoot, unplugged)
+      await f.inbox.mediaRoots.replaceLost(7, path.join(f.base, '新素材'))
+      expect(dataOf(await service.listAssets({ limit: 9 })).assets).toEqual([])
+      return { f, service, assetId, picture, png, reconnect: () => replug(unplugged, f.mediaRoot) }
+    }
+
+    it('saves a single playable clip from the reconnected drive as an MP4', async () => {
+      const { f, service, assetId, reconnect } = await changeDrive()
+      await reconnect()
+      expect(dataOf(await service.getAssetImage({ assetId, size: 'preview' })).video).toBeDefined()
+      const target = path.join(f.base, '另存.mp4')
+      f.dialogs.pickSavePath.mockResolvedValueOnce(target)
+      f.dialogs.copyVideo.mockImplementationOnce(copyPickedVideo)
+      expect(dataOf(await service.exportPictures({ assetIds: [assetId] }))).toEqual({ saved: 1, failed: 0 })
+      expect(f.dialogs.pickSavePath).toHaveBeenCalledExactlyOnceWith('视频.mp4')
+      expect(fs.readFileSync(target)).toEqual(film)
+    })
+
+    it('adds the clip and picture from the reconnected drive to the chosen folder', async () => {
+      const { f, service, assetId, picture, png, reconnect } = await changeDrive()
+      await reconnect()
+      const folder = path.join(f.base, '项目')
+      fs.mkdirSync(folder)
+      f.dialogs.pickSaveFolder.mockResolvedValueOnce(folder)
+      f.dialogs.addVideo.mockImplementationOnce(addVideoToFolder)
+      f.dialogs.addPicture.mockImplementationOnce(addPictureToFolder)
+      expect(dataOf(await service.exportPictures({ assetIds: [assetId, picture.assetId] }))).toEqual({ saved: 2, failed: 0 })
+      expect(fs.readFileSync(path.join(folder, '视频.mp4'))).toEqual(film)
+      expect(fs.readFileSync(path.join(folder, '图片.png'))).toEqual(png)
+    })
+
+    it('keeps the missing drive error without trying video or asking where to save', async () => {
+      const { f, service, picture } = await changeDrive()
+      expect(await service.exportPictures({ assetIds: [picture.assetId] })).toMatchObject({
+        ok: false, error: { code: 'PICTURE_ELSEWHERE', customerMessage: '图片在原来的素材文件夹里，接上那块硬盘后再试。' },
+      })
+      expect(f.dialogs.pickSavePath).not.toHaveBeenCalled()
+    })
+
+    it('keeps the original picture error if neither file exists', async () => {
+      const f = await videoFixture()
+      expect(await f.open().service.exportPictures({ assetIds: [randomUUID()] })).toMatchObject({
+        ok: false, error: { code: 'NOT_FOUND', customerMessage: '没有找到这张图片，可能已经移走了。' },
+      })
+      expect(f.dialogs.pickSavePath).not.toHaveBeenCalled()
+    })
   })
 
   it('shows a cover, saves copies of the file itself and still hides a video that was put away', async () => {
