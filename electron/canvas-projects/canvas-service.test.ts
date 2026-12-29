@@ -697,6 +697,98 @@ describe('canvas service: generating pictures', () => {
     expect(dataOf(await service.listTurns({ place: 'image' }))[0].outputs.map(({ status }) => status)).toEqual(['done', 'done', 'done', 'done'])
   })
 
+  it.each(['board', 'kit'] as const)('cancels just one queued %s picture without sending it or stopping its siblings', async (place) => {
+    const fixture = await canvasServiceFixture()
+    const { service, host } = fixture.open()
+    const gate = hold<Response>()
+    const picture = await solidPng(40, 20)
+    fixture.relay.mockImplementation(async () => (await gate.promise).clone())
+    dataOf(await service.generateImages(draw({ count: 3 })))
+    const turn = place === 'board'
+      ? dataOf(await service.generateImages(draw({ projectId: dataOf(await service.createProject({})).projectId, count: 3 })))
+      : dataOf(await service.generateKit({
+        clientRequestId: randomUUID(), modelId: 'gpt-image-2', items: ['main', 'poster', 'banner'],
+        productAssetId: dataOf(await service.importPictureBytes({ name: '杯子', bytes: picture })).assetId,
+      }))
+    const { turnId, projectId, outputs } = turn
+    const target = { turnId, projectId, outputId: outputs[1].outputId }
+    await fixture.seen(() => expect(fixture.relay).toHaveBeenCalledTimes(4))
+    const foreign = await service.stopTurn({ ...target, outputId: missing })
+    const stopped = dataOf(await service.stopTurn(target))
+    const started = dataOf(await service.stopTurn({ ...target, outputId: outputs[0].outputId }))
+    gate.release(relayAnswer({ data: [{ b64_json: picture.toString('base64') }] }))
+    await fixture.idle(host)
+    const [result] = dataOf(await service.listTurns({ place, projectId }))
+    expect(fixture.relay).toHaveBeenCalledTimes(5)
+    expect(outputs.map(({ status }) => status)).toEqual(['running', 'queued', 'queued'])
+    expect(foreign).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+    expect(started.outputs[0].status).toBe('running')
+    expect(stopped.outputs[1]).toMatchObject({ status: 'failed', charge: 'not-charged', cancelled: true })
+    expect(result.outputs).toMatchObject([{ status: 'done' }, { status: 'failed', charge: 'not-charged', cancelled: true }, { status: 'done' }])
+  })
+
+  it.each([
+    ['board', 'solov', 2], ['board', 'solov-api', 3], ['kit', 'solov', 2],
+  ] as const)('keeps all cancellations across a late %s read and a restart on %s with %i queued pictures', async (place, siteId, count) => {
+    const fixture = await canvasServiceFixture({ siteId })
+    const { service, host, desk } = fixture.open()
+    const gate = hold<Response>()
+    const picture = await solidPng(40, 20)
+    fixture.relay.mockImplementation(async () => (await gate.promise).clone())
+    dataOf(await service.generateImages(draw({ count: 4 })))
+    await fixture.seen(() => expect(fixture.relay).toHaveBeenCalledTimes(4))
+    const { turnId, projectId, outputs } = place === 'board'
+      ? dataOf(await service.generateImages(draw({ projectId: dataOf(await service.createProject({})).projectId, count })))
+      : dataOf(await service.generateKit({
+        clientRequestId: randomUUID(), modelId: 'gpt-image-2', items: ['main', 'poster'],
+        productAssetId: dataOf(await service.importPictureBytes({ name: '杯子', bytes: picture })).assetId,
+      }))
+    expect(outputs.map((output) => output.status)).toEqual(Array(count).fill('queued'))
+    const reading = hold<void>()
+    const release = hold<void>()
+    const list = desk.list.bind(desk)
+    vi.spyOn(desk, 'list').mockImplementationOnce(async (...args) => {
+      const facts = await list(...args)
+      reading.release()
+      await release.promise
+      return facts
+    })
+    const before = service.listTurns({ place, projectId })
+    await reading.promise
+    const replies = await Promise.all(outputs.map(({ outputId }) => service.stopTurn({ projectId, turnId, outputId })))
+    release.release()
+    const [late] = dataOf(await before)
+    gate.release(relayAnswer({ data: [{ b64_json: picture.toString('base64') }] }))
+    await fixture.idle(host)
+    const [reopened] = dataOf(await fixture.open().service.listTurns({ place, projectId }))
+    const expected = outputs.map(({ outputId }) => ({ outputId, status: 'failed', charge: 'not-charged', cancelled: true }))
+    expect(fixture.relay).toHaveBeenCalledTimes(4)
+    expect(reopened.outputs).toMatchObject(expected)
+    expect(late.outputs).toMatchObject(expected)
+    replies.forEach((reply, index) => expect(dataOf(reply).outputs[index]).toMatchObject(expected[index]))
+  })
+
+  it('remembers a queued cancellation on both the board and the copy it was stopped from', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host } = fixture.open()
+    const { projectId } = dataOf(await service.createProject({}))
+    const gate = hold<Response>()
+    fixture.relay.mockImplementation(async () => (await gate.promise).clone())
+    dataOf(await service.generateImages(draw({ count: 4 })))
+    const { turnId, outputs: [target] } = dataOf(await service.generateImages(draw({ projectId })))
+    const copy = dataOf(await service.createProject({ turnsFrom: projectId }))
+    const stopped = dataOf(await service.stopTurn({ turnId, projectId: copy.projectId, outputId: target.outputId }))
+    gate.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
+    await fixture.idle(host)
+    expect(fixture.relay).toHaveBeenCalledTimes(4)
+    const again = fixture.open().service
+    for (const id of [projectId, copy.projectId]) {
+      const [turn] = dataOf(await again.listTurns({ place: 'board', projectId: id }))
+      expect(turn.outputs[0]).toMatchObject({ outputId: target.outputId, status: 'failed', charge: 'not-charged', cancelled: true })
+    }
+    expect(stopped.outputs[0].cancelled).toBe(true)
+  })
+
   it('drops the answer from the screen when the account changed while it was on its way', async () => {
     const fixture = await canvasServiceFixture()
     const { service, host, events } = fixture.open()

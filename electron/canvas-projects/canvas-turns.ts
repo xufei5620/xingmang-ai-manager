@@ -119,9 +119,16 @@ export function appendTurn(turns: readonly StoredTurn[], turn: StoredTurn): read
   return kept.length <= maximumTurns ? kept : null
 }
 
-export function updateOutput(turns: readonly StoredTurn[], turnId: string, outputId: string, change: Partial<StoredOutput>): readonly StoredTurn[] {
-  return turns.map((turn) => turn.turnId !== turnId ? turn : {
-    ...turn, outputs: turn.outputs.map((output) => output.outputId === outputId ? { ...output, ...change } : output),
+export function updateOutput(
+  turns: readonly StoredTurn[], turnId: string, outputId: string, change: (current: StoredOutput) => Partial<StoredOutput> | undefined,
+): readonly StoredTurn[] {
+  const target = turns.find((turn) => turn.turnId === turnId)
+  const current = target?.outputs.find((output) => output.outputId === outputId)
+  if (!target || !current) return turns
+  const patch = change(current)
+  if (!patch) return turns
+  return turns.map((turn) => turn !== target ? turn : {
+    ...turn, outputs: turn.outputs.map((output) => output === current ? { ...output, ...patch } : output),
   })
 }
 
@@ -166,6 +173,7 @@ export function describeOutput(
     if (stored.settled && !stored.ending) return { ...base, status: 'failed', charge: 'unknown', customerMessage: outputMessages.recordMissing }
     return {
       ...base, status: 'failed', charge: 'not-charged',
+      ...(stored.ending === 'stopped' ? { cancelled: true } : {}),
       customerMessage: stored.message ?? (stored.ending === 'stopped' ? outputMessages.stopped : outputMessages.neverSent),
     }
   }

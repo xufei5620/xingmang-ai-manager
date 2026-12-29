@@ -301,8 +301,11 @@ export const canvasDomain = defineUiDomain<CanvasDomainService>()({
     stopTurn: {
       log: 'normal',
       input(value) {
-        const input = requirePlainObject(value, ['turnId', 'projectId'], '生成')
-        return { turnId: requireUuid(input.turnId, '生成'), ...present('projectId', optionalUuid(input.projectId, '画布')) }
+        const input = requirePlainObject(value, ['turnId', 'projectId', 'outputId'], '生成')
+        return {
+          turnId: requireUuid(input.turnId, '生成'), ...present('projectId', optionalUuid(input.projectId, '画布')),
+          ...present('outputId', optionalUuid(input.outputId, '要取消的那一次')),
+        }
       },
     },
     checkOutput: {

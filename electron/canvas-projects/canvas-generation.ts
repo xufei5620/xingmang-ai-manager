@@ -62,10 +62,14 @@ export interface CanvasGenerationOptions {
 }
 
 interface Live {
+  readonly turnId: string
   readonly outputId: string
   readonly operationId: string
   readonly controller: AbortController
+  /** 在排队时另存过的画板。取消不会产生扣费记录，副本也要记下停止原因。 */
+  copies?: Set<string>
   state: 'queued' | 'running'
+  done?: Promise<void>
 }
 
 /** 扣费记在哪个编号下面，要发的几张就怎么编号。只算编号，不读盘、不发请求。 */
@@ -83,6 +87,7 @@ interface Fetching {
 export function createCanvasGeneration(options: CanvasGenerationOptions) {
   const now = options.now ?? Date.now
   const live = new Map<string, Live>()
+  let stopRevision = 0
   const waiting: { readonly outputId: string; start(): void }[] = []
   const starting = new Map<string, Promise<CanvasTurn>>()
   /** 正在登记的操作编号：从核对到存好要读写几次盘，这中间就得算它已经占着了。 */
@@ -129,14 +134,15 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   }
 
   async function readHistory(root: RecoveryRoot, place: CanvasTurnPlace, projectId: string | null, writing = false) {
+    const beforeStops = stopRevision
     const kept = await readKeptJson(turnsPath(root, place, projectId), recordFormat(place, projectId))
     if (kept.state === 'newer-version') throw new CanvasFailure('NEWER_VERSION', '生成记录是用更新的版本存的，请先更新星芒。')
     // 上一份可以用来找回已有结果，但它不能证明后来没发过。账本只有图片编号，不能反推出点击编号。
     if (writing && place !== 'video' && (kept.state === 'damaged' || (kept.state === 'ready' && kept.fromBackup))) {
       throw new CanvasFailure('DAMAGED', '生成记录不完整，无法核对上一次是否已发送。为避免重复扣费，这次没有重新发送，请联系客服。')
     }
-    if (kept.state === 'ready') return { turns: kept.value.turns, incomplete: kept.fromBackup === true }
-    return { turns: [], incomplete: true }
+    if (kept.state === 'ready') return { turns: kept.value.turns, incomplete: kept.fromBackup === true, beforeStops }
+    return { turns: [], incomplete: true, beforeStops }
   }
 
   async function readTurns(root: RecoveryRoot, place: CanvasTurnPlace, projectId: string | null, writing = false): Promise<readonly StoredTurn[]> {
@@ -149,8 +155,10 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     backup: 'previous' | 'current' = 'previous',
   ): Promise<void> {
     await account.folder.change(async (root) => {
-      const next = change(await readTurns(root, place, projectId, true))
+      const current = await readTurns(root, place, projectId, true)
+      const next = change(current)
       if (!next) throw new CanvasFailure('LIMIT_REACHED', '还没查清的生成太多了，请先点它们上面的「查询结果」。')
+      if (next === current) return
       await writeKeptJson(turnsPath(root, place, projectId), { version: 1, turns: next }, recordFormat(place, projectId), account.folder.assertCurrent, backup)
     })
   }
@@ -223,31 +231,41 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
         }
         if (account.isCurrent()) account.assetsChanged()
       }
-      await changeTurns(account, turn.place, turn.projectId, (turns) => updateOutput(turns, turn.turnId, output.outputId, {
-        settled: true,
-        // 刚登记就断电、一次都没发出去的，把这句话记下来：以后记录不见了也还说得清。
-        ...(output.charge === 'not-charged' && !turn.outputs[index].ending ? { ending: 'not-sent' as const } : {}),
+      await changeTurns(account, turn.place, turn.projectId, (turns) => updateOutput(turns, turn.turnId, output.outputId, (current) => {
+        // 查账期间同一轮的另一张可能刚取消。只在写锁里看最新记录，已有停止原因时不能改成普通失败。
+        if (current.settled) return
+        return { settled: true, ending: current.ending ?? (output.charge === 'not-charged' ? 'not-sent' : null) }
       }))
       if (turn.video) await accepted.remove(account.folder, output.outputId)
     }
     return outputs ? { ...shown, outputs } : shown
   }
 
-  async function showTurn(account: CanvasAccount, turn: StoredTurn, facts: Known, incomplete = false): Promise<CanvasTurn> {
+  async function showTurn(account: CanvasAccount, turn: StoredTurn, facts: Known, incomplete: boolean, beforeStops: number): Promise<CanvasTurn> {
     const shown = view(turn, facts, incomplete)
     if (turn.outputs.every(({ settled }) => settled)) return shown
-    return settle(account, turn, shown).catch((error: unknown) => {
+    const result = await settle(account, turn, shown).catch((error: unknown) => {
       account.folder.assertCurrent()
       options.log?.('canvas.turn.settle-failed', error)
       return shown
     })
+    // 排队中的图片没有账单。查账或补记素材时若刚好取消，只补已确认停止的图片，保留同轮其他结果。
+    if (beforeStops === stopRevision) return result
+    const latest = await account.folder.read((root) => readHistory(root, turn.place, turn.projectId))
+    const current = latest.turns.find((item) => item.turnId === turn.turnId && item.deskProjectId === turn.deskProjectId)
+    if (!current || latest.incomplete) return result
+    return { ...result, outputs: result.outputs.map((output) => {
+      const saved = current.outputs.find((item) => item.outputId === output.outputId)
+      if (saved?.ending !== 'stopped' || facts.requests.has(output.outputId)) return output
+      return describeOutput(saved, undefined, undefined, facts.uncertain, turn.place)
+    }) }
   }
 
   async function refresh(account: CanvasAccount, turnId: string, place: CanvasTurnPlace, projectId: string | null): Promise<CanvasTurn> {
-    const { turns, incomplete } = await account.folder.read((root) => readHistory(root, place, projectId))
+    const { turns, incomplete, beforeStops } = await account.folder.read((root) => readHistory(root, place, projectId))
     const turn = turns.find((entry) => entry.turnId === turnId)
     if (!turn) throw new CanvasFailure('NOT_FOUND', '没有找到这一次生成。')
-    return showTurn(account, turn, await shownFacts(account, turn), incomplete)
+    return showTurn(account, turn, await shownFacts(account, turn), incomplete, beforeStops)
   }
 
   /** 没查清的那一张，把这次为什么没查到写上去。 */
@@ -282,22 +300,30 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
    * 换了人就不交，图和扣费记录都在他自己的文件夹里，下次登录看得到。
    */
   async function conclude(
-    started: CanvasAccount, turn: StoredTurn, outputId: string, ended: { readonly ending: OutputEnding; readonly message: string } | null, keep: boolean,
+    started: CanvasAccount, turn: StoredTurn, entry: Live, ended: { readonly ending: OutputEnding; readonly message: string } | null, keep: boolean,
   ): Promise<void> {
+    const { outputId } = entry
     const account = started.isCurrent() ? started : options.renew?.(started)
     if (!account) {
       live.delete(outputId)
-      if (keep) held.push(() => conclude(started, turn, outputId, ended, false))
+      if (keep) held.push(() => conclude(started, turn, entry, ended, false))
       return
     }
     if (ended) {
-      await changeTurns(account, turn.place, turn.projectId, (turns) => updateOutput(turns, turn.turnId, outputId, ended))
-        .catch((error: unknown) => { if (account.isCurrent()) options.log?.('canvas.turn.note-failed', error) })
+      const stopped = ended.ending === 'stopped'
+      const note = (projectId: string | null) => changeTurns(account, turn.place, projectId, (turns) =>
+        updateOutput(turns, turn.turnId, outputId, () => stopped ? { ...ended, settled: true } : ended),
+      ).catch((error: unknown) => { if (account.isCurrent()) options.log?.('canvas.turn.note-failed', error) })
+      await note(turn.projectId)
+      if (stopped) {
+        for (const id of entry.copies ?? []) await note(id)
+        stopRevision += 1
+      }
     }
     live.delete(outputId)
     finishing += 1
     try {
-      if (!await announce(account, turn) && keep) held.push(() => conclude(started, turn, outputId, ended, false))
+      if (!await announce(account, turn) && keep) held.push(() => conclude(started, turn, entry, ended, false))
     } finally {
       finishing -= 1
     }
@@ -466,7 +492,11 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   /** 轮到了才返回；排队时停掉就回 false。 */
   function takeTurn(entry: Live): Promise<boolean> {
     return new Promise((resolve) => {
-      const item = { outputId: entry.outputId, start: () => resolve(true) }
+      // 一拿到名额就不能再取消。等 await 以后才改，登记时交回的第一份状态会误报为排队中。
+      const item = { outputId: entry.outputId, start() {
+        entry.state = 'running'
+        resolve(true)
+      } }
       waiting.push(item)
       entry.controller.signal.addEventListener('abort', () => {
         const index = waiting.indexOf(item)
@@ -508,7 +538,6 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       running -= 1
       next()
     } else {
-      entry.state = 'running'
       void announce(account, turn)
       try {
         const { request } = await whileOrdering(turn, account.desk.generate(account.userId, {
@@ -532,7 +561,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
         next()
       }
     }
-    await conclude(account, turn, output.outputId, ended, true)
+    await conclude(account, turn, entry, ended, true)
   }
 
   async function begin(
@@ -594,9 +623,10 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     const boardRetry = turn.place === 'board' && outputs.some(({ operationId, outputId }) => operationId !== outputId)
     await changeTurns(account, turn.place, turn.projectId, (turns) => appendTurn(turns, stored), boardRetry ? 'current' : 'previous')
     if (!account.isCurrent()) throw new CanvasFailure('WRITE_FAILED', canvasMessages.writeFailed)
-    for (const { outputId, operationId } of outputs) live.set(outputId, { outputId, operationId, controller: new AbortController(), state: 'queued' })
     for (const output of outputs) {
-      void run(account, stored, output, startNew).catch((error: unknown) => {
+      const entry: Live = { turnId: turn.turnId, outputId: output.outputId, operationId: output.operationId, controller: new AbortController(), state: 'queued' }
+      live.set(output.outputId, entry)
+      entry.done = run(account, stored, output, startNew).catch((error: unknown) => {
         live.delete(output.outputId)
         options.log?.('canvas.generate.failed', error)
       })
@@ -696,7 +726,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       const history = await read()
       const restored = (place === 'video' && await regain(account, history.turns))
         || (place === 'board' && projectId && !history.incomplete && await restoreCopiedRetries(account, projectId, history.turns))
-      const { turns, incomplete } = restored ? await read() : history
+      const { turns, incomplete, beforeStops } = restored ? await read() : history
       const byProject = new Map<string, Known>()
       const shown: CanvasTurn[] = []
       for (const turn of turns) {
@@ -708,7 +738,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
           }
           byProject.set(turn.deskProjectId, facts)
         }
-        shown.push(await showTurn(account, turn, facts, incomplete))
+        shown.push(await showTurn(account, turn, facts, incomplete, beforeStops))
       }
       return shown
     },
@@ -737,6 +767,14 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       await account.folder.change(async (root) => {
         const turns = (await readTurns(root, 'board', from)).map((turn) => ({ ...turn, projectId: to }))
         if (turns.length) await writeKeptJson(turnsPath(root, 'board', to), { version: 1, turns }, turnsFormat, account.folder.assertCurrent)
+        for (const turn of turns) {
+          for (const output of turn.outputs) {
+            const entry = live.get(output.outputId)
+            if (entry?.state !== 'queued' || entry.turnId !== turn.turnId || entry.operationId !== output.operationId || output.ending) continue
+            entry.copies ??= new Set()
+            entry.copies.add(to)
+          }
+        }
       })
     },
 
@@ -751,13 +789,24 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     },
 
     /** 只停还没发出去的。发出去的钱已经扣了，照样收完。 */
-    async stop(account: CanvasAccount, turnId: string, place: CanvasTurnPlace, projectId: string | null): Promise<CanvasTurn> {
-      const shown = await refresh(account, turnId, place, projectId)
-      for (const { outputId } of shown.outputs) {
-        const entry = live.get(outputId)
-        if (entry?.state === 'queued') entry.controller.abort()
+    async stop(account: CanvasAccount, turnId: string, place: CanvasTurnPlace, projectId: string | null, targetId?: string): Promise<CanvasTurn> {
+      const turns = await account.folder.read((root) => readTurns(root, place, projectId))
+      const turn = turns.find((item) => item.turnId === turnId)
+      if (!turn || (targetId !== undefined && !turn.outputs.some(({ outputId }) => outputId === targetId))) {
+        throw new CanvasFailure('NOT_FOUND', '没有找到这一次生成。')
       }
-      return shown
+      account.folder.assertCurrent()
+      const stopped = []
+      for (const { outputId } of turn.outputs) {
+        if (targetId !== undefined && outputId !== targetId) continue
+        const entry = live.get(outputId)
+        if (entry?.state !== 'queued' || entry.turnId !== turnId) continue
+        entry.controller.abort()
+        stopped.push(entry.done)
+      }
+      // 只等刚撤出队列的这几张记下结果，不能拿取消前的旧快照盖回去，也不等已提交的图。
+      await Promise.all(stopped)
+      return refresh(account, turnId, place, projectId)
     },
 
     async check(account: CanvasAccount, turnId: string, outputId: string, place: CanvasTurnPlace, projectId: string | null): Promise<CanvasTurn> {

@@ -50,7 +50,7 @@ const samples: Partial<Record<Method, { readonly input: Record<string, unknown>;
     },
     optional: ['resolution', 'lastFrameAssetId', 'retryOutputId', 'startNew'],
   },
-  stopTurn: { input: { turnId: id, projectId: other }, optional: ['projectId'] },
+  stopTurn: { input: { turnId: id, outputId: other, projectId: other }, optional: ['projectId', 'outputId'] },
   checkOutput: { input: { turnId: id, outputId: other, projectId: other }, optional: ['projectId'] },
   cropPicture: { input: { assetId: id, box: { x: 0, y: 0, width: 10, height: 10 } } },
   cutoutPicture: { input: { assetId: id } },
@@ -94,6 +94,11 @@ describe('canvas domain input', () => {
       expect(() => parse('openProject', { projectId: value })).toThrow()
     }
     expect(() => parse('useTemplate', { templateId: '../x' })).toThrow()
+  })
+
+  it('keeps whole-turn stops but never treats an invalid target as a whole-turn stop', () => {
+    expect(parse('stopTurn', { turnId: id })).toEqual({ turnId: id })
+    for (const outputId of ['', null, 7, '../other']) expect(() => parse('stopTurn', { turnId: id, outputId })).toThrow()
   })
 
   it('does not call an empty picture too large', () => {
