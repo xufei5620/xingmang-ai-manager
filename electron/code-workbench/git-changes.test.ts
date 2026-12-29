@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CODE_WORKBENCH_LIMITS as limits } from '../ui-bridge/core/code-workbench-contract'
 import { parseFileDiff, splitPatch, unquoteName } from './diff-text'
 import { createProjectChangesReader, neutralise, type ProjectChange } from './git-changes'
@@ -75,6 +75,27 @@ describe('project changes', () => {
     expect(JSON.stringify(files)).not.toContain(path.basename(root))
   })
 
+  it('keeps ordinary fields, later patches and untracked names intact even when a hunk ends inside an object', async () => {
+    git('init', '--quiet')
+    const settings = (mode: string) => [
+      '{', '  "auth": {', '    "mode": "' + mode + '",', '    "a": 1,', '    "b": 2,', '    "c": 3,', '    "d": 4', '  }', '}', '',
+    ].join('\n')
+    write('a.json', settings('light'))
+    write('b.json', '{"tokens": {"color": "red"}}\n')
+    commit()
+    write('a.json', settings('dark'))
+    write('b.json', '{"tokens": {"color": "blue"}}\n')
+    write('token=fixture.txt', 'new file\n')
+
+    const files = await readFiles()
+    expect(files.map(({ name, added, removed }) => [name, added, removed])).toEqual([
+      ['a.json', 1, 1], ['b.json', 1, 1], ['token=fixture.txt', 1, 0],
+    ])
+    expect(files[0].lines).toContainEqual({ kind: 'context', number: 2, text: '  "auth": {' })
+    expect(files[1].lines).toContainEqual({ kind: 'added', number: 1, text: '{"tokens": {"color": "blue"}}' })
+    expect(files[2].lines[0].text).toBe('new file')
+  })
+
   it('gives a change a new number once its content changes, and the same one until then', async () => {
     git('init', '--quiet')
     write('a.txt', '1\n')
@@ -116,7 +137,7 @@ describe('project changes', () => {
     write('long.txt', 'line\n'.repeat(limits.maxLinesPerFile + 5))
     const files = await readFiles()
     expect(files).toMatchObject([
-      { name: 'fresh.bin', hidden: 'binary', lines: [] }, { name: 'huge.txt', hidden: 'unreadable', lines: [] },
+      { name: 'fresh.bin', hidden: 'binary', lines: [] }, { name: 'huge.txt', hidden: 'too-large', lines: [] },
       { name: 'long.txt', added: limits.maxLinesPerFile + 5, truncated: true }, { name: 'picture.bin', hidden: 'binary', lines: [] },
     ])
     expect(files[2].lines).toHaveLength(limits.maxLinesPerFile)
@@ -127,14 +148,97 @@ describe('project changes', () => {
     expect(result.status === 'ready' && result.files).toHaveLength(limits.maxChangedFiles)
   })
 
-  it('falls back to names when the changes are too large to show', async () => {
+  it('keeps a small new file and its full count regardless of where its name sorts', async () => {
+    git('init', '--quiet')
+    for (let i = 0; i < 10; i++) write('middle-' + i + '.bin', Buffer.alloc(400 * 1024))
+    write('z.txt', '123456789\n'.repeat(10_240))
+    for (const name of ['z.txt', 'a.txt']) {
+      if (name === 'a.txt') fs.renameSync(path.join(project, 'z.txt'), path.join(project, name))
+      const files = await readFiles()
+      const small = name === 'a.txt' ? files[0] : files.at(-1)
+      expect(small).toMatchObject({ name, added: 10_240, removed: 0, truncated: true })
+      expect(small?.lines).toHaveLength(limits.maxLinesPerFile)
+      expect(small?.lines.at(-1)).toEqual({ kind: 'added', number: 2_000, text: '123456789' })
+      expect(files.filter((file) => file.hidden === 'binary')).toHaveLength(9)
+      expect(files.filter((file) => file.hidden === 'preview-limit')).toHaveLength(1)
+    }
+  })
+
+  it('distinguishes an exact new file budget from one byte over without losing a 17-byte preview', async () => {
+    git('init', '--quiet')
+    const limit = 512 * 1024
+    for (let i = 0; i < 7; i++) write('a' + i + '.bin', Buffer.alloc(limit))
+    write('b.bin', Buffer.alloc(limit - 17))
+    write('z.txt', '1234567890123456\n')
+    const exact = await readFiles()
+    expect(exact.filter((file) => file.hidden === 'binary')).toHaveLength(8)
+    expect(exact.at(-1)).toMatchObject({ name: 'z.txt', added: 1, lines: [{ text: '1234567890123456' }] })
+
+    write('b.bin', Buffer.alloc(limit - 16))
+    const over = await readFiles()
+    expect(over.at(-1)).toEqual(exact.at(-1))
+    expect(over.filter((file) => file.hidden === 'preview-limit')).toHaveLength(1)
+    expect(over.some((file) => file.hidden === 'too-large')).toBe(false)
+  })
+
+  it('does not open oversized new files for a prefix that cannot be shown', async () => {
+    git('init', '--quiet')
+    for (let i = 0; i < 12; i++) write('a' + i + '.txt', Buffer.alloc(600 * 1024))
+    write('z.txt', 'ok\n')
+    const open = vi.spyOn(fs.promises, 'open')
+    try {
+      const files = await readFiles()
+      expect(files.filter((file) => file.hidden === 'too-large')).toHaveLength(12)
+      expect(files.at(-1)).toMatchObject({ name: 'z.txt', added: 1, lines: [{ text: 'ok' }] })
+      const opened = open.mock.calls.map(([file]) => String(file)).filter((file) => path.dirname(file) === project)
+      expect(opened).toEqual([path.join(project, 'z.txt')])
+    } finally {
+      open.mockRestore()
+    }
+  })
+
+  it('keeps small patches and their counts when another patch exceeds the output limit', async () => {
     git('init', '--quiet')
     write('a.txt', 'a\n')
     write('b.txt', 'b\n')
     commit()
     write('a.txt', 'line of text\n'.repeat(200_000))
     write('b.txt', 'changed\n')
-    expect(await readFiles()).toMatchObject([{ name: 'a.txt', hidden: 'too-large' }, { name: 'b.txt', hidden: 'too-large' }])
+    expect(await readFiles()).toMatchObject([
+      { name: 'a.txt', hidden: 'too-large', lines: [] },
+      { name: 'b.txt', added: 1, removed: 1, lines: [{ kind: 'removed', text: 'b' }, { kind: 'added', text: 'changed' }] },
+    ])
+  })
+
+  it('keeps literal names and separate patches in a subfolder when only their sum is too large', async () => {
+    git('init', '--quiet')
+    const names = ['-one.txt', '中 [a].txt', '中 a.txt']
+    for (const name of names) write('inner/' + name, 'before\n')
+    write('outer.txt', 'outside\n')
+    commit()
+    for (const name of names) write('inner/' + name, name + '\n' + 'line of text\n'.repeat(64_000))
+    write('outer.txt', 'still outside\n')
+    const files = await readFiles(path.join(project, 'inner'))
+    expect(files).toHaveLength(names.length)
+    for (const name of names) {
+      expect(files.find((file) => file.name === name)).toMatchObject({ added: 64_001, removed: 1, truncated: true })
+      expect(files.find((file) => file.name === name)?.lines[1].text).toBe(name)
+    }
+  })
+
+  it('keeps the combined preview bounded after splitting without starving a small file at the end', async () => {
+    git('init', '--quiet')
+    const large = ['a.txt', 'b.txt', 'c.txt']
+    for (const name of [...large, 'z.txt']) write(name, 'before\n')
+    commit()
+    for (const name of large) write(name, ('中'.repeat(300) + '\n').repeat(1200))
+    write('z.txt', 'after\n')
+    const files = await readFiles()
+    expect(files.map(({ added, removed }) => [added, removed])).toEqual([[1200, 1], [1200, 1], [1200, 1], [1, 1]])
+    const textBytes = files.reduce((sum, file) => sum + file.lines.reduce((bytes, line) => bytes + Buffer.byteLength(line.text), 0), 0)
+    expect(textBytes).toBeLessThanOrEqual(2 * 1024 * 1024)
+    expect(files[0].truncated).toBe(true)
+    expect(files[3].lines.map(({ text }) => text)).toEqual(['before', 'after'])
   })
 
   it('keeps names and lines together while a merge conflict is open', async () => {

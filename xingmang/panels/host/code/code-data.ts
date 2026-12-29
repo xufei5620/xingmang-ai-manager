@@ -4,7 +4,7 @@ import type {
 } from '../../../core/code-workbench-contract'
 import type { ChatProviderOption } from '../../../core/index'
 import type { ChangesState } from '../../pages/code/ChangesPanel'
-import type { ChangedFile, CodeConversation, CodePanelId, CodeProject, CodeTask, CodeTool, CodeToolId, RecentWork, RunningWork } from '../../pages/code/types'
+import type { CodeConversation, CodePanelId, CodeProject, CodeTask, CodeTool, CodeToolId, RecentWork, RunningWork } from '../../pages/code/types'
 import type { CodeWorkspaceState } from '../../pages/code/workspace-state'
 import { formatUpdatedAt } from '../../pages/history/history-list'
 
@@ -135,16 +135,34 @@ export function toCodeTasks({ projects, tasks }: CodeWorkbenchSnapshot, now: Dat
   })
 }
 
-const hiddenNotices = { binary: '该文件不是文本，无法显示改动', 'too-large': '改动内容过多，无法显示', unreadable: '该文件无法读取' } as const
+/** 等客户确认时，主程序给的是请求编号，对话时间仍可能是这轮开始的时间。 */
+export function shouldReloadChanges(before: readonly CodeWorkbenchConversation[], after: readonly CodeWorkbenchConversation[]): boolean {
+  if (before === after) return false
+  const previous = new Map(before.map((entry) => [entry.conversationId, entry]))
+  return after.some(({ conversationId, state, updatedAt, approval }) => {
+    if (state === 'idle' || state === 'running') return false
+    const last = previous.get(conversationId)
+    return last?.state !== state || last.updatedAt !== updatedAt || last.approval?.requestId !== approval?.requestId
+  })
+}
+
+const hiddenNotices = {
+  binary: '该文件不是文本，无法显示改动',
+  'too-large': '文件过大，无法显示改动',
+  'preview-limit': '新文件合计超过预览上限，本次未显示这个文件的改动',
+  unreadable: '该文件无法读取',
+} as const
 
 export function toChangesState(changes: CodeWorkbenchChanges): ChangesState {
   if (changes.status === 'unsupported') return changes
   return {
     status: 'ready',
     truncated: changes.truncated,
-    files: changes.files.map(({ changeId, name, added, removed, lines, truncated, hidden, viewed }): ChangedFile => ({
+    files: changes.files.map(({ changeId, name, added, removed, lines, truncated, hidden, viewed }) => ({
       id: changeId, name, added, removed, lines, viewed,
       ...(hidden === undefined ? {} : { notice: hiddenNotices[hidden] }),
+      ...(hidden === 'too-large' ? { tooLarge: true } : {}),
+      ...(hidden === 'preview-limit' ? { previewLimited: true } : {}),
       ...(truncated ? { truncated } : {}),
     })),
   }

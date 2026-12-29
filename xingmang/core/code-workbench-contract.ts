@@ -114,7 +114,7 @@ export interface CodeWorkbenchChangedFile {
   /** 行数太多，lines 只有前面一段。 */
   readonly truncated?: true
   /** 没有逐行内容的原因。 */
-  readonly hidden?: 'binary' | 'too-large' | 'unreadable'
+  readonly hidden?: 'binary' | 'too-large' | 'preview-limit' | 'unreadable'
   readonly viewed: boolean
 }
 

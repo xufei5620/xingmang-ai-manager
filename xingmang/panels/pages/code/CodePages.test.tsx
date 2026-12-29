@@ -149,4 +149,24 @@ describe('the coding pages', () => {
     expect(changes({ status: 'ready', files })).not.toContain('还原此处')
     expect(changes({ status: 'ready', files }, doNothing)).toContain('还原此处')
   })
+
+  it('marks a new file skipped by the preview budget without saying it is too large', () => {
+    const file = { id: 'a', name: 'a.ts', added: 0, removed: 0, lines: [], previewLimited: true, notice: '新文件合计超过预览上限，本次未显示这个文件的改动' }
+    const html = changes({ status: 'ready', files: [file, { id: 'b', name: 'b.ts', added: 10_240, removed: 0, lines: [] }] })
+    expect(html).toContain('>未预览<')
+    expect(html).toContain(file.notice)
+    expect(html).not.toContain('过大')
+    expect(html).toContain('+10240')
+  })
+
+  it('offers a refresh with a populated list, labels just the large entry and shows a missing-folder message', () => {
+    const file = { id: 'a', name: 'a.ts', added: 1, removed: 0, lines: [] }
+    const html = changes({ status: 'ready', files: [file, { ...file, id: 'b', name: 'b.ts', tooLarge: true, notice: '文件过大，无法显示改动' }] })
+    expect(html).toContain('重新读取')
+    expect(html.match(/>过大</g)).toHaveLength(1)
+    expect(html).not.toContain('文件过大，无法显示改动')
+    const moved = changes({ status: 'failed', text: '无法使用该文件夹，可能已被移动或删除。' })
+    expect(moved).toContain('可能已被移动或删除')
+    expect(moved).toContain('重新读取')
+  })
 })

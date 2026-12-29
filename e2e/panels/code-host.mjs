@@ -54,6 +54,39 @@ export default function register({ check, open }) {
     assert.equal(await cell(page, 'chat-1').getByText('之前的内容暂时无法显示').count(), 0)
   })
 
+  check('coding: refresh populated changes on request, on approval and on returning to the window', async (page) => {
+    await enter(page)
+    await page.getByRole('button', { name: '打开 Codex' }).click()
+    await cell(page, 'chat-1').waitFor()
+    await say(page, 'chat-1', '修改首页')
+    await page.locator('.code-bar').getByRole('button', { name: '改动' }).click()
+    const panel = page.getByRole('region', { name: '改动' })
+    await panel.getByRole('option', { name: /首页\.tsx/ }).waitFor()
+    await page.evaluate(() => window.codeHost.setChanges(['手动刷新.txt']))
+    const reload = panel.getByRole('button', { name: '重新读取' })
+    assert.equal(await reload.count(), 1)
+    await reload.click()
+    await panel.getByRole('option', { name: /手动刷新/ }).waitFor()
+    assert.equal(await panel.getByRole('option', { name: /首页\.tsx/ }).count(), 0)
+    await page.evaluate(() => {
+      window.codeHost.setChanges(['确认前.txt'])
+      window.codeHost.ask('chat-1')
+    })
+    await panel.getByRole('option', { name: /确认前/ }).waitFor()
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('blur'))
+      window.codeHost.setChanges(['外部保存.txt'])
+      window.dispatchEvent(new Event('focus'))
+    })
+    await panel.getByRole('option', { name: /外部保存/ }).waitFor()
+    await page.evaluate(() => {
+      window.codeHost.setChanges([])
+      window.codeHost.finish('chat-1')
+    })
+    await panel.getByText('暂无改动').waitFor()
+    assert.equal(await panel.getByRole('option').count(), 0)
+  })
+
   check('conversation: a second quick click never sends the words still being written, nor stops what was just sent', async (page) => {
     await enter(page)
     await page.getByRole('button', { name: '打开 Codex' }).click()
