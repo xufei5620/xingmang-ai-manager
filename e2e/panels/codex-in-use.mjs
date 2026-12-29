@@ -390,6 +390,7 @@ export default function register({ check, visit }) {
     await open()
     await checkReceipt()
     await previous.getByRole('button', { name: '移除' }).click()
+    await page.getByRole('dialog', { name: '移除消息' }).getByRole('button', { name: '移除', exact: true }).click()
     await previous.waitFor({ state: 'detached' })
     assert.deepEqual(await sends(), [])
     assert.equal(await editor.inputValue(), '另一份草稿')
