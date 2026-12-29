@@ -298,6 +298,71 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await called(page, 'quote'), [[{ amount: 20 }], [{ amount: 60 }]])
   })
 
+  check('coming back to recharge shows the prices read before while each one is checked again', async (page) => {
+    await openRecharge(page, { holdQuotes: true })
+    const section = (name) => settings(page).locator('.xm-settings-nav').getByRole('button', { name, exact: true }).click()
+    await answerQuote(page, 18)
+    await answerQuote(page, 54)
+    await option(page, '$60').getByText('¥54').waitFor()
+
+    // 去看别的页再回来：一份新报价都还没到，数字已经在了。
+    await section('用量明细')
+    await settings(page).getByRole('heading', { name: '用量明细' }).waitFor()
+    await section('余额充值')
+    await page.waitForFunction(() => window.fakeHost.quotes.length === 1)
+    assert.match(await option(page, '$20').innerText(), /¥18/)
+    assert.match(await option(page, '$60').innerText(), /¥54/)
+    assert.equal(await settings(page).locator('.recharge-price-loading').count(), 0)
+    // 核对回来变了就换成新的；这次没读到，照旧显示上次的，付款前还会再核一次。
+    await answerQuote(page, 19)
+    await option(page, '$20').getByText('¥19').waitFor()
+    await answerQuote(page, null)
+    await option(page, '$60').click()
+    await page.waitForFunction(() => window.fakeHost.quotes.length === 1)
+    assert.match(await option(page, '$60').innerText(), /¥54/)
+    assert.equal(await tier(page, '立即支付 ¥54').isEnabled(), true)
+    await answerQuote(page, 55)
+    await tier(page, '立即支付 ¥55').waitFor()
+
+    // 关掉设置再打开也一样；档位或活动变过了就从头读，不拿旧的充数。
+    await page.keyboard.press('Escape')
+    await settings(page).waitFor({ state: 'detached' })
+    await page.getByRole('button', { name: /充值/ }).first().click()
+    await option(page, '$60').getByText('¥55').waitFor()
+    await page.evaluate(() => { window.fakeHost.offer = { discounts: { 60: 0.8 } } })
+    await section('用量明细')
+    await settings(page).getByRole('heading', { name: '用量明细' }).waitFor()
+    await section('余额充值')
+    await option(page, '$60').getByText('送 $12').waitFor()
+    assert.equal(await settings(page).locator('.recharge-price-loading').count(), 2)
+  })
+
+  check('the smallest window shows the whole title, every tier and where the recharge records start', async (page) => {
+    await openRecharge(page, { offer: { amountOptions: [10, 20, 30, 40, 60, 70, 80], discounts: { 30: 0.8, 80: 0.8 } } })
+    await option(page, '$80').getByText('¥72').waitFor()
+    await option(page, '$80').click()
+    await page.setViewportSize({ width: 960, height: 560 })
+    await settings(page).evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    const seen = await settings(page).evaluate((dialog) => {
+      const view = dialog.querySelector('.recharge-amounts').closest('.xm-scroll-view')
+      const frame = view.getBoundingClientRect()
+      const title = dialog.querySelector('.xm-settings-header h1')
+      const words = document.createRange()
+      words.selectNodeContents(title)
+      const { left, right, top, bottom } = words.getBoundingClientRect()
+      const middle = (top + bottom) / 2
+      const records = [...dialog.querySelectorAll('.rec-section > b')].find((item) => item.textContent === '充值记录')
+      return {
+        titleOnTop: [left + 2, right - 2].every((x) => title.contains(document.elementFromPoint(x, middle))),
+        records: records.getBoundingClientRect().bottom <= frame.bottom,
+        scrolled: view.scrollTop,
+        sideways: view.scrollWidth - view.clientWidth,
+        clipped: [...dialog.querySelectorAll('.recharge-amounts > button')].filter((item) => item.scrollHeight > item.clientHeight + 1).length,
+      }
+    })
+    assert.deepEqual(seen, { titleOnTop: true, records: true, scrolled: 0, sideways: 0, clipped: 0 })
+  })
+
   check('recharge keeps the payment details visible while scrolling through many tiers', async (page) => {
     await openRecharge(page, { offer: { amountOptions: [10, 20, 60, 110, 500, 1000, 7500, 99000, 100000, 120000, 150000, 180000], discounts: { 20: 0.8, 99000: 0.8 } } })
     await page.setViewportSize({ width: 960, height: 560 })
