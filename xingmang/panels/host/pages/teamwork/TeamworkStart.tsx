@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import type { TeamworkListItem } from '../../../../core/teamwork-contract'
 import type { OpenFeatures } from '../../../app/features'
 import { PageHeader } from '../../../app/PageHeader'
@@ -14,10 +14,12 @@ import { unfinishedComposerProps } from '../../chat/composer-props'
 import { describeMissing } from '../../chat/draft-extras'
 import { toComposerSkills } from '../../chat/skill-props'
 import { describeMissingProvider, emptyChoice, toSelection } from '../../chat/provider-options'
+import { useTeamworkCreation, type TeamworkStarter } from './start-teamwork'
 import './teamwork-start.css'
 
 export interface TeamworkEntrance {
   readonly items: ReadonlyArray<TeamworkListItem>
+  readonly starter?: TeamworkStarter
   /** 用输入框里写的开一组，回它的编号；没开成是 undefined，原因已经告诉客户了。 */
   start(): Promise<string | undefined>
   open(conversationId: string): void
@@ -44,26 +46,11 @@ const shownItems = 5
 /** 输入框里的字、选的 AI 和文件夹跟首页是同一份：在哪边写了一半，到另一边接着写。 */
 export function TeamworkStart({ chat, state, entrance, back, onOpenAgents }: TeamworkStartProps) {
   const { catalog, providers, providerId, choices, notices, homeText, homeAttachments, homeSkills, folders, folderId } = state
-  const [starting, setStarting] = useState(false)
-  const shown = useRef(true)
+  const { starting, recovery } = useTeamworkCreation(entrance.starter, 'teamwork', entrance.open)
   const [now] = useState(() => new Date())
   const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
   const missing = describeMissing(state.homeMissing)
   const recent = [...entrance.items].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)).slice(0, shownItems)
-
-  useEffect(() => {
-    shown.current = true
-    return () => { shown.current = false }
-  }, [])
-
-  async function start() {
-    if (starting) return
-    setStarting(true)
-    const conversationId = await entrance.start()
-    setStarting(false)
-    // 等的这一会儿客户去了别的页面，不把他拉过来；历史对话里找得到。
-    if (conversationId !== undefined && shown.current) entrance.open(conversationId)
-  }
 
   return (
     <div className="page-surface teamwork-start">
@@ -89,9 +76,10 @@ export function TeamworkStart({ chat, state, entrance, back, onOpenAgents }: Tea
               selection={toSelection(provider, choices[providerId] ?? emptyChoice, null, notices[providerId])}
               folders={folders}
               folderId={folderId}
-              sendBlockedBy={starting ? '正在新建任务' : catalogBlocks[catalog] ?? (homeAttachments.length > 0 ? '多 AI 分工暂不支持附件' : homeSkills.length > 0 ? '多 AI 分工暂不支持使用技能' : undefined)}
+              sendBlockedBy={starting ? '正在创建分工' : catalogBlocks[catalog] ?? (homeAttachments.length > 0 ? '多 AI 分工暂不支持附件' : homeSkills.length > 0 ? '多 AI 分工暂不支持使用技能' : undefined)}
               footer={(
                 <>
+                  {recovery && <div className="composer-notice">上次提交的分工<Button variant="quiet" small onClick={recovery.restore}>{recovery.label}</Button></div>}
                   {catalog === 'failed' && <div className="composer-notice"><Button variant="quiet" small onClick={() => void chat.reloadCatalog()}>重新读取</Button></div>}
                   {catalog === 'ready' && provider.installable && onOpenAgents && <div className="composer-notice"><Button variant="quiet" small onClick={onOpenAgents}>去安装</Button></div>}
                 </>
@@ -99,7 +87,7 @@ export function TeamworkStart({ chat, state, entrance, back, onOpenAgents }: Tea
               onTextChange={chat.setHomeText}
               onProviderChange={chat.selectProvider}
               onSelectionChange={chat.changeHomeSelection}
-              onSend={() => void start()}
+              onSend={() => void entrance.start()}
               onFolderChange={chat.selectFolder}
               onBrowseFolder={() => void chat.browseFolder()}
             />

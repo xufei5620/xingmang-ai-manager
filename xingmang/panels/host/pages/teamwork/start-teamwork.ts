@@ -1,20 +1,28 @@
+import { useEffect, useSyncExternalStore } from 'react'
 import type { UiDomainApis } from '../../bridge'
 import type { ChatSession } from '../../chat/chat-session'
+import { createObservable } from '../../observable'
 
 interface StartTeamworkOptions {
   readonly chat: Pick<ChatSession, 'getState' | 'setHomeText'>
   notify(text: string): void
 }
 
-/**
- * 从首页开一组分工。整个窗口只建一份，离开首页再回来还是它：编号跟着首页一起没了，
- * 客户回来重发同一句就会开出第二组。回对话编号；没开成、说不准开没开成都是 undefined，话已经告诉客户了。
- */
+type Entrance = 'home' | 'teamwork'
+type Creation =
+  | { readonly phase: 'creating'; readonly from: Entrance }
+  | { readonly phase: 'created'; readonly from: Entrance; readonly conversationId: string }
+  | { readonly phase: 'failed'; readonly from: Entrance; readonly alternate?: string; readonly restored?: boolean }
+export type TeamworkStarter = ReturnType<typeof createTeamworkStarter>
+
+/** 首页和分工页共用输入框。等待创建和还没打开的结果也要跟着账号，不能跟着页面卸载。 */
 export function createTeamworkStarter({ chat, notify }: StartTeamworkOptions) {
+  const creation = createObservable<Creation | null>(null)
   /** 结果不明时再点一次还是同一组，不会开出两组、付两次钱。换了话、换了账号才算新的。 */
   let attempt: { readonly owner: string | null; readonly text: string; readonly conversationId: string; readonly clientRequestId: string } | null = null
 
-  return async function startTeamwork(teamwork: UiDomainApis['teamwork'], owner: string | null): Promise<string | undefined> {
+  async function start(teamwork: UiDomainApis['teamwork'], owner: string | null, from: Entrance): Promise<string | undefined> {
+    if (attempt?.owner === owner && creation.getState()?.phase === 'creating') return undefined
     const { homeText, providerId, choices, folderId } = chat.getState()
     const choice = choices[providerId]
     if (homeText.trim() === '') return undefined
@@ -28,14 +36,72 @@ export function createTeamworkStarter({ chat, notify }: StartTeamworkOptions) {
       conversationId, clientRequestId, projectId: folderId, coordinatorProviderId: providerId, permissionMode: choice.permissionMode, text: homeText.trim(),
       ...(choice.modelId ? { modelId: choice.modelId } : {}), ...(choice.reasoningEffort ? { reasoningEffort: choice.reasoningEffort } : {}),
     }
-    const result = await teamwork.create(input).catch(() => undefined)
+    const pending = { phase: 'creating', from } as const
+    creation.setState(() => pending)
+    let result: Awaited<ReturnType<typeof teamwork.create>> | undefined
+    try {
+      result = await teamwork.create(input)
+    } catch {
+      // 连回话都没收到，不知道主程序收下了没有。手动重试仍用原编号。
+    }
+    // 换人后的输入框即使恰好写了相同的字，也不能让上一笔回执清掉。
+    if (creation.getState() !== pending) return undefined
     if (!result?.ok) {
+      const current = chat.getState().homeText
+      // 另写的和原来送出的绝不能拼在一起重发。没动过的原样留着，另写过的让客户自己选。
+      if (!current.trim()) chat.setHomeText(homeText)
+      const alternate = current.trim() && current !== homeText ? homeText : undefined
+      creation.setState(() => ({ phase: 'failed', from, alternate }))
       notify(result?.error.customerMessage ?? '未能确认是否已开始。再次发送同一内容，不会重复开始')
       return undefined
     }
     attempt = null
     // 等回复的时候又接着打了字的，留着。
     if (chat.getState().homeText === homeText) chat.setHomeText('')
+    creation.setState(() => ({ phase: 'created', from, conversationId }))
     return conversationId
   }
+
+  return {
+    start,
+    getState: creation.getState,
+    subscribe: creation.subscribe,
+    isHomeDraft() {
+      return creation.getState()?.from === 'home' && attempt?.text === chat.getState().homeText
+    },
+    swapDraft() {
+      const current = creation.getState()
+      if (current?.phase !== 'failed' || current.alternate === undefined) return
+      const alternate = chat.getState().homeText
+      chat.setHomeText(current.alternate)
+      creation.setState(() => ({ ...current, alternate, restored: !current.restored }))
+    },
+    reset() {
+      attempt = null
+      creation.setState(() => null)
+    },
+  }
+}
+
+function noSubscription() {
+  return () => undefined
+}
+
+function idle() {
+  return null
+}
+
+/** 只有入口在眼前时才打开一次。客户从分工页切到首页看别的，别拉回去。 */
+export function useTeamworkCreation(starter: TeamworkStarter | undefined, entry: Entrance, open: (id: string) => void) {
+  const current = useSyncExternalStore(starter?.subscribe ?? noSubscription, starter?.getState ?? idle, idle)
+  useEffect(() => {
+    if (current?.phase !== 'created' || starter?.getState() !== current) return
+    if (entry === 'home' && current.from !== 'home') return
+    starter.reset()
+    open(current.conversationId)
+  }, [starter, current, entry, open])
+  const recovery = starter && current?.phase === 'failed' && current.alternate !== undefined && (entry === 'teamwork' || current.from === entry)
+    ? { label: current.restored ? '撤销恢复' : '恢复原文', restore: starter.swapDraft }
+    : undefined
+  return { starting: current?.phase === 'creating', recovery }
 }

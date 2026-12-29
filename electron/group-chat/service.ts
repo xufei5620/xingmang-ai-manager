@@ -390,6 +390,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   const freeBytes = options.freeBytes ?? (async (target: string) => (await readDiskSpace(target))?.availableBytes ?? null)
   const stopTimeoutMs = options.stopTimeoutMs ?? 10_000
   const scopes = new Map<string, Scope>()
+  const starting = new Map<string, { readonly id: string; readonly digest: string; readonly result: Promise<GroupChatView> }>()
   const listeners = new Set<(event: GroupChatEvent) => void>()
   const conversations = new Map<string, { scope: Scope; group: LiveGroup; member: StoredMember; live: LiveMember }>()
   const previews = new Map<string, PendingAdoption>()
@@ -1938,10 +1939,23 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
 
     start: (value) => answer('start', async () => {
       const input = parseStartInput(value)
-      const scope = await openScope()
-      assertOpen()
+      const key = currentKey()
+      if (!key) throw new GroupChatError('UNAUTHENTICATED')
+      // 切走再回来，界面会给同一次发送另编一个号。原编号重发也要在读盘前认出来，
+      // 否则等它读完，第一次可能恰好失败、已从 once 清走，又会发一次。
       const digest = digestOf(input)
-      return viewGroup(await once(scope, input.clientRequestId, digest, () => createGroup(scope, input, digest)))
+      const pending = starting.get(key)
+      if (pending) {
+        if (pending.id !== input.clientRequestId) throw new GroupChatError('MEMBER_BUSY', '正在创建群聊，请稍后再试')
+        if (pending.digest !== digest) throw new GroupChatError('INVALID_INPUT')
+        return pending.result
+      }
+      const result = openScope().then(async (scope) => {
+        assertOpen()
+        return viewGroup(await once(scope, input.clientRequestId, digest, () => createGroup(scope, input, digest)))
+      }).finally(() => starting.delete(key))
+      starting.set(key, { id: input.clientRequestId, digest, result })
+      return result
     }),
 
     cancelStart: (value) => answer('cancel-start', async () => {

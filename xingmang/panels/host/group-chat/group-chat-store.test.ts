@@ -34,6 +34,14 @@ function createDomain(known: Partial<Record<keyof GroupChatDomain, unknown>> = {
   return { domain: methods as unknown as GroupChatDomain, listeners, emit: (event: GroupChatEvent) => [...listeners].forEach((listener) => listener(event)) }
 }
 
+function holdStart() {
+  let finish: (result: unknown) => void = () => undefined
+  const pending = new Promise((resolve) => { finish = resolve })
+  const start = vi.fn((_input: { clientRequestId: string }) => pending)
+  const events = createDomain({ start, inspectFolder: async () => ok(mockGroupChatInspection) })
+  return { ...events, start, finish }
+}
+
 let store: GroupChatStore | undefined
 let toasts: ToastMessage[] = []
 
@@ -103,6 +111,134 @@ describe('the group chat page on real data', () => {
     await Promise.all([live.start(), live.start()])
     expect(start).toHaveBeenCalledTimes(1)
     expect(live.getState()).toMatchObject({ currentGroupId: group.groupId, draft: null, busy: false })
+  })
+
+  it('keeps one start across page changes even if the text and members are changed', async () => {
+    const keeper = createGroupChatKeeper()
+    const events = holdStart()
+    const first = await open(events.domain, keeper)
+    first.changeDraft({ text: '做网页', folder: { kind: 'project', folderId: mockGroupChatInspection.folderId } })
+    const sent = first.getState().draft
+    const pending = first.start()
+    first.dispose()
+    const again = await open(events.domain, keeper)
+    again.changeDraft({ text: '做网页！', providerIds: ['claude', 'codex'] })
+    const duplicate = again.start()
+    expect(events.start).toHaveBeenCalledTimes(1)
+    expect(again.getState()).toMatchObject({ draft: sent, busy: true, starting: true })
+    events.emit({ type: 'group-updated', sessionRevision: 1, group: later({ title: '已开始' }) })
+    events.finish(ok(group))
+    await Promise.all([pending, duplicate])
+    expect(again.getState()).toMatchObject({ draft: null, currentGroupId: group.groupId, groups: [{ title: '已开始' }], busy: false, starting: false })
+    expect(keeper.requests.has('start')).toBe(false)
+  })
+
+  it('opens a start accepted while away on the next visit without asking to send it again', async () => {
+    const keeper = createGroupChatKeeper()
+    const events = holdStart()
+    const first = await open(events.domain, keeper)
+    first.changeDraft({ text: '做网页' })
+    const pending = first.start()
+    first.dispose()
+    events.finish(ok(group))
+    await pending
+    expect(keeper.work).toMatchObject({ currentGroupId: group.groupId, draft: null })
+    expect(keeper.requests.has('start')).toBe(false)
+    expect(events.domain.readAnswers).not.toHaveBeenCalled()
+    const again = await open(events.domain, keeper)
+    expect(again.getState()).toMatchObject({ currentGroupId: group.groupId, draft: null, busy: false })
+    expect(events.start).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a start accepted after the returning page asked for an older list', async () => {
+    const keeper = createGroupChatKeeper()
+    const events = holdStart()
+    const first = await open(events.domain, keeper)
+    first.changeDraft({ text: '做网页' })
+    const pending = first.start()
+    first.dispose()
+    let finishList: (result: unknown) => void = () => undefined
+    const next = open(createDomain({ getSnapshot: () => new Promise((resolve) => { finishList = resolve }) }).domain, keeper)
+    events.finish(ok(group))
+    await pending
+    finishList(ok({ lease, groups: [], unreadable: 0 }))
+    expect((await next).getState()).toMatchObject({ currentGroupId: group.groupId, groups: [group], draft: null, busy: false })
+  })
+
+  it('keeps a newer event through a renewed session even when its snapshot and the start arrive late', async () => {
+    const keeper = createGroupChatKeeper()
+    const events = holdStart()
+    const first = await open(events.domain, keeper)
+    first.changeDraft({ text: '做网页' })
+    const pending = first.start()
+    events.emit({ type: 'group-updated', sessionRevision: 1, group })
+    expect(first.getState()).toMatchObject({ starting: true, currentGroupId: null })
+    first.dispose()
+    let finishList: (result: unknown) => void = () => undefined
+    const renewed = createDomain({ getSnapshot: () => new Promise((resolve) => { finishList = resolve }) })
+    const returning = open(renewed.domain, keeper)
+    renewed.emit({ type: 'group-updated', sessionRevision: 2, group: later({ title: '已经开始' }) })
+    finishList(ok({ lease: { ...lease, sessionRevision: 2 }, groups: [group], unreadable: 0 }))
+    const live = await returning
+    expect(live.getState()).toMatchObject({ starting: true, groups: [{ title: '已经开始' }] })
+    events.finish(ok(group))
+    await pending
+    expect(live.getState()).toMatchObject({ draft: null, starting: false, currentGroupId: group.groupId, groups: [{ title: '已经开始' }] })
+    expect(events.domain.readAnswers).not.toHaveBeenCalled()
+    expect(renewed.domain.readAnswers).toHaveBeenCalledOnce()
+  })
+
+  it('restores the failed start on return and retries with the same request number', async () => {
+    const keeper = createGroupChatKeeper()
+    const events = holdStart()
+    const first = await open(events.domain, keeper)
+    first.changeDraft({ text: '做网页', folder: { kind: 'project', folderId: mockGroupChatInspection.folderId }, includeSecretFiles: true })
+    const sent = first.getState().draft
+    const pending = first.start()
+    first.dispose()
+    const again = await open(events.domain, keeper)
+    again.changeDraft({ text: '另一句' })
+    events.finish(failed('STORAGE_FAILED', '没发出去，请重试'))
+    await pending
+    expect(again.getState()).toMatchObject({ currentGroupId: null, busy: false, draft: sent })
+    expect(toasts).toEqual([{ text: '没发出去，请重试' }])
+    events.start.mockResolvedValueOnce(ok(group))
+    await again.start()
+    expect(events.start.mock.calls[1]).toEqual(events.start.mock.calls[0])
+    expect(again.getState()).toMatchObject({ currentGroupId: group.groupId, draft: null, busy: false })
+  })
+
+  it('does not leave another group when a new one is accepted', async () => {
+    const events = holdStart()
+    const live = await open(events.domain)
+    live.changeDraft({ text: '做网页' })
+    const pending = live.start()
+    live.openGroup(group.groupId)
+    events.finish(ok({ ...group, groupId: 'new' }))
+    await pending
+    expect(live.getState()).toMatchObject({ currentGroupId: group.groupId, draft: null, busy: false })
+    expect(live.getState().groups.map(({ groupId }) => groupId)).toContain('new')
+  })
+
+  it.each([{ ...lease, userId: 8 }, { ...lease, siteId: 'api' }])('never applies an old start to a different account with its own request on $siteId', async (otherLease) => {
+    const keeper = createGroupChatKeeper()
+    const events = holdStart()
+    const first = await open(events.domain, keeper)
+    first.changeDraft({ text: '第一份' })
+    const pending = first.start()
+    first.dispose()
+    const other = holdStart()
+    const live = await open(createDomain({ start: other.start, getSnapshot: async () => ok({ lease: otherLease, groups: [], unreadable: 0 }) }).domain, keeper)
+    expect(live.getState()).toMatchObject({ busy: false, draft: null })
+    live.changeDraft({ text: '第二份' })
+    const own = live.start()
+    events.finish(ok(group))
+    await pending
+    expect(live.getState()).toMatchObject({ draft: { text: '第二份' }, groups: [], busy: true })
+    expect(keeper.requests.has('start')).toBe(true)
+    other.finish(failed('STORAGE_FAILED'))
+    await own
+    expect(live.getState()).toMatchObject({ draft: { text: '第二份' }, busy: false })
   })
 
   it('forgets a consent about files as soon as another folder is chosen', async () => {

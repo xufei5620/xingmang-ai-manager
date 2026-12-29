@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { AccountMenu } from '../app/AccountMenu'
 import { AppShell, narrowWindowQuery } from '../app/AppShell'
 import { isWorkPage, type SidebarAppId, type SidebarPageId } from '../app/features'
@@ -179,7 +179,6 @@ export function HostApp(props: HostAppProps) {
     now: () => new Date(),
     notify,
   }), [activeBridge, notify])
-  const startTeamwork = useMemo(() => chat && createTeamworkStarter({ chat, notify }), [chat, notify])
   const chatState = useSyncExternalStore(chat?.subscribe ?? noSubscription, chat?.getState ?? readEmptyChat, chat?.getState ?? readEmptyChat)
 
   const signInRetry = useSignInRetry(activeBridge?.window ?? null, hostState.phase === 'restoring', notify)
@@ -190,6 +189,8 @@ export function HostApp(props: HostAppProps) {
   const owner = ownerOf(hostState)
   const [savedPlace, setPlace] = useState<Place>(() => startAt(owner, props.initialPageId))
   const place = resolvePlace(savedPlace, owner, hostState.phase)
+  const starter = useMemo(() => chat && createTeamworkStarter({ chat, notify }), [chat, notify, place.scope])
+  useLayoutEffect(() => starter?.reset, [starter])
   const openWebsite = useOpenActions(place.scope, hostState.sessionRevision)
   const toolLists = useToolLists(activeBridge?.chat, owner, chatState.providers.filter(({ unavailable }) => !unavailable).map(({ id }) => id))
   if (place !== savedPlace) {
@@ -668,7 +669,7 @@ export function HostApp(props: HostAppProps) {
         chatState,
         works,
         worksFailed: failedDomains.includes('works'),
-        teamworkEntrance: teamwork && startTeamwork ? { items: teamworks, start: () => startTeamwork(teamwork, owner), open: openTeamwork } : undefined,
+        teamworkEntrance: teamwork && starter ? { items: teamworks, starter, start: () => starter.start(teamwork, owner, 'teamwork'), open: openTeamwork } : undefined,
       })
     }
     if (isWorkPage(trail.current)) {
@@ -740,7 +741,8 @@ export function HostApp(props: HostAppProps) {
         platform={hostState.platform}
         openFeatures={workingFeatures}
         offline={notice && { title: signInRetry.title, retrying: signInRetry.retrying, onRetry: signInRetry.retry }}
-        startTeamwork={teamwork && startTeamwork ? () => startTeamwork(teamwork, owner) : undefined}
+        startTeamwork={teamwork && starter ? () => starter.start(teamwork, owner, 'home') : undefined}
+        teamworkStarter={starter ?? undefined}
         dark={hostState.theme === 'dark'}
         hero={hero}
         onHeroChange={(change) => setHero((current) => ({ ...current, ...change }))}

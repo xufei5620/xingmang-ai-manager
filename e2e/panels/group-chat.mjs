@@ -1,7 +1,105 @@
 import assert from 'node:assert/strict'
 
-export default function register({ check, open }) {
+/** 正式窗口接假主程序。把选好文件夹后的第一次回话留到切完页再给。 */
+function installGroupChatHost() {
+  const ok = (data) => ({ ok: true, data })
+  const quiet = () => () => undefined
+  const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '当前版本尚未接入' } })) })
+  const sample = () => import('/xingmang/panels/fixtures/group-chat.ts')
+  const groups = []
+  window.groupStarts = []
+  const groupChat = service({
+    subscribe: quiet,
+    getSnapshot: async () => ok({ lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, groups: [...groups], unreadable: 0 }),
+    listMembers: async () => ok((await sample()).groupChatMembers),
+    listFolders: async () => ok([{ folderId: 'flower-shop', name: '花店' }]),
+    inspectFolder: async ({ folderId }) => ok((await sample()).groupChatInspections[folderId]),
+    readAnswers: async ({ groupId }) => ok(groups.find((group) => group.groupId === groupId)),
+    start: (input) => new Promise((resolve) => {
+      window.groupStarts.push(input)
+      window.finishGroupStart = async (accepted) => {
+        if (!accepted) return resolve({ ok: false, error: { code: 'STORAGE_FAILED', customerMessage: '发送失败，请重试' } })
+        const [group] = (await sample()).groupChatFixtures.preparing.groups
+        groups.push(group)
+        resolve(ok(group))
+      }
+    }),
+  })
+  window.xingmangUi = {
+    window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
+    account: service({ subscribe: quiet, getSession: async () => ok((await import('/xingmang/panels/host/fake-bridge.ts')).createFakeSession()) }),
+    billing: service({ subscribe: quiet }), recovery: service({}),
+    chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }) }),
+    domains: { list: async () => ok({ ready: ['groupChat'], failed: [] }), forSession: () => ({ groupChat }) },
+  }
+}
+
+export default function register({ check, open, visit }) {
   const openGroupChat = (scenario) => open(`应用3_AI群聊_${scenario}`, '.group-chat-main')
+
+  for (const away of [false, true]) {
+    check(`a group start survives leaving the page when the answer comes ${away ? 'while away' : 'after returning'}`, async (shared) => {
+      await openGroupChat('1新建')
+      const origin = new URL(shared.url()).origin
+      const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+      try {
+        await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+        await page.addInitScript(installGroupChatHost)
+        await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
+        const sidebar = page.locator('.xm-sidebar')
+        const entry = sidebar.getByRole('button', { name: /^AI 群聊/ })
+        const leave = async () => {
+          await sidebar.getByRole('button', { name: '首页', exact: true }).click()
+          await page.locator('.group-chat-main').waitFor({ state: 'detached' })
+        }
+        const input = page.getByPlaceholder('输入你的需求')
+        const send = page.locator('.group-chat-new .composer-send')
+        const folder = page.locator('.group-chat-folder-button')
+        const sending = page.getByText('正在发送', { exact: true })
+        const starts = () => page.evaluate(() => window.groupStarts)
+        await entry.click()
+        await input.fill('为花店制作官网')
+        await folder.click()
+        await page.getByRole('menuitemradio', { name: '花店' }).click()
+        await send.click()
+        await leave()
+        await entry.click()
+        await sending.waitFor()
+        assert.equal(await input.inputValue(), '为花店制作官网')
+        assert.equal(await input.isEditable(), false)
+        assert.equal(await page.getByRole('checkbox', { name: 'Claude Code' }).isDisabled(), true)
+        assert.equal(await send.isDisabled(), true)
+        await input.dispatchEvent('keydown', { key: 'Enter' })
+        assert.equal((await starts()).length, 1)
+
+        // 失败后能用原先的内容和编号再发。客户离开时，不让回话把人拉回群聊。
+        for (const accepted of [false, true]) {
+          if (away) await leave()
+          await page.evaluate((success) => window.finishGroupStart(success), accepted)
+          if (away) {
+            assert.equal(await page.locator('.group-chat-main').count(), 0)
+            if (!accepted) assert.equal(await page.getByText('发送失败，请重试', { exact: true }).count(), 0)
+            await entry.click()
+          }
+          if (accepted) break
+          await page.getByText('发送失败，请重试', { exact: true }).waitFor()
+          assert.equal(await input.inputValue(), '为花店制作官网')
+          assert.equal(await folder.innerText(), '花店')
+          assert.equal(await input.isEditable(), true)
+          await input.press('Enter')
+          await sending.waitFor()
+        }
+        await page.getByRole('heading', { name: '花店官网', exact: true }).waitFor()
+        const requests = await starts()
+        assert.equal(requests.length, 2)
+        assert.deepEqual(requests[1], requests[0])
+        await page.getByRole('button', { name: '新建群聊', exact: true }).click()
+        assert.equal(await input.inputValue(), '')
+      } finally {
+        await page.close()
+      }
+    })
+  }
 
   check('every group chat state fits a 960x560 window with its buttons in reach', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })

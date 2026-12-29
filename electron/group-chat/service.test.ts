@@ -154,6 +154,72 @@ describe('sending to several AIs at once', () => {
     expect(port.sends).toHaveLength(3)
   })
 
+  it('refuses a new group for the same account while checking disk space, then accepts it', async () => {
+    folders.add('shop', { a: 'x' })
+    let release: () => void = () => undefined
+    const freeBytes = vi.fn(async () => Number.MAX_SAFE_INTEGER).mockImplementationOnce(() => new Promise<number>((resolve) => {
+      release = () => resolve(Number.MAX_SAFE_INTEGER)
+    }))
+    service.dispose()
+    service = createService({ freeBytes })
+    const input = startInput({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex'] })
+    const first = service.start(input)
+    await until(() => expect(freeBytes).toHaveBeenCalledTimes(1))
+    const replay = service.start(input)
+    const next = startInput({ text: '换一句', providerIds: ['claude'] })
+    const [changed, repeated, edited] = await Promise.all([
+      service.start({ ...input, text: '换一句' }),
+      service.start({ ...input, clientRequestId: nextRequest() }),
+      service.start(next),
+    ]).finally(release)
+    const group = data(await first)
+    expect(data(await replay).groupId).toBe(group.groupId)
+    expect(changed).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    for (const result of [repeated, edited]) expect(result).toMatchObject({ ok: false, error: { code: 'MEMBER_BUSY' } })
+    expect(data(await service.getSnapshot()).groups).toHaveLength(1)
+    await until(() => expect(port.sends).toHaveLength(1))
+    expect(data(await service.start(next)).groupId).not.toBe(group.groupId)
+    await until(() => expect(port.sends).toHaveLength(2))
+  })
+
+  it('keeps group creation separate by account and releases the first after failure', async () => {
+    const input = startInput({ providerIds: ['codex'] })
+    const members = await port.listMembers()
+    let release: () => void = () => undefined
+    const listing = vi.spyOn(port, 'listMembers').mockImplementationOnce(() => new Promise((resolve) => {
+      release = () => resolve(members)
+    }))
+    const first = service.start(input)
+    await until(() => expect(listing).toHaveBeenCalledTimes(1))
+    lease = { siteId: 'api', userId: 7, sessionRevision: 2 }
+    const other = data(await service.start(input).finally(release))
+    expect(await first).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    await until(() => expect(port.sends).toHaveLength(1))
+    expect(port.sends[0].lease).toEqual(lease)
+    lease = { siteId: 'xm', userId: 7, sessionRevision: 3 }
+    expect(data(await service.start(startInput({ providerIds: ['claude'] }))).groupId).not.toBe(other.groupId)
+    await until(() => expect(port.sends).toHaveLength(2))
+  })
+
+  it('shares a failed group start with a replay arriving as the member check finishes', async () => {
+    const input = startInput({ providerIds: ['codex'] })
+    let finish: () => void = () => undefined
+    const listing = vi.spyOn(port, 'listMembers').mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve([])
+    }))
+    const first = service.start(input)
+    await until(() => expect(listing).toHaveBeenCalledTimes(1))
+    finish()
+    // 查完成员，第一句还没回到界面，恰好又送到一次。
+    await Promise.resolve()
+    const replay = service.start(input)
+    for (const result of await Promise.all([first, replay])) expect(result).toMatchObject({ ok: false, error: { code: 'MEMBER_UNAVAILABLE' } })
+    expect(listing).toHaveBeenCalledTimes(1)
+    expect(data(await service.getSnapshot()).groups).toHaveLength(0)
+    data(await service.start(input))
+    await until(() => expect(port.sends).toHaveLength(1))
+  })
+
   it('accepts a turn that finishes before the send call returns', async () => {
     port.outcome = async (send) => {
       port.emit(send, { type: 'completed', answer: '很快' })

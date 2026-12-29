@@ -13,8 +13,8 @@ declare module '../bridge' {
   interface UiDomainApis { readonly groupChat: UiDomainApi<GroupChatDomainService> }
 }
 
-// 离开这一页再回来，写了一半的还在。存在内存里，关掉软件就没了；换了人由那边清掉。
-const keeper = createGroupChatKeeper()
+// 同一次登录切页或续期，草稿和正在发送的那一份还在；退出再登录不接上一次的回话。
+const keepers = new WeakMap<object, ReturnType<typeof createGroupChatKeeper>>()
 
 function LiveGroupChat({ store, openFeatures, showToast, navigate }: Pick<HostPageProps, 'openFeatures' | 'showToast' | 'navigate'> & { store: GroupChatStore }) {
   const state = useSyncExternalStore(store.subscribe, store.getState, store.getState)
@@ -56,6 +56,7 @@ function LiveGroupChat({ store, openFeatures, showToast, navigate }: Pick<HostPa
       followUpDraftOf={(groupId) => followUps[groupId] ?? emptyFollowUp}
       inspection={state.inspection}
       busy={state.busy}
+      starting={state.starting}
       voice={{ status: 'ready' }}
       dialog={dialog}
       pictureOf={store.pictureOf}
@@ -95,18 +96,20 @@ function LiveGroupChat({ store, openFeatures, showToast, navigate }: Pick<HostPa
   )
 }
 
-function GroupChatHostPage({ domains, openFeatures, showToast, navigate }: HostPageProps<'groupChat'>) {
+function GroupChatHostPage({ domains, accountScope, openFeatures, showToast, navigate }: HostPageProps<'groupChat'>) {
   const [store, setStore] = useState<GroupChatStore | null>(null)
   const notify = useRef<(message: ToastMessage) => void>(showToast)
   useEffect(() => {
     notify.current = showToast
   }, [showToast])
   useEffect(() => {
+    const keeper = keepers.get(accountScope) ?? createGroupChatKeeper()
+    keepers.set(accountScope, keeper)
     const created = createGroupChatStore({ domain: domains.groupChat, keeper, notify: (message) => notify.current(message) })
     setStore(created)
     void created.load()
     return () => created.dispose()
-  }, [domains])
+  }, [domains, accountScope])
   if (!store) return <PageStatus loading="正在读取群聊" onRetry={() => undefined} />
   return <LiveGroupChat store={store} openFeatures={openFeatures} showToast={showToast} navigate={navigate} />
 }
