@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { GROUP_CHAT_LIMITS, type GroupChatEvent, type GroupChatView } from '../../../core/group-chat-contract'
+import { GROUP_CHAT_LIMITS, type GroupChatEvent, type GroupChatFollowUpDraft, type GroupChatFollowUpInput, type GroupChatView } from '../../../core/group-chat-contract'
 import { createMockGroupChatMember, createMockGroupChatView, mockGroupChatAdoptionPreview, mockGroupChatInspection, mockGroupChatMembers } from '../../../core/mocks/group-chat-mock'
 import type { ToastMessage } from '../../ui/Toast'
 import { createGroupChatKeeper, createGroupChatStore, maximumImageBytes, placeGroup, type GroupChatDomain, type GroupChatKeeper, type GroupChatStore } from './group-chat-store'
@@ -19,9 +19,16 @@ function failed(code: string, customerMessage = '没有做成') {
 
 function createDomain(known: Partial<Record<keyof GroupChatDomain, unknown>> = {}) {
   const listeners = new Set<(event: GroupChatEvent) => void>()
+  const drafts = new Map<string, GroupChatFollowUpDraft>()
   const methods = {
     getSnapshot: vi.fn(async () => ok({ lease, groups: [group], unreadable: 0 })),
     listMembers: vi.fn(async () => ok(members)),
+    listFollowUpDrafts: vi.fn(async () => ok([...drafts.values()])),
+    saveFollowUpDraft: vi.fn(async (draft: GroupChatFollowUpDraft) => {
+      if (draft.text || draft.attachments.length) drafts.set(draft.groupId, draft)
+      else drafts.delete(draft.groupId)
+      return ok(null)
+    }),
     listFolders: vi.fn(async () => ok([{ folderId: 'flower-shop', name: '花店' }])),
     readAnswers: vi.fn(async () => ok(group)),
     readRound: vi.fn(async () => ok({ answers: [] })),
@@ -42,13 +49,31 @@ function holdStart() {
   return { ...events, start, finish }
 }
 
+const firstImage = { attachmentId: 'picture1', name: '图片 1', kind: 'image', sizeBytes: 3 } as const
+const nextImage = { ...firstImage, attachmentId: 'picture2', name: '图片 2' }
+const targets = { providerIds: ['codex'], references: [] }
+
+function holdFollowUp() {
+  let finish: (result: unknown) => void = () => undefined
+  const pending = new Promise((resolve) => { finish = resolve })
+  const followUp = vi.fn((_input: GroupChatFollowUpInput) => pending)
+  const chooseImages = vi.fn(async (): Promise<unknown> => ok({ images: [firstImage] }))
+  const saveFollowUpDraft = vi.fn(async (_draft: GroupChatFollowUpDraft) => ok(null))
+  const events = createDomain({ followUp, chooseImages, saveFollowUpDraft })
+  return { ...events, followUp, chooseImages, saveFollowUpDraft, finish }
+}
+
 let store: GroupChatStore | undefined
 let toasts: ToastMessage[] = []
+const counts = new WeakMap<GroupChatKeeper, number>()
 
 async function open(domain: GroupChatDomain, keeper: GroupChatKeeper = createGroupChatKeeper()) {
-  let count = 0
   toasts = []
-  store = createGroupChatStore({ domain, keeper, notify: (message) => toasts.push(message), createId: () => `request-${count += 1}` })
+  store = createGroupChatStore({ domain, keeper, notify: (message) => toasts.push(message), createId: () => {
+    const count = (counts.get(keeper) ?? 0) + 1
+    counts.set(keeper, count)
+    return `request-${count}`
+  } })
   await store.load()
   return store
 }
@@ -140,7 +165,7 @@ describe('the group chat page on real data', () => {
     const input = { ...draft, providerIds: ['codex'], references: [] }
     for (let attempt = 0; attempt < 2; attempt += 1) {
       await live.followUp(group.groupId, input)
-      expect(live.getState().followUps[group.groupId]).toEqual(draft)
+      expect(live.getState().followUps[group.groupId]).toEqual(attempt === 0 ? draft : { ...draft, unconfirmed: true })
       expect(live.getState().busy).toBe(false)
     }
     await live.followUp(group.groupId, input)
@@ -160,6 +185,247 @@ describe('the group chat page on real data', () => {
     accept(ok(group))
     await pending
     expect(live.getState().followUps[group.groupId]?.text).toBe('下一句')
+  })
+
+  it('settles a follow-up on the returning page and keeps just the next words and pictures', async () => {
+    const keeper = createGroupChatKeeper()
+    const { groupId } = group
+    const events = holdFollowUp()
+    const first = await open(events.domain, keeper)
+    first.openGroup(groupId)
+    first.changeFollowUp(groupId, { text: '已发出去' })
+    await first.addImages(groupId)
+    const sent = { ...first.getState().followUps[groupId], ...targets }
+    const pending = first.followUp(groupId, sent)
+    first.dispose()
+    const again = await open(events.domain, keeper)
+    expect(again.getState()).toMatchObject({ busy: true, followUps: { [groupId]: { text: '', attachments: [] } } })
+    void again.followUp(groupId, sent)
+    expect(events.followUp).toHaveBeenCalledTimes(1)
+    again.changeFollowUp(groupId, { text: '下一句' })
+    events.chooseImages.mockResolvedValueOnce(ok({ images: [nextImage, nextImage] }))
+    await again.addImages(groupId, 'paste')
+    events.finish(ok(later({ title: '刚收下' })))
+    await pending
+    expect(again.getState()).toMatchObject({ currentGroupId: groupId, busy: false, groups: [{ title: '刚收下' }] })
+    expect(again.getState().followUps[groupId]).toEqual({ text: '下一句', attachments: [{ id: nextImage.attachmentId, name: nextImage.name, image: true, icon: 'image' }] })
+    expect(keeper.images.has(firstImage.attachmentId)).toBe(false)
+    expect(keeper.images.get(nextImage.attachmentId)).toEqual(nextImage)
+    expect(keeper.requests.has(groupId)).toBe(false)
+    const saved = events.saveFollowUpDraft.mock.calls.at(-1)?.[0]
+    expect(saved).toMatchObject({ groupId, text: '下一句', attachments: [nextImage] })
+    expect(saved?.clientRequestId).not.toBe(events.followUp.mock.calls[0][0].clientRequestId)
+  })
+
+  it('consumes a receipt while away even when a returning page has started reading an older draft', async () => {
+    const keeper = createGroupChatKeeper()
+    const { groupId } = group
+    const events = holdFollowUp()
+    const first = await open(events.domain, keeper)
+    first.openGroup(groupId)
+    first.changeFollowUp(groupId, { text: '还没收下' })
+    const pending = first.followUp(groupId, { ...first.getState().followUps[groupId], ...targets })
+    first.dispose()
+    let finishList: (result: unknown) => void = () => undefined
+    const slow = createDomain({
+      getSnapshot: () => new Promise((resolve) => { finishList = resolve }),
+      listFollowUpDrafts: async () => ok([{ groupId, text: '还没收下', clientRequestId: 'request-1', attachments: [] }]),
+    })
+    const returning = open(slow.domain, keeper)
+    events.finish(ok(later({ title: '已收下' })))
+    await pending
+    expect(keeper.requests.has(groupId)).toBe(false)
+    expect(keeper.work.followUps[groupId]).toEqual({ text: '', attachments: [] })
+    finishList(ok({ lease: { ...lease, sessionRevision: 2 }, groups: [group], unreadable: 0 }))
+    expect((await returning).getState()).toMatchObject({ busy: false, groups: [{ title: '已收下' }], followUps: { [groupId]: { text: '' } } })
+  })
+
+  it('restores pictures and an unconfirmed request after restart, changing its number only for a different target', async () => {
+    const { groupId } = group
+    const saved = { groupId, text: '  改颜色\n', attachments: [firstImage, firstImage], clientRequestId: 'unconfirmed', target: targets }
+    const followUp = vi.fn(async (_input: GroupChatFollowUpInput) => failed('SEND_UNCONFIRMED'))
+    const saveFollowUpDraft = vi.fn(async (_draft: GroupChatFollowUpDraft) => ok(null))
+    const events = createDomain({ listFollowUpDrafts: async () => ok([saved, { ...saved, groupId: 'deleted' }]), followUp, saveFollowUpDraft })
+    const keeper = createGroupChatKeeper()
+    const live = await open(events.domain, keeper)
+    const draft = live.getState().followUps[groupId]
+    expect(draft).toMatchObject({ text: saved.text, attachments: [{ id: firstImage.attachmentId, name: firstImage.name }] })
+    expect(live.getState().followUps.deleted).toBeUndefined()
+    expect(keeper.images.get(firstImage.attachmentId)).toEqual(firstImage)
+    expect(followUp).not.toHaveBeenCalled()
+    await live.followUp(groupId, { ...draft, ...targets })
+    expect(followUp).toHaveBeenLastCalledWith({ ...targets, groupId, text: saved.text, attachments: [firstImage], clientRequestId: saved.clientRequestId })
+    await live.followUp(groupId, { ...draft, ...targets, references: [ref] })
+    const changed = followUp.mock.calls[1][0].clientRequestId
+    expect(changed).not.toBe(saved.clientRequestId)
+    expect(saveFollowUpDraft).toHaveBeenLastCalledWith({ ...saved, clientRequestId: changed, attachments: [firstImage], target: { ...targets, references: [ref] } })
+    await live.followUp(groupId, { ...draft, ...targets, references: [ref] })
+    expect(followUp.mock.calls[2][0].clientRequestId).toBe(changed)
+    await live.followUp(groupId, { ...draft, ...targets, providerIds: ['dsh'], references: [ref] })
+    expect(followUp.mock.calls[3][0].clientRequestId).not.toBe(changed)
+  })
+
+  it('hands off edits immediately, including pictures alone and clearing the last item', async () => {
+    const { groupId } = group
+    const events = holdFollowUp()
+    const first = await open(events.domain)
+    first.changeFollowUp(groupId, { text: '  追加说明\n' })
+    await first.addImages(groupId)
+    first.dispose()
+    const saved = events.saveFollowUpDraft.mock.calls.at(-1)?.[0]
+    expect(saved).toEqual({ groupId, clientRequestId: 'request-1', text: '  追加说明\n', attachments: [firstImage] })
+    const again = await open(createDomain({ listFollowUpDrafts: async () => ok([saved]), saveFollowUpDraft: events.saveFollowUpDraft }).domain)
+    again.changeFollowUp(groupId, { text: '' })
+    expect(events.saveFollowUpDraft).toHaveBeenLastCalledWith({ ...saved, text: '' })
+    again.changeFollowUp(groupId, { attachments: [] })
+    expect(events.saveFollowUpDraft).toHaveBeenLastCalledWith({ ...saved, text: '', attachments: [] })
+    expect(events.followUp).not.toHaveBeenCalled()
+  })
+
+  it('returns an unconfirmed follow-up alongside new words and images without sending again', async () => {
+    const keeper = createGroupChatKeeper()
+    const { groupId } = group
+    const events = holdFollowUp()
+    const first = await open(events.domain, keeper)
+    first.openGroup(groupId)
+    first.changeFollowUp(groupId, { text: '  原话\n' })
+    await first.addImages(groupId)
+    const pending = first.followUp(groupId, { ...first.getState().followUps[groupId], ...targets })
+    expect(events.saveFollowUpDraft).toHaveBeenLastCalledWith({ groupId, text: '  原话\n', attachments: [firstImage], target: targets, clientRequestId: events.followUp.mock.calls[0][0].clientRequestId })
+    first.dispose()
+    const again = await open(events.domain, keeper)
+    again.changeFollowUp(groupId, { text: '  下面补一句' })
+    events.chooseImages.mockResolvedValueOnce(ok({ images: [firstImage, nextImage] }))
+    await again.addImages(groupId)
+    events.finish(failed('SEND_UNCONFIRMED', '请先查看群聊记录'))
+    await pending
+    const restored = again.getState().followUps[groupId]
+    expect(restored.text).toBe('  原话\n  下面补一句')
+    expect(restored.attachments.map(({ id }) => id)).toEqual([firstImage.attachmentId, nextImage.attachmentId])
+    expect(events.saveFollowUpDraft).toHaveBeenLastCalledWith({ groupId, text: restored.text, attachments: [firstImage, nextImage], clientRequestId: 'request-2' })
+    expect(keeper.requests.get(groupId)?.id).toBe(events.followUp.mock.calls[0][0].clientRequestId)
+    expect(toasts).toEqual([{ text: '请先查看群聊记录' }])
+    expect(events.followUp).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not apply a delayed receipt to a different account with the same group number', async () => {
+    const keeper = createGroupChatKeeper()
+    const { groupId } = group
+    const firstEvents = holdFollowUp()
+    const first = await open(firstEvents.domain, keeper)
+    first.changeFollowUp(groupId, { text: '第一份' })
+    const pending = first.followUp(groupId, { ...first.getState().followUps[groupId], ...targets })
+    first.dispose()
+    const other = holdFollowUp()
+    const second = await open(createDomain({ followUp: other.followUp, getSnapshot: async () => ok({ lease: { ...lease, siteId: 'api' }, groups: [group], unreadable: 0 }) }).domain, keeper)
+    expect(second.getState().followUps).toEqual({})
+    second.changeFollowUp(groupId, { text: '第二份' })
+    const active = second.followUp(groupId, { ...second.getState().followUps[groupId], ...targets })
+    firstEvents.finish(ok(later({ title: '第一份收到了' })))
+    await pending
+    expect(second.getState()).toMatchObject({ busy: true, groups: [group] })
+    expect(keeper.requests.get(groupId)?.id).toBe(other.followUp.mock.calls[0][0].clientRequestId)
+    other.finish(failed('STORAGE_FAILED'))
+    await active
+    expect(second.getState().followUps[groupId].text).toBe('第二份')
+  })
+
+  it('does not overwrite another group or resurrect a removed one on a late receipt', async () => {
+    const keeper = createGroupChatKeeper()
+    const { groupId } = group
+    const events = holdFollowUp()
+    const live = await open(events.domain, keeper)
+    live.openGroup(groupId)
+    events.emit({ sessionRevision: 1, type: 'group-updated', group: { ...group, groupId: 'b' } })
+    live.changeFollowUp(groupId, { text: '原话' })
+    const pending = live.followUp(groupId, { ...live.getState().followUps[groupId], ...targets })
+    live.openGroup('b')
+    live.changeFollowUp('b', { text: '另一组' })
+    expect(live.getState().busy).toBe(false)
+    events.emit({ sessionRevision: 1, type: 'group-removed', groupId })
+    events.finish(ok(group))
+    await pending
+    expect(live.getState().groups.map(({ groupId }) => groupId)).toEqual(['b'])
+    expect(live.getState().followUps).toEqual({ b: { text: '另一组', attachments: [] } })
+    expect(keeper.requests.has(groupId)).toBe(false)
+  })
+
+  it('warns once on failed saves and ignores an older write failure after newer words were saved', async () => {
+    const { groupId } = group
+    let finish: (result: unknown) => void = () => undefined
+    const save = vi.fn(async (): Promise<unknown> => failed('STORAGE_FAILED'))
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+      .mockResolvedValueOnce(ok(null))
+      .mockRejectedValueOnce(new Error('PRIVATE'))
+    const live = await open(createDomain({ saveFollowUpDraft: save }).domain)
+    live.changeFollowUp(groupId, { text: '甲' })
+    live.changeFollowUp(groupId, { text: '乙' })
+    finish(failed('STORAGE_FAILED'))
+    await nextTask()
+    expect(toasts).toEqual([])
+    live.changeFollowUp(groupId, { text: '丙' })
+    await nextTask()
+    live.changeFollowUp(groupId, { text: '丁' })
+    await nextTask()
+    expect(toasts).toEqual([{ text: expect.stringContaining('没能保存') }])
+    expect(live.getState().followUps[groupId].text).toBe('丁')
+    expect(toasts[0].text).not.toContain('PRIVATE')
+  })
+
+  it('hands unsaved edits to a renewed session without submitting them', async () => {
+    const keeper = createGroupChatKeeper()
+    const { groupId } = group
+    const first = await open(createDomain({ saveFollowUpDraft: async () => failed('ACCOUNT_SWITCHED') }).domain, keeper)
+    first.changeFollowUp(groupId, { text: '刚写的字' })
+    first.dispose()
+    await nextTask()
+    const renewed = holdFollowUp()
+    const again = await open(createDomain({
+      getSnapshot: async () => ok({ lease: { ...lease, sessionRevision: 2 }, groups: [group], unreadable: 0 }),
+      saveFollowUpDraft: renewed.saveFollowUpDraft,
+      followUp: renewed.followUp,
+    }).domain, keeper)
+    expect(again.getState().followUps[groupId].text).toBe('刚写的字')
+    expect(renewed.saveFollowUpDraft).toHaveBeenCalledExactlyOnceWith({ groupId, clientRequestId: 'request-1', text: '刚写的字', attachments: [] })
+    expect(renewed.followUp).not.toHaveBeenCalled()
+  })
+
+  it('does not refill a confirmed save cleared by the host after its reply was lost', async () => {
+    const keeper = createGroupChatKeeper()
+    const { groupId } = group
+    const events = holdFollowUp()
+    const first = await open(events.domain, keeper)
+    first.changeFollowUp(groupId, { text: '先查记录' })
+    const pending = first.followUp(groupId, { ...first.getState().followUps[groupId], ...targets })
+    events.finish(failed('UNAVAILABLE'))
+    await pending
+    expect(events.domain.listFollowUpDrafts).toHaveBeenCalledTimes(2)
+    expect(first.getState().followUps[groupId]).toEqual({ text: '', attachments: [], unconfirmed: true })
+    expect(keeper.requests.get(groupId)?.id).toBe(events.followUp.mock.calls[0][0].clientRequestId)
+    first.changeFollowUp(groupId, { text: '先查记录！' })
+    expect(first.getState().followUps[groupId].unconfirmed).toBe(true)
+    expect(events.followUp).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['read', 'save'])('keeps the unconfirmed draft and warning when its %s failed', async (failure) => {
+    const keeper = createGroupChatKeeper()
+    const { groupId } = group
+    const list = vi.fn(async (): Promise<unknown> => failure === 'read' ? failed('STORAGE_FAILED') : ok([])).mockResolvedValueOnce(ok([]))
+    const followUp = vi.fn(async (_input: GroupChatFollowUpInput) => { throw new Error('PRIVATE') })
+    const live = await open(createDomain({
+      listFollowUpDrafts: list,
+      saveFollowUpDraft: async () => failure === 'save' ? failed('STORAGE_FAILED') : ok(null),
+      followUp,
+    }).domain, keeper)
+    live.changeFollowUp(groupId, { text: '保留原话' })
+    await live.followUp(groupId, { ...live.getState().followUps[groupId], ...targets })
+    expect(live.getState().followUps[groupId]).toEqual({ text: '保留原话', attachments: [], unconfirmed: true })
+    expect(keeper.requests.get(groupId)?.id).toBe(followUp.mock.calls[0][0].clientRequestId)
+    live.changeFollowUp(groupId, { text: '保留原话！' })
+    expect(live.getState().followUps[groupId].unconfirmed).toBe(true)
+    live.changeFollowUp(groupId, { text: '' })
+    expect(live.getState().followUps[groupId].unconfirmed).toBeUndefined()
+    expect(followUp).toHaveBeenCalledTimes(1)
   })
 
   it('counts a double click once', async () => {

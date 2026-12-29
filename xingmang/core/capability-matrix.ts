@@ -945,6 +945,7 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
   },
   teamwork: {
     methods: [
+      'listFollowUpDrafts', 'saveFollowUpDraft',
       'create', 'regeneratePlan', 'getByConversation', 'list', 'changePlan', 'start', 'sendMessage',
       'respondApproval', 'respondQuestion', 'actOnTask', 'stop', 'showInFolder', 'getResultPicture', 'resume', 'subscribe',
     ],
@@ -954,6 +955,7 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
   },
   groupChat: {
     methods: [
+      'listFollowUpDrafts', 'saveFollowUpDraft',
       'listFolders', 'chooseFolder', 'chooseImages', 'showInFolder', 'getSnapshot', 'listMembers',
       'inspectFolder', 'start', 'cancelStart', 'followUp', 'resume', 'stop', 'respond', 'readAnswers', 'readRound',
       'selectVersion', 'describeVersion', 'getPagePicture', 'previewAdoption', 'adopt', 'previewUndo', 'undoAdoption',

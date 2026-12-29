@@ -96,6 +96,7 @@ export function FollowUpComposer({ openFeatures, group, members, chosenIds, onCh
 
   return (
     <div className="group-chat-composer">
+      {draft.unconfirmed && <span role="status" className="group-chat-folder-notice">上次追问可能已发出，请先查看群聊记录。修改后再发会作为新问题。</span>}
       <AttachmentChips attachments={attachments} onChange={(next) => onDraftChange({ attachments: next })} />
       <textarea ref={inputRef} rows={1} value={text} placeholder={target.placeholder} aria-label={target.placeholder} autoComplete="off" onChange={(event) => onDraftChange({ text: event.target.value })} onKeyDown={sendOnEnter} onPaste={(event) => pasteFiles(event, onPasteFiles)} />
       <div>

@@ -6,7 +6,9 @@ import { buildTeamworkMessages, unwrapMessages } from '../../message-center/sour
 import { createHostedAgents, createTeamworkService, type TeamworkService } from '../../orchestration'
 import { createTaskRollbackService, type TaskRollbackService } from '../../task-rollback'
 import type { TaskRollbackDomainService } from '../../ui-bridge/core/task-rollback-contract'
-import type { TeamworkDomainService } from '../../ui-bridge/core/teamwork-contract'
+import type { TeamworkUiService } from '../../ui-bridge/core/teamwork-contract'
+import { teamworkDomain } from '../../ui-bridge/domains/teamwork'
+import { createFollowUpDraftStore } from './follow-up-draft-store'
 import type { UiDomainAccountChange, UiDomainEnvironment, UiDomainRuntime } from './types'
 
 const pruneIntervalMs = 24 * 60 * 60 * 1000
@@ -76,12 +78,23 @@ function partsOf(environment: UiDomainEnvironment): TeamworkParts | null {
   return parts
 }
 
-export function createTeamworkRuntime(environment: UiDomainEnvironment): UiDomainRuntime<TeamworkDomainService> | null {
+export function createTeamworkRuntime(environment: UiDomainEnvironment): UiDomainRuntime<TeamworkUiService> | null {
   const parts = partsOf(environment)
   if (!parts) return null
   const { teamwork } = parts
+  const drafts = createFollowUpDraftStore(environment, 'teamwork', teamworkDomain.methods.saveFollowUpDraft.input)
   return {
-    service: teamwork.domain,
+    service: {
+      ...teamwork.domain,
+      listFollowUpDrafts: drafts.listFollowUpDrafts,
+      saveFollowUpDraft: drafts.saveFollowUpDraft,
+      async sendMessage(input) {
+        const ticket = environment.captureAccount()
+        const result = await teamwork.domain.sendMessage(input)
+        if (result.ok) await drafts.forget(ticket, result.data.conversationId, input.clientRequestId)
+        return result
+      },
+    },
     quiesce: () => teamwork.handleAccountChange(),
     // 登录过期不走上面那一段，只有这里知道。
     accountChanged(change) {
@@ -92,7 +105,10 @@ export function createTeamworkRuntime(environment: UiDomainEnvironment): UiDomai
       subscribe: (listener) => teamwork.domain.subscribe((event) => { if (event.type === 'teamwork-updated') listener(null) }),
     },
     activeWork: () => [{ label: '多 AI 分工', count: teamwork.getActiveCount(), mayCost: true }],
-    prepareToQuit: () => teamwork.suspend(),
+    async prepareToQuit() {
+      await teamwork.suspend()
+      await drafts.flush()
+    },
     quitAborted: () => teamwork.resume(),
     dispose: () => {
       parts.pictures.dispose()

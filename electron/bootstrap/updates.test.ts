@@ -29,7 +29,8 @@ vi.mock('../update-package-signature', async (importOriginal) => {
 
 afterEach(() => {
   vi.unstubAllEnvs()
-  if (fixture.root) fs.rmSync(fixture.root, { recursive: true, force: true })
+  // 关掉以后可能还有一次写盘没落完，删到一半又冒出一个文件；重试几次，不当成失败。
+  if (fixture.root) fs.rmSync(fixture.root, { recursive: true, force: true, maxRetries: 5 })
 })
 
 describe('service switch wiring', () => {

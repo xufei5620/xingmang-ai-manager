@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useReducer, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import type { TeamworkResultPicture } from '../../../../core/teamwork-contract'
 import { PageHeader } from '../../../app/PageHeader'
 import { QuestionCard } from '../../../pages/conversation/QuestionCard'
@@ -12,7 +12,6 @@ import { describeMissingProvider, resolveProviderLogo } from '../../chat/provide
 import { copyText } from '../../settings/billing/copy'
 import type { HostPageProps } from '../define'
 import { describeComposer } from './composer-state'
-import { teamworkDraftsOf } from './drafts'
 import { TeamworkComposer } from './TeamworkComposer'
 import { createTeamworkSession, type TeamworkSession } from './teamwork-session'
 import { findArtifactLocation, findRestorable, listRequests, toFileChange, toTeamwork } from './to-teamwork'
@@ -33,15 +32,14 @@ function ResultPicture({ session }: { session: TeamworkSession }) {
   return <img className="teamwork-result-picture" src={picture.url} width={picture.width} height={picture.height} alt="网页预览" onError={() => setPicture(null)} />
 }
 
-export function HostTeamwork({ domains, openedId, back, platform, showToast, navigate }: HostPageProps<'teamwork' | 'taskRollback'>) {
+export function HostTeamwork({ accountScope, domains, openedId, back, platform, showToast, navigate }: HostPageProps<'teamwork' | 'taskRollback'>) {
   const session = useMemo(
-    () => openedId === null ? null : createTeamworkSession({ domains, conversationId: openedId, notify: (text) => showToast({ text }) }),
-    [domains, openedId, showToast],
+    () => openedId === null ? null : createTeamworkSession({ accountScope, domains, conversationId: openedId, notify: (text) => showToast({ text }) }),
+    [accountScope, domains, openedId, showToast],
   )
   const state = useSyncExternalStore(session?.subscribe ?? noSubscription, session?.getState ?? readNothing, session?.getState ?? readNothing)
   const [tab, setTab] = useState<TeamworkTab>()
   const [selectedTaskId, setSelectedTaskId] = useState<string>()
-  const [, redraw] = useReducer((count: number) => count + 1, 0)
 
   useEffect(() => session?.start(), [session])
 
@@ -59,27 +57,11 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
   }
 
   const { teamworkId } = snapshot
-  const drafts = teamworkDraftsOf(domains)
-  const draft = drafts.read(openedId)
+  const { draft } = state
   const [question] = snapshot.questions
   const asking = question && snapshot.tasks.find(({ taskId }) => taskId === question.taskId)
   const askerName = question && (snapshot.providers.find(({ providerId }) => providerId === question.providerId)?.displayName ?? describeMissingProvider(question.providerId).name)
   const composer = describeComposer(snapshot)
-
-  function changeText(next: string) {
-    if (openedId === null) return
-    drafts.change(openedId, next)
-    redraw()
-  }
-
-  async function send(): Promise<void> {
-    if (openedId === null) return
-    const { text, requestId } = draft
-    if (await session?.act('message', (_, api) => api.sendMessage({ teamworkId, clientRequestId: requestId, text: text.trim() }))) {
-      drafts.sent(openedId, requestId)
-      redraw()
-    }
-  }
 
   function respond(requestId: string, actionId: string): void {
     const command = snapshot && listRequests(snapshot).find(({ request }) => request.id === requestId)?.commands[actionId]
@@ -122,7 +104,17 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
         selectedTaskId={selectedTaskId}
         composer={question && asking && askerName !== undefined
           ? <QuestionCard key={question.questionId} questions={question.questions} providerName={askerName} owner={{ name: askerName, logo: resolveProviderLogo(question.providerId), task: asking.title, position: 1, total: snapshot.questions.length }} onSubmit={(response) => answer(question.questionId, response)} onStop={stop} />
-          : <TeamworkComposer {...composer} blockedBy={state.planPending ? '正在重新生成任务清单，请稍后发送' : composer.blockedBy} text={draft.text} onTextChange={changeText} onSend={() => void send()} onStop={stop} />}
+          : <TeamworkComposer
+              {...composer}
+              blockedBy={state.planPending ? '正在重新生成任务清单，请稍后发送' : composer.blockedBy}
+              text={draft.text}
+              loading={draft.loading}
+              sending={draft.sending}
+              draftNotice={[draft.notice, draft.saveWarning].filter(Boolean).join(' ')}
+              onTextChange={session.changeDraft}
+              onSend={() => void session.sendFollowUp(teamworkId, draft.requestId)}
+              onStop={stop}
+            />}
         back={back}
         onNewConversation={startOver}
         onTabChange={setTab}
@@ -133,7 +125,7 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
         }}
         onResume={() => void session.act('resume', ({ revision }, api) => api.resume({ teamworkId, revision }))}
         planAttempt={`${teamworkId}:${snapshot.revision}`}
-        planPending={state.planPending || snapshot.coordinatorBusy}
+        planPending={state.planPending || draft.sending || snapshot.coordinatorBusy}
         onPlanAgain={(providerId) => void session.regeneratePlan(snapshot, providerId)}
         onChangeProvider={changeProvider}
         switchProviderIds={snapshot.tasks.find(({ taskId }) => taskId === selectedTaskId)?.interruption?.switchChoices.map(({ providerId }) => providerId)}
