@@ -82,7 +82,7 @@ test('invalid, duplicate and mixed query fields do not contribute any partially 
 })
 
 function fixture(t) {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-problem-stats-')))
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-problem-stats-')))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   return { dir, output: path.join(dir, '本机报告.md'), details: path.join(dir, 'details.json') }
 }

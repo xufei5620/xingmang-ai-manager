@@ -380,7 +380,8 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     { platform: 'darwin', thread: 'start', source: {} },
     { platform: 'linux', thread: 'start', source: {} },
   ] as const)('keeps Windows text encoding advice separate from user input and settings on $platform thread/$thread', async ({ platform, thread, source }) => {
-    const projectFolder = trackTempDir('xm-codex-encoding-')
+    // 假工具回报的是真实位置。换着平台跑时不替它解析链接，macOS 的临时目录要先换成真实位置。
+    const projectFolder = fs.realpathSync.native(trackTempDir('xm-codex-encoding-'))
     const codexHome = trackTempDir('xm-codex-home-')
     const config = 'developer_instructions = "先说结论"\n'
     fs.writeFileSync(path.join(codexHome, 'config.toml'), config)
