@@ -174,8 +174,8 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   const listeners = new Set<() => void>()
   /** 换画布时画板整个重来，复制的那几格放在这里才能贴到另一张上。换了账号这一份也跟着没了。 */
   const clipboard: BoardClipboard = { current: null }
-  /** 接连删掉的几张素材。后一条提示顶掉前一条，所以「撤销」要把它们一起拿回来。 */
-  let removedAssets: { readonly ids: readonly string[]; readonly at: number } = { ids: [], at: -Infinity }
+  /** 接连删掉的几张素材一起撤销，较早一批的按钮仍然只管那一批。 */
+  let removedAssets: { readonly ids: readonly string[]; readonly at: number; readonly actionGroup: symbol } | undefined
   let optionReads = 0
   /** 改图没成要重做时，涂的位置只有这里还记着。 */
   const editRequests = new Map<string, { readonly assetId: string; readonly request: EditRequest }>()
@@ -1370,7 +1370,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   // ---- 素材、模板 ----
 
   async function restoreAssets(ids: readonly string[]): Promise<void> {
-    removedAssets = { ids: [], at: -Infinity }
+    if (removedAssets?.ids === ids) removedAssets = undefined
     for (const assetId of ids) await load((current) => current.restoreAsset({ assetId }), () => undefined)
     await loadAssets()
   }
@@ -1389,9 +1389,11 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
         const left = state.assets.filter((asset) => asset.assetId !== assetId)
         set({ assets: left, ...(state.openAssetId === assetId ? { openAssetId: left[Math.min(index, left.length - 1)]?.assetId } : {}) })
         const at = performance.now()
-        const ids = [...(at - removedAssets.at < removedTogetherMilliseconds ? removedAssets.ids.filter((id) => id !== assetId) : []), assetId]
-        removedAssets = { ids, at }
-        notify({ text: ids.length > 1 ? `已删除 ${ids.length} 个素材` : '已删除', actionLabel: '撤销', onAction: () => void restoreAssets(ids) })
+        const batch = removedAssets && at - removedAssets.at < removedTogetherMilliseconds ? removedAssets : undefined
+        const ids = [...(batch?.ids.filter((id) => id !== assetId) ?? []), assetId]
+        const actionGroup = batch?.actionGroup ?? Symbol()
+        removedAssets = { ids, at, actionGroup }
+        notify({ text: ids.length > 1 ? `已删除 ${ids.length} 个素材` : '已删除', actionLabel: '撤销', actionGroup, onAction: () => void restoreAssets(ids) })
       })
     },
   }

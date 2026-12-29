@@ -39,6 +39,7 @@ interface PromptUndo {
 
 interface PromptWork {
   queue: Promise<void>
+  readonly undoGroup: symbol
   undo?: PromptUndo
   shelf?: {
     findOwn(text: string): CanvasPromptSummary | undefined
@@ -52,7 +53,7 @@ interface PromptWork {
 const workByLogin = new WeakMap<CanvasApi, PromptWork>()
 
 function workFor(owner: CanvasApi): PromptWork {
-  const work = workByLogin.get(owner) ?? { queue: Promise.resolve() }
+  const work = workByLogin.get(owner) ?? { queue: Promise.resolve(), undoGroup: Symbol() }
   workByLogin.set(owner, work)
   return work
 }
@@ -129,8 +130,7 @@ export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) 
 
   const shelf = { findOwn, putSaved }
 
-  // 重开助手会重新读列表，不能再靠列表里的旧编号找回原文。后一条提示会顶替前一条，
-  // 所以在撤销按钮还在时接着删，给一次把这几条都存回去的机会。
+  // 重开助手会重新读列表，不能再靠旧编号找回原文。连删时合在同一个按钮里一起存回去。
   function offerUndo(owner: CanvasApi, undo: PromptUndo, problem?: string): void {
     const work = workFor(owner)
     const { prompts } = undo
@@ -142,6 +142,7 @@ export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) 
     notify({
       text: problem ?? (prompts.length === 1 ? '已删除提示词' : `已删除 ${prompts.length} 条提示词`),
       actionLabel: problem ? '重试' : '撤销',
+      actionGroup: work.undoGroup,
       until(dismiss) {
         const stop = watchLogin(work, dismiss)
         return () => {

@@ -188,6 +188,8 @@ describe('createBotsController', () => {
     await Promise.all(salesDoneBot.memories.map(({ memoryId }) => actions.onRemoveMemory('sales', memoryId)))
     const undo = toasts.at(-1)
     expect(undo?.text).toContain('2 条记忆')
+    expect(undo?.actionGroup).toBeDefined()
+    expect(undo?.actionGroup).toBe(toasts.at(-2)?.actionGroup)
     undo?.onAction?.()
     undo?.onAction?.()
     await settle()

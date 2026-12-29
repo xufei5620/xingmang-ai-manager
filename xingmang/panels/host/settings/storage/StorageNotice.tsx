@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { StorageDomainService, StorageSnapshot } from '../../../../core/storage-contract'
 import type { ToastMessage } from '../../../ui/Toast'
 import type { UiDomainApi } from '../../bridge'
@@ -17,7 +17,7 @@ export function describeStorageNotice({ state, createdByDefault, displayLocation
 
 interface StorageNoticeProps {
   storage: UiDomainApi<StorageDomainService>
-  /** 设置已经开着时客户正看着那一段，不再弹。 */
+  /** 设置开着时先不弹；关掉以后只说还没解决的那一件。 */
   quiet: boolean
   showToast(message: ToastMessage): void
   onOpen(): void
@@ -25,25 +25,41 @@ interface StorageNoticeProps {
 
 /** 同一件事一次登录只提一次：硬盘找不到时后台会反复再找，同一个人的登录也会续期，都不能跟着反复弹。换了人由外面重新挂。 */
 export function StorageNotice({ storage, quiet, showToast, onOpen }: StorageNoticeProps) {
-  const latest = useRef({ quiet, showToast, onOpen })
+  const [pending, setPending] = useState<{ state: StorageSnapshot['state']; notice: ToastMessage; signal: AbortSignal }>()
   const told = useRef(new Set<string>())
-  useEffect(() => { latest.current = { quiet, showToast, onOpen } })
 
   useEffect(() => {
     let current = true
-    function tell(snapshot: StorageSnapshot): void {
+    let updated = false
+    let active: { state: StorageSnapshot['state']; controller: AbortController } | undefined
+    function receive(snapshot: StorageSnapshot): void {
+      if (!current || active?.state === snapshot.state) return
+      // 硬盘接回来了，排在其他按钮后面的“未找到”也要收走。
+      active?.controller.abort()
+      active = undefined
       const notice = describeStorageNotice(snapshot)
-      if (!current || !notice || told.current.has(snapshot.state)) return
-      told.current.add(snapshot.state)
-      if (!latest.current.quiet) latest.current.showToast({ ...notice, onAction: () => latest.current.onOpen() })
+      if (!notice || told.current.has(snapshot.state)) return setPending(undefined)
+      active = { state: snapshot.state, controller: new AbortController() }
+      setPending({ state: snapshot.state, notice, signal: active.controller.signal })
     }
-    const unsubscribe = storage.subscribe((event) => { if (event.type === 'storage-changed') tell(event.snapshot) })
-    void storage.getState().then((result) => { if (result.ok) tell(result.data) }).catch(() => undefined)
+    const unsubscribe = storage.subscribe((event) => {
+      if (event.type !== 'storage-changed') return
+      updated = true
+      receive(event.snapshot)
+    })
+    void storage.getState().then((result) => { if (result.ok && !updated) receive(result.data) }).catch(() => undefined)
     return () => {
       current = false
       unsubscribe()
+      active?.controller.abort()
     }
   }, [storage])
+
+  useEffect(() => {
+    if (quiet || !pending || pending.signal.aborted || told.current.has(pending.state)) return
+    told.current.add(pending.state)
+    showToast({ ...pending.notice, signal: pending.signal, onAction: onOpen })
+  }, [pending, quiet, showToast, onOpen])
 
   return null
 }

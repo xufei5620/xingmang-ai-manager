@@ -7,6 +7,7 @@ import type { PlanOption } from '../../../pages/settings/subscription/Subscripti
 import type { Day } from '../../../pages/settings/records/calendar'
 import type { PaymentSnapshot } from '../../../../core/payment-contract'
 import type { HostSettingsProps } from '../define'
+import { settle } from '../use-loaded'
 import { copyText } from './copy'
 import { toPaymentRecord, type PaymentContext } from './mapping'
 import { openTradeNos } from './orders-source'
@@ -71,21 +72,53 @@ export function minutesUntil(expiresAt: string | null, now: number): number | nu
 }
 
 /** 充值页和订阅页共用：一条付款流程加上它的弹窗。 */
-export function usePaymentFlow({ domains, billing, readyDomains, showToast, openSection }: HostSettingsProps<'payments'>, options: PaymentFlowOptions): PaymentFlow {
+export function usePaymentFlow({ domains, billing, account, readyDomains, showToast, openSection }: HostSettingsProps<'payments'>, options: PaymentFlowOptions): PaymentFlow {
   const latest = useRef(options)
   latest.current = options
   const controller = useMemo(() => {
+    function untilLogout(remove: () => void) {
+      return account.subscribe((event) => {
+        if (event.type === 'account-scope-reset' || event.type === 'session-expired' || (event.type === 'session-changed' && !event.session.authenticated)) remove()
+      })
+    }
+
+    // 提示比付款页活得久。离页以后沿用这次登录的接口，只能核对原单，不能确认新报价或另下单。
+    async function resumeKept(tradeNo: string) {
+      if (created.isConnected()) return created.resume(tradeNo)
+      let current = true
+      const stop = untilLogout(() => { current = false })
+      const result = await settle(() => domains.payments.reopen({ tradeNo }))
+      stop()
+      if (!current) return
+      if (!result.ok) return showToast({ text: result.error.customerMessage })
+      if (result.data.tradeNo !== tradeNo) return showToast({ text: '订单已变化，请到订单发票查看。' })
+      revealPayment(domains.payments, tradeNo)
+      openSection(result.data.kind === 'subscription' ? 'subscription' : 'recharge')
+    }
+
     const created: PaymentController = createPaymentController({
       payments: domains.payments,
       dismissed: dismissedFor(domains.payments),
       readBalance: () => latest.current.readBalance(),
       closePaymentWindow: () => billing.topup.closePaymentWindow(),
       notify: (text) => showToast({ text }),
-      onKept: (payment) => showToast({ text: describeKeptOrder(minutesUntil(payment.expiresAt, Date.now())), actionLabel: '继续支付', onAction: () => created.resume(payment.tradeNo) }),
+      onKept({ tradeNo, expiresAt }) {
+        let used = false
+        showToast({
+          text: describeKeptOrder(minutesUntil(expiresAt, Date.now())),
+          actionLabel: '继续支付',
+          until: untilLogout,
+          onAction() {
+            if (used) return
+            used = true
+            void resumeKept(tradeNo)
+          },
+        })
+      },
       onSettled: (payment) => latest.current.onSettled(payment),
     })
     return created
-  }, [domains.payments, billing, showToast])
+  }, [domains.payments, billing, account, showToast])
   useEffect(() => controller.connect(), [controller])
   useEffect(() => controller.setBalance(options.balance), [controller, options.balance])
   const state = useSyncExternalStore(controller.subscribe, controller.getState, controller.getState)
