@@ -5,14 +5,15 @@ import { hasFileResult } from './task-state'
 import type { Teamwork, TeamworkTask } from './types'
 
 export function hasTextResult(task: TeamworkTask): boolean {
-  if (task.artifact || task.status === 'skipped' || task.status === 'reworking') return false
+  if (task.artifact?.exists || task.artifact?.undone || task.status === 'skipped' || task.status === 'reworking') return false
   return (task.status === 'completed' || task.phase === 'review') && Boolean(task.executionNotice || task.resultText?.trim())
 }
 
 /** 主任务只交了摘要时，其他步骤的原稿仍归各自的步骤。旧记录没有任何正文时保留已有的预览。 */
 export function findTextResult(teamwork: Teamwork, primary: TeamworkTask | undefined, hasPreview: boolean): { task: TeamworkTask; missing?: string } | undefined {
-  if (teamwork.phase !== 'completed' || !primary || primary.artifact) return undefined
+  if (teamwork.phase !== 'completed' || !primary || primary.artifact?.exists || primary.artifact?.undone) return undefined
   if (hasTextResult(primary)) return { task: primary }
+  if (primary.artifact) return { task: primary, missing: '文件未生成，也未收到定稿正文' }
   if (primary.status !== 'completed' || hasFileResult(teamwork)) return undefined
   const hasDraft = teamwork.tasks.some((task) => task.status === 'completed' && task.resultText?.trim())
   if (!hasDraft && hasPreview) return undefined
@@ -30,9 +31,11 @@ function TextBody({ text }: { text: string }) {
 export function TextResult({ task, title, onCopyResult }: { task: TeamworkTask; title: string; onCopyResult?(text: string): void }) {
   const [expanded, setExpanded] = useState(false)
   const { resultText, executionNotice } = task
-  const heading = executionNotice ? '写手原稿（操作结果以记录为准）' : title
+  const returned = task.status === 'needs-decision' && task.phase === 'review' && task.reviews.at(-1)?.verdict === 'returned'
+  const heading = returned ? '写手原稿（未通过检查）' : executionNotice ? '写手原稿（操作结果以记录为准）' : title
   return (
     <>
+      {task.artifact && !task.artifact.exists && <div className="teamwork-text">文件未生成，以下是 AI 的回复。</div>}
       {executionNotice && (
         <div className="teamwork-text teamwork-execution-notice">
           {executionNotice}

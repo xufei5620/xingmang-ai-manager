@@ -564,7 +564,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       round.state = 'sending'
       // 如果此刻退出，来不及收到回执，重开时仍要提示客户核对用量。
       if (round.purpose === 'plan') round.requestSent = true
-      const resultStream = !readOnly && input.task?.plan.writes.length === 0 ? createResultStream() : undefined
+      const resultStream = !readOnly ? createResultStream() : undefined
       lives.set(opened.sessionId, {
         lease, teamworkId: team.teamworkId, round, sessionId: opened.sessionId, text: '', resultStream,
         notesAtSend: input.task?.notes.length ?? 0, granted: new Map(),
@@ -802,6 +802,9 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     if (task && live.round.purpose !== 'review') {
       locks.stopWaiting(holderOf(team, task))
       if (live.text) task.lastText = stripAnswerBlock(live.text, live.round.blockId)
+      if (live.round.state !== 'completed' && !task.plan.writes.length) {
+        task.partialText = live.resultStream?.interrupted(live.round.blockId, task.partialText)
+      }
     }
     const actions = [...live.granted.values()]
     live.granted.clear()
@@ -964,7 +967,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     const purpose = task.next
     // 能接回对话不代表它收到了原任务，尤其是余额不足和没拿到回执的那一轮。
     const includeAssignment = task.interruption?.kind === 'insufficient-balance' || task.interruption?.unconfirmed === true
-    if (purpose === 'work' || purpose === 'note') {
+    if (purpose !== 'continue') {
+      task.partialText = undefined
+      task.lastText = ''
+    }
+    if (purpose === 'work' || purpose === 'note' || (purpose === 'rework' && !task.plan.writes.length && !task.changed.length)) {
       task.execution = { changed: [], denied: [], uncertain: false }
       initialVersions.delete(task)
     }
@@ -1152,8 +1159,13 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   async function finishWork(team: StoredTeamwork, task: StoredTask, answer: string, live: LiveRound): Promise<void> {
     const { blockId } = live.round
     const block = readAnswerBlock(answer, blockId)
-    task.resultText = readResultText(answer, blockId, live.resultStream?.beforeLast()) || undefined
-    task.resultSummary = cleanLine(block?.summary, 80) || cleanLine(task.resultText, 80) || task.resultSummary || '已完成'
+    // 文件没写成时仍给客户看原文，但文件任务的对话不能代替文件发给下一家。
+    const fileTask = task.plan.writes.length > 0
+    const text = live.resultStream?.read(blockId, answer, task.partialText) ?? readResultText(answer, blockId)
+    task.resultText = fileTask && task.changed.length > 0 ? undefined : text || undefined
+    task.resultSummary = cleanLine(block?.summary, 80) || (!fileTask && cleanLine(task.resultText, 80)) || '已完成'
+    task.partialText = undefined
+    if (!fileTask) task.lastText = ''
     task.stepsDone = task.plan.steps.length
     task.next = 'continue'
     // 只核销这一轮真的带出去且做完的补充。发送后才到的原话还要交给执行方。
@@ -1183,6 +1195,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       return
     }
     if (reading.verdict === 'passed') {
+      // 重查通过只解除此前检查的提示，写手被拒的操作仍要保留。
+      if (!deniedCheck && task.execution) task.execution.reviewDenied = undefined
       if (task.noteWaiting) {
         task.next = 'note'
         await startWork(team, task)
@@ -1445,10 +1459,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     cancelReservation(holder, portApprovalId)
   }
 
-  function recordDenial(task: StoredTask, notice: string, replied: boolean | null): void {
+  function recordDenial(task: StoredTask, notice: string, replied: boolean | null, review: boolean): void {
     const execution = task.execution ??= { changed: [], denied: [], uncertain: true }
     if (!replied) execution.uncertain = true
-    if (!execution.denied.includes(notice) && execution.denied.length < 8) execution.denied.push(notice)
+    const denied = review ? execution.reviewDenied ??= [] : execution.denied
+    if (!denied.includes(notice) && denied.length < 8) denied.push(notice)
   }
 
   async function handleApproval(team: StoredTeamwork, live: LiveRound, event: Extract<AgentEvent, { type: 'approval-requested' }>): Promise<void> {
@@ -1468,7 +1483,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       if (live.round.purpose === 'review' || live.round.purpose === 'extra-review') {
         live.deniedCheck = '系统未执行这一步，未能完整检查。'
         if (task) {
-          recordDenial(task, live.deniedCheck, replied)
+          recordDenial(task, live.deniedCheck, replied, true)
           await commit(team)
         }
       }
@@ -1548,7 +1563,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       const notice = mixed
         ? describeDenial({ ...pending.view, kind: 'delete', fileNames: deletions }) + describeDenial({ ...pending.view, kind: 'write', fileNames: edits })
         : describeDenial(pending.view)
-      recordDenial(task, notice, replied)
+      recordDenial(task, notice, replied, live.round.purpose === 'review')
       if (live.round.purpose === 'review') live.deniedCheck = '有检查命令未获同意，未能完整检查。'
       if (deletions.length > 0) addEntry(team, { kind: 'notice', icon: 'kept', text: `已保留 ${names.length} 个文件` })
       if (pending.view.kind === 'oversized-file') addEntry(team, { kind: 'notice', icon: 'skipped', text: `已跳过「${names.join('、')}」` })
@@ -1610,7 +1625,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     const team = teams.get(live.teamworkId)
     if (!team) return
     if (event.type === 'text') {
-      if (event.messageId) live.resultStream?.append(event.messageId, event.delta, event.afterTool)
+      live.resultStream?.append(event.messageId ?? event.roundId, event.delta, event.afterTool)
       live.text = (live.text + event.delta).slice(-maximumLiveText)
       const task = taskOf(team, live.round.taskId)
       if (!task || live.round.purpose === 'review') return

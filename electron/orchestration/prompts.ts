@@ -49,7 +49,7 @@ export function buildPlanPrompt(team: StoredTeamwork, blockId: string, fresh: bo
 function answerMaterials(tasks: readonly StoredTask[]): string[] {
   // Choose the delimiter after the text arrives, independently of the reply
   // protocol, so a quoted closing mark stays inside the material.
-  return tasks.flatMap((task) => task.resultText && task.status !== 'skipped'
+  return tasks.flatMap((task) => !task.plan.writes.length && task.resultText && task.status !== 'skipped'
     ? [material(`回答正文 ${createBlockId()}`, `「${task.plan.title}」\n${task.resultText}`)]
     : [])
 }
@@ -110,8 +110,10 @@ export interface WorkPrompt {
 export function buildWorkPrompt(team: StoredTeamwork, task: StoredTask, purpose: StoredTask['next'], blockId: string, fresh: boolean, includeAssignment: boolean): WorkPrompt {
   const started = purpose !== 'work'
   // 退回或追问要改的是上一版成品；中断续做才用还没写完的片段。
-  const previous = fresh && (purpose === 'rework' || purpose === 'note') && task.resultText
-  const carried = fresh && started && !previous ? clip(task.lastText, maximumMaterialLength) : null
+  const textOnly = task.plan.writes.length === 0
+  const previous = fresh && started && textOnly && task.resultText
+  const partial = purpose === 'continue' && task.partialText
+  const carried = fresh && started && !partial && (!previous || purpose === 'continue') ? clip(task.lastText, maximumMaterialLength) : null
   const parts: string[] = []
   if (fresh || includeAssignment || purpose === 'work') {
     // 原对话已经有回答时，续做只补本项要求。换人、重开或不确定有没有收到原任务时仍交齐前置结果。
@@ -121,14 +123,18 @@ export function buildWorkPrompt(team: StoredTeamwork, task: StoredTask, purpose:
     // 客户可以同时要求重做前后两项，原来的对话里只有上一次的结果。
     parts.push(...describeEarlierResults(team, task))
   }
-  if (fresh && started) {
+  if (fresh && started && !textOnly) {
     parts.push(task.changed.length > 0
       ? `这一项之前已经做过一部分，改过这些文件：${task.changed.join('、')}。先看它们现在什么样，接着做，不要从头再来。`
       : '这一项之前已经开始过。先看文件夹现在什么样，接着做，不要重复做过的。')
   }
   if (previous) parts.push(...answerMaterials([task]))
-  if (carried?.text) parts.push(material('之前做到哪里', carried.text))
-  if (purpose === 'continue' && !fresh) parts.push('刚才中断了。先看文件现在什么样，从断开的地方接着做，不要从头再来。')
+  if (partial) parts.push(material(`中断时的草稿 ${createBlockId()}`, partial))
+  else if (carried?.text) parts.push(material('之前做到哪里', carried.text))
+  if (purpose === 'continue') {
+    if (textOnly) parts.push('刚才中断了。请保留已经写好的内容，补齐后从 [XM正文] 开始重新交成品全文，不要只交后半篇。')
+    else if (!fresh) parts.push('刚才中断了。先看文件现在什么样，从断开的地方接着做，不要从头再来。')
+  }
   if (purpose === 'continue' && (fresh || includeAssignment) && task.returnReason) parts.push(material('上一次检查没有通过的原因', task.returnReason))
   if (purpose === 'rework') parts.push(material('检查没有通过的原因', task.returnReason ?? ''), '请按上面的原因修改，其余的不要动。')
   if (purpose === 'note' || task.noteWaiting) {
@@ -163,8 +169,8 @@ export function buildExtraReviewPrompt(team: StoredTeamwork, focusNote: string, 
   return [
     '请检查下面这件事做得合不合格。' + readOnlyRule,
     material('客户的要求', team.request),
-    material('各项结果', tasks.map((task) => `「${task.plan.title}」：${task.status === 'skipped' ? '已跳过' : task.resultSummary ?? '没有说明'}`).join('\n')),
-    ...answerMaterials(tasks),
+    material('各项结果', tasks.map((task) => `「${task.plan.title}」：${task.status === 'skipped' ? '已跳过' : task.status === 'completed' ? task.resultSummary ?? '没有说明' : '尚未完成'}`).join('\n')),
+    ...answerMaterials(tasks.filter((task) => task.status === 'completed')),
     changed.length > 0 ? `改过的文件：${changed.slice(0, 200).join('、')}` : '没有改过文件。',
     ...focusNote ? [material('客户想重点看的', focusNote)] : [],
     describeBlockFormat(blockId, '{"passed":true,"summary":"合格写核对了什么；不合格写哪里要改，写给不懂技术的客户，不超过 60 个字"}'),
@@ -173,9 +179,11 @@ export function buildExtraReviewPrompt(team: StoredTeamwork, focusNote: string, 
 
 export function buildMessagePrompt(team: StoredTeamwork, text: string, blockId: string): string {
   const states: Readonly<Record<string, string>> = { waiting: '还没开始', completed: '已完成', skipped: '已跳过' }
+  const tasks = activeTasks(team)
   return [
     '任务正在进行，客户又说了一句话。请决定要转告给哪几项任务。这一轮不要修改文件，也不要运行命令。',
-    material('任务', activeTasks(team).map((task) => `${numberOf(task.plan.taskId)}. ${task.plan.title}（${states[task.status] ?? '正在做'}）`).join('\n')),
+    material('任务', tasks.map((task) => `${numberOf(task.plan.taskId)}. ${task.plan.title}（${states[task.status] ?? '正在做'}）`).join('\n')),
+    ...answerMaterials(tasks.filter((task) => task.status === 'completed')),
     material('客户说的话', text),
     '客户的原话会由软件转告，你只选序号。只是提问、不用改什么的，tasks 写空数组，在 reply 里回答。',
     describeBlockFormat(blockId, '{"reply":"回复客户的话，一两句","tasks":[1]}'),

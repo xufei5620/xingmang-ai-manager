@@ -62,6 +62,8 @@ export interface StoredTask {
   reviews: TeamworkReviewRound[]
   resultSummary: string | null
   resultText?: string
+  /** 本轮中断前已明确标出的正文，只交给续写者，不当成定稿。 */
+  partialText?: string
   notes: string[]
   noteWaiting: boolean
   /** 主进程自己看到它改过的，不靠 AI 说。 */
@@ -71,6 +73,7 @@ export interface StoredTask {
     changed: string[]
     deleted?: string[]
     denied: string[]
+    reviewDenied?: string[]
     uncertain: boolean
     /** 追问只交给其他项时，原记录仍在本项可查，不再进入这一次的总结。 */
     previous?: boolean
