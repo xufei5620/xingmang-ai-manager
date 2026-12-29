@@ -15,6 +15,7 @@ export const nativeChatIndexLimits = Object.freeze({
 
 const messages = {
   invalid: '对话记录有误或不属于当前账号，请先核对。',
+  newerBackup: '对话列表备份由更高版本保存，请更新星芒后再试。',
   limit: '对话记录已满，请先从列表移除不需要的对话。',
   changed: '对话记录已变化，请重新打开后再试。',
   storage: '无法安全读取或保存对话记录，请检查后重试。',
@@ -318,14 +319,38 @@ function upgrade(index: unknown, version: 1 | 2 | 3): unknown {
   }
 }
 
-export function decodeNativeChatIndex(owner: Owner, content: string): NativeChatIndex {
+function parseIndex(content: string): unknown {
   limit(Buffer.byteLength(content), limits.bytes)
-  let value: unknown
   try {
-    value = JSON.parse(content)
+    return JSON.parse(content)
   } catch {
-    invalid()
+    return null
   }
+}
+
+export function decodeNativeChatIndex(owner: Owner, content: string): NativeChatIndex {
+  return decodeIndex(owner, content, parseIndex(content))
+}
+
+export function isDamagedNativeChatBackup(owner: Owner, content: string): boolean {
+  const value = parseIndex(content)
+  // Failing the current decoder alone is not proof of damage. Do not move
+  // another account's backup or one written using a format we don't know yet.
+  if (isRecord(value)) {
+    if (typeof value.version === 'number' && value.version > currentVersion) throw new NativeChatIndexError('newerBackup')
+    if ((value.siteId !== undefined && value.siteId !== owner.siteId)
+      || (value.userId !== undefined && value.userId !== owner.userId)) invalid()
+  }
+  try {
+    decodeIndex(owner, content, value)
+    return false
+  } catch (error) {
+    if (error instanceof NativeChatIndexError && error.code === 'invalid') return true
+    throw error
+  }
+}
+
+function decodeIndex(owner: Owner, content: string, value: unknown): NativeChatIndex {
   if (!isRecord(value)) invalid()
   const version = value.version
   if (version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== currentVersion) invalid()
