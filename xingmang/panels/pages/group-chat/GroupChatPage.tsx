@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import type { GroupChatFolderInput, GroupChatMemberView, GroupChatVersionRef, GroupChatView } from '../../../core/group-chat-contract'
 import { AppLayout } from '../../app/AppLayout'
 import { PageHeader } from '../../app/PageHeader'
@@ -30,7 +30,7 @@ import {
   pickPrompt,
 } from './group-chat-state'
 import { GroupChatColumn } from './GroupChatColumn'
-import { GroupChatRounds } from './GroupChatRounds'
+import { GroupChatRounds, type ReadingPosition } from './GroupChatRounds'
 import { AdoptDialog, DeleteDialog, KeepDialog, UndoDialog } from './GroupChatDialogs'
 import { MemberPrompt } from './MemberPrompt'
 import { NewGroupChat } from './NewGroupChat'
@@ -39,6 +39,21 @@ import { VersionCard, type VersionCardLayout } from './VersionCard'
 import { formatFileSize } from '../conversation/format'
 
 const contentViews = [{ value: 'versions', label: '成品' }, { value: 'rounds', label: '全部问答' }] as const
+
+interface GroupDisplay {
+  content?: 'versions' | 'rounds'
+  chosenIds?: ReadonlyArray<string>
+  device?: GroupChatDevice
+}
+
+interface OpenGroupProps extends GroupChatPageProps {
+  group: GroupChatView
+  zoomedId: string | null
+  onZoom(providerId: string | null): void
+  display?: GroupDisplay
+  onDisplayChange(change: GroupDisplay): void
+  positions: RefObject<Map<string, ReadingPosition>>
+}
 
 const noPicture: GroupChatPicture = { status: 'none' }
 
@@ -90,22 +105,21 @@ function PreparingGroup({ group, inspection, onCancel }: { group: GroupChatView;
   )
 }
 
-function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView; zoomedId: string | null; onZoom(providerId: string | null): void } & GroupChatPageProps) {
+function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, positions, ...props }: OpenGroupProps) {
   const { groupId } = group
-  const [device, setDevice] = useState<GroupChatDevice>('desktop')
-  const [chosenIds, setChosenIds] = useState<ReadonlyArray<string>>(() => group.members.map(({ providerId }) => providerId))
+  const { device = 'desktop', chosenIds = group.members.map(({ providerId }) => providerId), content = 'versions' } = display
+  const setDevice = (device: GroupChatDevice) => onDisplayChange({ device })
   /** 点了“重新选择”以后先并排摆开，项目里的那一版不动。 */
   const [reselecting, setReselecting] = useState(false)
-  /** 有成品的群聊也能翻前几轮说过什么。 */
-  const [content, setContent] = useState<'versions' | 'rounds'>('versions')
   /** 客户点开要先看的那一家。答完就放回按先后排，不然它接连来问时别家一直轮不到。 */
   const [promptId, setPromptId] = useState<string | null>(null)
   const [closedReply, setClosedReply] = useState<string | null>(null)
   const [destination, setDestination] = useState<GroupChatVersionRef | null>(null)
   const [keepingId, setKeepingId] = useState<string | null>(null)
   const adoptButton = useRef<HTMLButtonElement | null>(null)
-  const input = useRef<HTMLInputElement>(null)
-  const featured = reselecting ? undefined : group.members.find(({ providerId }) => providerId === group.adoption?.providerId)
+  const input = useRef<HTMLTextAreaElement>(null)
+  const showsRounds = group.presentation === 'answers' || (content === 'rounds' && group.rounds.length > 1)
+  const featured = reselecting || showsRounds ? undefined : group.members.find(({ providerId }) => providerId === group.adoption?.providerId)
   const zoomed = group.members.find(({ providerId, currentVersion }) => providerId === zoomedId && currentVersion !== null)
   const covered = zoomed !== undefined
   const notices = listUnrestored(group)
@@ -189,8 +203,7 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
     )
   }
 
-  const roundList = <GroupChatRounds group={group} covered={covered} answersOf={props.answersOf} onCopy={props.onCopy} onStop={(providerId) => props.onStop(groupId, providerId)} onResume={(providerId) => props.onResume(groupId, providerId)} />
-  const showsRounds = content === 'rounds' && group.rounds.length > 1
+  const roundList = <GroupChatRounds group={group} covered={covered} positions={positions} answersOf={props.answersOf} onCopy={props.onCopy} onStop={(providerId) => props.onStop(groupId, providerId)} onResume={(providerId) => props.onResume(groupId, providerId)} onShowRequest={setPromptId} />
 
   if (isPreparing(group)) return <PreparingGroup group={group} inspection={props.inspection} onCancel={() => props.onCancelStart(groupId)} />
 
@@ -200,7 +213,7 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
         ? roundList
         : (
           <>
-            <div className="group-chat-bar" inert={covered}>{!showsRounds && <RequestChip group={group} />}<span className="xm-spacer" />{group.rounds.length > 1 && <span className="group-chat-content"><Segmented label="显示内容" options={contentViews} value={content} onChange={(next) => setContent(next === 'rounds' ? next : 'versions')} /></span>}{!showsRounds && <DeviceSwitch device={device} onChange={setDevice} />}</div>
+            <div className="group-chat-bar" inert={covered}>{!showsRounds && <RequestChip group={group} />}<span className="xm-spacer" />{group.rounds.length > 1 && <span className="group-chat-content"><Segmented label="显示内容" options={contentViews} value={content} onChange={(next) => onDisplayChange({ content: next })} /></span>}{!showsRounds && <DeviceSwitch device={device} onChange={setDevice} />}</div>
             {notices.map((notice) => (
               <div key={notice.earlierFolder ? 'earlier' : 'current'} className="group-chat-folder-notice group-chat-unrestored" role="alert">
                 <Icon name="triangle-alert" size={17} />
@@ -223,7 +236,7 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
               group={group}
               members={props.members}
               chosenIds={chosenIds}
-              onChosenChange={setChosenIds}
+              onChosenChange={(chosenIds) => onDisplayChange({ chosenIds })}
               focusedId={featured?.providerId ?? null}
               draft={props.followUpDraftOf(groupId)}
               onDraftChange={(change) => props.onFollowUpDraftChange(groupId, change)}
@@ -251,8 +264,18 @@ function OpenGroup({ group, zoomedId, onZoom, ...props }: { group: GroupChatView
 
 export function GroupChatPage(props: GroupChatPageProps) {
   const { groups, projects, currentGroupId, dialog, back } = props
+  // HostApp 换账号时整页卸载。只记在这一页，切群能接着看，不把上一个人的选择带过去。
+  const [displays, setDisplays] = useState<ReadonlyMap<string, GroupDisplay>>(() => new Map())
+  const positions = useRef(new Map<string, ReadingPosition>())
   const [zoomedId, setZoomedId] = useState<string | null>(null)
+  const [jump, setJump] = useState<{ groupId: string; providerId: string } | null>(null)
+  const main = useRef<HTMLDivElement>(null)
   const current = groups.find(({ groupId }) => groupId === currentGroupId)
+
+  function changeDisplay(change: GroupDisplay) {
+    if (!current) return
+    setDisplays((previous) => new Map(previous).set(current.groupId, { ...previous.get(current.groupId), ...change }))
+  }
 
   function open(groupId: string) {
     setZoomedId(null)
@@ -260,11 +283,22 @@ export function GroupChatPage(props: GroupChatPageProps) {
   }
 
   function openMember(groupId: string, providerId: string) {
-    if (groupId !== currentGroupId) props.onOpenGroup(groupId)
-    const member = groups.find((group) => group.groupId === groupId)?.members.find((item) => item.providerId === providerId)
-    setZoomedId(member && member.currentVersion !== null ? providerId : null)
-    requestAnimationFrame(() => document.querySelector(`.group-chat-main [data-provider="${CSS.escape(providerId)}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' }))
+    open(groupId)
+    setJump({ groupId, providerId })
   }
+
+  // 同一家可能回答过多轮。等目标群渲染后再找它最近回答的那一轮，只有看成品时才全屏。
+  useLayoutEffect(() => {
+    if (!jump || current?.groupId !== jump.groupId) return
+    const { providerId } = jump
+    const selector = `[data-provider="${CSS.escape(providerId)}"]`
+    const answer = main.current?.querySelector(`${selector}[data-latest]`)
+    const member = current.members.find((item) => item.providerId === providerId)
+    if (answer) answer.scrollIntoView({ block: 'start' })
+    else if (member && member.currentVersion !== null) setZoomedId(providerId)
+    else main.current?.querySelector(selector)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    setJump(null)
+  }, [current, jump])
 
   return (
     <AppLayout
@@ -272,7 +306,7 @@ export function GroupChatPage(props: GroupChatPageProps) {
       back={back}
       column={<GroupChatColumn groups={groups} projects={projects} currentGroupId={currentGroupId} zoomedId={zoomedId} onOpenGroup={open} onOpenMember={openMember} unreadable={props.unreadable} onUndo={props.onUndo} onRequestDelete={props.onRequestDelete} />}
     >
-      <div className="group-chat-main">
+      <div className="group-chat-main" ref={main}>
         {current
           ? (
             <>
@@ -284,7 +318,7 @@ export function GroupChatPage(props: GroupChatPageProps) {
               >
                 <Button onClick={() => { setZoomedId(null); props.onNew() }}><Icon name="plus" size={17} />新建群聊</Button>
               </PageHeader>
-              <OpenGroup key={current.groupId} {...props} group={current} zoomedId={zoomedId} onZoom={setZoomedId} />
+              <OpenGroup key={current.groupId} {...props} group={current} zoomedId={zoomedId} onZoom={setZoomedId} display={displays.get(current.groupId)} onDisplayChange={changeDisplay} positions={positions} />
             </>
           )
           : <NewGroupChat openFeatures={props.openFeatures} members={props.members} projects={projects} draft={props.draft} inspection={props.inspection} busy={props.busy} onDraftChange={props.onDraftChange} onBrowseFolder={props.onBrowseFolder} onUpload={props.onUpload} onPasteFiles={props.onPasteFiles} onStart={props.onStart} onVoice={props.onVoice} />}
