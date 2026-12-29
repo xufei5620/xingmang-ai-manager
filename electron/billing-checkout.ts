@@ -4,6 +4,7 @@ import type { NewApiSubscriptionCheckout, NewApiTopupInfo } from './new-api-clie
 import { resolvePaymentQrMethod, type PaymentQrReceipt } from './payment-qr-page'
 import {
   PaymentCheckoutRejected,
+  assertUntrackedQrActive,
   paymentFormLimits,
   paymentQrLimits,
   validatePaymentForm,
@@ -84,6 +85,7 @@ async function openCheckout(
       }
     }
     if (!paymentWindow.openQrCode) throw new PaymentCheckoutRejected('当前版本不支持二维码支付')
+    assertUntrackedQrActive(validated)
     await paymentWindow.openQrCode(receipt ? { ...validated, receipt } : validated, parent)
   } else {
     throw new PaymentCheckoutRejected('支付结果类型不支持')

@@ -15,6 +15,7 @@ import { classifyNetworkFailure } from './network-failure'
 import type { NewApiPaymentForm, NewApiTopupInfo, NewApiTopupOrderStatus } from './new-api-client'
 import { createPaymentOrderStatusReader } from './payment-status-reader'
 import { RealmAccountError } from './realm-account'
+import type { RelayTopupCheckout } from './relay-backend'
 import {
   PaymentCheckoutRejected,
   applyPageProxyMode,
@@ -817,7 +818,7 @@ describe('authenticated payment order monitoring', () => {
         minTopup: 1, amountOptions: [1], discounts: {}, topupLink: null, creditMultiplier: 1, rechargeFeeRate: 0,
         paymentMethods: [{ name: '支付宝', type: 'alipay', provider: 'epay', currency: 'CNY', color: null, icon: null, minTopup: 1 }],
       }),
-      createTopupPayment: vi.fn(async () => ({ kind: 'qrcode' as const, ...qr })),
+      createTopupPayment: vi.fn(async (): Promise<RelayTopupCheckout> => ({ kind: 'qrcode', ...qr })),
       getTopupOrderStatus: vi.fn<() => Promise<NewApiTopupOrderStatus>>()
         .mockReturnValueOnce(pending.promise).mockRejectedValue(new Error('offline')),
       getBalance: vi.fn(async () => ({ quota: 2, usedQuota: 0, quotaPerUnit: 1, quotaDisplayType: 'USD', usdExchangeRate: 7, displayAmount: 2 })),
@@ -837,14 +838,33 @@ describe('authenticated payment order monitoring', () => {
     harness.onTerminalState.mockImplementation(event => billing.onPaymentTerminal(event))
     if (!billing.paymentService) throw new Error('payments are off')
     const onSettled = vi.fn()
+    const notify = vi.fn()
     const page = createPaymentController({
       payments: billing.paymentService, dismissed: new Map(), readBalance: async () => 2,
-      closePaymentWindow: billing.service.topup.closePaymentWindow, notify: vi.fn(), onKept: vi.fn(), onSettled,
+      closePaymentWindow: billing.service.topup.closePaymentWindow, notify, onKept: vi.fn(), onSettled,
     })
     const disconnect = page.connect()
     const pay = () => page.place(() => billing.service.topup.createTopupPayment({ amount: 1, paymentMethod: 'alipay' }))
-    return { client, harness, billing, page, disconnect, pay, onSettled, readStatus, qr, pending }
+    return { client, harness, billing, page, disconnect, pay, onSettled, notify, readStatus, qr, pending }
   }
+
+  it('asks the customer to check the order instead of reporting an expired unnumbered QR as open', async () => {
+    const { client, harness, billing, page, disconnect, pay, notify, readStatus, qr } =
+      expiringQrCheckout({ read: async () => [], write: async () => undefined })
+    try {
+      client.createTopupPayment.mockResolvedValueOnce({ kind: 'qrcode', ...qr, tradeNo: null, expiresAt: new Date().toISOString() })
+      await pay()
+      expect(notify).toHaveBeenCalledExactlyOnceWith('无法打开付款页面，请先查看订单状态。')
+      expect(harness.createWindow).not.toHaveBeenCalled()
+      expect(harness.onTerminalState).not.toHaveBeenCalled()
+      expect(readStatus).not.toHaveBeenCalled()
+      expect(page.getState()).toMatchObject({ placing: false, open: false, payment: null })
+    } finally {
+      disconnect()
+      billing.dispose()
+      harness.controller.destroy()
+    }
+  })
 
   it.each(['before', 'after'])('shows the authenticated receipt once when the customer retries %s the reply that crossed QR expiry', async retry => {
     vi.setSystemTime(new Date('2026-12-26T10:00:00Z'))
@@ -1164,6 +1184,37 @@ describe('authenticated payment order monitoring', () => {
     expect(harness.onTerminalState).toHaveBeenLastCalledWith({ status: 'success', tradeNo: 'sub2-qr-1' }, afterClose)
   })
 
+  it.each(['image', 'proxy', 'load'])('does not claim an unnumbered QR opened when it expires during %s preparation', async step => {
+    const reader = vi.fn()
+    const harness = createHarness(undefined, '', { createOrderStatusReader: reader })
+    const started = deferred<void>()
+    const pending = deferred<undefined>()
+    const pause = () => {
+      started.resolve()
+      return pending.promise
+    }
+    if (step === 'image') vi.mocked(QRCode.toDataURL).mockImplementationOnce(async () => {
+      await pause()
+      return 'data:image/png;base64,AA=='
+    })
+    else if (step === 'proxy') harness.session.setProxy.mockImplementationOnce(pause)
+    else harness.window.loadURL.mockImplementationOnce(pause)
+    const expiresAt = new Date(Date.now() + 200).toISOString()
+    const opening = harness.controller.openQrCode({ ...qrPayment(), tradeNo: null, expiresAt })
+    const result = opening.catch((error: unknown) => error)
+    await started.promise
+    await vi.advanceTimersByTimeAsync(200)
+    pending.resolve(undefined)
+    const error = await result
+    expect(error).toBeInstanceOf(Error)
+    expect(error).toMatchObject({ message: expect.stringMatching(/付款码已过期.*核对.*订单/) })
+    expect(reader).not.toHaveBeenCalled()
+    expect(harness.controller.isOpen()).toBe(false)
+    expect(harness.window.show).not.toHaveBeenCalled()
+    if (step === 'image') expect(harness.createWindow).not.toHaveBeenCalled()
+    if (step !== 'load') expect(harness.window.loadURL).not.toHaveBeenCalled()
+  })
+
   it('does not load a QR page that expired during proxy setup', async () => {
     const harness = createHarness()
     const expiry = Date.now() + 125
@@ -1300,6 +1351,53 @@ describe('authenticated payment order monitoring', () => {
 
 describe('payment page opening', () => {
   beforeEach(() => vi.useFakeTimers())
+
+  it.each(['proxy', 'load'])('returns on close during a stalled %s and keeps following the same order once', async step => {
+    const reader = vi.fn(async (): Promise<NewApiTopupOrderStatus> => 'success')
+    const harness = createHarness(undefined, '', { createOrderStatusReader: () => reader })
+    const started = deferred<void>()
+    const pending = deferred<undefined>()
+    const pause = () => {
+      started.resolve()
+      return pending.promise
+    }
+    if (step === 'proxy') harness.session.setProxy.mockImplementationOnce(pause)
+    else harness.window.loadURL.mockImplementationOnce(pause)
+    const settled = vi.fn()
+    const opening = harness.controller.open(paymentForm()).then(settled)
+    await started.promise
+    harness.controller.close()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(settled).toHaveBeenCalledOnce()
+    expect(harness.onTerminalState).toHaveBeenCalledExactlyOnceWith(
+      { status: 'closed', tradeNo: 'XM-20260815-1', confirming: true }, inWindow,
+    )
+    pending.reject(new Error('ERR_ABORTED'))
+    await opening
+    await vi.advanceTimersByTimeAsync(5_000)
+    if (step === 'proxy') expect(harness.window.loadURL).not.toHaveBeenCalled()
+    expect(harness.window.show).not.toHaveBeenCalled()
+    expect(reader).toHaveBeenCalledOnce()
+    expect(harness.onTerminalState).toHaveBeenCalledTimes(2)
+    expect(harness.onTerminalState).toHaveBeenLastCalledWith({ status: 'success', tradeNo: 'XM-20260815-1' }, afterClose)
+  })
+
+  it('keeps a close with confirmation authoritative when navigation aborts in the same turn', async () => {
+    const harness = createHarness(undefined, '', { createOrderStatusReader: () => async () => 'success' })
+    const load = deferred<void>()
+    harness.window.loadURL.mockReturnValueOnce(load.promise)
+    const opening = harness.controller.open(paymentForm())
+    await vi.advanceTimersByTimeAsync(0)
+    expect(harness.window.loadURL).toHaveBeenCalledOnce()
+    load.reject(new Error('ERR_ABORTED'))
+    harness.window.close()
+    await expect(opening).resolves.toBeUndefined()
+    expect(harness.onTerminalState).toHaveBeenCalledExactlyOnceWith(
+      { status: 'closed', tradeNo: 'XM-20260815-1', confirming: true }, inWindow,
+    )
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(harness.onTerminalState).toHaveBeenLastCalledWith({ status: 'success', tradeNo: 'XM-20260815-1' }, afterClose)
+  })
 
   it('counts the page as opened once the main frame commits, ignoring a late load failure', async () => {
     const load = deferred<void>()

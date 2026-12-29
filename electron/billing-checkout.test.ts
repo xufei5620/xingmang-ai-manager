@@ -2,7 +2,7 @@ import type { BrowserWindow } from 'electron'
 import fc from 'fast-check'
 import { describe, expect, it, vi } from 'vitest'
 import { openSubscriptionCheckout, openTopupCheckout, resolveTopupReceipt, type BillingPaymentWindow } from './billing-checkout'
-import { PaymentCheckoutRejected } from './payment-window'
+import { PaymentCheckoutRejected, toCustomerPaymentError } from './payment-window'
 
 vi.mock('electron', () => ({ BrowserWindow: vi.fn() }))
 
@@ -65,6 +65,20 @@ describe('billing checkout', () => {
       flow === 'topup' ? { opened: true, tradeNo: form.tradeNo } : { opened: true, ...metadata },
     )
     expect(window.openQrCode).toHaveBeenCalledExactlyOnceWith({ ...metadata, code: qr.code, priceUnknown: true }, parent)
+  })
+
+  it.each(['topup', 'subscription'])('rejects an expired %s QR without an order to confirm before opening a window', async (flow) => {
+    const open = flow === 'topup' ? openTopupCheckout : openSubscriptionCheckout
+    const window = windowStub()
+    const expiresAt = new Date(0).toISOString()
+    for (const tradeNo of [null, '', '   ']) {
+      const result = open({ ...qr, expiresAt, tradeNo }, window).catch(error => { throw toCustomerPaymentError(error) })
+      await expect(result).rejects.toThrow(/付款码已过期.*核对.*订单/)
+    }
+    expectNoWindow(window)
+    await expect(open({ ...qr, tradeNo: null, expiresAt: null }, window)).resolves.toMatchObject({ opened: true, tradeNo: null })
+    await expect(open({ ...qr, expiresAt }, window)).resolves.toMatchObject({ opened: true, tradeNo: qr.tradeNo })
+    expect(window.openQrCode).toHaveBeenCalledTimes(2)
   })
 
   it('shows only the credit worked out here, never one the backend put into the checkout', async () => {
