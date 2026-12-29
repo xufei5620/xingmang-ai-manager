@@ -4,6 +4,7 @@ import { InstallBar, SwitchedProviderBar } from './InstallBar'
 import { InstallMark } from './InstallMark'
 import { InstallOthersStrip } from './InstallOthersStrip'
 import { PendingConversation, type PendingConversationProps } from './PendingConversation'
+import { readSendFailure } from './pending-send'
 import type { InstallActions, InstallTarget } from './types'
 import { describeKept, placeNotice } from '../upgrade/UpgradeNotice'
 
@@ -111,6 +112,20 @@ describe('install bar', () => {
 })
 
 describe('waiting conversation', () => {
+  it.each([
+    ['CHAT_ALLOWANCE_LIMIT', '对话密钥', '额度'],
+    ['SUBSCRIPTION_LIMIT', '订阅', '扣费方式'],
+    ['MODEL_TEMPORARILY_UNAVAILABLE', '模型暂时不可用', '换一个模型'],
+    ['TOOL_NOT_CONFIGURED', '未完成配置', 'AI 智能体'],
+  ])('explains a pending %s without suggesting a wallet recharge', (failureCode, reason, step) => {
+    for (const actionHint of ['none', 'topup'] as const) {
+      const failure = readSendFailure({ phase: 'dispatch-failed', failureCode, actionHint })
+      const html = renderConversation({ install: { status: 'ready' }, message: { text: '生成周报', attachments: [], failure }, onRecharge: nothing })
+      for (const text of ['生成周报', '未发送', reason, step, '>重新发送<']) expect(html).toContain(text)
+      expect(html).not.toMatch(/服务暂时不可用|余额不足|充值|自动发送/)
+    }
+  })
+
   it('says the waiting message will not survive a restart', () => {
     const html = renderConversation({ install: { status: 'restart' } })
     expect(html).toContain('待发送的内容会放回首页输入框')

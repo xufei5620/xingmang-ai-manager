@@ -8,6 +8,7 @@ import {
 import { AiAnswerCutOffError, aiAnswerCutOffMessages } from './ai-answer-cut-off'
 import { ChatKeyQuotaExhaustedError, type ChatCredentialCoordinator } from './chat-credential-coordinator'
 import { networkFailureMessages } from './network-failure'
+import { ChatKeyDisabledError, chatKeyDisabledMessage } from './new-api-client'
 import { relayQuotaFailureMessages } from './relay-quota-failure'
 
 const encoder = new TextEncoder()
@@ -223,6 +224,26 @@ describe('AI chat streaming service', () => {
     expect(events).toEqual([expect.objectContaining({ type: 'error', code: 'model-unavailable' })])
   })
 
+  it.each([
+    ['模型查询失败，服务返回 403：用户额度不足', 'upstream-http-error', '这个模型暂时用不了，换一个模型试试', 'unavailable'],
+    ['模型查询失败，服务返回 403：上游返回用户额度不足 private', 'upstream-http-error', '这个模型暂时用不了，换一个模型试试', 'unavailable'],
+    ['模型查询失败，服务返回 403：API_KEY_EXPIRED', 'upstream-http-error', relayQuotaFailureMessages.keyInvalid, 'keyInvalid'],
+    ['模型查询失败，服务返回 403：无权访问 private 分组', 'model-unavailable', '当前账号不能使用这个分组，请换一个分组或模型后重试。', null],
+    ['当前 API Key 没有返回可用模型', 'model-unavailable', '当前模型不在所选分组的可用列表中，请刷新后重新选择', null],
+  ] as const)('keeps model probe refusals safe before either paid path: %s', async (detail, code, message, quota) => {
+    const coordinator = credentialCoordinator()
+    vi.mocked(coordinator.resolveCredential).mockRejectedValue(new Error(detail))
+    const events: AiChatStreamEvent[] = []
+    const fetchImpl = vi.fn<TestFetch>()
+    const service = createAiChatService({ credentialCoordinator: coordinator, fetchImpl, emit: (_sender, event) => events.push(event) })
+    service.start(startInput())
+    await service.whenIdle()
+    expect(events).toEqual([expect.objectContaining({ type: 'error', code, message })])
+    await expect(service.completeOnce(startInput())).rejects.toMatchObject({ code, message, quota, answered: false })
+    expect(fetchImpl).not.toHaveBeenCalled()
+    expect(coordinator.resolveCredential).toHaveBeenCalledTimes(2)
+  })
+
   it('says the chat key\'s own cap is used up instead of the generic preparation failure', async () => {
     const events: AiChatStreamEvent[] = []
     const fetchImpl = vi.fn<TestFetch>()
@@ -239,6 +260,17 @@ describe('AI chat streaming service', () => {
 
     expect(fetchImpl).not.toHaveBeenCalled()
     expect(events).toEqual([expect.objectContaining({ type: 'error', code: 'key-quota-exhausted', message: relayQuotaFailureMessages.keyLimit })])
+  })
+
+  it('never promises to replace a key the customer disabled', async () => {
+    const coordinator = credentialCoordinator()
+    const stopped = new ChatKeyDisabledError()
+    stopped.message += ' private'
+    vi.mocked(coordinator.resolveCredential).mockRejectedValue(stopped)
+    const fetchImpl = vi.fn<TestFetch>()
+    const service = createAiChatService({ credentialCoordinator: coordinator, fetchImpl, emit: vi.fn() })
+    await expect(service.completeOnce(startInput())).rejects.toMatchObject({ message: chatKeyDisabledMessage, quota: null, answered: false })
+    expect(fetchImpl).not.toHaveBeenCalled()
   })
 
   it('coalesces nearby chunks on the configured batching interval', async () => {

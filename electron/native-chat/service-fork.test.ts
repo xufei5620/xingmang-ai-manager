@@ -2,10 +2,12 @@ import { lstatSync, mkdirSync, renameSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { readCodexTurn } from './history/codex'
+import { buildHistoryPathScope } from './history/transcript'
 import type { ServiceProviderId } from './service-model'
 import { account, cleanUpServices, fixture } from './service.test-support'
 import { take } from './service-scope'
-import { NativeChatAdapterError } from './types'
+import { mapErrorToNativeChatError, NativeChatAdapterError, toChatUiError } from './types'
 
 afterEach(cleanUpServices)
 
@@ -213,6 +215,109 @@ async function occupied(pickProject = false) {
 }
 
 describe('continuing a busy Codex conversation', () => {
+  const balance = mapErrorToNativeChatError({
+    statusCode: 403, error: { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' },
+  }, { quotaContext: { siteId: 'xm' } })
+  const allowance = mapErrorToNativeChatError({ code: 'CHAT_ALLOWANCE_LIMIT' }, { quotaContext: { siteId: 'xm', keyTail: '9Ab2' } })
+  const network = mapErrorToNativeChatError({ code: 'NETWORK_ERROR' })
+
+  function nativeTurn(id: string, status: 'interrupted' | 'completed' | 'failed' = 'interrupted') {
+    return readCodexTurn({
+      id, status, startedAt: 1_700_000_000,
+      items: [
+        { type: 'userMessage', id: 'u', content: [{ type: 'text', text: '同样的问题' }] },
+        ...(status === 'completed' ? [{ type: 'agentMessage', id: 'a', text: '已经做完' }] : []),
+      ],
+    }, buildHistoryPathScope(['/project'], '/home')).messages
+  }
+
+  async function forkFailed(error: typeof balance) {
+    const messages = nativeTurn('private-native-id')
+    const f = fixture({ scriptsByRequestId: {
+      first: { turnId: 'private-native-id', deltas: error === network ? ['已经开始'] : [], emitTurnFailed: error },
+      unsent: { turnId: 'new-turn', deltas: ['已经做完'] },
+    } }, {
+      history: async () => ({ ok: true, data: { messages, hasEarlier: false, nextBeforeMessageId: null, incomplete: false, title: null, modelId: null, updatedAt: null } }),
+    })
+    const conversationId = await f.create()
+    take(await f.send(conversationId))
+    await f.idle()
+    const [original] = (await f.store.read(account)).conversations
+    expect(original.lastStopRequestSent).toBe(true)
+    f.hasForwarded.mockReturnValue(false)
+    f.beginTurn.mockImplementationOnce(async () => {
+      f.operations.at(-1)!.setOpenError(new NativeChatAdapterError('CONVERSATION_IN_USE', 'busy'))
+    })
+    expect(await f.send(conversationId, 'unsent')).toMatchObject({ error: { code: 'CONVERSATION_IN_USE' } })
+    const fork = () => f.chat.forkConversationToCli({ conversationId })
+    const result = take(await fork())
+    if (!result.forked) throw new Error('missing copy')
+    const id = result.forkedSessionRef
+    expect(take(await fork())).toEqual(result)
+    const saved = (await f.store.read(account)).conversations
+    expect(saved).toEqual([original, expect.objectContaining({ conversationId: id, activeTurnId: null, receipts: [] })])
+    expect(JSON.stringify(saved[1])).not.toContain('private-native-id')
+    expect(JSON.stringify(saved[1])).not.toContain(original.receipts[0].digest)
+    expect(await f.send(id, 'first')).toMatchObject({ error: { code: 'SEND_UNCONFIRMED' } })
+    expect(f.operations.flatMap(op => op.getCalls().sendMessage)).toHaveLength(1)
+    return { f, id, conversationId, messages, fork }
+  }
+
+  it.each([
+    [balance, 'insufficient-balance', false],
+    [allowance, null, false],
+    [network, 'network-disconnected', true],
+  ] as const)('keeps the matched historical %s and its dispatch warning on a copy after restart', async (error, reason, progress) => {
+    const { f, id, conversationId } = await forkFailed(error)
+    const ending = {
+      turnId: 'private-native-id', requestSent: true, hasProgress: progress,
+      ...(error === network ? { stopReason: reason } : { status: 'failed', failure: toChatUiError(error) }),
+    }
+    const detail = await f.read(id)
+    expect(detail.messages.at(-1)).toMatchObject(ending)
+    expect(detail).toMatchObject({ lastStopReason: reason, lastStopHasProgress: progress, lastStopRequestSent: true })
+    take(await f.chat.removeConversation({ conversationId }))
+    await f.chat.dispose()
+    const again = f.build()
+    const opened = take(await again.getConversation({ conversationId: id, limit: 1 }))
+    expect(opened.messages).toMatchObject([ending])
+    expect(take(await again.listConversations()).items).toMatchObject([{
+      lastStopReason: reason, lastStopHasProgress: progress, lastStopRequestSent: true,
+    }])
+  })
+
+  it.each([balance, network])('never moves a copied %s to another turn or over a real answer', async error => {
+    const { f, id, messages, fork } = await forkFailed(error)
+    messages.push(...nativeTurn('other'))
+    const other = await f.read(id)
+    expect(other.messages.at(-1)).toEqual(messages.at(-1))
+    expect(other).toMatchObject({ runState: 'idle', lastStopReason: null, lastStopRequestSent: false })
+    expect(other.messages[1]).toMatchObject({ turnId: 'private-native-id', requestSent: true })
+    messages.splice(0, messages.length, ...nativeTurn('private-native-id', 'completed'))
+    const completed = take(await f.build().getConversation({ conversationId: id }))
+    expect(completed.messages).toEqual(messages)
+    expect(completed).toMatchObject({ runState: 'idle', lastStopReason: null, lastStopRequestSent: false })
+    take(await f.send(id, 'unsent'))
+    await f.idle()
+    expect(await fork()).toMatchObject({ error: { code: 'BACKEND_GUARD_BLOCKED' } })
+    messages.splice(0, messages.length, ...nativeTurn('private-native-id'), ...nativeTurn('new-turn', 'completed'))
+    const later = take(await f.build().getConversation({ conversationId: id }))
+    expect(later.messages[1]).toMatchObject({ turnId: 'private-native-id', requestSent: true })
+    expect(later.messages.at(-1)).toEqual(messages.at(-1))
+    expect(later).toMatchObject({ runState: 'idle', lastStopReason: null, lastStopRequestSent: false })
+  })
+
+  it('uses a proven tool exit over a generic failure, keeping the warning on its own turn', async () => {
+    const { f, id, messages } = await forkFailed(mapErrorToNativeChatError({ code: 'TOOL_EXITED' }))
+    messages.splice(0, messages.length, ...nativeTurn('private-native-id', 'failed'))
+    expect(messages.at(-1)?.failure).toBeDefined()
+    const detail = await f.read(id)
+    expect(detail.messages.at(-1)).toMatchObject({ stopReason: 'tool-exited', requestSent: true, hasProgress: false })
+    // The transcript chooses the failure code ahead of the reason when both exist.
+    expect(detail.messages.at(-1)?.failure).toBeUndefined()
+    expect(detail).toMatchObject({ lastStopReason: 'tool-exited', lastStopRequestSent: true })
+  })
+
   it.each([false, true])('resumes copied history even when the original first receipt was lost (restart: %s)', async restart => {
     const prior = { messageId: 'prior', turnId: 'first-turn', role: 'user', content: '已有的前文', status: 'completed', createdAt: '2026-12-26T00:00:00.000Z' } as const
     const f = fixture({ scriptsByRequestId: { first: { rejectWith: new Error('lost reply') } } }, {

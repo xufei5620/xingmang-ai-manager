@@ -13,13 +13,14 @@ import type {
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatFolders, NativeChatProjectTarget, PreparedProject } from './service-folders'
-import type { IndexedConversation, NativeChatIndex, NativeChatIndexStore, ServicePreferences, ServiceProviderId } from './service-model'
+import type { ChatInheritedStop, IndexedConversation, NativeChatIndex, NativeChatIndexStore, ServicePreferences, ServiceProviderId } from './service-model'
 import { settleStaleTurn } from './service-receipts'
 import { checkFields, describeUnsent, reject, ServiceFault, take, validId, type ChatScope } from './service-scope'
 import { newRoom, type ChatRoom, type ChatRooms } from './service-rooms'
 import type { NativeChatDrafts } from './service-drafts'
 import type { NativeChatQuestionLog } from './service-question-log'
 import { dropOldConversations, inheritedRequests } from './service-index-tidy'
+import { nativeChatIndexLimits } from './service-index-codec'
 import { customerTitle, titleOf } from './service-text'
 import type { ConversationForkSource } from './service-turns'
 
@@ -103,6 +104,27 @@ function lastTurnAnswered(room: ChatRoom): boolean {
   return false
 }
 
+function inheritedStops(record: IndexedConversation): ChatInheritedStop[] {
+  const stops = [...record.inheritedStops ?? []]
+  const sourceId = record.conversationId
+  for (const receipt of record.receipts) {
+    if (receipt.status === 'pending') continue
+    const { turnId, quota, nativeTurnDigest } = receipt
+    if (quota && 'turn' in quota.match) {
+      const { failure, hasProgress, requestSent } = quota
+      stops.push({ sourceId, turnId, nativeTurnDigest: quota.match.turn, failure, hasProgress, requestSent })
+    } else if (receipt === record.receipts.at(-1) && nativeTurnDigest) {
+      // The summary belongs only to the last local send. Older indexes can
+      // have a dispatch warning without reliable evidence for a wallet notice.
+      const reason = record.lastStopReason === 'insufficient-balance' ? null : record.lastStopReason
+      if (reason || record.lastStopRequestSent) stops.push({
+        sourceId, turnId, nativeTurnDigest, reason, hasProgress: record.lastStopHasProgress, requestSent: record.lastStopRequestSent,
+      })
+    }
+  }
+  return stops.slice(-nativeChatIndexLimits.inheritedStops)
+}
+
 export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversationSummary {
   const r = room.record
   const live = room.live
@@ -110,6 +132,9 @@ export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversatio
   // Once history is open it may end with a different turn, e.g. one completed in the tool itself.
   const quota = r.receipts.at(-1)?.quota
   const last = room.messages.at(-1)
+  // A fork has no local send yet. Only the matched end of its native history
+  // can speak for the last turn, which the other writer may have completed.
+  const inherited = r.inheritedStops && !r.receipts.length && last?.requestSent !== undefined ? last : undefined
   // An individual step cannot confirm a quota failure. A work-only turn
   // interrupted outside billing can still have made progress before disconnect.
   const lastStopHasProgress = r.lastStopHasProgress || (!r.activeTurnId && last?.hasProgress === true
@@ -136,8 +161,8 @@ export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversatio
     contextUsage: live?.stream.usage() ?? room.usage,
     activeTurnId: live?.turnId ?? null, hasPendingRequest: !!pending, ...(pending ? { pendingRequestKind: pending.kind } : {}),
     pinned: r.pinned, ...(r.preview ? { lastMessagePreview: r.preview } : {}),
-    runState: live ? live.stopping ? 'stopping' : pending ? 'awaiting-answer' : 'running' : room.failed || confirmed ? 'failed' : 'idle',
-    lastStopReason, lastStopHasProgress, lastStopRequestSent: r.lastStopRequestSent,
+    runState: live ? live.stopping ? 'stopping' : pending ? 'awaiting-answer' : 'running' : room.failed || confirmed || inherited?.failure ? 'failed' : 'idle',
+    lastStopReason: inherited?.stopReason ?? lastStopReason, lastStopHasProgress, lastStopRequestSent: inherited?.requestSent ?? r.lastStopRequestSent,
     nativeAppAccess: {
       canForkToCli: false, canOpenNativeDesktopApp: false, storageDirectoryKind: 'unverified',
       nativeDesktopVisibility: 'unverified', nativeCliResumeVisibility: 'unverified',
@@ -292,6 +317,11 @@ export function createConversations({
         titleSource: nativeSessionId ? 'message' : original.titleSource, pinned: false,
         receipts: [], retiredRequests: inheritedRequests(original), activeTurnId: null,
         lastStopReason: null, lastStopHasProgress: false, lastStopRequestSent: false,
+      }
+      delete record.inheritedStops
+      if (original.providerId === 'codex' && nativeSessionId) {
+        const stops = inheritedStops(original)
+        if (stops.length) record.inheritedStops = stops
       }
       if (prepared) delete record.fileChangeProofs
       dropped = await store.update(lease, draft => {

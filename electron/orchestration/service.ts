@@ -3,7 +3,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { readDirectoryEntries } from '../bounded-directory'
 import { copyBoundedFileExclusive } from '../bounded-file'
-import { CHAT_CONVERSATION_IN_USE_MESSAGE, CHAT_MODEL_UNAVAILABLE_MESSAGE, CHAT_PERMISSION_MODES, type ChatPermissionMode } from '../ui-bridge/core/chat-contract'
+import { CHAT_PERMISSION_MODES, type ChatPermissionMode } from '../ui-bridge/core/chat-contract'
 import type { TaskChangeRecorder, TaskReviewRunner } from '../task-rollback'
 import type { PagePictureMaker } from '../group-chat/page-picture'
 import type { TaskRollbackDomainService } from '../ui-bridge/core/task-rollback-contract'
@@ -50,7 +50,7 @@ import {
   type StoredTeamwork,
 } from './state'
 import { createTeamworkStore, type TeamworkStore } from './store'
-import { buildSnapshot, buildTeamSummary, canWork, describeDenial, describePlanFailure, findArtifact, findStartBlock, primaryTaskId, resolveTeamStatus, usesBalance, type OpenRequests } from './view'
+import { buildSnapshot, buildTeamSummary, canWork, describeDenial, describeInterruption, describePlanFailure, findArtifact, findStartBlock, primaryTaskId, resolveTeamStatus, usesBalance, type OpenRequests } from './view'
 
 const unclosedNotice = '未能确认程序已完全停止，继续前请先查看文件。'
 const maximumListedFiles = 200
@@ -900,7 +900,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
   }
 
   async function finishWithoutCoordinator(team: StoredTeamwork, round: StoredRound, kind: AgentFailureKind): Promise<void> {
-    const reason = kind === 'model-unavailable' ? CHAT_MODEL_UNAVAILABLE_MESSAGE : kind === 'conversation-in-use' ? CHAT_CONVERSATION_IN_USE_MESSAGE : null
+    const reason = kind === 'model-unavailable' || kind === 'conversation-in-use' || kind === 'tool-not-configured'
+      || kind === 'subscription-limit' || kind === 'chat-allowance-limit' ? describeInterruption(kind, false) : null
     // 汇总失败时沿用各项的摘要，把原因另记进对话。
     if (reason && (round.purpose === 'summary' || (round.purpose === 'plan' && kind === 'conversation-in-use'))) addEntry(team, { kind: 'notice', icon: 'kept', text: reason })
     if (round.purpose === 'plan') {
@@ -916,10 +917,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       await pump(team)
       return
     } else if (round.purpose === 'summary') {
+      if (kind === 'insufficient-balance') addEntry(team, { kind: 'notice', icon: 'kept', text: '余额不足，主 AI 未能汇总，已保留各项结果。' })
       await finishTeam(team, [])
       return
     } else if (round.purpose === 'extra-review') {
-      await recordExtraReview(team, round, 'failed', reason ?? '检查没有完成，请稍后重试。')
+      await recordExtraReview(team, round, 'failed', kind === 'insufficient-balance' ? '余额不足，检查未完成。请充值后重新检查。' : reason ?? '检查没有完成，请稍后重试。')
     }
     await commit(team)
   }

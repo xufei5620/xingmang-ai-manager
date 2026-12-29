@@ -110,8 +110,8 @@ button.teamwork-trace:hover { background: var(--fill); color: var(--ink); }
 .teamwork-text-result > header { position: sticky; top: 0; display: flex; align-items: center; gap: 10px; padding: 12px 0; margin-bottom: 12px; border-bottom: 1px solid var(--line); background: var(--card); }
 .teamwork-text-result > header b { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .teamwork-text-result .teamwork-text { user-select: text; tab-size: 4; }
-.teamwork-text-result .markdown { user-select: text; }
-.teamwork-text-result:has(.markdown) > header { z-index: 3; }
+.teamwork-text-result[data-format='markdown'] { user-select: text; }
+.teamwork-text-result[data-format='markdown'] > header { z-index: 3; user-select: none; }
 .teamwork-link-dialog { padding: 28px 28px 24px; }
 .teamwork-link-dialog p { margin-top: 10px; line-height: 1.6; color: var(--ink-2); }
 .teamwork-link-address { margin-top: 14px; padding: 10px 12px; max-height: 25cqb; overflow: auto; border-radius: 10px; background: var(--fill); overflow-wrap: anywhere; user-select: text; line-height: 1.6; }

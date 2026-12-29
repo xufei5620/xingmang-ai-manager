@@ -224,6 +224,7 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
         onOpenFile={(path) => version && props.onOpenVersionFile(groupId, version, path)}
         onStop={() => props.onStop(groupId, member.providerId)}
         onResume={() => resume(providerId)}
+        onRecharge={props.onRecharge}
         onShowRequest={() => {
           // 要答的那张卡片在下面，全屏时被盖着点不到，先退出来。
           onZoom(null)
@@ -234,7 +235,7 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
     )
   }
 
-  const roundList = <GroupChatRounds group={group} covered={covered} positions={positions} answersOf={props.answersOf} onCopy={props.onCopy} onStop={(providerId) => props.onStop(groupId, providerId)} onResume={resume} onShowRequest={setPromptId} />
+  const roundList = <GroupChatRounds group={group} covered={covered} positions={positions} answersOf={props.answersOf} onCopy={props.onCopy} onStop={(providerId) => props.onStop(groupId, providerId)} onResume={resume} onRecharge={props.onRecharge} onShowRequest={setPromptId} />
 
   if (isPreparing(group)) return <PreparingGroup group={group} inspection={props.inspection} onCancel={() => props.onCancelStart(groupId)} />
 

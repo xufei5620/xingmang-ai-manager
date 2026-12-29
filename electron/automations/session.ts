@@ -13,7 +13,7 @@ import { createTaskScheduler, type DueTask, type DueTaskOutcome, type TaskSchedu
 import { AutomationStoreError } from './account-file'
 import { isStoredRun, isStoredTask, pruneRuns, type AutomationState, type AutomationStore, type StoredRun, type StoredTask } from './store'
 import {
-  AUTOMATION_LIMITS,
+  AUTOMATION_LIMITS, AUTOMATION_QUOTA_FAILURE_MESSAGES,
   type AutomationErrorCode, type AutomationFailureReason, type AutomationFolder, type AutomationRunView,
   type AutomationTaskDraft, type AutomationTaskView,
 } from '../ui-bridge/core/automation-contract'
@@ -313,6 +313,7 @@ export function createAutomationSession(
     else if (run.status === 'unconfirmed') notify(run, 'failed', describeAutomationPause(run))
     else if (run.failureReason === 'conversation-in-use') notify(run, 'failed', CHAT_CONVERSATION_IN_USE_MESSAGE)
     else if (run.failureReason === 'model-unavailable') notify(run, 'failed', CHAT_MODEL_UNAVAILABLE_MESSAGE)
+    else if (run.failureReason === 'chat-allowance-limit' || run.failureReason === 'subscription-limit') notify(run, 'failed', AUTOMATION_QUOTA_FAILURE_MESSAGES[run.failureReason])
     else notify(run, 'failed', run.failureReason === 'insufficient-balance' ? '余额不足，未完成' : '未完成')
   }
 

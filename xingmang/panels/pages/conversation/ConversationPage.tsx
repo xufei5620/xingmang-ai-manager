@@ -18,7 +18,7 @@ import { writeLateAnswer, type QuestionResponse } from './question-draft'
 import { mergeQuestionRecords, type QuestionLogEntry } from './question-log'
 import { QuestionCard } from './QuestionCard'
 import type { NoticeActionId } from './stop-notice'
-import { Shimmer, StopCard, TurnView, type StopProgress, type TranscriptActions } from './TranscriptView'
+import { Shimmer, StopCard, TurnView, type StopProgress, type TranscriptActions, type TranscriptProviderInfo } from './TranscriptView'
 import { groupTurns } from './transcript'
 import { useTranscriptScroll } from './use-transcript-scroll'
 import { WorkPanel } from './WorkPanel'
@@ -216,7 +216,7 @@ function RetryNote({ retry, onResend, disabled }: { retry: RetryControls; onRese
   )
 }
 
-function Outgoing({ message, providerName, providerLogo, modelName, canFork, canChooseFolder, inDefaultWorkspace, movingFolder, onResend, onNoticeAction, retry, disabled, ...progress }: { message: OutgoingMessage; providerName: string; providerLogo: ConversationComposerProps['provider']['logo']; modelName?: string; canFork: boolean; canChooseFolder: boolean; inDefaultWorkspace: boolean; movingFolder?: boolean; onResend(): void; onNoticeAction: TranscriptActions['onNoticeAction']; retry?: RetryControls; disabled: boolean } & StopProgress) {
+function Outgoing({ message, providerName, providerLogo, modelName, canChangeModel, canCompact, canFork, canChooseFolder, inDefaultWorkspace, movingFolder, onResend, onNoticeAction, retry, disabled, ...progress }: { message: OutgoingMessage; canFork: boolean; canChooseFolder: boolean; inDefaultWorkspace: boolean; movingFolder?: boolean; onResend(): void; onNoticeAction: TranscriptActions['onNoticeAction']; retry?: RetryControls; disabled: boolean } & TranscriptProviderInfo & StopProgress) {
   const { status, text, attachments } = message
   return (
     <div className="conversation-turn">
@@ -227,7 +227,7 @@ function Outgoing({ message, providerName, providerLogo, modelName, canFork, can
         <AssistantRow logo={providerLogo}>
           {status.kind === 'sending'
             ? <Shimmer>正在启动 {providerName}</Shimmer>
-            : <StopCard cause={{ code: status.code, customerMessage: status.customerMessage, unsent: true, canFork: disabled ? undefined : canFork, canChooseFolder, hasReplacement: message.hasReplacement, checkingFolder: message.checkingFolder, inDefaultWorkspace, movingFolder, hasProgress: false, providerName, modelName }} onAction={onNoticeAction} {...progress} />}
+            : <StopCard cause={{ code: status.code, customerMessage: status.customerMessage, unsent: true, canFork: disabled ? undefined : canFork, canChooseFolder, hasReplacement: message.hasReplacement, checkingFolder: message.checkingFolder, inDefaultWorkspace, movingFolder, hasProgress: false, providerName, modelName, canChangeModel, canCompact }} onAction={onNoticeAction} {...progress} />}
         </AssistantRow>
       )}
     </div>
@@ -274,7 +274,8 @@ export function ConversationPage(props: ConversationPageProps) {
   const changes = useMemo(() => collectChanges(detail?.messages ?? []), [detail?.messages])
   const { provider } = composer
   const modelName = provider.models.find(({ id }) => id === (detail?.modelId ?? composer.selection.modelId))?.name
-  const identity = { providerName: provider.name, providerLogo: provider.logo, modelName }
+  const canChangeModel = provider.models.length > 0
+  const identity = { providerName: provider.name, providerLogo: provider.logo, modelName, canChangeModel, canCompact: !!composer.onCompact }
   const refusedModelId = outgoing?.status.kind === 'blocked' ? outgoing.status.modelId : undefined
   const refusedModelName = refusedModelId && provider.models.find(({ id }) => id === refusedModelId)?.name
   const request = detail?.pendingRequest ?? undefined
@@ -294,6 +295,7 @@ export function ConversationPage(props: ConversationPageProps) {
     return heldIndex === undefined ? { ...controls, onChangeModel: openModelMenu } : controls
   }
   function openModelMenu() {
+    if (!canChangeModel) return
     props.retry?.onChangeModel?.(true)
     setMenu('model')
   }
@@ -301,6 +303,12 @@ export function ConversationPage(props: ConversationPageProps) {
     if (menu === 'model' && next !== menu) props.retry?.onChangeModel?.(false)
     setMenu(next)
   }
+  useEffect(() => {
+    if (menu === 'model' && !canChangeModel) {
+      props.retry?.onChangeModel?.(false)
+      setMenu(null)
+    }
+  }, [menu, canChangeModel, props.retry])
   const questionLog = useMemo(() => mergeQuestionRecords(detail?.messages ?? [], props.questionLog), [detail?.messages, props.questionLog])
   const questionsByTurn = useMemo(() => groupQuestions(questionLog), [questionLog])
   // 补答的卡片也占输入框的位置；又来了要客户处理的事，或者又开始做事了，就先让开。

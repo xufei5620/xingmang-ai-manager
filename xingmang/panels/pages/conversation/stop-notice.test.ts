@@ -19,6 +19,70 @@ describe('why an answer stopped', () => {
     expect(describeStop({ ...stopped, historyMissing: false, reason: 'network-disconnected' }).detail).toContain('已保留')
   })
 
+  it('keeps the reason on a temporary model failure even when there is progress', () => {
+    const notice = describeStop({ code: 'MODEL_TEMPORARILY_UNAVAILABLE', providerName: 'Codex', hasProgress: true })
+    expect(notice.title).toBe('回答已中断')
+    expect(notice.detail).toContain('模型暂时用不了')
+    expect(notice.detail).toContain('进度')
+    expect(notice.actions.map(action => action.id)).toEqual(['continue'])
+  })
+
+  it('explains an unavailable group without disclosing its name or asking for setup', () => {
+    const customerMessage = '当前账号不能使用这个分组，请换一个分组或模型后重试。'
+    const cause = { providerName: 'Codex', customerMessage, hasProgress: false, inConversation: true } as const
+    for (const code of ['MODEL_UNAVAILABLE', 'TOOL_NOT_CONFIGURED'] as const) {
+      const notice = describeStop({ ...cause, code })
+      expect(notice.title).toContain('分组')
+      expect(notice.actions.map(action => action.id)).toEqual(['change-model', 'retry'])
+      const empty = describeStop({ ...cause, code, canChangeModel: false })
+      expect(empty.title).toContain('分组')
+      expect(empty.detail).toMatch(/其他 AI|客服/)
+      expect(empty.actions).toEqual([])
+      expect(JSON.stringify(describeStop({ ...cause, code, customerMessage: customerMessage + 'private' }))).not.toContain('private')
+    }
+  })
+
+  it.each(['当前账号没有可供这个工具使用的模型。', '当前账号与这个工具没有共同可用的模型。'])('shows %s without a configure or select action', customerMessage => {
+    for (const code of ['MODEL_UNAVAILABLE', 'TOOL_NOT_CONFIGURED'] as const) {
+      const notice = describeStop({ code, providerName: 'Claude Code', customerMessage, hasProgress: false, inConversation: true })
+      expect(notice.title).toContain('可用模型')
+      expect(notice.detail).toMatch(/其他 AI|客服/)
+      expect(notice.actions).toEqual([])
+    }
+  })
+
+  it('requires a compact handler before offering to compact and continue', () => {
+    const cause = { hasProgress: false, providerName: 'DeepSeek', reason: 'context-full' } as const
+    const notice = describeStop(cause)
+    expect(JSON.stringify(notice)).not.toContain('压缩')
+    expect(notice.actions.map(action => action.id)).toEqual(['new-conversation'])
+    expect(describeStop({ ...cause, canCompact: true }).actions.map(action => action.id)).toEqual(['compact', 'new-conversation'])
+  })
+
+  it('only sends customers to reinstall for the known local repair instruction', () => {
+    const cause = { code: 'PROVIDER_UNAVAILABLE', providerName: 'Codex', hasProgress: true } as const
+    const customerMessage = '请在星芒里重新安装 Codex。'
+    const notice = describeStop({ ...cause, customerMessage })
+    expect(notice.title).toContain('重新安装')
+    expect(notice.actions.map(action => action.id)).toEqual(['install'])
+    const unknown = describeStop({ ...cause, customerMessage: customerMessage + 'private' })
+    expect(JSON.stringify(unknown)).not.toMatch(/重新安装|private/)
+    expect(unknown.actions.map(action => action.id)).toEqual(['continue'])
+  })
+
+  it('describes a guard rejection without echoing the request or telling customers to repeat it', () => {
+    const notice = describeStop({ code: 'BACKEND_GUARD_BLOCKED', providerName: 'Codex', hasProgress: false, customerMessage: 'private' })
+    expect(notice.title).toMatch(/拦截|拦下/)
+    expect(notice.detail).toBeTruthy()
+    expect(JSON.stringify(notice)).not.toContain('private')
+    expect(notice.actions).toEqual([])
+  })
+
+  it.each(['NETWORK_ERROR', 'SEND_UNCONFIRMED'] as const)('never passes arbitrary %s details through to the notice', code => {
+    const notice = describeStop({ code, providerName: 'Codex', unsent: true, hasProgress: false, customerMessage: 'private' })
+    expect(JSON.stringify(notice)).not.toContain('private')
+  })
+
   it('offers the key list for a disabled chat key without offering an automatic replacement', () => {
     const customerMessage = '对话用的 API Key 被你停用了'
     const cause = { code: 'TOOL_NOT_CONFIGURED', providerName: 'Codex', hasProgress: false, unsent: true } as const

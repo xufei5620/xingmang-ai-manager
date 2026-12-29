@@ -121,6 +121,8 @@ function describePending({ pendingChange, declineOnly }: AutomationRunView): str
 const failureLabels: Readonly<Record<AutomationFailureReason, string>> = {
   network: '网络中断',
   'insufficient-balance': '余额不足',
+  'chat-allowance-limit': '对话密钥额度不足',
+  'subscription-limit': '订阅额度暂不可用',
   'model-unavailable': '这个模型暂时用不了，换一个模型试试' satisfies typeof CHAT_MODEL_UNAVAILABLE_MESSAGE,
   'ai-unavailable': '所选 AI 暂不可用',
   'ai-busy': '所选 AI 繁忙',

@@ -46,7 +46,7 @@ export function TextFileResult({ preview, onCopy }: { preview: TeamworkTextPrevi
   const close = () => setLink(undefined)
   const { name, format, text } = preview
   return (
-    <section className="teamwork-text-result" aria-label={name}>
+    <section className="teamwork-text-result" data-format={format} aria-label={name}>
       <ResultHeading title={name} text={text} onCopy={onCopy} />
       {format === 'markdown'
         ? <Markdown text={text} onOpenLink={setLink} onCopy={onCopy} />

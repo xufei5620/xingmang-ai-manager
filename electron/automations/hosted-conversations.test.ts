@@ -136,6 +136,8 @@ describe('hosted conversations for scheduled tasks', () => {
   it.each([
     ['MODEL_TEMPORARILY_UNAVAILABLE', 'model-unavailable'],
     ['MODEL_UNAVAILABLE', 'model-unavailable'],
+    ['CHAT_ALLOWANCE_LIMIT', 'chat-allowance-limit'],
+    ['SUBSCRIPTION_LIMIT', 'subscription-limit'],
     ['PROVIDER_UNAVAILABLE', 'ai-unavailable'],
     ['INSUFFICIENT_BALANCE', 'insufficient-balance'],
   ] as const)('keeps the cause and progress of a failed turn without resending: %s', async (code, reason) => {
@@ -146,6 +148,17 @@ describe('hosted conversations for scheduled tasks', () => {
     chats.turns[0].fail(failure(code, '上游返回的原文'))
     expect(events.at(-1)).toEqual({ conversationId, clientRequestId: number, type: 'failed', reason, hasProgress: true, stillOpen: false })
     expect(chats.turns).toHaveLength(1)
+  })
+
+  it.each([
+    ['CHAT_ALLOWANCE_LIMIT', 'chat-allowance-limit'],
+    ['SUBSCRIPTION_LIMIT', 'subscription-limit'],
+    ['MODEL_TEMPORARILY_UNAVAILABLE', 'model-unavailable'],
+  ] as const)('keeps an unsent refusal specific and drops the raw message for %s', async (code, reason) => {
+    const { chats, open, send } = createFixture()
+    chats.port.send = async () => ({ outcome: 'not-sent', error: failure(code, '上游返回的原文') })
+    expect(await send(await open())).toEqual({ outcome: 'not-sent', reason })
+    expect(chats.turns).toHaveLength(0)
   })
 
   it('keeps an unclear send unclear, and names why others failed', async () => {

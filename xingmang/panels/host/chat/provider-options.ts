@@ -1,4 +1,5 @@
 import type { ChatInteractionMode, ChatPermissionMode, ChatProviderAvailability, ChatProviderOption, ChatReasoningEffortOption } from '../../../core/index'
+import { providerProblem } from '../../pages/conversation/stop-notice'
 import { settleSelection } from '../../pages/home/composer-state'
 import type { ComposerEffort, ComposerModel, ComposerPermission, ComposerProvider, ComposerSelection } from '../../pages/home/types'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
@@ -98,7 +99,23 @@ export function buildPermissionOptions(providerId: string, modes: readonly ChatP
   return before < 0 ? [...listed, planPermission] : [...listed.slice(0, before), planPermission, ...listed.slice(before)]
 }
 
+function modelReadFailure({ availability, unavailableReason, displayName, models }: ChatProviderOption): string | undefined {
+  if (models.length || (availability !== 'unavailable' && availability !== 'not-configured')) return
+  switch (providerProblem(unavailableReason)) {
+    case 'reinstall': return `请在星芒里重新安装 ${displayName}。`
+    case 'group': return '当前账号不能使用这个分组，请改用其他 AI 或联系客服。'
+    case 'no-model': return `${displayName} 暂无可用模型，请改用其他 AI 或联系客服。`
+    case 'invalid-key': return '当前账号的密钥已失效，请重新读取模型。'
+    case 'disabled-key': return '对话用的密钥被你停用了，请在设置中启用后重新读取。'
+  }
+  if (availability === 'not-configured') return
+  const hint = unavailableReason === '设备当前未连接网络，请先连接网络后重试。'
+    ? '设备当前未连接网络，请先连接网络后重试。' : '请检查网络后重试。'
+  return `${displayName} 模型读取失败，${hint}`
+}
+
 export function toComposerProvider(option: ChatProviderOption): ComposerProvider {
+  const failure = modelReadFailure(option)
   const models = option.models.map((model): ComposerModel => ({
     id: model.id,
     name: model.displayName,
@@ -115,9 +132,7 @@ export function toComposerProvider(option: ChatProviderOption): ComposerProvider
     effortsByModel: Object.fromEntries(option.models.map((model) => [model.id, (model.supportsReasoningEffort ? model.reasoningEfforts ?? [] : []).map(toEffort)])),
     permissions: option.permissionSupport.supported ? buildPermissionOptions(option.id, option.permissionSupport.modes, supportsPlan(option)) : [],
     ...(option.availability === 'ready' ? {} : { stateLabel: stateLabels[option.availability] ?? '暂不可用', unavailable: true }),
-    ...(option.availability === 'unavailable' && !models.length && {
-      modelReadFailure: `${option.displayName} 模型读取失败，${option.unavailableReason || '请检查网络后重试。'}`,
-    }),
+    ...(failure && { modelReadFailure: failure }),
     ...(option.availability === 'not-installed' ? { installable: true } : {}),
     ...(option.fastModeSupport.supported ? { fastMode: option.id === 'codex' ? { label: '速度', style: 'segmented' as const } : { label: '快速模式', style: 'switch' as const } } : {}),
     ...(option.skillSupport.supported ? { usesSkills: { max: option.skillSupport.maxSkillsPerMessage } } : {}),

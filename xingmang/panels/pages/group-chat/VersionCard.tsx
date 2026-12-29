@@ -38,6 +38,7 @@ interface VersionCardProps {
   onOpenFile(relativePath: string): void
   onStop(): void
   onResume(): void
+  onRecharge?(): void
   onShowRequest(): void
   onCopy(text: string): void
 }
@@ -103,6 +104,10 @@ export function VersionCard(props: VersionCardProps) {
   const zoomed = layout === 'zoomed'
   const answerOnly = !hasVersion && member.state === 'ready'
   const resume = member.stopUnconfirmed ? props.onStop : props.onResume
+  const resumeButton = unfinished && <Button small={hasVersion} onClick={resume}>{unfinished.actionLabel}</Button>
+  const recovery = unfinished?.canRecharge && props.onRecharge
+    ? <div className="group-chat-answer-row"><Button small={hasVersion} variant="primary" onClick={props.onRecharge}>充值</Button>{resumeButton}</div>
+    : resumeButton
   const own = group.adoption?.providerId === member.providerId
   const adoptable = canAdopt(group, member)
   // 内容里已经写着的，标题下面不再写一遍。
@@ -123,14 +128,14 @@ export function VersionCard(props: VersionCardProps) {
         <ScrollArea>{picture.status === 'none' ? <VersionFiles files={files} onOpenFile={props.onOpenFile} /> : <Picture picture={picture} device={device} name={name} />}</ScrollArea>
         {unfinished && (
           <div className="group-chat-feedback">
-            <div className="group-chat-strip" role="status"><span className="xm-spacer"><b>{unfinished.title}</b>{unfinished.detail}</span><Button small onClick={resume}>{unfinished.actionLabel}</Button></div>
+            <div className="group-chat-strip" role="status"><span className="xm-spacer"><b>{unfinished.title}</b>{unfinished.detail}</span>{recovery}</div>
             {reply}
           </div>
         )}
       </div>
     )
   } else if (unfinished) {
-    body = <div className="group-chat-center"><b>{unfinished.title}</b>{unfinished.detail && <span>{unfinished.detail}</span>}<Button onClick={resume}>{unfinished.actionLabel}</Button></div>
+    body = <div className="group-chat-center"><b>{unfinished.title}</b>{unfinished.detail && <span>{unfinished.detail}</span>}{recovery}</div>
   } else if (answerOnly) {
     body = <div className="group-chat-view"><ScrollArea><p className="group-chat-text">{member.answer === '' ? '没有文字回复' : member.answer ?? '未读取到回复'}</p></ScrollArea></div>
   } else {

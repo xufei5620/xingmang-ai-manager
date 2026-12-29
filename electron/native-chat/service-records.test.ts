@@ -547,7 +547,9 @@ describe('keeping the index small', () => {
     expect(() => decodeNativeChatIndex(account, file(1, index))).toThrow()
     expect(decodeNativeChatIndex(account, file(4, index))).toEqual(index)
     expect(decodeNativeChatIndex(account, file(5, index))).toStrictEqual(index)
+    // 第六版只写给带着原对话记录的副本，没有这一项就是写坏了。
     expect(() => decodeNativeChatIndex(account, file(6, index))).toThrow()
+    expect(() => decodeNativeChatIndex(account, file(7, index))).toThrow()
     for (const reason of ['insufficient-balance', 'tool-exited'] as const) {
       const previous = structuredClone(index)
       Object.assign(previous.conversations[0], { lastStopReason: reason, lastStopRequestSent: true })
@@ -559,11 +561,11 @@ describe('keeping the index small', () => {
     })) }
     expect(() => decodeNativeChatIndex(account, file(4, bound))).toThrow()
     expect(decodeNativeChatIndex(account, file(5, bound))).toEqual(bound)
-    expect(() => decodeNativeChatIndex(account, file(6, bound))).toThrow()
+    expect(() => decodeNativeChatIndex(account, file(7, bound))).toThrow()
 
     const current = path.join(f.root, 'native-chat', 'v1', 'xm', 'user-314', 'index.json')
     const original = readFileSync(current)
-    const newer = file(6, index)
+    const newer = file(7, index)
     writeFileSync(current + '.bak', newer)
     const conversationId = index.conversations[0].conversationId
     expect(await f.chat.updateConversation({ conversationId, title: '新名字' })).toMatchObject({

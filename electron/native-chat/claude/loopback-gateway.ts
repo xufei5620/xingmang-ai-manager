@@ -24,6 +24,8 @@ import {
 import { normalizeNativeChatTokenUsage } from '../options'
 import {
   classifyChatQuotaError,
+  classifyChatRequestFailure,
+  conversationTooLargeMessage,
   describeChatQuota,
   nativeChatRequestLimitBytes,
   type NativeChatErrorCode,
@@ -113,9 +115,6 @@ const HOP_BY_HOP_AND_AUTH_HEADERS = new Set([
 
 const SENSITIVE_KEY_PATTERN =
   /^(authorization|x-api-key|anthropic-auth-token|api[-_]?key|access[-_]?token|refresh[-_]?token|token|secret|password|cookie|set-cookie)$/i
-
-const CONTEXT_OVERFLOW_PATTERN =
-  /context_length_exceeded|context length|context window|maximum context|too many tokens/i
 
 const EXPLICIT_AUTH_403_PATTERN =
   /\b(unauthenticated|unauthorized|invalid.?token|token.?expired|authentication)\b/i
@@ -622,13 +621,14 @@ export function classifyUpstreamError(
     }
   }
 
-  if (statusCode === 413 || CONTEXT_OVERFLOW_PATTERN.test(detail)) {
+  const rejection = classifyChatRequestFailure(statusCode, detail)
+  if (rejection) {
     return {
-      code: 'CONTEXT_FULL',
+      code: rejection.code,
       statusCode,
-      message: detail,
-      detail,
-      retryable: false,
+      message: rejection.customerMessage,
+      detail: rejection.customerMessage,
+      retryable: rejection.code === 'MODEL_TEMPORARILY_UNAVAILABLE',
     }
   }
 
@@ -646,16 +646,6 @@ export function classifyUpstreamError(
     const isAuthFailure = EXPLICIT_AUTH_403_PATTERN.test(detail)
     return {
       code: isAuthFailure ? 'UNAUTHENTICATED' : 'BACKEND_GUARD_BLOCKED',
-      statusCode,
-      message: detail,
-      detail,
-      retryable: false,
-    }
-  }
-
-  if (statusCode === 404) {
-    return {
-      code: 'MODEL_UNAVAILABLE',
       statusCode,
       message: detail,
       detail,
@@ -938,8 +928,8 @@ export async function startClaudeLoopbackGateway(
             err && typeof err === 'object' && 'statusCode' in err && (err as { statusCode?: number }).statusCode === 413
               ? 413
               : 400
-          const code: NativeChatErrorCode = status === 413 ? 'CONTEXT_FULL' : 'PROVIDER_RESPONSE_FAILED'
-          const msg = status === 413 ? 'Request body too large' : 'Invalid request body'
+          const code: NativeChatErrorCode = status === 413 ? 'ATTACHMENT_LIMIT_EXCEEDED' : 'PROVIDER_RESPONSE_FAILED'
+          const msg = status === 413 ? conversationTooLargeMessage : 'Invalid request body'
           const failure: ClaudeObservedFailure = {
             code,
             statusCode: status,

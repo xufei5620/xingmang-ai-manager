@@ -153,6 +153,12 @@ export function describeSendFailure(failure: Exclude<SendFailure, 'balance'>): {
   switch (failure) {
     case 'network':
       return { title: '网络连接中断', detail: '恢复连接后可重新发送。' }
+    case 'allowance':
+      return { title: '对话密钥额度不足', detail: '请在设置中检查密钥的额度上限，或等额度恢复后再发送。' }
+    case 'subscription':
+      return { title: '订阅额度暂不可用', detail: '请检查订阅或调整扣费方式，然后重新发送。' }
+    case 'model-temporary':
+      return { title: '当前模型暂时不可用', detail: '请换一个模型，或稍后重新发送。' }
     case 'model':
       return { title: '请选择模型', detail: '选择后可重新发送。' }
     case 'permission':
