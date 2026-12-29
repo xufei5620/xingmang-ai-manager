@@ -18,6 +18,7 @@ import {
   currentVersionOf,
   describeAttachments,
   describeOmitted,
+  describeUnfinished,
   canKeepAsIs,
   isClickTooSoon,
   listUnrestored,
@@ -116,6 +117,8 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
   const [promptId, setPromptId] = useState<string | null>(null)
   const [closedReply, setClosedReply] = useState<string | null>(null)
   const [destination, setDestination] = useState<GroupChatVersionRef | null>(null)
+  // 主程序切版还会改变下次继续时用的工作文件。没做完时，翻看旧版只影响预览和明确选中的那次采用。
+  const [previews, setPreviews] = useState<ReadonlyMap<string, { round: number; version: number }>>(() => new Map())
   const [keepingId, setKeepingId] = useState<string | null>(null)
   const adoptButton = useRef<HTMLButtonElement | null>(null)
   const input = useRef<HTMLTextAreaElement>(null)
@@ -170,7 +173,25 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
     setDestination(null)
   }
 
-  function drawCard(member: GroupChatMemberView, layout: VersionCardLayout) {
+  function resume(providerId: string) {
+    // 在成品卡和「全部问答」里都能继续。继续后又停下时，轮号可能没变。
+    if (previews.has(providerId)) {
+      setPreviews((current) => {
+        const next = new Map(current)
+        next.delete(providerId)
+        return next
+      })
+    }
+    props.onResume(groupId, providerId)
+  }
+
+  function drawCard(source: GroupChatMemberView, layout: VersionCardLayout) {
+    const { providerId, round } = source
+    const unfinished = describeUnfinished(source)
+    const preview = unfinished && previews.get(providerId)
+    const member = preview?.round === round && source.versions.some(({ number }) => number === preview.version)
+      ? { ...source, currentVersion: preview.version }
+      : source
     const version = currentVersionOf(member)
     // 接着问了一句、没动文件的，不会多出一版，所以不看版本，有话就显示。
     const reply = member.answer !== null && member.answer !== closedReply ? member.answer : undefined
@@ -192,11 +213,15 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
         onUseColors={() => { props.onFollowUpDraftChange(groupId, { text: appendColorRequest(props.followUpDraftOf(groupId).text, member.displayName) }); input.current?.focus() }}
         onReselect={() => setReselecting(true)}
         onKeepAdopted={() => setReselecting(false)}
-        onSelectVersion={(number) => props.onSelectVersion(groupId, { providerId: member.providerId, version: number })}
+        onSelectVersion={(number) => {
+          if (number === member.currentVersion) return
+          if (unfinished) setPreviews((current) => new Map(current).set(providerId, { round, version: number }))
+          else props.onSelectVersion(groupId, { providerId, version: number })
+        }}
         onOpenFolder={() => props.onOpenFolder(groupId)}
         onOpenFile={(path) => version && props.onOpenVersionFile(groupId, version, path)}
         onStop={() => props.onStop(groupId, member.providerId)}
-        onResume={() => props.onResume(groupId, member.providerId)}
+        onResume={() => resume(providerId)}
         onShowRequest={() => {
           // 要答的那张卡片在下面，全屏时被盖着点不到，先退出来。
           onZoom(null)
@@ -207,7 +232,7 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
     )
   }
 
-  const roundList = <GroupChatRounds group={group} covered={covered} positions={positions} answersOf={props.answersOf} onCopy={props.onCopy} onStop={(providerId) => props.onStop(groupId, providerId)} onResume={(providerId) => props.onResume(groupId, providerId)} onShowRequest={setPromptId} />
+  const roundList = <GroupChatRounds group={group} covered={covered} positions={positions} answersOf={props.answersOf} onCopy={props.onCopy} onStop={(providerId) => props.onStop(groupId, providerId)} onResume={resume} onShowRequest={setPromptId} />
 
   if (isPreparing(group)) return <PreparingGroup group={group} inspection={props.inspection} onCancel={() => props.onCancelStart(groupId)} />
 

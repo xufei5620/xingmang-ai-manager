@@ -325,6 +325,7 @@ export function canAdopt(group: GroupChatView, member: GroupChatMemberView): boo
 export function adoptLabel(group: GroupChatView, member: GroupChatMemberView): string {
   // 采用过的那个文件夹找不到了，这一版还拿得出来。
   if (isAdopted(group, member)) return '保存到新文件夹'
+  if (member.currentVersion !== null && describeUnfinished(member)) return `采用第 ${member.currentVersion} 版`
   return group.adoption?.providerId === member.providerId ? '采用新版本' : '采用此版本'
 }
 

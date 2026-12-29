@@ -138,6 +138,13 @@
 .group-chat-feedback > .group-chat-reply { min-height: 0; padding-block: 9px; }
 .group-chat-feedback > .group-chat-reply > .xm-spacer { align-self: stretch; align-content: safe center; }
 .group-chat-reply > .xm-spacer { min-width: 0; overflow-wrap: anywhere; }
+/* 窄卡片下面还有采用按钮。给失败提示单独留一行，不挡住上一版最后一个文件。 */
+.group-chat-card.aside:has(.group-chat-feedback) { min-height: 244px; }
+.group-chat-card:is(.plain, .aside) .group-chat-view { display: flex; flex-direction: column; }
+.group-chat-card:is(.plain, .aside) .group-chat-view > .xm-scroll { position: relative; flex: 1; min-height: 0; }
+.group-chat-card:is(.plain, .aside) .group-chat-feedback { position: static; max-height: 52%; margin: 6px; }
+.group-chat-card:is(.plain, .aside) .group-chat-strip { min-height: 0; flex: 1 1 auto; padding-block: 6px; gap: 6px; }
+.group-chat-card:is(.plain, .aside) .group-chat-strip > span { max-height: 100%; overflow: hidden auto; overflow-wrap: anywhere; }
 
 .group-chat-content { flex: none; }
 
@@ -235,6 +242,9 @@
 
 /* 窄了只写数字，读屏的名字还是“版本 1”。 */
 .group-chat-versions { flex: none; }
+.group-chat-card:is(.plain, .aside) .group-chat-versions button > span { display: none; }
+.group-chat-card:is(.plain, .aside) > header .group-chat-versions button { padding-inline: 7px; }
+.group-chat-card > header .group-chat-version-menu { gap: 2px; padding-inline: 7px; font-size: 13px; }
 
 @container group-chat (max-width: 1000px) {
   .group-chat-versions button > span { display: none; }
@@ -247,6 +257,8 @@
   /* 横着滑的那一排会从放大的那张边上露出来。 */
   .group-chat-cards:has(~ .group-chat-card.zoomed) { visibility: hidden; }
   .group-chat-request i, .group-chat-card.zoomed .group-chat-switch { display: none; }
+  .group-chat-card.featured > header:has(.group-chat-versions, .group-chat-version-menu) .xm-provider-badge { display: none; }
+  .group-chat-card.featured > header > .group-chat-version-menu { padding-inline: 6px; }
   .group-chat-aside { width: 264px; }
 }
 @container group-chat (max-width: 640px) {
