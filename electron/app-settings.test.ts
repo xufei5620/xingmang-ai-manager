@@ -1081,6 +1081,59 @@ describe('damaged settings recovery', () => {
     })
   }
 
+  it('repairs only the missing workspace and keeps the original bytes and the older backup', async () => {
+    const filePath = temporarySettingsPath()
+    const home = path.dirname(filePath)
+    const store = new AppSettingsStore(filePath, home)
+    const original = Buffer.from(JSON.stringify({
+      version: 2, workspaceChosenAt: 1234, theme: 'dark', uiSkin: 'mist', reducedMotion: true,
+      checkUpdatesOnStartup: false, crashReporting: false, standingInstructions: '请用中文回答',
+    }, null, 4) + '\r\n')
+    const backup = JSON.stringify(settings({ largeText: true, problemReportingNoticeShown: true }))
+    fs.writeFileSync(filePath, original)
+    fs.writeFileSync(filePath + '.bak', backup)
+
+    const expected = settings({
+      workspace: home, theme: 'dark', reducedMotion: true, checkUpdatesOnStartup: false,
+      crashReporting: false, standingInstructions: '请用中文回答',
+    })
+    expect(readAppSettings(filePath, home)).toEqual(expected)
+    expect(fs.readFileSync(filePath)).toEqual(original)
+    expect(await store.normalize()).toEqual({ written: true, settings: expected })
+    expect(fs.readFileSync(filePath + '.bak', 'utf8')).toBe(backup)
+    expect(keptFiles(filePath)).toEqual([original])
+    await store.update({ version: 2, closeBehavior: 'quit' })
+    const restarted = new AppSettingsStore(filePath, home)
+    expect(restarted.read()).toEqual({ ...expected, closeBehavior: 'quit' })
+    expect((await restarted.normalize()).written).toBe(false)
+    expect(keptFiles(filePath)).toEqual([original])
+  })
+
+  it('recovers a missing workspace on a direct save without inheriting reporting consent', async () => {
+    const filePath = temporarySettingsPath()
+    const home = path.dirname(filePath)
+    const original = Buffer.from('{"version":2,"largeText":true,"problemReportingNoticeShown":true}')
+    fs.writeFileSync(filePath, original)
+    const store = new AppSettingsStore(filePath, home)
+    expect(store.read()).toMatchObject({ workspace: home, largeText: true, crashReporting: false })
+    await expect(store.update({ version: 2, problemReportingNoticeShown: true })).rejects.toThrow()
+    expect(fs.readFileSync(filePath)).toEqual(original)
+    await store.update({ version: 2, reducedMotion: true })
+    expect(store.read()).toEqual(settings({ workspace: home, largeText: true, reducedMotion: true, crashReporting: false }))
+    expect(keptFiles(filePath)).toEqual([original])
+  })
+
+  it('migrates a legacy record without a workspace on the first save before startup normalization', async () => {
+    const filePath = temporarySettingsPath()
+    const home = path.dirname(filePath)
+    const original = Buffer.from('{"version":1,"scanOnStartup":true}')
+    fs.writeFileSync(filePath, original)
+    const store = new AppSettingsStore(filePath, home)
+    await store.update({ version: 2, reducedMotion: true })
+    expect(store.read()).toEqual(settings({ workspace: home, runDiagnosticsOnStartup: true, reducedMotion: true, crashReporting: false }))
+    expect(keptFiles(filePath)).toEqual([original])
+  })
+
   it.each(['update', 'write', 'switch'] as const)('can recover on the first %s without a startup pass', async action => {
     const filePath = temporarySettingsPath()
     const store = new AppSettingsStore(filePath)
@@ -1183,6 +1236,10 @@ describe('startup settings normalization', () => {
     ['empty primary with an unsupported backup', '', '{"version":0}'],
     ['a newer primary', JSON.stringify({ ...settings({ largeText: true, uiScale: '110' }), version: 3 }), undefined],
     ['a newer primary and an old backup', '{"version":3}', JSON.stringify(settings())],
+    ['a newer format without a workspace', '{"version":3, "reducedMotion":true, "future":[1]}\r\n', undefined],
+    ['conflicting versions without a workspace', '{"version":3,"version":2}', undefined],
+    ['a missing workspace with a newer backup', '{"version":2,"largeText":true}', '{"version":3}'],
+    ['an explicitly invalid workspace', '{"version":2,"workspace":null}', undefined],
     ['an unknown format and an old backup', '{}', JSON.stringify(settings({ problemReportingNoticeShown: true }))],
     ['an unreadable backup alone', undefined, '{'],
     ['an old backup alone', undefined, JSON.stringify(settings())],
