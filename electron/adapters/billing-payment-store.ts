@@ -1,6 +1,6 @@
 import path from 'node:path'
 import { isRecord } from '../input-guards'
-import { ensureSafeDataDirectory, readSafeUtf8File, removeSafeDataFile, writeAtomicSafeUtf8File } from '../safe-local-data'
+import { ensureSafeDataDirectory, localPathPresentSync, readSafeFileBytes, removeSafeDataFile, writeAtomicSafeUtf8File } from '../safe-local-data'
 
 const label = '付款确认记录'
 const maximumBytes = 32 * 1024
@@ -84,6 +84,27 @@ export function parseStoredPayment(value: unknown): StoredPayment | null {
   }
 }
 
+function unavailable(): never {
+  // 解析异常里可能带有原文，不能传给日志。
+  throw new Error(`${label}暂时无法读取，请稍后重试。`)
+}
+
+async function readPayments(file: string): Promise<StoredPayment[]> {
+  const bytes = await readSafeFileBytes(file, label, maximumBytes).catch(unavailable)
+  if (bytes === null) {
+    if (localPathPresentSync(file)) unavailable()
+    return []
+  }
+  let state: unknown
+  try {
+    state = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+  } catch { unavailable() }
+  // 没有订单时旧版和当前版都会删文件。即使只跳过一条坏记录，也可能漏掉未读的到账回执。
+  if (!isRecord(state) || state.version !== 1 || !Array.isArray(state.payments)
+    || state.payments.length === 0 || state.payments.length > maximumStoredPayments) unavailable()
+  return state.payments.map(item => parseStoredPayment(item) ?? unavailable())
+}
+
 /** 每个账号一个文件，换账号时谁也读不到别人的。 */
 export function createBillingPaymentStore(rootDirectory: string): BillingPaymentStore {
   const root = path.resolve(rootDirectory)
@@ -100,20 +121,20 @@ export function createBillingPaymentStore(rootDirectory: string): BillingPayment
   }
 
   return {
-    read: owner => queued(async () => {
-      const content = await readSafeUtf8File(fileFor(owner), label, maximumBytes)
-      if (content === null) return []
-      let state: unknown
-      // 坏掉的记录当作没有：订单都在站点上，丢的只是「重启后自动去问一次」。
-      try { state = JSON.parse(content) } catch { return [] }
-      if (!isRecord(state) || state.version !== 1 || !Array.isArray(state.payments)) return []
-      return state.payments.slice(-maximumStoredPayments).flatMap(item => parseStoredPayment(item) ?? [])
-    }),
+    read: owner => queued(() => readPayments(fileFor(owner))),
     write: (owner, payments) => queued(async () => {
       const file = fileFor(owner)
-      if (payments.length === 0) return removeSafeDataFile(file, label)
+      if (payments.length === 0) {
+        if ((await readPayments(file)).length > 0) await removeSafeDataFile(file, label)
+        return
+      }
+      const content = `${JSON.stringify({ version: 1, payments: payments.slice(-maximumStoredPayments) })}\n`
+      if (Buffer.byteLength(content) > maximumBytes) throw new Error(`${label}超过安全上限`)
       ensureSafeDataDirectory(root, label)
-      await writeAtomicSafeUtf8File(file, `${JSON.stringify({ version: 1, payments: payments.slice(-maximumStoredPayments) })}\n`, label)
+      await writeAtomicSafeUtf8File(file, content, label, {
+        // 包括系统占用后重试的每一次，读不懂的原件都不能覆盖。
+        beforeReplace: async () => { await readPayments(file) },
+      })
     }),
   }
 }

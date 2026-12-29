@@ -67,7 +67,10 @@ export function rejectUnfinishedPayment(): never {
   throw new BillingError('BACKEND_GUARD_BLOCKED', '上一笔付款还没有结果，请先查看那一单。')
 }
 export function rejectPaymentRead(): never {
-  throw new BillingError('BACKEND_GUARD_BLOCKED', '暂时读不到付款记录，请稍后重试。', true)
+  throw new BillingError('BACKEND_GUARD_BLOCKED', '付款记录读取失败，请稍后重试。若仍无法读取，请更新软件或联系客服。', true)
+}
+export function rejectUnknownPayment(): never {
+  throw new BillingError('PAYMENT_WINDOW_REJECTED', '暂时查不清这笔订单的状态，未打开付款窗口。请稍后重新查询。')
 }
 export function rejectReopen(): never {
   throw new BillingError('PAYMENT_WINDOW_REJECTED', '这一单不能继续付款，请在订单里查看。')

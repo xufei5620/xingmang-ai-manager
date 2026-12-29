@@ -233,6 +233,16 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
 
   const payments = options.payments && createBillingPayments({
     ...options.payments, scope,
+    cancelWindow(lease, tradeNo) {
+      const ticket = pending
+      if (!ticket || ticket.closed || ticket.tradeNo !== tradeNo || ticket.owner !== windowOwner
+        || !scope.active(lease) || !scope.active(ticket.lease)) return
+      // 撤回的是这次开窗。先作废票据，避免销毁窗口的同步回调把原报价改成「已经打开过」。
+      pending = null
+      windowOwner = null
+      paymentWindow.close()
+    },
+    hasPendingQrCheck: tradeNo => pending?.tradeNo === tradeNo && paymentWindow.hasPendingQrCheck?.() === true,
     hasBalancePurchase: async (_lease, { planId, latestSubscriptionId }) => {
       // 不知道买之前有哪些，就分不出哪条是这次买的，不猜。
       if (latestSubscriptionId === undefined) return false
