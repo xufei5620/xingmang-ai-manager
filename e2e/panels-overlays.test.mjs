@@ -20,6 +20,9 @@ let page
 before(async () => {
   await fixture.start()
   page = await fixture.newPage()
+  // 几份用例从已载入的文件里找页面自己那份 React。浏览器默认只记前 250 个文件，预览页早就超过了：
+  // 检查机器忙、react-dom 回来得晚，就记不进去，用例跟着红。
+  await page.addInitScript(() => performance.setResourceTimingBufferSize(5000))
 })
 after(async () => { await fixture.stop(); fixture.assertNoPageErrors() })
 
