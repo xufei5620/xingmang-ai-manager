@@ -70,6 +70,7 @@ export interface NativeChatDrafts {
 interface Entry {
   readonly draft: ChatDraft
   readonly json: string
+  readonly heldMarker: string
   readonly bytes: number
 }
 
@@ -133,26 +134,37 @@ function packContinuation<T extends ChatDraftContinuation>(item: T): T {
   return { ...item, ...(item.retryExtras && { retryExtras: item.retryExtras.map(toExtra) }) }
 }
 
-function pack({ conversationId, text, homeOverflow, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions }: ChatDraft, limit = maximumBytes): Entry {
+function pack({ conversationId, text, homeOverflow, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, forkDraftChoice, heldQuestions }: ChatDraft, limit = maximumBytes): Entry {
   const draft: ChatDraft = {
     conversationId, text, ...(extras?.length ? { extras: extras.map(toExtra) } : {}),
     ...(homeOverflow !== undefined && { homeOverflow }),
     ...(continuation && { continuation: packContinuation(continuation) }),
+    ...(forkDraftChoice && { forkDraftChoice: { ...forkDraftChoice } }),
     ...(heldQuestions?.length ? { heldQuestions: heldQuestions.map(packContinuation) } : {}),
     ...(unconfirmedText ? {
       unconfirmedText, ...(unconfirmedExtras?.length ? { unconfirmedExtras: unconfirmedExtras.map(toExtra) } : {}), ...(unconfirmedRepeats ? { unconfirmedRepeats } : {}),
     } : {}),
   }
-  const json = JSON.stringify(draft)
-  const bytes = Buffer.byteLength(json) + draftEnvelopeBytes
-  if (bytes <= limit || text !== '' || draft.extras || !unconfirmedText) return { draft, json, bytes }
+  // Older readers reject extra fields inside a held question. They understand
+  // "dismissed" as copy-only. Keep the reason outside both version-1 payloads.
+  const unconfirmedHeld: number[] = []
+  const storedQuestions = draft.heldQuestions?.map(({ unconfirmed, ...item }, index) => {
+    if (!unconfirmed) return item
+    unconfirmedHeld.push(index)
+    return { ...item, dismissed: true }
+  })
+  const heldMarker = unconfirmedHeld.length ? `,"unconfirmedHeld":${JSON.stringify(unconfirmedHeld)}` : ''
+  const envelopeBytes = draftEnvelopeBytes + Buffer.byteLength(heldMarker)
+  const json = JSON.stringify({ ...draft, heldQuestions: storedQuestions })
+  const bytes = Buffer.byteLength(json) + envelopeBytes
+  if (bytes <= limit || text !== '' || draft.extras || !unconfirmedText) return { draft, json, heldMarker, bytes }
   // Changing a typed sentence into a pending send must fit even on a full shelf.
   // This disk-only tuple saves enough for the largest safe repeat count without
   // dropping any names, held questions or choices. A new typed draft never uses it.
   const compact = JSON.stringify([conversationId, unconfirmedText, unconfirmedRepeats ?? 0, {
-    extras: draft.unconfirmedExtras, continuation: draft.continuation, heldQuestions: draft.heldQuestions,
+    extras: draft.unconfirmedExtras, continuation: draft.continuation, heldQuestions: storedQuestions,
   }])
-  return { draft, json: compact, bytes: Buffer.byteLength(compact) + draftEnvelopeBytes }
+  return { draft, json: compact, heldMarker, bytes: Buffer.byteLength(compact) + envelopeBytes }
 }
 
 /** A conversation does not list its folder. One where something has been typed since was not just begun when the app was killed. */
@@ -183,14 +195,16 @@ function isCount(value: unknown): value is number | undefined {
   return value === undefined || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
 }
 
-const continuationFields = ['modelId', 'reasoningEffort', 'permissionMode', 'interactionMode', 'fastMode', 'retryText', 'retryExtras']
-const heldQuestionFields = [...continuationFields, 'dismissed']
+const draftChoiceFields = ['modelId', 'reasoningEffort', 'permissionMode', 'interactionMode', 'fastMode']
+const continuationFields = [...draftChoiceFields, 'retryText', 'retryExtras']
+const heldQuestionFields = [...continuationFields, 'dismissed', 'unconfirmed']
 
-function isContinuation(value: unknown, held = false): value is ChatDraftContinuation {
-  const fields = held ? heldQuestionFields : continuationFields
+function isContinuation(value: unknown, kind: 'choice' | 'continuation' | 'held' = 'continuation'): value is ChatDraftContinuation {
+  const fields = kind === 'held' ? heldQuestionFields : kind === 'choice' ? draftChoiceFields : continuationFields
   if (!isRecord(value) || Object.keys(value).some(key => !fields.includes(key))) return false
   const { modelId, reasoningEffort, permissionMode, interactionMode, fastMode, retryText, retryExtras } = value
-  if (held && (retryText === undefined || (value.dismissed !== undefined && typeof value.dismissed !== 'boolean'))) return false
+  if (kind === 'held' && (retryText === undefined || (value.dismissed !== undefined && typeof value.dismissed !== 'boolean')
+    || (value.unconfirmed !== undefined && typeof value.unconfirmed !== 'boolean') || (value.dismissed && value.unconfirmed))) return false
   return (modelId === null || (isCatalogModel(modelId) && modelId.length <= 128))
     && (reasoningEffort === null || (isCatalogId(reasoningEffort) && reasoningEffort.length <= 64))
     && (permissionMode === null || isPermissionMode(permissionMode))
@@ -204,7 +218,7 @@ function isHeldQuestions(value: unknown): value is ChatHeldQuestion[] {
   // Bound the total before building a single JSON string out of up to 200 long questions.
   let bytes = 0
   for (const item of value) {
-    if (!isContinuation(item, true)) return false
+    if (!isContinuation(item, 'held')) return false
     bytes += Buffer.byteLength(JSON.stringify(item))
     if (bytes > maximumBytes) return false
   }
@@ -213,15 +227,16 @@ function isHeldQuestions(value: unknown): value is ChatHeldQuestion[] {
 
 function parseDraft(value: unknown): ChatDraft | null {
   if (!isRecord(value)) return null
-  const { conversationId, text, homeOverflow, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions } = value
+  const { conversationId, text, homeOverflow, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, forkDraftChoice, heldQuestions } = value
   if ((conversationId !== null && !validId(conversationId)) || !isText(text) || !isExtras(extras)
     || (unconfirmedText !== undefined && !isText(unconfirmedText)) || !isExtras(unconfirmedExtras) || !isCount(unconfirmedRepeats)) return null
   if (homeOverflow !== undefined && (conversationId !== null || !isText(homeOverflow) || !text.trim() || !homeOverflow.trim()
     || text.trimEnd().length + 1 + homeOverflow.length <= maximumTextLength
     || unconfirmedText !== undefined || unconfirmedExtras !== undefined || unconfirmedRepeats !== undefined)) return null
   if (continuation !== undefined && (conversationId === null || !isContinuation(continuation) || (continuation.retryText && unconfirmedText !== undefined))) return null
+  if (forkDraftChoice !== undefined && (conversationId === null || !text.trim() || !isContinuation(forkDraftChoice, 'choice'))) return null
   if (heldQuestions !== undefined && (conversationId === null || !isHeldQuestions(heldQuestions))) return null
-  return { conversationId, text, homeOverflow, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, heldQuestions }
+  return { conversationId, text, homeOverflow, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, forkDraftChoice, heldQuestions }
 }
 
 /** Accept both versions of the disk record, never the compact form over IPC. */
@@ -234,6 +249,20 @@ function parseStoredDraft(value: unknown): ChatDraft | null {
     conversationId, text: '', unconfirmedText: sent, unconfirmedRepeats: repeats,
     unconfirmedExtras: details.extras, continuation: details.continuation, heldQuestions: details.heldQuestions,
   })
+}
+
+function restoreStoredDraft(record: Record<string, unknown> | null): ChatDraft | null {
+  const draft = parseStoredDraft(record?.draft)
+  const indexes = record?.unconfirmedHeld
+  if (indexes === undefined) return draft
+  if (!draft?.heldQuestions || !Array.isArray(indexes) || indexes.length > draft.heldQuestions.length) return null
+  const heldQuestions = [...draft.heldQuestions]
+  for (const index of indexes) {
+    if (!Number.isSafeInteger(index) || !heldQuestions[index]?.dismissed) return null
+    const { dismissed, ...question } = heldQuestions[index]
+    heldQuestions[index] = { ...question, unconfirmed: true }
+  }
+  return { ...draft, heldQuestions }
 }
 
 function parseFile(content: string | null): Record<string, unknown> | null {
@@ -272,8 +301,13 @@ function digest(content: string | ReplacedFile): string {
   return typeof content === 'string' ? createHash('sha256').update(content).digest('hex') : content.sha256
 }
 
+function storedFile(entry: Entry | null, instead?: string): string {
+  const marker = instead === undefined ? '' : `,"instead":"${instead}"`
+  return `{"version":1,"draft":${entry?.json ?? 'null'}${entry?.heldMarker ?? ''}${marker}}\n`
+}
+
 function contentOf({ entry }: Pick<Slot, 'entry'>): string | null {
-  return entry && `{"version":1,"draft":${entry.json}}\n`
+  return entry && storedFile(entry)
 }
 
 /** Whether it is the second file that counts. */
@@ -295,7 +329,7 @@ function isKept(slot: Slot): boolean {
 /** Whether the words on their way are on the disk. What has been typed since does not matter here. */
 function isSentKept(slot: Slot): boolean {
   const sent = slot.entry?.draft.unconfirmedText
-  return !sent || parseStoredDraft(parseFile(foundIn(slot) ?? null)?.draft)?.unconfirmedText === sent
+  return !sent || restoreStoredDraft(parseFile(foundIn(slot) ?? null))?.unconfirmedText === sent
 }
 
 /** With the names of all files for one that has yet to be read. */
@@ -426,7 +460,7 @@ async function putAside(slot: Slot, entry: Entry | null, limit = maximumBytes): 
   const { written } = slot
   if (written === undefined || (counts(slot) && slot.aside?.content === content)) return
   const instead = written === null ? '' : digest(written)
-  const file = `{"version":1,"draft":${entry ? entry.json : 'null'},"instead":"${instead}"}\n`
+  const file = storedFile(entry, instead)
   const bytes = Buffer.byteLength(file)
   if (entry && bytes > limit) return 'too-large'
   // Other conversations can be saved while the atomic write is in progress.
@@ -448,11 +482,11 @@ async function putAside(slot: Slot, entry: Entry | null, limit = maximumBytes): 
 async function fill(slot: Slot, limit: number): Promise<void> {
   const second = slot.aside ? await readFile(asideOf(slot.file), limit) : null
   const beside = parseFile(second)
-  const unpack = (value: unknown) => {
-    const draft = parseStoredDraft(value)
-    return draft?.conversationId === slot.conversationId ? pack(draft, Array.isArray(value) ? 0 : maximumBytes) : null
+  const unpack = (record: Record<string, unknown> | null) => {
+    const draft = restoreStoredDraft(record)
+    return draft?.conversationId === slot.conversationId ? pack(draft, Array.isArray(record?.draft) ? 0 : maximumBytes) : null
   }
-  const entry = unpack(beside?.draft)
+  const entry = unpack(beside)
   const instead = typeof beside?.instead === 'string' ? beside.instead : ''
   // Only an explicit null means deleted. A damaged record must not clear a valid original.
   const validAside = (entry !== null || beside?.draft === null) && typeof beside?.instead === 'string'
@@ -481,7 +515,7 @@ async function fill(slot: Slot, limit: number): Promise<void> {
     }
   }
   if (content !== null && typeof content !== 'string') throw new Error('unread')
-  slot.entry = unpack(parseFile(content)?.draft)
+  slot.entry = unpack(parseFile(content))
   slot.written = slot.entry || content === noWords ? content : undefined
 }
 
@@ -698,7 +732,7 @@ export function createDraftMethods(scope: ChatScope, store: Pick<NativeChatIndex
     // person has come in, words of the last one are refused, however late they arrive.
     async saveDraft(input) {
       try {
-        checkFields(input, ['owner', 'conversationId', 'text', 'homeOverflow', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'heldQuestions'])
+        checkFields(input, ['owner', 'conversationId', 'text', 'homeOverflow', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'forkDraftChoice', 'heldQuestions'])
         checkFields(input.owner, ['siteId', 'userId'])
         const draft = parseDraft(input) ?? reject('INVALID_INPUT')
         if (!drafts) reject('UNSUPPORTED')

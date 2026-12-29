@@ -31,6 +31,25 @@ describe('the conversation page', () => {
     expect(render('对话状态08_回答完成')).toContain('aria-label="发送"')
   })
 
+  it('lets the customer change models and explicitly retry a message rejected before dispatch', () => {
+    const outgoing = { text: '保留这句', attachments: [], status: { kind: 'blocked', code: 'MODEL_UNAVAILABLE' } } as const
+    const html = renderToStaticMarkup(<ConversationPreview scenario={{ outgoing }} openFeatures={allFeatures} onNotify={() => undefined} />)
+    expect(html).toContain('>更换模型</')
+    expect(html).toContain('>重试</')
+    expect(html).not.toContain('>继续</')
+  })
+
+  it('names only the model refused on this attempt, never the previous turn or next selection', () => {
+    function notice(modelId?: string) {
+      const outgoing = { text: '这次的问题', attachments: [], status: { kind: 'blocked', code: 'MODEL_UNAVAILABLE', modelId } } as const
+      const scenario = { outgoing, detail: { modelId: 'GPT-6.2-Sol' }, selection: { modelId: 'GPT-6-Luna' } }
+      return renderToStaticMarkup(<ConversationPreview scenario={scenario} openFeatures={allFeatures} onNotify={() => undefined} />)
+    }
+    expect(notice('GPT-6.1-Terra')).toContain('GPT-6.1-Terra 暂不可用')
+    expect(notice('no-longer-listed')).toContain('>模型暂不可用<')
+    expect(notice()).toContain('>模型暂不可用<')
+  })
+
   it('offers only retry for an occupied code cell and no action while it is busy', () => {
     const outgoing = { text: '保留这句', attachments: [], status: { kind: 'blocked', code: 'CONVERSATION_IN_USE' } } as const
     const back = { label: '历史对话', onBack: () => undefined }

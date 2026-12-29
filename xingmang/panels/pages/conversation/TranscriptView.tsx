@@ -43,7 +43,7 @@ interface StopCardProps extends StopProgress {
 function noticeFor(cause: StopCause, { rechargedBalanceLabel, installPercent }: StopProgress): StopNotice {
   if (rechargedBalanceLabel !== undefined && (cause.code === 'INSUFFICIENT_BALANCE' || cause.reason === 'insufficient-balance')) return describeRecharged(rechargedBalanceLabel, cause.hasProgress)
   if (installPercent !== undefined && cause.code === 'TOOL_NOT_INSTALLED') return describeInstalling(cause.providerName)
-  return describeStop(cause)
+  return describeStop({ ...cause, inConversation: true })
 }
 
 export function StopCard({ cause, turnId, onAction, rechargedBalanceLabel, installPercent }: StopCardProps) {

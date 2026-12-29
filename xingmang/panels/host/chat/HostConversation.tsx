@@ -87,7 +87,9 @@ function ConversationVisit(props: HostConversationProps) {
       onPasteImage: needsImage ? () => void chat.reselectRetryAttachments(id, item, 'paste') : undefined,
       onReplaceImage: needsImage ? () => void chat.reselectRetryAttachments(id, item, 'replace-image') : undefined,
       replacement: item ? undefined : replacement,
-      onChangeModel: !item && (imageConflict || replacement === 'choose') ? () => chat.selectRetryModel(id) : undefined,
+      imageConflict: !item && imageConflict,
+      modelName: !item ? provider.models.find(model => model.id === view?.retryChoice?.modelId)?.name : undefined,
+      onChangeModel: !item ? (selecting: boolean) => chat.selectRetryModel(id, selecting) : undefined,
       onDismiss: () => chat.dismissRetry(id, item),
     }
   }
@@ -119,13 +121,11 @@ function ConversationVisit(props: HostConversationProps) {
       header={props.header && { ...props.header, title: known?.title ?? '对话', folder: known && !known.projectFolder.isDefaultWorkspace ? { name: props.projectName ?? known.projectFolder.displayName } : undefined }}
       outgoing={view?.outgoing}
       retry={view && canHoldQuestion(view) ? retryControls() : undefined}
-      heldQuestions={view?.heldQuestions?.map(item => ({
-        text: item.retryText,
-        attachments: chat.heldAttachments(item),
-        retry: item.dismissed ? undefined : retryControls(item),
-        onRemove: item.dismissed ? () => chat.removeDismissed(id, item) : undefined,
-        onResend: () => submitOnce(() => chat.retryHeld(id, item)),
-      }))}
+      heldQuestions={view?.heldQuestions?.map(item => {
+        const message = { text: item.retryText, attachments: chat.heldAttachments(item) }
+        if (item.dismissed || item.unconfirmed) return { ...message, unconfirmed: item.unconfirmed, onRemove: () => chat.removeDismissed(id, item) }
+        return { ...message, retry: retryControls(item), onResend: () => submitOnce(() => chat.retryHeld(id, item)) }
+      })}
       forking={view?.forking}
       movingFolder={movingFolder}
       earlier={view?.earlier ?? 'idle'}
