@@ -4,9 +4,9 @@ import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { inspectProviderConfig } from '../config-files'
-import { MAX_NATIVE_CONFIG_BYTES } from '../config-files-context'
+import { MAX_NATIVE_CONFIG_BYTES, providerConfigPaths } from '../config-files-context'
 import * as safeLocalData from '../safe-local-data'
-import { createMacCodexSettings } from './codex-settings'
+import { createMacCodexSettings, readToolSettings } from './codex-settings'
 
 const directories: string[] = []
 
@@ -39,6 +39,21 @@ function fixture() {
 }
 
 describe('Mac Codex settings observations', () => {
+  it.each(['claude', 'grok'] as const)('reads the actual %s settings without attaching a Codex identity', provider => {
+    const app = fixture()
+    const [file] = providerConfigPaths(provider, app.roots)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const absent = readToolSettings(provider, app.roots)
+    fs.writeFileSync(file, provider === 'claude' ? '{"model":"fixture"}' : 'model = "fixture"')
+    const saved = readToolSettings(provider, app.roots)
+    expect(saved?.fingerprint).toMatch(/^[a-f0-9]{64}$/)
+    expect(saved?.fingerprint).not.toBe(absent?.fingerprint)
+    expect(saved?.effectiveFingerprint).toBeUndefined()
+    app.save()
+    expect(readToolSettings(provider, app.roots)?.fingerprint).toBe(saved?.fingerprint)
+    expect(JSON.stringify(saved)).not.toContain('fixture')
+  })
+
   it('does not mistake a previous format digest for a change to the files', async () => {
     const app = fixture()
     app.save()

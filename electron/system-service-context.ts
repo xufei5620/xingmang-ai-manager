@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { createMacCodexSettings, readToolSettings } from './agents/codex-settings'
 import type { AppSettingsStore } from './app-settings'
 import { readBoundedResponseText } from './bounded-response'
 import { cliCatalog, type ProviderId } from './catalog'
@@ -158,6 +159,22 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
   const windowsExecutionMode = serviceOptions.windowsExecutionMode ?? 'trusted-only'
   const platform = serviceOptions.platform ?? process.platform
   const providerRoots = serviceOptions.providerRoots ?? defaultProviderConfigRoots()
+  // 自动配置、换线和还原可能早于首次打开智能体页。只在确实改了 Codex 后才把两份摘要依序登记，
+  // 不在磁盘替换和校验中间让出执行权。读不准时仍由打开工具那一步给条件提醒。
+  const observeMacCodexSettings = platform === 'darwin' && serviceOptions.managerDataDirectory
+    ? createMacCodexSettings(serviceOptions.managerDataDirectory, providerRoots) : undefined
+  function captureMacCodexSettings() {
+    if (!observeMacCodexSettings) return
+    const before = readToolSettings('codex', providerRoots)
+    if (!before?.effectiveFingerprint) return
+    return () => {
+      const after = readToolSettings('codex', providerRoots)
+      if (!after?.effectiveFingerprint || before.effectiveFingerprint === after.effectiveFingerprint) return
+      void observeMacCodexSettings(undefined, before)
+      void observeMacCodexSettings(undefined, after)
+    }
+  }
+
   const runtimeLog = serviceOptions.runtimeLog
   const configOwnership = new ToolConfigOwnershipStore(path.join(serviceOptions.managerDataDirectory ?? store.dataDirectory, 'tool-config-ownership'))
   const externalOwnership = new ExternalClientOwnershipStore(path.join(serviceOptions.managerDataDirectory ?? store.dataDirectory, 'external-client-ownership'))
@@ -733,6 +750,7 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
     windowsExecutionMode,
     platform,
     providerRoots,
+    captureMacCodexSettings,
     runtimeLog,
     configOwnership,
     externalOwnership,

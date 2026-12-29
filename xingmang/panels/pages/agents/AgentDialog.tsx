@@ -82,8 +82,12 @@ function InstalledDetails({ tool, title, ...props }: AgentDialogProps & { tool: 
     else if (source !== tool.sourceId) props.onSourceChange(tool.id, source)
   }
 
+  function chooseModel(id: string) {
+    if (id !== tool.modelId) props.onModelChange(tool.id, id)
+  }
+
   const rows = [
-    tool.models && tool.models.length > 0 && <Row key="model" title="默认模型">{tool.sourceId === 'own-key' ? <Plain>由 API Key 决定</Plain> : <ChoiceButton label="默认模型" width={236} choices={tool.models} value={tool.modelId} onChange={(id) => props.onModelChange(tool.id, id)} />}</Row>,
+    tool.models && tool.models.length > 0 && <Row key="model" title="默认模型">{tool.sourceId === 'own-key' ? <Plain>由 API Key 决定</Plain> : <ChoiceButton label="默认模型" width={236} choices={tool.models} value={tool.modelId} onChange={chooseModel} />}</Row>,
     tool.locationLabel && <Row key="location" title="安装位置"><span className="agents-path" title={tool.locationLabel}>{tool.locationLabel}</span>{tool.canOpenLocation && <IconButton icon="folder-open" iconSize={17} label="打开安装文件夹" title="打开文件夹" onClick={() => props.onOpenLocation(tool.id)} />}</Row>,
     tool.backupLabel && <Row key="backup" title="配置备份" note={tool.backupLabel}><Button onClick={() => props.onShowBackups(tool.id)}>查看备份</Button></Row>,
   ].filter(Boolean)

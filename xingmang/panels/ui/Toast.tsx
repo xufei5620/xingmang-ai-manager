@@ -84,12 +84,23 @@ export function createToastQueue(render: (toast: KeyedToast | undefined) => void
     const item = { ...message, key: ++nextKey }
     const next = receiveToast(line, item)
     if (next === line) return
-    if (item.until) subscriptions.set(item, item.until(() => {
-      // 一次收完，免得撤第一条时又把同一人的下一条推到前台。旧的回调不能收走新登录的提示。
-      if (!subscriptions.has(item)) return
-      const waiting = line.waiting.filter((other) => other.until !== item.until)
-      update(line.shown?.until === item.until ? dismissToast({ waiting }) : { ...line, waiting })
-    }))
+    if (item.until) {
+      // 已经结束的登录可能在订阅时就通知失效。退订后再来的旧回调也不能收走新登录的提示。
+      let expired = false
+      const stop = item.until(() => {
+        if (expired) return
+        expired = true
+        // 一次收完，免得撤第一条时又把同一人的下一条推到前台。
+        const waiting = line.waiting.filter((other) => other.until !== item.until)
+        if (line.shown?.until === item.until) update(dismissToast({ waiting }))
+        else if (waiting.length !== line.waiting.length) update({ ...line, waiting })
+      })
+      if (expired) return stop()
+      subscriptions.set(item, () => {
+        expired = true
+        stop()
+      })
+    }
     update(next)
   }
 

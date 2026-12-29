@@ -38,7 +38,8 @@ async function installFakeHost(platform) {
       id, status: agentStatus[id] ?? (installed[provider] ? { kind: 'installed', version: '1.0.0', updateVersion: null } : { kind: 'not-installed' }),
       sources: id === 'codex' || id === 'codex-desktop' ? ['account', 'official', 'customer-own-credential'] : ['account'],
       source: ownKeySources.has(id) ? 'customer-own-credential' : 'account',
-      needsRestart: false, modelId: null, locationLabel: null, canOpenLocation: false, canReinstall: false, canUninstall: false,
+      needsRestart: false, modelId: id === 'codex' ? world.codexModel ?? null : null,
+      locationLabel: null, canOpenLocation: false, canReinstall: false, canUninstall: id === 'codex',
     })),
   })
   let reachable = true
@@ -82,10 +83,17 @@ async function installFakeHost(platform) {
   world.replaceKey = () => { ownKeySources.add('codex-desktop') }
   world.agentListeners = agentEvents.size
   world.accountListeners = accountEvents.size
-  world.launchSucceeded = (toolId, message) => agentEvents.emit({ type: 'notice', action: 'launch', sessionRevision: 1, toolId, tone: 'success', message })
+  world.launchSucceeded = (toolId, message, warning) => agentEvents.emit({ type: 'notice', action: 'launch', sessionRevision: 1, toolId, tone: 'success', message, warning })
   world.launchFailed = (toolId, message) => agentEvents.emit({ type: 'notice', action: 'launch', sessionRevision: 1, toolId, tone: 'problem', message })
   world.cancelOpen = (toolId) => agentEvents.emit({ type: 'launch-cancelled', sessionRevision: 1, toolId })
   world.sourceChanged = (toolId, message = '账号已切换', extra = {}) => agentEvents.emit({ type: 'notice', action: 'change', sessionRevision: 1, toolId, tone: 'success', message, ...extra })
+  world.deferAgentTask = () => {
+    world.task = () => new Promise((resolve, reject) => {
+      world.refuseTask = () => resolve({ ok: false, error: { code: 'TOOL_BUSY', customerMessage: '工具正在忙，请稍后再试。', retryable: true } })
+      world.sessionMissing = () => resolve({ ok: false, error: { code: 'UNAUTHENTICATED', customerMessage: '请先登录。', retryable: false } })
+      world.rejectTask = () => reject(new Error('unavailable'))
+    })
+  }
   world.signOut = () => accountEvents.emit({ type: 'account-scope-reset', sessionRevision: 2, lease: null })
   world.expire = () => accountEvents.emit({ type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'member-7', reason: 'sessionExpired', customerMessage: '登录已过期' } })
   world.switchAccount = (userId = 8, sessionRevision = 2) => {
@@ -123,6 +131,7 @@ async function installFakeHost(platform) {
     const { createFakeConversation } = await import('/xingmang/panels/host/fake-bridge.ts')
     return createFakeConversation('existing', { providerId: 'dsh', modelId: 'dsh-large' })
   }
+  const task = (name) => record(`agents.${name}`, () => world.task?.() ?? ok({ accepted: true }))
   const domains = {
     firstRun: service({
       subscribe: firstRunEvents.subscribe,
@@ -134,7 +143,10 @@ async function installFakeHost(platform) {
       }),
     }),
     agents: service({
-      subscribe: agentEvents.subscribe, getSnapshot: async () => ok(agentsSnapshot()), install: record('agents.install'),
+      subscribe: agentEvents.subscribe, getSnapshot: async () => ok(agentsSnapshot()),
+      install: task('install'), update: task('update'), uninstall: task('uninstall'), recheck: task('recheck'),
+      listModels: record('listModels', async () => ok(['model-a', 'model-b'])),
+      setModel: record('setModel', async () => ok({ accepted: true })),
       launch: (input) => {
         if (world.cannotLaunch) throw new Error('unavailable')
         return record('launch')(input)
@@ -144,14 +156,14 @@ async function installFakeHost(platform) {
         return world.changeSource?.() ?? Promise.resolve(ok({ accepted: true }))
       },
       saveOwnKey: ({ toolId }) => new Promise((resolve) => {
-        world.notSaved = () => resolve({ ok: false, error: { code: 'CREDENTIAL_NOT_SAVED', customerMessage: '未能保存，请重新填写。', retryable: true } })
+        world.notSaved = (customerMessage = '未能保存，请重新填写。') => resolve({ ok: false, error: { code: 'CREDENTIAL_NOT_SAVED', customerMessage, retryable: true } })
+        world.busySaving = () => resolve({ ok: false, error: { code: 'ACCOUNT_SWITCHED', customerMessage: '账号已更换。', retryable: true } })
         world.saved = (restartHint) => {
           ownKeySources.add(toolId)
           agentEvents.emit({ type: 'snapshot-changed', sessionRevision: 1, snapshot: agentsSnapshot() })
           resolve(ok({ accepted: true, restartHint }))
         }
       }),
-      recheck: record('agents.recheck'),
       cancelInstall: record('agents.cancelInstall', async ({ toolId }) => {
         await world.showAgent(toolId, { kind: 'not-installed' })
         return ok({ accepted: true })
@@ -189,6 +201,8 @@ export default function register({ check, open, visit }) {
     await open('首页')
     const page = await shared.context().browser().newPage({ viewport: { width: 1200, height: 760 } })
     try {
+      const origin = new URL(shared.url()).origin
+      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
       await page.addInitScript(installFakeHost, platform)
       await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
       await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
@@ -206,6 +220,72 @@ export default function register({ check, open, visit }) {
   }
 
   const calls = (page) => page.evaluate(() => window.world.calls)
+  const nextPaint = (page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+
+  async function goHome(page) {
+    await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
+    await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
+  }
+
+  async function endLogin(page, change) {
+    await page.evaluate((fn) => window.world[fn](), change)
+    if (change === 'switchAccount') await page.getByRole('button', { name: '客户 8 的账号' }).waitFor({ timeout: 3000 })
+    else await page.getByText('登录已过期', { exact: true }).first().waitFor({ timeout: 3000 })
+  }
+
+  async function startTask(page, task) {
+    await page.evaluate((task) => {
+      window.world.deferAgentTask()
+      if (task === 'recheck') return window.world.showAgent('codex', { kind: 'unknown' })
+      if (task !== 'install') return window.world.showAgent('codex', { kind: 'installed', version: '1.0', updateVersion: '2.0' })
+    }, task)
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    const card = page.getByRole('article', { name: 'Codex', exact: true })
+    if (task === 'uninstall') {
+      await card.getByRole('button', { name: '管理 Codex' }).click()
+      const details = page.getByRole('dialog', { name: 'Codex', exact: true })
+      await details.getByRole('button', { name: '卸载', exact: true }).click()
+      await details.getByRole('group', { name: '卸载 Codex' }).getByRole('button', { name: '卸载', exact: true }).click()
+      await page.keyboard.press('Escape')
+    } else {
+      const labels = { install: '安装', update: '更新', recheck: '重新检测' }
+      await card.getByRole('button', { name: labels[task], exact: true }).click()
+    }
+    assert.equal((await calls(page)).at(-1)[0], `agents.${task}`)
+  }
+
+  for (const [task, change, late] of [
+    ['install', 'switchAccount', 'refuseTask'], ['update', 'expire', 'rejectTask'],
+    ['uninstall', 'switchAccount', 'rejectTask'], ['recheck', 'expire', 'refuseTask'],
+  ]) {
+    check(`a late ${task} failure stays with the original login upon ${change}`, (shared) => withHost(shared, async (page) => {
+      const before = await page.evaluate(() => window.world.accountListeners())
+      await startTask(page, task)
+      await goHome(page)
+      await endLogin(page, change)
+      assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
+      await page.evaluate((finish) => window.world[finish](), late)
+      await nextPaint(page)
+      assert.equal(await page.locator('.xm-toast').count(), 0)
+    }))
+  }
+
+  check('a missing login reply does not flash a stale agent error before the reset event', (shared) => withHost(shared, async (page) => {
+    await startTask(page, 'recheck')
+    await page.evaluate(() => window.world.sessionMissing())
+    await nextPaint(page)
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+    await endLogin(page, 'expire')
+  }))
+
+  check('an install refusal follows the customer home and expires with the login', (shared) => withHost(shared, async (page) => {
+    await startTask(page, 'install')
+    await goHome(page)
+    await page.evaluate(() => window.world.refuseTask())
+    await page.getByText('工具正在忙，请稍后再试。', { exact: true }).waitFor({ timeout: 3000 })
+    await endLogin(page, 'expire')
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+  }))
 
   /** 到了这个工具自己的一栏，正在新建对话。 */
   async function startsWith(page, provider) {
@@ -735,7 +815,7 @@ export default function register({ check, open, visit }) {
   ]) {
     check(`an agent launch shows the ${warning} warning once on home after a successful open`, (shared) => withHost(shared, async (page) => {
       const before = await launchOriginalAndGoHome(page)
-      await page.evaluate((text) => window.world.launchSucceeded('claude', text), message)
+      await page.evaluate((text) => window.world.launchSucceeded('claude', text, true), message)
       const notice = page.getByText(message, { exact: true })
       await notice.waitFor({ timeout: 3000 })
       assert.equal(await notice.count(), 1)
@@ -753,7 +833,7 @@ export default function register({ check, open, visit }) {
     await page.getByRole('button', { name: '客户 8 的账号', exact: true }).waitFor({ timeout: 3000 })
     assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
     assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
-    await page.evaluate((text) => window.world.launchSucceeded('claude', text), accountWarning)
+    await page.evaluate((text) => window.world.launchSucceeded('claude', text, true), accountWarning)
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     assert.equal(await page.getByText(accountWarning, { exact: true }).count(), 0)
   }))
@@ -761,7 +841,7 @@ export default function register({ check, open, visit }) {
   for (const change of ['switchAccount', 'expire']) {
     check(`an agent launch withdraws an already visible warning on home upon ${change}`, (shared) => withHost(shared, async (page) => {
       const before = await launchOriginalAndGoHome(page)
-      await page.evaluate((text) => window.world.launchSucceeded('claude', text), accountWarning)
+      await page.evaluate((text) => window.world.launchSucceeded('claude', text, true), accountWarning)
       const notice = page.getByText(accountWarning, { exact: true })
       await notice.waitFor({ timeout: 3000 })
       await page.evaluate((fn) => window.world[fn](), change)
@@ -788,8 +868,8 @@ export default function register({ check, open, visit }) {
     await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
     const readOnly = '已打开 Codex，所选文件夹为只读，AI 无法修改其中的文件'
     await page.evaluate(([account, folder]) => {
-      window.world.launchSucceeded('claude', account)
-      window.world.launchSucceeded('codex', folder)
+      window.world.launchSucceeded('claude', account, true)
+      window.world.launchSucceeded('codex', folder, true)
       window.world.launchSucceeded('codex-desktop', '已打开 Codex 桌面端')
     }, [accountWarning, readOnly])
     await page.getByText(accountWarning, { exact: true }).waitFor({ timeout: 3000 })
@@ -821,12 +901,44 @@ export default function register({ check, open, visit }) {
 
   const restartHint = '如果 Codex 桌面端还开着，请在 Codex 窗口中按 ⌘Q 完全退出，再点「打开原版」让新设置生效。'
 
+  async function openModels(page) {
+    await page.evaluate(() => {
+      window.world.codexModel = 'model-a'
+      return window.world.finish('codex')
+    })
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    await page.getByRole('button', { name: '管理 Codex', exact: true }).click()
+    const model = page.getByRole('button', { name: '默认模型：model-a' })
+    await model.click()
+    await page.getByRole('menuitemradio', { name: 'model-b' }).waitFor({ timeout: 3000 })
+    return model
+  }
+
+  check('choosing the current agent model closes the menu without sending a change', (shared) => withHost(shared, async (page) => {
+    const model = await openModels(page)
+    await page.getByRole('menuitemradio', { name: 'model-a', checked: true }).click()
+    await page.getByRole('menu').waitFor({ state: 'detached' })
+    assert.deepEqual((await calls(page)).filter(([name]) => name === 'setModel'), [])
+    await model.click()
+    await page.getByRole('menuitemradio', { name: 'model-b' }).click()
+    assert.deepEqual((await calls(page)).filter(([name]) => name === 'setModel'), [['setModel', { toolId: 'codex', modelId: 'model-b' }]])
+  }))
+
+  check('expired agent details never request another model list behind the login dialog', (shared) => withHost(shared, async (page) => {
+    await openModels(page)
+    await page.keyboard.press('Escape')
+    await endLogin(page, 'expire')
+    await nextPaint(page)
+    assert.deepEqual((await calls(page)).filter(([name]) => name === 'listModels'), [['listModels', { toolId: 'codex' }]])
+  }))
+
   async function chooseOfficial(page, reply) {
     await page.evaluate(async (mode) => {
       await window.world.finish('codex')
       window.world.changeSource = () => {
-        const failure = { ok: false, error: { code: 'TOOL_BUSY', customerMessage: '正在处理上一次切换。', retryable: true } }
+        const failure = { ok: false, error: { code: 'TOOL_BUSY', customerMessage: 'Codex 正在处理上一项操作，请稍后再试。', retryable: true } }
         if (mode === 'busy') return Promise.resolve(failure)
+        if (mode === 'unchanged') return Promise.resolve({ ok: true, data: { accepted: true, noChange: true } })
         if (mode === 'throw') throw new Error('unavailable')
         if (mode === 'wait') return new Promise((resolve, reject) => {
           window.world.refuse = () => resolve(failure)
@@ -840,6 +952,74 @@ export default function register({ check, open, visit }) {
     await page.getByRole('dialog', { name: 'Codex', exact: true }).getByRole('radio', { name: /官方账号/ }).click()
     assert.deepEqual((await calls(page)).at(-1), ['setSource', { toolId: 'codex', source: 'official' }])
   }
+
+  for (const kind of ['source', 'model']) {
+    check(`an accepted ${kind} change follows the customer home exactly once and releases its listener`, (shared) => withHost(shared, async (page) => {
+      const before = await page.evaluate(() => window.world.accountListeners())
+      if (kind === 'source') await chooseOfficial(page, 'accepted')
+      else {
+        await openModels(page)
+        await page.getByRole('menuitemradio', { name: 'model-b' }).click()
+      }
+      await page.keyboard.press('Escape')
+      await goHome(page)
+      const message = kind === 'source' ? '账号未能切换，请重新检查账号来源。' : '默认模型已更改'
+      await page.evaluate(([text, hint, kind]) => {
+        window.world.sourceChanged('claude', '其他工具的结果')
+        window.world.sourceChanged('codex', text, kind === 'source' ? { tone: 'problem' } : { restartHint: hint })
+        window.world.sourceChanged('codex', '下一次调整的结果')
+      }, [message, restartHint, kind])
+      const notice = page.locator('.xm-toast > span')
+      await notice.waitFor({ timeout: 3000 })
+      assert.equal(await notice.innerText(), kind === 'source' ? message : `${message}\n${restartHint}`)
+      assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+      assert.equal(await page.evaluate(() => window.world.accountListeners()), before + 1)
+      await endLogin(page, 'switchAccount')
+      assert.equal(await page.locator('.xm-toast').count(), 0)
+      assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
+    }))
+  }
+
+  check('a source change already applied by the host does not wait for a notice', (shared) => withHost(shared, async (page) => {
+    const before = await page.evaluate(() => window.world.accountListeners())
+    await chooseOfficial(page, 'unchanged')
+    await page.keyboard.press('Escape')
+    await goHome(page)
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+    assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
+  }))
+
+  check('returning to agents before a source change finishes keeps a single subscription and toast', (shared) => withHost(shared, async (page) => {
+    const before = await page.evaluate(() => window.world.accountListeners())
+    await chooseOfficial(page, 'accepted')
+    await page.keyboard.press('Escape')
+    await goHome(page)
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    await page.getByRole('article', { name: 'Codex', exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 1)
+    await page.evaluate(() => window.world.sourceChanged('codex'))
+    await page.getByText('账号已切换', { exact: true }).waitFor({ timeout: 3000 })
+    await goHome(page)
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+    assert.equal(await page.evaluate(() => window.world.accountListeners()), before + 1)
+    await endLogin(page, 'switchAccount')
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+    assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
+  }))
+
+  check('an accepted source change is dropped when the login expires after leaving the page', (shared) => withHost(shared, async (page) => {
+    const before = await page.evaluate(() => window.world.accountListeners())
+    await chooseOfficial(page, 'accepted')
+    await page.keyboard.press('Escape')
+    await goHome(page)
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 1)
+    await endLogin(page, 'expire')
+    await page.evaluate(() => window.world.sourceChanged('codex'))
+    await nextPaint(page)
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+    assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
+  }))
 
   check('a source switch refused after leaving the page does not reach a new login', (shared) => withHost(shared, async (page) => {
     const before = await page.evaluate(() => window.world.accountListeners())
@@ -858,7 +1038,7 @@ export default function register({ check, open, visit }) {
   for (const [change, reply, late] of [['switchAccount', 'busy', 'refuse'], ['expire', 'throw', 'rejectChange']]) {
     check(`a source switch refusal follows the customer home but clears with the queued result upon ${change}`, (shared) => withHost(shared, async (page) => {
       await chooseOfficial(page, reply)
-      const refusal = page.getByText(reply === 'busy' ? '正在处理上一次切换。' : '操作未完成，请重试', { exact: true })
+      const refusal = page.getByText(reply === 'busy' ? 'Codex 正在处理上一项操作，请稍后再试。' : '操作未完成，请重试', { exact: true })
       await refusal.waitFor({ timeout: 3000 })
       await page.evaluate(() => window.world.sourceChanged('codex', '上一次切换没有完成。', { tone: 'problem' }))
       await page.keyboard.press('Escape')
@@ -951,6 +1131,30 @@ export default function register({ check, open, visit }) {
     await page.evaluate(() => window.world.saved())
     await form.waitFor({ state: 'detached' })
     assert.equal(await page.locator('.xm-toast > span').innerText(), 'API Key 已保存')
+  }))
+
+  check('a transient account refusal leaves a useful inline retry in the personal key dialog', (shared) => withHost(shared, async (page) => {
+    const form = await openKeyForm(page, 'Codex')
+    await page.evaluate(() => window.world.busySaving())
+    await form.getByRole('button', { name: '保存', exact: true }).waitFor({ timeout: 3000 })
+    assert.match(await form.getByRole('alert').innerText(), /请稍后重试/)
+    assert.equal(await form.getByLabel('API Key', { exact: true }).getAttribute('type'), 'password')
+    assert.doesNotMatch(await page.locator('body').innerText(), /preview-only/)
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+    await form.getByRole('button', { name: '保存', exact: true }).click()
+    await form.getByRole('button', { name: '正在验证' }).waitFor()
+    await page.evaluate(() => window.world.saved())
+    await form.waitFor({ state: 'detached' })
+    assert.equal(await page.locator('.xm-toast > span').innerText(), 'API Key 已保存')
+  }))
+
+  check('the personal key field never echoes the submitted text in a failed validation message', (shared) => withHost(shared, async (page) => {
+    const form = await openKeyForm(page, 'Codex')
+    await page.evaluate(() => window.world.notSaved('验证失败：preview-only。'))
+    await form.getByRole('button', { name: '保存', exact: true }).waitFor({ timeout: 3000 })
+    assert.ok(!(await page.locator('body').innerText()).includes('preview-only'))
+    assert.match(await form.getByRole('alert').innerText(), /重新检测/)
+    assert.equal(await page.locator('.xm-toast').count(), 0)
   }))
 
   check('a delayed personal key confirmation never reaches another account', (shared) => withHost(shared, async (page) => {

@@ -1423,7 +1423,11 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
         try {
           // 备份和正式替换之间也可能有客户写入。仅一个设置文件参加换线，重试时仍可逐份核对原始摘要及来源。
           const hooks = pending ? { beforeReplace: () => pending.assertPending() } : switchWrite ?? {}
+          // 套餐、登录和更换到期密钥的自动写入（含整份换线）没有页面的前后核对。
+          // 手动切来源要等自检和可能的回滚，不在这里记录它的临时值。
+          const recordChange = payload.provider === 'codex' && ownership?.automatic && !switchWrite ? context.captureMacCodexSettings() : undefined
           result = saveProviderConfig(payload.provider, apiKey, payload.model, payload.mode, providerRoots, hooks, activeSite.providerBaseUrls, statusLineCommand, availableModels, cliHook, codexModelCatalog, seeded)
+          recordChange?.()
         } catch (error) {
           if (movedConsoleKey) throw withCredentialUndo(error, restoreOfficialCredentialsNow, '原登录留下的官方密钥已暂时移开，切回官方账号时将放回')
           throw error
