@@ -1669,6 +1669,135 @@ describe('canvas controller, paid work on a board', () => {
     expect(texts().at(-1)).not.toContain('可能已经提交')
   })
 
+  it.each([
+    ['original', true], ['original', false], ['edited', true], ['edited', false],
+  ] as const)('stops at the restored slot when Generate rules out an interrupted retry (%s prompt, selected: %s)', async (kind, selected) => {
+    const { fake, controller, projectId, nodes, texts } = await openWithBoard()
+    controller.board.setPrompt(draw.prompt)
+    await controller.board.generate(draw)
+    const original = fake.settle(fake.turns[0].turnId, { status: 'failed', charge: 'not-charged' })
+    const [{ id }] = nodes()
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('ACCOUNT_SWITCHED', '请先核对结果。'))
+    await controller.board.retryNode(id)
+    expect(nodes()[0].state).toBe('unconfirmed')
+    const prompt = kind === 'edited' ? '换成茶' : draw.prompt
+    if (kind === 'edited') controller.board.setPrompt(prompt)
+    await controller.board.generate({ ...draw, prompt, targetId: selected ? id : undefined })
+    await controller.saveAll()
+    expect(nodes()).toMatchObject([{ id, operationId: original.outputs[0].outputId, state: 'failed', charge: 'not-charged' }])
+    expect(fake.snapshot(projectId).document).not.toHaveProperty('pendingTurns')
+    expect(controller.getState().board?.prompt).toBe(prompt)
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+    expect(controller.getState().unresolved).toBe(false)
+    expect(texts().at(-1)).toContain('没有受理')
+    expect(texts().at(-1)).toContain('「重试」')
+    expect(texts().at(-1)).not.toContain('查询结果')
+    await controller.board.retryNode(id)
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(3)
+    expect(fake.service.generateImages.mock.lastCall![0].retryOutputId).toBe(original.outputs[0].outputId)
+  })
+
+  it('does not point to a removed retry button even when another failed picture remains', async () => {
+    const { fake, controller, nodes, texts } = await openWithBoard()
+    await controller.board.generate(draw)
+    await controller.board.generate(draw)
+    for (const turn of fake.turns) fake.settle(turn.turnId, { status: 'failed', charge: 'not-charged' })
+    const [other, { id }] = nodes()
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('ACCOUNT_SWITCHED', '请先核对结果。'))
+    await controller.board.retryNode(id)
+    controller.board.update((history) => ({ ...history, past: [history.present], present: removeNodes(history.present, new Set([id])) }))
+    await controller.board.generate(draw)
+    expect(nodes()).toMatchObject([{ id: other.id, state: 'failed' }])
+    expect(controller.getState().unresolved).toBe(false)
+    expect(texts().at(-1)).toContain('没有受理')
+    expect(texts().at(-1)).not.toMatch(/查询结果|「重试」/)
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(3)
+  })
+
+  it('still asks when the retry was refused but its original picture is unconfirmed', async () => {
+    const { fake, controller, projectId, nodes } = await openWithBoard()
+    await controller.board.generate(draw)
+    const { turnId } = fake.settle(fake.turns[0].turnId, { status: 'failed', charge: 'unknown' })
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('ACCOUNT_SWITCHED', '请先核对结果。'))
+    await controller.board.retryNode(nodes()[0].id)
+    fake.settle(turnId, { status: 'unconfirmed' })
+    await controller.board.generate(draw)
+    await controller.saveAll()
+    expect(fake.snapshot(projectId).document).not.toHaveProperty('pendingTurns')
+    expect(nodes()[0].state).toBe('unconfirmed')
+    expect(controller.getState().unresolved).toBe(true)
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+  })
+
+  it('still asks about an unknown original request after ruling out a separate retry', async () => {
+    const { fake, controller, projectId, nodes } = await openWithBoard()
+    await controller.board.generate(draw)
+    fake.settle(fake.turns[0].turnId, { status: 'failed', charge: 'not-charged' })
+    const [{ id }] = nodes()
+    fake.service.generateImages.mockRejectedValueOnce(new Error('no reply'))
+    await controller.board.generate(draw)
+    const original = fake.service.generateImages.mock.lastCall![0].clientRequestId
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('ACCOUNT_SWITCHED', '请先核对结果。'))
+    await controller.board.retryNode(id)
+    await controller.board.generate({ ...draw, targetId: id })
+    await controller.saveAll()
+    expect(nodes()).toMatchObject([{ id, state: 'failed', charge: 'not-charged' }])
+    expect(fake.snapshot(projectId).document.pendingTurns).toEqual([{ turnId: original }])
+    expect(controller.getState().unresolved).toBe(true)
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps checking a retry missing from an older history until the exact picture comes back', async () => {
+    const { fake, controller, projectId, disconnect, nodes } = await openWithBoard()
+    controller.board.setPrompt(draw.prompt)
+    await controller.board.generate(draw)
+    const original = fake.settle(fake.turns[0].turnId, { status: 'failed', charge: 'not-charged' })
+    const [{ id }] = nodes()
+    loseReplyAndFirstLookup(fake)
+    await controller.board.retryNode(id)
+    await controller.saveAll()
+    disconnect()
+    const pending = fake.snapshot(projectId).document.pendingTurns
+    const paid = fake.turns.pop()!
+    const backup = { ...original, historyIncomplete: true as const }
+    fake.turns[0] = backup
+    const next = await reopenBoard(fake, projectId)
+    await next.board.checkNode(id)
+    await next.saveAll()
+    expect(next.getState().board?.history.present.nodes).toMatchObject([{ id, state: 'unconfirmed' }])
+    expect(next.getState().board?.history.present.nodes[0].charge).toBeUndefined()
+    expect(fake.snapshot(projectId).document.pendingTurns).toEqual([{ turnId: paid.turnId, retryOutputId: original.outputs[0].outputId }])
+    expect(fake.snapshot(projectId).document.pendingTurns).toEqual(pending)
+    expect(fake.service.checkOutput).not.toHaveBeenCalled()
+    fake.turns.push({ ...paid, outputs: [{ ...paid.outputs[0], status: 'done', assetId: 'paid' }] })
+    await next.board.checkNode(id)
+    await next.saveAll()
+    expect(next.getState().board?.history.present.nodes).toMatchObject([{ id, assetId: 'paid' }])
+    expect(fake.snapshot(projectId).document).not.toHaveProperty('pendingTurns')
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([0, 1])('keeps only the retry whose own slot is missing history after reopening (slot %i)', async (index) => {
+    const { fake, controller, projectId, disconnect, nodes } = await openWithBoard()
+    controller.select('image', { ...controller.getState().selections.image, amount: 2 })
+    await controller.board.generate(draw)
+    const [{ turnId, outputs }] = fake.turns
+    for (const position of [0, 1]) fake.settle(turnId, { status: 'failed', charge: 'not-charged' }, position)
+    const target = nodes()[index]
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('ACCOUNT_SWITCHED', '请先核对结果。'))
+    await controller.board.retryNode(target.id)
+    await controller.saveAll()
+    disconnect()
+    fake.turns[0] = { ...fake.turns[0], historyIncomplete: [outputs[0].outputId] }
+    const next = await reopenBoard(fake, projectId)
+    await next.saveAll()
+    const shown = next.getState().board?.history.present.nodes
+    expect(shown?.[index].state).toBe(index === 0 ? 'unconfirmed' : 'failed')
+    expect(shown?.[index].charge).toBe(index === 0 ? undefined : 'not-charged')
+    expect(fake.snapshot(projectId).document.pendingTurns?.length ?? 0).toBe(index === 0 ? 1 : 0)
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+  })
+
   it('restores the original uncharged slot when the retry was never registered', async () => {
     const { fake, controller, projectId, disconnect, nodes } = await openWithBoard()
     controller.board.setPrompt(draw.prompt)

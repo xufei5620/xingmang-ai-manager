@@ -148,11 +148,16 @@ function isProvenFree({ phase }: GenerationRequest): boolean {
 
 /** 一张图现在什么样：先看手上正在做的，再看 generation-desk 记的，最后才是自己记的那句话。 */
 export function describeOutput(
-  stored: StoredOutput, live: LiveState | undefined, request: GenerationRequest | undefined, uncertain: boolean, video = false,
+  stored: StoredOutput, live: LiveState | undefined, request: GenerationRequest | undefined, uncertain: boolean, place: CanvasTurnPlace,
 ): CanvasOutput {
+  const video = place === 'video'
   const unconfirmed = video ? outputMessages.unconfirmedVideo : outputMessages.unconfirmed
   const base = { outputId: stored.outputId, ...(stored.kitItem ? { kitItem: stored.kitItem } : {}) }
   if (live) return { ...base, ...live }
+  // 旧副本补回的是轮次，不是扣费结论。失败原因、已经处理完，甚至账本没报损坏，都不能证明这张图没有发出。
+  if (place === 'board' && !request && stored.ending !== 'stopped' && stored.ending !== 'not-sent') {
+    return { ...base, status: 'unconfirmed', customerMessage: outputMessages.recordMissing }
+  }
   if (stored.ending === 'insufficient-balance') return { ...base, status: 'insufficient-balance', charge: request && isProvenFree(request) ? 'not-charged' : 'unknown' }
   if (!request) {
     // 记录里本来该有、却没读出来：不敢说没扣费。
