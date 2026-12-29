@@ -45,6 +45,23 @@ describe('renderer tool source', () => {
     expect(sourceFor({ ...blank, grokLoginMode: 'oidc' }, 'grok', storage)).toBe('official')
   })
 
+  it.each(['oidc', 'api_key', null])('blocks a broken Grok configuration and preserves the separate login for repair (%s)', (grokLoginMode) => {
+    const config = { ...relayConfig(), hasApiKey: false, matchesRelay: false, actualBaseUrl: '', model: '', grokLoginMode }
+    const broken = { ...config, configBroken: true }
+    expect(connectionReady(broken, 'grok', null)).toBe(false)
+    expect(sourceFor(broken, 'grok', null)).toBe('unknown')
+    expect(brokenConfigRepairTarget('grokConfig', broken)).toBe(grokLoginMode ? 'official' : 'account')
+    expect(brokenConfigOf(config, 'grok')).toBeNull()
+    expect(connectionReady(config, 'grok', null)).toBe(Boolean(grokLoginMode))
+  })
+
+  it('does not launch a broken Grok config even if the relay fields are still present', () => {
+    const config = { ...relayConfig(), configurationOwnership: 'account' as const, grokLoginMode: 'oidc' }
+    expect(connectionReady(config, 'grok', null)).toBe(true)
+    expect(connectionReady({ ...config, configBroken: true }, 'grok', null)).toBe(false)
+    expect(brokenConfigRepairTarget('grokConfig', config)).toBe('account')
+  })
+
   // Codex 的「DeepSeek 开放平台」来源（客户自己的 DeepSeek 密钥）：地址不是当前账号的站，但不是「别家的密钥」。
   it('reads the DeepSeek platform as its own ready source for Codex only, never as a foreign key', () => {
     const storage = memoryStorage()
@@ -92,7 +109,8 @@ describe('renderer tool source', () => {
     expect(brokenConfigOf({ codexAuthBroken: true }, 'codex')).toBe('codexAuth')
     expect(brokenConfigOf({ configBroken: true }, 'claude')).toBe('claudeSettings')
     expect(brokenConfigOf({ configBroken: true }, 'gemini')).toBeNull()
-    expect(brokenConfigOf({ configBroken: true }, 'grok')).toBeNull()
+    expect(brokenConfigOf({ configBroken: true }, 'grok')).toBe('grokConfig')
+    expect(brokenConfigOf({ codexAuthBroken: true }, 'grok')).toBeNull()
     expect(brokenConfigOf({ codexAuthBroken: true }, 'claude')).toBeNull()
     expect(brokenConfigOf({ configBroken: false, codexAuthBroken: false }, 'codex')).toBeNull()
 

@@ -5,6 +5,16 @@ import { describeInstall, readInstallView } from '../../pages/first-run/install-
 import { agentLooks, blankSnapshot, findAgentToolId, isAgentToolId, toAgentStatus, toAgentTools } from './agents-view'
 
 describe('agents page view', () => {
+  it('lets a customer choose the same official source to repair a damaged configuration', () => {
+    const [base] = blankSnapshot('checking').tools
+    const [tool] = toAgentTools({
+      accountLabel: '星芒账号',
+      tools: [{ ...base, id: 'claude', status: { kind: 'installed', version: null, updateVersion: null }, source: 'official', configIssue: 'broken' }],
+    }, {}, 'windows')
+    expect(tool.sourceId).toBeUndefined()
+    expect(tool.configIssue).toBe('broken')
+  })
+
   it('shows every tool as unread instead of checking forever when the first read fails', () => {
     const unread = blankSnapshot('unknown').tools
     expect(unread.map(({ id }) => id)).toEqual(Object.keys(agentLooks))

@@ -396,6 +396,7 @@ const ccSwitchHeaderText = '已被 CC Switch 接管'
  */
 function headerIssueText(status: string): string | null {
   return status === 'configBroken' ? '的配置文件已损坏'
+    : status === 'configUnavailable' ? '的配置未能读取'
     : status === 'configChanged' ? '的配置已被修改'
     : status === 'ccSwitch' ? ccSwitchHeaderText
     : status === 'otherSiteKey' ? '未使用当前账号'
@@ -991,7 +992,8 @@ export function Home(props: HomeProps) {
     const config = snapshot?.config.providers[tool.provider]
     // 配置那一块没读到时，连接状态是未知而不是「还没配 Key」，
     // 否则用户会以为自己的配置丢了。工具本身的安装、卸载不受影响。
-    const configUnavailable = !tool.error && tool.status.installed && configFailure !== null
+    const readFailed = tool.status.installed && config?.configReadFailed === true
+    const configUnavailable = !tool.error && (readFailed || (tool.status.installed && configFailure !== null))
     // 开机先画出来的是上次的检测结果（cachedAt），装没装、配置归谁都可能已经变了，
     // 这时不下「被改过」「第三方配置」的结论，真结果回来再说。
     // 这次写 Key 时服务端说这个账号没开通它：再点「配置」也配不上，别显示成「还没配 Key」。
@@ -1000,7 +1002,7 @@ export function Home(props: HomeProps) {
     const ownershipPending = snapshot !== null && (Boolean(snapshot.system.cachedAt) || ownershipAwaitingAccount(snapshot.config, tool))
     const settled = Boolean(config) && !ownershipPending
     const ccSwitch = config && settled ? ccSwitchLeftoverFor(config, tool.provider, tool.source) : null
-    const foreignKey = config && settled ? foreignKeyKind(config, tool.source) : null
+    const foreignKey = config && settled && !configUnavailable ? foreignKeyKind(config, tool.source) : null
     const shadowed = Boolean(config) && settled && codexNeedsRepair(config!, tool.provider)
     // 修完就能用的，「打开」照旧给：点下去先修再打开（App 的 launch），不让人先去配置里绕一圈。
     const repairLaunch = shadowed && readyOnceRepaired(config!, tool.provider)
@@ -1055,10 +1057,10 @@ export function Home(props: HomeProps) {
     const waitingForScan = loading && !launchReadyBeforeScan(tool)
     // 扫描结束后仍可能在写入和复核新线路，旧配置不能在这段时间被工具读走。
     const waitingForAccount = openable && launchWaitingForAccount(tool.provider)
-    const primaryLabel = launchJob ? '打开中' : uninstallJob ? '卸载中' : installJob ? '安装中' : unrecognized ? '使用星芒安装' : configUnavailable ? '重新配置'
+    const primaryLabel = launchJob ? '打开中' : uninstallJob ? '卸载中' : installJob ? '安装中' : unrecognized ? '使用星芒安装' : readFailed ? '重新检测' : configUnavailable ? '重新配置'
       : bootstrapBusy && !tool.configured ? '配置中' : tool.error ? '重新检测' : !tool.status.installed ? installFailure ? gatedInstallLabel ?? '重试' : manualInstall ? '安装指南' : gatedInstallLabel ?? '安装'
       : openable ? '打开' : status === 'notEnabled' && props.onHelp ? '联系客服' : '确认连接'
-    const primary = () => unrecognized ? props.onInstall(tool.id) : configUnavailable ? props.onConfigure(tool.id) : tool.error ? props.onScan() : !tool.status.installed ? props.onInstall(tool.id)
+    const primary = () => unrecognized ? props.onInstall(tool.id) : readFailed || tool.error ? props.onScan() : configUnavailable ? props.onConfigure(tool.id) : !tool.status.installed ? props.onInstall(tool.id)
       // 账号没开通的，「确认连接」点进去是配置框，帮不上忙：换成去找客服（主路卡点 F5）。
       : !openable ? status === 'notEnabled' && props.onHelp ? props.onHelp() : props.onConfigure(tool.id)
       : startsFresh ? props.onLaunchInNewFolder?.(tool.id, true) : props.onLaunch(tool.id, lastWorkspace?.path)
@@ -1263,6 +1265,7 @@ export function Home(props: HomeProps) {
         : state.updateFailure ? desktopUpdateFailedLine
         : state.unrecognized ? unrecognizedInstallDetail
         : status === 'configBroken' && state.broken ? brokenConfigDetails[state.broken]
+        : status === 'configUnavailable' && state.config?.configReadFailed ? '未能读取工具配置，请检查文件权限后重新检测。'
         : status === 'configConflict' ? describeConfigurationConflict(name)
         : status === 'configChanged' ? configChangedDetail
         : status === 'codexShadowed' ? codexShadowedDetail

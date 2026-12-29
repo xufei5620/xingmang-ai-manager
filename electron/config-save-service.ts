@@ -8,6 +8,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { GrokWriteUnconfirmedError } from './account-source-switch'
 import { offeredModelUpgradeKey, type SeededToolDefault } from './app-settings'
 import { activeProviderIds, isActiveProviderId, type ProviderId, providerIds } from './catalog'
 import { type CcSwitchLeftover, inspectCcSwitchInstalled, resolveCcSwitchLeftover } from './cc-switch-leftover'
@@ -67,6 +68,7 @@ import {
   managedGlobalResponseLanguagePresent,
   type NativeConfigInspection,
   type NativeConfigSummary,
+  type AccountSwitchWrite,
   planProviderModelReplace,
   planProviderPickerRefresh,
   planProviderRouteFollow,
@@ -85,6 +87,7 @@ import {
   type SeededToolDefaults,
   takeBackCodexModelCatalog,
   toNativeConfigSummary,
+  unreadableGrokConfig,
   withRecordedConfigReads,
 } from './config-files'
 import { type EditorId, ensureEditorClaudeLoginPromptDisabled } from './editor-claude-login-prompt'
@@ -123,7 +126,11 @@ import { isUntouchedStarterWorkspace } from './starter-workspace'
 import { resolveRememberedWorkspace } from './workspace-guard'
 import { applyStandingInstructions, type StandingInstructionsSaveResult } from './standing-instructions'
 
-type AccountSave = { source: 'account'; automatic: boolean }
+export interface AccountSave {
+  source: 'account'
+  automatic: boolean
+  switchWrite?: AccountSwitchWrite
+}
 
 /** Grok 的对话已在目标线路上时，出图地址还停在本站另一条线路的两种：定点改得了的，和写法特别、只能整份合并的。 */
 function routeMergeStillNeeded(plan: ProviderRoutePlan): boolean {
@@ -368,7 +375,7 @@ export interface ConfigSaveServiceDependencies {
   restoreOfficialCredentialsNow: () => boolean
   moveOfficialCredentialsAside: () => boolean
   withCredentialUndo: (error: unknown, undo: () => unknown, leftover: string) => unknown
-  applyXingmangAiSkillForCodexAccount: (official: boolean) => Promise<void>
+  applyXingmangAiSkillForCodexAccount: (official: boolean, switchWrite?: AccountSwitchWrite) => Promise<void>
   /**
    * 线路跟随那边：配置里那把是不是当前账号签给这个工具、本机缓存着的那把（读不到缓存、没接上账号 = 不是）。
    * 「保持当前」重置读不了的配置时，来源记录对不上就靠它认人。缺省 = 不认（旧行为）。
@@ -477,6 +484,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       providers: Object.fromEntries(
         providerIds.map((id) => {
           const { current, hooks, ownership, officialLoginPresent } = providers[id]
+          if (current.configReadFailed) return [id, { ...toNativeConfigSummary(current), configurationOwnership: ownership }]
           return [id, {
             ...toNativeConfigSummary(current),
             ...(officialLoginPresent !== undefined ? { officialLoginPresent } : {}),
@@ -532,7 +540,15 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
     return configReads.read(key, watched, () => withRecordedConfigReads(() => ({
       routeRecords: toolRouteFollow.read().providers,
       providers: Object.fromEntries(providerIds.map((id) => {
-        const current = inspectNativeProviderConfig(id)
+        let current: NativeConfigInspection
+        try {
+          current = inspectNativeProviderConfig(id)
+        } catch (error) {
+          // 只在汇总时隔离 Grok 的拒读。单独查看密钥、保存时仍须重新校验并拒绝不安全的路径。
+          if (id !== 'grok') throw error
+          current = unreadableGrokConfig(providerConfigPaths(id, providerRoots)[0], activeRelaySite().providerBaseUrls.grok)
+        }
+        if (current.configReadFailed) return [id, { current, hooks: null, ownership: 'unknown' }]
         return [id, {
           current,
           // 填了密钥或地址的不会是官方来源，不去读那份可能很大的 ~/.claude.json（#2375 B09）。
@@ -1315,7 +1331,10 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
     const write = async () => {
       assertOwner()
       if (ownership?.source === 'account' && !owner) throw new Error('请先登录账号再配置账号密钥')
+      const switchWrite = ownership?.switchWrite
+      switchWrite?.assertOriginal()
       const before = inspectNativeProviderConfig(payload.provider)
+      if (before.configReadFailed) throw new Error('无法读取 Grok 的配置或登录记录，已保留原配置，请重新检测')
       const previousOwnership = configOwnership.read(payload.provider, before, owner)
       if (lockedRoute && (previousOwnership !== 'account' || !sameNativeConfigSnapshot(lockedRoute.before, before) || !permitsToolRouteMerge(before))) {
         throw new Error('工具配置或来源在备份期间发生变化，已保留原配置')
@@ -1339,8 +1358,9 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
         : undefined
       const assertUnchanged = () => {
         assertOwner()
+        switchWrite?.assertOriginal()
         const current = inspectNativeProviderConfig(payload.provider)
-        if (!sameNativeConfigSnapshot(before, current) || (lockedRoute && !permitsToolRouteMerge(current))) {
+        if (current.configReadFailed || !sameNativeConfigSnapshot(before, current) || (lockedRoute && !permitsToolRouteMerge(current))) {
           throw new Error('工具配置在模型检测期间发生变化，已保留现有配置，请重新检测')
         }
         if (activeRelaySite().id !== activeSite.id) throw new Error('账号已变化，请重新配置')
@@ -1358,7 +1378,10 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
           by: recovered === 'cached' ? 'cache' : 'record',
         })
       }
-      const apiKey = payload.apiKey.trim() || configured?.apiKey || ''
+      // Grok saves a trimmed value. Use those same bytes for verification and
+      // ownership without changing the original snapshot used to detect edits.
+      const savedKey = configured?.apiKey ?? ''
+      const apiKey = payload.apiKey.trim() || (payload.provider === 'grok' ? savedKey.trim() : savedKey)
       if (!apiKey) throw new Error('请先填写密钥')
       const availableModels = await fetchAvailableModels(apiKey, { site: activeSite, bypassCache: !!lockedRoute })
       if (!availableModels.includes(model)) throw new Error(`当前密钥不支持模型 ${model}，请重新检测并选择可用模型`)
@@ -1399,7 +1422,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
         const movedConsoleKey = !lockedRoute && payload.provider === 'claude' && moveOfficialCredentialsAside()
         try {
           // 备份和正式替换之间也可能有客户写入。仅一个设置文件参加换线，重试时仍可逐份核对原始摘要及来源。
-          const hooks = pending ? { beforeReplace: () => pending.assertPending() } : {}
+          const hooks = pending ? { beforeReplace: () => pending.assertPending() } : switchWrite ?? {}
           result = saveProviderConfig(payload.provider, apiKey, payload.model, payload.mode, providerRoots, hooks, activeSite.providerBaseUrls, statusLineCommand, availableModels, cliHook, codexModelCatalog, seeded)
         } catch (error) {
           if (movedConsoleKey) throw withCredentialUndo(error, restoreOfficialCredentialsNow, '原登录留下的官方密钥已暂时移开，切回官方账号时将放回')
@@ -1422,7 +1445,10 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
         }
         throw error
       }
-      const after = inspectNativeProviderConfig(payload.provider)
+      let after = inspectNativeProviderConfig(payload.provider)
+      if (!pending && after.configReadFailed) after = inspectNativeProviderConfig(payload.provider)
+      const unconfirmed = payload.provider === 'grok' && !pending
+        && (after.configReadFailed || after.apiKey !== apiKey || after.actualBaseUrl !== activeSite.providerBaseUrls.grok || after.model !== model)
       if (pending) {
         assertOwner()
         const target = activeSite.providerBaseUrls[payload.provider]
@@ -1433,7 +1459,13 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
         }
         await pending.commit(after, revision ?? undefined, assertOwner)
       } else {
-        await configOwnership.write(payload.provider, after, source, owner, relayTemplateRevision)
+        // The Grok writer commits exactly this endpoint and key. Bind ownership to that
+        // identity, never to an unreadable placeholder or another editor's replacement.
+        // A later inspection must match the stored digest before accepting the source.
+        const written = unconfirmed
+          ? { ...before, actualBaseUrl: activeSite.providerBaseUrls.grok, apiKey, model, hasApiKey: true, exists: true }
+          : after
+        await configOwnership.write(payload.provider, written, source, owner, relayTemplateRevision)
       }
       if (!previewOnboarding && !lockedRoute) await noteSeededToolDefaults(payload.provider)
       // 这一轮没切换来源。跟随记录、日志和重开提示由持锁的调用方统一处理，不占用旧的界面回调。
@@ -1471,8 +1503,9 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       }
       assertOwner()
       await store.setOfficialProvider(payload.provider, false)
-      if (payload.provider === 'codex') await applyXingmangAiSkillForCodexAccount(false)
+      if (payload.provider === 'codex') await applyXingmangAiSkillForCodexAccount(false, switchWrite)
       await notifyRemoteCodexConfigChanged(payload.provider)
+      if (unconfirmed) throw new GrokWriteUnconfirmedError()
       managedKeyReplaced = ownership?.source === 'account' && apiKey !== before.apiKey
       return result
     }
