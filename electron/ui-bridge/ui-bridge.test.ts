@@ -901,6 +901,21 @@ describe('1.0 UI bridge contracts, policies, validators, and registration', () =
     fixture.dispose()
   })
 
+  it('takes one live folder identifier only with one home folder label and never accepts a stored directory reference', async () => {
+    const fixture = createBridgeFixture()
+    const run = (input: unknown) => Promise.resolve().then(() => fixture.handlers.get('xingmang-ui:chat.saveDraft')!(fixture.trustedEvent(), input))
+    const folder = { kind: 'folder', name: '周报' }
+    const draft = { owner: { siteId: 'xm', userId: 314 }, conversationId: null, text: '整理', extras: [folder], homeFolderId: 'grant-1' }
+    await expect(run(draft)).resolves.toMatchObject({ ok: true })
+    expect(fixture.chat.saveDraft).toHaveBeenCalledExactlyOnceWith(draft)
+    for (const change of [
+      { conversationId: 'conv-1' }, { extras: [] }, { extras: [folder, folder] }, { extras: [{ kind: 'skill', name: '周报' }] },
+      { homeDirectoryId: 'a'.repeat(64) }, { homeFolderId: '/folder' }, { homeFolderId: 'x'.repeat(129) },
+    ]) await expect(run({ ...draft, ...change })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(fixture.chat.saveDraft).toHaveBeenCalledOnce()
+    fixture.dispose()
+  })
+
   it('allows one bounded extra part only on a merged home draft', async () => {
     const fixture = createBridgeFixture()
     const run = (input: unknown) => Promise.resolve().then(() => fixture.handlers.get('xingmang-ui:chat.saveDraft')!(fixture.trustedEvent(), input))

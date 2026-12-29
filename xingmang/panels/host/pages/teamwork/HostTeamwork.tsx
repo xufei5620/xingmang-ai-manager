@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useReducer, useState, useSyncExternalStore } from 'react'
-import type { TeamworkResultPicture } from '../../../../core/teamwork-contract'
+import type { TeamworkResultPreview } from '../../../../core/teamwork-contract'
 import { PageHeader } from '../../../app/PageHeader'
 import { QuestionCard } from '../../../pages/conversation/QuestionCard'
 import type { QuestionResponse } from '../../../pages/conversation/question-draft'
 import { EmptyResult, ResultInFolder, UndoDialog } from '../../../pages/teamwork/FileChanges'
 import { hasFileResult } from '../../../pages/teamwork/task-state'
 import { TeamworkPage } from '../../../pages/teamwork/TeamworkPage'
+import { TextFileResult } from '../../../pages/teamwork/TextResult'
 import type { TeamworkTab } from '../../../pages/teamwork/types'
 import { Button } from '../../../ui/controls'
 import { describeMissingProvider, resolveProviderLogo } from '../../chat/provider-options'
@@ -17,20 +18,21 @@ import { TeamworkComposer } from './TeamworkComposer'
 import { createTeamworkSession, type TeamworkSession } from './teamwork-session'
 import { findArtifactLocation, findRestorable, listRequests, toFileChange, toTeamwork } from './to-teamwork'
 
-/** 只在查看已完成、未撤销的结果时挂载。换版或撤销文件时换掉整张图，旧图不留在画面上。 */
-function ResultPicture({ session }: { session: TeamworkSession }) {
-  const [picture, setPicture] = useState<TeamworkResultPicture | null>()
+/** 只在查看已完成、未撤销的结果时挂载。换版或撤销文件时连同旧正文、确认框一起卸载。 */
+function ResultPreview({ session, onCopy }: { session: TeamworkSession; onCopy(text: string): void }) {
+  const [preview, setPreview] = useState<TeamworkResultPreview | null>()
   useEffect(() => {
     let current = true
     void session.readResultPicture().then((next) => {
-      if (current && next !== undefined) setPicture(next)
+      if (current && next !== undefined) setPreview(next)
     })
     return () => { current = false }
   }, [session])
 
-  if (picture === undefined) return <div className="teamwork-empty" role="status">正在加载预览</div>
-  if (!picture) return <ResultInFolder onOpenFolder={() => void session.showInFolder(null)} />
-  return <img className="teamwork-result-picture" src={picture.url} width={picture.width} height={picture.height} alt="网页预览" onError={() => setPicture(null)} />
+  if (preview === undefined) return <div className="teamwork-empty" role="status">正在加载预览</div>
+  if (!preview) return <ResultInFolder onOpenFolder={() => void session.showInFolder(null)} />
+  if ('format' in preview) return <TextFileResult preview={preview} onCopy={onCopy} />
+  return <img className="teamwork-result-picture" src={preview.url} width={preview.width} height={preview.height} alt="网页预览" onError={() => setPreview(null)} />
 }
 
 export function HostTeamwork({ domains, openedId, back, platform, showToast, navigate }: HostPageProps<'teamwork' | 'taskRollback'>) {
@@ -109,6 +111,7 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
   }
 
   const stop = () => void session.act('stop', (_, api) => api.stop({ teamworkId }))
+  const copyResult = (text: string) => copyText(text, showToast)
   const { preview, rollback } = state
   const teamwork = toTeamwork(snapshot, rollback)
   return (
@@ -117,8 +120,8 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
         key={teamworkId}
         teamwork={teamwork}
         tab={tab}
-        onCopyResult={(text) => copyText(text, showToast)}
-        result={hasFileResult(teamwork) ? <ResultPicture key={JSON.stringify([teamworkId, snapshot.revision, rollback?.updatedAt])} session={session} /> : undefined}
+        onCopyResult={copyResult}
+        result={hasFileResult(teamwork) ? <ResultPreview key={JSON.stringify([teamworkId, snapshot.revision, rollback?.updatedAt])} session={session} onCopy={copyResult} /> : undefined}
         selectedTaskId={selectedTaskId}
         composer={question && asking && askerName !== undefined
           ? <QuestionCard key={question.questionId} questions={question.questions} providerName={askerName} owner={{ name: askerName, logo: resolveProviderLogo(question.providerId), task: asking.title, position: 1, total: snapshot.questions.length }} onSubmit={(response) => answer(question.questionId, response)} onStop={stop} />

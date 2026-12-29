@@ -1,5 +1,5 @@
 import type { TaskRollbackPreviewResult, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
-import type { TeamworkResultPicture, TeamworkSnapshot } from '../../../../core/teamwork-contract'
+import type { TEAMWORK_LIMITS, TeamworkResultPreview, TeamworkSnapshot } from '../../../../core/teamwork-contract'
 import type { UiDomainApis } from '../../bridge'
 import { createLatestRequest } from '../../latest-request'
 import { createObservable } from '../../observable'
@@ -21,6 +21,8 @@ type Reply<TData> = Promise<{ readonly ok: true; readonly data: TData } | { read
 
 const unfinishedText = '操作未完成，请重试'
 const unconfirmedText = '未能确认是否已完成，请以页面显示为准'
+// 界面只引入契约类型，借数字字面量核对两边的上限。
+const maxTextPreviewBytes: typeof TEAMWORK_LIMITS.maxTextPreviewBytes = 131_072
 
 export type TeamworkSession = ReturnType<typeof createTeamworkSession>
 
@@ -179,15 +181,21 @@ export function createTeamworkSession({ domains, conversationId, notify }: { rea
     },
 
     /** undefined 表示已经换了画面，null 表示这一版只能在文件夹里看。 */
-    async readResultPicture(): Promise<TeamworkResultPicture | null | undefined> {
+    async readResultPicture(): Promise<TeamworkResultPreview | null | undefined> {
       const { snapshot, rollback } = store.getState()
       if (!open || snapshot?.status !== 'completed') return undefined
       const { teamworkId, revision } = snapshot
       const reply = await teamwork.getResultPicture({ teamworkId, revision }).catch(() => undefined)
       const latest = store.getState()
       if (!open || latest.snapshot?.teamworkId !== teamworkId || latest.snapshot.revision !== revision || latest.rollback?.updatedAt !== rollback?.updatedAt) return undefined
-      const picture = reply?.ok ? reply.data : null
-      return picture?.url.startsWith('data:image/webp;base64,') ? picture : null
+      const preview = reply?.ok ? reply.data : null
+      if (!preview) return null
+      if ('format' in preview) {
+        if (preview.format !== 'markdown' && preview.format !== 'text') return null
+        return typeof preview.text === 'string' && preview.text.length <= maxTextPreviewBytes
+          && preview.text.trim() && new TextEncoder().encode(preview.text).length <= maxTextPreviewBytes ? preview : null
+      }
+      return preview.url.startsWith('data:image/webp;base64,') ? preview : null
     },
 
     async openUndo(): Promise<void> {

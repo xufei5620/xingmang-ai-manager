@@ -4,6 +4,7 @@ import { commandRequest, teamworkSamples } from '../../fixtures/teamwork'
 import * as controls from '../../ui/controls'
 import { groupEntries } from './TeamworkLog'
 import { TeamworkPage, type TeamworkPageProps } from './TeamworkPage'
+import { TextFileResult } from './TextResult'
 import type { Teamwork, TeamworkTask } from './types'
 
 function doNothing() {}
@@ -48,6 +49,34 @@ function render(teamwork: Teamwork, props: Partial<TeamworkPageProps> = {}): str
 }
 
 describe('teamwork page', () => {
+  it('formats a read-only Markdown file like a chat message without loading images or running HTML', () => {
+    const text = '# 周报\n\n| 进度 | 计划 |\n| --- | --- |\n| **完成** | 核对 |\n\n- [x] 整理\n\n[网址](https://example.invalid/)\n\n[本地](file:///report.md)\n\n![图片](https://example.invalid/photo.png)\n\n<script>hello()</script>'
+    const onCopy = vi.fn()
+    const html = render(teamworkSamples.finished, {
+      tab: 'result',
+      result: <TextFileResult preview={{ name: '周报.md', format: 'markdown', text }} onCopy={onCopy} />,
+    })
+    const panel = html.slice(html.indexOf('teamwork-panel-body result'))
+    expect(html).toContain('打开文件夹')
+    expect(panel).toContain('周报.md')
+    expect(panel).toContain('<h1>周报</h1>')
+    expect(panel).toContain('<table>')
+    expect(panel).toContain('<strong>完成</strong>')
+    expect(panel).toContain('disabled=""')
+    expect(panel).toContain('href="https://example.invalid/"')
+    expect(panel).toContain('来自 example.invalid，未加载')
+    expect(panel).toContain('&lt;script&gt;hello()&lt;/script&gt;')
+    expect(panel).not.toMatch(/<img|<script|contenteditable|file:\/\/|请在文件夹中打开/i)
+    expect(onCopy).not.toHaveBeenCalled()
+  })
+
+  it('shows a plain text file literally with its original whitespace', () => {
+    const text = '  **原文**\n\n\t[一](https://example.invalid/)\n<script>hello()</script>'
+    const html = renderToStaticMarkup(<TextFileResult preview={{ name: '说明.txt', format: 'text', text }} onCopy={doNothing} />)
+    expect(html).toContain('  **原文**\n\n\t[一](https://example.invalid/)\n&lt;script&gt;hello()&lt;/script&gt;')
+    expect(html).not.toMatch(/<strong|<script|<a |<textarea/)
+  })
+
   it('opens the completed step text while other steps are still running and copies it verbatim', () => {
     const resultText = '  第一行\n\n  <img src=x onerror=alert(1)>\n| 时间 | 项目 |\n| --- | --- |\n| 周一 | 写作 |\n'
     const copy = vi.fn()

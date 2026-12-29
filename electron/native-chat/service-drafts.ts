@@ -11,6 +11,7 @@ import {
 } from '../safe-local-data'
 import type { ChatDomainService, ChatDraft, ChatDraftContinuation, ChatDraftExtra, ChatDraftOwner, ChatDraftsSnapshot, ChatHeldQuestion, ChatSaveDraftInput, ChatSaveDraftResult } from '../ui-bridge/core/chat-contract'
 import { isCatalogId, isCatalogModel } from './service-catalog-options'
+import type { NativeChatFolders, NativeChatProjectTarget } from './service-folders'
 import type { NativeChatIndexStore } from './service-model'
 import { checkFields, failure, reject, ServiceFault, validId, type ChatScope } from './service-scope'
 import { isInteractionMode, isPermissionMode } from './types'
@@ -46,14 +47,16 @@ const readDelay = 100
 const removeAttempts = 5
 const removeDelay = 20
 
-type StoredDraft = Omit<ChatSaveDraftInput, 'owner'>
+type StoredDraft = Omit<ChatSaveDraftInput, 'owner' | 'homeFolderId'> & { readonly homeDirectoryId?: string }
+type ResolveDraftFolder = (directoryId: string) => Promise<NativeChatProjectTarget | null>
+export type ListNativeDrafts = (resolveFolder?: ResolveDraftFolder) => ReturnType<ChatDomainService['listDrafts']>
 
 export interface NativeChatDrafts {
   /**
    * Throws while the folder cannot be read. A file that is held or does not
    * fit in the remaining budget stays unread until a later try gets through.
    */
-  read(owner: ChatDraftOwner): Promise<Pick<ChatDraftsSnapshot, 'drafts' | 'unread' | 'notWritten'>>
+  read(owner: ChatDraftOwner): Promise<Pick<ChatDraftsSnapshot, 'drafts' | 'unread' | 'notWritten'> & { homeDirectoryId?: string }>
   /**
    * Answers once it has been written, or could not be. Without room the last
    * complete draft stays in place. Throws while the words of last time cannot
@@ -136,13 +139,14 @@ function packContinuation<T extends ChatDraftContinuation>(item: T): T {
   return { ...item, ...(item.retryExtras && { retryExtras: item.retryExtras.map(toExtra) }) }
 }
 
-function pack({ conversationId, text, homeOverflow, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, forkDraftChoice, heldQuestions, folderMove }: StoredDraft, limit = maximumBytes): Entry {
+function pack({ conversationId, text, homeOverflow, homeDirectoryId, extras, unconfirmedText, unconfirmedExtras, unconfirmedRepeats, continuation, forkDraftChoice, heldQuestions, folderMove }: StoredDraft, limit = maximumBytes): Entry {
   const draft: StoredDraft = {
     conversationId, text, ...(extras?.length ? { extras: extras.map(toExtra) } : {}),
     ...(folderMove && { folderMove: 'from' in folderMove ? { from: folderMove.from } : {
       to: folderMove.to, text: folderMove.text, ...(folderMove.extras?.length && { extras: folderMove.extras.map(toExtra) }),
     } }),
     ...(homeOverflow !== undefined && { homeOverflow }),
+    ...(homeDirectoryId && { homeDirectoryId }),
     ...(continuation && { continuation: packContinuation(continuation) }),
     ...(forkDraftChoice && { forkDraftChoice: { ...forkDraftChoice } }),
     ...(heldQuestions?.length ? { heldQuestions: heldQuestions.map(packContinuation) } : {}),
@@ -162,6 +166,8 @@ function pack({ conversationId, text, homeOverflow, extras, unconfirmedText, unc
   const envelopeBytes = draftEnvelopeBytes + Buffer.byteLength(heldMarker)
   const json = JSON.stringify({ ...draft, heldQuestions: storedQuestions })
   const bytes = Buffer.byteLength(json) + envelopeBytes
+  // The customer's words take priority over the optional folder hint.
+  if (bytes > limit && homeDirectoryId) return pack({ ...draft, homeDirectoryId: undefined }, limit)
   if (bytes <= limit || text !== '' || draft.extras || !unconfirmedText) return { draft, json, heldMarker, bytes }
   // Changing a typed sentence into a pending send must fit even on a full shelf.
   // This disk-only tuple saves enough for the largest safe repeat count without
@@ -255,7 +261,12 @@ function parseDraft(value: unknown): StoredDraft | null {
 
 /** Accept both versions of the disk record, never the compact form over IPC. */
 function parseStoredDraft(value: unknown): StoredDraft | null {
-  if (!Array.isArray(value)) return parseDraft(value)
+  if (!Array.isArray(value)) {
+    const draft = parseDraft(value)
+    const id = isRecord(value) ? value.homeDirectoryId : undefined
+    return draft?.conversationId === null && typeof id === 'string' && /^[0-9a-f]{64}$/.test(id)
+      && draft.extras?.filter(item => item.kind === 'folder').length === 1 ? { ...draft, homeDirectoryId: id } : draft
+  }
   const [conversationId, sent, repeats, details] = value
   if (value.length !== 4 || !isText(sent) || !sent || typeof repeats !== 'number' || !isRecord(details)
     || Object.keys(details).some(key => !['extras', 'continuation', 'heldQuestions'].includes(key))) return null
@@ -265,7 +276,7 @@ function parseStoredDraft(value: unknown): StoredDraft | null {
   })
 }
 
-function restoreStoredDraft(record: Record<string, unknown> | null): ChatDraft | null {
+function restoreStoredDraft(record: Record<string, unknown> | null): StoredDraft | null {
   const draft = parseStoredDraft(record?.draft)
   const indexes = record?.unconfirmedHeld
   if (indexes === undefined) return draft
@@ -667,14 +678,16 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       for (const slot of shelf.values()) if (!await ready(shelf, slot)) unread.push(slot.conversationId)
       for (const slot of shelf.values()) if (slot.entry?.draft.folderMove) await finishFolderMove(shelf, slot)
       const drafts: ChatDraft[] = []
+      let homeDirectoryId: string | undefined
       for (const slot of shelf.values()) {
         if (!slot.entry) continue
-        const { folderMove, ...draft } = slot.entry.draft
+        const { folderMove, homeDirectoryId: directoryId, ...draft } = slot.entry.draft
         // The other half may still arrive when a locked file is released.
         if (folderMove && 'to' in folderMove && unread.includes(folderMove.to)) {
           unread.push(draft.conversationId)
           continue
         }
+        if (draft.conversationId === null) homeDirectoryId = directoryId
         drafts.push(draft)
       }
       // The app was killed after the words had arrived in a conversation and before they left the home page.
@@ -687,6 +700,7 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       if (moved && home) clear(shelf, home)
       return {
         drafts: moved ? drafts.filter(({ conversationId }) => conversationId !== null) : drafts,
+        ...(!moved && homeDirectoryId && { homeDirectoryId }),
         ...(unread.length ? { unread } : {}),
         ...([...shelf.values()].some(slot => slot.entry && !isKept(slot)) ? { notWritten: true } : {}),
       }
@@ -708,7 +722,11 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
       slot.entry = next
       if (settles) slot.settled = true
       const written = new Promise<void>(resolve => { slot.waiting.push(resolve) })
-      schedule(shelf, slot, settles ? settledDelay : typingDelay)
+      // A selection can be the last change before closing. Keep the old
+      // words if writing it fails, just as we would for a text edit.
+      const picked = draft.conversationId === null && (next?.draft.homeDirectoryId !== previous?.draft.homeDirectoryId
+        || next?.draft.extras?.find(item => item.kind === 'folder')?.name !== previous?.draft.extras?.find(item => item.kind === 'folder')?.name)
+      schedule(shelf, slot, picked ? 0 : settles ? settledDelay : typingDelay)
       await written
       // A refused transfer must not silently arrive on a later automatic retry.
       if (next?.draft.folderMove) {
@@ -758,12 +776,15 @@ export function createNativeChatDrafts(root: string): NativeChatDrafts {
   }
 }
 
-export function createDraftMethods(scope: ChatScope, store: Pick<NativeChatIndexStore, 'read'>, drafts?: NativeChatDrafts): Pick<ChatDomainService, 'listDrafts' | 'saveDraft'> {
+export function createDraftMethods(scope: ChatScope, store: Pick<NativeChatIndexStore, 'read'>, folders: NativeChatFolders, drafts?: NativeChatDrafts): {
+  listDrafts: ListNativeDrafts
+  saveDraft: ChatDomainService['saveDraft']
+} {
   return {
-    listDrafts: () => scope.scoped(async lease => {
+    listDrafts: resolveFolder => scope.scoped(async lease => {
       if (!drafts) reject('UNSUPPORTED')
       const owner = { siteId: lease.siteId, userId: lease.userId }
-      const found = await drafts.read(owner).catch(() => reject('CONVERSATION_READ_FAILED'))
+      const { homeDirectoryId, ...found } = await drafts.read(owner).catch(() => reject('CONVERSATION_READ_FAILED'))
       // The app was killed between removing a conversation and removing its words. Read after the
       // words, or a conversation that has just begun would look like one that is gone.
       const index = await store.read(lease).catch(() => null)
@@ -773,8 +794,19 @@ export function createDraftMethods(scope: ChatScope, store: Pick<NativeChatIndex
       // An unreadable list tells us nothing about the missing conversations.
       // Leave them for a retry without holding back the home page or a new conversation.
       const hidden = new Set(gone ?? unmatched)
+      let homeFolder = null
+      if (index && homeDirectoryId && resolveFolder) {
+        scope.check(lease)
+        const target = await resolveFolder(homeDirectoryId).catch(() => null)
+        scope.check(lease)
+        const label = found.drafts.find(item => item.conversationId === null)?.extras?.find(item => item.kind === 'folder')
+        if (target && label && toExtra({ kind: 'folder', name: path.basename(target.projectPath) }).name === label.name) {
+          homeFolder = folders.restoreDraftFolder(lease, target, homeDirectoryId)
+        }
+      }
       return {
         ...found, owner, maxTextLength: maximumTextLength, supportsHomeOverflow: true,
+        ...(resolveFolder && { homeFolder }),
         ...(gone === null && { unread: [...(found.unread ?? []), ...unmatched] }),
         drafts: found.drafts.filter(({ conversationId }) => conversationId === null || !hidden.has(conversationId)),
       }
@@ -784,13 +816,16 @@ export function createDraftMethods(scope: ChatScope, store: Pick<NativeChatIndex
     // person has come in, words of the last one are refused, however late they arrive.
     async saveDraft(input) {
       try {
-        checkFields(input, ['owner', 'conversationId', 'text', 'homeOverflow', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'forkDraftChoice', 'heldQuestions', 'folderMove'])
+        checkFields(input, ['owner', 'conversationId', 'text', 'homeOverflow', 'homeFolderId', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'forkDraftChoice', 'heldQuestions', 'folderMove'])
         checkFields(input.owner, ['siteId', 'userId'])
         const draft = parseDraft(input) ?? reject('INVALID_INPUT')
         if (!drafts) reject('UNSUPPORTED')
         const owner = scope.getOwner()
         if (!owner || owner.siteId !== input.owner.siteId || owner.userId !== input.owner.userId) reject('ACCOUNT_SWITCHED')
-        return { ok: true, data: await drafts.save(owner, draft) }
+        if (input.homeFolderId !== undefined && (!validId(input.homeFolderId) || draft.conversationId !== null
+          || draft.extras?.filter(item => item.kind === 'folder').length !== 1)) reject('INVALID_INPUT')
+        const homeDirectoryId = input.homeFolderId && scope.isCurrent(owner) ? folders.draftDirectoryId(owner, input.homeFolderId) : undefined
+        return { ok: true, data: await drafts.save(owner, { ...draft, homeDirectoryId }) }
       } catch (error) {
         return { ok: false, error: error instanceof ServiceFault ? error.detail : failure('BACKEND_GUARD_BLOCKED') }
       }

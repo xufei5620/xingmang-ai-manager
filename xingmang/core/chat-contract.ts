@@ -1407,6 +1407,8 @@ export type ChatDraftOwner = Pick<UiAccountLease, 'siteId' | 'userId'>
 
 export interface ChatDraftsSnapshot {
   readonly owner: ChatDraftOwner
+  /** 首页草稿的项目仍在且已核对时，给这次登录一份新的选择。null 表示没有，旧主程序不回这一项。 */
+  readonly homeFolder?: ChatProjectFolderRef | null
   /** 一段最多存多少个字。再长就不存，由界面当场说明，不截短。 */
   readonly maxTextLength: number
   /** 旧主程序不收第二段，不能拿空稿替代。 */
@@ -1420,6 +1422,8 @@ export interface ChatDraftsSnapshot {
 
 export interface ChatSaveDraftInput extends ChatDraft {
   readonly owner: ChatDraftOwner
+  /** 只传本次选中的临时编号。主程序不会把它当成下一次登录的许可。 */
+  readonly homeFolderId?: string
   /** 换文件夹时两份存档互相核对。新稿存妥前旧稿仍然完整，存妥后旧处只留这里的字和选择。 */
   readonly folderMove?: { readonly from: string } | { readonly to: string; readonly text: string; readonly extras?: readonly ChatDraftExtra[] }
 }

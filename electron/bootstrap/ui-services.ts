@@ -5,7 +5,7 @@ import { createBillingAdapter, type BillingAdapterOptions } from '../adapters/bi
 import { createBillingPaymentStore } from '../adapters/billing-payment-store'
 import type { InvoicePortalWindowController } from '../invoice-portal-window'
 import { resolveActiveUiMode, type PackageUi, type PackageUiMetadata } from '../package-ui'
-import type { NativeChatHoldUntil } from '../native-chat/service'
+import type { NativeChatHoldUntil, NativeChatService } from '../native-chat/service'
 import { createNativeChatIndexStore } from '../native-chat/service-index'
 import { createPaymentOrderProgressReader } from '../payment-status-reader'
 import type { PaymentWindowController, PaymentWindowTerminalEvent } from '../payment-window'
@@ -102,7 +102,7 @@ export type UiAccountBalanceSnapshot = Parameters<NonNullable<BillingAdapterOpti
 
 /** 原生对话服务里宿主要叫的那几样（native-chat/service.ts）。 */
 export interface UiChatHost {
-  readonly service: ChatDomainService
+  readonly service: ChatDomainService & Pick<NativeChatService, 'listDrafts'>
   getActiveTurnCount(): number
   /** 新消息先不收，确定没发出去；在回复的照常。accountSwitched 会放开；给 `released` 的只有叫返回的那个才放开。 */
   holdNewTurns(until?: NativeChatHoldUntil): () => void
@@ -605,6 +605,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     billing: billingAdapter.service,
     chat: chat ? {
       ...chat.service,
+      listDrafts: () => chat.service.listDrafts(projects?.resolveDraftFolder),
       createConversation: input => 'projectId' in input
         ? projects?.createConversation(input) ?? unsupportedResult()
         : chat.service.createConversation(input),
