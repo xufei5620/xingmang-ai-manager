@@ -125,10 +125,11 @@ export function toRunningWorks(snapshot: CodeWorkbenchSnapshot, now: Date): Read
 }
 
 export function toCodeTasks({ projects, tasks }: CodeWorkbenchSnapshot, now: Date): ReadonlyArray<CodeTask> {
-  return tasks.flatMap(({ taskId, projectId, title, state, providerId, updatedAt }) => {
+  return tasks.flatMap(({ taskId, projectId, title, state, providerId, assigningTo, updatedAt }) => {
     const project = projects.find((candidate) => candidate.projectId === projectId)
     return project ? [{
       id: taskId, title, projectName: project.name, projectIcon: 'folder' as const, state, timeLabel: formatUpdatedAt(updatedAt, now),
+      ...(assigningTo === undefined ? {} : { assigningTo: toolInfo[assigningTo].fullName }),
       ...(providerId === undefined ? {} : { toolId: toolIds[providerId] }),
     }] : []
   })

@@ -149,6 +149,7 @@ export interface CodeTask {
   projectName: string
   projectIcon: IconName
   state: 'todo' | 'running' | 'done'
+  assigningTo?: string
   toolId?: CodeToolId
   timeLabel: string
   /** 从哪里同步来的，例如 GitHub。 */

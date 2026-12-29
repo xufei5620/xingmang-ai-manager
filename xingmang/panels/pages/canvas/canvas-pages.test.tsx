@@ -9,7 +9,7 @@ import { CreationAssistant } from './board/CreationAssistant'
 import { CanvasColumn } from './CanvasColumn'
 import { EditImagePage, type EditImagePageProps } from './EditImagePage'
 import { ImageGenerationPage, VideoGenerationPage } from './GenerationPages'
-import { AllBoardsPage, AssetsPage, PromptLibraryPage } from './LibraryPages'
+import { AllBoardsPage, AssetsPage, PromptLibraryPage, TemplatesPage } from './LibraryPages'
 import { listCategories, matchesPrompt } from './prompt-list'
 import { ProductKitPage } from './ProductKitPage'
 import type { CanvasFeatures, GenerationOptions, GenerationOutput } from './types'
@@ -71,6 +71,26 @@ function drawTurn(output: GenerationOutput, change: Partial<GenerationOptions> =
     />,
   )
 }
+
+describe('canvas copy and template progress', () => {
+  it('keeps the progress visible after closing the board menu', () => {
+    expect(drawBoard({ duplicating: true })).toContain('正在创建副本…')
+    expect(drawBoard({ savingTemplate: true })).toContain('正在保存模板…')
+    expect(drawBoard()).not.toMatch(/正在创建副本|正在保存模板/)
+  })
+
+  it('disables only the template buttons in use', () => {
+    const featured = { id: 'featured', title: '电商', description: [] }
+    const templates = [{ id: 'mine', name: '海报', savedLabel: '昨天' }, { id: 'other', name: '封面', savedLabel: '前天' }]
+    const html = draw(<TemplatesPage featured={featured} templates={templates} usingTemplates={new Set(['featured', 'mine'])} savingTemplate onUse={nothing} onSaveCurrent={nothing} />)
+    expect(button(html, '正在保存模板…')).toContain('disabled=""')
+    expect(button(html, '正在使用…')).toContain('disabled=""')
+    expect(button(html, '<b>海报</b><small>正在使用…</small></span>')).toContain('disabled=""')
+    const other = button(html, '<b>封面</b><small>前天</small></span>')
+    expect(other).not.toBe('')
+    expect(other).not.toContain('disabled=""')
+  })
+})
 
 describe('generating from words that are already on the board', () => {
   it('needs no typing when the selected picture or text already has words, and still needs some otherwise', () => {

@@ -242,11 +242,14 @@ interface TemplatesPageProps {
   /** 官方模板；现在只有电商这一个。 */
   featured?: { id: string; title: string; description: ReadonlyArray<string> }
   templates: ReadonlyArray<CanvasTemplate>
+  usingTemplates?: ReadonlySet<string>
+  savingTemplate?: boolean
   onUse(id: string): void
   onSaveCurrent(): void
 }
 
-export function TemplatesPage({ featured, templates, onUse, onSaveCurrent }: TemplatesPageProps) {
+export function TemplatesPage({ featured, templates, usingTemplates, savingTemplate, onUse, onSaveCurrent }: TemplatesPageProps) {
+  const usingFeatured = featured && usingTemplates?.has(featured.id)
   return (
     <div className="canvas-section">
       <PageHeader title="画布模板" />
@@ -256,13 +259,24 @@ export function TemplatesPage({ featured, templates, onUse, onSaveCurrent }: Tem
             {featured && (
               <div className="canvas-featured">
                 <img src={templateCover} alt="" />
-                <div><b>{featured.title}</b><p>{featured.description.map((line) => <span key={line}>{line}</span>)}</p><Button onClick={() => onUse(featured.id)}>使用模板</Button></div>
+                <div>
+                  <b>{featured.title}</b><p>{featured.description.map((line) => <span key={line}>{line}</span>)}</p>
+                  <Button disabled={usingFeatured} onClick={() => onUse(featured.id)}>{usingFeatured ? '正在使用…' : '使用模板'}</Button>
+                </div>
               </div>
             )}
             <h2>我的模板</h2>
             <div className="canvas-own-templates">
-              {templates.map((template) => <button key={template.id} type="button" onClick={() => onUse(template.id)}><Picture src={template.thumbnailUrl}>{!template.thumbnailUrl && <Icon name="layout-template" size={24} />}</Picture><span><b>{template.name}</b><small>{template.savedLabel}</small></span></button>)}
-              <button type="button" className="canvas-save-template" onClick={onSaveCurrent}><Icon name="plus" size={18} />保存为模板</button>
+              {templates.map((template) => {
+                const using = usingTemplates?.has(template.id)
+                return (
+                  <button key={template.id} type="button" disabled={using} onClick={() => onUse(template.id)}>
+                    <Picture src={template.thumbnailUrl}>{!template.thumbnailUrl && <Icon name="layout-template" size={24} />}</Picture>
+                    <span><b>{template.name}</b><small>{using ? '正在使用…' : template.savedLabel}</small></span>
+                  </button>
+                )
+              })}
+              <button type="button" className="canvas-save-template" disabled={savingTemplate} onClick={onSaveCurrent}><Icon name="plus" size={18} />{savingTemplate ? '正在保存模板…' : '保存为模板'}</button>
             </div>
           </div>
         </ScrollArea>

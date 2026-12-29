@@ -8,6 +8,8 @@ export type SaveProblem = 'failed' | 'changed-elsewhere'
 
 interface BoardTitleProps {
   name: string
+  duplicating?: boolean
+  savingTemplate?: boolean
   onRename(name: string): void
   onDuplicate(): void
   /** 模板没做好时不给，菜单里就没有这一项。 */
@@ -15,7 +17,7 @@ interface BoardTitleProps {
   onDelete(): void
 }
 
-function BoardTitle({ name, onRename, onDuplicate, onSaveTemplate, onDelete }: BoardTitleProps) {
+function BoardTitle({ name, duplicating, savingTemplate, onRename, onDuplicate, onSaveTemplate, onDelete }: BoardTitleProps) {
   const [open, setOpen] = useState(false)
   const [draft, setDraft] = useState<string>()
   const anchor = useRef<HTMLButtonElement>(null)
@@ -38,8 +40,8 @@ function BoardTitle({ name, onRename, onDuplicate, onSaveTemplate, onDelete }: B
         <Popover anchor={anchor} width={196} label="更多操作" compact onClose={() => setOpen(false)}>
           <PopoverCard>
             <MenuRow icon="pencil" label="重命名" onSelect={() => pick(() => setDraft(name))} />
-            <MenuRow icon="copy" label="创建副本" onSelect={() => pick(onDuplicate)} />
-            {onSaveTemplate && <MenuRow icon="layout-template" label="保存为模板" onSelect={() => pick(onSaveTemplate)} />}
+            <MenuRow icon="copy" label={duplicating ? '正在创建副本…' : '创建副本'} disabled={duplicating} onSelect={() => pick(onDuplicate)} />
+            {onSaveTemplate && <MenuRow icon="layout-template" label={savingTemplate ? '正在保存模板…' : '保存为模板'} disabled={savingTemplate} onSelect={() => pick(onSaveTemplate)} />}
             <div className="xm-menu-rule" />
             <MenuRow icon="trash-2" label="删除" onSelect={() => pick(onDelete)} />
           </PopoverCard>
@@ -66,6 +68,8 @@ export function BoardHeader({ undoShortcut, empty, canUndo, saveProblem, assista
   return (
     <div className="canvas-board-header" data-board-control>
       <BoardTitle {...title} />
+      {title.duplicating && <span role="status">正在创建副本…</span>}
+      {title.savingTemplate && <span role="status">正在保存模板…</span>}
       {saveProblem && <button type="button" className="canvas-save-failed" onClick={onRetrySave}><Icon name="circle-alert" size={16} />{saveProblem === 'failed' ? '未能保存，点此重试' : '文件夹里有另一份，点此另存这份'}</button>}
       <span className="xm-spacer" />
       <IconButton icon="undo-2" label="撤销" title={`撤销 ${undoShortcut}`} aria-disabled={!canUndo} onClick={onUndo} />

@@ -1,5 +1,6 @@
 import os from 'node:os'
 import path from 'node:path'
+import { createPendingActions } from '../pending-actions'
 import { resolveRelocatedPath } from '../relocated-folders'
 import { resolveCliCommand } from '../tool-installation'
 import { resolveHarnessDirectories } from '../harness-directories'
@@ -206,6 +207,7 @@ async function unsupported(): Promise<ChatResult<never>> {
 export function createChatDomain(deps: ChatDependencies): NativeChatService {
   const { store, createRuntime } = deps
   const scope = createChatScope(deps.currentLease, deps.now)
+  const exportOnce = createPendingActions()
   const attachments = createNativeChatAttachments(scope, deps.attachments)
   const checks = new Set<NativeChatGuard>()
   function openLog(providerId: ServiceProviderId): NativeChatGuardOptions['log'] {
@@ -354,21 +356,27 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     }),
     exportConversation: input => scope.scoped(async lease => {
       checkFields(input, ['conversationId'])
-      if (!deps.saveExport) reject('UNSUPPORTED')
-      const opened = validId(input.conversationId) ? await rooms.open(lease, input.conversationId) : undefined
-      if (!opened) reject('CONVERSATION_NOT_FOUND')
-      const all: ChatMessageRecord[] = []
-      let before: string | undefined
-      do {
-        const { messages, historyPagination } = await rooms.page(lease, opened, before, 200)
-        all.unshift(...messages)
-        before = historyPagination?.nextBeforeMessageId ?? undefined
-        if (all.length > 20_000) reject('CONVERSATION_READ_FAILED', '这段对话过长，暂时无法导出。')
-      } while (before)
-      scope.check(lease)
-      const { title, projectPath } = opened.record
-      const markdown = buildConversationMarkdown(title, all, buildHistoryPathScope([projectPath], deps.homeFolder ?? os.homedir()))
-      return { canceled: !await deps.saveExport(exportFileName(title), markdown) }
+      const { saveExport } = deps
+      if (!saveExport) reject('UNSUPPORTED')
+      const { conversationId } = input
+      if (!validId(conversationId)) reject('CONVERSATION_NOT_FOUND')
+      const key = JSON.stringify([lease.siteId, lease.userId, lease.sessionRevision, conversationId])
+      return exportOnce(key, async () => {
+        const opened = await rooms.open(lease, conversationId)
+        if (!opened) reject('CONVERSATION_NOT_FOUND')
+        const all: ChatMessageRecord[] = []
+        let before: string | undefined
+        do {
+          const { messages, historyPagination } = await rooms.page(lease, opened, before, 200)
+          all.unshift(...messages)
+          before = historyPagination?.nextBeforeMessageId ?? undefined
+          if (all.length > 20_000) reject('CONVERSATION_READ_FAILED', '这段对话过长，暂时无法导出。')
+        } while (before)
+        scope.check(lease)
+        const { title, projectPath } = opened.record
+        const markdown = buildConversationMarkdown(title, all, buildHistoryPathScope([projectPath], deps.homeFolder ?? os.homedir()))
+        return { canceled: !await saveExport(exportFileName(title), markdown) }
+      }, () => reject('BACKEND_GUARD_BLOCKED', '正在导出这段对话，请稍等。'))
     }),
     subscribe: scope.subscribe, getActiveTurnCount: turns.count, getActiveTurns: turns.list,
     submitTurn: (input, origin) => turns.submitTurn(input, origin), hosted,

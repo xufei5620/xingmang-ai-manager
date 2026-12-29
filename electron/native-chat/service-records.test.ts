@@ -301,6 +301,36 @@ describe('the conversation list', () => {
     take(await again.createConversation({ providerId: 'codex', permissionMode: 'ask' }))
   })
 
+  it('does not read or save a conversation twice while exporting and allows a retry after failure', async () => {
+    const f = fixture(answer)
+    const conversationId = await f.create()
+    await f.send(conversationId)
+    await f.idle()
+    await f.chat.dispose()
+    const history = record([said(1, 'user'), said(1, 'assistant')])
+    let opened!: () => void
+    const saving = new Promise<void>(resolve => { opened = resolve })
+    let fail!: (error: Error) => void
+    const dialog = new Promise<boolean>((_resolve, reject) => { fail = reject })
+    const saveExport = vi.fn(async () => true).mockImplementationOnce(() => {
+      opened()
+      return dialog
+    })
+    const chat = f.build({ saveExport, history })
+    const start = () => chat.exportConversation({ conversationId })
+    const first = start()
+    const repeated = start()
+    await saving
+    const replies = await Promise.all([repeated, start()])
+    fail(new Error('save failed'))
+    expect(await first).toMatchObject({ ok: false })
+    expect(saveExport).toHaveBeenCalledTimes(1)
+    expect(history).toHaveBeenCalledTimes(1)
+    for (const reply of replies) expect(reply).toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('正在导出') } })
+    expect(take(await start())).toEqual({ canceled: false })
+    expect(saveExport).toHaveBeenCalledTimes(2)
+  })
+
   it('exports questions and answers without thoughts, output or where files are', async () => {
     const saveExport = vi.fn(async () => true)
     const f = fixture(answer)

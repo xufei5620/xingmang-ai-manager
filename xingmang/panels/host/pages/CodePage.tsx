@@ -230,9 +230,11 @@ function ConnectedCodePage({ chat, chatState, domains, openFeatures, showToast, 
       <TasksPage
         {...frame}
         tasks={toCodeTasks(snapshot, now)}
+        assigning={state.assigning}
         projectId={projectId}
         onProjectChange={setChosenProjectId}
         onAddFolder={() => void addFolder()}
+        addingTask={state.addingTask}
         onAddTask={async (title) => projectId !== undefined && await code.addTask(projectId, title)}
         onDoneChange={(taskId, done) => void code.setTaskDone(taskId, done)}
         onAssign={(taskId, toolId) => void assign(taskId, toolId)}

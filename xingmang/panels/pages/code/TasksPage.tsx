@@ -13,9 +13,11 @@ import type { CodeTask, CodeTool, CodeToolId } from './types'
 
 export interface TasksPageProps extends CodeFrameProps {
   tasks: ReadonlyArray<CodeTask>
+  assigning?: ReadonlySet<string>
   projectId?: string
   onProjectChange(projectId: string): void
   onAddFolder(): void
+  addingTask?: boolean
   /** 存好了回 true。没存成的，写好的字留在输入框里。 */
   onAddTask(title: string): Promise<boolean>
   onDoneChange(taskId: string, done: boolean): void
@@ -52,16 +54,20 @@ export function TasksPage(props: TasksPageProps) {
 
   async function add(event: FormEvent) {
     event.preventDefault()
+    if (props.addingTask || saving.current) return
     const title = text.trim()
     // 还没选文件夹时先选，写好的字留着。
     if (title && props.projectId === undefined) return props.onAddFolder()
     input.current?.focus()
-    if (title === '' || saving.current) return
+    if (title === '') return
     saving.current = true
-    const saved = await props.onAddTask(title)
-    saving.current = false
-    // 等的时候又接着改了的，留着。
-    if (saved) setText((current) => current === text ? '' : current)
+    try {
+      const saved = await props.onAddTask(title)
+      // 等的时候又接着改了的，留着。
+      if (saved) setText((current) => current === text ? '' : current)
+    } finally {
+      saving.current = false
+    }
   }
 
   return (
@@ -72,7 +78,7 @@ export function TasksPage(props: TasksPageProps) {
           <Icon name="plus" size={19} />
           <input ref={input} value={text} maxLength={200} placeholder="输入任务" aria-label="输入任务" onChange={(event) => setText(event.target.value)} />
           <FolderPicker projects={props.projects} projectId={props.projectId} iconSize={16} onChange={props.onProjectChange} onAddFolder={props.onAddFolder} />
-          <Button type="submit">添加</Button>
+          <Button type="submit" disabled={props.addingTask} aria-busy={props.addingTask || undefined}>{props.addingTask ? '添加中' : '添加'}</Button>
         </form>
         {groups.map(({ state, title }) => {
           const members = tasks.filter((task) => task.state === state)
@@ -89,9 +95,12 @@ export function TasksPage(props: TasksPageProps) {
                       <button type="button" role="checkbox" aria-checked={done} aria-label={task.title} title={done ? '标为未完成' : '标为已完成'} onClick={() => props.onDoneChange(task.id, !done)}>{done && <Icon name="check" size={14} />}</button>
                       <span className="text"><b>{task.title}</b><small><Icon name={task.projectIcon} size={14} />{task.projectName}{task.source && <span><Icon name="circle-dot" size={14} />{task.source}</span>}</small></span>
                       {state === 'running' && tool && <span className="tool"><ToolMark logo={tool.logo} size={26} />{tool.name}</span>}
+                      {task.assigningTo && <span className="tool">{task.assigningTo}</span>}
                       {done && <time>{task.timeLabel}</time>}
                       {state === 'running' && <Button className="code-assign" onClick={() => props.onOpenTask(task.id)}>查看</Button>}
-                      {state === 'todo' && <AssignButton task={task} tools={tools} onAssign={(toolId) => props.onAssign(task.id, toolId)} />}
+                      {state === 'todo' && (task.assigningTo || props.assigning?.has(task.id)
+                        ? <Button className="code-assign" disabled aria-busy="true" aria-label={task.assigningTo ? `正在指派给 ${task.assigningTo}：${task.title}` : `指派中：${task.title}`}>指派中</Button>
+                        : <AssignButton task={task} tools={tools} onAssign={(toolId) => props.onAssign(task.id, toolId)} />)}
                     </div>
                   )
                 })}

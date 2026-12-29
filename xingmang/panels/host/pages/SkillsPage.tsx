@@ -3,6 +3,7 @@ import type { SkillItem, SkillsDomainService, SkillsOverview } from '../../../co
 import githubLogo from '../../assets/plugins/github.svg'
 import { PluginsPage } from '../../pages/plugins/PluginsPage'
 import type { ExtensionArt, ExtensionItem, ExtensionsState, ServerConnection } from '../../pages/plugins/types'
+import { useHostActions } from '../../pages/shared/use-host-actions'
 import type { UiDomainApi } from '../bridge'
 import { defineHostPage, type HostPageProps } from './define'
 
@@ -110,6 +111,7 @@ function SkillsHostPage({ domains, showToast, fillComposer, navigate, openFeatur
   const [loadError, setLoadError] = useState<string | null>(null)
   const [attempt, setAttempt] = useState(0)
   const state = useMemo(() => toExtensionsState(overview, loadError), [overview, loadError])
+  const actions = useHostActions()
 
   useEffect(() => watchSkills(api, (next) => {
     setOverview(next)
@@ -118,6 +120,16 @@ function SkillsHostPage({ domains, showToast, fillComposer, navigate, openFeatur
 
   function act(send: () => Promise<ReplyBase>) {
     void sendSkillAction(send, (text) => showToast({ text }))
+  }
+
+  // 选择框还没打开时先在本页挡住连点。收到 started 以后看主进程的进度，别的插件也会发 finished。
+  async function importSkill(from: 'folder' | 'archive') {
+    if (overview?.importing) return
+    const result = await actions.run('import', async () => {
+      const reply = await api.importSkill({ from })
+      return reply.ok ? reply : { ok: false, message: reply.error.customerMessage }
+    }, '没有做成，请稍后再试')
+    if (result && !result.ok) showToast({ text: result.message })
   }
 
   const canCustomize = overview?.hasTools === true
@@ -134,8 +146,9 @@ function SkillsHostPage({ domains, showToast, fillComposer, navigate, openFeatur
       onToggle={(itemId, installIds, enabled) => act(() => api.setEnabled({ itemId, installIds, enabled }))}
       onRemove={(itemId, installIds) => act(() => api.removeItem({ itemId, installIds }))}
       onUseExample={fillComposer}
-      onImportFolder={canCustomize ? () => act(() => api.importSkill({ from: 'folder' })) : undefined}
-      onImportArchive={canCustomize ? () => act(() => api.importSkill({ from: 'archive' })) : undefined}
+      importing={actions.isBusy('import') || overview?.importing}
+      onImportFolder={canCustomize ? () => void importSkill('folder') : undefined}
+      onImportArchive={canCustomize ? () => void importSkill('archive') : undefined}
       onConnectServer={canCustomize ? (connection) => connectServer(api, connection) : undefined}
       onOpenAgents={openFeatures.has('agents') ? () => navigate('agents') : undefined}
     />
