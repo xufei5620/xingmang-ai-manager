@@ -125,6 +125,12 @@ function matchesRecord(object, expected) {
   return object && expected && object.id && object.id === expected.id && sha256(object.body) === expected.sha256
 }
 
+// service-status 写入的是 UTC 毫秒时间。不能让 Date.parse 自动纠正的日期参与新旧比较。
+function statusTime(value) {
+  const time = typeof value === 'string' ? Date.parse(value) : NaN
+  return Number.isFinite(time) && new Date(time).toISOString() === value ? time : NaN
+}
+
 // 操作回执与对象同写。重跑时只接受这批、这个键、这份原件产生的回执。
 function receipt(batch, key, original, body) {
   return 'rb-' + sha256(JSON.stringify([batch, key, original.id, original.sha256, sha256(body)]))
@@ -146,6 +152,17 @@ function targetBlocked(platform, blocked) {
 
 function withdrawal(status, version, platforms, { site, target }) {
   const { applyBadVersions, validReleasePlatforms } = require('./service-status.cjs')
+  // 已有撤回保护也要复核目标，避免重跑时把客户指向装不了的版本。
+  const { minimumVersion, minimumVersionPlatforms } = status
+  if (minimumVersion !== undefined || minimumVersionPlatforms !== undefined) {
+    const scope = validReleasePlatforms(minimumVersionPlatforms)
+    check(typeof minimumVersion === 'string' && PLAIN_VERSION.test(minimumVersion)
+      && (minimumVersionPlatforms === undefined || scope), site + ' 最低版本或平台范围不明，停止回退')
+    if (compareReleaseVersions(minimumVersion, target) > 0) {
+      check(scope && !platforms.some((p) => scope.some((v) => v === p || v.startsWith(p + '-') || p.startsWith(v + '-'))),
+        site + ' 最低版本与退回范围冲突')
+    }
+  }
   const versions = status.badVersions ?? []
   const scopes = status.badVersionPlatforms ?? {}
   check(Array.isArray(versions) && versions.length <= 100 && versions.every((v) => typeof v === 'string' && PLAIN_VERSION.test(v))
@@ -207,6 +224,7 @@ async function rollbackBatch({ record, scope, io }) {
     && compareReleaseVersions(target, badVersion) < 0, '撤回版本必须高于目标')
   const batch = scope.every((s) => FIRST_BATCH.includes(s)) ? FIRST_BATCH : SLOTS.slice(4)
   check(scope.length && scope.every((slot) => batch.includes(slot)), '每次只退一个发布批次，Linux 单独一批')
+  const sites = new Set(batch.map((slot) => slot.split('/')[0]))
   const snapshot = new Map()
   const plans = []
   const changes = []
@@ -225,6 +243,7 @@ async function rollbackBatch({ record, scope, io }) {
   }
   for (const slot of SLOTS) {
     const [site, platform] = slot.split('/')
+    if (!sites.has(site)) continue
     const name = ROOTS[slot]
     const key = site + '/' + name
     const entry = roots[slot]
@@ -246,14 +265,23 @@ async function rollbackBatch({ record, scope, io }) {
     plans.push({ key, site, name, platform, backup, state, selected, entry })
   }
 
-  for (const site of ['xm', 'api']) {
+  for (const site of sites) {
     const key = site + '/' + STATUS
-    const current = await capture(key)
+    const current = await io.read(key)
+    check(current?.etag && Buffer.isBuffer(current.body), key + ' 状态读取失败或缺少条件写入依据')
     const baseline = statuses[site]
     const status = JSON.parse(current.body.toString('utf8'))
     check(baseline?.id && /^[a-f0-9]{64}$/.test(baseline.sha256), key + ' 缺少状态发布记录')
     const prior = current.id === receipt(releaseBatchId, key, baseline, current.body)
-    check(matchesRecord(current, baseline) || prior, key + ' 状态不属于本批')
+    const updated = !prior && !matchesRecord(current, baseline)
+    if (updated) {
+      // service-status 用普通上传替换状态，保留批号但不带 object-id。只接受签名时间
+      // 严格晚于冻结记录的同批状态。带未知身份的对象、缺时间依据的旧记录都不能猜。
+      const time = statusTime(status.updatedAt)
+      check(current.id === undefined && status.releaseBatchId === releaseBatchId
+        && (status.site === undefined || status.site === site)
+        && time > statusTime(baseline.updatedAt) && time <= Date.now(), key + ' 状态不属于本批或无法确认更新顺序')
+    }
     const local = plans.filter((p) => p.site === site)
     const restored = local.filter((p) => p.state === 'restored')
     const hits = local.filter((p) => p.selected && p.state === 'published')
@@ -262,18 +290,14 @@ async function rollbackBatch({ record, scope, io }) {
       feeds.add(key)
     }
     io.verifyStatus(status)
+    snapshot.set(key, current)
+    if (updated) audit({ key, state: 'updated', updatedAt: status.updatedAt, sha256: sha256(current.body) })
     if (restored.length) {
       check(!withdrawal(status, badVersion, restored.map((p) => p.platform), { site, target }), key + ' 已恢复但缺少撤回保护，转人工处理')
       for (const p of restored) feeds.add(p.key)
     }
     if (!hits.length) continue
     const platforms = hits.map((p) => p.platform)
-    const minimum = status.minimumVersion
-    if (minimum && compareReleaseVersions(minimum, target) > 0) {
-      const allowed = require('./service-status.cjs').validReleasePlatforms(status.minimumVersionPlatforms)
-      check(allowed && !platforms.some((p) => allowed.some((v) => v === p || v.startsWith(p + '-') || p.startsWith(v + '-'))),
-        key + ' 最低版本与退回范围冲突')
-    }
     const next = withdrawal(status, badVersion, platforms, { site, target })
     if (next) changes.push({ key, next, original: baseline })
     audit({ key, platforms, action: next ? 'withdraw' : 'protected' })
@@ -324,24 +348,27 @@ function dispatch(env) {
   const bad = requirePlainVersion(env.BAD_VERSION, '撤回版本')
   const target = requirePlainVersion(env.TO_VERSION, '回退目标')
   check(compareReleaseVersions(bad, '0.2.20') >= 0 && compareReleaseVersions(bad, target) > 0, '版本太早不支持按平台撤回，或回退目标不低于坏版本')
-  const mode = env.BATCH_ID || compareReleaseVersions(target, '0.2.28') >= 0 || compareReleaseVersions(bad, '1.0.0') >= 0 ? 'batch' : 'legacy'
-  check(mode === 'legacy' || env.BATCH_ID, '本次回退必须指定发布批号')
+  const batchId = env.BATCH_ID?.trim()
+  const mode = batchId || compareReleaseVersions(target, '0.2.28') >= 0 || compareReleaseVersions(bad, '1.0.0') >= 0 ? 'batch' : 'legacy'
+  check(mode === 'legacy' || batchId, '本次回退必须指定发布批号')
   return { scope, bad, target, mode }
 }
 
 // ROLLBACK_RECORD 由 release 环境保管，发布前冻结，与本次授权的批号和版本分别核对。
 // roots[站/平台] = { before: { version, id, sha256 }, published: { id, sha256 }, archive: { id, sha256 } }
-// 批外只提供 before（确认不存在时为 null）；statuses[站] = { id, sha256 }。id 是同一次
+// 批外只提供 before（确认不存在时为 null）；statuses[站] = { id, sha256, updatedAt }。id 是同一次
 // PUT 附带的唯一 object-id。批内新清单及状态的正文也要有 releaseBatchId，禁止相同字节跨批复用。
 function approvedRecord(env, request) {
   check(request.mode === 'batch' && env.ROLLBACK_RECORD, '没有受信发布记录，停止回退')
-  check(sha256(env.ROLLBACK_RECORD) === env.RECORD_SHA256?.toLowerCase(), '获批发布记录摘要缺失或不符，停止回退')
+  check(sha256(env.ROLLBACK_RECORD) === env.RECORD_SHA256?.trim().toLowerCase(), '获批发布记录摘要缺失或不符，停止回退')
   const record = JSON.parse(env.ROLLBACK_RECORD)
-  check(record.releaseBatchId === env.BATCH_ID && record.badVersion === request.bad && record.target === request.target,
+  check(record.releaseBatchId === env.BATCH_ID?.trim() && record.badVersion === request.bad && record.target === request.target,
     '批号或版本与受信发布记录不符')
   for (const site of ['xm', 'api']) {
-    const digest = env[site.toUpperCase() + '_MAC_SHA256']
-    if (digest) check(record.roots[site + '/mac'].archive?.sha256 === digest.toLowerCase(), site + ' 站 Mac 归档摘要不符')
+    const digest = env[site.toUpperCase() + '_MAC_SHA256']?.trim()
+    if (!digest) continue
+    check(!request.scope.some((slot) => slot.startsWith('xm/linux-')), 'Linux 批次请留空 Mac 归档摘要')
+    check(record.roots?.[site + '/mac']?.archive?.sha256 === digest.toLowerCase(), site + ' 站 Mac 归档摘要不符')
   }
   return record
 }
@@ -441,7 +468,7 @@ function parseArguments(argv) {
 async function main(argv) {
   const { command, options } = parseArguments(argv)
   if (command === 'legacy-status') {
-    const { parseCurrentStatus } = require('./service-status.cjs')
+    const { parseCurrentStatus, describeStatus } = require('./service-status.cjs')
     const { inspectStatusSignature } = require('./service-status-signature.cjs')
     const { readPinnedPublicKeys } = require('./update-manifest-signature.cjs')
     const { site } = options
@@ -452,6 +479,13 @@ async function main(argv) {
     const signature = text === null ? null : inspectStatusSignature(current, readPinnedPublicKeys())
     const seeded = options.seed === 'yes'
     const next = prepareLegacyStatus(current, options.withdrawn, !seeded && signature === 'signed', { site, target })
+    if (next) {
+      // stdout 只留给工作流读取动作。只展示待签的发布设置，不输出公告等自由文本。
+      console.warn(`== ${site === 'api' ? '历史站' : '星芒站'} 将签写的设置（${next.updatedAt}）`)
+      for (const line of describeStatus(next)) {
+        if (/^(撤回的版本|分批放量|最低版本)：/.test(line)) console.warn(line.replace(/[\r\n]/g, ' '))
+      }
+    }
     if (signature === 'unsigned' || signature === 'signature') {
       const source = seeded ? '历史站沿用的星芒站' : site === 'api' ? '历史站' : '星芒站'
       const reason = signature === 'unsigned' ? '还没有发布者签名' : '跟发布者签名对不上'

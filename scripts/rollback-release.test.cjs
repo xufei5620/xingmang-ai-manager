@@ -578,15 +578,13 @@ function runReverifyStep(platforms, { sites = 'xm', historyPlatforms = '' } = {}
   const workflow = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'rollback-release.yml'), 'utf8'))
   const step = workflow.jobs.rollback.steps.find((entry) => /Re-verify/.test(String(entry.name)))
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-rollback-reverify-'))
-  const bin = path.join(workspace, 'bin')
-  fs.mkdirSync(bin)
   const log = path.join(workspace, 'npm.log')
-  fs.writeFileSync(path.join(bin, 'npm'), `#!/bin/bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\n`)
-  fs.chmodSync(path.join(bin, 'npm'), 0o755)
-  const result = spawnSync('/bin/bash', ['-c', step.run], {
+  const offline = `npm() { printf '%s\\n' "$*" >> npm.log; }
+${step.run}`
+  const result = spawnSync(planBash, ['-c', offline], {
     cwd: workspace,
     encoding: 'utf8',
-    env: { PATH: `${bin}:/usr/bin:/bin`, HOME: workspace, SITES: sites, PLATFORMS: platforms, API_PLATFORMS: historyPlatforms },
+    env: { PATH: '/usr/bin:/bin', HOME: workspace, SITES: sites, PLATFORMS: platforms, API_PLATFORMS: historyPlatforms },
   })
   const calls = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : []
   fs.rmSync(workspace, { recursive: true, force: true })
@@ -594,11 +592,13 @@ function runReverifyStep(platforms, { sites = 'xm', historyPlatforms = '' } = {}
   return calls
 }
 
-test('after a rollback each restored platform is re-verified, and Linux is never mistaken for Windows', posixOnly, () => {
+test('after a rollback each restored platform is re-verified, and Linux is never mistaken for Windows', planOnly, () => {
   const verify = (platform, site = 'xm') => `run update:verify-feed -- --platform=${platform} --site=${site}`
   assert.deepEqual(runReverifyStep(' latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml'), [verify('windows'), verify('macos'), verify('linux')])
   // 「latest-linux.yml」里没有「latest.yml」这个子串，只退回 Linux 时不该去复核 Windows。
   assert.deepEqual(runReverifyStep(' latest-linux.yml latest-linux-arm64.yml'), [verify('linux')])
+  assert.deepEqual(runReverifyStep(' latest-linux.yml'), [verify('linux-x64')])
+  assert.deepEqual(runReverifyStep(' latest-linux-arm64.yml'), [verify('linux-arm64')])
   assert.deepEqual(runReverifyStep(' latest-mac.yml'), [verify('macos')])
   // 两个站各复核各的：历史站只退了 Windows，就只复核历史站的 Windows。
   assert.deepEqual(runReverifyStep(' latest.yml latest-mac.yml', { sites: 'xm api', historyPlatforms: ' latest.yml' }), [verify('windows'), verify('macos'), verify('windows', 'api')])
@@ -793,7 +793,7 @@ const first = ['xm/windows', 'xm/mac', 'api/windows', 'api/mac']
 const linux = ['xm/linux-x64', 'xm/linux-arm64']
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex')
 
-function batchFixture(switched = 4, initial = 0) {
+function batchFixture(switched = 4, initial = 0, batch = first) {
   const record = { releaseBatchId: 'batch-123', badVersion: '1.0.0', target: '0.2.28', roots: {}, statuses: {} }
   const objects = new Map()
   const writes = []
@@ -812,7 +812,7 @@ function batchFixture(switched = 4, initial = 0) {
     manifests[slot] = key
     const version = (initial & (1 << index)) ? '0.2.28' : '0.2.27'
     const before = { ...put(key, 'before-' + index, manifestFixture(version, name, site)), version }
-    if (index >= 4) {
+    if (!batch.includes(slot)) {
       record.roots[slot] = { before }
       continue
     }
@@ -820,7 +820,7 @@ function batchFixture(switched = 4, initial = 0) {
     const old = objects.get(key)
     const published = put(key, 'published-' + index, manifestFixture('1.0.0', name, site) + 'releaseBatchId: batch-123\n')
     record.roots[slot] = { before, archive, published }
-    if (index >= switched) objects.set(key, old)
+    if (batch.indexOf(slot) >= switched) objects.set(key, old)
   }
   for (const site of ['xm', 'api']) {
     record.statuses[site] = put(site + '/service-status.json', 'status-' + site, JSON.stringify({
@@ -840,14 +840,15 @@ function batchFixture(switched = 4, initial = 0) {
       if (!key.endsWith('.json')) {
         const [site, name] = key.split('/')
         const status = bodyOf(site + '/service-status.json')
-        assert.ok(status.signed && status.badVersionPlatforms['1.0.0'].includes(name === 'latest.yml' ? 'windows' : 'mac'))
+        const platform = Object.keys(manifests).find((slot) => manifests[slot] === key).split('/')[1]
+        assert.ok(status.signed && status.badVersionPlatforms['1.0.0'].includes(platform))
         assert.deepEqual(bytes, objects.get(site + '/manifests/0.2.28/' + name).body)
       }
       writes.push(key)
       put(key, id, bytes)
     },
   }
-  const run = (scope = first) => rollbackBatch({ record, scope, io })
+  const run = (scope = batch) => rollbackBatch({ record, scope, io })
   return { record, objects, put, bodyOf, manifests, writes, checks, io, run }
 }
 
@@ -859,6 +860,86 @@ test('accepts only explicitly selected sites and platforms and keeps Linux archi
   for (const bad of ['', '*', 'api/linux', 'macos', 'xm/windows,', 'Linux/x64', 'api/windows']) {
     assert.throws(() => resolveScope('xm', bad), RollbackInputError)
   }
+})
+
+test('checks just the Linux batch site and restores only the selected architecture', async () => {
+  const f = batchFixture(2, 0, linux)
+  delete f.record.statuses.api
+  const read = f.io.read
+  f.io.read = (key) => {
+    assert.ok(key.startsWith('xm/'), 'unexpected read of ' + key)
+    return read(key)
+  }
+  await f.run(['xm/linux-arm64'])
+  assert.deepEqual(f.writes, ['xm/service-status.json', 'xm/latest-linux-arm64.yml'])
+  assert.deepEqual(f.bodyOf(f.writes[0]).badVersionPlatforms['1.0.0'], ['linux-arm64'])
+  assert.ok(f.checks.includes('archive:xm/latest-linux.yml'))
+  assert.ok(f.checks.includes('feed:xm/latest-linux-arm64.yml'))
+  assert.ok(!f.checks.includes('feed:xm/latest-linux.yml'))
+  await f.run(['xm/linux-arm64'])
+  assert.equal(f.writes.length, 2)
+  f.put('xm/latest.yml', 'changed', f.objects.get('xm/latest.yml').body)
+  await assert.rejects(f.run(linux), /批外对照/)
+  assert.equal(f.writes.length, 2)
+})
+
+// service-status 保留批号、推进签名里的 updatedAt，普通上传不会带发布时的对象元数据。
+function afterStatusUpdate() {
+  const { applyStatusChanges } = require('./service-status.cjs')
+  const f = batchFixture()
+  const key = 'xm/service-status.json'
+  const updatedAt = '2026-01-01T00:00:00.000Z'
+  const published = { ...f.bodyOf(key), updatedAt }
+  f.record.statuses.xm = { ...f.put(key, 'status-xm', JSON.stringify(published)), updatedAt }
+  const current = applyStatusChanges(published, {
+    maintenance: 'on', message: '维护中', rollout: '1.0.0 15@windows|mac',
+  }, new Date('2026-01-02T00:00:00.000Z'))
+  const writeStatus = (patch, id) => f.put(key, id, JSON.stringify({ ...current, signed: true, ...patch }))
+  writeStatus({})
+  const verify = f.io.verifyStatus
+  f.io.verifyStatus = (status) => {
+    verify(status)
+    if (status.site === 'xm' && !status.signed) throw new Error('unverified status')
+  }
+  return { ...f, key, current, writeStatus }
+}
+
+test('preserves a newer verified status from the status workflow and recognizes the rollback receipt on retry', async () => {
+  const f = afterStatusUpdate()
+  await f.run()
+  const status = f.bodyOf(f.key)
+  assert.deepEqual(status.maintenance, f.current.maintenance)
+  assert.deepEqual(status.rollout, f.current.rollout)
+  assert.equal(status.rollout.percent, 15)
+  assert.deepEqual(status.badVersionPlatforms['1.0.0'], ['windows', 'mac'])
+  assert.deepEqual(f.writes, [f.key, 'api/service-status.json', ...first.map((slot) => f.manifests[slot])])
+  await f.run()
+  assert.equal(f.writes.length, 6)
+})
+
+test('requires verifiable newer status and unchanged preflight snapshots before writing', async () => {
+  for (const patch of [
+    { updatedAt: '2026-01-01T00:00:00.000Z' }, { updatedAt: '2025-12-31T00:00:00.000Z' },
+    { updatedAt: '2099-01-01T00:00:00.000Z' }, { updatedAt: 'invalid' }, { updatedAt: undefined },
+    { updatedAt: '2026-02-30T00:00:00.000Z' }, { releaseBatchId: 'another' }, { site: 'api' }, { signed: false },
+  ]) {
+    const f = afterStatusUpdate()
+    f.writeStatus(patch)
+    f.io.sign = () => assert.fail('must not sign before verification')
+    await assert.rejects(f.run(), patch.signed === false ? /unverified status/ : /状态/)
+    assert.deepEqual(f.writes, [])
+  }
+  const unknown = afterStatusUpdate()
+  unknown.writeStatus({}, 'unrecognized')
+  await assert.rejects(unknown.run(), RollbackInputError)
+  unknown.writeStatus({})
+  delete unknown.record.statuses.xm.updatedAt
+  await assert.rejects(unknown.run(), RollbackInputError)
+  assert.deepEqual(unknown.writes, [])
+  const raced = afterStatusUpdate()
+  raced.io.verifyArchive = () => raced.writeStatus({ updatedAt: '2026-01-03T00:00:00.000Z' })
+  await assert.rejects(raced.run(), /回退期间改变/)
+  assert.deepEqual(raced.writes, [])
 })
 
 test('covers every first-batch publish cut, pre-release mix and authorized subset without touching other roots', async () => {
@@ -982,6 +1063,28 @@ test('requires approved evidence and excludes all legacy writes for first-batch 
   assert.throws(() => approvedRecord({ ...env, API_MAC_SHA256: '0'.repeat(64) }, request), /摘要/)
   assert.throws(() => dispatch({ ...env, BAD_VERSION: '0.2.15', TO_VERSION: '0.2.10' }), /平台/)
   assert.equal(dispatch({ ...env, BATCH_ID: '', BAD_VERSION: '0.2.27', TO_VERSION: '0.2.26' }).mode, 'legacy')
+})
+
+test('trims dispatch fields without rewriting the frozen record and rejects Mac inputs for Linux', () => {
+  const { dispatch, approvedRecord } = require('./rollback-release.cjs')
+  const { record } = batchFixture()
+  const env = {
+    SITES: 'xm api', PLATFORMS: ' xm/windows, api/mac ', BAD_VERSION: ' 1.0.0 ', TO_VERSION: ' 0.2.28 ',
+    BATCH_ID: ' batch-123 ', ROLLBACK_RECORD: JSON.stringify(record) + '\n', XM_MAC_SHA256: '   ',
+    API_MAC_SHA256: ' ' + record.roots['api/mac'].archive.sha256.toUpperCase() + ' ',
+  }
+  env.RECORD_SHA256 = ' ' + digest(env.ROLLBACK_RECORD).toUpperCase() + '\t'
+  assert.deepEqual(approvedRecord(env, dispatch(env)), record)
+  assert.throws(() => dispatch({ ...env, BATCH_ID: ' ' }), /批号/)
+  assert.equal(dispatch({ ...env, BATCH_ID: ' ', BAD_VERSION: '0.2.27', TO_VERSION: '0.2.26' }).mode, 'legacy')
+  const linuxRecord = batchFixture(2, 0, linux).record
+  delete linuxRecord.roots['api/mac']
+  env.ROLLBACK_RECORD = JSON.stringify(linuxRecord)
+  env.RECORD_SHA256 = digest(env.ROLLBACK_RECORD)
+  env.PLATFORMS = 'linux'
+  assert.throws(() => approvedRecord(env, dispatch(env)), /Linux.*Mac/)
+  env.API_MAC_SHA256 = '  '
+  assert.deepEqual(approvedRecord(env, dispatch(env)), linuxRecord)
 })
 
 test('preserves prior protection when the selection grows, stops on failed verification and rechecks propagation without writing', async () => {
@@ -1151,6 +1254,35 @@ test('never signs or refreshes an already covered legacy withdrawal and refuses 
   }
 })
 
+test('checks the minimum version before returning protected in legacy and restored batch plans', async () => {
+  const { prepareLegacyStatus } = require('./rollback-release.cjs')
+  const prepare = (status, platform = 'mac') => prepareLegacyStatus(
+    { badVersions: ['0.2.27'], ...status }, '0.2.27@' + platform, true, { site: 'xm', target: '0.2.26' },
+  )
+  for (const minimumVersion of ['', 1, 'new', '0.2.27-pre', null]) {
+    assert.throws(() => prepare({ minimumVersion }), /最低版本/)
+  }
+  for (const minimumVersionPlatforms of [[], ['typo'], 'windows', null]) {
+    assert.throws(() => prepare({ minimumVersion: '0.2.20', minimumVersionPlatforms }), /最低版本/)
+  }
+  assert.throws(() => prepare({ minimumVersionPlatforms: ['linux'] }), /最低版本/)
+  assert.throws(() => prepare({ minimumVersion: '0.2.27' }), /最低版本/)
+  assert.throws(() => prepare({ minimumVersion: '0.2.27', minimumVersionPlatforms: [' Mac-X64 '] }), /最低版本/)
+  assert.equal(prepare({ minimumVersion: '0.2.26' }), null)
+  const arm = { minimumVersion: '0.2.27', minimumVersionPlatforms: ['linux-arm64'] }
+  assert.equal(prepare(arm, 'linux-x64'), null)
+  assert.throws(() => prepare(arm, 'linux-arm64'), /最低版本/)
+
+  const f = batchFixture()
+  const key = 'xm/service-status.json'
+  await f.run(['xm/mac'])
+  f.writes.length = 0
+  const status = { ...f.bodyOf(key), minimumVersion: '1.0.0', minimumVersionPlatforms: ['mac-arm64'] }
+  f.record.statuses.xm = f.put(key, 'status-xm', JSON.stringify(status))
+  await assert.rejects(f.run(['xm/mac']), /最低版本/)
+  assert.deepEqual(f.writes, [])
+})
+
 test('checks the planned legacy target even when protected and distinguishes Linux packages', () => {
   const { prepareLegacyStatus } = require('./rollback-release.cjs')
   const workflow = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'rollback-release.yml'), 'utf8'))
@@ -1251,6 +1383,20 @@ ${step.run}`
     fs.rmSync(workspace, { recursive: true, force: true })
   }
 }
+
+test('shows the proposed withdrawal, rollout and minimum before signing without changing the action', planOnly, () => {
+  const run = runWithdrawStep({
+    sites: 'xm', withdrawn: '0.2.27@windows', simulateSigning: true,
+    live: { badVersions: ['0.2.24'], rollout: { version: '0.2.27', percent: 35 }, minimumVersion: '0.2.25' },
+  })
+  assert.equal(run.status, 0, run.log)
+  assert.match(run.log, /^sign .*xm\/service-status\.json/m)
+  const summary = run.log.split(/^sign /m)[0]
+  assert.match(summary, /撤回的版本：0\.2\.24、0\.2\.27.*Windows/)
+  assert.match(summary, /分批放量：0\.2\.27.*35%/)
+  assert.match(summary, /最低版本：0\.2\.25/)
+  assert.match(summary, /^::warning::星芒站/m)
+})
 
 test('shows each legacy signature warning in the workflow log before signing, including a borrowed status', planOnly, () => {
   const both = runWithdrawStep({

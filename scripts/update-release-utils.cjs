@@ -894,16 +894,16 @@ async function verifyRemoteFeed({
   timeoutMs = 30_000,
   platform = 'all',
 }) {
-  if (!['all', 'windows', 'macos', 'linux'].includes(platform)) {
+  // 发布后用 linux 一次核两个架构。回退可能只切了一份清单，只复核实际切换的架构。
+  // 「all」仍只指 Windows 与 macOS，Linux 还没对外发时不能因为它 404 而报红。
+  const linuxArchitectures = LINUX_ARCHITECTURES.filter((arch) => platform === 'linux' || platform === `linux-${arch}`)
+  if (!linuxArchitectures.length && !['all', 'windows', 'macos'].includes(platform)) {
     throw validationError('VERIFY_PLATFORM_INVALID', `不支持的更新通道：${platform}`)
   }
   const normalizedBaseUrl = normalizeUpdateBaseUrl(baseUrl, { allowLocalHttp })
-  // Linux 单独查，而且两个架构一起查：它们同一次发布、同一次回滚，只查一个的话，
-  // 另一个架构的客户拿到半发布的清单要等他们点更新才暴露。「all」仍只指 Windows
-  // 与 macOS，Linux 还没对外发的时候，不带参数的复核不能因为它 404 而报红。
-  if (platform === 'linux') {
+  if (linuxArchitectures.length) {
     const linux = {}
-    for (const arch of LINUX_ARCHITECTURES) {
+    for (const arch of linuxArchitectures) {
       linux[arch] = await verifyRemoteChannel({
         normalizedBaseUrl,
         metadataFile: linuxUpdateManifestName(arch),
