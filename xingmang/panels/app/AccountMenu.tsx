@@ -17,6 +17,7 @@ interface AccountMenuProps {
   /** 没在里面的那一行不显示；一组全没有时整张卡片不显示。外观和退出登录一直都在。 */
   openFeatures: OpenFeatures
   account: SidebarAccount
+  restoring?: boolean
   /** 左侧栏收成图标时看不到余额，菜单里补一行。 */
   showBalance: boolean
   subscriptionLabel?: string
@@ -46,7 +47,9 @@ interface AccountMenuEntry {
 
 export function AccountMenu(props: AccountMenuProps) {
   const { account, openFeatures } = props
-  const { pending } = useSupportWarning()
+  const { pending: supportDraft } = useSupportWarning()
+  // 恢复登录中，截图和重新输入密码放到同一个退出确认框里。
+  const pending = props.restoring ? undefined : supportDraft
   const { guard, question, cancelSignOut } = useAccountLeave('after-menu')
   const [asking, setAsking] = useState(false)
   const confirm = useDeliberateClick()

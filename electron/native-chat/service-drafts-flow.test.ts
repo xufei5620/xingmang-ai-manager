@@ -4,12 +4,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ChatDomainService } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { account, cleanUpServices, fixture } from './service.test-support'
+import { take } from './service-scope'
 
 // The real home page state on top of the real chat service and real files.
 
 interface Screen {
   connect(): () => void
-  signIn(owner: string | null): void
+  signIn(owner: string | null, keepHomeDraft?: boolean): void
   setHomeText(text: string): void
   sendFromHome(): Promise<string | undefined>
   open(id: string): void
@@ -47,6 +48,48 @@ async function ready(screen: Screen): Promise<void> {
 }
 
 describe('words that were typed and not sent', () => {
+  it('recovers both parts of an oversized home merge without shortening it before a restart', async () => {
+    const { chat, build } = fixture()
+    const saved = '原'.repeat(199_998)
+    const owner = { siteId: account.siteId, userId: account.userId }
+    expect(await chat.saveDraft({ owner, conversationId: null, text: saved })).toMatchObject({ ok: true, data: { kept: true } })
+    const screen = await openScreen(chat)
+    screen.setHomeText('新字')
+    screen.signIn(home, true)
+    await ready(screen)
+    const merged = saved + '\n新字'
+    expect(screen.getState().homeText === merged).toBe(true)
+    await chat.dispose()
+
+    const restarted = build()
+    const stored = take(await restarted.listDrafts()).drafts
+    expect(stored).toHaveLength(1)
+    expect(stored[0].text === saved).toBe(true)
+    expect(stored[0].homeOverflow).toBe('新字')
+    const reopened = await openScreen(restarted)
+    reopened.signIn(home)
+    await ready(reopened)
+    expect(reopened.getState().homeText).toHaveLength(200_001)
+    expect(reopened.getState().homeText === merged).toBe(true)
+    reopened.setHomeText(merged.slice(1))
+    await restarted.dispose()
+
+    const third = build()
+    expect(take(await third.listDrafts()).drafts[0].homeOverflow).toBeUndefined()
+    const shortened = await openScreen(third)
+    shortened.signIn(home)
+    await ready(shortened)
+    expect(shortened.getState().homeText === merged.slice(1)).toBe(true)
+    shortened.setHomeText('')
+    await third.dispose()
+    const last = build()
+    expect(take(await last.listDrafts()).drafts).toEqual([])
+    const cleared = await openScreen(last)
+    cleared.signIn(home)
+    await ready(cleared)
+    expect(cleared.getState().homeText).toBe('')
+  })
+
   it('are there again after signing out and after a restart, for the same person only, and gone once sent', async () => {
     const { chat, build, switchTo, idle } = fixture()
     const signedOut = async (screen: Screen) => {

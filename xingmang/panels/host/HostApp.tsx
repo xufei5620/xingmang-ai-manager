@@ -162,7 +162,7 @@ export function HostApp(props: HostAppProps) {
   const [signingInTo, setSigningInTo] = useState<SignInRequest | null>(null)
   /** 登录过期时改去登录页的原因。没有就是那张“登录已过期”的卡片。 */
   const [leftRelogin, setLeftRelogin] = useState<LeftRelogin | null>(null)
-  /** 离开前把没存上的内容和会停下的对话放在同一问里。 */
+  /** 离开前把没存上的内容和会停下的对话放在同一问里，恢复登录中还要说明得重新输入密码。 */
   const [leaving, setLeaving] = useState<Leaving | null>(null)
   /** 写了一半的字：页面上的和设置里的分开问。 */
   const pageText = useUnsavedTextGuard()
@@ -357,7 +357,7 @@ export function HostApp(props: HostAppProps) {
     if (!current()) return
     // 等画布保存时，可能有新对话开始回答，或者有一张客服截图刚回来。
     const supportDraft = warned === 'both' || warned === unsaved.supportDraft ? undefined : unsaved.supportDraft
-    if (unsavedBoardCount > 0 || supportDraft || countRunningConversations(chat?.getState() ?? chatState) > 0) {
+    if (unsavedBoardCount > 0 || supportDraft || hostState.phase === 'restoring' || countRunningConversations(chat?.getState() ?? chatState) > 0) {
       return setLeaving({ by: 'sign-out', unsavedBoardCount, supportDraft })
     }
     const result = await signOut()
@@ -880,6 +880,7 @@ export function HostApp(props: HostAppProps) {
               <AccountMenu
                 openFeatures={openFeatures}
                 account={account}
+                restoring={hostState.phase === 'restoring'}
                 showBalance={narrow}
                 themeChoice={hostState.themeChoice}
                 onThemeChange={chooseTheme}
@@ -968,8 +969,9 @@ export function HostApp(props: HostAppProps) {
               onRestartApp={restartApp}
             />
           )}
-          {leaving?.by === 'sign-out' && hostState.authenticated && (
+          {leaving?.by === 'sign-out' && (hostState.authenticated || hostState.phase === 'restoring') && (
             <SignOutDialog
+              restoring={hostState.phase === 'restoring'}
               name={hostState.accountName}
               avatarUrl={avatarUrl}
               runningTaskCount={runningTaskCount}

@@ -234,6 +234,19 @@ describe('the files with unsent words', () => {
       expect(readSaved()).toEqual([say(newest)])
     })
 
+    it('keeps both home parts in the second file and when moving back to the first', async () => {
+      const drafts = createNativeChatDrafts(root)
+      const saved = { conversationId: null, text: '原'.repeat(199_998) }
+      await drafts.save(owner, saved)
+      const release = hold(['home.json'])
+      const merged = { ...saved, homeOverflow: '新字' }
+      expect(await drafts.save(owner, merged)).toEqual({ kept: true })
+      expect((await restart())[0]?.homeOverflow).toBe('新字')
+      release()
+      await drafts.flush()
+      expect(readSaved()).toEqual([merged])
+    })
+
     it('are on the disk when the customer closes the app right away', async () => {
       const drafts = createNativeChatDrafts(root)
       await drafts.save(owner, { conversationId: null, text: older })
@@ -877,6 +890,17 @@ describe('the files with unsent words', () => {
     expect(readdirSync(folderOf(owner)).sort()).toEqual(['home.json', ...foreign].sort())
   })
 
+  it('keeps the merged home draft if only the original part arrived in a newer conversation', async () => {
+    const drafts = createNativeChatDrafts(root)
+    const saved = { conversationId: null, text: '原'.repeat(199_998), homeOverflow: '新字' }
+    await drafts.save(owner, saved)
+    await drafts.save(owner, { conversationId: 'talk-1', text: '', unconfirmedText: saved.text })
+    utimesSync(path.join(folderOf(owner), 'home.json'), new Date(), new Date(Date.now() - 60_000))
+    const reopened = await restart()
+    expect(reopened).toHaveLength(2)
+    expect(reopened.find(item => item.conversationId === null)).toEqual(saved)
+  })
+
   it('are in the conversation before they leave the home page, and in one place only after a crash in between', async () => {
     const drafts = createNativeChatDrafts(root)
     const typed = { conversationId: null, text: '发出去的一句' }
@@ -1016,6 +1040,23 @@ describe('the files with unsent words', () => {
 })
 
 describe('unsent words in the chat service', () => {
+  it('validates both home parts before touching the original draft and scopes them to the owner', async () => {
+    const { chat, root: base } = fixture()
+    const draft = { conversationId: null, text: '原'.repeat(200_000), homeOverflow: '新'.repeat(200_000) }
+    expect(await chat.saveDraft({ owner, ...draft })).toEqual({ ok: true, data: { kept: true } })
+    for (const change of [
+      { conversationId: 'talk-1' }, { text: '' }, { homeOverflow: 1 }, { homeOverflow: ' ' },
+      { text: '短', homeOverflow: '稿' }, { unconfirmedExtras: [] }, { unconfirmedRepeats: 1 },
+      { text: draft.text + '字' }, { homeOverflow: draft.homeOverflow + '字' }, { unconfirmedText: '发送中' },
+    ]) {
+      const input = { owner, ...draft, ...change }
+      expect(await chat.saveDraft(input as ChatDraft & { owner: ChatDraftOwner })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    }
+    expect(await chat.saveDraft({ owner: colleague, ...draft })).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(await restart(owner, base)).toEqual([draft])
+    expect(await restart(colleague, base)).toEqual([])
+  })
+
   it('keeps those of one person when the next one comes in, and refuses what arrives late', async () => {
     const { chat, switchTo, root: base } = fixture()
     await chat.saveDraft({ owner, conversationId: null, text: '自己写的' })
@@ -1024,7 +1065,7 @@ describe('unsent words in the chat service', () => {
     expect(await chat.saveDraft({ owner, conversationId: null, text: '自己写的，写完了' })).toEqual({ ok: true, data: { kept: true } })
     await switching
     expect(await chat.saveDraft({ owner, conversationId: null, text: '晚到的' })).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
-    expect(take(await chat.listDrafts())).toEqual({ owner: colleague, maxTextLength: 200_000, drafts: [] })
+    expect(take(await chat.listDrafts())).toEqual({ owner: colleague, maxTextLength: 200_000, supportsHomeOverflow: true, drafts: [] })
     await chat.dispose()
     expect(readSaved(owner, base)).toEqual([{ conversationId: null, text: '自己写的，写完了' }])
     expect(readSaved(colleague, base)).toBeNull()
@@ -1044,9 +1085,9 @@ describe('unsent words in the chat service', () => {
       if (input[0].endsWith('home.json')) throw inUse
       return real(...input)
     })
-    expect(take(await chat.listDrafts())).toEqual({ owner, maxTextLength: 200_000, drafts: [], unread: [null] })
+    expect(take(await chat.listDrafts())).toEqual({ owner, maxTextLength: 200_000, supportsHomeOverflow: true, drafts: [], unread: [null] })
     read.mockImplementation(real)
-    expect(take(await chat.listDrafts())).toEqual({ owner, maxTextLength: 200_000, drafts: [draft] })
+    expect(take(await chat.listDrafts())).toEqual({ owner, maxTextLength: 200_000, supportsHomeOverflow: true, drafts: [draft] })
   })
 
   it('has them on the disk before the next person is let in and before the app goes away', async () => {
