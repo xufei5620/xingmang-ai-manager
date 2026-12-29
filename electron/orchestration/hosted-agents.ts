@@ -15,10 +15,15 @@ export function classifyChatFailure(code: ChatErrorCode, online: boolean): Agent
   if (code === 'CONVERSATION_IN_USE') return 'conversation-in-use'
   if (code === 'INSUFFICIENT_BALANCE') return 'insufficient-balance'
   if (code === 'MODEL_TEMPORARILY_UNAVAILABLE' || code === 'MODEL_UNAVAILABLE') return 'model-unavailable'
+  if (code === 'TOOL_NOT_INSTALLED') return 'tool-not-installed'
+  if (code === 'TOOL_NOT_CONFIGURED') return 'tool-not-configured'
+  if (code === 'SUBSCRIPTION_LIMIT') return 'subscription-limit'
+  if (code === 'CHAT_ALLOWANCE_LIMIT') return 'chat-allowance-limit'
+  if (code === 'TOOL_EXITED') return 'tool-exited'
   if (!online) return 'local-network-offline'
-  if (code === 'NETWORK_ERROR' || code === 'PROVIDER_RESPONSE_FAILED') return 'service-unreachable'
+  if (code === 'NETWORK_ERROR') return 'service-unreachable'
+  if (code === 'PROVIDER_RESPONSE_FAILED') return 'response-failed'
   if (code === 'PROVIDER_UNAVAILABLE') return 'no-available-account'
-  if (code === 'TOOL_EXITED' || code === 'TOOL_NOT_INSTALLED' || code === 'TOOL_NOT_CONFIGURED') return 'tool-exited'
   return 'unknown-error'
 }
 

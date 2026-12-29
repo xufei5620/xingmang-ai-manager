@@ -27,6 +27,14 @@ describe('teamwork start', () => {
     expect(render({ providers: [providers[1]], providerId: 'claude' }, 'ready', [refusal])).toContain('选择 AI')
   })
 
+  it('does not suggest either coordinator after consecutive refusals in one team', () => {
+    const providers = [toComposerProvider(createFakeProvider('codex')), toComposerProvider(createFakeProvider('claude'))]
+    const failed = { teamworkId: '1', conversationId: 'one', title: '甲', status: 'plan-failed' as const, folderName: '目录', updatedAt: '2026-12-28T01:00:00Z', coordinatorProviderId: 'claude', coordinatorRejected: true, rejectedCoordinatorIds: ['codex', 'claude'] }
+    expect(render({ providers }, 'ready', [failed])).toContain('选择 AI')
+    const success = { ...failed, teamworkId: '2', conversationId: 'two', updatedAt: '2026-12-28T02:00:00Z', status: 'awaiting-start' as const, coordinatorRejected: false, rejectedCoordinatorIds: [] }
+    expect(render({ providers }, 'ready', [failed, success])).toContain('切换 AI，当前：Claude Code')
+  })
+
   it('shows a skill chosen on the home page and asks to remove it, instead of dropping it silently', () => {
     const page = render({ homeSkills: [report] })
     expect(page).toContain('周报整理')

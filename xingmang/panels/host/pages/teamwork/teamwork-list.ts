@@ -11,6 +11,7 @@ function suggestCoordinator(items: readonly TeamworkListItem[], providers: ChatS
   const rejected = new Set<string>()
   for (const item of items) {
     const id = item.coordinatorProviderId
+    for (const refused of item.rejectedCoordinatorIds ?? []) rejected.add(refused)
     if (item.coordinatorRejected) rejected.add(id)
     if (item.status !== 'plan-failed' && item.status !== 'planning' && ready.has(id) && !rejected.has(id)) return id
   }
@@ -44,8 +45,8 @@ export function useTeamworkList(teamwork: UiDomainApis['teamwork'] | undefined):
         setItems(noItems)
         return
       }
-      const { teamworkId, conversationId, title, status, coordinatorProviderId, coordinatorRejected, folderName, updatedAt } = event.snapshot
-      setItems((known) => [{ teamworkId, conversationId, title, status, coordinatorProviderId, coordinatorRejected, folderName, updatedAt }, ...known.filter((item) => item.teamworkId !== teamworkId)])
+      const { teamworkId, conversationId, title, status, coordinatorProviderId, coordinatorRejected, rejectedCoordinatorIds, folderName, updatedAt } = event.snapshot
+      setItems((known) => [{ teamworkId, conversationId, title, status, coordinatorProviderId, coordinatorRejected, rejectedCoordinatorIds, folderName, updatedAt }, ...known.filter((item) => item.teamworkId !== teamworkId)])
     })
     void teamwork.list()
       .then((reply) => {

@@ -804,6 +804,142 @@ describe('teamwork interruptions', () => {
     expect(world.closes).toContain('session-1')
   })
 
+  it('keeps the final unknown plan receipt even when failure arrived first', async () => {
+    const world = create(behaveWell(null))
+    const receipt = gate()
+    world.port.send = vi.fn<typeof world.port.send>(async ({ sessionId, roundId }) => {
+      world.emit({ type: 'round-failed', sessionId, roundId, failure: 'tool-exited', hasProgress: false, toolClosed: false, requestSent: false })
+      await receipt.pass()
+      return { outcome: 'unknown' as const }
+    })
+    unwrap(await send(world))
+    await receipt.reached
+    await until(world, ({ status }) => status === 'plan-failed')
+    receipt.open()
+    // 让回执进队，再等这组分工排在它后面的收尾做完。
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    await world.service.dispose()
+    expect(await current(world)).toMatchObject({ status: 'plan-failed', planMayHaveCharged: true, startBlockedReason: expect.stringContaining('未能确认') })
+    expect(world.port.send).toHaveBeenCalledTimes(1)
+    const reopened = create(behaveWell(null))
+    expect(await current(reopened)).toMatchObject({ planMayHaveCharged: true, startBlockedReason: expect.stringContaining('未能确认') })
+    expect(reopened.opens).toHaveLength(0)
+  })
+
+  it('clears the charge warning after stopping a plan that was confirmed unsent', async () => {
+    const world = create(behaveWell(null))
+    const receipt = gate()
+    world.port.send = vi.fn(async () => {
+      await receipt.pass()
+      return { outcome: 'not-sent' as const, failure: 'tool-exited' as const }
+    })
+    const { teamworkId } = unwrap(await send(world))
+    await receipt.reached
+    unwrap(await world.domain.stop({ teamworkId }))
+    receipt.open()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    await world.service.dispose()
+    const reopened = create(behaveWell(null))
+    expect(await current(reopened)).toMatchObject({ status: 'plan-failed', startBlockedReason: '已停止生成任务清单。', planMayHaveCharged: false })
+    expect(world.port.send).toHaveBeenCalledTimes(1)
+    expect(reopened.opens).toHaveLength(0)
+  })
+
+  it('does not apply an older receipt to a later failed plan in the same team', async () => {
+    const world = create(behaveWell(null))
+    const receipt = gate()
+    const original = world.port.send
+    world.port.send = async () => {
+      await receipt.pass()
+      return { outcome: 'unknown' }
+    }
+    const { teamworkId } = unwrap(await send(world))
+    await receipt.reached
+    const stopped = unwrap(await world.domain.stop({ teamworkId }))
+    world.port.send = original
+    world.control.send = () => ({ outcome: 'not-sent', failure: 'model-unavailable' })
+    unwrap(await world.domain.regeneratePlan({ teamworkId, revision: stopped.revision, coordinatorProviderId: 'deepseek' }))
+    const failed = await until(world, ({ status }) => status === 'plan-failed')
+    receipt.open()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    await world.service.dispose()
+    const reopened = create(behaveWell(null))
+    expect(await current(reopened)).toMatchObject({ revision: failed.revision, coordinatorProviderId: 'deepseek', coordinatorRejected: true, planMayHaveCharged: false })
+    expect(reopened.opens).toHaveLength(0)
+  })
+
+  it('carries every adjustment in customer order to a new coordinator after a refusal', async () => {
+    const world = create(behaveWell(plan({ title: '甲' })))
+    const first = await prepare(world)
+    const { teamworkId } = first
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'a', text: '只统计已发货' }))
+    await until(world, ({ status }) => status === 'awaiting-start')
+    world.control.send = () => ({ outcome: 'not-sent', failure: 'model-unavailable' })
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'b', text: '另按地区分组' }))
+    const failed = await until(world, ({ status }) => status === 'plan-failed')
+    world.control.send = null
+    unwrap(await world.domain.regeneratePlan({ teamworkId, revision: failed.revision, coordinatorProviderId: 'deepseek' }))
+    await until(world, ({ status }) => status === 'awaiting-start')
+    const prompt = world.turns.at(-1)?.prompt
+    expect(prompt).toMatch(/每周一生成经营周报[\s\S]*只统计已发货[\s\S]*另按地区分组/)
+    expect(prompt?.match(/另按地区分组/g)).toHaveLength(1)
+    expect(world.opens.at(-1)).toMatchObject({ folder, providerId: 'deepseek', sessionId: null })
+  })
+
+  it('reads current plan choices after restart without changing the revision or sending anything', async () => {
+    const world = create(behaveWell(null))
+    world.control.providers = [providers[0]]
+    world.control.send = () => ({ outcome: 'not-sent', failure: 'model-unavailable' })
+    const failed = await prepare(world)
+    await world.service.dispose()
+    const reopened = create(behaveWell(null))
+    reopened.control.providers = [providers[1]]
+    const latest = await current(reopened)
+    expect(latest.providers.map(({ providerId }) => providerId)).toEqual(['deepseek'])
+    expect(latest.revision).toBe(failed.revision)
+    expect(reopened.opens).toHaveLength(0)
+  })
+
+  it('does not treat an unreadable plan as recovery from a refusal', async () => {
+    const world = create(behaveWell(null))
+    world.control.send = () => ({ outcome: 'not-sent', failure: 'model-unavailable' })
+    const { teamworkId, revision } = await prepare(world)
+    world.control.send = null
+    unwrap(await world.domain.regeneratePlan({ teamworkId, revision }))
+    const invalid = await until(world, ({ status }) => status === 'plan-failed')
+    expect(invalid.rejectedCoordinatorIds).toEqual(['claude'])
+    expect(invalid.startBlockedReason).toContain('任务清单未能生成')
+  })
+
+  it('discards provider choices when a failed plan refresh outlives its lease', async () => {
+    const world = create(behaveWell(null))
+    world.control.send = () => ({ outcome: 'not-sent', failure: 'model-unavailable' })
+    await prepare(world)
+    const lookup = gate()
+    world.port.listProviders = async () => { await lookup.pass(); return providers }
+    const read = world.domain.getByConversation({ conversationId: 'conversation' })
+    await lookup.reached
+    lease = { siteId: 'xm', userId: 8, sessionRevision: 2 }
+    lookup.open()
+    expect(await read).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(world.opens).toHaveLength(1)
+  })
+
+  it('remembers all refused coordinators in one team until each succeeds', async () => {
+    const world = create(behaveWell(plan({ title: '甲' })))
+    world.control.send = () => ({ outcome: 'not-sent', failure: 'model-unavailable' })
+    const { teamworkId, revision } = await prepare(world)
+    unwrap(await world.domain.regeneratePlan({ teamworkId, revision, coordinatorProviderId: 'deepseek' }))
+    const failed = await until(world, ({ status }) => status === 'plan-failed')
+    expect(failed).toMatchObject({ rejectedCoordinatorIds: ['claude', 'deepseek'] })
+    expect(unwrap(await world.domain.list())).toMatchObject([{ rejectedCoordinatorIds: ['claude', 'deepseek'] }])
+    await world.service.dispose()
+    const reopened = create(behaveWell(plan({ title: '乙' })))
+    expect(unwrap(await reopened.domain.list())).toMatchObject([{ rejectedCoordinatorIds: ['claude', 'deepseek'] }])
+    unwrap(await reopened.domain.regeneratePlan({ teamworkId, revision: failed.revision, coordinatorProviderId: 'claude' }))
+    expect(await until(reopened, ({ status }) => status === 'awaiting-start')).toMatchObject({ rejectedCoordinatorIds: ['deepseek'] })
+  })
+
   it('warns about an unknown send across a restart and never sends it again by itself', async () => {
     const world = create(behaveWell(null))
     world.control.send = () => ({ outcome: 'unknown' })

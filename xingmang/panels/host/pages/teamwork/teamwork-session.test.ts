@@ -71,6 +71,41 @@ describe('teamwork page session', () => {
     f.stop()
   })
 
+  it('reads the current providers again after a refused retry without resending', async () => {
+    const failed = failedPlan()
+    const updated = { ...failed, providers: [{ ...failed.providers[0], providerId: 'claude', displayName: 'Claude Code' }] }
+    const getByConversation = vi.fn<TeamworkDomains['teamwork']['getByConversation']>()
+      .mockResolvedValueOnce({ ok: true, data: failed })
+      .mockResolvedValue({ ok: true, data: updated })
+    const regeneratePlan = vi.fn<TeamworkDomains['teamwork']['regeneratePlan']>(async () => ({ ok: false as const, error: { code: 'PROVIDER_UNAVAILABLE' as const, customerMessage: '请更换', retryable: false } }))
+    const f = await fixture({ regeneratePlan, getByConversation })
+    await f.session.regeneratePlan(failed, 'codex')
+    expect(f.session.getState().snapshot?.providers).toEqual(updated.providers)
+    expect(regeneratePlan).toHaveBeenCalledTimes(1)
+    expect(getByConversation).toHaveBeenCalledTimes(2)
+    f.stop()
+  })
+
+  it('ignores an older provider lookup at the same failed revision', async () => {
+    const failed = failedPlan()
+    const updated = { ...failed, providers: [{ ...failed.providers[0], providerId: 'claude', displayName: 'Claude Code' }] }
+    let finish!: () => void
+    const pending = new Promise<void>((resolve) => { finish = resolve })
+    const getByConversation = vi.fn<TeamworkDomains['teamwork']['getByConversation']>()
+      .mockResolvedValueOnce({ ok: true, data: snapshot(2) })
+      .mockImplementationOnce(async () => { await pending; return { ok: true as const, data: failed } })
+      .mockResolvedValue({ ok: true, data: updated })
+    const f = await fixture({ getByConversation })
+    f.emit(failed)
+    f.session.reload()
+    await vi.waitFor(() => expect(f.session.getState().snapshot?.providers).toEqual(updated.providers))
+    finish()
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    expect(f.session.getState().snapshot?.providers).toEqual(updated.providers)
+    expect(getByConversation).toHaveBeenCalledTimes(3)
+    f.stop()
+  })
+
   it('omits a coordinator change for a normal retry and releases the button after refusal', async () => {
     const regeneratePlan = vi.fn<TeamworkDomains['teamwork']['regeneratePlan']>(async () => ({ ok: false as const, error: { code: 'PROVIDER_UNAVAILABLE' as const, customerMessage: '暂不可用', retryable: false } }))
     const f = await fixture({ regeneratePlan })

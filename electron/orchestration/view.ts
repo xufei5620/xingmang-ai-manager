@@ -12,7 +12,7 @@ import type {
   TeamworkTaskStatus,
   TeamworkTaskStep,
 } from '../ui-bridge/core/teamwork-contract'
-import { activeTasks, failedPlan, finishedStatuses, isCoordinatorBusy, stuckStatuses, type StoredTask, type StoredTeamwork } from './state'
+import { activeTasks, failedPlan, finishedStatuses, isCoordinatorBusy, rejectedCoordinatorIds, stuckStatuses, type StoredTask, type StoredTeamwork } from './state'
 
 const statusLabels: Readonly<Record<TeamworkTaskStatus, string>> = {
   waiting: '等待中',
@@ -36,6 +36,11 @@ const interruptionMessages: Readonly<Record<AgentFailureKind | 'app-restarted', 
   'insufficient-balance': '余额不足，请充值后继续。',
   'no-available-account': '暂时没有可用的服务，可稍后再试或换一个 AI。',
   'model-unavailable': CHAT_MODEL_UNAVAILABLE_MESSAGE,
+  'tool-not-installed': '未安装这个 AI 工具，请先安装或换一个 AI。',
+  'tool-not-configured': '这个 AI 工具未完成配置，请先配置或换一个 AI。',
+  'subscription-limit': '订阅额度暂不可用，请检查订阅或调整扣费方式。',
+  'chat-allowance-limit': '对话密钥的额度不足，请在设置里检查 API Key 的限额。',
+  'response-failed': '回答中断，可稍后再试或换一个 AI。',
   'tool-exited': '程序意外退出，未完成的部分需要继续。',
   'app-restarted': '软件已退出过，未完成的部分需要继续。',
   'unknown-error': '任务中断，未完成的部分需要继续。',
@@ -182,6 +187,7 @@ export function buildSnapshot(team: StoredTeamwork, open: OpenRequests): Teamwor
     status: resolveTeamStatus(team, open),
     coordinatorBusy: isCoordinatorBusy(team),
     coordinatorProviderId: team.coordinatorProviderId,
+    rejectedCoordinatorIds: rejectedCoordinatorIds(team),
     ...(failed ? { coordinatorRejected: failed.coordinatorRejected === true, planMayHaveCharged: failed.requestSent ?? failed.sessionId !== null } : {}),
     permissionMode: team.permissionMode,
     reviewEnabled: team.reviewEnabled,

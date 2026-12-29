@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
 /** 让真分工页收到一次没列出清单的回复。所有发送都只记在本页。 */
-function installFailedPlanHost() {
+function installFailedPlanHost(refuseFirst = false) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '当前版本尚未接入' } })) })
@@ -27,6 +27,10 @@ function installFailedPlanHost() {
     },
     async regeneratePlan(input) {
       window.planCalls.push(input)
+      if (refuseFirst && window.planCalls.length === 1) {
+        failed.providers = [{ providerId: 'claude', displayName: 'Claude Code', available: true, unavailableLabel: null }]
+        return { ok: false, error: { code: 'PROVIDER_UNAVAILABLE', customerMessage: '所选 AI 暂不可用，请更换。' } }
+      }
       await new Promise((resolve) => { window.finishPlan = resolve })
       return ok({ ...failed, revision: 8, status: 'planning', coordinatorProviderId: input.coordinatorProviderId })
     },
@@ -51,14 +55,18 @@ function installFailedPlanHost() {
 export default function register({ check, open, visit }) {
   const openTeamwork = (scenario) => open(scenario, '.teamwork')
 
+  async function visitFailedPlan(page, shared, refuseFirst = false) {
+    const origin = new URL(shared.url()).origin
+    await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+    await page.addInitScript(installFailedPlanHost, refuseFirst)
+    await visit(page, '/xingmang/panels/host/index.html', '.composer-model-bar .model')
+  }
+
   check('changing a failed plan coordinator sends nothing until an explicit retry and keeps the draft', async (shared) => {
     await openTeamwork('多AI分工01_拆分任务')
-    const origin = new URL(shared.url()).origin
     const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
     try {
-      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
-      await page.addInitScript(installFailedPlanHost)
-      await visit(page, '/xingmang/panels/host/index.html', '.composer-model-bar .model')
+      await visitFailedPlan(page, shared)
       const home = page.getByRole('button', { name: '切换 AI，当前：Codex' })
       await home.click()
       const mode = page.getByRole('switch', { name: '多 AI 分工' })
@@ -92,6 +100,35 @@ export default function register({ check, open, visit }) {
       assert.equal(await draft.inputValue(), '这句还没发')
       assert.equal(await draft.getAttribute('placeholder'), '向 Grok 发送消息')
       assert.equal(await page.getByText(/可能已扣费/).count(), 0)
+    } finally {
+      await page.close()
+    }
+  })
+
+  check('a refused plan retry offers the newly available AI and waits for another click', async (shared) => {
+    await openTeamwork('多AI分工01_拆分任务')
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await visitFailedPlan(page, shared, true)
+      await page.locator('.xm-sidebar').getByRole('button', { name: '历史对话' }).click()
+      await page.locator('li.history-row').getByText('整理旅行照片').click()
+      const card = page.getByRole('region', { name: '任务清单生成失败' })
+      const draft = page.locator('.teamwork textarea')
+      await draft.fill('再加一列')
+      await card.getByRole('button', { name: '选择 AI' }).click()
+      await page.getByRole('menuitemradio', { name: 'Grok' }).click()
+      await card.getByRole('button', { name: '用 Grok 重新生成' }).click()
+      await card.getByRole('button', { name: '选择 AI' }).click()
+      await page.getByRole('menuitemradio', { name: 'Claude Code' }).click()
+      const first = { teamworkId: 'team', revision: 7, coordinatorProviderId: 'grok' }
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [first])
+      assert.equal(await draft.inputValue(), '再加一列')
+      await card.getByRole('button', { name: '用 Claude Code 重新生成' }).click()
+      await card.getByRole('button', { name: '正在重新生成' }).waitFor()
+      await page.evaluate(() => window.finishPlan())
+      await page.getByText('正在拆分任务').waitFor()
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [first, { ...first, coordinatorProviderId: 'claude' }])
+      assert.equal(await draft.inputValue(), '再加一列')
     } finally {
       await page.close()
     }

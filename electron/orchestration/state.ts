@@ -115,6 +115,17 @@ export function failedPlan(team: StoredTeamwork): StoredRound | undefined {
   return team.status === 'plan-failed' ? team.rounds.filter(({ purpose }) => purpose === 'plan').at(-1) : undefined
 }
 
+/** 换主 AI 后旧的拒绝仍有效，只有同一家成功列出清单才解除。旧存档也保留了各轮的主 AI。 */
+export function rejectedCoordinatorIds(team: StoredTeamwork): string[] {
+  const rejected = new Set<string>()
+  for (const round of team.rounds) {
+    if (round.purpose !== 'plan') continue
+    if (round.coordinatorRejected) rejected.add(round.providerId)
+    else if (round.state === 'completed') rejected.delete(round.providerId)
+  }
+  return [...rejected]
+}
+
 /** 主 AI 正在列清单、写总结，或者正在回客户的话。 */
 export function isCoordinatorBusy(team: StoredTeamwork): boolean {
   return team.rounds.some(({ taskId, purpose, state }) => taskId === null && purpose !== 'extra-review' && (state === 'prepared' || state === 'sending' || state === 'accepted'))

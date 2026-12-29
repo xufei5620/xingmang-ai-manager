@@ -53,6 +53,12 @@ describe('teamwork on screen', () => {
     expect(plan.providers[0].unavailableLabel).toBe('仅限主 AI')
   })
 
+  it('does not preselect a previously refused coordinator after a different kind of plan failure', () => {
+    const failed = toTeamwork(snapshot({ status: 'plan-failed', coordinatorRejected: false, rejectedCoordinatorIds: ['claude', 'codex'] }), null)
+    expect(failed.coordinatorRejected).toBe(true)
+    expect(failed.providers.find(({ id }) => id === 'claude')?.unavailableLabel).toBeUndefined()
+  })
+
   it('explains which AI lost access to its model and keeps its task actions', () => {
     const trouble = interruption({ kind: 'model-unavailable', customerMessage: '这个模型暂时用不了，请换一个 AI。' })
     const [{ request }] = listRequests(snapshot({ tasks: [task({ status: 'interrupted', interruption: trouble })] }))

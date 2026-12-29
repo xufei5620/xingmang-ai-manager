@@ -1,6 +1,6 @@
 import type { ChatQuestionItem } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease, UiUnsubscribe } from '../ui-bridge/core/common'
-import type { TeamworkBillingSource } from '../ui-bridge/core/teamwork-contract'
+import type { TeamworkBillingSource, TeamworkInterruptionKind } from '../ui-bridge/core/teamwork-contract'
 
 /**
  * 分工要用各家 AI 的地方只有这一个口子。真的那一头由 electron/native-chat/internal/ 接，
@@ -19,16 +19,7 @@ export interface AgentProvider {
   readonly readsByCommand?: boolean
 }
 
-export type AgentFailureKind =
-  | 'local-network-offline'
-  | 'service-unreachable'
-  | 'service-busy'
-  | 'conversation-in-use'
-  | 'insufficient-balance'
-  | 'no-available-account'
-  | 'model-unavailable'
-  | 'tool-exited'
-  | 'unknown-error'
+export type AgentFailureKind = Exclude<TeamworkInterruptionKind, 'app-restarted'>
 
 /** 每次调用都带上这组分工是谁的、哪一次登录。跟当前登录对不上就拒绝，算确定没发出去。 */
 export interface AgentCaller {

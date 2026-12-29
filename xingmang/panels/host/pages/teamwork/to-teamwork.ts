@@ -195,7 +195,7 @@ export function toTeamwork(snapshot: TeamworkSnapshot, rollback: TaskRollbackSna
     request: snapshot.request,
     phase: phases[snapshot.status],
     coordinatorId: snapshot.coordinatorProviderId,
-    coordinatorRejected: failed && snapshot.coordinatorRejected === true,
+    coordinatorRejected: failed && (snapshot.coordinatorRejected === true || snapshot.rejectedCoordinatorIds?.includes(snapshot.coordinatorProviderId) === true),
     folderLabel: snapshot.folderName,
     reviewEnabled: snapshot.reviewEnabled,
     reviewAvailable: snapshot.reviewAvailable,
