@@ -4,6 +4,7 @@ import '../styles/index.css'
 import type { AgentsSnapshot, AgentToolId } from '../../core/agents-contract'
 import type { ChatConversationDetail, ChatConversationStatus, ChatConversationSummary, ChatDraft, ChatListProjectsInput, ChatMarkReadInput, ChatProviderOption, ChatSaveDraftInput, ChatSendMessageInput, ChatUpdateProjectInput } from '../../core/index'
 import { applyChatProjectUpdate, buildChatProjectPage, groupChatProjects, type ChatProjectPreference } from '../../core/chat-contract'
+import type { FeatureId } from '../app/features'
 import { sampleTalks, toolNow, type SampleToolId } from '../fixtures/tool-talks'
 import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider, createFakeSession, fakeWindowState } from '../host/fake-bridge'
 import { HostApp } from '../host/HostApp'
@@ -305,9 +306,22 @@ const agents = {
 }
 
 /** 只看走没走到那一页，不搬整页过来。 */
-function examplePage(id: 'agents' | 'skills', title: string): HostPage {
+function examplePage(id: FeatureId, title: string): HostPage {
   return { id, requires: [], render: () => <div className="page-surface"><h1>{title}</h1></div> }
 }
+
+/** 跟装好的星芒一样的左侧栏：少写一个，截出来的图就少一个入口，看图的人会当成软件里没有了。 */
+const examplePages = [
+  examplePage('apps', '应用中心页'),
+  examplePage('automations', '自动任务页'),
+  examplePage('skills', '技能插件页'),
+  examplePage('coding', '智能编程页'),
+  examplePage('canvas', '无限画布页'),
+  examplePage('bots', 'Bot 页'),
+  examplePage('group-chat', 'AI 群聊页'),
+  examplePage('mail', '邮件汇报页'),
+  examplePage('agents', 'AI 智能体页'),
+]
 
 window.homeHost = {
   calls,
@@ -349,4 +363,4 @@ const bridge = {
   domains: { list: async () => ok({ ready: ['skills', 'agents'], failed: [] }), forSession: () => ({ skills, agents }) },
 } as unknown as XingmangUiBridgeApi
 
-createRoot(document.getElementById('root')!).render(<HostApp bridge={bridge} pages={[examplePage('skills', '技能插件页'), examplePage('agents', 'AI 智能体页')]} />)
+createRoot(document.getElementById('root')!).render(<HostApp bridge={bridge} pages={examplePages} />)
