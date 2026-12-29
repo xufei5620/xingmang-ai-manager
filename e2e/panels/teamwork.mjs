@@ -573,14 +573,17 @@ export default function register({ check, open, visit }) {
       }
       const subscribe = () => () => undefined
       const domains = {
-        teamwork: { subscribe, getByConversation: async () => ({ ok: true, data }) },
+        teamwork: {
+          subscribe, getByConversation: async () => ({ ok: true, data }),
+          listFollowUpDrafts: async () => ({ ok: true, data: [] }), saveFollowUpDraft: async () => ({ ok: true, data: null }),
+        },
         taskRollback: { subscribe, getTaskSnapshot: async () => ({ ok: false }) },
       }
       window.teamworkCopies = []
       Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => window.teamworkCopies.push(text) } })
       const place = document.createElement('div')
       document.querySelector('.teamwork').replaceWith(place)
-      ReactDom.createRoot(place).render(teamworkPage.render({ domains, openedId: data.conversationId, back: { label: '历史对话' }, showToast() {} }))
+      ReactDom.createRoot(place).render(teamworkPage.render({ accountScope: {}, domains, openedId: data.conversationId, back: { label: '历史对话' }, showToast() {} }))
     }, { client: client.url(), original, draft, missing })
     await page.locator('.teamwork-panel-body.result').waitFor()
   }
