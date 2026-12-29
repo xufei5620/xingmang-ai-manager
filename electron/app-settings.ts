@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer'
 import fs from 'node:fs'
 import { promises as fsPromises } from 'node:fs'
 import os from 'node:os'
@@ -11,7 +12,7 @@ import { parseWindowState, type AppCloseBehavior, type AppUiScale, type AppWindo
 import {
   assertSafeDataFile,
   ensureSafeDataDirectory,
-  readSafeUtf8FileSync,
+  readSafeFileBytesSync,
   removeSafeDataFile,
   renameWithTransientRetry,
 } from './safe-local-data'
@@ -627,18 +628,28 @@ function parseSettingsValue(value: unknown): AppSettings {
 
 type SettingsFileRead = AppSettings | 'missing' | 'malformed' | 'unavailable'
 
+function readSettingsContent(filePath: string): { text: string; validUtf8: boolean } | null {
+  const bytes = readSafeFileBytesSync(filePath, '应用设置文件', MAX_SETTINGS_BYTES)
+  if (bytes === null) return null
+  // 先验原始字节。转成文字再查，坏字节和客户自己输入的 U+FFFD 就分不出来了。
+  return { validUtf8: isUtf8(bytes), text: bytes.toString('utf8').replace(/^\uFEFF/, '') }
+}
+
 function tryReadSettings(filePath: string): SettingsFileRead {
   try {
-    const content = readSafeUtf8FileSync(filePath, '应用设置文件', MAX_SETTINGS_BYTES)
+    const content = readSettingsContent(filePath)
     if (content === null) return 'missing'
     let value: unknown
     try {
-      value = JSON.parse(content)
+      value = JSON.parse(content.text)
     } catch (error) {
       // 只有完整读到、语法确实损坏的 JSON 才能恢复。读失败和不认识的格式不能降级重写。
       return error instanceof SyntaxError ? 'malformed' : 'unavailable'
     }
-    return parseSettingsValue(value)
+    // 即使某个字符串里有坏字节，也不能把能辨认的新版当成旧版损坏来恢复。
+    // 不支持的格式仍由 parseSettingsValue 拒绝，解码有损的值绝不交给调用方。
+    const settings = parseSettingsValue(value)
+    return content.validUtf8 ? settings : 'malformed'
   } catch {
     return 'unavailable'
   }
@@ -744,14 +755,17 @@ function problemPreferences(content: string | null) {
 
 export function readProblemReportingBatch(filePath: string, usageBatch: string): string | null {
   if (!isRecoveryUuid(usageBatch)) return null
-  const prefs = problemPreferences(readSafeUtf8FileSync(filePath, '应用设置文件', MAX_SETTINGS_BYTES))
+  const content = readSettingsContent(filePath)
+  if (!content?.validUtf8) return null
+  const prefs = problemPreferences(content.text)
   if (!prefs?.enabled) return null
   return prefs.batch ? usageBatch + ':' + prefs.batch : usageBatch
 }
 
 function primaryText(filePath: string): string | null {
   try {
-    return readSafeUtf8FileSync(filePath, '应用设置文件', MAX_SETTINGS_BYTES)
+    const content = readSettingsContent(filePath)
+    return content?.validUtf8 ? content.text : null
   } catch {
     return null
   }
@@ -793,6 +807,8 @@ function assertSettingsIdentity(target: string, expected: string | null): void {
     throw new Error('保存期间设置发生变化，请重试。')
   }
 }
+
+class UnavailableSettingsBackup extends Error {}
 
 async function performAtomicSettingsWrite(
   filePath: string,
@@ -839,10 +855,15 @@ async function performAtomicSettingsWrite(
       if (recovery.damagedBackup) await preserveDamaged(backupPath)
     } else if (typeof primary === 'object') {
       assertSafeDataFile(backupPath, '应用设置备份')
+      // 主文件正常时，平时读设置不用打开备份。轮换前仍要保护新版写过的备份。
+      const backupIdentity = settingsFileIdentity(backupPath)
+      if (tryReadSettings(backupPath) === 'unavailable') {
+        throw new UnavailableSettingsBackup('无法核对设置备份，原文件已保留。请检查后重试。')
+      }
       await fsPromises.copyFile(filePath, backupTemporaryPath, fs.constants.COPYFILE_EXCL)
       await renameWithTransientRetry(backupTemporaryPath, backupPath, () => {
         assertUnchanged()
-        assertSafeDataFile(backupPath, '应用设置备份')
+        assertSettingsIdentity(backupPath, backupIdentity)
       })
     }
 
@@ -1035,7 +1056,12 @@ export function normalizeAppSettings(
     const record = readSettingsRecord(filePath, homeDirectory)
     if (record.source === 'unavailable') return { settings: runtimeSettings(record), written: false }
     const settings = settingsForWrite(record, { version: 2 })
-    return { settings, written: await writeSettingsIfChanged(filePath, settings, {}, record.recovery) }
+    try {
+      return { settings, written: await writeSettingsIfChanged(filePath, settings, {}, record.recovery) }
+    } catch (error) {
+      if (error instanceof UnavailableSettingsBackup) return { settings, written: false }
+      throw error
+    }
   })
 }
 
