@@ -523,6 +523,30 @@ export default function register({ check, open }) {
     })
   }
 
+  check('coding: Escape next to a half-written task leaves the page but keeps the text, and adds nothing', async (page) => {
+    await enter(page)
+    const app = page.locator('.code-app')
+    const tasks = app.getByRole('button', { name: '任务清单' })
+    const input = page.getByRole('textbox', { name: '输入任务' })
+    for (const tabs of [1, 2]) {
+      await tasks.click()
+      await input.fill('改首页的配色，先不添加')
+      for (let step = 0; step < tabs; step += 1) await page.keyboard.press('Tab')
+      await page.keyboard.press('Escape')
+      await app.waitFor({ state: 'detached' })
+      await page.getByRole('button', { name: '智能编程' }).first().click()
+      await tasks.click()
+      assert.equal(await input.inputValue(), '改首页的配色，先不添加')
+      assert.equal(await page.locator('.code-task').count(), 0)
+    }
+    await input.press('Enter')
+    await page.getByRole('button', { name: '文件夹：小店官网' }).waitFor()
+    await input.press('Enter')
+    await page.locator('.code-task', { hasText: '改首页的配色' }).waitFor()
+    assert.equal(await input.inputValue(), '')
+    assert.deepEqual(await page.evaluate(() => window.codeHost.sent), [])
+  })
+
   check('coding: a task keeps its text until it has been saved, and is only written into the composer', async (page) => {
     await enter(page)
     await page.locator('.code-app').getByRole('button', { name: '任务清单' }).click()

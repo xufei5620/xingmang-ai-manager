@@ -22,7 +22,7 @@ async function mount(which) {
   place.style.cssText = 'position: fixed; inset: 0; z-index: 9999; background: #fff'
   document.querySelector('.xm-app').append(place)
   const root = ReactDom.createRoot(place)
-  const props = { platform: 'windows', back: { label: '首页', onBack: quiet }, showToast: quiet, navigate: quiet, openFeatures: new Set() }
+  const props = { accountScope: {}, platform: 'windows', back: { label: '首页', onBack: quiet }, showToast: quiet, navigate: quiet, openFeatures: new Set() }
   if (which === 'invite') {
     const { invitePage } = await import('/xingmang/panels/host/pages/InvitePage.tsx')
     const invites = {
