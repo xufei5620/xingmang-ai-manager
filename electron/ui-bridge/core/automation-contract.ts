@@ -141,6 +141,8 @@ export interface AutomationTaskView {
   readonly nextRunAt: string | null
   /** 停下来等客户的那一次，卡片上的「待回答」点进去就是它。 */
   readonly attentionRunId: string | null
+  /** 只恢复以后的计划时用。和继续某次执行分开，即使那一次后来有了结果也保留。 */
+  readonly pause?: { readonly id: string; readonly reason: AutomationPauseReason | 'awaiting-answer' }
 }
 
 export interface AutomationOverview {
@@ -183,7 +185,7 @@ export interface AutomationDomainService {
   createTask(input: { readonly draft: AutomationTaskDraft }): Reply<AutomationTaskView>
   updateTask(input: { readonly taskId: string; readonly revision: number; readonly draft: AutomationTaskDraft }): Reply<AutomationTaskView>
   /** 停用后不再发起新请求，已发出的这次照常完成。要停止本次用 stopRun。 */
-  setEnabled(input: { readonly taskId: string; readonly enabled: boolean }): Reply<AutomationTaskView>
+  setEnabled(input: { readonly taskId: string; readonly enabled: boolean; readonly resumePauseId?: string }): Reply<AutomationTaskView>
   removeTask(input: { readonly taskId: string }): Reply<null>
   /** 撤销刚才的删除。 */
   restoreTask(input: { readonly taskId: string }): Reply<AutomationTaskView>

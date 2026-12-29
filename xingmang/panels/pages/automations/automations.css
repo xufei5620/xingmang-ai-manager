@@ -15,10 +15,14 @@
 .automations-card > div button { pointer-events: auto; }
 .automations-card-top { display: flex; align-items: center; }
 .automations-card-top .xm-button { margin-right: 10px; }
+.automations-resume { margin-right: 12px; padding: 6px 8px; color: var(--blue); background: var(--selected); border-radius: 8px; font-weight: 600; font-size: 13px; white-space: nowrap; }
+.automations-resume:hover { background: var(--hover); }
+.automations-resume:disabled { opacity: .6; }
 .automations-card-picture { width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; color: #22375a; background-size: auto 150%; background-position: 50%; flex: none; }
 .automations-card-when { display: flex; align-items: baseline; gap: 8px; margin-top: 14px; white-space: nowrap; }
 .automations-card-when > b { font-size: 24px; font-weight: 600; letter-spacing: .2px; }
-.automations-card-when > span { font-size: 14px; color: var(--ink-2); }
+.automations-card-when > span:not(.automations-attention) { font-size: 14px; color: var(--ink-2); }
+.automations-card-when > span.automations-attention { pointer-events: auto; }
 .automations-card-title { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .automations-card-off :is(.automations-card-when, .automations-card-title) { opacity: .72; }
 .automations-attention { height: 20px; line-height: 20px; padding: 0 7px; border-radius: 6px; background: var(--gold-fill); box-shadow: inset 0 0 0 1px var(--gold-line); color: var(--gold); font-size: 12px; font-weight: 600; flex: none; }

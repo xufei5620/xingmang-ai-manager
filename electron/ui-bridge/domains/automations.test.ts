@@ -29,6 +29,15 @@ function parse(name: string, value: unknown): unknown {
 }
 
 describe('automations domain input', () => {
+  it('accepts a specific pause only for an explicit schedule resume', () => {
+    const resume = { taskId: id, enabled: true, resumePauseId: id }
+    expect(parse('setEnabled', resume)).toEqual(resume)
+    expect(() => parse('setEnabled', { ...resume, enabled: false })).toThrow()
+    for (const resumePauseId of [null, '', '../bad', 123, true]) {
+      expect(() => parse('setEnabled', { ...resume, resumePauseId })).toThrow()
+    }
+  })
+
   it('covers every method that takes an input', () => {
     const names = Object.entries(automationsDomain.methods).filter(([, { input }]) => input !== 'none').map(([name]) => name)
     expect(Object.keys(valid).sort()).toEqual(names.sort())

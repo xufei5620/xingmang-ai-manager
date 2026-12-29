@@ -48,14 +48,24 @@ interface TaskCardProps {
   onEdit(): void
   onToggle(enabled: boolean): void
   onStop?: () => void
+  onResume(pauseId: string): void
   onAttention(run: AutomationRunView): void
 }
 
+const pauseReasons = {
+  'ran-too-long': '运行满 1 小时',
+  'failed-repeatedly': '连续 3 次未完成',
+  'awaiting-answer': '等待回答',
+}
+
 /** 整张卡片点开是编辑。开关和「待回答」是另外的按钮，浮在上面，不套在同一个按钮里。 */
-function TaskCard({ task, attention, busy, onEdit, onToggle, onStop, onAttention }: TaskCardProps) {
+function TaskCard({ task, attention, busy, onEdit, onToggle, onStop, onResume, onAttention }: TaskCardProps) {
   const template = findTemplate(task.templateId)
   const look = resolveTaskLook(task)
-  const attentionLabel = attention && describeRun(attention)
+  const pause = task.pause
+  const showPause = pause && (!attention || !isUnderway(attention))
+  const attentionLabel = showPause || attention?.status === 'paused' ? '已暂停' : attention && describeRun(attention).label
+  const reason = showPause ? pauseReasons[pause.reason] : undefined
   return (
     <article className={classNames('automations-card', !task.enabled && 'automations-card-off')}>
       <button type="button" className="automations-card-open" aria-label={`编辑 ${task.title}，${describeSchedule(task.schedule)}`} onClick={onEdit} />
@@ -65,11 +75,22 @@ function TaskCard({ task, attention, busy, onEdit, onToggle, onStop, onAttention
           : <span className="automations-card-picture" style={{ background: look.background }}><Icon name={look.icon} size={20} /></span>}
         <span className="xm-spacer" />
         {onStop && <Button small variant="quiet" aria-label={`停止本次 ${task.title}`} disabled={busy} onClick={onStop}>停止本次</Button>}
+        {showPause && task.enabled && (
+          <button type="button" className="automations-resume" disabled={busy} aria-label={`继续计划 ${task.title}`}
+            title="从下次开始执行，不重发这一次" onClick={() => onResume(pause.id)}>继续计划</button>
+        )}
         <Switch label={`启用 ${task.title} 的定时执行`} checked={task.enabled} onChange={(enabled) => { if (!busy) onToggle(enabled) }} />
       </div>
       <div className="automations-card-when">
         <b>{showTime(task.schedule.time)}</b><span>{describeFrequency(task.schedule)}</span>
-        {attention && attentionLabel && <><span className="xm-spacer" /><button type="button" className="automations-attention" onClick={() => onAttention(attention)}>{attention.status === 'paused' ? '已暂停' : attentionLabel.label}</button></>}
+        {attentionLabel && (
+          <>
+            <span className="xm-spacer" />
+            {attention?.conversationId
+              ? <button type="button" className="automations-attention" title={reason} onClick={() => onAttention(attention)}>{attentionLabel}</button>
+              : <span className="automations-attention" title={reason}>{attentionLabel}</span>}
+          </>
+        )}
       </div>
       <span className="automations-card-title" title={task.title}>{task.title}</span>
     </article>
@@ -92,16 +113,17 @@ const runActionLabels: Readonly<Record<RunAction, string>> = {
 
 interface RunRowProps {
   run: AutomationRunView
+  task: AutomationTaskView | undefined
   attention: AutomationRunView | undefined
   now: Date
   busy: boolean
   onAction(action: RunAction): void
 }
 
-function RunRow({ run, attention, now, busy, onAction }: RunRowProps) {
+function RunRow({ run, task, attention, now, busy, onAction }: RunRowProps) {
   const look = describeRun(run, attention)
   const state = look.detail ?? look.label
-  const note = describeRunNote(run)
+  const note = describeRunNote(run, task)
   return (
     <li className="automations-run">
       {/* 没运行的那一次写它本来该几点，不写记下来的时间。 */}
@@ -202,8 +224,8 @@ export function AutomationsPage(props: AutomationsPageProps) {
   const groupOptions: ReadonlyArray<{ value: TemplateGroup | '全部'; label: string }> = [{ value: '全部', label: '全部' }, ...groups.map((name) => ({ value: name, label: name }))]
   const shownGroup = group !== '全部' && groups.includes(group) ? group : '全部'
 
-  function attentionOf(taskId: string | null): AutomationRunView | undefined {
-    const runId = tasks.find((task) => task.taskId === taskId)?.attentionRunId
+  function attentionOf(task: AutomationTaskView | undefined): AutomationRunView | undefined {
+    const runId = task?.attentionRunId
     return runId ? runs.find((run) => run.runId === runId) : undefined
   }
 
@@ -237,11 +259,17 @@ export function AutomationsPage(props: AutomationsPageProps) {
 
   function toggle(task: AutomationTaskView, enabled: boolean, inProgress: boolean) {
     const disabledText = inProgress ? `已停用 ${task.title} 的计划，不影响本次运行` : `已停用 ${task.title}`
-    void perform(() => actions.setEnabled({ taskId: task.taskId, enabled }), () => onNotify({
-      text: enabled ? `已启用，${describeSchedule(task.schedule)} 执行` : disabledText,
+    void perform(() => actions.setEnabled({ taskId: task.taskId, enabled }), (saved) => onNotify({
+      text: !enabled ? disabledText : saved.pause ? '已启用，计划仍暂停' : `已启用，${describeSchedule(task.schedule)} 执行`,
       actionLabel: '撤销',
       onAction: () => void perform(() => actions.setEnabled({ taskId: task.taskId, enabled: !enabled })),
     }))
+  }
+
+  function resumeSchedule(taskId: string, resumePauseId: string) {
+    void perform(() => actions.setEnabled({ taskId, enabled: true, resumePauseId }), () => {
+      onNotify({ text: '已继续计划，从下次开始执行' })
+    })
   }
 
   function remove(task: AutomationTaskView) {
@@ -337,11 +365,12 @@ export function AutomationsPage(props: AutomationsPageProps) {
                   <TaskCard
                     key={task.taskId}
                     task={task}
-                    attention={attentionOf(task.taskId)}
+                    attention={attentionOf(task)}
                     busy={busy}
                     onEdit={() => openTask(task)}
                     onToggle={(enabled) => toggle(task, enabled, !!current)}
                     onStop={current ? () => stop(current.runId) : undefined}
+                    onResume={(id) => resumeSchedule(task.taskId, id)}
                     onAttention={openConversation}
                   />
                 )
@@ -361,7 +390,10 @@ export function AutomationsPage(props: AutomationsPageProps) {
             {runs.length > 0 && (
               <>
                 <h2 className="automations-runs-title">执行记录</h2>
-                <ul className="automations-runs">{runs.map((run) => <RunRow key={run.runId} run={run} attention={attentionOf(run.taskId)} now={now} busy={busy} onAction={(action) => act(run, action)} />)}</ul>
+                <ul className="automations-runs">{runs.map((run) => {
+                  const task = tasks.find((item) => item.taskId === run.taskId)
+                  return <RunRow key={run.runId} run={run} task={task} attention={attentionOf(task)} now={now} busy={busy} onAction={(action) => act(run, action)} />
+                })}</ul>
               </>
             )}
           </div>
