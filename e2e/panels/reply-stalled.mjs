@@ -55,8 +55,8 @@ export default function register({ check, visit }) {
       await page.getByText('请按月汇总').waitFor()
       const hint = page.getByText('还没收到新内容，网络可能断了', { exact: true })
       const emit = event => page.evaluate(data => window.deliver(data), event)
-      const more = async (delta, expected) => {
-        await emit({ type: 'message-delta', messageId: 'answer', delta })
+      const more = async (delta, expected, messageId = 'answer') => {
+        await emit({ type: 'message-delta', messageId, delta })
         // 连同刚才缓存的字一起交给界面，不依赖分段缓冲的时长。
         await emit({ type: 'context-usage-updated', contextUsage: { status: 'unknown', reason: 'before-first-reply' } })
         await page.getByText(expected, { exact: true }).waitFor()
@@ -93,6 +93,38 @@ export default function register({ check, visit }) {
     assert.equal(await hint.count(), 0)
     assert.equal(await page.locator('.conversation textarea').inputValue(), '下一句')
   }))
+
+  for (const kind of ['command', 'subagent']) {
+    check(`a stalled reply stops timing the previous text on a ${kind} activity`, shared => withReply(shared, async ({ page, hint, emit, more }) => {
+      // 主程序交给帮手时只给活动类型，不一定有能在页面上画出一行的帮手资料。
+      const activity = (sequence, status) => emit({ type: 'tool-activity', message: {
+        messageId: `turn-activity-${sequence}`, turnId: 'turn', role: 'tool', content: '核对资料', createdAt: '2026-12-29T01:00:30Z',
+        status: status === 'running' ? 'streaming' : 'completed',
+        activity: { activityId: `turn-activity-${sequence}`, sequence, kind, status },
+      } })
+      await more('先核对资料', '先核对资料')
+      await page.clock.fastForward(30_000)
+      await hint.waitFor()
+      await activity(1, 'running')
+      await hint.waitFor({ state: 'detached' })
+      await page.clock.fastForward(31_000)
+      assert.equal(await hint.count(), 0)
+      await activity(1, 'completed')
+      await page.clock.fastForward(31_000)
+      assert.equal(await hint.count(), 0)
+      // 主对话也能在工具完成前说一句进度。完成回执会更新原来的那条活动。
+      await activity(2, 'running')
+      await more('还在核对', '还在核对', 'answer-2')
+      await page.clock.fastForward(31_000)
+      assert.equal(await hint.count(), 0, 'the tool is still working')
+      await activity(2, 'completed')
+      await more('。核对结果', '还在核对。核对结果', 'answer-2')
+      await page.clock.fastForward(29_999)
+      assert.equal(await hint.count(), 0)
+      await page.clock.fastForward(1)
+      await hint.waitFor()
+    }))
+  }
 
   check('a stalled reply clears its warning on leaving, waiting for the customer or stopping', shared => withReply(shared, async ({ page, hint, emit, more }) => {
     await more('一月', '一月')
