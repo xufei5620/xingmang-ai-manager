@@ -398,13 +398,15 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
       beginHandoff()
       await drain()
     }
-    await options.vault.activate(saved, identifier)
+    const schedules = await options.vault.activate(saved, identifier)
     // No await between durable commit and the synchronous pointer swap.
     const previous = active
     handle.saved = saved
     active = handle
     stalled = null
     expiredRestore = false
+    // 重开后调度器没有上一次的通知。趁切换仍在进行，只给这个账号补一次，再让两边打开存档。
+    if (schedules === 'skip-catch-up' && (!expired || realmOwnerKey(expired) !== realmOwnerKey(saved))) noteExpiry(saved)
     expired = null
     if (fresh) {
       // The running client holds the freshest (possibly rotated) credential of
@@ -538,7 +540,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     stalled = null
     expiredRestore = true
     requestChanged()
-    await options.vault.signOut(saved)
+    await options.vault.expireSession(saved, 'remove')
   }
   async function restoreActive(): Promise<boolean> {
     if (stalled && !busy) return retryStalled()
@@ -665,13 +667,15 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     return transition(async () => {
       const saved = await findSaved(id)
       if (active.saved && realmOwnerKey(active.saved) === realmOwnerKey(saved)) return session()
-      let restored: boolean
+      let restored = false
       try { restored = await restore(saved) } catch (error) {
-        if (error instanceof RealmAccountError && error.code === 'UNAUTHORIZED') throw new RealmAccountError('SAVED_EXPIRED')
-        throw error
+        if (!(error instanceof RealmAccountError) || error.code !== 'UNAUTHORIZED') throw error
       }
-      if (!restored) throw new RealmAccountError('SAVED_EXPIRED')
-      return session()
+      if (restored) return session()
+      // 切换没成功，仍用原账号。保留目标在切换列表里的位置，等客户重新登录。
+      noteExpiry(saved)
+      await options.vault.expireSession(saved, 'keep')
+      throw new RealmAccountError('SAVED_EXPIRED')
     }, 'switch')
   }
   async function listSavedAccounts(): Promise<SavedAccountSummary[]> {
