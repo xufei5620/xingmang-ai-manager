@@ -497,6 +497,44 @@ export default function register({ check, open, visit }) {
     await words(page).getByText('第一块').waitFor()
   })
 
+  check('a copied canvas selection survives a standard clipboard round trip and reopening a crowded board', async (page) => {
+    const place = 'C 盘 · 星芒AI素材'
+    const project = (projectId, nodes, edges = []) => ({
+      projectId, place, name: projectId, updatedAt: '2026-12-26T02:00:00.000Z', document: { nodes, edges },
+    })
+    const note = { id: 'note', kind: 'text', title: '文字', text: '蓝色 & <海报>\n一张', x: 0, y: 0, width: 264, height: 120 }
+    const photo = { id: 'photo', kind: 'image', title: '图片', assetId: 'product', x: 350, y: 10, width: 240, height: 180 }
+    const crowded = Array.from({ length: 84 }, (_, i) => ({ ...note, id: `old-${i}`, x: i * 28, y: i * 28 }))
+    await openHost(page, { place, projects: [
+      project('画布 1', crowded), project('画布 2', [note, photo], [{ id: 'link', from: note.id, to: photo.id }]),
+    ] })
+    await openCanvas(page)
+    await allBoards(page).click()
+    await cards(page).filter({ hasText: '画布 2' }).click()
+    await page.locator('[data-node="note"]').click()
+    await page.keyboard.press('ControlOrMeta+a')
+    // 经系统剪贴板中转，丢掉应用自己的格式，保留标准格式。
+    await page.evaluate(() => document.addEventListener('copy', (event) => event.clipboardData.clearData('application/x-xingmang-board'), { once: true }))
+    await page.keyboard.press('ControlOrMeta+c')
+    await allBoards(page).click()
+    await cards(page).filter({ hasText: '画布 1' }).click()
+    await page.locator('[data-node="old-83"]').waitFor({ state: 'attached' })
+    await page.locator('.canvas-board').focus()
+    await page.keyboard.press('ControlOrMeta+v')
+    assert.equal(await page.locator('[data-node].selected').count(), 2)
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0].document.nodes.length === 86)
+    const saved = await page.evaluate(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0].document)
+    const [left, right] = saved.nodes.slice(-2)
+    assert.deepEqual([left.text, left.width, left.height, right.assetId], [note.text, note.width, note.height, photo.assetId])
+    assert.deepEqual([right.x - left.x, right.y - left.y], [350, 10])
+    assert.deepEqual(saved.edges.map(({ from, to }) => [from, to]), [[left.id, right.id]])
+    await reopen(page)
+    await allBoards(page).click()
+    await cards(page).filter({ hasText: '画布 1' }).click()
+    await page.locator('[data-edge]').waitFor({ state: 'attached' })
+    assert.equal(await page.locator('[data-node]').count(), 86)
+  })
+
   check('boards that could not be saved are all kept, and closing the app asks first', async (page) => {
     await openHost(page, { full: true })
     await openCanvas(page)

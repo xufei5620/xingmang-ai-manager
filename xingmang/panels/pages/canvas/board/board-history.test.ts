@@ -1,6 +1,7 @@
+import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { addGenerated, applyResult, endGesture, record, redo, restoreRemoved, startHistory, undo } from './board-history'
-import { moveNodes, removeNodes, type BoardDocument } from './board-model'
+import { addNodes, connect, createNode, groupNodes, moveNodes, pasteNodes, pickNodes, placePictures, removeNodes, type BoardDocument } from './board-model'
 
 const start: BoardDocument = {
   nodes: [{ id: 'a', kind: 'image', title: '图片', x: 0, y: 0, width: 100, height: 75 }, { id: 'b', kind: 'image', title: '海报', x: 200, y: 0, width: 100, height: 75, assetId: 'asset-b' }],
@@ -18,6 +19,43 @@ describe('board history', () => {
     expect(undo(moved).present).toBe(start)
     expect(redo(undo(moved)).present).toBe(moved.present)
     expect(undo(startHistory(start)).present).toBe(start)
+  })
+
+  it('restores every snapshot after twenty random edits and any number of undo/redo pairs', () => {
+    const edits = fc.array(fc.nat(), { minLength: 20, maxLength: 20 })
+    fc.assert(fc.property(edits, (steps) => {
+      const id = counter()
+      let history = startHistory(start)
+      const snapshots = [structuredClone(start)]
+      for (const step of steps) {
+        const board = history.present
+        const nodes = board.nodes.filter((item) => item.kind !== 'group')
+        const first = nodes[step % nodes.length]
+        const picked = new Set([first.id])
+        const center = { x: step % 4_000 - 2_000, y: step % 777 }
+        let next = board
+        switch (step % 7) {
+          case 0: next = addNodes(board, [createNode('text', id(), center, { text: '一段话' })], []); break
+          case 1: next = pasteNodes(board, pickNodes(board, picked), 28, id).document; break
+          case 2: next = moveNodes(board, picked, center); break
+          case 3: if (nodes.length > 1) next = removeNodes(board, picked); break
+          case 4: next = placePictures(board, { pictures: [{ id: id(), assetId: 'photo' }], center }, id); break
+          case 5: next = groupNodes(board, id(), picked); break
+          case 6: next = connect(board, id(), first.id, nodes[(step + 1) % nodes.length].id); break
+        }
+        if (next === board) next = moveNodes(board, picked, { x: 12, y: 5 })
+        history = record(history, next)
+        snapshots.push(structuredClone(next))
+      }
+      for (let index = 19; index >= 0; index -= 1) {
+        history = undo(history)
+        expect(history.present).toEqual(snapshots[index])
+      }
+      for (let index = 1; index <= 20; index += 1) {
+        history = redo(history)
+        expect(history.present).toEqual(snapshots[index])
+      }
+    }))
   })
 
   it('counts one held key as one step and the next press as another', () => {
