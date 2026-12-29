@@ -51,7 +51,9 @@ function installSetupHost() {
   const listeners = new Set()
   let bot = null
   let removed = null
-  const review = location.search === '?bots-host=review'
+  const review = location.search === '?bots-host=review' || location.search === '?bots-host=review-with-bot'
+  let discarded = false
+  let request = null
   const overview = () => ({
     sessionRevision: 1, companions: bot && bot.state !== 'setup-required' ? [bot] : [],
     needsCustomerCount: 0, recentRuns: [], suggestedKinds: ['news', 'tidy'].filter((kind) => kind !== bot?.kind), runsWithoutOpening: false,
@@ -68,8 +70,9 @@ function installSetupHost() {
   const bots = service({
     subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) },
     getOverview: async () => {
-      if (review) {
-        const { reviewDraft } = await import('/xingmang/panels/fixtures/bots.ts')
+      if (review && !discarded) {
+        const { reviewDraft, newsBot } = await import('/xingmang/panels/fixtures/bots.ts')
+        if (location.search === '?bots-host=review-with-bot') bot = newsBot
         return ok({ ...overview(), draft: { ...reviewDraft, failedAt: 'trying', stopReason: 'insufficient-balance', failureMessage: '余额不足' } })
       }
       if (location.search === '?bots-host=saved' && !bot && !removed) bot = (await import('/xingmang/panels/fixtures/bots.ts')).newsBot
@@ -80,6 +83,9 @@ function installSetupHost() {
       return ok(overview())
     },
     getCompanion: async () => ok(bot),
+    getRequestDraft: async () => ok(request),
+    saveRequestDraft: async ({ text }) => { request = text; return ok(null) },
+    discardDraft: record('discardDraft', () => { discarded = true; return ok(null) }),
     tryDraft: record('tryDraft', () => ok(null)),
     enableDraft: record('enableDraft', () => ok(null)),
     addPreset: record('addPreset', async ({ kind }) => {
@@ -245,6 +251,33 @@ export default function register({ check, open, visit }) {
     assert.match(await notice.innerText(), /上一次的结果/)
     assert.deepEqual(await calls(page), [])
   })
+
+  for (const scenario of ['review', 'review-with-bot']) {
+    check(`bot draft asks before starting over and never enables the trial (${scenario})`, async (page) => {
+      await enter(page, scenario)
+      if (scenario === 'review-with-bot') await button(page, '新建 Bot').click()
+      await button(page, '确认并启用').waitFor()
+      const restart = button(page, '放弃并新建')
+      assert.equal(await restart.count(), 1)
+      const feedback = page.getByRole('textbox', { name: '修改意见' })
+      await feedback.fill('原来的意见')
+      await clickInSmallWindow(restart)
+      const dialog = page.getByRole('dialog', { name: '放弃草稿' })
+      await dialog.waitFor()
+      assert.equal(await button(dialog, '取消').evaluate((element) => document.activeElement === element), true)
+      await button(dialog, '取消').click()
+      assert.equal(await feedback.inputValue(), '原来的意见')
+      assert.equal(await button(page, '确认并启用').isVisible(), true)
+      assert.deepEqual(await calls(page), [])
+      await restart.click()
+      await clickInSmallWindow(button(dialog, '确认放弃'))
+      const input = page.getByRole('textbox', { name: '描述 Bot 的任务' })
+      await input.fill('每周五整理一次会议纪要')
+      assert.equal(await input.inputValue(), '每周五整理一次会议纪要')
+      assert.deepEqual(await calls(page), [['discardDraft', { draftId: 'draft-1' }]])
+      assert.equal(await button(page, '确认并启用').count(), 0)
+    })
+  }
 
   check('bot host picks and changes a folder without starting a run until asked', async (page) => {
     await enter(page)

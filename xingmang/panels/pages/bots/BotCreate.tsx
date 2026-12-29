@@ -4,7 +4,8 @@ import { classNames } from '../../ui/class-names'
 import { Button, IconButton, Switch } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
-import { ActionButton, usePending } from './ActionButton'
+import { SettingsSubdialog } from '../settings/SettingsSubdialog'
+import { ActionButton, isRepeatedClick, usePending } from './ActionButton'
 import { DescribeBox, SuggestedBots } from './BotOverview'
 import { AiLogo, Bird, FrequencyMenu, Notice, SettingRow, SiteRows, TimeStepper } from './BotParts'
 import { BotScene, type PerchedBird } from './BotScene'
@@ -186,6 +187,7 @@ function Configure({ draft, actions, requestDraft, describing }: { draft: Compan
 
 function Review({ draft, actions }: { draft: CompanionDraft; actions: BotsActions }) {
   const [feedback, setFeedback] = useState('')
+  const [asking, setAsking] = useState(false)
   const [pending, run] = usePending()
   function retry(event: FormEvent) {
     event.preventDefault()
@@ -200,8 +202,22 @@ function Review({ draft, actions }: { draft: CompanionDraft; actions: BotsAction
           <input className="bots-grow" autoComplete="off" maxLength={limits.maxMemoryLength} placeholder="输入修改意见" aria-label="修改意见" value={feedback} onChange={(event) => setFeedback(event.target.value)} />
           <Button type="submit" variant="quiet" disabled={pending}>重新生成</Button>
         </form>
-        <ActionButton variant="primary" disabled={pending} onAction={actions.onEnableDraft}>确认并启用</ActionButton>
+        <Button variant="primary" disabled={pending} onClick={() => run(actions.onEnableDraft)}>确认并启用</Button>
+        <Button variant="quiet" disabled={pending} onClick={() => setAsking(true)}>放弃并新建</Button>
       </div>
+      {asking && (
+        <SettingsSubdialog label="放弃草稿" width={420} top={270} className="small centered" onClose={() => setAsking(false)} footer={<>
+          <Button data-autofocus onClick={() => setAsking(false)}>取消</Button>
+          <Button variant="danger" onClick={(event) => {
+            if (isRepeatedClick(event)) return
+            setAsking(false)
+            run(actions.onDiscardDraft)
+          }}>确认放弃</Button>
+        </>}>
+          <h2>放弃草稿并新建 Bot？</h2>
+          <p style={{ overflowWrap: 'anywhere' }}>“{draft.name}”的配置和试运行结果将无法恢复。你可以在新建页修改原来的描述。</p>
+        </SettingsSubdialog>
+      )}
     </>
   )
 }
@@ -238,7 +254,7 @@ export function BotCreate({ draft, request, suggestedKinds, voiceButton, actions
               <ActionButton onAction={actions.onStopDraft}>停止</ActionButton>
             </div>
           )}
-          {draft.phase === 'reviewing' && <Review draft={draft} actions={actions} />}
+          {draft.phase === 'reviewing' && <Review key={draft.draftId} draft={draft} actions={actions} />}
         </div>
       </div>
     </ScrollArea>

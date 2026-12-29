@@ -282,6 +282,12 @@ describe('BotsPage', () => {
     expect(html.match(/>还原<\/button>/g)).toHaveLength(1)
   })
 
+  it('offers a new start on the review screen without enabling or retrying the draft', () => {
+    const html = render('应用7_Bot_新建3试运行')
+    for (const label of ['确认并启用', '重新生成', '放弃并新建']) expect(readButton(html, label)).not.toBe('')
+    expect(render('Bot_试运行中')).not.toContain('放弃并新建')
+  })
+
   it('lets the customer stop while a draft is written or tried', () => {
     expect(readButton(render('Bot_生成配置'), '停止')).not.toBe('')
     expect(readButton(render('Bot_试运行中'), '停止')).not.toBe('')

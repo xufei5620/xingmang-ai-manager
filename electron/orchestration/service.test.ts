@@ -1397,6 +1397,41 @@ describe('teamwork interruptions', () => {
     expect((await current(world)).tasks[0].interruption).toEqual(failed.tasks[0].interruption)
   })
 
+  it.each(['switch', 'reopen', 'resume'])('hands over the working text and dependency only as needed after a balance failure (%s)', async (mode) => {
+    const text = '第一段开头\n' + '原稿正文'.repeat(60) + '\n第二段结尾'
+    const world = create(behaveWell(plan({ title: '核对' }, { title: '撰写', after: [1] }), {
+      work: (turn) => {
+        if (titleOf(turn) === '核对') return turn.finish({ summary: '数目已对齐' })
+        turn.say(text)
+        turn.fail('insufficient-balance', true)
+      },
+    }))
+    const { teamworkId } = await start(world)
+    const held = await until(world, ({ tasks }) => tasks[1].status === 'interrupted')
+    const previous = rounds(world, 'work').at(-1)!
+    world.control.behave = behaveWell(null)
+    if (mode === 'reopen') world.lost.add(previous.sessionId)
+    const action = mode === 'switch' ? { kind: 'switch-provider', providerId: 'grok' } as const : { kind: 'resume' } as const
+    unwrap(await world.domain.actOnTask({ teamworkId, revision: held.revision, taskId: 't2', action }))
+    if (mode === 'reopen') {
+      const waiting = await until(world, ({ tasks }) => tasks[1].decision?.kind === 'session-lost')
+      unwrap(await world.domain.actOnTask({ teamworkId, revision: waiting.revision, taskId: 't2', action: { kind: 'resume' } }))
+    }
+    // 换到自己的账号后，接手的能做完，原本用余额的检查仍应拦住。
+    if (mode === 'switch') {
+      await until(world, ({ tasks }) => tasks[1].status === 'interrupted' && rounds(world, 'work').length === 3)
+      expect(rounds(world, 'work').at(-1)?.providerId).toBe('grok')
+    } else {
+      await until(world, ({ status }) => status === 'completed')
+    }
+    const next = rounds(world, 'work').at(-1)!
+    expect(next.sessionId === previous.sessionId).toBe(mode === 'resume')
+    expect(next.prompt).toContain('任务：撰写')
+    expect(next.prompt).toContain('写清楚')
+    expect(next.prompt.split(text)).toHaveLength(mode === 'resume' ? 1 : 2)
+    expect(next.prompt.split('数目已对齐')).toHaveLength(mode === 'resume' ? 1 : 2)
+  })
+
   it('carries the assignment and the work already done when the customer continues after topping up', async () => {
     const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), {
       work: async (turn) => {

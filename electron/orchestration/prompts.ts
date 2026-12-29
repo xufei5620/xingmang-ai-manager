@@ -57,9 +57,9 @@ function describeEarlierResults(team: StoredTeamwork, task: StoredTask): string[
   })
 }
 
-function describeTask(team: StoredTeamwork, task: StoredTask): string {
+function describeTask(team: StoredTeamwork, task: StoredTask, includeEarlier = true): string {
   const { plan } = task
-  const earlier = describeEarlierResults(team, task)
+  const earlier = includeEarlier ? describeEarlierResults(team, task) : []
   return [
     `任务：${plan.title}`,
     `目标：${plan.goal}`,
@@ -99,7 +99,11 @@ export function buildWorkPrompt(team: StoredTeamwork, task: StoredTask, purpose:
   const started = purpose !== 'work'
   const carried = fresh && started ? clip(task.lastText, maximumMaterialLength) : null
   const parts: string[] = []
-  if (fresh || includeAssignment || purpose === 'work') parts.push(describeTask(team, task), workRules)
+  if (fresh || includeAssignment || purpose === 'work') {
+    // 原对话已经有回答时，续做只补本项要求。换人、重开或不确定有没有收到原任务时仍交齐前置结果。
+    const hasContext = !fresh && purpose === 'continue' && !!task.lastText
+    parts.push(describeTask(team, task, !hasContext), workRules)
+  }
   if (fresh && started) {
     parts.push(task.changed.length > 0
       ? `这一项之前已经做过一部分，改过这些文件：${task.changed.join('、')}。先看它们现在什么样，接着做，不要从头再来。`

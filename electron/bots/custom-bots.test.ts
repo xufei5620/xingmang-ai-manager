@@ -762,6 +762,52 @@ describe('building a bot', () => {
     expect(kit.requests).toHaveLength(1)
   })
 
+  it('refreshes available families for a restored configuration and waits for a manual trial', async () => {
+    answers(JSON.stringify({ name: '周报', description: '写周报' }))
+    const { draftId } = unwrap(await service.describeDraft({ request: '写周报', clientRequestId: requestId() }))
+    const saved = await untilDraft(draftId, ({ phase }) => phase === 'configuring')
+    const options = saved.aiOptions.map((option) => ({
+      ...option, available: option.family === 'claude', unavailableReason: option.family === 'claude' ? null : '暂未开放',
+    }))
+    await service.dispose()
+    const complete = vi.fn(async (request: UnattendedModelRequest) => {
+      await request.onHandedOver({ group: 'g', model: 'm' })
+      return JSON.stringify({ type: 'done', blocks: [{ type: 'text', text: '本周总结' }], file: null })
+    })
+    service = kit.createService({ model: { listOptions: async () => options, complete } })
+    service.subscribe((event) => { if (event.type === 'draft-changed') drafts.set(event.draft.draftId, event.draft) })
+    await service.start()
+    const restored = unwrap(await service.getOverview()).draft!
+    expect(restored).toMatchObject({ draftId, ai: saved.ai, aiOptions: options, phase: 'configuring' })
+    const chosen = unwrap(await service.updateDraft({ draftId, revision: restored.revision, ai: 'claude' }))
+    expect(complete).not.toHaveBeenCalled()
+    unwrap(await service.tryDraft({ draftId, revision: chosen.revision, clientRequestId: requestId() }))
+    await untilDraft(draftId, ({ phase }) => phase === 'reviewing')
+    expect(complete).toHaveBeenCalledTimes(1)
+    expect(complete.mock.calls[0]![0].family).toBe('claude')
+  })
+
+  it('drops a restored draft if the owner changes during the model lookup', async () => {
+    await described()
+    await service.dispose()
+    let release!: () => void
+    let reading!: () => void
+    const waiting = new Promise<void>((resolve) => { release = resolve })
+    const started = new Promise<void>((resolve) => { reading = resolve })
+    const listOptions = vi.fn(async () => { reading(); await waiting; return [] })
+    const complete = vi.fn(async () => '')
+    service = kit.createService({ model: { listOptions, complete } })
+    const previous = service.getOverview()
+    // 如果回归到没读型号就返回，直接检查答复，不让用例空等到超时。
+    await Promise.race([started, previous])
+    kit.signIn('8')
+    release()
+    expect(await previous).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(unwrap(await service.getOverview()).draft).toBeNull()
+    expect(listOptions).toHaveBeenCalledTimes(1)
+    expect(complete).not.toHaveBeenCalled()
+  })
+
   it('clears the trial balance warning on a successful manual retry', async () => {
     answers(JSON.stringify({ name: '周报', description: '写周报' }), new UnattendedModelError('rejected', 'insufficient-balance', '余额不足'))
     const { draftId } = unwrap(await service.describeDraft({ request: '写周报', clientRequestId: requestId() }))
@@ -771,7 +817,9 @@ describe('building a bot', () => {
     expect(failed).toMatchObject({ failedAt: 'trying', stopReason: 'insufficient-balance' })
     await service.dispose()
     service = start()
-    expect(unwrap(await service.getOverview()).draft).toMatchObject({ draftId, stopReason: 'insufficient-balance' })
+    const restored = unwrap(await service.getOverview()).draft!
+    expect(restored).toMatchObject({ draftId, stopReason: 'insufficient-balance' })
+    expect(restored.aiOptions.find(({ family }) => family === restored.ai)?.available).toBe(true)
     expect(kit.requests).toHaveLength(2)
     answers(JSON.stringify({ type: 'done', blocks: [{ type: 'text', text: '本周总结' }], file: null }))
     unwrap(await service.tryDraft({ draftId, revision: failed.revision, clientRequestId: requestId() }))
