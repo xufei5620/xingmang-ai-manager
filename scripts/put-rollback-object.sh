@@ -5,14 +5,27 @@ file=$1
 key=$2
 type=$3
 upload=(--body "$file" --content-type "$type")
+
+reject_object() {
+  echo "::error::不是已批准的回退对象"
+  exit 1
+}
+
+# Bash case 的 * 也匹配 /。这里锁定 0.2.28 已批准的整段文件名，避免正式包
+# 落进历史站或自签目录。两条线路的 DMG 同名，ZIP 与差分文件分开。
+product='XingMang-AI-Manager-0[.]2[.]28'
+chip='(Apple-Silicon-arm64|Intel-x64)'
+classic="^${product}-(Setup[.]exe|${chip}[.](zip|dmg))([.]blockmap)?$"
+official="^${product}-(${chip}[.]dmg|Developer-ID-${chip}[.]zip([.]blockmap)?)$"
 case "$key" in
-  xingmang-manager/*|xingmang-manager-api/*) ;;
-  *) exit 1 ;;
-esac
-case "${key#*/}" in
-  manifests/0.2.28/latest.yml|manifests/0.2.28/latest-mac.yml) upload+=(--cache-control no-cache) ;;
-  *-0.2.28-*.zip|*-0.2.28-*.zip.blockmap|*-0.2.28-*.dmg|*-0.2.28-*.dmg.blockmap|*-0.2.28-Setup.exe|*-0.2.28-Setup.exe.blockmap) ;;
-  *) echo "::error::不是已批准的回退对象"; exit 1 ;;
+  xingmang-manager/developer-id/manifests/0.2.28/latest-mac.yml) upload+=(--cache-control no-cache) ;;
+  xingmang-manager/developer-id/*) [[ "${key#xingmang-manager/developer-id/}" =~ $official ]] || reject_object ;;
+  xingmang-manager/*|xingmang-manager-api/*)
+    case "${key#*/}" in
+      manifests/0.2.28/latest.yml|manifests/0.2.28/latest-mac.yml) upload+=(--cache-control no-cache) ;;
+      *) [[ "${key#*/}" =~ $classic ]] || reject_object ;;
+    esac ;;
+  *) reject_object ;;
 esac
 args=(--bucket "$R2_BUCKET" --key "$key" --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com")
 # 不把读到的线上清单当作新归档。后续发布只检查已经冻结的副本。

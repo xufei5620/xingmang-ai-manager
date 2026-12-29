@@ -5,6 +5,7 @@ const { gunzipSync } = require('node:zlib')
 const {
   ARCHITECTURES: MACOS_ARCHITECTURES,
   builderArtifactNames,
+  macosManifestNames,
   releaseArtifactNames,
 } = require('./macos-artifact-names.cjs')
 const {
@@ -383,6 +384,8 @@ function validateLatestMetadata(value, label) {
 
   return {
     version: value.version,
+    ...(Object.hasOwn(value, 'xingmangDeveloperIdSha1') ? { xingmangDeveloperIdSha1: value.xingmangDeveloperIdSha1 } : {}),
+    ...(Object.hasOwn(value, 'xingmangDeveloperIdDmgs') ? { xingmangDeveloperIdDmgs: value.xingmangDeveloperIdDmgs } : {}),
     rawPrimaryPath: value.path,
     primaryPath,
     files,
@@ -390,9 +393,10 @@ function validateLatestMetadata(value, label) {
 }
 
 function assertMacosUpdateArchitectureInventory(metadata) {
+  const names = macosManifestNames(metadata)
   const expectedPaths = []
   for (const architecture of MACOS_ARCHITECTURES) {
-    const expectedPath = releaseArtifactNames(metadata.version, architecture).zip
+    const expectedPath = names(metadata.version, architecture).zip
     expectedPaths.push(expectedPath)
     if (!metadata.files.some((file) => file.relativePath === expectedPath)) {
       throw validationError(
@@ -438,8 +442,13 @@ function assertLinuxUpdateArchitectureInventory(metadata, metadataFile) {
   }
 }
 
-function assertUpdateManifestInventory(metadata, metadataFile) {
-  if (metadataFile === 'latest-mac.yml') assertMacosUpdateArchitectureInventory(metadata)
+function assertUpdateManifestInventory(metadata, metadataFile, baseUrl) {
+  if (metadataFile === 'latest-mac.yml') {
+    if (new URL(baseUrl).pathname.endsWith('/developer-id/') !== Object.hasOwn(metadata, 'xingmangDeveloperIdSha1')) {
+      throw validationError('MACOS_UPDATE_CHANNEL_MISMATCH', 'Mac 更新清单与当前签名线路不符')
+    }
+    assertMacosUpdateArchitectureInventory(metadata)
+  }
   if (UPDATE_MANIFESTS.linux.includes(metadataFile)) assertLinuxUpdateArchitectureInventory(metadata, metadataFile)
 }
 
@@ -868,7 +877,7 @@ async function verifyRemoteChannel({
     metadataFile,
   )).toString('utf8')
   const metadata = parseLatestMetadata(metadataText, metadataFile)
-  assertUpdateManifestInventory(metadata, metadataFile)
+  assertUpdateManifestInventory(metadata, metadataFile, normalizedBaseUrl)
 
   if (verifyAssets) {
     await verifyRemoteArtifacts({ normalizedBaseUrl, metadata, metadataFile, requireBlockmap, timeoutMs })
@@ -892,7 +901,7 @@ async function verifyManifestArtifacts({
   }
   const normalizedBaseUrl = normalizeUpdateBaseUrl(baseUrl, { allowLocalHttp })
   const metadata = parseLatestMetadata(metadataText, metadataFile)
-  assertUpdateManifestInventory(metadata, metadataFile)
+  assertUpdateManifestInventory(metadata, metadataFile, normalizedBaseUrl)
   await verifyRemoteArtifacts({
     normalizedBaseUrl,
     metadata,
@@ -1097,6 +1106,7 @@ module.exports = {
   UPDATE_MANIFEST_NAMES,
   assertBlockmap,
   assertLinuxUpdateArchitectureInventory,
+  assertMacosUpdateArchitectureInventory,
   assertReleaseManifestPlatform,
   assertRemoteReleaseIsOlder,
   compareReleaseVersions,

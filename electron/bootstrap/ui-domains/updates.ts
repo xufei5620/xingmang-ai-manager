@@ -1,5 +1,7 @@
+import { appReleaseDownloadUrlFor } from '../../app-download-page'
 import { macKeychainUpdateHint } from '../../mac-keychain-update-copy'
-import { installAfterConfirmation, isOutdatedUpdate, type UpdaterService, type UpdateSnapshot } from '../../updater'
+import { resolveAllowedExternalUrl } from '../../security'
+import { installAfterConfirmation, isOutdatedUpdate, updateSignatureRejectedCode, type UpdaterService, type UpdateSnapshot } from '../../updater'
 import type { UiResult } from '../../ui-bridge/core/common'
 import type { UiReleaseNote, UiUpdateChangedEvent, UiUpdateErrorCode, UiUpdateSnapshot, UiUpdateState, UpdatesDomainService } from '../../ui-bridge/core/updates-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
@@ -17,13 +19,27 @@ function outdatedState(snapshot: UpdateSnapshot): Extract<UiUpdateState, { statu
   return { status: 'outdated', version, blockedMessage }
 }
 
-function readState(snapshot: UpdateSnapshot): UiUpdateState {
+// 主进程可以提前发现签名线路不符，Squirrel.Mac 也可能在下载或安装时才拒绝签名。
+function needsMacInstaller(snapshot: UpdateSnapshot, platform: NodeJS.Platform): boolean {
+  if (platform !== 'darwin') return false
+  if (snapshot.phase === 'error' && snapshot.failedStep === 'check' && snapshot.error?.code === 'UPDATE_MAC_CHANNEL_MISMATCH') return true
+  return snapshot.error?.code === updateSignatureRejectedCode
+    && ((snapshot.phase === 'downloaded' && snapshot.failedStep === 'install')
+      || (snapshot.phase === 'error' && snapshot.failedStep === 'download'))
+}
+
+const macInstallerMessage = '请下载新的安装包，退出星芒后盖上去，登录和作品都在。'
+
+function readState(snapshot: UpdateSnapshot, platform: NodeJS.Platform): UiUpdateState {
   const outdated = outdatedState(snapshot)
   if (outdated) return snapshot.checkingMinimumVersion && !outdated.blockedMessage ? { status: 'checking' } : outdated
   const version = snapshot.availableVersion
   const message = snapshot.error?.message
   const code = snapshot.error?.code
-  const manual = code === 'UPDATE_HANDOFF_BLOCKED' || code === 'UPDATE_SIGNATURE_REJECTED' || code === 'UPDATE_SIGNATURE_UNCONFIGURED'
+  if (needsMacInstaller(snapshot, platform)) {
+    return { status: 'failed', version: version ?? '', failedStep: 'install', message: macInstallerMessage, manualInstallOnly: true, canOpenDownloadPage: true }
+  }
+  const manual = code === 'UPDATE_HANDOFF_BLOCKED' || code === updateSignatureRejectedCode || code === 'UPDATE_SIGNATURE_UNCONFIGURED'
     ? { manualInstallOnly: true } : {}
   switch (snapshot.phase) {
     case 'checking': return { status: 'checking' }
@@ -71,7 +87,7 @@ export function buildUiUpdateSnapshot(snapshot: UpdateSnapshot, platform: NodeJS
   const installed = snapshot.installedRelease?.notes?.slice(0, maximumNotes) ?? []
   if (installed.length > 0) releases.push({ version: snapshot.currentVersion, changes: installed })
   return {
-    state: readState(snapshot),
+    state: readState(snapshot, platform),
     currentVersion: snapshot.currentVersion,
     releases,
     required: Boolean(snapshot.requiredVersion),
@@ -87,16 +103,16 @@ function sameUpdate(left: UiUpdateSnapshot, right: UiUpdateSnapshot): boolean {
 }
 
 export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomainRuntime<UpdatesDomainService> {
-  const { hostOptions, runtimeLog } = environment
+  const { hostOptions, runtimeLog, platform } = environment
   const updater: UpdaterService = hostOptions.updaterService
   const listeners = new Set<(event: UiUpdateChangedEvent) => void>()
   let disposed = false
-  let last = buildUiUpdateSnapshot(updater.getState())
+  let last = buildUiUpdateSnapshot(updater.getState(), platform)
 
   // 经典界面由 registerIpcHandlers 接这一句（记日志、使用统计、托盘），1.0 没有它，在这里接。
   const unsubscribe = updater.subscribe((snapshot) => {
     hostOptions.broadcastUpdate(snapshot)
-    const next = buildUiUpdateSnapshot(snapshot)
+    const next = buildUiUpdateSnapshot(snapshot, platform)
     if (sameUpdate(last, next)) return
     last = next
     for (const listener of listeners) listener({ type: 'update-changed', snapshot: next })
@@ -140,7 +156,7 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
     try {
       await installAfterConfirmation(updater, hostOptions.confirmUpdateInstall, () => disposed, (current) => {
         // 新状态可能在系统询问仍打开时就发过了，答应后还要解释这一次为什么没有安装。
-        const snapshot = buildUiUpdateSnapshot(current)
+        const snapshot = buildUiUpdateSnapshot(current, platform)
         for (const listener of listeners) listener({ type: 'update-changed', snapshot, installChangedFrom: version })
       })
     } finally {
@@ -150,7 +166,19 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
 
   return {
     service: {
-      getState: async () => ({ ok: true, data: buildUiUpdateSnapshot(updater.getState()) }),
+      getState: async () => ({ ok: true, data: buildUiUpdateSnapshot(updater.getState(), platform) }),
+      openDownloadPage: async () => {
+        const state = readState(updater.getState(), platform)
+        if (disposed || state.status !== 'failed' || !state.canOpenDownloadPage) return refuse('更新状态已变化，请重新查看', false)
+        const url = resolveAllowedExternalUrl(appReleaseDownloadUrlFor(hostOptions.packageSite), hostOptions.externalUrlAllowlist)
+        if (!url) return refuse('此安装包的下载页暂不可用', false)
+        try {
+          await environment.externalShell.openExternal(url)
+          return { ok: true, data: { opened: true } }
+        } catch {
+          return { ok: false, error: { code: 'FAILED', customerMessage: '下载页未能打开，请重试', retryable: true } }
+        }
+      },
       check: async () => {
         const blocked = outdatedState(updater.getState())?.blockedMessage
         if (blocked) return refuse(blocked, false)
@@ -162,6 +190,7 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
         if (phase === 'downloading') return { ok: true, data: { started: true } }
         const outdated = outdatedState(selected)
         if (outdated) return refuse(outdated.blockedMessage ?? '此版本低于最低版本要求，请重新检查更新。', !outdated.blockedMessage)
+        if (needsMacInstaller(selected, platform)) return refuse(macInstallerMessage, false)
         if (!availableVersion) return refuse('暂无可下载的更新')
         if (phase === 'downloaded') return refuse('更新已下载完成')
         if (phase !== 'available') return start('ui.download.failed', () => redownload(selected))
@@ -173,6 +202,7 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
         const selected = updater.getState()
         const outdated = outdatedState(selected)
         if (outdated) return refuse(outdated.blockedMessage ?? '已下载的版本过低，请重新检查更新。', !outdated.blockedMessage)
+        if (needsMacInstaller(selected, platform)) return refuse(macInstallerMessage, false)
         if (selected.availableVersion !== version) {
           return refuse(selected.availableVersion
             ? `更新已换成 ${selected.availableVersion}，请核对后重新点击安装`

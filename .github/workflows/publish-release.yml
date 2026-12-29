@@ -157,6 +157,7 @@ jobs:
     outputs:
       sites: ${{ steps.targets.outputs.sites }}
       xm: ${{ steps.targets.outputs.xm }}
+      developer_id: ${{ steps.targets.outputs.developer_id }}
       api: ${{ steps.targets.outputs.api }}
       windows_matrix: ${{ steps.targets.outputs.windows_matrix }}
     steps:
@@ -777,9 +778,9 @@ jobs:
     #
     # 两个站的 Mac 包都在这个作业里先后出（开头「两个站，两套包」），不拆成两条腿：每条挂 release
     # 环境的腿都要单独批一次。一套出完大约 27 分钟（0.2.25：类型检查、全部测试、编译、两个架构各打一次），
-    # 两套一小时左右，上限 150 照旧够；每次出包那一步各有自己 75 分钟的上限。
+    # 另留出一次正式签名、公证与两种架构启动核对的时间。
     environment: release
-    timeout-minutes: 150
+    timeout-minutes: 330
     outputs:
       version: ${{ steps.metadata.outputs.version }}
     steps:
@@ -968,6 +969,59 @@ jobs:
           if [ -f "$SIGNING_STATE" ]; then
             node scripts/macos-release-keychain.cjs --release --state "$SIGNING_STATE"
           fi
+
+      # 0.2.28 只存档时，上一套出的是历史站。用星芒站的资源重新编译，
+      # 沿用按版本选择的界面，不能把历史站的设置带进正式签名包。
+      - name: Compile the xm app for Developer ID
+        if: ${{ needs.release-tag.outputs.developer_id == 'true' }}
+        env:
+          XINGMANG_PACKAGE_SITE: xm
+        run: npm run compile
+
+      - name: Sign and notarize both architectures for the Developer ID feed
+        if: ${{ needs.release-tag.outputs.developer_id == 'true' }}
+        timeout-minutes: 150
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          XINGMANG_PACKAGE_SITE: xm
+          XINGMANG_MAC_DEVELOPER_ID_RELEASE: '1'
+          XINGMANG_MAC_DEVELOPER_ID_P12_BASE64: ${{ secrets.XINGMANG_MAC_DEVELOPER_ID_P12_BASE64 }}
+          XINGMANG_MAC_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.XINGMANG_MAC_DEVELOPER_ID_P12_PASSWORD }}
+          XINGMANG_MAC_DEVELOPER_ID_TEAM_ID: ${{ secrets.XINGMANG_MAC_DEVELOPER_ID_TEAM_ID }}
+          XINGMANG_MAC_NOTARY_KEY_BASE64: ${{ secrets.XINGMANG_MAC_NOTARY_KEY_BASE64 }}
+          XINGMANG_MAC_NOTARY_KEY_ID: ${{ secrets.XINGMANG_MAC_NOTARY_KEY_ID }}
+          XINGMANG_MAC_NOTARY_ISSUER_ID: ${{ secrets.XINGMANG_MAC_NOTARY_ISSUER_ID }}
+        run: node scripts/macos-notarize-build.cjs
+
+      - name: Always clean up the Developer ID keychain and notary files
+        if: ${{ always() && needs.release-tag.outputs.developer_id == 'true' }}
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          XINGMANG_MAC_DEVELOPER_ID_RELEASE: '1'
+        run: node scripts/macos-notary-cleanup.cjs
+
+      - name: Check and launch both notarized Mac updates
+        if: ${{ needs.release-tag.outputs.developer_id == 'true' }}
+        env:
+          PACKAGE_VERSION: ${{ steps.metadata.outputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/macos-dual-release.cjs prepare
+          node e2e/macos-launch-smoke.mjs "$RUNNER_TEMP/developer-id-xm-$PACKAGE_VERSION"
+          node e2e/macos-launch-smoke.mjs "$RUNNER_TEMP/developer-id-xm-$PACKAGE_VERSION" --arch x64
+
+      - name: Upload only the verified Developer ID Mac packages
+        if: ${{ needs.release-tag.outputs.developer_id == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-developer-id-${{ steps.metadata.outputs.version }}
+          path: |
+            ${{ runner.temp }}/developer-id-xm-${{ steps.metadata.outputs.version }}/*.dmg
+            ${{ runner.temp }}/developer-id-xm-${{ steps.metadata.outputs.version }}/*.zip
+            ${{ runner.temp }}/developer-id-xm-${{ steps.metadata.outputs.version }}/*.zip.blockmap
+            ${{ runner.temp }}/developer-id-xm-${{ steps.metadata.outputs.version }}/latest-mac.yml
+          retention-days: 14
+          if-no-files-found: error
 
       - name: Print artifact checksums
         if: ${{ needs.release-tag.outputs.xm == 'true' }}
@@ -1316,6 +1370,8 @@ jobs:
       linux: ${{ steps.linux-artifacts.outcome == 'success' }}
       xm_mac_sha256: ${{ steps.mac-verified.outputs.xm_mac_sha256 }}
       api_mac_sha256: ${{ steps.mac-verified.outputs.api_mac_sha256 }}
+      developer_id: ${{ steps.feed.outputs.developer_id }}
+      xm_developer_id_sha256: ${{ steps.mac-verified.outputs.xm_developer_id_sha256 }}
     env:
       # 出包作业各自核对过 confirm_version 与 package.json 一致，取跑过的那个。
       PACKAGE_VERSION: ${{ needs.windows-build.outputs.version || needs.macos-build.outputs.version || needs.linux-build.outputs.version }}
@@ -1369,6 +1425,13 @@ jobs:
         with:
           name: macos-release-${{ needs.macos-build.outputs.version }}
           path: release-artifacts
+
+      - &macos-developer-id
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.macos-build.result == 'success' && needs.release-tag.outputs.developer_id == 'true' }}
+        with:
+          name: macos-developer-id-${{ needs.macos-build.outputs.version }}
+          path: release-artifacts-developer-id
 
       # Linux 开关关着时不下载 Linux 的包，下面每一步就都碰不到它：护栏、上传、复核、
       # 清单和 Release 附件都只按 release-artifacts 里实际有什么来做。
@@ -1432,6 +1495,15 @@ jobs:
               esac
             done
           done
+          # 从检出的版本独立算一次，不能把漏下的第二套误判为只发第一套。
+          dual=$(node -p "require('./scripts/release-sites.cjs').buildReleasePlan(require('./package.json').version, process.env.PLATFORMS, process.env.ARCHIVE_ONLY === 'true').developer_id")
+          if [ "$dual" = true ]; then
+            node scripts/macos-dual-release.cjs check
+          elif [ -e release-artifacts-developer-id ]; then
+            echo '::error::本次不应出现正式签名的 Mac 包'
+            exit 1
+          fi
+          echo "developer_id=$dual" >> "$GITHUB_OUTPUT"
           {
             echo "base=$base"
             echo "api_base=$api_base"
@@ -1468,11 +1540,15 @@ jobs:
         if: ${{ needs.macos-build.result == 'success' }}
         env:
           SITES: ${{ steps.feed.outputs.sites }}
+          DEVELOPER_ID: ${{ steps.feed.outputs.developer_id }}
           XINGMANG_UPDATE_SIGNING_KEY: ${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
           if [[ " $SITES " == *' xm '* ]]; then
             node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts/latest-mac.yml" --site xm
+          fi
+          if [ "${DEVELOPER_ID:-false}" = true ]; then
+            node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts-developer-id/latest-mac.yml" --site xm
           fi
           if [[ " $SITES " == *' api '* ]]; then
             node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts-api/latest-mac.yml" --site api
@@ -1485,6 +1561,7 @@ jobs:
         env:
           SITES: ${{ steps.feed.outputs.sites }}
           MACOS_BUILT: ${{ needs.macos-build.result == 'success' }}
+          DEVELOPER_ID: ${{ steps.feed.outputs.developer_id }}
         run: |
           set -euo pipefail
           for site in $SITES; do
@@ -1497,6 +1574,12 @@ jobs:
             digest=$(node -p 'require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex")' "$dir/latest-mac.yml")
             echo "${site}_mac_sha256=$digest" >> "$GITHUB_OUTPUT"
           done
+          if [ "${DEVELOPER_ID:-false}" = true ]; then
+            file=release-artifacts-developer-id/latest-mac.yml
+            node scripts/update-manifest-signature.cjs verify --manifest "$file" --site xm
+            digest=$(sha256sum "$file" | cut -d' ' -f1)
+            echo "xm_developer_id_sha256=$digest" >> "$GITHUB_OUTPUT"
+          fi
 
       # Linux 的两份清单同理：deb 由系统安装程序以 root 装，dpkg 自己不验签，清单又和 deb
       # 同放在 R2。客户端从第一次对外发的那一版起就缺签名拒装（bootstrap/updates.ts），所以
@@ -1581,6 +1664,7 @@ jobs:
           PUBLIC_BASE: ${{ steps.feed.outputs.base }}
           API_PUBLIC_BASE: ${{ steps.feed.outputs.api_base }}
           SITES: ${{ steps.feed.outputs.sites }}
+          DEVELOPER_ID: ${{ steps.feed.outputs.developer_id }}
         run: |
           set -euo pipefail
           tag="v$PACKAGE_VERSION"
@@ -1671,6 +1755,25 @@ jobs:
               exit 1
             fi
           done
+          if [ "${DEVELOPER_ID:-false}" = true ] && [ "${ARCHIVE_ONLY:-false}" != true ]; then
+            base="$PUBLIC_BASE/developer-id"
+            dir=release-artifacts-developer-id
+            live=''
+            code=$(curl --silent --show-error --max-time 60 --max-filesize 1048576 --output "$RUNNER_TEMP/guard-developer-live.yml" --write-out '%{http_code}' "$base/latest-mac.yml")
+            case "$code" in
+              200) live="$RUNNER_TEMP/guard-developer-live.yml" ;;
+              404) ;;
+              *) echo '::error::无法核对正式签名线路的线上清单'; exit 1 ;;
+            esac
+            status_file="$RUNNER_TEMP/guard-xm-service-status.json"
+            [ -s "$status_file" ] || { echo '::error::无法核对星芒站撤回名单'; exit 1; }
+            node scripts/publish-guard.cjs --site xm --local "$dir/latest-mac.yml" --name latest-mac.yml \
+              ${live:+--live "$live"} --status "$status_file"
+            code=$(curl --fail --silent --show-error --proto '=https' --max-time 60 --max-filesize 1048576 \
+              --output "$RUNNER_TEMP/developer-id-rollback.yml" --write-out '%{http_code}' "$base/manifests/0.2.28/latest-mac.yml")
+            [ "$code" = 200 ] || { echo '::error::未取到正式签名版回退清单'; exit 1; }
+            node scripts/macos-dual-release.cjs rollback
+          fi
           # 都过了才补建 tag：停在上面的，不该把别人删掉的 tag 又建回来。
           if [ -z "$existing" ] && [ "${ARCHIVE_ONLY:-}" != true ]; then
             if ! gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
@@ -1692,15 +1795,18 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
           SITES: ${{ steps.feed.outputs.sites }}
+          DEVELOPER_ID: ${{ steps.feed.outputs.developer_id }}
         run: |
           set -euo pipefail
           # 只发一个平台时另一半的通配符不该展开成字面量再被 aws 当成文件名。
           shopt -s nullglob
           endpoint="https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
+          if [ "${DEVELOPER_ID:-false}" = true ]; then SITES="$SITES developer-id"; fi
           for site in $SITES; do
             case "$site" in
               xm) dir=release-artifacts; prefix=$OBJECT_PREFIX ;;
               api) dir=release-artifacts-api; prefix=$API_OBJECT_PREFIX ;;
+              developer-id) dir=release-artifacts-developer-id; prefix=$OBJECT_PREFIX/developer-id ;;
               *) echo "::error::不认识的站：$site，已停在覆盖更新清单之前"; exit 1 ;;
             esac
             for file in "$dir"/*Setup.exe "$dir"/*.dmg "$dir"/*.zip "$dir"/*.blockmap "$dir"/*.deb; do
@@ -1728,13 +1834,16 @@ jobs:
           PUBLIC_BASE: ${{ steps.feed.outputs.base }}
           API_PUBLIC_BASE: ${{ steps.feed.outputs.api_base }}
           SITES: ${{ steps.feed.outputs.sites }}
+          DEVELOPER_ID: ${{ steps.feed.outputs.developer_id }}
         run: |
           set -euo pipefail
           shopt -s nullglob
+          if [ "${DEVELOPER_ID:-false}" = true ]; then SITES="$SITES developer-id"; fi
           for site in $SITES; do
             case "$site" in
               xm) dir=release-artifacts; base=$PUBLIC_BASE; label=星芒站 ;;
               api) dir=release-artifacts-api; base=$API_PUBLIC_BASE; label=历史站 ;;
+              developer-id) dir=release-artifacts-developer-id; base=$PUBLIC_BASE/developer-id; label=正式签名版 ;;
               *) echo "::error::不认识的站：$site，已停在覆盖更新清单之前"; exit 1 ;;
             esac
             mkdir -p "$RUNNER_TEMP/downloaded-$site"
@@ -1889,6 +1998,7 @@ jobs:
       - name: Publish the update manifests
         env:
           XM_MAC_SHA256: ${{ steps.mac-verified.outputs.xm_mac_sha256 }}
+          XM_DEVELOPER_ID_SHA256: ${{ steps.mac-verified.outputs.xm_developer_id_sha256 }}
           API_MAC_SHA256: ${{ steps.mac-verified.outputs.api_mac_sha256 }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
@@ -1898,13 +2008,16 @@ jobs:
           PUBLIC_BASE: ${{ steps.feed.outputs.base }}
           API_PUBLIC_BASE: ${{ steps.feed.outputs.api_base }}
           SITES: ${{ steps.feed.outputs.sites }}
+          DEVELOPER_ID: ${{ steps.feed.outputs.developer_id }}
         run: |
           set -euo pipefail
           endpoint="https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
+          if [ "${DEVELOPER_ID:-false}" = true ]; then SITES="$SITES developer-id"; fi
           for site in $SITES; do
             case "$site" in
               xm) dir=release-artifacts; prefix=$OBJECT_PREFIX; base=$PUBLIC_BASE; label=星芒站 ;;
               api) dir=release-artifacts-api; prefix=$API_OBJECT_PREFIX; base=$API_PUBLIC_BASE; label=历史站 ;;
+              developer-id) dir=release-artifacts-developer-id; prefix=$OBJECT_PREFIX/developer-id; base=$PUBLIC_BASE/developer-id; label=正式签名版 ;;
               *) echo "::error::不认识的站：$site，已停在覆盖清单之前"; exit 1 ;;
             esac
             for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
@@ -1939,13 +2052,18 @@ jobs:
                   --cache-control 'no-cache'
               fi
               if [ "$manifest" = latest-mac.yml ]; then
-                case "$site" in xm) digest=$XM_MAC_SHA256 ;; api) digest=$API_MAC_SHA256 ;; esac
+                case "$site" in xm) digest=$XM_MAC_SHA256 ;; api) digest=$API_MAC_SHA256 ;; developer-id) digest=$XM_DEVELOPER_ID_SHA256 ;; esac
                 bash scripts/read-macos-manifest.sh "$site" archive "$digest"
                 {
                   echo "### $label Mac $PACKAGE_VERSION 回退档案"
                   echo "$base/manifests/$PACKAGE_VERSION/$manifest"
                   echo "$(wc -c < "$dir/$manifest") 字节 · $GITHUB_SHA · $GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT"
-                  echo "${site}_mac_sha256=$digest"
+                  if [ "$site" = developer-id ]; then
+                    echo "xm_developer_id_sha256=$digest"
+                    echo "latest-mac.yml  $(wc -c < "$dir/$manifest") bytes  SHA256=$digest"
+                  else
+                    echo "${site}_mac_sha256=$digest"
+                  fi
                 } >> "$GITHUB_STEP_SUMMARY"
               fi
             done
@@ -1954,6 +2072,7 @@ jobs:
             case "$site" in
               xm) dir=release-artifacts; prefix=$OBJECT_PREFIX ;;
               api) dir=release-artifacts-api; prefix=$API_OBJECT_PREFIX ;;
+              developer-id) dir=release-artifacts-developer-id; prefix=$OBJECT_PREFIX/developer-id ;;
             esac
             for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
               [ -f "$dir/$manifest" ] || continue
@@ -1998,6 +2117,10 @@ jobs:
         if: ${{ needs.macos-build.result == 'success' && needs.release-tag.outputs.xm == 'true' }}
         run: npm run update:verify-feed -- --platform=macos --site=xm
 
+      - name: Re-verify the published Developer ID feed end to end
+        if: ${{ steps.feed.outputs.developer_id == 'true' }}
+        run: npm run update:verify-feed -- --platform=macos --site=xm --developer-id
+
       - name: Re-verify the published history-site macOS update feed end to end
         if: ${{ needs.macos-build.result == 'success' && needs.release-tag.outputs.api == 'true' }}
         run: npm run update:verify-feed -- --platform=macos --site=api
@@ -2006,12 +2129,15 @@ jobs:
         if: ${{ needs.macos-build.result == 'success' }}
         env:
           SITES: ${{ steps.feed.outputs.sites }}
+          DEVELOPER_ID: ${{ steps.feed.outputs.developer_id }}
           XM_MAC_SHA256: ${{ steps.mac-verified.outputs.xm_mac_sha256 }}
+          XM_DEVELOPER_ID_SHA256: ${{ steps.mac-verified.outputs.xm_developer_id_sha256 }}
           API_MAC_SHA256: ${{ steps.mac-verified.outputs.api_mac_sha256 }}
         run: |
           set -euo pipefail
+          if [ "${DEVELOPER_ID:-false}" = true ]; then SITES="$SITES developer-id"; fi
           for site in $SITES; do
-            case "$site" in xm) digest=$XM_MAC_SHA256 ;; api) digest=$API_MAC_SHA256 ;; esac
+            case "$site" in xm) digest=$XM_MAC_SHA256 ;; api) digest=$API_MAC_SHA256 ;; developer-id) digest=$XM_DEVELOPER_ID_SHA256 ;; esac
             bash scripts/read-macos-manifest.sh "$site" live "$digest"
           done
 
@@ -2046,6 +2172,7 @@ jobs:
       - name: Tag the commit that shipped and create the GitHub Release
         env:
           SITES: ${{ steps.feed.outputs.sites }}
+          DEVELOPER_ID: ${{ steps.feed.outputs.developer_id }}
           GH_TOKEN: ${{ github.token }}
           SHIPPED_SHA: ${{ github.sha }}
         run: |
@@ -2104,7 +2231,11 @@ jobs:
           # release-notes.md 里是从 0.1.x 起的全部历史，Release 正文只要这一版那一节。
           node scripts/extract-release-notes.cjs --version "$PACKAGE_VERSION" --output "$RUNNER_TEMP/release-section.md"
           shopt -s nullglob
-          assets=(release-artifacts/*Setup.exe release-artifacts/*.dmg release-artifacts/*.deb)
+          if [ "${DEVELOPER_ID:-false}" = true ]; then
+            assets=(release-artifacts/*Setup.exe release-artifacts-developer-id/*.dmg release-artifacts/*.deb)
+          else
+            assets=(release-artifacts/*Setup.exe release-artifacts/*.dmg release-artifacts/*.deb)
+          fi
           if gh release view "$tag" > /dev/null 2>&1; then
             # Release 已经在了，只把这一次出的包挂上去。正文不重写：发布者可能已经
             # 在上面补过话，补发一个平台不该把那些改动冲掉。
@@ -2186,6 +2317,7 @@ jobs:
       - *check-storage
       - *windows-xm
       - *macos-xm
+      - *macos-developer-id
       - *windows-api
       - *macos-api
       - *resolve-feed
@@ -2198,6 +2330,7 @@ jobs:
         env:
           XM_MAC_SHA256: ${{ steps.mac-verified.outputs.xm_mac_sha256 }}
           API_MAC_SHA256: ${{ steps.mac-verified.outputs.api_mac_sha256 }}
+          XM_DEVELOPER_ID_SHA256: ${{ steps.mac-verified.outputs.xm_developer_id_sha256 }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -2256,9 +2389,15 @@ jobs:
           path: release-artifacts
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ needs.macos-build.result == 'success' }}
+        if: ${{ needs.macos-build.result == 'success' && needs.publish.outputs.developer_id == 'false' }}
         with:
           name: macos-release-${{ needs.macos-build.outputs.version }}
+          path: release-artifacts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.macos-build.result == 'success' && needs.publish.outputs.developer_id == 'true' }}
+        with:
+          name: macos-developer-id-${{ needs.macos-build.outputs.version }}
           path: release-artifacts
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -2269,16 +2408,23 @@ jobs:
           path: release-artifacts
 
       - name: Read the signed macOS archive for the mirror
-        if: ${{ needs.macos-build.result == 'success' }}
+        if: ${{ needs.macos-build.result == 'success' && needs.publish.outputs.developer_id == 'false' }}
         env:
           EXPECTED_SHA256: ${{ needs.publish.outputs.xm_mac_sha256 }}
         run: bash scripts/read-macos-manifest.sh xm archive "$EXPECTED_SHA256" sync
+
+      - name: Read the signed Developer ID archive for the mirror
+        if: ${{ needs.macos-build.result == 'success' && needs.publish.outputs.developer_id == 'true' }}
+        env:
+          EXPECTED_SHA256: ${{ needs.publish.outputs.xm_developer_id_sha256 }}
+        run: bash scripts/read-macos-manifest.sh developer-id archive "$EXPECTED_SHA256" sync
 
       - name: List what is about to be synchronized
         run: ls -l release-artifacts
 
       - name: Synchronize the successful release to Tencent COS
         env:
+          EXPECTED_MAC_SHA256: ${{ needs.publish.outputs.xm_developer_id_sha256 }}
           COS_BUCKET: ${{ vars.COS_BUCKET || 'xingmang-downloads-1342302199' }}
           COS_REGION: ${{ vars.COS_REGION || 'ap-shanghai' }}
           COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
@@ -2412,6 +2558,12 @@ jobs:
           name: macos-release-api-${{ needs.macos-build.outputs.version }}
           path: release-artifacts-api
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.publish.outputs.developer_id == 'true' }}
+        with:
+          name: macos-developer-id-${{ needs.macos-build.outputs.version }}
+          path: release-artifacts-developer-id
+
       # 和 publish 上传、复核的是同一组文件（安装包和 Mac 的更新 zip）。清单和 blockmap 不签：清单在
       # publish 里加了发布者签名、和这里下到的不是同一份字节，blockmap 只是增量下载的索引。
       - name: List what gets a provenance attestation
@@ -2420,6 +2572,8 @@ jobs:
           shopt -s nullglob
           files=(release-artifacts/*Setup.exe release-artifacts/*.dmg release-artifacts/*.zip release-artifacts/*.deb)
           api_files=(release-artifacts-api/*Setup.exe release-artifacts-api/*.dmg release-artifacts-api/*.zip)
+          developer_files=(release-artifacts-developer-id/*.dmg release-artifacts-developer-id/*.zip)
+          if [ "${#developer_files[@]}" -gt 0 ]; then sha256sum "${developer_files[@]}"; fi
           if [ "${#files[@]}" -eq 0 ] && [ "${#api_files[@]}" -eq 0 ]; then
             echo "::error::产物里没有任何安装包，签不了出处证明。更新源和发布页不受影响"
             exit 1
@@ -2445,6 +2599,13 @@ jobs:
             release-artifacts-api/*Setup.exe
             release-artifacts-api/*.dmg
             release-artifacts-api/*.zip
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        if: ${{ needs.publish.outputs.developer_id == 'true' }}
+        with:
+          subject-path: |
+            release-artifacts-developer-id/*.dmg
+            release-artifacts-developer-id/*.zip
 
   # 把这一版的对照表（source map）传给 Sentry（商业级差距报告 G06）。传上去以后，Sentry 后台里这一版的
   # 报错直接显示 electron/*.ts、src/renderer-v2/*.tsx 的行号，不再是压缩后的「第 1 行第 3 万多列」。

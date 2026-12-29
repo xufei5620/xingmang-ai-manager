@@ -2,12 +2,14 @@ import type { UpdateFileInfo, UpdateInfo } from 'builder-util-runtime'
 import type { autoUpdater } from 'electron-updater'
 import { isChineseSentence } from './chinese-sentence'
 import type { LinuxUpdatePackage } from './linux-update-handoff'
+import type { MacUpdateChannel } from './macos-update-channel'
 import { resolveMacosUpdateBlock } from './macos-update-compatibility'
 import { classifyNetworkFailure, isProxyConnectionFailure, isServiceUnavailableResponse, updateNetworkFailureMessages } from './network-failure'
 import { redactSecretQueryParameters, redactSecretShapes } from './redaction-patterns'
 import type { RemoteFeatureId } from './remote-features'
 import { isOlderReleaseGuard, resolveFeaturesOffFor, resolveKnownIssuesFor, resolveMinimumVersionFor, resolveReleaseGuardFor, resolveReleasePlatforms, type KnownIssue, type ReleaseGuard, type ServiceMaintenance, type ServiceRollout, type ServiceStatus, type ServiceSwitches } from './service-status'
 import { uiPageNames } from './ui-page-names'
+import { supportsMacDeveloperIdVersion } from './update-feed-route'
 import type { UpdateSignatureVerdict } from './update-package-signature'
 import type { WindowsUpdateHandoffOutcome, WindowsUpdateHandoffPackage } from './windows-update-handoff'
 import { compareVersionsBy, isUpdateBelowRequiredVersion, parseUpdateVersion } from './versions'
@@ -461,6 +463,8 @@ export interface UpdaterRuntime {
    * 有这一项就只取对应架构的 ZIP。发布版由宿主传入，含 Rosetta 的判断。
    */
   macRunsArm64?: boolean
+  /** 星芒站 Mac 发行包先验本机签名并选好更新目录。认不出签名就不能查默认目录。 */
+  prepareMacUpdateChannel?: () => Promise<MacUpdateChannel | null>
   /** macOS 产品版本。缺省用 Electron 的 process.getSystemVersion()。 */
   readMacSystemVersion?: () => string | null
   installedRelease?: InstalledRelease | null
@@ -951,6 +955,22 @@ function manifestEntries(info: UpdateInfo): UpdateFileInfo[] {
     .filter((entry): entry is UpdateFileInfo => Boolean(entry))
 }
 
+// The existing site signature covers the exact file name, version and digest.
+// The extra certificate hint is not signed: never use it to select a channel,
+// and never accept a URL with the right suffix but another host or directory.
+function matchesMacUpdateChannel(info: UpdateInfo, channel: MacUpdateChannel | null): boolean {
+  // Match scripts/macos-artifact-names.cjs, including the entire pre-release
+  // and build suffix. The updater's pre-release policy is independent.
+  if (!channel || typeof info.version !== 'string' || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(info.version)) return false
+  const developerId = channel.kind === 'developer-id'
+  const certificate = 'xingmangDeveloperIdSha1' in info ? info.xingmangDeveloperIdSha1 : undefined
+  if (developerId ? certificate !== channel.certificateSha1 || !supportsMacDeveloperIdVersion(info.version) : certificate !== undefined) return false
+  const prefix = `XingMang-AI-Manager-${info.version}-${developerId ? 'Developer-ID-' : ''}`
+  const matches = (url: unknown) => url === prefix + 'Apple-Silicon-arm64.zip' || url === prefix + 'Intel-x64.zip'
+  return Array.isArray(info.files) && info.files.length > 0 && info.files.every((entry) => matches(entry?.url))
+    && (!info.path || matches(info.path))
+}
+
 /**
  * Resolves the SHA-512 the manifest declared for the file that was actually
  * downloaded. Returns null when no digest can be attributed to that file, which
@@ -1232,6 +1252,9 @@ export function createUpdaterService(
   const verifyPackageSignature = runtime.verifyPackageSignature
   const verifyMacInstall = platform === 'darwin' && Boolean(verifyPackageSignature)
   const macRunsArm64 = platform === 'darwin' ? runtime.macRunsArm64 : undefined
+  const prepareMacUpdateChannel = platform === 'darwin' ? runtime.prepareMacUpdateChannel : undefined
+  let macUpdateChannel: MacUpdateChannel | null = null
+  let macChannelInspection: Promise<MacUpdateChannel | null> | null = null
   const localManifest = <T extends UpdateInfo>(info: T) => macRunsArm64 === undefined ? info : buildMacUpdateInfo(info, macRunsArm64)
   // 撤回、放量、最低版本可以只对某几种安装包生效（#1155 第 5 条），这台电脑按这几种写法去对。
   const releasePlatforms = resolveReleasePlatforms({ platform, arch: runtime.arch ?? process.arch, macRunsArm64: runtime.macRunsArm64 })
@@ -2050,10 +2073,13 @@ export function createUpdaterService(
 
   // electron-updater 在放量检查之前就可能按清单的 minimumSystemVersion 拒绝，
   // 这时只有 update-not-available 事件。两个结果都要看本机产品版本，避免误报「已经是最新版本」。
-  const blockIncompatibleMacUpdate = (info: UpdateInfo, checkPackage = false): boolean => {
+  const blockIncompatibleMacUpdate = (info: UpdateInfo, localPackage?: UpdateInfo): boolean => {
     if (platform !== 'darwin') return false
     const error = resolveMacosUpdateBlock(runtime.currentVersion, info.version, runtime.readMacSystemVersion)
-      ?? (checkPackage && verifyPackageSignature && !info.files?.length
+      ?? (prepareMacUpdateChannel && !matchesMacUpdateChannel(info, macUpdateChannel)
+        ? { code: 'UPDATE_MAC_CHANNEL_MISMATCH', message: '更新包与这台 Mac 上的星芒版本不匹配，已停止更新。请稍后重试。' }
+        : null)
+      ?? (localPackage && verifyPackageSignature && !localPackage.files?.length
         ? { code: 'UPDATE_MAC_PACKAGE_UNAVAILABLE', message: '无法确定适合这台 Mac 芯片的更新包，已停止更新。请稍后重试。' }
         : null)
     if (!error) return false
@@ -2096,7 +2122,7 @@ export function createUpdaterService(
     'update-available': (info) => {
       if (ignoreBackgroundOffer() || hideRollbackOffer(info)) return
       const manifest = localManifest(info)
-      if (blockIncompatibleMacUpdate(manifest, true)) return
+      if (blockIncompatibleMacUpdate(info, manifest)) return
       if (probingDownloaded()) {
         // 一样新（多半就是手里这份）、比它旧的都不换。比它新的顶掉它：旧的那份不再装，下面照找到新版本那样落进快照。
         if (!mayReplaceDownloaded() || !isOlderVersion(snapshot.availableVersion ?? '', info.version)) return
@@ -2357,6 +2383,21 @@ export function createUpdaterService(
   // 查一次；代理连不上时换直连、直连那份更新地址没走通时换回默认地址，各当场再查一次（retrying 在再查之前调）。
   // 都没查成时抛最后那次的错。
   async function checkWithFallback(retrying: () => void, stillCurrent = () => !disposed): Promise<unknown> {
+    // This is a trust boundary, not a network choice. Never swallow failure
+    // like feedRoute.prepare(), or ask the updater to use its default feed.
+    if (prepareMacUpdateChannel && !macUpdateChannel) {
+      // On a slow disk startup may release the UI before codesign finishes.
+      // A manual retry must wait for the same selection, not race to replace it.
+      macChannelInspection ??= Promise.resolve().then(prepareMacUpdateChannel).catch(() => null)
+      const inspection = macChannelInspection
+      const channel = await inspection
+      if (macChannelInspection === inspection) macChannelInspection = null
+      if (!stillCurrent()) return
+      macUpdateChannel = channel
+      if (!macUpdateChannel) throw Object.assign(new Error('无法确认本机星芒的签名，已停止更新。请稍后重试。'), {
+        code: 'UPDATE_MAC_CHANNEL_UNKNOWN',
+      })
+    }
     try {
       return await checkWatched()
     } catch (error) {

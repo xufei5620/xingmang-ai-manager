@@ -6,6 +6,7 @@ const path = require('node:path')
 const test = require('node:test')
 const { gzipSync } = require('node:zlib')
 const YAML = require('yaml')
+const fc = require('fast-check')
 const { createCosStore } = require('./cos-sync-utils.cjs')
 const { safeManagerSyncFailure } = require('./cos-manager-sync-diagnostics.cjs')
 const {
@@ -34,7 +35,7 @@ function blockmap() {
   }] }))
 }
 
-function fixture(t, { platforms = ['windows'], version = VERSION, payload = 'release payload', site = 'xm' } = {}) {
+function fixture(t, { platforms = ['windows'], version = VERSION, payload = 'release payload', site = 'xm', developerId = false } = {}) {
   const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'xingmang-manager-cos-'))
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
   const descriptors = [...buildAllowedArtifacts(version, site).values()].filter((file) => platforms.includes(file.platform))
@@ -52,8 +53,18 @@ function fixture(t, { platforms = ['windows'], version = VERSION, payload = 'rel
       const bytes = fs.readFileSync(path.join(directory, entry.fileName))
       return { url: entry.fileName, size: bytes.length, sha512: digest(bytes, 'sha512', 'base64') }
     })
+    const identity = {}
+    if (file.platform === 'macos' && developerId) {
+      identity.xingmangDeveloperIdSha1 = 'AB'.repeat(20)
+      identity.xingmangDeveloperIdDmgs = {}
+      for (const entry of descriptors.filter((item) => item.platform === 'macos' && item.kind === 'installer')) {
+        const bytes = fs.readFileSync(path.join(directory, entry.fileName))
+        identity.xingmangDeveloperIdDmgs[entry.fileName] = { size: bytes.length, sha256: digest(bytes, 'sha256') }
+      }
+    }
     fs.writeFileSync(path.join(directory, file.fileName), YAML.stringify({
       version,
+      ...identity,
       files,
       path: files[0].url,
       sha512: files[0].sha512,
@@ -120,6 +131,125 @@ async function indexFor(options) {
 function optionsFor(local, store) {
   return { ...local, store, config: { publicBaseUrl: PUBLIC_BASE } }
 }
+
+function macManifestDigest(local) {
+  return digest(fs.readFileSync(path.join(local.directory, 'latest-mac.yml')), 'sha256')
+}
+
+test('the xm mirror accepts only Developer ID update archives from the first 1.0 prerelease', async (t) => {
+  for (const version of ['1.0.0-beta.1', '1.0.0', '2.0.0']) {
+    const local = fixture(t, { platforms: ['windows', 'macos', 'linux'], version, developerId: true })
+    const verified = []
+    const index = await syncManagerRelease({
+      ...optionsFor(local, memoryStore()),
+      env: { EXPECTED_MAC_SHA256: macManifestDigest(local) },
+      verifyManifestText(text, keys, opts) {
+        assert.ok(keys.length)
+        assert.deepEqual(opts, { name: 'latest-mac.yml', site: 'xm' })
+        verified.push(text)
+      },
+    })
+    assert.deepEqual(verified, [fs.readFileSync(path.join(local.directory, 'latest-mac.yml'), 'utf8')])
+    assert.equal(index.files.length, 14)
+    for (const suffix of ['Apple-Silicon-arm64', 'Intel-x64']) {
+      const base = 'XingMang-AI-Manager-' + version + '-'
+      const zip = base + 'Developer-ID-' + suffix + '.zip'
+      for (const name of [base + suffix + '.dmg', zip, zip + '.blockmap']) {
+        assert.ok(index.files.some((file) => file.fileName === name), name)
+      }
+      assert.equal(buildAllowedArtifacts(version).has(base + suffix + '.zip'), false)
+      assert.equal(buildAllowedArtifacts(version, 'api').has(base + suffix + '.zip'), true)
+    }
+    assert.deepEqual(validateManagerIndex(index, PUBLIC_BASE), index)
+  }
+})
+
+test('a complete free release cannot be mirrored as the xm 1.0 macOS download', async (t) => {
+  const local = fixture(t, { platforms: ['macos'], version: '1.0.0', site: 'api' })
+  const store = memoryStore()
+  await assert.rejects(syncManagerRelease({ ...optionsFor(local, store), site: 'xm' }), /不允许同步|Developer ID/)
+  assert.deepEqual(store.events, [])
+})
+
+test('the xm mirror checks the certificate marker and both same-name DMG digests before writing', async (t) => {
+  const local = fixture(t, { platforms: ['macos'], version: '1.0.0', developerId: true })
+  const manifest = path.join(local.directory, 'latest-mac.yml')
+  const original = fs.readFileSync(manifest, 'utf8')
+  const expectedMacSha256 = macManifestDigest(local)
+  await assert.rejects(buildManagerReleasePlan(local.directory, local.version, { expectedMacSha256 }), /签名/)
+  const [arm, intel] = Object.keys(YAML.parse(original).xingmangDeveloperIdDmgs)
+  for (const mutate of [
+    (value) => { delete value.xingmangDeveloperIdSha1 },
+    (value) => { value.xingmangDeveloperIdSha1 = 'ab'.repeat(20) },
+    (value) => { delete value.xingmangDeveloperIdDmgs },
+    (value) => { delete value.xingmangDeveloperIdDmgs[arm] },
+    (value) => { value.xingmangDeveloperIdDmgs.extra = { ...value.xingmangDeveloperIdDmgs[arm] } },
+    (value) => { value.xingmangDeveloperIdDmgs[arm].size += 1 },
+    (value) => { value.xingmangDeveloperIdDmgs[intel].sha256 = '0'.repeat(64) },
+  ]) {
+    const value = YAML.parse(original)
+    mutate(value)
+    fs.writeFileSync(manifest, YAML.stringify(value))
+    const store = memoryStore()
+    await assert.rejects(syncManagerRelease({
+      ...optionsFor(local, store), env: { EXPECTED_MAC_SHA256: macManifestDigest(local) },
+    }), /Developer ID|指纹|DMG/)
+    assert.deepEqual(store.events, [])
+  }
+  fs.writeFileSync(manifest, original)
+  const dmg = path.join(local.directory, arm)
+  fs.writeFileSync(dmg, Buffer.alloc(fs.statSync(dmg).size, 0x44))
+  await assert.rejects(buildManagerReleasePlan(local.directory, local.version, { expectedMacSha256 }), /DMG/)
+})
+
+test('the mirror requires an independently approved digest even when a substituted DMG and its manifest agree', async (t) => {
+  const local = fixture(t, { platforms: ['macos'], version: '1.0.0', developerId: true })
+  const approved = macManifestDigest(local)
+  const manifest = path.join(local.directory, 'latest-mac.yml')
+  const value = YAML.parse(fs.readFileSync(manifest, 'utf8'))
+  const [name] = Object.keys(value.xingmangDeveloperIdDmgs)
+  const replacement = Buffer.from('free installer')
+  fs.writeFileSync(path.join(local.directory, name), replacement)
+  value.xingmangDeveloperIdDmgs[name] = { size: replacement.length, sha256: digest(replacement, 'sha256') }
+  fs.writeFileSync(manifest, YAML.stringify(value))
+  for (const env of [{}, { EXPECTED_MAC_SHA256: approved }]) {
+    const store = memoryStore()
+    await assert.rejects(syncManagerRelease({
+      ...optionsFor(local, store), env, verifyManifestText() {},
+    }), /核准.*SHA-256/)
+    assert.deepEqual(store.events, [])
+  }
+})
+
+test('installer-only import cannot bypass macOS channel checks on xm 1.0', async (t) => {
+  const local = keepInstallersOnly(fixture(t, { platforms: ['macos'], version: '1.0.0' }))
+  const store = memoryStore()
+  await assert.rejects(syncManagerRelease({ ...optionsFor(local, store), installersOnly: true }), /Developer ID/)
+  assert.deepEqual(store.events, [])
+})
+
+test('a 1.0 mirror job approved for Mac cannot silently publish just the other platforms', async (t) => {
+  const local = fixture(t, { version: '1.0.0', platforms: ['windows', 'linux'] })
+  const store = memoryStore()
+  await assert.rejects(syncManagerRelease({
+    ...optionsFor(local, store), env: { EXPECTED_MAC_SHA256: 'a'.repeat(64) },
+  }), /缺少.*Developer ID/)
+  assert.deepEqual(store.events, [])
+  const index = await syncManagerRelease({ ...optionsFor(local, store), env: { EXPECTED_MAC_SHA256: '' } })
+  assert.deepEqual([...new Set(index.files.map((file) => file.platform))].sort(), ['linux', 'windows'])
+})
+
+test('the Mac channel is fixed by site and major version for arbitrary mirror releases', () => {
+  const number = fc.integer({ min: 0, max: 1000 })
+  fc.assert(fc.property(fc.constantFrom('api', 'xm'), fc.oneof(fc.constant(0), number), number, number,
+    fc.constantFrom('', '-0', '-rc.1', '+build.1'), (site, major, minor, patch, suffix) => {
+      const version = [major, minor, patch].join('.') + suffix
+      const files = [...buildAllowedArtifacts(version, site).values()].filter((file) => file.platform === 'macos')
+      const updates = files.filter((file) => file.kind === 'blockmap' || file.kind === 'update')
+      assert.equal(updates.length, 4)
+      for (const file of updates) assert.equal(file.fileName.includes('-Developer-ID-'), site === 'xm' && major >= 1)
+    }))
+})
 
 test('publication diagnostics identify the platform and distinguish a file failure from an uncertain latest write', async (t) => {
   const local = fixture(t)

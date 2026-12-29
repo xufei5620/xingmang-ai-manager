@@ -25,6 +25,12 @@ function resolveSite(rawArgs) {
 function resolveVerifyTarget(rawArgs, env, version) {
   const explicitUrl = rawArgs.find((argument) => !argument.startsWith('--'))
   const site = resolveSite(rawArgs)
+  if (rawArgs.includes('--developer-id')) {
+    if (site !== 'xm' || explicitUrl || rawArgs.find(arg => arg.startsWith('--platform=')) !== '--platform=macos') {
+      throw new Error('Mac 正式签名版只允许核对星芒站的专用更新目录')
+    }
+    return { site, baseUrl: new URL('developer-id/', resolveUpdateUrlForVersion(version, site)).href }
+  }
   const baseUrl = explicitUrl
     || (site === null ? env.XINGMANG_UPDATE_URL : undefined)
     || resolveUpdateUrlForVersion(version, site ?? 'xm')

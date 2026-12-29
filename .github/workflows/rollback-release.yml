@@ -10,6 +10,7 @@
 # xingmang-manager-api/，清单、备份、状态文件各是各的。「退哪套包」默认两套都退，每个站照上面那样各退
 # 各的。历史站的备份从 0.2.27 起才有：退到更早的版本时，历史站那边报「没有备份」、保持不动。历史站
 # 那套的安装包不在 GitHub Release 上，没签过名的备份补不了签，只认发布时就签好的（0.2.27 起都是）。
+# 星芒站 Mac 1.0 起，自签与 Developer ID 线路各退各的原件，共用站点根目录的撤回名单。
 name: rollback-release
 
 on:
@@ -28,7 +29,15 @@ on:
           - 'xm: 只退星芒站那套包'
           - 'api: 只退历史站那套包'
       xm_mac_sha256:
-        description: 星芒站发布记录中最终 latest-mac.yml 的 SHA-256（该站 Mac 需回退时必填）
+        description: 星芒站目标版发布记录中自签 latest-mac.yml 的 SHA-256（该站 Mac 需回退时必填）
+        type: string
+        required: false
+      xm_developer_id_sha256:
+        description: 星芒站目标版发布记录中 developer-id/latest-mac.yml 的 SHA-256（退星芒站 Mac 1.0 及以上时必填）
+        type: string
+        required: false
+      xm_live_developer_id_sha256:
+        description: 星芒站当前线上版发布记录中 developer-id/latest-mac.yml 的 SHA-256（退星芒站 Mac 1.0 及以上时必填）
         type: string
         required: false
       api_mac_sha256:
@@ -113,6 +122,8 @@ jobs:
           TO_VERSION: ${{ inputs.to_version }}
           XM_MAC_SHA256: ${{ inputs.xm_mac_sha256 }}
           API_MAC_SHA256: ${{ inputs.api_mac_sha256 }}
+          XM_DEVELOPER_ID_SHA256: ${{ inputs.xm_developer_id_sha256 }}
+          XM_LIVE_DEVELOPER_ID_SHA256: ${{ inputs.xm_live_developer_id_sha256 }}
           GH_TOKEN: ${{ github.token }}
           XINGMANG_UPDATE_SIGNING_KEY: ${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}
         run: |
@@ -129,15 +140,31 @@ jobs:
             esac
             if [ "$site" = api ]; then echo "== 历史站那套包"; else echo "== 星芒站那套包"; fi
             restore="$RUNNER_TEMP/restore/$site"
-            mkdir -p "$restore"
+            current="$RUNNER_TEMP/live/$site"
+            mkdir -p "$restore" "$current"
             withdrawn=""
             platforms=""
             # Linux 两个架构各一份清单；Linux 开关没开过、线上没有它们时照样 404 跳过。
             for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
-              code=$(curl --silent --show-error --max-time 60 --output "$RUNNER_TEMP/$site-live-$manifest" --write-out '%{http_code}' "$base/$manifest")
+              mode=single
+              code=$(curl --silent --show-error --max-time 60 --max-filesize 1048576 --output "$current/$manifest" --write-out '%{http_code}' "$base/$manifest")
+              if [[ "$code" != 200 && "$code" != 404 ]]; then echo "::error::读取${label}线上 $manifest 失败（HTTP $code）"; exit 1; fi
+              if [[ "$site" = xm && "$manifest" = latest-mac.yml ]]; then
+                # 两条线上清单都读，自签地址 404 也要防止漏掉仍在推送的正式包。
+                mkdir -p "$current/developer-id"
+                developer="$current/developer-id/$manifest"
+                developer_code=$(curl --silent --show-error --max-time 60 --max-filesize 1048576 --output "$developer" --write-out '%{http_code}' "$base/developer-id/$manifest")
+                free="$current/$manifest"
+                if [ "$code" = 404 ]; then free=''; fi
+                case "$developer_code" in
+                  200) ;;
+                  404) developer='' ;;
+                  *) echo "::error::读取星芒站线上 Developer ID 清单失败（HTTP $developer_code）"; exit 1 ;;
+                esac
+                mode=$(node scripts/rollback-release.cjs mac-mode --free "$free" --developer-id "$developer")
+              fi
               if [ "$code" = 404 ]; then echo "${label}线上没有 $manifest，跳过这个平台"; continue; fi
-              [ "$code" = 200 ] || { echo "::error::读取${label}线上 $manifest 失败（HTTP $code）"; exit 1; }
-              live=$(node scripts/rollback-release.cjs version --manifest "$RUNNER_TEMP/$site-live-$manifest" --name "$manifest")
+              live=$(node scripts/rollback-release.cjs version --manifest "$current/$manifest" --name "$manifest")
               # 各平台分开判断（#547）：只有一边升到了坏版本时，另一边线上本来就是要退回
               # 的那一版，跳过它，别让它连带挡住另一边的回退。线上比目标还旧照样报错停下。
               action=$(node scripts/rollback-release.cjs plan --live "$live" --expect "$target")
@@ -145,9 +172,9 @@ jobs:
                 echo "${label}$manifest：线上已经是 $target，这个平台不用退回"
                 continue
               fi
-              code=$(curl --silent --show-error --max-time 60 --output "$restore/$manifest" --write-out '%{http_code}' "$base/manifests/$target/$manifest")
+              code=$(curl --silent --show-error --max-time 60 --max-filesize 1048576 --output "$restore/$manifest" --write-out '%{http_code}' "$base/manifests/$target/$manifest")
               if [ "$code" = 404 ]; then
-                if [[ "$target" = 0.2.28 && ( "$manifest" = latest.yml || "$manifest" = latest-mac.yml ) ]]; then
+                if [[ "$mode" = paired || ( "$target" = 0.2.28 && ( "$manifest" = latest.yml || "$manifest" = latest-mac.yml ) ) ]]; then
                   echo "::error::${label}没有 $target 的 $manifest 备份，无法完整回退，什么也没改"
                   exit 1
                 fi
@@ -164,14 +191,19 @@ jobs:
                   xm) expected=$XM_MAC_SHA256 ;;
                   api) expected=$API_MAC_SHA256 ;;
                 esac
-                if ! [[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]]; then
-                  echo "::error::请填写 $site 站发布记录中 $target 的 $manifest 原件 SHA-256（64 位十六进制），什么也没改"
-                  exit 1
-                fi
-                actual=$(node -p 'require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex")' "$restore/$manifest")
-                if [ "$actual" != "$(printf '%s' "$expected" | tr 'A-F' 'a-f')" ]; then
-                  echo "::error::$site 站 $target 的 $manifest 原件 SHA-256 与发布记录不符，什么也没改"
-                  exit 1
+                node scripts/rollback-release.cjs check-mac --manifest "$restore/$manifest" --sha256 "$expected"
+                if [ "$mode" = paired ]; then
+                  mkdir -p "$restore/developer-id"
+                  archive="$restore/developer-id/$manifest"
+                  code=$(curl --silent --show-error --max-time 60 --max-filesize 1048576 --output "$archive" --write-out '%{http_code}' "$base/developer-id/manifests/$target/$manifest")
+                  [ "$code" = 200 ] || { echo "::error::读取星芒站 Developer ID $target 备份失败（HTTP $code），什么也没改"; exit 1; }
+                  node scripts/update-manifest-signature.cjs verify --manifest "$current/$manifest" --site xm
+                  node scripts/update-manifest-signature.cjs verify --manifest "$developer" --site xm
+                  node scripts/update-manifest-signature.cjs verify --manifest "$archive" --site xm
+                  node scripts/rollback-release.cjs check-mac --manifest "$archive" --sha256 "$XM_DEVELOPER_ID_SHA256" \
+                    --developer-id-live "$developer" --live-sha256 "$XM_LIVE_DEVELOPER_ID_SHA256"
+                  node scripts/rollback-release.cjs verify --manifest "$archive" --name "$manifest" \
+                    --expect "$target" --live "$live" --base "$base/developer-id"
                 fi
               fi
               # 完整下载备份引用的每个安装包，核大小、SHA-512 与 blockmap（#494）。只 HEAD
@@ -205,6 +237,7 @@ jobs:
               echo "${label}$manifest：线上 $live → 退回 $target"
               withdrawn="$withdrawn $live"
               platforms="$platforms $manifest"
+              if [ "$mode" = paired ]; then platforms="$platforms developer-id/$manifest"; fi
             done
             if [ -n "$platforms" ]; then anything=1; fi
             # 两个站都核完才写出结论：哪个站停在上面，两边都不会动。
@@ -314,18 +347,33 @@ jobs:
       - name: Re-verify the restored update feed end to end
         env:
           SITES: ${{ steps.feed.outputs.sites }}
+          PUBLIC_BASE: ${{ steps.feed.outputs.base }}
+          API_PUBLIC_BASE: ${{ steps.feed.outputs.api_base }}
           PLATFORMS: ${{ steps.plan.outputs.platforms }}
           API_PLATFORMS: ${{ steps.plan.outputs.api_platforms }}
         run: |
           set -euo pipefail
           for site in $SITES; do
             case "$site" in
-              xm) platforms=$PLATFORMS ;;
-              api) platforms=$API_PLATFORMS ;;
+              xm) base=$PUBLIC_BASE; platforms=$PLATFORMS ;;
+              api) base=$API_PUBLIC_BASE; platforms=$API_PLATFORMS ;;
               *) echo "::error::不认识的站：$site"; exit 1 ;;
             esac
             case "$platforms" in *latest.yml*) npm run update:verify-feed -- --platform=windows --site="$site" ;; esac
-            case "$platforms" in *latest-mac.yml*) npm run update:verify-feed -- --platform=macos --site="$site" ;; esac
+            for manifest in $platforms; do
+              case "$manifest" in
+                latest-mac.yml) options=() ;;
+                developer-id/latest-mac.yml) options=(--developer-id) ;;
+                *) continue ;;
+              esac
+              # 只看包和版本不能排除读到另一条线路或同版本的异件，必须和预检过的原件逐字节相同。
+              code=$(curl --silent --show-error --max-time 60 --max-filesize 1048576 --output "$RUNNER_TEMP/restored-mac.yml" --write-out '%{http_code}' "$base/$manifest")
+              if [ "$code" != 200 ] || ! cmp -s "$RUNNER_TEMP/restore/$site/$manifest" "$RUNNER_TEMP/restored-mac.yml"; then
+                echo "::error::$site 的 $manifest 读回结果与回退原件不一致，请检查更新目录"
+                exit 1
+              fi
+              npm run update:verify-feed -- --platform=macos --site="$site" "${options[@]}"
+            done
             # latest-linux.yml 与 latest-linux-arm64.yml 都不含「latest.yml」，不会被上面那行误认成 Windows。
             case "$platforms" in *latest-linux*) npm run update:verify-feed -- --platform=linux --site="$site" ;; esac
           done

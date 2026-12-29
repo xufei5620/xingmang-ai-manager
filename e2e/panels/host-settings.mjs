@@ -292,6 +292,7 @@ function installFakeBridge() {
           check: record('check', async () => { setUpdate({ status: 'available', version: '1.0.1' }); return ok({ started: true }) }),
           download: record('download', async () => { setUpdate({ status: 'downloading', version: '1.0.1', percent: 25, transferredBytes: 26214400, totalBytes: 104857600, bytesPerSecond: 2097152 }); return ok({ started: true }) }),
           install: record('install', async () => ok({ started: true })),
+          openDownloadPage: record('openDownloadPage', async () => setup.downloadPageFails ? fail('FAILED', '下载页未能打开，请重试') : ok({ opened: true })),
           subscribe: listen('updates'),
         },
         bots: { subscribe: quiet, getOverview: async () => ok((await import('/xingmang/panels/fixtures/bots.ts')).emptyOverview) },
@@ -1749,6 +1750,33 @@ export default function register({ check, open, visit }) {
     await automatic.waitFor()
     assert.equal(await automatic.getAttribute('aria-checked'), 'true')
     assert.equal((await called(page, 'updateSettings')).length, 0)
+  })
+
+  check('a Mac signature rejection opens the download page only on request, even before sign-in', async (page) => {
+    await openHost(page, { platform: 'macos', signedOut: true, held: 'openDownloadPage', downloadPageFails: true })
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.evaluate(() => window.fakeHost.emit('window', { type: 'page-requested', page: 'updates' }))
+    const panel = settings(page)
+    const openPage = panel.getByRole('button', { name: '打开下载页', exact: true })
+    await panel.getByRole('button', { name: '检查更新' }).waitFor()
+    assert.equal(await openPage.count(), 0)
+    const message = '请下载新的安装包，退出星芒后盖上去，登录和作品都在。'
+    await page.evaluate((message) => window.fakeHost.setUpdate({
+      status: 'failed', version: '1.0.1', failedStep: 'install', manualInstallOnly: true, canOpenDownloadPage: true, message,
+    }), message)
+    await panel.getByText(message, { exact: true }).waitFor()
+    await panel.getByText(/首次打开新版.*钥匙串.*拒绝.*重新登录/).waitFor()
+    assert.equal(await panel.getByRole('button', { name: /重启更新|重新安装|重新下载/ }).count(), 0)
+    assert.deepEqual(await called(page, 'openDownloadPage'), [])
+    assert.equal(await openPage.count(), 1)
+    await openPage.dblclick()
+    assert.deepEqual(await called(page, 'openDownloadPage'), [[]])
+    await page.evaluate(() => window.fakeHost.release())
+    await page.getByText('下载页未能打开，请重试').waitFor()
+    await openPage.click()
+    assert.deepEqual(await called(page, 'openDownloadPage'), [[], []])
+    await page.evaluate(() => window.fakeHost.release())
+    for (const name of ['check', 'download', 'install']) assert.deepEqual(await called(page, name), [])
   })
 
   check('an update is checked, downloaded and installed from the same page', async (page) => {

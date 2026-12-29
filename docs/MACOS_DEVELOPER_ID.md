@@ -1,6 +1,12 @@
 # 在 Mac 上准备 Developer ID 签名和公证
 
-这条通道只生成候选包，尚未接入发布工作流。0.2.x 继续走[原来的免费自签流程](MACOS_FREE_DISTRIBUTION.md)。**不要替换旧证书，也不要直接把新包放进旧版的更新目录。** 老客户需要先收到原证书签过的引导版，再手动覆盖安装一次已公证的 DMG，见[升级预案第 2.3 节](1.0/08-upgrade-and-rollback-sop.md#23-macos-的两道系统门槛)。
+从星芒站 1.0 起，`publish-release` 选择 Mac 时同时生成两套包。原来安装的[自签版](MACOS_FREE_DISTRIBUTION.md)继续用原证书和原地址自动更新。官网下载提供 Apple Developer ID 签名并经公证的 DMG。两套包同一版本，更新说明相同。历史站保持原流程。
+
+### 老用户手动安装新版
+
+原来的星芒能正常更新就继续用。若 Mac 拒绝安装更新，在「设置 → 检查更新」点「打开下载页」，下载与芯片匹配的安装包。完全退出星芒，把新版拖到「应用程序」，选「替换」。无需先卸载。原来的设置、对话、画布和作品仍在。
+
+首次打开时，Mac 可能询问是否允许星芒访问钥匙串。新版换用了 Apple 签发的证书，系统需要确认它能否读取之前保存的登录信息。确认从官网下载且提示来自星芒后，按系统提示输入 Mac 登录密码，点「允许」。需要记住授权时可选「始终允许」。若点了「拒绝」，重新登录星芒即可。无需删除钥匙串或清空数据。
 
 下面几步由账号持有人本人操作。使用自己的 Mac，先关掉剪贴板同步与历史记录。证书、私钥、密码和团队编号都只在自己手上和 GitHub 的受保护环境里流转。不要放进仓库、聊天、工单、截图或构建日志。
 
@@ -34,12 +40,14 @@
 
 两个文件各转换一次。在 Mac 的“终端”输入 `/usr/bin/base64 -i `，末尾留一个空格。把文件从访达拖进终端，再输入 ` | /usr/bin/tr -d '\r\n' | /usr/bin/pbcopy`，按回车。终端不显示文件内容，直接在对应的 GitHub 保密项里粘贴。每次填完就运行 `/usr/bin/pbcopy </dev/null` 清空剪贴板。转成文字后仍是保密材料。
 
-## 4. 接入时核对
+## 4. 发布与回退核对
 
-以下交给维护发布工作流的人。现在不用点发布。
+先按[发布手册](RELEASING.md#21-mac-双线路发布)准备两个架构的回退包。以下步骤说明工作流的行为，实际发布仍按原流程审批。
 
 - 仍走手动触发、需审批的 `release` 环境，在一次性 GitHub 托管的 Mac 上运行。先按目标站和界面完成原有的检查、编译与打包资源准备，这些步骤都不传新保密项。
-- 只在新打包步骤把表中六个环境变量逐一绑定到同名的 `secrets`。设置 `XINGMANG_MAC_DEVELOPER_ID_RELEASE=1`，`RUNNER_ENVIRONMENT` 取自 `runner.environment`。按编译时的选择传 `XINGMANG_PACKAGE_SITE`（`xm` 或 `api`）和 `XINGMANG_UI`（新界面为 `1.0`）。执行 `node scripts/macos-notarize-build.cjs`。不要再调用免费签名步骤，或另传 CSC 身份、证书、调试和测试包开关。
+- 自签包完成并撤销临时钥匙串后，重新编译星芒站。只在 `node scripts/macos-notarize-build.cjs` 这一步绑定上表六项，指定 `XINGMANG_MAC_DEVELOPER_ID_RELEASE=1`、`XINGMANG_PACKAGE_SITE=xm`，`RUNNER_ENVIRONMENT` 取自 `runner.environment`，界面由版本号决定。不要混入另一条线路的签名身份或测试包设置。
 - 程序用临时钥匙串验证团队、证书和公证凭据。应用签名后先用临时 ZIP [提交公证](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)，给应用贴票再打包。更新 ZIP 重新解开核验。手动安装的 DMG 压缩完成后单独签名、公证、贴票和核验，之后不能重新压缩。
-- 只收取命令成功后生成的 `$RUNNER_TEMP/developer-id-<站点>-<版本>`。应有 Apple 芯片和 Intel 各一份 DMG、ZIP 和 ZIP 的 blockmap，另有只引用两份 ZIP 的 `latest-mac.yml`。失败时丢弃本次构建机，按提示检查对应步骤，不上传临时目录或工具原始日志。
+- 无论成功、失败还是取消，`always()` 都运行 `node scripts/macos-notary-cleanup.cjs`。它从搜索列表移除这次的临时钥匙串，删除钥匙串及 `RUNNER_TEMP` 中由构建器标记的 `xm-notary-*` 目录，不需要六项凭据。取消排练时确认搜索列表恢复，临时目录已清空。构建失败时按日志中的固定步骤名定位，不上传工具原始日志。
+- 只收取成功后的 `$RUNNER_TEMP/developer-id-xm-<版本>`。Apple 芯片和 Intel 各有一份 DMG、ZIP 和 ZIP 的 blockmap。准备步骤用该目录旁的 `.sha1` 记录核验过的证书身份，把 ZIP 与差分文件换成带 `Developer-ID` 的名称，再写清单。只传这七个文件，证书记录文件留在构建机。
+- 首次启用前，按 0.2.28 的只存档流程准备同证书正式回退包。正式清单和备份在 `xingmang-manager/developer-id/` 下，服务状态和撤回名单与自签版共用。保留每次发布摘要中的 `xm_mac_sha256` 和 `xm_developer_id_sha256`。回退时还要查当前正式版发布记录，详见发布手册。
 - 这些文件仍需原发布流程的站点、包内容、摘要和清单双签检查。首次启用前，用两种芯片的 Mac 分别核实下载后安装、断网开机、旧自签版手动覆盖、登录记录与钥匙串授权、同一团队下一版自动更新。发布仍须单独批准。

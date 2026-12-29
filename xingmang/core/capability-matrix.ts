@@ -1097,10 +1097,10 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
     note: '许可清单随安装包带着，不联网。',
   },
   updates: {
-    methods: ['getState', 'check', 'download', 'install', 'subscribe'],
+    methods: ['getState', 'check', 'download', 'install', 'openDownloadPage', 'subscribe'],
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
-    note: '跟账号没关系；Mac 更新前多一句钥匙串提示。',
+    note: '跟账号没关系。Mac 更新前提示钥匙串授权，系统拒绝签名后可打开本安装包所属站点的下载页。',
   },
   diagnostics: {
     methods: [

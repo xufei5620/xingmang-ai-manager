@@ -17,7 +17,7 @@ const { feedReleaseNotes } = require('./scripts/extract-release-notes.cjs')
 const { NOTICES_FILE_NAME, OUTPUT_DIRECTORY_NAME: THIRD_PARTY_DIRECTORY, copyMacElectronLicenses } = require('./scripts/third-party-notices.cjs')
 const macDmgLayout = require('./scripts/macos-dmg-layout.cjs')
 const { stageSpeechEngine } = require('./scripts/stage-speech-engine.cjs')
-const { resolveDeveloperIdSigning, createNotaryHooks } = require('./scripts/macos-notarize.cjs')
+const { resolveDeveloperIdSigning, createNotaryHooks, recordBuilderStage } = require('./scripts/macos-notarize.cjs')
 const developerIdSigning = resolveDeveloperIdSigning(process.env)
 const accelerationBundle = resolveAccelerationBundleResources(process.env.XINGMANG_ACCELERATION_BUNDLE_DIR)
 
@@ -31,6 +31,11 @@ const packageSite = resolvePackageSite(process.env)
 const packageUi = resolvePackageUi(process.env, packageVersion)
 
 function resolveUpdateUrl() {
+  // Squirrel.Mac cannot cross the self-signed / Developer ID boundary.
+  // Only xm publishes Developer ID updates. Never inherit a feed override.
+  if (developerIdSigning && packageSite === 'xm') {
+    return new URL('developer-id/', resolvePackageUpdateUrl({ XINGMANG_PACKAGE_SITE: 'xm' }, packageVersion)).href
+  }
   return resolvePackageUpdateUrl(process.env, packageVersion, { allowLocalHttp: process.env.XINGMANG_UPDATE_DEV === '1' })
 }
 
@@ -424,6 +429,7 @@ module.exports = {
       const runtimeNote = engine.windowsRuntime ? `，带微软 VC++ 运行库 ${engine.windowsRuntime}` : ''
       console.log(`  • 语音识别库 ${engine.packages.map(({ name, version, downloaded }) => `${name}@${version}${downloaded ? '（按锁文件从 npm 取）' : ''}`).join('、')}，${engine.files} 个文件 ${(engine.bytes / 1024 / 1024).toFixed(1)} MB${runtimeNote}`)
     }
+    if (developerIdSigning) recordBuilderStage(developerIdSigning, '应用签名')
     if (context.electronPlatformName === 'win32') {
       writePackageEntriesInclude({
         appOutDir: context.appOutDir,
