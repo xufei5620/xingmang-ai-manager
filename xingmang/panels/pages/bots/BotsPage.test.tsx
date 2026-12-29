@@ -28,6 +28,29 @@ function readButton(html: string, label: string): string {
 }
 
 describe('BotsPage', () => {
+  it('reports unreadable and newer bot files even if no companion can be listed', () => {
+    for (const list of [emptyOverview, overview]) {
+      const html = renderToStaticMarkup(<BotsPage view={{ page: 'overview' }} overview={{ ...list, unreadable: 2, newerVersion: 1 }} mail={null} now={botsNow} back={back} actions={actions} />)
+      expect(html).toContain('2 份 Bot 存档无法读取')
+      expect(html).toContain('1 份 Bot 存档来自更高版本')
+      expect(html).toContain('更新星芒')
+      expect(html).toContain('原文件已保留')
+      expect(html).not.toContain('选择文件夹')
+    }
+  })
+
+  it('offers to save the existing spreadsheet instead of starting another run', () => {
+    const result = salesDoneBot.result
+    if (result?.kind !== 'custom') throw new Error('Expected a custom bot')
+    const html = renderBot({
+      ...salesDoneBot, nextRunAt: null, stopDetail: '文件未保存：磁盘空间不足',
+      result: { ...result, outputFiles: result.outputFiles.map((file) => ({ ...file, unsaved: true })) },
+    })
+    expect(html).toContain('磁盘空间不足')
+    expect(html).toContain('保存并打开表格')
+    expect(html).not.toContain('立即运行')
+  })
+
   it('keeps the existing pending tag and marks just the bot with a missing memory from another page', () => {
     const props = { view: { page: 'detail' as const, bot: newsBot }, overview, mail: null, now: botsNow, back, actions, memoryRetryIds: new Set(['sales']) }
     const html = renderToStaticMarkup(<BotsPage {...props} />)

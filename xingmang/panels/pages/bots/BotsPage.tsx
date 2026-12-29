@@ -7,7 +7,7 @@ import type { BotsPageProps } from './types'
 import './bots.css'
 
 export function BotsPage({ view, overview, memoryRetryIds, mail, mailOpen = true, now, newCompanionId, voiceButton, back, actions, requestDraft, describing }: BotsPageProps) {
-  const empty = overview.companions.length === 0 && mail === null
+  const empty = overview.companions.length === 0 && mail === null && !overview.unreadable && !overview.newerVersion
   const joined = view.page === 'detail' && (view.bot.kind === 'custom' || overview.companions.some(({ companionId }) => companionId === view.bot.companionId))
   const column = (
     <BotColumn

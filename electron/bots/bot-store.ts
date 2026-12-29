@@ -14,7 +14,7 @@ import { COMPANION_LIMITS } from './contract'
 export interface BotStore {
   readRequest(owner: RealmAccountOwner): Promise<string | null>
   writeRequest(owner: RealmAccountOwner, text: string, expected?: string): Promise<void>
-  load(owner: RealmAccountOwner): Promise<{ readonly bots: readonly StoredBot[]; readonly unreadable: number }>
+  load(owner: RealmAccountOwner): Promise<{ readonly bots: readonly StoredBot[]; readonly unreadable: number; readonly newerVersion: number }>
   /** isCurrent 在换掉旧文件的前一刻再问一次：账号换了，就不写。 */
   save(owner: RealmAccountOwner, bot: StoredBot, isCurrent: () => boolean): Promise<void>
   remove(owner: RealmAccountOwner, botId: string): Promise<void>
@@ -154,7 +154,7 @@ export function createBotStore({ userDataPath, storage }: { userDataPath: string
       try {
         entries = await readDirectoryEntries(directory, maximumBots, label)
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { bots: [], unreadable: 0 }
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { bots: [], unreadable: 0, newerVersion: 0 }
         throw error
       }
       const loaded = await Promise.all(entries.filter(({ name }) => isBotId(name)).map(async ({ name }) => {
@@ -163,14 +163,16 @@ export function createBotStore({ userDataPath, storage }: { userDataPath: string
           // 刚建好文件夹就断电，里面还没有内容，不算坏。
           if (content === null) return null
           const stored = parseStoredBot(storage.decryptString(Buffer.from(content, 'base64')))
+          if (stored === 'newerVersion') return stored
           return stored?.botId === name ? stored : 'unreadable' as const
         } catch {
           return 'unreadable' as const
         }
       }))
       return {
-        bots: loaded.filter((bot): bot is StoredBot => bot !== null && bot !== 'unreadable'),
+        bots: loaded.filter((bot): bot is StoredBot => bot !== null && typeof bot === 'object'),
         unreadable: loaded.filter((bot) => bot === 'unreadable').length,
+        newerVersion: loaded.filter((bot) => bot === 'newerVersion').length,
       }
     },
 
@@ -180,7 +182,7 @@ export function createBotStore({ userDataPath, storage }: { userDataPath: string
       const content = serializeStoredBot(bot)
       // 存进去的一定要读得回来，不然下次打开这个 Bot 就没了。
       const restored = parseStoredBot(content)
-      if (!restored || restored.stopReason !== bot.stopReason) throw new Error('Bot 数据格式不对，没有保存')
+      if (!restored || restored === 'newerVersion' || restored.stopReason !== bot.stopReason) throw new Error('Bot 数据格式不对，没有保存')
       const encrypted = storage.encryptString(content).toString('base64')
       if (encrypted.length > botLimits.fileBytes) throw new Error('Bot 数据太大，没有保存')
       ensureSafeDataDirectory(path.dirname(file), label)

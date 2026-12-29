@@ -8,7 +8,7 @@ import { PendingTag } from '../../ui/marks'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { ActionButton, usePending } from './ActionButton'
 import { AiMenu, Notice, Skeleton } from './BotParts'
-import { BotSettingsCard } from './BotSettingsCard'
+import { BotSettingsCard, ChangeFolderButton } from './BotSettingsCard'
 import { describeOlderResult, formatDate, formatWeekday, readRunDate, resolveHeaderActions, resolveNotice, resolvePresetSchedule, type NoticeAction } from './bot-state'
 import { NewsPaper, NewsSettings, NewsWorking } from './NewsBoard'
 import { QuestionCard } from './QuestionCard'
@@ -109,6 +109,7 @@ function NoticeButton({ action, primary, bot, actions, onAddSource }: { action: 
     case 'abandon': return <ActionButton variant={variant} onAction={() => actions.onStop(companionId)}>放弃本次</ActionButton>
     case 'recharge': return <Button variant={variant} onClick={actions.onRecharge}>充值</Button>
     case 'change-ai': return <AiMenu ai={bot.ai} options={bot.aiOptions} buttonLabel="更换 AI" onChange={(ai) => actions.onChangeSettings(companionId, { ai })} />
+    case 'change-folder': return <ChangeFolderButton bot={bot} actions={actions} variant={variant} />
     case 'allow-files': return <ActionButton variant={variant} onAction={() => actions.onDecideNewFiles(companionId, 'allow')}>允许</ActionButton>
     case 'ignore-files': return <ActionButton variant={variant} onAction={() => actions.onDecideNewFiles(companionId, 'ignore')}>忽略</ActionButton>
     case 'add-source': return <Button variant={variant} onClick={onAddSource}>添加来源</Button>

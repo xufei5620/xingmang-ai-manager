@@ -423,7 +423,10 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
       return ok
     }),
     onChangeSettings(companionId, change: SettingsChange) {
-      if (change.scheduleEnabled && running.has(`${companionId}:choose-folder`)) return Promise.resolve(false)
+      if (change.chooseFolder) return onBot(companionId, 'choose-folder', async () =>
+        (await call(() => options.service().updateSettings({ companionId, chooseFolder: true }), showBot)).ok)
+      if ((change.scheduleEnabled || change.folderAllowed !== undefined || change.selectedFileIds) && running.has(`${companionId}:choose-folder`)) return Promise.resolve(false)
+      if (change.selectedFileIds && currentBot(companionId)?.folder?.folderId !== change.folderId) return Promise.resolve(false)
       const { schedule, ai } = change
       return editBot(companionId, { ...(schedule && { schedule }), ...(ai && { ai }) }, () => options.service().updateSettings({ companionId, ...change }))
     },

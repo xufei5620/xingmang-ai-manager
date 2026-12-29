@@ -15,6 +15,7 @@ import type { BotStore } from './bot-store'
 import { describeTidy, isSetUp, type BotActivity } from './bot-view'
 import type { CompanionKind, CompanionRunOutcome, CompanionRunRecord, CompanionStopReason } from './contract'
 import { rewindAnswer } from './custom-engine'
+import { hasUnsavedOutput } from './outputs'
 import { createClaimMark, locateMove, restoreMoves, runMoves, type MoveJournal } from './tidy-moves'
 
 export interface BotSessionOptions {
@@ -30,6 +31,7 @@ export interface BotSessionOptions {
   readonly timers?: Pick<TaskSchedulerOptions, 'setTimer' | 'startDelay'>
   /** 软件没有真的退出、只是停了一会儿：那时还没启用的草稿接着留。 */
   readonly keptDrafts?: ReadonlySet<string>
+  readonly onReadIssues: (unreadable: number, newerVersion: number) => void
   readonly onChange: (botId: string) => void
   readonly onError: (error: unknown) => void
 }
@@ -52,6 +54,7 @@ interface ActiveWork {
 interface Entry extends LiveBot {
   active: ActiveWork | null
   queue: Promise<unknown>
+  cancelRemoval?: () => void
   readonly requests: Map<string, string>
   armed: string | null
 }
@@ -61,6 +64,10 @@ class DueChangedError extends Error {}
 const maximumRunMs = 60 * 60_000
 const undoMs = 60_000
 const progressEveryMs = 100
+
+export function removalDeadline(removedAt: string): number {
+  return Date.parse(removedAt) + undoMs
+}
 
 function restorePreset(bot: StoredBot): StoredBot {
   if (bot.kind === 'custom') return bot
@@ -156,8 +163,8 @@ export function createBotSession(options: BotSessionOptions) {
   const { owner, store, engines, now, onChange, onError } = options
   const entries = new Map<string, Entry>()
   const setTimer = options.timers?.setTimer ?? startTimer
-  const cleanups = new Set<() => void>()
   let disposed = false
+  let readIssues: { unreadable: number; newerVersion: number } | undefined
   const scheduler = createTaskScheduler({ ...options.timers, now, onDue: claimDue, onClockCorrected, onError })
 
   function isCurrent(): boolean {
@@ -177,7 +184,8 @@ export function createBotSession(options: BotSessionOptions) {
 
   function arm(entry: Entry): void {
     const { bot } = entry
-    const wanted = bot.after !== null && bot.removedAt === null && !bot.paused && isSetUp(bot) && (bot.stopReason === null || bot.stopReason === 'customer')
+    const wanted = bot.after !== null && bot.removedAt === null && !bot.draft && !bot.paused && isSetUp(bot)
+      && !hasUnsavedOutput(bot) && (bot.stopReason === null || bot.stopReason === 'customer')
     const next = wanted ? JSON.stringify([bot.schedule, bot.after, bot.before]) : null
     if (next === entry.armed) return
     entry.armed = next
@@ -200,9 +208,15 @@ export function createBotSession(options: BotSessionOptions) {
     return { after: bot.kind !== 'custom' && bot.after > current ? bot.after : current, before: null }
   }
 
+  function enqueue(entry: Entry, work: () => Promise<void>): Promise<void> {
+    const next = entry.queue.catch(() => undefined).then(work)
+    entry.queue = next
+    return next
+  }
+
   /** 先写进硬盘，写成了才算数。同一个 Bot 的改动一个接一个。 */
   function update(entry: Entry, change: (bot: StoredBot) => StoredBot): Promise<void> {
-    const next = entry.queue.catch(() => undefined).then(async () => {
+    return enqueue(entry, async () => {
       assertCurrent()
       const bot = change(entry.bot)
       if (bot === entry.bot) return
@@ -212,8 +226,23 @@ export function createBotSession(options: BotSessionOptions) {
       arm(entry)
       onChange(bot.botId)
     })
-    entry.queue = next
-    return next
+  }
+
+  /** 重新登录也只剩原来那一分钟。撤销可能正在写盘，排到这一笔才核对是否该删。 */
+  function scheduleRemoval(entry: Entry, removedAt: string): Promise<void> | void {
+    const { botId } = entry.bot
+    function expire(): Promise<void> {
+      return enqueue(entry, async () => {
+        if (!isCurrent() || entries.get(botId) !== entry || entry.cancelRemoval !== cancel || entry.bot.removedAt !== removedAt) return
+        entry.cancelRemoval = undefined
+        await store.remove(owner, botId).catch(onError)
+        entries.delete(botId)
+      })
+    }
+    const left = removalDeadline(removedAt) - now().getTime()
+    const cancel = left > 0 ? setTimer(expire, Math.min(left, undoMs)) : undefined
+    entry.cancelRemoval = cancel
+    if (!cancel) return expire()
   }
 
   function show(entry: Entry, activity: BotActivity | null): void {
@@ -264,7 +293,9 @@ export function createBotSession(options: BotSessionOptions) {
 
   /** 领号写进硬盘就返回，后面的接着跑。 */
   async function startRun(entry: Entry, { due, resume = false, change = (bot) => bot }: StartOptions = {}): Promise<void> {
-    if (entry.selecting) throw invalid('请先确认要整理的文件夹')
+    if (hasUnsavedOutput(entry.bot)) throw invalid('请先保存上次生成的表格，再运行')
+    if (entry.selecting) throw invalid('请先确认文件夹')
+    if (entry.bot.kind === 'custom' && !isSetUp(entry.bot)) throw invalid('请先选择要读取的文件')
     if (!options.isEnabled()) throw new BotRequestError('FEATURE_OFF', 'Bot 暂时不能运行，请稍后再试')
     const engine = engineOf(change(entry.bot))
     if (!engine) throw new BotRequestError('FEATURE_OFF', '这个 Bot 暂时不能运行')
@@ -575,12 +606,20 @@ export function createBotSession(options: BotSessionOptions) {
 
   return {
     async load(): Promise<void> {
-      const { bots, unreadable } = await store.load(owner)
-      if (unreadable > 0) onError(new Error(`${unreadable} 个 Bot 的数据无法读取`))
+      const { bots, unreadable, newerVersion } = await store.load(owner)
       if (!isCurrent()) return
+      if (unreadable || newerVersion) {
+        readIssues = { unreadable, newerVersion }
+        options.onReadIssues(unreadable, newerVersion)
+      }
       for (const bot of bots) {
+        if (!isCurrent()) return
+        if (bot.removedAt !== null) {
+          await scheduleRemoval(add(restorePreset(bot), bot.question?.requestId ?? null), bot.removedAt)
+          continue
+        }
         // 没启用的草稿不跨着软件重开留着。
-        if (bot.removedAt !== null || (bot.draft && !options.keptDrafts?.has(bot.botId))) {
+        if (bot.draft && !options.keptDrafts?.has(bot.botId)) {
           await store.remove(owner, bot.botId).catch(onError)
           continue
         }
@@ -589,6 +628,7 @@ export function createBotSession(options: BotSessionOptions) {
         if (!disposed) arm(entry)
       }
     },
+    get readIssues() { return readIssues },
     wake: (): void => scheduler.wake(),
     resumed: (): void => scheduler.resumed(),
     list: (): readonly LiveBot[] => [...entries.values()].filter(({ bot }) => bot.removedAt === null && !bot.draft),
@@ -686,31 +726,40 @@ export function createBotSession(options: BotSessionOptions) {
       await entry.queue.catch(() => undefined)
       await store.remove(owner, botId)
     },
-    async remove(botId: string): Promise<void> {
+    async remove(botId: string): Promise<string> {
       const entry = find(botId)
       await halt(entry)
-      await update(entry, (bot) => ({ ...endUnlessStopped(bot), removedAt: now().toISOString() }))
-      const cancel = setTimer(() => {
-        cleanups.delete(cancel)
-        if (entry.bot.removedAt === null || !isCurrent()) return
-        entries.delete(botId)
-        store.remove(owner, botId).catch(onError)
-      }, undoMs)
-      cleanups.add(cancel)
+      await update(entry, (bot) => {
+        find(botId)
+        return { ...endUnlessStopped(bot), removedAt: now().toISOString() }
+      })
+      assertCurrent()
+      const removedAt = entry.bot.removedAt!
+      await scheduleRemoval(entry, removedAt)
+      return removedAt
     },
-    async undoRemove(botId: string): Promise<void> {
+    async undoRemove(botId: string, removedAt: string): Promise<void> {
       assertCurrent()
       const entry = entries.get(botId)
-      if (!entry || entry.bot.removedAt === null) throw new BotRequestError('REQUEST_NOT_FOUND', '已无法撤销')
-      await update(entry, (bot) => ({ ...bot, removedAt: null, ...rearmed(bot) }))
+      if (!entry) throw new BotRequestError('REQUEST_NOT_FOUND', '已无法撤销')
+      await update(entry, (bot) => {
+        if (entries.get(botId) !== entry || bot.removedAt !== removedAt || now().getTime() >= removalDeadline(removedAt)) {
+          throw new BotRequestError('REQUEST_NOT_FOUND', '已无法撤销')
+        }
+        return { ...bot, removedAt: null, ...rearmed(bot) }
+      })
+      entry.cancelRemoval?.()
+      entry.cancelRemoval = undefined
     },
     /** 退出、换账号、关软件：马上停，之后什么都不写。 */
     dispose(): void {
       if (disposed) return
       disposed = true
       scheduler.dispose()
-      for (const cancel of cleanups) cancel()
-      for (const { active } of entries.values()) active?.controller.abort()
+      for (const { active, cancelRemoval } of entries.values()) {
+        cancelRemoval?.()
+        active?.controller.abort()
+      }
     },
     /** 等手上的活放下。只给退出软件和用例用。 */
     async idle(): Promise<void> {

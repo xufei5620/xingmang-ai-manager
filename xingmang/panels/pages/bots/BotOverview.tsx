@@ -9,7 +9,7 @@ import { useSubmitOnceShown } from '../../ui/use-submit-once'
 import { SettingsSubdialog } from '../settings/SettingsSubdialog'
 import { useLeaveGuard, useUnsavedText } from '../shared/unsaved-text'
 import { ActionButton, usePending } from './ActionButton'
-import { BirdTile } from './BotParts'
+import { BirdTile, Notice } from './BotParts'
 import { BotScene, type PerchedBird } from './BotScene'
 import { formatRunTime, limits, maxBirdsOnBranch, resolvePose, resolveTone } from './bot-state'
 import type { ActionResult, BotsActions, MailBot, RequestDraft, SuggestedKind } from './types'
@@ -290,7 +290,13 @@ interface BotOverviewProps {
 }
 
 export function BotOverview({ overview, mail, now, newCompanionId, actions }: BotOverviewProps) {
-  const { companions, recentRuns, suggestedKinds } = overview
+  const { companions, recentRuns, unreadable, newerVersion } = overview
+  const warnings = [
+    unreadable && `${unreadable} 份 Bot 存档无法读取，请检查磁盘和系统账号后重启星芒`,
+    newerVersion && `${newerVersion} 份 Bot 存档来自更高版本，请更新星芒后再打开`,
+  ].filter(Boolean)
+  // 无法确认缺的是哪一个预设，先别把它当成从未添加过的 Bot 推荐。
+  const suggestedKinds = warnings.length ? overview.suggestedKinds.filter((kind) => kind === 'mail') : overview.suggestedKinds
   const waiting = companions.filter(({ needsCustomer }) => needsCustomer)
   const mailWaiting = mail !== null && mail.attentionText !== null
   const birds: ReadonlyArray<PerchedBird> = [
@@ -308,6 +314,11 @@ export function BotOverview({ overview, mail, now, newCompanionId, actions }: Bo
   return (
     <ScrollArea>
       <div className="bots-overview">
+        {warnings.length > 0 && (
+          <div className="bots-archive-warning">
+            <Notice tone="failed" icon="triangle-alert" title="部分 Bot 未能显示，原文件已保留" detail={`${warnings.join('。')}。`} />
+          </div>
+        )}
         <div className="bots-scene">
           <Button variant="primary" className="bots-create" onClick={actions.onCreate}><Icon name="plus" size={17} />新建 Bot</Button>
           <BotScene birds={birds} height={366} branchTop={226} birdScale={birds.length > 5 ? .95 : 1.16} showNames />

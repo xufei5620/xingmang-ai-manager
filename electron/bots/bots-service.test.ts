@@ -1386,6 +1386,28 @@ describe('failures', () => {
 })
 
 describe('what stays on disk and in the log', () => {
+  it('counts unreadable and newer archives separately without hiding healthy bots or leaking data', async () => {
+    const { companionId } = await planned()
+    await service.dispose()
+    const folder = path.join(kit.userData, 'companions/v1/xm-account/user-7')
+    const ids = ['10000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000002', '10000000-0000-4000-8000-000000000003']
+    const raw = ['', kit.storage.encryptString('损坏的私人记录').toString('base64'), kit.storage.encryptString(JSON.stringify({ version: 2, botId: ids[2] })).toString('base64')]
+    for (const [index, id] of ids.entries()) {
+      fs.mkdirSync(path.join(folder, id))
+      fs.writeFileSync(path.join(folder, id, 'bot.dat'), raw[index]!)
+    }
+    service = kit.createService()
+    const list = unwrap(await service.getOverview())
+    expect(list).toMatchObject({ companions: [{ companionId }], unreadable: 2, newerVersion: 1 })
+    expect(kit.logs.join()).toMatch(/2.*1/)
+    for (const detail of [kit.home, '私人记录', ...ids]) expect(kit.logs.join()).not.toContain(detail)
+    kit.signIn('8')
+    const other = unwrap(await service.getOverview())
+    expect(other.unreadable ?? 0).toBe(0)
+    expect(other.newerVersion ?? 0).toBe(0)
+    for (const [index, id] of ids.entries()) expect(fs.readFileSync(path.join(folder, id, 'bot.dat'), 'utf8')).toBe(raw[index])
+  })
+
   it('encrypts everything and logs no names', async () => {
     const detail = await planned()
     unwrap(await service.saveMemory({ companionId: detail.companionId, text: '老王的发票' }))
