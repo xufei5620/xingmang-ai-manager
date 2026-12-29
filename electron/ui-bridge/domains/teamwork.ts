@@ -22,7 +22,7 @@ const maximumTextLength = 20_000
 const maximumReasonLength = 2_000
 const permissionModes = new Set(CHAT_PERMISSION_MODES)
 const approvalChoices: ReadonlySet<TeamworkApprovalChoice> = new Set<TeamworkApprovalChoice>(['allow-once', 'deny', 'edit-copy'])
-const actionKinds: ReadonlySet<TeamworkTaskAction['kind']> = new Set<TeamworkTaskAction['kind']>(['switch-provider', 'resume', 'skip', 'accept', 'return', 'review-again'])
+const actionKinds: ReadonlySet<TeamworkTaskAction['kind']> = new Set<TeamworkTaskAction['kind']>(['switch-provider', 'resume', 'skip', 'accept', 'accept-without-note', 'return', 'review-again'])
 
 function readTarget(input: Record<string, unknown>): { readonly teamworkId: string; readonly revision: number } {
   return { teamworkId: requireIdentifier(input.teamworkId, '分工编号'), revision: requireSafeIntInRange(input.revision, '清单版本', 0, Number.MAX_SAFE_INTEGER) }

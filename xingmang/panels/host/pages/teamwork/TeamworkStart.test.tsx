@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import type { ChatProviderAvailability } from '../../../../core/chat-contract'
 import type { TeamworkListItem } from '../../../../core/teamwork-contract'
 import { emptyChatState, type ChatSession, type ChatSessionState } from '../../chat/chat-session'
-import { toComposerProvider } from '../../chat/provider-options'
+import { emptyChoice, toComposerProvider } from '../../chat/provider-options'
 import { createFakeProvider } from '../../fake-bridge'
 import { TeamworkStart } from './TeamworkStart'
 
@@ -45,6 +45,18 @@ describe('teamwork start', () => {
     const page = render({ homeMissing: [{ kind: 'attachment', name: '销售表.xlsx' }] })
     expect(page).toContain('附件“销售表.xlsx”没有保留')
     expect(page).toContain('知道了')
+  })
+
+  it('blocks sending until a missing folder is acknowledged or a chat finishes starting', () => {
+    const choices = { codex: { ...emptyChoice, modelId: 'codex-large', permissionMode: 'ask' } } as const
+    const disabled = /class="composer-send"[^>]*disabled/
+    expect(render({ choices })).not.toMatch(disabled)
+    const missing = render({ choices, homeMissing: [{ kind: 'folder', name: '工作' }] })
+    expect(missing).toContain('请先重新选择，不需要时可点“知道了”')
+    expect(missing).toMatch(disabled)
+    const busy = render({ choices, creating: true })
+    expect(busy).toContain('正在新建对话')
+    expect(busy).toMatch(disabled)
   })
 
   it('leads to the place where the chosen AI can be installed, and only when that helps', () => {

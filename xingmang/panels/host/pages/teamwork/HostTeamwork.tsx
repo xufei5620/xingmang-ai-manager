@@ -7,7 +7,9 @@ import { EmptyResult, ResultInFolder, UndoDialog } from '../../../pages/teamwork
 import { hasFileResult } from '../../../pages/teamwork/task-state'
 import { TeamworkPage } from '../../../pages/teamwork/TeamworkPage'
 import type { TeamworkTab } from '../../../pages/teamwork/types'
-import { Button } from '../../../ui/controls'
+import { Button, SettlingButton } from '../../../ui/controls'
+import { Dialog } from '../../../ui/Dialog'
+import { useSubmitOnceShown } from '../../../ui/use-submit-once'
 import { describeMissingProvider, resolveProviderLogo } from '../../chat/provider-options'
 import { copyText } from '../../settings/billing/copy'
 import type { HostPageProps } from '../define'
@@ -33,6 +35,20 @@ function ResultPicture({ session }: { session: TeamworkSession }) {
   return <img className="teamwork-result-picture" src={picture.url} width={picture.width} height={picture.height} alt="网页预览" onError={() => setPicture(null)} />
 }
 
+function AcceptWithoutNoteDialog({ title, onClose, onAccept }: { title: string; onClose(): void; onAccept(): void }) {
+  const guard = useSubmitOnceShown()
+  return (
+    <Dialog label="确认直接采用" width={420} className="teamwork-switch" onClose={onClose}>
+      <h2>直接采用「{title}」的当前结果？</h2>
+      <p>还有补充要求未落实。采用后，这一项不会再按这些要求修改。</p>
+      <div className="xm-dialog-actions">
+        <Button data-autofocus onClick={onClose}>取消</Button>
+        <SettlingButton guard={guard} variant="primary" onSubmit={onAccept}>忽略补充并采用</SettlingButton>
+      </div>
+    </Dialog>
+  )
+}
+
 export function HostTeamwork({ domains, openedId, back, platform, showToast, navigate }: HostPageProps<'teamwork' | 'taskRollback'>) {
   const session = useMemo(
     () => openedId === null ? null : createTeamworkSession({ domains, conversationId: openedId, notify: (text) => showToast({ text }) }),
@@ -41,6 +57,7 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
   const state = useSyncExternalStore(session?.subscribe ?? noSubscription, session?.getState ?? readNothing, session?.getState ?? readNothing)
   const [tab, setTab] = useState<TeamworkTab>()
   const [selectedTaskId, setSelectedTaskId] = useState<string>()
+  const [acceptance, setAcceptance] = useState<{ teamworkId: string; revision: number; taskId: string }>()
   const [, redraw] = useReducer((count: number) => count + 1, 0)
 
   useEffect(() => session?.start(), [session])
@@ -58,7 +75,11 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
     )
   }
 
-  const { teamworkId } = snapshot
+  const { teamworkId, revision } = snapshot
+  // 确认只对眼前的补充有效。换了分工或又来一条，不能替客户确认新的那一份。
+  const pending = acceptance?.teamworkId === teamworkId && acceptance.revision === revision
+    ? snapshot.tasks.find((task) => task.taskId === acceptance.taskId && task.hasPendingNote)
+    : undefined
   const drafts = teamworkDraftsOf(domains)
   const draft = drafts.read(openedId)
   const [question] = snapshot.questions
@@ -86,7 +107,8 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
     if (!command) return
     if (command.kind === 'recharge') navigate('recharge')
     else if (command.kind === 'approval') void session?.act(requestId, (_, api) => api.respondApproval({ teamworkId, approvalId: command.approvalId, choice: command.choice }))
-    else void session?.act(requestId, ({ revision }, api) => api.actOnTask({ teamworkId, revision, taskId: command.taskId, action: command.action }))
+    else if (command.action.kind === 'accept-without-note') setAcceptance({ teamworkId, revision, taskId: command.taskId })
+    else void session?.act(requestId, (_, api) => api.actOnTask({ teamworkId, revision, taskId: command.taskId, action: command.action }))
   }
 
   function changeProvider(taskId: string, providerId: string): void {
@@ -150,6 +172,16 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
         onUndo={() => void session.openUndo()}
         onRestore={findRestorable(rollback) === undefined ? undefined : () => void session.restore()}
       />
+      {pending && (
+        <AcceptWithoutNoteDialog
+          title={pending.title}
+          onClose={() => setAcceptance(undefined)}
+          onAccept={() => {
+            setAcceptance(undefined)
+            void session.act(`task-${pending.taskId}`, (_, api) => api.actOnTask({ teamworkId, revision, taskId: pending.taskId, action: { kind: 'accept-without-note' } }))
+          }}
+        />
+      )}
       {preview && (
         <UndoDialog
           key={preview.previewId}

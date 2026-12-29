@@ -126,7 +126,11 @@ export function buildWorkPrompt(team: StoredTeamwork, task: StoredTask, purpose:
   if (purpose === 'continue' && !fresh) parts.push('刚才中断了。先看文件现在什么样，从断开的地方接着做，不要从头再来。')
   if (purpose === 'continue' && fresh && task.returnReason) parts.push(material('上一次检查没有通过的原因', task.returnReason))
   if (purpose === 'rework') parts.push(material('检查没有通过的原因', task.returnReason ?? ''), '请按上面的原因修改，其余的不要动。')
-  if (purpose === 'note') parts.push(material('客户后来补充的', task.notes.join('\n')), '请按客户补充的调整，其余的不要动。')
+  if (purpose === 'note' || task.noteWaiting) {
+    // 新对话和从头重试时，describeTask 已把补充原文带上。
+    if (!fresh && purpose !== 'work') parts.push(material('客户后来补充的', task.notes.join('\n')))
+    parts.push('请一并落实客户的补充要求，其余的不要动。')
+  }
   parts.push(describeResultFormat(task, blockId))
   return { text: parts.join('\n\n'), contextOmitted: carried?.omitted ?? false }
 }

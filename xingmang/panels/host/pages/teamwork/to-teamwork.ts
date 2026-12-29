@@ -84,11 +84,11 @@ function listTaskOptions(task: StoredTask, snapshot: TeamworkSnapshot): Readonly
     ]
   }
   if (!decision) return []
-  if (phase === 'work') return [act('继续', { kind: 'resume' }), skip]
+  if (phase === 'work') return [act(decision.kind === 'file-conflict' ? '核对文件后继续' : '继续', { kind: 'resume' }), skip]
   const last = reviews.at(-1)
   const other = snapshot.providers.find(({ providerId, canReview, available }) => canReview && available && providerId !== task.providerId && providerId !== task.reviewerProviderId)
   return [
-    act('直接采用', { kind: 'accept' }),
+    act('直接采用', { kind: task.hasPendingNote ? 'accept-without-note' : 'accept' }),
     last?.verdict === 'returned' ? act('继续修改', { kind: 'return', reason: last.summary ?? '请按检查意见修改。' }) : act('重新检查', { kind: 'resume' }),
     ...other ? [act(`由 ${other.displayName} 检查`, { kind: 'review-again', providerId: other.providerId })] : [],
     skip,
@@ -103,7 +103,9 @@ function describeTrouble(task: StoredTask, name: string): Pick<TeamworkRequest, 
         : kind === 'model-unavailable' ? `${name} 的模型暂不可用` : `${name} 已中断`
     return { tone: 'error', title, detail: `「${task.title}」${customerMessage}` }
   }
-  return task.decision && { tone: 'ask', title: `「${task.title}」待处理`, detail: task.decision.customerMessage }
+  if (!task.decision) return null
+  const warning = task.phase === 'review' && task.hasPendingNote ? '还有补充要求未落实。' : ''
+  return { tone: 'ask', title: `「${task.title}」待处理`, detail: task.decision.customerMessage + warning }
 }
 
 export interface TaskRequest {
@@ -124,8 +126,11 @@ export function listRequests(snapshot: TeamworkSnapshot): ReadonlyArray<TaskRequ
     const trouble = describeTrouble(task, name)
     if (!trouble) return []
     const options = listTaskOptions(task, snapshot)
+    const promoteFirst = task.decision?.kind !== 'file-conflict'
     return [{
-      request: { ...trouble, id: `task-${task.taskId}`, providerId, actions: options.map(({ label }, index) => ({ id: String(index), label, variant: index === 0 ? 'primary' : index === options.length - 1 ? 'quiet' : 'plain' })) },
+      request: { ...trouble, id: `task-${task.taskId}`, providerId, actions: options.map(({ label }, index) => ({
+        id: String(index), label, variant: index === 0 && promoteFirst ? 'primary' : index === options.length - 1 ? 'quiet' : 'plain',
+      })) },
       commands: Object.fromEntries(options.map(({ command }, index) => [String(index), command])),
     }]
   })

@@ -70,6 +70,16 @@ const plan = { title: '周报', main: 1, tasks: [{ title: '甲', goal: '写', re
 const request = { clientRequestId: 'r', conversationId: 'c', projectId: 'picked', coordinatorProviderId: 'claude', permissionMode: 'ask', text: '写周报' } as const
 
 describe('teamwork domain', () => {
+  it('accepts the explicit pending-note confirmation only for a versioned task without extra input', () => {
+    const parse = teamworkDomain.methods.actOnTask.input
+    const action = { kind: 'accept-without-note' }
+    const target = { teamworkId: 't', taskId: 'a', revision: 3, action }
+    expect(parse(target)).toEqual(target)
+    expect(() => parse({ ...target, revision: undefined })).toThrow()
+    expect(() => parse({ ...target, action: { ...action, reason: '跳过' } })).toThrow()
+    expect(() => parse({ ...target, action: { ...action, providerId: 'codex' } })).toThrow()
+  })
+
   it('allows the customer to change only the coordinator when retrying a plan', () => {
     const parse = teamworkDomain.methods.regeneratePlan.input
     const target = { teamworkId: 't', revision: 3 }

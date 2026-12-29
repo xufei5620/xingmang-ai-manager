@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
-/** 让真分工页收到一次没列出清单的回复。所有发送都只记在本页。 */
-function installFailedPlanHost(refuseFirst = false) {
+/** 给真分工页一份待处理的记录。所有发送都只记在本页。 */
+function installTeamworkHost({ refuseFirst = false, pendingNote = false }) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '当前版本尚未接入' } })) })
@@ -18,8 +18,28 @@ function installFailedPlanHost(refuseFirst = false) {
   }
   window.planCalls = []
   window.readsAfterRefusal = 0
+  if (pendingNote) {
+    failed.status = 'awaiting-customer'
+    failed.tasks = [{
+      taskId: 'draft', title: '起草说明', stage: 1, providerId: 'codex', reviewerProviderId: 'grok',
+      phase: 'review', status: 'needs-decision', steps: [], customerNote: '补上日期', hasPendingNote: true,
+      reviews: [{ reviewId: 'check', reviewerProviderId: 'grok', verdict: 'failed', summary: '未能完整检查。' }],
+      decision: { kind: 'review-denied', customerMessage: '未能完整检查。' },
+    }]
+  }
   const teamwork = {
-    subscribe: quiet,
+    subscribe(listener) {
+      window.addTeamworkNote = () => {
+        failed.revision++
+        failed.tasks[0].customerNote = '补上地点'
+        listener({ type: 'teamwork-updated', snapshot: structuredClone(failed) })
+      }
+      return () => undefined
+    },
+    async actOnTask(input) {
+      window.planCalls.push(input)
+      return ok(structuredClone(failed))
+    },
     // 真桥返回的是副本。不能让服务端改名单时，页面没重读也能看见新选项。
     list: async () => ok([structuredClone(failed)]),
     getByConversation: async () => {
@@ -221,18 +241,47 @@ export default function register({ check, open, visit }) {
     assert.equal(await page.evaluate(() => window.appsHost.openedTeamwork), undefined)
   })
 
-  async function visitFailedPlan(page, shared, refuseFirst = false) {
+  async function visitTeamwork(page, shared, options = {}) {
     const origin = new URL(shared.url()).origin
     await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
-    await page.addInitScript(installFailedPlanHost, refuseFirst)
+    await page.addInitScript(installTeamworkHost, options)
     await visit(page, '/xingmang/panels/host/index.html', '.composer-model-bar .model')
   }
+
+  check('teamwork requires fresh confirmation before ignoring pending notes', async (shared) => {
+    await openTeamwork('多AI分工01_拆分任务')
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await visitTeamwork(page, shared, { pendingNote: true })
+      await page.locator('.xm-sidebar').getByRole('button', { name: '历史对话' }).click()
+      await page.locator('li.history-row').getByText('整理旅行照片').click()
+      const accept = page.getByRole('button', { name: '直接采用', exact: true })
+      const dialog = page.getByRole('dialog', { name: '确认直接采用' })
+      await accept.click()
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [])
+      await dialog.getByText(/补充要求/).waitFor()
+      await dialog.getByRole('button', { name: '取消' }).click()
+      await accept.click()
+      await dialog.waitFor()
+      await page.evaluate(() => window.addTeamworkNote())
+      await dialog.waitFor({ state: 'detached' })
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [])
+      await accept.click()
+      await dialog.getByRole('button', { name: '忽略补充并采用' }).dblclick()
+      await page.waitForFunction(() => window.planCalls.length > 0)
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [
+        { teamworkId: 'team', revision: 8, taskId: 'draft', action: { kind: 'accept-without-note' } },
+      ])
+    } finally {
+      await page.close()
+    }
+  })
 
   check('changing a failed plan coordinator sends nothing until an explicit retry and keeps the draft', async (shared) => {
     await openTeamwork('多AI分工01_拆分任务')
     const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
     try {
-      await visitFailedPlan(page, shared)
+      await visitTeamwork(page, shared)
       const home = page.getByRole('button', { name: '切换 AI，当前：Codex' })
       await home.click()
       const mode = page.getByRole('switch', { name: '多 AI 分工' })
@@ -275,7 +324,7 @@ export default function register({ check, open, visit }) {
     await openTeamwork('多AI分工01_拆分任务')
     const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
     try {
-      await visitFailedPlan(page, shared, true)
+      await visitTeamwork(page, shared, { refuseFirst: true })
       await page.locator('.xm-sidebar').getByRole('button', { name: '历史对话' }).click()
       await page.locator('li.history-row').getByText('整理旅行照片').click()
       const card = page.getByRole('region', { name: '任务清单生成失败' })

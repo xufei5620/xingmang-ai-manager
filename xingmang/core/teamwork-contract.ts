@@ -114,7 +114,7 @@ export interface TeamworkInterruption {
   readonly switchChoices: readonly TeamworkProviderChoice[]
 }
 
-export type TeamworkDecisionKind = 'rework-limit' | 'review-unreadable' | 'file-conflict' | 'session-lost' | 'backup-failed' | 'round-limit'
+export type TeamworkDecisionKind = 'rework-limit' | 'review-unreadable' | 'review-denied' | 'file-conflict' | 'session-lost' | 'backup-failed' | 'round-limit'
 
 export interface TeamworkTask {
   readonly taskId: string
@@ -138,6 +138,8 @@ export interface TeamworkTask {
   /** 有未获同意的操作时，文件实况优先于 AI 的说法。 */
   readonly executionNotice?: string
   readonly customerNote: string | null
+  /** 已经落实的补充仍留在记录里，只有未落实的才需要在直接采用前提醒。 */
+  readonly hasPendingNote?: boolean
   readonly reviews: readonly TeamworkReviewRound[]
   readonly interruption: TeamworkInterruption | null
   readonly decision: { readonly kind: TeamworkDecisionKind; readonly customerMessage: string } | null
@@ -263,6 +265,7 @@ export type TeamworkTaskAction =
   | { readonly kind: 'resume' }
   | { readonly kind: 'skip' }
   | { readonly kind: 'accept' }
+  | { readonly kind: 'accept-without-note' }
   | { readonly kind: 'return'; readonly reason: string }
   | { readonly kind: 'review-again'; readonly providerId: string }
 
