@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useLayoutEffect, useState } from 'react'
 import type { TeamworkListItem } from '../../../../core/teamwork-contract'
 import type { OpenFeatures } from '../../../app/features'
 import { PageHeader } from '../../../app/PageHeader'
@@ -50,6 +50,7 @@ export function TeamworkStart({ chat, state, entrance, back, onOpenAgents }: Tea
   const { providerId, choose, recent } = useTeamworkCoordinator(chat, state, entrance.items)
   const { starting, recovery } = useTeamworkCreation(entrance.starter, 'teamwork', entrance.open)
   const [now] = useState(() => new Date())
+  useLayoutEffect(() => chat.leaveProject(), [chat])
   const provider = providers.find(({ id }) => id === providerId) ?? describeMissingProvider(providerId)
   const missing = describeMissing(state.homeMissing)
 

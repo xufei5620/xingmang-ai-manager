@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import '../styles/index.css'
 import type { AgentsSnapshot, AgentToolId } from '../../core/agents-contract'
 import type { UiAccessChangedEvent } from '../../core/access-contract'
-import type { ChatConversationDetail, ChatConversationStatus, ChatConversationSummary, ChatDraft, ChatListProjectsInput, ChatMarkReadInput, ChatProviderOption, ChatSaveDraftInput, ChatSendMessageInput, ChatUpdateProjectInput } from '../../core/index'
+import type { ChatConversationDetail, ChatConversationStatus, ChatConversationSummary, ChatDraft, ChatListProjectsInput, ChatMarkReadInput, ChatProviderOption, ChatSaveDraftInput, ChatOpenProjectFolderInput, ChatSendMessageInput, ChatToolColumnPreferences, ChatUpdateProjectInput, ChatUpdateToolColumnPreferencesInput } from '../../core/index'
 import { applyChatProjectUpdate, buildChatProjectPage, groupChatProjects, type ChatProjectPreference } from '../../core/chat-contract'
 import type { FeatureId } from '../app/features'
 import { sampleTalks, toolNow, type SampleToolId } from '../fixtures/tool-talks'
@@ -26,13 +26,15 @@ declare global {
       refuseSkills: boolean
       /** 发送时主程序说没发出去。 */
       refuseSend: boolean
+      /** 发送时主程序说这段对话里的图片或内容太多，再也发不出去。 */
+      refuseTooMuch: boolean
       disabledChatKey: boolean
       /** 新建对话时主程序先不回话，叫它才回。 */
       holdCreate: boolean
       releaseCreate(): void
       /** 主程序还没回话。放开以前，正在发的那一句停在那里。 */
       holdSend: boolean
-      /** 这个名字的文件夹在电脑上被移走了，里面的旧对话发不出去。 */
+      /** 这个名字的文件夹在电脑上被移走了，里面的旧对话发不出去，现在用着它的项目也不可用。 */
       goneFolder: string | null
       /** 读一个工具的对话名单时主程序说读不出来。地址里写 `lists=refused` 就一打开就是这样。 */
       refuseLists: boolean
@@ -111,8 +113,19 @@ function listSamples(): ReadonlyArray<Sample> {
   })
 }
 
+/** 地址里写 `twins=1` 时，另有一个同名的项目，在别的文件夹底下。 */
+function listTwins(): ReadonlyArray<ChatConversationDetail> {
+  if (!new URLSearchParams(location.search).has('twins')) return []
+  return ['核对去年的进货单', '导出去年的供应商'].map((title, index) => createFakeConversation(`codex-twin-${index}`, {
+    title,
+    updatedAt: new Date(Date.now() - (index + 1) * 60_000).toISOString(),
+    projectFolder: { folderId: `folder-twin-${index}~2025 年归档`, displayName: '进货表整理', isDefaultWorkspace: false },
+    messages: [createFakeMessage(`ask-twin-${index}`, `twin-${index}`, 'user', title), createFakeMessage(`answer-twin-${index}`, `twin-${index}`, 'assistant', '已完成')],
+  }))
+}
+
 function loadConversations() {
-  return new Map(readStored<Array<[string, ChatConversationDetail]>>(`conversations:${person}`, listSamples().map(({ detail }) => [detail.conversationId, detail])))
+  return new Map(readStored<Array<[string, ChatConversationDetail]>>(`conversations:${person}`, [...listSamples().map(({ detail }) => detail), ...listTwins()].map((detail) => [detail.conversationId, detail])))
 }
 
 function loadStatuses() {
@@ -128,8 +141,23 @@ function keepStatus(id: string, change: Partial<TalkStatus>) {
   fake.emit.chat({ type: 'conversation-status-changed', sessionRevision: revision, conversationId: id })
 }
 
+/** 编号里 `~` 后面的是上一层文件夹，平常都在“工作”底下。 */
 function projectIdOf({ projectFolder }: Pick<ChatConversationSummary, 'projectFolder'>): string {
-  return projectFolder.isDefaultWorkspace ? 'loose' : `project-${projectFolder.displayName}`
+  const parent = projectFolder.folderId.split('~')[1]
+  return projectFolder.isDefaultWorkspace ? 'loose' : `project-${projectFolder.displayName}${parent === undefined ? '' : `~${parent}`}`
+}
+
+function parentNameOf(projectId: string): string {
+  return projectId.split('~')[1] ?? '工作'
+}
+
+/** 项目现在用着的文件夹。重新选过的是新选的那个，不是旧对话里的。 */
+function findProjectFolder(projectId: string) {
+  const settings = readProjectSettings()
+  const first = groupChatProjects([...conversations.values()], projectIdOf, settings).get(projectId)?.[0]
+  if (!first || first.projectFolder.isDefaultWorkspace) return null
+  const displayName = settings[projectId]?.linked?.displayName ?? first.projectFolder.displayName
+  return displayName === window.homeHost.goneFolder ? null : { ...first.projectFolder, displayName }
 }
 
 function readProjectSettings() {
@@ -207,7 +235,7 @@ const fake = createFakeBridge({
       const items = [...conversations.values()].filter((detail) => providerId === undefined || detail.providerId === providerId)
       return ok({ items: items.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)), nextCursor: null })
     },
-    listProjects: async (input: ChatListProjectsInput = {}) => ok(buildChatProjectPage([...conversations.values()], input, projectIdOf, readProjectSettings())),
+    listProjects: async (input: ChatListProjectsInput = {}) => ok(buildChatProjectPage([...conversations.values()], input, projectIdOf, readProjectSettings(), parentNameOf)),
     async getConversationStatus() {
       if (window.homeHost.refuseStatus) return refused('CONVERSATION_RECORDS_UNREADABLE', '对话状态读不出来')
       const items = [...conversations.values()].map(({ conversationId, providerId }) => {
@@ -256,18 +284,37 @@ const fake = createFakeBridge({
       calls.push(['select-folder', {}])
       return ok({ canceled: false, folder: { folderId: 'folder-1', displayName: '网店', isDefaultWorkspace: false } })
     },
-    async openProjectFolder(input: { readonly folderId: string }) {
+    async getProjectFolderStatus({ projectId }: { readonly projectId: string }) {
+      calls.push(['folder-status', { projectId }])
+      return ok({ available: findProjectFolder(projectId) !== null })
+    },
+    async getToolColumnPreferences({ providerId }: { readonly providerId: string }) {
+      return ok(readStored<Record<string, ChatToolColumnPreferences>>(`columns:${person}`, {})[providerId] ?? { collapsed: false, order: 'project' })
+    },
+    async updateToolColumnPreferences({ providerId, ...change }: ChatUpdateToolColumnPreferencesInput) {
+      calls.push(['column', { providerId, ...change }])
+      const saved = readStored<Record<string, ChatToolColumnPreferences>>(`columns:${person}`, {})
+      const next = { ...(saved[providerId] ?? { collapsed: false, order: 'project' as const }), ...change }
+      writeStored(`columns:${person}`, { ...saved, [providerId]: next })
+      return ok(next)
+    },
+    async openProjectFolder(input: ChatOpenProjectFolderInput) {
       calls.push(['open-folder', input])
       const { folderProblem } = window.homeHost
+      if (input.projectId !== undefined && !findProjectFolder(input.projectId)) return refused('PROJECT_FOLDER_NOT_FOUND', '无法确认项目文件夹，请重新选择。')
       return folderProblem === null ? ok({ opened: true }) : refused('PROJECT_FOLDER_NOT_FOUND', folderProblem)
     },
-    async createConversation(input: { readonly providerId: string; readonly title?: string; readonly projectFolderId?: string }) {
+    async createConversation(input: { readonly providerId: string; readonly title?: string; readonly projectFolderId?: string; readonly projectId?: string }) {
       calls.push(['create', input])
       if (window.homeHost.holdCreate) await new Promise<void>((resolve) => { window.homeHost.releaseCreate = resolve })
-      const { providerId, title = '新对话', projectFolderId } = input
+      const { providerId, title = '新对话', projectFolderId, projectId } = input
+      if (projectId !== undefined && projectFolderId !== undefined) return refused('INVALID_INPUT', '操作未完成，请重试。')
+      const inProject = projectId === undefined ? undefined : findProjectFolder(projectId)
+      if (inProject === null) return refused('PROJECT_FOLDER_NOT_FOUND', '无法确认项目文件夹，请重新选择。')
       const now = new Date().toISOString()
       const detail = createFakeConversation(`chat-${conversations.size + 1}`, {
         providerId, title, createdAt: now, updatedAt: now,
+        ...(inProject && { projectFolder: inProject }),
         ...(projectFolderId === undefined ? {} : { projectFolder: { folderId: projectFolderId, displayName: projectFolderId.startsWith('folder-1') ? '网店' : projectFolderId.slice('folder-'.length), isDefaultWorkspace: false } }),
       })
       keepConversation(detail)
@@ -294,6 +341,7 @@ const fake = createFakeBridge({
       const { goneFolder, refuseSend } = window.homeHost
       if (window.homeHost.disabledChatKey) return refused('TOOL_NOT_CONFIGURED', '对话用的 API Key 被你停用了')
       if (goneFolder !== null && conversations.get(input.conversationId)?.projectFolder.displayName === goneFolder) return refused('PROJECT_FOLDER_NOT_FOUND', '找不到这段对话的项目文件夹，可能已改名、移走或删除。请恢复原来的文件夹，或新建对话。')
+      if (window.homeHost.refuseTooMuch) return refused('ATTACHMENT_LIMIT_EXCEEDED', '这个对话里的图片或内容太多')
       if (refuseSend) return refused('SERVER_ERROR', '消息没有发送，请重试')
       if (input.skillIds?.length && window.homeHost.refuseSkills) return refused('SKILL_UNAVAILABLE', '没有找到所选的技能，可能已被移除、停用或改名。')
       return answer(input)
@@ -348,6 +396,7 @@ window.homeHost = {
   folderProblem: null,
   refuseSkills: false,
   refuseSend: false,
+  refuseTooMuch: false,
   disabledChatKey: false,
   holdCreate: false,
   releaseCreate: () => undefined,

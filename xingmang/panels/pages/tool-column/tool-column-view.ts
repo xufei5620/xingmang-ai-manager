@@ -48,6 +48,11 @@ export function findConversation(list: ToolConversations, found: ReadonlyArray<T
   return [...listed, ...found].find((conversation) => conversation.id === id)
 }
 
+/** 只能写一个名字的地方：有同名的，带上上一层文件夹。 */
+export function nameProject({ name, parentName }: Pick<ToolProject, 'name' | 'parentName'>): string {
+  return parentName === undefined ? name : `${name}（${parentName}）`
+}
+
 export interface OpenedProjects {
   /** 上一次照着谁展开的。它没变就不动，客户自己收起来的不会又弹开。 */
   readonly place: string

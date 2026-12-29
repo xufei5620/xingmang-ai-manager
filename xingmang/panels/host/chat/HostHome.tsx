@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useLayoutEffect, useState } from 'react'
 import type { AgentToolId } from '../../../core/agents-contract'
 import type { TeamworkListItem } from '../../../core/teamwork-contract'
 import type { OpenFeatures } from '../../app/features'
@@ -59,6 +59,7 @@ function doNothing() {}
 export function HostHome({ chat, state, firstRun, platform, openFeatures, offline, teamworks, startTeamwork, teamworkStarter, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onOpenAgents, onOpenSkills, onNotify }: HostHomeProps) {
   const [now] = useState(() => new Date())
   useFreshSkills(chat, null)
+  useLayoutEffect(() => chat.leaveProject(), [chat])
   const { catalog, choices, notices, homeText, homeAttachments, creating, folders, folderId } = state
   const providers = firstRun ? state.providers.map((each) => markUnfinishedInstall(firstRun, each)) : state.providers
   const [teamworkEnabled, setTeamworkEnabled] = useState(() => teamworkStarter?.isHomeTeamworkEnabled() ?? false)

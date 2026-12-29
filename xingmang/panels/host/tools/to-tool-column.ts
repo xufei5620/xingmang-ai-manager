@@ -1,7 +1,8 @@
 import type { ChatConversationSummary, ChatProjectSummary } from '../../../core/index'
 import { describeStatus } from '../../pages/history/history-list'
 import type { ComposerProvider } from '../../pages/home/types'
-import type { ColumnTool, ToolConversation, ToolConversations } from '../../pages/tool-column/types'
+import { nameProject } from '../../pages/tool-column/tool-column-view'
+import type { ColumnTool, ToolConversation, ToolConversations, ToolProject } from '../../pages/tool-column/types'
 import { mostUrgent, type MarkStatus } from '../../ui/marks'
 import { nothingKnown, type TalkStatuses } from './talk-status'
 import type { ToolList, ToolListsState } from './tool-lists'
@@ -18,6 +19,11 @@ function mapProjects({ projects }: ToolList): ReadonlyMap<string, ChatProjectSum
   return new Map(projects.flatMap((project) => project.conversationIds.map((id) => [id, project] as const)))
 }
 
+/** 只写一个名字的地方用它：有同名的，带上上一层文件夹才分得清。 */
+export function nameOfProject({ displayName, parentName }: ChatProjectSummary): string {
+  return nameProject({ name: displayName, parentName })
+}
+
 /** 客户给项目改过名的，到处都写改过的那个。原版开没开着、看没看过，主程序说准了才标。 */
 function toToolConversation(summary: ChatConversationSummary, project: ChatProjectSummary | undefined, statuses: TalkStatuses): ToolConversation {
   const { conversationId, title, updatedAt, projectFolder } = summary
@@ -29,7 +35,7 @@ function toToolConversation(summary: ChatConversationSummary, project: ChatProje
     openInNativeApp: known?.nativeState === 'open',
     unread: known?.unread === true,
     updatedAt,
-    projectName: projectFolder.isDefaultWorkspace ? undefined : project?.displayName ?? projectFolder.displayName,
+    projectName: projectFolder.isDefaultWorkspace ? undefined : project ? nameOfProject(project) : projectFolder.displayName,
   }
 }
 
@@ -59,18 +65,10 @@ function spareGroupId(projects: ToolList['projects'], { projectFolder }: ChatCon
 }
 
 /**
- * 这一条的文件夹不在了，项目现在的那个还在：比它晚建的已经用着另一个文件夹。
- * 主程序不说项目现在用哪个文件夹，这里只能按名字认；换到同名文件夹的认不出来。
- */
-function isLeftBehind(stranded: ChatConversationSummary, members: ReadonlyArray<ChatConversationSummary>): boolean {
-  return members.some(({ createdAt, projectFolder }) => createdAt > stranded.createdAt && projectFolder.displayName !== stranded.projectFolder.displayName)
-}
-
-/**
  * 给的已经是最近用过的在前，项目的先后就是第一次碰到它的先后，置顶的排在最前面。
- * `strandedIds` 是发送时才知道文件夹不在了的那几条。没选过文件夹的那一组不是哪个项目，不写它不存在。
+ * `folders` 是查过的项目，现在的文件夹用不用得了；没查过的不写不可用。
  */
-export function toToolConversations(list: ToolList, recentCount: number, strandedIds: ReadonlySet<string> = new Set(), statuses = nothingKnown): ToolConversations {
+export function toToolConversations(list: ToolList, recentCount: number, folders: ReadonlyMap<string, boolean> = new Map(), statuses = nothingKnown): ToolConversations {
   const { status, projects, problem } = list
   if (status === 'loading') return { status }
   if (status === 'failed') return { status, problem }
@@ -78,24 +76,28 @@ export function toToolConversations(list: ToolList, recentCount: number, strande
   const conversations = list.conversations.filter((summary) => isListed(list, summary))
   const recent = conversations.filter(({ pinned }) => !pinned)
   const draw = (summary: ChatConversationSummary) => toToolConversation(summary, projectOf.get(summary.conversationId), statuses)
-  const groupIdOf = (summary: ChatConversationSummary) => projectOf.get(summary.conversationId)?.projectId ?? spareGroupId(projects, summary)
-  const groups = new Map<string, { id: string; name: string; loose: boolean; pinned: boolean; conversations: ToolConversation[] }>()
+  const groups = new Map<string, Omit<ToolProject, 'conversations' | 'total'> & { conversations: ToolConversation[] }>()
   for (const summary of recent) {
     const { projectFolder } = summary
     const project = projectOf.get(summary.conversationId)
-    const id = groupIdOf(summary)
+    const id = project?.projectId ?? spareGroupId(projects, summary)
     const group = groups.get(id)
     if (group) group.conversations.push(draw(summary))
     else {
       const loose = project?.isDefaultWorkspace ?? projectFolder.isDefaultWorkspace
-      groups.set(id, { id, name: loose ? looseProjectName : project?.displayName ?? projectFolder.displayName, loose, pinned: project?.pinned ?? false, conversations: [draw(summary)] })
+      groups.set(id, {
+        id,
+        name: loose ? looseProjectName : project?.displayName ?? projectFolder.displayName,
+        parentName: project?.parentName,
+        loose,
+        unsorted: project === undefined,
+        missing: !loose && folders.get(id) === false,
+        pinned: project?.pinned ?? false,
+        conversations: [draw(summary)],
+      })
     }
   }
-  const missingIds = new Set(recent.filter(({ conversationId, projectFolder }) => strandedIds.has(conversationId) && !projectFolder.isDefaultWorkspace).flatMap((stranded) => {
-    const id = groupIdOf(stranded)
-    return isLeftBehind(stranded, conversations.filter((summary) => groupIdOf(summary) === id)) ? [] : [id]
-  }))
-  const ordered = [...groups.values()].map((group) => ({ ...group, total: group.conversations.length, missing: missingIds.has(group.id) }))
+  const ordered = [...groups.values()].map((group) => ({ ...group, total: group.conversations.length }))
   return {
     status,
     problem,
@@ -125,8 +127,20 @@ export function findSummary(lists: ToolListsState | undefined, conversationId: s
   return Object.values(lists ?? {}).flatMap(({ conversations }) => conversations).find((summary) => summary.conversationId === conversationId)
 }
 
+function listProjects(lists: ToolListsState | undefined): ReadonlyArray<ChatProjectSummary> {
+  return Object.values(lists ?? {}).flatMap(({ projects }) => projects)
+}
+
 export function findProject(lists: ToolListsState | undefined, conversationId: string): ChatProjectSummary | undefined {
-  return Object.values(lists ?? {}).flatMap(({ projects }) => projects).find(({ conversationIds }) => conversationIds.includes(conversationId))
+  return listProjects(lists).find(({ conversationIds }) => conversationIds.includes(conversationId))
+}
+
+/** 能在里面新建、能打开文件夹的真项目。没选过文件夹的那一组、归组没读到的都不是。 */
+export function findRealProject(lists: ToolListsState | undefined, projectId: string, providerId?: string): ChatProjectSummary | undefined {
+  // 同一个项目在这一栏可能要带上一级文件夹才能分清，在另一栏却不用。
+  const matches = (project: ChatProjectSummary) => project.projectId === projectId && !project.isDefaultWorkspace
+  const local = providerId === undefined ? undefined : lists?.[providerId]?.projects.find(matches)
+  return local ?? listProjects(lists).find(matches)
 }
 
 /** 这条对话在左栏的哪一组里，跟 `toToolConversations` 分出来的编号是同一个。 */
@@ -139,5 +153,5 @@ export function findGroupId(lists: ToolListsState | undefined, summary: ChatConv
  * 没选过文件夹的那一组不是项目，归组没读到的不知道是哪个项目，都没有。
  */
 export function listProjectConversations(lists: ToolListsState | undefined, groupId: string): ReadonlyArray<string> {
-  return Object.values(lists ?? {}).flatMap(({ projects }) => projects).filter(({ projectId, isDefaultWorkspace }) => projectId === groupId && !isDefaultWorkspace).flatMap(({ conversationIds }) => conversationIds)
+  return listProjects(lists).filter(({ projectId, isDefaultWorkspace }) => projectId === groupId && !isDefaultWorkspace).flatMap(({ conversationIds }) => conversationIds)
 }

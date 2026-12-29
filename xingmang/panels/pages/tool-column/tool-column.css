@@ -38,6 +38,10 @@
 .tool-talk:is(:hover, .selected, .menu-open) .tool-talk-open { color: var(--ink); }
 .tool-talk.selected .tool-talk-open { font-weight: 600; }
 .tool-label { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 同名的靠上一层文件夹分清，名称再长也要给它留位置。 */
+.tool-label.with-parent { display: flex; align-items: baseline; gap: 7px; }
+.tool-label.with-parent > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.tool-label.with-parent small { flex: 0 0 auto; max-width: 45%; font-size: 13px; font-weight: 400; color: var(--ink-3); }
 .tool-project-icon { width: 16px; height: 16px; position: relative; color: var(--ink-2); flex: none; }
 .tool-project-icon svg { position: absolute; left: 0; top: 0; transition: opacity .12s, rotate .2s; }
 .tool-project-icon .arrow { left: 1px; top: 1px; opacity: 0; }
@@ -86,6 +90,7 @@
 .tool-start-folder:is(:hover, [aria-expanded='true']) { background: var(--fill); color: var(--ink); }
 .tool-start-folder span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tool-start-folder svg { flex: none; }
+.tool-start-folder em { font-style: normal; color: var(--gold); flex: none; }
 
 @media (max-height: 699px) { .tool-switcher { margin-bottom: 4px; } .xm-column.tool-column > .xm-nav-item { height: 34px; } .tool-column-heading { margin-top: 4px; } }
 @media (prefers-reduced-motion: reduce) { .tool-reading svg { animation: none; } }

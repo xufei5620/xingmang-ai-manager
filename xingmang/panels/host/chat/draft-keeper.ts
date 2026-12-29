@@ -77,8 +77,9 @@ function toWords(text: string, extras: DraftExtras): Words {
   return extras.length === 0 ? { text } : { text, extras }
 }
 
-function homeWordsOf({ homeText, homeMissing, homeAttachments, homeSkills, folders, folderId }: ChatSessionState): Words {
-  const folderName = folders.find(({ id }) => id === folderId)?.name
+function homeWordsOf({ homeText, homeMissing, homeAttachments, homeSkills, folders, folderId, startProject }: ChatSessionState): Words {
+  // 新建时项目是替客户放好的，一个字没写就不用记，下次打开也不用说少了它。
+  const folderName = startProject ? homeText.trim() === '' ? undefined : startProject.name : folders.find(({ id }) => id === folderId)?.name
   return toWords(homeText, joinExtras(homeMissing, toExtras(homeAttachments, homeSkills, folderName)))
 }
 
