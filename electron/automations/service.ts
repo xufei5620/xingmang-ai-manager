@@ -47,8 +47,16 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
     return session
   }
 
-  async function answer<T>(work: (current: AutomationSession) => Promise<T>): Promise<UiResult<T, AutomationErrorCode>> {
+  async function answer<T>(
+    work: (current: AutomationSession) => Promise<T>, options?: { waitForSwitch: boolean },
+  ): Promise<UiResult<T, AutomationErrorCode>> {
     try {
+      // 登录已切好，旧任务可能还在写盘。只让概览等这一次切换，绝不把操作带到下一个账号。
+      if (options?.waitForSwitch && target && !session) {
+        const own = switchCount
+        await switching
+        if (own !== switchCount) throw new AutomationError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试。')
+      }
       const current = requireSession()
       const data = await work(current)
       if (session !== current) throw new AutomationError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试。')
@@ -125,10 +133,15 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
     const closing = previous?.close(cause).catch(environment.onError)
     switching = switching.then(() => closing).then(async () => {
       if (previous && cause.reason === 'app-restarted') suspended = previous
-      // 退出被撤回时，先写完仍在收尾的回执再读盘。切换账号或真的退出时不留订阅。
-      if (suspended && (disposed || target || cause.reason !== 'app-restarted')) {
-        await suspended.disconnect()
-        suspended = null
+      if (suspended) {
+        // 取消退出可能已经排在后面。只把原登录还在等的回执交给同一次登录。
+        if (!disposed && cause.reason === 'app-restarted') return
+        const original = suspended.getLease()
+        if (disposed || own !== switchCount || !target || target.siteId !== original.siteId || target.userId !== original.userId
+          || target.sessionRevision !== original.sessionRevision || expiredOwners.has(realmOwnerKey(suspended.owner))) {
+          await suspended.disconnect()
+          suspended = null
+        }
       }
       // 旧的收好才开新的：换回同一个账号时，两份同时写一个文件会互相盖掉。
       if (disposed || !target || own !== switchCount) return
@@ -137,7 +150,8 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
       const current = createAutomationSession(environment, owner, target, announceChange, expiredOwners.has(key) ? () => {
         // 旧会话的写入可能晚于下一次过期，不能抹掉新标记。
         if (session === current) expiredOwners.delete(key)
-      } : undefined)
+      } : undefined, suspended)
+      suspended = null
       session = current
       announceChange()
     })
@@ -150,7 +164,7 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
       // 先把看得到的给出去，不让页面等着；问出来有变化时再报一次。
       void current.refresh().catch(environment.onError)
       return overview
-    }),
+    }, { waitForSwitch: true }),
     startOver: () => answer(async (current) => {
       await current.startOver()
       return buildOverview(current)
