@@ -1918,7 +1918,7 @@ describe('teamwork interruptions', () => {
     first.fail('insufficient-balance', false)
     const broken = await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
     expect(broken.tasks[0].interruption).toMatchObject({
-      kind: 'insufficient-balance', allowTopup: false, hasProgress: false, customerMessage: '所选 AI 的余额不足，请检查扣费方式或换一个 AI。',
+      kind: 'insufficient-balance', allowTopup: false, hasProgress: false, customerMessage: '所选 AI 的余额不足，请检查扣费顺序或换一个 AI。',
     })
     expect(broken.tasks[0].interruption?.switchChoices.map(({ providerId }) => providerId)).toEqual(['claude', 'deepseek'])
     second.finish({ summary: '好了' })
@@ -1932,7 +1932,7 @@ describe('teamwork interruptions', () => {
     world.control.providers = providers.map((provider) => ({ ...provider, billingSource: 'official-account' }))
     world.control.send = () => ({ outcome: 'not-sent', failure: 'insufficient-balance' })
     const failed = await prepare(world)
-    expect(failed.startBlockedReason).toBe('所选 AI 的余额不足，请检查扣费方式后重新生成任务清单。')
+    expect(failed.startBlockedReason).toBe('所选 AI 的余额不足，请检查扣费顺序后重新生成任务清单。')
     world.control.send = null
     const { teamworkId } = failed
     unwrap(await world.domain.regeneratePlan({ teamworkId, revision: failed.revision }))
@@ -1942,7 +1942,7 @@ describe('teamwork interruptions', () => {
     world.control.send = () => ({ outcome: 'not-sent', failure: 'insufficient-balance' })
     unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'again', text: '能说明一下吗' }))
     const blocked = await until(world, ({ coordinatorBusy }) => !coordinatorBusy)
-    expect(blocked.entries.at(-1)).toMatchObject({ kind: 'notice', text: '主 AI 的余额不足，请检查扣费方式后重新发送。' })
+    expect(blocked.entries.at(-1)).toMatchObject({ kind: 'notice', text: '主 AI 的余额不足，请检查扣费顺序后重新发送。' })
   })
 
   it('keeps accepted work and holds only new rounds paid from the depleted balance', async () => {

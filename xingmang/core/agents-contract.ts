@@ -73,7 +73,7 @@ export type AgentSourceId = 'account' | 'official' | 'customer-own-credential'
 
 export interface AgentToolSnapshot {
   readonly id: AgentToolId
-  /** 这台电脑没有适配的桌面版，仍可用对应的命令行版。 */
+  /** 这台电脑没有适配的桌面端，仍可用对应的命令行版。 */
   readonly desktopUnsupported?: true
   readonly status: AgentToolStatus
   readonly sources: readonly AgentSourceId[]
@@ -109,7 +109,7 @@ export interface AgentToolInput {
 }
 
 export interface AgentLaunchInput extends AgentToolInput {
-  /** 仅 Codex、Claude Code、DeepSeek 命令行版和 Codex 桌面端，DeepSeek 桌面版只管打开。由主进程按当前账号和对话查项目，不收路径。 */
+  /** 仅 Codex、Claude Code、DeepSeek 命令行版和 Codex 桌面端，DeepSeek 桌面端只管打开。由主进程按当前账号和对话查项目，不收路径。 */
   readonly conversationId?: string
 }
 
@@ -180,7 +180,7 @@ export interface AgentsDomainService {
   reinstall(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /** 只卸程序，工具的配置和历史对话留在本机。 */
   uninstall(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
-  /** 从对话打开时跟随它的项目。没有指定项目时，桌面版交给系统打开，命令行版在选定的项目文件夹里打开。 */
+  /** 从对话打开时跟随它的项目。没有指定项目时，桌面端交给系统打开，命令行版在选定的项目文件夹里打开。 */
   launch(input: AgentLaunchInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /** 换之前先备份，换不成退回原样。 */
   setSource(input: AgentSetSourceInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>

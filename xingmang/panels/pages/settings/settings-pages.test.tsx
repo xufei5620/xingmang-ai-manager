@@ -38,6 +38,15 @@ describe('update actions', () => {
     expect(html).not.toMatch(/最新版本|待检查更新|自动下载更新/)
   })
 
+  it('asks the customer to let work finish before restarting instead of promising to preserve running tasks', () => {
+    const html = renderToStaticMarkup(<UpdatePage state={{ status: 'ready', version: '1.0.1' }} currentVersion="1.0.0" dark={false} releases={[]}
+      downloadAutomatically runningTaskCount={1} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
+    expect(html).toContain('历史对话会保留')
+    expect(html).toContain('请先等任务完成')
+    expect(html).not.toContain('任务与对话会保留')
+    expect(html).toContain('>重启更新</button>')
+  })
+
   it('explains why automatic updates are paused, without hiding the manual check', () => {
     const html = drawPaused({ status: 'current' })
     expect(html).toContain('已暂停自动更新')
@@ -179,13 +188,21 @@ function drawData(change: Partial<Parameters<typeof DataPage>[0]> = {}): string 
 }
 
 describe('settings pages', () => {
-  it('explains which two existing switches control automatic problem reports', () => {
-    const html = drawData({ sendErrorReports: true, shareUsageStatistics: true })
-    expect(html).toContain('两项都打开时才自动发送问题编号和检查结果，关闭任意一项即可停止。')
-    expect(html).toContain('出了问题时，星芒会自动把原因报给我们，方便尽快修好。会发送：哪一步没成、错误编号、日期和次数、当时的检查结果、星芒版本和系统；每天的匿名统计里也会带上错误编号和次数。不发送对话、文件、账号和 API Key。')
+  it.each([
+    [true, true, '两项均已开启'],
+    [true, false, '仅开启了自动发送错误报告'],
+    [false, true, '仅开启了匿名使用统计'],
+    [false, false, '两项均已关闭'],
+  ] as const)('distinguishes each privacy switch from the shared problem details when errors=%s and usage=%s', (sendErrorReports, shareUsageStatistics, status) => {
+    const html = drawData({ sendErrorReports, shareUsageStatistics })
+    expect(html).toContain(`role="status">${status}</span>`)
+    expect(html).toContain('星芒崩溃或卡顿时发送错误报告。关闭后不再发送这类报告。')
+    expect(html).toContain('每天发送匿名统计，包括星芒版本、系统、已安装的工具、安装和更新结果、卡顿次数等。关闭后不再发送这些统计。')
+    expect(html).toContain('两项都打开时，星芒才会在出错时自动发送问题编号和检查结果')
+    expect(html).toContain('要停止发送所有错误报告和匿名使用统计，请同时关闭以上两项。')
+    expect(html).toContain('不含对话、文件、账号和 API Key')
+    expect(html).not.toMatch(/关闭任意一项即可停止|问题自动上报已关闭/)
     expect(html.match(/role="switch"/g)).toHaveLength(2)
-    expect(drawData({ sendErrorReports: true })).toContain('问题自动上报已关闭')
-    expect(drawData({ shareUsageStatistics: true })).toContain('问题自动上报已关闭')
   })
 
   it('does not treat an unavailable usage preference as a working on switch', () => {
@@ -193,6 +210,7 @@ describe('settings pages', () => {
     expect(html).toContain('暂时读不到匿名使用统计设置')
     expect(html).not.toContain('aria-label="匿名使用统计"')
     expect(html).toContain('aria-label="自动发送错误报告"')
+    expect(html).toContain('不含对话、文件、账号和 API Key')
   })
 
   it('never shows a fallback value as a readable error reporting preference', () => {
@@ -201,22 +219,23 @@ describe('settings pages', () => {
       expect(html).not.toContain('aria-label="自动发送错误报告"')
       expect(html.includes('aria-label="匿名使用统计"')).toBe(!usageUnavailable)
       expect(html).toContain('暂时读不到')
-      expect(html).toContain('设置恢复前不会自动发送问题报告。')
-      expect(html).not.toContain('问题自动上报已关闭')
+      expect(html).toContain('设置恢复前不会发送问题编号和检查结果。')
+      expect(html).toContain('不含对话、文件、账号和 API Key')
+      expect(html).not.toMatch(/两项均已|仅开启了/)
     }
   })
 
   it.each(['sendErrorReports', 'shareUsageStatistics'] as const)('waits for confirmation before saying reporting is off while saving %s', (key) => {
     const html = drawData({ savingPrivacy: [key] })
     expect(html).toContain('正在保存隐私设置')
-    expect(html).not.toContain('问题自动上报已关闭')
+    expect(html).not.toMatch(/两项均已|仅开启了/)
   })
 
   it('shows the progress of a readable switch even if the other one is unavailable', () => {
     const html = drawData({ usageUnavailable: true, savingPrivacy: ['sendErrorReports'] })
     expect(html).toContain('正在保存')
     expect(html).toContain('暂时读不到匿名使用统计设置')
-    expect(html).toContain('设置恢复前不会自动发送问题报告。')
+    expect(html).toContain('设置恢复前不会发送问题编号和检查结果。')
   })
 
   it('keeps logs and available legal documents on the privacy page without a license row', () => {
@@ -228,7 +247,7 @@ describe('settings pages', () => {
   })
 
   it('limits the signature preference to the managed and built-in Claude tools', () => {
-    expect(drawWork()).toContain('仅对星芒配置的 Claude Code 和内置 Claude 对话生效')
+    expect(drawWork()).toContain('仅对星芒配置的 Claude Code 和星芒内的 Claude Code 对话生效')
     expect(drawWork(['omitAiSignature'])).not.toContain('不添加 AI 署名')
   })
 

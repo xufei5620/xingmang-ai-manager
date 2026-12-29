@@ -114,7 +114,7 @@ describe('install bar', () => {
 describe('waiting conversation', () => {
   it.each([
     ['CHAT_ALLOWANCE_LIMIT', '对话密钥', '额度'],
-    ['SUBSCRIPTION_LIMIT', '订阅', '扣费方式'],
+    ['SUBSCRIPTION_LIMIT', '订阅', '扣费顺序'],
     ['MODEL_TEMPORARILY_UNAVAILABLE', '模型暂时不可用', '换一个模型'],
     ['TOOL_NOT_CONFIGURED', '配置未完成', '先重新配置'],
   ])('explains a pending %s without suggesting a wallet recharge', (failureCode, reason, step) => {

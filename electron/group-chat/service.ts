@@ -140,7 +140,7 @@ export interface GroupChatService {
   selectVersion(input: unknown): Promise<GroupChatResult<GroupChatView>>
   describeVersion(input: unknown): Promise<GroupChatResult<GroupChatVersionDetail>>
   getPagePicture(input: unknown): Promise<GroupChatResult<GroupChatPagePicture | null>>
-  /** 一个文件或项目文件夹在本机哪里。只给主进程用，不能交给界面。 */
+  /** 一个文件或工作文件夹在本机哪里。只给主进程用，不能交给界面。 */
   locate(input: unknown): Promise<GroupChatResult<{ readonly path: string; readonly kind: 'folder' | 'file' }>>
   previewAdoption(input: unknown): Promise<GroupChatResult<GroupChatAdoptionPreview>>
   adopt(input: unknown): Promise<GroupChatResult<GroupChatView>>

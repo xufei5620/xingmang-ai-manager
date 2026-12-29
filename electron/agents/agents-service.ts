@@ -405,7 +405,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     return look
   }
 
-  /** 刚装完、卸完，看看成没成。系统服务做完命令行工具、Codex 桌面版和 DeepSeek 会先喊一声，那时已经在看了，不再看第二遍。 */
+  /** 刚装完、卸完，看看成没成。系统服务做完命令行工具、Codex 桌面端和 DeepSeek 会先喊一声，那时已经在看了，不再看第二遍。 */
   function lookAfterChange(id: AgentToolId): Promise<void> {
     const parts = partsFor(id)
     return lookSinceChange && parts.some((part) => part === 'system' || part === 'harness') ? lookSinceChange : refresh(parts)
@@ -516,11 +516,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     const id = 'deepseek-desktop'
     const status = facts.deepSeekDesktop
     const desktop = deps.deepSeekDesktop
-    if (!status) return refused('NOT_SUPPORTED', '请先重新检测 DeepSeek 桌面版。', true)
-    if (!status.supported) return refused('NOT_SUPPORTED', '此电脑暂不支持 DeepSeek 桌面版，请使用命令行版。')
+    if (!status) return refused('NOT_SUPPORTED', '请先重新检测 DeepSeek 桌面端。', true)
+    if (!status.supported) return refused('NOT_SUPPORTED', '此电脑暂不支持 DeepSeek 桌面端，请使用命令行版。')
     if (!desktop?.[task]) return refused('NOT_SUPPORTED', '此版本的星芒暂不支持这项操作。')
-    if (task === 'install' && status.installed) return refused('NOT_SUPPORTED', 'DeepSeek 桌面版已安装。')
-    if (task === 'uninstall' && !status.installed) return refused('NOT_SUPPORTED', '未检测到已安装的 DeepSeek 桌面版。')
+    if (task === 'install' && status.installed) return refused('NOT_SUPPORTED', 'DeepSeek 桌面端已安装。')
+    if (task === 'uninstall' && !status.installed) return refused('NOT_SUPPORTED', '未检测到已安装的 DeepSeek 桌面端。')
     // 排队时会重新检测，所以现在就记下客户看着点的是哪一份。
     const confirmed = status.installed ? { path: status.path, version: status.version } : null
     const account = deps.captureAccount()
@@ -562,8 +562,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         await (confirmed ? desktop.uninstall?.({ ...request, confirmed }) : desktop.install?.(request))
         assertCurrent()
         if (isCurrent()) notify(id, 'success', task === 'install'
-          ? 'DeepSeek 桌面版已安装，使用原版的账号设置。'
-          : 'DeepSeek 桌面版已卸载，设置和历史对话已保留。')
+          ? 'DeepSeek 桌面端已安装，使用原版的账号设置。'
+          : 'DeepSeek 桌面端已卸载，设置和历史对话已保留。')
       } catch (error) {
         if (signal.aborted) throw new InstallCancelledError()
         throw error
@@ -965,7 +965,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   async function resolveLaunchProject(id: AgentToolId, conversationId: string, window: RendererMessageTarget, assertSameAccount: () => void) {
     const resolve = deps.resolveConversationWorkspace
     if (!resolve || (id !== 'claude' && id !== 'codex' && id !== 'codex-desktop' && id !== 'deepseek')) {
-      throw new Error('暂时无法确认这段对话的项目文件夹，请稍后重试。')
+      throw new Error('暂时无法确认这段对话的工作文件夹，请稍后重试。')
     }
     const provider = id === 'codex-desktop' ? 'codex' : id === 'deepseek' ? 'dsh' : id
     const workspace = await resolve(conversationId, provider)
@@ -973,12 +973,12 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       assertSameAccount()
       const current = await resolve(conversationId, provider)
       assertSameAccount()
-      if (current !== workspace) throw new Error('这段对话的项目文件夹已更改，请重新打开。')
+      if (current !== workspace) throw new Error('这段对话的工作文件夹已更改，请重新打开。')
     }
     // DeepSeek 的终端由它自己那一段打开，这里只认准文件夹。
     if (workspace === null || id === 'deepseek') return { workspace, verify, launch: null }
     const launch = deps.operations.launchProject
-    if (!workspace?.trim() || !launch) throw new Error('暂时无法打开这段对话的项目文件夹，请稍后重试。')
+    if (!workspace?.trim() || !launch) throw new Error('暂时无法打开这段对话的工作文件夹，请稍后重试。')
     return {
       workspace,
       verify,
@@ -999,7 +999,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       if (!account.isCurrent()) throw new Error('账号已更换，请重新打开。')
     }
     // 确认密钥时客户也可能重新选项目。先记下点「打开原版」时的目标，交给工具前再核对。
-    // DeepSeek 桌面版没有指定文件夹的办法，只管把它打开。
+    // DeepSeek 桌面端没有指定文件夹的办法，只管把它打开。
     const project = conversationId === undefined || id === 'deepseek-desktop' ? null : await resolveLaunchProject(id, conversationId, window, assertSameAccount)
     if (project) assertSameAccount()
     const choice = provider ? await prepareAccount(provider, agentTools[id].name, assertSameAccount) : 'ready'
@@ -1059,11 +1059,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       }
       case 'deepseek-desktop':
       case 'deepseek': {
-        // 命令行卡片先就绪时，桌面版可能还在核签名。只等它自己的检测，不等别家工具。
+        // 命令行卡片先就绪时，桌面端可能还在核签名。只等它自己的检测，不等别家工具。
         const desktop = target.kind === 'deepseek' && desktopScan ? await desktopScan.catch(() => null) : facts.deepSeekDesktop
         assertSameAccount()
         if (target.kind === 'deepseek-desktop' || (desktop?.supported && desktop.installed)) {
-          if (!deps.deepSeekDesktop) throw new Error('无法检测 DeepSeek 桌面版，请重新打开星芒。')
+          if (!deps.deepSeekDesktop) throw new Error('无法检测 DeepSeek 桌面端，请重新打开星芒。')
           await deps.deepSeekDesktop.launch(() => !disposed && account.isCurrent())
           return `已打开 ${agentTools['deepseek-desktop'].name}`
         }
@@ -1178,7 +1178,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         return kind === 'not-installed' || (kind === 'installed' && task?.kind === 'failed' && task.task === 'install')
       })
       if (missing.length === 0) {
-        if (idle.includes('deepseek-desktop')) return refused('NOT_SUPPORTED', '请单独安装 DeepSeek 桌面版。')
+        if (idle.includes('deepseek-desktop')) return refused('NOT_SUPPORTED', '请单独安装 DeepSeek 桌面端。')
         if (manual && idle.includes('workbuddy')) return refused('NOT_SUPPORTED', '请自行安装 WorkBuddy，装好后点「重新检测」。')
         return idle.length === 0
           ? accepted
@@ -1289,7 +1289,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
             ? '账号已更换，请重新打开。'
             : customerSentence(error, `未能打开 ${agentTools[toolId].name}，请重试或联系客服。`)
           notify(toolId, 'problem', problem, origin)
-          // 客户可能刚在系统里卸掉了桌面版。马上重看，下一次点就能改开命令行版，不必等五分钟。
+          // 客户可能刚在系统里卸掉了桌面端。马上重看，下一次点就能改开命令行版，不必等五分钟。
           if (toolId === 'deepseek-desktop' || toolId === 'deepseek') void refresh(['deepSeekDesktop'])
         } finally {
           opening.delete(toolId)
@@ -1377,7 +1377,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     },
     activeCount: () => [...tasks.values()].filter(({ kind }) => kind !== 'failed').length,
     accountBoundCount() {
-      // DeepSeek 桌面版交给系统安装以前、命令行版轮到以前，都跟着点它的那个账号走。别的装到哪里都照装。
+      // DeepSeek 桌面端交给系统安装以前、命令行版轮到以前，都跟着点它的那个账号走。别的装到哪里都照装。
       const desktop = aborts.has('deepseek-desktop') ? 1 : 0
       return desktop + (tasks.get('deepseek')?.kind === 'waiting' ? 1 : 0)
     },

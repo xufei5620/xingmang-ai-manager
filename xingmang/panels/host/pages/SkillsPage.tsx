@@ -82,7 +82,7 @@ export function watchSkills(
       if (result.ok) onOverview(result.data)
       else onError(result.error.customerMessage)
     })
-    .catch(() => { if (current && !heard) onError('插件和技能暂时读不到，请重新读取') })
+    .catch(() => { if (current && !heard) onError('技能插件暂时读不到，请重新读取') })
   return () => {
     current = false
     unsubscribe()
@@ -137,7 +137,7 @@ function SkillsHostPage({ domains, showToast, fillComposer, navigate, openFeatur
     const result = await actions.run('refresh', async () => {
       const reply = await api.refresh()
       return reply.ok ? reply : { ok: false, message: reply.error.customerMessage }
-    }, '插件和技能暂时读不到，请重新读取')
+    }, '技能插件暂时读不到，请重新读取')
     if (result && !result.ok) showToast({ text: result.message })
   }
 

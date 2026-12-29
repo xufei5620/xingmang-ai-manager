@@ -23,6 +23,13 @@ function draw(props: Partial<PluginsPageProps> = {}): string {
 const ready = (items: ReadonlyArray<ExtensionItem>, problems: ReadonlyArray<string> = []) => ({ status: 'ready' as const, items, bundles: [], problems })
 
 describe('plugins page', () => {
+  it('uses the page name for search and identifies external services in the combined section', () => {
+    const markup = draw({ initialTab: 'mine' })
+    expect(markup).toContain('placeholder="搜索技能插件"')
+    expect(markup).toContain('aria-label="搜索技能插件"')
+    expect(markup).toContain('<h2>插件和外部服务（MCP）</h2>')
+  })
+
   it('shows bundles, categories and what is already added', () => {
     const markup = draw()
     for (const text of ['办公套件', '办公协作', '生活服务', '飞书', '全部添加']) expect(markup).toContain(text)
@@ -55,11 +62,11 @@ describe('plugins page', () => {
     const recommended = { ...samplePlugins[0], installs: [] }
     const markup = draw({ state: ready([recommended]), initialTab: 'mine', onImportFolder: doNothing, onOpenAgents: doNothing })
     expect(markup).toContain('暂无插件')
-    expect(markup).toContain('aria-label="去添加插件"')
+    expect(markup).toContain('aria-label="去添加插件或外部服务（MCP）"')
     // 没有推荐的技能，没有那一页可以去。
     expect(markup).not.toContain('aria-label="去添加技能"')
     expect(markup).toContain('暂无技能，可点右上角“自定义”添加')
-    expect(draw({ state: ready([]), onImportFolder: doNothing })).toContain('暂无插件，可点右上角“自定义”添加')
+    expect(draw({ state: ready([]), onImportFolder: doNothing })).toContain('暂无插件或外部服务（MCP），可点右上角“自定义”添加')
   })
 
   it('sends someone without any tool to where tools are installed', () => {
@@ -75,11 +82,12 @@ describe('plugins page', () => {
 
   it('labels a saved connection as view only when its tool is absent', () => {
     const connection = {
-      ...samplePlugins[0], listed: false, name: 'shop', summary: '您自己添加的连接',
+      ...samplePlugins[0], listed: false, name: 'shop', summary: '您自己添加的外部服务（MCP）',
       installs: [{ id: 'x', toolName: 'Codex', enabled: true, canToggle: false, canRemove: false, note: '未安装' }],
     }
     const markup = draw({ state: ready([connection]), initialTab: 'mine' })
-    expect(markup).toContain('您自己添加的连接')
+    expect(markup).toContain('<h2>插件和外部服务（MCP）</h2>')
+    expect(markup).toContain('您自己添加的外部服务（MCP）')
     expect(markup).toContain('仅查看')
     expect(markup).not.toContain('工具自带')
     expect(markup).not.toContain('role="switch"')
@@ -105,7 +113,7 @@ describe('plugins page', () => {
 
   it('says which tools could not be read instead of pretending nothing is there', () => {
     expect(draw({ state: ready([], ['暂时读不到 Codex 的插件，请稍后重试。']) })).toContain('暂时读不到 Codex 的插件')
-    const failed = draw({ state: { status: 'failed', message: '暂时读不到插件和技能' } })
+    const failed = draw({ state: { status: 'failed', message: '暂时读不到技能插件' } })
     expect(failed).toContain('重新读取')
     expect(failed).not.toContain('暂无插件')
     expect(draw({ state: { status: 'loading' } })).not.toContain('暂无插件')

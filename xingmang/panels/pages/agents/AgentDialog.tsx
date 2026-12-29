@@ -40,7 +40,7 @@ export function LaunchButtons({ id, onLaunch, onOpenInTerminal, primary }: {
 }
 
 function OpeningHint({ tool }: { tool: AgentTool }) {
-  if (tool.id === 'deepseek') return <p className="agents-opening-hint">「在星芒里用」会开始新对话。「打开原版」优先打开桌面版，没装桌面版就打开终端。{deepSeekOriginal}</p>
+  if (tool.id === 'deepseek') return <p className="agents-opening-hint">「在星芒里用」会开始新对话。「打开原版」优先打开桌面端，没装桌面端就打开终端。{deepSeekOriginal}</p>
   if (tool.id === 'deepseek-desktop') return <p className="agents-opening-hint">{deepSeekOriginal}</p>
   const inChat = agentChatProvider(tool.id)
   if (tool.group === 'desktop' && !inChat) return null

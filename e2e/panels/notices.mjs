@@ -28,7 +28,7 @@ async function offerNotice(page) {
     }
     createRoot(document.createElement('div')).render(React.createElement(ProblemReportingProvider, null, React.createElement(FirstVisit)))
   })
-  await page.getByRole('region', { name: '问题报告说明' }).waitFor()
+  await page.getByRole('region', { name: '自动发送错误报告说明' }).waitFor()
 }
 
 export default function register({ check, open }) {

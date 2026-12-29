@@ -46,7 +46,7 @@ export function ProblemReportingNotice({ onOpenPrivacy }: { onOpenPrivacy?(): vo
 function NoticeLine({ onShown, onOpenPrivacy }: { onShown(): void; onOpenPrivacy?(): void }) {
   const fading = useFading(shownMilliseconds, onShown)
   return (
-    <div className="xm-toast xm-problem-notice" role="region" aria-label="问题报告说明" {...fading}>
+    <div className="xm-toast xm-problem-notice" role="region" aria-label="自动发送错误报告说明" {...fading}>
       <span role="status">{problemReportingBrief}{!onOpenPrivacy && '，可在设置中关闭'}</span>
       {onOpenPrivacy && <button type="button" onClick={() => { onShown(); onOpenPrivacy() }}>查看</button>}
     </div>

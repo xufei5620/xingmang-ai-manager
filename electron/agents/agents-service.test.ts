@@ -193,7 +193,7 @@ describe('DeepSeek desktop changes', () => {
     expect(f.whenReady).not.toHaveBeenCalled()
     expect(f.run).not.toHaveBeenCalled()
     expect(f.installHarness).not.toHaveBeenCalled()
-    expect(f.notices().at(-1)).toMatch(/DeepSeek 桌面版已安装.*原版.*账号设置/)
+    expect(f.notices().at(-1)).toMatch(/DeepSeek 桌面端已安装.*原版.*账号设置/)
     expect(await f.service.install(request)).toMatchObject({ ok: false })
     expect(await f.service.reinstall({ toolId })).toMatchObject({ ok: false })
     expect(await f.service.update({ toolId })).toMatchObject({ ok: false })
@@ -346,7 +346,7 @@ describe('DeepSeek desktop changes', () => {
 
   it('uninstalls only the program, keeping the running-app hint and never checking balance', async () => {
     const f = await fixture(installed)
-    const exit = '请先退出 DeepSeek 桌面版，再试一次。'
+    const exit = '请先退出 DeepSeek 桌面端，再试一次。'
     const removing = deferred<void>()
     f.uninstall.mockRejectedValueOnce(new Error(exit)).mockImplementationOnce(async change => {
       await change.assertAllowed()
@@ -380,7 +380,7 @@ describe('agents service', () => {
     expect(desktop.inspect).toHaveBeenCalledOnce()
     await f.service.launch({ toolId: 'deepseek' })
     result.resolve({ supported: true, installed: true, version: '0.4.0-rc.2', path: 'D:\\Apps\\DeepSeek Harness.exe' })
-    await vi.waitFor(() => expect(f.notices()).toEqual(['已打开 DeepSeek 桌面版']))
+    await vi.waitFor(() => expect(f.notices()).toEqual(['已打开 DeepSeek 桌面端']))
     expect(desktop.launch).toHaveBeenCalledOnce()
     expect(openDeepSeekTerminal).not.toHaveBeenCalled()
     // The renderer can still be showing its earlier CLI-only snapshot.
@@ -402,15 +402,15 @@ describe('agents service', () => {
     expect(await f.service.uninstall(request)).toMatchObject({ ok: false, error: { code: 'NOT_SUPPORTED' } })
     await Promise.all([f.service.launch(request), f.service.launch(request)])
     expect(desktop.launch).toHaveBeenCalledTimes(1)
-    opened.reject(new Error('请先核对桌面版的安装位置。'))
-    await vi.waitFor(() => expect(f.notices()).toContain('请先核对桌面版的安装位置。'))
+    opened.reject(new Error('请先核对桌面端的安装位置。'))
+    await vi.waitFor(() => expect(f.notices()).toContain('请先核对桌面端的安装位置。'))
     expect(f.run.mock.calls.some(([channel]) => channel === 'workspace:choose')).toBe(false)
     expect(f.whenReady).not.toHaveBeenCalled()
   })
 
   it('looks again right after a failed open, so a desktop app removed in the system gives way to the CLI', async () => {
     const inspect = vi.fn(async () => ({ supported: true, installed: true, version: '0.4.0-rc.2' as string | null, path: 'D:\\Apps\\DeepSeek Harness.exe' }))
-    const desktop = { inspect, launch: vi.fn(async () => { throw new Error('未找到 DeepSeek 桌面版，请安装后重新检测。') }) }
+    const desktop = { inspect, launch: vi.fn(async () => { throw new Error('未找到 DeepSeek 桌面端，请安装后重新检测。') }) }
     const f = createFixture({}, undefined, { deepSeekDesktop: desktop as never })
     await f.ready()
     inspect.mockResolvedValue({ supported: true, installed: false } as never)
@@ -439,7 +439,7 @@ describe('agents service', () => {
     const f = createFixture({ 'workspace:choose': choose }, undefined, { openDeepSeekTerminal })
     const request = { toolId: 'deepseek' } as const
     expect((await f.service.launch(request)).ok).toBe(true)
-    await vi.waitFor(() => expect(f.notices()).toContain('已打开 DeepSeek Harness'))
+    await vi.waitFor(() => expect(f.notices()).toContain('已打开 DeepSeek'))
     expect(openDeepSeekTerminal).toHaveBeenCalledWith('/work/first', expect.any(Function))
     await f.service.launch(request)
     await vi.waitFor(() => expect(f.events.some(event => event.type === 'launch-cancelled')).toBe(true))
@@ -994,12 +994,12 @@ describe('agents service', () => {
       const choose = vi.fn()
       const app = createFixture({ 'workspace:choose': choose }, undefined, { resolveConversationWorkspace, openDeepSeekTerminal })
       await app.service.launch({ ...request, toolId: 'deepseek' })
-      await vi.waitFor(() => expect(app.notices()).toEqual(['已打开 DeepSeek Harness']))
+      await vi.waitFor(() => expect(app.notices()).toEqual(['已打开 DeepSeek']))
       expect(resolveConversationWorkspace.mock.calls).toEqual([['talk-1', 'dsh'], ['talk-1', 'dsh']])
       expect(openDeepSeekTerminal).toHaveBeenCalledWith('/project/talk', expect.any(Function))
       // 打开前项目换了位置，不能悄悄开到旧文件夹。
       await app.service.launch({ ...request, toolId: 'deepseek' })
-      await vi.waitFor(() => expect(app.notices()).toContain('这段对话的项目文件夹已更改，请重新打开。'))
+      await vi.waitFor(() => expect(app.notices()).toContain('这段对话的工作文件夹已更改，请重新打开。'))
       expect(openDeepSeekTerminal).toHaveBeenCalledTimes(1)
       expect(choose).not.toHaveBeenCalled()
 
@@ -1073,7 +1073,7 @@ describe('agents service', () => {
       await vi.waitFor(() => expect(app.notices()).toHaveLength(1))
       expect(app.confirmExpiredKey).toHaveBeenCalledOnce()
       expect(opened).not.toHaveBeenCalled()
-      expect(app.notices()[0]).toContain('项目文件夹已更改')
+      expect(app.notices()[0]).toContain('工作文件夹已更改')
     })
 
     it('stops when the default conversation disappears while the ordinary picker is open', async () => {

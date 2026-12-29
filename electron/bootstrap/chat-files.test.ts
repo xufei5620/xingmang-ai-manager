@@ -119,7 +119,7 @@ describe('adding real files to a message', () => {
     const tooLarge = 20 * 1024 * 1024 + 1
     expect((await add(write('空.txt', ''))).said).toBe('“空.txt”是空文件，没有内容。')
     expect((await add(write('空.png', ''))).said).toBe('“空.png”是空文件，没有内容。')
-    expect((await add(writeOfSize('大.log', tooLarge))).said).toBe('“大.log”超过 20 MB。请将文件放入项目文件夹，再让 AI 读取。')
+    expect((await add(writeOfSize('大.log', tooLarge))).said).toBe('“大.log”超过 20 MB。请将文件放入工作文件夹，再让 AI 读取。')
     writeOfSize('大.png', tooLarge)
     const picture = fs.openSync(path.join(folder, '大.png'), 'r+')
     fs.writeSync(picture, png)

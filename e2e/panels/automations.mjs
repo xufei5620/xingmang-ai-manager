@@ -279,7 +279,7 @@ export default function register({ check, open, visit }) {
   check('a run is called stopped only when that was confirmed', async (page) => {
     await openPage()
     await page.getByRole('button', { name: '继续 夜间测试' }).click()
-    await page.getByRole('button', { name: '停止 夜间测试' }).click()
+    await page.locator('.automations-run').getByRole('button', { name: '停止本次 夜间测试' }).click()
     await page.getByRole('status').getByText('结果未确认，请查看对话').waitFor()
     await page.getByRole('button', { name: '继续 竞品价格监测' }).waitFor()
     assert.equal(await page.getByText('已停止').count(), 0)

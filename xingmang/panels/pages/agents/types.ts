@@ -75,7 +75,7 @@ export interface AgentTool {
   /** 没有封面的（WorkBuddy）详情顶上是一块素色。 */
   cover?: AgentCover
   status: AgentStatus
-  /** 这台电脑没有对应的桌面版，改为引导客户使用命令行版。 */
+  /** 这台电脑没有对应的桌面端，改为引导客户使用命令行版。 */
   readonly desktopUnsupported?: true
   /** 能选的账号来源。只有一种时只写出来，不给选。 */
   sources: ReadonlyArray<AgentSource>

@@ -340,7 +340,7 @@ const fake = createFakeBridge({
     async openProjectFolder(input: ChatOpenProjectFolderInput) {
       calls.push(['open-folder', input])
       const { folderProblem } = window.homeHost
-      if (input.projectId !== undefined && !findProjectFolder(input.projectId)) return refused('PROJECT_FOLDER_NOT_FOUND', '无法确认项目文件夹，请重新选择。')
+      if (input.projectId !== undefined && !findProjectFolder(input.projectId)) return refused('PROJECT_FOLDER_NOT_FOUND', '无法确认工作文件夹，请重新选择。')
       return folderProblem === null ? ok({ opened: true }) : refused('PROJECT_FOLDER_NOT_FOUND', folderProblem)
     },
     async createConversation(input: { readonly providerId: string; readonly title?: string; readonly projectFolderId?: string; readonly projectId?: string }) {
@@ -349,7 +349,7 @@ const fake = createFakeBridge({
       const { providerId, title = '新对话', projectFolderId, projectId } = input
       if (projectId !== undefined && projectFolderId !== undefined) return refused('INVALID_INPUT', '操作未完成，请重试。')
       const inProject = projectId === undefined ? undefined : findProjectFolder(projectId)
-      if (inProject === null) return refused('PROJECT_FOLDER_NOT_FOUND', '无法确认项目文件夹，请重新选择。')
+      if (inProject === null) return refused('PROJECT_FOLDER_NOT_FOUND', '无法确认工作文件夹，请重新选择。')
       const now = new Date().toISOString()
       const detail = createFakeConversation(`chat-${conversations.size + 1}`, {
         providerId, title, createdAt: now, updatedAt: now,
@@ -386,7 +386,7 @@ const fake = createFakeBridge({
       if (window.homeHost.holdSend) return new Promise(() => undefined)
       const { goneFolder, refuseSend } = window.homeHost
       if (window.homeHost.disabledChatKey) return refused('TOOL_NOT_CONFIGURED', '对话用的 API Key 被你停用了')
-      if (goneFolder !== null && conversations.get(input.conversationId)?.projectFolder.displayName === goneFolder) return refused('PROJECT_FOLDER_NOT_FOUND', '找不到这段对话的项目文件夹，可能已改名、移走或删除。请恢复原来的文件夹，或新建对话。')
+      if (goneFolder !== null && conversations.get(input.conversationId)?.projectFolder.displayName === goneFolder) return refused('PROJECT_FOLDER_NOT_FOUND', '找不到这段对话的工作文件夹，可能已改名、移走或删除。请恢复原来的文件夹，或新建对话。')
       if (window.homeHost.refuseTooMuch) return refused('ATTACHMENT_LIMIT_EXCEEDED', '这个对话里的图片或内容太多')
       if (refuseSend) return refused('SERVER_ERROR', '消息没有发送，请重试')
       if (input.skillIds?.length && window.homeHost.refuseSkills) return refused('SKILL_UNAVAILABLE', '没有找到所选的技能，可能已被移除、停用或改名。')

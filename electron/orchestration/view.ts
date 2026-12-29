@@ -39,7 +39,7 @@ const interruptionMessages: Readonly<Record<AgentFailureKind | 'app-restarted', 
   'model-unavailable': CHAT_MODEL_UNAVAILABLE_MESSAGE,
   'tool-not-installed': '未安装这个 AI 工具，请先安装或换一个 AI。',
   'tool-not-configured': '这个 AI 工具未完成配置，请检查当前账号是否已开通此工具、密钥是否可用。',
-  'subscription-limit': '订阅额度暂不可用，请检查订阅或调整扣费方式。',
+  'subscription-limit': '订阅额度暂不可用，请检查订阅或调整扣费顺序。',
   'chat-allowance-limit': '对话密钥的额度不足，请在设置里检查 API Key 的限额。',
   'response-failed': '回答中断，可稍后再试或换一个 AI。',
   'tool-exited': '程序意外退出，未完成的部分需要继续。',
@@ -64,7 +64,7 @@ export function describeInterruption(kind: AgentFailureKind | 'app-restarted', u
 
 export function describePlanFailure(kind: AgentFailureKind, unconfirmed: boolean, fromBalance = true): string {
   if (unconfirmed) return '未能确认上一次的发送结果。'
-  if (kind === 'insufficient-balance') return fromBalance ? '余额不足，请充值后重新生成任务清单。' : '所选 AI 的余额不足，请检查扣费方式后重新生成任务清单。'
+  if (kind === 'insufficient-balance') return fromBalance ? '余额不足，请充值后重新生成任务清单。' : '所选 AI 的余额不足，请检查扣费顺序后重新生成任务清单。'
   if (kind === 'local-network-offline') return '网络已断开，请检查网络后重新生成任务清单。'
   if (kind === 'unknown-error') return '没有生成任务清单，未返回具体原因。'
   return interruptionMessages[kind]
@@ -130,7 +130,7 @@ function buildInterruption(team: StoredTeamwork, task: StoredTask): TeamworkInte
   const fromBalance = usesBalance(team, round?.providerId === providerId && (round.state === 'failed' || round.state === 'unconfirmed') ? round : { providerId })
   const allowTopup = kind === 'insufficient-balance' && fromBalance
   const customerMessage = kind === 'insufficient-balance' && !allowTopup && !unconfirmed
-    ? '所选 AI 的余额不足，请检查扣费方式或换一个 AI。'
+    ? '所选 AI 的余额不足，请检查扣费顺序或换一个 AI。'
     : describeInterruption(kind, unconfirmed, round?.state === 'unconfirmed' && fromBalance)
   const switchChoices = team.providers
     .filter((provider) => canWork(provider) && provider.providerId !== providerId)

@@ -38,8 +38,8 @@ export function describeSending({ errors, usage }: UntoldSending): SourceMessage
     key: `sending:${errors && usage ? 'both' : errors ? 'errors' : 'usage'}`,
     category: 'announcement',
     // 小面板里一行只放得下十几个字，要紧的写在前面。
-    title: errors && usage ? '会自动发送错误报告和使用统计' : errors ? '出错时会自动发送错误报告' : '会自动发送匿名使用统计',
-    detail: '不含文件、聊天内容和密钥，可以关闭',
+    title: errors && usage ? '会自动发送错误报告和匿名使用统计' : errors ? '出错时会自动发送错误报告' : '会自动发送匿名使用统计',
+    detail: '不含对话、文件、账号和 API Key，可在设置中关闭',
     at: null,
     target: { kind: 'settings', section: 'privacy' },
   }
@@ -48,7 +48,7 @@ export function describeSending({ errors, usage }: UntoldSending): SourceMessage
 /** 换了线路以后，开着的哪几样要重开才走新线路。只有编辑器里可能开着的，不弹桌面通知。 */
 export function describeRestart(hint: ToolRouteRestartHint): SourceMessage | null {
   const running = [
-    ...(hint.codex?.cli ? ['Codex 命令行'] : []),
+    ...(hint.codex?.cli ? ['Codex（命令行）'] : []),
     ...(hint.codex?.desktop ? [hint.codex.desktop === 'darwin' ? 'Codex 桌面端（按 ⌘Q 退出）' : 'Codex 桌面端'] : []),
     ...(hint.grok === 'running' ? ['Grok'] : []),
   ]

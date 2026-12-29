@@ -120,7 +120,7 @@ describe('desktop notices from the home page', () => {
   })
 
   it('names every tool, and says AI for one it has not heard of', () => {
-    for (const [providerId, name] of [['claude', 'Claude'], ['dsh', 'DeepSeek'], ['later', 'AI']]) {
+    for (const [providerId, name] of [['claude', 'Claude Code'], ['dsh', 'DeepSeek'], ['later', 'AI']]) {
       const { notices, emit, open } = createChat()
       open(providerId)
       emit({ type: 'turn-completed' })

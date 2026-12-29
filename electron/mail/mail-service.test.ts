@@ -1023,6 +1023,7 @@ describe('when the model does not answer', () => {
     bench.model.answer = () => ({ kind: 'rejected', reason: 'subscription-limit' })
     const result = await bench.service.draftReply({ ...ref, source: { instruction: '好的' } })
     expect(result).toMatchObject({ ok: false, error: { code: 'SUBSCRIPTION_LIMIT', customerMessage: expect.stringContaining('订阅额度') } })
+    if (!result.ok) expect(result.error.customerMessage).toContain('调整扣费顺序')
     expect(JSON.stringify(result)).not.toMatch(/topup|充值/)
     expect(bench.model.calls).toHaveLength(2)
   })

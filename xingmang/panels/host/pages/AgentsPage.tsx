@@ -98,7 +98,7 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
 
   function launch(id: string, destination: 'home' | 'original') {
     if (destination === 'home') return openInChat(id)
-    // 只对 Harness 卡片按安装情况选原版。桌面卡片始终指向桌面版。
+    // 只对 Harness 卡片按安装情况选原版。桌面卡片始终指向桌面端。
     openOwnWindow(id === 'deepseek' ? findNativeTool(snapshot, 'dsh') ?? id : id)
   }
 

@@ -26,6 +26,7 @@ function block(label: string, selector: string, aliases?: string): Setting {
 const pageAliases: Partial<Record<SettingsSectionId, string>> = {
   'api-keys': '已创建 接入信息 接口地址 启用 复制 改额度 删除 更多',
   privacy: '运行日志',
+  network: '代理',
 }
 
 // 只收固定的设置名，不拿客户的对话、账号资料、文件名或订单做索引。子选项指向所属的控件，不代客户点它。
@@ -50,7 +51,7 @@ const items: Record<SettingsSectionId, readonly Setting[]> = {
     block('当前额度', '.plan-current', '到期'), block('选择套餐', '#plan-title', '购买套餐'),
     block('支付方式', '#purchase-method', '付款方式 余额支付'),
     block('有效期至', '.purchase-pay', '立即支付'),
-    block('扣费顺序', '.plan-preference', '优先使用订阅 优先使用余额 仅使用订阅 仅使用余额'),
+    block('扣费顺序', '.plan-preference', '扣费方式 优先使用订阅 优先使用余额 仅使用订阅 仅使用余额'),
     block('订阅记录', '.rec-section'),
   ],
   usage: [

@@ -910,7 +910,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         || kind === 'subscription-limit' || kind === 'chat-allowance-limit' || kind === 'tool-not-installed' || kind === 'tool-not-configured'
       team.planProblem = describePlanFailure(kind, round.state === 'unconfirmed', usesBalance(team, round))
     } else if (round.purpose === 'message') {
-      const balanceNotice = usesBalance(team, round) ? '余额不足，主 AI 未能回复。请充值后重新发送。' : '主 AI 的余额不足，请检查扣费方式后重新发送。'
+      const balanceNotice = usesBalance(team, round) ? '余额不足，主 AI 未能回复。请充值后重新发送。' : '主 AI 的余额不足，请检查扣费顺序后重新发送。'
       addEntry(team, { kind: 'notice', icon: 'kept', text: kind === 'insufficient-balance' ? balanceNotice
         : kind === 'local-network-offline' ? '网络已断开，主 AI 未能回复。请检查网络后重新发送。' : reason ?? '主 AI 未能回复，请重新发送。' })
       await commit(team)

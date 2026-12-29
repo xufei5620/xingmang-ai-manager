@@ -136,11 +136,15 @@ describe('why an answer stopped', () => {
     const remaining = describeStop({ ...cause, code: 'CHAT_ALLOWANCE_LIMIT', customerMessage: '对话密钥的剩余额度不足以支付本次请求。' })
     expect(remaining.title).toContain('剩余额度不足')
     expect(remaining.title).not.toContain('已用完')
-    const missing = describeStop({ ...cause, code: 'SUBSCRIPTION_LIMIT', customerMessage: '没有生效的订阅，请检查订阅或调整扣费方式。' })
+    const missing = describeStop({ ...cause, code: 'SUBSCRIPTION_LIMIT', customerMessage: '没有生效的订阅，请检查订阅或调整扣费顺序。' })
     expect(missing.title).toContain('没有生效的订阅')
+    expect(missing.detail).toContain('调整扣费顺序')
+    const daily = describeStop({ ...cause, code: 'SUBSCRIPTION_LIMIT', customerMessage: '订阅的每日限额已用完，下一周期开始时自动恢复。' })
+    expect(daily.detail).toContain('下一周期开始时自动恢复，也可以调整扣费顺序')
     const unknown = describeStop({ ...cause, code: 'SUBSCRIPTION_LIMIT', customerMessage: 'private details' })
     expect(JSON.stringify(unknown)).not.toMatch(/已用完|private/)
     expect(unknown.detail).toContain('订阅')
+    expect(unknown.detail).toContain('调整扣费顺序')
   })
 
   it('offers a top-up only for wallet failures and never replays completed work', () => {
@@ -221,12 +225,12 @@ describe('why an answer stopped', () => {
 
   it('offers another folder when the project folder is gone, and only a retry where none can be chosen', () => {
     const gone = { code: 'PROJECT_FOLDER_NOT_FOUND', hasProgress: false, unsent: true, providerName: 'Codex' } as const
-    expect(describeStop({ ...gone, canChooseFolder: true })).toMatchObject({ title: '找不到项目文件夹', actions: [{ id: 'choose-folder', label: '重新选择文件夹', primary: true }, { id: 'retry' }] })
+    expect(describeStop({ ...gone, canChooseFolder: true })).toMatchObject({ title: '找不到工作文件夹', actions: [{ id: 'choose-folder', label: '重新选择文件夹', primary: true }, { id: 'retry' }] })
     expect(describeStop({ ...gone, unsent: true, canChooseFolder: true, hasReplacement: true })).toMatchObject({
       title: '项目已换到新文件夹', actions: [{ id: 'fork', label: '在新文件夹里接着聊', primary: true }],
     })
-    expect(describeStop({ ...gone, canChooseFolder: true, checkingFolder: true })).toMatchObject({ tone: 'busy', actions: [] })
-    expect(describeStop(gone)).toMatchObject({ title: '找不到项目文件夹', actions: [{ id: 'retry', primary: true }] })
+    expect(describeStop({ ...gone, canChooseFolder: true, checkingFolder: true })).toMatchObject({ tone: 'busy', title: '正在核对工作文件夹', actions: [] })
+    expect(describeStop(gone)).toMatchObject({ title: '找不到工作文件夹', actions: [{ id: 'retry', primary: true }] })
     // 正在换的时候没有别的可点，不能同时又重试。
     expect(describeStop({ ...gone, canChooseFolder: true, movingFolder: true })).toMatchObject({ tone: 'busy', title: '正在换到新文件夹', actions: [] })
     // 没选过文件夹的，不说“项目”，也不说“重新”。

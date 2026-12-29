@@ -17,9 +17,9 @@ describe('running work from saved conversations', () => {
   it.each([
     '对话密钥（尾号 X7a9）的每日限额已用完，下一周期开始时自动恢复。',
     '对话密钥的剩余额度不足以支付本次请求，请调高上限。',
-    '没有生效的订阅，请检查订阅或调整扣费方式。',
+    '没有生效的订阅，请检查订阅或调整扣费顺序。',
     '订阅的每周限额已用完，下一周期开始时自动恢复。',
-    '订阅额度暂不可用，请检查订阅或调整扣费方式。',
+    '订阅额度暂不可用，请检查订阅或调整扣费顺序。',
     '这个模型暂时用不了，换一个模型试试',
   ])('opens the reason for %s even on an old card with progress', detail => {
     for (const progress of [false, true, undefined]) {

@@ -111,7 +111,7 @@ function TemplateCard({ template, added, onSelect }: { template: AutomationTempl
 }
 
 const runActionLabels: Readonly<Record<RunAction, string>> = {
-  answer: '回答', decline: '拒绝', review: '查看', continue: '继续', retry: '重试', stop: '停止', view: '查看',
+  answer: '回答', decline: '拒绝', review: '查看', continue: '继续', retry: '重试', stop: '停止本次', view: '查看',
 }
 
 interface RunRowProps {

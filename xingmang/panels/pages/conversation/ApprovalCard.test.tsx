@@ -25,7 +25,7 @@ describe('blocked file edits', () => {
     expect(html).toContain('outside.html')
     expect(html).toContain('>修改文件<')
     expect(html).toContain('>不能修改<')
-    expect(html).toContain('>在项目文件夹以外，不能批准<')
+    expect(html).toContain('>在工作文件夹以外，不能批准<')
     expect(html).toContain('拒绝')
     expect(html).not.toMatch(/内容不完整|允许一次|请直接批准|修改 \d+ 个文件/)
   })
@@ -33,6 +33,6 @@ describe('blocked file edits', () => {
   it('keeps the incomplete warning for an ordinary edit with missing details', () => {
     const html = renderBlockedEdit(false)
     expect(html).toContain('>内容不完整，无法批准<')
-    expect(html).not.toMatch(/项目文件夹以外|允许一次|请直接批准|不能修改/)
+    expect(html).not.toMatch(/工作文件夹以外|允许一次|请直接批准|不能修改/)
   })
 })

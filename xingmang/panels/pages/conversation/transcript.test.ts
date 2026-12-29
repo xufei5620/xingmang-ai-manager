@@ -39,6 +39,11 @@ describe('grouping a conversation into turns', () => {
 })
 
 describe('steps', () => {
+  it('uses the external service label for unnamed steps and preserves the actual service name', () => {
+    expect(steps(build([step('connector')])).map(labelForStep)).toEqual(['已使用外部服务（MCP）'])
+    expect(steps(build([step('connector', { connectorName: 'GitHub' })])).map(labelForStep)).toEqual(['已使用 GitHub'])
+  })
+
   it('merges consecutive completed steps of the same kind and adds their time', () => {
     const [merged] = steps(build([step('command', { command: 'a', durationMs: 2000 }), step('command', { command: 'b', durationMs: 12000 })], true))
     expect(merged?.activities).toHaveLength(2)

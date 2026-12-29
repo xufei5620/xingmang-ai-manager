@@ -15,6 +15,10 @@ export interface UiPageNames {
   readonly standingInstructions: string
   /** 版本更新那一页上，把下好的新版本装上的按钮。 */
   readonly restartToUpdate: string
+  /** 自动下载完成后，弹窗里同一个动作的按钮。 */
+  readonly installPromptAction: string
+  /** 托盘里同一个动作还带版本号。 */
+  trayRestartToUpdate(version: string): string
   /** 同一颗按钮，要交给系统安装窗口装的时候（Linux）。 */
   readonly openInstaller: string
   /** 同一颗按钮，上次没装上的时候（Linux）。 */
@@ -112,6 +116,7 @@ export interface UiPageNames {
 const classicReplaceExpired = '请点击「打开」，确认更换新密钥'
 
 const newChecks = '「帮助与客服」的「检测修复」'
+const newRestartToUpdate = '重启更新'
 
 const newConnectionSteps: Readonly<Record<ConnectionRemedy, string>> = {
   retry: '请稍后重试，如仍失败，请联系客服',
@@ -127,6 +132,8 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     closeBehavior: '「设置 › 启动关闭」',
     standingInstructions: '「设置 › 工具管理」',
     restartToUpdate: '重启并安装',
+    installPromptAction: '现在安装',
+    trayRestartToUpdate: (version) => `重启并安装新版本 ${version}`.trimEnd(),
     openInstaller: '安装新版本',
     retryInstaller: '安装新版本',
     topup: '个人中心',
@@ -193,8 +200,10 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     backups: '「设置 › 数据隐私」的「查看备份」',
     closeBehavior: '「设置 › 通用设置」',
     standingInstructions: '「设置 › 对话偏好」的「自定义指令」',
-    restartToUpdate: '重启更新',
-    openInstaller: '重启更新',
+    restartToUpdate: newRestartToUpdate,
+    installPromptAction: newRestartToUpdate,
+    trayRestartToUpdate: (version) => version ? `${newRestartToUpdate}到 ${version}` : newRestartToUpdate,
+    openInstaller: newRestartToUpdate,
     retryInstaller: '重新安装',
     topup: '「设置 › 余额充值」',
     orders: '订单发票',
@@ -215,8 +224,8 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     codexDesktopDetectionUnfinished: 'Codex 桌面端检测未完成，请重试',
     codexDesktopVersionUnreadable: '已检测到 Codex 桌面端，但无法读取已安装的版本，请点击「重试」',
     codexDesktopLaunchHelp: (name) => '关闭 Codex 后点击「打开原版」。'
-      + `仍失败，请在开始菜单搜索「${name}」并打开。能打开请联系客服，打不开可先用 Codex CLI，等商店更新。`,
-    useCodexCli: '可先在「AI 智能体」中使用 Codex CLI',
+      + `仍失败，请在开始菜单搜索「${name}」并打开。能打开请联系客服，打不开可先用「AI 智能体」中「命令行」下的 Codex，等商店更新。`,
+    useCodexCli: '可先打开「AI 智能体」，使用「命令行」下的 Codex',
     installButton: '「重试」',
     installAgain: '点击「重试」',
     installOnceMore: '点击「重试」',

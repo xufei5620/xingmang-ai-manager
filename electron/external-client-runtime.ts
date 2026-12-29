@@ -45,11 +45,11 @@ import { createWorkbenchDownloadGuard, guardedWorkbenchFetch } from './workbench
 
 // 每一轮检测只看还在管的那几家：已下架的 OpenCode（yoyo 2026-12-06）不再核签名、不再比新版（external-client-contract.ts）。
 const tools: readonly ExternalToolId[] = externalToolIds
-// DeepSeek 桌面版仅由智能体页管理，不在经典界面的安装、账号配置和线路跟随名单里。
+// DeepSeek 桌面端仅由智能体页管理，不在经典界面的安装、账号配置和线路跟随名单里。
 type InventoryTool = ExternalToolId | 'deepseekDesktop'
 export const deepSeekDesktopWindowsProductCode = '1bf39983-50d0-5fe0-9ef4-cece76f67c5e'
 const definitions = {
-  deepseekDesktop: { name: 'DeepSeek 桌面版', executable: 'DeepSeek Harness.exe', bundle: 'DeepSeek Harness.app', bundleId: 'com.deepseek.dsh' },
+  deepseekDesktop: { name: 'DeepSeek 桌面端', executable: 'DeepSeek Harness.exe', bundle: 'DeepSeek Harness.app', bundleId: 'com.deepseek.dsh' },
   workbuddy: { name: 'WorkBuddy', winget: 'Tencent.WorkBuddy', executable: 'WorkBuddy.exe', bundle: 'WorkBuddy.app', bundleId: 'com.tencent.workbuddy.mac' },
   claudeDesktop: { name: 'Claude Desktop', winget: 'Anthropic.Claude', executable: 'Claude.exe', bundle: 'Claude.app', bundleId: 'com.anthropic.claudefordesktop' },
   opencode: { name: 'OpenCode', winget: 'SST.OpenCodeDesktop', executable: 'OpenCode.exe', bundle: 'OpenCode.app', bundleId: 'ai.opencode.desktop' },
@@ -744,7 +744,7 @@ foreach ($product in $products) {
           $signatureSubject = [string]$signature.SignerCertificate.Subject
         }${deepSeek ? `
         # FileVersion keeps the release suffix from the signed program; ProductVersion drops it.
-        if ($file.VersionInfo.ProductName -cne 'DeepSeek Harness') { $errors[$product.tool] = '未能确认 DeepSeek 桌面版的程序信息'; continue }` : ''}
+        if ($file.VersionInfo.ProductName -cne 'DeepSeek Harness') { $errors[$product.tool] = '未能确认 DeepSeek 桌面端的程序信息'; continue }` : ''}
         $clients += ,[ordered]@{ tool=$product.tool; edition=[string]$product.edition; path=$exe; version=[string]${deepSeek ? '$file.VersionInfo.FileVersion' : '$entry.DisplayVersion'}; running=($processes -contains $exe); signatureStatus=$signatureStatus; signatureSubject=$signatureSubject; signatureStamp=$stamp }
       } catch { $errors[$product.tool] = '无法读取客户端数字签名'; $errorDetails[$product.tool] = [string]$_.Exception.Message }
     }
@@ -1024,7 +1024,7 @@ function createClientRuntime(options: ExternalClientRuntimeOptions) {
           const data = record(JSON.parse(result.stdout) as unknown)
           if (definition.bundleId && data.CFBundleIdentifier !== definition.bundleId) throw new Error('应用的 bundle identifier 与官方客户端不一致')
           if (tool === 'deepseekDesktop') {
-            if (data.CFBundleExecutable !== 'DeepSeek Harness') throw new Error('DeepSeek 桌面版的主程序名与官方版本不一致')
+            if (data.CFBundleExecutable !== 'DeepSeek Harness') throw new Error('DeepSeek 桌面端的主程序名与官方版本不一致')
             await verifyPath(path.posix.join(canonical, 'Contents', 'MacOS', data.CFBundleExecutable), 'file')
           }
           const fingerprint = await macBundleFingerprint(canonical, info, data.CFBundleExecutable)
@@ -1574,8 +1574,8 @@ function createClientRuntime(options: ExternalClientRuntimeOptions) {
     if (client) return client
     if (errors.deepseekDesktop) {
       throw new Error(errors.deepseekDesktop === signatureMismatchMessage
-        ? 'DeepSeek 桌面版签名核对未通过，请从官网重新安装。'
-        : '未能确认 DeepSeek 桌面版的安装信息，请重新检测。')
+        ? 'DeepSeek 桌面端签名核对未通过，请从官网重新安装。'
+        : '未能确认 DeepSeek 桌面端的安装信息，请重新检测。')
     }
     return null
   }
@@ -1586,14 +1586,14 @@ function createClientRuntime(options: ExternalClientRuntimeOptions) {
     async launch(isCurrent: () => boolean) {
       // Never hand a path from a previous display scan to Explorer or LaunchServices.
       const client = await locateDeepSeekDesktop()
-      if (!client) throw new Error('未找到 DeepSeek 桌面版，请安装后重新检测。')
+      if (!client) throw new Error('未找到 DeepSeek 桌面端，请安装后重新检测。')
       if (!isCurrent()) throw new Error('账号已更换，请重新打开。')
       try {
         await openVerifiedClient(client)
       } catch {
         throw new Error(platform === 'win32'
-          ? 'Windows 未能打开 DeepSeek 桌面版，请在开始菜单中确认它能否打开。'
-          : 'macOS 未能打开 DeepSeek 桌面版，请在「应用程序」中确认它能否打开。')
+          ? 'Windows 未能打开 DeepSeek 桌面端，请在开始菜单中确认它能否打开。'
+          : 'macOS 未能打开 DeepSeek 桌面端，请在「应用程序」中确认它能否打开。')
       }
     },
   }

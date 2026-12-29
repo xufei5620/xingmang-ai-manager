@@ -152,7 +152,7 @@ function findCopyPath(root: string, relativePath: string, displayName: string, t
     const candidate = buildCopyPath(relativePath, displayName, index)
     if (!taken.has(foldName(candidate)) && !isPresent(resolveInside(root, candidate))) return candidate
   }
-  throw new GroupChatError('STORAGE_FAILED', `“${relativePath}”的副本过多，请整理项目文件夹后重试`)
+  throw new GroupChatError('STORAGE_FAILED', `“${relativePath}”的副本过多，请整理工作文件夹后重试`)
 }
 
 export async function planAdoption(input: {
@@ -246,7 +246,7 @@ function readIdentity(filePath: string): string | null {
 }
 
 /**
- * 项目文件夹是哪一个。同一个位置可能换了别的文件夹：客户删了重建、拷回一份、插了另一块盘。
+ * 工作文件夹是哪一个。同一个位置可能换了别的文件夹：客户删了重建、拷回一份、插了另一块盘。
  * 设备号不记，移动硬盘每次接上都可能不一样。
  */
 export interface FolderIdentity {
@@ -269,7 +269,7 @@ export function compareFolders(recorded: FolderIdentity | undefined, found: Fold
 
 function readFolderIdentity(directory: string): FolderIdentity | null {
   try {
-    // 项目文件夹本身可能搬过家，准备副本和写入都跟过去了，退回也要跟过去。
+    // 工作文件夹本身可能搬过家，准备副本和写入都跟过去了，退回也要跟过去。
     const stats = fs.lstatSync(resolveRelocatedPath(directory), { bigint: true })
     return stats.isDirectory() ? { number: String(stats.ino), createdAt: String(stats.birthtimeNs) } : null
   } catch {
@@ -557,7 +557,7 @@ async function revertOperations(adoptionRoot: string, journal: AdoptionJournal, 
       }
       if (operation.before === null) await deleteFile(targetRoot, operation.path, operation.after)
       else if (operation.backup !== null) {
-        ensureSafeDataDirectory(path.dirname(resolveInside(targetRoot, operation.path)), '项目文件夹')
+        ensureSafeDataDirectory(path.dirname(resolveInside(targetRoot, operation.path)), '工作文件夹')
         await placeFile(targetRoot, operation, backupPath(adoptionRoot, operation.backup), operation.before, operation.after, operation.mode)
       }
       restored += 1
@@ -571,7 +571,7 @@ async function revertOperations(adoptionRoot: string, journal: AdoptionJournal, 
     if (!isStillThere(targetRoot, folder)) break
     try {
       // 客户后来可能把它搬走，在原位放了一个指到别处的联接。那是客户的，不收。
-      assertNoReparseComponents(created, '项目文件夹')
+      assertNoReparseComponents(created, '工作文件夹')
       // 里面有客户的东西就删不掉，正好留着。
       await fs.promises.rmdir(created)
     } catch {
@@ -689,7 +689,7 @@ export async function applyAdoption(input: {
       if (!isStillThere(targetRoot, targetFolder)) throw new GroupChatError('FOLDER_UNAVAILABLE')
       started += 1
       if (operation.file) {
-        ensureSafeDataDirectory(path.dirname(resolveInside(targetRoot, operation.path)), '项目文件夹')
+        ensureSafeDataDirectory(path.dirname(resolveInside(targetRoot, operation.path)), '工作文件夹')
         await placeFile(targetRoot, operations[index], input.resolveSource(operation.file), operation.file.sha256, operation.before)
       } else await deleteFile(targetRoot, operation.path, operation.before)
       input.onProgress?.(0.5 + started / operations.length / 2)

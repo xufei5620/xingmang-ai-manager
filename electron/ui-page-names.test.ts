@@ -4,6 +4,8 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { switchAccountSource } from './account-source-switch'
 import { customerSentence } from './agents/install-progress'
+import { buildApplicationTrayMenu, type TrayUpdateEntry } from './application-tray'
+import { quitInstallPrompt } from './auto-update-install'
 import { describeBrokenConfig, describeConfigReset } from './broken-config-advice'
 import { activeProviderIds } from './catalog'
 import { cliExitHintLines, macosFolderAccessHintLines } from './cli-exit-hint'
@@ -22,6 +24,7 @@ import { buildStandingInstructionsContent } from './standing-instructions'
 import { UnrecognizedDarwinCliError } from './tool-installation'
 import { setPageNamesUi, uiPageNames, type UiPageNames } from './ui-page-names'
 import { isInNewInterface, readNewInterfaceNames, readQuotedNames, spokenNames } from './ui-page-names.test-support'
+import { buildInstallPrompt } from './update-install-prompt'
 import { buildXingmangAiSkillLauncher } from './xingmang-ai-skill'
 
 const root = path.join(__dirname, '..')
@@ -200,10 +203,10 @@ async function troubleSentences(ui: PackageUi) {
 
 /** 一个界面的所有叫法，要填空的各填一次。 */
 function everyWording(names: UiPageNames): string[] {
-  const { keys: { replaceExpired, ...keys }, checkItems: { fixedLine, ...checkItems }, resetConfig, connectionStep, codexDesktopLaunchHelp, ...plain } = names
+  const { keys: { replaceExpired, ...keys }, checkItems: { fixedLine, ...checkItems }, resetConfig, connectionStep, codexDesktopLaunchHelp, trayRestartToUpdate, ...plain } = names
   return [
     ...Object.values(plain), ...Object.values(keys), ...Object.values(replaceExpired), ...Object.values(checkItems), fixedLine('线路1'), fixedLine('线路2'),
-    resetConfig('Codex', true), resetConfig('Grok CLI', false), codexDesktopLaunchHelp('Codex'),
+    resetConfig('Codex', true), resetConfig('Grok CLI', false), codexDesktopLaunchHelp('Codex'), trayRestartToUpdate('1.0.1'), trayRestartToUpdate(''),
     ...(['retry', 'login', 'plan', 'limit', 'topup'] as const).map((remedy) => connectionStep(remedy, '')),
   ]
 }
@@ -325,6 +328,49 @@ function fileMatches(pattern: string, file: string): boolean {
 }
 
 afterEach(() => setPageNamesUi('classic'))
+
+it('points to the command-line Codex card when the desktop app cannot open', () => {
+  setPageNamesUi('1.0')
+  expect(uiPageNames().useCodexCli).toContain('「命令行」下的 Codex')
+  expect(uiPageNames().codexDesktopLaunchHelp('Codex')).toContain('「命令行」下的 Codex')
+})
+
+describe('update actions in the new interface', () => {
+  it.each(['win32', 'darwin'] as const)('explains that installing on quit reopens the app on %s', (platform) => {
+    setPageNamesUi('1.0')
+    const prompt = quitInstallPrompt('1.0.1', null, platform)
+    expect(prompt.buttons).toEqual(['重启更新', '退出，下次再安装'])
+    expect(prompt.detail).toContain('星芒将先关闭，安装完成后自动打开')
+    expect(prompt.detail.includes('钥匙串')).toBe(platform === 'darwin')
+  })
+
+  it('keeps the safe choice first in the automatic update prompt', () => {
+    setPageNamesUi('1.0')
+    expect(buildInstallPrompt('1.0.1', 'win32', { unattended: false }).buttons).toEqual(['稍后再说', '重启更新'])
+  })
+
+  it('uses the same restart action in the tray without promising that the system installer restarts the app', () => {
+    setPageNamesUi('1.0')
+    const actions = { onOpen: vi.fn(), onNavigate: vi.fn(), onLaunchTool: vi.fn(), onQuit: vi.fn(), onInstallUpdate: vi.fn() }
+    const labels = (update: TrayUpdateEntry) => buildApplicationTrayMenu({ installedTools: [], update }, actions, vi.fn()).map(item => item.label)
+    expect(labels({ kind: 'downloaded', version: '1.0.1' })).toContain('重启更新到 1.0.1')
+    expect(labels({ kind: 'downloaded', version: null })).toContain('重启更新')
+    expect(labels({ kind: 'downloaded', version: '1.0.1', systemInstaller: true })).toContain('安装新版本 1.0.1')
+    expect(labels({ kind: 'downloaded', version: '1.0.0', rollback: true })).toContain('重启并回退至 1.0.0 版')
+    const linux = quitInstallPrompt('1.0.1', 'system-installer', 'linux')
+    expect(linux.buttons[0]).toBe('关闭并安装')
+    expect(linux.detail).toContain('请从应用菜单重新打开星芒')
+  })
+
+  it('names the real restart button in a manual download notification', () => {
+    setPageNamesUi('1.0')
+    const notice = updateDesktopNotification({
+      phase: 'downloaded', currentVersion: '1.0.0', availableVersion: '1.0.1', releaseName: null,
+      releaseNotesText: null, checkedAt: null, progress: null, error: null, development: false,
+    })
+    expect(notice?.body).toContain('「设置 › 版本更新」重启更新')
+  })
+})
 
 it('points exhausted keys to the 1.0 allowance editor only in the new interface', () => {
   setPageNamesUi('1.0')

@@ -143,10 +143,10 @@ function describeCause(cause: StopCause): StopNotice {
     case 'SUBSCRIPTION_LIMIT': {
       const message = cause.customerMessage ?? ''
       const period = quotaPeriod(message)
-      if (period) return { tone: 'warning', icon: 'wallet', title: `订阅的${period}限额已用完`, detail: '下一周期开始时自动恢复，也可以调整扣费方式', actions: actions(resume) }
+      if (period) return { tone: 'warning', icon: 'wallet', title: `订阅的${period}限额已用完`, detail: '下一周期开始时自动恢复，也可以调整扣费顺序', actions: actions(resume) }
       const title = message.startsWith('没有生效的订阅') ? '没有生效的订阅'
         : message.startsWith('订阅额度已用完') ? '订阅额度已用完' : '订阅额度暂不可用'
-      return { tone: 'warning', icon: 'wallet', title, detail: '请检查订阅或调整扣费方式', actions: actions(resume) }
+      return { tone: 'warning', icon: 'wallet', title, detail: '请检查订阅或调整扣费顺序', actions: actions(resume) }
     }
     case 'TOOL_NOT_INSTALLED':
       return { tone: 'warning', icon: 'package', title: `未安装 ${providerName}`, detail: '安装后可继续此对话', actions: actions('install') }
@@ -172,7 +172,7 @@ function describeCause(cause: StopCause): StopNotice {
       return { tone: 'warning', icon: 'image', title: '对话里的图片或内容太多', detail: '无法继续发送，请新建对话继续', actions: actions('new-conversation') }
     case 'PROJECT_FOLDER_NOT_FOUND':
       if (cause.movingFolder) return { tone: 'busy', icon: 'loader-circle', title: '正在换到新文件夹', actions: [] }
-      if (cause.checkingFolder) return { tone: 'busy', icon: 'loader-circle', title: '正在核对项目文件夹', actions: [] }
+      if (cause.checkingFolder) return { tone: 'busy', icon: 'loader-circle', title: '正在核对工作文件夹', actions: [] }
       if (cause.inDefaultWorkspace) {
         const notice = { tone: 'warning', icon: 'folder-search', title: '找不到默认工作文件夹' } as const
         return cause.canChooseFolder
@@ -187,8 +187,8 @@ function describeCause(cause: StopCause): StopNotice {
         }
       }
       return cause.canChooseFolder
-        ? { tone: 'warning', icon: 'folder-search', title: '找不到项目文件夹', detail: '可能已改名、移走或删除，重新选择后在新对话中继续', actions: actions('choose-folder', resume) }
-        : { tone: 'warning', icon: 'folder-search', title: '找不到项目文件夹', detail: '可能已改名、移走或删除，恢复原来的文件夹后可以重试', actions: actions(resume) }
+        ? { tone: 'warning', icon: 'folder-search', title: '找不到工作文件夹', detail: '可能已改名、移走或删除，重新选择后在新对话中继续', actions: actions('choose-folder', resume) }
+        : { tone: 'warning', icon: 'folder-search', title: '找不到工作文件夹', detail: '可能已改名、移走或删除，恢复原来的文件夹后可以重试', actions: actions(resume) }
     case 'MODEL_UNAVAILABLE':
     case 'MODEL_TEMPORARILY_UNAVAILABLE':
       return modelNotice(cause)

@@ -337,7 +337,7 @@ export function createChatProjects(
         if (!chat || !target || !take(await chat.hosted.checkProjectFolder(target)).available) reject('PROJECT_FOLDER_NOT_FOUND')
         return target.projectPath
       })
-      if (!result.ok) throw new Error('找不到当前对话的项目文件夹，请重新选择。')
+      if (!result.ok) throw new Error('找不到当前对话的工作文件夹，请重新选择。')
       return result.data
     },
     forkProjectConversation(input: { readonly conversationId: string; readonly replacementId: string }) {
@@ -347,7 +347,7 @@ export function createChatProjects(
         if (!chat) reject('UNSUPPORTED')
         const selected = await replacement(lease, input.conversationId)
         scope.check(lease)
-        if (!selected || selected.replacementId !== input.replacementId) reject('PROJECT_FOLDER_NOT_FOUND', '项目文件夹已变化，请重新核对。')
+        if (!selected || selected.replacementId !== input.replacementId) reject('PROJECT_FOLDER_NOT_FOUND', '工作文件夹已变化，请重新核对。')
         return take(await chat.hosted.forkProjectConversation(selected.target, input.conversationId))
       })
     },
@@ -371,7 +371,7 @@ export function createChatProjects(
         if (!chat) reject('UNSUPPORTED')
         const target = await projectTarget(lease, input.projectId)
         scope.check(lease)
-        if (!target) reject('PROJECT_FOLDER_NOT_FOUND', '无法确认项目文件夹，请重新选择。')
+        if (!target) reject('PROJECT_FOLDER_NOT_FOUND', '无法确认工作文件夹，请重新选择。')
         return take(await chat.hosted.openProjectFolder(target))
       })
     },
@@ -384,7 +384,7 @@ export function createChatProjects(
         if (!chat) reject('UNSUPPORTED')
         const target = await projectTarget(lease, projectId)
         scope.check(lease)
-        if (!target) reject('PROJECT_FOLDER_NOT_FOUND', '无法确认项目文件夹，请重新选择。')
+        if (!target) reject('PROJECT_FOLDER_NOT_FOUND', '无法确认工作文件夹，请重新选择。')
         return take(await chat.hosted.createProjectConversation(target, options))
       })
     },
@@ -485,7 +485,7 @@ export function createChatProjects(
         await preferences.update(lease, settings => {
           resolveOldProjectIds(settings, initial.conversations, identify)
           const current = settings[projectId] ?? {}
-          if (JSON.stringify(current.linked) !== JSON.stringify(before[projectId]?.linked)) reject('INVALID_INPUT', '项目文件夹已变化，请重新选择。')
+          if (JSON.stringify(current.linked) !== JSON.stringify(before[projectId]?.linked)) reject('INVALID_INPUT', '工作文件夹已变化，请重新选择。')
           const ids = new Set(current.linked?.ids)
           if (target !== projectId && !ids.has(target)) {
             if (settings[target] || Object.values(settings).some(item => item.linked?.ids.includes(target))) {

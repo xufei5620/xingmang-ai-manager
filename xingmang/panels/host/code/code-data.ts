@@ -12,7 +12,7 @@ import { formatUpdatedAt } from '../../pages/history/history-list'
 const toolIds: Readonly<Record<CodeWorkbenchProviderId, CodeToolId>> = { dsh: 'deepseek', codex: 'codex', claude: 'claude-code' }
 
 const toolInfo: Readonly<Record<CodeWorkbenchProviderId, Pick<CodeTool, 'name' | 'fullName' | 'logo'>>> = {
-  dsh: { name: 'DeepSeek', fullName: 'DeepSeek Harness', logo: 'deepseek' },
+  dsh: { name: 'DeepSeek', fullName: 'DeepSeek', logo: 'deepseek' },
   codex: { name: 'Codex', fullName: 'Codex', logo: 'openai' },
   claude: { name: 'Claude Code', fullName: 'Claude Code', logo: 'claude-code' },
 }

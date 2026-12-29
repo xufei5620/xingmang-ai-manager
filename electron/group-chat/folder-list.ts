@@ -18,7 +18,7 @@ export interface GroupChatFoldersOptions {
   readonly root: string
   readonly platform: NodeJS.Platform
   readonly home: string
-  /** 新建的项目文件夹放在哪一层下面。 */
+  /** 新建的工作文件夹放在哪一层下面。 */
   projectsDirectory(): string
   currentLease(): GroupChatLease | null
   /** 打开系统的文件夹选择窗口，取消给 null。 */
@@ -120,7 +120,7 @@ export function createGroupChatFolders(options: GroupChatFoldersOptions): GroupC
         // 桌面、文档可能搬到了别的盘。先换成实际位置，再照原样严查。
         const folderPath = resolveRelocatedPath(path.resolve(chosen))
         if (classifyWorkspace(folderPath, { platform: options.platform, home: options.home }) !== null) {
-          throw new GroupChatError('FOLDER_UNAVAILABLE', '请选择具体的项目文件夹，不能使用整个桌面、文档、磁盘或系统文件夹')
+          throw new GroupChatError('FOLDER_UNAVAILABLE', '请选择具体的工作文件夹，不能使用整个桌面、文档、磁盘或系统文件夹')
         }
         if (!isPlainFolder(folderPath)) throw new GroupChatError('FOLDER_UNAVAILABLE')
         if (accountKey() !== key) throw new GroupChatError('ACCOUNT_SWITCHED')
@@ -142,7 +142,7 @@ export function createGroupChatFolders(options: GroupChatFoldersOptions): GroupC
         created = claimCanvasDefaultProjectFolder(resolveRelocatedPath(options.projectsDirectory()), name)
       } catch (error) {
         const { code } = error as NodeJS.ErrnoException
-        throw new GroupChatError(code === 'ENOSPC' ? 'INSUFFICIENT_SPACE' : 'STORAGE_FAILED', code === 'ENOSPC' ? undefined : '无法在“文档”中新建项目文件夹，请检查写入权限后重试')
+        throw new GroupChatError(code === 'ENOSPC' ? 'INSUFFICIENT_SPACE' : 'STORAGE_FAILED', code === 'ENOSPC' ? undefined : '无法在“文档”中新建工作文件夹，请检查写入权限后重试')
       }
       return remember(keyOf(owner), created)
     },
