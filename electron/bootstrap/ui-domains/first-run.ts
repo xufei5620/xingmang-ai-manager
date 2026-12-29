@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { dialog, shell } from 'electron'
+import { cliCatalog } from '../../catalog'
 import { createFirstRunArtifacts } from '../../first-run/artifacts'
 import type { FirstRunProvider } from '../../first-run/default-tool'
 import { createFirstRunDispatcher, type FirstRunChatPort, type FirstRunToolReadiness } from '../../first-run/dispatch'
@@ -9,6 +10,7 @@ import { createFirstRunMetrics } from '../../first-run/metrics'
 import { createFirstRunUnsentStore } from '../../first-run/unsent-store'
 import { createUpgradeNotice } from '../../first-run/upgrade-notice'
 import { readHarnessDiskSpace } from '../../harness-install'
+import { toolInstallOffMessage } from '../../remote-features'
 import type { ToolInstallBoard } from '../../tool-install-board'
 import type { AgentToolId } from '../../ui-bridge/core/agents-contract'
 import type { ChatDraft } from '../../ui-bridge/core/chat-contract'
@@ -50,10 +52,11 @@ function createSharedInstalls(board: ToolInstallBoard): FirstRunSharedInstalls {
   return {
     current: (providerId) => find(providerId, board.current) ?? null,
     interrupted: (providerId) => find(providerId, board.interrupted) ?? false,
-    failure: (providerId) => find(providerId, board.failure) ?? null,
+    failure: (providerId) => find(providerId, (id) => board.failure(id, 'agents')) ?? null,
     deepSeekCancelled: board.deepSeekCancelled,
     forget: (providerId) => { find(providerId, board.forget) },
     start: (providerId, cancel) => find(providerId, (id) => board.start(id, 'home', cancel)) ?? null,
+    failPreparation: (providerId, failure) => { find(providerId, (id) => board.failPreparation(id, failure)) },
     prepare(providerId, state) {
       // 首页自己说的，不用再告诉首页一遍。
       telling = true
@@ -126,6 +129,18 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     saveExplicitDefault: (lease, providerId) => ports.chat.saveDefaultProvider(lease, providerId),
     installs: createSharedInstalls(installs),
     installerFor: (providerId) => (Object.hasOwn(installers, providerId) ? installers[providerId] : null),
+    async assertInstallAllowed(providerId, signal) {
+      // 和「AI 智能体」用同一份开关和账号检查。DeepSeek 没有独立的安装开关。
+      const checkSwitch = () => providerId === 'codex' || providerId === 'claude'
+        ? environment.remoteFeatures.assertOn(`install:${providerId}`, toolInstallOffMessage(cliCatalog[providerId].name))
+        : undefined
+      await checkSwitch()
+      signal.throwIfAborted()
+      await environment.hostOptions.installAccountCheck?.assertCanInstall(signal)
+      // 等账号站回复期间可能收到了新的停用通知。
+      signal.throwIfAborted()
+      await checkSwitch()
+    },
     readInstallDiskSpace: (providerId) => providerId === 'dsh'
       ? readHarnessDiskSpace({ userDataDirectory: environment.userDataDirectory, windowsExecutionMode: systemService.windowsExecutionMode ?? 'trusted-only' })
       : readInstallDiskSpace(environment.userDataDirectory),

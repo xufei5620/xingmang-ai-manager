@@ -43,6 +43,8 @@ export interface AgentToolFailure {
   readonly installed?: true
   /** 认不出是哪一类时不给，用下面三句。 */
   readonly reason?: AgentInstallFailureReason
+  /** 首页重试已判明是网络超时。不能只凭 network 把它写成连接中断。 */
+  readonly networkTimeout?: true
   /** 只在空间不足、现在也确实不够时给。 */
   readonly diskSpace?: FirstRunDiskSpace
   readonly shortLabel: string

@@ -192,6 +192,12 @@ function readPercent(state: FirstRunInstallState): number | null {
   return typeof percent === 'number' && Number.isFinite(percent) ? Math.round(Math.min(100, Math.max(0, percent))) : null
 }
 
+function retryOnAgentsPage({ retryPage, failureKind }: FirstRunInstallState): boolean {
+  // 首页按这个标记同时决定按钮文字和点击去向。提示直接重试的两种失败不用回原卡片。
+  const failure = installFailures[failureKind ?? 'unknown']
+  return retryPage === 'agents' && failure !== 'unknown' && failure !== 'damaged'
+}
+
 /**
  * 主程序给的安装状态换成画面要的样子。`showInstallAction` 是客户自己选过、又卸载了的那一家：
  * 不自动装回来，只给一个按钮。没有要说的就返回 undefined。
@@ -226,7 +232,7 @@ export function readInstallView(state: FirstRunInstallState, showInstallAction: 
         ...(state.problemCode ? { problemCode: state.problemCode } : {}),
         ...((state.failureKind ?? 'unknown') === 'unknown' && state.customerMessage ? { detail: state.customerMessage.replace(/^安装未完成，/, '') } : {}),
         ...(state.diskSpace ? { disk: toInstallDisk(state.diskSpace) } : {}),
-        ...(state.retryPage === 'agents' ? { onAgentsPage: true } : {}),
+        ...(retryOnAgentsPage(state) ? { onAgentsPage: true } : {}),
       }
     case 'ready':
       return { status: 'ready' }
