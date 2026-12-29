@@ -325,6 +325,21 @@ jobs:
           printf '%s\n' "$plan"
           printf '%s\n' "$plan" >> "$GITHUB_OUTPUT"
 
+      # 单发 macOS 不经过 Windows / Linux 的发布前置检查。占 tag 前就核对首行和本版正文，
+      # 免得上传后创建 GitHub Release 时才发现取不出这一节。
+      - name: Check the release notes before reserving the tag
+        id: release-notes
+        if: ${{ steps.plan.outputs.action != 'none' }}
+        run: |
+          node <<'NODE'
+          const { version } = require('./package.json')
+          const { assertReleaseNotesVersionIsPublishable } = require('./scripts/verify-release-environment.cjs')
+          const { extractReleaseNotes } = require('./scripts/extract-release-notes.cjs')
+          const source = require('node:fs').readFileSync('release-notes.md', 'utf8')
+          assertReleaseNotesVersionIsPublishable({ publicReleaseMode: true }, source, version)
+          extractReleaseNotes(source, version)
+          NODE
+
       # 把这次选的「上传以后先推给多少」写到运行页面上：这个作业几分钟就跑完，批的人第一次批准（Mac 出包）
       # 和第二次批准（上传）之前都看得到；选了 100 另打一条黄色提示。比例写错（从接口触发时）就在这里停下，
       # tag 还没占。这次不对外发时不写。

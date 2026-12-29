@@ -1066,6 +1066,7 @@ const { ReleaseTagPlanError, planReleaseTag } = require('./release-tag-plan.cjs'
 
 const tagJob = workflow.jobs['release-tag']
 const planStep = tagJob.steps.find((step) => step.id === 'plan')
+const notesStep = tagJob.steps.find((step) => step.id === 'release-notes')
 const reserveStep = tagJob.steps.find((step) => /Reserve the release tag/.test(step.name || ''))
 const SHIPPED = 'a'.repeat(40)
 const EARLIER = 'b'.repeat(40)
@@ -1105,6 +1106,17 @@ test('the release tag is reserved before anything is built', () => {
   })
   assert.equal(publishes('success'), true)
   for (const reserved of ['failure', 'skipped', 'cancelled']) assert.equal(publishes(reserved), false, reserved)
+})
+
+test('even a macOS-only publish checks the release notes before reserving the tag', () => {
+  const check = tagJob.steps.indexOf(notesStep)
+  assert.ok(check > tagJob.steps.indexOf(planStep) && check < tagJob.steps.indexOf(reserveStep))
+  assert.equal(notesStep.if, "${{ steps.plan.outputs.action != 'none' }}")
+  assert.equal(notesStep['continue-on-error'], undefined)
+  assert.equal(evaluateCondition(publishJob.if, {
+    inputs: { platforms: 'macos' },
+    needs: { 'release-tag': 'failure', 'windows-build': 'skipped', 'macos-build': 'success' },
+  }), false)
 })
 
 test('only the tag job and the approved publish job can write to the repository', () => {
@@ -2709,6 +2721,34 @@ function getRolloutSigner() {
 
 // 受控发布只在 Ubuntu 上跑。显式给出 Git Bash 也可以在 Windows 使用同一份离线夹具。
 const macWorkflowBash = process.platform === 'win32' ? process.env.XINGMANG_TEST_GIT_BASH : SHELL_PATH
+
+test('the release notes step refuses stale, unreleased or empty notes without installed packages', {
+  skip: !macWorkflowBash && '需要 Bash，Windows 可指定 XINGMANG_TEST_GIT_BASH',
+}, (t) => {
+  assert.ok(notesStep?.run, '发布前必须有检查更新说明的步骤')
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-release-notes-'))
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }))
+  fs.cpSync(path.join(root, 'scripts'), path.join(cwd, 'scripts'), { recursive: true })
+  fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ version: '1.0.0' }))
+  function run(notes) {
+    fs.writeFileSync(path.join(cwd, 'release-notes.md'), notes)
+    const result = spawnSync(macWorkflowBash, ['-ec', 'node() { "$TEST_NODE" "$@"; }\n' + notesStep.run], {
+      cwd, encoding: 'utf8',
+      env: { PATH: '/usr/bin:/bin', TEST_NODE: process.execPath.replaceAll('\\', '/') },
+    })
+    assert.ifError(result.error)
+    return result
+  }
+  const previous = '0.2.27\n\n- 上一版。\n'
+  const matching = '\r\n1.0.0\r\n\r\n- 这一版。\r\n' + previous
+  const valid = run(matching)
+  assert.equal(valid.status, 0, valid.stderr)
+  for (const source of [previous, '未发布\n' + matching, '1.0.0\n\n' + previous, '']) {
+    const refused = run(source)
+    assert.notEqual(refused.status, 0, source)
+    assert.match(refused.stderr, /release-notes\.md|更新说明|这一节是空的/)
+  }
+})
 
 test('a two-site macOS publish freezes the signed bytes and both mirrors use those exact archives', {
   skip: !macWorkflowBash && '需要 Bash，Windows 可指定 XINGMANG_TEST_GIT_BASH',
