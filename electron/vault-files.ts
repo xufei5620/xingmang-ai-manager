@@ -23,7 +23,7 @@ interface VaultDirectories {
   readonly userData: string
   legacyOutputRoot(): string
   readonly windowsExecutionMode?: WindowsCliExecutionMode
-  readonly installation?: { readonly home: string; readonly execPath: string }
+  readonly installation?: { readonly home: string; readonly execPath?: string }
 }
 
 type SavePreview = (target: VaultCopyTarget, confirm: VaultConfirm) => Promise<VaultCopyRecord | null>
@@ -85,7 +85,7 @@ export function createVaultContext(directories: VaultDirectories, identity: Acti
   if (directories.installation) {
     const { home, execPath } = directories.installation
     candidates.add(roots.assetOutputDirectory(path.join(home, aiOutputFolderName)))
-    const legacy = resolveLegacyAiOutputRoot({ isPackaged: true, execPath })
+    const legacy = execPath && resolveLegacyAiOutputRoot({ isPackaged: true, execPath })
     if (legacy) candidates.add(roots.assetOutputDirectory(legacy))
   }
   const pins = [data]

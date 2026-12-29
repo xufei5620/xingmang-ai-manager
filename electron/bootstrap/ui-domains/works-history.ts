@@ -1,10 +1,12 @@
 import { randomBytes } from 'node:crypto'
 import { createHistoryVault } from '../../history-vault'
 import { accountRealms } from '../../realm-account'
+import type { RecoverySession } from '../../recovery-account'
 import type { WorkHistoryItem, WorkHistoryPage, WorkHistoryQuery, WorkHistorySection } from '../../ui-bridge/core/works-contract'
 import { readVaultAsset } from '../../vault-assets'
 import type { VaultContext, VaultEntry } from '../../vault-context'
 import { createVaultContext } from '../../vault-files'
+import { inspectRecoveredWorks, type RecoveredWork } from '../../vault-recovered'
 import { readVaultText } from '../../vault-text'
 import type { MediaWorkContent } from '../../work-view'
 import type { UiDomainEnvironment } from './types'
@@ -13,19 +15,28 @@ import { saveHistoryMedia } from './works-history-save'
 const sections: readonly WorkHistorySection[] = ['conversation', 'media', 'canvas', 'studio']
 const pageSize = 24
 
+export interface HistorySources {
+  legacyOutputRoot(): string
+  readonly legacyHome?: string
+  captureRecovery?(): RecoverySession
+}
+
 interface HistoryIndex {
   readonly context: VaultContext
   readonly items: Record<WorkHistorySection, WorkHistoryItem[]>
-  readonly originals: Map<string, VaultEntry>
+  readonly originals: Map<string, VaultEntry | RecoveredWork>
 }
 
-async function inspect(context: VaultContext): Promise<HistoryIndex> {
+async function inspect(context: VaultContext, sources: HistorySources): Promise<HistoryIndex> {
   const items: HistoryIndex['items'] = { conversation: [], media: [], canvas: [], studio: [] }
-  const originals = new Map<string, VaultEntry>()
+  const originals: HistoryIndex['originals'] = new Map()
   const entries = await createHistoryVault(context).inspect({ includeTasks: false })
   context.assertCurrent()
-  // 旧画布文件名是随机编号，项目绑定目录也可能比默认目录更新。汇齐各目录再分页。
-  for (const entry of [...entries].sort((a, b) => (b.recordedAt ?? 0) - (a.recordedAt ?? 0))) {
+  const recovered = sources.captureRecovery ? await inspectRecoveredWorks(context, sources.captureRecovery) : []
+  context.assertCurrent()
+  // 从找回提醒进来先看到这批结果，两个来源各自按日期倒排。
+  const classic = [...entries].sort((a, b) => (b.recordedAt ?? 0) - (a.recordedAt ?? 0))
+  for (const entry of [...recovered, ...classic]) {
     const { kind, title, preview, state } = entry
     if (kind === 'task') continue
     const section = kind === 'image' || kind === 'video' ? 'media' : kind
@@ -54,13 +65,11 @@ export interface HistoryMedia {
   save(): Promise<boolean>
 }
 
-export function createWorksHistory(environment: UiDomainEnvironment, outputRoot: () => string) {
+export function createWorksHistory(environment: UiDomainEnvironment, sources: HistorySources) {
   let current: Promise<HistoryIndex> | undefined
-  let reading = false
 
   function reset() {
     current = undefined
-    reading = false
   }
 
   function start(): Promise<HistoryIndex> {
@@ -70,23 +79,23 @@ export function createWorksHistory(environment: UiDomainEnvironment, outputRoot:
     const realmId = siteId === 'xm' ? 'xm-account' : 'api-account'
     const realm = accountRealms[realmId]
     const context = createVaultContext({
-      userData: environment.userDataDirectory, legacyOutputRoot: outputRoot,
+      userData: environment.userDataDirectory, legacyOutputRoot: sources.legacyOutputRoot,
+      installation: sources.legacyHome ? { home: sources.legacyHome } : undefined,
       windowsExecutionMode: environment.windowsExecution.mode,
     }, {
       siteId: realm.siteId, realmId, accountOrigin: realm.origin, userId: String(userId), sessionRevision,
     }, () => {
       if (!ticket.isCurrent() || ticket.lease.sessionRevision !== sessionRevision) throw new Error('账号已经切换')
     })
-    reading = true
-    const pending = inspect(context)
+    const pending = inspect(context, sources)
     current = pending
-    void pending.then(() => { if (current === pending) reading = false }, () => { if (current === pending) reset() })
+    void pending.catch(() => { if (current === pending) reset() })
     return pending
   }
 
   async function list(input: WorkHistoryQuery): Promise<WorkHistoryPage> {
     // 进页才读旧库。同一页内切分类、搜索和翻页都用同一份名单，不能每敲一个字都把磁盘重读一遍。
-    const pending = !current || (!input.section && !reading) ? start() : current
+    const pending = !current || !input.section ? start() : current
     const index = await pending
     index.context.assertCurrent()
     if (pending !== current) throw new Error('请重新读取以前的内容')
@@ -120,7 +129,7 @@ export function createWorksHistory(environment: UiDomainEnvironment, outputRoot:
         if (!active()) throw new Error('预览已关闭')
       },
     }
-    const asset = await readVaultAsset(guard, kind, entry.id)
+    const asset = 'readRecovered' in entry ? await entry.readRecovered(guard) : await readVaultAsset(guard, kind, entry.id)
     guard.assertCurrent()
     const mimeType = kind === 'video' ? 'video/mp4' : asset.extension === 'jpg' ? 'image/jpeg' : 'image/' + asset.extension
     // 隔离视图分段读取和另存为都使用这一次核过的原件，绝不重新解析界面传来的位置。

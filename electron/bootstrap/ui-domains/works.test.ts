@@ -1,8 +1,11 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { chatHistoryDirectoryName } from '../../ai-chat-history-store'
+import { createActiveIdentityReader } from '../../active-identity'
+import { createRecoveryInbox } from '../../recovery-inbox'
 import type { WorkHistoryPage } from '../../ui-bridge/core/works-contract'
 import { videoStudioProjectsDirectoryName } from '../../video-studio-project-store'
 import type { AiMediaLibraryEntry } from '../../ai-media-asset-service'
@@ -29,7 +32,7 @@ const place = { bounds: { x: 0, y: 0, width: 800, height: 600 }, visible: true }
 
 describe('works domain', () => {
   let root = ''
-  beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-works-')) })
+  beforeEach(() => { root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'xm-works-')) })
   afterEach(async () => { await fs.promises.rm(root, { recursive: true, force: true }) })
 
   function createFixture(overrides: Partial<WorksDependencies> = {}, onView?: () => void) {
@@ -214,6 +217,76 @@ describe('works domain', () => {
       expect.soft(items.map(item => item.title), section).toEqual(section === 'media'
         ? ['图片 · 2026-02-01', '图片 · 2026-01-01'] : ['新记录', '最早的'])
     }
+  })
+
+  it('lists both classic output locations read-only and keeps the home fallback scoped to the selected realm', async () => {
+    const home = path.join(root, 'home')
+    const output = path.join(home, 'Documents', 'XingmangAI')
+    const fallback = path.join(home, 'XingmangAI')
+    let primary = output
+    const fixture = createFixture({ legacyHome: home, legacyOutputRoot: () => primary })
+    expect((await historyPage(fixture)).total).toBe(0)
+    expect(fs.existsSync(home)).toBe(false)
+    const files = [output, fallback, path.join(fallback, 'realms', 'api-account'), fallback].map((base, i) => {
+      const directory = path.join(base, i === 3 ? 'user-8' : 'user-7', '2026-01-0' + (i + 1))
+      fs.mkdirSync(directory, { recursive: true })
+      const file = path.join(directory, 'xingmang-' + String(i).repeat(43) + '.mp4')
+      fs.writeFileSync(file, Buffer.from('000000186674797069736f6d00000000', 'hex'))
+      return file
+    })
+    const before = files.map((file) => [fs.readFileSync(file), fs.statSync(file).mtimeMs])
+    const page = await historyPage(fixture)
+    expect(page.items.map(({ title }) => title)).toEqual(['视频 · 2026-01-02', '视频 · 2026-01-01'])
+    expect(JSON.stringify(page)).not.toMatch(/XingmangAI|user-7/)
+    primary = fallback
+    expect((await historyPage(fixture)).items).toMatchObject([{ title: '视频 · 2026-01-02', state: 'ready' }])
+    fixture.beginSwitch()
+    primary = path.join(output, 'realms', 'api-account')
+    fixture.finishSwitch({ siteId: 'api', userId: 7, sessionRevision: 2 })
+    expect((await historyPage(fixture)).items).toMatchObject([{ title: '视频 · 2026-01-03', state: 'ready' }])
+    expect(files.map((file) => [fs.readFileSync(file), fs.statSync(file).mtimeMs])).toEqual(before)
+  })
+
+  it('offers a newly delivered image from the current inbox without disclosing its receipt or touching the file', async () => {
+    const data = path.join(root, 'data')
+    const identities = createActiveIdentityReader({ siteId: 'solov', realmId: 'xm-account', accountOrigin: 'https://unit.test' }, {
+      getSessionRevision: () => 1, getSessionState: () => ({ authenticated: true, account: { userId: 7 } }),
+    })
+    const recovery = createRecoveryInbox({
+      userData: data, identities, assertReady() {}, media: { localVolumes: async () => [path.parse(root).root] },
+      resolveLegacyVideo: async () => { throw new Error('unexpected video lookup') },
+      takeover: { hasClassicWork: () => false, hasActiveGeneration: () => false, mayAlreadyBeStored: async () => false },
+    })
+    const ready = deferred<void>()
+    const fixture = createFixture({ captureRecovery: recovery.capture }, () => ready.resolve())
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64')
+    const stash = path.join(data, 'ai-unsaved-images', 'user-7')
+    fs.mkdirSync(stash, { recursive: true })
+    fs.writeFileSync(path.join(stash, createHash('sha256').update(png).digest('hex') + '.png'), png)
+    const media = path.join(root, 'media')
+    await recovery.takeOver(7)
+    await recovery.chooseFirstRoot(7, media)
+    expect((await historyPage(fixture)).total).toBe(0)
+    expect(await recovery.images.flush(7)).toBe('complete')
+    const location = path.join(media, 'xm-account', 'user-7', 'recovered', 'v1')
+    const [deliveryId] = fs.readdirSync(location)
+    const file = path.join(location, deliveryId, 'asset.png')
+    const before = fs.statSync(file).mtimeMs
+    const page = await historyPage(fixture)
+    expect(page.items).toMatchObject([{ kind: 'image', state: 'ready', title: expect.stringContaining('找回') }])
+    expect(JSON.stringify(page)).not.toContain(deliveryId)
+    expect(JSON.stringify(page)).not.toMatch(/xm-account|user-7|asset\.png|recovered\/v1/)
+    const { id } = page.items[0]
+    expect(await fixture.call('openWork', { workId: id, ...place })).toMatchObject({ ok: true })
+    await ready.promise
+    const { content } = fixture.views[0].options
+    if (content.kind === 'web') throw new Error('unexpected web view')
+    expect(await content.read((size) => ({ start: 0, end: size - 1 }))).toEqual({ mimeType: 'image/png', bytes: png, totalBytes: png.length })
+    expect(fs.statSync(file).mtimeMs).toBe(before)
+    fixture.beginSwitch()
+    fixture.finishSwitch({ siteId: 'xm', userId: 8, sessionRevision: 2 })
+    await expect(content.read(() => null)).rejects.toThrow()
+    expect((await historyPage(fixture)).total).toBe(0)
   })
 
   it('only offers an original media copy from the visible selection and revokes the preview on switch', async () => {

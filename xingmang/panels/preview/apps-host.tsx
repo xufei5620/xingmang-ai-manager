@@ -4,6 +4,7 @@ import '../styles/index.css'
 import { APP_CENTER_DISPLAY_NAMES, type AppCenterAppDescriptor } from '../../core/app-center-contract'
 import type { AnnouncementsDomainEvent, AnnouncementsSnapshot } from '../../core/announcements-contract'
 import type { MessageCenterEvent, MessageCenterItem, MessageCenterSnapshot, MessageTarget } from '../../core/messages-contract'
+import type { StorageDomainEvent, StorageSnapshot } from '../../core/storage-contract'
 import type { AddedWork, RecentWork, WorkHistoryItem, WorkHistoryQuery, WorksDomainEvent, WorkShortcut } from '../../core/works-contract'
 import type { TeamworkListItem } from '../../core/teamwork-contract'
 import { createFakeBridge, createFakeCatalog, createFakeProvider, createFakeSession } from '../host/fake-bridge'
@@ -16,6 +17,8 @@ declare global {
     appsHost: {
       calls: Array<readonly [name: string, input?: unknown]>
       history?: boolean
+      historyScans: number
+      reportRecovery(count: number, createdByDefault?: boolean, sessionRevision?: number): void
       holdHistory?(): void
       releaseHistory?(): void
       /** 下一次“导入网页”的结果：null 是客户没选。 */
@@ -63,7 +66,23 @@ let revision = 1
 let waiting = 0
 let requested: MessageTarget | null = null
 const workListeners = new Set<(event: WorksDomainEvent) => void>()
+const storageListeners = new Set<(event: StorageDomainEvent) => void>()
 const messageListeners = new Set<(event: MessageCenterEvent) => void>()
+
+function storageState(recoveredWorks = 0, createdByDefault = false, sessionRevision = revision): StorageSnapshot {
+  return {
+    sessionRevision, recoveredWorks, createdByDefault, state: 'ready', displayLocation: 'D 盘 · 星芒AI素材',
+    missingWorks: 0, earlierFolder: null, progress: null, lastMove: null, waitingWorks: 0, needsReviewWorks: 0,
+  }
+}
+
+const storage = {
+  getState: async () => ok(storageState()),
+  subscribe(listener: (event: StorageDomainEvent) => void) {
+    storageListeners.add(listener)
+    return () => { storageListeners.delete(listener) }
+  },
+}
 
 function emit(event: { type: 'changed' } | { type: 'view'; workId: string; state: 'open'; wantsInternet?: true } | { type: 'view'; workId: string; state: 'failed'; message: string } | { type: 'shortcut'; workId: string; shortcut: WorkShortcut }) {
   for (const listener of workListeners) listener({ ...event, sessionRevision: revision })
@@ -80,7 +99,9 @@ const oldConversations: WorkHistoryItem[] = Array.from({ length: 31 }, (_, index
 }))
 
 const works = {
-  async listHistory({ section = 'conversation', offset, query }: WorkHistoryQuery) {
+  async listHistory(input: WorkHistoryQuery) {
+    const { section = 'conversation', offset, query } = input
+    if (!input.section) window.appsHost.historyScans += 1
     const present = window.appsHost.history && revision === 1
     const examples: Record<typeof section, WorkHistoryItem[]> = {
       conversation: oldConversations,
@@ -96,7 +117,10 @@ const works = {
     }
     const counts = { conversation: 31, media: 2, canvas: 1, studio: 2 }
     const found = present ? examples[section].filter(({ title }) => title.includes(query)) : []
-    await historyWait
+    // 只挂住这一笔，模拟稍后发出的读取先回来。
+    const wait = historyWait
+    historyWait = Promise.resolve()
+    await wait
     return ok({ section, offset, limit: 24, items: found.slice(offset, offset + 24), total: found.length,
       counts: present ? counts : { conversation: 0, media: 0, canvas: 0, studio: 0 } })
   },
@@ -305,6 +329,12 @@ function worksForSession(session: number | null) {
 }
 window.appsHost = {
   calls,
+  historyScans: 0,
+  reportRecovery(count, createdByDefault, sessionRevision = revision) {
+    if (count > 0 && sessionRevision === revision) window.appsHost.history = true
+    const snapshot = storageState(count, createdByDefault, sessionRevision)
+    for (const listener of storageListeners) listener({ type: 'storage-changed', sessionRevision, snapshot })
+  },
   holdHistory() {
     historyWait = new Promise((resolve) => { window.appsHost.releaseHistory = resolve })
   },
@@ -352,7 +382,7 @@ window.appsHost = {
 
 const bridge = {
   ...fake.bridge,
-  domains: { list: async () => ok({ ready: ['appCenter', 'works', 'messages', 'announcements', 'bots', 'teamwork', 'taskRollback', 'settings', 'diagnostics'], failed: [] }), forSession: (session: number | null) => ({ appCenter, works: worksForSession(session), messages, bots: companion, teamwork, taskRollback, settings: alwaysReading, diagnostics: alwaysReading, announcements }) },
+  domains: { list: async () => ok({ ready: ['appCenter', 'works', 'messages', 'announcements', 'bots', 'teamwork', 'taskRollback', 'settings', 'diagnostics', 'storage', 'deviceData'], failed: [] }), forSession: (session: number | null) => ({ appCenter, works: worksForSession(session), messages, bots: companion, teamwork, taskRollback, settings: alwaysReading, diagnostics: alwaysReading, announcements, storage, deviceData: alwaysReading }) },
 } as unknown as XingmangUiBridgeApi
 
 createRoot(document.getElementById('root')!).render(<HostApp bridge={bridge} />)

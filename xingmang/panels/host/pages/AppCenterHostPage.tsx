@@ -47,9 +47,9 @@ async function importPage(api: WorksView['api'], from: 'file' | 'folder') {
   return workId === null ? { ok: false, canceled: true } as const : { ok: true, workId } as const
 }
 
-function AppCenterHostPage({ domains, openFeatures, failedFeatures, showToast, navigate, works, worksFailed, chat, fillComposer }: HostPageProps<'appCenter'>) {
+function AppCenterHostPage({ domains, accountScope, openFeatures, failedFeatures, showToast, navigate, works, worksFailed, chat, fillComposer }: HostPageProps<'appCenter'>) {
   const { appCenter } = domains
-  const { history, media, close, save } = useWorkHistory(works?.api, showToast, chat ? fillComposer : undefined)
+  const { history, media, close, save } = useWorkHistory(works?.api, accountScope, showToast, chat ? fillComposer : undefined)
   const [apps, setApps] = useState<LoadState<readonly AppCenterAppDescriptor[]>>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
   const [snapshots, setSnapshots] = useState<Readonly<Partial<Record<AppCenterAppId, AppCenterAppResumeSnapshot>>>>({})

@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import os from 'node:os'
 import path from 'node:path'
 import { app, dialog, session, type BrowserWindow, type OpenDialogOptions } from 'electron'
 import type { AiMediaLibraryEntry } from '../../ai-media-asset-service'
@@ -10,11 +11,10 @@ import { cleanWorkTitle, collectWorkFile, collectWorkFolder, readPageTitle, uses
 import { buildWorkStorageKey, clearWorkStorage, deleteWorkStorage } from '../../work-storage'
 import { openWorkView, type WorkContent, type WorkView, type WorkViewOptions } from '../../work-view'
 import type { UiAccountTicket, UiDomainEnvironment, UiDomainRuntime } from './types'
-import { createWorksHistory } from './works-history'
+import { createWorksHistory, type HistorySources } from './works-history'
 import { createWorksStore, listWorksAccounts, type SavedWork, type WorksAccount, type WorksStore } from './works-store'
 
-export interface WorksDependencies {
-  legacyOutputRoot(): string
+export interface WorksDependencies extends HistorySources {
   listLibrary(userId: number, limit: number): Promise<readonly AiMediaLibraryEntry[]>
   readMedia(userId: number, kind: 'image' | 'video', assetId: string, select: (totalBytes: number) => ByteRange | null): Promise<{ readonly bytes: Buffer; readonly totalBytes: number; readonly mimeType: string }>
   store(account: WorksAccount): WorksStore
@@ -37,6 +37,8 @@ function failure(code: WorksErrorCode, customerMessage: string, retryable = fals
 function createDependencies(environment: UiDomainEnvironment): WorksDependencies {
   return {
     legacyOutputRoot: () => environment.currentBusiness().aiOutputPlacement.root,
+    legacyHome: app.isPackaged ? os.homedir() : undefined,
+    captureRecovery: () => environment.currentBusiness().recovery.capture(),
     listLibrary: async (userId, limit) => (await environment.currentBusiness().mediaAssets.listOwnedLibrary(userId, { limit })).items,
     async readMedia(userId, kind, assetId, select) {
       const business = environment.currentBusiness()
@@ -103,7 +105,7 @@ export function createWorksRuntime(
   dependencies: WorksDependencies = createDependencies(environment),
 ): UiDomainRuntime<WorksDomainService> {
   const { runtimeLog } = environment
-  const history = createWorksHistory(environment, dependencies.legacyOutputRoot)
+  const history = createWorksHistory(environment, dependencies)
   const listeners = new Set<(event: WorksDomainEvent) => void>()
   let opened: OpenedWork | null = null
   let choosing = false

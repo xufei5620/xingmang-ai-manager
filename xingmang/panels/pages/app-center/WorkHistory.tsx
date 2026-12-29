@@ -1,4 +1,4 @@
-import type { KeyboardEvent } from 'react'
+import { useLayoutEffect, useRef, type KeyboardEvent } from 'react'
 import type { WorkHistoryItem, WorkHistorySection } from '../../../core/works-contract'
 import { Button, IconButton, Segmented, type SegmentedOption } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
@@ -112,9 +112,15 @@ function HistoryDetail({ detail, onClose, onOpen, onCopy, onContinue }: WorkHist
 }
 
 export function WorkHistory(props: WorkHistoryProps) {
-  const { page, query, busy, error, onList, onOpen } = props
+  const { page, query, busy, error, revealMedia, onList, onOpen } = props
+  const section = useRef<HTMLElement>(null)
+  useLayoutEffect(() => {
+    if (!revealMedia || page.section !== 'media' || !section.current) return
+    section.current.scrollIntoView({ block: 'start' })
+    section.current.querySelector<HTMLButtonElement>('[role="radio"][aria-checked="true"]')?.focus({ preventScroll: true })
+  }, [revealMedia, page])
   return (
-    <section className="app-history" aria-label="以前的内容">
+    <section className="app-history" aria-label="以前的内容" ref={section}>
       <div className="app-history-tools" onKeyDown={stepSection}>
         <h3><Icon name="history" size={18} />以前的内容</h3>
         <Segmented label="内容分类" options={sections} value={page.section} onChange={(section) => {

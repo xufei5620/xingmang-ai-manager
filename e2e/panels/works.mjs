@@ -11,6 +11,60 @@ export default function register({ check, open, visit }) {
     return history
   }
 
+  check('classic works: a recovery replaces the folder hint and takes the customer straight to the recovered media once', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await visit(page, '/xingmang/panels/preview/apps-host.html', '.composer textarea')
+    await page.locator('.xm-sidebar').getByRole('button', { name: '应用中心' }).waitFor()
+    const toast = page.locator('.xm-toast')
+    await page.evaluate(() => window.appsHost.reportRecovery(0, true))
+    await toast.getByRole('button', { name: '更换' }).waitFor()
+    await page.evaluate(() => window.appsHost.reportRecovery(2, true))
+    await toast.getByText('找回了 2 件以前的作品').waitFor()
+    await toast.getByRole('button', { name: '查看' }).click()
+    const history = page.getByRole('region', { name: '以前的内容' })
+    const media = history.getByRole('radio', { name: '图片和视频' })
+    const first = history.getByRole('button', { name: '查看春日海报' })
+    await first.waitFor()
+    assert.equal(await media.getAttribute('aria-checked'), 'true')
+    assert.equal(await media.evaluate((element) => document.activeElement === element), true)
+    assert.equal(await first.evaluate((element) => {
+      const view = element.closest('.xm-scroll-view').getBoundingClientRect()
+      const card = element.getBoundingClientRect()
+      return card.top >= view.top && card.bottom <= view.bottom
+    }), true)
+    await page.evaluate(() => {
+      window.appsHost.reportRecovery(2, true)
+      window.appsHost.reportRecovery(0, true)
+    })
+    await history.getByRole('button', { name: '查看去看海' }).click()
+    await page.getByRole('button', { name: '另存为' }).waitFor()
+    assert.equal(await toast.count(), 0)
+    assert.equal(await page.evaluate(() => window.appsHost.historyScans), 1)
+  })
+
+  check('classic works: viewing a recovery rescans an open list and ignores a late search', async (page) => {
+    const history = await previousWorks(page)
+    await page.evaluate(() => window.appsHost.holdHistory())
+    await history.getByRole('searchbox').fill('计划31')
+    await history.getByText('正在读取以前的内容').waitFor()
+    await page.evaluate(() => window.appsHost.reportRecovery(1))
+    await page.locator('.xm-toast').getByRole('button', { name: '查看' }).click()
+    await history.getByRole('button', { name: '查看春日海报' }).waitFor()
+    await page.evaluate(() => window.appsHost.releaseHistory())
+    await page.evaluate(() => window.appsHost.reportRecovery(2))
+    await page.locator('.xm-toast').getByText('找回了 2 件以前的作品').waitFor()
+    assert.equal(await history.getByRole('searchbox').inputValue(), '')
+    assert.equal(await history.getByRole('radio', { name: '图片和视频' }).getAttribute('aria-checked'), 'true')
+    assert.equal(await page.evaluate(() => window.appsHost.historyScans), 2)
+    await page.evaluate(() => window.appsHost.switchAccount())
+    await page.locator('.composer textarea').waitFor()
+    await page.locator('.xm-toast').waitFor({ state: 'detached' })
+    await page.evaluate(() => window.appsHost.reportRecovery(3, false, 1))
+    await page.locator('.xm-sidebar').getByRole('button', { name: '应用中心' }).click()
+    await page.getByRole('button', { name: '添加作品' }).waitFor()
+    assert.equal(await page.getByText(/找回了|以前的内容|春日海报/).count(), 0)
+  })
+
   check('classic works: search beyond the first thirty, copy and continue only into the existing draft', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
     const history = await previousWorks(page)

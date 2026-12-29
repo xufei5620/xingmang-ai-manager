@@ -45,6 +45,8 @@ export interface AppCenterWorks {
 
 export interface WorkHistoryProps {
   readonly page: WorkHistoryPage
+  /** 从找回提示进来时，把这一段移到眼前。平时搜索和翻页保留客户原来的焦点。 */
+  readonly revealMedia?: boolean
   readonly query: string
   readonly busy: boolean
   readonly error?: string
