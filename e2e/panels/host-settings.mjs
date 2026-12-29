@@ -53,9 +53,10 @@ function installFakeBridge() {
   let update = { state: { status: 'current' }, currentVersion: '1.0.0', releases: [{ version: '1.0.0', changes: ['首个版本'] }], required: false, needsSystemInstaller: false, installNote: '重启后可能弹出系统密码框' }
   const setUpdate = (state, change = {}) => { update = { ...update, ...change, state }; emit('updates', { type: 'update-changed', snapshot: update }) }
   const entry = (entryId, name, status = 'enabled') => ({ entryId, name, tail: `7f2${entryId}`, usedAmount: 3.2, remainingAmount: null, unlimited: true, status, expiresAt: null })
-  let entries = setup.exhaustedKey
+  let expandedGroups = setup.expandedGroups
+  let entries = setup.accessEntries ?? (setup.exhaustedKey
     ? [{ ...entry('1', 'Codex（自动创建）', 'exhausted'), remainingAmount: 0, unlimited: false }]
-    : [entry('1', '编辑器'), entry('2', '旧电脑', 'disabled')]
+    : [entry('1', '编辑器'), entry('2', '旧电脑', 'disabled')])
   const setEntries = (next) => { entries = next; emit('access', { type: 'access-changed', sessionRevision: 1 }) }
   let backups = [{ backupId: 'b1', providerId: 'codex', reason: 'before-change', createdAt: '2025-12-19T01:20:00.000Z', owner: 'other', ownerName: 'lin' }]
   let reclaimable = 1181116006
@@ -158,7 +159,15 @@ function installFakeBridge() {
           subscribe: listen('deviceData'),
         },
         access: {
-          list: async () => ok({ entries, sessionRevision: 1, incomplete: false, canEnable: true }),
+          list: async () => ok({
+            entries, sessionRevision: 1, incomplete: setup.incomplete ?? false, canEnable: true, canDisable: setup.canDisable ?? false,
+            expandedGroups, quotaRules: setup.quotaRules ?? { unit: 500000, historical: false },
+          }),
+          saveGroups: record('saveGroups', async (groups) => { expandedGroups = groups; return ok({ saved: true }) }),
+          disable: record('disableAccess', async ({ entryId }) => {
+            setEntries(entries.map((item) => item.entryId === entryId ? { ...item, status: 'disabled' } : item))
+            return ok({ disabled: true })
+          }),
           changeQuota: record('changeQuota', async ({ entryId, remainingAmount, unlimited }) => {
             setEntries(entries.map((item) => item.entryId === entryId ? { ...item, remainingAmount, unlimited } : item))
             return ok({ outcome: setup.exhaustedKey ? 'needs-enable' : 'saved' })
@@ -737,12 +746,21 @@ export default function register({ check, open, visit }) {
 
   check('an automatic key can have its remaining dollars changed without losing the enable action', async (page) => {
     await openSettings(page, { exhaustedKey: true }, 'API Key')
+    await settings(page).getByRole('button', { name: /停用和过期的/ }).click()
     const menu = settings(page).getByRole('button', { name: '更多 Codex（自动创建）' })
     await menu.click()
     await page.getByRole('menuitem', { name: '改额度' }).click()
     const dialog = page.getByRole('dialog', { name: '改额度' })
     await dialog.getByRole('button', { name: '保存' }).click()
     await dialog.getByText('请输入大于 0 的美元金额').waitFor()
+    assert.deepEqual(await called(page, 'changeQuota'), [])
+    await dialog.getByRole('textbox', { name: '新的剩余额度（美元）' }).fill('0.0000001')
+    await dialog.getByText(/金额过小/).waitFor()
+    await dialog.getByRole('button', { name: '保存' }).click()
+    assert.deepEqual(await called(page, 'changeQuota'), [])
+    await dialog.getByRole('textbox', { name: '新的剩余额度（美元）' }).fill('1000000001')
+    await dialog.getByText('剩余额度不能超过 10 亿美元').waitFor()
+    await dialog.getByRole('button', { name: '保存' }).click()
     assert.deepEqual(await called(page, 'changeQuota'), [])
     await dialog.getByRole('textbox', { name: '新的剩余额度（美元）' }).fill('2.25')
     await dialog.getByRole('button', { name: '保存' }).click()
@@ -751,6 +769,25 @@ export default function register({ check, open, visit }) {
     await settings(page).getByRole('button', { name: '启用 Codex（自动创建）' }).waitFor()
     assert.deepEqual(await called(page, 'changeQuota'), [[{ entryId: '1', sessionRevision: 1, unlimited: false, remainingAmount: 2.25 }]])
     assert.deepEqual(await called(page, 'enableAccess'), [])
+  })
+
+  check('historical API key edits account for usage and reject fractional overflow without sending changes', async (page) => {
+    await openSettings(page, { quotaRules: { historical: true, unit: 1 } }, 'API Key')
+    await settings(page).getByRole('button', { name: '更多 编辑器' }).click()
+    await page.getByRole('menuitem', { name: '改额度' }).click()
+    const dialog = page.getByRole('dialog', { name: '改额度' })
+    const amount = dialog.getByRole('textbox', { name: '新的剩余额度（美元）' })
+    await amount.fill('0.000000001')
+    await dialog.getByText('金额最多支持 8 位小数').waitFor()
+    await amount.press('Enter')
+    await amount.fill('999999999999')
+    await dialog.getByText('已用金额与剩余额度之和须小于 1 万亿美元', { exact: true }).waitFor()
+    await dialog.getByRole('button', { name: '保存' }).click()
+    assert.deepEqual(await called(page, 'changeQuota'), [])
+    await amount.fill('0.00000001')
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'changeQuota'), [[{ entryId: '1', sessionRevision: 1, unlimited: false, remainingAmount: 1e-8 }]])
   })
 
   check('an API key is created, copied and tested without ever being shown', async (page) => {
@@ -787,6 +824,7 @@ export default function register({ check, open, visit }) {
 
   check('a stopped API key is enabled and a refused delete keeps it in the list', async (page) => {
     await openSettings(page, { removeFails: true }, 'API Key')
+    await settings(page).getByRole('button', { name: /停用和过期的/ }).click()
     await settings(page).getByRole('button', { name: '启用 旧电脑' }).click()
     await settings(page).getByRole('button', { name: '旧电脑 的接入信息' }).waitFor()
     await settings(page).getByRole('button', { name: '更多 编辑器' }).click()
@@ -990,6 +1028,76 @@ export default function register({ check, open, visit }) {
     await page.getByText('已复制', { exact: true }).waitFor()
     assert.deepEqual(await page.evaluate(() => window.copiedCodes), ['P05-app-net', 'P05-app-net'])
     assert.equal((await called(page, 'login')).length, 1)
+  })
+
+  function accessEntries() {
+    return Array.from({ length: 12 }, (_, index) => ({
+      entryId: String(index + 1), name: ['工作', '旧设备'][index] ?? `项目 ${index}`,
+      tail: index === 1 ? 'aB83' : String(1000 + index), status: index === 1 ? 'disabled' : 'enabled',
+      createdAt: new Date(Date.UTC(2026, 11, index + 1)).toISOString(), expiresAt: null,
+      remainingAmount: null, usedAmount: 1.25, unlimited: true,
+      usage: { consumers: index === 0 ? ['Codex', '画图技能'] : [], automatic: index === 0 || index === 11 },
+    }))
+  }
+
+  check('API key search reaches hidden entries without overwriting saved groups or the five-row preview', async (page) => {
+    await openSettings(page, { accessEntries: accessEntries(), incomplete: true }, 'API Key')
+    await page.setViewportSize({ width: 960, height: 560 })
+    const panel = settings(page)
+    const group = (name) => panel.getByRole('button', { name })
+    const search = panel.getByRole('textbox', { name: '搜索名称或尾号' })
+    await search.waitFor()
+    await panel.getByText('星芒自动创建，可能是另一台电脑在用').waitFor()
+    await panel.getByText('仅显示前 12 个').waitFor()
+    await group(/停用和过期的.*已读取 1 把/).waitFor()
+    assert.equal(await panel.locator('.settings-key').count(), 6)
+    assert.equal(await panel.getByText('项目 2', { exact: true }).count(), 0)
+    await group(/这台电脑在用的/).click()
+    await search.fill('ab83')
+    await group('启用 旧设备').waitFor()
+    await search.fill('项目 2')
+    await panel.getByText('项目 2', { exact: true }).waitFor()
+    await search.fill('工作')
+    await panel.getByText('用于 Codex、画图技能').waitFor()
+    await group('清空').click()
+    await group('显示全部').waitFor()
+    assert.equal(await panel.locator('.settings-key').count(), 5)
+    await group('显示全部').click()
+    assert.equal(await panel.locator('.settings-key').count(), 10)
+    assert.ok(await panel.locator('.settings-page').evaluate((body) => body.scrollWidth <= body.clientWidth + 1))
+    await group('外观设置').click()
+    await panel.getByRole('button', { name: 'API Key', exact: true }).click()
+    await search.waitFor()
+    assert.equal(await group(/这台电脑在用的/).getAttribute('aria-expanded'), 'false')
+    assert.deepEqual(await called(page, 'saveGroups'), [[{ local: false, other: true, stopped: false }]])
+    assert.deepEqual(await called(page, 'disableAccess'), [])
+  })
+
+  check('API key disable identifies all affected tools and only submits once after confirmation', async (page) => {
+    await openSettings(page, { accessEntries: accessEntries(), canDisable: true, held: 'disableAccess' }, 'API Key')
+    const panel = settings(page)
+    const dialog = page.getByRole('dialog', { name: '停用密钥' })
+    async function requestDisable() {
+      await panel.getByRole('button', { name: '更多 工作' }).click()
+      await page.getByRole('menuitem', { name: '停用' }).click()
+      await dialog.getByText(/Codex、画图技能/).waitFor()
+    }
+    await requestDisable()
+    await dialog.getByRole('button', { name: '取消' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(await called(page, 'disableAccess'), [])
+    await requestDisable()
+    await readTheQuestion(page)
+    await dialog.getByRole('button', { name: '确认停用' }).click()
+    await dialog.getByRole('button', { name: '正在停用' }).waitFor()
+    await page.keyboard.press('Enter')
+    await page.evaluate(() => window.fakeHost.release())
+    await dialog.waitFor({ state: 'detached' })
+    await panel.getByRole('button', { name: /停用和过期的.*2 把/ }).click()
+    await panel.getByRole('button', { name: '启用 工作' }).waitFor()
+    assert.deepEqual(await called(page, 'disableAccess'), [[{ entryId: '1', sessionRevision: 1 }]])
+    assert.deepEqual(await called(page, 'enableAccess'), [])
+    assert.deepEqual(await called(page, 'removeAccess'), [])
   })
 
   check('duplicate copies in the media folder are only removed after the customer agreed', async (page) => {

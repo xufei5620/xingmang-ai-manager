@@ -16,10 +16,15 @@ const key: UiAccessEntry = {
 function drawKey(changes: Partial<UiAccessEntry> = {}) {
   const summary = toAccessSummary({ ...key, ...changes })
   const unused = async () => ({ ok: false as const, message: '' })
-  return renderToStaticMarkup(<ApiKeysPage keys={[summary]} modelScopes={null} onReload={vi.fn()} onCreate={unused} onDelete={unused} onCopySecret={unused} onCopyAddress={unused} onTest={unused} />)
+  return renderToStaticMarkup(<ApiKeysPage keys={[summary]} expandedGroups={{ local: true, other: true, stopped: true }} modelScopes={null} onReload={vi.fn()} onCreate={unused} onDelete={unused} onCopySecret={unused} onCopyAddress={unused} onTest={unused} />)
 }
 
 describe('API Key remaining quota', () => {
+  it('distinguishes an overdrawn allowance from zero even below one cent', () => {
+    expect(drawKey({ remainingAmount: -2.25 })).toContain('剩余 -$2.25')
+    expect(drawKey({ remainingAmount: -0.000002 })).toContain('超出额度不到 $0.01')
+  })
+
   it('shows remaining dollars separately from usage, including for automatically created keys', () => {
     const html = drawKey()
     expect(html).toContain('自动创建')

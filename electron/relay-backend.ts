@@ -28,11 +28,9 @@
 // which backend produced a value. A backend-neutral vocabulary for every
 // field is a larger refactor nothing has needed yet. That reuse makes this
 // file's type imports circular with new-api-client.ts's own `import type` of
-// RelayBackendClient/RelayBackendCapabilities (see that file). Both sides
-// import only *types*, which TypeScript erases completely at compile time --
-// there is no runtime require() cycle, and interface declarations (unlike
-// const/class) have no temporal-dead-zone ordering constraint, so this is
-// safe.
+// RelayBackendClient/RelayBackendCapabilities. Keep the imports below
+// type-only so the clients can share KeyQuotaReadError without introducing
+// a runtime require() cycle.
 
 import type {
   NewApiAccountKeyCreateInput,
@@ -169,6 +167,14 @@ export interface KeyQuotaChangeInput {
 
 export type KeyQuotaChangeResult = 'saved' | 'enabled' | 'needs-enable' | 'unconfirmed' | 'refused'
 
+/** 仅用于写入前未能读取的情况。发出写请求后，即便读取失败也不能提示直接重试。 */
+export class KeyQuotaReadError extends Error {
+  constructor(cause: unknown) {
+    super('暂时无法读取额度，尚未修改，请稍后重试', { cause })
+    this.name = 'KeyQuotaReadError'
+  }
+}
+
 /**
  * The subset of a relay backend's account client that today's real callers
  * use: the account:* handlers in ipc/handlers/, chat-credential-coordinator.ts (the
@@ -289,6 +295,8 @@ export interface RelayBackendClient {
    * new-api only; the 历史账号 backend leaves it out, and the keys page hides 「启用」 there.
    */
   enableKey?(id: number): Promise<void>
+  /** 1.0 仅在客户确认后停用。只改状态，不触发删除或替换。 */
+  disableKey?(id: number, assertCurrent: () => void): Promise<void>
   /** ipc.ts: account:change-password. onOutcome: see NewApiPasswordChangeOutcome; a backend that cannot tell never reports. */
   changePassword(input: NewApiChangePasswordInput, onOutcome?: (outcome: NewApiPasswordChangeOutcome) => void): Promise<NewApiChangePasswordResult>
   /** ipc.ts: account:list-login-sessions */
