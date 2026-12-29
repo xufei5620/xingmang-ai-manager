@@ -201,6 +201,21 @@ describe('coding page session', () => {
     expect(chat.say).not.toHaveBeenCalled()
   })
 
+  it('blocks a stale menu on re-entry until the pending assignment fails', async () => {
+    const projects = [project('shop')]
+    const task = { taskId: 't1', projectId: 'shop', title: '改首页', state: 'todo' as const, updatedAt: time }
+    const pending = { ...task, assigningTo: 'claude' as const }
+    const { session, api, emit, chat } = createFixture({ projects, tasks: [pending] })
+    session.connect(api)
+    await settle()
+    expect(await session.assignTask('t1', 'codex')).toBeUndefined()
+    expect(api.assignTask).not.toHaveBeenCalled()
+    emit({ projects, tasks: [task] })
+    expect(await session.assignTask('t1', 'codex')).toBe('shop')
+    expect(api.assignTask).toHaveBeenCalledExactlyOnceWith({ taskId: 't1', providerId: 'codex' })
+    expect(chat.say).not.toHaveBeenCalled()
+  })
+
   it('lets a failed assignment be retried but ignores stale clicks on completed or assigned tasks', async () => {
     const task = { taskId: 't1', projectId: 'shop', title: '改首页颜色', state: 'todo' as const, updatedAt: time }
     const projects = [project('shop')]

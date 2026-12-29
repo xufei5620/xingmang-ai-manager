@@ -264,6 +264,41 @@ export default function register({ check, open }) {
     assert.deepEqual(await page.evaluate(() => window.codeHost.answers), [])
   })
 
+  check('coding: opening a conversation while the sidebar expands uses the final workspace width', async (page) => {
+    await page.emulateMedia({ reducedMotion: 'no-preference' })
+    await enter(page)
+    await page.getByRole('button', { name: '打开 Codex' }).click()
+    const changes = page.locator('.code-bar').getByRole('button', { name: '改动' })
+    const column = page.locator('.code-app .xm-column')
+    const area = page.locator('.code-area')
+    for (const [viewportWidth, width] of [[1068, 764], [1073, 769], [1074, 770]]) {
+      await page.setViewportSize({ width: viewportWidth, height: 560 })
+      await changes.click()
+      await column.getByRole('button', { name: '收起侧栏' }).click()
+      await column.evaluate((element) => Promise.all(element.getAnimations().map(({ finished }) => finished)))
+      const collapsed = await area.evaluate((element) => element.clientWidth)
+      // 把真实过渡停在还能并排的一帧，避免靠机器的快慢抢在动画结束前点中。
+      await page.locator('.code-expand').evaluate(async (button) => {
+        button.click()
+        await Promise.resolve()
+        const slide = document.querySelector('.code-app .xm-column').getAnimations().find((animation) => animation.transitionProperty === 'margin-left')
+        slide.pause()
+        slide.currentTime = slide.effect.getTiming().duration * 0.4
+      })
+      const during = await area.evaluate((element) => element.clientWidth)
+      assert.ok(during > 770 && during < collapsed, `workspace during expansion: ${during}`)
+      await column.locator('.code-record').click()
+      await column.evaluate(async (element) => {
+        const slide = element.getAnimations().find((animation) => animation.transitionProperty === 'margin-left')
+        slide.play()
+        await slide.finished
+      })
+      assert.equal(await area.evaluate((element) => element.clientWidth), width)
+      assert.equal(await changes.getAttribute('aria-pressed'), String(width >= 770), `workspace: ${during} -> ${width}`)
+      await cell(page, 'chat-1').locator('textarea').waitFor()
+    }
+  })
+
   check('coding: a narrow workspace reveals a new window and an assigned task without a second click', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
     await enter(page)
@@ -319,6 +354,48 @@ export default function register({ check, open }) {
     assert.equal(await page.evaluate(() => JSON.parse(sessionStorage.getItem('code-host-preview')).projects[0].conversations.length), 2)
     assert.deepEqual(await page.evaluate(() => window.codeHost.sent), [])
   })
+
+  for (const fails of [false, true]) {
+    check(`coding: returning to the workbench keeps the chosen tool locked until assignment ${fails ? 'fails' : 'succeeds'}`, async (page) => {
+      await enter(page, { query: '?slow-assign' })
+      await page.getByRole('button', { name: '打开 Codex' }).click()
+      await cell(page, 'chat-1').waitFor()
+      const app = page.locator('.code-app')
+      const tasks = app.getByRole('button', { name: '任务清单' })
+      await tasks.click()
+      const input = page.getByRole('textbox', { name: '输入任务' })
+      await input.fill('改导航')
+      await input.press('Enter')
+      const assign = page.getByRole('button', { name: '指派：改导航' })
+      await assign.click()
+      await page.getByRole('menuitem', { name: 'Claude Code' }).click()
+      await app.getByRole('button', { name: /返回/ }).first().click()
+      await app.waitFor({ state: 'detached' })
+      await page.getByRole('button', { name: '智能编程' }).first().click()
+      await tasks.click()
+      const task = page.locator('.code-task', { hasText: '改导航' })
+      await task.waitFor()
+      assert.equal(await task.locator('.code-assign').isDisabled(), true)
+      assert.match(await task.innerText(), /Claude Code/)
+      assert.match(await task.innerText(), /指派中/)
+      assert.equal(await assign.count(), 0)
+      await page.evaluate((fail) => { window.codeHost.failAssignment = fail; window.codeHost.release() }, fails)
+      if (fails) {
+        await assign.click()
+        await page.getByRole('menuitem', { name: 'Codex', exact: true }).click()
+        await cell(page, 'chat-2').locator('textarea').waitFor()
+        assert.equal(await cell(page, 'chat-2').locator('textarea').inputValue(), '改导航')
+      } else {
+        await task.getByRole('button', { name: '查看' }).waitFor()
+        assert.match(await task.innerText(), /Claude Code/)
+      }
+      const saved = await page.evaluate(() => JSON.parse(sessionStorage.getItem('code-host-preview')))
+      assert.equal(saved.projects[0].conversations.length, 2)
+      assert.equal(saved.tasks[0].conversationId, 'chat-2')
+      assert.equal(saved.tasks[0].providerId, fails ? 'codex' : 'claude')
+      assert.deepEqual(await page.evaluate(() => window.codeHost.sent), [])
+    })
+  }
 
   check('coding: a task keeps its text until it has been saved, and is only written into the composer', async (page) => {
     await enter(page)

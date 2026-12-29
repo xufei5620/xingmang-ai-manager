@@ -297,7 +297,7 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     async assignTask(taskId: string, providerId: CodeWorkbenchProviderId): Promise<string | undefined> {
       const task = store.getState().snapshot.tasks.find((entry) => entry.taskId === taskId)
       const coding = api
-      if (!coding || task?.state !== 'todo') return undefined
+      if (!coding || task?.state !== 'todo' || task.assigningTo) return undefined
       // 从菜单点下到草稿打开，离开任务页再回来也算同一次。
       const result = await assignments.run<{ ok: true; projectId: string }>(taskId, async () => {
         const reply = await coding.assignTask({ taskId, providerId })

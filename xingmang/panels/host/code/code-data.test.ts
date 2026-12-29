@@ -53,6 +53,11 @@ describe('coding page data', () => {
     expect(toCodeTasks({ ...snapshot(), tasks }, now)).toEqual([{ id: 't1', title: '改颜色', projectName: '小店', projectIcon: 'folder', state: 'running', toolId: 'claude-code', timeLabel: '刚刚' }])
   })
 
+  it('names the pending tool even before the new conversation exists', () => {
+    const task = { taskId: 't1', projectId: 'p1', title: '改颜色', state: 'todo', assigningTo: 'claude', updatedAt: now.toISOString() } as const
+    expect(toCodeTasks({ ...snapshot(), tasks: [task] }, now)).toMatchObject([{ state: 'todo', assigningTo: 'Claude Code' }])
+  })
+
   it('says why a changed file has no lines', () => {
     const file = { changeId: 'c1', name: 'a.png', kind: 'modified', added: 0, removed: 0, lines: [], viewed: true } as const
     const state = toChangesState({ status: 'ready', truncated: true, files: [{ ...file, hidden: 'binary' }, { ...file, changeId: 'c2', truncated: true }] })

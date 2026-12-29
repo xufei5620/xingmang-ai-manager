@@ -523,8 +523,9 @@ describe('code workbench tasks', () => {
     expect(repeated).toEqual(failure)
     expect(open).toHaveBeenCalledTimes(1)
     fixture.fake.controls.refuseCreate = null
-    const [first, second] = await Promise.all([assign(), fixture.service.assignTask({ taskId, providerId: 'claude' })])
+    const [first, second, changed] = await Promise.all([assign(), assign(), fixture.service.assignTask({ taskId, providerId: 'claude' })])
     expect(second).toEqual(first)
+    expect(changed).toMatchObject({ ok: false, error: { code: 'OPEN_FAILED', customerMessage: expect.stringContaining('指派') } })
     expect(await assign()).toMatchObject({ ok: false, error: { code: 'OPEN_FAILED' } })
     expect(fixture.fake.created).toHaveLength(1)
     expect((await fixture.workspace()).tasks).toMatchObject([{ taskId, providerId: 'codex', conversationId: take(first).conversationId }])
@@ -537,7 +538,10 @@ describe('code workbench tasks', () => {
     fixture.events.length = 0
     const { conversationId } = take(await fixture.service.assignTask({ taskId, providerId: 'claude' }))
     expect(fixture.fake.created).toMatchObject([{ providerId: 'claude', title: '改首页颜色' }])
-    expect(fixture.events).toMatchObject([{ snapshot: { projects: [{ conversations: [{ conversationId }] }], tasks: [{ taskId, conversationId }] } }])
+    expect(fixture.events).toMatchObject([
+      { snapshot: { projects: [{ conversations: [] }], tasks: [{ taskId, state: 'todo', assigningTo: 'claude' }] } },
+      { snapshot: { projects: [{ conversations: [{ conversationId }] }], tasks: [{ taskId, conversationId }] } },
+    ])
     expect((await fixture.workspace()).tasks).toMatchObject([{ state: 'running', providerId: 'claude', conversationId }])
     expect(take(await fixture.service.setTaskDone({ taskId, done: true })).state).toBe('done')
     expect(take(await fixture.service.setTaskDone({ taskId, done: false })).state).toBe('running')
@@ -549,12 +553,14 @@ describe('code workbench tasks', () => {
     const { projectId } = await fixture.addProject()
     const { taskId } = take(await fixture.service.addTask({ projectId, title: '改首页' }))
     const other = take(await fixture.service.addTask({ projectId, title: '改导航' }))
-    const [first, duplicate, second] = await Promise.all([
+    const [first, duplicate, changed, second] = await Promise.all([
+      fixture.service.assignTask({ taskId, providerId: 'claude' }),
       fixture.service.assignTask({ taskId, providerId: 'claude' }),
       fixture.service.assignTask({ taskId, providerId: 'codex' }),
       fixture.service.assignTask({ taskId: other.taskId, providerId: 'codex' }),
     ])
     expect(duplicate).toEqual(first)
+    expect(changed).toMatchObject({ ok: false, error: { code: 'OPEN_FAILED', customerMessage: expect.stringContaining('指派') } })
     expect(take(first).conversationId).not.toBe(take(second).conversationId)
     expect(fixture.fake.created).toHaveLength(2)
     await fixture.prepareToQuit()
@@ -564,6 +570,46 @@ describe('code workbench tasks', () => {
       { taskId, providerId: 'claude', conversationId: take(first).conversationId },
     ])
     expect(projects[0].conversations).toHaveLength(2)
+  })
+
+  it.each([false, true])('reports the pending provider to a returning page and releases it after failure=%s', async (fails) => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const task = take(await fixture.service.addTask({ projectId, title: '改首页' }))
+    const { taskId } = task
+    const { chat } = fixture.fake
+    const readOptions = chat.getProviderOptions
+    let release!: () => void
+    const hold = new Promise<void>((resolve) => { release = resolve })
+    const options = vi.spyOn(chat, 'getProviderOptions').mockImplementationOnce(async (input) => {
+      await hold
+      return readOptions(input)
+    })
+    if (fails) fixture.fake.controls.refuseCreate = { ok: false, error: { code: 'TOOL_NOT_INSTALLED', customerMessage: '尚未安装 Claude Code', retryable: false } }
+    const first = fixture.service.assignTask({ taskId, providerId: 'claude' })
+    await vi.waitFor(() => expect(options).toHaveBeenCalledOnce())
+    const waiting = await fixture.workspace()
+    const changed = fixture.service.assignTask({ taskId, providerId: 'codex' })
+    const same = fixture.service.assignTask({ taskId, providerId: 'claude' })
+    const fromDisk = await createFixture({ disk: fixture.disk }).workspace()
+    release()
+    const reply = await first
+    expect(waiting.tasks).toEqual([{ ...task, assigningTo: 'claude' }])
+    expect(fromDisk.tasks).toEqual([task])
+    expect(await changed).toMatchObject({ ok: false, error: { code: 'OPEN_FAILED', customerMessage: expect.stringContaining('指派') } })
+    expect(await same).toEqual(reply)
+    expect(options).toHaveBeenCalledOnce()
+    expect(fixture.events.at(-1)?.snapshot.tasks).toEqual((await fixture.workspace()).tasks)
+    expect(fixture.events.at(-1)?.snapshot.tasks[0]).not.toHaveProperty('assigningTo')
+    if (fails) {
+      expect(reply).toMatchObject({ ok: false, error: { code: 'TOOL_UNAVAILABLE' } })
+      expect((await fixture.workspace()).tasks).toEqual([task])
+      fixture.fake.controls.refuseCreate = null
+      take(await fixture.service.assignTask({ taskId, providerId: 'codex' }))
+    } else {
+      expect(reply.ok).toBe(true)
+    }
+    expect(fixture.fake.created).toMatchObject([{ providerId: fails ? 'codex' : 'claude' }])
   })
 
   it('refuses a later assignment until the original conversation is gone', async () => {

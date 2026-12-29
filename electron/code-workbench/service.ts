@@ -65,7 +65,7 @@ interface Session {
   /** 对话服务已经认得的。true 是以前开的、这次接回来的。 */
   readonly opened: Map<string, boolean>
   readonly reads: Map<string, ChangesRead>
-  readonly assigning: Map<string, Promise<StoredConversation>>
+  readonly assigning: Map<string, { providerId: CodeWorkbenchProviderId; opening: Promise<StoredConversation> }>
   version: number
   savedVersion: number
   saving: Promise<void>
@@ -212,12 +212,23 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     save(target).catch((error: unknown) => options.onError('save', error))
   }
 
+  // 离开智能编程页不会取消主进程的指派。重新打开和收到其他任务的更新时，都要看见同一份等待状态。
+  function workspaceSnapshot(data: WorkbenchData, target: Session) {
+    const snapshot = toSnapshot(data, homeDirectory)
+    if (!target.assigning.size) return snapshot
+    const tasks = snapshot.tasks.map((task) => {
+      const pending = target.assigning.get(task.taskId)
+      return pending && !task.conversationId ? { ...task, assigningTo: pending.providerId } : task
+    })
+    return { ...snapshot, tasks }
+  }
+
   function emit(target: Session): void {
     if (!target.data || !isLive(target)) return
     cancelProgress?.()
     cancelProgress = null
     const event: CodeWorkbenchDomainEvent = {
-      type: 'workspace-changed', sessionRevision: target.account.lease.sessionRevision, snapshot: toSnapshot(target.data, homeDirectory),
+      type: 'workspace-changed', sessionRevision: target.account.lease.sessionRevision, snapshot: workspaceSnapshot(target.data, target),
     }
     for (const listener of [...listeners]) listener(event)
   }
@@ -430,7 +441,7 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
   }
 
   const service: CodeWorkbenchDomainService = {
-    getWorkspace: () => using((data) => toSnapshot(data, homeDirectory)),
+    getWorkspace: () => using(workspaceSnapshot),
 
     addProject: () => using(async (data, target) => {
       // 选择框还开着时又点了一次。
@@ -587,12 +598,21 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
         const customerMessage = task.done ? '该任务已完成。' : '该任务已指派，请查看已有对话。'
         throw new Refusal({ code: 'OPEN_FAILED', customerMessage, retryable: false })
       }
-      let opening = target.assigning.get(taskId)
-      if (!opening) {
-        opening = startConversation(target, project, providerId, task).finally(() => target.assigning.delete(taskId))
-        target.assigning.set(taskId, opening)
+      let pending = target.assigning.get(taskId)
+      if (pending && pending.providerId !== providerId) {
+        throw new Refusal({ code: 'OPEN_FAILED', customerMessage: '该任务正在指派给其他工具，请等待指派结果。', retryable: false })
       }
-      const { conversationId } = await opening
+      if (!pending) {
+        const opening = startConversation(target, project, providerId, task).finally(() => {
+          target.assigning.delete(taskId)
+          // 成功时对话和任务已经一起通知过了。失败也要让重新进入的页面恢复选择。
+          if (!task.conversationId) emit(target)
+        })
+        pending = { providerId, opening }
+        target.assigning.set(taskId, pending)
+        emit(target)
+      }
+      const { conversationId } = await pending.opening
       return { projectId, conversationId }
     }),
 

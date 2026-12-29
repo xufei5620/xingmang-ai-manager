@@ -57,6 +57,14 @@ function useAreaSize() {
   return { area, size: size ?? usualArea, measured: size !== undefined }
 }
 
+function widthAfterExpansion(area: HTMLElement, columnCollapsed: boolean): number {
+  const column = !columnCollapsed && area.closest('.code-app')?.querySelector('.xm-column')
+  if (!column) return area.clientWidth
+  // 展开时侧栏的负边距还会回到 0。把暂时多出来的宽度扣掉再取整，免得在并排的临界点差一像素。
+  const margin = Number.parseFloat(getComputedStyle(column).marginLeft)
+  return Math.round(Number.parseFloat(getComputedStyle(area).width) + margin)
+}
+
 export function WorkspacePage(props: WorkspacePageProps) {
   const { project, workspace, columnCollapsed, panels, tools, capabilities, onWorkspaceChange } = props
   const { area, size, measured } = useAreaSize()
@@ -69,12 +77,13 @@ export function WorkspacePage(props: WorkspacePageProps) {
 
   const byId = new Map(project.conversations.map((conversation) => [conversation.id, conversation]))
   const panel = workspace.panel && panels.includes(workspace.panel) ? workspace.panel : undefined
-  const layout = layoutWindows({
+  const layoutInput = {
     ...size,
     windowIds: workspace.windowIds.filter((id) => byId.has(id)),
     maximizedId: workspace.maximizedId,
     panel: panel && { full: Boolean(workspace.panelFull), width: workspace.panelWidth },
-  })
+  }
+  const layout = layoutWindows(layoutInput)
   const { visibleIds, foldedIds, boxes } = layout
   const focusedId = visibleIds.includes(workspace.focusedId ?? '') ? workspace.focusedId : visibleIds[0]
   const total = visibleIds.length + foldedIds.length
@@ -85,9 +94,11 @@ export function WorkspacePage(props: WorkspacePageProps) {
 
   // 只在主动打开对话时让出位置。宽窗仍并排，之后客户自己打开的面板也不收。
   useLayoutEffect(() => {
-    if (!measured || !workspace.revealFocused) return
-    onWorkspaceChange({ ...workspace, revealFocused: false, panel: layout.panelCovers ? undefined : workspace.panel })
-  }, [measured, workspace, layout.panelCovers, onWorkspaceChange])
+    if (!measured || !workspace.revealFocused || !area.current) return
+    const width = widthAfterExpansion(area.current, columnCollapsed)
+    const { panelCovers } = width === size.width ? layout : layoutWindows({ ...layoutInput, width })
+    onWorkspaceChange({ ...workspace, revealFocused: false, panel: panelCovers ? undefined : workspace.panel })
+  })
 
   // 从别的页面点开的、窗口变小以后被挤下去的，选中的那一格总要看得见。
   const hiddenFocusId = measured && !layout.panelCovers && foldedIds.includes(workspace.focusedId ?? '') ? workspace.focusedId : undefined

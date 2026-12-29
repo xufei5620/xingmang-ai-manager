@@ -81,6 +81,8 @@ export interface CodeWorkbenchTask {
   readonly title: string
   /** running：已经指派出去，客户还没划掉。 */
   readonly state: 'todo' | 'running' | 'done'
+  /** 正在为这项任务打开对话。只在本次登录的快照里有，不写进存档。 */
+  readonly assigningTo?: CodeWorkbenchProviderId
   readonly providerId?: CodeWorkbenchProviderId
   readonly conversationId?: string
   readonly updatedAt: string

@@ -95,10 +95,11 @@ export function TasksPage(props: TasksPageProps) {
                       <button type="button" role="checkbox" aria-checked={done} aria-label={task.title} title={done ? '标为未完成' : '标为已完成'} onClick={() => props.onDoneChange(task.id, !done)}>{done && <Icon name="check" size={14} />}</button>
                       <span className="text"><b>{task.title}</b><small><Icon name={task.projectIcon} size={14} />{task.projectName}{task.source && <span><Icon name="circle-dot" size={14} />{task.source}</span>}</small></span>
                       {state === 'running' && tool && <span className="tool"><ToolMark logo={tool.logo} size={26} />{tool.name}</span>}
+                      {task.assigningTo && <span className="tool">{task.assigningTo}</span>}
                       {done && <time>{task.timeLabel}</time>}
                       {state === 'running' && <Button className="code-assign" onClick={() => props.onOpenTask(task.id)}>查看</Button>}
-                      {state === 'todo' && (props.assigning?.has(task.id)
-                        ? <Button className="code-assign" disabled aria-busy="true" aria-label={`指派中：${task.title}`}>指派中</Button>
+                      {state === 'todo' && (task.assigningTo || props.assigning?.has(task.id)
+                        ? <Button className="code-assign" disabled aria-busy="true" aria-label={task.assigningTo ? `正在指派给 ${task.assigningTo}：${task.title}` : `指派中：${task.title}`}>指派中</Button>
                         : <AssignButton task={task} tools={tools} onAssign={(toolId) => props.onAssign(task.id, toolId)} />)}
                     </div>
                   )

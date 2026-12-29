@@ -30,6 +30,7 @@ declare global {
       removed: string[]
       /** 打开以后，存不进东西。 */
       failSaves: boolean
+      failAssignment: boolean
       /** quiet：主程序那边已经换了一条，界面还没收到。 */
       ask(conversationId: string, requestId?: string, quiet?: boolean): void
       release(): void
@@ -48,6 +49,7 @@ for (const project of saved.projects) {
 const details = new Map<string, ChatConversationDetail>()
 const known = new Set<string>()
 const codeListeners = new Set<(event: CodeWorkbenchDomainEvent) => void>()
+const assigning = new Map<string, CodeWorkbenchConversation['providerId']>()
 let changed: readonly string[] = ['src/首页.tsx', 'README.md']
 const viewed = new Set<string>()
 /** 移除的只是不再列出来。 */
@@ -65,7 +67,7 @@ function ok<T>(data: T) {
   return { ok: true, data } as const
 }
 
-function refused(code: 'SAVE_FAILED' | 'PROJECT_NOT_FOUND', customerMessage: string) {
+function refused(code: 'SAVE_FAILED' | 'PROJECT_NOT_FOUND' | 'OPEN_FAILED', customerMessage: string) {
   return { ok: false, error: { code, customerMessage, retryable: true } } as const
 }
 
@@ -73,9 +75,16 @@ function missing() {
   return { ok: false, error: { code: 'CONVERSATION_NOT_FOUND', customerMessage: '未找到这段对话。', retryable: false } } as const
 }
 
+function currentTasks() {
+  return saved.tasks.map((task) => {
+    const assigningTo = assigning.get(task.taskId)
+    return assigningTo ? { ...task, assigningTo } : task
+  })
+}
+
 function commit() {
   sessionStorage.setItem(key, JSON.stringify(saved))
-  const snapshot = structuredClone({ projects: [...saved.projects].sort((first, second) => second.lastUsedAt.localeCompare(first.lastUsedAt)), tasks: saved.tasks })
+  const snapshot = structuredClone({ projects: [...saved.projects].sort((first, second) => second.lastUsedAt.localeCompare(first.lastUsedAt)), tasks: currentTasks() })
   for (const listener of codeListeners) listener({ type: 'workspace-changed', sessionRevision: 1, snapshot })
 }
 
@@ -150,7 +159,7 @@ function emitChat(event: ChatDomainEvent) {
 const coding: CodingApi = {
   getWorkspace: async () => {
     if (slowRead) await released
-    return ok(structuredClone({ projects: saved.projects, tasks: saved.tasks }))
+    return ok(structuredClone({ projects: saved.projects, tasks: currentTasks() }))
   },
   addProject: async () => {
     const name = ['小店官网', '订单表格'][saved.projects.length] ?? `项目 ${saved.projects.length + 1}`
@@ -218,10 +227,21 @@ const coding: CodingApi = {
     return ok(saved.tasks.find((task) => task.taskId === taskId)!)
   },
   assignTask: async ({ taskId, providerId }) => {
-    if (slowAssign) await released
+    if (slowAssign) {
+      assigning.set(taskId, providerId)
+      commit()
+      await released
+      if (window.codeHost.failAssignment) {
+        window.codeHost.failAssignment = false
+        assigning.delete(taskId)
+        commit()
+        return refused('OPEN_FAILED', '对话打开失败，请重试。')
+      }
+    }
     const task = saved.tasks.find((candidate) => candidate.taskId === taskId)!
     const conversationId = create(task.projectId, providerId, task.title)
-    saved.tasks = saved.tasks.map((candidate) => candidate === task ? { ...task, state: 'running', providerId, conversationId } : candidate)
+    assigning.delete(taskId)
+    saved.tasks = saved.tasks.map((candidate) => candidate === task ? { ...task, state: task.state === 'done' ? 'done' : 'running', providerId, conversationId } : candidate)
     commit()
     return ok({ projectId: task.projectId, conversationId })
   },
@@ -238,6 +258,7 @@ window.codeHost = {
   answers: [],
   removed: [],
   failSaves: false,
+  failAssignment: false,
   release: () => release(),
   ask(conversationId, requestId = 'request-1', quiet = false) {
     const detail = details.get(conversationId)
