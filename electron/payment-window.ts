@@ -669,7 +669,7 @@ export function createPaymentWindowController(
       ? { allowedOrigins: new Set([paymentAccountOrigin(packageSite)]), allowedHostSuffixes: [] }
       : navigation
     if (navigation !== 'qr' && !allowedOrigins.has(new URL(targetUrl).origin)) {
-      throw new PaymentCheckoutRejected('支付地址与当前站点不匹配')
+      throw new PaymentCheckoutRejected('支付地址与当前账号不匹配')
     }
     stopMonitoring()
     // 一次只跟一笔订单：开了新的付款，上一笔关窗后的后台确认就交给「我的订单」。
