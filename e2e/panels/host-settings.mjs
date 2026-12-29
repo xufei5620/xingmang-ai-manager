@@ -1047,6 +1047,36 @@ export default function register({ check, open, visit }) {
     })
   }
 
+  for (const [entry, role, name] of [
+    ['adding an account', 'menuitem', '添加账号'],
+    ['signing in to an expired saved account', 'menuitemradio', /old/],
+  ]) {
+    check(`problem reporting offers privacy settings only after returning from ${entry}`, async (page) => {
+      await openHost(page, { problemReportingNoticeShown: false })
+      const notice = problemNotice(page)
+      const view = notice.getByRole('button', { name: '查看' })
+      await view.waitFor()
+      await openAccountMenu(page)
+      await page.getByTitle('切换账号').click()
+      await page.getByRole(role, { name }).click()
+
+      const back = page.getByRole('button', { name: '返回 示例' })
+      await back.waitFor()
+      await notice.waitFor()
+      assert.equal(await view.count(), 0)
+      assert.equal(await notice.getByRole('status').innerText(), reportingBrief + '，可在设置中关闭')
+      await notice.click()
+      await back.click()
+      await page.locator('.composer').waitFor()
+      assert.equal(await settings(page).count(), 0)
+      assert.deepEqual(await called(page, 'updateSettings'), [])
+
+      await view.click()
+      await settings(page).getByText(reportingExplanation).waitFor()
+      assert.deepEqual(await called(page, 'updateSettings'), [[{ problemReportingNoticeShown: true }]])
+    })
+  }
+
   check('problem reporting waits for readable preferences and never restores a disabled switch', async (page) => {
     await openHost(page, { problemReportingNoticeShown: false, unavailable: ['shareUsageStatistics'] })
     const notify = (settings, shown = false) => page.evaluate(async ({ settings, shown }) => {
