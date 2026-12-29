@@ -212,9 +212,10 @@ jobs:
           # after 62 passing tests, two of them walking every page at three
           # window sizes for 169 seconds; those are one test per size now, and
           # there were eight. On #2755 four of the eight took 9 to 10 minutes,
-          # and the third was cut off after 89 passing tests, so there are ten.
-          # When a share nears 10, deal to another rather than raising the
-          # number.
+          # and the third was cut off after 89 passing tests, so there were ten.
+          # On #2758 they took 7 to 10 minutes and the second was cut off after
+          # 77 passing tests, so there are fourteen. When a share nears 10,
+          # deal to another rather than raising the number.
           - shard: node
             command: npm run test:scripts
             timeout: 10
@@ -247,6 +248,18 @@ jobs:
             timeout: 10
           - shard: node-browser-10
             command: npm run test:browser:10
+            timeout: 10
+          - shard: node-browser-11
+            command: npm run test:browser:11
+            timeout: 10
+          - shard: node-browser-12
+            command: npm run test:browser:12
+            timeout: 10
+          - shard: node-browser-13
+            command: npm run test:browser:13
+            timeout: 10
+          - shard: node-browser-14
+            command: npm run test:browser:14
             timeout: 10
           # test:v2's browser half stays on the shipping platform, split below;
           # the legacy test:ui suites live in linux-test, because they assert
@@ -824,8 +837,9 @@ jobs:
     # Twice this was cut off at 30 minutes with every step green: with two
     # shards (#2740), and with three once a browser share had grown from 4
     # minutes to 6.5 (#2757: 10.5 to 12.5 for a third of vitest, 19.5 for its
-    # three shares). A fifth takes about 7, two shares 13. Add a runner before
-    # it gets close again; GitHub starts five macOS jobs of ours at a time.
+    # three shares). A fifth takes about 7, two of ten shares 13, and three of
+    # fourteen about the same. Add a runner before it gets close again; GitHub
+    # starts five macOS jobs of ours at a time.
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -833,19 +847,19 @@ jobs:
         include:
           - shard: 1
             command: npm run test:vitest -- --shard=1/5
-            browser: npm run test:browser:1 && npm run test:browser:2
+            browser: npm run test:browser:1 && npm run test:browser:2 && npm run test:browser:3
           - shard: 2
             command: npm run test:vitest -- --shard=2/5
-            browser: npm run test:browser:3 && npm run test:browser:4
+            browser: npm run test:browser:4 && npm run test:browser:5 && npm run test:browser:6
           - shard: 3
             command: npm run test:vitest -- --shard=3/5
-            browser: npm run test:browser:5 && npm run test:browser:6
+            browser: npm run test:browser:7 && npm run test:browser:8 && npm run test:browser:9
           - shard: 4
             command: npm run test:vitest -- --shard=4/5
-            browser: npm run test:browser:7 && npm run test:browser:8
+            browser: npm run test:browser:10 && npm run test:browser:11 && npm run test:browser:12
           - shard: 5
             command: npm run test:vitest -- --shard=5/5
-            browser: npm run test:browser:9 && npm run test:browser:10
+            browser: npm run test:browser:13 && npm run test:browser:14
     name: macos-vitest (${{ matrix.shard }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1269,9 +1283,9 @@ jobs:
           # The browser half of `npm test`, which linux-test ran until the 1.0
           # pages outgrew it.
           - shard: node-1
-            command: npm run test:browser:1 && npm run test:browser:3 && npm run test:browser:5 && npm run test:browser:7 && npm run test:browser:9
+            command: npm run test:browser:1 && npm run test:browser:3 && npm run test:browser:5 && npm run test:browser:7 && npm run test:browser:9 && npm run test:browser:11 && npm run test:browser:13
           - shard: node-2
-            command: npm run test:browser:2 && npm run test:browser:4 && npm run test:browser:6 && npm run test:browser:8 && npm run test:browser:10
+            command: npm run test:browser:2 && npm run test:browser:4 && npm run test:browser:6 && npm run test:browser:8 && npm run test:browser:10 && npm run test:browser:12 && npm run test:browser:14
     name: linux-renderer-v2-browser (${{ matrix.shard }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
