@@ -3,17 +3,19 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import fc from 'fast-check'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as bounded from './bounded-file'
 import * as cliInstall from './cli-install-service'
 import * as commands from './command-runner'
 import { installMinimumFreeBytes } from './disk-space'
+import { subprocessDownloadProxyEnvironment } from './download-proxy'
 import { classifyInstallFailure } from './first-run/install-failure'
 import * as managedPaths from './managed-cli-paths'
 import * as managedTrust from './managed-path-trust'
 import * as localData from './safe-local-data'
 import * as trustedTemp from './trusted-temp'
 import * as elevation from './windows-elevation'
+import { resolveWindowsSystemRoot } from './windows-system-root'
 import {
   assertHarnessDiskSpace,
   assertOfficialHarnessLock,
@@ -43,6 +45,13 @@ const pinned: Record<string, string> = {
   'dsh-app-boot/lib/index.js': '97f6fdd5beb6eaa9765ed113c090ce3385f23e0891748ea167237cd9799efbfe',
 }
 const directories: string[] = []
+
+beforeEach(() => {
+  // Never probe a proxy configured on the machine running the tests.
+  for (const key of Object.keys(process.env)) {
+    if (/^((https?|all|no)_proxy|node_use_system_ca)$/i.test(key)) vi.stubEnv(key, undefined)
+  }
+})
 
 afterEach(async () => {
   vi.restoreAllMocks()
@@ -115,6 +124,7 @@ async function fixture() {
     nodeExecutable: node,
     registryMetadataFetch: fetchMetadata,
     executeCommand: execute,
+    probeLoopbackProxy: async () => false,
   }
   return { options, node, npm, execute, fetchMetadata, packages }
 }
@@ -198,6 +208,74 @@ describe('official DeepSeek Harness installation', () => {
     expect(await ensureHarnessInstallation(options)).toEqual(result)
     expect(fetchMetadata).toHaveBeenCalledTimes(1)
     expect(execute.mock.calls.filter(([spec]) => spec.argv.includes('ci'))).toHaveLength(1)
+  })
+
+  it('uses the same live proxy and system roots for npm resolution and both download attempts only', async () => {
+    vi.stubEnv('HTTPS_PROXY', 'http://127.0.0.1:7090')
+    const { options, execute, node } = await failingDownload([() => commandError('npm error code ETIMEDOUT\n')])
+    const proxy = subprocessDownloadProxyEnvironment({ scheme: 'http', host: '127.0.0.1', port: 7890 })
+    const resolveSubprocessProxyEnvironment = vi.fn(async () => ({
+      ...proxy, PATH: 'untrusted', HOME: 'untrusted', NODE_OPTIONS: 'untrusted', npm_config_registry: 'untrusted',
+      NODE_USE_SYSTEM_CA: '0', NODE_TLS_REJECT_UNAUTHORIZED: '0',
+    }))
+    const probeLoopbackProxy = vi.fn(async ({ port }: { port: number }) => port === 7890)
+    const install = { ...options, resolveSubprocessProxyEnvironment, probeLoopbackProxy }
+    await ensureHarnessInstallation(install)
+    await ensureHarnessInstallation(install)
+    expect(resolveSubprocessProxyEnvironment).toHaveBeenCalledOnce()
+    expect(probeLoopbackProxy).toHaveBeenCalledWith({ host: '127.0.0.1', port: 7890 })
+    expect(execute.mock.calls.map(([spec]) => spec.argv[1] ?? spec.argv[0])).toEqual(['--version', 'install', 'ci', 'ci', '--version'])
+    for (const [spec, run] of execute.mock.calls) {
+      const env = run!.env!
+      if (spec.argv[0] === '--version') {
+        expect(env.HTTPS_PROXY).toBeUndefined()
+        expect(env.NODE_USE_SYSTEM_CA).toBeUndefined()
+        continue
+      }
+      expect(env).toMatchObject({ ...proxy, NODE_USE_SYSTEM_CA: '1', PATH: path.dirname(node), HOME: path.dirname(run!.cwd!) })
+      if (process.platform === 'win32') {
+        expect(env).toMatchObject({ SystemRoot: resolveWindowsSystemRoot(), WINDIR: resolveWindowsSystemRoot() })
+      }
+      expect(env.NODE_OPTIONS).toBeUndefined()
+      expect(env.npm_config_registry).toBeUndefined()
+      expect(env.NODE_TLS_REJECT_UNAUTHORIZED).toBeUndefined()
+    }
+  })
+
+  it.each(['closed', 'unavailable', 'unresponsive'])('keeps the working inherited proxy and certificate opt-out when the system proxy is %s', async (state) => {
+    vi.stubEnv('HTTPS_PROXY', 'http://127.0.0.1:7080')
+    vi.stubEnv('ALL_PROXY', 'http://127.0.0.1:7090')
+    vi.stubEnv('NODE_USE_SYSTEM_CA', '0')
+    const { options, execute } = await fixture()
+    await ensureHarnessInstallation({
+      ...options,
+      resolveSubprocessProxyEnvironment: async () => {
+        if (state === 'unavailable') throw new Error('proxy unavailable')
+        if (state === 'unresponsive') return new Promise<never>(() => {})
+        return subprocessDownloadProxyEnvironment({ scheme: 'http', host: '127.0.0.1', port: 7890 })
+      },
+      probeLoopbackProxy: async ({ port }) => port === 7080,
+    })
+    for (const [, run] of execute.mock.calls.slice(1)) {
+      expect(run?.env).toMatchObject({ HTTPS_PROXY: 'http://127.0.0.1:7080', NODE_USE_SYSTEM_CA: '0' })
+      expect(run?.env?.ALL_PROXY).toBeUndefined()
+      expect(run?.env?.https_proxy).toBeUndefined()
+    }
+  })
+
+  it('stops before starting npm if the account leaves while the proxy lookup is pending', async () => {
+    const { options, execute } = await fixture()
+    const controller = new AbortController()
+    const stop = new Error('account changed')
+    await expect(ensureHarnessInstallation({
+      ...options,
+      signal: controller.signal,
+      resolveSubprocessProxyEnvironment: () => {
+        setImmediate(() => controller.abort(stop))
+        return new Promise<never>(() => {})
+      },
+    })).rejects.toBe(stop)
+    expect(execute.mock.calls.map(([spec]) => spec.argv)).toEqual([['--version']])
   })
 
   it('uses the verified official lock for both downloads and falls back when the mirror times out', async () => {
@@ -907,13 +985,24 @@ describe('official DeepSeek Harness installation', () => {
     const secure = vi.spyOn(trustedTemp, 'ensureTrustedDirectory').mockImplementation(async (dir) => {
       await fs.promises.mkdir(dir, { recursive: true })
     })
-    const installation = await ensureHarnessInstallation({ ...options, windowsExecutionMode: 'trusted-only' })
+    vi.stubEnv('NODE_USE_SYSTEM_CA', '1')
+    vi.stubEnv('HTTPS_PROXY', 'http://127.0.0.1:7890')
+    const resolveSubprocessProxyEnvironment = vi.fn(async () => ({ HTTPS_PROXY: 'http://127.0.0.1:8080' }))
+    const probeLoopbackProxy = vi.fn(async () => true)
+    const installation = await ensureHarnessInstallation({
+      ...options, windowsExecutionMode: 'trusted-only', resolveSubprocessProxyEnvironment, probeLoopbackProxy,
+    })
+    expect(resolveSubprocessProxyEnvironment).not.toHaveBeenCalled()
+    expect(probeLoopbackProxy).not.toHaveBeenCalled()
     expect(secure).toHaveBeenCalledWith(product)
     expect(sanitize).toHaveBeenCalled()
     expect(installation.entrypoint.startsWith(cli + path.sep)).toBe(true)
     expect(fs.existsSync(options.userDataDirectory)).toBe(false)
     for (const [, run] of execute.mock.calls) {
       expect(run).toMatchObject({ trustedOnly: true, env: { MARKER: 'trusted' } })
+      expect(run?.env).toEqual({ ...sanitize.mock.calls[0][0], MARKER: 'trusted' })
+      expect(run?.env?.NODE_USE_SYSTEM_CA).toBeUndefined()
+      expect(run?.env?.HTTPS_PROXY).toBeUndefined()
       expect(run?.cwd?.startsWith(cli + path.sep)).toBe(true)
     }
   })
