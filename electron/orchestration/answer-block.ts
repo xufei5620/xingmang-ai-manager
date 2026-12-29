@@ -61,10 +61,46 @@ export function stripAnswerBlock(answer: string, blockId: string): string {
   return `${answer.slice(0, start)}${end < 0 ? '' : answer.slice(end + closing.length)}`.trim()
 }
 
+/** 两条消息之间补一个换行；同一条消息里的片段绝不补字。 */
+function joinMessages(first: string, next: string): string {
+  if (!first || !next || /[\r\n]$/.test(first) || /^[\r\n]/.test(next)) return first + next
+  return first + '\n' + next
+}
+
+/**
+ * 聊天结束事件只带最后一条消息。分工另存此前连续交来的文字，不拼工具之前的进度，
+ * 也不把最后一条的流式副本再拼一次。这里保留开头，和续做用的末尾 24,000 字分开。
+ */
+export function createResultStream() {
+  const limit = 2 * maximumResultLength
+  let previous = ''
+  let current = ''
+  let id: string | undefined
+  return {
+    append(messageId: string, delta: string, afterTool = false) {
+      if (afterTool) {
+        previous = ''
+        current = ''
+      } else if (messageId !== id) {
+        previous = joinMessages(previous, current).slice(0, limit)
+        current = ''
+      }
+      id = messageId
+      current += delta.slice(0, limit - current.length)
+    },
+    beforeLast() {
+      return previous
+    },
+  }
+}
+
 /** 只留本轮的回答正文。末尾的约定段即使没写完或写了两遍，也不能转交给下一家。 */
-export function readResultText(answer: string, blockId: string): string {
-  const end = answer.indexOf(openingMark(blockId))
-  const text = (end < 0 ? answer : answer.slice(0, end))
+export function readResultText(answer: string, blockId: string, previous = ''): string {
+  const messages = joinMessages(previous, answer)
+  const end = messages.indexOf(openingMark(blockId))
+  const body = end < 0 ? answer : messages.slice(0, end)
+  const start = /^[ \t]*\[XM正文\][ \t]*$/m.exec(body)
+  const text = (start ? body.slice(start.index + start[0].length) : body)
     .replace(/\r\n?|\u2028|\u2029/g, '\n')
     .replace(/(?![\n\t])[\p{Cc}\p{Bidi_Control}]/gu, '')
     .replace(stepMarkPattern, '')

@@ -1,6 +1,7 @@
+import { useState } from 'react'
 import { Button } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
-import { findPrimaryTask } from './task-state'
+import { hasFileResult } from './task-state'
 import type { Teamwork, TeamworkTask } from './types'
 
 export function hasTextResult(task: TeamworkTask): boolean {
@@ -8,13 +9,14 @@ export function hasTextResult(task: TeamworkTask): boolean {
   return (task.status === 'completed' || task.phase === 'review') && Boolean(task.executionNotice || task.resultText?.trim())
 }
 
-/** 不能用中间稿替换主文件的预览。只有纯文字任务才回退到最后一项有正文的结果。 */
-export function findTextResult(teamwork: Teamwork, primary: TeamworkTask | undefined): TeamworkTask | undefined {
+/** 主任务只交了摘要时，其他步骤的原稿仍归各自的步骤。旧记录没有任何正文时保留已有的预览。 */
+export function findTextResult(teamwork: Teamwork, primary: TeamworkTask | undefined, hasPreview: boolean): { task: TeamworkTask; missing?: string } | undefined {
   if (teamwork.phase !== 'completed' || !primary || primary.artifact) return undefined
-  if (hasTextResult(primary)) return primary
-  const completed = teamwork.tasks.filter((task) => task.status === 'completed')
-  if (completed.some((task) => task.artifact)) return undefined
-  return findPrimaryTask({ tasks: completed.filter(hasTextResult) })
+  if (hasTextResult(primary)) return { task: primary }
+  if (primary.status !== 'completed' || hasFileResult(teamwork)) return undefined
+  const hasDraft = teamwork.tasks.some((task) => task.status === 'completed' && task.resultText?.trim())
+  if (!hasDraft && hasPreview) return undefined
+  return { task: primary, missing: hasDraft ? '未收到定稿正文，可在分工中查看各步骤的原稿' : '未收到定稿正文' }
 }
 
 /** 原文只作为文字显示。连续的表格行一起左右滚动，正文照常换行。 */
@@ -26,16 +28,27 @@ function TextBody({ text }: { text: string }) {
 }
 
 export function TextResult({ task, title, onCopyResult }: { task: TeamworkTask; title: string; onCopyResult?(text: string): void }) {
+  const [expanded, setExpanded] = useState(false)
   const { resultText, executionNotice } = task
-  if (executionNotice) return <div className="teamwork-text teamwork-execution-notice">{executionNotice}</div>
-  if (!resultText) return null
+  const heading = executionNotice ? '写手原稿（操作结果以记录为准）' : title
   return (
-    <section className="teamwork-text-result">
-      <header>
-        <b className="teamwork-fill" title={title}>{title}</b>
-        {onCopyResult && <Button small aria-label="复制原文" onClick={() => onCopyResult(resultText)}><Icon name="copy" size={15} />复制原文</Button>}
-      </header>
-      <TextBody text={resultText} />
-    </section>
+    <>
+      {executionNotice && (
+        <div className="teamwork-text teamwork-execution-notice">
+          {executionNotice}
+          {task.reviews.at(-1)?.verdict === 'failed' && <div>未能完整检查。</div>}
+          {resultText?.trim() && <Button small aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? '收起写手原稿' : '查看写手原稿'}</Button>}
+        </div>
+      )}
+      {resultText?.trim() && (!executionNotice || expanded) && (
+        <section className="teamwork-text-result">
+          <header>
+            <b className="teamwork-fill" title={heading}>{heading}</b>
+            {onCopyResult && <Button small aria-label="复制原文" onClick={() => onCopyResult(resultText)}><Icon name="copy" size={15} />复制原文</Button>}
+          </header>
+          <TextBody text={resultText} />
+        </section>
+      )}
+    </>
   )
 }

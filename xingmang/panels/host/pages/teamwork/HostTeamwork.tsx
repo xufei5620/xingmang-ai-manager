@@ -4,6 +4,7 @@ import { PageHeader } from '../../../app/PageHeader'
 import { QuestionCard } from '../../../pages/conversation/QuestionCard'
 import type { QuestionResponse } from '../../../pages/conversation/question-draft'
 import { EmptyResult, ResultInFolder, UndoDialog } from '../../../pages/teamwork/FileChanges'
+import { hasFileResult } from '../../../pages/teamwork/task-state'
 import { TeamworkPage } from '../../../pages/teamwork/TeamworkPage'
 import type { TeamworkTab } from '../../../pages/teamwork/types'
 import { Button } from '../../../ui/controls'
@@ -105,13 +106,14 @@ export function HostTeamwork({ domains, openedId, back, platform, showToast, nav
 
   const stop = () => void session.act('stop', (_, api) => api.stop({ teamworkId }))
   const { preview, rollback } = state
+  const teamwork = toTeamwork(snapshot, rollback)
   return (
     <>
       <TeamworkPage
-        teamwork={toTeamwork(snapshot, rollback)}
+        teamwork={teamwork}
         tab={tab}
         onCopyResult={(text) => copyText(text, showToast)}
-        result={<ResultPicture key={JSON.stringify([teamworkId, snapshot.revision, rollback?.updatedAt])} session={session} />}
+        result={hasFileResult(teamwork) ? <ResultPicture key={JSON.stringify([teamworkId, snapshot.revision, rollback?.updatedAt])} session={session} /> : undefined}
         selectedTaskId={selectedTaskId}
         composer={question && asking && askerName !== undefined
           ? <QuestionCard key={question.questionId} questions={question.questions} providerName={askerName} owner={{ name: askerName, logo: resolveProviderLogo(question.providerId), task: asking.title, position: 1, total: snapshot.questions.length }} onSubmit={(response) => answer(question.questionId, response)} onStop={stop} />

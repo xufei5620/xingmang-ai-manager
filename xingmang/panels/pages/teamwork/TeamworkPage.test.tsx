@@ -110,12 +110,64 @@ describe('teamwork page', () => {
     expect(panel).not.toMatch(/<a\b|<img\b/)
   })
 
-  it('resolves an absent primary by stage and skips empty or skipped deliveries', () => {
+  it('resolves a missing or skipped primary by stage and respects a chosen primary', () => {
     const result = (teamwork: Teamwork) => render(teamwork, { tab: 'result' }).split('teamwork-panel-body result').at(-1)
     expect(result({ ...textDelivery(), primaryTaskId: 'missing' })).toContain('最终文案')
     expect(result({ ...textDelivery(), primaryTaskId: 'draft' })).toContain('第一份草稿')
     expect(result(textDelivery({ status: 'skipped' }))).toContain('第一份草稿')
-    expect(result(textDelivery({ resultText: ' \n ' }))).toContain('第一份草稿')
+  })
+
+  it('does not announce a saved file when a lone writer returned only a summary', () => {
+    const teamwork = textDelivery({ resultText: undefined, resultSummary: '只有摘要' })
+    const single = { ...teamwork, tasks: teamwork.tasks.slice(0, 1) }
+    const html = render(single, { tab: undefined, onCopyResult: doNothing })
+    expect(html).toContain('只有摘要')
+    expect(html).not.toMatch(/已保存到|请在文件夹中打开|复制原文|查看写手原稿/)
+    expect(html).toContain('teamwork-panel-body result')
+    expect(html.split('teamwork-panel-body result')[1]).toContain('未收到定稿正文')
+  })
+
+  it.each([undefined, ' \n '])('keeps an earlier draft in its own step when the final body is %j', (resultText) => {
+    const teamwork = textDelivery({ resultText })
+    const props = { result: <div>文件预览</div>, onCopyResult: doNothing }
+    for (const tab of [undefined, 'result', 'graph'] as const) {
+      const html = render(teamwork, { ...props, tab })
+      expect(html).toContain('未收到定稿正文')
+      expect(html).not.toMatch(/第一份草稿|复制原文|文件预览|已保存到|请在文件夹中打开/)
+      if (tab !== 'graph') expect(html.split('teamwork-panel-body result')[1]).toContain('未收到定稿正文')
+    }
+    const draft = render(teamwork, { ...props, selectedTaskId: 'draft' })
+    expect(draft).toContain('第一份草稿')
+    expect(draft).toContain('复制原文')
+  })
+
+  it('keeps a repeated draft out of the final summary without hiding unrelated notices', () => {
+    const teamwork = { ...textDelivery({ resultText: undefined }), summary: ['第一份草稿', '另有说明'] }
+    const html = render(teamwork, { tab: 'result' })
+    expect(html).not.toContain('第一份草稿')
+    expect(html).toContain('另有说明')
+  })
+
+  it.each([
+    { executionNotice: '您未同意运行命令，已跳过这一步。', reviews: [{ id: '1', providerId: 'claude', verdict: 'failed', summary: '有检查命令未获同意，未能完整检查。' }] },
+    { executionNotice: '未同意修改「另存.md」。', reviews: [] },
+  ] as const)('offers the original separately from the verified outcome after $executionNotice', ({ executionNotice, reviews }) => {
+    const teamwork = textDelivery({ executionNotice, reviews })
+    for (const view of [{ tab: undefined }, { tab: 'result' as const }, { selectedTaskId: 'final' }]) {
+      const html = render(teamwork, { onCopyResult: doNothing, ...view })
+      const panel = html.slice(html.indexOf('teamwork-panel-body'))
+      expect(panel).toContain(executionNotice)
+      expect(panel).toContain('查看写手原稿')
+      if (reviews.length) expect(panel).toContain('未能完整检查')
+      expect(html).not.toMatch(/最终文案|第一份草稿|复制原文|全部通过|已保存到/)
+    }
+  })
+
+  it('shows only the verified notice when no writer text was saved', () => {
+    const teamwork = textDelivery({ executionNotice: '未同意运行命令', resultText: undefined })
+    const html = render(teamwork, { tab: 'result', onCopyResult: doNothing })
+    expect(html.split('teamwork-panel-body result')[1]).toContain('未同意运行命令')
+    expect(html).not.toMatch(/查看写手原稿|复制原文|第一份草稿/)
   })
 
   it('puts verified execution ahead of a contradictory text and preserves legacy and file results', () => {

@@ -107,8 +107,8 @@ export function TeamworkPage(props: TeamworkPageProps) {
   const finished = teamwork.phase === 'completed'
   const count = teamwork.tasks.filter(({ status }) => status !== 'skipped').length
   const primary = findPrimaryTask(teamwork)
-  const textTask = findTextResult(teamwork, primary)
-  const tab = props.tab === 'result' && !finished ? 'graph' : props.tab ?? (textTask && !selected ? 'result' : 'graph')
+  const delivery = findTextResult(teamwork, primary, Boolean(props.result))
+  const tab = props.tab === 'result' && !finished ? 'graph' : props.tab ?? (delivery && !selected ? 'result' : 'graph')
 
   // 点「开始」以后，清单里的每一行飞到分工图上自己的位置。清单还在时每次都记下各行在哪。
   useLayoutEffect(() => {
@@ -182,7 +182,7 @@ export function TeamworkPage(props: TeamworkPageProps) {
               <TeamworkEntries teamwork={teamwork} onOpenTask={openTask} />
               {status && (
                 <CoordinatorRow provider={coordinator}>
-                  {finished && <CompletedSummary {...props} onOpenTask={openTask} textResult={textTask && { text: textTask.resultText, onOpen: () => onTabChange('result') }} />}
+                  {finished && <CompletedSummary {...props} onOpenTask={openTask} textResult={delivery && { text: delivery.task.resultText, missing: delivery.missing, onOpen: () => onTabChange('result') }} />}
                   {teamwork.requests.map((request) => <RequestCard key={request.id} request={request} provider={findProvider(teamwork.providers, request.providerId)} onRespond={props.onRespond} />)}
                   {progress !== null && <span className="teamwork-thinking" role="status">{progress}</span>}
                   {teamwork.phase === 'stopped' && <span className="teamwork-stopped">已停止</span>}
@@ -209,13 +209,14 @@ export function TeamworkPage(props: TeamworkPageProps) {
           {tab === 'result' && (
             <ScrollArea>
               {primary?.artifact?.undone ? <EmptyResult label="已撤销本次修改" />
-                : textTask ? <TextResult task={textTask} title={textTask.title} onCopyResult={props.onCopyResult} />
-                  : props.result ?? <ResultInFolder onOpenFolder={props.onOpenFolder} />}
+                : delivery?.missing ? <EmptyResult label={delivery.missing} />
+                  : delivery ? <TextResult key={delivery.task.id} task={delivery.task} title={delivery.task.title} onCopyResult={props.onCopyResult} />
+                    : props.result ?? <ResultInFolder onOpenFolder={props.onOpenFolder} />}
             </ScrollArea>
           )}
           {tab === 'graph' && (selected
             ? <TaskDetail key={selected.id} {...props} task={selected} onBack={() => props.onSelectTask(undefined)} />
-            : <TeamworkGraph {...teamwork} finished={finished} result={textTask && { title: textTask.title, icon: 'file-text', detail: textTask.executionNotice ?? '查看原文' }} onOpenTask={openTask} onOpenResult={() => onTabChange('result')} />)}
+            : <TeamworkGraph {...teamwork} finished={finished} result={delivery && { title: delivery.task.title, icon: 'file-text', detail: delivery.missing ?? delivery.task.executionNotice ?? '查看原文' }} onOpenTask={openTask} onOpenResult={() => onTabChange('result')} />)}
         </div>
       </section>
     </div>

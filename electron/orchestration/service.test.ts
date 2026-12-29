@@ -783,6 +783,66 @@ describe('teamwork file queueing', () => {
 })
 
 describe('teamwork text results', () => {
+  it('keeps progress, tool preambles and the final description out of the delivered text', async () => {
+    const world = create(behaveWell(plan({}), {
+      work({ sessionId, roundId, blockId, finishRaw }) {
+        const receipt = `[[XM-${blockId}\n{"summary":"完成"}\nXM-${blockId}]]`
+        const part = { type: 'text', sessionId, roundId } as const
+        world.emit({ ...part, messageId: '1', delta: '[XM步骤 1]\n准备查看资料' })
+        world.emit({ ...part, messageId: '2', afterTool: true, delta: '进度说明' })
+        world.emit({ ...part, messageId: '3', delta: '[XM正文]\n第一段' })
+        world.emit({ ...part, messageId: '4', delta: '第二段' })
+        world.emit({ ...part, messageId: '5', delta: receipt })
+        finishRaw(receipt)
+      },
+    }))
+    await start(world)
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.tasks[0].resultText).toBe('第一段\n第二段')
+    expect(rounds(world, 'work')[0].prompt).toContain('[XM正文]')
+    expect(rounds(world, 'review')[0].prompt).not.toMatch(/\[XM正文\]|进度说明|准备查看资料/)
+  })
+
+  it.each(['chunks', 'messages', 'separate receipt'] as const)('keeps the whole draft and final text across %s, including after reopening', async (mode) => {
+    const draft = '欢迎来书店。\n周末见！'
+    const final = 'Join us at the bookshop.\nSee you this weekend!'
+    const world = create(behaveWell(plan({ title: '起草' }, { title: '翻译', after: [1] }), {
+      work(turn) {
+        const [first, second] = (titleOf(turn) === '起草' ? draft : final).split('\n')
+        const a = '[XM步骤 1]\n' + first + '\n'
+        const b = '[XM步骤 2]\n' + second + '\n'
+        const receipt = `[[XM-${turn.blockId}\n{"summary":"已交稿"}\nXM-${turn.blockId}]]`
+        const { sessionId, roundId } = turn
+        function sendPart(messageId: string, delta: string) {
+          world.emit({ type: 'text', sessionId, roundId, messageId, delta })
+        }
+        sendPart('one', a.slice(0, 4))
+        sendPart('one', a.slice(4))
+        sendPart(mode === 'chunks' ? 'one' : 'two', b)
+        sendPart(mode === 'chunks' ? 'one' : mode === 'messages' ? 'two' : 'three', receipt)
+        turn.finishRaw(mode === 'chunks' ? a + b + receipt : mode === 'messages' ? b + receipt : receipt)
+      },
+    }))
+    const { teamworkId } = await start(world)
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.tasks.map((task) => task.resultText)).toEqual([draft, final])
+    expect(rounds(world, 'work')[1].prompt).toContain(draft)
+    expect(rounds(world, 'review')[0].prompt).toContain(draft)
+    expect(rounds(world, 'review')[1].prompt).toContain(final)
+    expect(rounds(world, 'summary')[0].prompt).toContain(final)
+    await world.service.dispose()
+    const reopened = create(behaveWell(null))
+    expect((await current(reopened)).tasks[1].resultText).toBe(final)
+    expect(reopened.turns).toHaveLength(0)
+    await reopened.service.reviewRunner.start({ taskId: teamworkId, reviewId: 'extra', providerId: 'grok', focusNote: '看定稿' })
+    await happens(() => rounds(reopened, 'review').length === 1)
+    const check = rounds(reopened, 'review')[0].prompt
+    expect(check).toContain(final)
+    expect(check).toContain(draft)
+    expect(check).not.toContain('[XM步骤')
+    expect(check).not.toContain(rounds(world, 'work')[1].blockId)
+  })
+
   it.each([
     ['a short line', '推开书店的门，遇见下一本好书。'],
     ['a long article', '开篇\n\n' + '一间书店，一盏灯。'.repeat(250) + '\n\n结尾'],
@@ -1840,6 +1900,33 @@ describe('teamwork conversation with the customer', () => {
     const restored = await current(create(world.control.behave))
     expect(restored.tasks[0].reviews).toEqual(done.tasks[0].reviews)
     expect(restored.summary).toEqual(done.summary)
+  })
+
+  it('keeps the text separate from a denied review and reopens it without resending', async () => {
+    const text = '本周六，一起来读书。\n欢迎带上朋友！'
+    const world = create(behaveWell(plan({ title: '写邀约' }), {
+      work: (turn) => turn.finish({ summary: '写好了' }, '[XM正文]\n' + text),
+      review: async (turn) => {
+        await turn.request({ kind: 'command', command: 'Get-Content 资料.md' })
+        turn.finish({ passed: true, summary: '全部通过' })
+      },
+    }))
+    world.control.providers = providers.map((provider) => ({ ...provider, readsByCommand: true }))
+    await start(world)
+    const pending = await until(world, ({ approvals }) => approvals.length > 0)
+    expect(pending.tasks[0].resultText).toBe(text)
+    await answerNext(world, 'command', 'deny')
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.tasks[0].resultText).toBe(text)
+    expect(done.tasks[0].executionNotice).toContain('未同意运行命令')
+    expect(done.tasks[0].reviews.at(-1)?.verdict).toBe('failed')
+    expect(done.summary.join('')).not.toContain('全部通过')
+    await world.service.dispose()
+    const reopened = create(behaveWell(null))
+    const saved = (await current(reopened)).tasks[0]
+    expect(saved.resultText).toBe(text)
+    expect(saved.executionNotice).toBe(done.tasks[0].executionNotice)
+    expect(reopened.turns).toHaveLength(0)
   })
 
   it('does not treat a denied review command as a completed check even if the reviewer says it passed', async () => {

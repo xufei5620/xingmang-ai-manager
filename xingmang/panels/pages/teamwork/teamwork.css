@@ -107,6 +107,7 @@ button.teamwork-trace:hover { background: var(--fill); color: var(--ink); }
 .teamwork-text-result .teamwork-text { user-select: text; tab-size: 4; }
 .teamwork-text-table { display: block; max-width: 100%; white-space: pre; overflow: auto hidden; overscroll-behavior-x: contain; scrollbar-width: thin; font: 13px/1.7 'JetBrains Mono Variable', 'JetBrains Mono', var(--font-cjk), monospace; }
 .teamwork-execution-notice { padding: 16px; background: var(--gold-fill); user-select: text; }
+.teamwork-execution-notice > .xm-button { display: flex; margin-top: 10px; }
 .teamwork-detail > :is(.teamwork-text-result, .teamwork-execution-notice) { border-radius: 13px; box-shadow: 0 0 0 1px var(--line); margin-bottom: 16px; }
 .teamwork-panel-body.files { inset: 54px 12px 12px; }
 

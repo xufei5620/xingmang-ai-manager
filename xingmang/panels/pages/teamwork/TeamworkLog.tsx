@@ -58,7 +58,7 @@ function CoordinatorEntryRow({ entry, teamwork, onOpenTask }: { entry: Coordinat
   if (!task) return null
   if (entry.kind === 'task-returned') return <TraceRow wrap icon="undo-2" text={`${task.title}已退回${provider ? ` ${provider.name}` : ''}：${entry.reason}`} />
   const undone = task.artifact?.undone
-  const textDelivery = hasTextResult(task) && !task.executionNotice
+  const textDelivery = hasTextResult(task) && Boolean(task.resultText?.trim())
   const summary = textDelivery && task.resultSummary === task.resultText ? undefined : task.resultSummary
   return (
     <button type="button" className={classNames('teamwork-card', 'teamwork-delivery', undone && 'undone')} onClick={() => onOpenTask(task.id)}>
@@ -100,7 +100,7 @@ export function RequestCard({ request, provider, onRespond }: { request: Teamwor
   )
 }
 
-export function CompletedSummary({ teamwork, onOpenFolder, textResult, onSaveAsBot, onUndo, onRestore }: LogActions & { teamwork: Teamwork; textResult?: { text?: string; onOpen(): void } }) {
+export function CompletedSummary({ teamwork, onOpenFolder, textResult, onSaveAsBot, onUndo, onRestore }: LogActions & { teamwork: Teamwork; textResult?: { text?: string; missing?: string; onOpen(): void } }) {
   const tasks = teamwork.tasks.filter(({ status }) => status !== 'skipped')
   const passed = tasks.filter(hasPassedReview).length
   const hasDenial = tasks.some((task) => task.executionNotice)
@@ -109,11 +109,13 @@ export function CompletedSummary({ teamwork, onOpenFolder, textResult, onSaveAsB
   const returns = countReturns(tasks)
   const undone = describeUndone(teamwork.changes)
   const undoable = teamwork.changes.length > 0
+  const summary = teamwork.summary.filter((text) => text !== textResult?.text
+    && !(textResult?.missing && tasks.some((task) => task.resultText === text)))
   return (
     <>
-      {teamwork.summary.filter((text) => text !== textResult?.text).map((text) => <div key={text} className="teamwork-text loose">{text}</div>)}
-      {textResult && <TraceRow icon="file-text" text="查看结果" onOpen={textResult.onOpen} />}
-      {(!textResult || undoable || tasks.some((task) => task.artifact?.exists)) && (
+      {summary.map((text) => <div key={text} className="teamwork-text loose">{text}</div>)}
+      {textResult && <TraceRow icon="file-text" text={textResult.missing ?? '查看结果'} onOpen={textResult.onOpen} />}
+      {(undoable || tasks.some((task) => task.artifact?.exists)) && (
         <TraceRow icon="folder-check" text={`${hasDenial ? '查看文件夹' : '已保存到'} ${teamwork.folderLabel}`} onOpen={onOpenFolder} />
       )}
       {teamwork.reviewEnabled && passed > 0 && <TraceRow icon="shield-check" text={checks} detail={returns > 0 ? `退回修改 ${returns} 次` : undefined} />}

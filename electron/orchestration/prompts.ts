@@ -86,7 +86,10 @@ const workRules = [
 
 function describeResultFormat(task: StoredTask, blockId: string): string {
   return [
-    ...task.plan.writes.length === 0 ? ['请在回答里直接写出这项任务的成品全文，保留段落和表格。末尾那段只写一句说明，不能代替成品。'] : [],
+    ...task.plan.writes.length === 0 ? [
+      '请在回答里直接写出这项任务的成品全文，保留段落和表格。末尾那段只写一句说明，不能代替成品。',
+      '查资料和汇报进度都结束后，先单独写一行 [XM正文]。从这里到末尾说明之间只放成品。分多条消息交稿时只在开头标一次。',
+    ] : [],
     ...task.plan.steps.length > 0 ? [
       `分这几步做：${task.plan.steps.map((step, index) => `${index + 1}. ${step}`).join('；')}。`,
       `每开始一步，先单独写一行 ${stepMark(1)}，数字换成第几步。`,
