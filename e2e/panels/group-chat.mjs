@@ -98,7 +98,7 @@ function installGroupChatHost(withGroup = false) {
     account: service({ subscribe: quiet, getSession: async () => ok((await import('/xingmang/panels/host/fake-bridge.ts')).createFakeSession()) }),
     billing: service({ subscribe: quiet, topup: service({}) }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }) }),
-    domains: { list: async () => ok({ ready: balanceFailure ? ['groupChat', 'payments'] : ['groupChat'], failed: [] }), forSession: () => ({ groupChat, payments: service({ subscribe: quiet }) }) },
+    domains: { list: async () => ok({ ready: location.search === '?balance-failure' ? ['groupChat', 'payments'] : ['groupChat'], failed: [] }), forSession: () => ({ groupChat, payments: service({ subscribe: quiet }) }) },
   }
 }
 
