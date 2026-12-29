@@ -2836,6 +2836,44 @@ describe('canvas controller, sign-in', () => {
 })
 
 describe('canvas prompts', () => {
+  it('still finishes saving a new prompt requested before the canvas closed', async () => {
+    const { controller, fake, disconnect } = await open()
+    controller.prompts.save('晚霞')
+    disconnect()
+    await settleWork()
+    expect(fake.service.savePrompt).toHaveBeenCalledExactlyOnceWith({ title: '晚霞', text: '晚霞', category: '我的' })
+  })
+
+  it('restores in place on the same login without writing to a replacement session', async () => {
+    const own = { promptId: 'own', origin: 'mine', title: '星空', text: '一片星空', category: '我的', favorite: true } as const
+    const first = { ...own, promptId: 'first', text: '云海' }
+    const saved = { ...own, promptId: 'new' }
+    for (const replace of [false, true]) {
+      const { fake, controller, disconnect, toasts } = await open()
+      fake.service.listPrompts.mockResolvedValueOnce(uiOk({ prompts: [first, own] }))
+      controller.open('prompts')
+      await settleWork()
+      controller.prompts.remove(own.promptId)
+      await settleWork()
+      const undo = toasts.at(-1)!
+      expect(undo.actionLabel).toBe('撤销')
+      disconnect()
+      const other = createFakeCanvas()
+      const service = replace ? other.service : fake.service
+      service.listPrompts.mockResolvedValue(uiOk({ prompts: [first] }))
+      service.savePrompt.mockResolvedValueOnce(uiOk(saved))
+      const stop = controller.connect(service)
+      controller.open('prompts')
+      await settleWork()
+      undo.onAction?.()
+      await settleWork()
+      expect(other.service.savePrompt).not.toHaveBeenCalled()
+      expect(fake.service.savePrompt).toHaveBeenCalledTimes(replace ? 0 : 1)
+      expect(controller.getState().prompts.prompts).toEqual(replace ? [first] : [first, saved])
+      stop()
+    }
+  })
+
   it('finishes undo in the library opened while the previous page was restoring a prompt', async () => {
     const { fake, controller, toasts, disconnect } = await open()
     const mine = { promptId: 'first', origin: 'mine', title: '雨巷', text: '小雨', category: '我的', favorite: true } as const

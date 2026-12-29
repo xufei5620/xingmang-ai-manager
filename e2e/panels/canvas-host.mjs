@@ -116,9 +116,13 @@ function installFakeBridge() {
             change({ prompts: disk.prompts.filter((item) => item.promptId !== promptId) })
             return ok(null)
           })),
-          savePrompt: record('savePrompt', writing(async (input) => {
+          savePrompt: record('savePrompt', writing(async ({ afterPromptId, ...input }) => {
+            const known = disk.prompts.find((item) => item.origin === 'mine' && item.text === input.text)
+            if (known) return ok(known)
             const saved = { ...input, origin: 'mine', favorite: true, promptId: crypto.randomUUID() }
-            change({ prompts: [saved, ...disk.prompts] })
+            const prompts = [...disk.prompts]
+            prompts.splice(prompts.findIndex((item) => item.promptId === afterPromptId) + 1, 0, saved)
+            change({ prompts })
             return ok(saved)
           })),
           getGenerationOptions: async () => disk.video?.modelsUnread ? fail('READ_FAILED', '没有读到能用的模型，请检查网络后再试。') : ok({ image: [], video: disk.video?.providers ?? [], ...(disk.video?.unavailable ? { videoUnavailable: disk.video.unavailable } : {}) }),
@@ -1557,11 +1561,15 @@ export default function register({ check, open, visit }) {
       await undo.click()
       await card('雨巷').waitFor()
       await card('山水').waitFor()
-      assert.deepEqual(await called(page, 'savePrompt'), prompts.slice(0, twice ? 2 : 1).map(({ title, text, category }) => [{ title, text, category }]))
+      const saved = await page.evaluate(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).prompts)
+      assert.deepEqual(saved.map(({ title }) => title), ['雨巷', '山水'])
+      assert.deepEqual(await called(page, 'savePrompt'), prompts.slice(0, twice ? 2 : 1).map(({ title, text, category }, index) =>
+        [{ title, text, category, ...(index ? { afterPromptId: saved[0].promptId } : {}) }]))
       await reopen(page)
       await library.click()
       for (const { title } of prompts) await card(title).waitFor()
       assert.equal(await page.locator('.canvas-prompts .canvas-card').count(), 2)
+      assert.deepEqual(await page.locator('.canvas-prompts .canvas-card b').allTextContents(), ['雨巷', '山水'])
     })
   }
 
@@ -1613,6 +1621,55 @@ export default function register({ check, open, visit }) {
     await first.waitFor()
     assert.equal(await assistant.locator('.canvas-assistant-prompt').count(), 2)
     assert.equal(await page.locator('[data-node]').count(), 0)
+  })
+
+  const library = (page) => page.locator('.xm-column').getByRole('button', { name: '提示词库' })
+  const undoPrompt = (page) => page.locator('.xm-toast').getByRole('button', { name: '撤销' })
+  const promptTitles = ['雪山', '野花', '晴空']
+  async function removeMiddlePrompt(page) {
+    const prompts = promptTitles.map((title) => ({ promptId: crypto.randomUUID(), title, text: title + '水彩', category: '我的', origin: 'mine', favorite: true }))
+    prompts.push({ promptId: 'orange', title: '暖橙水果', text: '暖橙背景，橙子切片', category: '商品图', origin: 'official', favorite: false })
+    await openHost(page, { prompts })
+    await openCanvas(page)
+    await library(page).click()
+    await page.locator('.canvas-prompts .canvas-card', { hasText: '野花' }).getByRole('button', { name: '删除提示词' }).click()
+    await undoPrompt(page).waitFor()
+  }
+
+  check('undo restores an own prompt in place after reloading the library and keeps it on reopening', async (page) => {
+    await removeMiddlePrompt(page)
+    await allBoards(page).click()
+    await library(page).click()
+    const titles = page.locator('.canvas-prompts .canvas-card b')
+    await page.locator('.canvas-prompts b', { hasText: '晴空' }).waitFor()
+    await page.locator('.canvas-prompts .canvas-card', { hasText: '野花' }).waitFor({ state: 'detached' })
+    assert.deepEqual(await titles.allTextContents(), ['雪山', '晴空', '暖橙水果'])
+    await undoPrompt(page).click()
+    const restored = page.locator('.canvas-prompts .canvas-card', { hasText: '野花水彩' }).getByRole('button', { name: '删除提示词' })
+    await restored.waitFor({ timeout: 5_000 })
+    assert.deepEqual(await titles.allTextContents(), [...promptTitles, '暖橙水果'])
+    assert.equal((await called(page, 'savePrompt')).length, 1)
+    await reopen(page)
+    await library(page).click()
+    await restored.waitFor()
+    assert.deepEqual(await titles.allTextContents(), [...promptTitles, '暖橙水果'])
+  })
+
+  check('undo for an own prompt cannot save it after an account switch or a window restart', async (page) => {
+    await removeMiddlePrompt(page)
+    await page.getByRole('button', { name: '示例', exact: false }).first().click()
+    await page.getByTitle('切换账号').click()
+    await page.getByRole('menuitemradio', { name: /小林/ }).click()
+    await page.locator('.composer').waitFor()
+    assert.equal(await undoPrompt(page).count(), 0)
+    assert.deepEqual(await called(page, 'savePrompt'), [])
+
+    await removeMiddlePrompt(page)
+    await reopen(page)
+    await library(page).click()
+    await page.locator('.canvas-prompts b', { hasText: '晴空' }).waitFor()
+    assert.equal(await undoPrompt(page).count(), 0)
+    assert.deepEqual(await page.locator('.canvas-prompts b').allTextContents(), ['雪山', '晴空', '暖橙水果'])
   })
 
   check('a prompt from the library arrives selected and ready to generate, with no board yet, one not opened and one already open', async (page) => {
