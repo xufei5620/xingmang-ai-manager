@@ -2466,7 +2466,7 @@ export default function register({ check, open, visit }) {
       await page.clock.install({ time: new Date('2026-12-29T00:00:00Z') })
       await page.addInitScript(installFakeBridge)
       // 假数据的设置靠 window.name 带过去，先到同一个网址才带得动。
-      await page.goto(shared.url())
+      await visit(page, shared.url(), '.composer')
       await openRecharge(page, { manyOrders: true })
       await settings(page).getByRole('button', { name: '订单发票' }).click()
       await settings(page).getByText(/仅统计最近/).waitFor()
