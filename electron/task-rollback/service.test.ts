@@ -915,7 +915,9 @@ describe('checks by another AI', () => {
 })
 
 describe('rollback with random inputs', () => {
-  it('always brings the folder back to where the task found it', async () => {
+  // 每一轮都真的写盘、等落盘，Windows 检查机上 40 轮挤在一条里平时就要 10 到 17 秒，机器一慢就到 30 秒。
+  // 一共还是 40 轮，分四条跑，每条各有自己的时限。
+  it.each([1, 2, 3, 4])('always brings the folder back to where the task found it (part %i of 4)', async () => {
     const names = ['a.md', 'b.md', '子/c.md']
     const step = fc.record({ name: fc.constantFrom(...names), content: fc.option(fc.string({ maxLength: 12 }), { nil: null }), provider: fc.constantFrom('claude', 'grok') })
     let round = 0
@@ -933,6 +935,6 @@ describe('rollback with random inputs', () => {
       await service.recorder.finishTask(id, 'completed')
       if ((await filesOf(service, id)).length > 0) await rollBack(service, { taskId: id })
       for (const name of names) expect(read(name)).toBe(existing.includes(name) ? `原来的 ${name}` : null)
-    }), { numRuns: 40 })
+    }), { numRuns: 10 })
   })
 })
