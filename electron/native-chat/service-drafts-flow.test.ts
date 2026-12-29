@@ -3,6 +3,7 @@ import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ChatBridgeService, ChatDomainService, ChatSelectAttachmentsResult } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
+import { uiBridgeValidators } from '../ui-bridge/validators'
 import { failure, take } from './service-scope'
 import { account, cleanUpServices, fixture } from './service.test-support'
 
@@ -53,6 +54,11 @@ async function ready(screen: Screen): Promise<void> {
   await new Promise((resolve) => { setTimeout(resolve, 100) })
 }
 
+async function selectTable(): ReturnType<ChatDomainService['selectAttachments']> {
+  const limits = { maxCount: 1, maxSingleFileBytes: 10, maxTotalBytes: 10, allowedKinds: ['text'] as const }
+  return { ok: true, data: { canceled: false, limits, added: [{ attachmentId: 'a1', name: '表.csv', kind: 'text', sizeBytes: 1 }] } }
+}
+
 describe('words that were typed and not sent', () => {
   it('has one copy on disk after changing folders even if killed before the old draft can be rewritten', async () => {
     const { chat, create, build, read } = fixture()
@@ -90,6 +96,112 @@ describe('words that were typed and not sent', () => {
     } finally {
       release()
     }
+  })
+
+  it.each(['undo', 'append'])('persists the last visible draft and its file once during a folder handoff (%s)', async edit => {
+    const { chat, create, build, read } = fixture()
+    const from = await create()
+    const to = await create()
+    const target = await read(to)
+    const original = '原文'.repeat(1800) + '请保留这段'
+    const revised = edit === 'undo' ? original : original + '补'
+    const copies: number[] = []
+    let writing: ReturnType<ChatDomainService['saveDraft']> | undefined
+    const screen = await openScreen({
+      ...chat,
+      sendMessage: async () => ({ ok: false, error: failure('PROJECT_FOLDER_NOT_FOUND') }),
+      reselectProjectFolder: async () => ({ ok: true, data: { canceled: false, folder: target.projectFolder } }),
+      async createConversation() {
+        if (edit === 'undo') screen.setText(from, original + '丙')
+        return { ok: true, data: target }
+      },
+      selectAttachments: selectTable,
+      async saveDraft(input) {
+        if (input.conversationId === to && input.folderMove && 'from' in input.folderMove) screen.setText(from, revised)
+        // 每一笔交接写完都单独重读，不能靠正常退出时再冲刷一次把重复的消掉。
+        const checkCopies = !!input.folderMove || copies.length > 0
+        writing = chat.saveDraft(input).then(async result => {
+          if (checkCopies) {
+            const drafts = take(await build().listDrafts()).drafts
+            copies.push(drafts.flatMap(draft => draft.extras ?? []).filter(extra => extra.name === '表.csv').length)
+          }
+          return result
+        })
+        return writing
+      },
+    })
+    screen.signIn(home)
+    screen.open(from)
+    await ready(screen)
+    await vi.waitFor(() => expect(screen.getState().conversations[from]?.status).toBe('ready'))
+    screen.setText(from, '请按月份汇总')
+    screen.send(from)
+    await vi.waitFor(() => expect(screen.getState().conversations[from]?.outgoing).toMatchObject({ status: { code: 'PROJECT_FOLDER_NOT_FOUND' } }))
+    screen.setText(from, original)
+    await screen.addAttachments(from, 'dialog')
+    expect(await writing).toMatchObject({ ok: true, data: { kept: true } })
+    expect(take(await build().listDrafts()).drafts[0].text.endsWith(original)).toBe(true)
+    expect(await screen.chooseProjectFolder('project', from)).toEqual({ conversationId: to })
+    const drafts = take(await build().listDrafts()).drafts
+    expect(drafts).toHaveLength(2)
+    expect(drafts.find(draft => draft.conversationId === from)).toEqual({ conversationId: from, text: revised, extras: [{ kind: 'attachment', name: '表.csv' }] })
+    expect(drafts.find(draft => draft.conversationId === to)).toEqual({ conversationId: to, text: '请按月份汇总' })
+    await writing
+    expect(copies.length).toBeGreaterThanOrEqual(2)
+    expect(new Set(copies)).toEqual(new Set([1]))
+  })
+
+  it.each([[false, false], [false, true], [true, false], [true, true]])('moves a blocked retry once without taking the next draft (restart=%s, file=%s)', async (restart, file) => {
+    const { chat, create, build, read } = fixture()
+    const from = await create()
+    const to = await create()
+    const target = await read(to)
+    const sendMessage = vi.fn<ChatDomainService['sendMessage']>()
+      .mockResolvedValueOnce({ ok: false, error: failure('CONVERSATION_IN_USE') })
+      .mockResolvedValue({ ok: false, error: failure('PROJECT_FOLDER_NOT_FOUND') })
+    async function start(service: ChatDomainService) {
+      const screen = await openScreen({
+        ...service, sendMessage, selectAttachments: selectTable,
+        reselectProjectFolder: async () => ({ ok: true, data: { canceled: false, folder: target.projectFolder } }),
+        createConversation: async () => ({ ok: true, data: target }),
+        async saveDraft(input) {
+          uiBridgeValidators['xingmang-ui:chat.saveDraft']([input])
+          return service.saveDraft(input)
+        },
+      })
+      screen.signIn(home)
+      screen.open(from)
+      await ready(screen)
+      await vi.waitFor(() => expect(screen.getState().conversations[from]?.status).toBe('ready'))
+      return screen
+    }
+    let service = chat
+    let screen = await start(service)
+    if (file) await screen.addAttachments(from, 'dialog')
+    screen.setText(from, '第一句')
+    screen.send(from)
+    await vi.waitFor(() => expect(screen.getState().conversations[from]?.outgoing).toMatchObject({ status: { code: 'CONVERSATION_IN_USE' } }))
+    screen.setText(from, '留在这里')
+    if (restart) {
+      await service.dispose()
+      screen.signIn(null)
+      service = build()
+      screen = await start(service)
+      await vi.waitFor(() => expect(screen.getState().conversations[from]?.outgoing).toMatchObject({ text: '第一句' }))
+      if (file) await screen.reselectRetryAttachments(from)
+    }
+    screen.resend(from)
+    await vi.waitFor(() => expect(screen.getState().conversations[from]?.outgoing).toMatchObject({ status: { code: 'PROJECT_FOLDER_NOT_FOUND' } }))
+    expect(await screen.chooseProjectFolder('project', from)).toEqual({ conversationId: to })
+    expect(screen.getState().conversations[from]).toMatchObject({ text: '留在这里', outgoing: undefined })
+    expect(screen.getState().conversations[to]?.text).toBe('第一句')
+    expect(sendMessage.mock.calls.map(([input]) => input.text)).toEqual(['第一句', '第一句'])
+    const drafts = take(await build().listDrafts()).drafts
+    expect(drafts).toHaveLength(2)
+    expect(drafts.find(draft => draft.conversationId === from)).toEqual({ conversationId: from, text: '留在这里' })
+    expect(drafts.find(draft => draft.conversationId === to)).toEqual({
+      conversationId: to, text: '第一句', ...(file && { extras: [{ kind: 'attachment', name: '表.csv' }] }),
+    })
   })
 
   it('recovers both parts of an oversized home merge without shortening it before a restart', async () => {

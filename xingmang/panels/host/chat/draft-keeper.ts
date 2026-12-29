@@ -3,6 +3,7 @@ import type { ChatSessionState, OpenConversation } from './chat-session'
 import { joinExtras, noExtras, sameExtras, toExtras, type DraftExtras } from './draft-extras'
 
 type Words = Omit<ChatDraft, 'conversationId'>
+type SplitDrafts = (source: OpenConversation, target: OpenConversation) => { left: OpenConversation; next: OpenConversation }
 
 interface Handed {
   readonly words: Words
@@ -157,8 +158,8 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     onRiskChange(!!moving || [...handed.values()].some(({ pending, lost }) => pending || lost))
   }
 
-  async function hand(id: string | null, words: Words): Promise<void> {
-    if (!kept || (moving && (id === moving.from || id === moving.to))) return
+  async function hand(id: string | null, words: Words, transfer?: typeof moving): Promise<void> {
+    if (!kept || (moving && moving !== transfer && (id === moving.from || id === moving.to))) return
     if (unread.has(id)) {
       handed.set(id, { words, tooLong: false, pending: false, lost: !isEmpty(words) })
       return reportRisk()
@@ -239,28 +240,54 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
   }
 
   /** 旧稿先记下要送去的对话和交接后留下的内容。新稿回执之前，任一处失败都能从旧稿找回。 */
-  async function move(from: string, to: string, left: OpenConversation, next: OpenConversation): Promise<boolean> {
+  async function move(from: string, to: string, split: SplitDrafts): Promise<boolean> {
     const source = getState().conversations[from]
-    if (!kept || !source || from === to || moving || unread.has(from) || unread.has(to)) return false
+    const target = getState().conversations[to]
+    if (!kept || !source || !target || from === to || moving || unread.has(from) || unread.has(to)) return false
     const { owner, maxTextLength } = kept
-    const original = wordsOf(source)
+    const { left, next } = split(source, target)
+    // 只有明确没发出的原句才可以搬。交接记录只带正文和名称，不携带旧对话的重试指令。
+    const original = wordsOf(source.retryChoice && source.outgoing?.status.kind === 'blocked' ? { ...source, retryChoice: undefined } : source)
     const remainder = wordsOf(left)
     const destination = wordsOf(next)
     if (original.text.length > maxTextLength || destination.text.length > maxTextLength) return false
     const transfer = { from, to }
     moving = transfer
     reportRisk()
-    try {
+    async function transferWords(sender: string, receiver: string, before: Words, stay: Words, arrive: Words) {
       const prepared = await chat.saveDraft({
-        owner, conversationId: from, ...original,
-        folderMove: { to, text: remainder.text, ...(remainder.extras && { extras: remainder.extras }) },
+        owner, conversationId: sender, ...before,
+        folderMove: { to: receiver, text: stay.text, ...(stay.extras && { extras: stay.extras }) },
       })
-      if (moving !== transfer || !prepared.ok || !prepared.data.kept || !getState().conversations[from] || !getState().conversations[to]) return false
-      const saved = await chat.saveDraft({ owner, conversationId: to, ...destination, folderMove: { from } })
+      if (moving !== transfer || !prepared.ok || !prepared.data.kept) return false
+      // 记录实际写下的版本。接收失败时，follow 会恢复原来单独保存的重试选项。
+      handed.set(sender, { words: before, tooLong: false, pending: false, lost: false })
+      if (!getState().conversations[from] || !getState().conversations[to]) return false
+      const saved = await chat.saveDraft({ owner, conversationId: receiver, ...arrive, folderMove: { from: sender } })
       if (moving !== transfer || !saved.ok || !saved.data.kept) return false
-      // 新处已经写好。原处在画面交接后再写，等待中补的字也由 follow 一起交。
-      handed.set(to, { words: destination, tooLong: false, pending: false, lost: false })
+      handed.set(receiver, { words: arrive, tooLong: false, pending: false, lost: false })
       return true
+    }
+    try {
+      if (!await transferWords(from, to, original, remainder, destination) || moving !== transfer) return false
+      const current = getState().conversations[from]
+      const received = getState().conversations[to]
+      if (!current || !received || current.outgoing !== source.outgoing) return false
+      const latest = split(current, received)
+      const keptHere = wordsOf(latest.left)
+      const moved = wordsOf(latest.next)
+      const changedHere = !sameWords(remainder, keptHere)
+      const changedThere = !sameWords(destination, moved)
+      // 等回执时才改了下一句，它已经跟原话到了新处。用同样的两笔交接把它送回去，
+      // 否则写完原处、还没从新处撤下就退出，重开时同一份字和附件会出现两次。
+      if (changedHere && changedThere && keptHere.text.trim() && keptHere.text.length <= maxTextLength) {
+        if (await transferWords(to, from, destination, moved, keptHere)) return moving === transfer
+        if (moving !== transfer) return false
+      }
+      if (changedHere) await hand(from, keptHere, transfer)
+      if (moving !== transfer) return false
+      if (changedThere) await hand(to, moved, transfer)
+      return moving === transfer
     } catch {
       return false
     } finally {

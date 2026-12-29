@@ -1153,7 +1153,7 @@ export function createChatSession(options: ChatSessionOptions) {
     const status = view?.outgoing?.status
     if (!view?.outgoing || status?.kind !== 'blocked' || !deadEndCodes.has(status.code)) return undefined
     const { text, attachments, skills, detail, missing = noExtras } = { ...view, ...keepUnsent(view, '', [], []) }
-    return { text, attachments, skills, detail, missing, view }
+    return { text, attachments, skills, detail, missing, view, keepDraft: !!view.retryChoice }
   }
 
   /** 已经放到别处了，这里不再留一份。`keepsWriting`：输入框里是后来写的，没有一起带走。 */
@@ -1207,7 +1207,8 @@ export function createChatSession(options: ChatSessionOptions) {
     const started = generation
     const choice = choiceFor(from)
     const input = { providerId, ...toExplicitOptions(choice), projectFolderId: folderId }
-    const result = await createNamed(unsent.text, (title) => ask(() => chat.createConversation(title === undefined ? input : { ...input, title })))
+    const original = { text: before.outgoing.text, attachments: before.outgoingAttachments ?? [], skills: before.outgoingSkills ?? [], missing: before.outgoingMissing ?? noExtras }
+    const result = await createNamed(original.text, (title) => ask(() => chat.createConversation(title === undefined ? input : { ...input, title })))
     if (!result || started !== generation) return undefined
     if (!result.ok) {
       notify(result.error.customerMessage)
@@ -1220,24 +1221,19 @@ export function createChatSession(options: ChatSessionOptions) {
     const after = conversation(from)
     const target = conversation(conversationId)
     if (!after || after.outgoing !== before.outgoing || !target || target.outgoing || isBusy(target) || inFlight.has(conversationId)) return undefined
-    function wrote(current: OpenConversation): boolean {
-      return current.text !== before.text || current.attachments !== before.attachments
-        || current.skills !== before.skills || current.missing !== before.missing
-    }
-    const { text, attachments, skills, missing } = wrote(after)
-      ? { text: before.outgoing.text, attachments: before.outgoingAttachments ?? [], skills: before.outgoingSkills ?? [], missing: before.outgoingMissing ?? noExtras }
-      : unsent
-    // 建好的那条先出现在左栏，回话到以前可能已经点开写了字。
-    function withMovedWords(current: OpenConversation): OpenConversation {
-      const extras = joinExtras(missing, current.missing ?? noExtras)
-      return {
-        ...current, choice, text: joinWords(text, current.text), attachments: [...attachments, ...current.attachments],
-        skills: joinSkills(skills, current.skills), missing: extras.length ? extras : undefined,
+    // 两处按同一个决定分。新对话先出现在左栏，回话到以前可能已经点开写了字。
+    function split(source: OpenConversation, destination: OpenConversation) {
+      const { text, attachments, skills, missing } = unsent.keepDraft ? original : unsent
+      const extras = joinExtras(missing, destination.missing ?? noExtras)
+      const next = {
+        ...destination, choice, text: joinWords(text, destination.text), attachments: [...attachments, ...destination.attachments],
+        skills: joinSkills(skills, destination.skills), missing: extras.length ? extras : undefined,
       }
+      return { left: withoutUnsent(source, unsent.keepDraft), next }
     }
     inFlight.add(conversationId)
     try {
-      const saved = await drafts.move(from, conversationId, withoutUnsent(after, wrote(after)), withMovedWords(target))
+      const saved = await drafts.move(from, conversationId, split)
       if (started !== generation) return undefined
       const source = conversation(from)
       const destination = conversation(conversationId)
@@ -1246,10 +1242,11 @@ export function createChatSession(options: ChatSessionOptions) {
         return undefined
       }
       // 一起换，避免订阅者把交接一半的画面又交给主程序。
+      const { left, next } = split(source, destination)
       update({ conversations: {
         ...store.getState().conversations,
-        [from]: withoutUnsent(source, wrote(source)),
-        [conversationId]: withMovedWords(destination),
+        [from]: left,
+        [conversationId]: next,
       } })
       return conversationId
     } finally {
@@ -1601,6 +1598,13 @@ export function createChatSession(options: ChatSessionOptions) {
       if (from !== undefined && inFlight.has(from)) return undefined
       const started = generation
       const unsent = from !== undefined ? readUnsent(from) : undefined
+      // 退格回到原文也算编辑过。占用后重试的原句本来就和下一句分开存。
+      const stop = from !== undefined && unsent && !unsent.keepDraft ? store.subscribe(() => {
+        const current = conversation(from)
+        const before = unsent.view
+        if (current && (current.text !== before.text || current.attachments !== before.attachments
+          || current.skills !== before.skills || current.missing !== before.missing)) unsent.keepDraft = true
+      }) : undefined
       update({ folderMove: { from } })
       if (from !== undefined) inFlight.add(from)
       try {
@@ -1613,6 +1617,7 @@ export function createChatSession(options: ChatSessionOptions) {
         useFolder(folder)
         return {}
       } finally {
+        stop?.()
         if (started === generation) {
           if (from !== undefined) inFlight.delete(from)
           update({ folderMove: null })

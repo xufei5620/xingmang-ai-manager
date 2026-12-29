@@ -1188,6 +1188,71 @@ describe('words that were not sent', () => {
       expect(handed.filter(draft => draft.conversationId === 'talk-2').at(-1)?.text).toBe('等待写盘时补的')
     })
 
+    async function editDuringSave(paused: string, undo: boolean) {
+      const opened = await openMoving()
+      const { session, saveDraft, answerCreate } = opened
+      session.setText('talk-2', '第二句')
+      if (!undo) await session.addAttachments('talk-2', 'dialog')
+      const moving = session.chooseProjectFolder('p1', 'talk-2')
+      await settle()
+      if (undo) session.setText('talk-2', '第二句丙')
+      let finish!: () => void
+      saveDraft.mockImplementation(input => input.folderMove && input.conversationId === paused && !finish
+        ? new Promise(resolve => { finish = () => resolve(uiOk({ kept: true })) })
+        : Promise.resolve(uiOk({ kept: true })))
+      answerCreate()
+      await settle()
+      session.setText('talk-2', undo ? '第二句' : '第二句补充')
+      finish()
+      expect(await moving).toEqual({ conversationId: 'talk-3' })
+      return opened
+    }
+
+    it.each(['talk-2', 'talk-3'])('keeps an edit undone while saving %s in the original conversation', async paused => {
+      const { view, handed, sendMessage } = await editDuringSave(paused, true)
+      expect(view('talk-2')).toMatchObject({ text: '第二句', outgoing: undefined })
+      expect(view('talk-3')?.text).toBe('第一句')
+      expect(handed.filter(draft => draft.conversationId === 'talk-2').at(-1)?.text).toBe('第二句')
+      expect(sendMessage).toHaveBeenCalledOnce()
+    })
+
+    it.each(['talk-2', 'talk-3'])('does not copy a draft or its file twice when typing during the save of %s', async paused => {
+      const { view, handed } = await editDuringSave(paused, false)
+      expect(view('talk-2')).toMatchObject({ text: '第二句补充', attachments: [{ attachmentId: 'a1' }], outgoing: undefined })
+      expect(view('talk-3')).toMatchObject({ text: '第一句', attachments: [], skills: [{ id: '周报整理' }] })
+      const latest = new Map(handed.map(draft => [draft.conversationId, draft]))
+      expect(latest.get('talk-2')).toMatchObject({ text: '第二句补充', extras: [file] })
+      expect(latest.get('talk-3')).toMatchObject({ text: '第一句', extras: [skill] })
+    })
+
+    it('keeps the retry separate if the new folder refuses the draft and moves its file on the next attempt', async () => {
+      const { session, stored, sendMessage, saveDraft, view, handed } = await openWithChoices([], {
+        reselectProjectFolder: async () => uiOk({ canceled: false, folder: { folderId: 'new', displayName: '新目录', isDefaultWorkspace: false } }),
+        createConversation: async () => uiOk(createFakeConversation('talk-3')),
+      })
+      stored.set('talk-2', createFakeConversation('talk-2'))
+      session.open('talk-2')
+      await settle()
+      await session.addAttachments('talk-2', 'dialog')
+      session.setText('talk-2', '处理附件')
+      sendMessage.mockResolvedValueOnce(uiErr('CONVERSATION_IN_USE', '对话被占用'))
+        .mockResolvedValueOnce(uiErr('PROJECT_FOLDER_NOT_FOUND', '找不到文件夹'))
+      session.send('talk-2')
+      await settle()
+      session.setText('talk-2', '下一句')
+      session.resend('talk-2')
+      await settle()
+      saveDraft.mockImplementation(async input => uiOk(input.conversationId === 'talk-3'
+        ? { kept: false, problem: 'no-room' as const } : { kept: true }))
+      expect(await session.chooseProjectFolder('p1', 'talk-2')).toBeUndefined()
+      expect(handed.at(-1)).toMatchObject({ conversationId: 'talk-2', text: '下一句', continuation: { retryText: '处理附件', retryExtras: [file] } })
+      saveDraft.mockResolvedValue(uiOk({ kept: true }))
+      expect(await session.chooseProjectFolder('p1', 'talk-2')).toEqual({ conversationId: 'talk-3' })
+      expect(view('talk-2')).toMatchObject({ text: '下一句', attachments: [], outgoing: undefined })
+      expect(view('talk-3')).toMatchObject({ text: '处理附件', attachments: [{ attachmentId: 'a1' }] })
+      expect(sendMessage).toHaveBeenCalledTimes(2)
+    })
+
     it('does not hand a prepared folder move to a different login', async () => {
       const { session, saveDraft, answerCreate, view } = await openMoving()
       let release!: () => void
