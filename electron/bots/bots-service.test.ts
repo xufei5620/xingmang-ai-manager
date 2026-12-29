@@ -499,7 +499,8 @@ describe('tidy', () => {
     expect(buildBotMessages(unwrap(await service.getOverview()))).toEqual([])
   })
 
-  it.each(['downloads', 'other'] as const)('updates the matching shortcut on completion when the last file disappears after %s preflight', async (place) => {
+  // Mac 上没亲自选过就不读这两个位置，免得一打开就弹授权框，所以没有先数好的数可改（见上面 darwin 的两条）。
+  it.runIf(process.platform !== 'darwin').each(['downloads', 'other'] as const)('updates the matching shortcut on completion when the last file disappears after %s preflight', async (place) => {
     await service.dispose()
     kit.write('合同.pdf')
     fs.writeFileSync(path.join(kit.desktop!, '照片.jpg'), '照片')

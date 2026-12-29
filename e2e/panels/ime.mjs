@@ -379,7 +379,7 @@ export default function register({ check, open }) {
             if (left) return '已回到首页'
             return React.createElement(UnsavedTextProvider, { tracker },
               React.createElement('button', { onClick: () => tracker.guard(() => setLeft(true)) }, '回到首页'),
-              React.createElement(BotSettingsCard, { bot: salesDoneBot, actions: { onSaveMemory }, startsAtLogin: true }), question)
+              React.createElement(BotSettingsCard, { bot: salesDoneBot, joined: true, firstNews: false, actions: { onSaveMemory }, startsAtLogin: true }), question)
           })
         } else {
           const { QuestionCard } = await import('/xingmang/panels/pages/bots/QuestionCard.tsx')

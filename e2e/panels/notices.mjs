@@ -93,8 +93,19 @@ export default function register({ check, open }) {
     await page.waitForTimeout(1500)
     assert.equal(await toast.count(), 1)
     assert.equal(await toast.getAttribute('data-leaving'), null)
+    // 淡的那一下很短，隔着浏览器去问，慢机器上问到时已经收掉了。先在页面里守着，再移开鼠标。
+    await page.evaluate(() => {
+      const toast = document.querySelector('.xm-toast')
+      window.noticeFaded = new Promise((resolve) => {
+        new MutationObserver((_, observer) => {
+          if (!toast.dataset.leaving) return
+          observer.disconnect()
+          resolve()
+        }).observe(toast, { attributes: true })
+      })
+    })
     await page.mouse.move(700, 300)
-    await page.locator('.xm-toast[data-leaving]').waitFor({ state: 'attached' })
+    await page.evaluate(() => window.noticeFaded)
     await toast.waitFor({ state: 'detached' })
   }))
 
