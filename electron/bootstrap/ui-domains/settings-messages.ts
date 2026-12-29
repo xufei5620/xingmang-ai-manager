@@ -1,4 +1,5 @@
 import type { AppSettings, AppSettingsUpdate } from '../../app-settings'
+import type { RemoteAutoStartNotice } from '../../codex-remote-service'
 import type { SourceMessage, SourceMessages } from '../../message-center/types'
 import type { CodexPayloadNotice, CodexPayloadNoticeKind, ToolRouteRestartHint } from '../../running-tools'
 
@@ -10,10 +11,11 @@ export interface SettingsMessagesOptions {
 }
 
 export interface SettingsMessages extends SourceMessages {
+  setRemoteNotice(notice: RemoteAutoStartNotice | null, platform: NodeJS.Platform): void
   /** 设置改了，或者线路、Codex 那边有话要说了。 */
   refresh(): void
   /** 换了人：上一个人那时要重开什么，不留给下一个人。 */
-  forget(): void
+  forget(hadAccount?: boolean): void
   dispose(): void
 }
 
@@ -86,6 +88,18 @@ export function describePayload({ id, kind }: CodexPayloadNotice): SourceMessage
   }
 }
 
+function describeRemote({ kind, at }: RemoteAutoStartNotice, platform: NodeJS.Platform): SourceMessage {
+  const icon = platform === 'darwin' ? '顶部菜单栏图标' : platform === 'win32' ? '右下角图标' : '系统托盘图标'
+  return {
+    key: `remote:${kind}:${at}`,
+    category: 'announcement',
+    title: kind === 'opened' ? '手机遥控已打开' : '手机遥控已关闭',
+    detail: kind === 'opened' ? `可以在${icon}里关掉` : '设置未能保存，下次打开星芒时可能自动连接',
+    at: new Date(at).toISOString(),
+    target: { kind: 'notice' },
+  }
+}
+
 /** 设置这一块要客户知道的：默认往外发什么、换了线路要重开哪几样。经典界面里是角落的卡片，这里进消息中心。 */
 export function createSettingsMessages({ readStored, updateStored, readUsageSharing }: SettingsMessagesOptions): SettingsMessages {
   const listeners = new Set<(messages: readonly SourceMessage[]) => void>()
@@ -94,6 +108,7 @@ export function createSettingsMessages({ readStored, updateStored, readUsageShar
   const handled = new Set<string>()
   let restart: ToolRouteRestartHint | null = null
   let payload: SourceMessage | null = null
+  let remote: SourceMessage | null = null
 
   function collect(): readonly SourceMessage[] {
     const stored = readStored()
@@ -106,8 +121,15 @@ export function createSettingsMessages({ readStored, updateStored, readUsageShar
     const sending = untold ? { ...describeSending(untold), read: false } : told
     return [
       ...(sending ? [sending] : []),
+      ...(remote ? [{ ...remote, read: handled.has(remote.key) }] : []),
       ...[restart && reminds ? describeRestart(restart) : null, payload].flatMap((message) => (message && !handled.has(message.key) ? [{ ...message, read: false }] : [])),
     ]
+  }
+
+  function refresh(): void {
+    if (listeners.size === 0) return
+    const messages = collect()
+    for (const listener of listeners) listener(messages)
   }
 
   return {
@@ -129,12 +151,14 @@ export function createSettingsMessages({ readStored, updateStored, readUsageShar
       }
       for (const key of keys) handled.add(key)
     },
-    refresh() {
-      if (listeners.size === 0) return
-      const messages = collect()
-      for (const listener of listeners) listener(messages)
+    refresh,
+    setRemoteNotice(notice, platform) {
+      remote = notice ? describeRemote(notice, platform) : null
+      refresh()
     },
-    forget() {
+    forget(hadAccount = true) {
+      // 开机自动连接可能早于第一次恢复登录。真正离开一个账号时才收走。
+      if (hadAccount) remote = null
       restart = null
       // 对话太大那条主进程不分账号，半小时内一直给；记成说过了，不会再读回来给下一个人看。
       const { codexPayloadNotice } = readStored()

@@ -410,6 +410,7 @@ async function setup(options: {
   workspace?: boolean
   credential?: boolean
   codexProblem?: string
+  checkCodexReady?: () => Promise<string | null>
   root?: string
   /** 设了就等它好了才把 Codex 交出去：模拟 Codex 起得慢。 */
   spawnGate?: Promise<unknown>
@@ -565,7 +566,7 @@ async function setup(options: {
     inspectAvailability: () => unavailable.reason,
     ...(options.alwaysElevatedAccount ? { alwaysElevatedAccount: true } : {}),
     ...(options.newInterface ? { newInterface: true } : {}),
-    checkCodexReady: async () => options.codexProblem ?? null,
+    checkCodexReady: options.checkCodexReady ?? (async () => options.codexProblem ?? null),
     onStateChanged: (snapshot) => {
       snapshots.push(snapshot)
       stateWaiters.wake()
@@ -1422,6 +1423,149 @@ describe('codex-remote-service switching on when Xingmang opens', () => {
     return s.logDetails.filter((entry) => entry.event === event).map((entry) => entry.detail)
   }
 
+  it('keeps a tray shutdown across launches without removing the paired phone', async () => {
+    const root = tempRoot()
+    const first = await setup({ root })
+    await enabledAndPaired(first)
+    await first.service.setAutoStart(true)
+    first.service.dispose()
+
+    const s = await setup({ root })
+    await s.service.startOnLaunch()
+    expect(s.service.hasEnabledChannel()).toBe(true)
+    const off = await s.service.disableAllChannels()
+    expect(off?.channels.feishu.enabled).toBe(false)
+    expect(off?.autoStart).toBeUndefined()
+    s.service.dispose()
+
+    const next = await setup({ root, credential: false })
+    await next.service.startOnLaunch()
+    expect(next.channels).toHaveLength(0)
+    expect(remoteChannelsReadyToEnable(await next.service.snapshot())).toEqual(['feishu'])
+    expect(await next.service.enableReadyChannels()).toEqual({ opened: ['feishu'], failure: null })
+    expect(next.service.idleInstallHold()).toBe('drops')
+    next.service.dispose()
+  })
+
+  it('does not finish an automatic connection after the tray has closed it during a readiness check', async () => {
+    let resume!: (problem: null) => void
+    let reached!: () => void
+    const checking = new Promise<void>((resolve) => { reached = resolve })
+    const s = await relaunchedWithAutoStart({
+      checkCodexReady: () => new Promise<null>((resolve) => { resume = resolve; reached() }),
+    })
+    const pending = s.service.startOnLaunch()
+    await checking
+    await s.service.disableAllChannels()
+    resume(null)
+    await pending
+    expect(s.channels).toHaveLength(0)
+    expect(s.service.hasEnabledChannel()).toBe(false)
+    s.service.dispose()
+  })
+
+  it('leaves the classic preference alone when the tray is controlling the other remote system', async () => {
+    const s = await relaunchedWithAutoStart({ newInterface: true })
+    await s.service.startOnLaunch()
+    await s.service.disableAllChannels()
+    expect((await s.store.readSettings()).autoStart).toBe(true)
+    s.service.dispose()
+  })
+
+  it('reports only an actual automatic connection, replays it to late listeners and withdraws it on close', async () => {
+    const s = await relaunchedWithAutoStart({ now: () => 123456 })
+    const early = vi.fn()
+    const late = vi.fn()
+    const stop = s.service.watchAutoStartNotice(early)
+    const start = vi.spyOn(FakeChannel.prototype, 'start').mockImplementationOnce(async function (this: FakeChannel, handlers) {
+      this.handlers = handlers
+    })
+    try {
+      await s.service.startOnLaunch()
+    } finally {
+      start.mockRestore()
+    }
+    expect(early).not.toHaveBeenCalled()
+    const handlers = s.channels[0].handlers!
+    handlers.onStatus({ state: 'connected' })
+    handlers.onStatus({ state: 'connecting' })
+    handlers.onStatus({ state: 'connected' })
+    expect(early).toHaveBeenCalledExactlyOnceWith({ kind: 'opened', at: 123456 })
+    stop()
+    s.service.watchAutoStartNotice(late)
+    expect(late).toHaveBeenCalledExactlyOnceWith({ kind: 'opened', at: 123456 })
+    await s.service.disableAllChannels()
+    handlers.onStatus({ state: 'connected' })
+    await s.service.enableReadyChannels()
+    expect(early).toHaveBeenCalledTimes(1)
+    expect(late).toHaveBeenCalledTimes(2)
+    expect(late).toHaveBeenLastCalledWith(null)
+    s.service.dispose()
+  })
+
+  it('never reports a manual or failed start as an automatic connection', async () => {
+    const seen = vi.fn()
+    const s = await relaunchedWithAutoStart({ startFails: true })
+    s.service.watchAutoStartNotice(seen)
+    await s.service.startOnLaunch()
+    expect((await s.service.snapshot()).channels.feishu.status.state).toBe('error')
+    s.service.dispose()
+    const manual = await relaunchedWithAutoStart()
+    manual.service.watchAutoStartNotice(seen)
+    await manual.service.enableReadyChannels()
+    expect(manual.service.hasEnabledChannel()).toBe(true)
+    expect(seen).not.toHaveBeenCalled()
+    manual.service.dispose()
+  })
+
+  it('shows just one notice for two automatically connected phones until the last channel closes', async () => {
+    const s = await relaunchedWithAutoStart()
+    await weixinBound(s)
+    await s.service.setChannelEnabled('weixin', false)
+    const seen = vi.fn()
+    s.service.watchAutoStartNotice(seen)
+    await s.service.startOnLaunch()
+    expect((await s.service.snapshot()).channels).toMatchObject({ feishu: { enabled: true }, weixin: { enabled: true } })
+    expect(seen).toHaveBeenCalledExactlyOnceWith({ kind: 'opened', at: expect.any(Number) })
+    await s.service.setChannelEnabled('feishu', false)
+    expect(seen).toHaveBeenCalledTimes(1)
+    await s.service.disableAllChannels()
+    expect(seen).toHaveBeenCalledTimes(2)
+    expect(seen).toHaveBeenLastCalledWith(null)
+    s.service.dispose()
+  })
+
+  it('cancels a queued automatic retry even if the tray change fails to persist', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const s = await relaunchedWithAutoStart()
+    s.unavailable.reason = '暂时无法打开'
+    await s.service.startOnLaunch()
+    expect((await s.service.snapshot()).autoStartFailure).toBe('暂时无法打开')
+    vi.spyOn(s.store, 'updateSettings').mockRejectedValueOnce(new Error('disk full'))
+    await s.service.disableAllChannels()
+    s.unavailable.reason = null
+    await vi.advanceTimersByTimeAsync(autoStartRetryMs)
+    expect((await s.service.snapshot()).autoStartFailure).toBeUndefined()
+    expect(s.channels).toHaveLength(0)
+    expect(autoStartLogs(s, 'remote.auto-start-retried')).toEqual([])
+    s.service.dispose()
+  })
+
+  it('still disconnects and reports an unsaved tray choice when settings cannot be written', async () => {
+    const s = await relaunchedWithAutoStart()
+    await s.service.startOnLaunch()
+    const seen = vi.fn()
+    s.service.watchAutoStartNotice(seen)
+    vi.spyOn(s.store, 'updateSettings').mockRejectedValueOnce(new Error('disk full'))
+    await s.service.disableAllChannels()
+    expect(s.service.hasEnabledChannel()).toBe(false)
+    expect(s.channels[0].stopped).toBe(1)
+    expect((await s.store.readSettings()).autoStart).toBe(true)
+    expect(s.logs).toContain('remote.auto-start-unsaved')
+    expect(seen).toHaveBeenLastCalledWith({ kind: 'unsaved', at: expect.any(Number) })
+    s.service.dispose()
+  })
+
   // YR-7：打不开时卡片上说原因（原句就是在设置里点开时那句），开关照旧开着等下次。
   it('tells the card why it could not open, leaving the switch on for next time', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
@@ -1446,11 +1590,15 @@ describe('codex-remote-service switching on when Xingmang opens', () => {
     expect(s.channels).toHaveLength(0)
 
     fs.mkdirSync(s.workspace, { recursive: true })
+    const connected = vi.fn()
+    s.service.watchAutoStartNotice(connected)
+    expect(connected).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(autoStartRetryMs - 1_000)
     expect(autoStartLogs(s, 'remote.auto-start-retried')).toEqual([])
     await vi.advanceTimersByTimeAsync(1_000)
     // 连上以后记日志是这次重试的最后一步。
     await vi.waitFor(() => expect(autoStartLogs(s, 'remote.auto-start-retried')).toEqual([{ opened: 1, failed: false }]))
+    expect(connected).toHaveBeenCalledExactlyOnceWith({ kind: 'opened', at: expect.any(Number) })
     expect(s.service.hasEnabledChannel()).toBe(true)
     expect(s.snapshots.at(-1)?.autoStartFailure).toBeUndefined()
     expect((await s.service.snapshot()).autoStartFailure).toBeUndefined()

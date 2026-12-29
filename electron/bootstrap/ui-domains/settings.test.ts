@@ -4,6 +4,7 @@ import path from 'node:path'
 import fc from 'fast-check'
 import { describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore, type AppSettings, type AppSettingsUpdate } from '../../app-settings'
+import type { CodexRemoteService, RemoteAutoStartNotice } from '../../codex-remote-service'
 import type { PlatformPreferences, PlatformSystemState } from '../../platform/contract'
 import { settingsDomain, uiSettingKeys } from '../../ui-bridge/domains/settings'
 import { createSettingsRuntime } from './settings'
@@ -13,7 +14,12 @@ vi.mock('electron', () => ({ dialog: { showOpenDialog: vi.fn() } }))
 
 type SystemService = UiDomainEnvironment['systemService']
 
-function createFixture(options: { stored?: Partial<AppSettings>; site?: 'xm' | 'api'; withoutPlatform?: boolean; service?: Partial<SystemService>; chosen?: string | null; startupFails?: boolean } = {}) {
+function createFixture(options: {
+  stored?: Partial<AppSettings>; site?: 'xm' | 'api'; withoutPlatform?: boolean; service?: Partial<SystemService>
+  chosen?: string | null; startupFails?: boolean
+  platform?: NodeJS.Platform
+  codexRemote?: Pick<CodexRemoteService, 'watchAutoStartNotice'>
+} = {}) {
   let stored = {
     version: 2, workspace: '/home/lin', theme: 'light', checkUpdatesOnStartup: true, runDiagnosticsOnStartup: false,
     activeRelayEndpointIds: { solov: 'auto', 'solov-api': 'auto' }, ...options.stored,
@@ -51,6 +57,7 @@ function createFixture(options: { stored?: Partial<AppSettings>; site?: 'xm' | '
   })
   const webContents = {}
   const hostOptions = {
+    codexRemote: options.codexRemote,
     packageSite: options.site ?? 'xm',
     extensionService: { setRepositoryContext: vi.fn() },
     providerExtensionService: { setRepositoryRoot: vi.fn() },
@@ -60,7 +67,7 @@ function createFixture(options: { stored?: Partial<AppSettings>; site?: 'xm' | '
   }
   const runtimeLog = { log: vi.fn(), exception: vi.fn() }
   const environment = {
-    platform: 'linux',
+    platform: options.platform ?? 'linux',
     hostOptions,
     runtimeLog,
     mainWindow: () => ({ isDestroyed: () => false, webContents }),
@@ -91,6 +98,50 @@ function createFixture(options: { stored?: Partial<AppSettings>; site?: 'xm' | '
 }
 
 describe('settings domain', () => {
+  it.each([
+    ['win32', '右下角图标'],
+    ['darwin', '顶部菜单栏图标'],
+  ] as const)('keeps one local remote notice in messages on %s until the tray turns it off', async (platform, icon) => {
+    let tell!: (notice: RemoteAutoStartNotice | null) => void
+    const stop = vi.fn()
+    const f = createFixture({
+      platform, stored: { crashReportingNoticeShown: true, usageStatsNoticeShown: true },
+      codexRemote: { watchAutoStartNotice(listener) { tell = listener; return stop } },
+    })
+    const seen = vi.fn()
+    f.messages!.subscribe(seen)
+    await expect(f.messages!.read()).resolves.toEqual([])
+    expect(tell).toBeTypeOf('function')
+    tell({ kind: 'opened', at: 123456 })
+    const item = {
+      title: '手机遥控已打开', detail: `可以在${icon}里关掉`, key: 'remote:opened:123456',
+      category: 'announcement', target: { kind: 'notice' }, read: false, at: new Date(123456).toISOString(),
+    }
+    expect(seen).toHaveBeenLastCalledWith([item])
+    await f.messages!.markRead!([item.key])
+    await expect(f.messages!.read()).resolves.toEqual([{ ...item, read: true }])
+    expect(f.updateStoredConfig).not.toHaveBeenCalled()
+    tell(null)
+    expect(seen).toHaveBeenLastCalledWith([])
+    tell({ kind: 'unsaved', at: 200000 })
+    await expect(f.messages!.read()).resolves.toMatchObject([{ title: '手机遥控已关闭', detail: expect.stringContaining('可能自动连接'), read: false }])
+    f.dispose!()
+    expect(stop).toHaveBeenCalledOnce()
+  })
+
+  it('retains an early remote notice through initial sign-in but does not hand it to a different user', async () => {
+    const f = createFixture({
+      stored: { crashReportingNoticeShown: true, usageStatsNoticeShown: true },
+      codexRemote: { watchAutoStartNotice(listener) { listener({ kind: 'opened', at: 123456 }); return vi.fn() } },
+    })
+    const account = { siteId: 'xm', userId: 1, sessionRevision: 1 } as const
+    f.accountChanged!({ previous: null, lease: account, userChanged: true })
+    await expect(f.messages!.read()).resolves.toMatchObject([{ title: '手机遥控已打开' }])
+    f.accountChanged!({ previous: account, lease: { ...account, userId: 2, sessionRevision: 2 }, userChanged: true })
+    await expect(f.messages!.read()).resolves.toEqual([])
+    f.dispose!()
+  })
+
   it('marks unreadable error reporting unavailable and never accepts a notice from an older backup', async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-reporting-settings-'))
     try {
