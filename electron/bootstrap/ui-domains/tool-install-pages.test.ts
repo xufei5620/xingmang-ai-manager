@@ -6,8 +6,11 @@ import type { CustomerNotification } from '../../desktop-notifications'
 import * as disk from '../../disk-space'
 import type { FirstRunProvider } from '../../first-run/default-tool'
 import { assertHarnessDiskSpace } from '../../harness-install'
+import { InstallAccountGateError } from '../../install-account-gate'
 import type { InstallationQueueWaitNotice } from '../../installation-queue'
 import { installationQueueWaitingMessage } from '../../installation-queue-copy'
+import { createRemoteFeatureGate } from '../../remote-feature-gate'
+import { toolInstallOffMessage } from '../../remote-features'
 import type { RendererMessageTarget } from '../../system-service'
 import type { AgentToolId, AgentToolStatus } from '../../ui-bridge/core/agents-contract'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
@@ -127,6 +130,8 @@ function openApp(computer: ReturnType<typeof createComputer>) {
   })
   const notifyWhenAway = vi.fn((_notice: CustomerNotification) => 'requested' as const)
   const observeOperation = vi.fn((operation: UsageOperation) => usageEventForOperation(operation))
+  const remoteFeatures = createRemoteFeatureGate()
+  const assertCanInstall = vi.fn(async (_signal?: AbortSignal) => {})
   const environment = {
     platform: 'win32', userDataDirectory: computer.userDataDirectory, systemService, mainWindow: () => null, notifyWhenAway,
     runtimeLog: { log: vi.fn(), exception: vi.fn() },
@@ -135,7 +140,8 @@ function openApp(computer: ReturnType<typeof createComputer>) {
     accountWork: { queue: () => ({ signal: new AbortController().signal, run: <T>(operation: () => Promise<T>) => operation(), isCurrent: () => true, release: () => undefined }) },
     accountSessionReady: new Promise(() => undefined),
     billing: { service: { subscribe: () => () => undefined } },
-    hostOptions: { externalShell: { openPath: vi.fn() }, observeOperation },
+    remoteFeatures,
+    hostOptions: { externalShell: { openPath: vi.fn() }, observeOperation, remoteFeatures, installAccountCheck: { assertCanInstall } },
     launch: { hadPriorRun: computer.openedBefore, currentVersion: '1.0.0', installedRelease: { justUpdated: false, previousVersion: null } },
   } as unknown as UiDomainEnvironment
   const home = createFirstRunRuntime(environment, {
@@ -194,7 +200,7 @@ function openApp(computer: ReturnType<typeof createComputer>) {
     return seen
   }
   const told = () => notifyWhenAway.mock.calls.map(([{ title }]) => title)
-  return { home, agents, installs, systemService, onHome, onHomeOther, setOnline, onAgents, detected, watchAgents, told, observeOperation, quit }
+  return { home, agents, installs, systemService, onHome, onHomeOther, setOnline, onAgents, detected, watchAgents, told, observeOperation, remoteFeatures, assertCanInstall, quit }
 }
 
 describe('installing a tool while two pages show it', () => {
@@ -707,6 +713,147 @@ describe('installing a tool while two pages show it', () => {
     expect(seen.slice(seen.indexOf('running')).filter((kind) => kind !== 'running')).toEqual(['installed'])
     unsubscribe()
     await app.quit()
+  })
+
+  it.each([
+    ['codex', 'codex', 'Codex CLI'],
+    ['claude', 'claude', 'Claude Code'],
+    ['deepseek', 'dsh', 'DeepSeek'],
+  ] as const)('rechecks permission on every home retry of a failed %s card before starting one installer', async (id, providerId, name) => {
+    const computer = createComputer()
+    computer.openedBefore = true
+    computer.chosen = 'codex'
+    const app = openApp(computer)
+    try {
+      await app.onHome()
+      await app.detected()
+      await app.agents.service.install({ toolIds: [id] })
+      await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+      app.installs[0].fail(new Error('EINTEGRITY'))
+      await vi.waitFor(async () => expect(await app.onAgents(id)).toMatchObject({ kind: 'failed', reason: 'integrity-or-trust' }))
+
+      async function refused(message: string) {
+        await app.home.service.retryDefaultToolInstall({ providerId })
+        await vi.waitFor(async () => expect(app.installs.length > 1 || (await app.onHome()).phase === 'failed').toBe(true))
+        expect(app.installs).toHaveLength(1)
+        expect(await app.onHome()).toMatchObject({ providerId, phase: 'failed', customerMessage: message })
+        expect(await app.onAgents(id)).toMatchObject({ kind: 'failed', detail: message })
+      }
+      if (id !== 'deepseek') {
+        app.remoteFeatures.update([`install:${id}`])
+        await refused(toolInstallOffMessage(name))
+        expect(app.assertCanInstall).not.toHaveBeenCalled()
+        app.remoteFeatures.update([])
+      }
+      for (const gate of ['login', 'recharge'] as const) {
+        const denial = new InstallAccountGateError(gate)
+        app.assertCanInstall.mockRejectedValueOnce(denial)
+        await refused(denial.message)
+      }
+      await app.home.service.retryDefaultToolInstall({ providerId })
+      await vi.waitFor(() => expect(app.installs.map(item => item.name)).toEqual([id, id]))
+      expect(app.assertCanInstall).toHaveBeenCalledTimes(3)
+      app.installs[1].finish()
+      await vi.waitFor(async () => expect((await app.onHome()).phase).toBe('ready'))
+      await vi.waitFor(async () => expect((await app.onAgents(id))?.kind).toBe('installed'))
+      expect(app.installs).toHaveLength(2)
+    } finally {
+      await app.quit()
+    }
+  })
+
+  it.each(['cancel', 'disabled'] as const)('ignores a late account check after the retry is stopped (%s)', async (stop) => {
+    const computer = createComputer()
+    computer.openedBefore = true
+    computer.chosen = 'codex'
+    const app = openApp(computer)
+    let allow!: () => void
+    const checking = new Promise<void>((resolve) => { allow = resolve })
+    app.assertCanInstall.mockReturnValueOnce(checking)
+    try {
+      await app.onHome()
+      await app.detected()
+      await app.home.service.retryDefaultToolInstall()
+      await vi.waitFor(() => expect(app.assertCanInstall).toHaveBeenCalledTimes(1))
+      expect(await app.home.service.retryDefaultToolInstall()).toMatchObject({ ok: false, error: { code: 'INSTALL_ALREADY_RUNNING' } })
+      expect(app.installs).toHaveLength(0)
+      if (stop === 'cancel') {
+        expect(await app.agents.service.cancelInstall({ toolId: 'codex' })).toMatchObject({ ok: true })
+        await vi.waitFor(async () => expect((await app.onHome()).phase).toBe('idle'))
+        expect(app.systemService.cancelCliInstall).not.toHaveBeenCalled()
+      } else {
+        app.remoteFeatures.update(['install:codex'])
+      }
+      allow()
+      await checking
+      if (stop === 'disabled') {
+        await vi.waitFor(async () => expect((await app.onHome()).phase).toBe('failed'))
+        expect((await app.onHome()).customerMessage).toBe(toolInstallOffMessage('Codex CLI'))
+      }
+      expect(app.installs).toHaveLength(0)
+      await app.agents.service.recheck()
+      app.remoteFeatures.update([])
+      await app.home.service.retryDefaultToolInstall()
+      await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+      app.installs[0].finish()
+      await vi.waitFor(async () => expect((await app.onHome()).phase).toBe('ready'))
+      expect(app.installs).toHaveLength(1)
+    } finally {
+      allow()
+      await app.quit()
+    }
+  })
+
+  it.each(['ECONNRESET', 'ETIMEDOUT'])('replaces a damaged download with the latest home retry failure on both pages (%s)', async (cause) => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    try {
+      await app.onHome()
+      await app.detected()
+      await app.agents.service.install({ toolIds: ['codex'] })
+      await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+      app.installs[0].fail(new Error('EINTEGRITY'))
+      await vi.waitFor(async () => expect(await app.onHomeOther('codex')).toMatchObject({ failureKind: 'integrity-or-trust', retryPage: 'agents' }))
+      await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+      await vi.waitFor(() => expect(app.installs).toHaveLength(2))
+      app.installs[1].target.send('cli:install-progress', { provider: 'codex', stage: 'download' })
+      app.installs[1].fail(new Error(cause))
+      await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ phase: 'failed', failureKind: 'network' }))
+      const card = await app.onAgents('codex')
+      expect(card).toMatchObject({ kind: 'failed', reason: 'network', detail: (await app.onHome()).customerMessage })
+      if (cause === 'ETIMEDOUT') expect(card).toHaveProperty('networkTimeout', true)
+      else expect(card).not.toHaveProperty('networkTimeout')
+      expect(await app.onHome()).not.toHaveProperty('retryPage')
+      expect((await app.onHome()).problemCode).toBeTruthy()
+      expect(app.installs).toHaveLength(2)
+    } finally {
+      await app.quit()
+    }
+  })
+
+  it('replaces a failed card even when the new retry stops at the disk check', async () => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    const app = openApp(computer)
+    const read = vi.spyOn(disk, 'readDiskSpace').mockResolvedValue({
+      measuredPath: 'C:\\private\\temp', availableBytes: 512 * 1024 ** 2, totalBytes: 10 * 1024 ** 3, deviceId: 1,
+    })
+    try {
+      await app.onHome()
+      await app.detected()
+      await app.agents.service.install({ toolIds: ['codex'] })
+      await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+      app.installs[0].fail(new Error('EINTEGRITY'))
+      await vi.waitFor(async () => expect((await app.onHomeOther('codex'))?.failureKind).toBe('integrity-or-trust'))
+      await app.home.service.retryDefaultToolInstall({ providerId: 'codex' })
+      await vi.waitFor(async () => expect((await app.onHome()).failureKind).toBe('disk-space'))
+      expect(await app.onAgents('codex')).toMatchObject({ kind: 'failed', reason: 'disk-space', diskSpace: (await app.onHome()).diskSpace })
+      expect(app.installs).toHaveLength(1)
+    } finally {
+      read.mockRestore()
+      await app.quit()
+    }
   })
 
   it('keeps the failure on the tools page while the home page could not install it either', async () => {

@@ -70,6 +70,16 @@ describe('agents page view', () => {
     expect(home.actions.find(({ id }) => id === 'restart')?.label).toBe(reason === 'needs-restart' ? '立即重启' : undefined)
   })
 
+  it('keeps a network timeout from a home retry distinct from a lost connection', () => {
+    const card = {
+      kind: 'failed', task: 'install', reason: 'network', networkTimeout: true,
+      shortLabel: '安装未完成', title: '安装未完成', detail: '网络连接超时，请检查网络后重试。',
+    } as const
+    expect(toAgentStatus(card, 'windows')).toMatchObject({
+      shortLabel: '网络连接超时', title: '网络连接超时', detail: '请检查网络后重试。', retryLabel: '重试',
+    })
+  })
+
   it('writes how much space is missing when it is known, and says update when it was one', () => {
     const own = { shortLabel: '更新未完成', title: '更新未完成', detail: '' }
     const diskSpace = { requiredBytes: 1024 ** 3, availableBytes: 640 * 1024 ** 2, volumeLabel: 'C 盘' }

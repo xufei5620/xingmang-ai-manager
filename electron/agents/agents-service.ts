@@ -23,7 +23,7 @@ import { isKeyGroupRejectionMessage, modelProbeFailurePrefix, relayQuotaFailureI
 import { describeRunningTools, offersCodexDesktopRestart, type RunningToolsReport } from '../running-tools'
 import type { RuntimeLogStore } from '../runtime-log'
 import type { CliLaunchResult, RendererMessageTarget, SystemSnapshot, ToolUninstallResult } from '../system-service'
-import type { ToolInstallBoard, ToolInstallFailure, ToolInstallRun } from '../tool-install-board'
+import type { ToolInstallBoard, ToolInstallRun } from '../tool-install-board'
 import { uiPageNames } from '../ui-page-names'
 import type { UiAccountLease, UiResult, UiUnsubscribe } from '../ui-bridge/core/common'
 import type { InstallFailureObserver } from '../usage-stats'
@@ -442,7 +442,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       let done = false
       let handedOff = false
       let look = null as Promise<void> | null
-      let failure: ToolInstallFailure | undefined
+      let failure: AgentToolFailure | undefined
       try {
         handedOff = await work(() => { look = lookAfterChange(id) }, controller.signal) === 'delegated'
         done = true
@@ -966,8 +966,12 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       const { target } = agentTools[id]
       if (target.kind === 'cli') delegated.stop(target.provider)
       installingAtHome.set(id, progress)
-    } else if (last && stopped) installingAtHome.delete(id)
-    else if (last) {
+    } else if (stopped) {
+      installingAtHome.delete(id)
+      const failure = deps.installs?.failure(id, 'home')
+      if (failure) tasks.set(id, failure)
+      else if (last && tasks.get(id)?.kind === 'failed') tasks.delete(id)
+    } else if (last) {
       // 首页装好了，这一页先看清楚再换掉，免得又闪一下「安装」；这一会儿没有东西可以取消了。没装成、取消了的马上说。
       installingAtHome.set(id, { ...last, cancellable: false })
       void lookAfterChange(id).then(() => {
