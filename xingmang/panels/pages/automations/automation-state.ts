@@ -114,8 +114,15 @@ const failureLabels: Readonly<Record<AutomationFailureReason, string>> = {
   other: '未完成',
 }
 
+function isTrialTimeout(run: AutomationRunView): boolean {
+  return run.trigger === 'trial' && run.pauseReason === 'ran-too-long' && (run.status === 'paused' || run.status === 'unconfirmed')
+}
+
 /** `attention` 是这个任务此刻停着等客户的那一次，用来写清上次在等什么。 */
 export function describeRun(run: AutomationRunView, attention?: AutomationRunView): RunLook {
+  if (isTrialTimeout(run)) {
+    return { tone: 'attention', icon: 'clock-3', label: run.status === 'unconfirmed' ? '试运行结果未确认' : '试运行已停止' }
+  }
   switch (run.status) {
     case 'queued': return { tone: 'idle', icon: 'clock-3', label: '等待执行' }
     case 'running': return { tone: 'running', icon: 'loader-circle', label: '进行中' }
@@ -175,8 +182,15 @@ export function runActions(run: AutomationRunView): ReadonlyArray<RunAction> {
   }
 }
 
-export function describeRunNote(run: AutomationRunView): string {
-  return [run.folderName ?? '', run.requestCount > 1 ? `已发送 ${run.requestCount} 次` : ''].filter(Boolean).join('，')
+export function describeRunNote(run: AutomationRunView, task?: AutomationTaskView): string {
+  const notes: string[] = []
+  if (isTrialTimeout(run)) {
+    notes.push('满 1 小时')
+    if (task?.nextRunAt) notes.push('计划照常执行')
+  }
+  if (run.folderName) notes.push(run.folderName)
+  if (run.requestCount > 1) notes.push(`已发送 ${run.requestCount} 次`)
+  return notes.join('，')
 }
 
 export function visibleTemplates(templates: ReadonlyArray<AutomationTemplate>, available: ReadonlySet<AutomationNeed>): ReadonlyArray<AutomationTemplate> {

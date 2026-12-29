@@ -85,7 +85,10 @@ export function resumeTask(state: AutomationState, taskId: string, now: Date): A
   }
 }
 
-export function describeAutomationPause(run: Pick<StoredRun, 'status' | 'pauseReason'>): string {
+export function describeAutomationPause(run: Pick<StoredRun, 'trigger' | 'status' | 'pauseReason'>): string {
+  if (run.trigger === 'trial' && run.pauseReason === 'ran-too-long') {
+    return run.status === 'unconfirmed' ? '试运行满 1 小时，结果未确认' : '试运行满 1 小时，已停止'
+  }
   if (run.status === 'unconfirmed') {
     if (run.pauseReason === 'failed-repeatedly') return '结果未确认，连续 3 次未完成，已暂停'
     if (run.pauseReason === 'ran-too-long') return '结果未确认，运行满 1 小时，已暂停'
@@ -315,7 +318,8 @@ export function toRunView(run: StoredRun): AutomationRunView {
 }
 
 export function needsCustomer(run: StoredRun): boolean {
-  return isAwaiting(run) || isPaused(run)
+  // 试运行中的提问和确认仍要处理。超时只结束这一次，不能把历史记录挂成计划的暂停提醒。
+  return isAwaiting(run) || (run.trigger !== 'trial' && isPaused(run))
 }
 
 export function toTaskView(task: StoredTask, state: AutomationState, now: Date): AutomationTaskView {

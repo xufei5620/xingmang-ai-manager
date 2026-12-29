@@ -24,6 +24,21 @@ function render(change: Partial<AutomationsPageProps> = {}): string {
 }
 
 describe('automations page', () => {
+  it('does not promise a future run after an unsaved, disabled or separately paused task times out in a trial', () => {
+    const task = { ...sampleOverview.tasks[0], enabled: false, nextRunAt: null, attentionRunId: null }
+    const trial = {
+      ...sampleOverview.runs[0], taskId: task.taskId, trigger: 'trial', status: 'unconfirmed', pauseReason: 'ran-too-long', resume: null,
+    } as const
+    const paused = { ...task, enabled: true, pause: { id: 'p', reason: 'failed-repeatedly' } } as const
+    for (const tasks of [[], [task], [paused]]) {
+      const html = render({ overview: { ...sampleOverview, tasks, runs: [{ ...trial, taskId: tasks.length ? task.taskId : null }] } })
+      expect(html).toContain('试运行结果未确认')
+      expect(html).not.toContain('计划照常执行')
+      expect(html.includes('已暂停')).toBe(tasks[0] === paused)
+      expect(html.includes('继续计划')).toBe(tasks[0] === paused)
+    }
+  })
+
   it('separates continuing the schedule from retrying a run with no known result', () => {
     const task = { ...sampleOverview.tasks[0], enabled: true, attentionRunId: 'r', pause: { id: 'p', reason: 'ran-too-long' } } as const
     const run = { ...sampleOverview.runs[0], taskId: task.taskId, runId: 'r', title: task.title, status: 'unconfirmed', pauseReason: 'ran-too-long', resume: null } as const

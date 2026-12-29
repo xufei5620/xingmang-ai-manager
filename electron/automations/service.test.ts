@@ -129,6 +129,25 @@ async function createWithTask(overrides: Partial<AutomationTaskDraft> = {}, star
 const nine = new Date(2026, 11, 26, 9, 0)
 
 describe('persistent task pauses', () => {
+  it('does not turn an unconfirmed trial into a schedule pause after a restart', async () => {
+    const { fixture, taskId } = await createWithTask({}, new Date(2026, 11, 26, 7))
+    fixture.conversations.behavior.stop = async () => {}
+    expect(await fixture.service.tryTask({ taskId, draft, clientRequestId: requestId(1) })).toMatchObject({ ok: true })
+    await fixture.settle()
+    await fixture.advanceTo(new Date(2026, 11, 26, 8, 1))
+    await fixture.crash()
+    const { tasks: [task], runs: [trial], attentionCount } = await fixture.overview()
+    expect(trial).toMatchObject({ trigger: 'trial', status: 'unconfirmed', pauseReason: 'ran-too-long', resume: null })
+    expect(task.pause).toBeUndefined()
+    expect(task.attentionRunId).toBeNull()
+    expect(attentionCount).toBe(0)
+    expect(await fixture.service.continueRun({ runId: trial.runId, clientRequestId: requestId(2) }))
+      .toMatchObject({ ok: false, error: { code: 'NOT_RESUMABLE' } })
+    await fixture.advanceTo(nine)
+    expect(fixture.conversations.sent).toHaveLength(2)
+    expect((await fixture.overview()).runs[0]).toMatchObject({ trigger: 'schedule', status: 'running' })
+  })
+
   it.each(['stopped', 'failed', 'completed'] as const)('keeps the schedule paused when a closed question is followed by %s', async (end) => {
     const { fixture, taskId } = await createWithTask()
     await fixture.advanceTo(nine)

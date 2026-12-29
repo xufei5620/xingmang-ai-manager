@@ -274,6 +274,32 @@ export default function register({ check, open, visit }) {
     await page.getByRole('dialog').getByText('版本更新').first().waitFor()
   }))
 
+  check('trial timeouts leave the daily schedule enabled and an uncertain result view-only', (shared) => withHost(shared, async (page, entry) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.evaluate(async () => {
+      const { sampleOverview } = await import('/xingmang/panels/fixtures/automations.ts')
+      const task = { ...sampleOverview.tasks[0], enabled: true, attentionRunId: null, nextRunAt: '2026-12-27T01:00:00.000Z' }
+      const runs = ['unconfirmed', 'paused'].map((status) => ({
+        ...sampleOverview.runs[0], taskId: task.taskId, title: task.title, trigger: 'trial', runId: status, status,
+        pauseReason: 'ran-too-long', resume: status === 'paused' ? 'continue' : null, folderName: '日常汇报'.repeat(30),
+      }))
+      window.xingmangUi.domains.forSession(1).automations.getOverview = async () => ({
+        ok: true, data: { ...sampleOverview, tasks: [task], runs, attentionCount: 0 },
+      })
+    })
+    await entry.click()
+    await page.locator('.automations-card').waitFor()
+    assert.equal(await page.locator('.automations-card .automations-attention, .automations-resume').count(), 0)
+    const rows = page.locator('.automations-run')
+    assert.deepEqual(await rows.locator('.automations-run-state').allInnerTexts(), ['试运行结果未确认', '试运行已停止'])
+    assert.deepEqual(await rows.first().getByRole('button').allInnerTexts(), ['查看'])
+    assert.deepEqual(await rows.last().getByRole('button').allInnerTexts(), ['继续'])
+    for (const row of await rows.all()) {
+      assert.match(await row.locator('small').innerText(), /满 1 小时，计划照常执行/)
+      assert.equal(await row.locator('.automations-run-state span span').evaluate((label) => label.scrollWidth <= label.clientWidth), true)
+    }
+  }))
+
   check('resuming a paused schedule never retries its unconfirmed run', (shared) => withHost(shared, async (page, entry) => {
     await page.setViewportSize({ width: 960, height: 560 })
     await page.evaluate(async () => {

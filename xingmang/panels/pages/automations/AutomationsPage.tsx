@@ -111,16 +111,17 @@ const runActionLabels: Readonly<Record<RunAction, string>> = {
 
 interface RunRowProps {
   run: AutomationRunView
+  task: AutomationTaskView | undefined
   attention: AutomationRunView | undefined
   now: Date
   busy: boolean
   onAction(action: RunAction): void
 }
 
-function RunRow({ run, attention, now, busy, onAction }: RunRowProps) {
+function RunRow({ run, task, attention, now, busy, onAction }: RunRowProps) {
   const look = describeRun(run, attention)
   const state = look.detail ?? look.label
-  const note = describeRunNote(run)
+  const note = describeRunNote(run, task)
   return (
     <li className="automations-run">
       {/* 没运行的那一次写它本来该几点，不写记下来的时间。 */}
@@ -221,8 +222,8 @@ export function AutomationsPage(props: AutomationsPageProps) {
   const groupOptions: ReadonlyArray<{ value: TemplateGroup | '全部'; label: string }> = [{ value: '全部', label: '全部' }, ...groups.map((name) => ({ value: name, label: name }))]
   const shownGroup = group !== '全部' && groups.includes(group) ? group : '全部'
 
-  function attentionOf(taskId: string | null): AutomationRunView | undefined {
-    const runId = tasks.find((task) => task.taskId === taskId)?.attentionRunId
+  function attentionOf(task: AutomationTaskView | undefined): AutomationRunView | undefined {
+    const runId = task?.attentionRunId
     return runId ? runs.find((run) => run.runId === runId) : undefined
   }
 
@@ -356,7 +357,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
           <div className="automations-body">
             {tasks.length > 0
               ? <div className="automations-cards">{tasks.map((task) => (
-                <TaskCard key={task.taskId} task={task} attention={attentionOf(task.taskId)} busy={busy}
+                <TaskCard key={task.taskId} task={task} attention={attentionOf(task)} busy={busy}
                   onEdit={() => openTask(task)} onToggle={(enabled) => toggle(task, enabled)}
                   onResume={(id) => resumeSchedule(task.taskId, id)} onAttention={openConversation} />
               ))}</div>
@@ -375,7 +376,10 @@ export function AutomationsPage(props: AutomationsPageProps) {
             {runs.length > 0 && (
               <>
                 <h2 className="automations-runs-title">执行记录</h2>
-                <ul className="automations-runs">{runs.map((run) => <RunRow key={run.runId} run={run} attention={attentionOf(run.taskId)} now={now} busy={busy} onAction={(action) => act(run, action)} />)}</ul>
+                <ul className="automations-runs">{runs.map((run) => {
+                  const task = tasks.find((item) => item.taskId === run.taskId)
+                  return <RunRow key={run.runId} run={run} task={task} attention={attentionOf(task)} now={now} busy={busy} onAction={(action) => act(run, action)} />
+                })}</ul>
               </>
             )}
           </div>
