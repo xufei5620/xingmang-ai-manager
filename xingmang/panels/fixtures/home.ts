@@ -1,3 +1,4 @@
+import { buildPermissionOptions } from '../host/chat/provider-options'
 import type { ComposerEffort, ComposerFolder, ComposerSkill, ComposerModel, ComposerPermission, ComposerProvider, ComposerSelection, HeroCity, HeroPreferences, RecentWork } from '../pages/home/types'
 
 const codexEfforts: ReadonlyArray<ComposerEffort> = [
@@ -65,7 +66,7 @@ export const composerProviders: ReadonlyArray<ComposerProvider> = [
     logo: 'deepseek',
     models: withDefaults(deepseekModels, 'DeepSeek Flash', 'high'),
     effortsByModel: effortsFor(deepseekModels.map((item) => [item, 4]), deepseekEfforts),
-    permissions: [{ ...askFirst, name: '每次询问' }, fullAccess('完全访问')],
+    permissions: buildPermissionOptions('dsh', ['ask', 'accept-edits', 'full-access']),
     imageNotice: '图片仅在星芒中可见',
   },
   {
@@ -74,11 +75,7 @@ export const composerProviders: ReadonlyArray<ComposerProvider> = [
     logo: 'openai',
     models: withDefaults(codexModels, 'GPT-6.2-Sol', 'medium'),
     effortsByModel: effortsFor([[codexModels[0], 7], [codexModels[1], 6], [codexModels[2], 6], [codexModels[3], 5]], codexEfforts),
-    permissions: [
-      { id: 'ask', name: '请求审批', description: '可直接修改和删除项目文件，联网或访问外部文件时需要确认', icon: 'hand' },
-      { id: 'auto', name: '替我审批', description: '自动审核请求，有风险时需要确认', icon: 'shield-check' },
-      fullAccess('完全访问权限'),
-    ],
+    permissions: buildPermissionOptions('codex', ['ask', 'full-access']),
     fastMode: { label: '速度', style: 'segmented' },
     planModeLabel: '先制定计划，确认后执行',
   },
@@ -88,13 +85,7 @@ export const composerProviders: ReadonlyArray<ComposerProvider> = [
     logo: 'claude-code',
     models: withDefaults(claudeModels, 'Opus 5.6', 'medium'),
     effortsByModel: effortsFor(claudeModels.map((item) => [item, 5]), commonEfforts),
-    permissions: [
-      { id: 'ask', name: '手动', description: '修改文件和运行命令前需要确认', icon: 'hand' },
-      acceptEdits,
-      { id: 'plan', name: '计划', description: '先制定计划，确认后执行', icon: 'list-checks' },
-      { id: 'auto', name: '自动', description: '自动判断，有风险时需要确认', icon: 'shield-check' },
-      fullAccess('跳过权限'),
-    ],
+    permissions: buildPermissionOptions('claude', ['ask', 'accept-edits', 'auto', 'full-access'], true),
     fastMode: { label: '快速模式', style: 'switch' },
     extraEffort: { id: 'ultracode', label: 'Ultracode' },
   },

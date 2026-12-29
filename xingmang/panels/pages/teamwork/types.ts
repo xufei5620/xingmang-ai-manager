@@ -1,3 +1,4 @@
+import type { ChatPermissionMode } from '../../../core/chat-contract'
 import type { IconName } from '../../ui/Icon'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
 
@@ -124,6 +125,7 @@ export interface Teamwork {
   request: string
   phase: TeamworkPhase
   coordinatorId: string
+  permissionMode: ChatPermissionMode
   /** 给客户认的文件夹名，由主进程给，界面不拼路径。 */
   folderLabel: string
   /** 看过的文件夹里有什么。没有就不写。 */
@@ -133,7 +135,7 @@ export interface Teamwork {
   reviewAvailable: boolean
   /**
    * 点「开始」就等于同意写入的文件，由主进程核对过再给，逐个写出名字。
-   * 没写明的不在里面，做到时照样每次问。没有就不显示这一段。
+   * 只有请求批准档会逐次询问清单外的普通写入。没有清单就不显示这一段。
    */
   consentedFiles?: ReadonlyArray<ConsentedFile>
   /** 还不能开始的原因。 */

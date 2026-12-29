@@ -53,6 +53,13 @@ describe('teamwork page', () => {
     expect(render(teamworkSamples.planned)).not.toContain('teamwork-plan-consent')
   })
 
+  it.each(['accept-edits', 'auto', 'full-access'] as const)('does not promise approval for other writes in %s mode', (permissionMode) => {
+    const html = render({ ...teamworkSamples.consenting, permissionMode })
+    expect(html).toContain('将修改 2026 年汇总.xlsx，并新建以上 4 个文件')
+    expect(html).toContain('<p>删除文件和运行命令前，仍需您确认</p>')
+    expect(html).not.toContain('写入其他文件')
+  })
+
   it('cannot start while something is missing, and says what', () => {
     const html = render({ ...teamworkSamples.planned, startBlockedReason: '请为“核对同行价格”选择 AI' })
     expect(html).toContain('请为“核对同行价格”选择 AI')
