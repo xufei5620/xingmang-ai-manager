@@ -158,7 +158,9 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   let api: CanvasApi | undefined
   let session: BoardSession | undefined
   let opening = 0
-  let readingBoard: (() => boolean) | undefined
+  let readingBoard: { id: string; ready: Promise<BoardSession | undefined> } | undefined
+  let pasteNotice: AbortController | undefined
+  let historyNotice: AbortController | undefined
   const importing = new Map<BoardSession, number>()
   let assetReads = 0
   let readingMore = false
@@ -180,7 +182,9 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
 
   function set(change: Partial<CanvasViewState>): void {
     // 切到别的画布或离开当前页，之前点开的画布就作废。回到原页也不能让它接走粘贴。
-    if (change.section !== undefined && (change.section !== state.section || change.section === 'board')) opening += 1
+    if (change.section !== undefined && (change.section !== state.section || change.section === 'board')) {
+      endOpening(change.section === 'board' ? change.board?.projectId : undefined)
+    }
     state = { ...state, ...change }
     for (const listener of listeners) listener()
   }
@@ -415,9 +419,27 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
 
   // ---- 画布 ----
 
+  function clearPasteNotice(): void {
+    pasteNotice?.abort()
+    pasteNotice = undefined
+  }
+
+  function clearHistoryNotice(): void {
+    historyNotice?.abort()
+    historyNotice = undefined
+  }
+
+  function endOpening(arrivedId?: string): void {
+    opening += 1
+    // 只有刚才没贴上的那张如约打开时，排在「已删除」后面的提示才仍有用。
+    if (!readingBoard || readingBoard.id !== arrivedId) clearPasteNotice()
+    readingBoard = undefined
+    clearHistoryNotice()
+  }
+
   /** 换画布只听客户最后那一下：之后又打开了别的、去了别的页面，前面没读完的读完也不抢过来。 */
   function claimOpening(): () => boolean {
-    opening += 1
+    endOpening()
     const ticket = opening
     return () => ticket === opening
   }
@@ -502,20 +524,20 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       return 'opened'
     }
     const stillWanted = claimOpening()
-    readingBoard = stillWanted
-    let left = false
-    const read = await load((current) => current.openProject({ projectId: id }), (project) => {
-      if (!stillWanted()) {
-        left = true
-        return
-      }
-      const board = createSession(project)
-      openSession(board)
+    let opened: BoardSession | undefined
+    const ready = load((current) => current.openProject({ projectId: id }), (project) => {
+      if (!stillWanted()) return
+      opened = createSession(project)
+      openSession(opened)
       if (project.restoredFromBackup) notify({ text: '最近一次的内容没有读出来，打开的是上一次存的。' })
-      void refreshBoardTurns(id, board)
-    })
-    if (readingBoard === stillWanted) readingBoard = undefined
-    if (read && !left) return 'opened'
+      void refreshBoardTurns(id, opened)
+    }).then(() => opened)
+    readingBoard = { id, ready }
+    if (await ready) return 'opened'
+    if (readingBoard?.ready === ready) {
+      readingBoard = undefined
+      clearPasteNotice()
+    }
     return stillWanted() ? 'failed' : 'left'
   }
 
@@ -723,12 +745,22 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     open: (id: string) => void openBoard(id),
     importClassic,
     // 等待读盘时旧画板仍显示着，读完后也要等新画板接手键盘。
-    canPaste: (key: string) => !readingBoard?.() && state.section === 'board' && session?.read().key === key,
+    canPaste: (key: string) => !readingBoard && state.section === 'board' && session?.read().key === key,
+    beginPaste(key: string): boolean {
+      if (board.canPaste(key)) {
+        clearPasteNotice()
+        return true
+      }
+      pasteNotice ??= new AbortController()
+      notify({ text: '刚才画布还没打开，没能贴上。请在画布打开后重新粘贴。', signal: pasteNotice.signal })
+      return false
+    },
     update(change: Parameters<BoardSession['update']>[0]) {
       if (!session) return
       // 导入完才记一步。在这之前撤销会退掉上一笔，随后图片落下又会清空重做记录。
       if (importing.has(session) && (change === undo || change === redo)) {
-        return notify({ text: change === undo ? '图片正在导入，请等导入完成后再撤销。' : '图片正在导入，请等导入完成后再重做。' })
+        historyNotice ??= new AbortController()
+        return notify({ text: change === undo ? '图片正在导入，请等导入完成后再撤销。' : '图片正在导入，请等导入完成后再重做。', signal: historyNotice.signal })
       }
       session.update(change)
     },
@@ -893,23 +925,29 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       })
     },
     async importPictures(files: readonly File[] | undefined, center: Point) {
-      const current = session
+      // 拖放时文件已经到手，等这次点击的画布接住它。读失败或中途改选都不能落到别的画布。
+      const current = readingBoard ? await readingBoard.ready : session
       if (!current) return
       // 先看还有没有地方，不叫客户白挑一遍文件。
       if (isFull(current)) return notify({ text: boardFullText })
       const accept: AcceptPictures = (assets) => describeLeft(current.place({ pictures: assets.map(({ assetId, title, width, height }) => ({ id: crypto.randomUUID(), title, assetId, ratio: `${width}:${height}` })), center }))
-      if (!files) return importTo(accept, true)
-      const images = files.filter(({ type }) => type.startsWith('image/'))
-      if (images.length < files.length) notify({ text: '画布里现在只能放图片。' })
-      if (images.length === 0) return
+      const images = files?.filter(({ type }) => type.startsWith('image/'))
+      if (images?.length !== files?.length) notify({ text: '画布里现在只能放图片。' })
+      if (images?.length === 0) return
       // 连续粘贴可能后发先到，切去另一张又切回来也要等这一张的所有批次都结束。
       importing.set(current, (importing.get(current) ?? 0) + 1)
       try {
-        await importFiles(images, accept)
+        if (images) await importFiles(images, accept)
+        else await importTo(accept, true)
       } finally {
         const left = (importing.get(current) ?? 1) - 1
         if (left > 0) importing.set(current, left)
-        else importing.delete(current)
+        else {
+          importing.delete(current)
+          if (session === current) clearHistoryNotice()
+          // 选图取消或全部失败时没有画面变化，离页留下的那份也得有机会放掉。
+          if (importing.size === 0) set({})
+        }
       }
     },
     async exportPictures(nodeIds: readonly string[]) {
@@ -1467,7 +1505,10 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       const again = state.overview !== undefined
       const replaced = api && api !== next
       api = next
-      if (replaced) set(idleCreations())
+      if (replaced) {
+        endOpening()
+        set(idleCreations())
+      }
       // 接口换过以后，上一份里还在做的本机处理等不到结果了。
       const interrupted = '刚才没有做完，请再试一次。'
       if (state.edit.cutout.running) set({ edit: { ...state.edit, cutout: { running: false, problem: interrupted } } })
@@ -1479,6 +1520,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       const unsubscribe = next.subscribe(handle)
       void start(again)
       return () => {
+        if (cancellationNotices === notices) endOpening()
         flush()
         notices.abort()
         disconnectPrompts()
@@ -1487,6 +1529,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     },
     retry: () => void start(state.entered),
     checkFolder,
+    hasPendingImports: () => importing.size > 0,
     chooseFolder: () => set({ choosingFolder: true }),
     /** 手上有几个画布的样子还没到硬盘上。换人、退出、关软件之前要问。 */
     countUnsaved: () => [...openBoards()].filter((board) => board.isUnsaved()).length,

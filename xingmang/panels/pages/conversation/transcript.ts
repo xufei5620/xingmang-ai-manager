@@ -52,6 +52,7 @@ export type TranscriptItem = TextItem | ThinkingItem | StepItem | SubagentsItem 
 
 export interface TurnStop {
   byCustomer: boolean
+  historyMissing?: true
   reason?: ChatTurnStopReason
   code?: ChatErrorCode
   customerMessage?: string
@@ -178,6 +179,7 @@ function readStop(messages: ReadonlyArray<ChatMessageRecord>, fallback: Pick<Cha
     return {
       byCustomer: !marked.failure && (reason === 'user-stopped' || (reason === undefined && marked.status === 'stopped')),
       reason,
+      ...(marked.historyMissing && { historyMissing: marked.historyMissing }),
       code: marked.failure?.code,
       customerMessage: marked.failure?.customerMessage,
       hasProgress: marked.hasProgress ?? findLast(messages, ({ hasProgress }) => hasProgress !== undefined)?.hasProgress ?? true,

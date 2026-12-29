@@ -75,7 +75,8 @@ export function VersionCard(props: VersionCardProps) {
   const own = group.adoption?.providerId === member.providerId
   const adoptable = canAdopt(group, member)
   // 内容里已经写着的，标题下面不再写一遍。
-  const note = member.stopUnconfirmed || (member.state === 'stopping' && !hasVersion) ? '' : member.state === 'stopping' ? '停止中' : busy && hasVersion ? '修改中' : adopted && group.adoption && layout === 'plain' ? '已采用' : requestOf(group, member)
+  const progress = member.state === 'running' ? member.activity ?? '修改中' : '修改中'
+  const note = member.stopUnconfirmed || (member.state === 'stopping' && !hasVersion) ? '' : member.state === 'stopping' ? '停止中' : busy && hasVersion ? progress : adopted && group.adoption && layout === 'plain' ? '已采用' : requestOf(group, member)
 
   const reply = layout === 'featured' && props.reply && !busy && (
     <div className="group-chat-reply" role="status">
@@ -109,7 +110,7 @@ export function VersionCard(props: VersionCardProps) {
     <section className={classNames('group-chat-card', layout)} aria-label={name} data-provider={member.providerId}>
       <header>
         {logo && <ProviderBadge name={logo} />}
-        <div className="xm-spacer"><b>{name}</b>{layout !== 'aside' && note && <small title={note}>{note}</small>}</div>
+        <div className="xm-spacer"><b>{name}</b>{(layout !== 'aside' || (busy && hasVersion)) && note && <small title={note}>{note}</small>}</div>
         {member.state === 'awaiting' && <button type="button" className="group-chat-pending" title="查看请求" onClick={props.onShowRequest}><PendingTag>待确认</PendingTag></button>}
         {zoomed && props.switchable.length > 1 && (
           <span className="xm-segmented group-chat-switch" role="radiogroup" aria-label="查看哪一家">

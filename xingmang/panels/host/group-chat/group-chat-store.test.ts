@@ -323,7 +323,7 @@ describe('the group chat page on real data', () => {
 
   it('draws nothing and says nothing once the page is gone', async () => {
     let finish: (value: unknown) => void = () => undefined
-    const events = createDomain({ undoAdoption: () => new Promise((resolve) => { finish = resolve }) })
+    const events = createDomain({ previewUndo: () => new Promise((resolve) => { finish = resolve }) })
     const live = await open(events.domain)
     const pending = live.undo(group.groupId)
     live.dispose()
@@ -331,6 +331,57 @@ describe('the group chat page on real data', () => {
     await pending
     expect(toasts).toEqual([])
     expect(events.listeners.size).toBe(0)
+  })
+
+  it('offers a scoped stop on adoption without stopping anyone until asked', async () => {
+    const afterAdoption = 'deadbeef1234'
+    const adopted = later({ adoption: { ...ref, stopOthersId: afterAdoption }, members: [
+      createMockGroupChatMember('codex'), createMockGroupChatMember('claude', { state: 'awaiting' }),
+    ] })
+    const stop = vi.fn(async () => ok({ group: later({ adoption: ref }), stopped: ['claude'], unconfirmed: [] }))
+    const live = await open(createDomain({ previewAdoption: async () => ok(mockGroupChatAdoptionPreview), adopt: async () => ok(adopted), stop }).domain)
+    await live.previewAdoption(group.groupId, ref)
+    await live.adopt({ previewId: mockGroupChatAdoptionPreview.previewId })
+    expect(stop).not.toHaveBeenCalled()
+    const notice = toasts.at(-1)
+    expect(notice).toMatchObject({ text: '已将 Codex 的版本保存到“花店”', actionLabel: '停下其他 AI' })
+    expect(notice?.secondaryAction?.label).toBe('撤销')
+    notice?.onAction?.()
+    notice?.onAction?.()
+    await nextTask()
+    expect(stop).toHaveBeenCalledExactlyOnceWith({ groupId: group.groupId, afterAdoption })
+  })
+
+  it('keeps undo independent from stopping the remaining AIs', async () => {
+    const stop = vi.fn()
+    const undoAdoption = vi.fn(async () => ok({ group, restored: 1, kept: [], blocked: [] }))
+    const preview = { groupId: group.groupId, folderName: '花店', previewId: 'undo-1', restore: ['a'], remove: [], kept: [], blocked: [] }
+    const adopted = later({ adoption: { ...ref, stopOthersId: 'abcdef123456' } })
+    const live = await open(createDomain({
+      previewAdoption: async () => ok(mockGroupChatAdoptionPreview), adopt: async () => ok(adopted), stop, previewUndo: async () => ok(preview), undoAdoption,
+    }).domain)
+    await live.previewAdoption(group.groupId, ref)
+    await live.adopt({ previewId: mockGroupChatAdoptionPreview.previewId })
+    toasts.at(-1)?.secondaryAction?.onAction()
+    await nextTask()
+    // 撤销照样先列清单，点了确认才动文件。
+    expect(live.getState().dialog).toMatchObject({ kind: 'confirm-undo', preview: { previewId: 'undo-1' } })
+    expect(undoAdoption).not.toHaveBeenCalled()
+    await live.confirmUndo('undo-1')
+    expect(undoAdoption).toHaveBeenCalledExactlyOnceWith({ groupId: group.groupId, previewId: 'undo-1' })
+    expect(stop).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('takes the adoption notice back when the customer leaves the page, with others still working: %s', async (others) => {
+    const adopted = later({ adoption: { ...ref, ...(others ? { stopOthersId: 'abcdef123456' } : {}) } })
+    const live = await open(createDomain({ previewAdoption: async () => ok(mockGroupChatAdoptionPreview), adopt: async () => ok(adopted) }).domain)
+    await live.previewAdoption(group.groupId, ref)
+    await live.adopt({ previewId: mockGroupChatAdoptionPreview.previewId })
+    const notice = toasts.at(-1)
+    expect(notice?.actionLabel).toBe(others ? '停下其他 AI' : '撤销')
+    expect(notice?.signal?.aborted).toBe(false)
+    live.dispose()
+    expect(notice?.signal?.aborted).toBe(true)
   })
 
   it('asks again when the files changed after the customer agreed', async () => {
@@ -373,13 +424,58 @@ describe('the group chat page on real data', () => {
     expect(keeper.requests.size).toBe(0)
   })
 
+  it('waits for confirmation and rejects a cancelled undo even when another preview is open', async () => {
+    const preview = { groupId: group.groupId, folderName: '花店', restore: ['首页.html'], remove: ['海报.png'], kept: [], blocked: [] }
+    let count = 0
+    const previewUndo = vi.fn(async () => ok({ ...preview, previewId: String(++count) }))
+    const undoAdoption = vi.fn(async () => ok({ restored: 2, kept: [], blocked: [], group }))
+    const live = await open(createDomain({ previewUndo, undoAdoption }).domain)
+    await live.undo(group.groupId)
+    expect(undoAdoption).not.toHaveBeenCalled()
+    expect(live.getState().dialog).toMatchObject({ kind: 'confirm-undo', title: group.title, preview: { ...preview, previewId: '1' } })
+    live.closeDialog()
+    await live.undo(group.groupId)
+    await live.confirmUndo('1')
+    expect(undoAdoption).not.toHaveBeenCalled()
+    await Promise.all([live.confirmUndo('2'), live.confirmUndo('2')])
+    expect(undoAdoption).toHaveBeenCalledExactlyOnceWith({ groupId: group.groupId, previewId: '2' })
+    expect(live.getState().dialog).toBeNull()
+  })
+
+  it('previews again after a change and never submits the replacement without a new click', async () => {
+    const previewUndo = vi.fn(async () => ok({ groupId: group.groupId, folderName: '花店', previewId: 'first', restore: ['a'], remove: ['b'], kept: [] as string[], blocked: [] }))
+    const undoAdoption = vi.fn(async () => failed('PREVIEW_EXPIRED'))
+    const live = await open(createDomain({ previewUndo, undoAdoption }).domain)
+    await live.undo(group.groupId)
+    previewUndo.mockResolvedValueOnce(ok({ groupId: group.groupId, folderName: '花店', previewId: 'second', restore: ['a'], remove: [], kept: ['b'], blocked: [] }))
+    await live.confirmUndo('first')
+    expect(live.getState().dialog).toMatchObject({ kind: 'confirm-undo', preview: { previewId: 'second', kept: ['b'] } })
+    await live.confirmUndo('first')
+    expect(undoAdoption).toHaveBeenCalledTimes(1)
+  })
+
+  it('drops a late undo preview after moving to another group or closing the result', async () => {
+    const preview = { groupId: group.groupId, folderName: '花店', previewId: 'first', restore: ['a'], remove: [], kept: [], blocked: [] }
+    let finish: () => void = () => undefined
+    const previewUndo = () => new Promise((resolve) => { finish = () => resolve(ok(preview)) })
+    const live = await open(createDomain({ previewUndo }).domain)
+    const pending = live.undo(group.groupId)
+    live.openNew()
+    finish()
+    await pending
+    expect(live.getState().dialog).toBeNull()
+  })
+
   it('lists the files that were not undone, and only then', async () => {
     const undoAdoption = vi.fn(async () => ok({ restored: 2, kept: ['价目表.csv'], blocked: [] as string[], group }))
-    const live = await open(createDomain({ undoAdoption }).domain)
+    const previewUndo = async () => ok({ groupId: group.groupId, folderName: '花店', previewId: 'check', restore: ['a', 'b'], remove: [], kept: ['价目表.csv'], blocked: [] })
+    const live = await open(createDomain({ previewUndo, undoAdoption }).domain)
     await live.undo(group.groupId)
+    await live.confirmUndo('check')
     expect(live.getState().dialog).toMatchObject({ kind: 'undo', kept: ['价目表.csv'] })
     undoAdoption.mockResolvedValueOnce({ ...ok({ restored: 3, kept: [], blocked: [], group }) })
     await live.undo(group.groupId)
+    await live.confirmUndo('check')
     expect(live.getState().dialog).toBeNull()
     expect(toasts).toEqual([{ text: '已撤销，恢复了 3 个文件' }])
   })

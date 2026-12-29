@@ -37,13 +37,13 @@ export function findAgentToolId(chatProviderId: string): AgentToolId | undefined
 }
 
 /** 认得出原因的，标题、说明、按钮都用首页那一份。 */
-function toFailure({ reason, diskSpace, task, installed, shortLabel, title, detail }: AgentToolFailure, platform: DesktopPlatform): AgentFailure {
+function toFailure({ reason, networkTimeout, diskSpace, task, installed, shortLabel, title, detail }: AgentToolFailure, platform: DesktopPlatform): AgentFailure {
   const kept = installed ? { installed } : {}
   if (!reason) return { kind: 'failed', shortLabel, title, detail, retryLabel: '重试', ...kept }
   const copy = reason === 'needs-restart'
     ? describeInstall({ status: 'restart' }, '', platform)
     : describeFailure(reason === 'administrator-required' ? 'administrator' : installFailures[reason], {
-      platform, disk: diskSpace && toInstallDisk(diskSpace), verb: task === 'update' ? '更新' : '安装',
+      platform, networkTimeout, disk: diskSpace && toInstallDisk(diskSpace), verb: task === 'update' ? '更新' : '安装',
     })
   return {
     kind: 'failed', shortLabel: copy.title, title: copy.title, detail: copy.detail ?? detail,

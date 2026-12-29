@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { emptyFollowUpDraft, groupChatFixtures, groupChatMembers, groupChatProjects, groupChatUndrawnFixtures, samplePicture, sampleRoundTexts, sampleVersionFiles, type GroupChatFixture } from '../../fixtures/group-chat'
 import { allFeatures } from '../../fixtures/open-features'
-import { UndoReport } from './GroupChatDialogs'
+import { UndoConfirmation, UndoReport } from './GroupChatDialogs'
 import { GroupChatPage } from './GroupChatPage'
 import { GroupChatRounds } from './GroupChatRounds'
 import type { GroupChatActions, GroupChatFollowUpDraft, GroupChatPageProps } from './types'
@@ -12,7 +12,7 @@ function doNothing() {}
 const actions: GroupChatActions = {
   onNew: doNothing, onOpenGroup: doNothing, onDraftChange: doNothing, onBrowseFolder: doNothing, onUpload: doNothing, onPasteFiles: doNothing, onStart: doNothing,
   onCancelStart: doNothing, onFollowUpDraftChange: doNothing, onFollowUp: doNothing, onResume: doNothing, onStop: doNothing, onRespond: doNothing, onSelectVersion: doNothing,
-  onPreviewAdoption: doNothing, onBrowseDestination: doNothing, onAdopt: doNothing, onUndo: doNothing, onKeepAsIs: doNothing, onRequestDelete: doNothing, onDelete: doNothing,
+  onPreviewAdoption: doNothing, onBrowseDestination: doNothing, onAdopt: doNothing, onUndo: doNothing, onConfirmUndo: doNothing, onKeepAsIs: doNothing, onRequestDelete: doNothing, onDelete: doNothing,
   onDialogClose: doNothing, onOpenFolder: doNothing, onOpenProjectFile: doNothing, onOpenVersionFile: doNothing, onCopy: doNothing, onOpenLink: doNothing, onVoice: doNothing,
 }
 
@@ -73,6 +73,24 @@ describe('GroupChatPage', () => {
     expect(last).toContain('未读取到回复')
     expect(last.match(/aria-label="复制"/g)).toHaveLength(1)
     expect(last).not.toContain('重新读取')
+  })
+
+  it('names the requesting AI and its own task even when other members have moved on', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.awaiting
+    const [round] = group.rounds
+    const rounds = [{ ...round, text: '给花店改标题' }, { ...round, number: 2, text: '另一家在写页脚' }]
+    const html = draw({ ...rest, groups: [{ ...group, rounds }] })
+    const owner = html.split('class="group-chat-prompt-owner"')[1].split('</div>')[0]
+    expect(owner).toContain('DeepSeek')
+    expect(owner).toContain('给花店改标题')
+    expect(owner).not.toContain('另一家在写页脚')
+  })
+
+  it('shows the refusal while a member with an earlier version is still working', () => {
+    const { groups: [group], ...rest } = groupChatFixtures.done
+    const [first, ...others] = group.members
+    const members = [{ ...first, state: 'running' as const, activity: '已拒绝，等待 AI 回复' }, ...others]
+    expect(card(draw({ ...rest, groups: [{ ...group, members }] }), first.displayName)).toContain('已拒绝，等待 AI 回复')
   })
 
   it('keeps partial answers visible and lets the customer stop or answer an individual member', () => {
@@ -310,6 +328,28 @@ describe('GroupChatPage', () => {
     const html = draw(groupChatUndrawnFixtures.mixed)
     expect(card(html, 'DeepSeek')).toContain('复制')
     expect(card(html, 'Grok')).toContain('还有 1 个')
+  })
+})
+
+describe('UndoConfirmation', () => {
+  const preview = { previewId: 'c1b2c3d4e5f6', groupId: 'a1b2c3d4e5f6', folderName: '花店', restore: [], remove: [], kept: [], blocked: [] }
+
+  it('explains an adoption-only undo and does not warn about deletion when nothing will be deleted', () => {
+    const html = renderToStaticMarkup(<UndoConfirmation title="花店官网" preview={preview} onConfirm={doNothing} onClose={doNothing} />)
+    expect(html).toContain('不会改动“花店”中的文件')
+    expect(html).toContain('不再标为“已采用”')
+    expect(html).not.toMatch(/永久删除|回收站|撤销涉及的文件/)
+    expect(html).toContain('确认撤销')
+  })
+
+  it('keeps changed files visible, distinguishes a blocked undo and locks both actions during a write', () => {
+    const html = renderToStaticMarkup(<UndoConfirmation title="花店官网" preview={{ ...preview, kept: ['门头.jpg'], blocked: ['图\u202e片/花 & 茶\n价目表.xlsx'] }} busy writing onConfirm={doNothing} onClose={doNothing} />)
+    expect(html).toContain('不会改动“花店”中的文件')
+    expect(html).toContain('保留备份和“已采用”状态')
+    expect(html).toContain('门头.jpg')
+    expect(html).toContain('图\\u202e片/花 &amp; 茶\\n价目表.xlsx')
+    expect(html).toMatch(/<button[^>]* disabled=""[^>]*>取消<\/button>/)
+    expect(html).toMatch(/<button[^>]* disabled=""[^>]*>正在撤销<\/button>/)
   })
 })
 

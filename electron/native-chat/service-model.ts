@@ -124,6 +124,8 @@ export type NativeChatRuntimeFactory = (input: {
   conversationId: string | null
   deepSeekResume?: DeepSeekResume
   isCurrent: () => boolean
+  /** Application context only. Never prepend to the customer's message or put in receipts. */
+  workspaceNotice?: string
   /** Ask before every single write, also where `ask` would let the tool write inside the project. */
   askBeforeEveryWrite?: boolean
   /** For images that the main process hands over together with this turn. */

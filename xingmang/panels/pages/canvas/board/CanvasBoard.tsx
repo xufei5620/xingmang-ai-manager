@@ -56,7 +56,7 @@ export interface CanvasBoardProps {
   /** 复制、剪切的那几格。放在外面：换一张画布，这里整个重来，记在这里就贴不过去了。 */
   clipboard: BoardClipboard
   /** 侧栏刚点开另一张时，屏幕上可能还是旧的这一张。 */
-  canPaste?(): boolean
+  beforePaste?(): boolean
   history: BoardHistory
   onHistoryChange(update: (history: BoardHistory) => BoardHistory): void
   prompt: string
@@ -568,7 +568,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
     const outside = !surface.contains(target)
     if (outside && !copied && clipboardData.files.length === 0) return
     event.preventDefault()
-    if (props.canPaste?.() === false) return onNotify({ text: '正在打开画布，请打开后重新粘贴。' })
+    if (props.beforePaste?.() === false) return
     if (outside) surface.focus({ preventScroll: true })
     if (copied) {
       const here = copied.from === boardToken

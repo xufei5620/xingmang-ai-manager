@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { GroupChatView } from '../../../core/group-chat-contract'
+import type { GroupChatUndoPreview, GroupChatView } from '../../../core/group-chat-contract'
 import { mockGroupChatAdoptionPreview } from '../../../core/mocks/group-chat-mock'
 import { emptyFollowUpDraft, emptyGroupChatDraft, groupChatFixtures, groupChatInspections, groupChatMembers, groupChatProjects, samplePicture, sampleRoundTexts, sampleVersionFiles, type GroupChatFixture } from '../../fixtures/group-chat'
 import { composerProviders, composerSelections } from '../../fixtures/home'
@@ -12,10 +12,18 @@ import { definePreviewPage, type PreviewContext } from '../preview-page'
 const codex = composerProviders.find(({ id }) => id === 'codex')
 const codexSelection = composerSelections.codex
 
+export const sampleUndoFiles: Pick<GroupChatUndoPreview, 'restore' | 'remove' | 'kept' | 'blocked'> = {
+  restore: ['index.html'],
+  remove: ['订花.html'],
+  kept: ['门头.jpg'],
+  blocked: ['价目表.xlsx'],
+}
+
 function GroupChatPreview({ fixture, context }: { fixture: GroupChatFixture; context: PreviewContext }) {
   const [state, setState] = useState(fixture)
   const [selection, setSelection] = useState<ComposerSelection>({ ...codexSelection, usedPercent: 9 })
   const [followUps, setFollowUps] = useState<Readonly<Record<string, GroupChatFollowUpDraft>>>({})
+  const [remaining, setRemaining] = useState<ReadonlyMap<string, readonly string[]>>(new Map())
   const followUpDraftOf = (groupId: string) => followUps[groupId] ?? emptyFollowUpDraft
   const { groups, currentGroupId, draft, dialog } = state
   const change = (next: Partial<GroupChatFixture>) => setState((current) => ({ ...current, ...next }))
@@ -23,6 +31,15 @@ function GroupChatPreview({ fixture, context }: { fixture: GroupChatFixture; con
   function changeDraft(next: Partial<GroupChatDraft>) {
     const folder = next.folder ?? draft.folder
     change({ draft: { ...draft, ...next }, inspection: folder.kind === 'project' ? groupChatInspections[folder.folderId] ?? null : null })
+  }
+  function previewUndo(groupId: string) {
+    const group = groups.find((item) => item.groupId === groupId)
+    if (!group) return
+    // 示例里第二次已关闭价目表，只剩它要改回去。
+    const retry = remaining.get(groupId)
+    const files = retry ? { restore: retry, remove: [], kept: [], blocked: [] } : sampleUndoFiles
+    const preview = { groupId, previewId: crypto.randomUUID(), folderName: group.folder.name ?? group.title, ...files }
+    change({ dialog: { kind: 'confirm-undo', title: group.title, preview } })
   }
   return (
     <GroupChatPage
@@ -62,9 +79,25 @@ function GroupChatPreview({ fixture, context }: { fixture: GroupChatFixture; con
         const { groupId, providerId, version } = dialog.preview
         updateGroup(groupId, (group) => ({ ...group, adoption: { providerId, version } }))
         change({ dialog: null })
-        context.notify({ text: `已将 ${groupChatMembers.find((member) => member.providerId === providerId)?.displayName} 的版本保存到“${dialog.preview.folderName}”` })
+        context.notify({ text: `已将 ${groupChatMembers.find((member) => member.providerId === providerId)?.displayName} 的版本保存到“${dialog.preview.folderName}”`, actionLabel: '撤销', onAction: () => previewUndo(groupId) })
       }}
-      onUndo={(groupId, notice) => { updateGroup(groupId, (group) => notice?.reason === 'busy' ? { ...group, unrestoredReason: 'changed' } : notice?.earlierFolder ? { ...group, earlierFolder: null } : { ...group, unrestoredFiles: [], unrestoredReason: null }); change({ dialog: null }) }}
+      onUndo={(groupId, notice) => {
+        if (!notice) return previewUndo(groupId)
+        updateGroup(groupId, (group) => notice.reason === 'busy' ? { ...group, unrestoredReason: 'changed' } : notice.earlierFolder ? { ...group, earlierFolder: null } : { ...group, unrestoredFiles: [], unrestoredReason: null })
+        change({ dialog: null })
+      }}
+      onConfirmUndo={(previewId) => {
+        if (dialog?.kind !== 'confirm-undo' || dialog.preview.previewId !== previewId) return
+        const { groupId, restore, remove, kept, blocked } = dialog.preview
+        const next = new Map(remaining)
+        if (blocked.length > 0) next.set(groupId, blocked)
+        else {
+          next.delete(groupId)
+          updateGroup(groupId, (group) => ({ ...group, adoption: null }))
+        }
+        setRemaining(next)
+        change({ dialog: kept.length + blocked.length > 0 ? { kind: 'undo', groupId, restored: restore.length + remove.length, kept, blocked } : null })
+      }}
       onKeepAsIs={(groupId) => updateGroup(groupId, (group) => ({ ...group, earlierFolder: null }))}
       onRequestDelete={(groupId) => {
         const group = groups.find((item) => item.groupId === groupId)

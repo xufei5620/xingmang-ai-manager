@@ -55,7 +55,7 @@ export default function register({ check, open, visit }) {
         })
       }
       const normal = await read('', 'no-preference')
-      assert.deepEqual(normal, { detail: '15px', button: '14px', heading: '24px', transition: 'all', animation: 'xm-spin' })
+      assert.deepEqual(normal, { detail: '15px', button: '14px', heading: '24px', transition: 'background, color, box-shadow, transform, filter', animation: 'xm-spin' })
       const still = { ...normal, transition: 'none', animation: 'none' }
       assert.deepEqual(await read('', 'reduce'), still)
       assert.deepEqual(await read('&reducedMotion=1', 'no-preference'), still)

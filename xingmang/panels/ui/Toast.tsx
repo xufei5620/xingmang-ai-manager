@@ -7,6 +7,8 @@ export interface ToastMessage {
   detail?: string
   actionLabel?: string
   onAction?(): void
+  /** 主按钮之外还能做的另一件事，例如采用群聊版本后的撤销。 */
+  secondaryAction?: { label: string; onAction(): void }
   /** 有下一步要做的提示不能被普通成功消息盖掉。 */
   important?: boolean
   /** 同一份监听函数代表同一个有效期，到期时连排队的也一起撤回。 */
@@ -16,9 +18,10 @@ export interface ToastMessage {
 }
 
 /** 字多的多留一会儿，带按钮的再多留一点：提示在窗口最底下，客户要先看见它，再读完，再挪过去点。 */
-export function readingMilliseconds({ text, detail = '', actionLabel }: ToastMessage): number {
+export function readingMilliseconds({ text, detail = '', actionLabel, secondaryAction }: ToastMessage): number {
   const reading = 1400 + Array.from(text + detail).length * 140
-  return Math.min(12_000, Math.max(4200, reading) + (actionLabel ? 1800 : 0))
+  const buttons = actionLabel ? (secondaryAction ? 2 : 1) : 0
+  return Math.min(12_000, Math.max(4200, reading) + buttons * 1800)
 }
 
 /** 引号里的名字太长时收短中间：开头认得出是哪个，结尾留着文件类型，后面的原因也还在提示条里。 */
@@ -116,6 +119,7 @@ export function useToast() {
 /** 在窗口最底下那一条里，不压着页面。 */
 export function Toast({ message, onDismiss }: { message: ToastMessage; onDismiss(): void }) {
   const fading = useFading(readingMilliseconds(message), onDismiss)
+  const { secondaryAction } = message
   return (
     <div className="xm-toast" role="status" {...fading}>
       <span style={message.important ? { WebkitLineClamp: 'unset' } : undefined}>
@@ -123,6 +127,7 @@ export function Toast({ message, onDismiss }: { message: ToastMessage; onDismiss
         {message.detail && <span style={{ display: 'block' }}>{message.detail}</span>}
       </span>
       {message.actionLabel && <button type="button" onClick={() => { onDismiss(); message.onAction?.() }}>{message.actionLabel}</button>}
+      {message.actionLabel && secondaryAction && <button type="button" onClick={() => { onDismiss(); secondaryAction.onAction() }}>{secondaryAction.label}</button>}
     </div>
   )
 }

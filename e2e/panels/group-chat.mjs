@@ -8,9 +8,37 @@ function installGroupChatHost() {
   const sample = () => import('/xingmang/panels/fixtures/group-chat.ts')
   const groups = []
   window.groupStarts = []
+  const calls = window.groupActions = []
   const groupChat = service({
     subscribe: quiet,
-    getSnapshot: async () => ok({ lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, groups: [...groups], unreadable: 0 }),
+    getSnapshot: async () => {
+      if (location.search === '?adopt-others' && !groups.length) {
+        const { groupChatFixtures, groupChatUndrawnFixtures } = await sample()
+        const [group] = groupChatUndrawnFixtures.awaiting.groups
+        const claude = groupChatFixtures.done.groups[0].members.find(member => member.providerId === 'claude')
+        const codex = group.members.find(member => member.providerId === 'codex')
+        const pendingRequest = { ...codex.pendingRequest, approval: { ...codex.pendingRequest.approval, kind: 'command', files: [], command: 'ls', aiPurpose: '查看页面文件' } }
+        groups[0] ??= { ...group, members: [claude, { ...codex, pendingRequest, activity: '正在运行命令' }] }
+      }
+      return ok({ lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, groups: [...groups], unreadable: 0 })
+    },
+    respond: async (input) => {
+      calls.push(input)
+      const [claude, codex] = groups[0].members
+      groups[0] = { ...groups[0], members: [claude, { ...codex, state: 'running', activity: '已拒绝，等待 AI 回复', pendingRequest: null }] }
+      return ok(groups[0])
+    },
+    previewAdoption: async (input) => ok({ ...input, folderName: '花店', previewId: 'abcdef012345', added: ['index.html'], modified: [], conflicts: [], deletions: [] }),
+    adopt: async () => {
+      groups[0] = { ...groups[0], adoption: { providerId: 'claude', version: 1, stopOthersId: '012345abcdef' } }
+      return ok(groups[0])
+    },
+    stop: async (input) => {
+      calls.push(input)
+      const [claude, codex] = groups[0].members
+      groups[0] = { ...groups[0], members: [claude, { ...codex, state: 'stopped', pendingRequest: null, activity: null }] }
+      return ok({ group: groups[0], stopped: ['codex'], unconfirmed: [] })
+    },
     listMembers: async () => ok((await sample()).groupChatMembers),
     listFolders: async () => ok([{ folderId: 'flower-shop', name: '花店' }]),
     inspectFolder: async ({ folderId }) => ok((await sample()).groupChatInspections[folderId]),
@@ -40,6 +68,82 @@ function installGroupChatHost() {
 
 export default function register({ check, open, visit }) {
   const openGroupChat = (scenario) => open(`应用3_AI群聊_${scenario}`, '.group-chat-main')
+
+  check('a group approval identifies the task and adoption lets the customer stop only its peers', async (shared) => {
+    await openGroupChat('1新建')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.addInitScript(installGroupChatHost)
+      await visit(page, '/xingmang/panels/host/index.html?adopt-others', '.xm-sidebar')
+      await page.locator('.xm-sidebar').getByRole('button', { name: /^AI 群聊/ }).click()
+      await page.locator('.group-chat-entry').click()
+      const owner = page.locator('.group-chat-prompt-owner')
+      await owner.waitFor()
+      assert.match(await owner.textContent(), /Codex.*为花店制作官网/)
+      const prompt = page.getByRole('region', { name: 'Codex 待确认' })
+      await prompt.getByText('查看页面文件', { exact: false }).first().waitFor()
+      // 跟真实点击一样等过审批卡刚出现的半秒。
+      await page.waitForTimeout(550)
+      await prompt.getByRole('button', { name: '拒绝' }).click()
+      const codex = page.locator('.group-chat-card[data-provider="codex"]')
+      await codex.getByText('已拒绝，等待 AI 回复').waitFor()
+      const calls = () => page.evaluate(() => window.groupActions)
+      assert.equal((await calls())[0].response.decision, 'deny')
+      await page.getByRole('button', { name: '采用此版本', exact: true }).click()
+      await page.getByRole('dialog').getByRole('button', { name: '写入', exact: true }).click()
+      const stop = page.locator('.xm-toast').getByRole('button', { name: '停下其他 AI' })
+      await stop.waitFor()
+      const undo = page.locator('.xm-toast').getByRole('button', { name: '撤销', exact: true })
+      assert.equal(await undo.isVisible(), true)
+      const [left, right] = await Promise.all([stop.boundingBox(), undo.boundingBox()])
+      assert.ok(left.x + left.width < right.x && right.x + right.width <= 960 && right.y + right.height <= 560)
+      assert.equal((await calls()).length, 1)
+      await stop.click()
+      await codex.getByText('已停止', { exact: true }).waitFor()
+      assert.deepEqual((await calls()).slice(1), [{ groupId: 'a1b2c3d4e5f6', afterAdoption: '012345abcdef' }])
+      await page.locator('.group-chat-card.featured[data-provider="claude"]').waitFor()
+    } finally {
+      await page.close()
+    }
+  })
+
+  check('leaving the group chat takes the adoption notice away and the card can still stop the other AI', async (shared) => {
+    await openGroupChat('1新建')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.addInitScript(installGroupChatHost)
+      await visit(page, '/xingmang/panels/host/index.html?adopt-others', '.xm-sidebar')
+      const sidebar = page.locator('.xm-sidebar')
+      const entry = sidebar.getByRole('button', { name: /^AI 群聊/ })
+      await entry.click()
+      await page.locator('.group-chat-entry').click()
+      const prompt = page.getByRole('region', { name: 'Codex 待确认' })
+      await prompt.getByText('查看页面文件', { exact: false }).first().waitFor()
+      await page.waitForTimeout(550)
+      await prompt.getByRole('button', { name: '拒绝' }).click()
+      await page.getByRole('button', { name: '采用此版本', exact: true }).click()
+      await page.getByRole('dialog').getByRole('button', { name: '写入', exact: true }).click()
+      const stop = page.locator('.xm-toast').getByRole('button', { name: '停下其他 AI' })
+      await stop.waitFor()
+      // 离开后这一页的操作都不算数了，按钮不能还留着让人以为停下了。
+      await sidebar.getByRole('button', { name: '首页', exact: true }).click()
+      await page.locator('.group-chat-main').waitFor({ state: 'detached' })
+      await stop.waitFor({ state: 'detached' })
+      await entry.click()
+      await page.locator('.group-chat-entry').click()
+      const codex = page.locator('.group-chat-card[data-provider="codex"]')
+      await codex.getByRole('button', { name: /停止/ }).click()
+      await codex.getByText('已停止', { exact: true }).waitFor()
+      const calls = await page.evaluate(() => window.groupActions)
+      assert.deepEqual(calls.slice(1), [{ groupId: 'a1b2c3d4e5f6', providerId: 'codex' }])
+    } finally {
+      await page.close()
+    }
+  })
 
   for (const away of [false, true]) {
     check(`a group start survives leaving the page when the answer comes ${away ? 'while away' : 'after returning'}`, async (shared) => {
@@ -105,6 +209,52 @@ export default function register({ check, open, visit }) {
       }
     })
   }
+
+  check('the host asks again after an undo expires and sends only the confirmed preview id', async (shared) => {
+    await openGroupChat('6已采用')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.addInitScript(installGroupChatHost)
+      await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
+      const groupId = await page.evaluate(async () => {
+        const { groupChat } = window.xingmangUi.domains.forSession()
+        const [group] = (await import('/xingmang/panels/fixtures/group-chat.ts')).groupChatFixtures.adopted.groups
+        const initial = await groupChat.getSnapshot()
+        groupChat.getSnapshot = async () => ({ ok: true, data: { ...initial.data, groups: [group] } })
+        window.undoRequests = []
+        groupChat.previewUndo = async ({ groupId }) => {
+          const first = window.undoRequests.length === 0
+          const previewId = first ? 'aaaabbbbcccc' : 'dddd11112222'
+          return { ok: true, data: { groupId, previewId, folderName: '花店', restore: ['首页.html'], remove: first ? ['新图.png'] : [], kept: first ? [] : ['新图.png'], blocked: [] } }
+        }
+        groupChat.undoAdoption = async (input) => {
+          window.undoRequests.push(input)
+          if (window.undoRequests.length === 1) return { ok: false, error: { code: 'PREVIEW_EXPIRED', customerMessage: '文件有变化，请重新确认' } }
+          return { ok: true, data: { group: { ...group, adoption: null }, restored: 1, kept: ['新图.png'], blocked: [] } }
+        }
+        return group.groupId
+      })
+      await page.locator('.xm-sidebar').getByRole('button', { name: /^AI 群聊/ }).click()
+      await page.locator('.group-chat-row', { hasText: '花店官网' }).hover()
+      await page.getByRole('button', { name: '更多，花店官网', exact: true }).click()
+      await page.getByRole('menuitem', { name: '撤销上次写入' }).click()
+      const dialog = page.getByRole('dialog')
+      const confirm = dialog.getByRole('button', { name: '确认撤销', exact: true })
+      const requests = () => page.evaluate(() => window.undoRequests)
+      await dialog.getByRole('group', { name: '永久删除' }).getByText('新图.png').waitFor()
+      assert.deepEqual(await requests(), [])
+      await confirm.click()
+      await dialog.getByRole('group', { name: '保留当前版本' }).getByText('新图.png').waitFor()
+      assert.deepEqual(await requests(), [{ groupId, previewId: 'aaaabbbbcccc' }])
+      await confirm.click()
+      await dialog.getByRole('heading', { name: '已撤销 1 个文件，1 个未撤销' }).waitFor()
+      assert.deepEqual(await requests(), [{ groupId, previewId: 'aaaabbbbcccc' }, { groupId, previewId: 'dddd11112222' }])
+    } finally {
+      await page.close()
+    }
+  })
 
   check('every group chat state fits a 960x560 window with its buttons in reach', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
@@ -182,6 +332,7 @@ export default function register({ check, open, visit }) {
     await page.getByRole('menuitem', { name: '删除' }).click()
     const dialog = page.getByRole('dialog')
     await dialog.getByRole('group', { name: '还没恢复的文件' }).waitFor()
+    assert.match(await dialog.textContent(), /删除后无法恢复。.*写入前的备份.*不能再撤销/)
     if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-delete.png` })
     const box = await dialog.getByRole('button', { name: '删除', exact: true }).boundingBox()
     assert.ok(box.y + box.height <= 560)
@@ -384,6 +535,67 @@ export default function register({ check, open, visit }) {
     assert.equal(await choices.getByRole('radio', { checked: true }).count(), 1)
   })
 
+  check('undo from the menu lists each outcome and only proceeds on confirmation, including a retry', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await openGroupChat('6已采用')
+    async function requestUndo() {
+      await page.locator('.group-chat-row', { hasText: '花店官网' }).hover()
+      await page.getByRole('button', { name: '更多，花店官网', exact: true }).click()
+      await page.getByRole('menuitem', { name: '撤销上次写入' }).click()
+    }
+    const dialog = page.getByRole('dialog')
+    const confirm = dialog.getByRole('button', { name: '确认撤销', exact: true })
+    await requestUndo()
+    assert.equal(await dialog.count(), 1, 'the first click must only open a preview')
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), '取消')
+    assert.match(await dialog.textContent(), /“花店”/)
+    for (const [action, path] of [['改回写入前', 'index.html'], ['永久删除', '订花.html'], ['保留当前版本', '门头.jpg'], ['暂时无法处理', '价目表.xlsx']]) {
+      const section = dialog.getByRole('group', { name: action, exact: true })
+      assert.equal(await section.getByText(path, { exact: true }).count(), 1, action)
+    }
+    assert.match(await dialog.textContent(), /永久删除.*不进回收站/)
+    assert.equal(await page.locator('.group-chat-card.featured').count(), 1)
+    if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-confirm-undo.png` })
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal(await page.locator('.group-chat-card.featured').count(), 1)
+    await requestUndo()
+    await confirm.click()
+    await dialog.getByRole('heading', { name: '已撤销 2 个文件，2 个未撤销' }).waitFor()
+    await dialog.getByRole('button', { name: '重试' }).click()
+    await confirm.waitFor()
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), '取消')
+    assert.equal(await dialog.getByText('价目表.xlsx', { exact: true }).count(), 1)
+    assert.equal(await dialog.getByText('订花.html', { exact: true }).count(), 0)
+    await confirm.click()
+    await dialog.waitFor({ state: 'detached' })
+  })
+
+  check('undo from the saved notification keeps long file names readable and actions in reach', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await openGroupChat('5已完成')
+    await page.evaluate(async () => {
+      const { sampleUndoFiles } = await import('/xingmang/panels/preview/pages/group-chat.tsx')
+      const restore = Array.from({ length: 40 }, (_, index) => `页面/第 ${index + 1} 页.html`)
+      restore[0] = `页面/${'花店 & 送花指南'.repeat(12)}\u202e.html`
+      Object.assign(sampleUndoFiles, { restore })
+    })
+    await page.getByRole('button', { name: '采用此版本', exact: true }).first().click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByRole('button', { name: '写入', exact: true }).click()
+    await page.locator('.xm-toast').getByRole('button', { name: '撤销', exact: true }).click()
+    await dialog.getByRole('heading', { name: '撤销“花店官网”的上次写入？' }).waitFor()
+    const files = dialog.getByRole('group', { name: '撤销涉及的文件' })
+    assert.ok((await files.textContent()).includes(`页面/${'花店 & 送花指南'.repeat(12)}\\u202e.html`))
+    assert.equal(await files.evaluate((element) => element.scrollHeight > element.clientHeight && element.scrollWidth <= element.clientWidth), true)
+    await files.getByText('页面/第 40 页.html', { exact: true }).scrollIntoViewIfNeeded()
+    const confirm = await dialog.getByRole('button', { name: '确认撤销' }).boundingBox()
+    assert.ok(confirm && confirm.y >= 0 && confirm.y + confirm.height <= 560)
+    await dialog.getByRole('button', { name: '取消' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal(await page.locator('.group-chat-card.featured').count(), 1)
+  })
+
   check('deleting a group says how much goes away and which versions were never adopted', async (page) => {
     await openGroupChat('6已采用')
     await page.locator('.group-chat-row', { hasText: '花店官网' }).hover()
@@ -391,6 +603,8 @@ export default function register({ check, open, visit }) {
     await page.getByRole('menuitem', { name: '删除' }).click()
     const dialog = page.getByRole('dialog', { name: '删除“花店官网”' })
     assert.match(await dialog.textContent(), /释放 640 MB。已采用到项目的文件不受影响。.*DeepSeek 版本 1Claude Code 版本 1/)
+    assert.match(await dialog.textContent(), /删除后无法恢复。.*写入前的备份.*不能再撤销/)
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), '取消')
     await dialog.getByRole('button', { name: '删除', exact: true }).click()
     await dialog.waitFor({ state: 'detached' })
     assert.equal(await page.locator('.group-chat-row', { hasText: '花店官网' }).count(), 0)

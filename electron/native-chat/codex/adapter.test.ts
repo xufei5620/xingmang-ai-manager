@@ -54,6 +54,7 @@ async function startMockResponsesUpstream(
 
 function makeAdapterForScenario(options: {
   scenario: FakeCodexScenario
+  workspaceNotice?: string
   platform?: NodeJS.Platform
   userHome?: string
   codexHome?: string
@@ -82,6 +83,7 @@ function makeAdapterForScenario(options: {
 
   const adapter = createCodexNativeChatAdapter({
     userHome,
+    workspaceNotice: options.workspaceNotice,
     isPackaged: true,
     ...(options.platform ? { platform: options.platform, detachedProcessGroup: false } : {}),
     askBeforeEveryWrite: options.askBeforeEveryWrite,
@@ -414,6 +416,27 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
       expect(JSON.stringify(events)).not.toContain('-Encoding UTF8')
       expect(fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8')).toBe(config)
       expect(fs.readFileSync(path.join(codexHome, 'AGENTS.md'), 'utf8')).toBe('用中文回答')
+    } finally {
+      await adapter.close()
+    }
+  })
+
+  it.each(['win32', 'darwin', 'linux'] as const)('keeps the shared workspace notice in application context on %s', async platform => {
+    const workspaceNotice = '测试用共用目录说明'
+    const projectFolder = fs.realpathSync.native(trackTempDir('xm-codex-shared-'))
+    const { adapter, logFile } = makeAdapterForScenario({ platform, workspaceNotice, windowsExecutionMode: 'same-user', scenario: {} })
+    const text = '新建一份报告'
+    try {
+      const { nativeSessionId } = await adapter.openOrResumeSession({ projectFolder, modelId: 'gpt-5', permissionMode: 'ask' })
+      await adapter.sendMessage({ nativeSessionId, requestId: 'write', text, permissionMode: 'ask' })
+      const logs = readJsonLines(logFile)
+      const turn = logs.find(line => line.type === 'turn/start')?.params
+      expect(turn).toMatchObject({
+        input: [{ type: 'text', text, text_elements: [] }],
+        additionalContext: { xingmang_shared_workspace: { kind: 'application', value: workspaceNotice } },
+      })
+      expect(JSON.stringify(turn).includes('-Encoding UTF8')).toBe(platform === 'win32')
+      expect(JSON.stringify(logs.filter(line => line.type !== 'turn/start'))).not.toContain(workspaceNotice)
     } finally {
       await adapter.close()
     }

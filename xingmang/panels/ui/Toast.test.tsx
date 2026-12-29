@@ -5,6 +5,15 @@ import { createToastQueue, dismissToast, emptyToastLine, readingMilliseconds, re
 const longName = `${'第三季度各门店销售明细汇总'.repeat(8)}.xlsx`
 
 describe('Toast', () => {
+  it('keeps undo beside a stop action on the same adoption notice', () => {
+    const stop = { text: '已保存', actionLabel: '停下其他 AI', onAction: () => undefined }
+    const both = { ...stop, secondaryAction: { label: '撤销', onAction: () => undefined } }
+    const html = renderToStaticMarkup(<Toast message={both} onDismiss={() => undefined} />)
+    expect(html).toContain('>停下其他 AI</button>')
+    expect(html).toContain('>撤销</button>')
+    expect(readingMilliseconds(both)).toBeGreaterThan(readingMilliseconds(stop))
+  })
+
   it('shortens the middle of a long file name, so its ending and the reason stay readable', () => {
     expect(shortenQuotedNames(`“${longName}”超过 512 KB。请将文件放入项目文件夹，再让 AI 读取。`))
       .toBe('“第三季度各门店销售明细汇总第三季度各门店销售明细…店销售明细汇总.xlsx”超过 512 KB。请将文件放入项目文件夹，再让 AI 读取。')

@@ -32,11 +32,12 @@ vi.mock('../../tool-installation', async (importOriginal) => ({
 type AssertEqual<A, B> =
   (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : never
 
-// The tools keep neither of the two fields left out here. The service adds them from its own records.
-const _verifyMessageParity: AssertEqual<HistoryMessageRecord, Omit<ChatMessageRecord, 'question' | 'requestSent'>> = true
+// Only the service can add local questions, dispatch evidence and missing-turn notices.
+const _verifyMessageParity: AssertEqual<HistoryMessageRecord, Omit<ChatMessageRecord, 'question' | 'requestSent' | 'historyMissing'>> = true
+const _verifyMissingFlag: AssertEqual<Pick<ChatMessageRecord, 'historyMissing'>, { readonly historyMissing?: true }> = true
 const _verifyActivityParity: AssertEqual<HistoryActivityRecord, ChatActivityRecord> = true
 const _verifyFileChangesParity: AssertEqual<HistoryTurnFileChanges, ChatTurnFileChanges> = true
-void [_verifyMessageParity, _verifyActivityParity, _verifyFileChangesParity]
+void [_verifyMessageParity, _verifyMissingFlag, _verifyActivityParity, _verifyFileChangesParity]
 
 const CLAUDE_ID = '11111111-2222-4333-8444-555555555555'
 const CODEX_ID = '01a2b1e2-d526-74f2-8170-0226e6808521'

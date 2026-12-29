@@ -5,6 +5,7 @@ import type {
   GroupChatFolderInput,
   GroupChatFolderInspection,
   GroupChatMemberOption,
+  GroupChatUndoInput,
   GroupChatVersionFile,
   GroupChatVersionRef,
   GroupChatView,
@@ -94,8 +95,9 @@ export interface GroupChatStore extends Observable<GroupChatStoreState> {
   previewAdoption(groupId: string, version: GroupChatVersionRef, destination?: Destination): Promise<void>
   browseDestination(groupId: string, version: GroupChatVersionRef): Promise<void>
   adopt(input: GroupChatAdoptInput): Promise<void>
-  /** earlierFolder：恢复另存以前那个文件夹，不撤销现在这个。 */
+  /** 菜单和通知只打开清单。有横条的重试只处理上次没完成的那一笔。 */
   undo(groupId: string, notice?: UndoNotice): Promise<void>
+  confirmUndo(previewId: string): Promise<void>
   keepAsIs(groupId: string, noticeId: string): Promise<void>
   /** 撤销结果窗口里，留着没动的那个文件。 */
   showKept(groupId: string, relativePath: string): Promise<void>
@@ -166,6 +168,8 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
     rounds: {},
   })
   let disposed = false
+  // “停下其他 AI”和“撤销”要靠这一页去做。离开群聊时连提示一起收走，不能留着按钮却什么也没做。
+  const leaving = new AbortController()
   let loads = 0
   let inspections = 0
   /** 正在交出去的动作。同一件事没回来以前再点不算。 */
@@ -365,6 +369,48 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
     return result.data.folderId
   }
 
+  async function previewUndo(groupId: string): Promise<void> {
+    const mine = visit
+    const previous = store.getState().dialog
+    const result = await ask(() => domain.previewUndo({ groupId }), '撤销清单读取失败，请重试')
+    const { groups, dialog } = store.getState()
+    const group = groups.find((item) => item.groupId === groupId)
+    if (result && group && mine === visit && dialog === previous) {
+      set({ dialog: { kind: 'confirm-undo', title: group.title, preview: result.data } })
+    }
+  }
+
+  async function applyUndo(groupId: string, choice: { previewId: string } | { notice: UndoNotice }): Promise<void> {
+    const notice = 'notice' in choice ? choice.notice : undefined
+    const earlierFolder = notice?.earlierFolder === true
+    const input: GroupChatUndoInput = 'previewId' in choice
+      ? { groupId, previewId: choice.previewId }
+      : { groupId, ...(earlierFolder ? { earlierFolder } : {}), notice: { noticeId: choice.notice.noticeId, reason: choice.notice.reason } }
+    let expired = false
+    const result = await ask(() => domain.undoAdoption(input), notice ? '恢复失败，请重试' : '撤销失败，请重试', (code) => {
+      expired = code === 'PREVIEW_EXPIRED'
+      return false
+    })
+    if (!result) {
+      const { dialog } = store.getState()
+      if ('previewId' in choice && dialog?.kind === 'confirm-undo' && dialog.preview.previewId === choice.previewId) {
+        set({ dialog: null })
+        if (expired) await previewUndo(groupId)
+      }
+      return
+    }
+    const { restored, kept, blocked, group } = result.data
+    place(group)
+    // 全都恢复了就说一声，有没动的才摆出来给客户看是哪几个。
+    const clean = kept.length === 0 && blocked.length === 0
+    const waiting = listUnrestored(group).find((item) => item.earlierFolder === earlierFolder)
+    set({ dialog: clean ? null : { kind: 'undo', groupId, restored, kept, blocked, ...(waiting ? { notice: toUndoNotice(waiting) } : {}) } })
+    if (!clean) return
+    if (restored > 0) notify({ text: notice ? `已将 ${restored} 个文件改回写入前的内容` : `已撤销，恢复了 ${restored} 个文件` })
+    else if (!waiting) notify({ text: '没有需要改回的文件' })
+    else if (!notice) notify({ text: '上次写入未完成，请先处理页面上方的提示' })
+  }
+
   const api: GroupChatStore = {
     getState: store.getState,
     setState: store.setState,
@@ -408,6 +454,7 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
 
     dispose() {
       disposed = true
+      leaving.abort()
       invalidateReads()
       unsubscribe()
       if (keeper.pendingStart?.finish === finishStart) delete keeper.pendingStart.finish
@@ -577,26 +624,31 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       place(result.data)
       set({ dialog: null })
       const name = members.find((member) => member.providerId === providerId)?.displayName ?? 'AI'
-      notify({ text: `已将 ${name} 的版本保存到“${folderName}”`, actionLabel: '撤销', onAction: () => void api.undo(groupId) })
+      const text = `已将 ${name} 的版本保存到“${folderName}”`
+      const afterAdoption = result.data.adoption?.stopOthersId
+      const undo = () => void api.undo(groupId)
+      if (afterAdoption) {
+        notify({
+          text, signal: leaving.signal, actionLabel: '停下其他 AI', secondaryAction: { label: '撤销', onAction: undo },
+          onAction: () => void once(`stop-peers/${groupId}/${afterAdoption}`, async () => {
+            const stopped = await ask(() => domain.stop({ groupId, afterAdoption }), '停止失败，请重试')
+            if (!stopped) return
+            place(stopped.data.group)
+            if (stopped.data.unconfirmed.length) notify({ text: '还有 AI 未确认停止，请在对应卡片上再次停止' })
+          }, false),
+        })
+      } else {
+        notify({ text, signal: leaving.signal, actionLabel: '撤销', onAction: undo })
+      }
       void readProjects()
     }),
 
-    undo: (groupId, notice) => once('undo', async () => {
-      const earlierFolder = notice?.earlierFolder === true
-      const seen = notice && { noticeId: notice.noticeId, reason: notice.reason }
-      const result = await ask(() => domain.undoAdoption({ groupId, ...(earlierFolder ? { earlierFolder } : {}), ...(seen ? { notice: seen } : {}) }), notice ? '恢复失败，请重试' : '撤销失败，请重试')
-      if (!result) return
-      const { restored, kept, blocked, group } = result.data
-      place(group)
-      // 全都恢复了就说一声，有没动的才摆出来给客户看是哪几个。
-      const clean = kept.length === 0 && blocked.length === 0
-      const waiting = listUnrestored(group).find((item) => item.earlierFolder === earlierFolder)
-      set({ dialog: clean ? null : { kind: 'undo', groupId, restored, kept, blocked, ...(waiting ? { notice: toUndoNotice(waiting) } : {}) } })
-      if (!clean) return
-      if (restored > 0) notify({ text: notice ? `已将 ${restored} 个文件改回写入前的内容` : `已撤销，恢复了 ${restored} 个文件` })
-      // 还要客户定的，横条已经换了说法。从菜单点撤销的没看着横条，提醒一句。
-      else if (!waiting) notify({ text: '没有需要改回的文件' })
-      else if (!notice) notify({ text: '上次写入未完成，请先处理页面上方的提示' })
+    undo: (groupId, notice) => once('undo', () => notice ? applyUndo(groupId, { notice }) : previewUndo(groupId)),
+
+    confirmUndo: (previewId) => once('undo', async () => {
+      const { dialog } = store.getState()
+      if (dialog?.kind !== 'confirm-undo' || dialog.preview.previewId !== previewId) return
+      await applyUndo(dialog.preview.groupId, { previewId })
     }),
 
     keepAsIs: (groupId, keepNoticeId) => once('undo', async () => {

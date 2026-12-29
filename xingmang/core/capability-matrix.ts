@@ -956,7 +956,7 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
     methods: [
       'listFolders', 'chooseFolder', 'chooseImages', 'showInFolder', 'getSnapshot', 'listMembers',
       'inspectFolder', 'start', 'cancelStart', 'followUp', 'resume', 'stop', 'respond', 'readAnswers', 'readRound',
-      'selectVersion', 'describeVersion', 'getPagePicture', 'previewAdoption', 'adopt', 'undoAdoption',
+      'selectVersion', 'describeVersion', 'getPagePicture', 'previewAdoption', 'adopt', 'previewUndo', 'undoAdoption',
       'previewDeletion', 'deleteGroup', 'subscribe',
     ],
     sites: { xm: 'supported', api: 'supported' },

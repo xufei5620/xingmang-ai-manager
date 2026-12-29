@@ -1,6 +1,7 @@
 import type { ChatInteractiveResponseInput } from '../../../core/chat-contract'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { ApprovalCard, PlanCard } from '../conversation/ApprovalCard'
+import { flattenStatement } from '../conversation/format'
 import { Markdown, type MarkdownActions } from '../conversation/Markdown'
 import { QuestionCard } from '../conversation/QuestionCard'
 import { logoOf, type PendingPrompt } from './group-chat-state'
@@ -13,14 +14,20 @@ interface MemberPromptProps extends MarkdownActions {
 }
 
 /** 几家同时在问时一次处理一个。换了一家或者换了一条要换 key，防误点的半秒才会重新算。 */
-export function MemberPrompt({ prompt: { member, position, total }, busy, onRespond, onStop, onOpenLink, onCopy }: MemberPromptProps) {
+export function MemberPrompt({ prompt: { member, task, position, total }, busy, onRespond, onStop, onOpenLink, onCopy }: MemberPromptProps) {
   const { pendingRequest: request, displayName, providerId } = member
   if (!request) return null
   const logo = logoOf(providerId)
+  const purpose = request.kind === 'permission' ? flattenStatement(task) : ''
   const { conversationId, requestId } = request
   return (
     <div className="group-chat-prompt" role="region" aria-label={`${displayName} 待确认`}>
-      <div className="group-chat-prompt-owner">{logo && <ProviderLogo name={logo} size={17} />}<b className="xm-spacer">{displayName}</b>{total > 1 && <small>{position} / {total}</small>}</div>
+      <div className="group-chat-prompt-owner">
+        {logo && <ProviderLogo name={logo} size={17} />}
+        <b>{displayName}</b>
+        <span className="xm-spacer" title={purpose || undefined}>{purpose}</span>
+        {total > 1 && <small>{position} / {total}</small>}
+      </div>
       {request.kind === 'permission' && (
         <ApprovalCard
           // 认不出是哪一家时没有图标可画，不能拿别家的顶替。

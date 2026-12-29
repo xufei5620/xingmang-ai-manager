@@ -6,7 +6,7 @@ import type { NativeChatHistoryPage, NativeChatHistoryReadInput } from './histor
 import { readHistoryChangeAction } from './history/transcript'
 import type { ChatQuotaReceipt, ChatSkillTurn, IndexedConversation, NativeChatIndexStore } from './service-model'
 import type { NativeChatQuestionLog } from './service-question-log'
-import { quotaFingerprint, settleStaleTurn } from './service-receipts'
+import { needsTurnMatch, quotaFingerprint, settleStaleTurn } from './service-receipts'
 import { failure, reject, ServiceFault, type ChatScope } from './service-scope'
 import type { NativeChatStream } from './service-stream'
 import { removeSkillLine } from './skill-names'
@@ -134,24 +134,40 @@ function withQuotaFailures(
   })
 }
 
-function insertNotes(messages: ChatMessageRecord[], notes: readonly ChatMessageRecord[], record?: IndexedConversation): void {
+function insertNotes(messages: ChatMessageRecord[], notes: readonly ChatMessageRecord[], record?: IndexedConversation, complete = false): void {
   if (!notes.length) return
   const last = messages.at(-1)
-  // The tool may timestamp the whole turn to the second. Its ending must
-  // stay last even on a one-message page. Only the local receipt identifies
-  // which questions belong to it, since the tool uses a different turn ID.
-  const localTurn = record?.receipts.at(-1)?.turnId
-  const ending = localTurn && last && (last.requestSent !== undefined || last.stopReason || (record?.lastStopReason && last.hasProgress))
-    ? last : undefined
-  let start = ending ? messages.findIndex(message => message.turnId === ending.turnId) : -1
+  const receipt = record?.receipts.at(-1)
+  // The tool can put the same timestamp on both answers and both questions.
+  // Use receipt order only for a complete, untrimmed, one-to-one history.
+  const turns = [...new Set(messages.map(message => message.turnId))]
+  const targets = new Map<string, string>()
+  if (complete && record && !record.retiredRequests && turns.length === record.receipts.length) {
+    record.receipts.forEach(({ turnId }, i) => targets.set(turnId, turns[i]))
+  }
+  const ending = last && (last.requestSent !== undefined || last.stopReason || needsTurnMatch(record?.lastStopReason))
+  if (record && receipt && last && ending) {
+    const native = receipt.nativeTurnDigest && turns.find(id => quotaFingerprint(record.conversationId, id) === receipt.nativeTurnDigest)
+    if (native || !receipt.nativeTurnDigest || last.historyMissing) targets.set(receipt.turnId, native || last.turnId)
+  }
   for (const note of notes) {
     let index = messages.length
     while (index > 0 && messages[index - 1].createdAt > note.createdAt) index--
-    if (ending && note.turnId === localTurn) {
-      messages.splice(Math.max(start, Math.min(index, messages.length - 1)), 0, { ...note, turnId: ending.turnId })
+    const target = targets.get(note.turnId)
+    if (target) {
+      const start = messages.findIndex(message => message.turnId === target)
+      let end = start
+      while (messages[end + 1]?.turnId === target) end++
+      // A rounded answer must stay after the note, even on a one-item page.
+      // With just the original prompt the note goes after it so retry can find it.
+      const tail = messages[end]
+      const beforeTail = (ending || tail.createdAt.slice(0, 19) === note.createdAt.slice(0, 19)) && !tail.question && tail.role !== 'user'
+      const first = messages[start].role === 'user' ? start + 1 : start
+      index = Math.max(first, Math.min(index, beforeTail ? end : end + 1))
+      messages.splice(index, 0, { ...note, turnId: target })
     } else {
       // An earlier question must not become a separate, actionable last turn.
-      if (ending) index = Math.min(index, start++)
+      if (ending && last && receipt) index = Math.min(index, messages.findIndex(message => message.turnId === last.turnId))
       messages.splice(index, 0, note)
     }
   }
@@ -168,22 +184,28 @@ function turnsBefore(messages: readonly ChatMessageRecord[], time: string): Chat
 // Codex can acknowledge a question but exit before writing it to history.
 // A separate local ending keeps the previous answer intact. With no question
 // to retry from this turn, only offer to continue, never replay the old one.
-function restoreMissingTurn(messages: ChatMessageRecord[], record: IndexedConversation): boolean {
+function restoreMissingTurn(messages: ChatMessageRecord[], record: IndexedConversation, complete: boolean): boolean {
   const last = messages.at(-1)
   const receipt = record.receipts.at(-1)
   const reason = record.lastStopReason
-  if (!last || !receipt || record.activeTurnId || record.providerId !== 'codex' || last.turnId === receipt.turnId
-    || (reason !== 'network-disconnected' && reason !== 'app-restarted')) return false
-  const recorded = last.createdAt.slice(0, 19)
+  if (!receipt || record.activeTurnId || record.providerId !== 'codex' || last?.turnId === receipt.turnId
+    || !needsTurnMatch(reason)) return false
+  const recorded = last?.createdAt.slice(0, 19)
   const interrupted = record.updatedAt.slice(0, 19)
-  // A later turn in the tool supersedes the interruption. Within one second
-  // only a native ID can distinguish two turns, even with identical prompts.
+  if (recorded && recorded > interrupted) return false
+  const turns = new Set(messages.map(message => message.turnId))
   if (receipt.nativeTurnDigest) {
-    if (recorded > interrupted || quotaFingerprint(record.conversationId, last.turnId) === receipt.nativeTurnDigest) return false
-  } else if (recorded >= interrupted || record.receipts.length < 2) return false
+    // A later answer in the tool supersedes the interruption, even in the same second.
+    for (const id of turns) if (quotaFingerprint(record.conversationId, id) === receipt.nativeTurnDigest) return false
+  } else {
+    // Older indexes have no native ID. The timestamp of an answer may be
+    // the start of its turn. Only a full history with fewer turns proves a gap.
+    if (!complete || turns.size >= record.receipts.filter(item => item.status === 'accepted').length) return false
+  }
   messages.push({
     messageId: receipt.turnId + '-end', turnId: receipt.turnId, role: 'system', content: '',
-    createdAt: record.updatedAt, status: 'stopped', stopReason: reason, hasProgress: true, requestSent: record.lastStopRequestSent,
+    createdAt: record.updatedAt, status: 'stopped', stopReason: reason, historyMissing: true,
+    hasProgress: true, requestSent: record.lastStopRequestSent,
   })
   return true
 }
@@ -261,11 +283,18 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
       return
     }
     scope.check(lease)
+    const savedNotes = await questions?.read(lease, record.conversationId) ?? []
+    scope.check(lease)
+    // Resolve ambiguous ends before slicing for display. Never read more than
+    // one bounded history page or change the page size the customer asked for.
+    const reconcile = newest && (record.receipts.length > 1 && savedNotes.length > 0
+      || record.providerId === 'codex' && needsTurnMatch(record.lastStopReason)
+      || record.providerId === 'claude' && record.lastStopReason === 'app-restarted')
     const result = await history(lease, {
       providerId: record.providerId === 'dsh' ? 'deepseek' : record.providerId, nativeSessionId: record.nativeSessionId,
       projectFolder: record.projectPath, signal, ...(room.anchor ? { beforeMessageId: room.anchor } : {}),
       // The other tools' transcript must include the question to identify a failure.
-      limit: record.providerId !== 'codex' && record.receipts.some(receipt => receipt.quota) ? 200 : limit,
+      limit: reconcile || (record.providerId !== 'codex' && record.receipts.some(receipt => receipt.quota)) ? 200 : limit,
     })
     scope.check(lease)
     // It may have been removed, or lost its session, while we were reading.
@@ -282,7 +311,7 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     const older = room.since ? turnsBefore(page.messages, room.since) : page.messages
     const from = page.hasEarlier ? page.messages[0]?.createdAt : undefined
     const until = room.messages[0]?.createdAt
-    const notes = (await questions?.read(lease, record.conversationId) ?? []).filter(note => (!from || note.createdAt >= from)
+    const notes = savedNotes.filter(note => (!from || note.createdAt >= from)
       && (!until || note.createdAt < until) && !room.messages.some(message => message.messageId === note.messageId))
     // A page can split a turn in two. Join only the continuation already read,
     // so the question at the page boundary cannot get a second ending.
@@ -292,9 +321,10 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     const joined = overlap ? [...older, ...room.messages.slice(0, overlap)] : older
     const combined = [...withQuotaFailures(joined, current, from, room.messages[overlap]?.createdAt)]
     const restoring = newest && !room.since
-    if (restoring && !restoreMissingTurn(combined, current)) explain(combined, current)
+    const complete = !page.hasEarlier && !page.incomplete
+    if (restoring && !restoreMissingTurn(combined, current, complete)) explain(combined, current)
     // Loading an earlier page can also bring in questions from the last turn.
-    insertNotes(combined, notes, !room.since && overlap === room.messages.length ? current : undefined)
+    insertNotes(combined, notes, !room.since && overlap === room.messages.length ? current : undefined, complete)
     room.messages.splice(0, overlap, ...combined)
     room.anchor = page.nextBeforeMessageId
     room.earlier = page.hasEarlier && page.nextBeforeMessageId ? 'more' : 'none'

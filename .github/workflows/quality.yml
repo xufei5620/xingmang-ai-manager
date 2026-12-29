@@ -226,8 +226,10 @@ jobs:
           # and the third was cut off after 89 passing tests, so there were ten.
           # On #2758 they took 7 to 10 minutes and the second was cut off after
           # 77 passing tests, so there were fourteen. There the slowest took
-          # 7.9, and the next batch adds more, so there are sixteen. When a
-          # share nears 10, deal to another rather than raising the number.
+          # 7.9, and the next batch adds more, so there were sixteen. On #2763
+          # one took 9:59 and was then cut off after 70 passing tests, so there
+          # are twenty-four. When a share nears 10, deal to another rather than
+          # raising the number.
           - shard: node
             command: npm run test:scripts
             timeout: 10
@@ -278,6 +280,30 @@ jobs:
             timeout: 10
           - shard: node-browser-16
             command: npm run test:browser:16
+            timeout: 10
+          - shard: node-browser-17
+            command: npm run test:browser:17
+            timeout: 10
+          - shard: node-browser-18
+            command: npm run test:browser:18
+            timeout: 10
+          - shard: node-browser-19
+            command: npm run test:browser:19
+            timeout: 10
+          - shard: node-browser-20
+            command: npm run test:browser:20
+            timeout: 10
+          - shard: node-browser-21
+            command: npm run test:browser:21
+            timeout: 10
+          - shard: node-browser-22
+            command: npm run test:browser:22
+            timeout: 10
+          - shard: node-browser-23
+            command: npm run test:browser:23
+            timeout: 10
+          - shard: node-browser-24
+            command: npm run test:browser:24
             timeout: 10
           # test:v2's browser half stays on the shipping platform, split below;
           # the legacy test:ui suites live in linux-test, because they assert
@@ -866,28 +892,28 @@ jobs:
         include:
           - shard: 1
             command: npm run test:vitest -- --shard=1/8
-            browser: npm run test:browser:1 && npm run test:browser:2
+            browser: npm run test:browser:1 && npm run test:browser:2 && npm run test:browser:17
           - shard: 2
             command: npm run test:vitest -- --shard=2/8
-            browser: npm run test:browser:3 && npm run test:browser:4
+            browser: npm run test:browser:3 && npm run test:browser:4 && npm run test:browser:18
           - shard: 3
             command: npm run test:vitest -- --shard=3/8
-            browser: npm run test:browser:5 && npm run test:browser:6
+            browser: npm run test:browser:5 && npm run test:browser:6 && npm run test:browser:19
           - shard: 4
             command: npm run test:vitest -- --shard=4/8
-            browser: npm run test:browser:7 && npm run test:browser:8
+            browser: npm run test:browser:7 && npm run test:browser:8 && npm run test:browser:20
           - shard: 5
             command: npm run test:vitest -- --shard=5/8
-            browser: npm run test:browser:9 && npm run test:browser:10
+            browser: npm run test:browser:9 && npm run test:browser:10 && npm run test:browser:21
           - shard: 6
             command: npm run test:vitest -- --shard=6/8
-            browser: npm run test:browser:11 && npm run test:browser:12
+            browser: npm run test:browser:11 && npm run test:browser:12 && npm run test:browser:22
           - shard: 7
             command: npm run test:vitest -- --shard=7/8
-            browser: npm run test:browser:13 && npm run test:browser:14
+            browser: npm run test:browser:13 && npm run test:browser:14 && npm run test:browser:23
           - shard: 8
             command: npm run test:vitest -- --shard=8/8
-            browser: npm run test:browser:15 && npm run test:browser:16
+            browser: npm run test:browser:15 && npm run test:browser:16 && npm run test:browser:24
     name: macos-vitest (${{ matrix.shard }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1312,13 +1338,13 @@ jobs:
           # pages outgrew it. Two runners took seven shares each until one was
           # cut off at 30 minutes with every test green (#2758).
           - shard: node-1
-            command: npm run test:browser:1 && npm run test:browser:5 && npm run test:browser:9 && npm run test:browser:13
+            command: npm run test:browser:1 && npm run test:browser:5 && npm run test:browser:9 && npm run test:browser:13 && npm run test:browser:17 && npm run test:browser:21
           - shard: node-2
-            command: npm run test:browser:2 && npm run test:browser:6 && npm run test:browser:10 && npm run test:browser:14
+            command: npm run test:browser:2 && npm run test:browser:6 && npm run test:browser:10 && npm run test:browser:14 && npm run test:browser:18 && npm run test:browser:22
           - shard: node-3
-            command: npm run test:browser:3 && npm run test:browser:7 && npm run test:browser:11 && npm run test:browser:15
+            command: npm run test:browser:3 && npm run test:browser:7 && npm run test:browser:11 && npm run test:browser:15 && npm run test:browser:19 && npm run test:browser:23
           - shard: node-4
-            command: npm run test:browser:4 && npm run test:browser:8 && npm run test:browser:12 && npm run test:browser:16
+            command: npm run test:browser:4 && npm run test:browser:8 && npm run test:browser:12 && npm run test:browser:16 && npm run test:browser:20 && npm run test:browser:24
     name: linux-renderer-v2-browser (${{ matrix.shard }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

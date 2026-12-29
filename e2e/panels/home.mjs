@@ -21,6 +21,35 @@ export default function register({ check, open, visit }) {
     await page.keyboard.press('Escape')
   }
 
+  check('the work folder menu explains the default and keeps an explicit choice until it is cleared', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await open('菜单_添加内容')
+    const workingFolder = page.getByRole('menuitem', { name: '工作文件夹' })
+    const add = page.getByRole('button', { name: '添加内容' })
+    const option = page.getByRole('menuitem', { name: '默认文件夹', exact: true })
+    assert.equal(await workingFolder.locator('.xm-menu-hint').textContent(), '默认文件夹')
+    await workingFolder.click()
+    assert.equal(await option.getAttribute('aria-current'), 'true')
+    const note = option.locator('small')
+    assert.equal(await note.textContent(), '没选文件夹的对话都放在这里')
+    assert.equal(await option.getAttribute('aria-describedby'), await note.getAttribute('id'))
+    assert.equal(await note.evaluate((element) => {
+      const row = element.closest('button')
+      const check = row.querySelector('.xm-menu-check').getBoundingClientRect()
+      const range = document.createRange()
+      range.selectNodeContents(element)
+      return [...range.getClientRects()].every((rect) => rect.right <= check.left && rect.bottom <= row.getBoundingClientRect().bottom)
+    }), true)
+    await page.getByRole('menuitem', { name: '陶艺课预约', exact: true }).click()
+    await add.click()
+    assert.equal(await workingFolder.locator('.xm-menu-hint').textContent(), '陶艺课预约')
+    await workingFolder.click()
+    assert.equal(await option.getAttribute('aria-current'), null)
+    await option.click()
+    await add.click()
+    assert.equal(await workingFolder.locator('.xm-menu-hint').textContent(), '默认文件夹')
+  })
+
   check('the whole description of a Codex permission stays inside the menu', async (page) => {
     await open('菜单_模型')
     await page.keyboard.press('Escape')

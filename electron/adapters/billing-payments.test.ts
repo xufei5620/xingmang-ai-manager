@@ -158,15 +158,29 @@ describe('payment confirmation across the final order boundary', () => {
     f.adapter.dispose()
   })
 
-  it('leaves the paid and credited amounts of a Stripe top-up to its own page', async () => {
-    const f = fixture()
+  it.each([false, true])('leaves the paid and credited amounts of a Stripe top-up to its own page (discounted: %s)', async discounted => {
+    const store = memoryStore()
+    const f = fixture(store)
     f.info.stripeTopupEnabled = true
+    if (discounted) f.info.discounts['10'] = 0.8
     f.info.paymentMethods.push({ name: 'Stripe', type: 'stripe', provider: 'stripe', color: null, icon: '', minTopup: 1 })
     f.client.createTopupPayment.mockResolvedValueOnce({ kind: 'url', url: 'https://checkout.stripe.com/c/pay/cs', tradeNo: 'order-1', expiresAt: null } as never)
     await f.adapter.service.topup.quoteTopupAmount({ amount: 10 })
     expect(await f.adapter.service.topup.createTopupPayment({ amount: 10, paymentMethod: 'stripe' })).toMatchObject({ ok: true })
-    expect(await f.payments.getCurrent()).toMatchObject({ data: { tradeNo: 'order-1', stage: 'waiting', payable: null, creditedUsd: null } })
+    const order = { tradeNo: 'order-1', methodType: 'stripe', payable: null, creditedUsd: null }
+    const current = await f.payments.getCurrent()
+    expect(current).toMatchObject({ ok: true, data: { ...order, stage: 'waiting' } })
+    expect(current.ok && current.data).not.toHaveProperty('bonusUsd')
+    const [saved] = await store.read({ siteId: 'xm', userId: 3 })
+    expect(saved).toMatchObject(order)
+    expect(saved).not.toHaveProperty('bonusUsd')
     f.adapter.dispose()
+
+    const after = fixture(store)
+    const restored = await after.payments.getCurrent()
+    expect(restored).toMatchObject({ ok: true, data: order })
+    expect(restored.ok && restored.data).not.toHaveProperty('bonusUsd')
+    after.adapter.dispose()
   })
 
   it('requires the customer to see a completed order before starting any more price or plan reads', async () => {

@@ -151,6 +151,16 @@ describe('kept JSON recovery', () => {
     }), { numRuns: 12 })
   })
 
+  it('uses the same safe integer rule for complete numeric version tokens before broken prompt text', () => {
+    for (const token of ['2.0', '2e0', '0.2e+1', '20E-1', '2.5', '1e0', '2e999', '9007199254740992.0']) {
+      const header = '{ "version": ' + token + ', "text":'
+      expect(promptsFormat.read(header + '"\\q"}').state).toBe(promptsFormat.read(header + '"x"}').state)
+    }
+    for (const token of ['2.', '2.e0', '.2e1', '02.0', '+2', '2e-', '2e0x', '0x2']) {
+      expect(promptsFormat.read('{"version":' + token + ',').state).toBe('damaged')
+    }
+  })
+
   it('does not infer a newer prompt version from a nested, partial or invalid header', () => {
     for (const header of ['{"meta":{"version":2}', '{"version":2', '{"version":1,', '{"version":2.5,', '{"version":"2",',
       '{"version":02,', '{"version":9007199254740992,', '{"text":"\\"version\\":2,']) {

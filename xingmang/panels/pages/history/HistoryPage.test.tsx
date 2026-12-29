@@ -40,6 +40,17 @@ describe('empty history', () => {
 })
 
 describe('history rows', () => {
+  it('keeps the rows and offers a page retry instead of a spinner when more could not be read', () => {
+    const ignore = () => undefined
+    const actions = { onOpen: ignore, onNewConversation: ignore, onReload: ignore, onLoadMore: ignore }
+    const markup = renderToStaticMarkup(<HistoryPage state={{ status: 'ready', entries: [entry], hasMore: true, loadMoreFailed: true }} actions={actions} />)
+    expect(markup).toContain('整理报价单')
+    expect(markup).toContain('读取失败')
+    expect(markup).toContain('>重试</button>')
+    expect(markup).not.toContain('正在读取更早的对话')
+    expect(markup).not.toContain('重新开始')
+  })
+
   it('offers the row menu only for entries the conversation service owns', () => {
     expect(render([entry])).toContain('整理报价单，更多')
     const teamwork = render([{ ...entry, menu: false }])

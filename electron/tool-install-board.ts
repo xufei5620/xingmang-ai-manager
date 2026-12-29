@@ -36,7 +36,7 @@ export interface ToolInstallEntry extends ToolInstallProgress {
 export interface ToolInstallRun {
   report(change: Partial<ToolInstallProgress>): void
   /** 有结果了：装好、没装成、取消都算。叫几次都行。不给 `installed` 就当是装好了。 */
-  finish(installed?: boolean, failure?: ToolInstallFailure): void
+  finish(installed?: boolean, failure?: AgentToolFailure): void
 }
 
 /** 「AI 智能体」那一页没装成的原因。只留在内存里：那一页的那句话也是这样，重开软件就没有了。 */
@@ -54,12 +54,14 @@ export interface ToolInstallBoard {
   /** 不在准备时给 null。不进记录：没开始装的，退出就算了。 */
   preparing(id: AgentToolId): ToolInstallPreparation | null
   prepare(id: AgentToolId, state: ToolInstallPreparation | null): void
+  /** 首页还没进安装队列就发现装不了，不记成上次没装完。 */
+  failPreparation(id: AgentToolId, failure: AgentToolFailure): void
   /** 上次退出软件时还没装完，这次也还没再装过。 */
   interrupted(id: AgentToolId): boolean
   /** 客户明确点过取消。和退出时没装完分开记。 */
   deepSeekCancelled(): boolean
-  /** 上一次没装成、还没再装过，是什么原因。取消的不算。 */
-  failure(id: AgentToolId): ToolInstallFailure | null
+  /** 只跟随另一页的失败，自己发起的仍由原页面决定重试入口。取消的不算。 */
+  failure(id: AgentToolId, from?: ToolInstallPage): AgentToolFailure | null
   /** 那一页把那句失败收掉了（客户点了「重新检测」）。 */
   clearFailure(id: AgentToolId): void
   /** 已经装着了，或者又开始装了：不用再提上次。 */
@@ -101,7 +103,7 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
   const preparations = new Map<AgentToolId, ToolInstallPreparation>()
   const initial = readInstalls(options.filePath)
   const leftovers = new Set(initial.tools)
-  const failures = new Map<AgentToolId, ToolInstallFailure>()
+  const failures = new Map<AgentToolId, { page: ToolInstallPage; failure: AgentToolFailure }>()
   let deepSeekCancelled = initial.deepSeekCancelled
   let deepSeekRun = 0
   const listeners = new Set<(id: AgentToolId, stopped: boolean) => void>()
@@ -160,7 +162,7 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
         finish(installed = true, failure) {
           if (running.get(id) !== held) return
           running.delete(id)
-          if (!installed && failure) failures.set(id, failure)
+          if (!installed && failure) failures.set(id, { page, failure })
           if (installed && id === 'deepseek') {
             deepSeekRun += 1
             deepSeekCancelled = false
@@ -189,9 +191,17 @@ export function createToolInstallBoard(options: ToolInstallBoardOptions): ToolIn
       else preparations.delete(id)
       announce(id)
     },
+    failPreparation(id, failure) {
+      if (running.has(id) || !preparations.delete(id)) return
+      failures.set(id, { page: 'home', failure })
+      announce(id, true)
+    },
     interrupted: (id) => leftovers.has(id) && !running.has(id),
     deepSeekCancelled: () => deepSeekCancelled,
-    failure: (id) => failures.get(id) ?? null,
+    failure(id, from) {
+      const last = failures.get(id)
+      return last && (!from || last.page === from) ? last.failure : null
+    },
     clearFailure(id) {
       if (failures.delete(id)) announce(id)
     },

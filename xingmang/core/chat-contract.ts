@@ -789,6 +789,8 @@ export interface ChatMessageRecord {
   /** 该轮消息附带的文件改动清单，与同类轮次结束事件携带的是同一份数据。 */
   readonly fileChanges?: ChatTurnFileChanges
   readonly stopReason?: ChatTurnStopReason
+  /** 本轮记录未能从工具读回。只能手动继续，不能把防重发标记当作内容已找回。 */
+  readonly historyMissing?: true
   /** 该轮结束前是否已产生实质进展（做过一步或出过任意字含思考）；老记录缺省时界面按 `true` 处理。 */
   readonly hasProgress?: boolean
   /** 中止或失败之前，这一轮有没有发出过请求；为 `true` 时可能已经扣费，再发一次要先告诉客户。 */

@@ -38,6 +38,7 @@ export type {
   GroupChatStartInput,
   GroupChatStopInput,
   GroupChatUndoInput,
+  GroupChatUndoPreview,
   GroupChatVersionDetail,
   GroupChatVersionFile,
   GroupChatVersionInput,

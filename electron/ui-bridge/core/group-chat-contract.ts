@@ -136,6 +136,8 @@ export interface GroupChatMemberView {
 export interface GroupChatAdoptionView {
   readonly providerId: string
   readonly version: number
+  /** 只有采用时同轮的其他成员还没做完才有。 */
+  readonly stopOthersId?: string
 }
 
 /** 客户说的一句话，和它问了哪几家。 */
@@ -291,8 +293,10 @@ export interface GroupChatResumeInput {
 
 export interface GroupChatStopInput {
   readonly groupId: string
-  /** 不写就是全部停止。 */
+  /** 两项都没写才是全部停止。 */
   readonly providerId?: string
+  /** 只停这次采用时还没做完的同轮任务，不能跟 providerId 一起用。 */
+  readonly afterAdoption?: string
 }
 
 export interface GroupChatStopResult {
@@ -377,7 +381,19 @@ export interface GroupChatAdoptInput {
   readonly deletePaths?: readonly string[]
 }
 
+/** 主进程核对写入记录和项目后给出的相对路径。已经恢复的文件不列出。 */
+export interface GroupChatUndoPreview extends GroupChatGroupInput {
+  readonly previewId: string
+  readonly folderName: string
+  readonly restore: readonly string[]
+  readonly remove: readonly string[]
+  readonly kept: readonly string[]
+  readonly blocked: readonly string[]
+}
+
 export interface GroupChatUndoInput extends GroupChatGroupInput {
+  /** 撤销已完成的写入必须带这一份预览的编号。处理未完成写入的提示时不带。 */
+  readonly previewId?: string
   /** 恢复 GroupChatView.earlierFolder 写着的那个文件夹，不撤销现在这个。 */
   readonly earlierFolder?: true
   /**
@@ -453,6 +469,7 @@ export interface GroupChatDomainService {
   getPagePicture(input: GroupChatPagePictureInput): Promise<UiResult<GroupChatPagePicture | null, GroupChatErrorCode>>
   previewAdoption(input: GroupChatPreviewAdoptionInput): Promise<UiResult<GroupChatAdoptionPreview, GroupChatErrorCode>>
   adopt(input: GroupChatAdoptInput): Promise<UiResult<GroupChatView, GroupChatErrorCode>>
+  previewUndo(input: GroupChatGroupInput): Promise<UiResult<GroupChatUndoPreview, GroupChatErrorCode>>
   undoAdoption(input: GroupChatUndoInput): Promise<UiResult<GroupChatUndoResult, GroupChatErrorCode>>
   previewDeletion(input: GroupChatGroupInput): Promise<UiResult<GroupChatDeletionPreview, GroupChatErrorCode>>
   deleteGroup(input: GroupChatGroupInput): Promise<UiResult<{ readonly groupId: string }, GroupChatErrorCode>>

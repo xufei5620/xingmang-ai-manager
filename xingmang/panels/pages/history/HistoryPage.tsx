@@ -18,15 +18,15 @@ export type HistoryState =
   | { status: 'loading' }
   /** `canStartOver`：记录坏了，重新读多少次都一样，只能留着旧的重新开始。 */
   | { status: 'failed'; canStartOver?: boolean }
-  | { status: 'ready'; entries: ReadonlyArray<HistoryEntry>; hasMore?: boolean }
+  | { status: 'ready'; entries: ReadonlyArray<HistoryEntry>; hasMore?: boolean; loadMoreFailed?: boolean }
 
 export interface HistoryPageActions {
   onOpen(id: string): void
   onNewConversation(): void
   onReload(): void
   onStartOver?(): void
-  /** 快翻到底时会叫，读的时候不会重复叫。 */
-  onLoadMore?(): void
+  /** 快翻到底时自动读，失败后只在客户点重试时再读。 */
+  onLoadMore?(source: 'auto' | 'retry'): void
   /** 下面几样没给的不显示。 */
   onRename?(id: string, title: string): void
   onPin?(id: string, pinned: boolean): void
@@ -199,7 +199,8 @@ export function HistoryPage({ state, loadingMore = false, actions, now = () => n
   if (entries && providerId !== undefined && !providers.some(({ id }) => id === providerId)) setProviderId(undefined)
   const shown = useMemo(() => entries && selectEntries(entries, { filter, providerId, text }), [entries, filter, providerId, text])
   const hasMore = state.status === 'ready' && Boolean(state.hasMore)
-  useLoadMore(end, hasMore && !loadingMore, actions.onLoadMore)
+  const loadMoreFailed = state.status === 'ready' && state.loadMoreFailed
+  useLoadMore(end, hasMore && !loadingMore && !loadMoreFailed, () => actions.onLoadMore?.('auto'))
   const current = now()
   const beingRemoved = removing && (entries?.find(({ id }) => id === removing.id) ?? removing)
 
@@ -231,7 +232,9 @@ export function HistoryPage({ state, loadingMore = false, actions, now = () => n
                   : !hasMore && <Empty label={text.trim() ? '未找到相关对话' : emptyLabels[filter]} onStart={!text.trim() && filter === 'all' ? actions.onNewConversation : undefined} />}
               </div>
             )}
-            {hasMore && <div ref={end} className="history-loading" role="status"><Icon name="loader-circle" size={16} />正在读取更早的对话</div>}
+            {hasMore && (loadMoreFailed
+              ? <div className="history-loading" role="status">读取失败<Button onClick={() => actions.onLoadMore?.('retry')}>重试</Button></div>
+              : <div ref={end} className="history-loading" role="status"><Icon name="loader-circle" size={16} />正在读取更早的对话</div>)}
           </div>
         </ScrollArea>
       </div>

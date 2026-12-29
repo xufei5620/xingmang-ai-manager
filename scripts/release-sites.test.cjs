@@ -11,6 +11,7 @@ const { debFileName, manifestArchitecture } = require('./linux-artifact-names.cj
 const { liveNodesUrl } = require('./acceleration-nodes.cjs')
 const { assertReleaseSite, buildReleasePlan } = require('./release-sites.cjs')
 const { planReleaseTag } = require('./release-tag-plan.cjs')
+const { applyStatusChanges, parseReleaseWithdrawals } = require('./service-status.cjs')
 const workflow = YAML.parse(fs.readFileSync(path.join(__dirname, '../.github/workflows/publish-release.yml'), 'utf8'))
 
 test('the repository selects the Windows matrix before building and dispatch has no site override', () => {
@@ -164,6 +165,20 @@ for (const selectedSites of ['xm', 'api']) {
     }
   })
 
+  test(`rejects invalid status fields even alongside a recognized name before reserving a tag (${selectedSites})`, () => {
+    for (const value of [
+      { updatedAt: '2026-12-29T00:00:00Z', detail: 'Service Unavailable' },
+      { badVersions: [], result: 'failure', reason: 'Service Unavailable' },
+      { maintenance: { active: 'false' } },
+      { badVersionPlatforms: { '1.0.0': ['windows'] } },
+      { rollout: { version: '0.2.28', percent: 101 } },
+    ]) {
+      for (const target of ['', 'b'.repeat(40), 'a'.repeat(40)]) {
+        assert.throws(() => plan(target, previous, JSON.stringify(value)), /service-status\.json.*tag 没动/)
+      }
+    }
+  })
+
   test(`refuses tag creation and movement with an ambiguous status (${selectedSites})`, () => {
     for (const tagTarget of ['', 'b'.repeat(40)]) {
       for (const status of [
@@ -182,6 +197,43 @@ for (const selectedSites of ['xm', 'api']) {
     assert.equal(plan('a'.repeat(40), previous, legitimate).action, 'keep')
   })
 }
+
+test('accepts empty status, maintenance, scoped withdrawals and unrelated extensions', () => {
+  for (const value of [
+    {}, { updatedAt: '2026-12-29T00:00:00.000Z' },
+    { maintenance: { active: false } },
+    { maintenance: { active: true, message: '维护中', until: '2026-11-13T10:30:00Z' }, extra: { message: 'ok' } },
+    { rollout: { version: '0.2.28', percent: 0, platforms: ['mac-x64'] }, minimumVersion: '0.2.27' },
+    applyStatusChanges({}, {
+      maintenance: 'on', message: '维护中', 'tool-route-rewrite': 'merge',
+      'account-groups': 'codex=新名字|老名字', 'cli-models': 'codex.default=gpt-7; codex.previous=gpt-6',
+      'payment-methods-off': 'alipay', 'features-off': 'install:codex', 'known-issue': 'home:维护中',
+    }),
+  ]) {
+    assert.deepEqual(parseReleaseWithdrawals(JSON.stringify(value)), [])
+  }
+  assert.deepEqual(parseReleaseWithdrawals(JSON.stringify({
+    badVersions: [' v0.2.28 '], badVersionPlatforms: { '0.2.28': [' Mac-x64 '] }, custom: 1,
+  })), ['0.2.28'])
+})
+
+test('a familiar field with the wrong value cannot stand in for a status document', () => {
+  for (const body of ['', ' \n', '{"releaseGuardSignature":"stale"}', '{"updatedAt":"2026-12-29T00:00:00Z","bad_versions":["1.0.0"]}']) {
+    assert.throws(() => parseReleaseWithdrawals(body), /service-status\.json/)
+  }
+  for (const value of [
+    { updatedAt: 'unavailable' }, { maintenance: null }, { maintenance: { message: 'unavailable' } },
+    { maintenance: { active: false, message: 500 } }, { badVersions: [], maintenance: 'unavailable' },
+    { badVersions: ['0.2.28'], badVersionPlatforms: { '0.2.28': ['unknown'] } },
+    { minimumVersion: {} }, { minimumVersionPlatforms: ['mac'] }, { rollout: { percent: 0 } },
+    { toolRouteRewrite: false }, { accountGroups: { codex: 1 } }, { cliModels: { codex: 'error' } },
+    { cliModels: { codex: { default: 'remote response' } } },
+    { knownIssues: [{ error: 'unavailable' }] }, { paymentMethodsOff: 503 }, { featuresOff: [null] },
+    { switchesUpdatedAt: false }, { releaseGuardSignature: {} }, { serviceSwitchesSignature: [] },
+  ]) {
+    assert.throws(() => parseReleaseWithdrawals(JSON.stringify(value)), /^Error: service-status\.json 读回来看不懂$/, Object.keys(value).join(', '))
+  }
+})
 
 test('the publish guard refuses even a first 1.0 release to the excluded site', (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'release-sites-'))

@@ -530,6 +530,24 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await calls(page), [['agents.install', { toolIds: ['codex'] }]])
   }))
 
+  for (const failureKind of ['unknown', 'integrity-or-trust']) {
+    check(`home retries the selected tool once without losing the draft after a shared ${failureKind} failure`, (shared) => withHost(shared, async (page) => {
+      const box = page.getByRole('textbox').first()
+      await box.fill('帮我整理订单')
+      await page.evaluate((kind) => window.world.showOther('codex', 'failed', { failureKind: kind, retryable: true, retryPage: 'agents' }), failureKind)
+      await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).click()
+      await page.getByRole('menuitemradio', { name: /Codex/ }).click()
+      const bar = page.locator('.first-run-bar')
+      await bar.getByText(failureKind === 'unknown' ? '安装未完成' : '安装文件不完整').waitFor({ timeout: 3000 })
+      assert.deepEqual(await calls(page), [])
+      assert.equal(await bar.getByRole('button', { name: '去安装' }).count(), 0)
+      await bar.getByRole('button', { name: '重试', exact: true }).click()
+      await bar.getByText('正在安装 Codex').waitFor({ timeout: 3000 })
+      assert.deepEqual(await calls(page), [['install', { providerId: 'codex' }]])
+      assert.equal(await box.inputValue(), '帮我整理订单')
+    }))
+  }
+
   check('an install that broke off with the network is unfinished on the home page as well, which leads to its card', (shared) => withHost(shared, async (page) => {
     const bar = page.locator('.first-run-bar')
     await page.evaluate(async () => {

@@ -104,6 +104,82 @@ export default function register({ check, open, visit }) {
     })
   }
 
+  checkHost('Tab reaches the account and Enter lands on an actionable item in the menu', 'macos', async (page) => {
+    const account = page.locator('.xm-sidebar .account')
+    await page.locator('.xm-brand').focus()
+    const stops = await page.locator('.xm-sidebar button').count()
+    for (let i = 0; i < stops; i++) {
+      await page.keyboard.press('Tab')
+      if (await account.evaluate((button) => document.activeElement === button)) break
+    }
+    assert.equal(await account.evaluate((button) => button.matches(':focus-visible')), true)
+    await page.keyboard.press('Enter')
+    const menu = page.getByRole('menu', { name: '账号' })
+    await menu.waitFor()
+    assert.equal(await menu.locator('button:focus-visible').count(), 1)
+    await page.keyboard.press('Shift+Tab')
+    assert.equal(await menu.getByRole('menuitem', { name: '退出登录' }).evaluate((item) => item === document.activeElement), true)
+    await page.keyboard.press('Escape')
+    assert.equal(await account.evaluate((button) => document.activeElement === button), true)
+  })
+
+  checkHost('Command+K opens settings and cancelling a search restores the original focus', 'macos', async (page) => {
+    const apps = page.getByRole('button', { name: '应用中心' })
+    await apps.focus()
+    await page.keyboard.press('Meta+k')
+    const search = page.getByRole('combobox')
+    await search.fill('设置')
+    // 设置里的每一项也搜得到，「设置」本身只有一条，而且排第一。
+    const found = await page.getByRole('option').allTextContents()
+    assert.equal(found[0], '设置')
+    assert.equal(found.filter((label) => label === '设置').length, 1)
+    await search.press('Escape')
+    assert.equal(await apps.evaluate((entry) => entry === document.activeElement), true)
+    await page.keyboard.press('Meta+k')
+    await search.fill('设置')
+    await search.press('Enter')
+    const dialog = page.getByRole('dialog', { name: '设置' })
+    await dialog.waitFor()
+    assert.equal(await dialog.evaluate((element) => element.contains(document.activeElement)), true)
+  })
+
+  checkHost('choosing a page by keyboard moves focus off the old sidebar entry and into the destination', 'macos', async (page) => {
+    await page.locator('.xm-sidebar [aria-current]').focus()
+    await page.keyboard.press('Meta+k')
+    const search = page.getByRole('combobox')
+    await search.fill('应用中心')
+    await search.press('Enter')
+    await page.locator('.app-center-body').waitFor()
+    assert.equal(await page.locator('.xm-main').evaluate((main) => main.contains(document.activeElement)), true)
+    await page.keyboard.press('Tab')
+    assert.equal(await page.locator('.xm-main').evaluate((main) => main.contains(document.activeElement)), true)
+  })
+
+  checkHost('Escape closes the inner dialog first and then goes back from the message center', 'macos', async (page) => {
+    await page.getByRole('button', { name: '应用中心' }).click()
+    await page.locator('.app-center-body').waitFor()
+    await page.getByRole('button', { name: /^消息/ }).click()
+    await page.getByRole('button', { name: '查看全部消息' }).click()
+    const center = page.locator('.message-center')
+    await center.getByText('隐私提醒', { exact: true }).click()
+    const settings = page.getByRole('dialog', { name: '设置' })
+    await settings.waitFor()
+    await page.keyboard.press('Escape')
+    await settings.waitFor({ state: 'detached' })
+    await page.keyboard.press('Shift+Escape')
+    await page.evaluate(() => {
+      for (const init of [{ isComposing: true }, { repeat: true }, { defaultPrevented: true }]) {
+        const event = new KeyboardEvent('keydown', { key: 'Escape', ...init, bubbles: true, cancelable: true })
+        if (init.defaultPrevented) event.preventDefault()
+        document.activeElement.dispatchEvent(event)
+      }
+    })
+    assert.equal(await center.count(), 1)
+    await page.keyboard.press('Escape')
+    await page.locator('.app-center-body').waitFor({ timeout: 3000 })
+    assert.equal(await center.count(), 0)
+  })
+
   checkHost('closing privacy settings returns to the page behind the bell or the message center', 'macos', async (page) => {
     await page.getByRole('button', { name: '应用中心' }).click()
     await page.locator('.app-center-body').waitFor()

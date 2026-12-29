@@ -1,3 +1,4 @@
+import { mkdirSync } from 'node:fs'
 import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -19,7 +20,7 @@ import { startDeepSeekLoopbackGateway } from './deepseek/loopback-gateway'
 import { createLoopbackTurnGate } from './loopback-turn-gate'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { ChooseDeepSeekGroup } from './service'
-import type { ServiceProviderId } from './service-model'
+import type { NativeChatRuntimeFactory, ServiceProviderId } from './service-model'
 import { createFakeNativeChatAdapter } from './fake-adapter.test-support'
 import { createNativeChatAccountModels, createNativeChatRuntimeFactory } from './service-runtime'
 import { safeAccountError } from './service-runtime-errors'
@@ -84,7 +85,7 @@ function fixture(providerId: ServiceProviderId = 'codex', lease = xm, conversati
     }
   }
   return {
-    runtime, state, resolveCredential, resolveGroup, listAccountModels, resolve, credential, fetchImpl, latestBalance,
+    factory, runtime, state, resolveCredential, resolveGroup, listAccountModels, resolve, credential, fetchImpl, latestBalance,
     codexhostHost, codex, claude, deepseek, turn: { ...request, modelId },
   }
 }
@@ -96,6 +97,58 @@ afterEach(() => {
 })
 
 describe('native chat runtime', () => {
+  it.each(['codex', 'claude', 'dsh'] as const)('protects the shared workspace in new %s chats across restarts without changing the message or old chats', async provider => {
+    const tool = fixture(provider, account)
+    tool.resolveCredential.mockResolvedValue({ ...tool.credential, models: ['fake-model-standard'] })
+    const latest = () => {
+      switch (provider) {
+        case 'codex': return vi.mocked(createCodexNativeChatAdapter).mock.lastCall![0]
+        case 'claude': return vi.mocked(createClaudeNativeChatAdapter).mock.lastCall![0]
+        case 'dsh': return vi.mocked(createDeepSeekNativeChatAdapter).mock.lastCall![0]
+      }
+    }
+    const createRuntime: NativeChatRuntimeFactory = input => {
+      const runtime = tool.factory(input)
+      const adapter = createFakeNativeChatAdapter({ providerId: provider === 'dsh' ? 'deepseek' : provider })
+      return { ...runtime, adapter }
+    }
+    const f = chatFixture({}, { createRuntime })
+    const id = await f.create(provider)
+    take(await f.send(id))
+    await f.idle()
+    const notice = latest().workspaceNotice
+    expect(notice).toMatch(/其他对话.*新建.*换.*名.*覆盖.*明确指定/)
+    expect((await f.read(id)).messages[0].content).toBe(f.input(id).text)
+    expect(JSON.stringify([f.events, await f.store.read(account)])).not.toContain(notice)
+    await f.chat.dispose()
+    const next = f.build()
+    take(await next.sendMessage(f.input(id, 'next')))
+    expect(latest().workspaceNotice).toBe(notice)
+    await next.dispose()
+
+    // Pre-upgrade references were plain UUIDs. Loading one must not opt it in.
+    await f.store.update(account, draft => {
+      draft.conversations[0].projectFolder = {
+        folderId: '10d52f3f-8aec-4093-8d22-bf692e51b61a', displayName: '默认工作目录', isDefaultWorkspace: true,
+      }
+    })
+    const old = f.build()
+    take(await old.sendMessage(f.input(id, 'old')))
+    expect(latest().workspaceNotice).toBeUndefined()
+    await old.dispose()
+
+    // A chosen folder can have exactly the same name as the default.
+    const chosen = path.join(f.root, '默认文件夹')
+    mkdirSync(chosen)
+    // Each fake CLI starts at session 1, so use a fresh index for the second conversation.
+    const project = chatFixture({}, { createRuntime, chooseFolder: async () => chosen })
+    const folder = take(await project.chat.selectProjectFolder()).folder!
+    const selected = take(await project.chat.createConversation({ providerId: provider, permissionMode: 'ask', projectFolderId: folder.folderId }))
+    take(await project.send(selected.conversationId))
+    await project.idle()
+    expect(latest().workspaceNotice).toBeUndefined()
+  })
+
   it.each(['codex', 'claude', 'dsh'] as const)('returns the disabled key hint before starting %s without leaking the account error', async provider => {
     const f = fixture(provider)
     const error = new ChatKeyDisabledError()
