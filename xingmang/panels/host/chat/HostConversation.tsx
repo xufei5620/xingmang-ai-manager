@@ -75,7 +75,7 @@ function ConversationVisit(props: HostConversationProps) {
   const known = detail ?? state.list.items.find(({ conversationId }) => conversationId === id) ?? props.summary
   const providerId = known?.providerId ?? state.providerId
   const provider = retryProvider(state.providers.find((candidate) => candidate.id === providerId) ?? describeMissingProvider(providerId), view)
-  const models = modelReadStatus(state.catalog, provider, chat)
+  const models = modelReadStatus(state, provider, chat)
 
   const missing = describeMissing(view?.missing ?? [])
   const retry = view?.outgoing && view.selectingRetry
@@ -178,6 +178,7 @@ function ConversationVisit(props: HostConversationProps) {
               if (view?.outgoing?.status.kind === 'blocked' && view.outgoing.status.code === 'CONVERSATION_IN_USE') return submitOnce(() => chat.resend(id))
               return chat.resend(id)
             case 'recharge': return props.onRecharge()
+            case 'reload-models': return submitOnce(chat.reloadCatalog)
             case 'enable-key': return props.onOpenDisabledKeys()
             case 'install':
             case 'configure': return props.onOpenAgents()

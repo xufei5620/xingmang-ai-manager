@@ -29,6 +29,9 @@ declare global {
       /** 发送时主程序说这段对话里的图片或内容太多，再也发不出去。 */
       refuseTooMuch: boolean
       disabledChatKey: boolean
+      sendBlock?: 'reinstall' | 'no-models' | 'reselect'
+      modelRestriction?: string
+      expiredCatalog: boolean
       /** 新建对话时主程序先不回话，叫它才回。 */
       holdCreate: boolean
       releaseCreate(): void
@@ -233,7 +236,12 @@ const fake = createFakeBridge({
     },
   },
   chat: {
-    listProviders: async () => ok(catalog),
+    listProviders: async () => {
+      if (window.homeHost.expiredCatalog) return refused('UNAUTHENTICATED', '当前账号未登录或登录已过期，请重新登录后再试。')
+      const unavailableReason = window.homeHost.modelRestriction
+      if (!unavailableReason) return ok(catalog)
+      return ok(createFakeCatalog([createFakeProvider('codex', { availability: 'not-configured', unavailableReason, models: [] })]))
+    },
     getDefaults: async ({ providerId }: { providerId: string }) => ok({ providerId, modelId: `${providerId}-large`, reasoningEffort: 'medium', permissionMode: 'ask', interactionMode: 'default', fastMode: null, missingNotices: [] }),
     setDefaultProvider: async () => ok({}),
     async listConversations({ providerId, unfinishedOnly }: { readonly providerId?: string; readonly unfinishedOnly?: true } = {}) {
@@ -385,6 +393,11 @@ const fake = createFakeBridge({
       calls.push(['send', input])
       if (window.homeHost.holdSend) return new Promise(() => undefined)
       const { goneFolder, refuseSend } = window.homeHost
+      switch (window.homeHost.sendBlock) {
+        case 'reinstall': return { ok: false, error: { code: 'PROVIDER_UNAVAILABLE', customerMessage: '请在星芒里重新安装 Codex。', actionHint: 'install-tool', retryable: false } }
+        case 'no-models': return { ok: true, data: { accepted: false, blocked: { code: 'TOOL_NOT_CONFIGURED', customerMessage: '当前账号没有可供这个工具使用的模型。', actionHint: 'configure-tool' } } }
+        case 'reselect': return refused('PROJECT_FOLDER_NOT_FOUND', '请重新选择这段对话的工作文件夹，再继续。')
+      }
       if (window.homeHost.disabledChatKey) return refused('TOOL_NOT_CONFIGURED', '对话用的 API Key 被你停用了')
       if (goneFolder !== null && conversations.get(input.conversationId)?.projectFolder.displayName === goneFolder) return refused('PROJECT_FOLDER_NOT_FOUND', '找不到这段对话的工作文件夹，可能已改名、移走或删除。请恢复原来的文件夹，或新建对话。')
       if (window.homeHost.refuseTooMuch) return refused('ATTACHMENT_LIMIT_EXCEEDED', '这个对话里的图片或内容太多')
@@ -454,6 +467,7 @@ window.homeHost = {
   refuseSend: false,
   refuseTooMuch: false,
   disabledChatKey: false,
+  expiredCatalog: new URLSearchParams(location.search).get('catalog') === 'expired',
   holdCreate: false,
   releaseCreate: () => undefined,
   holdSend: false,

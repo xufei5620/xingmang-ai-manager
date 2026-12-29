@@ -83,6 +83,24 @@ describe('why an answer stopped', () => {
     expect(JSON.stringify(notice)).not.toContain('private')
   })
 
+  it('distinguishes reselecting an existing folder from a missing one without bypassing a move in progress', () => {
+    const customerMessage = '请重新选择这段对话的工作文件夹，再继续。'
+    const cause = { code: 'PROJECT_FOLDER_NOT_FOUND', unsent: true, providerName: 'Codex', hasProgress: false, customerMessage } as const
+    expect(describeStop({ ...cause, canChooseFolder: true })).toMatchObject({ detail: customerMessage, actions: [{ id: 'choose-folder' }] })
+    expect(describeStop({ ...cause, canChooseFolder: false })).toMatchObject({ actions: [] })
+    expect(describeStop({ ...cause, canChooseFolder: true, movingFolder: true })).toMatchObject({ tone: 'busy', actions: [] })
+    expect(describeStop({ ...cause, canChooseFolder: true, hasReplacement: true })).toMatchObject({ actions: [{ id: 'fork' }] })
+  })
+
+  it('passes on a refusal without retrying a non-retryable provider or displaying raw tool errors', () => {
+    const cause = { code: 'PROVIDER_UNAVAILABLE', unsent: true, hasProgress: false, providerName: 'Codex', retryable: false } as const
+    expect(describeStop({ ...cause, customerMessage: '当前对话服务暂不可用，请稍后再试。' }).actions).toEqual([])
+    const install = describeStop({ ...cause, actionHint: 'install-tool', customerMessage: 'private details' })
+    expect(install.actions.map(action => action.id)).toEqual(['install'])
+    expect(JSON.stringify(install)).not.toMatch(/private|重试|无响应/)
+    expect(describeStop({ ...cause, retryable: true }).actions.map(action => action.id)).toEqual(['retry'])
+  })
+
   it('offers the key list for a disabled chat key without offering an automatic replacement', () => {
     const customerMessage = '对话用的 API Key 被你停用了'
     const cause = { code: 'TOOL_NOT_CONFIGURED', providerName: 'Codex', hasProgress: false, unsent: true } as const
