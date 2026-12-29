@@ -129,7 +129,10 @@ export default function register({ check, open, visit }) {
     await page.keyboard.press('Meta+k')
     const search = page.getByRole('combobox')
     await search.fill('设置')
-    assert.deepEqual(await page.getByRole('option').allTextContents(), ['设置'])
+    // 设置里的每一项也搜得到，「设置」本身只有一条，而且排第一。
+    const found = await page.getByRole('option').allTextContents()
+    assert.equal(found[0], '设置')
+    assert.equal(found.filter((label) => label === '设置').length, 1)
     await search.press('Escape')
     assert.equal(await apps.evaluate((entry) => entry === document.activeElement), true)
     await page.keyboard.press('Meta+k')
