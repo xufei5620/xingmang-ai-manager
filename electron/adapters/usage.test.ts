@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { usageCalendarDate } from '../usage-date-range'
 import type { NewApiAccountUsageQuery, NewApiAccountUsageRecord } from '../new-api-client'
-import { NewApiNetworkError } from '../new-api-client'
+import { NewApiNetworkError, parseAccountDashboardData } from '../new-api-client'
 import type { UsageDomainService } from '../../xingmang/core/usage-contract'
 import type { DocumentToSave } from './save-document'
 import { createUsageAdapter } from './usage'
@@ -30,6 +30,7 @@ function setup({ records = [] as NewApiAccountUsageRecord[], site = 'solov', uni
       const seconds = Date.parse(item.createdAt) / 1000
       const day = query.startDate && usageCalendarDate(new Date(item.createdAt), query.timezone ?? '')
       return (query.type === undefined || item.type === query.type)
+        && (query.modelName === undefined || item.modelName === query.modelName)
         && (query.tokenName === undefined || item.tokenName === query.tokenName)
         && seconds >= (query.startTimestamp ?? 0) && seconds <= (query.endTimestamp ?? Infinity)
         && (!day || (day >= query.startDate! && day <= query.endDate!))
@@ -40,15 +41,14 @@ function setup({ records = [] as NewApiAccountUsageRecord[], site = 'solov', uni
     return { page, pageSize, total: matching.length, records: query.statsOnly ? [] : listed, stats: { quota, rpm: null, tpm: null } }
   })
   const getBalance = vi.fn(async () => ({ quota: 1, usedQuota: 0, quotaPerUnit: unit, quotaDisplayType: 'USD', usdExchangeRate: 7, displayAmount: 1 }))
-  const getDashboard = vi.fn(async ({ startTimestamp, endTimestamp }: { startTimestamp: number; endTimestamp: number }) => {
-    const every = records.filter((item) => item.type === 2 && Date.parse(item.createdAt) / 1000 >= startTimestamp && Date.parse(item.createdAt) / 1000 <= endTimestamp)
+  const getDashboard = vi.fn(async (query: { startTimestamp: number; endTimestamp: number; hourly?: boolean }) => {
+    // 看板只存整点。先按发生时间过滤再取整，会掩盖跨本地午夜那一小时的错账。
+    const every = records.filter((item) => item.type === 2).map((item) => ({
+      created_at: Math.floor(Date.parse(item.createdAt) / 3_600_000) * 3_600, model_name: item.modelName, quota: item.quota, count: 1,
+    })).filter(({ created_at }) => created_at >= query.startTimestamp && created_at <= query.endTimestamp)
     const rows = every.slice(0, dashboardRows)
-    const quota = rows.reduce((total, item) => total + item.quota, 0)
-    return {
-      startTimestamp, endTimestamp, quota, count: rows.length, tokens: 0, discardedCount: every.length - rows.length,
-      buckets: rows.map((item) => ({ timestamp: Math.floor(Date.parse(item.createdAt) / 3_600_000) * 3_600, quota: item.quota, count: 1, tokens: 0, models: {} })),
-      models: rows.length ? [{ model: 'gpt-6.2-sol', quota, count: rows.length, tokens: 0 }] : [],
-    }
+    const data = parseAccountDashboardData(rows, query)
+    return { ...data, discardedCount: data.discardedCount + every.length - rows.length }
   })
   const listKeys = vi.fn(async () => ({
     page: 1, pageSize: 100, total: 1,
@@ -255,6 +255,21 @@ describe('usage adapter', () => {
       expect(page.totalAmount).toBe(2.5)
     })
 
+    it('does not reuse the selected anonymous call ID when the limit cuts through its second', async () => {
+      const records = [record(1, now, { requestId: '' }), record(2, now, { requestId: '', modelName: 'other', promptTokens: 12 })]
+      const { service, state } = setup({ records })
+      const [newer, older] = valueOf(await service.listRequests(firstPage)).requests
+      for (let i = 1; i <= 4_998; i++) records.push(record(i + 2, new Date(cutOff + i * 1_000)))
+      state.now += 31_000
+      const last = { ...firstPage, page: 250 }
+      expect(valueOf(await service.listRequests(last)).requests.slice(-2)).toEqual([newer, older])
+      records.push(record(5_001, new Date(cutOff + 4_999_000)))
+      state.now += 31_000
+      const page = valueOf(await service.listRequests(last))
+      expect(page.requests.at(-1)).toMatchObject({ model: 'other', inputTokens: 12 })
+      expect(page.requests.some(({ recordId }) => recordId === older!.recordId)).toBe(false)
+    })
+
     it('detects a shifted page and keeps the right selection even when the count is capped', async () => {
       const records = earlier(10_100)
       const { service, state, getUsage } = setup({ records })
@@ -438,6 +453,35 @@ describe('usage adapter', () => {
       expect(shortReads).toBe(1)
     })
 
+    it.each([1, 2])('remembers a larger unsplit count first seen on attempt %i before exporting', async (largerAt) => {
+      const { service, getUsage, save } = setup({ records: earlier(99) })
+      const answer = getUsage.getMockImplementation()!
+      let reads = 0
+      getUsage.mockImplementation(async (query) => {
+        const page = await answer(query)
+        if (query?.type !== 2 || ++reads > largerAt) return page
+        return reads === largerAt ? { ...page, total: 100 } : { ...page, records: page.records.slice(0, 98) }
+      })
+      expect(await service.exportRecords({ span: week })).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: true } })
+      expect(reads).toBe(3)
+      expect(save).not.toHaveBeenCalled()
+    })
+
+    it('remembers a larger total reported by the final check of an unsplit page', async () => {
+      const records = Array.from({ length: 100 }, (_, index) => record(index + 1, new Date(2026, 11, 17, 0, 0, 5)))
+      const { service, getUsage } = setup({ records })
+      const answer = getUsage.getMockImplementation()!
+      let reads = 0
+      getUsage.mockImplementation(async (query) => {
+        const page = await answer(query)
+        return query?.type === 2 && ++reads === 2 ? { ...page, total: 101 } : page
+      })
+      expect(await service.listRequests(firstPage)).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: true } })
+      getUsage.mockImplementation(answer)
+      records.push(record(101, now))
+      expect(valueOf(await service.listRequests(firstPage)).total).toBe(101)
+    })
+
     it('does not save or cache a scan with a short middle page even if all totals agree', async () => {
       const { service, getUsage, save } = setup({ records: earlier(301) })
       const answer = getUsage.getMockImplementation()!
@@ -607,6 +651,86 @@ describe('usage adapter', () => {
     const endTimestamp = at('23:59:59').getTime() / 1000
     expect(getDashboard).toHaveBeenCalledWith(expect.objectContaining({ endTimestamp }))
     expect(getUsage).toHaveBeenCalledWith(expect.objectContaining({ statsOnly: true, endTimestamp }))
+  })
+
+  it.each(['Asia/Kolkata', 'Asia/Kathmandu', 'America/St_Johns'])('keeps the next day out of a full overview with a slow clock in %s', async (zone) => {
+    const original = process.env.TZ
+    try {
+      process.env.TZ = zone
+      const at = (day: number, hour: number, minute: number, second = 0) => new Date(2026, 11, day, hour, minute, second)
+      const records = Array.from({ length: 5_001 }, (_, index) => record(index + 1, at(23, 13, 0, index)))
+      const { service, state } = setup({ records })
+      state.now = at(23, 23, 4, 40).getTime()
+      const day = { from: week.to, to: week.to }
+      const before = valueOf(await service.getOverview({ span: week }))
+      expect(before.totalAmount).toBe(5_001)
+      records.push(record(5_002, at(24, 0, 5), { modelName: 'tomorrow' }))
+      state.now += 31_000
+      expect(valueOf(await service.getOverview({ span: week }))).toEqual(before)
+      const today = valueOf(await service.getOverview({ span: day }))
+      expect(today).toMatchObject({ totalAmount: 5_001, daily: before.daily, byModel: before.byModel, bySource: before.bySource })
+      expect(today.hourly?.[13]).toBe(3_600)
+      expect(today.hourly?.[14]).toBe(1_401)
+      expect(today.hourly?.[23]).toBe(0)
+    } finally {
+      if (original === undefined) delete process.env.TZ
+      else process.env.TZ = original
+    }
+  })
+
+  it('includes both partial hours and divides a shared midnight by actual usage, even across models', async () => {
+    const original = process.env.TZ
+    try {
+      process.env.TZ = 'Asia/Kathmandu'
+      const records = Array.from({ length: 5_001 }, (_, index) => record(index + 1, new Date(2026, 11, 22, 13, 0, index)))
+      const add = (day: number, hour: number, minute: number, modelName: string, amount: number) =>
+        records.push(record(records.length + 1, new Date(2026, 11, day, hour, minute), { modelName, quota: amount * 500_000 }))
+      add(16, 23, 55, 'outside', 9)
+      add(17, 0, 0, 'early', 2)
+      add(22, 23, 59, 'night', 3)
+      add(23, 0, 0, 'night', 4)
+      add(23, 23, 59, 'late', 5)
+      add(24, 0, 0, 'outside', 10)
+      const { service } = setup({ records })
+      const result = valueOf(await service.getOverview({ span: week }))
+      expect(result.totalAmount).toBe(5_015)
+      expect(result.daily).toEqual([{ day: week.from, amount: 2 }, { day: '2026-12-22', amount: 5_004 }, { day: week.to, amount: 9 }])
+      expect(Object.fromEntries(result.byModel.map(({ model, amount }) => [model, amount]))).toEqual({
+        early: 2, 'gpt-6.2-sol': 5_001, night: 7, late: 5,
+      })
+      expect(result.bySource).toEqual([{ sourceId: 'codex', amount: 5_015 }])
+    } finally {
+      if (original === undefined) delete process.env.TZ
+      else process.env.TZ = original
+    }
+  })
+
+  it('splits a busy partial hour by model without paging past the limit or trusting inconsistent totals', async () => {
+    const original = process.env.TZ
+    try {
+      process.env.TZ = 'Asia/Kolkata'
+      const records = Array.from({ length: 5_001 }, (_, index) => record(index + 1, new Date(2026, 11, 23, 23, 45), {
+        modelName: index % 2 ? 'model-a' : 'model-b',
+      }))
+      records.push(record(5_002, new Date(2026, 11, 24, 0, 5), { modelName: 'model-a' }))
+      const { service, getUsage } = setup({ records })
+      const span = { from: week.to, to: week.to }
+      const result = valueOf(await service.getOverview({ span }))
+      expect(result.totalAmount).toBe(5_001)
+      expect(result.hourly?.[23]).toBe(5_001)
+      expect(Object.fromEntries(result.byModel.map(({ model, amount }) => [model, amount]))).toEqual({ 'model-a': 2_500, 'model-b': 2_501 })
+      expect(getUsage.mock.calls.length).toBeLessThan(70)
+
+      const answer = getUsage.getMockImplementation()!
+      getUsage.mockImplementation(async (query) => {
+        const result = await answer(query)
+        return query?.modelName === 'model-a' ? { ...result, stats: { ...result.stats, quota: 0 } } : result
+      })
+      expect(await service.getOverview({ span })).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: true } })
+    } finally {
+      if (original === undefined) delete process.env.TZ
+      else process.env.TZ = original
+    }
   })
 
   it('rejects a future end date before requesting chunks of site totals', async () => {

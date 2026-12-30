@@ -57,8 +57,10 @@ const scanLifetimeMs = 30_000
 const maxScans = 4
 /** 站点数记录条数时数到这么多就停，再多也只说这么多。 */
 const serverCountLimit = 10_000
+const hourSeconds = 3_600
 const dashboardChunkSeconds = 30 * 86_400
 const maxKeysRead = 20
+const maxBoundaryModels = 20
 
 const sourceIds: ReadonlySet<string> = new Set<UsageSource>(['codex', 'claude-code', 'grok', 'deepseek', 'antigravity', 'canvas', 'chat', 'external-app', 'unknown'])
 const billingKinds: ReadonlySet<string> = new Set<UsageBilling['kind']>(['balance', 'subscription', 'free', 'unknown'])
@@ -138,11 +140,11 @@ function dropRetries(rows: readonly UsageRow[]): UsageRow[] {
 }
 
 /** 星芒站每次查询都从 1 编号，总数也会封顶。按写入顺序从旧到新数同一秒的同号记录，换日期或刷新后仍能展开原来那笔。 */
-function xmRecordId(record: NewApiAccountUsageRecord, occurrences: Map<string, number>): string {
+function xmRecordId(record: NewApiAccountUsageRecord, occurrences: Map<string, number>, uncertainScan?: number): string {
   const key = JSON.stringify([record.type, record.requestId, record.createdAt])
   const number = (occurrences.get(key) ?? 0) + 1
   occurrences.set(key, number)
-  return `${key}-${number}`
+  return uncertainScan === undefined ? `${key}-${number}` : `${key}-${number}@${uncertainScan}`
 }
 
 function isCompletePage(page: NewApiAccountUsagePage, index: number, total: number, type: number | undefined): boolean {
@@ -205,6 +207,7 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
   const scope = createBillingScope(client, assertReady, { run: (operation) => operation() })
   const exportOnce = createPendingActions()
   const scans = new Map<string, { at: number; result: Promise<Scan> }>()
+  let scanSequence = 0
   const quotaUnits = new Map<string, Promise<number>>()
   const earliestDays = new Map<string, Promise<string | null>>()
 
@@ -311,10 +314,15 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
     return [...records, ...missing].sort((left, right) => right.createdAt.localeCompare(left.createdAt))
   }
 
-  async function readXmRange(lease: BillingLease, query: NewApiAccountUsageQuery, limit: number, initial?: NewApiAccountUsagePage) {
+  async function readXmRange(lease: BillingLease, query: NewApiAccountUsageQuery, limit: number, initial?: NewApiAccountUsagePage, seen = { total: 0 }) {
     const first = initial ?? await readPage(lease, query)
+    // 同一段重查时，哪怕上一次缺行或只在回查时见过更大的总数，也不能把更旧的一页当成齐了。
+    const available = Math.max(first.total, first.records.length)
+    if (available < seen.total) return null
+    seen.total = available
     if (!isCompletePage(first, 0, first.total, query.type)) return null
     const pages = await readPages(lease, query, first, limit)
+    for (const page of pages) seen.total = Math.max(seen.total, page.total)
     if (pages.some((page, index) => index > 0 && !isCompletePage(page, index, first.total, query.type))) return null
     const records = pages.flatMap((page) => page.records)
     const total = Math.max(first.total, records.length)
@@ -324,6 +332,7 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
     // 站点先计数再取页。两步之间写入会把旧记录挤到下一页，哪怕每页总数都一样。刚好一整页也要回头核对。
     if (first.records.length === serverPageSize) {
       const check = await readPage(lease, query)
+      seen.total = Math.max(seen.total, check.total, check.records.length)
       if (check.total !== first.total || !isDeepStrictEqual(check.records, first.records)) return null
     }
     return { records: newest.slice(0, limit), truncated: total > limit, total }
@@ -339,11 +348,12 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
     const newest = Math.max(...first.records.map((record) => Date.parse(record.createdAt)))
     const cut = Math.floor(newest / 1000) - 60
     const split = first.records.length === serverPageSize && Number.isFinite(cut) && cut >= (query.startTimestamp ?? 0)
+    const unsplit = { total: 0 }
     let seenRecent = first.records.filter((record) => Date.parse(record.createdAt) / 1000 > cut).length
     let seenOlder = first.records.length - seenRecent
     for (let attempt = 0; attempt < 3; attempt += 1) {
       if (!split) {
-        const part = await readXmRange(lease, query, maxRowsPerKind, attempt === 0 ? first : undefined)
+        const part = await readXmRange(lease, query, maxRowsPerKind, attempt === 0 ? first : undefined, unsplit)
         if (part) return part
         continue
       }
@@ -371,13 +381,17 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
     const oldestRead = parts.filter(({ truncated }) => truncated).map(({ records }) => records.at(-1)?.createdAt ?? '')
     const coveredFrom = oldestRead.length ? oldestRead.reduce((latest, at) => at > latest ? at : latest) : null
     const rows = new Map<string, { row: UsageRow; position: number }>()
-    for (const { records } of parts) {
+    const scanId = ++scanSequence
+    for (const { records, truncated } of parts) {
       const occurrences = new Map<string, number>()
+      // 末秒可能只读到一部分。没有请求号时，刷新后的第一笔未必还是原来那笔，只允许在同一份清单里定位。
+      const boundary = truncated ? records.at(-1)?.createdAt : undefined
       const ordered = lease.siteId === 'xm' ? records.slice().reverse() : records
       for (const [index, record] of ordered.entries()) {
         const row = toUsageRow(record, who, unit)
         if (!row || (coveredFrom !== null && row.occurredAt < coveredFrom)) continue
-        const recordId = lease.siteId === 'xm' ? xmRecordId(record, occurrences) : `${record.type}-${record.id}`
+        const uncertain = !record.requestId && record.createdAt === boundary
+        const recordId = lease.siteId === 'xm' ? xmRecordId(record, occurrences, uncertain ? scanId : undefined) : `${record.type}-${record.id}`
         rows.set(recordId, { row: { ...row, recordId }, position: lease.siteId === 'xm' ? index : record.id })
       }
     }
@@ -440,6 +454,14 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
     return [...await readWholeDashboard(lease, startTimestamp, middle - 1), ...await readWholeDashboard(lease, middle, endTimestamp)]
   }
 
+  async function rangeQuota(lease: BillingLease, startTimestamp: number, endTimestamp: number, modelName?: string) {
+    const { stats } = await read(lease, () => client.getUsage({
+      type: usageLogTypes.completed, statsOnly: true, startTimestamp, endTimestamp, modelName,
+    }))
+    if (!Number.isFinite(stats.quota) || stats.quota < 0) throw new Error('用量统计无效')
+    return stats.quota
+  }
+
   /** 记录多到列不全时，总数改问站点自己的统计，不拿列出来的那部分当全部。 */
   async function summarizeFromServer(lease: BillingLease, span: Span) {
     const unit = await quotaPerUnit(lease)
@@ -448,16 +470,61 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
     const days = new Map<string, number>()
     const models = new Map<string, number>()
     const hourly = span.from === span.to ? Array.from({ length: 24 }, () => 0) : null
-    for (let start = startTimestamp; start <= endTimestamp; start += dashboardChunkSeconds) {
-      for (const { buckets, models: totals } of await readWholeDashboard(lease, start, Math.min(start + dashboardChunkSeconds - 1, endTimestamp))) {
-        for (const { timestamp, quota } of buckets) {
-          const at = new Date(timestamp * 1000)
-          addTo(days, toLocalDay(at), quota / unit)
-          if (hourly) hourly[at.getHours()] = (hourly[at.getHours()] ?? 0) + quota / unit
+
+    function addUsage(at: Date, quota: number) {
+      addTo(days, toLocalDay(at), quota / unit)
+      if (hourly) hourly[at.getHours()] = (hourly[at.getHours()] ?? 0) + quota / unit
+    }
+
+    // 看板只有 UTC 整点。首尾不足一小时的部分按明细重算，模型占比也不能从整小时按比例猜。
+    async function addPartialHour(start: number, end: number) {
+      const query = { type: usageLogTypes.completed, recordsOnly: true, startTimestamp: start, endTimestamp: end }
+      const first = await readPage(lease, query)
+      if (!isCompletePage(first, 0, first.total, query.type)) throw new Error('跨日用量明细不完整')
+      if (first.records.length < serverPageSize) {
+        for (const record of first.records) {
+          addUsage(new Date(record.createdAt), record.quota)
+          addTo(models, record.modelName.trim().slice(0, 128) || '未知模型', record.quota / unit)
         }
-        for (const { model, quota } of totals) addTo(models, model, quota / unit)
+        return
+      }
+      // 高峰时半小时也可能超过明细上限。整点看板只用来找模型名，逐个查实际区间并与同一区间的合计对账。
+      const [hour] = await readWholeDashboard(lease, Math.floor(start / hourSeconds) * hourSeconds, end)
+      if (!hour || hour.models.length > maxBoundaryModels) throw new Error('无法核对跨日用量')
+      const total = await rangeQuota(lease, start, end)
+      let checked = 0
+      for (const { model } of hour.models) {
+        const quota = await rangeQuota(lease, start, end, model)
+        checked += quota
+        if (quota) addTo(models, model, quota / unit)
+      }
+      if (checked !== total) throw new Error('跨日用量合计不一致')
+      addUsage(new Date(start * 1000), total)
+    }
+
+    const firstHour = Math.ceil(startTimestamp / hourSeconds) * hourSeconds
+    const afterHours = Math.floor((endTimestamp + 1) / hourSeconds) * hourSeconds
+    if (startTimestamp < firstHour) await addPartialHour(startTimestamp, firstHour - 1)
+    for (let start = firstHour; start < afterHours; start += dashboardChunkSeconds) {
+      for (const { buckets } of await readWholeDashboard(lease, start, Math.min(start + dashboardChunkSeconds - 1, endTimestamp))) {
+        for (const { timestamp, quota, models: breakdown } of buckets) {
+          if (timestamp >= afterHours) continue
+          for (const [model, metric] of Object.entries(breakdown)) addTo(models, model, metric.quota / unit)
+          const at = new Date(timestamp * 1000)
+          // 同一整小时在所选范围内，但可能横跨两个本地日期或两个小时格。只补查分界线前的实际用量。
+          if (quota > 0 && at.getMinutes() !== 0 && (hourly || at.getHours() === 23)) {
+            const boundary = timestamp + (60 - at.getMinutes()) * 60
+            const before = await rangeQuota(lease, timestamp, boundary - 1)
+            if (before > quota) throw new Error('用量统计与明细不一致')
+            if (before) addUsage(at, before)
+            if (quota > before) addUsage(new Date(boundary * 1000), quota - before)
+          } else {
+            addUsage(at, quota)
+          }
+        }
       }
     }
+    if (afterHours <= endTimestamp) await addPartialHour(afterHours, endTimestamp)
     const totalAmount = [...days.values()].reduce((total, amount) => total + amount, 0)
     const sources = new Map<UsageSource, number>()
     const { keys } = await read(lease, () => client.listKeys({ page: 1, pageSize: 100 }))
