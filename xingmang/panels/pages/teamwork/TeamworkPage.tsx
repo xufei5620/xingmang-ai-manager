@@ -15,7 +15,7 @@ import { PlanFailureCard, type PlanRetryActions } from './PlanFailureCard'
 import { TaskDetail, type TaskActions } from './TaskDetail'
 import { describeProgress, findPrimaryTask, findProvider, isTaskWorking } from './task-state'
 import { TeamworkGraph } from './TeamworkGraph'
-import { ChangeActions, CompletedSummary, CoordinatorRow, CustomerBubble, RequestCard, TeamworkEntries, TraceRow, type LogActions } from './TeamworkLog'
+import { ChangeActions, CommandChangeNotice, CompletedSummary, CoordinatorRow, CustomerBubble, RequestCard, TeamworkEntries, TraceRow, type LogActions } from './TeamworkLog'
 import { findTextResult, TextResult } from './TextResult'
 import type { Teamwork, TeamworkTab } from './types'
 import './teamwork.css'
@@ -242,6 +242,7 @@ export function TeamworkPage(props: TeamworkPageProps) {
           {tab === 'files' && <FileChangeList changes={teamwork.changes} providers={teamwork.providers} onOpen={props.onOpenChange} />}
           {tab === 'result' && (
             <ScrollArea>
+              <CommandChangeNotice teamwork={teamwork} compact />
               {primary?.artifact?.undone ? <EmptyResult label="已撤销本次修改" />
                 : delivery?.missing ? <EmptyResult label={delivery.missing} />
                   : delivery ? <TextResult key={delivery.task.id} task={delivery.task} title={delivery.task.title} onCopyResult={props.onCopyResult} />

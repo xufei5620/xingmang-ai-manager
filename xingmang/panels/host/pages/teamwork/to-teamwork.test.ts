@@ -109,6 +109,35 @@ describe('teamwork on screen', () => {
     expect(labels(snapshot({ approvals: [{ ...command, choices: ['deny'] }] }))).toEqual(['拒绝'])
   })
 
+  it.each(['work', 'review'])('keeps the %s command backup decision and its purpose without adding a second warning', (phase) => {
+    const purpose = phase === 'review' ? '用于查看文件内容。' : ''
+    const allowed = purpose + '运行前会先备份所选文件夹里的文件。改动来源不明时，无法撤销。'
+    const blocked = purpose + '没能备份，这条命令改的文件撤销不了。还要运行吗？'
+    const [first, second] = listRequests(snapshot({ approvals: [
+      { ...command, canUndo: true, detail: allowed },
+      { ...command, approvalId: 'again', canUndo: false, detail: blocked },
+    ] }))
+    expect(first.request.detail).toBe(allowed)
+    expect(second.request.detail).toBe(blocked)
+    expect(second.commands['allow-once']).toEqual({ kind: 'approval', approvalId: 'again', choice: 'allow-once' })
+  })
+
+  it('does not claim a command backup has already been made when the detail is missing', () => {
+    const [first, second] = listRequests(snapshot({ approvals: [
+      { ...command, canUndo: true, detail: null },
+      { ...command, canUndo: false, detail: null },
+    ] }))
+    expect(first.request.detail).toContain('运行前')
+    expect(first.request.detail).not.toMatch(/已备份|撤销不了|无法撤销/)
+    expect(second.request.detail).toContain('这条命令改的文件撤销不了')
+  })
+
+  it('keeps an irreversible command warning when the detail only states the review purpose', () => {
+    const [{ request }] = listRequests(snapshot({ approvals: [{ ...command, canUndo: false, detail: '用于查看文件内容。' }] }))
+    expect(request.detail).toContain('用于查看文件内容。')
+    expect(request.detail).toContain('这条命令改的文件撤销不了')
+  })
+
   it('keeps the irreversible warning separate from what the AI says', () => {
     const [edited] = listRequests(snapshot({ approvals: [{ ...command, kind: 'write', command: null, fileNames: ['甲.md'], choices: ['edit-copy', 'allow-once', 'deny'] }] }))
     expect(edited.request.actions.map(({ label, variant }) => [label, variant])).toEqual([['复制后修改', 'primary'], ['直接修改', 'plain'], ['拒绝', 'plain']])
@@ -220,6 +249,26 @@ describe('teamwork on screen', () => {
   it('says why a file cannot be undone and when somebody changed it later', () => {
     expect(toFileChange(file({ canRollback: false, cannotRollbackReason: '由命令修改' }))).toMatchObject({ name: '数据/汇总.xlsx', kind: 'created', blockedReason: '由命令修改' })
     expect(toFileChange(file({ subsequentAiEdits: [{}] as never }))).toMatchObject({ editedLater: true, editedByCustomer: false })
+  })
+
+  it('distinguishes command changes with originals from untracked ones and preserves unrelated block reasons', () => {
+    const tracked = file({ changeSource: 'command-diff-scan' })
+    const uncertain = file({ ...tracked, modifiedByCustomerAfterTask: true, customerModifiedNotice: '无法确认改动来源，请核对' })
+    expect(toFileChange(uncertain)).toMatchObject({ editedByCustomer: true, editNotice: uncertain.customerModifiedNotice })
+    const blocked = file({ ...tracked, canRollback: false, cannotRollbackCode: 'ran-by-command', cannotRollbackReason: '这几处由命令改动，退不回来' })
+    const later = file({ ...tracked, canRollback: false, cannotRollbackCode: 'task-still-running', cannotRollbackReason: '任务仍在进行' })
+    expect(toFileChange(tracked).blockedReason).toBeUndefined()
+    expect(toFileChange(blocked)).toMatchObject({ blockedByCommand: true, blockedReason: '这条命令改的文件撤销不了' })
+    expect(toFileChange(later).blockedByCommand).toBeFalsy()
+    expect(toFileChange(later).blockedReason).toBe('任务仍在进行')
+  })
+
+  it('keeps untracked command changes visible when only the summary is available', () => {
+    const commandSummary = { ranCommands: true, commandCount: 1, untrackedDiffCount: 1, notice: null }
+    const state = snapshot({ status: 'completed' })
+    expect(toTeamwork(state, { files: [], commandSummary }).hasUntrackedCommandChanges).toBe(true)
+    expect(toTeamwork(state, { files: [], commandSummary: { ...commandSummary, untrackedDiffCount: 0 } }).hasUntrackedCommandChanges).toBeFalsy()
+    expect(toTeamwork(state, { files: [], commandSummary: { ...commandSummary, untrackedDiffCount: 0, notice: '文件太多，没有逐个核对' } }).uncheckedCommandNotice).toContain('撤销不了')
   })
 
   it('restores the latest undo that can still be restored', () => {

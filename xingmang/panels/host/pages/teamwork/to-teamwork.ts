@@ -20,6 +20,7 @@ const phases: Readonly<Record<TeamworkSnapshot['status'], TeamworkPhase>> = {
 }
 /** AI 自己写的话不能看着像星芒说的。 */
 const spokenByProvider = 'AI 说明：'
+const commandUndoWarning = '这条命令改的文件撤销不了'
 
 function iconOf(name: string): IconName {
   return fileIcons.find(([, pattern]) => pattern.test(name))?.[0] ?? 'file'
@@ -41,6 +42,12 @@ function toChoiceAction({ kind, choices, canUndo, fileNames }: TeamworkApproval,
 }
 
 function describeApproval({ kind, detail, canUndo }: TeamworkApproval): string {
+  // 命令的说明由主进程按备份检查结果给出。初检通过时，真正备份还要等客户点头。
+  if (kind === 'command') {
+    if (canUndo) return detail || '运行前会先尝试备份所选文件夹里的文件。'
+    if (detail?.includes('撤销不了') || detail?.includes('无法撤销')) return detail
+    return `${detail ?? ''}${commandUndoWarning}。`
+  }
   // AI 的说明即使提到「无法撤销」，也不能代替星芒自己的提醒。
   if (kind === 'other' && detail) return `${canUndo ? '' : '此操作无法撤销。'}${spokenByProvider}${detail}`
   if (canUndo) return detail ?? (kind === 'delete' ? '删除前会先尝试备份。无法备份时不会直接删除。' : '已备份，可撤销。')
@@ -159,6 +166,7 @@ function toEntry(entry: StoredEntry): TeamworkEntry {
 }
 
 export function toFileChange(item: TaskRollbackFileItem): TeamworkFileChange {
+  const blockedByCommand = !item.canRollback && item.cannotRollbackCode === 'ran-by-command'
   return {
     id: item.fileChangeId,
     name: item.relativeLocation || item.displayName,
@@ -167,8 +175,10 @@ export function toFileChange(item: TaskRollbackFileItem): TeamworkFileChange {
     providerId: item.executedByProviderId,
     undone: item.rollbackStatus === 'rolled-back',
     editedByCustomer: item.modifiedByCustomerAfterTask,
+    editNotice: item.customerModifiedNotice ?? undefined,
     editedLater: item.subsequentAiEdits.length > 0,
-    blockedReason: item.canRollback ? undefined : item.cannotRollbackReason ?? '无法撤销',
+    blockedByCommand,
+    blockedReason: item.canRollback ? undefined : blockedByCommand ? commandUndoWarning : item.cannotRollbackReason ?? '无法撤销',
   }
 }
 
@@ -196,7 +206,7 @@ function toTask(task: StoredTask, latestByLocation: ReadonlyMap<string, TaskRoll
   }
 }
 
-type RollbackView = Pick<TaskRollbackSnapshot, 'files'> & Partial<Pick<TaskRollbackSnapshot, 'rollbackHistory' | 'taskStatus'>>
+type RollbackView = Pick<TaskRollbackSnapshot, 'files'> & Partial<Pick<TaskRollbackSnapshot, 'rollbackHistory' | 'taskStatus' | 'commandSummary'>>
 
 /** 历史按写入顺序追加。只跳过已经恢复的记录，遇到全失败或已失效的一次，不能替客户往前找。 */
 export function teamworkRestore(rollback: RollbackView | null) {
@@ -216,6 +226,7 @@ export function failureName({ relativeLocation, displayName }: TaskRollbackFaile
 /** 主程序给的快照换成画面要的样子。只换样子，不替客户定任何事。 */
 export function toTeamwork(snapshot: TeamworkSnapshot, rollback: RollbackView | null): Teamwork {
   const files = rollback?.files ?? []
+  const commands = rollback?.commandSummary
   const { record: restore, failures: restoreFailures, retryFileChangeIds } = teamworkRestore(rollback)
   const retryable = new Set(retryFileChangeIds)
   const failures = rollback?.rollbackHistory?.at(-1)?.failedFiles
@@ -252,6 +263,9 @@ export function toTeamwork(snapshot: TeamworkSnapshot, rollback: RollbackView | 
     summary: snapshot.summary,
     primaryTaskId: snapshot.primaryTaskId ?? undefined,
     changes: files.map(toFileChange),
+    hasUntrackedCommandChanges: (commands?.untrackedDiffCount ?? 0) > 0,
+    uncheckedCommandNotice: commands?.ranCommands && !commands.untrackedDiffCount && commands.notice
+      ? '未能核对全部文件，这条命令改的文件撤销不了。' : undefined,
     restoreCount: restore && (restore.undoFailedFiles.length || restore.affectedFileChangeIds.length),
     undoFailures: failures?.map((file) => ({ id: file.fileChangeId, name: failureName(file), reason: file.reasonMessage })),
     restoreFailures: restoreFailures.map((file) => ({ id: file.fileChangeId, name: failureName(file), reason: file.reasonMessage, retryable: retryable.has(file.fileChangeId) })),

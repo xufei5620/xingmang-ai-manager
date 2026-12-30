@@ -396,6 +396,149 @@ describe('teamwork permissions', () => {
     expect(read('旧.md')).toBe('旧')
   })
 
+  it('offers protected commands in a small folder and waits for consent before taking the backup', async () => {
+    fs.writeFileSync(at('旧.md'), '原稿')
+    const world = create(behaveWell(plan({ writes: ['旧.md'], provider: 'deepseek' }), {
+      work: async (turn) => {
+        const answer = await turn.request({ kind: 'command', command: 'format .' })
+        if (answer.allow) fs.writeFileSync(at('旧.md'), '改稿')
+        answer.done()
+        turn.finish({ summary: '排好版了' })
+      },
+    }))
+    const begin = vi.spyOn(world.rollback.recorder, 'beginCommand')
+    const { teamworkId } = await start(world, 'auto')
+    const { approvals: [request] } = await until(world, ({ approvals }) => approvals.length > 0)
+    expect(request).toMatchObject({ kind: 'command', command: 'format .', canUndo: true, choices: ['allow-once', 'deny'] })
+    expect(request.detail).toContain('运行前会先备份')
+    expect(rounds(world, 'work')[0].prompt).toContain('改文件用自带的改文件工具，不要用命令写文件')
+    expect(begin).not.toHaveBeenCalled()
+    unwrap(await world.domain.respondApproval({ teamworkId, approvalId: request.approvalId, choice: 'allow-once' }))
+    expect(begin).toHaveBeenCalledWith(teamworkId, { requireBackup: true, providerId: 'deepseek', providerName: 'DeepSeek', plannedKeys: new Set(['旧.md']) })
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.tasks[0].artifact).toMatchObject({ location: '旧.md', exists: true })
+    expect(read('旧.md')).toBe('改稿')
+    const input = { taskId: teamworkId, scope: 'whole-task' as const }
+    const snapshot = unwrap(await world.rollback.domain.getTaskSnapshot({ taskId: teamworkId }))
+    expect(snapshot.files).toMatchObject([{ relativeLocation: '旧.md', canRollback: true, executedByProviderId: 'deepseek', executedByDisplayName: 'DeepSeek' }])
+    const { previewId } = unwrap(await world.rollback.domain.previewRollback(input))
+    expect(unwrap(await world.rollback.domain.executeRollback({ ...input, previewId })).outcome).toBe('all-succeeded')
+    expect(read('旧.md')).toBe('原稿')
+  })
+
+  it('restores both planned command edits without rolling back a concurrent unplanned save', async () => {
+    for (const name of ['甲.txt', '乙.txt', '笔记.txt']) fs.writeFileSync(at(name), '原文')
+    const world = create(behaveWell(plan({ writes: ['甲.txt', '乙.txt'] }), {
+      work: async (turn) => {
+        const answer = await turn.request({ kind: 'command', command: 'format .' })
+        if (answer.allow) {
+          fs.writeFileSync(at('甲.txt'), '改甲')
+          fs.writeFileSync(at('笔记.txt'), '手写笔记')
+          fs.writeFileSync(at('乙.txt'), '改乙')
+        }
+        answer.done()
+        turn.finish({ summary: '完成' })
+      },
+    }))
+    const { teamworkId } = await start(world)
+    const { approvals: [{ approvalId }] } = await until(world, ({ approvals }) => approvals.length > 0)
+    unwrap(await world.domain.respondApproval({ teamworkId, approvalId, choice: 'allow-once' }))
+    await until(world, ({ status }) => status === 'completed')
+    const input = { taskId: teamworkId, scope: 'whole-task' as const }
+    const rollback = world.rollback.domain
+    const { previewId, customerModifiedFiles } = unwrap(await rollback.previewRollback(input))
+    expect(customerModifiedFiles).toMatchObject([{ relativeLocation: '笔记.txt', customerModifiedNotice: expect.stringContaining('无法确认') }])
+    expect(await rollback.executeRollback({ ...input, previewId })).toMatchObject({ ok: false, error: { code: 'CUSTOMER_FILE_CHOICE_REQUIRED' } })
+    const customerFileChoices = [{ fileChangeId: customerModifiedFiles[0].fileChangeId, decision: 'skip' as const }]
+    const { record } = unwrap(await rollback.executeRollback({ ...input, previewId, customerFileChoices }))
+    expect([read('甲.txt'), read('乙.txt'), read('笔记.txt')]).toEqual(['原文', '原文', '手写笔记'])
+    unwrap(await rollback.undoRollback({ taskId: teamworkId, rollbackRecordId: record.rollbackRecordId }))
+    expect([read('甲.txt'), read('乙.txt'), read('笔记.txt')]).toEqual(['改甲', '改乙', '手写笔记'])
+  })
+
+  it.each(['deny', 'allow-once'] as const)('asks again if the backup fails and only sends the new %s decision to the original command', async (choice) => {
+    const world = create(behaveWell(plan({ writes: ['甲.md'] }), {
+      work: async (turn) => {
+        const answer = await turn.request({ kind: 'command', command: 'format .' })
+        answer.done()
+        turn.finish({ summary: String(answer.allow) })
+      },
+    }))
+    const begin = vi.spyOn(world.rollback.recorder, 'beginCommand')
+    const reply = vi.spyOn(world.port, 'respondApproval')
+    const { teamworkId } = await start(world, 'auto')
+    const { approvals: [first] } = await until(world, ({ approvals }) => approvals.length > 0)
+    expect(first.canUndo).toBe(true)
+    // 看卡片时新放进一个超出备份上限的文件。
+    fs.writeFileSync(at('大表.csv'), 'x'.repeat(2_000))
+    const original = { teamworkId, approvalId: first.approvalId, choice: 'allow-once' as const }
+    const warning = unwrap(await world.domain.respondApproval(original))
+    expect(warning.tasks[0].status).toBe('awaiting-approval')
+    expect(warning.approvals).toMatchObject([{
+      kind: 'command', command: 'format .', canUndo: false, choices: ['allow-once', 'deny'],
+      detail: expect.stringContaining('这条命令改的文件撤销不了'),
+    }])
+    const { approvalId } = warning.approvals[0]
+    expect(approvalId).not.toBe(first.approvalId)
+    expect(await world.domain.respondApproval(original)).toMatchObject({ ok: false, error: { code: 'REQUEST_EXPIRED' } })
+    expect(reply).not.toHaveBeenCalled()
+    unwrap(await world.domain.respondApproval({ teamworkId, approvalId, choice }))
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.tasks[0].resultSummary).toBe(String(choice === 'allow-once'))
+    expect(reply).toHaveBeenCalledTimes(1)
+    expect(begin.mock.calls.map(([, options]) => options?.requireBackup)).toEqual(choice === 'deny' ? [true] : [true, false])
+    expect(unwrap(await world.rollback.domain.getTaskSnapshot({ taskId: teamworkId })).commandSummary.commandCount).toBe(choice === 'deny' ? 0 : 1)
+    expect(world.errors).toEqual([])
+  })
+
+  it('warns on a failed preflight and records no command when the customer declines', async () => {
+    const world = create(behaveWell(plan({}), {
+      work: async (turn) => {
+        const answer = await turn.request({ kind: 'command', command: 'format .' })
+        turn.finish({ summary: String(answer.allow) })
+      },
+    }))
+    vi.spyOn(world.rollback.recorder, 'canBackupCommand').mockRejectedValueOnce(new Error('not readable'))
+    const begin = vi.spyOn(world.rollback.recorder, 'beginCommand')
+    const { teamworkId } = await start(world)
+    const { approvals: [request] } = await until(world, ({ approvals }) => approvals.length > 0)
+    expect(request).toMatchObject({ canUndo: false, detail: expect.stringContaining('这条命令改的文件撤销不了') })
+    unwrap(await world.domain.respondApproval({ teamworkId, approvalId: request.approvalId, choice: 'deny' }))
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.tasks[0].resultSummary).toBe('false')
+    expect(begin).not.toHaveBeenCalled()
+  })
+
+  it.each(['expired', 'lost receipt'] as const)('discards the backup only on a definite refusal by the tool (%s)', async (outcome) => {
+    fs.writeFileSync(at('甲.md'), '原稿')
+    const world = create(behaveWell(plan({ writes: ['甲.md'] }), {
+      work: async (turn) => {
+        const answer = await turn.request({ kind: 'command', command: 'format .' })
+        if (answer.allow) fs.writeFileSync(at('甲.md'), '命令改稿')
+        answer.done()
+        turn.finish({ summary: '已完成' })
+      },
+    }))
+    const reply = world.port.respondApproval
+    world.port.respondApproval = async (input) => {
+      if (outcome === 'expired') {
+        fs.writeFileSync(at('甲.md'), '客户改稿')
+        return false
+      }
+      await reply(input)
+      throw new Error('lost receipt')
+    }
+    const { teamworkId } = await start(world)
+    const { approvals: [{ approvalId }] } = await until(world, ({ approvals }) => approvals.length > 0)
+    unwrap(await world.domain.respondApproval({ teamworkId, approvalId, choice: 'allow-once' }))
+    if (outcome === 'expired') rounds(world, 'work')[0].finish({ summary: '没有执行' })
+    await until(world, ({ status }) => status === 'completed')
+    const snapshot = unwrap(await world.rollback.domain.getTaskSnapshot({ taskId: teamworkId }))
+    expect(snapshot.commandSummary.commandCount).toBe(outcome === 'expired' ? 0 : 1)
+    expect(snapshot.files.map(({ relativeLocation }) => relativeLocation)).toEqual(outcome === 'expired' ? [] : ['甲.md'])
+    expect(read('甲.md')).toBe(outcome === 'expired' ? '客户改稿' : '命令改稿')
+  })
+
   it('refuses writes outside the folder and offers only a refusal for a truncated request', async () => {
     const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), {
       work: async (turn) => {
@@ -433,12 +576,18 @@ describe('teamwork permissions', () => {
     fs.rmSync(path.join(base, 'data'), { recursive: true })
     const windows = create(world.control.behave)
     windows.control.providers = providers.map((provider) => ({ ...provider, readsByCommand: true }))
+    const check = vi.spyOn(windows.rollback.recorder, 'canBackupCommand')
+    const begin = vi.spyOn(windows.rollback.recorder, 'beginCommand')
     fs.rmSync(at('甲.md'))
+    fs.writeFileSync(at('大表.csv'), 'x'.repeat(2_000))
     await start(windows)
     const { teamworkId, approvals, tasks } = await until(windows, (snapshot) => snapshot.approvals.length > 0)
+    expect(check).toHaveBeenCalledWith(teamworkId)
     expect(approvals[0]).toMatchObject({ kind: 'command', command: 'type 甲.md', canUndo: false })
+    expect(approvals[0].detail).toMatch(/用于查看文件内容.*这条命令改的文件撤销不了/)
     expect(tasks[0].status).toBe('awaiting-approval')
     unwrap(await windows.domain.respondApproval({ teamworkId, approvalId: approvals[0].approvalId, choice: 'allow-once' }))
+    expect(begin).toHaveBeenCalledWith(teamworkId, expect.objectContaining({ requireBackup: false, providerId: approvals[0].providerId }))
     await until(windows, ({ status }) => status === 'completed')
     expect(answers).toEqual([false, true])
   })
@@ -2653,6 +2802,30 @@ describe('teamwork interruptions', () => {
 })
 
 describe('teamwork stop, restart and account change', () => {
+  it.each(['stop', 'switch'] as const)('cancels a command if a %s is requested during the backup', async (event) => {
+    const world = create(behaveWell(plan({ writes: ['甲.md'] }), {
+      work: async (turn) => { await turn.request({ kind: 'command', command: 'format .' }) },
+    }))
+    const booking = gate()
+    const reply = vi.spyOn(world.port, 'respondApproval')
+    const cancel = vi.fn(async () => undefined)
+    world.rollback.recorder.canBackupCommand = async () => true
+    world.rollback.recorder.beginCommand = async () => { await booking.pass(); return 'pending' }
+    world.rollback.recorder.cancelCommand = cancel
+    const { teamworkId } = await start(world)
+    const { approvals: [{ approvalId }] } = await until(world, ({ approvals }) => approvals.length > 0)
+    const answering = world.domain.respondApproval({ teamworkId, approvalId, choice: 'allow-once' })
+    await booking.reached
+    // 换号前会先通知分工停下来，此时旧的登录还可能有效。
+    const stopping = event === 'stop' ? world.domain.stop({ teamworkId }) : world.service.handleAccountChange()
+    await new Promise((resolve) => setImmediate(resolve))
+    booking.open()
+    await Promise.all([stopping, answering])
+    expect(reply.mock.calls.some(([{ allow }]) => allow)).toBe(false)
+    expect(cancel).toHaveBeenCalledWith('pending')
+    expect(await current(world)).toMatchObject({ status: 'stopped', approvals: [] })
+  })
+
   const never: FakeBehavior = () => undefined
 
   it('does not resume a later stop from an earlier header even if both show stopped', async () => {
@@ -3051,7 +3224,9 @@ describe('teamwork while the app gets ready to quit', () => {
     // 客户点了同意，正在记账：这一步占着队，后面的都排着。
     const booking = gate()
     const beginCommand = world.rollback.recorder.beginCommand
-    world.rollback.recorder.beginCommand = async (taskId) => { await booking.pass(); return beginCommand(taskId) }
+    const reply = vi.spyOn(world.port, 'respondApproval')
+    const cancel = vi.spyOn(world.rollback.recorder, 'cancelCommand')
+    world.rollback.recorder.beginCommand = async (taskId, options) => { await booking.pass(); return beginCommand(taskId, options) }
     const answering = world.domain.respondApproval({ teamworkId: ready.teamworkId, approvalId: approvals[0].approvalId, choice: 'allow-once' })
     await booking.reached
     opening.open()
@@ -3059,6 +3234,8 @@ describe('teamwork while the app gets ready to quit', () => {
     const quitting = world.service.suspend()
     booking.open()
     await Promise.all([answering, quitting])
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(reply.mock.calls.some(([{ allow }]) => allow)).toBe(false)
     await settle()
     expect(rounds(world, 'work')).toHaveLength(1)
     expect(await current(world)).toMatchObject({ status: 'stopped', tasks: [{ status: 'stopped' }, { status: 'stopped' }] })

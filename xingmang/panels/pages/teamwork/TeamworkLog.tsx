@@ -4,7 +4,7 @@ import { classNames } from '../../ui/class-names'
 import { Button } from '../../ui/controls'
 import { Icon, type IconName } from '../../ui/Icon'
 import { ProviderBadge } from '../../ui/ProviderLogo'
-import { countReturns, describeUndone, findProvider, hasPassedReview } from './task-state'
+import { countReturns, describeUndone, findProvider, hasPassedReview, planUndo } from './task-state'
 import { hasTextResult } from './TextResult'
 import type { Teamwork, TeamworkEntry, TeamworkProvider, TeamworkRequest } from './types'
 
@@ -100,14 +100,36 @@ export function RequestCard({ request, provider, onRespond }: { request: Teamwor
   )
 }
 
+export function CommandChangeNotice({ teamwork, compact }: { teamwork: Teamwork; compact?: boolean }) {
+  const files = teamwork.changes.filter((change) => !change.undone && change.blockedByCommand)
+  const notice = files.length || teamwork.hasUntrackedCommandChanges ? '这几处由命令改动，撤销不了' : teamwork.uncheckedCommandNotice
+  if (!notice) return null
+  return (
+    <section className="teamwork-request teamwork-undo-failures" role="status">
+      <b>{notice}</b>
+      {!compact && files.length > 0 && <ul>{files.map(({ id, name }) => <li key={id}><bdi>{name}</bdi></li>)}</ul>}
+    </section>
+  )
+}
+
 export function ChangeActions({ teamwork, onUndo, onRestore, onSaveAsBot }: Pick<LogActions, 'onUndo' | 'onRestore' | 'onSaveAsBot'> & { teamwork: Teamwork }) {
   const undone = onRestore ? describeUndone(teamwork.changes, teamwork.restoreCount) : null
   const restoreFailures = teamwork.restoreFailures ?? []
   const retryCount = restoreFailures.filter((file) => file.retryable).length
   const save = undone === null ? onSaveAsBot : undefined
-  const undo = teamwork.changes.some((change) => !change.undone) ? onUndo : undefined
+  const { available, blocked } = planUndo(teamwork.changes)
+  const undo = available.length > 0 ? onUndo : undefined
+  // 没有撤销入口时，其他文件的原因也要能直接看见。
+  const otherBlocked = undo ? [] : blocked.filter((change) => !change.blockedByCommand)
   return (
     <>
+      <CommandChangeNotice teamwork={teamwork} />
+      {otherBlocked.length > 0 && (
+        <section className="teamwork-request teamwork-undo-failures" role="status">
+          <b>以下文件无法撤销</b>
+          <ul>{otherBlocked.map(({ id, name, blockedReason }) => <li key={id}><bdi>{name}</bdi>　{blockedReason}</li>)}</ul>
+        </section>
+      )}
       {teamwork.undoFailures && teamwork.undoFailures.length > 0 && (
         <section className="teamwork-request error teamwork-undo-failures" role="status">
           <b>以下文件未能撤销</b>

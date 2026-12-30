@@ -111,10 +111,13 @@ export interface TeamworkFileChange {
   undone?: boolean
   /** 做完以后客户自己又改过，默认不选。 */
   editedByCustomer?: boolean
+  editNotice?: string
   /** 后来别的任务又改过，撤销会连那次一起退掉，也默认不选。 */
   editedLater?: boolean
   /** 有值就是退不回来，写明原因。 */
   blockedReason?: string
+  /** 命令改动也可能有备份，只有未留住原样的才标记。 */
+  blockedByCommand?: boolean
 }
 
 export interface ConsentedFile {
@@ -160,6 +163,9 @@ export interface Teamwork {
   /** 最后交给客户的那一份在哪一项里。没写就用最后一步的最后一项。 */
   primaryTaskId?: string
   changes: ReadonlyArray<TeamworkFileChange>
+  /** 主程序汇总里有无法撤销的命令改动，明细可能不全。 */
+  hasUntrackedCommandChanges?: boolean
+  uncheckedCommandNotice?: string
   /** 恢复只对应一次撤销，文件清单还包括其他批次的历史。 */
   restoreCount?: number
   undoFailures?: ReadonlyArray<{ id: string; name: string; reason: string }>

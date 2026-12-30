@@ -49,7 +49,7 @@ export interface StoredChange {
   providerId: string
   providerName: string
   source: TaskFileChangeSource
-  /** 命令直接改出来的：只列出来，不退。 */
+  /** 仅未能留原样的命令差异填此项。有副本的和普通改动一样由前后位置判断。 */
   operation: Exclude<TaskFileOperation, 'moved'> | null
   oversized: boolean
   /** 断电那一刻没来得及核对，分不清是 AI 改的还是后来改的。 */
@@ -231,7 +231,7 @@ export interface TaskStore {
   load(owner: TaskOwner): Promise<StoredTask[]>
   save(task: StoredTask): Promise<void>
   /** 复制并核对过内容才算留好。留不成就抛错，不留半份。 */
-  keepCopy(task: StoredTask, sourcePath: string, isProtected: (taskKey: string) => boolean): Promise<StoredCopy>
+  keepCopy(task: StoredTask, sourcePath: string, isProtected: (taskKey: string) => boolean, byteLimit?: number): Promise<StoredCopy>
   copyPath(task: StoredTask, copy: StoredCopy): string
   hasCopy(task: StoredTask, copy: StoredCopy): Promise<boolean>
   dropCopies(task: StoredTask, copies: ReadonlyArray<StoredCopy>): Promise<void>
@@ -454,8 +454,9 @@ export function createTaskStore(
       await writeAtomicSafeUtf8File(path.join(directory, 'task.json'), JSON.stringify(task), label)
     },
 
-    async keepCopy(task, sourcePath, isProtected) {
-      const before = await fingerprintFile(sourcePath, limits.maxSingleFileBytes)
+    async keepCopy(task, sourcePath, isProtected, byteLimit = limits.maxSingleFileBytes) {
+      const maximum = Math.min(byteLimit, limits.maxSingleFileBytes)
+      const before = await fingerprintFile(sourcePath, maximum)
       if (!before || before.sha256 === null) throw new SourceChangedError()
       const key = taskKey(task.owner, task.taskId)
       await makeRoom(before.size, isProtected, key)
@@ -464,9 +465,9 @@ export function createTaskStore(
       const target = copyPath(task, copy)
       let kept = false
       try {
-        await copyBoundedFileExclusive(sourcePath, target, limits.maxSingleFileBytes, '原文件')
-        const stored = await readBoundedFileDigest(target, limits.maxSingleFileBytes, '副本')
-        const source = await fingerprintFile(sourcePath, limits.maxSingleFileBytes)
+        await copyBoundedFileExclusive(sourcePath, target, maximum, '原文件')
+        const stored = await readBoundedFileDigest(target, maximum, '副本')
+        const source = await fingerprintFile(sourcePath, maximum)
         if (stored.sha256 !== before.sha256 || !sameContent(source, before)) throw new SourceChangedError()
         kept = true
       } finally {

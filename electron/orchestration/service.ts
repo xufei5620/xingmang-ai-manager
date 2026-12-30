@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { readDirectoryEntries } from '../bounded-directory'
 import { copyBoundedFileExclusive } from '../bounded-file'
 import { CHAT_PERMISSION_MODES, type ChatPermissionMode } from '../ui-bridge/core/chat-contract'
-import type { TaskChangeRecorder, TaskReviewRunner } from '../task-rollback'
+import { CommandBackupUnavailableError, type TaskChangeRecorder, type TaskReviewRunner } from '../task-rollback'
 import type { PagePictureMaker } from '../group-chat/page-picture'
 import type { TaskRollbackDomainService } from '../ui-bridge/core/task-rollback-contract'
 import type { UiAccountLease, UiDomainError, UiResult } from '../ui-bridge/core/common'
@@ -132,6 +132,8 @@ interface LiveRound {
   text: string
   readonly resultStream?: ReturnType<typeof createResultStream>
   readonly granted: Map<string, GrantedAction>
+  /** 停止和放行在同一队里。排到停止之前，备份完的命令就不能再交给工具。 */
+  stopRequested?: boolean
   deniedCheck?: string
   /** 对话那边最后说的：工具关掉了没有。还没说的没有这一项。 */
   toolClosed?: boolean
@@ -1388,6 +1390,27 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     return live.round.purpose === 'rework' ? 'reworking' : 'running'
   }
 
+  function addCommandApproval(team: StoredTeamwork, live: LiveRound, portApprovalId: string, decision: Extract<PermissionDecision, { kind: 'command' }>, canUndo: boolean): void {
+    const purpose = live.round.purpose === 'review' ? '用于查看文件内容。' : ''
+    const detail = canUndo
+      ? '运行前会先备份所选文件夹里的文件，不含链接、依赖和仓库内部文件。清单外的改动请核对后再撤销。'
+      : '没能备份，这条命令改的文件撤销不了。还要运行吗？'
+    addApproval(team, live, portApprovalId, decision, {
+      kind: 'command',
+      title: '运行命令',
+      detail: purpose + detail,
+      fileNames: [],
+      command: decision.command,
+      canUndo,
+      choices: ['allow-once', 'deny'],
+    })
+  }
+
+  /** 备份期间可能已经退出、换号，或者工具已经结束了这一轮。 */
+  function commandStillPending(live: LiveRound): boolean {
+    return !suspended && !live.stopRequested && isCurrent(live.lease) && lives.get(live.sessionId) === live && live.toolClosed === undefined
+  }
+
   /** 还有别的没答就继续等，都答完了才回到「进行中」。 */
   function leaveWaiting(team: StoredTeamwork, live: LiveRound): void {
     const task = taskOf(team, live.round.taskId)
@@ -1599,7 +1622,13 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         choices: ['deny'],
       })
     } else if (decision.kind === 'command') {
-      addApproval(team, live, event.approvalId, decision, { kind: 'command', title: '运行命令', detail: live.round.purpose === 'review' ? '用于查看文件内容。命令对文件的修改无法撤销。' : '命令对文件的修改无法撤销。', fileNames: [], command: decision.command, canUndo: false, choices: ['allow-once', 'deny'] })
+      if (!commandStillPending(live)) return
+      const canUndo = await recorder.canBackupCommand(team.teamworkId).catch((error: unknown) => {
+        report('teamwork-command-preflight-failed', error)
+        return false
+      })
+      if (!commandStillPending(live)) return
+      addCommandApproval(team, live, event.approvalId, decision, canUndo)
     } else if (decision.kind === 'other') {
       addApproval(team, live, event.approvalId, decision, { kind: 'other', title: '其他操作', detail: cleanLine(decision.summary, 300) || null, fileNames: [], command: null, canUndo: false, choices: ['allow-once', 'deny'] })
     } else {
@@ -1679,11 +1708,38 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       return
     }
     // 说不清会不会改文件的操作，跟命令一样前后各看一遍文件夹。
-    const commandRunId = await recorder.beginCommand(team.teamworkId)
+    if (!commandStillPending(live)) return
+    const command = decision.verdict === 'ask' && decision.kind === 'command' ? decision : null
+    const requireBackup = command !== null && pending.view.canUndo
+    const { providerId } = live.round
+    let commandRunId: string
+    try {
+      commandRunId = await recorder.beginCommand(team.teamworkId, {
+        requireBackup,
+        providerId,
+        providerName: providerOf(team, providerId)?.displayName ?? providerId,
+        plannedKeys: live.round.purpose === 'review' ? new Set() : consentedNow(team, task),
+      })
+    } catch (error) {
+      if (!commandStillPending(live)) return
+      if (command && requireBackup && error instanceof CommandBackupUnavailableError) {
+        // 客户同意的是有备份的那一次。工具仍在等原请求，新卡换编号，旧卡重发不能代答。
+        addCommandApproval(team, live, portApprovalId, command, false)
+        return
+      }
+      report('teamwork-command-start-failed', error)
+      await answerPort(live, portApprovalId, false, '未能保存操作记录，请先停止。')
+      await haltTask(team, task, 'backup-failed', '未能保存操作记录，已暂停。请检查电脑剩余空间后重试。')
+      return
+    }
+    if (!commandStillPending(live)) {
+      await recorder.cancelCommand(commandRunId)
+      return
+    }
     live.granted.set(portApprovalId, { changes: [], commandRunId })
     if (await answerPort(live, portApprovalId, true) === false) {
       live.granted.delete(portApprovalId)
-      await settleAction(team, live, { changes: [], commandRunId })
+      await recorder.cancelCommand(commandRunId)
     }
   }
 
@@ -1945,6 +2001,9 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       await loadOwner(lease)
       const team = teams.get(teamworkId)
       if (!team || ownerKey(team.owner) !== ownerKey(lease)) return refuse('TEAMWORK_NOT_FOUND', '没有找到这组任务。')
+      if (whilePending === 'stop' && team.status === 'running' && isCurrent(lease)) {
+        for (const live of liveRoundsOf(team)) live.stopRequested = true
+      }
       return await enqueue(teamworkId, async () => {
         if (!isCurrent(lease) || teams.get(teamworkId) !== team) return refuse('ACCOUNT_SWITCHED', '账号已切换，请重新打开。')
         if (suspended) return notNow()
@@ -2561,6 +2620,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     getActiveCount: () => new Set([...lives.values()].map(({ teamworkId }) => teamworkId)).size,
     async handleAccountChange() {
       drawing?.abort()
+      for (const live of lives.values()) live.stopRequested = true
       leaving = leaving.then(async () => {
         await stopEverything('stopped-by-customer')
         await tellAllUnclosed()

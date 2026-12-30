@@ -372,6 +372,42 @@ describe('teamwork page', () => {
     expect(render({ ...team, changes: [] })).not.toContain('撤销本次修改</button>')
   })
 
+  it('also shows the command warning inside the result tab without changing the delivered text', () => {
+    const output = render({ ...textDelivery(), hasUntrackedCommandChanges: true }, { tab: 'result' })
+    const result = output.split('teamwork-panel-body result')[1]
+    expect(result).toContain('这几处由命令改动，撤销不了')
+    expect(result).toContain('最终文案')
+    expect(output).not.toContain('撤销本次修改</button>')
+  })
+
+  it.each(['stopped', 'finished'] as const)('names the command changes that cannot be undone on a %s team and offers only usable actions', (sample) => {
+    const { finished, undone } = teamworkSamples
+    const team = teamworkSamples[sample]
+    const blocked = { ...finished.changes[2], name: '报表/命令修改.csv', blockedByCommand: true, blockedReason: '这条命令改的文件撤销不了' }
+    const only = render({ ...team, changes: [blocked] })
+    expect(only).toContain('这几处由命令改动，撤销不了')
+    expect(only).toContain('报表/命令修改.csv')
+    expect(only).not.toContain('撤销本次修改</button>')
+    const mixed = render({ ...team, changes: [blocked, finished.changes[0]] })
+    expect(mixed).toContain('这几处由命令改动，撤销不了')
+    expect(mixed).toContain('撤销本次修改</button>')
+    const partial = render({ ...team, changes: [blocked, undone.changes[0]], restoreCount: 1 })
+    expect(partial).toContain('这几处由命令改动，撤销不了')
+    expect(partial).toContain('已撤销 1 项修改')
+    expect(partial).toContain('恢复</button>')
+    expect(partial).not.toContain('撤销本次修改</button>')
+  })
+
+  it('explains an unavailable undo even without a file list and does not blame a command for other blocks', () => {
+    const { finished } = teamworkSamples
+    const summary = render({ ...finished, changes: [], hasUntrackedCommandChanges: true })
+    expect(summary).toContain('这几处由命令改动，撤销不了')
+    expect(summary).not.toContain('撤销本次修改</button>')
+    const other = render({ ...finished, changes: [{ ...finished.changes[0], blockedReason: '原文件备份已过期' }] })
+    expect(other).toContain('原文件备份已过期')
+    expect(other).not.toMatch(/由命令改动|撤销本次修改<\/button>/)
+  })
+
   it('does not say every check passed when one task was never checked', () => {
     const { finished } = teamworkSamples
     expect(render(finished)).toContain('4 项检查全部通过')

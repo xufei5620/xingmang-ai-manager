@@ -1,4 +1,5 @@
 export { createTaskRollbackService } from './service'
+export { CommandBackupUnavailableError } from './command-snapshot'
 export type {
   BeginTaskInput,
   CommandCheck,
