@@ -292,7 +292,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
           const asset = await (turn.video ? options.library.measureVideo : options.library.read)(account.folder, assetId)
           await options.library.register(account.folder, asset, {
             title: turn.prompt, origin: turn.place === 'edit' ? 'edited' : 'generated', modelName: turn.modelName,
-            onAdded: account.assetsChanged,
+            slot: output.outputId, onAdded: account.assetsChanged,
           })
         } catch (error) {
           const reason = error instanceof CanvasFailure && (error.code === 'WRITE_FAILED' || error.code === 'LIMIT_REACHED') ? error.message : null
@@ -687,6 +687,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     let finish!: () => void
     const entry: Fetching = { turn, operationId, controller: new AbortController(), done: new Promise((resolve) => { finish = resolve }), again: false }
     fetching.set(outputId, entry)
+    options.library.holdVideo(account.folder, outputId)
     void (async () => {
       try {
         // 刚叫停的那一份先松手：generation-desk 里同一段只认一份在取的。
@@ -696,6 +697,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
         options.log?.('canvas.video.fetch-failed', error)
       } finally {
         if (fetching.get(outputId) === entry) fetching.delete(outputId)
+        if (!fetching.has(outputId)) await options.library.release(account.folder, [outputId], account.assetsChanged)
         finish()
       }
     })()
@@ -805,6 +807,14 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
         const { request } = await whileOrdering(turn, account.desk.generate(account.userId, {
           projectId: turn.deskProjectId, requestId: output.outputId, operationId: output.operationId, trigger: 'manual', unitCount: 1, startNew,
         }, async (context) => {
+          // 排队后、真正交单前再核一次。只在还没有叫过发送器时才可以确定没有扣费。
+          try {
+            await options.library.checkBeforeSend(account.folder, output.outputId)
+            account.folder.assertCurrent()
+            context.signal.throwIfAborted()
+          } catch (error) {
+            throw new GenerationNotSubmitted(error instanceof CanvasFailure ? error.message : canvasMessages.folderNotReady)
+          }
           const { reply, failure } = await output.send(turn.video ? keepingTaskId(account, turn, context) : context)
           if (failure) ended = { ending: failure.kind === 'other' ? 'failed' : failure.kind, message: customerReason(failure.message) }
           return reply
@@ -854,9 +864,14 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       const unresolved = !startNew && (await isUnresolved(account, turn.place, deskProjectId, outputs, turns)
         || (outputs.some(({ kitItem }) => kitItem) && await isKitUnresolvedElsewhere(account, turn, deskProjectId, build)))
       if (unresolved) throw new CanvasFailure('PREVIOUS_UNRESOLVED', generationUnresolvedMessage)
-      // 登记、扣费前算上正在做的那几张。原单查询和补存不走这里，不能把已付费的图挡在外面。
-      await options.library.requireRoom(account.folder, outputs.length + reserved.size - operations.size + live.size + finishing + fetching.size)
-      return await register(account, turn, startNew, deskProjectId, outputs)
+      const slots = outputs.map(({ outputId }) => outputId)
+      await options.library.reserve(account.folder, slots, account.assetsChanged)
+      try {
+        return await register(account, turn, startNew, deskProjectId, outputs)
+      } catch (error) {
+        await options.library.release(account.folder, slots, account.assetsChanged)
+        throw error
+      }
     } finally {
       for (const id of operations) reserved.delete(id)
     }
@@ -911,6 +926,9 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       entry.done = run(account, stored, output, startNew).catch((error: unknown) => {
         live.delete(output.outputId)
         options.log?.('canvas.generate.failed', error)
+      }).finally(() => {
+        // 视频接单后由取回那一步接手。已写入的图在清单锁内换掉了占位。
+        if (!fetching.has(output.outputId)) return options.library.release(account.folder, [output.outputId], account.assetsChanged)
       })
     }
     return view(stored, { requests: new Map(), uncertain: false })
