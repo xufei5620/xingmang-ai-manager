@@ -5,7 +5,7 @@ const { spawnSync } = require('node:child_process')
 const { createHash } = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
-const { ARCHITECTURES, PRODUCT_PREFIX, releaseArtifactNames } = require('./macos-artifact-names.cjs')
+const { ARCHITECTURES, PRODUCT_PREFIX, releaseArtifactNames, developerIdArtifactNames } = require('./macos-artifact-names.cjs')
 const { requirePlainVersion } = require('./rollback-release.cjs')
 const { readPinnedPublicKeys, verifyManifestText } = require('./update-manifest-signature.cjs')
 const {
@@ -21,19 +21,44 @@ function fileSize(file, limit) {
   return stat.size
 }
 
+// 两条线路的 DMG 同名。正式版必须与核准清单里的构建记录相同，
+// 和存档读回用的 SHA-512 一起算，避免把每个安装包再读一遍。
+async function verifiedImageSha512(file, size, record) {
+  const sha256 = createHash('sha256')
+  const sha512 = createHash('sha512')
+  for await (const chunk of fs.createReadStream(file)) {
+    sha256.update(chunk)
+    sha512.update(chunk)
+  }
+  if (record?.size !== size || record.sha256 !== sha256.digest('hex')) {
+    throw new Error(`正式版 ${path.basename(file)} 与清单不一致`)
+  }
+  return sha512.digest('base64')
+}
+
 async function planArchive({ directory, version, pinnedKeys, env }) {
   if (requirePlainVersion(version, '存档版本') !== version) throw new Error('请使用正式版本号存档')
   const packages = []
   const manifests = []
-  for (const site of ['xm', 'api']) {
-    const dir = path.join(directory, site === 'xm' ? 'release-artifacts' : 'release-artifacts-api')
+  const feeds = [
+    { site: 'xm', folder: 'release-artifacts', macDigest: 'XM_MAC_SHA256' },
+    { site: 'api', folder: 'release-artifacts-api', macDigest: 'API_MAC_SHA256' },
+  ]
+  if (version === '0.2.28') {
+    feeds.push({ site: 'xm', folder: 'release-artifacts-developer-id', macDigest: 'XM_DEVELOPER_ID_SHA256', developerId: true })
+  }
+  for (const { site, folder, macDigest, developerId = false } of feeds) {
+    const dir = path.join(directory, folder)
     const base = new URL(resolveUpdateUrlForVersion(version, site))
+    if (developerId) base.pathname += 'developer-id/'
     function target(relative) {
       return { key: base.pathname.slice(1) + relative, url: new URL(relative, base).href }
     }
     const installer = `${PRODUCT_PREFIX}-${version}-Setup.exe`
-    const mac = ARCHITECTURES.map(arch => releaseArtifactNames(version, arch))
-    for (const name of ['latest.yml', 'latest-mac.yml']) {
+    const names = developerId ? developerIdArtifactNames : releaseArtifactNames
+    const mac = ARCHITECTURES.map(arch => names(version, arch))
+    let images
+    for (const name of developerId ? ['latest-mac.yml'] : ['latest.yml', 'latest-mac.yml']) {
       const file = path.join(dir, name)
       const size = fileSize(file, MAX_METADATA_BYTES)
       const bytes = fs.readFileSync(file)
@@ -47,13 +72,17 @@ async function planArchive({ directory, version, pinnedKeys, env }) {
         throw new Error(`${site} 的 ${name} 与 ${version} 版本的安装包不一致`)
       }
       const digest = createHash('sha256').update(bytes).digest('hex')
-      if (!windows && digest !== env[site.toUpperCase() + '_MAC_SHA256']) {
-        throw new Error(`${site} 的 Mac 清单与签发时不一致`)
+      if (!windows && digest !== env[macDigest]) {
+        throw new Error(`${developerId ? 'xm 正式版' : site} 的 Mac 清单与签发时不一致`)
+      }
+      if (developerId) {
+        images = metadata.xingmangDeveloperIdDmgs
+        if (!images || Object.keys(images).length !== mac.length) throw new Error('正式版清单缺少两种架构的 DMG 记录')
       }
       const relative = `manifests/${version}/${name}`
       manifests.push({
         ...target(relative), file, size, type: 'text/yaml', sha512: createHash('sha512').update(bytes).digest('base64'),
-        digest, site, windows,
+        digest, digestKey: windows ? site + '_windows_sha256' : macDigest.toLowerCase(),
       })
       for (const entry of metadata.files) {
         const payload = path.join(dir, entry.rawUrl)
@@ -77,9 +106,10 @@ async function planArchive({ directory, version, pinnedKeys, env }) {
     }
     for (const { dmg } of mac) {
       const file = path.join(dir, dmg)
+      const size = fileSize(file, MAX_ARTIFACT_BYTES)
       packages.push({
-        ...target(dmg), file, size: fileSize(file, MAX_ARTIFACT_BYTES), type: 'application/x-apple-diskimage',
-        sha512: await sha512File(file),
+        ...target(dmg), file, size, type: 'application/x-apple-diskimage',
+        sha512: developerId ? await verifiedImageSha512(file, size, images[dmg]) : await sha512File(file),
       })
     }
   }
@@ -139,7 +169,7 @@ async function archiveRelease({ directory, version, pinnedKeys, env, run = spawn
   }
   const lines = [`### ${version} 已存档，未推送`, `${env.GITHUB_SHA} · ${env.GITHUB_RUN_ID}/${env.GITHUB_RUN_ATTEMPT}`, '']
   for (const item of manifests) {
-    lines.push(`- ${item.url} · ${item.size} 字节 · ${item.site}_${item.windows ? 'windows' : 'mac'}_sha256=${item.digest}`)
+    lines.push(`- ${item.url} · ${item.size} 字节 · ${item.digestKey}=${item.digest}`)
   }
   lines.push('', '安装包和差分文件', '')
   for (const item of packages) lines.push(`- ${item.url} · ${item.size} 字节 · SHA-512 \`${item.sha512}\``)

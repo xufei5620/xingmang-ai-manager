@@ -15,13 +15,14 @@ import { platformCapabilitiesFor } from '../platform-capabilities'
 import { openWithSystemInstaller, readLinuxPackageType, resolveLinuxInstallMethod, resolveRootControlledExecutable, resolveSystemPackageOpener, systemInstallerEnvironment } from '../linux-deb-update'
 import { launchLinuxTerminal } from '../linux-terminal'
 import { cleanupFinishedLinuxHandoff, createLinuxUpdateHandoffRecordStore, handOffLinuxUpdatePackage, linuxAptCandidates, linuxMimeQueryCandidates, linuxSudoCandidates, previousLinuxHandoffFailureMessage, queryDebDefaultHandler, resolveLinuxUpdateStagingDirectory, resolvePreviousLinuxHandoff } from '../linux-update-handoff'
+import { inspectMacUpdateChannel } from '../macos-update-channel'
 import type { ReleaseGuardStore } from '../release-guard-store'
 import type { RelayEndpointId } from '../relay-sites'
 import type { RuntimeLogStore } from '../runtime-log'
 import { createServiceStatusMonitor, locateServiceStatusUrl, pickServiceSwitches, readServiceStatus, resolveHiddenPaymentMethodsFor, resolveReleasePlatforms } from '../service-status'
 import { createServiceSwitchesStore } from '../service-switches-store'
 import type { SystemService } from '../system-service'
-import { classifyDirectFeedDownloadFailure, classifyDirectFeedFailure, locateDirectUpdateFeed, packagedUpdateFeed, updateFeedLineFor } from '../update-feed-route'
+import { classifyDirectFeedDownloadFailure, classifyDirectFeedFailure, locateDirectUpdateFeed, macReleaseFeed, packagedUpdateFeed, updateFeedLineFor, usesMacReleaseFeed } from '../update-feed-route'
 import { verifyUpdatePackageDigest } from '../update-package-digest'
 import { shouldVerifyUpdateSignature, verifyUpdateEntrySignature } from '../update-package-signature'
 import { createUpdateRequestGuard } from '../update-request-guard'
@@ -34,7 +35,7 @@ import { createWindowsUpdateHandoff, createWindowsUpdateHandoffRecordStore, read
 import type { NetworkRoutes } from './network-routes'
 
 export interface UpdateFeedOptions {
-  applicationPackage: { xingmangLocalBuild?: unknown }
+  applicationPackage: { xingmangLocalBuild?: unknown; xingmangTestingBuild?: unknown }
   routes: Pick<NetworkRoutes, 'relayRouteController' | 'readRouteStatus' | 'latestRouteStatus'>
   runtimeLog: RuntimeLogStore
 }
@@ -141,6 +142,10 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
       releaseGuardStore, releaseGuardAtLaunch, updateQuitHandoff, setToolRouteRewriteMode, packageSite,
     } = wiring
     let previousAutoInstallFailureReported = false
+    const macRelease = usesMacReleaseFeed({
+      platform: process.platform, isPackaged: app.isPackaged, localBuild,
+      packageSite, version: app.getVersion(), testingBuild: applicationPackage.xingmangTestingBuild === true,
+    })
     const windowsHandoffRecords = process.platform === 'win32' && app.isPackaged
       ? createWindowsUpdateHandoffRecordStore({ filePath: path.join(managerDataDirectory, 'update-handoff.json') })
       : null
@@ -267,6 +272,12 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
         return previousAutoInstallFailureMessage(process.platform, rollback ? failed : null)
       },
       verifyPackageDigest: verifyUpdatePackageDigest,
+      // 只按运行中这个 .app 的真实签名选目录。Windows 网络线路可以回退，Mac 的签名不能。
+      prepareMacUpdateChannel: macRelease ? async () => {
+        const channel = await inspectMacUpdateChannel(process.execPath)
+        if (channel) autoUpdater.setFeedURL(macReleaseFeed(channel.kind).feed)
+        return channel
+      } : undefined,
       // electron-updater 按 `uname -a`（带电脑名）判断 Apple 芯片，Intel Mac 会被挑上 arm64 包（#1155）。
       // Intel 版在 Apple 芯片上经 Rosetta 跑时 process.arch 是 x64，这时照样算能跑 arm64，让它换回 M 系列芯片版。
       ...(process.platform === 'darwin' ? { macRunsArm64: process.arch === 'arm64' || app.runningUnderARM64Translation } : {}),
@@ -385,12 +396,13 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
         : undefined,
     })
     // 更新目录上的服务状态文件：发布者在那里标「正在维护」，没登录的人也能看到。
-    // 只在更新开着的包里读（地址来自安装包自己的更新配置）；读不到当没在维护，
+    // 星芒站 Mac 版的两个目录共用原来的状态文件。其余地址来自安装包自己的更新配置。读不到当没在维护，
     // 请求在后台走，不挡启动。Linux 上不是 .deb 装的那种更新关着，可维护提示照样
     // 要让他看到。
     const serviceStatusUrl = updaterService.getState().phase === 'disabled' && updateInstallMethod !== 'manual'
       ? null
-      : locateServiceStatusUrl(updateConfigPath, { allowLocalHttp: !app.isPackaged })
+      : macRelease ? packagedUpdateFeed().serviceStatusUrl
+        : locateServiceStatusUrl(updateConfigPath, { allowLocalHttp: !app.isPackaged })
     // 型号表也记在本地（#1154 第 6 条）：开机那轮换下架型号时状态文件还没读成功，也按上次读成功的那份算。
     const cliModelHintsStore = createCliModelHintsStore({ filePath: path.join(managerDataDirectory, 'cli-model-hints.json') })
     const cliModelsAtLaunch = serviceStatusUrl ? cliModelHintsStore.read() : null

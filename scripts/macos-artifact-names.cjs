@@ -62,6 +62,22 @@ function releaseArtifactNames(version, architecture) {
   return artifactNamesForBase(releaseArtifactBaseName(version, architecture))
 }
 
+// The signed URL is the channel boundary even if both YAML files are copied
+// into the same cache. Keep the public DMG name and the updater's arch suffix.
+function developerIdArtifactNames(version, architecture) {
+  const original = releaseArtifactNames(version, architecture)
+  const zip = `${PRODUCT_PREFIX}-${version}-Developer-ID-${CHIP_LABELS[architecture]}-${architecture}.zip`
+  return { dmg: original.dmg, zip, blockmap: zip + '.blockmap' }
+}
+
+function macosManifestNames(document) {
+  if (!Object.hasOwn(document, 'xingmangDeveloperIdSha1')) return releaseArtifactNames
+  if (typeof document.xingmangDeveloperIdSha1 !== 'string' || !/^[A-F0-9]{40}$/.test(document.xingmangDeveloperIdSha1)) {
+    throw new Error('Mac 正式线路的证书指纹无效')
+  }
+  return developerIdArtifactNames
+}
+
 module.exports = {
   ARCHITECTURES,
   CHIP_LABELS,
@@ -72,4 +88,6 @@ module.exports = {
   builderArtifactNames,
   releaseArtifactBaseName,
   releaseArtifactNames,
+  developerIdArtifactNames,
+  macosManifestNames,
 }

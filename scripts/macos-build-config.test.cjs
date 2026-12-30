@@ -244,7 +244,7 @@ test('macOS local builds use only an ad-hoc identity while release mode discover
   assert.equal(releaseConfig.extraMetadata.xingmangLocalBuild, false)
 })
 
-test('notarization stays explicitly disabled in every build mode (P-23)', () => {
+test('automatic electron-builder notarization stays explicitly disabled in every build mode (P-23)', () => {
   // `false` is load-bearing, not a default: electron-builder only skips
   // notarization when the option is exactly false. Left undefined it derives
   // credentials from whatever APPLE_* variables happen to be exported and
@@ -655,7 +655,7 @@ test('free macOS certificate creation is exposed through a focused command', () 
   )
 })
 
-test('the strict entitlements stay on disk for the day an Apple issued signature exists', () => {
+test('the strict entitlements stay on disk for Developer ID signing', () => {
   // These files are what every macOS build used until 2026-09-19, and what it
   // goes back to once a Developer ID signature is available. Without them on
   // disk electron-builder silently falls back to its own template, which
@@ -665,7 +665,7 @@ test('the strict entitlements stay on disk for the day an Apple issued signature
   }
 })
 
-test('every macOS build this repository can sign grants the library validation exception', () => {
+test('ad-hoc and self-signed macOS builds grant the library validation exception', () => {
   // Library validation compares team identifiers, and only Apple issues one.
   // An ad-hoc signature has none and neither does any self-signed certificate
   // this repository can mint, so a build that withholds the exception is
@@ -761,4 +761,544 @@ test('a build mode inherited from the surrounding process cannot decide what the
     if (previous === undefined) delete process.env.XINGMANG_UNSIGNED_RELEASE
     else process.env.XINGMANG_UNSIGNED_RELEASE = previous
   }
+})
+
+// The real secrets are step-scoped. Never inherit a publisher's environment.
+const developerIdRunner = {
+  XINGMANG_MAC_DEVELOPER_ID_RELEASE: '1',
+  GITHUB_ACTIONS: 'true',
+  GITHUB_EVENT_NAME: 'workflow_dispatch',
+  RUNNER_ENVIRONMENT: 'github-hosted',
+  RUNNER_OS: 'macOS',
+}
+const developerIdInputs = {
+  XINGMANG_MAC_DEVELOPER_ID_P12_BASE64: Buffer.from('fake-certificate').toString('base64'),
+  XINGMANG_MAC_DEVELOPER_ID_P12_PASSWORD: 'example password "with spaces"',
+  XINGMANG_MAC_DEVELOPER_ID_TEAM_ID: 'TESTTEAM01',
+  XINGMANG_MAC_NOTARY_KEY_BASE64: Buffer.from('fake-notary-key').toString('base64'),
+  XINGMANG_MAC_NOTARY_KEY_ID: 'TESTKEY001',
+  XINGMANG_MAC_NOTARY_ISSUER_ID: '00000000-0000-0000-0000-000000000001',
+}
+
+function probeDeveloperIdConfig(env, script = '') {
+  return spawnSync(process.execPath, ['-e', `const config = require('./electron-builder.config.cjs'); ${script}`], {
+    cwd: root,
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, ...env },
+  })
+}
+
+for (const missing of Object.keys(developerIdInputs)) {
+  test(`Developer ID rejects a missing ${missing} before packaging`, () => {
+    const result = probeDeveloperIdConfig({ ...developerIdRunner, ...developerIdInputs, [missing]: '  ' })
+    assert.notEqual(result.status, 0, 'must not fall back to an ad-hoc build')
+    assert.match(result.stderr, new RegExp(missing))
+    for (const value of Object.values(developerIdInputs)) {
+      assert.ok(!(result.stdout + result.stderr).includes(value))
+    }
+  })
+}
+
+test('Developer ID rejects conflicting channels, misspelled selectors and unprepared secrets', () => {
+  for (const override of [
+    ...['true', '01', ' 1', '0', ''].map(value => ({ XINGMANG_MAC_DEVELOPER_ID_RELEASE: value })),
+    { XINGMANG_MAC_FREE_RELEASE: '1', CSC_NAME: 'Free signing identity' },
+    { XINGMANG_LOCAL_BUILD: '1' },
+    { XINGMANG_RELEASE: '1' },
+    { XINGMANG_UNSIGNED_RELEASE: '1' },
+    { XINGMANG_TESTING_BUILD: '1' },
+    { XINGMANG_UPDATE_DEV: '1' },
+    { XINGMANG_MAC_CI_EPHEMERAL_SIGNING: '1' },
+    { XINGMANG_MAC_RELEASE_REHEARSAL: '1' },
+    { XINGMANG_LINUX_PACKAGE: '1' },
+    { CSC_FOR_PULL_REQUEST: 'true' },
+    {},
+  ]) {
+    const result = probeDeveloperIdConfig({ ...developerIdRunner, ...developerIdInputs, ...override })
+    assert.notEqual(result.status, 0, JSON.stringify(override))
+    assert.match(result.stderr, /Developer ID|XINGMANG_MAC_DEVELOPER_ID_RELEASE/)
+  }
+})
+
+const developerIdFingerprint = 'AB'.repeat(20)
+const preparedDeveloperId = {
+  ...developerIdRunner,
+  XINGMANG_MAC_DEVELOPER_ID_SHA1: developerIdFingerprint,
+  CSC_KEYCHAIN: path.join(os.tmpdir(), 'simulated.keychain-db'),
+}
+
+test('Developer ID binds the identity, strict entitlements, notarization hooks and ZIP-only updates', () => {
+  const probe = probeDeveloperIdConfig({ ...preparedDeveloperId, XINGMANG_UPDATE_URL: API_SITE_UPDATE_URL }, [
+    "const expect = require('node:assert/strict')",
+    'expect.equal(config.forceCodeSigning, true)',
+    'expect.equal(config.extraMetadata.xingmangLocalBuild, false)',
+    'expect.equal(config.extraMetadata.xingmangUnsignedRelease, false)',
+    'expect.equal(config.mac.identity, process.env.XINGMANG_MAC_DEVELOPER_ID_SHA1)',
+    "expect.equal(config.mac.type, 'distribution')",
+    "expect.equal(config.publish.url, 'https://updatesnew.shenfengwl.fun/xingmang-manager/developer-id/')",
+    'expect.equal(config.mac.hardenedRuntime, true)',
+    'expect.equal(config.mac.strictVerify, true)',
+    'expect.equal(config.mac.preAutoEntitlements, false)',
+    "expect.equal(config.mac.minimumSystemVersion, '13.0')",
+    'expect.equal(config.mac.extendInfo.NSMicrophoneUsageDescription, null)',
+    "expect.equal('xingmangPackageSite' in config.extraMetadata, false)",
+    "expect.equal(config.mac.entitlements, 'build/entitlements.mac.plist')",
+    "expect.equal(config.mac.entitlementsInherit, 'build/entitlements.mac.inherit.plist')",
+    "expect.notEqual(config.mac.timestamp, 'none')",
+    'expect.equal(config.mac.notarize, false)',
+    'expect.equal(config.dmg.writeUpdateInfo, false)',
+    "expect.equal(typeof config.afterSign, 'function')",
+    "expect.equal(typeof config.artifactBuildStarted, 'function')",
+    "expect.rejects(config.beforePack({ electronPlatformName: 'win32' }), /Developer ID/)",
+  ].join('\n'))
+  assert.equal(probe.status, 0, probe.stderr)
+})
+
+test('a prepared Developer ID build still rejects other channels, PRs and missing pins', () => {
+  for (const override of [
+    { XINGMANG_MAC_FREE_RELEASE: '1' }, { XINGMANG_RELEASE: '1' }, { XINGMANG_LOCAL_BUILD: '1' },
+    { XINGMANG_UNSIGNED_RELEASE: '1' }, { XINGMANG_TESTING_BUILD: '1' }, { XINGMANG_UPDATE_DEV: '1' },
+    { XINGMANG_MAC_DEVELOPER_ID_SHA1: '-' }, { CSC_KEYCHAIN: '' }, { CSC_NAME: 'Free' },
+    { XINGMANG_PACKAGE_SITE: 'api' }, { XINGMANG_PACKAGE_SITE: 'typo' },
+    { GITHUB_EVENT_NAME: 'pull_request_target' }, { RUNNER_ENVIRONMENT: 'self-hosted' },
+  ]) {
+    const result = probeDeveloperIdConfig({ ...preparedDeveloperId, ...override })
+    assert.notEqual(result.status, 0, JSON.stringify(override))
+    assert.match(result.stderr, /Developer ID/)
+  }
+})
+
+function temporaryNotaryDirectory(t) {
+  const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-notary-test-')))
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
+  return directory
+}
+
+function mockApplicationSigning(t, failure) {
+  const { createNotaryHooks, createRunner } = require('./macos-notarize.cjs')
+  const directory = temporaryNotaryDirectory(t)
+  const context = { arch: 1, appOutDir: directory, packager: { appInfo: { productFilename: '应用' } } }
+  const signing = { identity: developerIdFingerprint, keychain: path.join(directory, 'temp.keychain-db') }
+  const steps = []
+  const run = createRunner({}, (file, args) => {
+    steps.push([file, ...args])
+    if (steps.length === failure) return { status: 1, stderr: 'private diagnostic' }
+    if (args[1] === 'submit') return { status: 0, stdout: typeof failure === 'string' ? failure : '{"status":"Accepted"}' }
+    return { status: 0 }
+  })
+  return { hooks: createNotaryHooks(signing, run), context, steps }
+}
+
+test('the verified app, not the temporary upload ZIP, is stapled before either distributable', async t => {
+  const { hooks, context, steps } = mockApplicationSigning(t)
+  await assert.rejects(hooks.artifactBuildStarted(context), /尚未/)
+  await hooks.afterSign(context)
+  await hooks.artifactBuildStarted(context)
+  await assert.rejects(hooks.artifactBuildStarted({ arch: 2 }), /尚未/)
+  assert.deepEqual(steps.map(step => step.slice(0, 2).join(' ')), [
+    '/usr/bin/codesign --verify', '/usr/bin/ditto -c', '/usr/bin/xcrun notarytool', '/usr/bin/xcrun stapler',
+    '/usr/bin/xcrun stapler', '/usr/bin/codesign --verify', '/usr/sbin/spctl --assess',
+  ])
+  for (const i of [0, 5]) {
+    assert.match(steps[i].join(' '), /anchor apple generic.*1\.2\.840\.113635\.100\.6\.1\.13/)
+    assert.ok(steps[i].join(' ').includes(developerIdFingerprint))
+    assert.ok(steps[i].includes('--deep'))
+  }
+  assert.equal(steps[2][3], steps[1].at(-1))
+  assert.ok(steps[2].includes('--wait'))
+  assert.deepEqual(steps[3].slice(2), ['staple', path.join(context.appOutDir, '应用.app')])
+  assert.equal(steps[4][2], 'validate')
+  assert.deepEqual(fs.readdirSync(context.appOutDir), [])
+})
+
+test('every failed signing, notarization or verification stage prevents packaging and cleans up', async t => {
+  for (const failure of [1, 2, 3, 4, 5, 6, 7, 'bad json', '{}', '{"status":"Invalid"}', '{"status":"In Progress"}']) {
+    const { hooks, context, steps } = mockApplicationSigning(t, failure)
+    await assert.rejects(hooks.afterSign(context), error => !error.message.includes('private diagnostic'))
+    await assert.rejects(hooks.artifactBuildStarted(context), /尚未/)
+    assert.equal(steps.length, typeof failure === 'string' ? 3 : failure)
+    assert.deepEqual(fs.readdirSync(context.appOutDir), [])
+  }
+})
+
+function simulateBuilderOutput(outputDirectory) {
+  const { builderArtifactNames } = require('./macos-artifact-names.cjs')
+  const { version } = packageJson
+  fs.mkdirSync(outputDirectory)
+  const files = ['arm64', 'x64'].map(arch => {
+    const names = builderArtifactNames(version, arch)
+    for (const name of Object.values(names)) fs.writeFileSync(path.join(outputDirectory, name), arch)
+    const sha512 = require('node:crypto').createHash('sha512').update(arch).digest('base64')
+    return { url: names.zip, sha512, size: arch.length }
+  })
+  fs.writeFileSync(path.join(outputDirectory, 'latest-mac.yml'), require('yaml').stringify({
+    version, files, path: files[0].url, sha512: files[0].sha512, releaseDate: '2026-12-28T00:00:00.000Z',
+  }))
+}
+
+// The real inspection needs a whole Electron bundle; it is exercised on one in
+// verify-macos-free-artifacts.test.cjs. Here it only records what it was asked.
+function recordInspections(calls) {
+  return async ({ zip, dmg, arch, version, site, signing }) => {
+    calls.push({ operation: 'inspect', options: { shell: false }, args: [path.basename(zip), path.basename(dmg), arch, version, site, signing.team] })
+  }
+}
+
+function simulateDeveloperIdBuild(t, { fail, name, overrides, duringBuilder, wrongSite, wrongVersion, inspect } = {}) {
+  const { buildDeveloperId } = require('./macos-notarize-build.cjs')
+  const directory = temporaryNotaryDirectory(t)
+  const original = path.join(directory, 'login.keychain-db')
+  const env = { ...developerIdRunner, ...developerIdInputs, RUNNER_TEMP: directory, ...overrides }
+  const fixture = temporaryNotaryDirectory(t)
+  const calls = []
+  function spawn(executable, args, options) {
+    const tool = path.basename(executable)
+    const operation = executable === process.execPath ? 'builder'
+      : tool === 'xcrun' ? args[1] : args[0] === '-i' ? options.input.split('"')[1] : args[0]
+    calls.push({ operation, executable, args, options })
+    if (operation === 'builder' && duringBuilder) duringBuilder(options.env)
+    if (operation === fail && (fail !== 'submit' || args[2].endsWith('x64.dmg'))) {
+      return { status: 1, stderr: 'fake-certificate ' + Object.values(developerIdInputs).join(' ') }
+    }
+    let stdout = ''
+    if (operation === 'list-keychains') stdout = '"' + original + '"'
+    if (operation === 'create-keychain') fs.writeFileSync(options.input.trim().split('"').at(-2).replaceAll('\\\\', '\\'), '')
+    if (operation === 'find-identity') {
+      stdout = '  1) ' + developerIdFingerprint + ' "' + (name || 'Developer ID Application: Example (TESTTEAM01)') + '"'
+    }
+    if (operation === 'builder') simulateBuilderOutput(options.env.XINGMANG_OUTPUT_DIR)
+    if (operation === '-x') {
+      const resources = path.join(args.at(-1), '星芒AI管理工具.app', 'Contents', 'Resources')
+      fs.mkdirSync(resources, { recursive: true })
+      fs.copyFileSync(path.join(fixture, 'app.asar'), path.join(resources, 'app.asar'))
+      const url = NEW_UPDATE_URL + (wrongSite ? '' : 'developer-id/')
+      fs.writeFileSync(path.join(resources, 'app-update.yml'), 'provider: generic\nurl: ' + url + '\n')
+    }
+    if (operation === 'convert') fs.writeFileSync(args.at(-1), 'compressed')
+    if (operation === 'imageinfo') stdout = '<key>Format</key><string>ULMO</string>'
+    if (operation === 'submit') stdout = '{"status":"Accepted"}'
+    return { status: 0, stdout }
+  }
+  async function build() {
+    const app = path.join(fixture, 'app')
+    fs.mkdirSync(app)
+    fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify({
+      version: wrongVersion ? '0.0.0' : packageJson.version,
+    }))
+    await require('@electron/asar').createPackage(app, path.join(fixture, 'app.asar'))
+    return buildDeveloperId({
+      env, spawn, platform: 'darwin', ...(inspect === 'real' ? {} : { inspect: inspect || recordInspections(calls) }),
+    })
+  }
+  return { calls, directory, original, build }
+}
+
+test('a Developer ID update ZIP must contain the requested version and the separate feed', async t => {
+  for (const error of [{ wrongSite: true }, { wrongVersion: true }]) {
+    const { build, directory } = simulateDeveloperIdBuild(t, error)
+    await assert.rejects(build, { message: '核对更新 ZIP 站点和版本失败' })
+    assert.deepEqual(fs.readdirSync(directory), [])
+  }
+})
+
+test('the launcher names every missing input before invoking a tool and prints no values', async t => {
+  const names = Object.keys(developerIdInputs)
+  for (const missing of [...names.map(name => [name]), names]) {
+    const overrides = Object.fromEntries(missing.map(name => [name, '  ']))
+    const { build, calls, directory } = simulateDeveloperIdBuild(t, { overrides })
+    await assert.rejects(build, { message: 'Developer ID 缺少 GitHub 保密项 ' + missing.join('、') })
+    assert.equal(calls.length, 0)
+    assert.deepEqual(fs.readdirSync(directory), [])
+  }
+})
+
+test('the launcher refuses other sites, malformed credentials and untrusted CI before any command', async t => {
+  for (const overrides of [
+    { XINGMANG_PACKAGE_SITE: 'api' }, { XINGMANG_PACKAGE_SITE: 'typo' },
+    { XINGMANG_MAC_DEVELOPER_ID_P12_BASE64: 'invalid!' }, { XINGMANG_MAC_NOTARY_KEY_BASE64: 'invalid!' },
+    { XINGMANG_MAC_NOTARY_KEY_ID: '?' }, { XINGMANG_MAC_NOTARY_ISSUER_ID: '?' },
+    { XINGMANG_MAC_DEVELOPER_ID_TEAM_ID: '?' }, { XINGMANG_MAC_DEVELOPER_ID_RELEASE: '0' },
+    { XINGMANG_MAC_FREE_RELEASE: '1' }, { GITHUB_ACTIONS: '' }, { GITHUB_EVENT_NAME: 'pull_request' },
+    { RUNNER_ENVIRONMENT: 'self-hosted' }, { RUNNER_OS: 'Linux' }, { CSC_KEYCHAIN: 'inherited' },
+  ]) {
+    const { build, calls, directory } = simulateDeveloperIdBuild(t, { overrides })
+    await assert.rejects(build)
+    assert.equal(calls.length, 0)
+    assert.deepEqual(fs.readdirSync(directory), [])
+  }
+})
+
+test('wrong teams, installer certificates and self-signed identities never reach the builder', async t => {
+  for (const name of [
+    'Developer ID Application: Example (WRONGTEAM0)', 'Developer ID Installer: Example (TESTTEAM01)', 'Example (TESTTEAM01)',
+  ]) {
+    const { build, calls, directory } = simulateDeveloperIdBuild(t, { name })
+    await assert.rejects(build, /Developer ID Application/)
+    assert.ok(!calls.some(call => call.operation === 'builder'))
+    assert.equal(calls.at(-1).operation, 'delete-keychain')
+    assert.deepEqual(fs.readdirSync(directory), [])
+  }
+})
+
+test('only the final compressed images get signed and stapled, without exposing private material', async t => {
+  const { build, calls, directory, original } = simulateDeveloperIdBuild(t, { overrides: { XINGMANG_PACKAGE_SITE: 'xm' } })
+  const ready = await build()
+  const operations = calls.map(call => call.operation)
+  const builder = calls.find(call => call.operation === 'builder')
+  assert.equal(builder.options.stdio, 'ignore')
+  assert.equal(builder.options.env.XINGMANG_MAC_DEVELOPER_ID_SHA1, developerIdFingerprint)
+  assert.equal(builder.options.env.XINGMANG_PACKAGE_SITE, 'xm')
+  assert.deepEqual(builder.args.slice(-7), ['--mac', 'dmg', 'zip', '--arm64', '--x64', '--publish', 'never'])
+  assert.ok(operations.indexOf('store-credentials') < operations.indexOf('builder'))
+  for (const call of calls) {
+    assert.equal(call.options.shell, false)
+    if (call.operation === 'inspect') continue
+    const passed = JSON.stringify([call.options.env, call.args])
+    for (const secret of Object.values(developerIdInputs)) {
+      if (call.operation === 'store-credentials' && call.args.includes(secret)) {
+        assert.ok([developerIdInputs.XINGMANG_MAC_NOTARY_KEY_ID, developerIdInputs.XINGMANG_MAC_NOTARY_ISSUER_ID].includes(secret))
+      } else {
+        assert.ok(!passed.includes(secret))
+      }
+    }
+  }
+  assert.deepEqual(calls.find(call => call.operation === 'import').args, ['-i'])
+  assert.deepEqual(calls.at(-2).args, ['list-keychains', '-d', 'user', '-s', original])
+  assert.equal(calls.at(-1).operation, 'delete-keychain')
+  assert.deepEqual(operations.slice(operations.indexOf('builder') + 1, -2), [
+    'convert', 'imageinfo', 'convert', 'imageinfo',
+    ...['arm64', 'x64'].flatMap(() => [
+      '-x', 'validate', '--verify', '--assess', '--sign', '--verify', 'submit', 'staple', 'validate', '--verify', '--assess', 'inspect',
+    ]),
+  ])
+  const { releaseArtifactNames } = require('./macos-artifact-names.cjs')
+  assert.deepEqual(calls.filter(call => call.operation === 'inspect').map(call => call.args), ['arm64', 'x64'].map(arch => {
+    const names = releaseArtifactNames(packageJson.version, arch)
+    return [names.zip, names.dmg, arch, packageJson.version, 'xm', 'TESTTEAM01']
+  }))
+  for (const sign of calls.filter(call => call.operation === '--sign')) {
+    assert.ok(sign.args.includes('--timestamp'))
+    assert.equal(sign.args[1], developerIdFingerprint)
+    assert.ok(sign.args.at(-1).endsWith('.dmg'))
+  }
+  assert.deepEqual(fs.readdirSync(directory).sort(), [path.basename(ready), path.basename(ready) + '.sha1'])
+  assert.equal(fs.readFileSync(ready + '.sha1', 'utf8'), developerIdFingerprint)
+  assert.equal(fs.readdirSync(ready).length, 7)
+  const manifest = require('yaml').parse(fs.readFileSync(path.join(ready, 'latest-mac.yml'), 'utf8'))
+  assert.equal(manifest.files.length, 2)
+  assert.equal(manifest.minimumSystemVersion, '22.0.0')
+  assert.ok(manifest.files.every(file => file.url.endsWith('.zip') && fs.existsSync(path.join(ready, file.url))))
+})
+
+test('an import, builder, ZIP check, final DMG or cleanup failure leaves no releasable output', async t => {
+  for (const fail of ['import', 'store-credentials', 'builder', '-x', 'convert', '--sign', 'submit', 'staple', 'delete-keychain']) {
+    const { build, directory, calls } = simulateDeveloperIdBuild(t, { fail })
+    await assert.rejects(build, error => {
+      assert.doesNotMatch(error.message, /fake-certificate|TESTTEAM01|TESTKEY001|example password/)
+      assert.match(error.message, /失败/)
+      return true
+    })
+    assert.equal(calls.at(-1).operation, 'delete-keychain')
+    if (fail === 'submit') assert.equal(calls.filter(call => call.operation === 'staple').length, 1)
+    assert.deepEqual(fs.readdirSync(directory), [])
+  }
+})
+
+test('a package that fails its inspection on either chip releases neither, and the log keeps the certificate out', async t => {
+  for (const failing of ['arm64', 'x64']) {
+    const { build, directory, calls } = simulateDeveloperIdBuild(t, {
+      async inspect({ arch }) {
+        if (arch === failing) throw new Error('没通过核对')
+      },
+    })
+    await assert.rejects(build)
+    assert.equal(calls.at(-1).operation, 'delete-keychain')
+    assert.deepEqual(fs.readdirSync(directory), [])
+  }
+  // The stand-in archives are not applications, so the real inspection has to
+  // refuse them. Every command it runs must go through the scrubbed runner.
+  const { build, directory, calls } = simulateDeveloperIdBuild(t, { inspect: 'real' })
+  await assert.rejects(build, error => {
+    assert.match(error.message, /^arm64 更新 ZIP 里的应用未通过核对：/)
+    return true
+  })
+  assert.equal(calls.at(-1).operation, 'delete-keychain')
+  assert.deepEqual(fs.readdirSync(directory), [])
+  const inspected = calls.filter(call => call.executable === '/usr/bin/unzip')
+  assert.equal(inspected.length, 1)
+  for (const secret of Object.values(developerIdInputs)) {
+    assert.ok(!JSON.stringify([inspected[0].options.env, inspected[0].args]).includes(secret))
+  }
+})
+
+test('the reason a package was refused is readable without naming the team, the certificate or a local path', () => {
+  const { inspectionReason } = require('./macos-notarize-build.cjs')
+  const signing = { team: 'TESTTEAM01', identity: developerIdFingerprint }
+  assert.equal(inspectionReason(new Error('主可执行文件 未启用强化运行时（hardened runtime）'), signing), '主可执行文件 未启用强化运行时（hardened runtime）')
+  const reason = inspectionReason(new Error([
+    'team identifier 为 TESTTEAM01 的签名', developerIdFingerprint.toLowerCase(),
+    'Authority=Developer ID Application: Example Person (TESTTEAM01)', '/private/var/folders/ab/T/xm-notary-x/build/a.zip',
+  ].join('\n')), signing)
+  assert.doesNotMatch(reason, /TESTTEAM01|Example Person|private\/var/)
+  assert.ok(!reason.toUpperCase().includes(developerIdFingerprint))
+  assert.equal(inspectionReason(undefined, signing), '原因不明')
+})
+
+test('a pre-existing identity file cannot be overwritten or reused by a new build', async t => {
+  const { build, directory, calls } = simulateDeveloperIdBuild(t)
+  const pin = path.join(directory, 'developer-id-xm-' + packageJson.version + '.sha1')
+  fs.writeFileSync(pin, 'previous')
+  await assert.rejects(build, /已存在/)
+  assert.equal(calls.length, 0)
+  assert.equal(fs.readFileSync(pin, 'utf8'), 'previous')
+})
+
+test('the launcher reports only a known builder stage, even with hostile child diagnostics', async t => {
+  for (const [stage, message] of [
+    [undefined, '应用打包失败'],
+    ['应用签名', '应用签名失败'],
+    ['Apple 公证', 'Apple 公证失败'],
+    ['核对公证票据', '核对公证票据失败'],
+    ['应用签名\nprivate diagnostic', '应用打包失败'],
+    ['x'.repeat(4096), '应用打包失败'],
+  ]) {
+    const { build, directory } = simulateDeveloperIdBuild(t, {
+      fail: 'builder',
+      duringBuilder(env) {
+        if (stage !== undefined) fs.writeFileSync(path.join(path.dirname(env.CSC_KEYCHAIN), 'builder-stage'), stage)
+      },
+    })
+    await assert.rejects(build, { message })
+    assert.deepEqual(fs.readdirSync(directory), [])
+  }
+})
+
+test('a failed inner hook records only its fixed stage and success returns to packaging', async t => {
+  const { createRunner, createNotaryHooks, resolveDeveloperIdSigning } = require('./macos-notarize.cjs')
+  const directory = temporaryNotaryDirectory(t)
+  const signing = resolveDeveloperIdSigning({ ...preparedDeveloperId, CSC_KEYCHAIN: path.join(directory, 'developer-id.keychain-db') })
+  const stage = path.join(directory, 'builder-stage')
+  for (const [failure, expected] of [
+    [1, '复核 Developer ID 签名'], [2, '准备应用公证包'], [3, 'Apple 公证'], [4, '贴公证票据'],
+    [5, '核对公证票据'], [6, '复核 Developer ID 签名'], [7, 'Gatekeeper 核验'], [0, '应用打包'],
+  ]) {
+    let count = 0
+    const run = createRunner({}, () => ++count === failure
+      ? { status: 1, stderr: 'private diagnostic' }
+      : { status: 0, stdout: '{"status":"Accepted"}' })
+    const hooks = createNotaryHooks(signing, run)
+    const result = hooks.afterSign({ arch: 1, appOutDir: directory, packager: { appInfo: { productFilename: '应用' } } })
+    if (failure) await assert.rejects(result)
+    else await result
+    assert.equal(fs.readFileSync(stage, 'utf8'), expected)
+  }
+})
+
+test('the stage channel rejects arbitrary suffixes even on an otherwise known stage', t => {
+  const fc = require('fast-check')
+  const { readBuilderStage, recordBuilderStage, resolveDeveloperIdSigning } = require('./macos-notarize.cjs')
+  const directory = temporaryNotaryDirectory(t)
+  const keychain = path.join(directory, 'developer-id.keychain-db')
+  const signing = resolveDeveloperIdSigning({ ...preparedDeveloperId, CSC_KEYCHAIN: keychain })
+  recordBuilderStage(signing, '应用签名')
+  assert.equal(readBuilderStage(keychain), '应用签名')
+  fc.assert(fc.property(fc.string({ minLength: 1 }), suffix => {
+    const message = '应用签名' + suffix
+    assert.throws(() => recordBuilderStage(signing, message))
+    fs.writeFileSync(path.join(directory, 'builder-stage'), message)
+    assert.equal(readBuilderStage(keychain), '应用打包')
+  }))
+})
+
+test('cancellation cleanup removes only matching temporary keychains and preserves the other entries in order', t => {
+  const { cleanupNotary } = require('./macos-notary-cleanup.cjs')
+  const directory = temporaryNotaryDirectory(t)
+  const kept = ['xm-notary-unrelated', 'developer-id-xm-' + packageJson.version, 'release-signing.keychain-db']
+  for (const name of kept) fs.mkdirSync(path.join(directory, name))
+  const keychains = [1, 2].map(() => {
+    const work = fs.mkdtempSync(path.join(directory, 'xm-notary-'))
+    fs.writeFileSync(path.join(work, '.xm-notary'), '')
+    const keychain = path.join(work, 'developer-id.keychain-db')
+    fs.writeFileSync(keychain, 'example')
+    fs.writeFileSync(path.join(work, 'notary.p8'), 'example')
+    return keychain
+  })
+  const original = ['login.keychain-db', 'Another keychain.keychain-db'].map(name => path.join(directory, name))
+  const calls = []
+  const options = {
+    env: { ...developerIdRunner, RUNNER_TEMP: directory }, platform: 'darwin',
+    spawn(file, args, opts) {
+      assert.equal(file, '/usr/bin/security')
+      assert.equal(opts.shell, false)
+      calls.push(args)
+      const list = [keychains[0], original[0], keychains[1], original[1]]
+      return { status: 0, stdout: list.map(name => '"' + name + '"').join('\n') }
+    },
+  }
+  cleanupNotary(options)
+  assert.deepEqual(calls[1], ['list-keychains', '-d', 'user', '-s', ...original])
+  assert.deepEqual(calls.slice(2).map(args => args[1]).sort(), keychains.sort())
+  assert.ok(calls.slice(2).every(args => args[0] === 'delete-keychain'))
+  assert.deepEqual(fs.readdirSync(directory).sort(), kept.sort())
+  cleanupNotary(options)
+  assert.equal(calls.length, 4)
+})
+
+test('cleanup does not recursively remove an unrelated directory with a matching name', t => {
+  const { cleanupNotary } = require('./macos-notary-cleanup.cjs')
+  const directory = temporaryNotaryDirectory(t)
+  const other = fs.mkdtempSync(path.join(directory, 'xm-notary-'))
+  const data = path.join(other, 'unrelated')
+  fs.writeFileSync(data, 'keep')
+  let commands = 0
+  cleanupNotary({
+    env: { ...developerIdRunner, RUNNER_TEMP: directory }, platform: 'darwin',
+    spawn() { commands++; return { status: 1 } },
+  })
+  assert.equal(commands, 0)
+  assert.equal(fs.readFileSync(data, 'utf8'), 'keep')
+})
+
+test('cleanup still retires private files if security refuses to restore the search list', t => {
+  const { cleanupNotary } = require('./macos-notary-cleanup.cjs')
+  const directory = temporaryNotaryDirectory(t)
+  const work = fs.mkdtempSync(path.join(directory, 'xm-notary-'))
+  const keychain = path.join(work, 'developer-id.keychain-db')
+  for (const name of ['.xm-notary', 'developer-id.keychain-db', 'notary.p8', 'signing.p12']) {
+    fs.writeFileSync(path.join(work, name), '')
+  }
+  const commands = []
+  assert.throws(() => cleanupNotary({
+    env: { ...developerIdRunner, RUNNER_TEMP: directory }, platform: 'darwin',
+    spawn(file, args) {
+      commands.push(args)
+      return { status: 1, stderr: 'private diagnostic' }
+    },
+  }), { message: '清理 Developer ID 临时钥匙串或文件失败' })
+  assert.deepEqual(commands.at(-1), ['delete-keychain', keychain])
+  assert.deepEqual(fs.readdirSync(directory), [])
+})
+
+test('cancellation cleanup rejects untrusted contexts and refuses to follow redirected directories', t => {
+  const { cleanupNotary } = require('./macos-notary-cleanup.cjs')
+  const directory = temporaryNotaryDirectory(t)
+  const external = temporaryNotaryDirectory(t)
+  const outside = path.join(external, 'developer-id.keychain-db')
+  fs.writeFileSync(outside, 'keep')
+  const link = path.join(directory, 'xm-notary-Ab12Cd')
+  fs.symlinkSync(external, link, 'junction')
+  let commands = 0
+  const options = { platform: 'darwin', spawn() { commands++; return { status: 1 } } }
+  const env = { ...developerIdRunner, RUNNER_TEMP: directory }
+  for (const overrides of [
+    {}, { RUNNER_TEMP: link }, { RUNNER_TEMP: '.' }, { RUNNER_TEMP: path.parse(directory).root },
+    { RUNNER_ENVIRONMENT: 'self-hosted' }, { RUNNER_OS: 'Linux' }, { GITHUB_EVENT_NAME: 'pull_request' },
+    { XINGMANG_MAC_DEVELOPER_ID_RELEASE: '0' },
+  ]) {
+    assert.throws(() => cleanupNotary({ ...options, env: { ...env, ...overrides } }))
+  }
+  assert.throws(() => cleanupNotary({ ...options, env, platform: 'linux' }))
+  assert.throws(() => cleanupNotary({ ...options, env, argv: [external] }))
+  assert.equal(commands, 0)
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'keep')
 })

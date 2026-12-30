@@ -6,6 +6,7 @@ const path = require('node:path')
 const test = require('node:test')
 const YAML = require('yaml')
 const { builderArtifactNames, releaseArtifactNames } = require('./macos-artifact-names.cjs')
+const DMG_BUSY_RETRY_PRELOAD_PATH = path.join(__dirname, 'macos-dmg-busy-retry-preload.cjs')
 const { renameMacosChipArtifacts } = require('./rename-macos-chip-artifacts.cjs')
 const {
   parseFreeMacBuildArguments,
@@ -96,12 +97,22 @@ test('CI signing restores the user search list it temporarily prepends its isola
   const calls = []
   const removed = []
   const originalSearchList = '    "/Users/runner/Library/Keychains/login.keychain-db"\n'
+  const inherited = {
+    XINGMANG_MAC_DEVELOPER_ID_RELEASE: '1',
+    XINGMANG_MAC_DEVELOPER_ID_SHA1: 'do-not-forward',
+    XINGMANG_MAC_DEVELOPER_ID_P12_BASE64: 'do-not-forward',
+    XINGMANG_MAC_NOTARY_KEY_BASE64: 'do-not-forward',
+  }
+  const assertIsolated = (env) => {
+    for (const name of Object.keys(inherited)) assert.equal(env[name], undefined, name)
+  }
   const result = await runCiFreeMacBuild({
     projectRoot,
     platform: 'darwin',
-    env: { PATH: '/usr/bin:/bin' },
+    env: { PATH: '/usr/bin:/bin', ...inherited },
     randomBytes: sequentialEntropy(),
-    createCertificate: ({ outputDirectory, commonName, password }) => {
+    createCertificate: ({ outputDirectory, commonName, password, env }) => {
+      assertIsolated(env)
       calls.push(['certificate', { outputDirectory, commonName, password }])
       assert.equal(path.dirname(outputDirectory), fs.realpathSync(path.dirname(outputDirectory)))
       fs.mkdirSync(outputDirectory)
@@ -121,10 +132,12 @@ test('CI signing restores the user search list it temporarily prepends its isola
     },
     verifyEphemeralSigning: (options) => {
       calls.push(['probe', options])
+      assertIsolated(options.env)
       return { identitySha1: options.identitySha1 }
     },
     runBuild: async (options) => {
       calls.push(['build', options])
+      assertIsolated(options.env)
       assert.equal(options.env.CSC_NAME, 'XingMang CI Free Update Identity')
       assert.equal(options.env.XINGMANG_MAC_SIGNING_SHA256, fingerprint)
       assert.equal(options.ephemeralSigning.identitySha1, sha1Fingerprint)
@@ -416,6 +429,7 @@ test('runs signing preflight, checks, non-publishing builder, then pinned artifa
   const builder = calls[4][1]
   assert.equal(builder.executable, process.execPath)
   assert.deepEqual(builder.argv, [
+    '--require', DMG_BUSY_RETRY_PRELOAD_PATH,
     '/trusted/electron-builder-cli.js',
     '--config', 'electron-builder.config.cjs',
     '--mac', 'dmg', 'zip',
@@ -633,6 +647,14 @@ test('does not forward release secrets or permit a shell/publishing override', a
     XINGMANG_MAC_CI_EPHEMERAL_SIGNING: '1',
     XINGMANG_MAC_SIGNING_SHA1: 'do-not-forward',
     XINGMANG_MAC_SIGNING_P12_PASSWORD: 'do-not-forward',
+    XINGMANG_MAC_DEVELOPER_ID_RELEASE: '1',
+    XINGMANG_MAC_DEVELOPER_ID_SHA1: 'do-not-forward',
+    XINGMANG_MAC_DEVELOPER_ID_P12_BASE64: 'do-not-forward',
+    XINGMANG_MAC_DEVELOPER_ID_P12_PASSWORD: 'do-not-forward',
+    XINGMANG_MAC_DEVELOPER_ID_TEAM_ID: 'do-not-forward',
+    XINGMANG_MAC_NOTARY_KEY_BASE64: 'do-not-forward',
+    XINGMANG_MAC_NOTARY_KEY_ID: 'do-not-forward',
+    XINGMANG_MAC_NOTARY_ISSUER_ID: 'do-not-forward',
   }
   await runFreeMacBuild(validOptions(t, {
     env: {
@@ -1530,6 +1552,7 @@ test('an acceleration build packs each architecture on its own and merges the tw
   assert.equal(builds.length, 2)
   assert.deepEqual(builds.map((spec) => spec.argv), [
     [
+      '--require', DMG_BUSY_RETRY_PRELOAD_PATH,
       '/trusted/electron-builder-cli.js',
       '--config', 'electron-builder.config.cjs',
       '--mac', 'dmg', 'zip',
@@ -1537,6 +1560,7 @@ test('an acceleration build packs each architecture on its own and merges the tw
       '--publish', 'never',
     ],
     [
+      '--require', DMG_BUSY_RETRY_PRELOAD_PATH,
       '/trusted/electron-builder-cli.js',
       '--config', 'electron-builder.config.cjs',
       '--mac', 'dmg', 'zip',

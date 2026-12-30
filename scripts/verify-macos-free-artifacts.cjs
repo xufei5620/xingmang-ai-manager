@@ -742,6 +742,32 @@ function parseDesignatedRequirement(text) {
   }
 }
 
+// codesign writes this requirement itself for a Developer ID identity (we never
+// pass a custom one), and it is what macOS and Squirrel.Mac hold every later
+// version to. The clause order and the quotes around the team are codesign's
+// choice; which clauses are there is not.
+function parseDeveloperIdRequirement(text, teamIdentifier) {
+  const designatedRequirement = typeof text === 'string' ? text.trim() : ''
+  const clauses = designatedRequirement.replace(/^designated => /, '')
+    .split(' and ')
+    .map((clause) => clause.trim()
+      .replace(/^(certificate (?:1|leaf)\[field\.[\d.]+\]) (?:\/\* exists \*\/|exists)$/, '$1')
+      .replace(/^(certificate leaf\[subject\.OU\] = )"([A-Z\d]{10})"$/, '$1$2'))
+  const expected = [
+    `identifier "${APP_IDENTIFIER}"`,
+    'anchor apple generic',
+    'certificate 1[field.1.2.840.113635.100.6.2.6]',
+    'certificate leaf[field.1.2.840.113635.100.6.1.13]',
+    `certificate leaf[subject.OU] = ${teamIdentifier}`,
+  ]
+  if (!/^[A-Z\d]{10}$/.test(teamIdentifier)
+    || clauses.length !== expected.length
+    || expected.some((clause) => !clauses.includes(clause))) {
+    throw new Error('指定要求必须是本团队 Developer ID Application 证书的标准写法')
+  }
+  return { designatedRequirement }
+}
+
 function assertExactCodesignIdentifier(text) {
   const lines = String(text || '').split(/\r?\n/)
   const identifierLines = lines.filter((line) => line.startsWith('Identifier='))
@@ -794,6 +820,7 @@ async function inspectPackagedApplication(
   expectedUpdateUrl,
   expectedVersion,
   commandRunner,
+  { developerId } = {},
 ) {
   const applicationIdentity = captureDirectoryIdentity(appPath, '应用目录')
   const updateConfig = verifyPackagedUpdateConfig(appPath, expectedUpdateUrl)
@@ -830,6 +857,11 @@ async function inspectPackagedApplication(
   // signatures and their own entitlements file, and are checked separately.
   assertHardenedRuntime(details, '主可执行文件')
   const teamIdentifier = parseCodesignTeamIdentifier(details, '主可执行文件')
+  // Decides which entitlements are allowed below, so a package that lost its
+  // team must stop here instead of being measured against the self-signed list.
+  if (developerId && teamIdentifier !== developerId.teamIdentifier) {
+    throw new Error('主可执行文件不是由预期的 Developer ID 团队签名')
+  }
   const mainEntitlements = await readEntitlementKeys(appPath, commandRunner, '主可执行文件')
   assertBundleIdentity()
   assertAllowedEntitlements(mainEntitlements, '主可执行文件', teamIdentifier)
@@ -869,13 +901,18 @@ async function inspectPackagedApplication(
     const certificate = fs.readFileSync(leafCertificate)
     const certificateSha256 = createHash('sha256').update(certificate).digest('hex')
     const certificateSha1 = createHash('sha1').update(certificate).digest('hex')
-    if (certificateSha256 !== expectedCertificateSha256) throw new Error('应用叶证书 SHA-256 与预期签名证书不匹配')
+    if (developerId) {
+      if (certificateSha1 !== normalizeSha1(developerId.identitySha1)) throw new Error('应用叶证书 SHA-1 与本次 Developer ID 证书不匹配')
+    } else if (certificateSha256 !== expectedCertificateSha256) {
+      throw new Error('应用叶证书 SHA-256 与预期签名证书不匹配')
+    }
 
-    const requirement = parseDesignatedRequirement(stdoutText(
-      await commandRunner('/usr/bin/codesign', ['-d', '-r-', appPath]),
-    ))
+    const requirementText = stdoutText(await commandRunner('/usr/bin/codesign', ['-d', '-r-', appPath]))
     assertBundleIdentity()
-    if (requirement.certificateRequirementHash !== certificateSha1) {
+    const requirement = developerId
+      ? parseDeveloperIdRequirement(requirementText, developerId.teamIdentifier)
+      : parseDesignatedRequirement(requirementText)
+    if (!developerId && requirement.certificateRequirementHash !== certificateSha1) {
       throw new Error('指定要求证书 slot 哈希与提取的叶证书 SHA-1 不一致')
     }
     let packagedPackage
@@ -944,6 +981,7 @@ async function verifyZipApplication(zipPath, architecture, options) {
       options.expectedUpdateUrl || DEFAULT_UPDATE_URL,
       options.expectedVersion,
       commandRunner,
+      { developerId: options.developerId },
     )
   } finally {
     fs.rmSync(temporaryDirectory, { recursive: true, force: true })
@@ -980,11 +1018,48 @@ function resolveSingleMountPoint(mountRoot, reportedMountPoints) {
   return mounted[0]
 }
 
-async function detachMountPoints(mountPoints, commandRunner) {
+// 核对做完要卸载时，系统里别的程序（多半是安全扫描）可能还在读这个映像，`-force` 也会被拒。
+// 这时候核对的结果已经有了，等一会儿再卸就行，不用让整次出包从头来。
+// 只认“被占用”这一种，别的失败当场报；等完还是卸不掉，照旧算失败。
+const DETACH_RETRY_DELAYS_MS = [5_000, 10_000, 20_000]
+
+function isBusyDetachError(error) {
+  return [error?.message, error?.stderr].some((text) => typeof text === 'string' && /hdiutil: [^\n]* - Resource busy/.test(text))
+}
+
+// 报「没有这个文件」有两种：那个卷已经不在了，要做的事就算做完了；或者卷还挂着，那才是真没卸掉。
+// 不看它嘴上怎么说，只看挂载点还在不在、还是不是另一块盘。
+function isAlreadyDetached(error, mountPoint) {
+  if (![error?.message, error?.stderr].some((text) => typeof text === 'string' && /hdiutil: detach failed - No such file or directory/.test(text))) return false
+  try {
+    return fs.lstatSync(mountPoint).dev === fs.lstatSync(path.dirname(mountPoint)).dev
+  } catch (missing) {
+    return missing.code === 'ENOENT'
+  }
+}
+
+function waitMilliseconds(milliseconds) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds))
+}
+
+async function detachMountPoint(mountPoint, commandRunner, wait) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await commandRunner('/usr/bin/hdiutil', ['detach', mountPoint, '-force'])
+      return
+    } catch (error) {
+      if (isAlreadyDetached(error, mountPoint)) return
+      if (attempt >= DETACH_RETRY_DELAYS_MS.length || !isBusyDetachError(error)) throw error
+      await wait(DETACH_RETRY_DELAYS_MS[attempt])
+    }
+  }
+}
+
+async function detachMountPoints(mountPoints, commandRunner, wait) {
   const failures = []
   for (const mountPoint of mountPoints) {
     try {
-      await commandRunner('/usr/bin/hdiutil', ['detach', mountPoint, '-force'])
+      await detachMountPoint(mountPoint, commandRunner, wait)
     } catch (error) {
       failures.push(`${mountPoint}：${error.message}`)
     }
@@ -1036,6 +1111,7 @@ async function verifyDmgApplication(dmgPath, architecture, options) {
       options.expectedUpdateUrl || DEFAULT_UPDATE_URL,
       options.expectedVersion,
       commandRunner,
+      { developerId: options.developerId },
     )
   } catch (error) {
     inspectionError = error
@@ -1048,7 +1124,7 @@ async function verifyDmgApplication(dmgPath, architecture, options) {
   } catch (error) {
     if (!inspectionError) inspectionError = error
   }
-  const detachFailures = await detachMountPoints(mounted, commandRunner)
+  const detachFailures = await detachMountPoints(mounted, commandRunner, options.wait || waitMilliseconds)
   // Clear the mount root only once nothing is attached under it: deleting it
   // while a read-only volume is still mounted fails on that volume's own files
   // and would replace the detach error with a misleading one.
@@ -1250,6 +1326,7 @@ module.exports = {
   formatSha256Manifest,
   hashArtifactFiles,
   parseDesignatedRequirement,
+  parseDeveloperIdRequirement,
   parseHdiutilMountPoints,
   parseLatestMacMetadata,
   parseZipEntryListing,

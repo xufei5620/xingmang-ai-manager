@@ -1,10 +1,13 @@
 import type { GenericServerOptions } from 'builder-util-runtime'
 import { parseDocument } from 'yaml'
 import { readBoundedUtf8FileSync } from './bounded-file'
+import type { MacUpdateChannel } from './macos-update-channel'
 import { networkFailureCode } from './network-failure'
+import type { PackageSite } from './package-site'
 import { relayLineFailureReason, reportedRelayLineFailure } from './relay-line-fetch'
 import type { RelayEndpointId } from './relay-sites'
 import type { RouteStatus } from './route-status-file'
+import { parseUpdateVersion } from './versions'
 
 const primaryUpdateUrl = 'https://updatesnew.shenfengwl.fun/xingmang-manager/'
 const directUpdateUrl = 'https://xm-direct.solov.cc/xingmang-manager/'
@@ -79,6 +82,31 @@ export function packagedUpdateFeed(): DirectUpdateFeed {
   return {
     feed: { provider: 'generic', url: primaryUpdateUrl },
     serviceStatusUrl: new URL('service-status.json', primaryUpdateUrl).href,
+  }
+}
+
+// 正式线路专门保留同证书的经典版退路。退回后还得从同一目录升回来，
+// 所以本机版本和更新目标共用这条例外，不把其他经典版或带后缀的测试版算进去。
+export function supportsMacDeveloperIdVersion(version: string): boolean {
+  return version === '0.2.28' || (parseUpdateVersion(version)?.[0] ?? 0) >= 1
+}
+
+export function usesMacReleaseFeed(options: Omit<UpdateFeedRouteOptions, 'activeSolovEndpointId'> & {
+  packageSite: PackageSite
+  version: string
+  testingBuild?: boolean
+}): boolean {
+  return options.platform === 'darwin' && options.packageSite === 'xm'
+    && options.isPackaged && !options.localBuild && !options.testingBuild
+    && supportsMacDeveloperIdVersion(options.version)
+}
+
+/** 两个 Mac 签名各取自己的清单和更新包，撤回、最低版本和远程开关仍然共用原目录。 */
+export function macReleaseFeed(kind: MacUpdateChannel['kind']): DirectUpdateFeed {
+  const release = packagedUpdateFeed()
+  return kind === 'free' ? release : {
+    feed: { provider: 'generic', url: new URL('developer-id/', primaryUpdateUrl).href },
+    serviceStatusUrl: release.serviceStatusUrl,
   }
 }
 

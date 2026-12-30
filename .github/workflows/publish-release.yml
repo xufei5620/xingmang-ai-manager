@@ -4,7 +4,7 @@
 # 与 package-for-testing.yml 的分工：那条出的是给发布者自己装机验收的包，产物只
 # 躺在 Actions artifact 里；这条默认把包送到客户会更新到的地方。
 # 勾选 archive_only 时只预存双站 Windows、Mac 回退档案。archive 和 publish 互斥，
-# 两者用同一套下载、签名和检查步骤，只有 publish 能切换根清单、触发镜像同步。
+# 两者复用双站检查。0.2.28 存档另加星芒站 Developer ID 双架构包，只有 publish 能切换根清单、触发镜像同步。
 #
 # ## 为什么这条工作流可以自动上传，而 release-build.yml 明说不行
 #
@@ -734,9 +734,9 @@ jobs:
     #
     # 两个站的 Mac 包都在这个作业里先后出（开头「两个站，两套包」），不拆成两条腿：每条挂 release
     # 环境的腿都要单独批一次。一套出完大约 27 分钟（0.2.25：类型检查、全部测试、编译、两个架构各打一次），
-    # 两套一小时左右，上限 150 照旧够；每次出包那一步各有自己 75 分钟的上限。
+    # 自签两套各保留 75 分钟。0.2.28 只存档时还要给正式签名、公证和双架构启动留出时间。
     environment: release
-    timeout-minutes: 150
+    timeout-minutes: 330
     outputs:
       version: ${{ steps.metadata.outputs.version }}
     steps:
@@ -792,6 +792,35 @@ jobs:
         run: |
           node scripts/prepare-acceleration-bundle.cjs --target darwin-arm64 --output "$ACCELERATION_ARM64"
           node scripts/prepare-acceleration-bundle.cjs --target darwin-x64 --output "$ACCELERATION_X64"
+
+      # 只存档时先核对六项材料并完成正式签名。两种签名不共用钥匙串，编译、清理和启动均不接收材料。
+      - name: Compile the xm app for Developer ID
+        if: ${{ inputs.archive_only && inputs.platforms == 'both' && inputs.confirm_version == '0.2.28' }}
+        env:
+          XINGMANG_PACKAGE_SITE: xm
+        run: npm run compile
+
+      - name: Sign and notarize both architectures for the Developer ID feed
+        if: ${{ inputs.archive_only && inputs.platforms == 'both' && inputs.confirm_version == '0.2.28' }}
+        timeout-minutes: 150
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          XINGMANG_PACKAGE_SITE: xm
+          XINGMANG_MAC_DEVELOPER_ID_RELEASE: '1'
+          XINGMANG_MAC_DEVELOPER_ID_P12_BASE64: ${{ secrets.XINGMANG_MAC_DEVELOPER_ID_P12_BASE64 }}
+          XINGMANG_MAC_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.XINGMANG_MAC_DEVELOPER_ID_P12_PASSWORD }}
+          XINGMANG_MAC_DEVELOPER_ID_TEAM_ID: ${{ secrets.XINGMANG_MAC_DEVELOPER_ID_TEAM_ID }}
+          XINGMANG_MAC_NOTARY_KEY_BASE64: ${{ secrets.XINGMANG_MAC_NOTARY_KEY_BASE64 }}
+          XINGMANG_MAC_NOTARY_KEY_ID: ${{ secrets.XINGMANG_MAC_NOTARY_KEY_ID }}
+          XINGMANG_MAC_NOTARY_ISSUER_ID: ${{ secrets.XINGMANG_MAC_NOTARY_ISSUER_ID }}
+        run: node scripts/macos-notarize-build.cjs
+
+      - name: Always clean up the Developer ID keychain and notary files
+        if: ${{ always() && inputs.archive_only && inputs.platforms == 'both' && inputs.confirm_version == '0.2.28' }}
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          XINGMANG_MAC_DEVELOPER_ID_RELEASE: '1'
+        run: node scripts/macos-notary-cleanup.cjs
 
       - name: Import the published signing identity into a throwaway keychain
         env:
@@ -906,6 +935,29 @@ jobs:
           if [ -f "$SIGNING_STATE" ]; then
             node scripts/macos-release-keychain.cjs --release --state "$SIGNING_STATE"
           fi
+
+      - name: Check and launch both notarized Mac updates
+        if: ${{ inputs.archive_only && inputs.platforms == 'both' && inputs.confirm_version == '0.2.28' }}
+        env:
+          PACKAGE_VERSION: ${{ steps.metadata.outputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/macos-dual-release.cjs prepare
+          node e2e/macos-launch-smoke.mjs "$RUNNER_TEMP/developer-id-xm-$PACKAGE_VERSION"
+          node e2e/macos-launch-smoke.mjs "$RUNNER_TEMP/developer-id-xm-$PACKAGE_VERSION" --arch x64
+
+      - name: Upload only the verified Developer ID Mac packages
+        if: ${{ inputs.archive_only && inputs.platforms == 'both' && inputs.confirm_version == '0.2.28' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-developer-id-${{ steps.metadata.outputs.version }}
+          path: |
+            ${{ runner.temp }}/developer-id-xm-${{ steps.metadata.outputs.version }}/*.dmg
+            ${{ runner.temp }}/developer-id-xm-${{ steps.metadata.outputs.version }}/*.zip
+            ${{ runner.temp }}/developer-id-xm-${{ steps.metadata.outputs.version }}/*.zip.blockmap
+            ${{ runner.temp }}/developer-id-xm-${{ steps.metadata.outputs.version }}/latest-mac.yml
+          retention-days: 14
+          if-no-files-found: error
 
       - name: Print artifact checksums
         env:
@@ -2045,13 +2097,37 @@ jobs:
       - *macos-xm
       - *windows-api
       - *macos-api
+      - name: Download the frozen Developer ID Mac packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ inputs.confirm_version == '0.2.28' }}
+        with:
+          name: macos-developer-id-${{ needs.macos-build.outputs.version }}
+          path: release-artifacts-developer-id
+      - name: Check both Mac channels before signing any archived manifest
+        if: ${{ inputs.confirm_version == '0.2.28' }}
+        run: node scripts/macos-dual-release.cjs check
       - *sign-windows
       - *sign-macos
       - *verify-macos
+      - name: Sign the frozen Developer ID Mac manifest
+        if: ${{ inputs.confirm_version == '0.2.28' }}
+        env:
+          XINGMANG_UPDATE_SIGNING_KEY: ${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}
+        run: node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts-developer-id/latest-mac.yml" --site xm
+      - name: Verify the frozen Developer ID Mac manifest
+        if: ${{ inputs.confirm_version == '0.2.28' }}
+        id: developer-verified
+        run: |
+          set -euo pipefail
+          file=release-artifacts-developer-id/latest-mac.yml
+          node scripts/update-manifest-signature.cjs verify --manifest "$file" --site xm
+          digest=$(sha256sum "$file" | cut -d' ' -f1)
+          echo "xm_developer_id_sha256=$digest" >> "$GITHUB_OUTPUT"
       - *resolve-feed
       - *guard-release
       - name: Archive and verify both sites without switching the feeds
         env:
+          XM_DEVELOPER_ID_SHA256: ${{ steps.developer-verified.outputs.xm_developer_id_sha256 }}
           XM_MAC_SHA256: ${{ steps.mac-verified.outputs.xm_mac_sha256 }}
           API_MAC_SHA256: ${{ steps.mac-verified.outputs.api_mac_sha256 }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}

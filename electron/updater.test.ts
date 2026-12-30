@@ -3290,6 +3290,211 @@ describe('describeUnrecognizedUpdateFailure', () => {
   })
 })
 
+describe('Mac update signing channels', () => {
+  const developerId = { kind: 'developer-id' as const, certificateSha1: 'AB'.repeat(20) }
+  const free = { kind: 'free' as const }
+
+  function offer(channel: typeof developerId | typeof free, version = '1.1.0') {
+    const prefix = `XingMang-AI-Manager-${version}-${channel.kind === 'developer-id' ? 'Developer-ID-' : ''}`
+    const files = ['Apple-Silicon-arm64', 'Intel-x64'].map((chip) => ({ url: `${prefix}${chip}.zip`, sha512: chip + '-digest' }))
+    return {
+      ...updateInfo(version), files, path: files[0].url, sha512: files[0].sha512,
+      ...(channel.kind === 'developer-id' ? { xingmangDeveloperIdSha1: channel.certificateSha1 } : {}),
+    }
+  }
+
+  function host(channel: typeof developerId | typeof free | null, arm64 = true, system = '13.4') {
+    const client = new FakeMacUpdater()
+    const verifyPackageDigest = vi.fn(async () => true)
+    const prepareMacUpdateChannel = vi.fn(async () => channel)
+    const service = createUpdaterService(client, {
+      platform: 'darwin', currentVersion: '0.2.28', isPackaged: true, macRunsArm64: arm64, readMacSystemVersion: () => system,
+      prepareMacUpdateChannel, readAutoUpdate: () => false, verifyPackageDigest,
+      macInstallHandoff: macInstallHandoffFor(client),
+    })
+    function check(info: ReturnType<typeof offer>) {
+      client.checkForUpdates.mockImplementationOnce(async () => { client.emit('update-available', info) })
+      return service.check({ manual: true })
+    }
+    return { client, service, verifyPackageDigest, prepareMacUpdateChannel, check }
+  }
+
+  it.each([free, developerId])('refuses both a foreign offer and a late foreign download on $kind', async (channel) => {
+    const { client, service, check } = host(channel)
+    const other = offer(channel.kind === 'free' ? developerId : free)
+    expect(await check(other)).toMatchObject({
+      phase: 'error', failedStep: 'check', error: { code: 'UPDATE_MAC_CHANNEL_MISMATCH' },
+    })
+    await expect(service.download()).rejects.toThrow('没有可下载')
+    expect(client.downloadUpdate).not.toHaveBeenCalled()
+    expect(await check(offer(channel))).toMatchObject({ phase: 'available' })
+    client.emit('update-downloaded', { ...other, downloadedFile: '/cache/update.zip' })
+    expect(service.getState()).toMatchObject({ phase: 'error', error: { code: 'UPDATE_MAC_CHANNEL_MISMATCH' } })
+    expect(() => service.install()).toThrow('尚未下载')
+    expect(client.nativeCheckForUpdates).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
+  it('does not restore a download verified after a foreign package replaced it', async () => {
+    const { client, service, check, verifyPackageDigest } = host(developerId)
+    const info = offer(developerId)
+    let finish!: (matched: boolean) => void
+    const pending = new Promise<boolean>((resolve) => { finish = resolve })
+    verifyPackageDigest.mockReturnValueOnce(pending)
+    try {
+      expect((await check(info)).phase).toBe('available')
+      client.emit('update-downloaded', { ...info, downloadedFile: '/cache/update.zip' })
+      expect(verifyPackageDigest).toHaveBeenCalledOnce()
+      client.emit('update-downloaded', { ...offer(free), downloadedFile: '/cache/update.zip' })
+      finish(true)
+      await pending
+      expect(service.getState().error?.code).toBe('UPDATE_MAC_CHANNEL_MISMATCH')
+      expect(() => service.install()).toThrow('尚未下载')
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it.each([free, developerId])('checks the $kind package digest for each chip before handing off to Squirrel', async (channel) => {
+    for (const arm64 of [true, false]) {
+      const { client, service, check, verifyPackageDigest } = host(channel, arm64)
+      const info = offer(channel)
+      const own = info.files[arm64 ? 0 : 1]
+      expect(await check(info)).toMatchObject({ phase: 'available' })
+      expect(info.files).toEqual([own])
+      expect(info).toMatchObject({ path: own.url, sha512: own.sha512 })
+      client.emit('update-downloaded', { ...info, downloadedFile: '/cache/update.zip' })
+      await vi.waitFor(() => expect(service.getState().phase).toBe('downloaded'))
+      expect(verifyPackageDigest).toHaveBeenCalledWith('/cache/update.zip', own.sha512)
+      service.dispose()
+    }
+  })
+
+  it.each([free, developerId])('keeps macOS and digest protections on $kind', async (channel) => {
+    const old = host(channel, true, '13.3')
+    const current = host(channel)
+    try {
+      expect((await old.check(offer(channel))).error?.code).toBe('UPDATE_MACOS_TOO_OLD')
+      const info = offer(channel)
+      expect((await current.check(info)).phase).toBe('available')
+      current.verifyPackageDigest.mockResolvedValueOnce(false)
+      current.client.emit('update-downloaded', { ...info, downloadedFile: '/cache/update.zip' })
+      await vi.waitFor(() => expect(current.service.getState().error?.code).toBe('UPDATE_PACKAGE_DIGEST_MISMATCH'))
+      expect(() => current.service.install()).toThrow('尚未下载')
+      expect(current.client.nativeCheckForUpdates).not.toHaveBeenCalled()
+    } finally {
+      old.service.dispose()
+      current.service.dispose()
+    }
+  })
+
+  it.each([true, false])('requires a unique package for this chip (arm64 %s)', async (arm64) => {
+    const { client, service, check } = host(developerId, arm64)
+    const info = offer(developerId)
+    const selected = info.files[arm64 ? 0 : 1]
+    const other = info.files[arm64 ? 1 : 0]
+    try {
+      for (const files of [[other], [selected, selected]]) {
+        expect((await check({ ...info, files })).error?.code).toBe('UPDATE_MAC_PACKAGE_UNAVAILABLE')
+        expect(client.downloadUpdate).not.toHaveBeenCalled()
+      }
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('never checks the default feed if signature identification or feed selection fails', async () => {
+    const { client, service, prepareMacUpdateChannel } = host(null)
+    prepareMacUpdateChannel.mockRejectedValueOnce(new Error('private diagnostics'))
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await service.check({ manual: true })).toMatchObject({
+        phase: 'error', failedStep: 'check', error: { code: 'UPDATE_MAC_CHANNEL_UNKNOWN' },
+      })
+      expect(service.getState().error?.message).not.toContain('private diagnostics')
+    }
+    expect(client.checkForUpdates).not.toHaveBeenCalled()
+    client.emit('update-downloaded', { ...offer(free), downloadedFile: '/cache/update.zip' })
+    expect(() => service.install()).toThrow('尚未下载')
+    service.dispose()
+  })
+
+  it('never switches feeds when a later check fails, and can retry failed setup', async () => {
+    const { client, service, prepareMacUpdateChannel, check } = host(developerId)
+    prepareMacUpdateChannel.mockRejectedValueOnce(new Error('selection failed'))
+    client.checkForUpdates.mockRejectedValueOnce(new Error('404'))
+    try {
+      expect((await service.check({ manual: true })).error?.code).toBe('UPDATE_MAC_CHANNEL_UNKNOWN')
+      expect(client.checkForUpdates).not.toHaveBeenCalled()
+      expect((await service.check({ manual: true })).phase).toBe('error')
+      expect(client.checkForUpdates).toHaveBeenCalledOnce()
+      expect((await check(offer(developerId))).phase).toBe('available')
+      expect(prepareMacUpdateChannel).toHaveBeenCalledTimes(2)
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('shares an unfinished signature check with a manual retry after startup times out', async () => {
+    const { service, prepareMacUpdateChannel, check } = host(developerId)
+    let resolve!: (value: typeof developerId) => void
+    prepareMacUpdateChannel.mockImplementationOnce(() => new Promise((finish) => { resolve = finish }))
+    vi.useFakeTimers()
+    try {
+      const startup = service.startup()
+      await vi.advanceTimersByTimeAsync(8_001)
+      expect((await startup).error?.code).toBe('STARTUP_UPDATE_TIMEOUT')
+      const retry = check(offer(developerId))
+      await vi.advanceTimersByTimeAsync(0)
+      resolve(developerId)
+      expect((await retry).phase).toBe('available')
+      expect(prepareMacUpdateChannel).toHaveBeenCalledOnce()
+    } finally {
+      service.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('refuses a mixed feed, another certificate and all non-canonical package URLs', async () => {
+    const { service, check } = host(developerId)
+    const valid = offer(developerId)
+    for (const url of [offer(free).files[0].url, '../' + valid.path, 'https://example.test/' + valid.path,
+      valid.path.replace('1.1.0', '1.0.9'), valid.path.replace('Developer-ID-', 'Developer-ID-copy-')]) {
+      const info = offer(developerId)
+      info.files[0].url = url
+      expect((await check(info)).error?.code).toBe('UPDATE_MAC_CHANNEL_MISMATCH')
+    }
+    expect((await check({ ...valid, path: '../' + valid.path })).error?.code).toBe('UPDATE_MAC_CHANNEL_MISMATCH')
+    const mixed = offer(developerId)
+    mixed.files[1] = offer(free).files[1]
+    expect((await check(mixed)).error?.code).toBe('UPDATE_MAC_CHANNEL_MISMATCH')
+    for (const sha1 of ['CD'.repeat(20), '', undefined]) {
+      expect((await check({ ...offer(developerId), xingmangDeveloperIdSha1: sha1 })).error?.code).toBe('UPDATE_MAC_CHANNEL_MISMATCH')
+    }
+    service.dispose()
+  })
+
+  it('recognizes only the exact 0.2.28 classic Developer ID release with the running certificate', async () => {
+    const { service, check } = host(developerId)
+    for (const version of ['0.2.27', '0.2.29', '0.2.28-rc.1', '0.2.28+local', '0.9.9']) {
+      expect((await check(offer(developerId, version))).error?.code).toBe('UPDATE_MAC_CHANNEL_MISMATCH')
+    }
+    const wrong = { ...developerId, certificateSha1: 'EF'.repeat(20) }
+    expect((await check(offer(wrong, '0.2.28'))).error?.code).toBe('UPDATE_MAC_CHANNEL_MISMATCH')
+    expect((await check(offer(free, '0.2.28'))).error?.code).toBe('UPDATE_MAC_CHANNEL_MISMATCH')
+    expect(await check(offer(developerId, '0.2.28'))).toMatchObject({ phase: 'available' })
+    service.dispose()
+  })
+
+  it.each([free, developerId])('matches pre-release artifact names on $kind without opting into pre-release updates', async (channel) => {
+    const { service, check, client } = host(channel)
+    expect(client.allowPrerelease).toBe(false)
+    for (const version of ['1.0.1-rc.1', '1.0.1-rc.1+build.2', '1.0.1+build.2']) {
+      expect((await check(offer(channel, version))).phase).toBe('available')
+    }
+    service.dispose()
+  })
+})
+
 describe('Mac update signature rejection', () => {
   // 10-2 一台 Mac 的反馈报告原话：装的是测试包，正式版的签名比不上它钉住的那张证书。
   const rejection = 'Code signature at URL file:///Users/alex/Library/Caches/com.xingmang.ai.manager.ShipIt/update.LokvtZX/%E6%98%9F%E8%8A%92AI%E7%AE%A1%E7%90%86%E5%B7%A5%E5%85%B7.app/ did not pass validation: 代码未能满足指定的代码要求'
