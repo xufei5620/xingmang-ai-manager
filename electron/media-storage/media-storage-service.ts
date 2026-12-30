@@ -35,7 +35,7 @@ export interface MediaStorageHost {
   /** The account may be about to change: stops a move and waits until the old folder is back in place. */
   quiesce(): Promise<void>
   /** Back online: works that could not be fetched are tried again. */
-  resumeWaiting(): void
+  resumeWaiting(fetchWaiting?: MediaStorageServiceOptions['onFolderReady']): void
   moving(): boolean
   dispose(): void
 }
@@ -508,8 +508,8 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
       move?.controller.abort()
       await (move?.done ?? closingMove)
     },
-    resumeWaiting() {
-      if (current && alive(current) && current.state === 'ready') options.onFolderReady(current.lease.userId)
+    resumeWaiting(fetchWaiting = options.onFolderReady) {
+      if (current && alive(current) && current.state === 'ready') fetchWaiting(current.lease.userId)
     },
     moving: () => current?.move != null,
     dispose() {

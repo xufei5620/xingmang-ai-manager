@@ -379,7 +379,7 @@ export function CanvasHostPage({ domains, accountScope, signedIn, platform, open
       onOpenBoard={controller.board.open}
     >
       {content}
-      {state.unresolved && <UnresolvedDialog failed={state.unresolved === 'failed'} onCancel={() => controller.answerUnresolved(false)} onStartNew={() => controller.answerUnresolved(true)} />}
+      {state.unresolved && <UnresolvedDialog failed={state.unresolved === 'failed'} charged={state.unresolved === 'charged'} onCancel={() => controller.answerUnresolved(false)} onStartNew={() => controller.answerUnresolved(true)} />}
     </CanvasPage>
   )
 }

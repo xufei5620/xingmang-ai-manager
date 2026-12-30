@@ -623,6 +623,8 @@ export interface NewApiAccountUsageQuery {
    * 合计那一下白白把这段时间的日志再加一遍。返回的页里 stats 全是 0。只有星芒账号认它。
    */
   recordsOnly?: boolean
+  /** 同步出图按响应号核账。缺页、丢行或金额不明确时，不用列表展示的缺省值。 */
+  requireCompleteRequest?: boolean
 }
 
 export interface NewApiAccountUsageStreamStatus {
@@ -1710,15 +1712,19 @@ function parseJsonArray(value: unknown): unknown[] {
   }
 }
 
-function parseJsonRecord(value: unknown): Record<string, unknown> {
+function readJsonRecord(value: unknown): Record<string, unknown> | null {
   if (isRecord(value)) return value
-  if (typeof value !== 'string' || value.length > 256 * 1024) return {}
+  if (typeof value !== 'string' || value.length > 256 * 1024) return null
   try {
     const parsed: unknown = JSON.parse(value)
-    return isRecord(parsed) ? parsed : {}
+    return isRecord(parsed) ? parsed : null
   } catch {
-    return {}
+    return null
   }
+}
+
+function parseJsonRecord(value: unknown): Record<string, unknown> {
+  return readJsonRecord(value) ?? {}
 }
 
 function finiteNumberFromWire(value: unknown): number | null {
@@ -2387,6 +2393,22 @@ export function parseAccountUsageRecord(payload: unknown): NewApiAccountUsageRec
     requestId: boundedUsageString(payload.request_id, 128),
     upstreamRequestId: boundedUsageString(payload.upstream_request_id, 256),
     details: parseAccountUsageDetails(payload.other),
+  }
+}
+
+function assertCompleteRequestUsage(data: unknown, page: NewApiAccountUsagePage, userId: number, requestId?: string): void {
+  // Log ids are display positions. A second page cannot be joined reliably, and
+  // filtering malformed rows or defaulting a missing quota to zero loses evidence.
+  if (!requestId || !isRecord(data) || data.page !== 1 || !Array.isArray(data.items)
+    || data.total !== data.items.length || data.total !== page.records.length || data.total > 100
+    || !Number.isSafeInteger(data.page_size) || page.pageSize < data.total || page.pageSize < 1
+    || data.items.some((row) => {
+      if (!isRecord(row) || row.request_id !== requestId || (row.user_id !== undefined && row.user_id !== userId)
+        || !Number.isSafeInteger(row.quota) || Number(row.quota) < 0 || !Number.isSafeInteger(row.type)) return true
+      const other = row.other == null || row.other === '' ? {} : readJsonRecord(row.other)
+      return !other || Boolean(row.task_id || other.task_id)
+    })) {
+    throw new Error('这次请求的用量明细不完整，请稍后再查。')
   }
 }
 
@@ -4248,7 +4270,10 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
           { method: 'GET', headers: authHeaders(current) },
           '用量明细查询',
         )
-        return parseAccountUsagePage(unwrapEnvelope(listRaw, '用量明细查询', [current.accessToken]), { quota: 0, rpm: null, tpm: null })
+        const data = unwrapEnvelope(listRaw, '用量明细查询', [current.accessToken])
+        const page = parseAccountUsagePage(data, { quota: 0, rpm: null, tpm: null })
+        if (input.requireCompleteRequest) assertCompleteRequestUsage(data, page, current.userId, input.requestId)
+        return page
       }
       if (input.statsOnly) {
         const statRaw = await performRequest(

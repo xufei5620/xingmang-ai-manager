@@ -10,6 +10,7 @@ import type {
 } from '../ui-bridge/core/canvas-contract'
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import { createCanvasBoardStore, withoutRunning, type ListedBoard } from './canvas-board-store'
+import type { PictureBilling } from './canvas-charge'
 import { attachClassicPictures, classicCanvasName, convertClassicCanvas, type ClassicCanvasProject } from './canvas-classic-import'
 import { canvasRevision, findCanvasCover, maximumCanvasNameLength, maximumCanvasNodes, type StoredCanvasProject } from './canvas-document'
 import { CanvasFailure, canvasMessages, nameFailure } from './canvas-failure'
@@ -79,6 +80,7 @@ export interface CanvasBusiness {
 
 export interface CanvasServiceOptions {
   readonly captureAccount: () => CanvasAccountTicket | null
+  readonly pictureBilling?: PictureBilling
   readonly business: () => CanvasBusiness
   readonly codec: CanvasCodec
   /** 随包带的放大模型；装不上时给 null，入口不显示。 */
@@ -177,6 +179,8 @@ export function createCanvasService(options: CanvasServiceOptions) {
     }
     return {
       lease, business, userId: lease.userId, folder, desk: business.desk, download: business.sender.download,
+      pictureBilling: lease.siteId === 'xm' ? options.pictureBilling : undefined,
+      sameSession: () => isCurrent() && ticket.lease.sessionRevision === sessionRevision,
       collectVideo: features.video ? business.videoSender?.collect ?? null : null,
       isCurrent,
       emit: (event) => send({ ...event, sessionRevision }),

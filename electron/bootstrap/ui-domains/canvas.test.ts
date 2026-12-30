@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { canvasFixture, solidPng } from '../../canvas-projects/canvas-fixture.test-support'
-import { dataOf } from '../../canvas-projects/canvas-service.test-support'
+import { dataOf, draw } from '../../canvas-projects/canvas-service.test-support'
 import type { CanvasVideoSender } from '../../canvas-projects/canvas-video-sender'
 import { createChatCredentialCoordinator, type ChatCredentialCoordinator, type ChatKeyStoreLike } from '../../chat-credential-coordinator'
 import { createNewApiClient } from '../../new-api-client'
@@ -34,7 +34,7 @@ async function fixture(canvasVideoSender: CanvasVideoSender | null = null, catal
   const realm = () => ({
     captureRecovery: stored.capture, generationDesk: stored.openDesk(), canvasPictureSender: { send: vi.fn(), download: vi.fn() }, canvasVideoSender,
     listImageGroups: catalog ? catalog.credentials.listGroups : vi.fn(async () => [{ name: '视频', ratio: 1 }]),
-    chatCredentials: catalog?.credentials ?? { prepareGroup: vi.fn(async () => ({ models: ['minimax-h3-base'] })) },
+    chatCredentials: catalog?.credentials ?? { prepareGroup: vi.fn(async () => ({ models: ['minimax-h3-base', 'gpt-image-2'] })) },
     canvasProjects: { listTransferable: vi.fn(async () => []) }, canvasProjectAssets: { readImageOwned: vi.fn() },
   })
   const current = { realm: realm() }
@@ -138,6 +138,31 @@ describe('canvas runtime', () => {
     f.runtime.quitAborted?.()
     expect(f.currentBusiness).not.toHaveBeenCalled()
     f.runtime.dispose?.()
+  })
+
+  it.each(['online', 'resumed', 'folderReady'] as const)('saves a held picture on %s without a second order', async (event) => {
+    const { runtime, current } = await fixture()
+    const { send, download } = current.realm.canvasPictureSender
+    send.mockResolvedValue({ reply: { kind: 'link', url: 'https://example.test/picture' } })
+    download.mockResolvedValue(await solidPng(8, 8))
+    const outcomes: string[] = []
+    runtime.service.subscribe((change) => {
+      if (change.type === 'turn-changed') outcomes.push(change.turn.outputs[0].status)
+    })
+    try {
+      dataOf(await runtime.service.generateImages(draw()))
+      await until(() => expect(outcomes.at(-1)).toBe('unsaved'))
+      expect(download).not.toHaveBeenCalled()
+      expect(runtime[event]).toBeTypeOf('function')
+      runtime[event]?.()
+      if (event === 'resumed') runtime.online?.()
+      await until(() => expect(outcomes.at(-1)).toBe('done'))
+      expect(download).toHaveBeenCalledOnce()
+      expect(send).toHaveBeenCalledOnce()
+      expect(dataOf(await runtime.service.listAssets({ limit: 10 })).assets).toHaveLength(1)
+    } finally {
+      runtime.dispose?.()
+    }
   })
 
   it('asks for a paid video again only once quitting is called off or the account has settled', async () => {

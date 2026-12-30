@@ -10,15 +10,22 @@ vi.mock('react-dom', async (importOriginal) => ({
   createPortal: (children: ReactNode) => children,
 }))
 
-function render(failed?: boolean): string {
+function render(failed?: boolean, charged?: boolean): string {
   return renderToStaticMarkup(
     <OverlayRootContext.Provider value={{} as HTMLElement}>
-      <UnresolvedDialog failed={failed} onCancel={vi.fn()} onStartNew={vi.fn()} />
+      <UnresolvedDialog failed={failed} charged={charged} onCancel={vi.fn()} onStartNew={vi.fn()} />
     </OverlayRootContext.Provider>,
   )
 }
 
 describe('the question before paying twice', () => {
+  it('does not ask the customer to check a picture already proved to be charged', () => {
+    const charged = render(false, true)
+    expect(charged).toContain('上一次已扣费，再生成一次？')
+    expect(charged).toContain('重新生成会再扣一次费用')
+    expect(charged).not.toMatch(/可能已|还没核对|查询结果|用量明细/)
+  })
+
   it('points at the check while the earlier result is unclear', () => {
     expect(render()).toContain('可以先点它上面的“查询结果”，查询不会再扣；重新生成会再扣一次费用。')
   })

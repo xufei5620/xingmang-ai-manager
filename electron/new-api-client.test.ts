@@ -2706,6 +2706,32 @@ describe('getUsage', () => {
     expect(String(fetchImpl.mock.calls[1][0])).toBe(`${testBaseUrl}/api/log/self/stat`)
   })
 
+  it('keeps incomplete or lossy usage replies out of a single picture settlement', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    const item = { id: 1, type: 2, quota: 0, request_id: 'picture-id' }
+    const page = { page: 1, page_size: 100, total: 1, items: [item] }
+    const query = { page: 1, pageSize: 100, requestId: item.request_id, recordsOnly: true, requireCompleteRequest: true }
+    for (const data of [
+      { ...page, items: [{ ...item, quota: null }] },
+      { ...page, items: [{ ...item, quota: '0' }] },
+      { ...page, items: [{ ...item, quota: undefined }] },
+      { ...page, items: [{ ...item, request_id: 'picture-id ' }] },
+      { ...page, items: [{ ...item, user_id: 999_999 }] },
+      { ...page, items: [{ ...item, other: '{' }] },
+      { ...page, items: [{ ...item, other: '{"task_id":"async-task"}' }] },
+      { ...page, items: [item, null] },
+      { ...page, total: 2 }, { ...page, page: 2 }, { ...page, page: undefined },
+    ]) {
+      fetchImpl.mockResolvedValueOnce(jsonResponse({ success: true, data }))
+      await expect(client.getUsage(query)).rejects.toThrow(/明细/)
+    }
+    fetchImpl.mockResolvedValueOnce(jsonResponse({ success: true, data: page }))
+    expect((await client.getUsage(query)).records).toMatchObject([{ requestId: item.request_id, quota: 0 }])
+    expect(fetchImpl.mock.calls.every(([url, init]) =>
+      init?.method === 'GET' && new URL(url).searchParams.get('request_id') === item.request_id)).toBe(true)
+  })
+
   it('forwards page/pageSize as the p/page_size query parameters', async () => {
     const fetchImpl = vi.fn<NewApiFetch>()
     const client = await authenticatedClient(fetchImpl)

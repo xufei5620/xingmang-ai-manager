@@ -10,6 +10,7 @@ import type { RecoveryRoot } from '../recovery-media-root'
 import { matchRelayQuotaFailureMessage } from '../relay-quota-failure'
 import type { CanvasBoardDocument, CanvasOutput, CanvasTurn, CanvasTurnPlace } from '../ui-bridge/core/canvas-contract'
 import { buildAcceptedOrder, createAcceptedVideos } from './canvas-accepted-videos'
+import { createPictureChargeCheck, type PictureBilling } from './canvas-charge'
 import { CanvasFailure, canvasMessages } from './canvas-failure'
 import type { CanvasFolder } from './canvas-folder'
 import type { CanvasLibrary } from './canvas-library'
@@ -30,7 +31,9 @@ export interface CanvasAccount {
   readonly userId: number
   readonly folder: CanvasFolder
   /** 这个账号自己的那一份。排队、等结果的时候换了账号，也不会记到别人那边。 */
-  readonly desk: Pick<GenerationDesk, 'generate' | 'recover' | 'restore' | 'list' | 'standaloneProject' | 'isHeld'>
+  readonly desk: Pick<GenerationDesk, 'generate' | 'recover' | 'restore' | 'list' | 'standaloneProject' | 'isHeld' | 'settle'>
+  readonly pictureBilling?: PictureBilling
+  sameSession(): boolean
   readonly download: (url: string) => Promise<Buffer>
   /** 等视频做完、取回来。这个账号的站上没有视频时是 null。 */
   readonly collectVideo: CanvasVideoSender['collect'] | null
@@ -104,6 +107,7 @@ const slowestSaveRetryMs = 5 * 60_000
 
 export function createCanvasGeneration(options: CanvasGenerationOptions) {
   const now = options.now ?? Date.now
+  const checkCharge = createPictureChargeCheck(now)
   const live = new Map<string, Live>()
   let stopRevision = 0
   const waiting: { readonly outputId: string; start(): void }[] = []
@@ -309,7 +313,8 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       await changeTurns(account, turn.place, turn.projectId, (turns) => updateOutput(turns, turn.turnId, output.outputId, (current) => {
         // 查账期间同一轮的另一张可能刚取消。只在写锁里看最新记录，已有停止原因时不能改成普通失败。
         if (current.settled) return
-        return { settled: true, ending: current.ending ?? (output.charge === 'not-charged' ? 'not-sent' : null) }
+        const checked = !turn.video && requests.get(output.outputId)?.settlement
+        return { settled: true, ending: current.ending ?? (checked ? 'failed' : output.charge === 'not-charged' ? 'not-sent' : null) }
       }))
       if (turn.video) await accepted.remove(account.folder, output.outputId)
     }
@@ -1147,6 +1152,14 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       if (!live.has(outputId)) {
         ({ message } = await recoverPicture(account, turn, outputId))
         keepSaving(account)
+        // 自动补存不查账。只有客户主动查询且本地已无可恢复内容时，才按原请求核对。
+        if (message === generationLostMessage) {
+          const { requests, uncertain } = await known(account, turn.deskProjectId)
+          const request = requests.get(outputId)
+          if (!uncertain && request && request.operationId === stored.operationId && !request.assets.length) {
+            message = await checkCharge(account, request, turn.modelId)
+          }
+        }
       }
       const shown = await refresh(account, turnId, place, projectId)
       return message === null ? shown : explain(shown, outputId, message)

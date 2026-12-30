@@ -38,6 +38,21 @@ function drawBoard(change: Partial<CanvasBoardProps> = {}, nodes: ReadonlyArray<
   }
   return draw(<CanvasBoard {...props} />)
 }
+it.each([
+  ['charged', '图找不回来，请联系客服', '已扣费'],
+  ['not-charged', '没找到图', '未扣费'],
+  ['refunded', '没找到图', '已退款，实际扣费为零'],
+] as const)('shows a checked %s receipt on both the image page and board', (charge, message, label) => {
+  const output = drawTurn({ id: 'o', status: 'failed', charge, message })
+  const board = drawBoard({}, [{ ...picture, assetId: undefined, previewUrl: undefined, state: 'failed', charge, failureMessage: message }])
+  for (const html of [output, board]) {
+    expect(html).toContain(message)
+    expect(html).toContain(label)
+    expect(html).not.toContain('可能已扣费')
+    expect(button(html, '查询结果')).toBe('')
+  }
+})
+
 it('shows where the pictures already saved from a partial reply went', () => {
   const message = '已保存 2 张图片，可在「我的素材」查看。'
   for (const status of ['unsaved', 'unconfirmed'] as const) {

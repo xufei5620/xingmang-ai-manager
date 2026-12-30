@@ -241,6 +241,18 @@ export function describeOutput(
       customerMessage: stored.message ?? (stored.ending === 'stopped' ? outputMessages.stopped : outputMessages.neverSent),
     }
   }
+  // Only a lost synchronous picture checked by its gateway id gets these
+  // messages. An explicit refusal keeps its original reason and retry policy.
+  if (!video && request.siteId === 'solov' && request.gatewayRequestId && request.settlement
+    && !stored.message && !request.taskId && !request.recovery && !request.assets.length) {
+    if (isProvenFree(request)) {
+      const charge = request.phase === 'failed_refunded_zero' ? 'refunded' : 'not-charged'
+      return { ...base, status: 'failed', charge, customerMessage: '没找到图。' }
+    }
+    if (request.settlement.debitQuota > request.settlement.refundQuota) {
+      return { ...base, status: 'failed', charge: 'charged', customerMessage: '图找不回来，请联系客服。' }
+    }
+  }
   if (!video && (request.phase === 'save_failed_after_charge' || request.phase === 'pending_reconcile')) {
     const saved = publishedPictureIds(request)
     if (saved.length) {
