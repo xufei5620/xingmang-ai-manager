@@ -62,6 +62,22 @@ function normalizedWindowsNativePath(value: string): string {
   return path.win32.normalize(value).replace(/[\\/]$/, '').toLowerCase()
 }
 
+function checkedComponent(before: fs.BigIntStats, dereferenced: fs.BigIntStats, after: fs.BigIntStats): boolean {
+  return !after.isSymbolicLink()
+    && sameWindowsPathComponent(before, dereferenced)
+    && sameWindowsPathComponent(before, after)
+}
+
+function checkedPath(root: string, before: string, after: string, stats: fs.BigIntStats | null): StableWindowsPathIdentity | null {
+  if (!stats || normalizedWindowsRoot(after) !== root || normalizedWindowsNativePath(before) !== normalizedWindowsNativePath(after)) return null
+  return { nativePath: after, stats }
+}
+
+function matchingPaths(left: StableWindowsPathIdentity, right: StableWindowsPathIdentity | null): boolean {
+  return Boolean(right && sameWindowsPathComponent(left.stats, right.stats)
+    && normalizedWindowsNativePath(left.nativePath) === normalizedWindowsNativePath(right.nativePath))
+}
+
 function stableWindowsPathIdentity(value: string): StableWindowsPathIdentity | null {
   const inputRoot = normalizedWindowsRoot(value)
   if (!inputRoot) return null
@@ -74,25 +90,32 @@ function stableWindowsPathIdentity(value: string): StableWindowsPathIdentity | n
     if (before.isSymbolicLink()) return null
     const dereferenced = fs.statSync(component, { bigint: true })
     const after = fs.lstatSync(component, { bigint: true })
-    if (
-      after.isSymbolicLink()
-      || !sameWindowsPathComponent(before, dereferenced)
-      || !sameWindowsPathComponent(before, after)
-    ) {
-      return null
-    }
+    if (!checkedComponent(before, dereferenced, after)) return null
     finalStats = after
   }
 
-  const nativeAfter = fs.realpathSync.native(value)
-  if (
-    !finalStats
-    || normalizedWindowsRoot(nativeAfter) !== inputRoot
-    || normalizedWindowsNativePath(nativeBefore) !== normalizedWindowsNativePath(nativeAfter)
-  ) {
-    return null
+  return checkedPath(inputRoot, nativeBefore, fs.realpathSync.native(value), finalStats)
+}
+
+// Keep both sides of stat ordered. An ancestor checked for one file is
+// not proof for another file later in the same scan.
+async function stableWindowsPathIdentityAsync(value: string): Promise<StableWindowsPathIdentity | null> {
+  const inputRoot = normalizedWindowsRoot(value)
+  if (!inputRoot) return null
+  const nativeBefore = await fs.promises.realpath(value)
+  if (normalizedWindowsRoot(nativeBefore) !== inputRoot) return null
+
+  let finalStats: fs.BigIntStats | null = null
+  for (const component of windowsPathComponents(value)) {
+    const before = await fs.promises.lstat(component, { bigint: true })
+    if (before.isSymbolicLink()) return null
+    const dereferenced = await fs.promises.stat(component, { bigint: true })
+    const after = await fs.promises.lstat(component, { bigint: true })
+    if (!checkedComponent(before, dereferenced, after)) return null
+    finalStats = after
   }
-  return { nativePath: nativeAfter, stats: finalStats }
+
+  return checkedPath(inputRoot, nativeBefore, await fs.promises.realpath(value), finalStats)
 }
 
 function sameWindowsPathIdentity(left: string, right: string): boolean {
@@ -102,13 +125,22 @@ function sameWindowsPathIdentity(left: string, right: string): boolean {
     if (path.win32.resolve(left) === path.win32.resolve(right)) {
       return true
     }
-    const rightIdentity = stableWindowsPathIdentity(right)
-    return Boolean(
-      rightIdentity
-      && sameWindowsPathComponent(leftIdentity.stats, rightIdentity.stats)
-      && normalizedWindowsNativePath(leftIdentity.nativePath)
-        === normalizedWindowsNativePath(rightIdentity.nativePath),
-    )
+    return matchingPaths(leftIdentity, stableWindowsPathIdentity(right))
+  } catch {
+    return false
+  }
+}
+
+/** 批量预览文件时逐级核对，磁盘慢也不占住主进程。 */
+export async function sameLocalPathIdentityAsync(left: string, right: string): Promise<boolean> {
+  if (process.platform !== 'win32') return sameLocalPathIdentity(left, right)
+  try {
+    const leftIdentity = await stableWindowsPathIdentityAsync(left)
+    if (!leftIdentity) return false
+    if (path.win32.resolve(left) === path.win32.resolve(right)) {
+      return true
+    }
+    return matchingPaths(leftIdentity, await stableWindowsPathIdentityAsync(right))
   } catch {
     return false
   }

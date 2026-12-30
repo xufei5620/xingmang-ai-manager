@@ -53,6 +53,13 @@ describe('code workbench file', () => {
     for (const change of changes) expect(reread(workbench(), change)).toBeNull()
   })
 
+  it.each(['part@name', 'a..b', ' c1', 'c1 ', 'a'.repeat(129)])('refuses to read or write an invalid change identifier %s', (changeId) => {
+    const data = workbench()
+    expect(reread(data, ({ projects }) => { projects[0].viewedChangeIds = [changeId] })).toBeNull()
+    data.projects[0].viewedChangeIds = [changeId]
+    expect(() => serializeWorkbench(data)).toThrow('改动')
+  })
+
   it('keeps the projects of a newer version that had other panels', () => {
     expect(reread(workbench(), ({ projects }) => { projects[0].layout = { windowIds: [], panel: 'terminal' } })?.projects[0].layout).toEqual({ windowIds: [] })
   })
@@ -79,6 +86,7 @@ describe('what the customer sees', () => {
   it('labels a folder with its last two levels and leaves the user name out', () => {
     const home = path.resolve('/users/someone')
     expect(labelFolder(path.join(home, 'shop'), home)).toBe(`个人文件夹${path.sep}shop`)
+    expect(labelFolder(path.join(home.toUpperCase(), 'shop'), home)).toBe(`个人文件夹${path.sep}shop`)
     expect(labelFolder(path.join(home, 'Documents', 'shop'), home)).toBe(`文档${path.sep}shop`)
     expect(labelFolder(path.resolve('/shop'), home)).toBe(`${path.parse(path.resolve('/')).root}shop`)
   })

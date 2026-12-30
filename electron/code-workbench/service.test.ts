@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -7,7 +8,7 @@ import { createFakeChat } from './fake-chat.test-support'
 import type { ProjectChanges } from './git-changes'
 import { emptyWorkbench, parseWorkbench, serializeWorkbench, type WorkbenchData, type WorkbenchOwner } from './model'
 import { createCodeWorkbench, type CodeWorkbenchServiceOptions } from './service'
-import type { CodeWorkbenchStore } from './store'
+import { createCodeWorkbenchStore, type CodeWorkbenchStore } from './store'
 
 const home = path.join(os.tmpdir(), 'home', 'someone')
 const shop = path.join(home, 'Documents', '小店')
@@ -104,6 +105,48 @@ function createFixture(shared: { disk?: ReturnType<typeof createMemoryStore>; fa
 }
 
 describe('code workbench projects', () => {
+  it('does not add or reactivate a project that cannot be opened as a folder', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    take(await fixture.service.removeProject({ projectId }))
+    Object.assign(fixture.options, { isFolder: () => false })
+    fixture.folders.push(site, shop)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await fixture.service.addProject()).toMatchObject({ ok: false, error: { code: 'FOLDER_NOT_ALLOWED' } })
+    }
+    expect((await fixture.workspace()).projects).toEqual([])
+  })
+
+  it.each([
+    { contents: '{"projects":[', hint: /损坏/ },
+    { contents: '{"version":2,"siteId":"xm","userId":7}', hint: /更新.*版本/ },
+  ])('explains why the project file cannot be opened without starting over ($contents)', async ({ contents, hint }) => {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-code-load-')))
+    try {
+      const file = path.join(root, 'code-workbench', 'v1', 'xm', 'user-7', 'workspace.json')
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, contents)
+      const fixture = createFixture({ disk: { ...createMemoryStore(), store: createCodeWorkbenchStore(root) } })
+      await fixture.followAccount()
+      const failure = { ok: false, error: { code: 'READ_FAILED', customerMessage: expect.stringMatching(hint), retryable: false } }
+      expect(await fixture.service.getWorkspace()).toMatchObject(failure)
+      expect(await fixture.service.addProject()).toMatchObject(failure)
+      expect(fixture.options.chooseFolder).not.toHaveBeenCalled()
+      expect(fixture.events).toEqual([])
+      await fixture.prepareToQuit()
+      expect(fs.readFileSync(file, 'utf8')).toBe(contents)
+    } finally {
+      await fs.promises.rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('does not expose a system error when loading, and retries on the next request', async () => {
+    const fixture = createFixture()
+    vi.spyOn(fixture.disk.store, 'read').mockRejectedValueOnce(new Error('C:\\private'))
+    expect(await fixture.service.getWorkspace()).toEqual({ ok: false, error: { code: 'READ_FAILED', customerMessage: '读取失败，请重试。', retryable: true } })
+    expect(await fixture.workspace()).toEqual({ projects: [], tasks: [] })
+  })
+
   it('adds the chosen folder once, without ever handing out its full path', async () => {
     const fixture = createFixture()
     const project = await fixture.addProject()
@@ -434,6 +477,15 @@ describe('code workbench after a restart', () => {
 })
 
 describe('code workbench changes', () => {
+  it('refuses an invalid change identifier before changing or saving the project', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const writes = fixture.disk.state.writes
+    expect(await fixture.service.setChangeViewed({ projectId, changeId: 'part@name', viewed: true })).toMatchObject({ ok: false })
+    await fixture.prepareToQuit()
+    expect(fixture.disk.state.writes).toBe(writes)
+  })
+
   it('remembers which changes were looked at until their content changes', async () => {
     const fixture = createFixture()
     const { projectId } = await fixture.addProject()

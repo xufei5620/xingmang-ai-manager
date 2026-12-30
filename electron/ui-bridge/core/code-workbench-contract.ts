@@ -98,6 +98,8 @@ export interface CodeWorkbenchSnapshot {
 
 export interface CodeWorkbenchDiffLine {
   readonly kind: 'context' | 'added' | 'removed'
+  /** 第二处及以后各段的第一行。分隔提示不计入行数。 */
+  readonly hunkStart?: true
   /** 删掉的行是原来的行号，其余是现在的行号。 */
   readonly number: number
   readonly text: string
@@ -115,7 +117,7 @@ export interface CodeWorkbenchChangedFile {
   /** 行数太多，lines 只有前面一段。 */
   readonly truncated?: true
   /** 没有逐行内容的原因。 */
-  readonly hidden?: 'binary' | 'too-large' | 'preview-limit' | 'unreadable'
+  readonly hidden?: 'binary' | 'too-large' | 'preview-limit' | 'unreadable' | 'encoding' | 'linked'
   readonly viewed: boolean
 }
 
@@ -129,7 +131,7 @@ export type CodeWorkbenchChanges =
   | {
       readonly status: 'unsupported'
       /** elevated：以管理员身份运行时不读，免得被项目里的 Git 设置利用。 */
-      readonly reason: 'no-history' | 'git-missing' | 'elevated'
+      readonly reason: 'no-history' | 'git-missing' | 'git-license' | 'git-access' | 'git-error' | 'elevated'
     }
 
 export type CodeWorkbenchErrorCode =

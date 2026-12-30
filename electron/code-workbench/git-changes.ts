@@ -1,7 +1,10 @@
-import { createHash } from 'node:crypto'
+import { isUtf8 } from 'node:buffer'
+import { createHash, randomUUID } from 'node:crypto'
+import fs from 'node:fs'
 import path from 'node:path'
-import { readBoundedFile, readBoundedFileSize } from '../bounded-file'
+import { inspectBoundedOriginal, MultipleLinksError, readBoundedFile } from '../bounded-file'
 import { findExecutable, readGitChangesOutput, runCommand, trustedCommandEnvironment } from '../command-runner'
+import { isDarwinForeignWritablePath } from '../darwin-path-trust'
 import { inspectCommandLineToolsShim, isMacOsCommandLineToolsShim } from '../macos-command-line-tools'
 import {
   CODE_WORKBENCH_LIMITS as limits, type CodeWorkbenchChangedFile, type CodeWorkbenchChanges,
@@ -30,11 +33,20 @@ const maxNewFileBytes = 512 * 1024
 const maxNewFilesBytes = 4 * 1024 * 1024
 const nothing = process.platform === 'win32' ? 'NUL' : '/dev/null'
 
-async function findUsableGit(): Promise<string | null> {
+async function findUsableGit(signal: AbortSignal) {
   const git = await findExecutable('git')
   // 没装命令行开发者工具的 Mac 上跑这个空壳会弹系统对话框。
-  if (!isMacOsCommandLineToolsShim(git)) return git
-  return git && await inspectCommandLineToolsShim(git) === 'usable' ? git : null
+  if (!git || !isMacOsCommandLineToolsShim(git)) return { executable: git }
+  const state = await inspectCommandLineToolsShim(git, { signal })
+  if (state === 'usable') return { executable: git }
+  for (const name of ['/opt/homebrew/bin/git', '/usr/local/bin/git', '/usr/local/git/bin/git']) {
+    signal.throwIfAborted()
+    const alternative = await findExecutable(name)
+    if (!alternative || isDarwinForeignWritablePath(alternative)) continue
+    const real = await fs.promises.realpath(alternative).catch(() => null)
+    if (real && !isMacOsCommandLineToolsShim(real)) return { executable: alternative }
+  }
+  return { executable: null, licensePending: state === 'license-pending' }
 }
 
 function gitEnvironment(env: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
@@ -108,8 +120,10 @@ function describe(entry: DiffEntry, content: string | Buffer, diff: FileDiff): P
   }
 }
 
-function hide(entry: DiffEntry, hidden: NonNullable<ProjectChange['hidden']>): ProjectChange {
-  return { changeId: identify(entry, hidden), name: entry.name, kind: entry.kind, added: 0, removed: 0, lines: [], hidden }
+function hide(entry: DiffEntry, hidden: NonNullable<ProjectChange['hidden']>, identity?: string | Buffer): ProjectChange {
+  // 完全读不到的文件没法证明还是上次那份，不能只凭同名沿用已查看。
+  const changeId = identify(entry, identity ?? randomUUID())
+  return { changeId, name: entry.name, kind: entry.kind, added: 0, removed: 0, lines: [], hidden }
 }
 
 interface GitOutput {
@@ -122,7 +136,9 @@ function completeLines(output: GitOutput): string {
 }
 
 function describePatch({ section, ...entry }: DiffEntry & { readonly section: string | null }): ProjectChange {
-  return section === null ? hide(entry, 'unreadable') : describe(entry, section, parseFileDiff(section))
+  if (section === null) return hide(entry, 'unreadable')
+  if (section.includes('\ufffd')) return hide(entry, 'encoding')
+  return describe(entry, section, parseFileDiff(section))
 }
 
 /** 多批加起来仍只留一份预览的大小。只在装不下时缩短长预览，行数和改动编号照全篇算。 */
@@ -184,39 +200,62 @@ async function trackedChanges(patch: (paths: string[]) => Promise<GitOutput>) {
   return { files, truncated: names.length > limits.maxChangedFiles || end < 0 }
 }
 
+/** 不为「已查看」突破预览上限。没有补丁内容时另核对文件标识、大小和两个时间戳。 */
+async function markHiddenChanges(files: ProjectChange[], projectPath: string, base: string, signal: AbortSignal): Promise<void> {
+  for (const [index, file] of files.entries()) {
+    if (!file.hidden || file.hidden === 'binary' || !isInside(file.name)) continue
+    signal.throwIfAborted()
+    try {
+      const identity = file.kind === 'deleted' ? '' : (await inspectBoundedOriginal(path.join(projectPath, file.name), '改动文件')).identity
+      files[index] = hide(file, file.hidden, base + '\0' + identity)
+    } catch {
+      // 文件已被替换或无法核对，保留本次临时编号。
+    }
+  }
+}
+
 /** 先让小文件拿到完整的行数和预览。展示仍按文件名排序，不让排在前面的大文件用完总量。 */
 async function newFileChanges(projectPath: string, names: readonly string[], signal: AbortSignal): Promise<ProjectChange[]> {
   const files: ProjectChange[] = []
-  const pending: { entry: DiffEntry; filePath: string; size: number }[] = []
-  for (const name of names) {
+  const pending: { entry: DiffEntry; filePath: string; size: number; identity: string; order: number }[] = []
+  async function inspect(name: string, order: number) {
     signal.throwIfAborted()
     const entry: DiffEntry = { name, kind: 'added' }
     const filePath = path.join(projectPath, name)
     try {
-      const size = await readBoundedFileSize(filePath, '新文件')
-      if (size > maxNewFileBytes) files.push(hide(entry, 'too-large'))
-      else pending.push({ entry, filePath, size })
-    } catch {
-      files.push(hide(entry, 'unreadable'))
+      const { size, identity } = await inspectBoundedOriginal(filePath, '新文件')
+      if (size > maxNewFileBytes) files.push(hide(entry, 'too-large', identity))
+      else pending.push({ entry, filePath, size, identity, order })
+    } catch (error) {
+      files.push(hide(entry, error instanceof MultipleLinksError ? 'linked' : 'unreadable'))
     }
   }
+  const batch = 8
+  for (let i = 0; i < names.length; i += batch) {
+    await Promise.all(names.slice(i, i + batch).map((name, offset) => inspect(name, i + offset)))
+  }
+  signal.throwIfAborted()
 
   let remaining = maxNewFilesBytes
-  for (const { entry, filePath, size } of pending.sort((a, b) => a.size - b.size)) {
+  // 同样大小仍按原来 Git 清单的顺序分配，不能让磁盘读完的先后决定谁有预览。
+  pending.sort((a, b) => a.size - b.size || a.order - b.order)
+  const guard = { originalPath: true, asyncIdentity: true, assertCurrent: () => signal.throwIfAborted() } as const
+  for (const { entry, filePath, size, identity } of pending) {
     signal.throwIfAborted()
     if (size > remaining) {
-      files.push(hide(entry, 'preview-limit'))
+      files.push(hide(entry, 'preview-limit', identity))
       continue
     }
     // 先扣再读，读到一半出错也不能把已经读过的字节再分给别的文件。
     remaining -= size
     try {
-      const content = size === 0 ? Buffer.alloc(0) : await readBoundedFile(filePath, size, '新文件')
-      files.push(content.subarray(0, 8_000).includes(0)
-        ? { ...hide(entry, 'binary'), changeId: identify(entry, content) }
-        : describe(entry, content, describeNewFile(content.toString('utf8'))))
-    } catch {
-      files.push(hide(entry, 'unreadable'))
+      const content = size === 0 ? Buffer.alloc(0) : await readBoundedFile(filePath, size, '新文件', guard)
+      if (content.subarray(0, 8_000).includes(0)) files.push(hide(entry, 'binary', content))
+      else if (!isUtf8(content)) files.push(hide(entry, 'encoding', content))
+      else files.push(describe(entry, content, describeNewFile(content.toString('utf8'))))
+    } catch (error) {
+      signal.throwIfAborted()
+      files.push(hide(entry, error instanceof MultipleLinksError ? 'linked' : 'unreadable'))
     }
   }
   return files
@@ -226,8 +265,10 @@ async function newFileChanges(projectPath: string, names: readonly string[], sig
 export function createProjectChangesReader(options: ProjectChangesOptions) {
   return async function readProjectChanges(projectPath: string, signal: AbortSignal): Promise<ProjectChanges> {
     if (!options.allowed()) return { status: 'unsupported', reason: 'elevated' }
-    const executable = await (options.findGit ?? findUsableGit)()
-    if (!executable) return { status: 'unsupported', reason: 'git-missing' }
+    const found = options.findGit ? { executable: await options.findGit() } : await findUsableGit(signal)
+    signal.throwIfAborted()
+    const { executable } = found
+    if (!executable) return { status: 'unsupported', reason: found.licensePending ? 'git-license' : 'git-missing' }
     const settings = fixedSettings(projectPath)
 
     function command(argv: readonly string[]) {
@@ -246,6 +287,10 @@ export function createProjectChangesReader(options: ProjectChangesOptions) {
     }
 
     const inside = await git(['rev-parse', '--is-inside-work-tree'], [0, 128])
+    if (inside.exitCode === 128 && !/not a git repository/i.test(inside.stderr)) {
+      const restricted = /dubious ownership|permission denied|operation not permitted|access is denied/i.test(inside.stderr)
+      return { status: 'unsupported', reason: restricted ? 'git-access' : 'git-error' }
+    }
     if (inside.stdout.trim() !== 'true') return { status: 'unsupported', reason: 'no-history' }
 
     // A name cannot contain a line break. Everything else must have come
@@ -259,11 +304,12 @@ export function createProjectChangesReader(options: ProjectChangesOptions) {
     const base = head.stdout.trim() || (await git(['hash-object', '-t', 'tree', '--stdin'])).stdout.trim()
 
     const compare = [
-      'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', '--ignore-submodules=all', '--relative',
+      'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', '--ignore-submodules=dirty', '--submodule=short', '--relative',
     ]
     const { files, truncated } = await trackedChanges((paths) => readGitChangesOutput(
       command([...compare, '--patch-with-raw', '--unified=3', base, '--', ...paths]), { ...gitOptions, maxOutputBytes: maxPatchBytes },
     ))
+    await markHiddenChanges(files, projectPath, base, signal)
     const listed = await readGitChangesOutput(command(['ls-files', '--others', '--exclude-standard', '--', '.', ':(exclude,glob)**/node_modules/**']), gitOptions)
     const added = completeLines(listed).split('\n').map(unquoteName).filter(isInside)
     const room = Math.max(0, limits.maxChangedFiles - files.length)

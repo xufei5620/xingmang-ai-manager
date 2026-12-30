@@ -68,11 +68,15 @@ export interface CodeLine {
   kind: CodeLineKind
   number: number
   text: string
+  /** 从第二处改动开始，由主程序标出每一段的第一行。 */
+  hunkStart?: true
 }
 
 export interface ChangedFile {
   id: string
   name: string
+  /** 合并请求的旧数据里没有这一项，不能从增减行数猜。 */
+  kind?: 'added' | 'modified' | 'deleted'
   added: number
   removed: number
   lines: ReadonlyArray<CodeLine>

@@ -3,6 +3,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as commands from '../command-runner'
+import * as macTools from '../macos-command-line-tools'
+import * as darwinTrust from '../darwin-path-trust'
 import { CODE_WORKBENCH_LIMITS as limits } from '../ui-bridge/core/code-workbench-contract'
 import { parseFileDiff, splitPatch, unquoteName } from './diff-text'
 import { createProjectChangesReader, neutralise, type ProjectChange } from './git-changes'
@@ -18,6 +21,7 @@ beforeEach(() => {
 })
 
 afterEach(async () => {
+  vi.restoreAllMocks()
   await fs.promises.rm(root, { recursive: true, force: true })
 })
 
@@ -48,6 +52,107 @@ async function readFiles(folder = project): Promise<readonly ProjectChange[]> {
 }
 
 describe('project changes', () => {
+  it('invalidates viewed marks for oversized files, preview overflow and tracked binary changes', async () => {
+    git('init', '--quiet')
+    write('tracked.txt', 'before\n')
+    write('image.bin', Buffer.from([0, 1]))
+    commit()
+    for (let i = 0; i < 8; i++) write('a' + i, Buffer.alloc(512 * 1024))
+    function edit(marker: string) {
+      write('large.txt', marker.repeat(600 * 1024))
+      write('tracked.txt', marker.repeat(2 * 1024 * 1024 + 1))
+      write('z.txt', marker.repeat(512 * 1024))
+      write('image.bin', Buffer.from([0, marker.charCodeAt(0)]))
+    }
+    edit('b')
+    const before = await readFiles()
+    expect(before.slice(-4).map(({ hidden }) => hidden)).toEqual(['binary', 'too-large', 'too-large', 'preview-limit'])
+    expect(await readFiles()).toEqual(before)
+    edit('c')
+    const after = await readFiles()
+    for (let i = 0; i < after.length; i++) {
+      if (i < 8) expect(after[i].changeId).toBe(before[i].changeId)
+      else expect.soft(after[i].changeId, after[i].name).not.toBe(before[i].changeId)
+    }
+  })
+
+  it.runIf(process.platform === 'win32')('checks 300 new paths without synchronous Windows ancestor walks in the main process', async () => {
+    git('init', '--quiet')
+    const folder = path.join(project, 'many')
+    for (let i = 0; i < 300; i++) write('many/one/two/three/' + i + '.txt', 'one\n')
+    const stats = vi.spyOn(fs, 'lstatSync')
+    expect(await readFiles()).toHaveLength(300)
+    const synchronous = stats.mock.calls.filter(([file]) => String(file).startsWith(folder)).length
+    expect(synchronous).toBe(0)
+  })
+
+  it('distinguishes hard links without opening either name', async () => {
+    git('init', '--quiet')
+    write('one', 'do not display')
+    fs.linkSync(path.join(project, 'one'), path.join(project, 'two'))
+    const open = vi.spyOn(fs.promises, 'open')
+    const files = await readFiles()
+    expect(files).toMatchObject([{ name: 'one', hidden: 'linked', lines: [] }, { name: 'two', hidden: 'linked', lines: [] }])
+    expect(open.mock.calls.filter(([file]) => path.dirname(String(file)) === project)).toEqual([])
+  })
+
+  it('keeps corrupt text out of the preview and separates distant edits without changing line counts', async () => {
+    git('init', '--quiet')
+    write('existing.txt', 'utf8\n')
+    write('parts.txt', 'first\n' + 'between\n'.repeat(30) + 'last\n')
+    commit()
+    const gbk = Buffer.from([0xd6, 0xd0, 0xce, 0xc4])
+    write('existing.txt', gbk)
+    write('fresh.txt', gbk)
+    write('parts.txt', 'FIRST\n' + 'between\n'.repeat(30) + 'LAST\n')
+    const files = await readFiles()
+    expect.soft(files.slice(0, 2)).toMatchObject([{ hidden: 'encoding', lines: [] }, { hidden: 'encoding', lines: [] }])
+    expect(files[2]).toMatchObject({ added: 2, removed: 2 })
+    expect(files[2].lines.filter(line => 'hunkStart' in line && line.hunkStart)).toMatchObject([{ number: 29, text: 'between' }])
+  })
+
+  it('shows a changed gitlink without traversing a submodule working tree', async () => {
+    git('init', '--quiet')
+    commit()
+    const first = git('rev-parse', 'HEAD').trim()
+    git('update-index', '--add', '--cacheinfo', '160000,' + first + ',library')
+    git('commit', '--quiet', '-m', 'link')
+    const second = git('rev-parse', 'HEAD').trim()
+    git('update-index', '--cacheinfo', '160000,' + second + ',library')
+    fs.mkdirSync(path.join(project, 'library'))
+    expect(await readFiles()).toMatchObject([{ name: 'library', kind: 'modified', added: 1, removed: 1 }])
+  })
+
+  it.each([
+    ['fatal: detected dubious ownership in repository at /repo', 'git-access'],
+    ['fatal: cannot change to folder: Permission denied', 'git-access'],
+    ['fatal: bad config line 1', 'git-error'],
+  ])('does not misreport a Git error as a folder with no history: %s', async (stderr, reason) => {
+    vi.spyOn(commands, 'runCommand').mockResolvedValueOnce({
+      executable: 'git', argv: [], exitCode: 128, stdout: '', stderr, signal: null, durationMs: 1, outputBytes: stderr.length,
+    })
+    expect(await read(project, signal)).toEqual({ status: 'unsupported', reason })
+  })
+
+  it('looks for another trusted Git when the Mac shim cannot be used and distinguishes a pending license', async () => {
+    const actual = path.join(root, 'git')
+    fs.writeFileSync(actual, '')
+    const shim = '/usr/bin/git'
+    vi.spyOn(macTools, 'isMacOsCommandLineToolsShim').mockImplementation(candidate => candidate === shim)
+    const probe = vi.spyOn(macTools, 'inspectCommandLineToolsShim').mockResolvedValue('license-pending')
+    vi.spyOn(commands, 'findExecutable').mockImplementation(async name => name === 'git' ? shim : name === '/opt/homebrew/bin/git' ? actual : null)
+    const untrusted = vi.spyOn(darwinTrust, 'isDarwinForeignWritablePath').mockReturnValue(true)
+    const run = vi.spyOn(commands, 'runCommand').mockResolvedValue({
+      executable: actual, argv: [], exitCode: 0, stdout: 'false', stderr: '', signal: null, durationMs: 1, outputBytes: 5,
+    })
+    expect.soft(await read(project, signal)).toEqual({ status: 'unsupported', reason: 'git-license' })
+    expect(run).not.toHaveBeenCalled()
+    untrusted.mockReturnValue(false)
+    expect(await read(project, signal)).toEqual({ status: 'unsupported', reason: 'no-history' })
+    expect(run.mock.calls.map(([command]) => command.executable)).toEqual([actual])
+    expect(probe).toHaveBeenCalledWith(shim, expect.objectContaining({ signal }))
+  })
+
   it('lists edited, deleted, staged and new files with their lines', async () => {
     git('init', '--quiet')
     write('src/一 二.txt', 'one\ntwo\nthree\n')

@@ -67,6 +67,59 @@ function createFixture(nativeChat: unknown = createFakeChat().chat, windowsExecu
 }
 
 describe('coding domain runtime', () => {
+  it('uses the same verified directory for a relocated selection, a repeat pick and opening', async () => {
+    const home = path.join(root, 'home')
+    const moved = path.join(root, 'moved')
+    const desktop = path.join(home, 'Desktop')
+    fs.mkdirSync(home)
+    fs.mkdirSync(path.join(moved, 'site'), { recursive: true })
+    fs.symlinkSync(moved, desktop, 'junction')
+    setRelocatedFolderPolicy({ homeDirectories: [home], acceptsTarget: target => target === moved })
+    const { runtime } = createFixture()
+    electron.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [path.join(desktop, 'site')] })
+    const first = take(await runtime.service.addProject()).project!
+    electron.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [path.join(moved, 'site')] })
+    const second = take(await runtime.service.addProject()).project!
+    expect(second.projectId).toBe(first.projectId)
+    take(await runtime.service.openFolder({ projectId: first.projectId }))
+    expect(electron.openPath).toHaveBeenCalledWith(path.join(moved, 'site'))
+    await runtime.quiesce?.()
+    runtime.dispose?.()
+  })
+
+  it.runIf(process.platform === 'win32')('normalizes an extended drive path before matching an existing project', async () => {
+    const { runtime } = createFixture()
+    const first = take(await runtime.service.addProject()).project!
+    electron.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [path.toNamespacedPath(project)] })
+    expect(take(await runtime.service.addProject()).project?.projectId).toBe(first.projectId)
+    await runtime.quiesce?.()
+    runtime.dispose?.()
+  })
+
+  it('refuses an unreadable selection before persisting it and distinguishes later permission loss', async () => {
+    const { runtime } = createFixture()
+    const denied = { ok: false, error: { code: 'FOLDER_NOT_ALLOWED', customerMessage: expect.stringContaining('权限') } }
+    const block = () => vi.spyOn(fs, 'opendirSync').mockImplementation(() => { throw Object.assign(new Error('denied'), { code: 'EPERM' }) })
+    const initial = block()
+    try {
+      expect(await runtime.service.addProject()).toMatchObject(denied)
+      expect(take(await runtime.service.getWorkspace()).projects).toEqual([])
+    } finally {
+      initial.mockRestore()
+    }
+    const { projectId } = take(await runtime.service.addProject()).project!
+    const later = block()
+    try {
+      expect(await runtime.service.listChanges({ projectId })).toMatchObject(denied)
+      expect(await runtime.service.openFolder({ projectId })).toMatchObject(denied)
+      expect(electron.openPath).not.toHaveBeenCalled()
+    } finally {
+      later.mockRestore()
+      await runtime.quiesce?.()
+      runtime.dispose?.()
+    }
+  })
+
   it('stays unavailable in the classic interface, which has no conversation service', () => {
     expect(createFixture(null).runtime).toBeNull()
     expect(createFixture().runtime).not.toBeNull()
@@ -121,7 +174,9 @@ describe('coding domain runtime', () => {
     const { runtime, runtimeLog } = createFixture()
     const { projectId } = take(await runtime.service.addProject()).project!
     electron.openPath.mockRejectedValueOnce(Object.assign(new Error(`cannot open ${project}`), { code: 'EACCES' }))
-    expect(await runtime.service.openFolder({ projectId })).toMatchObject({ ok: false })
+    expect(await runtime.service.openFolder({ projectId })).toMatchObject({
+      ok: false, error: { code: 'FOLDER_NOT_ALLOWED', customerMessage: expect.stringContaining('权限') },
+    })
     expect(runtimeLog.log).toHaveBeenCalledWith('warn', 'main', 'coding.step-failed', expect.any(String), { step: 'folder', error: 'Error EACCES' })
     expect(JSON.stringify(runtimeLog.log.mock.calls)).not.toContain('shop')
     await runtime.quiesce?.()

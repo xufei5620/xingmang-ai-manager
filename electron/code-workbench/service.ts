@@ -9,10 +9,10 @@ import type { UiAccountLease, UiDomainError, UiResult } from '../ui-bridge/core/
 import type { CodeWorkbenchChat } from './chat-host'
 import type { ProjectChangesReader } from './git-changes'
 import {
-  defaultTitle, deriveTitle, isActive, maxTitleLength, maxViewedChanges, projectPathKey, settleLayout, toProject, toSnapshot, toTask,
+  defaultTitle, deriveTitle, isActive, isChangeId, maxTitleLength, maxViewedChanges, projectPathKey, settleLayout, toProject, toSnapshot, toTask,
   type StoredConversation, type StoredProject, type StoredTask, type WorkbenchData, type WorkbenchOwner,
 } from './model'
-import type { CodeWorkbenchStore } from './store'
+import { WorkbenchReadError, type CodeWorkbenchStore } from './store'
 
 /** 跟 bootstrap/ui-domains/types.ts 的 UiAccountTicket 一样。 */
 export interface WorkbenchAccount {
@@ -117,6 +117,13 @@ class Refusal extends Error {
 
 function refuse(code: CodeWorkbenchErrorCode, retryable = false): never {
   throw new Refusal(fail(code, retryable).error)
+}
+
+function refuseFolderError(error: unknown): never {
+  if (error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM')) {
+    throw new Refusal({ code: 'FOLDER_NOT_ALLOWED', customerMessage: '没有权限打开该文件夹，请检查权限后重试。', retryable: true })
+  }
+  refuse('FOLDER_MISSING', true)
 }
 
 function refuseChat(error: UiDomainError<ChatErrorCode>): never {
@@ -272,6 +279,12 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
       data = await load(target)
     } catch (error) {
       options.onError('load', error)
+      if (error instanceof WorkbenchReadError) {
+        const customerMessage = error.code === 'NEWER_VERSION'
+          ? '项目列表由更新的版本保存，请更新星芒后再打开。'
+          : '项目列表已损坏，找不到可用的备份。原文件已保留，请联系客服协助恢复。'
+        return { ok: false, error: { code: 'READ_FAILED', customerMessage, retryable: false } }
+      }
       return fail('READ_FAILED', true)
     }
     try {
@@ -446,6 +459,17 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     for (const { stop } of target.reads.values()) stop.abort()
   }
 
+  function requireFolder(folder: string, adding = false): void {
+    let available: boolean
+    try {
+      available = options.isFolder(folder)
+    } catch (error) {
+      options.onError('folder', error)
+      refuseFolderError(error)
+    }
+    if (!available) refuse(adding ? 'FOLDER_NOT_ALLOWED' : 'FOLDER_MISSING')
+  }
+
   const service: CodeWorkbenchDomainService = {
     getWorkspace: () => using(workspaceSnapshot),
 
@@ -457,6 +481,7 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
         const chosen = await options.chooseFolder()
         if (chosen === null || !isLive(target)) return { canceled: true, project: null }
         const folder = path.resolve(chosen)
+        requireFolder(folder, true)
         const key = projectPathKey(folder)
         const known = data.projects.find((project) => projectPathKey(project.path) === key)
         if (known) {
@@ -540,19 +565,19 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     openFolder: ({ projectId }) => using(async (data) => {
       const project = findProject(data, projectId)
       // 交给系统打开的一定要是文件夹：同一个位置换成了程序，打开就等于运行它。
-      if (!options.isFolder(project.path)) refuse('FOLDER_MISSING')
+      requireFolder(project.path)
       try {
         await options.openFolder(project.path)
       } catch (error) {
         options.onError('folder', error)
-        refuse('FOLDER_MISSING', true)
+        refuseFolderError(error)
       }
       return { opened: true }
     }),
 
     listChanges: ({ projectId }) => using(async (data, target) => {
       const project = findProject(data, projectId)
-      if (!options.isFolder(project.path)) refuse('FOLDER_MISSING')
+      requireFolder(project.path)
       try {
         return await readChanges(target, project)
       } catch (error) {
@@ -564,6 +589,7 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
 
     setChangeViewed: ({ projectId, changeId, viewed }) => using((data, target) => {
       const project = findProject(data, projectId)
+      if (!isChangeId(changeId)) refuse('SAVE_FAILED')
       const others = project.viewedChangeIds.filter((id) => id !== changeId)
       project.viewedChangeIds = viewed ? [...others, changeId].slice(-maxViewedChanges) : others
       touch(target)

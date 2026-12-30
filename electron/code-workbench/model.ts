@@ -85,7 +85,8 @@ const knownFolders: Readonly<Record<string, string>> = { desktop: '桌面', docu
 export function labelFolder(folder: string, homeDirectory: string): string {
   const name = path.basename(folder)
   const parent = path.dirname(folder)
-  if (projectPathKey(parent) === projectPathKey(homeDirectory)) return `个人文件夹${path.sep}${name}`
+  // 只在显示时保守地隐藏用户名。项目去重仍按磁盘实际拼法，不能合并区分大小写的文件夹。
+  if (parent.normalize().toLowerCase() === homeDirectory.normalize().toLowerCase()) return `个人文件夹${path.sep}${name}`
   const root = path.parse(parent).root
   if (parent === root) return `${root}${name}`
   const parentName = path.basename(parent)
@@ -109,6 +110,15 @@ function isText(value: unknown, maximum: number): value is string {
 
 function isId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/.test(value)
+}
+
+// 沿用项目文件和界面原来都接受的格式：界面通用编号允许 @，项目文件不认，写进去下次就读不回来了。
+export function isChangeId(value: unknown): value is string {
+  return isId(value) && value.length <= 128 && !value.includes('..')
+}
+
+function validViewedChanges(ids: readonly unknown[]): boolean {
+  return ids.length <= maxViewedChanges && ids.every(isChangeId)
 }
 
 function isTime(value: unknown): value is string {
@@ -167,7 +177,7 @@ function parseProject(value: unknown): StoredProject | null {
   const layout = parseLayout(value.layout)
   if (!isId(projectId) || !isText(value.path, maxPathLength) || !path.isAbsolute(value.path) || value.path.includes('\0')
     || (removed !== undefined && typeof removed !== 'boolean') || !isTime(lastUsedAt) || layout === undefined || conversations.length > limits.maxConversationsPerProject
-    || viewedChangeIds.length > maxViewedChanges || !viewedChangeIds.every(isId)) return null
+    || !validViewedChanges(viewedChangeIds)) return null
   const known = conversations.filter((conversation) => conversation !== null)
   const ids = known.map(({ conversationId }) => conversationId)
   if (known.length !== conversations.length || !isUnique(ids)) return null
@@ -204,6 +214,7 @@ export function parseWorkbench(value: Readonly<Record<string, unknown>>): Workbe
 
 /** 写进文件的那一份。正在做哪一步、等批准的命令不写。 */
 export function serializeWorkbench({ projects, tasks }: WorkbenchData): object {
+  if (projects.some((project) => !validViewedChanges(project.viewedChangeIds))) throw new Error('改动编号无效')
   return {
     projects: projects.map((project) => ({
       ...project,

@@ -47,13 +47,62 @@ describe('code workbench store', () => {
     expect(await createCodeWorkbenchStore(root).read(owner)).toEqual(data('three'))
   })
 
+  it.each(['current', 'previous', 'both'])('refuses to start over when only damaged files exist (%s)', async (which) => {
+    const file = fileOf()
+    const store = createCodeWorkbenchStore(root)
+    await store.write(owner, data('one'))
+    if (which === 'previous') fs.unlinkSync(file)
+    else fs.writeFileSync(file, '{"projects":[')
+    if (which !== 'current') fs.writeFileSync(`${file}.previous`, '{}')
+    await expect(store.read(owner)).rejects.toThrow('损坏')
+    await expect(store.write(owner, data('two'))).rejects.toThrow()
+    await expect(createCodeWorkbenchStore(root).write(owner, data('two'))).rejects.toThrow()
+    expect(fs.existsSync(file)).toBe(which !== 'previous')
+    if (which !== 'previous') expect(fs.readFileSync(file, 'utf8')).toBe('{"projects":[')
+    expect(fs.existsSync(`${file}.previous`)).toBe(which !== 'current')
+    if (which !== 'current') expect(fs.readFileSync(`${file}.previous`, 'utf8')).toBe('{}')
+    expect(fs.existsSync(`${file}.damaged`)).toBe(false)
+  })
+
+  it('keeps both the first damaged file and the next one byte for byte when recovering twice', async () => {
+    const file = fileOf()
+    const store = createCodeWorkbenchStore(root)
+    await store.write(owner, data('one'))
+    await store.write(owner, data('two'))
+    const previous = fs.readFileSync(`${file}.previous`)
+    fs.writeFileSync(`${file}.damaged`, 'first')
+    const second = Buffer.from([0xff, 0x80])
+    fs.writeFileSync(file, second)
+    expect(await store.read(owner)).toEqual(data('one'))
+    await store.write(owner, data('three'))
+    expect(fs.readFileSync(`${file}.damaged`, 'utf8')).toBe('first')
+    const copies = fs.readdirSync(path.dirname(file)).filter((name) => name.startsWith('workspace.json.damaged'))
+    expect(copies).toHaveLength(2)
+    expect(copies.map((name) => fs.readFileSync(path.join(path.dirname(file), name)))).toContainEqual(second)
+    expect(fs.readFileSync(`${file}.previous`)).toEqual(previous)
+    expect(await createCodeWorkbenchStore(root).read(owner)).toEqual(data('three'))
+  })
+
+  it('uses a readable backup on its own and leaves it in place while saving', async () => {
+    const store = createCodeWorkbenchStore(root)
+    await store.write(owner, data('one'))
+    fs.renameSync(fileOf(), `${fileOf()}.previous`)
+    expect(await store.read(owner)).toEqual(data('one'))
+    await store.write(owner, data('two'))
+    expect(await createCodeWorkbenchStore(root).read(owner)).toEqual(data('two'))
+    fs.unlinkSync(fileOf())
+    expect(await createCodeWorkbenchStore(root).read(owner)).toEqual(data('one'))
+  })
+
   it('does not take a file copied from another account', async () => {
     const store = createCodeWorkbenchStore(root)
     await store.write(owner, data('one'))
     const other: WorkbenchOwner = { siteId: 'xm', userId: 8 }
     fs.mkdirSync(path.dirname(fileOf(other)), { recursive: true })
     fs.copyFileSync(fileOf(), fileOf(other))
-    expect(await store.read(other)).toEqual({ projects: [], tasks: [] })
+    await expect(store.read(other)).rejects.toThrow()
+    await expect(store.write(other, data('two'))).rejects.toThrow()
+    expect(fs.readFileSync(fileOf(other))).toEqual(fs.readFileSync(fileOf()))
   })
 
   it('leaves a file of a newer version alone', async () => {
@@ -63,6 +112,33 @@ describe('code workbench store', () => {
     fs.writeFileSync(fileOf(), newer)
     await expect(createCodeWorkbenchStore(root).read(owner)).rejects.toThrow('更新的版本')
     expect(fs.readFileSync(fileOf(), 'utf8')).toBe(newer)
+  })
+
+  it.each(['current', 'previous'])('never replaces a newer %s even if the other file can be read', async (which) => {
+    const store = createCodeWorkbenchStore(root)
+    await store.write(owner, data('one'))
+    await store.write(owner, data('two'))
+    const file = fileOf()
+    fs.writeFileSync(which === 'current' ? file : `${file}.previous`, '{"version":2}')
+    const before = [file, `${file}.previous`].map((name) => fs.readFileSync(name))
+    await expect(store.write(owner, data('three'))).rejects.toThrow()
+    await expect(store.read(owner)).rejects.toThrow('更新的版本')
+    await expect(store.write(owner, data('three'))).rejects.toThrow()
+    expect([file, `${file}.previous`].map((name) => fs.readFileSync(name))).toEqual(before)
+  })
+
+  it('does not replace a project list recovered by the customer after reading the backup', async () => {
+    const store = createCodeWorkbenchStore(root)
+    await store.write(owner, data('one'))
+    await store.write(owner, data('two'))
+    const original = fs.readFileSync(fileOf())
+    fs.writeFileSync(fileOf(), '{')
+    expect(await store.read(owner)).toEqual(data('one'))
+    fs.writeFileSync(fileOf(), original)
+    await expect(store.write(owner, data('three'))).rejects.toThrow()
+    expect(fs.readFileSync(fileOf())).toEqual(original)
+    expect(fs.existsSync(`${fileOf()}.damaged`)).toBe(false)
+    expect(await store.read(owner)).toEqual(data('two'))
   })
 
   it('refuses an account number that is not one, and a folder that points elsewhere', async () => {

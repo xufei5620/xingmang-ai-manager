@@ -160,6 +160,9 @@
 .code-changes-files button[aria-selected='true'] { background: var(--selected); }
 .code-changes-files button[aria-selected='true'] .name { font-weight: 600; }
 .code-changes-files .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.code-change-kind { flex: none; color: var(--ink-2); font-weight: 500; }
+.code-change-kind[data-kind='added'] { color: var(--success); }
+.code-change-kind[data-kind='deleted'] { color: var(--danger); }
 .code-change-large { flex: none; color: var(--ink-3); }
 .code-changes-files :is(.added, .viewed) { color: var(--success); }
 .code-changes-files .removed { color: var(--danger); width: 34px; text-align: right; flex: none; }
@@ -168,6 +171,8 @@
 .code-changes-actions > span { color: var(--ink-3); }
 .code-lines-more { margin: 0; padding: 10px 16px; color: var(--ink-3); font-size: 13px; }
 .code-lines { font: 12px/1.5 var(--font-mono); font-variant-ligatures: none; width: max-content; min-width: 100%; }
+.code-hunk-separator { margin: 5px 0; padding: 3px 0; border-block: 1px solid var(--line); background: var(--fill); color: var(--ink-2); user-select: none; }
+.code-hunk-separator span { position: sticky; left: 16px; }
 .code-line { height: 23px; display: flex; align-items: center; padding-right: 16px; }
 .code-line.added { background: #3d9f781f; }
 .code-line.removed { background: #c8493d1c; }

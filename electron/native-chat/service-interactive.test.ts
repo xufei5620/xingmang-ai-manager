@@ -438,7 +438,9 @@ describe('native chat interactive prompts', () => {
     const changed = vi.spyOn(safeLocal, 'assertSafeDataFile').mockImplementation(() => { throw new Error('internal-path') })
     try {
       const result = await p.respond(p.allow())
-      expect(result).toMatchObject({ ok: false })
+      expect(result).toMatchObject({ ok: false, error: {
+        code: 'PERMISSION_MODE_UNSUPPORTED', customerMessage: '无法确认这次操作的完整范围或授权方式，请选择拒绝。',
+      } })
       expect(JSON.stringify(result)).not.toContain('internal-path')
       expect(p.pending()).toMatchObject({ approval: { complete: false } })
       expect(p.guard.respondApproval).not.toHaveBeenCalled()
@@ -711,6 +713,50 @@ describe('native chat interactive prompts', () => {
       expect(build('Write', { file_path: './源码/新建/说明.md' }).writeTargets).toEqual([
         { absolutePath: path.join(root, '源码', '新建', '说明.md'), change: 'create' },
       ])
+    })
+
+    it('explains a verified change while a write is pending without granting the stale request', async () => {
+      const file = path.join(root, 'notes.txt')
+      fs.writeFileSync(file, 'before')
+      const p = fixture({ projectPath: root })
+      p.add({ ...permission, toolName: 'Write', arguments: { file_path: file, content: 'proposed edit' } })
+      expect(p.pending()).toMatchObject({ approval: { complete: true } })
+      fs.writeFileSync(file, 'another edit')
+      const result = await p.respond(p.allow())
+      expect(result).toMatchObject({ ok: false, error: {
+        code: 'PERMISSION_MODE_UNSUPPORTED', retryable: false,
+        customerMessage: '文件刚刚有变化，这次没有写入。请点“拒绝”，让 AI 重新读取文件后再修改。',
+      } })
+      expect(p.pending()).toMatchObject({ approval: { complete: false } })
+      expect(await p.respond(p.allow())).toEqual(result)
+      expect(p.guard.respondApproval).not.toHaveBeenCalled()
+      expect(fs.readFileSync(file, 'utf8')).toBe('another edit')
+      expect(await p.respond({ ...p.allow(), decision: 'deny' })).toMatchObject({ ok: true })
+      expect(p.guard.respondApproval).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ decision: 'deny' }))
+    })
+
+    it('suggests stopping if a file appeared and the tool cannot take a denial', async () => {
+      const file = path.join(root, 'notes.txt')
+      const p = fixture({ projectPath: root })
+      p.add({ ...permission, toolName: 'Write', allowedDecisions: ['allow-once'], arguments: { file_path: file, content: 'new' } })
+      fs.writeFileSync(file, 'created while pending')
+      expect(await p.respond(p.allow())).toMatchObject({ ok: false, error: {
+        code: 'PERMISSION_MODE_UNSUPPORTED', customerMessage: expect.stringContaining('请点“停止”'),
+      } })
+      expect(await p.respond({ ...p.allow(), decision: 'deny' })).toMatchObject({ ok: false })
+      expect(p.guard.respondApproval).not.toHaveBeenCalled()
+    })
+
+    it('blocks a newly created parent without claiming the missing file changed', async () => {
+      const folder = path.join(root, 'new-folder')
+      const p = fixture({ projectPath: root })
+      p.add({ ...permission, toolName: 'Write', arguments: { file_path: path.join(folder, 'notes.txt'), content: 'new' } })
+      expect(p.pending()).toMatchObject({ approval: { complete: true } })
+      fs.mkdirSync(folder)
+      expect(await p.respond(p.allow())).toMatchObject({ ok: false, error: {
+        code: 'PERMISSION_MODE_UNSUPPORTED', customerMessage: '无法确认这次操作的完整范围或授权方式，请选择拒绝。',
+      } })
+      expect(p.guard.respondApproval).not.toHaveBeenCalled()
     })
 
     it('recognises the project and its subfolders with trailing separators and dot segments', () => {

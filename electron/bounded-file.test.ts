@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { copyBoundedFileExclusive, readBoundedFileDigest, readBoundedFilePrefix, readBoundedFileSync, readBoundedUtf8File, readBoundedUtf8FileSync } from './bounded-file'
+import { copyBoundedFileExclusive, inspectBoundedOriginal, readBoundedFileDigest, readBoundedFilePrefix, readBoundedFileSync, readBoundedUtf8File, readBoundedUtf8FileSync } from './bounded-file'
 
 const temporaryDirectories: string[] = []
 
@@ -15,6 +15,17 @@ afterEach(() => {
 })
 
 describe('readBoundedUtf8File', () => {
+  it('inspects an original without reading the contents or accepting a link', async () => {
+    const file = temporaryFile('one')
+    const open = vi.spyOn(fs.promises, 'open')
+    const before = await inspectBoundedOriginal(file, '文件')
+    expect(before.size).toBe(3)
+    fs.appendFileSync(file, 'two')
+    expect((await inspectBoundedOriginal(file, '文件')).identity).not.toBe(before.identity)
+    fs.linkSync(file, file + '.link')
+    await expect(inspectBoundedOriginal(file, '文件')).rejects.toThrow('单链接普通文件')
+    expect(open).not.toHaveBeenCalled()
+  })
   it('reads and bounds an asynchronous UTF-8 file', async () => {
     await expect(readBoundedUtf8File(temporaryFile('星芒 AI'), 64, '异步测试文件'))
       .resolves.toBe('星芒 AI')

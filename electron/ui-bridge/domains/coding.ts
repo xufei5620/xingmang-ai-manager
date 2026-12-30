@@ -1,9 +1,10 @@
+import { isChangeId } from '../../code-workbench/model'
 import {
   CODE_WORKBENCH_LIMITS as limits, CODE_WORKBENCH_PANELS, CODE_WORKBENCH_PROVIDER_IDS,
   type CodeWorkbenchDomainService, type CodeWorkbenchLayout,
 } from '../core/code-workbench-contract'
 import {
-  optionalBoolean, requireBoolean, requireBoundedStringArray, requireDisplayLabel, requireEnumValue, requireIdentifier, requirePlainObject,
+  fail, optionalBoolean, requireBoolean, requireBoundedStringArray, requireDisplayLabel, requireEnumValue, requireIdentifier, requirePlainObject,
   requireSafeIntInRange, requireSingleLineId,
 } from '../validators'
 import { defineUiDomain } from './define'
@@ -71,7 +72,8 @@ export const codingDomain = defineUiDomain<CodeWorkbenchDomainService>()({
       log: 'quiet-success',
       input(value) {
         const input = requirePlainObject(value, ['projectId', 'changeId', 'viewed'], '改动')
-        return { projectId: readProjectId(input.projectId), changeId: requireIdentifier(input.changeId, '改动'), viewed: requireBoolean(input.viewed, '已查看') }
+        if (!isChangeId(input.changeId)) fail('改动编号无效')
+        return { projectId: readProjectId(input.projectId), changeId: input.changeId, viewed: requireBoolean(input.viewed, '已查看') }
       },
     },
     addTask: {

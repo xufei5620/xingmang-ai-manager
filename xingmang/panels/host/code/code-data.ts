@@ -148,6 +148,8 @@ export function shouldReloadChanges(before: readonly CodeWorkbenchConversation[]
 
 const hiddenNotices = {
   binary: '该文件不是文本，无法显示改动',
+  encoding: '无法确认改动中的字符能否按 UTF-8 正确显示，请用编辑器查看',
+  linked: '该文件有多个硬链接，无法预览改动',
   'too-large': '文件过大，无法显示改动',
   'preview-limit': '新文件合计超过预览上限，本次未显示这个文件的改动',
   unreadable: '该文件无法读取',
@@ -158,8 +160,8 @@ export function toChangesState(changes: CodeWorkbenchChanges): ChangesState {
   return {
     status: 'ready',
     truncated: changes.truncated,
-    files: changes.files.map(({ changeId, name, added, removed, lines, truncated, hidden, viewed }) => ({
-      id: changeId, name, added, removed, lines, viewed,
+    files: changes.files.map(({ changeId, name, kind, added, removed, lines, truncated, hidden, viewed }) => ({
+      id: changeId, name, kind, added, removed, lines, viewed,
       ...(hidden === undefined ? {} : { notice: hiddenNotices[hidden] }),
       ...(hidden === 'too-large' ? { tooLarge: true } : {}),
       ...(hidden === 'preview-limit' ? { previewLimited: true } : {}),

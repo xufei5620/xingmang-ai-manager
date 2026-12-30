@@ -79,6 +79,21 @@ describe('coding page data', () => {
     expect(toChangesState({ status: 'unsupported', reason: 'git-missing' })).toEqual({ status: 'unsupported', reason: 'git-missing' })
   })
 
+  it('keeps the file change kind and hunk boundaries and explains blocked previews', () => {
+    const file = { name: 'a.txt', added: 0, removed: 0, lines: [], viewed: false } as const
+    const lines = [{ kind: 'added', number: 1, text: 'a' }, { kind: 'context', number: 40, text: 'b', hunkStart: true }] as const
+    const state = toChangesState({ status: 'ready', truncated: false, files: [
+      { ...file, changeId: 'c1', kind: 'modified', added: 1, lines },
+      { ...file, changeId: 'c2', name: 'b.txt', kind: 'deleted', hidden: 'encoding' },
+      { ...file, changeId: 'c3', name: 'c.txt', kind: 'added', hidden: 'linked' },
+    ] })
+    expect(state).toMatchObject({ files: [
+      { kind: 'modified', lines },
+      { kind: 'deleted', notice: expect.stringContaining('UTF-8') },
+      { kind: 'added', notice: expect.stringContaining('硬链接') },
+    ] })
+  })
+
   it('reloads when a conversation pauses or ends, even if its timestamp stays the same, but not while it runs', () => {
     const running = conversation('a', 'running')
     const waiting = conversation('a', 'awaiting-approval', undefined, { approval: { requestId: 'r1', runsCommand: true } })

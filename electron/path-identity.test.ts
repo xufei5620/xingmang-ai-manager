@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { sameLocalPathIdentity } from './path-identity'
+import { sameLocalPathIdentity, sameLocalPathIdentityAsync } from './path-identity'
 import { canCreateSymbolicLink } from './symlink-capability.test-support'
 
 const temporaryDirectories: string[] = []
@@ -56,6 +56,18 @@ afterEach(() => {
 })
 
 describe('sameLocalPathIdentity', () => {
+  it('checks paths asynchronously without accepting a directory link or its alias', async () => {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-identity-')))
+    temporaryDirectories.push(root)
+    const target = path.join(root, 'target')
+    const link = path.join(root, 'link')
+    fs.mkdirSync(target)
+    fs.symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir')
+    expect(await sameLocalPathIdentityAsync(target, target)).toBe(true)
+    for (const [a, b] of [[link, target], [target, link], [link, link], [root, target]]) {
+      expect(await sameLocalPathIdentityAsync(a, b)).toBe(sameLocalPathIdentity(a, b))
+    }
+  })
   it.runIf(process.platform === 'darwin')('recognizes only the exact Darwin system aliases', () => {
     expect(sameLocalPathIdentity('/var/app/data.json', '/private/var/app/data.json')).toBe(true)
     expect(sameLocalPathIdentity('/tmp/app/data.json', '/private/tmp/app/data.json')).toBe(true)

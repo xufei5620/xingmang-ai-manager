@@ -187,6 +187,57 @@ describe('the coding pages', () => {
     expect(changes({ status: 'ready', files }, doNothing)).toContain('还原此处')
   })
 
+  it.each([
+    ['git-access', '访问权限', '所有者'],
+    ['git-license', 'Xcode', '许可协议'],
+    ['git-error', 'Git', '出错'],
+  ] as const)('explains %s without mistaking it for a missing repository', (reason, first, second) => {
+    const html = changes({ status: 'unsupported', reason })
+    expect(html).toContain(first)
+    expect(html).toContain(second)
+    expect(html).toContain('重新读取')
+    expect(html).not.toContain('未启用版本记录')
+  })
+
+  it.each([
+    ['added', '新增', '新增了一个空文件'],
+    ['deleted', '删除', '删除了一个空文件'],
+    ['modified', '修改', '文件属性'],
+  ] as const)('explains a file with no changed lines (%s)', (kind, label, message) => {
+    const file = { id: 'a', name: 'a.txt', added: 0, removed: 0, kind, lines: [] }
+    const html = changes({ status: 'ready', files: [file] })
+    expect(html).toContain(`>${label}<`)
+    expect(html).toContain(message)
+    expect(html).not.toContain('暂无改动')
+    const hidden = changes({ status: 'ready', files: [{ ...file, notice: '无法预览' }] })
+    expect(hidden).toContain('无法预览')
+    expect(hidden).not.toContain(message)
+  })
+
+  it('never calls a truncated preview an empty file', () => {
+    const file = { id: 'a', name: 'a.txt', added: 1, removed: 0, kind: 'added', lines: [], truncated: true } as const
+    const html = changes({ status: 'ready', files: [file] })
+    expect(html).toContain('无法预览')
+    expect(html).not.toContain('空文件')
+    expect(html).not.toContain('前 0 行')
+  })
+
+  it('labels ordinary changes and separates only real hunks without counting the separator as a line', () => {
+    const lines = [
+      { number: 4, kind: 'removed', text: 'before' }, { number: 4, kind: 'added', text: 'after' },
+      { number: 45, kind: 'context', text: 'surrounding', hunkStart: true }, { number: 46, kind: 'added', text: 'later' },
+    ] as const
+    const html = changes({ status: 'ready', files: [
+      { id: 'a', name: 'a.txt', kind: 'modified', added: 2, removed: 1, lines, truncated: true },
+      { id: 'b', name: 'b.txt', kind: 'added', added: 1, removed: 0, lines: [{ number: 1, kind: 'added', text: 'more' }] },
+      { id: 'c', name: 'c.txt', kind: 'deleted', added: 0, removed: 1, lines: [{ number: 1, kind: 'removed', text: 'less' }] },
+    ] })
+    for (const label of ['修改', '新增', '删除']) expect(html).toContain(`>${label}<`)
+    expect(html.match(/role="separator"/g)).toHaveLength(1)
+    expect(html).toMatch(/before.*after.*下一处改动.*surrounding.*later/)
+    expect(html).toContain('仅显示前 4 行')
+  })
+
   it('marks a new file skipped by the preview budget without saying it is too large', () => {
     const file = { id: 'a', name: 'a.ts', added: 0, removed: 0, lines: [], previewLimited: true, notice: '新文件合计超过预览上限，本次未显示这个文件的改动' }
     const html = changes({ status: 'ready', files: [file, { id: 'b', name: 'b.ts', added: 10_240, removed: 0, lines: [] }] })

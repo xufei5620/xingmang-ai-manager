@@ -6,7 +6,9 @@ import { dialog } from 'electron'
 import { createProjectChangesReader } from '../../code-workbench/git-changes'
 import { createCodeWorkbench } from '../../code-workbench/service'
 import { createCodeWorkbenchStore } from '../../code-workbench/store'
+import { resolveChosenProjectFolder } from '../../native-chat/service-folders'
 import { activeRelocatedFolderPolicy } from '../../relocated-folders'
+import { findReparseComponent } from '../../safe-local-data'
 import { createExternalShellLauncher } from '../../system-shell'
 import type { CodeWorkbenchDomainService } from '../../ui-bridge/core/code-workbench-contract'
 import { resolveCodexRemoteAvailability } from '../codex-remote'
@@ -18,8 +20,12 @@ const runnableFolder = /\.(?:app|command|workflow|prefpane|pkg|mpkg|action|bundl
 function isFolder(folder: string): boolean {
   if (process.platform === 'darwin' && runnableFolder.test(folder)) return false
   try {
-    return path.isAbsolute(folder) && fs.statSync(folder).isDirectory()
-  } catch {
+    if (!path.isAbsolute(folder) || !fs.lstatSync(folder).isDirectory() || findReparseComponent(folder)) return false
+    // 有权看见目录，不等于能列出其中的文件。
+    fs.opendirSync(folder).closeSync()
+    return true
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM')) throw error
     return false
   }
 }
@@ -60,7 +66,11 @@ export function createCodingRuntime(environment: CodingEnvironment): UiDomainRun
       const window = environment.mainWindow()
       if (!window) return null
       const result = await dialog.showOpenDialog(window, { title: '选择工作文件夹', properties: ['openDirectory', 'createDirectory'] })
-      return result.canceled ? null : result.filePaths[0] ?? null
+      if (result.canceled || !result.filePaths[0]) return null
+      const chosen = result.filePaths[0]
+      // 只还原选择框返回的普通盘符路径。网络、设备路径和不规范的路径仍由原有校验拒绝。
+      const local = process.platform === 'win32' && /^\\\\\?\\[a-z]:\\/i.test(chosen) ? chosen.slice(4) : chosen
+      return resolveChosenProjectFolder(path.resolve(local) === local ? local : chosen)
     },
     isFolder,
     openFolder: (folder) => folderShell.openPath(folder),

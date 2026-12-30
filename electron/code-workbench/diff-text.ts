@@ -31,8 +31,10 @@ export function parseFileDiff(section: string): FileDiff {
   let before = 0
   let after = 0
   let inHunk = false
+  let hunkStart = false
   function push(kind: CodeWorkbenchDiffLine['kind'], number: number, text: string): void {
-    if (lines.length < limits.maxLinesPerFile) lines.push({ kind, number, text: clip(text) })
+    if (lines.length < limits.maxLinesPerFile) lines.push({ kind, number, text: clip(text), ...(hunkStart ? { hunkStart: true as const } : {}) })
+    hunkStart = false
   }
   let total = 0
   for (const line of section.split('\n')) {
@@ -40,6 +42,7 @@ export function parseFileDiff(section: string): FileDiff {
     if (header) {
       before = Number(header[1])
       after = Number(header[2])
+      hunkStart = total > 0
       inHunk = true
       continue
     }

@@ -28,7 +28,7 @@ export type NativeFileChange = NativeWriteTarget
 interface FileScope {
   readonly item: ChatApprovalFileItem
   readonly target: NativeWriteTarget
-  readonly unchanged: () => boolean
+  readonly unchanged: (onFileChanged?: () => void) => boolean
 }
 
 export interface NativeApproval {
@@ -38,7 +38,7 @@ export interface NativeApproval {
   readonly writeTargets: readonly NativeWriteTarget[] | null
   /** Everything the request does to files, `null` unless all of it is certain. */
   readonly fileChanges: readonly NativeFileChange[] | null
-  readonly unchanged: () => boolean
+  readonly unchanged: FileScope['unchanged']
 }
 
 // The guard strips known secrets. A placeholder still means that the customer
@@ -142,7 +142,7 @@ function folderIdentity(project: string, folder: string): VerifiedPlace | null {
 // A new file may come with new folders around it. What can be proven is the
 // nearest folder that exists. Everything below it must still be missing when
 // the customer agrees, or somebody else has put something there meanwhile.
-function fileIdentity(project: string, target: string, mayCreate: boolean): (VerifiedPlace & NativeWriteTarget) | null {
+function fileIdentity(project: string, target: string, mayCreate: boolean): (VerifiedPlace & NativeWriteTarget & { fileProof?: string }) | null {
   try {
     let parent = path.dirname(target)
     while (mayCreate && !sameSpelling(parent, project) && !localPathPresentSync(parent)) parent = path.dirname(parent)
@@ -161,9 +161,10 @@ function fileIdentity(project: string, target: string, mayCreate: boolean): (Ver
     if (!stat.isFile() || stat.nlink !== 1n || stat.dev !== folder.dev) return null
     const actual = onDisk(target, stat)
     if (!actual || path.dirname(actual) !== prefix.absolutePath) return null
+    const fileProof = [stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join('/')
     return {
       absolutePath: actual, relative: path.join(prefix.relative, path.basename(actual)),
-      proof: [prefix.proof, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join('/'), change: 'modify',
+      proof: [prefix.proof, fileProof].join('/'), fileProof, change: 'modify',
     }
   } catch {
     return null
@@ -228,8 +229,10 @@ function fileScope(
       ...(change === 'modify' && mayCreate ? { overwritesExisting: true as const } : {}), ...preview(absolutePath),
     },
     target: { absolutePath, change },
-    unchanged: () => {
+    unchanged: onFileChanged => {
       const now = fileIdentity(project, target, mayCreate)
+      // A failed check or a different parent alone cannot prove the file changed.
+      if (now?.absolutePath === absolutePath && now.fileProof !== place.fileProof) onFileChanged?.()
       return now?.absolutePath === absolutePath && now.change === change && now.proof === place.proof
     },
   }
@@ -515,7 +518,8 @@ export function buildNativeApproval(event: NativeChatApprovalRequestedEvent, pro
   return {
     toolName, writeTargets: complete && kind === 'edit-file' && scopes ? scopes.map(scope => scope.target) : null,
     fileChanges: readable ? fileChanges : null,
-    unchanged: () => (scopes ?? []).every(scope => scope.unchanged()) && (workFolder?.unchanged() ?? true),
+    unchanged: onFileChanged => (scopes ?? []).every(scope => scope.unchanged(kind === 'edit-file' ? onFileChanged : undefined))
+      && (workFolder?.unchanged() ?? true),
     approval: {
       kind, files, trashDisposition,
       ...(command ? { command } : {}), ...(networkHost ? { networkHost } : {}), ...(workFolder?.name ? { folderName: workFolder.name } : {}), ...(aiPurpose ? { aiPurpose } : {}),

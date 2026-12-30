@@ -199,6 +199,11 @@ function asOnDisk(folder: string): string {
   }
 }
 
+/** 主进程保存的工作文件夹要和对话服务核对的是同一个位置，权限仍由 directoryIdentity 判定。 */
+export function resolveChosenProjectFolder(chosen: string): string {
+  return path.resolve(chosen) === chosen ? asOnDisk(resolveRelocatedPath(chosen)) : chosen
+}
+
 // The number of a drive can change when the computer restarts. The folder's own
 // number together with the time it was made does not, and a copy has another.
 function lastingIdentity(fingerprint: string): string {
@@ -329,7 +334,7 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
       // Desktop or Documents may have been moved to another local drive. Settle
       // on where it really is, then apply every check to that path unchanged.
       // Resolving also tidies a path, which must not make an odd one acceptable.
-      const projectPath = path.resolve(chosen) === chosen ? asOnDisk(resolveRelocatedPath(chosen)) : chosen
+      const projectPath = resolveChosenProjectFolder(chosen)
       const fingerprint = directoryIdentity(projectPath)
       const saved = conversationId ? await lookup(scope, conversationId) : undefined
       if (current() !== scope) return switched()
@@ -546,7 +551,7 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
       const scope = current()
       if (!scope || !sameLease(lease, scope.lease)) return switched()
       try {
-        const projectPath = path.resolve(chosen) === chosen ? asOnDisk(resolveRelocatedPath(chosen)) : chosen
+        const projectPath = resolveChosenProjectFolder(chosen)
         const fingerprint = directoryIdentity(projectPath)
         const folder = Object.freeze({ folderId: randomUUID(), displayName: path.basename(projectPath), isDefaultWorkspace: false })
         remember(scope.staged, { projectFolder: folder, projectPath, fingerprint, createdAt: Date.now() }, maxPending)
@@ -562,7 +567,7 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
         const { conversationId, projectFolder, projectPath } = conversation
         if (chosen === null) return projectFolder.isDefaultWorkspace && workspace(scope, true).projectPath === projectPath
         if (projectFolder.isDefaultWorkspace || typeof chosen !== 'string'
-          || (path.resolve(chosen) === chosen ? asOnDisk(resolveRelocatedPath(chosen)) : chosen) !== projectPath) return false
+          || resolveChosenProjectFolder(chosen) !== projectPath) return false
         const fingerprint = directoryIdentity(projectPath)
         remember(scope.bound, {
           projectFolder: { ...projectFolder }, projectPath, fingerprint, conversationId, createdAt: Date.now(),

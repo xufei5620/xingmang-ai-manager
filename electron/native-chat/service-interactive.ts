@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { isRecord, isStringArray } from '../input-guards'
 import { redactSecretPatterns } from '../redaction-patterns'
 import { helperRef } from './service-stream-records'
-import { buildNativeApproval, type NativeFileChange, type NativeWriteTarget } from './service-interactive-approval'
+import { buildNativeApproval, type NativeApproval, type NativeFileChange, type NativeWriteTarget } from './service-interactive-approval'
 import type { NativeChatGuard } from './guard'
 import type {
   ChatDomainEvent,
@@ -62,9 +62,9 @@ interface Entry {
   readonly actionId?: string
   readonly request: ChatInteractiveRequest
   readonly questionIds: readonly string[]
-  readonly unchanged?: () => boolean
+  readonly unchanged?: NativeApproval['unchanged']
   readonly canDeny?: boolean
-  changed?: boolean
+  changed?: 'file' | 'unverified'
   responding?: boolean
   answer?: QuestionAnswer
   recorded?: boolean
@@ -79,8 +79,14 @@ const messages = {
   PROVIDER_RESPONSE_FAILED: '未能确认工具是否收到答复，请查看对话进展。',
 }
 
-function failed(code: keyof typeof messages): Response {
-  return { ok: false, error: { code, customerMessage: messages[code], retryable: false } }
+function failed(code: keyof typeof messages, customerMessage = messages[code]): Response {
+  return { ok: false, error: { code, customerMessage, retryable: false } }
+}
+
+function blockedApproval(current: Entry): Response {
+  if (current.changed !== 'file') return failed('PERMISSION_MODE_UNSUPPORTED')
+  const action = current.canDeny ? '拒绝' : '停止'
+  return failed('PERMISSION_MODE_UNSUPPORTED', `文件刚刚有变化，这次没有写入。请点“${action}”，让 AI 重新读取文件后再修改。`)
 }
 
 function guardFailure(code: ChatErrorCode): Response {
@@ -283,12 +289,13 @@ export function createNativeChatPrompts(options: NativeChatPromptOptions): Nativ
         const decision = input.decision
         if (decision !== 'allow-once' && decision !== 'deny') return failed('PERMISSION_MODE_UNSUPPORTED')
         if (decision === 'deny' ? !current.canDeny : !request.approval.complete || current.changed) {
-          return failed('PERMISSION_MODE_UNSUPPORTED')
+          return decision === 'allow-once' ? blockedApproval(current) : failed('PERMISSION_MODE_UNSUPPORTED')
         }
-        if (decision === 'allow-once' && !current.unchanged?.()) {
-          current.changed = true
+        let fileChanged = false
+        if (decision === 'allow-once' && !current.unchanged?.(() => { fileChanged = true })) {
+          current.changed = fileChanged ? 'file' : 'unverified'
           onChange?.()
-          return failed('PERMISSION_MODE_UNSUPPORTED')
+          return blockedApproval(current)
         }
         current.responding = true
         const result = await guard.respondApproval({

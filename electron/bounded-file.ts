@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
-import { sameLocalPathIdentity } from './path-identity'
+import { sameLocalPathIdentity, sameLocalPathIdentityAsync } from './path-identity'
 import { resolveRelocatedPath } from './relocated-folders'
 
 function sameFileIdentity(left: fs.BigIntStats, right: fs.BigIntStats): boolean {
@@ -16,8 +16,11 @@ function sameFileSnapshot(left: fs.BigIntStats, right: fs.BigIntStats): boolean 
     && left.ctimeNs === right.ctimeNs
 }
 
+export class MultipleLinksError extends Error {}
+
 function assertSingleLinkRegularFile(stats: fs.BigIntStats, label: string): void {
   if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1n) {
+    if (stats.isFile() && stats.nlink > 1n) throw new MultipleLinksError(`${label}必须是单链接普通文件`)
     throw new Error(`${label}必须是单链接普通文件`)
   }
 }
@@ -35,17 +38,23 @@ function pathSnapshotSync(filePath: string, label: string): fs.BigIntStats {
   return after
 }
 
-async function pathSnapshot(filePath: string, label: string): Promise<fs.BigIntStats> {
+async function pathSnapshot(filePath: string, label: string, asyncIdentity = false): Promise<fs.BigIntStats> {
   const before = await fs.promises.lstat(filePath, { bigint: true })
   assertSingleLinkRegularFile(before, label)
   const canonical = await fs.promises.realpath(filePath)
   const after = await fs.promises.lstat(filePath, { bigint: true })
   assertSingleLinkRegularFile(after, label)
   if (!sameFileSnapshot(before, after)) throw new Error(`${label}在路径校验期间发生变化`)
-  if (!sameLocalPathIdentity(canonical, filePath)) {
+  if (!(asyncIdentity ? await sameLocalPathIdentityAsync(canonical, filePath) : sameLocalPathIdentity(canonical, filePath))) {
     throw new Error(`${label}不能经过符号链接或目录联接`)
   }
   return after
+}
+
+/** 项目里的文件按原路径检查，不跟随目录搬家。标记仅供显示，实际打开前须重新核对。 */
+export async function inspectBoundedOriginal(filePath: string, label: string): Promise<{ size: number; identity: string }> {
+  const stats = await pathSnapshot(filePath, label, true)
+  return { size: Number(stats.size), identity: [stats.dev, stats.ino, stats.size, stats.mtimeNs, stats.ctimeNs].join(':') }
 }
 
 /** 只用于安排读取顺序和分配上限。真正读取时仍要重新核对路径、文件和大小。 */
@@ -124,6 +133,7 @@ export async function readBoundedUtf8File(
 
 interface OriginalReadGuard {
   readonly originalPath: true
+  readonly asyncIdentity?: true
   assertCurrent(): void
 }
 
@@ -140,7 +150,7 @@ export async function readBoundedFile(
   // home relocation. A revoked reader may finish only its current chunk.
   options?.assertCurrent()
   const filePath = options?.originalPath ? requestedPath : resolveRelocatedPath(requestedPath)
-  const pathBeforeOpen = await pathSnapshot(filePath, label)
+  const pathBeforeOpen = await pathSnapshot(filePath, label, options?.asyncIdentity)
   options?.assertCurrent()
   const handle = await fs.promises.open(
     filePath,
@@ -163,7 +173,7 @@ export async function readBoundedFile(
     }
     const after = await handle.stat({ bigint: true })
     options?.assertCurrent()
-    const pathAfterRead = await pathSnapshot(filePath, label)
+    const pathAfterRead = await pathSnapshot(filePath, label, options?.asyncIdentity)
     if (
       offset !== buffer.length
       || !sameFileSnapshot(before, after)
