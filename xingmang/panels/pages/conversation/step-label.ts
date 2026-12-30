@@ -34,7 +34,7 @@ function describeAction({ kind, activities }: StepItem): { verb: string; rest: s
     case 'command': return { verb: '运行', rest: times > 1 ? ` ${times} 条命令` : '命令' }
     case 'edit-file': return { verb: '修改', rest: files > 0 ? ` ${files} 个文件` : times > 1 ? ` ${times} 个文件` : '文件' }
     case 'web': return { verb: '浏览', rest: times > 1 ? ` ${times} 个网页` : '网页' }
-    case 'connector': return { verb: '使用', rest: first?.connectorName ? ` ${flattenStatement(first.connectorName)}` : '连接器' }
+    case 'connector': return { verb: '使用', rest: first?.connectorName ? ` ${flattenStatement(first.connectorName)}` : '外部服务（MCP）' }
     case 'other': return { verb: '完成', rest: '其他操作' }
   }
 }

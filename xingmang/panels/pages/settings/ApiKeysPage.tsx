@@ -54,6 +54,7 @@ interface ApiKeysPageProps extends AccessKeyHandlers {
   scopeFailure?: string
   /** 打开新建或在弹窗里重试时，仅读取可选的模型。 */
   onOpenNew?(): void
+  onCloseNew?(): void
   onReload(): void
   /** 成功时回新建的那一个，接着显示怎么用。 */
   onCreate(request: NewKeyRequest): Promise<{ ok: true; key?: AccessKeySummary } | Extract<SettingsActionResult, { ok: false }>>
@@ -233,8 +234,11 @@ export function DisableKeyDialog({ entry, onDisable, onClose }: DisableKeyDialog
 }
 
 export function ApiKeysPage(props: ApiKeysPageProps) {
-  // 不同账号里可能有相同编号的密钥，换人时连同确认框和还没回来的操作一起作废。
-  return <SessionKeysPage key={props.quota?.sessionRevision} {...props} />
+  // 首次读到账号不算换人，客户可能已经在写新建草稿。以后换人仍连同确认框和旧操作一起作废。
+  const revision = props.quota?.sessionRevision
+  const first = useRef(revision)
+  first.current ??= revision
+  return <SessionKeysPage key={revision === first.current ? 'initial' : revision} {...props} />
 }
 
 function SessionKeysPage(props: ApiKeysPageProps) {
@@ -267,7 +271,7 @@ function SessionKeysPage(props: ApiKeysPageProps) {
   }
 
   function renderKeys() {
-    if (props.loadFailure !== undefined) return <div className="settings-card settings-keys-empty"><b role="alert">{props.loadFailure || '暂时无法读取 API Key，请稍后重试'}</b><Button onClick={props.onReload}><Icon name="refresh-cw" size={16} />重试</Button></div>
+    if (props.loadFailure !== undefined) return <div className="settings-card settings-keys-empty"><b role="alert">{props.loadFailure || '暂时无法读取 API Key，请稍后重试'}</b><Button onClick={props.onReload}><Icon name="refresh-cw" size={16} />重新读取</Button></div>
     if (!keys) return <div className="settings-card settings-keys-empty" role="status"><span>正在读取</span></div>
     if (keys.length === 0) return <div className="settings-card settings-keys-empty"><img src={emptyBird} height={96} alt="" /><b>暂无 API Key</b><span>用于在其他软件中使用当前账号</span></div>
     return <GroupedKeys keys={keys} renderKey={renderKey} note={props.note} expandedGroups={props.expandedGroups} onExpandedGroupsChange={props.onExpandedGroupsChange} showStoppedInitially={props.showStoppedInitially} />
@@ -319,7 +323,7 @@ function SessionKeysPage(props: ApiKeysPageProps) {
       {props.refreshFailure && (
         <div className="settings-key-refresh">
           <FailureLine message={props.refreshFailure} />
-          <Button onClick={props.onReload}><Icon name="refresh-cw" size={16} />重试</Button>
+          <Button onClick={props.onReload}><Icon name="refresh-cw" size={16} />重新读取</Button>
         </div>
       )}
       {renderKeys()}
@@ -376,7 +380,7 @@ function SessionKeysPage(props: ApiKeysPageProps) {
           onClose={() => setDialog(undefined)}
         />
       )}
-      {dialog?.kind === 'new' && <NewKeyDialog takenNames={(keys ?? []).map(({ name }) => name)} modelScopes={props.modelScopes} scopeFailure={props.scopeFailure} onReloadScopes={props.onOpenNew} onCreate={props.onCreate} {...pickHandlers(props)} onClose={() => setDialog(undefined)} />}
+      {dialog?.kind === 'new' && <NewKeyDialog takenNames={(keys ?? []).map(({ name }) => name)} modelScopes={props.modelScopes} scopeFailure={props.scopeFailure} onReloadScopes={props.onOpenNew} onCreate={props.onCreate} {...pickHandlers(props)} onClose={() => { props.onCloseNew?.(); setDialog(undefined) }} />}
     </SettingsPage>
   )
 }

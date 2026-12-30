@@ -46,6 +46,19 @@
 .without-works .home-lead { min-height: calc(var(--home-top) + 342px); padding-bottom: 12px; }
 .without-works .home-cover { aspect-ratio: 216.8 / 350; max-height: 388px; }
 
+/* 矮窗口先收起输入框下的留白。封面用首屏余下的高度，附件或安装提示较多时仍可向下滚动。 */
+@container xm-main (330px < height <= 560px) {
+  /* 背景图和天气层高 560px，不能让它们在卡片后面撑出一段空滚动区。 */
+  .home-canvas { display: grid; grid-template-rows: auto 1fr; min-height: 100cqb; overflow-y: clip; }
+  .home-hero { mask-image: linear-gradient(#000 180px, transparent 260px); }
+  .home-canvas .home-lead { min-height: 0; --home-top: 4cqb; padding-bottom: 12px; }
+  .home-lead h1 { height: 60px; font-size: 36px; }
+  .home-section:has(.home-quick-start) { display: grid; grid-template-rows: auto 1fr; }
+  .home-quick-start .home-cover { aspect-ratio: auto; min-height: 96px; }
+  .without-works .home-cover { min-height: 64px; }
+  .home-cover::before { inset-block-start: 32%; background: linear-gradient(#0000, #0009); }
+}
+
 .home-works { display: grid; gap: 24px; }
 .home-work { display: block; }
 .home-work-frame { display: block; position: relative; aspect-ratio: 269 / 178; border-radius: 15px; overflow: hidden; box-shadow: inset 0 0 0 1px #14284a12; transition: .18s; container-type: inline-size; }

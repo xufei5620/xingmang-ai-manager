@@ -21,16 +21,18 @@ export interface WorkPageProps {
   state: WorkViewState
   /** 回到做它的那段对话。那段对话已经删了就不给。 */
   onContinue?(): void
+  onSaveAs?(): void
   onReload(): void
   /** 作品的画面。正式版里是一块空地，主进程把隔离的那一层摆在它上面。 */
   children: ReactNode
 }
 
-export function WorkPage({ back, title, icon, background, state, onContinue, onReload, children }: WorkPageProps) {
+export function WorkPage({ back, title, icon, background, state, onContinue, onSaveAs, onReload, children }: WorkPageProps) {
   return (
     <div className="works-page">
       <PageHeader back={back} media={<AppTile icon={icon} background={background} size={28} />} title={title}>
         {onContinue && <Button onClick={onContinue}><Icon name="message-circle" size={16} />继续编辑</Button>}
+        {onSaveAs && state.status === 'open' && <Button onClick={onSaveAs}><Icon name="download" size={16} />另存为</Button>}
       </PageHeader>
       <div className="works-frame">
         {state.status !== 'failed' && children}

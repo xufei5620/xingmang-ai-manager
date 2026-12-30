@@ -8,6 +8,17 @@ const ready: StorageSnapshot = {
 }
 
 describe('storage notice', () => {
+  it('offers the recovered works before a default folder notice and only counts completed recoveries', () => {
+    const recovered = { ...ready, recoveredWorks: 2 }
+    const notice = { text: '找回了 2 件以前的作品', actionLabel: '查看' }
+    expect(describeStorageNotice(recovered)).toEqual(notice)
+    expect(describeStorageNotice({ ...recovered, createdByDefault: true })).toEqual(notice)
+    for (const count of [0, -1, 0.5, NaN]) {
+      expect(describeStorageNotice({ ...ready, recoveredWorks: count, waitingWorks: 5, needsReviewWorks: 3 })).toBeNull()
+    }
+    expect(describeStorageNotice({ ...recovered, state: 'unavailable' })?.text).toContain('未找到素材文件夹')
+  })
+
   it('speaks up only when there is something the customer has to know', () => {
     expect(STORAGE_FOLDER_STATES.filter((state) => describeStorageNotice({ ...ready, state }))).toEqual(['check-failed', 'missing', 'unavailable', 'move-paused'])
     expect(describeStorageNotice({ ...ready, createdByDefault: true })).toEqual({ text: '作品将保存在 D 盘 · 星芒AI素材', actionLabel: '更换' })

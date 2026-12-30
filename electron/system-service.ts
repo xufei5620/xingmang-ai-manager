@@ -571,6 +571,7 @@ export interface SystemService {
    */
   serializeToolConfigWrite?<T>(operation: () => Promise<T>): Promise<T>
   scanSystem(forceRefresh?: boolean): Promise<SystemSnapshot>
+  inspectExtensionTools: ReturnType<typeof createSystemScanService>['inspectExtensionTools']
   /** 手上现成的扫描结果（正在跑的，或 `maxAgeMs` 以内跑完且之后没装卸过东西的）；没有就是 null，不会新起一轮。 */
   recentScan(maxAgeMs: number): Promise<SystemSnapshot> | null
   /**
@@ -669,7 +670,7 @@ export interface SystemService {
   /** routed：星芒自己用的（AI 工作区），「自动」时直连没走通当场改走默认线路；缺省查的是工具会用的那条线路。 */
   fetchAvailableModels(apiKey: string, options?: { bypassCache?: boolean; routed?: boolean }): Promise<string[]>
   /** writeOptions.automatic：装好或登录以后自动连的那一次（D7），客户端不再是从没配置过、或开着时一个字不写。 */
-  configureExternalTool(tool: ExternalToolId, options: ExternalToolConfigOptions, assertBeforeWrite?: () => void, keySource?: ExternalClientKeySource, writeOptions?: { automatic?: boolean }): Promise<ExternalClientConfigResult>
+  configureExternalTool(tool: ExternalToolId, options: ExternalToolConfigOptions, assertBeforeWrite?: () => void, keySource?: ExternalClientKeySource, writeOptions?: { automatic?: boolean; onlyIfAnotherAccount?: true }): Promise<ExternalClientConfigResult>
   scanExternalClients(force?: boolean): Promise<ExternalClientStatus[]>
   /**
    * 只现看这一家（回到星芒窗口时看 WorkBuddy 装好没有）：不起整轮盘点、不跟线路，结果并进几分钟内复用的那份
@@ -805,6 +806,8 @@ export interface SystemServiceOptions {
   /** Stable realm + user identity; null while logged out. Never inferred from the relay URL. */
   getExternalClientAccountId?: () => string | null
   getExternalClientSessionRevision?: () => number
+  /** 本次登录的临时提醒标记，不含账号或凭据。只交给这次打开的命令行工具。 */
+  readCliNotificationScope?: () => string | null
   /**
    * 当前账号的托管 Key 缓存（managed-cli-key-store.ts），读出来带着每家被换掉的那几把的指纹。Claude Desktop
    * 跟着 Claude Code 换 Key 要用（#1113）；明文只在主进程里用，永不跨 IPC（I3）。缺省 = 不跟着换。
@@ -815,6 +818,8 @@ export interface SystemServiceOptions {
    * 新账号那把以后，外部客户端跟着换要用（已知37）；明文只在主进程里用（I3）。缺省 = 换账号时不跟着换。
    */
   readOtherManagedCliKeyAccounts?: () => Promise<readonly { owner: string; keys: readonly StoredManagedCliKey[] }[]>
+  /** 1.0 里每个外部工具由客户单独确认换号。经典界面保留原有的同步选择。 */
+  preserveExternalClientAccount?: boolean
   /**
    * R6：换线路时工具配置怎么改。缺省 targeted = 主进程定点只改地址；merge = 退回整份写入的老路
    * （渲染层照旧跑同步 Key）。来自服务状态文件，出问题不用发版就能切回。
@@ -1378,6 +1383,7 @@ export function createSystemService(
     refreshOfficialChatGptUsage,
     coalescedScan,
     scanSystem,
+    inspectExtensionTools,
     cachedScan,
     inspectCodexSetupStatus,
   } = createSystemScanService(context, {
@@ -1648,6 +1654,7 @@ export function createSystemService(
     alignRestoredAccountSource,
     restoreConfigBackup,
     scanSystem,
+    inspectExtensionTools,
     recentScan: (maxAgeMs: number) => coalescedScan.recent(maxAgeMs),
     cachedScan,
     refreshNetworkLocation,

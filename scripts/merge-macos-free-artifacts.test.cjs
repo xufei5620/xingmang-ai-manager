@@ -144,8 +144,8 @@ test('refuses to inherit one architecture’s floor or carry a signature over a 
   }), /签名/)
 })
 
-test('never assigns the classic floor to another release and checks both declarations when present', () => {
-  const otherVersion = '1.2.3'
+test('never assigns the classic floor to earlier releases and checks both declarations when present', () => {
+  const otherVersion = '0.2.27'
   const stages = ['arm64', 'x64'].map((architecture) => {
     const file = { url: builderArtifactNames(otherVersion, architecture).zip, sha512: sha512(architecture) }
     return { architecture, document: { version: otherVersion, files: [file], path: file.url, sha512: file.sha512 } }
@@ -160,14 +160,38 @@ test('never assigns the classic floor to another release and checks both declara
   assert.equal(buildMergedMetadataDocument(stages).minimumSystemVersion, '23.1.0')
 })
 
-function signedShape() {
+test('requires the exact Darwin floor for every 1.0+ architecture before merging and on the final manifest', () => {
+  for (const version of ['1.0.0', '1.2.3', '2.0.0']) {
+    const stages = ['arm64', 'x64'].map((architecture) => {
+      const file = { url: builderArtifactNames(version, architecture).zip, sha512: sha512(architecture) }
+      return { architecture, document: { version, files: [file], path: file.url, sha512: file.sha512 } }
+    })
+    assert.throws(() => buildMergedMetadataDocument(stages), /minimumSystemVersion/)
+    for (const stage of stages) stage.document.minimumSystemVersion = '22.5.0'
+    assert.equal(buildMergedMetadataDocument(stages).minimumSystemVersion, '22.5.0')
+    const final = signedShape(version, '22.5.0')
+    assert.doesNotThrow(() => assertMacosReleaseManifest(final))
+    for (const minimumSystemVersion of [undefined, '13.4', '13.4.0', '22.0.0', '22.4.0', '22.6.0', '22.5.0 ', null]) {
+      for (const stage of stages) {
+        stage.document.minimumSystemVersion = minimumSystemVersion
+        assert.throws(() => buildMergedMetadataDocument(stages), /minimumSystemVersion/)
+        stage.document.minimumSystemVersion = '22.5.0'
+      }
+      for (const requireSignatures of [false, true]) {
+        assert.throws(() => assertMacosReleaseManifest({ ...final, minimumSystemVersion }, { requireSignatures }), /minimumSystemVersion/)
+      }
+    }
+  }
+})
+
+function signedShape(version = '0.2.28', minimumSystemVersion = '22.0.0') {
   const files = ['arm64', 'x64'].map((arch) => ({
     url: releaseArtifactNames(version, arch).zip,
     sha512: sha512(arch),
     xingmangSignature: sha512(`v1-${arch}`),
     xingmangSiteSignature: sha512(`v2-${arch}`),
   }))
-  return { version, minimumSystemVersion: '22.0.0', files, path: files[0].url, sha512: files[0].sha512 }
+  return { version, minimumSystemVersion, files, path: files[0].url, sha512: files[0].sha512 }
 }
 
 test('requires both canonical signature fields per final URL unless explicitly checking a candidate', () => {

@@ -159,7 +159,7 @@ describe('Codex Desktop AppModel launch diagnostics', () => {
         expect(shown).toContain('等待 38 秒')
         expect(shown).toContain('点击「打开原版」')
         expect(shown).toContain(`搜索「${name}」`)
-        expect(shown).toContain('Codex CLI')
+        expect(shown).toContain('「命令行」的 Codex')
         expect(shown).toContain('联系客服')
       }
     } finally {
@@ -2696,6 +2696,12 @@ describe('Codex Desktop updates on macOS', () => {
     }
     return { service, target, installMacosDesktopApp, latest, signals, progress }
   }
+
+  it('keeps desktop installation detection local for the skills list', async () => {
+    const f = updateFixture(installed('26.930.31730'))
+    await expect(f.service.inspectCodexDesktop({ localOnly: true })).resolves.toMatchObject({ installed: true, updateCheck: 'skipped' })
+    expect(f.latest).not.toHaveBeenCalled()
+  })
 
   it('reads the bucket for the scan, once per architecture lookup', async () => {
     const f = updateFixture(installed('26.930.31730'))

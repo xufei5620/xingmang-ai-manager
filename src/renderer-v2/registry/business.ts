@@ -509,7 +509,7 @@ export const settingsItems: readonly SettingsItem[] = [
   { id: 'hardware-acceleration', group: 'appearance', section: 'display', label: '使用显卡加速显示', keywords: ['用显卡加速显示', '黑屏', '花屏', '闪烁', '闪退', '显卡'] },
   { id: 'restore-appearance', group: 'appearance', section: 'display', label: '恢复默认外观', keywords: ['重置', '默认'] },
   { id: 'launch-at-login', group: 'startup', label: '开机自动启动', keywords: ['开机', '自启'] },
-  { id: 'close-behavior', group: 'startup', label: '点击关闭按钮时', keywords: ['点关闭按钮时', '托盘', '最小化', '关闭'] },
+  { id: 'close-behavior', group: 'startup', label: '点击关闭按钮时', keywords: ['点关闭按钮时', '托盘', '收到菜单栏', '最小化', '关闭'] },
   { id: 'startup-diagnostics', group: 'startup', label: '启动时检查环境', keywords: [] },
   { id: 'workspace', group: 'tools', label: '工作文件夹', keywords: ['工作文件夹', '项目文件夹', '默认文件夹'] },
   // Claude Code 的写文件、改文件只在打开的那个文件夹里做（Fable 第二轮 Q6），默认关。

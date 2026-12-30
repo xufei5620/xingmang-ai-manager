@@ -45,6 +45,7 @@ const MISSING_ASSET_MESSAGE = missingAiAssetMessages.image
 const SAVED_COPY_FILE_MODE = 0o644
 const PROXY_AWARE_IMAGE_HOSTS = new Set(['imgen.x.ai'])
 const AI_ASSET_DOWNLOAD_ERROR_CODE = 'AI_IMAGE_DOWNLOAD_FAILED'
+const PNG_END_CHUNK = Buffer.from('0000000049454e44ae426082', 'hex')
 // 图片已经校验过、往保存位置写的那一步没成：只有这一种值得把字节暂存下来（见 keepUnsaved）。
 const AI_ASSET_WRITE_FAILED_ERROR_CODE = 'AI_IMAGE_WRITE_FAILED'
 /** 生成前试写失败时挂在错误上的 code，与「已生成但保存失败」那类扣过费的错误区分开。 */
@@ -287,8 +288,10 @@ function jpegDimensions(bytes: Buffer): { width: number; height: number } | null
       offset += 1
       continue
     }
-    const marker = bytes[offset + 1]
-    offset += 2
+    // The last FF in a run introduces the marker. All earlier ones are fill.
+    while (offset < bytes.length && bytes[offset] === 0xff) offset += 1
+    if (offset >= bytes.length) break
+    const marker = bytes[offset++]
     if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue
     if (offset + 2 > bytes.length) break
     const length = bytes.readUInt16BE(offset)
@@ -314,24 +317,25 @@ function jpegInspection(bytes: Buffer): ImageInspection | null {
 }
 
 function webpDimensions(bytes: Buffer): { width: number; height: number } | null {
-  const chunk = bytes.toString('ascii', 12, 16)
-  if (chunk === 'VP8X' && bytes.length >= 30) {
-    return {
-      width: 1 + bytes.readUIntLE(24, 3),
-      height: 1 + bytes.readUIntLE(27, 3),
+  const end = Math.min(bytes.length, bytes.readUInt32LE(4) + 8)
+  let offset = 12
+  while (offset + 8 <= end) {
+    const chunk = bytes.toString('latin1', offset, offset + 4)
+    const size = bytes.readUInt32LE(offset + 4)
+    const data = offset + 8
+    if (data + size > end) return null
+    if (chunk === 'VP8X' && size >= 10) {
+      return { width: 1 + bytes.readUIntLE(data + 4, 3), height: 1 + bytes.readUIntLE(data + 7, 3) }
     }
-  }
-  if (chunk === 'VP8 ' && bytes.length >= 30 && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
-    return {
-      width: bytes.readUInt16LE(26) & 0x3fff,
-      height: bytes.readUInt16LE(28) & 0x3fff,
+    if (chunk === 'VP8 ' && size >= 10 && bytes[data + 3] === 0x9d && bytes[data + 4] === 0x01 && bytes[data + 5] === 0x2a) {
+      return { width: bytes.readUInt16LE(data + 6) & 0x3fff, height: bytes.readUInt16LE(data + 8) & 0x3fff }
     }
-  }
-  if (chunk === 'VP8L' && bytes.length >= 25 && bytes[20] === 0x2f) {
-    return {
-      width: 1 + bytes[21] + ((bytes[22] & 0x3f) << 8),
-      height: 1 + (bytes[22] >> 6) + (bytes[23] << 2) + ((bytes[24] & 0x0f) << 10),
+    if (chunk === 'VP8L' && size >= 5 && bytes[data] === 0x2f) {
+      const dimensions = bytes.readUInt32LE(data + 1)
+      return { width: 1 + (dimensions & 0x3fff), height: 1 + ((dimensions >>> 14) & 0x3fff) }
     }
+    // RIFF pads an odd chunk to the next even byte, outside the declared size.
+    offset = data + size + (size % 2)
   }
   return null
 }
@@ -360,6 +364,19 @@ export function inspectAiImage(bytes: Buffer, declaredMime?: string | null): Ima
     throw new Error('图片响应 MIME 与实际内容不一致')
   }
   return inspection
+}
+
+// Local assets and reference previews can be inspected from headers alone.
+// The paid link, however, is released after delivery. Check its end first,
+// even when the server gives no Content-Length. JPEG already requires EOI.
+function assertCompleteImageDownload(bytes: Buffer, declaredMime: string | null): void {
+  const { mimeType } = inspectAiImage(bytes, declaredMime)
+  if (mimeType === 'image/png' && !bytes.subarray(-PNG_END_CHUNK.length).equals(PNG_END_CHUNK)) {
+    throw new Error('图片下载内容不完整')
+  }
+  if (mimeType === 'image/webp' && bytes.readUInt32LE(4) + 8 > bytes.length) {
+    throw new Error('图片下载内容不完整')
+  }
 }
 
 function decodedBase64Size(value: string): number {
@@ -629,10 +646,12 @@ async function fetchRemoteImage(
     try {
       bytes = await readBoundedResponseBytes(response, maximumBytes, '图片下载', {
         oversizeError: () => oversize,
+        guard: { signal: controller.signal },
         requireNonEmpty: { missingBodyMessage: '图片下载响应没有内容', emptyMessage: '图片下载响应为空' },
       })
+      assertCompleteImageDownload(bytes, contentType)
     } catch (error) {
-      // 读到一半断了、内容还是空的：过一会儿再要。太大是图本身的事，再要也一样大。
+      // 临时链接可能先回半张图、空内容或错误页。只重试下载，不再发起生成。太大是图本身的事，再要也一样大。
       throw error === oversize ? error : retryableDownloadFailure(error)
     }
     return { bytes, declaredMime: contentType }
@@ -809,9 +828,7 @@ export class AiAssetStore {
 
   /** 只下载、核对，不入库：1.0 的扣费生成由 generation-desk.ts 自己存。 */
   async downloadPaidImage(url: string): Promise<Buffer> {
-    const { bytes, declaredMime } = await this.downloadRemoteImage(url, {})
-    inspectAiImage(bytes, declaredMime)
-    return bytes
+    return (await this.downloadRemoteImage(url, {})).bytes
   }
 
   async storeLocalFile(userId: number, filePath: string): Promise<AiStoredAsset> {

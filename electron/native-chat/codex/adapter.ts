@@ -37,7 +37,7 @@ import { formatNativeChatEffortLabel, normalizeNativeChatTokenUsage } from '../o
 import { addSkillLine, isPlainSkillName } from '../skill-names'
 import {
   DEFAULT_UNCONSTRAINED_READ_WARNING,
-  conversationTooLargeMessage,
+  classifyChatRequestFailure,
   NATIVE_CHAT_CUSTOMER_MESSAGES,
   NATIVE_CHAT_GUARD_MESSAGES,
   NATIVE_CHAT_QUESTION_LIMITS,
@@ -588,24 +588,21 @@ function parseCodexModelOption(row: unknown): NativeChatModelOption | null {
   }
 }
 
-function readGatewayStatusCode(err: CodexLoopbackUpstreamError, context?: NativeChatQuotaContext): NativeChatErrorCode {
-  // Our relay never got an answer. That is the line, not the site.
-  if (err.statusCode === 408 || err.code === 'NETWORK_ERROR') return 'NETWORK_ERROR'
-  if (err.statusCode === 413) return 'ATTACHMENT_LIMIT_EXCEEDED'
-  const codeKind = `${err.code ?? ''} ${err.kind ?? ''}`.toLowerCase()
-  if (codeKind.includes('context_length_exceeded')) {
-    return 'CONTEXT_FULL'
+function describeGatewayFailure(
+  err: CodexLoopbackUpstreamError,
+  context?: NativeChatQuotaContext,
+): Pick<NativeChatNormalizedError, 'code' | 'customerMessage'> {
+  if (err.statusCode === 408 || err.code === 'NETWORK_ERROR') {
+    return { code: 'NETWORK_ERROR', customerMessage: NATIVE_CHAT_CUSTOMER_MESSAGES.NETWORK_ERROR }
   }
   // Only the original envelope distinguishes the historical site's billing_error from a forwarded message.
-  const quota = classifyChatQuotaError(err.inStream ? 200 : err.statusCode, err.errorObject, err.message, err.answerStarted ? undefined : context)
-  if (quota) return quota
-  if (err.statusCode === 401) return 'UNAUTHENTICATED'
-  if (err.statusCode === 429 || err.statusCode >= 500) return 'PROVIDER_UNAVAILABLE'
-  return 'PROVIDER_RESPONSE_FAILED'
-}
-
-function gatewayFailureMessage(code: NativeChatErrorCode): string {
-  return code === 'ATTACHMENT_LIMIT_EXCEEDED' ? conversationTooLargeMessage : NATIVE_CHAT_CUSTOMER_MESSAGES[code]
+  const status = err.inStream ? 200 : err.statusCode
+  const quota = classifyChatQuotaError(status, err.errorObject, err.message, err.answerStarted ? undefined : context)
+  if (quota) return describeChatQuota(quota, err.message, context)
+  const rejection = classifyChatRequestFailure(status, err.message)
+  if (rejection) return rejection
+  const code = err.statusCode === 429 || err.statusCode >= 500 ? 'PROVIDER_UNAVAILABLE' : 'PROVIDER_RESPONSE_FAILED'
+  return { code, customerMessage: NATIVE_CHAT_CUSTOMER_MESSAGES[code] }
 }
 
 interface SanitizedPermissionsRequest {
@@ -1065,10 +1062,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     allowRetry: boolean,
   ): NativeChatNormalizedError {
     const quotaContext = options.getQuotaContext?.()
-    const code = readGatewayStatusCode(upstreamErr, quotaContext)
-    const customerMessage = code === 'CHAT_ALLOWANCE_LIMIT' || code === 'SUBSCRIPTION_LIMIT'
-      ? describeChatQuota(code, upstreamErr.message, quotaContext).customerMessage
-      : gatewayFailureMessage(code)
+    const { code, customerMessage } = describeGatewayFailure(upstreamErr, quotaContext)
     return mapErrorToNativeChatError(
       new NativeChatAdapterError(code, customerMessage, {
         customerMessage,

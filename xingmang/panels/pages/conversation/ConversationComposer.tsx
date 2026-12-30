@@ -168,7 +168,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
           send={{ title: sendBlock ?? '发送', disabled: !ready, onSend: props.onSend }}
         />
       </div>
-      {menu && (
+      {menu && (menu !== 'model' || provider.models.length > 0) && (
         <Popover key={menu} compact anchor={anchor} boundary={container} width={menuWidths[menu]} label={menuLabels[menu]} onClose={() => setMenu(null)}>
           <PopoverCard>
             {menu === 'model' && <ModelMenu provider={provider} selection={selection} onChange={(change) => choose(change, change.fast !== undefined)} />}

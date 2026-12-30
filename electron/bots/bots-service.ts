@@ -10,13 +10,13 @@ import { modelFamilies, modelFamilyName } from '../unattended-model/families'
 import { BotRequestError, BotStepError } from './bot-errors'
 import { cleanLine, invalid, readFamily, readFields, readId, readIds, readLine, readRevision, readSchedule, readSwitch } from './bot-input'
 import { type StoredBot, type StoredCustomResult, type StoredNewsResult, type StoredSite, type StoredTidy } from './bot-schema'
-import { createBotSession, type BotSession, type LiveBot } from './bot-session'
+import { createBotSession, removalDeadline, type BotSession, type LiveBot } from './bot-session'
 import { isRequestText, type BotStore } from './bot-store'
 import { buildDetail, buildDraft, buildSummary, findNewFiles, isSetUp, listRecentRuns, resolveState, type ViewContext } from './bot-view'
 import { COMPANION_LIMITS, type ChatQuestionItem, type CompanionAvatar, type CompanionDetail, type CompanionDomainEvent, type CompanionDomainService, type CompanionDraft, type CompanionErrorCode, type CompanionOverview, type CompanionResultBlock, type CompanionSourceFile, type UiAccountLease, type UiResult } from './contract'
 import { appendAnswer, createCustomEngine, createDescribeEngine } from './custom-engine'
 import { createNewsEngine } from './news-engine'
-import { buildPrintPage, ensureOutputFolder, isFolderThere, isSavedOutput, OutputRootMissingError, saveOutput } from './outputs'
+import { buildPrintPage, describeOutputFailure, ensureOutputFolder, hasUnsavedOutput, isFolderThere, isSavedOutput, missingOutputDetail, missingOutputReason, OutputRootMissingError, saveOutput } from './outputs'
 import { createRequestDrafts } from './request-draft'
 import { listSourceFiles } from './source-files'
 import { createTidyEngine, isEmptyTidyChoice } from './tidy-engine'
@@ -109,11 +109,12 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   const now = options.now ?? (() => new Date())
   const isEnabled = options.isEnabled ?? (() => true)
   const listeners = new Set<(event: CompanionDomainEvent) => void>()
-  const undoTokens = new Map<string, string>()
+  const undoTokens = new Map<string, { key: string; botId: string; removedAt: string }>()
   // 只认本次登录、这一条资讯确实删掉的默认记忆。换账号或换一批资讯后，不留已删的原文。
   const removedDefaults = new WeakSet<StoredNewsResult['items'][number]>()
-  /** 找不到“文档”时客户另选的位置。“文档”找得到就还用“文档”，重开软件后重新问。 */
+  /** 当前账号另选的目录，换人或重开后不能替客户沿用。 */
   let otherOutputRoot: string | null = null
+  const openingOutputs = new WeakMap<StoredCustomResult['outputs'][number], Promise<void>>()
   const requests = createRequestDrafts(store)
   const generation = requests.guardGeneration(createDescribeEngine(), model)
   const engines = {
@@ -123,17 +124,20 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     describe: generation.engine,
   }
   /** 每个 Bot 的文件夹里最近一次看到有什么。只有名字和大小，不存盘。 */
-  const scans = new Map<string, readonly CompanionSourceFile[]>()
+  const scans = new Map<string, { folder: NonNullable<StoredBot['folder']>; files: readonly CompanionSourceFile[] | null }>()
   /** 建草稿时还没有编号可记，先在这里认重复点的那一下。 */
   const describing = new Map<string, Promise<string>>()
   let current: { readonly key: string; readonly owner: RealmAccountOwner; lease: UiAccountLease; readonly session: BotSession; readonly ready: Promise<void> } | null = null
-  const pendingOptions: readonly ModelFamilyOption[] = modelFamilies.map((family) => ({ family, displayName: modelFamilyName(family), available: false, unavailableReason: '正在读取' }))
-  let aiOptions = pendingOptions
+  const waitingOptions = modelFamilies.map((family) => ({ family, displayName: modelFamilyName(family), available: false, unavailableReason: '正在读取' }))
+  let aiOptions: readonly ModelFamilyOption[] = waitingOptions
+  let readingOptions: { readonly readers: Set<string>; readonly done: Promise<void> } | null = null
   let tidyPlaces: CompanionDetail['tidyPlaces'] = shortcuts.map((place) => ({ place, fileCount: null }))
   let placesRevision = 0
   let lastCount: { folderId: string; count: number | null } | null = null
   let disposed = false
   let suspended = false
+  /** 没退成、还是同一个人时接着用。草稿本身在盘上，配置页不会重新走选 AI 那一步，选项要一起带回来。 */
+  let keptOptions: { readonly key: string; readonly options: readonly ModelFamilyOption[] } | null = null
   /** 前面几次收尾都做完了才算完。整理文件要等手上这一个搬好，不能两份一起动。 */
   let closing: Promise<unknown> = Promise.resolve()
 
@@ -151,6 +155,14 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     return `${account.owner.realmId}:${account.owner.userId}`
   }
 
+  /** 换账号不作废，只有原账号在删除后一分钟内能用。 */
+  function pruneUndoTokens(): void {
+    const time = now().getTime()
+    for (const [token, { removedAt }] of undoTokens) {
+      if (time >= removalDeadline(removedAt)) undoTokens.delete(token)
+    }
+  }
+
   /** 人换了就换一套，换之前那一套马上停。同一个人重新登录、续期只更新代次，正在等的回答照样等。 */
   function sync(): typeof current {
     const account = disposed || suspended ? null : options.currentAccount()
@@ -160,11 +172,13 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       return current
     }
     current?.session.dispose()
-    aiOptions = pendingOptions
+    aiOptions = waitingOptions
+    readingOptions = null
+    otherOutputRoot = null
     placesRevision += 1
     lastCount = null
     tidyPlaces = shortcuts.map((place) => ({ place, fileCount: null }))
-    undoTokens.clear()
+    pruneUndoTokens()
     scans.clear()
     describing.clear()
     if (!account || key === null) {
@@ -172,6 +186,8 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       return null
     }
     const { lease, owner } = account
+    if (keptOptions?.key === key) aiOptions = keptOptions.options
+    keptOptions = null
     const session = createBotSession({
       owner, store, model: generation.model, limiter: options.limiter, engines, isEnabled, now, onError,
       ...(options.timers ? { timers: options.timers } : {}),
@@ -180,6 +196,9 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         return !disposed && latest !== null && accountKey(latest) === key
       },
       onChange: (botId) => announce(session, botId),
+      onReadIssues(unreadable, newerVersion) {
+        options.log({ level: 'warn', message: `Bot 存档无法读取 ${unreadable} 份，来自更高版本 ${newerVersion} 份` })
+      },
     })
     current = { key: key!, owner, lease, session, ready: session.load() }
     void current.ready.catch(onError)
@@ -205,13 +224,17 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
 
   function contextOf({ bot, restoredQuestion }: LiveBot): ViewContext {
     return {
-      ...folders, now: now(), aiOptions, tidyPlaces, files: scans.get(bot.botId) ?? [], sessionRevision: current?.lease.sessionRevision ?? 0,
+      ...folders, now: now(), aiOptions, tidyPlaces, files: scannedFiles(bot), sessionRevision: current?.lease.sessionRevision ?? 0,
       questionRestored: bot.question !== null && bot.question.requestId === restoredQuestion,
     }
   }
 
   function detailOf(live: LiveBot): CompanionDetail {
     const detail = buildDetail(live.bot, live.activity, contextOf(live))
+    if (detail.kind === 'custom' && detail.folder?.allowed) {
+      const listing = currentScan(live.bot)
+      return { ...detail, fileScan: !listing ? 'pending' : listing.files === null ? 'failed' : 'ready' }
+    }
     if (detail.kind !== 'tidy') return detail
     const count = lastCount && lastCount.folderId === detail.folder?.folderId ? lastCount.count : live.bot.preset?.tidyFileCount ?? null
     // 旧版本把选空目录记作完成一次任务，现在只在当前目录旁显示最近核实的数量。
@@ -222,11 +245,22 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     return buildDraft(live.bot, live.activity, contextOf(live))
   }
 
-  /** 看一眼文件夹里有哪些文件，不打开。看不了就当没有，运行时再报。 */
-  async function scan({ botId, kind, folder }: StoredBot): Promise<void> {
+  function currentScan({ botId, folder }: StoredBot) {
+    const listing = scans.get(botId)
+    // 重新开启权限时目录编号不变，但上一次授权期间看到的文件不能再用。
+    return folder?.allowed && listing?.folder === folder ? listing : undefined
+  }
+
+  function scannedFiles(bot: StoredBot): readonly CompanionSourceFile[] {
+    return currentScan(bot)?.files ?? []
+  }
+
+  /** 文件编号由名字算出。迟到的旧目录名单不能用于新目录，即便两边文件同名。 */
+  async function scan({ botId, kind, folder, source }: StoredBot): Promise<void> {
     if (kind !== 'custom' || !folder?.allowed) return
-    const files = await listSourceFiles(folder.path, folders).catch(() => [])
-    scans.set(botId, files)
+    const opened = current
+    const files = await listSourceFiles(folder.path, folders, new Set(source?.selected)).catch(() => null)
+    if (opened === current && opened?.session.peek(botId)?.bot.folder === folder) scans.set(botId, { folder, files })
   }
 
   function listedBots(session: BotSession): readonly LiveBot[] {
@@ -239,7 +273,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     const draft = session.drafts().at(-1)
     const kinds = new Set(live.map(({ bot }) => bot.kind))
     return {
-      sessionRevision: lease.sessionRevision, companions,
+      sessionRevision: lease.sessionRevision, companions, ...session.readIssues,
       needsCustomerCount: companions.filter(({ needsCustomer }) => needsCustomer).length,
       // 手选空目录只在原处提示。取最近 20 条之前排除，免得反复选择挤掉真正的任务消息。
       recentRuns: listRecentRuns(live.map(({ bot }) => bot.kind !== 'tidy' ? bot : {
@@ -374,8 +408,8 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   }
 
   /** 选中的编号换成名字。编号对不上的、读不了的一律不收。 */
-  function readSelection(botId: string, fileIds: readonly string[]): readonly string[] {
-    const files = new Map((scans.get(botId) ?? []).map((file) => [file.fileId, file]))
+  function readSelection(list: readonly CompanionSourceFile[], fileIds: readonly string[]): readonly string[] {
+    const files = new Map(list.map((file) => [file.fileId, file]))
     return fileIds.map((fileId) => {
       const file = files.get(fileId)
       if (!file || file.unsupportedReason !== null) throw invalid('有的文件已不能读取，请重新选择')
@@ -383,29 +417,113 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     })
   }
 
-  /** 试运行的结果先不写成文件，客户点了打开才写。写过的又被删掉、移走的，再写一份。 */
-  async function openResultFile(session: BotSession, { bot }: LiveBot, fileId: string): Promise<void> {
-    const outputs = bot.result?.kind === 'custom' ? bot.result.outputs : []
-    const output = outputs.find((candidate) => candidate.fileId === fileId)
-    if (!output) throw new BotRequestError('REQUEST_NOT_FOUND', '没有可以打开的文件')
-    const { path: saved } = output
-    let target = saved !== null && listOutputRoots().some((root) => isSavedOutput(root, saved)) ? saved : null
-    if (target === null) {
-      const save = (root: string) => saveOutput(root, bot.name, output.name, bot.result!.kind === 'custom' ? (bot.result as StoredCustomResult).blocks : [])
-      const written = await inOutputRoot(save).catch(async (error: unknown) => {
-        if (!(error instanceof OutputRootMissingError)) throw new BotRequestError('OPERATION_FAILED', '无法保存到“文档”文件夹')
-        const chosen = await options.chooseFolder('没有找到“文档”文件夹，请选择其他保存位置')
-        if (chosen === null) throw new BotRequestError('FOLDER_UNAVAILABLE', error.message)
-        const file = await save(chosen).catch(() => { throw new BotRequestError('OPERATION_FAILED', '无法保存到这个文件夹，请选择其他位置') })
-        otherOutputRoot = chosen
-        return file
-      })
-      target = written
-      await session.update(bot.botId, (latest) => latest.result?.kind === 'custom'
-        ? { ...latest, result: { ...latest.result, outputs: latest.result.outputs.map((candidate) => candidate.fileId === output.fileId ? { ...candidate, path: written } : candidate) } }
-        : latest)
+  /** 先用原生窗口换目录，再单独勾文件。同名文件不能沿用上次的授权。 */
+  async function changeSource(session: BotSession, botId: string, fields: Fields): Promise<void> {
+    const live = session.find(botId)
+    const { bot } = live
+    if (bot.kind !== 'custom' || !bot.folder || !bot.source) throw invalid()
+    if (live.activity || live.selecting || bot.run || bot.question) throw invalid('请先处理当前任务')
+    if (hasUnsavedOutput(bot)) throw invalid('请先保存上次生成的表格')
+    const choosing = 'chooseFolder' in fields
+    const folder = bot.folder
+    if (choosing) {
+      if (fields.chooseFolder !== true || Object.keys(fields).length !== 2) throw invalid()
+    } else if (!folder.allowed || readId(fields, 'folderId') !== folder.folderId || Object.keys(fields).length !== 3) {
+      throw invalid('文件夹已变化，请重新选择')
     }
-    await options.openPath(target)
+    const ids = choosing ? [] : readIds(fields.selectedFileIds, COMPANION_LIMITS.maxSourceFiles)
+    if (!choosing && !ids.length) throw invalid('请至少选择一个文件')
+    live.selecting = true
+    try {
+      const chosen = choosing ? await options.chooseFolder('更换后请重新勾选要发送给 AI 的文件') : folder.path
+      if (chosen === null) return
+      session.find(botId)
+      const target = resolveTidyFolder(chosen, folders)
+      const files = await listSourceFiles(target, folders)
+      const nextFolder = choosing ? { folderId: randomUUID(), path: target, allowed: true } : folder
+      const selected = readSelection(files, ids)
+      await session.update(botId, (latest) => {
+        if (latest.removedAt || latest.folder !== folder || latest.source !== bot.source || latest.run || latest.question || live.activity) {
+          throw invalid('任务已变化，请重新选择文件')
+        }
+        return {
+          ...latest, folder: nextFolder, source: { selected, known: files.map(({ name }) => name) },
+          after: choosing ? null : localSlot(now()), before: null,
+          ...(latest.stopReason === 'folder-unavailable' && { stopReason: null, stopDetail: null, failures: null }),
+        }
+      })
+      session.find(botId)
+      scans.set(botId, { folder: nextFolder, files })
+    } finally {
+      live.selecting = false
+    }
+  }
+
+  function savedPath(target: string | null): string | null {
+    return target !== null && listOutputRoots().some((root) => isSavedOutput(root, target)) ? target : null
+  }
+
+  /** 多点几次也只选一次位置、只写一份。 */
+  async function openResultFile(session: BotSession, { bot }: LiveBot, fileId: string): Promise<void> {
+    const result = bot.result?.kind === 'custom' ? bot.result : null
+    const output = result?.outputs.find((candidate) => candidate.fileId === fileId)
+    if (!result || !output) throw new BotRequestError('REQUEST_NOT_FOUND', '没有可以打开的文件')
+    const pending = openingOutputs.get(output)
+    if (pending) return pending
+    const opening = openWorkbook(session, bot, result, output)
+    openingOutputs.set(output, opening)
+    try { await opening } finally { openingOutputs.delete(output) }
+  }
+
+  /** 试运行、写入失败或文件被移走时，按这次结果重建，不重读资料、不再问 AI。 */
+  async function openWorkbook(session: BotSession, bot: StoredBot, result: StoredCustomResult, output: StoredCustomResult['outputs'][number]): Promise<void> {
+    const saved = savedPath(output.path)
+    if (saved !== null) return options.openPath(saved)
+    function checkResult(): void {
+      const latest = session.find(bot.botId).bot
+      if (latest.result !== result || !!latest.draft !== !!bot.draft) throw new BotRequestError('REQUEST_NOT_FOUND', '结果已更新，请重新打开')
+    }
+    function save(root: string): Promise<string> {
+      checkResult()
+      return saveOutput(root, bot.name, output.name, result.blocks)
+    }
+    async function chooseAndSave(reason: string): Promise<string> {
+      checkResult()
+      const chosen = await options.chooseFolder(`${reason}，请选择其他保存位置`)
+      checkResult()
+      if (chosen === null) {
+        if (reason === missingOutputReason) throw new BotRequestError('FOLDER_UNAVAILABLE', new OutputRootMissingError().message)
+        throw new BotRequestError('OPERATION_FAILED', '文件未保存，可重新选择保存位置')
+      }
+      const file = await save(chosen).catch((error: unknown) => {
+        throw new BotRequestError('OPERATION_FAILED', `${describeOutputFailure(error)}，请选择其他位置`)
+      })
+      checkResult()
+      otherOutputRoot = chosen
+      return file
+    }
+    // 缺少“文档”时先看看硬盘有没有接回来。已经写过却没写成时，直接让客户选位置。
+    const detail = hasUnsavedOutput(bot) ? bot.stopDetail ?? missingOutputDetail : null
+    const written = detail && detail !== missingOutputDetail
+      ? await chooseAndSave(detail)
+      : await inOutputRoot(save).catch((error: unknown) => chooseAndSave(describeOutputFailure(error)))
+    await session.update(bot.botId, (latest) => {
+      checkResult()
+      const outputs = result.outputs.map((candidate) => candidate === output ? { ...candidate, path: written } : candidate)
+      const next = { ...latest, result: { ...result, outputs } }
+      if (!detail || outputs.some(({ path }) => path === null)) return next
+      const suffix = `（${detail}）`
+      const { last } = latest
+      // 等客户保存期间错过的时间点不补跑。
+      return {
+        ...next, stopDetail: null,
+        last: last?.summary.endsWith(suffix) ? { ...last, summary: last.summary.slice(0, -suffix.length) } : last,
+        ...(latest.after !== null && { after: localSlot(now()), before: null }),
+      }
+    })
+    session.find(bot.botId)
+    if (!savedPath(written)) throw new BotRequestError('FOLDER_UNAVAILABLE', '文件已移动或无法打开，请重新打开表格')
+    await options.openPath(written)
   }
 
   async function printBlocks(title: string, blocks: readonly CompanionResultBlock[] | null): Promise<void> {
@@ -416,16 +534,43 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     await options.printHtml(page)
   }
 
-  async function refreshOptions(): Promise<void> {
-    const opened = current
-    let choices: readonly ModelFamilyOption[]
+  async function readOptions(): Promise<readonly ModelFamilyOption[]> {
     try {
-      choices = await model.listOptions()
+      return await model.listOptions()
     } catch {
-      choices = modelFamilies.map((family) => ({ family, displayName: modelFamilyName(family), available: false, unavailableReason: '暂时无法读取' }))
+      return waitingOptions.map((option) => ({ ...option, unavailableReason: '暂时无法读取' }))
     }
-    if (current !== opened) throw new BotRequestError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试')
-    aiOptions = choices
+  }
+
+  function ownsLookup(session: BotSession): boolean {
+    const account = options.currentAccount()
+    return current?.session === session && account !== null && accountKey(account) === current.key
+  }
+
+  /** 详情先显示本机内容。读模型期间切换、反复打开的 Bot 共用同一份结果，各自只补一次。 */
+  async function refreshOptions(session: BotSession, botId?: string): Promise<void> {
+    // 草稿原文可能排队写了很久。旧会话既不能发起查询，也不能加入新会话正在读的那一份。
+    if (!ownsLookup(session)) throw new BotRequestError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试')
+    if (!readingOptions) {
+      const readers = new Set<string>()
+      const done = readOptions().then((options) => {
+        if (current?.session !== session) return
+        readingOptions = null
+        if (!ownsLookup(session)) return
+        aiOptions = options
+        for (const id of readers) {
+          const live = session.peek(id)
+          if (current?.session !== session) return
+          if (live && !live.bot.draft && live.bot.removedAt === null) {
+            // 等待期间可能改过设置，不能把点开那一刻的旧详情送回去。
+            emit({ type: 'companion-changed', sessionRevision: current.lease.sessionRevision, detail: detailOf(live) })
+          }
+        }
+      })
+      readingOptions = { readers, done }
+    }
+    if (botId) readingOptions.readers.add(botId)
+    return readingOptions.done
   }
 
   function onCount(bot: StoredBot, count: number): void {
@@ -469,8 +614,9 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   }
 
   /** 新建时先用能用的那一家，省得一上来就要改。 */
-  async function pickFamily(): Promise<StoredBot['ai']> {
-    await refreshOptions()
+  async function pickFamily(session: BotSession): Promise<StoredBot['ai']> {
+    await refreshOptions(session)
+    if (!ownsLookup(session)) throw new BotRequestError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试')
     return (aiOptions.find(({ family, available }) => family === defaultFamily && available) ?? aiOptions.find(({ available }) => available))?.family ?? defaultFamily
   }
 
@@ -503,7 +649,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       const choosing = draft?.phase === 'configuring' || (draft?.phase === 'failed' && draft.failedAt === 'trying')
       await Promise.all([
         ...[...session.list(), ...drafts].map(({ bot }) => scan(bot)),
-        choosing ? refreshOptions() : null,
+        choosing ? refreshOptions(session) : null,
       ])
       if (current?.session !== session) throw new BotRequestError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试')
       return overviewOf(session, lease)
@@ -534,6 +680,8 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     },
     suspend() {
       suspended = true
+      // 不看草稿读回来没有：连着停两次，第二次手上的名单可能还是空的。
+      if (current) keptOptions = { key: current.key, options: aiOptions }
       return close()
     },
     async reopen() {
@@ -544,6 +692,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     },
     dispose() {
       disposed = true
+      undoTokens.clear()
       stopWatching()
       return close()
     },
@@ -567,14 +716,15 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     getCompanion: (input) => act(input, async (session, botId) => {
       const { bot } = session.find(botId)
       const showPlaces = bot.kind === 'tidy' && !bot.tidy && !bot.run
-      await Promise.all([refreshOptions(), showPlaces ? refreshPlaces(bot) : null, scan(bot)])
+      void refreshOptions(session, botId).catch(onError)
+      await Promise.all([showPlaces ? refreshPlaces(bot) : null, scan(bot)])
     }),
 
     addPreset: (input) => reply(async () => {
       const { kind } = readFields(input)
       if (kind !== 'tidy' && kind !== 'news') throw invalid()
       const { session } = await open()
-      const ai = await pickFamily()
+      const ai = await pickFamily(session)
       const findPreset = () => session.list().find(({ bot }) => bot.kind === kind)
       if (kind === 'tidy') await refreshPlaces(findPreset()?.bot)
       const existing = findPreset()
@@ -597,7 +747,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       requireRoom(session)
       const creating = (async () => {
         const original = await requests.prepare(owner, request, atClick)
-        const ai = await pickFamily()
+        const ai = await pickFamily(session)
         // 读可用型号时可以回到新建页改写，连清空也算一次新输入。
         requests.assertCurrent(atClick)
         const drafts = session.drafts()
@@ -641,7 +791,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       const ai = fields.ai === undefined ? null : readFamily(fields.ai)
       const allowed = fields.folderAllowed === undefined ? null : readSwitch(fields.folderAllowed)
       const webAllowed = fields.webAllowed === undefined ? null : readSwitch(fields.webAllowed)
-      const selected = fields.selectedFileIds === undefined ? null : readSelection(draftId, readIds(fields.selectedFileIds, COMPANION_LIMITS.maxSourceFiles))
+      const selected = fields.selectedFileIds === undefined ? null : readSelection(scannedFiles(session.find(draftId).bot), readIds(fields.selectedFileIds, COMPANION_LIMITS.maxSourceFiles))
       await session.update(draftId, (bot) => ({
         ...bot,
         ...(name !== null && { name }), ...(description !== null && { description }), ...(avatar && { avatar }), ...(schedule && { schedule }), ...(ai && { ai }),
@@ -664,7 +814,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         ...bot, folder: { folderId: randomUUID(), path: target, allowed: true }, source: { selected: [], known: files.map(({ name }) => name) },
         draft: { ...requireDraft(bot, revision), revision: revision + 1 },
       }))
-      scans.set(draftId, files)
+      scans.set(draftId, { folder: session.find(draftId).bot.folder!, files })
     }),
     tryDraft: (input) => actDraft(input, async (session, draftId, fields) => {
       const requestId = readId(fields, 'clientRequestId')
@@ -729,6 +879,9 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     }),
 
     updateSettings: (input) => act(input, async (session, botId, fields) => {
+      if ('chooseFolder' in fields || 'folderId' in fields || 'selectedFileIds' in fields) {
+        return changeSource(session, botId, fields)
+      }
       const schedule = fields.schedule === undefined ? null : readSchedule(fields.schedule)
       const automatic = fields.scheduleEnabled === undefined ? null : readSwitch(fields.scheduleEnabled)
       if (automatic && session.find(botId).selecting) throw invalid('请先确认要整理的文件夹')
@@ -758,6 +911,13 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         const current = localSlot(now())
         return { ...next, after: bot.kind !== 'custom' && bot.after > current ? bot.after : current, before: null }
       })
+      if (allowed) {
+        const { bot } = session.find(botId)
+        if (bot.kind === 'custom' && bot.folder?.allowed) {
+          await scan(bot)
+          if (session.find(botId).bot.folder === bot.folder) announce(session, botId)
+        }
+      }
     }),
     updateNewsSettings: (input) => act(input, async (session, botId, fields) => {
       if (session.find(botId).bot.kind !== 'news' || fields.recommendedSourcesEnabled === true) throw invalid()
@@ -821,21 +981,23 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     resume: (input) => act(input, (session, botId) => session.resume(botId)),
     remove: (input) => reply(async () => {
       const botId = readId(readFields(input), 'companionId')
-      const { session } = await open()
-      findBot(session, botId)
-      await session.remove(botId)
+      const opened = await open()
+      findBot(opened.session, botId)
+      const removedAt = await opened.session.remove(botId)
       const undoToken = randomUUID()
-      undoTokens.set(undoToken, botId)
+      pruneUndoTokens()
+      undoTokens.set(undoToken, { key: accountKey(opened), botId, removedAt })
       return { undoToken }
     }),
     undoRemove: (input) => reply(async () => {
       const undoToken = readId(readFields(input), 'undoToken')
-      const { session } = await open()
-      const botId = undoTokens.get(undoToken)
-      if (botId === undefined) throw new BotRequestError('REQUEST_NOT_FOUND', '已无法撤销')
-      await session.undoRemove(botId)
+      const opened = await open()
+      pruneUndoTokens()
+      const removal = undoTokens.get(undoToken)
+      if (!removal || removal.key !== accountKey(opened)) throw new BotRequestError('REQUEST_NOT_FOUND', '已无法撤销')
+      await opened.session.undoRemove(removal.botId, removal.removedAt)
       undoTokens.delete(undoToken)
-      return detailOf(session.find(botId))
+      return detailOf(opened.session.find(removal.botId))
     }),
 
     answerQuestion: (input) => act(input, async (session, botId, fields) => {
@@ -857,10 +1019,12 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       const { decision } = fields
       if (decision !== 'allow' && decision !== 'ignore') throw invalid()
       await scan(session.find(botId).bot)
-      const fresh = new Map(findNewFiles(session.find(botId).bot, scans.get(botId) ?? []).map((file) => [file.fileId, file.name]))
+      const scanned = session.find(botId).bot
+      const fresh = new Map(findNewFiles(scanned, scannedFiles(scanned)).map((file) => [file.fileId, file.name]))
       const names = readIds(fields.fileIds, tidyLimits.files).flatMap((fileId) => fresh.get(fileId) ?? [])
       await session.update(botId, (bot) => {
-        if (!bot.source) throw invalid()
+        if (!bot.source || bot.folder !== scanned.folder) throw invalid()
+        if (hasUnsavedOutput(bot)) throw invalid('请先保存上次生成的表格，再确认新文件')
         const selected = decision === 'allow' ? [...new Set([...bot.source.selected, ...names])] : bot.source.selected
         if (selected.length > COMPANION_LIMITS.maxSourceFiles) throw new BotRequestError('LIMIT_REACHED', `一次最多读取 ${COMPANION_LIMITS.maxSourceFiles} 个文件`)
         return { ...bot, source: { selected, known: [...new Set([...bot.source.known, ...names])] } }
@@ -973,10 +1137,12 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       const { session } = await open()
       const live = findBot(session, readId(fields, 'companionId'))
       if (fields.fileId === undefined) {
-        const folder = await inOutputRoot((root) => ensureOutputFolder(root, live.bot.name)).catch((error: unknown) => {
+        const saved = live.bot.result?.kind === 'custom' ? savedPath(live.bot.result.outputs[0]?.path ?? null) : null
+        const folder = saved !== null ? path.dirname(saved) : await inOutputRoot((root) => ensureOutputFolder(root, live.bot.name)).catch((error: unknown) => {
           if (error instanceof OutputRootMissingError) throw new BotRequestError('FOLDER_UNAVAILABLE', error.message)
           throw new BotRequestError('OPERATION_FAILED', '无法打开输出文件夹')
         })
+        findBot(session, live.bot.botId)
         await options.openPath(folder)
       } else await openResultFile(session, live, readId(fields, 'fileId'))
       return null

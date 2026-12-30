@@ -197,25 +197,33 @@ export function updatedNotice(currentVersion: string, release: InstalledRelease 
   }
 }
 
-/**
- * 启动时设置没写进去，但软件照常打开了（以前这种情况直接打不开）。只说用户能做的
- * 那件事；「磁盘」「杀毒软件」是用户听得懂的词，文件名、错误原文不上屏，原文在运行日志里。
- */
-export function settingsSaveNotice(issue: SettingsSaveIssue | null | undefined): StartupNotice | null {
+function settingsSaveMessage(issue: SettingsSaveIssue, isMac: boolean): string {
+  if (issue.kind === 'disk-full') {
+    if (isMac) return '磁盘空间不足，部分设置可能无法保存。请清空废纸篓或删除不需要的大文件，然后重新打开星芒。'
+    // 盘符是字母，前后跟汉字隔一个空格（「请清理 C 盘」）；句首那处去掉前导空格。没有盘符写「磁盘」，不加空格。
+    const drive = issue.drive && /^[A-Z]$/.test(issue.drive) ? ` ${issue.drive} 盘` : '磁盘'
+    return `${drive.trimStart()}空间即将不足，部分设置可能无法保存。请清理${drive}（如清空回收站、删除不需要的大文件）后重新打开软件。`
+  }
+  if (issue.kind === 'blocked') {
+    // 主进程把权限不足和文件占用都归为 blocked，这里不能断定是哪一种。
+    if (isMac) return '部分设置无法保存。请关闭占用设置文件的程序，确认当前用户对星芒的数据文件夹有读写权限，然后重新打开星芒。'
+    return '设置文件被其他程序（通常为杀毒软件）拦截，部分设置可能无法保存。请将星芒AI管理工具加入杀毒软件信任名单后重新打开软件。'
+  }
+  return '本次启动时设置保存失败，部分设置可能需重新选择。重新打开软件通常可以解决。'
+}
+
+/** 启动时设置没写进去，但软件照常打开了。文件名、错误原文不上屏，原文在运行日志里。 */
+export function settingsSaveNotice(
+  issue: SettingsSaveIssue | null | undefined,
+  platform: PlatformCapabilities['platform'] = 'windows',
+): StartupNotice | null {
   if (!issue) return null
-  // 盘符是字母，前后跟汉字隔一个空格（「请清理 C 盘」）；句首那处去掉前导空格。没有盘符写「磁盘」，不加空格。
-  const drive = issue.drive && /^[A-Z]$/.test(issue.drive) ? ` ${issue.drive} 盘` : '磁盘'
-  const body = issue.kind === 'disk-full'
-    ? `${drive.trimStart()}空间即将不足，部分设置可能无法保存。请清理${drive}（如清空回收站、删除不需要的大文件）后重新打开软件。`
-    : issue.kind === 'blocked'
-      ? '设置文件被其他程序（通常为杀毒软件）拦截，部分设置可能无法保存。请将星芒AI管理工具加入杀毒软件信任名单后重新打开软件。'
-      : '本次启动时设置保存失败，部分设置可能需重新选择。重新打开软件通常可以解决。'
   return {
     id: 'settings-save',
     failure: false,
     tone: 'warn',
     title: '部分设置可能无法保存',
-    body,
+    body: settingsSaveMessage(issue, platform === 'macos'),
     action: { label: '知道了', dismiss: true },
   }
 }

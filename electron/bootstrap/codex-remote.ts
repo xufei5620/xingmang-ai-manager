@@ -16,6 +16,7 @@ import { spawnCodexAppServer } from '../codex-remote-process'
 import { CodexRemoteService } from '../codex-remote-service'
 import { CodexRemoteStore } from '../codex-remote-store'
 import { inspectProviderConfig } from '../config-files'
+import type { RemoteControlMode } from '../remote-control/offered'
 import { sharedRemoteSystemLock } from '../remote-control/system-lock'
 import { codexRemoteOffMessage } from '../remote-features'
 import type { RuntimeLogStore } from '../runtime-log'
@@ -47,11 +48,8 @@ export interface CodexRemoteBootstrapOptions {
   readBalanceUsd?(): Promise<number | null>
   /** 现在登着哪个账号（`站点:用户编号`，没登录是 `站点:guest`）：「手机端的对话」选的那段只在同一个账号下接（#2375 R1）。 */
   currentAccount?(): string | null
-  /**
-   * 现在用的是不是新界面。是的话这一套不自动打开，手动打开、托盘那一行也打不开，并说明到哪里去开：
-   * 新界面有自己的手机遥控，两套都连着时手机上的一句话会做两遍、扣两次费。缺省 = 不是。
-   */
-  newInterface?: boolean
+  /** 一次启动只认一套遥控。没有管理入口的安装版两套都停。 */
+  mode?: RemoteControlMode
   /** 测试接缝：缺省取 process.platform。 */
   platform?: NodeJS.Platform
   /** 测试接缝：非 Windows 上核对当前进程是否为 root（uid 0），缺省取 process.getuid。 */
@@ -113,6 +111,7 @@ export function resolveCodexRemoteAvailability(
 
 export function createCodexRemote(options: CodexRemoteBootstrapOptions): CodexRemoteService {
   const platform = options.platform ?? process.platform
+  const mode = options.mode ?? 'classic'
   const getuid = options.getuid ?? process.getuid
   const env = commandEnvironment(options.codexEnv)
   const directory = path.join(options.managerDataDirectory, 'codex-remote')
@@ -140,11 +139,12 @@ export function createCodexRemote(options: CodexRemoteBootstrapOptions): CodexRe
     // 管理员身份那句在前：那句告诉他自己能怎么办。
     // 新的那套开着时不管是不是新界面都不许开：打开渠道时查这一句和算作开着在同一拍里，两套不会都连上。
     inspectAvailability: () => inspectElevation()
-      ?? (options.newInterface ? newInterfaceMessage : null)
+      ?? (mode === 'paused' ? '手机遥控在这个版本暂时不可用' : null)
+      ?? (mode === 'current' ? newInterfaceMessage : null)
       ?? (sharedRemoteSystemLock.holder() === 'current' ? otherSystemOpenMessage : null)
       ?? (options.suspended?.() ? codexRemoteOffMessage : null),
     inspectElevation,
-    newInterface: options.newInterface === true,
+    mode,
     alwaysElevatedAccount: isAlwaysElevatedWindowsAccount(platform, options.windowsExecution),
     checkCodexReady: async () => (await isCodexCliInstalled(options.codexEnv)
       ? null

@@ -7,7 +7,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { QueuedAccountWork } from './account-work-gate'
-import { cliCatalog, type ProviderId } from './catalog'
+import { cliCatalog, isActiveProviderId, type ProviderId } from './catalog'
 import {
   type CodexDesktopLocale,
   codexDesktopLocaleNeedsChange,
@@ -56,6 +56,7 @@ import type {
   VerifiedLaunchProject,
 } from './system-service'
 import type { ServiceContext } from './system-service-context'
+import { cliNotificationScopeVariable, isCliNotificationScope } from './terminal-launcher-files'
 import { type CliInstallation, cliLaunchArgv, type CliLaunchMode } from './tool-installation'
 import { assertTrustedElevatedCliCommand, WindowsCliLaunchError } from './windows-elevation'
 import { withAppendedWindowsPath } from './windows-live-path'
@@ -187,13 +188,10 @@ export function providerCommandEnvironment(
   codexEnv: NodeJS.ProcessEnv,
 ): NodeJS.ProcessEnv {
   const environment = commandEnvironment(provider === 'codex' ? codexEnv : processEnv)
-  if (provider === 'gemini') {
-    const managed = new Set<string>(managedGeminiVariables)
-    for (const key of Object.keys(environment)) {
-      if (managed.has(key.toUpperCase())) delete environment[key]
-    }
-  }
-  return environment
+  // 从旧工具窗口起星芒时，不能把那次登录的标记带给探测命令或下一次打开的工具。
+  return withoutEnvironmentVariables(environment, provider === 'gemini'
+    ? [...managedGeminiVariables, cliNotificationScopeVariable]
+    : [cliNotificationScopeVariable])
 }
 
 /**
@@ -466,7 +464,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
 
   async function writeCodexRelayDotenv(host: string | null, existingOnly = false): Promise<void> {
     try {
-      await writeBeforeLaunch(() => syncCodexRelayDotenv(providerRoots.codexHome, host, process.env, existingOnly))
+      await writeBeforeLaunch(() => syncCodexRelayDotenv(providerRoots.codexHome, host, process.env, existingOnly, platform))
     } catch (error) {
       // 写不进去不挡打开，跟以前一样跟着电脑里的代理走。
       runtimeLog?.log('warn', 'network', 'codex-relay-dotenv.failed', '没能让 Codex 直接连接星芒', { error: errorCodeOf(error) ?? 'unknown' })
@@ -480,6 +478,17 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
     if (host !== undefined) await writeCodexRelayDotenv(host, existingOnly)
   }
 
+  function captureCliNotificationScope(provider: ProviderId): string | null {
+    if (!isActiveProviderId(provider)) return null
+    try {
+      const scope = serviceOptions.readCliNotificationScope?.()
+      return isCliNotificationScope(scope) ? scope : null
+    } catch {
+      // 提醒不可用不挡打开，也不能回退到外层终端的标记。
+      return null
+    }
+  }
+
   async function launchProviderOperation(
     provider: ProviderId,
     workspace: string,
@@ -487,6 +496,8 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
     resumeSessionId: string | null,
     verifyProject?: () => Promise<void>,
   ): Promise<CliLaunchResult> {
+    // 账号队列已核过点击时的登录。后面要等目录检查、安装探测，不能在等完后取到另一个人的标记。
+    const cliNotificationScope = captureCliNotificationScope(provider)
     // 安装队列里可能等了很久。信任目录、补项目说明之前核一次，准备好命令和环境、真要打开时再核一次。
     if (verifyProject) await verifyProject()
     const nativeConfig = inspectNativeProviderConfig(provider)
@@ -657,6 +668,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
           )), provider),
         }
         if (verifyProject) await verifyProject()
+        if (cliNotificationScope) plan.env[cliNotificationScopeVariable] = cliNotificationScope
         await launchCliPowerShellForService(plan)
       } catch (error) {
         if (error instanceof WindowsCliLaunchError) {
@@ -694,8 +706,9 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
           // 客户写在 ~/.zshrc 里的代理这里看不到，所以每次都问；脚本里才接到 NO_PROXY 后面。
           await toolDirectHosts(provider, null),
         )
+        if (provider === 'codex' && plan.noProxyHosts?.length) plan.codexRelayDotenv = true
         if (verifyProject) await verifyProject()
-        await launchMacosTerminalForService(plan)
+        await launchMacosTerminalForService({ ...plan, cliNotificationScope })
       } catch (error) {
         // open 交回来的退出码和原话挂在 cause 上，随这次失败一起进运行日志。窗口开了、工具没起来的，
         // 同 Windows、Linux 另记一条 terminal.failed（SH-3）。
@@ -726,6 +739,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
         workspace,
         title: `${definition.name} · 星芒AI`,
         env: environment,
+        cliNotificationScope,
         // 交给已经开着的命令窗口程序时，工具拿到的是那个程序自己的环境，上面去掉的得在脚本里再去一次。
         ...(excludedVariables.length ? { clearedEnvironmentKeys: excludedVariables } : {}),
       })

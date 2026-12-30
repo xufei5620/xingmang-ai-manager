@@ -64,7 +64,7 @@ export interface UndoNotice extends GroupChatNoticeRef {
 export type GroupChatDialog =
   | { kind: 'adopt'; preview: GroupChatAdoptionPreview }
   | { kind: 'confirm-undo'; title: string; preview: GroupChatUndoPreview }
-  | { kind: 'undo'; groupId: string; notice?: UndoNotice; restored: number; kept: ReadonlyArray<string>; blocked: ReadonlyArray<string> }
+  | { kind: 'undo'; groupId: string; notice?: UndoNotice; restored: number; summary?: string; kept: ReadonlyArray<string>; blocked: ReadonlyArray<string> }
   | { kind: 'delete'; title: string; preview: GroupChatDeletionPreview }
 
 /** 已采用以后，输入框里能换的权限、模型、思考强度。主程序给不出就不传，不显示。 */
@@ -79,6 +79,7 @@ export interface GroupChatFollowUp {
   providerIds: ReadonlyArray<string>
   attachments: ReadonlyArray<ComposerAttachment>
   references: ReadonlyArray<GroupChatVersionRef>
+  replacePreviewIds?: ReadonlyArray<string>
 }
 
 /** 以前那一轮里各家说了什么。正在读的没有这一项，没读到是 null，确实没有文字是空串。 */
@@ -99,6 +100,8 @@ export interface GroupChatActions {
   onFollowUpDraftChange(groupId: string, change: Partial<GroupChatFollowUpDraft>): void
   onFollowUp(groupId: string, input: GroupChatFollowUp): void
   onResume(groupId: string, providerId: string): void
+  /** 只打开充值页，回来以后仍由客户手动重试。 */
+  onRecharge?(): void
   /** 不给 providerId 就是全部停止。 */
   onStop(groupId: string, providerId?: string): void
   onRespond(groupId: string, providerId: string, response: ChatInteractiveResponseInput): void

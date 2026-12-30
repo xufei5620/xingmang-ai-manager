@@ -26,6 +26,8 @@ textarea.canvas-node-text { resize: none; user-select: text; cursor: text; }
 .canvas-node-group { height: calc(100% - 25px); border-radius: 18px; background: color-mix(in srgb, var(--fill) 55%, transparent); box-shadow: inset 0 0 0 1.5px var(--line-2); }
 .canvas-node-state { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 0 10px; font-size: 13px; color: var(--ink-3); text-align: center; }
 .canvas-node-state > b { font-size: 14px; font-weight: 600; color: var(--ink); }
+.canvas-node-state > b[title] { min-height: 0; overflow: auto; overflow-wrap: anywhere; }
+.canvas-node-state.problem > :is(small, .xm-button) { flex-shrink: 0; }
 .canvas-node-state > small { font-size: 12px; line-height: 1.4; }
 .canvas-node-state > .xm-button { margin-top: 2px; }
 .canvas-node-state.running { color: var(--blue); }

@@ -185,26 +185,29 @@ export function buildPreferences(
   }
 }
 
-// Only untouched defaults may be stale. Preserve their raw values in the index and show
-// notices. Executing a turn must never silently replace its saved model or permission.
+// A new task can inherit obsolete home defaults that the task never asked for.
+// A turn in an existing conversation must always keep its own model and payer.
 export function resolvePreferences(
   provider: ChatProviderOption,
   saved: ServicePreferences,
   changes: ChatUpdateDefaultsInput,
-  execute: boolean,
+  mode: 'preview' | 'execute' | 'automation',
 ): ChatConversationDefaultsSnapshot {
   const missingNotices: ChatMissingDefaultNotice[] = []
   function missing(
     field: Exclude<ChatMissingDefaultNotice['field'], 'provider'>, previousValue: string, fallbackValue: string | null,
     code: ChatErrorCode, customerMessage: string,
   ): void {
-    if (execute || changes[field === 'model' ? 'modelId' : field] !== undefined) throw new CatalogFault(code)
+    const explicit = changes[field === 'model' ? 'modelId' : field] !== undefined
+    if (mode === 'automation' && !explicit && field !== 'permissionMode') return
+    if (mode !== 'preview' || explicit) throw new CatalogFault(code)
     missingNotices.push({ field, previousValue: safeText(previousValue) ? previousValue : '原选项', fallbackValue, customerMessage })
   }
   const requested = provider.id === 'dsh' && saved.modelId !== null
     ? resolveOfferedDeepSeekModel(saved.modelId, provider.models.map((entry) => entry.id))
     : saved.modelId
-  const pending = provider.id === 'dsh' && saved.modelId !== null && requested === undefined
+  const useDefaultModel = mode === 'automation' && changes.modelId === undefined
+  const pending = provider.id === 'dsh' && saved.modelId !== null && requested === undefined && !useDefaultModel
   const model = pending ? undefined
     : provider.models.find((entry) => entry.id === requested) ?? provider.models.find((entry) => entry.isDefault)
   if (!pending && !model) throw new CatalogFault('MODEL_UNAVAILABLE')
@@ -219,7 +222,8 @@ export function resolvePreferences(
   const permission = provider.permissionSupport
   const permissionMode = saved.permissionMode && permission.supported && permission.modes.includes(saved.permissionMode)
     ? saved.permissionMode : null
-  if (execute && !permissionMode && changes.permissionMode == null) {
+  const requiresPermission = mode === 'automation' || (mode === 'execute' && !permissionMode)
+  if (requiresPermission && changes.permissionMode == null) {
     throw new CatalogFault('PERMISSION_MODE_REQUIRED', '请先选择权限档位，再开始对话。')
   }
   if (saved.permissionMode !== null && permissionMode === null) {

@@ -681,6 +681,13 @@ describe('field-wise settings updates (①栏11)', () => {
     expect(readProblemReportingBatch(filePath, 'bad')).toBeNull()
   })
 
+  it('still reports a primary read error to the problem reporting caller', () => {
+    const filePath = temporarySettingsPath()
+    fs.writeFileSync(filePath, JSON.stringify(settings({ problemReportingNoticeShown: true })))
+    vi.spyOn(fs, 'readSync').mockImplementationOnce(() => { throw new Error('busy') })
+    expect(() => readProblemReportingBatch(filePath, '7b28b724-39c9-4ef9-8c2d-42aeb55ad090')).toThrow('busy')
+  })
+
   it('reads a malformed crash-reporting value as "reporting on"', () => {
     const filePath = temporarySettingsPath()
     fs.writeFileSync(filePath, JSON.stringify({ ...settings(), crashReporting: 'no' }), 'utf8')
@@ -1043,11 +1050,22 @@ describe('UI and window preferences', () => {
 })
 
 describe('damaged settings recovery', () => {
-  function keptFiles(filePath: string): Buffer[] {
+  function keptPaths(filePath: string): string[] {
     const directory = path.dirname(filePath)
     return fs.readdirSync(directory)
       .filter((name) => name.startsWith('settings.json.corrupt-') && name.endsWith('.bak'))
-      .map((name) => fs.readFileSync(path.join(directory, name)))
+      .map((name) => path.join(directory, name)).sort()
+  }
+
+  function keptFiles(filePath: string): Buffer[] {
+    return keptPaths(filePath).map((file) => fs.readFileSync(file))
+  }
+
+  async function failAfterPreserving(filePath: string): Promise<void> {
+    const store = new AppSettingsStore(filePath)
+    await expect(store.update({ version: 2, reducedMotion: true }, {
+      beforeReplace: () => { throw new Error('replacement failed') },
+    })).rejects.toThrow('replacement failed')
   }
 
   for (const hasBackup of [true, false]) {
@@ -1081,6 +1099,59 @@ describe('damaged settings recovery', () => {
     })
   }
 
+  it('repairs only the missing workspace and keeps the original bytes and the older backup', async () => {
+    const filePath = temporarySettingsPath()
+    const home = path.dirname(filePath)
+    const store = new AppSettingsStore(filePath, home)
+    const original = Buffer.from(JSON.stringify({
+      version: 2, workspaceChosenAt: 1234, theme: 'dark', uiSkin: 'mist', reducedMotion: true,
+      checkUpdatesOnStartup: false, crashReporting: false, standingInstructions: '请用中文回答',
+    }, null, 4) + '\r\n')
+    const backup = JSON.stringify(settings({ largeText: true, problemReportingNoticeShown: true }))
+    fs.writeFileSync(filePath, original)
+    fs.writeFileSync(filePath + '.bak', backup)
+
+    const expected = settings({
+      workspace: home, theme: 'dark', reducedMotion: true, checkUpdatesOnStartup: false,
+      crashReporting: false, standingInstructions: '请用中文回答',
+    })
+    expect(readAppSettings(filePath, home)).toEqual(expected)
+    expect(fs.readFileSync(filePath)).toEqual(original)
+    expect(await store.normalize()).toEqual({ written: true, settings: expected })
+    expect(fs.readFileSync(filePath + '.bak', 'utf8')).toBe(backup)
+    expect(keptFiles(filePath)).toEqual([original])
+    await store.update({ version: 2, closeBehavior: 'quit' })
+    const restarted = new AppSettingsStore(filePath, home)
+    expect(restarted.read()).toEqual({ ...expected, closeBehavior: 'quit' })
+    expect((await restarted.normalize()).written).toBe(false)
+    expect(keptFiles(filePath)).toEqual([original])
+  })
+
+  it('recovers a missing workspace on a direct save without inheriting reporting consent', async () => {
+    const filePath = temporarySettingsPath()
+    const home = path.dirname(filePath)
+    const original = Buffer.from('{"version":2,"largeText":true,"problemReportingNoticeShown":true}')
+    fs.writeFileSync(filePath, original)
+    const store = new AppSettingsStore(filePath, home)
+    expect(store.read()).toMatchObject({ workspace: home, largeText: true, crashReporting: false })
+    await expect(store.update({ version: 2, problemReportingNoticeShown: true })).rejects.toThrow()
+    expect(fs.readFileSync(filePath)).toEqual(original)
+    await store.update({ version: 2, reducedMotion: true })
+    expect(store.read()).toEqual(settings({ workspace: home, largeText: true, reducedMotion: true, crashReporting: false }))
+    expect(keptFiles(filePath)).toEqual([original])
+  })
+
+  it('migrates a legacy record without a workspace on the first save before startup normalization', async () => {
+    const filePath = temporarySettingsPath()
+    const home = path.dirname(filePath)
+    const original = Buffer.from('{"version":1,"scanOnStartup":true}')
+    fs.writeFileSync(filePath, original)
+    const store = new AppSettingsStore(filePath, home)
+    await store.update({ version: 2, reducedMotion: true })
+    expect(store.read()).toEqual(settings({ workspace: home, runDiagnosticsOnStartup: true, reducedMotion: true, crashReporting: false }))
+    expect(keptFiles(filePath)).toEqual([original])
+  })
+
   it.each(['update', 'write', 'switch'] as const)('can recover on the first %s without a startup pass', async action => {
     const filePath = temporarySettingsPath()
     const store = new AppSettingsStore(filePath)
@@ -1110,6 +1181,234 @@ describe('damaged settings recovery', () => {
     expect(keptFiles(filePath).map(bytes => bytes.toString()).sort()).toEqual(['[bad', '{'])
   })
 
+  it('reuses the same durable copies after failed replacements of a damaged primary and backup', async () => {
+    const filePath = temporarySettingsPath()
+    const primary = Buffer.from([0xff, 0, 0x7b])
+    const backup = Buffer.alloc(0)
+    fs.writeFileSync(filePath, primary)
+    fs.writeFileSync(filePath + '.bak', backup)
+    await failAfterPreserving(filePath)
+    const copies = keptPaths(filePath)
+    expect(copies).toHaveLength(2)
+    await failAfterPreserving(filePath)
+    expect(fs.readFileSync(filePath)).toEqual(primary)
+    expect(fs.readFileSync(filePath + '.bak')).toEqual(backup)
+    expect(keptPaths(filePath)).toEqual(copies)
+    expect((await new AppSettingsStore(filePath).normalize()).written).toBe(true)
+    expect(keptPaths(filePath)).toEqual(copies)
+    expect(keptFiles(filePath)).toEqual(expect.arrayContaining([primary, backup]))
+  })
+
+  it.each([true, false])('rejects byte differences hidden by decoding and reuses the fallback (first copy kept: %s)', async keepFirst => {
+    const filePath = temporarySettingsPath()
+    const original = Buffer.from([0xff, 0x7b])
+    const changed = Buffer.from([0xfe, 0x7b])
+    fs.writeFileSync(filePath, original)
+    await failAfterPreserving(filePath)
+    const [first] = keptPaths(filePath)
+    fs.writeFileSync(first, changed)
+    await failAfterPreserving(filePath)
+    const copies = keptPaths(filePath)
+    expect(copies).toHaveLength(2)
+    expect(fs.readFileSync(first)).toEqual(changed)
+    if (!keepFirst) fs.unlinkSync(first)
+    await new AppSettingsStore(filePath).normalize()
+    expect(keptPaths(filePath)).toEqual(copies.filter(copy => keepFirst || copy !== first))
+    if (keepFirst) expect(fs.readFileSync(first)).toEqual(changed)
+    expect(keptFiles(filePath)).toContainEqual(original)
+  })
+
+  it('keeps the original if the matching copy cannot be flushed again', async () => {
+    const filePath = temporarySettingsPath()
+    fs.writeFileSync(filePath, '{')
+    await failAfterPreserving(filePath)
+    const [copy] = keptPaths(filePath)
+    const open = fs.promises.open.bind(fs.promises)
+    vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      const handle = await open(...args)
+      if (String(args[0]) === copy) vi.spyOn(handle, 'sync').mockRejectedValue(new Error('flush failed'))
+      return handle
+    })
+    await expect(new AppSettingsStore(filePath).normalize()).rejects.toThrow('flush failed')
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('{')
+    expect(keptPaths(filePath)).toEqual([copy])
+  })
+
+  it('never overwrites conflicting copies or the original when neither candidate can be used', async () => {
+    const filePath = temporarySettingsPath()
+    fs.writeFileSync(filePath, '{')
+    await failAfterPreserving(filePath)
+    const [first] = keptPaths(filePath)
+    fs.writeFileSync(first, 'one')
+    await failAfterPreserving(filePath)
+    const [second] = keptPaths(filePath).filter(copy => copy !== first)
+    fs.writeFileSync(second, 'two')
+    await expect(new AppSettingsStore(filePath).normalize()).rejects.toThrow('原文件已保留')
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('{')
+    expect(keptFiles(filePath).map(bytes => bytes.toString()).sort()).toEqual(['one', 'two'])
+  })
+
+  it('rejects a linked copy on retry and rechecks a reused copy immediately before replacing', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    fs.writeFileSync(filePath, '{')
+    await failAfterPreserving(filePath)
+    const [copy] = keptPaths(filePath)
+    const link = filePath + '.link'
+    fs.linkSync(copy, link)
+    await expect(store.normalize()).rejects.toThrow()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('{')
+    expect(fs.readFileSync(link, 'utf8')).toBe('{')
+    fs.unlinkSync(link)
+    await expect(store.update({ version: 2, largeText: true }, {
+      beforeReplace: () => { fs.writeFileSync(copy, 'changed') },
+    })).rejects.toThrow()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('{')
+    expect(keptPaths(filePath)).toEqual([copy])
+  })
+
+  it.each([true, false])('keeps an explicit reporting switch to %s during recovery but requires a fresh problem notice', async enabled => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const batch = '7b28b724-39c9-4ef9-8c2d-42aeb55ad090'
+    const old = settings({ crashReporting: !enabled, problemReportingNoticeShown: true, largeText: true })
+    fs.writeFileSync(filePath, JSON.stringify(old))
+    fs.writeFileSync(filePath + '.bak', JSON.stringify({ ...old, problemReportingBatch: batch }))
+    expect(store.read().crashReporting !== false).toBe(!enabled)
+    fs.writeFileSync(filePath, '{')
+    const saved = await store.update({ version: 2, crashReporting: enabled })
+    expect(saved.crashReporting !== false).toBe(enabled)
+    expect(saved.problemReportingNoticeShown).toBeUndefined()
+    expect(saved.largeText).toBe(true)
+    expect(readProblemReportingBatch(filePath, batch)).toBeNull()
+    await store.update({ version: 2, trayHintShown: true })
+    expect(store.read().crashReporting !== false).toBe(enabled)
+    expect(readProblemReportingBatch(filePath, batch)).toBeNull()
+    await store.update({ version: 2, problemReportingNoticeShown: true })
+    expect(readProblemReportingBatch(filePath, batch)).toBe(enabled ? batch : null)
+  })
+
+  it('prefers BOM-prefixed settings to an older backup and preserves literal replacement characters', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const preferences = { uiScale: '125', standingInstructions: '保留\uFFFD和\uFEFF原文' } as const
+    fs.writeFileSync(filePath, '\uFEFF' + JSON.stringify(settings(preferences)))
+    fs.writeFileSync(filePath + '.bak', JSON.stringify(settings({ uiScale: '110' })))
+    expect(store.read()).toMatchObject(preferences)
+    await store.normalize()
+    await store.update({ version: 2, reducedMotion: true })
+    expect(new AppSettingsStore(filePath).read()).toMatchObject({ ...preferences, reducedMotion: true })
+    expect(keptFiles(filePath)).toEqual([])
+  })
+
+  it.each([
+    [{ version: 1, workspace: 'D:\\Legacy', scanOnStartup: true }, { workspace: 'D:\\Legacy', runDiagnosticsOnStartup: true }],
+    [settings({ uiScale: '125', problemReportingNoticeShown: true }), { uiScale: '125' }],
+  ] as const)('recovers a BOM-prefixed backup without restoring consent (case %#)', async (backup, expected) => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const original = Buffer.from('\uFEFF' + JSON.stringify(backup))
+    fs.writeFileSync(filePath, '{')
+    fs.writeFileSync(filePath + '.bak', original)
+    const result = await store.normalize()
+    expect(result.settings).toMatchObject({ ...expected, version: 2, crashReporting: false })
+    expect(result.settings.problemReportingNoticeShown).toBeUndefined()
+    expect(fs.readFileSync(filePath + '.bak')).toEqual(original)
+    await store.setOfficialProvider('codex', true)
+    expect(new AppSettingsStore(filePath).read()).toMatchObject({ ...expected, officialProviders: ['codex'] })
+    expect(keptFiles(filePath)).toEqual([Buffer.from('{')])
+  })
+
+  function invalidUtf8Settings(version = 2, invalidByte = 0xff): Buffer {
+    const source = settings({ standingInstructions: 'beforeXafter', problemReportingNoticeShown: true })
+    const bytes = Buffer.from(JSON.stringify({ ...source, version }))
+    bytes[bytes.indexOf('Xafter')] = invalidByte
+    return bytes
+  }
+
+  it('keeps a recognizable newer version even if a string contains invalid UTF-8', async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 3, max: 99 }), fc.integer({ min: 0x80, max: 0xbf }), async (version, byte) => {
+      const filePath = temporarySettingsPath()
+      const store = new AppSettingsStore(filePath)
+      const newer = invalidUtf8Settings(version, byte)
+      const backup = Buffer.concat([Buffer.from('\uFEFF'), newer])
+      fs.writeFileSync(filePath, newer)
+      await expect(store.setOfficialProvider('codex', true)).rejects.toThrow()
+      expect(fs.readFileSync(filePath)).toEqual(newer)
+      fs.writeFileSync(filePath, '{')
+      fs.writeFileSync(filePath + '.bak', backup)
+      expect((await store.normalize()).written).toBe(false)
+      expect(fs.readFileSync(filePath + '.bak')).toEqual(backup)
+      expect(keptFiles(filePath)).toEqual([])
+    }), { numRuns: 12 })
+  })
+
+  it('does not rotate a newer BOM-prefixed backup even when the primary is readable', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const primary = JSON.stringify(settings({ uiScale: '110' }))
+    const backup = '\uFEFF{"version":3}'
+    fs.writeFileSync(filePath, primary)
+    fs.writeFileSync(filePath + '.bak', backup)
+    expect((await store.normalize()).written).toBe(false)
+    await expect(store.update({ version: 2, reducedMotion: true })).rejects.toThrow()
+    await expect(store.write(settings())).rejects.toThrow()
+    await expect(store.setOfficialProvider('codex', true)).rejects.toThrow()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe(primary)
+    expect(fs.readFileSync(filePath + '.bak', 'utf8')).toBe(backup)
+    expect(keptFiles(filePath)).toEqual([])
+  })
+
+  it('keeps a newer backup that arrives while preparing to rotate the primary', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const primary = JSON.stringify(settings({ uiScale: '125' }))
+    const newer = '\uFEFF{"version":3}'
+    fs.writeFileSync(filePath, primary)
+    fs.writeFileSync(filePath + '.bak', JSON.stringify(settings()))
+    const copyFile = fs.promises.copyFile.bind(fs.promises)
+    vi.spyOn(fs.promises, 'copyFile').mockImplementationOnce(async (...args) => {
+      await copyFile(...args)
+      fs.writeFileSync(filePath + '.bak', newer)
+    })
+    await expect(store.update({ version: 2, reducedMotion: true })).rejects.toThrow()
+    expect(fs.readFileSync(filePath, 'utf8')).toBe(primary)
+    expect(fs.readFileSync(filePath + '.bak', 'utf8')).toBe(newer)
+  })
+
+  it('preserves both originals when a damaged backup would still parse with lossy UTF-8 decoding', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const primary = Buffer.from('{')
+    const backup = invalidUtf8Settings()
+    fs.writeFileSync(filePath, primary)
+    fs.writeFileSync(filePath + '.bak', backup)
+    await store.normalize()
+    await store.update({ version: 2, reducedMotion: true })
+    await store.setOfficialProvider('codex', true)
+    const reopened = new AppSettingsStore(filePath)
+    await reopened.normalize()
+    const originals = keptFiles(filePath)
+    expect(originals).toHaveLength(2)
+    expect(originals).toEqual(expect.arrayContaining([primary, backup]))
+    expect(reopened.read()).toMatchObject({ reducedMotion: true, officialProviders: ['codex'], crashReporting: false })
+    expect(reopened.read().standingInstructions).toBeUndefined()
+  })
+
+  it('rejects a lossy primary for preferences and reporting before a direct save', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const primary = invalidUtf8Settings()
+    fs.writeFileSync(filePath, primary)
+    fs.writeFileSync(filePath + '.bak', JSON.stringify(settings({ standingInstructions: 'valid\uFFFD' })))
+    expect(readProblemReportingBatch(filePath, '7b28b724-39c9-4ef9-8c2d-42aeb55ad090')).toBeNull()
+    expect(store.read()).toMatchObject({ standingInstructions: 'valid\uFFFD', crashReporting: false })
+    await store.update({ version: 2, reducedMotion: true })
+    expect(store.read()).toMatchObject({ standingInstructions: 'valid\uFFFD', reducedMotion: true, crashReporting: false })
+    expect(store.read().problemReportingNoticeShown).toBeUndefined()
+    expect(keptFiles(filePath)).toEqual([primary])
+  })
+
   it('keeps the exact truncated preferences and does not inherit consent on concurrent saves', async () => {
     await fc.assert(fc.asyncProperty(fc.string({ maxLength: 48 }), async (tail) => {
       const filePath = temporarySettingsPath()
@@ -1117,6 +1416,7 @@ describe('damaged settings recovery', () => {
       const broken = '{"version":2,"workspace":' + JSON.stringify(tail)
       fs.writeFileSync(filePath, broken)
       await expect(store.update({ version: 2, problemReportingNoticeShown: true })).rejects.toThrow()
+      await failAfterPreserving(filePath)
       expect(fs.readFileSync(filePath, 'utf8')).toBe(broken)
       await Promise.all([store.update({ version: 2, largeText: true, crashReporting: true }), store.setOfficialProvider('codex', true)])
       expect(keptFiles(filePath)).toEqual([Buffer.from(broken)])
@@ -1179,10 +1479,16 @@ describe('damaged settings recovery', () => {
 
 describe('startup settings normalization', () => {
   it.each([
+    ['a newer BOM-prefixed primary and an old backup', '\uFEFF{"version":3}', JSON.stringify(settings({ uiScale: '110' }))],
+    ['a broken primary and a newer BOM-prefixed backup', '{', '\uFEFF{"version":3}'],
     ['incomplete JSON with a newer backup', '{"version":2,"crashReporting":f', '{"version":3}'],
     ['empty primary with an unsupported backup', '', '{"version":0}'],
     ['a newer primary', JSON.stringify({ ...settings({ largeText: true, uiScale: '110' }), version: 3 }), undefined],
     ['a newer primary and an old backup', '{"version":3}', JSON.stringify(settings())],
+    ['a newer format without a workspace', '{"version":3, "reducedMotion":true, "future":[1]}\r\n', undefined],
+    ['conflicting versions without a workspace', '{"version":3,"version":2}', undefined],
+    ['a missing workspace with a newer backup', '{"version":2,"largeText":true}', '{"version":3}'],
+    ['an explicitly invalid workspace', '{"version":2,"workspace":null}', undefined],
     ['an unknown format and an old backup', '{}', JSON.stringify(settings({ problemReportingNoticeShown: true }))],
     ['an unreadable backup alone', undefined, '{'],
     ['an old backup alone', undefined, JSON.stringify(settings())],

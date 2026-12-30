@@ -229,7 +229,15 @@ export const canvasDomain = defineUiDomain<CanvasDomainService>()({
     removeAsset: { log: 'normal', input: readAsset },
     restoreAsset: { log: 'normal', input: readAsset },
 
-    getGenerationOptions: { log: 'quiet-success', input: 'none' },
+    getGenerationOptions: {
+      log: 'quiet-success',
+      input(value) {
+        if (value === undefined) return undefined
+        const { prepareForGeneration } = requirePlainObject(value, ['prepareForGeneration'], '准备模型')
+        if (prepareForGeneration !== true) fail('请先确认准备模型')
+        return { prepareForGeneration }
+      },
+    },
     listTurns: {
       log: 'quiet-success',
       input(value) {

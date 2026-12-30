@@ -1,9 +1,10 @@
+import { modelProbeFailure } from '../ai-request-quota'
 import { ChatKeyDisabledError, chatKeyDisabledMessage } from '../new-api-client'
-import { modelProbeFailurePrefix } from '../relay-quota-failure'
+import { modelProbeFailurePrefix, relayQuotaFailureMessages } from '../relay-quota-failure'
 import { classifyNetworkFailure, networkFailureCode, networkFailureMessages } from '../network-failure'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { ServiceFault } from './service-scope'
-import { mapErrorToNativeChatError, NativeChatAdapterError, type NativeChatErrorCode, type NativeChatQuotaContext } from './types'
+import { describeChatQuota, mapErrorToNativeChatError, NativeChatAdapterError, type NativeChatErrorCode, type NativeChatQuotaContext } from './types'
 
 /** The model is still available. A fresh send can ask again without changing the draft. */
 export class DeepSeekGroupChoiceRequired extends ServiceFault {
@@ -32,6 +33,11 @@ function isOffline(error: unknown): boolean {
   return (noted ?? networkFailureCode(error)) !== 'ERR_NETWORK_CHANGED'
 }
 
+function invalidKeyError(): NativeChatAdapterError {
+  const safe = describeChatQuota('TOOL_NOT_CONFIGURED', '')
+  return new NativeChatAdapterError(safe.code, safe.customerMessage, safe)
+}
+
 // No raw backend message, cause, status payload, group name or storage warning
 // may survive this boundary, even on an explicitly customerSafe error.
 export function safeAccountError(error: unknown, quotaContext?: NativeChatQuotaContext): NativeChatAdapterError {
@@ -42,6 +48,17 @@ export function safeAccountError(error: unknown, quotaContext?: NativeChatQuotaC
   }
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
   const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
+  const refusal = modelProbeFailure(error, quotaContext && (quotaContext.siteId === 'api' ? 'sub2api' : 'new-api'))
+  if (refusal?.kind === 'group' || refusal?.kind === 'empty') {
+    return new NativeChatAdapterError('MODEL_UNAVAILABLE', refusal.message, { customerMessage: refusal.message })
+  }
+  if (refusal?.kind === 'unavailable') return runtimeError('MODEL_TEMPORARILY_UNAVAILABLE')
+  if (refusal?.kind === 'balance') return runtimeError(quotaContext?.hasBalance ? 'MODEL_TEMPORARILY_UNAVAILABLE' : 'INSUFFICIENT_BALANCE')
+  if (refusal?.kind === 'keyInvalid') return invalidKeyError()
+  if (refusal?.kind === 'keyLimit' || refusal?.kind === 'subscription') {
+    const safe = describeChatQuota(refusal.kind === 'keyLimit' ? 'CHAT_ALLOWANCE_LIMIT' : 'SUBSCRIPTION_LIMIT', refusal.message, quotaContext)
+    return new NativeChatAdapterError(safe.code, safe.customerMessage, safe)
+  }
   if (code === 'STALE' || code === 'BUSY' || /账号(?:刚刚|已)切换/.test(message)) return runtimeError('ACCOUNT_SWITCHED')
   if (code === 'SIGNED_OUT' || code === 'UNAUTHORIZED' || /请先登录|登录已失效|请重新登录/.test(message)) {
     return runtimeError('UNAUTHENTICATED')
@@ -52,11 +69,11 @@ export function safeAccountError(error: unknown, quotaContext?: NativeChatQuotaC
       customerMessage: networkFailureMessages.offline, retryable: true, actionHint: 'retry',
     })
   }
-  if (/当前账号不可使用分组/.test(message)) return runtimeError('TOOL_NOT_CONFIGURED')
   const start = message.indexOf(modelProbeFailurePrefix)
   const probe = start < 0 ? null : /^\s*(\d{3})(?!\d)/.exec(message.slice(start + modelProbeFailurePrefix.length))
   const normalized = mapErrorToNativeChatError(probe ? { statusCode: Number(probe[1]), message } : error,
     { fallbackCode: 'PROVIDER_UNAVAILABLE', quotaContext })
+  if (normalized.code === 'TOOL_NOT_CONFIGURED' && normalized.customerMessage === relayQuotaFailureMessages.keyInvalid) return invalidKeyError()
   if (normalized.code === 'CHAT_ALLOWANCE_LIMIT' || normalized.code === 'SUBSCRIPTION_LIMIT') {
     return new NativeChatAdapterError(normalized.code, normalized.customerMessage, normalized)
   }

@@ -106,6 +106,8 @@ export interface AutomationHostPort {
   chooseFolder(lease: UiAccountLease): Promise<AutomationFolder | null>
   /** 编号要是这个账号选过的，否则为 null。 */
   resolveFolder(lease: UiAccountLease, folderId: string): Promise<AutomationFolder | null>
+  /** 只核对这次登录保存的授权编号，不查磁盘里的文件夹，也不把路径交给页面。 */
+  readFolderIds?(lease: UiAccountLease): Promise<ReadonlySet<string>>
   /** 读不到为 null。 */
   readLaunchAtLogin(): Promise<boolean | null>
   writeLaunchAtLogin(enabled: boolean): Promise<void>

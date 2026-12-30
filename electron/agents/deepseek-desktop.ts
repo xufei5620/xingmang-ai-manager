@@ -52,7 +52,7 @@ interface DesktopOptions extends ExternalClientRuntimeOptions {
 
 function assertSameCopy(found: DeepSeekDesktopCopy | null, expected: DeepSeekDesktopCopy | null): void {
   if (found?.path === expected?.path && found?.version === expected?.version) return
-  throw new Error('DeepSeek 桌面版的安装已变动，请重新检测。')
+  throw new Error('DeepSeek 桌面端的安装已变动，请重新检测。')
 }
 
 export function createDeepSeekDesktop(options: DesktopOptions): Required<DeepSeekDesktop> {
@@ -80,18 +80,18 @@ export function createDeepSeekDesktop(options: DesktopOptions): Required<DeepSee
       request.report('checking')
       const { platform, windowsExecutionMode = 'trusted-only' } = options
       if ((platform !== 'win32' && platform !== 'darwin') || !await supported()) {
-        throw new Error('此电脑暂不支持安装 DeepSeek 桌面版，请使用命令行版。')
+        throw new Error('此电脑暂不支持安装 DeepSeek 桌面端，请使用命令行版。')
       }
       if (platform === 'win32' && windowsExecutionMode !== 'same-user') {
-        throw new Error('请以普通方式重新打开星芒，再安装或卸载 DeepSeek 桌面版。')
+        throw new Error('请以普通方式重新打开星芒，再安装或卸载 DeepSeek 桌面端。')
       }
       const installed = await client.locate()
       assertCurrent()
-      if (!confirmed && installed) throw new Error('DeepSeek 桌面版已安装，请在原版内更新。')
-      if (confirmed && !installed) throw new Error('未找到 DeepSeek 桌面版，请重新检测。')
+      if (!confirmed && installed) throw new Error('DeepSeek 桌面端已安装，请在原版内更新。')
+      if (confirmed && !installed) throw new Error('未找到 DeepSeek 桌面端，请重新检测。')
       // 另一份也过得了签名核对，但客户点头的不是它。
       if (confirmed) assertSameCopy(installed, confirmed)
-      if (installed?.running) throw new Error('DeepSeek 桌面版正在运行，请先退出再重试。')
+      if (installed?.running) throw new Error('DeepSeek 桌面端正在运行，请先退出再重试。')
 
       // The queue cannot prevent a customer from installing or opening the
       // original app outside Xingmang during the download or signature check.
@@ -102,7 +102,7 @@ export function createDeepSeekDesktop(options: DesktopOptions): Required<DeepSee
         const current = await client.locate()
         assertCurrent()
         assertSameCopy(current, confirmed)
-        if (current?.running) throw new Error('DeepSeek 桌面版正在运行，请先退出再重试。')
+        if (current?.running) throw new Error('DeepSeek 桌面端正在运行，请先退出再重试。')
         request.report('installing')
       }
       const guard = { signal, assertCurrent, beforeChange }
@@ -115,7 +115,7 @@ export function createDeepSeekDesktop(options: DesktopOptions): Required<DeepSee
         } else {
           await (options.uninstallMac ?? uninstallDeepSeekMac)(installed.path, { ...guard, userHome })
         }
-        if (await client.locate()) throw new Error('仍检测到 DeepSeek 桌面版，请检查安装位置后重试。')
+        if (await client.locate()) throw new Error('仍检测到 DeepSeek 桌面端，请检查安装位置后重试。')
         return
       }
 
@@ -133,7 +133,7 @@ export function createDeepSeekDesktop(options: DesktopOptions): Required<DeepSee
           await (options.installMac ?? installDeepSeekMac)(file, { ...guard, userHome, version })
         }
       })
-      if (!await client.locate()) throw new Error('未检测到安装好的 DeepSeek 桌面版，请重新检测。')
+      if (!await client.locate()) throw new Error('未检测到安装好的 DeepSeek 桌面端，请重新检测。')
     }, { signal, waitNotice: { waiting: () => request.report('queued') } })
   }
 
@@ -148,7 +148,7 @@ export function createDeepSeekDesktop(options: DesktopOptions): Required<DeepSee
     launch(isCurrent) {
       return options.enqueue(async () => {
         if (!isCurrent()) throw new Error(staleAccountMessage)
-        if (!await supported()) throw new Error('此电脑暂不支持打开 DeepSeek 桌面版，请使用命令行版。')
+        if (!await supported()) throw new Error('此电脑暂不支持打开 DeepSeek 桌面端，请使用命令行版。')
         await client.launch(isCurrent)
       })
     },

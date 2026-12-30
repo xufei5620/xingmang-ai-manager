@@ -17,8 +17,8 @@ import { findLast } from './find-last'
 import { writeLateAnswer, type QuestionResponse } from './question-draft'
 import { mergeQuestionRecords, type QuestionLogEntry } from './question-log'
 import { QuestionCard } from './QuestionCard'
-import type { NoticeActionId } from './stop-notice'
-import { Shimmer, StopCard, TurnView, type StopProgress, type TranscriptActions } from './TranscriptView'
+import type { NoticeActionId, SendFailure } from './stop-notice'
+import { Shimmer, StopCard, TurnView, type StopProgress, type TranscriptActions, type TranscriptProviderInfo } from './TranscriptView'
 import { groupTurns } from './transcript'
 import { useTranscriptScroll } from './use-transcript-scroll'
 import { WorkPanel } from './WorkPanel'
@@ -40,7 +40,7 @@ export interface OutgoingMessage {
     | { kind: 'sending' }
     | { kind: 'unsent' }
     /** 星芒没让它发出去，例如还没安装、余额不足。 */
-    | { kind: 'blocked'; code: ChatErrorCode; customerMessage?: string; modelId?: string }
+    | (SendFailure & { kind: 'blocked'; code: ChatErrorCode; modelId?: string })
 }
 
 interface RetryControls {
@@ -86,6 +86,7 @@ export interface ConversationPageProps extends StopProgress {
   /** 没发出去的那一句正往新文件夹里的对话搬，搬完以前不能再动它。 */
   movingFolder?: boolean
   earlier: 'idle' | 'loading' | 'failed'
+  earlierFailure?: { customerMessage: string; retryable: boolean }
   compacting?: boolean
   /** 正在交上去的那一条批准。这时再点不算。 */
   answeringRequestId?: string
@@ -216,7 +217,7 @@ function RetryNote({ retry, onResend, disabled }: { retry: RetryControls; onRese
   )
 }
 
-function Outgoing({ message, providerName, providerLogo, modelName, canFork, canChooseFolder, inDefaultWorkspace, movingFolder, onResend, onNoticeAction, retry, disabled, ...progress }: { message: OutgoingMessage; providerName: string; providerLogo: ConversationComposerProps['provider']['logo']; modelName?: string; canFork: boolean; canChooseFolder: boolean; inDefaultWorkspace: boolean; movingFolder?: boolean; onResend(): void; onNoticeAction: TranscriptActions['onNoticeAction']; retry?: RetryControls; disabled: boolean } & StopProgress) {
+function Outgoing({ message, providerName, providerLogo, modelName, canChangeModel, canCompact, canFork, canChooseFolder, inDefaultWorkspace, movingFolder, onResend, onNoticeAction, retry, disabled, reloadInComposer, ...progress }: { message: OutgoingMessage; canFork: boolean; canChooseFolder: boolean; inDefaultWorkspace: boolean; movingFolder?: boolean; onResend(): void; onNoticeAction: TranscriptActions['onNoticeAction']; retry?: RetryControls; disabled: boolean; reloadInComposer: boolean } & TranscriptProviderInfo & StopProgress) {
   const { status, text, attachments } = message
   return (
     <div className="conversation-turn">
@@ -227,7 +228,11 @@ function Outgoing({ message, providerName, providerLogo, modelName, canFork, can
         <AssistantRow logo={providerLogo}>
           {status.kind === 'sending'
             ? <Shimmer>正在启动 {providerName}</Shimmer>
-            : <StopCard cause={{ code: status.code, customerMessage: status.customerMessage, unsent: true, canFork: disabled ? undefined : canFork, canChooseFolder, hasReplacement: message.hasReplacement, checkingFolder: message.checkingFolder, inDefaultWorkspace, movingFolder, hasProgress: false, providerName, modelName }} onAction={onNoticeAction} {...progress} />}
+            : <StopCard cause={{
+              ...status, unsent: true, hasProgress: false, providerName, modelName, canChangeModel, canCompact, reloadInComposer,
+              canFork: disabled ? undefined : canFork, canChooseFolder, inDefaultWorkspace, movingFolder,
+              hasReplacement: message.hasReplacement, checkingFolder: message.checkingFolder,
+            }} onAction={onNoticeAction} {...progress} />}
         </AssistantRow>
       )}
     </div>
@@ -274,7 +279,8 @@ export function ConversationPage(props: ConversationPageProps) {
   const changes = useMemo(() => collectChanges(detail?.messages ?? []), [detail?.messages])
   const { provider } = composer
   const modelName = provider.models.find(({ id }) => id === (detail?.modelId ?? composer.selection.modelId))?.name
-  const identity = { providerName: provider.name, providerLogo: provider.logo, modelName }
+  const canChangeModel = provider.models.length > 0
+  const identity = { providerName: provider.name, providerLogo: provider.logo, modelName, canChangeModel, canCompact: !!composer.onCompact }
   const refusedModelId = outgoing?.status.kind === 'blocked' ? outgoing.status.modelId : undefined
   const refusedModelName = refusedModelId && provider.models.find(({ id }) => id === refusedModelId)?.name
   const request = detail?.pendingRequest ?? undefined
@@ -294,6 +300,7 @@ export function ConversationPage(props: ConversationPageProps) {
     return heldIndex === undefined ? { ...controls, onChangeModel: openModelMenu } : controls
   }
   function openModelMenu() {
+    if (!canChangeModel) return
     props.retry?.onChangeModel?.(true)
     setMenu('model')
   }
@@ -301,6 +308,12 @@ export function ConversationPage(props: ConversationPageProps) {
     if (menu === 'model' && next !== menu) props.retry?.onChangeModel?.(false)
     setMenu(next)
   }
+  useEffect(() => {
+    if (menu === 'model' && !canChangeModel) {
+      props.retry?.onChangeModel?.(false)
+      setMenu(null)
+    }
+  }, [menu, canChangeModel, props.retry])
   const questionLog = useMemo(() => mergeQuestionRecords(detail?.messages ?? [], props.questionLog), [detail?.messages, props.questionLog])
   const questionsByTurn = useMemo(() => groupQuestions(questionLog), [questionLog])
   // 补答的卡片也占输入框的位置；又来了要客户处理的事，或者又开始做事了，就先让开。
@@ -310,6 +323,8 @@ export function ConversationPage(props: ConversationPageProps) {
   const lastStop = useMemo(() => ({ lastStopReason, lastStopHasProgress, lastStopRequestSent }), [lastStopReason, lastStopHasProgress, lastStopRequestSent])
   const stable = useStableActions(actions, openModelMenu, setReopenedId)
   const hasEarlier = Boolean(detail?.historyPagination?.hasEarlier)
+  const earlierMessage = earlier === 'failed' ? props.earlierFailure?.customerMessage || '较早的内容读取失败' : undefined
+  const loadEarlier = earlier === 'failed' && props.earlierFailure?.retryable === false ? undefined : actions.onLoadEarlier
   const sentCount = (findLast(detail?.messages ?? [], ({ role }) => role === 'user')?.messageId ?? '') + (outgoing ? `:${outgoing.text}` : '')
   const { away, jumpToLatest } = useTranscriptScroll({
     view,
@@ -368,7 +383,7 @@ export function ConversationPage(props: ConversationPageProps) {
       <ConversationFrame
         header={props.header}
         viewRef={view}
-        aside={hasPanel && panelOpen ? <WorkPanel turns={turns} changes={changes} earlier={hasEarlier ? earlier : undefined} onLoadEarlier={actions.onLoadEarlier} activeTurnId={running || request !== undefined ? detail?.activeTurnId ?? undefined : undefined} questionsByTurn={questionsByTurn} diffs={props.diffs} isSystemOpenable={props.isSystemOpenable} actions={stable} /> : undefined}
+        aside={hasPanel && panelOpen ? <WorkPanel turns={turns} changes={changes} earlier={hasEarlier ? earlier : undefined} earlierMessage={earlierMessage} onLoadEarlier={loadEarlier} activeTurnId={running || request !== undefined ? detail?.activeTurnId ?? undefined : undefined} questionsByTurn={questionsByTurn} diffs={props.diffs} isSystemOpenable={props.isSystemOpenable} actions={stable} /> : undefined}
         actions={<>{hasPanel && <IconButton className="conversation-panel-toggle" icon={panelOpen ? 'panel-left-close' : 'panel-left-open'} iconSize={18} label="文件和过程" aria-expanded={panelOpen} onClick={() => setPanelOpen(!panelOpen)} />}{actions.onNewConversation && <IconButton icon="square-pen" iconSize={18} label="新建对话" onClick={actions.onNewConversation} />}<MoreMenu providerName={provider.name} actions={actions} /></>}
         footer={drawFooter()}
         floating={detail && away && <button type="button" onClick={jumpToLatest}><Icon name="arrow-down" size={16} />回到最新{running && <i />}</button>}
@@ -376,7 +391,7 @@ export function ConversationPage(props: ConversationPageProps) {
         {state.status === 'loading' && <Skeleton />}
         {state.status === 'failed' && <ReadFailed customerMessage={state.customerMessage} onReload={actions.onReload} />}
         {detail && earlier === 'loading' && <div className="conversation-earlier" role="status"><Icon name="loader-circle" size={16} className="conversation-spin" />正在读取较早的内容</div>}
-        {detail && earlier === 'failed' && <div className="conversation-earlier" role="status">较早的内容读取失败<Button variant="quiet" onClick={actions.onLoadEarlier}>重新读取</Button></div>}
+        {detail && earlierMessage && <div className="conversation-earlier" role="status">{earlierMessage}{loadEarlier && <Button variant="quiet" onClick={loadEarlier}>重新读取</Button>}</div>}
         {detail && turns.map(({ turnId, messages }, index) => {
           const latest = index === turns.length - 1 && !outgoing
           return (
@@ -413,7 +428,7 @@ export function ConversationPage(props: ConversationPageProps) {
                 </div>} />
           </div>
         ))}
-        {detail && outgoing && <Outgoing message={outgoing} {...identity} modelName={refusedModelName} canFork={canFork} canChooseFolder={props.header !== undefined} inDefaultWorkspace={detail.projectFolder.isDefaultWorkspace} movingFolder={props.movingFolder} disabled={retryDisabled} retry={props.retry && retryControls(props.retry)} rechargedBalanceLabel={rechargedBalanceLabel} installPercent={installPercent} onResend={actions.onResend} onNoticeAction={stable.onNoticeAction} />}
+        {detail && outgoing && <Outgoing message={outgoing} {...identity} modelName={refusedModelName} canFork={canFork} canChooseFolder={props.header !== undefined} inDefaultWorkspace={detail.projectFolder.isDefaultWorkspace} movingFolder={props.movingFolder} disabled={retryDisabled} retry={props.retry && retryControls(props.retry)} reloadInComposer={!!composer.onReloadModels} rechargedBalanceLabel={rechargedBalanceLabel} installPercent={installPercent} onResend={actions.onResend} onNoticeAction={stable.onNoticeAction} />}
       </ConversationFrame>
       {decision && <UnsentDialog decision={decision} onClose={() => setDecision(undefined)} />}
     </ClockContext>

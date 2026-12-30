@@ -136,6 +136,96 @@ describe('chat projects in the main window', () => {
     }
   })
 
+  it('only restores a draft folder that is still listed, in place and available to this account', async () => {
+    let chosen = ''
+    const f = chatFixture({}, { chooseFolder: async () => chosen, rememberFolders: true })
+    const projects = createChatProjects(f.store, () => account, { dataDirectory: f.root, nativeChat: f.chat })
+    const { siteId, userId } = account
+    const draft = { conversationId: null, text: '  保留这句  ', extras: [{ kind: 'folder', name: '记录' } as const] }
+    const save = async () => {
+      const homeFolderId = take(await f.chat.selectProjectFolder()).folder!.folderId
+      expect(take(await f.chat.saveDraft({ ...draft, owner: { siteId, userId }, homeFolderId })).kept).toBe(true)
+    }
+    const reopen = async (rememberFolders = true) => take(await f.build({ rememberFolders }).listDrafts(projects.resolveDraftFolder))
+    const missing = { homeFolder: null, drafts: [draft] }
+    chosen = path.join(f.root, '记录')
+    await fs.mkdir(chosen)
+    await save()
+    expect(await reopen()).toMatchObject(missing)
+    await startProjectChat(f.chat)
+    await save()
+    expect(await reopen(false)).toMatchObject(missing)
+    const otherSite = f.build({ currentLease: () => ({ ...account, siteId: 'api' }) })
+    expect(take(await otherSite.listDrafts(projects.resolveDraftFolder))).toMatchObject({ drafts: [], homeFolder: null })
+    expect(await reopen()).toMatchObject({ homeFolder: { displayName: '记录' }, drafts: [draft] })
+    await fs.rename(chosen, chosen + '-moved')
+    expect(await reopen()).toMatchObject(missing)
+    await fs.mkdir(chosen)
+    expect(await reopen()).toMatchObject(missing)
+    await fs.rmdir(chosen)
+    await fs.rename(chosen + '-moved', chosen)
+    const { projectId } = take(await projects.listProjects()).items[0]
+    take(await projects.updateProject({ projectId, providerId: 'codex', action: 'remove' }))
+    expect(await reopen()).toMatchObject(missing)
+    expect(f.beginTurn).not.toHaveBeenCalled()
+  })
+
+  it('does not follow a project to a new location or infer a choice from an old draft label', async () => {
+    let chosen = ''
+    const f = chatFixture({}, { chooseFolder: async () => chosen, rememberFolders: true })
+    const projects = createChatProjects(f.store, () => account, { dataDirectory: f.root, nativeChat: f.chat })
+    chosen = path.join(f.root, 'first', '项目')
+    await fs.mkdir(chosen, { recursive: true })
+    await startProjectChat(f.chat)
+    const { projectId } = take(await projects.listProjects()).items[0]
+    const owner = { siteId: account.siteId, userId: account.userId }
+    const draft = { conversationId: null, text: '请整理', extras: [{ kind: 'folder', name: '项目' } as const] }
+    const reopen = async () => take(await f.build().listDrafts(projects.resolveDraftFolder))
+    expect(take(await f.chat.saveDraft({ owner, ...draft })).kept).toBe(true)
+    expect(await reopen()).toMatchObject({ homeFolder: null, drafts: [draft] })
+    const selected = take(await f.chat.selectProjectFolder()).folder!
+    take(await f.chat.saveDraft({ owner, ...draft, homeFolderId: selected.folderId }))
+    chosen = path.join(f.root, 'second', '项目')
+    await fs.mkdir(chosen, { recursive: true })
+    const moved = take(await projects.reselectProjectFolder({ projectId })).folder!
+    expect(await reopen()).toMatchObject({ homeFolder: null, drafts: [draft] })
+    take(await f.chat.saveDraft({ owner, ...draft, homeFolderId: moved.folderId }))
+    const next = f.build()
+    const saved = take(await next.listDrafts(projects.resolveDraftFolder))
+    expect(saved.homeFolder?.folderId).toBeTruthy()
+    // A different draft can be locked. Reading the list again must not use
+    // up a new slot each time and evict the selection shown on the home page.
+    expect(take(await next.listDrafts(projects.resolveDraftFolder)).homeFolder).toEqual(saved.homeFolder)
+    expect(take(await next.hosted.inspectFolder(saved.homeFolder!.folderId)).projectPath).toBe(chosen)
+    expect(saved).not.toHaveProperty('homeDirectoryId')
+    expect(JSON.stringify(saved)).not.toContain('xm-chat-flow')
+    await fs.rename(chosen, chosen + '-changed')
+    await fs.mkdir(chosen)
+    expect(await next.createConversation({ projectFolderId: saved.homeFolder!.folderId, providerId: 'codex', permissionMode: 'ask' })).toMatchObject({ ok: false })
+  })
+
+  it('discards a pending draft lookup when the login changes and keeps the words on project read errors', async () => {
+    let chosen = ''
+    const f = chatFixture({}, { chooseFolder: async () => chosen, rememberFolders: true })
+    chosen = path.join(f.root, '任务')
+    await fs.mkdir(chosen)
+    await startProjectChat(f.chat)
+    const owner = { siteId: account.siteId, userId: account.userId }
+    const draft = { conversationId: null, text: '原话', extras: [{ kind: 'folder', name: '任务' } as const] }
+    const homeFolderId = take(await f.chat.selectProjectFolder()).folder!.folderId
+    take(await f.chat.saveDraft({ owner, ...draft, homeFolderId }))
+    const failed = take(await f.chat.listDrafts(async () => { throw new Error('unreadable') }))
+    expect(failed).toMatchObject({ drafts: [draft], homeFolder: null })
+    const projects = createChatProjects(f.store, () => account, { dataDirectory: f.root, nativeChat: f.chat })
+    const late = await f.chat.listDrafts(async id => {
+      const target = await projects.resolveDraftFolder(id)
+      await f.switchTo({ ...account, userId: 315, sessionRevision: 7 })
+      return target
+    })
+    expect(late).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(take(await f.chat.listDrafts(projects.resolveDraftFolder))).toMatchObject({ drafts: [], homeFolder: null })
+  })
+
   it('opens or starts from a saved project after restart and checks its identity again after a positive status', async () => {
     let chosen = ''
     const openFolder = vi.fn(async (_directory: string) => {})

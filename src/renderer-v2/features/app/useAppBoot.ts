@@ -68,7 +68,7 @@ export function useAppBoot({ native, app, noteStartupCheck, showRouteRestartHint
       }
       const updated = updatedNotice(result.update.currentVersion, result.update.installedRelease)
       if (updated) noteStartupCheck(updated)
-      const settingsSave = settingsSaveNotice(result.capabilities.settingsSaveIssue)
+      const settingsSave = settingsSaveNotice(result.capabilities.settingsSaveIssue, result.platform.platform)
       if (settingsSave) noteStartupCheck(settingsSave)
       const displayCompat = displayCompatNotice(result.capabilities)
       if (displayCompat) noteStartupCheck(displayCompat)

@@ -58,7 +58,8 @@ const curatedCategories: Readonly<Record<string, SkillItemCategory>> = {
   'frontend-design': 'design',
 }
 
-const kindNames: Readonly<Record<ProviderExtensionKind, string>> = { mcp: '连接', plugin: '插件', skill: '技能' }
+const kindNames: Readonly<Record<ProviderExtensionKind, string>> = { mcp: '外部服务（MCP）', plugin: '插件', skill: '技能' }
+const ownServiceSummary = `您自己添加的${kindNames.mcp}`
 // 技能的说明最长一千来字，照全给；只拦不守规矩的超长内容。
 const maximumSummary = 2000
 
@@ -114,6 +115,10 @@ function toInstall(copy: InstalledCopy, nativeSkill: SkillDto | undefined): Skil
   return { ...base, enabled: item.enabled, canToggle, canRemove, ...(note ? { note } : {}) }
 }
 
+export function describeIncompleteList(provider: ActiveProviderId, kind: ProviderExtensionKind): string {
+  return `${skillToolNames[provider]} 的${kindNames[kind]}没有读全`
+}
+
 function readProblems(readings: ToolReadings, tools: InstalledTools): string[] {
   return tools.providers.flatMap((provider) => {
     const reading = readings[provider]
@@ -124,7 +129,7 @@ function readProblems(readings: ToolReadings, tools: InstalledTools): string[] {
       // 没有命令行时插件本来就读不到，不算出错。
       .filter((kind) => !(kind === 'plugin' && !tools.pluginProviders.includes(provider)))
       .filter((kind) => !capabilities[kind].list || (capabilities[kind].unreadScopes?.length ?? 0) > 0)
-      .map((kind) => `${skillToolNames[provider]} 的${kindNames[kind]}没有读全`)
+      .map((kind) => describeIncompleteList(provider, kind))
   })
 }
 
@@ -159,7 +164,7 @@ export function buildSkillsTable(
       const key = `${item.kind}:${identity}`
       const draft = drafts.get(key) ?? {
         key, kind: item.kind, name: item.name, curated: null, copies: [],
-        summary: item.kind === 'mcp' ? '您自己添加的连接' : toSummary(item.description),
+        summary: item.kind === 'mcp' ? ownServiceSummary : toSummary(item.description),
       }
       drafts.set(key, draft)
       if (!draft.summary && item.kind !== 'mcp') draft.summary = toSummary(item.description)
@@ -174,7 +179,7 @@ export function buildSkillsTable(
   // 客户卸掉 Codex 后，自己的连接仍能看。它和其他工具里的同名连接共用一张卡片。
   for (const { name, enabled } of savedCodexConnections) {
     const key = `mcp:${name}`
-    const draft: Draft = drafts.get(key) ?? { key, kind: 'mcp', name, summary: '您自己添加的连接', curated: null, copies: [] }
+    const draft: Draft = drafts.get(key) ?? { key, kind: 'mcp', name, summary: ownServiceSummary, curated: null, copies: [] }
     draft.savedCodexEnabled = enabled
     drafts.set(key, draft)
   }

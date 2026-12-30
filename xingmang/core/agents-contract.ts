@@ -77,11 +77,13 @@ export type AgentSourceId = 'account' | 'official' | 'customer-own-credential'
 
 export interface AgentToolSnapshot {
   readonly id: AgentToolId
-  /** 这台电脑没有适配的桌面版，仍可用对应的命令行版。 */
+  /** 这台电脑没有适配的桌面端，仍可用对应的命令行版。 */
   readonly desktopUnsupported?: true
   readonly status: AgentToolStatus
   readonly sources: readonly AgentSourceId[]
   readonly source: AgentSourceId | null
+  /** 只报主进程已核实的结果，不给界面另一账号的身份。 */
+  readonly usesAnotherAccount?: true
   /** 仅提示客户重新选择来源，不传文件内容。 */
   readonly configIssue?: 'broken' | 'incomplete'
   /** 改过来源或型号时工具还开着，重新打开才生效。 */
@@ -113,7 +115,7 @@ export interface AgentToolInput {
 }
 
 export interface AgentLaunchInput extends AgentToolInput {
-  /** 仅 Codex、Claude Code、DeepSeek 命令行版和 Codex 桌面端，DeepSeek 桌面版只管打开。由主进程按当前账号和对话查项目，不收路径。 */
+  /** 仅 Codex、Claude Code、DeepSeek 命令行版和 Codex 桌面端，DeepSeek 桌面端只管打开。由主进程按当前账号和对话查项目，不收路径。 */
   readonly conversationId?: string
 }
 
@@ -124,6 +126,8 @@ export interface AgentInstallInput {
 export interface AgentSetSourceInput extends AgentToolInput {
   /** 自己填的密钥走 `saveOwnKey`，不在这里选。 */
   readonly source: Exclude<AgentSourceId, 'customer-own-credential'>
+  /** 卡片的快捷切换只适用于仍在用另一账号的工具。 */
+  readonly onlyIfAnotherAccount?: true
 }
 
 export interface AgentSaveOwnKeyInput extends AgentToolInput {
@@ -137,6 +141,8 @@ export interface AgentSetModelInput extends AgentToolInput {
 
 export interface AgentsAccepted {
   readonly accepted: true
+  /** 当前设置已生效，不会再发变更结果。 */
+  readonly noChange?: true
   /** 保存后旧窗口可能仍在使用之前的设置，仅含固定的退出指引。 */
   readonly restartHint?: string
 }
@@ -161,6 +167,8 @@ export type AgentsDomainEvent =
       readonly toolId: AgentToolId
       /** 打开结果要能跟着切页；设置变更的自检结果和退出指引要完整显示。 */
       readonly action?: 'launch' | 'change'
+      /** 打开成功但有账号、工作目录或退出提醒，需要保留这条消息。 */
+      readonly warning?: true
       /** 只在从已有对话打开原版时带上，跟发起的那次匹配。 */
       readonly conversationId?: string
       readonly tone: 'success' | 'problem'
@@ -184,7 +192,7 @@ export interface AgentsDomainService {
   reinstall(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /** 只卸程序，工具的配置和历史对话留在本机。 */
   uninstall(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
-  /** 从对话打开时跟随它的项目。没有指定项目时，桌面版交给系统打开，命令行版在选定的项目文件夹里打开。 */
+  /** 从对话打开时跟随它的项目。没有指定项目时，桌面端交给系统打开，命令行版在选定的项目文件夹里打开。 */
   launch(input: AgentLaunchInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /** 换之前先备份，换不成退回原样。 */
   setSource(input: AgentSetSourceInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>

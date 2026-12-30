@@ -9,7 +9,7 @@ import type { OrderRecord } from '../orders/orders-view'
 import { MethodPicker, PayPanel, type MethodOption } from '../purchase/PurchaseParts'
 import type { Day } from '../records/calendar'
 import { formatMoney, type Currency } from '../records/money'
-import { RecordsFailed, RecordsSkeleton, Working, type RecordsFailure } from '../records/RecordParts'
+import { ReadNotice, RecordsFailed, RecordsSkeleton, Working, type RecordsFailure } from '../records/RecordParts'
 import { SettingsPage } from '../../../app/SettingsDialog'
 import { SettingsSubdialog } from '../SettingsSubdialog'
 import { SettingsHeading } from '../records/SettingsRows'
@@ -46,7 +46,8 @@ export type SubscriptionData =
       subscriptions: ReadonlyArray<CurrentSubscription>
       /** 站点不支持改扣费顺序时是 null，整块不画。 */
       preference: SubscriptionBillingPreference | null
-      preferenceStatus?: 'saving' | 'unverified'
+      preferenceStatus?: 'saving' | 'checking' | 'unverified'
+      preferenceFailure?: string
       recentOrders: ReadonlyArray<OrderRecord>
     }
 
@@ -62,6 +63,7 @@ export interface SubscriptionPageProps {
   /** 正在下单，按钮先不让再点。 */
   paying: boolean
   refreshing?: boolean
+  readFailure?: string
   /** 已确认买成，但列表里还没有这次购买。 */
   missingPurchase?: boolean
   onSelectPlan(id: string): void
@@ -105,11 +107,12 @@ function SubscriptionCard({ subscription, source, today, currency }: { subscript
   )
 }
 
-export function SubscriptionPage({ data, today, quotaCurrency, balance, selectedPlanId, paymentMethodId, paying, refreshing, missingPurchase, onSelectPlan, onSelectPaymentMethod, onPreferenceChange, onPay, onRecharge, onShowOrders, onOpenOrder, onContinuePayment, onRetry }: SubscriptionPageProps) {
+export function SubscriptionPage({ data, today, quotaCurrency, balance, selectedPlanId, paymentMethodId, paying, refreshing, readFailure, missingPurchase, onSelectPlan, onSelectPaymentMethod, onPreferenceChange, onPay, onRecharge, onShowOrders, onOpenOrder, onContinuePayment, onRetry }: SubscriptionPageProps) {
   const [confirming, setConfirming] = useState<{ plan: PlanOption; method: PlanPaymentMethod } | null>(null)
   if (data.status === 'loading') return <SettingsPage section="subscription"><RecordsSkeleton rows={8} /></SettingsPage>
   if (data.status === 'failed') return <SettingsPage section="subscription"><RecordsFailed message={data.message} onRetry={onRetry} /></SettingsPage>
-  const { plans, subscriptions, preference, preferenceStatus, recentOrders } = data
+  const { plans, subscriptions, preference, preferenceStatus, preferenceFailure, recentOrders } = data
+  const checking = preferenceStatus === 'checking'
   const confirmed = preferenceStatus ? null : preference
   const current = subscriptions.map((subscription) => <SubscriptionCard key={subscription.id} subscription={subscription} source={describeChargeSource(subscription, subscriptions, confirmed, today)} today={today} currency={quotaCurrency} />)
   const chosenPreference = billingPreferences.find(({ value }) => value === preference)
@@ -120,14 +123,18 @@ export function SubscriptionPage({ data, today, quotaCurrency, balance, selected
           <SettingsHeading>扣费顺序</SettingsHeading>
           <div className="rec-card plan-preference">
             <span role="status">
-              {preferenceStatus === 'unverified'
-                ? <>还没核实，暂显示上次设置 <Button small onClick={onRetry}>重新核对</Button></>
+              {checking || preferenceStatus === 'unverified'
+                ? <>
+                    <span>还没核实，暂显示上次设置。{!checking && preferenceFailure}</span>
+                    <Button small disabled={checking} onClick={onRetry}>{checking ? '正在核对' : '重新核对'}</Button>
+                  </>
                 : preferenceStatus === 'saving' ? '正在保存扣费顺序' : chosenPreference?.description}
             </span>
             <Segmented label="扣费顺序" options={billingPreferences} value={preference} onChange={onPreferenceChange} />
           </div>
         </>
       )}
+      <ReadNotice message={readFailure} onRetry={onRetry} />
       <RecentOrders title="订阅记录" orders={recentOrders} today={today} onShowAll={onShowOrders} onOpenOrder={onOpenOrder} onContinuePayment={onContinuePayment} />
     </>
   )

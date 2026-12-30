@@ -79,6 +79,21 @@ export function quotePosixArgument(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`
 }
 
+export const cliNotificationScopeVariable = 'XINGMANG_CLI_NOTIFICATION_SCOPE'
+
+export function isCliNotificationScope(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{32}$/.test(value)
+}
+
+// 登录 shell 或已在运行的终端服务可能带着上次打开的标记。只在一次性脚本里交给这次 CLI，
+// 不让终端服务记住它。null 表示这次没有来源，undefined 表示其他用途的启动脚本。
+export function buildCliNotificationScopeLines(scope: string | null | undefined): string[] {
+  if (scope === undefined) return []
+  return [isCliNotificationScope(scope)
+    ? `export ${cliNotificationScopeVariable}=${quotePosixArgument(scope)}`
+    : `unset ${cliNotificationScopeVariable}`]
+}
+
 /** Records what was just written, so a later removal can tell it apart from a replacement. */
 export async function captureLauncherIdentity(directory: string, launcherPath: string): Promise<LauncherIdentity> {
   const [directoryStats, launcherStats] = await Promise.all([

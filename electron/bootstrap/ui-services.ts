@@ -4,8 +4,9 @@ import type { AccountWorkGate } from '../account-work-gate'
 import { createBillingAdapter, type BillingAdapterOptions } from '../adapters/billing'
 import { createBillingPaymentStore } from '../adapters/billing-payment-store'
 import type { InvoicePortalWindowController } from '../invoice-portal-window'
+import type { UiScaleShortcut } from '../ipc-contract'
 import { resolveActiveUiMode, type PackageUi, type PackageUiMetadata } from '../package-ui'
-import type { NativeChatHoldUntil } from '../native-chat/service'
+import type { NativeChatHoldUntil, NativeChatService } from '../native-chat/service'
 import { createNativeChatIndexStore } from '../native-chat/service-index'
 import { createPaymentOrderProgressReader } from '../payment-status-reader'
 import type { PaymentWindowController, PaymentWindowTerminalEvent } from '../payment-window'
@@ -102,7 +103,7 @@ export type UiAccountBalanceSnapshot = Parameters<NonNullable<BillingAdapterOpti
 
 /** 原生对话服务里宿主要叫的那几样（native-chat/service.ts）。 */
 export interface UiChatHost {
-  readonly service: ChatDomainService
+  readonly service: ChatDomainService & Pick<NativeChatService, 'listDrafts'>
   getActiveTurnCount(): number
   /** 新消息先不收，确定没发出去；在回复的照常。accountSwitched 会放开；给 `released` 的只有叫返回的那个才放开。 */
   holdNewTurns(until?: NativeChatHoldUntil): () => void
@@ -133,6 +134,7 @@ export interface UiServicesHostOptions {
   readonly invoicePortalWindow?: Pick<InvoicePortalWindowController, 'open'>
   readonly hiddenPaymentMethods?: () => Promise<readonly string[]>
   readonly onAccountBalance: (balance: UiAccountBalanceSnapshot) => void
+  readonly onAccountSubscription?: BillingAdapterOptions['onSubscriptionRead']
   readonly onRendererActivity: (activity: UiWindowActivity) => void
   readonly relaunchApp: () => Promise<boolean>
   /** 上次的登录在等网络时马上再试一次；没有在等的不做。 */
@@ -160,6 +162,7 @@ export interface UiServicesHost {
   onThemeChanged(theme: 'light' | 'dark'): void
   /** 托盘、系统通知点了要打开某一页。界面没在时由调用的一方等它回来再发。 */
   requestPage(page: UiRequestedPage, source?: 'notification'): void
+  requestUiScale(shortcut: UiScaleShortcut): void
   notificationAccountMismatch(): void
   onOnline(): void
   /** 换了线路要重开工具、Codex 的对话太大：可能有新的话要告诉客户。 */
@@ -390,6 +393,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       attachWindow: noOpUnsubscribe,
       onThemeChanged: noOpUnsubscribe,
       requestPage: noOpUnsubscribe,
+      requestUiScale: noOpUnsubscribe,
       notificationAccountMismatch: noOpUnsubscribe,
       onOnline: noOpUnsubscribe,
       onToolNotice: noOpUnsubscribe,
@@ -478,6 +482,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
       chat?.onSiteAnswered()
       options.onAccountBalance(balance)
     },
+    onSubscriptionRead: options.onAccountSubscription,
     payments: {
       store: createBillingPaymentStore(path.join(options.userDataDirectory, 'billing-payments')),
       readStatus: async (tradeNo) => {
@@ -611,6 +616,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     billing: billingAdapter.service,
     chat: chat ? {
       ...chat.service,
+      listDrafts: () => chat.service.listDrafts(projects?.resolveDraftFolder),
       createConversation: input => 'projectId' in input
         ? projects?.createConversation(input) ?? unsupportedResult()
         : chat.service.createConversation(input),
@@ -786,6 +792,9 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     },
     requestPage(page, source) {
       emitWindowEvent({ type: 'page-requested', page, ...(source && { source }) })
+    },
+    requestUiScale(shortcut) {
+      emitWindowEvent({ type: 'scale-requested', shortcut })
     },
     notificationAccountMismatch() {
       emitWindowEvent({ type: 'notification-account-mismatch' })

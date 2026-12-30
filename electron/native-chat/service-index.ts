@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { resolveRelocatedPath } from '../relocated-folders'
 import {
@@ -6,7 +7,7 @@ import {
 } from '../safe-local-data'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import {
-  decodeNativeChatIndex, encodeNativeChatIndex, NativeChatIndexError, nativeChatIndexLimits,
+  decodeNativeChatIndex, encodeNativeChatIndex, isDamagedNativeChatBackup, NativeChatIndexError, nativeChatIndexLimits,
 } from './service-index-codec'
 import { tidyNativeChatIndex } from './service-index-tidy'
 import type { NativeChatIndex, NativeChatIndexStore } from './service-model'
@@ -76,23 +77,31 @@ async function restore(file: string, previous: string | null, replacement: strin
 async function commit(file: string, owner: Owner, previous: string | null, next: string): Promise<void> {
   const backup = file + '.bak'
   const older = await readFile(backup)
-  if (older !== null) {
-    if (previous === null) throw new NativeChatIndexError('changed')
-    decodeNativeChatIndex(owner, older)
-  }
+  if (older !== null && previous === null) throw new NativeChatIndexError('changed')
   assertPrivatePath(file)
   ensureSafeDataDirectory(path.dirname(file), label)
-  let backedUp = false
+  let restoreBackup = false
   let replaced = false
   try {
     if (previous !== null && older !== previous) {
+      const damaged = older !== null && isDamagedNativeChatBackup(owner, older)
+      if (damaged) {
+        const kept = backup + '.unreadable-' + randomUUID()
+        await renameWithTransientRetry(backup, kept, () => {
+          assertSnapshot(file, previous)
+          assertSnapshot(backup, older)
+          assertSnapshot(kept, null)
+        })
+      }
       await writeAtomicSafeUtf8File(backup, previous, label, {
         beforeReplace() {
           assertSnapshot(file, previous)
-          assertSnapshot(backup, older)
+          assertSnapshot(backup, damaged ? null : older)
         },
       })
-      backedUp = true
+      // A repaired backup is already the verified primary. Never roll it
+      // back to damaged (and possibly non-UTF-8) bytes from the file kept aside.
+      restoreBackup = !damaged
     }
     // Preferences and receipts share one atomic publication point. The
     // backup must hold the verified preimage before this rename can proceed.
@@ -106,7 +115,7 @@ async function commit(file: string, owner: Owner, previous: string | null, next:
     assertSnapshot(file, next)
   } catch (error) {
     if (replaced) await restore(file, previous, next)
-    if (backedUp && previous !== null) await restore(backup, older, previous)
+    if (restoreBackup && previous !== null) await restore(backup, older, previous)
     throw error
   }
 }

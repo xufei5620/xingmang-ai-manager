@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as images from '../ai-asset-store'
 import { publishGenerationResult, stashGenerationResult } from '../generation-results'
 import { brokenPng, canvasFixture, plainVideo, removeCanvasFixtures, solidPng } from './canvas-fixture.test-support'
 import { buildAssetTitle, createCanvasLibrary, libraryFormat } from './canvas-library'
@@ -49,6 +50,79 @@ describe('canvas library', () => {
     expect(fs.existsSync(path.join(fixture.account(), 'stash', 'v1', projectId))).toBe(true)
     const left = fs.readdirSync(path.join(fixture.account(), 'stash'), { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
     expect(left).toEqual([])
+  })
+
+  it('keeps the first paid picture even when its dimensions cannot be measured', async () => {
+    const { folder, library, projectId } = await opened()
+    const bytes = await solidPng(30, 20)
+    const key = { projectId, requestId: randomUUID() }
+    const { objectId } = await folder.change(async (root) => publishGenerationResult(
+      { owner: folder.owner, userData: folder.userData, assertCurrent: folder.assertCurrent }, root, key, await stashGenerationResult(root, key, bytes, folder.assertCurrent),
+    ))
+    const inspect = vi.spyOn(images, 'inspectAiImage').mockReturnValueOnce({ mimeType: 'image/png', extension: 'png' })
+    try {
+      const picture = await library.read(folder, objectId)
+      const saved = await library.register(folder, picture, { title: '第一张', origin: 'generated' })
+      expect((await createCanvasLibrary().list(folder, undefined, 9)).assets).toEqual([saved])
+      expect(picture).toMatchObject({ width: 1, height: 1, bytes })
+      expect(saved).toMatchObject({ assetId: objectId, width: 1, height: 1 })
+      // Pixel limits for editing must still see the real dimensions, even above the list limit.
+      inspect.mockReturnValueOnce({ mimeType: 'image/png', extension: 'png', width: 100_001, height: 4096 })
+      expect(await library.read(folder, objectId)).toMatchObject({ width: 100_001, height: 4096 })
+    } finally {
+      inspect.mockRestore()
+    }
+  })
+
+  it('keeps the newest picture and truncates only the display name at 120 code points', async () => {
+    const { fixture, folder, library, projectId } = await opened()
+    const previous = await library.add(folder, projectId, await solidPng(10, 10), { title: '原图', origin: 'local' })
+    const prefix = '图'.repeat(119) + '🌌'
+    const asset = { assetId: randomUUID(), width: 100_000, height: 1 }
+    const saved = await library.register(folder, asset, { title: '新图', origin: 'generated', modelName: prefix + '完整版' })
+    const file = path.join(fixture.account(), 'projects', 'v1', 'library.json')
+    expect(libraryFormat.read(fs.readFileSync(file, 'utf8')).state).toBe('ready')
+    expect(saved).toMatchObject({ ...asset, modelName: prefix })
+    expect((await library.list(folder, undefined, 9)).assets).toEqual([saved, previous])
+    expect(await library.describe(folder, asset.assetId)).toEqual(saved)
+  })
+
+  it('never lets an invalid size or empty model name poison the next save', async () => {
+    const { fixture, folder, library } = await opened()
+    const saved = []
+    for (const [width, height] of [[0, 0], [-1, 40], [300, 1.5], [100_001, 10], [NaN, Infinity]]) {
+      const entry = await library.register(folder, { assetId: randomUUID(), width, height }, { title: '图', origin: 'generated', modelName: '' })
+      saved.unshift(entry)
+      expect(entry).not.toHaveProperty('modelName')
+      expect(entry).toMatchObject({ width: 1, height: 1 })
+    }
+    expect((await library.list(folder, undefined, 9)).assets).toEqual(saved)
+    expect(fs.readdirSync(path.join(fixture.account(), 'projects', 'v1')).filter((name) => name.includes('.damaged-'))).toEqual([])
+  })
+
+  it('recovers only known bad display fields from old lists before falling back to a stale backup', async () => {
+    const { fixture, folder, library, projectId } = await opened()
+    const previous = await library.add(folder, projectId, await solidPng(10, 10), { title: '旧图', origin: 'local' })
+    const newest = await library.add(folder, projectId, await solidPng(20, 10), { title: '新图', origin: 'generated' })
+    const file = path.join(fixture.account(), 'projects', 'v1', 'library.json')
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const bad = { ...data.assets[0], width: 0, height: 0, modelName: '模'.repeat(128) }
+    const original = JSON.stringify({ ...data, assets: [bad, data.assets[1]] })
+    fs.writeFileSync(file, original)
+    expect(libraryFormat.read(original).state).toBe('damaged')
+    const fixed = { ...newest, width: 1, height: 1, modelName: '模'.repeat(120) }
+    expect((await library.list(folder, undefined, 9)).assets).toEqual([fixed, previous])
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+    await library.setRemoved(folder, previous.assetId, true)
+    expect(libraryFormat.read(fs.readFileSync(file, 'utf8')).state).toBe('ready')
+    expect((await library.list(folder, undefined, 9)).assets).toEqual([fixed])
+    const kept = fs.readdirSync(path.dirname(file)).filter((name) => name.startsWith('library.damaged-'))
+    expect(kept).toHaveLength(1)
+    expect(fs.readFileSync(path.join(path.dirname(file), kept[0]), 'utf8')).toBe(original)
+    for (const invalid of [{ ...bad, assetId: '../x' }, { ...bad, extra: 'x' }, { ...bad, assetId: previous.assetId }]) {
+      fs.writeFileSync(file, JSON.stringify({ ...data, assets: [invalid, data.assets[1]] }))
+      expect((await library.list(folder, undefined, 9)).assets).toEqual([previous])
+    }
   })
 
   it('pages through the newest first and hides what was put away', async () => {

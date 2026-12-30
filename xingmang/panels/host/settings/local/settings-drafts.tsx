@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from 'react'
-import { useUnsavedText, type DraftEditor } from '../../../pages/shared/unsaved-text'
+import { useDraftWarnings, type DraftEditor } from '../../../pages/shared/unsaved-text'
 
 // 待补写的是已保存的那一稿。换设置页要保留，编辑或取消新草稿也不应把它清掉。
 type DraftName = 'instructions' | 'instructions-retry' | 'display-name'
@@ -10,10 +10,16 @@ interface Draft {
 
 type Drafts = Readonly<Partial<Record<DraftName, Draft>>>
 
+interface PendingSave {
+  readonly draft: Draft | undefined
+  readonly label: string
+}
+
 interface SettingsDraftState {
   readonly drafts: Drafts
   readonly editor: DraftEditor | null
   update(change: (current: Drafts) => Drafts): void
+  trackSave(save: PendingSave): () => void
 }
 
 interface SettingsDraftsProps {
@@ -22,32 +28,47 @@ interface SettingsDraftsProps {
   onResumeInstructions?(): void
 }
 
-const DraftContext = createContext<SettingsDraftState>({ drafts: {}, editor: null, update: () => undefined })
+const DraftContext = createContext<SettingsDraftState>({ drafts: {}, editor: null, update: () => undefined, trackSave: () => () => undefined })
 
-/** 改到一半去看别的页，回来还在。设置关掉、换了人就没了；字多的那一样给个名字，关之前先问一句。 */
+/** 换设置页时保留草稿，离开设置前把会丢失的几项一起问清楚。 */
 export function SettingsDrafts({ children, onEditingChange, onResumeInstructions }: SettingsDraftsProps) {
   const [drafts, setDrafts] = useState<Drafts>({})
   const [editor, setEditor] = useState<DraftEditor | null>(null)
-  const unsaved = Object.values(drafts).find((draft) => draft?.unsaved !== undefined)
+  // 换页会卸载编辑器，提交仍在继续。回来后改的即使同名同字，也要算新的一稿。
+  const [pending, setPending] = useState<readonly PendingSave[]>([])
+  const names = Object.values(drafts)
+    .filter((draft) => !pending.some((save) => save.draft === draft))
+    .flatMap((draft) => draft?.unsaved ?? [])
   // 修改过程中可能暂时和原文一样，等客户关掉或保存编辑框再结束这次确认。
-  const instructions = editor !== null || (unsaved !== undefined && unsaved === drafts.instructions)
-  useUnsavedText(instructions ? '自定义指令' : unsaved?.unsaved ?? '', unsaved !== undefined || editor !== null, false, instructions ? setEditor : undefined)
+  const instructions = editor !== null || drafts.instructions?.unsaved !== undefined
+  if (editor && drafts.instructions?.unsaved === undefined) names.unshift('自定义指令')
+  const unsaved = names.join('、')
+  const saving = [...new Set(pending.map((save) => save.label))].join('、')
+  useDraftWarnings(unsaved, saving, instructions ? setEditor : undefined)
   useLayoutEffect(() => {
     if (editor) onResumeInstructions?.()
   }, [editor, onResumeInstructions])
   // 切到设置里的别页也还在编辑。外壳只需要知道是不是该等，不需要拿走草稿。
-  const editing = drafts['display-name'] !== undefined || unsaved !== undefined
+  const editing = drafts['display-name'] !== undefined || !!unsaved || !!saving
   useLayoutEffect(() => {
     if (!editing || !onEditingChange) return
     onEditingChange(true)
     return () => onEditingChange(false)
   }, [editing, onEditingChange])
-  const value = useMemo(() => ({ drafts, editor, update: setDrafts }), [drafts, editor])
+  const value = useMemo<SettingsDraftState>(() => ({
+    drafts,
+    editor,
+    update: setDrafts,
+    trackSave(save) {
+      setPending((current) => [...current, save])
+      return () => setPending((current) => current.filter((entry) => entry !== save))
+    },
+  }), [drafts, editor])
   return <DraftContext value={value}>{children}</DraftContext>
 }
 
-export function useSettingsDraft(name: DraftName): [string | undefined, (draft: string | undefined, unsaved?: string) => void, DraftEditor | null] {
-  const { drafts, editor, update } = useContext(DraftContext)
+export function useSettingsDraft(name: DraftName) {
+  const { drafts, editor, update, trackSave } = useContext(DraftContext)
   const draft = drafts[name]
   const change = useCallback((text: string | undefined, unsaved?: string) => {
     update((current) => {
@@ -58,5 +79,5 @@ export function useSettingsDraft(name: DraftName): [string | undefined, (draft: 
       return { ...current, [name]: text === undefined ? undefined : { text, unsaved } }
     })
   }, [name, draft, update])
-  return [draft?.text, change, name === 'instructions' ? editor : null]
+  return [draft?.text, change, editor, (label: string) => trackSave({ draft, label })] as const
 }

@@ -114,6 +114,21 @@ describe('system scan service', () => {
     })
   })
 
+  it('uses local installation probes for the skills list even without a cached system scan', async () => {
+    const network = vi.fn<typeof fetch>()
+    const resolveCliInstallation = vi.fn(async () => null)
+    const { service, inspectCodexDesktop } = createService({
+      networkLocationFetch: network, registryFetch: network, resolveCliInstallation,
+    }, vi.fn(async () => ({ ...desktopMissing, installed: true })))
+    await expect(service.inspectExtensionTools()).resolves.toEqual({ commandLine: [], codexDesktop: true })
+    expect(inspectCodexDesktop).toHaveBeenCalledExactlyOnceWith({ localOnly: true })
+    for (const provider of ['claude', 'codex', 'grok']) {
+      expect(resolveCliInstallation).toHaveBeenCalledWith(provider, expect.objectContaining({ readOnly: true }))
+    }
+    expect(resolveCliInstallation).toHaveBeenCalledTimes(3)
+    expect(network).not.toHaveBeenCalled()
+  })
+
   it('checks the Codex setup with the desktop probe it was given', async () => {
     const desktop: DesktopAppStatus = { ...desktopMissing, installed: true, version: '26.1.0', path: '/Applications/Codex.app' }
     const inspectCodexDesktop = vi.fn(async () => desktop)

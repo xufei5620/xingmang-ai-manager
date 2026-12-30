@@ -28,6 +28,16 @@ function record(change: Partial<CompanionRunRecord>): CompanionRunRecord {
 }
 
 describe('automation messages', () => {
+  it('distinguishes key and subscription quota failures in task results', () => {
+    expect(buildAutomationMessages({ runs: [
+      run({ status: 'failed', failureReason: 'chat-allowance-limit' }),
+      run({ runId: 'r2', status: 'failed', failureReason: 'subscription-limit' }),
+    ] })).toMatchObject([
+      { category: 'task', detail: '对话密钥额度不足，任务未完成' },
+      { category: 'task', detail: '订阅额度暂不可用，任务未完成' },
+    ])
+  })
+
   it('distinguishes a model failure from an empty balance in the task result', () => {
     expect(buildAutomationMessages({ runs: [
       run({ status: 'failed', failureReason: 'model-unavailable' }),

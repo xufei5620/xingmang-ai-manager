@@ -26,7 +26,12 @@ function block(label: string, selector: string, aliases?: string): Setting {
 const pageAliases: Partial<Record<SettingsSectionId, string>> = {
   'api-keys': '已创建 接入信息 接口地址 启用 复制 改额度 删除 更多',
   privacy: '运行日志',
+  network: '代理',
 }
+
+const privacyControls = [
+  row('隐私'), row('自动发送错误报告', '错误上报', 'sendErrorReports'), row('匿名使用统计', undefined, 'shareUsageStatistics'),
+]
 
 // 只收固定的设置名，不拿客户的对话、账号资料、文件名或订单做索引。子选项指向所属的控件，不代客户点它。
 const items: Record<SettingsSectionId, readonly Setting[]> = {
@@ -50,7 +55,7 @@ const items: Record<SettingsSectionId, readonly Setting[]> = {
     block('当前额度', '.plan-current', '到期'), block('选择套餐', '#plan-title', '购买套餐'),
     block('支付方式', '#purchase-method', '付款方式 余额支付'),
     block('有效期至', '.purchase-pay', '立即支付'),
-    block('扣费顺序', '.plan-preference', '优先使用订阅 优先使用余额 仅使用订阅 仅使用余额'),
+    block('扣费顺序', '.plan-preference', '扣费方式 优先使用订阅 优先使用余额 仅使用订阅 仅使用余额'),
     block('订阅记录', '.rec-section'),
   ],
   usage: [
@@ -101,8 +106,9 @@ const items: Record<SettingsSectionId, readonly Setting[]> = {
     row('显示'), row('减少动画', '动效'), row('增强对比度', '高对比度', 'highContrast'), row('硬件加速', '黑屏 花屏 显卡'),
   ],
   shortcuts: [
-    row('快捷键', '键盘'), row('新建对话', 'Ctrl+N ⌘N'), row('搜索页面、设置和对话', 'Ctrl+K ⌘K'),
-    row('打开设置', 'Ctrl+, ⌘,'), row('帮助与客服', 'F1'), row('关闭弹窗', 'Esc'),
+    // 搜索会去掉空格，界面上的「Ctrl K」要按 CtrlK 收录，同时保留带加号的写法。
+    row('快捷键', '键盘'), row('新建对话', 'CtrlN Ctrl+N ⌘N'), row('搜索页面、设置和对话', 'CtrlK Ctrl+K ⌘K'),
+    row('打开设置', 'Ctrl, Ctrl+, ⌘,'), row('帮助与客服', 'F1'), row('关闭弹窗', 'Esc'),
   ],
   network: [
     row('网络'), row('线路', '自动 线路1 线路2 切换线路'), row('切换线路后提醒重启工具'),
@@ -111,8 +117,7 @@ const items: Record<SettingsSectionId, readonly Setting[]> = {
   privacy: [
     block('占用空间', '.settings-storage', '作品 对话 备份与日志 清理 可清理'),
     row('素材文件夹', '更换文件夹 找回原文件夹 重复的旧副本', 'storage'),
-    row('备份与迁移'), row('工具配置备份', '查看备份 恢复备份'), row('隐私'),
-    row('自动发送错误报告', '错误上报', 'sendErrorReports'), row('匿名使用统计', undefined, 'shareUsageStatistics'),
+    row('备份与迁移'), row('工具配置备份', '查看备份 恢复备份'), ...privacyControls,
     row('运行日志', '查看运行日志'),
   ],
   updates: [
@@ -144,8 +149,9 @@ export function matchSettingTargets(features: OpenFeatures, query: string, unava
   for (const section of settingsSectionIds) {
     if (!isSettingsSectionOpen(section, features) || (only && !only.has(section))) continue
     const { label } = settingsSections[section]
-    const page = block(label, '.xm-settings-header h1', pageAliases[section])
-    const targets = [page, ...items[section]]
+    const privacyOnly = section === 'privacy' && !available('deviceData')
+    const page = block(label, '.xm-settings-header h1', privacyOnly ? undefined : pageAliases[section])
+    const targets = privacyOnly ? [page, ...privacyControls, row('隐私政策')] : [page, ...items[section]]
     if (section === 'usage') targets.push(...usageSearchOptions(available('supportsConversations')))
     for (const item of targets) {
       if (item.requires && !available(item.requires)) continue

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { CompanionDetail, CompanionDomainEvent, CompanionDomainService, CompanionDraft } from '../../../core/companion-contract'
-import { allowedDraft, newsSetupBot, overview, reviewDraft, salesDoneBot, tidyBot } from '../../fixtures/bots'
+import { allowedDraft, newsSetupBot, overview, reviewDraft, salesDoneBot, salesNewFilesBot, tidyBot } from '../../fixtures/bots'
 import type { ToastMessage } from '../../ui/Toast'
 import { createBotsController } from './bots-controller'
 import { createMemoryUndo } from './memory-undo'
@@ -67,6 +67,40 @@ function shownBot(controller: ReturnType<typeof setUp>['controller']): Companion
 }
 
 describe('createBotsController', () => {
+  it('limits the decision to the files shown at the click even when the next listing arrives first', async () => {
+    const { companionId, newFiles } = salesNewFilesBot
+    const shown = { ...salesNewFilesBot, newFiles: newFiles.slice(0, 1) }
+    const { actions, calls, emit } = await openBot(shown, { decideNewFiles: () => ok(salesDoneBot) })
+    const decision = actions.onDecideNewFiles(shown, 'allow')
+    emit({ type: 'companion-changed', sessionRevision: 1, detail: salesNewFilesBot })
+    await decision
+    expect(calls).toEqual([['decideNewFiles', { companionId, fileIds: [newFiles[0]!.fileId], decision: 'allow' }]])
+  })
+
+  it('opens one custom picker and never replays a run or the old selection against its replacement', async () => {
+    const id = salesDoneBot.companionId
+    const folder = { folderId: 'new', displayName: '新销售表', allowed: true }
+    const files = salesDoneBot.files.map((file) => ({ ...file, selected: false }))
+    const replacement = { ...salesDoneBot, folder, files }
+    const { actions, calls, controller } = await openBot(salesDoneBot, {
+      updateSettings: async () => { await settle(); return ok(replacement) },
+      runNow: () => ok(salesDoneBot),
+      continueRun: () => ok(salesDoneBot),
+    })
+    await Promise.all([
+      actions.onChangeSettings(id, { chooseFolder: true }),
+      actions.onChangeSettings(id, { chooseFolder: true }),
+      actions.onChangeSettings(id, { folderId: salesDoneBot.folder!.folderId, selectedFileIds: [files[0]!.fileId] }),
+      actions.onRun(id),
+      actions.onContinue(id),
+    ])
+    expect(calls).toEqual([['updateSettings', { companionId: id, chooseFolder: true }]])
+    expect(shownBot(controller)).toEqual(replacement)
+    expect(await actions.onChangeSettings(id, { folderId: salesDoneBot.folder!.folderId, selectedFileIds: [files[0]!.fileId] })).toBe(false)
+    await actions.onChangeSettings(id, { folderId: folder.folderId, selectedFileIds: [files[1]!.fileId] })
+    expect(calls[1]).toEqual(['updateSettings', { companionId: id, folderId: 'new', selectedFileIds: [files[1]!.fileId] }])
+  })
+
   it('never queues paid work for a folder the customer has not seen yet', async () => {
     const { actions, names } = await openBot(tidyBot, {
       chooseTidyFolder: async () => { await settle(); return ok({ ...tidyBot, folder: { folderId: 'next', displayName: '新文件夹', allowed: true } }) },
@@ -776,6 +810,20 @@ describe('createBotsController', () => {
     const { controller, actions } = await openDraft(allowedDraft, { discardDraft: () => ok({ useSavedRequest: true }) })
     await actions.onDiscardDraft()
     expect(controller.getState().view).toEqual({ page: 'create', draft: null })
+  })
+
+  it('keeps the model list when its event beats the reply for the open Bot', async () => {
+    let finish!: (result: unknown) => void
+    const { controller, actions, emit, names } = setUp({
+      getCompanion: () => new Promise((resolve) => { finish = resolve }),
+    })
+    const opening = actions.onOpenBot(salesDoneBot.companionId)
+    emit({ type: 'companion-changed', sessionRevision: 1, detail: salesDoneBot })
+    emit({ type: 'companion-changed', sessionRevision: 1, detail: { ...newsSetupBot, aiOptions: [] } })
+    finish(ok({ ...salesDoneBot, aiOptions: [] }))
+    await opening
+    expect(shownBot(controller)).toEqual(salesDoneBot)
+    expect(names()).toEqual(['getCompanion'])
   })
 
   it('does not jump back to a bot opened before another one', async () => {

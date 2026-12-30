@@ -537,6 +537,58 @@ export interface ExternalToolKeyFollowResult extends ExternalToolConfigSaveResul
 }
 
 /**
+ * 1.0 确认换号：先锁定同一地址和旧密钥的所有型号，两版都核对完才一起提交。
+ * 不能像同账号换密钥那样跳过不支持的型号，否则它们仍然会用上一个账号。
+ */
+export async function switchWorkBuddyAccount(
+  platform: ExternalToolPlatform,
+  rootsInput: ExternalToolPathRoots,
+  change: { baseUrl: string; from: string; to: string; nextBaseUrl: string; model: string | null },
+  verify: (models: readonly string[]) => Promise<void>,
+  assertCurrent: () => void,
+): Promise<ExternalToolConfigSaveResult> {
+  const next = normalizedOptions('workbuddy', { baseUrl: change.nextBaseUrl, apiKey: change.to })
+  if (!next.apiKey || !change.model) configError('在切换账号前已变化')
+  const from = change.baseUrl.replace(/\/+$/, '')
+  const files = workBuddyEditionRoots(rootsInput).map((roots) => readExternalToolFiles('workbuddy', platform, roots))
+  const models = new Set<string>()
+  const plans = files.map(({ target }) => {
+    const current = parseConfig('workbuddy', target.content)
+    const prefix = Array.isArray(current) ? [] : ['models']
+    const allowed = Array.isArray(current) ? undefined : stringArray(current.availableModels, 'availableModels')
+    let selected = false
+    const edits: ConfigEdit[] = []
+    for (const [index, record] of workBuddyModels(current).entries()) {
+      if (typeof record.url !== 'string' || record.url.replace(/\/+$/, '') !== `${from}/chat/completions` || record.apiKey !== change.from) continue
+      const model = String(record.id)
+      if (model === change.model && (!allowed?.length || allowed.includes(model))) selected = true
+      models.add(model)
+      edits.push({ path: [...prefix, index, 'apiKey'], value: next.apiKey })
+      if (from !== next.baseUrl) edits.push({ path: [...prefix, index, 'url'], value: `${next.baseUrl}/chat/completions` })
+    }
+    if (!selected) configError('在切换账号前已变化')
+    return { path: target.path, content: applyConfigEdits(target.content, edits, true) }
+  })
+  await verify([...models])
+  assertCurrent()
+  const snapshots = files.flatMap((entry) => entry.snapshots)
+  for (const snapshot of snapshots) {
+    if (readSafeUtf8FileSync(snapshot.path, '外部客户端配置', MAX_EXTERNAL_CONFIG_BYTES) !== snapshot.content) configError('在切换账号前已变化')
+  }
+  // 两份都是由固定目录名解析出来的 models.json。一个事务中第二份失败时也要撤回第一份，不能覆盖用户刚写的内容。
+  const configRoot = files.length > 1 ? rootsInput.userHome : files[0].configRoot
+  const saved = commitExternalToolFiles({ ...files[0], configRoot, snapshots }, plans, {
+    beforeReplace: assertCurrent,
+    beforeRollback(plan) {
+      if (!('content' in plan) || readSafeUtf8FileSync(plan.path, '外部客户端配置', MAX_EXTERNAL_CONFIG_BYTES) !== plan.content) {
+        throw new Error('WorkBuddy 配置已变化，未覆盖外部改动')
+      }
+    },
+  })
+  return { ...saved, path: files[0].target.path }
+}
+
+/**
  * 换 Key（#1113）：星芒替某个工具换了 Key，借它那把的 WorkBuddy、OpenCode 跟着换，只把星芒替当前账号写的
  * 那几处 Key 从 from 换成 to，地址、型号、协议都不动，规矩同 followExternalToolRoute。WorkBuddy 是地址为
  * baseUrl、Key 是 from、型号在 offered（新 Key 能用的型号）里的每一条：WorkBuddy 每条各带各的 Key，新 Key 不认的
@@ -655,6 +707,7 @@ function commitExternalToolFiles(
   // 所有格式校验均先于目录创建及事务，拒绝配置时不产生文件副作用。
   ensureSafeDataDirectory(files.configRoot, '外部客户端配置目录')
   const saved = executeFilePlans(plans, {
+    beforeRollback: hooks.beforeRollback,
     beforeReplace(filePath, index) {
       hooks.beforeReplace?.(filePath, index)
       // 一次改两个文件时，排在前面的那个已经换成了这次写的内容，拿它比，不拿读出来时的。

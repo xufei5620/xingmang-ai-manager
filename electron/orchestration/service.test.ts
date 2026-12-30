@@ -1910,6 +1910,32 @@ describe('teamwork interruptions', () => {
     expect(done.entries.at(-1)).toMatchObject({ kind: 'notice', text: expect.stringContaining('完全退出 Codex') })
   })
 
+  it('keeps the fallback summary and names the subscription limit without resending', async () => {
+    const world = create(behaveWell(plan({ title: '甲' }), { summary: (turn) => turn.fail('subscription-limit', false) }))
+    await start(world)
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.summary).toEqual(['甲：甲做好了'])
+    expect(done.entries.at(-1)).toMatchObject({ kind: 'notice', text: expect.stringContaining('订阅额度') })
+    expect(rounds(world, 'summary')).toHaveLength(1)
+  })
+
+  it.each([
+    ['chat-allowance-limit', '对话密钥'],
+    ['subscription-limit', '订阅额度'],
+    ['tool-not-configured', '未完成配置'],
+  ] as const)('explains a coordinator message refused for %s without repeating the work', async (failure, detail) => {
+    const world = create(behaveWell(plan({ title: '甲' })))
+    const { teamworkId } = await start(world)
+    const done = await until(world, ({ status }) => status === 'completed')
+    const refused = vi.fn(() => ({ outcome: 'not-sent', failure } as const))
+    world.control.send = refused
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'second', text: '再加一列' }))
+    const blocked = await until(world, ({ coordinatorBusy }) => !coordinatorBusy)
+    expect(blocked.entries.at(-1)).toMatchObject({ kind: 'notice', text: expect.stringContaining(detail) })
+    expect(blocked).toMatchObject({ status: 'completed', summary: done.summary })
+    expect(refused).toHaveBeenCalledTimes(1)
+  })
+
   it('explains an unsent coordinator message without redoing the completed work', async () => {
     const world = create(behaveWell(plan({ title: '甲' })))
     const { teamworkId } = await start(world)
@@ -1961,7 +1987,7 @@ describe('teamwork interruptions', () => {
     first.fail('insufficient-balance', false)
     const broken = await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
     expect(broken.tasks[0].interruption).toMatchObject({
-      kind: 'insufficient-balance', allowTopup: false, hasProgress: false, customerMessage: '所选 AI 的余额不足，请检查扣费方式或换一个 AI。',
+      kind: 'insufficient-balance', allowTopup: false, hasProgress: false, customerMessage: '所选 AI 的余额不足，请检查扣费顺序或换一个 AI。',
     })
     expect(broken.tasks[0].interruption?.switchChoices.map(({ providerId }) => providerId)).toEqual(['claude', 'deepseek'])
     second.finish({ summary: '好了' })
@@ -1975,7 +2001,7 @@ describe('teamwork interruptions', () => {
     world.control.providers = providers.map((provider) => ({ ...provider, billingSource: 'official-account' }))
     world.control.send = () => ({ outcome: 'not-sent', failure: 'insufficient-balance' })
     const failed = await prepare(world)
-    expect(failed.startBlockedReason).toBe('所选 AI 的余额不足，请检查扣费方式后重新生成任务清单。')
+    expect(failed.startBlockedReason).toBe('所选 AI 的余额不足，请检查扣费顺序后重新生成任务清单。')
     world.control.send = null
     const { teamworkId } = failed
     unwrap(await world.domain.regeneratePlan({ teamworkId, revision: failed.revision }))
@@ -1985,7 +2011,7 @@ describe('teamwork interruptions', () => {
     world.control.send = () => ({ outcome: 'not-sent', failure: 'insufficient-balance' })
     unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'again', text: '能说明一下吗' }))
     const blocked = await until(world, ({ coordinatorBusy }) => !coordinatorBusy)
-    expect(blocked.entries.at(-1)).toMatchObject({ kind: 'notice', text: '主 AI 的余额不足，请检查扣费方式后重新发送。' })
+    expect(blocked.entries.at(-1)).toMatchObject({ kind: 'notice', text: '主 AI 的余额不足，请检查扣费顺序后重新发送。' })
   })
 
   it('keeps accepted work and holds only new rounds paid from the depleted balance', async () => {
@@ -3256,13 +3282,36 @@ describe('teamwork conversation with the customer', () => {
     expect(draw).toHaveBeenCalledTimes(1)
   })
 
-  it('does not substitute an index for a non-web primary result', async () => {
+  it.each(['report.md', 'report.pdf'])('does not substitute an index for a non-web primary result %s', async (name) => {
     const draw = vi.fn<NonNullable<TeamworkServiceOptions['drawResult']>>()
-    const world = create(behaveWell(plan({ writes: ['index.html', 'style.css'] }, { writes: ['report.md'] })), { drawResult: draw })
+    const world = create(behaveWell(plan({ writes: ['index.html', 'style.css'] }, { writes: [name] })), { drawResult: draw })
     const { teamworkId } = await start(world)
     const { revision } = await until(world, ({ status }) => status === 'completed')
-    expect(unwrap(await world.domain.getResultPicture({ teamworkId, revision }))).toBeNull()
+    const preview = unwrap(await world.domain.getResultPicture({ teamworkId, revision }))
+    if (name === 'report.md') expect(preview).toEqual({ name, format: 'markdown', text: '任务2 写的' })
+    else expect(preview).toBeNull()
     expect(draw).not.toHaveBeenCalled()
+  })
+
+  it.each([['周报.MD', 'markdown'], ['说明.txt', 'text']])('reads only the completed primary document %s on demand without a picture maker', async (name, format) => {
+    const text = '# 周报\r\n\r\n  这里是正文。\n'
+    const world = create(behaveWell(plan({ writes: [name, 'draft.md'] }), {
+      work: async (turn) => {
+        await writeFile(turn, 'draft.md', '这不是定稿')
+        await writeFile(turn, name, text)
+        turn.finish({ summary: '已写好文档' })
+      },
+    }))
+    const { teamworkId } = await start(world)
+    const done = await until(world, ({ status }) => status === 'completed')
+    const target = { teamworkId, revision: done.revision }
+    expect(JSON.stringify(done)).not.toContain('这里是正文')
+    expect(unwrap(await world.domain.getResultPicture(target))).toEqual({ name, format, text })
+    expect(read(name)).toBe(text)
+    fs.writeFileSync(at(name), '客户另存')
+    expect(unwrap(await world.domain.getResultPicture(target))).toBeNull()
+    fs.rmSync(at(name))
+    expect(unwrap(await world.domain.getResultPicture(target))).toBeNull()
   })
 
   it('does not return a blank picture for an incomplete snapshot', async () => {
@@ -3457,7 +3506,8 @@ describe('teamwork conversation with the customer', () => {
     }))
     empty = true
     const { teamworkId } = await start(world)
-    await until(world, ({ status }) => status === 'completed')
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.entries.at(-1)).toMatchObject({ kind: 'notice', text: expect.stringContaining('余额不足') })
     empty = false
     unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'second', text: '再加一列' }))
     await until(world, ({ status, summary }) => status === 'completed' && summary[0] === '好了')
@@ -3514,6 +3564,23 @@ describe('teamwork conversation with the customer', () => {
     await world.service.reviewRunner.start({ taskId: teamworkId, reviewId: 'extra', providerId: 'grok', focusNote: '看金额' })
     await happens(() => record.mock.calls.length > 0)
     expect(record.mock.calls[0][1]).toMatchObject({ verdict: 'failed', reason: expect.stringMatching(/系统.*未.*检查/) })
+  })
+
+  it.each([
+    ['insufficient-balance', '余额不足'],
+    ['chat-allowance-limit', '对话密钥'],
+    ['subscription-limit', '订阅额度'],
+  ] as const)('records the specific cause when an extra review fails for %s', async (failure, detail) => {
+    const world = create(behaveWell(plan({ writes: ['报告.md'] })))
+    const { teamworkId } = await start(world)
+    await until(world, ({ status }) => status === 'completed')
+    world.control.behave = (turn) => turn.fail(failure, false)
+    const record = vi.spyOn(world.rollback.recorder, 'recordReview')
+    await world.service.reviewRunner.start({ taskId: teamworkId, reviewId: 'extra', providerId: 'deepseek', focusNote: '看金额' })
+    await happens(() => record.mock.calls.length > 0)
+    expect(record).toHaveBeenCalledTimes(1)
+    expect(record.mock.calls[0][1]).toMatchObject({ verdict: 'failed', reason: expect.stringContaining(detail) })
+    expect((await current(world)).status).toBe('completed')
   })
 
   it('runs an extra check the customer asked for from the undo page', async () => {

@@ -718,6 +718,48 @@ describe('ProviderExtensionService list facade', () => {
     expect(snapshot.items.filter((item) => item.update.state === 'update-available')).toHaveLength(5)
   })
 
+  it('returns local MCP and Git skills without checking sources and keeps the default update checks', async () => {
+    const home = temporaryDirectory()
+    write(path.join(home, '.claude.json'), JSON.stringify({
+      mcpServers: { pinned: { command: 'npx', args: ['-y', '@acme/shared@1.0.0'] } },
+    }))
+    const skill = path.join(home, '.claude', 'skills', 'report')
+    write(path.join(skill, 'SKILL.md'), '---\nname: report\ndescription: Weekly report\n---\n')
+    fs.mkdirSync(path.join(skill, '.git'))
+    const inspectSource = vi.fn<SourceUpdateInspector>().mockResolvedValue({ currentVersion: '1.0.0', latestVersion: '1.1.0' })
+    const service = new ProviderExtensionService({
+      homeDirectory: home, invoke: async () => '[]', findExecutable: async () => null, inspectSource,
+    })
+
+    const local = await service.list('claude', { checkUpdates: false })
+    expect(inspectSource).not.toHaveBeenCalled()
+    expect(local.items).toMatchObject([
+      { kind: 'mcp', name: 'pinned', currentVersion: '1.0.0', latestVersion: null, update: { checkedAt: null } },
+      { kind: 'skill', name: 'report', source: { kind: 'git' }, update: { checkedAt: null } },
+    ])
+    const full = await service.list('claude')
+    expect(inspectSource).toHaveBeenCalledTimes(2)
+    expect(full.items[0]).toMatchObject({ latestVersion: '1.1.0', update: { state: 'update-available' } })
+  })
+
+  it('can leave the reread to the caller after a mutation without changing the classic snapshot', async () => {
+    const home = temporaryDirectory()
+    write(path.join(home, '.claude.json'), JSON.stringify({
+      mcpServers: { pinned: { command: 'npx', args: ['-y', '@acme/shared@1.0.0'] } },
+    }))
+    const invoke = vi.fn<ProviderCliInvoker>().mockResolvedValue('[]')
+    const inspectSource = vi.fn<SourceUpdateInspector>().mockResolvedValue({ currentVersion: '1.0.0', latestVersion: '1.1.0' })
+    const service = new ProviderExtensionService({ homeDirectory: home, invoke, inspectSource, findExecutable: async () => null })
+    const input = { provider: 'claude', kind: 'plugin', action: 'disable', id: 'mine@market', scope: 'user' } as const
+    await service.applyMutation(input)
+    expect(invoke).toHaveBeenCalledTimes(1)
+    expect(invoke.mock.calls[0][1]).toContain('disable')
+    expect(inspectSource).not.toHaveBeenCalled()
+    const full = await service.mutate(input)
+    expect(inspectSource).toHaveBeenCalledOnce()
+    expect(full.items[0].update.state).toBe('update-available')
+  })
+
   it('deduplicates identical remote source checks within one snapshot', async () => {
     const home = temporaryDirectory()
     write(path.join(home, '.claude.json'), JSON.stringify({

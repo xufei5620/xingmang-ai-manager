@@ -1,6 +1,7 @@
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { PageHeader } from '../../app/PageHeader'
 import { CanvasBoard } from '../../pages/canvas/board/CanvasBoard'
+import { GenerationHistory } from '../../pages/canvas/board/GenerationHistory'
 import { CanvasPage } from '../../pages/canvas/CanvasPage'
 import { EditImagePage } from '../../pages/canvas/EditImagePage'
 import { ImageGenerationPage, VideoGenerationPage } from '../../pages/canvas/GenerationPages'
@@ -52,8 +53,14 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
   const now = new Date()
   const { section, overview, turns } = state
   const features: CanvasFeatures = overview?.features ?? nothingReady
+  const historyActions = { picture, onDownload: controller.assets.download, onAddToBoard: controller.assets.addToBoard }
+  const missingModels = section === 'video'
+    ? state.optionsFailure !== undefined && !state.options.video.length
+    : state.optionsFailure === 'all' && !state.options.image.length
   const options: GenerationOptions = {
-    block: !state.online ? 'offline' : overview && !overview.folderReady ? 'folder-not-ready' : undefined,
+    block: !state.online ? 'offline' : overview && !overview.folderReady ? 'folder-not-ready'
+      : state.optionsFailure === 'prepare' && section !== 'video' ? 'prepare-models' : missingModels ? 'models-not-read' : undefined,
+    onPrepareGeneration: controller.prepareOptions,
     onRecharge: () => navigate('recharge'),
     onChooseFolder: controller.chooseFolder,
     loading: state.readingOptions,
@@ -90,6 +97,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           beforePaste={() => controller.board.beginPaste(board.key)}
           name={board.name}
           history={controller.paintBoard(board.history)}
+          generationHistory={<GenerationHistory {...historyActions} turns={board.turns} onCheck={controller.board.checkRecord} />}
           onHistoryChange={controller.board.update}
           prompt={board.prompt}
           onPromptChange={controller.board.setPrompt}
@@ -111,6 +119,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           onGenerate={(request) => void controller.board.generate(request)}
           onCancelNode={controller.board.cancelNode}
           onRetryNode={(id) => void controller.board.retryNode(id)}
+          onEditNodePrompt={controller.board.editNodePrompt}
           onCheckNode={(id) => void controller.board.checkNode(id)}
           onImport={(files, center) => void controller.board.importPictures(files, center)}
           onEditImage={controller.edit.open}
@@ -136,6 +145,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
             onSubmit: () => void controller.image.submit(),
           }}
           actions={{
+            redone: controller.image.redone(),
             onRegenerate: (turnId) => void controller.image.regenerate(turnId),
             onRetry: (turnId, outputId) => void controller.image.retry(turnId, outputId),
             onStop: (turnId) => void controller.image.stop(turnId),
@@ -163,6 +173,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
             onSubmit: () => void controller.video.submit(),
           }}
           actions={{
+            redone: controller.video.redone(),
             onRegenerate: (turnId) => void controller.video.repeat(turnId),
             onRetry: (turnId) => void controller.video.repeat(turnId),
             onStop: (turnId) => void controller.video.stop(turnId),
@@ -183,6 +194,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           key={rootId ?? 'none'}
           features={features}
           image={editable(currentId)}
+          generationHistory={<GenerationHistory {...historyActions} turns={turns.edit} onCheck={(_, id) => controller.edit.check(id)} />}
           versions={currentId === undefined ? [] : toImageVersions(versions, currentId, picture)}
           currentVersionId={currentId}
           backgrounds={noBackgrounds}
@@ -294,9 +306,10 @@ export function CanvasHostPage({ domains, accountScope, signedIn, platform, open
   const { canvas, storage } = domains
 
   useEffect(() => showCanvas(accountScope, controller), [accountScope, controller])
-  useEffect(() => signedIn ? controller.connect(canvas) : undefined, [controller, canvas, signedIn])
   useEffect(() => {
     const update = () => controller.setOnline(navigator.onLine !== false)
+    // 有没存好的画布时会沿用上一次的控制器。离开期间网络可能已经恢复。
+    update()
     // 关窗口、切到别的程序时，不等那一小会儿了，马上存。
     window.addEventListener('online', update)
     window.addEventListener('offline', update)
@@ -311,6 +324,7 @@ export function CanvasHostPage({ domains, accountScope, signedIn, platform, open
       window.removeEventListener('focus', controller.lookForPictures)
     }
   }, [controller])
+  useEffect(() => signedIn ? controller.connect(canvas) : undefined, [controller, canvas, signedIn])
 
   // 素材文件夹选好了、换了、找不到了，画布跟着重新看一眼。复制作品时一直报进度，只认换了样子的。
   useEffect(() => {
@@ -350,6 +364,10 @@ export function CanvasHostPage({ domains, accountScope, signedIn, platform, open
       back={{ label: '首页', onBack: () => navigate('home') }}
       section={state.section}
       features={state.overview?.features ?? nothingReady}
+      modelProblem={signedIn && state.overview?.folderReady && state.optionsFailure ? {
+        videoOnly: state.optionsFailure === 'video', needsPreparation: state.optionsFailure === 'prepare',
+        loading: state.readingOptions, onReload: controller.retryOptions,
+      } : undefined}
       boardId={state.board?.projectId ?? state.board?.key}
       boardName={state.board?.name}
       boards={toCanvasEntries(state.projects, controller.picture, new Date(), state.section === 'all' ? undefined : 3, state.unsaved)}

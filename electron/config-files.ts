@@ -11,7 +11,7 @@ import {
   relayProviderBaseUrlEquals, relayProviderBaseUrlMatches, relayProviderBaseUrls, relaySiteEndpointChoices,
   relaySiteEndpointIdForBaseUrl, relaySiteExactEndpointIdForBaseUrl, relaySites,
 } from './relay-sites'
-import { editTomlTableText, removeTomlTableText } from './codex-config-toml'
+import { appendTomlText, editTomlTableText, removeTomlTableText, renderTomlEdit } from './codex-config-toml'
 import { readEnvLineValue, readJsonString, readTomlBoolean, readTomlString, rewriteEnvValue, rewriteJsonStrings, rewriteTomlStrings, rewriteTomlValues, type StringValueEdit, type ValueEdit } from './tool-route-rewrite'
 import { readBoundedFileSync } from './bounded-file'
 import { type RecordedConfigRead, statStamp } from './config-read-cache'
@@ -78,7 +78,7 @@ import {
   trustGeminiWorkspace,
   trustGeminiWorkspaceInTrustedFoldersText,
 } from './gemini-retired'
-import { applyClaudeStatusLine, claudeStatusLineSetting, managedClaudeStatusLineTarget } from './claude-status-line'
+import { applyClaudeStatusLine, claudeStatusLineSetting, managedClaudeStatusLineTarget, removeMacClaudeStatusLine } from './claude-status-line'
 import {
   applyClaudeCliHooks,
   applyCodexCliNotify,
@@ -90,6 +90,7 @@ import {
   removeGeminiCliHooks,
   managedCliHookTargets,
   removeGrokCliHooks,
+  removeMacCliHooks,
   type CliHookInvocation,
   type ManagedCliHookTarget,
 } from './cli-hooks'
@@ -222,6 +223,8 @@ export interface NativeConfigSummary extends Omit<NativeConfigInspection, 'apiKe
   configurationOwnership?: 'account' | 'manual' | 'unknown' | 'missing' | 'changed'
   /** Exact current-account cache match for display; never grants automatic write consent. */
   configurationAccountMatched?: boolean
+  /** 仅提示这份配置仍在用另一个账号。来源仍按 unknown 保护，不授予写入权限。 */
+  usesAnotherAccount?: true
   /**
    * 只给 Claude Code，而且只在它的配置没填密钥、没填地址（用官方账号或还没设置）时读：本机有没有
    * 它的官方登录（inspectOfficialLogin）。它的邮箱不在读得到的配置里（Mac 上令牌在钥匙串），配置框、
@@ -324,6 +327,8 @@ export interface NativeConfigWriteHooks {
 
 export interface AccountSwitchWrite extends NativeConfigWriteHooks {
   assertOriginal(): void
+  /** 仅用于从另一账号切换失败时，跟配置一起还原原来的托管记录。 */
+  rememberOtherAccount?(restore: () => Promise<void>): void
 }
 
 export type FilePlan = FileWritePlan | FileRemovePlan
@@ -5373,11 +5378,65 @@ export function rewriteManagedCliHooks(
   return executeManagedCliHookPlan(provider, rootsInput, (roots) => managedCliHookPlan(provider, roots, rewrite))
 }
 
+/** 优先只改通知项。Codex 桌面端包过一层时，要把外层命令留在原位。 */
+function macHookToml(source: string, config: Record<string, unknown>, provider: 'codex' | 'grok'): string {
+  let candidate: string | null
+  if (provider === 'codex') {
+    const newline = source.includes('\r\n') ? '\r\n' : '\n'
+    // Codex 有时会把多行数组写回一行。只找一处候选，下面按完整解析结果核对。
+    const assignment = /^[ \t]*(?:notify|"notify"|'notify')[ \t]*=[ \t]*\[[\s\S]*?\](?=[ \t]*(?:#|$))/m
+    candidate = source.replace(assignment, () => config.notify === undefined
+      ? '' : tomlContent({ notify: config.notify }).trimEnd().replace(/\r?\n/g, newline))
+  } else {
+    candidate = removeTomlTableText(source, ['hooks'])
+    if (candidate !== null && config.hooks) candidate = appendTomlText(candidate, { hooks: config.hooks })
+  }
+  return renderTomlEdit(source, config, candidate).content
+}
+
+/** 手动移除时不碰认证文件。配置可能同时开在编辑器里，替换前再核对原件。 */
+function removeOriginalMacCliHooks(provider: ActiveProviderId, roots: ProviderConfigRoots, eventsDirectory: string): NativeConfigSaveResult {
+  const providerRoot = providerConfigRoot(provider, roots)
+  const file = providerConfigPaths(provider, roots)[0]
+  assertSafeConfigPath(file, providerRoot, 'file')
+  const bytes = requireRawConfigBytes(file, '工具配置')
+  if (!bytes) return { backups: [], files: [] }
+  if (!isUtf8(bytes)) throw new Error('工具配置不是有效的 UTF-8 文件')
+  const original = bytes.toString('utf8')
+  const source = withoutByteOrderMark(original)
+  if (!source.trim()) return { backups: [], files: [] }
+  const parse = provider === 'claude' ? parseJsonRecordOrNull : parseTomlOrNull
+  const config = parse(source)
+  if (!config) throw new Error('无法读取工具配置')
+  const hooks = removeMacCliHooks(provider, config, eventsDirectory)
+  const status = provider === 'claude' && removeMacClaudeStatusLine(config)
+  if (!hooks && !status) return { backups: [], files: [] }
+  let edited = source
+  if (provider === 'claude') {
+    if (hooks) edited = applyEdits(edited, modify(edited, ['hooks'], config.hooks, {}))
+    if (status) edited = applyEdits(edited, modify(edited, ['statusLine'], undefined, {}))
+  } else {
+    edited = macHookToml(source, config, provider)
+  }
+  if (!isDeepStrictEqual(parse(edited), config)) throw new Error('无法只移除星芒写入的设置')
+  const content = original.slice(0, original.length - source.length) + edited
+  return executeFilePlans([{ path: file, content }], {
+    beforeReplace() {
+      if (!requireRawConfigBytes(file, '工具配置')?.equals(bytes)) throw new Error('工具配置刚刚发生变化，请重试')
+    },
+  }, providerRoot)
+}
+
 /** 卸载时收回本软件写进这家配置的钩子与状态行。Key 和其余设置留着，卸了星芒工具照样能用。 */
 export function removeManagedCliHooks(
   provider: ProviderId,
   rootsInput: ProviderConfigRoots = defaultProviderConfigRoots(),
+  options?: { macEventsDirectory: string },
 ): NativeConfigSaveResult {
+  if (options) {
+    if (!isActiveProviderId(provider)) return { backups: [], files: [] }
+    return removeOriginalMacCliHooks(provider, normalizeProviderConfigRoots(rootsInput), options.macEventsDirectory)
+  }
   return executeManagedCliHookPlan(provider, rootsInput, (roots) => managedCliHookPlan(provider, roots, null))
 }
 

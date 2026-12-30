@@ -37,26 +37,26 @@ function MailHostPage({ domains, accountScope, signedIn, back, showToast, naviga
     writeClipboard: (text) => navigator.clipboard.writeText(text),
     notify: showToast,
     openRecharge: () => { go.current('recharge') },
-  }), [domains, memory, leave, showToast])
+  }), [memory, leave, showToast])
 
+  // 同一个人续期只换接口。下一次点击之前先收起旧会话的操作，读到新状态再开放。
   // 旧页离开前收回全局提示里的邮件摘要，登录失效时也不等下一次绘制。
   useLayoutEffect(() => {
-    if (!signedIn) return
-    const stop = controller.start()
+    const stop = controller.start(signedIn ? domains.mail : null)
     const unsubscribe = untilLoginEnds(stop)
     return () => { unsubscribe(); stop() }
-  }, [controller, signedIn])
+  }, [controller, domains, signedIn])
   useEffect(() => {
     const timer = window.setInterval(() => { setNow(new Date()) }, clockMs)
     return () => { window.clearInterval(timer) }
   }, [])
 
   const { state: confirmed, stateFailure, unconfirmedSetup, view, ...shown } = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot)
-  // 联网后会自动登录，这时叫客户“请先登录”，他会去退出重来。
-  if (!signedIn) return <div className="mail-empty" role="status"><p>登录恢复后显示邮件汇报</p></div>
-  // 核实连接时保留正在填的页面。离页时表单卸载，授权码不进跨页记忆。
+  // 核实连接、续期时保留正在填的这一页。换人或离页时表单照常卸载，授权码不进跨页记忆。
   const state = confirmed ?? (view.screen === 'setup' && view.step === 'credential' ? unconfirmedSetup : null)
   if (!state) {
+    // 联网后会自动登录，这时叫客户“请先登录”，他会去退出重来。
+    if (!signedIn) return <div className="mail-empty" role="status"><p>登录恢复后显示邮件汇报</p></div>
     return stateFailure === null ? <div className="mail-empty" role="status"><p>正在读取</p></div>
       : <div className="mail-empty" role="alert"><p>{stateFailure}</p><Button onClick={controller.reloadState}>重新读取</Button></div>
   }

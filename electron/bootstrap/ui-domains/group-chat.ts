@@ -35,7 +35,7 @@ export function createGroupChatRuntime(environment: UiDomainEnvironment, parts: 
 
   async function pickFolder(): Promise<string | null> {
     const window = environment.mainWindow()
-    const options: Electron.OpenDialogOptions = { title: '选择项目文件夹', properties: ['openDirectory', 'createDirectory'] }
+    const options: Electron.OpenDialogOptions = { title: '选择工作文件夹', properties: ['openDirectory', 'createDirectory'] }
     const result = await (window ? dialog.showOpenDialog(window, options) : dialog.showOpenDialog(options))
     return result.canceled ? null : result.filePaths[0] ?? null
   }

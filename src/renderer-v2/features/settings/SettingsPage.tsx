@@ -133,6 +133,9 @@ const claudeToggleLaterNotice: ClaudeToggleNotice = { text: '设置已记录，�
 export function closeToTrayLabel(isMac: boolean): string {
   return isMac ? '收到菜单栏' : '缩到托盘'
 }
+export function settingsSearchEmptyHint(isMac: boolean): string {
+  return `请尝试其他关键词，如「${isMac ? '菜单栏' : '托盘'}」「镜像」「快捷键」。`
+}
 /** 「点击关闭按钮时」下面那句说明（有地方放星芒图标时）。 */
 export function closeToTrayNote(isMac: boolean, accelerationAvailable: boolean): string {
   if (isMac) return '收到菜单栏后，正在进行的安装会继续在后台运行'
@@ -1624,7 +1627,7 @@ export function SettingsPage({
     ) : (
       <div className="v2-settings-empty" data-testid="settings-search-empty">
         <h3>未找到相关设置</h3>
-        <p>请尝试其他关键词，如「托盘」「镜像」「快捷键」。</p>
+        <p>{settingsSearchEmptyHint(isMac)}</p>
       </div>
     )
   } else if (settings || resource.error) {

@@ -36,10 +36,10 @@ const platforms = {
 }
 // The official stable feeds themselves carry versions such as 0.4.0-rc.2.
 const versionPattern = /^(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}(?:-rc\.(?:0|[1-9]\d{0,5}))?$/
-const packageLabel = 'DeepSeek 桌面版安装包'
+const packageLabel = 'DeepSeek 桌面端安装包'
 
 function parseFeed(text: string, platform: DownloadOptions['platform']): Release {
-  const invalid = new Error('DeepSeek 桌面版的版本信息无效')
+  const invalid = new Error('DeepSeek 桌面端的版本信息无效')
   const document = parseDocument(text, {
     schema: 'core', customTags: [], resolveKnownTags: false, merge: false,
     strict: true, uniqueKeys: true, logLevel: 'silent',
@@ -70,7 +70,7 @@ async function request(options: DownloadOptions, url: string, signal: AbortSigna
     // downloadWithResume retries transport exceptions, but stops on a refused
     // range. Never pass through an untrusted 206, even with a matching range.
     if (headers?.Range) return Response.error()
-    throw new Error('DeepSeek 桌面版下载地址或响应异常')
+    throw new Error('DeepSeek 桌面端下载地址或响应异常')
   }
   return response
 }
@@ -80,7 +80,7 @@ async function readFeed(options: DownloadOptions): Promise<Release> {
   const url = `${origin}/feeds/${target}/${feed}`
   const signal = AbortSignal.any([options.signal, AbortSignal.timeout(15_000)])
   const response = await requestWithAbort(signal, () => request(options, url, signal))
-  const text = await readBoundedResponseText(response, 16 * 1024, 'DeepSeek 桌面版版本信息', {
+  const text = await readBoundedResponseText(response, 16 * 1024, 'DeepSeek 桌面端版本信息', {
     guard: { signal, onChunk: options.assertCurrent },
   })
   return parseFeed(text, options.platform)
@@ -90,13 +90,13 @@ async function downloadPackage(options: DownloadOptions, release: Release, file:
   let last = 0
   const result = await downloadWithResume({
     targetPath: file, fileMode: 0o600, maximumBytes: release.size,
-    oversizeMessage: 'DeepSeek 桌面版安装包超过了公布的大小',
+    oversizeMessage: 'DeepSeek 桌面端安装包超过了公布的大小',
     signal: AbortSignal.any([options.signal, AbortSignal.timeout(downloadCeilingMs)]),
     responseTimeoutMs: 20_000, idleTimeoutMs: 45_000, wait: options.waitForResume,
     request: (headers, signal) => request(options, release.url, signal, headers),
     acceptResponse(response) {
       const length = response.headers.get('content-length')
-      if (length !== null && length !== String(release.size)) throw new Error('DeepSeek 桌面版安装包大小不符')
+      if (length !== null && length !== String(release.size)) throw new Error('DeepSeek 桌面端安装包大小不符')
       return release.size
     },
     onProgress(transferred) {
@@ -107,7 +107,7 @@ async function downloadPackage(options: DownloadOptions, release: Release, file:
       options.onProgress(percent)
     },
   })
-  if (result.size !== release.size) throw new Error('DeepSeek 桌面版安装包未下载完整')
+  if (result.size !== release.size) throw new Error('DeepSeek 桌面端安装包未下载完整')
 }
 
 // Hash the actual file handed to the signature check, including any resumed
@@ -117,14 +117,14 @@ async function verifyPackage(options: DownloadOptions, release: Release, file: s
   const handle = await fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
   try {
     const stats = await handle.stat()
-    if (!stats.isFile() || stats.nlink !== 1 || stats.size !== release.size) throw new Error('DeepSeek 桌面版安装包已变化')
+    if (!stats.isFile() || stats.nlink !== 1 || stats.size !== release.size) throw new Error('DeepSeek 桌面端安装包已变化')
     const hash = createHash('sha512')
     const input = handle.createReadStream({ autoClose: false, end: release.size - 1, highWaterMark: 1024 * 1024 })
     for await (const chunk of input) {
       options.assertCurrent()
       hash.update(chunk)
     }
-    if (hash.digest('base64') !== release.sha512) throw new Error('DeepSeek 桌面版安装包校验未通过')
+    if (hash.digest('base64') !== release.sha512) throw new Error('DeepSeek 桌面端安装包校验未通过')
   } finally {
     await handle.close()
   }
@@ -175,9 +175,9 @@ export async function withDeepSeekDesktopDownload(
     } catch (error) {
       signal.throwIfAborted()
       if (error instanceof DownloadStalledError || (error instanceof Error && error.name === 'TimeoutError')) {
-        throw new Error('DeepSeek 桌面版下载超时，请检查网络后重试。')
+        throw new Error('DeepSeek 桌面端下载超时，请检查网络后重试。')
       }
-      throw new Error('DeepSeek 桌面版下载未完成或校验未通过，请稍后重试。')
+      throw new Error('DeepSeek 桌面端下载未完成或校验未通过，请稍后重试。')
     }
     assertCurrent()
     await use(file, release.version)

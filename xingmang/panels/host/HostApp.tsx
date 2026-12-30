@@ -40,7 +40,7 @@ import { HostHistory } from './chat/HostHistory'
 import { HostHome } from './chat/HostHome'
 import { describeMissingProvider } from './chat/provider-options'
 import { useUnfinishedConversation } from './chat/unfinished-conversation'
-import { addToDraft } from './composer-draft'
+import { fitToDraft } from './composer-draft'
 import { HostPendingMessage } from './first-run/HostPendingMessage'
 import { hasWaitingMessage } from './first-run/pending-control'
 import { restartComputer, useFirstRunHome } from './first-run/use-first-run'
@@ -50,7 +50,7 @@ import { countWaiting } from './messages/count-waiting'
 import { useLatestRequest } from './latest-request'
 import { MessagesPopover } from './messages/MessagesPopover'
 import { openMessageTarget, useMessages, useRequestedMessages } from './messages/use-messages'
-import { diagnosisRequest, settingsRequest } from './page-request'
+import { diagnosisRequest, resolveMenuRequest, settingsRequest } from './page-request'
 import { useOpenActions } from './open-actions'
 import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
 import { teamworkEntryPrefix, toTeamworkHistoryEntry } from './pages/teamwork/to-teamwork'
@@ -84,6 +84,7 @@ import { useSidebarApps } from './use-sidebar-apps'
 import { useUnsavedWork } from './use-unsaved-work'
 import { WaitingForSignIn } from './WaitingForSignIn'
 import { HostWork } from './works/HostWork'
+import { recoveredWorksRequest } from './works/use-work-history'
 import { findOpenWork, sidebarWorks, useWorks } from './works/use-works'
 
 export interface HostAppProps {
@@ -231,9 +232,11 @@ export function HostApp(props: HostAppProps) {
     ? readyPages
     : readyPages.filter(({ id }) => id !== 'apps')
   const allSettingsPages = props.settingsPages ?? Object.values<HostSettingsPage>(shippedSettings)
+  // 服务启动了不代表已经有账号。登录前的隐私页和设置搜索都只接本机偏好。
+  const settingsDomains = hostState.authenticated ? readyDomains : readyDomains.filter((id) => id !== 'deviceData' && id !== 'storage')
   const settingsPages = [
-    ...readySettingsPages(allSettingsPages, readyDomains),
-    ...failedSettingsPages(allSettingsPages, readyDomains, failedDomains, (section) => explainUnavailable(settingsSections[section].label, section)),
+    ...readySettingsPages(allSettingsPages, settingsDomains),
+    ...failedSettingsPages(allSettingsPages, settingsDomains, failedDomains, (section) => explainUnavailable(settingsSections[section].label, section)),
   ]
   const canSwitchAccount = hostState.capabilities?.supportsSavedAccountSwitch ?? false
   const openFeatures = resolveOpenFeatures(pages, settingsPages, canSwitchAccount)
@@ -259,7 +262,7 @@ export function HostApp(props: HostAppProps) {
   const automationCount = useAutomationCount(domains && hostState.authenticated && readyDomains.includes('automations') ? domains.automations : null, owner)
   const messages = useMessages(domains && hostState.authenticated && workingFeatures.has('messages') ? domains.messages : null, owner)
   const messagesApi = domains && hostState.authenticated && readyDomains.includes('messages') ? domains.messages : null
-  useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null)
+  const requestScale = useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null, notify)
   const appUpdate = useAppUpdate(domains && readyDomains.includes('updates') ? domains.updates : null, { notify, onInstallFailed: () => openSection('updates') })
   const readyUpdate = appUpdate.ready
   /** 重启前还有一句要先告诉客户，正写在屏幕上的是哪一版的。 */
@@ -282,7 +285,13 @@ export function HostApp(props: HostAppProps) {
     const mounted = mountHostSession(activeBridge, {
       updateState: setHostState,
       chat,
+      // 找回密码时，登录可能已经恢复，设置新密码却没成功，表单不会回调 onSignedIn。
+      onAuthenticated: () => {
+        setLeftRelogin(null)
+        setLeaving((current) => current?.by === 'relogin' ? null : current)
+      },
       onPageRequested: (...args) => requestPage.current(...args),
+      onScaleRequested: (shortcut) => requestScale.current(shortcut),
       onNotificationAccountMismatch: () => notify('这是另一个账号的消息'),
     })
     session.current = mounted
@@ -290,7 +299,7 @@ export function HostApp(props: HostAppProps) {
       session.current = null
       mounted.dispose()
     }
-  }, [activeBridge, chat, notify])
+  }, [activeBridge, chat, notify, requestScale])
 
   useEffect(() => {
     if (!activeBridge) return undefined
@@ -308,7 +317,6 @@ export function HostApp(props: HostAppProps) {
 
   const onSignedIn = useCallback((snapshot: AccountSessionSnapshot) => {
     session.current?.applySession(snapshot)
-    setLeftRelogin(null)
     setSigningInTo(null)
   }, [])
 
@@ -480,11 +488,14 @@ export function HostApp(props: HostAppProps) {
       if (!hostState.authenticated && page !== 'settings' && page !== 'updates') return notify('请先登录')
       if (pageText.question || settingsText.question || leaving) return notify('请先处理当前提示')
       if (source !== 'notification') {
-        // 菜单可以再点，切到版本更新时复用当前窗口，不打断编辑或二级弹窗。
-        if (navigationPaused || hasOpenDialog(page === 'updates' ? 'settings' : undefined)) return
-        notification.invalidate()
-        return openPage(page, 'page')
+        const action = resolveMenuRequest(page, editingSettings, hasOpenDialog)
+        if (action === 'ignore') return
+        if (action === 'open') {
+          notification.invalidate()
+          return openPage(page, 'page')
+        }
       }
+      // 编辑中的设置跟通知共用离开确认，换人或登录过期时同样作废。
       setPendingPage({ page, onOpened, current: notification.begin() })
     }
   })
@@ -698,6 +709,7 @@ export function HostApp(props: HostAppProps) {
     else openPage('home', 'sidebar')
   }, [showingPending, pendingSend])
 
+  const privacy = findSettingsPage(availableSettingsPages(settingsPages, hostState.authenticated), 'privacy')
   const shell = {
     platform: hostState.platform,
     theme: hostState.theme,
@@ -706,6 +718,9 @@ export function HostApp(props: HostAppProps) {
     fullScreen: hostState.fullScreen,
     toast: expiredWorkToast ? undefined : toast,
     onToastDismiss: dismissToast,
+    onOpenPrivacy: privacy && !privacy.failed && hostState.phase !== 'starting' && hostState.phase !== 'expired' && !navigationPaused
+      ? () => openSection('privacy', { kind: 'reporting-notice' })
+      : undefined,
   }
 
   const settingsDialog = openSettings && activeBridge && domains && (hostState.authenticated || hostState.phase === 'restoring' || hostState.phase === 'signed-out') && (
@@ -721,7 +736,8 @@ export function HostApp(props: HostAppProps) {
       domains={domains}
       billing={activeBridge.billing}
       account={activeBridge.account}
-      readyDomains={readyDomains}
+      readyDomains={settingsDomains}
+      openPrivacyPolicy={() => openLink('privacy')}
       dark={hostState.theme === 'dark'}
       platform={hostState.platform}
       openFeatures={openFeatures}
@@ -824,8 +840,14 @@ export function HostApp(props: HostAppProps) {
         showToast,
         navigate: (id) => openPage(id, 'page'),
         fillComposer: (offered) => {
-          chat?.setHomeText(addToDraft(chat.getState().homeText, offered))
+          const words = fitToDraft(chat?.getState().homeText ?? '', offered)
+          if (words === null) {
+            showToast({ text: '内容太长，输入框放不下，请选一段复制' })
+            return false
+          }
+          chat?.setHomeText(words)
           openPage('home', 'sidebar')
+          return true
         },
         restartComputer: deviceNotices && (() => void restartComputer(deviceNotices, notify)),
         installAccount,
@@ -972,7 +994,6 @@ export function HostApp(props: HostAppProps) {
   return (
     <AppShell
       {...shell}
-      onOpenPrivacy={findSettingsPage(availableSettingsPages(settingsPages, hostState.authenticated), 'privacy') ? () => openSection('privacy') : undefined}
       insideApp={insideApp}
       accountRef={accountRef}
       agentsRef={agentsRef}
@@ -1160,14 +1181,19 @@ export function HostApp(props: HostAppProps) {
               onNotify={notify}
             />
           )}
-          {hostState.authenticated && domains && readyDomains.includes('storage') && findSettingsPage(settingsPages, 'privacy') && (
+          {hostState.authenticated && domains && readyDomains.includes('storage') && (
             // 每个账号的素材文件夹是分开的，换了人重新提一次。
             <StorageNotice
               key={`storage:${owner ?? 'signed-out'}`}
               storage={domains.storage}
-              quiet={openSettings !== null}
+              sessionRevision={hostState.sessionRevision}
+              quiet={openSettings !== null || !findSettingsPage(settingsPages, 'privacy')}
               showToast={showToast}
               onOpen={() => openSection('privacy')}
+              onRecovered={works && workingFeatures.has('apps') ? () => followNotice('page', () => {
+                recoveredWorksRequest.ask(place.scope)
+                openPage('apps', 'sidebar')
+              }) : undefined}
             />
           )}
           {windowPrompts(<>{pageText.question}{installLogin.question}{settingsText.question}</>)}

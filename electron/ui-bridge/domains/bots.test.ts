@@ -77,6 +77,21 @@ describe('bots domain input', () => {
     expect(() => read('updateDraft', { draftId: 'd', revision: 1, scheduleEnabled: true })).toThrow()
   })
 
+  it('keeps folder selection native and ties the new file list to one folder', () => {
+    const choose = { companionId: 'a', chooseFolder: true }
+    const select = { companionId: 'a', folderId: 'folder-1', selectedFileIds: ['first'] }
+    expect(read('updateSettings', choose)).toEqual(choose)
+    expect(read('updateSettings', select)).toEqual(select)
+    for (const input of [
+      { ...choose, path: '/home' }, { ...choose, chooseFolder: false }, { ...choose, ai: 'gpt' },
+      { ...choose, ...select }, { ...select, folderId: undefined }, { ...select, selectedFileIds: [] },
+      { ...select, selectedFileIds: ['../'] }, { ...select, selectedFileIds: Array(21).fill('f') },
+    ]) expect(() => read('updateSettings', input)).toThrow()
+    fc.assert(fc.property(fc.string(), (path) => {
+      expect(() => read('updateSettings', { ...select, path })).toThrow()
+    }))
+  })
+
   it('does not log what the customer wrote', () => {
     expect(botsDomain.methods.getRequestDraft.log).toBe('secret')
     expect(botsDomain.methods.saveRequestDraft.log).toBe('secret')

@@ -95,7 +95,11 @@ export const standardAccountUpdateNotice = '当前系统账号不是管理员，
  */
 export const idleInstallNoticeTail = '电脑空闲时星芒也会自动安装。'
 
-export function updateDesktopNotification(snapshot: UpdateSnapshot, autoUpdate = false): { key: string; version: string; stage: 'available' | 'downloaded' | 'disk'; title: string; body: string } | null {
+export function updateDesktopNotification(
+  snapshot: UpdateSnapshot,
+  autoUpdate = false,
+  platform: NodeJS.Platform = process.platform,
+): { key: string; version: string; stage: 'available' | 'downloaded' | 'disk'; title: string; body: string } | null {
   if ((snapshot.phase !== 'available' && snapshot.phase !== 'downloaded') || snapshot.error) return null
   const version = snapshot.availableVersion?.trim()
   if (!version || version === snapshot.currentVersion || !/^[a-z0-9][a-z0-9.+_-]{0,79}$/i.test(version)) return null
@@ -135,6 +139,8 @@ export function updateDesktopNotification(snapshot: UpdateSnapshot, autoUpdate =
       body: standardAccountUpdateNotice.replace('重启并安装', uiPageNames().restartToUpdate),
     }
   }
+  // Mac 上关闭窗口后星芒还在运行，要退出应用才会触发退出时安装。
+  const quitAction = platform === 'darwin' ? '退出星芒' : '关闭软件'
   return {
     key: `${version}:${snapshot.phase}`,
     version,
@@ -144,11 +150,11 @@ export function updateDesktopNotification(snapshot: UpdateSnapshot, autoUpdate =
     // 重启并安装」就是在让用户去点一个用不着点的按钮。
     body: autoUpdate
       ? snapshot.phase === 'downloaded'
-        ? `新版 ${version} 已下载，可立即安装，也可在关闭软件或下次启动时安装。${snapshot.idleInstall ? idleInstallNoticeTail : ''}`
+        ? `新版 ${version} 已下载，可立即安装，也可在${quitAction}或下次启动时安装。${snapshot.idleInstall ? idleInstallNoticeTail : ''}`
         : snapshot.installNeedsAdminPassword
           ? `新版 ${version} 正在后台下载；本机安装更新需要输入管理员密码，下载完成后不会自动安装。`
-          : `新版 ${version} 正在后台下载，下载完成后将在关闭软件时自动安装。`
-      : snapshot.phase === 'downloaded' ? `版本 ${version} 已下载，可在「设置 › 版本更新」重启并安装。` : `版本 ${version} 已可下载。`,
+          : `新版 ${version} 正在后台下载，下载完成后将在${quitAction}时自动安装。`
+      : snapshot.phase === 'downloaded' ? `版本 ${version} 已下载，可在「设置 › 版本更新」${uiPageNames().restartToUpdate}。` : `版本 ${version} 已可下载。`,
   }
 }
 

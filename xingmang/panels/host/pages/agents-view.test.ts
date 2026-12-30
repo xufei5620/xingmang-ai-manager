@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentInstallFailureReason } from '../../../core/agents-contract'
 import type { FirstRunInstallState } from '../../../core/first-run-contract'
+import { filterTools } from '../../pages/agents/agents-state'
 import { describeInstall, readInstallView } from '../../pages/first-run/install-copy'
 import { agentLooks, blankSnapshot, findAgentToolId, isAgentToolId, toAgentStatus, toAgentTools } from './agents-view'
 
@@ -10,6 +11,30 @@ describe('agents page view', () => {
   ] as const)('uses the %s action for an account refusal on the tools page', (actionHint, title, retryLabel) => {
     const failed = { kind: 'failed', task: 'install', actionHint, shortLabel: title, title, detail: '请先处理账号。' } as const
     expect(toAgentStatus(failed, 'macos')).toMatchObject({ title, retryLabel })
+  })
+
+  it('distinguishes desktop cards from command-line tools and still finds their previous names', () => {
+    const tools = toAgentTools(blankSnapshot('unknown'), {}, 'windows')
+    expect(tools.map(({ shortName, name }) => shortName ?? name)).toEqual([
+      'DeepSeek', 'Codex', 'Claude Code', 'Grok', 'Antigravity',
+      'DeepSeek 桌面端', 'Codex 桌面端', 'Claude 桌面端', 'WorkBuddy', 'Antigravity 桌面端',
+    ])
+    expect(filterTools(tools, 'Claude Desktop').map(({ id }) => id)).toEqual(['claude-desktop'])
+    expect(filterTools(tools, 'DeepSeek Harness').map(({ id }) => id)).toEqual(['deepseek'])
+    expect(filterTools(tools, 'Codex CLI').map(({ id }) => id)).toEqual(['codex'])
+    expect(filterTools(tools, 'Codex 桌面端').map(({ id }) => id)).toEqual(['codex-desktop'])
+  })
+
+  it('passes on an explicit account mismatch without guessing from the source', () => {
+    const [base] = blankSnapshot('checking').tools
+    const installed = { ...base, status: { kind: 'installed', version: null, updateVersion: null }, sources: ['account'], source: null } as const
+    const tools = toAgentTools({
+      accountLabel: '星芒账号',
+      tools: [{ ...installed, id: 'codex', usesAnotherAccount: true }, { ...installed, id: 'claude' }],
+    }, {}, 'windows')
+    expect(tools[0].usesAnotherAccount).toBe(true)
+    expect(tools[1].usesAnotherAccount).toBeUndefined()
+    expect(tools.map(({ sourceId }) => sourceId)).toEqual([undefined, undefined])
   })
 
   it('lets a customer choose the same official source to repair a damaged configuration', () => {
@@ -35,7 +60,7 @@ describe('agents page view', () => {
     const desktop = { ...cli, id: 'deepseek-desktop', status: { kind: 'not-installed' }, desktopUnsupported: true } as const
     const tools = toAgentTools({ ...base, tools: [cli, desktop] }, {}, 'windows')
     expect(tools[0]).toMatchObject({ id: 'deepseek', group: 'command-line', status: { version: '0.8.2' } })
-    expect(tools[1]).toMatchObject({ id: 'deepseek-desktop', name: 'DeepSeek 桌面版', group: 'desktop', sources: [], desktopUnsupported: true, canReinstall: false })
+    expect(tools[1]).toMatchObject({ id: 'deepseek-desktop', name: 'DeepSeek 桌面端', group: 'desktop', sources: [], desktopUnsupported: true, canReinstall: false })
     expect(toAgentTools({ ...base, tools: [cli] }, {}, 'windows')).toEqual([tools[0]])
     expect(findAgentToolId('dsh')).toBe('deepseek')
   })

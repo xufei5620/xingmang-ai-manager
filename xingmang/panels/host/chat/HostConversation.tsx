@@ -75,7 +75,7 @@ function ConversationVisit(props: HostConversationProps) {
   const known = detail ?? state.list.items.find(({ conversationId }) => conversationId === id) ?? props.summary
   const providerId = known?.providerId ?? state.providerId
   const provider = retryProvider(state.providers.find((candidate) => candidate.id === providerId) ?? describeMissingProvider(providerId), view)
-  const models = modelReadStatus(state.catalog, provider, chat)
+  const models = modelReadStatus(state, provider, chat)
 
   const missing = describeMissing(view?.missing ?? [])
   const retry = view?.outgoing && view.selectingRetry
@@ -84,6 +84,7 @@ function ConversationVisit(props: HostConversationProps) {
     ? !provider.models.length ? 'none' : chat.choiceFor(id).modelId ? 'ready' : 'choose'
     : undefined
   const retryHint = retry && (replacement === 'none' ? '消息未发送，原话和附件仍在上方'
+    : !provider.models.length ? undefined
     : replacement === 'choose' ? '请选择其他模型，再重试原消息'
     : imageConflict ? '请换一个能看图片的模型，或点「不重试了」'
     : `请选好模型和权限，再点原消息上的「${view.outgoing?.status.kind === 'unsent' ? '重新发送' : '重试'}」`)
@@ -140,6 +141,7 @@ function ConversationVisit(props: HostConversationProps) {
       forking={view?.forking}
       movingFolder={movingFolder || Boolean(stranded && view?.forking)}
       earlier={view?.earlier ?? 'idle'}
+      earlierFailure={view?.earlierFailure}
       answeringRequestId={view?.answeringRequestId}
       questionLog={view?.questionLog}
       rechargedBalanceLabel={view?.rechargedBalanceLabel}
@@ -177,13 +179,13 @@ function ConversationVisit(props: HostConversationProps) {
               if (view?.outgoing?.status.kind === 'blocked' && view.outgoing.status.code === 'CONVERSATION_IN_USE') return submitOnce(() => chat.resend(id))
               return chat.resend(id)
             case 'recharge': return props.onRecharge()
+            case 'reload-models': return submitOnce(chat.reloadCatalog)
             case 'enable-key': return props.onOpenDisabledKeys()
             case 'install':
             case 'configure': return props.onOpenAgents()
             case 'sign-in': return props.onSignIn()
             case 'new-conversation': return props.onNewConversation()
             case 'choose-folder': return submitOnce(async () => props.onChooseFolder?.())
-            case 'compact': return onNotify('暂不支持压缩上下文，请新建对话继续')
           }
         },
         onResend: () => view?.retryChoice ? submitOnce(() => chat.resend(id)) : chat.resend(id),

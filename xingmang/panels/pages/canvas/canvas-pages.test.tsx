@@ -37,6 +37,16 @@ function drawBoard(change: Partial<CanvasBoardProps> = {}, nodes: ReadonlyArray<
   }
   return draw(<CanvasBoard {...props} />)
 }
+it('shows where the pictures already saved from a partial reply went', () => {
+  const message = '已保存 2 张图片，可在「我的素材」查看。'
+  for (const status of ['unsaved', 'unconfirmed'] as const) {
+    const html = drawTurn({ id: 'o', status, message })
+    expect(html).toContain(message)
+    expect(html).toContain(status === 'unsaved' ? '重新保存' : '查询结果')
+    expect(button(html, '重试')).toBe('')
+  }
+})
+
 it('offers free cancellation only for queued pictures on the board and in a product kit', () => {
   for (const status of ['queued', 'running'] as const) {
     const board = drawBoard({ onCancelNode: nothing }, [{ ...picture, assetId: undefined, previewUrl: undefined, state: status, operationId: 'o' }])
@@ -143,6 +153,36 @@ describe('canvas features switched off from outside', () => {
   })
 })
 
+describe('canvas model list notices', () => {
+  it('offers a single read-only retry as soon as the canvas opens and keeps it separate from the generation buttons', () => {
+    const column = (loading: boolean, videoOnly = false) => draw(
+      <CanvasColumn section="all" boardId={undefined} boards={sampleBoards} features={everything} onOpen={nothing} onOpenBoard={nothing} modelProblem={{ loading, videoOnly, onReload: nothing }} />,
+    )
+    const failed = column(false)
+    expect(failed).toContain('没有读到模型，请检查网络后再试。')
+    expect(failed.match(/>重新读取<\/button>/g)).toHaveLength(1)
+    expect(button(failed, '重新读取')).not.toMatch(/disabled|按用量扣费/)
+    expect(column(true)).toContain('正在读取模型')
+    expect(button(column(true), '重新读取')).toContain('disabled=""')
+    expect(column(false, true)).toContain('没有读到视频模型')
+    expect(draw(<CanvasColumn section="image" boardId={undefined} boards={sampleBoards} features={everything} onOpen={nothing} onOpenBoard={nothing} />)).not.toContain('重新读取')
+  })
+
+  it('distinguishes a failed read from a genuinely empty model list and blocks repeat orders', () => {
+    const unread = { ...options, image: [], block: 'models-not-read' as const }
+    const board = drawBoard({ options: unread })
+    expect(board).toContain('模型读取失败')
+    expect(board).not.toContain('暂无可用模型')
+    expect(button(board, '生成')).toContain('disabled=""')
+    const reading = drawBoard({ options: { ...unread, loading: true } })
+    expect(reading).toContain('正在读取模型')
+    expect(reading).not.toContain('模型读取失败')
+    expect(button(reading, '生成')).toContain('disabled=""')
+    expect(button(drawTurn({ id: 'o', status: 'done', url: 'a.webp' }, unread), '重新生成')).toContain('disabled=""')
+    expect(button(drawTurn({ id: 'o', status: 'failed', charge: 'unknown' }, unread), '重试')).toContain('disabled=""')
+  })
+})
+
 describe('canvas money wording', () => {
   it('says what a paid button will do before it is clicked', () => {
     expect(button(drawBoard(), '生成')).toContain('title="生成 4 张图片，按用量扣费"')
@@ -175,6 +215,25 @@ describe('canvas money wording', () => {
     }
     expect(drawTurn({ id: '1', status: 'unsaved' })).toMatch(/已经生成并扣费.*重新保存/)
     expect(drawTurn({ id: '1', status: 'failed', charge: 'not-charged', message: '图片太大' })).toContain('图片太大（未扣费）')
+  })
+
+  it('explains a refusal on a board, a picture and an edit without offering a paid retry', () => {
+    const refused: GenerationOutput = { id: '1', status: 'rejected', charge: 'unknown' }
+    for (const html of [
+      drawBoard({}, [{ ...picture, state: 'rejected', charge: 'unknown', assetId: undefined, previewUrl: undefined }]),
+      drawTurn(refused),
+      drawEdit({ start: { tool: 'mask' }, outputs: [refused] }),
+    ]) {
+      expect(html).toContain('描述没通过审核，换个说法再试')
+      expect(html).toContain('可能已扣费')
+      expect(button(html, '改描述')).not.toBe('')
+      expect(button(html, '重试')).toBe('')
+      expect(button(html, '重新生成')).toBe('')
+    }
+    const failed = drawBoard({}, [{ ...picture, state: 'failed', failureMessage: '参考图过大。', charge: 'not-charged' }])
+    expect(failed).toContain('参考图过大。')
+    expect(failed).toContain('未扣费')
+    expect(button(failed, '重试')).not.toBe('')
   })
 
   it('asks only to look the result up when it is unclear, never to generate again', () => {
@@ -219,8 +278,9 @@ describe('canvas pictures shown as they are', () => {
     expect(button(kit('style.webp'), '更换参考风格')).not.toBe('')
     expect(button(kit(undefined), '更换商品图')).not.toBe('')
     expect(kit('style.webp')).not.toContain('修改描述')
-    expect(button(drawTurn(refused), '修改描述')).not.toBe('')
-    expect(button(drawEdit({ start: { tool: 'mask' }, outputs: [refused] }), '修改描述')).not.toBe('')
+    expect(kit('style.webp')).not.toContain('改描述')
+    expect(button(drawTurn(refused), '改描述')).not.toBe('')
+    expect(button(drawEdit({ start: { tool: 'mask' }, outputs: [refused] }), '改描述')).not.toBe('')
     expect(button(drawEdit({ start: { tool: 'angle' }, outputs: [refused] }), '更换图片')).not.toBe('')
   })
 
@@ -355,6 +415,14 @@ describe('canvas video page', () => {
     expect(bar(true)).toContain('正在读取模型')
     expect(bar(true)).not.toContain('暂无可用模型')
     expect(bar(false)).toContain('暂无可用模型')
+  })
+
+  it('offers only to edit the description of a rejected video', () => {
+    const refused = drawClip({ id: 'o', status: 'rejected', charge: 'unknown' })
+    expect(refused).toContain('描述没通过审核，换个说法再试')
+    expect(button(refused, '改描述')).not.toBe('')
+    expect(button(refused, '重试')).toBe('')
+    expect(button(refused, '重新生成')).toBe('')
   })
 
   it('says that a failed clip may have been charged and where to check', () => {

@@ -22,6 +22,14 @@ function turn(turnId: string, change: Partial<CanvasTurn> = {}): CanvasTurn {
 }
 
 describe('canvas mapping', () => {
+  it('shows the saved portion of an incomplete multi-picture reply without offering a new order', () => {
+    const customerMessage = '已保存 2 张图片，可在「我的素材」查看。'
+    for (const status of ['unsaved', 'unconfirmed'] as const) {
+      expect(toGenerationOutput({ outputId: 'o', status, assetId: 'first', customerMessage }, () => undefined))
+        .toEqual({ id: 'o', status, message: customerMessage })
+    }
+  })
+
   it('never claims something was not charged unless the main process said so', () => {
     const output = (change: Partial<CanvasOutput>): CanvasOutput => ({ outputId: 'o', status: 'failed', ...change })
     expect(toNodeResult(output({}))).toEqual({ state: 'failed', charge: 'unknown' })
@@ -160,7 +168,7 @@ describe('canvas pictures', () => {
     try {
       let connected = false
       const ids = ['a', 'b', 'c']
-      const fetchImage = vi.fn(async (assetId: string) => connected ? image(assetId) : 'elsewhere' as const)
+      const fetchImage = vi.fn(async (assetId: string) => connected ? image(assetId) : { problem: 'elsewhere' as const, customerMessage: '请接回硬盘。' })
       // 跟真的一样：每说一次变了，界面就再画一遍。
       const draw = () => ids.map((id) => pictures.get(id, 'thumbnail')?.dataUrl)
       const pictures = createCanvasPictures(fetchImage, () => void draw())
@@ -187,7 +195,9 @@ describe('canvas pictures', () => {
 
   it('looks at once when the customer comes back to the window, and not at all for pictures that are nowhere', async () => {
     let connected = false
-    const fetchImage = vi.fn(async (assetId: string) => assetId === 'gone' ? 'missing' as const : connected ? image(assetId) : 'elsewhere' as const)
+    const fetchImage = vi.fn(async (assetId: string) => assetId === 'gone'
+      ? { problem: 'missing' as const, customerMessage: '图片没有找到。' }
+      : connected ? image(assetId) : { problem: 'elsewhere' as const, customerMessage: '请接回硬盘。' })
     const pictures = createCanvasPictures(fetchImage, () => undefined)
     await pictures.load('gone', 'thumbnail')
     pictures.get('gone', 'thumbnail')

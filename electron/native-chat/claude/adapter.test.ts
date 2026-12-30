@@ -595,6 +595,37 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(16)
   })
 
+  it('keeps model access and input failures specific after processing the Claude result frame', async () => {
+    const sb = makeSandbox()
+    const fetchImpl = vi.fn<typeof fetch>()
+    const adapter = createClaudeNativeChatAdapter({
+      resolveCredentials: () => ({ baseUrl: 'http://127.0.0.1:1', apiKey: 'fake-credential' }),
+      allowLoopbackUpstream: true,
+      tempRootDir: sb.tempRootDir,
+      resolveCommand: async () => ({ executable: process.execPath, argv: [sb.scriptPath] }),
+      env: { ...process.env, HOME: sb.homeDir, USERPROFILE: sb.homeDir, CLAUDE_CONFIG_DIR: sb.claudeConfigDir },
+      fetchImpl,
+    })
+    cleanups.push(() => adapter.close({ reason: 'shutdown' }).then(() => undefined))
+    const events: NativeChatAdapterEvent[] = []
+    adapter.subscribe(event => events.push(event))
+    const { nativeSessionId } = await adapter.openOrResumeSession({ projectFolder: sb.projectFolder, permissionMode: 'ask' })
+    for (const [status, message, code, reason] of [
+      [403, 'Unauthorized to access group private-demo', 'MODEL_UNAVAILABLE', '不能使用这个分组'],
+      [400, 'maximum context length reached', 'CONTEXT_FULL', '上下文'],
+      [413, 'payload too large', 'ATTACHMENT_LIMIT_EXCEEDED', '新建对话'],
+      [503, 'no available channel for private-demo', 'MODEL_TEMPORARILY_UNAVAILABLE', '换一个模型'],
+    ] as const) {
+      fetchImpl.mockResolvedValueOnce(Response.json({ error: { message } }, { status }))
+      const requestId = `model-${status}`
+      await adapter.sendMessage({ nativeSessionId, requestId, permissionMode: 'ask', text: 'hi' })
+      await vi.waitFor(() => expect(events.at(-1)).toMatchObject({ type: 'turn-failed', requestId }))
+      expect.soft(events.at(-1)).toMatchObject({ error: { code, customerMessage: expect.stringContaining(reason) } })
+    }
+    expect(JSON.stringify(events)).not.toContain('private-demo')
+    expect(fetchImpl).toHaveBeenCalledTimes(4)
+  })
+
   it('keeps bare 401s out of quota receipts when Claude only emits a synthetic error', async () => {
     const sb = makeSandbox()
     const clients = vi.spyOn(streamClient, 'spawnClaudeStreamClient')

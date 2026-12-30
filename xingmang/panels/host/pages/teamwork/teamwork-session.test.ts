@@ -157,6 +157,53 @@ describe('teamwork page session', () => {
     next.stop()
   })
 
+  it('passes the current text preview through and drops a reply after rollback', async () => {
+    const document = { name: '周报.md', format: 'markdown', text: '## 任务正文' } as const
+    const f = await fixture({ getResultPicture: async () => ({ ok: true, data: document }) })
+    f.emit(snapshot(3, { status: 'completed' }))
+    expect(await f.session.readResultPicture()).toEqual(document)
+    const pending = f.session.readResultPicture()
+    const rolledBack = { taskId: 't', updatedAt: '2' } as TaskRollbackSnapshot
+    for (const listener of f.undoListeners) listener({ type: 'task-updated', sessionRevision: 1, snapshot: rolledBack })
+    expect(await pending).toBeUndefined()
+    f.stop()
+  })
+
+  it('explains an unreadable undo record but stays quiet before any writes', async () => {
+    const empty = await fixture()
+    expect(empty.notify).not.toHaveBeenCalled()
+    empty.stop()
+    const customerMessage = '请用新版星芒打开这份撤销记录。'
+    const f = await fixture({}, {
+      getTaskSnapshot: async () => ({ ok: false, error: { code: 'TASK_NOT_FOUND', retryable: false, actionHint: 'restart-app', customerMessage } }),
+    })
+    expect(f.notify).toHaveBeenCalledExactlyOnceWith(customerMessage)
+    f.stop()
+  })
+
+  it('discards an old warning after the account or task changes, a new snapshot, or closing', async () => {
+    for (const step of ['account', 'task', 'snapshot', 'close']) {
+      let release!: () => void
+      const pending = new Promise<void>((resolve) => { release = resolve })
+      const f = await fixture({}, {
+        async getTaskSnapshot() {
+          await pending
+          return { ok: false, error: { code: 'TASK_NOT_FOUND', retryable: false, actionHint: 'restart-app', customerMessage: '旧提示' } }
+        },
+      })
+      if (step === 'close') f.stop()
+      if (step === 'task') f.emit(snapshot(1, { teamworkId: 'other' }))
+      for (const receive of f.undoListeners) {
+        if (step === 'account') receive({ type: 'account-scope-reset', sessionRevision: 2, lease: null })
+        if (step === 'snapshot') receive({ type: 'task-updated', sessionRevision: 1, snapshot: { taskId: 't' } as TaskRollbackSnapshot })
+      }
+      release()
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(f.notify).not.toHaveBeenCalled()
+      f.stop()
+    }
+  })
+
   it('requests just the completed revision and falls back quietly when it cannot be pictured', async () => {
     const picture = { url: 'data:image/webp;base64,UklGRg==', width: 1280, height: 720 }
     const getResultPicture = vi.fn<TeamworkDomains['teamwork']['getResultPicture']>()
@@ -174,6 +221,18 @@ describe('teamwork page session', () => {
     expect(await f.session.readResultPicture()).toBeNull()
     expect(await f.session.readResultPicture()).toBeNull()
     expect(f.notify).not.toHaveBeenCalled()
+    f.stop()
+  })
+
+  it('rejects blank and oversized document previews even for multibyte text', async () => {
+    const preview = { name: '说明.txt', format: 'text' } as const
+    const getResultPicture = vi.fn<TeamworkDomains['teamwork']['getResultPicture']>()
+      .mockResolvedValueOnce({ ok: true, data: { ...preview, text: ' \n' } })
+      .mockResolvedValueOnce({ ok: true, data: { ...preview, text: '文'.repeat(50_000) } })
+    const f = await fixture({ getResultPicture })
+    f.emit(snapshot(3, { status: 'completed' }))
+    expect(await f.session.readResultPicture()).toBeNull()
+    expect(await f.session.readResultPicture()).toBeNull()
     f.stop()
   })
 

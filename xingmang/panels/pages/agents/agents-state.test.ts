@@ -21,8 +21,8 @@ describe('agents state', () => {
     const started = { ...queued, kind: 'running' } as const
     expect([describeProgress(queued), describeStatus(queued)]).toEqual(['等待卸载', '等待卸载'])
     expect([describeProgress(started), describeStatus(started)]).toEqual(['正在卸载', '正在卸载'])
-    expect(announceProgress([{ name: 'DeepSeek 桌面版', status: queued }])).toBe('DeepSeek 桌面版等待卸载')
-    expect(announceProgress([{ name: 'DeepSeek 桌面版', status: started }])).toBe('DeepSeek 桌面版正在卸载')
+    expect(announceProgress([{ name: 'DeepSeek 桌面端', status: queued }])).toBe('DeepSeek 桌面端等待卸载')
+    expect(announceProgress([{ name: 'DeepSeek 桌面端', status: started }])).toBe('DeepSeek 桌面端正在卸载')
   })
 
   it('has something to read out only when the step changes, not for every percent', () => {
@@ -71,6 +71,21 @@ describe('agents state', () => {
     expect(filterTools(agentTools, ' CODEX ').map(({ id }) => id)).toEqual(['codex', 'codex-desktop'])
     expect(filterMoreTools(agentMoreTools, 'kimi').map(({ id }) => id)).toEqual(['kimi'])
     expect(filterTools(agentTools, '')).toHaveLength(agentTools.length)
+  })
+
+  it.each([
+    ['Codex CLI', 'codex'],
+    ['Codex 命令行', 'codex'],
+    [' codex命令行版 ', 'codex'],
+    ['Codex Desktop', 'codex-desktop'],
+    ['Claude 桌面端', 'claude-desktop'],
+    ['Claude CLI', 'claude'],
+    ['  ClAuDe   CODE  ', 'claude'],
+    ['Grok CLI', 'grok'],
+    ['Antigravity 命令行', 'antigravity'],
+    ['Antigravity Desktop', 'antigravity-desktop'],
+  ])('finds only the matching edition for %s in the preview catalog', (query, id) => {
+    expect(filterTools(agentTools, query).map((tool) => tool.id)).toEqual([id])
   })
 
   it('leaves the API key step out for tools with their own accounts', () => {

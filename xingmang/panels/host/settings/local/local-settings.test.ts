@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { UiSettings } from '../../../../core/settings-contract'
-import { readySettingsPages, type HostSettingsPage } from '../define'
+import { availableSettingsPages, readySettingsPages, type HostSettingsPage } from '../define'
 import * as shippedSettings from '../registry'
 import { describeLastActive, describeLoginDevice } from './device-name'
 import { pickResettable } from './DeviceSettings'
@@ -72,10 +72,16 @@ describe('password problems', () => {
 describe('settings pages', () => {
   const pages = Object.values<HostSettingsPage>(shippedSettings)
 
+  it('offers privacy before login with only local settings available', () => {
+    const local = availableSettingsPages(readySettingsPages(pages, ['settings']), false)
+    expect(local.map(({ section }) => section).sort()).toEqual(['appearance', 'general', 'network', 'privacy', 'shortcuts'])
+    expect(availableSettingsPages(readySettingsPages(pages, ['deviceData', 'storage']), false)).toEqual([])
+  })
+
   it('offers a page only when every domain it needs is connected', () => {
     // 订单只用最早那份账单接口，不等别的领域，一直都在。
     expect(readySettingsPages(pages, []).map(({ section }) => section)).toEqual(['orders'])
-    expect(readySettingsPages(pages, ['settings']).map(({ section }) => section).sort()).toEqual(['appearance', 'conversation', 'general', 'network', 'orders', 'shortcuts'])
+    expect(readySettingsPages(pages, ['settings']).map(({ section }) => section).sort()).toEqual(['appearance', 'conversation', 'general', 'network', 'orders', 'privacy', 'shortcuts'])
     expect(readySettingsPages(pages, ['updates', 'settings']).map(({ section }) => section)).toContain('updates')
     expect(readySettingsPages(pages, ['avatars']).map(({ section }) => section)).toEqual(['profile', 'orders'])
   })
