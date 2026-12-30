@@ -397,6 +397,28 @@ test('the uninstaller counts an entry that is already gone as moved aside', () =
   assert.ok(move.indexOf('${IfNot} ${FileExists}') < move.indexOf('Rename'))
 })
 
+test('all custom installer dialogs have a non-interactive exit, including both old uninstall roots', () => {
+  const contents = readCustomInclude()
+  const boxes = contents.match(/^\s*MessageBox\s+.*$/gmi)
+  assert.ok(boxes.length > 0)
+  for (const box of boxes) {
+    const answer = /MB_(?:RETRYCANCEL|OKCANCEL)/.test(box) ? 'IDCANCEL' : 'IDOK'
+    assert.ok(box.includes(` /SD ${answer}`), box)
+  }
+  const util = fs.readFileSync(require.resolve('app-builder-lib/templates/nsis/include/installUtil.nsh'), 'utf8')
+  for (const hook of ['customUnInstallCheck', 'customUnInstallCheckCurrentUser']) {
+    assert.ok(util.includes(`!insertmacro ${hook}\n`))
+    assert.match(bodyOf(contents, `!macro ${hook}\n`, '!macroend'), /Call xingmangHandleOldUninstallResult/)
+  }
+})
+
+test('silent installs decline unsupported systems before the template can ask about them', () => {
+  const script = fs.readFileSync(require.resolve('app-builder-lib/templates/nsis/installer.nsi'), 'utf8')
+  assert.match(script, /!insertmacro preInit[\s\S]*!insertmacro check64BitAndSetRegView[\s\S]*!insertmacro customInit/)
+  const early = bodyOf(readCustomInclude(), '!macro preInit', '!macroend')
+  assert.match(early, /\$\{If\} \$\{Silent\}\s+\$\{IfNot\} \$\{AtLeastWin10\}\s+\$\{OrIfNot\} \$\{RunningX64\}\s+SetErrorLevel 2\s+Quit/)
+})
+
 test('an old uninstaller that gives up gets a Chinese retry dialog instead of the template\'s English one', () => {
   const contents = readCustomInclude()
   // 定义了 customUnInstallCheck，模板 handleUninstallResult 里那句英文 MessageBox 就整段跳过。
@@ -412,30 +434,39 @@ test('an old uninstaller that gives up gets a Chinese retry dialog instead of th
   const launchFailed = handle.indexOf('${If} ${Errors}')
   assert.notEqual(launchFailed, -1)
   assert.ok(launchFailed < handle.indexOf('${If} $R0 == 0'))
-  assert.match(handle.slice(launchFailed, handle.indexOf('${EndIf}', launchFailed)), /^\s*Return$/m)
+  assert.match(handle.slice(launchFailed, handle.indexOf('${If} $R0 == 0')), /\n\s*Return\s+\$\{EndIf\}\s*$/)
 
   const box = handle.match(/MessageBox ([^ ]+) "([^"]+)" (.*)\n/)
   assert.ok(box, 'no message box')
   assert.match(box[1], /^MB_RETRYCANCEL\|/)
   assert.doesNotMatch(box[2], /[A-Za-z]{4,}/, 'the dialog speaks English')
   assert.match(box[2], /重试/)
-  // 不带 /SD：更新器拉起的静默升级里，这个框是客户唯一能看到的东西。
-  assert.equal(box[3], 'IDRETRY xingmangOldUninstallRetry')
+  // 模板已经重试过。静默时再自动选重试会回到同一个框，永远退不出去。
+  assert.equal(box[3], '/SD IDCANCEL IDRETRY xingmangOldUninstallRetry')
   // 取消：跟模板一样以 2 退出。
   const cancel = handle.slice(handle.indexOf(box[0]) + box[0].length, handle.indexOf('xingmangOldUninstallRetry:'))
   assert.match(cancel, /^\s*SetErrorLevel 2\n\s*Quit\n\s*$/)
 })
 
-test('retrying force-closes the app by absolute path, leaves its terminal windows alone and runs the old uninstaller again', () => {
-  const handle = bodyOf(readCustomInclude(), 'Function xingmangHandleOldUninstallResult', 'FunctionEnd')
+test('retrying and both builder entry points use the same scoped close and check again before handing off', () => {
+  const contents = readCustomInclude()
+  const handle = bodyOf(contents, 'Function xingmangHandleOldUninstallResult', 'FunctionEnd')
   const retry = handle.slice(handle.indexOf('xingmangOldUninstallRetry:'))
-  const kill = retry.match(/nsExec::Exec `([^`]+)`/)
-  assert.ok(kill, 'the retry does not close the app')
-  // 系统目录里的绝对路径，不查 PATH（I14）；参数全是编译期常量（I1）。
-  assert.equal(kill[1], '"$SYSDIR\\taskkill.exe" /F /IM "${APP_EXECUTABLE_FILENAME}"')
-  // /T 会连星芒打开的命令行窗口一起关掉，那是客户正在用的。
-  assert.doesNotMatch(kill[1], /\/T\b/)
-  assert.match(retry, /Push "SHELL_CONTEXT"\n\s*Call uninstallOldVersion\n\s*Goto xingmangOldUninstallCheck\n/)
+  const builder = fs.readFileSync(require.resolve('app-builder-lib/templates/nsis/include/allowOnlyOneInstallerInstance.nsh'), 'utf8')
+  assert.match(builder, /!ifmacrodef customCheckAppRunning\s+!insertmacro customCheckAppRunning\s+!else/)
+  const check = bodyOf(contents, '!macro customCheckAppRunning', '!macroend')
+  for (const entry of [check, retry]) {
+    assert.match(entry, /!insertmacro xingmangCloseDesktopApp[\s\S]*!insertmacro xingmangRequireAppStopped/)
+  }
+  const kills = [...contents.matchAll(/^\s*nsExec::Exec `([^`]*taskkill[^`]*)`/gmi)]
+  assert.equal(kills.length, 2)
+  for (const [, command] of kills) {
+    // I14 仍须走系统目录，不能把用户打开的终端也一起关掉。
+    assert.match(command, /^"\$SYSDIR\\taskkill\.exe" /)
+    assert.match(command, /\/FI "SESSION eq \$R1" \/FI "USERNAME eq \$R7\\\$R6"/)
+    assert.doesNotMatch(command, /\/T\b/i)
+  }
+  assert.match(retry, /!insertmacro xingmangRequireAppStopped\s+Push \$xingmangUninstallRoot\s+Call uninstallOldVersion\s+Goto xingmangOldUninstallCheck/)
   // 走回开头再看一遍结果：没起来照常装、成功就往下装、又失败再问。
   assert.ok(handle.indexOf('xingmangOldUninstallCheck:') < handle.indexOf('${If} ${Errors}'))
 })
