@@ -95,6 +95,7 @@ function installFakeBridge() {
         signIn(true)
         return fail('PASSWORD_CHANGE_UNCONFIRMED', '未能确认新密码是否生效')
       },
+      cancelTwoFactorLogin: record('cancelTwoFactorLogin', async () => ok({ cancelled: true })),
       logout: record('logout', async () => {
         emit('account', { type: 'session-changed', sessionRevision: 2, session: session({ authenticated: false, account: null, sessionRevision: 2 }) })
         return ok({ loggedOut: true, sessionRevision: 2 })
@@ -1270,6 +1271,7 @@ export default function register({ check, open, visit }) {
     await relogin.getByRole('button', { name: '登录', exact: true }).click()
     await goOn.getByText('有 1 个画布还没存上，登录别的账号后就没了').waitFor()
     await goOn.getByRole('button', { name: '取消' }).click()
+    assert.equal((await called(page, 'cancelTwoFactorLogin')).length, 1)
     await words(page).getByText('还没存').waitFor()
     await setDisk(page, { full: false })
     await relogin.getByRole('textbox', { name: '密码' }).fill('demo-password')
