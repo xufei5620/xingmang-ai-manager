@@ -460,16 +460,25 @@ export class ManagedCliKeyStore {
   /**
    * 记下画图技能这次写进配置的两把，没给的那一把同时拿掉。跟 saveGroupCheck 一样只改这一项、不加 revision，
    * 免得同步那一轮正要存的工具 Key 被当成「缓存被别的操作改过」而放弃。跟记着的一样就不写，开机不白写一遍。
-   * 缓存里没有这个账号时不记：工具一把都没缓存上，下次开机照旧取明文，跟以前一样。
+   * 经典界面没有工具记录时照旧不记。1.0 的画图技能有独立的账号选择，不要求先配置任何命令行工具。
    */
-  saveSkillKeys(userId: number, skillKeys: ManagedSkillKeys): Promise<void> {
+  saveSkillKeys(userId: number, skillKeys: ManagedSkillKeys, options?: { allowStandalone: boolean }): Promise<void> {
     return this.enqueue(async () => {
       this.assertEncryptionAvailable()
       const record = await this.readRecord()
       const account = record?.accounts.find((entry) => entry.userId === userId)
-      if (!record || !account) return
-      const previous = readManagedSkillKeys(account.skillKeys)
       const next = readManagedSkillKeys(skillKeys)
+      if (!record || !account) {
+        if (!options?.allowStandalone || !next) return
+        await this.writeRecord({
+          version: CURRENT_VERSION,
+          siteId: this.siteId,
+          revision: record?.revision ?? 0,
+          accounts: [persistedAccount(userId, [], undefined, next), ...(record?.accounts ?? [])].slice(0, MAX_CACHED_ACCOUNTS),
+        })
+        return
+      }
+      const previous = readManagedSkillKeys(account.skillKeys)
       if (managedSkillKeyRoles.every((role) => sameManagedSkillKey(previous?.[role], next?.[role]))) return
       await this.writeRecord({
         ...record,

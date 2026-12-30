@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { managedCliKeyProfiles, sub2ApiManagedCliKeyProfiles, providerIds, type ProviderId } from './catalog'
 import {
@@ -925,6 +926,67 @@ describe('the keys the image skill last wrote', () => {
     const store = new ManagedCliKeyStore(temporaryFilePath(), fakeSafeStorage())
     await store.saveSkillKeys(42, skillKeys)
     await expect(store.readSkillKeys(42)).resolves.toBeUndefined()
+  })
+
+  it.each(['solov', 'solov-api'] as const)('keeps an independent image-only choice on %s without changing the pending tool save', async site => {
+    const file = temporaryFilePath()
+    const { storage, writes } = countingSafeStorage()
+    const store = new ManagedCliKeyStore(file, storage, site)
+    await store.saveSkillKeys(7, {}, { allowStandalone: true })
+    expect(writes()).toBe(0)
+    const revision = store.captureRevision()
+    const image = { image: skillKeys.image }
+    await store.saveSkillKeys(7, image, { allowStandalone: true })
+    await store.saveSkillKeys(7, image, { allowStandalone: true })
+    expect(writes()).toBe(1)
+    expect(store.captureRevision()).toBe(revision)
+    const restarted = new ManagedCliKeyStore(file, storage, site)
+    expect(await restarted.readSkillKeys(7)).toEqual(image)
+    expect(await restarted.read(7)).toEqual([])
+    expect(await restarted.readSkillKeys(8)).toBeUndefined()
+    expect(await store.save(7, [managedKey('codex')], revision)).toBe(true)
+    expect(await store.readSkillKeys(7)).toEqual(image)
+    await store.saveSkillKeys(8, image, { allowStandalone: true })
+    expect(await store.read(7)).toEqual([managedKey('codex')])
+    expect(await store.readSkillKeys(8)).toEqual(image)
+    await store.remove(8, image.image!.id)
+    expect(await store.readSkillKeys(8)).toBeUndefined()
+    expect(await store.readSkillKeys(7)).toEqual(image)
+  })
+
+  it('retains a legacy account when adding a standalone skill and never replaces an unreadable file', async () => {
+    const storage = fakeSafeStorage()
+    const file = temporaryFilePath()
+    fs.mkdirSync(path.dirname(file))
+    const legacy = { version: 1, ...persistedRecord().accounts[0] }
+    fs.writeFileSync(file, storage.encryptString(JSON.stringify(legacy)).toString('base64'))
+    const store = new ManagedCliKeyStore(file, storage)
+    await store.saveSkillKeys(8, skillKeys, { allowStandalone: true })
+    const reopened = new ManagedCliKeyStore(file, storage)
+    expect(await reopened.read(legacy.userId)).toEqual(legacy.keys)
+    expect(await reopened.readSkillKeys(8)).toEqual(skillKeys)
+    fs.writeFileSync(file, 'unreadable')
+    await expect(store.saveSkillKeys(9, skillKeys, { allowStandalone: true })).rejects.toThrow('已损坏')
+    expect(fs.readFileSync(file, 'utf8')).toBe('unreadable')
+  })
+
+  it('never mixes standalone skills with another user in session-only storage with random account and key ids', async () => {
+    const file = temporaryFilePath()
+    const id = fc.integer({ min: 1, max: 1_000_000_000 })
+    await fc.assert(fc.asyncProperty(id, id, fc.constantFrom('solov' as const, 'solov-api' as const), async (user, keyId, site) => {
+      const store = new ManagedCliKeyStore(file, fakeSafeStorage({ isEncryptionAvailable: () => false }), site, 'session-only')
+      const other = user + 1
+      const existing = { ...managedKey('codex'), id: keyId }
+      await store.save(other, [existing])
+      const skill = { image: { ...skillKeys.image!, id: keyId } }
+      await store.saveSkillKeys(user, skill, { allowStandalone: true })
+      expect(await store.readSkillKeys(user)).toEqual(skill)
+      expect(await store.readSkillKeys(other)).toBeUndefined()
+      await store.remove(user, keyId)
+      expect(await store.readSkillKeys(user)).toBeUndefined()
+      expect(await store.read(other)).toEqual([existing])
+    }), { numRuns: 100 })
+    expect(fs.existsSync(file)).toBe(false)
   })
 
   it('forgets a revoked one, bumping the revision only when a tool held it too', async () => {

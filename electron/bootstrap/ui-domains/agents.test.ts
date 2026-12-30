@@ -7,6 +7,7 @@ const state = vi.hoisted(() => ({
   focus: new Set<(event?: unknown, window?: object) => void>(),
   confirmSwitch: undefined as (() => Promise<boolean>) | undefined,
   run: vi.fn(),
+  inspectImage: vi.fn(),
   desktop: vi.fn(),
   terminal: vi.fn(),
   confirm: vi.fn(),
@@ -25,7 +26,7 @@ vi.mock('../../agents/host-operations', () => ({
   createHostOperations: (_options: unknown, _ready: unknown, confirmSwitch: typeof state.confirmSwitch) => {
     state.confirmSwitch = confirmSwitch
     state.order.push('bound')
-    return { run: state.run, confirmNewLaunchWorkspace: state.confirm, assertInstallAccount: vi.fn(), dispose: () => { state.order.push('unbound') } }
+    return { run: state.run, imageSkill: { inspect: state.inspectImage }, confirmNewLaunchWorkspace: state.confirm, assertInstallAccount: vi.fn(), dispose: () => { state.order.push('unbound') } }
   },
 }))
 vi.mock('../../agents/deepseek-terminal', () => ({ launchDeepSeekTerminal: state.terminal }))
@@ -80,6 +81,7 @@ function createFixture(withTool = false, platform: NodeJS.Platform = 'win32', re
 beforeEach(() => {
   state.focus.clear()
   state.run.mockReset()
+  state.inspectImage.mockReset()
   state.desktop.mockReset()
   state.terminal.mockReset()
   state.confirm.mockReset()
@@ -87,6 +89,21 @@ beforeEach(() => {
 })
 
 describe('agents runtime', () => {
+  it('updates the paused image reminder after cleanup without a manual recheck', async () => {
+    state.inspectImage.mockResolvedValue('another')
+    const { runtime, scanSystem } = createFixture(true)
+    try {
+      await runtime.service.getSnapshot()
+      await vi.waitFor(async () => expect(await runtime.service.getSnapshot()).toMatchObject({ data: { imageSkillAccount: 'another' } }))
+      state.inspectImage.mockResolvedValue('paused')
+      runtime.toolNoticed?.()
+      await vi.waitFor(async () => expect(await runtime.service.getSnapshot()).toMatchObject({ data: { imageSkillAccount: 'paused' } }))
+      expect(scanSystem).toHaveBeenCalledOnce()
+    } finally {
+      runtime.dispose?.()
+    }
+  })
+
   it('routes the DeepSeek desktop and original terminal through separate queues and honors the workspace guard', async () => {
     const { runtime, launch, enqueue, release, main } = createFixture(true, 'darwin')
     const service = runtime.service

@@ -16,7 +16,7 @@ import {
   updateStaleXingmangAiSkillCopies,
   xingmangAiSkillStaleFingerprint,
 } from '../../xingmang-ai-skill'
-import type { XingmangAiSkillStaleCopy, XingmangAiSkillUpdateResult } from '../../xingmang-ai-skill'
+import type { XingmangAiSkillKeyStore, XingmangAiSkillStaleCopy, XingmangAiSkillUpdateResult } from '../../xingmang-ai-skill'
 import type { AccountImageSkillUpdateResult, AccountKeysPage } from '../../ipc-contract'
 import {
   parseAccountKeyCliConfigurationInput,
@@ -51,7 +51,7 @@ export function describeImageSkillUpdate(result: XingmangAiSkillUpdateResult): A
 }
 
 /** 单独确认画图技能时只走这一段，不能顺手重签其他工具的密钥。 */
-export async function syncCurrentImageSkill(ctx: IpcHandlerContext) {
+export async function syncCurrentImageSkill(ctx: IpcHandlerContext, keyStore: XingmangAiSkillKeyStore | undefined = ctx.options.managedCliKeys) {
   const { options, service, automaticProvisioning } = ctx
   const skill = options.xingmangAiSkill
   if (!skill) return
@@ -70,7 +70,7 @@ export async function syncCurrentImageSkill(ctx: IpcHandlerContext) {
     fetchAvailableModels: (apiKey) => service.fetchAvailableModels(apiKey),
     loadAccountGroupHints: () => loadAccountGroupHints(automaticProvisioning),
     // 明文已在本机缓存时不再取一次，取明文和登录共用限流。
-    keyStore: options.managedCliKeys,
+    keyStore,
   })
 }
 

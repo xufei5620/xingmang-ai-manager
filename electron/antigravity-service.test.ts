@@ -8,7 +8,7 @@ import type { AccountSourceTarget } from './account-source-switch'
 import { staleAccountMessage, type QueuedAccountWork } from './account-work-gate'
 import type { AntigravityDesktopChineseOptions, AntigravityDesktopChineseWatch } from './antigravity-desktop-cdp'
 import { resolveBundledAntigravityChinesePackPath } from './antigravity-desktop-chinese'
-import { assertCompleteAntigravityEnvironment, type AntigravityEnvironmentValues, type AntigravityGatewayEnvironment } from './antigravity-gateway'
+import { antigravityGatewayVariableNames, assertCompleteAntigravityEnvironment, type AntigravityEnvironmentValues, type AntigravityGatewayEnvironment } from './antigravity-gateway'
 import { antigravityConfigFilePath, antigravityConfigGatewayValues, buildAntigravityConfigBlocks, readAntigravityConfigFile, readAntigravityGatewayBackup, writeAntigravityConfigFile } from './antigravity-config-file'
 import { ensureMacosAntigravityShellProfile, readMacosAntigravityEnvironment } from './antigravity-macos-environment'
 import {
@@ -39,7 +39,7 @@ import { InstallationQueue, resolveInstallationQueueClaims } from './installatio
 import { CommandRunnerError, type CommandResult, type CommandSpec, type RunCommandOptions } from './command-runner'
 import { buildPowerShellJsonOutputStatements, powerShellUtf8OutputStatement } from './powershell-constrained-language'
 import type { WindowsCliLaunchRequest } from './windows-elevation'
-import type { MacosTerminalLaunchPlan } from './macos-platform'
+import { buildMacosTerminalScript, type MacosTerminalLaunchPlan } from './macos-platform'
 
 const gatewayBaseUrl = 'https://xm-direct.solov.cc'
 const managedKey: AntigravityManagedKey = {
@@ -2422,6 +2422,112 @@ describe('createAntigravityService follow', () => {
       expect(JSON.stringify(h.macTerminals)).not.toContain(previousKey)
     })
 
+    describe.each([
+      ['xm', 'https://xm.solov.cc'],
+      ['api', 'https://api-direct.solov.cc'],
+    ] as const)('confirmed launches in the %s package', (packageSite, url) => {
+      const kept = { ...previousEnvironment, AGY_LLM_GATEWAY_URL: url, AGY_LLM_GATEWAY_MODELS: 'gemini-4-carbon,gemini-4-neon' }
+
+      it.each(['win32', 'darwin'] as const)('prevents inherited gateway overrides in both %s launchers', async (platform) => {
+        const mac = platform === 'darwin'
+        const h = protectedHarness({
+          platform, stored: kept, files: mac ? [macCli, macExecutable] : [windowsCli, windowsDesktop], directories: [macBundle],
+          overrides: { packageSite, gatewayBaseUrl: () => url },
+        })
+        Object.assign(h.deps.env, { AGY_LLM_GATEWAY_URL: 'https://gateway.example.org', agy_llm_gateway_api_key: 'inherited' })
+        const fingerprint = antigravityLaunchFingerprint(await h.service.inspect())
+        expect(fingerprint).toBe(antigravityEnvironmentFingerprint(kept))
+        await h.service.openCli(mac ? macWorkspace : windowsWorkspace, h.resolver, undefined, fingerprint)
+        await expect(h.service.openDesktop(h.resolver, undefined, fingerprint)).resolves.toEqual({ opened: true })
+        for (const plan of [...h.launches, ...h.windowsTerminals]) {
+          expect(antigravityGatewayVariableNames.every(name => plan.env?.[name] === kept[name])).toBe(true)
+          expect(plan.env?.agy_llm_gateway_api_key).toBeUndefined()
+          expect(JSON.stringify(plan.argv)).not.toContain(previousKey)
+        }
+        if (mac) {
+          const script = buildMacosTerminalScript({ ...h.macTerminals[0], launcherPath: '/tmp/launch.zsh' })
+          expect(script).toContain(`unset ${antigravityGatewayVariableNames.join(' ')}`)
+          expect(script).not.toContain(previousKey)
+          expect(script).not.toContain('gateway.example.org')
+        }
+        expect(JSON.stringify(h.logs)).not.toContain(previousKey)
+        expect(h.resolver).not.toHaveBeenCalled()
+        expect(h.writes).toEqual([])
+      })
+
+      it('refuses an incomplete local legacy gateway before either launch', async () => {
+        const h = protectedHarness({
+          stored: {}, legacy: { AGY_LLM_GATEWAY_URL: url },
+          overrides: { packageSite, gatewayBaseUrl: () => url },
+        })
+        expect(await h.service.inspect()).toMatchObject({ configured: false, accountUnverified: true })
+        await expect(h.service.openCli(windowsWorkspace, h.resolver)).rejects.toThrow('账号')
+        await expect(h.service.openDesktop(h.resolver)).rejects.toThrow('账号')
+        expect(h.resolver).not.toHaveBeenCalled()
+        expect(h.legacyClears).toEqual([])
+        expect(h.writes).toEqual([])
+      })
+
+      it.each(['unknown', 'unreadable', 'extra fields', 'no account'])('stops before launching an unverified local relay (%s)', async (reason) => {
+        const blocks = buildAntigravityConfigBlocks(kept)
+        if (reason === 'extra fields') blocks.gateway.customHeaders = {}
+        const h = protectedHarness({ overrides: {
+          packageSite, gatewayBaseUrl: () => url,
+          accountOwner: () => reason === 'no account' ? null : 'owner',
+          cachedOtherAccountKeys: async () => reason === 'unknown' ? [] : [previousKey],
+          readSettingsBlocks: async () => {
+            if (reason === 'unreadable') throw new Error('无法读取 Antigravity 的设置')
+            return blocks
+          },
+        } })
+        const status = await h.service.inspect()
+        expect(status).toMatchObject({ configured: false, accountUnverified: true })
+        expect(antigravityLaunchFingerprint(status)).toBeUndefined()
+        await expect(h.service.openCli(windowsWorkspace, h.resolver)).rejects.toThrow(/账号|无法读取/)
+        await expect(h.service.openDesktop(h.resolver)).rejects.toThrow(/账号|无法读取/)
+        expect(h.windowsTerminals).toEqual([])
+        expect(h.launches).toEqual([])
+        expect(h.resolver).not.toHaveBeenCalled()
+        expect(h.writes).toEqual([])
+      })
+    })
+
+    it('checks legacy settings again after a temporary read failure instead of blocking the next confirmed launch', async () => {
+      const read = vi.fn(async () => ({})).mockRejectedValueOnce(new Error('暂时读不出来'))
+      const h = protectedHarness({ overrides: { hasWindowsEnvironment: async () => true, readWindowsEnvironment: read } })
+      expect(await h.service.inspect()).toMatchObject({ accountUnverified: true })
+      const current = await h.service.inspect()
+      expect(current.usesAnotherAccount).toBe(true)
+      const fingerprint = antigravityLaunchFingerprint(current)
+      await h.service.openCli(windowsWorkspace, h.resolver, undefined, fingerprint)
+      expect(h.windowsTerminals).toHaveLength(1)
+      expect(read).toHaveBeenCalledTimes(2)
+      expect(h.writes).toEqual([])
+    })
+
+    it('rejects sign-in changes during the process probe even if both accounts know the same previous key', async () => {
+      let owner = 'first'
+      const h = protectedHarness({ owner: () => owner, overrides: {
+        runCommand: async (spec) => {
+          owner = 'second'
+          return commandResult(spec, '[]')
+        },
+      } })
+      const fingerprint = antigravityLaunchFingerprint(await h.service.inspect())
+      await expect(h.service.openDesktop(h.resolver, undefined, fingerprint)).rejects.toThrow(staleAccountMessage)
+      expect(h.launches).toEqual([])
+      expect(h.writes).toEqual([])
+    })
+
+    it('refuses to hand a kept launch to an unverified running desktop', async () => {
+      for (const runningWindows of [[windowsDesktop], 'probe-fails'] as const) {
+        const h = protectedHarness({ runningWindows: typeof runningWindows === 'string' ? runningWindows : [...runningWindows] })
+        const fingerprint = antigravityLaunchFingerprint(await h.service.inspect())
+        await expect(h.service.openDesktop(h.resolver, undefined, fingerprint)).resolves.toEqual({ opened: false, closeFirst: true })
+        expect(h.launches).toEqual([])
+      }
+    })
+
     it('requires positive evidence of another account and never overwrites an unverified relay', async () => {
       for (const overrides of [
         { cachedOtherAccountKeys: async () => [] },
@@ -2511,9 +2617,17 @@ describe('createAntigravityService follow', () => {
       }
     })
 
+    it('leaves the old account untouched when the new key cannot be verified before writing', async () => {
+      const h = protectedHarness({ accountKeys: async () => [] })
+      await expect(h.service.switchSource('account', h.resolver, true)).rejects.toThrow('确认')
+      expect(h.writes).toEqual([])
+    })
+
     it('only permits a guarded switch while the previous account still owns the settings', async () => {
       const h = protectedHarness()
-      await h.service.switchSource('account', h.resolver, true)
+      h.deps.readSettingsBlocks = async () => buildAntigravityConfigBlocks(h.writes.at(-1) ?? previousEnvironment)
+      const switched = await h.service.switchSource('account', h.resolver, true)
+      expect(switched.status.configured).toBe(true)
       expect(h.resolver).toHaveBeenCalledTimes(1)
       expect(h.writes).toEqual([writtenEnvironment])
       const changed = protectedHarness({ stored: writtenEnvironment })
@@ -2773,6 +2887,30 @@ describe.each([
     expect(JSON.parse(fs.readFileSync(h.config, 'utf8'))).toEqual({
       userSettings: { theme: 'dark' }, ...buildAntigravityConfigBlocks(own),
     })
+  })
+
+  it.each(['lost ownership', 'customer edit'])('safely handles a failed verification after a guarded switch (%s)', async (reason) => {
+    const h = setup()
+    const original = buildAntigravityConfigBlocks({ ...own, AGY_LLM_GATEWAY_API_KEY: 'another-account-key' })
+    original.models.labels = ['custom']
+    const before = h.save(original)
+    h.deps.preserveAccount = true
+    let written = false
+    h.deps.cachedAccountKeys = async () => written ? [] : [managedKey.key]
+    h.deps.cachedOtherAccountKeys = async () => ['another-account-key']
+    let edited = ''
+    h.deps.writeSettingsFile = async (environment, options) => {
+      const outcome = await writeAntigravityConfigFile(environment, options)
+      if (!written && reason === 'customer edit') edited = h.save(blocks)
+      written = true
+      return outcome
+    }
+    await expect(h.service.switchSource('account', h.resolver, true)).rejects.toThrow(/核实|确认|变化/)
+    expect(written).toBe(true)
+    expect(JSON.parse(fs.readFileSync(h.config, 'utf8'))).toEqual(JSON.parse(edited || before))
+    expect(fs.existsSync(h.backup)).toBe(false)
+    expect(JSON.stringify(h.logs)).not.toContain('another-account-key')
+    expect(JSON.stringify(h.logs)).not.toContain(managedKey.key)
   })
 
   it.each(['empty', 'current', 'other'])('refuses changes to a previously %s configuration while resolving an agents key', async (initial) => {

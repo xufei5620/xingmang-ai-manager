@@ -124,6 +124,7 @@ export interface AgentsService extends AgentsDomainService {
   accountChanged(userChanged: boolean): void
   /** 登录、切换做完以后重新看一遍；配置和官方账号都跟着人走。 */
   accountSettled(): void
+  imageSkillChanged(): void
   activeCount(): number
   /** 其中换账号就跟着停的几项。 */
   accountBoundCount(): number
@@ -1164,6 +1165,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       if (usesAnotherAccount(id, facts) || !provider) throw new Error('未能确认账号来源，请重新检测后再打开。')
       return { hint: '。未能确认账号来源，请在「…」（管理）中核对' }
     }
+    if (current.antigravity?.accountUnverified) throw new Error('未能确认 Antigravity 使用的账号，请重新检测后再打开。')
     if (!usesAnotherAccount(id, current)) {
       if (currentSource(id, current) !== null) await forgetLaunchChoice(id, account)
       if (needsRestart.has(id) && current.externals?.[0]) {
@@ -1702,6 +1704,9 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     accountSettled() {
       // 没人看过这一页就不急着检测，打开页面时再看。
       if (deps.captureAccount() && refreshedAt !== null) void refresh(accountParts)
+    },
+    imageSkillChanged() {
+      if (refreshedAt !== null && deps.captureAccount() && deps.operations.imageSkill) void refresh(['imageSkillAccount'])
     },
     activeCount: () => [...tasks.values()].filter(({ kind }) => kind !== 'failed').length,
     accountBoundCount() {

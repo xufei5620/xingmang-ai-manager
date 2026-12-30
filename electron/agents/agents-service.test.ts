@@ -1377,6 +1377,35 @@ describe('agents service', () => {
   })
 
   describe('managed configuration from another account', () => {
+    it('refreshes only the image reminder when cleanup finishes after the account transition', async () => {
+      let state: 'another' | 'paused' = 'another'
+      const inspect = vi.fn(async () => state)
+      const app = createFixture({}, undefined, {
+        operations: {
+          imageSkill: { inspect, switchToCurrent: vi.fn() },
+          run: async channel => channel === 'config:get' ? { providers: {} } : channel === 'antigravity:inspect' ? null : [],
+          assertInstallAccount: vi.fn(), confirmNewLaunchWorkspace: vi.fn(),
+        },
+      })
+      onTestFinished(() => app.service.dispose())
+      app.service.imageSkillChanged?.()
+      expect(inspect).not.toHaveBeenCalled()
+      await app.service.getSnapshot()
+      await vi.waitFor(() => expect(inspect).toHaveBeenCalledOnce())
+      app.switchUser()
+      app.service.accountSettled()
+      await vi.waitFor(() => expect(app.events).toContainEqual(expect.objectContaining({
+        type: 'snapshot-changed', sessionRevision: 2, snapshot: expect.objectContaining({ imageSkillAccount: 'another' }),
+      })))
+      state = 'paused'
+      app.service.imageSkillChanged?.()
+      await vi.waitFor(() => expect(app.events).toContainEqual(expect.objectContaining({
+        type: 'snapshot-changed', sessionRevision: 2, snapshot: expect.objectContaining({ imageSkillAccount: 'paused' }),
+      })))
+      expect(await app.service.getSnapshot()).toMatchObject({ data: { imageSkillAccount: 'paused' } })
+      expect(app.scan).toHaveBeenCalledOnce()
+    })
+
     it('only switches a pending image skill once and discards a late answer after a user change', async () => {
       const switching = deferred<boolean>()
       const gate = createAccountWorkGate({ assertReady() {}, revision: () => 1 })
@@ -1419,6 +1448,23 @@ describe('agents service', () => {
       expect(await app.service.launch({ toolId })).toMatchObject({ ok: true })
       await finished
     }
+
+    it.each(['antigravity', 'antigravity-desktop'] as const)('stops before opening %s with an unverified managed account', async toolId => {
+      const open = vi.fn(() => ({}))
+      const ask = vi.fn(async () => 'keep' as const)
+      const app = createFixture({
+        'antigravity:inspect': () => ({
+          supported: true, cliInstalled: true, desktopInstalled: true, configured: false, accountUnverified: true,
+        }),
+        'antigravity:open-cli': open, 'antigravity:open-desktop': open,
+      }, undefined, { confirmAnotherAccount: ask })
+      onTestFinished(() => app.service.dispose())
+      await app.ready()
+      await launch(app, toolId)
+      expect(open).not.toHaveBeenCalled()
+      expect(ask).not.toHaveBeenCalled()
+      expect(app.events.at(-1)).toMatchObject({ type: 'notice', tone: 'problem', message: expect.stringContaining('未能确认') })
+    })
 
     it.each(['antigravity', 'antigravity-desktop'] as const)('confirms %s independently and updates both snapshots after changing the shared gateway', async (toolId) => {
       let switched = false
