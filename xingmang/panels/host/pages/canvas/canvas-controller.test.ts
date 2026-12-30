@@ -190,6 +190,39 @@ const draw: BoardGenerateRequest = { prompt: '一杯咖啡', linkedTexts: [], ta
 describe('canvas controller, recovering the model list', () => {
   const missed = uiErr('READ_FAILED', '没有读到能用的模型，请检查网络后再试。')
 
+  it('keeps the chosen model and the draft while retrying an incomplete image list without paying', async () => {
+    const { controller, fake } = await open()
+    controller.open('image')
+    controller.image.setPrompt('下一张的草稿')
+    controller.select('image', { ...controller.getState().selections.image, providerId: 'google', amount: 4 })
+    const { selections } = controller.getState()
+    fake.service.getGenerationOptions.mockResolvedValueOnce(uiOk({ image: [], video: [], imageGroupsIncomplete: true }))
+    await controller.checkFolder()
+    expect(controller.getState()).toMatchObject({ optionsFailure: 'all', selections })
+    await controller.image.submit()
+    controller.retryOptions()
+    controller.retryOptions()
+    await settleWork()
+    expect(fake.service.getGenerationOptions).toHaveBeenCalledTimes(3)
+    expect(controller.getState()).toMatchObject({ options: sampleOptions, selections, prompt: '下一张的草稿' })
+    expect(controller.getState().optionsFailure).toBeUndefined()
+    expect(fake.service.generateImages).not.toHaveBeenCalled()
+  })
+
+  it('offers a read-only retry if the group disappears between listing and submitting', async () => {
+    const { controller, fake } = await open()
+    controller.open('image')
+    controller.image.setPrompt('留着我')
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('IMAGE_GROUP_UNREAD', '有一组没读到，点一下重试。'))
+    await controller.image.submit()
+    expect(controller.getState()).toMatchObject({ optionsFailure: 'all', options: { imageGroupsIncomplete: true, image: [] }, prompt: '留着我' })
+    controller.retryOptions()
+    await settleWork()
+    expect(controller.getState().optionsFailure).toBeUndefined()
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    expect(fake.service.getGenerationOptions).toHaveBeenCalledTimes(2)
+  })
+
   it('prepares legacy models only on Generate, never on reconnect or manual reload, and keeps the draft', async () => {
     const fake = createFakeCanvas()
     const controller = createCanvasController({ notify: vi.fn() })
@@ -2381,6 +2414,42 @@ describe('canvas controller, paid work on a board', () => {
     expect(fake.projects.size).toBe(0)
   })
 
+  it('keeps the submission lock across a round trip before the first image order is registered, even without a draft', async () => {
+    const { controller, fake, disconnect } = await open()
+    const scope = {}
+    const hide = showCanvas(scope, controller)
+    const register = fake.service.generateImages.getMockImplementation()!
+    let resume!: () => void
+    const gate = new Promise<void>((resolve) => { resume = resolve })
+    fake.service.generateImages.mockImplementationOnce(async (input) => {
+      await gate
+      return register(input)
+    })
+    controller.open('image')
+    controller.image.setPrompt('第一张')
+    const pending = controller.image.submit()
+    controller.image.setPrompt('')
+    controller.open('all')
+    hide()
+    disconnect()
+    const back = canvasOf(scope) ?? createCanvasController({ notify: vi.fn() })
+    const leave = showCanvas(scope, back)
+    const stop = back.connect(fake.service)
+    await settleWork()
+    expect(fake.turns).toHaveLength(0)
+    expect(back.getState().submitting).toBe(true)
+    back.open('image')
+    back.image.setPrompt('第二张')
+    await back.image.submit()
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    resume()
+    await pending
+    expect(back.getState()).toMatchObject({ submitting: false, prompt: '第二张', turns: { image: [{ prompt: '第一张' }] } })
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    leave()
+    stop()
+  })
+
   it('sends one request for one click, however often it is pressed while registering', async () => {
     const { fake, controller, nodes, projectId } = await openWithBoard()
     await Promise.all([controller.board.generate(draw), controller.board.generate(draw)])
@@ -3411,6 +3480,23 @@ describe('canvas controller, video', () => {
     }
     return { ...opened, capture, made }
   }
+
+  it('retains the chosen video settings after a partial group read and never submits on retry', async () => {
+    const { controller, fake } = await openVideo()
+    controller.video.setPrompt('日落')
+    controller.select('video', { providerId: 'grok', modelIds: {}, amount: 10, ratio: '9:16' })
+    const { selections } = controller.getState()
+    fake.service.getGenerationOptions.mockResolvedValueOnce(uiOk({
+      image: [], video: [], videoGroupsIncomplete: true, videoUnavailable: '有一组没读到，点一下重试。',
+    }))
+    await controller.checkFolder()
+    expect(controller.getState()).toMatchObject({ optionsFailure: 'video', selections })
+    controller.retryOptions()
+    await settleWork()
+    expect(controller.getState()).toMatchObject({ options: videoOptions, selections, videoPrompt: '日落' })
+    expect(controller.getState().optionsFailure).toBeUndefined()
+    expect(fake.service.generateVideo).not.toHaveBeenCalled()
+  })
 
   it('sends what was chosen, once per click, and clears the description only when it was accepted', async () => {
     const { fake, controller } = await openVideo()

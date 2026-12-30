@@ -39,21 +39,24 @@ interface CanvasColumnProps {
   boardName?: string
   boards: ReadonlyArray<CanvasEntry>
   features: CanvasFeatures
+  submitting?: boolean
   /** 刚进来还没打开生成页也能看到，换页后仍能在同一处重读。 */
-  modelProblem?: { videoOnly: boolean; needsPreparation?: boolean; loading: boolean; onReload(): void }
+  modelProblem?: { videoOnly: boolean; needsPreparation?: boolean; groupsIncomplete?: boolean; loading: boolean; onReload(): void }
   onOpen(section: CanvasSection): void
   onOpenBoard(id: string): void
 }
 
-export function CanvasColumn({ section, boardId, boardName = '新画布', boards, features, modelProblem, onOpen, onOpenBoard }: CanvasColumnProps) {
+export function CanvasColumn({ section, boardId, boardName = '新画布', boards, features, submitting, modelProblem, onOpen, onOpenBoard }: CanvasColumnProps) {
   const recent = recentBoards(boards, section === 'board' ? boardId : undefined)
   const unsaved = section === 'board' && !boards.some(({ id }) => id === boardId)
   return (
     <>
       <ColumnEntry icon="layout-grid" label="全部画布" selected={section === 'all'} onOpen={() => onOpen('all')} />
+      {submitting && <div className="canvas-block canvas-model-problem" role="status">正在提交…</div>}
       {modelProblem && (
         <div className="canvas-block canvas-model-problem" role="status">
           <span>{modelProblem.loading ? '正在读取模型…' : modelProblem.needsPreparation ? '请在画图时点「生成」准备模型。'
+            : modelProblem.groupsIncomplete ? '有一组没读到，点一下重试。'
             : modelProblem.videoOnly ? '没有读到视频模型，请检查网络后再试。' : '没有读到模型，请检查网络后再试。'}</span>
           <Button small disabled={modelProblem.loading} onClick={modelProblem.onReload}>重新读取</Button>
         </div>

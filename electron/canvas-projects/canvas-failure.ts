@@ -12,6 +12,7 @@ export function nameFailure(failure: CanvasFailure, name: string): CanvasFailure
 }
 
 export const canvasMessages = {
+  groupUnread: '有一组没读到，点一下重试。',
   folderMoving: '正在更换素材文件夹，请稍等。一直没换好的，请到「设置 › 数据隐私」看一下。',
   folderNotReady: '素材文件夹还不能用，请到「设置 › 数据隐私」看一下。',
   readFailed: '没有读出来，请稍后再试。',

@@ -4,7 +4,7 @@ import { classifyImageModelFamily, imageModelAliasRank, imageModelDisplayName, s
 import type {
   CanvasGenerationModel, CanvasGenerationOptions, CanvasGenerationProvider, CanvasGenerationTask, CanvasProviderLogo,
 } from '../ui-bridge/core/canvas-contract'
-import { CanvasFailure } from './canvas-failure'
+import { CanvasFailure, canvasMessages } from './canvas-failure'
 
 export interface CanvasModelSource {
   /** 账号能用的分组，`image` 是专门出图的。 */
@@ -121,7 +121,6 @@ export async function loadImageModels(source: CanvasModelSource): Promise<readon
   const dedicated = groups.filter(({ image }) => image)
   for (const candidates of [dedicated.slice(0, maximumImageGroups), groups.filter(({ image }) => !image).slice(0, maximumOtherGroups)]) {
     const listed = await Promise.all(candidates.map(async ({ name }) => {
-      // 有一个分组没读出来，别的照样能用。
       try { return { name, models: await source.listModels(name) } } catch (error) {
         // 还没有准备好不等于没有这个型号。尤其不能跳过这一组，换到更贵的那组。
         if (error instanceof ChatGroupPreparationRequiredError) throw new CanvasFailure('MODEL_UNAVAILABLE', error.message)
@@ -129,6 +128,8 @@ export async function loadImageModels(source: CanvasModelSource): Promise<readon
       }
     }))
     if (candidates.length && listed.every((entry) => entry === null)) throw new CanvasFailure('READ_FAILED', '没有读到能用的模型，请检查网络后再试。')
+    // 漏掉的分组可能更便宜。不能用残缺的清单选型号、写缓存，或接着去普通分组里挑。
+    if (listed.includes(null)) throw new CanvasFailure('IMAGE_GROUP_UNREAD', canvasMessages.groupUnread)
     const found = new Map<string, CanvasImageModel>()
     for (const entry of listed) {
       for (const model of entry?.models ?? []) {

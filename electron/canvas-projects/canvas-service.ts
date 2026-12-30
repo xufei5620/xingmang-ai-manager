@@ -104,7 +104,7 @@ const previewEdge = 1_600
 const maximumInlineBytes = 3 * 1024 * 1024
 const keptThumbnails = 300
 
-const retryable: ReadonlySet<CanvasErrorCode> = new Set(['READ_FAILED', 'WRITE_FAILED', 'FOLDER_NOT_READY'])
+const retryable: ReadonlySet<CanvasErrorCode> = new Set(['READ_FAILED', 'WRITE_FAILED', 'FOLDER_NOT_READY', 'IMAGE_GROUP_UNREAD', 'VIDEO_GROUP_UNREAD'])
 
 /** 一张透明的图：这台电脑取不出视频封面时给界面垫着。 */
 const noCover = 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA='
@@ -377,8 +377,17 @@ export function createCanvasService(options: CanvasServiceOptions) {
     return { project: summarize({ state: 'ready', project: created }), skippedNodes: converted.skippedNodes, missingAssets: converted.pictures.size - assets.size }
   }
 
+  async function imageOptions(account: Account, catalog: CanvasModelSource): Promise<CanvasGenerationOptions> {
+    try {
+      return buildGenerationOptions(await models.load(modelOwner(account), catalog))
+    } catch (error) {
+      if (error instanceof CanvasFailure && error.code === 'IMAGE_GROUP_UNREAD') return { image: [], video: [], imageGroupsIncomplete: true }
+      throw error
+    }
+  }
+
   /** 能用的视频模型，或者为什么一个都没有。读不出来只影响视频这一页，图片照样能出。 */
-  async function videoOptions(account: Account): Promise<Pick<CanvasGenerationOptions, 'video' | 'videoUnavailable'>> {
+  async function videoOptions(account: Account): Promise<Pick<CanvasGenerationOptions, 'video' | 'videoUnavailable' | 'videoGroupsIncomplete'>> {
     if (!features.video) return { video: [] }
     if (!account.collectVideo) return { video: [], videoUnavailable: videoMessages.accountUnsupported }
     try {
@@ -386,6 +395,11 @@ export function createCanvasService(options: CanvasServiceOptions) {
       return video.length ? { video } : { video, videoUnavailable: videoMessages.noModel }
     } catch (error) {
       if (!account.isCurrent()) throw error
+      if (error instanceof CanvasFailure && (error.code === 'VIDEO_GROUP_UNREAD' || error.code === 'READ_FAILED')) {
+        // 唯一有视频型号的那组也可能正好没读到。左栏仍给重读入口，空页保留原来的操作说明。
+        const videoUnavailable = error.code === 'VIDEO_GROUP_UNREAD' ? error.message : videoMessages.modelsNotReadPage
+        return { video: [], videoUnavailable, videoGroupsIncomplete: true }
+      }
       if (!(error instanceof CanvasFailure)) options.log?.('canvas.video-models.failed', error)
       return { video: [], videoUnavailable: videoMessages.modelsNotReadPage }
     }
@@ -665,8 +679,8 @@ export function createCanvasService(options: CanvasServiceOptions) {
 
     getGenerationOptions: (input) => read('models', async (account) => {
       const catalog = modelSourceFor(account, input?.prepareForGeneration === true)
-      const [image, video] = await Promise.all([models.load(modelOwner(account), catalog), videoOptions(account)])
-      return { ...buildGenerationOptions(image), ...video }
+      const [image, video] = await Promise.all([imageOptions(account, catalog), videoOptions(account)])
+      return { ...image, ...video }
     }),
     listTurns: ({ place, projectId }) => read('turns', async (account) => {
       if (place === 'board') {

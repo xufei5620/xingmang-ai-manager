@@ -1,7 +1,7 @@
 import { resolveAiModelCapability, type MiniMaxVideoResolution } from '../ai-chat-protocol'
 import { mapWithConcurrency } from '../async-map'
 import type { CanvasGenerateVideoInput, CanvasGenerationProvider, CanvasVideoSeconds } from '../ui-bridge/core/canvas-contract'
-import { CanvasFailure } from './canvas-failure'
+import { CanvasFailure, canvasMessages } from './canvas-failure'
 import { costOf, createKeptModels, type CanvasModelSource } from './canvas-models'
 
 export type CanvasVideoRatio = CanvasGenerateVideoInput['ratio']
@@ -56,7 +56,6 @@ export function describeVideoModel(model: string, group: string): CanvasVideoMod
 export async function loadVideoModels(source: CanvasModelSource): Promise<readonly CanvasVideoModel[]> {
   const groups = [...await source.listGroups()].sort((left, right) => costOf(left.ratio) - costOf(right.ratio))
   const listed = await mapWithConcurrency(groups, 3, async ({ name }) => {
-    // 有一个分组没读出来，别的照样能用。
     try { return { name, models: await source.listModels(name) } } catch { return null }
   })
   const found = new Map<string, CanvasVideoModel>()
@@ -67,7 +66,11 @@ export async function loadVideoModels(source: CanvasModelSource): Promise<readon
     }
   }
   // 有视频的正好是没读到的那一组时，不能说成这个账号没有。
-  if (!found.size && listed.includes(null)) throw new CanvasFailure('READ_FAILED', videoMessages.modelsNotRead)
+  if (listed.includes(null)) {
+    if (!found.size) throw new CanvasFailure('READ_FAILED', videoMessages.modelsNotRead)
+    // 已读到的型号在缺的那组里可能更便宜，不能拿这一份缓存或下单。
+    throw new CanvasFailure('VIDEO_GROUP_UNREAD', canvasMessages.groupUnread)
+  }
   return [...found.values()]
 }
 

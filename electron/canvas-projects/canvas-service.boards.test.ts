@@ -81,6 +81,44 @@ describe('canvas service: a board that is stored apart takes its records along',
 })
 
 describe('canvas service: models', () => {
+  it.each(['solov', 'solov-api'] as const)('never lists, caches or pays through a dearer image group after a partial read on %s', async (siteId) => {
+    const fixture = await canvasServiceFixture({ siteId })
+    const { service, host } = fixture.open()
+    const resolveCredential = vi.spyOn(fixture.credentials, 'resolveCredential')
+    let online = false
+    vi.mocked(fixture.modelSource.listModels).mockImplementation(async (group) => {
+      if (!online && group === '画图便宜') throw new Error('offline')
+      return ['gpt-image-2']
+    })
+    expect(dataOf(await service.getGenerationOptions())).toMatchObject({ image: [], imageGroupsIncomplete: true })
+    expect(await service.generateImages(draw())).toMatchObject({
+      ok: false, error: { code: 'IMAGE_GROUP_UNREAD', customerMessage: '有一组没读到，点一下重试。' },
+    })
+    expect(fixture.relay).not.toHaveBeenCalled()
+    expect(resolveCredential).not.toHaveBeenCalled()
+    online = true
+    const options = dataOf(await service.getGenerationOptions())
+    expect(options.image[0].models[0].id).toBe('gpt-image-2')
+    expect(options.imageGroupsIncomplete).toBeUndefined()
+    dataOf(await service.generateImages(draw()))
+    await fixture.idle(host)
+    expect(fixture.modelSource.listGroups).toHaveBeenCalledTimes(3)
+    expect(resolveCredential).toHaveBeenCalledExactlyOnceWith('画图便宜')
+  })
+
+  it('never falls through to general groups when one dedicated image group is unread and the other is empty', async () => {
+    const { modelSource, open } = await canvasServiceFixture()
+    vi.mocked(modelSource.listGroups).mockResolvedValue([
+      { name: '普通', ratio: 2 }, { name: '空', ratio: 1, image: true }, { name: '便宜', ratio: '0.5', image: true },
+    ])
+    vi.mocked(modelSource.listModels).mockImplementation(async (group) => {
+      if (group === '便宜') throw new Error('offline')
+      return group === '普通' ? ['gpt-image-2'] : []
+    })
+    expect(dataOf(await open().service.getGenerationOptions())).toMatchObject({ image: [], imageGroupsIncomplete: true })
+    expect(modelSource.listModels).not.toHaveBeenCalledWith('普通')
+  })
+
   it.each(['read', 'prepare'] as const)('stops before the first model request when the account changes during a group %s', async (action) => {
     const fixture = await canvasServiceFixture()
     const { service } = fixture.open()

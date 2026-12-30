@@ -862,6 +862,25 @@ describe('canvas video', () => {
     expect(f.asked).toEqual({ polls: 0, downloads: 0 })
   })
 
+  it('keeps pictures available but does not place a video order through a dearer group after a partial read', async () => {
+    const f = await videoFixture()
+    const { service } = f.open()
+    const list = vi.mocked(f.modelSource.listModels)
+    const normal = list.getMockImplementation()!
+    list.mockImplementation(async (group) => {
+      if (group === '视频便宜') throw new Error('offline')
+      return normal(group)
+    })
+    const options = dataOf(await service.getGenerationOptions())
+    expect(options.image[0].models[0].id).toBe('gpt-image-2')
+    expect(options).toMatchObject({ video: [], videoGroupsIncomplete: true, videoUnavailable: '有一组没读到，点一下重试。' })
+    expect(await service.generateVideo(f.input())).toMatchObject({ ok: false, error: { code: 'VIDEO_GROUP_UNREAD' } })
+    expect(f.relay).not.toHaveBeenCalled()
+    list.mockImplementation(normal)
+    expect(dataOf(await service.getGenerationOptions()).video[0].models[0].id).toBe('minimax-h3-base')
+    expect(f.relay).not.toHaveBeenCalled()
+  })
+
   it('says why there is no model instead of offering a button that must fail', async () => {
     const old = await videoFixture({ noVideoSender: true, siteId: 'solov-api' })
     const { service } = old.open()
@@ -894,9 +913,11 @@ describe('canvas video', () => {
       return answers.video
     })
     const { service } = f.open()
-    expect(dataOf(await service.getGenerationOptions())).toMatchObject({ video: [], videoUnavailable: '没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。' })
+    expect(dataOf(await service.getGenerationOptions())).toMatchObject({ video: [], videoGroupsIncomplete: true, videoUnavailable: '没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。' })
     answers.video = ['claude-sonnet-5']
-    expect(dataOf(await service.getGenerationOptions())).toMatchObject({ video: [], videoUnavailable: '当前账号没有能用的视频模型。' })
+    const empty = dataOf(await service.getGenerationOptions())
+    expect(empty).toMatchObject({ video: [], videoUnavailable: '当前账号没有能用的视频模型。' })
+    expect(empty.videoGroupsIncomplete).toBeUndefined()
     answers.video = ['minimax-h3-base']
     const options = dataOf(await service.getGenerationOptions())
     expect(options.video.map(({ id }) => id)).toEqual(['minimax'])

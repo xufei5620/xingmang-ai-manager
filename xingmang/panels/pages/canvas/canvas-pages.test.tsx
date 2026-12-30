@@ -154,6 +154,19 @@ describe('canvas features switched off from outside', () => {
 })
 
 describe('canvas model list notices', () => {
+  it('shows the in-flight submission when returning to the canvas and disables another click', () => {
+    const status = draw(<CanvasColumn section="image" boardId={undefined} boards={[]} features={everything} onOpen={nothing} onOpenBoard={nothing} submitting />)
+    expect(status).toContain('正在提交')
+    expect(button(drawBoard({ submitting: true }), '生成')).toContain('disabled=""')
+  })
+
+  it('labels a partial group read explicitly and offers only the read-only retry', () => {
+    const status = draw(<CanvasColumn section="all" boardId={undefined} boards={[]} features={everything} onOpen={nothing} onOpenBoard={nothing} modelProblem={{ loading: false, videoOnly: false, groupsIncomplete: true, onReload: nothing }} />)
+    expect(status).toContain('有一组没读到，点一下重试')
+    expect(status.match(/>重新读取<\/button>/g)).toHaveLength(1)
+    expect(button(status, '重新读取')).not.toMatch(/disabled|按用量扣费/)
+  })
+
   it('offers a single read-only retry as soon as the canvas opens and keeps it separate from the generation buttons', () => {
     const column = (loading: boolean, videoOnly = false) => draw(
       <CanvasColumn section="all" boardId={undefined} boards={sampleBoards} features={everything} onOpen={nothing} onOpenBoard={nothing} modelProblem={{ loading, videoOnly, onReload: nothing }} />,

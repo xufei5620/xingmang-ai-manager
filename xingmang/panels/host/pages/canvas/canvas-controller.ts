@@ -250,6 +250,18 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   const loadClassic = async () => state.overview?.features.classicImport === true && load((current) => current.listClassicProjects(), (classic) => set({ classic }), true)
   const loadTemplates = () => load((current) => current.listTemplates(), (templates) => set({ templates }))
 
+  function receiveOptions(options: CanvasGenerationOptions): void {
+    const videoFailed = options.videoGroupsIncomplete || options.videoUnavailable === videoModelsNotRead
+    const choices = settleSelections(options, state.selections)
+    // 清单不全时保留上次的选择，重读成功后再核对型号、尺寸和数量。
+    const pictures = options.imageGroupsIncomplete ? state.selections : choices
+    set({
+      options, readingOptions: optionRead !== undefined,
+      optionsFailure: options.imageGroupsIncomplete ? 'all' : videoFailed ? 'video' : undefined,
+      selections: { ...pictures, video: videoFailed ? state.selections.video : choices.video },
+    })
+  }
+
   async function loadOptions(request?: { readonly prepareForGeneration: true }): Promise<void> {
     const current = api
     const { overview } = state
@@ -263,13 +275,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     if (!result.ok && result.error.code === 'FOLDER_NOT_READY') folderLost()
     if (!state.overview?.folderReady) return set({ readingOptions: false })
     if (result.ok) {
-      const options = result.data
-      const videoFailed = options.videoUnavailable === videoModelsNotRead
-      const selections = settleSelections(options, state.selections)
-      set({
-        options, readingOptions: false, optionsFailure: videoFailed ? 'video' : undefined,
-        selections: videoFailed ? { ...selections, video: state.selections.video } : selections,
-      })
+      receiveOptions(result.data)
     } else if (result.error.code === 'MODEL_UNAVAILABLE') {
       // 历史账号还没有可用的绘图密钥。联网和「重新读取」都不能替客户点「生成」。
       set({ readingOptions: false, optionsFailure: 'prepare' })
@@ -429,6 +435,13 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       if (result.error.code === 'NO_ANSWER') {
         notify({ text: '没有得到回应，可能已经提交。请先看看有没有做出来，不要马上重做。' })
         return await refreshTurns()
+      }
+      // 型号缓存可能刚过期，主进程在下单前才发现缺组。只让客户重读，绝不重放刚才的生成。
+      if (result.error.code === 'IMAGE_GROUP_UNREAD' || result.error.code === 'VIDEO_GROUP_UNREAD') {
+        if (api !== current) return
+        return receiveOptions(result.error.code === 'IMAGE_GROUP_UNREAD'
+          ? { ...state.options, image: [], imageGroupsIncomplete: true }
+          : { ...state.options, video: [], videoGroupsIncomplete: true, videoUnavailable: result.error.customerMessage })
       }
       refuse(result.error)
     } finally {

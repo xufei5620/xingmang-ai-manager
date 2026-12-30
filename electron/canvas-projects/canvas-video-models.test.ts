@@ -14,6 +14,20 @@ function source(groups: Readonly<Record<string, readonly [ratio: number, models:
 }
 
 describe('canvas video models', () => {
+  it('refuses an incomplete video list and reads the cheapest group again before accepting an order', async () => {
+    const kept = createCanvasVideoModels(() => 0)
+    const incomplete = source({
+      贵: [3, ['minimax-h3-base', 'grok-imagine-video']], 坏: [0.1, new Error('offline')], 便宜: [0.5, ['minimax-h3-base']], 聊天: [1, ['claude-sonnet-5']],
+    })
+    await expect(kept.load('7', incomplete)).rejects.toMatchObject({ code: 'VIDEO_GROUP_UNREAD', message: '有一组没读到，点一下重试。' })
+    await expect(kept.require('7', incomplete, 'minimax-h3-base')).rejects.toMatchObject({ code: 'VIDEO_GROUP_UNREAD' })
+    expect(incomplete.listGroups).toHaveBeenCalledTimes(2)
+    const back = source({ 贵: [3, ['minimax-h3-base']], 恢复: [0.1, ['minimax-h3-base']] })
+    expect(await kept.require('7', back, 'minimax-h3-base')).toMatchObject({ group: '恢复' })
+    await kept.load('7', back)
+    expect(back.listGroups).toHaveBeenCalledOnce()
+  })
+
   it('lists only what the capability table lets through', () => {
     expect(describeVideoModel('minimax-h3-fast', 'g')).toMatchObject({
       id: 'minimax-h3-fast', group: 'g', name: 'H3 Fast', fullName: 'MiniMax H3 Fast', detail: '更快', resolutions: ['480p', '720p'], lastFrame: true,
@@ -24,7 +38,7 @@ describe('canvas video models', () => {
 
   it('asks every group and takes a model from the cheapest one that has it', async () => {
     const models = await loadVideoModels(source({
-      贵: [3, ['minimax-h3-base', 'grok-imagine-video']], 坏: [0.1, new Error('offline')], 便宜: [0.5, ['minimax-h3-base']], 聊天: [1, ['claude-sonnet-5']],
+      贵: [3, ['minimax-h3-base', 'grok-imagine-video']], 空: [0.1, []], 便宜: [0.5, ['minimax-h3-base']], 聊天: [1, ['claude-sonnet-5']],
     }))
     expect(models.map(({ id, group }) => [id, group])).toEqual([['minimax-h3-base', '便宜'], ['grok-imagine-video', '贵']])
     expect(buildVideoProviders(models)).toEqual([
