@@ -1,8 +1,13 @@
-import type { ChildProcess } from 'node:child_process'
+import { ChildProcess } from 'node:child_process'
+import path from 'node:path'
+import { trackWindowsWriters } from './windows-project-writers'
+import { trackPosixWriters } from './posix-project-writers'
 
 // A session does not own its child yet while the CLI is still handshaking.
 // Keep the actual child, never a pid that may have been recycled by the OS.
 const children = new Map<ChildProcess, () => Promise<void>>()
+const remaining = new Set<ProjectWriters>()
+let sweep: NodeJS.Timeout | undefined
 let launchEpoch: symbol | null = Symbol()
 let stopping: Promise<void> | null = null
 
@@ -16,22 +21,73 @@ export function assertNativeChatLaunch(epoch = launchEpoch): void {
 
 export interface NativeChatProcess {
   isAlive(): boolean
-  killChild(signal?: NodeJS.Signals): void
+  killChild(signal?: NodeJS.Signals): boolean
+}
+
+export interface ProjectWriters {
+  active(): boolean
+  stopWriters(): Promise<void>
+  dispose(): void
+}
+
+function prune(): void {
+  for (const group of remaining) {
+    if (group.active()) continue
+    remaining.delete(group)
+    group.dispose()
+  }
+  if (!remaining.size) {
+    clearInterval(sweep)
+    sweep = undefined
+  }
+}
+
+async function stopWriters(group: ProjectWriters): Promise<void> {
+  try {
+    await group.stopWriters()
+  } catch {
+    // Missing evidence is never a reason to signal the whole tree.
+  } finally {
+    group.dispose()
+  }
 }
 
 export function trackNativeChatProcess(
   child: ChildProcess,
   platform: NodeJS.Platform,
   detached: boolean,
-  killWindowsTree: (pid: number) => void,
+  cwd?: string,
+  stopWindowsChild?: (pid: number) => void,
 ): NativeChatProcess {
   let finish!: () => void
   let fallback: NodeJS.Timeout | undefined
+  let quitting = false
   const exited = new Promise<void>((resolve) => { finish = resolve })
   const isAlive = () => children.has(child) && child.exitCode == null && child.signalCode == null
+
+  // Only local OS children have a verifiable identity. A process adapter,
+  // an absent project or a failed probe gets direct-child shutdown only.
+  const pid = child.pid
+  const project = child instanceof ChildProcess && platform === process.platform
+    && pid && pid > 1 && pid !== process.pid && cwd && path.isAbsolute(cwd) ? path.resolve(cwd) : undefined
+  const job = platform === 'win32' && project && pid ? trackWindowsWriters(pid, project) : undefined
   const forget = () => {
+    if (!children.delete(child)) return
     clearTimeout(fallback)
-    children.delete(child)
+    const group = job ?? (platform !== 'win32' && detached && project && pid
+      ? trackPosixWriters(pid, project) : undefined)
+    if (group?.active()) {
+      if (quitting) {
+        void stopWriters(group).then(finish)
+        return
+      }
+      // Normal conversation completion is observation only. A user may
+      // keep the app open for hours, so release empty groups periodically.
+      remaining.add(group)
+      sweep ??= setInterval(prune, 30_000).unref()
+    } else {
+      group?.dispose()
+    }
     finish()
   }
   child.once('exit', forget)
@@ -44,35 +100,31 @@ export function trackNativeChatProcess(
 
   const killChild = (signal?: NodeJS.Signals) => {
     clearTimeout(fallback)
-    if (!isAlive()) return
+    if (!isAlive()) return false
     try {
-      child.kill(signal)
+      return child.kill(signal)
     } catch {
-      // One inaccessible child must not prevent stopping other sessions.
+      return false
     }
   }
   const stop = () => {
     const pid = child.pid
     if (!isAlive() || !pid || !Number.isSafeInteger(pid) || pid <= 1) return
-    try {
-      if (platform === 'win32') {
-        // taskkill /T needs a live root. Give it time to enumerate the tree
-        // but keep the handle fallback inside the app's 1.5 s quit budget.
-        clearTimeout(fallback)
-        fallback = setTimeout(() => killChild('SIGKILL'), 1_000)
-        fallback.unref()
-        killWindowsTree(pid)
-      } else if (detached) {
-        process.kill(-pid, 'SIGKILL')
-      } else {
-        killChild('SIGKILL')
+    if (platform === 'win32' && stopWindowsChild) {
+      clearTimeout(fallback)
+      fallback = setTimeout(() => killChild('SIGKILL'), 1_000)
+      fallback.unref()
+      try {
+        stopWindowsChild(pid)
+        return
+      } catch {
+        // Fall through to the original child's handle.
       }
-    } catch {
-      // A group may no longer exist. Only fall back to this child's handle.
-      killChild('SIGKILL')
     }
+    killChild('SIGKILL')
   }
   children.set(child, () => {
+    quitting = true
     if (isAlive()) {
       if (child.pid) stop()
       else child.off('spawn', stop).once('spawn', stop)
@@ -83,14 +135,22 @@ export function trackNativeChatProcess(
 }
 
 export function hasNativeChatProcesses(): boolean {
-  return children.size > 0
+  return children.size > 0 || remaining.size > 0
 }
 
 export function forceStopNativeChatProcesses(): Promise<void> {
   launchEpoch = null
+  if (stopping) return stopping
   // Snapshot before signalling. An update can be cancelled while these
   // exits are pending, and its replacement sessions belong to another run.
-  stopping ??= Promise.all([...children.values()].map((stop) => stop())).then(() => undefined)
+  const groups = [...remaining]
+  remaining.clear()
+  clearInterval(sweep)
+  sweep = undefined
+  stopping = Promise.all([
+    ...[...children.values()].map((stop) => stop()),
+    ...groups.map(stopWriters),
+  ]).then(() => undefined)
   return stopping
 }
 

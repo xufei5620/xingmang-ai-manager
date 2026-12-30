@@ -64,7 +64,7 @@ describe('native chat process cleanup', () => {
     expect(child.kill).not.toHaveBeenCalled()
   })
 
-  it('signals Windows trees in parallel during startup and waits for the children, not the helpers', async () => {
+  it('stops both Windows tools during startup without launching a tree killer for Codex', async () => {
     const claude = fakeChild(101)
     const options = claudeOptions(claude)
     const client = await spawnClaudeStreamClient(options)
@@ -82,14 +82,13 @@ describe('native chat process cleanup', () => {
     const stopping = forceStopNativeChatProcesses().then(done)
     const repeated = forceStopNativeChatProcesses()
     expect(options.execTaskkill).toHaveBeenCalledExactlyOnceWith(101)
-    expect(spawnProcess).toHaveBeenNthCalledWith(2, 'C:\\Windows\\System32\\taskkill.exe',
-      ['/PID', '202', '/T', '/F'], expect.objectContaining({ windowsHide: true }))
+    expect(codex.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
     codex.emit('spawn')
     const server = await opening
     server.kill('SIGTERM')
-    expect(spawnProcess).toHaveBeenCalledTimes(2)
-    killer.emit('exit', 0)
-    expect(codex.kill).not.toHaveBeenCalled()
+    expect(spawnProcess).toHaveBeenCalledTimes(1)
+    expect(codex.kill).toHaveBeenLastCalledWith('SIGTERM')
+    expect(killer.kill).not.toHaveBeenCalled()
     expect(claude.kill).not.toHaveBeenCalled()
     claude.emit('close', 0, null)
     await handshake
@@ -100,7 +99,7 @@ describe('native chat process cleanup', () => {
     expect(done).toHaveBeenCalledTimes(1)
   })
 
-  it('uses only detached POSIX groups and leaves the phone remote alone', async () => {
+  it('never signals whole POSIX groups and leaves the phone remote alone', async () => {
     const kill = vi.spyOn(process, 'kill').mockReturnValue(true)
     const claude = fakeChild(111)
     const codex = fakeChild(222)
@@ -109,7 +108,9 @@ describe('native chat process cleanup', () => {
     await spawnCodexAppServer(codexOptions(codex, { platform: 'linux', detachedProcessGroup: true }))
     const stopping = forceStopNativeChatProcesses()
     await spawnCodexAppServer(codexOptions(phone, { platform: 'linux', detachedProcessGroup: undefined }))
-    expect(kill.mock.calls).toEqual([[-111, 'SIGKILL'], [-222, 'SIGKILL']])
+    expect(kill).not.toHaveBeenCalled()
+    expect(claude.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
+    expect(codex.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
     expect(phone.kill).not.toHaveBeenCalled()
     claude.emit('exit', null, 'SIGKILL')
     codex.emit('exit', null, 'SIGKILL')
@@ -118,7 +119,7 @@ describe('native chat process cleanup', () => {
     phone.emit('exit', 0, null)
   })
 
-  it('falls back to the live child when a group is gone and isolates each failed signal', async () => {
+  it('isolates failed child signals without escalating to group signals', async () => {
     const kill = vi.spyOn(process, 'kill').mockImplementation(() => { throw new Error('ESRCH') })
     const first = fakeChild(211)
     const second = fakeChild(212)
@@ -129,7 +130,7 @@ describe('native chat process cleanup', () => {
     first.emit('exit', 0, null)
     second.emit('exit', 0, null)
     await stopping
-    expect(kill.mock.calls).toEqual([[-211, 'SIGKILL'], [-212, 'SIGKILL']])
+    expect(kill).not.toHaveBeenCalled()
     expect(first.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
     expect(second.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
   })
@@ -154,7 +155,8 @@ describe('native chat process cleanup', () => {
     await Promise.all([first, second])
     expect(windows.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
     expect(stalled.execTaskkill).toHaveBeenCalledTimes(1)
-    expect(signal.mock.calls).toEqual([[-222, 'SIGKILL'], [-222, 'SIGKILL']])
+    expect(signal).not.toHaveBeenCalled()
+    expect(vi.mocked(posix.kill).mock.calls).toEqual([['SIGKILL'], ['SIGKILL']])
     expect(vi.getTimerCount()).toBe(0)
   })
 
@@ -196,7 +198,7 @@ describe('native chat process cleanup', () => {
     child.emit('exit', 0, null)
   })
 
-  it('ignores failed spawns and uses the direct child only after a live Windows tree kill fails', async () => {
+  it('ignores failed spawns and never retries old Windows signals against a replacement', async () => {
     const failed = fakeChild()
     const opening = spawnClaudeStreamClient(claudeOptions(failed))
     failed.emit('error', new Error('spawn failed'))
@@ -218,7 +220,7 @@ describe('native chat process cleanup', () => {
     }))
     const stopping = forceStopNativeChatProcesses()
     expect(claude.kill).not.toHaveBeenCalled()
-    expect(codex.kill).not.toHaveBeenCalled()
+    expect(codex.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
     codex.emit('exit', 0, null)
     resumeNativeChatProcesses()
     const replacement = fakeChild(402)
@@ -226,10 +228,11 @@ describe('native chat process cleanup', () => {
     await spawnClaudeStreamClient(fresh)
     killer.emit('exit', 1)
     expect(claude.kill).toHaveBeenCalledTimes(1)
-    expect(codex.kill).not.toHaveBeenCalled()
+    expect(codex.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
     claude.emit('exit', 0, null)
     await stopping
     expect(fresh.execTaskkill).not.toHaveBeenCalled()
+    expect(replacement.kill).not.toHaveBeenCalled()
     expect(hasNativeChatProcesses()).toBe(true)
     replacement.emit('exit', 0, null)
   })

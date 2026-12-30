@@ -142,20 +142,23 @@ describe('codex-remote-process extensions (backward compatible)', () => {
     const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true)
     try {
       expect(procPosix.kill('SIGKILL')).toBe(true)
-      expect(killSpy).toHaveBeenCalledWith(-2002, 'SIGKILL')
-      expect(posixChild.killCalls).toEqual([])
+      expect(killSpy).not.toHaveBeenCalled()
+      expect(posixChild.killCalls).toEqual(['SIGKILL'])
+      expect(posixChild.killCalls).toHaveLength(1)
 
       killSpy.mockImplementationOnce(() => {
         throw new Error('ESRCH')
       })
       expect(procPosix.kill('SIGTERM')).toBe(true)
-      expect(posixChild.killCalls).toEqual(['SIGTERM'])
+      expect(posixChild.killCalls).toEqual(['SIGKILL', 'SIGTERM'])
+      expect(killSpy).not.toHaveBeenCalled()
+      posixChild.emit('exit', 0, null)
     } finally {
       killSpy.mockRestore()
     }
   })
 
-  it('win32 ignores detached flag and keeps taskkill.exe /T /F via fixed resolver (I1/I14)', async () => {
+  it('uses a direct Windows handle for native chat and reserves taskkill /T for phone remote (I1/I14)', async () => {
     const winChild = new MockChildProcess(7788)
     const killerChild = new MockChildProcess(9999)
     const spawnCalls: Array<{ exe: string; args: readonly string[]; opts: SpawnOptionsWithoutStdio }> = []
@@ -177,11 +180,31 @@ describe('codex-remote-process extensions (backward compatible)', () => {
       }) as SpawnAppServerProcess,
     })
 
-    expect(spawnCalls[0]?.opts.detached).toBeUndefined()
+    expect(spawnCalls[0]?.opts.detached).toBe(true)
     expect(spawnCalls[0]?.opts.cwd).toBe('C:\\proj')
 
     proc.kill('SIGTERM')
-    expect(spawnCalls[1]).toEqual({
+    expect(spawnCalls).toHaveLength(1)
+    expect(winChild.killCalls).toEqual(['SIGTERM'])
+    winChild.emit('exit', 0, null)
+    expect(proc.kill('SIGKILL')).toBe(false)
+
+    const phone = new MockChildProcess(7788)
+    const remote = await spawnCodexAppServer({
+      env: { Path: 'ignored' },
+      resolveCommand: async () => ({ executable: 'codex', argv: [] }),
+      platform: 'win32',
+      resolveWindowsSystemExecutable: (name) => `C:\\Windows\\System32\\${name}`,
+      spawnProcess: (exe, args, opts) => {
+        spawnCalls.push({ exe, args, opts })
+        if (exe !== 'codex') return killerChild as unknown as ChildProcessWithoutNullStreams
+        queueMicrotask(() => phone.emit('spawn'))
+        return phone as unknown as ChildProcessWithoutNullStreams
+      },
+    })
+    expect(spawnCalls[1]?.opts.detached).toBeUndefined()
+    remote.kill('SIGTERM')
+    expect(spawnCalls[2]).toEqual({
       exe: 'C:\\Windows\\System32\\taskkill.exe',
       args: ['/PID', '7788', '/T', '/F'],
       opts: { windowsHide: true, env: { Path: 'ignored' } },

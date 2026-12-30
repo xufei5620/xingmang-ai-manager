@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process'
+import { prepareWindowsWriters } from './native-chat/windows-project-writers'
 import { windowsSystemExecutable } from './command-runner'
 import {
   assertNativeChatLaunch,
@@ -47,7 +48,6 @@ class SpawnedAppServer implements AppServerProcess {
   readonly stderr: AppServerReadable
   private exited = false
   private readonly nativeChat?: NativeChatProcess
-  private taskkillPending = false
 
   constructor(
     private readonly child: ChildProcessWithoutNullStreams,
@@ -65,7 +65,7 @@ class SpawnedAppServer implements AppServerProcess {
         child,
         options.platform ?? process.platform,
         options.detachedProcessGroup,
-        () => { this.kill('SIGKILL') },
+        options.cwd,
       )
     }
   }
@@ -80,26 +80,11 @@ class SpawnedAppServer implements AppServerProcess {
   kill(signal?: NodeJS.Signals): boolean {
     const platform = this.options.platform ?? process.platform
     const pid = this.child.pid
-    if (this.nativeChat && !this.nativeChat.isAlive()) return false
-    if (!pid || this.exited) return this.child.kill(signal)
-    if (platform !== 'win32') {
-      if (this.options.detachedProcessGroup === true) {
-        try {
-          process.kill(-pid, signal)
-          return true
-        } catch {
-          return this.child.kill(signal)
-        }
-      }
-      return this.child.kill(signal)
-    }
-    if (this.nativeChat && this.taskkillPending) return true
-    this.taskkillPending = true
-    const fallback = () => {
-      this.taskkillPending = false
-      if (this.nativeChat) this.nativeChat.killChild(signal)
-      else this.child.kill(signal)
-    }
+    // Native chat owns the server handle. Its descendants may include
+    // interactive applications, even when the server has not exited yet.
+    if (this.nativeChat) return this.nativeChat.killChild(signal)
+    if (!pid || this.exited || platform !== 'win32') return this.child.kill(signal)
+    const fallback = () => { this.child.kill(signal) }
     try {
       const resolve = this.options.resolveWindowsSystemExecutable ?? ((fileName: string) => windowsSystemExecutable(fileName))
       const killer = this.spawnProcess(resolve('taskkill.exe'), ['/PID', String(pid), '/T', '/F'], {
@@ -109,7 +94,6 @@ class SpawnedAppServer implements AppServerProcess {
       killer.once('error', fallback)
       killer.once('exit', (code) => {
         if (code !== 0) fallback()
-        else this.taskkillPending = false
       })
       killer.unref?.()
     } catch {
@@ -130,12 +114,17 @@ export async function spawnCodexAppServer(options: CodexAppServerSpawnOptions): 
     shell: false,
   }
   if (options.cwd !== undefined) spawnOptions.cwd = options.cwd
-  if (platform !== 'win32' && options.detachedProcessGroup === true) {
+  // Native chat must not put user apps in the host's kill-on-close job.
+  // Undefined is the phone remote, which retains its own process tree.
+  if (platform === 'win32' ? epoch !== undefined : options.detachedProcessGroup === true) {
     spawnOptions.detached = true
   }
   let child: ChildProcessWithoutNullStreams
   try {
-    if (epoch !== undefined) assertNativeChatLaunch(epoch)
+    if (epoch !== undefined) {
+      assertNativeChatLaunch(epoch)
+      if (options.cwd) prepareWindowsWriters(platform)
+    }
     child = spawnProcess(
       command.executable,
       buildCodexAppServerArgv(command, options.prefixArgs),

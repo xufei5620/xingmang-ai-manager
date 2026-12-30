@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
 import { windowsSystemExecutable } from '../../command-runner'
+import { prepareWindowsWriters } from '../windows-project-writers'
 import { assertNativeChatLaunch, trackNativeChatProcess } from '../quit-processes'
 import {
   NATIVE_CHAT_CUSTOMER_MESSAGES,
@@ -205,7 +206,7 @@ export async function runWindowsTaskkill(
       }
     }
     try {
-      const killer = spawn(exe, ['/PID', String(pid), '/T', '/F'], {
+      const killer = spawn(exe, ['/PID', String(pid), '/F'], {
         shell: false,
         windowsHide: true,
         stdio: 'ignore',
@@ -244,7 +245,9 @@ export async function spawnClaudeStreamClient(
   const callbacks = options.callbacks ?? {}
 
   const fullArgs = [...options.resolvedCommand.baseArgv, ...options.args]
-  const detached = platform !== 'win32'
+  // Windows must also opt out of the host's kill-on-close job. Pipes and
+  // the ChildProcess handle still belong to this client.
+  const detached = true
   const spawnImpl =
     options.spawnProcess ??
     ((exe, argv, spawnOpts) => spawn(exe, [...argv], spawnOpts))
@@ -252,6 +255,7 @@ export async function spawnClaudeStreamClient(
   let child: ChildProcess
   try {
     assertNativeChatLaunch()
+    if (options.cwd) prepareWindowsWriters(platform)
     child = spawnImpl(options.resolvedCommand.executable, fullArgs, {
       cwd: options.cwd,
       env: options.env,
@@ -288,20 +292,21 @@ export async function spawnClaudeStreamClient(
   let closePromise: Promise<void> | null = null
   let taskkill: Promise<void> | null = null
 
-  const killWindowsTree = (pid: number) => {
-    // Graceful close and the app quit deadline can overlap. Do not kill the
-    // root out from under taskkill /T while it is enumerating descendants.
+  const stopWindowsChild = (pid: number) => {
+    // Graceful close and the app quit deadline can overlap.
     taskkill ??= (async () => {
       try {
         if (options.execTaskkill) await options.execTaskkill(pid)
-        else await runWindowsTaskkill(pid, platform)
+        else tracked.killChild('SIGKILL')
       } catch {
         tracked.killChild()
       }
     })().finally(() => { taskkill = null })
     return taskkill
   }
-  const tracked = trackNativeChatProcess(child, platform, detached, killWindowsTree)
+  const tracked = trackNativeChatProcess(
+    child, platform, detached, options.cwd, options.execTaskkill ? stopWindowsChild : undefined,
+  )
 
   const pendingOutbound = new Map<string, PendingControlRequest>()
   const pendingInbound = new Map<string, AbortController>()
@@ -567,6 +572,13 @@ export async function spawnClaudeStreamClient(
     appendStderr(stderrDecoder.write(chunk))
   })
 
+  // A program opened by the CLI can retain its pipes long after the CLI
+  // exits. Wake shutdown on exit, but drain trailing frames on close as usual.
+  child.once('exit', () => {
+    exited = true
+    notifyExitWaiters()
+  })
+
   child.on('close', (exitCode, signal) => {
     const stdoutTrail = stdoutDecoder.end()
     if (stdoutTrail) {
@@ -724,40 +736,12 @@ export async function spawnClaudeStreamClient(
         return
       }
       const pid = child.pid
-      if (platform === 'win32') {
-        if (typeof pid === 'number' && pid > 0) {
-          await killWindowsTree(pid)
-        }
+      if (platform === 'win32' && pid) {
+        await stopWindowsChild(pid)
       } else {
-        if (typeof pid === 'number' && pid > 0) {
-          try {
-            process.kill(-pid, 'SIGTERM')
-          } catch {
-            try {
-              child.kill('SIGTERM')
-            } catch {
-              // ignore
-            }
-          }
-          await waitForProcessExit(400)
-          if (!exited && tracked.isAlive()) {
-            try {
-              process.kill(-pid, 'SIGKILL')
-            } catch {
-              try {
-                child.kill('SIGKILL')
-              } catch {
-                // ignore
-              }
-            }
-          }
-        } else {
-          try {
-            child.kill('SIGKILL')
-          } catch {
-            // ignore
-          }
-        }
+        tracked.killChild('SIGTERM')
+        await waitForProcessExit(400)
+        if (!exited && tracked.isAlive()) tracked.killChild('SIGKILL')
       }
       await waitForProcessExit(forceKillTimeoutMs)
       if (!exited) {
