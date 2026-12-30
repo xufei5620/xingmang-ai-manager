@@ -9,12 +9,14 @@ import {
   describeRunNote,
   describeSchedule,
   describeStop,
+  describeTrial,
   describeWaiting,
   draftFromTask,
   draftFromTemplate,
   findDraftProblem,
   isUnderway,
   keepUnfinished,
+  latestTrial,
   resolveAiLogo,
   resolveTaskLook,
   runActions,
@@ -153,6 +155,27 @@ describe('automation run actions', () => {
     expect(describeRun(skipped).label).toBe('未运行，上次待处理')
   })
 
+  it('tracks the accepted trial through late snapshots without mistaking an unconfirmed stop for success', () => {
+    const trial = run('running', { trigger: 'trial', requestCount: 1 })
+    const stopped = { ...trial, status: 'unconfirmed' as const }
+    const other = { ...trial, runId: 'other' }
+    expect(latestTrial(trial, [other])).toBe(trial)
+    expect(latestTrial(trial, [other, stopped])).toBe(stopped)
+    expect(latestTrial(stopped, [trial])).toBe(stopped)
+    expect(describeTrial(stopped).label).toContain('结果未确认')
+    const resumed = { ...trial, requestCount: 2 }
+    expect(latestTrial(stopped, [resumed])).toBe(resumed)
+    expect(latestTrial(resumed, [stopped])).toBe(resumed)
+  })
+
+  it('keeps a trial summary or reason in the editor without duplicating the outcome', () => {
+    expect(describeTrial(run('completed', { summary: '订单已整理' })).label).toBe('试运行已完成，订单已整理')
+    expect(describeTrial(run('completed', { summary: '' })).label).toBe('试运行已完成')
+    expect(describeTrial(run('failed', { failureReason: 'network' })).label).toBe('试运行未完成，网络中断')
+    expect(describeTrial(run('stopped')).label).toBe('试运行已停止')
+    expect(describeTrial(run('paused', { trigger: 'trial', pauseReason: 'ran-too-long' })).label).toBe('试运行已停止')
+  })
+
   it('tells the customer which folder was used and that every extra send is counted', () => {
     expect(describeRunNote(run('completed'))).toBe('')
     expect(describeRunNote(run('completed', { folderName: '店铺资料', requestCount: 2 }))).toBe('店铺资料，已发送 2 次')
@@ -171,6 +194,18 @@ describe('the new task that was left unfinished', () => {
   const blank = createBlankDraft(sampleOverview)
   const template = draftFromTemplate(automationTemplates[0]!, sampleOverview)
   const kept = { ...blank, content: '每天整理订单' }
+
+  it('keeps the selected folder with its label even before typing, until explicitly removed', () => {
+    const folder = { folderId: 'shop', displayName: '店铺资料' }
+    const draft = { ...blank, folderId: folder.folderId }
+    const selected = { draft, folder, opened: blank, restored: false }
+    expect(keepUnfinished(null, selected)).toEqual({ ...draft, folder })
+    const typed = { ...kept, folderId: folder.folderId }
+    const unfinished = keepUnfinished(null, { ...selected, draft: typed })
+    expect(unfinished).toEqual({ ...typed, folder })
+    expect(keepUnfinished(unfinished, { draft: kept, opened: typed, restored: true })).toEqual(kept)
+    expect(keepUnfinished(unfinished, { draft: blank, opened: typed, restored: true })).toBeNull()
+  })
 
   it('is not touched by a recommended task that was only looked at', () => {
     expect(keepUnfinished(kept, { draft: template, opened: template, restored: false })).toBe(kept)

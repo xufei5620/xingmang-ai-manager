@@ -88,6 +88,16 @@ describe('AgentsPage', () => {
     expect(card(html, 'Claude Code')).not.toContain('更新')
   })
 
+  it.each(['codex-desktop', 'claude-desktop'] as const)('offers the available update directly on the %s card', (id) => {
+    const tools = withStatus(agentTools, id, { status: { kind: 'installed', version: '1.0', updateVersion: '1.1' } })
+    const name = tools.find((tool) => tool.id === id)!.name
+    const shown = card(renderToStaticMarkup(<AgentsPage {...base} tools={tools} />), name)
+    expect(shown).toContain('title="更新到 1.1"')
+    expect(shown).toContain('>更新</button>')
+    expect(shown).toContain(`管理 ${name}`)
+    expect(card(renderToStaticMarkup(<AgentsPage {...base} />), name)).not.toContain('>更新</button>')
+  })
+
   it('offers only real destinations on each installed card', () => {
     const tools = agentTools.map((tool) => ({ ...tool, status: { kind: 'installed' } as const }))
     const html = renderToStaticMarkup(<AgentsPage {...base} tools={tools} />)
