@@ -180,7 +180,7 @@ describe('npm install commit', () => {
 
   function startInstall(
     provider: 'codex' | 'grok' | 'claude', platform: 'darwin' | 'linux' | 'win32',
-    scenario: 'verify' | 'finish' | WorkbenchChecks, blockRollback = false,
+    scenario: 'verify' | 'finish' | 'trusted' | WorkbenchChecks, blockRollback = false,
   ) {
     const workbench = typeof scenario === 'object' ? scenario : undefined
     const cancelAt = typeof scenario === 'string' ? scenario : undefined
@@ -243,7 +243,7 @@ describe('npm install commit', () => {
       },
     }, {
       platform,
-      windowsExecutionMode: workbench?.windowsExecutionMode ?? 'same-user',
+      windowsExecutionMode: scenario === 'trusted' ? 'trusted-only' : workbench?.windowsExecutionMode ?? 'same-user',
       findExecutable: async (command) => command === 'npm' ? path.join(root, 'npm') : null,
       runCommand: async (spec, options) => {
         if (spec.argv.includes('--offline')) pointLinksTo(version)
@@ -418,6 +418,39 @@ describe('npm install commit', () => {
     expect(fs.readFileSync(path.join(run.prefix, 'other-tool.txt'), 'utf8')).toBe('untouched')
     expect(committed).not.toHaveBeenCalled()
     expect(installGitRuntime).not.toHaveBeenCalled()
+  })
+
+  it.runIf(process.platform === 'win32')('preserves the whole verified transaction while its backup is busy and never rolls it back', async () => {
+    const recover = managedCli.ensureManagedNpmLayout
+    const rename = fs.promises.rename
+    const attempts: string[] = []
+    const busy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (path.basename(String(to)) === 'superseded-prefix') {
+        attempts.push(String(from))
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      await rename(from, to)
+    })
+    const run = startInstall('codex', 'win32', 'trusted')
+    await run.job
+    expect(attempts).toHaveLength(5)
+    expect(run.sent).toContainEqual(expect.objectContaining({ state: 'success' }))
+    const backup = path.join(attempts[0], 'other-tool.txt')
+    expect(fs.readFileSync(backup, 'utf8')).toBe('untouched')
+
+    vi.spyOn(managedPaths, 'managedProductRoot').mockReturnValue(run.root)
+    vi.spyOn(managedPaths, 'managedCliRoot').mockReturnValue(run.root)
+    vi.spyOn(managedPaths, 'managedNpmCacheRoot').mockReturnValue(run.root)
+    vi.spyOn(managedPaths, 'managedNpmPrefix').mockReturnValue(run.prefix)
+    const options = { platform: 'win32' as const, applyWindowsAcl: vi.fn(async () => undefined) }
+    await recover(options)
+    expect(fs.existsSync(run.installedManifest)).toBe(true)
+    expect(fs.readFileSync(backup, 'utf8')).toBe('untouched')
+    busy.mockRestore()
+    await recover(options)
+    expect(fs.existsSync(run.installedManifest)).toBe(true)
+    expect(fs.readFileSync(path.join(run.prefix, 'other-tool.txt'), 'utf8')).toBe('untouched')
+    expect(fs.existsSync(backup)).toBe(false)
   })
 
   it('does not roll back over another directory that appeared during managed verification', async () => {
