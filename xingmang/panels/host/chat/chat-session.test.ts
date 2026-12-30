@@ -2725,6 +2725,79 @@ describe('chat session in a conversation', () => {
     return context
   }
 
+  it.each([false, true])('returns a refused Codex continuation to the composer without resending (moved folder: %s)', async moved => {
+    const { session, stored, sent, view, sendMessage, notes } = moved ? await movedTalk() : await occupied()
+    const original = sent[0].text
+    const replacement = moved ? await session.findReplacement('talk-1') : undefined
+    stored.set('talk-2', createFakeConversation('talk-2', {
+      ...stored.get('talk-2'), lastStopReason: 'insufficient-balance',
+      messages: [createFakeMessage('previous', 'old', 'user', '前一轮的问题')],
+    }))
+    session.setText('talk-1', '下一句另写')
+    sendMessage.mockResolvedValueOnce(moved
+      ? uiOk({ accepted: false, blocked: { code: 'INSUFFICIENT_BALANCE', actionHint: 'topup', customerMessage: '余额不足' } } as const)
+      : uiErr('INSUFFICIENT_BALANCE', '余额不足'))
+    expect(await session.forkAndResend('talk-1', () => true, replacement)).toBe('talk-2')
+    await settle()
+    expect(view('talk-1').text).toBe('下一句另写')
+    expect(view('talk-2').text).toBe(original)
+    expect(view('talk-2').outgoing).toBeUndefined()
+    expect(notes.at(-1)).toContain('余额不足')
+    session.noteBalance(0, '$0.00')
+    session.noteBalance(10, '$10.00')
+    session.retry('talk-2', 'old')
+    expect(sent).toHaveLength(2)
+    expect(notes.at(-1)).toContain('输入框')
+    session.send('talk-2')
+    expect(sent[2]).toEqual(sent[1])
+  })
+
+  it.each([
+    'before receipt', 'after receipt', 'new draft', 'new permission', 'different turn', 'different message', 'progress',
+  ] as const)('matches a Codex continuation balance failure to its own receipt (%s)', async timing => {
+    const { session, stored, start, emit, sent, view, sendMessage } = await occupied()
+    stored.set('talk-2', createFakeConversation('talk-2', { lastStopReason: 'insufficient-balance' }))
+    let finish!: () => void
+    sendMessage.mockImplementationOnce(input => new Promise<SendResult>(resolve => { finish = () => resolve(accepted(input)) }))
+    expect(await session.forkAndResend('talk-1', () => true)).toBe('talk-2')
+    if (timing === 'different message') {
+      emit({ type: 'turn-started', sessionRevision: 1, conversationId: 'talk-2', turnId: 'turn-1', message: createFakeMessage('other', 'turn-1', 'user', '另一个问题') })
+    } else start('talk-2', 'turn-1', '接着写')
+    if (timing === 'new draft') session.setText('talk-2', '下一句')
+    if (timing === 'new permission') session.changeSelection('talk-2', { permissionId: 'full-access' })
+    if (timing !== 'before receipt') {
+      finish()
+      await settle()
+    }
+    emit({
+      type: 'turn-failed', sessionRevision: 1, conversationId: 'talk-2', turnId: timing === 'different turn' ? 'old' : 'turn-1',
+      error: { code: 'INSUFFICIENT_BALANCE', customerMessage: '余额不足', retryable: false },
+      stopReason: 'insufficient-balance', hasProgress: timing === 'progress', requestSent: true,
+    })
+    if (timing === 'before receipt') finish()
+    await settle()
+    expect(view('talk-2').detail?.lastStopReason).toBe('insufficient-balance')
+    const editable = timing === 'before receipt' || timing === 'after receipt'
+    expect(view('talk-2').text).toBe(editable ? '接着写' : timing === 'new draft' ? '下一句' : '')
+    expect(sent).toHaveLength(2)
+  })
+
+  it('keeps a newer draft separate from a refused continuation and never treats an uncertain send as a wallet refusal', async () => {
+    for (const code of ['INSUFFICIENT_BALANCE', 'SEND_UNCONFIRMED'] as const) {
+      const { session, stored, view, sendMessage, sent } = await occupied()
+      stored.set('talk-2', createFakeConversation('talk-2', { lastStopReason: 'insufficient-balance' }))
+      let finish!: () => void
+      sendMessage.mockImplementationOnce(() => new Promise<SendResult>(resolve => { finish = () => resolve(uiErr(code, '发送未完成')) }))
+      await session.forkAndResend('talk-1', () => true)
+      if (code === 'INSUFFICIENT_BALANCE') session.setText('talk-2', '接下来再说')
+      finish()
+      await settle()
+      expect(view('talk-2').text).toBe(code === 'INSUFFICIENT_BALANCE' ? '接下来再说' : '')
+      expect(view('talk-2').outgoing).toMatchObject({ text: '接着写', status: { kind: 'blocked', code } })
+      expect(sent).toHaveLength(2)
+    }
+  })
+
   it('keeps a blocked Codex question and reuses its number on retry without also forking', async () => {
     const forkConversationToCli = vi.fn(async () => uiOk(fork))
     const { session, sent, view, notes } = await occupied({ forkConversationToCli })
@@ -2973,6 +3046,7 @@ describe('chat session in a conversation', () => {
         createFakeConversation('wrong-id'),
         createFakeConversation('talk-2', { owner: { siteId: 'xm', userId: 8 } }),
         createFakeConversation('talk-2', { providerId: 'claude' }),
+        createFakeConversation('talk-2', { runState: 'failed' }),
         createFakeConversation('talk-2', { runState: 'running' }),
       ].map((detail) => ({ getConversation: async ({ conversationId }: { conversationId: string }) => uiOk(conversationId === 'talk-1' ? createFakeConversation('talk-1') : detail) })),
     ]

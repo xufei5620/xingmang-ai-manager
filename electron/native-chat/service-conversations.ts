@@ -132,8 +132,8 @@ export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversatio
   // Once history is open it may end with a different turn, e.g. one completed in the tool itself.
   const quota = r.receipts.at(-1)?.quota
   const last = room.messages.at(-1)
-  // A fork has no local send yet. Only the matched end of its native history
-  // can speak for the last turn, which the other writer may have completed.
+  // A matched stop still belongs on the copied turn. It must not mark an
+  // unused copy as failed: the panel requires an idle copy before sending.
   const inherited = r.inheritedStops && !r.receipts.length && last?.requestSent !== undefined ? last : undefined
   // An individual step cannot confirm a quota failure. A work-only turn
   // interrupted outside billing can still have made progress before disconnect.
@@ -161,7 +161,7 @@ export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversatio
     contextUsage: live?.stream.usage() ?? room.usage,
     activeTurnId: live?.turnId ?? null, hasPendingRequest: !!pending, ...(pending ? { pendingRequestKind: pending.kind } : {}),
     pinned: r.pinned, ...(r.preview ? { lastMessagePreview: r.preview } : {}),
-    runState: live ? live.stopping ? 'stopping' : pending ? 'awaiting-answer' : 'running' : room.failed || confirmed || inherited?.failure ? 'failed' : 'idle',
+    runState: live ? live.stopping ? 'stopping' : pending ? 'awaiting-answer' : 'running' : room.failed || confirmed ? 'failed' : 'idle',
     lastStopReason: inherited?.stopReason ?? lastStopReason, lastStopHasProgress, lastStopRequestSent: inherited?.requestSent ?? r.lastStopRequestSent,
     nativeAppAccess: {
       canForkToCli: false, canOpenNativeDesktopApp: false, storageDirectoryKind: 'unverified',
