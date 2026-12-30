@@ -1,6 +1,8 @@
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { describeMediaRootFolder, detectSyncedFolder, resolveMediaRootFolder, suggestMediaRootFolders } from './media-root-choice'
+import { describeMediaRootFolder, detectSyncedFolder, listDefaultMediaRootFolders, resolveMediaRootFolder, suggestMediaRootFolders } from './media-root-choice'
+import * as recoveryFiles from './recovery-files'
+import * as relocation from './relocated-folders'
 
 const gb = 1024 ** 3
 function space(sizes: Record<string, number>) {
@@ -15,6 +17,32 @@ const windows = {
 }
 
 describe('media folder choices', () => {
+  it('checks the actual drives after a profile move and searches the home even when its old drive is absent', async () => {
+    // Simulate drive letters without touching any real drive root on the test machine.
+    const moved = 'D:\\Users\\me'
+    const policy = vi.spyOn(relocation, 'activeRelocatedFolderPolicy').mockReturnValue({
+      homeDirectories: [windows.home, moved], acceptsTarget: () => true,
+    })
+    const resolve = vi.spyOn(relocation, 'resolveRelocatedPath').mockReturnValue(moved)
+    const userData = vi.spyOn(recoveryFiles, 'ownershipProbeRoot').mockReturnValue(moved + '\\data')
+    try {
+      const readSpace = vi.fn(space({ 'D:': 8 * gb, 'E:': 20 * gb }))
+      const places = await suggestMediaRootFolders({ ...windows, readSpace })
+      expect(places.map((place) => place.directory)).toEqual(['E:\\星芒AI素材', moved + '\\星芒AI素材', 'D:\\星芒AI素材'])
+      expect(places.every((place) => !place.onSystemDisk)).toBe(true)
+      const only = (drive: string) => ({ ...windows, media: { localVolumes: async () => [drive] }, readSpace })
+      expect(await listDefaultMediaRootFolders(only('D:\\'))).toContain(moved + '\\星芒AI素材')
+      userData.mockReturnValue(windows.userData)
+      readSpace.mockClear()
+      await expect(suggestMediaRootFolders(only('C:\\'))).rejects.toThrow('没有认出这块硬盘')
+      expect(readSpace).not.toHaveBeenCalled()
+    } finally {
+      policy.mockRestore()
+      resolve.mockRestore()
+      userData.mockRestore()
+    }
+  })
+
   it('prefers the emptiest internal disk that is not the system disk', async () => {
     const places = await suggestMediaRootFolders({ ...windows, readSpace: space({ 'C:': 900 * gb, 'D:': 50 * gb, 'E:': 200 * gb }) })
     expect(places.map((place) => place.directory)).toEqual(['E:\\星芒AI素材', 'D:\\星芒AI素材', 'C:\\Users\\me\\星芒AI素材'])

@@ -212,14 +212,48 @@ export async function ensureMacosAntigravityShellProfile(
   return added || fishAdded ? 'added' : 'present'
 }
 
-/** What the sh settings file an older version wrote holds; nothing when there is none. The values carry the key (I3). */
+const legacyLabel = 'Antigravity 的设置'
+const legacyHeader = '# 星芒AI管理工具写的 Antigravity 中转设置，每次在星芒里保存都会整份换掉，请不要手改。'
+const legacyChanged = 'Antigravity 以前的设置已变化，请检查后重试'
+
+/** Never execute a startup file or combine partial assignments from two different shells. */
+function parseLegacyFile(content: string, fish: boolean): AntigravityEnvironmentValues {
+  const lines = content.split(/\r?\n/)
+  if (lines[0] === legacyHeader) lines.shift()
+  if (lines.at(-1) === '') lines.pop()
+  if (lines.length !== antigravityGatewayVariableNames.length) throw new Error(legacyChanged)
+  const values: AntigravityEnvironmentValues = {}
+  for (const line of lines) {
+    const match = (fish ? /^set -gx ([A-Z_]+) '([^']+)'$/ : /^export ([A-Z_]+)='([^']+)'$/).exec(line)
+    const name = match && antigravityGatewayVariableNames.find((key) => key === match[1])
+    if (!name || values[name] !== undefined) throw new Error(legacyChanged)
+    values[name] = match[2]
+  }
+  return values
+}
+
+async function readLegacyFiles(directory: string, expected?: AntigravityEnvironmentValues) {
+  const files: { filePath: string; content: string }[] = []
+  let values = expected
+  for (const name of [posixSettingsFileName, fishSettingsFileName]) {
+    const filePath = path.posix.join(directory, name)
+    const content = await readSafeUtf8File(filePath, legacyLabel, maximumSettingsBytes)
+    if (content === null) continue
+    const parsed = parseLegacyFile(content, name === fishSettingsFileName)
+    if (values && antigravityGatewayVariableNames.some((key) => parsed[key] !== values?.[key])) throw new Error(legacyChanged)
+    values = parsed
+    files.push({ filePath, content })
+  }
+  return { files, values: values ?? {} }
+}
+
+/** Either file can be the only survivor. The values carry the key (I3). */
 export async function readMacosAntigravityEnvironment(
   options: Pick<MacosAntigravityEnvironmentOptions, 'platform' | 'homeDirectory'> = {},
 ): Promise<AntigravityEnvironmentValues> {
   assertMacos(options.platform ?? process.platform)
   const directory = settingsDirectory(resolveHomeDirectory(options))
-  const content = await readSafeUtf8File(path.posix.join(directory, posixSettingsFileName), 'Antigravity 的设置', maximumSettingsBytes)
-  return content === null ? {} : parseAntigravityPosixSettingsFile(content)
+  return (await readLegacyFiles(directory)).values
 }
 
 /**
@@ -233,16 +267,16 @@ export async function readMacosAntigravityEnvironment(
  * Answers removed when either file was there.
  */
 export async function clearMacosAntigravityEnvironment(
-  options: Pick<MacosAntigravityEnvironmentOptions, 'platform' | 'homeDirectory'> = {},
+  options: Pick<MacosAntigravityEnvironmentOptions, 'platform' | 'homeDirectory'> & { expected?: AntigravityEnvironmentValues } = {},
 ): Promise<AntigravityEnvironmentClearOutcome> {
   assertMacos(options.platform ?? process.platform)
   const directory = settingsDirectory(resolveHomeDirectory(options))
-  const label = 'Antigravity 的设置'
+  const { files } = await readLegacyFiles(directory, options.expected)
   let removed = false
-  for (const name of [posixSettingsFileName, fishSettingsFileName]) {
-    const filePath = path.posix.join(directory, name)
-    if (!assertSafeDataFile(filePath, label)) continue
-    await removeSafeDataFile(filePath, label)
+  for (const { filePath, content } of files) {
+    if (!assertSafeDataFile(filePath, legacyLabel)) continue
+    if (await readSafeUtf8File(filePath, legacyLabel, maximumSettingsBytes) !== content) throw new Error(legacyChanged)
+    await removeSafeDataFile(filePath, legacyLabel)
     removed = true
   }
   return removed ? 'removed' : 'unchanged'

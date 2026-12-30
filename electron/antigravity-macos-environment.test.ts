@@ -3,7 +3,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import fc from 'fast-check'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as localData from './safe-local-data'
 import {
   antigravityGatewayVariableNames,
   buildAntigravityGatewayEnvironment,
@@ -104,6 +105,21 @@ afterEach(() => {
 })
 
 describe('parseAntigravityPosixSettingsFile', () => {
+  it('reads the old fish file on its own after an interruption, without combining unrelated scripts', async () => {
+    const read = vi.spyOn(localData, 'readSafeUtf8File').mockImplementation(async (file) =>
+      file.endsWith('/gateway.fish') ? legacyFishFile(environment) : null)
+    try {
+      const options = { platform: 'darwin', homeDirectory: '/Users/example' } as const
+      expect(await readMacosAntigravityEnvironment(options)).toEqual(environment)
+      read.mockImplementation(async (file) => file.endsWith('/gateway.fish')
+        ? legacyFishFile(environment).replace(/^set -gx AGY_LLM_GATEWAY_URL .*$/m, '')
+        : `export AGY_LLM_GATEWAY_URL='${environment.AGY_LLM_GATEWAY_URL}'`)
+      await expect(readMacosAntigravityEnvironment(options)).rejects.toThrow('Antigravity')
+    } finally {
+      read.mockRestore()
+    }
+  })
+
   it('reads back the settings file an older version wrote, and only lines in that shape', () => {
     expect(parseAntigravityPosixSettingsFile(legacyPosixFile(environment))).toEqual(environment)
     expect(parseAntigravityPosixSettingsFile([
@@ -290,6 +306,23 @@ describe('the macOS-only guard', () => {
 })
 
 describe.runIf(process.platform !== 'win32')('clearMacosAntigravityEnvironment', () => {
+  it('resumes with either file and does not remove an edited sibling', async () => {
+    const home = homeDirectory()
+    const options = { platform: 'darwin', homeDirectory: home } as const
+    for (const first of ['gateway.sh', 'gateway.fish'] as const) {
+      writeLegacy(home)
+      fs.unlinkSync(settingsPath(home, first))
+      await expect(readMacosAntigravityEnvironment(options)).resolves.toEqual(environment)
+      await expect(clearMacosAntigravityEnvironment(options)).resolves.toBe('removed')
+      await expect(readMacosAntigravityEnvironment(options)).resolves.toEqual({})
+    }
+    writeLegacy(home)
+    fs.appendFileSync(settingsPath(home, 'gateway.fish'), 'set -gx KEEP_ME 1\n')
+    await expect(clearMacosAntigravityEnvironment(options)).rejects.toThrow('Antigravity')
+    expect(fs.existsSync(settingsPath(home, 'gateway.sh'))).toBe(true)
+    expect(fs.readFileSync(settingsPath(home, 'gateway.fish'), 'utf8')).toContain('KEEP_ME')
+  })
+
   it('removes both settings files an older version wrote and leaves the startup file exactly as it was', async () => {
     const home = homeDirectory()
     const profile = `export EDITOR=vim\n\n${legacyShellProfileBlock()}`

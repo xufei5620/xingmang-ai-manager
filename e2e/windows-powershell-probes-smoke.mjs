@@ -1538,6 +1538,9 @@ checks.push(['the user environment scripts leave the same registry values behind
     }
     // The cheap look before any PowerShell, with the real reg.exe: exit code 1 is "not there".
     await deleteUserEnvironmentValue('AGY_LLM_GATEWAY_URL')
+    // The last step kept the customer's menu. Finding a value is not permission to remove it.
+    assert.equal(await hasWindowsAntigravityEnvironment(), true)
+    await deleteUserEnvironmentValue('AGY_LLM_GATEWAY_MODELS')
     probes.push(await hasWindowsAntigravityEnvironment())
     await setUserEnvironmentValue('AGY_LLM_GATEWAY_URL', 'REG_SZ', 'https://xm.solov.cc')
     probes.push(await hasWindowsAntigravityEnvironment())

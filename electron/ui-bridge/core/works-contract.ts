@@ -54,6 +54,8 @@ export interface WorksOverview {
   readonly recent: readonly RecentWork[]
   /** 最近生成的没读出来：放进来的照常能用，只是暂时没有可添加的。 */
   readonly recentUnavailable: boolean
+  /** 部分作品的名字、标签或回收站记录读不到，暂时只列能确认的作品。 */
+  readonly metadataUnavailable?: true
 }
 
 /** 作品那一层摆在主窗口里的位置，跟网页里量到的一样，单位是 CSS 像素。 */
