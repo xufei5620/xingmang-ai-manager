@@ -190,7 +190,8 @@ function installFakeBridge() {
     }), restartApp: record('restartApp', async () => ok({ restarting: true })), reportReady: async () => ok({ recorded: true }), subscribe: listen('window') },
     // 没有账号那一栏时，设置一打开先停在订单上。
     billing: {
-      getBalance: async () => fail('NETWORK_ERROR', '没有'), getCapabilities: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet,
+      getBalance: async () => setup.balance === undefined ? fail('NETWORK_ERROR', '没有') : ok({ displayAmount: setup.balance }),
+      getCapabilities: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet,
       topup: { listTopupOrders: async () => fail('NETWORK_ERROR', '没有') },
     },
     domains: {
@@ -2787,6 +2788,49 @@ export default function register({ check, open, visit }) {
     await settings(page).getByText('重启后可能弹出系统密码框').waitFor()
     await settings(page).getByRole('button', { name: '重启更新' }).click()
     assert.equal((await called(page, 'install')).length, 1)
+  })
+
+  for (const view of ['conversation', 'Bot']) {
+    check(`a wide ${view} keeps the balance and recharge action in the collapsed sidebar menu`, async (page) => {
+      await openHost(page, { domains: [...notificationSetup.domains, 'bots'], balance: 42.5 })
+      await page.locator('.xm-wallet').getByText('$42.50').waitFor()
+      if (view === 'conversation') {
+        await page.evaluate(() => window.fakeHost.requestConversation('finished'))
+        await expectRequestedConversation(page)
+      } else {
+        await page.getByRole('button', { name: /^Bot/ }).first().click()
+        await page.getByRole('textbox', { name: '描述 Bot 的任务' }).waitFor()
+      }
+      await page.locator('.xm-sidebar.collapsed').waitFor()
+      await openAccountMenu(page)
+      await page.getByRole('menu', { name: '账号' }).waitFor()
+      const recharge = page.getByRole('menuitem', { name: /余额充值/ })
+      assert.equal(await recharge.count(), 1)
+      assert.match(await recharge.innerText(), /\$42\.50/)
+      await recharge.click()
+      // 这份夹具没接支付页，充值应交给模拟的官网入口。
+      assert.deepEqual(await called(page, 'openLink'), [[{ target: 'account-website' }]])
+    })
+  }
+
+  check('the account switcher stays beside the icon rail on a narrow home page', async (page) => {
+    await openHost(page, { balance: 42.5 })
+    await page.locator('.xm-wallet').getByText('$42.50').waitFor()
+    await openAccountMenu(page)
+    await page.getByTitle('切换账号').waitFor()
+    assert.equal(await page.getByRole('menuitem', { name: /余额充值/ }).count(), 0)
+    await page.keyboard.press('Escape')
+    await page.setViewportSize({ width: 960, height: 560 })
+    const sidebar = page.locator('.xm-sidebar.collapsed')
+    await sidebar.waitFor()
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: /余额充值.*\$42\.50/ }).waitFor()
+    await page.getByTitle('切换账号').click()
+    const switcher = page.getByRole('menu', { name: '切换账号' })
+    await switcher.getByRole('menuitemradio', { name: /小林/ }).waitFor()
+    const right = await sidebar.evaluate(element => element.getBoundingClientRect().right)
+    const left = await switcher.evaluate(element => element.getBoundingClientRect().left)
+    assert.ok(left >= right, `switcher starts at ${left}, sidebar ends at ${right}`)
   })
 
   check('switching accounts, or going to sign in to another one, can always be backed out of', async (page) => {
