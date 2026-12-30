@@ -37,6 +37,13 @@ test('freezes the signed batch outside storage before the first status or manife
     assert.match(steps[i].if, /[^!]startsWith\(env.PACKAGE_VERSION, '0\.'\)/)
   }
   assert.match(steps[freeze].env.ROLLBACK_ARCHIVES, /vars\.ROLLBACK_ARCHIVES/)
+  assert.equal(steps[freeze].env.ROLLBACK_RECORD, '${{ vars.ROLLBACK_RECORD }}')
+  assert.equal(steps[freeze].env.ROLLBACK_LEGACY, '${{ vars.ROLLBACK_LEGACY }}')
+  assert.ok(!Object.hasOwn(steps[publish].env, 'ROLLBACK_LEGACY'))
+  assert.ok(!Object.hasOwn(steps[publish].env, 'ROLLBACK_RECORD'))
+  const decide = steps[find('Decide how far')].run
+  assert.match(decide, /developer-id\/latest-mac\.yml/)
+  assert.ok(decide.indexOf('developer-id/latest-mac.yml') < decide.indexOf('release-rollout.cjs plan'))
   assert.match(steps[save].uses, /^actions\/upload-artifact@[0-9a-f]{40}$/)
   assert.equal(steps[save].with['if-no-files-found'], 'error')
   assert.match(steps[save].with.path, /\/ROLLBACK_RECORD\.json$/)
@@ -68,6 +75,7 @@ function fixture(t, selected = desktop.slice(0, 3)) {
   const archives = {}
   const env = {
     PACKAGE_VERSION: '1.0.0', GITHUB_RUN_ID: '982', GITHUB_RUN_ATTEMPT: '2',
+    GITHUB_SHA: 'a'.repeat(40),
     SITES: 'xm', RUNNER_TEMP: directory, DEVELOPER_ID: String(selected.includes(dual)),
     PLATFORMS: selected.includes(linux[0]) ? 'linux' : selected.includes(dual)
       ? selected.includes('xm/latest.yml') ? 'both' : 'macos' : 'windows',
@@ -138,6 +146,245 @@ function fixture(t, selected = desktop.slice(0, 3)) {
   }
   return { directory, env, io, files, writes, feeds, local, prepare, record, save, publish: () => publish(args) }
 }
+
+function resumeFrom(f, previous) {
+  f.env.GITHUB_RUN_ID = '983'
+  f.env.ROLLBACK_RECORD = previous.record()
+  for (const [key, obj] of previous.files) {
+    f.files.set(key, obj)
+    if (key === 'xm/service-status.json') f.local('rollout-current.json', obj.body)
+    if (key.startsWith('xm/') && !key.includes('/manifests/') && key.endsWith('.yml')) {
+      f.local('rollout-live/' + key.slice(3), obj.body)
+    }
+  }
+}
+
+function rollbackFixture(f, platforms) {
+  const env = {
+    ROLLBACK_RECORD: f.record(), RECORD_SHA256: f.env.RECORD_SHA256,
+    BATCH_ID: JSON.parse(f.record()).releaseBatchId, BAD_VERSION: '1.0.0', TO_VERSION: '0.2.28',
+    SITES: 'xm', PLATFORMS: platforms,
+  }
+  const official = JSON.parse(f.record()).roots['xm/mac'].developerId
+  if (official.carriedFrom) env.XM_LIVE_DEVELOPER_ID_SHA256 = official.before.sha256
+  const request = dispatch(env)
+  const record = approvedRecord(env, request)
+  const io = { ...f.io, sign: status => ({ ...status, fixtureSigned: true }), verifyLiveMac: f.io.verifyManifest }
+  return rollbackBatch({ record, scope: request.scope, io })
+}
+
+for (const [initial, added] of [[desktop.slice(0, 1), desktop.slice(1, 3)], [desktop.slice(1, 3), desktop.slice(0, 1)]]) {
+  test('retains the approved original when adding ' + added.join(', ') + ' and rolls back only authorized platforms', async t => {
+    const first = fixture(t, initial)
+    first.prepare()
+    await first.save()
+    await first.publish()
+    const f = fixture(t, added)
+    resumeFrom(f, first)
+    f.prepare()
+    await f.save()
+    delete f.env.ROLLBACK_RECORD
+    await f.publish()
+    assert.deepEqual(f.writes.filter(key => desktop.includes(key)).sort(), [...added].sort())
+    for (const key of initial) {
+      assert.deepEqual(f.files.get(key), first.files.get(key))
+      assert.ok(!f.writes.includes(archiveKey(key, '1.0.0')))
+    }
+    for (const group of [initial, added]) {
+      f.writes.length = 0
+      const platforms = group.includes(dual) ? 'mac' : 'windows'
+      await rollbackFixture(f, platforms)
+      assert.deepEqual(f.writes, ['xm/service-status.json', ...group])
+      for (const key of group) assert.deepEqual(f.files.get(key).body, f.files.get(archiveKey(key)).body)
+      if (group === initial) for (const key of added) assert.equal(YAML.parse(f.files.get(key).body.toString()).version, '1.0.0')
+      f.writes.length = 0
+      await rollbackFixture(f, platforms)
+      assert.deepEqual(f.writes, [])
+    }
+  })
+}
+
+test('requires the previous approved commit and both exact Mac originals before adding Windows', async t => {
+  const first = fixture(t, desktop.slice(1, 3))
+  first.prepare()
+  await first.save()
+  await first.publish()
+  for (const change of [
+    f => { delete f.env.ROLLBACK_RECORD },
+    f => { f.env.GITHUB_SHA = 'c'.repeat(40) },
+    f => { f.files.set(dual, { ...f.files.get(dual), id: 'wrong' }) },
+    f => f.local('rollout-live/developer-id/latest-mac.yml', manifest(dual, '0.2.28')),
+    f => {
+      const key = desktop[1]
+      const body = Buffer.concat([f.files.get(key).body, Buffer.from('\n')])
+      f.files.set(key, { ...f.files.get(key), body })
+      f.local('rollout-live/latest-mac.yml', body)
+    },
+    f => { f.files.delete(dual); fs.unlinkSync(path.join(f.directory, 'rollout-live', 'developer-id', 'latest-mac.yml')) },
+  ]) {
+    const f = fixture(t, [desktop[0]])
+    resumeFrom(f, first)
+    f.prepare()
+    change(f)
+    await assert.rejects(f.save)
+    assert.deepEqual(f.writes, [])
+  }
+})
+
+test('checks the served Developer ID feed against the origin on both freeze and publish', async t => {
+  for (const after of [false, true]) {
+    const f = fixture(t)
+    f.prepare()
+    if (after) await f.save()
+    f.local('rollout-live/developer-id/latest-mac.yml', manifest(dual, '1.0.0'))
+    await assert.rejects(after ? f.publish : f.save, /源站/)
+    assert.deepEqual(f.writes, [])
+  }
+})
+
+// v0.2.27 used s3 cp without object-id for both the root and its versioned copy.
+// Its Mac YAML was not signed by the manifest signer. The recovery archives are newer.
+function classicFixture(t, selected) {
+  const f = fixture(t, selected)
+  const approvals = {}
+  function put(key, body) {
+    const etag = '"' + sha(body).slice(0, 32) + '"'
+    const lastModified = new Date(1796400000000 + Object.keys(approvals).length * 1000).toISOString()
+    f.files.set(key, { body, etag, lastModified })
+    approvals[bucketKey(key)] = { etag, lastModified, sha256: sha(body) }
+  }
+  for (const key of [...desktop, ...linux]) {
+    if (key === dual) continue
+    const { body } = f.files.get(key)
+    put(key, body)
+    put(archiveKey(key, '0.2.27'), body)
+  }
+  for (const site of ['xm', 'api']) {
+    const status = JSON.parse(f.files.get(site + '/service-status.json').body)
+    delete status.site
+    const bytes = Buffer.from(JSON.stringify(status))
+    put(site + '/service-status.json', bytes)
+    f.local(site === 'api' ? 'excluded-api-before-service-status.json' : 'rollout-current.json', bytes)
+  }
+  f.env.ROLLBACK_LEGACY = JSON.stringify(approvals)
+  const archives = JSON.parse(f.env.ROLLBACK_ARCHIVES)
+  for (const key of linux) delete archives[bucketKey(archiveKey(key))]
+  assert.equal(Object.keys(archives).length, 5)
+  f.env.ROLLBACK_ARCHIVES = JSON.stringify(archives)
+  const verify = f.io.verifyManifest
+  f.io.verifyManifest = (site, name, body) => {
+    if (name === 'latest-mac.yml') assert.notEqual(YAML.parse(body.toString()).version, '0.2.27')
+    verify(site, name, body)
+  }
+  return f
+}
+
+test('accepts independently approved classic objects without changing the read-only site or old backups', async t => {
+  for (const selected of [desktop.slice(0, 3), [desktop[0]], desktop.slice(1, 3)]) {
+    const f = classicFixture(t, selected)
+    const before = new Map(f.files)
+    f.prepare()
+    await f.save()
+    delete f.env.ROLLBACK_LEGACY
+    await f.publish()
+    const active = f.files.get('xm/service-status.json')
+    const inactive = f.files.get('api/service-status.json')
+    for (const key of ['api/service-status.json', 'api/latest.yml', linux[1]]) {
+      const obj = before.get(key)
+      f.files.set(key, { ...obj, lastModified: '2026-12-20T00:00:00.000Z' })
+      await assert.rejects(rollbackFixture(f, 'windows,mac'))
+      assert.deepEqual(f.files.get('xm/service-status.json'), active)
+      f.files.set(key, obj)
+    }
+    await rollbackFixture(f, 'windows,mac')
+    for (const key of selected) assert.deepEqual(f.files.get(key).body, before.get(archiveKey(key)).body)
+    assert.deepEqual(f.files.get('api/service-status.json'), inactive)
+    assert.ok(!f.writes.some(key => key.startsWith('api/') || key.includes('linux') || key.includes('/manifests/0.2.')))
+    f.writes.length = 0
+    await rollbackFixture(f, 'windows,mac')
+    assert.deepEqual(f.writes, [])
+  }
+})
+
+test('rolls back the added platform first without editing the carried roots or their classic backups', async t => {
+  for (const windowsFirst of [true, false]) {
+    const windows = desktop.slice(0, 1)
+    const mac = desktop.slice(1, 3)
+    const first = classicFixture(t, windowsFirst ? windows : mac)
+    first.prepare()
+    await first.save()
+    await first.publish()
+    const second = classicFixture(t, windowsFirst ? mac : windows)
+    resumeFrom(second, first)
+    second.prepare()
+    await second.save()
+    await second.publish()
+    second.writes.length = 0
+    const key = windowsFirst ? desktop[0] : dual
+    const old = second.files.get(key)
+    second.files.set(key, { ...old, id: 'other' })
+    await assert.rejects(rollbackFixture(second, windowsFirst ? 'mac' : 'windows'))
+    assert.deepEqual(second.writes, [])
+    second.files.set(key, old)
+    await rollbackFixture(second, windowsFirst ? 'mac' : 'windows')
+    assert.deepEqual(second.writes, ['xm/service-status.json', ...(windowsFirst ? mac : windows)])
+    assert.deepEqual(second.files.get(key), first.files.get(key))
+    second.writes.length = 0
+    await rollbackFixture(second, 'windows,mac')
+    assert.deepEqual(second.writes, ['xm/service-status.json', ...(windowsFirst ? windows : mac)])
+  }
+})
+
+test('never infers a classic approval, accepts stale evidence or applies it to a recovery archive', async t => {
+  const backup = archiveKey('xm/latest.yml', '0.2.27')
+  for (const change of [
+    f => { delete f.env.ROLLBACK_LEGACY },
+    f => { f.files.get('api/latest.yml').etag = '"different"' },
+    f => { f.files.get('api/service-status.json').lastModified = '2026-12-20T00:00:00.000Z' },
+    f => { f.files.get('xm/service-status.json').lastModified = '2026-12-21T00:00:00.000Z' },
+    f => { f.files.get('xm/latest-linux.yml').versionId = 'new-version' },
+    f => { delete f.files.get(archiveKey(dual)).id },
+    f => { f.files.get(backup).body = manifest('xm/latest.yml', '0.2.26') },
+    f => { f.files.get(backup).lastModified = f.files.get('xm/latest.yml').lastModified },
+    f => { f.files.delete(backup) },
+    f => {
+      const proofs = JSON.parse(f.env.ROLLBACK_LEGACY)
+      proofs[bucketKey(backup)] = proofs[bucketKey('xm/latest.yml')]
+      f.env.ROLLBACK_LEGACY = JSON.stringify(proofs)
+    },
+  ]) {
+    const f = classicFixture(t)
+    f.prepare()
+    change(f)
+    await assert.rejects(f.save)
+    assert.deepEqual(f.writes, [])
+  }
+})
+
+test('rechecks approved classic evidence before the first write, including an identical old backup', async t => {
+  for (const key of ['api/latest-mac.yml', 'api/service-status.json', archiveKey('xm/latest-mac.yml', '0.2.27')]) {
+    const f = classicFixture(t)
+    f.prepare()
+    await f.save()
+    f.files.get(key).lastModified = '2026-12-20T00:00:00.000Z'
+    await assert.rejects(f.publish)
+    assert.deepEqual(f.writes, [])
+  }
+})
+
+test('a classic backup replaced during verification blocks the first write even with identical bytes', async t => {
+  const f = classicFixture(t)
+  f.prepare()
+  await f.save()
+  const oldKey = archiveKey('xm/latest.yml', '0.2.27')
+  const verify = f.io.verifyFeed
+  f.io.verifyFeed = (key, bytes) => {
+    verify(key, bytes)
+    if (key === oldKey) f.files.set(key, { ...f.files.get(key), lastModified: '2026-12-20T00:00:00.000Z' })
+  }
+  await assert.rejects(f.publish, /发布期间改变/)
+  assert.deepEqual(f.writes, [])
+})
 
 test('ties every published object to the frozen bytes and preserves excluded feeds', async t => {
   const f = fixture(t)
@@ -252,6 +499,24 @@ test('uses a new batch for each attempt and refuses to switch a half-pair', asyn
   const incomplete = fixture(t, desktop.slice(1, 3))
   incomplete.env.PLATFORMS = 'both'
   assert.throws(incomplete.prepare, /平台/)
+})
+
+test('the origin keeps the exact legacy object time and optional storage version for independent approval', t => {
+  const { createOrigin } = require('./rollback-release.cjs')
+  const f = fixture(t)
+  const body = manifest(desktop[0], '0.2.27')
+  const env = { ...f.env, R2_ACCOUNT_ID: '1'.repeat(32), R2_BUCKET: 'test', OBJECT_PREFIX: 'xingmang-manager' }
+  const lastModified = '2026-12-05T05:23:45+00:00'
+  const io = createOrigin(env, (command, argv) => {
+    assert.equal(command, 'aws')
+    assert.equal(argv[1], 'get-object')
+    fs.writeFileSync(argv.at(-1), body)
+    return { status: 0, stdout: JSON.stringify({
+      ETag: '"abc"', LastModified: lastModified, VersionId: 'older', ContentLength: body.length,
+    }) }
+  })
+  t.after(() => io.close())
+  assert.deepEqual(io.read(desktop[0]), { body, etag: '"abc"', id: undefined, lastModified, versionId: 'older' })
 })
 
 test('reads identity and ETag with the bytes, then sends identity and conditions in each PUT', t => {
