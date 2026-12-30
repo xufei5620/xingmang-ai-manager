@@ -94,6 +94,11 @@ export function createToastQueue(render: (toast: KeyedToast | undefined) => void
     if (line.shown?.key === key) update(dismissToast(line))
   }
 
+  function clear(): void {
+    // 旧按钮的倒计时可能还没结束。只清队列，编号接着走。
+    update(emptyToastLine)
+  }
+
   function show(message: ToastMessage): void {
     const item = { ...message, key: ++nextKey }
     const next = receiveToast(line, item)
@@ -123,7 +128,7 @@ export function createToastQueue(render: (toast: KeyedToast | undefined) => void
     subscriptions.clear()
   }
 
-  return { show, dismiss, dispose }
+  return { show, dismiss, clear, dispose }
 }
 
 export function useToast() {
@@ -138,7 +143,7 @@ export function useToast() {
     signal.addEventListener('abort', dismiss)
     return () => signal.removeEventListener('abort', dismiss)
   }, [toast, dismiss])
-  return { toast, show: queue.show, dismiss }
+  return { toast, show: queue.show, dismiss, clear: queue.clear }
 }
 
 /** 在窗口最底下那一条里，不压着页面。 */
