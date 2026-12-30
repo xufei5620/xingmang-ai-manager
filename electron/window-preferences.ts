@@ -137,7 +137,7 @@ export function resolveWindowPlacement(
   // 冷启动也保留客户贴边、跨屏摆好的位置，但旧引导页留下的小窗口仍要补足最小尺寸。
   if (state && controls && state.bounds.width >= minimumSize.width && state.bounds.height >= minimumSize.height
     && windowControlsVisible(state.bounds, available, controls)) {
-    const bounds = fitMainWindowHeight(state.bounds, available, controls) ?? state.bounds
+    const bounds = fitMainWindowBounds(state.bounds, available, controls) ?? state.bounds
     minimumSize.height = Math.min(minimumSize.height, bounds.height)
     return { ...state, bounds, minimumSize, restored: true }
   }
@@ -268,19 +268,45 @@ function windowControlsVisible(bounds: WindowBounds, displays: readonly WindowDi
   }
   if (customWindowButtons) {
     // shell.css：三个 42×34 按钮距右 10、距上 17，登录后外层再往里 8。
-    // 两种页面都要点得到每个按钮的中心，按钮之间和四周的空白可以跨过屏幕边缘。
-    return [0, 8].every((inset) => [31, 73, 115].every((offset) =>
-      reachable(right - (offset + inset) * zoom, bounds.y + (34 + inset) * zoom)))
+    return [0, 8].every((inset) => {
+      const y = bounds.y + (34 + inset) * zoom
+      if (![31, 73, 115].every((offset) => reachable(right - (offset + inset) * zoom, y))) return false
+      if (platform !== 'win32') return true
+      // Windows 改系统缩放后，中心还在屏内也可能只剩半个关闭键。外沿不能借用屏间的换算容差。
+      const x = right - (52 + inset) * zoom
+      const top = bounds.y + (17 + inset) * zoom
+      return [x, right - (10 + inset) * zoom].every((edge) => reachable(edge, top) && reachable(edge, top + 34 * zoom))
+        && isCoveredByWorkAreas({ x, y: top, width: 42 * zoom, height: 34 * zoom }, areas)
+    })
   }
   // 经典界面的系统窗口按钮宽度不跟随网页缩放。
   return isCoveredByWorkAreas({ x: right - 138, y: bounds.y, width: 138, height: 36 * zoom }, areas)
 }
 
-// 三键可用时尽量保留横向位置。窗口本身放得下，底部的对话输入区也可能在任务栏下面。
-export function fitMainWindowHeight(bounds: WindowBounds, displays: readonly WindowDisplay[], controls: WindowControlLayout): WindowBounds | null {
+function closePromptVisible(bounds: WindowBounds, areas: readonly WindowBounds[], zoom: number): boolean {
+  // CloseWindowDialog 宽 440，距顶是窗口高度的 210/900。长提示会把「确定」推到靠近底边。
+  const width = Math.min(bounds.width, Math.ceil(440 * zoom))
+  const top = Math.floor(bounds.height * 210 / 900)
+  return isCoveredByWorkAreas({
+    x: bounds.x + (bounds.width - width) / 2, y: bounds.y + top, width, height: bounds.height - top,
+  }, areas)
+}
+
+export function fitMainWindowBounds(
+  bounds: WindowBounds, displays: readonly WindowDisplay[], controls: WindowControlLayout, closing = false,
+): WindowBounds | null {
   const occupied = displays.filter(({ workArea }) => parseBounds(workArea) && intersectionArea(bounds, workArea) > 0)
-  if (occupied.length === 0) return null
-  if (occupied.length > 1 && isCoveredByWorkAreas(bounds, occupied.map((display) => display.workArea))) return bounds
+  const display = mostVisibleDisplay(bounds, occupied)
+  if (!display) return null
+  const areas = occupied.map((candidate) => candidate.workArea)
+  if (occupied.length > 1 && isCoveredByWorkAreas(bounds, areas)) return bounds
+  const area = display.workArea
+  // 多屏拼起来放得下的宽窗口仍只处理高度，不能因为某一屏较窄就把它整个挪回去。
+  const tooWide = controls.platform === 'win32' && bounds.width > area.width
+    && (areas.length === 1 || !isCoveredByWorkAreas(bounds, areas.map(({ x, width }) => ({ ...bounds, x, width }))))
+  if (tooWide || (closing && !closePromptVisible(bounds, areas, controls.zoom))) {
+    return positionInWorkArea(area, Math.min(bounds.width, area.width), Math.min(bounds.height, area.height), bounds)
+  }
   // 三键横跨接缝时，逐块排除不影响按钮的屏，避免把下方的第三块屏算进共同高度。
   const single = occupied.find((display) => windowControlsVisible(bounds, [display], controls))
   let carrying = single ? [single] : occupied

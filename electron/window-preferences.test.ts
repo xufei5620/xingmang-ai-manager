@@ -208,16 +208,41 @@ describe('main window controls', () => {
   const rightScreen = { id: 1, workArea: { x: 0, y: 0, width: 1366, height: 728 } }
   const leftScreen = { id: 2, workArea: { x: -1920, y: -312, width: 1920, height: 1040 } }
 
+  it.each([0.9, 1, 1.25])('keeps the whole Windows close button on the scaled work area at zoom %s', (zoom) => {
+    const controls = { ...windows, zoom }
+    const bounds = { x: 0, y: 30, width: 1366 + Math.floor(30 * zoom), height: 640 }
+    const expected = { ...bounds, width: 1366 }
+    expect(resolveRecoveredWindowBounds(bounds, bounds, [rightScreen], 1, controls)).toEqual(expected)
+    expect(resolveWindowPlacement(state({ bounds }), [rightScreen], 1, controls).bounds).toEqual(expected)
+  })
+
+  it('fits an overwide Windows window even when the entire control strip is on screen', () => {
+    const bounds = { x: -240, y: 30, width: 1580, height: 640 }
+    expect(resolveWindowPlacement(state({ bounds }), [rightScreen], 1, windows).bounds).toEqual({
+      ...bounds, x: 0, width: 1366,
+    })
+    expect(resolveWindowPlacement(state({ bounds }), [leftScreen, rightScreen], 1, windows).bounds).toEqual(bounds)
+  })
+
+  it('only allows the outer margin of the Windows close button to hang past the desktop', () => {
+    const bounds = { x: 96, y: 30, width: 1280, height: 640 }
+    expect(resolveRecoveredWindowBounds(bounds, bounds, [rightScreen], 1, windows)).toBeNull()
+    const clipped = { ...bounds, x: 97 }
+    expect(resolveRecoveredWindowBounds(clipped, clipped, [rightScreen], 1, windows)).toEqual({ ...bounds, x: 86 })
+  })
+
   it.each([
-    { bounds: { x: -650, y: -28, width: 1280, height: 680 }, displays: [leftScreen, rightScreen] },
-    { bounds: { x: 108, y: 20, width: 1280, height: 680 }, displays: [rightScreen] },
-    { bounds: { x: 108, y: 40, width: 1280, height: 640 }, displays: [rightScreen] },
-  ])('preserves clickable buttons with clipped padding at $bounds on restart and reveal', ({ bounds, displays }) => {
-    for (const platform of ['win32', 'linux']) {
-      const controls = { ...windows, platform }
-      expect(resolveRecoveredWindowBounds(bounds, bounds, displays, 1, controls)).toBeNull()
-      expect(resolveWindowPlacement(state({ bounds }), displays, 1, controls).bounds).toEqual(bounds)
-    }
+    { bounds: { x: -650, y: -28, width: 1280, height: 680 }, displays: [leftScreen, rightScreen], fittedX: -1280 },
+    { bounds: { x: 108, y: 20, width: 1280, height: 680 }, displays: [rightScreen], fittedX: 86 },
+    { bounds: { x: 108, y: 40, width: 1280, height: 640 }, displays: [rightScreen], fittedX: 86 },
+  ])('recovers a clipped Windows close button at $bounds on restart and reveal but preserves Linux placement', ({ bounds, displays, fittedX }) => {
+    const linux = { ...windows, platform: 'linux' }
+    expect(resolveRecoveredWindowBounds(bounds, bounds, displays, 1, linux)).toBeNull()
+    expect(resolveWindowPlacement(state({ bounds }), displays, 1, linux).bounds).toEqual(bounds)
+    const fitted = { ...bounds, x: fittedX }
+    expect(resolveRecoveredWindowBounds(bounds, bounds, displays, 1, windows)).toEqual(fitted)
+    expect(resolveWindowPlacement(state({ bounds }), displays, 1, windows).bounds).toEqual(fitted)
+    expect(resolveRecoveredWindowBounds(fitted, fitted, displays, 1, windows)).toBeNull()
   })
 
   it('allows a gap between buttons but recovers a button that falls in the gap', () => {
@@ -269,12 +294,15 @@ describe('main window controls', () => {
     expect(resolveRecoveredWindowBounds(right, right, [small], 3, mac)).toBeNull()
   })
 
-  it('fits the bottom on restart without changing the width or the horizontal placement', () => {
+  it('fits the bottom on restart and only adjusts x for the clipped Windows close button', () => {
     const area = { id: 1, workArea: { x: -1093, y: 40, width: 1093, height: 582 } }
     const bounds = { x: -1059, y: 190, width: 1080, height: 570 }
     for (const platform of ['win32', 'linux', 'darwin']) {
       const controls = { ...windows, platform, zoom: calculateUiZoom(bounds.width) }
-      expect(resolveWindowPlacement(state({ bounds }), [area], 1, controls).bounds).toEqual({ ...bounds, y: 52 })
+      const x = platform === 'win32' ? -1080 : bounds.x
+      expect(resolveWindowPlacement(state({ bounds }), [area], 1, controls).bounds).toEqual({ ...bounds, x, y: 52 })
+      const visible = { ...bounds, x: -1072 }
+      expect(resolveWindowPlacement(state({ bounds: visible }), [area], 1, controls).bounds).toEqual({ ...visible, y: 52 })
     }
   })
 
@@ -312,7 +340,10 @@ describe('main window controls', () => {
   it('respects the taskbar, UI zoom and button insets without pulling a visible edge back', () => {
     const raised = { x: 120, y: -4, width: 1152, height: 640 }
     expect(resolveRecoveredWindowBounds(raised, raised, [small], 3, windows)).toEqual({ ...raised, y: 32 })
-    expect(resolveRecoveredWindowBounds(raised, raised, [small], 3, { ...windows, zoom: 1.5 })).toBeNull()
+    expect(resolveRecoveredWindowBounds(raised, raised, [small], 3, { ...windows, zoom: 1.5 })).toEqual({ ...raised, y: 32 })
+    const visible = { ...raised, y: 7 }
+    expect(resolveRecoveredWindowBounds(visible, visible, [small], 3, windows)).toEqual({ ...visible, y: 32 })
+    expect(resolveRecoveredWindowBounds(visible, visible, [small], 3, { ...windows, zoom: 1.5 })).toBeNull()
     const edge = { ...raised, x: 222, y: 40 }
     expect(resolveRecoveredWindowBounds(edge, edge, [small], 3, windows)).toBeNull()
     expect(resolveRecoveredWindowBounds(edge, edge, [small], 3, { ...windows, customWindowButtons: false })).toEqual({ ...edge, x: 214 })
