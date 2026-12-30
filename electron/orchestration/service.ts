@@ -612,7 +612,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       sessions.set(opened.sessionId, { teamworkId: team.teamworkId, lease })
       if (round.taskId === null) {
         if (round.purpose !== 'extra-review') team.coordinatorSessionId = opened.sessionId
-      } else if (round.purpose !== 'review' && input.task) input.task.sessionId = opened.sessionId
+      } else if (round.purpose !== 'review' && input.task) {
+        input.task.sessionId = opened.sessionId
+        // 新对话还没答话就断开时，不能沿用上一个对话收到前稿的记录。
+        if (fresh) input.task.earlierSeen = undefined
+      }
       const built = input.buildText(round.blockId, fresh)
       round.state = 'sending'
       // 如果此刻退出，来不及收到回执，重开时仍要提示客户核对用量。

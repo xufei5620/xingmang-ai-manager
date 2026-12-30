@@ -8,7 +8,7 @@ import type { AccountSourceTarget } from './account-source-switch'
 import { staleAccountMessage, type QueuedAccountWork } from './account-work-gate'
 import type { AntigravityDesktopChineseOptions, AntigravityDesktopChineseWatch } from './antigravity-desktop-cdp'
 import { resolveBundledAntigravityChinesePackPath } from './antigravity-desktop-chinese'
-import type { AntigravityEnvironmentValues, AntigravityGatewayEnvironment } from './antigravity-gateway'
+import { assertCompleteAntigravityEnvironment, type AntigravityEnvironmentValues, type AntigravityGatewayEnvironment } from './antigravity-gateway'
 import { antigravityConfigFilePath, antigravityConfigGatewayValues, buildAntigravityConfigBlocks, readAntigravityConfigFile, readAntigravityGatewayBackup, writeAntigravityConfigFile } from './antigravity-config-file'
 import { ensureMacosAntigravityShellProfile, readMacosAntigravityEnvironment } from './antigravity-macos-environment'
 import {
@@ -2343,6 +2343,12 @@ describe('createAntigravityService follow', () => {
       ...options,
       overrides: {
         readSettingsFile,
+        readSettingsBlocks: async () => {
+          const values = await readSettingsFile()
+          if (!Object.keys(values).length) return {}
+          assertCompleteAntigravityEnvironment(values)
+          return buildAntigravityConfigBlocks(values)
+        },
         accountOwner: options.owner ?? (() => 'solov:7'),
         cachedAccountKeys: options.accountKeys ?? (async () => [managedKey.key]),
         gatewayRouteSettled: () => options.routeSettled ?? true,
@@ -2631,6 +2637,98 @@ describe.each([
     expect(h.resolver).toHaveBeenCalledTimes(1)
     expect(JSON.parse(fs.readFileSync(h.config, 'utf8'))).toMatchObject(blocks)
     expect(fs.existsSync(h.backup)).toBe(false)
+  })
+
+  it('keeps gateway fields saved while a new account key is being resolved', async () => {
+    const h = setup()
+    const original = buildAntigravityConfigBlocks({ ...own, AGY_LLM_GATEWAY_API_KEY: 'previous-account-key' })
+    h.save(original)
+    let latest = ''
+    h.resolver.mockImplementation(async () => {
+      latest = h.save({ ...original, gateway: { ...original.gateway, customHeaders: { 'X-Test': 'private-value' } } })
+      return managedKey
+    })
+
+    await h.service.follow('account-changed')
+
+    expect(h.resolver).toHaveBeenCalledOnce()
+    expect(fs.readFileSync(h.config, 'utf8')).toBe(latest)
+    expect(h.logs.map((entry) => entry.event)).not.toContain('antigravity.settings.followed')
+    expect(JSON.stringify(h.logs)).not.toContain('private-value')
+    expect(fs.existsSync(h.backup)).toBe(false)
+  })
+
+  it('never moves custom gateway headers or signs a key for an ambiguous model list', async () => {
+    const original = buildAntigravityConfigBlocks({ ...own, AGY_LLM_GATEWAY_URL: ownUrl.replace('-direct', '') })
+    for (const settings of [
+      { ...original, gateway: { ...original.gateway, customHeaders: { 'X-Test': 'private-value' } } },
+      { ...original, models: { ...original.models, list: [{ modelId: 'gemini-4-neon' }, { id: 'unknown' }] } },
+    ]) {
+      const h = setup()
+      const raw = h.save(settings)
+      h.deps.cachedAccountKeys = async () => [managedKey.key]
+      await h.service.follow('route-changed')
+      h.deps.cachedAccountKeys = async () => []
+      await h.service.follow('account-changed')
+      expect(fs.readFileSync(h.config, 'utf8')).toBe(raw)
+      expect(h.resolver).not.toHaveBeenCalled()
+      expect(h.logs.map((entry) => entry.event)).not.toContain('antigravity.settings.followed')
+      expect(JSON.stringify(h.logs)).not.toContain('private-value')
+    }
+  })
+
+  it('keeps model details saved while a route change is checking the account cache', async () => {
+    const h = setup()
+    const original = buildAntigravityConfigBlocks({ ...own, AGY_LLM_GATEWAY_URL: ownUrl.replace('-direct', '') })
+    h.save(original)
+    let latest = ''
+    h.deps.cachedAccountKeys = async () => {
+      const list = own.AGY_LLM_GATEWAY_MODELS.split(',').map((modelId) => ({ modelId, displayName: 'custom' }))
+      latest = h.save({ ...original, models: { ...original.models, list } })
+      return [managedKey.key]
+    }
+
+    await h.service.follow('route-changed')
+
+    expect(h.resolver).not.toHaveBeenCalled()
+    expect(fs.readFileSync(h.config, 'utf8')).toBe(latest)
+    expect(h.logs.map((entry) => entry.event)).not.toContain('antigravity.settings.followed')
+  })
+
+  it('changes only the gateway when the customer annotated the existing model menu', async () => {
+    const h = setup()
+    const original = buildAntigravityConfigBlocks({ ...own, AGY_LLM_GATEWAY_URL: ownUrl.replace('-direct', '') })
+    const list = own.AGY_LLM_GATEWAY_MODELS.split(',').map((modelId) => ({ modelId, displayName: 'custom' }))
+    const models = { ...original.models, list, labels: ['local'] }
+    h.save({ ...original, models })
+    h.deps.cachedAccountKeys = async () => [managedKey.key]
+    await h.service.follow('route-changed')
+    expect(h.resolver).not.toHaveBeenCalled()
+    expect(JSON.parse(fs.readFileSync(h.config, 'utf8'))).toEqual({
+      userSettings: { theme: 'dark' }, gateway: buildAntigravityConfigBlocks(own).gateway, models,
+    })
+    h.deps.cachedAccountKeys = async () => []
+    h.resolver.mockResolvedValue({ ...managedKey, key: 'next-account-key' })
+    await h.service.follow('account-changed')
+    expect(JSON.parse(fs.readFileSync(h.config, 'utf8'))).toEqual({
+      userSettings: { theme: 'dark' }, gateway: { ...buildAntigravityConfigBlocks(own).gateway, apiKey: 'next-account-key' }, models,
+    })
+  })
+
+  it('still switches accounts when only preferences and object key order changed', async () => {
+    const h = setup()
+    const original = buildAntigravityConfigBlocks({ ...own, AGY_LLM_GATEWAY_API_KEY: 'previous-account-key' })
+    h.save(original)
+    const userSettings = { theme: 'light', compactMode: true }
+    h.resolver.mockImplementation(async () => {
+      h.save({ userSettings, models: original.models, gateway: Object.fromEntries(Object.entries(original.gateway).reverse()) })
+      return managedKey
+    })
+
+    await h.service.follow('account-changed')
+
+    expect(JSON.parse(fs.readFileSync(h.config, 'utf8'))).toEqual({ userSettings, ...buildAntigravityConfigBlocks(own) })
+    expect(h.logs.map((entry) => entry.event)).toContain('antigravity.settings.followed')
   })
 
   it('does not trust a stale active route from another package', async () => {

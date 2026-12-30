@@ -1271,11 +1271,11 @@ describe('teamwork text results', () => {
     expect(rounds(world, 'summary')[0].prompt).toContain('开篇\n结尾')
   })
 
-  it('keeps an interrupted manuscript across stop, reopen and a tail-only continuation', async () => {
+  it.each(['[XM正文]\n', ''])('keeps an interrupted manuscript across stop, reopen and a tail-only continuation (mark: %j)', async (mark) => {
     const paused = gate()
     const world = create(behaveWell(plan({}), {
       async work({ sessionId, roundId }) {
-        world.emit({ type: 'text', sessionId, roundId, messageId: 'a', delta: '[XM正文]\n    第一段' })
+        world.emit({ type: 'text', sessionId, roundId, messageId: 'a', delta: mark + '    第一段' })
         await paused.pass()
       },
     }))
@@ -1293,6 +1293,32 @@ describe('teamwork text results', () => {
     expect(rounds(after, 'work')[0].prompt).toContain('成品全文')
     expect(rounds(after, 'work')[0].prompt).not.toMatch(/不要从头再来|不要重复做过的/)
     expect(rounds(after, 'review')[0].prompt).toContain('    第一段\n第二段')
+  })
+
+  it('holds an unmarked draft until new text arrives and hands the full manuscript to the next task', async () => {
+    const world = create(behaveWell(plan({ title: '写短文' }, { title: '润色', after: [1] }), {
+      work(turn) {
+        if (titleOf(turn) === '润色') return turn.finish({ summary: '已润色' }, '润色稿')
+        const round = rounds(world, 'work').length
+        if (round === 1) {
+          turn.say('第一段写海')
+          return turn.fail('response-failed', true)
+        }
+        turn.finish({ summary: '已回复' }, round === 2 ? '' : '第二段写灯塔')
+      },
+    }))
+    const { teamworkId } = await startWithChecks(world, false)
+    const broken = await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
+    unwrap(await world.domain.actOnTask({ teamworkId, revision: broken.revision, taskId: 't1', action: { kind: 'resume' } }))
+    const held = await until(world, ({ tasks }) => tasks[0].status !== 'running')
+    expect(held.tasks[0].decision?.kind).toBe('text-missing')
+    expect(held.tasks[0].resultText).toBeUndefined()
+    expect(rounds(world, 'work')).toHaveLength(2)
+    unwrap(await world.domain.actOnTask({ teamworkId, revision: held.revision, taskId: 't1', action: { kind: 'switch-provider', providerId: 'grok' } }))
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(rounds(world, 'work')[2].prompt).toContain('第一段写海')
+    expect(done.tasks[0].resultText).toBe('第一段写海\n第二段写灯塔')
+    expect(rounds(world, 'work')[3].prompt).toContain('第一段写海\n第二段写灯塔')
   })
 
   it.each([true, false])('never hands over a half-written draft when the continuation brings no text (checked: %s)', async (reviewEnabled) => {
@@ -2381,7 +2407,37 @@ describe('teamwork interruptions', () => {
     expect(next.prompt.split('数目已对齐')).toHaveLength(mode === 'resume' ? 1 : 2)
   })
 
-  it('hands over a rewritten earlier draft once when the waiting item goes on in its own conversation', async () => {
+  it('sends only the summary after an offline interruption until a new conversation needs the draft', async () => {
+    const world = create(behaveWell(plan({ title: '起草' }, { title: '润色', after: [1] }), {
+      work(turn) {
+        const round = rounds(world, 'work').length
+        if (round === 1) return turn.finish({ summary: '初稿正确' }, '初稿的全文')
+        if (round === 2) {
+          turn.say('润色开头')
+          return turn.fail('local-network-offline', true)
+        }
+        if (round <= 4) return turn.fail('response-failed', false)
+        turn.finish({ summary: '已完成' }, '[XM正文]\n定稿')
+      },
+    }))
+    const { teamworkId } = await start(world)
+    for (let round = 2; round <= 4; round += 1) {
+      const { revision } = await until(world, ({ tasks }) => tasks[1].status === 'interrupted' && rounds(world, 'work').length === round)
+      const action = round === 3 ? { kind: 'switch-provider', providerId: 'grok' } as const : { kind: 'resume' } as const
+      unwrap(await world.domain.actOnTask({ teamworkId, revision, taskId: 't2', action }))
+    }
+    await until(world, ({ status }) => status === 'completed')
+    const [, original, resumed, replacement, retried] = rounds(world, 'work')
+    expect(resumed.sessionId).toBe(original.sessionId)
+    expect(resumed.prompt).toContain('初稿正确')
+    expect(resumed.prompt).not.toContain('初稿的全文')
+    expect(replacement.sessionId).not.toBe(original.sessionId)
+    expect(retried.sessionId).toBe(replacement.sessionId)
+    // 新对话第一轮一个字都没答，不能沿用旧对话收下过这一稿的记录。
+    for (const turn of [original, replacement, retried]) expect(turn.prompt.split('初稿的全文')).toHaveLength(2)
+  })
+
+  it.each(['insufficient-balance', 'local-network-offline'] as const)('hands over a rewritten earlier draft once when the waiting item goes on in its own conversation (%s)', async (failure) => {
     let draft = '旧稿全文'
     let polished = 0
     let firstSession: string | undefined
@@ -2393,7 +2449,7 @@ describe('teamwork interruptions', () => {
         polished += 1
         // 第二次刚交出去就断了，一个字都没答，不算收到新稿。
         if (polished !== 2) turn.say('润色到一半')
-        if (polished <= 3) return turn.fail('insufficient-balance', polished !== 2)
+        if (polished <= 3) return turn.fail(failure, polished !== 2)
         turn.finish({ summary: '润色好了' })
       },
       message: (turn) => turn.finish({ reply: '只重写第一项', tasks: [1] }),

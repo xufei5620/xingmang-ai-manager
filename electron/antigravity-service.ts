@@ -27,7 +27,7 @@ import {
 import { verifyDarwinAntigravityCli, type AntigravityCliDarwinProcess } from './antigravity-cli-macos'
 import { resolveAntigravityCliPlatform } from './antigravity-cli-release'
 import {
-  antigravityConfigGatewayValues,
+  antigravityConfigFollowValues,
   clearAntigravityConfigFile,
   isExternalAntigravityConfig,
   readAntigravityConfigBlocks,
@@ -39,6 +39,7 @@ import {
   writeAntigravityConfigFile,
   writeAntigravityGatewayBackup,
   type AntigravityConfigBlocks,
+  type AntigravityConfigFollow,
 } from './antigravity-config-file'
 import type { InstallationQueueEntryOptions } from './installation-queue'
 import {
@@ -168,8 +169,8 @@ export type AntigravityFollowPlan =
 export interface AntigravityEnvironmentWriteOptions {
   /** 轮到这一笔、动手之前调，抛错就不写。 */
   assertBeforeWrite?: () => void
-  /** 后台等账号、等排队期间，客户可能已换掉或停用原来的网关。 */
-  followFrom?: AntigravityEnvironmentValues
+  /** 后台等账号、等排队期间，客户可能已换掉或停用原来的网关，或给两项加了字段。 */
+  follow?: AntigravityConfigFollow
 }
 
 export class AntigravityElevatedSessionError extends Error {
@@ -906,17 +907,14 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       if (officialSelected()) throw new Error(officialSelectedMessage)
       options.assertBeforeWrite?.()
       // 主动打开只覆盖刚核对、已按需备份的两项。后台跟随只更新最初读到的本站网关。
-      const { followFrom } = options
-      const before = !followFrom && deps.externalGatewayBackupPath ? await readSettingsBlocks() : undefined
+      const before = !options.follow && deps.externalGatewayBackupPath ? await readSettingsBlocks() : undefined
       if (before) await backUpExternalSettings(before)
       const outcome = await (deps.writeSettingsFile ?? writeAntigravityConfigFile)(environment, {
-        homeDirectory: userHome, platform,
+        homeDirectory: userHome, platform, follow: options.follow,
         canReplace: (current) => {
           if (officialSelected()) throw new Error(officialSelectedMessage)
           options.assertBeforeWrite?.()
-          return followFrom
-            ? sameJsonValue(antigravityConfigGatewayValues({ ...current }), followFrom)
-            : !before || sameJsonValue(current, before)
+          return !before || sameJsonValue(current, before)
         },
       })
       // 哪一步写的都记（安装、打开命令行、后台跟、打开桌面端）：开着的桌面端不重读这个文件，哪一次都拿不到（复查 A 第 3 轮）。
@@ -1375,10 +1373,11 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     // 以前的版本写的那份先搬进设置文件、撤掉，下面照设置文件算；撤不掉（已记日志）照样往下跟设置文件。
     await retireLegacySettings().catch(() => undefined)
     let plan: AntigravityFollowPlan
-    let values: AntigravityEnvironmentValues
+    let previous: AntigravityConfigBlocks
     try {
-      values = await readSettings()
-      if (!isManagedSettings(values)) return
+      previous = await readSettingsBlocks()
+      const values = antigravityConfigFollowValues(previous)
+      if (!values || !isManagedSettings(values)) return
       plan = planAntigravityFollow(values, {
         gatewayBaseUrl: deps.gatewayBaseUrl(),
         routeSettled: deps.gatewayRouteSettled?.() ?? true,
@@ -1398,7 +1397,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     try {
       assertOwner()
       let outcome: AntigravityEnvironmentWriteOutcome
-      const write: AntigravityEnvironmentWriteOptions = { assertBeforeWrite: assertOwner, followFrom: values }
+      const write: AntigravityEnvironmentWriteOptions = { assertBeforeWrite: assertOwner, follow: { action: plan.action, previous } }
       if (plan.action === 'move-route') outcome = await writeSettings(plan.environment, write)
       // 还没接上账号（通道还没注册、或者已经撤了）：要签密钥的这次不做，下次换账号、换线路再看。
       else if (resolveKey) outcome = (await configureNow(resolveKey, write)).outcome
