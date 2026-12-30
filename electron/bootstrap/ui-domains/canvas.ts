@@ -153,15 +153,16 @@ export function createCanvasRuntime(environment: UiDomainEnvironment, testing: P
     }),
   })
 
-  /** 准备退出以后，到退出、或者没退成为止：醒来、连上网都不接着取视频。 */
+  /** 准备退出以后，到退出、或者没退成为止：醒来、连上网都不接着取视频、存图。 */
   let suspended = false
   let transitioning = false
   let disposed = false
-  function resumeVideos(): void {
+  function resume(): void {
     if (disposed || suspended || transitioning) return
+    host.resumeSaving()
     host.resumeVideos().catch((error: unknown) => log('canvas.video.resume-failed', error))
   }
-  void environment.accountSessionReady.then(resumeVideos, () => undefined)
+  void environment.accountSessionReady.then(resume, () => undefined)
 
   return {
     service: host.service,
@@ -174,10 +175,10 @@ export function createCanvasRuntime(environment: UiDomainEnvironment, testing: P
     transitionSettled() {
       transitioning = false
       host.transitionSettled().catch((error: unknown) => log('canvas.transition-settled.failed', error))
-      resumeVideos()
+      resume()
     },
-    online: resumeVideos,
-    resumed: resumeVideos,
+    online: resume,
+    resumed: resume,
     activeWork() {
       const { paid, local, videos, unwritten } = host.activeWork()
       return [
@@ -194,7 +195,7 @@ export function createCanvasRuntime(environment: UiDomainEnvironment, testing: P
     // 图片那边停完不用管：没发出去的不补发。
     quitAborted() {
       suspended = false
-      resumeVideos()
+      resume()
     },
     dispose() {
       disposed = true

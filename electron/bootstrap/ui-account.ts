@@ -2,6 +2,7 @@ import type { AccountStartupGate } from '../account-startup-gate'
 import { createAccountAdapter, type AccountAdapterOptions, type AccountRealmPort } from '../adapters/account'
 import { accountErr, accountNetworkReason, accountOk, type AccountDomainError, type AccountResult } from '../adapters/account-scope'
 import { buildProblemCode } from '../problem-reports/codes'
+import { countUnsavedWorks } from '../quit-blocking-tasks'
 import type { AccountDomainService } from '../ui-bridge/contract'
 import type { AccountLoginResult } from '../ui-bridge/core/account-contract'
 import type { UiDomainActiveWork } from './ui-domains/types'
@@ -86,8 +87,8 @@ export function createUiAccountHost(options: UiAccountHostOptions): UiAccountHos
         if (!result.ok || !result.data.authenticated || !activeWork) return result
         // 草稿和未保存的画布各有确认。任务只给固定类别、数量和费用提示，不转发领域自己的数据。
         const runningWork = activeWork()
-          .filter(({ count, unsaved, message }) => count > 0 && !unsaved && !message)
-          .map(({ label, count, mayCost, keepsRunning }) => ({ label, count, mayCost, ...(keepsRunning ? { keepsRunning } : {}) }))
+          .filter((work) => work.count > 0 && !work.message && (!work.unsaved || countUnsavedWorks([work]) > 0))
+          .map(({ label, count, mayCost, keepsRunning, unsaved }) => ({ label, count, mayCost, ...(keepsRunning ? { keepsRunning } : {}), ...(unsaved ? { unsaved } : {}) }))
         return accountOk({ ...result.data, runningWork })
       },
       login: clearsSkillSecrets(async (input) => withLoginProblem(await service.login(input))),

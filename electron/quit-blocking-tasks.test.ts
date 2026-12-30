@@ -11,7 +11,10 @@ import {
   confirmQuitInterruptions,
   confirmUpdateRestart,
   confirmWindowsRestartWork,
+  countUnsavedWorks,
   describeNotKept,
+  describeUnsavedWorks,
+  unsavedWorks,
   isRollbackInstall,
   resolveInstallableUpdateOnQuit,
   resolveInterruptibleInstallTask,
@@ -200,6 +203,16 @@ describe('unfinished work before restarting to install an update', () => {
     expect(describeNotKept([task, unsaved, unsent], '退出')).toBe('还有 1 条消息没有发送，退出后不会保留，请先复制。有 2 个画布还没存上，退出后就没了，请先回去存好。')
     expect(describeNotKept([task], '退出')).toBeNull()
     expect(describeNotKept([], '退出')).toBeNull()
+  })
+
+  it('says finished works that have no folder yet are lost on exit and cost again, without calling them running tasks', () => {
+    const works = unsavedWorks(2)
+    const lost = '有 2 件生成好的作品还没存进素材文件夹，退出后就没了，重新生成会再扣费。素材文件夹能用以后会自动存好。'
+    expect(describeNotKept([works], '退出')).toBe(lost)
+    expect(describeUnsavedWorks([{ label: '自动任务', count: 1, mayCost: true }, works], '退出')).toBe(lost)
+    expect(buildUnfinishedRestartWorkPrompt([], [works])?.detail).toContain(lost.replaceAll('退出', '重启'))
+    expect(describeUnsavedWorks([unsavedWorks(0), { label: '画布', count: 2, mayCost: false, unsaved: true }], '退出')).toBe('')
+    expect(countUnsavedWorks([works, { label: '画布', count: 2, mayCost: false, unsaved: true }])).toBe(2)
   })
 
   it('adds up unfinished work reported by the 1.0 domains and names it in both questions', () => {

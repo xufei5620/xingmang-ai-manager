@@ -10,7 +10,7 @@ import { createCanvasVideoSender } from './canvas-video-sender'
 
 type Credential = Awaited<ReturnType<ChatCredentialCoordinator['resolveCredential']>>
 
-function world(answer: () => Response, change: Partial<Credential> | Error = {}, frames: readonly Buffer[] = []) {
+function world(answer: () => Response, change: Partial<Credential> | Error = {}, frames: readonly Buffer[] = [], readKey: () => Promise<string | undefined> = async () => 'sk-unit-test') {
   const relay = vi.fn<typeof fetch>(async () => answer())
   const shared = {
     baseUrl: 'https://relay.test', fetchImpl: relay,
@@ -41,7 +41,7 @@ function world(answer: () => Response, change: Partial<Credential> | Error = {},
         requestId: 'classic', group: '视频', model: 'minimax-h3-base', prompt: '海浪', seconds: '5', mode: imageAssetIds.length ? 'i2va' : 't2va', imageAssetIds, expectedUserId: 7,
       }).then(() => 'made', (error: Error) => error.message)
     },
-    send: () => createCanvasVideoSender({ ...shared, readKey: async () => undefined }).send(
+    send: () => createCanvasVideoSender({ ...shared, readKey }).send(
       { userId: 7, model: { id: 'minimax-h3-base', group: '视频', providerId: 'minimax' }, prompt: '海浪', seconds: 5, ratio: '16:9', resolution: '480p', frames },
       { projectId: randomUUID(), requestId: randomUUID(), signal: new AbortController().signal, note: async () => undefined },
     ),
@@ -106,6 +106,18 @@ describe('canvas video sender', () => {
     const problem = await send().catch((error: unknown) => error)
     expect(problem).toBeInstanceOf(GenerationNotSubmitted)
     expect(problem).toHaveProperty('message', canvas)
+    expect(relay).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['is not on this computer', async () => undefined],
+    ['is an older one', async () => 'sk-unit-older'],
+    ['cannot be read', async () => { throw new Error('EBUSY') }],
+  ])('sends nothing when the key that collects the video later %s', async (_label, readKey) => {
+    const { relay, send } = world(refused(undefined, 500), {}, [], readKey)
+    const problem = await send().catch((error: unknown) => error)
+    expect(problem).toBeInstanceOf(GenerationNotSubmitted)
+    expect(problem).toHaveProperty('message', '取回视频要用的密钥没能存到这台电脑上，这次没有提交，也没有扣费。请看一下系统盘是不是满了，腾出地方再试。')
     expect(relay).not.toHaveBeenCalled()
   })
 

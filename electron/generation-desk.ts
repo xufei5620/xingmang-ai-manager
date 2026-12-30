@@ -103,6 +103,11 @@ interface Volatile {
   taskId?: string | null
 }
 
+/** What the later copy does not know must not wipe what the earlier one had: bytes and addresses may come from two copies of one order. */
+function merged(earlier: Volatile | undefined, later: Volatile | undefined): Volatile {
+  return { ...earlier, ...Object.fromEntries(Object.entries(later ?? {}).filter(([, value]) => value !== undefined && value !== null)) }
+}
+
 /** Everything known for one login. A later login starts from the files alone. */
 interface Desk {
   session: RecoverySession
@@ -144,15 +149,16 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
   const counted = new Set<string>()
   const desks = new Map<string, Desk>()
   /**
-   * By account: task numbers that came while someone else was signed in. They are the only way to a result that is
-   * paid for, and of no use to anyone else.
+   * By account: paid results that no folder has yet, while someone else is signed in. Each one is the only copy, or
+   * the only way to it. They stay in this process, are listed for nobody else, and go back to the same account only.
    */
   const late = new Map<string, Map<string, Volatile>>()
 
-  function setAside(desk: Desk, id: string, { gatewayRequestId, taskId }: Volatile): void {
-    if (!taskId) return
+  function setAside(desk: Desk, id: string, held: Volatile): void {
+    if (!held.files && !held.urls && !held.taskId) return
     const { inbox } = desk.session
-    late.set(inbox, (late.get(inbox) ?? new Map<string, Volatile>()).set(id, { gatewayRequestId, taskId }))
+    const list = late.get(inbox) ?? new Map<string, Volatile>()
+    late.set(inbox, list.set(id, merged(list.get(id), held)))
   }
 
   function deskFor(userId: number): Desk {
@@ -174,7 +180,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       if (!desk.active.size) desks.delete(other)
     }
     const volatile = same?.volatile ?? new Map<string, Volatile>()
-    for (const [key, held] of late.get(session.inbox) ?? []) volatile.set(key, { ...held, ...volatile.get(key) })
+    for (const [key, held] of late.get(session.inbox) ?? []) volatile.set(key, merged(held, volatile.get(key)))
     late.delete(session.inbox)
     const desk: Desk = {
       session, orphans: new Map(), projects: new Map(), active: same?.active ?? new Map(), recovering: new Map(),
@@ -199,17 +205,19 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
   }
 
   /**
-   * The answer came while nobody was signed in. It is neither shown nor written,
-   * but kept in memory for the case that the same person comes back. Anyone else
-   * signing in drops it, except for the number that leads to it.
+   * The answer came while nobody, or someone else, was signed in. It is neither
+   * shown nor written, but kept in memory for the case that the same person comes
+   * back before the app ends.
    */
   function hold(desk: Desk, id: string, reply: GenerationReply, ids: { gatewayRequestId?: string; taskId?: string }): void {
-    if ([...desks.values()].some((other) => other.session.inbox !== desk.session.inbox)) return setAside(desk, id, ids)
     const files = reply.kind === 'content' || reply.kind === 'link' ? reply.files : undefined
     const held = desk.volatile.get(id)
     const urls = reply.kind === 'link' ? [reply.url, ...(reply.moreUrls ?? [])] : held?.urls
     const buffers = files?.length && files.every((content) => Buffer.isBuffer(content)) ? files : undefined
-    if (buffers || urls || ids.taskId) desk.volatile.set(id, { ...held, ...ids, files: buffers, urls })
+    if (!buffers && !urls && !ids.taskId) return
+    const kept = { ...held, ...ids, files: buffers, urls }
+    if ([...desks.values()].some((other) => other.session.inbox !== desk.session.inbox)) setAside(desk, id, kept)
+    else desk.volatile.set(id, kept)
   }
 
   /** Root lock, inbox lock, same generation and no move under way, for one short step. */
@@ -902,6 +910,11 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     })
   }
 
+  /** An earlier login of the same person that still has something on its way shares its list with the current one. */
+  function unsavedLists(): Set<Map<string, Volatile>> {
+    return new Set([...[...desks.values()].map((desk) => desk.volatile), ...late.values()])
+  }
+
   async function changeRun(userId: number, runId: string, change: Partial<GenerationRun>): Promise<void> {
     await locked(deskFor(userId), async (store) => {
       // Stopped before its first request: remember that as well.
@@ -926,10 +939,18 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     },
     /** Before an exit, and as RecoveryTakeoverOptions.hasActiveGeneration before a change of media folder. */
     hasActiveRequests: () => [...desks.values()].some((desk) => desk.active.size > 0 || desk.recovering.size > 0),
-    /** Works, or the task numbers needed to fetch them, that would be gone for good after quitting. */
-    countUnsavedResults: () => {
-      // An earlier login of the same person that still has something on its way shares this list with the current one.
-      const lists = new Set([...[...desks.values()].map((desk) => desk.volatile), ...late.values()])
+    /** Whether the bytes or addresses of this order are in memory only, for whichever account it is. */
+    isHeld: (key: GenerationKey): boolean => [...unsavedLists()].some((list) => {
+      const held = list.get(keyOf(key))
+      return Boolean(held?.files || held?.urls)
+    }),
+    /** Works, or the task numbers needed to fetch them, that would be gone for good after quitting. With an account, only its own. */
+    countUnsavedResults: (userId?: number) => {
+      let lists: Iterable<Map<string, Volatile>> = unsavedLists()
+      if (userId !== undefined) {
+        const { inbox } = options.capture(userId)
+        lists = new Set([...[...desks.values()].filter((desk) => desk.session.inbox === inbox).map((desk) => desk.volatile), late.get(inbox) ?? new Map()])
+      }
       return [...lists].reduce((total, list) => total + list.size, 0)
     },
   }

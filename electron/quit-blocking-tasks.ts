@@ -98,6 +98,7 @@ export interface UnfinishedDomainWork {
   readonly message?: 'unsent' | 'maybe-sent'
   /** 客户做好了、还没存上的东西，也等不来「完成」，退出就没了。 */
   readonly unsaved?: true
+  readonly keepsRunning?: number
 }
 
 function describeDomainWork(work: Iterable<UnfinishedDomainWork>): string[] {
@@ -128,9 +129,30 @@ export function chatDraftWork(draft: PendingChatDraft) {
   return { label: chatDraftLabels[draft], count: 1, mayCost: false, unsaved: true as const }
 }
 
+const unsavedWorksLabel = '生成好的作品'
+
+/**
+ * 已经付过钱、还没存进素材文件夹的作品：只在内存里，退出就没了，退出登录、换账号还留着。
+ * 扣费在它自己那句里说，不写 `mayCost`，免得别的任务跟着被说成可能扣费。
+ */
+export function unsavedWorks(count: number, ofOtherAccounts = 0) {
+  return { label: unsavedWorksLabel, count, mayCost: false, unsaved: true as const, ...(ofOtherAccounts > 0 ? { keepsRunning: ofOtherAccounts } : {}) }
+}
+
+export function countUnsavedWorks(work: readonly UnfinishedDomainWork[]): number {
+  return work.reduce((total, { label, count, unsaved }) => total + (unsaved && label === unsavedWorksLabel ? count : 0), 0)
+}
+
+/** 关窗口时界面自己画的那个框里也要这一句，见 main.ts。 */
+export function describeUnsavedWorks(work: readonly UnfinishedDomainWork[], action: '退出' | '重启'): string {
+  const count = countUnsavedWorks(work)
+  return count > 0 ? `有 ${count} 件${unsavedWorksLabel}还没存进素材文件夹，${action}后就没了，重新生成会再扣费。素材文件夹能用以后会自动存好。` : ''
+}
+
 function describeUnsaved(work: readonly UnfinishedDomainWork[], action: '退出' | '重启'): string[] {
   return work.flatMap(({ label, count, unsaved }) => {
     if (!unsaved || count <= 0) return []
+    if (label === unsavedWorksLabel) return [describeUnsavedWorks([{ label, count, mayCost: false, unsaved }], action)]
     if (label === mailDraftLabel) return [`${label}还没保存，${action}后会丢失。请先复制回复或添加关键词。`]
     // 客服截图只在内存里，没有“存好”按钮。
     if (Object.values(supportDraftLabels).includes(label)) return [`${label}在${action}后不会保留，请先回到帮助与客服复制。`]

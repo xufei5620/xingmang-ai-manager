@@ -65,7 +65,7 @@ import { createVideoStudioToCanvasOpener } from './video-studio-to-canvas-migrat
 import { createStorageUsageService } from './storage-usage-service'
 import { launchArgumentsRelaunchedWithout } from './launch-argument-relaunch'
 import { createLoginQuietPeriod, hasLoginLaunchArgument, loginQuietPeriodMs, resolveLoginLaunch, shouldRevealInitialWindow, windowsAppUserModelId } from './login-launch'
-import { buildChatReplyQuitPrompt, buildCloseWindowWarning, buildUnfinishedRestartWorkPrompt, confirmQuitInterruptions, confirmUpdateRestart, confirmWindowsRestartWork, describeNotKept, isRollbackInstall, resolveInstallableUpdateOnQuit, resolveInterruptibleInstallTask, waitForUpdateInstallFailure, waitForWindowsUpdateHandoff, type ChatReplyQuitPrompt, type InterruptibleInstallTask, type UnfinishedRestartWork, type UnfinishedRestartWorkPrompt } from './quit-blocking-tasks'
+import { buildChatReplyQuitPrompt, buildCloseWindowWarning, buildUnfinishedRestartWorkPrompt, confirmQuitInterruptions, confirmUpdateRestart, confirmWindowsRestartWork, countUnsavedWorks, describeNotKept, describeUnsavedWorks, isRollbackInstall, resolveInstallableUpdateOnQuit, resolveInterruptibleInstallTask, waitForUpdateInstallFailure, waitForWindowsUpdateHandoff, type ChatReplyQuitPrompt, type InterruptibleInstallTask, type UnfinishedRestartWork, type UnfinishedRestartWorkPrompt } from './quit-blocking-tasks'
 import { createUpdateInstallPrompter, selectQuitUpdate } from './update-install-prompt'
 import { LAUNCH_INSTALL_NOTICE_MS, QUIT_INSTALL_NOTICE_MS, buildAutoInstallNotice, canInstallUnattended, createPendingUpdateStore, decideLaunchInstall, decideQuitInstall, isBackgroundInstallFailed, isRelaunchAfterBackgroundInstall, memoizeUnattendedInstall, quitInstallPrompt, resolveDownloadedVersionToRecord, resolveLaunchInstallMode, resolveRecordToWriteAtLaunch, shouldStillInstallAtLaunch, undoLaunchInstallAttempt, undoQuitInstallAttempt, type LaunchInstallAttempt, type LaunchInstallMode, type QuitInstallAttempt } from './auto-update-install'
 import { createWindowResponsivenessGuard } from './window-responsiveness'
@@ -4108,14 +4108,17 @@ if (!hasSingleInstanceLock) {
         // 1.0 自己画询问框。界面没答应（没接上、卡住）和没有托盘时，照旧用系统的框。
         function closeStatus() {
           const work = uiServices?.activeWork() ?? []
-          const running = work.reduce((total, { count }) => total + count, 0)
+          // 还没存进素材文件夹的作品不是在跑的任务，另外说。
+          const running = work.reduce((total, { count }) => total + count, 0) - countUnsavedWorks(work)
           // 智能体页和检测修复页自己报过的安装，不再从队列里算一次。
           const reported = work.some(({ label }) => label === toolInstallWorkLabel || label === '安装')
           const installing = reported || resolveInterruptibleInstallTask(systemService.inspectInstallationQueue()) !== null
           return { runningTaskCount: running + (installing && !reported ? 1 : 0), quitWarning: buildCloseWindowWarning(work, installing) }
         }
         if (trayReady) {
-          const choice = await askUiCloseChoice(closeStatus())
+          const status = closeStatus()
+          const lost = describeUnsavedWorks(uiServices?.activeWork() ?? [], '退出')
+          const choice = await askUiCloseChoice(lost ? { ...status, quitWarning: lost + (status.quitWarning ?? '') } : status)
           if (choice) return choice
         }
         const { detail, buttons } = closeDecisionDialogText(process.platform, trayReady, describeNotKept(uiServices?.activeWork() ?? [], '退出'))

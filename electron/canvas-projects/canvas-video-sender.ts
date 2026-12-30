@@ -1,7 +1,7 @@
 import { inspectAiImage } from '../ai-asset-store'
 import type { MiniMaxVideoMode, MiniMaxVideoResolution } from '../ai-chat-protocol'
 import type { AiOperationStartedObserver } from '../ai-operation-lifecycle'
-import { AiVideoModerationRefusal, AiVideoTaskFailed, createAiVideoService, type AiVideoAssetWriter, type RecoveryVideoFetch } from '../ai-video-service'
+import { AiVideoModerationRefusal, AiVideoTaskFailed, VideoPollRejected, createAiVideoService, type AiVideoAssetWriter, type RecoveryVideoFetch } from '../ai-video-service'
 import { AI_VIDEO_TASK_VERSION } from '../ai-video-task-store'
 import type { ChatCredentialCoordinator } from '../chat-credential-coordinator'
 import { GenerationNotSubmitted, GenerationTaskFailed, type GenerationSendContext } from '../generation-desk'
@@ -52,6 +52,8 @@ export interface CanvasVideoSenderOptions {
 }
 
 const senderId = 1
+const pollRefused = '服务端不让查这段视频了，可能是取它的密钥停用了，也可能是它的记录过期了。请到用量明细核对，不要急着重做；需要时联系客服。'
+const keyNotKept = '取回视频要用的密钥没能存到这台电脑上，这次没有提交，也没有扣费。请看一下系统盘是不是满了，腾出地方再试。'
 const grokSizes: Readonly<Record<CanvasVideoRatio, { readonly width: number; readonly height: number }>> = {
   '16:9': { width: 1280, height: 720 }, '9:16': { width: 720, height: 1280 }, '1:1': { width: 1024, height: 1024 },
 }
@@ -73,6 +75,17 @@ const unusedAssets: Pick<AiVideoAssetWriter, 'storeMp4' | 'readImageDataUri'> = 
 export function createCanvasVideoSender(options: CanvasVideoSenderOptions): CanvasVideoSender {
   const shared = { baseUrl: options.baseUrl, fetchImpl: options.fetchImpl, credentials: options.credentials, ...options.timing }
 
+  /**
+   * 片子要过几分钟才取得回来，那时只认这台电脑上存着的密钥。密钥没存住（系统盘满了、文件被占着）就先别提交：
+   * 交出去钱扣了，片子却再也取不回来。
+   */
+  async function resolveKeptCredential(...given: Parameters<ChatCredentialCoordinator['resolveCredential']>) {
+    const credential = await options.credentials.resolveCredential(...given)
+    const kept = await options.readKey(credential.userId, credential.group).catch(() => undefined)
+    if (kept !== credential.apiKey) throw new CanvasFailure('WRITE_FAILED', keyNotKept)
+    return credential
+  }
+
   async function send(request: CanvasVideoRequest, context: GenerationSendContext): Promise<CanvasPictureOutcome> {
     const { model, ratio } = request
     const frames = new Map(request.frames.map((bytes, index) => [sourceId(bytes, index), bytes]))
@@ -87,7 +100,7 @@ export function createCanvasVideoSender(options: CanvasVideoSenderOptions): Canv
     let dispatched = false
     let accepted = false
     const service = createAiVideoService({
-      ...shared, afterTakeover: true, onRequestStarted: options.onRequestStarted,
+      ...shared, credentials: { resolveCredential: resolveKeptCredential }, afterTakeover: true, onRequestStarted: options.onRequestStarted,
       tasks: {
         markUnconfirmed: async () => {
           const earlier = unclear
@@ -139,7 +152,7 @@ export function createCanvasVideoSender(options: CanvasVideoSenderOptions): Canv
     } catch (error) {
       if (accepted) return { reply: { kind: 'task' } }
       const message = error instanceof Error ? error.message : String(error)
-      if (!dispatched) throw new GenerationNotSubmitted(describeUnsentVideo(message))
+      if (!dispatched) throw new GenerationNotSubmitted(error instanceof CanvasFailure ? message : describeUnsentVideo(message))
       if (unclear) throw error
       const { reply, failure } = buildRefusedOutcome(error)
       const kind = error instanceof AiVideoModerationRefusal ? 'rejected' : failure.kind
@@ -182,6 +195,8 @@ export function createCanvasVideoSender(options: CanvasVideoSenderOptions): Canv
       await writer
     }).catch((error: unknown) => {
       if (error instanceof AiVideoModerationRefusal) throw new CanvasVideoRejected('请改一下描述或首尾帧再生成。')
+      // 服务端明确不让查，再等也等不来，不能说成「还在做」。
+      if (error instanceof VideoPollRejected) throw new CanvasFailure('READ_FAILED', pollRefused)
       throw error instanceof AiVideoTaskFailed ? new GenerationTaskFailed(error.message) : error
     })
     // 停下以后没有人再等它。

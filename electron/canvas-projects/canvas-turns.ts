@@ -187,6 +187,7 @@ export const outputMessages = {
   neverSent: '这次没有发出去。',
   unconfirmed: '发出去了，但没有拿到结果，可能已扣费。请先核对，不要急着重做。',
   unsaved: '图片没有存下来。已经生成并扣费，重新保存不会再扣。',
+  unsavedYet: '图片已经生成并扣费，还没有存进素材文件夹。能存了会自动存好，先别退出星芒。',
   unsavedVideo: '视频已经做好，还没有存进素材文件夹。请点「重新保存」，不会再扣费。',
   unconfirmedVideo: '发出去了，但还没有拿到视频，可能已扣费。请先点「查询结果」，不要急着重做。',
   failed: '没有做出来，请稍后再试。',
@@ -205,6 +206,11 @@ function isProvenFree({ phase }: GenerationRequest): boolean {
 /** 一格只下一单，但服务端可能多给几张。暂存件还不能从素材库读取。 */
 export function publishedPictureIds(request: GenerationRequest | undefined): string[] {
   return request?.assets.filter(({ relativePath }) => relativePath.startsWith('assets/')).map(({ objectId }) => objectId) ?? []
+}
+
+/** 图或下载地址只在内存里：canvas-generation.ts 会替客户存回去，关掉星芒就没了。 */
+function isInHand({ recovery }: GenerationRequest): boolean {
+  return recovery === 'memory' || recovery === 'temp-url'
 }
 
 /** 一张图现在什么样：先看手上正在做的，再看 generation-desk 记的，最后才是自己记的那句话。 */
@@ -240,7 +246,7 @@ export function describeOutput(
     if (saved.length) {
       const message = `已保存 ${saved.length} 张图片，可在「我的素材」查看。`
       return request.recovery
-        ? { ...base, status: 'unsaved', assetId: saved[0], customerMessage: message + '请先别退出，点「重新保存」取回其余图片，不会再扣费。' }
+        ? { ...base, status: 'unsaved', assetId: saved[0], customerMessage: message + (isInHand(request) ? '其余图片会自动再取，不会再扣费，先别退出星芒。' : '请先别退出，点「重新保存」取回其余图片，不会再扣费。') }
         : { ...base, status: 'unconfirmed', assetId: saved[0], customerMessage: message + '其余图片暂时无法取回，请先核对用量明细，不要急着重做。' }
     }
   }
@@ -248,7 +254,7 @@ export function describeOutput(
     case 'saved': return { ...base, status: 'done', assetId: request.assets[0]?.objectId }
     case 'not_submitted':
       return { ...base, status: 'failed', charge: 'not-charged', customerMessage: stored.message ?? outputMessages.neverSent }
-    case 'save_failed_after_charge': return { ...base, status: 'unsaved', customerMessage: video ? outputMessages.unsavedVideo : outputMessages.unsaved }
+    case 'save_failed_after_charge': return { ...base, status: 'unsaved', customerMessage: video ? outputMessages.unsavedVideo : isInHand(request) ? outputMessages.unsavedYet : outputMessages.unsaved }
     case 'unconfirmed':
     case 'pending_reconcile': return { ...base, status: 'unconfirmed', customerMessage: unconfirmed }
     case 'failed_unverified':

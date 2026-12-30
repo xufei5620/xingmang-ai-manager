@@ -36,6 +36,18 @@ describe('running conversations', () => {
     }
   })
 
+  it('says finished works are kept for this account but not after quitting, and never counts them as running', async () => {
+    const works = { label: '生成好的作品', count: 3, mayCost: false, unsaved: true as const, keepsRunning: 1 }
+    const read = (runningWork: NonNullable<Parameters<typeof createFakeSession>[0]>['runningWork'], draftWarning?: string) => (
+      readAccountTasks({ getSession: async () => ({ ok: true as const, data: createFakeSession({ runningWork }) }) }, '退出登录', 0, () => ({ starting: 0, draftWarning }))
+    )
+    const kept = '有 2 件生成好的作品还没存进素材文件夹。退出登录后先留着，重新登录这个账号会自动接着存；退出星芒 AI 就没了，重新生成会再扣费。'
+    expect(await read([works])).toEqual({ runningTaskCount: 0, draftWarning: kept })
+    expect(await read([works], '草稿会丢。')).toEqual({ runningTaskCount: 0, draftWarning: '草稿会丢。' + kept })
+    // What another account left behind is not touched by leaving this one.
+    expect(await read([{ ...works, count: 1 }])).toEqual({ runningTaskCount: 0 })
+  })
+
   it('does not treat a failed activity read as permission to leave', async () => {
     const account = { getSession: async () => { throw new Error('disconnected') } }
     expect(await readAccountTasks(account, '退出登录', 0)).toBeNull()
