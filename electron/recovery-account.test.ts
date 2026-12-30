@@ -13,6 +13,7 @@ import { createRecoveryAccount, probeRecoveryOwnership, recoverySnapshot } from 
 import { ownershipProbeRoot } from './recovery-files'
 import { invalidateRecoveryHomeScope, recoveryHomeCases, withRecoveryHome } from './recovery-home.test-support'
 import { createRecoveryInbox } from './recovery-inbox'
+import * as locks from './recovery-lock'
 import { recoveryRecordPath } from './recovery-record-index'
 import { recoveryVideoId } from './recovery-video-id'
 import {
@@ -399,6 +400,42 @@ describe('2571-9 relocated recovery flows and strict boundaries', () => {
     const f = takeoverFixture(userData, realUserData)
     await assertFullTakeoverRecoveryFlow(f, realUserData)
   }, 25_000)
+
+  it('shares the existence check within the inbox walk and pins the chain separately before locking', async () => {
+    const userData = makeTempDir()
+    const inbox = path.join(userData, 'recovery-inbox', 'v1', 'xm-account', 'user-7')
+    fs.mkdirSync(inbox, { recursive: true })
+    const session = account(userData).capture()
+    const lookups = vi.spyOn(fs, 'lstatSync')
+    const acquire = locks.tryRecoveryLock
+    let beforeLock = 0
+    vi.spyOn(locks, 'tryRecoveryLock').mockImplementationOnce((file) => {
+      beforeLock = lookups.mock.calls.filter(([name, options]) => name === inbox && options?.throwIfNoEntry === false).length
+      return acquire(file)
+    })
+    await expect(session.locked(async () => 'held')).resolves.toBe('held')
+    // Session pin check, strict path walk, then the independent lock pin.
+    expect(beforeLock).toBe(3)
+    fs.renameSync(inbox, inbox + '.old')
+    fs.mkdirSync(inbox)
+    await expect(session.locked(async () => 'never')).rejects.toThrow()
+  })
+
+  it('rechecks the pinned inbox when its directory is replaced during lock acquisition', async () => {
+    const userData = makeTempDir()
+    const inbox = path.join(userData, 'recovery-inbox', 'v1', 'xm-account', 'user-7')
+    fs.mkdirSync(inbox, { recursive: true })
+    const session = account(userData).capture()
+    const acquire = locks.tryRecoveryLock
+    const operation = vi.fn(async () => 'never')
+    vi.spyOn(locks, 'tryRecoveryLock').mockImplementationOnce((file) => {
+      fs.renameSync(inbox, inbox + '.old')
+      fs.mkdirSync(inbox)
+      return acquire(file)
+    })
+    await expect(session.locked(operation)).rejects.toThrow(/待核对/)
+    expect(operation).not.toHaveBeenCalled()
+  })
 
   it('rejects a relocated custom mediaDirectory passed to locked()', async () => {
     await withRecoveryHome('appdata', async ({ home, userData, realUserData }) => {

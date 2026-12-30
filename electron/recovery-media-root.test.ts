@@ -3,8 +3,10 @@ import os from 'node:os'
 import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as bounded from './bounded-file'
 import { runCommand } from './command-runner'
 import * as recoveryFiles from './recovery-files'
+import { activeRelocatedFolderPolicy, resolveRelocatedPath, setRelocatedFolderPolicy } from './relocated-folders'
 import type { RecoveryMediaAsset, RecoveryOwner } from './recovery-inbox-v1'
 import {
   assertRecoveryPublishable, assertRecoveryRoot, registerRecoveryAsset, resolveRecoveryAsset, resolveRecoveryRoot,
@@ -90,6 +92,48 @@ function fixture(account = owner) {
 }
 
 describe('recovery media root', () => {
+  it('shares the matching walk after home resolution without reusing observations from before it', async () => {
+    const f = fixture()
+    const policy = activeRelocatedFolderPolicy()
+    const lookups = vi.spyOn(fs, 'lstatSync')
+    const plain = () => lookups.mock.calls.filter(([file, options]) => file === f.header && !options?.bigint).length
+    try {
+      setRelocatedFolderPolicy({ homeDirectories: [f.userData], acceptsTarget: () => true })
+      expect(resolveRelocatedPath(f.header)).toBe(f.header)
+      const perResolution = plain()
+      lookups.mockClear()
+      await f.resolve()
+      // One resolution at the path boundary and another inside the bounded reader.
+      expect(plain()).toBe(2 * perResolution)
+    } finally {
+      setRelocatedFolderPolicy(policy)
+      lookups.mockRestore()
+    }
+  })
+
+  it('uses one initial file snapshot for the manifest guard and the bounded read, then rechecks it', async () => {
+    const f = fixture()
+    const lookups = vi.spyOn(fs, 'lstatSync')
+    const read = bounded.readBoundedFile
+    let initial = 0
+    const reading = vi.spyOn(bounded, 'readBoundedFile').mockImplementation((file, ...rest) => {
+      if (file === f.header) {
+        initial = lookups.mock.calls.filter(([name, options]) => name === file && options?.throwIfNoEntry === false).length
+      }
+      return read(file, ...rest)
+    })
+    try {
+      const root = await f.resolve()
+      expect(initial).toBe(1)
+      fs.renameSync(f.header, f.header + '.old')
+      save(f.header, f.manifest)
+      await expect(assertRecoveryRoot(root)).rejects.toThrow()
+    } finally {
+      reading.mockRestore()
+      lookups.mockRestore()
+    }
+  })
+
   it('queries local storage through CIM without requiring FullLanguage or resolving mapped letters', () => {
     expect(windowsVolumesScript.split('\n')[0]).toBe("Import-Module -Name 'Microsoft.PowerShell.Utility', 'CimCmdlets' -ErrorAction SilentlyContinue")
     expect(windowsVolumesScript).not.toMatch(/::|\[pscustomobject\]|\b(?:Add-Type|New-Object|Get-PSDrive|Get-Disk|Get-Volume|Get-PnpDeviceProperty|Win32_LogicalDisk)\b/i)
