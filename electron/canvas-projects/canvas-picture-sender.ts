@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { inspectAiImage, parseBase64Image } from '../ai-asset-store'
+import { assertCompleteImageDownload, inspectAiImage, parseBase64Image } from '../ai-asset-store'
 import type { ImageResolution } from '../ai-chat-protocol'
 import type { AiOperationStartedObserver } from '../ai-operation-lifecycle'
 import { createAiImageService, type AiImageAssetWriter, type AiImageEditMask, type GeneratedAiAsset } from '../ai-image-service'
@@ -77,6 +77,11 @@ export function createCanvasPictureSender(options: CanvasPictureSenderOptions): 
       const { mimeType, extension, width, height } = inspectAiImage(bytes)
       return { assetId, localUrl: '', mimeType, width, height, fileName: `image.${extension}` }
     }
+    function receive(bytes: Buffer): GeneratedAiAsset {
+      const asset = describe(bytes, sourceId(bytes, files.length + 1))
+      files.push(bytes)
+      return asset
+    }
     function received(): CanvasPictureOutcome {
       if (!links.length) return { reply: { kind: 'content', files } }
       const [url, ...moreUrls] = links
@@ -84,16 +89,18 @@ export function createCanvasPictureSender(options: CanvasPictureSenderOptions): 
     }
     const assets: AiImageAssetWriter = {
       async storeBase64(_userId, value) {
-        const { bytes, declaredMime } = parseBase64Image(value, maximumPictureBytes)
-        inspectAiImage(bytes, declaredMime)
-        files.push(bytes)
-        return describe(bytes, sourceId(bytes, files.length))
+        let image: ReturnType<typeof parseBase64Image>
+        try {
+          image = parseBase64Image(value, maximumPictureBytes)
+          assertCompleteImageDownload(image.bytes, image.declaredMime)
+        } catch {
+          // 内嵌图没有可重试的下载地址，不能让这一张挡住后面的图和链接。
+          return null
+        }
+        return receive(image.bytes)
       },
       async storeRemoteUrl(_userId, url) {
-        const bytes = await options.download(url)
-        const asset = describe(bytes, sourceId(bytes, files.length + 1))
-        files.push(bytes)
-        return asset
+        return receive(await options.download(url))
       },
       deferRemoteDownload(url) { links.push(url) },
       async readOwned(_userId, assetId) {

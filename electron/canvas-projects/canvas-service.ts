@@ -762,7 +762,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
     }),
     checkOutput: ({ turnId, outputId, projectId }) => write('check', async (account) => {
       const board = projectId ?? null
-      return generation.check(account, turnId, outputId, await generation.findPlace(account, turnId, board), board)
+      return generation.check(account, turnId, outputId, await generation.findPlace(account, turnId, board, outputId), board)
     }),
 
     cropPicture: ({ assetId, box }) => write('crop', async (account) => {

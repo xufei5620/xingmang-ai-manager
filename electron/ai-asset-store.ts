@@ -369,7 +369,7 @@ export function inspectAiImage(bytes: Buffer, declaredMime?: string | null): Ima
 // Local assets and reference previews can be inspected from headers alone.
 // The paid link, however, is released after delivery. Check its end first,
 // even when the server gives no Content-Length. JPEG already requires EOI.
-function assertCompleteImageDownload(bytes: Buffer, declaredMime: string | null): void {
+export function assertCompleteImageDownload(bytes: Buffer, declaredMime: string | null): void {
   const { mimeType } = inspectAiImage(bytes, declaredMime)
   if (mimeType === 'image/png' && !bytes.subarray(-PNG_END_CHUNK.length).equals(PNG_END_CHUNK)) {
     throw new Error('图片下载内容不完整')
