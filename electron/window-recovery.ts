@@ -1,6 +1,6 @@
 import type { BrowserWindow } from 'electron'
 import {
-  calculateUiZoom, fitMainWindowHeight, mainWindowMinimumSize, resolveFittedWindowBounds, resolveRecoveredWindowBounds,
+  calculateUiZoom, fitMainWindowBounds, mainWindowMinimumSize, resolveFittedWindowBounds, resolveRecoveredWindowBounds,
   type AppUiScale, type WindowBounds, type WindowControlLayout,
 } from './window-preferences'
 
@@ -21,19 +21,20 @@ export interface DisplayScreen {
 // 已经显示的窗口从快捷方式、托盘或通知再次唤出时未必有 show/restore。
 // 只在这些明确的入口补一次，不监听普通 focus，否则客户在屏幕边上点一下也会挪。
 const revealChecks = new WeakMap<BrowserWindow, () => void>()
+const checkingClose = new WeakSet<RecoverableWindow>()
 
 // 系统缩放时可能只要挪位置，宽高恢复了也可能还放不回原处。自动调整也会触发保存，
 // 只有还在这个位置和大小时才沿用原值；客户自己拖过以后就以新摆法为准。
-const windowFits = new WeakMap<RecoverableWindow, { preferred: WindowBounds; fitted: WindowBounds }>()
+const windowFits = new WeakMap<RecoverableWindow, { preferred: WindowBounds; fitted: WindowBounds; forClose: boolean }>()
 
 function sameBounds(a: WindowBounds, b: WindowBounds): boolean {
   return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
 }
 
-export function rememberWindowFit(window: RecoverableWindow, preferred: WindowBounds | undefined, fitted: WindowBounds): void {
+export function rememberWindowFit(window: RecoverableWindow, preferred: WindowBounds | undefined, fitted: WindowBounds, forClose = false): void {
   // 旧引导页留下的小窗口被扩大到下限时，应当保存补足后的尺寸。
   if (preferred && preferred.width >= fitted.width && preferred.height >= fitted.height && !sameBounds(preferred, fitted)) {
-    windowFits.set(window, { preferred, fitted })
+    windowFits.set(window, { preferred, fitted, forClose })
   } else {
     windowFits.delete(window)
   }
@@ -63,6 +64,12 @@ export function watchMainWindowRecovery(window: BrowserWindow, recover: () => vo
   window.on('restore', requestCheck)
   window.on('unmaximize', requestCheck)
   window.on('leave-full-screen', requestCheck)
+  // 先于 window-lifecycle 注册。等到下一轮再检查，系统或页面的确认框已经在屏外了。
+  window.on('close', () => {
+    if (window.isDestroyed() || !window.isVisible() || window.isMinimized() || window.isFullScreen() || window.isMaximized()) return
+    checkingClose.add(window)
+    try { recover() } finally { checkingClose.delete(window) }
+  })
 }
 
 export function revealMainWindow(window: BrowserWindow): void {
@@ -136,7 +143,9 @@ export function recoverOffscreenWindow(
     screen.getPrimaryDisplay().id,
     mainControls,
   )
-  if (mainControls && !target) target = fitMainWindowHeight(preferred, displays, mainControls)
+  // 取消后会再次唤出窗口。屏幕没变时别把它又送回屏外，手动挪过则沿用新位置。
+  const forClose = checkingClose.has(window) || windowFits.get(window)?.forClose === true
+  if (mainControls && !target) target = fitMainWindowBounds(preferred, displays, mainControls, forClose)
   if (!target || sameBounds(bounds, target)) return null
   // 最大化的窗口要先还原才能挪；挪到主屏以后再最大化，就铺满主屏了。
   if (maximized) window.unmaximize()
@@ -146,7 +155,7 @@ export function recoverOffscreenWindow(
     window.setMinimumSize(minimum.width, minimum.height)
   }
   window.setBounds(target)
-  if (mainControls) rememberWindowFit(window, preferred, target)
+  if (mainControls) rememberWindowFit(window, preferred, target, forClose)
   if (maximized) window.maximize()
   return target
 }
