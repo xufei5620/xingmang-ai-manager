@@ -40,6 +40,23 @@ function restore(journal: MoveJournal) {
 }
 
 describe('tidy moves', () => {
+  it('stops moving when it cannot record a new folder, retaining it for undo', async () => {
+    write('a.txt')
+    write('b.txt')
+    write('c.txt')
+    const report = await runMoves(plan({ 'a.txt': '甲', 'b.txt': '乙', 'c.txt': '乙' }), {
+      signal: new AbortController().signal, onProgress: () => undefined,
+      async save(next) {
+        if (next.createdFolders.includes('乙')) throw Object.assign(new Error('full'), { code: 'ENOSPC' })
+      },
+    })
+    expect(tree()).toEqual({ '甲/a.txt': 'a.txt', 'b.txt': 'b.txt', 'c.txt': 'c.txt' })
+    expect(report.problems.map(({ name }) => name)).toEqual(['b.txt', 'c.txt'])
+    expect(report.journal.createdFolders).toEqual(['甲', '乙'])
+    await restore(report.journal)
+    expect(fs.readdirSync(root).sort()).toEqual(['a.txt', 'b.txt', 'c.txt'])
+  })
+
   it('moves files into new folders and puts them back', async () => {
     write('a.pdf')
     write('b.jpg')
@@ -59,6 +76,22 @@ describe('tidy moves', () => {
     expect(saved.at(-1)?.moves[0]?.targetName).toBe('a (2).pdf')
     await restore(journal)
     expect(tree()).toEqual({ 'a.pdf': 'new', '合同/a.pdf': 'old' })
+  })
+
+  it('keeps an oversized numbered name out of every saved journal and moves the next file', async () => {
+    const name = `${'a'.repeat(248)}.txt`
+    write(name, 'new')
+    write(`合同/${name}`, 'old')
+    write('next.txt')
+    const before = tree()
+    const { journal, saved, problems } = await run(plan({ [name]: '合同', 'next.txt': '合同' }))
+    for (const record of [...saved, journal]) {
+      expect(record.moves[0]).toMatchObject({ targetName: name, reserved: false })
+    }
+    expect(problems).toEqual([{ fileId: 'file-0', name, reason: '重名后加编号会使文件名过长，已留在原处' }])
+    expect(tree()).toEqual({ [name]: 'new', [`合同/${name}`]: 'old', '合同/next.txt': 'next.txt' })
+    expect(await restore(journal)).toEqual({ problems: [], restoredCount: 1 })
+    expect(tree()).toEqual(before)
   })
 
   it('leaves files that changed after the plan was made', async () => {

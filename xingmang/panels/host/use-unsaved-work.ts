@@ -5,6 +5,8 @@ import { useSupportWarning } from '../pages/account/SupportDraftWarning'
 import type { ToastMessage } from '../ui/Toast'
 import { pendingBotSave } from './bot-request-draft'
 import type { UiDomainApi } from './bridge'
+import { settle } from './settings/use-loaded'
+import { hasOpenDialog } from './shortcuts'
 import { unsavedWorkOf, type UnsavedWork } from './unsaved-work'
 
 // 几张没存上每次离开画布都重数，旧的数字不排着。
@@ -49,13 +51,18 @@ export function useUnsavedWork({ accountScope, closeWindow, chatDraft, atCanvas,
       if (!closeWindow) return
       const boardCount = work.count()
       const mailDraft = work.mailDraft
+      const settingsDraft = work.settingsDraft
       const previous = pending ?? confirmed.current
-      if (boardCount === previous?.boardCount && supportDraft === previous.supportDraft && mailDraft === !!previous.mailDraft && chatDraft === previous.chatDraft) return
-      const next = { boardCount, ...(supportDraft && { supportDraft }), ...(mailDraft && { mailDraft }), ...(chatDraft && { chatDraft }) }
+      if (boardCount === previous?.boardCount && supportDraft === previous.supportDraft && mailDraft === !!previous.mailDraft
+        && chatDraft === previous.chatDraft && settingsDraft === previous.settingsDraft) return
+      const next = {
+        boardCount, ...(supportDraft && { supportDraft }), ...(mailDraft && { mailDraft }),
+        ...(chatDraft && { chatDraft }), ...(settingsDraft && { settingsDraft }),
+      }
       // 登录恢复后会重新订阅。只有主进程确认过的状态才可以沿用，不能用在途的回执去重。
       pending = next
       confirmed.current = null
-      const send = () => closeWindow.reportUnsaved(next).then(result => result.ok, () => false)
+      const send = () => settle(() => closeWindow.reportUnsaved(next)).then(result => result.ok)
       let noted = await send()
       // 在首页写完就从托盘退出，可能一直没有焦点变化。草稿出现、清空或前一份没回执时补报一次。
       if (!noted && pending === next && (chatDraft || previous?.chatDraft || !previous)) noted = await send()
@@ -74,6 +81,14 @@ export function useUnsavedWork({ accountScope, closeWindow, chatDraft, atCanvas,
       window.removeEventListener('focus', report)
     }
   }, [work, closeWindow, reportSupport, chatDraft])
+
+  useLayoutEffect(() => closeWindow?.subscribe((event) => {
+    if (event.type !== 'resume-settings-draft') return
+    // 先让这次点击关掉关窗框。若原先的确认框还在，键盘归它，不能在背后编辑或提交。
+    queueMicrotask(() => {
+      if (!hasOpenDialog('settings')) work.resumeSettingsDraft()
+    })
+  }), [work, closeWindow])
 
   useEffect(() => {
     // 客户可能刚去腾了地方、插回了硬盘。

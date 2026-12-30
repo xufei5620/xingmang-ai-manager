@@ -10,6 +10,7 @@ import { createNativeChatAttachments, type NativeChatAttachmentHost } from './se
 import { createNativeChatCatalog, type NativeChatCatalogDeps } from './service-catalog'
 import type {
   ChatConversationDetail,
+  ChatConversationSummary,
   ChatCreateConversationInput,
   ChatDomainService,
   ChatInteractiveResponseInput,
@@ -19,7 +20,7 @@ import type {
   ChatSendMessageInput,
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
-import { checkRoom, createConversations } from './service-conversations'
+import { checkRoom, createConversations, describe } from './service-conversations'
 import { buildConversationMarkdown, exportFileName } from './service-export'
 import { createChatFileMethods } from './service-files'
 import { createNativeChatFolders, type NativeChatProjectTarget } from './service-folders'
@@ -72,6 +73,8 @@ export interface NativeChatService extends ChatDomainService {
   getActiveTurnCount(): number
   /** What is still running and who asked for it, for the reminder before quitting. */
   getActiveTurns(): readonly NativeChatActiveTurn[]
+  /** The same in-memory evidence as the list, without opening or reading a conversation. */
+  getLoadedConversationState(lease: UiAccountLease, conversationId: string): Pick<ChatConversationSummary, 'runState' | 'lastStopReason'> | undefined
   /** A local receipt to look up on the next launch. Never a request to resume the tool. */
   getUnfinishedHomeTurn(): { conversationId: string; turnId: string } | null
   /** 主进程还有临时附件。是否还在草稿里由界面确认。 */
@@ -398,6 +401,14 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
       }, () => reject('BACKEND_GUARD_BLOCKED', '正在导出这段对话，请稍等。'))
     }),
     subscribe: scope.subscribe, getActiveTurnCount: turns.count, getActiveTurns: turns.list,
+    getLoadedConversationState(lease, conversationId) {
+      const owner = scope.getOwner()
+      if (!sameOwner(owner, lease) || owner?.sessionRevision !== lease.sessionRevision) return
+      const loaded = rooms.rooms.get(conversationId)
+      if (!loaded) return
+      const { runState, lastStopReason } = describe(lease, loaded)
+      return { runState, lastStopReason }
+    },
     getUnfinishedHomeTurn: turns.unfinishedHomeTurn,
     hasPendingAttachments: attachments.hasPendingAttachments,
     submitTurn: (input, origin) => turns.submitTurn(input, origin), hosted,

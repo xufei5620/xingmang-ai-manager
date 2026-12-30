@@ -154,7 +154,8 @@ export interface SupportDialogProps {
   readonly qrUrl?: string
   onDraftChange(change: Partial<SupportDraft>): void
   onReloadReport?(): void
-  onCaptureScreenshot?(): MaybePromise<SupportCaptured | HostActionFailure>
+  /** 按钮截取当前页面，粘贴时只交本次事件携带的图片。 */
+  onCaptureScreenshot?(pasted?: Uint8Array): MaybePromise<SupportCaptured | HostActionFailure>
   onCopyMessage(message: SupportMessage): MaybePromise<SupportCopied | HostActionFailure>
   onCopyAccount?(text: string): MaybePromise<HostActionResult>
   onOpenConversation(): MaybePromise<HostActionResult>

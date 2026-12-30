@@ -10,7 +10,7 @@ import { createAccountWorkGate } from '../account-work-gate'
 import type { BillingAdapterOptions } from '../adapters/billing'
 import type { HostedChats } from '../native-chat/internal/types'
 import { account as chatOwner, cleanUpServices, fixture as createChatFixture } from '../native-chat/service.test-support'
-import { NativeChatAdapterError } from '../native-chat/types'
+import { mapErrorToNativeChatError, NativeChatAdapterError } from '../native-chat/types'
 import type { PaymentWindowTerminalEvent } from '../payment-window'
 import * as safeData from '../safe-local-data'
 import { attachAppearanceChangeListener } from '../platform/appearance-change-bridge'
@@ -1076,6 +1076,73 @@ describe('ui-services bootstrap host', () => {
     expect(host.activeWork()).toEqual([{ label: '自动任务', count: 2, mayCost: true }])
     host.dispose()
     expect(calls).toEqual(['begin-quiesce', 'hold-chat', 'quiesced', 'quiesced', 'quiesce-chat', 'account-changed', 'quiesce-chat', 'settled', 'chat-online', 'online', 'tool-notice', 'resumed', 'released', 'hold-chat', 'quiesce-chat', 'prepare-to-quit', 'quiesce-chat', 'quit-aborted', 'dispose'])
+  })
+
+  it.each(['switch', 'quit'])('keeps the running conversation first after a cancelled %s', async action => {
+    const tools = createChatFixture({
+      onSendMessage({ requestId, nativeSessionId }, { emit }) {
+        if (requestId === 'first') return { deltas: [], emitTurnFailed: mapErrorToNativeChatError({ code: 'NETWORK_ERROR' }) }
+        const ids = { requestId, nativeSessionId, turnId: 'still-running' }
+        emit({ type: 'turn-started', ...ids })
+        return { ...ids, accepted: true }
+      },
+    }, { now: () => '2025-12-31T23:59:59.000Z' })
+    const conversationId = await tools.create()
+    expect(await tools.send(conversationId)).toMatchObject({ ok: true })
+    await tools.idle()
+    const running = await tools.create()
+    const service = tools.build({ history: async () => ({ ok: true, data: {
+      messages: [{ messageId: 'reply', turnId: 'later', role: 'assistant', content: '已完成', status: 'completed', createdAt: '2026-01-01T00:00:00.000Z' }],
+      hasEarlier: false, nextBeforeMessageId: null, incomplete: false, title: null, modelId: null, updatedAt: null,
+    } }) })
+    let api!: ChatBridgeService
+    let ready: Promise<void> | undefined
+    const { host } = createHostHarness(tools.root, '1.0', true, {
+      accountClient: {
+        ...createFakeAccountClient(),
+        getSessionRevision: () => chatOwner.sessionRevision,
+        getSessionState: () => ({
+          authenticated: true, account: { userId: chatOwner.userId, username: 'u', group: null, role: 1, quota: 0, usedQuota: 0 },
+        }),
+      },
+      chat: {
+        service, getActiveTurnCount: service.getActiveTurnCount, holdNewTurns: service.holdNewTurns,
+        quiesce: service.quiesce, dispose: service.dispose, onOnline() {}, onSiteAnswered() {},
+        accountSwitched() {
+          ready = service.accountSwitched()
+          return ready
+        },
+      },
+      domains: { nativeChat: service, readAccountLease: () => chatOwner } as NonNullable<UiServicesHostOptions['domains']>,
+      createDomains: given => createUiDomainsHost({
+        ...given, definitions: {}, factories: {}, ipcMain: { handle() {}, removeHandler() {} },
+      }),
+      registerBridge({ chat }) { api = chat; return () => {} },
+    })
+    try {
+      expect(await api.getConversation({ conversationId })).toMatchObject({ data: { runState: 'idle', lastStopReason: null } })
+      expect(await api.updateConversation({ conversationId, pinned: true })).toMatchObject({ ok: true })
+      if (action === 'switch') {
+        host.onQuiesceBeforePaymentSuspend()
+        await host.domainsQuiesced()
+        host.onTransitionSettledBeforePaymentResume()
+      } else {
+        await host.prepareToQuit()
+        host.resumeAfterAbortedQuit()
+      }
+      expect(ready).toBeDefined()
+      await ready
+      expect(await api.sendMessage(tools.input(running, 'second'))).toMatchObject({ data: { accepted: true } })
+      const status = await api.getConversationStatus()
+      if (!status.ok) throw new Error(status.error.code)
+      expect(status.data.tools.find(tool => tool.providerId === 'codex')?.attention).toEqual({ conversationId: running, kind: 'running' })
+      expect(await api.listConversations()).toMatchObject({ data: { items: [
+        { conversationId, runState: 'idle', lastStopReason: null }, { conversationId: running, runState: 'running' },
+      ] } })
+      expect(tools.beginTurn).toHaveBeenCalledTimes(2)
+    } finally {
+      host.dispose()
+    }
   })
 
   it.each(['xm', 'api'] as const)('offers only the %s home turn interrupted by quitting, without replaying it', async siteId => {

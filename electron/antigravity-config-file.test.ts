@@ -141,6 +141,20 @@ describe('sameJsonValue', () => {
 })
 
 describe('planAntigravityConfigWrite', () => {
+  it('does not discard customer model details to install a different account menu', () => {
+    const current = buildAntigravityConfigBlocks({ ...environment, AGY_LLM_GATEWAY_MODELS: 'old-model' })
+    const previous = { ...current, models: { ...current.models, list: [{ modelId: 'old-model', displayName: 'custom' }] } }
+    expect(() => planAntigravityConfigWrite(JSON.stringify(previous), environment, undefined, {
+      action: 'switch-account', previous,
+    })).toThrow('设置已变化')
+  })
+
+  it('still replaces a plain model menu when changing accounts', () => {
+    const previous = buildAntigravityConfigBlocks({ ...environment, AGY_LLM_GATEWAY_MODELS: 'old-model' })
+    const next = planAntigravityConfigWrite(JSON.stringify(previous), environment, undefined, { action: 'switch-account', previous })
+    expect(JSON.parse(next ?? '')).toEqual(buildAntigravityConfigBlocks(environment))
+  })
+
   it('starts a file that is not there with just the two blocks', () => {
     const content = planAntigravityConfigWrite(null, environment)
     expect(content?.endsWith('\n')).toBe(true)
@@ -203,6 +217,17 @@ describe('the rest of the file kept as it was written', () => {
   // that are none of ours (past 2^53, 1e400, 1.0).
   const tricky = '{\n  "userSettings": {\n    "seed": 12345678901234567890,\n    "limit": 1e400,\n    "scale": 1.0\n  },\n  "sidecars": { "port": 0 }\n}\n'
   const userSettingsText = '"userSettings": {\n    "seed": 12345678901234567890,\n    "limit": 1e400,\n    "scale": 1.0\n  }'
+
+  it('preserves the whole model block verbatim on a route change, even if the rebuilt menu differs', () => {
+    const { gateway } = buildAntigravityConfigBlocks({ ...environment, AGY_LLM_GATEWAY_URL: 'https://xm.solov.cc' })
+    const models = '"models": {"defaultModelId":"local", "list":[{"modelId":"local","seed":9007199254740993}], "scale":1.0}'
+    const current = '{"gateway":' + JSON.stringify(gateway) + ',' + models + ',' + userSettingsText + '}'
+    const previous = antigravityConfigBlocks(parseAntigravityConfig(current))
+    const next = planAntigravityConfigWrite(current, environment, undefined, { action: 'move-route', previous })
+    expect(next).toContain(models)
+    expect(next).toContain(userSettingsText)
+    expect(parseAntigravityConfig(next)).toMatchObject({ gateway: buildAntigravityConfigBlocks(environment).gateway })
+  })
 
   it('leaves every other key as it was written when it adds the gateway, and gets back the very same text when it takes it away', () => {
     const written = planAntigravityConfigWrite(tricky, environment) ?? ''
@@ -413,6 +438,14 @@ describe.runIf(process.platform !== 'win32')('the gateway backup on disk', () =>
 describe('antigravity-config-file with random inputs', () => {
   const jsonValue = fc.jsonValue({ maxDepth: 3 })
   const otherKeys = fc.dictionary(fc.string({ maxLength: 12 }).filter((name) => name !== 'gateway' && name !== 'models' && name !== '__proto__'), jsonValue, { maxKeys: 6 })
+
+  it('refuses any extra field saved in either block after the background read', () => {
+    const previous = buildAntigravityConfigBlocks({ ...environment, AGY_LLM_GATEWAY_URL: 'https://xm.solov.cc' })
+    fc.assert(fc.property(fc.constantFrom('gateway', 'models'), jsonValue, (name, extra) => {
+      const current = JSON.stringify({ ...previous, [name]: { ...previous[name], extra } })
+      expect(() => planAntigravityConfigWrite(current, environment, undefined, { action: 'move-route', previous })).toThrow('设置已变化')
+    }))
+  })
 
   it('never changes a key other than gateway and models, nor the order of the keys it keeps', () => {
     fc.assert(fc.property(otherKeys, fc.option(jsonValue), fc.option(jsonValue), (others, gateway, models) => {

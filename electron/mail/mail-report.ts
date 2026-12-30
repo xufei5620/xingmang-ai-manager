@@ -21,7 +21,7 @@ function resolveBucket(mail: StoredMail): MailBucket {
   return conclusion.bucket
 }
 
-function needsLook(mail: StoredMail): boolean {
+export function needsLook(mail: StoredMail): boolean {
   if (mail.state === 'done') return mail.conclusion?.bucket === 'due' && mail.conclusion.deadline === null
   return mail.state !== 'waiting' && mail.state !== 'sent'
 }

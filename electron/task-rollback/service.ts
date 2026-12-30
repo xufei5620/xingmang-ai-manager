@@ -96,6 +96,7 @@ export type WriteRefusal =
   | 'destination-exists'
   | 'too-large'
   | 'edited-since'
+  | 'original-unavailable'
   | 'copy-failed'
 
 export type PrepareWriteResult =
@@ -123,8 +124,8 @@ export interface PrepareWriteInput {
   readonly providerId: string
   readonly providerName: string
   readonly source?: Exclude<TaskFileChangeSource, 'command-diff-scan'>
-  /** 客户看过“改了退不回来”并点了直接修改。只有客户能给，AI 的话不算。 */
-  readonly customerAcceptedNoCopy?: boolean
+  /** 客户看过“改了退不回来”并点过同意的那一版，只对这一次操作有效。 */
+  readonly customerAcceptedNoCopy?: string
   /** 客户同意盖掉的是哪一版（`currentVersion`）。之后又改过的，要重新问。 */
   readonly customerAcceptedEdit?: string
 }
@@ -207,6 +208,11 @@ interface IssuedCandidate {
   readonly taskKey: string
   readonly sessionRevision: number
   readonly reviewer: TaskReviewer
+}
+
+interface WriteAttempt {
+  readonly version: string
+  readonly previous: StoredChange
 }
 
 /** 换一次也不会变好的那几种，不给「重试」。 */
@@ -372,8 +378,8 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   })
   /** 这次打开以后开始、还没做完的。只有它们的副本不许清。 */
   const running = new Set<string>()
-  /** 客户答应盖掉的那一版，和盖掉以前记着的 AI 那一版。只在写完核对之前有用。 */
-  const attempts = new Map<string, { readonly version: string; readonly after: StoredChange['after'] }>()
+  /** 客户点过同意，但工具未必真会动手。没写成要保留此前的记录，下次仍要问。 */
+  const attempts = new Map<string, WriteAttempt>()
   /** 只在内存里：重开电脑以后，没关掉的工具也没了。 */
   const stillWriting = new Set<string>()
   const versions = new Map<string, number>()
@@ -490,17 +496,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       // 移动硬盘没插、文件夹被移走：留着没核对的记号，下次再看。
     }
     if (folder) {
-      for (const change of [...task.changes]) {
-        if (!change.pending) continue
-        try {
-          await observe(folder, task, change)
-          change.uncertain = true
-        } catch {
-          continue
-        }
-        await discardIfUnchanged(task, change)
-        changed = true
-      }
+      if (await recoverWrites(task, folder)) changed = true
       for (const rollback of task.rollbacks) {
         for (const file of rollback.files) {
           if (file.state !== 'pending') continue
@@ -514,6 +510,25 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       }
     }
     if (changed) await store.save(task)
+  }
+
+  /** 停下时盘不在，插回以后再核对。只补文件记录，不重跑会打断当前任务和检查的启动恢复。 */
+  async function recoverWrites(task: StoredTask, folder: ProjectFolder): Promise<boolean> {
+    if (task.status === 'running' || stillWriting.has(task.taskId) || !task.changes.some((change) => change.pending)) return false
+    let changed = false
+    for (const change of [...task.changes]) {
+      if (!change.pending) continue
+      try {
+        await observe(folder, task, change)
+      } catch {
+        continue
+      }
+      attempts.delete(change.changeId)
+      change.uncertain = true
+      await discardIfUnchanged(task, change)
+      changed = true
+    }
+    return changed
   }
 
   async function isApplied(folder: ProjectFolder, change: StoredChange, file: StoredRollbackFile): Promise<boolean> {
@@ -540,11 +555,13 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     const atDestination = moved ? await inspect(moved) : null
     const found = moved && atDestination ? moved : current
     const after = atDestination ?? await inspect(current)
-    if (found.key !== current.key || !sameContent(change.after, after)) noteRewrite(task, [current.key, found.key], change.changeId)
+    const contentChanged = !sameContent(change.after, after)
+    if (found.key !== current.key || contentChanged) noteRewrite(task, [current.key, found.key], change.changeId)
+    // 移动只认得出位置，不能把挪走前或挪动时客户存的内容算给 AI。再挪一次也不能消掉提醒。
+    change.uncertain = destination !== null && (change.uncertain || contentChanged)
     change.after = after
     change.currentPath = change.after ? found.relative : null
     change.pending = null
-    change.uncertain = false
     change.updatedAt = timestamp()
     task.changes = [...task.changes]
   }
@@ -557,8 +574,9 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     const attempt = attempts.get(change.changeId)
     attempts.delete(change.changeId)
     if (attempt && change.pending?.destination === null && versionOf(await inspect(resolveFolderFile(folder, shownPath(change)))) === attempt.version) {
-      change.after = attempt.after
-      change.pending = null
+      const unused = change.copy
+      Object.assign(change, attempt.previous)
+      if (unused && unused.copyId !== change.copy?.copyId) await store.dropCopies(task, [unused]).catch(() => undefined)
       return false
     }
     await observe(folder, task, change)
@@ -654,16 +672,23 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     return versions.join('|')
   }
 
+  /** 副本可能已清理，或只剩一个同样大小的文件。只有内容仍对得上，才算留住了原件。 */
+  async function hasOriginalCopy(task: StoredTask, change: StoredChange): Promise<boolean> {
+    if (!change.copy || !change.before?.sha256) return false
+    return matchesFingerprint(store.copyPath(task, change.copy), change.before, limits.maxSingleFileBytes).catch(() => false)
+  }
+
   async function findBlock(task: StoredTask, change: StoredChange): Promise<readonly [TaskRollbackBlockReason, string] | null> {
     if (change.operation !== null) return ['ran-by-command', TASK_ROLLBACK_COMMAND_UNTRACKED_NOTICE]
     if (task.status === 'running') return ['task-still-running', '任务仍在进行，请等待完成或停止后再撤销。']
     if (stillWriting.has(task.taskId)) return ['task-still-running', stillWritingMessage]
+    if (change.pending) return ['backup-missing-or-expired', '未能核对此文件，请检查文件夹后重试。']
     if (change.status === 'rolled-back') return ['already-rolled-back', '已撤销，可以恢复。']
     if (change.supersededBy !== null) return ['already-rolled-back', '已随更早的修改一起撤销。']
     if (await isUsedByRunningTask(task, change)) return ['task-still-running', '另一个任务正在修改此文件，请等待完成或停止后再撤销。']
     if (change.oversized) return ['oversized-without-backup', TASK_ROLLBACK_OVERSIZED_NOTICE]
     if (change.originalPath === null || isMoveOnly(change)) return null
-    if (!change.copy || !await store.hasCopy(task, change.copy)) return ['backup-missing-or-expired', '保存的原文件已清理，无法撤销。']
+    if (!await hasOriginalCopy(task, change)) return ['backup-missing-or-expired', '找不到可靠的原文件备份，无法撤销。']
     return null
   }
 
@@ -696,7 +721,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       cannotRollbackCode: block?.[0] ?? null,
       cannotRollbackReason: applied === 'rewritten' && block?.[0] === 'already-rolled-back' ? rewrittenMessage : block?.[1] ?? null,
       modifiedByCustomerAfterTask: edited,
-      customerModifiedNotice: !edited ? null : change.uncertain ? '软件曾意外关闭，无法确认此文件是否改完' : '完成后您修改过此文件',
+      customerModifiedNotice: !edited ? null : change.uncertain && task.interruptionReason === 'app-crash-or-power-loss' ? '软件曾意外关闭，无法确认此文件是否改完' : '完成后您修改过此文件',
       modifiedByCustomerAfterRollback: editedAfterRollback,
       customerModifiedAfterRollbackNotice: editedAfterRollback ? '撤销后您修改过此文件' : null,
       subsequentAiEdits,
@@ -717,6 +742,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
 
   async function buildItems(task: StoredTask): Promise<ReadonlyArray<TaskRollbackFileItem>> {
     const folder = openFolder(task)
+    if (folder && await recoverWrites(task, folder)) await save(task)
     const items: TaskRollbackFileItem[] = []
     const applied = new Map<string, StoredRollbackFile | 'rewritten'>()
     for (const rollback of task.rollbacks) {
@@ -958,10 +984,9 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     prepareWrite: (input) => enqueue(async (): Promise<PrepareWriteResult> => {
       const task = await currentTask(input.taskId)
       if (!task || task.status !== 'running') return { ok: false, reason: 'task-unavailable', customerMessage: '任务已停止，没有写入。' }
-      let current: FileFingerprint | null = null
       const previous = structuredClone(task.changes)
       let copy: StoredCopy | null = null
-      let attempt: { readonly version: string; readonly after: StoredChange['after'] } | null = null
+      let attempt: WriteAttempt | null = null
       try {
         const folder = reopenProjectFolder(task.folder)
         const file = resolveFolderFile(folder, input.path)
@@ -991,47 +1016,52 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
           status: 'active',
           updatedAt: timestamp(),
         }
-        // 副本为了腾地方清掉了，最初的样子已经找不回：从现在这一版重新记起，不能当成还留着。
-        const lostCopy = !isNew && change.copy !== null && !await store.hasCopy(task, change.copy)
-        // Only the very first version is kept. Whatever changed after the last write we
-        // checked is in no copy, so it must not be overwritten without asking. While a write
-        // is still pending the file is supposed to look different.
-        if (!isNew && stats && input.kind !== 'move' && !change.pending && !await matches(folder, file.relative, change.after)) {
-          const present = await inspect(file)
-          const hasOriginalCopy = change.copy !== null && !lostCopy
-          const keptAlready = hasOriginalCopy && sameContent(present, change.before)
-          const currentVersion = versionOf(present)
-          if (!keptAlready && currentVersion !== input.customerAcceptedEdit) {
-            return { ok: false, reason: 'edited-since', customerMessage: 'AI 改过之后，此文件又有新的改动。直接修改会覆盖这些改动，撤销时也找不回来。', currentVersion, hasOriginalCopy }
+        const present = stats ? await inspect(file) : null
+        if (stats && !present) throw new SourceChangedError()
+        const version = versionOf(present)
+        const protectedOriginal = !destination && await hasOriginalCopy(task, change)
+        const needsOriginal = !destination && change.originalPath !== null && !protectedOriginal
+        const tooLarge = needsOriginal && (change.oversized || (present?.size ?? 0) > limits.maxSingleFileBytes)
+        // 纯移动后内容变了，或原件已被清理。中途版本只能在客户明确同意后当作新的起点。
+        const needsNewBaseline = needsOriginal && !isNew && !tooLarge && !sameContent(present, change.before)
+        if (needsNewBaseline) {
+          const currentVersion = `restart:${version}`
+          if (input.customerAcceptedEdit !== currentVersion) {
+            return {
+              ok: false, reason: 'original-unavailable', currentVersion,
+              customerMessage: '没有任务开始时的原文件备份，之前的改动无法撤销。继续后只能退回到现在的状态。',
+            }
           }
-          if (!keptAlready && !lostCopy) attempt = { version: currentVersion, after: change.after }
+          attempt = { version, previous: structuredClone(change) }
+        } else if (!isNew && present && !change.pending && (change.uncertain || !sameContent(present, change.after))) {
+          if (destination) {
+            // 移动本身不覆盖源文件内容。移动前发现的手改，核对新位置时也要认。
+            change.uncertain = true
+          } else if (!protectedOriginal || !sameContent(present, change.before)) {
+            if (version !== input.customerAcceptedEdit) {
+              return { ok: false, reason: 'edited-since', customerMessage: 'AI 改过之后，此文件又有新的改动。直接修改会覆盖这些改动，撤销时也找不回来。', currentVersion: version, hasOriginalCopy: protectedOriginal }
+            }
+            attempt = { version, previous: structuredClone(change) }
+          }
         }
-        if (lostCopy) {
-          const present = stats ? await inspect(file) : null
-          Object.assign(change, { originalPath: stats ? file.relative : null, currentPath: file.relative, before: present, after: present, copy: null })
-        }
-        const needsCopy = stats !== null && input.kind !== 'move' && change.originalPath !== null && !change.oversized && change.copy === null
-        // 先前同意直接修改不等于同意删除。即使改小了，最初的文件也没有备份。
-        const deletingWithoutOriginal = input.kind === 'delete' && change.oversized
-        if (deletingWithoutOriginal || needsCopy && stats.size > limits.maxSingleFileBytes) {
-          if (!input.customerAcceptedNoCopy) return { ok: false, reason: 'too-large', customerMessage: TASK_ROLLBACK_OVERSIZED_NOTICE, sizeBytes: deletingWithoutOriginal ? change.before?.size : stats?.size }
+        if (tooLarge) {
+          if (input.customerAcceptedNoCopy !== version) {
+            return { ok: false, reason: 'too-large', customerMessage: TASK_ROLLBACK_OVERSIZED_NOTICE, sizeBytes: change.oversized ? change.before?.size : present?.size, currentVersion: version }
+          }
           change.oversized = true
-        } else if (needsCopy) {
+          change.copy = null
+        } else if (needsOriginal && present) {
           copy = await store.keepCopy(task, file.absolute, isProtected)
-          if (!isNew && !sameContent(copy.fingerprint, change.before)) {
-            // 命令已经改过它，开头的样子找不回来了：留下的只是中途的，不能冒充原文件。
-            await store.dropCopies(task, [copy])
-            copy = null
-            change.oversized = false
-          } else {
-            change.copy = copy
-          }
+          if (!sameContent(copy.fingerprint, present)) throw new SourceChangedError()
+          change.copy = copy
         }
-        if (isNew) {
-          current = copy?.fingerprint ?? (stats ? await inspect(file) : null)
-          change.before = current
-          change.after = current
-          task.changes = [...task.changes, change]
+        if (isNew || needsNewBaseline) {
+          change.originalPath = present ? file.relative : null
+          change.currentPath = file.relative
+          change.before = copy?.fingerprint ?? present
+          change.after = change.before
+          change.copy = copy
+          if (isNew) task.changes = [...task.changes, change]
         }
         change.pending = { destination: destination?.relative ?? null }
         change.providerId = input.providerId
@@ -1121,8 +1151,9 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         if (change && await matches(folder, item.relative, expectedAt(change, item.relative)).catch(() => false)) continue
         changed.push(item)
         if (change) {
-          // 原文件早就留过，命令再改一遍照样退得回去，只要记住新的样子。
+          // 扫描只知道命令期间内容变了，不能排除客户也按了保存。
           await observe(folder, task, change).catch(() => undefined)
+          change.uncertain = true
           await discardIfUnchanged(task, change)
           continue
         }
@@ -1198,6 +1229,10 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     resumeTask: (taskId) => enqueue(async () => {
       const task = await currentTask(taskId)
       if (!task) return false
+      if (task.changes.some((change) => change.pending)) {
+        await recoverWrites(task, reopenProjectFolder(task.folder))
+        if (task.changes.some((change) => change.pending)) throw new Error('还有文件未能核对，请检查文件夹后重试。')
+      }
       task.status = 'running'
       task.interruptionReason = null
       await save(task)

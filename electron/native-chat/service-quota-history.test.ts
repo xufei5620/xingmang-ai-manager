@@ -30,8 +30,8 @@ const key = mapErrorToNativeChatError({ code: 'CHAT_ALLOWANCE_LIMIT' }, { quotaC
 const subscription = mapErrorToNativeChatError({ code: 'SUBSCRIPTION_LIMIT' })
 const unavailable = mapErrorToNativeChatError({ statusCode: 402, message: raw })
 
-function codex(id: string, status: 'completed' | 'failed' | 'interrupted' | 'question', progress?: 'step' | 'partial') {
-  const items = [{ type: 'userMessage', id: 'u', content: [{ type: 'text', text: words }] }]
+function codex(id: string, status: 'completed' | 'failed' | 'interrupted' | 'question', progress?: 'step' | 'partial', text = words) {
+  const items = [{ type: 'userMessage', id: 'u', content: [{ type: 'text', text }] }]
   const work = progress === 'step' ? [{ type: 'commandExecution', id: 'step', status: 'completed' }]
     : progress === 'partial' ? [{ type: 'agentMessage', id: 'a', text: '已经整理了前半段' }] : []
   return readCodexTurn({
@@ -41,13 +41,13 @@ function codex(id: string, status: 'completed' | 'failed' | 'interrupted' | 'que
   }, scope).messages
 }
 
-function history(messages: readonly HistoryMessageRecord[]): NativeChatHistory {
+function history(messages: readonly HistoryMessageRecord[], incomplete = false): NativeChatHistory {
   return async (_lease, { limit = 100, beforeMessageId }) => {
     const end = beforeMessageId ? messages.findIndex(message => message.messageId === beforeMessageId) : messages.length
     const start = Math.max(0, end - limit)
     return { ok: true, data: {
       messages: messages.slice(start, end), hasEarlier: start > 0, nextBeforeMessageId: start ? messages[start].messageId : null,
-      incomplete: false, title: null, modelId: null, updatedAt: null,
+      incomplete, title: null, modelId: null, updatedAt: null,
     } }
   }
 }
@@ -277,6 +277,85 @@ describe('interrupted turns after restarting the service', () => {
       const older = f.build({ history: history(first) })
       expect(take(await older.getConversation({ conversationId })).messages).toEqual(all.messages)
     }
+    expect(f.beginTurn).toHaveBeenCalledTimes(2)
+  })
+
+  async function stopSecondTurn(progress: boolean) {
+    let time = start
+    const f = fixture({ scriptsByRequestId: {
+      first: { turnId: 'first-native', deltas: ['已经做完'] },
+      second: { turnId: 'second-native', delayMs: 60_000 },
+    } }, { now: () => new Date(time).toISOString() })
+    const conversationId = await f.create()
+    const firstText = '写甲的说明'
+    const secondText = '核对乙的字数'
+    take(await f.chat.sendMessage({ ...f.input(conversationId), text: firstText }))
+    await f.idle()
+    time += 75_000
+    f.hasForwarded.mockReturnValue(progress)
+    const sent = take(await f.chat.sendMessage({ ...f.input(conversationId, 'second'), text: secondText }))
+    if (!sent.accepted) throw new Error('Expected the second question to be accepted')
+    if (progress) {
+      const tool = f.operations.at(-1)!
+      const { nativeSessionId, requestId } = tool.getCalls().sendMessage[0]
+      tool.emitEvent({ type: 'text-delta', nativeSessionId, requestId, turnId: 'second-native', delta: '已经核对了前半段' })
+    }
+    take(await f.chat.stopTurn({ conversationId, turnId: sent.turnId }))
+    await f.idle()
+    expect(await f.read(conversationId)).toMatchObject({
+      lastStopReason: 'user-stopped', lastStopHasProgress: progress, lastStopRequestSent: progress,
+    })
+    await f.chat.dispose()
+    const panel = path.join(__dirname, '../../xingmang/panels/host/code/take-up.ts')
+    const { decideTakeUp } = await import(/* @vite-ignore */ pathToFileURL(panel).href)
+    const first = codex('first-native', 'completed', undefined, firstText)
+    const second = codex('second-native', 'interrupted', progress ? 'partial' : undefined, secondText)
+    return { f, conversationId, sent, first, second, secondText, decideTakeUp }
+  }
+
+  it.each([false, true])('only takes up the manually stopped Codex turn after reopening (progress: %s)', async progress => {
+    const { f, conversationId, sent, first, second, secondText, decideTakeUp } = await stopSecondTurn(progress)
+    const retained = f.build({ history: history([...first, ...second]) })
+    const known = take(await retained.getConversation({ conversationId }))
+    expect(known.messages.at(-1)).toMatchObject({ turnId: 'second-native', stopReason: 'user-stopped', hasProgress: progress })
+    expect(decideTakeUp({ detail: known }, progress)).toEqual(progress ? { kind: 'continue' } : { kind: 'retry', turnId: 'second-native' })
+    const missing = f.build({ history: history(first) })
+    const all = take(await missing.getConversation({ conversationId }))
+    const newest = take(await missing.getConversation({ conversationId, limit: 1 }))
+    expect.soft(decideTakeUp({ detail: all }, progress)).toEqual({ kind: 'look' })
+    expect.soft(newest.lastStopHasProgress).toBe(progress)
+    expect.soft(newest.messages).toMatchObject([{
+      turnId: sent.turnId, role: 'system', stopReason: 'user-stopped', historyMissing: true, hasProgress: progress, requestSent: progress,
+    }])
+    expect.soft(all.messages).toEqual([...first, ...newest.messages])
+    const completed = f.build({ history: history([...first, ...codex('second-native', 'completed', undefined, secondText)]) })
+    const answered = take(await completed.getConversation({ conversationId }))
+    expect.soft(answered.lastStopReason).toBeNull()
+    expect.soft(decideTakeUp({ detail: answered }, progress)).toEqual({ kind: 'look' })
+    // A later turn in the native tool must not inherit the second turn's permission to retry.
+    for (const status of ['interrupted', 'question'] as const) {
+      const third = codex('third-native', status, undefined, '核对丙的字数')
+      const later = f.build({ history: history([...first, ...second, ...third]) })
+      const other = take(await later.getConversation({ conversationId }))
+      expect.soft(other.messages.slice(0, -third.length)).toEqual(known.messages)
+      expect.soft(other.messages.slice(-third.length)).toEqual(third)
+      expect.soft(other).toMatchObject({ lastStopReason: null, lastStopHasProgress: false, lastStopRequestSent: false })
+      expect.soft(decideTakeUp({ detail: other }, progress)).toEqual({ kind: 'look' })
+    }
+    expect(f.beginTurn).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([false, true])('requires a complete match for a manually stopped Codex turn in an old index (progress: %s)', async progress => {
+    const { f, conversationId, sent, first, second, decideTakeUp } = await stopSecondTurn(progress)
+    await f.store.update(account, index => { delete index.conversations[0].receipts[1].nativeTurnDigest })
+    const old = f.build({ history: history(first) })
+    expect(take(await old.getConversation({ conversationId })).messages.at(-1)).toMatchObject({ historyMissing: true, turnId: sent.turnId })
+    const partial = f.build({ history: history(first.slice(0, 1), true) })
+    const unverified = take(await partial.getConversation({ conversationId }))
+    expect(decideTakeUp({ detail: unverified }, progress)).toEqual({ kind: 'look' })
+    const matched = f.build({ history: history([...first, ...second]) })
+    expect(decideTakeUp({ detail: take(await matched.getConversation({ conversationId })) }, progress))
+      .toEqual(progress ? { kind: 'continue' } : { kind: 'retry', turnId: 'second-native' })
     expect(f.beginTurn).toHaveBeenCalledTimes(2)
   })
 

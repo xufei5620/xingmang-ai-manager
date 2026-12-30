@@ -144,6 +144,20 @@ describe('Antigravity saving its settings file while ours are written', () => {
     expect(saveDuringWrite.writes).toBe(1)
   })
 
+  it('rechecks both complete blocks after a preference save races a background route change', async () => {
+    const home = homeDirectory()
+    const previous = buildAntigravityConfigBlocks({ ...environment, AGY_LLM_GATEWAY_URL: 'https://xm.solov.cc' })
+    const latest = { ...previous, models: { ...previous.models, labels: ['local'] }, userSettings: { compactMode: true } }
+    writeConfig(home, previous)
+    saveDuringWrite.turns.push(antigravitySaves('compactMode'), () => writeConfig(home, latest))
+
+    await expect(writeAntigravityConfigFile(environment, {
+      homeDirectory: home, follow: { action: 'move-route', previous },
+    })).rejects.toThrow('设置已变化')
+    expect(readConfig(home)).toEqual(latest)
+    expect(saveDuringWrite.writes).toBe(2)
+  })
+
   it.each(['write', 'clear', 'restore'])('keeps another gateway saved during the final %s attempt', async (operation) => {
     const home = homeDirectory()
     const own = buildAntigravityConfigBlocks(environment)

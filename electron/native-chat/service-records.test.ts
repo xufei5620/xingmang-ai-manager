@@ -134,16 +134,23 @@ describe('conversations after a restart', () => {
 
   it('is all still there when the same customer signs in again after the sign-in ran out', async () => {
     const approval = { approvalId: 'a', toolName: 'bash', summary: '查看状态', arguments: { command: 'git status' }, allowedDecisions: ['allow-once', 'deny'] as const }
-    const history = record([said(1, 'user'), said(1, 'assistant')])
+    const previous = [said(1, 'user'), said(1, 'assistant')]
+    const history = record(previous)
     const f = fixture({ defaultScript: { requireApproval: approval } }, { history })
     const id = await f.create()
-    take(await f.send(id))
+    const sent = take(await f.send(id))
+    if (!sent.accepted) throw new Error('Expected an accepted turn')
     await f.switchTo(null)
     expect(await f.chat.listConversations()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
     await f.switchTo({ ...account, sessionRevision: 9 })
     expect(take(await f.chat.listConversations()).items).toMatchObject([{ conversationId: id, runState: 'idle' }])
-    expect(await f.read(id)).toMatchObject({ activeTurnId: null, pendingRequest: null, lastStopReason: 'user-stopped' })
-    expect((await f.read(id)).messages.map(message => message.content)).toEqual(['user 1', 'assistant 1'])
+    const reopened = await f.read(id)
+    expect(reopened).toMatchObject({ activeTurnId: null, pendingRequest: null, lastStopReason: 'user-stopped' })
+    expect(reopened.messages).toEqual([...previous, {
+      messageId: sent.turnId + '-end', turnId: sent.turnId, role: 'system', content: '',
+      createdAt: reopened.updatedAt, status: 'stopped', stopReason: 'user-stopped', historyMissing: true,
+      hasProgress: true, requestSent: true,
+    }])
     expect(await f.send(id, 'second')).toMatchObject({ ok: true })
   })
 

@@ -388,6 +388,22 @@ export function combineWorkBuddyInspections<T extends ExternalClientConnectionSt
   }
 }
 
+/**
+ * WorkBuddy 里不是星芒加的型号名，两版都装着就合在一起。models.json 按名字认条目，写一条同名的就把客户那条换掉了，
+ * 所以替客户挑型号以前先看一眼。任何一份读不出来都抛错：不知道会盖掉什么就不写。
+ */
+export function listWorkBuddyOwnModels(platform: ExternalToolPlatform, rootsInput: ExternalToolPathRoots): string[] {
+  const names = new Set<string>()
+  for (const roots of workBuddyEditionRoots(rootsInput)) {
+    const content = readSafeUtf8FileSync(externalToolConfigPath('workbuddy', platform, roots), '外部客户端配置', MAX_EXTERNAL_CONFIG_BYTES)
+    if (content === null) continue
+    for (const entry of workBuddyModels(parseConfig('workbuddy', content))) {
+      if (!pointsAtRelay(entry.url)) names.add(String(entry.id))
+    }
+  }
+  return [...names]
+}
+
 function inspectExternalTool(
   tool: 'workbuddy' | 'opencode',
   platform: ExternalToolPlatform,
@@ -539,12 +555,15 @@ export interface ExternalToolKeyFollowResult extends ExternalToolConfigSaveResul
 /**
  * 1.0 确认换号：先锁定同一地址和旧密钥的所有型号，两版都核对完才一起提交。
  * 不能像同账号换密钥那样跳过不支持的型号，否则它们仍然会用上一个账号。
+ * 默认型号当前账号用不了时只替换默认那一条。客户可能沿用这份连接自己加过别的型号，文件里分不出是谁加的，
+ * 所以别的条目只换密钥和地址，名称、选项和启用状态都不动，也不拿它们的型号去顶替默认；有当前账号用不了的，
+ * verify 整笔拒绝，两版都原样留着。
  */
 export async function switchWorkBuddyAccount(
   platform: ExternalToolPlatform,
   rootsInput: ExternalToolPathRoots,
   change: { baseUrl: string; from: string; to: string; nextBaseUrl: string; model: string | null },
-  verify: (models: readonly string[]) => Promise<void>,
+  verify: (models: readonly string[], reserved: ReadonlySet<string>) => Promise<string | null>,
   assertCurrent: () => void,
 ): Promise<ExternalToolConfigSaveResult> {
   const next = normalizedOptions('workbuddy', { baseUrl: change.nextBaseUrl, apiKey: change.to })
@@ -552,25 +571,46 @@ export async function switchWorkBuddyAccount(
   const from = change.baseUrl.replace(/\/+$/, '')
   const files = workBuddyEditionRoots(rootsInput).map((roots) => readExternalToolFiles('workbuddy', platform, roots))
   const models = new Set<string>()
-  const plans = files.map(({ target }) => {
+  const reserved = new Set<string>()
+  const editions = files.map(({ target }) => {
     const current = parseConfig('workbuddy', target.content)
     const prefix = Array.isArray(current) ? [] : ['models']
     const allowed = Array.isArray(current) ? undefined : stringArray(current.availableModels, 'availableModels')
-    let selected = false
-    const edits: ConfigEdit[] = []
+    const managed = new Map<string, { index: number; record: JsonObject }>()
     for (const [index, record] of workBuddyModels(current).entries()) {
-      if (typeof record.url !== 'string' || record.url.replace(/\/+$/, '') !== `${from}/chat/completions` || record.apiKey !== change.from) continue
       const model = String(record.id)
-      if (model === change.model && (!allowed?.length || allowed.includes(model))) selected = true
+      if (typeof record.url !== 'string' || record.url.replace(/\/+$/, '') !== `${from}/chat/completions` || record.apiKey !== change.from) {
+        reserved.add(model)
+        continue
+      }
+      managed.set(model, { index, record })
       models.add(model)
-      edits.push({ path: [...prefix, index, 'apiKey'], value: next.apiKey })
-      if (from !== next.baseUrl) edits.push({ path: [...prefix, index, 'url'], value: `${next.baseUrl}/chat/completions` })
+      if (model !== change.model) reserved.add(model)
     }
-    if (!selected) configError('在切换账号前已变化')
-    return { path: target.path, content: applyConfigEdits(target.content, edits, true) }
+    if (!change.model || !managed.has(change.model) || (allowed?.length && !allowed.includes(change.model))) configError('在切换账号前已变化')
+    return { target, prefix, allowed, managed }
   })
-  await verify([...models])
+  const replacement = await verify([...models], reserved)
   assertCurrent()
+  const plans = editions.map(({ target, prefix, allowed, managed }) => {
+    const edits: ConfigEdit[] = []
+    for (const [model, { index, record }] of managed) {
+      const path = [...prefix, index]
+      if (replacement && model === change.model) {
+        const item = { ...record, id: replacement, ...(record.name === model ? { name: replacement } : {}) }
+        edits.push({ path, value: { ...item, apiKey: next.apiKey, url: `${next.baseUrl}/chat/completions` } })
+      } else {
+        edits.push({ path: [...path, 'apiKey'], value: next.apiKey })
+        if (from !== next.baseUrl) edits.push({ path: [...path, 'url'], value: `${next.baseUrl}/chat/completions` })
+      }
+    }
+    if (replacement && allowed?.length) {
+      edits.push({ path: ['availableModels'], value: [...new Set(allowed.map(name => name === change.model ? replacement : name))] })
+    }
+    const content = applyConfigEdits(target.content, edits, true)
+    workBuddyModels(parseConfig('workbuddy', content))
+    return { path: target.path, content }
+  })
   const snapshots = files.flatMap((entry) => entry.snapshots)
   for (const snapshot of snapshots) {
     if (readSafeUtf8FileSync(snapshot.path, '外部客户端配置', MAX_EXTERNAL_CONFIG_BYTES) !== snapshot.content) configError('在切换账号前已变化')

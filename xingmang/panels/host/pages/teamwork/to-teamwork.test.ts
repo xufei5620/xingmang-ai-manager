@@ -139,6 +139,19 @@ describe('teamwork on screen', () => {
     expect(normal.request.detail).toBe('删除前会先尝试备份。无法备份时不会直接删除。')
   })
 
+  it.each(['oversized-file', 'delete'] as const)('names the oversized file and makes the whole batch refusal explicit for %s', (kind) => {
+    const fileNames = ['说明.md', '明细.csv']
+    const action = kind === 'delete' ? '删除' : '直接修改'
+    const detail = `「明细.csv」太大，无法备份，${action}后无法撤销。跳过将取消整批操作。`
+    const [{ request, commands }] = listRequests(snapshot({ approvals: [{
+      ...command, command: null, kind, title: kind === 'delete' ? '删除大文件' : '修改大文件', fileNames, detail,
+    }] }))
+    expect(request.files?.map(({ name }) => name)).toEqual(fileNames)
+    expect(request.detail).toBe(detail)
+    expect(request.actions.map(({ id, label }) => [id, label])).toEqual([['allow-once', action], ['deny', '跳过整批']])
+    expect(commands.deny).toEqual({ kind: 'approval', approvalId: 'p', choice: 'deny' })
+  })
+
   it('offers to go on, never to start over, once something was done', () => {
     expect(labels(snapshot({ tasks: [task({ status: 'interrupted', interruption: interruption() })] }))).toEqual(['由 DeepSeek 继续', '继续', '跳过此任务'])
     expect(labels(snapshot({ tasks: [task({ status: 'interrupted', interruption: interruption({ hasProgress: false, switchChoices: [] }) })] }))).toEqual(['重试', '跳过此任务'])

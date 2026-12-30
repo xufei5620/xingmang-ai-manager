@@ -231,7 +231,7 @@ describe('continuing a busy Codex conversation', () => {
     }, buildHistoryPathScope(['/project'], '/home')).messages
   }
 
-  async function forkFailed(error: typeof balance) {
+  async function forkFailed(error: typeof balance, moved = false) {
     const messages = nativeTurn('private-native-id')
     const f = fixture({ scriptsByRequestId: {
       first: { turnId: 'private-native-id', deltas: error === network ? ['已经开始'] : [], emitTurnFailed: error },
@@ -239,17 +239,27 @@ describe('continuing a busy Codex conversation', () => {
     } }, {
       history: async () => ({ ok: true, data: { messages, hasEarlier: false, nextBeforeMessageId: null, incomplete: false, title: null, modelId: null, updatedAt: null } }),
     })
-    const conversationId = await f.create()
+    const folder = path.join(f.root, 'old')
+    if (moved) mkdirSync(folder)
+    const conversationId = moved ? take(await f.chat.createConversation({
+      providerId: 'codex', permissionMode: 'ask', projectFolderId: take(await f.chat.hosted.grantFolder(folder)).folderId,
+    })).conversationId : await f.create()
     take(await f.send(conversationId))
     await f.idle()
     const [original] = (await f.store.read(account)).conversations
     expect(original.lastStopRequestSent).toBe(true)
     f.hasForwarded.mockReturnValue(false)
-    f.beginTurn.mockImplementationOnce(async () => {
+    const projectPath = path.join(f.root, 'renamed')
+    if (moved) {
+      renameSync(folder, projectPath)
+      take(await f.chat.hosted.grantFolder(projectPath))
+    } else f.beginTurn.mockImplementationOnce(async () => {
       f.operations.at(-1)!.setOpenError(new NativeChatAdapterError('CONVERSATION_IN_USE', 'busy'))
     })
-    expect(await f.send(conversationId, 'unsent')).toMatchObject({ error: { code: 'CONVERSATION_IN_USE' } })
-    const fork = () => f.chat.forkConversationToCli({ conversationId })
+    expect(await f.send(conversationId, 'unsent')).toMatchObject({ error: { code: moved ? 'PROJECT_FOLDER_NOT_FOUND' : 'CONVERSATION_IN_USE' } })
+    const fork = () => moved
+      ? f.chat.hosted.forkProjectConversation({ owner: account, projectPath, folderIdentity: original.folderIdentity! }, conversationId)
+      : f.chat.forkConversationToCli({ conversationId })
     const result = take(await fork())
     if (!result.forked) throw new Error('missing copy')
     const id = result.forkedSessionRef
@@ -262,6 +272,17 @@ describe('continuing a busy Codex conversation', () => {
     expect(f.operations.flatMap(op => op.getCalls().sendMessage)).toHaveLength(1)
     return { f, id, conversationId, messages, fork }
   }
+
+  it.each([false, true])('opens an unused copy as idle after a wallet failure (moved folder: %s)', async moved => {
+    const { f, id, conversationId } = await forkFailed(balance, moved)
+    const copy = await f.read(id)
+    expect(copy.messages.at(-1)).toMatchObject({ failure: { code: 'INSUFFICIENT_BALANCE' }, requestSent: true })
+    expect(copy).toMatchObject({ runState: 'idle', activeTurnId: null, hasPendingRequest: false, pendingRequest: null })
+    expect((await f.read(conversationId)).runState).toBe('failed')
+    take(await f.send(id, 'unsent'))
+    await f.idle()
+    expect(f.operations.flatMap(op => op.getCalls().sendMessage).map(call => call.requestId)).toEqual(['first', 'unsent'])
+  })
 
   it.each([
     [balance, 'insufficient-balance', false],
@@ -281,8 +302,9 @@ describe('continuing a busy Codex conversation', () => {
     const again = f.build()
     const opened = take(await again.getConversation({ conversationId: id, limit: 1 }))
     expect(opened.messages).toMatchObject([ending])
+    expect(opened.runState).toBe('idle')
     expect(take(await again.listConversations()).items).toMatchObject([{
-      lastStopReason: reason, lastStopHasProgress: progress, lastStopRequestSent: true,
+      runState: 'idle', lastStopReason: reason, lastStopHasProgress: progress, lastStopRequestSent: true,
     }])
   })
 

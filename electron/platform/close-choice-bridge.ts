@@ -8,6 +8,7 @@ export interface UiCloseChoiceAsker {
   ask(request: UiCloseChoiceRequest): Promise<WindowCloseChoice | null>
   /** 收掉正开着的询问框，当成客户选了取消。没开着时什么都不做。 */
   dismiss(): void
+  resumeSettingsDraft?(): void
 }
 
 // 询问的时机在 main.ts，问的界面在 1.0 的领域服务里，两边互不 import。
@@ -22,6 +23,11 @@ export function askUiCloseChoice(request: UiCloseChoiceRequest): Promise<WindowC
 /** 询问框开着时客户从托盘或菜单点了退出：要叫这个，不然退出一直等着那个框。 */
 export function dismissUiCloseChoice(): void {
   current?.dismiss()
+}
+
+/** 系统退出框和界面关窗框共用，交给仍然持有草稿的那一页。 */
+export function resumeUiSettingsDraft(): void {
+  current?.resumeSettingsDraft?.()
 }
 
 export function attachUiCloseChoice(asker: UiCloseChoiceAsker): () => void {

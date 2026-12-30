@@ -80,6 +80,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
     homeDirectory: hostOptions.providerRoots?.userHome ?? os.homedir(),
     launchChoiceDirectory: path.join(environment.userDataDirectory, 'tool-launch-choices'),
     inspectExternalClient: tool => systemService.scanExternalClient(tool),
+    readWorkBuddyOwnModels: () => systemService.readWorkBuddyOwnModels(),
     operations,
     system: {
       scan: (force) => systemService.scanSystem(force),
@@ -101,7 +102,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
         type: 'question',
         title: '确认使用的账号',
         message: `${toolName} 正在使用另一个账号`,
-        detail: '照旧打开会继续使用另一个账号的额度。选了「照旧打开」，当前账号下次打开这个工具时就不再询问。您也可以随时在「AI 智能体」里切换。',
+        detail: '选「照旧打开」会继续使用另一个账号的额度。星芒会为当前账号记住这次选择，工具换了账号或来源后会重新询问。您也可以随时在「AI 智能体」里切换。',
         buttons: ['换成当前账号并打开', '照旧打开', '取消'],
         defaultId: 2,
         cancelId: 2,

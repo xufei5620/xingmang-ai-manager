@@ -101,6 +101,9 @@ export interface DiagnosticsScreenshot {
   readonly dataUrl: string
 }
 
+/** 客服截图仅在内存中留一份，粘贴原图和转换后的 PNG 都受此限制。 */
+export const SUPPORT_SCREENSHOT_MAX_BYTES = 20 * 1024 * 1024
+
 export type DiagnosticsSupportTopic = 'problem' | 'billing' | 'suggestion'
 
 /** 不存截图和报告。空文字表示清掉原来的存档。 */
@@ -158,6 +161,7 @@ export interface DiagnosticsDomainService {
   saveSupportDraft(input: DiagnosticsSupportDraft): Promise<UiResult<{ readonly saved: true }, DiagnosticsErrorCode>>
   createSupportReport(): Promise<UiResult<DiagnosticsSupportInfo, DiagnosticsErrorCode>>
   captureWindow(): Promise<UiResult<DiagnosticsScreenshot, DiagnosticsErrorCode>>
+  attachSupportScreenshot(input: { readonly bytes: Uint8Array }): Promise<UiResult<DiagnosticsScreenshot, DiagnosticsErrorCode>>
   copySupportMessage(input: DiagnosticsCopySupportInput): Promise<UiResult<{ readonly screenshotIncluded: boolean; readonly screenshotMissing?: true }, DiagnosticsErrorCode>>
   /** 复制一条日志。内容由主进程写，跟导出的一样不带聊天内容。 */
   copyLog(input: { readonly entryId: string }): Promise<UiResult<{ readonly copied: true }, DiagnosticsErrorCode>>

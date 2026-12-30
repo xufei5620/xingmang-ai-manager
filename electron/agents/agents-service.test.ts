@@ -6,11 +6,13 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { switchAccountSource } from '../account-source-switch'
 import type { AccountToolSetup, ToolSetupState } from '../account-tool-setup-service'
 import { createAccountWorkGate } from '../account-work-gate'
-import type { ActiveProviderId } from '../catalog'
+import { providerBaseUrls, type ActiveProviderId } from '../catalog'
 import { macosFolderAccessHintLines } from '../cli-exit-hint'
-import { providerRoots, removeTemporaryHomes, temporaryHome } from '../config-files.test-support'
+import { inspectProviderConfig, saveProviderConfig, switchProviderToOfficialAccount, toNativeConfigSummary } from '../config-files'
+import { chatGptTokens, providerRoots, removeTemporaryHomes, temporaryHome, testModels } from '../config-files.test-support'
 import { createConfigReadCache } from '../config-read-cache'
 import { classifyConnectionResponse } from '../connection-check'
+import { fixture as externalFixture, removeTemporaryDirectories, selectedKey, selectedModel } from '../external-client-service.test-support'
 import { createInstallAccountCheck, InstallAccountGateError, type InstallAccountCheckDependencies } from '../install-account-gate'
 import { handOffInstallCancellation, InstallCancellationRegistry, InstallCancelledError } from '../install-cancellation'
 import { registerAntigravityHandlers } from '../ipc/handlers/antigravity'
@@ -24,6 +26,7 @@ import type { AgentsDomainEvent, AgentToolId, ConversationToolId } from '../ui-b
 import { agentsDomain } from '../ui-bridge/domains/agents'
 import { setPageNamesUi } from '../ui-page-names'
 import { createInstallFailureObserver } from '../usage-stats'
+import { externalClientProcessIds } from '../external-client-contract'
 import { createAgentsService, describeOwnKeyFailure, type ExpiredKeyChoice } from './agents-service'
 import { createMacCodexSettings, readToolSettings } from './codex-settings'
 import type { DeepSeekDesktopChange, DeepSeekDesktopStatus, DeepSeekDesktopUninstall } from './deepseek-desktop'
@@ -46,6 +49,7 @@ type Handler = (args: readonly unknown[], target: RendererMessageTarget) => unkn
 
 function createFixture(overrides: Record<string, Handler> = {}, window: RendererMessageTarget | null = { isDestroyed: () => false, send: vi.fn() }, extra: Partial<Parameters<typeof createAgentsService>[0]> = {}, launchProject?: HostOperations['launchProject']) {
   const installed = new Set<string>(['claude'])
+  const officialProviders: string[] = []
   const cliInstalled = vi.fn(async (provider: ActiveProviderId) => installed.has(provider))
   const scan = vi.fn(async () => ({ clis: Object.fromEntries(['codex', 'claude', 'grok', 'gemini'].map((id) => [id, cli(installed.has(id))])), desktopApps: { codex: cli(installed.has('codex-desktop')) } }) as never)
   let toolsChanged = () => {}
@@ -86,6 +90,7 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
     homeDirectory: '/home/x',
     launchChoiceDirectory: '',
     confirmAnotherAccount: async () => 'cancel',
+    readWorkBuddyOwnModels: async () => [],
     async inspectExternalClient(tool) {
       const statuses = await handlers['external-clients:scan']([], { isDestroyed: () => false, send: vi.fn() })
       return (statuses as import('../external-client-contract').ExternalClientStatus[]).find(entry => entry.tool === tool)!
@@ -94,7 +99,7 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
     system: {
       scan, cliInstalled,
       subscribeToolsChanged(listener) { toolsChanged = listener; return () => { toolsChanged = () => {} } },
-      officialProviders: () => [],
+      officialProviders: () => officialProviders,
       harness: { inspect: async () => ({ installedVersion: null, nodeVersion: null, ready: false }), install: installHarness },
       toolSetup: { whenReady, retry, confirmReplacement, states: () => setupStates },
     },
@@ -120,7 +125,7 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
     await vi.waitFor(async () => expect(await statusOf('claude')).toMatchObject({ kind: 'installed' }))
     await vi.waitFor(() => expect(run.mock.calls.map(([channel]) => channel)).toContain('config:get'))
   }
-  return { service, runtimeLog, run, events, notices, statusOf, ready, whenReady, retry, confirmReplacement, setupStates, confirmExpiredKey, assertInstallAccount, installHarness, installed, config, scan, cliInstalled, toolsChanged: () => toolsChanged(), switchUser() { revision += 1; userId += 1; service.accountChanged(true) } }
+  return { service, runtimeLog, run, events, notices, statusOf, ready, whenReady, retry, confirmReplacement, setupStates, confirmExpiredKey, assertInstallAccount, installHarness, installed, officialProviders, config, scan, cliInstalled, toolsChanged: () => toolsChanged(), switchUser() { revision += 1; userId += 1; service.accountChanged(true) } }
 }
 
 function createCheckedInstallFixture(reads: Pick<InstallAccountCheckDependencies, 'readBalance' | 'readSubscription'>) {
@@ -1422,7 +1427,10 @@ describe('agents service', () => {
         const app = createFixture({
           'config:get': () => ({ providers: { claude: anotherAccount(), codex: anotherAccount() } }),
           'cli:launch': open,
-        }, undefined, { confirmAnotherAccount: ask, launchChoiceDirectory: directory })
+        }, undefined, {
+          confirmAnotherAccount: ask, launchChoiceDirectory: directory,
+          readSettings: () => ({ fingerprint: 'a'.repeat(64), start: 1, end: 1 }),
+        })
         onTestFinished(() => app.service.dispose())
         return app
       }
@@ -1440,6 +1448,105 @@ describe('agents service', () => {
       expect(open).toHaveBeenCalledTimes(4)
       expect(ask).toHaveBeenCalledTimes(3)
       for (const instance of [first, app]) expect(instance.run.mock.calls.map(([channel]) => channel)).not.toContain('config:switch-account-source')
+    })
+
+    it.each(['third-account', 'current', 'official', 'own-key', 'unreadable'] as const)(
+      'asks again after the previously accepted tool configuration changes (%s)', async scenario => {
+        const directory = fs.realpathSync(temporaryHome())
+        onTestFinished(removeTemporaryHomes)
+        let fingerprint: string | null = 'a'.repeat(64)
+        let other = true
+        const ask = vi.fn<() => Promise<'keep' | 'cancel'>>().mockResolvedValueOnce('keep').mockResolvedValue('cancel')
+        const open = vi.fn()
+        const app = createFixture({
+          'config:get': () => ({ providers: { codex: other ? anotherAccount() : { configurationOwnership: 'account', hasApiKey: true, matchesRelay: true } } }),
+          'cli:launch': open,
+          'config:switch-account-source': () => { other = false; return { message: '已切换' } },
+          'models:list': () => ['gpt-x'],
+          'config:save': () => { other = false },
+        }, undefined, {
+          confirmAnotherAccount: ask, launchChoiceDirectory: directory,
+          readSettings: () => fingerprint ? { fingerprint, start: 1, end: 1 } : null,
+        })
+        onTestFinished(() => app.service.dispose())
+        app.installed.add('codex')
+        app.installed.add('codex-desktop')
+        await app.ready()
+        await launch(app, 'codex')
+        expect(open).toHaveBeenCalledOnce()
+        // 两端共用配置。从桌面端换回去，再恢复原文件，不能把旧选择也恢复回来。
+        if (scenario === 'third-account') fingerprint = 'c'.repeat(64)
+        else if (scenario === 'unreadable') fingerprint = null
+        else if (scenario === 'own-key') {
+          expect(await app.service.saveOwnKey({ toolId: 'codex-desktop', ownApiKey: 'fixture-only' })).toMatchObject({ ok: true })
+        } else {
+          const changed = new Promise<void>(resolve => app.service.subscribe(event => {
+            if (event.type === 'notice' && event.action === 'change') resolve()
+          }))
+          const source = scenario === 'current' ? 'account' : 'official'
+          expect(await app.service.setSource({ toolId: 'codex-desktop', source })).toMatchObject({ ok: true })
+          await changed
+        }
+        if (scenario !== 'third-account' && scenario !== 'unreadable') expect(other).toBe(false)
+        other = true
+        await launch(app, 'codex')
+        expect(ask).toHaveBeenCalledTimes(2)
+        expect(open).toHaveBeenCalledOnce()
+      },
+    )
+
+    it.each(['workbuddy', 'claudeDesktop'] as const)('keeps only the confirmed external account for %s even with the same model', async tool => {
+      const external = externalFixture({ preserveExternalClientAccount: true })
+      onTestFinished(removeTemporaryDirectories)
+      external.runtimeStatuses.find(status => status.tool === tool)!.installed = true
+      const configure = async (user: number, apiKey: string) => {
+        external.setUser(user)
+        await external.service.configureExternalTool(tool, { apiKey, model: selectedModel }, undefined, 'account')
+        external.setUser(7)
+        expect((await external.service.scanExternalClient(tool)).usesAnotherAccount).toBe(true)
+      }
+      await configure(17, selectedKey)
+      const toolId = tool === 'workbuddy' ? tool : 'claude-desktop'
+      const ask = vi.fn<() => Promise<'keep' | 'cancel'>>().mockResolvedValueOnce('keep').mockResolvedValue('cancel')
+      const open = vi.fn()
+      const directory = path.join(fs.realpathSync(external.directory), 'choice')
+      const app = createFixture({ 'external-clients:launch': open }, undefined, {
+        confirmAnotherAccount: ask, launchChoiceDirectory: directory,
+        inspectExternalClient: id => external.service.scanExternalClient(id),
+      })
+      onTestFinished(() => app.service.dispose())
+      await app.ready()
+      await launch(app, toolId)
+      await launch(app, toolId)
+      expect(ask).toHaveBeenCalledOnce()
+      expect(open).toHaveBeenCalledTimes(2)
+      expect(fs.readFileSync(path.join(directory, fs.readdirSync(directory)[0]), 'utf8')).not.toContain(selectedKey)
+      await configure(19, 'sk-fixture-third')
+      await launch(app, toolId)
+      expect(ask).toHaveBeenCalledTimes(2)
+      expect(open).toHaveBeenCalledTimes(2)
+    })
+
+    it.each(['keep', 'replace'] as const)('does not apply a %s answer to a different account installed during the question', async choice => {
+      const directory = fs.realpathSync(temporaryHome())
+      onTestFinished(removeTemporaryHomes)
+      let fingerprint = 'a'.repeat(64)
+      const open = vi.fn()
+      const app = createFixture({
+        'config:get': () => ({ providers: { claude: anotherAccount() } }),
+        'cli:launch': open,
+      }, undefined, {
+        launchChoiceDirectory: directory,
+        readSettings: () => ({ fingerprint, start: 1, end: 1 }),
+        async confirmAnotherAccount() { fingerprint = 'c'.repeat(64); return choice },
+      })
+      onTestFinished(() => app.service.dispose())
+      await app.ready()
+      await launch(app, 'claude')
+      expect(open).not.toHaveBeenCalled()
+      expect(app.run.mock.calls.map(([channel]) => channel)).not.toContain('config:switch-account-source')
+      expect(app.notices()).toEqual([expect.stringContaining('来源已变化')])
+      expect(fs.readdirSync(directory)).toEqual([])
     })
 
     it.each(['manual', 'account', 'switch-failed', 'still-other'] as const)(
@@ -1486,6 +1593,49 @@ describe('agents service', () => {
       expect(app.notices()).toEqual(['已打开 Claude Code'])
     })
 
+    it.each([
+      ['another offered model', [selectedModel, 'gpt-5.4'], selectedModel],
+      ['nothing when no other model is offered', ['gpt-5.4'], null],
+    ] as const)('connects WorkBuddy without replacing the customer\'s own model of the same name: %s', async (_name, offered, added) => {
+      const external = externalFixture()
+      onTestFinished(removeTemporaryDirectories)
+      const client = external.runtimeStatuses.find(({ tool }) => tool === 'workbuddy')!
+      Object.assign(client, { installed: true, workBuddyEditions: ['domestic', 'overseas'] })
+      const [domestic, overseas] = ['.workbuddy', '.workbuddy-ai'].map(name => path.join(external.userHome, name, 'models.json'))
+      const own = { id: 'gpt-5.4', name: '我的模型', vendor: 'Custom', url: 'https://own.example/v1/chat/completions', apiKey: 'sk-own', extra: 1 }
+      const before = JSON.stringify([own])
+      fs.mkdirSync(path.dirname(overseas), { recursive: true })
+      fs.writeFileSync(overseas, before)
+      const app = createFixture({
+        'config:get': () => {
+          const empty = { hasApiKey: false, matchesRelay: false, model: '' }
+          return { providers: { codex: { hasApiKey: true, matchesRelay: true, configurationOwnership: 'account', model: 'gpt-5.4' }, claude: empty, grok: empty } }
+        },
+        'external-clients:scan': () => external.service.scanExternalClients(true),
+        'models:list-configured': () => [...offered],
+        'config:configure-external-tool': ([tool, input]) => {
+          const { model, automatic } = input as { model: string; automatic?: true }
+          return external.service.configureExternalTool(tool as 'workbuddy', { apiKey: selectedKey, model }, undefined, 'configured', { automatic })
+        },
+      }, undefined, { readWorkBuddyOwnModels: external.service.readWorkBuddyOwnModels })
+      onTestFinished(() => app.service.dispose())
+      await app.ready()
+      await vi.waitFor(async () => expect(await app.statusOf('workbuddy')).toMatchObject({ kind: 'installed' }))
+      expect(await app.service.setSource({ toolId: 'workbuddy', source: 'account' })).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(app.notices()).toHaveLength(1))
+      if (added) {
+        expect(app.notices()[0]).toContain(added)
+        expect(app.notices()[0]).toContain('原有的 gpt-5.4 未改动')
+        const saved = JSON.parse(fs.readFileSync(overseas, 'utf8'))
+        expect(saved).toEqual([own, expect.objectContaining({ id: added, apiKey: selectedKey })])
+        expect(JSON.parse(fs.readFileSync(domestic, 'utf8'))).toEqual([expect.objectContaining({ id: added, apiKey: selectedKey })])
+      } else {
+        expect(app.notices()[0]).toContain('同名的模型')
+        expect(fs.readFileSync(overseas, 'utf8')).toBe(before)
+        expect(fs.existsSync(domestic)).toBe(false)
+      }
+    })
+
     it.each(['workbuddy', 'claude-desktop'] as const)('reconnects %s with the current account and its existing model before opening', async toolId => {
       const tool = toolId === 'workbuddy' ? 'workbuddy' : 'claudeDesktop'
       const model = tool === 'workbuddy' ? 'gpt-6' : 'claude-opus-5'
@@ -1510,6 +1660,77 @@ describe('agents service', () => {
       expect(app.run.mock.calls.map(([channel]) => channel)).not.toContain('external-clients:switch-source')
       expect(open).toHaveBeenCalledOnce()
       expect(save.mock.invocationCallOrder[0]).toBeLessThan(open.mock.invocationCallOrder[0])
+    })
+
+    function externalSwitch(tool: 'workbuddy' | 'claudeDesktop', replaceModel: boolean) {
+      const toolId = tool === 'workbuddy' ? 'workbuddy' : 'claude-desktop'
+      let switched = false
+      const model = tool === 'workbuddy' ? 'gpt-6.3-astra' : 'claude-opus-5'
+      const old = replaceModel ? 'claude-sonnet-4-6' : model
+      let processes: number[] | undefined = [51, 52]
+      const open = vi.fn()
+      const save = vi.fn(() => {
+        switched = true
+        return { model, restartRequired: tool === 'claudeDesktop' }
+      })
+      const app = createFixture({
+        'external-clients:scan': () => [{
+          tool, installed: true, running: true, [externalClientProcessIds]: processes,
+          model: switched ? model : old, configured: switched, usesAnotherAccount: !switched,
+          configurationSource: switched ? 'xingmang' : 'other',
+        }],
+        'models:list-configured': () => [model],
+        'config:configure-external-tool': save,
+        'external-clients:launch': open,
+      }, undefined, { confirmAnotherAccount: async () => 'replace' })
+      async function switchCard() {
+        await app.ready()
+        expect(await app.service.setSource({ toolId, source: 'account', onlyIfAnotherAccount: true })).toMatchObject({ ok: true })
+        await vi.waitFor(() => expect(app.notices()).toHaveLength(1))
+      }
+      async function pending() {
+        const state = await app.service.getSnapshot()
+        return state.ok && state.data.tools.find(({ id }) => id === toolId)?.needsRestart
+      }
+      return { app, open, save, switchCard, pending, setProcesses(ids?: number[]) { processes = ids } }
+    }
+
+    it.each(['workbuddy', 'claudeDesktop'] as const)('reports the confirmed replacement model on the %s card', async tool => {
+      const f = externalSwitch(tool, true)
+      await f.switchCard()
+      expect(f.save).toHaveBeenCalledExactlyOnceWith([tool, expect.objectContaining({ model: 'claude-sonnet-4-6' }), true], expect.anything())
+      expect(f.app.notices()[0]).toContain('型号')
+      expect(f.app.notices()[0]).toContain(tool === 'workbuddy' ? 'gpt-6.3-astra' : 'claude-opus-5')
+      expect(await f.pending()).toBe(tool === 'claudeDesktop')
+    })
+
+    it.each([true, false])('opens a running WorkBuddy after its live account switch, replacement=%s', async replaceModel => {
+      const f = externalSwitch('workbuddy', replaceModel)
+      await f.app.ready()
+      await launch(f.app, 'workbuddy')
+      expect(f.open).toHaveBeenCalledOnce()
+      expect(await f.pending()).toBe(false)
+      expect(f.app.notices()[0]).not.toContain('完全退出')
+      if (replaceModel) expect(f.app.notices()[0]).toContain('gpt-6.3-astra')
+    })
+
+    it.each(['launch', 'recheck'])('recognizes a manual Claude restart on %s only once all old processes have left', async entry => {
+      const f = externalSwitch('claudeDesktop', false)
+      await f.switchCard()
+      for (const ids of [undefined, [52, 61]]) {
+        f.setProcesses(ids)
+        await launch(f.app, 'claude-desktop')
+        expect(f.open).not.toHaveBeenCalled()
+        expect(await f.pending()).toBe(true)
+      }
+      f.setProcesses([61, 62])
+      if (entry === 'recheck') {
+        await f.app.service.recheck()
+        await vi.waitFor(async () => expect(await f.pending()).toBe(false))
+      }
+      await launch(f.app, 'claude-desktop')
+      expect(f.open).toHaveBeenCalledOnce()
+      expect(await f.pending()).toBe(false)
     })
 
     it('uses the current running state on the next open after switching an external tool', async () => {
@@ -1786,22 +2007,65 @@ describe('agents service', () => {
     expect(advice).toBe('打开这个工具。')
   })
 
+  // 变更记录会真的原子落盘。等服务的完成事件，不用轮询猜写完了没有。
+  function nextNotice(app: ReturnType<typeof createFixture>): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const unsubscribe = app.service.subscribe((event) => {
+        if (event.type !== 'notice') return
+        unsubscribe()
+        resolve()
+      })
+    })
+  }
+
+  it.each([
+    ['codex', 'chatgpt'],
+    ['codex-desktop', 'apikey'],
+  ] as const)('lets %s switch back to official once with %s on a relay and refreshes both tools from disk', async (toolId, mode) => {
+    const roots = providerRoots(fs.realpathSync(temporaryHome()))
+    onTestFinished(removeTemporaryHomes)
+    saveProviderConfig('codex', 'test-only', testModels.codex, 'reset', roots, {}, providerBaseUrls)
+    if (mode === 'chatgpt') {
+      // 在终端重新登录只改了登录文件，地址还留在原处。
+      fs.writeFileSync(path.join(roots.codexHome, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', tokens: chatGptTokens() }))
+    }
+    const read = () => toNativeConfigSummary(inspectProviderConfig('codex', roots))
+    const switchSource = vi.fn(() => {
+      switchProviderToOfficialAccount('codex', roots)
+      return { message: '已切回官方账号' }
+    })
+    const app = createFixture({
+      'config:get': () => ({ providers: { codex: read() } }),
+      'config:switch-account-source': switchSource,
+    })
+    app.installed.add('codex')
+    app.installed.add('codex-desktop')
+    if (mode === 'apikey') app.officialProviders.push('codex')
+    await app.ready()
+    const before = read()
+    expect(before).toMatchObject({ codexAuthMode: mode, hasApiKey: mode === 'apikey', matchesRelay: mode === 'apikey' })
+    expect(before.actualBaseUrl).toBe(providerBaseUrls.codex)
+    const done = nextNotice(app)
+    expect(await app.service.setSource({ toolId, source: 'official' })).toEqual({ ok: true, data: { accepted: true } })
+    await done
+    expect(app.notices()).toEqual(['已切回官方账号'])
+    expect(app.run).toHaveBeenCalledWith('config:switch-account-source', ['codex', 'official'], expect.anything())
+    const after = read()
+    expect(after).toMatchObject({ actualBaseUrl: '', hasApiKey: false })
+    if (mode === 'chatgpt') expect(after.codexAuthMode).toBe('chatgpt')
+    const snapshot = await app.service.getSnapshot()
+    for (const id of ['codex', 'codex-desktop'] as const) {
+      expect(snapshot.ok && snapshot.data.tools.find((tool) => tool.id === id)?.source).toBe('official')
+      expect(await app.service.setSource({ toolId: id, source: 'official' })).toMatchObject({ data: { noChange: true } })
+    }
+    expect(switchSource).toHaveBeenCalledTimes(1)
+  })
+
   describe('opening Codex Desktop after a settings change', () => {
     const desktop = { toolId: 'codex-desktop' } as const
     const changedAt = Date.parse('2026-12-28T06:00:00.000Z')
 
     afterEach(removeTemporaryHomes)
-
-    // 变更记录会真的原子落盘。等服务的完成事件，不用轮询猜写完了没有。
-    function nextNotice(app: ReturnType<typeof createFixture>): Promise<void> {
-      return new Promise<void>((resolve) => {
-        const unsubscribe = app.service.subscribe((event) => {
-          if (event.type !== 'notice') return
-          unsubscribe()
-          resolve()
-        })
-      })
-    }
 
     async function openDesktop(app: ReturnType<typeof createFixture>, twice = false) {
       const completed = nextNotice(app)
@@ -1821,6 +2085,51 @@ describe('agents service', () => {
       const readSettings = (provider: ActiveProviderId) => readToolSettings(provider, roots, now)
       return { file, now, observe, readSettings, advance() { time += 60_000 } }
     }
+
+    it.each(['started', 'running', 'quit', 'unknown'] as const)(
+      'uses the Mac process state after confirming an account switch (%s)', async scenario => {
+        const settings = macSettings()
+        let started: number | 'stopped' | null = scenario === 'started' ? 'stopped' : changedAt - 1
+        let switched = false
+        const launch = vi.fn()
+        const app = createFixture({
+          'config:get': () => ({ providers: { codex: {
+            hasApiKey: true, matchesRelay: true,
+            configurationOwnership: switched ? 'account' : 'unknown', usesAnotherAccount: !switched,
+          } } }),
+          'config:switch-account-source': () => {
+            switched = true
+            fs.writeFileSync(settings.file, 'model = "model-b"\n')
+            return { message: '已换成当前账号' }
+          },
+          'tools:inspect-running': () => ({ running: [], unknown: [], codexDesktopRunning: started !== 'stopped' }),
+          'desktop:launch-codex': launch,
+        }, undefined, {
+          platform: 'darwin', readSettings: settings.readSettings, macCodexSettings: settings.observe,
+          macCodexLaunchTime: async () => started, now: settings.now,
+          async confirmAnotherAccount() {
+            started = scenario === 'quit' ? 'stopped' : scenario === 'unknown' ? null : changedAt - 1
+            settings.advance()
+            return 'replace'
+          },
+        })
+        onTestFinished(() => app.service.dispose())
+        app.installed.add('codex-desktop')
+        await app.ready()
+        await openDesktop(app)
+        expect(switched).toBe(true)
+        if (scenario !== 'quit') {
+          expect(launch).not.toHaveBeenCalled()
+          expect(app.notices().at(-1)).toMatch(/账号已换好.*⌘Q.*完全退出/)
+          await openDesktop(app)
+          expect(launch).not.toHaveBeenCalled()
+          started = 'stopped'
+          await openDesktop(app)
+        }
+        expect(launch).toHaveBeenCalledOnce()
+        expect(app.notices().at(-1)).toBe('已打开 Codex 桌面端')
+      },
+    )
 
     it('distinguishes plain launches from advice without parsing the localized text', async () => {
       const settings = macSettings()

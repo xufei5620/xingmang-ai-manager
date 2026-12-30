@@ -366,6 +366,25 @@ describe('downloadWithResume', () => {
 })
 
 describe('download handoff and ownership', () => {
+  it('reports the file it exclusively opened before writing and only once across a resume', async () => {
+    const target = temporaryTarget()
+    const bytes = packageBytes()
+    const created = vi.fn((identity: fs.BigIntStats) => {
+      const file = fs.lstatSync(target, { bigint: true })
+      expect(identity).toMatchObject({ dev: file.dev, ino: file.ino, birthtimeNs: file.birthtimeNs, size: 0n })
+    })
+    await downloadWithResume(options(target, [
+      () => fullResponse(streamOf(bytes.subarray(0, 1024)), bytes.length),
+      () => rangeResponse(bytes, 1024),
+    ], [], { onFileCreated: created }))
+    expect(created).toHaveBeenCalledOnce()
+    await expect(downloadWithResume(options(target, [
+      () => fullResponse(streamOf(bytes), bytes.length),
+    ], [], { onFileCreated: created }))).rejects.toThrow()
+    expect(created).toHaveBeenCalledOnce()
+    expect(fs.readFileSync(target)).toEqual(bytes)
+  })
+
   it('does not dispatch a cancelled request or a resume after a wait that ignored cancellation', async () => {
     for (const when of ['before', 'wait']) {
       const target = temporaryTarget()

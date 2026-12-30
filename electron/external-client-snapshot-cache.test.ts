@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { externalClientOfficialDownloadUrls, type ExternalClientStatus } from './external-client-contract'
+import { externalClientOfficialDownloadUrls, externalClientProcessIds, type ExternalClientStatus } from './external-client-contract'
 import {
   EXTERNAL_CLIENT_SNAPSHOT_CACHE_VERSION,
   createExternalClientSnapshotCache,
@@ -56,6 +56,7 @@ describe('external client snapshot cache', () => {
     scanned[0].routeRecheck = true
     scanned[0].keyPending = true
     scanned[1].usesAnotherAccount = true
+    scanned[1] = { ...scanned[1], [externalClientProcessIds]: [731692] }
     const content = serializeExternalClientSnapshotCache(scanned, new Date('2026-10-05T10:00:05.000Z'))
     const parsed = parseExternalClientSnapshotCache(content!)
 
@@ -65,6 +66,8 @@ describe('external client snapshot cache', () => {
     expect(parsed?.[0]).not.toHaveProperty('routeRecheck')
     expect(parsed?.[0]).not.toHaveProperty('keyPending')
     expect(parsed?.[1]).not.toHaveProperty('usesAnotherAccount')
+    expect(content).not.toContain('731692')
+    expect(parsed?.[1][externalClientProcessIds]).toBeUndefined()
   })
 
   // 同命令行工具：开机先摆的上次结果不下「被 CC Switch 接管」的结论，真的检测回来再说。
