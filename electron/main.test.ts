@@ -208,7 +208,7 @@ describe('main process window events', () => {
     expect(startup).toMatch(/onHiddenToTray: \(\) => \{\s*menuBarRecovery\?\.hidden\(\)/)
     expect(startup).toContain("app.on('did-become-active', menuBarRecovery.activated)")
     expect(startup).toContain("mainWindow.on('show', menuBarRecovery.reset)")
-    expect(startup).toMatch(/prepareToQuit: async \(reason\) => \{\s*menuBarRecovery\?\.reset\(\)/)
+    expect(startup).toMatch(/prepareToQuit: async \(\) => \{\s*menuBarRecovery\?\.reset\(\)/)
   })
 
   it('recovers the main controls on desktop, tray, notification and display changes', () => {
@@ -438,16 +438,18 @@ describe('main process quit cleanup', () => {
     let saved!: () => void
     const writing = new Promise<void>(resolve => { saved = resolve })
     const flush = vi.fn(async () => {})
+    const stopChatForQuit = vi.fn(async (_reason: string) => {})
     const exited = vi.fn()
     const idle = () => Promise.resolve()
     const cleanup: Promise<void> = vm.runInNewContext(settle + '\nsettle', {
       crashReporter: { flush }, usageStats: { idle: () => writing },
-      acceleration: null, chatHistoryStore: { idle }, videoStudioProjectStore: { idle },
+      stopChatForQuit, acceleration: null, chatHistoryStore: { idle }, videoStudioProjectStore: { idle },
       mainWindow: { isDestroyed: () => true }, runtimeLog: { idle },
     })
     const exit = cleanup.then(exited)
     await new Promise<void>(resolve => setImmediate(resolve))
     expect(flush).toHaveBeenCalledOnce()
+    expect(stopChatForQuit).toHaveBeenCalledExactlyOnceWith('crash')
     expect(exited).not.toHaveBeenCalled()
     saved()
     await exit
@@ -740,6 +742,18 @@ describe('main process launch install', () => {
     expect(lifecycle).toContain("if (snapshot.launchInstallNotice || !resolveInstallableUpdateOnQuit(snapshot)) return 'quit'")
   })
 
+  it('holds Windows shutdown for an already spawned worker even before its first session opens', () => {
+    const lifecycle = variableInitializer('lifecycle')
+    const body = lifecycle.slice(lifecycle.indexOf('needsShutdownCleanup:'), lifecycle.indexOf('onUpdateQuitAborted:'))
+    const host = { status: 'ready', pid: 123, activeSessions: [] }
+    const needsCleanup = vm.runInNewContext(`({${body}}).needsShutdownCleanup`, {
+      acceleration: null, codexhostHost: { getState: () => host }, hasNativeChatProcesses: () => false,
+    }) as () => boolean
+    expect(needsCleanup()).toBe(true)
+    Object.assign(host, { status: 'idle', pid: null })
+    expect(needsCleanup()).toBe(false)
+  })
+
   it('takes back the attempt before clearing the notice when it backs off after the notice', () => {
     // 跳框看到预告卡收了就会再看这一版算不算打开时装接手的：要先撤「试过了」，它才会等聊天、画布做完接着问。
     const start = variableInitializer('startLaunchInstall')
@@ -957,6 +971,35 @@ describe('main process account switch', () => {
     const cancel = quiesce.indexOf('videoStudioRequests.cancelPending()')
     expect(cancel).toBeGreaterThan(-1)
     expect(cancel).toBeLessThan(quiesce.indexOf('await '))
+  })
+
+  it.each(['drained', 'expired', 'replaced'] as const)('keeps the DeepSeek host alive until chat drains during a switch (%s)', async outcome => {
+    const [quiesce] = quiesceBodies()
+    let finish!: () => void
+    const stopped = new Promise<void>(resolve => { finish = resolve })
+    const stopHost = vi.fn(async () => {})
+    const idle = async () => {}
+    const domainsQuiesced = vi.fn(() => stopped)
+    let switching = true
+    let revision = 1
+    const run = vm.runInNewContext(`(${quiesce})`, {
+      accounts: { getSiteId: () => 'xm', isTransitioning: () => switching, client: { getSessionState: vi.fn(), getSessionRevision: () => revision } },
+      uiServices: { onQuiesceBeforePaymentSuspend: vi.fn(), domainsQuiesced },
+      accountWork: { abortQueued: vi.fn(), whenIdle: idle },
+      toolRouteFollowing: { setAccount: vi.fn() }, canvasFileHasOwner: false, cancelPendingCanvasClose: null,
+      paymentWindow: { suspend: vi.fn() }, resolvePaymentAccountOwner: vi.fn(), videoStudioRequests: { cancelPending: vi.fn() },
+      orcaWorkbenchHost: { quiesce: idle }, codexhostHost: { quiesce: stopHost }, acceleration: null,
+      businesses: new Map(), invoicePortalWindow: { destroy: vi.fn() }, systemService: {},
+    }) as () => Promise<void>
+    const switchingAccount = run()
+    await new Promise(resolve => setImmediate(resolve))
+    expect(domainsQuiesced).toHaveBeenCalledOnce()
+    expect(stopHost).not.toHaveBeenCalled()
+    switching = outcome !== 'expired'
+    if (outcome === 'replaced') revision += 1
+    finish()
+    await switchingAccount
+    expect(stopHost).toHaveBeenCalledTimes(outcome === 'drained' ? 1 : 0)
   })
 })
 
@@ -1525,7 +1568,11 @@ describe('main process 1.0 UI shell wiring', () => {
     expect(sourceText).toContain('uiServices?.onOnline()')
     // 1.0 各领域：换账号要等它们停下，退出、重启、闲时安装都看它们还有没有活。
     expect(sourceText).toContain('Promise.all([accountWork.whenIdle(), uiServices?.domainsQuiesced(),')
-    expect(sourceText).toContain('uiServices?.prepareToQuit(reason)])')
+    expect(sourceText).toContain("prepare: reason => reason === 'crash' ? uiChat?.quiesce() : uiServices?.prepareToQuit(reason)")
+    expect(sourceText).toContain('suspendHost: () => codexhostHost.suspendForQuit()')
+    expect(sourceText).toContain('stopProcesses: forceStopNativeChatProcesses')
+    expect(sourceText).toMatch(/stopChatForQuit,\s*prepareToQuit: async/)
+    expect(sourceText).toMatch(/onUpdateQuitAborted: \(\) => \{\s*resumeNativeChatProcesses\(\)/)
     expect(sourceText).toContain('buildChatReplyQuitPrompt(mainRendererRelease?.rendererWork ?? [], uiServices?.activeWork())')
     expect(sourceText).toContain('mainRendererRelease?.rendererBusy === true || (uiServices?.activeWork().length ?? 0) > 0')
     // 关窗口时的系统框选了退出就不再问第二遍，会没的东西要在这个框里说。

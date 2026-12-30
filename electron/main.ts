@@ -50,7 +50,7 @@ import { createAccelerationHostLoader, createAccelerationRouting, createAccelera
 import { createAccountClientFactory, createAccountStorage } from './bootstrap/accounts'
 import { createRealmBusinesses } from './bootstrap/ai-services'
 import { createDiagnostics } from './bootstrap/diagnostics'
-import { createQuitCleanup } from './bootstrap/lifecycle'
+import { createChatQuit, createQuitCleanup } from './bootstrap/lifecycle'
 import { createNetworkRoutes, startToolRouteFollowing } from './bootstrap/network-routes'
 import { startCodexPayloadWatch } from './bootstrap/codex-payload-watch'
 import { createCodexPayloadNoticeBoard } from './codex-payload-limit'
@@ -256,6 +256,7 @@ import { writeAtomicSafeUtf8File } from './safe-local-data'
 import { createUiRecovery, type UiCrashPageQuery, type UiRecovery } from './bootstrap/ui-recovery'
 import { createDeepSeekGroupChoice } from './native-chat/deepseek-group-choice'
 import { createHostedChats } from './native-chat/internal/hosted-chats'
+import { forceStopNativeChatProcesses, hasNativeChatProcesses, resumeNativeChatProcesses } from './native-chat/quit-processes'
 import { createNativeChatService, type NativeChatServiceOptions } from './native-chat/service'
 import { buildStartupFailureDialog, classifyStorageFailure, dataDriveLetter } from './startup-failure'
 import { installMainWindowFrameNavigationGuard } from './platform/frame-navigation'
@@ -2327,6 +2328,7 @@ if (!hasSingleInstanceLock) {
       legacy: credentialPersistence === 'durable' ? { list: () => savedAccounts.list(), getSession: (id, origin) => savedAccounts.getSession(id, origin),
         readActive: () => accountSessionStore.read() } : undefined,
       quiesce: async () => {
+        const revision = accounts.client.getSessionRevision?.()
         toolRouteFollowing.setAccount(null)
         if (canvasFileHasOwner) canvasProjectFileInbox.invalidate()
         // 付款窗口最先关：下面等加速停下要是等过了期限，账号这一次已经做完（没换成），窗口却晚一步才关，
@@ -2341,7 +2343,6 @@ if (!hasSingleInstanceLock) {
         // 不当场取消，下面等账号工作做完就要陪它等到关闭确认超时（60 秒），换账号、退出登录一直转圈。
         cancelPendingCanvasClose?.()
         await orcaWorkbenchHost.quiesce()
-        await codexhostHost.quiesce()
         await acceleration?.stopAll()
         const previous = businesses.get(accounts.getSiteId())
         previous?.chatService.cancelAll()
@@ -2359,6 +2360,10 @@ if (!hasSingleInstanceLock) {
             previous.imageService.whenIdle(), previous.canvasImageService.whenIdle(), previous.videoService.whenIdle(),
             previous.chatVideoService.whenIdle(),
             previous.canvasRuns.whenIdle()] : [])])
+          // DeepSeek 要靠这个宿主收完停止回执。换人超时后，旧的收尾不能关掉已恢复或新开的对话。
+          if (accounts.isTransitioning?.() && accounts.client.getSessionRevision?.() === revision) {
+            await codexhostHost.quiesce()
+          }
         } finally {
           resumeTemplateFill?.()
         }
@@ -4100,6 +4105,12 @@ if (!hasSingleInstanceLock) {
       mainWindow, () => BrowserWindow.getAllWindows(), () => lifecycle.isQuitting || lifecycle.isSystemShuttingDown, showMainWindow,
     ) : null
     let confirmedQuitUpdate: ReturnType<typeof selectQuitUpdate> = null
+    const stopChatForQuit = createChatQuit({
+      prepare: reason => reason === 'crash' ? uiChat?.quiesce() : uiServices?.prepareToQuit(reason),
+      stopProcesses: forceStopNativeChatProcesses,
+      suspendHost: () => codexhostHost.suspendForQuit(),
+      onError: error => runtimeLog.exception('main', 'native-chat.quit.failed', error),
+    })
     const lifecycle = createWindowLifecycle({
       readPreference: () => systemService.readStoredConfig().closeBehavior ?? 'ask',
       trayAvailable: () => applicationTray?.available ?? false,
@@ -4272,19 +4283,23 @@ if (!hasSingleInstanceLock) {
         return waitForUpdateInstallFailure(updaterService)
       },
       onShutdownQuit: undoInterruptedQuitInstall,
-      // 开着加速时系统代理指着本机端口：关机前不还原，下次开机整台电脑上不了网。
+      // Windows 确认关机以后不会再等退出清理。系统代理要还原，连刚启动、还没有会话的后台也要收。
       needsShutdownCleanup: () => {
         const hold = acceleration?.hasPossibleSession() === true
         if (hold) runtimeLog.log('info', 'window', 'shutdown.hold', '关机前先断开加速、还原系统代理')
-        return hold
+        const host = codexhostHost.getState()
+        return hold || hasNativeChatProcesses() || host.pid !== null || host.activeSessions.length > 0
+          || host.status === 'starting' || host.status === 'stopping'
       },
       onUpdateQuitAborted: () => {
+        resumeNativeChatProcesses()
         createAccountClient.resumeAfterAbortedQuit()
         canvasProjectFileInbox.resumeAfterAbortedQuit()
         accountRestoreRetry.resumeAfterAbortedQuit()
         uiServices?.resumeAfterAbortedQuit()
       },
-      prepareToQuit: async (reason) => {
+      stopChatForQuit,
+      prepareToQuit: async () => {
         menuBarRecovery?.reset()
         canvasProjectFileInbox.suspendForQuit()
         videoStudioRequests.cancelPending()
@@ -4301,7 +4316,7 @@ if (!hasSingleInstanceLock) {
         // 刚复制的密钥还没到 60 秒也现在清掉：剪贴板要异步读回来比对，will-quit 里来不及。
         // 画布运行进度攒 2 秒才写一次（定时器不挡退出），最后那一段现在写下去，重开画布时进度不倒退。
         try {
-          await Promise.all([stopLaunchInstall(), acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), codexRemote.farewell(), sensitiveClipboard.flush(), flushCanvasRuns(), orcaWorkbenchHost.suspendForQuit(), codexhostHost.suspendForQuit(), uiServices?.prepareToQuit(reason)])
+          await Promise.all([stopLaunchInstall(), acceleration?.stopAll(), chatHistoryFlush.request().then(() => Promise.all([chatHistoryStore.idle(), videoStudioProjectStore.idle()])), codexRemote.farewell(), sensitiveClipboard.flush(), flushCanvasRuns(), orcaWorkbenchHost.suspendForQuit()])
         } finally {
           await refreshing
         }
@@ -4469,6 +4484,7 @@ if (!hasSingleInstanceLock) {
       // 限时 3 秒：坏掉的状态可能让这些永远等不完。
       // 每一步都包进 then：坏掉的状态下哪一步同步抛错，也不能拦住后面的退出。
       const settle = Promise.allSettled([
+        Promise.resolve().then(() => stopChatForQuit('crash')),
         Promise.resolve().then(() => crashReporter.flush()),
         // 致命报告可先发完。普通明细若确定没发出，退出前还要把它记回可补发状态。
         Promise.resolve().then(() => usageStats.idle()),
