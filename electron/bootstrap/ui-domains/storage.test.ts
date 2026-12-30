@@ -28,7 +28,7 @@ function fixture(options: { takeOver?: () => Promise<unknown>; ready?: Promise<v
     },
     videoService: { resumeUser: vi.fn(async () => []) },
     chatVideoService: { resumeUser: vi.fn(async () => { throw new Error('offline') }) },
-    generationDesk: { countUnsavedResults: vi.fn(() => 0) },
+    generationDesk: { countUnsavedResults: vi.fn((_userId?: number) => 0) },
     unsavedImages: { flush: vi.fn(async () => 1) },
   }
   const runtimeLog = { log: vi.fn(), exception: vi.fn() }
@@ -104,7 +104,10 @@ describe('storage domain', () => {
     expect(f.runtime.activeWork?.().filter(({ count }) => count > 0)).toEqual([])
     // Paid for, but the disk is full or gone: quitting now would lose it.
     f.business.generationDesk.countUnsavedResults.mockReturnValue(2)
-    expect(f.runtime.activeWork?.()).toContainEqual({ label: '作品保存', count: 2, mayCost: true })
+    expect(f.runtime.activeWork?.()).toContainEqual({ label: '生成好的作品', count: 2, mayCost: false, unsaved: true })
+    // One of them belongs to an account that is not signed in: signing out does not touch it.
+    f.business.generationDesk.countUnsavedResults.mockImplementation((userId?: number) => (userId === 7 ? 1 : 2))
+    expect(f.runtime.activeWork?.()).toContainEqual({ label: '生成好的作品', count: 2, mayCost: false, unsaved: true, keepsRunning: 1 })
     f.runtime.dispose?.()
   })
 

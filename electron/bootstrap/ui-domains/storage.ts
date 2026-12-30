@@ -1,6 +1,7 @@
 import os from 'node:os'
 import { dialog } from 'electron'
 import { createMediaStorageService } from '../../media-storage/media-storage-service'
+import { unsavedWorks } from '../../quit-blocking-tasks'
 import type { StorageDomainService } from '../../ui-bridge/core/storage-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
@@ -28,6 +29,14 @@ export function createStorageRuntime(environment: UiDomainEnvironment): UiDomain
         if (result.status === 'rejected') runtimeLog.exception('main', 'storage.fetch-waiting.failed', result.reason)
       }
     })
+  }
+
+  /** 硬盘满了或断开时，已经付过钱的作品只在内存里，退出就没了。后一个数是别的账号留下的，退出登录、换账号动不到。 */
+  function countUnsaved(): [total: number, others: number] {
+    const { generationDesk } = currentBusiness()
+    const total = generationDesk.countUnsavedResults()
+    const userId = total ? environment.captureAccount()?.lease.userId : undefined
+    return [total, userId === undefined ? 0 : total - generationDesk.countUnsavedResults(userId)]
   }
 
   const host = createMediaStorageService({
@@ -69,8 +78,7 @@ export function createStorageRuntime(environment: UiDomainEnvironment): UiDomain
     online: () => host.resumeWaiting(),
     activeWork: () => [
       { label: '更换素材文件夹', count: host.moving() ? 1 : 0, mayCost: false },
-      // 硬盘满了或断开时，已经付过钱的作品只在内存里，退出就没了。
-      { label: '作品保存', count: currentBusiness().generationDesk.countUnsavedResults(), mayCost: true },
+      unsavedWorks(...countUnsaved()),
     ],
     dispose() {
       disposed = true

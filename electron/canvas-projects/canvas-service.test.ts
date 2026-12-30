@@ -473,7 +473,7 @@ describe('canvas service: generating pictures', () => {
     await fixture.idle(host)
     const assets = async () => dataOf(await service.listAssets({ limit: 10 })).assets
     expect(JSON.parse(String(fixture.relay.mock.calls[0][1]!.body))).toMatchObject({ n: 1 })
-    expect(lastTurn(events).outputs).toMatchObject([{ outputId, status: 'unsaved', customerMessage: expect.stringMatching(/已保存.*重新保存/) }])
+    expect(lastTurn(events).outputs).toMatchObject([{ outputId, status: 'unsaved', customerMessage: expect.stringMatching(/已保存 2 张.*自动再取.*先别退出/) }])
     expect(fixture.download.mock.calls.flat()).toEqual(urls)
     const first = await assets()
     expect(first.map(({ width }) => width).sort((a, b) => a - b)).toEqual([9, 12])

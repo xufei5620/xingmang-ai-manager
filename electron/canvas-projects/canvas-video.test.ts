@@ -279,10 +279,10 @@ describe('canvas video', () => {
   })
 
   it.each([
-    ['a status it does not know', () => relayAnswer({ id: task, status: 'exploded' })],
-    ['a refused question', () => relayAnswer({ error: { message: 'gone' } }, 404)],
-    ['another task', () => relayAnswer({ id: 'someone-else', status: 'completed' })],
-  ])('keeps the clip open on %s and asks before paying twice', async (_label, poll) => {
+    ['a status it does not know', () => relayAnswer({ id: task, status: 'exploded' }), '还没有取到视频，服务端可能还在做。请稍后再点「查询结果」，不要重做。'],
+    ['a refused question', () => relayAnswer({ error: { message: 'gone' } }, 404), '服务端不让查这段视频了，可能是取它的密钥停用了，也可能是它的记录过期了。请到用量明细核对，不要急着重做；需要时联系客服。'],
+    ['another task', () => relayAnswer({ id: 'someone-else', status: 'completed' }), '还没有取到视频，服务端可能还在做。请稍后再点「查询结果」，不要重做。'],
+  ])('keeps the clip open on %s and asks before paying twice', async (_label, poll, customerMessage) => {
     const f = await videoFixture()
     f.answers.poll = poll
     const opened = f.open()
@@ -291,7 +291,7 @@ describe('canvas video', () => {
     const [output] = await listed(opened)
     expect(output.status).toBe('unconfirmed')
     const said = opened.events.flatMap((event) => event.type === 'turn-changed' ? [event.turn.outputs[0]] : []).at(-1)
-    expect(said).toMatchObject({ status: 'unconfirmed', customerMessage: '还没有取到视频，服务端可能还在做。请稍后再点「查询结果」，不要重做。' })
+    expect(said).toMatchObject({ status: 'unconfirmed', customerMessage })
     const retry = f.input({ retryOutputId: output.outputId })
     expect(await opened.service.generateVideo(retry)).toMatchObject({ ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } })
     expect(f.sent).toHaveLength(1)
@@ -822,9 +822,39 @@ describe('canvas video', () => {
     expect((await listed(opened)).map(({ status }) => status)).toEqual(['done', 'done', 'done', 'done'])
   })
 
-  it('needs the key that is already on this computer and never asks for a new one', async () => {
+  it('goes on fetching once the media drive is connected after the start', async () => {
+    const f = await videoFixture()
+    f.answers.poll = () => relayAnswer({ id: task, status: 'in_progress' })
+    const first = f.open()
+    dataOf(await first.service.generateVideo(f.input()))
+    await f.seen(() => expect(f.asked.polls).toBeGreaterThan(0))
+    first.host.dispose()
+    const away = path.join(f.base, '拔走的盘')
+    await fs.promises.rename(f.mediaRoot, away)
+    f.answers.poll = completed
+    await f.switchAccount(7).catch(() => undefined)
+    const opened = f.open()
+    await opened.host.resumeVideos()
+    expect(f.asked.downloads).toBe(0)
+    await fs.promises.rm(f.mediaRoot, { recursive: true, force: true })
+    await fs.promises.rename(away, f.mediaRoot)
+    await vi.waitFor(async () => expect(await listed(opened)).toMatchObject([{ status: 'done', assetId: expect.any(String) }]))
+    expect(f.sent).toHaveLength(1)
+  })
+
+  it('sends nothing when the key that collects the clip did not stay on this computer', async () => {
     const f = await videoFixture()
     f.readKey.mockResolvedValue(undefined)
+    const opened = f.open()
+    dataOf(await opened.service.generateVideo(f.input()))
+    await f.idle(opened.host)
+    expect(await listed(opened)).toMatchObject([{ status: 'failed', charge: 'not-charged', customerMessage: expect.stringContaining('没有提交，也没有扣费') }])
+    expect(f.sent).toEqual([])
+  })
+
+  it('needs the key that is already on this computer and never asks for a new one', async () => {
+    const f = await videoFixture()
+    f.readKey.mockResolvedValue(undefined).mockResolvedValueOnce('sk-unit-test')
     const opened = f.open()
     dataOf(await opened.service.generateVideo(f.input()))
     await f.idle(opened.host)

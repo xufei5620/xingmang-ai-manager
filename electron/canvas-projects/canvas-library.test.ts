@@ -272,6 +272,17 @@ describe('canvas library', () => {
     later.mockRestore()
   })
 
+  it('plays a clip from the drive that came back, although the folder in use has it in its catalogue without the file', async () => {
+    const { fixture, library, assetId, bytes } = await storedVideo()
+    const before = path.join(fixture.base, '素材')
+    fs.renameSync(before, before + '-unplugged')
+    await fixture.inbox.mediaRoots.replaceLost(7, path.join(fixture.base, '新素材'))
+    fs.renameSync(before + '-unplugged', before)
+    await fixture.switchAccount(7)
+    expect(fs.existsSync(path.join(fixture.base, '新素材', 'xm-account', 'user-7', 'objects', 'v1', assetId.slice(0, 2), assetId + '.json'))).toBe(true)
+    expect(await library.openVideo(fixture.folder(), assetId, async (_handle, size) => size)).toBe(bytes.length)
+  })
+
   it('makes a short one-line title from a description', () => {
     expect(buildAssetTitle('  一只\n橘猫   坐着 ', '图片')).toBe('一只 橘猫 坐着')
     expect(buildAssetTitle('长'.repeat(80), '图片')).toBe('长'.repeat(40))

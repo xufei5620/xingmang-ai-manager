@@ -1132,6 +1132,18 @@ export default function register({ check, open, visit }) {
     assert.equal((await called(page, 'logout')).length, 1)
   })
 
+  check('signing out with finished works that have no folder yet says they are kept for this account', async (page) => {
+    await openHost(page, { runningWork: [{ label: '生成好的作品', count: 2, mayCost: false, unsaved: true }] })
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    const dialog = page.getByRole('dialog', { name: '退出登录' })
+    const warning = await dialog.innerText()
+    assert.match(warning, /有 2 件生成好的作品还没存进素材文件夹。退出登录后先留着，重新登录这个账号会自动接着存；退出星芒 AI 就没了，重新生成会再扣费。/)
+    assert.doesNotMatch(warning, /将停止|可能已扣费/)
+    await dialog.getByRole('button', { name: '取消' }).click()
+    assert.deepEqual(await called(page, 'logout'), [])
+  })
+
   check('profile sign-out describes the work that will stop and keeps local-only work separate from charges', async (page) => {
     await openSettings(page, { runningWork: [{ label: '邮件汇报', count: 2, mayCost: false }] })
     await settings(page).getByRole('button', { name: '退出登录' }).click()

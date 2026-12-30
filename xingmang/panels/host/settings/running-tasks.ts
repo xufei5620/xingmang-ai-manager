@@ -30,13 +30,21 @@ function listWork(work: ReadonlyArray<{ readonly label: string; readonly count: 
   return work.map(({ label, count }) => `${label} ${count} 项`).join('、')
 }
 
+/** 做好了还没存进素材文件夹的，退出登录、换账号以后还留着，别的账号留下的不用说。退出星芒那一问由主进程说。 */
+function describeUnsavedWorks(work: ReadonlyArray<{ readonly count: number; readonly keepsRunning?: number; readonly unsaved?: true }>, action: string): string {
+  const count = work.reduce((total, { count, keepsRunning = 0, unsaved }) => total + (unsaved ? count - keepsRunning : 0), 0)
+  return count > 0 ? `有 ${count} 件生成好的作品还没存进素材文件夹。${action}后先留着，重新登录这个账号会自动接着存；退出星芒 AI 就没了，重新生成会再扣费。` : ''
+}
+
 /** 主进程只数已开始的轮次。等它答复后再查刚点发送的，不能让空清单放过仍在创建的对话。 */
 export async function readAccountTasks(account: Pick<AccountDomainService, 'getSession'>, action: '退出登录' | '切换账号', conversationCount: number, readLocal?: () => LocalAccountWork): Promise<AccountTasks | null> {
   const result = await readResult(() => account.getSession())
   if (!result.ok) return null
-  const { starting = 0, draftWarning } = readLocal?.() ?? {}
-  const work = result.data.runningWork
-  if (!work) return { runningTaskCount: Math.max(conversationCount, starting), draftWarning }
+  const { starting = 0, draftWarning: unwritten } = readLocal?.() ?? {}
+  const reported = result.data.runningWork
+  if (!reported) return { runningTaskCount: Math.max(conversationCount, starting), draftWarning: unwritten }
+  const draftWarning = [unwritten, describeUnsavedWorks(reported, action)].filter(Boolean).join('') || undefined
+  const work = reported.filter(({ unsaved }) => !unsaved)
   // 装到一半的工具不跟着账号停。只剩这种时什么都不会断，不用拦着问。
   const stopping = work.flatMap(({ count, keepsRunning = 0, ...task }) => (count > keepsRunning ? [{ ...task, count: count - keepsRunning }] : []))
   if (starting > 0) stopping.push({ label: '消息发送', count: starting, mayCost: true })

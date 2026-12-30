@@ -136,6 +136,8 @@ interface LocatedObject {
   readonly relativePath: string
   readonly bytes: number
   readonly sha256: string
+  /** 清单里写着文件留在以前那个文件夹：换到新盘以后旧盘接了回来，只把编号记了过来，图和视频没有搬。 */
+  readonly kept: 'here' | 'earlier'
 }
 
 const imageObject = { limit: maximumPictureBytes, name: /^assets\/v1\/([a-f0-9-]{36})\/[a-f0-9-]{36}\.(png|jpg|webp)$/ }
@@ -157,7 +159,8 @@ async function locate(root: RecoveryRoot, folder: CanvasFolder, assetId: string,
     || !('sha256' in row) || typeof row.sha256 !== 'string') return null
   const parts = kind.name.exec(row.relativePath)
   if (!parts || !isRecoveryUuid(parts[1]) || assetRelativePath(parts[1], assetId, parts[2]) !== row.relativePath) return null
-  return { relativePath: row.relativePath, bytes: row.bytes, sha256: row.sha256 }
+  const { rootId: from } = 'source' in row && typeof row.source === 'object' && row.source !== null && 'rootId' in row.source ? row.source : { rootId: null }
+  return { relativePath: row.relativePath, bytes: row.bytes, sha256: row.sha256, kept: isRecoveryUuid(from) && from !== root.rootId ? 'earlier' : 'here' }
 }
 
 export function createCanvasLibrary(options: { now?(): number } = {}) {
@@ -195,6 +198,8 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
     if (located === null || located === 'unknown') return located
     const bytes = await readRecoveryFile(path.join(root.directory, located.relativePath), maximumPictureBytes)
     assertCurrent()
+    // 普通搬家会把文件一起带来，这里有就用这里的；没有才回原来那边找。
+    if (!bytes && located.kept === 'earlier') return 'unknown'
     if (!bytes || bytes.length !== located.bytes || createHash('sha256').update(bytes).digest('hex') !== located.sha256) return null
     const { mimeType, extension, width, height } = inspectAiImage(bytes)
     return { assetId, bytes, sha256: located.sha256, mimeType, extension, ...assetSize(width, height, Number.MAX_SAFE_INTEGER) }
@@ -234,7 +239,9 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
     const located = await locate(root, folder, assetId, videoObject)
     if (located === null || located === 'unknown') return located
     const filePath = path.join(root.directory, located.relativePath)
+    let present = false
     const result = await withRecoveryFile(filePath, maximumVideoBytes, async (handle, bytes) => {
+      present = true
       const { bytesRead, buffer } = await handle.read(Buffer.alloc(16), 0, 16, 0)
       assertCurrent()
       if (bytes !== located.bytes || bytesRead !== 16) return null
@@ -242,7 +249,7 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
       return { value: await use(handle, bytes, filePath) }
     })
     assertCurrent()
-    return result
+    return !present && located.kept === 'earlier' ? 'unknown' : result
   }
 
   /** 视频可能有几百 MB，不整段读进来：打开核对过的那个文件，要哪段读哪段。不是 MP4、不是清单上那个大小的都不给。 */
