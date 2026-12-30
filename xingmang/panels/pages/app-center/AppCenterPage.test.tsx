@@ -120,4 +120,28 @@ describe('AppCenterPage', () => {
     expect(html).toContain('重新读取')
     expect(html).not.toContain('添加作品')
   })
+
+  it('warns about deleted works before offering recovery for damaged records, even when all works are hidden', () => {
+    const metadataRecoveryId = 'a'.repeat(32)
+    const works = { status: 'ready', data: { added: [], recent: [], metadataUnavailable: true, metadataRecoveryId } } as const
+    const html = render({ works, onRecoverMetadata: succeed })
+    expect(html).toContain('重新读取')
+    expect(html).toMatch(/<button[^>]*aria-haspopup="dialog"[^>]*>照样显示<\/button>/)
+    expect(html).toContain('删掉过的可能会重新出现')
+    expect(html).not.toContain(metadataRecoveryId)
+    expect(render({ works })).not.toContain('照样显示')
+  })
+
+  it('never offers recovery for temporary read errors, newer records or a stray recovery id', () => {
+    const visible = { added: appCenterWorks, recent: appCenterRecentWorks }
+    const unavailable = render({ works: { status: 'ready', data: { ...visible, metadataUnavailable: true } }, onRecoverMetadata: succeed })
+    expect(unavailable).toContain('重新读取')
+    expect(unavailable).not.toContain('照样显示')
+    expect(unavailable).not.toContain('删掉过的可能会重新出现')
+    const emptyId = render({ works: { status: 'ready', data: { ...visible, metadataUnavailable: true, metadataRecoveryId: '' } }, onRecoverMetadata: succeed })
+    expect(emptyId).not.toContain('照样显示')
+    const available = render({ works: { status: 'ready', data: { ...visible, metadataRecoveryId: 'a'.repeat(32) } }, onRecoverMetadata: succeed })
+    expect(available).not.toContain('照样显示')
+    expect(available).not.toContain('回收站')
+  })
 })

@@ -5,7 +5,7 @@ import { APP_CENTER_DISPLAY_NAMES, type AppCenterAppDescriptor } from '../../cor
 import type { AnnouncementsDomainEvent, AnnouncementsSnapshot, AnnouncementSummary } from '../../core/announcements-contract'
 import type { MessageCenterEvent, MessageCenterItem, MessageCenterSnapshot, MessageTarget } from '../../core/messages-contract'
 import type { StorageDomainEvent, StorageSnapshot } from '../../core/storage-contract'
-import type { AddedWork, RecentWork, WorkHistoryItem, WorkHistoryQuery, WorksDomainEvent, WorkShortcut } from '../../core/works-contract'
+import type { AddedWork, RecentWork, WorkHistoryItem, WorkHistoryQuery, WorksDomainEvent, WorksDomainService, WorksOverview, WorkShortcut } from '../../core/works-contract'
 import type { TeamworkListItem } from '../../core/teamwork-contract'
 import { createFakeBridge, createFakeCatalog, createFakeProvider, createFakeSession } from '../host/fake-bridge'
 import { HostApp } from '../host/HostApp'
@@ -21,6 +21,10 @@ declare global {
       reportRecovery(count: number, createdByDefault?: boolean, sessionRevision?: number): void
       holdHistory?(): void
       releaseHistory?(): void
+      /** 不传编号只报部分记录读不到，null 模拟连作品列表也没读到。 */
+      showMetadataIssue(recoveryId?: string | null): void
+      holdMetadataRecovery(): void
+      finishMetadataRecovery?(result: 'failed' | 'success' | 'silent'): void
       /** 下一次“导入网页”的结果：null 是客户没选。 */
       chosen: string | null
       setWaiting(bots: number): void
@@ -61,6 +65,8 @@ function ok<TData>(data: TData) {
 const calls: Window['appsHost']['calls'] = []
 let added: readonly AddedWork[] = [{ id: 'image-1', title: '新品海报', kind: 'image', inSidebar: false }]
 let recent: readonly RecentWork[] = [{ id: 'video-1', title: '开店短片', kind: 'video' }]
+let metadata: Pick<WorksOverview, 'metadataUnavailable' | 'metadataRecoveryId'> | null = {}
+let recoveryWait: Promise<'failed' | 'success' | 'silent'> = Promise.resolve('success')
 let opened: string | null = null
 let revision = 1
 let waiting = 0
@@ -132,7 +138,25 @@ const works = {
     calls.push(['saveHistory', id])
     return ok({ saved: true })
   },
-  getWorks: async () => ok({ added, recent: recent.filter(({ id }) => !added.some((work) => work.id === id)), recentUnavailable: false }),
+  async getWorks(): ReturnType<WorksDomainService['getWorks']> {
+    if (!metadata) return { ok: false, error: { code: 'FAILED', customerMessage: '作品列表暂时读不到', retryable: true } }
+    return ok({ added, recent: recent.filter(({ id }) => !added.some((work) => work.id === id)), recentUnavailable: false, ...metadata })
+  },
+  async recoverMetadata(input: { readonly recoveryId: string }): ReturnType<WorksDomainService['recoverMetadata']> {
+    calls.push(['recoverMetadata', input])
+    const reading = metadata
+    const wait = recoveryWait
+    recoveryWait = Promise.resolve('success')
+    const outcome = await wait
+    if (outcome === 'failed' || reading !== metadata || metadata?.metadataRecoveryId !== input.recoveryId) {
+      return { ok: false, error: { code: 'FAILED', customerMessage: '没能保留原来的记录，请重新读取后再试', retryable: true } }
+    }
+    metadata = {}
+    recent = [{ id: 'image-2', title: '山间日出', kind: 'image' }, ...recent]
+    // 也能模拟通知还没到，界面要自己重新读取。
+    if (outcome !== 'silent') emit({ type: 'changed' })
+    return ok({ recovered: true } as const)
+  },
   async addWork({ workId }: { workId: string }) {
     const work = recent.find(({ id }) => id === workId)
     if (!work) return { ok: false, error: { code: 'NOT_FOUND', customerMessage: '这个作品已经不在了，请重新读取', retryable: false } }
@@ -340,6 +364,13 @@ window.appsHost = {
   holdHistory() {
     historyWait = new Promise((resolve) => { window.appsHost.releaseHistory = resolve })
   },
+  showMetadataIssue(recoveryId) {
+    metadata = recoveryId === null ? null : { metadataUnavailable: true, metadataRecoveryId: recoveryId }
+    emit({ type: 'changed' })
+  },
+  holdMetadataRecovery() {
+    recoveryWait = new Promise((resolve) => { window.appsHost.finishMetadataRecovery = resolve })
+  },
   chosen: '记账小工具',
   switchFails: true,
   wantsInternet: false,
@@ -370,6 +401,7 @@ window.appsHost = {
   switchAccount() {
     added = []
     recent = []
+    metadata = {}
     revision += 1
     fake.emit.account({ type: 'session-changed', sessionRevision: revision, session: sessionOf(8) })
   },

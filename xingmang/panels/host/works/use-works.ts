@@ -13,11 +13,17 @@ export interface WorksView {
 }
 
 /** 先听着再去读。变一次重读一次，只认最后一次读到的；读不到时手上原来的留着。 */
-export function watchWorks(api: Pick<WorksApi, 'getWorks' | 'subscribe'>, onOverview: (overview: WorksOverview) => void, onError: (message?: string) => void): () => void {
+export function watchWorks(
+  api: Pick<WorksApi, 'getWorks' | 'subscribe'>,
+  onOverview: (overview: WorksOverview) => void,
+  onError: (message?: string) => void,
+  onReading?: () => void,
+): () => void {
   let latest = 0
   function read(): void {
     latest += 1
     const mine = latest
+    onReading?.()
     void api.getWorks()
       .then((result) => {
         if (mine !== latest) return
@@ -48,6 +54,12 @@ export function useWorks(api: WorksApi | null, owner: string | null, inAppCenter
       api,
       (data) => setKnown({ owner, overview: { status: 'ready', data } }),
       (message) => setKnown((previous) => previous.owner === owner && previous.overview.status === 'ready' ? previous : { owner, overview: { status: 'failed', message } }),
+      // 旧卡片可以留着，重读前的确认不能留。尤其这次读不到时，不能沿用上次的损坏判断。
+      () => setKnown((previous) => {
+        const { overview } = previous
+        if (previous.owner !== owner || overview.status !== 'ready' || !overview.data.metadataRecoveryId) return previous
+        return { owner, overview: { status: 'ready', data: { ...overview.data, metadataRecoveryId: undefined } } }
+      }),
     )
   }, [api, owner, attempt, inAppCenter])
   if (!api) return null

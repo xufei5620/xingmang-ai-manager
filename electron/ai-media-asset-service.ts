@@ -121,6 +121,7 @@ export interface AiMediaLibraryRow {
 export interface AiMediaLibraryPage {
   /** Some works are hidden because their recycle-bin status cannot be verified. */
   metadataUnavailable?: true
+  metadataRecoveryId?: string
   items: AiMediaLibraryEntry[]
   offset: number
   limit: number
@@ -259,6 +260,7 @@ export function createAiMediaAssetService(options: {
   videos: Pick<AiVideoAssetStore, 'readOwned' | 'listOwnedIndex' | 'saveAs' | 'contextMenu' | 'resolveOwnedFilePath'> & Partial<Pick<AiVideoAssetStore, 'readOwnedMetadata'>>
   audios?: Pick<AiAudioAssetStore, 'readOwned' | 'listOwnedIndex' | 'saveAs' | 'contextMenu' | 'resolveOwnedFilePath'> & Partial<Pick<AiAudioAssetStore, 'readOwnedMetadata'>>
   metadata: Pick<AiAssetMetadataStore, 'getForLibrary' | 'getMany' | 'rename' | 'updatePreferences' | 'markUsed' | 'setSource' | 'softDelete' | 'restore' | 'forget'>
+    & Partial<Pick<AiAssetMetadataStore, 'recoverMetadata'>>
   /**
    * Hands the file to the OS recycle bin. Injected so tests never delete
    * anything real, and so the service never imports Electron's shell.
@@ -464,10 +466,10 @@ export function createAiMediaAssetService(options: {
    * through memory just to print a duration. The index is a fresh directory
    * listing, so a file removed outside the app is simply not listed.
    */
-  async function readLibrary(userId: number) {
+  async function readLibrary(userId: number, offerRecovery = false) {
     const [images, videos] = await Promise.all([options.images.listOwnedIndex(userId), options.videos.listOwnedIndex(userId)])
     for (const entry of [...images, ...videos]) rememberKind(userId, entry.assetId, entry.mediaType)
-    const { records, unavailable } = await options.metadata.getForLibrary(userId)
+    const { records, unavailable, recoveryId } = await options.metadata.getForLibrary(userId, offerRecovery)
     const rows = [...images, ...videos]
       .filter((entry) => !unavailable?.(entry.assetId))
       .map((entry) => libraryRow(entry, records[entry.assetId]))
@@ -484,7 +486,7 @@ export function createAiMediaAssetService(options: {
         tags: row.tags,
         source: row.source,
       }))
-    return { rows, metadataUnavailable: Boolean(unavailable) }
+    return { rows, metadataUnavailable: Boolean(unavailable), recoveryId }
   }
 
   async function listOwnedLibraryRows(userId: number): Promise<AiMediaLibraryRow[]> {
@@ -492,12 +494,21 @@ export function createAiMediaAssetService(options: {
   }
 
   /** One folder's library page: the rows above, filtered and paged. */
-  async function listOwnedLibrary(userId: number, query: AiMediaLibraryQuery = {}): Promise<AiMediaLibraryPage> {
+  async function listOwnedLibrary(
+    userId: number, query: AiMediaLibraryQuery = {}, { includeMetadataRecovery = false } = {},
+  ): Promise<AiMediaLibraryPage> {
     assertAiMediaLibraryQuery(query)
-    const { rows, metadataUnavailable } = await readLibrary(userId)
+    const { rows, metadataUnavailable, recoveryId } = await readLibrary(userId, includeMetadataRecovery)
     const page = pageAiMediaLibraryRows(rows, query)
     if (metadataUnavailable) page.metadataUnavailable = true
+    if (includeMetadataRecovery && recoveryId && options.metadata.recoverMetadata) page.metadataRecoveryId = recoveryId
     return page
+  }
+
+  async function recoverMetadata(userId: number, recoveryId: string, isCurrent: () => boolean): Promise<boolean> {
+    if (!await options.metadata.recoverMetadata?.(userId, recoveryId, isCurrent)) return false
+    emitChanged({ mediaType: 'all', reason: 'updated' })
+    return true
   }
 
   /**
@@ -694,7 +705,7 @@ export function createAiMediaAssetService(options: {
     throw new Error(message)
   }
 
-  return { readOwned, readOwnedDetail, listOwnedPage, listOwnedLibrary, listOwnedLibraryRows, copy, saveAs, contextMenu, rename, updateMetadata, markUsed, setSource, softDelete, restore, purge }
+  return { readOwned, readOwnedDetail, listOwnedPage, listOwnedLibrary, listOwnedLibraryRows, recoverMetadata, copy, saveAs, contextMenu, rename, updateMetadata, markUsed, setSource, softDelete, restore, purge }
 }
 
 export type AiMediaAssetService = ReturnType<typeof createAiMediaAssetService>
