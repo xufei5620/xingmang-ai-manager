@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SafeStorageLike } from '../account-session-store'
-import { createAutomationStore, pruneRuns, type AutomationState, type StoredRun, type StoredTask } from './store'
+import { createAutomationStore, isStoredRun, pruneRuns, type AutomationState, type StoredRun, type StoredTask } from './store'
 
 let userDataPath: string
 beforeEach(() => { userDataPath = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-automations-'))) })
@@ -57,6 +57,14 @@ async function failMainReplacement(store: ReturnType<typeof createAutomationStor
 }
 
 describe('automation store', () => {
+  it('keeps confirmed unbilled attempts across restarts and accepts older runs without a count', async () => {
+    const storage = createStorage()
+    const runs = [createRun({ status: 'failed', unbilledCount: 1 }), createRun({ runId: 'older', status: 'failed' })]
+    await createAutomationStore({ userDataPath, storage }).write(owner, { tasks: [task], runs })
+    expect((await createAutomationStore({ userDataPath, storage }).read(owner)).runs).toEqual(runs)
+    for (const unbilledCount of [-1, 0.5, 2, '1']) expect(isStoredRun({ ...runs[0], unbilledCount })).toBe(false)
+  })
+
   it('round-trips quota failures while keeping the old failure enum readable', async () => {
     const storage = createStorage()
     const store = createAutomationStore({ userDataPath, storage })

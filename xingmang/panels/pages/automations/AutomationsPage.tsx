@@ -133,8 +133,8 @@ function RunRow({ run, task, attention, now, busy, onAction }: RunRowProps) {
   const note = describeRunNote(run, task)
   const actions = runActions(run)
   const warningId = useId()
-  // 继续和重试都会重新发请求。排队时就停下的还没发过，不能说「再次」。
-  const resend = run.requestCount > 0 ? actions.find(action => action === 'continue' || action === 'retry') : undefined
+  const mayHaveCharged = run.mayHaveCharged ?? run.requestCount > 0
+  const resend = mayHaveCharged ? actions.find(action => action === 'continue' || action === 'retry') : undefined
   return (
     <li className="automations-run">
       {/* 没运行的那一次写它本来该几点，不写记下来的时间。 */}

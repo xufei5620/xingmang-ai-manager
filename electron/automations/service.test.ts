@@ -1534,6 +1534,105 @@ describe('automation service', () => {
     expect(fixture.conversations.listenerCount()).toBe(1)
   })
 
+  it.each([
+    ['xm', 'trial', 'insufficient-balance', true, false],
+    ['xm', 'trial', 'network', false, false],
+    ['xm', 'trial', 'network', true, true],
+    ['api', 'schedule', 'insufficient-balance', true, false],
+    ['api', 'schedule', 'network', false, false],
+    ['api', 'schedule', 'network', true, true],
+  ] as const)('uses the hosted receipt for retry costs on %s %s after %s (forwarded: %s)', async (siteId, trigger, failureReason, forwarded, mayHaveCharged) => {
+    const lease = { ...account, siteId }
+    const refusal = siteId === 'xm'
+      ? { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' }
+      : { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' }
+    const error = failureReason === 'insufficient-balance'
+      ? mapErrorToNativeChatError({ statusCode: 403, error: refusal }, { quotaContext: { siteId } })
+      : mapErrorToNativeChatError({ code: 'ECONNRESET' })
+    const home = createChatFixture({ defaultScript: { deltas: [], emitTurnFailed: error } })
+    if (siteId !== account.siteId) await home.switchTo(lease)
+    home.hasForwarded.mockReturnValue(forwarded)
+    const chats = connectHostedChats({ currentLease: () => lease, home: home.chat, hidden: createChatFixture().chat })
+    const port = createHostedConversations(() => chats.port('automation'), { pathOf: async () => null })
+    const fixture = createFixture(undefined, port)
+    try {
+      await fixture.service.switchAccount(lease)
+      const receipt = new Promise<void>(resolve => {
+        const unsubscribe = port.subscribe(event => {
+          if (event.type !== 'failed') return
+          unsubscribe()
+          resolve()
+        })
+      })
+      if (trigger === 'trial') {
+        expect(await fixture.service.tryTask({ taskId: null, draft, clientRequestId: requestId(1) })).toMatchObject({ ok: true })
+      } else {
+        expect(await fixture.service.createTask({ draft })).toMatchObject({ ok: true })
+        await fixture.advanceTo(nine)
+      }
+      await receipt
+      const [run] = (await fixture.overview()).runs
+      expect(run).toMatchObject({ trigger, status: 'failed', failureReason, resume: 'retry', requestCount: 1, conversationId: expect.any(String) })
+      await fixture.service.dispose()
+      await fixture.crash(lease)
+      expect((await fixture.overview()).runs[0]).toEqual(run)
+      expect(run).toMatchObject({ mayHaveCharged })
+      expect(home.beginTurn).toHaveBeenCalledTimes(1)
+    } finally {
+      await fixture.service.dispose()
+      await chats.dispose()
+      await cleanUpServices()
+    }
+  })
+
+  it('recognizes only a proven first balance refusal in older records without forwarding details', async () => {
+    const { fixture, conversations } = await createWithTask()
+    await fixture.advanceTo(nine)
+    conversations.emit('conversation-1', { type: 'failed', reason: 'insufficient-balance', hasProgress: false })
+    await fixture.settle()
+    const saved = JSON.parse(fixture.files.get('1')!) as LoadedAutomationState
+    const first = { ...saved.runs[0], unbilledCount: undefined }
+    fixture.files.set('1', JSON.stringify({ ...saved, runs: [
+      first,
+      { ...first, runId: 'older-network', failureReason: 'network' },
+      { ...first, runId: 'earlier-attempt', requestIds: ['earlier', ...first.requestIds] },
+    ] }))
+    await fixture.crash()
+    expect((await fixture.overview()).runs.map(run => run.mayHaveCharged)).toEqual([false, true, true])
+    expect(conversations.sent).toHaveLength(1)
+    await fixture.service.dispose()
+  })
+
+  it.each([false, true, undefined])('keeps earlier charge risk when a later attempt is refused (first request sent: %s)', async requestSent => {
+    const { fixture, conversations } = await createWithTask()
+    await fixture.advanceTo(nine)
+    const [{ runId }] = (await fixture.overview()).runs
+    conversations.emit('conversation-1', { type: 'stopped', requestSent, hasProgress: false })
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'stopped', resume: 'retry', mayHaveCharged: requestSent !== false })
+    const retry = { runId, clientRequestId: requestId(2) }
+    expect(await fixture.service.continueRun(retry)).toMatchObject({ ok: true })
+    await fixture.settle()
+    conversations.emit('conversation-1', { type: 'failed', reason: 'insufficient-balance', requestSent: true, hasProgress: false })
+    expect((await fixture.overview()).runs[0]).toMatchObject({
+      status: 'failed', requestCount: 2, resume: 'retry', mayHaveCharged: requestSent !== false,
+    })
+    expect(await fixture.service.continueRun(retry)).toMatchObject({ ok: true })
+    await fixture.settle()
+    expect(conversations.sent).toHaveLength(2)
+    await fixture.service.dispose()
+  })
+
+  it('does not discount an earlier forwarded request when the customer rejoins in the conversation', async () => {
+    const { fixture, conversations } = await createWithTask()
+    await fixture.advanceTo(nine)
+    conversations.emit('conversation-1', { type: 'failed', reason: 'network', requestSent: true })
+    await fixture.settle()
+    conversations.emit('conversation-1', { type: 'turn-started', clientRequestId: null })
+    conversations.emit('conversation-1', { type: 'stopped', requestSent: false })
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'stopped', requestCount: 1, mayHaveCharged: true })
+    await fixture.service.dispose()
+  })
+
   function createClosingChat(networkFailure = false) {
     let release = (): void => undefined
     const closing = new Promise<void>((resolve) => { release = resolve })

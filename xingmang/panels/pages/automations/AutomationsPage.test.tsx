@@ -152,6 +152,16 @@ describe('automations page', () => {
     expect(html).toContain('aria-label="回答 每日销售报表"')
   })
 
+  it.each(['insufficient-balance', 'network'] as const)('keeps view and retry without a second charge warning for a confirmed unbilled %s failure', failureReason => {
+    const failed = {
+      ...sampleOverview.runs[0], title: '日报', status: 'failed', resume: 'retry', requestCount: 1, failureReason, mayHaveCharged: false,
+    } as const
+    const html = render({ overview: { ...emptyOverview, runs: [failed] } })
+    expect(html).toContain('aria-label="查看 日报"')
+    expect(html).toContain('aria-label="重试 日报"')
+    expect(html).not.toContain('重试可能再次扣费')
+  })
+
   it('warns before sending again but not before the first send or just viewing', () => {
     const failed = { ...sampleOverview.runs[0], title: '日报', status: 'failed', failureReason: 'network', resume: 'retry' } as const
     const retry = render({ overview: { ...emptyOverview, runs: [failed] } })

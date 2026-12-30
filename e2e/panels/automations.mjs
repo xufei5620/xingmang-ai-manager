@@ -575,6 +575,27 @@ export default function register({ check, open, visit }) {
     await page.getByRole('dialog').getByText('版本更新').first().waitFor()
   }))
 
+  check('only retries with a possible earlier charge carry a warning', (shared) => withHost(shared, async (page, entry) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.evaluate(async () => {
+      const { sampleOverview } = await import('/xingmang/panels/fixtures/automations.ts')
+      const runs = ['首次余额不足', '未转发', '已转发'].map((title, index) => ({
+        ...sampleOverview.runs[0], title, runId: String(index), conversationId: String(index), requestCount: 1,
+        status: 'failed', failureReason: index === 0 ? 'insufficient-balance' : 'network', resume: 'retry', mayHaveCharged: index === 2,
+      }))
+      window.xingmangUi.domains.forSession(1).automations.getOverview = async () => ({ ok: true, data: { ...sampleOverview, runs } })
+    })
+    await entry.click()
+    for (const title of ['首次余额不足', '未转发', '已转发']) {
+      const row = page.locator('.automations-run', { hasText: title })
+      await row.waitFor()
+      assert.deepEqual(await row.getByRole('button').allInnerTexts(), ['查看', '重试'])
+      const retry = row.getByRole('button', { name: '重试 ' + title })
+      assert.equal(await row.getByText('重试可能再次扣费', { exact: true }).count(), title === '已转发' ? 1 : 0)
+      assert.equal(await retry.getAttribute('aria-describedby') !== null, title === '已转发')
+    }
+  }))
+
   check('viewing a failed run opens its own conversation without retrying at the smallest size', (shared) => withHost(shared, async (page, entry) => {
     await page.setViewportSize({ width: 960, height: 560 })
     await page.evaluate(async () => {

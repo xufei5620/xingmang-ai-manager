@@ -117,8 +117,10 @@ export interface AutomationRunView {
   readonly conversationId: string | null
   /** 这一次用的文件夹。 */
   readonly folderName: string | null
-  /** 向 AI 发了几次。客户每点一次「继续」加一，每次都另外计费。 */
+  /** 交给工具的次数，包含工具接单后才被拒绝的请求。 */
   readonly requestCount: number
+  /** 这次执行中至少一次可能已扣费。旧版未提供时按请求次数保守提醒。 */
+  readonly mayHaveCharged?: boolean
   /** 停下之前做过事给「继续」，什么都没做过给「重试」，不能接着做为 null。 */
   readonly resume: 'continue' | 'retry' | null
   /** 等客户批准的那一项，「拒绝」时带回来。 */

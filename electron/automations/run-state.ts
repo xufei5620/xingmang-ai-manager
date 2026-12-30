@@ -178,15 +178,20 @@ export function settleTurn(
   if (receipt.stillOpen !== false || (receipt.type === 'stopped' && sendUncertain)) {
     return markUnconfirmed(state, run.runId, endedAt, sendUncertain)
   }
+  // 只扣除本轮确认未计费的一次。客户在对话里接着聊时沿用已结算的编号，不能再扣一次。
+  const unsettled = run.settledRequestId !== receipt.clientRequestId && (run.unbilledCount ?? 0) < run.sentCount
+  const refused = receipt.type === 'failed' && receipt.reason === 'insufficient-balance' && !run.hasProgress
+  const unbilled = unsettled && !sendUncertain && !receipt.hasProgress && (receipt.requestSent === false || refused)
+    ? { unbilledCount: (run.unbilledCount ?? 0) + 1 } : {}
   if (receipt.type === 'failed') {
     const next = replaceRun(state, run.runId, (item) => ({
-      ...item, hasProgress: item.hasProgress || !!receipt.hasProgress, sendUncertain: sendUncertain ? true : undefined,
+      ...item, ...unbilled, hasProgress: item.hasProgress || !!receipt.hasProgress, sendUncertain: sendUncertain ? true : undefined,
     }))
     return failRun(next, run.runId, receipt.reason, endedAt)
   }
   const pause = state.tasks.find((task) => task.taskId === run.taskId && task.pause?.runId === run.runId)?.pause
   return replaceRun(correctFailures(state, run, false), run.runId, (original) => {
-    const item = { ...original, settledRequestId: receipt.clientRequestId }
+    const item = { ...original, ...unbilled, settledRequestId: receipt.clientRequestId }
     // 计划的原因可能来自上一次尝试。手动继续后再停止，不是又超时或又有问题要答。
     if (run.pauseReason === 'ran-too-long') {
       return { ...item, status: 'paused', pauseReason: 'ran-too-long', hasProgress: true, pendingUpdateFrom: undefined, endedAt }
@@ -250,6 +255,11 @@ export function reopenRun(run: StoredRun, endedAt: string, currentVersion?: stri
       hasProgress: true, pendingUpdateFrom: undefined, updateInterrupted: undefined, sendUncertain: true,
     }
   }
+  // 旧记录只留下最后一次的原因。只有这一条请求且收到了它的回执，才能从余额不足推断整次都没扣费。
+  if ((run.status === 'failed' || run.status === 'paused') && run.failureReason === 'insufficient-balance'
+    && run.unbilledCount === undefined && run.sentCount === 1 && run.requestIds.length === 1 && !run.hasProgress && !run.sendUncertain) {
+    return { ...run, unbilledCount: 1 }
+  }
   if (run.status === 'stopped' && run.pendingUpdateFrom !== undefined) {
     return {
       ...run, pendingUpdateFrom: undefined,
@@ -310,6 +320,7 @@ export function toRunView(run: StoredRun): AutomationRunView {
     conversationId: run.conversationId,
     folderName: run.folderName,
     requestCount: run.sentCount,
+    mayHaveCharged: run.sentCount > (run.unbilledCount ?? 0),
     resume: resolveResume(run),
     pendingRequestId: run.pendingRequestId,
     pendingChange: run.pendingRequestId === null ? null : run.pendingChange ?? null,

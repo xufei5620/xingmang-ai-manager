@@ -66,6 +66,8 @@ interface AutomationTurnEnd {
   readonly clientRequestId?: string
   /** 出过字、做过事。客户再点时是接着做，不从头来。 */
   readonly hasProgress?: boolean
+  /** 工具接单不等于请求已经转发。缺少回执时不能当作没有发出。 */
+  readonly requestSent?: boolean
   /** 没能确认工具已经关掉：可能还在写文件、还在扣费。 */
   readonly stillOpen?: boolean
 }
