@@ -26,6 +26,7 @@ export interface CodeSessionState {
   readonly workspaceError?: string
   readonly snapshot: CodeWorkbenchSnapshot
   readonly addingTask: boolean
+  readonly removingTasks: ReadonlySet<string>
   /** 这次打开以后摆过的。没有的照存着的那一份。 */
   readonly layouts: Readonly<Record<string, CodeWorkspaceState>>
   readonly changes: Readonly<Record<string, ChangesState>>
@@ -44,7 +45,7 @@ export interface CodeSessionOptions {
 
 export const emptyCodeState: CodeSessionState = {
   status: 'loading', snapshot: { projects: [], tasks: [] }, layouts: {}, changes: {}, opened: {}, assigning: new Set(),
-  addingTask: false,
+  addingTask: false, removingTasks: new Set(),
 }
 
 const unfinishedMessage = '操作未完成，请重试'
@@ -408,6 +409,7 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
         forgetOpening(started.pending)
         connection = null
         additions.reset()
+        if (store.getState().removingTasks.size) update({ removingTasks: new Set() })
         folders.reset()
         assignments.reset()
         clearChanges()
@@ -500,14 +502,45 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     },
 
     async setTaskDone(taskId: string, done: boolean): Promise<void> {
+      if (store.getState().removingTasks.has(taskId)) return
       take(await ask((coding) => coding.setTaskDone({ taskId, done })))
+    },
+
+    async removeTasks(input: Parameters<CodingApi['removeTasks']>[0], signal?: AbortSignal) {
+      const current = connection
+      const { snapshot, assigning, removingTasks } = store.getState()
+      if (!current || signal?.aborted || removingTasks.size) return undefined
+      // 与任务页一样，已移出列表的项目不参与清理。主程序在真正保存前还会再核对。
+      const visible = new Set(snapshot.projects.map(({ projectId }) => projectId))
+      const selected = snapshot.tasks.filter((task) => visible.has(task.projectId) && (
+        'taskId' in input ? task.taskId === input.taskId : task.state === 'done'
+      ))
+      if (!selected.length || selected.some((task) => task.assigningTo || assigning.has(task.taskId))) return undefined
+      update({ removingTasks: new Set(selected.map(({ taskId }) => taskId)) })
+      const reply = await ask((coding) => coding.removeTasks(input))
+      if (current !== connection) return undefined
+      update({ removingTasks: new Set() })
+      if (signal?.aborted) return undefined
+      const result = take(reply)
+      if (!result?.removed) return undefined
+      let used = false
+      return {
+        removed: result.removed,
+        async undo(undoSignal?: AbortSignal) {
+          // 提示可以留到别的页面。只用当时那次登录的接口，绝不把撤销编号交给后来的人。
+          if (used || undoSignal?.aborted || (connection && connection !== current)) return
+          used = true
+          const restored = await ask(() => current.api.restoreTasks({ undoId: result.undoId }), current.api)
+          if (!undoSignal?.aborted && (!connection || connection === current)) take(restored)
+        },
+      }
     },
 
     /** 开一段新对话，把任务写进输入框。发不发由客户定。 */
     async assignTask(taskId: string, providerId: CodeWorkbenchProviderId): Promise<string | undefined> {
       const task = store.getState().snapshot.tasks.find((entry) => entry.taskId === taskId)
       const current = connection
-      if (!current || task?.state !== 'todo' || task.assigningTo) return undefined
+      if (!current || task?.state !== 'todo' || task.assigningTo || store.getState().removingTasks.has(taskId)) return undefined
       // 从菜单点下到草稿打开，离开任务页再回来也算同一次。
       const result = await assignments.run<{ ok: true; projectId: string }>(taskId, async () => {
         // 主程序可能先把已绑定的对话通知给新页面，随后才把指派结果交回旧页面。

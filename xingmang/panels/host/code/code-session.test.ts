@@ -46,6 +46,8 @@ function createFixture(snapshot: CodeWorkbenchSnapshot = { projects: [project('s
     listChanges: vi.fn(async (): Promise<ReturnType<typeof ok<CodeWorkbenchChanges>>> => ok({ status: 'ready', truncated: false, files: [{ changeId: 'c1', name: 'a.txt', kind: 'modified', added: 1, removed: 0, lines: [], viewed: false }] })),
     setChangeViewed: vi.fn(async ({ viewed }: { readonly viewed: boolean }) => ok({ viewed })),
     addTask: vi.fn<CodingApi['addTask']>(async () => refused('SAVE_FAILED', '保存失败')),
+    removeTasks: vi.fn<CodingApi['removeTasks']>(async () => ok({ removed: 1, undoId: 'undo-1' })),
+    restoreTasks: vi.fn<CodingApi['restoreTasks']>(async () => ok({ restored: 1 })),
     setTaskDone: vi.fn(async () => refused('SAVE_FAILED', '保存失败')),
     assignTask: vi.fn(async () => ok({ projectId: 'shop', conversationId: 'fresh' })),
     subscribe: vi.fn((listener: typeof emit) => { emit = listener; return unsubscribe }),
@@ -1040,6 +1042,121 @@ describe('coding page session', () => {
     expect(notify).toHaveBeenCalledExactlyOnceWith('保存失败')
     vi.mocked(api.addTask).mockResolvedValueOnce(ok({ taskId: 't1', projectId: 'shop', title: '改首页颜色', state: 'todo' as const, updatedAt: time }))
     expect(await session.addTask('shop', '改首页颜色')).toBe(true)
+  })
+
+  it('removes a task once, respects workspace events and undoes only that operation after leaving', async () => {
+    const task = { taskId: 't1', projectId: 'shop', title: '改首页', state: 'todo' as const, updatedAt: time }
+    const projects = [project('shop')]
+    const { session, api, emit, notify } = createFixture({ projects, tasks: [task] })
+    const disconnect = session.connect(api)
+    await settle()
+    const first = session.removeTasks({ taskId: 't1' })
+    expect(session.getState().removingTasks.has('t1')).toBe(true)
+    const again = session.removeTasks({ taskId: 't1' })
+    const assigning = session.assignTask('t1', 'claude')
+    const done = session.setTaskDone('t1', true)
+    emit({ projects, tasks: [] })
+    const result = await first
+    expect(await again).toBeUndefined()
+    expect(await assigning).toBeUndefined()
+    expect(api.assignTask).not.toHaveBeenCalled()
+    await done
+    expect(api.setTaskDone).not.toHaveBeenCalled()
+    expect(api.removeTasks).toHaveBeenCalledExactlyOnceWith({ taskId: 't1' })
+    expect(session.getState().removingTasks.size).toBe(0)
+    expect(session.getState().snapshot.tasks).toEqual([])
+    expect(result?.removed).toBe(1)
+    disconnect()
+    await Promise.all([result?.undo(), result?.undo()])
+    expect(api.restoreTasks).toHaveBeenCalledExactlyOnceWith({ undoId: 'undo-1' })
+    expect(notify).not.toHaveBeenCalled()
+  })
+
+  it('clears only visible completed tasks, reports the saved count and explains an undo failure', async () => {
+    const task = { taskId: 'a', projectId: 'shop', title: '改首页', state: 'done' as const, updatedAt: time }
+    const projects = [project('shop')]
+    const hidden = { ...task, taskId: 'hidden', projectId: 'removed' }
+    const { session, api, emit, notify } = createFixture({ projects, tasks: [hidden] })
+    session.connect(api)
+    await settle()
+    expect(await session.removeTasks({ completed: true })).toBeUndefined()
+    expect(await session.removeTasks({ taskId: 'hidden' })).toBeUndefined()
+    emit({ projects, tasks: [task, { ...task, taskId: 'b' }, { ...task, taskId: 'c', state: 'running' }, hidden] })
+    vi.mocked(api.removeTasks).mockResolvedValueOnce(ok({ removed: 2, undoId: 'batch' }))
+    const running = session.removeTasks({ completed: true })
+    expect(session.getState().removingTasks).toEqual(new Set(['a', 'b']))
+    const result = await running
+    expect(api.removeTasks).toHaveBeenCalledExactlyOnceWith({ completed: true })
+    expect(result?.removed).toBe(2)
+    vi.mocked(api.restoreTasks).mockResolvedValueOnce(refused('SAVE_FAILED', '任务恢复失败'))
+    await result?.undo()
+    expect(api.restoreTasks).toHaveBeenCalledExactlyOnceWith({ undoId: 'batch' })
+    expect(notify).toHaveBeenCalledExactlyOnceWith('任务恢复失败')
+  })
+
+  it('blocks removal during local and remotely reported assignment and allows retry after failure', async () => {
+    const task = { taskId: 'a', projectId: 'shop', title: '改首页', state: 'todo' as const, updatedAt: time }
+    const projects = [project('shop')]
+    const { session, api, emit, notify } = createFixture({ projects, tasks: [task] })
+    session.connect(api)
+    await settle()
+    const assigning = session.assignTask('a', 'codex')
+    expect(await session.removeTasks({ taskId: 'a' })).toBeUndefined()
+    await assigning
+    emit({ projects, tasks: [{ ...task, assigningTo: 'claude', state: 'done' }] })
+    expect(await session.removeTasks({ taskId: 'a' })).toBeUndefined()
+    expect(await session.removeTasks({ completed: true })).toBeUndefined()
+    expect(api.removeTasks).not.toHaveBeenCalled()
+    emit({ projects, tasks: [task] })
+    vi.mocked(api.removeTasks).mockResolvedValueOnce(refused('SAVE_FAILED', '没能删除任务'))
+    expect(await session.removeTasks({ taskId: 'a' })).toBeUndefined()
+    expect(notify).toHaveBeenCalledExactlyOnceWith('没能删除任务')
+    expect(await session.removeTasks({ taskId: 'a' })).toBeDefined()
+  })
+
+  it('discards a late removal and never sends an old undo to a new sign-in', async () => {
+    const task = { taskId: 'a', projectId: 'shop', title: '改首页', state: 'todo' as const, updatedAt: time }
+    const { session, api, notify } = createFixture({ projects: [project('shop')], tasks: [task] })
+    const disconnect = session.connect(api)
+    await settle()
+    const saved = await session.removeTasks({ taskId: 'a' })
+    const hold = holdReply()
+    vi.mocked(api.removeTasks).mockImplementationOnce(async () => {
+      await hold.waiting
+      return ok({ removed: 1, undoId: 'late' })
+    })
+    const old = session.removeTasks({ taskId: 'a' })
+    disconnect()
+    const next = createFixture()
+    session.connect(next.api)
+    hold.release()
+    expect(await old).toBeUndefined()
+    await saved?.undo()
+    expect(api.restoreTasks).not.toHaveBeenCalled()
+    expect(next.api.restoreTasks).not.toHaveBeenCalled()
+    expect(session.getState().removingTasks.size).toBe(0)
+    expect(notify).not.toHaveBeenCalled()
+  })
+
+  it('ignores a late failure when the login ends before the page unmounts', async () => {
+    const task = { taskId: 'a', projectId: 'shop', title: '改首页', state: 'todo' as const, updatedAt: time }
+    const { session, api, notify } = createFixture({ projects: [project('shop')], tasks: [task] })
+    session.connect(api)
+    await settle()
+    const removal = new AbortController()
+    vi.mocked(api.removeTasks).mockRejectedValueOnce(new Error('internal'))
+    const failed = session.removeTasks({ taskId: 'a' }, removal.signal)
+    removal.abort()
+    expect(await failed).toBeUndefined()
+    expect(session.getState().removingTasks.size).toBe(0)
+    const saved = await session.removeTasks({ taskId: 'a' })
+    const restore = new AbortController()
+    vi.mocked(api.restoreTasks).mockResolvedValueOnce(refused('SAVE_FAILED', '任务恢复失败'))
+    const restoring = saved?.undo(restore.signal)
+    restore.abort()
+    await restoring
+    expect(api.restoreTasks).toHaveBeenCalledOnce()
+    expect(notify).not.toHaveBeenCalled()
   })
 
   it('takes a removal back with the windows as they were, also after the page was left', async () => {
