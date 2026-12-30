@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { actionTimeoutMs } from '../harness.mjs'
 
-function installModelsHost() {
+function installModelsHost(desktopUpdates = false) {
   const setup = import('/xingmang/panels/host/fake-bridge.ts')
   const ok = (data) => ({ ok: true, data })
   const service = (methods) => new Proxy({ subscribe: () => () => undefined, ...methods }, {
@@ -11,11 +11,15 @@ function installModelsHost() {
   const agents = service({
     getSnapshot: async () => ok({
       accountLabel: '星芒账号',
-      tools: ['codex', 'claude'].map((id) => ({
-        id, status: { kind: 'installed', version: '1.0', updateVersion: null },
+      tools: (desktopUpdates ? ['deepseek-desktop', 'codex-desktop', 'claude-desktop', 'workbuddy'] : ['codex', 'claude']).map((id) => ({
+        id, status: { kind: 'installed', version: '1.0', updateVersion: ['codex-desktop', 'claude-desktop'].includes(id) ? '1.1' : null },
         sources: ['account', 'official'], source: 'account', modelId: id + '-current',
       })),
     }),
+    update: async ({ toolId }) => {
+      window.updatedTool = toolId
+      return ok({ noChange: true })
+    },
     listModels: ({ toolId }) => new Promise((resolve, reject) => window.modelReads.push({ toolId, resolve, reject })),
   })
   window.xingmangUi = {
@@ -29,6 +33,35 @@ function installModelsHost() {
 
 export default function register({ check, open, visit }) {
   const openAgents = (scenario) => open(scenario, '.agents-page')
+
+  check('desktop update buttons reach the right tool without opening management', async (shared) => {
+    await openAgents('AI智能体')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      page.setDefaultTimeout(actionTimeoutMs)
+      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.addInitScript(installModelsHost, true)
+      await visit(page, '/xingmang/panels/host/index.html', '.composer')
+      await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+      for (const id of ['codex-desktop', 'claude-desktop']) {
+        const card = page.locator(`[data-tool="${id}"]`)
+        await card.getByTitle('管理').waitFor()
+        const update = card.getByRole('button', { name: '更新', exact: true })
+        assert.equal(await update.count(), 1)
+        await update.click()
+        assert.equal(await page.evaluate(() => window.updatedTool), id)
+        assert.equal(await page.getByRole('dialog').count(), 0)
+      }
+      assert.equal(await page.locator('.agents-desktop .agents-update').count(), 2)
+      for (const width of [960, 1210, 1440]) {
+        await page.setViewportSize({ width, height: 560 })
+        assert.equal(await page.locator('.agents-page .xm-scroll-view').evaluate((view) => view.scrollWidth - view.clientWidth), 0)
+      }
+    } finally {
+      await page.close()
+    }
+  })
 
   check('agent model list failures keep the selection, retry in place and ignore late replies', async (shared) => {
     await openAgents('AI智能体')

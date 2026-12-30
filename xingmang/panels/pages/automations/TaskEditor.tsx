@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { AutomationAiOption, AutomationFolder, AutomationTaskDraft } from '../../../core/automation-contract'
+import type { AutomationAiOption, AutomationFolder, AutomationRunView, AutomationTaskDraft } from '../../../core/automation-contract'
 import newTaskImage from '../../assets/automations/new-task.webp'
 import type { DesktopPlatform } from '../../app/types'
 import { classNames } from '../../ui/class-names'
@@ -10,7 +10,7 @@ import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { SettingsSubdialog } from '../settings/SettingsSubdialog'
-import { changeFrequency, describeWaiting, findAi, findDraftProblem, findToolProblem, frequencyOptions, resolveAiLogo, shiftDay, shiftTime, showTime, weekdays } from './automation-state'
+import { changeFrequency, describeTrial, describeWaiting, findAi, findDraftProblem, findToolProblem, frequencyOptions, isUnderway, resolveAiLogo, shiftDay, shiftTime, showTime, weekdays } from './automation-state'
 import { findTemplate } from './templates'
 
 /** 对应主进程接口里的长度上限。 */
@@ -41,6 +41,9 @@ export interface TaskEditorProps {
   onClear(): void
   onRemove(): void
   onTry(): void
+  trial?: AutomationRunView
+  trialError?: string
+  onStop(runId: string): void
   onSave(): void
   onNotify(message: { text: string }): void
   onClose(): void
@@ -119,6 +122,18 @@ function AiPicker({ options, providerId, onSelect, busy, onOpenAgents }: AiPicke
         </Popover>
       )}
     </>
+  )
+}
+
+function TrialStatus({ run, busy, onStop }: { run: AutomationRunView; busy: boolean; onStop(runId: string): void }) {
+  const { icon, tone, label } = describeTrial(run)
+  return (
+    <div className="automations-trial" aria-live="polite">
+      <span className={`automations-tone-${tone}`}><Icon name={icon} size={16} /></span>
+      <span className="automations-trial-result">{label}</span>
+      {run.costLabel && <span className="automations-trial-cost">{run.costLabel}</span>}
+      {isUnderway(run) && <Button small disabled={busy} onClick={() => onStop(run.runId)}>停止</Button>}
+    </div>
   )
 }
 
@@ -223,6 +238,8 @@ export function TaskEditor(props: TaskEditorProps) {
         </div>
       </div>
       <div className="automations-editor-actions">
+        {props.trial && <TrialStatus run={props.trial} busy={busy} onStop={props.onStop} />}
+        {props.trialError && <div className="automations-trial" role="alert"><span className="automations-trial-result">{props.trialError}</span></div>}
         {submitted && toolProblem && (
           <div className="automations-install" role="status">
             <span>{toolProblem.text}</span>

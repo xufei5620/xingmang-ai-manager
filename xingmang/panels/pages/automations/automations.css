@@ -106,6 +106,9 @@
 .automations-option small { display: block; font-size: 13px; color: var(--ink-3); }
 /* 窗口矮、内容要滚时，保存一直看得见 */
 .automations-editor-actions { position: sticky; bottom: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 26px 30px; background: linear-gradient(transparent, var(--card) 14px); }
+.automations-trial { flex-basis: 100%; min-width: 0; display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.automations-trial-result { flex: 1; max-height: 3lh; overflow: hidden auto; overflow-wrap: anywhere; }
+.automations-trial-cost { color: var(--ink-2); }
 .automations-install { flex-basis: 100%; display: flex; align-items: center; gap: 12px; color: var(--ink-2); font-size: 14px; }
 .automations-install > span { flex: 1; white-space: pre-line; overflow-wrap: anywhere; }
 .automations-install > button { flex: none; min-height: 32px; }

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
-import type { AutomationDomainService, AutomationOverview, AutomationTaskDraft } from '../../../core/automation-contract'
+import type { AutomationDomainService, AutomationOverview } from '../../../core/automation-contract'
 import { AutomationsPage as AutomationsView } from '../../pages/automations/AutomationsPage'
-import type { AutomationLoadError, AutomationNeed } from '../../pages/automations/types'
+import type { AutomationLoadError, AutomationNeed, UnfinishedTask } from '../../pages/automations/types'
 import type { UiDomainApi } from '../bridge'
 import { defineHostPage, type HostPageProps } from './define'
 
@@ -17,7 +17,7 @@ const clockMs = 30_000
 const slowReadMs = 5_000
 
 // 认人，不认哪一次登录：换一页、续上登录都还在，换了人就是另一份，不会看到上一个人写的。
-const drafts = new WeakMap<object, AutomationTaskDraft>()
+const drafts = new WeakMap<object, UnfinishedTask>()
 const toldRestored = new WeakSet<object>()
 
 /** 先听着再去读，读的时候变过的以听到的为准，旧的不会盖住新的。 */
@@ -100,7 +100,7 @@ function AutomationsHostPage({ domains, accountScope, platform, openFeatures, sh
   }, setLoadError, true), [api, accountScope, attempt, showToast])
 
   // 这一页正在被换掉时也会来，那时改状态没用了，所以先存好。
-  function keepDraft(draft: AutomationTaskDraft | null): void {
+  function keepDraft(draft: UnfinishedTask | null): void {
     if (draft) drafts.set(accountScope, draft)
     else drafts.delete(accountScope)
     setUnfinished(draft)

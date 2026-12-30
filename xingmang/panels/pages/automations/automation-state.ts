@@ -1,6 +1,7 @@
 import type {
   AutomationAiOption,
   AutomationFailureReason,
+  AutomationFolder,
   AutomationOverview,
   AutomationPendingChange,
   AutomationRunView,
@@ -13,7 +14,7 @@ import type { DesktopPlatform } from '../../app/types'
 import type { IconName } from '../../ui/Icon'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
 import type { AutomationTemplate } from './templates'
-import type { AutomationNeed } from './types'
+import type { AutomationNeed, UnfinishedTask } from './types'
 
 export type Weekday = 1 | 2 | 3 | 4 | 5 | 6 | 7
 export type Frequency = AutomationSchedule['frequency']
@@ -163,6 +164,27 @@ export function describeRun(run: AutomationRunView, attention?: AutomationRunVie
   }
 }
 
+/** 回执和执行记录谁都可能先到。停止回执到了，不能再用上一份「进行中」盖回去。 */
+export function latestTrial(accepted: AutomationRunView | undefined, runs: readonly AutomationRunView[]): AutomationRunView | undefined {
+  if (!accepted) return undefined
+  const listed = runs.find((run) => run.runId === accepted.runId)
+  if (!listed || listed.requestCount < accepted.requestCount) return accepted
+  if (listed.requestCount === accepted.requestCount && !isUnderway(accepted) && isUnderway(listed)) return accepted
+  return listed
+}
+
+export function describeTrial(run: AutomationRunView): RunLook {
+  const look = describeRun(run)
+  if (isTrialTimeout(run)) return look
+  switch (run.status) {
+    case 'running': return { ...look, label: '试运行中' }
+    case 'completed': return { ...look, label: run.summary ? `试运行已完成，${run.summary}` : '试运行已完成' }
+    case 'failed': return { ...look, label: look.label === '未完成' ? '试运行未完成' : `试运行未完成，${look.label}` }
+    case 'stopped': return { ...look, label: run.updateInterrupted ? '软件更新没装完，试运行已停止' : '试运行已停止' }
+    default: return { ...look, label: `试运行${look.detail ?? look.label}` }
+  }
+}
+
 /** 叫停以后写给客户的话。没确认停下的，AI 可能还在做、还在扣费，不能写「已停止」。 */
 export function describeStop(run: AutomationRunView): string {
   return run.status === 'completed' ? '已完成' : describeRun(run).label
@@ -278,6 +300,7 @@ export function draftFromTask(task: AutomationTaskView): AutomationTaskDraft {
 
 export interface NewTaskEntry {
   draft: AutomationTaskDraft
+  folder?: AutomationFolder | null
   /** 刚打开时的样子。 */
   opened: AutomationTaskDraft
   /** 接着上次没填完的那份填。 */
@@ -286,9 +309,10 @@ export interface NewTaskEntry {
 
 /**
  * 关掉新建窗口以后，下次「新建任务」接着填哪一份。从推荐任务打开、什么都没改的，不动原来留着的。
- * 文件夹的编号下次打开时可能已经失效，名字也没存，所以不留。
+ * 只有编号和眼前的文件夹对得上才留。下次试运行或创建时由主进程重新核实。
  */
-export function keepUnfinished(kept: AutomationTaskDraft | null, { draft, opened, restored }: NewTaskEntry): AutomationTaskDraft | null {
+export function keepUnfinished(kept: UnfinishedTask | null, { draft, folder, opened, restored }: NewTaskEntry): UnfinishedTask | null {
+  if (folder && folder.folderId === draft.folderId) return { ...draft, folder }
   const left = { ...draft, folderId: null }
   const empty = !draft.title.trim() && !draft.content.trim()
   if (restored) return empty ? null : left

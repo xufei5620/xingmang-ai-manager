@@ -301,6 +301,29 @@ export default function register({ check, open, visit }) {
     await page.getByRole('status').getByText('已停止').waitFor()
   })
 
+  check('a trial can still be stopped in the editor after the cancel toast fades', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await openPage()
+    await page.getByRole('button', { name: '新建任务', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '新建任务' })
+    const content = dialog.getByRole('textbox', { name: '任务内容' })
+    await content.fill('核对发票')
+    await dialog.getByRole('button', { name: '试运行' }).click()
+    const toast = page.locator('.xm-toast', { hasText: '正在试运行' })
+    await toast.waitFor()
+    await content.fill('核对本周发票')
+    await toast.waitFor({ state: 'detached' })
+    const stop = dialog.getByRole('button', { name: '停止', exact: true })
+    assert.equal(await stop.count(), 1)
+    const box = await stop.boundingBox()
+    assert.ok(box.y >= 0 && box.y + box.height <= 560)
+    await stop.click()
+    await dialog.getByText(/试运行已停止/).waitFor()
+    assert.equal(await stop.count(), 0)
+    assert.equal(await content.inputValue(), '核对本周发票')
+    assert.match(await page.locator('.automations-run').first().innerText(), /核对发票.*已停止/s)
+  })
+
   check('clicking try out again and again runs it once and keeps saying it is running', async (page) => {
     await openPage()
     const runs = page.locator('.automations-run')
@@ -392,6 +415,60 @@ export default function register({ check, open, visit }) {
       const box = await dialog.getByRole('button', { name, exact: true }).boundingBox()
       assert.ok(box.y >= 0 && box.y + box.height <= 560, name)
     }
+  }, 'macos'))
+
+  check('a reopened new task uses its original folder and shows the result of just its own trial', (shared) => withHost(shared, async (page, entry) => {
+    await page.evaluate(async () => {
+      const { sampleOverview } = await import('/xingmang/panels/fixtures/automations.ts')
+      const api = window.xingmangUi.domains.forSession(1).automations
+      window.newFolder = { folderId: 'chosen-folder', displayName: '本周订单' }
+      const trial = { ...sampleOverview.runs[0], taskId: null, runId: 'this-trial', trigger: 'trial', status: 'running', summary: '' }
+      api.subscribe = (listener) => {
+        window.finishTrial = () => listener({
+          type: 'overview-changed',
+          overview: { ...sampleOverview, runs: [
+            { ...trial, runId: 'another-trial', status: 'completed', summary: '别的任务' },
+            { ...trial, status: 'completed', summary: '已整理十份订单' },
+          ] },
+        })
+        return () => {}
+      }
+      api.tryTask = async ({ draft }) => {
+        window.trialDraft = draft
+        return { ok: true, data: trial }
+      }
+    })
+    await entry.click()
+    const open = page.getByRole('button', { name: '新建任务', exact: true })
+    const dialog = page.getByRole('dialog', { name: '新建任务' })
+    await open.click()
+    await dialog.getByRole('textbox', { name: '任务内容' }).fill('整理订单')
+    await dialog.getByRole('button', { name: '选择文件夹' }).click()
+    await dialog.getByText('本周订单').waitFor()
+    await page.keyboard.press('Escape')
+    await open.click()
+    await dialog.getByText('已恢复未完成的内容').waitFor()
+    assert.equal(await dialog.getByText('本周订单').count(), 1)
+    await dialog.getByRole('button', { name: '试运行' }).click()
+    const stop = dialog.getByRole('button', { name: '停止', exact: true })
+    await stop.waitFor()
+    const draft = await page.evaluate(() => window.trialDraft)
+    assert.equal(draft.folderId, 'chosen-folder')
+    assert.equal('folder' in draft, false)
+    await page.evaluate(() => window.finishTrial())
+    await dialog.getByText(/已整理十份订单/).waitFor()
+    assert.doesNotMatch(await dialog.innerText(), /别的任务/)
+    assert.equal(await stop.count(), 0)
+    // 重开后目录可能已被移走。第二次没能运行，不能还把上次的成功留在这里。
+    await page.evaluate(() => {
+      window.xingmangUi.domains.forSession(1).automations.tryTask = async () => ({
+        ok: false, error: { code: 'INVALID_INPUT', customerMessage: '文件夹找不到了，请重新选择。', retryable: false },
+      })
+    })
+    await dialog.getByRole('button', { name: '试运行' }).click()
+    await page.locator('.xm-toast', { hasText: '文件夹找不到了' }).waitFor()
+    assert.match(await dialog.innerText(), /文件夹找不到了/)
+    assert.doesNotMatch(await dialog.innerText(), /已整理十份订单/)
   }, 'macos'))
 
   check('a missing automation folder can be rebound without losing the task or falling back to a default folder', (shared) => withHost(shared, async (page, entry) => {
@@ -643,12 +720,17 @@ export default function register({ check, open, visit }) {
       await page.locator('.automations').waitFor({ state: 'detached' })
     }
     await openNew()
+    await page.evaluate(() => { window.newFolder = { folderId: 'orders', displayName: '昨天的订单目录' } })
+    await page.getByRole('button', { name: '选择文件夹' }).click()
+    const selected = page.getByRole('dialog').getByText('昨天的订单目录')
+    await selected.waitFor()
     await text.fill('整理昨天的订单')
     await close()
     await goHome()
     await page.evaluate(() => { window.signInAs(7, 2) })
     await openNew()
     assert.equal(await text.inputValue(), '整理昨天的订单')
+    assert.equal(await selected.count(), 1)
 
     // 填写窗口开着时过期，去登录页那边登回来，整页换过一次。
     await text.fill('整理昨天和今天的订单')
@@ -658,10 +740,12 @@ export default function register({ check, open, visit }) {
     await page.evaluate(() => { window.signInAs(7, 3) })
     await openNew()
     assert.equal(await text.inputValue(), '整理昨天和今天的订单')
+    assert.equal(await selected.count(), 1)
 
     await close()
     await page.evaluate(() => { window.signInAs(8, 4) })
     await openNew()
+    assert.equal(await selected.count(), 0)
     assert.equal(await text.inputValue(), '')
     await close()
     await page.evaluate(() => { window.signInAs(7, 5) })

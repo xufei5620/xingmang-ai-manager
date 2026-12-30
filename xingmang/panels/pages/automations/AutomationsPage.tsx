@@ -20,6 +20,7 @@ import {
   draftFromTemplate,
   isUnderway,
   keepUnfinished,
+  latestTrial,
   resolveTaskLook,
   runActions,
   showTime,
@@ -32,16 +33,22 @@ import { SettingsSubdialog } from '../settings/SettingsSubdialog'
 import './automations.css'
 import { TaskEditor } from './TaskEditor'
 import { automationTemplates, findTemplate, templateGroups, type AutomationTemplate, type TemplateGroup } from './templates'
-import type { AutomationsPageProps } from './types'
+import type { AutomationsPageProps, UnfinishedTask } from './types'
 
 interface EditorState extends NewTaskEntry {
   /** 新建为 null。 */
   task: AutomationTaskView | null
   folder: AutomationFolder | null
+  trial?: AutomationRunView
+  trialError?: string
 }
 
-function startEditor(task: AutomationTaskView | null, draft: AutomationTaskDraft, restored = false): EditorState {
-  return { task, draft, opened: draft, folder: task?.folder ?? null, restored }
+function startEditor(task: AutomationTaskView | null, { folder, ...draft }: UnfinishedTask, restored = false): EditorState {
+  return { task, draft, opened: draft, folder: task?.folder ?? folder ?? null, restored }
+}
+
+function trialKey({ task, draft }: EditorState): string {
+  return `try:${task?.taskId ?? ''}:${JSON.stringify(draft)}`
 }
 
 interface TaskCardProps {
@@ -193,7 +200,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
   const leaveEditor = useLeaveGuard()
   useUnsavedText('自动任务', changed)
   /** 收下的那一次试运行，按上面同一件事记着。 */
-  const trials = useRef(new Map<string, string>())
+  const trials = useRef(new Map<string, AutomationRunView>())
   const trialNotices = useRef(new Map<string, symbol>())
   // 填写窗口开着时整页被换掉（登录过期去了登录页），跟点关闭一样留着。
   const leave = useRef(keepNewTask)
@@ -205,16 +212,24 @@ export function AutomationsPage(props: AutomationsPageProps) {
   }
 
   /** 一次只做一件，连点第二下不算。没做成就把原因写给客户。 */
-  async function perform<TData>(call: () => Promise<{ readonly ok: true; readonly data: TData } | { readonly ok: false; readonly error: { readonly customerMessage: string } }>, onDone?: (data: TData) => void) {
+  async function perform<TData>(
+    call: () => Promise<{ readonly ok: true; readonly data: TData } | { readonly ok: false; readonly error: { readonly customerMessage: string } }>,
+    onDone?: (data: TData) => void,
+    onError?: (text: string) => void,
+  ) {
     if (running.current) return
     running.current = true
     setBusy(true)
+    function failed(text: string) {
+      onError?.(text)
+      onNotify({ text })
+    }
     try {
       const result = await call()
       if (result.ok) onDone?.(result.data)
-      else onNotify({ text: result.error.customerMessage })
+      else failed(result.error.customerMessage)
     } catch {
-      onNotify({ text: '操作未完成，请稍后重试' })
+      failed('操作未完成，请稍后重试')
     } finally {
       running.current = false
       setBusy(false)
@@ -255,19 +270,23 @@ export function AutomationsPage(props: AutomationsPageProps) {
     return runId ? runs.find((run) => run.runId === runId) : undefined
   }
 
+  function openEditor(next: EditorState) {
+    setEditor({ ...next, trial: trials.current.get(trialKey(next)) })
+  }
+
   function openNew() {
-    setEditor(startEditor(null, unfinished ?? createBlankDraft(loaded), unfinished !== null))
+    openEditor(startEditor(null, unfinished ?? createBlankDraft(loaded), unfinished !== null))
   }
 
   function openTask(task: AutomationTaskView) {
-    setEditor(startEditor(task, draftFromTask(task)))
+    openEditor(startEditor(task, draftFromTask(task)))
   }
 
   function openTemplate(template: AutomationTemplate) {
     const existing = tasks.find(({ templateId }) => templateId === template.id)
     if (existing) openTask(existing)
     else if (props.onOpenBotPreset && (template.id === 'news' || template.id === 'tidy')) props.onOpenBotPreset(template.id)
-    else setEditor(startEditor(null, draftFromTemplate(template, loaded)))
+    else openEditor(startEditor(null, draftFromTemplate(template, loaded)))
   }
 
   function changeDraft(change: Partial<AutomationTaskDraft>) {
@@ -333,25 +352,39 @@ export function AutomationsPage(props: AutomationsPageProps) {
   }
 
   function stop(runId: string) {
-    void perform(() => actions.stopRun({ runId }), (run) => onNotify({ text: describeStop(run) }))
+    void perform(() => actions.stopRun({ runId }), (run) => {
+      for (const [key, trial] of trials.current) {
+        if (trial.runId === runId) trials.current.set(key, run)
+      }
+      setEditor((current) => current?.trial?.runId === runId ? { ...current, trial: run } : current)
+      onNotify({ text: describeStop(run) })
+    })
   }
 
-  function tryNow({ task, draft }: EditorState) {
-    const key = `try:${task?.taskId ?? ''}:${JSON.stringify(draft)}`
+  function tryNow(entry: EditorState) {
+    const { task, draft, opened } = entry
+    const key = trialKey(entry)
     // 收下以后编号先留着：还没做完又点，主进程给回同一次，不多跑，也不报错。看见它结束了再点，才是新的一次。
-    const trial = runs.find((run) => run.runId === trials.current.get(key))
+    const trial = latestTrial(trials.current.get(key), runs)
     if (trial && !isUnderway(trial)) forgetTrial(key)
     void perform(() => actions.tryTask({ clientRequestId: requestIdFor(key), taskId: task?.taskId ?? null, draft }), (run) => {
+      // 输入框可以继续写，但关掉再开的另一个窗口不能接走这一次的回话。
+      setEditor((current) => current?.opened === opened ? { ...current, trial: run, trialError: undefined } : current)
       if (!isUnderway(run)) {
         forgetTrial(key)
         onNotify({ text: describeStop(run) })
         return
       }
-      trials.current.set(key, run.runId)
+      trials.current.set(key, run)
       // 还是那一次，提示也只占一个位置，不一条条排着。
       const actionGroup = trialNotices.current.get(run.runId) ?? Symbol()
       trialNotices.current.set(run.runId, actionGroup)
       onNotify({ text: '正在试运行', actionLabel: '取消', actionGroup, onAction: () => stop(run.runId) })
+    }, (trialError) => {
+      // 改了内容再试被拒时，仍在跑的那一次还得能停。
+      const previous = latestTrial(entry.trial, runs)
+      if (previous && isUnderway(previous)) return
+      setEditor((current) => current?.opened === opened ? { ...current, trial: undefined, trialError } : current)
     })
   }
 
@@ -469,6 +502,9 @@ export function AutomationsPage(props: AutomationsPageProps) {
           onClear={() => { props.onUnfinishedChange(null); setEditor(startEditor(null, createBlankDraft(loaded))) }}
           onRemove={() => { if (editor.task) remove(editor.task) }}
           onTry={() => tryNow(editor)}
+          trial={latestTrial(editor.trial, runs)}
+          trialError={editor.trialError}
+          onStop={stop}
           onSave={() => save(editor)}
           onNotify={onNotify}
           onClose={() => leaveEditor(closeEditor)}

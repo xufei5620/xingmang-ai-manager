@@ -50,6 +50,12 @@ function ManageButton({ tool, onOpenTool }: { tool: AgentTool } & Pick<CardActio
   return <IconButton icon="ellipsis" label={`管理 ${tool.name}`} title="管理" onClick={() => onOpenTool(tool.id)} />
 }
 
+function UpdateButton({ tool, onUpdate }: { tool: AgentTool } & Pick<CardActions, 'onUpdate'>) {
+  const { status } = tool
+  if (status.kind !== 'installed' || !status.updateVersion) return null
+  return <Button variant="quiet" className="agents-update" title={`更新到 ${status.updateVersion}`} onClick={() => onUpdate(tool.id)}>更新</Button>
+}
+
 function CancelButton({ tool, onCancel }: { tool: AgentTool } & Pick<CardActions, 'onCancel'>) {
   if (!isBusy(tool.status) || tool.status.uncancellable) return null
   return <IconButton icon="x" iconSize={16} label={`取消安装 ${tool.name}`} title="取消" onClick={() => onCancel(tool.id)} />
@@ -101,7 +107,7 @@ function CommandLineCard({ tool, ...actions }: { tool: AgentTool } & CardActions
         <div className="agents-card-title">
           <b>{tool.name}</b>
           {status.kind === 'installed' && <>
-            {status.updateVersion && <Button variant="quiet" className="agents-update" title={`更新到 ${status.updateVersion}`} onClick={() => actions.onUpdate(tool.id)}>更新</Button>}
+            <UpdateButton tool={tool} onUpdate={actions.onUpdate} />
             <ManageButton tool={tool} onOpenTool={actions.onOpenTool} />
           </>}
         </div>
@@ -117,7 +123,13 @@ function CommandLineCard({ tool, ...actions }: { tool: AgentTool } & CardActions
 function DesktopActions({ tool, ...actions }: { tool: AgentTool } & CardActions) {
   const { status } = tool
   const noticeId = tool.id === 'deepseek-desktop' ? 'agents-deepseek-candidate' : undefined
-  const installed = <><LaunchButtons id={tool.id} onLaunch={actions.onLaunch} /><ManageButton tool={tool} onOpenTool={actions.onOpenTool} /></>
+  const installed = (
+    <>
+      <LaunchButtons id={tool.id} onLaunch={actions.onLaunch} />
+      <UpdateButton tool={tool} onUpdate={actions.onUpdate} />
+      <ManageButton tool={tool} onOpenTool={actions.onOpenTool} />
+    </>
+  )
   switch (status.kind) {
     case 'checking': return null
     case 'unknown': return <Button onClick={() => actions.onRecheck(tool.id)}>重新检测</Button>
