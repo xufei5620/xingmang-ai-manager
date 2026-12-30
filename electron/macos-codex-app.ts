@@ -479,12 +479,14 @@ export async function probeMacosCodexRunning(command: SystemCommandRunner = runS
 
 // 一次只读查询同时认应用和启动时间。多个同名实例时不知道 open 会唤起哪一个，
 // 不能拿其中最老的一份要求客户退出。不是 LaunchServices 启动的也可能没有日期。
+// 系统脚本把 64 位整数交成文字（真机上是 '1'），不转成数字就永远对不上，每次都落到「查不准」。
 const codexLaunchTimeScript = `
 ObjC.import('AppKit')
 function run() {
   const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier('${bundleIdentifier}')
-  if (apps.count === 0) return 'stopped'
-  if (apps.count !== 1) return 'unknown'
+  const count = Number(apps.count)
+  if (count === 0) return 'stopped'
+  if (count !== 1) return 'unknown'
   const date = apps.objectAtIndex(0).launchDate
   if (date.isNil()) return 'unknown'
   return String(Math.floor(date.timeIntervalSince1970 * 1000))

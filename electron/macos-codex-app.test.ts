@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import vm from 'node:vm'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CommandRunnerError, type CommandErrorCode } from './command-runner'
 import { darwinDeepVerificationTimeoutMs } from './macos-code-signing'
@@ -1351,6 +1352,25 @@ describe('macOS Codex running probe', () => {
     const script = command.mock.calls[0][1][3]
     expect(script).toContain('runningApplicationsWithBundleIdentifier')
     expect(script).toContain('launchDate')
+  })
+
+  it('counts running copies even though the script bridge hands 64-bit integers over as text', async () => {
+    const launchedAt = { isNil: () => false, timeIntervalSince1970: 1798437600.123 }
+    function answer(count: string, launchDate: object = launchedAt) {
+      return probeMacosCodexLaunchTime(async (_executable, argv) => String(vm.runInNewContext(`${argv[3]}\nrun()`, {
+        ObjC: { import: () => undefined },
+        $: { NSRunningApplication: { runningApplicationsWithBundleIdentifier: () => ({ count, objectAtIndex: () => ({ launchDate }) }) } },
+      })))
+    }
+    await expect(answer('0')).resolves.toBe('stopped')
+    await expect(answer('1')).resolves.toBe(1798437600123)
+    await expect(answer('2')).resolves.toBeNull()
+    await expect(answer('1', { isNil: () => true })).resolves.toBeNull()
+  })
+
+  // 上一条的桥是照真机结果做的替身。这条真的问一次系统，桥以后换了写法也能当场看出来。
+  it.runIf(process.platform === 'darwin')('gets a definite answer from the real script bridge', async () => {
+    await expect(probeMacosCodexLaunchTime()).resolves.not.toBeNull()
   })
 
   it('keeps a closed app distinct from an unreadable or ambiguous launch time', async () => {
