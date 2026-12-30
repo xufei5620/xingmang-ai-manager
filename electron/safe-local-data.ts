@@ -13,45 +13,43 @@ function existingPathIsReparsePoint(filePath: string): boolean {
   }
 }
 
+// One synchronous walk, including the existing prefix of a missing path.
+// Windows checks the entire chain again in sameLocalPathIdentity at finish.
+export function createReparseCheck(label: string) {
+  let deepest: string | undefined
+  function verify(component: string): void {
+    if (existingPathIsReparsePoint(component)) throw new Error(`${label}不能经过符号链接或目录联接`)
+  }
+  return {
+    visit(component: string, stats: fs.Stats | fs.BigIntStats): void {
+      if (process.platform === 'win32') {
+        if (stats.isSymbolicLink()) throw new Error(`${label}不能经过符号链接或目录联接`)
+        deepest = component
+      } else verify(component)
+    },
+    finish(): void {
+      if (deepest !== undefined) verify(deepest)
+    },
+  }
+}
+
 export function assertNoReparseComponents(targetPath: string, label: string): void {
   const resolved = resolveRelocatedPath(targetPath)
-  const parsed = path.parse(resolved)
-  const relative = resolved.slice(parsed.root.length)
-  let current = parsed.root
-  const segments = relative.split(path.sep).filter(Boolean)
-  if (process.platform === 'win32') {
-    let deepestExisting: string | null = null
-    for (const segment of segments) {
-      current = path.join(current, segment)
-      let stats: fs.Stats
-      try {
-        stats = fs.lstatSync(current)
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') break
-        throw new Error(`${label}无法验证路径组件`)
-      }
-      if (stats.isSymbolicLink()) {
-        throw new Error(`${label}不能经过符号链接或目录联接`)
-      }
-      deepestExisting = current
-    }
-    if (deepestExisting !== null && existingPathIsReparsePoint(deepestExisting)) {
-      throw new Error(`${label}不能经过符号链接或目录联接`)
-    }
-    return
-  }
-  for (const segment of segments) {
+  const { root } = path.parse(resolved)
+  const check = createReparseCheck(label)
+  let current = root
+  for (const segment of resolved.slice(root.length).split(path.sep).filter(Boolean)) {
     current = path.join(current, segment)
+    let stats: fs.Stats
     try {
-      fs.lstatSync(current)
+      stats = fs.lstatSync(current)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') break
       throw new Error(`${label}无法验证路径组件`)
     }
-    if (existingPathIsReparsePoint(current)) {
-      throw new Error(`${label}不能经过符号链接或目录联接`)
-    }
+    check.visit(current, stats)
   }
+  check.finish()
 }
 
 export interface ReparseComponent {

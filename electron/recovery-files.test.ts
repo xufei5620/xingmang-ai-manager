@@ -32,6 +32,33 @@ afterEach(() => {
 })
 
 describe('recovery file boundary', () => {
+  it('checks the first missing component once per walk and never carries it into another walk', () => {
+    const dir = directory()
+    const missing = path.join(dir, 'new')
+    const file = path.join(missing, 'state.json')
+    const lookups = vi.spyOn(fs, 'lstatSync')
+    assertRecoveryPath(file)
+    expect(lookups.mock.calls.filter(([name]) => name === missing)).toHaveLength(1)
+    expect(lookups.mock.calls.some(([name]) => name === file)).toBe(false)
+    fs.writeFileSync(missing, 'occupied')
+    expect(() => assertRecoveryPath(file)).toThrow('上级必须是普通目录')
+  })
+
+  it('checks absence again after staging but only once before the exclusive link', async () => {
+    const file = path.join(directory(), 'state.json')
+    const lookups = vi.spyOn(fs, 'lstatSync')
+    const link = fs.linkSync
+    let checks = 0
+    vi.spyOn(fs, 'linkSync').mockImplementationOnce((source, target) => {
+      checks = lookups.mock.calls.filter(([name]) => name === file).length
+      link(source, target)
+    })
+    await writeRecoveryJson(file, null, state(1), current)
+    expect(checks).toBe(2)
+    expect(lookups.mock.calls.filter(([name]) => name === file).length).toBeGreaterThan(checks)
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(state(1))
+  })
+
   it('creates checked directories one level at a time and distinguishes missing files from wrong types', async () => {
     const dir = path.join(directory(), 'a', 'b')
     const file = path.join(dir, 'state.json')

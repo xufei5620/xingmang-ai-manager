@@ -10,6 +10,31 @@ import { now, mp4, png, hash, folders, removeMediaFolders, save, read, tree, fix
 afterEach(removeMediaFolders)
 
 describe('changing the media folder', () => {
+  it('gets the size from the same file snapshot in each of the three source listings', async () => {
+    const f = fixture()
+    await f.manager.takeOver(7)
+    await f.manager.chooseFirstRoot(7, f.a)
+    const file = path.join(f.account(f.a), 'projects', 'p1', 'project.json')
+    save(file, { name: '海浪' })
+    const bytes = fs.statSync(file).size
+    const lookups = vi.spyOn(fs, 'lstatSync')
+    const listings: boolean[][] = []
+    function recordListing() {
+      listings.push(lookups.mock.calls.filter(([name]) => name === file).map(([, options]) => options?.bigint === true))
+      lookups.mockClear()
+    }
+    const moved = await f.move(f.b, {
+      readSpace: async () => { recordListing(); return null },
+      onProgress: ({ files }) => {
+        if (files === 0) recordListing()
+        else lookups.mockClear() // Copying has its own independent identity checks.
+      },
+    })
+    recordListing()
+    expect(moved).toMatchObject({ files: 1, bytes })
+    expect(listings).toEqual([[true], [true], [true]])
+  })
+
   it('moves everything twice, keeps both old folders whole, and stays readable by 0.2.28', async () => {
     const f = fixture()
     await f.deliver()
@@ -128,6 +153,29 @@ describe('changing the media folder', () => {
 })
 
 describe('when a move cannot finish', () => {
+  it('refuses a same-size replacement with the original timestamp between the copy and the switch', async () => {
+    const f = fixture()
+    await f.manager.takeOver(7)
+    await f.manager.chooseFirstRoot(7, f.a)
+    const file = path.join(f.account(f.a), 'projects', 'p1', 'project.json')
+    const time = new Date('2026-01-01T00:00:00Z')
+    save(file, { name: '海浪' })
+    fs.utimesSync(file, time, time)
+    const before = fs.statSync(file, { bigint: true })
+    await expect(f.move(f.b, {
+      onProgress: ({ files }) => {
+        if (files !== 1) return
+        fs.renameSync(file, path.join(f.base, 'original.json'))
+        save(file, { name: '沙滩' })
+        fs.utimesSync(file, time, time)
+      },
+    })).rejects.toThrow(/有文件变了/)
+    expect(fs.statSync(file, { bigint: true })).toMatchObject({ size: before.size, mtimeNs: before.mtimeNs })
+    expect(read(file)).toEqual({ name: '沙滩' })
+    expect(f.table()).toMatchObject({ generation: 1, activeRootId: f.markerOf(f.a) })
+    expect(fs.existsSync(f.transaction)).toBe(false)
+  })
+
   it.each(['full', 'mismatch', 'cancel', 'changed'] as const)('returns to the old folder at once (%s)', async (kind) => {
     const f = fixture()
     await f.deliver()

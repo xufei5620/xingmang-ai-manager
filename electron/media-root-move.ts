@@ -192,10 +192,10 @@ function moveDirectory(accountDirectory: string, transactionId: string): string 
   return path.join(accountDirectory, 'moves', 'v1', transactionId)
 }
 
-function fileSnapshot(file: string): string {
+function fileSnapshot(file: string) {
   const stats = fs.lstatSync(file, { bigint: true })
   if (!stats.isFile() || stats.nlink !== 1n) refuse('素材文件夹里有不能搬的链接文件，请先移走再试。')
-  return [stats.dev, stats.ino, stats.size, stats.mtimeNs, stats.ctimeNs].join(':')
+  return { identity: [stats.dev, stats.ino, stats.size, stats.mtimeNs, stats.ctimeNs].join(':'), size: stats.size }
 }
 
 function unpublished(name: string): boolean {
@@ -220,10 +220,10 @@ async function listSource(directory: string, assertCurrent: () => void): Promise
       if (entry.isDirectory()) await walk(child, depth + 1)
       else if (!entry.isFile()) refuse('素材文件夹里有不能搬的链接文件，请先移走再试。')
       else if (!unpublished(entry.name) && !NOISE.has(entry.name.toLowerCase())) {
-        const file = path.join(directory, child)
-        listing.snapshot.set(child, fileSnapshot(file))
-        const bytes = fs.lstatSync(file).size
-        if (bytes > MAXIMUM_FILE_BYTES) refuse('素材文件夹里有特别大的文件，暂时搬不了。')
+        const { identity, size } = fileSnapshot(path.join(directory, child))
+        listing.snapshot.set(child, identity)
+        if (size > BigInt(MAXIMUM_FILE_BYTES)) refuse('素材文件夹里有特别大的文件，暂时搬不了。')
+        const bytes = Number(size)
         listing.files.push({ path: child, bytes })
         listing.bytes += bytes
       }
@@ -247,7 +247,7 @@ async function listSource(directory: string, assertCurrent: () => void): Promise
       const backup = /^\.([a-f0-9-]{36})\.json\.bak$/.exec(entry.name)?.[1]
       const name = id ?? backup
       if (!entry.isFile() || !isRecoveryUuid(name) || !name.startsWith(shard.name)) unverifiable()
-      listing.snapshot.set('objects/v1/' + shard.name + '/' + entry.name, fileSnapshot(path.join(index, shard.name, entry.name)))
+      listing.snapshot.set('objects/v1/' + shard.name + '/' + entry.name, fileSnapshot(path.join(index, shard.name, entry.name)).identity)
       if (id) listing.rows.push(id)
     }
   }
