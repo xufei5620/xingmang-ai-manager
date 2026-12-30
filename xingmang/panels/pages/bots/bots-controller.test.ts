@@ -67,6 +67,15 @@ function shownBot(controller: ReturnType<typeof setUp>['controller']): Companion
 }
 
 describe('createBotsController', () => {
+  it('sends only the displayed save ID and merges simultaneous save clicks', async () => {
+    const { companionId } = tidyBot
+    const { actions, calls } = await openBot({ ...tidyBot, state: 'save-pending', waiting: { id: 'save-1', since: null } }, {
+      continueRun: () => ok(tidyBot),
+    })
+    await Promise.all([actions.onContinue(companionId, 'save-1'), actions.onContinue(companionId, 'save-1')])
+    expect(calls).toEqual([['continueRun', { companionId, saveAnswerId: 'save-1' }]])
+  })
+
   it('never queues paid work for a folder the customer has not seen yet', async () => {
     const { actions, names } = await openBot(tidyBot, {
       chooseTidyFolder: async () => { await settle(); return ok({ ...tidyBot, folder: { folderId: 'next', displayName: '新文件夹', allowed: true } }) },

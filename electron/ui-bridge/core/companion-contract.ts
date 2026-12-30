@@ -41,6 +41,7 @@ export type CompanionState =
   | 'idle'
   | 'queued'
   | 'running'
+  | 'save-pending'
   | 'awaiting-answer'
   | 'awaiting-confirmation'
   | 'stopped'
@@ -364,8 +365,8 @@ export interface CompanionDomainService {
   chooseTidyFolder(input: Target & { readonly clientRequestId: string; readonly place: 'downloads' | 'desktop' | 'other' }): Reply<CompanionDetail>
 
   runNow(input: Target & PaidAction): Reply<CompanionDetail>
-  /** 从停下的那一步接着做，做完的不重做。 */
-  continueRun(input: Target & PaidAction): Reply<CompanionDetail>
+  /** 重新保存只带当前待办编号，不能退回到会请求 AI 的继续操作。 */
+  continueRun(input: Target & (PaidAction | { readonly saveAnswerId: string })): Reply<CompanionDetail>
   stopRun(input: Target): Reply<CompanionDetail>
   pause(input: Target): Reply<CompanionDetail>
   resume(input: Target): Reply<CompanionDetail>

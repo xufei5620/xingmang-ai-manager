@@ -60,6 +60,18 @@ function answers(...replies: (string | Error)[]): void {
   }
 }
 
+/** 只让收到回答后的第一笔失败。磁盘马上恢复也不能把它当成没有收到回复。 */
+function failNextAnswerSave(): void {
+  const answer = kit.answer
+  kit.answer = async (request) => {
+    const text = await answer(request)
+    vi.spyOn(kit.storage, 'encryptString').mockImplementationOnce(() => {
+      throw Object.assign(new Error('quota'), { code: 'EDQUOT' })
+    })
+    return text
+  }
+}
+
 async function untilDraft(draftId: string, matches: (draft: CompanionDraft) => boolean): Promise<CompanionDraft> {
   for (let attempt = 0; attempt < 400; attempt += 1) {
     const draft = drafts.get(draftId)
@@ -893,6 +905,21 @@ describe('reading', () => {
 })
 
 describe('asking the customer', () => {
+  it('restores the paid question and its options without sending a second request', async () => {
+    const { companionId } = await enabled()
+    const before = kit.requests.length
+    answers(question)
+    failNextAnswerSave()
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+    const pending = await until(read(companionId), ({ state }) => state !== 'running')
+    expect(pending.state).toBe('save-pending')
+    expect(pending.attentionText).toContain('空间不够')
+    unwrap(await service.continueRun({ companionId, saveAnswerId: pending.waiting!.id }))
+    const saved = await until(read(companionId), ({ state }) => state === 'awaiting-answer')
+    expect(saved.question?.questions[0]?.options).toMatchObject([{ label: '计入' }, { label: '不计入' }])
+    expect(kit.requests).toHaveLength(before + 1)
+  })
+
   async function asked(): Promise<CompanionDetail> {
     const { companionId } = await enabled()
     answers(question)
@@ -1163,6 +1190,21 @@ describe('news', () => {
     expect(await service.saveMemory(conflict)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
     expect(unwrap(await reduce(1, false)).memories).toEqual([edited.memories[0]])
     expect(unwrap(await reduce(0, false)).memories).toEqual([])
+    expect(kit.requests).toHaveLength(1)
+  })
+
+  it('keeps a scheduled news reply without fetching sources or requesting it again on save', async () => {
+    const companionId = await ready()
+    failNextAnswerSave()
+    await kit.clock.advance(day)
+    const pending = await until(read(companionId), ({ state }) => state !== 'running')
+    expect(pending.state).toBe('save-pending')
+    const collected = [...webCalls]
+    await kit.clock.advance(day)
+    unwrap(await service.continueRun({ companionId, saveAnswerId: pending.waiting!.id }))
+    const saved = await until(read(companionId), ({ result: found }) => found !== null)
+    expect(saved.result).toMatchObject({ kind: 'news', items: [{ title: '标题1' }, { title: '标题2' }, { title: '标题3' }] })
+    expect(webCalls).toEqual(collected)
     expect(kit.requests).toHaveLength(1)
   })
 

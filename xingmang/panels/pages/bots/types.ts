@@ -97,7 +97,7 @@ export interface BotsActions {
   onPrintDraft(): ActionResult
 
   onRun(companionId: string): ActionResult
-  onContinue(companionId: string): ActionResult
+  onContinue(companionId: string, saveAnswerId?: string): ActionResult
   onStop(companionId: string): ActionResult
   onPause(companionId: string): ActionResult
   onResume(companionId: string): ActionResult

@@ -59,6 +59,7 @@ export function resolveMark(tone: BotTone): MarkStatus | null {
 
 /** 名字右边的小标签。说不清要客户做什么的只画一个点。 */
 export function resolveTag(bot: Pick<CompanionSummary, 'state' | 'newFiles'>): string | null {
+  if (bot.state === 'save-pending') return '待保存'
   if (bot.state === 'awaiting-answer') return '待回答'
   return bot.state === 'awaiting-confirmation' || (bot.state === 'idle' && bot.newFiles.length > 0) ? '待确认' : null
 }
@@ -70,7 +71,7 @@ export interface HeaderActions {
 }
 
 export function resolveHeaderActions(bot: Pick<CompanionSummary, 'state' | 'schedulePaused' | 'stopReason' | 'needsCustomer' | 'newFiles'>): HeaderActions {
-  if (bot.state === 'setup-required') return { run: false, pause: false, resume: false }
+  if (bot.state === 'setup-required' || bot.state === 'save-pending') return { run: false, pause: false, resume: false }
   if (bot.schedulePaused || (bot.state === 'paused' && (bot.stopReason === null || bot.stopReason === 'customer'))) return { run: false, pause: false, resume: true }
   const tone = resolveTone(bot)
   if (tone === 'failed') return { run: false, pause: false, resume: false }

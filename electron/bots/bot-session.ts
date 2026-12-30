@@ -32,10 +32,19 @@ export interface BotSessionOptions {
   readonly onError: (error: unknown) => void
 }
 
+/** 仅在本次登录内保留，不能把未能写入的内容交给界面或日志。 */
+export interface PendingBotSave {
+  readonly notice: { readonly id: string; readonly message: string }
+  readonly snapshot: StoredBot
+  readonly stage: 'answer' | 'result'
+  readonly previous: Pick<StoredRun, 'runId' | 'startedAt' | 'phase'>
+}
+
 export interface LiveBot {
   bot: StoredBot
   activity: BotActivity | null
   selecting: boolean
+  pendingSave?: PendingBotSave
   /** 重新打开软件以后还没答的那个问题。 */
   readonly restoredQuestion: string | null
 }
@@ -55,6 +64,17 @@ interface Entry extends LiveBot {
 }
 
 class DueChangedError extends Error {}
+
+function saveMessage(error: unknown): string {
+  const code = error && typeof error === 'object' && 'code' in error ? error.code : null
+  return code === 'ENOSPC' || code === 'EDQUOT'
+    ? '空间不够，回答还没存下，清出空间后点「重新保存」'
+    : '回答还没存下，请检查磁盘空间和写入权限后点「重新保存」'
+}
+
+function requireSaved(entry: Entry): void {
+  if (entry.pendingSave) throw new BotRequestError('OPERATION_FAILED', entry.pendingSave.notice.message)
+}
 
 const maximumRunMs = 60 * 60_000
 const undoMs = 60_000
@@ -175,7 +195,7 @@ export function createBotSession(options: BotSessionOptions) {
 
   function arm(entry: Entry): void {
     const { bot } = entry
-    const wanted = !bot.draft && bot.after !== null && bot.removedAt === null && !bot.paused && isSetUp(bot) && (bot.stopReason === null || bot.stopReason === 'customer')
+    const wanted = !entry.pendingSave && !bot.draft && bot.after !== null && bot.removedAt === null && !bot.paused && isSetUp(bot) && (bot.stopReason === null || bot.stopReason === 'customer')
     const next = wanted ? JSON.stringify([bot.schedule, bot.after, bot.before]) : null
     if (next === entry.armed) return
     entry.armed = next
@@ -198,20 +218,42 @@ export function createBotSession(options: BotSessionOptions) {
     return { after: bot.kind !== 'custom' && bot.after > current ? bot.after : current, before: null }
   }
 
-  /** 先写进硬盘，写成了才算数。同一个 Bot 的改动一个接一个。 */
-  function update(entry: Entry, change: (bot: StoredBot) => StoredBot): Promise<void> {
-    const next = entry.queue.catch(() => undefined).then(async () => {
+  /** 同一个 Bot 的改动一个接一个，重新保存也不能越过正在写的那一笔。 */
+  function queueWrite(entry: Entry, write: () => Promise<void>): Promise<void> {
+    const next = entry.queue.catch(() => undefined).then(() => {
       assertCurrent()
+      return write()
+    })
+    entry.queue = next
+    return next
+  }
+
+  /** 写成了才更新当前记录。付费回答和处理好的结果都不能被下一笔覆盖。 */
+  async function update(entry: Entry, change: (bot: StoredBot) => StoredBot, stage?: PendingBotSave['stage']): Promise<void> {
+    // 重存时点过的旧操作即使排到重存成功以后，也不再改这份记录。
+    requireSaved(entry)
+    return queueWrite(entry, async () => {
+      requireSaved(entry)
       const bot = change(entry.bot)
       if (bot === entry.bot) return
-      await store.save(owner, bot, isCurrent)
+      try {
+        await store.save(owner, bot, isCurrent)
+      } catch (error) {
+        if (stage && !bot.draft && entry.bot.run && isCurrent() && entry.active?.kind === 'run') {
+          const { runId, startedAt, phase } = entry.bot.run
+          entry.pendingSave = {
+            notice: { id: randomUUID(), message: saveMessage(error) }, snapshot: bot, stage,
+            previous: { runId, startedAt, phase },
+          }
+          arm(entry)
+        }
+        throw error
+      }
       entry.bot = bot
       if (disposed) return
       arm(entry)
       onChange(bot.botId)
     })
-    entry.queue = next
-    return next
   }
 
   function show(entry: Entry, activity: BotActivity | null): void {
@@ -232,6 +274,7 @@ export function createBotSession(options: BotSessionOptions) {
 
   function begin(entry: Entry, kind: ActiveWork['kind'], activity: BotActivity): ActiveWork {
     assertCurrent()
+    requireSaved(entry)
     if (entry.active) throw new BotRequestError('ALREADY_RUNNING', '正在运行，请稍后再试')
     const active: ActiveWork = { controller: new AbortController(), kind, tooLong: false, done: Promise.resolve() }
     entry.active = active
@@ -305,13 +348,13 @@ export function createBotSession(options: BotSessionOptions) {
       return update(entry, (bot) => {
         signal.throwIfAborted()
         return { ...bot, run: { ...bot.run!, ...change } }
-      })
+      }, change.phase === 'answered' ? 'answer' : undefined)
     }
     function settle({ outcome, summary, changes, keepsRun = false }: FinishedRun): Promise<void> {
       return update(entry, (bot) => {
         signal.throwIfAborted()
         return { ...bot, ...changes, last: bot.draft?.phase === 'writing' ? null : describeRun(bot, bot.run!, outcome, summary), run: keepsRun ? bot.run : null, failures: null }
-      })
+      }, entry.bot.run?.answer != null ? 'result' : undefined)
     }
     const context: EngineContext = {
       signal,
@@ -358,11 +401,45 @@ export function createBotSession(options: BotSessionOptions) {
       await settle(await engine.finish(entry.bot, { ...run, answer: run.answer! }, context))
     } catch (error) {
       // 客户停下的、换了账号的，由那一头写。
-      if (isCurrent() && entry.active === active) await recordFailure(entry, active, error, handedOver).catch(onError)
+      if (isCurrent() && entry.active === active) {
+        if (entry.pendingSave) onError(error)
+        else await recordFailure(entry, active, error, handedOver).catch(onError)
+      }
     } finally {
       cancelTimer()
       end(entry, active)
     }
+  }
+
+  /** 只认本次登录里眼前的这一份。结果已生成时直接存结果，避免再次生成文件。 */
+  function saveAnswer(botId: string, saveAnswerId: string): Promise<void> {
+    const entry = find(botId)
+    return queueWrite(entry, async () => {
+      const pending = entry.pendingSave
+      if (!pending || pending.notice.id !== saveAnswerId || entry.active) throw invalid('这份回答已不在等待保存，请查看当前结果')
+      const { snapshot, stage } = pending
+      // 等清理空间期间错过的自动任务不补跑，免得刚点完保存就又发一次。
+      const bot = { ...snapshot, ...rearmed(snapshot) }
+      const engine = engineOf(bot)
+      if (stage === 'answer' && (!engine || bot.run?.answer == null)) throw invalid()
+      try {
+        await store.save(owner, bot, isCurrent)
+      } catch (error) {
+        assertCurrent()
+        onError(error)
+        throw new BotRequestError('OPERATION_FAILED', saveMessage(error))
+      }
+      assertCurrent()
+      entry.bot = bot
+      delete entry.pendingSave
+      arm(entry)
+      if (stage === 'answer' && engine) {
+        const active = begin(entry, 'run', { step: 'running', processed: 0, progress: null })
+        active.done = execute(entry, active, engine)
+      } else {
+        onChange(botId)
+      }
+    })
   }
 
   function classifyFailure(active: ActiveWork, error: unknown, handedOver: boolean): { stopReason: CompanionStopReason | null; step: string; summary: string; detail?: string } {
@@ -577,7 +654,7 @@ export function createBotSession(options: BotSessionOptions) {
   }
 
   return {
-    async load(): Promise<void> {
+    async load(held?: ReadonlyMap<string, PendingBotSave>): Promise<void> {
       const { bots, unreadable } = await store.load(owner)
       if (unreadable > 0) onError(new Error(`${unreadable} 个 Bot 的数据无法读取`))
       if (!isCurrent()) return
@@ -588,7 +665,14 @@ export function createBotSession(options: BotSessionOptions) {
           continue
         }
         const entry = add(restorePreset(bot), bot.question?.requestId ?? null)
-        await recover(entry).catch(onError)
+        // 重启更新没有退成时，只接回同一轮、同一步的回答。若写入已完成，以盘上的为准。
+        const pending = held?.get(bot.botId)
+        if (pending && bot.run && pending.previous.runId === bot.run.runId
+          && pending.previous.startedAt === bot.run.startedAt && pending.previous.phase === bot.run.phase) {
+          entry.pendingSave = pending
+        } else {
+          await recover(entry).catch(onError)
+        }
         if (!disposed) arm(entry)
       }
     },
@@ -605,6 +689,7 @@ export function createBotSession(options: BotSessionOptions) {
     /** 选择期间不排队运行。延迟回来的选择不能覆盖正在搬动的方案或已删除的 Bot。 */
     async selectFolder(botId: string, requestId: string, action: string, select: () => Promise<{ path: string; count: number; identity: string | null } | null>): Promise<void> {
       const entry = find(botId)
+      requireSaved(entry)
       if (entry.active || entry.selecting) throw new BotRequestError('ALREADY_RUNNING', '正在处理，请稍后再试')
       if (noteRequest(entry, requestId, action)) return
       entry.selecting = true
@@ -641,6 +726,7 @@ export function createBotSession(options: BotSessionOptions) {
       onChange(bot.botId)
     },
     update: (botId: string, change: (bot: StoredBot) => StoredBot) => update(find(botId), change),
+    saveAnswer,
     /** 同一个编号来过就什么都不做，返回 false。 */
     async start(botId: string, requestId: string, action: string, startOptions: Omit<StartOptions, 'due'> = {}): Promise<boolean> {
       const entry = find(botId)
@@ -713,7 +799,10 @@ export function createBotSession(options: BotSessionOptions) {
       disposed = true
       scheduler.dispose()
       for (const cancel of cleanups) cancel()
-      for (const { active } of entries.values()) active?.controller.abort()
+      for (const entry of entries.values()) {
+        delete entry.pendingSave
+        entry.active?.controller.abort()
+      }
     },
     /** 等手上的活放下。只给退出软件和用例用。 */
     async idle(): Promise<void> {
