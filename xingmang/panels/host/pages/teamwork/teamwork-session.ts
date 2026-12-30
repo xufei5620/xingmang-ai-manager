@@ -1,4 +1,4 @@
-import type { TaskRollbackPreviewResult, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
+import type { TaskRollbackPreviewResult, TaskRollbackSnapshot, TaskUndoRollbackResult } from '../../../../core/task-rollback-contract'
 import type { TEAMWORK_LIMITS, TeamworkResultPreview, TeamworkSnapshot } from '../../../../core/teamwork-contract'
 import type { UiDomainApis } from '../../bridge'
 import { createLatestRequest } from '../../latest-request'
@@ -28,6 +28,27 @@ const unconfirmedText = '未能确认是否已完成，请以页面显示为准'
 const maxTextPreviewBytes: typeof TEAMWORK_LIMITS.maxTextPreviewBytes = 131_072
 
 export type TeamworkSession = ReturnType<typeof createTeamworkSession>
+
+function restoreNotice(result: TaskUndoRollbackResult, choices: number): string {
+  if (!result.executed) return result.customerNotice
+  const kept = result.keptFileCount ?? choices
+  const keptNotice = kept > 0 ? `${kept} 个文件在撤销后修改过，已保留您的版本` : ''
+  const { failedFiles, customerNotice } = result
+  if (!failedFiles.length) return keptNotice || customerNotice
+
+  // 提示最多三行，留出文件名和同名受阻的原因，长路径只显示末尾。
+  const names = failedFiles.slice(0, 3).map(({ relativeLocation, displayName, reasonMessage }) => {
+    const location = relativeLocation || displayName
+    const relative = /^(?:[a-z]:|[\\/])/i.test(location) ? location.split(/[\\/]/).at(-1) : location
+    const chars = Array.from(relative || '文件')
+    const name = chars.length > 24 ? `…${chars.slice(-23).join('')}` : chars.join('')
+    if (reasonMessage.includes('同名')) return `“${name}”有同名文件`
+    if (reasonMessage.includes('回收站')) return `“${name}”请从回收站找回`
+    return `“${name}”`
+  })
+  const summary = keptNotice ? `${keptNotice}。${customerNotice}` : customerNotice
+  return `${summary}（${names.join('、')}${failedFiles.length > names.length ? '等' : ''}）`
+}
 
 /** 一组分工的画面背后那一份：读、跟着事件更新、把客户点的交出去。 */
 export function createTeamworkSession({ accountScope, domains, conversationId, notify }: { readonly accountScope: object; readonly domains: TeamworkDomains; readonly conversationId: string; notify(text: string): void }) {
@@ -318,7 +339,7 @@ export function createTeamworkSession({ accountScope, domains, conversationId, n
         }
         if (!result || store.getState().snapshot?.teamworkId !== rollback.taskId) return
         if (store.getState().rollback === rollback) showRollback(result.snapshot)
-        notify(kept > 0 ? `${kept} 个文件在撤销后修改过，已保留您的版本` : result.customerNotice)
+        notify(restoreNotice(result, kept))
       })
     },
   }

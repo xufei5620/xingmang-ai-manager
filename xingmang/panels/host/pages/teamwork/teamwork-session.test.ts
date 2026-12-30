@@ -596,7 +596,7 @@ describe('teamwork page session', () => {
   })
 
   it('keeps what the customer changed after an undo when restoring', async () => {
-    const undoRollback = vi.fn(async (input: { customerFileChoices?: unknown }) => ({ ok: true, data: input.customerFileChoices ? { executed: true, snapshot: { taskId: 't' }, customerNotice: '已恢复' } : { executed: false, customerModifiedFiles: [{ fileChangeId: 'a' }] } }))
+    const undoRollback = vi.fn(async (input: { customerFileChoices?: unknown }) => ({ ok: true, data: input.customerFileChoices ? { executed: true, snapshot: { taskId: 't' }, failedFiles: [], customerNotice: '已恢复' } : { executed: false, customerModifiedFiles: [{ fileChangeId: 'a' }] } }))
     const f = await fixture({}, {
       getTaskSnapshot: async () => ({ ok: true, data: rollbackState(batch('r')) }), undoRollback,
     } as never)
@@ -605,5 +605,71 @@ describe('teamwork page session', () => {
     await f.session.restore('r')
     expect(undoRollback).toHaveBeenLastCalledWith({ taskId: 't', rollbackRecordId: 'r', customerFileChoices: [{ fileChangeId: 'a', decision: 'skip' }] })
     expect(f.notify).toHaveBeenCalledWith('1 个文件在撤销后修改过，已保留您的版本')
+  })
+
+  it('names the blocked replacement alongside a kept edit and again on the next restore', async () => {
+    const record = batch('r', { affectedFileChangeIds: ['move', 'create'] })
+    const failedFiles = [{ fileChangeId: 'create', relativeLocation: '资料/A.md', displayName: 'A.md', reasonCode: 'other' as const, reasonMessage: '同名文件还在原位，未能恢复。', retryable: false }]
+    const after = rollbackState({ ...record, undoOutcome: 'partial-succeeded', undoFailedFiles: failedFiles })
+    const undoRollback = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { executed: false, customerModifiedFiles: [{ fileChangeId: 'move', relativeLocation: '资料/B.md' }] } })
+      .mockResolvedValue({ ok: true, data: { executed: true, snapshot: after, failedFiles, customerNotice: '已恢复 0 项修改，1 项未能恢复' } })
+    const f = await fixture({}, { getTaskSnapshot: async () => ({ ok: true, data: rollbackState(record) }), undoRollback })
+    f.emit(snapshot(3, { status: 'completed' }))
+    await f.session.restore('r')
+    await f.session.restore('r')
+    expect(undoRollback).toHaveBeenNthCalledWith(2, { taskId: 't', rollbackRecordId: 'r', customerFileChoices: [{ fileChangeId: 'move', decision: 'skip' }] })
+    expect(f.notify).toHaveBeenCalledTimes(2)
+    expect(f.notify.mock.calls[0][0]).toContain('1 个文件在撤销后修改过，已保留您的版本')
+    for (const [notice] of f.notify.mock.calls) {
+      expect(notice).toContain('1 项未能恢复')
+      expect(notice).toContain('资料/A.md')
+      expect(notice).toContain('同名')
+    }
+    expect(f.notify.mock.calls[1][0]).not.toContain('已保留')
+    f.stop()
+  })
+
+  it('reports both edited locations without submitting two choices for the same move', async () => {
+    const current = rollbackState(batch('r'))
+    const undoRollback = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { executed: false, customerModifiedFiles: [{ fileChangeId: 'move' }] } })
+      .mockResolvedValueOnce({ ok: true, data: { executed: true, snapshot: current, keptFileCount: 2, failedFiles: [], customerNotice: '已恢复 0 项修改' } })
+    const f = await fixture({}, { getTaskSnapshot: async () => ({ ok: true, data: current }), undoRollback })
+    f.emit(snapshot(3, { status: 'completed' }))
+    await f.session.restore('r')
+    expect(undoRollback).toHaveBeenLastCalledWith({ taskId: 't', rollbackRecordId: 'r', customerFileChoices: [{ fileChangeId: 'move', decision: 'skip' }] })
+    expect(f.notify).toHaveBeenCalledWith('2 个文件在撤销后修改过，已保留您的版本')
+    f.stop()
+  })
+
+  it('still points to the recycle bin when restoring a reopened batch with a large file', async () => {
+    const current = rollbackState(batch('r'))
+    const failedFiles = [{ relativeLocation: '成片.mp4', displayName: '成片.mp4', reasonMessage: '文件太大，未另存副本，请从回收站找回。' }]
+    const undoRollback = vi.fn().mockResolvedValue({ ok: true, data: { executed: true, snapshot: current, failedFiles, customerNotice: '已恢复 1 项修改，1 项未能恢复' } })
+    const f = await fixture({}, { getTaskSnapshot: async () => ({ ok: true, data: current }), undoRollback })
+    f.emit(snapshot(3, { status: 'completed' }))
+    await f.session.restore('r')
+    expect(f.notify.mock.calls[0][0]).toMatch(/已恢复 1 项修改.*成片\.mp4.*回收站/)
+    f.stop()
+  })
+
+  it('keeps restore failures brief and distinguishes equal names without exposing absolute paths', async () => {
+    const failedFiles = ['甲/材料.txt', '乙/材料.txt', 'C:\\private\\报告.txt', '末项.txt'].map((relativeLocation) => ({
+      relativeLocation, displayName: relativeLocation.split(/[\\/]/).at(-1), reasonMessage: '文件正被其他软件使用，请关闭后重试。',
+    }))
+    const current = rollbackState(batch('r'))
+    const undoRollback = vi.fn().mockResolvedValue({ ok: true, data: { executed: true, snapshot: current, failedFiles, customerNotice: '已恢复 2 项修改，4 项未能恢复' } })
+    const f = await fixture({}, { getTaskSnapshot: async () => ({ ok: true, data: current }), undoRollback })
+    f.emit(snapshot(3, { status: 'completed' }))
+    await f.session.restore('r')
+    expect(f.notify).toHaveBeenCalledTimes(1)
+    const [notice] = f.notify.mock.calls[0]
+    expect(notice).toContain('已恢复 2 项修改，4 项未能恢复')
+    expect(notice).toContain('甲/材料.txt')
+    expect(notice).toContain('乙/材料.txt')
+    expect(notice).toContain('报告.txt')
+    expect(notice).not.toMatch(/private|末项|已保留/)
+    f.stop()
   })
 })

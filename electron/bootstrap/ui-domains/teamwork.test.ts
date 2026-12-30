@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createFakeHostedChatPort, type FakeHostedTurn } from '../../native-chat/internal/fake.test-support'
-import { createTaskRollbackService } from '../../task-rollback'
+import * as taskRollback from '../../task-rollback'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { TeamworkSnapshot } from '../../ui-bridge/core/teamwork-contract'
 import { taskRollbackDomain } from '../../ui-bridge/domains/task-rollback'
@@ -286,7 +286,7 @@ describe('teamwork domain', () => {
 
   it('clears only readable expired tasks on startup and warns without logging private data', async () => {
     const rootDirectory = path.join(base, 'task-rollback')
-    const { recorder } = createTaskRollbackService({ rootDirectory, getLease: () => first, trashItem: electron.trashItem })
+    const { recorder } = taskRollback.createTaskRollbackService({ rootDirectory, getLease: () => first, trashItem: electron.trashItem })
     await recorder.beginTask({ taskId: 'old', projectId: 'p', conversationId: 'c', folder, title: '旧任务', providerId: 'claude', providerName: 'Claude' })
     await recorder.finishTask('old', 'completed')
     const old = path.join(rootDirectory, 'xm-7', 'old')
@@ -471,6 +471,92 @@ describe('teamwork when the update was not installed', () => {
 })
 
 describe('task rollback domain', () => {
+  it.each(['prepareToQuit', 'quiesce'] as const)('%s waits for both file changes and only allows more after resuming', async (leave) => {
+    const task = { taskId: 'task', providerId: 'claude', providerName: 'Claude' }
+    const file = path.join(folder, '甲.md')
+    const { recorder } = taskRollback.createTaskRollbackService({ rootDirectory: path.join(base, 'task-rollback'), getLease: () => first, trashItem: electron.trashItem })
+    await recorder.beginTask({ ...task, projectId: 'p', conversationId: 'c', folder, title: '周报' })
+    const change = await recorder.prepareWrite({ ...task, kind: 'write', path: '甲.md' })
+    if (!change.ok) throw new Error(change.reason)
+    fs.writeFileSync(file, '内容')
+    await recorder.settleWrite(task.taskId, change.changeId)
+    await recorder.finishTask(task.taskId, 'completed')
+
+    const { rollback, teamwork } = fixture(() => undefined)
+    const { service } = rollback
+    async function whileLeaving<T>(run: () => Promise<T>): Promise<T> {
+      // 回收站还没接走文件，记录也还没写完。这时就放行退出会把操作截断。
+      let reached!: () => void
+      let release!: () => void
+      const entered = new Promise<void>((resolve) => { reached = resolve })
+      const hold = new Promise<void>((resolve) => { release = resolve })
+      electron.trashItem.mockClear().mockImplementationOnce(async (target: string) => {
+        reached()
+        await hold
+        fs.rmSync(target)
+      })
+      const changing = run()
+      await Promise.race([entered, changing])
+      expect(electron.trashItem).toHaveBeenCalledOnce()
+      let left = false
+      const leaving = Promise.resolve(rollback[leave]?.()).then(() => { left = true })
+      await new Promise((resolve) => setImmediate(resolve))
+      const leftEarly = left
+      release()
+      const [result] = await Promise.all([changing, leaving])
+      expect(leftEarly).toBe(false)
+      const code = leave === 'quiesce' ? 'ACCOUNT_SWITCHED' : 'TASK_STILL_RUNNING'
+      expect(await service.executeRollback({ taskId: 'missing', scope: 'whole-task', previewId: 'p' })).toMatchObject({ ok: false, error: { code } })
+      expect(await service.undoRollback({ taskId: 'missing', rollbackRecordId: 'r' })).toMatchObject({ ok: false, error: { code } })
+      if (leave === 'prepareToQuit') await rollback.quitAborted?.()
+      else rollback.transitionSettled?.()
+      return result
+    }
+    try {
+      const target = { taskId: task.taskId, scope: 'whole-task' as const }
+      const preview = await service.previewRollback(target)
+      if (!preview.ok) throw new Error(preview.error.code)
+      const result = await whileLeaving(() => service.executeRollback({ ...target, previewId: preview.data.previewId, confirmRecycleBinDelete: true }))
+      if (!result.ok) throw new Error(result.error.code)
+      expect(fs.existsSync(file)).toBe(false)
+      fs.writeFileSync(file, '后来自己写的')
+      const undo = { taskId: task.taskId, rollbackRecordId: result.data.record.rollbackRecordId }
+      expect(await service.undoRollback(undo)).toMatchObject({ ok: true, data: { executed: false, requiresCustomerChoice: true } })
+      const restored = await whileLeaving(() => service.undoRollback({
+        ...undo,
+        customerFileChoices: [{ fileChangeId: change.changeId, decision: 'overwrite' }],
+      }))
+      expect(restored).toMatchObject({ ok: true, data: { executed: true, outcome: 'all-succeeded' } })
+      expect(fs.readFileSync(file, 'utf8')).toBe('内容')
+    } finally {
+      rollback.dispose?.()
+      teamwork.dispose?.()
+    }
+  })
+
+  it('keeps quit and account changes independent when a write rejects', async () => {
+    const parts = taskRollback.createTaskRollbackService({ rootDirectory: path.join(base, 'task-rollback'), getLease: () => first, trashItem: electron.trashItem })
+    const failure = new Error('record write failed')
+    const undo = vi.spyOn(parts.domain, 'undoRollback').mockRejectedValueOnce(failure)
+    const factory = vi.spyOn(taskRollback, 'createTaskRollbackService').mockReturnValueOnce(parts)
+    const { rollback, teamwork } = fixture(() => undefined)
+    try {
+      const restore = () => rollback.service.undoRollback({ taskId: 'missing', rollbackRecordId: 'r' })
+      const failed = expect(restore()).rejects.toBe(failure)
+      await Promise.all([failed, rollback.prepareToQuit?.(), rollback.quiesce?.()])
+      rollback.transitionSettled?.()
+      expect(await restore()).toMatchObject({ ok: false, error: { code: 'TASK_STILL_RUNNING' } })
+      expect(undo).toHaveBeenCalledOnce()
+      await rollback.quitAborted?.()
+      expect(await restore()).toMatchObject({ ok: false, error: { code: 'TASK_NOT_FOUND' } })
+      expect(undo).toHaveBeenCalledTimes(2)
+    } finally {
+      factory.mockRestore()
+      rollback.dispose?.()
+      teamwork.dispose?.()
+    }
+  })
+
   it('refuses missing, extra and malformed fields', () => {
     const { listTasks, previewRollback, executeRollback, undoRollback, requestReview } = taskRollbackDomain.methods
     expect(listTasks.input(undefined)).toBeUndefined()

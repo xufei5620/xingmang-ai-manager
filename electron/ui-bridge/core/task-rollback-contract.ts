@@ -331,6 +331,8 @@ export type TaskUndoRollbackResult =
       readonly undoneRecord: TaskRollbackRecordSummary
       readonly restoredToPreRollbackFileChangeIds: readonly string[]
       readonly skippedFileChangeIds: readonly string[]
+      /** 一次移动的两个位置都可能被修改。旧版未提供时按客户选择的项数显示。 */
+      readonly keptFileCount?: number
       readonly failedFiles: readonly TaskRollbackFailedFile[]
       readonly customerModifiedFiles: readonly TaskRollbackFileItem[]
       readonly snapshot: TaskRollbackSnapshot
