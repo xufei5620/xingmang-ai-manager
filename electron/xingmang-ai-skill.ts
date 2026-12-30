@@ -1839,6 +1839,39 @@ export async function inspectXingmangAiSkillKeyIds(
   return [...ids]
 }
 
+/**
+ * 这台电脑上装着的画图技能现在填着哪几把密钥，只看配置文件本身。本机记录可能没存上、读坏了，
+ * 只装技能、没配过命令行工具的客户也可能没有，都不能当成没在用。有一份读不出、认不准就抛错，由调用方决定。
+ */
+export async function readInstalledXingmangAiSkillKeyIds(userHome: string, siteId: 'solov' | 'solov-api'): Promise<number[]> {
+  const ids = new Set<number>()
+  for (const directory of skillDirectoriesForConfig(userHome)) {
+    // 只剩配置、没有技能本身的目录，没有工具会去用它。
+    if (!bundledSkillFileExists(path.join(directory, 'SKILL.md'))) continue
+    const raw = await readSafeUtf8File(path.join(directory, XINGMANG_AI_CONFIG_FILE), '星芒AI Skill 配置', MAX_SKILL_CONFIG_BYTES)
+    if (raw === null) continue
+    let record: unknown
+    try {
+      record = JSON.parse(raw)
+    } catch {
+      // JSON.parse 的报错会带上文件片段，里面可能有密钥。
+      throw new Error('星芒AI Skill 配置格式错误')
+    }
+    if (!isRecord(record)) throw new Error('星芒AI Skill 配置格式错误')
+    const slots = [[record.apiKey, record.keyId], [record.codexApiKey, record.codexKeyId]].filter(([key]) => key)
+    if (!slots.length) continue
+    const baseUrl = typeof record.baseUrl === 'string' && record.baseUrl.trim() ? record.baseUrl.trim() : XINGMANG_AI_DEFAULT_BASE_URL
+    // 填的是别的地址，就不会是这个站的密钥。
+    if (relaySiteEndpointIdForBaseUrl(siteId, 'claude', baseUrl) === null) continue
+    for (const [, id] of slots) {
+      const keyId = optionalPositiveId(id)
+      if (!keyId) throw new Error('星芒AI Skill 配置里的密钥没有编号')
+      ids.add(keyId)
+    }
+  }
+  return [...ids]
+}
+
 class SkillRouteSkipped extends Error {
   constructor(readonly reason: XingmangAiSkillRouteSkip) {
     super('画图技能这次没有换线路')

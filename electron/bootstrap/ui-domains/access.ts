@@ -2,7 +2,6 @@ import { clipboard } from 'electron'
 import { accountKeyAmount, accountKeyEnableExpiredMessage, accountKeyEnableUsedUpMessage, accountKeyQuota, resolveHistoricalKeyTotal } from '../../account-key-quota'
 import { AccountKeyRevokeRefusedError, revokeAccountKey } from '../../account-key-revoke'
 import { accountKeyNameMaxBytes, accountKeyNameTooLongMessage, cliCatalog, utf8Length, type ProviderId } from '../../catalog'
-import { managedKeyDigest, type StoredManagedSkillKey } from '../../managed-cli-key-store'
 import { createMemoryManagedKeyReplacementStore } from '../../managed-key-replacement-store'
 import { isChatKeyName, type NewApiAccountKey } from '../../new-api-client'
 import { KeyQuotaReadError, type RelayBackendClient } from '../../relay-backend'
@@ -15,7 +14,7 @@ import type {
   UiAccessModelScope,
 } from '../../ui-bridge/core/access-contract'
 import type { UiResult } from '../../ui-bridge/core/common'
-import { inspectXingmangAiSkillKeyIds } from '../../xingmang-ai-skill'
+import { inspectXingmangAiSkillKeyIds, readInstalledXingmangAiSkillKeyIds } from '../../xingmang-ai-skill'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 const pageSize = 100
@@ -108,10 +107,6 @@ function chatConsumer(group: string): string {
   if (/deepseek/i.test(group)) return '首页对话（DeepSeek 模型）'
   const label = describeKnownScope(group)
   return label ? `首页对话（${label}）` : 'AI 对话与画布'
-}
-
-function skillKeyUsage({ id, group, key }: StoredManagedSkillKey) {
-  return { id, group, digest: managedKeyDigest(key) }
 }
 
 function refuseUnverifiedRemoval(): never {
@@ -238,12 +233,18 @@ export function createAccessRuntime(
       automatic.add(entry.id)
       mark(entry.id, chatConsumer(entry.group))
     }
-    if (skills && (skills.codex || skills.image)) {
-      for (const skill of [skills.codex, skills.image]) if (skill) automatic.add(skill.id)
-      if (!previewOnboarding && xingmangAiSkill) {
-        const ids = await inspectXingmangAiSkillKeyIds(xingmangAiSkill.userHome, siteId, skills).catch(() => [])
-        account.assertCurrent()
-        for (const id of ids) mark(id, '画图技能')
+    const remembered = skills && (skills.codex || skills.image)
+    if (remembered) for (const skill of [skills.codex, skills.image]) if (skill) automatic.add(skill.id)
+    if (!previewOnboarding && xingmangAiSkill) {
+      // 本机没记下来源时按配置里的编号标，跟删除前那次核对说同一句话。
+      const ids = await (remembered
+        ? inspectXingmangAiSkillKeyIds(xingmangAiSkill.userHome, siteId, skills)
+        : readInstalledXingmangAiSkillKeyIds(xingmangAiSkill.userHome, siteId)).catch(() => [])
+      account.assertCurrent()
+      for (const id of ids) {
+        if (!byId.has(id)) continue
+        automatic.add(id)
+        mark(id, '画图技能')
       }
     }
     function usage({ id }: NewApiAccountKey): UiAccessEntry['usage'] {
@@ -262,19 +263,11 @@ export function createAccessRuntime(
     return content
   }
 
+  /** 看技能现在的配置，不看本机记录：没存上、读坏了的记录不能说明没在用。 */
   async function drawingSkillUsesKey(account: Account, id: number): Promise<boolean> {
     const { previewOnboarding, xingmangAiSkill } = hostOptions
     if (previewOnboarding || !xingmangAiSkill) return false
-    const { managedCliKeyStore } = environment.currentBusiness()
-    if (managedCliKeyStore.getSiteId() !== account.siteId) refuseUnverifiedRemoval()
-    const skills = await managedCliKeyStore.readSkillKeys(account.userId).catch(refuseUnverifiedRemoval)
-    account.assertCurrent()
-    if (!skills || (skills.image?.id !== id && skills.codex?.id !== id)) return false
-    // 列表打开后配置可能已经换过。双密钥配置要同时核对两把，不能只传待删的那一把。
-    const ids = await inspectXingmangAiSkillKeyIds(xingmangAiSkill.userHome, account.siteId, {
-      image: skills.image && skillKeyUsage(skills.image),
-      codex: skills.codex && skillKeyUsage(skills.codex),
-    }).catch(refuseUnverifiedRemoval)
+    const ids = await readInstalledXingmangAiSkillKeyIds(xingmangAiSkill.userHome, account.siteId).catch(refuseUnverifiedRemoval)
     account.assertCurrent()
     return ids.includes(id)
   }
