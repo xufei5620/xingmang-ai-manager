@@ -89,6 +89,7 @@ export function usePaymentFlow({ domains, billing, account, readyDomains, showTo
   const latest = useRef({ ...options, openSection })
   latest.current = { ...options, openSection }
   const reviewToast = useRef<AbortController | null>(null)
+  const keptToast = useRef<AbortController | null>(null)
   const controller = useMemo(() => {
     function untilLogout(remove: () => void) {
       return account.subscribe((event) => {
@@ -124,13 +125,17 @@ export function usePaymentFlow({ domains, billing, account, readyDomains, showTo
         } })
       },
       onKept({ tradeNo, expiresAt }) {
+        // 又留下一单时只提最新这单，免得「继续支付」点开的是前一单。前一单在最近订单里照样能接着付。
+        keptToast.current?.abort()
+        const { signal } = keptToast.current = new AbortController()
         let used = false
         showToast({
+          signal,
           text: describeKeptOrder(minutesUntil(expiresAt, Date.now())),
           actionLabel: '继续支付',
           until: untilLogout,
           onAction() {
-            if (used) return
+            if (used || signal.aborted) return
             used = true
             void resumeKept(tradeNo)
           },
