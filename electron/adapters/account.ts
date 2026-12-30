@@ -855,7 +855,10 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
       return saved.userId === String(userId)
     }
     if (owner) return owner.realmId === realmId && owner.userId === String(userId)
-    return legacyUsername === null ? null : normalizeRealmLoginIdentifier(legacyUsername) === normalized
+    if (legacyUsername === null) return null
+    if (normalizeRealmLoginIdentifier(legacyUsername) === normalized) return true
+    // 记住的是邮箱、本机又没留下归属时，光凭用户名对不上分不出是别人的，还是这位客户用邮箱登录的。
+    return normalized.includes('@') ? null : false
   }
 
   function unknownRememberedLogin(): never {

@@ -416,8 +416,8 @@ describe('M1-03b part1 main-process account adapter', () => {
     const hidden = { ok: true, data: { identifier: null, hasStoredCredential: false } }
     await expect(f.service.getRememberedLogin()).resolves.toEqual(hidden)
     f.state.hints.clear()
-    await expect(f.service.getRememberedLogin()).resolves.toEqual(hidden)
-    await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    await expect(f.service.getRememberedLogin()).resolves.toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('暂时无法确认') } })
+    await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false })
     expect(f.storeCalls.clear).not.toHaveBeenCalled()
     expect(f.state.remembered['solov-api']?.identifier).toBe(identifier)
     f.state.hints.set(identifier.toLowerCase(), { realmId: 'api-account', userId: '7' })
