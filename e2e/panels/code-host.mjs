@@ -492,6 +492,101 @@ export default function register({ check, open }) {
     assert.deepEqual(await page.evaluate(() => window.codeHost.sent), [])
   })
 
+  async function openTaskList(page, count) {
+    await open('应用1_编程工具', '.code-app')
+    await page.evaluate((count) => {
+      const time = new Date().toISOString()
+      const projects = ['小店官网', '订单表格'].map((name, index) => ({
+        projectId: 'project-' + index, name, folderLabel: name, lastUsedAt: time, conversations: [], layout: null,
+      }))
+      const tasks = Array.from({ length: count }, (_, i) => ({
+        taskId: 'task-' + i, title: '任务 ' + i, projectId: projects[i % 2].projectId, state: i < 2 ? 'done' : 'todo', updatedAt: time,
+      }))
+      sessionStorage.setItem('code-host-preview', JSON.stringify({ projects, tasks, next: 1 }))
+    }, count)
+    await enter(page, { fresh: false })
+    const app = page.locator('.code-app')
+    await app.getByRole('button', { name: '任务清单' }).click()
+    const read = () => page.evaluate(() => JSON.parse(sessionStorage.getItem('code-host-preview')).tasks)
+    return {
+      app, read, before: await read(),
+      undo: page.getByRole('button', { name: '撤销', exact: true }),
+      retry: app.getByRole('button', { name: '重试恢复', exact: true }),
+      clear: app.getByRole('button', { name: '清理已完成（2）' }),
+    }
+  }
+
+  check('coding: retry a task batch after undoing the removal of one of its projects', async (page) => {
+    const { app, read, before, undo, retry, clear } = await openTaskList(page, 3)
+    await clear.click()
+    await page.getByText('已清理 2 项已完成任务').waitFor()
+    await app.locator('.xm-column-folder', { hasText: '小店官网' }).hover()
+    await app.getByRole('button', { name: '小店官网，更多' }).click()
+    await page.getByRole('menuitem', { name: /从列表移除/ }).click()
+    await page.waitForFunction(() => window.codeHost.removed.length === 1)
+    await undo.click()
+    await page.getByText('已从列表移除').waitFor()
+    assert.deepEqual(await read(), before.slice(2))
+    await undo.click()
+    await app.getByRole('checkbox', { name: '任务 2' }).waitFor()
+    await retry.click()
+    await clear.waitFor()
+    assert.equal(await retry.count(), 0)
+    await enter(page, { fresh: false })
+    await app.getByRole('button', { name: '任务清单' }).click()
+    await clear.waitFor()
+    assert.deepEqual(await read(), before)
+    assert.deepEqual(await app.locator('.code-task .text b').allTextContents(), ['任务 2', '任务 0', '任务 1'])
+  })
+
+  check('coding: retry a single task from an empty list even after leaving and failing to save', async (page) => {
+    const { app, read, before, undo, retry } = await openTaskList(page, 1)
+    await app.getByRole('button', { name: '删除任务：任务 0' }).click()
+    await page.getByText('已删除 1 项任务').waitFor()
+    await app.getByRole('button', { name: /返回/ }).first().click()
+    await app.waitFor({ state: 'detached' })
+    await page.evaluate(() => { window.codeHost.failSaves = true })
+    await undo.click()
+    await page.getByRole('button', { name: '智能编程' }).first().click()
+    await app.getByRole('button', { name: '任务清单' }).click()
+    await retry.click()
+    assert.deepEqual(await read(), [])
+    await page.evaluate(() => { window.codeHost.failSaves = false })
+    await retry.click()
+    await app.getByRole('checkbox', { name: '任务 0', checked: true }).waitFor()
+    assert.equal(await retry.count(), 0)
+    assert.deepEqual(await read(), before)
+  })
+
+  check('coding: retry a task batch after making room at the limit without undoing the newer deletion', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    const { app, read, before, undo, retry, clear } = await openTaskList(page, 500)
+    await clear.click()
+    await page.getByText('已清理 2 项已完成任务').waitFor()
+    const input = app.getByRole('textbox', { name: '输入任务' })
+    await input.fill('临时任务')
+    await input.press('Enter')
+    const remove = app.getByRole('button', { name: '删除任务：临时任务' })
+    await remove.waitFor()
+    await undo.click()
+    assert.equal((await read()).length, 499)
+    await retry.waitFor()
+    await app.getByRole('button', { name: /返回/ }).first().click()
+    await app.waitFor({ state: 'detached' })
+    await page.getByRole('button', { name: '智能编程' }).first().click()
+    await app.getByRole('button', { name: '任务清单' }).click()
+    await remove.click()
+    await page.getByText('已删除 1 项任务').waitFor()
+    assert.equal((await read()).length, 498)
+    await retry.click()
+    await clear.waitFor()
+    assert.equal(await retry.count(), 0)
+    assert.deepEqual(await read(), before)
+    await undo.click()
+    await retry.waitFor()
+    assert.deepEqual(await read(), before)
+  })
+
   check('coding: only the task being assigned stays busy across page changes', async (page) => {
     await enter(page, { query: '?slow-assign' })
     await page.getByRole('button', { name: '打开 Codex' }).click()

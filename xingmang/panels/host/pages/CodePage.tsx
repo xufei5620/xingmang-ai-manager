@@ -14,7 +14,7 @@ import type { UiDomainApi } from '../bridge'
 import type { ChatSession, ChatSessionState } from '../chat/chat-session'
 import { HostConversation, type HostConversationProps } from '../chat/HostConversation'
 import { findConversation, shouldReloadChanges, toCodeProject, toCodeTasks, toCodeTools, toProviderId, toRecentWorks, toRunningWorks } from '../code/code-data'
-import { createCodeSession, type CodeSession, type CodeSessionState } from '../code/code-session'
+import { createCodeSession, taskRestoreRetriesOf, type CodeSession, type CodeSessionState } from '../code/code-session'
 import { settingsRequest } from '../page-request'
 import { defineHostPage, type HostPageProps } from './define'
 import { untilLoginEnds } from './launch-tool'
@@ -114,6 +114,8 @@ function ConnectedCodePage({ accountScope, chat, chatState, domains, signedIn, o
   const [chosenProjectId, setChosenProjectId] = useState<string>()
   const [collapsed, setCollapsed] = useState(false)
   const { coding } = domains
+  const retries = taskRestoreRetriesOf(coding)
+  const restoreRetries = useSyncExternalStore(retries.subscribe, retries.getState, retries.getState)
   const agents = signedIn && openFeatures.has('agents') ? domains.agents : undefined
   useEffect(() => code.connect(coding), [code, coding])
   useLayoutEffect(() => {
@@ -309,6 +311,8 @@ function ConnectedCodePage({ accountScope, chat, chatState, domains, signedIn, o
         tasks={toCodeTasks(snapshot, now)}
         assigning={state.assigning}
         removingTasks={state.removingTasks}
+        restoreRetries={restoreRetries}
+        onRetryRestore={(undoId) => void whileSignedIn((signal) => code.retryTaskRestore(undoId, signal))}
         projectId={projectId}
         onProjectChange={setChosenProjectId}
         onAddFolder={() => void addFolder()}

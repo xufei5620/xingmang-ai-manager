@@ -305,6 +305,9 @@
 .code-task-form + section > h2 { margin-top: 24px; }
 .code-task-summary { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; margin: 10px 0 0 4px; font-size: 14px; color: var(--ink-3); }
 .code-task-summary + section > h2 { margin-top: 10px; }
+.code-task-retry { display: flex; align-items: center; gap: 12px; margin-top: 12px; padding: 12px 14px; border-radius: 12px; background: var(--gold-fill); }
+.code-task-retry > div { flex: 1; min-width: 0; font-size: 14px; overflow-wrap: anywhere; }
+.code-task-retry span { display: block; margin-top: 4px; color: var(--ink-2); font-size: 13px; }
 .code-task { min-height: 70px; display: flex; align-items: center; gap: 14px; padding: 8px 14px 8px 18px; }
 .code-task > .text, .code-task-form input { min-width: 0; }
 .code-task-remove:not(:disabled):hover { color: var(--danger); }

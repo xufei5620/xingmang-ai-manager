@@ -1,12 +1,13 @@
 import type { AgentsDomainService, AgentsSnapshot, AgentToolId, AgentToolStatus } from '../../../core/agents-contract'
-import type { CodeWorkbenchDomainService, CodeWorkbenchProject, CodeWorkbenchProviderId, CodeWorkbenchSnapshot } from '../../../core/code-workbench-contract'
+import type { CODE_WORKBENCH_LIMITS, CodeWorkbenchDomainService, CodeWorkbenchProject, CodeWorkbenchProviderId, CodeWorkbenchSnapshot } from '../../../core/code-workbench-contract'
 import type { UiResult } from '../../../core/index'
 import type { ChangesState } from '../../pages/code/ChangesPanel'
+import type { TaskRestoreRetry } from '../../pages/code/TasksPage'
 import { openProject, openWindow, type CodeWorkspaceState } from '../../pages/code/workspace-state'
 import { createHostActionRunner, type HostActionResult } from '../../pages/shared/host-action'
 import type { UiDomainApi } from '../bridge'
 import type { ChatSession } from '../chat/chat-session'
-import { createObservable } from '../observable'
+import { createObservable, type Observable } from '../observable'
 import { createOpenActions } from '../open-actions'
 import { findAgentToolId } from '../pages/agents-view'
 import { toChangesState, toCodeProject, toLayout, toWorkspace } from './code-data'
@@ -137,6 +138,19 @@ function createPendingWork() {
 // 文字始终取自当前工作区，换账号、退出后不沿用上一次登录的指派。
 const pendingDrafts = new WeakMap<CodingApi, Map<string, symbol>>()
 
+// 撤销提示能在离开智能编程后点到。只留重试所需的批次信息，不留旧页面、对话或任务清单。
+const retriesByLogin = new WeakMap<CodingApi, Observable<readonly TaskRestoreRetry[]>>()
+// 主程序最多保留一份满额清单的撤销记录，连续单删时也不必留下更多入口。
+const maxTaskRetries: (typeof CODE_WORKBENCH_LIMITS)['maxTasks'] = 500
+
+export function taskRestoreRetriesOf(api: CodingApi) {
+  const known = retriesByLogin.get(api)
+  if (known) return known
+  const retries = createObservable<readonly TaskRestoreRetry[]>([])
+  retriesByLogin.set(api, retries)
+  return retries
+}
+
 interface Connection {
   readonly api: CodingApi
   readonly drafts: Map<string, symbol>
@@ -180,6 +194,36 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     if (result.ok) return result.data
     if (result.error.code !== 'ACCOUNT_SWITCHED') notify(result.error.customerMessage)
     return undefined
+  }
+
+  /** 只有底部的首次撤销能提供新批次。再次点击必须在这次登录的失败记录里找得到。 */
+  async function restoreTasks(current: Connection, undoId: string, signal?: AbortSignal, firstLabel?: string) {
+    if (signal?.aborted || (connection && connection !== current)) return
+    const retries = taskRestoreRetriesOf(current.api)
+    const previous = retries.getState().find((entry) => entry.undoId === undoId)
+    const label = previous?.label ?? firstLabel
+    if (!label || previous?.busy) return
+    if (previous) retries.setState((items) => items.map((entry) => entry === previous ? { ...entry, busy: true } : entry))
+
+    const reply = await ask(() => current.api.restoreTasks({ undoId }), current.api)
+    const expired = signal?.aborted || (connection && connection !== current)
+    if (expired || reply.ok || reply.error.code === 'ACCOUNT_SWITCHED' || reply.error.code === 'TASK_NOT_FOUND') {
+      if (previous) retries.setState((items) => items.filter((entry) => entry.undoId !== undoId))
+      if (!expired && reply.ok && previous) notify('任务已恢复')
+      else if (!expired) take(reply)
+      return
+    }
+
+    // 主程序没写成就保留整批。腾位置本身还会产生新的撤销，不能让它替换原来的入口。
+    const { code, customerMessage } = reply.error
+    const hint = code === 'PROJECT_NOT_FOUND' ? '原项目回到列表后，可重试恢复。'
+      : code === 'LIMIT_REACHED' ? '恢复时空位不够，腾出位置后可重试。'
+        : customerMessage
+    const retry = { undoId, label, hint, busy: false }
+    retries.setState((items) => previous
+      ? items.map((entry) => entry.undoId === undoId ? retry : entry)
+      : [...items, retry].slice(-maxTaskRetries))
+    notify(connection ? hint : '任务未恢复，请到智能编程的任务清单重试。')
   }
 
   async function reload(): Promise<void> {
@@ -523,17 +567,21 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
       if (signal?.aborted) return undefined
       const result = take(reply)
       if (!result?.removed) return undefined
-      let used = false
+      const { undoId, removed } = result
+      const first = `“${selected[0].title}”`
+      let firstLabel: string | undefined = removed === 1 ? first : `${first}等 ${removed} 项任务`
       return {
-        removed: result.removed,
+        removed,
         async undo(undoSignal?: AbortSignal) {
-          // 提示可以留到别的页面。只用当时那次登录的接口，绝不把撤销编号交给后来的人。
-          if (used || undoSignal?.aborted || (connection && connection !== current)) return
-          used = true
-          const restored = await ask(() => current.api.restoreTasks({ undoId: result.undoId }), current.api)
-          if (!undoSignal?.aborted && (!connection || connection === current)) take(restored)
+          const label = firstLabel
+          firstLabel = undefined
+          await restoreTasks(current, undoId, undoSignal, label)
         },
       }
+    },
+
+    async retryTaskRestore(undoId: string, signal?: AbortSignal) {
+      if (connection) await restoreTasks(connection, undoId, signal)
     },
 
     /** 开一段新对话，把任务写进输入框。发不发由客户定。 */

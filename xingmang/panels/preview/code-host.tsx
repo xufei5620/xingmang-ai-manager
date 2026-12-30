@@ -2,7 +2,7 @@ import { createRoot } from 'react-dom/client'
 // 跟正式入口一样放在最前面：各页面的样式要盖得住它。
 import '../styles/index.css'
 import type { AgentsDomainEvent, AgentToolId, AgentToolStatus } from '../../core/agents-contract'
-import type { CodeWorkbenchConversation, CodeWorkbenchDomainEvent, CodeWorkbenchProject, CodeWorkbenchTask } from '../../core/code-workbench-contract'
+import { CODE_WORKBENCH_LIMITS, type CodeWorkbenchConversation, type CodeWorkbenchDomainEvent, type CodeWorkbenchProject, type CodeWorkbenchTask } from '../../core/code-workbench-contract'
 import type { ChatConversationDetail, ChatDomainEvent, ChatInteractiveRequest } from '../../core/index'
 import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider } from '../host/fake-bridge'
 import { HostApp } from '../host/HostApp'
@@ -75,7 +75,7 @@ function ok<T>(data: T) {
   return { ok: true, data } as const
 }
 
-function refused(code: 'SAVE_FAILED' | 'PROJECT_NOT_FOUND' | 'OPEN_FAILED', customerMessage: string) {
+function refused(code: 'SAVE_FAILED' | 'PROJECT_NOT_FOUND' | 'OPEN_FAILED' | 'LIMIT_REACHED' | 'TASK_NOT_FOUND', customerMessage: string) {
   return { ok: false, error: { code, customerMessage, retryable: true } } as const
 }
 
@@ -281,7 +281,11 @@ const coding: CodingApi = {
   },
   restoreTasks: async ({ undoId }) => {
     const tasks = removedTasks.get(undoId)
-    if (!tasks || window.codeHost.failSaves) return refused('SAVE_FAILED', '任务恢复失败')
+    if (!tasks) return refused('TASK_NOT_FOUND', '未找到这个任务。')
+    if (saved.tasks.length + tasks.length > CODE_WORKBENCH_LIMITS.maxTasks) return refused('LIMIT_REACHED', '数量已达上限，请先清理不再使用的内容。')
+    const listed = new Set(saved.projects.map(({ projectId }) => projectId))
+    if (tasks.some((task) => !listed.has(task.projectId))) return refused('PROJECT_NOT_FOUND', '未找到这个项目，请重新打开该页面。')
+    if (window.codeHost.failSaves) return refused('SAVE_FAILED', '任务恢复失败')
     removedTasks.delete(undoId)
     saved.tasks = [...saved.tasks, ...tasks].sort((a, b) => taskOrder.indexOf(a.taskId) - taskOrder.indexOf(b.taskId))
     commit()
