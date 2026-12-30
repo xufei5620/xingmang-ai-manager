@@ -40,6 +40,23 @@ function restore(journal: MoveJournal) {
 }
 
 describe('tidy moves', () => {
+  it('stops moving when it cannot record a new folder, retaining it for undo', async () => {
+    write('a.txt')
+    write('b.txt')
+    write('c.txt')
+    const report = await runMoves(plan({ 'a.txt': '甲', 'b.txt': '乙', 'c.txt': '乙' }), {
+      signal: new AbortController().signal, onProgress: () => undefined,
+      async save(next) {
+        if (next.createdFolders.includes('乙')) throw Object.assign(new Error('full'), { code: 'ENOSPC' })
+      },
+    })
+    expect(tree()).toEqual({ '甲/a.txt': 'a.txt', 'b.txt': 'b.txt', 'c.txt': 'c.txt' })
+    expect(report.problems.map(({ name }) => name)).toEqual(['b.txt', 'c.txt'])
+    expect(report.journal.createdFolders).toEqual(['甲', '乙'])
+    await restore(report.journal)
+    expect(fs.readdirSync(root).sort()).toEqual(['a.txt', 'b.txt', 'c.txt'])
+  })
+
   it('moves files into new folders and puts them back', async () => {
     write('a.pdf')
     write('b.jpg')

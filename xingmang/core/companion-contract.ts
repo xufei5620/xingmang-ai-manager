@@ -189,9 +189,10 @@ export interface CompanionTidyFile {
 export interface CompanionTidyPlan {
   readonly kind: 'tidy'
   readonly planId: string
-  /** 客户每改一次加一，确认时带回来，确认的一定是眼前这一份。 */
+  /** 每次编辑、开始整理或还原都加一，确认或补存时带回眼前这一版。 */
   readonly revision: number
-  readonly phase: 'awaiting-confirmation' | 'moving' | 'moved' | 'restoring' | 'restored'
+  /** save-pending 表示文件操作已停止，当前记录仍需保存。 */
+  readonly phase: 'awaiting-confirmation' | 'moving' | 'moved' | 'restoring' | 'restored' | 'save-pending'
   readonly folders: readonly { readonly folderId: string; readonly name: string }[]
   readonly files: readonly CompanionTidyFile[]
   readonly processedCount: number
@@ -405,8 +406,8 @@ export interface CompanionDomainService {
     readonly renameFolder?: { readonly folderId: string; readonly name: string }
   }): Reply<CompanionDetail>
   confirmTidyPlan(input: Target & { readonly planId: string; readonly revision: number }): Reply<CompanionDetail>
-  /** 只接着做 notMoved 里的那些，还是客户确认过的那一份，不用 AI。 */
-  continueTidyPlan(input: Target & { readonly planId: string }): Reply<CompanionDetail>
+  /** 默认只继续整理 notMoved 里的文件，不用 AI。带 saveRevision 时只补存这一版的记录，过期也不能移动文件。 */
+  continueTidyPlan(input: Target & { readonly planId: string; readonly saveRevision?: number }): Reply<CompanionDetail>
   restoreTidyPlan(input: Target & { readonly planId: string }): Reply<CompanionDetail>
 
   /** 不传 fileId 就是打开输出文件夹。 */

@@ -49,6 +49,15 @@ const examples: Readonly<Partial<Record<MethodName, Record<string, unknown>>>> =
 }
 
 describe('bots domain input', () => {
+  it('keeps a save-only tidy request distinct from moving more files', () => {
+    const input = { companionId: 'a', planId: 'p', saveRevision: 0 }
+    expect(read('continueTidyPlan', input)).toEqual(input)
+    for (const saveRevision of [-1, 1.5, '1', null, false]) {
+      expect(() => read('continueTidyPlan', { ...input, saveRevision })).toThrow()
+    }
+    expect(() => read('restoreTidyPlan', input)).toThrow()
+  })
+
   const names = Object.keys(botsDomain.methods) as MethodName[]
 
   it('has an example for every method that takes input', () => {

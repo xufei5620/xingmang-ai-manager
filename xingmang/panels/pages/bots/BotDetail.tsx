@@ -240,7 +240,7 @@ export function BotDetail({ bot, joined, startsAtLogin, now, actions }: BotDetai
                   : <NewsBody bot={bot} now={now} settingsOpen={settingsOpen} onSettings={setSettingsOpen} actions={actions} />)}
                 {bot.kind === 'tidy' && !plan && <TidyStart bot={bot} actions={actions} />}
                 {plan && <TidyBoard bot={bot} plan={plan} actions={actions} />}
-                {plan?.phase !== 'moving' && plan?.phase !== 'restoring' && history}
+                {plan?.phase !== 'moving' && plan?.phase !== 'restoring' && plan?.phase !== 'save-pending' && history}
               </div>
             </ScrollArea>
           </div>

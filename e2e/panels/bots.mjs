@@ -90,6 +90,13 @@ function installSetupHost() {
       if (location.search === '?bots-host=restored' && !bot) {
         bot = (await import('/xingmang/panels/fixtures/bots.ts')).tidyRestoredBot
       }
+      if (location.search === '?bots-host=tidy-pending' && !bot) {
+        const { tidyBot, tidyPlan } = await import('/xingmang/panels/fixtures/bots.ts')
+        bot = {
+          ...tidyBot, statusLabel: '整理记录待保存', attentionText: '请检查磁盘空间后重新保存。',
+          result: { ...tidyPlan, phase: 'save-pending', revision: 7 },
+        }
+      }
       if (location.search === '?bots-host=saved' && !bot && !removed) bot = (await import('/xingmang/panels/fixtures/bots.ts')).newsBot
       if (location.search === '?bots-host=asking' && !bot) bot = (await import('/xingmang/panels/fixtures/bots.ts')).salesAskingBot
       if (location.search === '?bots-host=unconfirmed' && !bot && !removed) {
@@ -99,6 +106,7 @@ function installSetupHost() {
       return ok(overview())
     },
     getCompanion: async () => ok(bot),
+    continueTidyPlan: record('continueTidyPlan', async () => save((await import('/xingmang/panels/fixtures/bots.ts')).tidyPartlyMovedBot)),
     getRequestDraft: async () => ok(request),
     saveRequestDraft: async ({ text }) => { request = text; return ok(null) },
     discardDraft: record('discardDraft', () => { discarded = true; return ok(null) }),
@@ -388,6 +396,18 @@ export default function register({ check, open, visit }) {
       ['updateSettings', { companionId: 'sales', chooseFolder: true }],
       ['updateSettings', { companionId: 'sales', folderId: 'fresh', selectedFileIds: ['first'] }],
     ])
+  })
+
+  check('bot host retries only the pending tidy record in a small window', async (page) => {
+    await enter(page, 'tidy-pending')
+    await page.locator('.bots-entry').getByText('文件整理').click()
+    await button(page, '更换文件夹').waitFor()
+    assert.equal(await button(page, '更换文件夹').isDisabled(), true)
+    assert.equal(await button(page, '立即运行').count(), 0)
+    assert.equal(await button(page, '重新保存').count(), 1)
+    await clickInSmallWindow(button(page, '重新保存'))
+    await button(page, '继续整理').waitFor()
+    assert.deepEqual(await calls(page), [['continueTidyPlan', { companionId: 'tidy', planId: 'plan-1', saveRevision: 7 }]])
   })
 
   check('bot host allows another directory after restoring a tidy plan', async (page) => {

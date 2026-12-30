@@ -1111,6 +1111,10 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     }),
     continueTidyPlan: (input) => act(input, async (session, botId, fields) => {
       const tidy = requireTidy(session.find(botId), readId(fields, 'planId'))
+      if ('saveRevision' in fields) {
+        await session.saveTidyResult(botId, tidy.planId, readRevision({ revision: fields.saveRevision }))
+        return
+      }
       if (tidy.phase !== 'moved' || tidy.notMoved.length === 0) throw invalid('没有要继续整理的文件')
       requireMovable()
       resolveTidyFolder(tidy.root, folders)

@@ -10,7 +10,7 @@ import { UnattendedModelError, type UnattendedModelClient } from '../unattended-
 import type { BotEngine, EngineContext, FinishedRun } from './bot-engine'
 import { BotRequestError, BotStepError } from './bot-errors'
 import { invalid } from './bot-input'
-import { archiveTidy, botLimits, pushHistory, subscriptionStopDetail, type StoredBot, type StoredDraft, type StoredRun, type StoredTidy } from './bot-schema'
+import { archiveTidy, botLimits, hasUnsettledTidy, pushHistory, subscriptionStopDetail, type StoredBot, type StoredDraft, type StoredRun, type StoredTidy } from './bot-schema'
 import type { BotStore } from './bot-store'
 import { describeTidy, isSetUp, type BotActivity } from './bot-view'
 import type { CompanionKind, CompanionRunOutcome, CompanionRunRecord, CompanionStopReason } from './contract'
@@ -51,6 +51,8 @@ interface ActiveWork {
 
 interface Entry extends LiveBot {
   active: ActiveWork | null
+  /** 文件已经停下，收尾没写成。不能丢掉最后新建的目录和逐个文件的真实结果。 */
+  pendingTidy?: StoredTidy
   queue: Promise<unknown>
   cancelRemoval?: () => void
   readonly requests: Map<string, string>
@@ -136,6 +138,7 @@ function describeRequestFailure(error: UnattendedModelError): string {
 /** 客户还没处理完眼前这一份，到点了也先不跑。 */
 function describeWaiting({ tidy, question, stopReason }: StoredBot): string | null {
   if (question && stopReason === null) return '未运行，上次待回答'
+  if (hasUnsettledTidy(tidy)) return '未运行，上次整理记录待保存'
   return tidy?.phase === 'awaiting-confirmation' || (tidy?.phase === 'moved' && tidy.notMoved.length > 0) ? '未运行，上次待确认' : null
 }
 
@@ -183,7 +186,7 @@ export function createBotSession(options: BotSessionOptions) {
   function arm(entry: Entry): void {
     const { bot } = entry
     const wanted = bot.after !== null && bot.removedAt === null && !bot.draft && !bot.paused && isSetUp(bot)
-      && !hasUnsavedOutput(bot) && (bot.stopReason === null || bot.stopReason === 'customer')
+      && !hasUnsavedOutput(bot) && !hasUnsettledTidy(bot.tidy) && (bot.stopReason === null || bot.stopReason === 'customer')
     const next = wanted ? JSON.stringify([bot.schedule, bot.after, bot.before]) : null
     if (next === entry.armed) return
     entry.armed = next
@@ -291,6 +294,7 @@ export function createBotSession(options: BotSessionOptions) {
 
   /** 领号写进硬盘就返回，后面的接着跑。 */
   async function startRun(entry: Entry, { due, resume = false, change = (bot) => bot }: StartOptions = {}): Promise<void> {
+    if (hasUnsettledTidy(entry.bot.tidy)) throw invalid('请先保存上次的文件整理记录')
     if (hasUnsavedOutput(entry.bot)) throw invalid('请先保存上次生成的表格，再运行')
     if (entry.selecting) throw invalid('请先确认文件夹')
     if (entry.bot.kind === 'custom' && !isSetUp(entry.bot)) throw invalid('请先选择要读取的文件')
@@ -491,11 +495,33 @@ export function createBotSession(options: BotSessionOptions) {
 
   type FileWork = (journal: MoveJournal, signal: AbortSignal, onProgress: (processed: number) => void) => Promise<Partial<StoredTidy>>
 
+  /** 同一份方案可以分几次继续、还原。旧的保存按钮不能替下一次操作收尾。 */
+  async function saveTidyResult(entry: Entry, retry?: { planId: string; revision: number }): Promise<void> {
+    await update(entry, (bot) => {
+      const plan = bot.tidy
+      if (!hasUnsettledTidy(plan) || (retry && (entry.active || plan.planId !== retry.planId || plan.revision !== retry.revision))) {
+        throw new BotRequestError('STALE_REVISION', '整理记录已更新，请重新查看')
+      }
+      // 断电后核对一次位置即可。补存时即使文件已被挪走，也只写回核对过的那份结果。
+      entry.pendingTidy ??= settleInterruptedMoves(plan)
+      const tidy = entry.pendingTidy
+      return {
+        ...bot, tidy, last: bot.last && { ...bot.last, summary: describeTidy(tidy) },
+        // 等待保存时错过的定时不能在点「重新保存」时补跑。
+        ...(retry && rearmed(bot)),
+      }
+    })
+    entry.pendingTidy = undefined
+  }
+
   /** 搬动和还原共用：先写好要搬什么，再动文件，最后写结果。 */
   async function startFiles(entry: Entry, step: 'moving' | 'restoring', prepare: (tidy: StoredTidy) => StoredTidy, work: FileWork): Promise<void> {
     const active = begin(entry, 'files', { step, processed: 0, progress: null })
     try {
-      await update(entry, (bot) => ({ ...bot, tidy: prepare(bot.tidy!) }))
+      await update(entry, (bot) => {
+        const tidy = prepare(bot.tidy!)
+        return { ...bot, tidy: { ...tidy, revision: tidy.revision + 1 } }
+      })
     } catch (error) {
       end(entry, active)
       throw error
@@ -512,14 +538,12 @@ export function createBotSession(options: BotSessionOptions) {
     active.done = (async () => {
       try {
         const changes = await work(entry.bot.tidy!.journal!, active.controller.signal, onProgress)
-        await update(entry, (bot) => {
-          const tidy = { ...bot.tidy!, ...changes }
-          return { ...bot, tidy, last: bot.last && { ...bot.last, summary: describeTidy(tidy) } }
-        })
+        entry.pendingTidy = { ...entry.bot.tidy!, ...changes }
+        await saveTidyResult(entry)
       } catch (error) {
         onError(error)
-        // 没写成就照硬盘上的记录核对一遍，免得一直停在“整理中”。
-        if (isCurrent()) await update(entry, (bot) => ({ ...bot, tidy: settleInterruptedMoves(bot.tidy!) })).catch(onError)
+        // 临时写不了就再试一次。仍写不成时保留原清单，结束进度后显示「待保存」。
+        if (isCurrent()) await saveTidyResult(entry).catch(onError)
       } finally {
         end(entry, active)
       }
@@ -557,6 +581,7 @@ export function createBotSession(options: BotSessionOptions) {
 
   /** 还原更早的那一次。眼前的方案不动。 */
   function startPastRestore(entry: Entry, planId: string): void {
+    if (hasUnsettledTidy(entry.bot.tidy)) throw invalid('请先保存当前的文件整理记录')
     const { journal, neverMoved } = entry.bot.undo.find((past) => past.planId === planId)!
     const active = begin(entry, 'files', { step: 'restoring', processed: 0, progress: null })
     active.done = (async () => {
@@ -586,7 +611,7 @@ export function createBotSession(options: BotSessionOptions) {
   /** 上次没走完的：没交出去的算中断，交出去的停下等客户，收到回复的接着看完。都不会再发请求。 */
   async function recover(entry: Entry): Promise<void> {
     const { tidy } = entry.bot
-    if (tidy?.phase === 'moving' || tidy?.phase === 'restoring') await update(entry, (bot) => ({ ...bot, tidy: settleInterruptedMoves(bot.tidy!) }))
+    if (hasUnsettledTidy(tidy)) await saveTidyResult(entry, tidy)
     if (rewindAnswer(entry.bot)) await update(entry, (bot) => rewindAnswer(bot) ?? bot)
     const { run, stopReason, question, draft } = entry.bot
     // 草稿建好了、还没来得及去问 AI 就停下：不写明没做成，会一直显示正在生成，也不让再生成。
@@ -642,6 +667,7 @@ export function createBotSession(options: BotSessionOptions) {
     async selectFolder(botId: string, requestId: string, action: string, select: () => Promise<{ path: string; count: number; identity: string | null } | null>): Promise<void> {
       const entry = find(botId)
       if (entry.active || entry.selecting) throw new BotRequestError('ALREADY_RUNNING', '正在处理，请稍后再试')
+      if (hasUnsettledTidy(entry.bot.tidy)) throw invalid('请先保存上次的文件整理记录')
       if (noteRequest(entry, requestId, action)) return
       entry.selecting = true
       try {
@@ -649,7 +675,7 @@ export function createBotSession(options: BotSessionOptions) {
         if (!selected) return
         await update(entry, (previous) => {
           find(botId)
-          if (entry.active || previous.tidy?.phase === 'awaiting-confirmation') throw invalid('请先处理当前的整理方案')
+          if (entry.active || hasUnsettledTidy(previous.tidy) || previous.tidy?.phase === 'awaiting-confirmation') throw invalid('请先处理当前的整理方案')
           const preset = { tidyFileCount: selected.count, ...(selected.identity !== null && { tidyFolderIdentity: selected.identity }) }
           if (previous.folder?.allowed && previous.folder.path === selected.path && selected.identity !== null && previous.preset?.tidyFolderIdentity === selected.identity) {
             return { ...previous, preset, requests: savedRequests(entry) }
@@ -715,6 +741,7 @@ export function createBotSession(options: BotSessionOptions) {
       ? { ...bot, stopReason: null, stopDetail: null, last: describeRun(bot, bot.run, 'awaiting-answer', '待回答') }
       : bot),
     startMoves: (botId: string) => startMoves(find(botId)),
+    saveTidyResult: (botId: string, planId: string, revision: number) => saveTidyResult(find(botId), { planId, revision }),
     startRestore: (botId: string) => startRestore(find(botId)),
     startPastRestore: (botId: string, planId: string) => startPastRestore(find(botId), planId),
     /** 不要的草稿，马上停、马上删，没有撤销。 */

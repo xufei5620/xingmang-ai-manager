@@ -335,10 +335,15 @@ export function pushHistory({ history, undo }: Pick<StoredBot, 'history' | 'undo
     || (index < botLimits.history && Date.parse(startedAt ?? scheduledFor ?? '') >= oldest))
 }
 
+/** 从开始操作前写入清单，到最后一次保存成功为止，不能用另一份方案覆盖它。 */
+export function hasUnsettledTidy(tidy: StoredTidy | null): tidy is StoredTidy & { phase: 'moving' | 'restoring' } {
+  return tidy?.phase === 'moving' || tidy?.phase === 'restoring'
+}
+
 /** 搬过、还没全部还原的那一份挪到旁边留着，眼前空出来给下一次。 */
 export function archiveTidy(bot: StoredBot): StoredBot {
   const { tidy } = bot
-  if (!tidy?.journal || (tidy.phase !== 'moved' && !(tidy.phase === 'restored' && tidy.notRestored.length > 0))) return bot
+  if (!tidy?.journal || (tidy.phase === 'restored' && tidy.notRestored.length === 0)) return bot
   let moves = 0
   const undo = [{ planId: tidy.planId, journal: tidy.journal, neverMoved: tidy.notMoved.map(({ fileId }) => fileId) }, ...bot.undo]
     .filter(({ journal }, index) => (moves += journal.moves.length) <= botLimits.undoMoves && index < botLimits.undoPlans)

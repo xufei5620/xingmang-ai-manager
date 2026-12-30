@@ -171,6 +171,16 @@ export interface MoveReport {
 export async function runMoves(start: MoveJournal, { signal, save, onProgress }: MoveOptions): Promise<MoveReport> {
   let journal = start
   const problems: MoveProblem[] = []
+  // 新目录已建好却没记住时，同一目录里的下一个文件也不能搬。保留这份清单供补存、还原。
+  let recordFailed = false
+  async function recordChange(): Promise<void> {
+    try {
+      await save(journal)
+    } catch (error) {
+      recordFailed = true
+      throw error
+    }
+  }
   if (!signal.aborted) {
     journal = reserveNames(start)
     if (journal !== start) await save(journal)
@@ -186,8 +196,8 @@ export async function runMoves(start: MoveJournal, { signal, save, onProgress }:
       onProgress(index + 1)
       continue
     }
-    if (signal.aborted) {
-      fail('已停止')
+    if (signal.aborted || recordFailed) {
+      fail(recordFailed ? '整理记录未能保存' : '已停止')
       continue
     }
     if (place !== 'home') {
@@ -205,7 +215,7 @@ export async function runMoves(start: MoveJournal, { signal, save, onProgress }:
       const folder = prepareFolder(journal, original.folderName)
       if (folder.created) {
         journal = { ...journal, createdFolders: [...journal.createdFolders, original.folderName] }
-        await save(journal)
+        await recordChange()
       }
       removeStaleClaim(targetPath(journal, journal.moves[index]!), journal.claimMark)
       let result: 'done' | 'occupied' | 'changed' = 'occupied'
@@ -217,7 +227,7 @@ export async function runMoves(start: MoveJournal, { signal, save, onProgress }:
         const current = journal.moves[index]!
         if (current.targetName !== targetName || !current.reserved) {
           journal = { ...journal, moves: journal.moves.map((move, position) => position === index ? { ...move, targetName, reserved: true } : move) }
-          await save(journal)
+          await recordChange()
         }
         result = await claimAndRename(homePath(journal, original), target, original.identity, journal.claimMark)
       }
