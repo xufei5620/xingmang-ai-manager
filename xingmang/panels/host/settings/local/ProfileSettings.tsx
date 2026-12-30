@@ -74,14 +74,11 @@ function useLoginDevices(account: AccountDomainService, supported: boolean, syst
   return { devices: { status: 'ready', systemLabel, others }, reload: retry, refresh }
 }
 
-function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved, showToast }: HostSettingsProps<'avatars'>) {
+function ProfileSettings({ account, domains, platform, runningTaskCount, readLocalWork, unsaved, showToast }: HostSettingsProps<'avatars'>) {
   const loadLocal = useCallback(() => readLocalAccount(account), [account])
   const loadProfile = useCallback(() => account.getProfile(), [account])
-  const { data: local, retry: retryLocal, refresh: refreshLocal, refreshAfterWrite } = useLoaded(loadLocal)
-  const [pending, setPending] = useState(() => pendingClears.get(account))
-  const login = local.status === 'ready' ? profileLogin(local.value.session) : null
-  const clearing = pending?.login === login ? pending : undefined
-  const { data, retry, refresh: refreshProfile } = useLoaded(loadProfile, { retryOnReconnect: true })
+  const { data: localResult, retry: retryLocal, refresh: refreshLocal, refreshAfterWrite } = useLoaded(loadLocal)
+  const { data: profileResult, retry, refresh: refreshProfile } = useLoaded(loadProfile, { retryOnReconnect: true })
   const refresh = useCallback(() => {
     refreshLocal()
     refreshProfile()
@@ -89,6 +86,16 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
   const { avatar, imageUrl } = useAvatar(domains.avatars)
   const [nameDraft, setNameDraft, , trackRename] = useSettingsDraft('display-name')
   const [dialog, setDialog] = useState<'avatar' | 'password' | 'reset-code' | 'sign-out'>()
+  // 同号续登后两份资料会重读。等待读取时别把正在编辑的弹窗换成加载页，换人时整页按账号重建。
+  const [editing, setEditing] = useState<{ local: typeof localResult; data: typeof profileResult }>()
+  if (!dialog && editing) setEditing(undefined)
+  else if (dialog && localResult.status === 'ready' && profileResult.status === 'ready'
+    && (editing?.local !== localResult || editing.data !== profileResult)) setEditing({ local: localResult, data: profileResult })
+  const local = dialog && editing && localResult.status === 'loading' ? editing.local : localResult
+  const data = dialog && editing && profileResult.status === 'loading' ? editing.data : profileResult
+  const [pending, setPending] = useState(() => pendingClears.get(account))
+  const login = local.status === 'ready' ? profileLogin(local.value.session) : null
+  const clearing = pending?.login === login ? pending : undefined
   const checking = useLatestRequest()
   const [signOut, setSignOut] = useState<AccountTasks & { unsavedBoardCount: number }>()
   const [codeNote, setCodeNote] = useState('')
@@ -132,7 +139,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
     const current = checking.begin()
     const unsavedBoardCount = await saveBeforeLeaving(unsaved)
     if (!current()) return
-    const tasks = await readAccountTasks(account, '退出登录', runningTaskCount)
+    const tasks = await readAccountTasks(account, '退出登录', runningTaskCount, readLocalWork)
     if (!current()) return
     if (!tasks) return showToast({ text: taskReadFailure })
     setSignOut({ ...tasks, unsavedBoardCount })

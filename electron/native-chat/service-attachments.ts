@@ -222,6 +222,7 @@ export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatA
 
   return {
     methods,
+    hasPendingAttachments: () => held.size > 0,
     limits: () => host ? limits : noLimits,
     parseIds,
     /** What goes out with a message. The renderer's own idea of names and sizes is not used. */

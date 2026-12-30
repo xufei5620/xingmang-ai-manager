@@ -158,6 +158,8 @@ export interface FirstRunPendingSendSnapshot {
   readonly actionHint: UiActionHint
   /** 因切换首页工具或准备其他工具自动撤回时为 true，供界面将原草稿回填输入框。 */
   readonly restoreToComposer: boolean
+  /** 原文已经存在这台电脑上：换账号、退出以后，同一个人再登录会放回输入框，不会自己发。没存好、说不准发没发出去时没有。 */
+  readonly savedForReturn?: true
   readonly customerMessage: string
 }
 

@@ -53,6 +53,7 @@ export default function register({ check, open }) {
         const [balance, setBalance] = React.useState(null)
         window.showBalance = setBalance
         const [login, setLogin] = React.useState({ owner: 'xm:1', revision: 1 })
+        const accountScope = React.useMemo(() => ({}), [login.owner])
         window.login = setLogin
         const api = React.useMemo(() => ({ ...firstRun, async getState() {
           const { data } = await firstRun.getState()
@@ -64,7 +65,7 @@ export default function register({ check, open }) {
           React.createElement('button', { onClick: () => setAtHome(false) }, '查看'),
           React.createElement('button', { onClick: () => home.control.install() }, '首页重试'))
         return home && React.createElement(HostPendingMessage, {
-          home, chat, state, platform: 'windows', openFeatures: new Set(), header: { back: { label: '首页', onBack: () => setAtHome(true) } }, onRecharge: quiet,
+          accountScope, home, chat, state, platform: 'windows', openFeatures: new Set(), header: { back: { label: '首页', onBack: () => setAtHome(true) } }, onRecharge: quiet,
         })
       }
       const place = document.createElement('div')

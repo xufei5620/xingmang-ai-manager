@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { PendingSupportDraft } from '../../core/close-window-contract'
 import { describeSupportLoss, useSupportWarning } from '../pages/account/SupportDraftWarning'
 import { Avatar } from '../ui/Avatar'
@@ -28,6 +28,8 @@ interface AccountMenuProps {
   onOpen(target: AccountMenuTarget): void
   onSwitchAccount(): void
   hasRunningConversations?: boolean
+  /** 有别的内容也需要确认时，交给外壳一起问。 */
+  needsCombinedWarning?(): Promise<boolean>
   onSignOut(warned?: PendingSupportDraft): void
 }
 
@@ -52,7 +54,19 @@ export function AccountMenu(props: AccountMenuProps) {
   const pending = props.restoring ? undefined : supportDraft
   const { guard, question, cancelSignOut } = useAccountLeave('after-menu')
   const [asking, setAsking] = useState(false)
+  const [checking, setChecking] = useState<Promise<boolean>>()
   const confirm = useDeliberateClick()
+  useEffect(() => {
+    if (!checking) return
+    let current = true
+    void checking.then((combined) => {
+      if (!current) return
+      setChecking(undefined)
+      if (combined) signOut()
+      else if (pending) setAsking(true)
+    })
+    return () => { current = false }
+  }, [checking, pending])
   if (asking && !pending) setAsking(false)
   if (question) return question
   if (cancelSignOut) {
@@ -66,7 +80,14 @@ export function AccountMenu(props: AccountMenuProps) {
     )
   }
 
-  // 还有对话在回答时，把客服提醒交给同一个退出框。菜单里已经问过的内容不用再问。
+  function requestSignOut() {
+    if (checking) return
+    if (!pending || props.hasRunningConversations) return signOut()
+    if (props.needsCombinedWarning) setChecking(props.needsCombinedWarning())
+    else setAsking(true)
+  }
+
+  // 菜单里已经问过的内容不用再问。
   function signOut() {
     setAsking(false)
     guard(() => props.onSignOut(asking ? pending : undefined))
@@ -118,7 +139,7 @@ export function AccountMenu(props: AccountMenuProps) {
           { target: 'updates', icon: 'refresh-cw', label: '版本更新', hint: props.updateLabel, accentHint: Boolean(props.updateLabel) },
         ])}
         <div className="xm-menu-rule" />
-        <MenuRow icon="log-out" label="退出登录" hint="" onSelect={() => pending && !props.hasRunningConversations ? setAsking(true) : signOut()} />
+        <MenuRow icon="log-out" label="退出登录" hint="" onSelect={requestSignOut} />
       </PopoverCard>
     </>
   )

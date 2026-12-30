@@ -24,6 +24,10 @@ export function createTaskDraft(): TaskDraft {
 
 const kept = new WeakMap<object, TaskDraft>()
 
+export function hasTaskDraft(accountScope: object): boolean {
+  return Boolean(kept.get(accountScope)?.read().trim())
+}
+
 /** 按这一次登录的人分开，换了人看不到上一个人写的。 */
 export function taskDraftOf(accountScope: object): TaskDraft {
   const known = kept.get(accountScope)

@@ -82,6 +82,22 @@ describe('1.0 account host', () => {
     host.dispose()
   })
 
+  it('includes live Bot work but never unsent messages or work from a signed-out session', async () => {
+    const bot = { label: 'Bot', count: 1, mayCost: true }
+    const moving = { label: '文件整理', count: 2, mayCost: false }
+    const activeWork = vi.fn(() => [bot, moving, { label: '消息', count: 1, mayCost: false, message: 'unsent' as const }])
+    const { host } = createFixture(undefined, false, 'api-account', activeWork)
+    try {
+      const result = await host.service.getSession()
+      expect(result.ok && result.data.runningWork).toEqual([bot, moving])
+      expect(await host.service.logout()).toMatchObject({ ok: true })
+      const signedOut = await host.service.getSession()
+      expect(signedOut).toMatchObject({ ok: true, data: { authenticated: false } })
+      expect(signedOut).not.toHaveProperty('data.runningWork')
+      expect(activeWork).toHaveBeenCalledOnce()
+    } finally { host.dispose() }
+  })
+
   describe.each(['xm-account', 'api-account'] as const)('%s login failures', (realmId) => {
     const identifier = 'user-7@example.test'
     const stored = { version: 1 as const, identifier, password: 'fixture-saved-password' }

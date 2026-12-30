@@ -28,6 +28,19 @@ function installTeamworkHost({ refuseFirst = false, pendingNote = false }) {
     }]
   }
   const drafts = new Map()
+  const accountListeners = new Set()
+  let customer = 7
+  window.changeTeamworkLogin = async (userId, revision) => {
+    // 真程序按账号分开存。换成另一个人，就读不到上一个人没发的那句。
+    if (userId !== null && userId !== customer) drafts.clear()
+    if (userId !== null) customer = userId
+    const { createFakeSession } = await setup
+    const event = userId === null
+      ? { type: 'session-expired', sessionRevision: revision, notice: { expiredUserId: 7, identifierHint: 'member-7', reason: 'sessionExpired', customerMessage: '登录已过期' } }
+      : { type: 'session-changed', sessionRevision: revision, session: createFakeSession({ userId, revision }) }
+    for (const listen of accountListeners) listen(event)
+  }
+  window.teamworkReads = []
   const teamwork = {
     listFollowUpDrafts: async () => ok(structuredClone([...drafts.values()])),
     async saveFollowUpDraft(input) {
@@ -69,9 +82,14 @@ function installTeamworkHost({ refuseFirst = false, pendingNote = false }) {
       return ok({ ...structuredClone(failed), revision: 8, status: 'planning', coordinatorProviderId: input.coordinatorProviderId })
     },
   }
+  // 每次登录拿到的是新包的一层；用例要改返回的内容，改这一份。
+  window.teamworkService = teamwork
   const taskRollback = service({ subscribe: quiet })
   window.xingmangUi = {
-    account: service({ getSession: async () => ok((await setup).createFakeSession()), subscribe: quiet }),
+    account: service({
+      getSession: async () => ok((await setup).createFakeSession()),
+      subscribe(listen) { accountListeners.add(listen); return () => accountListeners.delete(listen) },
+    }),
     window: service({ getState: async () => ok((await setup).fakeWindowState), subscribe: quiet }),
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({
@@ -83,7 +101,20 @@ function installTeamworkHost({ refuseFirst = false, pendingNote = false }) {
       listConversations: async () => ok({ items: [], nextCursor: null }),
       listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [] }),
     }),
-    domains: { list: async () => ok({ ready: ['teamwork', 'taskRollback'], failed: [] }), forSession: () => ({ teamwork, taskRollback }) },
+    domains: {
+      list: async () => ok({ ready: ['teamwork', 'taskRollback'], failed: [] }),
+      forSession: (revision) => ({
+        teamwork: {
+          ...teamwork,
+          async getByConversation(input) {
+            window.teamworkReads.push([revision, input.conversationId])
+            if (revision === null) return { ok: false, error: { code: 'LOGIN_REQUIRED', customerMessage: '登录过期，无法读取分工' } }
+            return teamwork.getByConversation(input)
+          },
+        },
+        taskRollback,
+      }),
+    },
   }
 }
 
@@ -311,6 +342,38 @@ export default function register({ check, open, visit }) {
       assert.deepEqual(await page.evaluate(() => window.planCalls), [
         { teamworkId: 'team', revision: 8, taskId: 'draft', action: { kind: 'accept-without-note' } },
       ])
+    } finally { await page.close() }
+  })
+
+  check('teamwork keeps the open task and its unsent follow-up across expiry only for the same account', async (shared) => {
+    await openTeamwork('多AI分工01_拆分任务')
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await visitTeamwork(page, shared)
+      const openTask = async () => {
+        await page.locator('.xm-sidebar').getByRole('button', { name: '历史对话' }).click()
+        await page.locator('li.history-row').getByText('整理旅行照片').click()
+        await page.locator('.teamwork textarea').waitFor()
+      }
+      await openTask()
+      const draft = page.locator('.teamwork textarea')
+      await draft.fill('  图片保留原日期  ')
+      const before = await page.evaluate(() => window.teamworkReads)
+      await page.evaluate(() => window.changeTeamworkLogin(null, 2))
+      await page.getByRole('dialog', { name: '重新登录' }).waitFor()
+      assert.deepEqual(await page.evaluate(() => window.teamworkReads), before)
+      assert.doesNotMatch(await page.locator('.teamwork').innerText(), /无法读取分工|未能读取此任务|没有找到此任务/)
+      assert.equal(await draft.inputValue(), '  图片保留原日期  ')
+      await page.evaluate(() => window.changeTeamworkLogin(7, 3))
+      await page.waitForFunction(() => window.teamworkReads.some(([revision]) => revision === 3))
+      await page.getByRole('region', { name: '任务清单生成失败' }).waitFor()
+      assert.equal(await draft.inputValue(), '  图片保留原日期  ')
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [])
+      await page.evaluate(() => window.changeTeamworkLogin(8, 4))
+      await page.locator('.teamwork').waitFor({ state: 'detached' })
+      await openTask()
+      assert.equal(await draft.inputValue(), '')
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [])
     } finally {
       await page.close()
     }
@@ -395,7 +458,8 @@ export default function register({ check, open, visit }) {
     try {
       await visitTeamwork(page, shared)
       await page.evaluate(async () => {
-        const { teamwork, taskRollback } = window.xingmangUi.domains.forSession()
+        const { taskRollback } = window.xingmangUi.domains.forSession()
+        const teamwork = window.teamworkService
         const team = (await teamwork.getByConversation()).data
         teamwork.getByConversation = async () => ({ ok: true, data: { ...team, status: 'completed', startBlockedReason: null } })
         const file = {
@@ -596,7 +660,7 @@ export default function register({ check, open, visit }) {
       const place = document.createElement('div')
       document.querySelector('.teamwork').replaceWith(place)
       ReactDom.createRoot(place).render(React.createElement(OverlayRootContext.Provider, { value: document.querySelector('.xm-overlay-root') },
-        teamworkPage.render({ accountScope: {}, domains, openedId: data.conversationId, back: { label: '历史对话' }, showToast() {} })))
+        teamworkPage.render({ domains, accountScope: {}, signedIn: true, openedId: data.conversationId, back: { label: '历史对话' }, showToast() {} })))
     }, { client: client.url(), react: react.url(), original, draft, missing, file })
     if (file) {
       const tab = page.getByRole('radio', { name: '结果', exact: true })

@@ -1,8 +1,11 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { Button } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import type { PendingMessageView } from './types'
 import { usePendingAction } from './use-pending-action'
+
+/** 只有正式窗口需要在离开账号时提醒。退出编辑就撤下提醒，不把原话交出去。 */
+export const PendingEditTracker = createContext<(() => () => void) | null>(null)
 
 export interface PendingMessageActions {
   /** 开始改：主程序从这一刻起不发，装好了也等着。 */
@@ -28,6 +31,9 @@ function MessageEditor({ text, saveLabel, onSave, onCancel }: { text: string; sa
   const [draft, setDraft] = useState(text)
   const input = useRef<HTMLTextAreaElement>(null)
   const { pending, run } = usePendingAction()
+  const track = useContext(PendingEditTracker)
+  const edited = draft !== text
+  useLayoutEffect(() => edited ? track?.() : undefined, [edited, track])
 
   useEffect(() => {
     const element = input.current

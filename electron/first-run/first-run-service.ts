@@ -247,7 +247,7 @@ const emptyPending: FirstRunPendingSendSnapshot = {
   failureCode: null, failureMessage: null, actionHint: 'none', restoreToComposer: false, customerMessage: '',
 }
 
-function describePending(pending: PendingSend | null): FirstRunPendingSendSnapshot {
+function describePending(pending: PendingSend | null, kept: boolean): FirstRunPendingSendSnapshot {
   if (!pending) return emptyPending
   const { phase } = pending
   // 说不准发没发出去的不给「修改」：改了就是另一条，上一条要是真发了，客户会付两次钱。
@@ -267,6 +267,7 @@ function describePending(pending: PendingSend | null): FirstRunPendingSendSnapsh
     failureMessage: pending.failure?.message ?? null,
     actionHint: pending.failure?.actionHint ?? 'none',
     restoreToComposer: pending.restoreToComposer,
+    ...(kept && !unconfirmed && (waiting || phase === 'editing') ? { savedForReturn: true as const } : {}),
     customerMessage: pending.message,
   }
 }
@@ -319,18 +320,32 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     for (const id of pending?.heldIds ?? []) void options.unsent?.drop(target.lease, id)
   }
 
+  function describeCurrent(target: Session): FirstRunPendingSendSnapshot {
+    const { lease, pending } = target
+    return describePending(pending, pending !== null && options.unsent?.isKept(lease, pending.id) === true)
+  }
+
   /** 电脑里留的那一份跟着这条走：还没发的留着，发出去的、说不准发没发的不留。 */
-  function hold(target: Session): void {
+  function hold(target: Session): void | Promise<void> {
     const { pending } = target
     // 正在发的由发送那一步自己拿掉、放回；上次留下的本来就在，等界面收到了再删。
     if (!pending || pending.phase === 'auto-dispatching') return
     if (pending.phase === 'dispatched' || pending.unconfirmed) dropHeld(target, pending)
-    else if (pending.heldIds.includes(pending.id)) void options.unsent?.keep(target.lease, pending.id, pending.draft)
+    else if (pending.heldIds.includes(pending.id)) return options.unsent?.keep(target.lease, pending.id, pending.draft)
   }
 
   function emitPending(target: Session): void {
-    hold(target)
-    emit({ type: 'pending-send-changed', sessionRevision: target.lease.sessionRevision, pendingSend: describePending(target.pending) })
+    const { pending } = target
+    const keeping = hold(target)
+    const told = describeCurrent(target)
+    emit({ type: 'pending-send-changed', sessionRevision: target.lease.sessionRevision, pendingSend: told })
+    // 存盘比通知晚一步。存好了再说一次，离开账号前那一问才不会把已经存好的说成会丢。
+    if (!keeping || told.savedForReturn) return
+    void keeping.then(() => {
+      if (session !== target || target.pending !== pending) return
+      const pendingSend = describeCurrent(target)
+      if (pendingSend.savedForReturn) emit({ type: 'pending-send-changed', sessionRevision: target.lease.sessionRevision, pendingSend })
+    })
   }
 
   function emitResolution(target: Session): void {
@@ -1105,7 +1120,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
           defaultTool: target.resolution,
           installState: target.install,
           otherInstalls: otherInstalls(target),
-          pendingSend: describePending(target.pending),
+          pendingSend: describeCurrent(target),
           upgradeNotice: options.upgradeNotice.snapshot(),
           artifacts: options.artifacts.list(target.lease),
         }
@@ -1244,7 +1259,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         }
         options.metrics?.mark('first_send_clicked')
         emitPending(target)
-        return { ok: true, data: describePending(target.pending) }
+        return { ok: true, data: describeCurrent(target) }
       })
     },
 
@@ -1253,12 +1268,12 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         const pending = findPending(target, input)
         if (!pending) return pendingNotFound()
         if (isUnconfirmed(pending)) return fail('PENDING_SEND_INVALID_STATE', maybeSentMessage)
-        if (!describePending(pending).canEdit) return fail('PENDING_SEND_INVALID_STATE', '这条消息现在不能修改。')
+        if (!describeCurrent(target).canEdit) return fail('PENDING_SEND_INVALID_STATE', '这条消息现在不能修改。')
         pending.phase = 'editing'
         pending.failure = null
         pending.message = '修改完成前不会发送。'
         emitPending(target)
-        return { ok: true, data: describePending(pending) }
+        return { ok: true, data: describeCurrent(target) }
       })
     },
 
@@ -1284,7 +1299,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         pending.message = waiting ? queuedMessage : pausedInstallMessage(target.install)
         emitPending(target)
         await dispatchIfReady(target)
-        return { ok: true, data: describePending(target.pending) }
+        return { ok: true, data: describeCurrent(target) }
       })
     },
 
@@ -1300,10 +1315,10 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         // 说不准的只是核对，用的还是原来那条对话，不会另外扣一次。
         if (!isUnconfirmed(pending) && providerBillingSource(provider) !== pending.draft.billingSourceKind) {
           returnPendingToComposer(target, billingChangedMessage)
-          return { ok: true, data: describePending(target.pending) }
+          return { ok: true, data: describeCurrent(target) }
         }
         await sendPending(target, pending)
-        return { ok: true, data: describePending(target.pending) }
+        return { ok: true, data: describeCurrent(target) }
       })
     },
 
@@ -1313,7 +1328,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         if (!pending) return pendingNotFound()
         // 换工具时自动退回的那条，界面填回输入框后再撤回一次就算收到，之后不再重复回填。
         const acknowledging = pending.phase === 'withdrawn'
-        if (!acknowledging && !describePending(pending).canWithdraw) {
+        if (!acknowledging && !describePending(pending, false).canWithdraw) {
           return fail('PENDING_SEND_INVALID_STATE', '这条消息已发送，无法撤回。')
         }
         const withdrawn: PendingSend = {
@@ -1325,7 +1340,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         }
         target.pending = null
         dropHeld(target, pending)
-        const snapshot = describePending(withdrawn)
+        const snapshot = describePending(withdrawn, false)
         emit({
           type: 'pending-send-changed',
           sessionRevision: target.lease.sessionRevision,

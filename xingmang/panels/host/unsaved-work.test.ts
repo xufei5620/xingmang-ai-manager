@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { saveBeforeLeaving, unsavedWorkOf, type UnsavedSource } from './unsaved-work'
+import { emptyChatState } from './chat/chat-session'
+import { pendingChatDraft, saveBeforeLeaving, unsavedWorkOf, type UnsavedSource } from './unsaved-work'
 
 function createSource(count: number) {
   const listeners = new Set<() => void>()
@@ -34,6 +35,34 @@ describe('unsaved work', () => {
     expect(work.mailDraft).toBe(false)
     expect(work.supportDraft).toBe('screenshot')
     expect(changed).toHaveBeenCalledTimes(3)
+  })
+
+  it('reports only unsaved text and live attachments, including a refused send', () => {
+    const shot = { kind: 'image', attachmentId: 'shot', name: 'photo.png', sizeBytes: 7 } as const
+    const changed = { ...emptyChatState, homeText: 'private', wordsAtRisk: true }
+    expect(pendingChatDraft(changed)).toBe('text')
+    expect(pendingChatDraft({ ...changed, homeAttachments: [shot] })).toBe('both')
+    expect(pendingChatDraft({ ...changed, wordsAtRisk: false })).toBeUndefined()
+    const waiting = {
+      status: 'ready', text: '', attachments: [], skills: [], earlier: 'idle', diffs: {}, questionLog: [],
+      outgoing: { text: 'hello', attachments: [], status: { kind: 'unsent' } },
+      outgoingAttachments: [shot],
+    } as const
+    expect(pendingChatDraft({ ...emptyChatState, conversations: { a: waiting } })).toBe('attachment')
+    expect(pendingChatDraft({ ...emptyChatState, conversations: { a: { ...waiting, outgoing: undefined } } })).toBeUndefined()
+  })
+
+  it('distinguishes a live held upload from skill names and restored attachment labels', () => {
+    const item = { retryText: '旧问题', modelId: null, reasoningEffort: null, permissionMode: null, interactionMode: null, fastMode: null }
+    const view = {
+      status: 'ready', text: '', attachments: [], skills: [], earlier: 'idle', diffs: {}, questionLog: [], heldQuestions: [item],
+    } as const
+    const state = { ...emptyChatState, conversations: { id: view } }
+    const held = { heldAttachments: () => [{ key: 'shot', name: 'file', icon: 'image' as const }] }
+    expect(pendingChatDraft(state, held)).toBe('attachment')
+    expect(pendingChatDraft(state, { heldAttachments: () => [{ key: 'skill:s', name: 's', icon: 'wand-sparkles' }] })).toBeUndefined()
+    const restored = { ...view, heldQuestions: [{ ...item, unconfirmed: true }] }
+    expect(pendingChatDraft({ ...state, conversations: { id: restored } }, held)).toBeUndefined()
   })
 
   it('belongs to one signed-in person and adds up what every page reported', () => {

@@ -42,6 +42,12 @@ export function readyDraft(draft: MailReplyDraft): ReadyDraft {
   return { status: 'ready', pieces: toDraftPieces(draft), chineseMeaning: draft.chineseMeaning }
 }
 
+/** 没提交的要求、手改过还没复制走的草稿。改回原样的不算。 */
+function hasReplyDraft({ instruction, drafts }: ReplyWork): boolean {
+  if (instruction.trim() && drafts[draftKey({ instruction })]?.status !== 'ready') return true
+  return Object.values(drafts).some((draft) => draft.status === 'ready' && draft.editedFrom !== undefined)
+}
+
 export function editDraft(draft: ReadyDraft, pieces: ReadonlyArray<DraftPiece>): ReadyDraft {
   const original = draft.editedFrom ?? draft.pieces
   // 不能只比复制出来的字。整段删掉，和留着一个没填的空，复制出来一样。
@@ -68,6 +74,7 @@ export function savedDraftsFor(mailId: string, drafts?: readonly MailReplyDraft[
  */
 export interface ReplyWorkStore {
   get(mailId: string): ReplyWork
+  hasDraft(): boolean
   change(mailId: string, edit: (work: ReplyWork) => ReplyWork): void
   /** 断开邮箱以后只留这几封的，别的连同写到一半的字一起清掉。 */
   retain(mailIds: ReadonlySet<string>): void
@@ -84,6 +91,7 @@ export function createReplyWorkStore(): ReplyWorkStore {
   }
   return {
     get: (mailId) => works.get(mailId) ?? untouched,
+    hasDraft: () => [...works.values()].some(hasReplyDraft),
     change(mailId, edit) {
       works.set(mailId, edit(works.get(mailId) ?? untouched))
       publish()

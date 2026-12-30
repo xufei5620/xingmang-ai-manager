@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { ChatSessionState } from '../chat/chat-session'
+import { emptyChatState, type ChatSessionState } from '../chat/chat-session'
 import { createFakeSession } from '../fake-bridge'
 import { countRunningConversations, readAccountTasks } from './running-tasks'
 
@@ -39,6 +39,18 @@ describe('running conversations', () => {
   it('does not treat a failed activity read as permission to leave', async () => {
     const account = { getSession: async () => { throw new Error('disconnected') } }
     expect(await readAccountTasks(account, '退出登录', 0)).toBeNull()
+  })
+
+  it('counts a new conversation before it has an id', () => {
+    const creating = { ...emptyChatState, creating: true }
+    expect(countRunningConversations(creating)).toBe(1)
+  })
+
+  it('includes sends before the first turn event without double counting active turns or counting refusals', () => {
+    const sending = { status: 'ready', text: '', attachments: [], skills: [], earlier: 'idle', diffs: {}, questionLog: [],
+      outgoing: { text: 'hello', attachments: [], status: { kind: 'sending' } } } as const
+    const refused = { ...sending, outgoing: { ...sending.outgoing, status: { kind: 'unsent' } } } as const
+    expect(countRunningConversations({ ...state({ a: 'started' }), conversations: { a: sending, b: sending, c: refused } })).toBe(2)
   })
 
   it('counts each conversation once, whichever copy heard about it first', () => {

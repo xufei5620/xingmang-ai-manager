@@ -19,8 +19,8 @@ interface AccountSwitcherProps {
   problemCode?: string
   /** 跟在那句失败后面的按钮。 */
   failureAction?: { readonly label: string; onSelect(): void }
-  /** 有任务还在进行、画布还没存上时，先问一句。 */
-  asking?: { runningTaskCount: number; runningTaskWarning?: string; unsavedBoardCount?: number; onConfirm(): void; onCancel(): void }
+  /** 有任务还在进行、有写了一半的、画布还没存上时，先问一句。 */
+  asking?: { runningTaskCount: number; runningTaskWarning?: string; draftWarning?: string; unsavedBoardCount?: number; onConfirm(): void; onCancel(): void }
   onBack(): void
   onSwitch(id: string): void
   /** 当前这一个不能移除。已经问过客户了。 */
@@ -42,7 +42,7 @@ function RemoveAccountAsk({ name, onConfirm, onCancel }: { name: string; onConfi
 }
 
 /** 它压在「添加账号」和最后一个账号上，双击那两处，第二下正好落在「继续切换」上。 */
-function SwitchAccountAsk({ runningTaskCount, runningTaskWarning, unsavedBoardCount = 0, onConfirm, onCancel }: NonNullable<AccountSwitcherProps['asking']>) {
+function SwitchAccountAsk({ runningTaskCount, runningTaskWarning, draftWarning, unsavedBoardCount = 0, onConfirm, onCancel }: NonNullable<AccountSwitcherProps['asking']>) {
   const accept = useDeliberateClick()
   const { pending } = useSupportWarning()
   return (
@@ -51,6 +51,7 @@ function SwitchAccountAsk({ runningTaskCount, runningTaskWarning, unsavedBoardCo
         <p id="account-switcher-ask">
           {pending && describeSupportLoss(pending, '切换账号')}
           {unsavedBoardCount > 0 && `有 ${unsavedBoardCount} 个画布还没存上，切换账号后就没了。`}
+          {draftWarning}
           {runningTaskCount > 0 && (runningTaskWarning ?? `${runningTaskCount} 个对话正在进行，切换账号后将停止。`)}
         </p>
         <div><Button variant="quiet" autoFocus onClick={onCancel}>取消</Button><Button variant="primary" onClick={(event) => accept(event, onConfirm)}>继续切换</Button></div>

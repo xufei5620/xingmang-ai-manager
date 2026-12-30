@@ -50,17 +50,20 @@ function AcceptWithoutNoteDialog({ title, onClose, onAccept }: { title: string; 
   )
 }
 
-export function HostTeamwork({ accountScope, domains, openedId, back, platform, showToast, navigate }: HostPageProps<'teamwork' | 'taskRollback'>) {
+export function HostTeamwork({ accountScope, domains, signedIn, openedId, back, platform, showToast, navigate }: HostPageProps<'teamwork' | 'taskRollback'>) {
+  // 过期时停订，登录框底下留着原来的任务。空登录的接口读不到任务，等续上以后再用新的接口读。
+  const [active, setActive] = useState({ accountScope, domains })
+  if (active.accountScope !== accountScope || (signedIn && active.domains !== domains)) setActive({ accountScope, domains })
   const session = useMemo(
-    () => openedId === null ? null : createTeamworkSession({ accountScope, domains, conversationId: openedId, notify: (text) => showToast({ text }) }),
-    [accountScope, domains, openedId, showToast],
+    () => openedId === null ? null : createTeamworkSession({ ...active, conversationId: openedId, notify: (text) => showToast({ text }) }),
+    [active, openedId, showToast],
   )
   const state = useSyncExternalStore(session?.subscribe ?? noSubscription, session?.getState ?? readNothing, session?.getState ?? readNothing)
   const [tab, setTab] = useState<TeamworkTab>()
   const [selectedTaskId, setSelectedTaskId] = useState<string>()
   const [acceptance, setAcceptance] = useState<{ teamworkId: string; revision: number; taskId: string }>()
 
-  useEffect(() => session?.start(), [session])
+  useEffect(() => signedIn ? session?.start() : undefined, [session, signedIn])
 
   const startOver = () => navigate('home')
   const snapshot = state?.snapshot

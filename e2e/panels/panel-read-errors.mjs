@@ -48,7 +48,7 @@ async function mount(which) {
       subscribe, getByConversation: reader('无法读取任务，请检查剩余空间。', null),
       listFollowUpDrafts: async () => ({ ok: true, data: [] }), saveFollowUpDraft: async () => ({ ok: true, data: null }),
     }
-    root.render(React.createElement(HostTeamwork, { ...props, openedId: 'one', domains: { teamwork, taskRollback: { subscribe } } }))
+    root.render(React.createElement(HostTeamwork, { ...props, signedIn: true, openedId: 'one', domains: { teamwork, taskRollback: { subscribe } } }))
   }
 }
 

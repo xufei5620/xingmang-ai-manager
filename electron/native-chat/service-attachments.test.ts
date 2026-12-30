@@ -67,6 +67,28 @@ describe('files that go with a message', () => {
     }
   })
 
+  it('reports a pasted screenshot only until it is removed, sent or its owner switches accounts', async () => {
+    const f = fixture(answer, { attachments: host({}, { readClipboardImage: async () => png }) })
+    const id = await f.create()
+    const paste = async () => take(await f.chat.selectAttachments({ source: 'paste' })).added
+    expect(f.chat.hasPendingAttachments()).toBe(false)
+    const [removed] = await paste()
+    expect(f.chat.hasPendingAttachments()).toBe(true)
+    take(await f.chat.removeAttachment({ attachmentId: removed.attachmentId }))
+    expect(f.chat.hasPendingAttachments()).toBe(false)
+    const attachments = await paste()
+    const input = { ...f.input(id), attachments }
+    f.beginTurn.mockRejectedValueOnce(new Error('offline'))
+    expect(await f.chat.sendMessage(input)).toMatchObject({ ok: false })
+    expect(f.chat.hasPendingAttachments()).toBe(true)
+    take(await f.chat.sendMessage({ ...input, clientRequestId: 'again' }))
+    await f.idle()
+    expect(f.chat.hasPendingAttachments()).toBe(false)
+    await paste()
+    await f.switchTo({ ...account, userId: 315 })
+    expect(f.chat.hasPendingAttachments()).toBe(false)
+  })
+
   it('says which file does not fit when nothing is left to add', async () => {
     const cases: [Record<string, Buffer | string>, string][] = [
       [{ 'b.zip': Buffer.from([80, 75, 3, 4, 0, 0, 0]) }, '暂不支持添加“b.zip”'],

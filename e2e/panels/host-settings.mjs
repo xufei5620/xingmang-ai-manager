@@ -303,6 +303,7 @@ function installFakeBridge() {
           subscribe: quiet,
         },
         closeWindow: {
+          reportUnsaved: record('reportUnsaved', async () => ok({ noted: true })),
           confirmShown: record('confirmShown', async () => ok({ shown: true })),
           answer: record('answerClose', async () => ok({ accepted: true })),
           subscribe: listen('closeWindow'),
@@ -409,6 +410,113 @@ export default function register({ check, open, visit }) {
   /** 确认按钮画出来半秒以后才收。在页面里数，机器慢、画得晚也一样准。 */
   const readTheQuestion = (page) => page.evaluate(() => new Promise((resolve) => { requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 600))) }))
   const called = (page, name) => page.evaluate((wanted) => window.fakeHost.calls.filter(([other]) => other === wanted).map(([, ...args]) => args), name)
+
+  check('a failed draft write protects sign-out and account switching and clears after saving', async (page) => {
+    await openHost(page, { runningWork: [] })
+    await page.evaluate(() => {
+      window.xingmangUi.chat.saveDraft = async () => ({ ok: true, data: { kept: false, problem: 'no-room' } })
+    })
+    const input = page.locator('.composer textarea').first()
+    await input.fill('刚刚编辑的内容')
+    await page.getByText(/没发出去的文字太多/).waitFor()
+    assert.deepEqual((await called(page, 'reportUnsaved')).at(-1), [{ boardCount: 0, chatDraft: 'text' }])
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    const logout = page.getByRole('dialog', { name: '退出登录' })
+    await logout.getByText(/对话草稿/).waitFor()
+    await logout.getByRole('button', { name: '取消' }).click()
+    assert.deepEqual(await called(page, 'logout'), [])
+    await openAccountMenu(page)
+    await page.getByTitle('切换账号').click()
+    await page.getByRole('menuitemradio', { name: /小林/ }).click()
+    const ask = page.getByRole('alertdialog', { name: '切换账号' })
+    await ask.getByText(/对话草稿/).waitFor()
+    await ask.getByRole('button', { name: '取消' }).click()
+    await page.keyboard.press('Escape')
+    assert.equal(await input.inputValue(), '刚刚编辑的内容')
+    await page.evaluate(() => {
+      window.xingmangUi.chat.saveDraft = async () => ({ ok: true, data: { kept: true } })
+    })
+    await input.fill('写好以后存下')
+    await page.waitForFunction(() => window.fakeHost.calls.filter(([name]) => name === 'reportUnsaved').at(-1)?.[1]?.chatDraft === undefined)
+    assert.deepEqual((await called(page, 'reportUnsaved')).at(-1), [{ boardCount: 0 }])
+  })
+
+  check('renewing a session does not discard the profile form or submit it', async (page) => {
+    await openSettings(page)
+    await settings(page).getByRole('button', { name: '修改密码' }).click()
+    const form = page.getByRole('dialog', { name: '修改密码' })
+    const input = form.getByRole('textbox', { name: '新密码' })
+    await input.fill('draft-for-this-form')
+    await page.evaluate(() => window.fakeHost.emit('account', {
+      type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' },
+    }))
+    const prompt = page.getByRole('dialog', { name: '重新登录' })
+    await prompt.waitFor()
+    assert.equal(await form.isVisible(), false)
+    await page.evaluate(async () => {
+      const { data } = await window.xingmangUi.account.getSession()
+      window.fakeHost.emit('account', { type: 'session-changed', sessionRevision: 3, session: { ...data, sessionRevision: 3 } })
+    })
+    await prompt.waitFor({ state: 'detached' })
+    await form.waitFor()
+    assert.equal(await input.inputValue(), 'draft-for-this-form')
+    assert.deepEqual(await called(page, 'changePassword'), [])
+  })
+
+  check('finishing a two-factor renewal returns to the same open settings draft', async (page) => {
+    await openSettings(page, {}, '对话偏好')
+    await settings(page).getByRole('button', { name: '编辑' }).click()
+    const editor = page.getByRole('dialog', { name: '自定义指令' })
+    const input = editor.getByRole('textbox', { name: '自定义指令' })
+    await input.fill('同一个账号接着写')
+    await page.evaluate(() => {
+      window.xingmangUi.account.reauthenticate = async () => ({ ok: true, data: { status: 'needs-two-factor' } })
+      window.fakeHost.emit('account', { type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' } })
+    })
+    const prompt = page.getByRole('dialog', { name: '重新登录' })
+    await prompt.getByRole('textbox', { name: '密码' }).fill('fixture')
+    await prompt.getByRole('button', { name: '登录', exact: true }).click()
+    await page.getByRole('heading', { name: '两步验证' }).waitFor()
+    await page.keyboard.press('Control+k')
+    assert.equal(await editor.isVisible(), false)
+    await page.locator('[data-login-field="c6"]').fill('123456')
+    await page.locator('.login-form').waitFor({ state: 'detached' })
+    await page.locator('.xm-sidebar').waitFor()
+    assert.equal(await page.getByRole('dialog', { name: '搜索' }).count(), 0)
+    assert.equal(await editor.count(), 1)
+    assert.equal(await input.inputValue(), '同一个账号接着写')
+  })
+
+  check('an expired session keeps the open instructions editor only for its original owner', async (page) => {
+    await openSettings(page, {}, '对话偏好')
+    await settings(page).getByRole('button', { name: '编辑' }).click()
+    const editor = page.getByRole('dialog', { name: '自定义指令' })
+    const input = editor.getByRole('textbox', { name: '自定义指令' })
+    const draft = '先问我想要的格式'
+    await input.fill(draft)
+    const expire = (revision) => page.evaluate((sessionRevision) => window.fakeHost.emit('account', {
+      type: 'session-expired', sessionRevision, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' },
+    }), revision)
+    const signIn = (id, revision) => page.evaluate(async ([userId, sessionRevision]) => {
+      const { data } = await window.xingmangUi.account.getSession()
+      window.fakeHost.emit('account', { type: 'session-changed', sessionRevision, session: { ...data, sessionRevision, account: { ...data.account, userId } } })
+    }, [id, revision])
+    const prompt = page.getByRole('dialog', { name: '重新登录' })
+    await expire(2)
+    await prompt.waitFor()
+    assert.equal(await prompt.evaluate((dialog) => dialog.contains(document.activeElement)), true)
+    await signIn(7, 3)
+    await prompt.waitFor({ state: 'detached' })
+    assert.equal(await editor.count(), 1)
+    assert.equal(await input.inputValue(), draft)
+    await expire(4)
+    await prompt.waitFor()
+    await signIn(8, 5)
+    await prompt.waitFor({ state: 'detached' })
+    assert.equal(await settings(page).count(), 0)
+    assert.deepEqual(await called(page, 'saveInstructions'), [])
+  })
 
   check('global search opens a loaded setting without changing it and excludes unavailable settings', async (page) => {
     await openHost(page, { unavailable: ['launchAtLogin'], capabilities: { supportsLoginDevices: false } })

@@ -1,5 +1,5 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { FirstRunInstallState, FirstRunSnapshot } from '../../../core/first-run-contract'
 import { readInstallView } from '../../pages/first-run/install-copy'
 import { InstallMark } from '../../pages/first-run/InstallMark'
@@ -9,9 +9,31 @@ import { HostHome } from '../chat/HostHome'
 import { emptyChoice, toComposerProvider } from '../chat/provider-options'
 import { createFakeBridge, createFakeProvider } from '../fake-bridge'
 import { defaultHostHeroPreferences } from '../host-state'
+import { hasPageDraft } from '../page-drafts'
 import { HostPendingMessage } from './HostPendingMessage'
 import { createPendingControl } from './pending-control'
 import { markUnfinishedInstall, restartComputer, type FirstRunHome } from './use-first-run'
+
+// 静态渲染不会执行布局效果。只在检查离开提醒时填入改原话的那个输入框、接上登记和卸载。
+const editing = vi.hoisted(() => ({
+  fields: new Map<string, string>(),
+  cleanup: [] as Array<() => void>,
+}))
+
+vi.mock('react', async (importOriginal) => {
+  const react = await importOriginal<typeof import('react')>()
+  return {
+    ...react,
+    useState(initial: unknown) {
+      return react.useState(typeof initial === 'string' ? editing.fields.get(initial) ?? initial : initial)
+    },
+    useLayoutEffect(effect: () => void | (() => void), deps?: readonly unknown[]) {
+      if (!editing.fields.size) return react.useLayoutEffect(effect, deps)
+      const stop = effect()
+      if (stop) editing.cleanup.push(stop)
+    },
+  }
+})
 
 const { bridge } = createFakeBridge()
 const chat = createChatSession({ chat: bridge.chat, createId: () => 'id', now: () => new Date(0), notify: () => undefined })
@@ -42,9 +64,9 @@ function sendButton(html: string): string {
   return /<button[^>]*composer-send[^>]*>/.exec(html)?.[0] ?? ''
 }
 
-function drawPending(home: FirstRunHome): string {
+function drawPending(home: FirstRunHome, accountScope = {}): string {
   return renderToStaticMarkup(
-    <HostPendingMessage home={home} chat={chat} state={state} platform="windows" openFeatures={new Set()} header={{ back: { label: '首页', shortcut: 'Alt ←', onBack: () => undefined } }} onRecharge={() => undefined} onOpenConversation={() => undefined} />,
+    <HostPendingMessage accountScope={accountScope} home={home} chat={chat} state={state} platform="windows" openFeatures={new Set()} header={{ back: { label: '首页', shortcut: 'Alt ←', onBack: () => undefined } }} onRecharge={() => undefined} onOpenConversation={() => undefined} />,
   )
 }
 
@@ -180,6 +202,27 @@ describe('the home page during the first run', () => {
     await restartComputer({ restartComputer: async () => ({ ok: false, error: { code: 'RESTART_FAILED', customerMessage: '没能重启电脑，请从系统菜单里重启', retryable: true } }) }, notify)
     await restartComputer({ restartComputer: async () => { throw new Error('closed') } }, notify)
     expect(said).toEqual(['没能重启电脑，请从系统菜单里重启', '没能重启电脑，请从系统菜单里重启'])
+  })
+
+  it.each([
+    ['做周报', '  ', false],
+    ['改成月报', '', true],
+    ['做周报', '按日期排序', true],
+    ['改成月报', '按日期排序', true],
+  ] as const)('checks the pending edit "%s" and addition "%s" only while mounted', (text, extra, dirty) => {
+    const scope = {}
+    editing.fields.set(waiting.draft.text, text)
+    const home = homeOf({ status: 'queued' }, { ...waiting, phase: 'editing' })
+    home.control.setAddition(extra)
+    try {
+      drawPending(home, scope)
+      expect(hasPageDraft(scope)).toBe(dirty)
+      expect(hasPageDraft({})).toBe(false)
+    } finally {
+      editing.fields.clear()
+      for (const stop of editing.cleanup.splice(0)) stop()
+    }
+    expect(hasPageDraft(scope)).toBe(false)
   })
 
   it('draws the waiting message as a conversation and nothing once it is gone', () => {

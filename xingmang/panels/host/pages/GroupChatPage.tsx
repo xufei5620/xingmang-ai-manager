@@ -5,16 +5,14 @@ import { PageStatus } from '../../pages/shared/PageStatus'
 import { isPageOpen } from '../../app/features'
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApi } from '../bridge'
-import { createEmptyDraft, createGroupChatKeeper, createGroupChatStore, emptyFollowUp, type GroupChatStore } from '../group-chat/group-chat-store'
+import { createEmptyDraft, createGroupChatStore, emptyFollowUp, type GroupChatStore } from '../group-chat/group-chat-store'
+import { groupChatKeeperOf } from '../page-drafts'
 import { groupRequest } from '../page-request'
 import { defineHostPage, type HostPageProps } from './define'
 
 declare module '../bridge' {
   interface UiDomainApis { readonly groupChat: UiDomainApi<GroupChatDomainService> }
 }
-
-// 同一次登录切页或续期，草稿和正在发送的那一份还在；退出再登录不接上一次的回话。
-const keepers = new WeakMap<object, ReturnType<typeof createGroupChatKeeper>>()
 
 function LiveGroupChat({ store, openFeatures, showToast, navigate }: Pick<HostPageProps, 'openFeatures' | 'showToast' | 'navigate'> & { store: GroupChatStore }) {
   const state = useSyncExternalStore(store.subscribe, store.getState, store.getState)
@@ -106,8 +104,7 @@ function GroupChatHostPage({ domains, accountScope, openFeatures, showToast, nav
     notify.current = showToast
   }, [showToast])
   useEffect(() => {
-    const keeper = keepers.get(accountScope) ?? createGroupChatKeeper()
-    keepers.set(accountScope, keeper)
+    const keeper = groupChatKeeperOf(accountScope)
     const created = createGroupChatStore({ domain: domains.groupChat, keeper, notify: (message) => notify.current(message) })
     setActive({ scope: accountScope, domain: domains.groupChat, store: created })
     void created.load()
