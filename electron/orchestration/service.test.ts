@@ -2045,6 +2045,63 @@ describe('teamwork interruptions', () => {
     expect(world.stops).toEqual([])
   })
 
+  it.each(['return', 'review-again'] as const)('retries a paid decision after a balance hold (%s)', async (kind) => {
+    const world = create(behaveWell(plan({ title: '甲', provider: kind === 'return' ? 'claude' : 'grok' }), {
+      review: (turn) => turn.finish({ passed: false, summary: '合计不对' }),
+      message: (turn) => turn.fail('insufficient-balance', false),
+    }))
+    const { teamworkId } = await start(world)
+    await until(world, ({ tasks }) => tasks[0].decision?.kind === 'rework-limit')
+    // 等客户决定时主 AI 的另一条消息才报余额不足。
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'question', text: '进度如何？' }))
+    const held = await until(world, ({ entries }) => entries.at(-1)?.kind === 'notice')
+    expect(held.entries.at(-1)).toMatchObject({ text: expect.stringContaining('余额不足') })
+    expect(held.tasks[0].status).toBe('needs-decision')
+    world.control.behave = behaveWell(null)
+    const before = world.turns.length
+    const action = kind === 'return' ? { kind, reason: '重算合计' } as const : { kind, providerId: 'deepseek' } as const
+    const retry = unwrap(await world.domain.actOnTask({ teamworkId, taskId: 't1', revision: held.revision, action }))
+    expect(retry.tasks[0].status).toBe(kind === 'return' ? 'reworking' : 'checking')
+    await until(world, ({ status }) => status === 'completed')
+    const sent = world.turns.slice(before)
+    expect(sent.map(({ purpose }) => purpose)).toEqual(kind === 'return' ? ['work', 'review', 'summary'] : ['review', 'summary'])
+    if (kind === 'return') expect(sent[0].prompt).toContain('重算合计')
+    expect(sent.find(({ purpose }) => purpose === 'review')?.providerId).toBe('deepseek')
+  })
+
+  it('releases a balance hold for a paid switch and dispatches ready work without waiting for its reply', async () => {
+    const world = create(behaveWell(plan({ title: '甲' }, { title: '乙' }, { title: '丙', after: [2] }), { work: () => undefined }))
+    const { teamworkId } = await startWithChecks(world, false)
+    await happens(() => rounds(world, 'work').length === 2)
+    const [first, second] = rounds(world, 'work')
+    first.fail('insufficient-balance', false)
+    const paused = await until(world, ({ tasks }) => tasks[0].interruption?.allowTopup === true)
+    const invalid = await world.domain.actOnTask({ teamworkId, revision: paused.revision, taskId: 't1', action: { kind: 'switch-provider', providerId: 'claude' } })
+    expect(invalid.ok).toBe(false)
+    second.finish({ summary: '乙已写好' })
+    const held = await until(world, ({ tasks }) => tasks[1].status === 'completed')
+    expect(held.tasks[2].status).toBe('waiting')
+    const input = { teamworkId, revision: held.revision, taskId: 't1', action: { kind: 'switch-provider', providerId: 'deepseek' } } as const
+    const retry = unwrap(await world.domain.actOnTask(input))
+    expect(retry.tasks.map(({ status }) => status)).toEqual(['running', 'completed', 'running'])
+    expect(await world.domain.actOnTask(input)).toMatchObject({ ok: false })
+    await happens(() => rounds(world, 'work').length === 4)
+    expect(rounds(world, 'work').map((turn) => [titleOf(turn), turn.providerId])).toEqual([
+      ['甲', 'claude'], ['乙', 'claude'], ['甲', 'deepseek'], ['丙', 'claude'],
+    ])
+  })
+
+  it('pauses again when the replacement reports insufficient balance and never retries it automatically', async () => {
+    const world = create(behaveWell(plan({}), { work: (turn) => turn.fail('insufficient-balance', false) }))
+    const { teamworkId } = await start(world)
+    const paused = await until(world, ({ tasks }) => tasks[0].interruption?.allowTopup === true)
+    unwrap(await world.domain.actOnTask({ teamworkId, revision: paused.revision, taskId: 't1', action: { kind: 'switch-provider', providerId: 'deepseek' } }))
+    const again = await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
+    expect(again.tasks[0].interruption).toMatchObject({ kind: 'insufficient-balance', allowTopup: true })
+    await settle()
+    expect(rounds(world, 'work').map(({ providerId }) => providerId)).toEqual(['claude', 'deepseek'])
+  })
+
   it.each(['unknown', 'not-sent', 'accepted'] as const)('honours a pending %s receipt after another task runs out of balance', async (outcome) => {
     const world = create(behaveWell(plan({ title: '甲' }, { title: '乙', writes: ['乙.md'], provider: 'deepseek' }), { work: () => undefined }))
     const { teamworkId, revision } = await prepare(world)

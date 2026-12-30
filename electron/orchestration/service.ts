@@ -497,6 +497,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     return team.hold === 'insufficient-balance' && providerOf(team, providerId)?.billingSource === 'xingmang-account'
   }
 
+  function releaseBalanceHold(team: StoredTeamwork, providerId: string): void {
+    // 只重试客户点名的扣费来源。换用自己的账号，不能顺带放开等星芒余额的请求。
+    if (team.hold === 'insufficient-balance' && isHeld(team, providerId)) team.hold = null
+  }
+
   /**
    * Books the round and only then sends it. Everything that starts a paid round goes through
    * here: the record has to be on disk first, and a round id is handed to a tool at most once.
@@ -2381,6 +2386,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         await completeTask(team, task)
         return
       }
+      const held = team.hold
       if (action.kind === 'return') {
         const reason = readCustomerText(action.reason)
         if (!reason) return refuse('INVALID_INPUT', '请写明要修改的地方。')
@@ -2389,20 +2395,18 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         task.next = 'rework'
         task.automaticReworks = 0
         addEntry(team, { kind: 'task-returned', taskId: task.plan.taskId, reason: cleanLine(reason, 200) })
+        releaseBalanceHold(team, task.providerId)
         allowMore(team)
         await startWork(team, task)
-        return
-      }
-      if (action.kind === 'review-again') {
+      } else if (action.kind === 'review-again') {
         const provider = providerOf(team, action.providerId)
         if (task.phase !== 'review') return notNow()
         if (!provider || !canWork(provider) || provider.providerId === task.providerId) return refuse('REVIEWER_UNAVAILABLE', '所选 AI 暂时无法检查，请更换。')
         task.reviewerProviderId = provider.providerId
+        releaseBalanceHold(team, provider.providerId)
         if (!isHeld(team, provider.providerId)) allowMore(team)
         await startReview(team, task)
-        return
-      }
-      if (action.kind === 'switch-provider') {
+      } else if (action.kind === 'switch-provider') {
         const provider = providerOf(team, action.providerId)
         if (task.phase !== 'work' || action.providerId === task.providerId) return notNow()
         if (!provider || !canWork(provider)) return refuse('PROVIDER_UNAVAILABLE', '所选 AI 暂不可用，请更换。')
@@ -2411,19 +2415,19 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         task.sessionId = null
         arrange(team)
         addEntry(team, { kind: 'notice', icon: 'switched', text: `「${task.plan.title}」已由 ${previous?.displayName ?? '原来的 AI'} 换成 ${provider.displayName}` })
+        releaseBalanceHold(team, provider.providerId)
         allowMore(team)
         giveUpLeftovers(holderOf(team, task))
         await continueTask(team, task, 'use-new')
-        return
+      } else {
+        // 客户点了继续，之前因为断网、余额不足停着的全部放开重新试。
+        const lost = task.decision?.kind === 'session-lost'
+        giveUpLeftovers(holderOf(team, task))
+        team.hold = null
+        allowMore(team)
+        await continueTask(team, task, lost ? 'use-new' : 'ask')
       }
-      // 客户点了才算：之前因为断网、余额不足停着的，这一下全部放开重新试。
-      const lost = task.decision?.kind === 'session-lost'
-      giveUpLeftovers(holderOf(team, task))
-      const held = team.hold
-      team.hold = null
-      allowMore(team)
-      await continueTask(team, task, lost ? 'use-new' : 'ask')
-      if (held) await pump(team)
+      if (held && !team.hold) await pump(team)
     }),
 
     stop: (input) => withTeam(input.teamworkId, async (team) => {
