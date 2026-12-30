@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as safeLocal from '../safe-local-data'
 import { CHAT_FILE_CHANGE_SCAN_LIMITS } from '../ui-bridge/core/chat-contract'
 import { createClaudeTranscriptParser } from './history/claude'
 import { readCodexTurn } from './history/codex'
@@ -328,6 +329,66 @@ describe('files changed by a home conversation', () => {
     expect(host.openFile.mock.calls).toEqual([[target]])
     expect(host.revealFile.mock.calls).toEqual([[script], [target]])
     expect(host.openFolder.mock.calls).toEqual([[projectPath]])
+  })
+
+  it.runIf(process.platform === 'win32')('checks the native Windows document name in a temporary workspace', async () => {
+    const host = fileHost()
+    const names = ['MONTHL~1.XLS', 'Monthly balance.xlsx']
+    const changes = names.map(name => ({ path: name, kind: { type: 'update' } }))
+    const f = fixture({ defaultScript: { actions: [{
+      actionId: 'docs', title: 'documents', actionType: 'file_change', toolName: 'fileChange', arguments: { changes },
+    }] } }, host)
+    const conversationId = await f.create()
+    const { projectPath } = (await f.store.read(account)).conversations[0]
+    const files = names.map(name => path.join(projectPath, name))
+    fs.writeFileSync(files[1], 'sample')
+    // On a volume without short names these are two independent, ordinary documents.
+    const alias = fs.existsSync(files[0])
+    if (!alias) fs.writeFileSync(files[0], 'second sample')
+    expect(path.basename(fs.realpathSync.native(files[0]))).toBe(alias ? names[1] : names[0])
+    take(await f.send(conversationId))
+    await f.idle()
+    const items = (await f.read(conversationId)).messages.find(message => message.fileChanges)!.fileChanges!.items
+    const refs = items.map(({ changeId }) => ({ conversationId, changeId }))
+    expect(items.map(item => item.relativePath)).toEqual(names)
+    expect(take(await f.chat.openFileChangeInSystemApp(refs[0])).action).toBe(alias ? 'revealed-in-folder' : 'opened-in-system-app')
+    expect(take(await f.chat.openFileChangeInSystemApp(refs[1])).action).toBe('opened-in-system-app')
+    expect(host.revealFile.mock.calls).toEqual(alias ? [[files[0]]] : [])
+    expect(host.openFile.mock.calls).toEqual(alias ? [[files[1]]] : [[files[0]], [files[1]]])
+  })
+
+  it.runIf(process.platform === 'win32')('only reveals a verified document when its Windows name is different or unavailable', async () => {
+    const { chat, host, target, projectPath, refs } = await reopened()
+    const check = safeLocal.assertSafeDataFile
+    const native = fs.realpathSync.native
+    const otherName = fc.option(fc.stringMatching(/^[a-z]{1,12}\.(txt|md|pdf|dat)$/))
+    await fc.assert(fc.asyncProperty(otherName, async actualName => {
+      // Let the path guard verify the real file before simulating just the final lookup.
+      let verified = false
+      const guard = vi.spyOn(safeLocal, 'assertSafeDataFile').mockImplementation((file, label) => {
+        const safe = check(file, label)
+        if (file === target && safe) verified = true
+        return safe
+      })
+      const lookup = vi.spyOn(fs.realpathSync, 'native').mockImplementation(file => {
+        if (!verified || file !== target) return native(file)
+        if (actualName === null) throw new Error(target)
+        return path.join(projectPath, actualName)
+      })
+      try {
+        host.revealFile.mockClear()
+        const result = take(await chat.openFileChangeInSystemApp(refs[0]))
+        expect(result).toMatchObject({ ...refs[0], action: 'revealed-in-folder' })
+        expect(result.customerMessage).not.toContain(target)
+        expect(host.openFile).not.toHaveBeenCalled()
+        expect(host.revealFile.mock.calls).toEqual([[target]])
+      } finally {
+        lookup.mockRestore()
+        guard.mockRestore()
+      }
+    }), { numRuns: 10, examples: [['文 档.md'], ['另一份.txt'], [null]] })
+    expect(take(await chat.openFileChangeInSystemApp(refs[0])).action).toBe('opened-in-system-app')
+    expect(host.openFile.mock.calls).toEqual([[target]])
   })
 
   it('opens a chosen folder after it has been bound and checks that it is still the same directory', async () => {
