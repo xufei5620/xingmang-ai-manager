@@ -557,19 +557,29 @@ export function createClaudeDesktopConfigService(options: ClaudeDesktopConfigOpt
       editOwnedGateway({ baseUrl: from, apiKey },
         () => [['inferenceGatewayBaseUrl', buildClaudeDesktopGatewayConfig({ baseUrl: to, apiKey }).inferenceGatewayBaseUrl]], '换线路', beforeCommit)
     ),
-    /** 1.0 客户确认换号，只换网关凭据和必要的地址。菜单、鉴权方式及其他设置均照原样保留。 */
+    /**
+     * 1.0 确认换号。默认型号不可用才调整菜单，只换默认那一项：已在菜单里的替代项连同自己的附加字段挪到最前，
+     * 其余各项原样留着。别的项里有当前账号用不了的，verify 整笔拒绝，不替客户删。
+     */
     switchAccount: (
       change: { baseUrl: string; from: string; to: string; nextBaseUrl: string; model: string | null },
-      verify: (models: readonly string[]) => Promise<void>,
+      verify: (models: readonly string[]) => Promise<string | null>,
     ): Promise<{ path: string; backups: string[] }> => {
       const next = buildClaudeDesktopGatewayConfig({ baseUrl: change.nextBaseUrl, apiKey: change.to })
-      return editOwnedGateway({ baseUrl: change.baseUrl, apiKey: change.from }, () => {
-        const edits: [string, string][] = [['inferenceGatewayApiKey', next.inferenceGatewayApiKey]]
+      let replacement: string | null = null
+      return editOwnedGateway({ baseUrl: change.baseUrl, apiKey: change.from }, (gateway) => {
+        const edits: [string, unknown][] = [['inferenceGatewayApiKey', next.inferenceGatewayApiKey]]
         if (!sameBaseUrl(change.baseUrl, next.inferenceGatewayBaseUrl)) edits.push(['inferenceGatewayBaseUrl', next.inferenceGatewayBaseUrl])
+        if (replacement && Array.isArray(gateway.inferenceModels)) {
+          const [first, ...rest] = gateway.inferenceModels
+          const listed = rest.findIndex(item => modelName(item) === replacement)
+          const preferred = listed >= 0 ? rest[listed] : typeof first === 'string' ? replacement : { ...first, name: replacement }
+          edits.push(['inferenceModels', [preferred, ...rest.filter((_item, index) => index !== listed)]])
+        }
         return edits
       }, '切换账号', undefined, async (gateway) => {
         if (firstModel(gateway.inferenceModels) !== change.model) throw new Error(`${label}的型号已变化，请重新检测`)
-        await verify(modelNames(gateway.inferenceModels))
+        replacement = await verify(modelNames(gateway.inferenceModels))
       })
     },
     /**

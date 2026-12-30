@@ -6,6 +6,7 @@ import {
   type AntigravityEnvironmentWriteOutcome,
   type AntigravityGatewayEnvironment,
 } from './antigravity-gateway'
+import { isCliModelName } from './cli-model-defaults'
 import { isRecord } from './input-guards'
 import { resolveRelocatedPath } from './relocated-folders'
 import { ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, readSafeUtf8FileSync, removeSafeDataFile, writeAtomicSafeUtf8File } from './safe-local-data'
@@ -19,8 +20,8 @@ import { ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, readSa
 // 所以以前写进用户环境变量、Mac 终端启动文件的那四个，搬到这里以后要撤掉（antigravity-service.ts 的 retireLegacySettings）。
 //
 // 同一个文件里还有 Antigravity 自己和客户的东西（插件、userSettings 之类），一个字不动：只换顶层 gateway、models 两项，
-// 别的键原样、原来的先后照旧。gateway 整块换掉，不留旁人写过的子项（别的工具留下的 customHeaders 里可能带着别家的密钥，
-// 不能跟着发给中转）。
+// 别的键原样、原来的先后照旧。主动设置时 gateway 整块换掉，不留旁人写过的子项（别的工具留下的 customHeaders 里
+// 可能带着别家的密钥，不能跟着发给中转）。后台跟随时遇到这种网关不动，菜单不换时连 models 的原文也留着。
 
 /** 只改这两项，同 CC Switch 的 AGY_FLOOR_TOP。 */
 const gatewayKey = 'gateway'
@@ -64,8 +65,8 @@ function text(value: unknown): string | undefined {
 }
 
 /**
- * 文件里的网关设置，换成跟以前四个环境变量一样的四项（判断是不是星芒写的、是哪条线路、要不要跟，
- * 都照旧用 antigravity-service.ts 里那几个只看这四项的函数）。菜单是 models.list 里的 modelId 按先后用逗号连起来，
+ * 文件里的网关设置，换成跟以前四个环境变量一样的四项（这里只供识别线路等，不足以判断能否改写整块）。
+ * 菜单是 models.list 里的 modelId 按先后用逗号连起来，
  * defaultModelId 在里面就挪到第一个（agy 拿第一个当默认，以前那个变量也是这样）。gateway 明写了 enabled: false 的
  * 当没有网关：Antigravity 不用它，星芒也不认它。值里有密钥，只在主进程里用（I3）。
  */
@@ -102,6 +103,30 @@ export function buildAntigravityConfigBlocks(environment: AntigravityGatewayEnvi
     },
     models: { defaultModelId: menu[0], list: menu.map((modelId) => ({ modelId })) },
   }
+}
+
+export interface AntigravityConfigFollow {
+  action: 'move-route' | 'switch-account'
+  previous: AntigravityConfigBlocks
+}
+
+/** 后台只接手星芒写的网关。型号要逐个认得，不能把四项里看不见的坏行、重复项当成没有。 */
+export function antigravityConfigFollowValues(blocks: AntigravityConfigBlocks): AntigravityGatewayEnvironment | null {
+  const { models } = blocks
+  if (!isRecord(models) || !Array.isArray(models.list)) return null
+  const ids = new Set<string>()
+  for (const item of models.list) {
+    if (!isRecord(item) || typeof item.modelId !== 'string' || !isCliModelName(item.modelId) || ids.has(item.modelId)) return null
+    ids.add(item.modelId)
+  }
+  if (typeof models.defaultModelId !== 'string' || !ids.has(models.defaultModelId)) return null
+  const values = antigravityConfigGatewayValues({ ...blocks })
+  try {
+    assertCompleteAntigravityEnvironment(values)
+  } catch {
+    return null
+  }
+  return sameJsonValue(blocks.gateway, buildAntigravityConfigBlocks(values).gateway) ? values : null
 }
 
 function serialize(config: Record<string, unknown>): string {
@@ -210,12 +235,16 @@ function formatTopLevelValue(value: unknown, indent: string): string {
 
 /**
  * 把设置换成 config：config 里有 gateway、models 的照它换上（原来没有的接在最后），没有的拿掉；别的键照抄 current
- * 原文，config 里别的键不看（是从 current 读出来的，只会更不准）。原文认不清、本来是空的时照 serialize 整份写。
+ * 原文，config 里别的键不看（是从 current 读出来的，只会更不准）。原文认不清时后台跟随停下，主动设置照 serialize 整份写。
+ * 后台不换菜单时 models 也当作别的键照抄，避免附加字段里的大整数丢精度。
  */
-function replaceConfigBlocks(current: string | null, config: Record<string, unknown>): string {
+function replaceConfigBlocks(current: string | null, config: Record<string, unknown>, follow?: { keepModels: boolean }): string {
   const layout = current === null ? null : topLevelLayout(current)
-  if (current === null || layout === null) return serialize(config)
-  const managedKeys = [gatewayKey, modelsKey]
+  if (current === null || layout === null) {
+    if (follow) throw new Error(configChangedMessage)
+    return serialize(config)
+  }
+  const managedKeys = follow?.keepModels ? [gatewayKey] : [gatewayKey, modelsKey]
   const indent = layout.entries.length ? entryIndent(current, layout.entries[0].start) : '  '
   const kept: string[] = []
   for (const entry of layout.entries) {
@@ -263,14 +292,27 @@ export function planAntigravityConfigWrite(
   current: string | null,
   environment: AntigravityGatewayEnvironment,
   canReplace?: (blocks: AntigravityConfigBlocks) => boolean,
+  follow?: AntigravityConfigFollow,
 ): string | null {
   const config = parseAntigravityConfig(current) ?? {}
-  if (canReplace && !canReplace(antigravityConfigBlocks(config))) throw new Error(configChangedMessage)
+  const currentBlocks = antigravityConfigBlocks(config)
+  if (canReplace && !canReplace(currentBlocks)) throw new Error(configChangedMessage)
   const blocks = buildAntigravityConfigBlocks(environment)
-  if (sameJsonValue(config[gatewayKey], blocks.gateway) && sameJsonValue(config[modelsKey], blocks.models)) return null
+  let keepModels = false
+  if (follow) {
+    // Recheck the original snapshot on every retry. A projection loses headers, model metadata and list order.
+    const previous = antigravityConfigFollowValues(follow.previous)
+    if (!previous || !sameJsonValue(currentBlocks, follow.previous)) throw new Error(configChangedMessage)
+    if (follow.action === 'move-route' && (previous.AGY_LLM_GATEWAY_API_KEY !== environment.AGY_LLM_GATEWAY_API_KEY
+      || previous.AGY_LLM_GATEWAY_WIRE_PROTOCOL !== environment.AGY_LLM_GATEWAY_WIRE_PROTOCOL)) throw new Error(configChangedMessage)
+    keepModels = follow.action === 'move-route' || previous.AGY_LLM_GATEWAY_MODELS === environment.AGY_LLM_GATEWAY_MODELS
+    // 换账号确实要换菜单时，只能替换能原样还原的那一份，不能把客户给旧型号加的字段丢掉或挪到新型号上。
+    if (!keepModels && !sameJsonValue(currentBlocks.models, buildAntigravityConfigBlocks(previous).models)) throw new Error(configChangedMessage)
+  }
+  if (sameJsonValue(config[gatewayKey], blocks.gateway) && (keepModels || sameJsonValue(config[modelsKey], blocks.models))) return null
   config[gatewayKey] = blocks.gateway
-  config[modelsKey] = blocks.models
-  return replaceConfigBlocks(current, config)
+  if (!keepModels) config[modelsKey] = blocks.models
+  return replaceConfigBlocks(current, config, follow ? { keepModels } : undefined)
 }
 
 /**
@@ -362,14 +404,14 @@ export async function readAntigravityConfigFile(options: AntigravityConfigFileOp
  */
 export async function writeAntigravityConfigFile(
   environment: AntigravityGatewayEnvironment,
-  options: AntigravityConfigFileOptions & { canReplace?: (blocks: AntigravityConfigBlocks) => boolean },
+  options: AntigravityConfigFileOptions & { canReplace?: (blocks: AntigravityConfigBlocks) => boolean, follow?: AntigravityConfigFollow },
 ): Promise<AntigravityEnvironmentWriteOutcome> {
   assertCompleteAntigravityEnvironment(environment)
   const filePath = antigravityConfigFilePath(options.homeDirectory, options.platform)
   await refusingLinks(filePath, async () => ensureSafeDataDirectory(path.dirname(filePath), label))
   const written = await rewriteConfigText(filePath,
-    (current) => planAntigravityConfigWrite(current, environment, options.canReplace),
-    options.canReplace !== undefined,
+    (current) => planAntigravityConfigWrite(current, environment, options.canReplace, options.follow),
+    options.canReplace !== undefined || options.follow !== undefined,
   )
   return written ? 'written' : 'unchanged'
 }

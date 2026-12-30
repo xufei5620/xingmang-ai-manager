@@ -843,7 +843,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     return buildCapabilitiesFor(siteId, readSessionFlags(realmAccounts.client.getSessionState()).sessionOnly)
   }
 
-  // 只有改密后更新旧记录时才传入用户名作兼容。资料页必须查到本站的归属，不能靠名字推断。
+  // 旧版本没记登录名归属，才按本站用户名兼容。查到的归属优先，即使另一个账号跟它同名。
   async function rememberedLoginMatches(siteId: RealmAccountSiteId, identifier: string, userId: number, legacyUsername: string | null, saved?: RealmAccountOwner): Promise<boolean | null> {
     const normalized = normalizeRealmLoginIdentifier(identifier)
     const realmId = realmForExplicitSite(siteId)
@@ -855,7 +855,10 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
       return saved.userId === String(userId)
     }
     if (owner) return owner.realmId === realmId && owner.userId === String(userId)
-    return legacyUsername === null ? null : normalizeRealmLoginIdentifier(legacyUsername) === normalized
+    if (legacyUsername === null) return null
+    if (normalizeRealmLoginIdentifier(legacyUsername) === normalized) return true
+    // 记住的是邮箱、本机又没留下归属时，光凭用户名对不上分不出是别人的，还是这位客户用邮箱登录的。
+    return normalized.includes('@') ? null : false
   }
 
   function unknownRememberedLogin(): never {
@@ -863,7 +866,8 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
   }
 
   async function matchesProfile(owner: ActiveOwner, identifier: string, saved?: RealmAccountOwner): Promise<boolean> {
-    const matches = await rememberedLoginMatches(owner.siteId, identifier, owner.userId, null, saved).catch(() => null)
+    if (!realmAccounts.loginHintOwner) return unknownRememberedLogin()
+    const matches = await rememberedLoginMatches(owner.siteId, identifier, owner.userId, owner.username, saved).catch(() => null)
     assertCurrentOwner(owner)
     return matches ?? unknownRememberedLogin()
   }

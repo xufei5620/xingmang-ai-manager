@@ -1,4 +1,5 @@
 // @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
+import { appReleaseDownloadUrlFor } from '../app-download-page'
 import type { PackageSite } from '../package-site'
 import { credentialArgumentValues, isSecretFree, isSensitiveField, maskEmailAddresses, redactSecretPatterns } from '../redaction-patterns'
 import { sub2ApiSupportServiceUrl, supportServiceUrl } from '../relay-sites'
@@ -6,17 +7,18 @@ import { cutAtBreak, decodePercent, redactTruncatedSuffix, redactWrappedSecrets,
 
 // 崩溃报告也会在启动时用到这里。只依赖文本规则和静态站点表，不加载诊断服务和它依赖的各个工具。
 
-export const bundleRedactorVersion = 11
+export const bundleRedactorVersion = 12
 
-// 代号也是域名的一部分。只认独立的代号和完整的主机名，不能把本站或第三方的地址一起遮掉。
-// 网址的参数和片段已经过通用脱敏，另一站的下载路径也不应留作安装指引。
+// 只在核对站点用词时跳过第三方网址中的同名路径。两站的更新目录和客服标识由路径区分，仍要查。
+const unrelatedUrl = /https?:\/\/(?!(?:[\w-]+\.)*(?:solov\.cc|shenfengwl\.fun|work\.weixin\.qq\.com)(?=[:/]))(?:[\w-]+\.)+[\w-]+(?::\d{1,5})?\/[\w./%~+-]*/i
+
 function packageReferences(labels: RegExp, ids: RegExp, hosts: RegExp, supportUrl: string): RegExp {
   const boundary = String.raw`(?![\w-]|\.[\w-])`
   const address = String.raw`(?:https?://)?(?:${hosts.source})\.solov\.cc${boundary}(?::\d{1,5})?(?:/[\w./%~+-]*)?(?:\?\[REDACTED\])?`
   // 两站共用客服域名，路径末尾的标识也可能单独出现在旧日志里。
   const supportId = supportUrl.slice(supportUrl.lastIndexOf('/') + 1)
   const support = escapeRegExp(supportUrl) + '|' + escapeRegExp(supportId)
-  return new RegExp(String.raw`${labels.source}|(?<![\w.-])(?:(?:${ids.source}|${support})${boundary}|${address})`, 'gi')
+  return new RegExp(String.raw`(${unrelatedUrl.source})|${labels.source}|(?<![\w.-])(?:(?:${ids.source}|${support})${boundary}|${address})`, 'gi')
 }
 
 const otherPackageReferences: Readonly<Record<PackageSite, RegExp>> = {
@@ -278,13 +280,23 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
 
   const otherPackage = context.packageSite && otherPackageReferences[context.packageSite]
   const otherRoute = context.packageSite && (context.packageSite === 'xm' ? 'solov-api' : 'solov')
+  // 安装包和离线包共用同一页。用经过同样脱敏的地址认整条指引，不能先截断邮箱、凭据或已知值。
+  const download = context.packageSite && new URL(appReleaseDownloadUrlFor(context.packageSite === 'xm' ? 'api' : 'xm'))
+  const page = download && escapeRegExp(hideNames(hideKnownSecrets(download.host + download.pathname)))
+  const otherDownload = page && new RegExp(String.raw`(?<![\w./-])(?:https?://)?${page}(?![\w./-])(?:\?\[REDACTED\]|#[\w-]+)?`, 'gi')
+
+  function hideOtherPackage(value: string): string {
+    if (!otherPackage || !otherDownload) return value
+    return value.replace(otherDownload, redacted)
+      .replace(otherPackage, (_match, unrelated: string | undefined) => unrelated ?? redacted)
+  }
 
   function hideKnownSecrets(value: string): string {
     return secretForms.reduce((rest, secret) => rest.replaceAll(secret, redacted), value)
   }
 
   function mentions(value: string): boolean {
-    if (otherPackage && value.search(otherPackage) !== -1) return true
+    if (hideOtherPackage(value) !== value) return true
     const personal = value.replace(reservedText, ' ')
     return homes.some(({ pattern }) => value.search(pattern) !== -1) || patterns.some((pattern) => personal.search(pattern) !== -1)
   }
@@ -340,7 +352,7 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
     // 最后这一遍可能把转义还原，名字又认得出来，所以再认一次名字。
     if (result !== source) result = hideNames(protect(result))
     // 提前替换域名会让邮箱失去可识别的后缀，反而留下完整的用户名。
-    if (otherPackage) result = result.replace(otherPackage, redacted)
+    result = hideOtherPackage(result)
     return result.length > limit || source.length < value.length ? cutAtBreak(result, limit) + ' [TRUNCATED]' : result
   }
 
@@ -390,7 +402,7 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
       current = decoded
     }
     for (const form of forms) {
-      if (otherPackage && form.search(otherPackage) !== -1) return false
+      if (fields && hideOtherPackage(form) !== form) return false
       if (secretForms.some((secret) => form.includes(secret)) || form.search(posixPath) !== -1) return false
       if (fields ? homes.some(({ pattern }) => form.search(pattern) !== -1) : mentions(form)) return false
     }

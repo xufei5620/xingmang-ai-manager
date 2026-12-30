@@ -199,7 +199,12 @@ export const botsDomain = defineUiDomain<CompanionDomainService>()({
     },
 
     runNow: { log: 'normal', input: readPaidBot },
-    continueRun: { log: 'normal', input: readPaidBot },
+    continueRun: {
+      log: 'normal',
+      input(value): Input<'continueRun'> {
+        return value && typeof value === 'object' && 'saveAnswerId' in value ? readBotPart(value, 'saveAnswerId') : readPaidBot(value)
+      },
+    },
     stopRun: { log: 'normal', input: readBot },
     pause: { log: 'normal', input: readBot },
     resume: { log: 'normal', input: readBot },
@@ -278,7 +283,14 @@ export const botsDomain = defineUiDomain<CompanionDomainService>()({
         return { companionId: readId(input.companionId), planId: readId(input.planId), revision: readRevision(input.revision) }
       },
     },
-    continueTidyPlan: { log: 'normal', input: readPlan },
+    continueTidyPlan: {
+      log: 'normal',
+      input(value): Input<'continueTidyPlan'> {
+        const input = requirePlainObject(value, ['companionId', 'planId', 'saveRevision'])
+        const plan = { companionId: readId(input.companionId), planId: readId(input.planId) }
+        return 'saveRevision' in input ? { ...plan, saveRevision: readRevision(input.saveRevision) } : plan
+      },
+    },
     restoreTidyPlan: { log: 'normal', input: readPlan },
 
     openOutput: { log: 'normal', input: (value): Input<'openOutput'> => readOptionalPart(value, 'fileId') },

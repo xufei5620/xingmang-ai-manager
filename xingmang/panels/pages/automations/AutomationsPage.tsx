@@ -68,7 +68,8 @@ function TaskCard({ task, now, attention, busy, onEdit, onToggle, onStop, onResu
   const look = resolveTaskLook(task)
   const pause = task.pause
   const showPause = pause && (!attention || !isUnderway(attention))
-  const attentionLabel = showPause || attention?.status === 'paused' ? '已暂停' : attention && describeRun(attention).label
+  const attentionLook = attention && describeRun(attention)
+  const attentionLabel = showPause || attention?.status === 'paused' ? '已暂停' : attentionLook?.label
   const reason = showPause ? pauseReasons[pause.reason] : undefined
   return (
     <article className={classNames('automations-card', !task.enabled && 'automations-card-off')}>
@@ -97,6 +98,7 @@ function TaskCard({ task, now, attention, busy, onEdit, onToggle, onStop, onResu
         )}
       </div>
       <span className="automations-card-title" title={task.title}>{task.title}</span>
+      {showPause && attentionLook?.pauseHint && <span className="automations-card-next">{attentionLook.pauseHint}</span>}
       {task.folderUnavailable
         ? <span className="automations-card-next">请重新选择文件夹</span>
         : (!task.enabled || !pause) && <span className="automations-card-next">{describeNextRun(task, now)}</span>}
@@ -138,7 +140,7 @@ function RunRow({ run, task, attention, now, busy, onAction }: RunRowProps) {
       <span className="automations-run-title"><b title={run.title}>{run.title}</b>{note && <small title={note}>{note}</small>}</span>
       <span className="automations-run-state">
         <span className={`automations-tone-${look.tone}`} title={state}>
-          <Icon name={look.icon} size={16} /><span className={run.updateInterrupted ? 'automations-update-stop' : undefined}>{state}</span>
+          <Icon name={look.icon} size={16} /><span className={run.updateInterrupted || look.pauseHint ? 'automations-run-notice' : undefined}>{state}</span>
         </span>
       </span>
       <span className="automations-run-cost">{run.costLabel}</span>

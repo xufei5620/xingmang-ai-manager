@@ -111,6 +111,7 @@ export interface TurnViewProps extends TranscriptProviderInfo, StopProgress {
 }
 
 function Stopped({ stop, latest, turnId, onAction }: { stop: TurnStop; latest: boolean; turnId: string; onAction: TranscriptActions['onNoticeAction'] }) {
+  if (stop.historyMissing) return <div className="conversation-stopped" role="status"><span>已停止。未读到本轮记录，请先核对对话内容。</span></div>
   const resume = resumeAction(stop.hasProgress)
   return <div className="conversation-stopped"><span>已停止</span>{latest && <Button onClick={() => onAction(resume, turnId)}>{resume === 'continue' ? '继续' : '重试'}</Button>}</div>
 }
@@ -137,6 +138,8 @@ function TurnContent(props: TurnViewProps) {
   const writing = last?.type === 'text' && last.streaming && messages.at(-1)?.messageId === last.key
     && !messages.some(({ activity }) => activity?.status === 'running')
   const idle = active && !waiting && !isMoving(last)
+  // 本地保存的提问不代表工具仍有这一轮，缺轮时也不能从提问卡接着发。
+  const canResume = latest && !(stop?.byCustomer && stop.historyMissing)
   const unanswered = items.some((item) => item.type === 'question' && item.entry.result.kind === 'unanswered' && isReopenable(item.entry))
   // 答过的记录靠右，把 AI 的话分成前后几段。
   const parts = splitAtRecords(items)
@@ -149,7 +152,7 @@ function TurnContent(props: TurnViewProps) {
       {parts.slice(0, -1).map(({ items: before, record }) => (
         <Fragment key={record?.requestId}>
           {before.length > 0 && <AssistantRow logo={props.providerLogo}>{before.map((item) => <Item key={item.key} item={item} actions={actions} />)}</AssistantRow>}
-          {record && record.result.kind !== 'unanswered' && record.requestId !== props.reopenedQuestionId && <QuestionRecord entries={record.result.entries} onSupplement={latest && record.result.kind === 'skipped' && isReopenable(record) ? () => actions.onReopenQuestion(record.requestId) : undefined} busy={active} />}
+          {record && record.result.kind !== 'unanswered' && record.requestId !== props.reopenedQuestionId && <QuestionRecord entries={record.result.entries} onSupplement={canResume && record.result.kind === 'skipped' && isReopenable(record) ? () => actions.onReopenQuestion(record.requestId) : undefined} busy={active} />}
         </Fragment>
       ))}
       {!empty && (
@@ -159,7 +162,7 @@ function TurnContent(props: TurnViewProps) {
               {process.map((item) => <Item key={item.key} item={item} actions={actions} />)}
             </StepRow>
           )}
-          {rest.filter(({ key }) => key !== props.reopenedQuestionId).map((item) => <Item key={item.key} item={item} actions={actions} canReopen={latest && !active} />)}
+          {rest.filter(({ key }) => key !== props.reopenedQuestionId).map((item) => <Item key={item.key} item={item} actions={actions} canReopen={canResume && !active} />)}
           {showsPlan && <Markdown text={planMarkdown} onOpenLink={actions.onOpenLink} onCopy={actions.onCopy} />}
           {waiting === 'approval' && !waitingSubagent && <div className="conversation-step-row waiting"><Icon name="hand" size={16} />等待批准</div>}
           {/* 这里的每一轮都已经交给工具了，等的是回答；还在打开工具时显示的是没发完的那一条。 */}
@@ -167,7 +170,7 @@ function TurnContent(props: TurnViewProps) {
           {props.responding && !waiting && !waitingSubagent && writing && <StalledReplyHint key={last.key} text={last.text} />}
           {fileChanges && <FileChanges changes={fileChanges} diffs={props.diffs} isSystemOpenable={props.isSystemOpenable} onRequestDiff={actions.onRequestDiff} onOpenFile={actions.onOpenFile} onRevealFile={actions.onRevealFile} onOpenFolder={actions.onOpenFolder} />}
           {/* 主动停止时提问卡已有按钮。意外中断仍需说明原因和重试风险。 */}
-          {stop && !(unanswered && latest && stop.byCustomer) && (stop.byCustomer
+          {stop && !(unanswered && canResume && stop.byCustomer) && (stop.byCustomer
             ? <Stopped stop={stop} latest={latest} turnId={turnId} onAction={actions.onNoticeAction} />
             : latest
               ? <StopCard cause={{ ...stop, requestSent: stop.requestSent || lastStop?.lastStopRequestSent, providerName, modelName: props.modelName, canChangeModel: props.canChangeModel, canCompact: props.canCompact }} turnId={turnId} onAction={actions.onNoticeAction} rechargedBalanceLabel={props.rechargedBalanceLabel} installPercent={props.installPercent} />

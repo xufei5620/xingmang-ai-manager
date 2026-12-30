@@ -537,6 +537,7 @@ jobs:
 
       - name: Verify clients now read exactly what was uploaded
         env:
+          ROLLBACK_RECORD: ${{ vars.ROLLBACK_RECORD }}
           SITES: ${{ steps.feed.outputs.sites }}
           STATUS_URL: ${{ steps.feed.outputs.url }}
           API_STATUS_URL: ${{ steps.feed.outputs.api_url }}
@@ -553,5 +554,6 @@ jobs:
               echo "::error::${label}的状态文件上传成功，但客户会用的地址读到的不是这一份（可能是缓存），请过几分钟重跑一次核对"
               exit 1
             fi
+            node scripts/rollback-release.cjs status-approval --site "$site" --file "$RUNNER_TEMP/$site/service-status.json" >> "$GITHUB_STEP_SUMMARY"
             echo "${label}：客户端下一次读取（最迟 15 分钟、维护期间 5 分钟）就会看到这一份"
           done

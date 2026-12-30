@@ -10,7 +10,7 @@ import { modelFamilies, modelFamilyName } from '../unattended-model/families'
 import { BotRequestError, BotStepError } from './bot-errors'
 import { cleanLine, invalid, readFamily, readFields, readId, readIds, readLine, readRevision, readSchedule, readSwitch } from './bot-input'
 import { type StoredBot, type StoredCustomResult, type StoredNewsResult, type StoredSite, type StoredTidy } from './bot-schema'
-import { createBotSession, removalDeadline, type BotSession, type LiveBot } from './bot-session'
+import { createBotSession, removalDeadline, type BotSession, type LiveBot, type PendingBotSave } from './bot-session'
 import { isRequestText, type BotStore } from './bot-store'
 import { buildDetail, buildDraft, buildSummary, findNewFiles, isSetUp, listRecentRuns, resolveState, type ViewContext } from './bot-view'
 import { COMPANION_LIMITS, type ChatQuestionItem, type CompanionAvatar, type CompanionDetail, type CompanionDomainEvent, type CompanionDomainService, type CompanionDraft, type CompanionErrorCode, type CompanionOverview, type CompanionResultBlock, type CompanionSourceFile, type UiAccountLease, type UiResult } from './contract'
@@ -64,8 +64,8 @@ export interface BotsService extends CompanionDomainService {
   /** 恢复联网就核对到点的任务。刚睡醒时还要等网络稳定。 */
   wake(): void
   resumed(): void
-  /** 正在用 AI 的、正在搬动文件的各几个，退出前告诉客户。 */
-  activeWork(): { readonly asking: number; readonly moving: number }
+  /** 正在用 AI 的、正在搬动文件的、还没存上的各几个，退出前告诉客户。 */
+  activeWork(): { readonly asking: number; readonly moving: number; readonly unsaved: number }
   /** 准备退出，还不一定退得成：在做的停下、放好，谁来叫都不重新打开。听账号和消息的先留着。可以连着叫。 */
   suspend(): Promise<void>
   /** 没退成：按现在登录的是谁重新读出来，告诉页面一声。停下的那次不自动再问 AI。 */
@@ -110,8 +110,9 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   const isEnabled = options.isEnabled ?? (() => true)
   const listeners = new Set<(event: CompanionDomainEvent) => void>()
   const undoTokens = new Map<string, { key: string; botId: string; removedAt: string }>()
-  // 只认本次登录、这一条资讯确实删掉的默认记忆。换账号或换一批资讯后，不留已删的原文。
-  const removedDefaults = new WeakSet<StoredNewsResult['items'][number]>()
+  // 登录失效再回来，存档读出的资讯是新对象。撤销仍在，只按 Bot、资讯和记忆的编号认，不留原文。
+  const removedDefaults = new Map<string, Map<string, string>>()
+  let defaultsOwner: string | null = null
   /** 当前账号另选的目录，换人或重开后不能替客户沿用。 */
   let otherOutputRoot: string | null = null
   const openingOutputs = new WeakMap<StoredCustomResult['outputs'][number], Promise<void>>()
@@ -136,6 +137,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   let lastCount: { folderId: string; count: number | null } | null = null
   let disposed = false
   let suspended = false
+  let held: { key: string; answers: Map<string, PendingBotSave> } | null = null
   /** 没退成、还是同一个人时接着用。草稿本身在盘上，配置页不会重新走选 AI 那一步，选项要一起带回来。 */
   let keptOptions: { readonly key: string; readonly options: readonly ModelFamilyOption[] } | null = null
   /** 前面几次收尾都做完了才算完。整理文件要等手上这一个搬好，不能两份一起动。 */
@@ -165,7 +167,9 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
 
   /** 人换了就换一套，换之前那一套马上停。同一个人重新登录、续期只更新代次，正在等的回答照样等。 */
   function sync(): typeof current {
-    const account = disposed || suspended ? null : options.currentAccount()
+    const signedIn = disposed ? null : options.currentAccount()
+    if (held && (!signedIn || accountKey(signedIn) !== held.key)) held = null
+    const account = suspended ? null : signedIn
     const key = account && accountKey(account)
     if (current && account && current.key === key) {
       current.lease = account.lease
@@ -185,6 +189,10 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       current = null
       return null
     }
+    if (defaultsOwner !== key) {
+      removedDefaults.clear()
+      defaultsOwner = key
+    }
     const { lease, owner } = account
     if (keptOptions?.key === key) aiOptions = keptOptions.options
     keptOptions = null
@@ -200,8 +208,10 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         options.log({ level: 'warn', message: `Bot 存档无法读取 ${unreadable} 份，来自更高版本 ${newerVersion} 份` })
       },
     })
-    current = { key: key!, owner, lease, session, ready: session.load() }
-    void current.ready.catch(onError)
+    current = { key: key!, owner, lease, session, ready: session.load(held?.answers) }
+    void current.ready.then(() => {
+      if (current?.session === session) held = null
+    }, onError)
     return current
   }
 
@@ -222,8 +232,9 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     return opened
   }
 
-  function contextOf({ bot, restoredQuestion }: LiveBot): ViewContext {
+  function contextOf({ bot, restoredQuestion, pendingSave }: LiveBot): ViewContext {
     return {
+      pendingSave: pendingSave?.notice,
       ...folders, now: now(), aiOptions, tidyPlaces, files: scannedFiles(bot), sessionRevision: current?.lease.sessionRevision ?? 0,
       questionRestored: bot.question !== null && bot.question.requestId === restoredQuestion,
     }
@@ -385,6 +396,19 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   function addMemory(bot: StoredBot, text: string, memoryId: string = randomUUID()): StoredBot {
     if (bot.memories.length >= COMPANION_LIMITS.maxMemories) throw new BotRequestError('MEMORY_FULL', `已记满 ${COMPANION_LIMITS.maxMemories} 条`)
     return { ...bot, memories: [...bot.memories, { memoryId, text }] }
+  }
+
+  function rememberNewsRemoval(session: BotSession, botId: string, result: StoredNewsResult, memoryId: string, text: string): void {
+    // 重试可能一直留着。按现有 Bot 和每个 Bot 当前这批资讯限量，不用定时清掉还能重试的编号。
+    for (const id of removedDefaults.keys()) if (!session.peek(id)) removedDefaults.delete(id)
+    const previous = removedDefaults.get(botId)
+    const removed = new Map<string, string>()
+    for (const { itemId, reducedBy, title } of result.items) {
+      if (!reducedBy) continue
+      const wasDefault = reducedBy === memoryId ? text === newsPreferenceText(title) : previous?.get(itemId) === reducedBy
+      if (wasDefault) removed.set(itemId, reducedBy)
+    }
+    removedDefaults.set(botId, removed)
   }
 
   function requireRoom(session: BotSession): void {
@@ -672,13 +696,25 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       current?.session.resumed()
     },
     activeWork() {
-      const steps = current ? [...current.session.list(), ...current.session.drafts()].flatMap(({ activity }) => activity?.step ?? []) : []
-      return { asking: steps.filter((step) => step === 'running').length, moving: steps.filter((step) => step === 'moving' || step === 'restoring').length }
+      const bots = current ? [...current.session.list(), ...current.session.drafts()] : []
+      return {
+        asking: bots.filter(({ activity }) => activity?.step === 'running').length,
+        moving: bots.filter(({ activity }) => activity?.step === 'moving' || activity?.step === 'restoring').length,
+        unsaved: bots.filter(({ pendingSave }) => pendingSave).length,
+      }
     },
     async start() {
       await sync()?.ready.catch(() => undefined)
     },
     suspend() {
+      if (current) {
+        // 更新没装上时这份登录还在。只暂留没有写成的回答，不把整套会话带到下一次。
+        const answers = new Map<string, PendingBotSave>()
+        for (const live of current.session.list()) {
+          if (live.pendingSave) answers.set(live.bot.botId, live.pendingSave)
+        }
+        if (answers.size) held = { key: current.key, answers }
+      }
       suspended = true
       // 不看草稿读回来没有：连着停两次，第二次手上的名单可能还是空的。
       if (current) keptOptions = { key: current.key, options: aiOptions }
@@ -692,7 +728,9 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     },
     dispose() {
       disposed = true
+      held = null
       undoTokens.clear()
+      removedDefaults.clear()
       stopWatching()
       return close()
     },
@@ -967,6 +1005,10 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       await session.start(botId, requestId, 'run')
     }),
     continueRun: (input) => act(input, async (session, botId, fields) => {
+      if ('saveAnswerId' in fields) {
+        if ('clientRequestId' in fields) throw invalid()
+        return session.saveAnswer(botId, readId(fields, 'saveAnswerId'))
+      }
       const requestId = readId(fields, 'clientRequestId')
       const { bot } = session.find(botId)
       if (bot.question && bot.stopReason !== null) {
@@ -1053,11 +1095,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       await session.update(botId, (bot) => {
         const memory = bot.memories.find((entry) => entry.memoryId === memoryId)
         if (!memory) return bot
-        const item = bot.result?.kind === 'news' ? bot.result.items.find((entry) => entry.reducedBy === memoryId) : undefined
-        if (item) {
-          if (memory.text === newsPreferenceText(item.title)) removedDefaults.add(item)
-          else removedDefaults.delete(item)
-        }
+        if (bot.result?.kind === 'news') rememberNewsRemoval(session, botId, bot.result, memoryId, memory.text)
         return { ...bot, memories: bot.memories.filter((entry) => entry.memoryId !== memoryId) }
       })
     }),
@@ -1071,7 +1109,8 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         const known = bot.memories.some(({ memoryId }) => memoryId === item.reducedBy)
         if (known === reduced) return bot
         // 客户改写过的原编号留给撤销或重试，否则重新标记的默认文字会被误认成已恢复。
-        const memoryId = item.reducedBy && (!reduced || removedDefaults.has(item)) ? item.reducedBy : randomUUID()
+        const wasDefault = removedDefaults.get(botId)?.get(itemId) === item.reducedBy
+        const memoryId = item.reducedBy && (!reduced || wasDefault) ? item.reducedBy : randomUUID()
         const changed = reduced
           ? addMemory(bot, newsPreferenceText(item.title), memoryId)
           : { ...bot, memories: bot.memories.filter((memory) => memory.memoryId !== item.reducedBy) }
@@ -1111,6 +1150,10 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     }),
     continueTidyPlan: (input) => act(input, async (session, botId, fields) => {
       const tidy = requireTidy(session.find(botId), readId(fields, 'planId'))
+      if ('saveRevision' in fields) {
+        await session.saveTidyResult(botId, tidy.planId, readRevision({ revision: fields.saveRevision }))
+        return
+      }
       if (tidy.phase !== 'moved' || tidy.notMoved.length === 0) throw invalid('没有要继续整理的文件')
       requireMovable()
       resolveTidyFolder(tidy.root, folders)

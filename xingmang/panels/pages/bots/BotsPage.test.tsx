@@ -28,6 +28,19 @@ function readButton(html: string, label: string): string {
 }
 
 describe('BotsPage', () => {
+  it('offers a persistent save instead of any run button for a reply held in memory', () => {
+    for (const bot of [newsSetupBot, tidySetupBot, salesDoneBot]) {
+      const html = renderBot({
+        ...bot, state: 'save-pending', waiting: { id: 'save-1', since: null }, needsCustomer: true,
+        attentionText: '空间不够，回答还没存下，清出空间后点「重新保存」',
+      })
+      expect(html).toContain('空间不够')
+      expect(html).toContain('不会再次扣费')
+      expect(readButton(html, '重新保存')).not.toBe('')
+      expect(html).not.toMatch(/立即运行|生成首份资讯/)
+    }
+  })
+
   it('reports unreadable and newer bot files even if no companion can be listed', () => {
     for (const list of [emptyOverview, overview]) {
       const html = renderToStaticMarkup(<BotsPage view={{ page: 'overview' }} overview={{ ...list, unreadable: 2, newerVersion: 1 }} mail={null} now={botsNow} back={back} actions={actions} />)
@@ -229,6 +242,20 @@ describe('BotsPage', () => {
     const tidy = renderBot({ ...tidySetupBot, state: 'idle', currentRun, stopDetail: '分析文件：AI 的回复无法识别' })
     expect(tidy).toContain('分析文件：AI 的回复无法识别')
     expect(tidy).toContain('选择要整理的文件夹')
+  })
+
+  it('offers a save-only retry instead of progress or another run for an unsettled tidy', () => {
+    const plan = tidyMovingBot.result as CompanionTidyPlan
+    const html = renderBot({
+      ...tidyMovingBot, state: 'awaiting-confirmation', statusLabel: '还原记录待保存',
+      attentionText: '检查磁盘空间后重新保存，文件不会再移动。', needsCustomer: true,
+      result: { ...plan, phase: 'save-pending' },
+    })
+    expect(html).toContain('检查磁盘空间')
+    expect(readButton(html, '重新保存')).not.toBe('')
+    expect(html).not.toContain('role="progressbar"')
+    expect(html).not.toContain('立即运行')
+    expect(readButton(html, '更换文件夹')).toContain('disabled')
   })
 
   it('offers to restore again when some files were not put back', () => {

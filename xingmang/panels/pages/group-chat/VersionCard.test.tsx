@@ -23,6 +23,15 @@ function card(change: Partial<GroupChatMemberView>, layout: VersionCardLayout = 
 describe('Group chat version actions', () => {
   const { versions } = groupChatUndrawnFixtures.versionRounds.groups[0].members[0]
 
+  it('explains an older stopped follow-up with a reply and keeps Continue on its adopted card', () => {
+    const html = card({
+      state: 'stopped', round: 2, currentVersion: 1, hasProgress: true, failure: null, answer: '我会把标题改为红色。',
+    }, 'featured', { adoption: { providerId: 'codex', version: 1 } })
+    expect(html).toContain('已收到部分回复，未生成新版本')
+    expect(html).toContain('>继续</button>')
+    expect(html).not.toContain('采用新版本')
+  })
+
   it.each(['failed', 'stopped', 'interrupted'] as const)('offers the completed files after the second round is %s', (state) => {
     const html = card({ state, round: 2 })
     expect(html).toContain('采用第 1 版')

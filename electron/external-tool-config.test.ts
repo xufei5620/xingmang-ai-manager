@@ -13,6 +13,7 @@ import {
   mergeExternalToolConfig,
   saveExternalToolConfig,
   inspectExternalToolConnection,
+  listWorkBuddyOwnModels,
   openCodeAuthPath,
   resolveExternalToolProbeCredential,
   type ExternalToolConfigOptions,
@@ -479,6 +480,16 @@ describe('WorkBuddy domestic and overseas editions (2026-11-18)', () => {
     expect(JSON.parse(fs.readFileSync(domestic, 'utf8')).map((entry: { id: string }) => entry.id)).toEqual(['gpt-5.4'])
     expect(JSON.parse(fs.readFileSync(overseas, 'utf8')).map((entry: { id: string }) => entry.id)).toEqual(['mine', 'gpt-5.4'])
     expect(inspectExternalToolConnection('workbuddy', platform, both(home), xm)).toMatchObject({ configured: true, configurationSource: 'xingmang', model: 'gpt-5.4' })
+  })
+
+  it('names only the customer\'s own models across both editions and never guesses when a file cannot be read', () => {
+    const home = temporaryHome()
+    expect(listWorkBuddyOwnModels(platform, both(home))).toEqual([])
+    folder(home, '.workbuddy', '{"models":[{"id":"gpt-5.4","url":"https://xm-direct.solov.cc/v1/chat/completions"},{"id":"mine","url":"https://own.example/v1/chat/completions"}]}')
+    folder(home, '.workbuddy-ai', '[{"id":"gpt-5.4","url":"https://xm.solov.cc.example/v1/chat/completions"},{"id":"plain"}]')
+    expect(listWorkBuddyOwnModels(platform, both(home)).sort()).toEqual(['gpt-5.4', 'mine', 'plain'])
+    folder(home, '.workbuddy-ai', '[{"id":')
+    expect(() => listWorkBuddyOwnModels(platform, both(home))).toThrow('无法解析')
   })
 
   it('says connected only when every installed edition is, and never configured only when none points at the toolbox', async () => {

@@ -90,7 +90,21 @@ function installSetupHost() {
       if (location.search === '?bots-host=restored' && !bot) {
         bot = (await import('/xingmang/panels/fixtures/bots.ts')).tidyRestoredBot
       }
+      if (location.search === '?bots-host=tidy-pending' && !bot) {
+        const { tidyBot, tidyPlan } = await import('/xingmang/panels/fixtures/bots.ts')
+        bot = {
+          ...tidyBot, statusLabel: '整理记录待保存', attentionText: '请检查磁盘空间后重新保存。',
+          result: { ...tidyPlan, phase: 'save-pending', revision: 7 },
+        }
+      }
       if (location.search === '?bots-host=saved' && !bot && !removed) bot = (await import('/xingmang/panels/fixtures/bots.ts')).newsBot
+      if (location.search === '?bots-host=save-answer' && !bot) {
+        const { newsBot } = await import('/xingmang/panels/fixtures/bots.ts')
+        bot = {
+          ...newsBot, state: 'save-pending', statusLabel: '回答待保存', result: null, currentRun: null, nextRunAt: null,
+          needsCustomer: true, waiting: { id: 'save-1', since: null }, attentionText: '空间不够，回答还没存下，清出空间后点「重新保存」',
+        }
+      }
       if (location.search === '?bots-host=asking' && !bot) bot = (await import('/xingmang/panels/fixtures/bots.ts')).salesAskingBot
       if (location.search === '?bots-host=unconfirmed' && !bot && !removed) {
         const { newsBot } = await import('/xingmang/panels/fixtures/bots.ts')
@@ -99,6 +113,7 @@ function installSetupHost() {
       return ok(overview())
     },
     getCompanion: async () => ok(bot),
+    continueTidyPlan: record('continueTidyPlan', async () => save((await import('/xingmang/panels/fixtures/bots.ts')).tidyPartlyMovedBot)),
     getRequestDraft: async () => ok(request),
     saveRequestDraft: async ({ text }) => { request = text; return ok(null) },
     discardDraft: record('discardDraft', () => { discarded = true; return ok(null) }),
@@ -135,6 +150,10 @@ function installSetupHost() {
       return save({ scheduleEnabled, scheduleNeedsConfirmation: false, nextRunAt: scheduleEnabled ? '2027-02-28T08:00:00' : null })
     }),
     runNow: record('runNow', () => save({ state: 'running' })),
+    continueRun: record('continueRun', async () => {
+      if (window.botCalls.length === 1) return { ok: false, error: { code: 'OPERATION_FAILED', customerMessage: '空间仍然不够', retryable: true } }
+      return save({ ...(await import('/xingmang/panels/fixtures/bots.ts')).newsBot, waiting: null })
+    }),
     remove: record('remove', () => { removed = bot; bot = null; return ok({ undoToken: 'undo' }) }),
     undoRemove: record('undoRemove', () => save(removed)),
   })
@@ -178,6 +197,11 @@ function installBotsHost() {
   // 主程序会在写之前和交回结果时分别核对登录。存好以后换了登录，界面拿不到这一次的结果。
   async function written(revision, result) {
     stored.set(result.companionId, result)
+    if (window.loseMemoryReply) {
+      window.loseMemoryReply = false
+      window.cannotCheckMemory = true
+      throw new Error('reply lost after saving')
+    }
     if (window.delayBotReply) {
       window.delayBotReply = false
       await new Promise((resolve) => { window.finishBotWrite = resolve })
@@ -188,6 +212,7 @@ function installBotsHost() {
   const bots = (revision) => service({
     getOverview: async () => ok({ ...(await sample()).overview, sessionRevision: revision }),
     getCompanion: async ({ companionId }) => {
+      if (window.cannotCheckMemory) throw new Error('read unavailable')
       if (window.switchingBotLogin) {
         window.readWhileSwitching = true
         return switched
@@ -390,6 +415,18 @@ export default function register({ check, open, visit }) {
     ])
   })
 
+  check('bot host retries only the pending tidy record in a small window', async (page) => {
+    await enter(page, 'tidy-pending')
+    await page.locator('.bots-entry').getByText('文件整理').click()
+    await button(page, '更换文件夹').waitFor()
+    assert.equal(await button(page, '更换文件夹').isDisabled(), true)
+    assert.equal(await button(page, '立即运行').count(), 0)
+    assert.equal(await button(page, '重新保存').count(), 1)
+    await clickInSmallWindow(button(page, '重新保存'))
+    await button(page, '继续整理').waitFor()
+    assert.deepEqual(await calls(page), [['continueTidyPlan', { companionId: 'tidy', planId: 'plan-1', saveRevision: 7 }]])
+  })
+
   check('bot host allows another directory after restoring a tidy plan', async (page) => {
     await enter(page, 'restored')
     await page.locator('.bots-entry').getByText('文件整理').click()
@@ -448,6 +485,22 @@ export default function register({ check, open, visit }) {
     await hint.waitFor({ state: 'detached' })
     assert.equal(await automatic(page).getAttribute('aria-checked'), 'false')
     assert.deepEqual(await calls(page), [['updateSettings', { companionId: 'news', scheduleEnabled: false }]])
+  })
+
+  check('bot host keeps a failed answer save visible and retries only the local write', async (page) => {
+    await enter(page, 'save-answer')
+    await page.locator('.bots-entry').getByText('每日资讯').click()
+    await page.locator('.bots-header').waitFor()
+    const retry = button(page, '重新保存')
+    assert.equal(await button(page, '立即运行').count(), 0)
+    assert.equal(await retry.count(), 1)
+    await clickInSmallWindow(retry)
+    await page.getByText('空间仍然不够').waitFor()
+    assert.equal(await button(page, '立即运行').count(), 0)
+    await clickInSmallWindow(retry)
+    await button(page, '立即运行').waitFor()
+    assert.equal(await retry.count(), 0)
+    assert.deepEqual(await calls(page), Array(2).fill(['continueRun', { companionId: 'news', saveAnswerId: 'save-1' }]))
   })
 
   check('bot host cancels removal without a request, then confirms and undoes it', async (page) => {
@@ -614,6 +667,30 @@ export default function register({ check, open, visit }) {
     await page.getByRole('button', { name: '撤销' }).click()
     await remove.waitFor()
     assert.deepEqual(await page.evaluate(() => window.botCalls), [['remove', 'sales'], ['undo', 'restore-sales']])
+  }))
+
+  check('an unconfirmed Bot memory stays visible and rechecking it never saves twice', (shared) => withSalesBot(shared, async (page) => {
+    const list = page.locator('.bots-memories')
+    const text = '每周五核对退款'
+    await page.getByRole('button', { name: '添加记忆', exact: true }).click()
+    const input = list.getByRole('textbox', { name: '添加记忆' })
+    await input.fill(text)
+    await page.evaluate(() => { window.loseMemoryReply = true })
+    await input.press('Enter')
+    await page.waitForFunction(() => window.cannotCheckMemory)
+    await list.locator('form button:enabled').waitFor()
+    assert.equal(await input.inputValue(), text)
+    assert.equal(await list.getByRole('button', { name: '重新核对' }).count(), 1)
+    await input.press('Escape')
+    const question = page.getByRole('dialog')
+    assert.match(await question.innerText(), /还不能确认是否已保存/)
+    assert.doesNotMatch(await question.innerText(), /不保存|离开就没了/)
+    await question.getByRole('button', { name: '留在这里' }).click()
+    await page.evaluate(() => { window.cannotCheckMemory = false })
+    await list.getByRole('button', { name: '重新核对' }).click()
+    await input.waitFor({ state: 'detached' })
+    assert.equal(await list.getByText(text, { exact: true }).count(), 1)
+    assert.deepEqual(await page.evaluate(() => window.botCalls), [['save', 'sales', text]])
   }))
 
   check('deleting two bot memories leaves both recoverable from the visible undo button', (shared) => withSalesBot(shared, async (page) => {

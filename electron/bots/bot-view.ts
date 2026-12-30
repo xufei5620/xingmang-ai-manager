@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { nextRunAt } from '../automations/schedule'
 import { CHAT_MODEL_UNAVAILABLE_MESSAGE } from '../ui-bridge/core/chat-contract'
 import type { ModelFamilyOption } from '../unattended-model/client'
-import type { StoredBot, StoredSite, StoredTidy } from './bot-schema'
+import { hasUnsettledTidy, type StoredBot, type StoredSite, type StoredTidy } from './bot-schema'
 import type { ChatQuestionPromptRequest, CompanionCustomResult, CompanionDetail, CompanionDraft, CompanionNewsResult, CompanionProgress, CompanionRunRecord, CompanionSite, CompanionSourceFile, CompanionState, CompanionStopReason, CompanionSummary, CompanionTidyPlan } from './contract'
 import { hasUnsavedOutput, missingOutputDetail } from './outputs'
 import { identifyRun } from './run-identity'
@@ -20,6 +20,7 @@ export interface BotActivity {
 export interface SummaryContext {
   readonly sessionRevision: number
   readonly files: readonly CompanionSourceFile[]
+  readonly pendingSave?: { readonly id: string; readonly message: string }
 }
 
 export interface ViewContext extends FolderGuardContext, SummaryContext {
@@ -53,6 +54,7 @@ export function countPlanned(tidy: StoredTidy): { files: number; folders: number
 
 export function resolveState(bot: StoredBot, activity: BotActivity | null): CompanionState {
   if (activity) return activity.step === 'queued' ? 'queued' : 'running'
+  if (hasUnsettledTidy(bot.tidy)) return 'awaiting-confirmation'
   if (!isSetUp(bot)) return 'setup-required'
   if (bot.stopReason !== null) return 'stopped'
   if (bot.question) return 'awaiting-answer'
@@ -78,6 +80,7 @@ function describeIdle(bot: StoredBot): string {
 
 function describeStatus(bot: StoredBot, state: CompanionState, activity: BotActivity | null, newFiles: number): string {
   switch (state) {
+    case 'save-pending': return '回答待保存'
     case 'queued': return '排队中'
     case 'running':
       if (activity?.step === 'moving') return '整理中'
@@ -89,7 +92,9 @@ function describeStatus(bot: StoredBot, state: CompanionState, activity: BotActi
     case 'paused': return '已暂停'
     case 'stopped': return stopLabels[bot.stopReason ?? 'customer'][0]
     case 'awaiting-answer': return '待回答'
-    case 'awaiting-confirmation': return '整理方案待确认'
+    case 'awaiting-confirmation':
+      if (hasUnsettledTidy(bot.tidy)) return bot.tidy.phase === 'restoring' ? '还原记录待保存' : '整理记录待保存'
+      return '整理方案待确认'
     case 'idle':
       if (hasUnsavedOutput(bot)) return '文件待保存'
       return newFiles > 0 ? `发现 ${newFiles} 个新文件` : describeIdle(bot)
@@ -102,6 +107,7 @@ function describeAttention(bot: StoredBot, state: CompanionState, newFiles: numb
   if (state === 'awaiting-answer') return { attentionText: bot.question!.items[0]!.question }
   if (state === 'stopped' && bot.stopReason !== null && bot.stopReason !== 'customer') return { attentionText: stopLabels[bot.stopReason][1] }
   if (state === 'awaiting-confirmation' && bot.tidy) {
+    if (hasUnsettledTidy(bot.tidy)) return { attentionText: '文件操作已停止。请检查磁盘空间和写入权限，重新保存只会补记结果。' }
     const { files, folders } = countPlanned(bot.tidy)
     return { attentionText: files === 0 ? '没有找到能归类的文件' : `将 ${files} 个文件整理到 ${folders} 个文件夹` }
   }
@@ -142,7 +148,7 @@ function identifyWaiting(bot: StoredBot, state: CompanionState, newFiles: readon
     return { id: `${question.requestId}:${startedAt}`, since: startedAt > question.createdAt ? startedAt : question.createdAt }
   }
   const since = last?.startedAt ?? last?.scheduledFor ?? null
-  if (state === 'awaiting-confirmation' && tidy) return { id: tidy.planId, since }
+  if (state === 'awaiting-confirmation' && tidy) return { id: hasUnsettledTidy(tidy) ? `${tidy.planId}:save:${tidy.revision}` : tidy.planId, since }
   if (newFiles.length > 0 && (state !== 'stopped' || bot.stopReason === 'customer')) {
     // 跟哪一次运行没关系，不然每天到点跑一次就天天算新的。什么时候来的说不准。
     return { id: `files:${createHash('sha256').update(newFiles.map(({ name }) => name).sort().join('\n')).digest('hex').slice(0, 16)}`, since: null }
@@ -152,10 +158,10 @@ function identifyWaiting(bot: StoredBot, state: CompanionState, newFiles: readon
   return { id: state === 'idle' && tidy ? `${result}:${tidy.notMoved.length}` : result, since }
 }
 
-export function buildSummary(bot: StoredBot, activity: BotActivity | null, { sessionRevision, files }: SummaryContext): CompanionSummary {
-  const state = resolveState(bot, activity)
+export function buildSummary(bot: StoredBot, activity: BotActivity | null, { sessionRevision, files, pendingSave }: SummaryContext): CompanionSummary {
+  const state = pendingSave ? 'save-pending' : resolveState(bot, activity)
   const newFiles = findNewFiles(bot, files)
-  const attention = describeAttention(bot, state, newFiles.length)
+  const attention = pendingSave ? { attentionText: pendingSave.message } : describeAttention(bot, state, newFiles.length)
   const question = state === 'awaiting-answer' ? buildQuestion(bot, sessionRevision) : null
   return {
     companionId: bot.botId, kind: bot.kind, name: bot.name, avatar: bot.avatar,
@@ -164,16 +170,19 @@ export function buildSummary(bot: StoredBot, activity: BotActivity | null, { ses
     needsCustomer: attention.attentionText !== null, ...attention,
     newFiles: newFiles.slice(0, sourceLimits.listed), quickQuestion: question && question.questions[0]!.options.length <= 3 ? question : null,
     lastRun: bot.last,
-    waiting: attention.attentionText === null ? null : identifyWaiting(bot, state, newFiles),
+    waiting: pendingSave ? { id: pendingSave.id, since: bot.run?.startedAt ?? null }
+      : attention.attentionText === null ? null : identifyWaiting(bot, state, newFiles),
   }
 }
 
 function buildPlan(tidy: StoredTidy, activity: BotActivity | null): CompanionTidyPlan {
+  const pending = !activity && hasUnsettledTidy(tidy)
+  const total = countPlanned(tidy).files - (tidy.phase === 'restoring' || tidy.phase === 'restored' ? tidy.notMoved.length : 0)
   return {
-    kind: 'tidy', planId: tidy.planId, revision: tidy.revision, phase: tidy.phase,
+    kind: 'tidy', planId: tidy.planId, revision: tidy.revision, phase: pending ? 'save-pending' : tidy.phase,
     folders: tidy.folders,
     files: tidy.files.map(({ fileId, name, identity, targetFolderId, reason }) => ({ fileId, name, sizeBytes: identity.size, targetFolderId, reason })),
-    processedCount: activity?.processed ?? (tidy.phase === 'awaiting-confirmation' ? 0 : countPlanned(tidy).files),
+    processedCount: pending || tidy.phase === 'awaiting-confirmation' ? 0 : Math.min(activity?.processed ?? total, total),
     notMoved: tidy.notMoved, notRestored: tidy.notRestored, remainingCount: tidy.remaining,
   }
 }
@@ -221,7 +230,8 @@ export function buildDraft(bot: StoredBot, activity: BotActivity | null, context
 export function buildDetail(bot: StoredBot, activity: BotActivity | null, context: ViewContext): CompanionDetail {
   const summary = buildSummary(bot, activity, context)
   const unsaved = hasUnsavedOutput(bot)
-  const armed = bot.after !== null && !bot.paused && !unsaved && summary.state !== 'setup-required' && (bot.stopReason === null || bot.stopReason === 'customer')
+  const armed = !context.pendingSave && bot.after !== null && !bot.paused && !unsaved && !hasUnsettledTidy(bot.tidy)
+    && summary.state !== 'setup-required' && (bot.stopReason === null || bot.stopReason === 'customer')
   // 正在看文件夹里有什么的时候，上一份方案先不摆出来。
   const showsPlan = bot.tidy !== null && activity?.step !== 'running' && activity?.step !== 'queued'
   return {
@@ -239,7 +249,7 @@ export function buildDetail(bot: StoredBot, activity: BotActivity | null, contex
     progress: activity?.progress ?? null,
     stopDetail: bot.stopDetail ?? (unsaved ? missingOutputDetail : null), currentRun: bot.last, olderResult: findOlderResult(bot),
     tidyPlaces: bot.kind === 'tidy' && !showsPlan ? context.tidyPlaces : [],
-    result: showsPlan && bot.tidy ? buildPlan(bot.tidy, activity) : activity || bot.question ? null : buildResult(bot),
+    result: context.pendingSave ? null : showsPlan && bot.tidy ? buildPlan(bot.tidy, activity) : activity || bot.question ? null : buildResult(bot),
     history: markRestorable(bot),
   }
 }

@@ -111,6 +111,12 @@ export function TidyBoard({ bot, plan, actions }: { bot: CompanionDetail; plan: 
   const { files, folders, left } = countTidyFiles(plan)
   const source = bot.folder?.displayName ?? '原文件夹'
   switch (plan.phase) {
+    case 'save-pending':
+      return (
+        <Notice tone="soft" icon="triangle-alert" title={bot.statusLabel} detail={bot.attentionText}>
+          <ActionButton variant="primary" onAction={() => actions.onContinueTidy(bot.companionId, { planId: plan.planId, saveRevision: plan.revision })}>重新保存</ActionButton>
+        </Notice>
+      )
     case 'awaiting-confirmation': {
       const readOnly = bot.state !== 'awaiting-confirmation'
       return (

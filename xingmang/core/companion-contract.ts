@@ -40,6 +40,7 @@ export type CompanionState =
   | 'idle'
   | 'queued'
   | 'running'
+  | 'save-pending'
   | 'awaiting-answer'
   | 'awaiting-confirmation'
   | 'stopped'
@@ -189,9 +190,10 @@ export interface CompanionTidyFile {
 export interface CompanionTidyPlan {
   readonly kind: 'tidy'
   readonly planId: string
-  /** 客户每改一次加一，确认时带回来，确认的一定是眼前这一份。 */
+  /** 每次编辑、开始整理或还原都加一，确认或补存时带回眼前这一版。 */
   readonly revision: number
-  readonly phase: 'awaiting-confirmation' | 'moving' | 'moved' | 'restoring' | 'restored'
+  /** save-pending 表示文件操作已停止，当前记录仍需保存。 */
+  readonly phase: 'awaiting-confirmation' | 'moving' | 'moved' | 'restoring' | 'restored' | 'save-pending'
   readonly folders: readonly { readonly folderId: string; readonly name: string }[]
   readonly files: readonly CompanionTidyFile[]
   readonly processedCount: number
@@ -374,8 +376,8 @@ export interface CompanionDomainService {
   chooseTidyFolder(input: Target & { readonly clientRequestId: string; readonly place: 'downloads' | 'desktop' | 'other' }): Reply<CompanionDetail>
 
   runNow(input: Target & PaidAction): Reply<CompanionDetail>
-  /** 从停下的那一步接着做，做完的不重做。 */
-  continueRun(input: Target & PaidAction): Reply<CompanionDetail>
+  /** 重新保存只带当前待办编号，不能退回到会请求 AI 的继续操作。 */
+  continueRun(input: Target & (PaidAction | { readonly saveAnswerId: string })): Reply<CompanionDetail>
   stopRun(input: Target): Reply<CompanionDetail>
   pause(input: Target): Reply<CompanionDetail>
   resume(input: Target): Reply<CompanionDetail>
@@ -392,7 +394,7 @@ export interface CompanionDomainService {
   }): Reply<CompanionDetail>
   decideNewFiles(input: Target & { readonly fileIds: readonly string[]; readonly decision: 'allow' | 'ignore' }): Reply<CompanionDetail>
 
-  /** 编辑用 memoryId，撤销删除用原来的 restoreId，两个都不传才是新建。 */
+  /** 编辑用 memoryId。restoreId 只补写缺少的编号，撤销用原编号，手动添加用本次新编号。都不传时由主进程生成。 */
   saveMemory(input: Target & { readonly memoryId?: string; readonly restoreId?: string; readonly text: string }): Reply<CompanionDetail>
   removeMemory(input: Target & { readonly memoryId: string }): Reply<CompanionDetail>
   setNewsItemReduced(input: Target & { readonly itemId: string; readonly reduced: boolean }): Reply<CompanionDetail>
@@ -405,8 +407,8 @@ export interface CompanionDomainService {
     readonly renameFolder?: { readonly folderId: string; readonly name: string }
   }): Reply<CompanionDetail>
   confirmTidyPlan(input: Target & { readonly planId: string; readonly revision: number }): Reply<CompanionDetail>
-  /** 只接着做 notMoved 里的那些，还是客户确认过的那一份，不用 AI。 */
-  continueTidyPlan(input: Target & { readonly planId: string }): Reply<CompanionDetail>
+  /** 默认只继续整理 notMoved 里的文件，不用 AI。带 saveRevision 时只补存这一版的记录，过期也不能移动文件。 */
+  continueTidyPlan(input: Target & { readonly planId: string; readonly saveRevision?: number }): Reply<CompanionDetail>
   restoreTidyPlan(input: Target & { readonly planId: string }): Reply<CompanionDetail>
 
   /** 不传 fileId 就是打开输出文件夹。 */

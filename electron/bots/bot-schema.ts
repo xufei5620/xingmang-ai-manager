@@ -153,7 +153,11 @@ export interface StoredTidy {
   readonly notRestored: readonly MoveProblem[]
 }
 
-export const botLimits = { history: 100, historyDays: 90, requests: 50, undoPlans: 100, undoMoves: 30_000, fileBytes: 16 * 1024 * 1024, materialBytes: 5 * 1024 * 1024 } as const
+export const botLimits = {
+  history: 100, historyDays: 90, requests: 50, undoPlans: 100, undoMoves: 30_000,
+  fileBytes: 16 * 1024 * 1024, materialBytes: 5 * 1024 * 1024,
+  optionDescription: 200, resultText: 4_000,
+} as const
 
 type Check = (value: unknown) => boolean
 
@@ -225,7 +229,7 @@ function isQuestionItem(value: unknown): boolean {
   return isRecord(value) && Array.isArray(value.options)
     && text(80)(value.id) && text(200)(value.question) && value.multiSelect === false && value.allowFreeText === true
     && Object.keys(value).length === 5
-    && list((option) => isRecord(option) && text(40)(option.label) && Object.entries(option).every(([key, entry]) => key === 'label' || (key === 'description' && text(200)(entry)) || (key === 'recommended' && entry === true)), 6)(value.options)
+    && list((option) => isRecord(option) && text(40)(option.label) && Object.entries(option).every(([key, entry]) => key === 'label' || (key === 'description' && text(botLimits.optionDescription)(entry)) || (key === 'recommended' && entry === true)), 6)(value.options)
 }
 const isBlockValue = shape({ label: text(100), value: text(100) })
 function isBlock(value: unknown): boolean {
@@ -236,7 +240,7 @@ function isBlock(value: unknown): boolean {
     case 'bars': return shape({ type: isId, items: list(shape({ label: text(40_000), value: (amount) => typeof amount === 'number' && Number.isFinite(amount), text: text(100) }), 20) })(value)
     case 'table': return shape({ type: isId, columns: list(text(500), 20), rows: list(list(text(40_000), 20), 500) })(value)
     case 'exercises': return shape({ type: isId, items: list(text(400), 200) })(value)
-    case 'text': return shape({ type: isId, text: text(4_000) })(value)
+    case 'text': return shape({ type: isId, text: text(botLimits.resultText) })(value)
     default: return false
   }
 }
@@ -335,10 +339,15 @@ export function pushHistory({ history, undo }: Pick<StoredBot, 'history' | 'undo
     || (index < botLimits.history && Date.parse(startedAt ?? scheduledFor ?? '') >= oldest))
 }
 
+/** 从开始操作前写入清单，到最后一次保存成功为止，不能用另一份方案覆盖它。 */
+export function hasUnsettledTidy(tidy: StoredTidy | null): tidy is StoredTidy & { phase: 'moving' | 'restoring' } {
+  return tidy?.phase === 'moving' || tidy?.phase === 'restoring'
+}
+
 /** 搬过、还没全部还原的那一份挪到旁边留着，眼前空出来给下一次。 */
 export function archiveTidy(bot: StoredBot): StoredBot {
   const { tidy } = bot
-  if (!tidy?.journal || (tidy.phase !== 'moved' && !(tidy.phase === 'restored' && tidy.notRestored.length > 0))) return bot
+  if (!tidy?.journal || (tidy.phase === 'restored' && tidy.notRestored.length === 0)) return bot
   let moves = 0
   const undo = [{ planId: tidy.planId, journal: tidy.journal, neverMoved: tidy.notMoved.map(({ fileId }) => fileId) }, ...bot.undo]
     .filter(({ journal }, index) => (moves += journal.moves.length) <= botLimits.undoMoves && index < botLimits.undoPlans)

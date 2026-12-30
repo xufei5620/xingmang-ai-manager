@@ -52,9 +52,11 @@ async function main(rawArgs, report) {
     console.log(`${passed}Windows v${result.metadata.version}（${scope}）`)
     return
   }
-  if (platform === 'linux') {
-    const scope = verifyAssets ? 'Linux x64 与 arm64 元数据、deb 安装包' : 'Linux x64 与 arm64 元数据'
-    console.log(`${passed}Linux x64 v${result.linux.x64.metadata.version}；arm64 v${result.linux.arm64.metadata.version}（${scope}）`)
+  if (result.linux) {
+    const architectures = Object.keys(result.linux)
+    const versions = architectures.map((arch) => `${arch} v${result.linux[arch].metadata.version}`).join('；')
+    const scope = `Linux ${architectures.join(' 与 ')} 元数据${verifyAssets ? '、deb 安装包' : ''}`
+    console.log(`${passed}Linux ${versions}（${scope}）`)
     return
   }
   if (platform === 'macos') {

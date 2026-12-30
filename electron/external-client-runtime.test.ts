@@ -4,7 +4,7 @@ import type { AppxVolumeLink } from './appx-volume-link'
 import { installClaudeDesktopFromOfficial, type ClaudeDesktopBucketInstallOptions } from './claude-desktop-msix-installer'
 import { CommandRunnerError, runCommand, type CommandErrorCode, type CommandSpec, type CommandErrorDetails } from './command-runner'
 import { DesktopBucketUnavailableError } from './desktop-package-bucket'
-import { externalToolIds, type ExternalClientInstallProgress } from './external-client-contract'
+import { externalClientProcessIds, externalToolIds, type ExternalClientInstallProgress } from './external-client-contract'
 import { buildClaudeDesktopOtherVolumeMessage, buildExternalClientLaunchResult, buildExternalClientWingetInstall, createExternalClientRuntime, encodeKnownExternalClientSignatures, verifyExternalClientPath, windowsExternalClientInventoryScript, windowsExternalClientProcessScript, type ExternalClientRuntimeOptions } from './external-client-runtime'
 import type { ExternalToolId } from './external-tool-config'
 import { isInstallCancelledError } from './install-cancellation'
@@ -87,6 +87,38 @@ function fixture(overrides: ExternalClientRuntimeOptions = {}) {
   })
   return { runtime, execute, launchProcess, resolveWinget, setInventory(clients: Record<string, unknown>[], errors: Record<string, string> = {}, rejected?: Record<string, unknown>[]) { inventory = { clients, errors, ...(rejected ? { rejected } : {}) } } }
 }
+
+describe('Claude desktop process identity during account switches', () => {
+  it('keeps all Windows process ids inside the main process and discards partial evidence', async () => {
+    const f = fixture()
+    f.setInventory([appx({ processIds: [71, 72] })])
+    const status = await f.runtime.scanOne('claudeDesktop')
+    expect(status[externalClientProcessIds]).toEqual([71, 72])
+    expect(structuredClone(status)[externalClientProcessIds]).toBeUndefined()
+    expect(JSON.stringify(status)).not.toContain('processIds')
+    f.setInventory([appx({ processIds: [71, -1] })])
+    expect((await f.runtime.scanOne('claudeDesktop'))[externalClientProcessIds]).toBeUndefined()
+  })
+
+  it('tracks both macOS installs without counting other bundles or helpers', async () => {
+    const execute = vi.fn<typeof runCommand>(async spec => {
+      if (spec.executable === '/usr/bin/plutil') return commandResult(spec, JSON.stringify({ CFBundleIdentifier: 'com.anthropic.claudefordesktop', CFBundleShortVersionString: '1.5.0' }))
+      if (spec.executable !== '/bin/ps') return commandResult(spec, '')
+      return commandResult(spec, [
+        '  11 /Applications/Claude.app/Contents/MacOS/Claude',
+        '  12 /Applications/Claude.app/Contents/Frameworks/Helper',
+        '  13 /Users/tester/Applications/Claude.app/Contents/MacOS/Claude',
+        '  14 /Applications/Other.app/Contents/MacOS/Claude',
+      ].join('\n'))
+    })
+    const runtime = createExternalClientRuntime({
+      platform: 'darwin', architecture: 'arm64', userHome: '/Users/tester', runCommand: execute, verifyPath: async value => value, getuid: () => 501,
+    })
+    const status = await runtime.scanOne('claudeDesktop')
+    expect(status.running).toBe(true)
+    expect(status[externalClientProcessIds]).toEqual([11, 13])
+  })
+})
 
 describe('DeepSeek desktop inventory', () => {
   it('only reads DeepSeek registration on its own probe and checks the registered executable', () => {

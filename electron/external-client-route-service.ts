@@ -5,8 +5,10 @@
 //
 // 各簇共用的那份在 system-service-context.ts；查当前密钥能用哪些型号由 createSystemService 传进来
 // （ExternalClientRouteServiceDependencies）。这里只 import system-service.ts 的类型。
+import { createHash } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
+import { bindExternalLaunchFingerprint } from './agents/launch-account-choice'
 import { cliCatalog, isRetiredProviderId, type ProviderId } from './catalog'
 import { claudeCodeSeedPlatform, claudeDesktopAsarPath, createClaudeCodeSeedProgressRelay, createClaudeDesktopCodeSeeder } from './claude-desktop-code-seed'
 import { claudeDesktopMacAsarPath, type ClaudeDesktopVmArchitecture } from './claude-desktop-component-manifest'
@@ -18,6 +20,7 @@ import { inspectClaudeDesktopStoreVirtualization } from './claude-desktop-manife
 import { resolveClaudeDesktopPaths } from './claude-desktop-paths'
 import { assertClaudeDesktopUnmanaged } from './claude-desktop-policy'
 import { resolveClaudeDesktopModels } from './claude-desktop-models'
+import { isCliModelName, isNonInteractiveCliModel, resolveDefaultCliModel } from './cli-model-defaults'
 import { planClaudeDesktopModelCheck, readClaudeDesktopModelRecord, writeClaudeDesktopModelRecord } from './claude-desktop-model-check'
 import { trustedCommandEnvironment } from './command-runner'
 import { buildGatewayMessagesProbe, runConnectionProbe } from './connection-check'
@@ -51,6 +54,7 @@ import {
   followExternalToolKey,
   followExternalToolRoute,
   inspectExternalToolConnection,
+  listWorkBuddyOwnModels,
   resolveExternalToolProbeCredential,
   saveExternalToolConfig,
   switchWorkBuddyAccount,
@@ -507,6 +511,13 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     return (await markOtherAccounts([client], attempt))[0]
   }
 
+  /** 1.0 点「连接」以前现读：客户在 WorkBuddy 里自己加的型号叫什么。只给名字，不给地址和密钥。 */
+  async function readWorkBuddyOwnModels(): Promise<string[]> {
+    const status = await externalClientRuntime.scanOne('workbuddy')
+    if (status.detectionError) throw new Error('暂时未能确认 WorkBuddy 的安装位置，请重新检测')
+    return listWorkBuddyOwnModels(platform === 'win32' || platform === 'darwin' ? platform : 'linux', externalToolRoots(status))
+  }
+
   /**
    * 1.0 只在给界面的本次检测结果上标记。先按原有规则认当前账号（WorkBuddy 里它的模型可能排在旧账号后面），
    * 再看剩下的：只认本机确实给别的账号写过、现在还启用的同一份，两站、各条线路都算。不能凭 other 猜。
@@ -516,7 +527,11 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     if (!matches.size || !attempt.current()) return clients
     return clients.map((client) => {
       const found = matches.get(client.tool)
-      return found ? { ...client, model: found.model, usesAnotherAccount: true } : client
+      if (!found) return client
+      const status: ExternalClientStatus = { ...client, model: found.model, usesAnotherAccount: true }
+      // 只认这次核实过归属的那份连接。同一型号也可能换了账号。
+      bindExternalLaunchFingerprint(status, createHash('sha256').update(JSON.stringify([found.baseUrl, found.apiKey])).digest('hex'))
+      return status
     })
   }
 
@@ -651,7 +666,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     const described = status?.installed && (!status.running || tool === 'workbuddy') && !status.detectionError ? await describeExternalClient(status) : null
     if (!described?.pristine) throw new Error(`${externalClientNames[tool]} 已有配置或正在运行，本次未自动连接`)
   }
-  /** 1.0 明确选了换成当前账号。保留每个型号，只查新账号的型号清单，不发对话测试。 */
+  /** 1.0 明确选了换成当前账号。只查新账号的型号清单，不发对话测试。 */
   async function switchConfirmedExternalAccount(
     tool: ExternalToolId, model: string, apiKey: string, keySource: ExternalClientKeySource | undefined,
     attempt: ExternalRouteAttempt, assertCurrent: () => void,
@@ -670,12 +685,30 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     if (!found || found.apiKey === apiKey || (found.model !== null && found.model !== model)) throw changed()
     const nextBaseUrl = tool === 'claudeDesktop' ? site.providerBaseUrls.claude : site.providerBaseUrls.codex
     const change = { baseUrl: found.baseUrl, from: found.apiKey, to: apiKey, nextBaseUrl, model: found.model }
-    const verify = async (models: readonly string[]) => {
+    let savedModel = model
+    const verify = async (models: readonly string[], reserved?: ReadonlySet<string>) => {
       assertCurrent()
       const offered = await fetchAvailableModels(apiKey, { bypassCache: true, site })
       assertCurrent()
-      if (!offered.includes(model) || models.some((name) => !offered.includes(name))) {
-        throw new Error(`当前账号不支持 ${externalClientNames[tool]} 正在使用的部分型号，已保留原配置，请检查型号后重试。`)
+      const name = externalClientNames[tool]
+      // 除了默认那条，别的可能是客户沿用同一份连接自己加的，分不出是谁加的就不删也不改写，请客户自己先移除。
+      if (models.some(entry => entry !== found.model && !offered.includes(entry))) {
+        throw new Error(`当前账号不支持 ${name} 正在使用的部分型号，已保留原配置。请先在 ${name} 中移除用不了的型号，再重新切换。`)
+      }
+      // 只替换确认为旧账号写入、现在不能用的默认型号。不抢占客户自己添加的同名条目。
+      if (found.model && !offered.includes(found.model)) {
+        const claude = tool === 'claudeDesktop'
+        const choices = offered.filter(entry => isCliModelName(entry) && !isNonInteractiveCliModel(entry)
+          && !reserved?.has(entry) && (!claude || /claude/i.test(entry)))
+        const replacement = resolveDefaultCliModel(claude ? 'claude' : 'codex', choices)
+        if (!replacement) {
+          throw new Error(models.some(entry => offered.includes(entry))
+            ? `当前账号能用的型号都已在 ${name} 中单独添加，已保留原配置。请先在 ${name} 中移除用不了的型号，再重新切换。`
+            : '当前账号没有适用于这个工具的可用型号，已保留原配置。')
+        }
+        savedModel = replacement
+      } else if (!offered.includes(model)) {
+        throw new Error(`当前账号不支持 ${name} 正在使用的部分型号，已保留原配置。`)
       }
       const latest = await externalClientRuntime.scanOne(tool, { requireKnownInstallation: true })
       if (!latest.installed || latest.detectionError || latest.tool !== tool || latest.path !== status.path
@@ -683,6 +716,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       const matches = await externalOwnership.readOtherAccountMatcher(owner)
       if (!matches?.(tool, change.baseUrl, change.from)) throw changed()
       assertCurrent()
+      return savedModel === model ? null : savedModel
     }
     let saved: { path: string; files: string[]; backups: string[] }
     if (tool === 'claudeDesktop') {
@@ -700,7 +734,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       throw new Error(`${externalClientNames[tool]} 的配置已更改，但未能记录账号归属，请重新检测。`)
     }
     assertCurrent()
-    return { tool, model, path: saved.path, files: saved.files, backups: saved.backups, outcome: 'configured',
+    return { tool, model: savedModel, path: saved.path, files: saved.files, backups: saved.backups, outcome: 'configured',
       message: '已切换到当前账号，原配置已备份。', restartRequired: tool === 'claudeDesktop', connectionVerified: false, connection: null }
   }
 
@@ -1558,6 +1592,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
   return {
     scanExternalClients,
     scanExternalClient,
+    readWorkBuddyOwnModels,
     cachedExternalClients,
     getLastExternalClients,
     installExternalClient,

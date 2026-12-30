@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { buildInstallLeftoverLocations, installLeftoverMinimumAgeMs, measureInstallLeftovers, sweepInstallLeftovers } from '../install-leftovers'
 import { withDeepSeekDesktopDownload } from './deepseek-desktop-download'
 
 type Options = Parameters<typeof withDeepSeekDesktopDownload>[0]
@@ -48,7 +49,7 @@ afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-function fixture(platform: Options['platform'] = 'win32') {
+function fixture(platform: Options['platform'] = 'win32', prefix = 'attempt-') {
   const feed = platform === 'win32' ? windowsFeed : macFeed
   const url = platform === 'win32' ? windowsPackage : macPackage
   const controller = new AbortController()
@@ -63,7 +64,7 @@ function fixture(platform: Options['platform'] = 'win32') {
   const options: Options = {
     platform, windowsExecutionMode: 'same-user', signal: controller.signal,
     fetchImpl, onProgress, assertCurrent,
-    createTemporaryDirectory: () => fs.promises.mkdtemp(path.join(root, 'attempt-')),
+    createTemporaryDirectory: () => fs.promises.mkdtemp(path.join(root, prefix)),
     waitForResume: async () => {},
   }
   return {
@@ -73,6 +74,90 @@ function fixture(platform: Options['platform'] = 'win32') {
 }
 
 describe('DeepSeek desktop official download', () => {
+  it.each([
+    ['win32', 'xingmang-deepseek-desktop-'],
+    ['darwin', 'deepseek-desktop-'],
+  ] as const)('counts only the original %s download after handoff and a failed cleanup', async (platform, prefix) => {
+    const locations = buildInstallLeftoverLocations({
+      platform, windowsExecutionMode: 'same-user', temporaryDirectory: root, trustedCacheRoot: root,
+    }).filter(location => location.directory === root)
+    const old = { now: Date.now() + installLeftoverMinimumAgeMs + 60_000 }
+    const manual = { minimumAgeMs: 0 }
+    const f = fixture(platform, prefix)
+    const unlink = vi.spyOn(fs.promises, 'unlink').mockRejectedValue(new Error('busy'))
+    await f.run()
+    unlink.mockRestore()
+    const file = f.use.mock.calls[0][0]
+    const folder = path.dirname(file)
+    expect(await measureInstallLeftovers(locations)).toBe(0)
+    expect(await measureInstallLeftovers(locations, old)).toBe(bytes.length)
+    const copy = path.join(root, prefix + 'Ab12Cd')
+    fs.cpSync(folder, copy, { recursive: true })
+    expect(await measureInstallLeftovers(locations, manual)).toBe(bytes.length)
+    expect(await sweepInstallLeftovers(locations, old)).toEqual({ removed: 1, freedBytes: bytes.length, failed: 0 })
+    expect(fs.existsSync(folder)).toBe(false)
+    expect(fs.statSync(path.join(copy, path.basename(file))).size).toBe(bytes.length)
+  })
+
+  it.each(['replaced', 'rewritten'])('preserves a %s package from handoff through the next cleanup', async change => {
+    const locations = buildInstallLeftoverLocations({
+      platform: 'win32', windowsExecutionMode: 'same-user', temporaryDirectory: root, trustedCacheRoot: null,
+    })
+    const f = fixture('win32', 'xingmang-deepseek-desktop-')
+    f.use.mockImplementation(async file => {
+      if (change === 'replaced') fs.renameSync(file, path.join(root, 'original'))
+      fs.writeFileSync(file, Buffer.alloc(bytes.length, 23))
+      const previous = new Date(Date.now() - 60_000)
+      fs.utimesSync(file, previous, previous)
+    })
+    await f.run()
+    const file = f.use.mock.calls[0][0]
+    for (const options of [{ minimumAgeMs: 0 }, { now: Date.now() + installLeftoverMinimumAgeMs + 60_000 }]) {
+      expect(await measureInstallLeftovers(locations, options)).toBe(0)
+      expect(await sweepInstallLeftovers(locations, options)).toEqual({ removed: 0, freedBytes: 0, failed: 0 })
+    }
+    expect(fs.readFileSync(file)[0]).toBe(23)
+  })
+
+  it('counts an interrupted transfer only while it is still the original partial file', async () => {
+    const locations = buildInstallLeftoverLocations({
+      platform: 'win32', windowsExecutionMode: 'same-user', temporaryDirectory: root, trustedCacheRoot: null,
+    })
+    const old = { now: Date.now() + installLeftoverMinimumAgeMs + 60_000 }
+    const f = fixture('win32', 'xingmang-deepseek-desktop-')
+    const partial = bytes.subarray(0, bytes.length / 2)
+    f.fetchImpl.mockResolvedValueOnce(new Response(manifest()))
+      .mockResolvedValueOnce(binary(partial, bytes.length))
+    f.onProgress.mockImplementation(percent => { if (percent > 0) f.controller.abort(new Error('cancelled')) })
+    const unlink = vi.spyOn(fs, 'unlinkSync').mockImplementationOnce(() => { throw new Error('busy') })
+    await expect(f.run()).rejects.toThrow('cancelled')
+    unlink.mockRestore()
+    const file = path.join(root, fs.readdirSync(root)[0], 'deepseek-harness.exe')
+    expect(fs.statSync(file).size).toBe(partial.length)
+    expect(await measureInstallLeftovers(locations, old)).toBe(partial.length)
+    fs.appendFileSync(file, 'other content')
+    expect(await measureInstallLeftovers(locations, old)).toBe(0)
+    expect(await sweepInstallLeftovers(locations, old)).toEqual({ removed: 0, freedBytes: 0, failed: 0 })
+    expect(fs.statSync(file).size).toBe(partial.length + 'other content'.length)
+  })
+
+  it('leaves an in-use package alone and allows a later manual sweep of the same download', async () => {
+    const locations = buildInstallLeftoverLocations({
+      platform: 'win32', windowsExecutionMode: 'same-user', temporaryDirectory: root, trustedCacheRoot: null,
+    })
+    const options = { minimumAgeMs: 0 }
+    const f = fixture('win32', 'xingmang-deepseek-desktop-')
+    f.use.mockImplementation(async () => {
+      expect(await measureInstallLeftovers(locations, options)).toBe(0)
+      expect(await sweepInstallLeftovers(locations, options)).toEqual({ removed: 0, freedBytes: 0, failed: 0 })
+    })
+    const unlink = vi.spyOn(fs.promises, 'unlink').mockRejectedValueOnce(new Error('busy'))
+    await f.run()
+    unlink.mockRestore()
+    expect(await sweepInstallLeftovers(locations, options)).toEqual({ removed: 1, freedBytes: bytes.length, failed: 0 })
+    expect(fs.readdirSync(root)).toEqual([])
+  })
+
   it.each([
     ['win32', windowsFeed, windowsPackage, '.exe'],
     ['darwin', macFeed, macPackage, '.zip'],
@@ -196,7 +281,7 @@ describe('DeepSeek desktop official download', () => {
     f.onProgress.mockImplementation(percent => {
       if (percent !== 100) return
       const folder = path.join(root, fs.readdirSync(root)[0])
-      replaced = path.join(folder, fs.readdirSync(folder)[0])
+      replaced = path.join(folder, 'deepseek-harness.exe')
       fs.renameSync(replaced, path.join(root, 'original'))
       fs.writeFileSync(replaced, 'replacement')
     })

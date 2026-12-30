@@ -62,7 +62,7 @@ export interface StoredTask {
   reviews: TeamworkReviewRound[]
   resultSummary: string | null
   resultText?: string
-  /** 本轮中断前已明确标出的正文，只交给续写者，不当成定稿。 */
+  /** 中断前的正文草稿，未标记时保留最后一次工具调用后的段落。只交给续写者，不当成定稿。 */
   partialText?: string
   notes: string[]
   noteWaiting: boolean

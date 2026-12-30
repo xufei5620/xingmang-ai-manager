@@ -1,8 +1,8 @@
-// Claude Desktop、WorkBuddy 装好以后替客户连一次账号。挑密钥、挑型号的规矩跟旧界面的配置窗口一样，
-// 挑不准就不连。真写之前 configure-external-tool 还会排在写配置的队里再核一遍：从没配置过、没开着才写。
+// Claude Desktop、WorkBuddy 装好以后替客户连一次账号。自动连接的写入条件由
+// configure-external-tool 排到写配置的队里再核一遍，避免盖掉客户刚保存的配置。
 import type { ActiveProviderId } from '../catalog'
-import { resolveDefaultCliModel } from '../cli-model-defaults'
-import type { ActiveExternalToolId, ExternalClientStatus } from '../external-client-contract'
+import { isCliModelName, resolveDefaultCliModel } from '../cli-model-defaults'
+import type { ActiveExternalToolId, ExternalClientConfigResult, ExternalClientStatus } from '../external-client-contract'
 import type { AccountKey, AccountKeysPage, AppConfigSummary } from '../ipc-contract'
 
 export interface ExternalConnectPorts {
@@ -13,14 +13,23 @@ export interface ExternalConnectPorts {
   /** 替 Claude Code 签的那把叫什么、在哪个分组。 */
   claudeKey(): Promise<{ readonly name: string; readonly group: string } | null>
   listModels(credential: ExternalConnectCredential): Promise<readonly string[]>
-  configure(tool: ActiveExternalToolId, input: { credential: ExternalConnectCredential; model: string; automatic?: true }): Promise<unknown>
+  /** 客户在 WorkBuddy 里自己加的型号名。读不出来要抛错，不能给空的。 */
+  ownModels(): Promise<readonly string[]>
+  readonly onlyIfAnotherAccount?: boolean
+  configure(tool: ActiveExternalToolId, input: { credential: ExternalConnectCredential; model: string; automatic?: true }): Promise<ExternalClientConfigResult | void>
 }
 
 export type ExternalConnectCredential =
   | { readonly kind: 'configured'; readonly provider: ActiveProviderId }
   | { readonly kind: 'account'; readonly keyId: number }
 
-export type ExternalConnectOutcome = 'connected' | 'no-key' | 'no-model' | 'stale'
+/** kept 是客户自己那条同名型号，added 是避开它以后另加的。 */
+export interface ExternalModelAdded {
+  readonly added: string
+  readonly kept: string
+}
+
+export type ExternalConnectOutcome = 'connected' | 'no-key' | 'no-model' | 'name-taken' | 'stale' | ExternalModelAdded | Pick<ExternalClientConfigResult, 'model' | 'restartRequired'>
 
 type ClientKey = Pick<AccountKey, 'id' | 'group' | 'name'>
 type Providers = AppConfigSummary['providers']
@@ -105,12 +114,31 @@ export async function connectExternalClient(
   const usableKeys = groups ? keys.filter(({ group }) => !group || groups.includes(group)) : keys
   const choice = pickExternalCredential(tool, config.providers, usableKeys, claudeKey)
   if (!choice) return 'no-key'
-  // 换号只换这份设置的来源。尤其 WorkBuddy，另选一个型号会留下客户正在用的那条。
+  // 确认换号必须传旧型号作为核对条件。由写入队列拿新账号的最新清单决定要不要替换，
+  // 这里先挑新型号会让 WorkBuddy 找不到旧条目，也不能把两次查询之间的变化当成写入授权。
+  if (!automatic && ports.onlyIfAnotherAccount && existingModel) {
+    const saved = await ports.configure(tool, { credential: choice.credential, model: existingModel })
+    return saved ? { model: saved.model, restartRequired: saved.restartRequired } : 'connected'
+  }
   const listed = await ports.listModels(choice.credential)
   if (!isCurrent()) return 'stale'
   if (existingModel && !listed.includes(existingModel)) return 'no-model'
-  const model = existingModel || pickExternalModel(tool, choice.model, listed)
+  // 单独装的 WorkBuddy 没有命令行工具的默认型号可沿用。只从这次选中的账号密钥能用的对话型号里挑。
+  const model = existingModel || (tool === 'workbuddy' && choice.credential.kind === 'account'
+    ? resolveDefaultCliModel('codex', listed.filter(isCliModelName))
+    : pickExternalModel(tool, choice.model, listed))
   if (!model) return 'no-model'
+  // 自动连的那一次，碰到同名的由写入那一步整笔不写。客户点「连接」时写入会按名字替换，所以在这里先避开。
+  if (tool === 'workbuddy' && !automatic && !existingModel) {
+    const own = new Set(await ports.ownModels())
+    if (!isCurrent()) return 'stale'
+    if (own.has(model)) {
+      const other = resolveDefaultCliModel('codex', listed.filter(id => isCliModelName(id) && !own.has(id)))
+      if (!other) return 'name-taken'
+      await ports.configure(tool, { credential: choice.credential, model: other })
+      return { added: other, kept: model }
+    }
+  }
   await ports.configure(tool, { credential: choice.credential, model, ...(automatic ? { automatic: true as const } : {}) })
   return 'connected'
 }

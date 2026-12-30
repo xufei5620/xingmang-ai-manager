@@ -41,6 +41,8 @@ export function decideTakeUp({ detail, outgoing, rechargedBalanceLabel }: Pick<O
   const last = groupTurns(detail.messages).at(-1)
   const { stop, user } = buildTurn(last ?? { turnId: '', messages: [] }, { active: false, lastStop: detail })
   if (!stop) return { kind: !last && hasProgress === false && !detail.lastStopRequestSent ? 'retype' : 'look' }
+  // 本轮整段缺失时，列表里的进度和上一轮的回答都不能证明可以接着做。
+  if (stop.historyMissing) return { kind: 'look' }
   if (stop.code ? !resumableErrors.has(stop.code) : !stop.reason) return { kind: 'look' }
   const recharged = rechargedBalanceLabel !== undefined && (stop.code === 'INSUFFICIENT_BALANCE' || stop.reason === 'insufficient-balance')
   const action = resumeAction(stop.hasProgress)

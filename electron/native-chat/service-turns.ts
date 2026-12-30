@@ -24,8 +24,9 @@ import { createNativeChatPrompts } from './service-interactive'
 import type { NativeChatIndexStore, NativeChatRuntime, NativeChatRuntimeFactory, ServicePreferences, ServiceProviderId } from './service-model'
 import type { NativeChatAccountModels } from './service-runtime-groups'
 import { DeepSeekGroupChoiceRequired } from './service-runtime-errors'
-import { isRetired } from './service-index-tidy'
-import { journal, replay, settleStaleTurn, submission, UnconfirmedSend, type Accepted, type SendJournal, type Submission } from './service-receipts'
+import { isRetired, requestFingerprint } from './service-index-tidy'
+import { journal, quotaFingerprint, replay, settleStaleTurn, submission, UnconfirmedSend, type Accepted, type SendJournal, type Submission } from './service-receipts'
+import { redactChatContentText } from './events'
 import { checkFields, describeUnsent, failure, reject, ServiceFault, take, validId, type ChatFailure, type ChatScope } from './service-scope'
 import { createNativeChatStream, type NativeChatStream, type NativeChatStreamResult } from './service-stream'
 import {
@@ -285,7 +286,13 @@ function begin(
       return
     }
     stream.accept(event)
-    if (event.type === 'turn-completed') end({ status: 'completed' })
+    if (event.type === 'turn-completed') {
+      // Codex also emits turn/completed for an interrupted turn. Keep its partial
+      // text, but never let group chat publish the unfinished files as a version.
+      if (origin === 'group' && room?.record.providerId === 'codex' && event.stopReason === 'interrupted') {
+        end(eventError(failure('PROVIDER_RESPONSE_FAILED', 'Codex 处理时中断，未生成新版本')))
+      } else end({ status: 'completed' })
+    }
   }
 
   // A single closer owns terminal events, receipt settlement and native teardown.
@@ -597,6 +604,20 @@ function begin(
 
   return {
     lease, requestId, origin, digest: request.digest, result: Promise.resolve().then(dispatch), stop,
+    // Quiesce has already paused the lease. Snapshot the redacted messages
+    // before stop disposes the stream, without waiting for native shutdown.
+    async saveOnQuit() {
+      if (origin !== 'home' || !acknowledged || terminal || stopping || !stream || !startedAt || !log) return
+      const text = stream.messages().filter(message => message.role === 'assistant').map(message => message.content).join('')
+      if (!text.trim()) return
+      const { turnId } = log.receipt
+      const receipt = room?.record.receipts.find(item => item.turnId === turnId)
+      await store.quitAnswers?.save(lease, conversationId, {
+        turnId, startedAt, endedAt: scope.now(), text,
+        requestFingerprint: requestFingerprint(requestId), nativeTurnDigest: receipt?.nativeTurnDigest,
+        question: quotaFingerprint(conversationId, redactChatContentText(input.text, [])),
+      })
+    },
     turnId: () => log?.receipt.turnId,
     // Whoever stopped it first owns the reason. Draining an already finished
     // tool or cancelling a pending send is not an interrupted answer.
@@ -805,7 +826,12 @@ export function createTurns(deps: TurnDeps) {
     busy: (id: string) => active.has(id), count: () => active.size,
     /** Quitting and changing the account must go on, even past a tool that will not close. */
     async drain() {
-      await Promise.all([...active.values()].map(turn => turn.stop()))
+      const quitting = [...holds.values()].includes('released')
+      await Promise.all([...active.values()].map(turn => {
+        // Losing the extra copy must never prevent stopping or settling the receipt.
+        const saved = quitting ? turn.saveOnQuit().catch(() => undefined) : undefined
+        return Promise.all([turn.stop(), saved])
+      }))
       await unclosed.closeAll()
     },
   }

@@ -677,6 +677,8 @@ export interface SystemService {
    * 整轮结果，接着自动连时读到的就是它。不落盘、不进反馈报告那份快照（那两份要的是三家整份）。
    */
   scanExternalClient(tool: ExternalToolId): Promise<ExternalClientStatus>
+  /** 1.0 点「连接」以前用：客户在 WorkBuddy 里自己加的型号名。读不出来就抛错，不当成没有。 */
+  readWorkBuddyOwnModels(): Promise<string[]>
   /**
    * 本次启动还没真检测过客户端时，给出上次落盘的结果（每条带 `cachedAt`）；检测过了、或没有可用的
    * 旧结果时是空列表。只读文件、不起盘点，只给首页「先画个样子」用（已知13）。
@@ -1273,6 +1275,7 @@ export function createSystemService(
   const {
     scanExternalClients,
     scanExternalClient,
+    readWorkBuddyOwnModels,
     cachedExternalClients,
     getLastExternalClients,
     installExternalClient,
@@ -1707,6 +1710,7 @@ export function createSystemService(
     configureExternalTool,
     scanExternalClients,
     scanExternalClient,
+    readWorkBuddyOwnModels,
     cachedExternalClients,
     getLastExternalClients,
     checkExternalClientConnection,

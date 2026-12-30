@@ -3,6 +3,10 @@ import { claudeDesktopDownloadPageUrl } from './claude-desktop-install-failure'
 import type { ExternalClientCheckResult } from './external-client-connection'
 import type { ExternalToolId, WorkBuddyEdition } from './external-tool-config'
 
+// Only compare processes in the main process. Symbol keys survive object spreads but
+// are omitted from both structured clones (IPC) and the JSON snapshot cache.
+export const externalClientProcessIds = Symbol('externalClientProcessIds')
+
 export interface ExternalClientRuntimeStatus {
   tool: ExternalToolId
   installed: boolean
@@ -10,6 +14,7 @@ export interface ExternalClientRuntimeStatus {
   path: string | null
   installDirectory: string | null
   running: boolean
+  readonly [externalClientProcessIds]?: readonly number[]
   installSupported: boolean
   launchSupported: boolean
   detectionError: string | null

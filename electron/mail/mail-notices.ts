@@ -1,7 +1,7 @@
 import type { SourceMessage } from '../message-center/types'
 import type { MailProviderId, MailReportStatus } from '../ui-bridge/core/mail-contract'
 import type { StoredProfile, StoredReport } from './mail-records'
-import { buildReportSummary, sortReports } from './mail-report'
+import { buildReportSummary, isSuspicious, needsLook, sortReports } from './mail-report'
 import { mailProviders } from './providers'
 
 /** 消息中心要的几样。发件人、标题、正文和邮箱地址都不在里面。 */
@@ -12,7 +12,16 @@ export interface MailNotices {
   readonly readIssue?: 'records-unavailable' | 'storage-unavailable'
   readonly failing: readonly { readonly mailboxId: string; readonly providerId: MailProviderId; readonly needsCredential: boolean; readonly serviceOff?: boolean; readonly since: string | null }[]
   /** 每天一份，新的在前，正在整理的不在里面。 */
-  readonly reports: readonly { readonly reportId: string; readonly date: string; readonly status: MailReportStatus; readonly pendingReplyCount: number; readonly isLatest: boolean; readonly needsAttention?: boolean; readonly at: string }[]
+  readonly reports: readonly {
+    readonly reportId: string
+    readonly date: string
+    readonly status: MailReportStatus
+    readonly pendingReplyCount: number
+    readonly needsLookCount: number
+    readonly isLatest: boolean
+    readonly needsAttention?: boolean
+    readonly at: string
+  }[]
 }
 
 export function buildNotices({ mailboxes }: Pick<StoredProfile, 'mailboxes'>, settingsLost: boolean, stored: readonly StoredReport[], isOff: boolean): MailNotices {
@@ -29,7 +38,8 @@ export function buildNotices({ mailboxes }: Pick<StoredProfile, 'mailboxes'>, se
     reports: sorted.flatMap((report) => {
       if (report.status === 'running' || days.has(report.date)) return []
       days.add(report.date)
-      return [{ ...buildReportSummary(report), isLatest: report === sorted[0], needsAttention: report === lastAnalysis, at: report.rerunAt ?? report.createdAt }]
+      const needsLookCount = report.mails.filter((mail) => !mail.done && needsLook(mail) && !isSuspicious(mail)).length
+      return [{ ...buildReportSummary(report), needsLookCount, isLatest: report === sorted[0], needsAttention: report === lastAnalysis, at: report.rerunAt ?? report.createdAt }]
     }),
   }
 }
@@ -63,12 +73,16 @@ export function buildMailMessages({ isOff, settingsLost, readIssue, failing, rep
           : needsCredential ? `${name}的${credentialName}已失效，请重新连接` : `${name}连接失败，请检查网络`,
       }
     }),
-    ...reports.flatMap(({ reportId, date, status, pendingReplyCount, isLatest, needsAttention, at }): SourceMessage[] => {
+    ...reports.flatMap(({ reportId, date, status, pendingReplyCount, needsLookCount, isLatest, needsAttention, at }): SourceMessage[] => {
       // 同一天重新整理过的还是这一天的那一条，读过就不再算新的。
-      if (status === 'ready') return [{
-        ...shared, key: `report:${date}`, category: 'task', detail: pendingReplyCount > 0 ? `汇报已生成，${pendingReplyCount} 封待回复` : '汇报已生成', at,
-        ...(isLatest && !isOff && { mailPendingReplyCount: pendingReplyCount }),
-      }]
+      if (status === 'ready') {
+        const replies = pendingReplyCount > 0 ? `，${pendingReplyCount} 封待回复` : ''
+        const look = needsLookCount > 0 ? `，${needsLookCount} 封请查看原文` : ''
+        return [{
+          ...shared, key: `report:${date}`, category: 'task', detail: `汇报已生成${replies}${look}`, at,
+          ...(isLatest && !isOff && { mailPendingReplyCount: pendingReplyCount }),
+        }]
+      }
       const detail = stoppedDetails[status]
       return detail && (isLatest || needsAttention) ? [{ ...shared, key: `stopped:${reportId}:${status}:${at}`, category: 'waiting', detail, at }] : []
     }),

@@ -104,6 +104,8 @@ export interface RunLook {
   label: string
   /** 地方够的时候写得更清楚的一句。 */
   detail?: string
+  /** 计划卡上已写了「已暂停」，还要告诉客户这次该怎么处理。 */
+  pauseHint?: string
 }
 
 const changeLabels: Readonly<Record<AutomationPendingChange['action'], string>> = {
@@ -153,7 +155,13 @@ export function describeRun(run: AutomationRunView, attention?: AutomationRunVie
       ? { tone: 'attention', icon: 'clock-3', label: '软件更新没装完，这个任务先停了' }
       : { tone: 'idle', icon: 'clock-3', label: '已停止' }
     case 'failed': return { tone: 'failed', icon: 'triangle-alert', label: failureLabels[run.failureReason ?? 'other'] }
-    case 'paused': return { tone: 'attention', icon: 'hand', label: run.pauseReason === 'failed-repeatedly' ? '连续 3 次未完成，已暂停' : '运行满 1 小时，已暂停' }
+    case 'paused': {
+      if (run.pauseReason !== 'failed-repeatedly') return { tone: 'attention', icon: 'hand', label: '运行满 1 小时，已暂停' }
+      const label = '连续 3 次未完成，已暂停'
+      if (run.failureReason !== 'model-unavailable') return { tone: 'attention', icon: 'hand', label }
+      const pauseHint = failureLabels[run.failureReason]
+      return { tone: 'attention', icon: 'hand', label: `${label}。${pauseHint}`, pauseHint }
+    }
     case 'unconfirmed': return {
       tone: 'attention', icon: 'hand',
       label: run.pauseReason === 'failed-repeatedly' ? '结果未确认，连续 3 次未完成，已暂停'

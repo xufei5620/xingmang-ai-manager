@@ -18,6 +18,7 @@ async function createFixture(options: { readonly mails?: number } = {}) {
   const saved = new Map<number, MessageRecord>()
   let lease: UiAccountLease = leaseA
   const onError = vi.fn()
+  const onArrived = vi.fn()
   const center = createMessageCenter({
     store: { read: async ({ userId }) => saved.get(userId) ?? { read: [], firstSeen: {} }, write: async ({ userId }, record) => { saved.set(userId, record) } },
     captureAccount() {
@@ -28,10 +29,10 @@ async function createFixture(options: { readonly mails?: number } = {}) {
       read: async () => buildMailMessages(await bench.service.readNotices()),
       subscribe: () => () => undefined,
     }]]),
-    onError,
+    onError, onArrived,
   })
   return {
-    bench, onError, center,
+    bench, onError, onArrived, center,
     async messages() {
       center.follow()
       await new Promise((resolve) => { setTimeout(resolve, 5) })
@@ -56,6 +57,19 @@ async function createFixture(options: { readonly mails?: number } = {}) {
 async function reconnect({ service, settle }: MailBench, mailboxId: string): Promise<void> {
   unwrap(await service.connectMailbox({ providerId: 'qq', address: addressOf.qq, credential, mailboxId }))
   await settle()
+}
+
+async function catchUpWhileWaitingForBalance(bench: MailBench) {
+  const mailboxId = await bench.connect()
+  await bench.connect('netease')
+  bench.servers.netease.options.greeting = '* BYE'
+  bench.model.answer = () => ({ kind: 'rejected', reason: 'insufficient-balance' })
+  const { reportId } = await bench.accept()
+  bench.servers.netease.options.mails.push(mailFrom(2, bench.clock))
+  bench.servers.netease.options.greeting = '* OK'
+  bench.service.wake()
+  await bench.settle()
+  return { mailboxId, reportId }
 }
 
 describe('messages of the daily mail report', () => {
@@ -98,6 +112,62 @@ describe('messages of the daily mail report', () => {
     unwrap(await bench.service.rerun({ reportId, aiFamily: 'deepseek', clientRequestId: 'after-top-up' }))
     await bench.settle()
     expect((await messages()).items).not.toContainEqual(issue)
+  })
+
+  it('keeps a read balance warning silent when another mailbox reconnects without new mail', async () => {
+    const { bench, center, messages, onArrived } = await createFixture({ mails: 0 })
+    const empty = await bench.connect()
+    await bench.connect('netease')
+    bench.servers.netease.options.mails.push(mailFrom(1, bench.clock))
+    bench.servers.qq.options.credential = 'changed-elsewhere'
+    bench.model.answer = () => ({ kind: 'rejected', reason: 'insufficient-balance' })
+    const { reportId } = await bench.accept()
+    const warning = ['waiting', '余额不足，汇报未完成']
+    expect((await messages()).items).toContainEqual(warning)
+    await center.service.markAllRead()
+    onArrived.mockClear()
+
+    await bench.advance(60_000)
+    bench.servers.qq.options.credential = credential
+    await reconnect(bench, empty)
+    expect(await messages()).toEqual({ unreadCount: 0, items: [warning] })
+    expect(onArrived).not.toHaveBeenCalled()
+    expect(bench.model.calls).toHaveLength(1)
+
+    // 原来的「重新分析」仍可用，再次被拒才是一次新提醒。
+    await bench.advance(60_000)
+    unwrap(await bench.service.rerun({ reportId, aiFamily: 'deepseek', clientRequestId: 'after-empty-reconnect' }))
+    await bench.settle()
+    expect(await messages()).toEqual({ unreadCount: 1, items: [warning] })
+    expect(onArrived).toHaveBeenCalledTimes(1)
+  })
+
+  it('asks to check the original when only unanalysed mail remains after disconnecting and reopening', async () => {
+    const { bench, messages } = await createFixture({ mails: 1 })
+    const { mailboxId } = await catchUpWhileWaitingForBalance(bench)
+    expect((await messages()).items).toEqual([['waiting', '余额不足，汇报未完成']])
+    unwrap(await bench.service.disconnectMailbox({ mailboxId }))
+    expect(bench.model.calls).toHaveLength(1)
+    await bench.service.dispose()
+
+    const reopened = await createMailBench({ disk: bench.disk, now: bench.clock, servers: bench.servers })
+    expect(await reopened.latest()).toMatchObject({ status: 'ready', items: [{ needsLook: true, summary: null }] })
+    expect(buildMailMessages(await reopened.service.readNotices())).toMatchObject([
+      { category: 'task', detail: '汇报已生成，1 封请查看原文', mailPendingReplyCount: 0 },
+    ])
+    expect(reopened.model.calls).toHaveLength(0)
+  })
+
+  it('counts mail to check separately from replies until it is handled', async () => {
+    const { bench, messages } = await createFixture({ mails: 1 })
+    const { reportId } = await catchUpWhileWaitingForBalance(bench)
+    bench.model.answer = answerNormally
+    unwrap(await bench.service.rerun({ reportId, aiFamily: 'deepseek', clientRequestId: 'retry-original-batch' }))
+    await bench.settle()
+    expect((await messages()).items).toEqual([['task', '汇报已生成，1 封待回复，1 封请查看原文']])
+    const { mailId } = (await bench.latest()).items.find(({ needsLook }) => needsLook)!
+    unwrap(await bench.service.changeMail({ reportId, mailId, change: { kind: 'done', done: true } }))
+    expect((await messages()).items).toEqual([['task', '汇报已生成，1 封待回复']])
   })
 
   it('keeps one message a day, and a second look at the same day is not new', async () => {

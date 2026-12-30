@@ -198,13 +198,29 @@ function siteGuard(node) {
 function sourceUses(file, text, words = siteWords) {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true)
   const hits = []
-  function add(node, value) {
+  // 行内元素可能各占一行，拼起来的英文字母会吃掉下一段域名的词界。
+  // 按拼接后的位置去重，同一句里出现两次仍需登记两次。
+  function matchesIn(value, parts) {
+    if (!parts || parts.length < 2) return value.match(words) ?? []
+    const matches = new Map()
+    function scan(text, offset) {
+      for (const match of text.matchAll(words)) matches.set(offset + match.index, match[0])
+    }
+    scan(value, 0)
+    let offset = 0
+    for (const part of parts) {
+      scan(part, offset)
+      offset += part.length
+    }
+    return matches.values()
+  }
+  function add(node, value, parts) {
     // 后台判别值的类型、比较和 case 标签不会显示。返回值、提示和 JSX 仍逐条核对。
     const parent = node.parent
     if (ts.isStringLiteral(node) && value === 'sub2api' && (ts.isLiteralTypeNode(parent)
       || ts.isCaseClause(parent) || (ts.isBinaryExpression(parent)
         && [ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken].includes(parent.operatorToken.kind)))) return
-    for (const match of value.match(words) ?? []) {
+    for (const match of matchesIn(value, parts)) {
       const word = match.toLowerCase()
       const owner = ownerOf(node) + siteGuard(node)
       const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1
@@ -215,7 +231,7 @@ function sourceUses(file, text, words = siteWords) {
   function literal(node) {
     if (ts.isStringLiteralLike(node) || ts.isJsxText(node)) return node.text
     if (ts.isParenthesizedExpression(node)) return literal(node.expression)
-    if (isInlineJsx(node)) return jsxText(node)
+    if (isInlineJsx(node)) return jsxParts(node).join('')
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
       return literal(node.left) + literal(node.right)
     }
@@ -228,21 +244,31 @@ function sourceUses(file, text, words = siteWords) {
   // 加粗、着色等不打断一句话。属性单独查，不能把提示、未知插值或相邻标题拼到正文里。
   function isInlineJsx(node) {
     return ts.isJsxFragment(node) || (ts.isJsxElement(node)
-      && /^(?:b|strong|span|em|i|u|s|mark|small|code|a)$/.test(node.openingElement.tagName.getText()))
+      && /^(?:b|strong|span|em|i|u|s|mark|small|code|a|wbr)$/.test(node.openingElement.tagName.getText()))
   }
-  function jsxText(node) {
+  function jsxParts(node) {
     if (ts.isJsxElement(node)) visit(node.openingElement)
-    return node.children.map((child) => {
+    return node.children.flatMap((child) => {
       if (ts.isJsxText(child)) return child.text.replace(/^\s*\n\s*|\s*\n\s*$/g, '')
-      if (ts.isJsxExpression(child)) return child.expression ? literal(child.expression) : ''
-      if (isInlineJsx(child)) return jsxText(child)
-      visit(child)
-      return '\0'
-    }).join('')
+      // 只有直接作为子节点时空值和布尔值才不显示，字符串拼接里仍按原规则处理。
+      if (ts.isJsxExpression(child)) {
+        child = child.expression
+        if (!child) return ''
+        while (ts.isParenthesizedExpression(child)) child = child.expression
+        if ([ts.SyntaxKind.NullKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.TrueKeyword].includes(child.kind)) return ''
+      }
+      if (isInlineJsx(child)) return jsxParts(child)
+      if (ts.isJsxElement(child) || ts.isJsxSelfClosingElement(child)) {
+        visit(child)
+        return ts.isJsxSelfClosingElement(child) && child.tagName.getText() === 'wbr' ? '' : '\0'
+      }
+      return literal(child)
+    })
   }
   function visit(node) {
     if (ts.isJsxElement(node) || ts.isJsxFragment(node)) {
-      add(node, jsxText(node))
+      const parts = jsxParts(node)
+      add(node, parts.join(''), parts)
     } else if (ts.isStringLiteralLike(node) || ts.isJsxText(node) || ts.isTemplateExpression(node)
       || (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken)) {
       add(node, literal(node))
@@ -298,6 +324,31 @@ test('checks fixed login text across inline markup without joining unrelated con
   assert.deepEqual(sourceUses(file, nested).map((hit) => hit.key), [file + ' title 历史账号'])
   const dynamic = '<><h1>历史{label}账号</h1><h1>历史</h1><h1>账号</h1></>'
   assert.deepEqual(sourceUses(file, 'const title = ' + dynamic), [])
+})
+
+test('matches fixed titles through empty JSX children and optional word breaks only', () => {
+  const title = (content) => sourceUses('sample.tsx', 'const title = <h1>登录' + content + '</h1>').map(({ key }) => key)
+  for (const gap of ['{null}', '{(false)}', '{true}', '<wbr />', '<wbr></wbr>']) {
+    assert.deepEqual(title('<strong>历史</strong>' + gap + '账号'), ['sample.tsx title 历史账号'], gap)
+    assert.deepEqual(title('历' + gap + '史账号'), ['sample.tsx title 历史账号'], gap)
+  }
+  for (const gap of ['{label}', '{0}', '<br />', '<Other />', "{' '}", "{'x' + null}"]) {
+    assert.deepEqual(title('历史' + gap + '账号'), [], gap)
+  }
+  assert.deepEqual(title('历史<wbr title="老站" />账号'), ['sample.tsx title 老站', 'sample.tsx title 历史账号'])
+})
+
+test('checks individual title segments as well as joined text without counting a match twice', () => {
+  for (const host of ['api.solov.cc', 'docs-sub.solov.cc', 'docs-new.solov.cc']) {
+    const key = 'sample.tsx title ' + host
+    for (const content of ['<b>星芒 AI</b><span>' + host + '</span>', '<span>' + host + '</span><b>AI</b>',
+      '登录<strong>' + host + '</strong>', '<em>' + host.slice(0, 2) + '</em>' + host.slice(2)]) {
+      const page = 'const title = <h1>' + content + '</h1>'
+      assert.deepEqual(sourceUses('sample.tsx', page).map((hit) => hit.key), [key], content)
+    }
+    const twice = 'const title = <h1><span>' + host + '</span> 和 ' + host + '</h1>'
+    assert.deepEqual(sourceUses('sample.tsx', twice).map((hit) => hit.key), [key, key])
+  }
 })
 
 test('checks the alternate account name, backend and download host in user release notes', () => {

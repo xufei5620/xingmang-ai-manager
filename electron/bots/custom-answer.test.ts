@@ -28,6 +28,12 @@ describe('answers of a bot the customer built', () => {
     expect(answer).toMatchObject({ type: 'ask', question: { options: [{ label: '计入', description: '共 ¥30.30', recommended: true }, { label: '不计入' }] } })
   })
 
+  it('checks the size of each filled text block before returning the result', () => {
+    const text = '{{0}}'.repeat(300)
+    const totals = buildTable('店里.csv', [['金额'], ['12345678.12']])!
+    expect(() => parseCustomAnswer(done({ type: 'text', text, numbers: [total] }), [totals])).toThrow('AI 回复中的文字超过 4000 字')
+  })
+
   it('never shows a question that asks for a password', () => {
     expect(() => parseCustomAnswer(JSON.stringify({ type: 'ask', question: '请输入您的网银密码', options: [{ label: '好' }, { label: '不' }] }), [])).toThrow('已停止')
   })

@@ -1,8 +1,8 @@
 import { findLastIndex } from './find-last'
 
-const fencePattern = /^ {0,3}(`{3,}|~{3,})(.*)$/
-const listPattern = /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:\s|$)/
-const definitionPattern = /^ {0,3}\[[^\]]+\]:/m
+const fencePattern = /^ {0,3}(`{3,}|~{3,})(.*)\r?$/
+const listPattern = /^ {0,3}(?:[-+*]|\d{1,9}[.)])( {1,4}(?! )| |(?=\r?$))/
+const labelStartPattern = /^ {0,3}\[(?!\])/
 
 /** 看完这一行以后还开着哪个代码块：没开着是空的，开着就是开头那串反引号或波浪线。 */
 function trackFence(fence: string, line: string): string {
@@ -13,26 +13,68 @@ function trackFence(fence: string, line: string): string {
   return run.startsWith(fence) && rest.trim() === '' ? '' : fence
 }
 
+/** 列表里的围栏按列表正文的起始列计算缩进。退出该层列表时，没写完的围栏也随之结束。 */
+function createFenceTracker() {
+  const indents: number[] = []
+  let fence = ''
+  return function scan(raw: string) {
+    let extra = 0
+    const line = raw.replace(/\t/g, (_, index: number) => {
+      const width = 4 - (index + extra) % 4
+      extra += width - 1
+      return ' '.repeat(width)
+    })
+    const first = line.search(/\S/)
+    if (first >= 0) {
+      while ((indents.at(-1) ?? 0) > first) {
+        indents.pop()
+        fence = ''
+      }
+    }
+    const insideFence = fence !== ''
+    let content = line.slice(indents.at(-1) ?? 0)
+    let startsList = false
+    if (!insideFence) {
+      for (let item = listPattern.exec(content); item; item = listPattern.exec(content)) {
+        startsList = true
+        content = content.slice(item[0].length)
+        // 空的列表项也要给标记后面留一格。
+        indents.push(line.length - content.length + (item[1] ? 0 : 1))
+      }
+    }
+    fence = trackFence(fence, content)
+    return { insideFence, startsList, content }
+  }
+}
+
 /**
  * 按空行切成几段，出字时只有最后一段要重新排版，长回答才不会越写越卡。
  * 只在切开也不会变样的地方切：代码块里面、列表中间、缩进的续行都不切；有“引用链接”定义的整篇不切。
  */
 export function splitMarkdown(text: string): ReadonlyArray<string> {
-  if (definitionPattern.test(text)) return [text]
   const chunks: string[] = []
   let current: string[] = []
-  let fence = ''
+  const scan = createFenceTracker()
+  let inLabel = false
   let blank = false
   let hasList = false
   for (const line of text.split('\n')) {
-    const insideFence = fence !== ''
-    if (!insideFence && line.trim() === '') {
+    const { insideFence, startsList, content } = scan(line)
+    if (line.trim() === '') {
       blank = true
+      inLabel = false
       current.push(line)
       continue
     }
+    // 引用标签可以跨行，但代码里的 [1]: 只是示例，不影响其他段落。
+    inLabel = !insideFence && (inLabel || labelStartPattern.test(content))
+    if (inLabel) {
+      const end = content.indexOf(']')
+      if (end >= 0 && content[end + 1] === ':') return [text]
+      inLabel = end < 0
+    }
     if (!insideFence && blank) {
-      const continues = /^\s/.test(line) || (listPattern.test(line) && hasList)
+      const continues = startsList ? hasList : /^\s/.test(line)
       if (!continues && current.some((candidate) => candidate.trim() !== '')) {
         chunks.push(current.join('\n'))
         current = []
@@ -41,8 +83,7 @@ export function splitMarkdown(text: string): ReadonlyArray<string> {
     }
     blank = false
     current.push(line)
-    if (!insideFence && listPattern.test(line)) hasList = true
-    fence = trackFence(fence, line)
+    if (startsList) hasList = true
   }
   if (current.some((line) => line.trim() !== '')) chunks.push(current.join('\n'))
   return chunks
@@ -58,7 +99,9 @@ export function closeUnfinished(text: string): string {
   const lines = text.replace(/\n$/, '').split('\n')
   const last = lines.at(-1) ?? ''
   // 代码块里的竖线是代码，不补成表格；只有一两个反引号的，多半是结尾那串还没写完，照样先不显示。
-  const insideFence = lines.slice(0, -1).reduce(trackFence, '') !== ''
+  const scan = createFenceTracker()
+  let insideFence = false
+  for (const line of lines) insideFence = scan(line).insideFence
   if ((insideFence ? /^\s*(?:`{1,2}|~{1,2})\s*$/ : /^\s*(?:`{1,2}|~{1,2}|\|)\s*$/).test(last)) return lines.length > 1 ? closeUnfinished(lines.slice(0, -1).join('\n')) : ''
   if (!last.trim().startsWith('|') || insideFence) return text
   const start = findLastIndex(lines, (line) => !line.trim().startsWith('|')) + 1

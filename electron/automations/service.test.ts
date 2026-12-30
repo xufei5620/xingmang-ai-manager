@@ -1087,6 +1087,28 @@ describe('automation service', () => {
     expect(fixture.conversations.opened).toHaveLength(1)
   })
 
+  it('keeps the model failure in the third failure notice and the waiting item across a restart', async () => {
+    const { fixture } = await createWithTask()
+    for (let day = 26; day <= 28; day += 1) {
+      await fixture.advanceTo(new Date(2026, 11, day, 9))
+      const { conversationId } = fixture.conversations.sent.at(-1)!
+      fixture.conversations.emit(conversationId, {
+        type: 'failed', reason: day === 28 ? 'model-unavailable' : 'network', hasProgress: true, stillOpen: false,
+      })
+      await fixture.settle()
+    }
+    const message = '连续 3 次未完成，已暂停。这个模型暂时用不了，换一个模型试试'
+    expect(fixture.notices.at(-1)).toMatchObject({ kind: 'paused', body: message })
+    await fixture.crash()
+    const { runs, tasks } = await fixture.overview()
+    expect(runs[0]).toMatchObject({ status: 'paused', failureReason: 'model-unavailable', resume: 'continue' })
+    expect(tasks[0].attentionRunId).toBe(runs[0].runId)
+    expect(buildAutomationMessages({ runs })[0]).toMatchObject({ category: 'waiting', detail: message })
+    await fixture.advanceTo(new Date(2026, 11, 29, 9))
+    expect((await fixture.overview()).runs[0]).toMatchObject({ status: 'skipped', skipReason: 'paused' })
+    expect(fixture.conversations.sent).toHaveLength(3)
+  })
+
   it('explains a blocked Codex continuation without counting or resending it', async () => {
     const { fixture } = await createWithTask()
     await fixture.advanceTo(nine)

@@ -1,6 +1,6 @@
 import path from 'node:path'
 import { redactCommandText } from './command-runner'
-import { externalClientOfficialDownloadUrls, externalToolIds, isExternalToolId, isRetiredExternalToolId, type ExternalClientStatus } from './external-client-contract'
+import { externalClientOfficialDownloadUrls, externalToolIds, isExternalToolId, isRetiredExternalToolId, type externalClientProcessIds, type ExternalClientStatus } from './external-client-contract'
 import type { ExternalToolId } from './external-tool-config'
 import { isRecord } from './input-guards'
 import { ensureSafeDataDirectory, readSafeUtf8File, writeAtomicSafeUtf8File } from './safe-local-data'
@@ -106,6 +106,7 @@ interface PinnedExternalClientStatus {
 }
 
 type ExternalClientOptionalFields = 'officialDownloadUrl' | 'latestVersion' | 'updateAvailable' | 'workBuddyEditions' | 'configurationReady' | 'routePending' | 'routeRecheck' | 'keyPending' | 'officialAccount' | 'ccSwitchProfile' | 'modelsOutdated' | 'pristine' | 'cachedAt' | 'usesAnotherAccount'
+  | typeof externalClientProcessIds // 跟 running 一样只认现查的，不写进快照。
 
 function scrub(value: string | null): string | null {
   return value === null ? null : redactCommandText(value).slice(0, maximumStringLength)

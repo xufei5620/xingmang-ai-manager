@@ -21,9 +21,9 @@ param(
 #      never upgrade again; the installer now drops such entries from the
 #      manifest before it runs the old uninstaller, and the new uninstaller
 #      skips them by itself;
-#   2. another program holds a file open. The installer now says so in Chinese
-#      and offers to retry; cancelling leaves the old version in place,
-#      retrying once the file is free finishes the upgrade.
+#   2. another program holds a file open. Silent updates must exit 2 without
+#      a dialog. Interactive updates offer a Chinese retry dialog. Cancelling
+#      keeps the old version, retrying after the file is free upgrades it.
 #
 # The dialogs are found and answered through the Win32 API, so a regression
 # shows up as a failed check instead of an installer waiting for a click until
@@ -48,6 +48,14 @@ public static class XingmangInstallerDialog {
   [DllImport("user32.dll")]
   static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
   [DllImport("user32.dll")]
+  static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc callback, IntPtr lParam);
+  [DllImport("user32.dll")]
+  static extern int GetWindowLongW(IntPtr hwnd, int index);
+  [DllImport("user32.dll")]
+  static extern bool IsWindowEnabled(IntPtr hwnd);
+  [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+  static extern IntPtr ButtonMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+  [DllImport("user32.dll")]
   static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)]
   static extern int GetClassName(IntPtr hwnd, StringBuilder name, int capacity);
@@ -63,7 +71,7 @@ public static class XingmangInstallerDialog {
   static extern bool IsWindow(IntPtr hwnd);
 
   // A message box is a #32770 dialog owned by the thread that called it.
-  public static IntPtr Find(int processId) {
+  public static IntPtr Find(int processId, bool interactive, bool finish) {
     IntPtr found = IntPtr.Zero;
     EnumWindows((hwnd, unused) => {
       uint owner;
@@ -72,10 +80,38 @@ public static class XingmangInstallerDialog {
       StringBuilder name = new StringBuilder(64);
       GetClassName(hwnd, name, name.Capacity);
       if (name.ToString() != "#32770") return true;
+      // The assisted installer itself is also a dialog. Only its outer
+      // window has MUI's Back control (3), even when Back is disabled.
+      if (interactive && GetDlgItem(hwnd, 3) != IntPtr.Zero) {
+        if (finish) FinishWithoutLaunching(hwnd);
+        return true;
+      }
       found = hwnd;
       return false;
     }, IntPtr.Zero);
     return found;
+  }
+
+  // --updated skips the directory page. Only the finish page has a checked
+  // Run box. Never advance until we have verified it is clear.
+  static void FinishWithoutLaunching(IntPtr wizard) {
+    IntPtr next = GetDlgItem(wizard, 1);
+    if (!IsWindowEnabled(wizard) || !IsWindowEnabled(next)) return;
+    IntPtr run = IntPtr.Zero;
+    EnumChildWindows(wizard, (hwnd, unused) => {
+      if (!IsWindowVisible(hwnd) || (GetWindowLongW(hwnd, -16) & 15) != 3) return true;
+      StringBuilder name = new StringBuilder(32);
+      GetClassName(hwnd, name, name.Capacity);
+      if (name.ToString() != "Button") return true;
+      run = hwnd;
+      return false;
+    }, IntPtr.Zero);
+    // A failed cross-process message can also return zero. Require the
+    // checked-to-unchecked transition before telling the wizard to finish.
+    if (run == IntPtr.Zero || ButtonMessage(run, 0x00F0, IntPtr.Zero, IntPtr.Zero) != (IntPtr)1) return;
+    ButtonMessage(run, 0x00F1, IntPtr.Zero, IntPtr.Zero); // BM_SETCHECK
+    if (ButtonMessage(run, 0x00F0, IntPtr.Zero, IntPtr.Zero) == IntPtr.Zero) // BM_GETCHECK
+      PostMessage(wizard, 0x0111, (IntPtr)1, next);
   }
 
   // The message text sits in the static control with id 0xFFFF. WM_GETTEXT,
@@ -110,21 +146,30 @@ function Get-AppExe([string]$dir) {
   return Get-ChildItem -LiteralPath $dir -Filter '*.exe' | Where-Object { $_.Name -notlike 'Uninstall *' } | Select-Object -First 1
 }
 
-function Start-Installer([string]$path, [string[]]$switches, [string]$dir) {
+function Start-Installer([string]$path, [string[]]$switches, [string]$dir, [switch]$Interactive) {
   # /D= has to come last: NSIS takes the rest of the command line as the path.
-  $process = Start-Process -FilePath $path -ArgumentList (@('/S') + $switches + "/D=$dir") -PassThru
+  if (-not $Interactive) { $switches = @('/S') + $switches }
+  $process = Start-Process -FilePath $path -ArgumentList ($switches + "/D=$dir") -PassThru
   # Without touching the handle before the process ends, ExitCode stays empty.
   $null = $process.Handle
   return $process
 }
 
 # Waits until the installer either exits ($null) or puts up a message box.
-function Wait-ForDialog($process, [int]$seconds) {
+function Wait-ForDialog($process, [int]$seconds, [switch]$Retry, [switch]$Finish) {
   $deadline = (Get-Date).AddSeconds($seconds)
+  $declineTemplate = $Retry.IsPresent
   while ((Get-Date) -lt $deadline) {
     if ($process.HasExited) { return $null }
-    $dialog = [XingmangInstallerDialog]::Find($process.Id)
-    if ($dialog -ne [IntPtr]::Zero) { return $dialog }
+    $dialog = [XingmangInstallerDialog]::Find($process.Id, ($Retry -or $Finish), $Finish.IsPresent)
+    if ($dialog -ne [IntPtr]::Zero) {
+      if (-not $declineTemplate) { return $dialog }
+      # installUtil.nsh offers one more attempt before returning to our
+      # handler. Decline that prompt, still within the same deadline.
+      [XingmangInstallerDialog]::Answer($dialog, $IDCANCEL)
+      Wait-ForClosed $dialog 'returning to the custom handler'
+      $declineTemplate = $false
+    }
     Start-Sleep -Milliseconds 500
   }
   Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
@@ -221,7 +266,8 @@ $script:lock = $null
 # that fails does not leave the next one upgrading a broken install.
 function Invoke-Scenario([string]$name, [scriptblock]$body) {
   $script:scenarioCount++
-  $dir = Join-Path $root "xingmang-upgrade-smoke-$suffix-$($script:scenarioCount)"
+  # instFilesPre would append the product folder on the interactive pass.
+  $dir = Join-Path $root "xingmang-ai-manager-upgrade-smoke-$suffix-$($script:scenarioCount)"
   Write-Output "--- $name"
   try {
     & $body $dir
@@ -278,6 +324,13 @@ Invoke-Scenario 'another program holds a file open' {
 
   $script:process = Start-Installer $Installer @('--updated') $dir
   $dialog = Wait-ForDialog $script:process 900
+  Check ($null -eq $dialog) 'silent upgrade over a held file needs no answer'
+  Check ($script:process.ExitCode -eq 2) 'silent upgrade reports the failed uninstall'
+  $missing = @($before | Where-Object { -not (Test-Path -LiteralPath (Join-Path $dir $_)) })
+  Check ($missing.Count -eq 0) "silent failure leaves the old version in place (missing: $($missing -join ', '))"
+
+  $script:process = Start-Installer $Installer @('--updated') $dir -Interactive
+  $dialog = Wait-ForDialog $script:process 900 -Retry
   Check ($null -ne $dialog) 'an upgrade over a held file stops and asks'
   $text = [XingmangInstallerDialog]::Text($dialog)
   Write-Output "the dialog says: $text"
@@ -291,15 +344,15 @@ Invoke-Scenario 'another program holds a file open' {
   $missing = @($before | Where-Object { -not (Test-Path -LiteralPath (Join-Path $dir $_)) })
   Check ($missing.Count -eq 0) "cancelling leaves the old version as it was (missing: $($missing -join ', '))"
 
-  $script:process = Start-Installer $Installer @('--updated') $dir
-  $dialog = Wait-ForDialog $script:process 900
+  $script:process = Start-Installer $Installer @('--updated') $dir -Interactive
+  $dialog = Wait-ForDialog $script:process 900 -Retry
   Check ($null -ne $dialog) 'the next upgrade over the held file asks again'
   $script:lock.Dispose()
   $script:lock = $null
   [XingmangInstallerDialog]::Answer($dialog, $IDRETRY)
   Wait-ForClosed $dialog 'retrying'
   # A second dialog here would mean the retry did not get through.
-  $again = Wait-ForDialog $script:process 900
+  $again = Wait-ForDialog $script:process 900 -Finish
   if ($null -ne $again) {
     $text = [XingmangInstallerDialog]::Text($again)
     [XingmangInstallerDialog]::Answer($again, $IDCANCEL)

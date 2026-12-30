@@ -9,7 +9,7 @@ import type {
 import type { UiResult } from '../../../core/common'
 import type { ToastMessage } from '../../ui/Toast'
 import type { MemoryUndo } from './memory-undo'
-import type { BotsActions, BotsView, DraftChange, MemoryRetry, NewsChange, SettingsChange } from './types'
+import type { BotsActions, BotsView, DraftChange, MemoryRetry, MemorySaveResult, NewsChange, SettingsChange } from './types'
 
 type Reply<TData> = Promise<{ readonly ok: true; readonly data: TData } | { readonly ok: false; readonly error: { readonly code: string; readonly customerMessage: string } }>
 
@@ -61,6 +61,20 @@ type ShownBotChange = { readonly schedule?: CompanionSchedule; readonly ai?: Com
 const unsureCodes = new Set(['OPERATION_FAILED', 'UNAVAILABLE'])
 const failedToReach = '暂时无法完成，请重试'
 
+// 回执丢失时先核对。桥接函数可能在返回 Promise 之前就中断。
+async function memoryReply(request: () => Reply<CompanionDetail>) {
+  try {
+    return await request()
+  } catch {
+    return null
+  }
+}
+
+/** 编辑沿用旧编号，还得核对主进程按 bot-input.cleanLine 存下的文字。 */
+function storedMemoryText(text: string): string {
+  return text.normalize('NFC').replace(/[\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim()
+}
+
 /** Bot 页面的数据和动作。画面只管画，先后、重试、撤销都在这里。 */
 export function createBotsController(options: BotsControllerOptions): BotsController {
   const { newId, showToast } = options
@@ -74,6 +88,8 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   const lanes = new Map<string, Promise<boolean>>()
   const running = new Map<string, Promise<boolean>>()
   const attempts = new Map<string, string>()
+  // 只保留这页最后一次没核实的新增。读回时写入可能还在路上，重试也只能补同一条。
+  let addition: { companionId: string; text: string; id: string; scope: AbortSignal } | undefined
   let visit = 0
   let opening: { readonly companionId: string; aiOptions?: CompanionDetail['aiOptions'] } | null = null
   /** 离开新建那一页再回来，还是原来那张。 */
@@ -286,6 +302,52 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     })
   }
 
+  async function saveMemory(companionId: string, text: string, memoryId?: string): Promise<MemorySaveResult> {
+    const { scope } = options.memory()
+    // 同文记忆可以有好几条。新增也先取一个独立编号，回执丢了只认这一次。
+    const retryId = addition?.scope === scope && addition.companionId === companionId && addition.text === text ? addition.id : undefined
+    const id = memoryId ?? retryId ?? newId()
+    const input = memoryId === undefined ? { companionId, text, restoreId: id } : { companionId, text, memoryId }
+    async function recheck(): Promise<MemorySaveResult> {
+      if (scope.aborted) return false
+      const service = options.service()
+      const before = currentBot(companionId)
+      const reply = await memoryReply(() => service.getCompanion({ companionId }))
+      if (scope.aborted) return false
+      if (service !== options.service() || !reply?.ok || reply.data.companionId !== companionId) return { recheck }
+      // 核对时收到更新事件或重新打开了这一页，不把晚到的整份详情盖回去。
+      if (before && before === currentBot(companionId)) showBot(reply.data)
+      const stored = reply.data.memories.find((entry) => entry.memoryId === id)
+      if (stored && (memoryId === undefined || stored.text === storedMemoryText(text))) {
+        if (addition?.id === id) addition = undefined
+        return true
+      }
+      showToast({ text: '这条记忆还没存上，请再保存一次。', signal: scope })
+      return false
+    }
+
+    let result: MemorySaveResult = false
+    await enqueue(companionId, async () => {
+      if (scope.aborted) return false
+      const service = options.service()
+      const before = currentBot(companionId)
+      const reply = await memoryReply(() => service.saveMemory(input))
+      if (scope.aborted) return false
+      if (reply?.ok && service === options.service()) {
+        if (before && before === currentBot(companionId)) showBot(reply.data)
+        if (memoryId === undefined) addition = undefined
+        result = true
+      } else if (!reply || reply.ok || reply.error.code === 'ACCOUNT_SWITCHED' || unsureCodes.has(reply.error.code)) {
+        if (memoryId === undefined) addition = { companionId, text, id, scope }
+        result = await recheck()
+      } else {
+        showToast({ text: reply.error.customerMessage, signal: scope })
+      }
+      return result === true
+    }, false)
+    return result
+  }
+
   function removeMemory(companionId: string, memoryId: string): Promise<boolean> {
     const bot = currentBot(companionId)
     const text = bot?.memories.find((memory) => memory.memoryId === memoryId)?.text
@@ -410,7 +472,9 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     onPrintDraft: () => onDraft('print', async ({ draftId }) => (await call(() => options.service().printDraft({ draftId }))).ok),
 
     onRun: (companionId) => payForBot(companionId, 'run', (input) => options.service().runNow(input)),
-    onContinue: (companionId) => payForBot(companionId, 'continue', (input) => options.service().continueRun(input)),
+    onContinue: (companionId, saveAnswerId) => saveAnswerId === undefined
+      ? payForBot(companionId, 'continue', (input) => options.service().continueRun(input))
+      : onBot(companionId, `save:${saveAnswerId}`, async () => (await call(() => options.service().continueRun({ companionId, saveAnswerId }), showBot)).ok),
     onAnswer: (companionId, requestId, answer) => payForBot(companionId, `answer:${requestId}`, (input) => options.service().answerQuestion({ ...input, requestId, ...answer })),
     onChooseTidyFolder: (companionId, place) => onBot(companionId, 'choose-folder', async () =>
       (await call(() => options.service().chooseTidyFolder({ companionId, place, clientRequestId: newId() }), showBot)).ok),
@@ -438,7 +502,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
       return editBot(companionId, { ...(schedule && { schedule }), ...(ai && { ai }) }, () => options.service().updateSettings({ companionId, ...change }))
     },
     onChangeNews: (companionId, change: NewsChange) => editBot(companionId, change.topics ? { topics: change.topics } : {}, () => options.service().updateNewsSettings({ companionId, ...change })),
-    onSaveMemory: (companionId, text, memoryId) => editBot(companionId, {}, () => options.service().saveMemory({ companionId, text, ...(memoryId !== undefined && { memoryId }) }), options.memory().scope),
+    onSaveMemory: saveMemory,
     onRemoveMemory: (companionId, memoryId) => once(`${companionId}:memory:${memoryId}`, () => removeMemory(companionId, memoryId)),
     // 排队期间名单可能变长。只处理客户点按钮时看到的那一份。
     onDecideNewFiles: ({ companionId, newFiles }, decision) => onBot(companionId, 'files', async () => {
@@ -452,7 +516,8 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     onMoveTidyFile: (companionId, fileId, targetFolderId) => editPlan(companionId, { moveFile: { fileId, targetFolderId } }),
     onRenameTidyFolder: (companionId, folderId, name) => editPlan(companionId, { renameFolder: { folderId, name } }),
     onConfirmTidy: (companionId) => onPlan(companionId, 'confirm', ({ planId, revision }) => options.service().confirmTidyPlan({ companionId, planId, revision })),
-    onContinueTidy: (companionId) => onPlan(companionId, 'continue-tidy', ({ planId }) => options.service().continueTidyPlan({ companionId, planId })),
+    onContinueTidy: (companionId, save) => onPlan(companionId, 'continue-tidy', ({ planId }) =>
+      options.service().continueTidyPlan({ companionId, planId, ...save })),
     onRestoreTidy: (companionId, runId) => runId === undefined
       ? onPlan(companionId, 'restore', ({ planId }) => options.service().restoreTidyPlan({ companionId, planId }))
       : onBot(companionId, 'restore', async () => (await call(() => options.service().restoreTidyPlan({ companionId, planId: runId }), showBot)).ok),

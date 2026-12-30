@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 
 // 字写得多的几处，写了一半离开要先问一句。用正式入口配假主程序，不联网。自定义指令那一处在 host-settings.mjs。
 
-function installFakeHost() {
+function installFakeHost(testSettings) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const calls = []
@@ -94,6 +94,28 @@ function installFakeHost() {
       },
     }),
   }
+  if (testSettings) {
+    session.capabilities.supportsDisplayNameUpdate = true
+    window.profileReads = 0
+    domains.settings.getSettings = async () => ok({ settings: { scale: '100' }, unavailable: [], pendingRestart: [], instructions: '' })
+    const listeners = new Set()
+    window.emitClose = (event) => { for (const listener of listeners) listener(event) }
+    window.reports = []
+    domains.closeWindow = {
+      subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+      reportUnsaved(report) {
+        if (window.rejectDraftReport) throw new Error('close service not ready')
+        window.reports.push(report)
+        return Promise.resolve(ok({ noted: true }))
+      },
+      confirmShown: async () => ok({ shown: true }),
+      answer: async ({ choice }) => {
+        calls.push(choice)
+        if (choice === 'cancel' && !window.deferResume) window.emitClose({ type: 'resume-settings-draft' })
+        return ok({ accepted: true })
+      },
+    }
+  }
   window.calls = calls
   window.xingmangUi = {
     window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
@@ -102,7 +124,11 @@ function installFakeHost() {
         ...session, authenticated: false, account: null, lease: null,
         restoring: { userId, retrying: true, customerMessage: '暂时连不上账号服务' },
       } : { ...session, runningWork: window.runningWork }),
-      getProfile: async () => ok(session.account),
+      getProfile: async () => {
+        if (testSettings) window.profileReads++
+        return ok(session.account)
+      },
+      updateDisplayName: async ({ displayName }) => { calls.push(['rename', displayName]); return ok(null) },
       subscribe: (listener) => { accountListeners.add(listener); return () => accountListeners.delete(listener) },
       logout: async () => { calls.push('logout'); return ok(session) },
       listSavedAccounts: async () => ok([
@@ -122,14 +148,21 @@ function installFakeHost() {
 
 export default function register({ check, open, visit }) {
   /** 用正式入口另开一页，用完关掉。 */
-  const checkHost = (name, run, prepare = () => undefined) => check(name, async (shared) => {
+  const checkHost = (name, run, prepare = () => undefined, testSettings = false) => check(name, async (shared) => {
     await open('自动任务', '.automations-card')
     const page = await shared.context().browser().newPage({ viewport: { width: 1200, height: 760 } })
     try {
-      await page.addInitScript(installFakeHost)
+      const errors = []
+      if (testSettings) {
+        const origin = new URL(shared.url()).origin
+        await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+        page.on('pageerror', (error) => errors.push(error.message))
+      }
+      await page.addInitScript(installFakeHost, testSettings)
       await page.addInitScript(prepare)
       await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
       await run(page)
+      assert.deepEqual(errors, [])
     } finally {
       await page.close()
     }
@@ -150,6 +183,140 @@ export default function register({ check, open, visit }) {
     await question(page).waitFor({ state: 'detached' })
   }
   const goTo = (page, name) => page.getByRole('button', { name }).first().click()
+
+  checkHost('settings drafts survive window close and resume in their editor after cancelled quit', async (page) => {
+    const settings = page.getByRole('dialog', { name: '设置', exact: true })
+    const report = () => page.evaluate(() => window.reports.at(-1))
+    const name = settings.getByRole('textbox', { name: '昵称' })
+    const editor = page.getByRole('textbox', { name: '自定义指令' })
+    await goTo(page, '示例')
+    await page.getByRole('menuitem', { name: '设置' }).click()
+    await settings.getByRole('button', { name: '修改昵称' }).click()
+    await name.fill('昵称草稿')
+    assert.deepEqual(await report(), { boardCount: 0, settingsDraft: 'nickname' })
+    const reads = await page.evaluate(() => window.profileReads)
+    await settings.getByPlaceholder('搜索设置').focus()
+    await page.evaluate(() => window.emitClose({ type: 'resume-settings-draft' }))
+    await name.waitFor()
+    assert.equal(await name.evaluate((node) => node === document.activeElement), true)
+    assert.equal(await page.evaluate(() => window.profileReads), reads)
+    await settings.getByRole('button', { name: '对话偏好', exact: true }).click()
+    await settings.getByRole('button', { name: '编辑' }).click()
+    await editor.fill('自定义指令草稿')
+    await page.keyboard.press('Escape')
+    await settings.getByText('有未保存的修改').waitFor()
+    assert.deepEqual(await report(), { boardCount: 0, settingsDraft: 'both' })
+    // 第二项开始编辑时，不能先把第一项报成已保存。
+    assert.deepEqual(await page.evaluate(() => window.reports.map(({ settingsDraft }) => settingsDraft)), ['nickname', 'both'])
+    await settings.getByRole('button', { name: '关闭', exact: true }).click()
+    await keep(page)
+    await page.evaluate(() => window.emitClose({
+      type: 'close-asked', requestId: 'settings', runningTaskCount: 0, unsavedBoardCount: 0,
+      settingsDraftWarning: '昵称和自定义指令还没保存，退出后会丢失。',
+    }))
+    const close = page.getByRole('dialog', { name: '关闭窗口' })
+    await close.getByText(/昵称和自定义指令还没保存/).waitFor()
+    await close.getByRole('button', { name: '继续编辑' }).click()
+    await editor.waitFor()
+    assert.equal(await editor.inputValue(), '自定义指令草稿')
+    assert.equal(await editor.evaluate((node) => node === document.activeElement), true)
+    await editor.fill('')
+    await page.keyboard.press('Escape')
+    assert.deepEqual(await report(), { boardCount: 0, settingsDraft: 'nickname' })
+    await page.evaluate(() => window.emitClose({ type: 'resume-settings-draft' }))
+    await name.waitFor()
+    assert.equal(await name.inputValue(), '昵称草稿')
+    assert.equal(await name.evaluate((node) => node === document.activeElement), true)
+    await name.fill('示例')
+    assert.deepEqual(await report(), { boardCount: 0 })
+    assert.deepEqual(await page.evaluate(() => window.calls), ['cancel'])
+  }, undefined, true)
+
+  checkHost('cancelling window close keeps Enter and Backspace off the nickname behind a pending question', async (page) => {
+    await goTo(page, '示例')
+    await page.getByRole('menuitem', { name: '设置' }).click()
+    const settings = page.getByRole('dialog', { name: '设置', exact: true })
+    await settings.getByRole('button', { name: '修改昵称' }).click()
+    const name = settings.getByRole('textbox', { name: '昵称' })
+    await name.fill('原来的昵称')
+    await settings.getByRole('button', { name: '关闭', exact: true }).click()
+    await question(page).waitFor()
+    await page.evaluate(() => window.emitClose({
+      type: 'close-asked', requestId: 'nested', runningTaskCount: 0, unsavedBoardCount: 0,
+      settingsDraftWarning: '昵称还没保存，退出后会丢失。',
+    }))
+    const close = page.getByRole('dialog', { name: '关闭窗口' })
+    await close.getByRole('button', { name: '继续编辑' }).click()
+    await close.waitFor({ state: 'detached' })
+    // 主进程的回复可以在关窗框卸载以后才到。
+    await page.evaluate(() => window.emitClose({ type: 'resume-settings-draft' }))
+    await page.keyboard.press('Backspace')
+    await page.keyboard.press('Enter')
+    assert.deepEqual(await page.evaluate(() => window.calls), ['cancel'])
+    assert.equal(await question(page).evaluate((dialog) => dialog.contains(document.activeElement)), true)
+    // 反向走过框里的按钮也不能落到设置页。Windows 这一层还多了窗口按钮。
+    for (let step = 0; step < 8; step++) {
+      await page.keyboard.press('Shift+Tab')
+      assert.notEqual(await page.evaluate(() => document.activeElement.closest('[role="dialog"]')?.getAttribute('aria-label')), '设置')
+    }
+    await keep(page)
+    assert.equal(await name.inputValue(), '原来的昵称')
+    await settings.getByRole('button', { name: '保存', exact: true }).click()
+    assert.deepEqual(await page.evaluate(() => window.calls), ['cancel', ['rename', '原来的昵称']])
+  }, () => { window.deferResume = true }, true)
+
+  checkHost('cancelling a native quit cannot reopen instructions behind the unsaved settings question', async (page) => {
+    await goTo(page, '示例')
+    await page.getByRole('menuitem', { name: '设置' }).click()
+    const settings = page.getByRole('dialog', { name: '设置', exact: true })
+    await settings.getByRole('button', { name: '对话偏好', exact: true }).click()
+    const edit = settings.getByRole('button', { name: '编辑' })
+    await edit.click()
+    const editor = page.getByRole('textbox', { name: '自定义指令' })
+    await editor.fill('保留原稿')
+    await page.keyboard.press('Escape')
+    await settings.getByRole('button', { name: '关闭', exact: true }).click()
+    await question(page).waitFor()
+    await page.evaluate(() => window.emitClose({ type: 'resume-settings-draft' }))
+    await page.keyboard.type('x')
+    assert.equal(await editor.count(), 0)
+    assert.equal(await question(page).evaluate((dialog) => dialog.contains(document.activeElement)), true)
+    await keep(page)
+    await edit.click()
+    assert.equal(await editor.inputValue(), '保留原稿')
+  }, undefined, true)
+
+  checkHost('the unsaved canvas hint names the actual close button with and without a settings draft', async (page) => {
+    const close = page.getByRole('dialog', { name: '关闭窗口' })
+    for (const [warning, label] of [[undefined, '取消'], ['昵称还没保存，退出后会丢失。', '继续编辑']]) {
+      await page.evaluate((settingsDraftWarning) => window.emitClose({
+        type: 'close-asked', requestId: settingsDraftWarning ? 'both' : 'canvas', runningTaskCount: 0,
+        unsavedBoardCount: 1, settingsDraftWarning,
+      }), warning)
+      const button = close.getByRole('button', { name: label, exact: true })
+      await button.waitFor()
+      assert.ok((await close.getByText(/有 1 个画布还没存上/).innerText()).includes(`点“${label}”`))
+      await button.click()
+      await close.waitFor({ state: 'detached' })
+    }
+  }, undefined, true)
+
+  checkHost('an unavailable close service cannot unmount settings and a later focus retries the draft report', async (page) => {
+    await goTo(page, '示例')
+    await page.getByRole('menuitem', { name: '设置' }).click()
+    await page.getByRole('button', { name: '修改昵称' }).click()
+    const name = page.getByRole('textbox', { name: '昵称' })
+    await page.evaluate(() => { window.rejectDraftReport = true })
+    await name.fill('稍后继续')
+    await page.evaluate(() => {
+      window.rejectDraftReport = false
+      window.dispatchEvent(new Event('focus'))
+    })
+    assert.deepEqual(await page.evaluate(() => window.reports.at(-1)), { boardCount: 0, settingsDraft: 'nickname' })
+    assert.equal(await name.inputValue(), '稍后继续')
+    await name.fill('示例')
+    assert.deepEqual(await page.evaluate(() => window.reports.at(-1)), { boardCount: 0 })
+  }, undefined, true)
 
   checkHost('closing a changed task asks first, and a double click on the cross does not throw it away', async (page) => {
     await goTo(page, /^自动任务/)

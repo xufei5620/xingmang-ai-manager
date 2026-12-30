@@ -1,5 +1,6 @@
 import { cleanLine } from './bot-input'
 import { BotStepError } from './bot-errors'
+import { botLimits } from './bot-schema'
 import type { ChatQuestionItem, CompanionResultBlock } from './contract'
 import { calculate, calculateGroups, formatAmount, selectRows, TableError, toNumber, type Calculation, type Condition, type DataTable } from './tables'
 import { parseJsonAnswer } from './tidy-classify'
@@ -94,15 +95,18 @@ export function parseCustomAnswer(answer: string, tables: readonly DataTable[]):
   }
 
   /** 文字里要用数，写成 {{0}}，对着 numbers 里的第几个。 */
-  function fill(text: unknown, numbers: unknown, maximum: number): string | null {
-    const template = readText(text, maximum)
+  function fill(text: unknown, numbers: unknown, templateLimit: number, storedLimit: number): string | null {
+    const template = readText(text, templateLimit)
     const amounts = numbers === undefined || numbers === null || (Array.isArray(numbers) && numbers.length === 0) ? [] : readList(numbers, 20).map((entry) => compute(entry).text)
     if (tables.length > 0 && hasOwnNumber(template.replace(/\{\{\d+\}\}/g, ''), known)) return null
-    return template.replace(/\{\{(\d+)\}\}/g, (_, index: string) => {
+    const filled = template.replace(/\{\{(\d+)\}\}/g, (_, index: string) => {
       const amount = amounts[Number(index)]
       if (amount === undefined) throw unreadable()
       return amount
     })
+    // 合计和千位分隔符可能比占位符长。写存档前就按展开后的长度报错。
+    if (filled.length > storedLimit) throw new BotStepError('other', step, `AI 回复中的文字超过 ${storedLimit} 字`)
+    return filled
   }
 
   /** 表格里没有的数，比如练习题的标题，AI 可以直接写。 */
@@ -149,7 +153,7 @@ export function parseCustomAnswer(answer: string, tables: readonly DataTable[]):
       }
       case 'exercises': return { type: 'exercises', items: readList(block.items, limits.exercises).map((item) => readText(item, 200)) }
       case 'text': {
-        const text = fill(block.text, block.numbers, limits.text)
+        const text = fill(block.text, block.numbers, limits.text, botLimits.resultText)
         return text === null ? null : { type: 'text', text }
       }
       default: throw unreadable()
@@ -164,7 +168,7 @@ export function parseCustomAnswer(answer: string, tables: readonly DataTable[]):
       if (/密码|口令|密钥|验证码|身份证号|银行卡号|password|api.?key/i.test(question)) throw new BotStepError('other', step, 'AI 要求提供密码一类的内容，已停止')
       const options = readList(value.options, limits.options).map((option, index) => {
         if (!isRecord(option)) throw unreadable()
-        const description = option.description === undefined || option.description === null ? null : fill(option.description, option.numbers, 100)
+        const description = option.description === undefined || option.description === null ? null : fill(option.description, option.numbers, 100, botLimits.optionDescription)
         return { label: readText(option.label, 30), ...(description === null ? {} : { description }), ...(index === 0 && option.recommended === true ? { recommended: true as const } : {}) }
       })
       if (options.length < 2 || new Set(options.map(({ label }) => label)).size !== options.length) throw unreadable()

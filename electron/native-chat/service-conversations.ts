@@ -16,7 +16,7 @@ import type { NativeChatFolders, NativeChatProjectTarget, PreparedProject } from
 import type { ChatInheritedStop, IndexedConversation, NativeChatIndex, NativeChatIndexStore, ServicePreferences, ServiceProviderId } from './service-model'
 import { settleStaleTurn } from './service-receipts'
 import { checkFields, describeUnsent, reject, ServiceFault, take, validId, type ChatScope } from './service-scope'
-import { newRoom, type ChatRoom, type ChatRooms } from './service-rooms'
+import { isOtherTurnAfterManualStop, newRoom, type ChatRoom, type ChatRooms } from './service-rooms'
 import type { NativeChatDrafts } from './service-drafts'
 import type { NativeChatQuestionLog } from './service-question-log'
 import { dropOldConversations, inheritedRequests } from './service-index-tidy'
@@ -132,12 +132,13 @@ export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversatio
   // Once history is open it may end with a different turn, e.g. one completed in the tool itself.
   const quota = r.receipts.at(-1)?.quota
   const last = room.messages.at(-1)
-  // A fork has no local send yet. Only the matched end of its native history
-  // can speak for the last turn, which the other writer may have completed.
+  const otherTurn = last && isOtherTurnAfterManualStop(r, last.turnId)
+  // A matched stop still belongs on the copied turn. It must not mark an
+  // unused copy as failed: the panel requires an idle copy before sending.
   const inherited = r.inheritedStops && !r.receipts.length && last?.requestSent !== undefined ? last : undefined
   // An individual step cannot confirm a quota failure. A work-only turn
   // interrupted outside billing can still have made progress before disconnect.
-  const lastStopHasProgress = r.lastStopHasProgress || (!r.activeTurnId && last?.hasProgress === true
+  const lastStopHasProgress = (!otherTurn && r.lastStopHasProgress) || (!r.activeTurnId && last?.hasProgress === true
     && ((!last.activity && (last.status === 'failed' || last.status === 'stopped'))
       || r.lastStopReason === 'network-disconnected' || r.lastStopReason === 'app-restarted' || r.lastStopReason === 'tool-exited'))
   const expected = lastStopHasProgress && quota?.failure.code === 'INSUFFICIENT_BALANCE'
@@ -146,11 +147,13 @@ export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversatio
   // unrelated failure may carry the same generic code after a partial answer.
   const confirmed = quota && !r.activeTurnId && (room.earlier === 'unread'
     || (last?.requestSent !== undefined && last.failure?.code === expected))
-  // A cancelled approval may never reach native history. Keep the explicit
-  // stop if it came after the last saved answer (tools can round to seconds).
-  const stoppedLater = r.lastStopReason === 'user-stopped' && last && last.createdAt.slice(0, 19) < r.updatedAt.slice(0, 19)
+  // Codex gaps already have their own ending. A real reply can carry the
+  // start time of its turn, even if it finished after the customer stopped.
+  // Tools without stable turn IDs still need the cancelled-approval fallback.
+  const stoppedLater = r.providerId !== 'codex' && r.lastStopReason === 'user-stopped'
+    && last && last.createdAt.slice(0, 19) < r.updatedAt.slice(0, 19)
   const finished = r.lastStopReason && !r.activeTurnId && !stoppedLater && lastTurnAnswered(room)
-  const lastStopReason = finished || (r.lastStopReason === 'insufficient-balance' && (!confirmed || expected !== 'INSUFFICIENT_BALANCE'))
+  const lastStopReason = otherTurn || finished || (r.lastStopReason === 'insufficient-balance' && (!confirmed || expected !== 'INSUFFICIENT_BALANCE'))
     ? null : r.lastStopReason
   return {
     conversationId: r.conversationId, owner: { siteId: lease.siteId, userId: lease.userId },
@@ -161,8 +164,8 @@ export function describe(lease: UiAccountLease, room: ChatRoom): ChatConversatio
     contextUsage: live?.stream.usage() ?? room.usage,
     activeTurnId: live?.turnId ?? null, hasPendingRequest: !!pending, ...(pending ? { pendingRequestKind: pending.kind } : {}),
     pinned: r.pinned, ...(r.preview ? { lastMessagePreview: r.preview } : {}),
-    runState: live ? live.stopping ? 'stopping' : pending ? 'awaiting-answer' : 'running' : room.failed || confirmed || inherited?.failure ? 'failed' : 'idle',
-    lastStopReason: inherited?.stopReason ?? lastStopReason, lastStopHasProgress, lastStopRequestSent: inherited?.requestSent ?? r.lastStopRequestSent,
+    runState: live ? live.stopping ? 'stopping' : pending ? 'awaiting-answer' : 'running' : room.failed || confirmed ? 'failed' : 'idle',
+    lastStopReason: inherited?.stopReason ?? lastStopReason, lastStopHasProgress, lastStopRequestSent: inherited?.requestSent ?? (!otherTurn && r.lastStopRequestSent),
     nativeAppAccess: {
       canForkToCli: false, canOpenNativeDesktopApp: false, storageDirectoryKind: 'unverified',
       nativeDesktopVisibility: 'unverified', nativeCliResumeVisibility: 'unverified',
@@ -215,6 +218,7 @@ export function createConversations({
     for (const id of ids) rooms.rooms.delete(id)
     if (!ids.length) return
     await questions?.remove(lease, ids).catch(() => undefined)
+    await store.quitAnswers?.remove(lease, ids).catch(() => undefined)
     await drafts?.forget(lease, ids)
   }
 

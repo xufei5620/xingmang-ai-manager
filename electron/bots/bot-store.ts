@@ -20,6 +20,13 @@ export interface BotStore {
   remove(owner: RealmAccountOwner, botId: string): Promise<void>
 }
 
+/** 同一份内容重写也不会通过存档检查。与写盘失败分开，让本次运行正常收尾。 */
+export class BotRecordError extends BotRequestError {
+  constructor(message: string) {
+    super('OPERATION_FAILED', message)
+  }
+}
+
 const label = 'Bot 数据'
 const maximumBots = 200
 const maximumRequestBytes = 16 * 1024
@@ -182,9 +189,9 @@ export function createBotStore({ userDataPath, storage }: { userDataPath: string
       const content = serializeStoredBot(bot)
       // 存进去的一定要读得回来，不然下次打开这个 Bot 就没了。
       const restored = parseStoredBot(content)
-      if (!restored || restored === 'newerVersion' || restored.stopReason !== bot.stopReason) throw new Error('Bot 数据格式不对，没有保存')
+      if (!restored || restored === 'newerVersion' || restored.stopReason !== bot.stopReason) throw new BotRecordError('Bot 数据格式不对，没有保存')
       const encrypted = storage.encryptString(content).toString('base64')
-      if (encrypted.length > botLimits.fileBytes) throw new Error('Bot 数据太大，没有保存')
+      if (encrypted.length > botLimits.fileBytes) throw new BotRecordError('Bot 数据太大，没有保存')
       ensureSafeDataDirectory(path.dirname(file), label)
       await writeAtomicSafeUtf8File(file, encrypted, label, {
         beforeReplace() {

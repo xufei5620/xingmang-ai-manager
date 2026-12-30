@@ -323,8 +323,8 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
           {...(contact.qrUrl ? { qrUrl: contact.qrUrl } : {})}
           onDraftChange={support.change}
           onReloadReport={() => setReportAttempt((attempt) => attempt + 1)}
-          onCaptureScreenshot={async () => {
-            const result = await diagnostics.captureWindow()
+          onCaptureScreenshot={async (pasted) => {
+            const result = pasted ? await diagnostics.attachSupportScreenshot({ bytes: pasted }) : await diagnostics.captureWindow()
             return result.ok ? { ok: true, screenshot: { id: result.data.screenshotId, url: result.data.dataUrl } } : failureOf(result)
           }}
           onCopyMessage={async (message) => {
