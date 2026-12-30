@@ -298,10 +298,12 @@ function checkRootRecord(entry, key) {
   const recorded = (object) => typeof object?.id === 'string' && object.id.length > 0
     && typeof object.sha256 === 'string' && /^[a-f0-9]{64}$/.test(object.sha256)
   // The first Developer ID release can start with only a recovery archive.
-  // Explicit prior absence never excuses a missing current root.
+  // A published root must still be present even when its prior state was absent.
   const firstOfficial = key === 'xm/' + DEVELOPER_MAC && entry?.before === null
   check((firstOfficial || recorded(entry?.before) && PLAIN_VERSION.test(entry.before.version))
-    && recorded(entry.published) && recorded(entry.archive) && entry.published.id !== entry.before?.id,
+    && recorded(entry.archive) && (entry.unchanged === true
+      ? !Object.hasOwn(entry, 'published')
+      : recorded(entry.published) && entry.published.id !== entry.before?.id),
     key + ' 发布记录不完整')
 }
 
@@ -350,22 +352,39 @@ async function rollbackBatch({ record, scope, io, approvals = {} }) {
     const key = site + '/' + relative
     const outside = !batch.includes(slot)
     if (!outside) checkRootRecord(entry, key)
-    const current = await capture(key, outside && entry?.before === null)
+    const unchanged = entry?.unchanged === true
+    const current = await capture(key, (outside || unchanged) && entry?.before === null)
     if (outside) {
       check(current === null ? entry.before === null : matchesRecord(current, entry?.before), key + ' 批外对照不符')
       audit({ key, state: 'outside', id: current?.id, sha256: current && sha256(current.body) })
       continue
     }
-    const live = parseLatestMetadata(current.body.toString('utf8'), name)
-    const state = classifyRoot(current, entry, record, key, live.version)
+    // 本批明确不发的根只能与冻结原件完全相同。首次只发 Windows 时，
+    // 两条 Mac 线路均未发布，正式线路可仍不存在，回退归档依然必须核对。
+    if (prefix === DEVELOPER_DIR) {
+      check(unchanged === (record.roots['xm/mac'].unchanged === true), '两条 Mac 线路的发布范围不一致')
+    }
+    const live = current && parseLatestMetadata(current.body.toString('utf8'), name)
+    if (unchanged) {
+      check(pairedMacBatch(badVersion) && target === '0.2.28', key + ' 不支持未发布标记')
+      const same = current === null ? entry.before === null : matchesRecord(current, entry.before)
+        && live.version === entry.before.version && (live.version === target || live.version === '0.2.27')
+      check(same, key + ' 未发布的清单与冻结记录不符')
+    }
+    const state = unchanged ? 'before' : classifyRoot(current, entry, record, key, live.version)
     const selected = scope.includes(slot)
     const backup = await capture(site + '/' + prefix + 'manifests/' + target + '/' + name)
     check(matchesRecord(backup, entry.archive), key + ' 归档与记录不符')
     const archive = parseLatestMetadata(backup.body.toString('utf8'), name)
     check(archive.version === target, key + ' 归档与记录不符')
     if (platform === 'mac') {
-      if (relative === DEVELOPER_MAC) checkDeveloperMac(live, archive)
-      else {
+      if (relative === DEVELOPER_MAC) {
+        if (live) checkDeveloperMac(live, archive)
+        else {
+          check(unchanged && archive.xingmangDeveloperIdSha1, '未发布的正式线路缺少核准证书记录')
+          macosManifestNames(archive)
+        }
+      } else {
         checkFreeMac(live)
         checkFreeMac(archive)
       }
@@ -373,7 +392,7 @@ async function rollbackBatch({ record, scope, io, approvals = {} }) {
         await io.verifyLiveMac(site, relative, current.body)
       }
     }
-    audit({ key, state, selected, id: current.id, sha256: sha256(current.body) })
+    audit({ key, state, selected, id: current?.id, sha256: current && sha256(current.body) })
     plans.push({ key, site, name: relative, platform, backup, state, selected, entry })
   }
 
@@ -474,6 +493,7 @@ function dispatch(env) {
 // ROLLBACK_RECORD 由 release 环境保管，发布前冻结，与本次授权的批号和版本分别核对。
 // roots[站/平台] = { before: { version, id, sha256 }, published: { id, sha256 }, archive: { id, sha256 } }
 // 1.0 起 roots['xm/mac'].developerId 同结构，单独记录正式签名线路，不增加可选平台。
+// 整批预检中未出包的项写 unchanged: true，保留 before、archive，禁止带 published 或改写。
 // 批外只提供 before（确认不存在时为 null）；statuses[站] = { id, sha256, updatedAt }。id 是同一次
 // PUT 附带的唯一 object-id。批内新清单及状态的正文也要有 releaseBatchId，禁止相同字节跨批复用。
 function approvedRecord(env, request) {
@@ -515,23 +535,34 @@ function createOrigin(env, run = require('node:child_process').spawnSync) {
       env: { PATH: env.PATH, AWS_DEFAULT_REGION: 'auto', AWS_MAX_ATTEMPTS: '1',
         AWS_ACCESS_KEY_ID: env.AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY: env.AWS_SECRET_ACCESS_KEY },
     })
-    if (command === 'get-object' && result.status !== 0 && /\(NoSuchKey\)/.test(result.stderr)) return null
-    check(result.status === 0, key + ' 源站读写失败或条件不满足，停止回退')
+    if (command === 'get-object' && !result.error && result.status !== 0 && /\(NoSuchKey\)/.test(result.stderr)) return null
+    check(result.status === 0, key + ' 源站读写失败或条件不满足，停止操作')
     return JSON.parse(result.stdout || '{}')
   }
+  function put(key, body, id, condition) {
+    fs.writeFileSync(file, body)
+    request(key, 'put-object', ['--body', file, ...condition, '--metadata', 'object-id=' + id,
+      '--cache-control', 'no-cache', '--content-type', key.endsWith(STATUS) ? 'application/json; charset=utf-8' : 'text/yaml'])
+  }
   return {
+    close() {
+      fs.rmSync(dir, { recursive: true, force: true })
+    },
     read(key) {
       const limit = key.endsWith(STATUS) ? 16384 : MAX_METADATA_BYTES
       const meta = request(key, 'get-object', ['--range', 'bytes=0-' + limit, file])
       if (!meta) return null
       const body = fs.readFileSync(file)
-      check(body.length <= limit && body.length === meta.ContentLength, key + ' 大小不符')
+      check(body.length > 0 && body.length <= limit && body.length === meta.ContentLength && meta.ETag, key + ' 缺少内容或条件写入依据')
       return { id: meta.Metadata?.['object-id'], etag: meta.ETag, body }
     },
     write(key, body, id, previous) {
-      fs.writeFileSync(file, body)
-      request(key, 'put-object', ['--body', file, '--if-match', previous.etag, '--metadata', 'object-id=' + id,
-        '--cache-control', 'no-cache', '--content-type', key.endsWith(STATUS) ? 'application/json; charset=utf-8' : 'text/yaml'])
+      check(previous?.etag, key + ' 缺少条件写入依据')
+      put(key, body, id, ['--if-match', previous.etag])
+    },
+    // 仅供发布首次创建。回退始终用上面的 write，不得在条件失败后调用 create。
+    create(key, body, id) {
+      put(key, body, id, ['--if-none-match', '*'])
     },
   }
 }

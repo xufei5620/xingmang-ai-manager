@@ -1,0 +1,448 @@
+const assert = require('node:assert/strict')
+const { createHash } = require('node:crypto')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const test = require('node:test')
+const YAML = require('yaml')
+const { releaseArtifactNames, developerIdArtifactNames } = require('./macos-artifact-names.cjs')
+const { debFileName } = require('./linux-artifact-names.cjs')
+const { approvedRecord, rollbackBatch, dispatch } = require('./rollback-release.cjs')
+
+const sha = bytes => createHash('sha256').update(bytes).digest('hex')
+const dual = 'xm/developer-id/latest-mac.yml'
+const desktop = ['xm/latest.yml', 'xm/latest-mac.yml', dual, 'api/latest.yml', 'api/latest-mac.yml']
+const linux = ['xm/latest-linux.yml', 'xm/latest-linux-arm64.yml']
+const archiveKey = (key, version = '0.2.28') => key.replace(/latest[^/]*$/, 'manifests/' + version + '/$&')
+const bucketKey = key => key.replace(/^xm\//, 'xingmang-manager/').replace(/^api\//, 'xingmang-manager-api/')
+
+test('freezes the signed batch outside storage before the first status or manifest switch', () => {
+  const { jobs } = YAML.parse(fs.readFileSync(path.join(__dirname, '../.github/workflows/publish-release.yml'), 'utf8'))
+  const { steps } = jobs.publish
+  const find = name => steps.findIndex(s => s.name?.includes(name))
+  const stamp = find('Stamp the release batch')
+  const freeze = find('Freeze the rollback record')
+  const save = find('Retain the rollback record')
+  const publish = find('Publish the frozen batch')
+  assert.ok(stamp >= 0 && stamp < find('Sign the Windows update manifest'))
+  assert.ok(find('Decide how far') < find('Bind the rollout') && find('Bind the rollout') < find('Sign the release guard'))
+  assert.ok(freeze > find('Sign the release guard') && freeze < save && save < publish)
+  assert.ok(publish < find('Re-verify the published Windows'))
+  for (const i of [stamp, find('Bind the rollout'), freeze, save, publish]) {
+    assert.match(steps[i].if, /!startsWith\(env.PACKAGE_VERSION, '0\.'\)/)
+    assert.doesNotMatch(JSON.stringify(steps[i]), /XINGMANG_UPDATE_SIGNING_KEY/)
+    assert.equal(steps[i]['continue-on-error'], undefined)
+  }
+  for (const i of [find('Publish the update manifests'), find('Upload the rollout')]) {
+    assert.match(steps[i].if, /[^!]startsWith\(env.PACKAGE_VERSION, '0\.'\)/)
+  }
+  assert.match(steps[freeze].env.ROLLBACK_ARCHIVES, /vars\.ROLLBACK_ARCHIVES/)
+  assert.match(steps[save].uses, /^actions\/upload-artifact@[0-9a-f]{40}$/)
+  assert.equal(steps[save].with['if-no-files-found'], 'error')
+  assert.match(steps[save].with.path, /\/ROLLBACK_RECORD\.json$/)
+  assert.match(steps[publish].env.RECORD_SHA256, /steps\.freeze\.outputs\.sha256/)
+  assert.equal(jobs.archive.steps.some(s => s.run?.includes('publish-batch.cjs')), false)
+})
+
+function manifest(key, version) {
+  const windows = key.endsWith('/latest.yml')
+  const mac = key.endsWith('-mac.yml')
+  const names = key === dual ? developerIdArtifactNames : releaseArtifactNames
+  const files = (mac ? ['arm64', 'x64'] : ['x64']).map(arch => {
+    const url = mac ? names(version, arch).zip : windows ? 'XingMang-AI-Manager-' + version + '-Setup.exe'
+      : debFileName(version, key.includes('arm64') ? 'arm64' : 'x64')
+    return { url, size: 100, sha512: createHash('sha512').update(key + url).digest('base64') }
+  })
+  return Buffer.from(YAML.stringify({
+    version, files, path: files[0].url, sha512: files[0].sha512,
+    ...(key === dual ? { xingmangDeveloperIdSha1: 'A'.repeat(40) } : {}),
+  }))
+}
+
+function fixture(t, selected = desktop.slice(0, 3)) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'publish-batch-'))
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
+  const files = new Map()
+  const writes = []
+  const feeds = []
+  const archives = {}
+  const env = {
+    PACKAGE_VERSION: '1.0.0', GITHUB_RUN_ID: '982', GITHUB_RUN_ATTEMPT: '2',
+    SITES: 'xm', RUNNER_TEMP: directory, DEVELOPER_ID: String(selected.includes(dual)),
+    PLATFORMS: selected.includes(linux[0]) ? 'linux' : selected.includes(dual)
+      ? selected.includes('xm/latest.yml') ? 'both' : 'macos' : 'windows',
+    GITHUB_STEP_SUMMARY: path.join(directory, 'summary'), GITHUB_OUTPUT: path.join(directory, 'output'),
+  }
+  const local = (file, contents) => {
+    fs.mkdirSync(path.dirname(path.join(directory, file)), { recursive: true })
+    fs.writeFileSync(path.join(directory, file), contents)
+  }
+  function put(key, body, id = 'original-' + files.size) {
+    files.set(key, { body, id, etag: '"' + sha(body) + '"' })
+    return { id, sha256: sha(body) }
+  }
+  for (const key of [...desktop, ...linux]) {
+    const name = path.basename(key)
+    const old = manifest(key, '0.2.27')
+    if (key !== dual) {
+      put(key, old)
+      local(key.startsWith('api/') ? 'excluded-api-before-' + name : 'rollout-live/' + name, old)
+    }
+    const backup = archiveKey(key)
+    archives[bucketKey(backup)] = put(backup, manifest(key, '0.2.28'))
+    if (selected.includes(key)) local((key === dual ? 'release-artifacts-developer-id/' : 'release-artifacts/') + name, manifest(key, env.PACKAGE_VERSION))
+  }
+  for (const site of ['xm', 'api']) {
+    const status = Buffer.from(JSON.stringify({ site, fixtureSigned: true, updatedAt: '2026-10-01T00:00:00.000Z', badVersions: ['0.2.20'], rollout: { version: '1.0.0', percent: 0 } }))
+    put(site + '/service-status.json', status)
+    local(site === 'xm' ? 'rollout-current.json' : 'excluded-api-before-service-status.json', status)
+  }
+  env.ROLLBACK_ARCHIVES = JSON.stringify(archives)
+  const io = {
+    read: key => files.get(key) ?? null,
+    write(key, body, id, previous) {
+      assert.deepEqual(previous, io.read(key))
+      writes.push(key)
+      put(key, body, id)
+    },
+    verifyManifest: (site, name, bytes) => assert.ok(bytes.length > 0 && name.endsWith('.yml')),
+    verifyArchive: (site, name, bytes) => assert.equal(YAML.parse(bytes.toString()).version, '0.2.28'),
+    verifyStatus: status => assert.equal(status.fixtureSigned, true),
+    verifyFeed(key, bytes) {
+      assert.deepEqual(files.get(key).body, bytes)
+      feeds.push(key)
+    },
+  }
+  const { stamp, bindStatus, freeze, publish } = require('./publish-batch.cjs')
+  function prepare() {
+    stamp({ directory, env })
+    bindStatus({ directory, env })
+    // 只模拟签名步骤。脚本不得自行调用签名或改动已经核定的清单。
+    for (const [name, folder] of [['XM_MAC_SHA256', 'release-artifacts'], ['XM_DEVELOPER_ID_SHA256', 'release-artifacts-developer-id']]) {
+      const file = path.join(directory, folder, 'latest-mac.yml')
+      if (fs.existsSync(file)) env[name] = sha(fs.readFileSync(file))
+    }
+    const file = path.join(directory, 'rollout-status.json')
+    const status = JSON.parse(fs.readFileSync(file))
+    assert.equal(status.rollout.percent, 0)
+    local('rollout-status.json', JSON.stringify({ ...status, fixtureSigned: true }))
+  }
+  const args = { directory, env, io }
+  const record = () => fs.readFileSync(path.join(directory, 'ROLLBACK_RECORD.json'), 'utf8')
+  async function save() {
+    await freeze(args)
+    env.RECORD_SHA256 = fs.readFileSync(env.GITHUB_OUTPUT, 'utf8').match(/^sha256=([a-f0-9]{64})$/m)[1]
+    assert.equal(env.RECORD_SHA256, sha(record()))
+    assert.deepEqual(writes, [])
+    return JSON.parse(record())
+  }
+  return { directory, env, io, files, writes, feeds, local, prepare, record, save, publish: () => publish(args) }
+}
+
+test('ties every published object to the frozen bytes and preserves excluded feeds', async t => {
+  const f = fixture(t)
+  const before = new Map(f.files)
+  f.prepare()
+  const record = await f.save()
+  await f.publish()
+  const status = f.files.get('xm/service-status.json')
+  assert.deepEqual(record.statuses.xm, { id: status.id, sha256: sha(status.body), updatedAt: JSON.parse(status.body).updatedAt })
+  assert.equal(JSON.parse(status.body).releaseBatchId, record.releaseBatchId)
+  assert.equal(record.roots['xm/mac'].developerId.before, null)
+  for (const slot of ['api/windows', 'api/mac']) {
+    assert.equal(record.roots[slot].unchanged, true)
+    assert.equal(record.roots[slot].published, undefined)
+  }
+  const ids = new Set([status.id])
+  for (const [i, entry] of [record.roots['xm/windows'], record.roots['xm/mac'], record.roots['xm/mac'].developerId].entries()) {
+    const key = desktop[i]
+    const { body, id } = f.files.get(key)
+    assert.equal(YAML.parse(body.toString()).releaseBatchId, record.releaseBatchId)
+    assert.deepEqual(entry.published, { id, sha256: sha(body) })
+    assert.deepEqual(entry.archive, JSON.parse(f.env.ROLLBACK_ARCHIVES)[bucketKey(archiveKey(key))])
+    assert.ok(!ids.has(id))
+    ids.add(id)
+    assert.ok(f.feeds.includes(key))
+    for (const backup of desktop.slice(0, 3)) assert.ok(f.writes.indexOf(archiveKey(backup, '1.0.0')) < f.writes.indexOf(key))
+    assert.ok(f.writes.indexOf('xm/service-status.json') < f.writes.indexOf(key))
+  }
+  for (const key of before.keys()) {
+    if (key.startsWith('api/') || key.includes('linux') || key.includes('/manifests/')) assert.deepEqual(f.files.get(key), before.get(key))
+  }
+  assert.equal(f.writes.some(key => key.startsWith('api/')), false)
+  assert.equal(f.writes.includes('xm/developer-id/service-status.json'), false)
+})
+
+test('rejects incomplete or mismatched evidence without any write', async t => {
+  for (const change of [
+    f => { delete f.env.ROLLBACK_ARCHIVES },
+    f => { delete f.files.get(archiveKey(dual)).id },
+    f => { delete f.files.get('api/latest.yml').id },
+    f => { f.files.get(archiveKey(dual)).body = Buffer.concat([f.files.get(archiveKey(dual)).body, Buffer.from('\n')]) },
+    f => { f.files.get(archiveKey('xm/latest.yml')).id = 'new-object' },
+    f => { f.files.delete('xm/latest.yml') },
+    f => { f.env.XM_DEVELOPER_ID_SHA256 = f.env.XM_MAC_SHA256 },
+    f => f.local('rollout-status.json', '{"fixtureSigned":true}'),
+    f => { f.io.verifyArchive = () => { throw new Error('missing package') } },
+  ]) {
+    const f = fixture(t)
+    f.prepare()
+    change(f)
+    await assert.rejects(f.save)
+    assert.deepEqual(f.writes, [])
+  }
+})
+
+test('rechecks the frozen plan, local files and source objects before switching', async t => {
+  for (const change of [
+    f => { delete f.env.RECORD_SHA256 },
+    f => f.local('ROLLBACK_RECORD.json', f.record() + '\n'),
+    f => { f.files.get('xm/latest-linux.yml').id = 'other' },
+    f => { f.files.get('api/service-status.json').id = 'other' },
+    f => { f.files.get(archiveKey(dual)).id = 'other' },
+    f => f.local('release-artifacts/latest.yml', manifest('xm/latest.yml', '1.0.0')),
+  ]) {
+    const f = fixture(t)
+    f.prepare()
+    await f.save()
+    change(f)
+    await assert.rejects(f.publish)
+    assert.deepEqual(f.writes, [])
+  }
+})
+
+test('a failed archive or rollout readback prevents both Mac switches', async t => {
+  for (const fail of [archiveKey(dual, '1.0.0'), 'xm/service-status.json']) {
+    const f = fixture(t)
+    f.prepare()
+    await f.save()
+    const check = f.io.verifyFeed
+    f.io.verifyFeed = (key, bytes) => {
+      if (key === fail) throw new Error('readback')
+      check(key, bytes)
+    }
+    await assert.rejects(f.publish, /readback/)
+    assert.ok(!f.writes.some(key => desktop.includes(key)))
+  }
+})
+
+test('keeps Linux in its own batch, and never merges two batches into one status', async t => {
+  const f = fixture(t, linux)
+  f.prepare()
+  const record = await f.save()
+  assert.match(record.releaseBatchId, /^linux-/)
+  assert.deepEqual(record.roots['xm/mac'].developerId, { before: null })
+  await f.publish()
+  assert.deepEqual(f.writes.filter(key => !key.includes('/manifests/')), ['xm/service-status.json', ...linux])
+  const mixed = fixture(t, [...linux, ...desktop.slice(0, 3)])
+  assert.throws(mixed.prepare, /分别发布/)
+})
+
+test('uses a new batch for each attempt and refuses to switch a half-pair', async t => {
+  const first = fixture(t)
+  first.prepare()
+  const second = fixture(t)
+  second.env.GITHUB_RUN_ATTEMPT = '3'
+  second.prepare()
+  assert.notEqual((await first.save()).releaseBatchId, (await second.save()).releaseBatchId)
+  for (const selected of [[dual], desktop.slice(0, 2)]) {
+    const half = fixture(t, selected)
+    assert.throws(half.prepare, /两条 Mac/)
+  }
+  const incomplete = fixture(t, desktop.slice(1, 3))
+  incomplete.env.PLATFORMS = 'both'
+  assert.throws(incomplete.prepare, /平台/)
+})
+
+test('reads identity and ETag with the bytes, then sends identity and conditions in each PUT', t => {
+  const { createPublishStorage } = require('./publish-batch-storage.cjs')
+  const f = fixture(t)
+  const calls = []
+  const body = Buffer.from('example')
+  const env = { ...f.env, R2_ACCOUNT_ID: '1'.repeat(32), R2_BUCKET: 'test', PATH: '', OBJECT_PREFIX: 'xingmang-manager', API_OBJECT_PREFIX: 'xingmang-manager-api' }
+  function run(command, argv, options) {
+    assert.equal(command, 'aws')
+    assert.equal(argv[0], 's3api')
+    assert.equal(argv[argv.indexOf('--key') + 1], bucketKey(dual))
+    assert.ok(options.timeout > 0)
+    calls.push(argv)
+    if (argv[1] === 'get-object') {
+      assert.ok(argv.includes('--range'))
+      fs.writeFileSync(argv.at(-1), body)
+      return { status: 0, stdout: JSON.stringify({ ETag: '"etag"', ContentLength: body.length, Metadata: { 'object-id': 'old' } }) }
+    }
+    assert.equal(argv[1], 'put-object')
+    assert.deepEqual(fs.readFileSync(argv[argv.indexOf('--body') + 1]), body)
+    assert.equal(argv[argv.indexOf('--metadata') + 1], 'object-id=new')
+    return { status: calls.length > 3 ? 1 : 0 }
+  }
+  const io = createPublishStorage(env, run)
+  t.after(() => io.close())
+  const old = io.read(dual)
+  assert.deepEqual(old, { body, id: 'old', etag: '"etag"' })
+  io.write(dual, body, 'new', old)
+  io.write(dual, body, 'new', null)
+  assert.equal(calls[1][calls[1].indexOf('--if-match') + 1], old.etag)
+  assert.equal(calls[2][calls[2].indexOf('--if-none-match') + 1], '*')
+  assert.throws(() => io.write(dual, body, 'new', old), /停止/)
+  assert.throws(() => io.write('api/latest.yml', body, 'new', old), /读取/)
+  assert.throws(() => io.write(archiveKey(dual), body, 'new', null), /读取/)
+  assert.equal(calls.length, 4)
+})
+
+for (const selected of [desktop.slice(0, 3), linux, ['xm/latest.yml'], ['xm/latest-mac.yml', dual]]) {
+  test('approved publish bytes drive the real rollback and both readbacks for ' + selected.join(', '), async t => {
+    const f = fixture(t, selected)
+    f.prepare()
+    const frozen = await f.save()
+    await f.publish()
+    const env = {
+      ROLLBACK_RECORD: f.record(), RECORD_SHA256: f.env.RECORD_SHA256, BATCH_ID: frozen.releaseBatchId,
+      BAD_VERSION: '1.0.0', TO_VERSION: '0.2.28', SITES: 'xm', PLATFORMS: selected === linux ? 'linux'
+        : selected.length === 3 ? 'windows,mac' : selected.includes(dual) ? 'mac' : 'windows',
+    }
+    const request = dispatch(env)
+    const record = approvedRecord(env, request)
+    const io = { ...f.io, sign: status => ({ ...status, fixtureSigned: true }), verifyLiveMac: f.io.verifyManifest }
+    const rollback = () => rollbackBatch({ record, scope: request.scope, io })
+    f.writes.length = 0
+    f.feeds.length = 0
+    const key = archiveKey(selected.at(-1))
+    const backup = f.files.get(key)
+    f.files.set(key, { ...backup, id: 'other' })
+    await assert.rejects(rollback)
+    assert.deepEqual(f.writes, [])
+    f.files.set(key, backup)
+    await rollback()
+    assert.deepEqual(f.writes, ['xm/service-status.json', ...selected])
+    assert.deepEqual([...f.feeds].sort(), [...f.writes].sort())
+    for (const root of selected) assert.deepEqual(f.files.get(root).body, f.files.get(archiveKey(root)).body)
+    f.writes.length = 0
+    await rollback()
+    assert.deepEqual(f.writes, [])
+  })
+}
+
+test('every interrupted first desktop switch that wrote a root can roll it back without inventing an absent Developer ID root', async t => {
+  for (const stopAfter of [1, 2]) {
+    const f = fixture(t)
+    f.prepare()
+    const record = await f.save()
+    const write = f.io.write
+    let remaining = stopAfter
+    f.io.write = (key, ...args) => {
+      if (desktop.includes(key) && !remaining--) throw new Error('interruption')
+      write(key, ...args)
+    }
+    await assert.rejects(f.publish, /interruption/)
+    const switched = f.writes.filter(key => desktop.includes(key))
+    assert.equal(switched.length, stopAfter)
+    f.writes.length = 0
+    const io = { ...f.io, write, verifyLiveMac: f.io.verifyManifest, sign: status => ({ ...status, fixtureSigned: true }) }
+    await rollbackBatch({ record, scope: ['xm/windows', 'xm/mac'], io })
+    assert.deepEqual(f.writes.slice(1).sort(), switched.sort())
+    assert.equal(f.writes[0], 'xm/service-status.json')
+  }
+})
+
+test('never accepts a changed or missing read-only site as a published or restored object', async t => {
+  const f = fixture(t)
+  f.prepare()
+  const record = await f.save()
+  await f.publish()
+  const io = { ...f.io, verifyLiveMac: f.io.verifyManifest, sign: () => assert.fail('unexpected signature') }
+  const rollback = () => rollbackBatch({ record, scope: ['xm/mac'], io })
+  f.writes.length = 0
+  const key = 'api/latest.yml'
+  const original = f.files.get(key)
+  for (const replacement of [null, { ...original, id: 'changed' }, { ...original, body: manifest(key, '1.0.0') }]) {
+    f.files.set(key, replacement)
+    await assert.rejects(rollback, /读取失败|未发布/)
+  }
+  f.files.set(key, original)
+  delete record.roots['api/windows'].unchanged
+  await assert.rejects(rollback, /发布记录不完整/)
+  assert.deepEqual(f.writes, [])
+})
+
+test('only an independently approved later notice can replace the frozen status, without losing the rollout', async t => {
+  const f = fixture(t)
+  f.prepare()
+  const file = path.join(f.directory, 'rollout-status.json')
+  const initial = JSON.parse(fs.readFileSync(file))
+  initial.updatedAt = new Date(Date.now() - 60000).toISOString()
+  f.local('rollout-status.json', JSON.stringify(initial))
+  const record = await f.save()
+  await f.publish()
+  const statusKey = 'xm/service-status.json'
+  const next = Buffer.from(JSON.stringify({
+    ...initial, updatedAt: new Date(Date.now() - 30000).toISOString(),
+    maintenance: { active: true, message: 'new notice' }, rollout: { version: '1.0.0', percent: 15 },
+  }))
+  f.files.set(statusKey, { etag: sha(next), body: next })
+  const io = { ...f.io, verifyLiveMac: f.io.verifyManifest, sign: status => ({ ...status, fixtureSigned: true }) }
+  const rollback = approvals => rollbackBatch({ record, scope: ['xm/mac'], io, approvals })
+  f.writes.length = 0
+  await assert.rejects(rollback(), /获批状态/)
+  assert.deepEqual(f.writes, [])
+  f.local('after.json', next)
+  const approval = require('node:child_process').spawnSync(process.execPath,
+    [path.join(__dirname, 'rollback-release.cjs'), 'status-approval', '--site', 'xm', '--file', path.join(f.directory, 'after.json')],
+    { encoding: 'utf8', env: { ROLLBACK_RECORD: f.record() } })
+  assert.equal(approval.status, 0, approval.stderr)
+  const xm = approval.stdout.match(/^ROLLBACK_STATUS_XM = ([a-f0-9]{64})/)[1]
+  await rollback({ xm })
+  const restored = JSON.parse(f.files.get(statusKey).body)
+  assert.equal(restored.maintenance.message, 'new notice')
+  assert.equal(restored.rollout.percent, 15)
+  assert.deepEqual(f.writes, [statusKey, desktop[1], dual])
+})
+
+test('reads both Mac archives and live URLs through the storage adapter, including a stale response', async t => {
+  const { createPublishStorage } = require('./publish-batch-storage.cjs')
+  const f = fixture(t)
+  const env = {
+    ...f.env, R2_ACCOUNT_ID: '1'.repeat(32), R2_BUCKET: 'test', PATH: '',
+    OBJECT_PREFIX: 'xingmang-manager', API_OBJECT_PREFIX: 'xingmang-manager-api',
+  }
+  const store = createPublishStorage(env, () => assert.fail('unexpected CLI invocation'))
+  t.after(() => store.close())
+  const reads = []
+  let stale = false
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const url = new URL(input)
+    assert.equal(url.protocol, 'https:')
+    assert.equal(options.redirect, 'error')
+    assert.ok(options.signal)
+    const key = url.pathname.replace(/^\/xingmang-manager\//, 'xm/')
+    reads.push(key)
+    const bytes = f.files.get(key).body
+    return new Response(stale ? Buffer.concat([bytes, Buffer.from('\n')]) : bytes)
+  })
+  f.io.verifyFeed = store.verifyFeed
+  f.prepare()
+  await f.save()
+  await f.publish()
+  for (const key of [desktop[1], dual]) {
+    assert.ok(reads.includes(archiveKey(key, '1.0.0')))
+    assert.ok(reads.includes(key))
+  }
+  stale = true
+  await assert.rejects(store.verifyFeed(dual, f.files.get(dual).body), /同步/)
+})
+
+test('a skipped platform and an omitted approval cannot be substituted for a root after freeze', async t => {
+  const f = fixture(t)
+  f.prepare()
+  const record = await f.save()
+  await f.publish()
+  const io = { ...f.io, verifyLiveMac: f.io.verifyManifest, sign: () => assert.fail('unexpected signature') }
+  f.writes.length = 0
+  const attempt = () => rollbackBatch({ record, scope: ['xm/mac'], io })
+  const mac = record.roots['xm/mac'].developerId
+  mac.unchanged = true
+  await assert.rejects(attempt, /发布记录不完整/)
+  delete mac.published
+  await assert.rejects(attempt, /发布范围不一致/)
+  assert.deepEqual(f.writes, [])
+})

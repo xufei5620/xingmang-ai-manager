@@ -42,6 +42,7 @@ scripts/prepare-acceleration-bundle.test.cjs
 scripts/probe-acceleration-nodes.test.cjs
 scripts/probe-cli-relay.test.cjs
 scripts/problem-report-stats.test.cjs
+scripts/publish-batch.test.cjs
 scripts/publish-dl-landing.test.cjs
 scripts/publish-workflow-config.test.cjs
 scripts/release-archive-objects.test.cjs

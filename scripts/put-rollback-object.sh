@@ -28,6 +28,10 @@ case "$key" in
   *) reject_object ;;
 esac
 args=(--bucket "$R2_BUCKET" --key "$key" --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com")
+if [[ "$key" == */manifests/* ]] && [ "${4:-}" != existing ]; then
+  object_id=$(node -p 'require("node:crypto").randomUUID()')
+  upload+=(--metadata "object-id=$object_id")
+fi
 # 不把读到的线上清单当作新归档。后续发布只检查已经冻结的副本。
 if [ "${4:-}" != existing ] && aws s3api put-object "${args[@]}" --if-none-match '*' \
     "${upload[@]}" > /dev/null; then

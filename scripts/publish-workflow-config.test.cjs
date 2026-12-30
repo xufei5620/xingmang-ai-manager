@@ -876,8 +876,10 @@ test('archive-only dispatch skips every publication step and every public follow
   assert.deepEqual(archive.permissions, { contents: 'read' })
   assert.deepEqual(archive.concurrency, publishJob.concurrency)
   const guardIndex = stepIndex(publishJob, /Refuse to overwrite a version/)
+  const stamp = publishJob.steps.find(step => step.run === 'node scripts/publish-batch.cjs stamp')
+  assert.equal(stamp.if, "${{ !startsWith(env.PACKAGE_VERSION, '0.') }}")
   const preparation = publishJob.steps.slice(0, guardIndex + 1).filter(step =>
-    step.id !== 'linux-artifacts' && !step.name?.startsWith('Sign the Linux') && !step.name?.startsWith('List what'))
+    step !== stamp && step.id !== 'linux-artifacts' && !step.name?.startsWith('Sign the Linux') && !step.name?.startsWith('List what'))
   assert.deepEqual(archive.steps.slice(0, -1), preparation)
   const save = archive.steps.at(-1)
   assert.equal(save.run, 'node scripts/release-archive.cjs')
@@ -892,6 +894,7 @@ test('archive-only dispatch skips every publication step and every public follow
     assert.equal(evaluateCondition(archive.if, { inputs: { ...inputs, platforms }, needs }), false)
   }
   for (const label of [
+    'Stamp the release batch', 'Bind the rollout', 'Freeze the rollback record', 'Retain the rollback record', 'Publish the frozen batch',
     'Decide how far', 'Sign the release guard', 'Upload the rollout', 'Publish the update manifests',
     'Re-verify the published', 'Re-verify the publisher', 'Tag the commit that shipped',
   ]) {
@@ -3005,6 +3008,7 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
   let concurrent
   let stale
   let storageCalls = 0
+  const archiveIds = new Map()
   function run(command, args) {
     storageCalls++
     const value = flag => args[args.indexOf(flag) + 1]
@@ -3021,7 +3025,7 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
       if (readError === key) return { status: 1, stderr: 'AccessDenied' }
       if (!bucket.has(key)) return { status: 1, stderr: 'An error occurred (NoSuchKey) when calling the GetObject operation' }
       fs.writeFileSync(args.at(-1), bucket.get(key))
-      return { status: 0 }
+      return { status: 0, stdout: JSON.stringify({ Metadata: { 'object-id': archiveIds.get(key) } }) }
     }
     assert.equal(args[1], 'put-object')
     assert.equal(value('--if-none-match'), '*')
@@ -3031,6 +3035,12 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
       return { status: 1, stderr: 'PreconditionFailed' }
     }
     writes.push(key)
+    if (key.endsWith('.yml')) {
+      assert.ok(args.includes('--metadata'), 'frozen manifests must carry the object identity in the conditional PUT')
+      const id = value('--metadata').match(/^object-id=([\w-]+)$/)?.[1]
+      assert.ok(id && ![...archiveIds.values()].includes(id))
+      archiveIds.set(key, id)
+    }
     bucket.set(key, fs.readFileSync(value('--body')))
     return { status: key === lostResponse ? 1 : 0 }
   }
@@ -3087,6 +3097,10 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
   const officialKeys = fs.readdirSync(official).map(name => name === signedMac.name ? signedMac.key : signedMac.prefix + '/' + name)
   assert.deepEqual(writes.filter(key => key.includes('/developer-id/')).sort(), officialKeys.sort())
   assert.ok(summary.includes('xm_developer_id_sha256=' + approved))
+  const evidence = JSON.parse(summary.match(/^ROLLBACK_ARCHIVES=(.+)$/m)[1])
+  for (const { key, signed } of manifests) {
+    assert.deepEqual(evidence[key], { id: archiveIds.get(key), sha256: createHash('sha256').update(signed).digest('hex') })
+  }
   assert.deepEqual(downloads.sort(), [...writes].sort())
   for (const [key, value] of bucket) {
     if (!writes.includes(key)) assert.equal(value, 'live', key)
@@ -3109,6 +3123,11 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
   writes.length = 0
   await archive()
   assert.deepEqual(writes, [])
+  const originalId = archiveIds.get(signedMac.key)
+  archiveIds.delete(signedMac.key)
+  await assert.rejects(archive(), /对象身份/)
+  assert.deepEqual(writes, [])
+  archiveIds.set(signedMac.key, originalId)
   // 正式版和自签版的 DMG 同名。补正式版时，只取它自己的那一份。
   const damaged = signedMac.prefix + '/' + path.basename(intelDmg)
   bucket.delete(damaged)
@@ -3158,7 +3177,10 @@ test('the rollout is written by the publish job itself, after the installers che
   assert.ok(upload > decide && manifest > upload, '放量必须在换清单之前写好、核对过')
   // D85：撤回名单那几项签上发布者签名才传，签名只拿私钥、跟上传同一个条件。
   assert.ok(sign > decide && upload > sign, '算好、签上、再传')
-  assert.equal(signRolloutStep.if, uploadRolloutStep.if)
+  assert.equal(signRolloutStep.if, "${{ steps.rollout.outputs.write == 'true' }}")
+  const batch = stepIndex(publishJob, /Publish the frozen batch/)
+  assert.ok(batch > sign && batch < manifest)
+  assert.equal(publishJob.steps[batch].if, "${{ !startsWith(env.PACKAGE_VERSION, '0.') }}")
   assert.deepEqual(Object.keys(signRolloutStep.env), ['SITES', 'XINGMANG_UPDATE_SIGNING_KEY'])
   assert.match(signRolloutStep.run, /for site in \$SITES; do/)
   assert.match(signRolloutStep.run, /xm\) file="\$RUNNER_TEMP\/rollout-status\.json"/)
@@ -3167,7 +3189,7 @@ test('the rollout is written by the publish job itself, after the installers che
   assert.equal(decideRolloutStep.env.ROLLOUT, '${{ inputs.rollout }}')
   assert.match(decideRolloutStep.run, /node scripts\/release-rollout\.cjs plan --version "\$PACKAGE_VERSION" --rollout "\$ROLLOUT" --site "\$site"/)
   // 只在算出来要改时才上传；上传的只有状态文件，传进各站自己的目录，传完核对客户读到的就是这一份。
-  assert.equal(uploadRolloutStep.if, "${{ steps.rollout.outputs.write == 'true' }}")
+  assert.equal(uploadRolloutStep.if, "${{ steps.rollout.outputs.write == 'true' && startsWith(env.PACKAGE_VERSION, '0.') }}")
   const uploads = commandLines(uploadRolloutStep.run).filter((line) => /aws s3 cp/.test(line))
   assert.equal(uploads.length, 1)
   assert.match(uploadRolloutStep.run, /"s3:\/\/\$R2_BUCKET\/\$prefix\/service-status\.json"/)

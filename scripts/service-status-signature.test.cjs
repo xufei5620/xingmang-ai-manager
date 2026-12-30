@@ -210,14 +210,29 @@ test('every job that uploads the status file signs exactly that file first', () 
               assert.equal(signStep.env.SITES, '${{ steps.feed.outputs.sites }}')
               assert.equal(step.env.SITES, signStep.env.SITES)
               assert.equal(steps[index - 1], signStep, 'nothing can rewrite a signed rollout before upload')
+              // 同一处签名覆盖两条互斥的上传路径。批次须先核对原件并保留冻结记录。
+              assert.equal(signStep.if, "${{ steps.rollout.outputs.write == 'true' }}")
+              assert.equal(step.if, "${{ steps.rollout.outputs.write == 'true' && startsWith(env.PACKAGE_VERSION, '0.') }}")
+              const [freeze, save, batch] = steps.slice(index + 1, index + 4)
+              assert.equal(freeze.run, 'node scripts/publish-batch.cjs freeze')
+              assert.match(save.uses, /^actions\/upload-artifact@/)
+              assert.equal(batch.run, 'node scripts/publish-batch.cjs publish')
+              for (const part of [freeze, save, batch]) {
+                assert.equal(part.if, "${{ !startsWith(env.PACKAGE_VERSION, '0.') }}")
+                assert.equal(part.env?.XINGMANG_UPDATE_SIGNING_KEY, undefined)
+              }
+              assert.equal(batch.env.SITES, signStep.env.SITES)
+              assert.equal(freeze.env.SITES, signStep.env.SITES)
+              const decide = steps.find(candidate => candidate.id === 'rollout')
+              assert.match(decide.run, /if \[\[ "\$PACKAGE_VERSION" != 0\.\* \]\]; then write=true; fi\s+echo "write=\$write"/)
               assert.match(signStep.run, /for site in \$SITES; do/)
               assert.match(run, /for site in \$SITES; do/)
               assert.match(run, /xm\) prefix=\$OBJECT_PREFIX; .*suffix='' ;;/)
               assert.match(run, /api\) prefix=\$API_OBJECT_PREFIX; .*suffix=-api ;;/)
             } else {
               assert.deepEqual(Object.keys(signStep.env), ['XINGMANG_UPDATE_SIGNING_KEY'])
+              assert.equal(signStep.if, step.if)
             }
-            assert.equal(signStep.if, step.if)
           } else {
             const lines = run.split('\n')
             const signLine = lines.findIndex((line) => line.includes('service-status-signature.cjs sign'))
