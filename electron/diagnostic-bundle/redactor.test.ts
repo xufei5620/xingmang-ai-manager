@@ -159,6 +159,50 @@ describe('outgoing diagnostic text', () => {
       expect(scrub.isClean(visible)).toBe(true)
     })
 
+    it('preserves third-party paths that happen to contain site names but still masks private values', () => {
+      const host = site === 'xm' ? 'docs-sub.solov.cc' : 'docs-new.solov.cc'
+      const paths = [host, other.feed, other.realm, site === 'xm' ? 'sub2api' : 'new-api', site === 'xm' ? 'solov-api' : 'solov']
+      for (const path of paths) {
+        const url = 'https://third.example:9443/tools/' + path + '/status'
+        expect(scrub.text(url)).toBe(url)
+        expect(scrub.isClean(url)).toBe(true)
+        expect(scrub.value({ link: url })).toEqual({ link: url })
+        expect(scrub.text(url + '/samplePrefix?mode=private')).toBe(redactor.text(url + '/samplePrefix?mode=private'))
+        expect(scrub.isClean(url + '/samplePrefix')).toBe(false)
+        expect(scrub.text(url + ' ' + path)).toBe(url + ' [REDACTED]')
+      }
+      fc.assert(fc.property(fc.integer({ min: 1, max: 65535 }), fc.constantFrom(...paths), (port, path) => {
+        const url = 'https://other.example:' + port + '/' + path + '/guide/manager'
+        const raw = url + '?id=samplePrefix'
+        expect(scrub.text(raw)).toBe(url + '?[REDACTED]')
+        expect(scrub.isClean(raw)).toBe(false)
+      }))
+    })
+
+    it('conceals the whole alternate download link even when a privacy rule overlaps it', () => {
+      const alternate = site === 'xm' ? 'api' : 'xm'
+      for (const collision of [{ identityNames: ['docs'] }, { identityNames: ['guide'] }, { secrets: ['manager'] }, { secrets: ['solov'] }]) {
+        const guarded = createBundleRedactor({ ...context, packageSite: site, ...collision })
+        for (const link of [appReleaseDownloadUrlFor(alternate), claudeDesktopOfflinePackagesUrlFor(alternate)]) {
+          const error = '下载失败 ' + link + ' ENOTFOUND'
+          expect(guarded.text(error)).toBe('下载失败 [REDACTED] ENOTFOUND')
+          expect(guarded.value({ error })).toEqual({ error: '下载失败 [REDACTED] ENOTFOUND' })
+          expect(guarded.isClean(error)).toBe(false)
+          expect(guarded.text(encodeURIComponent(link))).toBe('[REDACTED]')
+          expect(guarded.text(link.slice('https://'.length))).toBe('[REDACTED]')
+        }
+      }
+    })
+
+    it('applies privacy rules to whole fields before masking alternate addresses', () => {
+      const download = appReleaseDownloadUrlFor(site === 'xm' ? 'api' : 'xm')
+      const whole = 'fixture before ' + download + ' fixture after'
+      expect(createBundleRedactor({ ...context, packageSite: site, secrets: [whole] }).text(whole)).toBe('[REDACTED]')
+      const url = 'https://' + new URL(download).hostname + ':fixture-pass@third.example/file'
+      expect(scrub.text(url)).toBe('https://[REDACTED]@third.example/file')
+      expect(scrub.isClean(url)).toBe(false)
+    })
+
     it('removes the other account realm from log records with random account numbers', () => {
       fc.assert(fc.property(fc.integer({ min: 1, max: 999_999 }), (n) => {
         const output = scrub.value({ owner: other.realm + ':' + n, attempts: n })
