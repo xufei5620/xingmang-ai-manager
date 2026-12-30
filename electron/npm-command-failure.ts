@@ -1,7 +1,7 @@
 // npm 命令没成功时，从命令运行器的错误里挑出给客户看的那句（#1070 第 2 步从 system-service.ts 原样搬来）。
 // 装和卸载都用。npm-failure-reasons.ts 要进渲染层、碰不得 command-runner，所以这几个单放在这里。
 import { CommandRunnerError, redactCommandText } from './command-runner'
-import { npmDownloadTimedOutReason, npmFailureReasonFor } from './npm-failure-reasons'
+import { npmDownloadTimedOutReason, npmFailureReasonFor, type NpmFailureReason } from './npm-failure-reasons'
 
 /**
  * 总时长到点和下载卡住被掐，对客户是一回事，都说这一句（渲染层按「超时」归成「下载超时」）。以前写的是
@@ -38,13 +38,38 @@ export function describeNpmCommandFailure(error: unknown): string {
   return highlights ? `${error.message}（${highlights}）` : error.message
 }
 
+// Windows 上 npm 解压到缓存或暂存目录时也会被拦住。重新下载解决不了本机拒绝启动、
+// 文件被占用或无法写入，Mac 和 Linux 仍可换到下一份新暂存目录重试。
+export function npmInstallBlockReason(error: unknown, parsed: NpmFailureReason, platform: NodeJS.Platform): NpmFailureReason | null {
+  if (platform !== 'win32') return null
+  let code = parsed.code
+  if (error instanceof CommandRunnerError) {
+    if (error.code === 'UNSAFE_COMMAND') {
+      return { kind: 'machine', code: error.code, reason: '本机安全检查已阻止安装程序运行', nextStep: '请检查 Node.js 的安装位置和运行权限后重试。' }
+    }
+    if (error.code === 'SPAWN_FAILED' || error.code === 'INVALID_COMMAND') {
+      return { kind: 'machine', code: error.code, reason: '本机无法启动安装程序', nextStep: '请检查 Node.js 能否正常运行后重试。' }
+    }
+    if (error.code !== 'EXIT_NON_ZERO') return null
+  } else if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') {
+    // npm 把系统错误码写在 stderr，直接操作文件的错误则可能只在 code 上有这一项。
+    code = error.code
+  }
+  if (code === 'EACCES' || code === 'EPERM' || code === 'EBUSY' || code === 'ETXTBSY') return npmFailureReasonFor(code)
+  if (code === 'EROFS') {
+    return { kind: 'machine', code, reason: '安装位置为只读，无法写入文件', nextStep: '请检查所在磁盘是否可写后重试。' }
+  }
+  return null
+}
+
 /**
  * 换一个 npm 源，换的只是从哪儿下，换不了这台电脑（#1057 第 5a 条）。以前哪一步失败都记成
  * 「这个源不行」，换下一个源从头再下一遍（最长 30 分钟），下面两种最后报的还是同一个错：
  * - 盘满了（ENOSPC）：这一轮下的东西删掉以后，下一个源要写的还是那么多，哪一步报的都一样。
  * - 往正在用的工具目录里写的那一步，文件被占用或者没有权限（EBUSY、ETXTBSY、EPERM、EACCES）：
  *   下一个源写的还是那个目录，开着的工具也还开着。
- * 写进暂存目录（管理员身份、macOS、Linux）时撞上的占用不算：开着的工具用的是正在用的那份，
+ * Windows 的启动和写入限制由 npmInstallBlockReason 单独判断。macOS 和 Linux 写进暂存目录
+ * 时撞上的占用不算：开着的工具用的是正在用的那份，
  * 不是这份；每个源都新建一份暂存目录，换个源照旧可能就过去了。
  * 先把正在用的工具目录复制进暂存目录的那一步不用这里判：它跟源无关，安装流程见它失败就停（#1157 第 14 条）。
  */

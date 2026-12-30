@@ -91,10 +91,26 @@ function classifyFailureText(text: string): FirstRunInstallFailure {
   }
   if (/\bENOSPC\b|空间不足/.test(text)) return { restart: false, kind: 'disk-space' }
   if (text.trim() === '安装文件被安全软件拦截') return { restart: false, kind: 'antivirus-or-permission' }
+  // 本机启动失败不能断定是哪一个程序拦下的。只给固定的检查建议，不回显命令、临时路径或上一个源的错误。
+  if (text.includes('本机无法启动 Git 安装程序')) {
+    return { restart: false, kind: 'unknown', message: '无法启动 Git 安装程序，请检查安全软件的拦截记录或联系电脑管理员。' }
+  }
+  if (text.includes('Git 安装程序未能完成安装')) {
+    return { restart: false, kind: 'unknown', message: 'Git 安装程序未能完成安装，请检查安装目录权限后重试。' }
+  }
+  if (text.includes('本机无法读取 Git 安装包')) {
+    return { restart: false, kind: 'unknown', message: '无法确认 Git 安装包是否完整，请检查文件权限后重试。' }
+  }
+  if (text.includes('本机安全检查已阻止安装程序运行')) {
+    return { restart: false, kind: 'unknown', message: '本机安全检查已阻止安装程序运行，请检查运行环境的安装位置和权限。' }
+  }
+  if (text.includes('本机无法启动安装程序')) {
+    return { restart: false, kind: 'unknown', message: '无法启动安装程序，请检查运行权限和安全软件的拦截记录后重试。' }
+  }
   const check = classifyLocalInstallCheckFailure(text)
   if (check) return { restart: false, kind: check }
   if (/\b(?:EBUSY|ETXTBSY)\b|文件被占用/.test(text)) return { restart: false, kind: 'file-busy' }
-  if (/\b(?:EPERM|EACCES)\b|拒绝访问/.test(text)) return { restart: false, kind: 'file-access' }
+  if (/\b(?:EPERM|EACCES|EROFS)\b|拒绝访问|本机无法写入 Git 安装包|本机无法创建临时文件夹/.test(text)) return { restart: false, kind: 'file-access' }
   if (/未找到可用的 Node\.js/.test(text)) return { restart: false, kind: 'unknown', message: '未检测到可用的运行环境，请重试。' }
   if (text === '安装后仍未检测到工具') return { restart: false, kind: 'unknown', message: '安装后仍未检测到工具，请重试。' }
   // 证书校验发生在获取安装包之前，不能说安装包已损坏或已清理。

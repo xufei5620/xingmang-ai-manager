@@ -531,22 +531,22 @@ describe('auto install wording', () => {
     }
   })
 
-  it('names the retry button and the likely cause after a failed auto install', () => {
+  it('names the retry button without guessing what happened at a Windows consent prompt', () => {
     const message = previousAutoInstallFailureMessage('win32')
-    expect(message).toContain('授权窗口')
+    expect(message).not.toMatch(/授权窗口|「是」|取消/)
     expect(message).toContain('「重新安装」')
   })
 
   it('names the suggested older version, not a new one, when the install that failed was a rollback', () => {
     // D11：同一页上一句已经说「建议回退的 X 版」，这句不能再说「新版本」。
     expect(previousAutoInstallFailureMessage('win32', '0.2.22'))
-      .toBe('建议回退的 0.2.22 版上次安装失败：Windows 授权窗口被关闭，或安装程序未能启动。请点击「重新安装」重试，授权窗口弹出时请点击「是」。')
+      .toBe('建议回退的 0.2.22 版上次未能安装完成。请点击「重新安装」重试。')
     for (const platform of ['darwin', 'linux'] as const) {
       expect(previousAutoInstallFailureMessage(platform, '0.2.22')).toBe('建议回退的 0.2.22 版上次安装失败，安装程序未能启动。请点击「重新安装」重试。')
     }
     // 平时更新、读不到版本号时照旧。
     expect(previousAutoInstallFailureMessage('win32'))
-      .toBe('新版本上次安装失败：Windows 授权窗口被关闭，或安装程序未能启动。请点击「重新安装」重试，授权窗口弹出时请点击「是」。')
+      .toBe('新版本上次未能安装完成。请点击「重新安装」重试。')
     expect(previousAutoInstallFailureMessage('darwin', null)).toBe('新版本上次安装失败，安装程序未能启动。请点击「重新安装」重试。')
     expect(previousAutoInstallFailureMessage('linux', '')).toBe(previousAutoInstallFailureMessage('linux'))
   })

@@ -80,6 +80,7 @@ import {
   isMachineBoundNpmFailure,
   isNpmExitFailure,
   npmDownloadTimedOutMessage,
+  npmInstallBlockReason,
 } from './npm-command-failure'
 import { npmErrorCodesClause } from './npm-failure-reasons'
 import { noteCliFailureStage } from './usage-stats'
@@ -1843,6 +1844,8 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
         cancellation?.throwIfCancelled()
         const raw = describeNpmCommandFailure(error)
         const reason = npmSourceFailure(redactCommandText(raw), { commandFailed: isNpmExitFailure(error) })
+        const blocked = npmInstallBlockReason(error, reason, platform)
+        if (blocked) throw new Error(npmFailureSentence(`${definition.name} 安装失败：`, [{ reason: blocked }]), { cause: error })
         // 这一步只走官方源，换镜像绕不过去；连不上时说清这一点和下一步（#1057 第5b条）。加速已经开着、
         // 或者这个平台没有加速（Linux）时，叫人开加速没用，改说换个网络。
         if (reason.kind === 'network') {
@@ -2087,20 +2090,31 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
           const label = registry === npmMirrorRegistry ? '国内 npm 镜像' : 'npm 官方源'
           const redacted = redactCommandText(detail).replace(/\s+/g, ' ').trim().slice(0, 300) || '安装失败'
           installErrors.push(`${label}：${redacted}`)
-          installFailures.push({ label, reason: npmSourceFailure(redacted, { commandFailed: isNpmExitFailure(error) }) })
+          const reason = npmSourceFailure(redacted, { commandFailed: isNpmExitFailure(error) })
+          const blocked = npmInstallBlockReason(error, reason, platform)
+          installFailures.push({ label, reason })
           // 这个源下了一半的东西先删掉再换源：下载最长能等 30 分钟，留到整次安装结束才删，
           // 盘快满时下一个源更容易写不下。删不掉就算了，结束时 finally 还会整个再删一次。
           await fs.promises.rm(attemptRoot, { recursive: true, force: true }).catch(() => undefined)
           // 复制正在用的工具目录这一步跟从哪个源下的无关，换个源下完还是复制同一份、撞上同一个错（多半是
           // 没有权限读，#1157 第 14 条），所以这一步怎么失败的都不换源。
-          if (copyingFolderInUse || isMachineBoundNpmFailure(detail, writingFolderInUse)) {
+          if (blocked || copyingFolderInUse || isMachineBoundNpmFailure(detail, writingFolderInUse)) {
             runtimeLog?.log(
               'warn',
               'install',
               'cli.install.machine-bound-failure',
-              `${definition.name} 写不进本机（盘满、文件被占用或没有权限），换 npm 源也一样，不再换源`,
+              `${definition.name} 在本机无法运行安装程序或写入文件，不再换 npm 源`,
               { provider, registry, writingFolderInUse, copyingFolderInUse },
             )
+            // 暂存目录、下载缓存写不进去，不能怪正在运行的旧版占着文件。
+            // 上一个源的网络错误只留在日志里，不能盖过真正拦住安装的本机原因。
+            if (blocked) {
+              const message = npmFailureSentence(`${definition.name} 安装失败：`, [{ reason: blocked }])
+              const occupied = writingFolderInUse || copyingFolderInUse
+                ? await describeOccupiedCliFailure(provider, blocked.code, blocked.code ?? '', occupancyProbeRoot, updatingExistingInstall ? '更新' : '安装')
+                : null
+              throw new Error(occupied ?? message, { cause: new Error(installErrors.join('；')) })
+            }
             break
           }
         }

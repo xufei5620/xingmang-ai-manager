@@ -473,7 +473,7 @@ export function quitInstallPrompt(version: string | null, installMethod: UpdateI
 export function previousAutoInstallFailureMessage(platform: NodeJS.Platform, rollbackVersion?: string | null): string {
   const subject = rollbackVersion ? `建议回退的 ${rollbackVersion} 版` : '新版本'
   return platform === 'win32'
-    ? `${subject}上次安装失败：Windows 授权窗口被关闭，或安装程序未能启动。请点击「重新安装」重试，授权窗口弹出时请点击「是」。`
+    ? `${subject}上次未能安装完成。请点击「重新安装」重试。`
     : `${subject}上次安装失败，安装程序未能启动。请点击「重新安装」重试。`
 }
 
