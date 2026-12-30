@@ -168,6 +168,8 @@ function statusAtLaunch(history: History, launched: number): Status {
     const atLaunch = history.earlier.find(change => launched >= change.oldAt)
     if (!atLaunch || (atLaunch.oldAt !== 0 && launched < atLaunch.newAt)) return 'unknown'
     if (atLaunch.effectiveFingerprint !== history.effectiveFingerprint) return 'outdated'
+    // 改回首次读到的设置，也无法确认更早启动的窗口当时用的就是它。
+    if (launched < atLaunch.newAt) return 'unknown'
   }
   // 官方登录可以在原窗口内切换。时间只能说明窗口开得早，不能证明它还在用旧账号。
   return history.loginChangedAt && launched < history.loginChangedAt ? 'unknown' : 'current'
