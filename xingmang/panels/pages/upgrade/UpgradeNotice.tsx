@@ -17,6 +17,7 @@ interface UpgradeNoticeProps {
 const arrowHeight = 73
 /** 箭头是转了 45 度的小方块，尖在它的正中间。 */
 const arrowHalf = 7
+const rowGap = 16
 
 export function describeKept(toolCount: number | undefined, hasApiKey: boolean): string {
   const tools = toolCount ? `${toolCount} 个 AI 工具` : 'AI 工具'
@@ -30,11 +31,11 @@ export function describeKept(toolCount: number | undefined, hasApiKey: boolean):
 export function placeNotice(anchor: { right: number; top: number; height: number }, rootHeight: number): { left: number; bottom: number; arrow: number } {
   const middle = rootHeight - anchor.top - anchor.height / 2
   const bottom = Math.max(8, Math.round(middle - arrowHeight))
-  return { left: Math.round(anchor.right + 16), bottom, arrow: Math.round(middle - bottom) - arrowHalf }
+  return { left: Math.round(anchor.right + rowGap), bottom, arrow: Math.round(middle - bottom) - arrowHalf }
 }
 
 function placementStyle({ left, bottom, arrow }: ReturnType<typeof placeNotice>): CSSProperties {
-  return { left, bottom, '--upgrade-arrow': `${arrow}px` } as CSSProperties
+  return { '--upgrade-left': `${left}px`, '--upgrade-gap': `${rowGap}px`, bottom, '--upgrade-arrow': `${arrow}px` } as CSSProperties
 }
 
 /** 老客户升级后第一次打开，告诉他原来的安装配置在哪。只出现一次，不抢正在打字的光标，也不拦后面的画面。 */

@@ -280,21 +280,69 @@ export default function register({ check, open }) {
       await page.setViewportSize(viewport)
       await open('旧版升级1_提示安装配置的新位置')
       await notice.waitFor()
+      await notice.evaluate((element) => Promise.all(element.getAnimations().map((animation) => animation.finished)))
       const box = await notice.boundingBox()
       const row = await page.locator('.xm-nav-item.minor').boundingBox()
       assert.ok(box.x >= row.x + row.width, 'the notice must not cover the row it points at')
       assert.ok(box.y >= 0 && box.y + box.height <= viewport.height, 'the notice must stay inside the window')
-      // 量画出来的箭头，不按提示的底边推算：矮窗口里箭头会自己往下跟。
-      const arrow = await notice.evaluate((element) => {
-        const style = getComputedStyle(element, '::before')
-        return Number.parseFloat(style.bottom) + Number.parseFloat(style.height) / 2
+      const icon = await page.locator('.xm-nav-item.minor > svg').boundingBox()
+      // 伪元素命中的是卡片本身。先在卡片左边扫过箭头，再沿中线找到尖端，不能只读样式里的底距。
+      const tip = await notice.evaluate((element) => {
+        const { left, top, bottom } = element.getBoundingClientRect()
+        const arrow = getComputedStyle(element, '::before')
+        if (Number(arrow.opacity) === 0 || arrow.backgroundColor !== getComputedStyle(element).backgroundColor) return null
+        const hits = []
+        for (let y = top + 0.5; y < bottom; y++) {
+          if (document.elementFromPoint(left - 7, y) === element) hits.push(y)
+        }
+        if (!hits.length) return null
+        const y = (hits[0] + hits.at(-1)) / 2
+        let reach = 0
+        while (reach < 12 && document.elementFromPoint(left - reach - 1, y) === element) reach++
+        return { y, reach }
       })
-      assert.ok(Math.abs((box.y + box.height - arrow) - (row.y + row.height / 2)) <= 1.5, 'the arrow must point at the middle of the row')
-      assert.ok(arrow - 7 >= 18, 'the arrow must stay on the straight part of the edge')
+      assert.notEqual(tip, null, 'the arrow tip must be visible outside the notice')
+      assert.ok(Math.abs(tip.reach - 7 * Math.SQRT2) <= 1.5, 'the rotated square must meet the left edge at its centre')
+      assert.ok(Math.abs(tip.y - (icon.y + icon.height / 2)) <= 1.5, 'the arrow must point at the middle of the icon')
+      assert.ok(Math.abs(tip.y - (row.y + row.height / 2)) <= 1.5, 'the arrow must point at the middle of the row')
+      assert.ok(box.y + box.height - tip.y - 7 >= 18, 'the arrow must stay on the straight part of the edge')
       assert.equal(await notice.evaluate((element) => element.contains(document.activeElement)), false)
+      await page.keyboard.press('Control+k')
+      await page.getByRole('dialog').waitFor()
     }
-    await page.keyboard.press('Control+k')
-    await page.getByRole('dialog').waitFor()
+  })
+
+  check('the upgrade notice leaves the right edge of the agents row clickable throughout sidebar expansion', async (page) => {
+    await page.emulateMedia({ reducedMotion: 'no-preference' })
+    await page.setViewportSize({ width: 1179, height: 560 })
+    await open('旧版升级1_提示安装配置的新位置', '.upgrade-notice')
+    const sidebar = page.locator('.xm-sidebar')
+    await page.locator('.upgrade-notice').evaluate((element) => Promise.all(element.getAnimations().map((animation) => animation.finished)))
+    // 侧栏和主面板同步滑动。只快进侧栏会把它移到主面板下面，测到别的遮挡。
+    await sidebar.evaluate((element) => {
+      element.addEventListener('transitionrun', function sample(event) {
+        if (event.target !== element || event.propertyName !== 'width') return
+        element.removeEventListener('transitionrun', sample)
+        const row = element.querySelector('.xm-nav-item.minor')
+        const slides = [
+          element.getAnimations().find((animation) => animation.transitionProperty === 'width'),
+          document.querySelector('.xm-main').getAnimations().find((animation) => animation.transitionProperty === 'left'),
+        ]
+        const missed = []
+        for (const fraction of [0.1, 0.25, 0.5, 0.75, 0.95]) {
+          for (const slide of slides) slide.currentTime = slide.effect.getTiming().duration * fraction
+          const { right, top, height } = row.getBoundingClientRect()
+          for (const y of [top + 8, top + height / 2, top + height - 8]) {
+            const hit = document.elementFromPoint(right - 8, y)
+            if (!row.contains(hit)) missed.push([fraction, y, hit?.className])
+          }
+        }
+        window.blockedAgentsRow = missed
+      })
+    })
+    await page.setViewportSize({ width: 1180, height: 560 })
+    await page.waitForFunction(() => window.blockedAgentsRow)
+    assert.deepEqual(await page.evaluate(() => window.blockedAgentsRow), [])
   })
 
   check('short windows keep the home composer and both upgrade actions reachable', async (page) => {

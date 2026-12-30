@@ -2438,6 +2438,26 @@ export default function register({ check, open, visit }) {
     assert.equal(await settings(page).getByText('素材文件夹').count(), 0)
   })
 
+  check('a works folder toast closes the account menu before opening settings by mouse or keyboard', async (page) => {
+    for (const byKeyboard of [false, true]) {
+      await openHost(page, { domains: ['deviceData', 'settings', 'storage'], folder: { state: 'missing', displayLocation: null } })
+      const action = page.locator('.xm-toast', { hasText: '尚未设置素材文件夹' }).getByRole('button', { name: '设置' })
+      await action.waitFor()
+      await openAccountMenu(page)
+      const menu = page.getByRole('menu', { name: '账号', exact: true, includeHidden: true })
+      await menu.waitFor()
+      if (byKeyboard) await action.press('Enter')
+      else await action.click()
+      const dialog = settings(page)
+      await dialog.getByRole('button', { name: '选择位置' }).waitFor()
+      assert.equal(await menu.count(), 0)
+      assert.ok(await dialog.evaluate((element) => element.contains(document.activeElement)))
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'detached' })
+      assert.equal(await menu.count(), 0)
+    }
+  })
+
   check('a works folder that cannot be found is said once for each account and leads to its settings', async (page) => {
     const toast = page.locator('.xm-toast', { hasText: '未找到素材文件夹' })
     const signIn = (userId, sessionRevision) => page.evaluate(([user, revision]) => window.fakeHost.emit('account', {
