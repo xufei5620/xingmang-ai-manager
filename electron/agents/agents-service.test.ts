@@ -90,6 +90,7 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
     homeDirectory: '/home/x',
     launchChoiceDirectory: '',
     confirmAnotherAccount: async () => 'cancel',
+    readWorkBuddyOwnModels: async () => [],
     async inspectExternalClient(tool) {
       const statuses = await handlers['external-clients:scan']([], { isDestroyed: () => false, send: vi.fn() })
       return (statuses as import('../external-client-contract').ExternalClientStatus[]).find(entry => entry.tool === tool)!
@@ -1590,6 +1591,49 @@ describe('agents service', () => {
       expect(app.run).toHaveBeenCalledWith('config:switch-account-source', ['claude', 'account', true], expect.anything())
       expect(calls.lastIndexOf('config:get')).toBeGreaterThan(calls.indexOf('config:switch-account-source'))
       expect(app.notices()).toEqual(['已打开 Claude Code'])
+    })
+
+    it.each([
+      ['another offered model', [selectedModel, 'gpt-5.4'], selectedModel],
+      ['nothing when no other model is offered', ['gpt-5.4'], null],
+    ] as const)('connects WorkBuddy without replacing the customer\'s own model of the same name: %s', async (_name, offered, added) => {
+      const external = externalFixture()
+      onTestFinished(removeTemporaryDirectories)
+      const client = external.runtimeStatuses.find(({ tool }) => tool === 'workbuddy')!
+      Object.assign(client, { installed: true, workBuddyEditions: ['domestic', 'overseas'] })
+      const [domestic, overseas] = ['.workbuddy', '.workbuddy-ai'].map(name => path.join(external.userHome, name, 'models.json'))
+      const own = { id: 'gpt-5.4', name: '我的模型', vendor: 'Custom', url: 'https://own.example/v1/chat/completions', apiKey: 'sk-own', extra: 1 }
+      const before = JSON.stringify([own])
+      fs.mkdirSync(path.dirname(overseas), { recursive: true })
+      fs.writeFileSync(overseas, before)
+      const app = createFixture({
+        'config:get': () => {
+          const empty = { hasApiKey: false, matchesRelay: false, model: '' }
+          return { providers: { codex: { hasApiKey: true, matchesRelay: true, configurationOwnership: 'account', model: 'gpt-5.4' }, claude: empty, grok: empty } }
+        },
+        'external-clients:scan': () => external.service.scanExternalClients(true),
+        'models:list-configured': () => [...offered],
+        'config:configure-external-tool': ([tool, input]) => {
+          const { model, automatic } = input as { model: string; automatic?: true }
+          return external.service.configureExternalTool(tool as 'workbuddy', { apiKey: selectedKey, model }, undefined, 'configured', { automatic })
+        },
+      }, undefined, { readWorkBuddyOwnModels: external.service.readWorkBuddyOwnModels })
+      onTestFinished(() => app.service.dispose())
+      await app.ready()
+      await vi.waitFor(async () => expect(await app.statusOf('workbuddy')).toMatchObject({ kind: 'installed' }))
+      expect(await app.service.setSource({ toolId: 'workbuddy', source: 'account' })).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(app.notices()).toHaveLength(1))
+      if (added) {
+        expect(app.notices()[0]).toContain(added)
+        expect(app.notices()[0]).toContain('原有的 gpt-5.4 未改动')
+        const saved = JSON.parse(fs.readFileSync(overseas, 'utf8'))
+        expect(saved).toEqual([own, expect.objectContaining({ id: added, apiKey: selectedKey })])
+        expect(JSON.parse(fs.readFileSync(domestic, 'utf8'))).toEqual([expect.objectContaining({ id: added, apiKey: selectedKey })])
+      } else {
+        expect(app.notices()[0]).toContain('同名的模型')
+        expect(fs.readFileSync(overseas, 'utf8')).toBe(before)
+        expect(fs.existsSync(domestic)).toBe(false)
+      }
     })
 
     it.each(['workbuddy', 'claude-desktop'] as const)('reconnects %s with the current account and its existing model before opening', async toolId => {

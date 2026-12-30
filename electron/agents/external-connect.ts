@@ -13,6 +13,8 @@ export interface ExternalConnectPorts {
   /** 替 Claude Code 签的那把叫什么、在哪个分组。 */
   claudeKey(): Promise<{ readonly name: string; readonly group: string } | null>
   listModels(credential: ExternalConnectCredential): Promise<readonly string[]>
+  /** 客户在 WorkBuddy 里自己加的型号名。读不出来要抛错，不能给空的。 */
+  ownModels(): Promise<readonly string[]>
   readonly onlyIfAnotherAccount?: boolean
   configure(tool: ActiveExternalToolId, input: { credential: ExternalConnectCredential; model: string; automatic?: true }): Promise<ExternalClientConfigResult | void>
 }
@@ -21,7 +23,13 @@ export type ExternalConnectCredential =
   | { readonly kind: 'configured'; readonly provider: ActiveProviderId }
   | { readonly kind: 'account'; readonly keyId: number }
 
-export type ExternalConnectOutcome = 'connected' | 'no-key' | 'no-model' | 'stale' | Pick<ExternalClientConfigResult, 'model' | 'restartRequired'>
+/** kept 是客户自己那条同名型号，added 是避开它以后另加的。 */
+export interface ExternalModelAdded {
+  readonly added: string
+  readonly kept: string
+}
+
+export type ExternalConnectOutcome = 'connected' | 'no-key' | 'no-model' | 'name-taken' | 'stale' | ExternalModelAdded | Pick<ExternalClientConfigResult, 'model' | 'restartRequired'>
 
 type ClientKey = Pick<AccountKey, 'id' | 'group' | 'name'>
 type Providers = AppConfigSummary['providers']
@@ -120,6 +128,17 @@ export async function connectExternalClient(
     ? resolveDefaultCliModel('codex', listed.filter(isCliModelName))
     : pickExternalModel(tool, choice.model, listed))
   if (!model) return 'no-model'
+  // 自动连的那一次，碰到同名的由写入那一步整笔不写。客户点「连接」时写入会按名字替换，所以在这里先避开。
+  if (tool === 'workbuddy' && !automatic && !existingModel) {
+    const own = new Set(await ports.ownModels())
+    if (!isCurrent()) return 'stale'
+    if (own.has(model)) {
+      const other = resolveDefaultCliModel('codex', listed.filter(id => isCliModelName(id) && !own.has(id)))
+      if (!other) return 'name-taken'
+      await ports.configure(tool, { credential: choice.credential, model: other })
+      return { added: other, kept: model }
+    }
+  }
   await ports.configure(tool, { credential: choice.credential, model, ...(automatic ? { automatic: true as const } : {}) })
   return 'connected'
 }

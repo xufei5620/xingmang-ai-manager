@@ -388,6 +388,22 @@ export function combineWorkBuddyInspections<T extends ExternalClientConnectionSt
   }
 }
 
+/**
+ * WorkBuddy 里不是星芒加的型号名，两版都装着就合在一起。models.json 按名字认条目，写一条同名的就把客户那条换掉了，
+ * 所以替客户挑型号以前先看一眼。任何一份读不出来都抛错：不知道会盖掉什么就不写。
+ */
+export function listWorkBuddyOwnModels(platform: ExternalToolPlatform, rootsInput: ExternalToolPathRoots): string[] {
+  const names = new Set<string>()
+  for (const roots of workBuddyEditionRoots(rootsInput)) {
+    const content = readSafeUtf8FileSync(externalToolConfigPath('workbuddy', platform, roots), '外部客户端配置', MAX_EXTERNAL_CONFIG_BYTES)
+    if (content === null) continue
+    for (const entry of workBuddyModels(parseConfig('workbuddy', content))) {
+      if (!pointsAtRelay(entry.url)) names.add(String(entry.id))
+    }
+  }
+  return [...names]
+}
+
 function inspectExternalTool(
   tool: 'workbuddy' | 'opencode',
   platform: ExternalToolPlatform,

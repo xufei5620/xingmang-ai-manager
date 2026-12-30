@@ -54,6 +54,7 @@ import {
   followExternalToolKey,
   followExternalToolRoute,
   inspectExternalToolConnection,
+  listWorkBuddyOwnModels,
   resolveExternalToolProbeCredential,
   saveExternalToolConfig,
   switchWorkBuddyAccount,
@@ -508,6 +509,13 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     const attempt = captureExternalRouteAttempt()
     const client = await describeExternalClient(await externalClientRuntime.scanOne(tool))
     return (await markOtherAccounts([client], attempt))[0]
+  }
+
+  /** 1.0 点「连接」以前现读：客户在 WorkBuddy 里自己加的型号叫什么。只给名字，不给地址和密钥。 */
+  async function readWorkBuddyOwnModels(): Promise<string[]> {
+    const status = await externalClientRuntime.scanOne('workbuddy')
+    if (status.detectionError) throw new Error('暂时未能确认 WorkBuddy 的安装位置，请重新检测')
+    return listWorkBuddyOwnModels(platform === 'win32' || platform === 'darwin' ? platform : 'linux', externalToolRoots(status))
   }
 
   /**
@@ -1576,6 +1584,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
   return {
     scanExternalClients,
     scanExternalClient,
+    readWorkBuddyOwnModels,
     cachedExternalClients,
     getLastExternalClients,
     installExternalClient,

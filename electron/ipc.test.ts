@@ -149,6 +149,7 @@ function serviceStub(): SystemService {
     configureExternalTool: vi.fn() as never,
     scanExternalClients: vi.fn(async () => []),
     scanExternalClient: vi.fn(),
+    readWorkBuddyOwnModels: vi.fn(async () => []),
     cachedExternalClients: vi.fn(async () => []),
     getLastExternalClients: vi.fn(() => null),
     checkExternalClientConnection: vi.fn() as never,

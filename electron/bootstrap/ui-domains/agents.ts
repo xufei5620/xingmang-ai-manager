@@ -80,6 +80,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
     homeDirectory: hostOptions.providerRoots?.userHome ?? os.homedir(),
     launchChoiceDirectory: path.join(environment.userDataDirectory, 'tool-launch-choices'),
     inspectExternalClient: tool => systemService.scanExternalClient(tool),
+    readWorkBuddyOwnModels: () => systemService.readWorkBuddyOwnModels(),
     operations,
     system: {
       scan: (force) => systemService.scanSystem(force),

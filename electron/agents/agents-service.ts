@@ -70,6 +70,8 @@ export interface AgentsServiceDependencies {
   readonly homeDirectory: string
   readonly launchChoiceDirectory: string
   inspectExternalClient(tool: ActiveExternalToolId): Promise<ExternalClientStatus>
+  /** 客户在 WorkBuddy 里自己加的型号名，读不出来就抛错。 */
+  readWorkBuddyOwnModels(): Promise<readonly string[]>
   confirmAnotherAccount(toolName: string): Promise<'replace' | 'keep' | 'cancel'>
   readonly operations: Pick<HostOperations, 'run' | 'assertInstallAccount' | 'launchProject' | 'confirmNewLaunchWorkspace'>
   resolveConversationWorkspace?(conversationId: string, providerId: 'codex' | 'claude' | 'dsh'): Promise<string | null>
@@ -721,6 +723,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       listModels: (credential: ExternalConnectCredential) => (credential.kind === 'configured'
         ? run('models:list-configured', [credential.provider], silent)
         : run('account:list-key-models', [credential.keyId], silent)) as Promise<string[]>,
+      ownModels: deps.readWorkBuddyOwnModels,
       configure: (tool: ExternalClientStatus['tool'], input: object) =>
         run('config:configure-external-tool', onlyIfAnotherAccount ? [tool, input, true] : [tool, input], silent) as Promise<ExternalClientConfigResult>,
     }
@@ -859,6 +862,10 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       const account = guard ?? deps.captureAccount()
       if (!account?.isCurrent()) throw new Error('账号已变化，请重试。')
       const outcome = await connectExternalClient(target.tool, connectPorts(!!guard), account.isCurrent, false, guard ? previous?.model : undefined)
+      if (typeof outcome === 'object' && 'kept' in outcome) {
+        // 客户平时选的那个名字还是他自己的服务，不说清楚他会以为已经在用星芒账号。
+        return { message: `已加入模型 ${outcome.added}，原有的 ${outcome.kept} 未改动。使用星芒账号，请在 WorkBuddy 中选择新加入的模型。` }
+      }
       if (typeof outcome === 'object') {
         const model = outcome.model
         const modelNotice = model && model !== previous?.model
@@ -868,6 +875,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           : undefined
         return { message: modelNotice ? '已换成当前账号。' + modelNotice : message, modelNotice, restartRequired: outcome.restartRequired }
       }
+      if (outcome === 'name-taken') throw new Error('WorkBuddy 里已有同名的模型，设置未改动。请先在 WorkBuddy 中移除同名模型，再重新连接。')
       if (outcome !== 'connected') throw new Error(outcome === 'stale' ? '账号已变化，请重试。' : '当前账号没有适用于该工具的模型，请联系客服。')
     }
     return { message }

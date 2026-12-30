@@ -35,6 +35,7 @@ describe('desktop app connection', () => {
       listKeys: async () => ({ keys: [] }) as never,
       usableGroups: async () => null,
       claudeKey: async () => null,
+      ownModels: async () => [],
       listModels: async () => ['gpt-6'],
       configure: vi.fn(async () => undefined),
       ...overrides,
@@ -94,6 +95,34 @@ describe('desktop app connection', () => {
     const given = ports({ listModels: async () => ['claude-opus-5', 'gpt-6'] })
     expect(await connectExternalClient(tool, given, () => true, false, 'claude-sonnet-4-6')).toBe('no-model')
     expect(given.configure).not.toHaveBeenCalled()
+  })
+
+  it('adds another offered model when the customer already has one of the same name, and writes nothing when none is left', async () => {
+    const offered = ['codex-auto-review', 'gpt-6', 'gpt-6-astra', 'gpt-image-1']
+    for (const given of [
+      ports({ listModels: async () => offered, ownModels: async () => ['gpt-6', 'mine'] }),
+      ports({
+        readConfig: async () => ({ workspace: '', providers: providers({}) }), listKeys: async () => ({ keys: [key(3, 'ok')] }) as never,
+        listModels: async () => offered.filter(id => id !== 'gpt-6-astra').concat('gpt-6-zeta'), ownModels: async () => ['gpt-6'],
+      }),
+    ]) {
+      const result = await connectExternalClient('workbuddy', given, () => true, false)
+      expect(result).toEqual({ kept: 'gpt-6', added: expect.stringMatching(/^gpt-6-(?:astra|zeta)$/) })
+      expect(given.configure).toHaveBeenCalledExactlyOnceWith('workbuddy', expect.objectContaining({ model: (result as { added: string }).added }))
+    }
+    const full = ports({ listModels: async () => ['gpt-6', 'gpt-image-1'], ownModels: async () => ['gpt-6'] })
+    expect(await connectExternalClient('workbuddy', full, () => true, false)).toBe('name-taken')
+    expect(full.configure).not.toHaveBeenCalled()
+  })
+
+  it('writes nothing when the customer\'s own WorkBuddy models cannot be read or the account changes meanwhile', async () => {
+    const unreadable = ports({ ownModels: async () => { throw new Error('读不了') } })
+    await expect(connectExternalClient('workbuddy', unreadable, () => true, false)).rejects.toThrow('读不了')
+    let current = true
+    const changed = ports({ ownModels: async () => { current = false; return [] } })
+    expect(await connectExternalClient('workbuddy', changed, () => current, false)).toBe('stale')
+    expect(unreadable.configure).not.toHaveBeenCalled()
+    expect(changed.configure).not.toHaveBeenCalled()
   })
 
   it('skips keys whose group the account can no longer use, and disabled keys', async () => {
