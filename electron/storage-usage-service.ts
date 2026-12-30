@@ -7,6 +7,7 @@ import {
   clearThumbnailCache,
   createConcurrencyGate,
   measureDirectoryBytes,
+  type MeasureDirectoryOptions,
   type StorageCleanResult,
   type StorageCleanTarget,
   type StorageUsagePart,
@@ -44,6 +45,7 @@ export interface StorageUsageServiceDependencies {
 
 export interface StorageUsageDirectory {
   readonly directory: string
+  readonly includeRootEntry?: MeasureDirectoryOptions['includeRootEntry']
   assertCurrent(): void
 }
 
@@ -99,7 +101,9 @@ export function createStorageUsageService(dependencies: StorageUsageServiceDepen
   const gate = createConcurrencyGate(16)
   async function measureVerified(source: StorageUsageDirectory): Promise<number> {
     source.assertCurrent()
-    const bytes = await measureDirectoryBytes(source.directory, { gate })
+    const bytes = await measureDirectoryBytes(source.directory, {
+      gate, includeRootEntry: source.includeRootEntry, requireComplete: true,
+    })
     source.assertCurrent()
     return bytes
   }
@@ -149,15 +153,17 @@ export function createStorageUsageService(dependencies: StorageUsageServiceDepen
   async function measure(part: StorageUsagePart, device?: DeviceStorageSources): Promise<StorageUsagePartReport> {
     if (part === 'works') return { bytes: await measureWorks(device) }
     if (part === 'thumbnails') return { bytes: await measureAll(dependencies.thumbnailDirectories()) }
+    // 1.0 把对话、备份和日志加成同一个数，其中任何一项没读全都不能报合计。
+    const conversationOptions = { gate, requireComplete: device !== undefined }
     if (part === 'chat-history') {
-      let bytes = await measureDirectoryBytes(dependencies.chatHistoryDirectory, { gate })
+      let bytes = await measureDirectoryBytes(dependencies.chatHistoryDirectory, conversationOptions)
       for (const source of device?.conversations() ?? []) bytes += await measureVerified(source)
       return { bytes }
     }
-    if (part === 'logs') return { bytes: await measureAll([dependencies.logDirectory]) }
+    if (part === 'logs') return { bytes: await measureDirectoryBytes(dependencies.logDirectory, conversationOptions) }
     if (part === 'backups') {
       const backupCount = dependencies.backups.list().filter(shownBackup).length
-      return { bytes: await measureAll([dependencies.backups.rootDirectory()]), backupCount }
+      return { bytes: await measureDirectoryBytes(dependencies.backups.rootDirectory(), conversationOptions), backupCount }
     }
     return { bytes: await dependencies.downloads.measure(), installing: dependencies.downloads.installing() }
   }
