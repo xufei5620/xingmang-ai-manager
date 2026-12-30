@@ -148,6 +148,8 @@ jobs:
           BATCH_ID: ${{ inputs.release_batch_id }}
           ROLLBACK_RECORD: ${{ vars.ROLLBACK_RECORD }}
           RECORD_SHA256: ${{ inputs.record_sha256 }}
+          ROLLBACK_STATUS_XM: ${{ vars.ROLLBACK_STATUS_XM }}
+          ROLLBACK_STATUS_API: ${{ vars.ROLLBACK_STATUS_API }}
           XM_MAC_SHA256: ${{ inputs.xm_mac_sha256 }}
           API_MAC_SHA256: ${{ inputs.api_mac_sha256 }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}

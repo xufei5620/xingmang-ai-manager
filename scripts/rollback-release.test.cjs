@@ -1013,8 +1013,9 @@ function batchFixture(switched = 4, initial = 0, batch = first) {
       put(key, id, bytes)
     },
   }
-  const run = (scope = batch) => rollbackBatch({ record, scope, io })
-  return { record, objects, put, bodyOf, manifests, writes, checks, io, run }
+  const approvals = {}
+  const run = (scope = batch) => rollbackBatch({ record, scope, io, approvals })
+  return { record, objects, put, bodyOf, manifests, writes, checks, io, approvals, run }
 }
 
 test('accepts only explicitly selected sites and platforms and keeps Linux architectures separate', () => {
@@ -1048,26 +1049,134 @@ test('checks just the Linux batch site and restores only the selected architectu
   assert.equal(f.writes.length, 2)
 })
 
+// Approval comes from the publishing job, independently of the later origin read.
+function approveUpdate(f, site, destination = site) {
+  const { id, sha256 } = f.record.statuses[site]
+  const body = f.objects.get(site + '/service-status.json').body
+  f.approvals[site] = digest(JSON.stringify(['rollback-status/v1', destination, f.record.releaseBatchId, id, sha256, digest(body)]))
+}
+
 // service-status 保留批号、推进签名里的 updatedAt，普通上传不会带发布时的对象元数据。
-function afterStatusUpdate() {
+function afterStatusUpdate(site = 'xm', f = batchFixture()) {
   const { applyStatusChanges } = require('./service-status.cjs')
-  const f = batchFixture()
-  const key = 'xm/service-status.json'
+  const key = site + '/service-status.json'
   const updatedAt = '2026-01-01T00:00:00.000Z'
   const published = { ...f.bodyOf(key), updatedAt }
-  f.record.statuses.xm = { ...f.put(key, 'status-xm', JSON.stringify(published)), updatedAt }
+  f.record.statuses[site] = { ...f.put(key, 'status-' + site, JSON.stringify(published)), updatedAt }
+  const original = f.objects.get(key)
   const current = applyStatusChanges(published, {
     maintenance: 'on', message: '维护中', rollout: '1.0.0 15@windows|mac',
   }, new Date('2026-01-02T00:00:00.000Z'))
   const writeStatus = (patch, id) => f.put(key, id, JSON.stringify({ ...current, signed: true, ...patch }))
   writeStatus({})
+  approveUpdate(f, site)
   const verify = f.io.verifyStatus
   f.io.verifyStatus = (status) => {
     verify(status)
-    if (status.site === 'xm' && !status.signed) throw new Error('unverified status')
+    if (status.site === site && !status.signed) throw new Error('unverified status')
   }
-  return { ...f, key, current, writeStatus }
+  return { ...f, key, current, writeStatus, original }
 }
+
+test('requires the latest independent approval for either site before signing or writing the batch', async () => {
+  for (const site of ['xm', 'api']) {
+    for (const reason of ['missing', 'site', 'batch', 'published', 'earlier', 'bytes', 'original']) {
+      const f = afterStatusUpdate(site)
+      if (reason === 'missing') delete f.approvals[site]
+      if (reason === 'site') approveUpdate(f, site, site === 'xm' ? 'api' : 'xm')
+      if (reason === 'batch') {
+        f.record.releaseBatchId = 'another-release'
+        approveUpdate(f, site)
+        f.record.releaseBatchId = 'batch-123'
+      }
+      if (reason === 'published') f.record.statuses[site].id += '-other'
+      if (reason === 'earlier') {
+        const earlier = f.objects.get(f.key)
+        f.writeStatus({ updatedAt: '2026-01-03T00:00:00.000Z' })
+        approveUpdate(f, site)
+        f.objects.set(f.key, earlier)
+      }
+      if (reason === 'bytes') f.put(f.key, undefined, f.objects.get(f.key).body + '\n')
+      if (reason === 'original') f.objects.set(f.key, f.original)
+      let signed = 0
+      f.io.sign = (status) => { signed++; return { ...status, signed: true } }
+      await assert.rejects(f.run(), RollbackInputError, site + '/' + reason)
+      assert.equal(signed, 0)
+      assert.deepEqual(f.writes, [])
+    }
+  }
+})
+
+test('binds updated status to the complete approved announcement with random inputs', async () => {
+  const fc = require('fast-check')
+  await fc.assert(fc.asyncProperty(fc.constantFrom('xm', 'api'), fc.string({ maxLength: 180 }), async (site, text) => {
+    const f = afterStatusUpdate(site)
+    f.writeStatus({ maintenance: { active: true, message: '公告' + text } })
+    f.io.sign = () => assert.fail('unapproved announcement must stop both sites')
+    await assert.rejects(f.run(), /最新获批状态/)
+    assert.deepEqual(f.writes, [])
+  }))
+})
+
+test('keeps the latest approved announcements and percentages per site across rollback and retry', async () => {
+  const { applyStatusChanges } = require('./service-status.cjs')
+  const f = afterStatusUpdate()
+  afterStatusUpdate('api', f)
+  for (const [site, percent] of [['xm', 12], ['api', 27]]) {
+    const key = site + '/service-status.json'
+    const latest = applyStatusChanges(f.bodyOf(key), {
+      maintenance: 'on', message: site + ' 公告', rollout: '1.0.0 ' + percent + '@windows|mac',
+    }, new Date('2026-01-03T00:00:00.000Z'))
+    f.put(key, undefined, JSON.stringify({ ...latest, site: undefined, signed: true }))
+    approveUpdate(f, site)
+  }
+  await f.run()
+  await f.run()
+  assert.equal(f.writes.length, 6)
+  for (const [site, percent] of [['xm', 12], ['api', 27]]) {
+    const status = f.bodyOf(site + '/service-status.json')
+    assert.equal(status.maintenance.message, site + ' 公告')
+    assert.equal(status.rollout.percent, percent)
+    assert.deepEqual(status.badVersionPlatforms['1.0.0'], ['windows', 'mac'])
+  }
+  f.approvals.api = f.approvals.xm
+  await assert.rejects(f.run(), RollbackInputError)
+  assert.equal(f.writes.length, 6)
+})
+
+test('records the verified status from the publishing job and takes approvals only from the release environment', (t) => {
+  const workflow = (name) => YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', name + '.yml'), 'utf8'))
+  const publish = workflow('service-status').jobs.publish
+  const rollback = workflow('rollback-release').jobs.rollback
+  const verify = publish.steps.find((s) => s.name === 'Verify clients now read exactly what was uploaded')
+  const batch = rollback.steps.find((s) => s.run === 'node scripts/rollback-release.cjs batch')
+  assert.equal(publish.environment, 'release')
+  assert.equal(rollback.environment, 'release')
+  assert.equal(verify.env.ROLLBACK_RECORD, '${{ vars.ROLLBACK_RECORD }}')
+  assert.ok(verify.run.indexOf('cmp -s') >= 0 && verify.run.indexOf('status-approval') > verify.run.indexOf('cmp -s'))
+  assert.ok(verify.run.includes('status-approval --site "$site" --file "$RUNNER_TEMP/$site/service-status.json" >> "$GITHUB_STEP_SUMMARY"'))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rollback-approval-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  for (const site of ['xm', 'api']) {
+    const name = 'ROLLBACK_STATUS_' + site.toUpperCase()
+    assert.equal(batch.env[name], '${{ vars.' + name + ' }}')
+    const f = afterStatusUpdate(site)
+    const file = path.join(dir, site + '.json')
+    fs.writeFileSync(file, f.objects.get(f.key).body)
+    const run = (record) => spawnSync(process.execPath,
+      [path.join(__dirname, 'rollback-release.cjs'), 'status-approval', '--site', site, '--file', file],
+      { encoding: 'utf8', env: { ROLLBACK_RECORD: record } })
+    const ok = run(JSON.stringify(f.record))
+    assert.equal(ok.status, 0, ok.stderr)
+    assert.equal(ok.stdout.trim(), name + ' = ' + f.approvals[site])
+    for (const record of [undefined, JSON.stringify({ ...f.record, releaseBatchId: 'previous' }), 'broken-record']) {
+      const missing = run(record)
+      assert.equal(missing.status, 0, missing.stderr)
+      assert.equal(missing.stdout, '')
+      assert.doesNotMatch(missing.stderr, /broken-record/)
+    }
+  }
+})
 
 test('preserves a newer verified status from the status workflow and recognizes the rollback receipt on retry', async () => {
   const f = afterStatusUpdate()
@@ -1090,6 +1199,8 @@ test('requires verifiable newer status and unchanged preflight snapshots before 
   ]) {
     const f = afterStatusUpdate()
     f.writeStatus(patch)
+    // A matching byte approval must never replace the original time, site and signature checks.
+    approveUpdate(f, 'xm')
     f.io.sign = () => assert.fail('must not sign before verification')
     await assert.rejects(f.run(), patch.signed === false ? /unverified status/ : /状态/)
     assert.deepEqual(f.writes, [])
@@ -1103,6 +1214,7 @@ test('requires verifiable newer status and unchanged preflight snapshots before 
   assert.deepEqual(unknown.writes, [])
   const raced = afterStatusUpdate()
   raced.io.verifyArchive = () => raced.writeStatus({ updatedAt: '2026-01-03T00:00:00.000Z' })
+  raced.io.sign = () => assert.fail('must recheck the approved status before signing')
   await assert.rejects(raced.run(), /回退期间改变/)
   assert.deepEqual(raced.writes, [])
 })

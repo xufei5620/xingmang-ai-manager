@@ -186,6 +186,19 @@ function statusTime(value) {
   return Number.isFinite(time) && new Date(time).toISOString() === value ? time : NaN
 }
 
+// The publisher supplies the site from its upload destination and the batch from
+// the protected release record. Only the latest approved job's value may be
+// supplied to rollback. The bucket is never the source of the expected value.
+function statusApproval(record, site, body, status = JSON.parse(body.toString('utf8'))) {
+  const baseline = record?.statuses?.[site]
+  const batch = record?.releaseBatchId
+  if (typeof baseline?.id !== 'string' || !baseline.id || !/^[a-f0-9]{64}$/.test(baseline.sha256)
+    || typeof batch !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(batch)) return null
+  if (status.releaseBatchId !== batch || (status.site !== undefined && status.site !== site)
+    || !(statusTime(status.updatedAt) > statusTime(baseline.updatedAt))) return null
+  return sha256(JSON.stringify(['rollback-status/v1', site, batch, baseline.id, baseline.sha256, sha256(body)]))
+}
+
 // 操作回执与对象同写。重跑时只接受这批、这个键、这份原件产生的回执。
 function receipt(batch, key, original, body) {
   return 'rb-' + sha256(JSON.stringify([batch, key, original.id, original.sha256, sha256(body)]))
@@ -272,7 +285,7 @@ function classifyRoot(current, entry, record, key, name) {
   return 'published'
 }
 
-async function rollbackBatch({ record, scope, io }) {
+async function rollbackBatch({ record, scope, io, approvals = {} }) {
   const { releaseBatchId, target, badVersion, roots, statuses } = record
   check(typeof releaseBatchId === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(releaseBatchId), '缺少可信发布批号')
   check(requirePlainVersion(target, '目标') === target && requirePlainVersion(badVersion, '撤回') === badVersion
@@ -327,15 +340,14 @@ async function rollbackBatch({ record, scope, io }) {
     const baseline = statuses[site]
     const status = JSON.parse(current.body.toString('utf8'))
     check(baseline?.id && /^[a-f0-9]{64}$/.test(baseline.sha256), key + ' 缺少状态发布记录')
-    const prior = current.id === receipt(releaseBatchId, key, baseline, current.body)
-    const updated = !prior && !matchesRecord(current, baseline)
+    const approval = approvals[site]?.trim().toLowerCase()
+    // A newer approval supersedes the frozen bytes and any earlier rollback receipts.
+    const original = approval ? { id: baseline.id, sha256: approval } : baseline
+    const prior = current.id === receipt(releaseBatchId, key, original, current.body)
+    const updated = !prior && (Boolean(approval) || !matchesRecord(current, baseline))
     if (updated) {
-      // service-status 用普通上传替换状态，保留批号但不带 object-id。只接受签名时间
-      // 严格晚于冻结记录的同批状态。带未知身份的对象、缺时间依据的旧记录都不能猜。
-      const time = statusTime(status.updatedAt)
-      check(current.id === undefined && status.releaseBatchId === releaseBatchId
-        && (status.site === undefined || status.site === site)
-        && time > statusTime(baseline.updatedAt) && time <= Date.now(), key + ' 状态不属于本批或无法确认更新顺序')
+      check(current.id === undefined && approval && approval === statusApproval(record, site, current.body, status)
+        && statusTime(status.updatedAt) <= Date.now(), key + ' 无法核对本站本批最新获批状态，停止回退')
     }
     const local = plans.filter((p) => p.site === site)
     const restored = local.filter((p) => p.state === 'restored')
@@ -354,7 +366,7 @@ async function rollbackBatch({ record, scope, io }) {
     if (!hits.length) continue
     const platforms = hits.map((p) => p.platform)
     const next = withdrawal(status, badVersion, platforms, { site, target })
-    if (next) changes.push({ key, next, original: baseline })
+    if (next) changes.push({ key, next, original })
     audit({ key, platforms, action: next ? 'withdraw' : 'protected' })
   }
   // 本批整组先验完。未切换的旧根不送进 planPlatform，更不拿旧根的版本当坏版本。
@@ -363,6 +375,8 @@ async function rollbackBatch({ record, scope, io }) {
     if (selected && state === 'published') check(planPlatform(badVersion, target) === 'rollback', '目标版本不对')
     await io.verifyArchive(site, name, backup.body)
   }
+  // Archive verification can take minutes. Check both sites again before the first signature.
+  if (changes.length) await recheck()
   for (const change of changes) {
     const now = new Date()
     check(!change.next.updatedAt || Date.parse(change.next.updatedAt) < now.getTime(), '状态时间异常，停止签写')
@@ -522,6 +536,23 @@ function parseArguments(argv) {
 
 async function main(argv) {
   const { command, options } = parseArguments(argv)
+  if (command === 'status-approval') {
+    const { site, file } = options
+    check(site === 'xm' || site === 'api', '请选择发布状态的站点')
+    // 发布流程也服务没有批次记录的旧版。只在有对应批次时输出固定格式的核对值。
+    if (!process.env.ROLLBACK_RECORD) return
+    let record
+    try {
+      record = JSON.parse(process.env.ROLLBACK_RECORD)
+    } catch {
+      console.warn('::warning::发布记录无法读取，本次不生成状态核对值')
+      return
+    }
+    const approval = statusApproval(record, site, fs.readFileSync(file))
+    if (approval) console.log('ROLLBACK_STATUS_' + site.toUpperCase() + ' = ' + approval + '\n')
+    else console.warn('::warning::本次状态与冻结记录无法核对，未生成 ' + site + ' 的状态核对值')
+    return
+  }
   if (command === 'legacy-status') {
     const { parseCurrentStatus, describeStatus } = require('./service-status.cjs')
     const { inspectStatusSignature } = require('./service-status-signature.cjs')
@@ -559,7 +590,8 @@ async function main(argv) {
       console.log('bad=' + request.bad)
     } else {
       const record = approvedRecord(process.env, request)
-      await rollbackBatch({ record, scope: request.scope, io: releaseIO(process.env) })
+      const approvals = { xm: process.env.ROLLBACK_STATUS_XM, api: process.env.ROLLBACK_STATUS_API }
+      await rollbackBatch({ record, scope: request.scope, io: releaseIO(process.env), approvals })
     }
     return
   }
@@ -589,7 +621,7 @@ async function main(argv) {
     })
     return
   }
-  throw new RollbackInputError('用法：rollback-release.cjs scope|batch|legacy-status|version|plan|mac-mode|check-mac|verify')
+  throw new RollbackInputError('用法：rollback-release.cjs scope|batch|status-approval|legacy-status|version|plan|mac-mode|check-mac|verify')
 }
 
 if (require.main === module) {
