@@ -47,6 +47,7 @@ function ConversationSettings({ domains, showToast }: HostSettingsProps<'setting
         folderLabel: workFolderName ?? '未选择',
         instructions,
         claudeWritesInsideProject: settings.claudeWritesInsideProject,
+        claudeWriteBoundary: data.value.claudeWriteBoundary,
         omitAiSignature: settings.omitAiSignature,
         autoUpdateTools: settings.autoUpdateTools,
       }}

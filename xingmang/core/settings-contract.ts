@@ -45,6 +45,8 @@ export type UiSettingKey = keyof UiSettings
 
 export interface UiSettingsSnapshot {
   readonly settings: UiSettings
+  /** 只读。偏好由开关显示，实际状态由主程序重新核对。旧版没核对时不能说已经应用。 */
+  readonly claudeWriteBoundary?: 'enabled' | 'disabled' | 'personal-enabled' | 'personal-disabled' | 'later' | 'unknown'
   /** 旧版允许分别设置各类提醒。组内只有部分开启时，不能当作整组关闭。 */
   readonly partialNotifications?: ReadonlyArray<Extract<UiSettingKey, `notify${string}`>>
   /** 仅 false 表示需要首次说明问题自查上报。旧版没有这一项，不显示。 */

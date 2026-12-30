@@ -50,6 +50,7 @@ import {
   saveProviderConfig,
   switchProviderToOfficialAccount,
   type AccountSwitchWrite,
+  type ClaudeWriteBoundaryStatus,
   type CodexWorkspacePermissionStatus,
   type CodexWorkspacePermissionWriteResult,
   type NativeConfigSaveMode,
@@ -526,6 +527,8 @@ export interface SystemService {
    * 再记下开关。可选 = 旧实现不提供。
    */
   setClaudeWriteBoundary?(enabled: boolean, backup?: () => void): Promise<ClaudeToggleResult>
+  /** 当前账号的 Claude Code 写入限制，跟这台电脑记下的偏好分开。 */
+  inspectClaudeWriteBoundary?(): ClaudeWriteBoundaryStatus
   /** 设置里「Claude Code 提交代码时不署名」，同上。可选 = 旧实现不提供。 */
   setClaudeCommitAttribution?(hidden: boolean, backup?: () => void): Promise<ClaudeToggleResult>
   /** 设置里「给 AI 的长期嘱咐」：写进三家工具的全局说明，再记下这段话。不抛错。可选 = 旧实现不提供。 */
@@ -1446,6 +1449,7 @@ export function createSystemService(
     checkCodexDeepSeekKey,
     saveCodexDeepSeek,
     repairCliHooks,
+    inspectClaudeWriteBoundary,
     setClaudeWriteBoundary,
     setClaudeCommitAttribution,
     saveStandingInstructions,
@@ -1642,6 +1646,7 @@ export function createSystemService(
     saveCodexDeepSeek,
     serializeToolConfigWrite: serializeConfigWrite,
     repairCliHooks,
+    inspectClaudeWriteBoundary,
     setClaudeWriteBoundary,
     setClaudeCommitAttribution,
     saveStandingInstructions,

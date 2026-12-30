@@ -6079,6 +6079,23 @@ function claudeForeignSettingsAsidePlans(
 /** 设置里切这两个开关时，当场改 settings.json 的结果。 */
 export type ClaudeToggleOutcome = 'written' | 'unchanged' | 'kept'
 
+export type ClaudeWriteBoundaryStatus = 'enabled' | 'disabled' | 'personal-enabled' | 'personal-disabled' | 'later' | 'unknown'
+
+/** 只看刚核过归属的那一份。星芒只会补 true，关闭时撤掉它；没有补写记录的 true 也属于客户。 */
+export function readClaudeWriteBoundary(rootsInput: ProviderConfigRoots): ClaudeWriteBoundaryStatus {
+  const roots = normalizeProviderConfigRoots(rootsInput)
+  const [settingsPath] = providerConfigPaths('claude', roots)
+  assertSafeConfigPath(settingsPath, providerConfigRoot('claude', roots), 'file')
+  const settings = readJson(settingsPath)
+  if (!settings) return 'unknown'
+  const value = claudeToggleValue(settings, claudeWriteBoundaryKey)
+  if (value === undefined) return 'disabled'
+  if (value === false) return 'personal-disabled'
+  if (value !== true) return 'unknown'
+  const recorded = readClaudeForeignSnapshot(readClaudeForeignSnapshotText(roots)).filled
+  return recorded.includes(claudeWriteBoundaryKey) ? 'enabled' : 'personal-enabled'
+}
+
 /**
  * 设置里切「仅允许 Claude Code 修改项目文件夹内的文件」「Claude Code 提交代码时不署名」时当场对齐：只动那一项和
  * 快照里的记号，其余一个字不动，写之前照旧备份、两阶段提交（I9）。调用方先确认 Claude Code 现在接的是当前账号。
