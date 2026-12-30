@@ -12,7 +12,7 @@ import { formatUpdatedAt } from '../../pages/history/history-list'
 const toolIds: Readonly<Record<CodeWorkbenchProviderId, CodeToolId>> = { dsh: 'deepseek', codex: 'codex', claude: 'claude-code' }
 
 const toolInfo: Readonly<Record<CodeWorkbenchProviderId, Pick<CodeTool, 'name' | 'fullName' | 'logo'>>> = {
-  dsh: { name: 'DeepSeek', fullName: 'DeepSeek Harness', logo: 'deepseek' },
+  dsh: { name: 'DeepSeek', fullName: 'DeepSeek', logo: 'deepseek' },
   codex: { name: 'Codex', fullName: 'Codex', logo: 'openai' },
   claude: { name: 'Claude Code', fullName: 'Claude Code', logo: 'claude-code' },
 }
@@ -40,7 +40,7 @@ export function toProviderId(toolId: CodeToolId): CodeWorkbenchProviderId | unde
  * 能用的几家。名单还没读到时先都摆出来，点了由主程序说行不行；读到以后，这台电脑上用不了的不摆，
  * 除非已经有对话是它开的，那段对话得认得出是谁。
  */
-export function toCodeTools(options: ReadonlyArray<Pick<ChatProviderOption, 'id' | 'availability'>>, { projects }: CodeWorkbenchSnapshot): ReadonlyArray<CodeTool> {
+export function toCodeTools(options: ReadonlyArray<Pick<ChatProviderOption, 'id' | 'availability' | 'unavailableReason'>>, { projects }: CodeWorkbenchSnapshot): ReadonlyArray<CodeTool> {
   const used = new Set(projects.flatMap(({ conversations }) => conversations.map(({ providerId }) => providerId)))
   return providerIds.flatMap((id) => {
     const option = options.find((candidate) => candidate.id === id)
@@ -48,7 +48,7 @@ export function toCodeTools(options: ReadonlyArray<Pick<ChatProviderOption, 'id'
     if (!usable && !used.has(id)) return []
     const installed = options.length === 0 || (option !== undefined && option.availability !== 'not-installed')
     const unavailable = installed && option !== undefined && option.availability !== 'ready'
-    return [{ id: toolIds[id], ...toolInfo[id], installed, ...(unavailable ? { unavailable } : {}) }]
+    return [{ id: toolIds[id], ...toolInfo[id], installed, ...(unavailable ? { unavailable, unavailableReason: option.unavailableReason } : {}) }]
   })
 }
 

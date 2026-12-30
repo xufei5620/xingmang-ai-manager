@@ -16,7 +16,7 @@ const actions: GroupChatActions = {
   onDialogClose: doNothing, onOpenFolder: doNothing, onOpenProjectFile: doNothing, onOpenVersionFile: doNothing, onCopy: doNothing, onOpenLink: doNothing, onVoice: doNothing,
 }
 
-function draw({ dialog: _dialog, ...fixture }: GroupChatFixture, followUpDraft: GroupChatFollowUpDraft = emptyFollowUpDraft, unreadable = 0, answersOf: GroupChatPageProps['answersOf'] = (_groupId, round) => sampleRoundTexts[round]): string {
+function draw({ dialog: _dialog, ...fixture }: GroupChatFixture & Pick<GroupChatActions, 'onRecharge'>, followUpDraft: GroupChatFollowUpDraft = emptyFollowUpDraft, unreadable = 0, answersOf: GroupChatPageProps['answersOf'] = (_groupId, round) => sampleRoundTexts[round]): string {
   return renderToStaticMarkup(
     <GroupChatPage {...actions} {...fixture} dialog={null} openFeatures={allFeatures} back={{ label: '应用中心', onBack: doNothing }} members={groupChatMembers} projects={groupChatProjects} voice={{ status: 'ready' }} followUpDraftOf={() => followUpDraft} unreadable={unreadable} pictureOf={(_groupId, { providerId }, device) => samplePicture(providerId, device)} filesOf={() => sampleVersionFiles} answersOf={answersOf} />,
   )
@@ -27,6 +27,34 @@ function card(html: string, name: string): string {
 }
 
 describe('GroupChatPage', () => {
+  it.each(['versions', 'answers'] as const)('offers recharge only to members with a balance failure in %s and keeps manual recovery', (presentation) => {
+    const { groups: [group], ...rest } = groupChatFixtures.done
+    const [first, second, third] = group.members
+    const failure = { code: 'INSUFFICIENT_BALANCE', customerMessage: '余额不足', retryable: true }
+    const members = [
+      { ...first, state: 'failed' as const, hasProgress: false, failure },
+      { ...second, state: 'failed' as const, versions: [], currentVersion: null, hasProgress: false, failure },
+      { ...third, state: 'failed' as const, hasProgress: false, failure: { ...failure, code: 'SUBSCRIPTION_LIMIT', customerMessage: '订阅额度已用完' } },
+    ]
+    const fixture = { ...rest, groups: [{ ...group, members, presentation }] }
+    expect(draw(fixture)).not.toContain('>充值</button>')
+    const html = draw({ ...fixture, onRecharge: doNothing })
+    const [withVersion, withoutVersion, subscription] = html.split('data-provider="').slice(1)
+    expect(withVersion).toContain('>充值</button>')
+    expect(withVersion).toContain('>重试</button>')
+    expect(withoutVersion).toContain('>充值</button>')
+    expect(withoutVersion).toContain('>重试</button>')
+    expect(subscription).not.toContain('>充值</button>')
+    const partial = members.map((member) => ({ ...member, hasProgress: true }))
+    const continued = draw({ ...rest, onRecharge: doNothing, groups: [{ ...group, presentation, members: partial }] })
+    expect(continued).toContain('>继续</button>')
+    expect(continued).not.toContain('>充值</button>')
+    const stopping = members.map((member) => ({ ...member, state: 'stopping' as const, stopUnconfirmed: true }))
+    const blocked = draw({ ...rest, onRecharge: doNothing, groups: [{ ...group, presentation, members: stopping }] })
+    expect(blocked).toContain('>再次停止</button>')
+    expect(blocked).not.toContain('>充值</button>')
+  })
+
   it('shows a pending start and locks its draft and send button', () => {
     const fixture = groupChatFixtures.drafting
     const sending = { ...fixture, draft: { ...fixture.draft, text: '做网页' }, starting: true }
@@ -241,6 +269,14 @@ describe('GroupChatPage', () => {
     expect(html).not.toContain('采用此版本')
   })
 
+  it('describes a partial undo and asks for a new preview when a file was never confirmed', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.unrestored
+    const pending = { ...group, undoPending: true as const, unrestoredFiles: ['index.html'] }
+    expect(draw({ ...rest, groups: [pending] })).toContain('撤销未完成')
+    const html = draw({ ...rest, groups: [{ ...pending, unrestoredNoticeId: null, unrestoredReason: null }] })
+    expect(html).toContain('重新确认撤销清单')
+  })
+
   it('offers to restore the folder left behind without blocking the one in use now', () => {
     const html = draw(groupChatUndrawnFixtures.earlierFolder)
     expect(html).toContain('“花店素材”上次写入未完成，2 个文件尚未改回写入前的内容')
@@ -269,6 +305,27 @@ describe('GroupChatPage', () => {
     expect(html).toContain('aria-label="移除 门头.jpg"')
     expect(html).toMatch(/<textarea\b[^>]*>换成蓝色<\/textarea>/)
     expect(draw(groupChatFixtures.done, { text: '换成蓝色\n  保留留白\n', attachments: [] })).toMatch(/<textarea\b[^>]*>换成蓝色\n  保留留白\n<\/textarea>/)
+  })
+
+  it('distinguishes browsing an earlier version from discarding unfinished edits', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.versionRounds
+    const members = group.members.map((member) => member.providerId === 'codex'
+      ? { ...member, state: 'stopped' as const, hasProgress: true, currentVersion: 1, replacePreviewId: 'ab1234567890' }
+      : member)
+    const html = draw({ ...rest, groups: [{ ...group, members, adoption: { providerId: 'codex', version: 2 } }] })
+    expect(card(html, 'Codex')).toContain('仅预览第 1 版')
+    expect(card(html, 'Codex')).toContain('保留未完成的修改')
+    expect(card(html, 'Codex')).toContain('>继续</button>')
+  })
+
+  it('identifies the unfinished version separately from the version on display', () => {
+    const { groups: [group], ...rest } = groupChatUndrawnFixtures.versionRounds
+    const members = group.members.map((member) => member.providerId === 'codex'
+      ? { ...member, state: 'stopped' as const, hasProgress: true, currentVersion: 1, unfinishedFromVersion: 2, replacePreviewId: 'ab1234567890' }
+      : member)
+    const html = draw({ ...rest, groups: [{ ...group, members, adoption: { providerId: 'codex', version: 2 } }] })
+    expect(card(html, 'Codex')).toContain('仅预览第 1 版')
+    expect(card(html, 'Codex')).toContain('在第 2 版上')
   })
 
   it('limits the follow-up to an adopted member only while showing the featured version', () => {
@@ -340,6 +397,14 @@ describe('UndoConfirmation', () => {
     expect(html).toContain('不再标为“已采用”')
     expect(html).not.toMatch(/永久删除|回收站|撤销涉及的文件/)
     expect(html).toContain('确认撤销')
+  })
+
+  it('names the folders that may be removed even when no files need changing', () => {
+    const html = renderToStaticMarkup(<UndoConfirmation title="花店官网" preview={{ ...preview, removeDirectories: ['页面', '页面/图标'] }} onConfirm={doNothing} onClose={doNothing} />)
+    expect(html).toContain('页面/图标')
+    expect(html).toContain('文件夹空了才会删除')
+    expect(html).toContain('不进回收站')
+    expect(html).not.toContain('不会改动')
   })
 
   it('keeps changed files visible, distinguishes a blocked undo and locks both actions during a write', () => {

@@ -30,9 +30,9 @@ export function usedPercentOf(usage: ChatContextUsage | undefined): number | nul
 }
 
 /** 整份清单有回话，不代表选中的这家也读到了模型。重读只取清单，不接着发送。 */
-export function modelReadStatus(catalog: ChatSessionState['catalog'], provider: ComposerProvider, chat: ChatSession) {
+export function modelReadStatus({ catalog, catalogFailure }: ChatSessionState, provider: ComposerProvider, chat: ChatSession) {
   if (catalog === 'loading') return { block: '正在读取可用的 AI' }
-  const block = catalog === 'failed' ? '暂时无法读取模型，请检查网络后重试。'
+  const block = catalog === 'failed' ? catalogFailure || '暂时无法读取模型，请稍后重试。'
     : provider.installable ? undefined : provider.modelReadFailure
   return { block, reload: block ? chat.reloadCatalog : undefined }
 }

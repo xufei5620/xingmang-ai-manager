@@ -189,7 +189,7 @@ export function tellAboutPage(workId: string, wantsInternet: boolean, showToast:
   tellOnce(workId, () => showToast({ text: '填写的内容只保存在这台电脑上，移除作品时一起删除' }))
 }
 
-export interface HostWorkProps extends Pick<WorkPageProps, 'back' | 'title' | 'onContinue'> {
+export interface HostWorkProps extends Pick<WorkPageProps, 'back' | 'title' | 'onContinue' | 'onSaveAs'> {
   readonly api: WorksApi
   readonly workId: string
   readonly kind: WorkKind

@@ -15,6 +15,7 @@ import { isCodexThreadId, isRemoteChannelId, isRemoteIdleCloseHours, isRemoteMod
 // 跟 account-credential-store.ts 同一个口径加密落盘，不是 AGENTS.md「不给 API Key 加密」说的那把。
 
 const settingsFileName = 'settings.json'
+const pauseNoticeFileName = 'v1-pause-notice.read'
 const maxSettingsBytes = 64 * 1024
 const maxCredentialBytes = 64 * 1024
 const settingsLabel = '遥控设置'
@@ -247,6 +248,20 @@ export class CodexRemoteStore {
     } catch {
       return emptyCodexRemoteSettings()
     }
+  }
+
+  // 自动打开和绑定跟这台电脑走。已读单独记，不为一条提醒重新序列化旧设置。
+  async hasPendingPauseNotice(): Promise<boolean> {
+    if (!(await this.loadSettings()).autoStart) return false
+    const read = await readSafeUtf8File(path.join(this.directory, pauseNoticeFileName), settingsLabel, 16)
+    return read !== '1'
+  }
+
+  markPauseNoticeRead(): Promise<void> {
+    return this.enqueue(async () => {
+      ensureSafeDataDirectory(this.directory, settingsLabel)
+      await writeAtomicSafeUtf8File(path.join(this.directory, pauseNoticeFileName), '1', settingsLabel)
+    })
   }
 
   updateSettings(mutate: (settings: CodexRemoteSettings) => void): Promise<CodexRemoteSettings> {

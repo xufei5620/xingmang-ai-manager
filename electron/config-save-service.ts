@@ -64,6 +64,7 @@ import {
   inspectManagedCliHookParts,
   inspectManagedCliHookTargets,
   inspectOfficialLogin,
+  inspectProviderConfig,
   inspectRetiredGeminiIntegrations,
   managedGlobalResponseLanguagePresent,
   type NativeConfigInspection,
@@ -95,8 +96,10 @@ import type { MacosCodexAppInspection } from './macos-codex-app'
 import { isReplacedManagedKey, type StoredManagedCliKey } from './managed-cli-key-store'
 import {
   type RelayEndpointId,
+  type RelayRouteSiteId,
   type RelaySite,
   relayProviderBaseUrlEquals,
+  relayProviderBaseUrls,
   relaySiteEndpointIdForBaseUrl,
   relaySiteExactEndpointIdForBaseUrl,
   relaySiteForProviderBaseUrl,
@@ -115,7 +118,7 @@ import { checkDeepSeekKey, DeepSeekKeyCheckError } from './deepseek-key-check'
 import { deepSeekKeyMessages, type DeepSeekKeyCheckResult, isDeepSeekCodexModel, normalizeDeepSeekKey } from './deepseek-platform'
 import type { ClaudeToggleResult } from './ipc-contract'
 import { modelAccessCacheKey, sameNativeConfigSnapshot, type ServiceContext } from './system-service-context'
-import type { ToolConfigOwnership, ToolTemplateFillResult } from './tool-config-ownership'
+import { toolConfigIdentity, type ToolConfigOwnership, type ToolTemplateFillResult } from './tool-config-ownership'
 import type { CliInstallation } from './tool-installation'
 import { createToolModelChecker, type ToolModelCheckTarget } from './tool-model-check'
 import type { ToolRouteFollowRecord, ToolRouteFollowState } from './tool-route-follow-state'
@@ -347,6 +350,7 @@ interface ConfigFileReads {
     officialLoginPresent?: boolean | null
     hooks: { stale: boolean; shellChanged: boolean; missing: boolean } | null
     ownership: ToolConfigOwnership
+    usesAnotherAccount?: true
   }>
 }
 
@@ -483,16 +487,20 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       ...(rememberedWorkspace && stored.workspaceChosenAt !== undefined ? { rememberedWorkspaceChosenAt: stored.workspaceChosenAt } : {}),
       providers: Object.fromEntries(
         providerIds.map((id) => {
-          const { current, hooks, ownership, officialLoginPresent } = providers[id]
+          const { current, hooks, ownership, officialLoginPresent, usesAnotherAccount } = providers[id]
           if (current.configReadFailed) return [id, { ...toNativeConfigSummary(current), configurationOwnership: ownership }]
+          const configurationAccountMatched = Boolean(owner) && current.hasApiKey && current.matchesRelay
+            && cachedKeys.some((entry) => entry.provider === id && entry.key === current.apiKey)
+          const configurationKeyReplaced = Boolean(owner) && current.hasApiKey && current.matchesRelay
+            && isReplacedManagedKey(id, current.apiKey, cachedKeys)
           return [id, {
             ...toNativeConfigSummary(current),
             ...(officialLoginPresent !== undefined ? { officialLoginPresent } : {}),
             configurationOwnership: ownership,
-            configurationAccountMatched: Boolean(owner) && current.hasApiKey && current.matchesRelay
-              && cachedKeys.some((entry) => entry.provider === id && entry.key === current.apiKey),
-            configurationKeyReplaced: Boolean(owner) && current.hasApiKey && current.matchesRelay
-              && isReplacedManagedKey(id, current.apiKey, cachedKeys),
+            configurationAccountMatched,
+            configurationKeyReplaced,
+            ...(usesAnotherAccount && !configurationAccountMatched && !configurationKeyReplaced
+              && !stored.officialProviders?.includes(id) && !routeRecords[id]?.managedElsewhere ? { usesAnotherAccount: true } : {}),
             ...ccSwitchLeftoverField(resolveCcSwitchLeftover(current, ccSwitchInstalled)),
             ...cliHooksSummaryFields(hooks),
             ...cliHooksAutoRepairedField(!previewOnboarding && autoRepairedCliHooks.has(id), hooks?.stale === true),
@@ -526,6 +534,19 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
     return result
   }
 
+  function usesRecordedRelay(id: ProviderId, current: NativeConfigInspection, site: RelayRouteSiteId): boolean {
+    if (!current.exists || !current.apiKey.trim() || current.configBroken || current.codexAuthBroken || current.configurationConflict
+      || current.codexProviderShadowed || current.codexDeepSeek || current.codexAuthMode === 'chatgpt' || current.grokModelIncomplete) return false
+    if (current.matchesRelay) return true
+    if (site === activeRelaySite().id) return false
+    // 跨站时 matchesRelay 本来就是 false。用原站复核同一遍读下的内容，排除另带凭据或被其他设置改道的配置。
+    try {
+      const inspect = serviceOptions.inspectProviderConfig ?? inspectProviderConfig
+      const original = inspect(id, providerRoots, relayProviderBaseUrls(site), { requireCompleteRead: true })
+      return original.matchesRelay && !original.configurationConflict && sameNativeConfigSnapshot(current, original)
+    } catch { return false }
+  }
+
   function readConfigFiles(previewOnboarding: boolean, owner: string | null): ConfigFileReads {
     // 读的结果跟着这几样变：引导预览不看钩子，来源要比对账号，「是不是当前线路」要比对站点地址。
     const key = JSON.stringify([previewOnboarding, owner, activeRelaySite().providerBaseUrls])
@@ -549,12 +570,15 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
           current = unreadableGrokConfig(providerConfigPaths(id, providerRoots)[0], activeRelaySite().providerBaseUrls.grok)
         }
         if (current.configReadFailed) return [id, { current, hooks: null, ownership: 'unknown' }]
+        const { ownership, otherAccountSite } = configOwnership.inspect(id, current, owner)
         return [id, {
           current,
           // 填了密钥或地址的不会是官方来源，不去读那份可能很大的 ~/.claude.json（#2375 B09）。
           ...(id === 'claude' && !previewOnboarding && !current.hasApiKey && !current.actualBaseUrl ? { officialLoginPresent: inspectClaudeLogin() } : {}),
           hooks: previewOnboarding ? null : managedCliHooksState(id),
-          ownership: configOwnership.read(id, current, owner),
+          ownership,
+          ...(!previewOnboarding && isActiveProviderId(id) && otherAccountSite && usesRecordedRelay(id, current, otherAccountSite)
+            ? { usesAnotherAccount: true } : {}),
         }]
       })) as ConfigFileReads['providers'],
     })))
@@ -1412,6 +1436,17 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
         target: activeSite.providerBaseUrls[payload.provider], assertCurrent: assertUnchanged,
       }) : null
       const restoreOwnership = pending ? () => pending.restore() : configOwnership.remember(payload.provider, before)
+      if (switchWrite?.rememberOtherAccount) {
+        const id = payload.provider
+        if (!restoreOwnership || !configOwnership.inspect(id, before, owner).otherAccountSite || store.read().officialProviders?.includes(id)) {
+          throw new Error('工具的账号来源已变化，请重新检测后再试。')
+        }
+        const previous = toolConfigIdentity(before)
+        switchWrite.rememberOtherAccount(async () => {
+          if (toolConfigIdentity(inspectNativeProviderConfig(id)) !== previous) throw new Error('恢复的配置与原来的账号不符，请重新检测。')
+          await restoreOwnership()
+        })
+      }
       if (!pending) await configOwnership.write(payload.provider, before, 'manual', owner)
       let result: ReturnType<typeof saveProviderConfig>
       try {
@@ -1423,7 +1458,11 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
         try {
           // 备份和正式替换之间也可能有客户写入。仅一个设置文件参加换线，重试时仍可逐份核对原始摘要及来源。
           const hooks = pending ? { beforeReplace: () => pending.assertPending() } : switchWrite ?? {}
+          // 套餐、登录和更换到期密钥的自动写入（含整份换线）没有页面的前后核对。
+          // 手动切来源要等自检和可能的回滚，不在这里记录它的临时值。
+          const recordChange = payload.provider === 'codex' && ownership?.automatic && !switchWrite ? context.captureMacCodexSettings() : undefined
           result = saveProviderConfig(payload.provider, apiKey, payload.model, payload.mode, providerRoots, hooks, activeSite.providerBaseUrls, statusLineCommand, availableModels, cliHook, codexModelCatalog, seeded)
+          recordChange?.()
         } catch (error) {
           if (movedConsoleKey) throw withCredentialUndo(error, restoreOfficialCredentialsNow, '原登录留下的官方密钥已暂时移开，切回官方账号时将放回')
           throw error

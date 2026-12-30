@@ -59,6 +59,21 @@ function running(...works: ReadonlyArray<Partial<RunningWork>>): string {
 }
 
 describe('the coding pages', () => {
+  it('explains a disabled tool on its card', () => {
+    const reason = '当前账号没有可用模型。'
+    const html = renderToStaticMarkup(
+      <ToolsPage
+        {...frame({})}
+        tools={codeTools.map(tool => tool.id === 'codex' ? { ...tool, installed: true, unavailable: true, unavailableReason: reason } : tool)}
+        devices={[]} deviceId="" view="chat" moreToolIcons={[]} recents={[]}
+        onProjectChange={doNothing} onAddFolder={doNothing} onDeviceChange={doNothing} onViewChange={doNothing}
+        onOpenTool={doNothing} onOpenDesktopApp={doNothing} onOpenRecent={doNothing}
+      />,
+    )
+    expect(html).toContain(reason)
+    expect(html).toMatch(/<button[^>]*disabled[^>]*>暂不可用<\/button>/)
+  })
+
   it('marks only the requested tool as busy while it is being installed', () => {
     const html = renderToStaticMarkup(
       <ToolsPage

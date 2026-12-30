@@ -2,8 +2,21 @@ import type { ChatDomainService, ChatDraft, ChatDraftsSnapshot } from '../../../
 import type { ChatSessionState, OpenConversation } from './chat-session'
 import { joinExtras, noExtras, sameExtras, toExtras, type DraftExtras } from './draft-extras'
 
-type Words = Omit<ChatDraft, 'conversationId'>
+type Words = Omit<ChatDraft, 'conversationId'> & { readonly homeFolderId?: string }
 type SplitDrafts = (source: OpenConversation, target: OpenConversation) => { left: OpenConversation; next: OpenConversation }
+
+interface DraftMoveResult {
+  ok: boolean
+  reason?: string
+}
+
+function failedMove(result: Awaited<ReturnType<ChatDomainService['saveDraft']>>): DraftMoveResult {
+  if (!result.ok) return { ok: false, reason: result.error.customerMessage }
+  if (result.data.problem === 'no-room') return { ok: false, reason: '草稿空间不足，请先清理不需要的草稿再试。' }
+  if (result.data.cause === 'disk-full') return { ok: false, reason: '磁盘已满，请腾出空间再试。' }
+  if (result.data.cause === 'in-use') return { ok: false, reason: '文件可能被其他程序占用，请关闭占用它的程序再试。' }
+  return { ok: false, reason: '草稿未能写入电脑，请检查磁盘空间后重试。' }
+}
 
 interface Handed {
   readonly words: Words
@@ -21,7 +34,7 @@ export interface DraftKeeperOptions {
   getState(): ChatSessionState
   notify(text: string): void
   /** 上次没发出去的字读回来了，填回输入框。 */
-  onRestore(drafts: ReadonlyArray<ChatDraft>): void
+  onRestore(drafts: ReadonlyArray<ChatDraft>, folder: ChatDraftsSnapshot['homeFolder']): void
   /** 文字和选择的名称是否还没确认写入，或删空还没确认。 */
   onRiskChange(atRisk: boolean): void
 }
@@ -78,10 +91,12 @@ function toWords(text: string, extras: DraftExtras): Words {
   return extras.length === 0 ? { text } : { text, extras }
 }
 
-function homeWordsOf({ homeText, homeMissing, homeAttachments, homeSkills, folders, folderId, startProject }: ChatSessionState): Words {
+function homeWordsOf({ homeText, homeMissing, homeAttachments, homeSkills, folders, folderId, startProject }: ChatSessionState, supportsFolder: boolean): Words {
   // 新建时项目是替客户放好的，一个字没写就不用记，下次打开也不用说少了它。
   const folderName = startProject ? homeText.trim() === '' ? undefined : startProject.name : folders.find(({ id }) => id === folderId)?.name
-  return toWords(homeText, joinExtras(homeMissing, toExtras(homeAttachments, homeSkills, folderName)))
+  const words = toWords(homeText, joinExtras(homeMissing, toExtras(homeAttachments, homeSkills, folderName)))
+  return supportsFolder && folderId && !startProject && folderName && !homeMissing.some(item => item.kind === 'folder')
+    ? { ...words, homeFolderId: folderId } : words
 }
 
 /** 同名截图也各占一个位置。分次补选后，切到另一条问题和关窗都按同一个顺序记名字。 */
@@ -126,7 +141,7 @@ function sameWords(left: Words | undefined, right: Words): boolean {
   const a = left?.continuation
   const b = right.continuation
   return (left?.text ?? '') === right.text && left?.unconfirmedText === right.unconfirmedText && left?.unconfirmedRepeats === right.unconfirmedRepeats
-    && left?.heldQuestions === right.heldQuestions
+    && left?.heldQuestions === right.heldQuestions && left?.homeFolderId === right.homeFolderId
     && sameExtras(left?.extras, right.extras) && sameExtras(left?.unconfirmedExtras, right.unconfirmedExtras)
     && sameChoice(a, b) && sameChoice(left?.forkDraftChoice, right.forkDraftChoice)
     && a?.retryText === b?.retryText && sameExtras(a?.retryExtras, b?.retryExtras)
@@ -142,7 +157,7 @@ function isEmpty({ text, unconfirmedText, extras, continuation, heldQuestions }:
  */
 export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskChange }: DraftKeeperOptions) {
   /** 读回来以前是 null。这之前一个字都不交，不然会盖掉上次存的。 */
-  let kept: Pick<ChatDraftsSnapshot, 'owner' | 'maxTextLength' | 'supportsHomeOverflow'> | null = null
+  let kept: Pick<ChatDraftsSnapshot, 'owner' | 'maxTextLength' | 'supportsHomeOverflow'> & { supportsFolder: boolean } | null = null
   let round = 0
   /** 写不进电脑这件事说过了，写得进去以后再出事才再说。 */
   let toldNotWritten = false
@@ -234,7 +249,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
 
   function follow() {
     const state = getState()
-    const boxes: ReadonlyArray<readonly [string | null, Words]> = [[null, homeWordsOf(state)], ...Object.entries(state.conversations).map(([id, view]) => [id, wordsOf(view)] as const)]
+    const boxes: ReadonlyArray<readonly [string | null, Words]> = [[null, homeWordsOf(state, !!kept?.supportsFolder)], ...Object.entries(state.conversations).map(([id, view]) => [id, wordsOf(view)] as const)]
     if (!kept) return onRiskChange(boxes.some(([, words]) => !isEmpty(words)))
     for (const [id, words] of boxes) {
       const outgoing = id === null ? undefined : state.conversations[id]?.outgoing
@@ -246,39 +261,43 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
   }
 
   /** 旧稿先记下要送去的对话和交接后留下的内容。新稿回执之前，任一处失败都能从旧稿找回。 */
-  async function move(from: string, to: string, split: SplitDrafts): Promise<boolean> {
+  async function move(from: string, to: string, split: SplitDrafts): Promise<DraftMoveResult> {
     const source = getState().conversations[from]
     const target = getState().conversations[to]
-    if (!kept || !source || !target || from === to || moving || unread.has(from) || unread.has(to)) return false
+    if (!kept || !source || !target || from === to || moving || unread.has(from) || unread.has(to)) return { ok: false }
     const { owner, maxTextLength } = kept
     const { left, next } = split(source, target)
     // 只有明确没发出的原句才可以搬。交接记录只带正文和名称，不携带旧对话的重试指令。
     const original = wordsOf(source.retryChoice && source.outgoing?.status.kind === 'blocked' ? { ...source, retryChoice: undefined } : source)
     const remainder = wordsOf(left)
     const destination = wordsOf(next)
-    if (original.text.length > maxTextLength || destination.text.length > maxTextLength) return false
+    if (original.text.length > maxTextLength || destination.text.length > maxTextLength) return { ok: false, reason: '草稿过长，请缩短后再试。' }
     const transfer = { from, to }
     moving = transfer
     reportRisk()
-    async function transferWords(sender: string, receiver: string, before: Words, stay: Words, arrive: Words) {
+    async function transferWords(sender: string, receiver: string, before: Words, stay: Words, arrive: Words): Promise<DraftMoveResult> {
       const prepared = await chat.saveDraft({
         owner, conversationId: sender, ...before,
         folderMove: { to: receiver, text: stay.text, ...(stay.extras && { extras: stay.extras }) },
       })
-      if (moving !== transfer || !prepared.ok || !prepared.data.kept) return false
+      if (moving !== transfer) return { ok: false }
+      if (!prepared.ok || !prepared.data.kept) return failedMove(prepared)
       // 记录实际写下的版本。接收失败时，follow 会恢复原来单独保存的重试选项。
       handed.set(sender, { words: before, tooLong: false, pending: false, lost: false })
-      if (!getState().conversations[from] || !getState().conversations[to]) return false
+      if (!getState().conversations[from] || !getState().conversations[to]) return { ok: false }
       const saved = await chat.saveDraft({ owner, conversationId: receiver, ...arrive, folderMove: { from: sender } })
-      if (moving !== transfer || !saved.ok || !saved.data.kept) return false
+      if (moving !== transfer) return { ok: false }
+      if (!saved.ok || !saved.data.kept) return failedMove(saved)
       handed.set(receiver, { words: arrive, tooLong: false, pending: false, lost: false })
-      return true
+      return { ok: true }
     }
     try {
-      if (!await transferWords(from, to, original, remainder, destination) || moving !== transfer) return false
+      const saved = await transferWords(from, to, original, remainder, destination)
+      if (!saved.ok) return saved
+      if (moving !== transfer) return { ok: false }
       const current = getState().conversations[from]
       const received = getState().conversations[to]
-      if (!current || !received || current.outgoing !== source.outgoing) return false
+      if (!current || !received || current.outgoing !== source.outgoing) return { ok: false }
       const latest = split(current, received)
       const keptHere = wordsOf(latest.left)
       const moved = wordsOf(latest.next)
@@ -287,15 +306,15 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
       // 等回执时才改了下一句，它已经跟原话到了新处。用同样的两笔交接把它送回去，
       // 否则写完原处、还没从新处撤下就退出，重开时同一份字和附件会出现两次。
       if (changedHere && changedThere && keptHere.text.trim() && keptHere.text.length <= maxTextLength) {
-        if (await transferWords(to, from, destination, moved, keptHere)) return moving === transfer
-        if (moving !== transfer) return false
+        const returned = await transferWords(to, from, destination, moved, keptHere)
+        if (returned.ok || moving !== transfer) return { ok: moving === transfer }
       }
       if (changedHere) await hand(from, keptHere, transfer)
-      if (moving !== transfer) return false
+      if (moving !== transfer) return { ok: false }
       if (changedThere) await hand(to, moved, transfer)
-      return moving === transfer
+      return { ok: moving === transfer }
     } catch {
-      return false
+      return { ok: false }
     } finally {
       if (moving === transfer) moving = undefined
     }
@@ -326,18 +345,20 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     // 头一次全要。后来只要上次没读出来的，别的早就在屏幕上了。
     const isNew = (id: string | null) => kept === null || unread.has(id)
     const found = drafts.filter(({ conversationId }) => isNew(conversationId))
+    const { homeFolder } = result.data
     unread = new Set(left.filter(isNew))
     const restored = found.map(draft => {
       const { conversationId, homeOverflow, ...words } = draft
       const homeBase = conversationId === null && (homeOverflow !== undefined || getState().homeText.length > 0) ? words.text : undefined
       if (homeOverflow !== undefined) words.text = joinWords(words.text, homeOverflow)
-      handed.set(conversationId, { words, homeBase, tooLong: false, pending: false, lost: notWritten })
+      const saved = conversationId === null && homeFolder ? { ...words, homeFolderId: homeFolder.folderId } : words
+      handed.set(conversationId, { words: saved, homeBase, tooLong: false, pending: false, lost: notWritten })
       if (conversationId !== null) waiting.set(conversationId, draft)
       return { conversationId, ...words }
     })
-    onRestore(restored)
+    onRestore(restored, homeFolder)
     // 都填回去了才开始交，填到一半的空输入框不能当成客户删空了。
-    kept = { owner: { siteId, userId }, maxTextLength, supportsHomeOverflow: result.data.supportsHomeOverflow }
+    kept = { owner: { siteId, userId }, maxTextLength, supportsHomeOverflow: result.data.supportsHomeOverflow, supportsFolder: homeFolder !== undefined }
     follow()
     // 主程序手里有、电脑里还没有的，再交一遍才知道写进去了没有。
     handLost()

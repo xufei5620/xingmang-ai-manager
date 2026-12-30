@@ -75,7 +75,7 @@ describe('coding domain runtime', () => {
   it('adds a chosen folder, writes it under this account, and opens it again', async () => {
     const { runtime } = createFixture()
     const { project: added } = take(await runtime.service.addProject())
-    expect(electron.showOpenDialog).toHaveBeenCalledWith({}, { title: '选择项目文件夹', properties: ['openDirectory', 'createDirectory'] })
+    expect(electron.showOpenDialog).toHaveBeenCalledWith({}, { title: '选择工作文件夹', properties: ['openDirectory', 'createDirectory'] })
     expect(added?.name).toBe('shop')
     expect(fs.existsSync(path.join(root, 'data', 'code-workbench', 'v1', 'xm', 'user-7', 'workspace.json'))).toBe(true)
     take(await runtime.service.openFolder({ projectId: added!.projectId }))

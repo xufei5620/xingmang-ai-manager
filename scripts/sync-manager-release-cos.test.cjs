@@ -8,6 +8,7 @@ const { gzipSync } = require('node:zlib')
 const YAML = require('yaml')
 const fc = require('fast-check')
 const { createCosStore } = require('./cos-sync-utils.cjs')
+const { macosMinimumVersions } = require('./update-release-utils.cjs')
 const { safeManagerSyncFailure } = require('./cos-manager-sync-diagnostics.cjs')
 const {
   API_LATEST_KEY,
@@ -64,6 +65,7 @@ function fixture(t, { platforms = ['windows'], version = VERSION, payload = 'rel
     }
     fs.writeFileSync(path.join(directory, file.fileName), YAML.stringify({
       version,
+      ...(file.platform === 'macos' ? { minimumSystemVersion: macosMinimumVersions(version).darwin } : {}),
       ...identity,
       files,
       path: files[0].url,

@@ -17,7 +17,7 @@ const looks: Readonly<Record<MessageSource, Pick<MessageEntry, 'icon' | 'tone' |
 }
 
 export function toMessageEntry({ id, source, category, title, detail, at, unread }: MessageCenterItem): MessageEntry {
-  // 主程序把首次告知也归在公告里。只调整列表的筛选，不影响告知、已读和设置里的待确认项。
-  const privacyNotice = source === 'settings' && category === 'announcement'
-  return { id, category: privacyNotice ? null : category, title, detail, at, unread, ...looks[source] }
+  // 首次告知、手机遥控提示只在铃铛和「全部」里看，不算站点公告。
+  const settingsNotice = source === 'settings' && category === 'announcement'
+  return { id, category: settingsNotice ? null : category, title, detail, at, unread, ...looks[source] }
 }

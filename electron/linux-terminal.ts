@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { cliCloseWindowPrompt, cliExitHintLines, linuxFolderAccessHintLines } from './cli-exit-hint'
 import {
+  buildCliNotificationScopeLines,
   captureLauncherIdentity,
   cleanupStaleTerminalDirectoriesOnce,
   quotePosixArgument,
@@ -245,6 +246,8 @@ export interface LinuxTerminalScriptPlan {
   /** 窗口标题，例如「Claude Code · 星芒AI」。 */
   title: string
   env: NodeJS.ProcessEnv
+  /** 只供这次 CLI 的提醒脚本使用。null 清掉旧标记，缺省为其他用途的启动。 */
+  cliNotificationScope?: string | null
   /**
    * 这次打开不交给工具的变量（provider-launch-service.ts 的 launchExcludedEnvironmentVariables）。env 里已经去掉了，
    * 脚本再 unset 一次，免得命令窗口程序自己环境里的那份补上来；缺省 = 不 unset。
@@ -422,6 +425,7 @@ export function buildLinuxTerminalScript(plan: LinuxTerminalScriptPlan): string 
     'fi',
     ...(cleared.length ? [`unset ${cleared.join(' ')}`] : []),
     ...environmentExports,
+    ...buildCliNotificationScopeLines(plan.cliNotificationScope),
     // 不 exec：工具退出后还要留在脚本里补一句中文，再等回车关窗口。trap 让 sh 在用户按
     // Ctrl+C 时不跟着工具一起被打断；它是处理函数不是忽略，工具照旧收到默认的 SIGINT。
     "trap ':' INT",

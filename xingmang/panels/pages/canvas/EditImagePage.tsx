@@ -54,6 +54,7 @@ export interface LocalWork {
 }
 
 export interface EditImagePageProps {
+  generationHistory?: ReactNode
   features: CanvasFeatures
   image: EditableImage | undefined
   versions: ReadonlyArray<ImageVersion>
@@ -128,7 +129,7 @@ function CropFrame({ box, factor, ratio, size, onChange }: CropFrameProps) {
   )
 }
 
-export function EditImagePage({ features, image, versions, currentVersionId, backgrounds, options, submitting, outputs = [], cutout, cropping, cropped, start, onPickImage, onStop, onRetry, onCheck, onSubmit, onCrop, onRecrop, onUndo, onOpenVersion, onAddToBoard, onDownload, onNotify }: EditImagePageProps) {
+export function EditImagePage({ features, image, versions, currentVersionId, backgrounds, options, submitting, outputs = [], cutout, cropping, cropped, start, generationHistory, onPickImage, onStop, onRetry, onCheck, onSubmit, onCrop, onRecrop, onUndo, onOpenVersion, onAddToBoard, onDownload, onNotify }: EditImagePageProps) {
   const available = tools.filter((item) => editToolAvailable(item.tool, features))
   const [tool, setTool] = useState<EditTool>(() => available.find((item) => item.tool === start?.tool)?.tool ?? available[0]?.tool ?? 'crop')
   const once = useSubmitOnce(cutout?.running || cropping)
@@ -158,7 +159,7 @@ export function EditImagePage({ features, image, versions, currentVersionId, bac
   if (!image) {
     return (
       <div className="canvas-section">
-        <PageHeader title="修改图片" />
+        <PageHeader title="修改图片">{generationHistory}</PageHeader>
         <div className="canvas-nothing"><Icon name="image-plus" size={34} /><b>选择要修改的图片</b><span>支持局部修改、更换背景、抠图、裁剪和调整角度</span><Button variant="primary" onClick={onPickImage}>选择图片</Button></div>
       </div>
     )
@@ -257,6 +258,7 @@ export function EditImagePage({ features, image, versions, currentVersionId, bac
   return (
     <div className="canvas-section">
       <PageHeader title="修改图片">
+        {generationHistory}
         <Button onClick={onUndo}><Icon name="undo-2" size={16} />撤销</Button>
         <Button onClick={onAddToBoard}><Icon name="workflow" size={16} />添加到画布</Button>
         <Button variant="primary" onClick={onDownload}><Icon name="download" size={16} />下载</Button>

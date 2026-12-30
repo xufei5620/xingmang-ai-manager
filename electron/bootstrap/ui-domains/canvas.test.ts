@@ -4,6 +4,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { canvasFixture, solidPng } from '../../canvas-projects/canvas-fixture.test-support'
 import { dataOf } from '../../canvas-projects/canvas-service.test-support'
 import type { CanvasVideoSender } from '../../canvas-projects/canvas-video-sender'
+import { createChatCredentialCoordinator, type ChatCredentialCoordinator, type ChatKeyStoreLike } from '../../chat-credential-coordinator'
+import { createNewApiClient } from '../../new-api-client'
+import { createSub2ApiRelayBackend } from '../../sub2api-relay-backend'
 import * as safeLocalData from '../../safe-local-data'
 import { until } from '../../until.test-support'
 import { createCanvasRuntime, resolveCanvasVideoTrial } from './canvas'
@@ -26,11 +29,12 @@ beforeEach(() => {
   electron.showSaveDialog.mockReset()
 })
 
-async function fixture(canvasVideoSender: CanvasVideoSender | null = null) {
-  const stored = await canvasFixture()
+async function fixture(canvasVideoSender: CanvasVideoSender | null = null, catalog?: { site: 'xm' | 'api'; credentials: ChatCredentialCoordinator }) {
+  const stored = await canvasFixture({ siteId: catalog?.site === 'api' ? 'solov-api' : 'solov' })
   const realm = () => ({
     captureRecovery: stored.capture, generationDesk: stored.openDesk(), canvasPictureSender: { send: vi.fn(), download: vi.fn() }, canvasVideoSender,
-    listImageGroups: vi.fn(async () => [{ name: '视频', ratio: 1 }]), chatCredentials: { prepareGroup: vi.fn(async () => ({ models: ['minimax-h3-base'] })) },
+    listImageGroups: catalog ? catalog.credentials.listGroups : vi.fn(async () => [{ name: '视频', ratio: 1 }]),
+    chatCredentials: catalog?.credentials ?? { prepareGroup: vi.fn(async () => ({ models: ['minimax-h3-base'] })) },
     canvasProjects: { listTransferable: vi.fn(async () => []) }, canvasProjectAssets: { readImageOwned: vi.fn() },
   })
   const current = { realm: realm() }
@@ -38,12 +42,75 @@ async function fixture(canvasVideoSender: CanvasVideoSender | null = null) {
   const runtimeLog = { log: vi.fn(), exception: vi.fn() }
   const runtime = createCanvasRuntime({
     platform: 'win32', runtimeLog, accountSessionReady: Promise.resolve(), userDataDirectory: stored.userData, mainWindow: () => null, currentBusiness,
-    captureAccount: () => ({ lease: { siteId: 'xm', userId: stored.state.userId, sessionRevision: stored.state.revision }, isCurrent: () => true }),
+    captureAccount: () => ({ lease: { siteId: catalog?.site ?? 'xm', userId: stored.state.userId, sessionRevision: stored.state.revision }, isCurrent: () => true }),
   } as unknown as UiDomainEnvironment, canvasVideoSender ? { video: true } : undefined)
   return { stored, runtime, current, currentBusiness, runtimeLog, realm }
 }
 
 describe('canvas runtime', () => {
+  it.each(['xm', 'api'] as const)('keeps recovery and manual model reads free of key writes all the way to %s', async (site) => {
+    const requests: string[] = []
+    const group = '生图分组'
+    const user = { id: 7, username: 'tester', email: 'tester@example.test', status: 'active', role: 'user', balance: 10 }
+    const client = site === 'xm' ? createNewApiClient({
+      baseUrl: 'https://xm.test.internal',
+      async fetchImpl(input, init) {
+        const path = new URL(input).pathname
+        requests.push(`${init?.method ?? 'GET'} ${path}`)
+        if (path === '/api/user/login') return Response.json({ success: true, message: '', data: {
+          access_token: 'test-access-token', access_expires_at: '2099-01-01T00:00:00Z',
+          user: { id: user.id, username: user.username, role: 1, group: 'default', quota: 1000, used_quota: 0 },
+        } }, { headers: { 'set-cookie': 'refresh_token=fixture; Path=/; HttpOnly' } })
+        if (path === '/api/user/self/groups') return Response.json({ success: true, message: '', data: { [group]: { desc: group, ratio: 1 } } })
+        if (path === '/api/user/models') return Response.json({ success: true, message: '', data: ['gpt-image-2'] })
+        throw new Error('unexpected request')
+      },
+    }) : createSub2ApiRelayBackend({
+      async fetchImpl(input, init) {
+        const path = new URL(input).pathname
+        requests.push(`${init.method} ${path}`)
+        const reply = (data: unknown) => Response.json({ code: 0, data })
+        if (path === '/api/v1/settings/public') return reply({ site_name: 'fixture', turnstile_enabled: false })
+        if (path === '/api/v1/auth/login') return reply({ user, access_token: 'fixture', refresh_token: 'fixture-refresh', expires_in: 3600, token_type: 'Bearer' })
+        if (path === '/api/v1/auth/me' || path === '/api/v1/user/profile') return reply(user)
+        if (path === '/api/v1/groups/available') return reply([{ id: 1, name: group, status: 'active', platform: 'openai', rate_multiplier: 1 }])
+        if (path === '/api/v1/keys' && init.method === 'GET') return reply({ items: [], total: 0 })
+        if (path === '/api/v1/keys' || path === '/api/v1/keys/1') return reply({
+          id: 1, user_id: 7, group_id: 1, name: 'xingmang-chat', key: 'sk-test-only', status: 'active', quota: 0,
+          quota_used: 0, created_at: '2026-09-01T00:00:00Z', expires_at: null, last_used_at: null,
+        })
+        throw new Error('unexpected request')
+      },
+    }).client
+    await client.login({ username: user.email, password: 'fixture-only' })
+    requests.length = 0
+    const keyStore: ChatKeyStoreLike = { read: vi.fn(async () => []), upsert: vi.fn(async () => true), remove: vi.fn(), captureRevision: () => 0 }
+    const modelService = { fetchAvailableModels: vi.fn(async () => ['gpt-image-2']) }
+    const credentials = createChatCredentialCoordinator({ accountService: client, keyStore, modelService })
+    const { runtime, current } = await fixture(null, { site, credentials })
+    try {
+      const first = await runtime.service.getGenerationOptions()
+      const again = await runtime.service.getGenerationOptions()
+      expect(requests).toEqual(site === 'xm' ? ['GET /api/user/self/groups', 'GET /api/user/models'] : expect.arrayContaining(['GET /api/v1/groups/available']))
+      expect(requests.filter((entry) => !entry.startsWith('GET ') || entry.includes('/keys'))).toEqual([])
+      expect(keyStore.upsert).not.toHaveBeenCalled()
+      expect(keyStore.remove).not.toHaveBeenCalled()
+      expect(modelService.fetchAvailableModels).not.toHaveBeenCalled()
+      if (site === 'api') {
+        for (const result of [first, again]) expect(result).toMatchObject({ ok: false, error: { code: 'MODEL_UNAVAILABLE', customerMessage: expect.stringContaining('生成') } })
+        const prepared = await runtime.service.getGenerationOptions({ prepareForGeneration: true })
+        expect(dataOf(prepared).image[0]?.models[0]?.id).toBe('gpt-image-2')
+        expect(requests.filter((entry) => entry.startsWith('POST '))).toEqual(['POST /api/v1/keys'])
+        expect(keyStore.upsert).toHaveBeenCalledOnce()
+      } else {
+        for (const result of [first, again]) expect(dataOf(result).image[0]?.models[0]?.id).toBe('gpt-image-2')
+      }
+      expect(current.realm.canvasPictureSender.send).not.toHaveBeenCalled()
+    } finally {
+      runtime.dispose?.()
+    }
+  })
+
   it('opens video in the 0.9 test packages only, and nowhere that reaches customers', async () => {
     for (const version of ['0.9.0', '0.9.12', '0.9.3-beta.1']) expect(resolveCanvasVideoTrial(version)).toBe(true)
     for (const version of ['0.2.28', '0.90.0', '1.0.0', '1.0.9', '10.9.0', '1.0.0-0.9.1', '']) expect(resolveCanvasVideoTrial(version)).toBeUndefined()

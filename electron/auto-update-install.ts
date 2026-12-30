@@ -34,6 +34,7 @@ import path from 'node:path'
 import { macKeychainUpdateHint } from './mac-keychain-update-copy'
 import { ensureSafeDataDirectory, readSafeUtf8FileSync, writeAtomicSafeUtf8File } from './safe-local-data'
 import { resolveInstallableUpdateOnQuit } from './quit-blocking-tasks'
+import { uiPageNames } from './ui-page-names'
 import { updateInstallLaunchTimeoutCode, type UpdateInstallMethod, type UpdateSnapshot } from './updater'
 import { isRecord } from './input-guards'
 
@@ -458,8 +459,8 @@ export function quitInstallPrompt(version: string | null, installMethod: UpdateI
     message: rollbackVersion
       ? `建议回退的 ${rollbackVersion} 版已下载，是否一并安装？`
       : version ? `新版本 ${version} 已下载，是否一并安装？` : '新版本已下载，是否一并安装？',
-    detail: `安装耗时很短，完成后将自动打开。${platform === 'darwin' ? macKeychainUpdateHint : ''}${resume}`,
-    buttons: ['安装并退出', later],
+    detail: `星芒将先关闭，安装完成后自动打开。${platform === 'darwin' ? macKeychainUpdateHint : ''}${resume}`,
+    buttons: [uiPageNames().restartToUpdate, later],
   }
 }
 

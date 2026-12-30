@@ -32,6 +32,13 @@ describe('the announcement on the top bar', () => {
     expect(pick([item('sale', { ended: true }), item('old')])).toBeUndefined()
   })
 
+  it.each(['recharge', 'invite'] as const)('stops showing an unread %s at its explicit deadline without another snapshot', (kind) => {
+    const list = snapshot([item('sale', { kind, endsAt: new Date(now).toISOString() }), item('old')])
+    expect(pickBarAnnouncement(list, null, now - 1)?.id).toBe('sale')
+    expect(pickBarAnnouncement(list, null, now)).toBeNull()
+    expect(pickBarAnnouncement(list, null, now + 1)).toBeNull()
+  })
+
   it('waits while the same announcement is about to open by itself', () => {
     expect(pick([item('new')], 'new')).toBeUndefined()
     expect(pick([item('new'), item('old')], 'old')).toBe('new')

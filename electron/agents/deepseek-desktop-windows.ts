@@ -25,8 +25,8 @@ export interface DeepSeekWindowsOptions {
 }
 
 const product = 'DeepSeek Harness'
-const verificationFailed = '无法确认 DeepSeek 桌面版的程序或数字签名，请重新检测。'
-const registrationFailed = 'DeepSeek 桌面版安装记录不完整或安装位置已变化，请重新检测。'
+const verificationFailed = '无法确认 DeepSeek 桌面端的程序或数字签名，请重新检测。'
+const registrationFailed = 'DeepSeek 桌面端安装记录不完整或安装位置已变化，请重新检测。'
 
 function assertReady(options: DeepSeekWindowsOptions): void {
   options.signal.throwIfAborted()
@@ -38,7 +38,7 @@ function validateProgramPath(file: string, uninstall: boolean): void {
     || file.slice(3).split('\\').some(part => !part || /[. ]$/.test(part))
     || path.win32.extname(file).toLowerCase() !== '.exe'
     || (uninstall && (path.win32.dirname(file).length <= 3 || path.win32.basename(file).toLowerCase() !== 'deepseek harness.exe'))) {
-    throw new Error('无法确认 DeepSeek 桌面版的程序位置，请重新检测。')
+    throw new Error('无法确认 DeepSeek 桌面端的程序位置，请重新检测。')
   }
 }
 
@@ -155,25 +155,25 @@ async function checkWithWindows(
 async function changeDeepSeekWindows(file: string, uninstall: boolean, options: DeepSeekWindowsOptions): Promise<void> {
   assertReady(options)
   if (options.windowsExecutionMode !== 'same-user') {
-    throw new Error('请以普通方式重新打开星芒，再安装或卸载 DeepSeek 桌面版。')
+    throw new Error('请以普通方式重新打开星芒，再安装或卸载 DeepSeek 桌面端。')
   }
   validateProgramPath(file, uninstall)
   const target = uninstall ? path.win32.join(path.win32.dirname(file), 'Uninstall DeepSeek Harness.exe') : file
   const check = options.createFileCheck ?? createUnchangedFileCheck
-  const unchanged = check(target, 'DeepSeek 桌面版安装或卸载程序')
-  const sameApp = uninstall ? check(file, 'DeepSeek 桌面版') : undefined
+  const unchanged = check(target, 'DeepSeek 桌面端安装或卸载程序')
+  const sameApp = uninstall ? check(file, 'DeepSeek 桌面端') : undefined
   function assertUnchanged(): void {
     try {
       if (unchanged() && (!sameApp || sameApp())) return
     } catch { /* Missing, changed and redirected files all fail closed. */ }
-    throw new Error('DeepSeek 桌面版的程序不存在或已变化，请重新检测。')
+    throw new Error('DeepSeek 桌面端的程序不存在或已变化，请重新检测。')
   }
 
   assertUnchanged()
   let registration: boolean
   let version: unknown
   try {
-    const { bytes, size } = await (options.readPrefix ?? readBoundedFilePrefix)(target, 2 * 1024 * 1024, 'DeepSeek 桌面版程序')
+    const { bytes, size } = await (options.readPrefix ?? readBoundedFilePrefix)(target, 2 * 1024 * 1024, 'DeepSeek 桌面端程序')
     if (!matchesNsisRole(bytes, size, uninstall)) throw new Error(verificationFailed)
     assertReady(options)
     const result: unknown = JSON.parse(await checkWithWindows(options, target, buildDeepSeekDesktopSignatureScript(uninstall)))
@@ -188,7 +188,7 @@ async function changeDeepSeekWindows(file: string, uninstall: boolean, options: 
   assertReady(options)
   if (!registration) throw new Error(registrationFailed)
   if (options.version !== undefined && version !== options.version) {
-    throw new Error('DeepSeek 桌面版的程序版本与预期不符，请重新检测。')
+    throw new Error('DeepSeek 桌面端的程序版本与预期不符，请重新检测。')
   }
   assertUnchanged()
   const commandOptions = windowsCommandOptions(options)
@@ -210,8 +210,8 @@ async function changeDeepSeekWindows(file: string, uninstall: boolean, options: 
     }
   } catch {
     throw new Error(uninstall
-      ? 'DeepSeek 桌面版卸载未完成，请确认已完全退出后重新检测。'
-      : 'DeepSeek 桌面版安装未完成，请重新检测。')
+      ? 'DeepSeek 桌面端卸载未完成，请确认已完全退出后重新检测。'
+      : 'DeepSeek 桌面端安装未完成，请重新检测。')
   }
 }
 

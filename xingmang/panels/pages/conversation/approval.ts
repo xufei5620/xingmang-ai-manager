@@ -1,4 +1,5 @@
 import type { ChatApprovalDetails, ChatApprovalFileItem } from '../../../core/chat-contract'
+import type { DesktopPlatform } from '../../app/types'
 import type { IconName } from '../../ui/Icon'
 import { flattenStatement } from './format'
 
@@ -54,17 +55,19 @@ function titleFor(details: ChatApprovalDetails): string {
     case 'ambiguous-delete': return '运行包含删除操作的命令'
     case 'network': return details.networkHost?.trim() ? `连接网络：${flattenStatement(details.networkHost)}` : '连接网络'
     case 'external-folder': return '访问其他文件夹'
-    case 'connector': return details.connectorName?.trim() ? `使用 ${flattenStatement(details.connectorName)}` : '使用连接器'
+    case 'connector': return details.connectorName?.trim() ? `使用 ${flattenStatement(details.connectorName)}` : '使用外部服务（MCP）'
     case 'other': return '执行操作'
   }
 }
 
-function statementFor(details: ChatApprovalDetails, complete: boolean): ApprovalView['statement'] {
+function statementFor(details: ChatApprovalDetails, complete: boolean, platform?: DesktopPlatform): ApprovalView['statement'] {
   if (details.kind === 'edit-file' && !details.files.length) return { text: '没法确认文件位置', from: 'incomplete' }
   if (!complete) return { text: '内容不完整，无法批准', from: 'incomplete' }
   if (details.kind === 'ambiguous-delete') return { text: '未能识别将删除哪些文件', from: 'app' }
   if (details.kind === 'delete-file' && details.trashDisposition !== 'unknown') {
-    return { text: details.trashDisposition === 'trash' ? '移到回收站' : '直接删除，不进入回收站', from: 'app' }
+    const macos = platform === 'macos'
+    if (details.trashDisposition === 'trash') return { text: macos ? '移到废纸篓' : '移到回收站', from: 'app' }
+    return { text: macos ? '直接删除，不进入废纸篓' : '直接删除，不进入回收站', from: 'app' }
   }
   const purpose = flattenStatement(details.aiPurpose ?? '')
   return purpose ? { text: purpose, from: 'ai' } : undefined
@@ -83,7 +86,7 @@ function tagsFor(details: ChatApprovalDetails): ReadonlyArray<ApprovalTag> {
   return !marked && details.files.some(({ outsideProjectFolder }) => outsideProjectFolder) ? [...tags, { label: '涉及项目以外的文件夹', warning: true }] : tags
 }
 
-export function describeApproval(details: ChatApprovalDetails): ApprovalView {
+export function describeApproval(details: ChatApprovalDetails, platform?: DesktopPlatform): ApprovalView {
   // 移动文件时，主进程有时只能确认越界，不能安全列出文件名。
   const outside = details.kind === 'edit-file' && (
     details.files.some(file => file.outsideProjectFolder)
@@ -91,7 +94,7 @@ export function describeApproval(details: ChatApprovalDetails): ApprovalView {
   )
   const canAllow = !outside && isComplete(details)
   const command = details.command?.trim() ? details.command : undefined
-  const statement = outside ? { text: '在项目文件夹以外，不能批准', from: 'incomplete' as const } : statementFor(details, canAllow)
+  const statement = outside ? { text: '在工作文件夹以外，不能批准', from: 'incomplete' as const } : statementFor(details, canAllow, platform)
   return {
     icon: icons[details.kind],
     // 越界时只能列出确认不能改的文件，不能把这份清单当成整次修改的总数。

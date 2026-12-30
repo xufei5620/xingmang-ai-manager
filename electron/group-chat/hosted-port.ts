@@ -120,7 +120,10 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
     }
     // 还在算忙。客户点停止会再关一次，关掉了再把这一轮的结果交出去。
     held.set(event.conversationId, event)
-    emit({ type: 'activity', conversationId: event.conversationId, turnId: event.turnId, label: '等待退出' })
+    emit({
+      type: 'activity', conversationId: event.conversationId, turnId: event.turnId, label: '等待退出',
+      ...(event.type !== 'completed' && event.sendUnconfirmed ? { sendUnconfirmed: true as const } : {}),
+    })
   }
 
   function forward(event: HostedChatEvent): void {
@@ -165,10 +168,15 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
       case 'completed':
         return end({ ...turn, type: 'completed', answer: event.answer }, event.toolClosed)
       case 'stopped':
-        return end({ ...turn, type: 'stopped', hasProgress: event.hasProgress }, event.toolClosed)
-      case 'failed':
+      case 'failed': {
+        const interrupted = {
+          ...turn, hasProgress: event.hasProgress,
+          ...(event.sendUnconfirmed ? { sendUnconfirmed: true as const } : {}),
+        }
+        if (event.type === 'stopped') return end({ ...interrupted, type: 'stopped' }, event.toolClosed)
         // 没有回字不代表请求没发出去。只有确认没发才省去扣费提醒。
-        return end({ ...turn, type: 'failed', hasProgress: event.hasProgress, failure: inGroup(event.error, event.requestSent !== false) }, event.toolClosed)
+        return end({ ...interrupted, type: 'failed', failure: inGroup(event.error, event.requestSent !== false) }, event.toolClosed)
+      }
     }
   }
 

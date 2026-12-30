@@ -25,7 +25,8 @@ describe('the question before paying twice', () => {
 
   it('sends the customer to the usage details when the earlier one failed, and never calls it free', () => {
     const failed = render(true)
-    expect(failed).toContain('上一次没有做成，可能已扣费')
+    expect(failed).toContain('<h2>上一次可能已经扣费，再生成一次？</h2>')
+    expect(failed).toContain('上一次没有做成')
     expect(failed).toContain('请先到用量明细核对。重新生成会再扣一次费用。')
     expect(failed).not.toMatch(/查询结果|已退款|没有扣费|未扣费/)
   })

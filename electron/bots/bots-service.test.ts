@@ -12,8 +12,10 @@ import { relayQuotaFailureMessages } from '../relay-quota-failure'
 import { createServiceContext } from '../system-service-context'
 import { CHAT_MODEL_UNAVAILABLE_MESSAGE } from '../ui-bridge/core/chat-contract'
 import { createUnattendedModelClient, UnattendedModelError, type UnattendedModelRequest } from '../unattended-model/client'
+import { parseStoredBot } from './bot-schema'
 import * as bots from './bots-service'
 import type { BotsService } from './bots-service'
+import { createBotStore } from './bot-store'
 import { createBotsKit, settle, until, unwrap } from './bots.test-support'
 import type { CompanionDetail, CompanionDomainEvent, CompanionTidyPlan, UiAccountLease } from './contract'
 
@@ -76,6 +78,96 @@ async function planned(): Promise<CompanionDetail> {
   unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
   return until(read(companionId), ({ state }) => state === 'awaiting-confirmation')
 }
+
+describe('local Bot details while the model list is pending', () => {
+  async function openWithPendingModels() {
+    const { companionId } = unwrap(await service.addPreset({ kind: 'news' }))
+    unwrap(await service.updateNewsSettings({ companionId, topics: ['天气'], addSite: 'example.com' }))
+    await service.dispose()
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    const listOptions = vi.fn(async () => {
+      await pending
+      return [{ family: 'gpt' as const, displayName: 'GPT', available: true, unavailableReason: null }]
+    })
+    const complete = vi.fn(async () => '')
+    service = kit.createService({ model: { listOptions, complete } })
+    await service.start()
+    const details: CompanionDetail[] = []
+    service.subscribe((event) => {
+      if (event.type === 'companion-changed') details.push(event.detail)
+    })
+    return { companionId, listOptions, complete, release, details }
+  }
+
+  it('opens stored news before the blocked model read and publishes the current detail once', async () => {
+    const { companionId, listOptions, complete, release, details } = await openWithPendingModels()
+    const opened = Promise.all([read(companionId)(), read(companionId)()])
+    try {
+      // 启动已读完存档。打开资讯没有本地 I/O，这一轮结束时应已能看到详情。
+      const local = await Promise.race([opened, new Promise<null>((resolve) => setImmediate(() => resolve(null)))])
+      expect(local?.map((result) => unwrap(result).news?.topics)).toEqual([['天气'], ['天气']])
+      expect(listOptions).toHaveBeenCalledTimes(1)
+      const latest = unwrap(await service.updateNewsSettings({ companionId, topics: ['天气', '体育'] }))
+      details.length = 0
+      release()
+      await settle()
+      expect(details).toEqual([{ ...latest, aiOptions: [{ family: 'gpt', displayName: 'GPT', available: true, unavailableReason: null }] }])
+      expect(complete).not.toHaveBeenCalled()
+    } finally {
+      release()
+      await opened
+    }
+  })
+
+  it('discards model results from a closed account even after returning to it', async () => {
+    const { companionId, release, details } = await openWithPendingModels()
+    const opened = read(companionId)()
+    await settle()
+    kit.signIn('8')
+    kit.signIn('7')
+    await service.start()
+    release()
+    await opened
+    await settle()
+    expect(details).toEqual([])
+    const changed = unwrap(await service.updateNewsSettings({ companionId, topics: ['本地'] }))
+    expect(changed.aiOptions.some((option) => option.available)).toBe(false)
+  })
+
+  it('never starts a model lookup for a draft delayed across an account round trip', async () => {
+    await service.dispose()
+    const request = '每天核对销售表'
+    let started!: () => void
+    const reading = new Promise<void>((resolve) => { started = resolve })
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    async function readRequest() {
+      started()
+      await pending
+      return request
+    }
+    const listOptions = vi.fn(async () => [])
+    const complete = vi.fn(async () => '')
+    service = kit.createService({
+      store: { ...createBotStore({ userDataPath: kit.userData, storage: kit.storage }), readRequest },
+      model: { listOptions, complete },
+    })
+    const delayed = service.describeDraft({ request, clientRequestId: requestId() })
+    try {
+      await reading
+      kit.signIn('8')
+      kit.signIn('7')
+    } finally {
+      release()
+    }
+    expect(await delayed).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(listOptions).not.toHaveBeenCalled()
+    expect(complete).not.toHaveBeenCalled()
+    unwrap(await service.addPreset({ kind: 'news' }))
+    expect(listOptions).toHaveBeenCalledOnce()
+  })
+})
 
 describe('preset setup and explicit scheduling', () => {
   it('keeps previews out of My Bots and does not probe either Mac shortcut', async () => {
@@ -813,6 +905,32 @@ async function waiting(): Promise<{ companionId: string; release: (answer: strin
 describe('a quit that was called off', () => {
   const unauthenticated = { ok: false, error: { code: 'UNAUTHENTICATED' } }
 
+  it('keeps usable AI choices through renaming and switching a restored draft without regenerating it', async () => {
+    kit.answer = (request) => handOver(request, JSON.stringify({
+      name: '销售对账', description: '核对销售表', schedule: { frequency: 'daily', time: '21:30' }, needsFiles: true,
+    }))
+    const configured = new Promise<void>((resolve) => {
+      const stop = service.subscribe((event) => {
+        if (event.type !== 'draft-changed' || event.draft.phase !== 'configuring') return
+        stop()
+        resolve()
+      })
+    })
+    const { draftId } = unwrap(await service.describeDraft({ request: '每天核对销售表', clientRequestId: requestId() }))
+    await configured
+    const draft = unwrap(await service.getOverview()).draft!
+    expect(draft.phase).toBe('configuring')
+    expect(draft.aiOptions).toContainEqual(expect.objectContaining({ family: 'gpt', available: true }))
+    await service.suspend()
+    kit.signIn('7')
+    await service.reopen()
+    const renamed = unwrap(await service.updateDraft({ draftId, revision: draft.revision, name: '新名字' }))
+    expect(renamed.aiOptions).toEqual(draft.aiOptions)
+    const changed = unwrap(await service.updateDraft({ draftId, revision: renamed.revision, ai: 'gpt' }))
+    expect(changed).toMatchObject({ draftId, name: '新名字', ai: 'gpt', aiOptions: draft.aiOptions })
+    expect(kit.requests).toHaveLength(1)
+  })
+
   it('goes on as if nothing had happened, the way the app connects it', async () => {
     system.folder = kit.downloads
     const lease: UiAccountLease = { siteId: 'xm', userId: 7, sessionRevision: 1 }
@@ -1324,12 +1442,19 @@ describe('failures', () => {
     unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
     unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
     const bot = await until(read(companionId), ({ currentRun }) => currentRun?.outcome === 'failed')
-    expect(bot).toMatchObject({ stopReason: 'subscription-limit', stopDetail: '订阅额度暂不可用，请检查订阅或调整扣费方式' })
+    const legacyDetail = '订阅额度暂不可用，请检查订阅或调整扣费方式'
+    const currentDetail = '订阅额度暂不可用，请检查订阅或调整扣费顺序'
+    expect(bot).toMatchObject({ stopReason: 'subscription-limit', stopDetail: currentDetail })
     expect(JSON.stringify(bot)).not.toMatch(/充值|private\/notes/)
     // v1 不认识新的停止原因，退回去也得读得出整个 Bot。
     const file = path.join(kit.userData, 'companions/v1/xm-account/user-7', companionId, 'bot.dat')
     const stored = JSON.parse(kit.storage.decryptString(Buffer.from(fs.readFileSync(file, 'utf8'), 'base64')))
     expect(stored).toMatchObject({ version: 1, stopReason: 'ai-unavailable', stopDetail: bot.stopDetail })
+    for (const stopDetail of [legacyDetail, currentDetail]) {
+      expect(parseStoredBot(JSON.stringify({ ...stored, stopDetail }))).toMatchObject({ stopReason: 'subscription-limit', stopDetail: currentDetail })
+      expect(parseStoredBot(JSON.stringify({ ...stored, stopDetail: stopDetail + '。' }))).toMatchObject({ stopReason: 'ai-unavailable' })
+      expect(parseStoredBot(JSON.stringify({ ...stored, stopReason: 'customer', stopDetail }))).toMatchObject({ stopReason: 'customer' })
+    }
     await restart()
     await kit.clock.advance(8 * day)
     expect(kit.requests).toHaveLength(1)
@@ -1423,6 +1548,28 @@ describe('failures', () => {
 })
 
 describe('what stays on disk and in the log', () => {
+  it('counts unreadable and newer archives separately without hiding healthy bots or leaking data', async () => {
+    const { companionId } = await planned()
+    await service.dispose()
+    const folder = path.join(kit.userData, 'companions/v1/xm-account/user-7')
+    const ids = ['10000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000002', '10000000-0000-4000-8000-000000000003']
+    const raw = ['', kit.storage.encryptString('损坏的私人记录').toString('base64'), kit.storage.encryptString(JSON.stringify({ version: 2, botId: ids[2] })).toString('base64')]
+    for (const [index, id] of ids.entries()) {
+      fs.mkdirSync(path.join(folder, id))
+      fs.writeFileSync(path.join(folder, id, 'bot.dat'), raw[index]!)
+    }
+    service = kit.createService()
+    const list = unwrap(await service.getOverview())
+    expect(list).toMatchObject({ companions: [{ companionId }], unreadable: 2, newerVersion: 1 })
+    expect(kit.logs.join()).toMatch(/2.*1/)
+    for (const detail of [kit.home, '私人记录', ...ids]) expect(kit.logs.join()).not.toContain(detail)
+    kit.signIn('8')
+    const other = unwrap(await service.getOverview())
+    expect(other.unreadable ?? 0).toBe(0)
+    expect(other.newerVersion ?? 0).toBe(0)
+    for (const [index, id] of ids.entries()) expect(fs.readFileSync(path.join(folder, id, 'bot.dat'), 'utf8')).toBe(raw[index])
+  })
+
   it('encrypts everything and logs no names', async () => {
     const detail = await planned()
     unwrap(await service.saveMemory({ companionId: detail.companionId, text: '老王的发票' }))

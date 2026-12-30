@@ -74,7 +74,7 @@ import { createRendererRelease, type RendererRelease, type RendererReleaseLogEve
 import { createReleasedRendererWatch, noticeFingerprint } from './released-renderer-watch'
 import { createBalanceAlerts, createSpendSpikeRecordStore, readSpendBaseline } from './balance-alerts'
 import { createEmptyBalanceRecordStore } from './empty-balance-alert'
-import { attachRendererDelivery, captureNotificationAccount, detachRendererDelivery, setNotificationAccount, type NotificationAccount } from './platform/renderer-delivery-bridge'
+import { attachRendererDelivery, captureNotificationAccount, currentCliNotificationScope, detachRendererDelivery, setNotificationAccount, type NotificationAccount } from './platform/renderer-delivery-bridge'
 import { resolveUsableSubscription } from './subscription-summary'
 import { createApplicationTray, resolveTrayUpdateEntry, trayKeepAwakeLabel, trayRemoteControlOpenFailedTitle, traySubscriptionLabel, type ApplicationTrayController } from './application-tray'
 import { createWindowsTaskbarThemeReader, WINDOWS_SETTING_CHANGE_MESSAGE } from './windows-taskbar-theme'
@@ -264,7 +264,7 @@ import { claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-fai
 import { accountSiteFor, resolvePackageSite } from './package-site'
 import { createCodexRemote } from './bootstrap/codex-remote'
 import { createCodexRemoteKeepAwake } from './codex-remote-keep-awake'
-import { isRemoteControlOffered } from './remote-control/offered'
+import { resolveRemoteControlMode, resolveRemoteTrayState } from './remote-control/offered'
 import { sharedRemoteSystemLock } from './remote-control/system-lock'
 import { remoteChannelsReadyToEnable, type CodexRemoteReleaseAction, type CodexRemoteResetReason } from './codex-remote-service'
 import { feishuDeveloperConsoleUrl, type CodexRemoteSnapshot } from './codex-remote-channel'
@@ -1575,9 +1575,11 @@ if (!hasSingleInstanceLock) {
         status: () => readAccountSiteId() === 'solov' ? toolRouteStatusBoard.status(toolRouteController.snapshot()) : undefined,
       },
       getExternalClientAccountId: () => readExternalClientAccountId(),
+      readCliNotificationScope: currentCliNotificationScope,
       getExternalClientSessionRevision: () => readAccountRevision(),
       readCurrentManagedCliKeys: () => readCurrentManagedCliKeys(),
       readOtherManagedCliKeyAccounts: () => readOtherManagedCliKeyAccounts(),
+      preserveExternalClientAccount: uiShell.activeUi === '1.0',
       getToolRouteRewriteMode: () => toolRouteRewriteMode,
       // 历史账号的工具配置跟应用线路：因为连不上换了、整份写入跟过去以后，照星芒账号那样提示重开（#1061 第 2 条）。
       relayRouteLastChange: (siteId) => relayRouteController.lastChange(siteId),
@@ -1702,6 +1704,7 @@ if (!hasSingleInstanceLock) {
         eventKey,
       ),
     })
+    let retryUsageStats: (() => void) | undefined
     const { toolRouteFollowing, unsubscribeToolRoutes, onRouteResume, routeOnlineTimer } = startToolRouteFollowing(networkRoutes, {
       systemService,
       readAccountSiteId: () => readAccountSiteId(),
@@ -1709,7 +1712,10 @@ if (!hasSingleInstanceLock) {
       runAccountWork: (task) => accountWork.run(task),
       onFollowError: (error) => runtimeLog.exception('config', 'route.follow.failed', error),
       onReadyAccount: codexPayloadWatch.setAccount,
-      onOnline: () => uiServices?.onOnline(),
+      onOnline: () => {
+        retryUsageStats?.()
+        uiServices?.onOnline()
+      },
     })
     const storedSettings = systemService.readStoredConfig()
     const sessionsService = new CodexSessionsService({
@@ -1920,6 +1926,7 @@ if (!hasSingleInstanceLock) {
     })
     const cliHookEvents = createCliHookEventMonitor({
       directory: cliHookEventsDirectory(managerDataDirectory),
+      readNotificationScope: currentCliNotificationScope,
       notify: (terminal, eventKey) => { hostNotifier()({ terminal, eventKey }) },
       onEvent: (event) => cliKeepAwake.observe(event),
       log: (level, event, message, detail) => runtimeLog.log(level, 'config', event, message, detail),
@@ -2486,6 +2493,14 @@ if (!hasSingleInstanceLock) {
       const existing = alertsByAccount.get(account)
       if (existing) return existing
       const alerts = createBalanceAlerts({
+        subscription: uiShell.activeUi === '1.0' && accountService.capabilities.supportsSubscriptions ? {
+          read: () => accountWork.run(() => accountService.getSubscriptionSelf()),
+          isCurrent: account.isCurrent,
+          publish: (self) => {
+            latestTraySubscription = self
+            applicationTray?.updateSnapshot()
+          },
+        } : undefined,
         notify: (kind, eventKey, notice) => {
           if (account.isCurrent()) hostNotifier()({ activity: kind, eventKey, ...(notice ? { detail: notice } : {}) })
         },
@@ -2521,9 +2536,9 @@ if (!hasSingleInstanceLock) {
         quotaPerUnit: balance.quotaPerUnit,
         at,
         supportsUsage: accountService.capabilities.supportsUsage,
-        // 订阅跟着余额读回来以后才读（界面那边），换账号时清空：还没读到就是 null，不当作没有。
+        // 经典界面的订阅走 IPC 回调。1.0 由提醒服务跟这次余额一起核对，不能沿用前一次的判断。
         subscribed: !accountService.capabilities.supportsSubscriptions ? false
-          : latestTraySubscription === null ? null
+          : uiShell.activeUi === '1.0' || latestTraySubscription === null ? null
             : resolveUsableSubscription(latestTraySubscription, { now: at, quotaPerUnit: balance.quotaPerUnit }) !== null,
       }).catch((cause: unknown) => runtimeLog.exception('account', 'balance-alert.failed', cause))
     }
@@ -2606,6 +2621,7 @@ if (!hasSingleInstanceLock) {
     noteUsageEvent = (event) => { usageStats.record(event) }
     if (unexpectedExit) usageStats.record({ kind: 'hang', hang: 'unexpectedExit', exitTimes })
     usageStats.start()
+    retryUsageStats = usageStats.onOnline
     // 客户端版本上报（client-version-report.ts，yoyo 11-20 选的「软件主动报给控制台」）：登录着才报，每天最多一次
     // 站点、这个站的用户编号、版本、系统、芯片，给 console.solov.cc 的用户详情用。跟上面的匿名统计是两路，不受那个开关管。
     const clientVersionReporter = shouldSendClientVersionReport({
@@ -2700,6 +2716,7 @@ if (!hasSingleInstanceLock) {
       mainHangWatchdog.stop()
       detachPrivacyListener()
       usageStats.stop()
+      retryUsageStats = undefined
       noteUsageEvent = null
       clientVersionReporter?.stop()
       noteAccountChangedForVersionReport = null
@@ -3182,6 +3199,7 @@ if (!hasSingleInstanceLock) {
     }
     // 托盘那一项「关掉手机遥控」跟着有没有渠道开着走，「打开手机遥控」跟着都关着时齐没齐走（YF-8）。
     // 状态快照来得勤（每条消息、每次连上断开都有一份），只在这两样真变了时重建托盘菜单。
+    const remoteMode = resolveRemoteControlMode(uiShell.activeUi, app.isPackaged)
     let trayRemoteControlOn = false
     let trayRemoteControlReady = false
     const followRemoteForTray = (snapshot: CodexRemoteSnapshot) => {
@@ -3201,7 +3219,7 @@ if (!hasSingleInstanceLock) {
       codexEnv: rootedOptions.codexExtensions.env,
       providerRoots: rootedOptions.system.providerRoots,
       windowsExecution: windowsCliExecution,
-      newInterface: uiShell.activeUi === '1.0' && isRemoteControlOffered(app.isPackaged),
+      mode: remoteMode,
       enqueueLaunch: (launch) => systemService.enqueueCodexRemoteLaunch(launch),
       onStateChanged: (snapshot) => {
         codexRemoteKeepAwake.observe(snapshot)
@@ -3223,15 +3241,16 @@ if (!hasSingleInstanceLock) {
         return state.authenticated && state.account ? `${siteId}:${state.account.userId}` : `${siteId}:guest`
       },
     })
-    // 开机时遥控一个都没开、也还没推过快照：先读一份，托盘才知道该不该出「打开手机遥控」。
-    void codexRemote.snapshot().then(followRemoteForTray).catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.tray-state.failed', cause))
-    // 客户自己打开了「打开星芒时自动打开遥控」（YF-9，默认关）才替他连配对过人的渠道；没打开时什么都不做。
-    void codexRemote.startOnLaunch().catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.auto-start.failed', cause))
+    // 经典遥控不用时不为托盘读取渠道凭据。新遥控的开关另由 sharedRemoteSystemLock 通知。
+    if (remoteMode === 'classic') {
+      void codexRemote.snapshot().then(followRemoteForTray).catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.tray-state.failed', cause))
+      void codexRemote.startOnLaunch().catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.auto-start.failed', cause))
+    }
     releaseCodexRemote = (action) => codexRemote.releaseCodex(action)
     resetCodexRemoteSession = (reason) => codexRemote.resetCodexSession(reason)
     // 状态文件关掉、放开了哪样：开着的遥控当场停（设置页跟着换那句话），「下好了」那句和托盘加速那一行跟着改。
     const unsubscribeRemoteFeatureFollowers = remoteFeatures.subscribe(() => {
-      void codexRemote.applyAvailability().catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.suspend.failed', cause))
+      if (remoteMode === 'classic') void codexRemote.applyAvailability().catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.suspend.failed', cause))
       void orcaWorkbenchHost.syncRemoteFeatureEnabled().catch((cause: unknown) => runtimeLog.exception('workbench', 'workbench.feature-sync.failed', cause))
       refreshIdleInstall()
       applicationTray?.updateSnapshot()
@@ -3630,6 +3649,12 @@ if (!hasSingleInstanceLock) {
       invoicePortalWindow,
       hiddenPaymentMethods,
       onAccountBalance: observeAccountBalance,
+      onAccountSubscription: (subscription) => {
+        const account = captureNotificationAccount()
+        if (!account) return
+        void balanceAlertsFor(account).observeSubscription(subscription)
+          .catch((cause: unknown) => runtimeLog.exception('account', 'balance-alert.failed', cause))
+      },
       onRendererActivity: (activity) => {
         const work = activity.work.filter((item): item is RendererRestartWork => (
           item === 'chat' || item === 'video-compose' || item === 'video-image'
@@ -3888,7 +3913,11 @@ if (!hasSingleInstanceLock) {
     // 「显示」菜单的实际大小、放大、缩小（深查 TR-3）：主窗口在前时交给界面，跟按键盘一样改「界面缩放」设置；
     // 画布、付款、开票这些窗口在前时不做事，跟 Windows 上没有这个菜单时一样，画布不会整个跟着变大变小。
     // 不叫出主窗口、界面没开着也不存着补发：缩放只对眼前这一下有意义。
-    uiScaleFromAppMenu = (shortcut, focusedWindow) => { if (focusedWindow === mainWindow) sendToMainWindow('onUiScaleShortcut', shortcut) }
+    uiScaleFromAppMenu = (shortcut, focusedWindow) => {
+      if (focusedWindow !== mainWindow) return
+      if (uiShell.activeUi === '1.0') uiServices?.requestUiScale(shortcut)
+      else sendToMainWindow('onUiScaleShortcut', shortcut)
+    }
     // 退出、重启安装更新都会把正在装的工具打断，两处问同一句（已知31）。true = 点了「仍然退出」。
     const closeTitle = uiShell.activeUi === '1.0' ? '关闭星芒 AI' : '关闭星芒AI管理工具'
     const confirmInterruptingInstall = async (task: InterruptibleInstallTask): Promise<boolean> => {
@@ -4438,6 +4467,8 @@ if (!hasSingleInstanceLock) {
       // 每一步都包进 then：坏掉的状态下哪一步同步抛错，也不能拦住后面的退出。
       const settle = Promise.allSettled([
         Promise.resolve().then(() => crashReporter.flush()),
+        // 致命报告可先发完。普通明细若确定没发出，退出前还要把它记回可补发状态。
+        Promise.resolve().then(() => usageStats.idle()),
         Promise.resolve().then(() => acceleration?.stopAll()),
         Promise.resolve().then(() => chatHistoryStore.idle()),
         Promise.resolve().then(() => videoStudioProjectStore.idle()),
@@ -4586,8 +4617,7 @@ if (!hasSingleInstanceLock) {
             installing: installKeepAwake.reasons().includes('install'),
             downloadingUpdate: installKeepAwake.reasons().includes('update-download'),
           }),
-          remoteControlOn: codexRemote.hasEnabledChannel() || sharedRemoteSystemLock.holder() === 'current',
-          remoteControlReady: trayRemoteControlReady,
+          ...resolveRemoteTrayState(remoteMode, codexRemote.hasEnabledChannel() || sharedRemoteSystemLock.holder() === 'current', trayRemoteControlReady),
         }
       },
       onOpen: showMainWindow,

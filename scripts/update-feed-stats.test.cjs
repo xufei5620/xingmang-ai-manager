@@ -806,19 +806,53 @@ test('problem counts preserve the original day and only the six allowed fields',
   assert.deepEqual(parseInstallDetails(j + '&' + p), [{ label: 'OpenCode · 配置 · 连不上下载地址', count: 99 }])
 })
 
-test('unknown, repeated or malformed parameters never contribute details', () => {
+test('new parameters and problem numbers leave recognized details intact in either order', () => {
   const j = 'j=cx~dl~cut~1'
   const p = 'p=1~20261007~1.0.0~windows~P05-app-auth~1'
+  const future = '1~20261007~1.0.0~windows~P18-app-unk~1'
+  const details = [{ label: 'Codex · 下载 · 下载中断', count: 1 }]
+  const counts = [{ schema: 1, day: '20261007', version: '1.0.0', os: 'windows', code: 'P05-app-auth', count: 1 }]
+  for (const query of [j + '&', 'x=private&' + j, j + '&p=' + future]) {
+    assert.deepEqual(parseInstallDetails(query), details)
+    assert.deepEqual(parseProblemCounts(query), [])
+  }
   for (const query of [
-    null, {}, '', '??' + j, j + '&', p + '&x=extra', j + '&' + p + '&x=extra',
-    j + '&' + j, p + '&' + p, j + '&' + p + '&' + j, j + '&' + p + '&' + p,
-    j + '&p=', 'j=&' + p, p + '&' + j + '_cx~dl~cut~2', 'j=cc~in~cancel~1&' + p,
-    p + '&j=cx~dl~cut~100', p + '&j=cx%7Edl~cut~1', j + '&' + p + '\n',
-    j + '&' + p + '_1~20261007~1.0.1~macos~P05-app-auth~1',
+    j + '&' + p + '&x=private', '?x=private&' + p + '&y=extra&' + j,
+    j + '&' + p + '_' + future, '?p=' + future + '_' + p.slice(2) + '&' + j,
   ]) {
+    assert.deepEqual(parseInstallDetails(query), details)
+    assert.deepEqual(parseProblemCounts(query), counts)
+  }
+  const duplicate = j + '&' + p + '_' + future + '_' + future
+  assert.deepEqual(parseInstallDetails(duplicate), details)
+  assert.deepEqual(parseProblemCounts(duplicate), [])
+})
+
+test('malformed and ambiguous parameters invalidate only their own details', () => {
+  const j = 'j=cx~dl~cut~1'
+  const p = 'p=1~20261007~1.0.0~windows~P05-app-auth~1'
+  for (const query of [null, {}, '', '??' + j, 'x=private', j + '&' + j, p + '&' + p]) {
     assert.deepEqual(parseInstallDetails(query), [])
     assert.deepEqual(parseProblemCounts(query), [])
   }
+  for (const invalid of [
+    'j=', j + '&' + j, 'j=&' + j, j + '&j', j + '_cx~dl~cut~2',
+    'j=cc~in~cancel~1', 'j=cx~dl~cut~100', 'j=cx%7Edl~cut~1',
+  ]) {
+    const query = p + '&' + invalid
+    assert.deepEqual(parseInstallDetails(query), [])
+    assert.deepEqual(parseProblemCounts(query), parseProblemCounts(p))
+  }
+  for (const invalid of [
+    'p=', p + '&' + p, 'p=&' + p, p + '&p', p + '\n',
+    p + '_1~20261007~1.0.1~macos~P05-app-auth~1',
+  ]) {
+    const query = invalid + '&' + j
+    assert.deepEqual(parseProblemCounts(query), [])
+    assert.deepEqual(parseInstallDetails(query), parseInstallDetails(j))
+  }
+  assert.deepEqual(parseInstallDetails(j + '&' + p + '&' + j), [])
+  assert.deepEqual(parseProblemCounts(p + '&' + j + '&' + p), [])
 })
 
 test('the query limit applies before splitting even distinct valid problem records', () => {
@@ -830,12 +864,15 @@ test('the query limit applies before splitting even distinct valid problem recor
   assert.ok(oversized.length > 1500)
   assert.deepEqual(parseProblemCounts(oversized), [])
   assert.deepEqual(parseInstallDetails(oversized), [])
+  const wide = prefix + records[0] + '&x=' + '字'.repeat(500)
+  assert.deepEqual(parseProblemCounts(wide), [])
+  assert.deepEqual(parseInstallDetails(wide), [])
 })
 
 test('a problem batch rejects invalid dates, versions, counts and codes outside the problem tables', () => {
   const token = '1~20261007~1.0.0~windows~P01-cx-dl-cut~1'
   const invalidCodes = [
-    'P00-app-unk', 'P18-app-unk', 'P01-cx-cut', 'P01-app-dl-cut', 'P02-cx-dl-auth', 'P01-cx-xx-cut',
+    'P00-app-unk', 'P18-private-unk', 'P01-cx-cut', 'P01-app-dl-cut', 'P02-cx-dl-auth', 'P01-cx-xx-cut',
     'P01-oc-dl-cut', 'P01-cx-dl-cancel', 'P03-oc-net', 'P03-app-cancel', 'P03-cx-dl-cut',
     'P03-private-miss', 'P07-cx-private', 'P07-cx-unk-extra', 'P17-app-hang%20',
   ]
@@ -851,9 +888,9 @@ test('a problem batch rejects invalid dates, versions, counts and codes outside 
 
 test('random extra fields cannot carry arbitrary text through the query', () => {
   fc.assert(fc.property(fc.string({ unit: 'binary' }), (text) => {
-    const query = 'j=cx~dl~cut~1&p=1~20261007~1.0.0~windows~P05-app-auth~1~' + text
+    const query = 'j=cx~dl~cut~1&p=1~20261007~1.0.0~windows~P05-app-auth~1~' + text.replaceAll('&', '%26')
     assert.deepEqual(parseProblemCounts(query), [])
-    assert.deepEqual(parseInstallDetails(query), [])
+    assert.deepEqual(parseInstallDetails(query), [{ label: 'Codex · 下载 · 下载中断', count: 1 }])
   }))
 })
 
@@ -880,8 +917,9 @@ test('install details are optional and never replace the original install rates'
   const report = await collectUpdateFeedStats({ token: TOKEN, days: 2, now, fetchImpl: cloudflare.fetchImpl })
   assert.ok(queries.some((query) => query.includes('clientRequestQuery')))
   assert.ok(queries.every((query) => !/clientIP|userAgent/.test(query)))
-  assert.match(report, /Codex · 下载 · 下载中断 75\.0%/)
-  assert.match(report, /DeepSeek · 检查电脑 · 磁盘空间不足 25\.0%/)
+  assert.match(report, /Codex · 下载 · 下载中断 60\.0%/)
+  assert.match(report, /DeepSeek · 检查电脑 · 磁盘空间不足 20\.0%/)
+  assert.match(report, /Claude Code · 安装 · 没有权限 20\.0%/)
   assert.match(report, /\| 装 Codex 失败 \| 100\.0 \| 100\.0 \| 网络 100\.0% \|/)
   assert.doesNotMatch(report, /private|cc~in|客户取消|打卡地址认不出/)
 })
@@ -899,7 +937,26 @@ test('problem counts change neither the daily report nor its install breakdown',
   const original = await reportFor(j)
   assert.match(original, /Codex · 下载 · 下载中断/)
   assert.equal(await reportFor(j + '&' + p), original)
+  assert.equal(await reportFor(j + '&x=private&' + p + '_1~20261007~1.0.0~windows~P18-app-unk~1'), original)
   assert.equal(await reportFor(p), await reportFor(null))
+})
+
+test('query extensions respect the total address limit and never count as extra check-ins', async () => {
+  const path = usagePath({ installs: 'cx~net~1' })
+  const prefix = 'j=cx~dl~cut~1&p=1~20261007~1.0.0~windows~P05-app-auth~1&x='
+  const query = prefix + 'z'.repeat(1500 - path.length - 1 - prefix.length)
+  const cloudflare = createCloudflare({
+    limits: settings({ availableFields: [...settings().availableFields, 'dimensions_clientRequestQuery'] }),
+    usage: (filter) => filter.datetime_geq !== '2026-10-06T12:00:00Z' ? [] : [
+      query, '?' + query, query.replace('cx', 'cc') + 'z', '?' + query.replace('cx', 'cc') + 'z',
+    ].map((clientRequestQuery) => ({ count: 1, dimensions: { clientRequestPath: path, clientRequestQuery } })),
+  })
+  const report = await collectUpdateFeedStats({ token: TOKEN, days: 2, now, fetchImpl: cloudflare.fetchImpl })
+  assert.match(report, /Codex · 下载 · 下载中断 100\.0%/)
+  assert.doesNotMatch(report, /Claude Code · 下载 · 下载中断|zzzz|P05-app-auth/)
+  assert.match(report, /\| 2026-10-07 \| 4 \| 0 \| 0 \| \*\*4\*\* \| 没抽样，是数出来的；重发最多多算 3 台/)
+  assert.match(report, /打卡路径相同.*不比较可选参数/)
+  assert.doesNotMatch(report, /10 秒没回音/)
 })
 
 test('the daily report falls back to paths if the advertised query field is rejected', async () => {
@@ -983,6 +1040,133 @@ test('the check-in section reads one whole day for shares and every day for rate
   // The day's shares and the rates stay shares and rates; the counts have a section of their own above them.
   assert.doesNotMatch(section.slice(section.indexOf('### 2026-10-07 这一天的电脑')), /\| (?:1|2|3|4|5|6|7) \|/)
   assert.ok(section.indexOf('### 每天多少台') < section.indexOf('### 2026-10-07 这一天的电脑'))
+})
+
+const appxSettings = settings({ availableFields: [...settings().availableFields, 'dimensions_clientRequestQuery'] })
+
+function appxRow(clientRequestQuery, count = 1, sampleInterval = 1, pathName = usagePath()) {
+  const group = usageRow(pathName, count, sampleInterval)
+  group.dimensions.clientRequestQuery = clientRequestQuery
+  return group
+}
+
+test('the daily report and the problem ranking decode the same mixed Appx check-in in any order', async () => {
+  const j = 'j=cx~dl~cut~1'
+  const p = 'p=1~20261007~1.0.0~windows~P01-cx-dl-cut~1'
+  const a = 'a=cdx~ok~2_cdx~disk~1'
+  const fullPath = usagePath({ hangs: 'w~1_'.repeat(320) + 's~10' })
+  for (const parts of [[j, a, p], [p, j, a], [a, p, j], [j, p, a], [p, a, j], [a, j, p]]) {
+    const query = parts.join('&')
+    assert.equal((fullPath + '?' + query).length, 1500)
+    const cloudflare = createCloudflare({
+      limits: appxSettings,
+      // The second row is one byte over budget. Only its original path counts.
+      usage: () => [
+        appxRow('?' + query, 1, 1, fullPath),
+        appxRow(query.replace('~disk~1', '~disk~10').replace(j, 'j=cx~dl~net~1'), 1, 1, fullPath),
+      ],
+    })
+    const report = await collectUpdateFeedStats({ token: TOKEN, days: 1, now, fetchImpl: cloudflare.fetchImpl })
+    assert.match(report, /Codex · 下载 · 下载中断 100\.0%/)
+    assert.match(report, /\| Codex 桌面端 \| 66\.7% \| 150\.0 \| 磁盘空间不足 100\.0% \|/)
+    assert.doesNotMatch(report, /P01-cx-dl-cut/)
+    const { usage } = await collectUsageSince({
+      token: TOKEN, from: Date.parse('2026-10-07T12:00:00Z'), now, fetchImpl: cloudflare.fetchImpl, includeProblems: true,
+    })
+    assert.equal(usage.records.length, 2)
+    assert.deepEqual(usage.records[0].problemCounts, parseProblemCounts(p))
+    assert.deepEqual(usage.records[1].problemCounts, [])
+    assert.equal(usage.records[0].appxResults, undefined)
+    assert.equal(usage.records[0].installDetails, undefined)
+  }
+  for (const bad of [a + '&' + a, 'a=cc~ok~1', 'a=cd~node~1', 'a=cd~ok~01', 'a=cd~ok~1_cd~ok~2']) {
+    const query = j + '&' + p + '&' + bad
+    // One damaged part must not take the other parts of the same check-in with it.
+    assert.deepEqual(parseInstallDetails(query), parseInstallDetails(j))
+    assert.deepEqual(parseProblemCounts(query), parseProblemCounts(p))
+  }
+})
+
+test('Appx deployment rates weight attempts per tool and leave the rest of the report unchanged', async () => {
+  const rows = [
+    appxRow('?a=cdx~busy~1_cdx~ok~2_cd~disk~1', 2, 3),
+    appxRow('a=cd~ok~1_cdx~net~1', 2),
+    usageRow(usagePath({ installs: 'cdx~net~20' }), 2),
+    appxRow('a=cd~ok~99', 1, 1, usagePath({ os: 'm15' })),
+    appxRow('a=cd~ok~99', 1, 1, '/invalid'),
+  ]
+  const usage = (filter) => filter.datetime_geq === '2026-10-07T12:00:00Z' ? rows : []
+  const detailed = createCloudflare({ limits: appxSettings, usage })
+  const report = await collectUpdateFeedStats({ token: TOKEN, days: 1, now, fetchImpl: detailed.fetchImpl })
+  const plain = await collectUpdateFeedStats({ token: TOKEN, days: 1, now, fetchImpl: createCloudflare({ usage }).fetchImpl })
+  const section = report.match(/\n### Appx 部署成功率\n[\s\S]*?(?=\n\n### )/)?.[0]
+  assert.ok(section)
+  assert.match(section, /每 100 个 Windows 台·天的尝试次数/)
+  assert.match(section, /取消不计/)
+  // 12/20 and 2/8 successful deployments, across 10 Windows machine-days.
+  assert.match(section, /\| Codex 桌面端 \| 60\.0% \| 200\.0 \| 正在安装或文件被占用 75\.0%、连不上下载地址 25\.0% \|/)
+  assert.match(section, /\| Claude 桌面端 \| 25\.0% \| 80\.0 \| 磁盘空间不足 100\.0% \|/)
+  assert.doesNotMatch(section, /\| \d+ \||\d+ 次|[?~]|\/xingmang-manager\//)
+  assert.equal(report.replace('\n' + section, ''), plain)
+  const queries = detailed.calls.slice(2).map((call) => JSON.parse(call.init.body).query)
+  assert.match(queries[1], /dimensions \{ clientRequestPath clientRequestQuery \}/)
+  assert.equal(queries.filter((query) => query.includes('clientRequestQuery')).length, 1)
+})
+
+test('Appx accepts each deployment reason, all-success and all-failure samples and the count cap', async () => {
+  const failures = ['perm', 'blk', 'disk', 'hash', 'os', 'time', 'busy', 'net', 'cut', 'unk'].map((reason) => `cd~${reason}~1`)
+  const cloudflare = createCloudflare({ limits: appxSettings, usage: () => [appxRow(`a=cdx~ok~99_${failures.join('_')}`)] })
+  const report = await collectUpdateFeedStats({ token: TOKEN, days: 1, now, fetchImpl: cloudflare.fetchImpl })
+  assert.match(report, /\| Codex 桌面端 \| 100\.0% \| 9900\.0 \| - \|/)
+  assert.match(report, /\| Claude 桌面端 \| 0\.0% \| 1000\.0 \|/)
+})
+
+test('the Appx length limit includes the path and question mark and empty tools have no row', async () => {
+  const longPath = usagePath({ hangs: 'w~1_'.repeat(337) + 's~1' })
+  assert.equal((longPath + '?a=cdx~ok~99').length, 1500)
+  const cloudflare = createCloudflare({
+    limits: appxSettings,
+    usage: () => ['?a=cdx~ok~99', 'a=cdx~net~99', '?a=cd~disk~99'].map((query) => appxRow(query, 1, 1, longPath)),
+  })
+  const report = await collectUpdateFeedStats({ token: TOKEN, days: 1, now, fetchImpl: cloudflare.fetchImpl })
+  const section = report.split('### Appx 部署成功率')[1].split('\n### ')[0]
+  assert.match(section, /\| Codex 桌面端 \| 100\.0% \| 3300\.0 \| - \|/)
+  assert.doesNotMatch(section, /Claude/)
+})
+
+test('untrusted Appx details are discarded as a whole without losing valid check-ins or printing raw values', async () => {
+  const bad = [
+    '', null, undefined, 'a=', 'j=unknown', '?a=cd~ok~1&a=cdx~ok~1', 'extra=private-text', 'a=cd~ok~1&a',
+    'a=cd~ok~1_cd~ok~2', 'a=cd~ok~1_cd~cancel~1', 'a=cd~ok~1_cc~busy~1', 'a=cd~ok~1_cd~node~1',
+    'a=cd~ok~1_cd~private~1', 'a=cd~ok~1_', 'a=cd~ok~1\n', 'a=cd%7Eok%7E1', 'a=cd~ok~01',
+    'a=cd~ok~0', 'a=cd~ok~100', 'a=cd~ok~-1', 'a=cd~ok~1.5', 'a=cd~ok~1~2', 'a=' + 'x'.repeat(1501),
+  ]
+  const usage = () => bad.map((query) => appxRow(query))
+  const detailed = createCloudflare({ limits: appxSettings, usage })
+  const report = await collectUpdateFeedStats({ token: TOKEN, days: 1, now, fetchImpl: detailed.fetchImpl })
+  const plain = createCloudflare({ usage: () => [usageRow(usagePath(), bad.length)] })
+  assert.equal(report, await collectUpdateFeedStats({ token: TOKEN, days: 1, now, fetchImpl: plain.fetchImpl }))
+  assert.doesNotMatch(report, /Appx|private|cd~ok|clientRequestQuery/)
+})
+
+test('an unavailable query dimension retries the entire check-in window by path and never alters rollout checks', async () => {
+  const byPath = () => [usageRow(usagePath())]
+  const detailed = createCloudflare({
+    limits: appxSettings,
+    usage: (filter, query) => {
+      if (!query.includes('clientRequestQuery')) return byPath()
+      return filter.datetime_geq === '2026-10-06T12:00:00Z' ? [appxRow('?a=cd~ok~1', 30)] : null
+    },
+  })
+  const report = await collectUpdateFeedStats({ token: TOKEN, days: 2, now, fetchImpl: detailed.fetchImpl })
+  const plain = createCloudflare({ usage: byPath })
+  assert.equal(report, await collectUpdateFeedStats({ token: TOKEN, days: 2, now, fetchImpl: plain.fetchImpl }))
+  const groups = detailed.calls.slice(2).map((call) => JSON.parse(call.init.body))
+    .filter((payload) => payload.variables.filter.clientRequestPath_like === USAGE_FILTER)
+  assert.deepEqual(groups.map(({ query }) => query.includes('clientRequestQuery')), [true, true, false, false, false])
+  const rollout = createCloudflare({ limits: appxSettings, usage: byPath })
+  await collectUsageSince({ token: TOKEN, from: Date.parse('2026-10-08T10:00:00Z'), now, fetchImpl: rollout.fetchImpl })
+  assert.doesNotMatch(rollout.calls[2].init.body, /clientRequestQuery/)
 })
 
 test('G06: the newest versions each get their own crash, freeze and update-error rates', async () => {

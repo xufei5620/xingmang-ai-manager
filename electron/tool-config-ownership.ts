@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import type { ProviderId } from './catalog'
 import type { NativeConfigInspection } from './config-files'
 import { trackToolConfigWrite } from './config-read-cache'
+import { relayRouteSiteIds, relaySiteEndpointIdForBaseUrl, type RelayRouteSiteId } from './relay-sites'
 import { assertSafeDataFile, ensureSafeDataDirectory, readSafeUtf8FileSync, removeSafeDataFile, writeAtomicSafeUtf8File } from './safe-local-data'
 
 /**
@@ -68,6 +69,14 @@ function canUpdateAccountRecord(record: OwnershipRecord | null, owner: string): 
     && Object.keys(record).every((key) => ['version', 'provider', 'source', 'identity', 'owner', 'templateRevision', 'legacyManualIdentity'].includes(key))
 }
 
+// 只认 main.ts 的 externalClientOwner 实际写下的格式。非规范拼写不能靠字符串不相等就算另一个人。
+function ownerSite(owner: string): RelayRouteSiteId | undefined {
+  const value: unknown = JSON.parse(owner)
+  if (!Array.isArray(value) || value.length !== 2 || !Number.isSafeInteger(value[1]) || value[1] <= 0
+    || JSON.stringify(value) !== owner) return undefined
+  return relayRouteSiteIds.find(site => site === value[0])
+}
+
 export class ToolConfigOwnershipStore {
   constructor(private readonly directory: string) {}
 
@@ -106,24 +115,40 @@ export class ToolConfigOwnershipStore {
   }
 
   read(provider: ProviderId, config: NativeConfigInspection, owner: string | null = null): ToolConfigOwnership {
+    return this.inspect(provider, config, owner).ownership
+  }
+
+  /** 同一份记录只读一次。另一账号的配置仍是 unknown，站点只给主进程核对实际连接。 */
+  inspect(provider: ProviderId, config: NativeConfigInspection, owner: string | null): {
+    ownership: ToolConfigOwnership
+    otherAccountSite?: RelayRouteSiteId
+  } {
     // Grok 自己的安装包写下的那份（只有安装方式那一两行、没登录过 Grok 账号）里没有任何客户的设置，跟没有文件
     // 一样（总单 17）。别的没密钥的配置照旧看不出来历，挡着自动写入。
-    if (!config.hasApiKey && config.exists && !(provider === 'grok' && config.grokInstallerOnly)) return 'unknown'
+    if (!config.hasApiKey && config.exists && !(provider === 'grok' && config.grokInstallerOnly)) return { ownership: 'unknown' }
     try {
       const value = this.record(provider, config)
       // 换线时还在的文件后来不在了，不能按新安装自动写入。
-      if (!config.hasApiKey) return value?.pendingRoute === undefined ? 'missing' : 'unknown'
-      if (value === null) return 'unknown'
+      if (!config.hasApiKey) return { ownership: value?.pendingRoute === undefined ? 'missing' : 'unknown' }
+      if (value === null) return { ownership: 'unknown' }
       // Legacy account records prove a write happened, but do not identify who consented.
       const ours = value.source === 'account' && value.version === 2 && value.pendingRoute === undefined && Boolean(owner) && value.owner === owner
       const identity = toolConfigIdentity(config)
       if (value.identity !== identity) {
-        if (ours && value.legacyManualIdentity === identity) return 'manual'
-        return ours ? 'changed' : 'unknown'
+        if (ours && value.legacyManualIdentity === identity) return { ownership: 'manual' }
+        return { ownership: ours ? 'changed' : 'unknown' }
       }
-      if (value.source === 'manual') return 'manual'
-      return ours ? 'account' : 'unknown'
-    } catch { return 'unknown' }
+      if (value.source === 'manual') return { ownership: 'manual' }
+      if (ours) return { ownership: 'account' }
+      if (owner && typeof value.owner === 'string' && value.owner !== owner && canUpdateAccountRecord(value, value.owner)) {
+        const site = ownerSite(value.owner)
+        if (site && relaySiteEndpointIdForBaseUrl(site, provider, config.actualBaseUrl)
+          && relaySiteEndpointIdForBaseUrl(ownerSite(owner), provider, config.baseUrl)) {
+          return { ownership: 'unknown', otherAccountSite: site }
+        }
+      }
+      return { ownership: 'unknown' }
+    } catch { return { ownership: 'unknown' } }
   }
 
   /**

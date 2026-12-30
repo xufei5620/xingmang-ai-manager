@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { problemReportingExplanation } from '../../app/problem-reporting-copy'
+import { problemReportingExplanation, problemReportingUnavailable } from '../../app/problem-reporting-copy'
 import { LoginLegalDialog } from '../login/LoginLegalDialog'
 import type { LoginLegalDocument } from '../login/types'
 import { Button, Switch } from '../../ui/controls'
@@ -34,7 +34,16 @@ export interface DataTransfer {
   importHandlers: ImportHandlers
 }
 
-interface DataPageProps {
+export interface PrivacyProps {
+  sendErrorReports: boolean
+  shareUsageStatistics: boolean
+  savingPrivacy?: readonly ('sendErrorReports' | 'shareUsageStatistics')[]
+  reportsUnavailable?: boolean
+  usageUnavailable?: boolean
+  onPrivacyChange(change: { sendErrorReports?: boolean; shareUsageStatistics?: boolean }): void
+}
+
+interface DataPageProps extends PrivacyProps {
   /** 还没算出来是 null。 */
   storage: StorageUsage | null
   storageFailure?: string
@@ -50,17 +59,11 @@ interface DataPageProps {
   backupLimit: number
   /** 导出、导入没接通就不给，那一行也不显示。 */
   transfer?: DataTransfer
-  sendErrorReports: boolean
-  shareUsageStatistics: boolean
-  savingPrivacy?: readonly ('sendErrorReports' | 'shareUsageStatistics')[]
-  reportsUnavailable?: boolean
-  usageUnavailable?: boolean
   /** 没读到就不给，不显示一个点了没内容的按钮。 */
   legalDocuments?: ReadonlyArray<LoginLegalDocument>
   /** 一进来就开着的弹窗，例如从别处点“查看备份”过来。 */
   initialDialog?: DataDialog
   onCleanUp(): Promise<SettingsActionResult>
-  onPrivacyChange(change: { sendErrorReports?: boolean; shareUsageStatistics?: boolean }): void
   onOpenLogs(): void
   backupHandlers: BackupHandlers
 }
@@ -98,22 +101,29 @@ function LegalDialog({ documents, onClose }: { documents: ReadonlyArray<LoginLeg
   return <LoginLegalDialog documents={documents} activeId={activeId} onSelect={setActiveId} onClose={onClose} />
 }
 
-function PrivacyRows(props: DataPageProps) {
+function privacyStatus(sendErrorReports: boolean, shareUsageStatistics: boolean): string {
+  if (sendErrorReports && shareUsageStatistics) return '两项均已开启'
+  if (sendErrorReports) return '仅开启了自动发送错误报告'
+  if (shareUsageStatistics) return '仅开启了匿名使用统计'
+  return '两项均已关闭'
+}
+
+function PrivacyRows(props: PrivacyProps) {
   const { sendErrorReports, shareUsageStatistics, savingPrivacy = [], reportsUnavailable, usageUnavailable, onPrivacyChange } = props
   const unavailable = [reportsUnavailable && '自动发送错误报告', usageUnavailable && '匿名使用统计'].filter(Boolean).join('和')
   const notices = [unavailable && `暂时读不到${unavailable}设置`, savingPrivacy.length > 0 && '正在保存隐私设置'].filter(Boolean)
-  const status = notices.join('，') || (sendErrorReports && shareUsageStatistics ? '问题自动上报' : '问题自动上报已关闭')
+  const status = notices.join('，') || privacyStatus(sendErrorReports, shareUsageStatistics)
   return (
     <>
       {!reportsUnavailable && (
-        <SettingsRow title="自动发送错误报告" description="不包含文件内容和 API Key">
+        <SettingsRow title="自动发送错误报告" description="星芒崩溃或卡顿时发送错误报告。关闭后不再发送这类报告。">
           <fieldset style={{ display: 'contents' }} disabled={savingPrivacy.includes('sendErrorReports')}>
             <Switch label="自动发送错误报告" checked={sendErrorReports} onChange={(sendErrorReports) => onPrivacyChange({ sendErrorReports })} />
           </fieldset>
         </SettingsRow>
       )}
       {!usageUnavailable && (
-        <SettingsRow title="匿名使用统计">
+        <SettingsRow title="匿名使用统计" description="每天发送匿名统计，包括星芒版本、系统、已安装的工具、安装和更新结果、卡顿次数等。关闭后不再发送这些统计。">
           <fieldset style={{ display: 'contents' }} disabled={savingPrivacy.includes('shareUsageStatistics')}>
             <Switch label="匿名使用统计" checked={shareUsageStatistics} onChange={(shareUsageStatistics) => onPrivacyChange({ shareUsageStatistics })} />
           </fieldset>
@@ -121,9 +131,21 @@ function PrivacyRows(props: DataPageProps) {
       )}
       <SettingsRow
         title={<span role="status">{status}</span>}
-        description={unavailable ? '设置恢复前不会自动发送问题报告。' : `两项都打开时才自动发送问题编号和检查结果，关闭任意一项即可停止。${problemReportingExplanation}`}
+        description={unavailable ? problemReportingUnavailable : `要停止发送所有错误报告和匿名使用统计，请同时关闭以上两项。${problemReportingExplanation}`}
       />
     </>
+  )
+}
+
+export function PrivacyPage({ onOpenPolicy, ...privacy }: PrivacyProps & { onOpenPolicy?(): void }) {
+  return (
+    <SettingsPage section="privacy">
+      <SettingsHeading>隐私</SettingsHeading>
+      <SettingsCard>
+        <PrivacyRows {...privacy} />
+        {onOpenPolicy && <SettingsRow title="隐私政策"><Button aria-label="查看隐私政策" onClick={onOpenPolicy}>查看</Button></SettingsRow>}
+      </SettingsCard>
+    </SettingsPage>
   )
 }
 

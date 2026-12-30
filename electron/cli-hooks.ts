@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { isRecord } from './input-guards'
 import { powerShellLiteral } from './windows-elevation'
 
@@ -173,14 +174,17 @@ export function isManagedCliHook(value: unknown): boolean {
  * 从某个事件的钩子组里摘掉本软件那几条，其余原样保留；摘空的组整组去掉。
  * 组的形状不认识（不是对象、hooks 不是数组）就原样留着——那是用户的东西。
  */
-function withoutManagedHooks(groups: unknown[]): unknown[] {
+function withoutManagedHooks(
+  groups: unknown[],
+  matches: (hook: unknown, group: Record<string, unknown>) => boolean = isManagedCliHook,
+): unknown[] {
   const kept: unknown[] = []
   for (const group of groups) {
     if (!isRecord(group) || !Array.isArray(group.hooks)) {
       kept.push(group)
       continue
     }
-    const hooks = group.hooks.filter((hook) => !isManagedCliHook(hook))
+    const hooks = group.hooks.filter((hook) => !matches(hook, group))
     if (hooks.length === group.hooks.length) kept.push(group)
     else if (hooks.length > 0) kept.push({ ...group, hooks })
   }
@@ -220,17 +224,19 @@ function removeManagedHooks(settings: Record<string, unknown>): void {
   if (Object.keys(hooks).length === 0) delete settings.hooks
 }
 
+function claudeCommandHook(invocation: CliHookInvocation) {
+  return {
+    type: 'command',
+    command: invocation.nodeExecutable,
+    args: [invocation.scriptPath, 'claude', invocation.eventsDirectory],
+    // 放到后台跑：一次 node 启动在 Windows 上要一两百毫秒，不该让每一轮都等它。
+    async: true,
+    timeout: 10,
+  }
+}
+
 export function applyClaudeCliHooks(settings: Record<string, unknown>, invocation: CliHookInvocation): void {
-  mergeManagedHooks(settings, claudeHookEvents, () => ({
-    hooks: [{
-      type: 'command',
-      command: invocation.nodeExecutable,
-      args: [invocation.scriptPath, 'claude', invocation.eventsDirectory],
-      // 放到后台跑：一次 node 启动在 Windows 上要一两百毫秒，不该让每一轮都等它。
-      async: true,
-      timeout: 10,
-    }],
-  }))
+  mergeManagedHooks(settings, claudeHookEvents, () => ({ hooks: [claudeCommandHook(invocation)] }))
 }
 
 export function removeClaudeCliHooks(settings: Record<string, unknown>): void {
@@ -371,6 +377,55 @@ export function applyGrokCliHooks(config: Record<string, unknown>, invocation: C
 
 export function removeGrokCliHooks(config: Record<string, unknown>): void {
   removeManagedHooks(config)
+}
+
+// Mac 手动卸载前只收回原样的命令。应用可能挪过位置，所以核对随包脚本的相对路径，
+// 再按这份星芒的数据目录重建整条命令。只在参数里提到过脚本名的不算。
+export function removeMacCliHooks(
+  tool: 'claude' | 'codex' | 'grok',
+  config: Record<string, unknown>,
+  eventsDirectory: string,
+): boolean {
+  function originalInvocation(node: unknown, script: unknown): CliHookInvocation | null {
+    if (typeof node !== 'string' || !path.posix.isAbsolute(node) || path.posix.basename(node) !== 'node') return null
+    if (typeof script !== 'string' || !path.posix.isAbsolute(script) || !script.endsWith('/' + CLI_HOOK_SCRIPT_RELATIVE.join('/'))) return null
+    return buildCliHookInvocation(node, script, eventsDirectory, 'darwin')
+  }
+
+  if (tool === 'codex') {
+    const argv = managedCodexNotifyArgv(config.notify)
+    if (!argv || argv.length !== 4 || argv[2] !== 'codex' || argv[3] !== eventsDirectory || !originalInvocation(argv[0], argv[1])) return false
+    removeCodexCliNotify(config)
+    return true
+  }
+
+  function originalHook(hook: unknown, group: Record<string, unknown>): boolean {
+    // 星芒给这一组只写 hooks。加过 matcher 等执行条件的组由客户自己管理。
+    if (Object.keys(group).length !== 1 || !isRecord(hook) || typeof hook.command !== 'string') return false
+    if (tool === 'claude') {
+      const invocation = Array.isArray(hook.args) && originalInvocation(hook.command, hook.args[0])
+      return Boolean(invocation && isDeepStrictEqual(hook, claudeCommandHook(invocation)))
+    }
+    const words = splitManagedCommand(hook.command)
+    const invocation = words && originalInvocation(words[0], words[1])
+    return Boolean(invocation && isDeepStrictEqual(hook, { type: 'command', command: grokCliHookCommand(invocation), timeout: 10 }))
+  }
+
+  const hooks = config.hooks
+  if (!isRecord(hooks)) return false
+  let changed = false
+  for (const event of tool === 'claude' ? claudeHookEvents : grokHookEvents) {
+    const groups = hooks[event]
+    if (!Array.isArray(groups)) continue
+    const kept = withoutManagedHooks(groups, originalHook)
+    // 同组里还有客户的命令时，组数不变，变的是组里的内容。
+    if (kept.length === groups.length && kept.every((group, index) => group === groups[index])) continue
+    if (kept.length) hooks[event] = kept
+    else delete hooks[event]
+    changed = true
+  }
+  if (changed && !Object.keys(hooks).length) delete config.hooks
+  return changed
 }
 
 // ---------------------------------------------------------------------------

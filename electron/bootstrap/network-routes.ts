@@ -135,7 +135,9 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
     runtimeLog.log(level, 'network', event, message, detail)
   }
   const noAnswer = { abortMeansNoAnswer: true }
-  const routedRelayFetch = relayReconnect.observe(createRelayLineFetch(relayRouteController, relayFetch, { log: logRelayLine }))
+  const routedRelayFetch = relayReconnect.observe(createRelayLineFetch(relayRouteController, relayFetch, {
+    log: logRelayLine, isOnline: () => net.isOnline(),
+  }))
   const routedAccountRelayFetch = relayReconnect.observe(createRelayLineFetch(relayRouteController, relayFetch, { ...noAnswer, log: logRelayLine }), noAnswer)
   const routedAccountFetch = relayReconnect.observe(createRelayLineFetch(relayRouteController, accountFetch, { ...noAnswer, log: logRelayLine }), noAnswer)
   // 1.0 首页对话（会扣费）：先直接连，连不出去才跟随系统代理（direct-first-fetch.ts）。线路由对话服务自己按

@@ -13,12 +13,12 @@ import { isMacosDesktopSystemTooOld } from '../macos-desktop-install-failure'
 import { removeTree } from '../remove-tree'
 import { assertNoReparseComponents, assertSafeDataFile, createUnchangedFileCheck, localPathPresentSync } from '../safe-local-data'
 
-const identity = { name: 'DeepSeek 桌面版', bundleIdentifier: 'com.deepseek.dsh', teamIdentifier: 'NAN929V4UM' }
+const identity = { name: 'DeepSeek 桌面端', bundleIdentifier: 'com.deepseek.dsh', teamIdentifier: 'NAN929V4UM' }
 const program = 'DeepSeek Harness'
 const bundleName = `${program}.app`
-const unsafeLocation = '无法确认 DeepSeek 桌面版的位置，请在「应用程序」中检查后重试。'
-const changed = 'DeepSeek 桌面版的文件已改变，请重新检测。'
-const cannotInstall = '无法将 DeepSeek 桌面版放入「应用程序」，请检查文件夹权限和磁盘空间后重试。'
+const unsafeLocation = '无法确认 DeepSeek 桌面端的位置，请在「应用程序」中检查后重试。'
+const changed = 'DeepSeek 桌面端的文件已改变，请重新检测。'
+const cannotInstall = '无法将 DeepSeek 桌面端放入「应用程序」，请检查文件夹权限和磁盘空间后重试。'
 
 export interface DeepSeekMacOptions {
   userHome: string
@@ -113,7 +113,7 @@ async function verifyBundle(bundle: string, options: DeepSeekMacOptions, install
   } catch (error) {
     assertCurrent(options)
     if (error instanceof Error && isMacosDesktopSystemTooOld(error.message)) throw error
-    throw new Error('未能核实 DeepSeek 桌面版的应用信息、签名或公证，请重新检测。')
+    throw new Error('未能核实 DeepSeek 桌面端的应用信息、签名或公证，请重新检测。')
   }
 }
 
@@ -124,10 +124,10 @@ async function assertStopped(options: DeepSeekMacOptions, bundles: string[]): Pr
     if (!/^\s*\d+\s+\d+\s+\//m.test(processes)) throw new Error()
   } catch {
     assertCurrent(options)
-    throw new Error('未能确认 DeepSeek 桌面版是否还在运行，请稍后重试。')
+    throw new Error('未能确认 DeepSeek 桌面端是否还在运行，请稍后重试。')
   }
   if (bundles.some(bundle => parseMacosBundleProcesses(processes, bundle).length > 0)) {
-    throw new Error('DeepSeek 桌面版还在运行，请先退出再重试。')
+    throw new Error('DeepSeek 桌面端还在运行，请先退出再重试。')
   }
 }
 
@@ -165,7 +165,7 @@ export async function installDeepSeekMac(file: string, options: DeepSeekMacOptio
       if (entries.length !== 1 || entries[0] !== bundleName) throw new Error()
     } catch {
       assertCurrent(options)
-      throw new Error('无法解压并确认 DeepSeek 桌面版安装包的内容，请重新安装。')
+      throw new Error('无法解压并确认 DeepSeek 桌面端安装包的内容，请重新安装。')
     }
     const bundle = path.posix.join(staging, bundleName)
     const check = await verifyBundle(bundle, options, true)
@@ -195,6 +195,6 @@ export async function uninstallDeepSeekMac(bundle: string, options: DeepSeekMacO
   try {
     await trash.trashItem(bundle)
   } catch {
-    throw new Error('没能把 DeepSeek 桌面版移到废纸篓，请在「应用程序」中手动移除。')
+    throw new Error('没能把 DeepSeek 桌面端移到废纸篓，请在「应用程序」中手动移除。')
   }
 }

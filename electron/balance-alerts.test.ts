@@ -8,9 +8,10 @@ import {
   crossedLowBalance,
   readSpendBaseline,
   type BalanceAlertObservation,
+  type BalanceAlertsOptions,
 } from './balance-alerts'
 import type { EmptyBalanceRecord } from './empty-balance-alert'
-import type { NewApiAccountUsageQuery } from './new-api-client'
+import type { NewApiAccountUsageQuery, NewApiSubscriptionSelf } from './new-api-client'
 import { spendSpikeQuietPeriod, type SpendBaseline } from './spend-spike'
 
 const unit = 500_000
@@ -108,7 +109,7 @@ describe('balance alerts', () => {
 })
 
 describe('empty balance notice', () => {
-  function emptyFixture(claimed = new Set<string>(), looking = { value: false }) {
+  function emptyFixture(claimed = new Set<string>(), looking = { value: false }, subscription?: BalanceAlertsOptions['subscription']) {
     const notify = vi.fn()
     const emptyRecord: EmptyBalanceRecord = {
       async claim(account) {
@@ -124,6 +125,7 @@ describe('empty balance notice', () => {
       readNotifiedAt: () => null,
       rememberNotifiedAt: () => undefined,
       emptyRecord,
+      subscription,
       holdEmptyNotice: () => looking.value,
     })
     let at = 1_000_000_000
@@ -131,7 +133,7 @@ describe('empty balance notice', () => {
       at += minute
       await alerts.observe({ scope: 'solov:7', userId: 7, quota: dollars(balance), quotaPerUnit: unit, at, supportsUsage: false, subscribed: false, ...overrides })
     }
-    return { notify, see, claimed, emptyRecord, now: () => at }
+    return { notify, see, claimed, emptyRecord, alerts, now: () => at }
   }
 
   it('tells a pay-as-you-go account once when the wallet runs out, and again only after a top-up', async () => {
@@ -152,6 +154,142 @@ describe('empty balance notice', () => {
     expect(h.notify.mock.calls).toEqual([['balance', `balance-empty:7:${h.now()}`]])
   })
 
+  it('still notifies once for simultaneous observations of the same empty wallet', async () => {
+    const h = emptyFixture()
+    await Promise.all([h.see(0), h.see(0)])
+    expect(h.notify).toHaveBeenCalledOnce()
+  })
+
+  const noPlan: NewApiSubscriptionSelf = { billingPreference: 'subscription_first', activeSubscriptions: [], allSubscriptions: [] }
+  const active = {
+    id: 1, planId: 3, status: 'active', source: 'order', amountTotal: dollars(2), amountUsed: 0,
+    startedAt: '2020-01-01T00:00:00Z', endsAt: '2099-01-01T00:00:00Z', nextResetAt: null,
+  }
+
+  function refreshingWallet() {
+    const read = vi.fn(async () => noPlan)
+    const publish = vi.fn()
+    const isCurrent = vi.fn(() => true)
+    return { ...emptyFixture(undefined, undefined, { read, publish, isCurrent }), read, publish, isCurrent }
+  }
+
+  it.each(['solov', 'solov-api'])('rechecks usable quota for %s each time a wallet could need a warning', async (site) => {
+    const h = refreshingWallet()
+    const see = (amount: number) => h.see(amount, { scope: `${site}:7`, subscribed: null })
+    const plan = (spent: number): NewApiSubscriptionSelf => ({
+      ...noPlan,
+      activeSubscriptions: site === 'solov' ? [{ ...active, amountUsed: dollars(spent) }] : [{
+        ...active, amountTotal: null, amountUsed: null, source: 'sub2api',
+        quotaPeriods: [{ period: 'daily', limitState: 'limited', limit: 2, used: spent, windowStartedAt: null }],
+      }],
+    })
+    await see(6)
+    h.read.mockResolvedValue(plan(1))
+    await see(4)
+    await see(0)
+    expect(h.publish).toHaveBeenLastCalledWith(plan(1))
+    expect(h.notify).not.toHaveBeenCalled()
+    h.read.mockResolvedValue(plan(2))
+    await see(0)
+    await see(0)
+    expect(h.notify).toHaveBeenCalledOnce()
+    h.read.mockResolvedValue(plan(0))
+    await see(0)
+    expect(h.claimed.size).toBe(0)
+    h.read.mockResolvedValue(noPlan)
+    await see(0)
+    expect(h.notify).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not treat a failed or incomplete read as proof of an empty wallet', async () => {
+    const h = refreshingWallet()
+    await h.see(9)
+    h.read.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ ...noPlan, billingDataIncomplete: true })
+    await h.see(0)
+    await h.see(0)
+    expect(h.publish).toHaveBeenLastCalledWith(null)
+    expect(h.notify).not.toHaveBeenCalled()
+    expect(h.claimed.size).toBe(0)
+    await h.see(0)
+    expect(h.notify).toHaveBeenCalledOnce()
+  })
+
+  it('does not publish, alert or claim when the subscription belongs to a previous login', async () => {
+    const h = refreshingWallet()
+    const first = h.see(0)
+    h.isCurrent.mockReturnValue(false)
+    await first
+    expect(h.publish).not.toHaveBeenCalled()
+    expect(h.notify).not.toHaveBeenCalled()
+    expect(h.claimed.size).toBe(0)
+  })
+
+  it('lets a newly confirmed usable plan supersede a slow background read without a second spend sample', async () => {
+    const h = refreshingWallet()
+    await h.see(0)
+    const paid = { ...noPlan, activeSubscriptions: [active] }
+    const previous = h.see(0)
+    await h.alerts.observeSubscription(paid)
+    await previous
+    expect(h.publish).toHaveBeenLastCalledWith(paid)
+    expect(h.claimed.size).toBe(0)
+    await h.see(0)
+    expect(h.notify).toHaveBeenCalledTimes(2)
+  })
+
+  it('coalesces overlapping refreshes and checks the last wallet with a fresh plan snapshot', async () => {
+    const h = refreshingWallet()
+    let finish!: (value: NewApiSubscriptionSelf) => void
+    h.read.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const first = h.see(0)
+    const second = h.see(0)
+    const funded = h.see(7)
+    expect(h.read).toHaveBeenCalledTimes(1)
+    finish(noPlan)
+    await Promise.all([first, second, funded])
+    expect(h.read).toHaveBeenCalledTimes(2)
+    expect(h.publish).toHaveBeenCalledExactlyOnceWith(noPlan)
+    expect(h.notify).not.toHaveBeenCalled()
+    expect(h.claimed.size).toBe(0)
+  })
+
+  it('rearms on a confirmed top-up even if the next charge overtakes the plan refresh', async () => {
+    const h = refreshingWallet()
+    await h.see(0)
+    expect(h.notify).toHaveBeenCalledOnce()
+    const credited = h.see(1)
+    const spent = h.see(0)
+    await Promise.all([credited, spent])
+    expect(h.notify).toHaveBeenCalledTimes(2)
+  })
+
+  it('rechecks the latest plan if another balance arrives while the notice is being saved', async () => {
+    const h = refreshingWallet()
+    let write!: () => void
+    let saving!: () => void
+    const started = new Promise<void>(resolve => { saving = resolve })
+    const claim = h.emptyRecord.claim
+    h.emptyRecord.claim = async (scope, at) => {
+      if (!await claim(scope, at)) return false
+      await new Promise<void>(resolve => {
+        write = resolve
+        saving()
+      })
+      return true
+    }
+    const first = h.see(0, { subscribed: null })
+    await started
+    let answer!: (self: NewApiSubscriptionSelf) => void
+    h.read.mockReturnValueOnce(new Promise(resolve => { answer = resolve }))
+    const second = h.see(0, { subscribed: null })
+    write()
+    await new Promise(resolve => setImmediate(resolve))
+    answer({ ...noPlan, activeSubscriptions: [active] })
+    await Promise.all([first, second])
+    expect(h.notify).not.toHaveBeenCalled()
+    expect(h.claimed.size).toBe(0)
+  })
+
   it('stays quiet when the same empty spell was already told before a restart', async () => {
     const h = emptyFixture(new Set(['solov:7']))
     await h.see(0)
@@ -167,6 +305,24 @@ describe('empty balance notice', () => {
     // The subscription ran out: now the zero wallet is the whole story.
     await h.see(0, { subscribed: false })
     expect(h.notify.mock.calls).toEqual([['balance', `balance-empty:7:${h.now()}`]])
+  })
+
+  it('does not turn an unknown subscription into a low balance warning while waiting for confirmation', async () => {
+    const h = emptyFixture()
+    await h.see(8)
+    await h.see(0, { subscribed: null })
+    expect(h.notify).not.toHaveBeenCalled()
+    await h.see(0, { subscribed: true })
+    expect(h.notify).not.toHaveBeenCalled()
+  })
+
+  it('keeps the crossing until a later read confirms there is no usable plan', async () => {
+    const h = emptyFixture()
+    await h.see(8)
+    await h.see(4, { subscribed: null })
+    expect(h.notify).not.toHaveBeenCalled()
+    await h.see(3)
+    expect(h.notify.mock.calls).toEqual([['balance', `balance:7:${h.now()}`]])
   })
 
   it('clears the record as soon as a usable subscription pays again', async () => {

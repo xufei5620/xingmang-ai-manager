@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { net, powerMonitor, session } from 'electron'
+import { unsentRequestFailure } from '../relay-line-fetch'
 import { createRelayReconnectWatch } from '../relay-reconnect-watch'
 import { createToolRouteRoutingSnapshot, relayEndpointForUrl, type RelayEndpointId } from '../relay-sites'
 import type { RuntimeLogStore } from '../runtime-log'
@@ -91,6 +92,20 @@ describe('network routes', () => {
     expect(routes.relayRouting.preferences).toEqual({ solov: 'auto', 'solov-api': 'auto' })
     expect(routes.relayRouting.lines()).toEqual(lines)
     expect(routes.toolRouting.lines()).toEqual({ solov: { line: 'direct', settled: false }, 'solov-api': lines['solov-api'] })
+  })
+
+  it('checks the computer before each generation and never marks a lost reply as unsent', async () => {
+    const { routes, sessionFetch } = create({}, async () => { throw new Error('net::ERR_INTERNET_DISCONNECTED') })
+    const generate = () => routes.routedRelayFetch('https://xm.solov.cc/v1/images/generations', { method: 'POST', body: '{}' })
+    const posts = () => sessionFetch.mock.calls.filter(([, init]) => init?.method === 'POST')
+
+    vi.mocked(net.isOnline).mockReturnValueOnce(false)
+    expect(await generate().catch(unsentRequestFailure)).toBe('offline')
+    expect(posts()).toHaveLength(0)
+
+    vi.mocked(net.isOnline).mockReturnValueOnce(true)
+    expect(await generate().catch(unsentRequestFailure)).toBeNull()
+    expect(posts()).toHaveLength(1)
   })
 
   it('retries a stalled system proxy setup and does not dispatch the expired fetch', async () => {

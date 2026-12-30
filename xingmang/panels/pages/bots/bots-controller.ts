@@ -75,6 +75,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   const running = new Map<string, Promise<boolean>>()
   const attempts = new Map<string, string>()
   let visit = 0
+  let opening: { readonly companionId: string; aiOptions?: CompanionDetail['aiOptions'] } | null = null
   /** 离开新建那一页再回来，还是原来那张。 */
   let kept: CompanionDraft | null = null
   // 一次只生成一份。离开再回来不算改过，清空后打回原句也算改过。
@@ -196,7 +197,13 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
 
   async function openBot(companionId: string): Promise<boolean> {
     const current = visit += 1
-    const { ok } = await call(() => options.service().getCompanion({ companionId }), (bot) => { if (visit === current) openDetail(bot) })
+    const request: NonNullable<typeof opening> = { companionId }
+    opening = request
+    const { ok } = await call(() => options.service().getCompanion({ companionId }), (bot) => {
+      if (visit !== current) return
+      openDetail(request.aiOptions ? { ...bot, aiOptions: request.aiOptions } : bot)
+    })
+    if (opening === request) opening = null
     return ok
   }
 
@@ -423,16 +430,19 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
       return ok
     }),
     onChangeSettings(companionId, change: SettingsChange) {
-      if (change.scheduleEnabled && running.has(`${companionId}:choose-folder`)) return Promise.resolve(false)
+      if (change.chooseFolder) return onBot(companionId, 'choose-folder', async () =>
+        (await call(() => options.service().updateSettings({ companionId, chooseFolder: true }), showBot)).ok)
+      if ((change.scheduleEnabled || change.folderAllowed !== undefined || change.selectedFileIds) && running.has(`${companionId}:choose-folder`)) return Promise.resolve(false)
+      if (change.selectedFileIds && currentBot(companionId)?.folder?.folderId !== change.folderId) return Promise.resolve(false)
       const { schedule, ai } = change
       return editBot(companionId, { ...(schedule && { schedule }), ...(ai && { ai }) }, () => options.service().updateSettings({ companionId, ...change }))
     },
     onChangeNews: (companionId, change: NewsChange) => editBot(companionId, change.topics ? { topics: change.topics } : {}, () => options.service().updateNewsSettings({ companionId, ...change })),
     onSaveMemory: (companionId, text, memoryId) => editBot(companionId, {}, () => options.service().saveMemory({ companionId, text, ...(memoryId !== undefined && { memoryId }) }), options.memory().scope),
     onRemoveMemory: (companionId, memoryId) => once(`${companionId}:memory:${memoryId}`, () => removeMemory(companionId, memoryId)),
-    onDecideNewFiles: (companionId, decision) => onBot(companionId, 'files', async () => {
-      const files = currentBot(companionId)?.newFiles ?? server.overview?.companions.find((bot) => bot.companionId === companionId)?.newFiles ?? []
-      return (await call(() => options.service().decideNewFiles({ companionId, fileIds: files.map(({ fileId }) => fileId), decision }), showBot)).ok
+    // 排队期间名单可能变长。只处理客户点按钮时看到的那一份。
+    onDecideNewFiles: ({ companionId, newFiles }, decision) => onBot(companionId, 'files', async () => {
+      return (await call(() => options.service().decideNewFiles({ companionId, fileIds: newFiles.map(({ fileId }) => fileId), decision }), showBot)).ok
     }),
     onOpenOutput: (companionId, fileId) => once(`${companionId}:open`, async () => (await call(() => options.service().openOutput({ companionId, ...(fileId !== undefined && { fileId }) }))).ok),
     onPrint: (companionId, runId) => once(`${companionId}:print`, async () => (await call(() => options.service().printResult({ companionId, runId }))).ok),
@@ -451,7 +461,11 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
 
   function handle(event: CompanionDomainEvent): void {
     if (event.type === 'overview-changed') showOverview(event.overview)
-    else if (event.type === 'companion-changed') showBot(event.detail)
+    else if (event.type === 'companion-changed') {
+      // 模型名单与本地详情走不同的回信，只接本次点开的这一份。
+      if (opening?.companionId === event.detail.companionId) opening.aiOptions = event.detail.aiOptions
+      showBot(event.detail)
+    }
     else if (event.type === 'draft-changed') showDraft(event.draft)
   }
 

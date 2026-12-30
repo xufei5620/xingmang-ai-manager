@@ -8,6 +8,11 @@ const firstLook = 30_000
 const longestLook = 10 * 60_000
 const kept: Readonly<Record<CanvasAssetImageSize, number>> = { thumbnail: 1_200, preview: 60 }
 
+interface PictureFailure {
+  readonly problem?: PictureProblem
+  readonly customerMessage: string
+}
+
 export interface CanvasPictures {
   /** 有就给；没有就排队去取，取回来会通知界面再画一遍。 */
   get(assetId: string | undefined, size: CanvasAssetImageSize): CanvasAssetImage | undefined
@@ -17,6 +22,8 @@ export interface CanvasPictures {
   retryMissing(): void
   /** 为什么没有取到。还没去取、说不清的回 undefined。 */
   problem(assetId: string): PictureProblem | undefined
+  /** 缩略图能打开，大图仍可能超限。只取这一次要看的那一份的提示。 */
+  message(assetId: string, size: CanvasAssetImageSize): string | undefined
   /** 客户刚回到窗口里：原来那块硬盘可能接上了，不等到点就看一眼。 */
   lookAgain(): void
 }
@@ -25,10 +32,10 @@ export interface CanvasPictures {
  * 界面拿不到文件，图都要向主进程要。同一张只要一次，一起要的不超过三张，
  * 五百格的画布打开时才不会把主进程堵住。
  */
-export function createCanvasPictures(fetchImage: (assetId: string, size: CanvasAssetImageSize) => Promise<CanvasAssetImage | PictureProblem | null>, changed: () => void): CanvasPictures {
+export function createCanvasPictures(fetchImage: (assetId: string, size: CanvasAssetImageSize) => Promise<CanvasAssetImage | PictureFailure | null>, changed: () => void): CanvasPictures {
   const images = { thumbnail: new Map<string, CanvasAssetImage>(), preview: new Map<string, CanvasAssetImage>() }
   const loading = new Map<string, Promise<CanvasAssetImage | null>>()
-  const missing = new Map<string, { readonly assetId: string; readonly size: CanvasAssetImageSize; readonly problem?: PictureProblem }>()
+  const missing = new Map<string, { readonly assetId: string; readonly size: CanvasAssetImageSize } & Partial<PictureFailure>>()
   /** 要重新取的。取回来之前那一格照样写着原来那句话，不闪一下。 */
   const stale = new Set<string>()
   let lookTimer: ReturnType<typeof setTimeout> | undefined
@@ -75,11 +82,13 @@ export function createCanvasPictures(fetchImage: (assetId: string, size: CanvasA
       await takeTurn()
       try {
         const answer = await fetchImage(assetId, size)
-        const image = typeof answer === 'string' ? null : answer
         missing.delete(key)
-        if (image) keep(size, image)
-        else missing.set(key, { assetId, size, ...(typeof answer === 'string' ? { problem: answer } : {}) })
-        return image
+        if (!answer || 'customerMessage' in answer) {
+          missing.set(key, { assetId, size, ...answer })
+          return null
+        }
+        keep(size, answer)
+        return answer
       } catch {
         missing.set(key, { assetId, size })
         return null
@@ -128,6 +137,7 @@ export function createCanvasPictures(fetchImage: (assetId: string, size: CanvasA
     load,
     retryMissing: () => { for (const key of missing.keys()) stale.add(key) },
     problem: (assetId) => missing.get(`thumbnail:${assetId}`)?.problem,
+    message: (assetId, size) => missing.get(`${size}:${assetId}`)?.customerMessage,
     lookAgain() {
       if (lookTimer === undefined) return
       clearTimeout(lookTimer)

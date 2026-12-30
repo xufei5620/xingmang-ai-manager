@@ -27,19 +27,19 @@ export async function launchTool(agents: AgentsApi, toolId: AgentToolId, showToa
   const unsubscribe = agents.subscribe((event) => {
     if (event.type === 'snapshot-changed' || event.toolId !== toolId || event.conversationId !== conversationId) return
     if (event.type === 'launch-cancelled') finish()
-    // 打开成功也可能附带账号来源或只读文件夹提醒。按启动结果排队，不靠提示文字猜有没有提醒。
-    else if (event.action === 'launch') finish(event.message)
+    // 只有失败和主程序标出的额外提醒需要排在前面。普通成功让位给下一条重要提示。
+    else if (event.action === 'launch') finish(event.message, event.tone === 'problem' || event.warning === true)
   })
   // 旧登录收不到新登录的事件，不能一直等下去。
   const unsubscribeAccount = untilLoginEnds(() => finish())
   let done = false
-  function finish(message?: string): void {
+  function finish(message?: string, important = true): void {
     if (done) return
     done = true
     unsubscribe()
     unsubscribeAccount()
     pending.delete(key)
-    if (message) showToast({ text: message, important: true, until: untilLoginEnds })
+    if (message) showToast({ text: message, important, until: untilLoginEnds })
   }
 
   try {

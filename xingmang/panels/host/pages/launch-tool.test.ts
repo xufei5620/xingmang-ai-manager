@@ -15,6 +15,20 @@ function fixture() {
 }
 
 describe('native launch notices', () => {
+  it.each([
+    { tone: 'success', warning: undefined, important: false },
+    { tone: 'success', warning: true, important: true },
+    { tone: 'problem', warning: undefined, important: true },
+  ] as const)('reserves the important queue for failures and warnings ($tone, $warning)', async ({ tone, warning, important }) => {
+    const { agents, emit, listeners } = fixture()
+    const toast = vi.fn()
+    await launchTool(agents, 'claude', toast)
+    const result = { toolId: 'claude', sessionRevision: 1, type: 'notice', action: 'launch', message: '打开结果', tone, warning } as const
+    emit(result)
+    expect(toast).toHaveBeenCalledExactlyOnceWith({ text: result.message, important, until: expect.any(Function) })
+    expect(listeners.size).toBe(0)
+  })
+
   it('matches both the tool and conversation, including cancellation and duplicate clicks', async () => {
     const { agents, emit, listeners } = fixture()
     const first = vi.fn()

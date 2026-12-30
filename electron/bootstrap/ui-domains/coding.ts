@@ -12,7 +12,7 @@ import type { CodeWorkbenchDomainService } from '../../ui-bridge/core/code-workb
 import { resolveCodexRemoteAvailability } from '../codex-remote'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
-/** Mac 上有些文件夹双击是运行程序（.app 这一类），不当成项目文件夹打开。 */
+/** Mac 上有些文件夹双击是运行程序（.app 这一类），不当成工作文件夹打开。 */
 const runnableFolder = /\.(?:app|command|workflow|prefpane|pkg|mpkg|action|bundle|plugin|kext|service|saver)$/i
 
 function isFolder(folder: string): boolean {
@@ -52,14 +52,14 @@ export function createCodingRuntime(environment: CodingEnvironment): UiDomainRun
   const workbench = createCodeWorkbench({
     chat,
     store: createCodeWorkbenchStore(environment.userDataDirectory),
-    // 按管理员身份处理时没有这一条（relocated-folders.ts）。那时不对项目文件夹运行 Git。
+    // 按管理员身份处理时没有这一条（relocated-folders.ts）。那时不对工作文件夹运行 Git。
     readChanges: createProjectChangesReader({ allowed: () => activeRelocatedFolderPolicy() !== null }),
     homeDirectory: os.homedir(),
     captureAccount: environment.captureAccount,
     async chooseFolder() {
       const window = environment.mainWindow()
       if (!window) return null
-      const result = await dialog.showOpenDialog(window, { title: '选择项目文件夹', properties: ['openDirectory', 'createDirectory'] })
+      const result = await dialog.showOpenDialog(window, { title: '选择工作文件夹', properties: ['openDirectory', 'createDirectory'] })
       return result.canceled ? null : result.filePaths[0] ?? null
     },
     isFolder,

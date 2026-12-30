@@ -29,7 +29,7 @@ export function FolderMenu({ projects, selected, onSelect, onBrowse }: FolderMen
   const isChecked = (kind: GroupChatFolderInput['kind']) => selected && selected.kind === kind
   return (
     <>
-      <div className="composer-menu-heading">{selected ? '项目文件夹' : '保存到'}</div>
+      <div className="composer-menu-heading">{selected ? '工作文件夹' : '保存到'}</div>
       <FolderRow media={<Icon name="folder-plus" size={18} />} label="新建文件夹" hint="自动命名" checked={isChecked('new')} onSelect={() => onSelect({ kind: 'new' })} />
       {projects.map((project) => (
         <FolderRow

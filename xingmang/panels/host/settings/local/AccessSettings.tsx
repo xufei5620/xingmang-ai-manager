@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { UiAccessEntry, UiAccessGroups, UiAccessList, UiAccessModelScope, UiChangeQuotaInput } from '../../../../core/access-contract'
+import type { UiAccessEntry, UiAccessGroups, UiAccessList, UiChangeQuotaInput } from '../../../../core/access-contract'
 import type { UiResult } from '../../../../core/common'
 import type { KeyModelScope, NewKeyRequest } from '../../../pages/settings/ApiKeyDialogs'
 import { ApiKeysPage, type AccessKeySummary } from '../../../pages/settings/ApiKeysPage'
 import type { SettingsActionResult } from '../../../pages/settings/use-settings-action'
 import { useLatestRequest } from '../../latest-request'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
-import { settle, useLoaded, type Loaded } from '../use-loaded'
+import { settle, useLoaded } from '../use-loaded'
 
 const daysByLifetime = { forever: null, 30: 30, 90: 90, 365: 365 } as const
 
@@ -45,10 +45,17 @@ function toActionResult(result: UiResult<unknown, string>): SettingsActionResult
 function AccessSettings({ domains, intent, showToast }: HostSettingsProps<'access'>) {
   const { access } = domains
   const load = useCallback(() => access.list(), [access])
-  const { data, refresh, refreshFailure, refreshAfterWrite, retry } = useLoaded<UiAccessList, string>(load)
-  const [scopes, setScopes] = useState<Loaded<readonly KeyModelScope[]>>({ status: 'loading' })
-  /** 打开新建或点「重新读取」才读模型，0 是还没开过。 */
-  const [opened, setOpened] = useState(0)
+  const { data, refresh, refreshFailure, refreshAfterWrite, retry, reset } = useLoaded<UiAccessList, string>(load, { retryOnReconnect: 'access' })
+  const [opened, setOpened] = useState(false)
+  const loadScopes = useCallback(async (): Promise<UiResult<readonly KeyModelScope[], string>> => {
+    const result = await access.listModelScopes()
+    if (result.ok) return { ok: true, data: result.data.map(({ scopeId, label }) => ({ value: scopeId, label })) }
+    const customerMessage = result.error.code === 'UNAVAILABLE' && navigator.onLine === false
+      ? '网络已断开，请连接网络后重试。'
+      : result.error.customerMessage || '模型读取失败，请检查网络后重试。'
+    return { ok: false, error: { ...result.error, customerMessage } }
+  }, [access])
+  const { data: scopes, retry: retryScopes } = useLoaded(loadScopes, { enabled: opened, retryOnReconnect: 'access' })
   const list = data.status === 'ready' ? data.value : null
   const sessionRevision = list?.sessionRevision
   const quotaRequest = useLatestRequest()
@@ -64,7 +71,8 @@ function AccessSettings({ domains, intent, showToast }: HostSettingsProps<'acces
         disableRequest.invalidate()
         groupRequest.invalidate()
         setExpandedGroups(undefined)
-        retry()
+        setOpened(false)
+        reset()
       } else if (!disabling.current) refresh()
     })
     return () => {
@@ -73,24 +81,7 @@ function AccessSettings({ domains, intent, showToast }: HostSettingsProps<'acces
       disabling.current = false
       unsubscribe()
     }
-  }, [access, sessionRevision, quotaRequest, disableRequest, groupRequest, refresh, retry])
-
-  useEffect(() => {
-    if (opened === 0) return
-    let current = true
-    void settle<ReadonlyArray<UiAccessModelScope>, string>(() => access.listModelScopes()).then((result) => {
-      if (!current) return
-      if (result.ok) {
-        setScopes({ status: 'ready', value: result.data.map(({ scopeId, label }) => ({ value: scopeId, label })) })
-      } else {
-        const message = result.error.code === 'UNAVAILABLE' && navigator.onLine === false
-          ? '网络已断开，请连接网络后重试。'
-          : result.error.customerMessage || '模型读取失败，请检查网络后重试。'
-        setScopes({ status: 'failed', message })
-      }
-    })
-    return () => { current = false }
-  }, [access, opened])
+  }, [access, sessionRevision, quotaRequest, disableRequest, groupRequest, refresh, reset])
 
   async function act(call: () => Promise<UiResult<unknown, string>>): Promise<SettingsActionResult> {
     return toActionResult(await settle(call))
@@ -169,10 +160,8 @@ function AccessSettings({ domains, intent, showToast }: HostSettingsProps<'acces
       note={list?.incomplete ? `仅显示前 ${list.entries.length} 个` : undefined}
       modelScopes={scopes.status === 'ready' ? scopes.value : null}
       scopeFailure={scopes.status === 'failed' ? scopes.message : undefined}
-      onOpenNew={() => {
-        setScopes({ status: 'loading' })
-        setOpened((count) => count + 1)
-      }}
+      onOpenNew={opened ? retryScopes : () => setOpened(true)}
+      onCloseNew={() => setOpened(false)}
       onReload={list ? refresh : retry}
       onCreate={create}
       quota={list ? { sessionRevision: list.sessionRevision, rules: list.quotaRules, save: changeQuota } : undefined}

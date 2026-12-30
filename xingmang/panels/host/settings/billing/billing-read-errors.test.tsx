@@ -28,12 +28,12 @@ const props: HostSettingsProps = {
 }
 
 function read(data: Loaded<unknown>) {
-  return { data, retry: noop, refresh: noop, refreshAfterWrite: noop }
+  return { data, retry: () => true, reset: noop, refresh: async () => null, refreshFailure: undefined, replace: noop, refreshAfterWrite: noop }
 }
 
 function expectFailure(html: string) {
   expect(html).toContain(failed.message)
-  expect(html).toContain('重试')
+  expect(html).toContain('重新读取')
   expect(html).not.toMatch(/立即支付|暂无订单|暂无开票记录|暂无使用记录/)
 }
 

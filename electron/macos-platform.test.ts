@@ -10,6 +10,7 @@ import type { CommandSpec } from './command-runner'
 import {
   buildMacosAppendedPathLines,
   buildMacosClosedProxyGuard,
+  buildMacosRelayNoProxyLines,
   buildMacosTerminalScript,
   cleanupStaleTerminalDirectories,
   launchMacosTerminal,
@@ -196,6 +197,22 @@ describe('macOS terminal launcher', () => {
     expect(fs.existsSync(launcher)).toBe(false)
   })
 
+  it('overrides the login shell notification scope only for an explicit CLI launch', () => {
+    const plan = {
+      executable: '/usr/local/bin/codex',
+      argv: [],
+      workspace: '/workspace',
+      launcherPath: '/tmp/launcher',
+      env: { HOME: '/Users/tester', PATH: '/usr/bin', XINGMANG_CLI_NOTIFICATION_SCOPE: 'a'.repeat(32) },
+    }
+    const scope = 'b'.repeat(32)
+    const script = buildMacosTerminalScript({ ...plan, cliNotificationScope: scope })
+    expect(script).toContain(`export XINGMANG_CLI_NOTIFICATION_SCOPE='${scope}'\n`)
+    expect(script).not.toContain('a'.repeat(32))
+    expect(buildMacosTerminalScript({ ...plan, cliNotificationScope: null })).toContain('\nunset XINGMANG_CLI_NOTIFICATION_SCOPE\n')
+    expect(buildMacosTerminalScript(plan)).not.toContain('XINGMANG_CLI_NOTIFICATION_SCOPE')
+  })
+
   it('carries the system certificate trust switch into the terminal', () => {
     const script = buildMacosTerminalScript({
       executable: '/usr/local/bin/claude',
@@ -377,6 +394,21 @@ describe('macOS terminal launcher', () => {
       launcherPath: '/tmp/launcher',
       env: { HOME: '/tmp/home', PATH: '/usr/bin' },
     })).toThrow('absolute')
+  })
+
+  it('only exports the dotenv suffix for Codex with a direct route', () => {
+    expect(buildMacosRelayNoProxyLines([], true)).toEqual([])
+    expect(buildMacosRelayNoProxyLines(['a.test']).join('\n')).not.toContain('XINGMANG_CODEX_SHELL_NO_PROXY')
+  })
+
+  it.runIf(zshAvailable)('keeps both login shell spellings in the Codex dotenv suffix without the relay', () => {
+    const lines = ['set -eu', ...buildMacosRelayNoProxyLines(['a.test'], true), 'print -rn -- "$XINGMANG_CODEX_SHELL_NO_PROXY"']
+    function suffix(env: Record<string, string>): string {
+      return execFileSync('/bin/zsh', ['-f'], { input: lines.join('\n'), env, encoding: 'utf8' })
+    }
+    expect(suffix({})).toBe('')
+    expect(suffix({ no_proxy: '*.lan' })).toBe(',*.lan')
+    expect(suffix({ NO_PROXY: 'corp.example', no_proxy: '10.0.0.0/8' })).toBe(',corp.example,10.0.0.0/8')
   })
 
   it.runIf(zshAvailable)('adds the direct hosts after what the login shell set, and leaves NO_PROXY alone without them', () => {

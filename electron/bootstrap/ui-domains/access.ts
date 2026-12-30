@@ -342,7 +342,7 @@ export function createAccessRuntime(
           }
           const ratio = siteId === 'solov-api' || unlimited ? 1 : await client.getBalance().then((balance) => balance.quotaPerUnit, () => null)
           account.assertCurrent()
-          if (ratio === null || !Number.isFinite(ratio) || ratio <= 0) throw new AccessError('UNAVAILABLE', '暂时无法换算额度，请稍后重试', true)
+          if (ratio === null || !Number.isFinite(ratio) || ratio <= 0) throw new AccessError('UNAVAILABLE', '暂时无法修改额度，请稍后重试', true)
           if (siteId === 'solov-api' && !unlimited && resolveHistoricalKeyTotal(remainingAmount ?? 0, 0) === null) {
             throw new AccessError('REFUSED', '金额须小于一万亿美元，最多填写 8 位小数')
           }

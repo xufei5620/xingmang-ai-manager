@@ -28,7 +28,7 @@
 // 一样就停下。
 const fs = require('node:fs')
 const { UPDATE_MANIFEST_NAMES, assertReleaseManifestPlatform, compareReleaseVersions, parseLatestMetadata } = require('./update-release-utils.cjs')
-const { parseReleaseWithdrawals } = require('./service-status.cjs')
+const { isReleaseVersion, parseReleaseWithdrawals } = require('./service-status.cjs')
 const { assertReleaseSite } = require('./release-sites.cjs')
 
 const MANIFEST_NAMES = new Set(UPDATE_MANIFEST_NAMES)
@@ -49,17 +49,23 @@ function fileFingerprints(metadata) {
     .join('\n\n')
 }
 
+function publishManifest(text, name) {
+  const metadata = parseLatestMetadata(text, name)
+  if (!isReleaseVersion(metadata.version)) throw new PublishGuardError(`${name} 的版本号无法与撤回名单核对`)
+  return metadata
+}
+
 /** 返回 'first' / 'upgrade' / 'same'；不能发时抛 PublishGuardError。 */
 function assessPublish(localText, liveText, name, site) {
   if (!MANIFEST_NAMES.has(name)) throw new PublishGuardError(`不认识的更新清单：${name}`)
-  const local = parseLatestMetadata(localText, name)
+  const local = publishManifest(localText, name)
   try {
     assertReleaseSite(site, local.version)
   } catch (error) {
     throw new PublishGuardError(error.message)
   }
   if (liveText === null || liveText === undefined) return 'first'
-  const live = parseLatestMetadata(liveText, name)
+  const live = publishManifest(liveText, name)
   const comparison = compareReleaseVersions(live.version, local.version)
   if (comparison < 0) return 'upgrade'
   if (comparison > 0) {
@@ -73,8 +79,8 @@ function assessPublish(localText, liveText, name, site) {
 
 /** statusText 为 null 表示线上没有状态文件（404），也就没有撤回名单。 */
 function assertNotWithdrawn(localText, statusText, name) {
+  const { version } = publishManifest(localText, name)
   if (statusText === null || statusText === undefined) return
-  const version = String(parseLatestMetadata(localText, name).version).replace(/^v/i, '')
   let withdrawn
   try {
     withdrawn = parseReleaseWithdrawals(statusText).includes(version)
@@ -92,8 +98,8 @@ function assertNotWithdrawn(localText, statusText, name) {
  */
 function assertSitesDiffer(localText, otherSiteText, name) {
   if (!MANIFEST_NAMES.has(name)) throw new PublishGuardError(`不认识的更新清单：${name}`)
-  const local = parseLatestMetadata(localText, name)
-  const other = parseLatestMetadata(otherSiteText, name)
+  const local = publishManifest(localText, name)
+  const other = publishManifest(otherSiteText, name)
   if (compareReleaseVersions(local.version, other.version) !== 0) {
     throw new PublishGuardError(`两个站的 ${name} 版本不一样（星芒站 ${other.version}、历史站 ${local.version}），不是同一次出的两套包，线上什么都没改`)
   }
@@ -107,12 +113,13 @@ function assertSitesDiffer(localText, otherSiteText, name) {
 // 两站共用 tag。两次快照即使逐字节相同，也可能在占 tag 之后、第一次快照之前就已经撤回。
 function checkExcludedFile(site, name, file, version) {
   const label = siteLabel(site)
+  if (!isReleaseVersion(version)) throw new PublishGuardError('发布版本号无法与撤回名单核对')
   let withdrawn
   try {
     const bytes = fs.readFileSync(file)
     if (name === 'latest.yml' || name === 'latest-mac.yml') {
       const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-      assertReleaseManifestPlatform(parseLatestMetadata(text, name), name)
+      assertReleaseManifestPlatform(publishManifest(text, name), name)
       return
     }
     if (name !== 'service-status.json') throw new Error()

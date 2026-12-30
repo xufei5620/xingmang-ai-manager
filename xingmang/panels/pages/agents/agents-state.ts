@@ -26,7 +26,7 @@ export const installSteps: ReadonlyArray<{ id: InstallStep; label: string }> = [
   { id: 'configure', label: '配置 API Key' },
 ]
 
-/** DeepSeek 桌面版和更多工具用各家自己的账号，没有“配置 API Key”这一步。 */
+/** DeepSeek 桌面端和更多工具用各家自己的账号，没有“配置 API Key”这一步。 */
 export function installStepsFor(ownAccount: boolean): typeof installSteps {
   return ownAccount ? installSteps.filter(({ id }) => id !== 'configure') : installSteps
 }
@@ -49,7 +49,10 @@ export function describeProgress(status: Extract<AgentStatus, { kind: 'waiting' 
   if (status.uninstalling) return status.kind === 'waiting' ? '等待卸载' : '正在卸载'
   if (status.kind === 'waiting') return status.updating ? '等待更新' : '等待安装'
   if (status.step === 'cancelling') return '已取消，正在等待系统安装结束'
-  if (status.step === 'install' && status.uncancellable && !status.updating) return '正在安装，请稍等'
+  if (status.uncancellable && !status.updating) {
+    if (status.step === 'install') return '正在安装，请稍等'
+    if (status.step === 'configure') return '正在配置 API Key，请稍等'
+  }
   if (status.step === 'official-download') return withPercent('正在从官网下载', status.percent)
   if (status.updating) return withPercent('正在更新', status.percent)
   return withPercent(`正在${installSteps.find(({ id }) => id === status.step)?.label ?? '安装'}`, status.percent)
@@ -76,16 +79,32 @@ export function describeStatus(status: AgentStatus): string {
   }
 }
 
-function matches(name: string, query: string): boolean {
-  return name.toLowerCase().includes(query.trim().toLowerCase())
+// 旧版提示和工具官网仍会出现这些名字。按卡片编号匹配，避免搜命令行时也选中同名桌面端。
+const toolAliases = new Map<string, readonly string[]>([
+  ['deepseek', ['DeepSeek Harness']],
+  ['codex', ['Codex CLI', 'Codex 命令行版']],
+  ['claude', ['Claude CLI', 'Claude 命令行版', 'Claude Code CLI', 'Claude Code 命令行版']],
+  ['grok', ['Grok CLI', 'Grok 命令行版']],
+  ['antigravity', ['Antigravity CLI', 'Antigravity 命令行版']],
+  ['deepseek-desktop', ['DeepSeek Desktop', 'DeepSeek 桌面版']],
+  ['codex-desktop', ['Codex Desktop', 'Codex 桌面版']],
+  ['claude-desktop', ['Claude Desktop', 'Claude 桌面版']],
+  ['antigravity-desktop', ['Antigravity Desktop', 'Antigravity 桌面版']],
+])
+
+function searchText(text: string): string {
+  return text.replace(/\s+/g, '').toLowerCase()
 }
 
 export function filterTools(tools: ReadonlyArray<AgentTool>, query: string): ReadonlyArray<AgentTool> {
-  return tools.filter(({ name }) => matches(name, query))
+  const keyword = searchText(query)
+  return tools.filter(({ id, name }) => searchText(name).includes(keyword)
+    || toolAliases.get(id)?.some((alias) => searchText(alias).includes(keyword)))
 }
 
 export function filterMoreTools(tools: ReadonlyArray<MoreTool>, query: string): ReadonlyArray<MoreTool> {
-  return tools.filter(({ id }) => matches(moreToolCatalog[id].name, query))
+  const keyword = searchText(query)
+  return tools.filter(({ id }) => searchText(moreToolCatalog[id].name).includes(keyword))
 }
 
 /** 停在半路的：上次没装完，或者等客户同意授权。卡片上要写出来，按钮写“继续安装”。 */
@@ -102,7 +121,7 @@ export function requiresManualInstall(id: string): boolean {
   return id === 'workbuddy'
 }
 
-/** DeepSeek 桌面版是候选版，只有客户单独点它才装。未检测出来、更新失败但原版还在的也不批量装。 */
+/** DeepSeek 桌面端是候选版，只有客户单独点它才装。未检测出来、更新失败但原版还在的也不批量装。 */
 export function missingToolIds(tools: ReadonlyArray<AgentTool>): ReadonlyArray<string> {
   return tools.filter(({ id, status }) => id !== 'deepseek-desktop' && !requiresManualInstall(id)
     && (status.kind === 'not-installed' || (status.kind === 'failed' && !status.installed))).map(({ id }) => id)

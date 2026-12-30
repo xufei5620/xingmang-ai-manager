@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createFakeHostedChatPort, type FakeHostedTurn } from '../../native-chat/internal/fake.test-support'
+import { createTaskRollbackService } from '../../task-rollback'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { TeamworkSnapshot } from '../../ui-bridge/core/teamwork-contract'
 import { taskRollbackDomain } from '../../ui-bridge/domains/task-rollback'
@@ -61,7 +62,7 @@ function fixture(onTurn: (turn: FakeHostedTurn) => void | Promise<void>) {
       return result.data
     })
   }
-  return { chats, teamwork, rollback, until: reach, subscribed: () => subscribed, signIn(next: UiAccountLease | null) { lease = next; chats.changeLease(next) } }
+  return { chats, teamwork, rollback, log: environment.runtimeLog.log, until: reach, subscribed: () => subscribed, signIn(next: UiAccountLease | null) { lease = next; chats.changeLease(next) } }
 }
 
 function finish(turn: FakeHostedTurn, value: unknown): void {
@@ -251,22 +252,38 @@ describe('teamwork domain', () => {
     f.teamwork.dispose?.()
   })
 
-  it('clears old copies once the login is restored, and only logs a failure', async () => {
-    const old = path.join(base, 'task-rollback', 'xm-7', 'old')
-    fs.mkdirSync(old, { recursive: true })
-    fs.writeFileSync(path.join(old, 'task.json'), '{}')
+  it('clears only readable expired tasks on startup and warns without logging private data', async () => {
+    const rootDirectory = path.join(base, 'task-rollback')
+    const { recorder } = createTaskRollbackService({ rootDirectory, getLease: () => first, trashItem: electron.trashItem })
+    await recorder.beginTask({ taskId: 'old', projectId: 'p', conversationId: 'c', folder, title: '旧任务', providerId: 'claude', providerName: 'Claude' })
+    await recorder.finishTask('old', 'completed')
+    const old = path.join(rootDirectory, 'xm-7', 'old')
     const longAgo = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000)
     fs.utimesSync(path.join(old, 'task.json'), longAgo, longAgo)
     fs.utimesSync(old, longAgo, longAgo)
+    for (const [name, text] of [['broken', '{}'], ['future', '{"schemaVersion":2}']]) {
+      const directory = path.join(rootDirectory, 'xm-7', name)
+      fs.mkdirSync(directory)
+      const record = path.join(directory, 'task.json')
+      fs.writeFileSync(record, text)
+      fs.utimesSync(record, longAgo, longAgo)
+    }
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
     const f = fixture(() => undefined)
     try {
-      await vi.advanceTimersByTimeAsync(299_999)
-      // 等首次清理出队，防止只验到文件操作还没结束。
+      // 首次只核对记录；磁盘读完、复核定时器挂上以后，才开始拨这五分钟。
+      await vi.advanceTimersByTimeAsync(0)
       await f.rollback.service.listTasks()
+      await vi.advanceTimersByTimeAsync(299_999)
       expect(fs.existsSync(old)).toBe(true)
       await vi.advanceTimersByTimeAsync(1)
-      await until(() => expect(fs.existsSync(old)).toBe(false))
+      await f.rollback.service.listTasks()
+      expect(fs.existsSync(old)).toBe(false)
+      expect(fs.readFileSync(path.join(rootDirectory, 'xm-7', 'broken', 'task.json'), 'utf8')).toBe('{}')
+      expect(fs.readFileSync(path.join(rootDirectory, 'xm-7', 'future', 'task.json'), 'utf8')).toBe('{"schemaVersion":2}')
+      expect(f.log).toHaveBeenCalledWith('warn', 'main', 'task-rollback.record-skipped', expect.stringContaining('读不到'))
+      expect(f.log).toHaveBeenCalledWith('warn', 'main', 'task-rollback.record-skipped', expect.stringContaining('新版'))
+      expect(JSON.stringify(vi.mocked(f.log).mock.calls)).not.toMatch(/xm-7|xingmang-teamwork-domain|broken|future/)
     } finally {
       f.rollback.dispose?.()
       f.teamwork.dispose?.()
@@ -279,6 +296,8 @@ describe('teamwork domain', () => {
     const f = fixture(() => undefined)
     try {
       await vi.advanceTimersByTimeAsync(0)
+      await f.rollback.service.listTasks()
+      expect(vi.getTimerCount()).toBeGreaterThan(0)
       f.rollback.dispose?.()
       expect(vi.getTimerCount()).toBe(0)
     } finally {

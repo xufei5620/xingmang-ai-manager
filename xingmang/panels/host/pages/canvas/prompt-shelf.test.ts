@@ -24,7 +24,111 @@ function setup() {
   return { service, toasts, shelf, reconnect: () => { current = { ...service } }, read: () => state, favorites: () => state.prompts.filter(({ favorite }) => favorite).map(({ promptId }) => promptId) }
 }
 
+function canvasVisits() {
+  const { service } = setup()
+  const api = service as unknown as CanvasApi
+  let shown: (ToastMessage & { key: number }) | undefined
+  const queue = createToastQueue((message) => { shown = message })
+  function visit() {
+    let state: PromptShelfState = { prompts: [] }
+    const shelf = createPromptShelf({ api: () => api, changed: (next) => { state = next }, notify: queue.show })
+    const leave = shelf.connect(api)
+    return { shelf, leave, read: () => state.prompts }
+  }
+  function click() {
+    const message = shown!
+    queue.dismiss(message.key)
+    message.onAction?.()
+  }
+  return { service, visit, click, queue, toast: () => shown }
+}
+
 describe('prompt shelf', () => {
+  it('withdraws undo off the canvas and lets the reopened library retry a failed restore', async () => {
+    const { service, visit, click, toast } = canvasVisits()
+    const first = visit()
+    await first.shelf.load()
+    await first.shelf.remove(mine.promptId)
+    const old = toast()
+    expect(old?.actionLabel).toBe('撤销')
+    first.leave()
+    expect(toast()).toBeUndefined()
+    old?.onAction?.()
+    service.listPrompts.mockResolvedValue({ ok: true, data: { prompts: [cake] } })
+    const back = visit()
+    await back.shelf.load()
+    expect(service.savePrompt).not.toHaveBeenCalled()
+    expect(toast()?.actionLabel).toBe('撤销')
+    service.savePrompt.mockResolvedValueOnce(refused)
+    click()
+    await vi.waitFor(() => expect(toast()).toMatchObject({ text: '没有存上', actionLabel: '重试' }))
+    expect(back.read()).toEqual([cake])
+    click()
+    await vi.waitFor(() => expect(back.read()).toEqual([{ ...mine, promptId: 'own-2' }, cake]))
+    expect(service.savePrompt).toHaveBeenCalledTimes(2)
+    expect(toast()).toBeUndefined()
+    back.leave()
+  })
+
+  it.each(['timeout', 'session-expired', 'account-scope-reset'])('forgets hidden undo on %s without dismissing another page’s notice', async (type) => {
+    const listeners = new Set<(event: { type: string }) => void>()
+    const account = { subscribe(listener: (event: { type: string }) => void) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    } }
+    vi.stubGlobal('window', { xingmangUi: { account } })
+    vi.useFakeTimers()
+    try {
+      const { visit, queue, toast, service } = canvasVisits()
+      const first = visit()
+      await first.shelf.load()
+      await first.shelf.remove(mine.promptId)
+      first.leave()
+      queue.show({ text: '首页消息' })
+      if (type === 'timeout') await vi.advanceTimersByTimeAsync(13_000)
+      else for (const listener of [...listeners]) listener({ type })
+      expect(listeners.size).toBe(0)
+      expect(vi.getTimerCount()).toBe(0)
+      const back = visit()
+      expect(toast()).toMatchObject({ text: '首页消息' })
+      expect(service.savePrompt).not.toHaveBeenCalled()
+      back.leave()
+    } finally {
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('keeps a failed in-flight undo off the next page and offers retry on return', async () => {
+    const { service, visit, click, queue, toast } = canvasVisits()
+    const first = visit()
+    await first.shelf.load()
+    await first.shelf.remove(mine.promptId)
+    let refuse: () => void = () => { throw new Error('not saving') }
+    service.savePrompt.mockImplementationOnce(() => new Promise((resolve) => {
+      refuse = () => { resolve(refused) }
+    }))
+    click()
+    await vi.waitFor(() => expect(service.savePrompt).toHaveBeenCalledOnce())
+    first.leave()
+    queue.show({ text: '首页消息' })
+    refuse()
+    service.listPrompts.mockResolvedValue({ ok: true, data: { prompts: [cake] } })
+    await first.shelf.load()
+    expect(toast()?.text).toBe('首页消息')
+    const back = visit()
+    await back.shelf.load()
+    expect(toast()).toMatchObject({ text: '没有存上', actionLabel: '重试' })
+    back.leave()
+    expect(toast()).toBeUndefined()
+    const again = visit()
+    await again.shelf.load()
+    click()
+    await vi.waitFor(() => expect(again.read()[0]).toEqual({ ...mine, promptId: 'own-2' }))
+    expect(service.savePrompt).toHaveBeenCalledTimes(2)
+    again.leave()
+  })
+
   it('shows a favorite at once and takes it back when it was not stored', async () => {
     const { service, shelf, toasts, favorites } = setup()
     await shelf.load()
@@ -273,6 +377,10 @@ describe('prompt shelf', () => {
     toasts[0].onAction?.()
     await vi.waitFor(() => expect(toasts.at(-1)?.text).toBe('没有存上'))
     expect(read().prompts).toEqual([cake])
+    expect(toasts.at(-1)?.actionLabel).toBe('重试')
+    toasts.at(-1)?.onAction?.()
+    await vi.waitFor(() => expect(read().prompts).toEqual([{ ...mine, promptId: 'own-2' }, cake]))
+    expect(service.savePrompt).toHaveBeenCalledTimes(2)
   })
 
   it('keeps words from the board under their first line, once, and refuses too many', async () => {

@@ -1,10 +1,11 @@
 import fs from 'node:fs'
+import { isUtf8 } from 'node:buffer'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { copyBoundedFileExclusive, readBoundedFileDigest } from '../bounded-file'
 import { readDirectoryEntries } from '../bounded-directory'
 import {
-  assertNoReparseComponents, ensureSafeDataDirectory, readSafeUtf8File, removeSafeDataFile,
+  assertNoReparseComponents, ensureSafeDataDirectory, readSafeFileBytes, removeSafeDataFile,
   withTransientFileRetry, writeAtomicSafeUtf8File,
 } from '../safe-local-data'
 import {
@@ -136,6 +137,8 @@ export interface TaskStoreLimits {
 }
 
 const label = '任务记录'
+const unreadableRecord = '读不到这次任务的撤销记录，已跳过清理。请重新打开星芒，仍无法读取请联系客服。'
+const newerRecord = '这次任务的撤销记录来自新版星芒，已跳过清理。请用新版星芒打开。'
 const maximumTaskFileBytes = 16 * 1024 * 1024
 const maximumTasks = 5_000
 const identifierPattern = /^[A-Za-z0-9_-]{1,100}$/
@@ -231,15 +234,19 @@ export interface TaskStore {
   dropCopies(task: StoredTask, copies: ReadonlyArray<StoredCopy>): Promise<void>
   /** 先腾出这么多地方。腾不出来就抛 CopySpaceError，什么都不清。 */
   makeRoom(bytes: number, isProtected: (taskKey: string) => boolean): Promise<void>
-  /** 清掉过期的，返回清了哪几份。 */
-  prune(now: Date, isProtected: (taskKey: string) => boolean): Promise<ReadonlyArray<string>>
+  /** 日期待确认时仍要核对过期候选的记录，让已经读不懂的缓存失效。 */
+  prune(now: Date, isProtected: (taskKey: string) => boolean, mode?: 'check-only' | 'remove'): Promise<ReadonlyArray<string>>
 }
 
 export function taskKey(owner: TaskOwner, taskId: string): string {
   return `${owner.siteId}-${owner.userId}/${taskId}`
 }
 
-export function createTaskStore(rootDirectory: string, limits: TaskStoreLimits = TASK_ROLLBACK_LIMITS): TaskStore {
+export function createTaskStore(
+  rootDirectory: string,
+  limits: TaskStoreLimits = TASK_ROLLBACK_LIMITS,
+  onRecordSkipped?: (key: string, message: string) => void,
+): TaskStore {
   /** 每个任务的副本占多少。第一次用到时数一遍，后面自己加减。 */
   let usage: Map<string, number> | null = null
 
@@ -249,6 +256,31 @@ export function createTaskStore(rootDirectory: string, limits: TaskStoreLimits =
 
   function copiesDirectory(key: string): string {
     return path.join(taskDirectory(key), 'files')
+  }
+
+  function recordPath(key: string): string {
+    return path.join(taskDirectory(key), 'task.json')
+  }
+
+  function skipRecord(key: string, message = unreadableRecord): null {
+    onRecordSkipped?.(key, message)
+    return null
+  }
+
+  // Cleanup also runs before sign-in and across accounts. A directory name or a
+  // cached task is never proof that the record on disk belongs to this version.
+  async function readTask(key: string): Promise<StoredTask | null> {
+    let value: unknown
+    try {
+      const bytes = await readSafeFileBytes(recordPath(key), label, maximumTaskFileBytes)
+      if (!bytes || !isUtf8(bytes)) return skipRecord(key)
+      value = JSON.parse(bytes.toString('utf8'))
+    } catch {
+      return skipRecord(key)
+    }
+    if (isRecord(value) && typeof value.schemaVersion === 'number' && value.schemaVersion > 1) return skipRecord(key, newerRecord)
+    if (!isStoredTask(value) || taskKey(value.owner, value.taskId) !== key) return skipRecord(key)
+    return value
   }
 
   async function listNames(directory: string, wanted: 'directory' | 'file'): Promise<ReadonlyArray<string>> {
@@ -287,19 +319,28 @@ export function createTaskStore(rootDirectory: string, limits: TaskStoreLimits =
     return counted
   }
 
-  async function lastTouched(key: string): Promise<number> {
+  async function recordStat(key: string): Promise<fs.BigIntStats | null> {
     try {
-      return (await fs.promises.lstat(path.join(taskDirectory(key), 'task.json'))).mtimeMs
+      const stat = await fs.promises.lstat(recordPath(key), { bigint: true })
+      if (stat.isFile() && stat.nlink === 1n) return stat
     } catch {
-      return 0
+      // 缺失和暂时读不到都不能当成最老的一份。
     }
+    return skipRecord(key)
   }
 
-  async function removeSnapshotDirectory(key: string, directory: string, isProtected: (taskKey: string) => boolean): Promise<void> {
+  async function removeSnapshotDirectory(key: string, directory: string, record: fs.BigIntStats, isProtected: (taskKey: string) => boolean): Promise<boolean> {
     let original: fs.BigIntStats | undefined
+    let removed = false
     await withTransientFileRetry(async () => {
+      // Recheck even after a transient lock: the record may have been replaced,
+      // rewritten or lost while we were waiting to remove the directory.
+      if (!await readTask(key)) return
       if (isProtected(key)) throw new Error('任务正在使用，不能清理')
       assertNoReparseComponents(directory, label)
+      const latest = fs.lstatSync(recordPath(key), { bigint: true, throwIfNoEntry: false })
+      if (!latest || latest.dev !== record.dev || latest.ino !== record.ino || latest.nlink !== 1n
+        || latest.size !== record.size || latest.mtimeNs !== record.mtimeNs || latest.ctimeNs !== record.ctimeNs) return
       const current = fs.lstatSync(directory, { bigint: true, throwIfNoEntry: false })
       if (!current) return
       // A partially completed recursive removal changes the directory's
@@ -310,26 +351,37 @@ export function createTaskStore(rootDirectory: string, limits: TaskStoreLimits =
       }
       original = current
       await fs.promises.rm(directory, { recursive: true, force: true })
+      removed = true
     })
-    ;(await readUsage()).delete(key)
+    if (removed) usage?.delete(key)
+    return removed
   }
 
   /** 不够放就从最旧的清起；正在做的不清，清完还不够就不留、也就不答应写。 */
   async function makeRoom(bytes: number, isProtected: (taskKey: string) => boolean): Promise<void> {
     const used = await readUsage()
-    let total = [...used.values()].reduce((sum, size) => sum + size, 0)
-    if (total + bytes <= limits.maxTotalBackupBytes) return
-    const removable: { key: string; size: number; touched: number }[] = []
+    const total = [...used.values()].reduce((sum, size) => sum + size, 0)
+    const needed = total + bytes - limits.maxTotalBackupBytes
+    if (needed <= 0) return
+    const candidates: { key: string; size: number; record: fs.BigIntStats }[] = []
     for (const [key, size] of used) {
-      if (size > 0 && !isProtected(key)) removable.push({ key, size, touched: await lastTouched(key) })
+      if (size === 0 || isProtected(key)) continue
+      const record = await recordStat(key)
+      if (record) candidates.push({ key, size, record })
     }
-    const freeable = removable.reduce((sum, { size }) => sum + size, 0)
-    if (total - freeable + bytes > limits.maxTotalBackupBytes) throw new CopySpaceError()
-    removable.sort((left, right) => left.touched - right.touched)
-    for (const { key, size } of removable) {
-      if (total + bytes <= limits.maxTotalBackupBytes) return
-      await removeSnapshotDirectory(key, copiesDirectory(key), isProtected)
-      total -= size
+    // 读不懂的也占空间。先确认能腾够，再动第一份；只读到够用为止。
+    candidates.sort((left, right) => Number(left.record.mtimeNs - right.record.mtimeNs))
+    const removable: typeof candidates = []
+    let freeable = 0
+    for (const candidate of candidates) {
+      if (!await readTask(candidate.key)) continue
+      removable.push(candidate)
+      freeable += candidate.size
+      if (freeable >= needed) break
+    }
+    if (freeable < needed) throw new CopySpaceError()
+    for (const { key, record } of removable) {
+      if (!await removeSnapshotDirectory(key, copiesDirectory(key), record, isProtected)) throw new CopySpaceError()
     }
   }
 
@@ -344,13 +396,8 @@ export function createTaskStore(rootDirectory: string, limits: TaskStoreLimits =
       const directory = path.join(rootDirectory, `${owner.siteId}-${owner.userId}`)
       for (const taskId of await listNames(directory, 'directory')) {
         if (!isStorableIdentifier(taskId)) continue
-        try {
-          const text = await readSafeUtf8File(path.join(directory, taskId, 'task.json'), label, maximumTaskFileBytes)
-          const value: unknown = text === null ? null : JSON.parse(text)
-          if (isStoredTask(value) && value.taskId === taskId && value.owner.siteId === owner.siteId && value.owner.userId === owner.userId) tasks.push(value)
-        } catch {
-          // 一份坏了不能连累别的任务；文件留着，方便以后找回。
-        }
+        const task = await readTask(taskKey(owner, taskId))
+        if (task) tasks.push(task)
       }
       return tasks
     },
@@ -405,13 +452,18 @@ export function createTaskStore(rootDirectory: string, limits: TaskStoreLimits =
       }
     },
 
-    async prune(now, isProtected) {
+    async prune(now, isProtected, mode = 'remove') {
       const oldest = now.getTime() - limits.retentionDays * 24 * 60 * 60 * 1000
       const removed: string[] = []
       for (const key of await listTaskKeys()) {
-        if (isProtected(key) || await lastTouched(key) >= oldest) continue
-        await removeSnapshotDirectory(key, taskDirectory(key), isProtected)
-        removed.push(key)
+        if (isProtected(key)) continue
+        const record = await recordStat(key)
+        if (!record || Number(record.mtimeMs) >= oldest) continue
+        if (mode === 'check-only') {
+          await readTask(key)
+          continue
+        }
+        if (await removeSnapshotDirectory(key, taskDirectory(key), record, isProtected)) removed.push(key)
       }
       return removed
     },

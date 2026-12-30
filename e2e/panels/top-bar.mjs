@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { openFixturePage } from '../fixture-readiness.mjs'
+import { actionTimeoutMs } from '../harness.mjs'
 
 const windows = [[1440, 900], [1280, 800], [960, 560]]
 
@@ -103,6 +104,118 @@ export default function register({ check, open, visit }) {
   const announce = (page, title, popup) => page.evaluate(([name, pops]) => window.appsHost.announce(name, pops), [title, popup])
   const opened = (page) => page.evaluate(() => window.appsHost.calls.filter(([name]) => name === 'announcement').map(([, id]) => id))
   const news = (page) => page.locator('.xm-topbar-news')
+
+  async function withPromo(shared, run) {
+    // 模拟时间只属于这一个窗口。主程序不再推列表，跟断网时一样。
+    const page = await shared.context().browser().newPage()
+    const errors = []
+    page.on('pageerror', (error) => errors.push(error.message))
+    try {
+      page.setDefaultTimeout(actionTimeoutMs)
+      await page.route('**/*', (route) => {
+        const url = new URL(route.request().url())
+        const local = url.hostname === '127.0.0.1' && (route.request().isNavigationRequest() || url.origin === new URL(page.url()).origin)
+        return local ? route.continue() : route.abort()
+      })
+      await page.clock.install({ time: new Date('2026-12-29T00:00:00Z') })
+      await visit(page, '/xingmang/panels/preview/apps-host.html?promo', '.xm-topbar')
+      await page.clock.pauseAt(new Date('2026-12-29T01:00:00Z'))
+      const sale = { id: 'one', kind: 'recharge', endsAt: '2026-12-29T01:01:00Z', preview: '活动仍在进行' }
+      const publish = (popup, change = {}) => page.evaluate(([pops, item]) => {
+        window.appsHost.announce('充值活动', pops, item)
+      }, [popup, { ...sale, ...change }])
+      await run(page, publish)
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
+  }
+
+  check('the top bar expires a promo offline without dropping an ordinary announcement', (shared) => withPromo(shared, async (page, publish) => {
+    await announce(page, '普通公告')
+    await publish(false)
+    await news(page).getByText('充值活动').waitFor()
+    await page.clock.fastForward(59_999)
+    assert.equal(await news(page).count(), 1)
+    await page.clock.fastForward(1)
+    await news(page).waitFor({ state: 'detached' })
+    assert.deepEqual(await opened(page), [])
+    await announce(page, '维护说明')
+    await page.clock.fastForward(120_000)
+    await news(page).getByText('维护说明').waitFor()
+  }))
+
+  check('an earlier deadline replaces an open promo even when its title and preview stay the same', (shared) => withPromo(shared, async (page, publish) => {
+    await publish(false)
+    await news(page).getByText('充值活动').click()
+    await page.getByRole('dialog').getByRole('button', { name: '去充值' }).waitFor()
+    await publish(false, { endsAt: '2026-12-29T01:00:10Z', unread: false })
+    await page.getByText('这条公告已更新，请重新打开').waitFor()
+    assert.equal(await page.getByRole('dialog').count(), 0)
+    assert.deepEqual(await opened(page), ['one'])
+  }))
+
+  check('a click on wake checks the deadline before the timer has fired', (shared) => withPromo(shared, async (page, publish) => {
+    await publish(false)
+    await news(page).getByText('充值活动').click()
+    const recharge = page.getByRole('dialog').getByRole('button', { name: '去充值' })
+    await recharge.evaluate((button) => {
+      const now = Date.now
+      try {
+        Date.now = () => now() + 60_000
+        button.click()
+      } finally {
+        Date.now = now
+      }
+    })
+    await page.locator('.xm-announcement').waitFor({ state: 'detached' })
+    assert.equal(await page.getByRole('dialog', { name: '设置' }).count(), 0)
+    // 对照：同一个窗口内，尚未截止的活动能打开充值设置。
+    await publish(false, { id: 'next' })
+    await news(page).getByText('充值活动').click()
+    await recharge.click()
+    await page.getByRole('dialog', { name: '设置' }).waitFor()
+  }))
+
+  check('a same-id cancellation beats a click before the old button leaves the screen', (shared) => withPromo(shared, async (page, publish) => {
+    await publish(false)
+    await news(page).getByText('充值活动').click()
+    await page.getByRole('dialog').getByRole('button', { name: '去充值' }).evaluate((button) => {
+      window.appsHost.announce('充值活动已取消', false, { id: 'one', unread: false })
+      button.click()
+    })
+    await page.getByText('这条公告已更新，请重新打开').waitFor()
+    assert.equal(await page.getByRole('dialog').count(), 0)
+  }))
+
+  for (const popup of [false, true]) {
+    const source = popup ? 'automatic' : 'top bar'
+    check(`an open ${source} announcement loses its recharge action at the deadline offline`, (shared) => withPromo(shared, async (page, publish) => {
+      await publish(popup)
+      if (!popup) await news(page).getByText('充值活动').click()
+      const dialog = page.getByRole('dialog')
+      const recharge = dialog.getByRole('button', { name: '去充值' })
+      await recharge.waitFor()
+      await page.clock.fastForward(59_999)
+      assert.equal(await recharge.count(), 1)
+      await page.clock.fastForward(1)
+      await dialog.getByRole('button', { name: '知道了' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      assert.deepEqual(await opened(page), ['one'])
+    }))
+
+    check(`an edited ${source} promo cannot show the old text or recharge action after a late picture`, (shared) => withPromo(shared, async (page, publish) => {
+      await page.evaluate(() => window.appsHost.pictureHangs(true))
+      await publish(popup)
+      if (!popup) await news(page).getByText('充值活动').click()
+      await page.waitForFunction(() => window.appsHost.calls.some(([name]) => name === 'announcement'))
+      await publish(false, { title: '充值活动已取消', kind: 'announcement', preview: '请留意后续通知', endsAt: null, unread: false })
+      await page.evaluate(() => window.appsHost.pictureHangs(false))
+      await page.getByText('这条公告已更新，请重新打开').waitFor()
+      assert.equal(await page.getByRole('dialog').count(), 0)
+      assert.deepEqual(await opened(page), ['one'])
+    }))
+  }
 
   check('an announcement can be read from the top bar, and is gone from it afterwards', async (page) => {
     await openHost(page)

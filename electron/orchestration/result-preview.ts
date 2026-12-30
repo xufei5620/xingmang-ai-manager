@@ -3,6 +3,7 @@ import { readBoundedFile } from '../bounded-file'
 import { classifyDirectory, isSafeRelativePath } from '../group-chat/file-rules'
 import type { PagePictureRequest } from '../group-chat/page-picture'
 import { reopenProjectFolder, resolveFolderFile, type ProjectFolder } from '../task-rollback/file-state'
+import { TEAMWORK_LIMITS, type TeamworkTextPreview } from '../ui-bridge/core/teamwork-contract'
 import { isHiddenPath } from './permission'
 
 const maximumPreviewFiles = 40
@@ -15,10 +16,38 @@ interface ResultPreviewRequest extends PagePictureRequest {
   isComplete(): boolean
 }
 
-function isPreviewFile(name: string): boolean {
-  if (!isSafeRelativePath(name, 'win32') || isHiddenPath(name) || !/\.(html?|css|m?js)$/i.test(name)) return false
+function isSafePreviewPath(name: string): boolean {
+  if (!isSafeRelativePath(name, 'win32') || isHiddenPath(name)) return false
   const parts = name.split('/')
   return parts.length <= 16 && parts.slice(0, -1).every((part, i) => classifyDirectory(part, i === 0) === null)
+}
+
+function isPreviewFile(name: string): boolean {
+  return isSafePreviewPath(name) && /\.(html?|css|m?js)$/i.test(name)
+}
+
+/** 只看主成果本身，不读正文里引用的文件。超限或不是完整的 UTF-8 文本就留给客户在文件夹里看。 */
+export async function buildTextResultPreview(
+  folder: ProjectFolder,
+  files: readonly string[],
+  signal: AbortSignal,
+  primary: string,
+): Promise<TeamworkTextPreview | null> {
+  if (signal.aborted || files.length > 512 || !files.includes(primary) || !isSafePreviewPath(primary)) return null
+  const extension = path.posix.extname(primary).toLowerCase()
+  if (extension !== '.md' && extension !== '.txt') return null
+  try {
+    const file = resolveFolderFile(reopenProjectFolder(folder), primary)
+    if (file.relative !== primary) return null
+    const bytes = await readBoundedFile(file.absolute, TEAMWORK_LIMITS.maxTextPreviewBytes, '结果文件', {
+      originalPath: true, assertCurrent: () => signal.throwIfAborted(),
+    })
+    if (signal.aborted || bytes.includes(0)) return null
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    return text.trim() ? { name: path.posix.basename(primary), format: extension === '.md' ? 'markdown' : 'text', text } : null
+  } catch {
+    return null
+  }
 }
 
 // Check only the in-memory snapshot. A reference in untrusted HTML must never become a disk read.

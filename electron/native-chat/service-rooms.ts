@@ -4,7 +4,7 @@ import type {
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatHistoryPage, NativeChatHistoryReadInput } from './history'
 import { readHistoryChangeAction } from './history/transcript'
-import type { ChatQuotaReceipt, ChatSkillTurn, IndexedConversation, NativeChatIndexStore } from './service-model'
+import type { ChatInheritedStop, ChatQuotaReceipt, ChatSkillTurn, IndexedConversation, NativeChatIndexStore } from './service-model'
 import type { NativeChatQuestionLog } from './service-question-log'
 import { needsTurnMatch, quotaFingerprint, settleStaleTurn } from './service-receipts'
 import { failure, reject, ServiceFault, type ChatScope } from './service-scope'
@@ -67,11 +67,18 @@ function withSkills(messages: readonly ChatMessageRecord[], turns: readonly Chat
   })
 }
 
+type HistoricalStop = (ChatQuotaReceipt & { turnId: string }) | ChatInheritedStop
+
 /** Codex records the real turn ID. Claude and DeepSeek generate another one for history. */
-function withQuotaFailures(
+function withHistoricalStops(
   messages: readonly ChatMessageRecord[], record: IndexedConversation, from?: string, until?: string,
 ): readonly ChatMessageRecord[] {
-  const receipts = record.receipts.flatMap(({ quota, turnId }) => quota ? [{ quota, turnId }] : [])
+  const receipts: HistoricalStop[] = record.receipts.flatMap(({ quota, turnId }) => quota ? [{ ...quota, turnId }] : [])
+  const sources = new Set([record.conversationId])
+  for (const stop of record.inheritedStops ?? []) {
+    receipts.push(stop)
+    sources.add(stop.sourceId)
+  }
   if (!receipts.length || !messages.length) return messages
   const last = new Map<string, number>()
   const answered = new Set<string>()
@@ -82,18 +89,21 @@ function withQuotaFailures(
     last.set(turnId, index)
     if (role === 'assistant' && content.trim()) answered.add(turnId)
     if (record.providerId === 'codex' ? !first : role !== 'user') continue
-    const digest = quotaFingerprint(record.conversationId, record.providerId === 'codex' ? turnId : content)
-    const list = targets.get(digest) ?? []
-    list.push(message)
-    targets.set(digest, list)
+    for (const source of sources) {
+      const digest = source + ':' + quotaFingerprint(source, record.providerId === 'codex' ? turnId : content)
+      const list = targets.get(digest) ?? []
+      list.push(message)
+      targets.set(digest, list)
+    }
   }
   // Repeating the same words is common. Neither the latest turn nor the words
   // alone prove a match. Ambiguity in either direction leaves the tool's record alone.
-  const matched = new Map<string, { quota: ChatQuotaReceipt; turnId: string } | null>()
+  const matched = new Map<string, HistoricalStop | null>()
   for (const receipt of receipts) {
-    const { match } = receipt.quota
-    const candidates = 'turn' in match ? targets.get(match.turn)
-      : targets.get(match.question)?.filter(({ createdAt }) => createdAt >= match.startedAt && createdAt <= match.endedAt)
+    const match = 'match' in receipt ? receipt.match : { turn: receipt.nativeTurnDigest }
+    const source = 'sourceId' in receipt ? receipt.sourceId : record.conversationId
+    const candidates = 'turn' in match ? targets.get(source + ':' + match.turn)
+      : targets.get(source + ':' + match.question)?.filter(({ createdAt }) => createdAt >= match.startedAt && createdAt <= match.endedAt)
     if (candidates?.length !== 1) continue
     const { turnId } = candidates[0]
     // A page boundary inside the dispatch window can hide another identical question.
@@ -104,33 +114,38 @@ function withQuotaFailures(
   return messages.flatMap((message, index): ChatMessageRecord[] => {
     const receipt = matched.get(message.turnId)
     if (!receipt || index !== last.get(message.turnId)) return [message]
-    const stored = restoreQuotaFailure(receipt.quota.failure)
-    if (!stored) return [message]
+    const stored = 'failure' in receipt ? restoreQuotaFailure(receipt.failure) : undefined
+    if (!stored && !('reason' in receipt)) return [message]
     // The transcript marks the ending before pagination. Work seen there may
     // never have reached the live stream. A later refusal cannot undo it.
-    const { requestSent } = receipt.quota
+    const { requestSent } = receipt
     // A step's own success, failure or interruption says nothing about the
     // answer. On a split page only the whole-turn marker rules out an earlier answer.
     const wholeTurn = !from || messages[0].turnId !== message.turnId || messages[0].role === 'user'
     const workOnly = record.providerId === 'codex' && !answered.has(message.turnId)
       && (message.status === 'completed' || !!message.activity)
       && (message.hasProgress === true || (wholeTurn && !!(message.activity || message.fileChanges)))
-    const hasProgress = receipt.quota.hasProgress || message.hasProgress === true || workOnly
-    const restored = hasProgress && stored.code === 'INSUFFICIENT_BALANCE'
-      ? failure('MODEL_TEMPORARILY_UNAVAILABLE') : toChatUiError(stored)
-    const end = {
+    const reason = 'reason' in receipt ? receipt.reason : undefined
+    const hasProgress = receipt.hasProgress || message.hasProgress === true || workOnly
+      || (!stored && !reason && (message.status === 'stopped' || message.role === 'user') && !message.stopReason)
+    const restored = stored && (hasProgress && stored.code === 'INSUFFICIENT_BALANCE'
+      ? failure('MODEL_TEMPORARILY_UNAVAILABLE') : toChatUiError(stored))
+    const end = restored ? {
       status: 'failed' as const, failure: restored, hasProgress, requestSent,
       stopReason: restored.code === 'INSUFFICIENT_BALANCE' ? 'insufficient-balance' as const : undefined,
-    }
+    } : { status: 'stopped' as const, failure: undefined, hasProgress, requestSent, stopReason: reason ?? message.stopReason }
     // A provider may have saved just the question. Give the notice its own
     // local ID, never change the question, a completed answer or an individual step.
     if (message.role === 'user' || workOnly) return [message, {
       messageId: receipt.turnId + '-failure', turnId: message.turnId, role: 'system', createdAt: message.createdAt,
-      content: restored.customerMessage, ...end,
+      content: restored?.customerMessage ?? '', ...end,
     }]
     if (message.activity || (message.role !== 'assistant' && message.role !== 'system')
       || (message.status !== 'stopped' && message.status !== 'failed')) return [message]
-    return [{ ...message, ...end, ...(message.role === 'system' && { content: restored.customerMessage }) }]
+    // A warning alone cannot replace a tool's failure. A proven interruption
+    // must replace it, since the panel displays a failure ahead of a stop reason.
+    if (!restored && !reason) return [{ ...message, hasProgress, requestSent }]
+    return [{ ...message, ...end, ...(message.role === 'system' && { content: restored?.customerMessage ?? '' }) }]
   })
 }
 
@@ -319,7 +334,7 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     const boundary = older.at(-1)?.turnId
     while (boundary && room.messages[overlap]?.turnId === boundary) overlap++
     const joined = overlap ? [...older, ...room.messages.slice(0, overlap)] : older
-    const combined = [...withQuotaFailures(joined, current, from, room.messages[overlap]?.createdAt)]
+    const combined = [...withHistoricalStops(joined, current, from, room.messages[overlap]?.createdAt)]
     const restoring = newest && !room.since
     const complete = !page.hasEarlier && !page.incomplete
     if (restoring && !restoreMissingTurn(combined, current, complete)) explain(combined, current)

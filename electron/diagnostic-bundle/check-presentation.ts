@@ -17,7 +17,12 @@ interface FixCopy {
 
 /** 能自动修的几种。remedy 写清会动什么，删了找不回来的也写出来。 */
 export const checkFixCopies: Readonly<Record<CheckFixKind, FixCopy>> = {
-  'clear-user-proxy': { title: '系统代理指向未运行的程序', remedy: '清除失效的代理设置', fixedLabel: '已清除失效的代理设置', undoable: false },
+  'clear-user-proxy': {
+    title: '另行设置的本机代理无法连接',
+    remedy: '只清除当前 Windows 用户的 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY 中失效的项。确认前可查看地址，清除后不能撤销。',
+    fixedLabel: '已清除当前用户失效的代理设置',
+    undoable: false,
+  },
   'set-aside-codex-dotenv': { title: 'Codex 文件夹中有额外设置', remedy: '停用该设置，文件会保留', fixedLabel: '已停用 Codex 的额外设置', undoable: true },
   'set-aside-home-agents-md': { title: '个人文件夹中有早期遗留的项目说明', remedy: '停用该说明，文件会保留', fixedLabel: '已停用遗留的项目说明', undoable: true },
   'clear-user-overrides': { title: '电脑中另行设置了工具地址或密钥', remedy: '删除当前用户下的这些设置，删除后不能撤销', fixedLabel: '已删除另行设置的工具地址和密钥', undoable: false },

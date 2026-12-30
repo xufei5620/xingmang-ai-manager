@@ -163,7 +163,16 @@ export const botsDomain = defineUiDomain<CompanionDomainService>()({
     updateSettings: {
       log: 'secret',
       input(value): Input<'updateSettings'> {
-        const input = requirePlainObject(value, ['companionId', ...settingKeys, 'scheduleEnabled'])
+        const input = requirePlainObject(value, ['companionId', ...settingKeys, 'scheduleEnabled', 'chooseFolder', 'folderId', 'selectedFileIds'])
+        if ('chooseFolder' in input) {
+          if (input.chooseFolder !== true || Object.keys(input).length !== 2) fail('请单独选择文件夹')
+          return { companionId: readId(input.companionId), chooseFolder: true }
+        }
+        if ('folderId' in input || 'selectedFileIds' in input) {
+          const selectedFileIds = requireBoundedStringArray(input.selectedFileIds, '文件', COMPANION_LIMITS.maxSourceFiles, readId)
+          if (selectedFileIds.length === 0 || Object.keys(input).length !== 3) fail('请重新选择文件')
+          return { companionId: readId(input.companionId), folderId: readId(input.folderId), selectedFileIds }
+        }
         const scheduleEnabled = pick(input.scheduleEnabled, (enabled) => requireBoolean(enabled, '自动运行'))
         return { companionId: readId(input.companionId), ...readSettings(input), ...(scheduleEnabled !== undefined && { scheduleEnabled }) }
       },

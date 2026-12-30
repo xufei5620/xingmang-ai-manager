@@ -6,7 +6,7 @@ import { Icon, type IconName } from '../../../ui/Icon'
 import { BillingTabs } from '../orders/OrdersPage'
 import { describeRecentDay, toLocalDay, toLocalTime, type Day } from '../records/calendar'
 import { formatFen } from '../records/money'
-import { CopyableText, EmptyRecords, Facts, RecordRow, RecordTableHead, RecordsFailed, RecordsSkeleton, StateLabel, type RecordsFailure } from '../records/RecordParts'
+import { CopyableText, EmptyRecords, Facts, ReadNotice, RecordRow, RecordTableHead, RecordsFailed, RecordsSkeleton, StateLabel, type RecordsFailure } from '../records/RecordParts'
 import { SettingsPage } from '../../../app/SettingsDialog'
 import { SettingsHeading, SettingsRow } from '../records/SettingsRows'
 import { findProfile } from './invoice-draft'
@@ -27,6 +27,7 @@ export interface InvoicesPageProps {
   /** 正在撤回、下载、发送的那一张，按钮先不让再点。 */
   busyRequestId: string | null
   loadingMore: boolean
+  moreFailure?: string
   onExpand(id: string | null): void
   onShowOrders(): void
   onCreate(): void
@@ -144,7 +145,7 @@ function SupportCredits({ label, adjustments }: { label: string; adjustments: Re
   )
 }
 
-export function InvoicesPage({ data, today, expandedId, busyRequestId, loadingMore, onExpand, onShowOrders, onCreate, onManageProfiles, onChangeType, onChangeEmail, onLoadMore, onRetry, ...rowActions }: InvoicesPageProps) {
+export function InvoicesPage({ data, today, expandedId, busyRequestId, loadingMore, moreFailure, onExpand, onShowOrders, onCreate, onManageProfiles, onChangeType, onChangeEmail, onLoadMore, onRetry, ...rowActions }: InvoicesPageProps) {
   const trailing = <BillingTabs current="invoices" onChange={onShowOrders} />
   if (data.status === 'loading') return <SettingsPage section="orders" actions={trailing}><RecordsSkeleton rows={8} /></SettingsPage>
   if (data.status === 'failed') return <SettingsPage section="orders" actions={trailing}><RecordsFailed message={data.message} onRetry={onRetry} /></SettingsPage>
@@ -200,7 +201,8 @@ export function InvoicesPage({ data, today, expandedId, busyRequestId, loadingMo
               </div>
             </div>
           )}
-      {hasMore && <Button className="invoice-more" disabled={loadingMore} onClick={onLoadMore}>{loadingMore ? '正在加载' : '更早的记录'}</Button>}
+      {moreFailure ? <ReadNotice message={moreFailure} onRetry={onLoadMore} />
+        : hasMore && <Button className="invoice-more" disabled={loadingMore} onClick={onLoadMore}>{loadingMore ? '正在加载' : '更早的记录'}</Button>}
     </SettingsPage>
   )
 }

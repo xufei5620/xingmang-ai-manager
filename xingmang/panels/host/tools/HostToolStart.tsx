@@ -87,7 +87,7 @@ export function HostToolStart({ chat, state, provider, openFeatures, header, pro
         selection: toSelection(provider, state.choices[providerId] ?? emptyChoice, null, state.notices[providerId]),
         folders: state.folders,
         folderId: state.folderId,
-        sendBlockedBy: state.creating ? '正在新建对话' : project?.missing ? '项目文件夹不可用，请重新选择' : missing ? missingChoiceHint : skillBlock,
+        sendBlockedBy: state.creating ? '正在新建对话' : project?.missing ? '工作文件夹不可用，请重新选择' : missing ? missingChoiceHint : skillBlock,
         onTextChange: chat.setHomeText,
         onSelectionChange: (change) => chat.changeHomeSelection(change, providerId),
         onSend: () => void send(),

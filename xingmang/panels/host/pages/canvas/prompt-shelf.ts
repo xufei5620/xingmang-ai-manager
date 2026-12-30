@@ -2,7 +2,7 @@ import type { CanvasPromptSummary } from '../../../../core/canvas-contract'
 import { maximumPrompt } from '../../../pages/canvas/generation-options'
 import type { PromptListProps } from '../../../pages/canvas/prompt-list'
 import type { PromptSample } from '../../../pages/canvas/types'
-import type { ToastMessage } from '../../../ui/Toast'
+import { readingMilliseconds, type ToastMessage } from '../../../ui/Toast'
 import { readXingmangUiBridge } from '../../bridge'
 import { ask, type CanvasApi } from './canvas-mapping'
 import { promptCovers } from './prompt-covers'
@@ -35,20 +35,23 @@ interface PromptUndo {
   readonly prompts: readonly CanvasPromptSummary[]
   /** 同一次撤销里可能连相邻的几条都删了，只记第一回删除前自己的编号顺序。 */
   readonly order: readonly string[]
+  readonly problem?: string
 }
 
 interface PromptWork {
   queue: Promise<void>
   undo?: PromptUndo
+  dismissUndo?: () => void
   shelf?: {
     findOwn(text: string): CanvasPromptSummary | undefined
     putSaved(saved: CanvasPromptSummary, afterPromptId?: string): void
-  }
+    offerUndo(owner: CanvasApi, undo: PromptUndo): void
+  } | null
   expired?: boolean
 }
 
-// 画布页回首页就会释放，撤销提示却还在。同一次登录的读写要接着排队，
-// 但不为等一次撤销留住整张画布。续登、换人拿到的都是另一份接口。
+// 同一次登录的读写接着排队。离开画布后只短暂保留撤销所需的原文和顺序，
+// 不为等一次撤销留住整张画布。续登、换人拿到的都是另一份接口。
 const workByLogin = new WeakMap<CanvasApi, PromptWork>()
 
 function workFor(owner: CanvasApi): PromptWork {
@@ -63,6 +66,33 @@ function watchLogin(work: PromptWork, dismiss?: () => void) {
     work.expired = true
     dismiss?.()
   })
+}
+
+function undoMessage({ prompts, problem }: PromptUndo) {
+  return {
+    text: problem ?? (prompts.length === 1 ? '已删除提示词' : `已删除 ${prompts.length} 条提示词`),
+    actionLabel: problem ? '重试' : '撤销',
+  }
+}
+
+function releaseUndo(work: PromptWork, undo: PromptUndo): void {
+  if (work.undo !== undo) return
+  work.undo = undefined
+  work.dismissUndo = undefined
+}
+
+// 回首页再进来仍能撤销，但不能在别的页上出现按钮，包括这时才到的保存失败。
+function waitForReturn(work: PromptWork, undo: PromptUndo): void {
+  work.dismissUndo?.()
+  work.undo = undo
+  const timer = setTimeout(forget, readingMilliseconds(undoMessage(undo)))
+  const stop = watchLogin(work, forget)
+  work.dismissUndo = forget
+  function forget() {
+    clearTimeout(timer)
+    stop?.()
+    releaseUndo(work, undo)
+  }
 }
 
 /** 提示词和收藏。点爱心先在画面上变，没存上再变回来，说明原因。 */
@@ -127,32 +157,34 @@ export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) 
     set({ ...state, prompts })
   }
 
-  const shelf = { findOwn, putSaved }
+  const shelf = { findOwn, putSaved, offerUndo }
 
   // 重开助手会重新读列表，不能再靠列表里的旧编号找回原文。后一条提示会顶替前一条，
   // 所以在撤销按钮还在时接着删，给一次把这几条都存回去的机会。
-  function offerUndo(owner: CanvasApi, undo: PromptUndo, problem?: string): void {
+  function offerUndo(owner: CanvasApi, undo: PromptUndo): void {
     const work = workFor(owner)
+    if (work.shelf === null) return waitForReturn(work, undo)
+    if (work.shelf && work.shelf !== shelf) return work.shelf.offerUndo(owner, undo)
     const { prompts } = undo
     work.undo = undo
     let used = false
-    function release() {
-      if (work.undo === undo) work.undo = undefined
-    }
     notify({
-      text: problem ?? (prompts.length === 1 ? '已删除提示词' : `已删除 ${prompts.length} 条提示词`),
-      actionLabel: problem ? '重试' : '撤销',
+      ...undoMessage(undo),
       until(dismiss) {
+        work.dismissUndo = () => {
+          used = true
+          dismiss()
+        }
         const stop = watchLogin(work, dismiss)
         return () => {
           stop?.()
-          release()
+          releaseUndo(work, undo)
         }
       },
       onAction() {
         if (used || api() !== owner || work.expired) return
         used = true
-        release()
+        releaseUndo(work, undo)
         void enqueue(async (_, current) => {
           const order = [...undo.order]
           const missing = new Set(prompts.map(({ promptId }) => promptId))
@@ -170,7 +202,7 @@ export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) 
             const afterPromptId = order[previous]
             const result = await ask(() => owner.savePrompt({ title, text, category, ...(afterPromptId ? { afterPromptId } : {}) }))
             if (!current()) return
-            if (!result.ok) return offerUndo(owner, { prompts: prompts.slice(index), order }, result.error.customerMessage)
+            if (!result.ok) return offerUndo(owner, { prompts: prompts.slice(index), order, problem: result.error.customerMessage })
             missing.delete(promptId)
             order[position] = result.data.promptId
             const target = work.shelf ?? shelf
@@ -214,9 +246,16 @@ export function createPromptShelf({ api, changed, notify }: PromptShelfOptions) 
   return {
     connect(owner: CanvasApi) {
       const work = workFor(owner)
+      const pending = work.undo
       work.shelf = shelf
+      if (pending && !work.expired) {
+        work.dismissUndo?.()
+        offerUndo(owner, pending)
+      }
       return () => {
-        if (work.shelf === shelf) work.shelf = undefined
+        if (work.shelf !== shelf) return
+        work.shelf = null
+        if (work.undo) waitForReturn(work, work.undo)
       }
     },
     load,

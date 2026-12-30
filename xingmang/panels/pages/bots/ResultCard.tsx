@@ -58,9 +58,10 @@ export function ResultCard({ result, onOpenOutput, onPrint }: ResultCardProps) {
       {(result.printable || result.outputFiles.length > 0) && (
         <div className="bots-result-actions">
           {result.printable && <Button onClick={onPrint}><Icon name="printer" size={16} />打印</Button>}
-          {result.outputFiles.map(({ fileId, name }) => {
+          {result.outputFiles.map(({ fileId, name, unsaved }) => {
             const look = resolveFileLook(name)
-            return <Button key={fileId} title={name} onClick={() => onOpenOutput(fileId)}><Icon name={look.icon} size={16} />{look.kind === 'sheet' ? '打开表格' : '打开文件'}</Button>
+            const label = unsaved ? '保存并打开表格' : look.kind === 'sheet' ? '打开表格' : '打开文件'
+            return <Button key={fileId} title={name} onClick={() => onOpenOutput(fileId)}><Icon name={look.icon} size={16} />{label}</Button>
           })}
         </div>
       )}

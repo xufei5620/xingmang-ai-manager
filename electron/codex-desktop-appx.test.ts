@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { isInstallCancelledError } from './install-cancellation'
 import {
   addCodexDesktopPackage,
   addWindowsDesktopAppxPackage,
@@ -69,6 +70,41 @@ describe('Codex Desktop Appx elevation eligibility', () => {
 })
 
 describe('Codex Desktop Appx installation flow', () => {
+  it('retains the specific deployment number and reason without the command or its output', async () => {
+    const f = fixture()
+    f.run.mockRejectedValueOnce(Object.assign(new Error('Command failed: PowerShell.exe private-command'), {
+      code: 1,
+      stderr: Buffer.from('HRESULT: 0x80073CF6, inner error 0x80073d02: C:\\private-folder\\app.msix private-message'),
+    }))
+    const failure = await f.install().catch((error: unknown) => error)
+    expect(failure).toMatchObject({ exitCode: 0x80073d02, reason: 'busy' })
+    expect(String(failure)).toContain('0x80073D02')
+    expect(String(failure) + JSON.stringify(failure)).not.toMatch(/private-|PowerShell|\.msix/)
+    expect(f.run).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the elevated deployment HRESULT when the broker returns a signed exit code', async () => {
+    const f = fixture()
+    f.run.mockRejectedValueOnce(elevationRequired())
+      .mockRejectedValueOnce({ code: 0x80073cf4 | 0, stderr: 'private-message' })
+    const failure = await f.install().catch((error: unknown) => error)
+    expect(failure).toMatchObject({ exitCode: 0x80073cf4, reason: 'disk-full' })
+    expect(String(failure)).toContain('0x80073CF4')
+    expect(String(failure)).toContain('磁盘空间不足')
+    expect(String(failure)).not.toContain('private-message')
+    expect(f.run).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([0x80073cf8, 0x800704c7, 1223])('does not turn Windows cancellation %s into an install failure', async (code) => {
+    const f = fixture()
+    f.run.mockRejectedValueOnce({ code })
+    const failure = await f.install().catch((error: unknown) => error)
+    expect(isInstallCancelledError(failure)).toBe(true)
+    expect(failure).toMatchObject({ reason: 'cancelled', exitCode: code })
+    expect(String(failure)).toContain('安装已取消')
+    expect(f.run).toHaveBeenCalledOnce()
+  })
+
   it('installs normally without notifying or launching a UAC broker', async () => {
     const f = fixture()
     await f.install()
@@ -189,18 +225,63 @@ describe('Codex Desktop Appx installation flow', () => {
     expect(f.onElevationRequired).toHaveBeenCalledOnce()
   })
 
-  it('retains a bounded diagnostic for an unknown elevated failure', async () => {
+  it('keeps just the exit number for an unknown elevated failure', async () => {
     const f = fixture()
     f.run.mockRejectedValueOnce(elevationRequired()).mockRejectedValueOnce({ code: 999, stderr: `Unexpected deployment failure: ${'detail '.repeat(1000)}` })
     const failure = await f.install().catch((error: unknown) => error)
     expect(failure).toBeInstanceOf(Error)
-    expect((failure as Error).message).toContain('Unexpected deployment failure')
+    expect(failure).toMatchObject({ exitCode: 999, reason: 'unknown' })
+    expect((failure as Error).message).toContain('退出码 999')
+    expect((failure as Error).message).not.toMatch(/Unexpected deployment failure|detail/)
     expect((failure as Error).message.length).toBeLessThanOrEqual(2200)
     expect(f.run).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not mistake the command line or a filename for a Windows diagnostic', async () => {
+    const f = fixture()
+    f.run.mockRejectedValueOnce({
+      code: 1,
+      message: 'Command failed: powershell.exe -Command Add-AppxPackage C:\\private\\0x80073D28.msix',
+      stderr: 'C:\\private\\0x80073D02.msix',
+    })
+    const failure = await f.install().catch((error: unknown) => error)
+    expect(failure).toMatchObject({ exitCode: 1, reason: 'unknown' })
+    expect(String(failure)).not.toMatch(/private|0x8007|powershell/i)
+    expect(f.run).toHaveBeenCalledOnce()
+  })
+
+  it('does not serialize free text or a bogus process exit number', async () => {
+    const f = fixture()
+    f.run.mockRejectedValueOnce({ code: '1e5', stderr: 'private-message (0x80073D020) 0x80073D02suffix' })
+    const failure = await f.install().catch((error: unknown) => error)
+    expect(failure).toMatchObject({ reason: 'unknown' })
+    expect(String(failure)).not.toMatch(/private|0x8007|1e5|100000/)
+  })
+
+  it('looks through a generic exit code but never replaces the broker guard codes', async () => {
+    const f = fixture()
+    f.run.mockRejectedValueOnce({ code: '0x80073CF6', stderr: '0x800706D9' })
+    await expect(f.install()).rejects.toMatchObject({ exitCode: 0x800706d9, reason: 'blocked' })
+    f.run.mockRejectedValueOnce(elevationRequired()).mockRejectedValueOnce({ code: 13, stderr: '0x80070005' })
+    await expect(f.install()).rejects.toMatchObject({ exitCode: 13, reason: 'integrity' })
   })
 })
 
 describe('Codex Desktop Appx script boundaries', () => {
+  it('forwards the numeric deployment failure through both processes while keeping the other guards', () => {
+    const installer = buildCodexAppxElevationScript(packagePath, sha256Base64)
+    const handler = installer.match(/Add-AppxPackage -Path \$payload[^\n]+\n\s*\$result = 0\n    } catch \{([\s\S]+?)\n    }/)?.[1]
+    expect(handler).toContain('$result = $failure.HResult')
+    expect(handler).toContain('$failure.InnerException')
+    expect(handler).toContain('0x80073cf6')
+    expect(handler).toContain('$result = [int]$match.Value')
+    expect(handler).not.toContain('[Convert]::')
+    expect(handler).not.toMatch(/Add-AppxPackage|Start-Process|Write-|Out-File|\$result = 0\b/i)
+    expect(installer).toContain('if ($result -ne 13) { $result = 1603 }')
+    expect(installer.endsWith('exit $result')).toBe(true)
+    expect(buildCodexAppxUacBrokerScript(powershell, packagePath, sha256Base64)).toContain('exit $process.ExitCode')
+  })
+
   it('checks the manifest size before copying the elevated payload', () => {
     const script = buildCodexAppxElevationScript(packagePath, sha256Base64, 12345678)
     expect(script).toContain('$source.Length -ne 12345678')

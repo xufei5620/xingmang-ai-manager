@@ -59,7 +59,7 @@ export async function scanFolder(root: string, options: FolderScanOptions = {}):
     if (seen >= countingLimit) break
     let entries: fs.Dirent[]
     try {
-      entries = await readDirectoryEntries(next.directory, countingLimit, '项目文件夹')
+      entries = await readDirectoryEntries(next.directory, countingLimit, '工作文件夹')
     } catch (error) {
       if (error instanceof DirectoryEntryLimitError) {
         seen = countingLimit

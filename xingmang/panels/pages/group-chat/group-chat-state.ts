@@ -206,6 +206,7 @@ export function referencesIn(text: string, group: GroupChatView, targetIds: Read
 export interface FailureView {
   title: string
   detail: string | undefined
+  canRecharge?: true
   /** 做过事就接着做，什么都没做才从头再来：再来一次会再扣一次钱。 */
   actionLabel: '继续' | '重试' | '再次停止'
 }
@@ -240,6 +241,11 @@ export function describeUnfinished(member: GroupChatMemberView): FailureView | u
   if (member.state === 'stopped') return { title: '已停止', detail: member.failure?.customerMessage, actionLabel }
   if (member.state === 'interrupted') return { title: '已中断', detail: member.failure?.customerMessage, actionLabel: '继续' }
   if (member.state !== 'failed') return undefined
+  if (member.failure?.code === 'INSUFFICIENT_BALANCE') {
+    // 已经有本轮进度，就不能确认是钱包拦住了这次发送。以前的成品不算本轮进度。
+    if (member.hasProgress) return { title: '回答已中断', detail: '已保留本轮进度', actionLabel }
+    return { title: '余额不足', detail: undefined, actionLabel, canRecharge: true }
+  }
   return { title: member.versions.length > 0 ? '修改失败' : '生成失败', detail: member.failure?.customerMessage, actionLabel }
 }
 
@@ -248,11 +254,13 @@ function listNames(files: ReadonlyArray<string>): string {
 }
 
 /** 写到一半没成、又没能全部恢复。恢复完之前不能写入；原来的文件夹找不到了，可以另存。 */
-export function describeUnrestored({ unrestoredFiles: files, unrestoredReason, folder }: Pick<GroupChatView, 'unrestoredFiles' | 'unrestoredReason' | 'folder'>): string {
+export function describeUnrestored({ unrestoredFiles: files, unrestoredReason, folder, undoPending }: Pick<GroupChatView, 'unrestoredFiles' | 'unrestoredReason' | 'folder' | 'undoPending'>): string {
   const names = listNames(files)
-  if (!folder.missing && (unrestoredReason ?? 'busy') === 'busy') return `上次写入未完成，${names}可能正在使用，请关闭后重试`
+  const title = undoPending ? '撤销未完成' : '上次写入未完成'
+  if (!folder.missing && undoPending && unrestoredReason === null) return `撤销未完成，${names} 需要重新确认撤销清单。备份已保留。`
+  if (!folder.missing && (unrestoredReason ?? 'busy') === 'busy') return `${title}，${names}可能正在使用，请关闭后重试`
   const reason = folder.missing ? '找不到原文件夹。可以重新连接后重试，也可以采用版本保存到新文件夹' : describeHold(unrestoredReason ?? 'busy')
-  return `上次写入未完成，${names}尚未改回写入前的内容。${reason}`
+  return `${title}，${names}尚未改回写入前的内容。${reason}`
 }
 
 function describeHold(reason: NonNullable<GroupChatView['unrestoredReason']>): string {

@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   FAILURE_QUIET_MS,
@@ -14,6 +15,8 @@ import {
 import type { TerminalNotice } from './platform/notifications'
 
 const temporaryDirectories: string[] = []
+const firstScope = 'a'.repeat(32)
+const nextScope = 'b'.repeat(32)
 
 function temporaryDirectory(): string {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-cli-events-'))
@@ -35,6 +38,21 @@ describe('parseCliHookEvent', () => {
   it('rebuilds a record from the allowed fields only', () => {
     const parsed = parseCliHookEvent(JSON.stringify({ version: 1, tool: 'claude', event: 'failed', reason: 'auth', session: 'a', at: 5, message: 'ignored' }))
     expect(parsed).toEqual({ tool: 'claude', event: 'failed', reason: 'auth', session: 'a', at: 5 })
+  })
+
+  it('rejects malformed notification scopes instead of treating them as missing', () => {
+    for (const notificationScope of [null, 42, [firstScope], {}, '', firstScope.toUpperCase(), firstScope.slice(1), firstScope + '0', firstScope + '\n']) {
+      expect(parseCliHookEvent(JSON.stringify({ version: 1, ...event({}), notificationScope }))).toBeNull()
+    }
+  })
+
+  it('preserves random lower-case 16-byte scope strings unchanged and rejects appended text', () => {
+    fc.assert(fc.property(fc.uint8Array({ minLength: 16, maxLength: 16 }), fc.string({ minLength: 1 }), (bytes, suffix) => {
+      const notificationScope = Buffer.from(bytes).toString('hex')
+      const value = { version: 1, ...event({}), notificationScope }
+      expect(parseCliHookEvent(JSON.stringify(value))?.notificationScope).toBe(notificationScope)
+      expect(parseCliHookEvent(JSON.stringify({ ...value, notificationScope: notificationScope + suffix }))).toBeNull()
+    }))
   })
 
   it('keeps the start time a Codex finished record carries', () => {
@@ -159,12 +177,13 @@ describe('createCliHookEventMonitor', () => {
     return name
   }
 
-  function setup(now: number) {
+  function setup(now: number, readNotificationScope?: () => string | null) {
     const directory = path.join(temporaryDirectory(), 'cli-events')
     const notices: Array<{ notice: TerminalNotice, key: string }> = []
     const events: CliHookEvent[] = []
     const monitor = createCliHookEventMonitor({
       directory,
+      readNotificationScope,
       now: () => now,
       notify: (notice, key) => { notices.push({ notice, key }) },
       onEvent: (value) => { events.push(value) },
@@ -173,6 +192,68 @@ describe('createCliHookEventMonitor', () => {
     monitor.start()
     return { directory, notices, events, monitor }
   }
+
+  it('delivers failures only to the originating login without sharing its quiet window', () => {
+    const now = 20_000_000
+    let current: string | null = null
+    const { directory, notices, events, monitor } = setup(now, () => current)
+    function fail(at: number, notificationScope?: string, reason = 'billing') {
+      return write(directory, at, { version: 1, tool: 'claude', event: 'failed', reason, session: 's', at, notificationScope })
+    }
+    fail(now - 7, firstScope)
+    monitor.sweep()
+    expect(notices).toEqual([])
+    current = firstScope
+    const first = fail(now - 6, firstScope)
+    monitor.sweep()
+    current = nextScope
+    fail(now - 5, firstScope, 'auth')
+    fail(now - 4, undefined, 'auth')
+    const next = fail(now - 3, nextScope)
+    const auth = fail(now - 2, nextScope, 'auth')
+    fail(now - 1, nextScope, 'auth')
+    monitor.sweep()
+    expect(notices.map(({ key }) => key)).toEqual([first, next, auth].map(name => `claude:failed:${name}`))
+    expect(events).toHaveLength(7)
+    expect(fs.readdirSync(directory)).toEqual([])
+    monitor.dispose()
+  })
+
+  it('keeps waiting reminders and turn pairing within a login even when sessions are reused', () => {
+    const now = 20_000_000
+    let current = firstScope
+    const { directory, notices, events, monitor } = setup(now, () => current)
+    function record(at: number, kind: CliHookEvent['event'], notificationScope?: string) {
+      return write(directory, at, { version: 1, tool: 'claude', event: kind, session: 's', at, notificationScope })
+    }
+    record(now - 2 * LONG_TURN_MS - 5, 'started', firstScope)
+    const first = record(now - LONG_TURN_MS - 6, 'waiting', firstScope)
+    monitor.sweep()
+    current = nextScope
+    record(now - LONG_TURN_MS - 5, 'finished', nextScope)
+    record(now - LONG_TURN_MS - 4, 'waiting')
+    const next = record(now - LONG_TURN_MS - 3, 'waiting', nextScope)
+    record(now - LONG_TURN_MS - 2, 'started', nextScope)
+    record(now - 2, 'ended', firstScope)
+    const finished = record(now - 1, 'finished', nextScope)
+    monitor.sweep()
+    expect(notices.map(({ key }) => key)).toEqual([`claude:waiting:${first}`, `claude:waiting:${next}`, `claude:finished:${finished}`])
+    expect(events).toHaveLength(8)
+    monitor.dispose()
+  })
+
+  it('checks the scope of standalone Codex completions without needing a start record', () => {
+    const now = 20_000_000
+    const { directory, notices, events, monitor } = setup(now, () => nextScope)
+    for (const [index, notificationScope] of [undefined, firstScope, nextScope].entries()) {
+      const at = now - 2 + index
+      write(directory, at, { version: 1, tool: 'codex', event: 'finished', session: 's', startedAt: at - LONG_TURN_MS, at, notificationScope })
+    }
+    monitor.sweep()
+    expect(notices.map(({ notice }) => notice)).toEqual([{ tool: 'codex', event: 'finished' }])
+    expect(events).toHaveLength(3)
+    monitor.dispose()
+  })
 
   it('hands every accepted record to the keep-awake listener, notice or not', () => {
     const now = 20_000_000

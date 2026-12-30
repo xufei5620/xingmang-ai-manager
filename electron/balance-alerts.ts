@@ -1,8 +1,9 @@
 import path from 'node:path'
 import { resolveEmptyBalanceState, type EmptyBalanceRecord } from './empty-balance-alert'
-import type { NewApiAccountUsageQuery } from './new-api-client'
+import type { NewApiAccountUsageQuery, NewApiSubscriptionSelf } from './new-api-client'
 import { ensureSafeDataDirectory, readSafeUtf8File, writeAtomicSafeUtf8File } from './safe-local-data'
 import { createSpendSpikeWatch, pruneSpendSpikeRecord, type SpendBaseline, type SpendSpikeNotice } from './spend-spike'
+import { resolveUsableSubscription } from './subscription-summary'
 import { usageDateRange } from './usage-date-range'
 
 /**
@@ -30,12 +31,18 @@ export interface BalanceAlertObservation {
   supportsUsage: boolean
   /**
    * 当前账号有能扣的订阅：先扣订阅，钱包少于 5 美元不算余额不足。null = 这个账号的订阅还没读到：
-   * 跌破 5 美元那条照旧当没有订阅，余额用完那条等读到了再说（只靠订阅的客户钱包本来就是 0）。
+   * 两种余额提醒都要等读到了再说（只靠订阅的客户钱包本来就是 0）。
    */
   subscribed: boolean | null
 }
 
 export interface BalanceAlertsOptions {
+  /** 1.0 缩到托盘也要跟着余额核对订阅，不依赖客户打开套餐页。 */
+  subscription?: {
+    read(): Promise<NewApiSubscriptionSelf>
+    isCurrent(): boolean
+    publish(self: NewApiSubscriptionSelf | null): void
+  }
   /** 文案固定在通知层（platform/notifications.ts），这里只给事件编号和花费的两个整数。 */
   notify(kind: 'balance' | 'spend', eventKey: string, notice?: SpendSpikeNotice): void
   readBaseline(): Promise<SpendBaseline>
@@ -53,6 +60,7 @@ export interface BalanceAlertsOptions {
 
 export interface BalanceAlerts {
   observe(observation: BalanceAlertObservation): Promise<void>
+  observeSubscription(self: NewApiSubscriptionSelf): Promise<void>
 }
 
 export interface SpendBaselineSource {
@@ -85,8 +93,20 @@ export function crossedLowBalance(previous: number | null, current: number): boo
   return previous !== null && previous >= lowBalanceDollars && current < lowBalanceDollars
 }
 
+async function readAlertSubscription(source: NonNullable<BalanceAlertsOptions['subscription']>) {
+  try {
+    const self = await source.read()
+    return self.billingDataIncomplete ? null : self
+  } catch {
+    // 余额已读到，订阅暂时读不到。下次刷新余额时再核，不能猜客户没有套餐。
+    return null
+  }
+}
+
 export function createBalanceAlerts(options: BalanceAlertsOptions): BalanceAlerts {
   let previous: { scope: string; dollars: number } | null = null
+  let latest: BalanceAlertObservation | undefined
+  let checking: Promise<NewApiSubscriptionSelf | null> | undefined
   const spend = createSpendSpikeWatch({
     readBaseline: options.readBaseline,
     notify: (eventKey, notice) => options.notify('spend', eventKey, notice),
@@ -103,29 +123,67 @@ export function createBalanceAlerts(options: BalanceAlertsOptions): BalanceAlert
     if (!record) return false
     const state = resolveEmptyBalanceState(dollars, observation.subscribed)
     if (state === 'funded') {
-      await record.release(observation.scope)
+      // 正余额到达时已经解除过提醒，这里只补钱包为零但套餐可用的情况。
+      if (dollars <= 0) await record.release(observation.scope)
       return false
     }
     if (state === 'unknown') return false
     // 先看要不要等，再去占「说过了」：等的这一次不占，下次读到余额时还能说。
     if (holdingEmptyNotice()) return true
-    if (!await record.claim(observation.scope, observation.at)) return false
-    options.notify('balance', `balance-empty:${observation.userId}:${observation.at}`)
+    if (!await record.claim(observation.scope, observation.at)) return true
+    // 写盘期间可能又读到零余额，甚至刚买了套餐。只有记下的这次能弹，等最新核对结束再决定。
+    if (checking) await checking
+    if (latest?.scope === observation.scope && latest.quota <= 0) {
+      if (latest.subscribed === false) options.notify('balance', `balance-empty:${observation.userId}:${observation.at}`)
+      else if (latest.subscribed === null) await record.release(observation.scope)
+    }
     return true
   }
+  async function observeWallet(observation: BalanceAlertObservation, dollars: number, before: number | null) {
+    const subscription = options.subscription
+    if (subscription) {
+      // 同时只问一次。查询期间余额有变，只替最后一份补查，避免把付款前的结果用到付款后。
+      if (checking) await checking
+      if (latest !== observation || !subscription.isCurrent()) return
+      checking = readAlertSubscription(subscription)
+      const self = await checking
+      checking = undefined
+      if (latest !== observation || !subscription.isCurrent()) return
+      observation.subscribed = self === null ? null
+        : resolveUsableSubscription(self, { now: Date.now(), quotaPerUnit: observation.quotaPerUnit }) !== null
+      subscription.publish(self)
+    }
+    // 跌破时还没核清订阅，留住跌破前的余额，下次核清了再决定是否提醒。
+    if (observation.subscribed !== null) previous = { scope: observation.scope, dollars }
+    const emptied = await observeEmptyBalance(observation, dollars)
+    if (latest === observation && !emptied && observation.subscribed === false && crossedLowBalance(before, dollars)) {
+      options.notify('balance', `balance:${observation.userId}:${observation.at}`)
+    }
+  }
   return {
-    async observe(observation) {
+    async observeSubscription(self) {
+      const source = options.subscription
+      if (!source?.isCurrent() || self.billingDataIncomplete) return
+      source.publish(self)
+      // 主动查看或刚买好套餐时，旧钱包可能还没刷新。能用的套餐立刻解除旧提醒，
+      // 没有套餐也不单凭旧余额叫客户去充值。
+      if (!latest || !resolveUsableSubscription(self, { now: Date.now(), quotaPerUnit: latest.quotaPerUnit })) return
+      latest = { ...latest, subscribed: true }
+      previous = { scope: latest.scope, dollars: latest.quota / latest.quotaPerUnit }
+      await options.emptyRecord?.release(latest.scope)
+    },
+    async observe(sample) {
+      const observation = { ...sample, subscribed: options.subscription ? null : sample.subscribed }
       if (!(observation.quotaPerUnit > 0)) return
       const dollars = observation.quota / observation.quotaPerUnit
       const before = previous?.scope === observation.scope ? previous.dollars : null
-      previous = { scope: observation.scope, dollars }
-      // 一下从 5 美元以上掉到 0：只说「是 $0 了」，不再另说一条「不足 $5」。
-      const emptied = await observeEmptyBalance(observation, dollars)
-      if (!emptied && !observation.subscribed && crossedLowBalance(before, dollars)) {
-        options.notify('balance', `balance:${observation.userId}:${observation.at}`)
-      }
-      if (!observation.supportsUsage) return
-      await spend.observe({
+      latest = observation
+      if (dollars >= lowBalanceDollars || before === null) previous = { scope: observation.scope, dollars }
+      // 钱包确实进过钱就结束上一次归零，不能在等套餐时被下一笔扣费盖掉。
+      const rearm = dollars > 0 ? options.emptyRecord?.release(observation.scope) : undefined
+      // 用量采样不等订阅请求，仍按余额到达的顺序核账。
+      const wallet = observeWallet(observation, dollars, before)
+      const usage = observation.supportsUsage && spend.observe({
         scope: observation.scope,
         // 6 小时安静期按站点加账号记：星芒账号和历史账号的用户编号会撞上，只记编号的话一边说过、
         // 另一边 6 小时里也不说了。升级前只按编号记的那条还在安静期里时照旧算数。
@@ -135,6 +193,7 @@ export function createBalanceAlerts(options: BalanceAlertsOptions): BalanceAlert
         quotaPerUnit: observation.quotaPerUnit,
         at: observation.at,
       })
+      await Promise.all([rearm, wallet, usage])
     },
   }
 }

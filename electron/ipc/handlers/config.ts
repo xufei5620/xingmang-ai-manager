@@ -182,11 +182,19 @@ export function registerConfigHandlers(ctx: IpcHandlerContext, caller: 'main' | 
     await externalShell.openPath(directory)
     return true
   })
-  registerTrustedHandler('config:configure-external-tool', async (_event, tool: unknown, input: unknown) => {
+  // 这是 1.0 主进程内部给写入队列的额外限制，经典界面不接收这个参数。
+  function guardedSwitch(value: unknown): boolean {
+    if (value === undefined) return false
+    if (caller !== 'agents' || value !== true) throw new Error('账号切换参数无效')
+    return true
+  }
+  registerTrustedHandler('config:configure-external-tool', async (_event, tool: unknown, input: unknown, guard: unknown) => {
     if (!isActiveExternalToolId(tool)) {
       throw new Error('未知的外部客户端类型')
     }
     const parsed = parseExternalClientConfigRequest(input)
+    const onlyIfAnotherAccount = guardedSwitch(guard)
+    if (onlyIfAnotherAccount && (parsed.automatic || parsed.credential.kind === 'manual')) throw new Error('请选择当前账号的密钥')
     const revision = accountService.getSessionRevision?.()
     const assertCurrent = () => {
       if (revision !== undefined && accountService.getSessionRevision?.() !== revision) throw new Error('账号已变化，请重新配置')
@@ -199,7 +207,14 @@ export function registerConfigHandlers(ctx: IpcHandlerContext, caller: 'main' | 
       assertAccountSessionUser(userId)
     } else if (parsed.credential.kind === 'configured') {
       const provider = parsed.credential.provider
-      const config = service.getConfig(options.previewOnboarding).providers[provider]
+      // 列模型和写入之间，借用的命令行工具也可能刚被客户改过。
+      const userId = onlyIfAnotherAccount ? accountService.getSessionState().account?.userId : undefined
+      const keys = userId ? await options.managedCliKeys?.read(userId) : undefined
+      if (onlyIfAnotherAccount) assertCurrent()
+      const config = (keys ? service.getConfig(options.previewOnboarding, keys) : service.getConfig(options.previewOnboarding)).providers[provider]
+      if (onlyIfAnotherAccount && (!userId || (config.configurationOwnership !== 'account' && !config.configurationAccountMatched))) {
+        throw new Error('工具配置已变化，请重新确认当前账号。')
+      }
       if (!config.hasApiKey || !config.matchesRelay) throw new Error('该工具没有当前账号的可用密钥，请重新选择密钥来源')
       apiKey = service.revealApiKey(provider, options.previewOnboarding)
     } else {
@@ -209,6 +224,9 @@ export function registerConfigHandlers(ctx: IpcHandlerContext, caller: 'main' | 
       if (isMaskedApiKey(apiKey)) throw new Error(maskedApiKeyMessage)
     }
     assertCurrent()
+    if (onlyIfAnotherAccount) {
+      return service.configureExternalTool(tool, { apiKey, model: parsed.model, protocol: parsed.protocol }, assertCurrent, parsed.credential.kind, { onlyIfAnotherAccount: true })
+    }
     // 记下这把是从哪来的：Claude Code 换 Key 时，客户自己填的那把不跟着换（#1113）。
     // automatic 是装好或登录以后星芒自动连的那一次（D7）：主进程写之前再核一遍「从没配置过、没开着」。
     return parsed.automatic
@@ -243,17 +261,19 @@ export function registerConfigHandlers(ctx: IpcHandlerContext, caller: 'main' | 
   // 同一个工具的一键切换一次只跑一个（全面检测 Q35）。切换要备份、写入、自检，
   // 失败还要回滚；两次叠在一起时，后一次的备份会拍到前一次写了一半的配置，两边
   // 的回滚也会互相覆盖。同方向的重复点击共用正在跑的那一次，反方向的直接拒绝。
-  const accountSourceSwitches = new Map<ProviderId, { target: 'account' | 'official'; promise: Promise<unknown> }>()
-  registerTrustedHandler('config:switch-account-source', async (_event, provider: unknown, target: unknown) => {
+  const accountSourceSwitches = new Map<ProviderId, { target: 'account' | 'official'; guarded: boolean; promise: Promise<unknown> }>()
+  registerTrustedHandler('config:switch-account-source', async (_event, provider: unknown, target: unknown, guard: unknown) => {
     if (!isActiveProviderId(provider)) throw new Error('未知的 CLI 类型')
     if (target !== 'account' && target !== 'official') throw new Error('未知的账号来源')
+    const guarded = guardedSwitch(guard)
+    if (guarded && target !== 'account') throw new Error('账号切换参数无效')
     const running = accountSourceSwitches.get(provider)
     if (running) {
-      if (running.target === target) return running.promise
+      if (running.target === target && running.guarded === guarded) return running.promise
       throw new Error('该工具正在切换账号，请待切换完成后重试')
     }
-    const promise = switchAccountSourceOnce(provider, target)
-    accountSourceSwitches.set(provider, { target, promise })
+    const promise = switchAccountSourceOnce(provider, target, guarded)
+    accountSourceSwitches.set(provider, { target, guarded, promise })
     try {
       return await promise
     } finally {
@@ -294,7 +314,7 @@ export function registerConfigHandlers(ctx: IpcHandlerContext, caller: 'main' | 
     if (!service.saveStandingInstructions) throw new Error('当前版本暂不支持保存长期嘱咐')
     return service.saveStandingInstructions(instructions)
   })
-  async function switchAccountSourceOnce(provider: ProviderId, target: 'account' | 'official') {
+  async function switchAccountSourceOnce(provider: ProviderId, target: 'account' | 'official', guarded: boolean) {
     if (target === 'account' && !accountService.getSessionState().account?.userId) throw new Error('请先登录账号，再改用当前账号')
     // 与备份页同一套账号上下文：备份里记下哪些 Key 是当前账号签发的，回滚后
     // 恢复出来的配置照样按来源登记，首页不会因此冒出「配置被改过」。
@@ -302,6 +322,7 @@ export function registerConfigHandlers(ctx: IpcHandlerContext, caller: 'main' | 
     const context = await readBackupAccountContext()
     let saveStarted = false
     let switchWrite: AccountSwitchWrite | undefined
+    let restorePreviousOwnership: (() => Promise<void>) | undefined
     let restoreGuard: ConfigRestoreGuard | undefined
     const result = await switchAccountSource({
       writeStarted: () => saveStarted,
@@ -334,12 +355,17 @@ export function registerConfigHandlers(ctx: IpcHandlerContext, caller: 'main' | 
       },
       wasOfficial: (id) => (service.readStoredConfig().officialProviders ?? []).includes(id),
       createBackup: (id) => {
+        // 从这里起由 observeAccountSwitch 逐文件核对。先确认等备份资料这段时间里没有换人或改成手填。
+        if (guarded && (identity !== currentBackupAccountId() || !service.getConfig(options.previewOnboarding).providers[id].usesAnotherAccount)) {
+          throw new Error('工具的账号来源已变化，请重新检测后再试。')
+        }
         const files = options.providerRoots && !options.previewOnboarding
           ? observeAccountSwitch(id, options.providerRoots, () => { saveStarted = true }) : undefined
         const backup = options.backupStore.create(id, 'pre-save', undefined, context)
         if (files) {
           files.write.assertOriginal()
           switchWrite = files.write
+          if (guarded) switchWrite.rememberOtherAccount = restore => { restorePreviousOwnership = restore }
           const fingerprint = options.backupStore.preSaveFingerprint?.(backup.id, id, files.sourceRoot)
           if (fingerprint) restoreGuard = files.restoreGuard(fingerprint)
         }
@@ -364,7 +390,7 @@ export function registerConfigHandlers(ctx: IpcHandlerContext, caller: 'main' | 
             reason: error instanceof Error ? error.message : String(error),
           })
         }
-        await service.restoreConfigBackup({ restore, isAccountKey, onAdoptError })
+        await service.restoreConfigBackup({ restore, isAccountKey, onAdoptError, ...(restorePreviousOwnership ? { restorePreviousOwnership } : {}) })
       },
       writeAccountConfig: async (id) => {
         // 工具自己读不了的配置，只更新要照着原文件改，只会报「写错了」；来源没确认时配置窗口里

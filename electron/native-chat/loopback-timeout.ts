@@ -1,3 +1,5 @@
+import { createAwakeDeadline, type AwakeDeadline } from '../awake-deadline'
+
 export const DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS = 180_000
 export const DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS = 180_000
 
@@ -27,7 +29,7 @@ function normalizeTimeoutMs(value: number | undefined, fallbackMs: number): numb
 
 /**
  * 为本地回环网关请求提供「连接超时 + 分片空闲超时」双阶段控制，不设总响应时长封顶。
- * 只要上游持续返回数据分片即不断重置空闲计时器，避免长思考/长回答在 2 分钟处被误掐断。
+ * 收到分片或从睡眠中醒来，给上游一个完整的等待窗口。只等原来的请求，不另发。
  */
 export function createLoopbackRequestTimeout(
   options: LoopbackRequestTimeoutOptions = {},
@@ -38,21 +40,19 @@ export function createLoopbackRequestTimeout(
 
   let phase: LoopbackTimeoutPhase = 'connect'
   let timedOutPhase: LoopbackTimeoutPhase | null = null
-  let timer: ReturnType<typeof setTimeout> | null = null
+  let timer: AwakeDeadline | null = null
   let disposed = false
 
   function clearActiveTimer(): void {
-    if (timer !== null) {
-      clearTimeout(timer)
-      timer = null
-    }
+    timer?.stop()
+    timer = null
   }
 
   function armTimer(targetPhase: LoopbackTimeoutPhase, delayMs: number): void {
     if (disposed || controller.signal.aborted) return
     clearActiveTimer()
     phase = targetPhase
-    timer = setTimeout(() => {
+    timer = createAwakeDeadline({ stallMs: delayMs }, () => {
       timer = null
       if (disposed || controller.signal.aborted) return
       timedOutPhase = targetPhase
@@ -60,8 +60,7 @@ export function createLoopbackRequestTimeout(
       controller.abort(
         new Error(targetPhase === 'connect' ? 'Upstream connection timed out' : 'Upstream idle timed out'),
       )
-    }, delayMs)
-    timer.unref?.()
+    })
   }
 
   function handleParentAbort(): void {
@@ -91,6 +90,7 @@ export function createLoopbackRequestTimeout(
     },
     onChunk() {
       if (disposed || controller.signal.aborted) return
+      // 从收到这一片开始计，避免把下次检查前的零头加到原有的空闲时限上。
       armTimer('idle', idleTimeoutMs)
     },
     isTimedOut() {

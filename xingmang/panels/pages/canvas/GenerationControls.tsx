@@ -58,6 +58,7 @@ export function ModelBar({ task, options }: GenerationControlProps) {
   const modelRef = useRef<HTMLButtonElement>(null)
   const resolutionRef = useRef<HTMLButtonElement>(null)
   const { providers, selection, provider, model } = useGeneration({ task, options })
+  if (options.block === 'prepare-models' || !model && (options.block === 'models-not-read' || options.block === 'offline' && !options.loading)) return null
   if (!provider || !model) return <span className="canvas-model-empty">{options.loading ? '正在读取模型' : '暂无可用模型'}</span>
   function choose(change: Partial<typeof selection>) {
     options.onSelectionChange(task, settleGeneration(providers, task, { ...selection, ...change }))
@@ -142,7 +143,7 @@ export function BlockNotice({ options }: { options: GenerationOptions }) {
   const { text, action } = blockTexts[options.block]
   return (
     <div className="canvas-block" role="status">
-      <Icon name={options.block === 'insufficient-balance' ? 'wallet' : 'circle-alert'} size={16} /><span>{text}</span>
+      <Icon name={options.block === 'insufficient-balance' ? 'wallet' : 'circle-alert'} size={16} /><span>{(options.block === 'models-not-read' || options.block === 'prepare-models') && options.loading ? '正在读取模型…' : text}</span>
       {action && <Button small onClick={options.block === 'insufficient-balance' ? options.onRecharge : options.onChooseFolder}>{action}</Button>}
     </div>
   )
@@ -163,8 +164,17 @@ interface SpendButtonProps extends GenerationControlProps {
 
 /** 会花钱的按钮都用它：连点只算一次，没有能用的型号、断网、没余额时按不动。 */
 export function SpendButton({ task, options, label, work, incomplete, submitting, replaces = false, className, onSubmit }: SpendButtonProps) {
-  const guard = useSubmitOnceShown({ replaces, submitting })
+  const prepare = options.block === 'prepare-models' && task !== 'video' ? options.onPrepareGeneration : undefined
+  const [preparedHere, setPreparedHere] = useState(false)
+  // 在同一个位置换成真会扣费的按钮，双击的第二下不能直接出图。
+  const guard = useSubmitOnceShown({ replaces: replaces || preparedHere, submitting, place: prepare ? 'prepare' : 'generate' })
   const { model } = useGeneration({ task, options })
+  if (prepare) {
+    return <SettlingButton guard={guard} variant="primary" className={className} title="先准备绘图密钥并读取模型，不会直接出图" disabled={options.loading || submitting} onSubmit={() => {
+      setPreparedHere(true)
+      prepare()
+    }}>生成</SettlingButton>
+  }
   const ready = !incomplete && !submitting && !options.block && model?.tasks.includes(task) === true
   return <SettlingButton guard={guard} variant="primary" className={className} title={spendTitle(work)} disabled={!ready} onSubmit={onSubmit}>{label}</SettlingButton>
 }

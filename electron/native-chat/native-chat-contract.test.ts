@@ -252,6 +252,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     const result = mapErrorToNativeChatError({ statusCode: 403, error: { message } }, { quotaContext: { siteId: 'xm' } })
     expect(result.code).toBe(code)
     expect(result.customerMessage).toContain(label)
+    if (code === 'SUBSCRIPTION_LIMIT') expect(result.customerMessage).toContain('调整扣费顺序')
     expect(result.customerMessage).not.toMatch(/用完|充值|0\.001000/)
     expect(mapErrorToNativeChatError(result)).toEqual(result)
   })
@@ -261,6 +262,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     expect(key.customerMessage).toContain('改额度')
     const subscription = mapErrorToNativeChatError({ statusCode: 403, error: { message: '订阅额度已用完' } }, { quotaContext: { siteId: 'xm' } })
     expect(subscription.customerMessage).toContain('订阅额度已用完')
+    expect(subscription.customerMessage).toContain('调整扣费顺序')
   })
 
   it.each([

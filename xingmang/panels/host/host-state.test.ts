@@ -15,6 +15,22 @@ function mount({ bridge }: FakeBridge, scheduleReadyFrame = (draw: () => void) =
 }
 
 describe('host session', () => {
+  it('delivers scale shortcuts without replacing window state or navigating', async () => {
+    const fake = createFakeBridge()
+    const onScaleRequested = vi.fn()
+    const onPageRequested = vi.fn()
+    const updateState = vi.fn()
+    const session = mountHostSession(fake.bridge, { updateState, onScaleRequested, onPageRequested })
+    await settle()
+    updateState.mockClear()
+    fake.emit.window({ type: 'scale-requested', shortcut: 'larger' })
+    session.dispose()
+    fake.emit.window({ type: 'scale-requested', shortcut: 'reset' })
+    expect(onScaleRequested.mock.calls).toEqual([['larger']])
+    expect(onPageRequested).not.toHaveBeenCalled()
+    expect(updateState).not.toHaveBeenCalled()
+  })
+
   it('reports a notification for another account without navigating or changing window state', async () => {
     const fake = createFakeBridge()
     const requested = vi.fn()
@@ -229,6 +245,27 @@ describe('host session', () => {
     fake.emit.account({ type: 'session-changed', sessionRevision: 4, session: createFakeSession({ userId: 8, revision: 4 }) })
     expect(chat.signIn).toHaveBeenLastCalledWith('xm:8')
     expect(view.state.balance).toBeNull()
+  })
+
+  it('reports each transition to signed in even if another expiry follows before the UI renders', async () => {
+    const fake = createFakeBridge()
+    const onAuthenticated = vi.fn()
+    const session = mountHostSession(fake.bridge, { updateState: () => undefined, onAuthenticated })
+    await settle()
+    expect(onAuthenticated).toHaveBeenCalledOnce()
+    onAuthenticated.mockClear()
+
+    fake.emit.account({ type: 'session-expired', sessionRevision: 2, notice: expiredNotice })
+    fake.emit.account({ type: 'account-scope-reset', sessionRevision: 2, lease: null })
+    expect(onAuthenticated).not.toHaveBeenCalled()
+    const recovered = createFakeSession({ revision: 3, pendingNewPasswordSetup: true })
+    fake.emit.account({ type: 'session-changed', sessionRevision: 3, session: recovered })
+    session.applySession(recovered)
+    fake.emit.account({ type: 'session-expired', sessionRevision: 4, notice: expiredNotice })
+    expect(onAuthenticated).toHaveBeenCalledOnce()
+    session.applySession(createFakeSession({ revision: 5 }))
+    expect(onAuthenticated).toHaveBeenCalledTimes(2)
+    session.dispose()
   })
 
   it('opens the login page with the account filled in when the sign-in had already expired at start', async () => {

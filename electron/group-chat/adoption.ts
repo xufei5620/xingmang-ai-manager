@@ -20,6 +20,7 @@ import {
   type GroupChatConflictChoice,
   type GroupChatDeletion,
   type GroupChatUndoPreview,
+  type GroupChatUndoResult,
 } from './types'
 import { copyPlainFile, hashPlainFile, type FileEntry, type FileIndex } from './workspace'
 
@@ -152,7 +153,7 @@ function findCopyPath(root: string, relativePath: string, displayName: string, t
     const candidate = buildCopyPath(relativePath, displayName, index)
     if (!taken.has(foldName(candidate)) && !isPresent(resolveInside(root, candidate))) return candidate
   }
-  throw new GroupChatError('STORAGE_FAILED', `“${relativePath}”的副本过多，请整理项目文件夹后重试`)
+  throw new GroupChatError('STORAGE_FAILED', `“${relativePath}”的副本过多，请整理工作文件夹后重试`)
 }
 
 export async function planAdoption(input: {
@@ -246,7 +247,7 @@ function readIdentity(filePath: string): string | null {
 }
 
 /**
- * 项目文件夹是哪一个。同一个位置可能换了别的文件夹：客户删了重建、拷回一份、插了另一块盘。
+ * 工作文件夹是哪一个。同一个位置可能换了别的文件夹：客户删了重建、拷回一份、插了另一块盘。
  * 设备号不记，移动硬盘每次接上都可能不一样。
  */
 export interface FolderIdentity {
@@ -269,7 +270,7 @@ export function compareFolders(recorded: FolderIdentity | undefined, found: Fold
 
 function readFolderIdentity(directory: string): FolderIdentity | null {
   try {
-    // 项目文件夹本身可能搬过家，准备副本和写入都跟过去了，退回也要跟过去。
+    // 工作文件夹本身可能搬过家，准备副本和写入都跟过去了，退回也要跟过去。
     const stats = fs.lstatSync(resolveRelocatedPath(directory), { bigint: true })
     return stats.isDirectory() ? { number: String(stats.ino), createdAt: String(stats.birthtimeNs) } : null
   } catch {
@@ -307,8 +308,12 @@ export interface AdoptionJournal {
   readonly operations: readonly JournalOperation[]
   /** 只撤销了一部分时，断电后也只能继续这几项。原清单要留着，受阻的下次重新确认。 */
   readonly undoSelection?: { readonly indices: readonly number[]; readonly retry: boolean }
+  /** 预览时就没看清的几项。即使其他文件已经退回，也要等重新预览确认，不能自动处理。 */
+  readonly pendingPreview?: readonly number[]
   /** 为这次写入新建的文件夹，撤销时空了就收掉。 */
   readonly createdDirectories: readonly string[]
+  /** 老记录只有名字，不能用它认领后来出现在同一位置的文件夹。 */
+  readonly directoryIdentities?: Readonly<Record<string, FolderIdentity>>
   readonly ledgerBefore: AdoptionLedger
   readonly ledgerAfter: AdoptionLedger
 }
@@ -343,6 +348,11 @@ function isFolderIdentity(value: unknown): value is FolderIdentity {
   return [number, createdAt].every((part) => typeof part === 'string' && /^-?\d{1,40}$/.test(part))
 }
 
+function isDirectoryIdentityMap(value: unknown): value is Readonly<Record<string, FolderIdentity>> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    && Object.entries(value).every(([name, identity]) => isSafeRelativePath(name) && isFolderIdentity(identity))
+}
+
 /** 写入记录读得到、内容却坏了，再读多少次也一样。被占用读不了的不算。 */
 export class DamagedJournalError extends GroupChatError {
   constructor() {
@@ -358,6 +368,11 @@ function parseJournal(text: string): Partial<AdoptionJournal> | null {
   }
 }
 
+function isOperationList(indices: unknown, count: number): indices is readonly number[] {
+  return Array.isArray(indices) && indices.every((index, i) =>
+    Number.isSafeInteger(index) && index >= 0 && index < count && (i === 0 || index > indices[i - 1]))
+}
+
 export async function readJournal(adoptionRoot: string): Promise<AdoptionJournal | null> {
   const text = await readSafeUtf8File(path.join(adoptionRoot, 'journal.json'), '写入记录', journalBytes)
   if (text === null) return null
@@ -368,15 +383,23 @@ export async function readJournal(adoptionRoot: string): Promise<AdoptionJournal
     || !['applying', 'applied', 'reverted', 'undoing', 'undone'].includes(String(value.phase))
     || !Array.isArray(value.operations) || !value.operations.every(isOperation)
     || !Array.isArray(value.createdDirectories) || !value.createdDirectories.every((name) => isSafeRelativePath(name))
+    || !(value.directoryIdentities === undefined || isDirectoryIdentityMap(value.directoryIdentities))
     || !isLedger(value.ledgerBefore) || !isLedger(value.ledgerAfter)
   ) throw new DamagedJournalError()
-  const selection = value.undoSelection
+  const { undoSelection: selection, pendingPreview } = value
+  const count = value.operations.length
   if (selection !== undefined) {
-    const count = value.operations.length
     if (value.phase !== 'undoing' || !selection || typeof selection.retry !== 'boolean'
-      || !Array.isArray(selection.indices) || !selection.indices.every((index, i) =>
-        Number.isSafeInteger(index) && index >= 0 && index < count && (i === 0 || index > selection.indices[i - 1]))
+      || !isOperationList(selection.indices, count)
     ) throw new DamagedJournalError()
+  }
+  if (pendingPreview !== undefined) {
+    if (!isOperationList(pendingPreview, count) || pendingPreview.length === 0) throw new DamagedJournalError()
+    if (value.phase !== 'applied') {
+      if (!selection?.retry) throw new DamagedJournalError()
+      const confirmed = new Set(selection.indices)
+      if (pendingPreview.some((index) => confirmed.has(index))) throw new DamagedJournalError()
+    }
   }
   return value as AdoptionJournal
 }
@@ -394,6 +417,35 @@ function missingDirectories(root: string, relativePath: string): string[] {
     missing.unshift(directory)
   }
   return missing
+}
+
+/** A missing path is not proof of ownership. Only a successful, non-recursive mkdir can claim one level. */
+function createProjectDirectory(root: string, name: string): FolderIdentity | null {
+  const directory = resolveInside(root, name)
+  assertNoReparseComponents(path.dirname(directory), '工作文件夹')
+  assertWritableName(root, name)
+  try {
+    fs.mkdirSync(directory)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return null
+    throw error
+  }
+  assertNoReparseComponents(directory, '工作文件夹')
+  return readFolderIdentity(directory)
+}
+
+function matchesCreatedDirectory(journal: AdoptionJournal, name: string): boolean {
+  const { targetRoot, directoryIdentities } = journal
+  if (!directoryIdentities || !Object.hasOwn(directoryIdentities, name)) return false
+  try {
+    const directory = resolveInside(targetRoot, name)
+    assertNoReparseComponents(directory, '工作文件夹')
+    assertWritableName(targetRoot, name)
+    const found = readFolderIdentity(directory)
+    return found !== null && found.number !== '0' && compareFolders(directoryIdentities[name], found) === 'same'
+  } catch {
+    return false
+  }
 }
 
 async function assertUnchanged(root: string, relativePath: string, expected: Fingerprint): Promise<fs.BigIntStats | null> {
@@ -504,8 +556,7 @@ function backupPath(adoptionRoot: string, name: string): string {
   return path.join(adoptionRoot, 'backup', name)
 }
 
-export interface RevertResult {
-  readonly restored: number
+export interface RevertResult extends Pick<GroupChatUndoResult, 'restored' | 'removed' | 'removedDirectories'> {
   /** 写入以后客户又改过，不去动它，这件事就算完了。 */
   readonly changed: readonly string[]
   /** 正被占用、文件夹不在、没有权限，这次没弄成。备份还在，以后要再试。 */
@@ -543,6 +594,8 @@ async function revertOperations(adoptionRoot: string, journal: AdoptionJournal, 
   const changed: string[] = []
   const blocked: string[] = []
   let restored = 0
+  let removed = 0
+  let removedDirectories = 0
   for (const operation of [...operations].reverse()) {
     try {
       const state = await revertState(targetRoot, operation, folder)
@@ -555,9 +608,11 @@ async function revertOperations(adoptionRoot: string, journal: AdoptionJournal, 
         changed.push(operation.path)
         continue
       }
-      if (operation.before === null) await deleteFile(targetRoot, operation.path, operation.after)
-      else if (operation.backup !== null) {
-        ensureSafeDataDirectory(path.dirname(resolveInside(targetRoot, operation.path)), '项目文件夹')
+      if (operation.before === null) {
+        await deleteFile(targetRoot, operation.path, operation.after)
+        removed += 1
+      } else if (operation.backup !== null) {
+        ensureSafeDataDirectory(path.dirname(resolveInside(targetRoot, operation.path)), '工作文件夹')
         await placeFile(targetRoot, operation, backupPath(adoptionRoot, operation.backup), operation.before, operation.after, operation.mode)
       }
       restored += 1
@@ -567,19 +622,18 @@ async function revertOperations(adoptionRoot: string, journal: AdoptionJournal, 
     }
   }
   for (const directory of [...journal.createdDirectories].reverse()) {
-    const created = resolveInside(targetRoot, directory)
     if (!isStillThere(targetRoot, folder)) break
+    if (!matchesCreatedDirectory(journal, directory)) continue
     try {
-      // 客户后来可能把它搬走，在原位放了一个指到别处的联接。那是客户的，不收。
-      assertNoReparseComponents(created, '项目文件夹')
-      // 里面有客户的东西就删不掉，正好留着。
-      await fs.promises.rmdir(created)
+      // 核完不再让出执行权。只删空目录，客户后来加过东西的原样保留。
+      fs.rmdirSync(resolveInside(targetRoot, directory))
+      removedDirectories += 1
     } catch {
       continue
     }
   }
   await flushTouchedDirectories(targetRoot, operations)
-  return { restored, changed: changed.reverse(), blocked: blocked.reverse() }
+  return { restored, removed, removedDirectories, changed: changed.reverse(), blocked: blocked.reverse() }
 }
 
 /** 写入没成、也没能全部退回去。这一笔还欠着，退干净以前不能再写、不能删备份。 */
@@ -654,7 +708,6 @@ export async function applyAdoption(input: {
   if (!targetFolder) throw new GroupChatError('FOLDER_UNAVAILABLE')
   ensureSafeDataDirectory(path.join(adoptionRoot, 'backup'), '写入记录')
   const operations: JournalOperation[] = []
-  const createdDirectories = new Set<string>()
   for (const [index, operation] of resolved.operations.entries()) {
     const backup = operation.before === null ? null : String(index)
     const before = await locate(targetRoot, operation.path, async () => {
@@ -668,17 +721,20 @@ export async function applyAdoption(input: {
     })
     input.onProgress?.((index + 1) / resolved.operations.length / 2)
     operations.push({ path: operation.path, before: operation.before, after: operation.file?.sha256 ?? null, backup, temporary: createTemporaryName(), ...(before ? { mode: Number(before.mode & 0o777n) } : {}) })
-    if (operation.file) for (const directory of missingDirectories(targetRoot, operation.path)) createdDirectories.add(directory)
   }
   // 备份真的落了盘才记账、才动客户的文件，不然断电以后两边都没有。
   await flushDirectory(path.join(adoptionRoot, 'backup'))
+  // 创建成功才登记，随 applied 一起落盘。写入途中断电，认不准的空文件夹宁可留下。
+  const createdDirectories: string[] = []
+  const directoryIdentities: Record<string, FolderIdentity> = Object.create(null)
   const journal: AdoptionJournal = {
     adoptionId: input.adoptionId,
     targetRoot,
     targetFolder,
     phase: 'applying',
     operations,
-    createdDirectories: [...createdDirectories].sort(),
+    createdDirectories,
+    directoryIdentities,
     ledgerBefore: input.ledger,
     ledgerAfter: resolved.ledger,
   }
@@ -689,7 +745,14 @@ export async function applyAdoption(input: {
       if (!isStillThere(targetRoot, targetFolder)) throw new GroupChatError('FOLDER_UNAVAILABLE')
       started += 1
       if (operation.file) {
-        ensureSafeDataDirectory(path.dirname(resolveInside(targetRoot, operation.path)), '项目文件夹')
+        for (const directory of missingDirectories(targetRoot, operation.path)) {
+          const identity = createProjectDirectory(targetRoot, directory)
+          if (identity) {
+            createdDirectories.push(directory)
+            directoryIdentities[directory] = identity
+          }
+        }
+        ensureSafeDataDirectory(path.dirname(resolveInside(targetRoot, operation.path)), '工作文件夹')
         await placeFile(targetRoot, operations[index], input.resolveSource(operation.file), operation.file.sha256, operation.before)
       } else await deleteFile(targetRoot, operation.path, operation.before)
       input.onProgress?.(0.5 + started / operations.length / 2)
@@ -719,12 +782,16 @@ interface UndoPlan {
   readonly journal: AdoptionJournal
   readonly folder: FolderIdentity
   readonly indices: readonly number[]
-  readonly files: Pick<GroupChatUndoPreview, 'restore' | 'remove' | 'kept' | 'blocked'>
+  readonly blockedIndices: readonly number[]
+  readonly files: Pick<GroupChatUndoPreview, 'restore' | 'remove' | 'removeDirectories' | 'kept' | 'blocked'>
 }
 
 /** 这里只读。写入时的清单不能直接拿来问客户，后来改过的文件不会撤销。 */
 export async function previewUndoAdoption(adoptionRoot: string): Promise<UndoPlan> {
-  const journal = await readJournal(adoptionRoot)
+  return planUndo(adoptionRoot, await readJournal(adoptionRoot))
+}
+
+async function planUndo(adoptionRoot: string, journal: AdoptionJournal | null): Promise<UndoPlan> {
   if (journal?.phase !== 'applied') throw new GroupChatError('ADOPTION_NOT_FOUND')
   const verdict = await inspectTarget(journal)
   const folder = readFolderIdentity(journal.targetRoot)
@@ -733,15 +800,15 @@ export async function previewUndoAdoption(adoptionRoot: string): Promise<UndoPla
   const restore: string[] = []
   const remove: string[] = []
   const kept: string[] = []
-  const blocked: string[] = []
+  const blockedIndices: number[] = []
   const indices: number[] = []
   for (const [index, operation] of journal.operations.entries()) {
     try {
       const state = await revertState(journal.targetRoot, operation, folder)
       if (state === 'before') continue
       if (state !== 'after') {
-        const skipped = state === 'locked' ? blocked : kept
-        skipped.push(operation.path)
+        if (state === 'locked') blockedIndices.push(index)
+        else kept.push(operation.path)
         continue
       }
       if (operation.before === null) {
@@ -755,29 +822,47 @@ export async function previewUndoAdoption(adoptionRoot: string): Promise<UndoPla
       }
       indices.push(index)
     } catch {
-      blocked.push(operation.path)
+      blockedIndices.push(index)
     }
   }
   if (!isStillThere(journal.targetRoot, folder)) throw new GroupChatError('FOLDER_UNAVAILABLE')
-  return { journal, folder, indices, files: { restore, remove, kept, blocked } }
+  const blocked = blockedIndices.map((index) => journal.operations[index].path)
+  const removeDirectories = journal.createdDirectories.filter((name) => matchesCreatedDirectory(journal, name))
+  return { journal, folder, indices, blockedIndices, files: { restore, remove, kept, blocked, ...(removeDirectories.length > 0 && { removeDirectories }) } }
 }
 
-/** 有没弄成的就还算采用着，客户关掉占用的软件以后可以再点一次。 */
+export function pendingPreviewFiles(journal: AdoptionJournal | null): readonly string[] {
+  return journal?.pendingPreview?.map((index) => journal.operations[index].path) ?? []
+}
+
+/** 退到一半时保留进行中的记录。没看清的文件要重新确认，已确认的才可以接着退。 */
 export async function undoAdoption(adoptionRoot: string, verify?: (plan: UndoPlan) => void): Promise<RevertResult & { readonly journal: AdoptionJournal }> {
-  const plan = await previewUndoAdoption(adoptionRoot)
+  const current = await readJournal(adoptionRoot)
+  // 直接重试也只能续原来那一笔。带新预览的请求仍要走下面的阶段、指纹核对。
+  if (current?.phase === 'undoing' && !verify) {
+    const { journal, blocked, reason: _reason, ...counts } = await recoverAdoption(adoptionRoot)
+    if (!journal) throw new GroupChatError('ADOPTION_NOT_FOUND')
+    return { ...counts, journal, blocked: [...pendingPreviewFiles(journal), ...blocked] }
+  }
+  const plan = await planUndo(adoptionRoot, current)
   verify?.(plan)
-  const { journal, folder, files, indices } = plan
+  const { journal, folder, files, indices, blockedIndices } = plan
   // 清单以外的文件即使刚刚解锁、或恰好变回了写入后的内容，也不在这次确认之内。
   const undoSelection = indices.length === journal.operations.length ? undefined : { indices, retry: files.blocked.length > 0 }
+  const pendingPreview = blockedIndices.length > 0 ? blockedIndices : undefined
+  const undoing: AdoptionJournal = { ...journal, phase: 'undoing', undoSelection, pendingPreview, createdDirectories: files.removeDirectories ?? [] }
   // 动手前先记下来。不记的话，断在一半时项目里一半新一半旧，界面却还写着已采用。
-  await writeJournal(adoptionRoot, { ...journal, phase: 'undoing', undoSelection })
-  const { restored, changed, blocked } = await revertOperations(adoptionRoot, journal, folder, indices.map((index) => journal.operations[index]))
-  const result = { restored, changed: [...files.kept, ...changed], blocked: [...files.blocked, ...blocked] }
-  if (result.blocked.length > 0) {
-    await writeJournal(adoptionRoot, { ...journal, phase: 'applied' }).catch(() => undefined)
-    return { ...result, journal }
+  await writeJournal(adoptionRoot, undoing)
+  const { changed, blocked, ...counts } = await revertOperations(adoptionRoot, undoing, folder, indices.map((index) => journal.operations[index]))
+  const result = { ...counts, changed: [...files.kept, ...changed], blocked: [...files.blocked, ...blocked] }
+  // 第一份就被占用也已经确认过撤销。只有预览时没核清的才退回去等新清单。
+  if (blocked.length > 0) return { ...result, journal: undoing }
+  if (pendingPreview) {
+    const applied = { ...journal, pendingPreview }
+    await writeJournal(adoptionRoot, applied)
+    return { ...result, journal: applied }
   }
-  const undone: AdoptionJournal = { ...journal, phase: 'undone' }
+  const undone: AdoptionJournal = { ...journal, phase: 'undone', pendingPreview: undefined }
   await writeJournal(adoptionRoot, undone)
   return { ...result, journal: undone }
 }
@@ -843,8 +928,8 @@ export async function recoverAdoption(adoptionRoot: string, options: { readonly 
     const locked = progress.filter(({ state }) => state === 'locked').map((file) => file.path)
     if (locked.length > 0) return hold('locked', locked)
     if (verdict === 'unsure') return hold('unsure', remaining)
-    // 全写完了，只差记一笔：断电正好落在那一刻，或者客户自己补齐了。记成写完，要退客户可以点撤销。
-    if (progress.length > 0 && progress.every(({ state }) => state === 'after')) {
+    // 全是写入后的内容，写入只差记一笔，撤销却是一份都没退回。
+    if (journal.phase === 'applying' && progress.length > 0 && progress.every(({ state }) => state === 'after')) {
       const applied: AdoptionJournal = { ...full, phase: 'applied' }
       await writeJournal(adoptionRoot, applied)
       await removeLeftoverTemporaries(selected)
@@ -870,6 +955,11 @@ export async function keepAdoptionAsIs(adoptionRoot: string): Promise<void> {
   if (journal?.phase !== 'applying' && journal?.phase !== 'undoing') throw new GroupChatError('ADOPTION_NOT_FOUND')
   const verdict = await inspectTarget(journal)
   if (verdict === 'gone' || verdict === 'other') throw new GroupChatError('FOLDER_UNAVAILABLE')
+  // 保留的是这一次确认过的部分。另有文件还要重新预览，连同备份一起留下。
+  if (journal.pendingPreview) {
+    await writeJournal(adoptionRoot, { ...journal, undoSelection: undefined, phase: 'applied' })
+    return
+  }
   await writeJournal(adoptionRoot, { ...journal, undoSelection: undefined, phase: journal.phase === 'undoing' ? 'undone' : 'reverted' })
   await removeLeftoverTemporaries(journal)
   const backup = path.join(adoptionRoot, 'backup')
