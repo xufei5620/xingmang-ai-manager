@@ -164,6 +164,18 @@ describe('teamwork on screen', () => {
     expect(commands['0']).toEqual({ kind: 'task', taskId: 'a', action: { kind: 'review-again', providerId: 'dsh' } })
   })
 
+  it('offers to take the finished work when only the check broke, ahead of a retry that would fail again', () => {
+    const broken = (kind: 'model-unavailable' | 'tool-exited', extra = {}) => snapshot({ tasks: [task({
+      status: 'interrupted', phase: 'review', interruption: interruption({ kind, hasProgress: false, switchChoices: [] }), ...extra,
+    })] })
+    expect(labels(broken('model-unavailable'))).toEqual(['直接采用', '重试', '跳过此任务'])
+    expect(labels(broken('tool-exited'))).toEqual(['重试', '直接采用', '跳过此任务'])
+    expect(listRequests(broken('model-unavailable'))[0].commands['0']).toEqual({ kind: 'task', taskId: 'a', action: { kind: 'accept' } })
+    const [{ request, commands }] = listRequests(broken('model-unavailable', { hasPendingNote: true }))
+    expect(request.detail).toContain('还有补充要求未落实。')
+    expect(commands['0']).toEqual({ kind: 'task', taskId: 'a', action: { kind: 'accept-without-note' } })
+  })
+
   it('lets the customer decide after too many returns, and hands on what the check said', () => {
     const state = snapshot({ tasks: [task({ status: 'needs-decision', phase: 'review', decision: { kind: 'rework-limit', customerMessage: '已退回 2 次。' }, reviews: [{ reviewId: 'r', round: 3, reviewerProviderId: 'claude', verdict: 'returned', summary: '缺少退款' }] })] })
     expect(labels(state)).toEqual(['直接采用', '继续修改', '由 DeepSeek 检查', '跳过此任务'])

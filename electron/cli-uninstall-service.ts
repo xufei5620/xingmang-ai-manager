@@ -463,7 +463,7 @@ export function createCliUninstallService(context: ServiceContext, dependencies:
       const installation = initial.installation
       if (options.targetId !== undefined && (!installation || !initial.status.installed
         || options.targetId !== cliUninstallTargetId(provider, installation, initial.status.version))) {
-        throw new Error('工具的安装位置或版本已变化。请重新检测并重新确认要卸载的那一份。')
+        throw new Error('工具的安装位置或版本刚刚变过，没有卸载。请核对新的安装位置，重新确认后再卸载。')
       }
       if (!initial.status.installed || !installation) {
         return { outcome: 'not-installed', previousVersion: null }

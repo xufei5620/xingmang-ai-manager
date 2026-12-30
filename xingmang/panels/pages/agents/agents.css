@@ -167,7 +167,10 @@
 .agents-restart > span { flex: 1; }
 .agents-restart > .xm-button { height: 32px; }
 .agents-uninstall { display: flex; align-items: center; margin-top: 16px; padding: 14px; gap: 10px; border-radius: 13px; background: var(--fill); font-size: 14px; }
-.agents-uninstall > div { flex: 1; }
+.agents-uninstall > div { flex: 1; min-width: 0; }
+/* 命令行工具要写出整条安装位置，跟按钮排一行会挤成三行，按钮另起一行。 */
+.agents-uninstall.with-place { flex-wrap: wrap; justify-content: flex-end; }
+.agents-uninstall.with-place > div { flex-basis: 100%; }
 .agents-uninstall > div > * { display: block; }
 .agents-uninstall > div > span { color: var(--ink-2); }
 .agents-uninstall > .xm-button { height: 32px; }

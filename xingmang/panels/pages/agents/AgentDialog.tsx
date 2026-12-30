@@ -214,7 +214,7 @@ function ConfirmUninstall({ title, tool, onCancel, onConfirm }: { title: string;
     box.current?.querySelector('button')?.focus({ preventScroll: true })
   }, [])
   return (
-    <div ref={box} className="agents-uninstall" role="group" aria-label={`卸载 ${title}`}>
+    <div ref={box} className={classNames('agents-uninstall', cli && 'with-place')} role="group" aria-label={`卸载 ${title}`}>
       {cli ? (
         <div>
           <b>只卸载这一份 {title}？</b>

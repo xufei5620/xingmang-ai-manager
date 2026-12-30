@@ -1235,7 +1235,7 @@ Var xingmangAppAction
 # electron-builder 的卸载界面第一页是 MUI_UNPAGE_WELCOME；定义了这个宏就由这里
 # 插入那一页，只多挂两个回调：显示时加勾选框，离开时记下勾没勾。
 !macro customUnWelcomePage
-  !define MUI_WELCOMEPAGE_TEXT "请先关闭星芒。点击“下一步”继续卸载。$\r$\n$\r$\n下方选项默认不勾选。勾选后会清除本机保存的账号和密码、开票登录、内置画图技能的密钥、手机遥控记录、邮件汇报和 DeepSeek 账号记录。$\r$\n$\r$\n对话和作品会保留。其他工具的配置和密钥不会清除。"
+  !define MUI_WELCOMEPAGE_TEXT "请先关闭星芒。点击“卸载”开始。$\r$\n$\r$\n下方选项默认不勾选。勾选后会清除本机保存的账号和密码、开票登录、内置画图技能的密钥、手机遥控记录、邮件汇报和 DeepSeek 账号记录。$\r$\n$\r$\n对话和作品会保留。其他工具的配置和密钥不会清除。"
   !define MUI_PAGE_CUSTOMFUNCTION_SHOW un.xingmangWelcomeShow
   !define MUI_PAGE_CUSTOMFUNCTION_LEAVE un.xingmangWelcomeLeave
   !insertmacro MUI_UNPAGE_WELCOME

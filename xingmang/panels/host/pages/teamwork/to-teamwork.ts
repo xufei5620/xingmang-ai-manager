@@ -77,13 +77,16 @@ function listTaskOptions(task: StoredTask, snapshot: TeamworkSnapshot): Readonly
   const { taskId, interruption, decision, phase, reviews } = task
   const act = (label: string, action: TeamworkTaskAction): TaskOption => ({ label, command: { kind: 'task', taskId, action } })
   const skip = act('跳过此任务', { kind: 'skip' })
+  const accept = act('直接采用', { kind: task.hasPendingNote ? 'accept-without-note' : 'accept' })
   if (interruption) {
     const resume = act(interruption.hasProgress ? '继续' : '重试', { kind: 'resume' })
     const [other] = interruption.switchChoices
     return [
       ...interruption.allowTopup ? [{ label: '充值', command: { kind: 'recharge' } } as const] : [],
       ...other ? [phase === 'review' ? act(`由 ${other.displayName} 检查`, { kind: 'review-again', providerId: other.providerId }) : act(`由 ${other.displayName} 继续`, { kind: 'switch-provider', providerId: other.providerId })] : [],
-      resume,
+      // 只是检查没做成，活已经做完了。没有这个按钮，客户只剩重试和跳过，做好的也算「已跳过」。
+      // 模型用不了时重试多半还是不成，把能走通的排在前面。
+      ...phase !== 'review' ? [resume] : interruption.kind === 'model-unavailable' ? [accept, resume] : [resume, accept],
       skip,
     ]
   }
@@ -92,7 +95,7 @@ function listTaskOptions(task: StoredTask, snapshot: TeamworkSnapshot): Readonly
   const last = reviews.at(-1)
   const other = snapshot.providers.find(({ providerId, canReview, available }) => canReview && available && providerId !== task.providerId && providerId !== task.reviewerProviderId)
   return [
-    act('直接采用', { kind: task.hasPendingNote ? 'accept-without-note' : 'accept' }),
+    accept,
     last?.verdict === 'returned' ? act('继续修改', { kind: 'return', reason: last.summary ?? '请按检查意见修改。' }) : act('重新检查', { kind: 'resume' }),
     ...other ? [act(`由 ${other.displayName} 检查`, { kind: 'review-again', providerId: other.providerId })] : [],
     skip,
@@ -100,15 +103,15 @@ function listTaskOptions(task: StoredTask, snapshot: TeamworkSnapshot): Readonly
 }
 
 function describeTrouble(task: StoredTask, name: string): Pick<TeamworkRequest, 'title' | 'tone' | 'detail'> | null {
+  const warning = task.phase === 'review' && task.hasPendingNote ? '还有补充要求未落实。' : ''
   if (task.interruption) {
     const { kind, customerMessage } = task.interruption
     const title = kind === 'insufficient-balance' ? '余额不足'
       : kind === 'local-network-offline' ? '网络已断开'
         : kind === 'model-unavailable' ? `${name} 的模型暂不可用` : `${name} 已中断`
-    return { tone: 'error', title, detail: `「${task.title}」${customerMessage}` }
+    return { tone: 'error', title, detail: `「${task.title}」${customerMessage}${warning}` }
   }
   if (!task.decision) return null
-  const warning = task.phase === 'review' && task.hasPendingNote ? '还有补充要求未落实。' : ''
   return { tone: 'ask', title: `「${task.title}」待处理`, detail: task.decision.customerMessage + warning }
 }
 
