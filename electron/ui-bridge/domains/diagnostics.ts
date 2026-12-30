@@ -1,4 +1,4 @@
-import type { DiagnosticsDomainService, DiagnosticsLink, DiagnosticsSupportDraft, DiagnosticsSupportTopic } from '../core/diagnostics-contract'
+import { SUPPORT_SCREENSHOT_MAX_BYTES, type DiagnosticsDomainService, type DiagnosticsLink, type DiagnosticsSupportDraft, type DiagnosticsSupportTopic } from '../core/diagnostics-contract'
 import { requireBoolean, requireBoundedStringArray, requireEnumValue, requirePlainObject, requireSingleLineId, UiBridgeValidationError } from '../validators'
 import { defineUiDomain } from './define'
 
@@ -69,6 +69,16 @@ export const diagnosticsDomain = defineUiDomain<DiagnosticsDomainService>()({
     saveSupportDraft: { log: 'secret', input: parseSupportDraft },
     createSupportReport: { log: 'normal', login: 'optional', input: 'none' },
     captureWindow: { log: 'normal', login: 'optional', input: 'none' },
+    attachSupportScreenshot: {
+      log: 'secret',
+      login: 'optional',
+      input(value) {
+        const { bytes } = requirePlainObject(value, ['bytes'], '截图')
+        if (!(bytes instanceof Uint8Array) || !bytes.byteLength) throw new UiBridgeValidationError('图片无法读取，请重新截图')
+        if (bytes.byteLength > SUPPORT_SCREENSHOT_MAX_BYTES) throw new UiBridgeValidationError('图片超过 20 MB，请缩小截图范围后重试')
+        return { bytes }
+      },
+    },
     copySupportMessage: {
       log: 'secret',
       login: 'optional',

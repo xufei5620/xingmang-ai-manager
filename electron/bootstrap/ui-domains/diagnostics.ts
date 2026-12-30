@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
-import { safeStorage } from 'electron'
+import { nativeImage, safeStorage } from 'electron'
+import { inspectAiImage } from '../../ai-asset-store'
 import { buildDiagnosticBundle, describeBundleLogEntry, logReportFields, type BundleEnvironment } from '../../diagnostic-bundle/bundle'
 import {
   checkFixCopies, checkItemId, presentCheckItems, resolveCheckFix, resolveOptionalInstall,
@@ -17,6 +18,7 @@ import { privacyPolicyUrl, resolveSupportServiceUrl, userAgreementUrl } from '..
 import { localPathPresentSync, writeAtomicSafeBinaryFile } from '../../safe-local-data'
 import type { RendererMessageTarget } from '../../system-service'
 import type { UiResult } from '../../ui-bridge/core/common'
+import { SUPPORT_SCREENSHOT_MAX_BYTES } from '../../ui-bridge/core/diagnostics-contract'
 import type {
   DiagnosticsActionStarted, DiagnosticsCheckRun, DiagnosticsCheckState, DiagnosticsDomainEvent, DiagnosticsDomainService,
   DiagnosticsErrorCode, DiagnosticsFixedItem, DiagnosticsOptionalItem, DiagnosticsSupportTopic,
@@ -327,6 +329,12 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
     )
   }
 
+  function keepScreenshot(png: Buffer, request: number) {
+    const created = { id: randomUUID(), png }
+    if (request === captureRequests) screenshot = created
+    return ok({ screenshotId: created.id, dataUrl: `data:image/png;base64,${png.toString('base64')}` })
+  }
+
   const service: DiagnosticsDomainService = {
     async getCheckState() {
       return ok(checkState())
@@ -530,10 +538,29 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       const png = await support.captureWindow()
       if (startedBy !== person) return failed('READ_FAILED', '账号已变化，请重新截图')
       if (!png) return failed('READ_FAILED', '截图失败，请重试')
-      const created = { id: randomUUID(), png }
-      if (request === captureRequests) screenshot = created
-      return ok({ screenshotId: created.id, dataUrl: `data:image/png;base64,${png.toString('base64')}` })
+      return keepScreenshot(png, request)
     }),
+    async attachSupportScreenshot({ bytes }) {
+      const unreadable = '图片打不开，请重新截图或粘贴 PNG、JPG 图片'
+      try {
+        // 先限制解码时的像素占用。只留下能打开的图片，预览和复制用同一份 PNG。
+        const input = Buffer.from(bytes)
+        const { width, height, mimeType } = inspectAiImage(input)
+        if (!width || !height || (mimeType !== 'image/png' && mimeType !== 'image/jpeg')) return failed('READ_FAILED', unreadable)
+        if (width > 16_384 || height > 16_384 || width * height > 32 * 1024 * 1024) {
+          return failed('READ_FAILED', '图片尺寸太大，请缩小截图范围后重试')
+        }
+        const image = nativeImage.createFromBuffer(input)
+        if (image.isEmpty()) return failed('READ_FAILED', unreadable)
+        const png = image.toPNG()
+        if (!png.length) return failed('READ_FAILED', unreadable)
+        if (png.length > SUPPORT_SCREENSHOT_MAX_BYTES) return failed('READ_FAILED', '图片转为 PNG 后超过 20 MB，请缩小截图范围后重试')
+        captureRequests += 1
+        return keepScreenshot(png, captureRequests)
+      } catch {
+        return failed('READ_FAILED', unreadable)
+      }
+    },
     copySupportMessage: ({ topic, text, reportId, screenshotId }) => guarded('support.copy-failed', 'WRITE_FAILED', '复制失败，请重试', async () => {
       if (reportId !== null && report?.id !== reportId) return failed('NOT_FOUND', '诊断报告已过期，请重新生成')
       // 重新登录后，界面仍有缩略图也不代表原图还在。只复制对得上编号的那张，不让旧编号挡住文字。

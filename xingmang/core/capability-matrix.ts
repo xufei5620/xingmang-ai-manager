@@ -1108,7 +1108,7 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
     methods: [
       'getCheckState', 'startCheck', 'stopCheck', 'fixIssue', 'undoFix', 'installOptional', 'listLogs',
       'openLogFolder', 'exportLogs', 'copyLog', 'exportBundle', 'revealExport', 'getServiceStatus',
-      'getSupportContact', 'getSupportDraft', 'saveSupportDraft', 'createSupportReport', 'captureWindow', 'copySupportMessage', 'copyText', 'openLink',
+      'getSupportContact', 'getSupportDraft', 'saveSupportDraft', 'createSupportReport', 'captureWindow', 'attachSupportScreenshot', 'copySupportMessage', 'copyText', 'openLink',
       'subscribe',
     ],
     sites: { xm: 'supported', api: 'supported' },

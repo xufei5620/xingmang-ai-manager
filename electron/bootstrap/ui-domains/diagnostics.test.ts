@@ -11,16 +11,19 @@ import * as localData from '../../safe-local-data'
 import { clearStaleUserProxyVariables } from '../../stale-proxy-environment'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { DiagnosticsDomainEvent, DiagnosticsDomainService } from '../../ui-bridge/core/diagnostics-contract'
-import { diagnosticsDomain } from '../../ui-bridge/domains/diagnostics'
+import { diagnosticsDomain, parseSupportDraft } from '../../ui-bridge/domains/diagnostics'
 import type { UiSupportHost } from '../ui-support-host'
 import { createDiagnosticsRuntime, readInstallPercent, resolveExportPath } from './diagnostics'
 import type { UiDomainEnvironment } from './types'
 
 const relayKey = 'sk-test-0123456789abcdefABCDEF'
 const directories: string[] = []
+const screenshotPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
+const decode = vi.hoisted(() => vi.fn(() => ({ isEmpty: (): boolean => false, toPNG: () => Buffer.from('normalized') })))
 
 const protection = vi.hoisted(() => ({ available: true, encrypt: vi.fn((text: string) => Buffer.from(Buffer.from(text).toString('hex'))) }))
 vi.mock('electron', () => ({
+  nativeImage: { createFromBuffer: decode },
   safeStorage: {
     isEncryptionAvailable: () => protection.available,
     encryptString: protection.encrypt,
@@ -29,6 +32,7 @@ vi.mock('electron', () => ({
 }))
 
 afterEach(() => {
+  decode.mockReset()
   protection.available = true
   protection.encrypt.mockClear()
   vi.restoreAllMocks()
@@ -567,6 +571,52 @@ describe('diagnostics domain', () => {
     expect(vi.mocked(fixture.support.copy).mock.calls[0][0]).toContain('后要的')
   })
 
+  it('previews and copies only the normalized pasted picture until the account changes', async () => {
+    const { service, support, runtime, account } = createFixture()
+    const shown = await service.attachSupportScreenshot({ bytes: new Uint8Array(screenshotPng) })
+    if (!shown.ok) throw new Error('no screenshot')
+    const png = Buffer.from('normalized')
+    expect(shown.data.dataUrl).toBe('data:image/png;base64,' + png.toString('base64'))
+    expect(support.copy).not.toHaveBeenCalled()
+    const message = { topic: 'problem', text: '出错了', reportId: null, screenshotId: shown.data.screenshotId } as const
+    expect(await service.copySupportMessage(message)).toMatchObject({ ok: true, data: { screenshotIncluded: true } })
+    expect(support.copy).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('出错了'), png)
+    runtime.accountChanged?.({ previous: account.lease, lease: null, userChanged: true })
+    expect(await service.copySupportMessage(message)).toMatchObject({ ok: true, data: { screenshotMissing: true } })
+    expect(support.copy).toHaveBeenLastCalledWith(expect.any(String), undefined)
+  })
+
+  it('refuses invalid or oversized pasted pictures without replacing a good capture', async () => {
+    const { service, support } = createFixture()
+    const shot = await service.captureWindow()
+    if (!shot.ok) throw new Error('no screenshot')
+    const huge = Buffer.from(screenshotPng)
+    huge.writeUInt32BE(12000, 16)
+    huge.writeUInt32BE(12000, 20)
+    for (const bytes of [Buffer.from('text'), huge]) {
+      expect(await service.attachSupportScreenshot({ bytes })).toMatchObject({ ok: false })
+    }
+    expect(decode).not.toHaveBeenCalled()
+    decode.mockReturnValueOnce({ isEmpty: () => true, toPNG: () => Buffer.alloc(0) })
+    expect(await service.attachSupportScreenshot({ bytes: screenshotPng })).toMatchObject({ ok: false })
+    decode.mockReturnValueOnce({ isEmpty: () => false, toPNG: () => Buffer.alloc(20 * 1024 * 1024 + 1) })
+    expect(await service.attachSupportScreenshot({ bytes: screenshotPng })).toMatchObject({ ok: false })
+    expect(await service.copySupportMessage({ topic: 'problem', text: 'x', reportId: null, screenshotId: shot.data.screenshotId })).toMatchObject({ ok: true, data: { screenshotIncluded: true } })
+    expect(support.copy).toHaveBeenCalledExactlyOnceWith(expect.any(String), Buffer.from('png'))
+  })
+
+  it('does not let an earlier window capture overwrite a pasted screenshot', async () => {
+    let finish!: (value: Buffer) => void
+    const { service, support } = createFixture({ captureWindow: () => new Promise((resolve) => { finish = resolve }) })
+    const pending = service.captureWindow()
+    const shown = await service.attachSupportScreenshot({ bytes: screenshotPng })
+    finish(Buffer.from('earlier'))
+    await pending
+    if (!shown.ok) throw new Error('no screenshot')
+    await service.copySupportMessage({ topic: 'problem', text: 'x', reportId: null, screenshotId: shown.data.screenshotId })
+    expect(support.copy).toHaveBeenCalledExactlyOnceWith(expect.any(String), Buffer.from('normalized'))
+  })
+
   it('keeps the screenshot the customer sees when an earlier capture finishes later', async () => {
     const finish: Array<(png: Buffer) => void> = []
     const fixture = createFixture({ captureWindow: () => new Promise((resolve) => { finish.push(resolve) }) })
@@ -995,6 +1045,17 @@ describe('diagnostic and support output privacy', () => {
 })
 
 describe('diagnostics input', () => {
+  it('only accepts bounded pasted screenshot bytes and keeps them out of logs', () => {
+    const method = diagnosticsDomain.methods.attachSupportScreenshot
+    expect(method.log).toBe('secret')
+    expect(method.login).toBe('optional')
+    for (const bytes of [[], 'data:image/png;base64,AAAA', new Uint8Array(), new Uint8Array(20 * 1024 * 1024 + 1)]) {
+      expect(() => method.input({ bytes })).toThrow()
+    }
+    expect(() => method.input({ bytes: screenshotPng, path: 'image.png' })).toThrow()
+    expect(() => parseSupportDraft({ topic: 'problem', text: 'x', includeReport: false, screenshot: screenshotPng })).toThrow()
+  })
+
   it('refuses a missing field, an extra field and a wrong type on every method', () => {
     const valid: Record<string, Record<string, unknown>> = {
       fixIssue: { issueId: 'node' },
@@ -1004,6 +1065,7 @@ describe('diagnostics input', () => {
       copyLog: { entryId: '1' },
       revealExport: { exportId: 'a' },
       saveSupportDraft: { topic: 'suggestion', text: 'x', includeReport: false },
+      attachSupportScreenshot: { bytes: new Uint8Array(screenshotPng) },
       copySupportMessage: { topic: 'problem', text: 'x', reportId: null, screenshotId: null },
       copyText: { text: 'x' },
       openLink: { link: 'support' },
