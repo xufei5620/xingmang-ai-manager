@@ -40,8 +40,10 @@ export default function register({ check, open }) {
     await withDrag(page, async ({ make, drag, hover }) => {
       const files = [await make('orders.txt', '三件'), await make('notes.md', '第一行')]
       const folder = await make('folder')
-      await hover(files)
+      // 只有 dragenter 也要亮：指着的元素刚换过时，浏览器只发这一个。
+      await drag('dragEnter', files)
       await lit(page).waitFor({ timeout: 4000 })
+      await drag('dragOver', files)
       assert.equal(await lit(page).evaluate((element) => element.className), 'composer')
       // 浏览器的调试口不报“拖走了”，这一下由页面自己造。
       await page.evaluate(() => document.body.dispatchEvent(new DragEvent('dragleave', { bubbles: true })))
