@@ -13,6 +13,7 @@ import { observeAiOperation, type AiOperationStartedObserver } from './ai-operat
 import { classifyNetworkFailure, isHtmlContentType, isJsonContentType, isServiceUnavailableResponse, networkFailureMessages } from './network-failure'
 import { extractRelayErrorDetail } from './relay-quota-failure'
 import { modelProbeFailure, resolveAiRequestQuota, type AiRequestQuota } from './ai-request-quota'
+import { classifyChatRequestFailure } from './native-chat/types'
 import { ChatKeyDisabledError, chatKeyDisabledMessage } from './new-api-client'
 import { unsentRequestFailure } from './relay-line-fetch'
 import { reportRelayAnswer, reportRelayDispatch } from './relay-request-id'
@@ -237,12 +238,14 @@ type ActiveRequest = {
 class StreamFailure extends Error {
   readonly code: AiChatStreamErrorCode
   readonly quota: AiRequestQuota | null
+  readonly modelRefused: boolean
 
-  constructor(code: AiChatStreamErrorCode, message: string, quota: AiRequestQuota | null = null) {
+  constructor(code: AiChatStreamErrorCode, message: string, quota: AiRequestQuota | null = null, modelRefused = false) {
     super(message)
     this.name = 'StreamFailure'
     this.code = code
     this.quota = quota
+    this.modelRefused = modelRefused
   }
 }
 
@@ -424,8 +427,11 @@ const rejectedRequestMessages: readonly { test: RegExp; message: string }[] = [
     test: /content_policy_violation|content[_ ]policy|safety system|content[_ ]filter|content_management|sensitive[_ ]words?|敏感词|内容[^。]{0,8}(?:审核|违规|不合规)/i,
     message: '本次内容未通过 AI 服务的安全审核，未返回回复。请调整表述后重新发送；如持续被拦截，请更换模型。',
   },
-  { test: /model_not_found|\bmodel\b[^.。]{0,80}(?:does not exist|not found)|模型[^。]{0,20}不存在/i, message: SAFE_ERROR_MESSAGES['model-unavailable'] },
 ]
+
+// 型号可能带小数点。只认紧跟在「模型」后的型号，不能把下一句话里找不到的文件也算进去。
+const modelNotFound = /\bmodel_not_found\b|\bmodel\s+(?:["'`]?[\w./:-]{1,128}["'`]?\s+)?(?:does not exist|not found)\b|模型\s*(?:[「“"'`]?[\w./:-]{1,128}[」”"'`]?\s*)?不存在/i
+const modelDenied = /无权(?:限)?(?:访问|使用)(?:该|此|这个|所选)?模型|(?:(?:no permission|not authorized|not allowed) to (?:access|use)|no access to) (?:the |this )?model\b|\bmodel_access_denied\b/i
 
 /** new-api 在所选分组下这个型号没有可用渠道时回 JSON 503「当前分组 x 下对于模型 y 无可用渠道」。 */
 const noChannelPattern = /无可用(?:的)?渠道|no available channel/i
@@ -440,7 +446,7 @@ function safeHttpFailure(status: number, headers: Headers, payload: unknown, bac
   const detail = extractRelayErrorDetail(payload)
   const json = isJsonContentType(headers.get('content-type'))
   if (status === 503 && json && noChannelPattern.test(detail)) {
-    return new StreamFailure('upstream-http-error', '所选分组下的该模型暂不可用。请更换模型或分组后重新发送；如问题持续，请联系客服。')
+    return new StreamFailure('upstream-http-error', '所选分组下的该模型暂不可用。请更换模型或分组后重新发送；如问题持续，请联系客服。', null, true)
   }
   if (isServiceUnavailableResponse({ status, json, headers })) {
     return new StreamFailure('service-unavailable', SAFE_ERROR_MESSAGES['service-unavailable'])
@@ -448,7 +454,10 @@ function safeHttpFailure(status: number, headers: Headers, payload: unknown, bac
   const quota = resolveAiRequestQuota(status, payload, backend)
   if (quota) return new StreamFailure('upstream-http-error', quota.message, quota.kind)
   if (status === 401 || status === 403) {
-    return new StreamFailure('upstream-http-error', '当前密钥无权使用所选模型或分组')
+    // IP 限制也会回 JSON 403。只有明确拒绝这个型号或分组，才让 Bot 暂停并请客户更换模型。
+    const refused = status === 403 && json && (modelNotFound.test(detail) || modelDenied.test(detail)
+      || classifyChatRequestFailure(status, detail)?.code === 'MODEL_UNAVAILABLE')
+    return new StreamFailure('upstream-http-error', '当前密钥无权使用所选模型或分组', null, refused)
   }
   if (status === 429) {
     return new StreamFailure('upstream-http-error', '请求过于频繁，请稍后重试')
@@ -456,6 +465,7 @@ function safeHttpFailure(status: number, headers: Headers, payload: unknown, bac
   if (status === 400 || status === 404) {
     const rejected = rejectedRequestMessages.find((entry) => entry.test.test(detail))
     if (rejected) return new StreamFailure('upstream-http-error', rejected.message)
+    if (modelNotFound.test(detail)) return new StreamFailure('upstream-http-error', SAFE_ERROR_MESSAGES['model-unavailable'], null, true)
   }
   if (status === 400) {
     return new StreamFailure('upstream-http-error', 'AI 服务未接受本次请求（HTTP 400）。请更换模型，或将参数恢复默认后重试；如问题持续，请联系客服。')
@@ -1065,7 +1075,6 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
     let timedOut: 'connection-timeout' | StreamTimeoutCode | null = null
     let stageTimer: unknown | null = null
     let answered = false
-    let modelRefused = false
     function stopFor(code: 'connection-timeout' | StreamTimeoutCode): void {
       if (timedOut || controller.signal.aborted) return
       timedOut = code
@@ -1142,12 +1151,8 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
       }
       if (!response.ok) {
         const payload = await readBoundedErrorPayload(response, limits.errorBytes)
-        const json = isJsonContentType(response.headers.get('content-type'))
-        const noChannel = json && response.status === 503 && noChannelPattern.test(extractRelayErrorDetail(payload))
-        answered = REFUSAL_STATUSES.has(response.status) || noChannel
         const failure = safeHttpFailure(response.status, response.headers, payload, options.backend)
-        // 防护层的验证页也是 403，但不是 JSON。余额不够、密钥失效（401，下一次会换一把新的）由 quota 说明，不是型号的事。
-        modelRefused = noChannel || (json && response.status === 403 && !failure.quota)
+        answered = REFUSAL_STATUSES.has(response.status) || (response.status === 503 && failure.modelRefused)
         throw failure
       }
       const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
@@ -1204,7 +1209,7 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
       // 这条路径从不交回半截结果，所以只用「什么都没拿到」那一句。
       if (timedOut) throw new AiChatOnceError(SAFE_ERROR_MESSAGES[timedOut], timedOut, answered, null)
       if (error instanceof AiAnswerCutOffError) throw error
-      if (error instanceof StreamFailure) throw new AiChatOnceError(error.message, error.code, answered, error.quota, modelRefused)
+      if (error instanceof StreamFailure) throw new AiChatOnceError(error.message, error.code, answered, error.quota, error.modelRefused)
       if (input.signal?.aborted || controller.signal.aborted) throw new Error('已取消')
       const failure = connectionFailure(error)
       throw new AiChatOnceError(failure.message, failure.code, answered, null)

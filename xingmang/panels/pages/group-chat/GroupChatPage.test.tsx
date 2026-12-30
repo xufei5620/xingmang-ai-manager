@@ -27,6 +27,24 @@ function card(html: string, name: string): string {
 }
 
 describe('GroupChatPage', () => {
+  it.each(['versions', 'answers'] as const)('keeps the unconfirmed send warning beside a stopped reply in %s', (presentation) => {
+    const { groups: [group], ...rest } = groupChatFixtures.done
+    const failure = { code: 'SEND_UNCONFIRMED', customerMessage: '上次发送未确认，可能已扣费。继续会带上原话和附件，可能重复发送，请先核对内容和用量', retryable: false }
+    const [first, second, third] = group.members
+    const stopped = { ...first, state: 'stopped' as const, hasProgress: true, stopUnconfirmed: false, failure }
+    const withoutVersion = { ...second, state: 'stopped' as const, versions: [], currentVersion: null, hasProgress: true, stopUnconfirmed: false, failure }
+    const confirmed = { ...third, state: 'stopped' as const, failure: null }
+    const html = draw({ ...rest, groups: [{ ...group, presentation, members: [stopped, withoutVersion, confirmed] }] })
+    const [, one, two, three] = html.split('data-provider="')
+    for (const reply of [one, two]) {
+      expect(reply).toContain('已停止')
+      expect(reply).toContain(failure.customerMessage)
+      expect(reply).toContain('>继续</button>')
+    }
+    expect(three).toContain('已停止')
+    expect(three).not.toContain(failure.customerMessage)
+  })
+
   it.each(['versions', 'answers'] as const)('offers recharge only to members with a balance failure in %s and keeps manual recovery', (presentation) => {
     const { groups: [group], ...rest } = groupChatFixtures.done
     const [first, second, third] = group.members

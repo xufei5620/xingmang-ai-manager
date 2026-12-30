@@ -84,6 +84,22 @@ describe('automations page', () => {
     expect(missing).not.toContain('>已暂停</button>')
   })
 
+  it('shows the model reason on the paused task and its run without suggesting a change for a network failure', () => {
+    const task = { ...sampleOverview.tasks[0], enabled: true, attentionRunId: 'r', pause: { id: 'p', reason: 'failed-repeatedly' } } as const
+    const run = {
+      ...sampleOverview.runs[0], taskId: task.taskId, runId: 'r', trigger: 'schedule', status: 'paused',
+      failureReason: 'model-unavailable', pauseReason: 'failed-repeatedly', resume: 'continue',
+    } as const
+    const overview = { ...sampleOverview, tasks: [task], runs: [run] }
+    const html = render({ overview })
+    expect(html.split('</article>')[0]).toContain('>这个模型暂时用不了，换一个模型试试<')
+    expect(html).toContain('>连续 3 次未完成，已暂停。这个模型暂时用不了，换一个模型试试<')
+    expect(html).toContain('继续计划')
+    const network = render({ overview: { ...overview, runs: [{ ...run, failureReason: 'network' }] } })
+    expect(network).toContain('连续 3 次未完成，已暂停')
+    expect(network).not.toContain('换一个模型')
+  })
+
   it('shows the next run only for the active schedule alongside a paused one', () => {
     const task = sampleOverview.tasks[0]
     const html = render({ overview: { ...emptyOverview, tasks: [

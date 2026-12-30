@@ -601,6 +601,29 @@ export default function register({ check, open, visit }) {
     }
   }))
 
+  check('a model failure that pauses a schedule stays readable at the smallest window size', (shared) => withHost(shared, async (page, entry) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.evaluate(async () => {
+      const { sampleOverview } = await import('/xingmang/panels/fixtures/automations.ts')
+      const task = { ...sampleOverview.tasks[0], enabled: true, attentionRunId: 'last', pause: { id: 'hold', reason: 'failed-repeatedly' } }
+      const run = {
+        ...sampleOverview.runs[0], taskId: task.taskId, runId: 'last', trigger: 'schedule', status: 'paused',
+        pauseReason: 'failed-repeatedly', failureReason: 'model-unavailable', resume: 'continue',
+      }
+      window.xingmangUi.domains.forSession(1).automations.getOverview = async () => ({
+        ok: true, data: { ...sampleOverview, tasks: [task], runs: [run] },
+      })
+    })
+    await entry.click()
+    await page.locator('.automations-card').waitFor()
+    const hint = '这个模型暂时用不了，换一个模型试试'
+    assert.ok((await page.locator('.automations-card').innerText()).includes(hint))
+    const state = page.locator('.automations-run-state span span')
+    assert.equal(await state.innerText(), `连续 3 次未完成，已暂停。${hint}`)
+    assert.equal(await state.evaluate((node) => node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight), true)
+    assert.deepEqual(await page.locator('.automations-run').getByRole('button').allInnerTexts(), ['继续'])
+  }))
+
   check('resuming a paused schedule never retries its unconfirmed run', (shared) => withHost(shared, async (page, entry) => {
     await page.setViewportSize({ width: 960, height: 560 })
     await page.evaluate(async () => {
