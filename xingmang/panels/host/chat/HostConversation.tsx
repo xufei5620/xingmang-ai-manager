@@ -5,7 +5,7 @@ import type { ConversationHeader } from '../../pages/conversation/ConversationFr
 import { ConversationPage } from '../../pages/conversation/ConversationPage'
 import { useSubmitOnce } from '../../ui/use-submit-once'
 import { useLatestRequest } from '../latest-request'
-import { canHoldQuestion, isMissingImage, retryImageConflict, retryProvider, toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
+import { canHoldQuestion, isMissingImage, retryImageChoice, retryImageConflict, retryProvider, toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { modelReadStatus, unfinishedComposerProps, usedPercentOf } from './composer-props'
 import { describeMissing, missingChoiceHint } from './draft-extras'
 import { describeMissingProvider, toSelection } from './provider-options'
@@ -77,7 +77,16 @@ function ConversationVisit(props: HostConversationProps) {
   const provider = retryProvider(state.providers.find((candidate) => candidate.id === providerId) ?? describeMissingProvider(providerId), view)
   const models = modelReadStatus(state, provider, chat)
 
-  const missing = describeMissing(view?.missing ?? [])
+  const missing = view?.missing ?? []
+  const missingCount = missing.filter(extra => extra.kind === 'attachment').length
+  const imageChoice = view && retryImageChoice(view)
+  const otherMissing = imageChoice ? missing.filter(extra => extra.kind !== 'attachment' || extra.name !== '图片') : missing
+  const reminder = [
+    missingCount ? `还缺 ${missingCount} 个附件` : undefined,
+    describeMissing(otherMissing),
+    imageChoice && `原图没有保留文件名，用“${imageChoice.file.name}”补哪一张？`,
+  ].filter(Boolean).join('。')
+  const missingHint = imageChoice ? '请确认图片的位置，不补时可点“知道了”' : missingChoiceHint
   const retry = view?.outgoing && view.selectingRetry
   const imageConflict = view && retryImageConflict(view, provider)
   const replacement: 'none' | 'ready' | 'choose' | undefined = view?.outgoing?.refusedModel
@@ -150,12 +159,18 @@ function ConversationVisit(props: HostConversationProps) {
       composer={{
         ...unfinishedComposerProps,
         ...skillProps,
-        sendBlockedBy: view?.forking ? '正在新开对话，请稍候' : movingFolder ? '正在换到新文件夹' : models.block || retryHint || (missing ? missingChoiceHint : skillBlock),
+        sendBlockedBy: view?.forking ? '正在新开对话，请稍候' : movingFolder ? '正在换到新文件夹' : models.block || retryHint || (reminder ? missingHint : skillBlock),
         onReloadModels: view?.forking || movingFolder ? undefined : models.reload,
         openFeatures: props.openFeatures,
         provider,
         text: view?.text ?? '',
-        missing: missing === undefined ? undefined : { text: missing, onDismiss: () => chat.dismissMissing(id) },
+        missing: !reminder ? undefined : {
+          text: reminder,
+          choices: imageChoice?.positions.map(({ number, index }) => ({
+            label: `补第 ${number} 张图`, onChoose: () => chat.confirmRetryImage(id, imageChoice.file.attachmentId, index),
+          })),
+          onDismiss: () => chat.dismissMissing(id),
+        },
         attachments: (view?.attachments ?? []).map(toComposerAttachment),
         ...(state.acceptsAttachments ? { onUpload: () => void chat.addAttachments(id, 'dialog'), onPasteFiles: () => void chat.addAttachments(id, 'paste'), onDropFiles: (dropped) => void chat.addAttachments(id, dropped) } : {}),
         onRemoveAttachment: (attachmentId) => chat.removeAttachment(id, attachmentId),

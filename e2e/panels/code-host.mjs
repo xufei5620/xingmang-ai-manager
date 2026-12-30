@@ -520,6 +520,15 @@ export default function register({ check, open }) {
       } else {
         await task.getByRole('button', { name: '查看' }).waitFor()
         assert.match(await task.innerText(), /Claude Code/)
+        await task.getByRole('button', { name: '查看' }).click()
+        const composer = cell(page, 'chat-2').locator('textarea')
+        await composer.waitFor()
+        assert.equal(await composer.inputValue(), '改导航')
+        await composer.fill('改导航，保留原来的图标')
+        await tasks.click()
+        await task.getByRole('button', { name: '查看' }).click()
+        await composer.waitFor()
+        assert.equal(await composer.inputValue(), '改导航，保留原来的图标')
       }
       const saved = await page.evaluate(() => JSON.parse(sessionStorage.getItem('code-host-preview')))
       assert.equal(saved.projects[0].conversations.length, 2)

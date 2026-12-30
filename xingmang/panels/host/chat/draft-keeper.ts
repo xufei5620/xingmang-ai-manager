@@ -1,6 +1,6 @@
 import type { ChatDomainService, ChatDraft, ChatDraftsSnapshot } from '../../../core/index'
 import type { ChatSessionState, OpenConversation } from './chat-session'
-import { joinExtras, noExtras, sameExtras, toExtras, type DraftExtras } from './draft-extras'
+import { joinExtras, needsImageConfirmation, noExtras, sameExtras, toExtras, type DraftExtras } from './draft-extras'
 
 type Words = Omit<ChatDraft, 'conversationId'> & { readonly homeFolderId?: string }
 type SplitDrafts = (source: OpenConversation, target: OpenConversation) => { left: OpenConversation; next: OpenConversation }
@@ -105,10 +105,26 @@ export function outgoingExtrasOf({ outgoing, outgoingAttachments = [], outgoingS
   return [...outgoingMissing, ...toExtras(outgoingAttachments, outgoingSkills)]
 }
 
+/** 部分补回时仍按原位置各记一个名字。同名不能去重，已确认的图片记新名字。 */
+function composerExtrasOf({ draftSlots, missing = noExtras, attachments, skills }: OpenConversation): DraftExtras {
+  if (!draftSlots) return joinExtras(missing, toExtras(attachments, skills))
+  const ordered = draftSlots.map(slot => slot.file ? toExtras([slot.file], [])[0] : slot.extra)
+  // 等客户指认的图片仍用原来的占位，不能同时把候选图也记成下一次必选的附件。
+  let pending = draftSlots.filter(needsImageConfirmation).length
+  const added = attachments.filter(file => {
+    if (draftSlots.some(slot => slot.file === file)) return false
+    if (file.kind !== 'image' || !pending) return true
+    pending -= 1
+    return false
+  })
+  const others = missing.filter(extra => !draftSlots.some(slot => slot.extra === extra))
+  return [...ordered, ...joinExtras(others, toExtras(added, skills))]
+}
+
 /** 说不准发没发出去的那一句单独记，下次打开先对一遍记录。占用挡下的那句另存，其他没发出的字放回输入框。 */
 function wordsOf(view: OpenConversation): Words {
-  const { text, attachments, skills, missing = noExtras, outgoing, outgoingRepeats, forkDraft, choice, retryChoice, heldQuestions } = view
-  const extras = joinExtras(missing, toExtras(attachments, skills))
+  const { text, outgoing, outgoingRepeats, forkDraft, choice, retryChoice, heldQuestions } = view
+  const extras = composerExtrasOf(view)
   const held = heldQuestions?.length ? { heldQuestions } : {}
   const forkDraftChoice = forkDraft && text.trim() ? choice : undefined
   const typed = { ...toWords(text, extras), ...held, ...(outgoing && forkDraftChoice && { forkDraftChoice }) }

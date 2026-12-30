@@ -132,10 +132,15 @@ function createPendingWork() {
   }
 }
 
+// HostApp 为每次登录创建一份 coding 接口。换页只交接尚未填过的任务编号，
+// 文字始终取自当前工作区，换账号、退出后不沿用上一次登录的指派。
+const pendingDrafts = new WeakMap<CodingApi, Map<string, symbol>>()
+
 interface Connection {
   readonly api: CodingApi
-  /** 指派时要写进输入框的那句话，对话打开了才写得进去。只写不发，切走以后也留着，等客户打开那段对话。 */
-  readonly drafts: Map<string, string>
+  readonly drafts: Map<string, symbol>
+  /** 指派回执可能早于工作区通知。重新进来后只认主程序清单里的绑定。 */
+  readonly assigned: Map<string, string>
   pending: ReturnType<typeof createPendingWork>
 }
 
@@ -225,11 +230,27 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     store.setState((current) => ({ ...current, opened: Object.fromEntries(Object.entries(current.opened).filter(([id, { status }]) => status !== 'opening' || !opening.has(id))) }))
   }
 
+  function fillTaskDraft(current: Connection, conversationId: string) {
+    if (!current.drafts.size) return
+    const taskId = current.assigned.get(conversationId)
+    const task = store.getState().snapshot.tasks.find(item => item.conversationId === conversationId || (!item.conversationId && item.taskId === taskId))
+    if (!task || !current.drafts.delete(task.taskId)) return
+    current.assigned.delete(conversationId)
+    // 先打开、先打了字或已经发过的，不用迟到的回执覆盖，也不在下次打开时再填。
+    const view = chat.getState().conversations[conversationId]
+    if (!view || view.text || view.attachments?.length || view.skills?.length || view.missing?.length || view.outgoing || view.detail?.messages.length) return
+    chat.setText(conversationId, task.title)
+  }
+
   /** 读内容之前先请主程序把这段对话接回来。几处同时要，只接一次。 */
   function prepare(projectId: string, conversationId: string): Promise<boolean> {
     if (!connection) return Promise.resolve(false)
-    if (store.getState().opened[conversationId]?.status === 'ready') return Promise.resolve(true)
-    const { pending: started, drafts } = connection
+    const current = connection
+    if (store.getState().opened[conversationId]?.status === 'ready') {
+      fillTaskDraft(current, conversationId)
+      return Promise.resolve(true)
+    }
+    const { pending: started } = current
     const { opening } = started
     const known = opening.get(conversationId)
     if (known) return known
@@ -243,9 +264,7 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
         return false
       }
       chat.open(conversationId)
-      const draft = drafts.get(conversationId)
-      drafts.delete(conversationId)
-      if (draft !== undefined) chat.setText(conversationId, draft)
+      fillTaskDraft(current, conversationId)
       return true
     }).finally(() => {
       if (opening.get(conversationId) === run) opening.delete(conversationId)
@@ -369,7 +388,9 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
     /** 接上这一次登录的接口。同一个人重新登录会再来一次，已经打开的不动。 */
     connect(next: CodingApi): () => void {
       folders.reset()
-      const started: Connection = { api: next, drafts: new Map(), pending: createPendingWork() }
+      const drafts = pendingDrafts.get(next) ?? new Map<string, symbol>()
+      pendingDrafts.set(next, drafts)
+      const started: Connection = { api: next, drafts, assigned: new Map(), pending: createPendingWork() }
       connection = started
       const unsubscribe = next.subscribe(({ snapshot }) => {
         if (started !== connection) return
@@ -489,11 +510,16 @@ export function createCodeSession({ chat, now, notify, setTimer }: CodeSessionOp
       if (!current || task?.state !== 'todo' || task.assigningTo) return undefined
       // 从菜单点下到草稿打开，离开任务页再回来也算同一次。
       const result = await assignments.run<{ ok: true; projectId: string }>(taskId, async () => {
-        const reply = await current.api.assignTask({ taskId, providerId })
+        // 主程序可能先把已绑定的对话通知给新页面，随后才把指派结果交回旧页面。
+        const attempt = Symbol()
+        current.drafts.set(taskId, attempt)
+        const reply = await ask(coding => coding.assignTask({ taskId, providerId }))
+        // 旧页面迟到的失败不能撤掉重新指派的那一次。
+        if (!reply.ok && current.drafts.get(taskId) === attempt) current.drafts.delete(taskId)
         if (current !== connection || !reply.ok && reply.error.code === 'ACCOUNT_SWITCHED') return { ok: false, canceled: true }
         if (!reply.ok) return { ok: false, message: reply.error.customerMessage }
         const { projectId, conversationId } = reply.data
-        current.drafts.set(conversationId, task.title)
+        if (current.drafts.get(taskId) === attempt) current.assigned.set(conversationId, taskId)
         show(projectId, conversationId)
         await prepare(projectId, conversationId)
         return current === connection ? { ok: true, projectId } : { ok: false, canceled: true }

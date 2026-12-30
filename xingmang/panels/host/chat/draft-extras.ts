@@ -3,6 +3,17 @@ import type { ChatDraftExtra, ChatMessageAttachmentInput, SkillForChat } from '.
 /** 跟着一段字选好的附件、技能、文件夹。字会替客户留着，这些留不住，只能说清少了哪几样。 */
 export type DraftExtras = ReadonlyArray<ChatDraftExtra>
 
+export interface DraftAttachmentSlot {
+  readonly extra: ChatDraftExtra
+  readonly image: boolean
+  readonly file?: ChatMessageAttachmentInput
+}
+
+/** 历史只写着“图片”时，不能靠文件名替客户决定补哪张。 */
+export function needsImageConfirmation(slot: DraftAttachmentSlot): boolean {
+  return slot.image && slot.extra.name === '图片' && !slot.file
+}
+
 export const noExtras: DraftExtras = []
 export const missingChoiceHint = '请先重新选择，不需要时可点“知道了”'
 

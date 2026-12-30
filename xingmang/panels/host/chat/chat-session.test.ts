@@ -1662,6 +1662,153 @@ describe('words that were not sent', () => {
       expect(again.view(id)).toMatchObject({ text: '下一句', missing: [skill] })
     })
 
+    function withAttachedQuestion(id: string, status: 'failed' | 'stopped') {
+      return createFakeConversation(id, { messages: [
+        {
+          ...createFakeMessage('q', 'turn-1', 'user', '原来的问题'),
+          attachments: [{ attachmentId: 'expired', name: file.name, kind: 'text', sizeBytes: 1 }], skillIds: [skill.name],
+        },
+        { ...createFakeMessage('a', 'turn-1', 'assistant', ''), status, hasProgress: false },
+      ] })
+    }
+
+    it('keeps a failed retry blocked until its named file is selected again', async () => {
+      const id = 'talk-2'
+      const { session, stored, view, handed, sent } = await openWithChoices()
+      stored.set(id, withAttachedQuestion(id, 'failed'))
+      session.open(id)
+      await settle()
+      session.retry(id, 'turn-1')
+      expect(view(id)).toMatchObject({ text: '原来的问题', attachments: [], skills: [{ id: skill.name }], missing: [file] })
+      expect(handed.at(-1)).toEqual({ conversationId: id, text: '原来的问题', extras: [file, skill] })
+      session.send(id)
+      expect(sent).toEqual([])
+      await session.addAttachments(id, 'dialog')
+      session.send(id)
+      expect(sent).toHaveLength(1)
+      expect(sent[0]).toMatchObject({ text: '原来的问题', attachments: [{ attachmentId: 'a1' }], skillIds: [skill.name] })
+    })
+
+    it('keeps both positions of a partly restored same-name pair across restarts', async () => {
+      const id = 'talk-2'
+      const original = withAttachedQuestion(id, 'failed')
+      const first = original.messages[0]
+      const attachment = first.attachments![0]
+      const before = await openWithChoices()
+      before.stored.set(id, { ...original, messages: [{ ...first, skillIds: [], attachments: [attachment, { ...attachment, attachmentId: 'another' }] }] })
+      before.session.open(id)
+      await settle()
+      before.session.retry(id, 'turn-1')
+      await before.session.addAttachments(id, 'dialog')
+      expect(before.view(id)?.missing).toEqual([file])
+      const saved = before.handed.at(-1)!
+      expect(saved.extras).toEqual([file, file])
+      const after = await openWithChoices([saved])
+      after.stored.set(id, original)
+      after.session.open(id)
+      await settle()
+      await after.session.addAttachments(id, 'dialog')
+      after.session.send(id)
+      expect(after.sent).toEqual([])
+      expect(after.view(id)?.missing).toEqual([file])
+      after.session.removeAttachment(id, 'a1')
+      expect(after.view(id)?.missing).toEqual([file, file])
+    })
+
+    it('keeps the original image positions on disk when only the first one has been restored', async () => {
+      const id = 'talk-2'
+      const one = { attachmentId: 'new', kind: 'image', name: '图表.png', sizeBytes: 10 } as const
+      const { session, stored, handed } = await openWithDrafts([], {
+        selectAttachments: async () => uiOk({ canceled: false, added: [one], limits: createFakeCatalog([]).attachmentLimits }),
+      })
+      stored.set(id, createFakeConversation(id, { messages: [{
+        ...createFakeMessage('q', 'turn-1', 'user', '对比图片'),
+        attachments: [{ ...one, attachmentId: 'old' }, { ...one, attachmentId: 'history:q:2', name: '图片' }],
+      }] }))
+      session.open(id)
+      await settle()
+      session.retry(id, 'turn-1')
+      await session.addAttachments(id, 'dialog')
+      expect(handed.at(-1)?.extras).toEqual([{ kind: 'attachment', name: one.name }, { kind: 'attachment', name: '图片' }])
+    })
+
+    it('does not turn a picture awaiting confirmation into a second required file on restart', async () => {
+      const id = 'talk-2'
+      const chosen = { attachmentId: 'new', kind: 'image', name: '订单.png', sizeBytes: 10 } as const
+      const chat: Partial<ChatBridgeService> = {
+        selectAttachments: async () => uiOk({ canceled: false, added: [chosen], limits: createFakeCatalog([]).attachmentLimits }),
+      }
+      const original = createFakeConversation(id, { messages: [{
+        ...createFakeMessage('q', 'turn-1', 'user', '看图'),
+        attachments: [{ ...chosen, attachmentId: 'history:q:1', name: '图片' }],
+      }] })
+      const before = await openWithDrafts([], chat)
+      before.stored.set(id, original)
+      before.session.open(id)
+      await settle()
+      before.session.retry(id, 'turn-1')
+      await before.session.addAttachments(id, 'dialog')
+      const saved = before.handed.at(-1)!
+      expect(saved.extras).toEqual([{ kind: 'attachment', name: '图片' }])
+      const after = await openWithDrafts([saved], chat)
+      after.stored.set(id, original)
+      after.session.open(id)
+      await settle()
+      await after.session.addAttachments(id, 'dialog')
+      after.session.confirmRetryImage(id, chosen.attachmentId, 0)
+      expect(after.handed.at(-1)?.extras).toEqual([{ kind: 'attachment', name: chosen.name }])
+      after.session.send(id)
+      expect(after.sent[0].attachments).toEqual([chosen])
+    })
+
+    it('keeps a stopped retry blocked through editing and restart until explicitly dismissed', async () => {
+      const id = 'talk-2'
+      const original = withAttachedQuestion(id, 'stopped')
+      const before = await openWithChoices()
+      before.stored.set(id, original)
+      before.session.open(id)
+      await settle()
+      before.session.retry(id, 'turn-1')
+      before.session.setText(id, '')
+      before.session.setText(id, '改过的问题')
+      before.session.send(id)
+      expect(before.sent).toEqual([])
+      const { session, stored, view, sent } = await openWithChoices([before.handed.at(-1)!])
+      stored.set(id, original)
+      session.open(id)
+      await settle()
+      expect(view(id)).toMatchObject({ text: '改过的问题', missing: [file, skill] })
+      session.send(id)
+      expect(sent).toEqual([])
+      session.dismissMissing(id)
+      session.send(id)
+      expect(sent.map(input => input.text)).toEqual(['改过的问题'])
+      expect(sent[0].attachments).toBeUndefined()
+    })
+
+    it.each(['words', 'whitespace', 'attachment', 'skill', 'reminder'])('keeps the next draft separate when retrying with existing %s', async existing => {
+      const id = 'talk-2'
+      const { session, stored, view, notes, sent } = await openWithChoices(existing === 'reminder' ? [{ conversationId: id, text: '', extras: [file] }] : [])
+      stored.set(id, withAttachedQuestion(id, 'failed'))
+      session.open(id)
+      await settle()
+      if (existing === 'words') session.setText(id, '下一句')
+      if (existing === 'whitespace') session.setText(id, '  ')
+      if (existing === 'attachment') await session.addAttachments(id, 'dialog')
+      if (existing === 'skill') session.toggleSkill(id, skill.name)
+      const draft = view(id)
+      session.retry(id, 'turn-1')
+      expect(view(id)).toEqual(draft)
+      expect(notes.at(-1)).toContain('草稿')
+      expect(sent).toEqual([])
+      if (existing === 'words') {
+        session.send(id)
+        expect(sent[0].text).toBe('下一句')
+        expect(sent[0].skillIds).toBeUndefined()
+        expect(sent[0].attachments).toBeUndefined()
+      }
+    })
+
     it('never resends a restored message without the missing file', async () => {
       const { session, stored, sent, view } = await openWithChoices([
         { conversationId: 'talk-2', text: '', unconfirmedText: '看看', unconfirmedExtras: [file] },
@@ -4127,6 +4274,134 @@ describe('attachments', () => {
     expect(sent).toEqual([])
     expect(view('talk-2')?.text).toBe('看图')
     expect(notes).toEqual(['请重新添加附件后再发送'])
+  })
+
+  it('does not let an unrelated file or one screenshot stand in for two on retry', async () => {
+    const id = 'talk-2'
+    const other = { ...picture, attachmentId: 'other', name: '另一张.png' }
+    const second = { ...picture, attachmentId: 'second' }
+    const picks = [[other], [picture], [second]]
+    const { session, stored, sent, view } = await openWithPicture({
+      selectAttachments: async () => uiOk({ canceled: false, added: picks.shift() ?? [], limits }),
+    })
+    stored.set(id, createFakeConversation(id, { messages: [{
+      ...createFakeMessage('q', 'turn-1', 'user', '对比两张截图'),
+      attachments: ['old-1', 'old-2'].map(attachmentId => ({ ...picture, attachmentId })),
+    }] }))
+    session.open(id)
+    await settle()
+    session.retry(id, 'turn-1')
+    await session.addAttachments(id, 'dialog')
+    session.send(id)
+    expect(sent).toEqual([])
+    session.removeAttachment(id, other.attachmentId)
+    await session.addAttachments(id, 'paste')
+    session.send(id)
+    expect(sent).toEqual([])
+    expect(view(id)?.missing).toContainEqual({ kind: 'attachment', name: picture.name })
+    await session.addAttachments(id, 'paste')
+    session.send(id)
+    expect(sent[0]).toMatchObject({ text: '对比两张截图', attachments: [picture, second] })
+  })
+
+  async function retryPictures(names: string[], picks: NonNullable<ChatSendMessageInput['attachments']>[], providerId: 'codex' | 'claude' = 'codex') {
+    const id = 'talk-2'
+    const opened = await openWithPicture({
+      selectAttachments: async () => uiOk({ canceled: false, added: picks.shift() ?? [], limits }),
+    })
+    opened.stored.set(id, createFakeConversation(id, { providerId, messages: [{
+      ...createFakeMessage('q', 'turn-1', 'user', '对比原图'),
+      attachments: names.map((name, index) => ({ ...picture, name, attachmentId: 'history:q:' + (index + 1) })),
+    }] }))
+    opened.session.open(id)
+    await settle()
+    opened.session.retry(id, 'turn-1')
+    return { ...opened, id }
+  }
+
+  it.each(['codex', 'claude'] as const)('checks the files still in the composer after removing a partial retry for %s', async provider => {
+    const first = { ...picture, name: '甲.png' }
+    const second = { ...picture, name: '乙.png', attachmentId: 'second' }
+    const { session, id, view, sent } = await retryPictures([first.name, second.name], [[first], [second], [first]], provider)
+    await session.addAttachments(id, 'dialog')
+    session.removeAttachment(id, first.attachmentId)
+    expect(view(id)?.missing?.map(item => item.name)).toEqual([first.name, second.name])
+    await session.addAttachments(id, 'dialog')
+    session.send(id)
+    expect(sent).toEqual([])
+    expect(view(id)?.missing).toEqual([{ kind: 'attachment', name: first.name }])
+    await session.addAttachments(id, 'dialog')
+    session.send(id)
+    expect(sent).toHaveLength(1)
+    expect(sent[0].attachments).toEqual([first, second])
+  })
+
+  it('blocks again after removing one of two matching screenshots until explicitly dismissed', async () => {
+    const second = { ...picture, attachmentId: 'second' }
+    const { session, id, view, sent } = await retryPictures([picture.name, picture.name], [[picture, second]])
+    await session.addAttachments(id, 'dialog')
+    expect(view(id)?.missing ?? []).toEqual([])
+    session.removeAttachment(id, picture.attachmentId)
+    session.send(id)
+    expect(sent).toEqual([])
+    expect(view(id)?.missing).toEqual([{ kind: 'attachment', name: picture.name }])
+    session.dismissMissing(id)
+    session.send(id)
+    expect(sent[0].attachments).toEqual([second])
+  })
+
+  it.each(['dialog', 'paste'] as const)('confirms a history image by its position using the existing %s selection once', async source => {
+    const { session, id, view, sent } = await retryPictures(['图片'], [[picture]])
+    await session.addAttachments(id, source)
+    session.send(id)
+    expect(sent).toEqual([])
+    expect(view(id)?.missing).toEqual([{ kind: 'attachment', name: '图片' }])
+    session.confirmRetryImage(id, picture.attachmentId, 0)
+    session.send(id)
+    expect(sent).toHaveLength(1)
+    expect(sent[0].attachments).toEqual([picture])
+  })
+
+  it('never reuses an image for two positions, a removed choice or a named file', async () => {
+    const named = { ...picture, name: '甲.png', attachmentId: 'named' }
+    const other = { ...picture, attachmentId: 'other' }
+    const text = { ...picture, kind: 'text' as const, attachmentId: 'text', name: '记录.txt' }
+    const { session, id, sent, view } = await retryPictures(['图片', named.name, '图片'], [[named, text, picture], [other]])
+    await session.addAttachments(id, 'dialog')
+    session.confirmRetryImage(id, named.attachmentId, 0)
+    session.confirmRetryImage(id, text.attachmentId, 0)
+    session.confirmRetryImage(id, picture.attachmentId, 1)
+    expect(view(id)?.missing).toHaveLength(2)
+    session.removeAttachment(id, text.attachmentId)
+    session.confirmRetryImage(id, picture.attachmentId, 2)
+    session.confirmRetryImage(id, picture.attachmentId, 0)
+    expect(view(id)?.missing).toHaveLength(1)
+    await session.addAttachments(id, 'paste')
+    session.confirmRetryImage(id, other.attachmentId, 0)
+    expect(view(id)?.attachments).toEqual([other, named, picture])
+    session.removeAttachment(id, other.attachmentId)
+    session.confirmRetryImage(id, other.attachmentId, 0)
+    session.send(id)
+    expect(sent).toEqual([])
+    expect(view(id)?.missing).toHaveLength(1)
+  })
+
+  it('does not adopt a pending file selection for the next draft when retrying', async () => {
+    const id = 'talk-2'
+    let choose!: () => void
+    const { session, stored, view, sent } = await openWithPicture({
+      selectAttachments: () => new Promise(resolve => { choose = () => resolve(uiOk({ canceled: false, added: [picture], limits })) }),
+    })
+    stored.set(id, createFakeConversation(id, { messages: [{ ...createFakeMessage('q', 'turn-1', 'user', '看图'), attachments: [picture] }] }))
+    session.open(id)
+    await settle()
+    const adding = session.addAttachments(id, 'dialog')
+    session.retry(id, 'turn-1')
+    choose()
+    await adding
+    session.send(id)
+    expect(sent).toEqual([])
+    expect(view(id)).toMatchObject({ text: '', attachments: [picture] })
   })
 
   it('drops files chosen for somebody who has signed out meanwhile', async () => {
