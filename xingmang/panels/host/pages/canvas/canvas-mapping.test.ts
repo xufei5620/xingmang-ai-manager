@@ -30,6 +30,16 @@ describe('canvas mapping', () => {
     }
   })
 
+  it('keeps the charge check instructions on a picture that could not be saved or recovered', () => {
+    const customerMessage = '没找到图，扣费还没确认。请稍后再查，或到用量明细核对。'
+    const output: CanvasOutput = { outputId: 'lost', status: 'unconfirmed', charge: 'unknown', customerMessage }
+    expect(toGenerationOutput(output, () => undefined)).toEqual({ id: 'lost', status: 'unconfirmed', message: customerMessage })
+    expect(toNodeResult(output)).toMatchObject({ state: 'unconfirmed', failureMessage: customerMessage })
+    const waiting = { ...output, charge: undefined }
+    expect(toGenerationOutput(waiting, () => undefined)).toEqual({ id: 'lost', status: 'unconfirmed' })
+    expect(toNodeResult(waiting).failureMessage).toBeUndefined()
+  })
+
   it('never claims something was not charged unless the main process said so', () => {
     const output = (change: Partial<CanvasOutput>): CanvasOutput => ({ outputId: 'o', status: 'failed', ...change })
     expect(toNodeResult(output({}))).toEqual({ state: 'failed', charge: 'unknown' })
@@ -110,6 +120,33 @@ describe('canvas mapping', () => {
     expect(main).toMatchObject({ id: 'main', output: { id: 't5', status: 'done' }, earlierIds: ['t1', 't3'] })
     expect(poster).toEqual({ id: 'poster' })
     expect(toKitItems([kit('t1', 'unconfirmed')], 'cup', () => undefined)[0]).toEqual({ id: 'main', output: { id: 't1', status: 'unconfirmed' } })
+  })
+
+  it('keeps checked receipts in the original product and slot and never offers a second check for them', () => {
+    const kit = (id: string, output: Partial<CanvasOutput>, product = 'cup') => turn(id, {
+      place: 'kit', referenceAssetIds: [product], outputs: [{ outputId: id, status: 'failed', kitItem: 'main', ...output }],
+    })
+    const turns = [
+      kit('t1', { charge: 'charged' }),
+      kit('t2', { charge: 'not-charged' }),
+      kit('t3', { charge: 'refunded' }),
+      kit('t4', { charge: 'not-charged', chargeChecked: true }),
+      kit('t5', { status: 'unconfirmed' }),
+      kit('t6', { status: 'unsaved' }),
+      kit('t7', { charge: 'charged' }, 'shoe'),
+      kit('t8', { status: 'done', assetId: 'new' }),
+    ]
+    const [main, poster] = toKitItems(turns, 'cup', (id) => id)
+    expect(main.output).toEqual({ id: 't8', status: 'done', url: 'new' })
+    expect(main.earlierIds).toEqual(['t5', 't6'])
+    expect(main.earlierAttempts).toMatchObject([
+      { id: 't1', attempt: 1, charge: 'charged' },
+      { id: 't3', attempt: 3, charge: 'refunded' },
+      { id: 't4', attempt: 4, charge: 'not-charged' },
+      { id: 't5', attempt: 5, status: 'unconfirmed' },
+      { id: 't6', attempt: 6, status: 'unsaved' },
+    ])
+    expect(poster).toEqual({ id: 'poster' })
   })
 
   it('hands the board the very same nodes until something about them changes', () => {

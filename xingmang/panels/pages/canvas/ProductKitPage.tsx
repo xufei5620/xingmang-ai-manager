@@ -7,8 +7,9 @@ import { ScrollArea } from '../../ui/ScrollArea'
 import { BlockNotice, ModelBar, SpendButton } from './GenerationControls'
 import { OutputTile } from './OutputTile'
 import { spendTitle } from './generation-options'
+import { pictureReceipt } from './picture-receipt'
 import { useSubmitOnce } from '../../ui/use-submit-once'
-import type { GenerationOptions, KitItem, KitItemId } from './types'
+import type { EarlierKitAttempt, GenerationOptions, KitItem, KitItemId } from './types'
 
 const kitKinds: ReadonlyArray<{ id: KitItemId; label: string; ratio: string }> = [
   { id: 'main', label: '主图', ratio: '1:1' },
@@ -30,7 +31,7 @@ interface ProductKitPageProps {
   onDownload(outputId: string): void
   onAddToBoard(): void
   onDownloadAll(): void
-  onCheck(outputId: string): void
+  onCheck(outputId: string, checkCharge?: true): void
 }
 
 function KitPicture({ title, url, onPick }: { title: string; url: string | undefined; onPick(): void }) {
@@ -40,6 +41,31 @@ function KitPicture({ title, url, onPick }: { title: string; url: string | undef
       <button type="button" title={url ? '更换' : '选择图片'} aria-label={`${url ? '更换' : '选择'}${title}`} onClick={onPick}>
         {url && <img src={url} alt="" />}<span><Icon name="image-plus" size={15} />{url ? '更换' : '选择图片'}</span>
       </button>
+    </div>
+  )
+}
+
+function EarlierPictures({ label, earlierIds = [], earlierAttempts, onCheck }: Pick<KitItem, 'earlierIds' | 'earlierAttempts'> & Pick<ProductKitPageProps, 'onCheck'> & { label: string }) {
+  const attempts: readonly EarlierKitAttempt[] = earlierAttempts ?? earlierIds.map((id, index) => ({ id, attempt: index + 1, status: 'unconfirmed' }))
+  if (!attempts.length) return null
+  return (
+    <div className="canvas-kit-earlier">
+      {earlierIds.length > 0 && <b>之前有 {earlierIds.length} 张没拿到</b>}
+      {attempts.map((item) => {
+        const title = `${label}第 ${item.attempt} 次`
+        const check = item.status === 'unconfirmed'
+        const action = check ? '查询结果' : '重新保存'
+        const detail = item.status === 'failed' ? pictureReceipt(item.charge, item.message)
+          : item.message ?? (check ? '可能已扣费，查询不会再扣' : '图片还没有存下来，重新保存不会再扣费')
+        return (
+          <div key={item.id}>
+            <span role="status"><b>{title}</b>　{detail}</span>
+            {item.status !== 'failed' && (
+              <Button small aria-label={`${title}，${action}`} onClick={() => onCheck(item.id, check ? true : undefined)}>{action}</Button>
+            )}
+          </div>
+        )
+      })}
     </div>
   )
 }
@@ -79,7 +105,7 @@ export function ProductKitPage({ productUrl, styleUrl, items, options, submittin
             </div>
             <div className="canvas-kit-results">
               {kitKinds.map(({ id, label }) => {
-                const { output, earlierIds = [] } = made.get(id) ?? {}
+                const { output, earlierIds, earlierAttempts } = made.get(id) ?? {}
                 if (!output) {
                   return (
                     <div key={id} className={`canvas-kit-slot ${id}`}>
@@ -105,10 +131,10 @@ export function ProductKitPage({ productUrl, styleUrl, items, options, submittin
                       editLabel={styleUrl ? '更换参考风格' : '更换商品图'}
                       onEditPrompt={() => onPickPicture(styleUrl ? 'style' : 'product')}
                       onRecharge={options.onRecharge}
-                      onCheck={() => onCheck(output.id)}
+                      onCheck={() => onCheck(output.id, output.status === 'unconfirmed' ? true : undefined)}
                     />
                     <span className="canvas-kit-label">{label}</span>
-                    {earlierIds.length > 0 && <span className="canvas-kit-earlier" role="status" title="可能已扣费，查询不会再扣">之前有 {earlierIds.length} 张没拿到<button type="button" onClick={() => earlierIds.forEach(onCheck)}>查询结果</button></span>}
+                    <EarlierPictures label={label} earlierIds={earlierIds} earlierAttempts={earlierAttempts} onCheck={onCheck} />
                   </div>
                 )
               })}

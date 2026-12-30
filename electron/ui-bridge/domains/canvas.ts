@@ -319,10 +319,11 @@ export const canvasDomain = defineUiDomain<CanvasDomainService>()({
     checkOutput: {
       log: 'normal',
       input(value) {
-        const input = requirePlainObject(value, ['turnId', 'outputId', 'projectId'], '生成')
+        const input = requirePlainObject(value, ['turnId', 'outputId', 'projectId', 'checkCharge'], '生成')
         return {
           turnId: requireUuid(input.turnId, '生成'), outputId: requireUuid(input.outputId, '要核对的那一次'),
           ...present('projectId', optionalUuid(input.projectId, '画布')),
+          ...present('checkCharge', requireLiteralTrue(input.checkCharge, '核对扣费')),
         }
       },
     },

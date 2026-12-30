@@ -47,7 +47,9 @@ export type NodeResult = Partial<Pick<BoardNode, 'state' | 'awaitingTurn' | 'cha
 
 /** 主程序送来的生成结果。 */
 export function applyResult(history: BoardHistory, nodeId: string, result: NodeResult): BoardHistory {
-  if ('state' in result && result.state !== 'failed') result = { ...result, failureMessage: undefined }
+  if ('state' in result && result.state !== 'failed') {
+    result = { ...result, failureMessage: result.state === 'unconfirmed' ? result.failureMessage : undefined }
+  }
   return applyEverywhere(history, (document) => document.nodes.some(({ id }) => id === nodeId)
     ? { ...document, nodes: document.nodes.map((node) => node.id === nodeId ? { ...node, ...result } : node) }
     : document)

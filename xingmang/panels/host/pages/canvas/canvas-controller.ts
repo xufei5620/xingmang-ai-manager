@@ -421,7 +421,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
    * 点一下只发一次：登记回来之前再点不算。上一次还没查清时不自己重发，弹窗问过客户才再发。
    * 每次真的要发都新取一个编号；接口没回应时不知道发没发，只叫客户先看结果。
    */
-  async function pay(run: (current: CanvasApi, ticket: PaidTicket) => PaidResult, accept: (turn: CanvasTurn) => void, startNew = false, earlier: RetryWarning = true): Promise<void> {
+  async function pay(run: (current: CanvasApi, ticket: PaidTicket) => PaidResult, accept: (turn: CanvasTurn) => void, startNew = false, earlier: RetryWarning | (() => RetryWarning) = true): Promise<void> {
     if (state.submitting || !api) return
     set({ submitting: true })
     const current = api
@@ -430,7 +430,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       if (result.ok) return accept(result.data)
       if (result.error.code === 'PREVIOUS_UNRESOLVED') {
         payAgain = () => { if (api === current) void pay(run, accept, true, earlier) }
-        return set({ unresolved: earlier })
+        return set({ unresolved: typeof earlier === 'function' ? earlier() : earlier })
       }
       if (result.error.code === 'NO_ANSWER') {
         notify({ text: '没有得到回应，可能已经提交。请先看看有没有做出来，不要马上重做。' })
@@ -908,6 +908,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       const choice = choose(task === 'image' ? 'image' : 'edit')
       if (!choice) return
       let retryOutputId: string | undefined
+      let charged = false
       const unresolved = { ok: false, error: { code: 'PREVIOUS_UNRESOLVED', customerMessage: '上一次的结果还没核对清楚。', retryable: false } } as const
       if (referenceAssetIds.length > maximumReferences) notify({ text: `参考图最多用 ${maximumReferences} 张，用的是前 ${maximumReferences} 张。` })
       const followPrompt = current.capturePrompt(prompt)
@@ -923,7 +924,11 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
           const target = nodes.find(({ id }) => id === targetId)
           const earlier = target ? current.findTurn(target.id) : null
           const unclear = target?.state === 'unconfirmed' || ((target?.state === 'queued' || target?.state === 'running') && !earlier)
-          if (!ticket.startNew) retryOutputId = unclear ? earlier?.outputId : undefined
+          if (!ticket.startNew) {
+            // 核对过的原格已从「待核对」变成「失败」。底部生成仍会替换它，先问过再沿用原单。
+            charged = target?.state === 'failed' && target.charge === 'charged'
+            retryOutputId = unclear || charged ? earlier?.outputId : undefined
+          }
           if (pending.length) {
             const found = current.turns().find((turn) => pending.some(({ turnId }) => turnId === turn.turnId))
             if (found) return { ok: true, data: found }
@@ -940,7 +945,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
             if (!ticket.startNew) return unresolved
           }
           // 那一次的记录不在手上，主进程认不出是重做，也就不会先问：在这里问过客户再发。
-          if (unclear && !retryOutputId && !ticket.startNew) return unresolved
+          if (!ticket.startNew && (charged || (unclear && !retryOutputId))) return unresolved
           // 主进程把请求编号用作生成编号。先随画布存下，错过回话也能从记录里认出结果。
           followPrompt(ticket.clientRequestId)
           const result = await submitBoard(current, ticket, { targetId, fromIds, center, ratio: choice.ratio }, (projectId) => latest.generateImages({
@@ -955,7 +960,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
           retryOutputId = undefined
           return unresolved
         },
-        current.acceptTurn,
+        current.acceptTurn, false, () => charged ? 'charged' : true,
       )
     },
     async cancelNode(nodeId: string) {
@@ -986,19 +991,19 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
         current.acceptTurn, false, pictureRetryWarning(output),
       )
     },
-    async checkRecord(turnId: string, outputId: string) {
+    async checkRecord(turnId: string, outputId: string, checkCharge?: true) {
       const current = session
       const projectId = current?.read().projectId
       const record = current?.turns().find((item) => item.turnId === turnId)
       const output = record?.outputs.find((item) => item.outputId === outputId)
       if (!current || !projectId || !output || (output.status !== 'unsaved' && output.status !== 'unconfirmed')) return
-      await load((latest) => latest.checkOutput({ turnId, outputId, projectId }), (turn) => {
+      await load((latest) => latest.checkOutput({ turnId, outputId, projectId, ...(checkCharge ? { checkCharge } : {}) }), (turn) => {
         if (current.read().projectId !== projectId || turn.turnId !== turnId) return
         current.applyTurn(turn)
         if (session === current) tellIfUnresolved(turn, outputId)
       })
     },
-    async checkNode(nodeId: string) {
+    async checkNode(nodeId: string, checkCharge?: true) {
       const current = session
       const projectId = current?.read().projectId
       // 上次记录没读出来的，先再读一次；还是读不出来会说原因。
@@ -1009,7 +1014,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       }
       const found = current?.findTurn(nodeId)
       if (!current || !found || !projectId) return notify({ text: '没有找到这一次的记录，请到用量明细里看有没有扣费。' })
-      if (current === session) await board.checkRecord(found.turn.turnId, found.outputId)
+      if (current === session) await board.checkRecord(found.turn.turnId, found.outputId, checkCharge)
     },
     async importPictures(files: readonly File[] | undefined, center: Point) {
       // 拖放时文件已经到手，等这次点击的画布接住它。读失败或中途改选都不能落到别的画布。
@@ -1078,7 +1083,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     return {
       redone: () => new Set(state.turns[place].flatMap(({ turnId }) => retryTargets.get(turnId) ?? [])),
       stop: (turnId: string) => load((current) => current.stopTurn({ turnId }), (turn) => set({ turns: { ...state.turns, [place]: putTurn(state.turns[place], turn) } })),
-      check: (turnId: string, outputId: string) => load((current) => current.checkOutput({ turnId, outputId }), (turn) => {
+      check: (turnId: string, outputId: string, checkCharge?: true) => load((current) => current.checkOutput({ turnId, outputId, ...(checkCharge ? { checkCharge } : {}) }), (turn) => {
         set({ turns: { ...state.turns, [place]: putTurn(state.turns[place], turn) } })
         tellIfUnresolved(turn, outputId)
       }),
@@ -1337,9 +1342,9 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       if (!known) return notify({ text: '上次的设置没有留下来，请重新选好再生成。' })
       await submitEdit(known.assetId, known.request, outputId)
     },
-    async check(outputId: string) {
+    async check(outputId: string, checkCharge?: true) {
       const found = findOutput(state.turns.edit, outputId)
-      if (found) await turnActions('edit').check(found.turn.turnId, outputId)
+      if (found) await turnActions('edit').check(found.turn.turnId, outputId, checkCharge)
     },
     async stop() {
       for (const { turnId, outputs } of state.turns.edit) if (outputs.some(({ status }) => status === 'running' || status === 'queued')) await turnActions('edit').stop(turnId)
@@ -1406,10 +1411,10 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     download: (outputId: string) => download(only(kitAsset(outputId))),
     downloadAll: () => download(finishedKit()),
     addToBoard: () => addToBoard(finishedKit()),
-    async check(outputId: string) {
+    async check(outputId: string, checkCharge?: true) {
       const found = findOutput(state.turns.kit, outputId)
       if (!found) return
-      await turnActions('kit').check(found.turn.turnId, outputId)
+      await turnActions('kit').check(found.turn.turnId, outputId, checkCharge)
       const assetId = kitAsset(outputId)
       // 查到的是更早的一次，页面上摆的是后来那张，得说一声图在哪。
       if (assetId !== undefined && !finishedKit().includes(assetId)) notify({ text: '找到了，这张图片在「我的素材」里' })
