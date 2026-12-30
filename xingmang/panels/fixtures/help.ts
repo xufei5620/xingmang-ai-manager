@@ -8,11 +8,15 @@ import type { LogEntry, LogSource } from '../pages/logs/types'
 export const supportQrSample: string = supportQr
 
 export const diagnosisIssues: ReadonlyArray<DiagnosisIssue> = [
-  { id: 'proxy', title: '系统代理指向未运行的程序', remedy: '清除失效的代理设置', fixable: true, fixedLabel: '已清除失效的代理设置', keywords: ['代理', '连不上', '断网', '网络', 'vpn', '连接', '慢'] },
+  {
+    id: 'proxy', title: '另行设置的本机代理无法连接',
+    remedy: '只清除当前 Windows 用户的 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY 中失效的项。确认前可查看地址，清除后不能撤销。',
+    fixable: true, fixedLabel: '已清除当前用户失效的代理设置', keywords: ['代理', '连不上', '断网', '网络', 'vpn', '连接', '慢'],
+  },
   { id: 'key', title: 'Codex 的 API Key 已失效', remedy: '重新获取 API Key 并更新配置', fixable: true, fixedLabel: 'Codex 已重新配置', keywords: ['codex', '密钥', 'key', '无效', '登录', '401', 'api'] },
 ]
 
-export const diagnosisFixed: ReadonlyArray<DiagnosisFixedItem> = diagnosisIssues.map(({ id, fixedLabel }) => ({ id, label: fixedLabel, undoable: true }))
+export const diagnosisFixed: ReadonlyArray<DiagnosisFixedItem> = diagnosisIssues.map(({ id, fixedLabel }) => ({ id, label: fixedLabel, undoable: id !== 'proxy' }))
 
 export const diagnosisOptional: ReadonlyArray<DiagnosisOptionalItem> = [
   { id: 'python', name: 'Python', status: { kind: 'missing' } },
@@ -36,7 +40,7 @@ export const diagnosisHealthy: ReadonlyArray<DiagnosisHealthyItem> = [
 ]
 
 /** 检测的先后顺序，进行到哪一项就写哪一项。 */
-export const diagnosisOrder: ReadonlyArray<string> = ['系统代理', 'Codex 配置', ...diagnosisHealthy.map(({ name }) => name), ...diagnosisOptional.map(({ name }) => name)]
+export const diagnosisOrder: ReadonlyArray<string> = ['另行设置的代理', 'Codex 配置', ...diagnosisHealthy.map(({ name }) => name), ...diagnosisOptional.map(({ name }) => name)]
 
 export const helpServicesNormal: HelpServiceStatus = { maintenance: false, updatedLabel: '20:05' }
 export const helpServicesMaintenance: HelpServiceStatus = { maintenance: true, updatedLabel: '20:05' }
@@ -74,7 +78,7 @@ export const logEntries: ReadonlyArray<LogEntry> = [
   { id: 'log-10', timeLabel: '18:05', level: 'info', sourceId: 'tools', message: '工具配置已备份' },
   { id: 'log-11', timeLabel: '18:05', level: 'info', sourceId: 'install', message: 'Codex 有新版本 1.43.0' },
   { id: 'log-12', timeLabel: '18:04', level: 'info', sourceId: 'install', message: '发现新版本 1.0.1' },
-  { id: 'log-13', timeLabel: '18:04', level: 'warning', sourceId: 'network', message: '系统代理指向未运行的程序' },
+  { id: 'log-13', timeLabel: '18:04', level: 'warning', sourceId: 'network', message: '另行设置的本机代理无法连接' },
   { id: 'log-14', timeLabel: '18:04', level: 'info', sourceId: 'network', message: '已连接至线路 2，延迟 86 ms' },
   { id: 'log-15', timeLabel: '18:04', level: 'info', sourceId: 'account', message: '登录成功' },
   { id: 'log-16', timeLabel: '18:04', level: 'info', sourceId: 'install', message: '星芒 AI 1.0.0 已启动' },

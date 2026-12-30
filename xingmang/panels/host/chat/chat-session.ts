@@ -26,6 +26,7 @@ import { findLast } from '../../pages/conversation/find-last'
 import type { QuestionResponse } from '../../pages/conversation/question-draft'
 import { logQuestionEvent, logQuestionResponse, settleQuestion, type QuestionLogEntry } from '../../pages/conversation/question-log'
 import { prepareSend, type SendLedger } from '../../pages/conversation/send-ledger'
+import { needsModelReload, needsReinstall, type SendFailure } from '../../pages/conversation/stop-notice'
 import type { ComposerAttachment, ComposerFolder, ComposerProvider, ComposerSelection } from '../../pages/home/types'
 import { findSendBlock, isFlashModel } from '../../pages/home/composer-state'
 import { createHostActionRunner } from '../../pages/shared/host-action'
@@ -87,6 +88,7 @@ export interface OpenConversation {
   /** 交出去之前，客户最后连着说过几遍一样的话。关掉再打开，消息的编号会变，只能靠它认出这一句到没到。 */
   outgoingRepeats?: number
   earlier: 'idle' | 'loading' | 'failed'
+  earlierFailure?: { customerMessage: string; retryable: boolean }
   answeringRequestId?: string
   diffs: Readonly<Record<string, FileDiff>>
   questionLog: ReadonlyArray<QuestionLogEntry>
@@ -97,6 +99,7 @@ export interface OpenConversation {
 
 export interface ChatSessionState {
   catalog: 'loading' | 'failed' | 'ready'
+  catalogFailure?: string
   options: ReadonlyArray<ChatProviderOption>
   providers: ReadonlyArray<ComposerProvider>
   providerId: string
@@ -120,7 +123,16 @@ export interface ChatSessionState {
   suspendedProject?: StartProject
   /** 正在换到新文件夹，一次只换一个。`from` 是没发出去、要带走的那一条。 */
   folderMove: { readonly from?: string } | null
-  list: { status: 'loading' | 'failed' | 'ready'; items: ReadonlyArray<ChatConversationSummary>; nextCursor: string | null; loadingMore: boolean; loadMoreFailed?: boolean; unreadable?: boolean }
+  list: {
+    status: 'loading' | 'failed' | 'ready'
+    items: ReadonlyArray<ChatConversationSummary>
+    /** null 是读完了，undefined 是没有能接着读的对话，下一页从头核对。 */
+    nextCursor: string | null | undefined
+    loadingMore: boolean
+    loadMoreFailed?: boolean
+    unreadable?: boolean
+    failedMessage?: string
+  }
   conversations: Readonly<Record<string, OpenConversation>>
   /** 文字、选择的名称或删空操作还没有确认写入。 */
   wordsAtRisk: boolean
@@ -211,6 +223,27 @@ function isModelRejection(code: ChatErrorCode | 'NO_ANSWER'): boolean {
 
 function byUpdatedAt(left: ChatConversationSummary, right: ChatConversationSummary): number {
   return right.updatedAt.localeCompare(left.updatedAt) || right.conversationId.localeCompare(left.conversationId)
+}
+
+/** 主程序先数置顶的，不能按画面筛选过或只按时间排的顺序接着读。 */
+function byPageOrder(left: ChatConversationSummary, right: ChatConversationSummary): number {
+  return Number(Boolean(right.pinned)) - Number(Boolean(left.pinned)) || byUpdatedAt(left, right)
+}
+
+/** 取消置顶可能把上一页的末条移到未读内容后面。只从原来读到的位置或更靠前的对话接着读。 */
+function resolveHistoryCursor(page: Pick<ChatSessionState['list'], 'items' | 'nextCursor'>, items: readonly ChatConversationSummary[]) {
+  const { nextCursor } = page
+  if (nextCursor === null || nextCursor === undefined) return nextCursor
+  const boundary = page.items.find(item => item.conversationId === nextCursor)
+  // 正常翻页时末条原样并入，不必逐条比较整份历史的时间。
+  if (!boundary || items.includes(boundary)) return nextCursor
+  let previous: ChatConversationSummary | undefined
+  for (const item of items) {
+    if (byPageOrder(item, boundary) > 0) continue
+    if (item.conversationId === nextCursor) return nextCursor
+    if (!previous || byPageOrder(item, previous) > 0) previous = item
+  }
+  return previous?.conversationId
 }
 
 /** 草稿确认写入后可以靠名称提醒客户重选。建对话、持有工作文件夹或还有待发送的消息时仍不能关。 */
@@ -399,6 +432,7 @@ export function createChatSession(options: ChatSessionOptions) {
     ledger?: SendLedger & { choice: ChatChoice }
   }>()
   const loads = new Map<string, { events: ChatDomainEvent[] }>()
+  const earlierReads = new Map<string, symbol>()
   /** 新对话读好前还不在 conversations 里，仍要听它被移除、被别处用上的事件。 */
   const pendingForks = new Set<{ source: string; target?: string }>()
   let openCopy: ((id: string) => void) | undefined
@@ -457,9 +491,20 @@ export function createChatSession(options: ChatSessionOptions) {
         const provider = providers.find((candidate) => candidate.id === id)
         return provider ? [[id, settleHomeChoice(provider, choice)]] : []
       }))
+      // 只有重新读到这家可用的模型，才让客户手动发原句。保留附件、请求号和下一句草稿。
+      let updated: Record<string, OpenConversation> | undefined
+      for (const [id, view] of Object.entries(current.conversations)) {
+        const outgoing = view.outgoing
+        if (outgoing?.status.kind !== 'blocked' || !(needsModelReload(outgoing.status) || needsReinstall(outgoing.status))) continue
+        if (!providers.some(provider => provider.id === view.detail?.providerId && !provider.unavailable && provider.models.length)) continue
+        updated ??= { ...current.conversations }
+        updated[id] = { ...view, outgoing: { ...outgoing, status: { kind: 'unsent' } } }
+      }
       return {
         ...current,
         catalog: 'ready',
+        catalogFailure: undefined,
+        conversations: updated ?? current.conversations,
         acceptsAttachments: snapshot.attachmentLimits.maxCount > 0,
         options: snapshot.providers,
         providers,
@@ -513,12 +558,16 @@ export function createChatSession(options: ChatSessionOptions) {
   async function loadCatalog(): Promise<void> {
     const started = generation
     const read = catalogRead += 1
-    if (store.getState().options.length === 0) update({ catalog: 'loading' })
+    if (store.getState().options.length === 0) update({ catalog: 'loading', catalogFailure: undefined })
     const result = await ask(() => chat.listProviders())
     if (started !== generation || read !== catalogRead) return
     if (result.ok) applyCatalog(result.data)
     // 正在换登录时读不到，换完主程序会说一声，到时再读。
-    else if (result.error.code !== 'ACCOUNT_SWITCHED' && store.getState().options.length === 0) update({ catalog: 'failed' })
+    else if (result.error.code !== 'ACCOUNT_SWITCHED') {
+      const { code, customerMessage } = result.error
+      const fallback = code === 'UNAUTHENTICATED' ? '登录已失效，请重新登录。' : '暂时无法读取模型，请稍后重试。'
+      update({ catalog: 'failed', catalogFailure: customerMessage.trim() || fallback })
+    }
   }
 
   async function loadList(): Promise<void> {
@@ -528,13 +577,18 @@ export function createChatSession(options: ChatSessionOptions) {
     const result = await ask(() => chat.listConversations({ limit: 50 }))
     if (started !== generation || read !== listRead) return
     if (result.ok) {
-      const { items, nextCursor } = result.data
+      // 刷新没成功时仍在用原列表，正在翻的那一页也仍然有效。
+      pageRead.invalidate()
       // 读的这段时间里变过的，以事件为准：读到的那一份可能是变之前的。
       const heard = [...heardWhileListing.values()]
-      const unchanged = items.filter(({ conversationId }) => !heardWhileListing.has(conversationId))
-      update({ list: { status: 'ready', items: [...heard, ...unchanged].sort(byUpdatedAt), nextCursor, loadingMore: false } })
+      const unchanged = result.data.items.filter(({ conversationId }) => !heardWhileListing.has(conversationId))
+      const items = [...heard, ...unchanged].sort(byUpdatedAt)
+      update({ list: { status: 'ready', items, nextCursor: resolveHistoryCursor(result.data, items), loadingMore: false } })
     } else if (result.error.code !== 'ACCOUNT_SWITCHED') {
-      store.setState((current) => current.list.status === 'ready' ? current : { ...current, list: { ...current.list, status: 'failed', unreadable: result.error.code === 'CONVERSATION_RECORDS_UNREADABLE' } })
+      const unreadable = result.error.code === 'CONVERSATION_RECORDS_UNREADABLE'
+      store.setState((current) => current.list.status === 'ready' ? current : {
+        ...current, list: { ...current.list, status: 'failed', unreadable, failedMessage: unreadable ? undefined : result.error.customerMessage },
+      })
     }
   }
 
@@ -543,29 +597,31 @@ export function createChatSession(options: ChatSessionOptions) {
     store.setState((current) => {
       if (current.list.status !== 'ready') return current
       const items = [summary, ...current.list.items.filter(({ conversationId }) => conversationId !== summary.conversationId)].sort(byUpdatedAt)
-      return { ...current, list: { ...current.list, items } }
+      const nextCursor = current.list.nextCursor === summary.conversationId ? resolveHistoryCursor(current.list, items) : current.list.nextCursor
+      return { ...current, list: { ...current.list, items, nextCursor } }
     })
   }
 
   function forgetConversation(id: string) {
     heardWhileListing.delete(id)
     const { list } = store.getState()
-    const index = list.items.findIndex(({ conversationId }) => conversationId === id)
-    // 翻页是从“上次读到的最后一段”往后数的。移除的正好是它，主程序就找不到从哪接着读，改从它前面那一段数。
-    const nextCursor = list.nextCursor === id ? list.items[index - 1]?.conversationId ?? null : list.nextCursor
+    const items = list.items.filter(({ conversationId }) => conversationId !== id)
+    const nextCursor = list.nextCursor === id ? resolveHistoryCursor(list, items) : list.nextCursor
     // 正在读的那一份里可能还有它，作废了再读一遍；前面没有别的可以接着数的，也从头读。
-    const reading = list.status === 'loading' || nextCursor !== list.nextCursor && nextCursor === null
+    const reading = list.status === 'loading' || list.nextCursor === id && nextCursor === undefined && !list.loadMoreFailed
     listRead += 1
+    pageRead.invalidate()
     buffers.get(id)?.clear()
     buffers.delete(id)
     loads.delete(id)
+    earlierReads.delete(id)
     ledgers.delete(id)
     askedBefore.delete(id)
     drafts.forget(id)
     store.setState((current) => {
       const conversations = { ...current.conversations }
       delete conversations[id]
-      return { ...current, conversations, list: { ...current.list, nextCursor, loadingMore: false, items: current.list.items.filter(({ conversationId }) => conversationId !== id) } }
+      return { ...current, conversations, list: { ...current.list, nextCursor, loadingMore: false, items } }
     })
     if (reading) void loadList()
   }
@@ -643,7 +699,8 @@ export function createChatSession(options: ChatSessionOptions) {
     else bufferOf(id).push(event)
   }
 
-  async function readConversation(id: string): Promise<void> {
+  // 旧正文还在、甚至有新事件，都不能说明这次重读成功。被换人或后一次读取取代时不给结果。
+  async function readConversation(id: string): Promise<{ ok: true } | { ok: false; customerMessage: string } | undefined> {
     const started = generation
     const load = { events: [] }
     // 先把已经收到的都画上，才知道这次开始读的时候到了哪一个字。
@@ -665,20 +722,24 @@ export function createChatSession(options: ChatSessionOptions) {
         return { ...current, status: 'failed', failedMessage: result.error.code === 'NO_ANSWER' ? undefined : result.error.customerMessage }
       })
       if (conversation(id)?.detail) applyEvents(id, load.events)
-      return
+      return { ok: false, customerMessage: result.error.customerMessage }
     }
     const detail = replayEvents(result.data, load.events, now, shown)
+    // 重读正文后可能从同一条消息重新翻页，旧请求的失败不能挡住新的那次。
+    earlierReads.delete(id)
     patch(id, (current) => {
       const outgoing = settleOutgoing(current, detail, id)
       const questions = load.events.reduce<OpenConversation>((view, event) => view.detail
         ? { ...view, ...followQuestion(view, view.detail, event), detail: applyChatEvent(view.detail, event, now) }
         : view, current)
       return {
-        ...current, status: 'ready', detail, detailStale: false, outgoing, questionLog: questions.questionLog, closedQuestion: questions.closedQuestion,
+        ...current, status: 'ready', detail, detailStale: false, failedMessage: undefined, outgoing, questionLog: questions.questionLog, closedQuestion: questions.closedQuestion,
+        earlier: 'idle', earlierFailure: undefined,
         rechargedBalanceLabel: current.outgoing && !outgoing ? undefined : current.rechargedBalanceLabel,
       }
     })
     void loadResumedProvider(id, detail)
+    return { ok: true }
   }
 
   async function loadResumedProvider(id: string, detail: ChatConversationDetail) {
@@ -738,18 +799,24 @@ export function createChatSession(options: ChatSessionOptions) {
   }
 
   /** 读回来以前客户已经接着写了的，接在后面。没打开过的对话，等打开时再填。 */
-  function restoreDrafts(saved: ReadonlyArray<ChatDraft>) {
+  function restoreDrafts(saved: ReadonlyArray<ChatDraft>, folder?: ChatProjectFolderRef | null) {
     const home = saved.find(({ conversationId }) => conversationId === null)
     if (home) store.setState((current) => {
       // 读盘前已经进了新建页，那里带来的项目也不能替刚读出的草稿确认位置。
       const needsFolder = home.extras?.some((extra) => extra.kind === 'folder')
+      const homeText = joinHomeWords(home.text, current.homeText)
+      // 读盘前客户亲手选的优先。两份不同的文字合在一起时，不能擅自替新写的那句选旧位置。
+      const picked = current.folders.find(item => item.id === current.folderId)
+      const restored = needsFolder && !picked && folder && !folder.isDefaultWorkspace && homeText === home.text
+        ? { id: folder.folderId, name: folder.displayName } : undefined
       return {
         ...current,
-        ...(needsFolder && { startProject: null, suspendedProject: undefined, folderId: null }),
-        homeText: joinHomeWords(home.text, current.homeText),
+        ...(needsFolder && { startProject: null, suspendedProject: undefined, folderId: picked?.id ?? restored?.id ?? null }),
+        ...(restored && { folders: [...current.folders, restored] }),
+        homeText,
         homeMissing: withoutChosen(
           joinExtras(home.extras ?? noExtras, current.homeMissing),
-          toExtras(current.homeAttachments, current.homeSkills, needsFolder ? undefined : folderNameOf(current)),
+          toExtras(current.homeAttachments, current.homeSkills, needsFolder ? picked?.name ?? restored?.name : folderNameOf(current)),
         ),
       }
     })
@@ -1042,7 +1109,7 @@ export function createChatSession(options: ChatSessionOptions) {
         expireFork(id)
         return failed(replacementId === undefined
           ? '请在原对话点「重新发送」，确认是否仍被占用'
-          : '请在原对话点「重新发送」，重新核对项目文件夹')
+          : '请在原对话点「重新发送」，重新核对工作文件夹')
       }
       if (!result.ok) return failed(result.error.customerMessage)
       if (!result.data.forked) return failed(result.data.customerMessage)
@@ -1164,7 +1231,7 @@ export function createChatSession(options: ChatSessionOptions) {
       } : current)
       return notify(result.error.customerMessage)
     }
-    const failure = result.ok ? { code: result.data.accepted ? 'SEND_UNCONFIRMED' as const : result.data.blocked.code, customerMessage: result.data.accepted ? undefined : result.data.blocked.customerMessage } : result.error
+    const failure = !result.ok ? result.error : result.data.accepted ? { code: 'SEND_UNCONFIRMED' as const } : result.data.blocked
     // 主程序明确拒绝了这次型号，原句还没交给工具。只在原句上换，不能带走下一句草稿。
     if (view.detail.providerId === 'dsh' && choice.modelId && failure.code === 'MODEL_UNAVAILABLE') {
       const refusedModel = choice.modelId
@@ -1184,7 +1251,7 @@ export function createChatSession(options: ChatSessionOptions) {
     settleFailure(id, text, choice, failure)
   }
 
-  function settleFailure(id: string, text: string, choice: ChatChoice, { code, customerMessage }: { code: ChatErrorCode | 'NO_ANSWER'; customerMessage?: string }) {
+  function settleFailure(id: string, text: string, choice: ChatChoice, { code, customerMessage, actionHint, retryable }: SendFailure & { code: ChatErrorCode | 'NO_ANSWER' }) {
     const giveBack = (current: OpenConversation): OpenConversation => {
       // 原句有自己的附件、技能和权限，退回它自己的气泡，不能跟后来写的字合成一条。
       if (current.retryChoice && current.outgoing) return { ...current, outgoing: { ...current.outgoing, status: { kind: 'unsent' } } }
@@ -1232,7 +1299,7 @@ export function createChatSession(options: ChatSessionOptions) {
       retryChoice: code === 'CONVERSATION_IN_USE' || isModelRejection(code) ? choice : current.retryChoice,
       outgoing: {
         text, attachments: toBubbles(current.outgoingAttachments ?? [], current.outgoingSkills ?? []),
-        status: known ? { kind: 'blocked', code, customerMessage, ...(code === 'MODEL_UNAVAILABLE' && choice.modelId && { modelId: choice.modelId }) } : { kind: 'unsent' },
+        status: known ? { kind: 'blocked', code, customerMessage, actionHint, retryable, ...(code === 'MODEL_UNAVAILABLE' && choice.modelId && { modelId: choice.modelId }) } : { kind: 'unsent' },
       },
     }))
     if (!known && customerMessage) notify(customerMessage)
@@ -1337,12 +1404,17 @@ export function createChatSession(options: ChatSessionOptions) {
     try {
       // 超限另开对话沿用普通草稿保存。只有换目录才需要先写交接记录，再撤下原稿。
       const overLimit = before.outgoing.status.kind === 'blocked' && before.outgoing.status.code === 'ATTACHMENT_LIMIT_EXCEEDED'
-      const saved = overLimit || await drafts.move(from, conversationId, split)
+      const saved = overLimit ? { ok: true } as const : await drafts.move(from, conversationId, split)
       if (started !== generation) return undefined
       const source = conversation(from)
       const destination = conversation(conversationId)
-      if (!saved || !source || !destination || source.outgoing !== before.outgoing) {
-        notify('草稿没能移到新对话，请回原对话查看')
+      if (!source || !destination || source.outgoing !== before.outgoing) {
+        notify('草稿没能移到新对话，请查看原对话。')
+        return undefined
+      }
+      if (!saved.ok) {
+        // 新对话已写入主程序，等待期间客户也可能在里面打了字，不能直接删。
+        notify(`草稿仍在原对话，新对话已保留。${saved.reason || '暂时无法移动草稿，请稍后重试。'}`)
         return undefined
       }
       // 一起换，避免订阅者把交接一半的画面又交给主程序。
@@ -1469,6 +1541,7 @@ export function createChatSession(options: ChatSessionOptions) {
     for (const buffer of buffers.values()) buffer.clear()
     buffers.clear()
     loads.clear()
+    earlierReads.clear()
     pendingForks.clear()
     ledgers.clear()
     askedBefore.clear()
@@ -2046,12 +2119,19 @@ export function createChatSession(options: ChatSessionOptions) {
     async loadEarlier(id: string) {
       const view = conversation(id)
       const beforeMessageId = view?.detail?.historyPagination?.nextBeforeMessageId
-      if (!view || !beforeMessageId || view.earlier === 'loading') return
-      const started = generation
-      patch(id, (current) => ({ ...current, earlier: 'loading' }))
+      if (!view || !beforeMessageId || view.earlier === 'loading' || view.earlierFailure?.retryable === false) return
+      const read = Symbol()
+      earlierReads.set(id, read)
+      patch(id, (current) => ({ ...current, earlier: 'loading', earlierFailure: undefined }))
       const result = await ask(() => chat.getConversation({ conversationId: id, beforeMessageId }))
-      if (started !== generation) return
-      patch(id, (current) => result.ok && current.detail ? { ...current, earlier: 'idle', detail: prependEarlier(current.detail, result.data) } : { ...current, earlier: 'failed' })
+      if (earlierReads.get(id) !== read) return
+      earlierReads.delete(id)
+      patch(id, current => {
+        if (!current.detail) return current
+        if (result.ok) return { ...current, earlier: 'idle', detail: prependEarlier(current.detail, result.data) }
+        const { customerMessage, retryable } = result.error
+        return { ...current, earlier: 'failed', earlierFailure: { customerMessage, retryable } }
+      })
     },
 
     respondToApproval(id: string, requestId: string, decision: 'allow-once' | 'deny') {
@@ -2115,7 +2195,6 @@ export function createChatSession(options: ChatSessionOptions) {
       // 观察器的通知可能已经排队。失败后只认手动重试，旧的重试也不能翻到下一页。
       if (source !== (list.loadMoreFailed ? 'retry' : 'auto')) return
       const started = generation
-      const read = listRead
       const currentPage = pageRead.begin()
       const cursor = list.nextCursor
       update({ list: { ...list, loadingMore: true, loadMoreFailed: false } })
@@ -2124,12 +2203,12 @@ export function createChatSession(options: ChatSessionOptions) {
       if (started !== generation || !currentPage()) return
       store.setState((current) => {
         if (!current.list.loadingMore) return current
-        // 读的这段时间里移除过对话，或者整份重读过：这一页可能还带着移除了的那段，不要。
-        if (read !== listRead) return { ...current, list: { ...current.list, loadingMore: false } }
         if (!result.ok) return { ...current, list: { ...current.list, loadingMore: false, loadMoreFailed: true } }
+        // 请求发出后才取消置顶，主程序可能已按新顺序数过了，不能拿这一页当作读完的依据。
+        if (current.list.nextCursor !== cursor) return { ...current, list: { ...current.list, loadingMore: false } }
         const known = new Set(current.list.items.map(({ conversationId }) => conversationId))
         const items = [...current.list.items, ...result.data.items.filter(({ conversationId }) => !known.has(conversationId))]
-        return { ...current, list: { status: 'ready', items, nextCursor: result.data.nextCursor, loadingMore: false } }
+        return { ...current, list: { status: 'ready', items, nextCursor: resolveHistoryCursor(result.data, items), loadingMore: false } }
       })
     },
 

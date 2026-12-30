@@ -7,7 +7,6 @@ import type { ProviderLogoName } from '../../ui/ProviderLogo'
 
 interface AgentLook {
   readonly name: string
-  readonly shortName?: string
   readonly group: AgentTool['group']
   readonly logo: ProviderLogoName
   readonly cover?: AgentCover
@@ -16,16 +15,16 @@ interface AgentLook {
 }
 
 export const agentLooks: Readonly<Record<AgentToolId, AgentLook>> = {
-  deepseek: { name: 'DeepSeek Harness', group: 'command-line', logo: 'deepseek', cover: 'deepseek' },
+  deepseek: { name: 'DeepSeek', group: 'command-line', logo: 'deepseek', cover: 'deepseek' },
   codex: { name: 'Codex', group: 'command-line', logo: 'openai', cover: 'codex', official: 'ChatGPT 账号' },
   claude: { name: 'Claude Code', group: 'command-line', logo: 'claude-code', cover: 'claude', official: 'Claude 账号' },
   grok: { name: 'Grok', group: 'command-line', logo: 'grok', cover: 'grok', official: 'xAI 账号' },
   antigravity: { name: 'Antigravity', group: 'command-line', logo: 'antigravity', cover: 'antigravity', official: 'Google 账号' },
-  'deepseek-desktop': { name: 'DeepSeek 桌面版', group: 'desktop', logo: 'deepseek', cover: 'deepseek' },
-  'codex-desktop': { name: 'Codex 桌面端', shortName: 'Codex', group: 'desktop', logo: 'openai', cover: 'codex', official: 'ChatGPT 账号' },
-  'claude-desktop': { name: 'Claude Desktop', group: 'desktop', logo: 'claude', cover: 'claude', official: 'Claude 账号' },
+  'deepseek-desktop': { name: 'DeepSeek 桌面端', group: 'desktop', logo: 'deepseek', cover: 'deepseek' },
+  'codex-desktop': { name: 'Codex 桌面端', group: 'desktop', logo: 'openai', cover: 'codex', official: 'ChatGPT 账号' },
+  'claude-desktop': { name: 'Claude 桌面端', group: 'desktop', logo: 'claude', cover: 'claude', official: 'Claude 账号' },
   workbuddy: { name: 'WorkBuddy', group: 'desktop', logo: 'workbuddy' },
-  'antigravity-desktop': { name: 'Antigravity 桌面端', shortName: 'Antigravity', group: 'desktop', logo: 'antigravity', cover: 'antigravity', official: 'Google 账号' },
+  'antigravity-desktop': { name: 'Antigravity 桌面端', group: 'desktop', logo: 'antigravity', cover: 'antigravity', official: 'Google 账号' },
 }
 
 export function isAgentToolId(id: string): id is AgentToolId {
@@ -99,13 +98,14 @@ export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<
       desktopUnsupported: tool.desktopUnsupported,
       sources: toSources(tool, snapshot.accountLabel),
       configIssue: tool.configIssue,
+      usesAnotherAccount: tool.usesAnotherAccount,
       sourceId: tool.configIssue ? undefined : tool.source === 'customer-own-credential' ? 'own-key' : tool.source ?? undefined,
       needsRestart: tool.needsRestart,
       models: listed.map((id) => ({ id, label: id })),
       modelId: tool.modelId ?? undefined,
       locationLabel: tool.locationLabel ?? undefined,
       canOpenLocation: tool.canOpenLocation,
-      // DeepSeek 的「打开原版」优先用桌面版，不能固定写成「在终端中打开」。
+      // DeepSeek 的「打开原版」优先用桌面端，不能固定写成「在终端中打开」。
       canOpenInTerminal: look.group === 'command-line' && agentChatProvider(tool.id) !== undefined && tool.id !== 'deepseek',
       canReinstall: tool.canReinstall,
       canUninstall: tool.canUninstall,

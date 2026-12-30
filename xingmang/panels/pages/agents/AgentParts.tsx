@@ -10,7 +10,7 @@ import type { AgentChoice, AgentsPageProps, MoreToolId } from './types'
 export function DeepSeekAlternative({ platform, tools, onOpenTool }: Pick<AgentsPageProps, 'platform' | 'tools' | 'onOpenTool'>) {
   return (
     <div className="agents-desktop-alternative">
-      <p>{platform === 'linux' ? '星芒暂不支持在 Linux 上打开 DeepSeek 桌面版' : 'DeepSeek 还没有这种电脑的桌面版'}</p>
+      <p>{platform === 'linux' ? '星芒暂不支持在 Linux 上打开 DeepSeek 桌面端' : 'DeepSeek 还没有这种电脑的桌面端'}</p>
       {tools.some(({ id }) => id === 'deepseek') && <Button onClick={() => onOpenTool('deepseek')}>查看命令行版</Button>}
     </div>
   )

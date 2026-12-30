@@ -114,8 +114,14 @@ export default function register({ check, open }) {
     // 从头到尾鼠标不动：两个按钮就在同一个位置。
     async function clickTwice(button, gap) {
       // 新开的那一格有一小段展开动画，按钮跟着挪十几个像素。等它停下再量，不照半路上的位置点。
-      await button.evaluate((element) => Promise.all(document.getAnimations()
-        .filter(({ effect }) => effect?.target?.contains(element)).map(({ finished }) => finished)))
+      // 动画半路被页面撤掉时 finished 会报 AbortError。撤掉也是停了，再看一遍没有别的在动就量。
+      await button.evaluate(async (element) => {
+        const moving = () => document.getAnimations()
+          .filter(({ effect, playState }) => playState === 'running' && effect?.target?.contains(element))
+        for (let list = moving(); list.length > 0; list = moving()) {
+          await Promise.all(list.map(({ finished }) => finished.catch(() => undefined)))
+        }
+      })
       const box = await button.boundingBox()
       await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
       await page.mouse.down()
@@ -387,7 +393,7 @@ export default function register({ check, open }) {
       await page.setViewportSize({ width: viewportWidth, height: 560 })
       await changes.click()
       await column.getByRole('button', { name: '收起侧栏' }).click()
-      await column.evaluate((element) => Promise.all(element.getAnimations().map(({ finished }) => finished)))
+      await column.evaluate((element) => Promise.all(element.getAnimations().map(({ finished }) => finished.catch(() => undefined))))
       const collapsed = await area.evaluate((element) => element.clientWidth)
       // 把真实过渡停在还能并排的一帧，避免靠机器的快慢抢在动画结束前点中。
       await page.locator('.code-expand').evaluate(async (button) => {

@@ -29,6 +29,9 @@ declare global {
       /** 发送时主程序说这段对话里的图片或内容太多，再也发不出去。 */
       refuseTooMuch: boolean
       disabledChatKey: boolean
+      sendBlock?: 'reinstall' | 'no-models' | 'reselect'
+      modelRestriction?: string
+      expiredCatalog: boolean
       /** 新建对话时主程序先不回话，叫它才回。 */
       holdCreate: boolean
       releaseCreate(): void
@@ -233,7 +236,12 @@ const fake = createFakeBridge({
     },
   },
   chat: {
-    listProviders: async () => ok(catalog),
+    listProviders: async () => {
+      if (window.homeHost.expiredCatalog) return refused('UNAUTHENTICATED', '当前账号未登录或登录已过期，请重新登录后再试。')
+      const unavailableReason = window.homeHost.modelRestriction
+      if (!unavailableReason) return ok(catalog)
+      return ok(createFakeCatalog([createFakeProvider('codex', { availability: 'not-configured', unavailableReason, models: [] })]))
+    },
     getDefaults: async ({ providerId }: { providerId: string }) => ok({ providerId, modelId: `${providerId}-large`, reasoningEffort: 'medium', permissionMode: 'ask', interactionMode: 'default', fastMode: null, missingNotices: [] }),
     setDefaultProvider: async () => ok({}),
     async listConversations({ providerId, unfinishedOnly }: { readonly providerId?: string; readonly unfinishedOnly?: true } = {}) {
@@ -315,6 +323,10 @@ const fake = createFakeBridge({
       calls.push(['select-folder', {}])
       return ok({ canceled: false, folder: { folderId: 'folder-1', displayName: '网店', isDefaultWorkspace: false } })
     },
+    async selectAttachments() {
+      calls.push(['select-attachments'])
+      return ok({ canceled: false, added: [{ attachmentId: 'picture-1', name: '订单.png', kind: 'image', sizeBytes: 42 }], limits: catalog.attachmentLimits })
+    },
     async getProjectFolderStatus(input: Parameters<ChatBridgeService['getProjectFolderStatus']>[0]) {
       if ('conversationId' in input) {
         const folder = movedFolder(input.conversationId)
@@ -336,7 +348,7 @@ const fake = createFakeBridge({
     async openProjectFolder(input: ChatOpenProjectFolderInput) {
       calls.push(['open-folder', input])
       const { folderProblem } = window.homeHost
-      if (input.projectId !== undefined && !findProjectFolder(input.projectId)) return refused('PROJECT_FOLDER_NOT_FOUND', '无法确认项目文件夹，请重新选择。')
+      if (input.projectId !== undefined && !findProjectFolder(input.projectId)) return refused('PROJECT_FOLDER_NOT_FOUND', '无法确认工作文件夹，请重新选择。')
       return folderProblem === null ? ok({ opened: true }) : refused('PROJECT_FOLDER_NOT_FOUND', folderProblem)
     },
     async createConversation(input: { readonly providerId: string; readonly title?: string; readonly projectFolderId?: string; readonly projectId?: string }) {
@@ -345,7 +357,7 @@ const fake = createFakeBridge({
       const { providerId, title = '新对话', projectFolderId, projectId } = input
       if (projectId !== undefined && projectFolderId !== undefined) return refused('INVALID_INPUT', '操作未完成，请重试。')
       const inProject = projectId === undefined ? undefined : findProjectFolder(projectId)
-      if (inProject === null) return refused('PROJECT_FOLDER_NOT_FOUND', '无法确认项目文件夹，请重新选择。')
+      if (inProject === null) return refused('PROJECT_FOLDER_NOT_FOUND', '无法确认工作文件夹，请重新选择。')
       const now = new Date().toISOString()
       const detail = createFakeConversation(`chat-${conversations.size + 1}`, {
         providerId, title, createdAt: now, updatedAt: now,
@@ -360,12 +372,19 @@ const fake = createFakeBridge({
       if (window.homeHost.beforeRead && !await window.homeHost.beforeRead()) return refused('CONVERSATION_RECORDS_UNREADABLE', '对话内容读不出来')
       return ok(conversations.get(conversationId))
     },
-    listDrafts: async () => person === null
-      ? refused('UNAUTHENTICATED', '请先登录')
-      : ok({ owner: { siteId: 'xm', userId: person }, maxTextLength: 200, drafts: readStored<ChatDraft[]>(`drafts:${person}`, []) }),
-    async saveDraft({ owner, ...draft }: ChatSaveDraftInput) {
-      calls.push(['draft', { owner, ...draft }])
+    async listDrafts() {
+      if (person === null) return refused('UNAUTHENTICATED', '请先登录')
+      const drafts = readStored<ChatDraft[]>(`drafts:${person}`, [])
+      // 模拟选择框只有「网店」。先有过这个项目，再给重开的首页新的编号。
+      const known = readStored<boolean>(`shopDraft:${person}`, false) && findProjectFolder('project-网店')
+      const homeFolder = known ? { ...known, folderId: 'folder-1-reopened' } : null
+      return ok({ owner: { siteId: 'xm', userId: person }, maxTextLength: 200, drafts, homeFolder })
+    },
+    async saveDraft(input: ChatSaveDraftInput) {
+      calls.push(['draft', input])
+      const { owner, homeFolderId, ...draft } = input
       if (owner.userId !== person) return refused('ACCOUNT_SWITCHED', '账号已切换')
+      if (draft.conversationId === null) writeStored(`shopDraft:${person}`, !!homeFolderId?.startsWith('folder-1'))
       const others = readStored<ChatDraft[]>(`drafts:${person}`, []).filter(({ conversationId }) => conversationId !== draft.conversationId)
       writeStored(`drafts:${person}`, draft.text.trim() || draft.unconfirmedText ? [...others, draft] : others)
       return ok({ kept: true })
@@ -374,8 +393,13 @@ const fake = createFakeBridge({
       calls.push(['send', input])
       if (window.homeHost.holdSend) return new Promise(() => undefined)
       const { goneFolder, refuseSend } = window.homeHost
+      switch (window.homeHost.sendBlock) {
+        case 'reinstall': return { ok: false, error: { code: 'PROVIDER_UNAVAILABLE', customerMessage: '请在星芒里重新安装 Codex。', actionHint: 'install-tool', retryable: false } }
+        case 'no-models': return { ok: true, data: { accepted: false, blocked: { code: 'TOOL_NOT_CONFIGURED', customerMessage: '当前账号没有可供这个工具使用的模型。', actionHint: 'configure-tool' } } }
+        case 'reselect': return refused('PROJECT_FOLDER_NOT_FOUND', '请重新选择这段对话的工作文件夹，再继续。')
+      }
       if (window.homeHost.disabledChatKey) return refused('TOOL_NOT_CONFIGURED', '对话用的 API Key 被你停用了')
-      if (goneFolder !== null && conversations.get(input.conversationId)?.projectFolder.displayName === goneFolder) return refused('PROJECT_FOLDER_NOT_FOUND', '找不到这段对话的项目文件夹，可能已改名、移走或删除。请恢复原来的文件夹，或新建对话。')
+      if (goneFolder !== null && conversations.get(input.conversationId)?.projectFolder.displayName === goneFolder) return refused('PROJECT_FOLDER_NOT_FOUND', '找不到这段对话的工作文件夹，可能已改名、移走或删除。请恢复原来的文件夹，或新建对话。')
       if (window.homeHost.refuseTooMuch) return refused('ATTACHMENT_LIMIT_EXCEEDED', '这个对话里的图片或内容太多')
       if (refuseSend) return refused('SERVER_ERROR', '消息没有发送，请重试')
       if (input.skillIds?.length && window.homeHost.refuseSkills) return refused('SKILL_UNAVAILABLE', '没有找到所选的技能，可能已被移除、停用或改名。')
@@ -443,6 +467,7 @@ window.homeHost = {
   refuseSend: false,
   refuseTooMuch: false,
   disabledChatKey: false,
+  expiredCatalog: new URLSearchParams(location.search).get('catalog') === 'expired',
   holdCreate: false,
   releaseCreate: () => undefined,
   holdSend: false,

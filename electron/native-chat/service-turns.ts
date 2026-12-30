@@ -465,7 +465,8 @@ function begin(
     }
     runtime = deps.createRuntime({
       lease, providerId, conversationId, deepSeekResume: resume, isCurrent: () => current() && !stopping && !terminal,
-      workspaceNotice: origin === 'home' ? sharedWorkspaceNotice(record.projectFolder) : undefined,
+      workspaceNotice: origin === 'home' || origin === 'remote' || origin === 'automation'
+        ? sharedWorkspaceNotice(record.projectFolder) : undefined,
       askBeforeEveryWrite: extras.askBeforeEveryWrite,
       ...(files.size ? { resolveAttachment: ({ attachmentId }) => files.get(attachmentId) ?? null } : {}),
     })

@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import type { AppCenterAppDescriptor, AppCenterAppId } from '../../../core/app-center-contract'
+import type { WorkHistoryItem, WorkHistoryPage, WorkHistorySection } from '../../../core/works-contract'
 import type { IconName } from '../../ui/Icon'
 import type { ToastMessage } from '../../ui/Toast'
 import type { HostActionFailure, HostActionResult, MaybePromise } from '../shared/host-action'
@@ -42,6 +43,21 @@ export interface AppCenterWorks {
   readonly recentUnavailable?: boolean
 }
 
+export interface WorkHistoryProps {
+  readonly page: WorkHistoryPage
+  /** 从找回提示进来时，把这一段移到眼前。平时搜索和翻页保留客户原来的焦点。 */
+  readonly revealMedia?: boolean
+  readonly query: string
+  readonly busy: boolean
+  readonly error?: string
+  readonly detail?: { readonly item: WorkHistoryItem; readonly text?: string; readonly failed?: boolean }
+  onList(section: WorkHistorySection, query: string, offset: number): void
+  onOpen(item: WorkHistoryItem): void
+  onClose(): void
+  onCopy(text: string): void
+  onContinue(text: string): void
+}
+
 export interface AppCenterPageProps {
   /** 跟接口里的同名字段一个意思。变了（换账号）就不再管之前没做完的动作。 */
   readonly sessionRevision: number
@@ -49,6 +65,7 @@ export interface AppCenterPageProps {
   readonly attention?: Readonly<Partial<Record<AppCenterAppId, AppAttention>>>
   /** 作品那一块没接通时不给，整段都不显示。 */
   readonly works?: LoadState<AppCenterWorks>
+  readonly history?: WorkHistoryProps
   onReloadApps(): void
   /** 不给就没有「重新读取」：这一块没起来，重读也没用。 */
   onReloadWorks?(): void

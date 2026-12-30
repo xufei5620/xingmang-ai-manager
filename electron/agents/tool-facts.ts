@@ -39,14 +39,14 @@ const bothSources = ['account', 'official'] as const
 const withOwnKey = ['account', 'official', 'customer-own-credential'] as const
 
 export const agentTools: Readonly<Record<AgentToolId, AgentToolDefinition>> = {
-  deepseek: { name: 'DeepSeek Harness', target: { kind: 'deepseek' }, sources: ['account'] },
-  'deepseek-desktop': { name: 'DeepSeek 桌面版', target: { kind: 'deepseek-desktop' }, sources: [] },
+  deepseek: { name: 'DeepSeek', target: { kind: 'deepseek' }, sources: ['account'] },
+  'deepseek-desktop': { name: 'DeepSeek 桌面端', target: { kind: 'deepseek-desktop' }, sources: [] },
   codex: { name: 'Codex', target: { kind: 'cli', provider: 'codex' }, sources: withOwnKey },
   claude: { name: 'Claude Code', target: { kind: 'cli', provider: 'claude' }, sources: withOwnKey },
   grok: { name: 'Grok', target: { kind: 'cli', provider: 'grok' }, sources: withOwnKey },
   antigravity: { name: 'Antigravity', target: { kind: 'antigravity', target: 'cli' }, sources: bothSources },
   'codex-desktop': { name: 'Codex 桌面端', target: { kind: 'codex-desktop' }, sources: withOwnKey },
-  'claude-desktop': { name: 'Claude Desktop', target: { kind: 'external', tool: 'claudeDesktop' }, sources: bothSources },
+  'claude-desktop': { name: 'Claude 桌面端', target: { kind: 'external', tool: 'claudeDesktop' }, sources: bothSources },
   workbuddy: { name: 'WorkBuddy', target: { kind: 'external', tool: 'workbuddy' }, sources: ['account'] },
   'antigravity-desktop': { name: 'Antigravity 桌面端', target: { kind: 'antigravity', target: 'desktop' }, sources: bothSources },
 }
@@ -242,10 +242,22 @@ export function configProvider(id: AgentToolId): ActiveProviderId | null {
   return target.kind === 'cli' ? target.provider : target.kind === 'codex-desktop' ? 'codex' : null
 }
 
-/**
- * 密钥是星芒的、却说不准是不是当前账号的：多半是换账号以前写的那把，接着用花的是原来账号的钱。
- * 不替客户换，只在打开时告诉一声，换不换由客户在「账号来源」里选。
- */
+/** 来源不明仍然只给提示。只有本机的托管记录与实际配置一致，才能给出换号操作。 */
+export function usesAnotherAccount(id: AgentToolId, facts: AgentToolFacts): boolean {
+  if (currentSource(id, facts) !== null) return false
+  const provider = configProvider(id)
+  if (provider) {
+    const config = facts.config?.providers[provider]
+    return config?.usesAnotherAccount === true && !facts.config?.ownershipPending
+      && !config.configReadFailed && !configRepairIssue(config) && config.configurationOwnership === 'unknown'
+      && !config.configurationAccountMatched && !config.codexDeepSeek
+  }
+  const { target } = agentTools[id]
+  if (target.kind !== 'external') return false
+  const status = facts.externals?.find(entry => entry.tool === target.tool)
+  return status?.usesAnotherAccount === true && !status.cachedAt && !status.configurationError && !status.detectionError
+}
+
 export function mayUseAnotherAccount(id: AgentToolId, facts: Pick<AgentToolFacts, 'config'>): boolean {
   const provider = configProvider(id)
   const config = provider ? facts.config?.providers[provider] : undefined
@@ -310,6 +322,7 @@ function toolSnapshot(id: AgentToolId, facts: AgentToolFacts, options: AgentTool
     ...(id === 'deepseek-desktop' && facts.deepSeekDesktop?.supported === false ? { desktopUnsupported: true } : {}),
     sources,
     source,
+    ...(installed && usesAnotherAccount(id, facts) ? { usesAnotherAccount: true } : {}),
     needsRestart: installed && options.needsRestart.has(id),
     ...(configIssue ? { configIssue } : {}),
     modelId: provider && !configIssue && source === 'account' ? facts.config?.providers[provider]?.model || null : null,

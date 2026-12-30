@@ -2389,7 +2389,7 @@ export class ProviderExtensionService {
     })
   }
 
-  async list(provider: ProviderId): Promise<ProviderExtensionsSnapshot> {
+  async list(provider: ProviderId, options: { readonly checkUpdates?: boolean } = {}): Promise<ProviderExtensionsSnapshot> {
     if (!providerIds.includes(provider)) throw new Error('未知的 Provider')
     // 一遍列表从头到尾看同一个项目：中间换了工作文件夹，也不能一半是这个项目、一半是那个项目的。
     const projectRoot = this.repositoryRoot
@@ -2525,7 +2525,8 @@ export class ProviderExtensionService {
       }
     }
 
-    await this.enrichUpdates(items, checkedAt)
+    // 1.0 技能页只用本机列表，不能让每个来源的远端查询挡着它。经典版照旧检查更新。
+    if (options.checkUpdates !== false) await this.enrichUpdates(items, checkedAt)
     return {
       provider,
       checkedAt,
@@ -2777,13 +2778,12 @@ export class ProviderExtensionService {
     id: string | undefined,
     scope: ProviderExtensionScope | undefined,
     enabled: boolean,
-  ): Promise<ProviderExtensionsSnapshot> {
+  ): Promise<void> {
     const name = safeIdentifier(id, '扩展 ID')
     if (!this.setCodexMcpServerEnabled || (scope !== undefined && scope !== 'user')) {
       throw new Error('当前 Provider 不支持该原生操作')
     }
     await this.setCodexMcpServerEnabled(name, enabled)
-    return this.list('codex')
   }
 
   /**
@@ -2795,7 +2795,7 @@ export class ProviderExtensionService {
     input: ProviderExtensionMutation,
     repositoryRoot: string | null,
     trashDirectory: string,
-  ): Promise<ProviderExtensionsSnapshot> {
+  ): Promise<void> {
     if (input.action === 'install') {
       if (input.scope !== undefined && input.scope !== 'user' && input.scope !== 'project') {
         throw new Error('当前 Provider 不支持该原生操作')
@@ -2817,7 +2817,6 @@ export class ProviderExtensionService {
     } else {
       throw new Error('当前 Provider 不支持该原生操作')
     }
-    return this.list(provider)
   }
 
   /**
@@ -2855,6 +2854,12 @@ export class ProviderExtensionService {
   }
 
   async mutate(input: ProviderExtensionMutation): Promise<ProviderExtensionsSnapshot> {
+    await this.applyMutation(input)
+    return this.list(input.provider)
+  }
+
+  /** 1.0 技能页在一批操作结束后统一重读每个工具，单次改动不用再读一遍、查一遍更新。 */
+  async applyMutation(input: ProviderExtensionMutation): Promise<void> {
     if (!providerIds.includes(input.provider)) throw new Error('未知的 Provider')
     if (input.expectedRepositoryRoot !== undefined && !sameRepositoryRoot(input.expectedRepositoryRoot, this.repositoryRoot)) {
       throw new Error('工作文件夹已更换，请重新加载后再操作。')
@@ -2901,6 +2906,5 @@ export class ProviderExtensionService {
     } catch (error) {
       throw withCommandOutput(error)
     }
-    return this.list(input.provider)
   }
 }

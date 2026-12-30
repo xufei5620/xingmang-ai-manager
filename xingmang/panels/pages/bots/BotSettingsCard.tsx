@@ -7,7 +7,7 @@ import { SettingsSubdialog } from '../settings/SettingsSubdialog'
 import { useLeaveGuard, useUnsavedText } from '../shared/unsaved-text'
 import { ActionButton, isRepeatedClick, usePending } from './ActionButton'
 import { AiMenu, Bird, FrequencyMenu, SettingRow, SiteRows, TimeStepper } from './BotParts'
-import { limits, resolveHeaderActions, resolvePose, resolvePresetSchedule, resolveTone } from './bot-state'
+import { canChangeFolder, formatFileSize, limits, resolveHeaderActions, resolvePose, resolvePresetSchedule, resolveTone } from './bot-state'
 import type { BotDetailView, BotsActions, SettingsChange } from './types'
 
 interface MemoryEditorProps {
@@ -127,18 +127,76 @@ function ScheduleCard({ bot, startsAtLogin, firstNews, actions }: ScheduleCardPr
   )
 }
 
+export function ChangeFolderButton({ bot, actions, variant }: { bot: CompanionDetail; actions: BotsActions; variant: 'quiet' | 'plain' | 'primary' }) {
+  const { companionId, kind } = bot
+  const enabled = canChangeFolder(bot)
+  const hint = !enabled ? '请先处理当前任务或保存结果' : kind === 'custom' ? '更换后需重新勾选文件' : undefined
+  return (
+    <ActionButton variant={variant} disabled={!enabled} title={hint} onAction={() => kind === 'tidy'
+      ? actions.onChooseTidyFolder(companionId, 'other')
+      : actions.onChangeSettings(companionId, { chooseFolder: true })}>更换文件夹</ActionButton>
+  )
+}
+
+function FolderFiles({ bot, change }: { bot: CompanionDetail; change: BotsActions['onChangeSettings'] }) {
+  const { folder, files } = bot
+  const [pending, save] = usePending()
+  const [chosen, setChosen] = useState<readonly string[] | null>(null)
+  if (!folder?.allowed) return null
+  if (bot.fileScan === 'pending') return <p className="bots-file-hint">正在检查文件夹…</p>
+  if (bot.fileScan === 'failed') return <p className="bots-file-hint">未能读取文件夹，请检查文件夹是否可用，再重新打开这个 Bot。</p>
+  if (!files.length) return bot.state === 'setup-required' ? <p className="bots-file-hint">这个文件夹里没有能读取的文件</p> : null
+  const selectedFileIds = files.filter((file) => file.unsupportedReason === null && (chosen?.includes(file.fileId) ?? file.selected)).map((file) => file.fileId)
+  const count = selectedFileIds.length
+  const changed = chosen !== null && files.some((file) => file.selected !== selectedFileIds.includes(file.fileId))
+  return (
+    <details className="bots-folder-files" open={bot.state === 'setup-required'}>
+      <summary>发送给 AI 的文件 · 已选 {count} 个{changed && '（未保存）'}</summary>
+      <div className="bots-source-files">
+        {files.map(({ fileId, name, unsupportedReason, sizeBytes }) => {
+          const checked = selectedFileIds.includes(fileId)
+          return (
+            <button key={fileId} type="button" role="checkbox" aria-checked={checked}
+              disabled={pending || unsupportedReason !== null || (!checked && count >= limits.maxSourceFiles)}
+              title={name} onClick={() => setChosen(checked ? selectedFileIds.filter((id) => id !== fileId) : [...selectedFileIds, fileId])}>
+              <i><Icon name="check" size={13} /></i>
+              <span className="bots-grow">{name}</span>
+              <span>{unsupportedReason ?? formatFileSize(sizeBytes)}</span>
+            </button>
+          )
+        })}
+      </div>
+      {changed && bot.state !== 'setup-required' && <p>保存前，运行时仍使用上次保存的文件。</p>}
+      <div>
+        <span>最多选 {limits.maxSourceFiles} 个</span>
+        <Button disabled={pending || !changed || !count || count > limits.maxSourceFiles} aria-busy={pending || undefined}
+          onClick={() => save(async () => {
+            if (await change(bot.companionId, { folderId: folder.folderId, selectedFileIds }) !== false) setChosen(null)
+          })}>保存选择</Button>
+      </div>
+    </details>
+  )
+}
+
 function Permissions({ bot, actions }: { bot: CompanionDetail; actions: BotsActions }) {
   const { companionId, folder, kind } = bot
   const change = (next: SettingsChange) => actions.onChangeSettings(companionId, next)
   if (kind === 'tidy' && !folder) return null
   return (
     <>
-      <h3 className="bots-side-heading">权限</h3>
+      <div className="bots-side-heading">
+        <h3>权限</h3>
+        {folder && kind !== 'news' && <ChangeFolderButton bot={bot} actions={actions} variant="quiet" />}
+      </div>
       <div className="bots-card bots-settings">
         {folder && (
-          <SettingRow icon="folder" title={folder.displayName} detail={kind === 'tidy' ? '读取名称、大小和日期' : '只读，仅限已选文件'}>
+          <SettingRow icon="folder" title={folder.displayName} detail={kind === 'tidy' ? '读取名称、大小和日期' : '只读已选文件，更换后需重新勾选'}>
             {kind === 'custom' && <Switch checked={folder.allowed} label={`允许访问${folder.displayName}`} onChange={(folderAllowed) => change({ folderAllowed })} />}
           </SettingRow>
+        )}
+        {/* 文件编号由名字生成。换了文件夹，即使同名也不能沿用尚未保存的勾选。 */}
+        {kind === 'custom' && folder?.allowed && bot.stopReason !== 'folder-unavailable' && canChangeFolder(bot) && (
+          <FolderFiles key={folder.folderId} bot={bot} change={actions.onChangeSettings} />
         )}
         {kind === 'news' && <SettingRow icon="globe" title="网页" />}
         {kind === 'custom' && (

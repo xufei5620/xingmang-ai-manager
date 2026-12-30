@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import * as TOML from '@iarna/toml'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createMacCodexSettings } from './agents/codex-settings'
 import { AppSettingsStore } from './app-settings'
 import { ConfigBackupStore } from './backups'
 import { createCodexDesktopService, type CodexDesktopService } from './codex-desktop-service'
@@ -193,6 +194,40 @@ async function settle(): Promise<void> {
 }
 
 describe('system-service config writes outside the save queue (#1061 item 1)', () => {
+  it('does not record a Codex settings change for another tool or a rollback', async () => {
+    const f = createFixture('darwin')
+    await f.seedRelayConfig()
+    for (const provider of ['claude', 'codex'] as const) {
+      await f.service.restoreConfigBackup({
+        restore: () => ({ provider }),
+        isAccountKey: () => false,
+        fromBackupsPage: provider === 'claude',
+      })
+    }
+    // 通过同一写入队列等前面的核对完成，但不在原目录里新建记录。
+    const roots = { userHome: path.join(f.root, 'home'), codexHome: path.dirname(f.configPath) }
+    await createMacCodexSettings(path.join(f.root, 'other'), roots)('stopped')
+    expect(fs.existsSync(path.join(f.root, 'mac-codex-settings.json'))).toBe(false)
+  })
+
+  it('observes the actual Mac settings at both ends of an explicit backup restore', async () => {
+    const f = createFixture('darwin')
+    await f.seedRelayConfig()
+    const roots = { userHome: path.join(f.root, 'home'), codexHome: path.dirname(f.configPath) }
+    const backups = new ConfigBackupStore({ userDataDirectory: f.root, providerRoots: roots })
+    const original = backups.create('codex', 'manual')
+    fs.appendFileSync(f.configPath, '\n# observed before restore\n')
+    const auth = path.join(roots.codexHome, 'auth.json')
+    fs.writeFileSync(auth, JSON.stringify({ OPENAI_API_KEY: 'fixture-before-restore' }))
+    const launched = Date.now() - 1000
+    await f.service.restoreConfigBackup({
+      restore: () => backups.restore(original.id),
+      isAccountKey: () => false,
+      fromBackupsPage: true,
+    })
+    expect(await createMacCodexSettings(f.root, roots)(launched)).toBe('outdated')
+  })
+
   it('lets a save that is querying models finish before a Codex Desktop launch fills permission defaults', async () => {
     const fixture = createFixture('darwin')
     await fixture.seedRelayConfig('approval_policy', 'sandbox_mode')

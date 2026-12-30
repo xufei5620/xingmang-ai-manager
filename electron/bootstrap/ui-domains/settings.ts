@@ -211,12 +211,16 @@ export function createSettingsRuntime(
   }
 
   const messages = createSettingsMessages({
+    remoteNotice: hostOptions.codexRemote?.pausedNotice,
     readStored: () => systemService.readStoredConfig(),
     updateStored: (update) => systemService.updateStoredConfig(update),
     readUsageSharing() {
       const state = readPlatformState()
       return state ? state.preferences.privacy?.anonymousUsage !== false : null
     },
+  })
+  const stopRemoteNotices = hostOptions.codexRemote?.watchAutoStartNotice((notice) => {
+    messages.setRemoteNotice(notice, environment.platform)
   })
 
   function emit(): void {
@@ -341,8 +345,9 @@ export function createSettingsRuntime(
     },
     messages,
     toolNoticed: () => messages.refresh(),
-    accountChanged: ({ userChanged }) => { if (userChanged) messages.forget() },
+    accountChanged: ({ userChanged, previous }) => { if (userChanged) messages.forget(previous !== null) },
     dispose() {
+      stopRemoteNotices?.()
       unsubscribePlatform?.()
       unsubscribePlatform = null
       messages.dispose()

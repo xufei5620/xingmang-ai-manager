@@ -9,7 +9,7 @@ export interface DesktopNotice extends Pick<CustomerNotification, 'key' | 'topic
   readonly target: MessageTarget
 }
 
-const providerNames: Readonly<Record<string, string>> = { codex: 'Codex', claude: 'Claude', dsh: 'DeepSeek' }
+const providerNames: Readonly<Record<string, string>> = { codex: 'Codex', claude: 'Claude Code', dsh: 'DeepSeek' }
 
 const requestTexts: Readonly<Record<ChatInteractiveRequest['kind'], Pick<DesktopNotice, 'title' | 'body'>>> = {
   permission: { title: '待确认', body: '有操作需要确认，请返回星芒处理。' },

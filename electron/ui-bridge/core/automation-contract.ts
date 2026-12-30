@@ -65,9 +65,15 @@ export type AutomationRunStatus =
   | 'unconfirmed'
   | 'skipped'
 
+export const AUTOMATION_QUOTA_FAILURE_MESSAGES = {
+  'chat-allowance-limit': '对话密钥额度不足，任务未完成',
+  'subscription-limit': '订阅额度暂不可用，任务未完成',
+} as const
+
 export type AutomationFailureReason =
   | 'network'
   | 'insufficient-balance'
+  | keyof typeof AUTOMATION_QUOTA_FAILURE_MESSAGES
   | 'ai-unavailable'
   | 'model-unavailable'
   | 'ai-busy'
@@ -138,6 +144,8 @@ export interface AutomationTaskView {
   readonly providerId: string
   /** null 用默认文件夹。 */
   readonly folder: AutomationFolder | null
+  /** 已选的编号不在本账号的文件夹清单里，须由客户重新选。 */
+  readonly folderUnavailable?: boolean
   readonly notifyOnCompletion: boolean
   readonly nextRunAt: string | null
   /** 停下来等客户的那一次，卡片上的「待回答」点进去就是它。 */

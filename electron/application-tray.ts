@@ -3,6 +3,7 @@ import type { TrayAccelerationEntry } from './tray-acceleration'
 import type { NewApiSubscriptionSelf } from './new-api-client'
 import { isOutdatedUpdate, type UpdateSnapshot } from './updater'
 import { resolveUsableSubscription, subscriptionSummaryText } from './subscription-summary'
+import { uiPageNames } from './ui-page-names'
 
 export interface ApplicationTraySnapshot {
   accountLabel?: string | null
@@ -126,9 +127,13 @@ function updateItem(
       return { label: rollback ? `版本更新：正在下载建议回退的 ${rollback} 版` : `版本更新：正在下载${named}`.trimEnd(), click: openPage }
     case 'downloaded':
       // 和更新页「确认重启安装」走同一条 install()，不另开安装路径；没接安装动作时退回更新页。
-      return install
-        ? { label: rollback ? `${entry.systemInstaller ? '' : '重启并'}回退至 ${rollback} 版` : `${entry.systemInstaller ? '安装' : '重启并安装'}${named}`.trimEnd(), click: () => run(install) }
-        : { label: rollback ? `版本更新：建议回退的 ${rollback} 版已下载` : `版本更新：${named}已下载`, click: openPage }
+      if (!install) return { label: rollback ? `版本更新：建议回退的 ${rollback} 版已下载` : `版本更新：${named}已下载`, click: openPage }
+      return {
+        label: rollback
+          ? `${entry.systemInstaller ? '' : '重启并'}回退至 ${rollback} 版`
+          : entry.systemInstaller ? `安装${named}`.trimEnd() : uiPageNames().trayRestartToUpdate(version),
+        click: () => run(install),
+      }
     case 'failed':
       return { label: rollback ? `版本更新：回退至 ${rollback} 版失败，点击查看` : `版本更新：${named}更新失败，点击查看`, click: openPage }
   }

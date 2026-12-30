@@ -22,7 +22,9 @@ export interface BoardNode {
   durationLabel?: string
   /** 所在的分组。 */
   groupId?: string
-  state?: 'planned' | 'queued' | 'running' | 'cancelled' | 'failed' | 'unconfirmed'
+  state?: 'planned' | 'queued' | 'running' | 'cancelled' | 'failed' | 'rejected' | 'unconfirmed'
+  /** 只显示这一轮主程序给客户的说明，工程里仍按旧格式保存。 */
+  failureMessage?: string
   /** 存档把排队和已提交都记作 running，读到生成记录后才能分清。 */
   awaitingTurn?: true
   /** 没做成时扣没扣费。只拿来显示，不存进工程。 */
@@ -112,7 +114,7 @@ export interface SavedBoardNode {
   assetId?: string
   durationLabel?: string
   groupId?: string
-  state?: Exclude<BoardNode['state'], 'queued' | 'cancelled'>
+  state?: Exclude<BoardNode['state'], 'queued' | 'cancelled' | 'rejected'>
   operationId?: string
 }
 
@@ -124,7 +126,7 @@ export interface SavedBoardDocument {
 /** 旧版也要能打开。是否仍能取消只认这次读到的生成记录，不沿用上次关窗时的排队状态。 */
 export function savedNodeState(state: BoardNode['state']): SavedBoardNode['state'] {
   if (state === 'queued') return 'running'
-  if (state === 'cancelled') return 'failed'
+  if (state === 'cancelled' || state === 'rejected') return 'failed'
   return state
 }
 
@@ -365,6 +367,7 @@ export function pasteNodes(document: BoardDocument, clip: BoardDocument, offset:
     state: undefined,
     awaitingTurn: undefined,
     charge: undefined,
+    failureMessage: undefined,
     operationId: undefined,
   }))
   const edges = clip.edges.flatMap(({ from, to }) => {
@@ -439,7 +442,7 @@ export function placePictures(document: BoardDocument, placement: PicturePlaceme
   let { nodes } = document
   if (blank) {
     const { state, operationId, assetId, previewUrl } = first
-    nodes = nodes.map((node) => node === target ? { ...node, state, operationId, assetId, previewUrl, charge: undefined } : node)
+    nodes = nodes.map((node) => node === target ? { ...node, state, operationId, assetId, previewUrl, charge: undefined, failureMessage: undefined } : node)
   }
   const added = blank ? others : pictures
   // 空格子里没有图可以参考，新的几格跟它连着同样的来源。

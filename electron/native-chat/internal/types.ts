@@ -150,6 +150,15 @@ interface TurnScope extends EventScope {
   readonly clientRequestId: string
 }
 
+interface InterruptedTurn extends TurnScope {
+  readonly toolClosed: boolean
+  readonly reason: ChatTurnStopReason | null
+  readonly hasProgress: boolean
+  readonly requestSent?: boolean
+  /** Without a receipt, hasProgress may only be preventing an automatic replay. */
+  readonly sendUnconfirmed?: true
+}
+
 /**
  * A port hears only of the turns that it has sent itself. Every turn that has
  * started ends with exactly one of `completed`, `stopped` and `failed`, once
@@ -172,8 +181,8 @@ export type HostedChatEvent =
   | (TurnScope & { readonly type: 'question-opened'; readonly request: ChatQuestionPromptRequest })
   | (TurnScope & { readonly type: 'request-closed'; readonly requestId: string; readonly confirmed?: boolean })
   | (TurnScope & { readonly type: 'completed'; readonly toolClosed: boolean; readonly answer: string; readonly contextUsage: ChatContextUsage })
-  | (TurnScope & { readonly type: 'stopped'; readonly toolClosed: boolean; readonly reason: ChatTurnStopReason | null; readonly hasProgress: boolean; readonly requestSent?: boolean })
-  | (TurnScope & { readonly type: 'failed'; readonly toolClosed: boolean; readonly error: HostedChatError; readonly reason: ChatTurnStopReason | null; readonly hasProgress: boolean; readonly requestSent?: boolean })
+  | (InterruptedTurn & { readonly type: 'stopped' })
+  | (InterruptedTurn & { readonly type: 'failed'; readonly error: HostedChatError })
   /** All turns are stopped and earlier leases are refused from here on. */
   | { readonly type: 'account-reset'; readonly origin: HostedChatOrigin; readonly lease: UiAccountLease | null }
 

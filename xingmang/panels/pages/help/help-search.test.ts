@@ -87,7 +87,7 @@ describe('help content', () => {
 
   it('separates stopping a run, disabling a schedule and pending requests', () => {
     const text = article('automations').steps.map(({ text }) => text).join('\n')
-    expect(text).toMatch(/开关.*排队.*尝试停止.*已发出.*仍可能扣费/)
+    expect(text).toMatch(/开关.*排队.*不再定时运行.*不会停止正在执行.*“停止本次”.*已发出.*仍可能扣费/)
     expect(text).toMatch(/仍需.*“执行记录”.*单独处理.*“待回答”.*“回答”.*“待确认”.*“查看”/)
   })
 
@@ -112,11 +112,14 @@ describe('help content', () => {
     expect(steps.find((text) => text.includes('确认框'))).toMatch(/“重新生成”.*重试一张.*只.*一张.*“先不生成”/)
   })
 
-  it('warns about replacing the draft before offering prompt editing on the image page only', () => {
+  it('distinguishes editing a refused board prompt from retrying the original picture', () => {
     const steps = article('image-failed').steps.map(({ text }) => text)
-    expect(steps.find((text) => text.includes('“修改描述”'))).toMatch(/“生成图片”页.*先.*复制.*“修改描述”.*原描述.*替换.*输入框/)
-    expect(steps).toContainEqual(expect.stringMatching(/画布.*只有“重试”.*没有“修改描述”/))
+    expect(steps.find((text) => text.includes('“改描述”'))).toMatch(/“生成图片”页.*先.*复制.*“改描述”.*原描述.*替换.*输入框/)
+    expect(steps).toContainEqual(expect.stringMatching(/画布.*审核.*“改描述”.*不会.*生成/))
+    expect(steps).toContainEqual(expect.stringMatching(/“重试”.*原描述.*可能已扣费.*“先不生成”/))
+    expect(steps.join('')).not.toContain('只有“重试”')
     expect(search('修改描述 输入框')).toContain('image-failed')
+    expect(search('改描述 审核')).toContain('image-failed')
   })
 
   it('separates possible image charges, recovery and a new paid attempt', () => {

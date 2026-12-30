@@ -163,6 +163,17 @@ const PLAIN_VERSION = /^\d{1,5}\.\d{1,5}\.\d{1,5}$/
 // 线上那份里的版本号照客户端 electron/service-status.ts 的 readVersion 认：去掉空白和前导 v，可带预发布后缀。
 const CLIENT_VERSION = /^\d{1,5}\.\d{1,5}\.\d{1,5}(?:-[0-9A-Za-z.-]{1,40})?$/
 
+// compareReleaseVersions 按数字比较，忽略构建信息，客户端却逐字查撤回名单。
+// 发布只认两边都能唯一表示的版本。第一个连字符分隔预发布段，后面的连字符属于标识符。
+function isReleaseVersion(value) {
+  if (typeof value !== 'string' || !CLIENT_VERSION.test(value)) return false
+  return value.replace('-', '.').split('.').every((part) => {
+    if (!part) return false
+    if (!/^\d+$/.test(part)) return true
+    return !/^0\d/.test(part) && Number.isSafeInteger(Number(part))
+  })
+}
+
 function plainVersion(value) {
   const version = String(value ?? '').trim().replace(/^v/i, '')
   if (!PLAIN_VERSION.test(version)) throw new StatusInputError(`版本号要写成 0.2.10 这样：${value}`)
@@ -236,6 +247,19 @@ const statusFieldChecks = {
 const STATUS_FIELDS = new Set(['badVersions', 'badVersionPlatforms', ...Object.keys(statusFieldChecks)])
 const STATUS_METADATA = new Set(['updatedAt', 'switchesUpdatedAt', 'serviceSwitchesSignature', SIGNATURE_FIELD])
 
+function hasStatusContent(fields) {
+  return fields.some(key => STATUS_FIELDS.has(key) && !STATUS_METADATA.has(key))
+}
+
+// 只看顶层，扩展对象里的 message 等字段不代表服务出错。撤回名单只认客户端的确切拼法。
+function ambiguousStatusField(key) {
+  if (STATUS_FIELDS.has(key)) return false
+  const name = key.toLowerCase().replace(/[\s_.-]/g, '')
+  return /^(?:err(?:or)?s?|err(?:or)?(?:code|message|msg|description|type|details?)|errno|exception|fault|failed|failure|iserror|haserror)$/.test(name)
+    || /^(?:status(?:code|text)?|httpstatus(?:code)?|code|message|msg|detail|title|reason|result|(?:is)?success|ok)$/.test(name)
+    || /^(?:badversion|withdrawnversion|withdrawal|revokedversion)/.test(name)
+}
+
 // 只有发布流程需要据此断言某个版本「从未撤回」。保留空对象、扩展字段和嵌套的维护通知，
 // 但不能把服务报错、解码损坏或相互矛盾的记录当成空名单。错误不携带远端内容。
 function parseReleaseWithdrawals(input) {
@@ -251,17 +275,15 @@ function parseReleaseWithdrawals(input) {
   }
   const fields = Object.keys(status)
   if (!fields.length) return []
-  if (fields.some(key => /^(?:errors?|error_?(?:code|message|description)|status(?:_?code)?|code|message|msg|detail|title|reason|result|success|ok)$/i.test(key))) {
-    throw unreadable
-  }
+  if (fields.some(ambiguousStatusField)) throw unreadable
   // 清空最后一项后会只剩更新时间和签名。陌生的响应即使也带了时间，仍不能拿来判定撤回。
-  if (!fields.some(key => STATUS_FIELDS.has(key) && !STATUS_METADATA.has(key))
+  if (!hasStatusContent(fields)
     && !(status.updatedAt !== undefined && fields.every(key => key === 'updatedAt' || key === SIGNATURE_FIELD))) {
     throw unreadable
   }
   const { badVersions = [], badVersionPlatforms } = status
   const versions = Array.isArray(badVersions) ? badVersions.map(clientVersion) : null
-  if (!versions || versions.includes(null)) {
+  if (!versions || !versions.every(isReleaseVersion)) {
     throw new StatusInputError('service-status.json 的撤回名单格式不对')
   }
   if (badVersionPlatforms !== undefined) {
@@ -375,14 +397,15 @@ function applyBadVersions(current, input, currentPlatforms) {
   const { versions, scoped } = readBadVersions(current, currentPlatforms)
   for (const token of raw.split(/[\s,，]+/).filter(Boolean)) {
     const { value, platforms } = splitReleasePlatforms(token)
-    if (value.startsWith('-')) {
-      if (platforms) throw new StatusInputError(`移出撤回名单时只写版本号，不带平台：${token}`)
-      const version = plainVersion(value.slice(1))
+    const removing = value.startsWith('-')
+    if (removing && platforms) throw new StatusInputError(`移出撤回名单时只写版本号，不带平台：${token}`)
+    const version = plainVersion(removing ? value.slice(1) : value)
+    if (!isReleaseVersion(version)) throw new StatusInputError('撤回版本号的每一段都不能多写前导零')
+    if (removing) {
       versions.delete(version)
       scoped.delete(version)
       continue
     }
-    const version = plainVersion(value)
     if (!platforms) {
       versions.add(version)
       scoped.delete(version)
@@ -501,7 +524,8 @@ function readKnownIssues(current) {
   const issues = new Map()
   for (const entry of Array.isArray(current) ? current.slice(0, MAX_KNOWN_ISSUES) : []) {
     if (!isRecord(entry) || typeof entry.message !== 'string') continue
-    const page = entry.page === undefined ? 'all' : String(entry.page).trim().toLowerCase()
+    if (entry.page !== undefined && typeof entry.page !== 'string') continue
+    const page = entry.page === undefined ? 'all' : entry.page.trim().toLowerCase()
     const scope = readSwitchScope(entry)
     if (!KNOWN_ISSUE_PAGES.includes(page) || !scope || !entry.message.trim()) continue
     const action = KNOWN_ISSUE_ACTIONS.includes(entry.action) ? entry.action : null
@@ -615,7 +639,8 @@ function applyPaymentMethodsOff(current, input) {
 
 // 客户端认名字不分大小写（install:codexdesktop 也算），这里一样，写回去用名单上的写法。
 function featureId(value) {
-  const name = String(value ?? '').trim().toLowerCase()
+  if (typeof value !== 'string') return null
+  const name = value.trim().toLowerCase()
   return FEATURE_IDS.find((id) => id.toLowerCase() === name) ?? null
 }
 
@@ -998,6 +1023,11 @@ function applyStatusChanges(current, changes, now = new Date()) {
   next.updatedAt = now.toISOString()
   // updatedAt 每次都换，线上那个签名到这里一定对不上了：拿掉，上传前由 service-status-signature.cjs 重新签。
   delete next[SIGNATURE_FIELD]
+  // 清完最后一项仍有扩展时，显式写空名单。读取端不能仅凭更新时间信任任意响应。
+  const fields = Object.keys(next)
+  if (!hasStatusContent(fields) && fields.some(key => !STATUS_FIELDS.has(key)) && hasStatusContent(Object.keys(current))) {
+    next.badVersions = []
+  }
   const text = `${JSON.stringify(next, null, 2)}\n`
   if (Buffer.byteLength(text) > MAX_STATUS_BYTES) throw new StatusInputError('状态文件超过 16 KB，客户端会拒绝读取')
   return next
@@ -1235,4 +1265,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { LINK_LIKE, STATUS_FIELDS, StatusInputError, applyAccountGroups, applyBadVersions, applyCliModels, applyFeaturesOff, applyKnownIssues, applyMinimumVersion, applyPaymentMethodsOff, applyRollout, applyStatusChanges, buildApprovalSummary, buildServiceSwitchesPayload, signServiceSwitches, describeStatus, describeStatusWarnings, escapeWorkflowCommand, isNonInteractiveCliModel, normalizeMessage, normalizeUntil, parseCurrentStatus, parsePublishedDates, parseReleaseWithdrawals, validReleasePlatforms }
+module.exports = { LINK_LIKE, STATUS_FIELDS, StatusInputError, applyAccountGroups, applyBadVersions, applyCliModels, applyFeaturesOff, applyKnownIssues, applyMinimumVersion, applyPaymentMethodsOff, applyRollout, applyStatusChanges, buildApprovalSummary, buildServiceSwitchesPayload, signServiceSwitches, describeStatus, describeStatusWarnings, escapeWorkflowCommand, isNonInteractiveCliModel, isReleaseVersion, normalizeMessage, normalizeUntil, parseCurrentStatus, parsePublishedDates, parseReleaseWithdrawals, validReleasePlatforms }

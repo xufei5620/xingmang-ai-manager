@@ -80,18 +80,27 @@ export function createAutomationService(environment: AutomationEnvironment): Aut
   async function buildOverview(current: AutomationSession): Promise<AutomationOverview> {
     await current.ready()
     if (session !== current) throw new AutomationError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试。')
-    const [aiOptions, launchAtLogin] = await Promise.all([
+    const bound = new Set(current.getState().tasks.flatMap(task => task.folder ? [task.folder.folderId] : []))
+    const [aiOptions, launchAtLogin, folderIds] = await Promise.all([
       environment.conversations.listAiOptions(current.getLease()).catch((error: unknown) => {
         environment.onError(error)
         return []
       }),
       environment.host.readLaunchAtLogin().catch(() => null),
+      // 清单暂时被占用、来自新版时，不把原授权说成丢了，也不让它挡住其他任务。
+      bound.size ? environment.host.readFolderIds?.(current.getLease()).catch(() => null) : null,
     ])
     // 等上面两样的时候可能又变了，最后才取状态。
     const state = current.getState()
     const now = environment.now()
     return {
-      tasks: state.tasks.map((task) => toTaskView(task, state, now)),
+      tasks: state.tasks.map((task) => {
+        const view = toTaskView(task, state, now)
+        // 读清单期间刚选的文件夹不在这一批里。
+        return task.folder && folderIds && bound.has(task.folder.folderId) && !folderIds.has(task.folder.folderId)
+          ? { ...view, folderUnavailable: true }
+          : view
+      }),
       runs: state.runs.map(toRunView),
       attentionCount: countAttention(state),
       aiOptions,

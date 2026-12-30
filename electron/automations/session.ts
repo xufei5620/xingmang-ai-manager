@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { awakeCheckIntervalMs, createAwakeClock } from '../awake-deadline'
 import type { RealmAccountOwner } from '../realm-account'
 import type {
   AutomationConversationEvent, AutomationConversationPort, AutomationHostPort, AutomationNotice, AutomationSendResult,
@@ -13,7 +14,7 @@ import { createTaskScheduler, type DueTask, type DueTaskOutcome, type TaskSchedu
 import { AutomationStoreError } from './account-file'
 import { isStoredRun, isStoredTask, pruneRuns, type AutomationState, type AutomationStore, type StoredRun, type StoredTask } from './store'
 import {
-  AUTOMATION_LIMITS,
+  AUTOMATION_LIMITS, AUTOMATION_QUOTA_FAILURE_MESSAGES,
   type AutomationErrorCode, type AutomationFailureReason, type AutomationFolder, type AutomationRunView,
   type AutomationTaskDraft, type AutomationTaskView,
 } from '../ui-bridge/core/automation-contract'
@@ -33,6 +34,8 @@ export interface AutomationEnvironment {
   readonly host: AutomationHostPort
   readonly limiter: UnattendedRateLimiter
   readonly now: () => Date
+  /** 实际运行时用单调时钟，避免调整系统日期影响时限。未提供时跟随调度器的时钟。 */
+  readonly monotonicNow?: () => number
   readonly setTimer: (callback: () => void, delayMs: number) => () => void
   readonly startDelay?: (taskId: string) => number
   readonly currentVersion?: string
@@ -102,7 +105,7 @@ interface Flight {
   /** 这一次里客户已经处理过一项。 */
   attended: boolean
   activeMs: number
-  activeSince: number | null
+  stopActive: (() => number) | null
   cancelTimer: (() => void) | null
 }
 
@@ -194,6 +197,8 @@ export function createAutomationSession(
   resumeFrom?: AutomationSession | null,
 ): AutomationSession {
   const { store, conversations, host, limiter, now, setTimer } = environment
+  const monotonicNow = environment.monotonicNow ?? (() => now().getTime())
+  let resumedAt = -Infinity
   const signedInAt = localSlot(now())
   let state: AutomationState = { tasks: [], runs: [] }
   let chain: Promise<unknown> = Promise.resolve()
@@ -313,6 +318,7 @@ export function createAutomationSession(
     else if (run.status === 'unconfirmed') notify(run, 'failed', describeAutomationPause(run))
     else if (run.failureReason === 'conversation-in-use') notify(run, 'failed', CHAT_CONVERSATION_IN_USE_MESSAGE)
     else if (run.failureReason === 'model-unavailable') notify(run, 'failed', CHAT_MODEL_UNAVAILABLE_MESSAGE)
+    else if (run.failureReason === 'chat-allowance-limit' || run.failureReason === 'subscription-limit') notify(run, 'failed', AUTOMATION_QUOTA_FAILURE_MESSAGES[run.failureReason])
     else notify(run, 'failed', run.failureReason === 'insufficient-balance' ? '余额不足，未完成' : '未完成')
   }
 
@@ -403,7 +409,7 @@ export function createAutomationSession(
       earlyEnd: null,
       attended: false,
       activeMs: 0,
-      activeSince: null,
+      stopActive: null,
       cancelTimer: null,
     }
     flights.set(run.runId, flight)
@@ -454,19 +460,61 @@ export function createAutomationSession(
     }
   }
 
+  /**
+   * 到点派发仍看日历。已经交出去的事按醒着的时间计：等回执时给网络留出恢复时间，
+   * 累计运行时长则保留睡前已经用掉的部分。到期回调有时比系统的唤醒通知先到。
+   */
+  function timeWork(mode: 'active' | 'stall', delayMs: number, expire: () => void): () => number {
+    const intervalMs = Math.min(awakeCheckIntervalMs, Math.ceil(delayMs / 4))
+    let sampledAt = monotonicNow()
+    const clock = createAwakeClock({ now: () => sampledAt, intervalMs })
+    let previous = 0
+    let elapsed = 0
+    let cancel = setTimer(check, intervalMs)
+
+    function measure(): number {
+      const resumed = resumedAt > sampledAt
+      sampledAt = monotonicNow()
+      const { awakeMs, woke } = clock.read()
+      const step = awakeMs - previous
+      previous = awakeMs
+      // 睡眠那一拍连最后十几秒也不能算进一小时。停止的窗口比公共时钟的睡眠阈值还短，
+      // 四次检查全部错过时也先等原回执，不能刚醒就报结果未确认。
+      if (woke || resumed || (mode === 'stall' && step >= delayMs)) {
+        if (mode === 'stall') elapsed = 0
+      } else {
+        elapsed += step
+      }
+      return elapsed
+    }
+
+    function check(): void {
+      const remaining = delayMs - measure()
+      if (remaining <= 0) expire()
+      else cancel = setTimer(check, Math.min(intervalMs, Math.ceil(remaining)))
+    }
+
+    return () => {
+      cancel()
+      return measure()
+    }
+  }
+
   function stopClock(flight: Flight): void {
     flight.cancelTimer?.()
     flight.cancelTimer = null
-    if (flight.activeSince !== null) flight.activeMs += performance.now() - flight.activeSince
-    flight.activeSince = null
+    if (flight.stopActive) flight.activeMs += flight.stopActive()
+    flight.stopActive = null
   }
 
   /** 只算真的在跑的时间，等客户回答的不算。 */
   function startClock(runId: string, flight: Flight): void {
-    if (flight.activeSince !== null) return
+    if (flight.stopActive) return
     flight.cancelTimer?.()
-    flight.activeSince = performance.now()
-    flight.cancelTimer = setTimer(() => void pauseLongRun(runId).catch(environment.onError), Math.max(1, MAX_ACTIVE_MS - flight.activeMs))
+    flight.cancelTimer = null
+    flight.stopActive = timeWork('active', Math.max(1, MAX_ACTIVE_MS - flight.activeMs), () => {
+      void pauseLongRun(runId).catch(environment.onError)
+    })
   }
 
   function land(runId: string): void {
@@ -490,7 +538,7 @@ export function createAutomationSession(
     if (!flight) return
     stopClock(flight)
     flight.occupying = true
-    flight.cancelTimer = setTimer(() => land(runId), MAX_ACTIVE_MS)
+    flight.cancelTimer = timeWork('active', MAX_ACTIVE_MS, () => land(runId))
   }
 
   function pauseLongRun(runId: string): Promise<void> {
@@ -507,7 +555,12 @@ export function createAutomationSession(
   /** 对话那边一直不回应时不能永远等下去。晚到的失败已经没人等，只记下来。 */
   async function withDeadline<T, TLate>(work: Promise<T>, delayMs: number, late: TLate): Promise<T | TLate> {
     let cancelTimer = () => {}
-    const timeout = new Promise<TLate>((resolve) => { cancelTimer = setTimer(() => resolve(late), delayMs) })
+    const timeout = new Promise<TLate>((resolve) => {
+      // 退出、换账号和本地读记录都有独立的短时限，不能因网络恢复而推迟。
+      cancelTimer = closing || delayMs === READ_ANSWER_TIMEOUT_MS
+        ? setTimer(() => resolve(late), delayMs)
+        : timeWork('stall', delayMs, () => resolve(late))
+    })
     try {
       return await Promise.race([work, timeout])
     } finally {
@@ -561,7 +614,7 @@ export function createAutomationSession(
       })))
       land(runId)
     } else if (receipt) {
-      await finishTurn(run, receipt)
+      await finishTurn(run, receipt, true)
     } else {
       await finishUnconfirmed(runId, true)
     }
@@ -777,7 +830,7 @@ export function createAutomationSession(
     }
   }
 
-  async function finishTurn(run: StoredRun, event: TurnReceipt): Promise<void> {
+  async function finishTurn(run: StoredRun, event: TurnReceipt, stopRequested = false): Promise<void> {
     const { runId } = run
     const flight = flights.get(runId)
     if (event.type !== 'completed' && flight?.outcome === 'pending' && !flight.controller.signal.aborted) {
@@ -788,7 +841,7 @@ export function createAutomationSession(
     const updateFrom = interruptedByQuit.get(runId) ?? run.pendingUpdateFrom
     const next = settleTurn(state, run, event, isoNow(), {
       reason: interruptedByQuit.has(runId) || updateFrom ? 'app-restarted' : undefined,
-      updateFrom,
+      updateFrom, stopRequested,
       sendUncertain: !!flight && flight.outcome !== 'accepted',
     })
     if (next === state) return
@@ -1137,7 +1190,10 @@ export function createAutomationSession(
       return viewTask(task.taskId)
     }),
     wake: () => scheduler.wake(),
-    resumed: () => scheduler.resumed(),
+    resumed() {
+      resumedAt = monotonicNow()
+      scheduler.resumed()
+    },
     async disconnect() {
       unsubscribe()
       await chain

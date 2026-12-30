@@ -58,8 +58,12 @@ export const agentsDomain = defineUiDomain<AgentsDomainService>()({
     setSource: {
       log: 'normal',
       input(value) {
-        const input = requirePlainObject(value, ['toolId', 'source'], '账号来源')
-        return { toolId: requireToolId(input.toolId), source: requireSource(input.source) }
+        const input = requirePlainObject(value, ['toolId', 'source', 'onlyIfAnotherAccount'], '账号来源')
+        const toolId = requireToolId(input.toolId)
+        const source = requireSource(input.source)
+        if (!('onlyIfAnotherAccount' in input)) return { toolId, source }
+        if (input.onlyIfAnotherAccount !== true || source !== 'account') fail('未知的账号切换方式')
+        return { toolId, source, onlyIfAnotherAccount: true as const }
       },
     },
     saveOwnKey: {

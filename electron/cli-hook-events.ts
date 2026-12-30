@@ -46,6 +46,8 @@ export interface CliHookEvent {
   startedAt?: number
   /** Grok 每一轮的编号：打断的报告可能晚于下一轮的开始，靠它别把新的一轮当成结束了。 */
   turn?: string
+  /** 打开终端时那一次登录的随机标记，旧终端或自行启动的工具可能没有。 */
+  notificationScope?: string
 }
 
 const eventKinds: ReadonlySet<string> = new Set<CliHookEventKind>(['started', 'finished', 'failed', 'waiting', 'cancelled', 'ended'])
@@ -65,7 +67,7 @@ export function parseCliHookEvent(text: string): CliHookEvent | null {
     return null
   }
   if (!isRecord(value) || value.version !== 1) return null
-  const { tool, event: kind, reason, session, at, startedAt, turn } = value
+  const { tool, event: kind, reason, session, at, startedAt, turn, notificationScope } = value
   if (tool !== 'claude' && tool !== 'gemini' && tool !== 'codex' && tool !== 'grok') return null
   if (!isEventKind(kind)) return null
   // Codex 的 notify 只报「做完」，其余几类出现就是伪造的；打断只有 Grok 报。
@@ -74,17 +76,22 @@ export function parseCliHookEvent(text: string): CliHookEvent | null {
   if (typeof at !== 'number' || !Number.isSafeInteger(at) || at <= 0) return null
   if (typeof session !== 'string' || !/^[A-Za-z0-9_.:-]{0,100}$/.test(session)) return null
   if (turn !== undefined && (tool !== 'grok' || typeof turn !== 'string' || !/^[A-Za-z0-9_.:-]{1,100}$/.test(turn))) return null
-  const turnField = typeof turn === 'string' ? { turn } : {}
+  if (notificationScope !== undefined && (typeof notificationScope !== 'string' || !/^[0-9a-f]{32}$/.test(notificationScope))) return null
+  const fields = {
+    session, at,
+    ...(typeof turn === 'string' ? { turn } : {}),
+    ...(typeof notificationScope === 'string' ? { notificationScope } : {}),
+  }
   if (kind === 'finished' && startedAt !== undefined) {
     if (typeof startedAt !== 'number' || !Number.isSafeInteger(startedAt) || startedAt <= 0 || startedAt > at) return null
-    return { tool, event: kind, session, at, startedAt, ...turnField }
+    return { tool, event: kind, ...fields, startedAt }
   }
-  if (tool === 'codex') return { tool, event: 'finished', session, at }
+  if (tool === 'codex') return { tool, event: 'finished', ...fields }
   if (kind === 'failed') {
     if (typeof reason !== 'string' || !failureReasons.has(reason)) return null
-    return { tool, event: kind, reason: reason as TerminalFailureReason, session, at, ...turnField }
+    return { tool, event: kind, reason: reason as TerminalFailureReason, ...fields }
   }
-  return { tool, event: kind, session, at, ...turnField }
+  return { tool, event: kind, ...fields }
 }
 
 /**
@@ -159,6 +166,8 @@ export function createCliTurnTracker(options: {
 export interface CliHookEventMonitorOptions {
   directory: string
   notify: (notice: TerminalNotice, eventKey: string) => void
+  /** 提供时只弹本次登录启动的工具的提醒，未登录或切换中返回 null。 */
+  readNotificationScope?: () => string | null
   /** 每一条通过校验、不陈旧的记录都交一份出去（防睡用），通知弹不弹与它无关。 */
   onEvent?: (event: CliHookEvent) => void
   now?: () => number
@@ -178,7 +187,8 @@ function removeEntry(filePath: string): void {
 
 export function createCliHookEventMonitor(options: CliHookEventMonitorOptions) {
   const now = options.now ?? Date.now
-  const tracker = createCliTurnTracker()
+  let tracker = createCliTurnTracker()
+  let trackerScope: string | null = null
   const handled = new Set<string>()
   let watcher: { close(): void } | null = null
   let poller: ReturnType<typeof setInterval> | null = null
@@ -213,6 +223,16 @@ export function createCliHookEventMonitor(options: CliHookEventMonitorOptions) {
     if (!event) return
     if (current - event.at > STALE_EVENT_MS || event.at - current > STALE_EVENT_MS) return
     options.onEvent?.(event)
+    if (options.readNotificationScope) {
+      // Filter before tracking. Even a silent event can consume a cooldown or close
+      // a matching session in another login. Keep-awake is machine-wide.
+      const scope = options.readNotificationScope()
+      if (trackerScope !== scope) {
+        trackerScope = scope
+        tracker = createCliTurnTracker()
+      }
+      if (!scope || scope !== event.notificationScope) return
+    }
     const notice = tracker.observe(event)
     if (!notice) return
     options.log?.('info', 'cli-hook.notice', '终端里的工具有事要告诉用户', { tool: notice.tool, event: notice.event, ...(notice.event === 'failed' ? { reason: notice.reason } : {}) })

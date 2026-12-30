@@ -142,7 +142,7 @@ function errorText(error: unknown): string {
   return typeof reason === 'string' && reason.trim() ? reason : '未提供错误详情'
 }
 
-/** 接在「……没有完成：」后面再补句号的那一段：原话自己带句号时不再叠一个（「后再试。。」）。 */
+/** 错误原因和自检摘要有时自带句号，拼入提示时只补一个。 */
 function reasonClause(error: unknown): string {
   return errorText(error).replace(/[。.]+$/, '')
 }
@@ -275,7 +275,7 @@ export async function switchAccountSource(
   const status = verified ? '连接自检通过。'
     : verdict === 'serviceUnavailable' ? `但本次未能确认可用：${networkFailureMessages.serviceUnavailable}`
       : verdict === 'quota' && check ? `但${check.summary}。${check.nextStep ? `${check.nextStep}。` : ''}`
-        : check ? `本次未能确认可用：${check.summary}。`
+        : check ? `本次未能确认可用：${reasonClause(check.summary)}。`
           : `连接自检未完成，请稍后${uiPageNames().checkAgain}。`
   return {
     provider, target, backupId, verified, loginRequired: false,

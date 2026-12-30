@@ -293,7 +293,7 @@ describe('DeepSeek desktop', () => {
 
   it('explains when Windows refused the handoff without forwarding the local path', async () => {
     const f = fixture({ launchProcess: async () => { throw new Error('spawn error ' + signed.path) } })
-    await expect(f.service.launch(() => true)).rejects.toThrow(/^Windows 未能打开 DeepSeek 桌面版，请在开始菜单中确认它能否打开。$/)
+    await expect(f.service.launch(() => true)).rejects.toThrow(/^Windows 未能打开 DeepSeek 桌面端，请在开始菜单中确认它能否打开。$/)
   })
 
 

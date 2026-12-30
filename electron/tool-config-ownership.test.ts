@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as TOML from '@iarna/toml'
 import { AppSettingsStore } from './app-settings'
-import { providerBaseUrls, providerIds, type ProviderId } from './catalog'
+import { activeProviderIds, providerBaseUrls, providerIds, type ProviderId } from './catalog'
 import {
   codexConfigSnapshotPaths,
   geminiUsageStatisticsRecordName,
@@ -46,6 +46,84 @@ function fixture() {
 }
 
 afterEach(() => { vi.restoreAllMocks(); for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true }) })
+
+describe('another account in the tool configuration summary', () => {
+  const previous = JSON.stringify(['solov', 582701])
+  const cached = { id: 1, provider: 'codex' as const, group: 'fixture', name: 'Fixture', key: 'sk-fixture-user-secret' }
+
+  async function written(provider: ProviderId = 'codex', site = 'solov', owner = previous) {
+    const f = fixture()
+    const urls = relayProviderBaseUrls(site, 'primary')
+    saveProviderConfig(provider, f.payload.apiKey, f.payload.model, 'reset', f.roots, {}, urls)
+    await f.ownership.write(provider, inspectProviderConfig(provider, f.roots, urls), 'account', owner)
+    return { ...f, service: f.makeService() }
+  }
+
+  it.each(activeProviderIds)('flags the unchanged %s config after switching accounts without disclosing its owner or granting consent', async (provider) => {
+    const f = await written(provider)
+    const record = fs.readFileSync(f.ownerFile(), 'utf8')
+    const summary = f.service.getConfig(false).providers[provider]
+    expect(summary).toMatchObject({ usesAnotherAccount: true, configurationOwnership: 'unknown', matchesRelay: true })
+    expect(JSON.stringify(summary)).not.toContain('582701')
+    expect(JSON.stringify(summary)).not.toContain(JSON.parse(record).identity)
+    expect(JSON.stringify(summary)).not.toContain(f.payload.apiKey)
+    expect(f.service.getConfig(true).providers[provider]).not.toHaveProperty('usesAnotherAccount')
+    f.setOwner(null)
+    expect(f.service.getConfig(false).providers[provider]).not.toHaveProperty('usesAnotherAccount')
+    f.setOwner(previous)
+    expect(f.service.getConfig(false).providers[provider]).not.toHaveProperty('usesAnotherAccount')
+    expect(fs.readFileSync(f.ownerFile(), 'utf8')).toBe(record)
+    expect(f.fetch).not.toHaveBeenCalled()
+  })
+
+  it('respects the recorded site even for the same numeric user and rechecks credentials there', async () => {
+    const f = await written('codex', 'solov-api', JSON.stringify(['solov-api', 36]))
+    const config = () => f.service.getConfig(false).providers.codex
+    expect(config()).toMatchObject({ usesAnotherAccount: true, configurationOwnership: 'unknown', matchesRelay: false })
+    const [file] = providerConfigPaths('codex', f.roots)
+    const original = fs.readFileSync(file, 'utf8')
+    fs.writeFileSync(file, original.replace('base_url =', 'env_key = "OTHER_CREDENTIAL"\nbase_url ='))
+    expect(config()).not.toHaveProperty('usesAnotherAccount')
+    fs.writeFileSync(file, 'profile = "personal"\n' + original)
+    expect(config()).not.toHaveProperty('usesAnotherAccount')
+  })
+
+  it('defers to current-account cache evidence and the explicit official source', async () => {
+    const f = await written()
+    expect(f.service.getConfig(false, [cached]).providers.codex).not.toHaveProperty('usesAnotherAccount')
+    const replaced = { ...cached, key: 'fixture-replacement', replacedKeyDigests: [managedKeyDigest(cached.key)] }
+    expect(f.service.getConfig(false, [replaced]).providers.codex).not.toHaveProperty('usesAnotherAccount')
+    await new AppSettingsStore(path.join(f.data, 'settings.json'), f.root).setOfficialProvider('codex', true)
+    expect(f.service.getConfig(false).providers.codex).not.toHaveProperty('usesAnotherAccount')
+  })
+
+  it('does not infer another owner from a changed credential, route, retired tool or unsigned config', async () => {
+    const f = await written()
+    const summary = () => f.service.getConfig(false).providers.codex
+    saveProviderConfig('codex', 'fixture-edited', f.payload.model, 'reset', f.roots, {}, providerBaseUrls)
+    expect(summary()).not.toHaveProperty('usesAnotherAccount')
+    saveProviderConfig('codex', f.payload.apiKey, f.payload.model, 'reset', f.roots, {}, relayProviderBaseUrls('solov', 'direct'))
+    expect(summary()).not.toHaveProperty('usesAnotherAccount')
+    fs.unlinkSync(f.ownerFile())
+    expect(summary()).not.toHaveProperty('usesAnotherAccount')
+    expect((await written('gemini')).service.getConfig(false).providers.gemini).not.toHaveProperty('usesAnotherAccount')
+  })
+
+  it('rejects manual, incomplete, pending, inconsistent and unrecognized ownership records', async () => {
+    const f = await written()
+    const file = f.ownerFile()
+    const record = JSON.parse(fs.readFileSync(file, 'utf8'))
+    for (const change of [
+      { source: 'manual' }, { source: 'unknown' }, { version: 1 }, { owner: undefined }, { pendingRoute: {} },
+      { owner: 'invalid' }, { owner: JSON.stringify(['solov', 0]) }, { owner: JSON.stringify(['solov', '36']) },
+      { owner: JSON.stringify(['solov-api', 37]) }, { owner: JSON.stringify(['other', 37]) },
+      { owner: '["solov", 36]' }, { legacyManualIdentity: record.identity }, { unrecognized: true },
+    ]) {
+      fs.writeFileSync(file, JSON.stringify({ ...record, ...change }))
+      expect(f.service.getConfig(false).providers.codex).not.toHaveProperty('usesAnotherAccount')
+    }
+  })
+})
 
 describe('durable tool configuration ownership', () => {
   it('protects an externally configured same-site key before any model request', async () => {

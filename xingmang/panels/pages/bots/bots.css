@@ -74,6 +74,7 @@ button.bots-perch:hover { transform: scale(1.05); }
 
 /* 全部 Bot */
 .bots-overview { padding-bottom: 28px; }
+.bots-archive-warning { padding: 20px 24px 0; }
 /* 按钮底边 52px，飞起 26px，最高再上移 9px，给旋转和悬停放大留 10px。 */
 .bots-overview .bots-scene-stage { margin-top: max(0px, 97px - var(--bots-flight-top, 97px)); }
 .bots-create { position: absolute; right: 24px; top: 16px; z-index: 3; }
@@ -167,6 +168,12 @@ button.bots-run:hover { background: var(--fill); }
 .bots-setting small { display: block; font-size: 13px; line-height: 22.5px; color: var(--ink-3); overflow-wrap: anywhere; }
 .bots-setting > input { height: 40px; }
 .bots-setting.warning { background: var(--gold-fill); border-radius: 18px 18px 0 0; }
+.bots-folder-files, .bots-file-hint { padding: 10px 18px; color: var(--ink-2); font-size: 14px; overflow-wrap: anywhere; }
+.bots-folder-files summary { cursor: pointer; }
+.bots-folder-files .bots-source-files { padding: 4px 0; max-height: 240px; overflow: hidden auto; }
+.bots-folder-files .bots-source-files > button { gap: 6px; font-size: 13px; }
+.bots-folder-files .bots-source-files > button > span:last-child { max-width: 45%; line-height: 1.2; }
+.bots-folder-files > div:last-child { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; margin-top: 6px; font-size: 13px; }
 .bots-setting-icon { width: 36px; height: 36px; border-radius: 11px; display: grid; place-items: center; background: var(--fill); color: var(--ink-2); flex: none; }
 .bots-remove { margin: 14px 0 0 -4px; align-self: flex-start; }
 .bots-first-run { width: 100%; height: 42px; font-size: 15px; margin-top: 12px; }

@@ -45,10 +45,13 @@ function fixture(platform: NodeJS.Platform = 'win32') {
   const executeVersion = vi.fn(async (_executable: string): Promise<string | null> => 'v24.22.3')
   const installNodeInQueue = vi.fn(async () => upgraded)
   const inspectNetworkRegion = vi.fn(async (): Promise<NetworkRegion> => 'unknown')
+  const resolveSubprocessProxyEnvironment = vi.fn(async () => ({}))
+  const probeLoopbackProxy = vi.fn(async () => true)
   const download = vi.fn()
   const log = vi.fn()
   const service = createHarnessRuntimeService({
     runtimeLog: { log },
+    resolveSubprocessProxyEnvironment, serviceOptions: { probeLoopbackProxy },
     platform, windowsExecutionMode: 'same-user', installationQueue: queue, findInstalledExecutable, executeVersion,
     executeCommand: vi.fn(), registryMetadataFetch: vi.fn(),
     withDownloadAcceleration: (_note, operation) => {
@@ -58,6 +61,7 @@ function fixture(platform: NodeJS.Platform = 'win32') {
   }, { userDataPath, installNodeInQueue, inspectNetworkRegion })
   return {
     service, gate, queue, node, findInstalledExecutable, executeVersion, installNodeInQueue, inspectNetworkRegion, download, log,
+    resolveSubprocessProxyEnvironment, probeLoopbackProxy,
     changeAccount: () => { revision++ },
   }
 }
@@ -208,6 +212,16 @@ describe('npm for a fresh Harness install', () => {
     await expect(service.install(gate.queue(), target)).resolves.toMatchObject({ ready: true })
     expect(download).toHaveBeenCalledBefore(inspectNetworkRegion)
     expect(ensureHarnessInstallation).toHaveBeenCalledWith(expect.objectContaining({ networkRegion: 'mainland-china' }))
+  })
+
+  it('passes the CLI proxy resolver and local port probe to the Harness installer without running them eagerly', async () => {
+    const { service, gate, resolveSubprocessProxyEnvironment, probeLoopbackProxy } = fixture()
+    await expect(service.install(gate.queue(), target)).resolves.toMatchObject({ ready: true })
+    expect(ensureHarnessInstallation).toHaveBeenCalledWith(expect.objectContaining({
+      resolveSubprocessProxyEnvironment, probeLoopbackProxy,
+    }))
+    expect(resolveSubprocessProxyEnvironment).not.toHaveBeenCalled()
+    expect(probeLoopbackProxy).not.toHaveBeenCalled()
   })
 
   it('passes the download progress on to whoever asked for the install', async () => {

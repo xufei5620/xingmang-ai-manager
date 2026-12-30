@@ -167,12 +167,12 @@ function findChange(room: ChatRoom, changeId: string) {
   }
   if (!found) reject('FILE_CHANGE_NOT_FOUND')
   if (found.item.kind === 'deleted') reject('FILE_CHANGE_DELETED')
-  if (found.item.outsideProjectFolder) reject('BACKEND_GUARD_BLOCKED', '只能打开这段对话的项目文件夹里的文件。')
+  if (found.item.outsideProjectFolder) reject('BACKEND_GUARD_BLOCKED', '只能打开这段对话的工作文件夹里的文件。')
   return found
 }
 
 function checkedTarget(root: string, relative: string) {
-  if (!isSafeHistoryRelativePath(relative)) reject('BACKEND_GUARD_BLOCKED', '无法确认这个文件的位置，请在项目文件夹中核对。')
+  if (!isSafeHistoryRelativePath(relative)) reject('BACKEND_GUARD_BLOCKED', '无法确认这个文件的位置，请在工作文件夹中核对。')
   const file = path.join(root, relative)
   try {
     if (!isPathInside(root, file)) throw new Error()
@@ -192,7 +192,7 @@ function checkedTarget(root: string, relative: string) {
     }
   } catch (error) {
     if (!isRecord(error) || (error.code !== 'ENOENT' && error.code !== 'ENOTDIR')) {
-      reject('BACKEND_GUARD_BLOCKED', '无法确认这个文件的位置，请在项目文件夹中核对。')
+      reject('BACKEND_GUARD_BLOCKED', '无法确认这个文件的位置，请在工作文件夹中核对。')
     }
   }
   reject('FILE_CHANGE_NOT_FOUND', '文件已不在原位置，可能已被移动或删除。')
@@ -296,7 +296,7 @@ export function createChatFileMethods(deps: FileDependencies): FileMethods {
     const actionId = readHistoryChangeAction(item)
     const original = live ? live.identity === identity
       : actionId && record.fileChangeProofs?.includes(fileProof(record, item, { turnId, actionId, identity }))
-    if (!original) reject('BACKEND_GUARD_BLOCKED', '无法确认这还是当时改动的文件，请在项目文件夹中核对。')
+    if (!original) reject('BACKEND_GUARD_BLOCKED', '无法确认这还是当时改动的文件，请在工作文件夹中核对。')
     const direct = open && canOpen(file)
     const launch = direct ? deps.openFile : deps.revealFile
     if (!launch) reject('UNSUPPORTED')
@@ -304,7 +304,7 @@ export function createChatFileMethods(deps: FileDependencies): FileMethods {
     try {
       await launch(file)
     } catch {
-      reject('BACKEND_GUARD_BLOCKED', direct ? '文件没有打开，请在项目文件夹里查看。' : '无法在文件夹中显示这个文件，请重试。')
+      reject('BACKEND_GUARD_BLOCKED', direct ? '文件没有打开，请在工作文件夹里查看。' : '无法在文件夹中显示这个文件，请重试。')
     }
     return direct
   }

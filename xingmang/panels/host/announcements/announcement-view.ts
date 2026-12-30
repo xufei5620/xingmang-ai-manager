@@ -1,4 +1,4 @@
-import type { AnnouncementDetail } from '../../../core/announcements-contract'
+import type { AnnouncementDetail, AnnouncementSummary } from '../../../core/announcements-contract'
 import type { Announcement } from '../../app/AnnouncementDialog'
 
 /** 弹窗标题每行放得下的字数，标题不会自己换行。 */
@@ -41,9 +41,13 @@ export interface AnnouncementView {
   readonly opensRecharge: boolean
 }
 
-export function buildAnnouncementView(detail: AnnouncementDetail, fallbackImageUrl: string, canRecharge: boolean): AnnouncementView {
+export function hasAnnouncementEnded(item: AnnouncementSummary, now: number): boolean {
+  return item.ended === true || (item.endsAt !== null && Date.parse(item.endsAt) <= now)
+}
+
+export function buildAnnouncementView(detail: AnnouncementDetail, fallbackImageUrl: string, canRecharge: boolean, now = Date.now()): AnnouncementView {
   const { announcement, sections, image } = detail
-  const opensRecharge = announcement.kind === 'recharge' && canRecharge
+  const opensRecharge = announcement.kind === 'recharge' && canRecharge && !hasAnnouncementEnded(announcement, now)
   const title = splitAnnouncementTitle(announcement.title)
   return {
     opensRecharge,

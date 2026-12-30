@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { app, dialog, type BrowserWindow, type OpenDialogOptions } from 'electron'
-import type { ActiveProviderId } from '../../catalog'
+import { activeProviderIds, type ActiveProviderId } from '../../catalog'
 import type { CodexExtensionService, SkillDto } from '../../codex-extensions'
 import { buildCuratedMcp, readBundledCuratedCatalog, type CuratedCatalogItem } from '../../curated-extension-catalog'
 import { isPlainSkillName } from '../../native-chat/skill-names'
@@ -12,6 +12,7 @@ import type { UiResult } from '../../ui-bridge/core/common'
 import type { SkillForChat, SkillsDomainEvent, SkillsDomainService, SkillsErrorCode, SkillsOverview } from '../../ui-bridge/core/skills-contract'
 import {
   buildSkillsTable,
+  describeIncompleteList,
   providersByName,
   skillToolNames,
   summarizeToolResults,
@@ -42,7 +43,7 @@ const importKey = 'import'
 type ExtensionServices = {
   readonly codex: Pick<CodexExtensionService,
     'listMcpServers' | 'addMcpServer' | 'removeMcpServer' | 'listSkills' | 'importSkill' | 'setSkillEnabled' | 'uninstallSkill' | 'setPluginEnabled'>
-  readonly providers: Pick<ProviderExtensionService, 'list' | 'mutate' | 'getRepositoryRoot'>
+  readonly providers: Pick<ProviderExtensionService, 'list' | 'applyMutation' | 'getRepositoryRoot'>
 }
 
 function failure(code: SkillsErrorCode, customerMessage: string, retryable = false): UiResult<never, SkillsErrorCode> {
@@ -61,13 +62,13 @@ function createDependencies(environment: UiDomainEnvironment): SkillsDependencie
   return {
     readCatalog: () => readBundledCuratedCatalog(app.getAppPath()),
     async readTools(fresh) {
-      const snapshot = (fresh ? null : await systemService.cachedScan().catch(() => null)) ?? await systemService.scanSystem(false)
-      const commandLine = (['claude', 'codex', 'grok'] as const).filter((provider) => snapshot.clis[provider].installed)
+      const snapshot = fresh ? null : await systemService.cachedScan({ startScan: false }).catch(() => null)
+      const { commandLine, codexDesktop } = snapshot
+        ? { commandLine: activeProviderIds.filter((id) => snapshot.clis[id].installed), codexDesktop: snapshot.desktopApps.codex.installed }
+        : await systemService.inspectExtensionTools()
       return {
         pluginProviders: commandLine,
-        providers: (['claude', 'codex', 'grok'] as const).filter((provider) => (
-          commandLine.includes(provider) || (provider === 'codex' && snapshot.desktopApps.codex.installed)
-        )),
+        providers: activeProviderIds.filter((id) => commandLine.includes(id) || (id === 'codex' && codexDesktop)),
       }
     },
     chooseFolder: (title) => openDialog(mainWindow, { title, properties: ['openDirectory', 'createDirectory'] }),
@@ -158,7 +159,7 @@ export function createSkillsRuntime(
   let ready = false
   let readAt = 0
   let loadProblem: string | null = null
-  let reading: Promise<void> | null = null
+  let reading: { readonly fresh: boolean; readonly problems: readonly string[] } | null = null
   let readAgain = false
   const readEpochs = new Map<ActiveProviderId, number>()
   let working = 0
@@ -178,8 +179,9 @@ export function createSkillsRuntime(
     return {
       ready,
       items: table.items,
-      problems: loadProblem ? [loadProblem, ...table.problems] : table.problems,
+      problems: reading?.problems ?? (loadProblem ? [loadProblem, ...table.problems] : table.problems),
       hasTools: tools.providers.length > 0,
+      ...(ready && reading ? { refreshing: true } : {}),
       ...(busy.has(importKey) ? { importing: true } : {}),
     }
   }
@@ -197,7 +199,7 @@ export function createSkillsRuntime(
     const projectRoot = services.providers.getRepositoryRoot()
     try {
       const [snapshot, nativeSkills] = await Promise.all([
-        services.providers.list(provider),
+        services.providers.list(provider, { checkUpdates: false }),
         // 这份读不出来时技能照样列着，只是不给开关和移除。
         provider === 'codex' ? services.codex.listSkills().catch(() => undefined) : undefined,
       ])
@@ -216,7 +218,7 @@ export function createSkillsRuntime(
       savedCodexConnections = servers.filter(({ origin }) => origin === 'user').map(({ name, enabled }) => ({ name, enabled }))
     } catch (error) {
       runtimeLog.exception('main', 'skills.read-failed', error, { provider: 'codex' })
-      loadProblem = 'Codex 的连接没有读全'
+      loadProblem = describeIncompleteList('codex', 'mcp')
     }
   }
 
@@ -251,21 +253,27 @@ export function createSkillsRuntime(
 
   function startReading(fresh: boolean): void {
     if (reading) {
-      readAgain ||= fresh || isAnotherProject()
+      // 同一轮重读只做一次；先前只读了缓存、这次客户明确要求重新检测时才补一轮。
+      readAgain ||= fresh && !reading.fresh
       return
     }
-    reading = readAll(fresh)
+    const projectRoot = services.providers.getRepositoryRoot()
+    reading = { fresh, problems: overview().problems }
+    if (ready) emit({ type: 'changed', overview: overview() })
+    void readAll(fresh)
       .catch((error: unknown) => runtimeLog.exception('main', 'skills.refresh-failed', error))
       .finally(() => {
         reading = null
-        ready = true
-        readAt = now()
         if (disposed) return
-        rebuild()
-        if (readAgain) {
+        // 初次读取时还没有旧表能比对，工作文件夹变过也要补读，不发出中间那份。
+        if (readAgain || services.providers.getRepositoryRoot() !== projectRoot) {
           readAgain = false
           startReading(true)
+          return
         }
+        ready = true
+        readAt = now()
+        rebuild()
       })
   }
 
@@ -327,7 +335,7 @@ export function createSkillsRuntime(
   async function addConnection(provider: ActiveProviderId, name: string, mcp: ProviderMcpInstallConfiguration): Promise<void> {
     // Codex 的连接直接写它自己的配置，只装了桌面端也能加。
     if (provider === 'codex') await services.codex.addMcpServer({ name, ...mcp })
-    else await services.providers.mutate({ provider, kind: 'mcp', action: 'install', id: name, scope: 'user', mcp })
+    else await services.providers.applyMutation({ provider, kind: 'mcp', action: 'install', id: name, scope: 'user', mcp })
   }
 
   /**
@@ -351,7 +359,7 @@ export function createSkillsRuntime(
       await services.codex.removeMcpServer(item.id)
       return
     }
-    await services.providers.mutate({ provider, kind: item.kind, action: 'uninstall', id: item.id, ...copyPlace(item.scope, projectRoot) })
+    await services.providers.applyMutation({ provider, kind: item.kind, action: 'uninstall', id: item.id, ...copyPlace(item.scope, projectRoot) })
   }
 
   async function toggleCopy({ provider, item, nativeSkillPath, projectRoot }: InstalledCopy, enabled: boolean): Promise<void> {
@@ -364,7 +372,7 @@ export function createSkillsRuntime(
       await services.codex.setPluginEnabled(item.id, enabled)
       return
     }
-    await services.providers.mutate({ provider, kind: item.kind, action: enabled ? 'enable' : 'disable', id: item.id, ...copyPlace(item.scope, projectRoot) })
+    await services.providers.applyMutation({ provider, kind: item.kind, action: enabled ? 'enable' : 'disable', id: item.id, ...copyPlace(item.scope, projectRoot) })
   }
 
   /** 编号要都属于这一条、而且真的能这样做；界面手里那份可能已经旧了。 */
@@ -437,7 +445,7 @@ export function createSkillsRuntime(
           done: curated.requiresAccount ? `已添加“${curated.name}”，第一次使用时要在工具里登录` : `已添加“${curated.name}”`,
           failed: `“${curated.name}”没有添加成功，请检查网络后再试`,
         }, (provider) => (plan.type === 'plugin'
-          ? services.providers.mutate({ provider, kind: 'plugin', action: 'install', source: plan.source })
+          ? services.providers.applyMutation({ provider, kind: 'plugin', action: 'install', source: plan.source })
           : addConnection(provider, curated.id, buildCuratedMcp(plan.mcp, directory))))))
         return { ok: true, data: { started: true } }
       },
@@ -504,7 +512,7 @@ export function createSkillsRuntime(
               failed: '技能没有导入成功，请检查文件夹后再试',
             }, (provider) => (provider === 'codex'
               ? services.codex.importSkill({ sourcePath: directory, scope: 'user' })
-              : services.providers.mutate({ provider, kind: 'skill', action: 'install', source: directory, scope: 'user' })))
+              : services.providers.applyMutation({ provider, kind: 'skill', action: 'install', source: directory, scope: 'user' })))
           } finally {
             if (from === 'archive') await dependencies.discardArchives().catch((error: unknown) => runtimeLog.exception('main', 'skills.discard-failed', error))
           }
@@ -530,7 +538,7 @@ export function createSkillsRuntime(
         return () => listeners.delete(listener)
       },
     },
-    activeWork: () => [{ label: '插件和技能', count: working, mayCost: false, keepsRunning: working }],
+    activeWork: () => [{ label: '技能插件', count: working, mayCost: false, keepsRunning: working }],
     dispose() {
       disposed = true
       listeners.clear()

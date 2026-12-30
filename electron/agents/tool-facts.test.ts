@@ -3,7 +3,7 @@ import type { ExternalClientStatus } from '../external-client-contract'
 import type { SystemService, SystemSnapshot } from '../system-service'
 import type { AgentToolId } from '../ui-bridge/core/agents-contract'
 import type { ChatProviderAvailability, ChatProviderCatalogSnapshot } from '../ui-bridge/core/chat-contract'
-import { buildAgentsSnapshot, cliUpdateTarget, currentSource, describeLocation, readChatToolInstallations, type AgentToolFacts } from './tool-facts'
+import { agentTools, buildAgentsSnapshot, cliUpdateTarget, currentSource, describeLocation, readChatToolInstallations, type AgentToolFacts } from './tool-facts'
 
 const home = 'C:\\Users\\zhang'
 
@@ -36,6 +36,13 @@ function tool(id: AgentToolId, given: AgentToolFacts, platform: NodeJS.Platform 
   const snapshot = buildAgentsSnapshot(given, { operations: new Map(), needsRestart: new Set(), homeDirectory: home, platform, accountLabel: '当前账号' })
   return snapshot.tools.find((entry) => entry.id === id)
 }
+
+describe('agent tool names', () => {
+  it('uses customer names for notices without changing installation targets', () => {
+    expect(agentTools.deepseek).toMatchObject({ name: 'DeepSeek', target: { kind: 'deepseek' } })
+    expect(agentTools['claude-desktop']).toMatchObject({ name: 'Claude 桌面端', target: { kind: 'external', tool: 'claudeDesktop' } })
+  })
+})
 
 describe('chat tool installations', () => {
   function catalog(entries: Record<string, ChatProviderAvailability>) {

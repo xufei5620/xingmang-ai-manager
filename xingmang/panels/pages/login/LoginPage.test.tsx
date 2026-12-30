@@ -550,6 +550,27 @@ describe('LoginPage', () => {
     expect(onVerifyCode).toHaveBeenCalledTimes(2)
   })
 
+  it.each([
+    [{ step: 'in', mode: 'pwd' }, true],
+    [{ step: 'code', codePurpose: '2fa' }, true],
+    [{ step: 'bak' }, true],
+    [{ step: 'new' }, true],
+    [{ step: 'lnk' }, true],
+    [{ step: 'npw' }, true],
+    [{ step: 'fp' }, false],
+    [{ step: 'in', mode: 'reg' }, false],
+    [{ step: 'code' }, false],
+  ] as const)('blocks returning only for submissions that can sign in (%j)', (initialState, blocksReturn) => {
+    const verifyingCode = initialState.step === 'code'
+    const tree = renderWithHooks({ initialState, returningAccountName: '示例', submitting: !verifyingCode, verifyingCode })
+    for (const name of ['login-return', 'login-back']) {
+      if (name === 'login-back' && (initialState.step === 'in' || initialState.step === 'npw')) continue
+      const button = findElement(tree, (element) => element.type === 'button' && String(element.props.className).includes(name))
+      expect(button).not.toBeNull()
+      expect(Boolean(button?.props.disabled)).toBe(blocksReturn)
+    }
+  })
+
   it('keeps back button clickable during in-flight requests, keeps new request lock across late stale completions, and rejects empty host returns', async () => {
     let resolveVerify: ((result: LoginActionResult) => void) | undefined
     let resolveResendSubmit: ((result: LoginActionResult) => void) | undefined

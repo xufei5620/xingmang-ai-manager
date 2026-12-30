@@ -1,4 +1,5 @@
 import net from 'node:net'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it } from 'vitest'
 import { windowsSystemExecutable } from './command-runner'
 import { splitConstrainedLanguageBranch } from './powershell-constrained-language.test-support'
@@ -235,6 +236,63 @@ describe('clearStaleUserProxyVariables', () => {
     // Only the ConstrainedLanguage branch runs it, by System32's absolute path (I14).
     expect(calls[1].env.XINGMANG_SETX_EXE).toBe(windowsSystemExecutable('setx.exe'))
     expect(processEnv).toEqual({ HTTP_PROXY: 'http://127.0.0.1:1080' })
+  })
+
+  it('previews only closed user entries, without credentials, paths or arbitrary URL components', async () => {
+    await fc.assert(fc.asyncProperty(fc.string(), async (input) => {
+      const secret = encodeURIComponent(input)
+      const user = {
+        HTTP_PROXY: `http://user:${secret}@[::1]:7890/${secret}?token=${secret}#fragment`,
+        HTTPS_PROXY: 'localhost:7891',
+        ALL_PROXY: 'socks5://proxy.example:9000',
+      }
+      const { run, calls } = runner({ user, machine: { ALL_PROXY: '127.0.0.1:1080' } })
+      const processEnv = { ...user }
+      const previews: string[] = []
+      const result = await clearStaleUserProxyVariables({
+        platform: 'win32', run, probe: probeFor([7891]).probe, processEnv,
+        confirm: async (entries) => { previews.push(entries); return false },
+      })
+      expect(previews).toEqual(['HTTP_PROXY = http://[::1]:7890'])
+      expect(result).toEqual({ canceled: true, cleared: [], machineRemaining: true })
+      expect(calls).toHaveLength(1)
+      expect(processEnv).toEqual(user)
+    }))
+  })
+
+  it.each(['replaced', 'credentials', 'listening', 'removed'] as const)('does not clear an approved setting that changed while waiting (%s)', async (change) => {
+    const user: Record<string, string> = { HTTP_PROXY: 'http://name:first@localhost:1080' }
+    const processEnv = { ...user }
+    const { run, calls } = runner({ user, machine: {} })
+    const open: number[] = []
+    const result = await clearStaleUserProxyVariables({
+      platform: 'win32', run, processEnv, probe: probeFor(open).probe,
+      confirm: async () => {
+        if (change === 'replaced') user.HTTP_PROXY = '127.0.0.1:8888'
+        if (change === 'credentials') user.HTTP_PROXY = 'http://name:second@localhost:1080'
+        if (change === 'listening') open.push(1080)
+        if (change === 'removed') delete user.HTTP_PROXY
+        return true
+      },
+    })
+    expect(calls.some(({ env }) => env.XINGMANG_CLEAR_PROXY)).toBe(false)
+    expect(result.cleared).toEqual([])
+    expect(processEnv.HTTP_PROXY).toBe('http://name:first@localhost:1080')
+  })
+
+  it('never adds a newly discovered proxy to the confirmed list', async () => {
+    const user: Record<string, string> = { ALL_PROXY: 'localhost:1080' }
+    const { run, calls } = runner({ user, machine: {} })
+    const result = await clearStaleUserProxyVariables({
+      platform: 'win32', run, processEnv: {}, probe: probeFor([]).probe,
+      confirm: async (entries) => {
+        expect(entries).toBe('ALL_PROXY = localhost:1080')
+        user.HTTP_PROXY = '127.0.0.1:8888'
+        return true
+      },
+    })
+    expect(result.cleared).toEqual(['ALL_PROXY'])
+    expect(calls.at(-1)?.env.XINGMANG_CLEAR_PROXY).toBe('ALL_PROXY')
   })
 
   it('leaves the machine-wide copy alone and says it is still there', async () => {

@@ -16,7 +16,7 @@ function installFakeBridge() {
   const change = (next) => { Object.assign(disk, next); sessionStorage.setItem('canvas-host-disk', JSON.stringify(disk)) }
   change({})
   const calls = []
-  const listeners = { account: new Set(), closeWindow: new Set(), storage: new Set(), canvas: new Set() }
+  const listeners = { account: new Set(), window: new Set(), closeWindow: new Set(), storage: new Set(), canvas: new Set() }
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
@@ -85,6 +85,13 @@ function installFakeBridge() {
       reauthenticate: record('reauthenticate', async ({ loginPassword }) => ok(loginPassword === 'needs-code'
         ? { status: 'two-factor-required', expiresAt: new Date(Date.now() + 300_000).toISOString(), customerMessage: '请输入验证码' }
         : { status: 'authenticated', session: session({ sessionRevision: 3 }) })),
+      sendPasswordResetCode: async () => ok({}),
+      resetPassword: async () => ok({ status: 'needs-two-factor' }),
+      submitTwoFactorCode: async () => {
+        // 临时密码登录成功的会话通知先到，设置新密码的结果却未能确认。
+        signIn(true)
+        return fail('PASSWORD_CHANGE_UNCONFIRMED', '未能确认新密码是否生效')
+      },
       logout: record('logout', async () => {
         emit('account', { type: 'session-changed', sessionRevision: 2, session: session({ authenticated: false, account: null, sessionRevision: 2 }) })
         return ok({ loggedOut: true, sessionRevision: 2 })
@@ -100,7 +107,7 @@ function installFakeBridge() {
         emit('closeWindow', { type: 'close-asked', requestId: `close-${calls.length}`, runningTaskCount: 0, unsavedBoardCount })
         return ok({ closed: true })
       }),
-      subscribe: quiet,
+      subscribe: listen('window'),
     },
     billing: { getBalance: async () => fail('NETWORK_ERROR', '没有'), getCapabilities: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet },
     domains: {
@@ -160,6 +167,13 @@ function installFakeBridge() {
             return ok(snapshotOf(project))
           }),
           openProject: record('openProject', late(onDisk(async ({ projectId }) => find(projectId) ? ok(snapshotOf(find(projectId))) : missing()))),
+          renameProject: record('renameProject', writing(async ({ projectId, name }) => {
+            const project = find(projectId)
+            if (!project) return missing()
+            const renamed = { ...project, name, updatedAt: new Date().toISOString() }
+            change({ projects: disk.projects.map((other) => other === project ? renamed : other) })
+            return ok({ projectId, revision: revisionOf(renamed.document), updatedAt: renamed.updatedAt })
+          })),
           saveProject: writing(async ({ projectId, baseRevision, document }) => {
             const project = find(projectId)
             if (!project) return missing()
@@ -208,7 +222,7 @@ function installFakeBridge() {
       change({ paid: { ...disk.paid, board: 'fail-first' } })
       return fail('ACCOUNT_SWITCHED', '请先核对结果。')
     }
-    if (!board && refusePaid(input)) return fail('PREVIOUS_UNRESOLVED', '上一次的结果还没核对清楚。')
+    if (!board && !disk.paid.acceptImmediately && refusePaid(input)) return fail('PREVIOUS_UNRESOLVED', '上一次的结果还没核对清楚。')
     const { clientRequestId, projectId, prompt = '', modelId, referenceAssetIds = [input.productAssetId] } = input
     const turn = { turnId: clientRequestId, place: placeOf(input), ...(projectId ? { projectId } : {}), createdAt: new Date().toISOString(), prompt, modelId, modelName: modelId, referenceAssetIds, outputs: toOutputs(input).map((output) => ({ outputId: crypto.randomUUID(), status: 'running', ...output })) }
     if (!board) return ok(turn)
@@ -226,7 +240,11 @@ function installFakeBridge() {
   })
   const paidCanvas = {
     getOverview: async () => ok({ features: { image: true, video: false, kit: true, upscale: false, cutout: false, prompts: true, templates: false, assistant: false, classicImport: false }, folderReady: true, maximumNodes: 500 }),
-    getGenerationOptions: async () => ok({ image: [{ id: 'openai', name: 'OpenAI', logo: 'openai', models: [{ id: 'gpt-image-2', name: 'GPT Image 2', resolutions: [], tasks: ['image', 'edit'] }] }], video: [] }),
+    getGenerationOptions: record('getGenerationOptions', async (input) => {
+      if (disk.modelsUnread) return fail('READ_FAILED', '没有读到能用的模型，请检查网络后再试。')
+      if (disk.needsPreparation && !input?.prepareForGeneration) return fail('MODEL_UNAVAILABLE', '请点「生成」准备模型。')
+      return ok({ image: [{ id: 'openai', name: 'OpenAI', logo: 'openai', models: [{ id: 'gpt-image-2', name: 'GPT Image 2', resolutions: [], tasks: ['image', 'edit'] }] }], video: [] })
+    }),
     listPrompts: async () => ok({
       prompts: [{ promptId: 'orange', origin: 'official', category: '商品图', title: '暖橙水果', text: '暖橙背景，橙子切片', favorite: false }],
       recovery: disk.promptRecovery,
@@ -242,6 +260,14 @@ function installFakeBridge() {
     ...(disk.paid?.board ? {} : { getAssetImage: async () => fail('NOT_FOUND', '没有找到这张图片。') }),
     generateImages: paidWork('generateImages', ({ projectId }) => projectId ? 'board' : 'image', ({ count }) => Array.from({ length: count }, () => ({}))),
     generateKit: paidWork('generateKit', () => 'kit', ({ items }) => items.map((kitItem) => ({ kitItem }))),
+    checkOutput: record('checkOutput', async ({ turnId, outputId, projectId }) => {
+      const target = disk.paid.turns.find((turn) => turn.turnId === turnId && turn.projectId === projectId)
+      if (!target?.outputs.some((output) => output.outputId === outputId)) return fail('NOT_FOUND', '没有找到这一次生成。')
+      const outputs = target.outputs.map((output) => output.outputId === outputId ? { outputId, status: 'done', assetId: 'recovered' } : output)
+      const updated = { ...target, outputs }
+      change({ paid: { ...disk.paid, turns: disk.paid.turns.map((turn) => turn === target ? updated : turn) } })
+      return ok(updated)
+    }),
     stopTurn: record('stopTurn', async ({ turnId, projectId, outputId }) => {
       const target = disk.paid.turns.find((turn) => turn.turnId === turnId && turn.projectId === projectId)
       if (!target?.outputs.some((output) => output.outputId === outputId)) return fail('NOT_FOUND', '没有找到这一次生成。')
@@ -261,11 +287,12 @@ function installFakeBridge() {
       return { ...domains, canvas: { ...domains.canvas, ...paidCanvas } }
     }
   }
-  const expire = () => emit('account', { type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' } })
+  const expire = (sessionRevision = 2) => emit('account', { type: 'session-expired', sessionRevision, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' } })
   /** 在登录页登好了，还是原来那个人。 */
-  const signIn = () => emit('account', { type: 'session-changed', sessionRevision: 3, session: session({ sessionRevision: 3 }) })
+  const signIn = (pendingNewPasswordSetup = false) => emit('account', { type: 'session-changed', sessionRevision: 3, session: session({ sessionRevision: 3, pendingNewPasswordSetup }) })
+  const requestHome = () => emit('window', { type: 'page-requested', page: 'home' })
   const turnChanged = (turn) => emit('canvas', { type: 'turn-changed', sessionRevision: 1, turn })
-  window.fakeHost = { calls, change, setFolder, expire, signIn, failDrafts, settleVideo, readModels, turnChanged, release }
+  window.fakeHost = { calls, change, setFolder, expire, signIn, requestHome, failDrafts, settleVideo, readModels, turnChanged, release }
 }
 
 export default function register({ check, open, visit }) {
@@ -559,6 +586,52 @@ export default function register({ check, open, visit }) {
     assert.equal(await page.locator('[data-node]').count(), 1)
   })
 
+  for (const recovery of ['online', 'manual']) {
+    check('canvas model recovery keeps the prompt and never generates on ' + recovery + ' retry', async (page) => {
+      await openHost(page, { paid: { turns: [] }, modelsUnread: true })
+      await openCanvas(page)
+      const retry = page.getByRole('button', { name: '重新读取', exact: true })
+      await retry.waitFor()
+      await page.locator('.xm-column').getByRole('button', { name: '生成图片' }).click()
+      const prompt = page.getByRole('textbox', { name: '描述你想生成的图片' })
+      await prompt.fill('雨后的小路')
+      await setDisk(page, { modelsUnread: false })
+      if (recovery === 'manual') await retry.click()
+      else await page.evaluate(() => {
+        Object.defineProperty(navigator, 'onLine', { value: false, configurable: true })
+        window.dispatchEvent(new Event('offline'))
+        delete navigator.onLine
+        window.dispatchEvent(new Event('online'))
+        window.dispatchEvent(new Event('online'))
+      })
+      await retry.waitFor({ state: 'detached' })
+      assert.deepEqual(await called(page, 'getGenerationOptions'), [[], []])
+      assert.equal(await prompt.inputValue(), '雨后的小路')
+      assert.equal(await page.locator('.canvas-prompt-tools > .xm-button').isEnabled(), true)
+      assert.deepEqual(await called(page, 'generateImages'), [])
+    })
+  }
+
+  check('canvas model recovery waits for Generate before preparing a legacy account and never submits the draft', async (page) => {
+    await openHost(page, { paid: { turns: [] }, needsPreparation: true })
+    await openCanvas(page)
+    const retry = page.getByRole('button', { name: '重新读取', exact: true })
+    await retry.click()
+    await page.locator('.xm-column').getByRole('button', { name: '生成图片' }).click()
+    const prompt = page.getByRole('textbox', { name: '描述你想生成的图片' })
+    await prompt.fill('窗前的猫')
+    assert.deepEqual(await called(page, 'getGenerationOptions'), [[], []])
+    const bar = page.locator('.canvas-prompt')
+    await bar.getByText(/不会直接出图/).waitFor()
+    const generate = bar.getByRole('button', { name: '生成', exact: true })
+    await generate.dblclick()
+    await retry.waitFor({ state: 'detached' })
+    await bar.getByRole('button', { name: 'GPT Image 2', exact: true }).waitFor()
+    assert.deepEqual(await called(page, 'getGenerationOptions'), [[], [], [{ prepareForGeneration: true }]])
+    assert.deepEqual(await called(page, 'generateImages'), [])
+    assert.equal(await prompt.inputValue(), '窗前的猫')
+  })
+
   check('a failed canvas folder read shows its cause and retries without reopening the page', async (page) => {
     await openHost(page, { folder: 'missing', folderReadFails: true })
     await openCanvas(page)
@@ -696,6 +769,33 @@ export default function register({ check, open, visit }) {
       assert.equal(await notice.count(), 0)
     })
   }
+
+  check('a failed first save explains why the board kept its name and allows another rename', async (page) => {
+    const writeFailure = '没有存上，请看看硬盘空间，再试一次。'
+    await openHost(page, { writeFailure })
+    await openCanvas(page)
+    await draw(page, '海报内容')
+    await saveFailed(page).waitFor()
+    const title = page.locator('.canvas-board-name')
+    async function rename() {
+      await title.click()
+      await page.getByRole('menuitem', { name: '重命名' }).click()
+      const input = page.getByRole('textbox', { name: '画布名称' })
+      await input.fill('夏日海报')
+      await input.press('Enter')
+    }
+    await rename()
+    const notice = page.locator('.xm-toast').getByText(/名字没有改/)
+    await notice.waitFor()
+    assert.equal(await notice.textContent(), '名字没有改。' + writeFailure)
+    assert.equal(await title.textContent(), '新画布')
+    assert.equal((await called(page, 'renameProject')).length, 0)
+    await setDisk(page, { writeFailure: null })
+    await rename()
+    await title.getByText('夏日海报').waitFor()
+    assert.equal((await called(page, 'renameProject')).length, 1)
+    assert.deepEqual(await savedWords(page), ['海报内容'])
+  })
 
   check('boards that could not be saved are all kept, and closing the app asks first', async (page) => {
     await openHost(page, { full: true })
@@ -1114,6 +1214,77 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await savedWords(page), ['还没存'])
   })
 
+  check('a restored session accepts tray navigation even when the final password change is unconfirmed', async (page) => {
+    await openHost(page)
+    await page.evaluate(() => window.fakeHost.expire())
+    await page.getByRole('dialog', { name: '重新登录' }).getByRole('button', { name: '忘记密码' }).click()
+    await page.locator('[data-login-field="u"]').fill('member@example.test')
+    await page.getByRole('button', { name: '发送邮件' }).click()
+    await page.locator('[data-login-field="lnk"]').fill('https://example.test/user/reset?token=example-reset')
+    await page.locator('[data-login-field="npw"]').fill('example-password')
+    await page.getByRole('button', { name: '保存并登录' }).click()
+    await page.getByRole('textbox', { name: '6 位验证码' }).fill('123456')
+    await page.locator('.composer').waitFor()
+    await openCanvas(page)
+    await newBoard(page).waitFor()
+    await page.evaluate(() => window.fakeHost.requestHome())
+    await page.locator('.composer').or(page.getByText('请先完成登录或切换账号')).waitFor()
+    assert.equal(await page.locator('.composer').isVisible(), true)
+  })
+
+  check('a second expiry asks again before leaving an unsaved board after password recovery', async (page) => {
+    await openHost(page, { full: true })
+    await page.evaluate(() => window.fakeHost.expire())
+    const relogin = page.getByRole('dialog', { name: '重新登录' })
+    await relogin.getByRole('button', { name: '忘记密码' }).click()
+    await page.getByRole('heading', { name: '找回密码' }).waitFor()
+    await page.evaluate(() => window.fakeHost.signIn())
+    await openCanvas(page)
+    await draw(page, '还没存')
+    await saveFailed(page).waitFor()
+    await page.evaluate(() => window.fakeHost.expire(4))
+    await relogin.or(page.getByRole('heading', { name: '找回密码' })).waitFor()
+    assert.equal(await relogin.isVisible(), true)
+    await relogin.getByRole('button', { name: '忘记密码' }).click()
+    const ask = page.getByRole('dialog', { name: '继续登录' })
+    await ask.getByText('有 1 个画布还没存上，登录别的账号后就没了').waitFor()
+    await ask.getByRole('button', { name: '取消' }).click()
+    await words(page).getByText('还没存').waitFor()
+  })
+
+  check('a new expiry before the next paint does not reuse the password recovery step', async (page) => {
+    await openHost(page)
+    await page.evaluate(() => window.fakeHost.expire())
+    const relogin = page.getByRole('dialog', { name: '重新登录' })
+    await relogin.getByRole('button', { name: '忘记密码' }).click()
+    await page.getByRole('heading', { name: '找回密码' }).waitFor()
+    await page.evaluate(() => {
+      window.fakeHost.signIn(true)
+      window.fakeHost.expire(4)
+    })
+    await relogin.waitFor()
+    assert.equal(await page.getByRole('heading', { name: '找回密码' }).count(), 0)
+  })
+
+  check('an expiry confirmation still open when the session recovers is not reused on the next expiry', async (page) => {
+    await openHost(page, { full: true })
+    await openCanvas(page)
+    await draw(page, '还没存')
+    await saveFailed(page).waitFor()
+    await page.evaluate(() => window.fakeHost.expire())
+    const relogin = page.getByRole('dialog', { name: '重新登录' })
+    await relogin.getByRole('button', { name: '忘记密码' }).click()
+    const ask = page.getByRole('dialog', { name: '继续登录' })
+    await ask.waitFor()
+    await page.evaluate(() => window.fakeHost.signIn())
+    await ask.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.fakeHost.expire(4))
+    await relogin.or(ask).first().waitFor()
+    assert.equal(await ask.count(), 0)
+    await relogin.getByRole('button', { name: '切换账号' }).click()
+    await page.getByRole('dialog', { name: '切换账号' }).getByText('有 1 个画布还没存上，切换账号后就没了').waitFor()
+  })
+
   check('a computer that refuses every folder says why and does not keep asking', async (page) => {
     await openHost(page, { folder: 'missing', refused: true })
     await openCanvas(page)
@@ -1224,6 +1395,37 @@ export default function register({ check, open, visit }) {
       assert.equal((await called(page, place === 'board' ? 'generateImages' : 'generateKit')).length, 0)
     })
   }
+
+  check('a rejected board picture focuses the description without resending or losing a newer draft', async (page) => {
+    const disk = unclearWork()
+    disk.paid.turns[0].outputs[0] = { outputId: 'o1', status: 'rejected', charge: 'unknown' }
+    disk.paid.turns[0].outputs[1].customerMessage = '参考图过大，请换一张。'
+    await openHost(page, disk)
+    await openCanvas(page)
+    await cards(page).first().click()
+    const left = page.locator('[data-node="n1"]')
+    const edit = left.getByRole('button', { name: '改描述' })
+    const prompt = page.locator('.canvas-board-prompt textarea')
+    await edit.waitFor()
+    assert.match(await left.innerText(), /描述没通过审核，换个说法再试/)
+    assert.match(await left.innerText(), /可能已扣费/)
+    assert.equal(await retryOf(page, '左').count(), 0)
+    await edit.click()
+    assert.equal(await prompt.inputValue(), '一杯咖啡')
+    assert.equal(await prompt.evaluate((field) => document.activeElement === field), true)
+    await prompt.fill('另一句还没写完')
+    await edit.click()
+    assert.equal(await prompt.inputValue(), '另一句还没写完')
+    assert.deepEqual(await called(page, 'generateImages'), [])
+    const right = page.locator('[data-node="n2"]')
+    assert.match(await right.innerText(), /参考图过大，请换一张。/)
+    await retryOf(page, '右').click()
+    await unclear(page).getByText(/上一次可能已经扣费，再生成一次？/).waitFor()
+    await unclear(page).getByRole('button', { name: '先不生成' }).click()
+    await unclear(page).waitFor({ state: 'detached' })
+    assert.equal(await paidFor(page), 0)
+    assert.equal(await prompt.inputValue(), '另一句还没写完')
+  })
 
   check('the first cancel right after a board retry stops only that new picture once', async (page) => {
     const disk = queuedWork()
@@ -1452,6 +1654,66 @@ export default function register({ check, open, visit }) {
     // 一变亮就能点，不用再等一秒。
     await startNew(page).click()
     assert.equal(await paidFor(page), 1)
+  })
+
+  check('a deleted running picture can be saved from generation history without sending it again', async (page) => {
+    const disk = unclearWork()
+    const turn = disk.paid.turns[0]
+    disk.paid.board = 'success'
+    disk.projects[0].document.nodes[0].state = 'running'
+    turn.outputs[0] = { outputId: 'o1', status: 'running' }
+    await openHost(page, disk)
+    await openCanvas(page)
+    await cards(page).first().click()
+    const left = page.locator('[data-node="n1"]')
+    await left.getByText('已提交', { exact: false }).click()
+    await page.keyboard.press('Delete')
+    await left.waitFor({ state: 'detached' })
+    assert.equal(await page.getByText(/已删除.*生成记录/).count(), 1)
+    await page.getByRole('button', { name: '生成记录' }).click()
+    const history = page.getByRole('dialog', { name: '生成记录' })
+    await history.getByText('正在生成').waitFor()
+    turn.outputs[0].status = 'unsaved'
+    await page.evaluate((changed) => window.fakeHost.turnChanged(changed), turn)
+    await history.getByRole('button', { name: '重新保存' }).click()
+    await history.getByRole('button', { name: '添加到画布' }).click()
+    await history.waitFor({ state: 'detached' })
+    await page.locator('[data-node] img').first().waitFor()
+    assert.deepEqual(await called(page, 'checkOutput'), [[{ turnId: 't1', outputId: 'o1', projectId: 'b1' }]])
+    assert.deepEqual(await called(page, 'generateImages'), [])
+  })
+
+  check('edit generation history keeps recovery available without the source drive', async (page) => {
+    const disk = unclearWork()
+    const turn = { ...disk.paid.turns[2], place: 'edit', referenceAssetIds: ['source'], outputs: [{ outputId: 'o6', status: 'unsaved' }] }
+    disk.paid.turns = [turn]
+    await openHost(page, disk)
+    await openCanvas(page)
+    await page.locator('.xm-column').getByRole('button', { name: '修改图片' }).click()
+    await page.getByText('选择要修改的图片').waitFor()
+    assert.equal(await page.getByRole('button', { name: '生成记录' }).count(), 1)
+    await page.getByRole('button', { name: '生成记录' }).click()
+    const history = page.getByRole('dialog', { name: '生成记录' })
+    await history.getByRole('button', { name: '重新保存' }).click()
+    await history.getByRole('button', { name: '下载' }).waitFor()
+    assert.deepEqual(await called(page, 'checkOutput'), [[{ turnId: 't3', outputId: 'o6' }]])
+    assert.deepEqual(await called(page, 'generateImages'), [])
+  })
+
+  check('two quick image retries only retire the accepted output even with identical prompts', async (page) => {
+    const disk = unclearWork()
+    disk.hold = 'generateImages'
+    disk.paid.acceptImmediately = true
+    await openHost(page, disk)
+    await openCanvas(page)
+    await page.locator('.xm-column').getByRole('button', { name: '生成图片' }).click()
+    const retry = (index) => page.locator('.canvas-output').nth(index).getByRole('button', { name: '重试' })
+    await retry(0).click()
+    await retry(1).evaluate((button) => button.click())
+    await page.evaluate(() => window.fakeHost.release())
+    await page.locator('.canvas-output', { hasText: '正在生成' }).waitFor()
+    assert.deepEqual((await called(page, 'generateImages')).map(([input]) => input.retryOutputId), ['o4'])
+    assert.deepEqual([await retry(0).count(), await retry(1).count()], [0, 1])
   })
 
   check('a picture that is being made again keeps no old retry behind the question', async (page) => {
@@ -1837,7 +2099,7 @@ export default function register({ check, open, visit }) {
     await draw(page, '还没存')
     const toast = page.locator('.xm-toast')
     async function assertClear(...covered) {
-      await toast.evaluate((element) => Promise.all(element.getAnimations().map(({ finished }) => finished)))
+      await toast.evaluate((element) => Promise.all(element.getAnimations().map(({ finished }) => finished.catch(() => undefined))))
       const message = await toast.boundingBox()
       for (const part of covered) {
         const box = await part.boundingBox()
@@ -2097,7 +2359,8 @@ export default function register({ check, open, visit }) {
         // 头一秒按钮是灰的，startNew(page).click() 会等它能点了才点：直接在那个位置按鼠标。
         await page.mouse.click(...await centerOf(startNew(page)))
       })
-      await unclear(page).getByRole('heading', { name: '上一次没有做成，可能已扣费' }).waitFor()
+      await unclear(page).getByRole('heading', { name: '上一次可能已经扣费，再生成一次？' }).waitFor()
+      assert.match(await unclear(page).innerText(), /上一次没有做成/)
       const asked = async () => (await called(page, 'generateVideo')).map(([input]) => input.startNew)
       assert.deepEqual(await asked(), [undefined, undefined])
       await stopClicking(page)
@@ -2158,7 +2421,9 @@ export default function register({ check, open, visit }) {
       await page.locator('.canvas-video').getByText('正在生成').waitFor()
       await settleVideo(page, { status: 'rejected', charge: 'unknown', customerMessage: '内容未通过安全审核' })
       assert.equal(await page.locator('.canvas-references').count(), 0)
-      await page.getByRole('button', { name: '修改描述' }).click()
+      await page.getByText('描述没通过审核，换个说法再试', { exact: false }).first().waitFor()
+      assert.equal(await page.locator('.canvas-video').getByRole('button', { name: '重试' }).count(), 0)
+      await page.getByRole('button', { name: '改描述' }).click()
       await page.locator('.canvas-references').getByText('首帧').waitFor()
       assert.equal(await words.inputValue(), '模特穿跑鞋走路')
       assert.equal(await words.evaluate((field) => field === document.activeElement), true)

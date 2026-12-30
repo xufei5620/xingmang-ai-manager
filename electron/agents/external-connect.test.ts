@@ -61,6 +61,12 @@ describe('desktop app connection', () => {
     expect(given.configure).not.toHaveBeenCalled()
   })
 
+  it.each(['claudeDesktop', 'workbuddy'] as const)('never replaces the selected %s model to complete an account switch', async tool => {
+    const given = ports({ listModels: async () => ['claude-opus-5', 'gpt-6'] })
+    expect(await connectExternalClient(tool, given, () => true, false, 'claude-sonnet-4-6')).toBe('no-model')
+    expect(given.configure).not.toHaveBeenCalled()
+  })
+
   it('skips keys whose group the account can no longer use, and disabled keys', async () => {
     const given = ports({
       readConfig: async () => ({ workspace: '', providers: providers({}) }),

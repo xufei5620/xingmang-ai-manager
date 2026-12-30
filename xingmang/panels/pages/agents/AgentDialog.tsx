@@ -40,7 +40,7 @@ export function LaunchButtons({ id, onLaunch, onOpenInTerminal, primary }: {
 }
 
 function OpeningHint({ tool }: { tool: AgentTool }) {
-  if (tool.id === 'deepseek') return <p className="agents-opening-hint">「在星芒里用」会开始新对话。「打开原版」优先打开桌面版，没装桌面版就打开终端。{deepSeekOriginal}</p>
+  if (tool.id === 'deepseek') return <p className="agents-opening-hint">「在星芒里用」会开始新对话。「打开原版」优先打开桌面端，没装桌面端就打开终端。{deepSeekOriginal}</p>
   if (tool.id === 'deepseek-desktop') return <p className="agents-opening-hint">{deepSeekOriginal}</p>
   const inChat = agentChatProvider(tool.id)
   if (tool.group === 'desktop' && !inChat) return null
@@ -56,7 +56,8 @@ function InstallSteps({ status, ownAccount }: { status: AgentProgress; ownAccoun
   const steps = installStepsFor(ownAccount)
   const stage = status.step === 'cancelling' ? 'runtime' : status.step === 'official-download' ? 'download' : status.step
   const current = steps.findIndex(({ id }) => id === stage)
-  const title = status.uninstalling || status.step === 'cancelling' || status.step === 'official-download' || (status.step === 'install' && status.uncancellable)
+  const finishing = status.uncancellable && (status.step === 'install' || status.step === 'configure')
+  const title = status.uninstalling || status.step === 'cancelling' || status.step === 'official-download' || finishing
     ? describeProgress({ ...status, percent: null })
     : status.updating ? '正在更新' : '正在安装'
   return (
@@ -85,8 +86,19 @@ function InstalledDetails({ tool, title, ...props }: AgentDialogProps & { tool: 
     else if (source !== tool.sourceId) props.onSourceChange(tool.id, source)
   }
 
+  function chooseModel(id: string) {
+    if (id !== tool.modelId) props.onModelChange(tool.id, id)
+  }
+
   const rows = [
-    tool.models && tool.models.length > 0 && <Row key="model" title="默认模型">{tool.sourceId === 'own-key' ? <Plain>由 API Key 决定</Plain> : <ChoiceButton label="默认模型" width={236} choices={tool.models} value={tool.modelId} onChange={(id) => props.onModelChange(tool.id, id)} />}</Row>,
+    tool.models && tool.models.length > 0 && <Row key="model" title="默认模型">{tool.sourceId === 'own-key' ? <Plain>由 API Key 决定</Plain> : <ChoiceButton label="默认模型" width={236} choices={tool.models} value={tool.modelId} onChange={chooseModel} />}</Row>,
+    props.modelListError && (
+      <div className="agents-row" key="model-list-error">
+        <span role="alert">{props.modelListError.message}</span>
+        <span className="xm-spacer" />
+        <Button onClick={props.modelListError.retry}>重试</Button>
+      </div>
+    ),
     tool.locationLabel && <Row key="location" title="安装位置"><span className="agents-path" title={tool.locationLabel}>{tool.locationLabel}</span>{tool.canOpenLocation && <IconButton icon="folder-open" iconSize={17} label="打开安装文件夹" title="打开文件夹" onClick={() => props.onOpenLocation(tool.id)} />}</Row>,
     tool.backupLabel && <Row key="backup" title="配置备份" note={tool.backupLabel}><Button onClick={() => props.onShowBackups(tool.id)}>查看备份</Button></Row>,
   ].filter(Boolean)

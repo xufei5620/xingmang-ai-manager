@@ -7,6 +7,7 @@ import { createActiveIdentityReader } from './active-identity'
 import { mediaRootTooDeep } from './media-root-setup'
 import { createAiVideoService } from './ai-video-service'
 import { AiVideoTaskStore } from './ai-video-task-store'
+import { accountRealms } from './realm-account'
 import { resolveRealmDataRoots } from './realm-data-roots'
 import * as recoveryFiles from './recovery-files'
 import { recoveryHomeCases, withRecoveryHome } from './recovery-home.test-support'
@@ -14,6 +15,7 @@ import { createRecoveryInbox } from './recovery-inbox'
 import { tryRecoveryLock } from './recovery-lock'
 import { createStoredClipProbe } from './recovery-stored-clips'
 import { recoveryVideoId } from './recovery-video-id'
+import { inspectRecoveredWorks } from './vault-recovered'
 
 const now = '2026-12-21T00:00:00.000Z'
 const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(12)])
@@ -119,6 +121,74 @@ function seedEverything(f: ReturnType<typeof fixture>) {
 }
 
 describe('1.0 takeover of an existing account', () => {
+  it('opens only delivered media from the active account without changing any original or fetching again', async () => {
+    const f = fixture()
+    seedEverything(f)
+    const { siteId, origin } = accountRealms['xm-account']
+    const context = {
+      identity: { siteId, realmId: 'xm-account', userId: '7', sessionRevision: 1, accountOrigin: origin },
+      userData: f.userData, legacyOutputRoot: f.library, assertCurrent() {},
+    }
+    const list = () => inspectRecoveredWorks(context, f.manager.capture)
+    expect(await list()).toEqual([])
+    await f.manager.takeOver(7)
+    await f.manager.chooseFirstRoot(7, f.custom)
+    expect(await list()).toEqual([])
+    await f.service().resumeUser(7)
+    await f.service('canvas-video').resumeUser(7)
+    await f.manager.images.flush(7)
+    const before = tree(f.base)
+    const calls = f.fetchImpl.mock.calls.length
+    const found = await list()
+    expect(found.map(row => row.kind).sort()).toEqual(['image', 'video', 'video'])
+    for (const row of found) {
+      if (!('readRecovered' in row)) throw new Error('missing selection')
+      const asset = await row.readRecovered(context)
+      expect(asset.bytes).toEqual(row.kind === 'image' ? png : mp4)
+      expect(asset.extension).toBe(row.kind === 'image' ? 'png' : 'mp4')
+    }
+    expect(tree(f.base)).toEqual(before)
+    expect(f.fetchImpl).toHaveBeenCalledTimes(calls)
+    const video = found.find(row => row.kind === 'video')
+    if (!video || !('readRecovered' in video)) throw new Error('missing clip')
+    const file = path.join(f.custom, 'xm-account', 'user-7', 'recovered', 'v1', video.id, 'asset.mp4')
+    const altered = Buffer.from(mp4)
+    altered[altered.length - 1] = 1
+    fs.writeFileSync(file, altered)
+    await expect(video.readRecovered(context)).rejects.toThrow()
+    fs.writeFileSync(file, mp4)
+    const other = fixture({ siteId: 'solov-api', base: f.base })
+    expect(await inspectRecoveredWorks(context, other.manager.capture)).toEqual([])
+    f.relogin()
+    await expect(video.readRecovered(context)).rejects.toThrow()
+    expect(await list()).toHaveLength(3)
+    expect(f.fetchImpl).toHaveBeenCalledTimes(calls)
+  })
+
+  it('only signals new deliveries for this login, including both sources of video', async () => {
+    const f = fixture()
+    seedEverything(f)
+    await f.manager.takeOver(7)
+    await f.manager.chooseFirstRoot(7, f.custom)
+    const delivered = vi.fn()
+    const stop = f.manager.onDelivered(7, delivered)
+    await f.service().resumeUser(7)
+    await f.service('canvas-video').resumeUser(7)
+    await f.manager.images.flush(7)
+    await f.manager.images.flush(7)
+    await f.service().resumeUser(7)
+    const expected = (await f.records()).filter(r => r.phase === 'delivered' && r.asset.origin === 'media')
+    expect(expected).toHaveLength(3)
+    expect(delivered.mock.calls.map(([id]) => id).sort()).toEqual(expected.map(r => r.deliveryId).sort())
+    f.relogin()
+    save(f.chatFile, { version: 2, userId: 7, tasks: [task('next')] })
+    await f.manager.takeOver(7)
+    await f.service().resumeUser(7)
+    expect((await f.records()).find(r => r.taskId === 'next')?.phase).toBe('delivered')
+    expect(delivered).toHaveBeenCalledTimes(3)
+    stop()
+  })
+
   it.each(['video', 'image'] as const)('finishes the interrupted first %s receipt only with independent evidence', async kind => {
     const f = fixture()
     await f.manager.takeOver(7)

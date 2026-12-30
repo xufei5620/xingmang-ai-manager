@@ -8,7 +8,7 @@ import { estimateTextWidth, MethodPicker, PayPanel, type BillRow } from '../purc
 import { useCountedAmount } from '../purchase/use-counted-amount'
 import type { Day } from '../records/calendar'
 import { formatMoney, type Currency } from '../records/money'
-import { EmptyRecords, RecordsFailed, RecordsSkeleton, Working, type RecordsFailure } from '../records/RecordParts'
+import { EmptyRecords, ReadNotice, RecordsFailed, RecordsSkeleton, Working, type RecordsFailure } from '../records/RecordParts'
 import { cleanCustomAmount, describeTier, describeTopupResult, findCustomAmountProblem, formatTidyMoney, resolveTopupAmount, resolveTopupStep, type AmountChoice, type TopupMethod, type TopupQuote } from './recharge-view'
 import '../records/records.css'
 import './recharge.css'
@@ -31,6 +31,7 @@ export interface RechargePageProps {
   data: RechargeData
   /** 仅定位充值记录时等订单读完，其他设置项不必等这次请求。 */
   orderStatus?: 'loading' | 'ready' | 'failed'
+  readFailure?: string
   today: Day
   /** 充值档位的单位。历史账号实付币种不明时不标货币。 */
   amountCurrency: Currency
@@ -109,7 +110,7 @@ export function RechargePage(props: RechargePageProps) {
   return (
     <SettingsPage section="recharge" actions={supportsCodes && <Button onClick={props.onUseCode}><Icon name="ticket" size={16} />使用充值码</Button>}>
       {methods.length === 0
-        ? <EmptyRecords short title="暂时无法充值，请稍后再试"><Button onClick={props.onRetry}><Icon name="refresh-cw" size={16} />重试</Button></EmptyRecords>
+        ? <EmptyRecords short title="暂时无法充值，请稍后再试"><Button onClick={props.onRetry}><Icon name="refresh-cw" size={16} />重新读取</Button></EmptyRecords>
         : (
             <div className="purchase topup">
               <div className="rec-card purchase-choices">
@@ -162,7 +163,7 @@ export function RechargePage(props: RechargePageProps) {
             </div>
           )}
       {props.orderStatus === 'loading' && <RecordsSkeleton rows={3} />}
-      {props.orderStatus === 'failed' && <p role="alert">暂时读不到充值记录，请稍后再试。</p>}
+      <ReadNotice message={props.readFailure} onRetry={props.onRetry} />
       <RecentOrders title="充值记录" orders={recentOrders} today={today} onShowAll={props.onShowOrders} onOpenOrder={props.onOpenOrder} onContinuePayment={props.onContinuePayment} />
     </SettingsPage>
   )

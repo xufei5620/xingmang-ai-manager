@@ -9,7 +9,7 @@ const YAML = require('yaml')
 const { ARCHITECTURES, releaseArtifactNames, developerIdArtifactNames } = require('./macos-artifact-names.cjs')
 const { buildReleasePlan } = require('./release-sites.cjs')
 const { resolveVerifyTarget } = require('./verify-update-feed.cjs')
-const { parseLatestMetadata, verifyRemoteFeed } = require('./update-release-utils.cjs')
+const { macosMinimumVersions, parseLatestMetadata, verifyRemoteFeed } = require('./update-release-utils.cjs')
 const { assertMacosReleaseManifest } = require('./merge-macos-free-artifacts.cjs')
 
 const fingerprint = 'AB'.repeat(20)
@@ -61,7 +61,10 @@ function candidate(t, version, label) {
     })))
     return { url: zip, size: contents.length, sha512: createHash('sha512').update(contents).digest('base64') }
   })
-  const document = { version, files, path: files[0].url, sha512: files[0].sha512, releaseNotes: '同一版说明' }
+  const document = {
+    version, minimumSystemVersion: macosMinimumVersions(version).darwin,
+    files, path: files[0].url, sha512: files[0].sha512, releaseNotes: '同一版说明',
+  }
   fs.writeFileSync(path.join(directory, manifest), YAML.stringify(document))
   return directory
 }
@@ -100,8 +103,6 @@ test('a line marker alone must never turn a self-signed manifest into a Develope
 test('a Mac release needs the frozen signed rollback with the identical Developer ID identity', async t => {
   const { checkRecovery, prepareDeveloperId } = require('./macos-dual-release.cjs')
   const directory = candidate(t, '0.2.28', 'rollback')
-  const file = path.join(directory, manifest)
-  fs.writeFileSync(file, YAML.stringify({ ...YAML.parse(read(directory)), minimumSystemVersion: '22.0.0' }))
   await prepareDeveloperId(directory, '0.2.28', fingerprint)
   const current = { version: '1.0.0', xingmangDeveloperIdSha1: fingerprint }
   const rollback = read(directory)

@@ -70,6 +70,42 @@ afterEach(() => {
 })
 
 describe('codex-remote-store', () => {
+  it('acknowledges a legacy auto-start preference without reading credentials or rewriting settings', async () => {
+    const directory = tempDirectory()
+    fs.mkdirSync(directory)
+    const file = path.join(directory, 'settings.json')
+    const original = JSON.stringify({
+      version: 1, autoStart: true, permission: 'readOnly', unknownField: 123,
+      channels: { feishu: { boundPeer: { userId: 'ou_1', boundAt: 5 } }, weixin: { boundPeer: { userId: 'wx_1', boundAt: 6 } } },
+    })
+    fs.writeFileSync(file, original)
+    const storage = fakeStorage()
+    const decrypt = vi.spyOn(storage, 'decryptString')
+    const open = () => new CodexRemoteStore(directory, storage, 'win32')
+    const store = open()
+    const readCredential = vi.spyOn(store, 'readCredential')
+    readFailures.remaining = 1
+    await expect(store.hasPendingPauseNotice()).rejects.toThrow(settingsUnreadableMessage)
+    expect(await store.hasPendingPauseNotice()).toBe(true)
+    await store.markPauseNoticeRead()
+    expect(await open().hasPendingPauseNotice()).toBe(false)
+    expect(readCredential).not.toHaveBeenCalled()
+    expect(decrypt).not.toHaveBeenCalled()
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+  })
+
+  it('does not create a pause marker or rewrite damaged, newer or manual settings', async () => {
+    const directory = tempDirectory()
+    fs.mkdirSync(directory)
+    const file = path.join(directory, 'settings.json')
+    for (const original of ['{', '{"version":2,"autoStart":true}', '{"version":1,"autoStart":"true"}', '{"version":1}']) {
+      fs.writeFileSync(file, original)
+      expect(await new CodexRemoteStore(directory, fakeStorage()).hasPendingPauseNotice()).toBe(false)
+      expect(fs.readFileSync(file, 'utf8')).toBe(original)
+      expect(fs.readdirSync(directory)).toEqual(['settings.json'])
+    }
+  })
+
   it('drops unknown channels, bad peers, relative workspaces and any stored on switch when parsing', () => {
     const parsed = parseCodexRemoteSettings({
       version: 1,

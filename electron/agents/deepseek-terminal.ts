@@ -51,10 +51,10 @@ export async function launchDeepSeekTerminal(
   }
   assertCurrent()
   const workspace = requiredWorkspacePath(options.workspace, platform)
-  assertWorkspaceDirectory(workspace, platform, '项目文件夹不存在，请重新选择')
+  assertWorkspaceDirectory(workspace, platform, '工作文件夹不存在，请重新选择')
   for (const file of [runtime.nodeExecutable, runtime.entrypoint]) {
     if (file.includes('\0') || !(platform === 'win32' ? /^[A-Za-z]:[\\/]/.test(file) : path.posix.isAbsolute(file))) {
-      throw new Error('请先安装或修复 DeepSeek Harness')
+      throw new Error('请先安装或修复 DeepSeek')
     }
   }
   const command = { executable: runtime.nodeExecutable, argv: ['--no-global-search-paths', runtime.entrypoint] }

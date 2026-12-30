@@ -18,9 +18,9 @@ export function ExportButton({ disabled, exporting, onExport }: { disabled: bool
   return <IconButton icon={exporting ? 'loader-circle' : 'download'} label={exporting ? '正在导出' : '导出'} className="rec-export" aria-busy={exporting || undefined} disabled={disabled || exporting} onClick={onExport} />
 }
 
-export function EmptyRecords({ title, short, children }: { title: string; short?: boolean; children?: ReactNode }) {
+export function EmptyRecords({ title, short, failed, children }: { title: string; short?: boolean; failed?: boolean; children?: ReactNode }) {
   return (
-    <div className={classNames('rec-card rec-empty', short && 'short')}>
+    <div className={classNames('rec-card rec-empty', short && 'short')} data-records-failed={failed}>
       <img src={emptyBird} height={132} alt="" />
       <b>{title}</b>
       {children}
@@ -39,7 +39,13 @@ export interface RecordsFailure {
 }
 
 export function RecordsFailed({ message, onRetry }: { message?: string; onRetry(): void }) {
-  return <EmptyRecords title={message?.trim() || '暂时读不到，请稍后重试。'}><Button onClick={onRetry}><Icon name="refresh-cw" size={16} />重试</Button></EmptyRecords>
+  return <EmptyRecords failed title={message?.trim() || '暂时读不到，请稍后重试。'}><Button onClick={onRetry}><Icon name="refresh-cw" size={16} />重新读取</Button></EmptyRecords>
+}
+
+/** 只缺部分数据时保留页面和已选内容。 */
+export function ReadNotice({ message, onRetry }: { message?: string; onRetry(): void }) {
+  if (!message) return null
+  return <div role="alert" className="settings-failure"><span>{message}</span><Button small onClick={onRetry}><Icon name="refresh-cw" size={16} />重新读取</Button></div>
 }
 
 const skeletonWidths = [150, 110, 180, 130]

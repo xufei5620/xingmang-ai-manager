@@ -215,6 +215,7 @@ describe('MailApp', () => {
     const subscription = drawStopped({ status: 'subscription-limit', rerun: { kind: 'any-model', mayHaveCharged: false } })
     expect(subscription).toContain('订阅额度暂不可用')
     expect(subscription).toContain('检查订阅')
+    expect(subscription).toContain('调整扣费顺序')
     expect(subscription).not.toMatch(/余额不足|去充值/)
     const previous = drawStopped({ status: 'subscription-limit', rerun: { kind: 'any-model', mayHaveCharged: true } })
     expect(previous).toContain('订阅额度暂不可用')

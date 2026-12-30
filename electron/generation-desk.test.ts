@@ -644,6 +644,25 @@ describe('results that could not be saved', () => {
     expect(send).toHaveBeenCalledTimes(1)
   })
 
+  it('requires live contents, the same owner and the original ledger before restoring an edit', async () => {
+    const f = await fixture()
+    const value = f.input()
+    const key = f.key(value)
+    const { request } = await f.desk.generate(7, value, async () => ({ kind: 'link', url: 'https://files.example.test/edit' }))
+    const target = path.join(f.base, '新硬盘')
+    await fs.promises.rename(f.custom, path.join(f.base, '离线'))
+    await f.inbox.mediaRoots.replaceLost(7, target)
+    await expect(f.desk.restore(7, key, { ...request, userId: '8' })).rejects.toThrow()
+    await expect(f.desk.restore(7, key, { ...request, requestId: randomUUID() })).rejects.toThrow()
+    await expect(f.open().restore(7, key, request)).rejects.toThrow()
+    const ledger = f.entryFile(key)
+    await fs.promises.rename(ledger, ledger + '.hold')
+    await expect(f.desk.restore(7, key, request)).rejects.toThrow()
+    expect(fs.existsSync(f.requestFile(key, target))).toBe(false)
+    await fs.promises.rename(ledger + '.hold', ledger)
+    await expect(f.desk.restore(7, key, request)).resolves.toMatchObject({ recovery: 'temp-url' })
+  })
+
   it('enters an order again in the folder that replaced a lost one only when the caller still knows it and the ledger agrees', async () => {
     const f = await fixture()
     const value = f.input()
@@ -780,6 +799,63 @@ describe('results that could not be saved', () => {
     await expect(f.desk.recover(7, f.key(second), { download: expired })).rejects.toThrow(/暂无可恢复/)
     await expect(f.desk.recover(7, f.key(second), { download: expired })).rejects.toThrow(/暂无可恢复/)
     expect(expired).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['memory', 'disk'] as const)('recovers both a picture held on %s and a missing sibling without a second order', async (recovery) => {
+    const f = await fixture()
+    const value = f.input()
+    const url = 'https://files.example.test/next?signature=private-download'
+    const send = vi.fn(async (): Promise<GenerationReply> => ({ kind: 'link', url, files: [png] }))
+    const failed = recovery === 'memory' ? failStash() : vi.spyOn(results, 'publishGenerationResult').mockRejectedValue(new Error('full'))
+    expect((await f.desk.generate(7, value, send)).request.recovery).toBe(recovery)
+    failed.mockRestore()
+    const download = vi.fn(async () => ({ status: 200, files: [png] }))
+    const saved = await f.desk.recover(7, f.key(value), { download })
+    expect(saved.phase).toBe('saved')
+    expect(saved.assets).toHaveLength(2)
+    expect(download).toHaveBeenCalledTimes(1)
+    expect(download).toHaveBeenCalledWith(url, expect.any(AbortSignal))
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(f.desk.countUnsavedResults()).toBe(0)
+  })
+
+  it('retires an expired address without losing previously saved pictures or skipping other downloads', async () => {
+    const f = await fixture()
+    const value = f.input()
+    const url = 'https://files.example.test/expired'
+    const next = 'https://files.example.test/next'
+    const { request } = await f.desk.generate(7, value, async () => ({ kind: 'link', url, moreUrls: [next], files: [png] }))
+    expect(request.assets).toHaveLength(1)
+    const download = vi.fn(async (address: string) => address === url ? { status: 410, files: [] } : { status: 200, files: [png] })
+    await f.desk.recover(7, f.key(value), { download })
+    const partial = f.request(value)
+    expect(partial.assets[0]).toEqual(request.assets[0])
+    expect(partial.assets).toHaveLength(2)
+    expect(partial).toMatchObject({ phase: 'pending_reconcile', recovery: null })
+    await expect(f.desk.recover(7, f.key(value), { download })).rejects.toThrow(/暂无可恢复/)
+    expect(download.mock.calls.map(([address]) => address)).toEqual([url, next])
+    expect(f.desk.countUnsavedResults()).toBe(0)
+  })
+
+  it('never transfers a pending set of downloads to another account or restores it from disk', async () => {
+    const f = await fixture()
+    const value = f.input()
+    await f.desk.generate(7, value, async () => ({
+      kind: 'link', url: 'https://files.example.test/one', moreUrls: ['https://files.example.test/two'], files: [png],
+    }))
+    expect(f.request(value).assets).toHaveLength(1)
+    await fixture({ base: f.base, userId: 8 })
+    f.relogin()
+    f.state.userId = 8
+    const download = vi.fn(async () => ({ status: 200, files: [png] }))
+    await expect(f.desk.recover(8, f.key(value), { download })).rejects.toThrow()
+    f.relogin()
+    f.state.userId = 7
+    for (const desk of [f.desk, f.open()]) {
+      await expect(desk.recover(7, f.key(value), { download })).rejects.toThrow(/暂无可恢复/)
+      expect((await desk.list(7, f.projectId)).requests[0].assets).toHaveLength(1)
+    }
+    expect(download).not.toHaveBeenCalled()
   })
 
   it('fetches by the original task id after a restart, and a refused check never means "not submitted"', async () => {

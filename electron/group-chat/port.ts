@@ -17,7 +17,7 @@ export type GroupChatSendOutcome =
 /** 事件只认对话编号。turnId 用来丢掉上一轮迟到的消息。 */
 export type GroupChatTurnEvent =
   | { readonly type: 'text'; readonly conversationId: string; readonly turnId: string; readonly delta: string }
-  | { readonly type: 'activity'; readonly conversationId: string; readonly turnId: string; readonly label: string }
+  | { readonly type: 'activity'; readonly conversationId: string; readonly turnId: string; readonly label: string; readonly sendUnconfirmed?: true }
   | {
       readonly type: 'request-opened'
       readonly conversationId: string
@@ -30,12 +30,13 @@ export type GroupChatTurnEvent =
     }
   | { readonly type: 'request-resolved'; readonly conversationId: string; readonly requestId: string; readonly confirmed?: boolean }
   | { readonly type: 'completed'; readonly conversationId: string; readonly turnId: string; readonly answer: string }
-  | { readonly type: 'stopped'; readonly conversationId: string; readonly turnId: string; readonly hasProgress: boolean }
+  | { readonly type: 'stopped'; readonly conversationId: string; readonly turnId: string; readonly hasProgress: boolean; readonly sendUnconfirmed?: true }
   | {
       readonly type: 'failed'
       readonly conversationId: string
       readonly turnId: string
       readonly hasProgress: boolean
+      readonly sendUnconfirmed?: true
       readonly failure: UiDomainError
     }
 

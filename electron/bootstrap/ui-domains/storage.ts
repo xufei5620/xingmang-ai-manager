@@ -33,6 +33,7 @@ export function createStorageRuntime(environment: UiDomainEnvironment): UiDomain
   const host = createMediaStorageService({
     recovery: {
       takeOver: (userId) => currentBusiness().recovery.takeOver(userId),
+      onDelivered: (userId, listener) => currentBusiness().recovery.onDelivered(userId, listener),
       chooseFirstRoot: (userId, directory) => currentBusiness().recovery.chooseFirstRoot(userId, directory),
       get mediaRoots() { return currentBusiness().recovery.mediaRoots },
     },

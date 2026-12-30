@@ -127,6 +127,7 @@ export interface MessageRoutes {
 }
 
 export function openMessageTarget(target: RequestedTarget, { navigate, openConversation }: MessageRoutes): void {
+  if (target.kind === 'notice') return
   if (target.kind === 'page') return navigate(target.page)
   if (target.kind === 'group-chat') {
     groupRequest.ask(target.groupId)

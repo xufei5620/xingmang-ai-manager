@@ -27,6 +27,7 @@ export interface HarnessRuntimeLaunch extends HarnessInstallation {
 export type HarnessRuntimeService = ReturnType<typeof createHarnessRuntimeService>
 
 type RuntimeContext = Pick<ServiceContext, 'platform' | 'windowsExecutionMode' | 'findInstalledExecutable'
+  | 'resolveSubprocessProxyEnvironment' | 'serviceOptions'
   | 'executeVersion' | 'installationQueue' | 'registryMetadataFetch' | 'executeCommand' | 'withDownloadAcceleration'>
   & Partial<Pick<ServiceContext, 'runtimeLog'>>
 
@@ -142,6 +143,8 @@ export function createHarnessRuntimeService(context: RuntimeContext, deps: Depen
       return ensureHarnessInstallation({
         ...location(), nodeExecutable, npmExecutable, networkRegion, signal: work.signal, onStep,
         registryMetadataFetch: context.registryMetadataFetch, executeCommand: context.executeCommand,
+        resolveSubprocessProxyEnvironment: context.resolveSubprocessProxyEnvironment,
+        probeLoopbackProxy: context.serviceOptions.probeLoopbackProxy,
         onProgress: (progress) => {
           if (!target.isDestroyed()) target.send('harness:install-progress', progress)
         },

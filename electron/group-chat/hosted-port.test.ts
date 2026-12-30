@@ -9,11 +9,13 @@ import type { GroupChatTurnEvent } from './port'
 const lease = { siteId: 'xm', userId: 7, sessionRevision: 1 } as const
 const photo = { attachmentId: 'photo-1', name: '图片 1', kind: 'image', sizeBytes: 3 } as const
 
-async function setUp(requestSent?: boolean) {
+async function setUp(receipt?: { requestSent?: boolean; sendUnconfirmed?: true }) {
   const chats = createFakeHostedChatPort({ origin: 'group', lease })
-  if (requestSent !== undefined) {
+  if (receipt) {
     const { subscribe } = chats.port
-    chats.port.subscribe = listener => subscribe(event => listener(event.type === 'failed' ? { ...event, requestSent } : event))
+    chats.port.subscribe = listener => subscribe(event => listener(
+      event.type === 'failed' || event.type === 'stopped' ? { ...event, ...receipt } : event,
+    ))
   }
   const readImage = vi.fn(async () => ({ bytes: new Uint8Array([1, 2, 3]) }))
   const port = createHostedGroupChatPort({ port: chats.port, readImage })
@@ -78,6 +80,20 @@ describe('group chat on top of the hosted chats', () => {
     expect(chats.turns).toHaveLength(0)
   })
 
+  it.each(['failed', 'stopped'] as const)('preserves an unconfirmed send on a %s event arriving before the receipt', async type => {
+    const { chats, send, events, target } = await setUp({ sendUnconfirmed: true })
+    const { send: submit } = chats.port
+    const sent = vi.spyOn(chats.port, 'send').mockImplementationOnce(async input => {
+      await submit(input)
+      if (type === 'failed') chats.turns[0].fail()
+      else await chats.port.stop(target)
+      return { outcome: 'unknown', error: failure('NETWORK_ERROR') }
+    })
+    expect(await send()).toEqual({ status: 'unknown' })
+    expect(events).toMatchObject([{ type, sendUnconfirmed: true }])
+    expect(sent).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps a failed resume unsent and uses the same model hint as a new turn', async () => {
     const { chats, port, target, send } = await setUp()
     await port.close(target)
@@ -90,12 +106,13 @@ describe('group chat on top of the hosted chats', () => {
   })
 
   it.each([false, true, undefined])('warns of possible charges based on delivery even before the first word: %s', async (requestSent) => {
-    const { chats, send, events } = await setUp(requestSent)
+    const { chats, send, events } = await setUp({ requestSent })
     await send()
     chats.turns[0].fail(failure('MODEL_TEMPORARILY_UNAVAILABLE'))
     const event = events.at(-1)
     if (event?.type !== 'failed') throw new Error('missing failure')
     expect(event.hasProgress).toBe(false)
+    expect(event).not.toHaveProperty('sendUnconfirmed')
     expect(event.failure.customerMessage).toContain('这个模型暂时用不了，换一个模型试试')
     expect(event.failure.customerMessage.includes('扣费')).toBe(requestSent !== false)
     expect(chats.turns).toHaveLength(1)
@@ -211,6 +228,19 @@ describe('group chat on top of the hosted chats', () => {
     chats.accountSwitched({ ...lease, sessionRevision: 2 })
     expect(await send({ lease: { ...lease, sessionRevision: 2 } })).toMatchObject({ status: 'accepted' })
     expect(await send()).toMatchObject({ status: 'rejected', failure: { code: 'ACCOUNT_SWITCHED' } })
+  })
+
+  it('keeps the receipt uncertain while the tool is still closing', async () => {
+    const { chats, events, send } = await setUp({ sendUnconfirmed: true })
+    chats.loseTool()
+    const submit = chats.port.send
+    vi.spyOn(chats.port, 'send').mockImplementationOnce(async input => {
+      await submit(input)
+      chats.turns[0].fail()
+      return { outcome: 'unknown', error: failure('NETWORK_ERROR') }
+    })
+    expect(await send()).toEqual({ status: 'unknown' })
+    expect(events).toMatchObject([{ type: 'activity', sendUnconfirmed: true }])
   })
 
   it('holds a result back while the tool may still be writing', async () => {
