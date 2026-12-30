@@ -1,10 +1,14 @@
+import type { Dirent } from 'node:fs'
 import path from 'node:path'
 import { mapWithConcurrency } from '../../async-map'
 import { readDirectoryEntries } from '../../bounded-directory'
+import { parseMediaRootManifest, readMediaRootDocument } from '../../media-root-registry'
 import { accountRealms } from '../../realm-account'
 import { ownershipProbeRoot, recoveryDirectoryExists } from '../../recovery-files'
-import { isRecoveryOwner, type RecoveryOwner } from '../../recovery-inbox-v1'
-import { assertRecoveryRootHeld, openEarlierRecoveryRoots, resolveRecoveryRoot } from '../../recovery-media-root'
+import { isRecoveryOwner, isRecoveryUuid, type RecoveryOwner } from '../../recovery-inbox-v1'
+import {
+  assertRecoveryRootHeld, guardRecoveryFile, objectIndex, openEarlierRecoveryRoots, resolveRecoveryRoot, type RecoveryRoot,
+} from '../../recovery-media-root'
 import type { DeviceStorageSources, StorageUsageDirectory } from '../../storage-usage-service'
 import type { UiDomainEnvironment } from './types'
 
@@ -12,6 +16,44 @@ const conversationFolders = [
   'native-chat', 'native-chat-hidden', 'codexhost',
   'group-chats', 'group-chat-folders', 'teamwork', 'task-rollback',
 ]
+
+// 与 media-root-move 的 CONTENT_DIRECTORIES、OWN_ENTRIES 一致。账号目录本身可以混放客户的文档。
+const mediaDirectories = new Set(['projects', 'drafts', 'assets', 'copies', 'recovered', 'requests', 'stash', 'objects', 'moves'])
+const mediaFiles = new Set(['manifest.json', '.manifest.json.bak', '.canvas.lock'])
+
+function isMediaEntry(entry: Dirent): boolean {
+  return entry.isDirectory() ? mediaDirectories.has(entry.name) : entry.isFile() && mediaFiles.has(entry.name)
+}
+
+async function mediaFolders(owner: RecoveryOwner, root: RecoveryRoot, assertCurrent: () => void): Promise<StorageUsageDirectory[]> {
+  const folders: StorageUsageDirectory[] = [{ directory: root.directory, assertCurrent, includeRootEntry: isMediaEntry }]
+  if (root.generation === 1) return folders
+
+  // 换回用过的文件夹时，原有内容被整份放在旁边。不能只凭 .previous 这个名字就认作星芒的副本。
+  const parent = path.dirname(root.directory)
+  const prefix = '.' + path.basename(root.directory) + '.'
+  assertCurrent()
+  const entries = await readDirectoryEntries(parent, 10_000, '素材文件夹')
+  assertCurrent()
+  for (const entry of entries) {
+    const { name } = entry
+    if (!entry.isDirectory() || !name.startsWith(prefix) || !name.endsWith('.previous')) continue
+    if (!isRecoveryUuid(name.slice(prefix.length, -'.previous'.length))) continue
+    const directory = path.join(parent, name)
+    if (!recoveryDirectoryExists(objectIndex(directory))) continue
+    const file = path.join(directory, 'manifest.json')
+    const checkManifest = guardRecoveryFile(file)
+    const assertCopy = () => {
+      assertCurrent()
+      if (!recoveryDirectoryExists(objectIndex(directory))) throw new Error('无法核对旧素材副本')
+      checkManifest()
+    }
+    const manifest = parseMediaRootManifest(await readMediaRootDocument(file, assertCopy), owner)
+    if (!manifest || manifest.rootId !== root.rootId || manifest.generation >= root.generation) continue
+    folders.push({ directory, assertCurrent: assertCopy, includeRootEntry: isMediaEntry })
+  }
+  return folders
+}
 
 function localFolders(data: string, names: readonly string[]): StorageUsageDirectory[] {
   return names.flatMap((name) => {
@@ -58,10 +100,10 @@ export function createDeviceStorageSources(environment: UiDomainEnvironment): De
       const folders = await mapWithConcurrency(owners, 8, async (owner) => {
         const active = await resolveRecoveryRoot(data, owner, media)
         const earlier = await openEarlierRecoveryRoots(active)
-        return [
-          { directory: active.directory, assertCurrent: () => assertRecoveryRootHeld(active) },
-          ...earlier.roots.map(({ root, assertCurrent }) => ({ directory: root.directory, assertCurrent })),
-        ]
+        if (earlier.absent) throw new Error('无法核对旧素材文件夹')
+        const sources = await mediaFolders(owner, active, () => assertRecoveryRootHeld(active))
+        for (const { root, assertCurrent } of earlier.roots) sources.push(...await mediaFolders(owner, root, assertCurrent))
+        return sources
       })
       return [...works, ...folders.flat()]
     },

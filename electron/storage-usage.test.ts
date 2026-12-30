@@ -57,6 +57,15 @@ describe('measureDirectoryBytes', () => {
     expect(counted).toBe(300)
   })
 
+  it('does not present a truncated walk as complete at the entry limit', async () => {
+    writeFile('many/item', 100)
+    const folder = path.join(root, 'many')
+    const options = { maximumEntries: 1, requireComplete: true }
+    await expect(measureDirectoryBytes(folder, options)).resolves.toBe(100)
+    writeFile('many/more', 200)
+    await expect(measureDirectoryBytes(folder, options)).rejects.toThrow()
+  })
+
   // Real symbolic links need the privilege Windows does not grant by default; the walk itself is the same.
   it.runIf(process.platform !== 'win32')('neither follows nor counts a link inside the folder', async () => {
     writeFile('elsewhere/huge.bin', 50_000)

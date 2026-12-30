@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { fixture as mediaFixture, removeMediaFolders } from '../../media-root-move.test-support'
 import { volumeId } from '../../recovery-media-root'
 import { createStorageUsageService } from '../../storage-usage-service'
 import { createDeviceDataRuntime } from './device-data'
@@ -17,6 +18,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  removeMediaFolders()
   fs.rmSync(root, { recursive: true, force: true })
 })
 
@@ -48,8 +50,7 @@ function registerMedia(data: string, siteId: 'solov' | 'solov-api', folders: str
   }).reduce((a, b) => a + b, 0)
 }
 
-function fixture(projects: string[] = []) {
-  const data = path.join(root, 'data')
+function fixture(projects: string[] = [], data = path.join(root, 'data')) {
   fs.mkdirSync(data, { recursive: true })
   const log = vi.fn()
   const localVolumes = vi.fn(async () => [path.parse(root).root])
@@ -114,6 +115,97 @@ describe('storage usage in the 1.0 settings', () => {
     await expect(service.getStorageUsage()).resolves.toMatchObject({ data: { parts: [
       { part: 'works', bytes: xm + api + 3 }, { bytes: 0 }, { bytes: 10 },
     ] } })
+  })
+
+  it('excludes personal files beside managed content in both current and previous account folders', async () => {
+    const { data, service } = fixture()
+    const folders = [path.join(root, 'current'), path.join(root, 'previous')]
+    const registered = registerMedia(data, 'solov', folders)
+    const accounts = folders.map((folder) => path.join(folder, 'xm-account/user-7'))
+    for (const account of accounts) write(path.join(account, 'assets/v1/photo.png'), 'photo')
+    const expected = { data: { parts: [{ part: 'works', bytes: registered + 10 }, { bytes: 0 }, { bytes: 10 }] } }
+    await expect(service.getStorageUsage()).resolves.toMatchObject(expected)
+
+    for (const account of accounts) {
+      write(path.join(account, 'notes.txt'), 'personal')
+      write(path.join(account, 'holiday/assets/photo.png'), 'private')
+    }
+    await expect(service.getStorageUsage()).resolves.toMatchObject(expected)
+    await expect(service.cleanUp()).resolves.toEqual({ ok: true, data: { freedBytes: 10 } })
+    for (const account of accounts) {
+      expect(fs.readFileSync(path.join(account, 'notes.txt'), 'utf8')).toBe('personal')
+      expect(fs.readFileSync(path.join(account, 'holiday/assets/photo.png'), 'utf8')).toBe('private')
+    }
+  })
+
+  it('reports unknown works until a missing previous folder can be verified again', async () => {
+    const { data, service, log } = fixture()
+    const previous = path.join(root, 'previous-location')
+    const renamed = path.join(root, 'renamed')
+    const bytes = registerMedia(data, 'solov', [path.join(root, 'current'), previous])
+    const known = { data: { parts: [{ part: 'works', bytes }, { bytes: 0 }, { bytes: 10 }] } }
+    await expect(service.getStorageUsage()).resolves.toMatchObject(known)
+    fs.renameSync(previous, renamed)
+    await expect(service.getStorageUsage()).resolves.toMatchObject({ data: { parts: [
+      { part: 'works', bytes: null }, { bytes: 0 }, { bytes: 10 },
+    ] } })
+    expect(JSON.stringify(log.mock.calls)).not.toContain('previous-location')
+    fs.renameSync(renamed, previous)
+    await expect(service.getStorageUsage()).resolves.toMatchObject(known)
+  })
+
+  it('counts verified copies set aside on a return move until their own cleanup removes them', async () => {
+    const media = mediaFixture()
+    await media.deliver()
+    await media.move(media.b)
+    await media.move(media.a)
+    const { service } = fixture([], media.userData)
+    const before = await service.getStorageUsage()
+    if (!before.ok) throw new Error('expected storage usage')
+    const bytes = before.data.parts.find((entry) => entry.part === 'works')?.bytes
+    if (!bytes) throw new Error('expected a known works size')
+    const beside = path.dirname(media.account(media.a))
+    const other = path.join(beside, '.user-7.' + randomUUID() + '.previous')
+    fs.mkdirSync(path.join(other, 'objects/v1'), { recursive: true })
+    write(path.join(other, 'manifest.json'), JSON.stringify({
+      version: 1, siteId: 'solov-api', userId: '7', rootId: media.markerOf(media.a), generation: 1, predecessorRootIds: [],
+    }))
+    write(path.join(other, 'assets/personal.png'), 'unregistered')
+    await expect(service.getStorageUsage()).resolves.toEqual(before)
+    const freed = await media.manager.mediaRoots.removeOlderCopies(7)
+    expect(freed).toBeGreaterThan(0)
+    await expect(service.getStorageUsage()).resolves.toMatchObject({ data: { parts: [
+      { part: 'works', bytes: bytes - freed }, { part: 'conversations' }, { bytes: 10 },
+    ] } })
+  })
+
+  it.each([
+    ['native-chat', 'folder'], ['native-chat', 'file'], ['chat-history', 'file'],
+    ['backups', 'folder'], ['logs', 'file'],
+  ])('reports unknown conversations for %s with an unreadable nested %s', async (source, kind) => {
+    const { data, service, log } = fixture()
+    const folder = path.join(data, source, 'private-history')
+    const file = path.join(folder, 'messages.json')
+    write(file, 'long')
+    write(path.join(data, source, 'index'), 'a')
+    const denied = Object.assign(new Error('private-history'), { code: 'EACCES' })
+    if (kind === 'folder') {
+      const readdir = fs.promises.readdir
+      vi.spyOn(fs.promises, 'readdir').mockImplementation(async (target, options) => {
+        if (target === folder) throw denied
+        return readdir(target, options)
+      })
+    } else {
+      const lstat = fs.promises.lstat
+      vi.spyOn(fs.promises, 'lstat').mockImplementation(async (target, options) => {
+        if (target === file) throw denied
+        return lstat(target, options)
+      })
+    }
+    await expect(service.getStorageUsage()).resolves.toMatchObject({ data: { parts: [
+      { bytes: 0 }, { part: 'conversations', bytes: null }, { bytes: 10 },
+    ] } })
+    expect(JSON.stringify(log.mock.calls)).not.toContain('private-history')
   })
 
   it.each(['marker mismatch', 'move in progress'])('reports an unknown works size when the media folder is not ready (%s)', async (reason) => {
