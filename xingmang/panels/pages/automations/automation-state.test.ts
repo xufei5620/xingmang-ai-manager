@@ -213,6 +213,19 @@ describe('the new task that was left unfinished', () => {
     expect(keepUnfinished(kept, { draft: { ...template, title: '', content: ' ' }, opened: template, restored: false })).toBe(kept)
   })
 
+  it('keeps the previous draft when only a folder was picked for a recommendation', () => {
+    const handwritten = { ...kept, title: '订单', folderId: 'shop' }
+    const original = { ...handwritten, folder: { folderId: 'shop', displayName: '店铺资料' } }
+    const folder = { folderId: 'downloads', displayName: '下载' }
+    const draft = { ...template, folderId: folder.folderId }
+    const selection = { draft, folder, opened: template, restored: false }
+    expect(keepUnfinished(kept, selection)).toBe(kept)
+    expect(keepUnfinished(original, selection)).toBe(original)
+    expect(keepUnfinished(null, selection)).toEqual({ ...draft, folder })
+    const changed = { ...handwritten, folderId: folder.folderId }
+    expect(keepUnfinished(original, { draft: changed, folder, opened: handwritten, restored: true })).toEqual({ ...changed, folder })
+  })
+
   it('is replaced by a recommended task that was changed, also when only the time was', () => {
     const changed = { ...template, schedule: { frequency: 'daily', time: '06:30' } } as const
     expect(keepUnfinished(kept, { draft: { ...changed, folderId: 'folder' }, opened: template, restored: false })).toEqual(changed)

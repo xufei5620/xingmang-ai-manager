@@ -316,15 +316,15 @@ export interface NewTaskEntry {
 }
 
 /**
- * 关掉新建窗口以后，下次「新建任务」接着填哪一份。从推荐任务打开、什么都没改的，不动原来留着的。
+ * 只有一份新建草稿。给推荐任务选了文件夹、没改其他内容时，优先保留原稿。
  * 只有编号和眼前的文件夹对得上才留。下次试运行或创建时由主进程重新核实。
  */
 export function keepUnfinished(kept: UnfinishedTask | null, { draft, folder, opened, restored }: NewTaskEntry): UnfinishedTask | null {
-  if (folder && folder.folderId === draft.folderId) return { ...draft, folder }
+  const withFolder = folder && folder.folderId === draft.folderId ? { ...draft, folder } : null
   const left = { ...draft, folderId: null }
   const empty = !draft.title.trim() && !draft.content.trim()
-  if (restored) return empty ? null : left
-  return empty || JSON.stringify(left) === JSON.stringify({ ...opened, folderId: null }) ? kept : left
+  if (!restored && (empty || JSON.stringify(left) === JSON.stringify({ ...opened, folderId: null }))) return kept ?? withFolder
+  return withFolder ?? (empty ? null : left)
 }
 
 /** 自动任务在各平台都要先问再写。Windows 上的 Codex 连只读命令也要先问。 */

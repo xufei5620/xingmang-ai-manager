@@ -417,6 +417,34 @@ export default function register({ check, open, visit }) {
     }
   }, 'macos'))
 
+  check('picking a folder for a recommendation leaves the handwritten draft and its folder intact', (shared) => withHost(shared, async (page, entry) => {
+    await entry.click()
+    const open = page.getByRole('button', { name: '新建任务', exact: true })
+    const dialog = page.getByRole('dialog', { name: '新建任务' })
+    const title = dialog.getByRole('textbox', { name: '任务名称' })
+    const content = dialog.getByRole('textbox', { name: '任务内容' })
+    const choose = dialog.getByRole('button', { name: '选择文件夹' })
+    await open.click()
+    await title.fill('核对订单')
+    await content.fill('每天检查未发货的订单')
+    await page.evaluate(() => { window.newFolder = { folderId: 'orders', displayName: '订单目录' } })
+    await choose.click()
+    await dialog.getByText('订单目录').waitFor()
+    await page.keyboard.press('Escape')
+
+    await page.locator('.automations-template', { hasText: '磁盘清理' }).click()
+    await page.evaluate(() => { window.newFolder = { folderId: 'downloads', displayName: '下载目录' } })
+    await choose.click()
+    await dialog.getByText('下载目录').waitFor()
+    await page.keyboard.press('Escape')
+
+    await open.click()
+    assert.equal(await title.inputValue(), '核对订单')
+    assert.equal(await content.inputValue(), '每天检查未发货的订单')
+    assert.equal(await dialog.getByText('订单目录').count(), 1)
+    assert.equal(await dialog.getByText('下载目录').count(), 0)
+  }))
+
   check('a reopened new task uses its original folder and shows the result of just its own trial', (shared) => withHost(shared, async (page, entry) => {
     await page.evaluate(async () => {
       const { sampleOverview } = await import('/xingmang/panels/fixtures/automations.ts')
