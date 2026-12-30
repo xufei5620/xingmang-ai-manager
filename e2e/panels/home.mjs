@@ -104,11 +104,11 @@ export default function register({ check, open, visit }) {
       await page.getByRole('menuitemradio', { name: /^接受编辑/ }).click()
       if (entry === 'home') await setTeamwork(page, false)
       else await sidebar.getByRole('button', { name: '首页', exact: true }).click()
-      // 分工由谁来主持单独选，首页还是原来那个；选过的权限按工具记着。
+      // 分工由谁来主持单独选，首页还是原来那个。首页上打开分工用的是同一个输入框，选过的权限按工具记着；「多 AI 分工」那一页自己选的不带到首页。
       await page.locator('.composer-permission').filter({ hasText: '请求审批' }).waitFor()
       await page.locator('.composer button.provider').click()
       await page.getByRole('menuitemradio', { name: 'DeepSeek', exact: true }).click()
-      await page.getByRole('button', { name: '接受编辑' }).click()
+      await page.getByRole('button', { name: entry === 'home' ? '接受编辑' : '每次询问', exact: true }).click()
       await checkDescription(page.locator('.composer-permissions small').nth(1), '直接修改项目文件并运行命令，访问项目外的文件时需要确认（仅读取时可能不询问）')
     })
   }

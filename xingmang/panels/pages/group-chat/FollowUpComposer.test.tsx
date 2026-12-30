@@ -21,11 +21,17 @@ interface Editor {
 
 function composer(text = code, busy = false, unconfirmed = false) {
   const onSend = vi.fn()
-  const view = FollowUpComposer({
-    group: createMockGroupChatView(), members: mockGroupChatMembers, openFeatures: allFeatures,
-    chosenIds: ['codex'], focusedId: null, draft: { text, attachments, unconfirmed }, inputRef: { current: null }, busy,
-    onSend, onDraftChange: doNothing, onChosenChange: doNothing, onStopAll: doNothing, onUpload: doNothing, onPasteFiles: doNothing, onVoice: doNothing,
-  })
+  let view = <></>
+  // 里面用了 hook，只能在画的时候调用；画出来的同时留下那棵树，好去按它的键。
+  function Probe() {
+    view = FollowUpComposer({
+      group: createMockGroupChatView(), members: mockGroupChatMembers, openFeatures: allFeatures,
+      chosenIds: ['codex'], focusedId: null, draft: { text, attachments, unconfirmed }, inputRef: { current: null }, busy,
+      onSend, onDraftChange: doNothing, onChosenChange: doNothing, onStopAll: doNothing, onUpload: doNothing, onDropFiles: doNothing, onPasteFiles: doNothing, onVoice: doNothing,
+    })
+    return view
+  }
+  const html = renderToStaticMarkup(<Probe />)
   const field = Children.toArray(view.props.children).find((child) => isValidElement(child) && (child.type === 'input' || child.type === 'textarea'))
   if (!isValidElement<Editor>(field)) throw new Error('Missing follow-up editor')
   const { onKeyDown } = field.props
@@ -34,19 +40,19 @@ function composer(text = code, busy = false, unconfirmed = false) {
     onKeyDown({ key: 'Enter', shiftKey, nativeEvent: { isComposing, keyCode }, preventDefault })
     return preventDefault
   }
-  return { view, onSend, enter }
+  return { html, onSend, enter }
 }
 
 describe('FollowUpComposer', () => {
   it('keeps a visible warning when the previous follow-up may have gone through', () => {
-    const html = renderToStaticMarkup(composer('改过的字', false, true).view)
+    const { html } = composer('改过的字', false, true)
     expect(html).toContain('上次追问可能已发出')
     expect(html).toContain('修改后再发会作为新问题')
-    expect(renderToStaticMarkup(composer().view)).not.toContain('上次追问可能已发出')
+    expect(composer().html).not.toContain('上次追问可能已发出')
   })
 
   it('shows the entire multiline draft in an editable text area', () => {
-    const html = renderToStaticMarkup(composer().view)
+    const { html } = composer()
     expect(html.match(/<textarea\b[^>]*>(.*?)<\/textarea>/s)?.[1]).toBe(code)
     expect(html).toContain('aria-label="语音输入"')
   })

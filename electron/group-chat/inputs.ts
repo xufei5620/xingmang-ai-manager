@@ -1,3 +1,4 @@
+import { parseDroppedFiles } from '../dropped-files'
 import type { ChatMessageAttachmentInput } from '../native-chat/types'
 import { isSafeRelativePath } from './file-rules'
 import { isGroupId, isProviderId } from './store'
@@ -146,10 +147,12 @@ function parseNoticeRef(value: unknown): GroupChatNoticeRef {
 }
 
 export function parseChooseImagesInput(value: unknown): GroupChatChooseImagesInput {
-  const { attached, source } = record(value)
+  const { attached, source, files } = record(value)
   if (source !== undefined && source !== 'paste') return fail()
+  const dropped = files === undefined ? undefined : parseDroppedFiles(files) ?? fail()
+  if (dropped && source) return fail()
   if (!Number.isSafeInteger(attached) || Number(attached) < 0 || Number(attached) > maximumAttachments) return fail()
-  return { attached: Number(attached), ...(source ? { source } : {}) }
+  return { attached: Number(attached), ...(source ? { source } : {}), ...(dropped ? { files: dropped } : {}) }
 }
 
 export function parseShowInFolderInput(value: unknown): GroupChatShowInFolderInput {

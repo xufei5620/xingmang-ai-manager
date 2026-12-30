@@ -157,7 +157,7 @@ function ConversationVisit(props: HostConversationProps) {
         text: view?.text ?? '',
         missing: missing === undefined ? undefined : { text: missing, onDismiss: () => chat.dismissMissing(id) },
         attachments: (view?.attachments ?? []).map(toComposerAttachment),
-        ...(state.acceptsAttachments ? { onUpload: () => void chat.addAttachments(id, 'dialog'), onPasteFiles: () => void chat.addAttachments(id, 'paste') } : {}),
+        ...(state.acceptsAttachments ? { onUpload: () => void chat.addAttachments(id, 'dialog'), onPasteFiles: () => void chat.addAttachments(id, 'paste'), onDropFiles: (dropped) => void chat.addAttachments(id, dropped) } : {}),
         onRemoveAttachment: (attachmentId) => chat.removeAttachment(id, attachmentId),
         selection: toSelection(provider, chat.choiceFor(id), usedPercentOf(detail?.contextUsage)),
         folders: [],

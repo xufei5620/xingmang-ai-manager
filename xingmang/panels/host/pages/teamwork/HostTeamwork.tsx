@@ -150,7 +150,7 @@ export function HostTeamwork({ accountScope, domains, signedIn, openedId, back, 
               sending={draft.sending}
               draftNotice={[draft.notice, draft.saveWarning].filter(Boolean).join(' ')}
               onTextChange={session.changeDraft}
-              onPasteFiles={() => showToast({ text: noFilesHint })}
+              onFiles={() => showToast({ text: noFilesHint })}
               onSend={() => void session.sendFollowUp(teamworkId, draft.requestId)}
               onStop={stop}
             />}

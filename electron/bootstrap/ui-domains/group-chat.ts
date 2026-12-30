@@ -143,15 +143,17 @@ export function createGroupChatRuntime(environment: UiDomainEnvironment, parts: 
       },
       listFolders: () => answer('list-folders', () => folders.list()),
       chooseFolder: () => answer('choose-folder', () => folders.choose()),
-      chooseImages: ({ attached, source }) => answer('choose-images', async () => {
+      chooseImages: ({ attached, source, files }) => answer('choose-images', async () => {
         const lease = currentLease()
         if (!lease) throw new GroupChatError('UNAUTHENTICATED')
         const remaining = groupChatLimits.images - attached
         if (remaining <= 0) throw new GroupChatError('INVALID_INPUT', `最多附加 ${groupChatLimits.images} 张图片`)
         const refused: RefusedFile[] = []
-        const stored = await (source === 'paste'
-          ? chatAttachments.paste(lease.userId, remaining, groupChatLimits.images, (file) => refused.push(file))
-          : chatAttachments.pick(lease.userId, remaining, pickPictures, groupChatLimits.images, (file) => refused.push(file))
+        const stored = await (files
+          ? chatAttachments.drop(lease.userId, remaining, files, groupChatLimits.images, (file) => refused.push(file))
+          : source === 'paste'
+            ? chatAttachments.paste(lease.userId, remaining, groupChatLimits.images, (file) => refused.push(file))
+            : chatAttachments.pick(lease.userId, remaining, pickPictures, groupChatLimits.images, (file) => refused.push(file))
         ).catch((error: unknown) => {
           if (error instanceof PickedPictureError) throw new GroupChatError('INVALID_INPUT', error.customerMessage)
           throw new GroupChatError('INVALID_INPUT', error instanceof Error && /[\u4e00-\u9fff]/.test(error.message) ? error.message : '图片无法读取，请重新选择')

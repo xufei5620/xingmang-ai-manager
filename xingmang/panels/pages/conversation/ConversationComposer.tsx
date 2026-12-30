@@ -4,6 +4,7 @@ import { ContextRing } from '../../ui/ContextRing'
 import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
+import { useFileDrop } from '../../ui/use-file-drop'
 import { ComposerNotice, pasteFiles, type ComposerProps } from '../home/Composer'
 import { MissingNotice } from '../home/MissingNotice'
 import { AddMenu, ContextMenu, EffortMenu, hasAddMenuEntries, ModelMenu, PermissionMenu, VoiceMenu } from '../home/ComposerMenus'
@@ -74,6 +75,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
   const menu = props.menu === undefined ? ownMenu : props.menu
   const setMenu = props.onMenuChange ?? setOwnMenu
   const container = useRef<HTMLDivElement>(null)
+  const dropping = useFileDrop(container, props.onDropFiles)
   const anchor = useRef<HTMLButtonElement>(null)
   const { provider, selection, openFeatures, voice, running, stopping, onUpload, onFolderChange, onCompact } = props
   const { model, efforts, effort, permission } = resolveComposer(provider, selection)
@@ -121,7 +123,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
   }
 
   return (
-    <div className="conversation-composer" ref={container}>
+    <div className="conversation-composer" ref={container} data-dropping={dropping || undefined}>
       {chips.length > 0 && (
         <div className="composer-attachments">
           {chips.map((chip) => (

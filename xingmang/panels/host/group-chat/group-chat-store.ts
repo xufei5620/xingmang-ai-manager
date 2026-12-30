@@ -16,7 +16,9 @@ import type { ComposerAttachment } from '../../pages/home/types'
 import type { GroupChatDevice, GroupChatDialog, GroupChatDraft, GroupChatFollowUp, GroupChatFollowUpDraft, GroupChatPicture, GroupChatProject, GroupChatRoundTexts, UndoNotice } from '../../pages/group-chat/types'
 import { listUnrestored, needsRoundRead, toUndoNotice, versionLabel } from '../../pages/group-chat/group-chat-state'
 import type { ToastMessage } from '../../ui/Toast'
+import type { DroppedFiles } from '../../ui/use-file-drop'
 import type { UiDomainApi, UiDomainBaseErrorCode } from '../bridge'
+import { folderDropHint, readDroppedFiles } from '../dropped-files'
 import { createObservable, type Observable } from '../observable'
 import { createStartDraftMemory, forgetStartDraft, restoreStartDraft, saveStartDraft, startRequestOf, toStartInput, type StartDraftMemory } from './start-draft'
 import { createFollowUpMemory, editFollowUp, emptyFollowUp, forgetFollowUp, imageChips, restoreFollowUps, retryFollowUpSaves, sendFollowUp, uniqueImages, type FollowUpMemory } from './follow-up-drafts'
@@ -25,6 +27,7 @@ export { emptyFollowUp } from './follow-up-drafts'
 
 /** 契约里的 `GROUP_CHAT_LIMITS.imageBytes`。这一层只能从契约引入类型，两个数由用例核对。 */
 export const maximumImageBytes = 6 * 1024 ** 2
+const maximumImages = 8
 
 export type GroupChatDomain = UiDomainApi<GroupChatDomainService>
 type GroupChatOutcome<TData> = UiResult<TData, GroupChatErrorCode | UiDomainBaseErrorCode>
@@ -89,7 +92,7 @@ export interface GroupChatStore extends Observable<GroupChatStoreState> {
   openGroup(groupId: string): void
   changeDraft(change: Partial<GroupChatDraft>): void
   browseFolder(): Promise<void>
-  addImages(groupId: string | null, source?: 'paste'): Promise<void>
+  addImages(groupId: string | null, source?: 'paste' | DroppedFiles): Promise<void>
   start(): Promise<void>
   cancelStart(groupId: string): Promise<void>
   changeFollowUp(groupId: string, change: Partial<GroupChatFollowUpDraft>): void
@@ -543,7 +546,13 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
 
     addImages: (groupId, source) => once('choose-images', async () => {
       const attachments = () => (groupId === null ? store.getState().draft?.attachments : store.getState().followUps[groupId]?.attachments) ?? []
-      const result = await ask(() => domain.chooseImages({ attached: attachments().length, ...(source ? { source } : {}) }), '图片添加失败，请重试')
+      const dropped = typeof source === 'object' ? source : undefined
+      if (dropped && dropped.folders > 0) notify({ text: folderDropHint })
+      if (dropped && dropped.files.length === 0) return
+      const files = dropped && await readDroppedFiles(dropped, maximumImages - attachments().length)
+      // 读到一半换了账号，上一个人的图片不能交到这个人名下。
+      if (disposed) return
+      const result = await ask(() => domain.chooseImages({ attached: attachments().length, ...(files ? { files } : source === 'paste' ? { source } : {}) }), '图片添加失败，请重试')
       if (!result) return
       const { images: chosen, skippedReason } = result.data
       if (chosen.length === 0) {

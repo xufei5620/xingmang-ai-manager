@@ -157,7 +157,9 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
         missing: missing === undefined ? undefined : { text: missing, onDismiss: () => chat.dismissMissing(null) },
         attachments: homeAttachments.map(toComposerAttachment),
         // 装好之前先收着的那一条、开分工的那一条都带不了附件。
-        ...(attachmentBlock === undefined && state.acceptsAttachments ? { onUpload: () => void chat.addAttachments(null, 'dialog'), onPasteFiles: () => void chat.addAttachments(null, 'paste') } : {}),
+        ...(attachmentBlock === undefined && state.acceptsAttachments
+          ? { onUpload: () => void chat.addAttachments(null, 'dialog'), onPasteFiles: () => void chat.addAttachments(null, 'paste'), onDropFiles: (dropped) => void chat.addAttachments(null, dropped) }
+          : attachmentBlock === undefined ? {} : { onPasteFiles: () => onNotify(attachmentBlock), onDropFiles: () => onNotify(attachmentBlock) }),
         onRemoveAttachment: (attachmentId) => chat.removeAttachment(null, attachmentId),
         providers,
         providerId,

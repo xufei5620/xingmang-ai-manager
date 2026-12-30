@@ -1,5 +1,5 @@
 // 不要改这里。这一份抄自 xingmang/core/group-chat-contract.ts，改那一份，再跑 node scripts/sync-ui-contracts.cjs
-import type { ChatBillingSourceKind, ChatInteractiveRequest, ChatInteractiveResponseInput, ChatMessageAttachmentInput } from './chat-contract'
+import type { ChatBillingSourceKind, ChatDroppedFile, ChatInteractiveRequest, ChatInteractiveResponseInput, ChatMessageAttachmentInput } from './chat-contract'
 import type { UiAccountLease, UiDomainError, UiResult, UiUnsubscribe } from './common'
 
 /**
@@ -247,8 +247,10 @@ export interface GroupChatFolder {
 export interface GroupChatChooseImagesInput {
   /** 已经加了几张，跟这次选的一起不超过上限。 */
   readonly attached: number
-  /** 客户在输入框里粘贴。图片由主进程去剪贴板取，不写就是打开选择窗口。 */
+  /** 客户在输入框里粘贴。图片由主进程去剪贴板取；两样都不写就是打开选择窗口。 */
   readonly source?: 'paste'
+  /** 客户拖进输入框的。 */
+  readonly files?: readonly ChatDroppedFile[]
 }
 
 export interface GroupChatShowInFolderInput {

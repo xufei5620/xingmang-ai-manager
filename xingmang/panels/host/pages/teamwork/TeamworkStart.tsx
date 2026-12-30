@@ -86,6 +86,7 @@ export function TeamworkStart({ chat, state, entrance, back, onNotify, onOpenAge
               attachments={[]}
               onRemoveAttachment={doNothing}
               onPasteFiles={() => onNotify(noFilesHint)}
+              onDropFiles={() => onNotify(noFilesHint)}
               skills={[]}
               chosenSkillIds={[]}
               onSkillToggle={doNothing}

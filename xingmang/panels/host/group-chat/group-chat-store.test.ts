@@ -1033,6 +1033,23 @@ describe('the group chat page on real data', () => {
     expect(start).toHaveBeenCalledWith(expect.objectContaining({ attachments: [image] }))
   })
 
+  it('hands over dropped pictures and never passes them on once the page belongs to someone else', async () => {
+    const picture = { attachmentId: 'asset-1', name: '图片 1', kind: 'image' as const, mimeType: 'image/png', sizeBytes: 3 }
+    const chooseImages = vi.fn(async () => ok({ images: [picture] }))
+    const live = await open(createDomain({ chooseImages }).domain)
+    const dropped = { files: [new File([new Uint8Array([1, 2, 3])], '门头.png')], folders: 0 }
+    await live.addImages(null, { files: [], folders: 1 })
+    expect(toasts).toEqual([{ text: '暂不支持拖入文件夹，请在新建时选择工作文件夹' }])
+    expect(chooseImages).not.toHaveBeenCalled()
+    await live.addImages(null, dropped)
+    expect(chooseImages).toHaveBeenCalledWith({ attached: 0, files: [{ name: '门头.png', sizeBytes: 3, bytes: new Uint8Array([1, 2, 3]) }] })
+    expect(live.getState().draft?.attachments).toHaveLength(1)
+    const reading = live.addImages(null, dropped)
+    live.dispose()
+    await reading
+    expect(chooseImages).toHaveBeenCalledOnce()
+  })
+
   it('adds the same picture only once', async () => {
     const picture = (attachmentId: string, name: string) => ({ attachmentId, name, kind: 'image' as const, mimeType: 'image/png', sizeBytes: 3 })
     const chooseImages = vi.fn(async () => ok({ images: [picture('asset-1', '图片 1')] }))

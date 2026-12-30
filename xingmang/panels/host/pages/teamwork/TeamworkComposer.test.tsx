@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { TeamworkComposer } from './TeamworkComposer'
 
-const props = { prompt: '补充要求', canStop: true, onTextChange() {}, onPasteFiles() {}, onSend() {}, onStop() {} }
+const props = { prompt: '补充要求', canStop: true, onTextChange() {}, onFiles() {}, onSend() {}, onStop() {} }
 
 describe('teamwork follow-up composer', () => {
   it('allows typing while a receipt is pending without turning the send button into a stop button', () => {

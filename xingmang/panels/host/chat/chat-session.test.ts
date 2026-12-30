@@ -3304,6 +3304,23 @@ describe('attachments', () => {
     return { selectAttachments, ...await open({ selectAttachments, removeAttachment: async ({ attachmentId }) => uiOk({ attachmentId, removed: true as const }), ...change }) }
   }
 
+  it('hands over what was dropped, says why a folder is not taken, and never passes files on to the next account', async () => {
+    const { session, selectAttachments, notes } = await openWithPicture()
+    const file = new File(['你好'], '说明.txt')
+    await session.addAttachments(null, { files: [], folders: 1 })
+    expect(notes).toEqual(['暂不支持拖入文件夹，请在新建时选择工作文件夹'])
+    expect(selectAttachments).not.toHaveBeenCalled()
+    await session.addAttachments(null, { files: [file], folders: 0 })
+    expect(selectAttachments).toHaveBeenCalledWith(expect.objectContaining({ source: 'drop', files: [{ name: '说明.txt', sizeBytes: 6, bytes: new Uint8Array(Buffer.from('你好')) }] }))
+    expect(session.getState().homeAttachments).toEqual([picture])
+
+    selectAttachments.mockClear()
+    const reading = session.addAttachments(null, { files: [file], folders: 0 })
+    session.signIn('xm:8')
+    await reading
+    expect(selectAttachments).not.toHaveBeenCalled()
+  })
+
   it.each([false, true])('keeps attachments and a separate draft when retry needs a new model (sign in again: %s)', async signInAgain => {
     const { session, stored, emit, view, sent, sendMessage } = await openWithPicture()
     const provider = createFakeProvider('codex')

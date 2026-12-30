@@ -222,6 +222,12 @@ export default function register({ check, open, visit }) {
       await enter()
       const send = page.locator('.composer-send')
       await page.locator('.composer').getByText(/销售数据”没有保留/).waitFor()
+      await page.locator('.teamwork-start').evaluate((node) => {
+        const dataTransfer = new DataTransfer()
+        dataTransfer.items.add(new File(['x'], '截图.png', { type: 'image/png' }))
+        node.dispatchEvent(new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true }))
+      })
+      await page.getByText('多 AI 分工暂不支持图片和文件，请把文件放进工作文件夹').waitFor()
       assert.equal(await send.isDisabled(), true)
       await page.getByRole('button', { name: '知道了' }).click()
       assert.equal(await send.isEnabled(), true)
