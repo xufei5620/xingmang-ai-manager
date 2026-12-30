@@ -1129,7 +1129,7 @@ describe('command scans and safe restoration', () => {
     await service.recorder.finishCommand(run)
     await service.recorder.finishTask(taskId, 'completed')
     write('note.txt', 'my edit')
-    const result = await rollBack(service, { customerFileChoices: [{ fileChangeId: document, decision: 'overwrite' }] })
+    const result = await rollBack(service, { customerFileChoices: [document, video].map((fileChangeId) => ({ fileChangeId, decision: 'overwrite' })) })
     expect([read('note.txt'), read('video.mp4')]).toEqual(['old', null])
     expect(result.record.canUndoRollback).toBe(true)
     expect(result.customerNotice).toContain('回收站')
