@@ -201,6 +201,29 @@ function NewsBody({ bot, now, settingsOpen, onSettings, actions }: BotDetailProp
 
 export function BotDetail({ bot, joined, startsAtLogin, now, actions }: BotDetailProps & { joined: boolean; startsAtLogin: boolean }) {
   const [settingsOpen, setSettingsOpen] = useState(false)
+  // 保存之前不能让改设置、换文件夹或重跑覆盖这一份回答。
+  if (bot.state === 'save-pending') {
+    const saveAnswerId = bot.waiting?.id
+    return (
+      <>
+        <DetailHeader bot={bot} actions={actions} />
+        <div className="bots-under-header">
+          <div className="bots-columns">
+            <div className="bots-main-column">
+              <ScrollArea>
+                <div className="bots-main-content">
+                  <Notice tone="failed" icon="triangle-alert" title={bot.attentionText ?? bot.statusLabel}
+                    detail="重新保存不会再次扣费。回答暂时保存在内存里，保存前请不要退出星芒、退出登录或切换账号。">
+                    {saveAnswerId && <ActionButton variant="primary" onAction={() => actions.onContinue(bot.companionId, saveAnswerId)}>重新保存</ActionButton>}
+                  </Notice>
+                </div>
+              </ScrollArea>
+            </div>
+          </div>
+        </div>
+      </>
+    )
+  }
   const notice = resolveNotice(bot)
   const { result, state, news } = bot
   const plan = result?.kind === 'tidy' ? result : null

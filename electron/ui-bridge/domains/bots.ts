@@ -199,7 +199,12 @@ export const botsDomain = defineUiDomain<CompanionDomainService>()({
     },
 
     runNow: { log: 'normal', input: readPaidBot },
-    continueRun: { log: 'normal', input: readPaidBot },
+    continueRun: {
+      log: 'normal',
+      input(value): Input<'continueRun'> {
+        return value && typeof value === 'object' && 'saveAnswerId' in value ? readBotPart(value, 'saveAnswerId') : readPaidBot(value)
+      },
+    },
     stopRun: { log: 'normal', input: readBot },
     pause: { log: 'normal', input: readBot },
     resume: { log: 'normal', input: readBot },

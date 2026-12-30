@@ -91,6 +91,13 @@ function installSetupHost() {
         bot = (await import('/xingmang/panels/fixtures/bots.ts')).tidyRestoredBot
       }
       if (location.search === '?bots-host=saved' && !bot && !removed) bot = (await import('/xingmang/panels/fixtures/bots.ts')).newsBot
+      if (location.search === '?bots-host=save-answer' && !bot) {
+        const { newsBot } = await import('/xingmang/panels/fixtures/bots.ts')
+        bot = {
+          ...newsBot, state: 'save-pending', statusLabel: '回答待保存', result: null, currentRun: null, nextRunAt: null,
+          needsCustomer: true, waiting: { id: 'save-1', since: null }, attentionText: '空间不够，回答还没存下，清出空间后点「重新保存」',
+        }
+      }
       if (location.search === '?bots-host=asking' && !bot) bot = (await import('/xingmang/panels/fixtures/bots.ts')).salesAskingBot
       if (location.search === '?bots-host=unconfirmed' && !bot && !removed) {
         const { newsBot } = await import('/xingmang/panels/fixtures/bots.ts')
@@ -135,6 +142,10 @@ function installSetupHost() {
       return save({ scheduleEnabled, scheduleNeedsConfirmation: false, nextRunAt: scheduleEnabled ? '2027-02-28T08:00:00' : null })
     }),
     runNow: record('runNow', () => save({ state: 'running' })),
+    continueRun: record('continueRun', async () => {
+      if (window.botCalls.length === 1) return { ok: false, error: { code: 'OPERATION_FAILED', customerMessage: '空间仍然不够', retryable: true } }
+      return save({ ...(await import('/xingmang/panels/fixtures/bots.ts')).newsBot, waiting: null })
+    }),
     remove: record('remove', () => { removed = bot; bot = null; return ok({ undoToken: 'undo' }) }),
     undoRemove: record('undoRemove', () => save(removed)),
   })
@@ -448,6 +459,22 @@ export default function register({ check, open, visit }) {
     await hint.waitFor({ state: 'detached' })
     assert.equal(await automatic(page).getAttribute('aria-checked'), 'false')
     assert.deepEqual(await calls(page), [['updateSettings', { companionId: 'news', scheduleEnabled: false }]])
+  })
+
+  check('bot host keeps a failed answer save visible and retries only the local write', async (page) => {
+    await enter(page, 'save-answer')
+    await page.locator('.bots-entry').getByText('每日资讯').click()
+    await page.locator('.bots-header').waitFor()
+    const retry = button(page, '重新保存')
+    assert.equal(await button(page, '立即运行').count(), 0)
+    assert.equal(await retry.count(), 1)
+    await clickInSmallWindow(retry)
+    await page.getByText('空间仍然不够').waitFor()
+    assert.equal(await button(page, '立即运行').count(), 0)
+    await clickInSmallWindow(retry)
+    await button(page, '立即运行').waitFor()
+    assert.equal(await retry.count(), 0)
+    assert.deepEqual(await calls(page), Array(2).fill(['continueRun', { companionId: 'news', saveAnswerId: 'save-1' }]))
   })
 
   check('bot host cancels removal without a request, then confirms and undoes it', async (page) => {

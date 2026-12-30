@@ -62,6 +62,15 @@ describe('bots domain input', () => {
     }
   })
 
+  it('distinguishes a local save from a paid continuation and never accepts an answer from the page', () => {
+    const save = { companionId: 'bot', saveAnswerId: 'save-1' }
+    expect(read('continueRun', save)).toEqual(save)
+    expect(() => read('runNow', save)).toThrow()
+    for (const other of [{ clientRequestId: 'r' }, { answer: 'text' }, { saveAnswerId: '' }, { saveAnswerId: null }]) {
+      expect(() => read('continueRun', { ...save, ...other })).toThrow()
+    }
+  })
+
   it('keeps the original memory ID for undo without allowing a simultaneous edit', () => {
     const undo = { companionId: 'sales', restoreId: 'memory-1', text: '备注' }
     expect(read('saveMemory', undo)).toEqual(undo)
@@ -117,6 +126,10 @@ describe('bots domain input', () => {
     fc.assert(fc.property(fc.constantFrom(...Object.keys(examples) as MethodName[]), fc.anything(), (name, value) => {
       let result: unknown
       try { result = read(name, value) } catch { return }
+      if (name === 'continueRun' && result && typeof result === 'object' && 'saveAnswerId' in result) {
+        expect(Object.keys(result).sort()).toEqual(['companionId', 'saveAnswerId'])
+        return
+      }
       expect(Object.keys(result as object).every((key) => key in examples[name]! || (name === 'saveMemory' && key === 'restoreId'))).toBe(true)
     }))
   })

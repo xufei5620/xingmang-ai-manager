@@ -410,7 +410,9 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     onPrintDraft: () => onDraft('print', async ({ draftId }) => (await call(() => options.service().printDraft({ draftId }))).ok),
 
     onRun: (companionId) => payForBot(companionId, 'run', (input) => options.service().runNow(input)),
-    onContinue: (companionId) => payForBot(companionId, 'continue', (input) => options.service().continueRun(input)),
+    onContinue: (companionId, saveAnswerId) => saveAnswerId === undefined
+      ? payForBot(companionId, 'continue', (input) => options.service().continueRun(input))
+      : onBot(companionId, `save:${saveAnswerId}`, async () => (await call(() => options.service().continueRun({ companionId, saveAnswerId }), showBot)).ok),
     onAnswer: (companionId, requestId, answer) => payForBot(companionId, `answer:${requestId}`, (input) => options.service().answerQuestion({ ...input, requestId, ...answer })),
     onChooseTidyFolder: (companionId, place) => onBot(companionId, 'choose-folder', async () =>
       (await call(() => options.service().chooseTidyFolder({ companionId, place, clientRequestId: newId() }), showBot)).ok),

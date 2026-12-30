@@ -28,6 +28,19 @@ function readButton(html: string, label: string): string {
 }
 
 describe('BotsPage', () => {
+  it('offers a persistent save instead of any run button for a reply held in memory', () => {
+    for (const bot of [newsSetupBot, tidySetupBot, salesDoneBot]) {
+      const html = renderBot({
+        ...bot, state: 'save-pending', waiting: { id: 'save-1', since: null }, needsCustomer: true,
+        attentionText: '空间不够，回答还没存下，清出空间后点「重新保存」',
+      })
+      expect(html).toContain('空间不够')
+      expect(html).toContain('不会再次扣费')
+      expect(readButton(html, '重新保存')).not.toBe('')
+      expect(html).not.toMatch(/立即运行|生成首份资讯/)
+    }
+  })
+
   it('reports unreadable and newer bot files even if no companion can be listed', () => {
     for (const list of [emptyOverview, overview]) {
       const html = renderToStaticMarkup(<BotsPage view={{ page: 'overview' }} overview={{ ...list, unreadable: 2, newerVersion: 1 }} mail={null} now={botsNow} back={back} actions={actions} />)

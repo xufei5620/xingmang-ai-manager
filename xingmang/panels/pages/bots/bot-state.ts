@@ -61,6 +61,7 @@ export function resolveMark(tone: BotTone): MarkStatus | null {
 
 /** 名字右边的小标签。说不清要客户做什么的只画一个点。 */
 export function resolveTag(bot: Pick<CompanionSummary, 'state' | 'newFiles'>): string | null {
+  if (bot.state === 'save-pending') return '待保存'
   if (bot.state === 'awaiting-answer') return '待回答'
   return bot.state === 'awaiting-confirmation' || (bot.state === 'idle' && bot.newFiles.length > 0) ? '待确认' : null
 }
@@ -78,14 +79,14 @@ function hasPendingSheet(bot: CompanionDetail): boolean {
 export function canChangeFolder(bot: CompanionDetail): boolean {
   if (bot.kind === 'news' || bot.state === 'running' || bot.state === 'queued') return false
   if (bot.question || bot.state === 'awaiting-answer' || bot.state === 'awaiting-confirmation') return false
-  if (hasPendingSheet(bot)) return false
+  if (bot.state === 'save-pending' || hasPendingSheet(bot)) return false
   if (bot.kind === 'custom' && (!bot.folder || (bot.stopReason && retainedRunReasons.has(bot.stopReason)))) return false
   const { result } = bot
   return result?.kind !== 'tidy' || result.phase === 'moved' || result.phase === 'restored'
 }
 
 export function resolveHeaderActions(bot: CompanionDetail): HeaderActions {
-  if (hasPendingSheet(bot) || bot.state === 'setup-required') return { run: false, pause: false, resume: false }
+  if (hasPendingSheet(bot) || bot.state === 'setup-required' || bot.state === 'save-pending') return { run: false, pause: false, resume: false }
   if (bot.schedulePaused || (bot.state === 'paused' && (bot.stopReason === null || bot.stopReason === 'customer'))) return { run: false, pause: false, resume: true }
   const tone = resolveTone(bot)
   if (tone === 'failed') return { run: false, pause: false, resume: false }

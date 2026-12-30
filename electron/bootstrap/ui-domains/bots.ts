@@ -108,8 +108,11 @@ export function createBotsRuntime(environment: UiDomainEnvironment): UiDomainRun
       subscribe: (listener) => service.subscribe((event) => { if (event.type === 'overview-changed') listener(buildBotMessages(event.overview)) }),
     },
     activeWork() {
-      const { asking, moving } = service.activeWork()
-      return [{ label: 'Bot', count: asking, mayCost: true }, { label: '文件整理', count: moving, mayCost: false }]
+      const { asking, moving, unsaved } = service.activeWork()
+      return [
+        { label: 'Bot', count: asking, mayCost: true }, { label: '文件整理', count: moving, mayCost: false },
+        { label: 'Bot 回答', count: unsaved, mayCost: false, unsaved: true },
+      ]
     },
     prepareToQuit: () => service.suspend(),
     quitAborted: () => service.reopen(),

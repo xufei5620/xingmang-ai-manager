@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { UnattendedModelError, type UnattendedModelRequest } from '../unattended-model/client'
+import { botLimits } from './bot-schema'
 import { createBotStore } from './bot-store'
 import type { BotsService } from './bots-service'
 import { createBotsKit, settle, until, unwrap } from './bots.test-support'
@@ -58,6 +59,18 @@ function answers(...replies: (string | Error)[]): void {
     const reply = replies.length > 1 ? replies.shift()! : replies[0]!
     if (reply instanceof Error) throw reply
     return reply
+  }
+}
+
+/** 只让收到回答后的第一笔失败。磁盘马上恢复也不能把它当成没有收到回复。 */
+function failNextAnswerSave(): void {
+  const answer = kit.answer
+  kit.answer = async (request) => {
+    const text = await answer(request)
+    vi.spyOn(kit.storage, 'encryptString').mockImplementationOnce(() => {
+      throw Object.assign(new Error('quota'), { code: 'EDQUOT' })
+    })
+    return text
   }
 }
 
@@ -1229,6 +1242,83 @@ describe('reading', () => {
 })
 
 describe('asking the customer', () => {
+  it.each([7, 8])('checks the expanded option length with %i eight-digit monthly totals', async (large) => {
+    const { companionId, result: previous } = await enabled()
+    const before = kit.requests.length
+    const months = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二'].map((month) => month + '月')
+    const amounts = months.map((_, index) => index < large ? '12345678.12' : '1234567.12')
+    fs.writeFileSync(path.join(shop, 'a.csv'), [months, amounts].map((row) => row.join(',')).join('\n'))
+    const description = months.map((month, index) => `${month}{{${index}}}`).join('、')
+    const numbers = months.map((column) => ({ ...total, column }))
+    const expanded = months.map((month, index) => month + (index < large ? '¥12,345,678.12' : '¥1,234,567.12')).join('、')
+    expect(description).toHaveLength(99)
+    expect(expanded).toHaveLength(large === 7 ? 200 : 201)
+    answers(JSON.stringify({ type: 'ask', question: '这些月份都计入吗？', options: [{ label: '计入', description, numbers }, { label: '不计入' }] }))
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+    const detail = await until(read(companionId), ({ state }) => state !== 'running')
+    if (large === 7) {
+      expect(detail.state).toBe('awaiting-answer')
+      expect(detail.question?.questions[0]?.options[0]?.description).toBe(expanded)
+    } else {
+      expect(detail).toMatchObject({ state: 'idle', question: null, currentRun: { outcome: 'failed', summary: 'AI 回复中的文字超过 200 字' } })
+      expect(detail.result).toEqual(previous)
+      expect(service.activeWork().unsaved).toBe(0)
+      await service.dispose()
+      service = start()
+      await service.start()
+      expect(unwrap(await read(companionId)())).toMatchObject({ state: 'idle', currentRun: { outcome: 'failed' } })
+      unwrap(await service.remove({ companionId }))
+    }
+    expect(kit.requests).toHaveLength(before + 1)
+  })
+
+  it('ends the run when the raw reply cannot pass the archive check', async () => {
+    const { companionId } = await enabled()
+    const before = kit.requests.length
+    answers('x'.repeat(400_001))
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+    const detail = await until(read(companionId), ({ state }) => state !== 'running')
+    expect(detail).toMatchObject({ state: 'idle', currentRun: { outcome: 'failed', summary: 'Bot 数据格式不对，没有保存' } })
+    expect(service.activeWork().unsaved).toBe(0)
+    expect(kit.requests).toHaveLength(before + 1)
+  })
+
+  it.each([false, true])('ends an oversized save even after a transient write failure (%s)', async (retry) => {
+    const { companionId } = await enabled()
+    const before = kit.requests.length
+    kit.answer = async (request) => {
+      await request.onHandedOver({ group: 'g', model: 'm' })
+      const encrypt = vi.spyOn(kit.storage, 'encryptString')
+      if (retry) encrypt.mockImplementationOnce(() => { throw Object.assign(new Error('quota'), { code: 'EDQUOT' }) })
+      encrypt.mockImplementationOnce(() => Buffer.alloc(botLimits.fileBytes * 3 / 4 + 1))
+      return question
+    }
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+    const first = await until(read(companionId), ({ state }) => state !== 'running')
+    if (retry) {
+      expect(first.state).toBe('save-pending')
+      unwrap(await service.continueRun({ companionId, saveAnswerId: first.waiting!.id }))
+    }
+    expect(unwrap(await read(companionId)())).toMatchObject({ state: 'idle', currentRun: { outcome: 'failed', summary: 'Bot 数据太大，没有保存' } })
+    expect(service.activeWork().unsaved).toBe(0)
+    expect(kit.requests).toHaveLength(before + 1)
+  })
+
+  it('restores the paid question and its options without sending a second request', async () => {
+    const { companionId } = await enabled()
+    const before = kit.requests.length
+    answers(question)
+    failNextAnswerSave()
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+    const pending = await until(read(companionId), ({ state }) => state !== 'running')
+    expect(pending.state).toBe('save-pending')
+    expect(pending.attentionText).toContain('空间不够')
+    unwrap(await service.continueRun({ companionId, saveAnswerId: pending.waiting!.id }))
+    const saved = await until(read(companionId), ({ state }) => state === 'awaiting-answer')
+    expect(saved.question?.questions[0]?.options).toMatchObject([{ label: '计入' }, { label: '不计入' }])
+    expect(kit.requests).toHaveLength(before + 1)
+  })
+
   async function asked(): Promise<CompanionDetail> {
     const { companionId } = await enabled()
     answers(question)
@@ -1499,6 +1589,21 @@ describe('news', () => {
     expect(await service.saveMemory(conflict)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
     expect(unwrap(await reduce(1, false)).memories).toEqual([edited.memories[0]])
     expect(unwrap(await reduce(0, false)).memories).toEqual([])
+    expect(kit.requests).toHaveLength(1)
+  })
+
+  it('keeps a scheduled news reply without fetching sources or requesting it again on save', async () => {
+    const companionId = await ready()
+    failNextAnswerSave()
+    await kit.clock.advance(day)
+    const pending = await until(read(companionId), ({ state }) => state !== 'running')
+    expect(pending.state).toBe('save-pending')
+    const collected = [...webCalls]
+    await kit.clock.advance(day)
+    unwrap(await service.continueRun({ companionId, saveAnswerId: pending.waiting!.id }))
+    const saved = await until(read(companionId), ({ result: found }) => found !== null)
+    expect(saved.result).toMatchObject({ kind: 'news', items: [{ title: '标题1' }, { title: '标题2' }, { title: '标题3' }] })
+    expect(webCalls).toEqual(collected)
     expect(kit.requests).toHaveLength(1)
   })
 

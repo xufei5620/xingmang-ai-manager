@@ -23,7 +23,7 @@ vi.mock('./unattended', () => ({ resolveUnattendedParts: () => ({}), resolveAcco
 vi.mock('../../bots/bots-service', () => ({
   createBotsService(options: BotsServiceOptions) {
     calls.options = options
-    return { start: async () => undefined }
+    return { start: async () => undefined, activeWork: () => ({ asking: 0, moving: 0, unsaved: 1 }) }
   },
 }))
 
@@ -36,6 +36,11 @@ async function open(): Promise<void> {
 
 describe('opening files and pages for the customer', () => {
   beforeEach(() => { vi.clearAllMocks() })
+
+  it('reports answers held in memory to the quit warning without counting them as another request', () => {
+    const runtime = createBotsRuntime({ platform: 'win32', userDataDirectory: '/data', accountSessionReady: Promise.resolve(), runtimeLog: { exception: vi.fn() } } as unknown as UiDomainEnvironment)
+    expect(runtime.activeWork?.()).toContainEqual({ label: 'Bot 回答', count: 1, mayCost: false, unsaved: true })
+  })
 
   it('never opens them directly while running as administrator', async () => {
     calls.administrator.mockResolvedValue(true)

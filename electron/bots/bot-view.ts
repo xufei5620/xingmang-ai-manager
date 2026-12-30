@@ -20,6 +20,7 @@ export interface BotActivity {
 export interface SummaryContext {
   readonly sessionRevision: number
   readonly files: readonly CompanionSourceFile[]
+  readonly pendingSave?: { readonly id: string; readonly message: string }
 }
 
 export interface ViewContext extends FolderGuardContext, SummaryContext {
@@ -78,6 +79,7 @@ function describeIdle(bot: StoredBot): string {
 
 function describeStatus(bot: StoredBot, state: CompanionState, activity: BotActivity | null, newFiles: number): string {
   switch (state) {
+    case 'save-pending': return '回答待保存'
     case 'queued': return '排队中'
     case 'running':
       if (activity?.step === 'moving') return '整理中'
@@ -152,10 +154,10 @@ function identifyWaiting(bot: StoredBot, state: CompanionState, newFiles: readon
   return { id: state === 'idle' && tidy ? `${result}:${tidy.notMoved.length}` : result, since }
 }
 
-export function buildSummary(bot: StoredBot, activity: BotActivity | null, { sessionRevision, files }: SummaryContext): CompanionSummary {
-  const state = resolveState(bot, activity)
+export function buildSummary(bot: StoredBot, activity: BotActivity | null, { sessionRevision, files, pendingSave }: SummaryContext): CompanionSummary {
+  const state = pendingSave ? 'save-pending' : resolveState(bot, activity)
   const newFiles = findNewFiles(bot, files)
-  const attention = describeAttention(bot, state, newFiles.length)
+  const attention = pendingSave ? { attentionText: pendingSave.message } : describeAttention(bot, state, newFiles.length)
   const question = state === 'awaiting-answer' ? buildQuestion(bot, sessionRevision) : null
   return {
     companionId: bot.botId, kind: bot.kind, name: bot.name, avatar: bot.avatar,
@@ -164,7 +166,8 @@ export function buildSummary(bot: StoredBot, activity: BotActivity | null, { ses
     needsCustomer: attention.attentionText !== null, ...attention,
     newFiles: newFiles.slice(0, sourceLimits.listed), quickQuestion: question && question.questions[0]!.options.length <= 3 ? question : null,
     lastRun: bot.last,
-    waiting: attention.attentionText === null ? null : identifyWaiting(bot, state, newFiles),
+    waiting: pendingSave ? { id: pendingSave.id, since: bot.run?.startedAt ?? null }
+      : attention.attentionText === null ? null : identifyWaiting(bot, state, newFiles),
   }
 }
 
@@ -221,7 +224,7 @@ export function buildDraft(bot: StoredBot, activity: BotActivity | null, context
 export function buildDetail(bot: StoredBot, activity: BotActivity | null, context: ViewContext): CompanionDetail {
   const summary = buildSummary(bot, activity, context)
   const unsaved = hasUnsavedOutput(bot)
-  const armed = bot.after !== null && !bot.paused && !unsaved && summary.state !== 'setup-required' && (bot.stopReason === null || bot.stopReason === 'customer')
+  const armed = !context.pendingSave && bot.after !== null && !bot.paused && !unsaved && summary.state !== 'setup-required' && (bot.stopReason === null || bot.stopReason === 'customer')
   // 正在看文件夹里有什么的时候，上一份方案先不摆出来。
   const showsPlan = bot.tidy !== null && activity?.step !== 'running' && activity?.step !== 'queued'
   return {
@@ -239,7 +242,7 @@ export function buildDetail(bot: StoredBot, activity: BotActivity | null, contex
     progress: activity?.progress ?? null,
     stopDetail: bot.stopDetail ?? (unsaved ? missingOutputDetail : null), currentRun: bot.last, olderResult: findOlderResult(bot),
     tidyPlaces: bot.kind === 'tidy' && !showsPlan ? context.tidyPlaces : [],
-    result: showsPlan && bot.tidy ? buildPlan(bot.tidy, activity) : activity || bot.question ? null : buildResult(bot),
+    result: context.pendingSave ? null : showsPlan && bot.tidy ? buildPlan(bot.tidy, activity) : activity || bot.question ? null : buildResult(bot),
     history: markRestorable(bot),
   }
 }
