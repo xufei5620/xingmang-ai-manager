@@ -56,6 +56,30 @@ function temporaryDataDirectory(): string {
   return directory
 }
 
+function writeRecord(root: string, name: string, data = 'fixture'): string {
+  const file = path.join(root, name)
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, data)
+  return file
+}
+
+function cleanupFixture() {
+  const profile = temporaryDataDirectory()
+  const home = temporaryDataDirectory()
+  const app = {
+    isPackaged: true,
+    getPath: (name: string) => name === 'home' ? home : profile,
+    setAppUserModelId: vi.fn(),
+    getLoginItemSettings: () => ({ openAtLogin: false }),
+    setLoginItemSettings: vi.fn(),
+  }
+  const run = (clear: boolean, account: 'same' | 'other' = 'same') => new Promise<number>((resolve) => {
+    const argv = ['app.exe', uninstallCleanupArgument, ...(clear ? [uninstallClearLoginArgument] : [])]
+    startUninstallCleanup(app as never, resolve, undefined, argv, async () => account, noConfigs, noUpdaterCache)
+  })
+  return { home, profile, run }
+}
+
 afterEach(() => {
   for (const directory of temporaryDirectories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
@@ -464,6 +488,125 @@ describe('uninstall cleanup', () => {
       expect(fs.existsSync(path.join(dataDirectory, 'codex-remote'))).toBe(remains)
       expect(removeUpdaterCache).toHaveBeenCalledTimes(1)
     }
+  })
+
+  it('clears only the selected account archives and invoice sessions across both sites', async () => {
+    const { profile, run } = cleanupFixture()
+    const digest = '1234567890abcdef'.repeat(2)
+    const erase = [writeRecord(profile, `Partitions/xingmang-invoice-${digest}/Network/Cookies`)]
+    for (const realm of ['xm-account', 'api-account']) {
+      for (const user of ['user-7', 'user-18']) {
+        const mail = `mail-digest/v1/${realm}/${user}`
+        for (const file of ['profile.dat', 'history.dat', 'history-recovery.dat', 'history-recovery-7.dat', 'reminders.dat', 'reports/report-001.dat']) {
+          erase.push(writeRecord(profile, `${mail}/${file}`))
+        }
+        erase.push(writeRecord(profile, `harness-accounts/v1/${realm}/${user}/account.dat`))
+      }
+    }
+    const keep = [
+      `Partitions/work-${digest}/Network/Cookies`, `Partitions/xingmang-invoice-${digest}-copy/Network/Cookies`,
+      'mail-digest/v1/xm-account/user-7/notes.txt', 'mail-digest/v1/xm-account/user-7/reports/photo.jpg',
+      'mail-digest/v1/xm-account/user-7-copy/profile.dat', 'mail-digest/v2/xm-account/user-7/profile.dat',
+      'harness-accounts/v1/xm-account/user-7/other.dat', 'harness-accounts/v1/unknown/user-7/account.dat',
+    ].map((name) => writeRecord(profile, name))
+    expect(await run(false)).toBe(0)
+    expect(await run(true, 'other')).toBe(codes.otherAccount)
+    expect(erase.every((file) => fs.existsSync(file))).toBe(true)
+    expect(await run(true)).toBe(0)
+    expect(erase.filter((file) => fs.existsSync(file)).map((file) => path.relative(profile, file))).toEqual([])
+    expect(await run(true)).toBe(0)
+    for (const file of keep) expect(fs.readFileSync(file, 'utf8')).toBe('fixture')
+  })
+
+  it('signs out managed and legacy drawing skills only when clearing login records', async () => {
+    const { home, run } = cleanupFixture()
+    const current = '.agents/skills/images'
+    const config = JSON.stringify({ baseUrl: 'https://xm.solov.cc', group: '图片模型', codexGroup: '编程', apiKey: 'sk-fixture', codexApiKey: 'sk-fixture' })
+    writeRecord(home, `${current}/.xingmang-managed.json`, '{}')
+    const skill = writeRecord(home, `${current}/SKILL.md`)
+    const files = [current, '.codex/skills/星芒AI', '.claude/skills/星芒AI'].map((dir) => writeRecord(home, dir + '/config.json', config))
+    const other = writeRecord(home, '.claude/skills/images/config.json', 'personal')
+    expect(await run(false)).toBe(0)
+    expect(await run(true, 'other')).toBe(codes.otherAccount)
+    for (const file of files) expect(fs.readFileSync(file, 'utf8')).toBe(config)
+    expect(await run(true)).toBe(0)
+    for (const file of files) {
+      const value = JSON.parse(fs.readFileSync(file, 'utf8'))
+      expect(value).not.toHaveProperty('apiKey')
+      expect(value).not.toHaveProperty('codexApiKey')
+      expect(value.group).toBe('图片模型')
+      expect(value.codexGroup).toBe('编程')
+    }
+    expect(fs.readFileSync(skill, 'utf8')).toBe('fixture')
+    expect(fs.readFileSync(other, 'utf8')).toBe('personal')
+  })
+
+  it('reports a blocked drawing skill without suppressing the other cleanups', async () => {
+    const { profile, home, run } = cleanupFixture()
+    const outside = writeRecord(temporaryDataDirectory(), 'personal')
+    const dir = path.join(home, '.codex/skills/星芒AI')
+    fs.mkdirSync(dir, { recursive: true })
+    fs.linkSync(outside, path.join(dir, 'config.json'))
+    const saved = writeRecord(profile, 'account-session.dat')
+    expect(await run(true)).toBe(codes.loginRecordsRemain)
+    expect(fs.readFileSync(outside, 'utf8')).toBe('fixture')
+    expect(fs.existsSync(saved)).toBe(false)
+  })
+
+  it('refuses redirected account archives and still removes independent records', async () => {
+    const { profile, run } = cleanupFixture()
+    const dir = path.join(profile, 'mail-digest/v1')
+    fs.mkdirSync(dir, { recursive: true })
+    const outside = temporaryDataDirectory()
+    const mail = writeRecord(outside, 'user-7/profile.dat')
+    fs.symlinkSync(outside, path.join(dir, 'xm-account'), 'junction')
+    const invoice = writeRecord(profile, `Partitions/xingmang-invoice-${'a'.repeat(32)}/Cookies`)
+    const harness = writeRecord(profile, 'harness-accounts/v1/api-account/user-7/account.dat')
+    expect(await run(true)).toBe(codes.loginRecordsRemain)
+    expect(fs.readFileSync(mail, 'utf8')).toBe('fixture')
+    expect(fs.existsSync(invoice)).toBe(false)
+    expect(fs.existsSync(harness)).toBe(false)
+  })
+
+  it('clears open invoice sessions before removing their data without opening other partitions', async () => {
+    const dataDirectory = temporaryDataDirectory()
+    const sessionData = temporaryDataDirectory()
+    const home = temporaryDataDirectory()
+    const partition = `xingmang-invoice-${'7'.repeat(32)}`
+    const cookies = writeRecord(sessionData, `Partitions/${partition}/Cookies`)
+    const work = writeRecord(sessionData, `Partitions/work-${'7'.repeat(32)}/Cookies`)
+    const clearInvoiceSession = vi.fn(async (_name: string) => {
+      expect(fs.existsSync(cookies)).toBe(true)
+    })
+    const profile = { home, sessionData, clearInvoiceSession }
+    expect(await clearLoginAndRemoteRecords(dataDirectory, undefined, profile)).toBe(true)
+    expect(clearInvoiceSession.mock.calls).toEqual([[`persist:${partition}`]])
+    expect(fs.existsSync(cookies)).toBe(false)
+    expect(fs.readFileSync(work, 'utf8')).toBe('fixture')
+  })
+
+  it('reports a live session failure without logging its details or skipping other accounts', async () => {
+    const { home, profile } = cleanupFixture()
+    const names = ['a', 'b'].map((digit) => `xingmang-invoice-${digit.repeat(32)}`)
+    const files = names.map((name) => writeRecord(profile, `Partitions/${name}/Network/Cookies`))
+    const report = vi.fn()
+    const clearInvoiceSession = vi.fn(async () => undefined).mockRejectedValueOnce(new Error('private detail'))
+    expect(await clearLoginAndRemoteRecords(profile, report, { home, sessionData: profile, clearInvoiceSession })).toBe(false)
+    expect(clearInvoiceSession).toHaveBeenCalledTimes(2)
+    expect(report).toHaveBeenCalledWith('login records: 开票登录记录未全部清除')
+    expect(JSON.stringify(report.mock.calls)).not.toContain('private detail')
+    for (const file of files) expect(fs.existsSync(file)).toBe(false)
+  })
+
+  it('keeps arbitrary lookalike partition names outside the invoice account namespace', async () => {
+    const { profile, run } = cleanupFixture()
+    const suffixes = fc.sample(fc.stringMatching(/^[a-f0-9]{1,31}$/), 16)
+    const kept = suffixes.flatMap((suffix) => [
+      writeRecord(profile, `Partitions/xingmang-invoice-${suffix}/Cookies`),
+      writeRecord(profile, `Partitions/xingmang-invoice-${'1'.repeat(32)}${suffix}/Cookies`),
+    ])
+    expect(await run(true)).toBe(0)
+    for (const file of kept) expect(fs.readFileSync(file, 'utf8')).toBe('fixture')
   })
 
   it('tells the desktop user apart from an administrator who approved the uninstall', () => {

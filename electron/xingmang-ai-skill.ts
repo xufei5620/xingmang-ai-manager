@@ -2020,6 +2020,8 @@ export async function restoreSwitchedImageSkill(options: {
 export interface ClearXingmangAiSkillSecretsOptions {
   /** 排到队头真正动文件前再确认一次：切走或退出后若已经登上了新的星芒账号，不顶掉新账号的密钥。 */
   shouldClear?: () => boolean
+  /** 卸载后没有下一次登录来补清理，不能把读不到、写不回当成已经清空。 */
+  requireComplete?: boolean
 }
 
 export async function clearXingmangAiSkillSecrets(
@@ -2028,18 +2030,33 @@ export async function clearXingmangAiSkillSecrets(
 ): Promise<number> {
   return serializeSkillDirectoryWork(async () => {
     if (options.shouldClear && !options.shouldClear()) return 0
-    return clearXingmangAiSkillSecretsInDirectories(userHome)
+    return clearXingmangAiSkillSecretsInDirectories(userHome, options.requireComplete)
   })
 }
 
-async function clearXingmangAiSkillSecretsInDirectories(userHome: string): Promise<number> {
+async function clearXingmangAiSkillSecretsInDirectories(userHome: string, requireComplete = false): Promise<number> {
+  // 登录时的发现逻辑会跳过看不清的目录。卸载要逐个核对固定位置，包括改名前留下的旧副本。
+  const directories = requireComplete ? [
+    ...XINGMANG_AI_USER_SKILL_ROOTS.flatMap((segments) => [
+      path.join(userHome, ...segments, XINGMANG_AI_SKILL_DIRECTORY),
+      path.join(userHome, ...segments, XINGMANG_AI_LEGACY_SKILL_DIRECTORY),
+    ]),
+    ...earlyXingmangAiSkillDirectories(userHome),
+  ] : skillDirectoriesForConfig(userHome)
   let cleared = 0
-  for (const directory of skillDirectoriesForConfig(userHome)) {
+  let incomplete = false
+  for (const directory of directories) {
     const filePath = path.join(directory, XINGMANG_AI_CONFIG_FILE)
     let raw: string | null | undefined
     try {
+      if (requireComplete && path.basename(directory) === XINGMANG_AI_SKILL_DIRECTORY
+        && !assertSafeDataFile(path.join(directory, XINGMANG_AI_MANAGED_MANIFEST_FILE), '星芒AI Skill 清单')) continue
       raw = await readSafeUtf8File(filePath, '星芒AI Skill 配置', MAX_SKILL_CONFIG_BYTES)
     } catch {
+      if (requireComplete) {
+        incomplete = true
+        continue
+      }
       raw = undefined
     }
     if (raw === null) continue
@@ -2063,7 +2080,9 @@ async function clearXingmangAiSkillSecretsInDirectories(userHome: string): Promi
       cleared += 1
     } catch {
       // Logout must still succeed if a secondary skill root is blocked.
+      incomplete = true
     }
   }
+  if (requireComplete && incomplete) throw new Error('内置画图技能的登录记录未全部清除')
   return cleared
 }

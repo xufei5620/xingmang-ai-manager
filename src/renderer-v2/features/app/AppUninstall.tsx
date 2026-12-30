@@ -94,7 +94,7 @@ export function AppUninstallDialog({
       <Input
         type="checkbox"
         label="同时清除登录记录"
-        hint="重新安装后需重新登录和配对手机遥控。聊天记录和作品会保留。"
+        hint="清除本机保存的账号和密码、开票登录、内置画图技能的密钥、手机遥控记录、邮件汇报和 DeepSeek 账号记录。聊天记录和作品会保留，其他工具的密钥不变。"
         checked={clearRecords}
         disabled={busy}
         testId="app-uninstall-clear-records"

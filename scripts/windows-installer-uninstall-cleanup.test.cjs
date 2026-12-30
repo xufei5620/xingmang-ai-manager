@@ -387,6 +387,7 @@ function createNsisRuntime({
   registry = {},
   disk = new Map(),
   uninstallOldVersionImpl = () => ({ exitCode: 0, errors: false }),
+  cleanupExitCode = 0,
   nativeFunctions = {},
   systemCall,
   silent = false,
@@ -936,6 +937,15 @@ function createNsisRuntime({
         continue
       }
 
+      const cleanupMatch = line.match(/^ExecWait\s+'([^']+)' \$R0$/)
+      if (cleanupMatch) {
+        execCalls.push(expandVars(cleanupMatch[1]))
+        errorFlag = cleanupExitCode === null
+        if (!errorFlag) vars.set('R0', String(cleanupExitCode))
+        ip += 1
+        continue
+      }
+
       const nsExecMatch = line.match(/^nsExec::Exec\s+`([^`]*)`$/)
       if (nsExecMatch) {
         const cmd = expandVars(nsExecMatch[1])
@@ -1006,6 +1016,47 @@ function createNsisRuntime({
     },
   }
 }
+
+test('the clear-login choice describes both the records erased and the work kept', () => {
+  const welcome = macroBody('customUnWelcomePage') + functionBody('un.xingmangWelcomeShow')
+  for (const text of ['密码', '开票', '画图', '邮件汇报', 'DeepSeek', '手机遥控', '保留', '对话', '作品', '工具']) {
+    assert.ok(welcome.includes(text), text)
+  }
+})
+
+function cleanupNotice(code, clear, installed = true) {
+  const installDir = 'C:\\Program Files\\App'
+  const rt = createNsisRuntime({
+    installDir, buildUninstaller: true, cleanupExitCode: code,
+    disk: new Map([[installDir, installed ? [HISTORICAL_EXECUTABLE] : []]]),
+  })
+  rt.vars.set('xingmangClearLogin', clear ? '1' : '0')
+  rt.vars.set('R0', 'saved')
+  assert.ok(['return', 'done'].includes(rt.runFunction('un.xingmangUninstallCleanup').outcome))
+  assert.equal(rt.vars.get('R0'), 'saved')
+  assert.equal(rt.execCalls.length, installed ? 1 : 0)
+  if (installed) assert.equal(rt.execCalls[0].includes('--xingmang-clear-login'), clear)
+  assert.ok(rt.messageBoxes.length <= 1)
+  return rt.messageBoxes[0]?.text ?? ''
+}
+
+test('an explicitly requested clear reports partial cleanup, another user and missing helpers without blocking', () => {
+  assert.equal(cleanupNotice(0, true), '')
+  for (const code of [16, 17, 80, 32, 8, 2, 4, null]) {
+    assert.equal(cleanupNotice(code, false), '')
+    const message = cleanupNotice(code, true)
+    assert.match(message, /登录记录/)
+    assert.match(message, /重新安装|重装|联系.*客服/)
+    if (code === 32) assert.match(message, /另一个管理员|原.*账号/)
+    if (code === 16 || code === 17 || code === 80) assert.match(message, /没能|未能|未全部|没清|未清/)
+    if (code === 2) assert.match(message, /开机/)
+  }
+  assert.equal(cleanupNotice(0, false, false), '')
+  assert.match(cleanupNotice(0, true, false), /登录记录/)
+  const dialogs = functionBody('un.xingmangUninstallCleanup').split('\n').filter((line) => /^\s*MessageBox /.test(line))
+  assert.ok(dialogs.length > 0)
+  for (const line of dialogs) assert.match(line, /\/SD IDOK\s*$/)
+})
 
 function buildRegistryForVersion({
   version,

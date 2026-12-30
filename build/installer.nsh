@@ -918,13 +918,17 @@ Var xingmangAppAction
     # 之前把它拉起来、等它结束。exe 在安装目录里，是这次卸载自己装的那一个，不查
     # PATH；参数是固定字面量，没有任何外部输入拼进命令行。
     #
-    # 失败只记在详情里，不拦卸载：让用户卡在一个卸不掉的软件上，比留一条开机项更糟。
+    # 勾了清除登录记录就要让用户知道清理结果，不能只写折叠的详情。提示不拦卸载，静默卸载不等人点。
     #
     # 普通账号卸载时要输别的管理员的密码，这一支就以那个管理员的身份运行，看到的
     # 当前用户注册表和数据目录都是那个管理员的。程序自己会认出这种情况，什么都不清、
     # 以 32 退出（uninstall-cleanup.ts 的 otherAccount，#498）：别人的东西不该动。
     Function un.xingmangUninstallCleanup
       ${IfNot} ${FileExists} "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+        ${If} $xingmangClearLogin == "1"
+          DetailPrint "找不到星芒程序，登录记录未清除。"
+          MessageBox MB_OK|MB_ICONEXCLAMATION "找不到星芒程序，登录记录未清除。请用原来的电脑账号重新安装星芒，再卸载并勾选清除。" /SD IDOK
+        ${EndIf}
         Return
       ${EndIf}
       Push $R0
@@ -937,13 +941,36 @@ Var xingmangAppAction
         ExecWait '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" ${XINGMANG_UNINSTALL_CLEANUP_ARGUMENT}' $R0
       ${EndIf}
       ${If} ${Errors}
-        DetailPrint "卸载清理没能启动，可以忽略，不影响卸载。"
+        DetailPrint "清理程序没能启动，卸载将继续。"
+        ${If} $xingmangClearLogin == "1"
+          MessageBox MB_OK|MB_ICONEXCLAMATION "清理程序没能启动，登录记录未清除。请用原来的电脑账号重新安装星芒，再卸载并勾选清除。" /SD IDOK
+        ${EndIf}
       ${ElseIf} $R0 == 32
         DetailPrint "这次是用另一个管理员账号卸载的，原来那个账号的开机启动项、登录记录和工具里的提醒设置都没有动。"
+        ${If} $xingmangClearLogin == "1"
+          MessageBox MB_OK|MB_ICONEXCLAMATION "这次使用了另一个管理员账号，原账号的登录记录没有清除。请先不要把电脑交给别人。请回到原账号重新安装星芒并清除记录，或联系客服。" /SD IDOK
+        ${EndIf}
       ${ElseIf} $R0 != 0
         # 退出码只给排查的人看，单独一行，不混进给用户读的那句。
         DetailPrint "卸载清理已完成，有几项没清掉，不影响卸载。"
         DetailPrint "（排查用代码：$R0）"
+        ${If} $xingmangClearLogin == "1"
+          # 同时有几项没清掉时也只问一次。先看登录记录这一位，再区分其他清理和异常退出。
+          Push $R1
+          IntOp $R1 $R0 & 16
+          ${If} $R1 != 0
+            MessageBox MB_OK|MB_ICONEXCLAMATION "登录记录未全部清除。请先不要把电脑交给别人。请关闭其他程序，用原来的电脑账号重新安装星芒，再卸载并勾选清除。如仍未清除，请联系客服。" /SD IDOK
+          ${Else}
+            # 只含代理 (1)、开机项 (2)、代理超时 (4)、工具提醒 (64) 才能确定没有登录清理错误。
+            IntOp $R1 $R0 & 71
+            ${If} $R1 == $R0
+              MessageBox MB_OK|MB_ICONEXCLAMATION "登录记录清理未报错。开机启动、工具提醒或系统代理有未清理的项目，请查看卸载详情或联系客服。" /SD IDOK
+            ${Else}
+              MessageBox MB_OK|MB_ICONEXCLAMATION "无法确认登录记录是否已清除。请先不要把电脑交给别人，请用原来的电脑账号重新安装星芒并清除记录，或联系客服。" /SD IDOK
+            ${EndIf}
+          ${EndIf}
+          Pop $R1
+        ${EndIf}
       ${EndIf}
       Pop $R0
     FunctionEnd
@@ -1208,6 +1235,7 @@ Var xingmangAppAction
 # electron-builder 的卸载界面第一页是 MUI_UNPAGE_WELCOME；定义了这个宏就由这里
 # 插入那一页，只多挂两个回调：显示时加勾选框，离开时记下勾没勾。
 !macro customUnWelcomePage
+  !define MUI_WELCOMEPAGE_TEXT "请先关闭星芒。点击“下一步”继续卸载。$\r$\n$\r$\n下方选项默认不勾选。勾选后会清除本机保存的账号和密码、开票登录、内置画图技能的密钥、手机遥控记录、邮件汇报和 DeepSeek 账号记录。$\r$\n$\r$\n对话和作品会保留。其他工具的配置和密钥不会清除。"
   !define MUI_PAGE_CUSTOMFUNCTION_SHOW un.xingmangWelcomeShow
   !define MUI_PAGE_CUSTOMFUNCTION_LEAVE un.xingmangWelcomeLeave
   !insertmacro MUI_UNPAGE_WELCOME
