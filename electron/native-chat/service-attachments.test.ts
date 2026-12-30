@@ -67,6 +67,31 @@ describe('files that go with a message', () => {
     }
   })
 
+  it('refuses a pasted screenshot for a text-only model before adding it to the draft', async () => {
+    const files = host({}, { readClipboardImage: async () => png })
+    const f = fixture(answer, { attachments: files })
+    expect(await f.chat.selectAttachments({ source: 'paste', allowedKinds: ['text'] })).toMatchObject({
+      ok: false, error: { code: 'ATTACHMENT_IMAGES_UNSUPPORTED', customerMessage: expect.stringContaining('图片') },
+    })
+    expect(f.chat.hasPendingAttachments()).toBe(false)
+    expect(files.readClipboardFiles).not.toHaveBeenCalled()
+    expect(take(await f.chat.selectAttachments({ source: 'paste' })).added).toMatchObject([{ name: '截图', kind: 'image' }])
+  })
+
+  it('keeps text files when a text-only model refuses a picked, copied or dropped picture', async () => {
+    const files = { '图.png': png, '说明.txt': '已有文字' }
+    const f = fixture(answer, { attachments: host(files, { readClipboardFiles: async () => Object.keys(files).map(name => path.join(folder, name)) }) })
+    const dropped = Object.entries(files).map(([name, content]) => {
+      const bytes = Buffer.from(content)
+      return { name, bytes, sizeBytes: bytes.length }
+    })
+    for (const source of ['dialog', 'paste', 'drop'] as const) {
+      const result = take(await f.chat.selectAttachments({ source, allowedKinds: ['text'], ...(source === 'drop' && { files: dropped }) }))
+      expect(result.added).toMatchObject([{ name: '说明.txt', kind: 'text' }])
+      expect(result.skippedReason).toContain('图.png')
+    }
+  })
+
   it('checks what is dropped on the page like any other file, and says what could not be added', async () => {
     const f = fixture(answer, { attachments: host({}) })
     const file = (name: string, content: Buffer | string, sizeBytes?: number) => {

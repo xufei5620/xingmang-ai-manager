@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { openFixturePage } from '../fixture-readiness.mjs'
 
-export default function register({ check, open }) {
+export default function register({ check, open, visit }) {
   /** 从系统里真拖文件进来：文件夹也在里面，页面自己造的拖放事件认不出文件夹。文件名只用英文，Linux 上中文名字会被浏览器丢掉。 */
   async function withDrag(page, work) {
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'xingmang-drop-'))
@@ -32,6 +32,36 @@ export default function register({ check, open }) {
   const lit = (page) => page.locator('[data-dropping]')
   const chips = (page) => composer(page).locator('.composer-attachments > span')
   const drops = (page) => page.evaluate(() => window.homeHost.calls.filter(([name]) => name === 'drop').map(([, files]) => files))
+
+  for (const source of ['paste', 'drop']) {
+    check(`home: ${source} explains that the selected tool is not installed and keeps the draft`, async (page) => {
+      await visit(page, '/xingmang/panels/preview/home-host.html', '.composer-model-bar .model')
+      const input = composer(page).locator('textarea')
+      await input.fill('先留着这段文字')
+      await page.evaluate(() => window.homeHost.setCodexInstalled(false))
+      await composer(page).getByText('Codex 未安装', { exact: true }).waitFor()
+      if (source === 'paste') {
+        await input.evaluate(node => {
+          const clipboardData = new DataTransfer()
+          clipboardData.items.add(new File(['x'], '截图.png', { type: 'image/png' }))
+          node.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
+        })
+      } else {
+        await withDrag(page, async ({ make, hover, drag }) => {
+          const files = [await make('notes.txt', '正文')]
+          await hover(files)
+          await drag('drop', files)
+        })
+      }
+      const notice = page.getByText('Codex 就绪后才能发送附件')
+      await notice.or(chips(page).first()).first().waitFor()
+      assert.equal(await notice.isVisible(), true)
+      assert.equal(await input.inputValue(), '先留着这段文字')
+      assert.equal(await chips(page).count(), 0)
+      assert.deepEqual(await page.evaluate(() => window.homeHost.calls.filter(([name]) => name === 'select-attachments' || name === 'drop')), [])
+      await input.fill('')
+    })
+  }
 
   check('home and conversation: files dropped anywhere on the page are added, folders are explained, menus are left alone', async (page) => {
     await open('首页1_首页')
