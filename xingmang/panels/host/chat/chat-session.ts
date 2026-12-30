@@ -1406,7 +1406,18 @@ export function createChatSession(options: ChatSessionOptions) {
   /** 重新选上了的，不用再说少了它。 */
   function forgetChosen(id: string | null) {
     if (id === null) store.setState((current) => ({ ...current, homeMissing: withoutChosen(current.homeMissing, toExtras(current.homeAttachments, current.homeSkills, folderNameOf(current))) }))
-    else patch(id, (current) => current.missing ? { ...current, missing: withoutChosen(current.missing, toExtras(current.attachments, current.skills)) } : current)
+    else patch(id, current => {
+      const { missing } = current
+      if (!missing?.length) return current
+      const chosen = toExtras(current.attachments, current.skills)
+      // 同名截图可以分次补。凑齐前保留整组名字，避免下次选文件或重开时把一张算成两张。
+      const matched = chosen.filter(extra => {
+        if (extra.kind !== 'attachment') return true
+        const sameFile = (item: DraftExtras[number]) => item.kind === 'attachment' && item.name === extra.name
+        return chosen.filter(sameFile).length >= missing.filter(sameFile).length
+      })
+      return { ...current, missing: withoutChosen(missing, matched) }
+    })
   }
 
   /** 一处草稿：首页的，或者某条对话的。 */
@@ -1863,7 +1874,11 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     setText(id: string, text: string) {
-      patch(id, (current) => ({ ...current, text, missing: text.trim() === '' ? undefined : current.missing }))
+      patch(id, current => {
+        // 全选改写时输入框会短暂变空，不能替客户确认忽略附件。
+        const clear = text.trim() === '' && !current.missing?.some(extra => extra.kind === 'attachment')
+        return { ...current, text, missing: clear ? undefined : current.missing }
+      })
     },
 
     choiceFor,
@@ -1994,15 +2009,23 @@ export function createChatSession(options: ChatSessionOptions) {
 
     /** 把那一轮客户的原话重新发一次。只在那一轮什么都没做时才有这个按钮。 */
     retry(id: string, turnId: string) {
-      const messages = conversation(id)?.detail?.messages
+      const view = conversation(id)
+      if (!view?.detail || isBusy(view) || inFlight.has(id)) return
+      const { messages } = view.detail
       // 历史记录补齐后，旧按钮的回调也不能把已经做过的事从头再发。
-      if (!messages || messages.some(message => message.turnId === turnId && message.hasProgress)) return
+      if (messages.some(message => message.turnId === turnId && message.hasProgress)) return
       const asked = messages.find((message) => message.turnId === turnId && message.role === 'user')
       if (!asked) return
       const skills = (asked.skillIds ?? []).map(toChosenSkill)
       if (!asked.attachments?.length) return void submit(id, asked.content, 'action', { skills })
-      // 附件交出去以后主程序就不留了。少带附件重发，等于花钱问另一句话。
-      patch(id, (current) => ({ ...current, text: current.text === '' ? asked.content : current.text, skills: joinSkills(skills, current.skills) }))
+      // 输入框只放一条消息。不能把旧技能带给下一句，也不能借用下一句选的同名附件。
+      if (view.outgoing || view.forking) return notify('请先处理当前未发送的消息，再重试原问题')
+      if (view.text !== '' || view.attachments.length || view.skills.length || view.missing?.length || view.forkDraft || picking.has(id)) {
+        return notify('请先处理输入框里的草稿，再重试原问题')
+      }
+      // 附件交出去以后主程序就不留了。只记名字，等客户补选或明确忽略。
+      const missing = toExtras(asked.attachments, [])
+      patch(id, current => ({ ...current, text: asked.content, skills, missing }))
       notify('请重新添加附件后再发送')
     },
 

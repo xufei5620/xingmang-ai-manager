@@ -39,4 +39,43 @@ export default function register({ check, visit, open }) {
     assert.deepEqual(opened, [['open-folder', { folderId: 'default', conversationId }]])
     assert.equal(await draft.inputValue(), '下一句')
   })
+
+  check('retrying a stopped turn keeps its file reminder in the composer until acknowledged', async (page) => {
+    const home = '/xingmang/panels/preview/home-host.html'
+    await visit(page, home, '.composer-model-bar .model')
+    await page.locator('.composer textarea').fill('整理这份文件')
+    await page.locator('.composer-send').click()
+    await page.locator('.conversation-turn').first().waitFor()
+    await page.evaluate(() => {
+      const key = 'home-host:conversations:7'
+      const conversations = JSON.parse(sessionStorage.getItem(key))
+      const [, detail] = conversations.at(-1)
+      detail.messages[0].attachments = [{ attachmentId: 'expired', name: '记录.txt', kind: 'text', sizeBytes: 12 }]
+      Object.assign(detail.messages[1], { content: '', status: 'stopped', stopReason: 'network-disconnected', hasProgress: false })
+      sessionStorage.setItem(key, JSON.stringify(conversations))
+    })
+    await visit(page, home, '.composer-model-bar .model')
+    await page.getByRole('navigation', { name: '页面' }).getByRole('button', { name: '历史对话' }).click()
+    await page.locator('.history-open', { hasText: '整理这份文件' }).first().click()
+    const box = page.locator('.conversation-composer')
+    const draft = box.locator('textarea')
+    const retry = page.getByRole('button', { name: '重试', exact: true })
+    await draft.fill('先保留下一句')
+    await retry.click()
+    assert.equal(await draft.inputValue(), '先保留下一句')
+    await draft.fill('')
+    await retry.click()
+    assert.equal(await draft.inputValue(), '整理这份文件')
+    const reminder = box.locator('.composer-notice.missing')
+    assert.match(await reminder.innerText(), /记录\.txt/)
+    assert.equal(await box.locator('.composer-send').isDisabled(), true)
+    await draft.press('Enter')
+    assert.deepEqual(await page.evaluate(() => window.homeHost.calls.filter(([name]) => name === 'send')), [])
+    await reminder.getByRole('button', { name: '知道了' }).click()
+    await box.locator('.composer-send').click()
+    const sent = await page.evaluate(() => window.homeHost.calls.filter(([name]) => name === 'send').map(([, input]) => input))
+    assert.equal(sent.length, 1)
+    assert.equal(sent[0].text, '整理这份文件')
+    assert.equal(sent[0].attachments, undefined)
+  })
 }

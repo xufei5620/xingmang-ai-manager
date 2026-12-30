@@ -1606,6 +1606,81 @@ describe('words that were not sent', () => {
       expect(again.view(id)).toMatchObject({ text: '下一句', missing: [skill] })
     })
 
+    function withAttachedQuestion(id: string, status: 'failed' | 'stopped') {
+      return createFakeConversation(id, { messages: [
+        {
+          ...createFakeMessage('q', 'turn-1', 'user', '原来的问题'),
+          attachments: [{ attachmentId: 'expired', name: file.name, kind: 'text', sizeBytes: 1 }], skillIds: [skill.name],
+        },
+        { ...createFakeMessage('a', 'turn-1', 'assistant', ''), status, hasProgress: false },
+      ] })
+    }
+
+    it('keeps a failed retry blocked until its named file is selected again', async () => {
+      const id = 'talk-2'
+      const { session, stored, view, handed, sent } = await openWithChoices()
+      stored.set(id, withAttachedQuestion(id, 'failed'))
+      session.open(id)
+      await settle()
+      session.retry(id, 'turn-1')
+      expect(view(id)).toMatchObject({ text: '原来的问题', attachments: [], skills: [{ id: skill.name }], missing: [file] })
+      expect(handed.at(-1)).toEqual({ conversationId: id, text: '原来的问题', extras: [file, skill] })
+      session.send(id)
+      expect(sent).toEqual([])
+      await session.addAttachments(id, 'dialog')
+      session.send(id)
+      expect(sent).toHaveLength(1)
+      expect(sent[0]).toMatchObject({ text: '原来的问题', attachments: [{ attachmentId: 'a1' }], skillIds: [skill.name] })
+    })
+
+    it('keeps a stopped retry blocked through editing and restart until explicitly dismissed', async () => {
+      const id = 'talk-2'
+      const original = withAttachedQuestion(id, 'stopped')
+      const before = await openWithChoices()
+      before.stored.set(id, original)
+      before.session.open(id)
+      await settle()
+      before.session.retry(id, 'turn-1')
+      before.session.setText(id, '')
+      before.session.setText(id, '改过的问题')
+      before.session.send(id)
+      expect(before.sent).toEqual([])
+      const { session, stored, view, sent } = await openWithChoices([before.handed.at(-1)!])
+      stored.set(id, original)
+      session.open(id)
+      await settle()
+      expect(view(id)).toMatchObject({ text: '改过的问题', missing: [file, skill] })
+      session.send(id)
+      expect(sent).toEqual([])
+      session.dismissMissing(id)
+      session.send(id)
+      expect(sent.map(input => input.text)).toEqual(['改过的问题'])
+      expect(sent[0].attachments).toBeUndefined()
+    })
+
+    it.each(['words', 'whitespace', 'attachment', 'skill', 'reminder'])('keeps the next draft separate when retrying with existing %s', async existing => {
+      const id = 'talk-2'
+      const { session, stored, view, notes, sent } = await openWithChoices(existing === 'reminder' ? [{ conversationId: id, text: '', extras: [file] }] : [])
+      stored.set(id, withAttachedQuestion(id, 'failed'))
+      session.open(id)
+      await settle()
+      if (existing === 'words') session.setText(id, '下一句')
+      if (existing === 'whitespace') session.setText(id, '  ')
+      if (existing === 'attachment') await session.addAttachments(id, 'dialog')
+      if (existing === 'skill') session.toggleSkill(id, skill.name)
+      const draft = view(id)
+      session.retry(id, 'turn-1')
+      expect(view(id)).toEqual(draft)
+      expect(notes.at(-1)).toContain('草稿')
+      expect(sent).toEqual([])
+      if (existing === 'words') {
+        session.send(id)
+        expect(sent[0].text).toBe('下一句')
+        expect(sent[0].skillIds).toBeUndefined()
+        expect(sent[0].attachments).toBeUndefined()
+      }
+    })
+
     it('never resends a restored message without the missing file', async () => {
       const { session, stored, sent, view } = await openWithChoices([
         { conversationId: 'talk-2', text: '', unconfirmedText: '看看', unconfirmedExtras: [file] },
@@ -3897,6 +3972,52 @@ describe('attachments', () => {
     expect(sent).toEqual([])
     expect(view('talk-2')?.text).toBe('看图')
     expect(notes).toEqual(['请重新添加附件后再发送'])
+  })
+
+  it('does not let an unrelated file or one screenshot stand in for two on retry', async () => {
+    const id = 'talk-2'
+    const other = { ...picture, attachmentId: 'other', name: '另一张.png' }
+    const second = { ...picture, attachmentId: 'second' }
+    const picks = [[other], [picture], [second]]
+    const { session, stored, sent, view } = await openWithPicture({
+      selectAttachments: async () => uiOk({ canceled: false, added: picks.shift() ?? [], limits }),
+    })
+    stored.set(id, createFakeConversation(id, { messages: [{
+      ...createFakeMessage('q', 'turn-1', 'user', '对比两张截图'),
+      attachments: ['old-1', 'old-2'].map(attachmentId => ({ ...picture, attachmentId })),
+    }] }))
+    session.open(id)
+    await settle()
+    session.retry(id, 'turn-1')
+    await session.addAttachments(id, 'dialog')
+    session.send(id)
+    expect(sent).toEqual([])
+    session.removeAttachment(id, other.attachmentId)
+    await session.addAttachments(id, 'paste')
+    session.send(id)
+    expect(sent).toEqual([])
+    expect(view(id)?.missing).toContainEqual({ kind: 'attachment', name: picture.name })
+    await session.addAttachments(id, 'paste')
+    session.send(id)
+    expect(sent[0]).toMatchObject({ text: '对比两张截图', attachments: [picture, second] })
+  })
+
+  it('does not adopt a pending file selection for the next draft when retrying', async () => {
+    const id = 'talk-2'
+    let choose!: () => void
+    const { session, stored, view, sent } = await openWithPicture({
+      selectAttachments: () => new Promise(resolve => { choose = () => resolve(uiOk({ canceled: false, added: [picture], limits })) }),
+    })
+    stored.set(id, createFakeConversation(id, { messages: [{ ...createFakeMessage('q', 'turn-1', 'user', '看图'), attachments: [picture] }] }))
+    session.open(id)
+    await settle()
+    const adding = session.addAttachments(id, 'dialog')
+    session.retry(id, 'turn-1')
+    choose()
+    await adding
+    session.send(id)
+    expect(sent).toEqual([])
+    expect(view(id)).toMatchObject({ text: '', attachments: [picture] })
   })
 
   it('drops files chosen for somebody who has signed out meanwhile', async () => {
