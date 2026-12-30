@@ -1,11 +1,13 @@
 import type { UpdateFileInfo, UpdateInfo } from 'builder-util-runtime'
 import type { autoUpdater } from 'electron-updater'
 import { isChineseSentence } from './chinese-sentence'
+import type { MacUpdateChannel } from './macos-update-channel'
 import { resolveMacosUpdateBlock } from './macos-update-compatibility'
 import { classifyNetworkFailure, isProxyConnectionFailure, isServiceUnavailableResponse, updateNetworkFailureMessages } from './network-failure'
 import { redactSecretQueryParameters, redactSecretShapes } from './redaction-patterns'
 import type { RemoteFeatureId } from './remote-features'
 import { isOlderReleaseGuard, resolveFeaturesOffFor, resolveKnownIssuesFor, resolveMinimumVersionFor, resolveReleaseGuardFor, resolveReleasePlatforms, type KnownIssue, type ReleaseGuard, type ServiceMaintenance, type ServiceRollout, type ServiceStatus, type ServiceSwitches } from './service-status'
+import { supportsMacDeveloperIdVersion } from './update-feed-route'
 import type { UpdateSignatureVerdict } from './update-package-signature'
 import type { WindowsUpdateHandoffOutcome, WindowsUpdateHandoffPackage } from './windows-update-handoff'
 import { compareVersionsBy, isUpdateBelowRequiredVersion, parseUpdateVersion } from './versions'
@@ -452,6 +454,8 @@ export interface UpdaterRuntime {
    * 自己挑（旧行为）。
    */
   macRunsArm64?: boolean
+  /** 星芒站 Mac 发行包先验本机签名并选好更新目录。认不出签名就不能查默认目录。 */
+  prepareMacUpdateChannel?: () => Promise<MacUpdateChannel | null>
   /** macOS 产品版本。缺省用 Electron 的 process.getSystemVersion()。 */
   readMacSystemVersion?: () => string | null
   installedRelease?: InstalledRelease | null
@@ -942,6 +946,22 @@ function manifestEntries(info: UpdateInfo): UpdateFileInfo[] {
     .filter((entry): entry is UpdateFileInfo => Boolean(entry))
 }
 
+// Squirrel still verifies the downloaded app against the running app.
+// The extra certificate hint is not signed: never use it to select a channel,
+// and never accept a URL with the right suffix but another host or directory.
+function matchesMacUpdateChannel(info: UpdateInfo, channel: MacUpdateChannel | null): boolean {
+  // Match scripts/macos-artifact-names.cjs, including the entire pre-release
+  // and build suffix. The updater's pre-release policy is independent.
+  if (!channel || typeof info.version !== 'string' || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(info.version)) return false
+  const developerId = channel.kind === 'developer-id'
+  const certificate = 'xingmangDeveloperIdSha1' in info ? info.xingmangDeveloperIdSha1 : undefined
+  if (developerId ? certificate !== channel.certificateSha1 || !supportsMacDeveloperIdVersion(info.version) : certificate !== undefined) return false
+  const prefix = `XingMang-AI-Manager-${info.version}-${developerId ? 'Developer-ID-' : ''}`
+  const matches = (url: unknown) => url === prefix + 'Apple-Silicon-arm64.zip' || url === prefix + 'Intel-x64.zip'
+  return Array.isArray(info.files) && info.files.length > 0 && info.files.every((entry) => matches(entry?.url))
+    && (!info.path || matches(info.path))
+}
+
 /**
  * Resolves the SHA-512 the manifest declared for the file that was actually
  * downloaded. Returns null when no digest can be attributed to that file, which
@@ -996,6 +1016,21 @@ export function buildIntelMacUpdateInfo<T extends UpdateInfo>(info: T): T {
     ...info,
     files: kept,
     ...(legacyArm64 ? { path: kept[0]?.url ?? '', sha512: kept[0]?.sha512 ?? '' } : {}),
+  }
+}
+
+// Both release feeds use chip-specific names. Keep exactly the package checked
+// for this chip, including the legacy fields used by electron-updater.
+function buildMacReleaseUpdateInfo<T extends UpdateInfo>(info: T, arm64: boolean): T {
+  const suffix = arm64 ? '-arm64.zip' : '-x64.zip'
+  const matches = manifestEntries(info).filter((entry) => manifestFileName(entry).endsWith(suffix))
+  const selected = matches.length === 1 ? matches[0] : undefined
+  if (selected && info.files.length === 1 && info.path === selected.url && info.sha512 === selected.sha512) return info
+  return {
+    ...info,
+    files: selected ? [selected] : [],
+    path: selected?.url ?? '',
+    sha512: selected?.sha512 ?? '',
   }
 }
 
@@ -1192,6 +1227,14 @@ export function createUpdaterService(
   const verifyPackageDigest = runtime.verifyPackageDigest
   const verifyPackageSignature = runtime.verifyPackageSignature
   const intelMac = platform === 'darwin' && runtime.macRunsArm64 === false
+  const prepareMacUpdateChannel = platform === 'darwin' ? runtime.prepareMacUpdateChannel : undefined
+  let macUpdateChannel: MacUpdateChannel | null = null
+  let macChannelInspection: Promise<MacUpdateChannel | null> | null = null
+  let macDownloadRevision = 0
+  const localManifest = <T extends UpdateInfo>(info: T) => {
+    if (prepareMacUpdateChannel && runtime.macRunsArm64 !== undefined) return buildMacReleaseUpdateInfo(info, runtime.macRunsArm64)
+    return intelMac ? buildIntelMacUpdateInfo(info) : info
+  }
   // 撤回、放量、最低版本可以只对某几种安装包生效（#1155 第 5 条），这台电脑按这几种写法去对。
   const releasePlatforms = resolveReleasePlatforms({ platform, arch: runtime.arch ?? process.arch, macRunsArm64: runtime.macRunsArm64 })
   let installWatchdogTimer: NodeJS.Timeout | null = null
@@ -1461,7 +1504,7 @@ export function createUpdaterService(
   // 装上它也过不了「必须更新」那道门，不如摆出新的那一版，让客户在门里看到要清多少空间。
   const supersedeShortfall = (info: UpdateInfo): UpdateDiskShortfall | null => {
     if (downloadedBelowMinimum()) return null
-    const packageBytes = resolveUpdatePackageBytes(intelMac ? buildIntelMacUpdateInfo(info) : info)
+    const packageBytes = resolveUpdatePackageBytes(localManifest(info))
     return resolveUpdateDiskShortfall(refreshFreeDiskBytes, requiredUpdateDiskBytes(packageBytes))
   }
 
@@ -1873,7 +1916,8 @@ export function createUpdaterService(
     })
   }
 
-  const verifyDownloadedUpdate = async (event: DownloadedUpdateEvent) => {
+  const verifyDownloadedUpdate = async (event: DownloadedUpdateEvent, manifest: UpdateInfo) => {
+    const revision = macDownloadRevision
     // A signature only covers the manifest's digest; without recomputing the
     // digest it would vouch for nothing, so that pairing is refused outright.
     if (!verifyPackageDigest) {
@@ -1888,9 +1932,7 @@ export function createUpdaterService(
       )
       return
     }
-    // 下载前已经把 arm64 包从清单里拿掉了（见 update-available）。这里按同一条规则再核一次：
-    // 哪天 electron-updater 不再从那份清单下载，跑不了的 arm64 包也对不上任何核对值，照样拒装。
-    const manifest = intelMac ? buildIntelMacUpdateInfo(event) : event
+    // 只认本机芯片对应的校验值。即使下载时错选了另一份包，也过不了这一次核对。
     const expected = manifestPackageDigest(manifest, downloadedFile)
     if (!expected) {
       rejectDownloadedUpdate(
@@ -1904,7 +1946,7 @@ export function createUpdaterService(
     try {
       matched = await verifyPackageDigest(downloadedFile, expected)
     } catch (error) {
-      if (disposed) return
+      if (disposed || revision !== macDownloadRevision) return
       rejectDownloadedUpdate(
         'UPDATE_PACKAGE_DIGEST_FAILED',
         '已下载的安装包未能完成校验，为确保安全已停止安装。请点击「重新下载」重试。',
@@ -1912,7 +1954,7 @@ export function createUpdaterService(
       )
       return
     }
-    if (disposed) return
+    if (disposed || revision !== macDownloadRevision) return
     if (!matched) {
       rejectDownloadedUpdate(
         'UPDATE_PACKAGE_DIGEST_MISMATCH',
@@ -1955,9 +1997,15 @@ export function createUpdaterService(
 
   // electron-updater 在放量检查之前就可能按清单的 minimumSystemVersion 拒绝，
   // 这时只有 update-not-available 事件。两个结果都要看本机产品版本，避免误报「已经是最新版本」。
-  const blockIncompatibleMacUpdate = (info: UpdateInfo): boolean => {
+  const blockIncompatibleMacUpdate = (info: UpdateInfo, localPackage?: UpdateInfo): boolean => {
     if (platform !== 'darwin') return false
     const error = resolveMacosUpdateBlock(runtime.currentVersion, info.version, runtime.readMacSystemVersion)
+      ?? (prepareMacUpdateChannel && !matchesMacUpdateChannel(info, macUpdateChannel)
+        ? { code: 'UPDATE_MAC_CHANNEL_MISMATCH', message: '更新包与这台 Mac 上的星芒版本不匹配，已停止更新。请稍后重试。' }
+        : null)
+      ?? (prepareMacUpdateChannel && localPackage && !localPackage.files?.length
+        ? { code: 'UPDATE_MAC_PACKAGE_UNAVAILABLE', message: '无法确定适合这台 Mac 芯片的更新包，已停止更新。请稍后重试。' }
+        : null)
     if (!error) return false
     // 后台复查不得挤掉手里已经下好的兼容版本。
     if (probingDownloaded()) return true
@@ -1996,7 +2044,9 @@ export function createUpdaterService(
       applyInfo('not-available', info)
     },
     'update-available': (info) => {
-      if (ignoreBackgroundOffer() || hideRollbackOffer(info) || blockIncompatibleMacUpdate(info)) return
+      if (ignoreBackgroundOffer() || hideRollbackOffer(info)) return
+      const manifest = localManifest(info)
+      if (blockIncompatibleMacUpdate(info, manifest)) return
       if (probingDownloaded()) {
         // 一样新（多半就是手里这份）、比它旧的都不换。比它新的顶掉它：旧的那份不再装，下面照找到新版本那样落进快照。
         if (!mayReplaceDownloaded() || !isOlderVersion(snapshot.availableVersion ?? '', info.version)) return
@@ -2019,7 +2069,7 @@ export function createUpdaterService(
       }
       // electron-updater 下载时用的就是发这个事件的那个对象（AppUpdater 把它存在
       // updateInfoAndProvider 里），换个新对象它看不见，只能就地改。
-      if (intelMac) Object.assign(info, buildIntelMacUpdateInfo(info))
+      if (manifest !== info) Object.assign(info, manifest)
       offeredPackageBytes = resolveUpdatePackageBytes(info)
       lastOfferedInfo = info
       // 第一条线路有时先报错，重试成功后仍应保留手动找到的版本。
@@ -2035,13 +2085,17 @@ export function createUpdaterService(
     },
     'update-downloaded': (event) => {
       if (pausedAfterRollback() && (snapshot.phase !== 'downloading' || snapshot.availableVersion !== event.version)) return
-      if (disposed || blockIncompatibleMacUpdate(event)) return
-      downloadedPackageBytes = resolveDownloadedPackageBytes(intelMac ? buildIntelMacUpdateInfo(event) : event, event.downloadedFile)
+      if (disposed) return
+      // 即使新到的是另一条签名线路的包，也不能让上一次校验通过后把旧包重新标成可安装。
+      if (prepareMacUpdateChannel) macDownloadRevision++
+      const manifest = localManifest(event)
+      if (blockIncompatibleMacUpdate(event, manifest)) return
+      downloadedPackageBytes = resolveDownloadedPackageBytes(manifest, event.downloadedFile)
       if (!verifyPackageDigest && !verifyPackageSignature) {
         acceptDownloadedUpdate(event)
         return
       }
-      void verifyDownloadedUpdate(event)
+      void verifyDownloadedUpdate(event, manifest)
     },
     'update-cancelled': (info) => {
       // 取消下载的只有看门狗（autoDownload 关着，electron-updater 不会自己起一次带令牌的
@@ -2239,6 +2293,21 @@ export function createUpdaterService(
   // 查一次；代理连不上时换直连、直连那份更新地址没走通时换回默认地址，各当场再查一次（retrying 在再查之前调）。
   // 都没查成时抛最后那次的错。
   async function checkWithFallback(retrying: () => void, stillCurrent = () => !disposed): Promise<unknown> {
+    // This is a trust boundary, not a network choice. Never swallow failure
+    // like feedRoute.prepare(), or ask the updater to use its default feed.
+    if (prepareMacUpdateChannel && !macUpdateChannel) {
+      // On a slow disk startup may release the UI before codesign finishes.
+      // A manual retry must wait for the same selection, not race to replace it.
+      macChannelInspection ??= Promise.resolve().then(prepareMacUpdateChannel).catch(() => null)
+      const inspection = macChannelInspection
+      const channel = await inspection
+      if (macChannelInspection === inspection) macChannelInspection = null
+      if (!stillCurrent()) return
+      macUpdateChannel = channel
+      if (!macUpdateChannel) throw Object.assign(new Error('无法确认本机星芒的签名，已停止更新。请稍后重试。'), {
+        code: 'UPDATE_MAC_CHANNEL_UNKNOWN',
+      })
+    }
     try {
       return await checkWatched()
     } catch (error) {

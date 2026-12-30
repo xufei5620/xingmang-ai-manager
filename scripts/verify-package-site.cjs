@@ -60,9 +60,13 @@ function parsePackageJson(text, label) {
 /**
  * 只看文字、不碰文件，方便测试。站、版本是出包作业给的期望值；另外两个是从包里读出来的原文。
  */
-function assertPackageSite({ site, version, updateConfigText, packageJsonText }) {
+function assertPackageSite({ site, version, channel, updateConfigText, packageJsonText }) {
   const label = siteLabel(site)
-  const expectedUrl = normalizeUpdateBaseUrl(resolveUpdateUrlForVersion(version, site))
+  if (channel !== undefined && (channel !== 'developer-id' || site !== 'xm')) {
+    throw new PackageSiteError('只有星芒站的 Mac 包可以指定 developer-id 更新通道')
+  }
+  const base = normalizeUpdateBaseUrl(resolveUpdateUrlForVersion(version, site))
+  const expectedUrl = channel === 'developer-id' ? new URL('developer-id/', base).href : base
   const actualUrl = parseUpdateConfig(updateConfigText, label)
   if (actualUrl !== expectedUrl) {
     throw new PackageSiteError(`这套包应该是${label}的，可包里的更新地址是 ${actualUrl}（${label}的是 ${expectedUrl}）。多半是出包时 XINGMANG_PACKAGE_SITE 没传到`)
@@ -101,7 +105,7 @@ function parseArguments(argv) {
 function main(argv) {
   const options = parseArguments(argv)
   if (!options.site || !options.version || !options.resources) {
-    throw new PackageSiteError('用法：verify-package-site.cjs --site xm|api --version <版本> --resources <包里的 resources 目录>')
+    throw new PackageSiteError('用法：verify-package-site.cjs --site xm|api --version <版本> --resources <包里的 resources 目录> [--channel developer-id]')
   }
   siteLabel(options.site)
   let files
@@ -110,7 +114,7 @@ function main(argv) {
   } catch (error) {
     throw new PackageSiteError(`在 ${options.resources} 里读不到 app-update.yml 或 app.asar 里的 package.json：${error instanceof Error ? error.message : String(error)}`)
   }
-  const { label, updateUrl } = assertPackageSite({ site: options.site, version: options.version, ...files })
+  const { label, updateUrl } = assertPackageSite({ site: options.site, version: options.version, channel: options.channel, ...files })
   console.log(`确认是${label}那套包：更新地址 ${updateUrl}，版本 ${options.version}`)
 }
 
@@ -118,6 +122,10 @@ if (require.main === module) {
   try {
     main(process.argv.slice(2))
   } catch (error) {
+    if (process.argv.includes('--channel')) {
+      console.error('::error::核对更新包站点、版本和更新通道失败')
+      process.exit(1)
+    }
     const known = error instanceof PackageSiteError || error?.name === 'ReleaseValidationError'
     console.error(`::error::${known ? error.message : '核对是哪个站的包时脚本自身出错，看上面的日志'}`)
     if (!known) console.error(error)

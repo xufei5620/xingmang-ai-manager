@@ -26,6 +26,13 @@ const environmentSecrets = new Map([
   ['XINGMANG_MAC_SIGNING_P12_BASE64', 'release'],
   ['XINGMANG_MAC_SIGNING_P12_PASSWORD', 'release'],
   ['XINGMANG_MAC_SIGNING_SHA256', 'release'],
+  // 新客户那条线路的正式签名证书和公证用的团队密钥，只有 macos-build 读。
+  ['XINGMANG_MAC_DEVELOPER_ID_P12_BASE64', 'release'],
+  ['XINGMANG_MAC_DEVELOPER_ID_P12_PASSWORD', 'release'],
+  ['XINGMANG_MAC_DEVELOPER_ID_TEAM_ID', 'release'],
+  ['XINGMANG_MAC_NOTARY_KEY_BASE64', 'release'],
+  ['XINGMANG_MAC_NOTARY_KEY_ID', 'release'],
+  ['XINGMANG_MAC_NOTARY_ISSUER_ID', 'release'],
   ['R2_ACCOUNT_ID', 'release'],
   ['R2_BUCKET', 'release'],
   ['R2_ACCESS_KEY_ID', 'release'],

@@ -23,6 +23,14 @@ const MANIFEST_LOOP = `for manifest in ${UPDATE_MANIFEST_NAMES.join(' ')}; do`
 
 // 已有发布凭据保留；COS 两个可选凭据只在打开镜像开关后使用。
 // 名字与发布配置文档必须字字相同，否则只会得到 403 或空取值。
+const DEVELOPER_ID_SECRET_NAMES = [
+  'XINGMANG_MAC_DEVELOPER_ID_P12_BASE64',
+  'XINGMANG_MAC_DEVELOPER_ID_P12_PASSWORD',
+  'XINGMANG_MAC_DEVELOPER_ID_TEAM_ID',
+  'XINGMANG_MAC_NOTARY_ISSUER_ID',
+  'XINGMANG_MAC_NOTARY_KEY_BASE64',
+  'XINGMANG_MAC_NOTARY_KEY_ID',
+]
 const RELEASE_SECRET_NAMES = [
   'COS_SECRET_ID',
   'COS_SECRET_KEY',
@@ -34,6 +42,7 @@ const RELEASE_SECRET_NAMES = [
   // Sentry 组织令牌（2026-10-28 加，G06），放在 sentry 环境，不在 release。缺了它只是这一版
   // 的对照表不传，发版照常。
   'SENTRY_AUTH_TOKEN',
+  ...DEVELOPER_ID_SECRET_NAMES,
   'XINGMANG_MAC_SIGNING_P12_BASE64',
   'XINGMANG_MAC_SIGNING_P12_PASSWORD',
   'XINGMANG_MAC_SIGNING_SHA256',
@@ -444,10 +453,54 @@ test('the macOS build job reads the signing identity and nothing else', () => {
   )
   assert.deepEqual([...macosSecrets].sort(), [
     'CSC_NAME',
+    ...DEVELOPER_ID_SECRET_NAMES,
     'XINGMANG_MAC_SIGNING_P12_BASE64',
     'XINGMANG_MAC_SIGNING_P12_PASSWORD',
     'XINGMANG_MAC_SIGNING_SHA256',
   ])
+})
+
+test('only the 0.2.28 archive builds the additional notarized xm packages, with isolated credentials', () => {
+  const sign = stepIndex(macosJob, /macos-notarize-build\.cjs/)
+  const cleanup = stepIndex(macosJob, /macos-notary-cleanup\.cjs/)
+  const compile = stepIndex(macosJob, /Compile the xm app for Developer ID/)
+  const legacy = stepIndex(macosJob, /macos-release-keychain\.cjs --import/)
+  const prepare = stepIndex(macosJob, /macos-dual-release\.cjs prepare/)
+  const upload = stepIndex(macosJob, /Upload only the verified Developer ID/)
+  assert.ok(compile < sign && sign < cleanup && cleanup < legacy)
+  assert.ok(prepare > stepIndex(macosJob, /macos-release-keychain\.cjs --release/) && prepare < upload)
+  const steps = macosJob.steps
+  assert.equal(steps[sign].run, 'node scripts/macos-notarize-build.cjs')
+  assert.equal(steps[sign].env.XINGMANG_MAC_DEVELOPER_ID_RELEASE, '1')
+  assert.equal(steps[sign].env.XINGMANG_PACKAGE_SITE, 'xm')
+  for (const name of DEVELOPER_ID_SECRET_NAMES) {
+    assert.equal(steps[sign].env[name], '${{ secrets.' + name + ' }}')
+    for (const job of allJobs) {
+      for (const step of job.steps) {
+        if (step !== steps[sign]) assert.ok(!JSON.stringify(step).includes('secrets.' + name), name)
+      }
+    }
+  }
+  assert.equal(steps[cleanup].run, 'node scripts/macos-notary-cleanup.cjs')
+  assert.equal(steps[cleanup].if, steps[sign].if.replace('${{ ', '${{ always() && '))
+  for (const index of [compile, sign, prepare, upload]) {
+    for (const confirm_version of ['0.2.27', '0.2.28', '1.0.0']) {
+      for (const platforms of ['both', 'all', 'macos', 'windows', 'linux']) {
+        for (const archive_only of [true, false]) {
+          const inputs = { confirm_version, platforms, archive_only }
+          assert.equal(evaluateCondition(steps[index].if, { inputs }), confirm_version === '0.2.28' && platforms === 'both' && archive_only)
+        }
+      }
+    }
+  }
+  assert.equal(steps[prepare].run.match(/macos-launch-smoke\.mjs/g)?.length, 2)
+  assert.match(steps[prepare].run, /--arch x64/)
+  const files = steps[upload].with
+  assert.equal(files['if-no-files-found'], 'error')
+  assert.equal(files.name, 'macos-developer-id-${{ steps.metadata.outputs.version }}')
+  const dir = '${{ runner.temp }}/developer-id-xm-${{ steps.metadata.outputs.version }}/'
+  assert.deepEqual(files.path.trim().split('\n'), ['*.dmg', '*.zip', '*.zip.blockmap', 'latest-mac.yml'].map(name => dir + name))
+  assert.doesNotMatch(JSON.stringify(publishJob), /developer-id|DEVELOPER_ID/)
 })
 
 test('the macOS signing keychain is always torn down, even when the build fails', () => {
@@ -792,11 +845,25 @@ test('archive-only dispatch skips every publication step and every public follow
   const guardIndex = stepIndex(publishJob, /Refuse to overwrite a version/)
   const preparation = publishJob.steps.slice(0, guardIndex + 1).filter(step =>
     step.id !== 'linux-artifacts' && !step.name?.startsWith('Sign the Linux') && !step.name?.startsWith('List what'))
-  assert.deepEqual(archive.steps.slice(0, -1), preparation)
+  // All the original checks stay in the same order. Only a frozen archive may add a fifth feed.
+  const extra = archive.steps.filter(step => step.if === "${{ inputs.confirm_version == '0.2.28' }}")
+  assert.equal(extra.length, 4)
+  const [download, check, sign, verify] = extra
+  assert.equal(download.with.name, 'macos-developer-id-${{ needs.macos-build.outputs.version }}')
+  assert.equal(download.with.path, 'release-artifacts-developer-id')
+  assert.equal(check.run, 'node scripts/macos-dual-release.cjs check')
+  assert.equal(sign.run, 'node scripts/update-manifest-signature.cjs sign --manifest "release-artifacts-developer-id/latest-mac.yml" --site xm')
+  assert.deepEqual(sign.env, { XINGMANG_UPDATE_SIGNING_KEY: '${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}' })
+  assert.match(verify.run, /verify --manifest "\$file" --site xm/)
+  assert.match(verify.run, /xm_developer_id_sha256=/)
+  assert.ok(archive.steps.indexOf(check) < stepIndex(archive, /Sign the Windows update manifest/))
+  assert.ok(archive.steps.indexOf(verify) < stepIndex(archive, /Refuse to overwrite a version/))
+  assert.deepEqual(archive.steps.slice(0, -1).filter(step => !extra.includes(step)), preparation)
   const save = archive.steps.at(-1)
   assert.equal(save.run, 'node scripts/release-archive.cjs')
   assert.equal(save.env.XM_MAC_SHA256, '${{ steps.mac-verified.outputs.xm_mac_sha256 }}')
   assert.equal(save.env.API_MAC_SHA256, '${{ steps.mac-verified.outputs.api_mac_sha256 }}')
+  assert.equal(save.env.XM_DEVELOPER_ID_SHA256, '${{ steps.developer-verified.outputs.xm_developer_id_sha256 }}')
   assert.ok(!Object.hasOwn(save.env, 'XINGMANG_UPDATE_SIGNING_KEY'))
   assert.equal(evaluateCondition(archive.if, { inputs, needs }), true)
   const normal = { ...inputs, archive_only: option.default }
@@ -2779,7 +2846,7 @@ test('archive-only checks both sites but never creates or moves a release tag', 
 test('archive-only freezes both signed feeds and their versioned downloads for rollback', async (t) => {
   const { createHash } = require('node:crypto')
   const { gzipSync } = require('node:zlib')
-  const { releaseArtifactNames } = require('./macos-artifact-names.cjs')
+  const { releaseArtifactNames, developerIdArtifactNames } = require('./macos-artifact-names.cjs')
   const { signManifestText, verifyManifestText } = require('./update-manifest-signature.cjs')
   const { verifyBackup } = require('./rollback-release.cjs')
   const { archiveRelease } = require('./release-archive.cjs')
@@ -2796,17 +2863,25 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
   const writes = []
   const downloads = []
   const manifests = []
-  const sites = [['xm', ''], ['api', '-api']]
-  for (const [site, suffix] of sites) {
+  const feeds = [
+    ['xm', '', 'xingmang-manager', 'XM_MAC_SHA256'],
+    ['api', '-api', 'xingmang-manager-api', 'API_MAC_SHA256'],
+    ['xm', '-developer-id', 'xingmang-manager/developer-id', 'XM_DEVELOPER_ID_SHA256'],
+  ]
+  for (const [site, suffix, prefix, digestKey] of feeds) {
     const dir = path.join(directory, 'release-artifacts' + suffix)
     fs.mkdirSync(dir)
-    const prefix = 'xingmang-manager' + suffix
+    const developerId = suffix === '-developer-id'
+    const names = developerId ? developerIdArtifactNames : releaseArtifactNames
     for (const name of ['latest.yml', 'latest-mac.yml', 'service-status.json']) bucket.set(prefix + '/' + name, 'live')
-    for (const name of ['latest.yml', 'latest-mac.yml']) {
+    for (const name of developerId ? ['latest-mac.yml'] : ['latest.yml', 'latest-mac.yml']) {
       const mac = name === 'latest-mac.yml'
+      const dmgs = {}
       const urls = mac ? ['arm64', 'x64'].map(arch => {
-        const { dmg, zip } = releaseArtifactNames(version, arch)
-        fs.writeFileSync(path.join(dir, dmg), site + dmg)
+        const { dmg, zip } = names(version, arch)
+        const image = Buffer.from(prefix + dmg)
+        fs.writeFileSync(path.join(dir, dmg), image)
+        dmgs[dmg] = { size: image.length, sha256: createHash('sha256').update(image).digest('hex') }
         return zip
       }) : ['XingMang-AI-Manager-0.2.28-Setup.exe']
       const files = urls.map(url => {
@@ -2820,19 +2895,24 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
       const unsigned = YAML.stringify({
         version, files, path: files[0].url, sha512: files[0].sha512,
         ...(mac ? { minimumSystemVersion: '22.0.0' } : {}),
+        ...(developerId ? { xingmangDeveloperIdSha1: 'AB'.repeat(20), xingmangDeveloperIdDmgs: dmgs } : {}),
       })
       const signed = signManifestText(unsigned, signer.privateKey, pinnedKeys, { site, name })
       fs.writeFileSync(path.join(dir, name), signed)
-      if (mac) env[site.toUpperCase() + '_MAC_SHA256'] = createHash('sha256').update(signed).digest('hex')
-      manifests.push({ site, name, prefix, signed, key: prefix + '/manifests/' + version + '/' + name })
+      if (mac) env[digestKey] = createHash('sha256').update(signed).digest('hex')
+      manifests.push({ site, name, prefix, signed, digestKey, key: prefix + '/manifests/' + version + '/' + name })
     }
   }
 
   // 不启动外部程序。只有带首次创建条件的写入能进入临时桶。
   let readError
   let lostResponse
+  let concurrent
   let stale
+  let storageCalls = 0
+  const archiveIds = new Map()
   function run(command, args) {
+    storageCalls++
     const value = flag => args[args.indexOf(flag) + 1]
     if (command === 'curl') {
       const key = new URL(args.at(-1)).pathname.slice(1)
@@ -2847,16 +2927,56 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
       if (readError === key) return { status: 1, stderr: 'AccessDenied' }
       if (!bucket.has(key)) return { status: 1, stderr: 'An error occurred (NoSuchKey) when calling the GetObject operation' }
       fs.writeFileSync(args.at(-1), bucket.get(key))
-      return { status: 0 }
+      return { status: 0, stdout: JSON.stringify({ Metadata: { 'object-id': archiveIds.get(key) } }) }
     }
     assert.equal(args[1], 'put-object')
     assert.equal(value('--if-none-match'), '*')
     assert.equal(bucket.has(key), false, key)
+    if (key === concurrent) {
+      bucket.set(key, 'another writer')
+      return { status: 1, stderr: 'PreconditionFailed' }
+    }
     writes.push(key)
+    if (key.endsWith('.yml')) {
+      assert.ok(args.includes('--metadata'), 'frozen manifests must carry the object identity in the conditional PUT')
+      const id = value('--metadata').match(/^object-id=([\w-]+)$/)?.[1]
+      assert.ok(id && ![...archiveIds.values()].includes(id))
+      archiveIds.set(key, id)
+    }
     bucket.set(key, fs.readFileSync(value('--body')))
     return { status: key === lostResponse ? 1 : 0 }
   }
   const archive = () => archiveRelease({ directory, version, env, pinnedKeys, run })
+  const official = path.join(directory, 'release-artifacts-developer-id')
+  const signedMac = manifests.at(-1)
+  const approved = env.XM_DEVELOPER_ID_SHA256
+  delete env.XM_DEVELOPER_ID_SHA256
+  await assert.rejects(archive(), /清单与签发时不一致/)
+  env.XM_DEVELOPER_ID_SHA256 = approved
+  for (const name of fs.readdirSync(official)) {
+    const file = path.join(official, name)
+    fs.renameSync(file, file + '.missing')
+    await assert.rejects(archive(), { code: 'ENOENT' })
+    fs.renameSync(file + '.missing', file)
+  }
+  const intelDmg = path.join(official, developerIdArtifactNames(version, 'x64').dmg)
+  const image = fs.readFileSync(intelDmg)
+  fs.writeFileSync(intelDmg, Buffer.alloc(image.length))
+  await assert.rejects(archive(), /\.dmg/)
+  fs.writeFileSync(intelDmg, image)
+  const officialFile = path.join(official, signedMac.name)
+  for (const [swapped, reason] of [
+    [manifests[1].signed, /安装包不一致/],
+    [signedMac.signed.replace('xingmangSiteSignature:', 'missing:'), /没有分站签名/],
+    [signedMac.signed.replace('AB'.repeat(20), 'ab'.repeat(20)), /证书指纹/],
+    [signedMac.signed.replace('xingmangDeveloperIdDmgs:', 'missing:'), /DMG 记录/],
+  ]) {
+    fs.writeFileSync(officialFile, swapped)
+    env.XM_DEVELOPER_ID_SHA256 = createHash('sha256').update(swapped).digest('hex')
+    await assert.rejects(archive(), reason)
+  }
+  fs.writeFileSync(officialFile, signedMac.signed)
+  env.XM_DEVELOPER_ID_SHA256 = approved
   const originalDigest = env.API_MAC_SHA256
   env.API_MAC_SHA256 = '0'.repeat(64)
   await assert.rejects(archive(), /Mac 清单与签发时不一致/)
@@ -2870,11 +2990,19 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
   fs.writeFileSync(intelMap, 'invalid')
   await assert.rejects(archive(), /blockmap/)
   fs.writeFileSync(intelMap, savedMap)
+  assert.equal(storageCalls, 0)
   assert.deepEqual(writes, [])
   lostResponse = manifests[0].key
   const summary = await archive()
-  assert.equal(writes.length, 20)
-  assert.deepEqual(writes.slice(-4).sort(), manifests.map(item => item.key).sort())
+  assert.equal(writes.length, 27)
+  assert.deepEqual(writes.slice(-5).sort(), manifests.map(item => item.key).sort())
+  const officialKeys = fs.readdirSync(official).map(name => name === signedMac.name ? signedMac.key : signedMac.prefix + '/' + name)
+  assert.deepEqual(writes.filter(key => key.includes('/developer-id/')).sort(), officialKeys.sort())
+  assert.ok(summary.includes('xm_developer_id_sha256=' + approved))
+  const evidence = JSON.parse(summary.match(/^ROLLBACK_ARCHIVES=(.+)$/m)[1])
+  for (const { key, signed } of manifests) {
+    assert.deepEqual(evidence[key], { id: archiveIds.get(key), sha256: createHash('sha256').update(signed).digest('hex') })
+  }
   assert.deepEqual(downloads.sort(), [...writes].sort())
   for (const [key, value] of bucket) {
     if (!writes.includes(key)) assert.equal(value, 'live', key)
@@ -2885,18 +3013,45 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
     assert.ok(bucket.has(key), key)
     return Object.defineProperty(new Response(bucket.get(key)), 'url', { value: String(url) })
   })
-  for (const { site, name, prefix, signed, key } of manifests) {
+  for (const { site, name, prefix, signed, key, digestKey } of manifests) {
     const file = path.join(directory, site + '-' + name)
     fs.writeFileSync(file, bucket.get(key))
     assert.equal(fs.readFileSync(file, 'utf8'), signed)
     verifyManifestText(signed, pinnedKeys, { site, name })
     assert.ok(summary.includes(key))
-    assert.ok(summary.includes(site + '_mac_sha256=' + env[site.toUpperCase() + '_MAC_SHA256']))
+    assert.ok(summary.includes(digestKey.toLowerCase() + '=' + env[digestKey]))
     await verifyBackup({ file, name, expected: version, live: '1.0.0', baseUrl: 'https://example.test/' + prefix + '/' })
   }
+  // Use the 1.0 consumer on the signed bytes returned by the archive, not just the candidate.
+  const { checkRecovery } = require('./macos-dual-release.cjs')
+  const { verifyManifestArtifacts } = require('./update-release-utils.cjs')
+  const recovery = bucket.get(signedMac.key).toString('utf8')
+  const current = { version: '1.0.0', xingmangDeveloperIdSha1: 'AB'.repeat(20) }
+  await checkRecovery(current, recovery, {
+    verifySignature: text => verifyManifestText(text, pinnedKeys, { site: 'xm', name: signedMac.name }),
+    verifyAssets: verifyManifestArtifacts,
+  })
   writes.length = 0
   await archive()
   assert.deepEqual(writes, [])
+  const originalId = archiveIds.get(signedMac.key)
+  archiveIds.delete(signedMac.key)
+  await assert.rejects(archive(), /对象身份/)
+  assert.deepEqual(writes, [])
+  archiveIds.set(signedMac.key, originalId)
+  // 正式版和自签版的 DMG 同名。补正式版时，只取它自己的那一份。
+  const damaged = signedMac.prefix + '/' + path.basename(intelDmg)
+  bucket.delete(damaged)
+  concurrent = damaged
+  await assert.rejects(archive(), /不一致/)
+  assert.equal(bucket.get(damaged), 'another writer')
+  assert.deepEqual(writes, [])
+  concurrent = undefined
+  bucket.delete(damaged)
+  await archive()
+  assert.deepEqual(writes, [damaged])
+  assert.deepEqual(bucket.get(damaged), image)
+  writes.length = 0
   const last = manifests.at(-1).key
   const first = downloads[0]
   const saved = bucket.get(first)

@@ -20,6 +20,8 @@ const {
 } = require('./merge-macos-free-artifacts.cjs')
 const { renameMacosChipArtifacts } = require('./rename-macos-chip-artifacts.cjs')
 const { compressMacosDmgArtifacts } = require('./compress-macos-dmg.cjs')
+const { PRELOAD_PATH: DMG_BUSY_RETRY_PRELOAD_PATH } = require('./macos-dmg-busy-retry.cjs')
+const { CHANNEL: DEVELOPER_ID_CHANNEL, SECRET_NAMES: DEVELOPER_ID_SECRETS } = require('./macos-notarize.cjs')
 const { createRehearsalSigningLedger } = require('./macos-published-signing-identity.cjs')
 
 const SECURITY_PATH = '/usr/bin/security'
@@ -28,7 +30,15 @@ const ACCELERATION_ARCHITECTURES = ['arm64', 'x64']
 const ACCELERATION_FLAGS = { arm64: '--acceleration-arm64', x64: '--acceleration-x64' }
 const MAX_ACCELERATION_MANIFEST_BYTES = 16 * 1024
 
+// 自签的签名预检、临时证书生成和打包进程都用不到 Developer ID 或公证凭据。
+const DEVELOPER_ID_ENVIRONMENT_NAMES = [
+  DEVELOPER_ID_CHANNEL,
+  'XINGMANG_MAC_DEVELOPER_ID_SHA1',
+  ...DEVELOPER_ID_SECRETS,
+]
+
 const BUILD_MODE_ENVIRONMENT_NAMES = new Set([
+  ...DEVELOPER_ID_ENVIRONMENT_NAMES,
   'XINGMANG_RELEASE',
   'XINGMANG_MAC_FREE_RELEASE',
   'XINGMANG_LOCAL_BUILD',
@@ -475,6 +485,9 @@ async function runFreeMacBuild(options = {}) {
     await run('编译应用', [build.npmCliPath, 'run', 'compile'], build.baseEnvironment)
   }
   const outputClaim = claimReleaseOutputDirectory(build.outputDirectory)
+  // 两次构建都带上 --require：映像弹出时被占用的那一种失败，在 electron-builder 自己的进程里
+  // 只重打那一个映像（macos-dmg-busy-retry.cjs）。在这一层重跑 electron-builder 会把两个架构
+  // 都重新签一遍，所以不在这里重试。
   try {
     const candidate = { outputDirectory: build.outputDirectory, version: build.packageVersion }
     if (build.accelerationTargets) {
@@ -482,6 +495,7 @@ async function runFreeMacBuild(options = {}) {
       // 一次 --arm64 --x64 的构建会在不匹配的那个架构上被 beforePack 拒掉。
       for (const target of build.accelerationTargets) {
         await run(`构建 macOS 免费分发包（${target.architecture}，含私有加速线路）`, [
+          '--require', DMG_BUSY_RETRY_PRELOAD_PATH,
           build.electronBuilderCliPath,
           '--config', 'electron-builder.config.cjs',
           '--mac', 'dmg', 'zip',
@@ -502,6 +516,7 @@ async function runFreeMacBuild(options = {}) {
       })
     } else {
       await run('构建 macOS 免费分发包', [
+        '--require', DMG_BUSY_RETRY_PRELOAD_PATH,
         build.electronBuilderCliPath,
         '--config', 'electron-builder.config.cjs',
         '--mac', 'dmg', 'zip',
@@ -558,7 +573,8 @@ async function runCiFreeMacBuild(options = {}) {
   if ((options.platform || process.platform) !== 'darwin') {
     throw new Error('CI 临时 macOS 免费签名只能在 macOS 上运行')
   }
-  const environment = options.env || process.env
+  const environment = { ...(options.env || process.env) }
+  for (const name of DEVELOPER_ID_ENVIRONMENT_NAMES) delete environment[name]
   // The signing identity's private key sits in a keychain on the runner's
   // disk for the length of this build. That is only acceptable on a
   // single-tenant runner that is destroyed afterwards; a self-hosted or shared
