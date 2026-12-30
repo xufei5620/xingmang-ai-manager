@@ -1,4 +1,4 @@
-import type { PendingChatDraft, PendingSupportDraft } from '../../core/close-window-contract'
+import type { PendingChatDraft, PendingSettingsDraft, PendingSupportDraft } from '../../core/close-window-contract'
 import type { ChatSession, ChatSessionState } from './chat/chat-session'
 
 /** 附件名能存盘，图片和文件本身仍在内存里。旧稿里只剩名字的、已经送达的不再提醒。 */
@@ -26,10 +26,14 @@ export interface UnsavedWork extends UnsavedSource {
   setSupportDraft(draft?: PendingSupportDraft): void
   readonly mailDraft: boolean
   trackMailDraft(): () => void
+  readonly settingsDraft?: PendingSettingsDraft
+  trackSettingsDraft(draft: PendingSettingsDraft, resume: () => void): () => void
+  resumeSettingsDraft(): void
 }
 
 function createUnsavedWork(): UnsavedWork {
   let supportDraft: PendingSupportDraft | undefined
+  let settings: { draft: PendingSettingsDraft; resume(): void } | undefined
   const mailDrafts = new Set<symbol>()
   const sources = new Map<UnsavedSource, () => void>()
   const listeners = new Set<() => void>()
@@ -39,6 +43,18 @@ function createUnsavedWork(): UnsavedWork {
   }
 
   return {
+    get settingsDraft() { return settings?.draft },
+    trackSettingsDraft(draft, resume) {
+      const current = { draft, resume }
+      settings = current
+      changed()
+      return () => {
+        if (settings !== current) return
+        settings = undefined
+        changed()
+      }
+    },
+    resumeSettingsDraft() { settings?.resume() },
     get mailDraft() { return mailDrafts.size > 0 },
     trackMailDraft() {
       const token = Symbol()

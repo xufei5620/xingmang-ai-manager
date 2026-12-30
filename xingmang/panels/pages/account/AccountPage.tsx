@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type KeyboardEvent } from 'react'
+import { useState, type FormEvent, type KeyboardEvent, type Ref } from 'react'
 import { isImeComposing } from '../login/login-state'
 import { SettingsCard, SettingsHeading, SettingsPage, SettingsRow } from '../settings/SettingsLayout'
 import { FailureLine } from '../settings/SettingsParts'
@@ -24,6 +24,7 @@ export interface AccountPageProps {
   onRename?(name: string): Promise<SettingsActionResult>
   /** 正在改的昵称，没在改是 undefined。放在外面，改到一半去看别的页，回来还在。 */
   nameDraft?: string
+  nicknameInput?: Ref<HTMLInputElement>
   onNameDraftChange(draft: string | undefined): void
   onChangeAvatar(): void
   onDropAvatar(file: File): void
@@ -41,7 +42,7 @@ export interface AccountPageProps {
   onDeleteAccount?(): void
 }
 
-function NameEditor({ name, draft, onDraftChange, onRename, onDone }: { name: string; draft: string; onDraftChange(draft: string): void; onRename(name: string): Promise<SettingsActionResult>; onDone(): void }) {
+function NameEditor({ name, draft, input, onDraftChange, onRename, onDone }: { name: string; draft: string; input?: Ref<HTMLInputElement>; onDraftChange(draft: string): void; onRename(name: string): Promise<SettingsActionResult>; onDone(): void }) {
   const [error, setError] = useState<string>()
   const { pending, run } = useSettingsAction()
 
@@ -75,6 +76,7 @@ function NameEditor({ name, draft, onDraftChange, onRename, onDone }: { name: st
       <div>
         <label className={classNames(error && 'invalid')}>
           <input
+            ref={input}
             autoFocus
             aria-label="昵称"
             aria-invalid={Boolean(error)}
@@ -163,7 +165,7 @@ export function AccountPage(props: AccountPageProps) {
           <i><Icon name="camera" size={16} /></i>
         </button>
         {props.nameDraft !== undefined && onRename
-          ? <NameEditor name={profile.name} draft={props.nameDraft} onDraftChange={props.onNameDraftChange} onRename={onRename} onDone={() => props.onNameDraftChange(undefined)} />
+          ? <NameEditor name={profile.name} draft={props.nameDraft} input={props.nicknameInput} onDraftChange={props.onNameDraftChange} onRename={onRename} onDone={() => props.onNameDraftChange(undefined)} />
           : <div className="account-name"><b>{profile.name}</b>{onRename && <IconButton icon="pencil" iconSize={17} label="修改昵称" onClick={() => props.onNameDraftChange(profile.name)} />}</div>}
       </SettingsCard>
       <SettingsCard>

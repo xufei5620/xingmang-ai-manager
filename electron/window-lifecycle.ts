@@ -1,3 +1,4 @@
+import { resumeUiSettingsDraft } from './platform/close-choice-bridge'
 import type { AppCloseBehavior } from './window-preferences'
 
 export type WindowCloseDecision = 'hide' | 'quit' | 'cancel'
@@ -158,7 +159,10 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
     try { options.show() } catch (error) { reportError(error) }
   }
   const cancelled = (): WindowCloseResult => {
-    if (!disposed) show()
+    if (!disposed) {
+      show()
+      try { resumeUiSettingsDraft() } catch (error) { reportError(error) }
+    }
     return 'cancelled'
   }
   const windowsShuttingDown = () => sessionEnded || performance.now() < sessionEndQueryUntil

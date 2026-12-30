@@ -109,6 +109,13 @@ function UnsavedTextDialog({ asking, onStay }: { asking: Asking; onStay(): void 
   const root = useContext(OverlayRootContext)
   const [editing, setEditing] = useState(false)
   useLayoutEffect(() => {
+    // 设置和确认框共用弹层容器，Dialog 只挡住了主页面，Shift+Tab 还能走回设置。
+    const settings = root?.querySelector<HTMLElement>('.xm-settings')
+    if (editing || !settings || settings.inert) return
+    settings.inert = true
+    return () => { settings.inert = false }
+  }, [root, editing])
+  useLayoutEffect(() => {
     if (!editing || !resume || !root) return
     resume({ root, close: onStay })
     return () => {
