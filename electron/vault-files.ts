@@ -23,7 +23,7 @@ interface VaultDirectories {
   readonly userData: string
   legacyOutputRoot(): string
   readonly windowsExecutionMode?: WindowsCliExecutionMode
-  readonly installation?: { readonly home: string; readonly execPath: string }
+  readonly installation?: { readonly home: string; readonly execPath?: string }
 }
 
 type SavePreview = (target: VaultCopyTarget, confirm: VaultConfirm) => Promise<VaultCopyRecord | null>
@@ -74,6 +74,44 @@ export function vaultTarget(identity: ActiveIdentity): string {
   return (identity.realmId === 'xm-account' ? '星芒账号' : '历史账号') + ' ' + requireRealmUserId(identity.userId)
 }
 
+export function createVaultContext(directories: VaultDirectories, identity: ActiveIdentity, assertCurrent: () => void): VaultContext {
+  assertCurrent()
+  const mode = directories.windowsExecutionMode ?? 'trusted-only'
+  const data = pinVaultReadPath(directories.userData, 'userData', mode)
+  const roots = resolveRealmDataRoots(data.path, identity.realmId)
+  // The primary path already excludes synchronized Documents. Do not probe
+  // Documents a second time, or let a development build scan installed data.
+  const candidates = new Set([directories.legacyOutputRoot()])
+  if (directories.installation) {
+    const { home, execPath } = directories.installation
+    candidates.add(roots.assetOutputDirectory(path.join(home, aiOutputFolderName)))
+    const legacy = execPath && resolveLegacyAiOutputRoot({ isPackaged: true, execPath })
+    if (legacy) candidates.add(roots.assetOutputDirectory(legacy))
+  }
+  const pins = [data]
+  const outputs: string[] = []
+  for (const logical of candidates) {
+    try {
+      const pinned = pinVaultReadPath(logical, 'output', mode)
+      pins.push(pinned)
+      outputs.push(pinned.path)
+    } catch {
+      // The asset reader checks the original path strictly and reports an
+      // inaccessible location separately. Never use an unverified link target.
+      outputs.push(logical)
+    }
+  }
+  const guard = () => {
+    assertCurrent()
+    for (const pin of pins) pin.assertCurrent()
+  }
+  guard()
+  return Object.freeze({
+    identity, userData: data.path, legacyOutputRoot: outputs[0],
+    legacyOutputRoots: Object.freeze([...new Set(outputs)]), assertCurrent: guard,
+  })
+}
+
 export function createVaultFiles(
   accounts: VaultAccounts, dialogs: VaultDialogs, directories?: VaultDirectories,
 ): CanvasProjectFileInboxDependencies & { openHistory(): ReturnType<typeof createHistoryVault> } {
@@ -83,42 +121,9 @@ export function createVaultFiles(
     if (signal.aborted) throw new Error('预览已取消')
     access.assertCurrent(identity)
   }
-  function scope(identity: ActiveIdentity, assertCurrent: () => void): VaultContext {
-    assertCurrent()
+  function scope(identity: ActiveIdentity, assertCurrent: () => void) {
     if (!directories) throw new Error('历史目录不可用')
-    const data = pinVaultReadPath(directories.userData, 'userData', mode)
-    const roots = resolveRealmDataRoots(data.path, identity.realmId)
-    // The primary path already excludes synchronized Documents. Do not probe
-    // Documents a second time, or let a development build scan installed data.
-    const candidates = new Set([directories.legacyOutputRoot()])
-    if (directories.installation) {
-      const { home, execPath } = directories.installation
-      candidates.add(roots.assetOutputDirectory(path.join(home, aiOutputFolderName)))
-      const legacy = resolveLegacyAiOutputRoot({ isPackaged: true, execPath })
-      if (legacy) candidates.add(roots.assetOutputDirectory(legacy))
-    }
-    const pins = [data]
-    const outputs: string[] = []
-    for (const logical of candidates) {
-      try {
-        const pinned = pinVaultReadPath(logical, 'output', mode)
-        pins.push(pinned)
-        outputs.push(pinned.path)
-      } catch {
-        // The asset reader checks the original path strictly and reports an
-        // inaccessible location separately. Never use an unverified link target.
-        outputs.push(logical)
-      }
-    }
-    const guard = () => {
-      assertCurrent()
-      for (const pin of pins) pin.assertCurrent()
-    }
-    guard()
-    return Object.freeze({
-      identity, userData: data.path, legacyOutputRoot: outputs[0],
-      legacyOutputRoots: Object.freeze([...new Set(outputs)]), assertCurrent: guard,
-    })
+    return createVaultContext(directories, identity, assertCurrent)
   }
 
   return {

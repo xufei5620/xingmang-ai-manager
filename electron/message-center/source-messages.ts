@@ -1,5 +1,5 @@
 import type { AnnouncementsSnapshot } from '../ui-bridge/core/announcements-contract'
-import type { AutomationFailureReason, AutomationOverview, AutomationRunView } from '../ui-bridge/core/automation-contract'
+import { AUTOMATION_QUOTA_FAILURE_MESSAGES, type AutomationFailureReason, type AutomationOverview, type AutomationRunView } from '../ui-bridge/core/automation-contract'
 import { CHAT_CONVERSATION_IN_USE_MESSAGE, CHAT_MODEL_UNAVAILABLE_MESSAGE, type ChatConversationSummary, type ChatInteractiveRequest } from '../ui-bridge/core/chat-contract'
 import type { UiResult } from '../ui-bridge/core/common'
 import type { CompanionOverview, CompanionRunRecord } from '../ui-bridge/core/companion-contract'
@@ -12,6 +12,7 @@ import type { SourceMessage } from './types'
 const runFailures: Readonly<Record<AutomationFailureReason, string>> = {
   network: '网络中断，任务未完成',
   'insufficient-balance': '余额不足，任务未完成',
+  ...AUTOMATION_QUOTA_FAILURE_MESSAGES,
   'model-unavailable': CHAT_MODEL_UNAVAILABLE_MESSAGE,
   'ai-unavailable': '所选 AI 暂不可用，任务未完成',
   'ai-busy': '所选 AI 繁忙，任务未完成',

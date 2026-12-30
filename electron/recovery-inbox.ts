@@ -113,8 +113,28 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
   const { capture, currentUserId } = createRecoveryAccount(options)
   const fetching = new Map<string, VideoPoll>()
   const flushing = new Map<string, Promise<RecoveryMode>>()
+  const listeners = new Set<(session: RecoverySession, deliveryId: string) => void>()
   let reading: { inbox: string; revision: number; result: Promise<RecoverySnapshot | null> } | undefined
   let media: { inbox: string; revision: number; root: Promise<RecoveryRoot> } | undefined
+
+  function onDelivered(userId: number, notify: (deliveryId: string) => void) {
+    const owner = capture(userId)
+    function listener(session: RecoverySession, deliveryId: string) {
+      if (session.inbox !== owner.inbox || session.revision !== owner.revision) return
+      owner.assertCurrent()
+      notify(deliveryId)
+    }
+    listeners.add(listener)
+    return () => { listeners.delete(listener) }
+  }
+
+  // 续查也会打开早已交付的原件。只报本次真正写完回执的，提醒失败不影响交付。
+  function delivered(session: RecoverySession, before: RecoveryRecord) {
+    if (before.phase === 'delivered') return
+    for (const listener of listeners) {
+      try { listener(session, before.deliveryId) } catch { /* 登录已结束，或提示已关闭。 */ }
+    }
+  }
 
   async function inspectLegacy(
     session: RecoverySession, source: VideoSource, projectId: string | null, assetId: string,
@@ -181,6 +201,7 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
         try {
           const reader = name ? { image: () => readRecoveryImage(oldRoot, userId, name) } : undefined
           await completeDelivery(session, record, await rootFor(session), reader)
+          delivered(session, record)
         } catch {
           review = true
         }
@@ -217,11 +238,12 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
     } else {
       const root = await rootFor(session)
       check()
-      const delivered = await completeDelivery(
+      const result = await completeDelivery(
         { ...session, assertCurrent: check }, record, root,
         task ? { video: (write) => take(task, signal, check, write) } : undefined,
       )
-      assetId = recoveryVideoId(delivered.deliveryId)
+      delivered(session, record)
+      assetId = recoveryVideoId(result.deliveryId)
     }
     check()
     return { taskId, assetId, fileName: assetId + '.mp4', mimeType: 'video/mp4', localUrl: 'xingmang-asset://video/' + assetId }
@@ -396,7 +418,7 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
 
   function captureAuthorization(userId: number) { return capture(userId).assertCurrent }
   return {
-    capture, snapshot, video, resolveVideo, captureAuthorization, takeOver, chooseFirstRoot, mediaRoots,
+    capture, snapshot, video, resolveVideo, captureAuthorization, takeOver, chooseFirstRoot, mediaRoots, onDelivered,
     images: { currentUserId, capture: captureAuthorization, inspect, flush },
   }
 }

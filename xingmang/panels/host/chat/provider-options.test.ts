@@ -73,6 +73,17 @@ describe('provider options', () => {
     expect(findSendBlock({ ...missing, stateLabel: '暂不可用' }, toSelection(missing, emptyChoice, null), [])).toMatch(/ 暂无可用模型$/)
   })
 
+  it.each([
+    ['codex', '当前账号没有可供这个工具使用的模型。', 'Codex 暂无可用模型'],
+    ['claude', '当前账号与这个工具没有共同可用的模型。', '暂无可用模型'],
+    ['dsh', '当前无法确认 DeepSeek 模型的付款分组，请重新选择可用模型。', '付款分组'],
+  ])('keeps the model restriction for %s available to the composer and its reload button', (id, unavailableReason, shown) => {
+    const provider = toComposerProvider(createFakeProvider(id, { availability: 'not-configured', models: [], unavailableReason }))
+    expect(provider.modelReadFailure).toContain(shown)
+    expect(findSendBlock(provider, toSelection(provider, full, null), [])).toBe(provider.modelReadFailure)
+    expect(provider.installable).toBeUndefined()
+  })
+
   it('keeps a failed model lookup distinct from an empty account and a missing tool', () => {
     const reason = '设备当前未连接网络，请先连接网络后重试。'
     const offline = toComposerProvider(createFakeProvider('codex', { availability: 'unavailable', models: [], unavailableReason: reason }))
@@ -80,5 +91,16 @@ describe('provider options', () => {
     expect(findSendBlock(offline, toSelection(offline, full, null), [])).not.toContain('暂无可用模型')
     const empty = toComposerProvider(createFakeProvider('codex', { availability: 'not-configured', models: [] }))
     expect(findSendBlock(empty, toSelection(empty, full, null), [])).toBe('Codex 暂无可用模型')
+  })
+
+  it('keeps known recovery steps on an empty catalog without displaying arbitrary details', () => {
+    function reason(unavailableReason: string) {
+      const provider = toComposerProvider(createFakeProvider('codex', { availability: 'unavailable', models: [], unavailableReason }))
+      return findSendBlock(provider, toSelection(provider, full, null), [])
+    }
+    expect(reason('请在星芒里重新安装 Codex。')).toContain('重新安装 Codex')
+    expect(reason('当前账号的密钥已失效，重新发送后将自动更换新密钥')).toContain('密钥已失效')
+    expect(reason('当前账号的密钥已失效，重新发送后将自动更换新密钥')).not.toContain('重新发送')
+    expect(reason('请在星芒里重新安装 Codex。private')).not.toMatch(/重新安装|private/)
   })
 })

@@ -86,13 +86,19 @@ export default function register({ check, open }) {
     assert.equal(await composer.inputValue(), '写了一半的话')
   })
 
-  check('shortcuts: nothing opens before signing in', async (page) => {
+  check('shortcuts: only local settings open before signing in', async (page) => {
     await openHost(page)
     await page.evaluate(() => window.appsHost.signOut())
     await page.locator('.xm-sidebar').waitFor({ state: 'detached' })
-    for (const key of ['Control+Comma', 'Control+n', 'F1']) await page.keyboard.press(key)
+    for (const key of ['Control+n', 'F1']) await page.keyboard.press(key)
     await page.waitForTimeout(200)
     assert.equal(await page.locator('.xm-sidebar').count(), 0)
     assert.equal(await page.getByRole('dialog').count(), 0)
+    await page.keyboard.press('Control+Comma')
+    await settings(page).getByRole('button', { name: '数据隐私', exact: true }).waitFor()
+    assert.equal(await settings(page).getByRole('button', { name: /账号资料/ }).count(), 0)
+    await page.keyboard.press('Escape')
+    await settings(page).waitFor({ state: 'detached' })
+    assert.equal(await page.locator('.xm-sidebar').count(), 0)
   })
 }

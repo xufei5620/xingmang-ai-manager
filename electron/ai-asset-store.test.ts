@@ -13,10 +13,13 @@ import {
   type AiAssetContextMenuItem,
   type AiAssetNativeOperations,
 } from './ai-asset-store'
+import { encodePng } from './image-upscale'
 import { setRelocatedFolderPolicy } from './relocated-folders'
 import { classifyStorageFailure } from './startup-failure'
 
 const temporaryDirectories: string[] = []
+// Local metadata tests use only a header. A successful download needs the entire stream.
+const downloadPng = encodePng({ width: 20, height: 30, channels: 3, pixels: new Uint8Array(20 * 30 * 3) })
 
 function temporaryDirectory(): string {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-assets-'))
@@ -50,9 +53,26 @@ function webp(width = 6, height = 7): Buffer {
   bytes.writeUInt32LE(22, 4)
   bytes.write('WEBP', 8, 'ascii')
   bytes.write('VP8X', 12, 'ascii')
+  bytes.writeUInt32LE(10, 16)
   bytes.writeUIntLE(width - 1, 24, 3)
   bytes.writeUIntLE(height - 1, 27, 3)
   return bytes
+}
+
+function webpChunk(type: string, data: Buffer): Buffer {
+  const header = Buffer.alloc(8)
+  header.write(type)
+  header.writeUInt32LE(data.length, 4)
+  return Buffer.concat([header, data, Buffer.alloc(data.length % 2)])
+}
+
+function webpWithMetadata(type: string, data: Buffer): Buffer {
+  const file = Buffer.concat([
+    Buffer.from('RIFF    WEBP'), webpChunk('EXIF', Buffer.from('abc')), webpChunk('ICCP', Buffer.alloc(2)),
+    webpChunk(type, data),
+  ])
+  file.writeUInt32LE(file.length - 8, 4)
+  return file
 }
 
 function fixedRandomBytes(): Buffer {
@@ -95,6 +115,28 @@ describe('image inspection', () => {
     expect(inspectAiImage(png())).toMatchObject({ mimeType: 'image/png', width: 2, height: 3 })
     expect(inspectAiImage(jpeg())).toMatchObject({ mimeType: 'image/jpeg', width: 4, height: 5 })
     expect(inspectAiImage(webp())).toMatchObject({ mimeType: 'image/webp', width: 6, height: 7 })
+  })
+
+  it.each([1, 2, 5])('skips %i JPEG fill bytes without consuming the frame marker', (count) => {
+    const image = jpeg(410, 305)
+    const padded = Buffer.concat([image.subarray(0, 2), Buffer.alloc(count, 0xff), image.subarray(2)])
+    expect(inspectAiImage(padded)).toMatchObject({ mimeType: 'image/jpeg', width: 410, height: 305 })
+  })
+
+  it.each([
+    ['VP8X', webp().subarray(20)],
+    ['VP8 ', Buffer.from([0, 0, 0, 0x9d, 1, 0x2a, 6, 0, 7, 0])],
+    ['VP8L', Buffer.from([0x2f, 5, 0x80, 1, 0])],
+  ] as const)('reads %s dimensions after even and odd WebP metadata chunks', (type, data) => {
+    expect(inspectAiImage(webpWithMetadata(type, data))).toMatchObject({ mimeType: 'image/webp', width: 6, height: 7 })
+  })
+
+  it('never reads WebP dimensions outside the declared chunk', () => {
+    const image = webp()
+    image.writeUInt32LE(4, 16)
+    expect(inspectAiImage(image).width).toBeUndefined()
+    image.writeUInt32LE(0xffffffff, 16)
+    expect(inspectAiImage(image).width).toBeUndefined()
   })
 
   it('rejects SVG/HTML and MIME spoofing', () => {
@@ -615,7 +657,7 @@ describe('AiAssetStore remote URL safety', () => {
   })
 
   it('uses the proxy-aware fetch only for the exact xAI image host', async () => {
-    const image = png(20, 30)
+    const image = downloadPng
     const fetchImpl = vi.fn(async () => new Response(image, {
       status: 200, headers: { 'Content-Type': 'image/png' },
     }))
@@ -654,7 +696,7 @@ describe('AiAssetStore remote URL safety', () => {
   })
 
   it('streams a public PNG into the owned output store with manual redirects disabled', async () => {
-    const image = png(20, 30)
+    const image = downloadPng
     const fetchImpl = vi.fn(async () => new Response(image, {
       status: 200,
       headers: { 'Content-Type': 'image/png', 'Content-Length': String(image.length) },
@@ -704,11 +746,68 @@ describe('AiAssetStore remote image retries', () => {
     return promise.then(() => null, (reason: unknown) => reason)
   }
 
+  it.each([
+    ['missing PNG end chunk', () => new Response(downloadPng.subarray(0, -12), imageInit)],
+    ['partial PNG end chunk', () => new Response(downloadPng.subarray(0, -1))],
+    ['short WebP RIFF', () => new Response(webp().subarray(0, -1), { headers: { 'content-type': 'image/webp' } })],
+    ['missing JPEG end marker', () => new Response(jpeg().subarray(0, -2))],
+    ['unlabelled error page', () => new Response(Buffer.from('<html>wait</html>'))],
+    ['binary error page', () => new Response(Buffer.from('wait'), { headers: { 'content-type': 'application/octet-stream' } })],
+    ['missing body', () => new Response(null, { headers: { 'content-length': String(downloadPng.length) } })],
+    ['early EOF', () => new Response(downloadPng, { headers: { 'content-length': String(downloadPng.length + 1) } })],
+  ] as const)('retries the paid link after %s before handing any bytes to the desk', async (_reason, badResponse) => {
+    const fetchImpl = sequenceFetch(badResponse, () => new Response(downloadPng, imageInit))
+    const store = new AiAssetStore({ ...storeOptions(), fetchImpl, downloadRetryDelaysMs: [0] })
+    await expect(store.downloadPaidImage(link)).resolves.toEqual(downloadPng)
+    expect(fetchImpl.mock.calls.map(([url, init]) => [url, init.method])).toEqual([[link, 'GET'], [link, 'GET']])
+  })
+
+  it('reports exhausted WebP downloads without publishing or stashing any partial file', async () => {
+    const options = storeOptions()
+    const keepUnsaved = vi.fn()
+    const fetchImpl = sequenceFetch(() => new Response(webp().subarray(0, -1)))
+    const store = new AiAssetStore({ ...options, fetchImpl, keepUnsaved, downloadRetryDelaysMs: [0, 0] })
+    const error = await failureOf(store.storeRemoteUrl(42, link))
+    expect(describeAiAssetDownloadFailure(error)).toEqual({ attempts: 3, host: 'download.example' })
+    expect(fetchImpl).toHaveBeenCalledTimes(3)
+    expect(keepUnsaved).not.toHaveBeenCalled()
+    expect(fs.existsSync(options.outputRoot)).toBe(false)
+  })
+
+  it('enforces the download deadline even if a partial body ignores the request signal', async () => {
+    const cancel = vi.fn()
+    let fallback: ReturnType<typeof setTimeout> | undefined
+    const fetchImpl = sequenceFetch(() => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(downloadPng.subarray(0, -12))
+        fallback = setTimeout(() => controller.close(), 250)
+      },
+      cancel,
+    }), imageInit))
+    try {
+      const store = new AiAssetStore({ ...storeOptions(), fetchImpl, downloadTimeoutMs: 20, downloadRetryDelaysMs: [] })
+      await expect(store.downloadPaidImage(link)).rejects.toThrow('图片下载超时')
+      expect(cancel).toHaveBeenCalledOnce()
+    } finally {
+      clearTimeout(fallback)
+    }
+  })
+
+  it('accepts complete WebP and JPEG downloads with an opaque or absent content type', async () => {
+    const images = [webpWithMetadata('VP8X', webp().subarray(20)), jpeg()]
+    const fetchImpl = sequenceFetch(
+      () => new Response(images[0], { headers: { 'content-type': 'application/octet-stream' } }),
+      () => new Response(images[1]),
+    )
+    const store = new AiAssetStore({ ...storeOptions(), fetchImpl, downloadRetryDelaysMs: [] })
+    for (const image of images) await expect(store.downloadPaidImage(link)).resolves.toEqual(image)
+  })
+
   it('fetches a paid image link again when it was not live yet, and stores it once it answers', async () => {
     const fetchImpl = sequenceFetch(
       () => new Response(null, { status: 404 }),
       () => new Response(null, { status: 403 }),
-      () => new Response(png(20, 30), imageInit),
+      () => new Response(downloadPng, imageInit),
     )
     const store = new AiAssetStore({ ...storeOptions(), fetchImpl, downloadRetryDelaysMs: [0, 0, 0, 0] })
 
@@ -723,7 +822,7 @@ describe('AiAssetStore remote image retries', () => {
       () => new Response(null, { status: 503 }),
       () => new Response(null, { status: 429 }),
       () => new Response(new ReadableStream<Uint8Array>({ start(controller) { controller.error(new Error('terminated')) } }), imageInit),
-      () => new Response(png(20, 30), imageInit),
+      () => new Response(downloadPng, imageInit),
     )
     let lookups = 0
     const dnsLookup = vi.fn(async () => {
@@ -982,7 +1081,7 @@ describe('AiAssetStore remote image redirects', () => {
       'https://a.example/image.png': () => hop(status, 'https://b.example/image.png'),
       'https://b.example/image.png': () => hop(status, 'https://c.example/image.png'),
       'https://c.example/image.png': () => hop(status, 'https://d.example/image.png'),
-      'https://d.example/image.png': () => new Response(png(20, 30), imageInit),
+      'https://d.example/image.png': () => new Response(downloadPng, imageInit),
     })
     const dnsLookup = vi.fn(async (_hostname: string) => ['93.184.216.34'])
     const store = new AiAssetStore({ ...storeOptions(), fetchImpl, dnsLookup })
@@ -1063,7 +1162,7 @@ describe('AiAssetStore remote image redirects', () => {
   it('resolves a relative redirect target against the hop that sent it', async () => {
     const fetchImpl = chainFetch({
       'https://a.example/v1/image.png': () => hop(302, '/v2/image.png?size=large'),
-      'https://a.example/v2/image.png?size=large': () => new Response(png(20, 30), imageInit),
+      'https://a.example/v2/image.png?size=large': () => new Response(downloadPng, imageInit),
     })
     const store = new AiAssetStore({ ...storeOptions(), fetchImpl })
 
@@ -1097,7 +1196,7 @@ describe('AiAssetStore remote image redirects', () => {
   it('checks a reported URL against the allow-list before comparing it with the hop', async () => {
     const fetchImpl = chainFetch({
       'https://a.example/image.png': () => {
-        const response = new Response(png(20, 30), imageInit)
+        const response = new Response(downloadPng, imageInit)
         Object.defineProperty(response, 'url', { value: 'http://a.example/image.png' })
         return response
       },
@@ -1126,7 +1225,7 @@ describe('AiAssetStore remote image redirects', () => {
     const fetchImpl = chainFetch({
       'https://a.example/image.png': () => hop(302, 'https://b.example/image.png', { url: 'https://a.example/image.png' }),
       'https://b.example/image.png': () => {
-        const response = new Response(png(20, 30), imageInit)
+        const response = new Response(downloadPng, imageInit)
         Object.defineProperty(response, 'url', { value: 'https://b.example/image.png' })
         return response
       },
@@ -1140,10 +1239,10 @@ describe('AiAssetStore remote image redirects', () => {
     const trustedProxyFetchImpl = vi.fn(async (input: string) => (
       input === 'https://imgen.x.ai/result.png'
         ? hop(302, 'https://cdn.example/result.png')
-        : new Response(png(20, 30), imageInit)
+        : new Response(downloadPng, imageInit)
     ))
     const fetchImpl = chainFetch({
-      'https://cdn.example/result.png': () => new Response(png(20, 30), imageInit),
+      'https://cdn.example/result.png': () => new Response(downloadPng, imageInit),
       'https://cdn.example/moved.png': () => hop(302, 'https://IMGEN.X.AI/final.png'),
     })
     const dnsLookup = vi.fn(async (_hostname: string) => ['93.184.216.34'])
@@ -1166,7 +1265,7 @@ describe('AiAssetStore remote image redirects', () => {
     const signed = 'https://oaidalleapiprodscus.blob.core.windows.net/private/org-1/user-2/img-3.png'
       + '?st=2026-10-18T15%3A00%3A00Z&se=2026-10-18T17%3A00%3A00Z&sp=r&sv=2024-08-04&sr=b&sig=abc%2Bdef%2F123%3D'
     const fetchImpl = chainFetch({
-      [signed]: () => new Response(png(20, 30), imageInit),
+      [signed]: () => new Response(downloadPng, imageInit),
       'https://files.relay.example/v1/images/abc': () => hop(302, signed),
     })
 

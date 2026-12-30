@@ -37,6 +37,7 @@
  */
 import { macKeychainUpdateHint } from './mac-keychain-update-copy'
 import { isRollbackInstall, resolveInstallableUpdateOnQuit } from './quit-blocking-tasks'
+import { uiPageNames } from './ui-page-names'
 import type { UpdateSnapshot } from './updater'
 
 /** 电脑这么久没人按键盘、动鼠标才跳框。 */
@@ -56,7 +57,7 @@ export interface InstallPrompt {
   title: string
   message: string
   detail: string
-  /** [稍后再说, 现在安装]。默认和取消都是第一个。 */
+  /** [稍后再说, 安装]。默认和取消都是第一个。 */
   buttons: [string, string]
 }
 
@@ -86,7 +87,7 @@ export function buildInstallPrompt(version: string, platform: NodeJS.Platform, o
     title: '星芒AI管理工具',
     message: options.rollback ? `建议回退的 ${version} 版已下载，是否立即安装？` : `新版 ${version} 已下载，是否立即安装？`,
     detail: `安装时星芒将先关闭，完成后自动打开。${consent}${keychain}如暂不安装，${later}`,
-    buttons: ['稍后再说', '现在安装'],
+    buttons: ['稍后再说', uiPageNames().installPromptAction],
   }
 }
 

@@ -2,7 +2,8 @@ import { useCallback, useEffect, useState } from 'react'
 import type { UiResult } from '../../../../core/common'
 import type { UiStorageUsage, UiToolBackup, UiToolBackupList } from '../../../../core/device-data-contract'
 import type { ToolBackup } from '../../../pages/settings/BackupDialog'
-import { DataPage, type StorageSegment, type StorageUsage } from '../../../pages/settings/DataPage'
+import { DataPage, PrivacyPage, type PrivacyProps, type StorageSegment, type StorageUsage } from '../../../pages/settings/DataPage'
+import { useConfirmProblemNotice } from '../../../app/ProblemReportingNotice'
 import { settingsSections } from '../../../app/settings'
 import { StorageFolderSection } from '../../../pages/storage/StorageFolderSection'
 import type { SettingsActionResult } from '../../../pages/settings/use-settings-action'
@@ -65,12 +66,26 @@ function toActionResult(result: UiResult<unknown, string>): SettingsActionResult
 }
 
 type DataDomains = 'deviceData' | 'settings' | 'storage' | 'diagnostics'
+type DataSettingsProps = HostSettingsProps<DataDomains>
 
-function DataSettings({ domains, readyDomains, platform, openFeatures, openSection, showToast }: HostSettingsProps<DataDomains>) {
+function DataSettings(props: DataSettingsProps) {
+  const { data, retry, change, savingPrivacy } = useSettings(props.domains.settings, props.showToast)
+  const snapshot = data.status === 'ready' ? data.value : null
+  const reportsUnavailable = snapshot?.unavailable.includes('sendErrorReports')
+  const usageUnavailable = snapshot?.unavailable.includes('shareUsageStatistics')
+  useConfirmProblemNotice(props.intent?.kind === 'reporting-notice' && !!snapshot && !reportsUnavailable && !usageUnavailable && savingPrivacy.length === 0)
+  if (!snapshot) return <SettingsState section="privacy" failure={data.status === 'failed' ? data.message : undefined} onRetry={retry} />
+  const { sendErrorReports, shareUsageStatistics } = snapshot.settings
+  const privacy = { sendErrorReports, shareUsageStatistics, savingPrivacy, reportsUnavailable, usageUnavailable, onPrivacyChange: change }
+  // 登录前连读取、订阅备份的组件也不挂载。
+  if (!props.readyDomains.includes('deviceData')) return <PrivacyPage {...privacy} onOpenPolicy={props.openPrivacyPolicy} />
+  return <DeviceDataSettings {...props} privacy={privacy} />
+}
+
+function DeviceDataSettings({ domains, readyDomains, platform, openFeatures, openSection, showToast, privacy }: DataSettingsProps & { privacy: PrivacyProps }) {
   const { deviceData } = domains
   const [showingLogs, setShowingLogs] = useState(false)
   const logsReady = readyDomains.includes('diagnostics') && openFeatures.has('help')
-  const { data: settings, retry: retrySettings, change, savingPrivacy } = useSettings(domains.settings, showToast)
   const loadUsage = useCallback(() => deviceData.getStorageUsage(), [deviceData])
   const loadBackups = useCallback(() => deviceData.listBackups(), [deviceData])
   const usage = useLoaded<UiStorageUsage, string>(loadUsage)
@@ -79,8 +94,6 @@ function DataSettings({ domains, readyDomains, platform, openFeatures, openSecti
 
   useEffect(() => deviceData.subscribe(() => refreshBackups()), [deviceData, refreshBackups])
 
-  if (settings.status !== 'ready') return <SettingsState section="privacy" failure={settings.status === 'failed' ? settings.message : undefined} onRetry={retrySettings} />
-  const { sendErrorReports, shareUsageStatistics } = settings.value.settings
   const now = new Date()
   const listed = backups.data.status === 'ready' ? backups.data.value : null
   const shown = (listed?.backups ?? []).map((entry) => toToolBackup(entry, now))
@@ -130,13 +143,8 @@ function DataSettings({ domains, readyDomains, platform, openFeatures, openSecti
       onRetryBackups={backups.retry}
       lastBackupLabel={shown[0]?.timeLabel}
       backupLimit={listed?.limit ?? 0}
-      sendErrorReports={sendErrorReports}
-      shareUsageStatistics={shareUsageStatistics}
-      savingPrivacy={savingPrivacy}
-      reportsUnavailable={settings.value.unavailable.includes('sendErrorReports')}
-      usageUnavailable={settings.value.unavailable.includes('shareUsageStatistics')}
+      {...privacy}
       onCleanUp={cleanUp}
-      onPrivacyChange={change}
       onOpenLogs={openLogs}
       backupHandlers={{ onRestore: restore, onBackUpNow: async () => toActionResult(await settle(() => deviceData.createBackup())) }}
     />
@@ -157,4 +165,4 @@ function DataSettings({ domains, readyDomains, platform, openFeatures, openSecti
   )
 }
 
-export const dataSettings = defineSettingsPage<DataDomains>({ section: 'privacy', requires: ['deviceData', 'settings'], Page: DataSettings })
+export const dataSettings = defineSettingsPage<DataDomains>({ section: 'privacy', requires: ['settings'], worksSignedOut: true, Page: DataSettings })

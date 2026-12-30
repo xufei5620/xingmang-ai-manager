@@ -3,7 +3,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore } from './app-settings'
+import { buildCodexRelayDotenv, stripCodexRelayDotenv } from './codex-relay-dotenv'
 import { trustedCommandEnvironment } from './command-runner'
+import { buildMacosTerminalScript } from './macos-platform'
 import {
   createProviderLaunchService,
   interactiveTerminalEnvironment,
@@ -22,6 +24,7 @@ import type { WindowsMachinePaths } from './windows-machine-paths'
 const temporaryDirectories: string[] = []
 
 afterEach(() => {
+  vi.unstubAllEnvs()
   vi.restoreAllMocks()
   for (const directory of temporaryDirectories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
@@ -37,7 +40,7 @@ const desktopMissing: DesktopAppStatus = {
 }
 
 function createService(options: SystemServiceOptions = {}, inspectCodexDesktop: () => Promise<DesktopAppStatus> = async () => desktopMissing) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-provider-launch-service-'))
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-provider-launch-service-')))
   temporaryDirectories.push(root)
   const workspace = path.join(root, 'project')
   fs.mkdirSync(workspace)
@@ -63,6 +66,52 @@ function createService(options: SystemServiceOptions = {}, inspectCodexDesktop: 
 }
 
 describe('provider launch service', () => {
+  it('keeps shell-only proxy exclusions when Codex loads an existing desktop dotenv on Mac', async () => {
+    for (const key of Object.keys(process.env)) if (key.toUpperCase() === 'NO_PROXY') vi.stubEnv(key, undefined)
+    vi.stubEnv('NO_PROXY', 'app.example')
+    const terminal = vi.fn<NonNullable<SystemServiceOptions['launchMacosTerminal']>>(async () => undefined)
+    const { service, workspace, root, inspectCliTool } = createService({
+      platform: 'darwin',
+      launchMacosTerminal: terminal,
+      resolveCliCommand: async () => ({ executable: process.execPath, argv: [] }),
+      inspectProviderConfig: () => ({
+        baseUrl: 'https://xm.solov.cc/v1', actualBaseUrl: 'https://xm.solov.cc/v1',
+        exists: true, hasApiKey: false, matchesRelay: true, apiKey: '', model: 'fixture',
+        dataDirectory: '', dataDirectoryExists: true, files: [], updatedAt: null,
+      }),
+      relayReachableDirectly: async () => true,
+    })
+    inspectCliTool.mockResolvedValue({
+      status: { ...absent, installed: true },
+      installation: {
+        commandPath: process.execPath, installDirectory: path.dirname(process.execPath),
+        packageRoot: null, npmPrefix: null, source: 'native',
+      },
+    })
+    const file = path.join(root, 'codex', '.env')
+    const own = '# 我的设置\r\nMINE=1'
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, buildCodexRelayDotenv(own, 'old.example') ?? '')
+
+    await service.launchProvider('codex', workspace)
+
+    const plan = terminal.mock.calls[0][0]
+    expect(plan.noProxyHosts).toEqual(['xm.solov.cc'])
+    const script = buildMacosTerminalScript({
+      ...plan, launcherPath: path.join(root, 'launch.zsh'), env: { HOME: root, PATH: '/usr/bin' },
+    })
+    const content = fs.readFileSync(file, 'utf8')
+    expect(stripCodexRelayDotenv(content)).toBe(own)
+    expect(content).not.toContain('old.example')
+    // 从程序坞打开的星芒只知道 app.example。终端读完登录配置才有下面这两项，Codex 读 .env 时再展开。
+    const values = [...content.matchAll(/^(NO_PROXY|no_proxy)='([^']*)'(.*)$/gm)]
+      .map(([, key, literal, suffix]) => [key, literal + suffix.replace('${XINGMANG_CODEX_SHELL_NO_PROXY}', ',shell.test,*.lan')])
+    const expected = 'app.example,xm.solov.cc,127.0.0.1,localhost,::1,shell.test,*.lan'
+    expect(values).toEqual([['NO_PROXY', expected], ['no_proxy', expected]])
+    expect(script).toContain('export XINGMANG_CODEX_SHELL_NO_PROXY="${NO_PROXY:+,$NO_PROXY}${no_proxy:+,$no_proxy}"')
+    expect(script.indexOf('export XINGMANG_CODEX_SHELL_NO_PROXY=')).toBeLessThan(script.indexOf('export NO_PROXY='))
+  })
+
   it('checks the clicked project after queueing, before trusting or preparing its folder', async () => {
     const { context, service, workspace, inspectCliTool } = createService()
     let release!: () => void

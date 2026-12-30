@@ -41,6 +41,8 @@ export const maxBirdsOnBranch = 8
 
 const weekdayNames = ['一', '二', '三', '四', '五', '六', '日'] as const
 const failedReasons = new Set(['insufficient-balance', 'subscription-limit', 'failed-repeatedly', 'ai-unavailable', 'folder-unavailable', 'result-unknown'])
+// 这些暂停保留了当前运行，继续时仍要用原来的材料。
+const retainedRunReasons = new Set(['insufficient-balance', 'subscription-limit', 'ai-unavailable', 'result-unknown', 'ran-too-long'])
 
 export function resolveTone(bot: Pick<CompanionSummary, 'state' | 'stopReason' | 'needsCustomer'>): BotTone {
   if (bot.state === 'running' || bot.state === 'queued') return 'running'
@@ -70,8 +72,21 @@ export interface HeaderActions {
   readonly resume: boolean
 }
 
-export function resolveHeaderActions(bot: Pick<CompanionSummary, 'state' | 'schedulePaused' | 'stopReason' | 'needsCustomer' | 'newFiles'>): HeaderActions {
-  if (bot.state === 'setup-required' || bot.state === 'save-pending') return { run: false, pause: false, resume: false }
+function hasPendingSheet(bot: CompanionDetail): boolean {
+  return bot.result?.kind === 'custom' && bot.result.outputFiles.some((file) => file.unsaved)
+}
+
+export function canChangeFolder(bot: CompanionDetail): boolean {
+  if (bot.kind === 'news' || bot.state === 'running' || bot.state === 'queued') return false
+  if (bot.question || bot.state === 'awaiting-answer' || bot.state === 'awaiting-confirmation') return false
+  if (bot.state === 'save-pending' || hasPendingSheet(bot)) return false
+  if (bot.kind === 'custom' && (!bot.folder || (bot.stopReason && retainedRunReasons.has(bot.stopReason)))) return false
+  const { result } = bot
+  return result?.kind !== 'tidy' || result.phase === 'moved' || result.phase === 'restored'
+}
+
+export function resolveHeaderActions(bot: CompanionDetail): HeaderActions {
+  if (hasPendingSheet(bot) || bot.state === 'setup-required' || bot.state === 'save-pending') return { run: false, pause: false, resume: false }
   if (bot.schedulePaused || (bot.state === 'paused' && (bot.stopReason === null || bot.stopReason === 'customer'))) return { run: false, pause: false, resume: true }
   const tone = resolveTone(bot)
   if (tone === 'failed') return { run: false, pause: false, resume: false }
@@ -165,7 +180,7 @@ export function readRunDate(run: CompanionRunRecord | null): Date | null {
   return value ? new Date(value) : null
 }
 
-export type NoticeAction = 'continue' | 'stop' | 'abandon' | 'recharge' | 'change-ai' | 'allow-files' | 'ignore-files' | 'add-source'
+export type NoticeAction = 'continue' | 'stop' | 'abandon' | 'recharge' | 'change-ai' | 'change-folder' | 'allow-files' | 'ignore-files' | 'add-source'
 
 export interface BotNotice {
   readonly tone: 'plain' | 'soft' | 'failed'
@@ -186,8 +201,19 @@ function withDetail(detail: string | null, rest: string): string {
 /** 页面最上面那一条：为什么停了，客户能做什么。正常时没有。 */
 export function resolveNotice(bot: CompanionDetail): BotNotice | null {
   const { currentRun, progress, stopDetail } = bot
+  if (hasPendingSheet(bot)) {
+    return {
+      tone: 'failed', icon: 'folder', title: stopDetail ?? '表格未保存',
+      detail: '结果已保留。点「保存并打开表格」可另选位置，无需再次生成。保存前不会自动运行。',
+      actions: [], primary: false,
+    }
+  }
   if (bot.state === 'running' && bot.history[0]?.outcome === 'skipped-still-running') {
     return { tone: 'soft', icon: 'hourglass', title: '上次任务仍在运行，本次已跳过', detail: null, actions: ['stop'], primary: false }
+  }
+  if (bot.kind === 'custom' && bot.state === 'setup-required') {
+    const detail = bot.folder?.allowed ? '请在「权限」里重新勾选文件并保存，保存前不会运行。' : '请先在「权限」里允许访问文件夹，再重新勾选文件。'
+    return { tone: 'soft', icon: 'folder', title: '请选择要读取的文件', detail, actions: [], primary: false }
   }
   switch (bot.stopReason) {
     case 'insufficient-balance':
@@ -204,7 +230,11 @@ export function resolveNotice(bot: CompanionDetail): BotNotice | null {
         detail: `已暂停，${keptResults}`, actions: ['change-ai', 'continue'], primary: true,
       }
     case 'folder-unavailable':
-      return { tone: 'failed', icon: 'folder', title: bot.folder ? `找不到“${bot.folder.displayName}”，已暂停` : '找不到文件夹，已暂停', detail: '文件夹可能已移动或改名，也可能是移动硬盘没有连接。', actions: ['continue'], primary: true }
+      return {
+        tone: 'failed', icon: 'folder', title: bot.folder ? `找不到“${bot.folder.displayName}”，已暂停` : '找不到文件夹，已暂停',
+        detail: '文件夹可能已移动或改名，也可能是移动硬盘没有连接。',
+        actions: canChangeFolder(bot) ? ['continue', 'change-folder'] : ['continue'], primary: true,
+      }
     case 'result-unknown':
       return { tone: 'soft', icon: 'hourglass', title: '没有收到 AI 的回复，已暂停', detail: '上一次请求可能已经扣费，继续会再请求一次。', actions: ['continue', 'abandon'], primary: false }
     case 'customer':

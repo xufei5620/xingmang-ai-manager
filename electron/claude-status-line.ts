@@ -78,6 +78,17 @@ export function claudeStatusLineSetting(command: string): ClaudeStatusLineSettin
   return { type: 'command', command }
 }
 
+/** 卸载前只收回原样的两项。比如客户加过 padding 或接了自己的命令，整段留给他。 */
+export function removeMacClaudeStatusLine(settings: Record<string, unknown>): boolean {
+  const target = managedClaudeStatusLineTarget(settings)
+  if (!target || !path.posix.isAbsolute(target.nodeExecutable) || path.posix.basename(target.nodeExecutable) !== 'node') return false
+  if (!target.scriptPath.endsWith('/' + CLAUDE_STATUS_LINE_SCRIPT_RELATIVE.join('/'))) return false
+  const line = settings.statusLine as ClaudeStatusLineSetting
+  if (Object.keys(line).length !== 2 || line.command !== buildClaudeStatusLineCommand(target.nodeExecutable, target.scriptPath)) return false
+  delete settings.statusLine
+  return true
+}
+
 /**
  * 用户自己设过 statusLine 就整段不动——那是他对终端长什么样的明确表达，往里塞我们的
  * 命令会直接把他的状态行顶掉。只有「没设过」和「设的就是我们这条」两种情况才写。

@@ -120,6 +120,8 @@ export interface CompanionSummary {
   readonly needsCustomer: boolean
   /** 待处理那一行的话，例如“将 40 个文件整理到 5 个文件夹”。不用客户处理时是 null。 */
   readonly attentionText: string | null
+  /** 待保存的表格和新文件可能同时存在。只有本次明确询问新文件时，总览才能给出授权按钮。 */
+  readonly attentionKind?: 'save-output' | 'new-files'
   /** 勾选以后才出现的文件。没点允许之前不读内容、不发给 AI，本次照旧按已选的跑。 */
   readonly newFiles: readonly CompanionSourceFile[]
   /** 单选且不超过三项时，列表和桌面通知上能直接答；这样答的只算这一次。 */
@@ -155,7 +157,7 @@ export type CompanionResultBlock =
 export interface CompanionCustomResult {
   readonly kind: 'custom'
   readonly blocks: readonly CompanionResultBlock[]
-  readonly outputFiles: readonly { readonly fileId: string; readonly name: string }[]
+  readonly outputFiles: readonly { readonly fileId: string; readonly name: string; readonly unsaved?: true }[]
   readonly printable: boolean
 }
 
@@ -217,6 +219,8 @@ export interface CompanionDetail extends CompanionSummary {
   readonly aiOptions: readonly CompanionAiOption[]
   readonly folder: CompanionFolder | null
   readonly files: readonly CompanionSourceFile[]
+  /** 自定义 Bot 的文件夹已授权时，只有清点成功的空列表才表示没有文件。 */
+  readonly fileScan?: 'pending' | 'failed' | 'ready'
   readonly webAllowed: boolean
   /** 只有自己建的用；资讯的来源在 news 里。 */
   readonly sites: readonly CompanionSite[]
@@ -245,6 +249,9 @@ export interface CompanionDetail extends CompanionSummary {
 
 export interface CompanionOverview {
   readonly sessionRevision: number
+  /** 只传数量。来自更高版本的单独计数，不算进 unreadable。 */
+  readonly unreadable?: number
+  readonly newerVersion?: number
   readonly companions: readonly CompanionSummary[]
   readonly needsCustomerCount: number
   readonly recentRuns: readonly CompanionRunRecord[]
@@ -347,6 +354,10 @@ export interface CompanionDomainService {
   discardDraft(input: { readonly draftId: string }): Reply<null | { readonly useSavedRequest: true }>
 
   updateSettings(input: Target & {
+    /** 由主进程打开系统选择框。换过文件夹后，原来勾选的同名文件不再算数。 */
+    readonly chooseFolder?: true
+    readonly folderId?: string
+    readonly selectedFileIds?: readonly string[]
     readonly schedule?: CompanionSchedule
     readonly scheduleEnabled?: boolean
     readonly ai?: CompanionAiFamily

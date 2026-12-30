@@ -33,17 +33,19 @@ export interface SettingsChange {
   readonly schedule?: CompanionSchedule
   readonly scheduleEnabled?: boolean
   readonly ai?: CompanionAiFamily
+  readonly chooseFolder?: true
+  readonly folderId?: string
+  readonly selectedFileIds?: ReadonlyArray<string>
   readonly folderAllowed?: boolean
   readonly webAllowed?: boolean
   readonly removeSiteId?: string
   readonly addSite?: string
 }
 
-export interface DraftChange extends Omit<SettingsChange, 'scheduleEnabled'> {
+export interface DraftChange extends Omit<SettingsChange, 'scheduleEnabled' | 'chooseFolder' | 'folderId'> {
   readonly name?: string
   readonly avatar?: CompanionAvatar
   readonly description?: string
-  readonly selectedFileIds?: ReadonlyArray<string>
 }
 
 export interface NewsChange {
@@ -106,7 +108,7 @@ export interface BotsActions {
   onSaveMemory(companionId: string, text: string, memoryId?: string): ActionResult
   onRemoveMemory(companionId: string, memoryId: string): ActionResult
   onAnswer(companionId: string, requestId: string, answer: QuestionAnswer): ActionResult
-  onDecideNewFiles(companionId: string, decision: 'allow' | 'ignore'): ActionResult
+  onDecideNewFiles(bot: Pick<CompanionDetail, 'companionId' | 'newFiles'>, decision: 'allow' | 'ignore'): ActionResult
   onOpenOutput(companionId: string, fileId?: string): ActionResult
   onPrint(companionId: string, runId: string): ActionResult
 

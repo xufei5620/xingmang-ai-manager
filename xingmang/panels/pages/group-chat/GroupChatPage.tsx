@@ -33,10 +33,10 @@ import {
 } from './group-chat-state'
 import { GroupChatColumn } from './GroupChatColumn'
 import { GroupChatRounds, type ReadingPosition } from './GroupChatRounds'
-import { AdoptDialog, ConfirmUndoDialog, DeleteDialog, KeepDialog, UndoDialog } from './GroupChatDialogs'
+import { AdoptDialog, ConfirmUndoDialog, DeleteDialog, KeepDialog, ReplaceVersionDialog, UndoDialog } from './GroupChatDialogs'
 import { MemberPrompt } from './MemberPrompt'
 import { NewGroupChat } from './NewGroupChat'
-import type { GroupChatDevice, GroupChatPageProps, GroupChatPicture } from './types'
+import type { GroupChatDevice, GroupChatFollowUp, GroupChatPageProps, GroupChatPicture } from './types'
 import { VersionCard, type VersionCardLayout } from './VersionCard'
 import { formatFileSize } from '../conversation/format'
 
@@ -120,6 +120,7 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
   // 主程序切版还会改变下次继续时用的工作文件。没做完时，翻看旧版只影响预览和明确选中的那次采用。
   const [previews, setPreviews] = useState<ReadonlyMap<string, { round: number; version: number }>>(() => new Map())
   const [keepingId, setKeepingId] = useState<string | null>(null)
+  const [replacement, setReplacement] = useState<{ versions: string[]; followUp: GroupChatFollowUp } | null>(null)
   const adoptButton = useRef<HTMLButtonElement | null>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const showsRounds = group.presentation === 'answers' || (content === 'rounds' && group.rounds.length > 1)
@@ -155,6 +156,16 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
     document.addEventListener('keydown', closeOnEscape)
     return () => document.removeEventListener('keydown', closeOnEscape)
   }, [onZoom, zoomed])
+
+  function sendFollowUp(followUp: GroupChatFollowUp) {
+    const changes = group.members.flatMap(({ providerId, displayName, currentVersion, replacePreviewId }) =>
+      replacePreviewId && followUp.providerIds.includes(providerId) ? [{ id: replacePreviewId, label: `${displayName} 的第 ${currentVersion} 版` }] : [])
+    if (changes.length === 0) return props.onFollowUp(groupId, followUp)
+    setReplacement({
+      versions: changes.map(({ label }) => label),
+      followUp: { ...followUp, replacePreviewIds: changes.map(({ id }) => id) },
+    })
+  }
 
   function adopt(member: GroupChatMemberView, button: HTMLButtonElement) {
     const version = currentVersionOf(member)
@@ -224,6 +235,7 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
         onOpenFile={(path) => version && props.onOpenVersionFile(groupId, version, path)}
         onStop={() => props.onStop(groupId, member.providerId)}
         onResume={() => resume(providerId)}
+        onRecharge={props.onRecharge}
         onShowRequest={() => {
           // 要答的那张卡片在下面，全屏时被盖着点不到，先退出来。
           onZoom(null)
@@ -234,7 +246,7 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
     )
   }
 
-  const roundList = <GroupChatRounds group={group} covered={covered} positions={positions} answersOf={props.answersOf} onCopy={props.onCopy} onStop={(providerId) => props.onStop(groupId, providerId)} onResume={resume} onShowRequest={setPromptId} />
+  const roundList = <GroupChatRounds group={group} covered={covered} positions={positions} answersOf={props.answersOf} onCopy={props.onCopy} onStop={(providerId) => props.onStop(groupId, providerId)} onResume={resume} onRecharge={props.onRecharge} onShowRequest={setPromptId} />
 
   if (isPreparing(group)) return <PreparingGroup group={group} inspection={props.inspection} onCancel={() => props.onCancelStart(groupId)} />
 
@@ -275,7 +287,7 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
               inputRef={input}
               tuning={props.tuning}
               busy={props.busy}
-              onSend={(followUp) => props.onFollowUp(groupId, followUp)}
+              onSend={sendFollowUp}
               onStopAll={() => props.onStop(groupId)}
               onUpload={() => props.onUpload(groupId)}
               onPasteFiles={() => props.onPasteFiles(groupId)}
@@ -284,6 +296,12 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
           )}
       </div>
       {zoomed && drawCard(zoomed, 'zoomed')}
+      {replacement && replacement.followUp.text === followUpDraft.text && replacement.followUp.attachments === followUpDraft.attachments && (
+        <ReplaceVersionDialog versions={replacement.versions} busy={props.busy} onClose={() => setReplacement(null)} onConfirm={() => {
+          setReplacement(null)
+          props.onFollowUp(groupId, replacement.followUp)
+        }} />
+      )}
       {keeping && keepingId !== null && <KeepDialog fileCount={keeping.files.length} busy={props.busy} onKeep={() => { setKeepingId(null); props.onKeepAsIs(groupId, keepingId) }} onClose={() => setKeepingId(null)} />}
       {destination && (
         <Popover compact anchor={adoptButton} width={316} label="保存到" onClose={() => setDestination(null)}>
@@ -357,7 +375,7 @@ export function GroupChatPage(props: GroupChatPageProps) {
       </div>
       {dialog?.kind === 'adopt' && <AdoptDialog key={dialog.preview.previewId} preview={dialog.preview} group={groups.find(({ groupId }) => groupId === dialog.preview.groupId)} writePercent={groups.find(({ groupId }) => groupId === dialog.preview.groupId)?.writePercent} replacesMissingFolder={groups.some(({ groupId, folder }) => groupId === dialog.preview.groupId && folder.missing)} members={props.members} busy={props.busy} onAdopt={props.onAdopt} onClose={props.onDialogClose} />}
       {dialog?.kind === 'confirm-undo' && <ConfirmUndoDialog key={dialog.preview.previewId} title={dialog.title} preview={dialog.preview} busy={props.busy} onConfirm={props.onConfirmUndo} onClose={props.onDialogClose} />}
-      {dialog?.kind === 'undo' && <UndoDialog restored={dialog.restored} kept={dialog.kept} blocked={dialog.blocked} busy={props.busy} onRetry={() => props.onUndo(dialog.groupId, dialog.notice)} onOpenFile={props.onOpenProjectFile} onClose={props.onDialogClose} />}
+      {dialog?.kind === 'undo' && <UndoDialog restored={dialog.restored} summary={dialog.summary} kept={dialog.kept} blocked={dialog.blocked} busy={props.busy} onRetry={() => props.onUndo(dialog.groupId, dialog.notice)} onOpenFile={props.onOpenProjectFile} onClose={props.onDialogClose} />}
       {dialog?.kind === 'delete' && <DeleteDialog title={dialog.title} preview={dialog.preview} members={props.members} busy={props.busy} onDelete={() => props.onDelete(dialog.preview.groupId)} onClose={props.onDialogClose} />}
     </AppLayout>
   )

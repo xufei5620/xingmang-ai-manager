@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createMacCodexSettings } from './agents/codex-settings'
 import { AppSettingsStore, type RelayToolRouteStatus } from './app-settings'
 import type { ProviderId } from './catalog'
 import { inspectProviderConfig, providerConfigPaths, saveProviderConfig } from './config-files'
@@ -34,6 +35,7 @@ interface Timer {
 }
 
 async function fixture(options: {
+  platform?: NodeJS.Platform
   providers?: ProviderId[]
   owned?: boolean
   mode?: 'targeted' | 'merge'
@@ -44,7 +46,7 @@ async function fixture(options: {
   /** xm 三线路：line 是工具线路，管理工具自己走的应用线路另给（appLine）。 */
   appLine?: RelayEndpointId
 } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-tool-route-'))
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-tool-route-')))
   temporaryDirectories.push(root)
   const roots = { userHome: path.join(root, 'home'), codexHome: path.join(root, 'codex') }
   const ownership = new ToolConfigOwnershipStore(path.join(root, 'tool-config-ownership'))
@@ -69,6 +71,7 @@ async function fixture(options: {
   const report = options.report ?? { running: [], unknown: [], codexDesktopRunning: false, canRestartCodexDesktop: false }
   const inspectRunning = vi.fn(async (_providers: readonly ProviderId[]) => report)
   const service = createSystemService(new AppSettingsStore(path.join(root, 'settings.json'), root), {
+    platform: options.platform,
     managerDataDirectory: root,
     providerRoots: roots,
     getExternalClientAccountId: () => account.current,
@@ -117,6 +120,26 @@ async function fixture(options: {
 }
 
 describe('tool route follow', () => {
+  it.each(['targeted', 'merge'] as const)('recognizes a Mac window from before a background %s rewrite without opening the agents page', async mode => {
+    const f = await fixture({ platform: 'darwin', mode })
+    f.service.bindToolRouteAccount?.({ backup: async () => {} })
+    const launched = Date.now() - 1000
+    expect(await f.follow({ reason: 'route-changed' })).toEqual({ rewritten: ['codex'] })
+    const check = createMacCodexSettings(f.root, f.roots)
+    expect(await check(launched)).toBe('outdated')
+    expect(await check('stopped')).toBe('current')
+  })
+
+  it('observes an automatic Mac credential update without a page subscription', async () => {
+    const f = await fixture({ platform: 'darwin' })
+    f.line.current = 'primary'
+    const launched = Date.now() - 1000
+    await f.service.saveConfig({
+      provider: 'codex', apiKey: 'fixture-new-account', model: 'fixture-model', mode: 'merge',
+    }, false, undefined, { source: 'account', automatic: true })
+    expect(await createMacCodexSettings(f.root, f.roots)(launched)).toBe('outdated')
+  })
+
   it('leaves the retired Gemini CLI on the line it was last written with', async () => {
     const f = await fixture({ providers: ['gemini'] })
     const before = f.read('gemini')

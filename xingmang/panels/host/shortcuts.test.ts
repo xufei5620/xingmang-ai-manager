@@ -47,8 +47,20 @@ describe('page shortcuts of the 1.0 host', () => {
     expect(run(press('n', { ctrlKey: true, defaultPrevented: true }))).toEqual([])
   })
 
-  it('never gets past the sign-in page', () => {
-    for (const state of [{ phase: 'starting' }, { phase: 'signed-out' }, { signingIn: true }] as const) {
+  it('opens only device settings from the sign-in page', () => {
+    const state = { phase: 'signed-out' } as const
+    for (const platform of ['windows', 'linux'] as const) {
+      expect(run(press(',', { ctrlKey: true }), { ...state, platform })).toEqual(['settings'])
+      expect(run(press('n', { ctrlKey: true }), { ...state, platform })).toEqual([])
+      expect(run(press('F1'), { ...state, platform })).toEqual([])
+    }
+    expect(run(press(',', { metaKey: true }), { ...state, platform: 'macos' })).toEqual([])
+    expect(run(press(',', { ctrlKey: true }), state, true)).toEqual([])
+    expect(run(press(',', { ctrlKey: true, repeat: true }), state)).toEqual([])
+  })
+
+  it('blocks shortcuts during startup and when adding another account', () => {
+    for (const state of [{ phase: 'starting' }, { signingIn: true }] as const) {
       for (const event of [press(',', { ctrlKey: true }), press('n', { ctrlKey: true }), press('F1')]) expect(run(event, state)).toEqual([])
     }
     // 登录还在恢复时菜单点得动，由打开的那一步说“正在恢复登录”。

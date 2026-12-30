@@ -74,7 +74,9 @@ export interface PendingAttachment {
 }
 
 /** `model`、`permission` 是还差一样没选，选好才能发。`unconfirmed` 是交出去以后没等到回音：可能已经发了、也扣了钱，不给改，只能去核对。 */
-export type SendFailure = 'balance' | 'model' | 'permission' | 'skill' | 'configuration' | 'service' | 'network' | 'unconfirmed'
+export type SendFailure =
+  | 'balance' | 'model' | 'permission' | 'skill' | 'service' | 'network' | 'unconfirmed'
+  | 'allowance' | 'subscription' | 'model-temporary' | 'configuration'
 
 export interface PendingMessageView {
   text: string

@@ -28,7 +28,7 @@ export interface StopProgress {
   installPercent?: number
 }
 
-interface TranscriptProviderInfo {
+export interface TranscriptProviderInfo extends Pick<StopCause, 'canChangeModel' | 'canCompact'> {
   providerName: string
   providerLogo: ProviderLogoName
   modelName?: string
@@ -41,7 +41,7 @@ interface StopCardProps extends StopProgress {
 }
 
 function noticeFor(cause: StopCause, { rechargedBalanceLabel, installPercent }: StopProgress): StopNotice {
-  if (rechargedBalanceLabel !== undefined && (cause.code === 'INSUFFICIENT_BALANCE' || cause.reason === 'insufficient-balance')) {
+  if (rechargedBalanceLabel !== undefined && (cause.code ? cause.code === 'INSUFFICIENT_BALANCE' : cause.reason === 'insufficient-balance')) {
     const notice = describeRecharged(rechargedBalanceLabel, cause.hasProgress)
     return cause.requestSent && !cause.hasProgress ? { ...notice, detail: '重试可能再次扣费' } : notice
   }
@@ -170,7 +170,7 @@ function TurnContent(props: TurnViewProps) {
           {stop && !(unanswered && latest && stop.byCustomer) && (stop.byCustomer
             ? <Stopped stop={stop} latest={latest} turnId={turnId} onAction={actions.onNoticeAction} />
             : latest
-              ? <StopCard cause={{ ...stop, requestSent: stop.requestSent || lastStop?.lastStopRequestSent, providerName, modelName: props.modelName }} turnId={turnId} onAction={actions.onNoticeAction} rechargedBalanceLabel={props.rechargedBalanceLabel} installPercent={props.installPercent} />
+              ? <StopCard cause={{ ...stop, requestSent: stop.requestSent || lastStop?.lastStopRequestSent, providerName, modelName: props.modelName, canChangeModel: props.canChangeModel, canCompact: props.canCompact }} turnId={turnId} onAction={actions.onNoticeAction} rechargedBalanceLabel={props.rechargedBalanceLabel} installPercent={props.installPercent} />
               : <div className="conversation-stopped"><span>{describeStop({ ...stop, providerName, modelName: props.modelName }).title}</span></div>)}
           {turn.finishedAt && (
             <div className="conversation-reply-footer">

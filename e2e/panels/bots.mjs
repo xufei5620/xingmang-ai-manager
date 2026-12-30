@@ -55,7 +55,8 @@ function installSetupHost() {
   let discarded = false
   let request = null
   const overview = () => ({
-    sessionRevision: 1, companions: bot && bot.state !== 'setup-required' ? [bot] : [],
+    sessionRevision: 1, companions: bot && (bot.kind === 'custom' || bot.state !== 'setup-required') ? [bot] : [],
+    ...(location.search === '?bots-host=archives' && { unreadable: 2, newerVersion: 1 }),
     needsCustomerCount: 0, recentRuns: [], suggestedKinds: ['news', 'tidy'].filter((kind) => kind !== bot?.kind), runsWithoutOpening: false,
   })
   function save(change) {
@@ -74,6 +75,20 @@ function installSetupHost() {
         const { reviewDraft, newsBot } = await import('/xingmang/panels/fixtures/bots.ts')
         if (location.search === '?bots-host=review-with-bot') bot = newsBot
         return ok({ ...overview(), draft: { ...reviewDraft, failedAt: 'trying', stopReason: 'insufficient-balance', failureMessage: '余额不足' } })
+      }
+      if (['?bots-host=unsaved', '?bots-host=both'].includes(location.search) && !bot) {
+        const { salesDoneBot: sales, salesNewFilesBot } = await import('/xingmang/panels/fixtures/bots.ts')
+        bot = {
+          ...sales, nextRunAt: null, stopDetail: '文件未保存：磁盘空间不足',
+          ...(location.search === '?bots-host=both' && {
+            statusLabel: '文件待保存', attentionText: '表格尚未保存，请选择保存位置', attentionKind: 'save-output',
+            needsCustomer: true, newFiles: salesNewFilesBot.newFiles,
+          }),
+          result: { ...sales.result, outputFiles: [{ ...sales.result.outputFiles[0], unsaved: true }] },
+        }
+      }
+      if (location.search === '?bots-host=restored' && !bot) {
+        bot = (await import('/xingmang/panels/fixtures/bots.ts')).tidyRestoredBot
       }
       if (location.search === '?bots-host=saved' && !bot && !removed) bot = (await import('/xingmang/panels/fixtures/bots.ts')).newsBot
       if (location.search === '?bots-host=save-answer' && !bot) {
@@ -103,14 +118,29 @@ function installSetupHost() {
       return save({ ...(kind === 'news' ? { ...newsSetupBot, news } : tidySetupBot), memories: [], scheduleEnabled: false, nextRunAt: null })
     }),
     chooseTidyFolder: record('chooseTidyFolder', ({ place }) => save({
-      state: 'idle', folder: { folderId: place, displayName: place === 'other' ? '旧照片' : '下载', allowed: true }, tidyFileCount: place === 'other' ? 17 : 42,
+      state: 'idle', result: null, folder: { folderId: place, displayName: place === 'other' ? '旧照片' : '下载', allowed: true }, tidyFileCount: place === 'other' ? 17 : 42,
     })),
     updateNewsSettings: record('updateNewsSettings', ({ topics, addSite }) => {
       const sites = addSite ? [{ siteId: 'source', name: '陶艺周报', address: addSite }] : bot.news.sites
       const news = { ...bot.news, topics: topics ?? bot.news.topics, sites }
       return save({ news, state: news.topics.length && sites.length ? 'idle' : 'setup-required' })
     }),
-    updateSettings: record('updateSettings', ({ scheduleEnabled }) => save({ scheduleEnabled, scheduleNeedsConfirmation: false, nextRunAt: scheduleEnabled ? '2027-02-28T08:00:00' : null })),
+    openOutput: record('openOutput', async () => {
+      const { salesDoneBot, salesNewFilesBot } = await import('/xingmang/panels/fixtures/bots.ts')
+      bot = location.search === '?bots-host=both' ? { ...salesNewFilesBot, attentionKind: 'new-files' } : salesDoneBot
+      for (const listener of listeners) listener({ type: 'companion-changed', sessionRevision: 1, detail: bot })
+      for (const listener of listeners) listener({ type: 'overview-changed', sessionRevision: 1, overview: overview() })
+      return ok(null)
+    }),
+    decideNewFiles: record('decideNewFiles', () => save({ needsCustomer: false, newFiles: [], attentionText: null })),
+    updateSettings: record('updateSettings', ({ chooseFolder, selectedFileIds, scheduleEnabled }) => {
+      if (chooseFolder) return save({
+        state: 'setup-required', folder: { folderId: 'fresh', displayName: '新店', allowed: true },
+        files: [{ ...bot.files[0], fileId: 'first', selected: false }], nextRunAt: null,
+      })
+      if (selectedFileIds) return save({ state: 'idle', files: bot.files.map((file) => ({ ...file, selected: selectedFileIds.includes(file.fileId) })) })
+      return save({ scheduleEnabled, scheduleNeedsConfirmation: false, nextRunAt: scheduleEnabled ? '2027-02-28T08:00:00' : null })
+    }),
     runNow: record('runNow', () => save({ state: 'running' })),
     continueRun: record('continueRun', async () => {
       if (window.botCalls.length === 1) return { ok: false, error: { code: 'OPERATION_FAILED', customerMessage: '空间仍然不够', retryable: true } }
@@ -314,6 +344,70 @@ export default function register({ check, open, visit }) {
     assert.equal(await automatic(page).isEnabled(), true)
     assert.equal(await automatic(page).getAttribute('aria-checked'), 'false')
     await runOnce(page, 'tidy', button(page, '立即运行'), page.getByRole('heading', { name: '分析文件中' }))
+  })
+
+  check('bot host shows recovery advice for unreadable archives instead of onboarding', async (page) => {
+    await enter(page, 'archives')
+    const warning = page.locator('.bots-archive-warning')
+    await warning.waitFor()
+    assert.match(await warning.innerText(), /2 份 Bot 存档无法读取.*1 份 Bot 存档来自更高版本/)
+    assert.equal(await page.locator('.bots-welcome').count(), 0)
+    assert.deepEqual(await calls(page), [])
+  })
+
+  check('bot host separates saving the pending sheet from permission to read new files', async (page) => {
+    await enter(page, 'both')
+    const waiting = page.locator('.bots-attention')
+    await waiting.getByText(/表格尚未保存/).waitFor()
+    assert.deepEqual(await waiting.getByRole('button').allTextContents(), ['查看表格'])
+    assert.equal(await waiting.locator('span[title]').count(), 0)
+    await clickInSmallWindow(button(waiting, '查看表格'))
+    await button(page, '保存并打开表格').waitFor()
+    assert.equal(await button(page, '允许').count(), 0)
+    assert.deepEqual(await calls(page), [])
+    await clickInSmallWindow(button(page, '保存并打开表格'))
+    await button(page, '打开表格').waitFor()
+    await page.getByText('全部 Bot', { exact: true }).click()
+    await waiting.getByText(/是否允许读取/).waitFor()
+    assert.deepEqual(await calls(page), [['openOutput', { companionId: 'sales', fileId: 'sales-23' }]])
+    await clickInSmallWindow(button(waiting, '允许'))
+    await waiting.waitFor({ state: 'hidden' })
+    assert.deepEqual(await calls(page), [
+      ['openOutput', { companionId: 'sales', fileId: 'sales-23' }],
+      ['decideNewFiles', { companionId: 'sales', fileIds: ['批发_12月.xlsx', '退货登记.xlsx'], decision: 'allow' }],
+    ])
+  })
+
+  check('bot host saves the paid sheet and changes the source without sending another request', async (page) => {
+    await enter(page, 'unsaved')
+    await page.locator('.bots-entry').getByText('销售对账').click()
+    await page.getByText(/磁盘空间不足/).waitFor()
+    assert.equal(await button(page, '立即运行').count(), 0)
+    await clickInSmallWindow(button(page, '保存并打开表格'))
+    await button(page, '打开表格').waitFor()
+    await clickInSmallWindow(button(page, '更换文件夹'))
+    const file = page.locator('.bots-folder-files [role="checkbox"]')
+    await file.waitFor()
+    assert.equal(await file.getAttribute('aria-checked'), 'false')
+    assert.equal(await button(page, '保存选择').isDisabled(), true)
+    assert.equal(await button(page, '立即运行').count(), 0)
+    await clickInSmallWindow(file)
+    await clickInSmallWindow(button(page, '保存选择'))
+    await button(page, '立即运行').waitFor()
+    assert.deepEqual(await calls(page), [
+      ['openOutput', { companionId: 'sales', fileId: 'sales-23' }],
+      ['updateSettings', { companionId: 'sales', chooseFolder: true }],
+      ['updateSettings', { companionId: 'sales', folderId: 'fresh', selectedFileIds: ['first'] }],
+    ])
+  })
+
+  check('bot host allows another directory after restoring a tidy plan', async (page) => {
+    await enter(page, 'restored')
+    await page.locator('.bots-entry').getByText('文件整理').click()
+    await clickInSmallWindow(button(page, '更换文件夹'))
+    await page.getByText('可整理 17 个文件').waitFor()
+    const requests = await calls(page)
+    assert.deepEqual(requests.map(([name, { companionId, place }]) => [name, companionId, place]), [['chooseTidyFolder', 'tidy', 'other']])
   })
 
   check('bot host saves topics and sources before allowing a first edition or an independent schedule', async (page) => {

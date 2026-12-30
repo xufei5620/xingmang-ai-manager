@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import type { AnnouncementsSnapshot, AnnouncementSummary } from '../../../core/announcements-contract'
 import { TopBarNews } from '../../app/TopBar'
+import { hasAnnouncementEnded } from './announcement-view'
 import { useAnnouncementReader, type AnnouncementReaderOptions } from './use-announcement-reader'
+import { useAnnouncementTime } from './use-announcement-time'
 
 /** 第一次登录时以前的公告全算没看过，过了一个月的就不摆出来了，消息里照样看得到。 */
 const oldAfter = 30 * 24 * 60 * 60 * 1000
@@ -12,7 +14,7 @@ const oldAfter = 30 * 24 * 60 * 60 * 1000
  */
 export function pickBarAnnouncement(snapshot: AnnouncementsSnapshot | null, closedId: string | null, now: number): AnnouncementSummary | null {
   const newest = snapshot?.items[0]
-  if (!newest?.unread || newest.ended || newest.id === snapshot?.popupId || newest.id === closedId) return null
+  if (!newest?.unread || hasAnnouncementEnded(newest, now) || newest.id === snapshot?.popupId || newest.id === closedId) return null
   return newest.publishedAt !== null && now - Date.parse(newest.publishedAt) > oldAfter ? null : newest
 }
 
@@ -26,7 +28,8 @@ export function BarAnnouncement({ returnFocus, ...options }: BarAnnouncementProp
   const { announcements } = options
   const [snapshot, setSnapshot] = useState<AnnouncementsSnapshot | null>(null)
   const [closedId, setClosedId] = useState<string | null>(null)
-  const [now] = useState(Date.now)
+  const newest = snapshot?.items[0]
+  const now = useAnnouncementTime(newest?.unread && newest.id !== closedId ? newest.endsAt : null)
   const reader = useAnnouncementReader(options)
 
   useEffect(() => {

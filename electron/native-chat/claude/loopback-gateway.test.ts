@@ -244,6 +244,18 @@ describe('claude loopback-gateway', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(3)
   })
 
+  it.each([
+    [403, 'Unauthorized to access group private-demo', 'MODEL_UNAVAILABLE'],
+    [403, '无权访问 private-demo 分组', 'MODEL_UNAVAILABLE'],
+    [503, 'No available channel for model private-demo', 'MODEL_TEMPORARILY_UNAVAILABLE'],
+    [400, 'prompt is too long', 'CONTEXT_FULL'],
+  ] as const)('recognizes the model or input rejection on HTTP %i: %s', (status, message, code) => {
+    const failure = classifyUpstreamError(status, { error: { message } }, '', [])
+    expect(failure.code).toBe(code)
+    if (status === 403) expect(failure.message).toContain('不能使用这个分组')
+    expect(failure.message).not.toContain('private-demo')
+  })
+
   it('classifies Sub2API 403 billing_error, non-auth 403 guard blocks, 404 model unavailable, 413/context_length_exceeded, and SSE inline errors accurately', async () => {
     const realKey = 'sk-ant-classify-secret-111'
     expect(
@@ -286,7 +298,7 @@ describe('claude loopback-gateway', () => {
         '',
         [realKey],
       ).code,
-    ).toBe('CONTEXT_FULL')
+    ).toBe('ATTACHMENT_LIMIT_EXCEEDED')
     expect(
       classifyUpstreamError(
         400,
@@ -547,7 +559,7 @@ describe('claude loopback-gateway', () => {
     })
   })
 
-  it('handles credential throw/timeout (408 / NETWORK_ERROR), 413 CONTEXT_FULL, reqSeq race isolation, resetObservedTurnState, and recursive error secret redaction', async () => {
+  it('handles credential throw/timeout (408 / NETWORK_ERROR), oversized requests, reqSeq race isolation, resetObservedTurnState, and recursive error secret redaction', async () => {
     const realKey = 'sk-ant-ultra-secret-value-777'
     const relay = await startFakeAnthropicRelay()
     cleanups.push(() => relay.close())
@@ -612,7 +624,7 @@ describe('claude loopback-gateway', () => {
       body: JSON.stringify({ pad: 'a'.repeat(1024) }),
     })
     expect(bigReq.status).toBe(413)
-    expect(gateway.getLastObservedFailure()?.code).toBe('CONTEXT_FULL')
+    expect(gateway.getLastObservedFailure()?.code).toBe('ATTACHMENT_LIMIT_EXCEEDED')
 
     gateway.resetObservedTurnState()
     relay.setHandler((_req, _res) => {

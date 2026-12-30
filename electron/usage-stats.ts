@@ -13,15 +13,17 @@
  * path, a user name or a key) is reduced in memory to fixed codes. The
  * optional install breakdown follows the same rule as the original path.
  */
+import { InstallAccountGateError } from './install-account-gate'
 import { isInstallCancelledError } from './install-cancellation'
 import {
   installReasonCodes, installStepCodes, installTargetCodes, legacyInstallTargetCodes,
-  type InstallFailureReason, type InstallFailureStep,
+  type AppxInstallOutcome, type AppxInstallTarget, type InstallFailureReason, type InstallFailureStep,
 } from './install-failure-codes'
 import type { InstallProgressStage } from './ipc-contract'
 import { classifyNetworkFailure } from './network-failure'
 import { npmFailureReasonFor, type NpmFailureKind } from './npm-failure-reasons'
 import type { RelayEndpointRoutingSnapshot } from './relay-sites'
+import { RemoteFeatureOffError } from './remote-features'
 import type { AgentToolId } from './ui-bridge/core/agents-contract'
 
 /**
@@ -38,9 +40,9 @@ export type UsageFailureCategory = NpmFailureKind
 export type UsageUpdateStep = 'check' | 'download' | 'install'
 export type UsageHangKind = 'unresponsive' | 'stall' | 'paymentSlow' | 'paymentFailed' | 'unexpectedExit'
 
-interface InstallDetail {
-  step: InstallFailureStep
-  reason: Exclude<InstallFailureReason, 'cancelled'>
+export interface InstallDetail {
+  readonly step: InstallFailureStep
+  readonly reason: Exclude<InstallFailureReason, 'cancelled'>
 }
 
 interface InstallEvent {
@@ -57,6 +59,9 @@ export type UsageStatsEvent =
   | { kind: 'update'; step: UsageUpdateStep; category: UsageFailureCategory }
   // 意外退出的时间只供主进程判断，日报只计这一次退出。
   | { kind: 'hang'; hang: UsageHangKind; exitTimes?: readonly number[] }
+
+// 部署次数只进日报。安装失败本身已经单独记过，不能再作为问题上报一次。
+export type UsageCounterEvent = UsageStatsEvent | { kind: 'appx'; target: AppxInstallTarget; outcome: AppxInstallOutcome }
 
 /** 键是 usageEventKey 给的那几种，值是 1 到 usageCounterCap 的整数。 */
 export type UsageStatsCounters = Readonly<Record<string, number>>
@@ -96,7 +101,11 @@ export const usageArgumentChannels: ReadonlySet<string> = new Set(['cli:install'
 const externalTargets: ReadonlySet<string> = new Set(['claudeDesktop', 'workbuddy', 'opencode'])
 const paymentChannels: ReadonlySet<string> = new Set(['account:create-topup-payment', 'account:create-subscription-payment'])
 
-export function usageEventKey(event: UsageStatsEvent): string {
+export function usageEventKey(event: UsageCounterEvent): string {
+  if (event.kind === 'appx') {
+    const outcome = event.outcome === 'ok' ? 'ok' : installReasonCodes[event.outcome]
+    return `a~${installTargetCodes[event.target]}~${outcome}`
+  }
   if (event.kind === 'install') return `i~${installTargetCodes[event.target]}~${categoryCodes[event.category]}`
   if (event.kind === 'update') return `f~${stepCodes[event.step]}~${categoryCodes[event.category]}`
   return `h~${hangCodes[event.hang]}`
@@ -104,6 +113,11 @@ export function usageEventKey(event: UsageStatsEvent): string {
 
 function buildAllowedCounterKeys(): ReadonlySet<string> {
   const keys = new Set<string>()
+  for (const target of ['codexDesktop', 'claudeDesktop'] as const) {
+    for (const outcome of ['ok', 'busy', 'permission', 'blocked', 'disk-full', 'integrity', 'unsupported-os', 'timeout', 'unreachable', 'interrupted', 'unknown'] as const) {
+      keys.add(usageEventKey({ kind: 'appx', target, outcome }))
+    }
+  }
   const categories = Object.keys(categoryCodes) as UsageFailureCategory[]
   for (const target of Object.keys(legacyInstallTargetCodes) as UsageInstallTarget[]) {
     for (const category of categories) keys.add(usageEventKey({ kind: 'install', target, category }))
@@ -128,7 +142,7 @@ function validCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 }
 
-export function addUsageEvent(counters: UsageStatsCounters, event: UsageStatsEvent): UsageStatsCounters {
+export function addUsageEvent(counters: UsageStatsCounters, event: UsageCounterEvent): UsageStatsCounters {
   const next = { ...counters }
   function count(key: string): void {
     if (allowedCounterKeys.has(key)) next[key] = Math.min(usageCounterCap, (counters[key] ?? 0) + 1)
@@ -399,7 +413,7 @@ function toolsToken(tools: UsageToolInventory): string {
   ].join('_')
 }
 
-function countersToken(counters: UsageStatsCounters, prefix: 'i' | 'f' | 'h' | 'j'): string {
+function countersToken(counters: UsageStatsCounters, prefix: 'i' | 'f' | 'h' | 'j' | 'a'): string {
   const items = Object.entries(counters)
     .filter(([key, count]) => key.startsWith(`${prefix}~`) && allowedCounterKeys.has(key) && validCount(count))
     .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
@@ -424,7 +438,8 @@ const osTokenPattern = /^(?:w10|w11|wx|m\d{1,2}|mx|lx|x)$/
 /**
  * 一天那一条的地址（不含主机）。段的先后固定，每段「字母-值」：
  * v1 / d-日期 / a-星芒版本 / o-系统 / c-芯片 / k-账号类型 / r-线路 / u-自动更新 / s-更新状态 /
- * t-装了哪些工具 / i-安装失败 / f-更新失败 / h-卡住。可选查询参数 j = 工具~安装步骤~原因~次数。
+ * t-装了哪些工具 / i-安装失败 / f-更新失败 / h-卡住。可选查询参数 j = 工具~安装步骤~原因~次数，
+ * a = 工具~Appx 部署结果~次数。问题队列另按剩余长度追加 p。
  * 旧接收端只取 clientRequestPath，不能给路径加一段，否则整天的记录都会被丢掉。
  */
 export function buildUsageStatsPath(day: string, snapshot: UsageStatsSnapshot, counters: UsageStatsCounters): string | null {
@@ -445,13 +460,19 @@ export function buildUsageStatsPath(day: string, snapshot: UsageStatsSnapshot, c
     `f-${countersToken(counters, 'f')}`,
     `h-${countersToken(counters, 'h')}`,
   ]
-  const path = `${usageStatsPathPrefix}${segments.join('/')}`
+  let path = `${usageStatsPathPrefix}${segments.join('/')}`
   // Belt and braces: every token above is already drawn from a closed set,
   // so this only fails if a future edit lets free text in.
   if (path.length > maxPathLength || !/^[A-Za-z0-9/._~-]+$/.test(path)) return null
-  const details = countersToken(counters, 'j')
-  if (details === '0' || path.length + 3 + details.length > maxPathLength || !/^[a-z0-9_~]+$/.test(details)) return path
-  return path + '?j=' + details
+  // Preserve the existing breakdown first. Never trim individual Appx
+  // outcomes to fit: successes and failures share the same denominator.
+  for (const prefix of ['j', 'a'] as const) {
+    const token = countersToken(counters, prefix)
+    if (token === '0' || !/^[a-z0-9_~]+$/.test(token)) continue
+    const part = (path.includes('?') ? '&' : '?') + prefix + '=' + token
+    if (path.length + part.length <= maxPathLength) path += part
+  }
+  return path
 }
 
 function failureText(error: unknown): string {
@@ -511,7 +532,18 @@ function finalInstallMessage(error: unknown): string {
   return sources.length === 1 ? last : last.replace(/（错误码 (?:[A-Z0-9_]+、)+([A-Z0-9_]+)）/, '（错误码 $1）')
 }
 
-function installReasonIn(text: string): InstallFailureReason | undefined {
+/** 同样是 ETIMEDOUT，本机检查超时不能提示换网络，也不能算成下载超时。 */
+export function classifyLocalInstallCheckFailure(text: string): 'permission-timeout' | 'runtime-timeout' | 'permission-check' | null {
+  if (/安装目录权限核对超时|无法确认受保护目录.*的所有者.*\bETIMEDOUT\b/.test(text)) return 'permission-timeout'
+  if (/运行环境版本检查超时/.test(text)) return 'runtime-timeout'
+  if (/安装(?:位置安全|目录权限)|受保护目录.*(?:ACL|所有者|管理权限|非管理员身份写入)/.test(text)) return 'permission-check'
+  return null
+}
+
+// 只有命中的那段输出知道这是本机检查，离开这一步再读外层报错就分不清了。
+type InstallReasonMatch = InstallFailureReason | 'local-timeout'
+
+function installReasonIn(text: string): InstallReasonMatch | undefined {
   if (/安装已取消|已取消(?:安装|管理员授权)|用户取消了安装|操作已取消|INSTALL_CANCELLED_BY_USER/i.test(text)) return 'cancelled'
   // 不把版本号、文件夹名、端口里的四位数字当退出码。
   for (const match of text.matchAll(/\b0x[\da-f]{8}\b|(?:退出码|错误码?|exit(?:ed with)? code|msiexec(?:\.exe)?)[:：\s]*(-?\d{1,10})\b/gi)) {
@@ -519,6 +551,8 @@ function installReasonIn(text: string): InstallFailureReason | undefined {
     if (reason) return reason
   }
   if (/\bENOSPC\b|空间不足|磁盘已满|no space left on device/i.test(text)) return 'disk-full'
+  const check = classifyLocalInstallCheckFailure(text)
+  if (check) return check === 'permission-check' ? 'permission' : 'local-timeout'
   if (/\b(?:EBUSY|ETXTBSY)\b|文件被占用|正在安装中|正在安装(?:其他|别的)程序|another installation is already in progress/i.test(text)) return 'busy'
   if (/安全软件.{0,10}(?:拦截|隔离|删除)|杀毒软件.{0,10}(?:拦截|隔离)|Windows 拒绝了本次安装|blocked by policy/i.test(text)) return 'blocked'
   if (/\b(?:EPERM|EACCES)\b|拒绝访问|没有管理员权限|未获得管理员权限|权限不足|permission denied|access (?:is )?denied/i.test(text)) return 'permission'
@@ -535,22 +569,24 @@ function installFailureStep(reason: InstallDetail['reason'], progress?: string):
   if (progress === 'configure' || progress === 'launch' || progress === 'check') return progress
   if (reason === 'integrity') return 'verify'
   if (reason === 'missing-node' || reason === 'unsupported-os') return 'check'
+  if (progress === 'install') return 'install'
   if (reason === 'unreachable' || reason === 'interrupted') return 'download'
   if (progress === 'verify' || progress === 'final-check') return 'verify'
   if (progress === 'download' || progress === 'official-download' || progress === 'switch-route') return 'download'
-  if (reason === 'timeout' && progress !== 'install') return 'download'
+  if (reason === 'timeout') return 'download'
   if (progress === 'version' && reason !== 'busy') return 'check'
   return 'install'
 }
 
-function installFailureDetail(error: unknown, progress?: string): InstallDetail | null {
+/** 首页只判一次，编号和观察器共用这份结果；经典版和智能体页也从这里归类。 */
+export function resolveInstallFailureDetail(error: unknown, progress?: string): InstallDetail | null {
   let current = error
-  let reason: InstallFailureReason | undefined
+  let reason: InstallReasonMatch | undefined
   let fallback: InstallFailureReason = 'unknown'
   let step = typeof error === 'object' && error !== null ? cliFailureStages.get(error) ?? progress : progress
   // 最外层是安装服务最后的结论。只有它没说清时才看命令输出和内层错误，避免数到前一个下载源。
   for (let depth = 0; depth < 5 && current != null; depth++) {
-    if (isInstallCancelledError(current)) return null
+    if (isInstallCancelledError(current) || current instanceof InstallAccountGateError || current instanceof RemoteFeatureOffError) return null
     const record = typeof current === 'object' ? current as Record<string, unknown> : {}
     const text = finalInstallMessage(current)
     if (depth === 0 && step !== 'configure') {
@@ -572,30 +608,33 @@ function installFailureDetail(error: unknown, progress?: string): InstallDetail 
   }
   reason ??= fallback
   if (reason === 'cancelled') return null
+  if (reason === 'local-timeout') {
+    reason = 'timeout'
+    if (!step || step === 'runtime') step = 'install'
+  }
   return { step: installFailureStep(reason, step), reason }
 }
 
-function installEvent(target: UsageInstallTarget, error: unknown, progress?: string): InstallEvent | null {
-  const detail = installFailureDetail(error, progress)
+function installEvent(target: UsageInstallTarget, error: unknown, progress?: string, detail = resolveInstallFailureDetail(error, progress)): InstallEvent | null {
   return detail ? { kind: 'install', target, category: usageFailureCategory(error), detail } : null
 }
 
 // 1.0 的安装在后台完成，不能把按钮请求被接收当成操作结果。交回原观察器的是归类后的事件，
 // 不从进度广播或通知再记一遍（首页和智能体页会同时看着同一份进度）。
-// DeepSeek 桌面版单独安装，结果不计入命令行版。
+// DeepSeek 桌面端单独安装，结果不计入命令行版。
 const panelTargets: Readonly<Record<Exclude<AgentToolId, 'deepseek-desktop'> | 'dsh', UsageInstallTarget>> = {
   dsh: 'deepseek', deepseek: 'deepseek', codex: 'codex', claude: 'claude', grok: 'grok',
   'codex-desktop': 'codexDesktop', 'claude-desktop': 'claudeDesktop', workbuddy: 'workbuddy',
   antigravity: 'antigravity', 'antigravity-desktop': 'antigravityDesktop',
 }
 
-export type InstallFailureObserver = (tool: string, error: unknown, progress?: string, task?: 'install' | 'update') => void
+export type InstallFailureObserver = (tool: string, error: unknown, progress?: string, task?: 'install' | 'update', detail?: InstallDetail) => void
 
 export function createInstallFailureObserver(observe?: (operation: UsageOperation) => void): InstallFailureObserver {
-  return (tool, error, progress, task) => {
+  return (tool, error, progress, task, detail) => {
     if (!observe || !Object.hasOwn(panelTargets, tool)) return
     try {
-      const event = installEvent(panelTargets[tool as keyof typeof panelTargets], error, progress)
+      const event = installEvent(panelTargets[tool as keyof typeof panelTargets], error, progress, detail)
       if (event) observe(task === 'update' ? { ...event, toolUpdate: true } : event)
     } catch {
       // 统计出错不能打断安装失败后的清理和提示。

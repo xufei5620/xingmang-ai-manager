@@ -1,6 +1,8 @@
+import fs from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createChatProjects } from '../bootstrap/chat-projects'
 import type { ChatBridgeService, ChatDomainService, ChatSelectAttachmentsResult } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { uiBridgeValidators } from '../ui-bridge/validators'
@@ -13,6 +15,8 @@ interface Screen {
   connect(): () => void
   signIn(owner: string | null, keepHomeDraft?: boolean): void
   setHomeText(text: string): void
+  browseFolder(): Promise<void>
+  selectFolder(id: string | null): void
   sendFromHome(): Promise<string | undefined>
   open(id: string): void
   setText(id: string, text: string): void
@@ -24,6 +28,9 @@ interface Screen {
   chooseProjectFolder(projectId: string, from: string): Promise<{ conversationId?: string } | undefined>
   getState(): {
     readonly homeText: string
+    readonly folderId: string | null
+    readonly folders: readonly { id: string; name: string }[]
+    readonly homeMissing: readonly { kind: string; name: string }[]
     readonly choices: Readonly<Record<string, unknown>>
     readonly providerId: string
     readonly conversations: Readonly<Record<string, { readonly text: string; readonly status: string; readonly outgoing?: unknown } | undefined>>
@@ -60,6 +67,56 @@ async function selectTable(): ReturnType<ChatDomainService['selectAttachments']>
 }
 
 describe('words that were typed and not sent', () => {
+  it('reopens a home draft in the last selected listed folder even after an immediate close and identical names', async () => {
+    let chosen = ''
+    const f = fixture({}, { chooseFolder: async () => chosen, rememberFolders: true })
+    const locations = ['one', 'two'].map(part => path.join(f.root, part, '周报'))
+    for (chosen of locations) {
+      await fs.mkdir(chosen, { recursive: true })
+      const folder = take(await f.chat.selectProjectFolder()).folder!
+      take(await f.chat.createConversation({ projectFolderId: folder.folderId, providerId: 'codex', permissionMode: 'ask' }))
+    }
+    async function start(service: typeof f.chat) {
+      const projects = createChatProjects(f.store, () => account, { dataDirectory: f.root, nativeChat: service })
+      const screen = await openScreen({
+        ...service,
+        listDrafts: () => service.listDrafts(projects.resolveDraftFolder),
+        saveDraft(input) {
+          uiBridgeValidators['xingmang-ui:chat.saveDraft']([input])
+          return service.saveDraft(input)
+        },
+      })
+      screen.signIn(home)
+      await ready(screen)
+      return screen
+    }
+    const first = await start(f.chat)
+    chosen = locations[0]
+    await first.browseFolder()
+    first.setHomeText('  整理这周的报告\n')
+    const original = first.getState().folderId
+    chosen = locations[1]
+    await first.browseFolder()
+    const last = first.getState().folderId
+    await f.chat.quiesce()
+    const next = f.build()
+    const reopened = await start(next)
+    const { folderId, folders, homeMissing, homeText } = reopened.getState()
+    expect(homeText).toBe('  整理这周的报告\n')
+    expect(homeMissing).toEqual([])
+    expect(folderId).toBeTruthy()
+    expect([original, last]).not.toContain(folderId)
+    expect(folders).toEqual([{ id: folderId, name: '周报' }])
+    expect(take(await next.hosted.inspectFolder(folderId)).projectPath).toBe(locations[1])
+    const disk = await fs.readFile(path.join(f.root, 'native-chat/v1/xm/user-314/drafts/home.json'), 'utf8')
+    expect(disk).not.toContain('xm-chat-flow')
+    expect(disk).not.toContain(String(last))
+    expect(f.beginTurn).not.toHaveBeenCalled()
+    reopened.selectFolder(null)
+    await next.quiesce()
+    expect((await start(f.build())).getState()).toMatchObject({ homeText, folderId: null, homeMissing: [] })
+  })
+
   it('has one copy on disk after changing folders even if killed before the old draft can be rewritten', async () => {
     const { chat, create, build, read } = fixture()
     const from = await create()

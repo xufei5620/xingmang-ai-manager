@@ -6,7 +6,7 @@ import { isImeComposing } from '../../../ui/ime'
 import { chargeLabel, spendTitle } from '../generation-options'
 import { Picture } from '../Picture'
 import { useSubmitOnce } from '../../../ui/use-submit-once'
-import { CancelledPicture } from '../OutputTile'
+import { CancelledPicture, rejectedPromptTitle } from '../OutputTile'
 import { VideoPlayer } from '../VideoPlayer'
 import { maximumNodeText, titleHeight, type BoardNode, type BoardNodeKind } from './board-model'
 
@@ -17,12 +17,13 @@ export interface BoardNodeHandlers {
   onText(id: string, text: string, height: number): void
   onEditEnd(): void
   onRetry(id: string): void
+  onEditPrompt(id: string): void
   onCancel(id: string): void
   onCheck(id: string): void
   blocked: boolean
 }
 
-function NodeState({ node, blocked, onRetry, onCheck, onCancel }: Pick<BoardNodeHandlers, 'blocked' | 'onRetry' | 'onCheck' | 'onCancel'> & { node: BoardNode }) {
+function NodeState({ node, blocked, onRetry, onEditPrompt, onCheck, onCancel }: Pick<BoardNodeHandlers, 'blocked' | 'onRetry' | 'onEditPrompt' | 'onCheck' | 'onCancel'> & { node: BoardNode }) {
   const once = useSubmitOnce()
   // 重试刚送出就能取消排队，只有重复点取消才拦。
   const cancelOnce = useSubmitOnce()
@@ -34,8 +35,18 @@ function NodeState({ node, blocked, onRetry, onCheck, onCancel }: Pick<BoardNode
   if (node.state === 'cancelled') {
     return <span className="canvas-node-state" role="status"><CancelledPicture blocked={blocked} onRetry={() => onRetry(node.id)} /></span>
   }
-  if (node.state === 'failed') {
-    return <span className="canvas-node-state problem"><b>生成失败</b><small>{chargeLabel(node.charge ?? 'unknown')}</small><Button small data-board-control title={spendTitle('重做这一张')} disabled={blocked} onClick={() => once(() => onRetry(node.id))}>重试</Button></span>
+  if (node.state === 'failed' || node.state === 'rejected') {
+    const rejected = node.state === 'rejected'
+    const reason = rejected ? rejectedPromptTitle : node.failureMessage || '生成失败'
+    return (
+      <span className="canvas-node-state problem" role="status">
+        <b title={reason}>{reason}</b>
+        <small>{chargeLabel(node.charge ?? 'unknown')}</small>
+        {rejected
+          ? <Button small data-board-control onClick={() => onEditPrompt(node.id)}>改描述</Button>
+          : <Button small data-board-control title={spendTitle('按原描述重做这一张')} disabled={blocked} onClick={() => once(() => onRetry(node.id))}>重试</Button>}
+      </span>
+    )
   }
   if (node.state === 'unconfirmed' && node.unsaved) {
     return <span className="canvas-node-state problem"><b>图片没有存下来</b><small>已经生成并扣费，重新保存不会再扣</small><Button small data-board-control onClick={() => once(() => onCheck(node.id))}>重新保存</Button></span>

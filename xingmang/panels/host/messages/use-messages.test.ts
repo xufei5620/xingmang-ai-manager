@@ -79,6 +79,15 @@ describe('watching messages', () => {
 })
 
 describe('opening what a notice leads to', () => {
+  it('keeps informational messages on the current page without opening a conversation', () => {
+    const navigate = vi.fn()
+    const openConversation = vi.fn()
+    openMessageTarget({ kind: 'notice' }, { navigate, openConversation })
+    openMessageTarget({ kind: 'notice' }, { navigate })
+    expect(navigate).not.toHaveBeenCalled()
+    expect(openConversation).not.toHaveBeenCalled()
+  })
+
   const target: MessageTarget = { kind: 'conversation', conversationId: 'c1' }
 
   function createRequests(...waiting: (MessageTarget | null)[]) {

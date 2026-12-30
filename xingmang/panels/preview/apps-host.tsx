@@ -2,9 +2,10 @@ import { createRoot } from 'react-dom/client'
 // 跟正式入口一样放在最前面：各页面的样式要盖得住它。
 import '../styles/index.css'
 import { APP_CENTER_DISPLAY_NAMES, type AppCenterAppDescriptor } from '../../core/app-center-contract'
-import type { AnnouncementsDomainEvent, AnnouncementsSnapshot } from '../../core/announcements-contract'
+import type { AnnouncementsDomainEvent, AnnouncementsSnapshot, AnnouncementSummary } from '../../core/announcements-contract'
 import type { MessageCenterEvent, MessageCenterItem, MessageCenterSnapshot, MessageTarget } from '../../core/messages-contract'
-import type { AddedWork, RecentWork, WorksDomainEvent, WorkShortcut } from '../../core/works-contract'
+import type { StorageDomainEvent, StorageSnapshot } from '../../core/storage-contract'
+import type { AddedWork, RecentWork, WorkHistoryItem, WorkHistoryQuery, WorksDomainEvent, WorkShortcut } from '../../core/works-contract'
 import type { TeamworkListItem } from '../../core/teamwork-contract'
 import { createFakeBridge, createFakeCatalog, createFakeProvider, createFakeSession } from '../host/fake-bridge'
 import { HostApp } from '../host/HostApp'
@@ -15,6 +16,11 @@ declare global {
   interface Window {
     appsHost: {
       calls: Array<readonly [name: string, input?: unknown]>
+      history?: boolean
+      historyScans: number
+      reportRecovery(count: number, createdByDefault?: boolean, sessionRevision?: number): void
+      holdHistory?(): void
+      releaseHistory?(): void
       /** 下一次“导入网页”的结果：null 是客户没选。 */
       chosen: string | null
       setWaiting(bots: number): void
@@ -22,7 +28,7 @@ declare global {
       waitForTeamwork?(conversationId: string): Promise<boolean>
       openedTeamwork?: string
       /** 来了一条新公告；`popup` 是主程序要它自己弹出来。 */
-      announce(title: string, popup?: boolean): void
+      announce(title: string, popup?: boolean, change?: Partial<AnnouncementSummary>): void
       /** 站点把公告全撤下了。 */
       withdraw(): void
       /** 公告的配图还在下，正文先不给；换回 false 就到了。 */
@@ -60,7 +66,23 @@ let revision = 1
 let waiting = 0
 let requested: MessageTarget | null = null
 const workListeners = new Set<(event: WorksDomainEvent) => void>()
+const storageListeners = new Set<(event: StorageDomainEvent) => void>()
 const messageListeners = new Set<(event: MessageCenterEvent) => void>()
+
+function storageState(recoveredWorks = 0, createdByDefault = false, sessionRevision = revision): StorageSnapshot {
+  return {
+    sessionRevision, recoveredWorks, createdByDefault, state: 'ready', displayLocation: 'D 盘 · 星芒AI素材',
+    missingWorks: 0, earlierFolder: null, progress: null, lastMove: null, waitingWorks: 0, needsReviewWorks: 0,
+  }
+}
+
+const storage = {
+  getState: async () => ok(storageState()),
+  subscribe(listener: (event: StorageDomainEvent) => void) {
+    storageListeners.add(listener)
+    return () => { storageListeners.delete(listener) }
+  },
+}
 
 function emit(event: { type: 'changed' } | { type: 'view'; workId: string; state: 'open'; wantsInternet?: true } | { type: 'view'; workId: string; state: 'failed'; message: string } | { type: 'shortcut'; workId: string; shortcut: WorkShortcut }) {
   for (const listener of workListeners) listener({ ...event, sessionRevision: revision })
@@ -71,7 +93,45 @@ function setAdded(next: readonly AddedWork[]) {
   emit({ type: 'changed' })
 }
 
+let historyWait = Promise.resolve()
+const oldConversations: WorkHistoryItem[] = Array.from({ length: 31 }, (_, index) => ({
+  kind: 'conversation', id: 'old-' + index, title: '旅行计划' + (31 - index), preview: '日出', state: 'ready',
+}))
+
 const works = {
+  async listHistory(input: WorkHistoryQuery) {
+    const { section = 'conversation', offset, query } = input
+    if (!input.section) window.appsHost.historyScans += 1
+    const present = window.appsHost.history && revision === 1
+    const examples: Record<typeof section, WorkHistoryItem[]> = {
+      conversation: oldConversations,
+      media: ['image', 'video'].map((kind) => ({
+        id: 'old-' + kind, kind: kind === 'image' ? 'image' : 'video', state: 'ready',
+        title: kind === 'image' ? '春日海报' : '去看海', preview: '上次留下的作品',
+      })),
+      canvas: [{ kind: 'canvas', id: 'board', title: '旧草图', preview: '已归档 · 1 个节点', state: 'ready' }],
+      studio: [
+        { kind: 'studio', id: 'clip', title: '落日', preview: '1 个镜头', state: 'ready' },
+        { kind: 'studio', id: 'bad', title: '旧剪辑', preview: '', state: 'damaged' },
+      ],
+    }
+    const counts = { conversation: 31, media: 2, canvas: 1, studio: 2 }
+    const found = present ? examples[section].filter(({ title }) => title.includes(query)) : []
+    // 只挂住这一笔，模拟稍后发出的读取先回来。
+    const wait = historyWait
+    historyWait = Promise.resolve()
+    await wait
+    return ok({ section, offset, limit: 24, items: found.slice(offset, offset + 24), total: found.length,
+      counts: present ? counts : { conversation: 0, media: 0, canvas: 0, studio: 0 } })
+  },
+  async readHistory({ id }: { id: string }) {
+    await historyWait
+    return ok({ text: id === 'board' ? '已归档 · 白云' : id === 'clip' ? '镜头 1，夕阳' : '我\n想去看海\n\nAI\n早上出发' })
+  },
+  async saveHistory({ id }: { id: string }) {
+    calls.push(['saveHistory', id])
+    return ok({ saved: true })
+  },
   getWorks: async () => ok({ added, recent: recent.filter(({ id }) => !added.some((work) => work.id === id)), recentUnavailable: false }),
   async addWork({ workId }: { workId: string }) {
     const work = recent.find(({ id }) => id === workId)
@@ -194,7 +254,7 @@ const announcements = {
     // 跟主程序一样：打开就记成看过。
     if (announced && !window.appsHost.readMarkHangs) publishAnnouncements({ ...announced, items: announced.items.map((item) => item.id === id ? { ...item, unread: false } : item), popupId: null })
     await picture
-    return ok({ announcement, sections: [{ title: null, text: '活动到 1 月 3 日截止。' }], image: null })
+    return ok({ announcement, sections: [{ title: null, text: announcement?.preview || '活动到 1 月 3 日截止。' }], image: null })
   },
   subscribe(listener: (event: AnnouncementsDomainEvent) => void) {
     announcementListeners.add(listener)
@@ -227,6 +287,14 @@ function sessionOf(userId: number) {
 
 const fake = createFakeBridge({
   chat: {
+    async createConversation() {
+      calls.push(['createConversation'])
+      return { ok: false, error: { code: 'PROVIDER_UNAVAILABLE', customerMessage: '预览不能发送', retryable: false } }
+    },
+    async sendMessage() {
+      calls.push(['sendMessage'])
+      return { ok: false, error: { code: 'PROVIDER_UNAVAILABLE', customerMessage: '预览不能发送', retryable: false } }
+    },
     listProviders: async () => ok(createFakeCatalog([
       createFakeProvider('codex', { permissionSupport: { supported: true, modes: ['ask', 'full-access'], defaultMode: 'ask' } }),
       createFakeProvider('dsh', { displayName: 'DeepSeek', permissionSupport: { supported: true, modes: ['ask', 'accept-edits', 'full-access'], defaultMode: 'ask' } }),
@@ -261,6 +329,15 @@ function worksForSession(session: number | null) {
 }
 window.appsHost = {
   calls,
+  historyScans: 0,
+  reportRecovery(count, createdByDefault, sessionRevision = revision) {
+    if (count > 0 && sessionRevision === revision) window.appsHost.history = true
+    const snapshot = storageState(count, createdByDefault, sessionRevision)
+    for (const listener of storageListeners) listener({ type: 'storage-changed', sessionRevision, snapshot })
+  },
+  holdHistory() {
+    historyWait = new Promise((resolve) => { window.appsHost.releaseHistory = resolve })
+  },
   chosen: '记账小工具',
   switchFails: true,
   wantsInternet: false,
@@ -271,9 +348,10 @@ window.appsHost = {
     waiting = bots
     for (const listener of messageListeners) listener({ type: 'changed', sessionRevision: 1, snapshot: messagesNow() })
   },
-  announce(title, popup = false) {
-    const items = [{ id: title, kind: 'announcement' as const, title, preview: '', publishedAt: new Date().toISOString(), endsAt: null, unread: true, muted: false }, ...announced?.items ?? []]
-    publishAnnouncements({ loaded: true, items, unreadCount: items.filter(({ unread }) => unread).length, popupId: popup ? title : null })
+  announce(title, popup = false, change) {
+    const next: AnnouncementSummary = { id: title, kind: 'announcement', title, preview: '', publishedAt: new Date().toISOString(), endsAt: null, unread: true, muted: false, ...change }
+    const items = [next, ...(announced?.items ?? []).filter((item) => item.id !== next.id)]
+    publishAnnouncements({ loaded: true, items, unreadCount: items.filter(({ unread }) => unread).length, popupId: popup ? next.id : null })
   },
   withdraw: () => publishAnnouncements({ loaded: true, items: [], unreadCount: 0, popupId: null }),
   pictureHangs(hangs) {
@@ -303,9 +381,11 @@ window.appsHost = {
   },
 }
 
+const ready = ['appCenter', 'works', 'messages', 'announcements', 'bots', 'teamwork', 'taskRollback', 'settings', 'diagnostics', 'storage', 'deviceData']
+if (new URLSearchParams(location.search).has('promo')) ready.push('payments')
 const bridge = {
   ...fake.bridge,
-  domains: { list: async () => ok({ ready: ['appCenter', 'works', 'messages', 'announcements', 'bots', 'teamwork', 'taskRollback', 'settings', 'diagnostics'], failed: [] }), forSession: (session: number | null) => ({ appCenter, works: worksForSession(session), messages, bots: companion, teamwork, taskRollback, settings: alwaysReading, diagnostics: alwaysReading, announcements }) },
+  domains: { list: async () => ok({ ready, failed: [] }), forSession: (session: number | null) => ({ appCenter, works: worksForSession(session), messages, bots: companion, teamwork, taskRollback, settings: alwaysReading, diagnostics: alwaysReading, payments: alwaysReading, announcements, storage, deviceData: alwaysReading }) },
 } as unknown as XingmangUiBridgeApi
 
 createRoot(document.getElementById('root')!).render(<HostApp bridge={bridge} />)

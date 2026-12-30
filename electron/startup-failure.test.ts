@@ -64,10 +64,33 @@ describe('startup failure dialog', () => {
     expect(dialog.kind).toBe('disk-full')
     expect(dialog.title).toBe('星芒AI管理工具无法打开')
     expect(dialog.message).toContain('C 盘空间不足')
+    expect(dialog.message).toContain('回收站')
     for (const text of [dialog.title, dialog.message, dialog.detail]) {
       expect(text).not.toContain('张三')
       expect(text).not.toMatch(/ENOSPC|AppData|settings\.json/)
     }
+  })
+
+  it('names the Trash on a Mac even when a full disk is reported through a wrapper', () => {
+    const dialog = buildStartupFailureDialog(new Error('保存失败', { cause: errnoError('EDQUOT', 'quota') }), {
+      platform: 'darwin', homeDirectory: '/Users/test',
+    })
+    expect(dialog.message).toContain('磁盘空间不足')
+    expect(dialog.message).toContain('废纸篓')
+    expect(dialog.message).not.toContain('回收站')
+  })
+
+  it.each([
+    ['EACCES', '读写权限'],
+    ['EPERM', '读写权限'],
+    ['EBUSY', '占用'],
+  ])('explains %s on a Mac without blaming antivirus software', (code, reason) => {
+    const error = new Error('读取失败', { cause: errnoError(code, code) })
+    const dialog = buildStartupFailureDialog(error, { platform: 'darwin', homeDirectory: '/Users/test' })
+    expect(dialog.kind).toBe('blocked')
+    expect(dialog.message).toContain(reason)
+    expect(dialog.message).toContain('重新打开')
+    expect(dialog.message).not.toMatch(/杀毒|安全软件|信任名单/)
   })
 
   it('keeps the raw text for support only in the copied text, with the home directory redacted', () => {

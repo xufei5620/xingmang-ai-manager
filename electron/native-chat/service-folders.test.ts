@@ -359,7 +359,7 @@ describe('native chat project folders', () => {
     fs.renameSync(project, project + '-moved')
     expect(said()).toBe('这个文件夹已不存在，可能已改名、移走或删除，请重新选择。')
     fs.mkdirSync(project)
-    expect(said()).toBe('无法使用这个项目文件夹，请重新选择。')
+    expect(said()).toBe('无法使用这个工作文件夹，请重新选择。')
     fs.rmdirSync(project)
     fs.writeFileSync(project, '')
     expect(said()).toBe('这个文件夹已不存在，可能已改名、移走或删除，请重新选择。')

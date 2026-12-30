@@ -267,6 +267,26 @@ describe('native chat catalog', () => {
     }), { numRuns: 30 })
   })
 
+  it('requires the task permission and keeps supported home choices with random saved defaults', async () => {
+    const { service } = fixture()
+    const defaults = fc.record({
+      modelId: fc.constantFrom('plain', 'shared', 'retired', null),
+      reasoningEffort: fc.constantFrom('low', 'high', 'retired', null),
+      interactionMode: fc.constantFrom<ServicePreferences['interactionMode']>('plan', 'default', null),
+      fastMode: fc.option(fc.boolean()),
+    })
+    await fc.assert(fc.asyncProperty(defaults, async values => {
+      const saved = Object.freeze({ ...preferences, ...values, permissionMode: 'full-access' as const })
+      const resolve = (input: ChatUpdateDefaultsInput) => service.resolve(firstLease, 'codex', saved, input, undefined, 'automation')
+      expect(await resolve(codex)).toMatchObject({ ok: false, error: { code: 'PERMISSION_MODE_REQUIRED' } })
+      expect(await resolve({ ...codex, permissionMode: 'ask' })).toMatchObject({ ok: true, data: {
+        selectedModelId: saved.modelId === 'plain' ? 'plain' : 'shared',
+        selectedReasoningEffort: saved.modelId === 'plain' ? null : saved.reasoningEffort === 'low' ? 'low' : 'high',
+        selectedPermissionMode: 'ask', selectedInteractionMode: saved.interactionMode ?? 'default', selectedFastMode: null,
+      } })
+    }), { numRuns: 30 })
+  })
+
   it('does not read capabilities, account state or stored selections without a current lease', async () => {
     const { service, state, readOptions, listAccountModels, deps } = fixture()
     state.lease = null
@@ -343,6 +363,24 @@ describe('native chat catalog', () => {
       const result = await service.getProviderOptions(codex)
       expect(result).toMatchObject({ ok: false, error: { code } })
       expect(JSON.stringify(result)).not.toMatch(/private|secret-token/)
+    }
+  })
+
+  it.each([
+    ['MODEL_UNAVAILABLE', '当前账号不能使用这个分组，请换一个分组或模型后重试。'],
+    ['TOOL_NOT_CONFIGURED', '当前账号的密钥已失效，重新发送后将自动更换新密钥'],
+    ['TOOL_NOT_CONFIGURED', '对话用的 API Key 被你停用了'],
+  ])('preserves only an exact matching account refusal for %s: %s', async (code, message) => {
+    const { service, listAccountModels } = fixture()
+    listAccountModels.mockRejectedValue(new NativeChatAdapterError(code, message))
+    const list = await service.listProviders()
+    expect(list.ok && list.data.providers.map(p => p.unavailableReason)).toEqual([message, message, message])
+    for (const [wrongCode, wrongMessage] of [[code, message + ' private'], ['NETWORK_ERROR', message]]) {
+      service.forget()
+      listAccountModels.mockRejectedValue(new NativeChatAdapterError(wrongCode, wrongMessage))
+      const invalid = await service.listProviders()
+      expect(invalid.ok).toBe(true)
+      expect(JSON.stringify(invalid)).not.toContain(message)
     }
   })
 

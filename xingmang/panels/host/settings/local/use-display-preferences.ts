@@ -1,8 +1,9 @@
-import { useContext, useEffect } from 'react'
-import type { UiSettings, UiSettingsSnapshot } from '../../../../core/settings-contract'
+import { useContext, useEffect, useRef } from 'react'
+import type { UiInterfaceScale, UiSettings, UiSettingsSnapshot } from '../../../../core/settings-contract'
 import { useOfferProblemNotice } from '../../../app/ProblemReportingNotice'
 import { settingsSearch } from '../../../app/settings-search-context'
-import type { UiDomainApis } from '../../bridge'
+import { readResult } from '../../../pages/shared/read-result'
+import type { UiDomainApis, UiScaleShortcut } from '../../bridge'
 import { settle } from '../use-loaded'
 import type {} from './domains'
 
@@ -20,13 +21,33 @@ export function applyDisplayPreferences(root: Pick<HTMLElement, 'setAttribute' |
   }
 }
 
-export function useDisplayPreferences(service: UiDomainApis['settings'] | null): void {
+const scales: readonly UiInterfaceScale[] = ['90', '100', '110', '125']
+
+export function useDisplayPreferences(service: UiDomainApis['settings'] | null, notify: (message: string) => void) {
+  const requestScale = useRef<(shortcut: UiScaleShortcut) => void>(() => undefined)
   const offer = useOfferProblemNotice()
   const { setHiddenPreferences } = useContext(settingsSearch)
   useEffect(() => {
+    requestScale.current = () => notify('界面大小暂时无法调整，请稍后再试')
     if (!service) return undefined
     let current = true
     let updated = false
+    // 连按时等上一步落盘再读当前档位。中途在外观页改过，或上一步没存上，都以实际设置为准。
+    let pending = Promise.resolve()
+    requestScale.current = (shortcut) => {
+      pending = pending.then(async () => {
+        if (!current) return
+        const read = await readResult<UiSettingsSnapshot>(() => service.getSettings())
+        if (!current) return
+        if (!read.ok) return notify(read.error.customerMessage)
+        const from = read.data.settings.scale
+        const scale = shortcut === 'reset' ? '100' : scales[scales.indexOf(from) + (shortcut === 'larger' ? 1 : -1)]
+        if (!scale) return notify(`已经是${shortcut === 'larger' ? '最大' : '最小'}的 ${from}%`)
+        if (scale === from) return
+        const saved = await settle(() => service.updateSettings({ scale }))
+        if (current && !saved.ok) notify(saved.error.customerMessage)
+      })
+    }
     // 外观和首次说明都跟着这台电脑走。复用这一份快照，任何一项未知或关着时都不说会发送。
     const notice = { markShown() { void settle(() => service.updateSettings({ problemReportingNoticeShown: true })) } }
     function apply(snapshot: UiSettingsSnapshot) {
@@ -51,5 +72,6 @@ export function useDisplayPreferences(service: UiDomainApis['settings'] | null):
       unsubscribe()
       offer(null)
     }
-  }, [service, offer, setHiddenPreferences])
+  }, [service, notify, offer, setHiddenPreferences])
+  return requestScale
 }

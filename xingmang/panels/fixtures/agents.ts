@@ -24,9 +24,9 @@ export const agentTools: ReadonlyArray<AgentTool> = [
   { ...installedCommandLine, id: 'claude', name: 'Claude Code', canOpenInTerminal: true, logo: 'claude-code', cover: 'claude', status: { kind: 'installed', version: '2.9.1' }, sources: sourcesWith('Claude 账号'), models: [{ id: 'opus', label: 'Opus 5.6' }, { id: 'sonnet', label: 'Sonnet 5.6' }], modelId: 'opus' },
   { ...installedCommandLine, id: 'grok', name: 'Grok', logo: 'grok', cover: 'grok', status: { kind: 'installed', version: '0.6.4' }, sources: sourcesWith('xAI 账号') },
   { ...installedCommandLine, id: 'antigravity', name: 'Antigravity', logo: 'antigravity', cover: 'antigravity', status: { kind: 'failed', shortLabel: 'C 盘空间不足', title: 'C 盘空间不足', detail: '安装需要 1.2 GB，C 盘剩余 640 MB。D 盘剩余 126 GB。', retryLabel: '安装到 D 盘' }, sources: sourcesWith('Google 账号') },
-  { id: 'deepseek-desktop', name: 'DeepSeek 桌面版', group: 'desktop', logo: 'deepseek', cover: 'deepseek', status: { kind: 'installed', version: '2.7.1' }, sources: [], canUninstall: true },
+  { id: 'deepseek-desktop', name: 'DeepSeek 桌面端', group: 'desktop', logo: 'deepseek', cover: 'deepseek', status: { kind: 'installed', version: '2.7.1' }, sources: [], canUninstall: true },
   { ...installedDesktop, id: 'codex-desktop', name: 'Codex 桌面端', shortName: 'Codex', logo: 'openai', cover: 'codex', status: { kind: 'installed', version: '26.1218' }, sources: sourcesWith('ChatGPT 账号') },
-  { ...installedDesktop, id: 'claude-desktop', name: 'Claude Desktop', logo: 'claude', cover: 'claude', status: { kind: 'installed', version: '1.9.3' }, sources: sourcesWith('Claude 账号') },
+  { ...installedDesktop, id: 'claude-desktop', name: 'Claude 桌面端', logo: 'claude', cover: 'claude', status: { kind: 'installed', version: '1.9.3' }, sources: sourcesWith('Claude 账号') },
   { id: 'workbuddy', name: 'WorkBuddy', group: 'desktop', logo: 'workbuddy', status: { kind: 'installed', version: '3.4.0' }, sources: sourcesWith(undefined).slice(0, 1), sourceId: 'account', canReinstall: true, canUninstall: true },
   { ...installedDesktop, id: 'antigravity-desktop', name: 'Antigravity 桌面端', shortName: 'Antigravity', logo: 'antigravity', cover: 'antigravity', status: { kind: 'running', percent: 62, step: 'download' }, sources: sourcesWith('Google 账号') },
 ]

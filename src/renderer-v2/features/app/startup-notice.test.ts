@@ -162,6 +162,30 @@ describe('startup check notices', () => {
     expect(settingsSaveNotice({ kind: 'disk-full', drive: 'C:\\Users' })?.body).toContain('磁盘空间')
   })
 
+  it('uses the Trash and no Windows drive letter on a Mac with a full disk', () => {
+    const body = settingsSaveNotice({ kind: 'disk-full', drive: 'C' }, 'macos')?.body
+    expect(body).toContain('废纸篓')
+    expect(body).toContain('重新打开')
+    expect(body).not.toMatch(/回收站|C 盘/)
+  })
+
+  it('covers both file access and contention on a Mac when the reason is only known as blocked', () => {
+    const body = settingsSaveNotice({ kind: 'blocked' }, 'macos')?.body
+    expect(body).toContain('读写权限')
+    expect(body).toContain('占用')
+    expect(body).toContain('重新打开')
+    expect(body).not.toMatch(/杀毒|信任名单|安全软件|EACCES|EPERM|EBUSY|settings\.json/)
+  })
+
+  it('preserves other platforms and the generic fallback', () => {
+    for (const kind of ['disk-full', 'blocked', 'other'] as const) {
+      expect(settingsSaveNotice({ kind }, 'windows')).toEqual(settingsSaveNotice({ kind }))
+      expect(settingsSaveNotice({ kind }, 'linux')).toEqual(settingsSaveNotice({ kind }))
+    }
+    expect(settingsSaveNotice({ kind: 'other' }, 'macos')).toEqual(settingsSaveNotice({ kind: 'other' }))
+    expect(settingsSaveNotice(undefined, 'macos')).toBeNull()
+  })
+
   it('names the antivirus case and a generic case without technical words', () => {
     expect(settingsSaveNotice({ kind: 'blocked' })?.body).toContain('杀毒软件')
     for (const kind of ['disk-full', 'blocked', 'other'] as const) {

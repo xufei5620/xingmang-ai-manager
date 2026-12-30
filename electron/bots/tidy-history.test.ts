@@ -54,6 +54,30 @@ async function restart(): Promise<void> {
 }
 
 describe('moves that were not restored', () => {
+  it('keeps the original restore destination and memories when the customer changes folders', async () => {
+    kit.write('a.pdf')
+    sortInto('合同')
+    const plan = await planned()
+    const { companionId } = plan
+    const choose = () => service.chooseTidyFolder({ companionId, place: 'desktop', clientRequestId: requestId() })
+    expect(await choose()).toMatchObject({ ok: false })
+    unwrap(await service.saveMemory({ companionId, text: '先按年份分组' }))
+    const moved = await confirm(plan)
+    const { planId } = planOf(moved)
+    const next = unwrap(await choose())
+    expect(next).toMatchObject({
+      scheduleEnabled: false, folder: { displayName: '桌面' }, memories: moved.memories,
+      history: [{ runId: planId, restorable: true }],
+    })
+    await restart()
+    unwrap(await service.restoreTidyPlan({ companionId, planId }))
+    const restored = await until(read(companionId), (bot) => bot.state === 'idle')
+    expect(restored.history[0]?.summary).toBe('已还原 1 个文件')
+    expect(home()).toEqual(['a.pdf'])
+    expect(fs.readdirSync(kit.desktop!)).toEqual([])
+    expect(kit.requests).toHaveLength(1)
+  })
+
   it('can still be put back after the next scheduled run found nothing, and after a restart', async () => {
     kit.write('a.pdf')
     sortInto('合同')

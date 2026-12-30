@@ -69,13 +69,18 @@ export function createCanvasPictureSender(options: CanvasPictureSenderOptions): 
   async function send(request: CanvasPictureRequest, context: GenerationSendContext): Promise<CanvasPictureOutcome> {
     const files: Buffer[] = []
     const sources = new Map(request.sources.map((bytes, index) => [sourceId(bytes, index), bytes]))
-    let link: string | null = null
+    const links: string[] = []
     let dispatched = false
     let status = 0
 
     function describe(bytes: Buffer, assetId: string): GeneratedAiAsset {
       const { mimeType, extension, width, height } = inspectAiImage(bytes)
       return { assetId, localUrl: '', mimeType, width, height, fileName: `image.${extension}` }
+    }
+    function received(): CanvasPictureOutcome {
+      if (!links.length) return { reply: { kind: 'content', files } }
+      const [url, ...moreUrls] = links
+      return { reply: { kind: 'link', url, moreUrls, files } }
     }
     const assets: AiImageAssetWriter = {
       async storeBase64(_userId, value) {
@@ -85,15 +90,12 @@ export function createCanvasPictureSender(options: CanvasPictureSenderOptions): 
         return describe(bytes, sourceId(bytes, files.length))
       },
       async storeRemoteUrl(_userId, url) {
-        try {
-          const bytes = await options.download(url)
-          files.push(bytes)
-          return describe(bytes, sourceId(bytes, files.length))
-        } catch (error) {
-          link = url
-          throw error
-        }
+        const bytes = await options.download(url)
+        const asset = describe(bytes, sourceId(bytes, files.length + 1))
+        files.push(bytes)
+        return asset
       },
+      deferRemoteDownload(url) { links.push(url) },
       async readOwned(_userId, assetId) {
         const bytes = sources.get(assetId)
         if (!bytes) throw new Error('没有找到要用的图片')
@@ -131,12 +133,11 @@ export function createCanvasPictureSender(options: CanvasPictureSenderOptions): 
           ...(mask ? { mask: { width: mask.width, height: mask.height, png: async () => mask.png } } : {}),
         }, progress)
       } else await service.generate(senderId, input, progress)
-      return { reply: { kind: 'content', files } }
+      return received()
     } catch (error) {
       if (!dispatched) throw new GenerationNotSubmitted(error instanceof Error ? error.message : String(error))
       // 图已经拿到一部分、或者拿到了下载地址：钱已经扣了，先把有的收好。
-      if (files.length) return { reply: { kind: 'content', files } }
-      if (link) return { reply: { kind: 'link', url: link } }
+      if (files.length || links.length) return received()
       // 服务端明明白白说了不行。有没有扣费要看用量明细，这里不替它说。
       if (status >= 400 && status < 500) return buildRefusedOutcome(error)
       throw error

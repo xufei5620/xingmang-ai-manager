@@ -41,39 +41,47 @@ export function createFolderBook({ userDataPath, storage }: { readonly userDataP
   })
   let queue: Promise<unknown> = Promise.resolve()
 
-  async function read(owner: RealmAccountOwner): Promise<readonly BookEntry[]> {
+  function enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const next = queue.then(work)
+    queue = next.catch(() => undefined)
+    return next
+  }
+
+  async function read(owner: RealmAccountOwner): Promise<readonly BookEntry[] | null> {
     try {
       return (await file.read(owner, ({ folders }) => (Array.isArray(folders) && folders.every(isEntry) ? folders : null)))?.value ?? []
     } catch (error) {
-      // 确定坏了的当作没选过，不然怎么重新选都是同一句「读取失败」。只是一时打不开的照样报错，不能把好的换掉。
-      if (error instanceof AutomationStoreError && error.code === 'STORAGE_DAMAGED') return []
+      // 读不懂不能拿旧编号授权。只有客户在系统选择框重新选好文件夹，才会另存一份清单。
+      if (error instanceof AutomationStoreError && error.code === 'STORAGE_DAMAGED') return null
       throw error
     }
   }
 
-  async function find(owner: RealmAccountOwner, folderId: string): Promise<BookEntry | null> {
-    return (await read(owner)).find((entry) => entry.folderId === folderId) ?? null
+  function find(owner: RealmAccountOwner, folderId: string): Promise<BookEntry | null> {
+    return enqueue(async () => (await read(owner))?.find((entry) => entry.folderId === folderId) ?? null)
   }
 
   return {
+    /** 用来提示哪些任务要重选文件夹。只读一次清单，不返回路径，也不替客户重新绑定。 */
+    readFolderIds(owner: RealmAccountOwner): Promise<ReadonlySet<string>> {
+      return enqueue(async () => new Set((await read(owner))?.map((entry) => entry.folderId)))
+    },
     /** 只收系统选择框给的路径，不收界面传来的。 */
     add(owner: RealmAccountOwner, folder: string): Promise<AutomationFolder> {
-      const added = queue.then(async () => {
+      return enqueue(async () => {
         const resolved = path.resolve(folder)
         // 整个磁盘给 AI 太大，对话那边也不收，在选的时候就说清楚。
         if (!path.isAbsolute(folder) || resolved.length > maxPathLength || resolved === path.parse(resolved).root) {
           throw new AutomationStoreError('STORAGE_FAILED', '不能选择整个磁盘，请选择其中的一个文件夹。')
         }
         const entries = await read(owner)
-        const known = entries.find((entry) => pathKey(entry.path) === pathKey(resolved))
+        const known = entries?.find((entry) => pathKey(entry.path) === pathKey(resolved))
         if (known) return toFolder(known)
-        if (entries.length >= maxEntries) throw new AutomationStoreError('STORAGE_FAILED', '选过的文件夹太多，请使用已有的文件夹。')
+        if (entries && entries.length >= maxEntries) throw new AutomationStoreError('STORAGE_FAILED', '选过的文件夹太多，请使用已有的文件夹。')
         const entry = { folderId: randomUUID(), path: resolved }
-        await file.write(owner, { folders: [...entries, entry] })
+        await file.write(owner, { folders: entries === null ? [entry] : [...entries, entry] })
         return toFolder(entry)
       })
-      queue = added.catch(() => undefined)
-      return added
     },
     async resolve(owner: RealmAccountOwner, folderId: string): Promise<AutomationFolder | null> {
       const entry = await find(owner, folderId)

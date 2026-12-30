@@ -1,7 +1,9 @@
 import path from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import { createFakeHostedChatPort } from '../native-chat/internal/fake.test-support'
+import { connectHostedChats } from '../native-chat/internal/hosted-chats'
 import type { HostedChatPort } from '../native-chat/internal/types'
+import { account, cleanUpServices, fixture as createChatFixture } from '../native-chat/service.test-support'
 import { failure } from '../native-chat/service-scope'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { AutomationConversationEvent } from './conversation-port'
@@ -25,6 +27,78 @@ function createFixture() {
   const send = (conversationId: string, lease = alice) => port.send({ lease, conversationId, clientRequestId: number, text: '做日报' })
   return { chats, port, paths, events, open, send }
 }
+
+describe('scheduled tasks with saved home preferences', () => {
+  afterEach(cleanUpServices)
+
+  it.each([
+    ['codex', { modelId: 'retired' }, 'MODEL_UNAVAILABLE'],
+    ['dsh', { modelId: 'retired' }, 'MODEL_UNAVAILABLE'],
+    ['claude', { reasoningEffort: 'retired' }, 'EFFORT_UNSUPPORTED'],
+    ['codex', { interactionMode: 'plan' }, 'INTERACTION_MODE_UNSUPPORTED'],
+    ['codex', { fastMode: true }, 'FAST_MODE_UNSUPPORTED'],
+  ] as const)('opens and sends once despite a stale %s preference %j', async (providerId, stale, code) => {
+    const home = createChatFixture({ options: {
+      interactionModeSupport: { supported: true, modes: ['default'], defaultMode: 'default' },
+    } })
+    const chats = connectHostedChats({ currentLease: () => account, home: home.chat, hidden: createChatFixture().chat })
+    const port = createHostedConversations(() => chats.port('automation'), { pathOf: async () => null })
+    const saved = {
+      modelId: 'fake-model-standard', reasoningEffort: 'high', permissionMode: 'full-access', interactionMode: 'default',
+      fastMode: null, updatedAt: '2026-12-24T00:00:00.000Z', ...stale,
+    } as const
+    await home.store.update(account, index => { index.defaults[providerId] = saved })
+    const input = { lease: account, providerId, title: '日报', folderId: null }
+    const request = { lease: account, providerId, projectPath: null, permission: 'ask-every-write' } as const
+    expect(await home.chat.createConversation({ providerId, permissionMode: 'ask' })).toMatchObject({ ok: false, error: { code } })
+    expect(await chats.port('remote').open(request)).toMatchObject({ ok: false, error: { code } })
+    const opened = await port.open(input)
+    expect(opened).toMatchObject({ ok: true })
+    if (!opened.ok) throw new Error(opened.reason)
+    expect(await port.send({ lease: account, conversationId: opened.conversationId, clientRequestId: number, text: '整理日报' }))
+      .toEqual({ outcome: 'accepted' })
+    await home.idle()
+    const index = await home.store.read(account)
+    expect(index.defaults[providerId]).toEqual(saved)
+    expect(index.conversations).toMatchObject([{
+      providerId, modelId: 'fake-model-standard', reasoningEffort: code === 'EFFORT_UNSUPPORTED' ? 'medium' : 'high',
+      interactionMode: 'default', fastMode: null, permissionMode: 'ask',
+    }])
+    expect(home.operations.flatMap(adapter => adapter.getCalls().sendMessage)).toHaveLength(1)
+  })
+
+  it('keeps supported choices and refuses invalid explicit choices, even for a task', async () => {
+    const home = createChatFixture()
+    const chats = connectHostedChats({ currentLease: () => account, home: home.chat, hidden: createChatFixture().chat })
+    const automation = chats.port('automation')
+    const request = { lease: account, providerId: 'codex', projectPath: null, permission: 'ask-every-write' } as const
+    home.listAccountModels.mockResolvedValue(['fake-model-standard', 'fake-model-unreadable'])
+    const valid = { modelId: 'fake-model-unreadable', interactionMode: 'plan' } as const
+    expect(await home.chat.updateDefaults({ providerId: 'codex', ...valid })).toMatchObject({ ok: true })
+    expect(await automation.open({ ...request, modelId: 'retired' })).toMatchObject({ ok: false, error: { code: 'MODEL_UNAVAILABLE' } })
+    expect(await automation.open({ ...request, reasoningEffort: 'retired' })).toMatchObject({ ok: false, error: { code: 'EFFORT_UNSUPPORTED' } })
+    const opened = await automation.open(request)
+    if (!opened.ok) throw new Error(opened.error.code)
+    expect((await home.store.read(account)).conversations).toMatchObject([{ ...valid, permissionMode: 'ask' }])
+    // A conversation already has its own selection. Even its first send must not change that model.
+    home.listAccountModels.mockResolvedValue(['fake-model-standard'])
+    home.chat.hosted.forgetTools()
+    expect(await automation.send({
+      lease: account, conversationId: opened.data.conversationId, clientRequestId: number, text: '整理日报', permission: 'ask-every-write',
+    })).toMatchObject({ outcome: 'not-sent', error: { code: 'MODEL_UNAVAILABLE' } })
+    expect(home.beginTurn).not.toHaveBeenCalled()
+  })
+
+  it('never falls back to full access when ask is unavailable', async () => {
+    const home = createChatFixture({ options: { permissionModes: ['full-access'], defaultPermissionMode: 'full-access' } })
+    const chats = connectHostedChats({ currentLease: () => account, home: home.chat, hidden: createChatFixture().chat })
+    const port = createHostedConversations(() => chats.port('automation'), { pathOf: async () => null })
+    expect(await port.open({ lease: account, providerId: 'codex', title: '日报', folderId: null }))
+      .toEqual({ ok: false, reason: 'ai-unavailable' })
+    expect((await home.store.read(account)).conversations).toEqual([])
+    expect(home.beginTurn).not.toHaveBeenCalled()
+  })
+})
 
 describe('hosted conversations for scheduled tasks', () => {
   it('asks before every write, and tells the customer only the folder name', async () => {
@@ -136,6 +210,11 @@ describe('hosted conversations for scheduled tasks', () => {
   it.each([
     ['MODEL_TEMPORARILY_UNAVAILABLE', 'model-unavailable'],
     ['MODEL_UNAVAILABLE', 'model-unavailable'],
+    ['CHAT_ALLOWANCE_LIMIT', 'chat-allowance-limit'],
+    ['SUBSCRIPTION_LIMIT', 'subscription-limit'],
+    ['EFFORT_UNSUPPORTED', 'ai-unavailable'],
+    ['INTERACTION_MODE_UNSUPPORTED', 'ai-unavailable'],
+    ['FAST_MODE_UNSUPPORTED', 'ai-unavailable'],
     ['PROVIDER_UNAVAILABLE', 'ai-unavailable'],
     ['INSUFFICIENT_BALANCE', 'insufficient-balance'],
   ] as const)('keeps the cause and progress of a failed turn without resending: %s', async (code, reason) => {
@@ -146,6 +225,17 @@ describe('hosted conversations for scheduled tasks', () => {
     chats.turns[0].fail(failure(code, '上游返回的原文'))
     expect(events.at(-1)).toEqual({ conversationId, clientRequestId: number, type: 'failed', reason, hasProgress: true, stillOpen: false })
     expect(chats.turns).toHaveLength(1)
+  })
+
+  it.each([
+    ['CHAT_ALLOWANCE_LIMIT', 'chat-allowance-limit'],
+    ['SUBSCRIPTION_LIMIT', 'subscription-limit'],
+    ['MODEL_TEMPORARILY_UNAVAILABLE', 'model-unavailable'],
+  ] as const)('keeps an unsent refusal specific and drops the raw message for %s', async (code, reason) => {
+    const { chats, open, send } = createFixture()
+    chats.port.send = async () => ({ outcome: 'not-sent', error: failure(code, '上游返回的原文') })
+    expect(await send(await open())).toEqual({ outcome: 'not-sent', reason })
+    expect(chats.turns).toHaveLength(0)
   })
 
   it('keeps an unclear send unclear, and names why others failed', async () => {

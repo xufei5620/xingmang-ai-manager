@@ -75,13 +75,15 @@ export interface AgentTool {
   /** 没有封面的（WorkBuddy）详情顶上是一块素色。 */
   cover?: AgentCover
   status: AgentStatus
-  /** 这台电脑没有对应的桌面版，改为引导客户使用命令行版。 */
+  /** 这台电脑没有对应的桌面端，改为引导客户使用命令行版。 */
   readonly desktopUnsupported?: true
   /** 能选的账号来源。只有一种时只写出来，不给选。 */
   sources: ReadonlyArray<AgentSource>
   /** 现在用的是哪一种。认不出来时不给，一个都不亮。 */
   sourceId?: AgentSourceId
   configIssue?: 'broken' | 'incomplete'
+  /** 只认主程序核实的结果，来源为空不代表另一个账号。 */
+  usesAnotherAccount?: true
   /** 改过来源、而工具还开着：重新打开才生效。 */
   needsRestart?: boolean
   models?: ReadonlyArray<AgentChoice>
@@ -111,6 +113,8 @@ export interface AgentsPageProps {
   moreTools: ReadonlyArray<MoreTool>
   /** 开着详情的那一个，不给就是没开。 */
   openToolId?: string
+  /** 列表没读到时仍保留当前型号和上次读到的选项。 */
+  modelListError?: { message: string; retry(): void }
   /** 从首页点「去安装」过来的是哪一个：翻到它的卡片，停在那颗按钮上。 */
   arrivedToolId?: string
   /** 能选装到哪个盘时才给；主程序先挑好剩余空间最大的那个。 */
@@ -130,7 +134,8 @@ export interface AgentsPageProps {
   /** 软件不能替客户重启电脑时不给，按钮就不显示。 */
   onRestartComputer?(): void
   onRecheck(id: string): void
-  onSourceChange(id: string, source: Exclude<AgentSourceId, 'own-key'>): void
+  switchingAccountIds?: ReadonlySet<string>
+  onSourceChange(id: string, source: Exclude<AgentSourceId, 'own-key'>, options?: { onlyIfAnotherAccount: true }): void
   /** 去填自有 API Key，填过的是去换一把。在 `OwnKeyDialog` 里填，这一页不经手密钥。 */
   onEnterOwnKey(id: string): void
   onModelChange(id: string, modelId: string): void

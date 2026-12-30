@@ -35,6 +35,20 @@ describe('taking up a conversation that was cut off', () => {
     expect(decideTakeUp({ detail: failed('INSUFFICIENT_BALANCE', true), rechargedBalanceLabel: '￥10.00' })).toEqual({ kind: 'continue' })
   })
 
+  it.each(['CHAT_ALLOWANCE_LIMIT', 'SUBSCRIPTION_LIMIT', 'MODEL_TEMPORARILY_UNAVAILABLE'] as const)('only opens the conversation for %s before or after work', code => {
+    for (const progress of [false, true]) {
+      expect(decideTakeUp({ detail: failed(code, progress) }, progress)).toEqual({ kind: 'look' })
+    }
+    const blocked = outgoing({ kind: 'blocked', code })
+    expect(decideTakeUp({ detail: failed('NETWORK_ERROR', true), outgoing: blocked })).toEqual({ kind: 'look' })
+  })
+
+  it('does not repeat a request that needs a reinstall', () => {
+    const failure = { code: 'PROVIDER_UNAVAILABLE', customerMessage: '请在星芒里重新安装 Codex。', retryable: false } as const
+    expect(decideTakeUp({ detail: stopped({ failure, hasProgress: true }) })).toEqual({ kind: 'look' })
+    expect(decideTakeUp({ detail: createFakeConversation('a'), outgoing: outgoing({ kind: 'blocked', ...failure }) })).toEqual({ kind: 'look' })
+  })
+
   it('does not send a request again by itself once it had left, because that may charge twice', () => {
     const failure = { code: 'NETWORK_ERROR' as const, customerMessage: '出错了', retryable: true }
     expect(decideTakeUp({ detail: stopped({ failure, hasProgress: false, requestSent: true }) })).toEqual({ kind: 'look' })

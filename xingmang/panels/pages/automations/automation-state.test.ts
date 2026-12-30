@@ -61,6 +61,15 @@ describe('automation schedule wording', () => {
 })
 
 describe('automation run actions', () => {
+  it.each([
+    ['chat-allowance-limit', '对话密钥额度不足'],
+    ['subscription-limit', '订阅额度暂不可用'],
+  ] as const)('names %s and keeps the action chosen by the main process', (failureReason, label) => {
+    const interrupted = run('failed', { failureReason, resume: 'continue' })
+    expect(describeRun(interrupted).label).toBe(label)
+    expect(runActions(interrupted)).toEqual(['continue'])
+  })
+
   it('suggests changing the model and keeps the normal continue action after progress', () => {
     const interrupted = run('failed', { failureReason: 'model-unavailable', resume: 'continue' })
     expect(describeRun(interrupted).label).toBe('这个模型暂时用不了，换一个模型试试')
@@ -89,11 +98,22 @@ describe('automation run actions', () => {
     expect(waiting({ declineOnly: true }).detail).toBe('只能拒绝')
   })
 
-  it('says on Windows when the chosen AI stops to ask, and nothing on other systems', () => {
-    expect(describeWaiting('windows', 'codex')).toContain('读取文件、运行命令')
-    expect(describeWaiting('windows', 'claude')).toContain('修改文件、运行命令')
+  it('includes file reads as well as writes for Codex on Windows', () => {
+    expect(describeWaiting('windows', 'codex')).toBe('在 Windows 上，读取文件、修改文件、运行命令前会先询问，无人确认时会停下等待。')
+  })
+
+  it.each(['windows', 'macos', 'linux'] as const)('warns about unattended writes and commands on %s', (platform) => {
+    for (const providerId of ['claude', 'dsh', 'codex']) {
+      if (platform === 'windows' && providerId === 'codex') continue
+      const warning = describeWaiting(platform, providerId)
+      expect(warning).toContain('修改文件、运行命令前会先询问，无人确认时会停下等待')
+      expect(warning).not.toMatch(/Windows|读取文件/)
+    }
+  })
+
+  it('waits for a platform and a chosen AI before showing the warning', () => {
     expect(describeWaiting('windows', '')).toBeNull()
-    expect(describeWaiting('macos', 'codex')).toBeNull()
+    expect(describeWaiting('macos', '')).toBeNull()
     expect(describeWaiting(undefined, 'codex')).toBeNull()
   })
 

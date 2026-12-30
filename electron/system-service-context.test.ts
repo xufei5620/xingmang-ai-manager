@@ -2,9 +2,13 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createAiChatService, type AiChatStreamEvent } from './ai-chat-service'
 import { AppSettingsStore } from './app-settings'
 import { inspectProviderConfig as realInspectProviderConfig } from './config-files'
 import type { DownloadAccelerationLease } from './download-acceleration'
+import { safeAccountError } from './native-chat/service-runtime-errors'
+import { mapErrorToNativeChatError } from './native-chat/types'
+import { relayQuotaFailureMessages } from './relay-quota-failure'
 import { createServiceContext } from './system-service-context'
 import type { SystemServiceOptions } from './system-service'
 
@@ -38,6 +42,59 @@ function lease(accelerated: boolean) {
 }
 
 describe('system service context', () => {
+  it.each([
+    ['solov-api', { code: 'API_KEY_QUOTA_EXHAUSTED' }, 'CHAT_ALLOWANCE_LIMIT', '额度上限已用完'],
+    ['solov', { code: 'pre_consume_token_quota_failed' }, 'CHAT_ALLOWANCE_LIMIT', '剩余额度不足'],
+    ['solov-api', { type: 'billing_error', message: 'api key 5小时限额已用完' }, 'CHAT_ALLOWANCE_LIMIT', '5小时限额已用完'],
+    ['solov-api', { type: 'billing_error', message: 'daily usage limit exceeded' }, 'SUBSCRIPTION_LIMIT', '每日限额已用完'],
+    ['solov', { code: 'subscription_quota_exhausted' }, 'SUBSCRIPTION_LIMIT', '订阅额度已用完'],
+  ] as const)('preserves a structured %s limit through the model probe: %j', async (site, rejection, code, reason) => {
+    const relayFetch = vi.fn<typeof fetch>(async () => Response.json({ error: { message: 'private', ...rejection } }, { status: 403 }))
+    const context = createContext({ getRelaySiteId: () => site, relayFetch })
+    const failure = await context.fetchAvailableModels('fixture-only').then(() => null, (error: unknown) => error)
+    const result = mapErrorToNativeChatError(safeAccountError(failure, { siteId: site === 'solov' ? 'xm' : 'api' }))
+    expect(result.code).toBe(code)
+    expect(result.customerMessage).toContain(reason)
+    expect(result.customerMessage).not.toMatch(/private|fixture-only|充值/)
+    expect(mapErrorToNativeChatError(result)).toEqual(result)
+  })
+
+  it.each([
+    ['solov', { error: { code: 'insufficient_user_quota', message: '用户额度不足' } }, true],
+    ['solov-api', { code: 'INSUFFICIENT_BALANCE', message: 'Insufficient account balance' }, true],
+    ['solov-api', { error: { type: 'billing_error', message: 'insufficient balance' } }, true],
+    ['solov', { error: { message: '用户额度不足' } }, false],
+    ['solov', { type: 'upstream_error', error: { code: 'insufficient_user_quota', message: '用户额度不足' } }, false],
+    ['solov-api', { error: { code: 'insufficient_user_quota', message: '用户额度不足' } }, false],
+  ] as const)('keeps only the verified %s model probe decision for both chat paths: %j', async (site, payload, confirmed) => {
+    const relayFetch = vi.fn<typeof fetch>(async () => Response.json({ ...payload, extra: 'private' }, { status: 403 }))
+    const context = createContext({ getRelaySiteId: () => site, relayFetch })
+    const failure = await context.fetchAvailableModels('fixture-only', { routed: true }).then(() => null, (error: unknown) => error)
+    expect(failure).toBeInstanceOf(Error)
+    expect(String(failure)).toContain('模型查询失败，服务返回 403')
+    expect(JSON.stringify(failure)).not.toMatch(/private|fixture-only|用户额度不足|INSUFFICIENT_BALANCE/)
+    expect(relayFetch).toHaveBeenCalledTimes(1)
+    const siteId = site === 'solov' ? 'xm' : 'api'
+    const message = confirmed ? relayQuotaFailureMessages.balance : '这个模型暂时用不了，换一个模型试试'
+    const native = mapErrorToNativeChatError(safeAccountError(failure, { siteId }))
+    expect(native).toMatchObject({ code: confirmed ? 'INSUFFICIENT_BALANCE' : 'MODEL_TEMPORARILY_UNAVAILABLE', customerMessage: message })
+    for (const other of [{ siteId, hasBalance: true }, { siteId: siteId === 'xm' ? 'api' : 'xm' }] as const) {
+      expect(safeAccountError(failure, other).code).toBe('MODEL_TEMPORARILY_UNAVAILABLE')
+    }
+    const events: AiChatStreamEvent[] = []
+    const fetchImpl = vi.fn<typeof fetch>()
+    const service = createAiChatService({
+      credentialCoordinator: { async resolveCredential() { throw failure } }, fetchImpl,
+      backend: site === 'solov' ? 'new-api' : 'sub2api', emit: (_sender, event) => events.push(event),
+    })
+    const input = { group: 'test', model: 'gpt-5.4', messages: [{ role: 'user' as const, content: 'hi' }] }
+    service.start({ ...input, senderId: 1, requestId: 'before-send' })
+    await service.whenIdle()
+    expect(events).toEqual([expect.objectContaining({ type: 'error', code: 'upstream-http-error', message })])
+    await expect(service.completeOnce(input)).rejects.toMatchObject({ answered: false, quota: confirmed ? 'balance' : 'unavailable', message })
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
   it('fails closed when the host does not say how commands may run', () => {
     const context = createContext()
 

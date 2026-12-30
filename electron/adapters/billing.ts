@@ -40,6 +40,8 @@ type BillingClient = Pick<RelayBackendClient,
 
 export interface BillingAdapterOptions extends BillingReadObservers {
   client: BillingClient
+  /** 只给主进程的托盘和余额提醒，沿用原始额度，不从展示用的套餐信息推算。 */
+  onSubscriptionRead?(self: Awaited<ReturnType<BillingClient['getSubscriptionSelf']>>): void
   assertReady(): void
   accountWork: Pick<AccountWorkGate, 'run'>
   paymentWindow: BillingPaymentWindow & Pick<PaymentWindowController, 'close' | 'isOpen'>
@@ -217,6 +219,9 @@ export function createBillingAdapter(options: BillingAdapterOptions) {
     ])
     check(lease)
     const data = toUiSubscriptionSelf(lease.siteId, self, plans)
+    if (subscriptionRead === request) {
+      try { options.onSubscriptionRead?.(self) } catch { /* 托盘更新不影响客户查看套餐。 */ }
+    }
     const signature = JSON.stringify(data)
     if (subscriptionRead === request && signature !== lastSubscription) {
       lastSubscription = signature

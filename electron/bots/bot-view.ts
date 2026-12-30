@@ -4,6 +4,7 @@ import { CHAT_MODEL_UNAVAILABLE_MESSAGE } from '../ui-bridge/core/chat-contract'
 import type { ModelFamilyOption } from '../unattended-model/client'
 import type { StoredBot, StoredSite, StoredTidy } from './bot-schema'
 import type { ChatQuestionPromptRequest, CompanionCustomResult, CompanionDetail, CompanionDraft, CompanionNewsResult, CompanionProgress, CompanionRunRecord, CompanionSite, CompanionSourceFile, CompanionState, CompanionStopReason, CompanionSummary, CompanionTidyPlan } from './contract'
+import { hasUnsavedOutput, missingOutputDetail } from './outputs'
 import { identifyRun } from './run-identity'
 import { sourceLimits } from './source-files'
 import { folderDisplayName, type FolderGuardContext } from './tidy-folder'
@@ -41,6 +42,7 @@ const stopLabels: Readonly<Record<CompanionStopReason, readonly [status: string,
 }
 
 export function isSetUp(bot: StoredBot): boolean {
+  if (bot.kind === 'custom' && !bot.draft && bot.source?.selected.length === 0) return false
   if (bot.kind === 'news') return bot.news !== null && bot.news.topics.length > 0 && bot.sites.length > 0
   return bot.kind !== 'tidy' || bot.folder?.allowed === true
 }
@@ -83,26 +85,37 @@ function describeStatus(bot: StoredBot, state: CompanionState, activity: BotActi
       if (activity?.step === 'moving') return '整理中'
       if (activity?.step === 'restoring') return '还原中'
       return bot.kind === 'tidy' ? '分析文件中' : bot.kind === 'news' ? '检索中' : '运行中'
-    case 'setup-required': return bot.kind === 'tidy' ? '未选择文件夹' : bot.news?.topics.length ? '未添加网站' : '未设置主题'
+    case 'setup-required':
+      if (bot.kind === 'custom') return '请重新选择文件'
+      return bot.kind === 'tidy' ? '未选择文件夹' : bot.news?.topics.length ? '未添加网站' : '未设置主题'
     case 'paused': return '已暂停'
     case 'stopped': return stopLabels[bot.stopReason ?? 'customer'][0]
     case 'awaiting-answer': return '待回答'
     case 'awaiting-confirmation': return '整理方案待确认'
-    case 'idle': return newFiles > 0 ? `发现 ${newFiles} 个新文件` : describeIdle(bot)
+    case 'idle':
+      if (hasUnsavedOutput(bot)) return '文件待保存'
+      return newFiles > 0 ? `发现 ${newFiles} 个新文件` : describeIdle(bot)
   }
 }
 
-function describeAttention(bot: StoredBot, state: CompanionState, newFiles: number): string | null {
-  if (state === 'awaiting-answer') return bot.question!.items[0]!.question
-  if (state === 'stopped' && bot.stopReason !== null && bot.stopReason !== 'customer') return stopLabels[bot.stopReason][1]
+function describeAttention(bot: StoredBot, state: CompanionState, newFiles: number): Pick<CompanionSummary, 'attentionText' | 'attentionKind'> {
+  if (hasUnsavedOutput(bot)) return { attentionKind: 'save-output', attentionText: '表格尚未保存，请选择保存位置' }
+  if (state === 'setup-required' && bot.kind === 'custom') return { attentionText: '请在权限里选择要读取的文件' }
+  if (state === 'awaiting-answer') return { attentionText: bot.question!.items[0]!.question }
+  if (state === 'stopped' && bot.stopReason !== null && bot.stopReason !== 'customer') return { attentionText: stopLabels[bot.stopReason][1] }
   if (state === 'awaiting-confirmation' && bot.tidy) {
     const { files, folders } = countPlanned(bot.tidy)
-    return files === 0 ? '没有找到能归类的文件' : `将 ${files} 个文件整理到 ${folders} 个文件夹`
+    return { attentionText: files === 0 ? '没有找到能归类的文件' : `将 ${files} 个文件整理到 ${folders} 个文件夹` }
   }
   // 停过以后又来了新文件，照样要问。
-  if ((state === 'idle' || state === 'stopped') && newFiles > 0) return `发现 ${newFiles} 个新文件，是否允许读取？`
-  if (state === 'idle' && bot.kind === 'news' && bot.last?.outcome === 'few-results') return '资讯较少，建议添加来源'
-  return state === 'idle' && bot.tidy?.phase === 'moved' && bot.tidy.notMoved.length > 0 ? `整理未完成，剩余 ${bot.tidy.notMoved.length} 个文件` : null
+  if ((state === 'idle' || state === 'stopped') && newFiles > 0) {
+    return { attentionKind: 'new-files', attentionText: `发现 ${newFiles} 个新文件，是否允许读取？` }
+  }
+  if (state === 'idle' && bot.kind === 'news' && bot.last?.outcome === 'few-results') return { attentionText: '资讯较少，建议添加来源' }
+  if (state === 'idle' && bot.tidy?.phase === 'moved' && bot.tidy.notMoved.length > 0) {
+    return { attentionText: `整理未完成，剩余 ${bot.tidy.notMoved.length} 个文件` }
+  }
+  return { attentionText: null }
 }
 
 /** 勾选以后才出现、能读的文件。客户点「忽略」以后就不再算新的。 */
@@ -124,6 +137,7 @@ function buildQuestion(bot: StoredBot, sessionRevision: number): ChatQuestionPro
  */
 function identifyWaiting(bot: StoredBot, state: CompanionState, newFiles: readonly CompanionSourceFile[]): NonNullable<CompanionSummary['waiting']> {
   const { last, question, tidy } = bot
+  if (last && hasUnsavedOutput(bot)) return { id: identifyRun(last), since: last.startedAt ?? last.scheduledFor }
   if (state === 'awaiting-answer' && question) {
     // 答案没送出去、退回来重新等同一个问题的，也是又停下一次。
     const startedAt = bot.run?.startedAt ?? last?.startedAt ?? ''
@@ -143,17 +157,17 @@ function identifyWaiting(bot: StoredBot, state: CompanionState, newFiles: readon
 export function buildSummary(bot: StoredBot, activity: BotActivity | null, { sessionRevision, files, pendingSave }: SummaryContext): CompanionSummary {
   const state = pendingSave ? 'save-pending' : resolveState(bot, activity)
   const newFiles = findNewFiles(bot, files)
-  const attentionText = pendingSave?.message ?? describeAttention(bot, state, newFiles.length)
+  const attention = pendingSave ? { attentionText: pendingSave.message } : describeAttention(bot, state, newFiles.length)
   const question = state === 'awaiting-answer' ? buildQuestion(bot, sessionRevision) : null
   return {
     companionId: bot.botId, kind: bot.kind, name: bot.name, avatar: bot.avatar,
     state, schedulePaused: bot.paused, stopReason: activity ? null : bot.stopReason,
     statusLabel: describeStatus(bot, state, activity, newFiles.length),
-    needsCustomer: attentionText !== null, attentionText,
+    needsCustomer: attention.attentionText !== null, ...attention,
     newFiles: newFiles.slice(0, sourceLimits.listed), quickQuestion: question && question.questions[0]!.options.length <= 3 ? question : null,
     lastRun: bot.last,
     waiting: pendingSave ? { id: pendingSave.id, since: bot.run?.startedAt ?? null }
-      : attentionText === null ? null : identifyWaiting(bot, state, newFiles),
+      : attention.attentionText === null ? null : identifyWaiting(bot, state, newFiles),
   }
 }
 
@@ -176,11 +190,14 @@ function buildFiles(bot: StoredBot, files: readonly CompanionSourceFile[]): read
   return bot.folder?.allowed ? files.slice(0, sourceLimits.listed).map((file) => ({ ...file, selected: selected.has(file.name) })) : []
 }
 
-function buildResult({ result, memories }: StoredBot): CompanionCustomResult | CompanionNewsResult | null {
+function buildResult(bot: StoredBot): CompanionCustomResult | CompanionNewsResult | null {
+  const { result, memories } = bot
   if (result === null) return null
   if (result.kind === 'custom') {
+    const unsaved = hasUnsavedOutput(bot)
     return {
-      kind: 'custom', blocks: result.blocks, outputFiles: result.outputs.map(({ fileId, name }) => ({ fileId, name })),
+      kind: 'custom', blocks: result.blocks,
+      outputFiles: result.outputs.map(({ fileId, name, path }) => ({ fileId, name, ...(unsaved && path === null && { unsaved: true as const }) })),
       printable: result.blocks.some(({ type }) => type === 'exercises' || type === 'table'),
     }
   }
@@ -206,7 +223,8 @@ export function buildDraft(bot: StoredBot, activity: BotActivity | null, context
 
 export function buildDetail(bot: StoredBot, activity: BotActivity | null, context: ViewContext): CompanionDetail {
   const summary = buildSummary(bot, activity, context)
-  const armed = !context.pendingSave && bot.after !== null && !bot.paused && summary.state !== 'setup-required' && (bot.stopReason === null || bot.stopReason === 'customer')
+  const unsaved = hasUnsavedOutput(bot)
+  const armed = !context.pendingSave && bot.after !== null && !bot.paused && !unsaved && summary.state !== 'setup-required' && (bot.stopReason === null || bot.stopReason === 'customer')
   // 正在看文件夹里有什么的时候，上一份方案先不摆出来。
   const showsPlan = bot.tidy !== null && activity?.step !== 'running' && activity?.step !== 'queued'
   return {
@@ -222,7 +240,7 @@ export function buildDetail(bot: StoredBot, activity: BotActivity | null, contex
     news: bot.news && { topics: bot.news.topics, sites: bot.sites.map(toSite), recommendedSources: { available: false, enabled: false } },
     question: activity ? null : buildQuestion(bot, context.sessionRevision), questionRestored: !activity && context.questionRestored,
     progress: activity?.progress ?? null,
-    stopDetail: bot.stopDetail, currentRun: bot.last, olderResult: findOlderResult(bot),
+    stopDetail: bot.stopDetail ?? (unsaved ? missingOutputDetail : null), currentRun: bot.last, olderResult: findOlderResult(bot),
     tidyPlaces: bot.kind === 'tidy' && !showsPlan ? context.tidyPlaces : [],
     result: context.pendingSave ? null : showsPlan && bot.tidy ? buildPlan(bot.tidy, activity) : activity || bot.question ? null : buildResult(bot),
     history: markRestorable(bot),

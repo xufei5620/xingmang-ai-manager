@@ -107,7 +107,7 @@ const runStatuses: ReadonlySet<string> = new Set<StoredRunStatus>([
 ])
 const failureReasons: ReadonlySet<string> = new Set<AutomationFailureReason>([
   'network', 'insufficient-balance', 'model-unavailable', 'ai-unavailable', 'ai-busy', 'tool-exited', 'folder-unavailable',
-  'app-restarted', 'account-switched', 'conversation-in-use', 'other',
+  'app-restarted', 'account-switched', 'conversation-in-use', 'other', 'chat-allowance-limit', 'subscription-limit',
 ])
 const changeActions: ReadonlySet<string> = new Set<AutomationPendingChange['action']>(['create', 'modify', 'delete', 'move', 'several'])
 
@@ -172,6 +172,19 @@ export function isStoredRun(value: unknown): value is StoredRun {
     && isNullable(value.costLabel, isShortText)
 }
 
+// 旧版逐条检查 failureReason，遇到新值会把整份任务文件当成损坏。旧字段沿用 other，
+// 新版只认这两种额度原因，读完就去掉附加字段，免得客户接着做以后又带上旧原因。
+function encodeRun({ quotaFailureReason: _ignored, ...run }: StoredRun & { quotaFailureReason?: unknown }) {
+  const { failureReason } = run
+  return failureReason === 'chat-allowance-limit' || failureReason === 'subscription-limit'
+    ? { ...run, failureReason: 'other', quotaFailureReason: failureReason } : run
+}
+
+function decodeRun({ quotaFailureReason, ...run }: StoredRun & { quotaFailureReason?: unknown }): StoredRun {
+  return run.failureReason === 'other' && (quotaFailureReason === 'chat-allowance-limit' || quotaFailureReason === 'subscription-limit')
+    ? { ...run, failureReason: quotaFailureReason } : run
+}
+
 /** 还要客户处理的一直留着；结果没确认的不因为数量满了被挤掉，满 90 天才清。 */
 function mustKeep(run: StoredRun, oldest: number): boolean {
   if (run.status === 'unconfirmed') return run.pauseReason !== null || Date.parse(run.startedAt) >= oldest
@@ -206,12 +219,12 @@ export function createAutomationStore({ userDataPath, storage }: {
       const loaded = await file.read<AutomationState>(owner, ({ tasks, runs, skipCatchUp }) => {
         if (skipCatchUp !== undefined && skipCatchUp !== true) return null
         if (!Array.isArray(tasks) || !tasks.every(isStoredTask) || !Array.isArray(runs) || !runs.every(isStoredRun)) return null
-        return skipCatchUp ? { tasks, runs, skipCatchUp } : { tasks, runs }
+        return { tasks, runs: runs.map(decodeRun), ...(skipCatchUp && { skipCatchUp }) }
       })
       if (!loaded) return { tasks: [], runs: [] }
       return loaded.restored ? { ...loaded.value, restored: true } : loaded.value
     },
-    write: (owner, { tasks, runs, skipCatchUp }) => file.write(owner, { tasks, runs, skipCatchUp }),
+    write: (owner, { tasks, runs, skipCatchUp }) => file.write(owner, { tasks, runs: runs.map(encodeRun), skipCatchUp }),
     refreshPrevious: (owner) => file.refreshPrevious(owner),
   }
 }

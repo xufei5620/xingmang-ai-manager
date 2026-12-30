@@ -11,6 +11,7 @@ const { debFileName, manifestArchitecture } = require('./linux-artifact-names.cj
 const { liveNodesUrl } = require('./acceleration-nodes.cjs')
 const { assertReleaseSite, buildReleasePlan } = require('./release-sites.cjs')
 const { planReleaseTag } = require('./release-tag-plan.cjs')
+const { assertNotWithdrawn, assessPublish } = require('./publish-guard.cjs')
 const { applyStatusChanges, parseReleaseWithdrawals } = require('./service-status.cjs')
 const workflow = YAML.parse(fs.readFileSync(path.join(__dirname, '../.github/workflows/publish-release.yml'), 'utf8'))
 
@@ -215,6 +216,96 @@ test('accepts empty status, maintenance, scoped withdrawals and unrelated extens
   assert.deepEqual(parseReleaseWithdrawals(JSON.stringify({
     badVersions: [' v0.2.28 '], badVersionPlatforms: { '0.2.28': [' Mac-x64 '] }, custom: 1,
   })), ['0.2.28'])
+})
+
+test('clearing the last status entry preserves extensions without making the empty status ambiguous', () => {
+  const custom = { message: 'ok', nested: [1, 2] }
+  const version = '0.2.29'
+  const manifest = installerManifest(version, 'setup')
+  for (const [start, clear] of [
+    [{ maintenance: 'on' }, { maintenance: 'off' }],
+    [{ 'bad-versions': '0.2.29@mac' }, { 'bad-versions': '-0.2.29' }],
+    [{ rollout: '0.2.29 20' }, { rollout: 'none' }],
+  ]) {
+    const original = applyStatusChanges({ custom }, start)
+    const cleared = applyStatusChanges(original, clear)
+    assert.deepEqual(cleared.custom, custom)
+    const text = JSON.stringify(cleared)
+    assert.deepEqual(parseReleaseWithdrawals(text), [])
+    assert.deepEqual(planReleaseTag({
+      version, shippedSha: 'a'.repeat(40), statusText: text, apiStatusText: text,
+    }), { action: 'create' })
+    assert.doesNotThrow(() => assertNotWithdrawn(manifest, text, 'latest.yml'))
+  }
+  const unknown = { updatedAt: '2026-12-29T00:00:00Z', custom }
+  assert.throws(() => parseReleaseWithdrawals(JSON.stringify(unknown)), /看不懂/)
+  assert.throws(() => parseReleaseWithdrawals(JSON.stringify(applyStatusChanges(unknown, {}))), /看不懂/)
+})
+
+for (const [problem, field] of [
+  ['a non-string feature', { featuresOff: [{ feature: ['install:codex'] }] }],
+  ['a non-string page', { knownIssues: [{ page: ['home'], message: '维护中' }] }],
+  ['a service failure', { failed: true }],
+  ['a service error code', { 'error-code': 503 }],
+  ['a failed response', { is_success: false, errMsg: 'unavailable' }],
+  ['a misspelled withdrawal list', { bad_versions: ['0.2.29'] }],
+  ['a second withdrawal list', { BadVersions: ['0.2.29'] }],
+  ['an unfamiliar withdrawal list', { withdrawnVersions: ['0.2.29'] }],
+  ['an ambiguous platform map', { badVersionsPlatforms: { '0.2.29': ['mac'] } }],
+]) {
+  test(`rejects ${problem} alongside real status fields at tag and upload time`, () => {
+    const version = '0.2.29'
+    const body = JSON.stringify({ maintenance: { active: false }, badVersions: [], ...field })
+    for (const key of ['statusText', 'apiStatusText']) {
+      for (const tagTarget of ['', 'a'.repeat(40), 'b'.repeat(40)]) {
+        assert.throws(() => planReleaseTag({
+          version, shippedSha: 'a'.repeat(40), tagTarget, [key]: body,
+        }), /service-status\.json.*tag 没动/)
+      }
+    }
+    assert.throws(() => assertNotWithdrawn(installerManifest(version, 'setup'), body, 'latest.yml'), /service-status\.json.*看不懂/)
+  })
+}
+
+test('withdrawal registration and both release checks reject ambiguous versions even without a live feed', () => {
+  for (const version of ['0.02.29', '0.2.29+build.1', '0.2.100000', '0.2.29-rc..1', '0.2.29-rc.01', '0.2.29-9007199254740992']) {
+    const manifest = installerManifest(version, 'setup')
+    assert.throws(() => applyStatusChanges({}, { 'bad-versions': version }), /版本号/, version)
+    assert.throws(() => planReleaseTag({ version, shippedSha: 'a'.repeat(40) }), /版本号.*tag 没动/, version)
+    assert.throws(() => assessPublish(manifest, null, 'latest.yml', 'xm'), /版本号/, version)
+    assert.throws(() => assertNotWithdrawn(manifest, '{}', 'latest.yml'), /版本号/, version)
+    assert.throws(() => parseReleaseWithdrawals(JSON.stringify({ badVersions: [version] })), /撤回名单/, version)
+  }
+})
+
+test('checks the version in live manifests as well as in the candidate and the withdrawal list', () => {
+  const ambiguous = installerManifest('0.02.28', 'previous')
+  const version = '0.2.29'
+  const current = installerManifest(version, 'setup')
+  assert.throws(() => planReleaseTag({
+    version, shippedSha: 'a'.repeat(40), liveManifests: { 'latest.yml': ambiguous },
+  }), /latest\.yml.*tag 没动/)
+  assert.throws(() => assessPublish(current, ambiguous, 'latest.yml', 'xm'), /版本号/)
+  assert.throws(() => assertNotWithdrawn(current, '{"badVersions":["0.02.29"]}', 'latest.yml'), /撤回名单/)
+  const withdrawn = JSON.stringify({ badVersions: [' V0.2.29-rc.1 '] })
+  assert.doesNotThrow(() => assertNotWithdrawn(current, withdrawn, 'latest.yml'))
+  assert.throws(() => assertNotWithdrawn(installerManifest('0.2.29-rc.1', 'rc'), withdrawn, 'latest.yml'), /已经被撤回/)
+})
+
+test('the excluded site check validates the requested version even with an empty status', (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'excluded-version-'))
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
+  const file = path.join(directory, 'service-status.json')
+  fs.writeFileSync(file, '{}')
+  const run = (version) => spawnSync(process.execPath, [
+    path.join(__dirname, 'publish-guard.cjs'), '--site', 'api', '--name', 'service-status.json', '--excluded', file, '--version', version,
+  ], { encoding: 'utf8' })
+  assert.equal(run('1.0.0').status, 0)
+  for (const version of ['1.0.0+custom', '1.00.0', '1.0.0-rc.01']) {
+    const refused = run(version)
+    assert.equal(refused.status, 1)
+    assert.match(refused.stderr, /版本号/)
+  }
 })
 
 test('a familiar field with the wrong value cannot stand in for a status document', () => {

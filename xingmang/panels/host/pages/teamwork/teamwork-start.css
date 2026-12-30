@@ -3,6 +3,14 @@
 .teamwork-start-content { width: min(840px, 100% - 48px); margin: 0 auto; padding: clamp(24px, 12vh, 112px) 0 32px; }
 .teamwork-start-content > h2 { text-align: center; font-size: 28px; line-height: 1.4; }
 .teamwork-start-content > p { margin: 6px 0 24px; text-align: center; color: var(--ink-2); }
+/* 未安装的提示和「去安装」隔着工具栏。把提示排到按钮旁，保留工具栏和按钮的键盘顺序。 */
+.teamwork-start-content > :has(> .composer-notice.blocked + .composer-toolbar ~ .composer-notice) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  & > * { flex-basis: 100%; }
+  & > .composer-notice:is(.blocked, :last-child) { flex-basis: auto; order: 1; margin: 8px 0 0; }
+}
 .teamwork-start-content h3 { margin: 28px 2px 12px; font-size: 16px; }
 .teamwork-start-content ul { list-style: none; margin: 0; padding: 0; overflow: hidden; }
 .teamwork-start-content li + li { border-top: 1px solid var(--line); }

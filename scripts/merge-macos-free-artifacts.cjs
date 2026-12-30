@@ -10,20 +10,17 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const { ARCHITECTURES, builderArtifactNames, macosManifestNames } = require('./macos-artifact-names.cjs')
+const { macosMinimumVersions } = require('./update-release-utils.cjs')
 
 const METADATA_FILE = 'latest-mac.yml'
 const MAX_METADATA_BYTES = 1024 * 1024
 const SIGNATURE_FIELDS = ['xingmangSignature', 'xingmangSiteSignature']
-// electron-builder.config.cjs's mac.minimumSystemVersion is the product
-// version (13.0). electron-updater compares os.release(), the Darwin version.
-// This mapping belongs only to the classic rollback build.
-const CLASSIC_MACOS_VERSION = '0.2.28'
-const CLASSIC_DARWIN_MINIMUM = '22.0.0'
 
 function assertMacosMinimum(document) {
   const minimum = document.minimumSystemVersion
-  if (document.version === CLASSIC_MACOS_VERSION && minimum !== CLASSIC_DARWIN_MINIMUM) {
-    throw new Error(`${METADATA_FILE} 经典版 ${CLASSIC_MACOS_VERSION} 的 minimumSystemVersion 必须是 Darwin ${CLASSIC_DARWIN_MINIMUM}`)
+  const { darwin } = macosMinimumVersions(document.version)
+  if (darwin !== undefined && minimum !== darwin) {
+    throw new Error(`${METADATA_FILE} 版本 ${document.version} 的 minimumSystemVersion 必须是 Darwin ${darwin}`)
   }
   if (minimum !== undefined && (typeof minimum !== 'string'
     || !/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(minimum)
@@ -119,8 +116,9 @@ function prepareBuilderDocument(document) {
   if (document.files.some((file) => SIGNATURE_FIELDS.some((field) => Object.hasOwn(file, field)))) {
     throw new Error(`${METADATA_FILE} 构建名不能预先签名，必须在改成发行名后签名`)
   }
-  if (document.version === CLASSIC_MACOS_VERSION && !Object.hasOwn(document, 'minimumSystemVersion')) {
-    document.minimumSystemVersion = CLASSIC_DARWIN_MINIMUM
+  const { darwin } = macosMinimumVersions(document.version)
+  if (darwin !== undefined && !Object.hasOwn(document, 'minimumSystemVersion')) {
+    document.minimumSystemVersion = darwin
   }
   assertMacosMinimum(document)
   return document

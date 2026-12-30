@@ -8,12 +8,18 @@ import {
   notificationSettingsUnavailableText,
   openNotificationSettingsLabel,
   settingsAutoSavedFlashMs,
+  settingsSearchEmptyHint,
   syncSettingsTheme,
   testNotificationHandedOffText,
 } from './SettingsPage'
 
 // 决定单 D30：Mac 上没有「托盘」，同一个图标在屏幕顶部的菜单栏里；Windows、Linux 照旧。
 describe('settings close and startup wording', () => {
+  it('suggests the local name for the close action when a settings search has no results', () => {
+    expect(settingsSearchEmptyHint(true)).toBe('请尝试其他关键词，如「菜单栏」「镜像」「快捷键」。')
+    expect(settingsSearchEmptyHint(false)).toBe('请尝试其他关键词，如「托盘」「镜像」「快捷键」。')
+  })
+
   it('names hiding the window after the menu bar on macOS', () => {
     expect(closeToTrayLabel(true)).toBe('收到菜单栏')
     expect(closeToTrayNote(true, false)).toBe('收到菜单栏后，正在进行的安装会继续在后台运行')

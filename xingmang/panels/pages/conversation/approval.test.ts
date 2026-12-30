@@ -9,6 +9,12 @@ function details(change: Partial<ChatApprovalDetails>): ChatApprovalDetails {
 const file = { displayName: '客户.csv', outsideProjectFolder: false }
 
 describe('what an approval card may offer', () => {
+  it('uses the external service label only when the service name is missing', () => {
+    const request = details({ kind: 'connector', command: undefined })
+    expect(describeApproval(request)).toMatchObject({ title: '使用外部服务（MCP）', canAllow: false })
+    expect(describeApproval({ ...request, connectorName: 'GitHub' })).toMatchObject({ title: '使用 GitHub', canAllow: true })
+  })
+
   it('only offers to allow when the thing being approved is really there', () => {
     expect(describeApproval(details({})).canAllow).toBe(true)
     expect(describeApproval(details({ complete: false })).canAllow).toBe(false)
@@ -49,7 +55,7 @@ describe('what an approval card may offer', () => {
   it('warns about files outside the project once', () => {
     const outside = [{ ...file, outsideProjectFolder: true }]
     expect(describeApproval(details({ kind: 'edit-file', complete: true, files: outside }))).toMatchObject({
-      canAllow: false, statement: { text: '在项目文件夹以外，不能批准' },
+      canAllow: false, statement: { text: '在工作文件夹以外，不能批准' },
     })
     expect(describeApproval(details({ kind: 'edit-file', files: outside })).tags).toEqual([{ label: '涉及项目以外的文件夹', warning: true }])
     expect(describeApproval(details({ kind: 'edit-file', files: outside, showCommandReasons: [{ code: 'outside-project-folder' }] })).tags).toHaveLength(1)
@@ -68,7 +74,7 @@ describe('what an approval card may offer', () => {
     const another = { ...outside, displayName: 'outside.css' }
     for (const files of [[outside], [outside, another], [file, outside], [outside, file]]) {
       const view = describeApproval(details({ kind: 'edit-file', complete: false, files, command: undefined }))
-      expect(view).toMatchObject({ title: '修改文件', canAllow: false, files, statement: { text: '在项目文件夹以外，不能批准' } })
+      expect(view).toMatchObject({ title: '修改文件', canAllow: false, files, statement: { text: '在工作文件夹以外，不能批准' } })
     }
     expect(describeApproval(details({ kind: 'edit-file', files: [file] }))).toMatchObject({ title: '修改 1 个文件', canAllow: true })
   })
@@ -76,7 +82,7 @@ describe('what an approval card may offer', () => {
   it('explains a blocked move even when its file list cannot be shown safely', () => {
     const blocked = details({ kind: 'edit-file', complete: false, command: undefined, showCommandReasons: [{ code: 'outside-project-folder' }] })
     expect(describeApproval(blocked)).toMatchObject({
-      canAllow: false, files: [], statement: { text: '在项目文件夹以外，不能批准' },
+      canAllow: false, files: [], statement: { text: '在工作文件夹以外，不能批准' },
       tags: [{ label: '涉及项目以外的文件夹', warning: true }],
     })
     const command = describeApproval({ ...blocked, kind: 'command', command: 'npm test' })

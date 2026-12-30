@@ -1,7 +1,7 @@
 import { libraryFormat, maximumListed, type StoredAsset } from './canvas-library'
 import { mergePrompts, promptsFormat } from './canvas-prompts'
-import { conflictingClicks, keptTurns, maximumTurns, turnsFormat, type StoredTurn } from './canvas-turns'
-import type { KeptJsonFormat } from './kept-json-file'
+import { conflictingClicks, keptTurns, maximumTurns, recoverPromptOverflow, turnsFormat, type StoredTurn } from './canvas-turns'
+import { decodeKeptSource, type KeptJsonFormat } from './kept-json-file'
 
 /**
  * 两个素材文件夹又合到一起时，「我的素材」清单、生成记录、提示词收藏合成一份，不是谁盖掉谁。这里只算合好以后是什么样，
@@ -123,7 +123,12 @@ interface ReadList<T> {
   readonly text: string
   readonly value: T
   readonly file: string
+  readonly recovered?: CombinedList['aside']
   readonly conflict?: { readonly text: string; readonly value: T }
+}
+
+function stopUnverifiedMove(): never {
+  throw new Error('生成记录无法核对，已停止搬家。请保留两个素材文件夹并联系客服。')
 }
 
 /** 跟页面读的时候一样：正本坏了看上一份，更新的版本存的不碰（kept-json-file.ts）。 */
@@ -131,21 +136,38 @@ async function readList<T>(
   format: KeptJsonFormat<T>, files: ListFiles, side: ListSide, main: string, conflicts?: (a: T, b: T) => boolean,
 ): Promise<ReadList<T> | null> {
   let selected: ReadList<T> | null = null
+  let recovered: CombinedList['aside']
   for (const file of [main, main + '.bak']) {
     const size = files.size(side, file)
-    if (size === undefined || size > format.maximumBytes) continue
-    const text = (await files.read(side, file, format.maximumBytes)).toString('utf8')
-    const reading = format.read(text)
-    if (reading.state === 'newer-version') break
-    if (reading.state !== 'ready') continue
+    if (size === undefined) continue
+    // 和生成前写入时一样，只有上一份不能证明最后一次点击没有发出去。
+    if (format.canRecoverText && (size > format.maximumBytes || (file !== main && !selected))) stopUnverifiedMove()
+    if (size > format.maximumBytes) continue
+    const bytes = await files.read(side, file, format.maximumBytes)
+    const source = format.canRecoverText ? decodeKeptSource(bytes, format) : bytes.toString('utf8')
+    let text: string
+    let value: T
+    if (typeof source === 'string') {
+      const reading = format.read(source)
+      if (reading.state === 'newer-version') break
+      if (reading.state !== 'ready') continue
+      text = source
+      value = reading.value
+    } else {
+      // 有缺字节的记录不能静默跳到更早的备份。那一份里可能还没有这次点击。
+      if (source.state !== 'damaged' || !source.recoverable || recovered) stopUnverifiedMove()
+      recovered = { side, file }
+      value = source.recoverable.value
+      text = JSON.stringify(value)
+    }
     if (!selected) {
-      selected = { text, value: reading.value, file }
+      selected = { text, value, file }
       if (!conflicts) break
-    } else if (conflicts?.(selected.value, reading.value)) {
-      return { ...selected, conflict: { text, value: reading.value } }
+    } else if (conflicts?.(selected.value, value)) {
+      return { ...selected, recovered, conflict: { text, value } }
     }
   }
-  return selected
+  return selected && { ...selected, recovered }
 }
 
 async function combine<T>(
@@ -154,6 +176,11 @@ async function combine<T>(
 ): Promise<CombinedList | null> {
   const kept = await readList(format, files, 'kept', main, conflicts)
   const other = await readList(format, files, 'other', main, conflicts)
+  const recovered = kept?.recovered ?? other?.recovered
+  // 一次只能另存一份原件。需要留下两份，或另一侧的记录无法核对，先不搬。
+  if (recovered && (!kept || !other || (kept.recovered && other.recovered)
+    || !format.canRecoverText?.(kept.value) || !format.canRecoverText(other.value)
+    || kept.conflict || other.conflict || conflicts?.(kept.value, other.value))) stopUnverifiedMove()
   function original(side: ListSide) {
     return { side, file: files.size(side, main) === undefined ? main + '.bak' : main }
   }
@@ -163,6 +190,10 @@ async function combine<T>(
   const merged = merge(kept.value, other.value)
   const text = merged && JSON.stringify(merged)
   const fits = text && Buffer.byteLength(text) <= format.maximumBytes && format.read(text).state === 'ready'
+  if (recovered) {
+    if (!fits) stopUnverifiedMove()
+    return { text, previous: kept.text, aside: recovered }
+  }
   // 合并也会轮换备份。保留有分歧的那份，让重开后的写入核对仍能拦住重发。
   // 两份备份都得留、或者合并会挤掉冲突那一轮时，原地保留两个文件夹。
   const conflict = kept.conflict ?? other.conflict
@@ -190,8 +221,17 @@ export function combineCanvasList(main: string, files: ListFiles, parted: number
     }), files, main)
   }
   if (main.endsWith('/prompts.json')) return combine(promptsFormat, mergePrompts, files, main)
-  return combine(turnsFormat, (kept, other) => {
+  const video = main.endsWith('/turns-video.json')
+  const projectId = main.endsWith('/turns.json') ? main.split('/')[2] : null
+  const format: typeof turnsFormat = video ? turnsFormat : {
+    ...turnsFormat,
+    recoverOverflow: recoverPromptOverflow,
+    // 另存过的画布可以共用原来的账，但这份文件里的轮次必须属于当前画布或页面。
+    canRecoverText: ({ turns }) => turns.every((turn) => turn.projectId === projectId
+      && (projectId ? turn.place === 'board' : main === `projects/v1/turns-${turn.place}.json`)),
+  }
+  return combine(format, (kept, other) => {
     const turns = mergeTurns(kept.turns, other.turns)
     return turns && { version: kept.version, turns }
-  }, files, main, main.endsWith('/turns-video.json') ? undefined : conflictingClicks)
+  }, files, main, video ? undefined : conflictingClicks)
 }
