@@ -57,6 +57,33 @@ async function fixture(teamwork: Partial<TeamworkDomains['teamwork']> = {}, task
 }
 
 describe('teamwork page session', () => {
+  it('only resumes the stop the customer saw and ignores duplicate clicks while waiting', async () => {
+    let finish!: () => void
+    const resume = vi.fn<TeamworkDomains['teamwork']['resume']>(async () => {
+      await new Promise<void>((resolve) => { finish = resolve })
+      return { ok: true as const, data: snapshot(6) }
+    })
+    const f = await fixture({ resume })
+    const shown = snapshot(4, { status: 'stopped' })
+    f.emit(shown)
+    await f.session.resume({ ...shown, revision: 3 })
+    await f.session.resume({ ...shown, teamworkId: 'other' })
+    f.emit(snapshot(5, { status: 'stopped', savePending: true }))
+    await f.session.resume(snapshot(5, { status: 'stopped' }))
+    expect(resume).not.toHaveBeenCalled()
+
+    const current = snapshot(5, { status: 'stopped' })
+    f.emit(current)
+    const first = f.session.resume(current)
+    await f.session.resume(current)
+    expect(resume).toHaveBeenCalledExactlyOnceWith({ teamworkId: 't', revision: 5 })
+    f.emit(snapshot(7, { status: 'stopped' }))
+    finish()
+    await first
+    expect(f.session.getState().snapshot?.revision).toBe(7)
+    f.stop()
+  })
+
   it('retries only the unsaved revision on screen and keeps a newer result received during the save', async () => {
     let finish!: () => void
     const resume = vi.fn<TeamworkDomains['teamwork']['resume']>(async () => {

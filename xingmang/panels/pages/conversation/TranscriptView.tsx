@@ -12,7 +12,7 @@ import { canAnswerLater } from './question-draft'
 import type { QuestionLogEntry } from './question-log'
 import { QuestionRecord, UnansweredQuestion } from './QuestionRecord'
 import { Step, StepRow, Subagents, Thinking } from './Steps'
-import { describeInstalling, describeRecharged, describeStop, resumeAction, type NoticeActionId, type StopCause, type StopNotice } from './stop-notice'
+import { describeInstalling, describeRecharged, describeStop, resumeAction, retryChargeWarning, type NoticeActionId, type StopCause, type StopNotice } from './stop-notice'
 import { buildTurn, sameMessages, splitAtRecords, type TranscriptItem, type TurnStop } from './transcript'
 
 export interface TranscriptActions extends MarkdownActions, FileChangeActions {
@@ -43,7 +43,7 @@ interface StopCardProps extends StopProgress {
 function noticeFor(cause: StopCause, { rechargedBalanceLabel, installPercent }: StopProgress): StopNotice {
   if (rechargedBalanceLabel !== undefined && (cause.code ? cause.code === 'INSUFFICIENT_BALANCE' : cause.reason === 'insufficient-balance')) {
     const notice = describeRecharged(rechargedBalanceLabel, cause.hasProgress)
-    return cause.requestSent && !cause.hasProgress ? { ...notice, detail: '重试可能再次扣费' } : notice
+    return cause.requestSent && !cause.hasProgress ? { ...notice, detail: retryChargeWarning } : notice
   }
   if (installPercent !== undefined && cause.code === 'TOOL_NOT_INSTALLED') return describeInstalling(cause.providerName)
   return describeStop({ ...cause, inConversation: true })
@@ -112,7 +112,13 @@ export interface TurnViewProps extends TranscriptProviderInfo, StopProgress {
 
 function Stopped({ stop, latest, turnId, onAction }: { stop: TurnStop; latest: boolean; turnId: string; onAction: TranscriptActions['onNoticeAction'] }) {
   const resume = resumeAction(stop.hasProgress)
-  return <div className="conversation-stopped"><span>已停止</span>{latest && <Button onClick={() => onAction(resume, turnId)}>{resume === 'continue' ? '继续' : '重试'}</Button>}</div>
+  const warn = latest && resume === 'retry' && stop.requestSent
+  return (
+    <div className="conversation-stopped">
+      <span>{warn ? `已停止，${retryChargeWarning}` : '已停止'}</span>
+      {latest && <Button onClick={() => onAction(resume, turnId)}>{resume === 'continue' ? '继续' : '重试'}</Button>}
+    </div>
+  )
 }
 
 /** 只看正在写的正文；客户打字或对话重读了同一份内容，都不能把这 30 秒往后推。 */
@@ -170,7 +176,7 @@ function TurnContent(props: TurnViewProps) {
           {stop && !(unanswered && latest && stop.byCustomer) && (stop.byCustomer
             ? <Stopped stop={stop} latest={latest} turnId={turnId} onAction={actions.onNoticeAction} />
             : latest
-              ? <StopCard cause={{ ...stop, requestSent: stop.requestSent || lastStop?.lastStopRequestSent, providerName, modelName: props.modelName, canChangeModel: props.canChangeModel, canCompact: props.canCompact }} turnId={turnId} onAction={actions.onNoticeAction} rechargedBalanceLabel={props.rechargedBalanceLabel} installPercent={props.installPercent} />
+              ? <StopCard cause={{ ...stop, providerName, modelName: props.modelName, canChangeModel: props.canChangeModel, canCompact: props.canCompact }} turnId={turnId} onAction={actions.onNoticeAction} rechargedBalanceLabel={props.rechargedBalanceLabel} installPercent={props.installPercent} />
               : <div className="conversation-stopped"><span>{describeStop({ ...stop, providerName, modelName: props.modelName }).title}</span></div>)}
           {turn.finishedAt && (
             <div className="conversation-reply-footer">

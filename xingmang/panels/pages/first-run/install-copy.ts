@@ -97,6 +97,10 @@ export function describeFailure(failure: InstallFailure, { platform, disk, netwo
 /** 对话里有一条还没发的话：重启以后它就没了，要先告诉客户。 */
 export const restartWithMessageDetail = '重启后即可使用。待发送的内容会放回首页输入框，需要再次点击发送。'
 
+export function describeSetupSend(configuration: 'retry' | 'recheck' | 'catalog', hasAddition = false): string {
+  return `${configuration === 'retry' ? '配置' : '检测'}成功后自动发送${hasAddition ? '这条消息和补充要求' : '等待中的消息'}`
+}
+
 /** 首页底边那一条和对话里那张卡说的是同一件事，字从这一处出。 */
 export function describeInstall(view: InstallView, name: string, platform: DesktopPlatform, targetId?: string): InstallCopy {
   const authorization = authorizationName(platform)

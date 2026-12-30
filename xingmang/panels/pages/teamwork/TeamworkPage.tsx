@@ -35,6 +35,7 @@ export interface TeamworkPageProps extends PlanActions, PlanRetryActions, TaskAc
   onSelectTask(taskId: string | undefined): void
   onOpenChange(changeId: string): void
   onResume(): void
+  resumeMayCharge?: boolean
   onRetrySave?(): void
   retryingSave?: boolean
   /** 另一份清单不能沿用这里还没确认的选择。 */
@@ -160,7 +161,12 @@ export function TeamworkPage(props: TeamworkPageProps) {
   const header = (
     <PageHeader title={teamwork.title} back={props.back}>
       <IconButton icon="square-pen" label="新建对话" onClick={props.onNewConversation} />
-      {!teamwork.savePending && teamwork.phase === 'stopped' && <Button variant="primary" onClick={props.onResume}><Icon name="play" size={15} />继续</Button>}
+      {!teamwork.savePending && teamwork.phase === 'stopped' && (
+        <>
+          {props.resumeMayCharge && <span className="teamwork-resume-warning">重试可能再次扣费</span>}
+          <Button variant="primary" onClick={props.onResume}><Icon name="play" size={15} />继续</Button>
+        </>
+      )}
       {planned && <MoreMenu {...props} onContinueInTerminal={teamwork.savePending ? undefined : props.onContinueInTerminal} />}
     </PageHeader>
   )

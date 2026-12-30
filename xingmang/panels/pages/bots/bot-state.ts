@@ -235,7 +235,11 @@ export function resolveNotice(bot: CompanionDetail): BotNotice | null {
         actions: canChangeFolder(bot) ? ['continue', 'change-folder'] : ['continue'], primary: true,
       }
     case 'result-unknown':
-      return { tone: 'soft', icon: 'hourglass', title: '没有收到 AI 的回复，已暂停', detail: '上一次请求可能已经扣费，继续会再请求一次。', actions: ['continue', 'abandon'], primary: false }
+      return {
+        tone: 'soft', icon: 'hourglass', title: '没有收到 AI 的回复，已暂停',
+        detail: stopDetail ? withDetail(stopDetail, '重试可能再次扣费。') : '上一次请求可能已经扣费，继续会再请求一次。',
+        actions: ['continue', 'abandon'], primary: false,
+      }
     case 'customer':
       if (bot.state === 'paused') return { tone: 'soft', icon: 'pause', title: '已暂停', detail: null, actions: [], primary: false }
       break

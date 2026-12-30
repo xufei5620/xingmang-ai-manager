@@ -240,6 +240,8 @@ function quotaPeriod(message: string): string | undefined {
   return /的([1-9]\d{0,2}小时|每日|每周|每月)限额已用完/.exec(message)?.[1]
 }
 
+export const retryChargeWarning = '重试可能再次扣费'
+
 /** 什么都没做、请求却已经发出去的，重试之前要说清可能再扣一次。 */
 export function describeStop(cause: StopCause): StopNotice {
   const notice = describeCause(cause.historyMissing ? { ...cause, hasProgress: true } : cause)
@@ -248,7 +250,7 @@ export function describeStop(cause: StopCause): StopNotice {
     return { ...notice, detail: reason + '未读到本轮记录，继续前请先核对对话内容' }
   }
   if (!cause.requestSent || !notice.actions.some(({ id }) => id === 'retry')) return notice
-  return { ...notice, detail: notice.detail === undefined ? '重试可能再次扣费' : `${notice.detail}，重试可能再次扣费` }
+  return { ...notice, detail: notice.detail === undefined ? retryChargeWarning : `${notice.detail}，${retryChargeWarning}` }
 }
 
 export function describeRecharged(balanceLabel: string, hasProgress: boolean): StopNotice {

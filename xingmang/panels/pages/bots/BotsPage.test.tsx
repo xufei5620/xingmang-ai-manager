@@ -265,6 +265,21 @@ describe('BotsPage', () => {
     expect(renderBot({ ...tidySetupBot, state: 'stopped', stopReason: 'insufficient-balance', needsCustomer: true })).toContain('余额不足，已暂停')
   })
 
+  it('requires opening an unanswered timed-out run before offering a retry with a charge warning', () => {
+    const bot: CompanionDetail = {
+      ...tidySetupBot, state: 'stopped', stopReason: 'result-unknown', needsCustomer: true,
+      attentionText: '没有收到 AI 的回复，已暂停', stopDetail: '运行满 1 小时',
+    }
+    const list = { ...emptyOverview, companions: [bot], needsCustomerCount: 1 }
+    const html = renderToStaticMarkup(<BotsPage view={{ page: 'overview' }} overview={list} mail={null} now={botsNow} back={back} actions={actions} />)
+    expect(readButton(html, '查看')).not.toBe('')
+    expect(readButton(html, '继续')).toBe('')
+    const detail = renderBot(bot, list)
+    expect(detail).toContain('运行满 1 小时，重试可能再次扣费')
+    expect(readButton(detail, '继续')).not.toBe('')
+    expect(readButton(detail, '放弃本次')).not.toBe('')
+  })
+
   it('still asks about new files after the customer stopped the bot', () => {
     const html = renderBot({ ...salesNewFilesBot, state: 'stopped', stopReason: 'customer' })
     expect(html).toContain('是否允许读取')

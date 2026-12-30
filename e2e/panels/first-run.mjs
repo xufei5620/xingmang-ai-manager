@@ -15,6 +15,9 @@ export default function register({ check, open }) {
       const { default: React } = await import(loaded.find((name) => /\/deps\/react\.js/.test(name)))
       const { default: ReactDom } = await import(loaded.find((name) => /\/deps\/react-dom_client\.js/.test(name)))
       const { HostPendingMessage } = await import('/xingmang/panels/host/first-run/HostPendingMessage.tsx')
+      const { HostHome } = await import('/xingmang/panels/host/chat/HostHome.tsx')
+      const { emptyChatState } = await import('/xingmang/panels/host/chat/chat-session.ts')
+      const { defaultHostHeroPreferences } = await import('/xingmang/panels/host/host-state.ts')
       const { useFirstRunHome } = await import('/xingmang/panels/host/first-run/use-first-run.ts')
       const { createFakeProvider } = await import('/xingmang/panels/host/fake-bridge.ts')
       const { toComposerProvider } = await import('/xingmang/panels/host/chat/provider-options.ts')
@@ -24,9 +27,9 @@ export default function register({ check, open }) {
       const phase = installState.phase === 'failed' ? 'paused-on-install-failed' : 'dispatch-failed'
       const pendingSend = { phase, pendingSendId: 'p1', draft, failureCode, canEdit: true, dispatchedConversationId: null }
       const choices = permission ? { [providerId]: { permissionMode: permission.shown } } : {}
-      const state = { providers: [toComposerProvider(createFakeProvider(providerId))], choices, folders: [] }
+      const state = { ...emptyChatState, catalog: 'ready', providerId, providers: [toComposerProvider(createFakeProvider(providerId))], choices }
       const calls = window.pendingCalls = []
-      const chat = { getState: () => state, onOpenCopy: quiet, returnToHome: (text) => calls.push(['home', text]) }
+      const chat = { getState: () => state, onOpenCopy: quiet, followDefaultProvider: quiet, leaveProject: quiet, refreshSkills: quiet, returnToHome: (text) => calls.push(['home', text]) }
       const record = (name) => async (input) => {
         calls.push([name, input])
         return { ok: true, data: pendingSend }
@@ -59,11 +62,13 @@ export default function register({ check, open }) {
           const { data } = await firstRun.getState()
           return { ok: true, data: { ...data, sessionRevision: login.revision, pendingSend: { ...pendingSend } } }
         } }), [login])
-        const home = useFirstRunHome({ firstRun: login.expired ? undefined : api, owner: login.owner, chat, chatState: state, balance, notify: quiet, onLeavePending: quiet })
+        const onOpenPending = () => setAtHome(false)
+        const home = useFirstRunHome({ firstRun: login.expired ? undefined : api, owner: login.owner, chat, chatState: state, balance, notify: quiet, onOpenPending, onLeavePending: quiet })
         window.shown = home?.snapshot
-        if (atHome && home) return React.createElement('div', null,
-          React.createElement('button', { onClick: () => setAtHome(false) }, '查看'),
-          React.createElement('button', { onClick: () => home.control.install() }, '首页重试'))
+        if (atHome && home) return React.createElement(HostHome, {
+          chat, state, firstRun: home, platform: 'windows', openFeatures: new Set(), dark: false, hero: defaultHostHeroPreferences,
+          onHeroChange: quiet, onOpenConversation: quiet, onOpenPending, onOpenTeamwork: quiet, onOpenAgents: quiet, onOpenSkills: quiet, onNotify: quiet,
+        })
         return home && React.createElement(HostPendingMessage, {
           accountScope, home, chat, state, platform: 'windows', openFeatures: new Set(), header: { back: { label: '首页', onBack: () => setAtHome(true) } }, onRecharge: quiet,
         })
@@ -145,7 +150,18 @@ export default function register({ check, open }) {
     })
   }
 
-  check('an unsubmitted addition follows the pending message back home and into the setup retry once', async (page) => {
+  check('home explains automatic dispatch and resumes configuration once when there are no additions', async (page) => {
+    const view = await openFailedMessage(page, null, {
+      providerId: 'codex', phase: 'failed', actionHint: 'configure-tool', retryable: true, failureKind: 'unknown', customerMessage: '请稍后重试。',
+    })
+    await view.getByRole('button', { name: /首页/ }).click()
+    const bar = view.locator('.first-run-bar')
+    assert.match(await bar.innerText(), /配置成功后自动发送等待中的消息/)
+    await bar.getByRole('button', { name: '重试配置' }).evaluate((button) => { button.click(); button.click() })
+    assert.deepEqual(await page.evaluate(() => window.pendingCalls), [['prepare', {}]])
+  })
+
+  check('home takes an unsubmitted addition back for review before the pending card can resume setup once', async (page) => {
     const view = await openFailedMessage(page, null, {
       providerId: 'codex', phase: 'failed', actionHint: 'configure-tool', retryable: false, failureKind: 'unknown', customerMessage: '请重新选择账号来源。',
     })
@@ -153,11 +169,17 @@ export default function register({ check, open }) {
     await input.fill('加上日期')
     const back = view.getByRole('button', { name: /首页/ })
     await back.click()
-    await view.getByRole('button', { name: '查看' }).click()
+    await view.getByRole('button', { name: '查看', exact: true }).click()
     assert.equal(await input.inputValue(), '加上日期')
     assert.deepEqual(await page.evaluate(() => window.pendingCalls), [])
     await back.click()
-    await view.getByRole('button', { name: '首页重试' }).evaluate((button) => { button.click(); button.click() })
+    const bar = view.locator('.first-run-bar')
+    assert.match(await bar.innerText(), /请先核对补充要求，检测成功后自动发送等待中的消息/)
+    await bar.getByRole('button', { name: '重新检测' }).evaluate((button) => { button.click(); button.click() })
+    assert.equal(await input.inputValue(), '加上日期')
+    assert.deepEqual(await page.evaluate(() => window.pendingCalls), [])
+    assert.match(await view.getByRole('alert').innerText(), /检测成功后自动发送这条消息和补充要求/)
+    await view.getByRole('button', { name: '重新检测' }).evaluate((button) => { button.click(); button.click() })
     assert.deepEqual(await page.evaluate(() => window.pendingCalls), [
       ['begin', { pendingSendId: 'p1' }], ['commit', { pendingSendId: 'p1', text: '做周报\n加上日期' }], ['prepare', {}],
     ])

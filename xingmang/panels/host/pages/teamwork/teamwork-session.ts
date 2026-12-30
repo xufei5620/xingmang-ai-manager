@@ -200,6 +200,16 @@ export function createTeamworkSession({ accountScope, domains, conversationId, n
       return act('message', (_, api) => api.sendMessage({ teamworkId, clientRequestId: requestId, text: draft.text.trim() }))
     },
 
+    /** 「继续」会再次派发。不能把旧按钮上的版本换成刚刚收到的新版本。 */
+    async resume({ teamworkId, revision }: TeamworkSnapshot): Promise<void> {
+      const { snapshot } = store.getState()
+      if (!open || snapshot?.status !== 'stopped' || snapshot.savePending || snapshot.teamworkId !== teamworkId || snapshot.revision !== revision) return
+      await once('resume', async () => {
+        const next = await ask(() => teamwork.resume({ teamworkId, revision }), teamworkId)
+        if (next?.teamworkId === teamworkId) showSnapshot(next)
+      })
+    },
+
     /** 保存成功可能继续分派任务，只能重试客户刚刚看过的这一版。 */
     async retrySave({ teamworkId, revision }: TeamworkSnapshot): Promise<void> {
       const { snapshot } = store.getState()

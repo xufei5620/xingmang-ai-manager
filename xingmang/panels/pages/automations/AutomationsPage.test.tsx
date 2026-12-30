@@ -152,15 +152,33 @@ describe('automations page', () => {
     expect(html).toContain('aria-label="回答 每日销售报表"')
   })
 
+  it('warns before sending again but not before the first send or just viewing', () => {
+    const failed = { ...sampleOverview.runs[0], title: '日报', status: 'failed', failureReason: 'network', resume: 'retry' } as const
+    const retry = render({ overview: { ...emptyOverview, runs: [failed] } })
+    expect(retry).toContain('重试可能再次扣费')
+    expect(retry).toContain('aria-label="查看 日报"')
+    expect(retry).toContain('aria-label="重试 日报"')
+    const unsent = render({ overview: { ...emptyOverview, runs: [{ ...failed, requestCount: 0, conversationId: null }] } })
+    expect(unsent).toContain('aria-label="重试 日报"')
+    expect(unsent).not.toContain('aria-label="查看 日报"')
+    expect(unsent).not.toContain('重试可能再次扣费')
+    const viewOnly = render({ overview: { ...emptyOverview, runs: [{ ...failed, resume: null }] } })
+    expect(viewOnly).toContain('aria-label="查看 日报"')
+    expect(viewOnly).not.toContain('重试可能再次扣费')
+  })
+
   it('explains an unfinished update and offers to continue even when the task had not sent yet', () => {
     const stopped = { ...sampleOverview.runs[0], status: 'stopped', failureReason: 'app-restarted', summary: '', resume: 'continue' } as const
     const interrupted = { ...stopped, title: '日报', updateInterrupted: true } as const
     const queued = { ...interrupted, runId: 'queued', title: '周报', requestCount: 0, conversationId: null, resume: 'retry' } as const
     const html = render({ overview: { ...sampleOverview, runs: [interrupted, queued] } })
     expect(html).toContain('软件更新没装完，这个任务先停了')
+    expect(html).toContain('aria-label="查看 日报"')
     expect(html).toContain('aria-label="继续 日报"')
+    expect(html.match(/重试可能再次扣费/g)).toHaveLength(1)
     expect(html).toContain('aria-label="继续 周报"')
     expect(html).not.toContain('aria-label="重试 周报"')
+    expect(html).not.toContain('aria-label="查看 周报"')
     const ordinary = render({ overview: { ...sampleOverview, runs: [stopped] } })
     expect(ordinary).toContain('已停止')
     expect(ordinary).not.toContain('软件更新没装完')

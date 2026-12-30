@@ -193,9 +193,9 @@ export function runActions(run: AutomationRunView): ReadonlyArray<RunAction> {
     case 'queued':
     case 'running': return ['stop', ...open]
     // 排队时被更新打断的也写「继续」。是否发原文仍由主进程按实际进度决定。
-    case 'stopped': return run.resume === null ? open : [run.updateInterrupted ? 'continue' : run.resume]
+    case 'stopped': return run.resume === null ? open : [...open, run.updateInterrupted ? 'continue' : run.resume]
     case 'failed':
-    case 'paused': return run.resume === null ? open : [run.resume]
+    case 'paused': return run.resume === null ? open : [...open, run.resume]
     case 'completed':
     case 'unconfirmed': return open
     case 'skipped': return []

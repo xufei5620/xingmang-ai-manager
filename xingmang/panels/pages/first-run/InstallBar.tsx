@@ -5,7 +5,7 @@ import { ProblemCode } from '../../ui/ProblemCode'
 import { ProviderLogo, type ProviderLogoName } from '../../ui/ProviderLogo'
 import { InstallButtons } from './InstallButtons'
 import { InstallProgress } from './InstallProgress'
-import { appendToName, describeInstall, describeStage, joinName } from './install-copy'
+import { appendToName, describeInstall, describeSetupSend, describeStage, joinName } from './install-copy'
 import type { InstallActions, InstallTarget, InstallView } from './types'
 import './first-run.css'
 
@@ -14,10 +14,11 @@ interface InstallBarProps {
   view: InstallView
   platform: DesktopPlatform
   actions: InstallActions
+  pendingSetup?: 'send' | 'review'
 }
 
 /** 首页输入框底边那一条。它只说装到哪了，不拦打字，也不拦发送。 */
-export function InstallBar({ target, view, platform, actions }: InstallBarProps) {
+export function InstallBar({ target, view, platform, actions, pendingSetup }: InstallBarProps) {
   const copy = describeInstall(view, target.name, platform, target.id)
   return (
     <div className={classNames('first-run-bar', copy.tone)}>
@@ -27,6 +28,9 @@ export function InstallBar({ target, view, platform, actions }: InstallBarProps)
         {copy.spaceHint && <span>{copy.spaceHint}</span>}
         {/* 在一条里，一句话后面不带句号。 */}
         {copy.detail && <span>{copy.detail.replace(/。$/, '')}</span>}
+        {pendingSetup && view.status === 'failed' && view.configuration && (
+          <span className="first-run-send-hint">{pendingSetup === 'review' && '请先核对补充要求，'}{describeSetupSend(view.configuration)}</span>
+        )}
       </span>
       {view.status === 'failed' && <ProblemCode code={view.problemCode} />}
       {view.status === 'installing' && (
