@@ -147,6 +147,7 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, unsave
       asking={waiting && {
         runningTaskCount: waiting.runningTaskCount,
         runningTaskWarning: waiting.runningTaskWarning,
+        recheckTasks: waiting.recheckTasks,
         unsavedBoardCount: waiting.unsavedBoardCount,
         onConfirm: () => {
           setWaiting(undefined)

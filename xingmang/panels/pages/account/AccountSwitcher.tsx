@@ -7,6 +7,7 @@ import { PopoverCard } from '../../ui/Popover'
 import { ProblemCode } from '../../ui/ProblemCode'
 import { describeSupportLoss, useSupportWarning } from './SupportDraftWarning'
 import type { SavedAccount } from './types'
+import { useTaskConfirmation, type TaskConfirmation } from './use-task-confirmation'
 import './account.css'
 
 interface AccountSwitcherProps {
@@ -20,7 +21,7 @@ interface AccountSwitcherProps {
   /** 跟在那句失败后面的按钮。 */
   failureAction?: { readonly label: string; onSelect(): void }
   /** 有任务还在进行、画布还没存上时，先问一句。 */
-  asking?: { runningTaskCount: number; runningTaskWarning?: string; unsavedBoardCount?: number; onConfirm(): void; onCancel(): void }
+  asking?: TaskConfirmation & { unsavedBoardCount?: number; onConfirm(): void; onCancel(): void }
   onBack(): void
   onSwitch(id: string): void
   /** 当前这一个不能移除。已经问过客户了。 */
@@ -42,18 +43,22 @@ function RemoveAccountAsk({ name, onConfirm, onCancel }: { name: string; onConfi
 }
 
 /** 它压在「添加账号」和最后一个账号上，双击那两处，第二下正好落在「继续切换」上。 */
-function SwitchAccountAsk({ runningTaskCount, runningTaskWarning, unsavedBoardCount = 0, onConfirm, onCancel }: NonNullable<AccountSwitcherProps['asking']>) {
+function SwitchAccountAsk({ unsavedBoardCount = 0, onConfirm, onCancel, ...tasks }: NonNullable<AccountSwitcherProps['asking']>) {
   const accept = useDeliberateClick()
   const { pending } = useSupportWarning()
+  const check = useTaskConfirmation(tasks)
+  const { runningTaskCount, runningTaskWarning } = check.shown
   return (
     <PopoverCard>
       <div className="account-switcher-ask" role="alertdialog" aria-label="切换账号" aria-describedby="account-switcher-ask">
-        <p id="account-switcher-ask">
+        <p id="account-switcher-ask" aria-live="polite">
+          {check.changed && '任务有变化，请重新确认。'}
           {pending && describeSupportLoss(pending, '切换账号')}
           {unsavedBoardCount > 0 && `有 ${unsavedBoardCount} 个画布还没存上，切换账号后就没了。`}
           {runningTaskCount > 0 && (runningTaskWarning ?? `${runningTaskCount} 个对话正在进行，切换账号后将停止。`)}
         </p>
-        <div><Button variant="quiet" autoFocus onClick={onCancel}>取消</Button><Button variant="primary" onClick={(event) => accept(event, onConfirm)}>继续切换</Button></div>
+        {check.failure && <p role="alert">{check.failure}</p>}
+        <div><Button variant="quiet" autoFocus onClick={onCancel}>取消</Button><Button variant="primary" disabled={check.disabled} onClick={(event) => accept(event, () => void check.confirm(onConfirm))}>继续切换</Button></div>
       </div>
     </PopoverCard>
   )
