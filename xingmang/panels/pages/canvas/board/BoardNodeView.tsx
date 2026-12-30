@@ -20,7 +20,7 @@ export interface BoardNodeHandlers {
   onRetryPicture?(assetId: string): void
   onEditPrompt(id: string): void
   onCancel(id: string): void
-  onCheck(id: string): void
+  onCheck(id: string, checkCharge?: true): void
   blocked: boolean
 }
 
@@ -53,7 +53,7 @@ function NodeState({ node, blocked, onRetry, onRetryPicture, onEditPrompt, onChe
     return <span className="canvas-node-state problem"><b>图片没有存下来</b><small>已经生成并扣费，重新保存不会再扣</small><Button small data-board-control onClick={() => once(() => onCheck(node.id))}>重新保存</Button></span>
   }
   if (node.state === 'unconfirmed') {
-    return <span className="canvas-node-state problem"><b>结果待核对</b><small>可能已扣费，查询不会再扣</small><Button small data-board-control onClick={() => once(() => onCheck(node.id))}>查询结果</Button></span>
+    return <span className="canvas-node-state problem"><b>结果待核对</b><small>{node.failureMessage ?? '可能已扣费，查询不会再扣'}</small><Button small data-board-control onClick={() => once(() => onCheck(node.id, true))}>查询结果</Button></span>
   }
   if (node.previewUrl || node.kind === 'audio' || node.state === 'planned') return null
   if (node.pictureProblem === 'elsewhere') return <span className="canvas-node-state problem"><b>{node.kind === 'video' ? '视频' : '图片'}在原来的素材文件夹里</b><small>那块硬盘接回来后自动显示</small></span>

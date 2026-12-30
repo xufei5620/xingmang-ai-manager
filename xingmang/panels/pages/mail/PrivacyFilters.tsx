@@ -1,9 +1,10 @@
-import { useRef, useState } from 'react'
+import { useContext, useEffect, useRef, useState } from 'react'
 import type { MailFrequentSender, MailPrivacyCategory, MailSettings } from '../../../core/mail-contract'
 import { Button, IconButton, Switch } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon, type IconName } from '../../ui/Icon'
-import { useUnsavedMail } from './unsaved-mail'
+import { UpdateDraftDialog, useUpdateEditor } from '../shared/unsaved-text'
+import { MailDraftContext } from './unsaved-mail'
 import { useSentValue } from './use-sent-value'
 
 const categories: ReadonlyArray<{ id: MailPrivacyCategory; label: string; hint: string; icon: IconName }> = [
@@ -22,17 +23,60 @@ interface PrivacyFiltersProps {
   onKeywordsChange(keywords: ReadonlyArray<string>): Promise<unknown>
 }
 
+// 和主进程 readKeywords、normalizeKeyword 一样认同一个词。列表保留先存的写法，不能拿输入原文找。
+function keywordKey(word: string): string {
+  const text = word.replace(/\s+/g, ' ').trim().normalize('NFKC')
+  const visible = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\ufff9-\ufffb]|\udb40[\udc00-\uddef]/g, '')
+  return visible.toLowerCase().replace(/[\s·•・_*|~-]+/g, '')
+}
+
 function KeywordFilter({ saved, onChange }: { saved: ReadonlyArray<string>; onChange(keywords: ReadonlyArray<string>): Promise<unknown> }) {
   const [keywords, changeKeywords] = useSentValue(saved, onChange)
-  const [text, setText] = useState('')
-  useUnsavedMail('邮件过滤关键词', text.trim() !== '')
+  const local = useState('')
+  const [text, setText] = useContext(MailDraftContext)?.keyword ?? local
+  const [submission, setSubmission] = useState<'saving' | 'settled' | 'failed'>()
+  const word = text.trim()
+  const saving = submission === 'saving' || submission === 'settled'
+  const editor = useUpdateEditor('邮件过滤关键词', !!word, saving)
   const input = useRef<HTMLInputElement>(null)
+
+  // 保存队列失败时也会正常返回。更新前只有确认已存的列表里有这个词，才能放下原稿。
+  useEffect(() => {
+    if (submission !== 'settled') return
+    const key = keywordKey(word)
+    if (!key || !saved.some((other) => keywordKey(other) === key)) {
+      setSubmission('failed')
+      return
+    }
+    setSubmission(undefined)
+    setText('')
+    editor?.close()
+  }, [submission, saved, word, editor])
+
   function add() {
-    const word = text.trim()
-    if (word) changeKeywords((words) => words.includes(word) ? words : [...words, word])
+    if (!word || saving) return
+    const append = (words: ReadonlyArray<string>) => words.includes(word) ? words : [...words, word]
+    if (editor) {
+      setSubmission('saving')
+      void onChange(append(keywords)).then(() => setSubmission('settled'), () => setSubmission('failed'))
+      return
+    }
+    changeKeywords(append)
     setText('')
     input.current?.focus()
   }
+  const form = (
+    <form className="mail-keyword-input" onSubmit={(event) => { event.preventDefault(); add() }}>
+      <input ref={input} data-autofocus={editor ? true : undefined} value={text} readOnly={saving} maxLength={40} aria-label="添加关键词" placeholder="标题或正文中的词" onChange={(event) => { setText(event.target.value); setSubmission(undefined) }} />
+      <Button type="submit" variant="quiet" small disabled={!word || saving}>{saving ? '添加中' : '添加'}</Button>
+    </form>
+  )
+  if (editor) return (
+    <UpdateDraftDialog editor={editor} label="邮件过滤关键词">
+      <div className="mail-chips">{form}</div>
+      {submission === 'failed' && <p role="alert">还没确认保存成功，请核对后重试。</p>}
+    </UpdateDraftDialog>
+  )
   return (
     <>
       <b className="mail-filter-title">过滤关键词</b>
@@ -40,10 +84,7 @@ function KeywordFilter({ saved, onChange }: { saved: ReadonlyArray<string>; onCh
         {keywords.map((word) => (
           <span key={word} className="mail-chip mail-keyword">{word}<IconButton icon="x" iconSize={14} label={`移除“${word}”`} onClick={() => changeKeywords((words) => words.filter((other) => other !== word))} /></span>
         ))}
-        <form className="mail-keyword-input" onSubmit={(event) => { event.preventDefault(); add() }}>
-          <input ref={input} value={text} maxLength={40} aria-label="添加关键词" placeholder="标题或正文中的词" onChange={(event) => setText(event.target.value)} />
-          <Button type="submit" variant="quiet" small disabled={!text.trim()}>添加</Button>
-        </form>
+        {form}
       </div>
     </>
   )

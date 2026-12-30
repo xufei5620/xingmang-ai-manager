@@ -80,9 +80,18 @@ const MEASURE_CONCURRENCY = 16
  */
 const MAXIMUM_MEASURED_ENTRIES = 500_000
 
+// A running task saves by renaming, so what readdir just listed may be gone. Gone uses nothing and is not unknown.
+function isGone(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === 'ENOENT'
+}
+
 export interface MeasureDirectoryOptions {
   gate?: ConcurrencyGate
   maximumEntries?: number
+  /** Only filter the first level. A verified account folder may also contain personal files. */
+  includeRootEntry?(entry: fs.Dirent): boolean
+  /** The 1.0 settings show an unknown size instead of a partial sum. */
+  requireComplete?: boolean
 }
 
 /**
@@ -94,7 +103,7 @@ export interface MeasureDirectoryOptions {
  * from inflating the figure. A folder that does not exist uses nothing. A
  * folder that cannot be read at all throws, so the row says it could not be
  * worked out instead of showing a misleading zero; a sub-folder that cannot be
- * read is skipped and the rest still counts.
+ * read is skipped and the rest still counts unless requireComplete is set.
  */
 export async function measureDirectoryBytes(directory: string, options: MeasureDirectoryOptions = {}): Promise<number> {
   const gate = options.gate ?? createConcurrencyGate(MEASURE_CONCURRENCY)
@@ -103,7 +112,7 @@ export async function measureDirectoryBytes(directory: string, options: MeasureD
   try {
     rootStats = await gate.run(() => fs.promises.stat(directory))
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0
+    if (isGone(error)) return 0
     throw error
   }
   if (!rootStats.isDirectory()) return rootStats.isFile() ? rootStats.size : 0
@@ -117,13 +126,14 @@ export async function measureDirectoryBytes(directory: string, options: MeasureD
     try {
       entries = await gate.run(() => fs.promises.readdir(current, { withFileTypes: true }))
     } catch (error) {
-      if (current === directory) throw error
+      if (current === directory || (options.requireComplete && !isGone(error))) throw error
       continue
     }
     const files: string[] = []
     for (const entry of entries) {
       visited += 1
       if (visited > maximumEntries) break
+      if (current === directory && options.includeRootEntry && !options.includeRootEntry(entry)) continue
       const child = path.join(current, entry.name)
       if (entry.isDirectory()) pending.push(child)
       else if (entry.isFile()) files.push(child)
@@ -132,13 +142,15 @@ export async function measureDirectoryBytes(directory: string, options: MeasureD
       try {
         const stats = await fs.promises.lstat(file)
         return stats.isFile() ? stats.size : 0
-      } catch {
+      } catch (error) {
+        if (options.requireComplete && !isGone(error)) throw error
         // Gone or locked since readdir listed it: counts as nothing.
         return 0
       }
     }))
     for (const size of sizes) total += size
   }
+  if (options.requireComplete && (visited > maximumEntries || pending.length > 0)) throw new Error('文件太多，未能算完占用空间')
   return total
 }
 

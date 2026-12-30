@@ -14,7 +14,7 @@ import type { UiDomainApi } from '../bridge'
 import type { ChatSession, ChatSessionState } from '../chat/chat-session'
 import { HostConversation, type HostConversationProps } from '../chat/HostConversation'
 import { findConversation, shouldReloadChanges, toCodeProject, toCodeTasks, toCodeTools, toProviderId, toRecentWorks, toRunningWorks } from '../code/code-data'
-import { createCodeSession, type CodeSession, type CodeSessionState } from '../code/code-session'
+import { createCodeSession, taskRestoreRetriesOf, type CodeSession, type CodeSessionState } from '../code/code-session'
 import { settingsRequest } from '../page-request'
 import { defineHostPage, type HostPageProps } from './define'
 import { untilLoginEnds } from './launch-tool'
@@ -31,6 +31,18 @@ const signInHint = '请在账号菜单中退出登录，然后重新登录'
 function startTimer(callback: () => void, delayMs: number): () => void {
   const timer = window.setTimeout(callback, delayMs)
   return () => window.clearTimeout(timer)
+}
+
+/** 换人通知可能先于页面卸载到达。删除和点击撤销以后等结果的这段时间也要守住。 */
+async function whileSignedIn<T>(action: (signal: AbortSignal) => Promise<T>) {
+  const controller = new AbortController()
+  const stop = untilLoginEnds(() => controller.abort())
+  try {
+    const result = await action(controller.signal)
+    return controller.signal.aborted ? undefined : result
+  } finally {
+    stop()
+  }
 }
 
 type View = { readonly section: CodeSectionId } | { readonly projectId: string }
@@ -102,6 +114,8 @@ function ConnectedCodePage({ accountScope, chat, chatState, domains, signedIn, o
   const [chosenProjectId, setChosenProjectId] = useState<string>()
   const [collapsed, setCollapsed] = useState(false)
   const { coding } = domains
+  const retries = taskRestoreRetriesOf(coding)
+  const restoreRetries = useSyncExternalStore(retries.subscribe, retries.getState, retries.getState)
   const agents = signedIn && openFeatures.has('agents') ? domains.agents : undefined
   useEffect(() => code.connect(coding), [code, coding])
   useLayoutEffect(() => {
@@ -183,6 +197,17 @@ function ConnectedCodePage({ accountScope, chat, chatState, domains, signedIn, o
   async function removeProject(id: string) {
     const undo = await code.removeProject(id)
     if (undo) showToast({ text: '已从列表移除', actionLabel: '撤销', onAction: () => void undo() })
+  }
+
+  async function removeTasks(input: Parameters<CodeSession['removeTasks']>[0]) {
+    const result = await whileSignedIn((signal) => code.removeTasks(input, signal))
+    if (!result) return
+    showToast({
+      text: 'taskId' in input ? '已删除 1 项任务' : `已清理 ${result.removed} 项已完成任务`,
+      actionLabel: '撤销',
+      until: untilLoginEnds,
+      onAction: () => void whileSignedIn(result.undo),
+    })
   }
 
   async function assign(taskId: string, toolId: CodeToolId) {
@@ -285,12 +310,16 @@ function ConnectedCodePage({ accountScope, chat, chatState, domains, signedIn, o
         {...frame}
         tasks={toCodeTasks(snapshot, now)}
         assigning={state.assigning}
+        removingTasks={state.removingTasks}
+        restoreRetries={restoreRetries}
+        onRetryRestore={(undoId) => void whileSignedIn((signal) => code.retryTaskRestore(undoId, signal))}
         projectId={projectId}
         onProjectChange={setChosenProjectId}
         onAddFolder={() => void addFolder()}
         addingTask={state.addingTask}
         draft={taskDraftOf(accountScope)}
         onAddTask={async (title) => projectId !== undefined && await code.addTask(projectId, title)}
+        onRemoveTasks={(input) => void removeTasks(input)}
         onDoneChange={(taskId, done) => void code.setTaskDone(taskId, done)}
         onAssign={(taskId, toolId) => void assign(taskId, toolId)}
         onOpenTask={(taskId) => openById(snapshot.tasks.find((task) => task.taskId === taskId)?.conversationId)}

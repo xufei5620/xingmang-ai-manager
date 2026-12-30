@@ -181,6 +181,16 @@ describe('notifications a feature writes itself', () => {
 })
 
 describe('desktop notification lifecycle', () => {
+  it('defaults to announcing an app update when preferences cannot be read, respecting the master switch', () => {
+    let enabled = false
+    const f = fixture({ readEnabled: () => enabled, readUpdatesEnabled: () => { throw new Error('unreadable') } })
+    expect(f.controller.handleUpdate(update())).toBe('ignored')
+    expect(f.notifications).toHaveLength(0)
+    enabled = true
+    expect(f.controller.refresh()).toBe('requested')
+    expect(f.notifications).toHaveLength(1)
+  })
+
   it('mutes ordinary updates independently of other tasks and the imminent install announcement', () => {
     let enabled = false
     const { controller, notifications } = fixture({ readUpdatesEnabled: () => enabled })

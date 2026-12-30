@@ -6,6 +6,15 @@ import { matchSettingTargets } from './settings-search'
 
 describe('shortcut searches in settings and global search', () => {
   it.each([
+    ['只在项目文件夹内写入', 'conversation', 'claudeWritesInsideProject'],
+    ['启动时检查新版本', 'updates', 'checkUpdatesOnStart'],
+  ])('finds %s in both searches and respects unavailable preferences', (label, section, key) => {
+    expect(matchSettingTargets(allFeatures, label, new Set())[0]).toMatchObject({ label, section })
+    expect(matchSearchEntries(pageSearchEntries, allFeatures, label)[0]?.setting).toMatchObject({ label, section })
+    expect(matchSettingTargets(allFeatures, label, new Set([key]))).toEqual([])
+  })
+
+  it.each([
     ['K', '搜索页面、设置和对话'],
     ['N', '新建对话'],
     [',', '打开设置'],

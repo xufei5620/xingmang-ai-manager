@@ -4,11 +4,12 @@ import { Button, IconButton } from '../../../ui/controls'
 import { Dialog } from '../../../ui/Dialog'
 import { Icon } from '../../../ui/Icon'
 import { useSubmitOnce } from '../../../ui/use-submit-once'
+import { checkedPictureCharge, pictureReceipt } from '../picture-receipt'
 
 interface GenerationHistoryProps {
   turns: readonly CanvasTurn[]
   picture(assetId: string): string | undefined
-  onCheck(turnId: string, outputId: string): Promise<void>
+  onCheck(turnId: string, outputId: string, checkCharge?: true): Promise<void>
   onDownload(assetId: string): void
   onAddToBoard(assetId: string): void
 }
@@ -24,7 +25,11 @@ function statusOf(output: CanvasOutput): string {
     case 'done': return '已生成'
     case 'insufficient-balance': return '余额不足'
     case 'rejected': return '内容未通过审核'
-    case 'failed': return output.cancelled ? '已取消' : '生成失败'
+    case 'failed': {
+      const charge = checkedPictureCharge(output)
+      if (charge) return pictureReceipt(charge, output.customerMessage)
+      return output.cancelled ? '已取消' : '生成失败'
+    }
   }
 }
 
@@ -36,7 +41,7 @@ function HistoryOutput({ turnId, output, position, picture, onDownload, onAddToB
   const url = assetId ? picture(assetId) : undefined
   async function check() {
     setChecking(true)
-    try { await onCheck(turnId, outputId) } finally { setChecking(false) }
+    try { await onCheck(turnId, outputId, status === 'unconfirmed' ? true : undefined) } finally { setChecking(false) }
   }
   return (
     <div className="canvas-record">

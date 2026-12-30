@@ -90,7 +90,7 @@ export interface CanvasBoardProps {
   onRetryPicture?(assetId: string): void
   onEditNodePrompt?(nodeId: string, linked: readonly string[]): void
   /** 只去查已经发出去的那一次，不再发。 */
-  onCheckNode(nodeId: string): void
+  onCheckNode(nodeId: string, checkCharge?: true): void
   /** 点加号选文件时没有 files。 */
   onImport(files: ReadonlyArray<File> | undefined, center: Point): void
   onVoice?(): void

@@ -73,7 +73,7 @@ export interface EditImagePageProps {
   onPickImage(): void
   onStop(): void
   onRetry(outputId: string): void
-  onCheck(outputId: string): void
+  onCheck(outputId: string, checkCharge?: true): void
   onSubmit(request: EditRequest): void
   /** 裁好以后由外面换成裁出来的那一张，再告诉客户能撤销。 */
   onCrop(box: CropBox): void
@@ -310,7 +310,11 @@ export function EditImagePage({ features, image, versions, currentVersionId, bac
             {panel}
             {waiting > 0 && <div className="canvas-card canvas-edit-result" role="status"><span className="canvas-spin"><Icon name="loader-circle" size={18} /></span><b>正在生成，还有 {waiting} 张</b><Button small onClick={onStop}>停止</Button></div>}
             {outputs.map((output) => {
-              const problem = describeProblem(output, { blocked: options.block !== undefined, onRetry: () => onRetry(output.id), ...(describing ? { onEditPrompt: () => side.current?.querySelector('textarea')?.focus() } : { editLabel: '更换图片', onEditPrompt: onPickImage }), onRecharge: options.onRecharge, onCheck: () => onCheck(output.id) })
+              const problem = describeProblem(output, {
+                blocked: options.block !== undefined, onRetry: () => onRetry(output.id),
+                ...(describing ? { onEditPrompt: () => side.current?.querySelector('textarea')?.focus() } : { editLabel: '更换图片', onEditPrompt: onPickImage }),
+                onRecharge: options.onRecharge, onCheck: () => onCheck(output.id, output.status === 'unconfirmed' ? true : undefined),
+              })
               return problem && <div key={output.id} className="canvas-card canvas-edit-result" role="status"><Icon name={problem.icon} size={20} /><span><b>{problem.title}</b><small>{problem.detail}</small></span><ProblemButton problem={problem} blocked={options.block !== undefined} shared={retryOnce} /></div>
             })}
           </ScrollArea>

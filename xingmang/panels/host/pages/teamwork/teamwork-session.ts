@@ -1,10 +1,10 @@
-import type { TaskRollbackPreviewResult, TaskRollbackSnapshot, TaskUndoRollbackResult } from '../../../../core/task-rollback-contract'
+import type { TaskRollbackFailedFile, TaskRollbackPreviewResult, TaskRollbackSnapshot, TaskUndoRollbackResult } from '../../../../core/task-rollback-contract'
 import type { TEAMWORK_LIMITS, TeamworkResultPreview, TeamworkSnapshot } from '../../../../core/teamwork-contract'
 import type { UiDomainApis } from '../../bridge'
 import { createLatestRequest } from '../../latest-request'
 import { createObservable } from '../../observable'
 import { teamworkDraftsOf, type TeamworkDraft } from './drafts'
-import { findRestorable } from './to-teamwork'
+import { failureName, findRestorable, teamworkRestore } from './to-teamwork'
 
 export type TeamworkDomains = Pick<UiDomainApis, 'teamwork' | 'taskRollback'>
 
@@ -29,25 +29,33 @@ const maxTextPreviewBytes: typeof TEAMWORK_LIMITS.maxTextPreviewBytes = 131_072
 
 export type TeamworkSession = ReturnType<typeof createTeamworkSession>
 
-function restoreNotice(result: TaskUndoRollbackResult, choices: number): string {
-  if (!result.executed) return result.customerNotice
-  const kept = result.keptFileCount ?? choices
-  const keptNotice = kept > 0 ? `${kept} 个文件在撤销后修改过，已保留您的版本` : ''
-  const { failedFiles, customerNotice } = result
-  if (!failedFiles.length) return keptNotice || customerNotice
-
+function restoreFailureNotice(failedFiles: readonly TaskRollbackFailedFile[], summary = `${failedFiles.length} 项未能恢复`): string {
   // 提示最多三行，留出文件名和同名受阻的原因，长路径只显示末尾。
-  const names = failedFiles.slice(0, 3).map(({ relativeLocation, displayName, reasonMessage }) => {
-    const location = relativeLocation || displayName
-    const relative = /^(?:[a-z]:|[\\/])/i.test(location) ? location.split(/[\\/]/).at(-1) : location
-    const chars = Array.from(relative || '文件')
+  const names = failedFiles.slice(0, 3).map((file) => {
+    const { reasonMessage } = file
+    const chars = Array.from(failureName(file))
     const name = chars.length > 24 ? `…${chars.slice(-23).join('')}` : chars.join('')
     if (reasonMessage.includes('同名')) return `“${name}”有同名文件`
     if (reasonMessage.includes('回收站')) return `“${name}”请从回收站找回`
     return `“${name}”`
   })
-  const summary = keptNotice ? `${keptNotice}。${customerNotice}` : customerNotice
   return `${summary}（${names.join('、')}${failedFiles.length > names.length ? '等' : ''}）`
+}
+
+function restoreNotice(result: TaskUndoRollbackResult, choices: number): string {
+  // 提交保留选择后又有文件变动，主程序没有执行，不能把选择数当作已保留数。
+  if (!result.executed) return '文件又有变动，本次未恢复。请核对文件后重试。'
+  const { failedFiles, customerNotice } = result
+  const kept = result.keptFileCount ?? result.skippedFileChangeIds?.length ?? choices
+  if (!kept) return failedFiles.length ? restoreFailureNotice(failedFiles, customerNotice) : customerNotice
+
+  const restored = result.restoredToPreRollbackFileChangeIds?.length
+  const summary = [
+    `${kept} 个文件在撤销后修改过，已保留您的版本`,
+    restored ? `已恢复 ${restored} 项修改` : '',
+    failedFiles.length ? `${failedFiles.length} 项未能恢复` : '',
+  ].filter(Boolean).join('。')
+  return failedFiles.length ? restoreFailureNotice(failedFiles, summary) : summary
 }
 
 /** 一组分工的画面背后那一份：读、跟着事件更新、把客户点的交出去。 */
@@ -337,7 +345,13 @@ export function createTeamworkSession({ accountScope, domains, conversationId, n
       await once('undo', async () => {
         const { rollback } = store.getState()
         if (!rollback || !canRestore(rollbackRecordId)) return
-        const target = { taskId: rollback.taskId, rollbackRecordId }
+        const { failures, retryFileChangeIds } = teamworkRestore(rollback)
+        // 旧的「恢复」提示也可能还在，不能把不可重试的失败重新当作整批恢复。
+        if (failures.length && !retryFileChangeIds.length) {
+          notify(restoreFailureNotice(failures))
+          return
+        }
+        const target = { taskId: rollback.taskId, rollbackRecordId, ...(retryFileChangeIds.length ? { retryFileChangeIds } : {}) }
         let result = await ask(() => taskRollback.undoRollback(target))
         let kept = 0
         if (result && !result.executed) {

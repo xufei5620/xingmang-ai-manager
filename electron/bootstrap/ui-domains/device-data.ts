@@ -15,6 +15,7 @@ import type {
   UiStoragePartId,
   UiToolBackup,
 } from '../../ui-bridge/core/device-data-contract'
+import { createDeviceStorageSources } from './device-storage'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 import { createDeviceTransfer } from './device-transfer'
 
@@ -49,6 +50,7 @@ export function createDeviceDataRuntime(
   const { storageUsage, backupStore, accountService } = hostOptions
   if (!storageUsage || !accountService) return null
   const usage = storageUsage
+  const sources = createDeviceStorageSources(environment)
   const client = accountService
   const externalShell = hostOptions.externalShell ?? createExternalShellLauncher()
   const listeners = new Set<(event: UiBackupsChangedEvent) => void>()
@@ -70,7 +72,7 @@ export function createDeviceDataRuntime(
   }
 
   async function measure(part: UiStoragePartId) {
-    const reports = await Promise.all(storageParts[part].map((entry) => usage.inspect(entry).catch(() => ({ bytes: null }))))
+    const reports = await Promise.all(storageParts[part].map((entry) => usage.inspect(entry, sources).catch(() => ({ bytes: null }))))
     // 有一样没算出来就不给数：少算了还写成一个准数，客户会当真。
     const bytes = reports.reduce<number | null>((total, report) => (total === null || report.bytes === null ? null : total + report.bytes), 0)
     return { part, bytes }
@@ -86,8 +88,9 @@ export function createDeviceDataRuntime(
         if ((await usage.inspect('downloads')).installing) throw new DeviceDataError('BUSY', '有工具正在安装，请完成后再清理')
         const results = [await usage.clean('thumbnails'), await usage.clean('downloads')]
         const freedBytes = results.reduce((total, result) => total + result.freedBytes, 0)
-        if (freedBytes === 0 && results.some(({ kept }) => kept > 0)) throw new DeviceDataError('BUSY', '文件正被占用，请稍后重试')
-        return { freedBytes }
+        const kept = results.reduce((total, result) => total + result.kept, 0)
+        if (freedBytes === 0 && kept > 0) throw new DeviceDataError('BUSY', `有 ${kept} 项未能清理，文件可能正被占用，请稍后重试`)
+        return kept > 0 ? { freedBytes, kept } : { freedBytes }
       }),
       listBackups: () => settle('list', new DeviceDataError('UNAVAILABLE', '暂时无法读取备份，请稍后重试'), async () => ({
         backups: backupStore.list(await readCurrentBackupAccountContext(hostOptions, client)).flatMap((entry): UiToolBackup[] => (

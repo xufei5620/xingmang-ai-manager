@@ -30,10 +30,12 @@ import { Popover } from '../ui/Popover'
 import { useToast, type ToastMessage } from '../ui/Toast'
 import { AnnouncementPopup } from './announcements/AnnouncementPopup'
 import { BarAnnouncement } from './announcements/BarAnnouncement'
+import { AnnouncementsPaused } from './announcements/use-announcement-reader'
 import { HostAccountSwitcher, type SignInRequest } from './account/HostAccountSwitcher'
-import { HostLogin } from './account/HostLogin'
+import { cancelLoginCode, HostLogin, type LeftRelogin } from './account/HostLogin'
 import { HostRelogin } from './account/HostRelogin'
 import { readLocalAccountWork } from './account/leave-drafts'
+import { pendingBotSave } from './bot-request-draft'
 import { readXingmangUiBridge, type UiRequestedPage, type UiWindowLinkTarget, type XingmangUiBridgeApi } from './bridge'
 import { createChatSession, emptyChatState } from './chat/chat-session'
 import { HostConversation } from './chat/HostConversation'
@@ -54,6 +56,7 @@ import { openMessageTarget, useMessages, useRequestedMessages } from './messages
 import { diagnosisRequest, resolveMenuRequest, settingsRequest } from './page-request'
 import { useOpenActions } from './open-actions'
 import { teamworkStartDraftOf } from './page-drafts'
+import { canvasOf } from './pages/canvas/kept-canvas'
 import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
 import { teamworkEntryPrefix, toTeamworkHistoryEntry } from './pages/teamwork/to-teamwork'
 import { useTeamworkList } from './pages/teamwork/teamwork-list'
@@ -61,7 +64,7 @@ import { failedHostPages, readyHostPages, sortHostPages, type HostPage } from '.
 import { resolveOpenFeatures } from './pages/open-features'
 import * as shippedPages from './pages/registry'
 import { useAutomationCount } from './pages/use-automation-count'
-import { RequiredUpdate } from './RequiredUpdate'
+import { RequiredUpdate, useRequiredUpdate } from './RequiredUpdate'
 import { KnownPricesContext, useAccountPrices } from './settings/billing/known-prices'
 import { availableSettingsPages, failedSettingsPages, findSettingsPage, firstSettingsPage, readySettingsPages, type HostSettingsPage, type SettingsIntent } from './settings/define'
 import { HostSettingsDialog, type OpenSettings } from './settings/HostSettings'
@@ -101,7 +104,6 @@ export interface HostAppProps {
   readonly initialSettingsSection?: SettingsSectionId
 }
 
-type LeftRelogin = 'switch-account' | 'forgot-password' | 'code'
 type Leaving = { readonly unsavedBoardCount: number; readonly supportDraft?: PendingSupportDraft } & ({ readonly by: 'sign-out'; readonly tasks: AccountTasks } | { readonly by: 'relogin'; readonly to: LeftRelogin; readonly draftWarning?: string })
 
 /** 走到了哪里。换了人整份重来，不留上一个人打开过的页面。 */
@@ -173,12 +175,13 @@ export function HostApp(props: HostAppProps) {
   /** 登录着的时候又去登录页：加一个账号，或者存着的那个已经过期。没登成随时能回来。 */
   const [signingInTo, setSigningInTo] = useState<SignInRequest | null>(null)
   /** 登录过期时改去登录页的原因。没有就是那张“登录已过期”的卡片。 */
-  const [leftRelogin, setLeftRelogin] = useState<LeftRelogin | null>(null)
+  const [leftRelogin, setLeftRelogin] = useState<{ to: LeftRelogin; keepDrafts: boolean } | null>(null)
   /** 离开前把没存上的内容和会停下的对话放在同一问里，恢复登录中还要说明得重新输入密码。 */
   const [leaving, setLeaving] = useState<Leaving | null>(null)
   /** 写了一半的字：页面上的和设置里的分开问。 */
   const pageText = useUnsavedTextGuard()
   const settingsText = useUnsavedTextGuard()
+  const expiredSettings = useRef('')
   /** 设置里的「退出登录」「重启更新」会把底下那一页也带走，两处都问。只关设置、换页面的各问各的。 */
   const [leavingText] = useState(() => joinLeaveGuards(settingsText.tracker, pageText.tracker))
   const accountRef = useRef<HTMLButtonElement>(null)
@@ -269,6 +272,7 @@ export function HostApp(props: HostAppProps) {
   const requestScale = useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null, notify)
   const appUpdate = useAppUpdate(domains && readyDomains.includes('updates') ? domains.updates : null, { notify, onInstallFailed: () => openSection('updates') })
   const readyUpdate = appUpdate.ready
+  const requiredUpdate = useRequiredUpdate(appUpdate.snapshot)
   /** 重启前还有一句要先告诉客户，正写在屏幕上的是哪一版的。 */
   const [restartNoteFor, setRestartNoteFor] = useState<string | null>(null)
   // 那一版撤回了、换成别的了，这一问就过时了，不能等下一版下好又自己冒出来。
@@ -290,8 +294,10 @@ export function HostApp(props: HostAppProps) {
     const mounted = mountHostSession(activeBridge, {
       updateState: setHostState,
       chat,
+      onExpired: () => { expiredSettings.current = settingsText.tracker.warning() },
       // 找回密码时，登录可能已经恢复，设置新密码却没成功，表单不会回调 onSignedIn。
       onAuthenticated: () => {
+        expiredSettings.current = ''
         setLeftRelogin(null)
         setLeaving((current) => current?.by === 'relogin' ? null : current)
       },
@@ -304,7 +310,7 @@ export function HostApp(props: HostAppProps) {
       session.current = null
       mounted.dispose()
     }
-  }, [activeBridge, chat, notify, requestScale])
+  }, [activeBridge, chat, notify, requestScale, settingsText.tracker])
 
   useEffect(() => {
     if (!activeBridge) return undefined
@@ -342,13 +348,14 @@ export function HostApp(props: HostAppProps) {
     },
   }
 
-  /** 同号接着输验证码时保留编辑现场。改登别人前，把可能丢的内容放到同一问里。 */
+  /** 登录页也能改登别人。Bot 描述的最后一次写入已由 HostRelogin 等待和确认。 */
   function leaveRelogin(to: LeftRelogin): void {
     const unsavedBoardCount = unsaved.count()
     const supportDraft = unsaved.supportDraft
-    const draftWarning = to === 'code' ? undefined : readLocalWork(false).draftWarning
+    const pageWarning = pageText.tracker.warning(pendingBotSave(place.scope)?.label)
+    const draftWarning = expiredSettings.current + pageWarning + (readLocalWork(false).draftWarning ?? '')
     if (unsavedBoardCount > 0 || supportDraft || draftWarning) setLeaving({ by: 'relogin', to, unsavedBoardCount, supportDraft, draftWarning })
-    else setLeftRelogin(to)
+    else setLeftRelogin({ to, keepDrafts: false })
   }
 
   function openLink(target: UiWindowLinkTarget): void {
@@ -742,7 +749,8 @@ export function HostApp(props: HostAppProps) {
   }
 
   const expired = hostState.phase === 'expired'
-  const verifying = expired && leftRelogin === 'code'
+  // 找回密码或切换账号也可能登回原账号。需要保留输入时沿用两步验证的隐藏页面，换人仍按 owner 重建。
+  const keepWorkspace = expired && (leftRelogin?.to === 'code' || leftRelogin?.keepDrafts)
   // 登录过期后保留组件的输入状态，暂停其订阅和读取。换了人，设置页按账号重建。
   const settingsDialog = openSettings && activeBridge && domains && (
     <Activity mode={expired ? 'hidden' : 'visible'}><KnownPricesContext value={accountPrices}><UnsavedTextProvider tracker={leavingText}><HostSettingsDialog
@@ -759,6 +767,7 @@ export function HostApp(props: HostAppProps) {
       account={activeBridge.account}
       readyDomains={settingsDomains}
       openPrivacyPolicy={() => openLink('privacy')}
+      openSupport={() => openLink('support')}
       dark={hostState.theme === 'dark'}
       platform={hostState.platform}
       openFeatures={openFeatures}
@@ -772,12 +781,38 @@ export function HostApp(props: HostAppProps) {
     /></UnsavedTextProvider></KnownPricesContext></Activity>
   )
 
+  async function saveBoardsForUpdate(): Promise<number> {
+    if (expired) return unsaved.count()
+    // 已经切到别页的画布不会重新挂载。只让这一位留在后台的画布用续期后的接口存稿。
+    if (hostState.authenticated && domains && unsaved.count() > 0) {
+      canvasOf(place.scope)?.renewBackgroundSave(domains.canvas)
+    }
+    return saveBeforeLeaving(unsaved)
+  }
+
   // 必须更新和关窗口都跟账号无关，启动、登录和主界面共用。
   function windowPrompts(questions?: ReactNode) {
     return (
       <>
         {domains && readyDomains.includes('updates') ? (
-          <RequiredUpdate appUpdate={appUpdate} updates={domains.updates} dark={hostState.theme === 'dark'} guard={leavingText.guard} onSupport={() => openLink('support')}>
+          <RequiredUpdate
+            offer={requiredUpdate}
+            appUpdate={appUpdate}
+            updates={domains.updates}
+            dark={hostState.theme === 'dark'}
+            guard={leavingText.guard}
+            saveBoards={saveBoardsForUpdate}
+            renewSession={expired && activeBridge ? (onBackToUpdate) => (
+              <HostRelogin
+                account={activeBridge.account}
+                name={hostState.accountName}
+                accountLabel={hostState.loginHint ?? hostState.accountName}
+                onSignedIn={onSignedIn}
+                onBackToUpdate={onBackToUpdate}
+              />
+            ) : undefined}
+            onSupport={() => openLink('support')}
+          >
             {questions}
           </RequiredUpdate>
         ) : questions}
@@ -787,16 +822,18 @@ export function HostApp(props: HostAppProps) {
   }
 
   const textQuestions = <>{pageText.question}{installLogin.question}{settingsText.question}</>
+  // 原页面在验证期间隐藏且不可操作。更新问到的草稿也要挂在当前登录页的更新框里。
+  const loginQuestions = keepWorkspace && requiredUpdate ? textQuestions : hostState.phase === 'signed-out' && settingsText.question
 
   // 还没问到登没登录时先空着，免得登录页一闪就没了。
   if (hostState.phase === 'starting') return <SignedOutShell {...shell} overlays={windowPrompts()}>{null}</SignedOutShell>
   const loginScreen = (hostState.phase === 'signed-out' || (expired && leftRelogin !== null)) && (
-    <SignedOutShell {...shell} overHero overlays={<>{hostState.phase === 'signed-out' && settingsDialog}{windowPrompts(hostState.phase === 'signed-out' && settingsText.question)}</>}>
+    <SignedOutShell {...shell} overHero overlays={<>{hostState.phase === 'signed-out' && settingsDialog}{windowPrompts(loginQuestions)}</>}>
       {activeBridge && (
         <HostLogin
           bridge={activeBridge}
           host={hostState}
-          startAt={leftRelogin === 'switch-account' || leftRelogin === null ? undefined : leftRelogin}
+          startAt={leftRelogin?.to}
           onSignedIn={onSignedIn}
           onNotify={notify}
           onOpenLink={openLink}
@@ -805,7 +842,7 @@ export function HostApp(props: HostAppProps) {
       )}
     </SignedOutShell>
   )
-  if (loginScreen && !verifying) return loginScreen
+  if (loginScreen && !keepWorkspace) return loginScreen
 
   if (signingInTo !== null && activeBridge) {
     return (
@@ -1015,7 +1052,7 @@ export function HostApp(props: HostAppProps) {
     ...teamworks.map(({ conversationId: id, title }) => ({ id: `${conversationSearchPrefix}${teamworkEntryPrefix}${id}`, label: title, icon: 'workflow' as const, page: 'history' as const })),
   ]
 
-  return (
+  const app = (
     <AppShell
       {...shell}
       verificationScreen={loginScreen}
@@ -1085,7 +1122,7 @@ export function HostApp(props: HostAppProps) {
                 openFeatures={openFeatures}
                 account={account}
                 restoring={hostState.phase === 'restoring'}
-                showBalance={narrow}
+                showBalance={narrow || insideApp}
                 themeChoice={hostState.themeChoice}
                 onThemeChange={chooseTheme}
                 onOpen={(target) => {
@@ -1106,7 +1143,7 @@ export function HostApp(props: HostAppProps) {
             </Popover>
           )}
           {panel === 'switch-account' && activeBridge && (
-            <Popover anchor={accountRef} width={328} label="切换账号" fromSidebar={insideApp ? 'collapsed' : 'expanded'} onClose={() => setPanel(null)}>
+            <Popover anchor={accountRef} width={328} label="切换账号" fromSidebar={readNarrow() || insideApp ? 'collapsed' : 'expanded'} onClose={() => setPanel(null)}>
               <HostAccountSwitcher
                 account={activeBridge.account}
                 avatars={domains && readyDomains.includes('avatars') ? domains.avatars : null}
@@ -1163,7 +1200,7 @@ export function HostApp(props: HostAppProps) {
               onClose={() => setRestartNoteFor(null)}
             />
           )}
-          {expired && !verifying && activeBridge && (
+          {expired && !keepWorkspace && !requiredUpdate && activeBridge && (
             <HostRelogin
               account={activeBridge.account}
               name={hostState.accountName}
@@ -1187,7 +1224,7 @@ export function HostApp(props: HostAppProps) {
               onClose={() => setLeaving(null)}
             />
           )}
-          {leaving?.by === 'relogin' && hostState.phase === 'expired' && (
+          {leaving?.by === 'relogin' && expired && !requiredUpdate && (
             <LeaveUnsavedDialog
               switching={leaving.to === 'switch-account'}
               unsavedBoardCount={leaving.unsavedBoardCount}
@@ -1195,9 +1232,12 @@ export function HostApp(props: HostAppProps) {
               draftWarning={leaving.draftWarning}
               onLeave={() => {
                 setLeaving(null)
-                setLeftRelogin(leaving.to)
+                setLeftRelogin({ to: leaving.to, keepDrafts: !!leaving.draftWarning })
               }}
-              onClose={() => setLeaving(null)}
+              onClose={() => {
+                setLeaving(null)
+                if (leaving.to === 'code' && activeBridge) cancelLoginCode(activeBridge, notify)
+              }}
             />
           )}
           {hostState.authenticated && domains && readyDomains.includes('announcements') && (
@@ -1225,8 +1265,8 @@ export function HostApp(props: HostAppProps) {
               }) : undefined}
             />
           )}
-          {/* 输验证码时登录页自己放着更新和关窗口两个框。 */}
-          {verifying ? textQuestions : windowPrompts(textQuestions)}
+          {/* 登录页自己放着更新和关窗口两个框。 */}
+          {!keepWorkspace && windowPrompts(textQuestions)}
         </>
       )}
     >
@@ -1264,6 +1304,7 @@ export function HostApp(props: HostAppProps) {
       </Fragment>
     </AppShell>
   )
+  return <AnnouncementsPaused value={!!requiredUpdate}>{app}</AnnouncementsPaused>
 }
 
 /** 在兜底那一层里面画，页面自己画不出来时才接得住。 */

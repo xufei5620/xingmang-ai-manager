@@ -214,6 +214,8 @@ export interface MailItem {
   readonly truncated: boolean
   readonly done: boolean
   readonly importantSender: boolean
+  /** 主进程按发件地址判断，界面不接收地址。老汇报没有这项时仍可尝试标记。 */
+  readonly canMarkImportant?: boolean
   readonly reminder: 'unavailable' | 'off' | 'on'
 }
 

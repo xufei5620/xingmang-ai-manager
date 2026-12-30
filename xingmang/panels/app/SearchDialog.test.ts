@@ -69,7 +69,8 @@ describe('search matching', () => {
     }
     const first = (query: string) => matchSearchEntries(pageSearchEntries, allFeatures, query)[0]?.setting
     expect(first('已创建')).toMatchObject({ section: 'api-keys', label: 'API Key', selector: '.xm-settings-header h1' })
-    expect(first('启动时检查更新')).toMatchObject({ section: 'updates', selector: '.settings-update-summary' })
+    expect(first('检查更新')).toMatchObject({ section: 'updates', selector: '.settings-update-summary' })
+    expect(first('启动时检查更新')).toMatchObject({ section: 'updates', label: '启动时检查新版本' })
   })
 
   it('only offers the controls available for the current usage view', () => {

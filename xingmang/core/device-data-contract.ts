@@ -12,6 +12,12 @@ export interface UiStorageUsage {
   readonly parts: ReadonlyArray<UiStoragePart>
 }
 
+export interface UiStorageCleanup {
+  readonly freedBytes: number
+  /** 缩略图和安装残留中没能清理的项数，全部清理时省略。 */
+  readonly kept?: number
+}
+
 export interface UiToolBackup {
   readonly backupId: string
   readonly providerId: string
@@ -69,7 +75,7 @@ export interface DeviceDataDomainService {
   readTransferred(input: { readonly id: string }): Promise<UiResult<UiTransferredConversation, UiDeviceDataErrorCode>>
   getStorageUsage(): Promise<UiResult<UiStorageUsage, UiDeviceDataErrorCode>>
   /** 只清能重新生成、重新下载的，不碰对话、作品和备份。 */
-  cleanUp(): Promise<UiResult<{ readonly freedBytes: number }, UiDeviceDataErrorCode>>
+  cleanUp(): Promise<UiResult<UiStorageCleanup, UiDeviceDataErrorCode>>
   listBackups(): Promise<UiResult<UiToolBackupList, UiDeviceDataErrorCode>>
   /** 每个配置过的工具各备份一份。 */
   createBackup(): Promise<UiResult<{ readonly created: number }, UiDeviceDataErrorCode>>

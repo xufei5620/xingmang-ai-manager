@@ -92,10 +92,11 @@ export async function measureOlderCopies(session: RecoverySession): Promise<numb
  * the same file with the same content is still in the folder beside it, so no
  * work is ever gone. Everything else that was set aside stays.
  */
-export async function removeOlderCopies(session: RecoverySession): Promise<number> {
+export async function removeOlderCopies(session: RecoverySession) {
   return withMoveLock(session, async () => {
     const { files, folders } = await listDuplicates(session)
-    let freed = 0
+    let freedBytes = 0
+    const remaining = { count: 0, bytes: 0 }
     for (const { older, current, bytes } of files) {
       const read = async (file: string) => {
         const { size, sha256 } = await readBoundedFileDigest(file, Math.max(bytes, 1), '素材文件', 0, {
@@ -109,11 +110,16 @@ export async function removeOlderCopies(session: RecoverySession): Promise<numbe
         const [first, second] = [plainFile(older), plainFile(current)]
         if (!first || !second || Number(first.size) !== bytes || Number(second.size) !== bytes) continue
         await fs.promises.unlink(older)
-        freed += bytes
-      } catch { session.assertCurrent() }
+        freedBytes += bytes
+      } catch {
+        session.assertCurrent()
+        // 只报核对或删除出错的候选文件。内容不同而主动留下的不是清理失败。
+        remaining.count++
+        remaining.bytes += bytes
+      }
     }
     // Inner folders come first in the list. One that still holds something stays.
     for (const folder of folders) await fs.promises.rmdir(folder).catch(() => undefined)
-    return freed
+    return remaining.count ? { freedBytes, remaining } : { freedBytes }
   })
 }

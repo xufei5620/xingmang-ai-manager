@@ -53,6 +53,14 @@ describe('device data domain', () => {
     expect(f.storageUsage.clean.mock.calls).toEqual([['thumbnails'], ['downloads']])
   })
 
+  it('counts everything kept across both targets even when some space was freed', async () => {
+    const f = createFixture()
+    f.storageUsage.clean.mockResolvedValueOnce({ freedBytes: 5, kept: 2 }).mockResolvedValueOnce({ freedBytes: 0, kept: 3 })
+    await expect(f.service.cleanUp()).resolves.toEqual({ ok: true, data: { freedBytes: 5, kept: 5 } })
+    const blocked = await createFixture({ kept: 2 }).service.cleanUp()
+    expect(blocked).toMatchObject({ ok: false, error: { code: 'BUSY', customerMessage: expect.stringContaining('4 项') } })
+  })
+
   it('does not clean while a tool is installing and says so when files are in use', async () => {
     const busy = createFixture({ installing: true })
     await expect(busy.service.cleanUp()).resolves.toMatchObject({ ok: false, error: { code: 'BUSY' } })

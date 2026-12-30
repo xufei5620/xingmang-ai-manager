@@ -27,6 +27,8 @@ describe('generation options', () => {
   it('only says nothing was charged when the main program is sure', () => {
     expect(chargeLabel('not-charged')).toBe('未扣费')
     expect(chargeLabel('unknown')).toContain('可能已扣费')
+    expect(chargeLabel('charged')).toBe('已扣费')
+    expect(chargeLabel('refunded')).toBe('已退款，实际扣费为零')
     expect(spendTitle('生成 4 张图片')).toBe('生成 4 张图片，按用量扣费')
     expect(blockTexts['insufficient-balance'].action).toBe('充值')
     expect(blockTexts.offline.action).toBeUndefined()

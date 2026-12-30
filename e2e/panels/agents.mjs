@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { actionTimeoutMs } from '../harness.mjs'
 
-function installModelsHost(workBuddy = false) {
+function installModelsHost(scene) {
+  const desktopUpdates = scene === 'desktop-updates'
   const setup = import('/xingmang/panels/host/fake-bridge.ts')
   const ok = (data) => ({ ok: true, data })
   const service = (methods) => new Proxy({ subscribe: () => () => undefined, ...methods }, {
@@ -12,18 +13,22 @@ function installModelsHost(workBuddy = false) {
   const agents = service({
     getSnapshot: async () => ok({
       accountLabel: '星芒账号',
-      tools: ['codex', 'claude'].map((id) => ({
-        id, status: { kind: 'installed', version: '1.0', updateVersion: null },
+      tools: (desktopUpdates ? ['deepseek-desktop', 'codex-desktop', 'claude-desktop', 'workbuddy'] : ['codex', 'claude']).map((id) => ({
+        id, status: { kind: 'installed', version: '1.0', updateVersion: ['codex-desktop', 'claude-desktop'].includes(id) ? '1.1' : null },
         sources: ['account', 'official'], source: 'account', modelId: id + '-current',
-      })).concat({
+      })).concat(desktopUpdates ? [] : {
         id: 'claude-desktop', status: { kind: 'installed', version: '1.0', updateVersion: null },
         sources: ['account', 'official'], source: 'account', modelId: null, needsRestart: true,
       }),
     }),
     launch: async ({ toolId }) => { window.agentLaunches.push(toolId); return ok({ accepted: true }) },
+    update: async ({ toolId }) => {
+      window.updatedTool = toolId
+      return ok({ noChange: true })
+    },
     listModels: ({ toolId }) => new Promise((resolve, reject) => window.modelReads.push({ toolId, resolve, reject })),
   })
-  if (workBuddy) {
+  if (scene === 'workbuddy') {
     const snapshot = (source, usesAnotherAccount) => ({
       accountLabel: '星芒账号',
       tools: [{ id: 'workbuddy', status: { kind: 'installed', version: '1.0', updateVersion: null }, sources: ['account'], source, usesAnotherAccount, modelId: null }],
@@ -79,7 +84,7 @@ export default function register({ check, open, visit }) {
     try {
       page.setDefaultTimeout(actionTimeoutMs)
       await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
-      await page.addInitScript(installModelsHost, true)
+      await page.addInitScript(installModelsHost, 'workbuddy')
       await visit(page, '/xingmang/panels/host/index.html', '.composer')
       await page.getByRole('button', { name: 'AI 智能体' }).first().click()
       await page.getByRole('button', { name: '管理 WorkBuddy' }).click()
@@ -97,6 +102,35 @@ export default function register({ check, open, visit }) {
       await dialog.getByText('星芒账号', { exact: true }).waitFor()
       assert.doesNotMatch(await dialog.innerText(), /未连接|另一个账号/)
       assert.equal(await connect.count(), 0)
+    } finally {
+      await page.close()
+    }
+  })
+
+  check('desktop update buttons reach the right tool without opening management', async (shared) => {
+    await openAgents('AI智能体')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      page.setDefaultTimeout(actionTimeoutMs)
+      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.addInitScript(installModelsHost, 'desktop-updates')
+      await visit(page, '/xingmang/panels/host/index.html', '.composer')
+      await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+      for (const id of ['codex-desktop', 'claude-desktop']) {
+        const card = page.locator(`[data-tool="${id}"]`)
+        await card.getByTitle('管理').waitFor()
+        const update = card.getByRole('button', { name: '更新', exact: true })
+        assert.equal(await update.count(), 1)
+        await update.click()
+        assert.equal(await page.evaluate(() => window.updatedTool), id)
+        assert.equal(await page.getByRole('dialog').count(), 0)
+      }
+      assert.equal(await page.locator('.agents-desktop .agents-update').count(), 2)
+      for (const width of [960, 1210, 1440]) {
+        await page.setViewportSize({ width, height: 560 })
+        assert.equal(await page.locator('.agents-page .xm-scroll-view').evaluate((view) => view.scrollWidth - view.clientWidth), 0)
+      }
     } finally {
       await page.close()
     }

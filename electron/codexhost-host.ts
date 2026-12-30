@@ -259,6 +259,7 @@ export interface CodexhostWorkerProcess {
   readonly stderr?: NodeJS.ReadableStream | null
   postMessage(message: unknown): void
   kill(): boolean
+  on(event: 'spawn', listener: () => void): unknown
   on(event: 'message', listener: (message: unknown) => void): unknown
   on(event: 'exit', listener: (code: number) => void): unknown
   on(event: 'error', listener: (type: string, location: string, report: string) => void): unknown
@@ -1847,6 +1848,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
   let lastError: string | null = null
   let activeWorker: ActiveWorker | null = null
   let startPromise: Promise<ActiveWorker> | null = null
+  let interruptWorkerStart: ((deadline: number) => void) | null = null
   let shutdownPromise: Promise<void> | null = null
   let disposed = false
   let disposedCleanly = false
@@ -2441,21 +2443,23 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       let stderrTail = ''
       let resolvedReady = false
       let readySettled = false
+      let exitedDuringStart = false
       let pendingReadyResolve: (() => void) | null = null
       let pendingReadyReject: ((error: CodexhostHostError) => void) | null = null
       let readyTimer: ReturnType<typeof setTimeout> | null = null
+      let shutdownDeadline: number | undefined
 
-      const settleReadySuccess = () => {
+      const finishReadyWait = () => {
         if (readySettled) return
         readySettled = true
         if (readyTimer) clearTimeout(readyTimer)
         readyTimer = null
-        resolvedReady = true
         pendingReadyResolve?.()
       }
 
       const settleReadyError = (err: CodexhostHostError) => {
         if (readySettled) return
+        if (shutdownDeadline !== undefined) return finishReadyWait()
         readySettled = true
         if (readyTimer) clearTimeout(readyTimer)
         readyTimer = null
@@ -2490,10 +2494,12 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         }
 
         if (msg.type === 'ready') {
+          if (readySettled || shutdownDeadline !== undefined) return
           if (typeof msg.pid === 'number' && Number.isSafeInteger(msg.pid) && msg.pid > 0) {
             observedPid = msg.pid
           }
-          settleReadySuccess()
+          resolvedReady = true
+          finishReadyWait()
           return
         }
 
@@ -2588,6 +2594,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         const tailHint = stderrTail.trim() ? `: ${stderrTail.trim().split(/\r?\n/u).slice(-3).join(' | ')}` : ''
         const message = `CodexHost worker 已意外退出（退出码 ${String(code)}${tailHint}）`
         if (!resolvedReady) {
+          exitedDuringStart = true
           settleReadyError(new CodexhostHostError('workerStartFailed', sanitize(message)))
           return
         }
@@ -2597,6 +2604,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       const noopErrorListener = () => undefined
 
       const detachListeners = () => {
+        detachListener(child, 'spawn', finishReadyWait)
         detachListener(child, 'message', onMessage)
         detachListener(child, 'exit', onExit)
         detachListener(child, 'error', onError)
@@ -2616,13 +2624,23 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
         await new Promise<void>((resolve, reject) => {
           pendingReadyResolve = resolve
           pendingReadyReject = reject
+          interruptWorkerStart = (deadline) => {
+            shutdownDeadline = deadline
+            if (readySettled || child.pid) return finishReadyWait()
+            // Electron assigns the PID on spawn. Reserve time to reap that
+            // handle even when fork returned before the OS started it.
+            if (readyTimer) clearTimeout(readyTimer)
+            const wait = Math.min(shutdownTimeoutMs, windowsTimeLeft(deadline - WINDOWS_FORCE_CLEANUP_MS))
+            readyTimer = setTimeout(finishReadyWait, wait)
+            child.on('spawn', finishReadyWait)
+          }
           readyTimer = setTimeout(() => {
             settleReadyError(new CodexhostHostError('workerStartFailed', '等待 CodexHost worker 启动就绪超时'))
           }, readyTimeoutMs)
         })
       } catch (error) {
         detachListeners()
-        await forceKillWorkerTree(child, observedPid, currentEpoch)
+        await forceKillWorkerTree(child, child.pid ?? null, currentEpoch, shutdownDeadline)
         status = 'crashed'
         const safe = sanitize(error)
         lastError = safe
@@ -2632,7 +2650,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
 
       if (disposed || suspendedForQuit || currentEpoch !== workerEpoch || startGeneration !== hostGeneration) {
         detachListeners()
-        await forceKillWorkerTree(child, observedPid, currentEpoch)
+        if (!exitedDuringStart) await forceKillWorkerTree(child, child.pid ?? null, currentEpoch, shutdownDeadline)
         if (disposed) {
           throw new CodexhostHostError('workerDisposed', 'CodexHost 宿主已停止工作')
         }
@@ -2655,6 +2673,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     })().finally(() => {
       if (startPromise === startRun) {
         startPromise = null
+        interruptWorkerStart = null
       }
     })
 
@@ -2674,9 +2693,16 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       return
     }
 
-    // A start requested during a retry waits for this shutdown itself.
-    // Only a start already in flight when shutdown began can be awaited.
-    const priorStart = startPromise
+    // Only a forked worker needs reaping. Wake its handshake and let the
+    // original start own cleanup. A pending privilege check has no child
+    // and must pass the generation check before it can ever fork.
+    const priorStart = interruptWorkerStart ? startPromise : null
+    if (startPromise) {
+      status = 'stopping'
+      interruptWorkerStart?.(deadline)
+      startPromise = null
+      interruptWorkerStart = null
+    }
     const run = (async () => {
       if (pendingWindowsWorkers.size) {
         await Promise.all([...pendingWindowsWorkers].map((child) => finishWindowsWorker(child, deadline)))
@@ -2832,6 +2858,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       })
     }
 
+    const requestGeneration = params.expectedGeneration ?? hostGeneration
     let worker: ActiveWorker
     try {
       worker = await ensureWorker(params.expectedGeneration)
@@ -2839,7 +2866,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
       if (
         error instanceof CodexhostHostError
         && error.code === 'accountSwitched'
-        && (params.expectedGeneration === undefined || params.expectedGeneration === hostGeneration)
+        && requestGeneration === hostGeneration
       ) {
         worker = await ensureWorker(params.expectedGeneration)
       } else {
@@ -3561,7 +3588,7 @@ export function createCodexhostHost(options: CodexhostHostOptions) {
     if (disposed) return
     suspendedForQuit = true
     await shutdownWorker('suspend')
-    if (!disposed) {
+    if (!disposed && suspendedForQuit) {
       status = 'suspended'
     }
   }

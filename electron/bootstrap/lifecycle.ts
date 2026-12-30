@@ -1,3 +1,41 @@
+import type { QuitReason } from '../window-lifecycle'
+
+interface ChatQuitOptions {
+  prepare(reason: QuitReason | 'crash'): Promise<void> | undefined
+  stopProcesses(): Promise<void>
+  suspendHost(): Promise<void>
+  onError(error: unknown): void
+}
+
+/** 正常停止要靠共享宿主送回最后的回执。超时以后只从这里收树一次，
+ * 不能把关宿主挂在迟到的回执上，安装取消后它可能已经在为新对话工作。 */
+export function createChatQuit(options: ChatQuitOptions) {
+  function report(error: unknown): void {
+    try { options.onError(error) } catch { /* A broken logger must not prevent shutdown. */ }
+  }
+  return async (reason: QuitReason | 'crash'): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error('对话停止超时，正在结束后台进程')), reason === 'crash' ? 1_000 : 2_000)
+        }),
+        options.prepare(reason),
+      ])
+    } catch (error) {
+      report(error)
+    } finally {
+      clearTimeout(timer)
+    }
+    // Each branch may fail synchronously. The caller bounds the whole wait,
+    // including the time for Windows to finish terminating the process tree.
+    await Promise.all([
+      Promise.resolve().then(options.stopProcesses).catch(report),
+      Promise.resolve().then(options.suspendHost).catch(report),
+    ])
+  }
+}
+
 // 主进程退出时（will-quit）要收拾的东西排成一张清单，按 main.ts 登记的先后挨个跑（#1070 第 4 步）。
 // 以前是散在 main.ts 里的 7 个 app.once('will-quit')，谁先谁后全靠注册顺序，没写下来也没测试；
 // 现在先后由 main.test.ts 按源码钉住。加速那几步按「先停各个提醒、再叫加速服务断开、最后放掉独立加速进程」

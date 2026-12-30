@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { UiResult } from '../../../../core/common'
-import type { UiStorageUsage, UiToolBackup, UiToolBackupList } from '../../../../core/device-data-contract'
+import type { UiStorageCleanup, UiStorageUsage, UiToolBackup, UiToolBackupList } from '../../../../core/device-data-contract'
 import type { ToolBackup } from '../../../pages/settings/BackupDialog'
 import { DataPage, PrivacyPage, type PrivacyProps, type StorageSegment, type StorageUsage } from '../../../pages/settings/DataPage'
 import { useConfirmProblemNotice } from '../../../app/ProblemReportingNotice'
@@ -30,6 +30,13 @@ export function formatSize(bytes: number): string {
   if (bytes >= 1024 * megabyte) return `${(bytes / 1024 / megabyte).toFixed(1)} GB`
   if (bytes >= megabyte) return `${Math.round(bytes / megabyte)} MB`
   return bytes > 0 ? '不到 1 MB' : '0 MB'
+}
+
+export function describeCleanup({ freedBytes, kept = 0 }: UiStorageCleanup): string {
+  if (!freedBytes && !kept) return '暂无可清理文件'
+  const cleared = freedBytes < megabyte ? '已清理不到 1 MB' : `已清理 ${formatSize(freedBytes)}`
+  if (!kept) return cleared
+  return `${freedBytes ? cleared + '，另' : ''}有 ${kept} 项未能清理，请稍后重试`
 }
 
 /** 有一样没算出来，那一样写“未知”，总数也不给，免得少算了还写成准数。 */
@@ -125,7 +132,7 @@ function DeviceDataSettings({ domains, readyDomains, platform, openFeatures, ope
   async function cleanUp(): Promise<SettingsActionResult> {
     const result = await settle(() => deviceData.cleanUp())
     if (result.ok) {
-      showToast({ text: `已清理 ${formatSize(result.data.freedBytes)}` })
+      showToast({ text: describeCleanup(result.data) })
       // 释放量不能推算剩余量。重新计算前收起旧按钮，读不到时只重试计算。
       usage.retry()
     } else {

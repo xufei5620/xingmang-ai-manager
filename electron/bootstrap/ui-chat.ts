@@ -91,7 +91,10 @@ export function createUiChatHost({
     },
     async quiesce() {
       markPaused()
-      await Promise.all([service.quiesce(), hostedChats.quiesce()])
+      // 首页和编程等内部入口共用一个后台，任一侧失败也得等另一侧停稳。
+      const stopped = await Promise.allSettled([service, hostedChats].map(async chat => chat.quiesce()))
+      const failed = stopped.find(result => result.status === 'rejected')
+      if (failed) throw failed.reason
     },
     // 断的时候没读到的名单重读一遍。工具没变，不用照装、卸那样把它们各启动一遍；放在各领域前面叫，首次引导跟着用同一份。
     onOnline() {

@@ -41,8 +41,40 @@ export function useLeaveGuard(): UnsavedTextTracker['guard'] {
 }
 
 /** 只给字写得多的几处用。邮箱授权码、充值码这类不能留的不要用它。 */
-export function useUnsavedText(label: string, dirty: boolean, saving: boolean | 'unconfirmed' = false): void {
-  useDraftWarnings(dirty && !saving ? label : '', saving ? label : '', undefined, saving === 'unconfirmed')
+export function useUnsavedText(label: string, dirty: boolean, saving: boolean | 'unconfirmed' = false, resume?: Resume): void {
+  useDraftWarnings(dirty && !saving ? label : '', saving ? label : '', resume, saving === 'unconfirmed')
+}
+
+/** 继续编辑后沿用原来的登记，避免打字途中暂时清空、自动保存或改了提示就把编辑框关掉。 */
+export function useUpdateEditor(label: string, dirty: boolean, saving: boolean | 'unconfirmed' = false): DraftEditor | null {
+  const [editing, setEditing] = useState<{ editor: DraftEditor; label: string } | null>(null)
+  const activeLabel = editing?.label ?? label
+  const resume = useCallback((editor: DraftEditor | null) => {
+    setEditing(editor && { editor, label: activeLabel })
+  }, [activeLabel])
+  useUnsavedText(activeLabel, dirty || !!editing, !editing && saving, resume)
+  return editing?.editor ?? null
+}
+
+/** 只在更新框里打开当前草稿，页面本身和其他操作仍然不可用。 */
+export function UpdateDraftDialog({ editor, label, children, footer }: {
+  editor: DraftEditor
+  label: string
+  children: ReactNode
+  footer?: ReactNode
+}) {
+  return (
+    <OverlayRootContext value={editor.root}>
+      <SettingsSubdialog label={label} width={520} top={190} onClose={editor.close} footer={<>
+        <Button onClick={editor.close}>返回更新</Button>
+        {footer}
+      </>}>
+        <h2>{label}</h2>
+        <p className="settings-lead">重启后未保存的内容会丢失。需要保留的文字可以选中复制。</p>
+        {children}
+      </SettingsSubdialog>
+    </OverlayRootContext>
+  )
 }
 
 /** 一次离开只问一次。两组都只传项目名称，不传客户输入的内容。 */
@@ -51,11 +83,22 @@ export function useDraftWarnings(unsaved: string, saving: string, resume?: Resum
   useEffect(() => unsaved || saving ? track(unsaved, saving, resume, unconfirmed) : undefined, [unsaved, saving, track, resume, unconfirmed])
 }
 
-function createTracker(ask: (asking: Asking | null) => void): UnsavedTextTracker {
+function createTracker(ask: (asking: Asking | null) => void): UnsavedTextTracker & { warning(asked?: string): string } {
   const entries = new Set<TrackedText>()
   /** 客户已经答应离开，接着走的这一下，路上再碰到别的关口不再问一遍。 */
   let answered = false
   return {
+    // 重登时设置和当前页一起问。这里只取项目名称，不留编辑器回调或输入内容。
+    warning(asked) {
+      const labels = new Set<string>()
+      const saving = new Set<string>()
+      for (const entry of entries) {
+        if (entry.unsaved && entry.unsaved !== asked) labels.add(entry.unsaved)
+        if (entry.saving) saving.add(entry.saving)
+      }
+      return (labels.size ? `${[...labels].join('、')}还没保存。` : '')
+        + (saving.size ? `${[...saving].join('、')}还不能确认是否已保存。` : '')
+    },
     track(unsaved, saving = '', resume, unconfirmed) {
       const entry = { unsaved, saving, resume, unconfirmed }
       entries.add(entry)
@@ -86,7 +129,7 @@ function createTracker(ask: (asking: Asking | null) => void): UnsavedTextTracker
 }
 
 /** 页面和设置各用一份：关设置时不问底下那一页，换页面时不问设置。退出登录、重启这类两处都要问，用 `joinLeaveGuards`。 */
-export function useUnsavedTextGuard(): { readonly tracker: UnsavedTextTracker; readonly question: ReactNode } {
+export function useUnsavedTextGuard(): { readonly tracker: ReturnType<typeof createTracker>; readonly question: ReactNode } {
   const [asking, setAsking] = useState<Asking | null>(null)
   const [tracker] = useState(() => createTracker(setAsking))
   const stay = useCallback(() => setAsking((current) => current === asking ? null : current), [asking])

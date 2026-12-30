@@ -37,6 +37,11 @@ function diskText(bench: MailBench): string {
   return [...bench.disk.files.values()].join('\n')
 }
 
+function expectUnchangedFiles(files: Map<string, string>, saved: Map<string, string>): void {
+  const paths = new Set([...files.keys(), ...saved.keys()])
+  expect([...paths].filter((path) => files.get(path) !== saved.get(path))).toEqual([])
+}
+
 describe('before a mailbox is connected', () => {
   it('asks nobody anything and writes nothing: at start, sign-in, another account, or the daily time', async () => {
     const bench = await createMailBench()
@@ -1963,6 +1968,35 @@ describe('drafts and translations', () => {
 })
 
 describe('changing a mail', () => {
+  it.each([
+    { target: 'history', important: true },
+    { target: 'history', important: false },
+    { target: 'report', important: true },
+    { target: 'profile', important: false },
+  ])('keeps the sender list and the mail together when setting important=$important fails in $target', async ({ target, important }) => {
+    const bench = await createConnected(1)
+    await bench.accept()
+    const { ref } = await mailOf(bench, '茶杯 1')
+    if (!important) unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'important-sender', important: true } }))
+    const before = await bench.latest()
+    const { files } = bench.disk
+    const saved = new Map(files)
+    const write = files.set.bind(files)
+    files.set = (name, data) => {
+      if (target === 'report' ? name.includes('/reports/') : name.endsWith(`/${target}`)) {
+        files.set = write
+        throw new Error('write failed')
+      }
+      return write(name, data)
+    }
+    const result = await bench.service.changeMail({ ...ref, change: { kind: 'important-sender', important } })
+    expect(codeOf(result)).toBe('SERVER_ERROR')
+    expect(await bench.latest()).toEqual(before)
+    expectUnchangedFiles(files, saved)
+    arrive(bench, 9)
+    expect((await bench.runNow()).items[0]).toMatchObject({ subject: '茶杯 9', importantSender: !important })
+  })
+
   it('moves it between groups without counting it twice', async () => {
     const bench = await createConnected(1)
     bench.model.answer = () => '读不懂'
@@ -2327,6 +2361,125 @@ describe('reminders', () => {
       expect(diskText(reopened)).not.toContain('"summary":"域名续费"}')
       await reopened.service.dispose()
     }
+  })
+
+  it.each(['reminders', 'inbox'])('leaves the mail and reminder unchanged if marking done cannot clear %s', async (target) => {
+    const { bench, ref } = await createWithDeadline('12 月 26 日前')
+    const { service, disk: { files } } = bench
+    unwrap(await service.changeMail({ ...ref, change: { kind: 'reminder', on: true } }))
+    if (target === 'inbox') {
+      bench.servers.qq.options.mails = []
+      await bench.advance(2 * DAY)
+    }
+    const report = unwrap(await service.getReport(ref))
+    const { reminders } = unwrap(await service.getState())
+    const saved = new Map(files)
+    const remove = files.delete.bind(files)
+    files.delete = (name) => {
+      if (name.endsWith(`/${target}`)) throw new Error('delete failed')
+      return remove(name)
+    }
+    const eventCount = bench.events.length
+    expect(codeOf(await service.changeMail({ ...ref, change: { kind: 'done', done: true } }))).toBe('SERVER_ERROR')
+    expect(bench.events).toHaveLength(eventCount)
+    expect(unwrap(await service.getReport(ref))).toEqual(report)
+    expect(unwrap(await service.getState()).reminders).toEqual(reminders)
+    expectUnchangedFiles(files, saved)
+    files.delete = remove
+    await service.dispose()
+    const reopened = await createMailBench({ disk: bench.disk, now: bench.clock })
+    expect(unwrap(await reopened.service.getReport(ref))).toEqual(report)
+    expect(unwrap(await reopened.service.getState()).reminders).toEqual(reminders)
+  })
+
+  it('rolls back a failed click before applying the next queued change to the same mail', async () => {
+    const { bench, ref } = await createWithDeadline()
+    const { service, disk: { files } } = bench
+    unwrap(await service.changeMail({ ...ref, change: { kind: 'reminder', on: true } }))
+    const remove = files.delete.bind(files)
+    files.delete = (name) => {
+      if (name.endsWith('/reminders')) throw new Error('delete failed')
+      return remove(name)
+    }
+    const [failed, kept] = await Promise.all([
+      service.changeMail({ ...ref, change: { kind: 'done', done: true } }),
+      service.changeMail({ ...ref, change: { kind: 'bucket', bucket: 'other' } }),
+    ])
+    expect(codeOf(failed)).toBe('SERVER_ERROR')
+    expect(unwrap(kept).items[0]).toMatchObject({ done: false, reminder: 'on', bucket: 'other' })
+    await service.switchAccount(leaseB)
+    expect(unwrap(await service.getState()).reports).toEqual([])
+    await service.switchAccount({ ...leaseA, sessionRevision: 3 })
+    expect(await bench.latest()).toEqual(unwrap(kept))
+  })
+
+  it('finishes restoring the original account before switching during a failed write', async () => {
+    const { bench, ref } = await createWithDeadline()
+    const { service, disk: { files } } = bench
+    const before = unwrap(await service.changeMail({ ...ref, change: { kind: 'reminder', on: true } }))
+    const saved = new Map(files)
+    const remove = files.delete.bind(files)
+    let switching: Promise<void> | undefined
+    files.delete = (name) => {
+      if (name.endsWith('/reminders')) {
+        switching = service.switchAccount(leaseB)
+        throw new Error('delete failed')
+      }
+      return remove(name)
+    }
+    expect(codeOf(await service.changeMail({ ...ref, change: { kind: 'done', done: true } }))).toBe('ACCOUNT_SWITCHED')
+    await switching
+    expect(unwrap(await service.getState()).reports).toEqual([])
+    expectUnchangedFiles(files, saved)
+    await service.switchAccount({ ...leaseA, sessionRevision: 3 })
+    expect(await bench.latest()).toEqual(before)
+  })
+
+  it('reports incomplete recovery without exposing storage details and keeps restoring other files', async () => {
+    const { bench, ref } = await createWithDeadline()
+    const { service, disk: { files } } = bench
+    const before = unwrap(await service.changeMail({ ...ref, change: { kind: 'reminder', on: true } }))
+    const saved = new Map(files)
+    const remove = files.delete.bind(files)
+    const write = files.set.bind(files)
+    files.delete = (name) => {
+      if (name.endsWith('/reminders')) {
+        files.set = (path, data) => {
+          if (path.includes('/reports/')) throw new Error('private details')
+          return write(path, data)
+        }
+        throw new Error('delete failed')
+      }
+      return remove(name)
+    }
+    const result = await service.changeMail({ ...ref, change: { kind: 'done', done: true } })
+    expect(result).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', customerMessage: expect.stringContaining('未能恢复') } })
+    expect(bench.errors.map(String).join()).not.toContain('private details')
+    expect(await bench.latest()).toEqual(before)
+    const history = [...saved.keys()].find((path) => path.endsWith('/history'))!
+    expect(files.get(history) === saved.get(history)).toBe(true)
+  })
+
+  it('keeps both copies after a failed cancellation during an interrupted reminder handover', async () => {
+    const { bench, ref } = await createWithDeadline('12 月 26 日前')
+    const { service, disk: { files } } = bench
+    unwrap(await service.changeMail({ ...ref, change: { kind: 'reminder', on: true } }))
+    bench.servers.qq.options.mails = []
+    const remove = files.delete.bind(files)
+    let blocked = '/reminders'
+    files.delete = (name) => {
+      if (name.endsWith(blocked)) throw new Error('delete failed')
+      return remove(name)
+    }
+    await bench.advance(2 * DAY)
+    expect(unwrap(await service.getState()).reminders).toHaveLength(1)
+    expect(unwrap(await service.getReport(ref)).items[0]!.reminder).toBe('on')
+    const saved = new Map(files)
+    blocked = '/inbox'
+    expect(codeOf(await service.changeMail({ ...ref, change: { kind: 'reminder', on: false } }))).toBe('SERVER_ERROR')
+    expect(unwrap(await service.getReport(ref)).items[0]!.reminder).toBe('on')
+    expect(unwrap(await service.getState()).reminders).toHaveLength(1)
+    expectUnchangedFiles(files, saved)
   })
 
   it('goes away when the mail is done, the reminder is cancelled or the mailbox is gone', async () => {

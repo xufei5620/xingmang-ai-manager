@@ -1,4 +1,4 @@
-import type { AutomationDomainService, AutomationOverview, AutomationTaskDraft } from '../../../core/automation-contract'
+import type { AutomationDomainService, AutomationFolder, AutomationOverview, AutomationTaskDraft } from '../../../core/automation-contract'
 import type { UiResult } from '../../../core/index'
 import type { DesktopPlatform } from '../../app/types'
 import type { ToastMessage } from '../../ui/Toast'
@@ -38,6 +38,11 @@ export interface AutomationLoadError {
   newer?: boolean
 }
 
+/** 只留在当前账号的界面里，提交时仍只传草稿里的 folderId。 */
+export interface UnfinishedTask extends AutomationTaskDraft {
+  readonly folder?: AutomationFolder
+}
+
 export interface AutomationsPageProps {
   /** 还在读为 null。 */
   overview: AutomationOverview | null
@@ -48,14 +53,14 @@ export interface AutomationsPageProps {
   available: ReadonlySet<AutomationNeed>
   actions: AutomationActions
   /** 上次没填完的新任务。放在外面，换一页再回来还在。 */
-  unfinished: AutomationTaskDraft | null
+  unfinished: UnfinishedTask | null
   /** 从别处带着内容来新建，一打开就是填写窗口。 */
   initialDraft?: AutomationTaskDraft
   /** 不给就不显示「选择文件夹」。 */
   folders?: boolean
   /** 不给就不提醒这种电脑上 AI 什么时候会停下来问。 */
   platform?: DesktopPlatform
-  onUnfinishedChange(draft: AutomationTaskDraft | null): void
+  onUnfinishedChange(draft: UnfinishedTask | null): void
   onReload(): void
   onOpenConversation(conversationId: string): void
   /** 去设置的「版本更新」。没开放就不给，页面上只写要更新。 */

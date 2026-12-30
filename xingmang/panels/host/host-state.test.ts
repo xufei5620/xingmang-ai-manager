@@ -247,6 +247,22 @@ describe('host session', () => {
     expect(view.state.balance).toBeNull()
   })
 
+  it('captures warnings before hiding the settings editor and ignores duplicate expiry notifications', async () => {
+    const fake = createFakeBridge()
+    let state = createInitialHostState()
+    const onExpired = vi.fn(() => state.phase)
+    const session = mountHostSession(fake.bridge, { updateState: update => { state = update(state) }, onExpired })
+    await settle()
+    fake.emit.account({ type: 'session-expired', sessionRevision: 2, notice: expiredNotice })
+    fake.emit.account({ type: 'session-changed', sessionRevision: 2, session: createFakeSession({ userId: null, revision: 2, expiredNotice }) })
+    expect(onExpired).toHaveBeenCalledOnce()
+    expect(onExpired).toHaveReturnedWith('signed-in')
+    session.applySession(createFakeSession({ revision: 3 }))
+    fake.emit.account({ type: 'session-changed', sessionRevision: 4, session: createFakeSession({ userId: null, revision: 4, expiredNotice }) })
+    expect(onExpired).toHaveBeenCalledTimes(2)
+    session.dispose()
+  })
+
   it('reports each transition to signed in even if another expiry follows before the UI renders', async () => {
     const fake = createFakeBridge()
     const onAuthenticated = vi.fn()

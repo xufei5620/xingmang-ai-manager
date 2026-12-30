@@ -383,23 +383,35 @@ export function calculateUiZoom(contentWidthDip: number, scale: AppUiScale = 'au
   return Math.round(clamp(automatic * multiplier, UI_MIN_ZOOM, UI_MAX_ZOOM) * 10_000) / 10_000
 }
 
-/** 「大字」「界面缩放」两项和「定过没有」的记录，字段与 AppSettings 同名。 */
+/** 字号设置与选择来源，字段与 AppSettings 同名。 */
 export interface TextSizePreferences {
   largeText?: boolean
   uiScale?: AppUiScale
   textSizeChosen?: boolean
+  followSystemTextSize?: boolean
 }
 
 /**
  * Windows「设置 › 辅助功能 › 文本大小」调大以后（`systemTextScale` 是那个百分比，读不到为 null），
  * 系统弹框和托盘菜单的字都跟着大，界面里的网页内容不吃这一项。客户没定过字的大小（没开关过
- * 「大字」，缩放还是「自动」）时，替他打开一次「大字」（D81）；之后由他自己在设置里开关。
+ * 「大字」，缩放还是「自动」）时，替他打开一次「大字」（D81）。1.0 恢复默认后才随系统调大和调回。
  * 只开「大字」、不动缩放：大字只放大说明文字和小字，布局和侧栏宽窄都不变。
  */
 export function shouldFollowSystemTextSize(preferences: TextSizePreferences, systemTextScale: number | null): boolean {
-  if (systemTextScale === null || systemTextScale <= 100) return false
-  if (preferences.textSizeChosen === true || preferences.largeText === true) return false
-  return preferences.uiScale === undefined || preferences.uiScale === 'auto'
+  if (systemTextScale === null || preferences.textSizeChosen === true) return false
+  if (preferences.uiScale !== undefined && preferences.uiScale !== 'auto') return false
+  const largeText = shouldDefaultToLargeText(systemTextScale)
+  if (!largeText && preferences.followSystemTextSize !== true) return false
+  return largeText !== (preferences.largeText === true)
+}
+
+/** 普通首次开启仍记作已选。只有恢复默认后才把跟随标记一起写回，供下次启动继续使用。 */
+export function resolveSystemTextSizeUpdate(preferences: TextSizePreferences, systemTextScale: number | null) {
+  if (!shouldFollowSystemTextSize(preferences, systemTextScale)) return null
+  return {
+    largeText: shouldDefaultToLargeText(systemTextScale),
+    ...(preferences.followSystemTextSize === true ? { followSystemTextSize: true as const } : {}),
+  }
 }
 
 /**
@@ -408,7 +420,7 @@ export function shouldFollowSystemTextSize(preferences: TextSizePreferences, sys
  * 一恢复反倒把 D81 开的大字关掉（X-2）。开机时还没读回来（`undefined`）或读不到（`null`）都当没调大。
  */
 export function shouldDefaultToLargeText(systemTextScale: number | null | undefined): boolean {
-  return systemTextScale !== undefined && shouldFollowSystemTextSize({}, systemTextScale)
+  return typeof systemTextScale === 'number' && systemTextScale > 100
 }
 
 export function resolveCloseAction(

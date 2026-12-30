@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
 // 正式入口配假主程序。只发更新通知，下载、安装与打开客服都记下参数就返回。
-function installHost({ signedOut, initial, holdRead, bots, dark, settings }) {
+function installHost({ signedOut, initial, holdRead, bots, dark, settings, announcements, holdRenewal }) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const unsupported = async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '暂不支持', retryable: false } })
@@ -13,6 +13,11 @@ function installHost({ signedOut, initial, holdRead, bots, dark, settings }) {
   window.renewSession = async () => {
     const next = await session(2)
     for (const listener of accounts) listener({ type: 'session-changed', session: next })
+  }
+  let expired = false
+  window.expireSession = () => {
+    expired = true
+    for (const listener of accounts) listener({ type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' } })
   }
   let snapshot = { currentVersion: '1.0.0', required: true, releases: [], needsSystemInstaller: false, installNote: null, state: initial }
   window.changeUpdate = (state, change) => {
@@ -32,8 +37,32 @@ function installHost({ signedOut, initial, holdRead, bots, dark, settings }) {
       return window.downloadError ? { ok: false, error: { customerMessage: window.downloadError } } : ok({ started: true })
     },
     install: async ({ version }) => { calls.push(['install', version]); return ok({ started: true }) },
+    openDownloadPage: async (...args) => {
+      calls.push(['openDownloadPage', ...args])
+      if (window.holdPage) await new Promise((resolve) => { window.finishPage = resolve })
+      return window.pageError ? { ok: false, error: { customerMessage: window.pageError } } : ok({ opened: true })
+    },
   }
   const domains = { updates }
+  if (announcements) {
+    const readers = new Set()
+    const announcement = { id: 'sale', kind: 'recharge', title: '充值活动', preview: '', publishedAt: null, endsAt: null, unread: true, muted: false }
+    let news = { loaded: true, items: [], unreadCount: 0, popupId: null }
+    window.announce = () => {
+      news = { loaded: true, items: [announcement], unreadCount: 1, popupId: 'sale' }
+      for (const listener of readers) listener({ snapshot: news })
+    }
+    domains.payments = service({ subscribe: quiet })
+    domains.announcements = service({
+      subscribe(listener) { readers.add(listener); return () => readers.delete(listener) },
+      getSnapshot: async () => ok(news),
+      open: async () => {
+        calls.push('open')
+        if (window.holdNews) await new Promise((resolve) => { window.finishNews = resolve })
+        return ok({ announcement, sections: [{ title: null, text: '活动进行中' }], image: null })
+      },
+    })
+  }
   if (settings) {
     const local = { settings: { scale: '100', omitAiSignature: false, autoUpdateTools: false }, unavailable: [], pendingRestart: [], instructions: '原来的指令' }
     domains.settings = service({
@@ -67,7 +96,10 @@ function installHost({ signedOut, initial, holdRead, bots, dark, settings }) {
     recovery: service({}),
     domains: {
       list: async () => ok({ ready: Object.keys(domains), failed: [] }),
-      forSession: (revision) => revision === 2 ? { updates: { ...updates, getState: unsupported } } : domains,
+      forSession: (revision) => revision === 2 || (expired && revision === null) ? { updates: {
+        ...updates,
+        getState: holdRenewal ? () => new Promise((resolve) => { window.resumeRead = () => resolve(ok(snapshot)) }) : unsupported,
+      } } : domains,
     },
   }
 }
@@ -98,6 +130,50 @@ export default function register({ check, open, visit }) {
   const waitForConfirmation = (page) => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 600)))))
 
   const withSettings = { initial: { status: 'current' }, settings: true }
+  const painted = (page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+
+  for (const reading of [false, true]) {
+    checkUpdate(`a required update defers a recharge announcement ${reading ? 'while its content is loading' : 'that arrives later'}`, {
+      initial: { status: 'current' }, announcements: true,
+    }, async (page, dialog) => {
+      const news = page.getByRole('dialog', { name: '充值活动' })
+      if (reading) {
+        await page.evaluate(() => { window.holdNews = true; window.announce() })
+        await page.waitForFunction(() => !!window.finishNews)
+      }
+      await change(page, ready)
+      await dialog.waitFor()
+      await page.evaluate((loading) => loading ? window.finishNews() : window.announce(), reading)
+      await painted(page)
+      assert.equal(await news.count(), 0)
+      assert.equal(await page.locator('.xm-settings').count(), 0)
+      assert.deepEqual(await page.evaluate(() => window.updateCalls), reading ? ['open'] : [])
+      assert.equal(await dialog.evaluate((node) => node.contains(document.activeElement)), true)
+      await change(page, { status: 'current' })
+      await news.getByRole('button', { name: '去充值' }).waitFor()
+      assert.deepEqual(await page.evaluate(() => window.updateCalls), ['open'])
+    })
+  }
+
+  checkUpdate('a required update remains above relogin across a delayed session refresh', { initial: ready, holdRenewal: true }, async (page, dialog) => {
+    await dialog.waitFor()
+    await page.evaluate(() => window.expireSession())
+    await page.waitForFunction(() => !!window.resumeRead)
+    const login = page.getByRole('dialog', { name: '重新登录' })
+    assert.equal(await login.count(), 0)
+    assert.equal(await dialog.isVisible(), true)
+    assert.equal(await dialog.getByRole('button', { name: '重启更新' }).isDisabled(), true)
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [])
+    await page.evaluate(() => window.resumeRead())
+    await painted(page)
+    assert.equal(await login.count(), 0)
+    assert.equal(await dialog.isVisible(), true)
+    assert.equal(await dialog.getByRole('button', { name: '重启更新' }).isEnabled(), true)
+    await change(page, { status: 'current' })
+    await login.waitFor()
+    assert.equal(await dialog.count(), 0)
+  })
+
   const instructionText = '原稿'.repeat(1000)
   const unsaved = (page) => page.getByRole('dialog', { name: '有没保存的内容' })
   const instructions = (page) => page.getByRole('dialog', { name: '自定义指令' })
@@ -272,6 +348,71 @@ export default function register({ check, open, visit }) {
     assert.equal(await restart.isEnabled(), true)
   })
 
+  const manual = {
+    status: 'failed', version: '1.0.1', failedStep: 'install', manualInstallOnly: true, canOpenDownloadPage: true,
+    message: '新版本已下载，但本机的安全设置不允许自动安装。',
+  }
+
+  checkUpdate('a required update keeps Windows blocked with installer and support actions after a denied handoff', { initial: ready }, async (page, dialog) => {
+    await dialog.getByRole('button', { name: '重启更新' }).click()
+    await change(page, manual)
+    await painted(page)
+    assert.equal(await dialog.isVisible(), true)
+    await dialog.getByText(manual.message, { exact: true }).waitFor()
+    for (const key of ['Escape', 'Control+k']) await page.keyboard.press(key)
+    assert.equal(await page.locator('.xm-sidebar').evaluate((node) => !!node.closest('[inert]')), true)
+    assert.equal(await dialog.getByRole('button', { name: /重启更新|重新安装|重新下载/ }).count(), 0)
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [['install', '1.0.1']])
+    await dialog.getByRole('button', { name: '联系客服' }).click()
+    const openPage = dialog.getByRole('button', { name: '打开下载页' })
+    await page.evaluate(() => { window.holdPage = true; window.pageError = '下载页未能打开，请重试' })
+    await openPage.dblclick()
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [['install', '1.0.1'], 'support', ['openDownloadPage']])
+    await page.evaluate(() => { window.holdPage = false; window.finishPage() })
+    await dialog.getByText('下载页未能打开，请重试', { exact: true }).waitFor()
+    await page.evaluate(() => { window.pageError = null })
+    await openPage.click()
+    await dialog.getByText(manual.message, { exact: true }).waitFor()
+    assert.equal(await dialog.getByRole('button', { name: '联系客服' }).isEnabled(), true)
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [['install', '1.0.1'], 'support', ['openDownloadPage'], ['openDownloadPage']])
+    await change(page, { status: 'current' })
+    await dialog.waitFor({ state: 'detached' })
+  })
+
+  checkUpdate('a required update ignores a late installer page error before sign-in', { initial: manual, signedOut: true, dark: true }, async (page, dialog) => {
+    const openPage = dialog.getByRole('button', { name: '打开下载页' })
+    await openPage.waitFor()
+    assert.equal(await page.locator('.login-form').evaluate((node) => !!node.closest('[inert]')), true)
+    await page.evaluate(() => { window.holdPage = true; window.pageError = '旧版下载页未能打开' })
+    await openPage.click()
+    await page.waitForFunction(() => !!window.finishPage)
+    await change(page, { ...available, version: '1.0.2' })
+    const download = dialog.getByRole('button', { name: '立即更新' })
+    await download.waitFor()
+    await page.evaluate(() => window.finishPage())
+    await painted(page)
+    assert.equal(await download.isEnabled(), true)
+    assert.equal(await dialog.getByText('旧版下载页未能打开').count(), 0)
+    assert.equal(await openPage.count(), 0)
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [['openDownloadPage']])
+  })
+
+  checkUpdate('a manual Windows update offers both actions in settings without Mac instructions', withSettings, async (page, dialog) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await change(page, manual, { required: false })
+    await page.getByRole('button', { name: '版本 1.0.0' }).click()
+    const panel = page.getByRole('dialog', { name: '设置', exact: true })
+    await panel.getByText(manual.message, { exact: true }).waitFor()
+    assert.equal(await dialog.count(), 0)
+    assert.equal(await panel.getByText(/钥匙串|Mac/).count(), 0)
+    assert.equal(await panel.locator('.settings-update').evaluate((card) => card.scrollWidth <= card.clientWidth), true)
+    assert.equal(await panel.getByRole('button', { name: /重启更新|重新安装|重新下载/ }).count(), 0)
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [])
+    await panel.getByRole('button', { name: '打开下载页' }).click()
+    await panel.getByRole('button', { name: '联系客服' }).click()
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [['openDownloadPage'], 'support'])
+  })
+
   checkUpdate('a required update works before login and ignores a stale startup read', { signedOut: true, initial: { status: 'current' }, holdRead: true, dark: true }, async (page, dialog) => {
     await page.waitForFunction(() => window.finishReads?.length)
     await change(page, ready, { installNote: '重启后可能弹出系统密码框' })
@@ -371,6 +512,9 @@ export default function register({ check, open, visit }) {
     await restart.click()
     await question.getByRole('button', { name: '继续编辑' }).click()
     await question.waitFor({ state: 'detached' })
+    const draft = page.getByRole('dialog', { name: 'Bot 的描述' })
+    assert.equal(await draft.getByRole('textbox').inputValue(), '还没保存的任务')
+    await draft.getByRole('button', { name: '返回更新' }).click()
     await restart.click()
     await question.getByText(/Bot 的描述还没保存/).waitFor()
     await change(page, { ...ready, version: '1.0.2' })

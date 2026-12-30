@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { codingDomain } from './coding'
 
@@ -15,6 +16,8 @@ const inputs: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
   setChangeViewed: { projectId: 'p1', changeId: 'c1', viewed: true },
   addTask: { projectId: 'p1', title: '改颜色' },
   setTaskDone: { taskId: 't1', done: true },
+  removeTasks: { taskId: 't1' },
+  restoreTasks: { undoId: 'undo-1' },
   assignTask: { taskId: 't1', providerId: 'claude' },
 }
 
@@ -38,6 +41,28 @@ describe('coding domain input', () => {
       const { [key]: _removed, ...rest } = input
       expect(() => check(method, rest), key).toThrow()
     }
+  })
+
+  it('accepts exactly one task id or a literal request to clear completed tasks', () => {
+    expect(check('removeTasks', { completed: true })).toEqual({ completed: true })
+    for (const input of [
+      { completed: false }, { completed: 'true' }, { completed: 1 }, { completed: undefined },
+      { completed: true, taskId: 't1' }, { completed: true, taskId: undefined }, { completed: undefined, taskId: 't1' },
+      { completed: true, projectId: 'p1' }, { completed: true, tasks: [] }, null, [],
+    ]) expect(() => check('removeTasks', input)).toThrow()
+    for (const id of [null, false, '', '   ', '../x', 'a\nb', 'x'.repeat(129)]) {
+      expect(() => check('removeTasks', { taskId: id })).toThrow()
+      expect(() => check('restoreTasks', { undoId: id })).toThrow()
+    }
+    expect(() => check('restoreTasks', { undoId: 'undo-1', tasks: [] })).toThrow()
+  })
+
+  it('rejects arbitrary extra fields on task removal and undo', () => {
+    fc.assert(fc.property(fc.string(), fc.jsonValue(), (key, value) => {
+      for (const [method, input] of [['removeTasks', { completed: true }], ['removeTasks', inputs.removeTasks], ['restoreTasks', inputs.restoreTasks]] as const) {
+        if (!Object.hasOwn(input, key)) expect(() => check(method, { ...input, [key]: value })).toThrow()
+      }
+    }))
   })
 
   it('refuses unknown tools and panels, too many windows, and anything that is not a plain id', () => {

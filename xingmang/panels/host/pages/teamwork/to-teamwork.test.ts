@@ -256,6 +256,33 @@ describe('teamwork on screen', () => {
     ])
   })
 
+  it('keeps restore failures separate from undo failures and respects the current batch on reopen', () => {
+    const undoFailedFiles = [
+      { fileChangeId: 'a', relativeLocation: '甲/材料.txt', reasonMessage: '文件正在使用中', retryable: true },
+      { fileChangeId: 'b', relativeLocation: '乙/材料.txt', reasonMessage: '请从回收站找回。', retryable: false },
+      { fileChangeId: 'c', relativeLocation: 'C:\\private\\报告.txt', reasonMessage: '没有权限', retryable: true },
+    ]
+    const current = {
+      rollbackRecordId: 'r', affectedFileChangeIds: ['a', 'b', 'c'], canUndoRollback: true, canRetryUndoFailedFiles: true,
+      failedFiles: [{ fileChangeId: 'd', relativeLocation: '文档.txt', reasonMessage: '无法撤销' }], undoFailedFiles,
+    }
+    const reopen = (rollbackHistory: object[]) => toTeamwork(snapshot({ status: 'completed' }), { files: [], rollbackHistory } as unknown as TaskRollbackSnapshot)
+    const team = reopen([current])
+    expect(team.undoFailures).toEqual([{ id: 'd', name: '文档.txt', reason: '无法撤销' }])
+    expect(team.restoreFailures).toEqual([
+      { id: 'a', name: '甲/材料.txt', reason: '文件正在使用中', retryable: true },
+      { id: 'b', name: '乙/材料.txt', reason: '请从回收站找回。', retryable: false },
+      { id: 'c', name: '报告.txt', reason: '没有权限', retryable: true },
+    ])
+    for (const blocked of [{ canUndoRollback: false }, { canRetryUndoFailedFiles: false }]) {
+      const failures = reopen([{ ...current, ...blocked }]).restoreFailures
+      expect(failures).toHaveLength(3)
+      expect(failures?.some(({ retryable }) => retryable)).toBe(false)
+    }
+    expect(reopen([current, { ...current, rollbackRecordId: 'done', undone: true, undoFailedFiles: [] }]).restoreFailures).toEqual(team.restoreFailures)
+    expect(reopen([current, { ...current, rollbackRecordId: 'new', undoFailedFiles: [] }]).restoreFailures ?? []).toEqual([])
+  })
+
   it('finds its place in the history', () => {
     const item = { teamworkId: 't', conversationId: 'c', title: '周报', status: 'awaiting-customer', coordinatorProviderId: 'claude', folderName: '经营数据', updatedAt: '' } as const
     expect(toTeamworkHistoryEntry(item)).toMatchObject({ id: 'teamwork:c', status: { kind: 'waiting', label: '待处理' }, provider: { name: 'Claude Code' }, menu: false })

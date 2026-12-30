@@ -8,7 +8,7 @@ import { MediaRootMoveUnsettled, MediaRootWorkChanged, type MediaRootMoveResult 
 import { RecoveryBusy } from '../recovery-account'
 import type { RecoveryInbox, RecoveryTakeoverReport } from '../recovery-inbox'
 import type {
-  StorageChooseFolderInput, StorageDomainEvent, StorageDomainService, StorageErrorCode, StorageFolderState,
+  StorageChooseFolderInput, StorageCopyCleanup, StorageDomainEvent, StorageDomainService, StorageErrorCode, StorageFolderState,
   StorageFoundFolder, StorageMoveOutcome, StorageMoveProgress, StoragePlace, StorageSnapshot,
 } from '../ui-bridge/core/storage-contract'
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
@@ -35,7 +35,7 @@ export interface MediaStorageHost {
   /** The account may be about to change: stops a move and waits until the old folder is back in place. */
   quiesce(): Promise<void>
   /** Back online: works that could not be fetched are tried again. */
-  resumeWaiting(): void
+  resumeWaiting(fetchWaiting?: MediaStorageServiceOptions['onFolderReady']): void
   moving(): boolean
   dispose(): void
 }
@@ -476,9 +476,9 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
       if (session.state !== 'ready' || session.move) return { ok: true, data: { bytes: 0 } }
       return { ok: true, data: { bytes: await recovery.mediaRoots.measureOlderCopies(session.lease.userId) } }
     }),
-    removeOlderCopies: () => exclusive<{ readonly freedBytes: number }>(async (session) => {
+    removeOlderCopies: () => exclusive<StorageCopyCleanup>(async (session) => {
       if (session.state !== 'ready') return fail('MOVE_IN_PROGRESS', '素材文件夹还没有就绪，请稍后再清理。')
-      return { ok: true, data: { freedBytes: await recovery.mediaRoots.removeOlderCopies(session.lease.userId) } }
+      return { ok: true, data: await recovery.mediaRoots.removeOlderCopies(session.lease.userId) }
     }),
     openFolder: () => run<null>(async (session) => {
       if (session.move) return fail('MOVE_IN_PROGRESS', '正在搬家，完成后再打开。')
@@ -508,8 +508,8 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
       move?.controller.abort()
       await (move?.done ?? closingMove)
     },
-    resumeWaiting() {
-      if (current && alive(current) && current.state === 'ready') options.onFolderReady(current.lease.userId)
+    resumeWaiting(fetchWaiting = options.onFolderReady) {
+      if (current && alive(current) && current.state === 'ready') fetchWaiting(current.lease.userId)
     },
     moving: () => current?.move != null,
     dispose() {

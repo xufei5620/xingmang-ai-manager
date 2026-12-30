@@ -62,6 +62,21 @@ export function createCodingRuntime(environment: CodingEnvironment): UiDomainRun
       const result = await dialog.showOpenDialog(window, { title: '选择工作文件夹', properties: ['openDirectory', 'createDirectory'] })
       return result.canceled ? null : result.filePaths[0] ?? null
     },
+    async confirmCleanup({ name, tasks, unfinished }) {
+      const window = environment.mainWindow()
+      if (!window) return false
+      const { response } = await dialog.showMessageBox(window, {
+        type: 'warning',
+        title: '清理旧项目',
+        message: `已达数量上限，清理已从列表移除的「${name}」吗？`,
+        detail: `将永久删除这个项目的 ${tasks} 条任务，其中 ${unfinished} 条未完成。项目里的对话列表、窗口布局和已查看标记也会清除。文件夹和对话内容会保留。`,
+        buttons: ['取消', '清理并继续'],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+      })
+      return response === 1
+    },
     isFolder,
     openFolder: (folder) => folderShell.openPath(folder),
     now: () => new Date(),

@@ -115,6 +115,11 @@ function installSupportHost({ restoring, accountKind, guides, statusRead }) {
       window.cancelRepair = () => {
         for (const listener of checks) listener({ type: 'action-settled', actionId, ok: false, canceled: true })
       }
+      window.interruptRepair = () => {
+        const state = { revision: 3, run: { status: 'idle' }, issues: [], fixed: [], optional: [], healthy: [] }
+        for (const listener of checks) listener({ type: 'check-changed', state })
+        for (const listener of checks) listener({ type: 'action-settled', actionId, ok: false, customerMessage: '登录状态已变化，请重新检测确认' })
+      }
       return ok({ actionId })
     }
   }
@@ -285,6 +290,20 @@ export default function register({ check, open, visit }) {
     }
     assert.deepEqual(await page.evaluate(() => window.repairs), ['proxy', 'proxy', 'proxy'])
   })
+
+  for (const [mode, label] of [['single', '修复：另行设置的本机代理无法连接'], ['all', '全部修复']]) {
+    checkHelp(`a login change interrupts ${mode} repair even when the issue row disappears`, async (page) => {
+      await page.evaluate(() => window.showProxyIssue())
+      await button(page, '查看并修复').click()
+      await button(page, label).click()
+      await page.getByText('正在修复').waitFor()
+      await page.evaluate(() => window.interruptRepair())
+      await button(page, '开始检测').waitFor()
+      assert.deepEqual(await page.evaluate(() => window.repairs), ['proxy'])
+      await page.getByRole('status').filter({ hasText: '登录状态已变化，请重新检测确认' }).waitFor()
+      assert.equal(await page.getByText(/已全部修复|处理完成/).count(), 0)
+    })
+  }
 
   checkHelp('reports browser failures for both legal links in the footer', async (page) => {
     await page.evaluate(() => { window.linkFailure = '请先设置默认浏览器' })

@@ -7,7 +7,7 @@ import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { useSubmitOnceShown } from '../../ui/use-submit-once'
 import { SettingsSubdialog } from '../settings/SettingsSubdialog'
-import { useLeaveGuard, useUnsavedText } from '../shared/unsaved-text'
+import { UpdateDraftDialog, useLeaveGuard, useUpdateEditor } from '../shared/unsaved-text'
 import { ActionButton, usePending } from './ActionButton'
 import { BirdTile, Notice } from './BotParts'
 import { BotScene, type PerchedBird } from './BotScene'
@@ -127,7 +127,7 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, action
   // 已经在写的不能承诺「不保存」。确定失败了再问，清空没成功也要问。
   const unsaved = status.kind === 'failed' || (status.kind === 'unreadable' && returned !== undefined) || (!requestDraft && !empty && request !== returned)
   const askBeforeLeaving = unsaved && (request === returned || !examples.includes(request))
-  useUnsavedText(request === '' ? '清空 Bot 描述的操作' : 'Bot 的描述', askBeforeLeaving)
+  const editor = useUpdateEditor(request === '' ? '清空 Bot 描述的操作' : 'Bot 的描述', askBeforeLeaving)
   useEffect(() => {
     if (status.kind !== 'failed' || !requestDraft) return
     if (!askBeforeLeaving) return requestDraft.handled(status.writing)
@@ -171,6 +171,16 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, action
       )}
     </>
   )
+  // 更新前只恢复描述本身，回车也不能触发生成配置。原来的重新描述框留在更新层后面。
+  const updateEditor = editor && (
+    <UpdateDraftDialog editor={editor} label="Bot 的描述">
+      <div className="bots-describe">
+        <input data-autofocus className="bots-grow" autoComplete="off" aria-label="描述 Bot 的任务" maxLength={limits.maxRequestLength} value={request} readOnly={busy || status.kind === 'unreadable'} onChange={(event) => change(event.target.value)} />
+      </div>
+      {feedback}
+      {status.kind === 'saved' && <p role="status">{request ? '描述已保存' : '描述已清除'}</p>}
+    </UpdateDraftDialog>
+  )
   if (replacing) {
     const back = () => leave(replacing.onBack)
     const unreadable = status.kind === 'unreadable'
@@ -192,6 +202,7 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, action
           <input data-autofocus className="bots-grow" autoComplete="off" aria-label="描述 Bot 的任务" maxLength={limits.maxRequestLength} value={request} readOnly={busy || unreadable} onChange={(event) => change(event.target.value)} />
         </div>
         {feedback}
+        {updateEditor}
       </SettingsSubdialog>
     )
   }
@@ -203,6 +214,7 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, action
         <button type="submit" className="bots-send" title="生成配置" aria-label="生成配置" disabled={empty || busy || describing}><Icon name="arrow-up" size={20} /></button>
       </form>
       {feedback}
+      {updateEditor}
       {request === '' && <div className="bots-examples">
         {examples.map((example) => <button key={example} type="button" className="bots-chip" disabled={busy || status.kind === 'unreadable'} onClick={() => {
           // 只填进输入框，客户看过、点了生成才用 AI。

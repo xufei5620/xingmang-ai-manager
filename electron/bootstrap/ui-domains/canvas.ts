@@ -120,6 +120,7 @@ export function createCanvasRuntime(environment: UiDomainEnvironment, testing: P
 
   const host = createCanvasService({
     captureAccount: () => environment.captureAccount(),
+    pictureBilling: environment.accountClient,
     business, dialogs, log, video: resolveCanvasVideoTrial(app.getVersion()), ...testing,
     codec: createCanvasCodec(nativeImage),
     async videoCover(filePath) {
@@ -157,9 +158,19 @@ export function createCanvasRuntime(environment: UiDomainEnvironment, testing: P
   let suspended = false
   let transitioning = false
   let disposed = false
+  let queuedSave = false
+  function resumePictures(): void {
+    // 从睡眠恢复时同一轮还可能收到联网通知，只叫醒一次。
+    if (disposed || suspended || transitioning || queuedSave) return
+    queuedSave = true
+    queueMicrotask(() => {
+      queuedSave = false
+      if (!disposed && !suspended && !transitioning) host.resumeSaving()
+    })
+  }
   function resume(): void {
     if (disposed || suspended || transitioning) return
-    host.resumeSaving()
+    resumePictures()
     host.resumeVideos().catch((error: unknown) => log('canvas.video.resume-failed', error))
   }
   void environment.accountSessionReady.then(resume, () => undefined)
@@ -179,6 +190,7 @@ export function createCanvasRuntime(environment: UiDomainEnvironment, testing: P
     },
     online: resume,
     resumed: resume,
+    folderReady: resumePictures,
     activeWork() {
       const { paid, local, videos, unwritten } = host.activeWork()
       return [

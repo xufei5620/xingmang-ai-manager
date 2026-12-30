@@ -15,14 +15,15 @@ const installFailed = { ...failed, failedStep: 'install', message: '未能安装
 describe('required update', () => {
   it('only blocks for a confirmed, actionable upgrade', () => {
     expect(readRequiredUpdate(null, true)).toBeNull()
-    for (const state of [available, downloading, ready, failed, installFailed]) {
+    const manual = { ...installFailed, manualInstallOnly: true, canOpenDownloadPage: true }
+    for (const state of [available, downloading, ready, failed, installFailed, manual]) {
       expect(readRequiredUpdate(snapshot(state), true)).toEqual(state)
       expect(readRequiredUpdate({ ...snapshot(state), required: false }, true)).toBeNull()
       expect(readRequiredUpdate(snapshot(state), false)).toBeNull()
     }
   })
 
-  it('keeps the app usable when a check or automatic installation is unavailable', () => {
+  it('keeps the app usable without a confirmed upgrade or an available installer', () => {
     for (const state of [
       { status: 'idle' }, { status: 'checking' }, { status: 'current' },
       { status: 'check-failed', message: '无法连接' },

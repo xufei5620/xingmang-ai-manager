@@ -2,7 +2,7 @@ import { createRoot } from 'react-dom/client'
 // 跟正式入口一样放在最前面：各页面的样式要盖得住它。
 import '../styles/index.css'
 import type { AgentsDomainEvent, AgentToolId, AgentToolStatus } from '../../core/agents-contract'
-import type { CodeWorkbenchConversation, CodeWorkbenchDomainEvent, CodeWorkbenchProject, CodeWorkbenchTask } from '../../core/code-workbench-contract'
+import { CODE_WORKBENCH_LIMITS, type CodeWorkbenchConversation, type CodeWorkbenchDomainEvent, type CodeWorkbenchProject, type CodeWorkbenchTask } from '../../core/code-workbench-contract'
 import type { ChatConversationDetail, ChatDomainEvent, ChatInteractiveRequest } from '../../core/index'
 import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider } from '../host/fake-bridge'
 import { HostApp } from '../host/HostApp'
@@ -56,6 +56,8 @@ const details = new Map<string, ChatConversationDetail>()
 const known = new Set<string>()
 const codeListeners = new Set<(event: CodeWorkbenchDomainEvent) => void>()
 const assigning = new Map<string, CodeWorkbenchConversation['providerId']>()
+const taskOrder = saved.tasks.map(({ taskId }) => taskId)
+const removedTasks = new Map<string, CodeWorkbenchTask[]>()
 let changed: readonly string[] = ['src/首页.tsx', 'README.md']
 const viewed = new Set<string>()
 /** 移除的只是不再列出来。 */
@@ -73,7 +75,7 @@ function ok<T>(data: T) {
   return { ok: true, data } as const
 }
 
-function refused(code: 'SAVE_FAILED' | 'PROJECT_NOT_FOUND' | 'OPEN_FAILED', customerMessage: string) {
+function refused(code: 'SAVE_FAILED' | 'PROJECT_NOT_FOUND' | 'OPEN_FAILED' | 'LIMIT_REACHED' | 'TASK_NOT_FOUND', customerMessage: string) {
   return { ok: false, error: { code, customerMessage, retryable: true } } as const
 }
 
@@ -253,7 +255,8 @@ const coding: CodingApi = {
   },
   addTask: async ({ projectId, title }) => {
     if (window.codeHost.failSaves) return refused('SAVE_FAILED', '保存失败，请重试')
-    const task: CodeWorkbenchTask = { taskId: `task-${saved.tasks.length + 1}`, projectId, title, state: 'todo', updatedAt: time }
+    const task: CodeWorkbenchTask = { taskId: crypto.randomUUID(), projectId, title, state: 'todo', updatedAt: time }
+    taskOrder.unshift(task.taskId)
     saved.tasks = [task, ...saved.tasks]
     commit()
     return ok(task)
@@ -262,6 +265,31 @@ const coding: CodingApi = {
     saved.tasks = saved.tasks.map((task) => task.taskId === taskId ? { ...task, state: done ? 'done' : task.conversationId ? 'running' : 'todo' } : task)
     commit()
     return ok(saved.tasks.find((task) => task.taskId === taskId)!)
+  },
+  removeTasks: async (input) => {
+    if (window.codeHost.failSaves) return refused('SAVE_FAILED', '删除失败，请重试')
+    const projects = new Set(saved.projects.map(({ projectId }) => projectId))
+    const removed = saved.tasks.filter((task) => projects.has(task.projectId) && (
+      'taskId' in input ? task.taskId === input.taskId : task.state === 'done'
+    ))
+    if (!removed.length || removed.some(({ taskId }) => assigning.has(taskId))) return refused('SAVE_FAILED', '暂时无法删除任务')
+    const undoId = crypto.randomUUID()
+    removedTasks.set(undoId, removed)
+    saved.tasks = saved.tasks.filter((task) => !removed.includes(task))
+    commit()
+    return ok({ removed: removed.length, undoId })
+  },
+  restoreTasks: async ({ undoId }) => {
+    const tasks = removedTasks.get(undoId)
+    if (!tasks) return refused('TASK_NOT_FOUND', '未找到这个任务。')
+    if (saved.tasks.length + tasks.length > CODE_WORKBENCH_LIMITS.maxTasks) return refused('LIMIT_REACHED', '数量已达上限，请先清理不再使用的内容。')
+    const listed = new Set(saved.projects.map(({ projectId }) => projectId))
+    if (tasks.some((task) => !listed.has(task.projectId))) return refused('PROJECT_NOT_FOUND', '未找到这个项目，请重新打开该页面。')
+    if (window.codeHost.failSaves) return refused('SAVE_FAILED', '任务恢复失败')
+    removedTasks.delete(undoId)
+    saved.tasks = [...saved.tasks, ...tasks].sort((a, b) => taskOrder.indexOf(a.taskId) - taskOrder.indexOf(b.taskId))
+    commit()
+    return ok({ restored: tasks.length })
   },
   assignTask: async ({ taskId, providerId }) => {
     if (slowAssign) {

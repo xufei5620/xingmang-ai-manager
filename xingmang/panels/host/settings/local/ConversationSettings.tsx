@@ -43,7 +43,14 @@ function ConversationSettings({ domains, showToast }: HostSettingsProps<'setting
       defaultCandidateIds={[]}
       defaultProviderId=""
       selections={{}}
-      work={{ folderLabel: workFolderName ?? '未选择', instructions, omitAiSignature: settings.omitAiSignature, autoUpdateTools: settings.autoUpdateTools }}
+      work={{
+        folderLabel: workFolderName ?? '未选择',
+        instructions,
+        claudeWritesInsideProject: settings.claudeWritesInsideProject,
+        claudeWriteBoundary: data.value.claudeWriteBoundary,
+        omitAiSignature: settings.omitAiSignature,
+        autoUpdateTools: settings.autoUpdateTools,
+      }}
       unavailable={unavailable}
       onDefaultProviderChange={doNothing}
       onSelectionChange={doNothing}

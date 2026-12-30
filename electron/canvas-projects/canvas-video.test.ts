@@ -938,7 +938,7 @@ describe('canvas video', () => {
     // The picture models are still remembered, the video ones cannot be read.
     // Nothing on that page can be pressed again, so it names the way back in.
     vi.mocked(f.modelSource.listModels).mockRejectedValue(new Error('offline'))
-    expect(dataOf(await signedIn.getGenerationOptions())).toMatchObject({ video: [], videoUnavailable: '没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。' })
+    expect(dataOf(await signedIn.getGenerationOptions())).toMatchObject({ video: [], videoGroupsIncomplete: true, videoUnavailable: '没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。' })
     expect(await signedIn.generateVideo(f.input())).toMatchObject({ ok: false, error: { code: 'READ_FAILED', customerMessage: '没有读到能用的视频模型，请检查网络后再试。' } })
     expect(f.relay).not.toHaveBeenCalled()
   })

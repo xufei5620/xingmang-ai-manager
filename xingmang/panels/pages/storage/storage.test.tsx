@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { STORAGE_FOLDER_STATES, type StorageSnapshot } from '../../../core/storage-contract'
+import { STORAGE_FOLDER_STATES, type StorageCopyCleanup, type StorageSnapshot } from '../../../core/storage-contract'
 import { describeFoundTitle, describePlace, formatSpace, movePercent } from './storage-copy'
 import { StorageFolderCard } from './StorageFolderSection'
 
@@ -9,11 +9,11 @@ const ready: StorageSnapshot = {
   waitingWorks: 0, needsReviewWorks: 0,
 }
 
-function draw(change: Partial<StorageSnapshot>, failure?: string) {
+function draw(change: Partial<StorageSnapshot>, failure?: string, cleanup?: StorageCopyCleanup) {
   const nothing = () => {}
   return renderToStaticMarkup(
     <StorageFolderCard
-      snapshot={{ ...ready, ...change }} pending={false} failure={failure} onChoose={nothing} onFind={nothing} onRecheck={nothing}
+      snapshot={{ ...ready, ...change }} pending={false} failure={failure} cleanup={cleanup} onChoose={nothing} onFind={nothing} onRecheck={nothing}
       onOpen={nothing} onContinue={nothing} onCancel={nothing} onViewUsage={nothing} onUseEarlier={nothing} onLost={nothing} onAcceptChanged={nothing}
     />,
   )
@@ -24,6 +24,21 @@ function buttons(html: string) {
 }
 
 describe('storage folder', () => {
+  it('keeps failed copies available for retry below the initial display threshold', () => {
+    const remaining = { count: 2, bytes: 3 * 1024 ** 2 }
+    const partial = draw({}, undefined, { freedBytes: 60 * 1024 ** 2, remaining })
+    expect(partial).toContain('已释放 60 MB，剩余 2 个文件未能清理')
+    expect(partial).toContain('3 MB')
+    expect(partial).toContain('清理重复的旧副本')
+    const blocked = draw({}, undefined, { freedBytes: 0, remaining })
+    expect(blocked).toContain('2 个文件未能清理')
+    expect(blocked).not.toContain('没有可以清理的文件')
+    expect(blocked).toContain('清理重复的旧副本')
+    const retry = draw({}, undefined, { freedBytes: remaining.bytes })
+    expect(retry).toContain('已清理，释放 3 MB')
+    expect(retry).not.toContain('清理重复的旧副本')
+  })
+
   it('says that only an older copy was found and how much it lacks', () => {
     const html = draw({ state: 'unavailable', missingWorks: 5 })
     expect(html).toContain('缺少后来的 5 件作品')

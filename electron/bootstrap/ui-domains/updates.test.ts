@@ -23,6 +23,8 @@ function createFixture(initial: Partial<UpdateSnapshot> = {}, confirmed = true, 
   packageSite?: 'xm' | 'api'
   allowlist?: readonly string[]
   cleanup?: ReturnType<typeof cleanupFixture>
+  settings?: { checkUpdatesOnStartup?: boolean; autoUpdate?: boolean }
+  startupQuiet?: Promise<void>
 } = {}) {
   let current = updateSnapshot(initial)
   const listeners = new Set<(snapshot: UpdateSnapshot) => void>()
@@ -46,11 +48,12 @@ function createFixture(initial: Partial<UpdateSnapshot> = {}, confirmed = true, 
     externalShell: { openExternal },
     hostOptions: {
       updaterService: updater, broadcastUpdate, confirmUpdateInstall: confirm, packageSite: options.packageSite,
+      startupQuiet: options.startupQuiet && { whenOver: () => options.startupQuiet },
       providerRoots: options.cleanup?.roots,
       externalUrlAllowlist: options.allowlist ?? [appReleaseDownloadUrl, apiSiteAppReleaseDownloadUrl],
     },
     userDataDirectory: options.cleanup?.directory,
-    systemService: options.cleanup?.system,
+    systemService: { ...options.cleanup?.system, readStoredConfig: () => options.settings ?? {} },
     runtimeLog,
     accountSessionReady: Promise.resolve(),
   } as unknown as UiDomainEnvironment
@@ -69,6 +72,11 @@ const settled = () => new Promise((resolve) => setTimeout(resolve, 0))
 const macRejection = {
   phase: 'downloaded', availableVersion: '1.0.1', failedStep: 'install',
   error: { code: 'UPDATE_SIGNATURE_REJECTED', message: '请联系客服获取新版本安装包。' },
+} as const
+
+const blockedHandoff = {
+  phase: 'downloaded', availableVersion: '1.0.1', requiredVersion: '1.0.1', failedStep: 'install',
+  error: { code: 'UPDATE_HANDOFF_BLOCKED', message: '本机的安全设置不允许自动安装。' },
 } as const
 
 function cleanupFixture(platform: NodeJS.Platform = 'darwin') {
@@ -145,6 +153,41 @@ describe('Mac settings cleanup before manual removal', () => {
 })
 
 describe('updates domain', () => {
+  it.each([
+    ['xm', appReleaseDownloadUrl], ['api', apiSiteAppReleaseDownloadUrl],
+  ] as const)('offers the %s installer page on demand after Windows blocks the handoff', async (packageSite, url) => {
+    const f = createFixture({ phase: 'downloaded', availableVersion: '1.0.1', requiredVersion: '1.0.1' }, true, { platform: 'win32', packageSite })
+    f.push(blockedHandoff)
+    const expected = {
+      required: true, installNote: null,
+      state: { status: 'failed', version: '1.0.1', failedStep: 'install', manualInstallOnly: true, canOpenDownloadPage: true, message: blockedHandoff.error.message },
+    }
+    expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'update-changed', snapshot: expect.objectContaining(expected) })
+    await expect(f.service.getState()).resolves.toMatchObject({ data: expected })
+    expect(f.openExternal).not.toHaveBeenCalled()
+    await expect(f.service.openDownloadPage()).resolves.toEqual({ ok: true, data: { opened: true } })
+    expect(f.openExternal).toHaveBeenCalledExactlyOnceWith(url)
+    await expect(f.service.install({ version: '1.0.1' })).resolves.toMatchObject({ ok: false, error: { retryable: false } })
+    await expect(f.service.download()).resolves.toMatchObject({ ok: false, error: { retryable: false } })
+    expect(f.confirm).not.toHaveBeenCalled()
+    expect(f.updater.install).not.toHaveBeenCalled()
+    expect(f.updater.download).not.toHaveBeenCalled()
+    f.push({ phase: 'downloaded', availableVersion: '1.0.2' })
+    await expect(f.service.openDownloadPage()).resolves.toMatchObject({ ok: false })
+    expect(f.openExternal).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps Windows installer links tied to the package allowlist and a current blocked handoff', async () => {
+    const denied = createFixture(blockedHandoff, true, { platform: 'win32', packageSite: 'api', allowlist: [appReleaseDownloadUrl, apiSiteAppReleaseDownloadUrl + '-other'] })
+    await expect(denied.service.openDownloadPage()).resolves.toMatchObject({ ok: false })
+    expect(denied.openExternal).not.toHaveBeenCalled()
+    for (const change of [{ downloadedBelowMinimum: true }, { failedStep: 'download' }, { phase: 'error' }] as const) {
+      const f = createFixture({ ...blockedHandoff, ...change }, true, { platform: 'win32' })
+      await expect(f.service.openDownloadPage()).resolves.toMatchObject({ ok: false })
+      expect(f.openExternal).not.toHaveBeenCalled()
+    }
+  })
+
   it.each([
     [undefined, appReleaseDownloadUrl], ['xm', appReleaseDownloadUrl], ['api', apiSiteAppReleaseDownloadUrl],
   ] as const)('opens only the allowed installer page for the %s package after a Mac signature rejection', async (packageSite, url) => {
@@ -276,6 +319,38 @@ describe('updates domain', () => {
     await settled()
     expect(closed.updater.startup).not.toHaveBeenCalled()
     expect(closed.listeners.size).toBe(0)
+  })
+
+  it('respects a saved startup opt-out even with automatic downloads enabled, while allowing manual checks', async () => {
+    const f = createFixture({}, true, { settings: { checkUpdatesOnStartup: false, autoUpdate: true } })
+    await settled()
+    expect(f.updater.startup).not.toHaveBeenCalled()
+    expect(f.updater.check).not.toHaveBeenCalled()
+    expect(f.updater.download).not.toHaveBeenCalled()
+    await expect(f.service.check()).resolves.toMatchObject({ ok: true })
+    expect(f.updater.check).toHaveBeenCalledExactlyOnceWith({ manual: true })
+  })
+
+  it.each([true, false])('uses the latest startup preference after the quiet period (enabled: %s)', async (enabled) => {
+    let release!: () => void
+    const startupQuiet = new Promise<void>((resolve) => { release = resolve })
+    const settings = { checkUpdatesOnStartup: !enabled, autoUpdate: false }
+    const f = createFixture({}, true, { settings, startupQuiet })
+    await settled()
+    expect(f.updater.startup).not.toHaveBeenCalled()
+    settings.checkUpdatesOnStartup = enabled
+    release()
+    await settled()
+    expect(f.updater.startup).toHaveBeenCalledTimes(enabled ? 1 : 0)
+    expect(f.runtimeLog.exception).not.toHaveBeenCalled()
+  })
+
+  it('keeps a known required update active when startup checks are off', async () => {
+    const f = createFixture({}, true, { settings: { checkUpdatesOnStartup: false } })
+    f.push({ requiredVersion: '1.0.2' })
+    await settled()
+    expect(f.updater.startup).toHaveBeenCalledOnce()
+    await expect(f.service.getState()).resolves.toMatchObject({ data: { required: true } })
   })
 
   it('answers at once and tells the result through events', async () => {
@@ -606,7 +681,7 @@ describe('update snapshot', () => {
         status: 'failed', version: '1.0.1', manualInstallOnly: true,
         message: rejected ? '请下载新的安装包，退出星芒后盖上去，登录和作品都在。' : message,
       })
-      if (rejected) expect(state).toMatchObject({ canOpenDownloadPage: true })
+      if (rejected || (platform === 'win32' && code === 'UPDATE_HANDOFF_BLOCKED')) expect(state).toMatchObject({ canOpenDownloadPage: true })
       else expect(state).not.toHaveProperty('canOpenDownloadPage')
     }
   })

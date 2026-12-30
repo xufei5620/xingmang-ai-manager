@@ -47,6 +47,14 @@ describe('what leaves the main process', () => {
     filtered: [{ mailId: 'mail-000009', mailboxId: mailboxA, reason: 'bank' }, { mailId: 'mail-000008', mailboxId: mailboxA, reason: 'verification' }], skipped: { [mailboxA]: 10 },
   })
 
+  it.each([['', false], ['local-name', false], ['sender@example.test', true]] as const)('exposes only whether the sender can be marked, for %j', (senderAddress, allowed) => {
+    const mail = storedMail('1', { senderAddress, senderName: '通讯简报' })
+    const item = buildReportView({ ...report, mails: [mail] }, null, [], now).items[0]!
+    expect(item.canMarkImportant).toBe(allowed)
+    expect(item).not.toHaveProperty('senderAddress')
+    if (senderAddress) expect(JSON.stringify(item)).not.toContain(senderAddress)
+  })
+
   it('counts every mail once and names no address', () => {
     const view = buildReportView(report, null, [{ mailId: 'mail-000001', mailboxId: mailboxA, dueDate: '2026-12-30', summary: '报价' }], now)
     expect(view.undatedCount).toBe(0)

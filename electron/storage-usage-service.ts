@@ -7,6 +7,7 @@ import {
   clearThumbnailCache,
   createConcurrencyGate,
   measureDirectoryBytes,
+  type MeasureDirectoryOptions,
   type StorageCleanResult,
   type StorageCleanTarget,
   type StorageUsagePart,
@@ -42,8 +43,20 @@ export interface StorageUsageServiceDependencies {
   log: Pick<RuntimeLogStore, 'log'>
 }
 
+export interface StorageUsageDirectory {
+  readonly directory: string
+  readonly includeRootEntry?: MeasureDirectoryOptions['includeRootEntry']
+  assertCurrent(): void
+}
+
+/** 仅由 1.0 主进程补充统计位置。经典版不传，清理也不接收这些位置。 */
+export interface DeviceStorageSources {
+  works(): Promise<readonly StorageUsageDirectory[]>
+  conversations(): readonly StorageUsageDirectory[]
+}
+
 export interface StorageUsageService {
-  inspect(part: StorageUsagePart): Promise<StorageUsagePartReport>
+  inspect(part: StorageUsagePart, device?: DeviceStorageSources): Promise<StorageUsagePartReport>
   clean(target: StorageCleanTarget): Promise<StorageCleanResult>
 }
 
@@ -86,6 +99,15 @@ export function outermostDirectories(directories: readonly string[], platform: N
  */
 export function createStorageUsageService(dependencies: StorageUsageServiceDependencies): StorageUsageService {
   const gate = createConcurrencyGate(16)
+  async function measureVerified(source: StorageUsageDirectory): Promise<number> {
+    source.assertCurrent()
+    const bytes = await measureDirectoryBytes(source.directory, {
+      gate, includeRootEntry: source.includeRootEntry, requireComplete: true,
+    })
+    source.assertCurrent()
+    return bytes
+  }
+
   async function measureAll(directories: readonly string[]): Promise<number> {
     let total = 0
     for (const directory of directories) total += await measureDirectoryBytes(directory, { gate })
@@ -95,7 +117,7 @@ export function createStorageUsageService(dependencies: StorageUsageServiceDepen
    * 作品文件夹量不出来就是这一行没算出来；画布项目的文件夹是客户自己选的，可能在拔掉的盘上、或者不让读，
    * 量不出来的当没有，只在日志里记几处没算上（不记路径，I13）。
    */
-  async function measureWorks(): Promise<number> {
+  async function measureWorks(device?: DeviceStorageSources): Promise<number> {
     const shared = dependencies.worksDirectory()
     let projects: readonly string[] = []
     try {
@@ -105,9 +127,16 @@ export function createStorageUsageService(dependencies: StorageUsageServiceDepen
         code: (error as NodeJS.ErrnoException).code ?? 'unknown',
       })
     }
+    // 经典画布的项目位置也由客户选，可能已经在 1.0 的素材目录里。
+    const extra = new Map((await device?.works() ?? []).map((source) => [source.directory, source]))
     let total = 0
     let skipped = 0
-    for (const directory of outermostDirectories([shared, ...projects])) {
+    for (const directory of outermostDirectories([shared, ...extra.keys(), ...projects])) {
+      const source = extra.get(directory)
+      if (source) {
+        total += await measureVerified(source)
+        continue
+      }
       if (directory === shared) {
         total += await measureDirectoryBytes(directory, { gate })
         continue
@@ -121,20 +150,26 @@ export function createStorageUsageService(dependencies: StorageUsageServiceDepen
     if (skipped) dependencies.log.log('warn', 'storage', 'storage.measure.partial', '有几个画布项目的文件夹没算上', { part: 'works', skipped })
     return total
   }
-  async function measure(part: StorageUsagePart): Promise<StorageUsagePartReport> {
-    if (part === 'works') return { bytes: await measureWorks() }
+  async function measure(part: StorageUsagePart, device?: DeviceStorageSources): Promise<StorageUsagePartReport> {
+    if (part === 'works') return { bytes: await measureWorks(device) }
     if (part === 'thumbnails') return { bytes: await measureAll(dependencies.thumbnailDirectories()) }
-    if (part === 'chat-history') return { bytes: await measureAll([dependencies.chatHistoryDirectory]) }
-    if (part === 'logs') return { bytes: await measureAll([dependencies.logDirectory]) }
+    // 1.0 把对话、备份和日志加成同一个数，其中任何一项没读全都不能报合计。
+    const conversationOptions = { gate, requireComplete: device !== undefined }
+    if (part === 'chat-history') {
+      let bytes = await measureDirectoryBytes(dependencies.chatHistoryDirectory, conversationOptions)
+      for (const source of device?.conversations() ?? []) bytes += await measureVerified(source)
+      return { bytes }
+    }
+    if (part === 'logs') return { bytes: await measureDirectoryBytes(dependencies.logDirectory, conversationOptions) }
     if (part === 'backups') {
       const backupCount = dependencies.backups.list().filter(shownBackup).length
-      return { bytes: await measureAll([dependencies.backups.rootDirectory()]), backupCount }
+      return { bytes: await measureDirectoryBytes(dependencies.backups.rootDirectory(), conversationOptions), backupCount }
     }
     return { bytes: await dependencies.downloads.measure(), installing: dependencies.downloads.installing() }
   }
-  async function inspect(part: StorageUsagePart): Promise<StorageUsagePartReport> {
+  async function inspect(part: StorageUsagePart, device?: DeviceStorageSources): Promise<StorageUsagePartReport> {
     try {
-      return await measure(part)
+      return await measure(part, device)
     } catch (error) {
       dependencies.log.log('warn', 'storage', 'storage.measure.failed', '有一项占用的空间没算出来', {
         part,

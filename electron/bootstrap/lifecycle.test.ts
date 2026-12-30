@@ -1,5 +1,68 @@
-import { describe, expect, it, vi } from 'vitest'
-import { createQuitCleanup } from './lifecycle'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createChatQuit, createQuitCleanup } from './lifecycle'
+
+describe('chat shutdown before exiting', () => {
+  beforeEach(() => { vi.useFakeTimers() })
+  afterEach(() => { vi.useRealTimers() })
+
+  function fixture() {
+    let drained!: () => void
+    const chat = new Promise<void>(resolve => { drained = resolve })
+    const prepare = vi.fn(() => chat)
+    const stopProcesses = vi.fn(async () => {})
+    const suspendHost = vi.fn(async () => {})
+    const onError = vi.fn()
+    const stop = createChatQuit({ prepare, stopProcesses, suspendHost, onError })
+    return { drained, prepare, stopProcesses, suspendHost, onError, stop }
+  }
+
+  it('preserves the worker until the final chat reply and does not sleep through a clean quit', async () => {
+    const f = fixture()
+    const done = f.stop('install-update')
+    await vi.advanceTimersByTimeAsync(1_780)
+    expect(f.prepare).toHaveBeenCalledExactlyOnceWith('install-update')
+    expect(f.suspendHost).not.toHaveBeenCalled()
+    expect(f.stopProcesses).not.toHaveBeenCalled()
+    f.drained()
+    await done
+    expect(f.suspendHost).toHaveBeenCalledOnce()
+    expect(f.stopProcesses).toHaveBeenCalledOnce()
+    expect(f.onError).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each(['quit', 'crash'] as const)('stops live trees on a stalled drain and ignores late completion on %s', async reason => {
+    const f = fixture()
+    const done = f.stop(reason)
+    await vi.advanceTimersByTimeAsync(reason === 'crash' ? 999 : 1_999)
+    expect(f.suspendHost).not.toHaveBeenCalled()
+    expect(f.stopProcesses).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    await done
+    expect(f.onError).toHaveBeenCalledOnce()
+    f.drained()
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(f.suspendHost).toHaveBeenCalledOnce()
+    expect(f.stopProcesses).toHaveBeenCalledOnce()
+  })
+
+  it('waits for the worker even when chat preparation and CLI teardown throw', async () => {
+    const f = fixture()
+    f.prepare.mockImplementationOnce(() => { throw new Error('chat unavailable') })
+    f.stopProcesses.mockRejectedValueOnce(new Error('CLI unavailable'))
+    let stopped!: () => void
+    f.suspendHost.mockImplementationOnce(() => new Promise<void>(resolve => { stopped = resolve }))
+    const finished = vi.fn()
+    const done = f.stop('crash').then(finished)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(f.suspendHost).toHaveBeenCalledOnce()
+    expect(finished).not.toHaveBeenCalled()
+    stopped()
+    await done
+    expect(finished).toHaveBeenCalledOnce()
+    expect(f.onError).toHaveBeenCalledTimes(2)
+  })
+})
 
 describe('createQuitCleanup', () => {
   it('runs the steps in the order they were registered', () => {

@@ -1968,6 +1968,60 @@ describe('canvas controller, paid work on a board', () => {
     expect(fake.service.generateImages).toHaveBeenCalledOnce()
   })
 
+  it('keeps a checked charge and the original board slot until Generate is explicitly confirmed', async () => {
+    const { fake, controller, projectId, nodes } = await openWithBoard()
+    controller.board.setPrompt(draw.prompt)
+    await controller.board.generate(draw)
+    const { turnId, outputs: [{ outputId }] } = fake.settle(fake.turns[0].turnId, { status: 'unconfirmed' })
+    const [{ id }] = nodes()
+    fake.service.checkOutput.mockImplementationOnce(async () => uiOk(fake.settle(turnId, {
+      status: 'failed', charge: 'charged', customerMessage: '图找不回来，请联系客服。',
+    })))
+    await controller.board.checkNode(id, true)
+    const generate = () => controller.board.generate({ ...draw, targetId: id })
+    await generate()
+    expect(controller.getState().unresolved).toBe('charged')
+    controller.answerUnresolved(false)
+    controller.answerUnresolved(true)
+    await settleWork()
+    expect(fake.turns).toHaveLength(1)
+    expect(nodes()).toMatchObject([{ id, operationId: outputId, state: 'failed', charge: 'charged' }])
+    expect(controller.getState().board?.prompt).toBe(draw.prompt)
+    expect(fake.service.checkOutput).toHaveBeenCalledExactlyOnceWith({ projectId, turnId, outputId, checkCharge: true })
+
+    await generate()
+    expect(controller.getState().unresolved).toBe('charged')
+    controller.answerUnresolved(true)
+    controller.answerUnresolved(true)
+    await settleWork()
+    expect(fake.turns).toHaveLength(2)
+    expect(fake.service.generateImages.mock.lastCall![0]).toMatchObject({ projectId, prompt: draw.prompt, retryOutputId: outputId, startNew: true })
+    expect(nodes()).toMatchObject([{ id, state: 'running', operationId: fake.turns[1].outputs[0].outputId }])
+  })
+
+  it.each(['not-charged', 'refunded'] as const)('does not ask about a prior debit on a %s slot', async (charge) => {
+    const { fake, controller, nodes } = await openWithBoard()
+    await controller.board.generate(draw)
+    fake.settle(fake.turns[0].turnId, { status: 'failed', charge })
+    await controller.board.generate({ ...draw, targetId: nodes()[0].id })
+    expect(controller.getState().unresolved).toBe(false)
+    expect(fake.turns).toHaveLength(2)
+    expect(fake.service.generateImages.mock.lastCall![0]).not.toHaveProperty('startNew')
+  })
+
+  it('asks before retrying a confirmed charge without forgetting the receipt', async () => {
+    const { fake, controller, nodes } = await openWithBoard()
+    await controller.board.generate(draw)
+    fake.settle(fake.turns[0].turnId, { status: 'failed', charge: 'charged', customerMessage: '图找不回来，请联系客服。' })
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('PREVIOUS_UNRESOLVED', '请确认。'))
+    await controller.board.retryNode(nodes()[0].id)
+    expect(controller.getState().unresolved).toBe('charged')
+    controller.answerUnresolved(false)
+    await settleWork()
+    expect(fake.turns).toHaveLength(1)
+    expect(nodes()[0].charge).toBe('charged')
+  })
+
   it('shows the board refusal reason, asks only about the charge, and clears the reason on success', async () => {
     const { fake, controller, nodes } = await openWithBoard()
     await controller.board.generate(draw)
@@ -2969,6 +3023,22 @@ describe('canvas controller, single pages', () => {
     expect(fake.service.saveProject).not.toHaveBeenCalled()
     expect(fake.service.generateImages).not.toHaveBeenCalled()
     expect(fake.service.generateVideo).not.toHaveBeenCalled()
+  })
+
+  it('only requests a charge check on an explicit result lookup, even after the save target expires', async () => {
+    const { controller, fake } = await open()
+    controller.open('image')
+    controller.image.setPrompt('海报')
+    await controller.image.submit()
+    const { turnId, outputs: [{ outputId }] } = fake.settle(fake.turns[0].turnId, { status: 'unsaved' })
+    fake.settle(turnId, { status: 'unconfirmed' })
+    await controller.image.check(turnId, outputId)
+    await controller.image.check(turnId, outputId, true)
+    expect(fake.service.checkOutput.mock.calls).toEqual([
+      [{ turnId, outputId }],
+      [{ turnId, outputId, checkCharge: true }],
+    ])
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
   })
 
   it('keeps unsaved edits reachable across a folder change even if the original cannot be reopened', async () => {
@@ -3989,7 +4059,7 @@ describe('canvas controller, video', () => {
     controller.select('video', { providerId: 'grok', modelIds: {}, amount: 10, ratio: '9:16' })
     const { selections } = controller.getState()
     controller.setOnline(false)
-    fake.service.getGenerationOptions.mockResolvedValueOnce(uiOk({ image: [], video: [], videoUnavailable: '没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。' }))
+    fake.service.getGenerationOptions.mockResolvedValueOnce(uiOk({ image: [], video: [], videoGroupsIncomplete: true, videoUnavailable: '没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。' }))
     await controller.checkFolder()
     expect(controller.getState().optionsFailure).toBe('video')
     controller.setOnline(true)
@@ -4096,7 +4166,7 @@ describe('canvas controller, video', () => {
     }
     expect((await openUnread(false)).controller.getState().options).toEqual({ image: [], video: [] })
     const { fake, controller, texts } = await openUnread(true)
-    expect(controller.getState().options).toEqual({ image: [], video: [], videoUnavailable: '没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。' })
+    expect(controller.getState().options).toEqual({ image: [], video: [], videoGroupsIncomplete: true, videoUnavailable: '没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。' })
     expect(texts()).toEqual([])
     fake.service.getGenerationOptions.mockResolvedValue(uiOk(videoOptions))
     controller.open('video')
@@ -4112,10 +4182,10 @@ describe('canvas controller, video', () => {
 
   it('asks for the models again when the page is opened once more, also from that page itself', async () => {
     const { fake, controller } = await openVideo()
-    fake.service.getGenerationOptions.mockResolvedValue(uiOk({ image: [], video: [], videoUnavailable: '没有读到能用的模型。' }))
+    fake.service.getGenerationOptions.mockResolvedValue(uiOk({ image: [], video: [], videoGroupsIncomplete: true, videoUnavailable: '这句话怎么写都不影响重读。' }))
     controller.connect(fake.service)
     await settleWork()
-    expect(controller.getState().options.videoUnavailable).toBe('没有读到能用的模型。')
+    expect(controller.getState().options.videoUnavailable).toBe('这句话怎么写都不影响重读。')
     fake.service.getGenerationOptions.mockResolvedValue(uiOk(videoOptions))
     expect(controller.getState().section).toBe('video')
     controller.open('video')

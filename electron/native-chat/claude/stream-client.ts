@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
 import { windowsSystemExecutable } from '../../command-runner'
+import { assertNativeChatLaunch, trackNativeChatProcess } from '../quit-processes'
 import {
   NATIVE_CHAT_CUSTOMER_MESSAGES,
   NativeChatAdapterError,
@@ -194,12 +195,13 @@ export async function runWindowsTaskkill(
     return
   }
   const exe = windowsSystemExecutable('taskkill.exe', process.env, platform)
-  await new Promise<void>((resolve) => {
+  await new Promise<void>((resolve, reject) => {
     let settled = false
-    const finish = () => {
+    const finish = (success = false) => {
       if (!settled) {
         settled = true
-        resolve()
+        if (success) resolve()
+        else reject(new Error('关闭对话进程失败。'))
       }
     }
     try {
@@ -216,9 +218,9 @@ export async function runWindowsTaskkill(
         }
         finish()
       }, 2_500)
-      killer.on('close', () => {
+      killer.on('close', (code) => {
         clearTimeout(timer)
-        finish()
+        finish(code === 0)
       })
       killer.on('error', () => {
         clearTimeout(timer)
@@ -249,6 +251,7 @@ export async function spawnClaudeStreamClient(
 
   let child: ChildProcess
   try {
+    assertNativeChatLaunch()
     child = spawnImpl(options.resolvedCommand.executable, fullArgs, {
       cwd: options.cwd,
       env: options.env,
@@ -283,6 +286,22 @@ export async function spawnClaudeStreamClient(
   let exitInfo: { exitCode: number | null; signal: NodeJS.Signals | null } | null = null
   let forceKillPromise: Promise<void> | null = null
   let closePromise: Promise<void> | null = null
+  let taskkill: Promise<void> | null = null
+
+  const killWindowsTree = (pid: number) => {
+    // Graceful close and the app quit deadline can overlap. Do not kill the
+    // root out from under taskkill /T while it is enumerating descendants.
+    taskkill ??= (async () => {
+      try {
+        if (options.execTaskkill) await options.execTaskkill(pid)
+        else await runWindowsTaskkill(pid, platform)
+      } catch {
+        tracked.killChild()
+      }
+    })().finally(() => { taskkill = null })
+    return taskkill
+  }
+  const tracked = trackNativeChatProcess(child, platform, detached, killWindowsTree)
 
   const pendingOutbound = new Map<string, PendingControlRequest>()
   const pendingInbound = new Map<string, AbortController>()
@@ -701,24 +720,13 @@ export async function spawnClaudeStreamClient(
     closedRequested = true
     const run = (async () => {
       rejectAllPending('Claude process force killed')
-      if (exited) {
+      if (exited || !tracked.isAlive()) {
         return
       }
       const pid = child.pid
       if (platform === 'win32') {
         if (typeof pid === 'number' && pid > 0) {
-          if (options.execTaskkill) {
-            await options.execTaskkill(pid).catch(() => undefined)
-          } else {
-            await runWindowsTaskkill(pid, platform)
-          }
-        }
-        if (!exited) {
-          try {
-            child.kill()
-          } catch {
-            // ignore
-          }
+          await killWindowsTree(pid)
         }
       } else {
         if (typeof pid === 'number' && pid > 0) {
@@ -732,7 +740,7 @@ export async function spawnClaudeStreamClient(
             }
           }
           await waitForProcessExit(400)
-          if (!exited) {
+          if (!exited && tracked.isAlive()) {
             try {
               process.kill(-pid, 'SIGKILL')
             } catch {

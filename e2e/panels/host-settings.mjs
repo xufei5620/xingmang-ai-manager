@@ -61,11 +61,14 @@ function installFakeBridge() {
   const profile = () => ({ userId: 7, username: 'demo', displayName, email: 'demo@example.com', group: null, updatedAt: new Date().toISOString() })
   let avatar = { kind: 'initial' }
   let snapshot = {
+    partialNotifications: setup.partialNotifications ?? [],
+    claudeWriteBoundary: setup.claudeWriteBoundary,
     problemReportingNoticeShown: setup.problemReportingNoticeShown,
     settings: {
       theme: 'system', highContrast: false, scale: '100', largeText: false, reduceMotion: false, hardwareAcceleration: true,
       launchAtLogin: false, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: true, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true,
-      route: 'auto', remindRestart: true, downloadSource: 'auto', omitAiSignature: false, autoUpdateTools: false, sendErrorReports: true, shareUsageStatistics: true, checkUpdatesOnStart: true, downloadUpdatesAutomatically: true,
+      route: 'auto', remindRestart: true, downloadSource: 'auto', claudeWritesInsideProject: false, omitAiSignature: false, autoUpdateTools: false, sendErrorReports: true, shareUsageStatistics: true, checkUpdatesOnStart: true, downloadUpdatesAutomatically: true,
+      ...setup.deviceSettings,
       ...setup.privacy,
     },
     unavailable: setup.unavailable ?? [], pendingRestart: [], launchAtLoginNote: null, workFolderName: null, instructions: setup.instructions ?? '',
@@ -187,7 +190,8 @@ function installFakeBridge() {
     }), restartApp: record('restartApp', async () => ok({ restarting: true })), reportReady: async () => ok({ recorded: true }), subscribe: listen('window') },
     // 没有账号那一栏时，设置一打开先停在订单上。
     billing: {
-      getBalance: async () => fail('NETWORK_ERROR', '没有'), getCapabilities: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet,
+      getBalance: async () => setup.balance === undefined ? fail('NETWORK_ERROR', '没有') : ok({ displayAmount: setup.balance }),
+      getCapabilities: async () => fail('NETWORK_ERROR', '没有'), subscribe: quiet,
       topup: { listTopupOrders: async () => fail('NETWORK_ERROR', '没有') },
     },
     domains: {
@@ -321,7 +325,16 @@ function installFakeBridge() {
               setSnapshot({ ...snapshot, problemReportingNoticeShown: true })
               return ok(snapshot)
             }
-            setSnapshot({ ...snapshot, settings: { ...snapshot.settings, ...input }, pendingRestart: 'hardwareAcceleration' in input && !input.hardwareAcceleration ? ['hardwareAcceleration'] : [] })
+            const { resetTextSize, ...changes } = input
+            const settings = { ...snapshot.settings, ...changes }
+            if (resetTextSize) Object.assign(settings, { scale: '100', largeText: setup.largeTextByDefault === true })
+            setSnapshot({
+              ...snapshot, settings,
+              ...(input.claudeWritesInsideProject !== undefined && setup.writeBoundaryAfterSave
+                ? { claudeWriteBoundary: setup.writeBoundaryAfterSave } : {}),
+              partialNotifications: snapshot.partialNotifications.filter((key) => !(key in input)),
+              pendingRestart: settings.hardwareAcceleration ? [] : ['hardwareAcceleration'],
+            })
             if (setup.delayReportReply && 'sendErrorReports' in input) {
               const saved = snapshot
               await new Promise((resolve) => { release = resolve })
@@ -477,6 +490,12 @@ export default function register({ check, open, visit }) {
     const prompt = page.getByRole('dialog', { name: '重新登录' })
     await prompt.getByRole('textbox', { name: '密码' }).fill('fixture')
     await prompt.getByRole('button', { name: '登录', exact: true }).click()
+    const confirm = page.getByRole('dialog', { name: '继续登录' })
+    await confirm.or(page.getByRole('heading', { name: '两步验证' })).waitFor()
+    assert.equal(await confirm.isVisible(), true)
+    assert.match(await confirm.innerText(), /自定义指令还没保存/)
+    assert.doesNotMatch(await confirm.innerText(), /同一个账号接着写/)
+    await confirm.getByRole('button', { name: '继续' }).click()
     await page.getByRole('heading', { name: '两步验证' }).waitFor()
     await page.keyboard.press('Control+k')
     assert.equal(await editor.isVisible(), false)
@@ -1299,7 +1318,70 @@ export default function register({ check, open, visit }) {
     await settings(page).getByRole('button', { name: '恢复默认' }).click()
     await page.waitForFunction((attributes) => attributes.every((attribute) => !document.documentElement.hasAttribute(attribute)), switches.map(([, attribute]) => attribute))
     assert.deepEqual((await called(page, 'updateSettings')).slice(0, 4), [[{ reduceMotion: true }], [{ largeText: true }], [{ highContrast: true }], [{ hardwareAcceleration: false }]])
+    assert.deepEqual((await called(page, 'updateSettings')).at(-1), [{ resetTextSize: true, theme: 'system', reduceMotion: false, highContrast: false }])
+    assert.equal(await settings(page).getByRole('switch', { name: '硬件加速' }).getAttribute('aria-checked'), 'false')
+    await settings(page).getByText('重启星芒后生效').waitFor()
   })
+
+  check('resetting appearance restores the system text size on a large text computer', async (page) => {
+    await openSettings(page, { largeTextByDefault: true, deviceSettings: { scale: '125', hardwareAcceleration: false } }, '外观设置')
+    const panel = settings(page)
+    await panel.getByRole('button', { name: '恢复默认' }).click()
+    await panel.getByRole('switch', { name: '大字模式', checked: true }).waitFor()
+    await panel.getByRole('radio', { name: '100%', checked: true }).waitFor()
+    assert.equal(await panel.getByRole('switch', { name: '硬件加速' }).getAttribute('aria-checked'), 'false')
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ theme: 'system', resetTextSize: true, reduceMotion: false, highContrast: false }]])
+  })
+
+  check('mixed notification choices survive the master switch until explicitly changed', async (page) => {
+    await openSettings(page, { partialNotifications: ['notifyLowBalance', 'notifyInstallResults'] }, '通用设置')
+    const panel = settings(page)
+    const master = panel.getByRole('switch', { name: '桌面通知' })
+    const partial = panel.getByText('部分开启', { exact: true })
+    await partial.first().waitFor()
+    assert.equal(await partial.count(), 2)
+    await master.click()
+    await partial.first().waitFor({ state: 'hidden' })
+    await master.click()
+    await partial.first().waitFor()
+    assert.equal(await partial.count(), 2)
+    await panel.getByRole('button', { name: '余额不足全部开启' }).click()
+    await panel.getByRole('switch', { name: '余额不足', checked: true }).waitFor()
+    assert.equal(await partial.count(), 1)
+    await panel.getByRole('button', { name: '安装与更新结果全部关闭' }).click()
+    await panel.getByRole('switch', { name: '安装与更新结果', checked: false }).waitFor()
+    assert.deepEqual(await called(page, 'updateSettings'), [
+      [{ desktopNotifications: false }], [{ desktopNotifications: true }], [{ notifyLowBalance: true }], [{ notifyInstallResults: false }],
+    ])
+  })
+
+  check('a legacy Claude write preference can be changed without touching the signature switch', async (page) => {
+    await openSettings(page, { deviceSettings: { claudeWritesInsideProject: true } }, '对话偏好')
+    const panel = settings(page)
+    await panel.getByRole('switch', { name: '只在项目文件夹内写入', checked: true }).click()
+    await panel.getByRole('switch', { name: '只在项目文件夹内写入', checked: false }).waitFor()
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ claudeWritesInsideProject: false }]])
+  })
+
+  for (const [status, message] of [
+    ['enabled', '已应用，写入限制已开启'],
+    ['personal-disabled', '沿用个人设置，写入限制已关闭'],
+    ['later', '仅保存了偏好'],
+  ]) {
+    check(`Claude write boundary shows ${status} after saving and reopening preferences`, async (page) => {
+      await openSettings(page, { claudeWriteBoundary: 'disabled', writeBoundaryAfterSave: status }, '对话偏好')
+      const panel = settings(page)
+      const toggle = panel.getByRole('switch', { name: '只在项目文件夹内写入' })
+      await toggle.click()
+      await panel.getByText(message, { exact: false }).first().waitFor()
+      await panel.getByRole('button', { name: '外观设置', exact: true }).click()
+      await panel.getByRole('button', { name: '对话偏好', exact: true }).click()
+      await panel.getByText(message, { exact: false }).first().waitFor()
+      assert.equal(await toggle.getAttribute('aria-checked'), 'true')
+      if (status !== 'enabled') assert.doesNotMatch(await panel.innerText(), /已应用，写入限制已开启/)
+      assert.deepEqual(await called(page, 'updateSettings'), [[{ claudeWritesInsideProject: true }]])
+    })
+  }
 
   check('reducing motion stops window animations and resetting still respects the system', async (page) => {
     await page.emulateMedia({ reducedMotion: 'no-preference' })
@@ -2629,13 +2711,24 @@ export default function register({ check, open, visit }) {
     assert.equal(await page.getByRole('button', { name: '移除星芒写入的设置' }).count(), 0)
   })
 
+  check('a legacy startup update choice stays independent of automatic downloads and manual checks', async (page) => {
+    await openSettings(page, { deviceSettings: { checkUpdatesOnStart: false } }, '版本更新')
+    const panel = settings(page)
+    await panel.getByRole('switch', { name: '启动时检查新版本', checked: false }).click()
+    await panel.getByRole('switch', { name: '启动时检查新版本', checked: true }).waitFor()
+    await panel.getByRole('switch', { name: '自动下载更新', checked: true }).click()
+    await panel.getByRole('switch', { name: '自动下载更新', checked: false }).waitFor()
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ checkUpdatesOnStart: true }], [{ downloadUpdatesAutomatically: false }]])
+    assert.deepEqual(await called(page, 'check'), [])
+  })
+
   check('a rollback pauses automatic updates without changing preferences or blocking manual installation', async (page) => {
     await openSettings(page, {}, '版本更新')
     const panel = settings(page)
     const automatic = panel.getByRole('switch', { name: '自动下载更新' })
     await automatic.waitFor()
-    const startup = panel.getByRole('switch', { name: '启动时检查更新' })
-    assert.equal(await startup.count(), 0)
+    const startup = panel.getByRole('switch', { name: '启动时检查新版本' })
+    assert.equal(await startup.getAttribute('aria-checked'), 'true')
     await page.evaluate(() => window.fakeHost.setUpdate({ status: 'current' }, { pausedAfterRollback: true }))
     await panel.getByText('已暂停自动更新', { exact: true }).waitFor()
     assert.equal(await panel.getByText('已是最新版本').count(), 0)
@@ -2654,6 +2747,7 @@ export default function register({ check, open, visit }) {
     await page.evaluate(() => window.fakeHost.setUpdate({ status: 'current' }, { pausedAfterRollback: false }))
     await automatic.waitFor()
     assert.equal(await automatic.getAttribute('aria-checked'), 'true')
+    assert.equal(await startup.getAttribute('aria-checked'), 'true')
     assert.equal((await called(page, 'updateSettings')).length, 0)
   })
 
@@ -2694,6 +2788,51 @@ export default function register({ check, open, visit }) {
     await settings(page).getByText('重启后可能弹出系统密码框').waitFor()
     await settings(page).getByRole('button', { name: '重启更新' }).click()
     assert.equal((await called(page, 'install')).length, 1)
+  })
+
+  for (const view of ['conversation', 'Bot']) {
+    check(`a wide ${view} keeps the balance and recharge action in the collapsed sidebar menu`, async (page) => {
+      await openHost(page, { domains: [...notificationSetup.domains, 'bots'], balance: 42.5 })
+      await page.locator('.xm-wallet').getByText('$42.50').waitFor()
+      if (view === 'conversation') {
+        await page.evaluate(() => window.fakeHost.requestConversation('finished'))
+        await expectRequestedConversation(page)
+      } else {
+        await page.getByRole('button', { name: /^Bot/ }).first().click()
+        await page.getByRole('textbox', { name: '描述 Bot 的任务' }).waitFor()
+      }
+      await page.locator('.xm-sidebar.collapsed').waitFor()
+      await openAccountMenu(page)
+      await page.getByRole('menu', { name: '账号' }).waitFor()
+      const recharge = page.getByRole('menuitem', { name: /余额充值/ })
+      assert.equal(await recharge.count(), 1)
+      assert.match(await recharge.innerText(), /\$42\.50/)
+      await recharge.click()
+      // 这份夹具没接支付页，充值应交给模拟的官网入口。
+      assert.deepEqual(await called(page, 'openLink'), [[{ target: 'account-website' }]])
+    })
+  }
+
+  check('the account switcher stays beside the icon rail on a narrow home page', async (page) => {
+    await openHost(page, { balance: 42.5 })
+    await page.locator('.xm-wallet').getByText('$42.50').waitFor()
+    await openAccountMenu(page)
+    await page.getByTitle('切换账号').waitFor()
+    assert.equal(await page.getByRole('menuitem', { name: /余额充值/ }).count(), 0)
+    await page.keyboard.press('Escape')
+    await page.setViewportSize({ width: 960, height: 560 })
+    const sidebar = page.locator('.xm-sidebar.collapsed')
+    await sidebar.waitFor()
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: /余额充值.*\$42\.50/ }).waitFor()
+    await page.getByTitle('切换账号').click()
+    const switcher = page.getByRole('menu', { name: '切换账号' })
+    await switcher.getByRole('menuitemradio', { name: /小林/ }).waitFor()
+    // 侧栏收起有一小段动画，慢机器上量到半路的宽度就对不上。
+    await sidebar.evaluate(element => Promise.all(element.getAnimations().map(({ finished }) => finished.catch(() => undefined))))
+    const right = await sidebar.evaluate(element => element.getBoundingClientRect().right)
+    const left = await switcher.evaluate(element => element.getBoundingClientRect().left)
+    assert.ok(left >= right, `switcher starts at ${left}, sidebar ends at ${right}`)
   })
 
   check('switching accounts, or going to sign in to another one, can always be backed out of', async (page) => {

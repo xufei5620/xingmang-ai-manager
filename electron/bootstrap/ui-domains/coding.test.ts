@@ -4,16 +4,19 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createFakeChat } from '../../code-workbench/fake-chat.test-support'
+import { createCodeWorkbenchStore } from '../../code-workbench/store'
 import { activeRelocatedFolderPolicy, configureRelocatedFolderAccess, setRelocatedFolderPolicy } from '../../relocated-folders'
+import { CODE_WORKBENCH_LIMITS } from '../../ui-bridge/core/code-workbench-contract'
 import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
 import type { CodexRemoteWindowsExecution } from '../codex-remote'
 import { createCodingRuntime } from './coding'
 
 const electron = vi.hoisted(() => ({
+  showMessageBox: vi.fn(),
   showOpenDialog: vi.fn(), openPath: vi.fn(async (_folder: string) => ''), brokered: vi.fn(async (_folder: string) => undefined),
 }))
 vi.mock('electron', () => ({
-  dialog: { showOpenDialog: electron.showOpenDialog }, shell: { openPath: electron.openPath }, safeStorage: {},
+  dialog: { showOpenDialog: electron.showOpenDialog, showMessageBox: electron.showMessageBox }, shell: { openPath: electron.openPath }, safeStorage: {},
 }))
 
 // 交给资源管理器的那条路在用例里不真的打开，只记下来；直接开的走假的 shell。
@@ -34,6 +37,7 @@ beforeEach(() => {
   project = path.join(root, 'shop')
   fs.mkdirSync(project)
   electron.showOpenDialog.mockReset().mockResolvedValue({ canceled: false, filePaths: [project] })
+  electron.showMessageBox.mockReset()
   electron.openPath.mockClear()
   electron.brokered.mockClear()
 })
@@ -67,6 +71,31 @@ function createFixture(nativeChat: unknown = createFakeChat().chat, windowsExecu
 }
 
 describe('coding domain runtime', () => {
+  it('defaults to cancel and identifies the removed project and unfinished count before reclaiming it', async () => {
+    const store = createCodeWorkbenchStore(path.join(root, 'data'))
+    const lastUsedAt = new Date().toISOString()
+    const listed = { projectId: 'new', path: project, lastUsedAt, conversations: [], layout: null, viewedChangeIds: [] }
+    await store.write({ siteId: 'xm', userId: 7 }, {
+      projects: [listed, { ...listed, projectId: 'old', path: path.join(root, 'archive'), removed: true }],
+      tasks: Array.from({ length: CODE_WORKBENCH_LIMITS.maxTasks }, (_, index) => ({
+        taskId: `t-${index}`, projectId: index < 3 ? 'old' : 'new', title: '要保留的字', done: index === 1, updatedAt: lastUsedAt,
+      })),
+    })
+    const { runtime } = createFixture()
+    const add = () => runtime.service.addTask({ projectId: 'new', title: '新任务' })
+    electron.showMessageBox.mockResolvedValueOnce({ response: 0 }).mockResolvedValueOnce({ response: 1 })
+    expect(await add()).toMatchObject({ ok: false })
+    expect(electron.showMessageBox).toHaveBeenCalledExactlyOnceWith({}, expect.objectContaining({
+      defaultId: 0, cancelId: 0, buttons: ['取消', '清理并继续'],
+      message: expect.stringContaining('archive'), detail: expect.stringMatching(/3 条任务.*2 条未完成/),
+    }))
+    expect(JSON.stringify(electron.showMessageBox.mock.calls)).not.toContain('要保留的字')
+    take(await add())
+    expect(take(await runtime.service.getWorkspace()).tasks[0].title).toBe('新任务')
+    await runtime.quiesce?.()
+    runtime.dispose?.()
+  })
+
   it('stays unavailable in the classic interface, which has no conversation service', () => {
     expect(createFixture(null).runtime).toBeNull()
     expect(createFixture().runtime).not.toBeNull()

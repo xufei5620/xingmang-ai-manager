@@ -5,11 +5,11 @@ import { Button, IconButton, Segmented } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import type { ToastMessage } from '../../ui/Toast'
-import { useLeaveGuard } from '../shared/unsaved-text'
+import { UpdateDraftDialog, useLeaveGuard, type DraftEditor } from '../shared/unsaved-text'
 import { useUnsavedMail } from './unsaved-mail'
 import { avatarColor, avatarLetter, describeDay, draftKey, formatReceivedAt } from './mail-view'
 import { editDraft, readDraft, readyDraft, requestedDraft, savedDraftsFor, type DraftPiece, type DraftState, type ReplyWorkStore } from './reply-work'
-import type { MailActions } from './types'
+import type { MailActions, MailMarkReceipt } from './types'
 
 type DraftSource = MailReplyDraft['source']
 
@@ -20,11 +20,36 @@ interface MailReaderProps {
   reportId: string
   body: MailBody | null
   bodyFailure: string | null
+  marking: boolean
+  markFailure?: string
   now: Date
   actions: MailActions
   replyWork: ReplyWorkStore
   notify(message: ToastMessage): void
   onClose(): void
+  onImportant(): void
+}
+
+/** 读信区和“其他邮件”共用同一条确认路径，撤销沿用原信的编号。 */
+export async function confirmMailMark(save: (value: boolean) => Promise<MailMarkReceipt | null>, text: string, notify: MailReaderProps['notify'], close?: () => void): Promise<void> {
+  const saved = await save(true)
+  if (!saved || saved.signal?.aborted) return
+  if (saved.sameView) close?.()
+  notify({
+    text, actionLabel: '撤销', signal: saved.signal,
+    onAction() { if (!saved.signal?.aborted) void save(false) },
+  })
+}
+
+export function MarkImportantButton({ mail, marking, onImportant, inList }: Pick<MailReaderProps, 'mail' | 'marking' | 'onImportant'> & { inList?: boolean }) {
+  const reason = mail.canMarkImportant === false ? '无有效发件地址' : undefined
+  return (
+    <>
+      {reason && inList && <em className="unclear">{reason}</em>}
+      <Button variant={inList ? 'quiet' : 'plain'} disabled={marking || !!reason} aria-description={reason} onClick={onImportant}>标为重要</Button>
+      {reason && !inList && <small>{reason}</small>}
+    </>
+  )
 }
 
 function markRange(text: string, range: { start: number; end: number } | null, warning = false): ReactNode {
@@ -56,7 +81,7 @@ function DraftText({ pieces, textRef, onEdit }: { pieces: ReadonlyArray<DraftPie
   // 只在打开时画一次。之后里面的字归客户改，再按数据重画会把光标和刚打的字冲掉。
   const [shown] = useState(pieces)
   return (
-    <div ref={textRef} className="mail-draft-text" role="textbox" aria-multiline="true" aria-label="回复草稿，可编辑" contentEditable="plaintext-only" suppressContentEditableWarning spellCheck={false} onInput={(event) => onEdit(readPieces(event.currentTarget, shown))}>
+    <div ref={textRef} className="mail-draft-text" role="textbox" aria-multiline="true" aria-label="回复草稿，可编辑" data-autofocus contentEditable="plaintext-only" suppressContentEditableWarning spellCheck={false} onInput={(event) => onEdit(readPieces(event.currentTarget, shown))}>
       {shown.map((piece, index) => piece.kind === 'text'
         ? <span key={index}>{piece.text}</span>
         : <input key={piece.blankId} data-blank-id={piece.blankId} defaultValue={piece.value} contentEditable={false} autoComplete="off" placeholder={piece.label} aria-label={`填写${piece.label}`} />)}
@@ -76,12 +101,62 @@ function draftLabel(key: string, mail: MailItem): string {
   return mail.replyOptions.find((option) => draftKey(option) === key)?.label ?? '快捷回复'
 }
 
+async function copyDraft(pieces: ReadonlyArray<DraftPiece>, root: HTMLDivElement | null, copy: MailActions['copy']): Promise<string | null> {
+  const { text, missing } = readDraft(pieces)
+  if (missing.length > 0) {
+    const empty = [...root?.querySelectorAll('input') ?? []].find((blank) => !blank.value.trim())
+    empty?.focus()
+    return `请填写：${missing.join('、')}`
+  }
+  return await copy(text) ? null : '复制失败，请手动选择文字复制'
+}
+
+function UpdateReplies({ editor, mail, edited, chosen, drafts, keepDraft, copy }: {
+  editor: DraftEditor
+  mail: MailItem
+  edited: readonly string[]
+  chosen: string | null
+  drafts: Readonly<Record<string, DraftState>>
+  keepDraft(key: string, draft: DraftState): void
+  copy: MailActions['copy']
+}) {
+  // 只列打开时手改过的稿。改回原样或清空填空时仍能继续编辑，也不改变原页面选中的稿。
+  const [keys] = useState(edited)
+  const [selected, select] = useState(chosen && keys.includes(chosen) ? chosen : keys[0])
+  const text = useRef<HTMLDivElement>(null)
+  const [notice, setNotice] = useState<{ pieces: ReadonlyArray<DraftPiece>; message: string }>()
+  const draft = drafts[selected]
+  if (draft?.status !== 'ready') return null
+  const { pieces } = draft
+  async function copyOnly() {
+    const failure = await copyDraft(pieces, text.current, copy)
+    setNotice({ pieces, message: failure ?? '已复制草稿' })
+  }
+  return (
+    <UpdateDraftDialog editor={editor} label="邮件回复草稿" footer={<Button variant="primary" onClick={() => void copyOnly()}>复制草稿</Button>}>
+      <div className="mail-chips mail-saved-drafts" role="group" aria-label="修改过的草稿">
+        {keys.map((key) => (
+          <button key={key} type="button" className="mail-chip" aria-pressed={selected === key} onClick={() => select(key)} title={draftLabel(key, mail)}>
+            {selected === key && <Icon name="check" size={14} />}<span>{draftLabel(key, mail)}</span>
+          </button>
+        ))}
+      </div>
+      <div className="mail-draft"><DraftText key={selected} pieces={pieces} textRef={text} onEdit={(next) => keepDraft(selected, editDraft(draft, next))} /></div>
+      {notice?.pieces === pieces && <p role="status">{notice.message}</p>}
+    </UpdateDraftDialog>
+  )
+}
+
 function ReplyArea({ mail, mailboxLabel, mailRef, replyDrafts, actions, replyWork, notify, marks }: ReplyAreaProps) {
   const { mailId } = mail
   const reply = useSyncExternalStore(replyWork.subscribe, () => replyWork.get(mailId), () => replyWork.get(mailId))
   const { chosen, instruction } = reply
   // 正在看另一稿，或刚提交了新要求，前一稿里改过的字也只在本机内存里。
-  useUnsavedMail('邮件回复草稿', Object.values(reply.drafts).some((draft) => draft.status === 'ready' && draft.editedFrom !== undefined))
+  const edited = Object.keys(reply.drafts).filter((key) => {
+    const draft = reply.drafts[key]
+    return draft.status === 'ready' && draft.editedFrom !== undefined
+  })
+  const editor = useUnsavedMail('邮件回复草稿', edited.length > 0)
   const saved = useMemo(() => savedDraftsFor(mailId, replyDrafts), [mailId, replyDrafts])
   const input = useRef<HTMLInputElement>(null)
   const text = useRef<HTMLDivElement>(null)
@@ -136,21 +211,16 @@ function ReplyArea({ mail, mailboxLabel, mailRef, replyDrafts, actions, replyWor
   }
 
   async function copy(pieces: ReadonlyArray<DraftPiece>) {
-    const { text: value, missing } = readDraft(pieces)
-    if (missing.length > 0) {
-      const empty = [...text.current?.querySelectorAll('input') ?? []].find((blank) => !blank.value.trim())
-      empty?.focus()
-      notify({ text: `请填写：${missing.join('、')}` })
-      return
-    }
-    if (!await actions.copy(value)) {
-      notify({ text: '复制失败，请手动选择文字复制' })
+    const failure = await copyDraft(pieces, text.current, actions.copy)
+    if (failure) {
+      notify({ text: failure })
       return
     }
     actions.openWebmail(mail.providerId, 'inbox')
     notify({ text: `已复制，并打开${/^[A-Za-z0-9]/.test(mailboxLabel) ? ' ' : ''}${mailboxLabel}` })
   }
 
+  if (editor) return <UpdateReplies editor={editor} mail={mail} edited={edited} chosen={chosen} drafts={reply.drafts} keepDraft={keepDraft} copy={actions.copy} />
   return (
     <div className="mail-reader-foot">
       <div className="mail-reply-title"><b>回复草稿</b>{marks}</div>
@@ -191,7 +261,7 @@ function ReplyArea({ mail, mailboxLabel, mailRef, replyDrafts, actions, replyWor
   )
 }
 
-export function MailReader({ mail, mailboxLabel, reportId, body, bodyFailure, now, actions, replyWork, notify, onClose }: MailReaderProps) {
+export function MailReader({ mail, mailboxLabel, reportId, body, bodyFailure, marking, markFailure, now, actions, replyWork, notify, onClose, onImportant }: MailReaderProps) {
   const leave = useLeaveGuard()
   const mailRef: MailRef = { reportId, mailId: mail.mailId }
   const panel = useRef<HTMLElement>(null)
@@ -220,11 +290,8 @@ export function MailReader({ mail, mailboxLabel, reportId, body, bodyFailure, no
   }
 
   function finish() {
-    actions.setDone(mailRef, !mail.done)
-    if (!mail.done) {
-      onClose()
-      notify({ text: '已标记', actionLabel: '撤销', onAction: () => actions.setDone(mailRef, false) })
-    }
+    if (mail.done) void actions.setDone(mailRef, false)
+    else void confirmMailMark((done) => actions.setDone(mailRef, done), '已标记', notify, onClose)
   }
 
   async function toggleReminder() {
@@ -236,12 +303,6 @@ export function MailReader({ mail, mailboxLabel, reportId, body, bodyFailure, no
       eve.setUTCDate(eve.getUTCDate() - 1)
       notify({ text: `将于 ${describeDay(eve.toISOString().slice(0, 10)).monthDay}提醒` })
     } else notify({ text: '已取消提醒' })
-  }
-
-  function markImportant() {
-    actions.setImportant(mailRef, true)
-    onClose()
-    notify({ text: `已将“${mail.senderName}”设为重要发件人`, actionLabel: '撤销', onAction: () => actions.setImportant(mailRef, false) })
   }
 
   const reminder = mail.reminder !== 'unavailable' && !mail.done && <Button small={mail.bucket === 'reply'} variant={mail.bucket === 'reply' ? 'quiet' : 'plain'} onClick={() => void toggleReminder()}><Icon name="bell" size={16} />{mail.reminder === 'on' ? '已设置提醒' : '提前一天提醒'}</Button>
@@ -283,14 +344,15 @@ export function MailReader({ mail, mailboxLabel, reportId, body, bodyFailure, no
           </div>
         </ScrollArea>
       </div>
+      {markFailure && <div className="mail-notice failed" role="alert"><span>{markFailure}</span></div>}
       {mail.bucket === 'reply' && !mail.done && !mail.suspicious
-        ? <ReplyArea mail={mail} mailboxLabel={mailboxLabel} mailRef={mailRef} replyDrafts={body?.replyDrafts} actions={actions} replyWork={replyWork} notify={notify} marks={<>{reminder}<Button small variant="quiet" onClick={() => leave(finish)}>标为已回复</Button></>} />
+        ? <ReplyArea mail={mail} mailboxLabel={mailboxLabel} mailRef={mailRef} replyDrafts={body?.replyDrafts} actions={actions} replyWork={replyWork} notify={notify} marks={<>{reminder}<Button small variant="quiet" disabled={marking} onClick={() => leave(finish)}>标为已回复</Button></>} />
         : mail.bucket === 'other' ? !mail.suspicious && (
           <div className="mail-reader-foot row">
-            <Button onClick={markImportant}>标为重要</Button>
-            {mail.needsLook && <Button variant="quiet" onClick={finish}>{mail.done ? '取消标记' : '标为已处理'}</Button>}
+            <MarkImportantButton mail={mail} marking={marking} onImportant={onImportant} />
+            {mail.needsLook && <Button variant="quiet" disabled={marking} onClick={finish}>{mail.done ? '取消标记' : '标为已处理'}</Button>}
           </div>
-        ) : <div className="mail-reader-foot row">{reminder}<Button variant="quiet" onClick={finish}>{mail.done ? '取消标记' : '标为已处理'}</Button></div>}
+        ) : <div className="mail-reader-foot row">{reminder}<Button variant="quiet" disabled={marking} onClick={finish}>{mail.done ? '取消标记' : '标为已处理'}</Button></div>}
     </section>
   )
 }

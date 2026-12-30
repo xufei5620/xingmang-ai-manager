@@ -33,6 +33,7 @@ const settingReaders: SettingReaders = {
   route: readOneOf('auto', 'route-1', 'route-2'),
   remindRestart: readSwitch,
   downloadSource: readOneOf('auto', 'domestic', 'official'),
+  claudeWritesInsideProject: readSwitch,
   omitAiSignature: readSwitch,
   autoUpdateTools: readSwitch,
   sendErrorReports: readSwitch,
@@ -44,14 +45,19 @@ const settingReaders: SettingReaders = {
 export const uiSettingKeys = Object.keys(settingReaders) as readonly UiSettingKey[]
 
 function parseSettingsUpdate(value: unknown): UiUpdateSettingsInput {
-  const input = requirePlainObject(value, [...uiSettingKeys, 'problemReportingNoticeShown'], '设置')
+  const input = requirePlainObject(value, [...uiSettingKeys, 'problemReportingNoticeShown', 'resetTextSize'], '设置')
   if (Object.hasOwn(input, 'problemReportingNoticeShown')) {
     if (input.problemReportingNoticeShown !== true || Object.keys(input).length !== 1) fail('问题上报告知记录格式错误')
     return { problemReportingNoticeShown: true }
   }
   const given = uiSettingKeys.filter((key) => input[key] !== undefined)
+  const changes = Object.fromEntries(given.map((key) => [key, settingReaders[key](input[key])]))
+  if (Object.hasOwn(input, 'resetTextSize')) {
+    if (input.resetTextSize !== true || Object.hasOwn(input, 'scale') || Object.hasOwn(input, 'largeText')) fail('恢复默认字号的设置不正确')
+    return { ...changes, resetTextSize: true }
+  }
   if (given.length === 0) fail('没有要改的设置')
-  return Object.fromEntries(given.map((key) => [key, settingReaders[key](input[key])]))
+  return changes
 }
 
 // 都是这台电脑上的偏好，登录页上也要按它显示；不碰账号的东西。

@@ -13,7 +13,7 @@ import {
   avatarColor, avatarLetter, countUnanalyzed, credentialGuides, describeDay, describeDeadline, formatReceivedAt, groupMails, hasAnalyzedMail, localDate, mailboxName, reportHeadline, reportTitle,
 } from './mail-view'
 import { MailLogo, ModelLogo } from './MailLogo'
-import { MailReader } from './MailReader'
+import { confirmMailMark, MailReader, MarkImportantButton } from './MailReader'
 import type { ReplyWorkStore } from './reply-work'
 import type { MailActions, MailData, MailView } from './types'
 
@@ -42,19 +42,22 @@ function MailEntry({ mail, today, showMailbox, selected, onOpen }: { mail: MailI
 
 const filteredLabels = [['verification', '验证码与登录提醒'], ['bank', '银行与支付'], ['medical', '医疗与体检'], ['payroll', '工资、税务与社保'], ['custom', '指定的发件人和关键词']] as const
 
-function OtherMails({ report, others, onOpen, onImportant, onFilters }: { report: MailReport; others: ReadonlyArray<MailItem>; onOpen(mailId: string): void; onImportant(mail: MailItem): void; onFilters(): void }) {
+function OtherMails({ report, others, marking, markFailure, onOpen, onImportant, onFilters }: Pick<MailData, 'marking' | 'markFailure'> & { report: MailReport; others: ReadonlyArray<MailItem>; onOpen(mailId: string): void; onImportant(mail: MailItem): void; onFilters(): void }) {
   const [open, setOpen] = useState(false)
   const count = countUnanalyzed(report.filtered)
+  const failed = markFailure && others.find((mail) => mail.mailId === markFailure.mailId)
   return (
     <section className="mail-card mail-panel mail-others" aria-label="其他邮件">
       <h2>其他邮件</h2>
+      {failed && <div className="mail-notice failed" role="alert"><span>{failed.senderName}：{markFailure.message}</span></div>}
       <div className="mail-others-list">
         <ScrollArea>
           <div>
             {others.map((mail) => (
               <div key={mail.mailId}>
                 <button type="button" onClick={() => onOpen(mail.mailId)}><span>{mail.senderName}</span><span className={mail.suspicious ? 'suspicious' : undefined}>{mail.subject}</span></button>
-                {mail.suspicious ? <em>疑似诈骗</em> : mail.needsLook && !mail.done ? <em className="unclear">请查看原文</em> : <Button variant="quiet" onClick={() => onImportant(mail)}>标为重要</Button>}
+                {mail.suspicious ? <em>疑似诈骗</em> : mail.needsLook && !mail.done ? <em className="unclear">请查看原文</em>
+                  : <MarkImportantButton inList mail={mail} marking={marking?.has(mail.mailId) ?? false} onImportant={() => onImportant(mail)} />}
               </div>
             ))}
             {others.length === 0 && <p>没有其他邮件</p>}
@@ -167,10 +170,9 @@ export function MailReportPage({ data, report, mailId, actions, replyWork, onVie
   const mail = hidden ? undefined : report.items.find((item) => item.mailId === mailId)
   const selectedMailbox = state.mailboxes.find(({ mailboxId }) => mailboxId === mail?.mailboxId)
   const open = (id: string | null) => onView({ screen: 'report', reportId: report.reportId, mailId: id })
-  function markImportant(chosen: MailItem) {
+  function markImportant(chosen: MailItem, close?: () => void) {
     const mailRef = { reportId: report.reportId, mailId: chosen.mailId }
-    actions.setImportant(mailRef, true)
-    notify({ text: `已将“${chosen.senderName}”设为重要发件人`, actionLabel: '撤销', onAction: () => actions.setImportant(mailRef, false) })
+    void confirmMailMark((important) => actions.setImportant(mailRef, important), `已将“${chosen.senderName}”设为重要发件人`, notify, close)
   }
   function closeMail() {
     open(null)
@@ -229,8 +231,10 @@ export function MailReportPage({ data, report, mailId, actions, replyWork, onVie
         </div>
         <div className="mail-side">
           {hidden ? <div className="mail-card mail-panel mail-waiting"><Icon name="mail-open" size={30} /><span>{waitingText}</span></div>
-            : mail ? <MailReader key={mail.mailId} mail={mail} mailboxLabel={mailboxName(mail.providerId, selectedMailbox?.maskedAddress ?? '')} reportId={report.reportId} body={body?.mailId === mail.mailId ? body : null} bodyFailure={bodyFailure} now={now} actions={actions} replyWork={replyWork} notify={notify} onClose={closeMail} />
-              : <OtherMails report={report} others={other} onOpen={open} onImportant={markImportant} onFilters={() => onView({ screen: 'settings' })} />}
+            : mail ? <MailReader key={mail.mailId} mail={mail} mailboxLabel={mailboxName(mail.providerId, selectedMailbox?.maskedAddress ?? '')} reportId={report.reportId}
+                body={body?.mailId === mail.mailId ? body : null} bodyFailure={bodyFailure} now={now} actions={actions} replyWork={replyWork} notify={notify} onClose={closeMail}
+                marking={data.marking?.has(mail.mailId) ?? false} markFailure={data.markFailure?.mailId === mail.mailId ? data.markFailure.message : undefined} onImportant={() => markImportant(mail, closeMail)} />
+              : <OtherMails report={report} others={other} marking={data.marking} markFailure={data.markFailure} onOpen={open} onImportant={markImportant} onFilters={() => onView({ screen: 'settings' })} />}
         </div>
       </div>
     </>

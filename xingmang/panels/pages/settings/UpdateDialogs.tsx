@@ -55,7 +55,7 @@ export type RequiredUpdateState =
   | { status: 'available' }
   | { status: 'downloading'; percent: number }
   | { status: 'ready' }
-  | { status: 'failed'; message: string; failedStep?: 'install' }
+  | { status: 'failed'; message: string; failedStep?: 'save' | 'install' }
 
 interface RequiredUpdateDialogProps {
   children?: ReactNode
@@ -64,15 +64,18 @@ interface RequiredUpdateDialogProps {
   dark: boolean
   pending?: boolean
   needsSystemInstaller?: boolean
+  renewal?: { count: number; onLogin(): void }
   onDownload(): void
+  onOpenDownloadPage?(): void
   onRestart(): void
   onSupport(): void
 }
 
 /** 这一版已经停用，不更新什么都用不了，所以关不掉；出路是更新或联系客服。 */
-export function RequiredUpdateDialog({ version, state, dark, pending, needsSystemInstaller, onDownload, onRestart, onSupport, children }: RequiredUpdateDialogProps) {
+export function RequiredUpdateDialog({ version, state, dark, pending, needsSystemInstaller, renewal, onDownload, onOpenDownloadPage, onRestart, onSupport, children }: RequiredUpdateDialogProps) {
+  const retrySave = state.status === 'failed' && state.failedStep === 'save'
   const install = state.status === 'ready' || (state.status === 'failed' && state.failedStep === 'install')
-  const action = install
+  const action = retrySave ? '重新保存并更新' : install
     ? needsSystemInstaller ? '打开安装窗口' : state.status === 'failed' ? '重新安装' : '重启更新'
     : state.status === 'failed' ? '重新下载' : '立即更新'
   return (
@@ -81,7 +84,12 @@ export function RequiredUpdateDialog({ version, state, dark, pending, needsSyste
       width={440}
       top={270}
       className="small centered settings-required"
-      footer={<><Button onClick={onSupport}>联系客服</Button><Button variant="primary" disabled={pending || state.status === 'downloading'} onClick={install ? onRestart : onDownload}>{action}</Button></>}
+      footer={<>
+        <Button onClick={onSupport}>联系客服</Button>
+        {onOpenDownloadPage
+          ? <Button variant="primary" disabled={pending} onClick={onOpenDownloadPage}>打开下载页</Button>
+          : <Button variant="primary" disabled={pending || state.status === 'downloading'} onClick={renewal?.onLogin ?? (retrySave || install ? onRestart : onDownload)}>{renewal ? '重新登录' : action}</Button>}
+      </>}
     >
       <img src={dark ? symbolDark : symbolStandard} height={66} alt="" />
       <h2>请更新后继续使用</h2>
@@ -92,7 +100,8 @@ export function RequiredUpdateDialog({ version, state, dark, pending, needsSyste
           <div><span>正在下载 {version}</span>{state.percent}%</div>
         </div>
       )}
-      {state.status === 'failed' && <FailureLine message={state.message} />}
+      {renewal ? <FailureLine message={`登录已过期，有 ${renewal.count} 个画布还没存上。请重新登录原账号，保存后再更新。`} />
+        : state.status === 'failed' && <FailureLine message={state.message} />}
       {children}
     </SettingsSubdialog>
   )

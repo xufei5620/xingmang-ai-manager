@@ -142,6 +142,10 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     externalShell: createDomainExternalShell(options),
     support: options.support,
     connectedDomainIds: () => [...runtimes.keys()],
+    mediaFolderReady(userId) {
+      if (disposed || transitioning || quitting || readAccountLease()?.userId !== userId) return
+      forEachRuntime('folder-ready', (runtime) => runtime.folderReady?.())
+    },
     readAppActivity() {
       const items: AppActivity[] = []
       const failedDomainIds: string[] = []

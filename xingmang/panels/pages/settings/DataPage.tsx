@@ -95,6 +95,7 @@ function StorageCard({ storage, storageFailure, onRetryStorage, onCleanUp }: Pic
       <div className="settings-storage-total"><b>{storage.totalLabel}</b>{storage.reclaimableLabel && <Button disabled={pending} onClick={() => void cleanUp()}>{pending ? '正在清理' : `清理 ${storage.reclaimableLabel}`}</Button>}</div>
       <div className="settings-storage-bar" aria-hidden="true">{storage.segments.filter(({ bytes }) => bytes > 0).map(({ id, bytes }) => <i key={id} className={id} style={{ flexGrow: bytes }} />)}</div>
       <div className="settings-storage-legend">{storage.segments.map(({ id, label, sizeLabel }) => <span key={id}><i className={id} />{label}<small>{sizeLabel}</small></span>)}</div>
+      <p className="settings-faint" style={{ marginTop: 12 }}>统计和清理都涵盖这台电脑上所有账号。群聊和分工记录计入对话。点「清理」只删除缩略图缓存和安装残留。</p>
       <FailureLine message={failure} />
     </SettingsCard>
   )

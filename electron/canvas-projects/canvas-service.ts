@@ -10,6 +10,7 @@ import type {
 } from '../ui-bridge/core/canvas-contract'
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import { createCanvasBoardStore, withoutRunning, type ListedBoard } from './canvas-board-store'
+import type { PictureBilling } from './canvas-charge'
 import { attachClassicPictures, classicCanvasName, convertClassicCanvas, type ClassicCanvasProject } from './canvas-classic-import'
 import { canvasRevision, findCanvasCover, maximumCanvasNameLength, maximumCanvasNodes, type StoredCanvasProject } from './canvas-document'
 import { CanvasFailure, canvasMessages, nameFailure } from './canvas-failure'
@@ -79,6 +80,7 @@ export interface CanvasBusiness {
 
 export interface CanvasServiceOptions {
   readonly captureAccount: () => CanvasAccountTicket | null
+  readonly pictureBilling?: PictureBilling
   readonly business: () => CanvasBusiness
   readonly codec: CanvasCodec
   /** 随包带的放大模型；装不上时给 null，入口不显示。 */
@@ -177,6 +179,8 @@ export function createCanvasService(options: CanvasServiceOptions) {
     }
     return {
       lease, business, userId: lease.userId, folder, desk: business.desk, download: business.sender.download,
+      pictureBilling: lease.siteId === 'xm' ? options.pictureBilling : undefined,
+      sameSession: () => isCurrent() && ticket.lease.sessionRevision === sessionRevision,
       collectVideo: features.video ? business.videoSender?.collect ?? null : null,
       isCurrent,
       emit: (event) => send({ ...event, sessionRevision }),
@@ -409,7 +413,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
         return { video: [], videoUnavailable, videoGroupsIncomplete: true }
       }
       if (!(error instanceof CanvasFailure)) options.log?.('canvas.video-models.failed', error)
-      return { video: [], videoUnavailable: videoMessages.modelsNotReadPage }
+      return { video: [], videoUnavailable: videoMessages.modelsNotReadPage, videoGroupsIncomplete: true }
     }
   }
 
@@ -786,9 +790,10 @@ export function createCanvasService(options: CanvasServiceOptions) {
       const board = projectId ?? null
       return generation.stop(account, turnId, await generation.findPlace(account, turnId, board), board, outputId)
     }),
-    checkOutput: ({ turnId, outputId, projectId }) => write('check', async (account) => {
+    checkOutput: ({ turnId, outputId, projectId, checkCharge }) => write('check', async (account) => {
       const board = projectId ?? null
-      return generation.check(account, turnId, outputId, await generation.findPlace(account, turnId, board, outputId), board)
+      const place = await generation.findPlace(account, turnId, board, outputId)
+      return generation.check(account, turnId, outputId, place, board, checkCharge === true)
     }),
 
     cropPicture: ({ assetId, box }) => write('crop', async (account) => {

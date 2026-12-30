@@ -22,6 +22,7 @@ export interface UpdateHandlers {
   onCheck(): void
   onDownload(): void
   onOpenDownloadPage?(): void
+  onSupport?(): void
   /** 不给就不能中途取消，按钮显示“正在下载”。 */
   onCancelDownload?(): void
   onRestart(): void
@@ -34,8 +35,10 @@ interface UpdatePageProps extends UpdateHandlers {
   currentVersion: string
   pausedAfterRollback?: boolean
   rollbackRecordUnreadable?: boolean
+  isMac?: boolean
   dark: boolean
   releases: ReadonlyArray<ReleaseNote>
+  checkUpdatesOnStart: boolean
   downloadAutomatically: boolean
   runningTaskCount: number
   /** 装之前要说的一句，下载好了、能点“重启更新”时才显示。 */
@@ -44,7 +47,7 @@ interface UpdatePageProps extends UpdateHandlers {
   uninstall?: { dataSizeLabel?: string; toolsSizeLabel?: string; onUninstall(choice: UninstallChoice): Promise<SettingsActionResult> }
   /** Mac 客户自己卸载应用前，只撤下星芒给命令行加的提醒和状态行。 */
   onRemoveCliHooks?(): Promise<SettingsActionResult>
-  onPreferencesChange(change: { downloadAutomatically: boolean }): void
+  onPreferencesChange(change: { checkUpdatesOnStart: boolean } | { downloadAutomatically: boolean }): void
 }
 
 interface UpdateSummary {
@@ -70,7 +73,7 @@ export function describeUpdate(state: UpdateState, currentVersion: string, pause
   }
 }
 
-function UpdateAction({ state, onRestart, ...handlers }: { state: UpdateState; onRestart(): void } & Pick<UpdateHandlers, 'onCheck' | 'onDownload' | 'onCancelDownload' | 'onOpenDownloadPage'>) {
+function UpdateAction({ state, onRestart, ...handlers }: { state: UpdateState } & UpdateHandlers) {
   switch (state.status) {
     case 'idle':
     case 'current':
@@ -82,9 +85,14 @@ function UpdateAction({ state, onRestart, ...handlers }: { state: UpdateState; o
     case 'outdated': return state.blockedMessage ? null : <Button variant="primary" onClick={handlers.onCheck}>检查更新</Button>
     case 'failed':
       if (state.manualInstallOnly) {
-        return state.canOpenDownloadPage && handlers.onOpenDownloadPage
-          ? <Button variant="primary" onClick={handlers.onOpenDownloadPage}>打开下载页</Button>
-          : null
+        const openPage = state.canOpenDownloadPage && handlers.onOpenDownloadPage
+        if (!openPage && !handlers.onSupport) return null
+        return (
+          <span className="settings-update-manual">
+            {handlers.onSupport && <Button onClick={handlers.onSupport}>联系客服</Button>}
+            {openPage && <Button variant="primary" onClick={openPage}>打开下载页</Button>}
+          </span>
+        )
       }
       return state.failedStep === 'install'
         ? <Button variant="primary" onClick={onRestart}>重新安装</Button>
@@ -123,12 +131,13 @@ export function UpdatePage(props: UpdatePageProps) {
             onDownload={props.onDownload}
             onCancelDownload={props.onCancelDownload}
             onOpenDownloadPage={props.onOpenDownloadPage}
+            onSupport={props.onSupport}
             onRestart={() => props.onRestartAfterTasks && props.runningTaskCount > 0 ? setDialog('restart') : props.onRestart()}
           />
         </div>
         {pausedAfterRollback && <p className="settings-update-note">{props.rollbackRecordUnreadable ? '无法确认上次运行的版本' : '您已装回旧版'}，自动更新已暂停。您仍可手动更新。</p>}
         {state.status === 'ready' && props.installNote && <p className="settings-update-note">{props.installNote}</p>}
-        {state.status === 'failed' && state.canOpenDownloadPage && (
+        {props.isMac && state.status === 'failed' && state.canOpenDownloadPage && (
           <p className="settings-update-note">首次打开新版时，Mac 可能会请求访问钥匙串。如果拒绝，可能需要重新登录。</p>
         )}
         {state.status === 'downloading' && <ProgressBar percent={state.percent} label="下载进度" />}
@@ -137,7 +146,10 @@ export function UpdatePage(props: UpdatePageProps) {
         <>
           <SettingsHeading>更新</SettingsHeading>
           <SettingsCard>
-            <SettingsRow title="自动下载更新" description="星芒启动时会检查更新。开启后会自动下载，并可能在启动、空闲或退出时自动安装。">
+            <SettingsRow title="启动时检查新版本" description="关闭后仍可手动检查，运行期间的定时检查不受影响。">
+              <Switch label="启动时检查新版本" checked={props.checkUpdatesOnStart} onChange={(checkUpdatesOnStart) => props.onPreferencesChange({ checkUpdatesOnStart })} />
+            </SettingsRow>
+            <SettingsRow title="自动下载更新" description="开启后，自动检查发现新版本时会下载，并可能在启动、空闲或退出时自动安装。">
               <Switch label="自动下载更新" checked={props.downloadAutomatically} onChange={(downloadAutomatically) => props.onPreferencesChange({ downloadAutomatically })} />
             </SettingsRow>
           </SettingsCard>

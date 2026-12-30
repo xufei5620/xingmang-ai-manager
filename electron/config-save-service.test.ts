@@ -815,6 +815,54 @@ describe('the Claude Code write boundary toggle', () => {
     { provider: 'claude', apiKey, model: 'claude-fixture', mode: 'merge' }, false, undefined, { source: 'account', automatic: false },
   )
 
+  it('checks the current write boundary again after account setup, sign-out and external changes', async () => {
+    let owner: string | null = null
+    const { service, userHome, store } = createService({ getExternalClientAccountId: () => owner })
+    const backup = vi.fn()
+    await service.setClaudeWriteBoundary(true, backup)
+    expect(service.inspectClaudeWriteBoundary()).toBe('later')
+    expect(backup).not.toHaveBeenCalled()
+    owner = 'user-1'
+    await saveForAccount(service)
+    expect(service.inspectClaudeWriteBoundary()).toBe('enabled')
+    owner = null
+    expect(service.inspectClaudeWriteBoundary()).toBe('later')
+    owner = 'user-2'
+    expect(service.inspectClaudeWriteBoundary()).toBe('later')
+    owner = 'user-1'
+    await service.setClaudeWriteBoundary(false, backup)
+    expect(service.inspectClaudeWriteBoundary()).toBe('disabled')
+    expect(backup).toHaveBeenCalledOnce()
+    await store.setOfficialProvider('claude', true)
+    expect(service.inspectClaudeWriteBoundary()).toBe('later')
+    await store.setOfficialProvider('claude', false)
+    const file = path.join(userHome, '.claude', 'settings.json')
+    fs.writeFileSync(file, '{')
+    expect(service.inspectClaudeWriteBoundary()).toBe('unknown')
+    expect(fs.readFileSync(file, 'utf8')).toBe('{')
+  })
+
+  it.each([true, false])('reports a personal write boundary (%s) independently of the saved preference', async (personal) => {
+    const { service, userHome, store } = createService({ getExternalClientAccountId: () => 'user-1' })
+    const file = path.join(userHome, '.claude', 'settings.json')
+    const own = { blockWritesOutsideWorkingDirectories: personal, deny: ['Read(./private/**)'] }
+    fs.writeFileSync(file, JSON.stringify({ permissions: own }))
+    await saveForAccount(service)
+    // 接到星芒时模板还会追加两项；切开关、开机对账都不应改掉这份合并结果。
+    const merged = { ...own, deny: [...own.deny, 'Artifact', 'DesignSync'] }
+    expect(settingsOf(userHome).permissions).toMatchObject(merged)
+    const before = fs.readFileSync(file, 'utf8')
+    const backup = vi.fn()
+    await expect(service.setClaudeWriteBoundary(!personal, backup)).resolves.toEqual({ enabled: !personal, applied: 'kept' })
+    expect(store.read().claudeWritesInsideProject === true).toBe(!personal)
+    expect(service.inspectClaudeWriteBoundary()).toBe(personal ? 'personal-enabled' : 'personal-disabled')
+    expect(backup).toHaveBeenCalledOnce()
+    expect(fs.readFileSync(file, 'utf8')).toBe(before)
+    await service.fillToolTemplateDefaultsThenSyncPickers(() => undefined)
+    expect(settingsOf(userHome).permissions).toMatchObject(merged)
+    expect(service.inspectClaudeWriteBoundary()).toBe(personal ? 'personal-enabled' : 'personal-disabled')
+  })
+
   it('changes the account config in place after a backup and keeps the choice through later saves', async () => {
     const { store, userHome, service } = createService({ getExternalClientAccountId: () => 'user-1' })
     await saveForAccount(service)

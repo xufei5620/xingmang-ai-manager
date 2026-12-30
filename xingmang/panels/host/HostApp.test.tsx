@@ -78,7 +78,8 @@ describe('panels 1.0 host entry', () => {
         // 静态渲染不运行 effect。沿着同一份外壳状态，依次走侧栏、作品打开时的提醒和切回画布。
         let step = 0
         function VisitWork() {
-          const shell = HostApp({ bridge, initialState: signedIn, initialPageId: 'canvas', pages })
+          const host = HostApp({ bridge, initialState: signedIn, initialPageId: 'canvas', pages })
+          const shell = host.props.children // 公告暂停层里的 AppShell
           const { sidebar, children, toast, onToastDismiss } = shell.props
           const page = children.props.children.props.children.props.children.props.draw()
           switch (step++) {

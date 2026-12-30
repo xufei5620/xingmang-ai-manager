@@ -29,7 +29,7 @@ function AppearancePreview({ context }: { context: PreviewContext }) {
       }}
       onThemeChange={context.notYet}
       onChange={(change) => setAppearance({ ...appearance, ...change })}
-      onReset={() => setAppearance(defaultAppearance)}
+      onReset={() => setAppearance({ ...defaultAppearance, hardwareAcceleration: appearance.hardwareAcceleration })}
     />
   )
 }

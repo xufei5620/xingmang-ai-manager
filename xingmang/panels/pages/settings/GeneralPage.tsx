@@ -1,5 +1,5 @@
 import type { DesktopPlatform } from '../../app/types'
-import { Segmented, Switch } from '../../ui/controls'
+import { Button, Segmented, Switch } from '../../ui/controls'
 import { SettingsCard, SettingsHeading, SettingsPage, SettingsRow } from './SettingsLayout'
 
 export type CloseBehavior = 'ask' | 'background' | 'quit'
@@ -19,6 +19,7 @@ export interface GeneralPreferences {
 interface GeneralPageProps {
   platform: DesktopPlatform
   preferences: GeneralPreferences
+  partialNotifications?: ReadonlyArray<NotificationKey>
   /** 这台电脑上改不了的几项，不显示。 */
   unavailable?: ReadonlyArray<string>
   /** 登记了、系统还没放行这类要客户自己处理的。 */
@@ -41,7 +42,7 @@ export function backgroundLabel(platform: DesktopPlatform): string {
   return platform === 'macos' ? '收到菜单栏' : '最小化到托盘'
 }
 
-export function GeneralPage({ platform, preferences, unavailable = [], launchNote, onChange }: GeneralPageProps) {
+export function GeneralPage({ platform, preferences, unavailable = [], partialNotifications = [], launchNote, onChange }: GeneralPageProps) {
   return (
     <SettingsPage section="general">
       <SettingsHeading>启动与关闭</SettingsHeading>
@@ -59,10 +60,20 @@ export function GeneralPage({ platform, preferences, unavailable = [], launchNot
       </SettingsCard>
       <SettingsHeading>通知</SettingsHeading>
       <SettingsCard>
-        <SettingsRow title="桌面通知"><Switch label="桌面通知" checked={preferences.desktopNotifications} onChange={(desktopNotifications) => onChange({ desktopNotifications })} /></SettingsRow>
-        {preferences.desktopNotifications && notificationRows.filter(({ key }) => !unavailable.includes(key)).map(({ key, label }) => (
-          <SettingsRow key={key} title={label}><Switch label={label} checked={preferences[key]} onChange={(checked) => onChange({ [key]: checked })} /></SettingsRow>
-        ))}
+        <SettingsRow title="桌面通知" description="星芒的新版本提醒跟随此开关"><Switch label="桌面通知" checked={preferences.desktopNotifications} onChange={(desktopNotifications) => onChange({ desktopNotifications })} /></SettingsRow>
+        {preferences.desktopNotifications && notificationRows.filter(({ key }) => !unavailable.includes(key)).map(({ key, label }) => {
+          const partial = partialNotifications.includes(key)
+          return (
+            <SettingsRow key={key} title={label} description={partial ? '部分开启' : undefined}>
+              {partial ? (
+                <>
+                  <Button aria-label={`${label}全部开启`} onClick={() => onChange({ [key]: true })}>全部开启</Button>
+                  <Button aria-label={`${label}全部关闭`} onClick={() => onChange({ [key]: false })}>全部关闭</Button>
+                </>
+              ) : <Switch label={label} checked={preferences[key]} onChange={(checked) => onChange({ [key]: checked })} />}
+            </SettingsRow>
+          )
+        })}
       </SettingsCard>
     </SettingsPage>
   )

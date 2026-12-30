@@ -232,7 +232,7 @@ export interface CanvasGenerationOptions {
 
 // ---- 生成 ----
 
-export type CanvasChargeState = 'not-charged' | 'unknown'
+export type CanvasChargeState = 'not-charged' | 'charged' | 'refunded' | 'unknown'
 
 /**
  * `unconfirmed`：发出去了，没拿到结果，可能已经扣费；`checkOutput` 只核对和取回，不会再发。
@@ -252,8 +252,10 @@ export interface CanvasOutput {
   readonly outputId: string
   readonly status: CanvasOutputStatus
   readonly assetId?: string
-  /** 只有 `failed`、`rejected`、`insufficient-balance` 写。 */
+  /** 失败或被拒时说明扣费状态。已无法补存、等待核账的图片标为 unknown。 */
   readonly charge?: CanvasChargeState
+  /** 由这一单的明细核实过。套图里区分旧单未扣费和一次根本没提交的失败。 */
+  readonly chargeChecked?: true
   /** 给客户看的一句话：为什么没成、接着怎么办。 */
   readonly customerMessage?: string
   /** 排在前面的还有几张，只有 `queued` 写。 */
@@ -485,8 +487,8 @@ export interface CanvasDomainService {
   /** 还在排队的不发了；已经发出去的照样收完，钱扣了图不丢。 */
   /** 给了 outputId 就只取消这一张，省略才取消整轮中仍在排队的任务。 */
   stopTurn(input: { readonly turnId: string; readonly projectId?: string; readonly outputId?: string }): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
-  /** 只核对和取回已经发出去的那一次，绝不再发。在画布里生成的带上 `projectId`，上面那个也是。 */
-  checkOutput(input: { readonly turnId: string; readonly outputId: string; readonly projectId?: string }): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
+  /** 只取回原结果，绝不再发。只有点图片的「查询结果」才带 checkCharge，补存不查账。 */
+  checkOutput(input: { readonly turnId: string; readonly outputId: string; readonly projectId?: string; readonly checkCharge?: true }): Promise<UiResult<CanvasTurn, CanvasErrorCode>>
 
   /** 本机处理，不联网、不扣费。 */
   cropPicture(input: { readonly assetId: string; readonly box: CanvasCropBox }): Promise<UiResult<CanvasAssetSummary, CanvasErrorCode>>

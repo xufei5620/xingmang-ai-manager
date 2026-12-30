@@ -5,6 +5,12 @@ import type {
 /** 失败时带一句能直接给客户看的话。 */
 export type ActionResult<T = null> = { readonly data: T; readonly error?: undefined } | { readonly data?: undefined; readonly error: string }
 
+/** 只有主进程确认保存后才给回执。换过信就不能替客户关窗，换过账号也不能再撤销。 */
+export interface MailMarkReceipt {
+  readonly sameView: boolean
+  readonly signal?: AbortSignal
+}
+
 /** `field` 是错在哪一格；断网、服务器连不上，跟两格都没关系的不写。 */
 export type ConnectResult = { readonly data: null; readonly error?: undefined } | { readonly data?: undefined; readonly error: string; readonly field?: 'address' | 'credential' }
 
@@ -41,9 +47,9 @@ export interface MailActions {
   reloadReport(): void
   reloadMail(): void
   // 带上是哪一份汇报：点“撤销”的时候，客户可能已经切到别的日子了。
-  setDone(mail: MailRef, done: boolean): void
+  setDone(mail: MailRef, done: boolean): Promise<MailMarkReceipt | null>
   setBucket(mail: MailRef, bucket: MailBucket | null): void
-  setImportant(mail: MailRef, important: boolean): void
+  setImportant(mail: MailRef, important: boolean): Promise<MailMarkReceipt | null>
   setReminder(mail: MailRef, on: boolean): Promise<ActionResult>
   draftReply(mail: MailRef, source: MailReplyDraft['source']): Promise<ActionResult<MailReplyDraft>>
   translate(mail: MailRef): Promise<ActionResult<MailTranslation>>
@@ -59,6 +65,8 @@ export interface MailData {
   readonly report: MailReport | null
   /** 没读到的原因，能直接给客户看；还在读是 null。 */
   readonly reportFailure: string | null
+  readonly marking?: ReadonlySet<string>
+  readonly markFailure?: (MailRef & { readonly message: string }) | null
   /** 点开的那封信，还没读到是 null。 */
   readonly body: MailBody | null
   readonly bodyFailure: string | null

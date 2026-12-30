@@ -42,7 +42,18 @@ export interface AccountPageProps {
   onDeleteAccount?(): void
 }
 
-function NameEditor({ name, draft, input, onDraftChange, onRename, onDone }: { name: string; draft: string; input?: Ref<HTMLInputElement>; onDraftChange(draft: string): void; onRename(name: string): Promise<SettingsActionResult>; onDone(): void }) {
+interface NameEditorProps {
+  name: string
+  draft: string
+  input?: Ref<HTMLInputElement>
+  onDraftChange(draft: string): void
+  onRename(name: string): Promise<SettingsActionResult>
+  onDone(): void
+  /** 更新弹窗里取消只返回更新页，保留这一稿。 */
+  onCancel?(): void
+}
+
+export function NameEditor({ name, draft, input, onDraftChange, onRename, onDone, onCancel = onDone }: NameEditorProps) {
   const [error, setError] = useState<string>()
   const { pending, run } = useSettingsAction()
 
@@ -68,7 +79,7 @@ function NameEditor({ name, draft, input, onDraftChange, onRename, onDone }: { n
     if (event.key !== 'Escape' || isImeComposing(event)) return
     // 只取消改名，不连设置一起关掉。
     event.stopPropagation()
-    onDone()
+    onCancel()
   }
 
   return (
@@ -78,6 +89,7 @@ function NameEditor({ name, draft, input, onDraftChange, onRename, onDone }: { n
           <input
             ref={input}
             autoFocus
+            data-autofocus
             aria-label="昵称"
             aria-invalid={Boolean(error)}
             autoComplete="off"
@@ -92,7 +104,7 @@ function NameEditor({ name, draft, input, onDraftChange, onRename, onDone }: { n
           <span>{countCharacters(draft)} / {maximumNameLength}</span>
         </label>
         <Button variant="primary" type="submit" disabled={pending || !draft.trim()}>保存</Button>
-        <Button variant="quiet" onClick={onDone}>取消</Button>
+        <Button variant="quiet" onClick={onCancel}>取消</Button>
       </div>
       {error && <p role="alert">{error}</p>}
     </form>

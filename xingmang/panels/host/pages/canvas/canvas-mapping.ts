@@ -5,8 +5,9 @@ import type { UiResult } from '../../../../core/common'
 import type { BoardDocument, BoardNode, PictureProblem, Point } from '../../../pages/canvas/board/board-model'
 import type { BoardHistory, NodeResult } from '../../../pages/canvas/board/board-history'
 import { findModel, findProvider, ratiosFor, settleGeneration } from '../../../pages/canvas/generation-options'
+import { checkedPictureCharge } from '../../../pages/canvas/picture-receipt'
 import type {
-  CanvasAsset, CanvasEntry, CanvasTemplate, ClassicBoard, GenerationOutput, GenerationProvider, GenerationSelection, GenerationTask, GenerationTurn, ImageVersion, KitItem, VideoTurn,
+  CanvasAsset, CanvasEntry, CanvasTemplate, ClassicBoard, EarlierKitAttempt, GenerationOutput, GenerationProvider, GenerationSelection, GenerationTask, GenerationTurn, ImageVersion, KitItem, VideoTurn,
 } from '../../../pages/canvas/types'
 import type { UiDomainApi } from '../../bridge'
 import type { BoardSnapshot } from './board-session'
@@ -138,7 +139,7 @@ export function toNodeResult({ status, assetId, charge, cancelled, customerMessa
   switch (status) {
     case 'done': return { state: undefined, charge: undefined, unsaved: undefined, operationId: undefined, assetId }
     case 'queued': case 'running': return { state: status, charge: undefined, unsaved: undefined }
-    case 'unconfirmed': return { state: 'unconfirmed', charge: undefined, unsaved: undefined }
+    case 'unconfirmed': return { state: 'unconfirmed', charge: undefined, unsaved: undefined, failureMessage: charge === 'unknown' ? customerMessage : undefined }
     // 画布文件里照旧写没查清：老版本认得，重新打开时再从生成记录里补回来。
     case 'unsaved': return { state: 'unconfirmed', charge: undefined, unsaved: true }
     case 'rejected': return { state: 'rejected', charge: charge ?? 'unknown', unsaved: undefined }
@@ -170,8 +171,11 @@ export function toGenerationOutput(output: CanvasOutput, picture: PictureUrl, si
       if (output.kitItem && output.cancelled && charge === 'not-charged') return { id, status: 'cancelled' }
       return { id, status, charge, message: shortMessage(customerMessage) }
     case 'insufficient-balance': return { id, status, charge }
-    case 'unconfirmed': case 'unsaved':
-      return assetId && customerMessage ? { id, status, message: customerMessage } : { id, status }
+    case 'unconfirmed': case 'unsaved': {
+      // 仅在主进程明确说扣费未查清时显示查账提示，缺省的 charge 不代表已经查过。
+      const pendingCharge = status === 'unconfirmed' && output.charge === 'unknown'
+      return (assetId || pendingCharge) && customerMessage ? { id, status, message: customerMessage } : { id, status }
+    }
   }
 }
 
@@ -346,10 +350,20 @@ export function toKitItems(turns: readonly CanvasTurn[], productId: string | und
   const made = turns.filter(({ referenceAssetIds }) => referenceAssetIds[0] === productId).flatMap(({ outputs }) => outputs)
   return kitItemIds.map((id) => {
     const output = latest.get(id)
-    // 问过客户、又做了一张以后，之前那张可能也扣过费，不能因为有了新的就再也查不到。
-    const earlier = made.filter((item) => item.kitItem === id && item !== output && (item.status === 'unconfirmed' || item.status === 'unsaved'))
+    const earlierAttempts: EarlierKitAttempt[] = []
+    for (const [index, item] of made.filter((item) => item.kitItem === id).entries()) {
+      if (item === output) continue
+      const { status } = item
+      const attempt = { id: item.outputId, attempt: index + 1, message: item.customerMessage }
+      const charge = checkedPictureCharge(item)
+      if (charge) earlierAttempts.push({ ...attempt, status: 'failed', charge })
+      else if (status === 'unconfirmed' || status === 'unsaved') earlierAttempts.push({ ...attempt, status })
+    }
+    const earlierIds = earlierAttempts.filter(({ status }) => status !== 'failed').map(({ id }) => id)
     return {
-      id, ...(output ? { output: toGenerationOutput(output, picture, 'preview') } : {}), ...(earlier.length > 0 ? { earlierIds: earlier.map(({ outputId }) => outputId) } : {}),
+      id, ...(output ? { output: toGenerationOutput(output, picture, 'preview') } : {}),
+      ...(earlierIds.length ? { earlierIds } : {}),
+      ...(earlierAttempts.length ? { earlierAttempts } : {}),
     }
   })
 }

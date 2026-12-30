@@ -29,6 +29,8 @@ export interface CodeWorkbenchServiceOptions {
   captureAccount(): WorkbenchAccount | null
   /** 系统的选择框，取消是 null。 */
   chooseFolder(): Promise<string | null>
+  /** 没有确认窗口时绝不回收已移除项目。 */
+  confirmCleanup?(summary: { name: string; tasks: number; unfinished: number }): Promise<boolean>
   isFolder(folder: string): boolean
   openFolder(folder: string): Promise<void>
   now(): Date
@@ -56,12 +58,22 @@ interface ChangesRead {
   next?: Promise<CodeWorkbenchChanges>
 }
 
+interface CleanupPlan {
+  readonly project: StoredProject
+  readonly tasks: number
+  readonly unfinished: number
+}
+
 interface Session {
   readonly owner: WorkbenchOwner
   account: WorkbenchAccount
   data: WorkbenchData | null
   loading: Promise<WorkbenchData> | null
   readonly addingTasks: Map<string, Promise<CodeWorkbenchTask>>
+  readonly removals: Map<string, StoredTask[]>
+  /** 写盘期间界面读到的仍是上一份列表。 */
+  published?: WorkbenchData
+  confirming?: boolean
   /** 对话服务已经认得的。true 是以前开的、这次接回来的。 */
   readonly opened: Map<string, boolean>
   readonly reads: Map<string, ChangesRead>
@@ -133,9 +145,45 @@ function clean(text: string | undefined, maximum: number): string | undefined {
   return line === '' ? undefined : line.length > maximum ? `${line.slice(0, maximum)}…` : line
 }
 
+function planCleanup(data: WorkbenchData, kind: 'projects' | 'tasks'): CleanupPlan | undefined {
+  if (kind === 'projects' ? data.projects.length < limits.maxProjects : data.tasks.length < limits.maxTasks) return
+  // 一次只加一项。空项目腾不出任务名额，不能为了找一个有任务的项目把它们也删了。
+  const occupied = new Set(data.tasks.map((task) => task.projectId))
+  const [project] = data.projects.filter((item) => item.removed && !item.conversations.some(isActive)
+    && (kind === 'projects' || occupied.has(item.projectId))).sort((left, right) => left.lastUsedAt.localeCompare(right.lastUsedAt))
+  if (!project) {
+    if (kind === 'projects') refuse('LIMIT_REACHED')
+    throw new Refusal({ code: 'LIMIT_REACHED', customerMessage: `任务已达 ${limits.maxTasks} 条上限，请删除单条任务或清理已完成的任务。`, retryable: false })
+  }
+  const tasks = data.tasks.filter((task) => task.projectId === project.projectId)
+  return { project, tasks: tasks.length, unfinished: tasks.filter((task) => !task.done).length }
+}
+
+function reclaim(data: WorkbenchData, kind: 'projects' | 'tasks', approved: CleanupPlan | undefined): void {
+  // 等确认、排队写盘时项目可能已经恢复。之前的同意不能套用到另一个项目或另一批任务上。
+  const plan = planCleanup(data, kind)
+  if (!plan) return
+  if (plan.project !== approved?.project || plan.tasks !== approved.tasks || plan.unfinished !== approved.unfinished) refuse('LIMIT_REACHED')
+  data.projects = data.projects.filter((project) => project !== plan.project)
+  data.tasks = data.tasks.filter((task) => task.projectId !== plan.project.projectId)
+}
+
+function rememberRemoval(target: Session, undoId: string, tasks: StoredTask[]): void {
+  target.removals.set(undoId, tasks)
+  // 只在本次登录内撤销，连续清理也最多留一份满额清单的任务。
+  let count = 0
+  for (const [id, batch] of [...target.removals].reverse()) {
+    count += batch.length
+    if (count > limits.maxTasks) target.removals.delete(id)
+  }
+}
+
 export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeWorkbenchRuntime {
   const { chat, store, homeDirectory } = options
   const listeners = new Set<(event: CodeWorkbenchDomainEvent) => void>()
+  // 完成、指派都会改时间。撤销可以不按删除顺序，给存档中的原序和后来新增的任务各留一个位置，不写进文件。
+  const taskOrder = new WeakMap<StoredTask, number>()
+  let nextOrder = 0
   let session: Session | null = null
   let disposed = false
   let cancelProgress: (() => void) | null = null
@@ -155,7 +203,7 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     session = {
       owner: { siteId, userId }, account, data: null, loading: null, opened: new Map(), reads: new Map(), assigning: new Map(),
       version: 0, savedVersion: 0, saving: Promise.resolve(), choosing: false,
-      addingTasks: new Map(),
+      addingTasks: new Map(), removals: new Map(),
     }
     return session
   }
@@ -167,6 +215,7 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
   function load(target: Session): Promise<WorkbenchData> {
     if (target.data) return Promise.resolve(target.data)
     target.loading ??= store.read(target.owner).then((data) => {
+      data.tasks.forEach((task, index) => taskOrder.set(task, -index))
       target.data = data
       if (reconcile(data)) touch(target)
       return data
@@ -214,7 +263,7 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
 
   // 离开智能编程页不会取消主进程的指派。重新打开和收到其他任务的更新时，都要看见同一份等待状态。
   function workspaceSnapshot(data: WorkbenchData, target: Session) {
-    const snapshot = toSnapshot(data, homeDirectory)
+    const snapshot = toSnapshot(target.published ?? data, homeDirectory)
     if (!target.assigning.size) return snapshot
     const tasks = snapshot.tasks.map((task) => {
       const pending = target.assigning.get(task.taskId)
@@ -249,14 +298,42 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     return data.tasks.find((task) => task.taskId === taskId) ?? refuse('TASK_NOT_FOUND')
   }
 
-  /** 客户看不见的不能占着名额：满了就让最久没用过的那个已移除的项目真的离开。 */
-  function makeRoom(data: WorkbenchData, isFull: () => boolean): void {
-    while (isFull()) {
-      const [oldest] = data.projects.filter(({ removed }) => removed).sort((left, right) => left.lastUsedAt.localeCompare(right.lastUsedAt))
-      if (!oldest) return
-      data.projects.splice(data.projects.indexOf(oldest), 1)
-      data.tasks = data.tasks.filter((task) => task.projectId !== oldest.projectId)
+  async function askCleanup(data: WorkbenchData, target: Session, kind: 'projects' | 'tasks'): Promise<CleanupPlan | undefined | false> {
+    const plan = planCleanup(target.published ?? data, kind)
+    if (!plan) return
+    if (target.confirming || !options.confirmCleanup || !isLive(target)) return false
+    target.confirming = true
+    try {
+      const { project, tasks, unfinished } = plan
+      const accepted = await options.confirmCleanup({ name: path.basename(project.path), tasks, unfinished })
+      return accepted && isLive(target) ? plan : false
+    } finally {
+      target.confirming = false
     }
+  }
+
+  /** 两张列表作为一笔写入。跟布局、对话共用写队列，前一笔没写成时，下一笔必须从原来的两张表开始。 */
+  function changeLists<T>(data: WorkbenchData, target: Session, change: (draft: WorkbenchData) => T): Promise<T> {
+    const run = target.saving.then(async () => {
+      if (!isLive(target)) refuse('READ_FAILED', true)
+      const draft = { projects: [...data.projects], tasks: [...data.tasks] }
+      const result = change(draft)
+      target.published = { ...data }
+      Object.assign(data, draft)
+      try {
+        await store.write(target.owner, data)
+      } catch (error) {
+        Object.assign(data, target.published)
+        options.onError('save', error)
+        refuse('SAVE_FAILED', true)
+      } finally {
+        target.published = undefined
+      }
+      emit(target)
+      return result
+    })
+    target.saving = run.then(() => undefined, () => undefined)
+    return run
   }
 
   function isListFull(data: WorkbenchData): boolean {
@@ -343,7 +420,9 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
   function forgetConversation(target: Session, project: StoredProject, conversationId: string): void {
     project.conversations = project.conversations.filter((conversation) => conversation.conversationId !== conversationId)
     if (project.layout) project.layout = settleLayout(project.layout, new Set(project.conversations.map((conversation) => conversation.conversationId)))
-    for (const task of target.data?.tasks ?? []) {
+    // 删任务和撤销之间从别处删掉了对话，撤销时也不能再把任务连回去。写盘未决的上一份同样可能回滚。
+    const tasks = new Set([...(target.data?.tasks ?? []), ...(target.published?.tasks ?? []), ...[...target.removals.values()].flat()])
+    for (const task of tasks) {
       if (task.conversationId !== conversationId) continue
       delete task.conversationId
       if (!task.done) delete task.providerId
@@ -474,9 +553,12 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
         const project: StoredProject = {
           projectId: options.createId(), path: folder, lastUsedAt: now(), conversations: [], layout: null, viewedChangeIds: [],
         }
-        makeRoom(data, () => data.projects.length >= limits.maxProjects)
-        data.projects.push(project)
-        await commit(target, () => { data.projects.splice(data.projects.indexOf(project), 1) })
+        const approved = await askCleanup(data, target, 'projects')
+        if (approved === false) return { canceled: true, project: null }
+        await changeLists(data, target, (draft) => {
+          reclaim(draft, 'projects', approved)
+          draft.projects.push(project)
+        })
         return { canceled: false, project: toProject(project, homeDirectory) }
       } finally {
         target.choosing = false
@@ -485,7 +567,7 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
 
     removeProject: ({ projectId }) => using(async (data, target) => {
       const project = findProject(data, projectId)
-      if (project.conversations.some(isActive)) refuse('PROJECT_BUSY')
+      if (project.conversations.some(isActive) || data.tasks.some((task) => task.projectId === projectId && target.assigning.has(task.taskId))) refuse('PROJECT_BUSY')
       project.removed = true
       target.reads.get(projectId)?.stop.abort()
       await commit(target, () => { project.removed = undefined })
@@ -576,19 +658,54 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
       const key = JSON.stringify([projectId, title])
       const pending = target.addingTasks.get(key)
       if (pending) return pending
-      makeRoom(data, () => data.tasks.length >= limits.maxTasks)
-      if (data.tasks.length >= limits.maxTasks) refuse('LIMIT_REACHED')
-      const task: StoredTask = { taskId: options.createId(), projectId, title, done: false, updatedAt: now() }
-      data.tasks.unshift(task)
-      const saving = commit(target, () => { data.tasks.splice(data.tasks.indexOf(task), 1) })
-        .then(() => toTask(task))
-        .finally(() => target.addingTasks.delete(key))
+      const saving = askCleanup(data, target, 'tasks').then((approved) => {
+        if (approved === false) throw new Refusal({ code: 'LIMIT_REACHED', customerMessage: '未清理旧项目，任务未添加。', retryable: false })
+        return changeLists(data, target, (draft) => {
+          findProject(draft, projectId)
+          reclaim(draft, 'tasks', approved)
+          const task: StoredTask = { taskId: options.createId(), projectId, title, done: false, updatedAt: now() }
+          taskOrder.set(task, nextOrder += 1)
+          draft.tasks.unshift(task)
+          return toTask(task)
+        })
+      }).finally(() => target.addingTasks.delete(key))
       target.addingTasks.set(key, saving)
       return saving
     }),
 
+    removeTasks: (input) => using(async (data, target) => {
+      const removal = await changeLists(data, target, (draft) => {
+        const listed = new Set(draft.projects.filter((project) => !project.removed).map((project) => project.projectId))
+        const tasks = draft.tasks.filter((task) => listed.has(task.projectId) && ('taskId' in input ? task.taskId === input.taskId : task.done))
+        if (!tasks.length) refuse('TASK_NOT_FOUND')
+        if (tasks.some((task) => target.assigning.has(task.taskId))) {
+          throw new Refusal({ code: 'PROJECT_BUSY', customerMessage: '任务正在指派，请稍后再删除。', retryable: true })
+        }
+        const removed = new Set(tasks)
+        draft.tasks = draft.tasks.filter((task) => !removed.has(task))
+        return tasks
+      })
+      const undoId = options.createId()
+      rememberRemoval(target, undoId, removal)
+      return { removed: removal.length, undoId }
+    }),
+
+    restoreTasks: ({ undoId }) => using(async (data, target) => {
+      const restored = await changeLists(data, target, (draft) => {
+        const tasks = target.removals.get(undoId) ?? refuse('TASK_NOT_FOUND')
+        if (tasks.length + draft.tasks.length > limits.maxTasks) refuse('LIMIT_REACHED')
+        for (const task of tasks) findProject(draft, task.projectId)
+        draft.tasks.push(...tasks)
+        draft.tasks.sort((a, b) => (taskOrder.get(b) ?? 0) - (taskOrder.get(a) ?? 0))
+        return tasks.length
+      })
+      target.removals.delete(undoId)
+      return { restored }
+    }),
+
     setTaskDone: ({ taskId, done }) => using(async (data, target) => {
       const task = findTask(data, taskId)
+      findProject(data, task.projectId)
       const before = { done: task.done, updatedAt: task.updatedAt }
       Object.assign(task, { done, updatedAt: now() })
       await commit(target, () => Object.assign(task, before))

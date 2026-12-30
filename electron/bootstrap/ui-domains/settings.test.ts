@@ -18,6 +18,7 @@ function createFixture(options: {
   stored?: Partial<AppSettings>; site?: 'xm' | 'api'; withoutPlatform?: boolean; service?: Partial<SystemService>
   chosen?: string | null; startupFails?: boolean
   platform?: NodeJS.Platform
+  largeTextByDefault?: boolean
   codexRemote?: Pick<CodexRemoteService, 'watchAutoStartNotice'>
 } = {}) {
   let stored = {
@@ -57,6 +58,7 @@ function createFixture(options: {
   })
   const webContents = {}
   const hostOptions = {
+    getWindowCapabilities: () => ({ tray: true, notifications: true, largeTextByDefault: options.largeTextByDefault }),
     codexRemote: options.codexRemote,
     packageSite: options.site ?? 'xm',
     extensionService: { setRepositoryContext: vi.fn() },
@@ -75,6 +77,11 @@ function createFixture(options: {
     systemService: {
       readStoredConfig: () => stored,
       updateStoredConfig,
+      setClaudeWriteBoundary: vi.fn(async (enabled: boolean, backup?: () => void) => {
+        backup?.()
+        stored = { ...stored, claudeWritesInsideProject: enabled }
+        return { enabled, applied: 'written' }
+      }),
       setClaudeCommitAttribution: vi.fn(async (hidden: boolean, backup?: () => void) => {
         backup?.()
         stored = { ...stored, claudeHidesCommitAttribution: hidden }
@@ -98,6 +105,91 @@ function createFixture(options: {
 }
 
 describe('settings domain', () => {
+  it.each([true, false])('resets the text size to the system default (%s) without touching acceleration', async (largeTextByDefault) => {
+    const f = createFixture({ largeTextByDefault, stored: { hardwareAcceleration: false, uiScale: '125', largeText: !largeTextByDefault } })
+    const input = { resetTextSize: true, reduceMotion: false } as const
+    await expect(f.service.updateSettings(input)).resolves.toMatchObject({
+      ok: true, data: { settings: { hardwareAcceleration: false, largeText: largeTextByDefault }, pendingRestart: [] },
+    })
+    const update = { version: 2, uiScale: 'auto', largeText: largeTextByDefault, followSystemTextSize: true, reducedMotion: false }
+    expect(f.updateStoredConfig).toHaveBeenCalledExactlyOnceWith(update)
+    expect(f.hostOptions.onSettingsChanged).toHaveBeenCalledExactlyOnceWith(update)
+  })
+
+  it('keeps mixed legacy notification preferences until their own row is changed', async () => {
+    const f = createFixture()
+    for (const kind of ['cliTurn', 'balance', 'cliUpdate', 'cliTrouble']) await f.platform.setNotificationPreference(kind, false)
+    f.platform.setNotificationPreference.mockClear()
+    const partialNotifications = ['notifyTaskAttention', 'notifyLowBalance', 'notifyInstallResults']
+    await expect(f.service.getSettings()).resolves.toMatchObject({ data: { partialNotifications } })
+    for (const input of [{ desktopNotifications: false }, { desktopNotifications: true }, { reduceMotion: true }]) {
+      await expect(f.service.updateSettings(input)).resolves.toMatchObject({ ok: true, data: { partialNotifications } })
+    }
+    expect(f.platform.setNotificationPreference).not.toHaveBeenCalled()
+    await expect(f.service.updateSettings({ notifyLowBalance: true })).resolves.toMatchObject({
+      data: { settings: { notifyLowBalance: true }, partialNotifications: ['notifyTaskAttention', 'notifyInstallResults'] },
+    })
+    expect(f.platform.setNotificationPreference.mock.calls).toEqual([['balance', true], ['spend', true]])
+    await expect(f.service.updateSettings({ notifyTaskAttention: false })).resolves.toMatchObject({
+      data: { settings: { notifyTaskAttention: false }, partialNotifications: ['notifyInstallResults'] },
+    })
+    expect(f.platform.getState().preferences.notifications).toMatchObject({ cliTurn: false, task: false, cliUpdate: false, cliTrouble: false })
+  })
+
+  it('reads the old project write boundary and uses the backed-up Claude toggle for both choices', async () => {
+    const f = createFixture({ stored: { claudeWritesInsideProject: true } })
+    await expect(f.service.getSettings()).resolves.toMatchObject({ data: { settings: { claudeWritesInsideProject: true } } })
+    await expect(f.service.updateSettings({ claudeWritesInsideProject: false })).resolves.toMatchObject({
+      ok: true, data: { settings: { claudeWritesInsideProject: false } },
+    })
+    expect(f.hostOptions.backupStore.create).toHaveBeenCalledExactlyOnceWith('claude', 'pre-save', undefined, null)
+    expect(f.updateStoredConfig).not.toHaveBeenCalled()
+    expect(f.environment.systemService.setClaudeCommitAttribution).not.toHaveBeenCalled()
+    f.hostOptions.backupStore.create.mockImplementation(() => { throw new Error('disk') })
+    await expect(f.service.updateSettings({ claudeWritesInsideProject: true })).resolves.toMatchObject({
+      ok: false, error: { customerMessage: '备份 Claude Code 配置失败，设置未修改' },
+    })
+    await expect(f.service.getSettings()).resolves.toMatchObject({ data: { settings: { claudeWritesInsideProject: false } } })
+    const unavailable = createFixture({ service: { setClaudeWriteBoundary: undefined } })
+    await expect(unavailable.service.getSettings()).resolves.toMatchObject({ data: { unavailable: expect.arrayContaining(['claudeWritesInsideProject']) } })
+    await expect(unavailable.service.updateSettings({ claudeWritesInsideProject: true })).resolves.toMatchObject({ ok: false })
+  })
+
+  it.each([
+    ['written', 'enabled'],
+    ['unchanged', 'enabled'],
+    ['kept', 'personal-disabled'],
+    ['later', 'later'],
+  ] as const)('keeps the write preference separate from its status after %s and on the next visit', async (applied, status) => {
+    let enabled = false
+    const inspect = vi.fn(() => enabled ? status : 'disabled' as const)
+    const f = createFixture({ service: {
+      inspectClaudeWriteBoundary: inspect,
+      setClaudeWriteBoundary: async (next) => {
+        enabled = next
+        await f.updateStoredConfig({ version: 2, claudeWritesInsideProject: next })
+        return { enabled, applied }
+      },
+    } })
+    const expected = { settings: { claudeWritesInsideProject: true }, claudeWriteBoundary: status }
+    await expect(f.service.updateSettings({ claudeWritesInsideProject: true })).resolves.toMatchObject({ ok: true, data: expected })
+    expect(f.events).toHaveBeenLastCalledWith(expect.objectContaining({ snapshot: expect.objectContaining({ claudeWriteBoundary: status }) }))
+    await expect(f.service.getSettings()).resolves.toMatchObject({ ok: true, data: expected })
+    inspect.mockReturnValue('later')
+    await expect(f.service.getSettings()).resolves.toMatchObject({ data: { ...expected, claudeWriteBoundary: 'later' } })
+  })
+
+  it('accepts a text reset but rejects ambiguous or untrusted settings', () => {
+    const parse = settingsDomain.methods.updateSettings.input
+    expect(parse({ resetTextSize: true, theme: 'system' })).toEqual({ resetTextSize: true, theme: 'system' })
+    expect(parse({ claudeWritesInsideProject: false })).toEqual({ claudeWritesInsideProject: false })
+    for (const input of [
+      { resetTextSize: false }, { resetTextSize: 1 }, { resetTextSize: true, scale: '100' },
+      { resetTextSize: true, largeText: false }, { resetTextSize: true, problemReportingNoticeShown: true },
+      { partialNotifications: [] }, { claudeWritesInsideProject: 1 }, { claudeWriteBoundary: 'enabled' },
+    ]) expect(() => parse(input)).toThrow()
+  })
+
   it.each([
     ['win32', '右下角图标'],
     ['darwin', '顶部菜单栏图标'],

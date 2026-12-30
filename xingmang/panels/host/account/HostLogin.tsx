@@ -7,11 +7,13 @@ import type { HostUiState } from '../host-state'
 import { useLoginNetworkDialog } from './LoginNetworkDialog'
 import { createLoginActions, describeFailure } from './login-actions'
 
+export type LeftRelogin = 'switch-account' | 'forgot-password' | 'code'
+
 export interface HostLoginProps {
   readonly bridge: XingmangUiBridgeApi
   readonly host: HostUiState
-  /** 从“登录已过期”过来的：接着输验证码，或者直接找回密码。 */
-  readonly startAt?: 'code' | 'forgot-password'
+  /** 从“登录已过期”过来的，按客户最后一次选择打开。 */
+  readonly startAt?: LeftRelogin
   /** 登录着别的账号时来登这一个；空的是要加一个新账号。不给就是照上次那个账号填。 */
   readonly signInAs?: string
   /** 登录着别的账号时才有：不登了，回到那个账号。 */
@@ -46,6 +48,8 @@ async function readLoginStart({ account }: XingmangUiBridgeApi, { capabilities, 
   const refused = saved && !saved.ok && saved.error.actionHint === 'restart-app' ? describeFailure(saved.error, 'pwd').error : null
   // 存着的密码是给存着的那个账号的，过期的是另一个账号时不能用。
   const useSaved = Boolean(remembered?.ok && remembered.data.hasStoredCredential && identifier && (loginHint === null || loginHint === identifier))
+  // 取消验证后的会话通知可能还在路上。只有没指定入口时才续上未完成的验证。
+  const entry = startAt ?? (pendingTwoFactor ? 'code' : undefined)
   return {
     savedAccounts,
     initialState: {
@@ -54,10 +58,17 @@ async function readLoginStart({ account }: XingmangUiBridgeApi, { capabilities, 
       showSavedAccounts: savedAccounts.length > 0,
       rememberPassword: capabilities?.supportsRememberLogin ?? false,
       error: refused ?? (loginMessage ? { message: loginMessage, highlightBox: false } : null),
-      ...(startAt === 'forgot-password' ? { step: 'fp' as const, error: null } : {}),
-      ...(pendingTwoFactor || startAt === 'code' ? { step: 'code' as const, error: null, codePurpose: '2fa' as const, initialFocus: 'c6' as const } : {}),
+      ...(entry === 'forgot-password' ? { step: 'fp' as const, error: null } : {}),
+      ...(entry === 'code' ? { step: 'code' as const, error: null, codePurpose: '2fa' as const, initialFocus: 'c6' as const } : {}),
     },
   }
+}
+
+/** 在草稿确认框取消和从验证码页返回，都要释放主进程里未完成的登录。 */
+export function cancelLoginCode(bridge: XingmangUiBridgeApi, onNotify: HostLoginProps['onNotify']): void {
+  void bridge.account.cancelTwoFactorLogin()
+    .then((result) => { if (result.ok && result.data.customerMessage) onNotify(result.data.customerMessage) })
+    .catch(() => undefined)
 }
 
 export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedIn, onNotify, onOpenLink, onRestartApp }: HostLoginProps) {
@@ -80,11 +91,8 @@ export function HostLogin({ bridge, host, startAt, signInAs, returnTo, onSignedI
     }
   }, [opened])
 
-  // 主进程还留着输到一半的登录，不放掉的话要等它自己过期。
   function leaveTwoFactor(): void {
-    void bridge.account.cancelTwoFactorLogin()
-      .then((result) => { if (result.ok && result.data.customerMessage) onNotify(result.data.customerMessage) })
-      .catch(() => undefined)
+    cancelLoginCode(bridge, onNotify)
   }
 
   if (!start) return null

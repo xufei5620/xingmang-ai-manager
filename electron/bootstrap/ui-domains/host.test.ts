@@ -321,6 +321,21 @@ describe('1.0 UI domains host', () => {
     expect(fixture.frame.send).not.toHaveBeenCalled()
   })
 
+  it('passes a ready media folder only to the current account outside transitions', () => {
+    const folderReady = vi.fn()
+    const f = createFixture({ extra: (runtime) => ({ ...runtime, folderReady }) })
+    const notify = () => f.environment().mediaFolderReady?.(exampleLease().userId)
+    f.environment().mediaFolderReady?.(exampleLease().userId + 1)
+    expect(folderReady).not.toHaveBeenCalled()
+    notify()
+    expect(folderReady).toHaveBeenCalledOnce()
+    f.beginSwitch()
+    notify()
+    f.host.dispose()
+    notify()
+    expect(folderReady).toHaveBeenCalledOnce()
+  })
+
   it('tells domains whether the person changed', () => {
     const accountChanged = vi.fn()
     const fixture = createFixture({ extra: (runtime) => ({ ...runtime, accountChanged }) })

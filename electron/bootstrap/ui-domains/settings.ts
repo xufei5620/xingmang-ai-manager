@@ -22,7 +22,7 @@ import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 type NotificationSetting = Extract<UiSettingKey, `notify${string}`>
 
-/** 界面上一项对着系统通知里的几类。读的时候全开才算开，改的时候一起改。 */
+/** 只有点了这一行才一起改。组内状态不同的另在快照里标明。 */
 const notificationKinds: Readonly<Record<NotificationSetting, readonly PlatformNotificationKind[]>> = {
   notifyTaskAttention: ['task', 'cliTurn'],
   notifyTaskInterrupted: ['cliTrouble'],
@@ -54,11 +54,12 @@ const settingNames: Readonly<Record<UiSettingKey, string>> = {
   route: '线路',
   remindRestart: '切换线路后提醒重启工具',
   downloadSource: '下载源',
+  claudeWritesInsideProject: '只在项目文件夹内写入',
   omitAiSignature: '提交代码时不添加 AI 署名',
   autoUpdateTools: '命令行工具始终安装最新版本',
   sendErrorReports: '自动发送错误报告',
   shareUsageStatistics: '匿名使用统计',
-  checkUpdatesOnStart: '启动时检查更新',
+  checkUpdatesOnStart: '启动时检查新版本',
   downloadUpdatesAutomatically: '自动下载更新',
 }
 const settingKeys = Object.keys(settingNames) as readonly UiSettingKey[]
@@ -117,6 +118,7 @@ export function buildUiSettings(stored: AppSettings, platform: PlatformSystemSta
     route: routeByEndpoint[stored.relayEndpointIds?.[site] ?? 'auto'],
     remindRestart: stored.toolRouteRestartHints !== false,
     downloadSource: sourceByPolicy[stored.mirrorPolicy ?? 'auto'],
+    claudeWritesInsideProject: stored.claudeWritesInsideProject === true,
     omitAiSignature: stored.claudeHidesCommitAttribution === true,
     autoUpdateTools: stored.alwaysInstallLatestCli === true,
     sendErrorReports: stored.crashReporting !== false,
@@ -127,11 +129,12 @@ export function buildUiSettings(stored: AppSettings, platform: PlatformSystemSta
 }
 
 /** 界面要改的那几项里，存在软件自己设置文件里的一部分。一项都没有回 null。 */
-export function buildStoredUpdate(input: UiUpdateSettingsInput, site: 'solov' | 'solov-api'): AppSettingsUpdate | null {
+export function buildStoredUpdate(input: UiUpdateSettingsInput, site: 'solov' | 'solov-api', largeTextByDefault = false): AppSettingsUpdate | null {
   const update: AppSettingsUpdate = {
     version: 2,
     ...(input.scale !== undefined ? { uiScale: input.scale } : {}),
     ...(input.largeText !== undefined ? { largeText: input.largeText } : {}),
+    ...(input.resetTextSize ? { uiScale: 'auto' as const, largeText: largeTextByDefault, followSystemTextSize: true as const } : {}),
     ...(input.reduceMotion !== undefined ? { reducedMotion: input.reduceMotion } : {}),
     ...(input.hardwareAcceleration !== undefined ? { hardwareAcceleration: input.hardwareAcceleration } : {}),
     ...(input.closeBehavior !== undefined ? { closeBehavior: input.closeBehavior === 'background' ? 'tray' as const : input.closeBehavior } : {}),
@@ -188,11 +191,14 @@ export function createSettingsRuntime(
     const stored = systemService.readStoredConfig()
     const platform = readPlatformState()
     const settings = buildUiSettings(stored, platform, site)
+    const partialNotifications = notificationSettings.filter((key) =>
+      !settings[key] && notificationKinds[key].some((kind) => platform?.preferences.notifications?.[kind] !== false))
     const unavailable: UiSettingKey[] = []
     if (stored.settingsUnavailable) unavailable.push('sendErrorReports')
     if (!platform?.startup.supported) unavailable.push('launchAtLogin')
     if (!platform) unavailable.push('theme', 'highContrast', 'shareUsageStatistics', ...notificationSettings)
     if (!systemService.setClaudeCommitAttribution) unavailable.push('omitAiSignature')
+    if (!systemService.setClaudeWriteBoundary) unavailable.push('claudeWritesInsideProject')
     const pendingRestart: UiSettingKey[] = []
     if (settings.hardwareAcceleration !== hardwareAccelerationAtStart) pendingRestart.push('hardwareAcceleration')
     if ((stored.relayEndpointIds?.[site] ?? 'auto') !== (stored.activeRelayEndpointIds?.[site] ?? 'auto')) pendingRestart.push('route')
@@ -201,6 +207,8 @@ export function createSettingsRuntime(
     })
     return {
       settings,
+      claudeWriteBoundary: systemService.inspectClaudeWriteBoundary?.() ?? 'unknown',
+      partialNotifications,
       problemReportingNoticeShown: !stored.settingsUnavailable && stored.problemReportingNoticeShown === true,
       unavailable,
       pendingRestart,
@@ -243,10 +251,11 @@ export function createSettingsRuntime(
   }
 
   /** 真要改 Claude Code 的配置才备份；备份不成就不改。 */
-  async function changeCommitAttribution(hidden: boolean): Promise<void> {
-    if (!systemService.setClaudeCommitAttribution) throw new SettingsError('SAVE_FAILED', `${nameSettings(['omitAiSignature'])}暂不可用`)
+  async function changeClaudeSetting(key: 'omitAiSignature' | 'claudeWritesInsideProject', enabled: boolean): Promise<void> {
+    const apply = key === 'omitAiSignature' ? systemService.setClaudeCommitAttribution : systemService.setClaudeWriteBoundary
+    if (!apply) throw new SettingsError('SAVE_FAILED', `${nameSettings([key])}暂不可用`)
     const context = await readCurrentBackupAccountContext(hostOptions, environment.accountClient)
-    await systemService.setClaudeCommitAttribution(hidden, () => {
+    await apply(enabled, () => {
       try {
         hostOptions.backupStore.create('claude', 'pre-save', undefined, context)
       } catch {
@@ -303,10 +312,11 @@ export function createSettingsRuntime(
           if (!snapshot.problemReportingNoticeShown) throw new SettingsError('SAVE_FAILED', '告知记录保存失败，请重试')
           return snapshot
         }
-        const update = buildStoredUpdate(input, site)
+        const update = buildStoredUpdate(input, site, input.resetTextSize && hostOptions.getWindowCapabilities?.().largeTextByDefault)
         if (update) await save(update)
         await changePlatform(input)
-        if (input.omitAiSignature !== undefined) await changeCommitAttribution(input.omitAiSignature)
+        if (input.claudeWritesInsideProject !== undefined) await changeClaudeSetting('claudeWritesInsideProject', input.claudeWritesInsideProject)
+        if (input.omitAiSignature !== undefined) await changeClaudeSetting('omitAiSignature', input.omitAiSignature)
         const snapshot = buildSnapshot()
         for (const key of ['sendErrorReports', 'shareUsageStatistics'] as const) {
           if (input[key] !== undefined && (snapshot.unavailable.includes(key) || snapshot.settings[key] !== input[key])) {
