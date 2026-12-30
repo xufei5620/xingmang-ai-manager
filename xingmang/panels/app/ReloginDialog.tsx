@@ -5,7 +5,7 @@ import { Dialog } from '../ui/Dialog'
 import { Field } from '../ui/Field'
 import { ProblemCode } from '../ui/ProblemCode'
 
-interface ReloginDialogProps {
+type ReloginDialogProps = {
   name: string
   avatarUrl?: string
   accountLabel: string
@@ -17,18 +17,21 @@ interface ReloginDialogProps {
   /** 跟在那句错误后面的按钮。 */
   errorAction?: { readonly label: string; onSelect(): void }
   busy?: boolean
-  onSubmit(password: string): void
-  onForgotPassword(): void
-  onSwitchAccount(): void
-}
+  onSubmit(value: string): void
+} & (
+  | { onForgotPassword(): void; onSwitchAccount(): void }
+  | { verifying: boolean; onBackToUpdate(): void }
+)
 
-/** 没有关闭按钮，也不能按 Esc：不重新登录什么都用不了，出路是登录或切换账号。 */
-export function ReloginDialog({ name, avatarUrl, accountLabel, draftNotice, error, problemCode, highlightBox, errorAction, busy, onSubmit, onForgotPassword, onSwitchAccount, children }: ReloginDialogProps) {
-  const [password, setPassword] = useState('')
+/** 普通重登不能关。由更新框打开时，只能回到更新框。 */
+export function ReloginDialog(props: ReloginDialogProps) {
+  const { name, avatarUrl, accountLabel, draftNotice, error, problemCode, highlightBox, errorAction, busy, onSubmit, children } = props
+  const verifying = 'verifying' in props && props.verifying
+  const [value, setValue] = useState('')
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (password && !busy) onSubmit(password)
+    if (value && !busy) onSubmit(value)
   }
 
   return (
@@ -36,16 +39,16 @@ export function ReloginDialog({ name, avatarUrl, accountLabel, draftNotice, erro
       <form onSubmit={submit}>
         <div className="xm-relogin-account">
           <Avatar name={name} imageUrl={avatarUrl} size={46} />
-          <div><h2>登录已过期</h2><span>{accountLabel}</span></div>
+          <div><h2>{verifying ? '两步验证' : '登录已过期'}</h2><span>{accountLabel}</span></div>
         </div>
         <Field
           data-autofocus
-          password
+          password={!verifying}
           icon="lock"
-          label="密码"
-          autoComplete="current-password"
+          label={verifying ? '验证码或备用码' : '密码'}
+          autoComplete={verifying ? 'one-time-code' : 'current-password'}
           disabled={busy}
-          value={password}
+          value={value}
           feedback={error ? {
             kind: 'error',
             highlightBox,
@@ -55,12 +58,14 @@ export function ReloginDialog({ name, avatarUrl, accountLabel, draftNotice, erro
               <ProblemCode code={problemCode} />
             </>,
           } : undefined}
-          action={<button type="button" className="xm-link" disabled={busy} onClick={onForgotPassword}>忘记密码？</button>}
-          onValueChange={setPassword}
+          action={'onForgotPassword' in props && <button type="button" className="xm-link" disabled={busy} onClick={props.onForgotPassword}>忘记密码？</button>}
+          onValueChange={setValue}
         />
         <p>{draftNotice ?? '当前页面与未发送的内容会保留'}</p>
         <div className="xm-dialog-actions">
-          <Button disabled={busy} onClick={onSwitchAccount}>切换账号</Button>
+          {'onBackToUpdate' in props
+            ? <Button disabled={busy} onClick={props.onBackToUpdate}>返回更新</Button>
+            : <Button disabled={busy} onClick={props.onSwitchAccount}>切换账号</Button>}
           <Button variant="primary" type="submit" disabled={busy} aria-busy={busy || undefined}>{busy ? '正在登录' : '登录'}</Button>
         </div>
       </form>

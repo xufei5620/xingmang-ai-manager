@@ -16,6 +16,7 @@ interface RequiredUpdateProps {
   dark: boolean
   guard(leave: () => void): void
   saveBoards(): Promise<number>
+  renewSession?(onBack: () => void): ReactNode
   onSupport(): void
 }
 
@@ -75,12 +76,16 @@ export function RequiredUpdate(props: RequiredUpdateProps) {
   return <UpdatePrompt {...props} offer={offer} snapshot={snapshot} />
 }
 
-function UpdatePrompt({ appUpdate, updates, dark, guard, saveBoards, onSupport, offer, snapshot, children }: RequiredUpdateProps & { offer: Offer; snapshot: UiUpdateSnapshot }) {
+function UpdatePrompt({ appUpdate, updates, dark, guard, saveBoards, renewSession, onSupport, offer, snapshot, children }: RequiredUpdateProps & { offer: Offer; snapshot: UiUpdateSnapshot }) {
   useBlockEarlierDialogs()
   const { pending, run } = useSettingsAction()
   const [failure, setFailure] = useState<{ snapshot: UiUpdateSnapshot; state: RequiredUpdateState }>()
   const [asking, setAsking] = useState<UiUpdateSnapshot>()
+  const [renewal, setRenewal] = useState<{ snapshot: UiUpdateSnapshot; count: number; open: boolean }>()
   const lifetime = useLatestRequest()
+  // 续得上也不能沿用之前的重启确认。用新会话再核一次草稿、画布和要安装的版本。
+  const login = renewSession && renewal?.snapshot === snapshot ? renewal : undefined
+  if (renewal && !login) setRenewal(undefined)
 
   async function start(step: 'download' | 'install', current = lifetime.capture()) {
     // “开始了”不等于已重启。系统询问里选择等待后没有新事件，按钮要能再点。
@@ -93,6 +98,10 @@ function UpdatePrompt({ appUpdate, updates, dark, guard, saveBoards, onSupport, 
         failedStep = 'save'
         const count = await saveBoards()
         if (!active()) return { ok: true }
+        if (count > 0 && renewSession) {
+          setRenewal({ snapshot, count, open: false })
+          return { ok: true }
+        }
         if (count > 0) return { ok: false, message: `有 ${count} 个画布还没存上，已暂停更新。请检查硬盘空间和素材文件夹后重试。` }
         failedStep = 'install'
       }
@@ -122,8 +131,10 @@ function UpdatePrompt({ appUpdate, updates, dark, guard, saveBoards, onSupport, 
       needsSystemInstaller={snapshot.needsSystemInstaller}
       onDownload={() => void start('download')}
       onRestart={() => snapshot.installNote ? setAsking(snapshot) : restart()}
+      renewal={login && { count: login.count, onLogin: () => setRenewal({ ...login, open: true }) }}
       onSupport={onSupport}
     >
+      {login?.open && renewSession?.(() => setRenewal({ ...login, open: false }))}
       {asking === snapshot && snapshot.installNote && (
         <RestartNoteDialog version={offer.version} note={snapshot.installNote} onRestart={restart} onClose={() => setAsking(undefined)} />
       )}
