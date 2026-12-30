@@ -326,11 +326,14 @@ export function createBillingPayments(options: BillingPaymentsOptions) {
       if (target) followingOrders.set(target.payment.tradeNo, target)
     }
     if (followingOrders.size && !review) return
-    const fresh = payments.filter(({ createdAt, receipt, acknowledged }) =>
-      (receipt && !acknowledged) || now() - Date.parse(createdAt) < storedPaymentLifetimeMs)
-    if (fresh.length !== payments.length) void updateStore(lease, current => current.filter(({ tradeNo }) => fresh.some(item => item.tradeNo === tradeNo)))
+    const cutoff = now() - storedPaymentLifetimeMs
+    function keep({ createdAt, receipt, acknowledged }: StoredPayment) {
+      return receipt !== 'success' || !acknowledged || Date.parse(createdAt) > cutoff
+    }
+    const retained = payments.filter(keep)
+    if (retained.length !== payments.length) void updateStore(lease, current => current.filter(keep))
     const targets: Tracked[] = []
-    for (const { receipt, confirmation, ...payment } of fresh) {
+    for (const { receipt, confirmation, ...payment } of retained) {
       const known = followingOrders.get(payment.tradeNo)
       if (known) {
         // 同一单的未读收款不能因为内存里还有付款入口就被跳过。撤掉旧跟踪，让在途的旧查询失效。

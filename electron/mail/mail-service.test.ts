@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createFakeMailbox, encodeWord } from './mailbox-server.test-support'
 import { buildMailMessages } from './mail-notices'
 import {
@@ -1591,6 +1591,20 @@ describe('every day at the same time', () => {
     expect(bench.model.calls).toHaveLength(2)
   })
 
+  it('includes the whole interval on the next daily run after moving west without resubmitting old mail', async () => {
+    // 北京早八点和纽约次日早八点相隔 37 小时。用同一个时区下的绝对时间模拟，不改系统设置。
+    const next = new Date(2026, 11, 25, 8)
+    const bench = await createConnected(1, { now: new Date(next.getTime() - 37 * HOUR) })
+    await bench.accept()
+    await bench.service.dispose()
+    bench.servers.qq.options.mails.push(mailFrom(2, new Date(next.getTime() - 36 * HOUR)), mailFrom(3, new Date(next.getTime() - HOUR)))
+    const reopened = await createMailBench({ disk: bench.disk, servers: bench.servers, now: next })
+    await reopened.advance(60_000)
+    expect((await reopened.latest()).items.map(({ subject }) => subject)).toEqual(['茶杯 3', '茶杯 2'])
+    await reopened.runNow()
+    expect(reopened.model.calls.map(({ mails }) => mails.map(({ subject }) => subject))).toEqual([['茶杯 3', '茶杯 2']])
+  })
+
   it('makes up for one missed day only, and says when', async () => {
     const bench = await createConnected()
     await bench.accept()
@@ -2014,6 +2028,52 @@ describe('reminders', () => {
     await bench.advance(3 * DAY)
     expect(bench.notices).toHaveLength(1)
     expect([...bench.disk.files.keys()].filter((name) => name.endsWith('reminders'))).toEqual([])
+  })
+
+  it.each([false, true])('protects reminders during a temporary date jump even without the report, restart: %s', async (restart) => {
+    const { bench, ref } = await createWithDeadline()
+    unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'reminder', on: true } }))
+    bench.servers.qq.options.mails = []
+    await bench.advance(8 * DAY)
+    expect(codeOf(await bench.service.getReport({ reportId: ref.reportId }))).toBe('REPORT_NOT_FOUND')
+    const future = new Date(2030, 0, 1, 12)
+    if (restart) await bench.service.dispose()
+    const current = restart ? await createMailBench({ disk: bench.disk, servers: bench.servers, now: future }) : bench
+    current.clock = future
+    current.service.wake()
+    current.service.resumed()
+    await current.settle()
+    expect(current.notices).toEqual([])
+    expect([...current.disk.files.keys()].some((name) => name.endsWith('/reminders'))).toBe(true)
+    await current.service.dispose()
+    const corrected = await createMailBench({ disk: bench.disk, servers: bench.servers, now: new Date(2027, 0, 1, 9) })
+    corrected.service.wake()
+    await corrected.settle()
+    expect(corrected.notices).toEqual([{ reminderId: ref.mailId, dueDate: '2027-01-02' }])
+  })
+
+  it('waits for a stable heartbeat before expiring reminders after a large jump', async () => {
+    const { bench, ref } = await createWithDeadline()
+    unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'reminder', on: true } }))
+    const timer = vi.spyOn(performance, 'now').mockReturnValue(0)
+    try {
+      bench.clock = new Date(2030, 0, 1)
+      bench.service.wake()
+      await bench.settle()
+      timer.mockReturnValue(300_000)
+      bench.clock = new Date(2031, 0, 1)
+      bench.service.wake()
+      await bench.settle()
+      const kept = () => [...bench.disk.files.keys()].some((name) => name.endsWith('/reminders'))
+      expect(kept()).toBe(true)
+      timer.mockReturnValue(600_000)
+      bench.service.wake()
+      await bench.settle()
+      expect(kept()).toBe(false)
+      expect(bench.notices).toEqual([])
+    } finally {
+      timer.mockRestore()
+    }
   })
 
   it('catches up on the last day but not after it', async () => {

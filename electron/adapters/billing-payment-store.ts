@@ -10,7 +10,7 @@ import {
 const label = '付款确认记录'
 const maximumBytes = 32 * 1024
 export const maximumStoredPayments = 20
-/** 过了这么久还没结果的，客户在订单里看，不再每次开机都去问。 */
+/** 只清理已看过的成功回执。关掉提醒或过了几天，都不能证明一笔付款已经有了结果。 */
 export const storedPaymentLifetimeMs = 3 * 24 * 60 * 60 * 1_000
 
 /** 一笔还没有结果的付款。只记查结果和给客户看要用的，不记付款地址、表单和任何凭据。 */

@@ -2936,7 +2936,15 @@ describe('teamwork conversation with the customer', () => {
     const { teamworkId } = await start(world)
     await until(world, ({ status }) => status === 'completed')
     clock += 40 * 24 * 60 * 60 * 1000
-    await world.rollback.recorder.prune()
+    const timer = vi.spyOn(performance, 'now').mockReturnValue(0)
+    try {
+      await world.rollback.recorder.prune()
+      expect(await world.rollback.domain.getTaskSnapshot({ taskId: teamworkId })).toMatchObject({ ok: true })
+      timer.mockReturnValue(300_000)
+      await world.rollback.recorder.prune()
+    } finally {
+      timer.mockRestore()
+    }
     expect(await world.rollback.domain.getTaskSnapshot({ taskId: teamworkId })).toMatchObject({ ok: false })
     unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'second', text: '再改一下' }))
     await until(world, ({ status }) => status === 'completed' && rounds(world, 'work').length === 2)

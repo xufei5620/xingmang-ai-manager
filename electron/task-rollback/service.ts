@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { cleanupRecheckMs, createCleanupClock } from '../cleanup-clock'
 import {
   TASK_ROLLBACK_COMMAND_UNTRACKED_NOTICE,
   TASK_ROLLBACK_LIMITS,
@@ -177,7 +178,8 @@ export interface TaskChangeRecorder {
   setMayStillWrite(taskId: string, value: boolean): void
   recordReview(taskId: string, review: TaskReviewRecord): Promise<void>
   handleAccountChange(): void
-  prune(): Promise<void>
+  /** 日期还不能确认时，返回下次复核要等的毫秒数。 */
+  prune(): Promise<number | undefined>
 }
 
 export interface TaskRollbackService {
@@ -358,6 +360,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   const limits = options.limits ?? TASK_ROLLBACK_LIMITS
   const store = createTaskStore(options.rootDirectory, limits)
   const now = options.now ?? (() => new Date())
+  const canPrune = createCleanupClock()
   const owners = new Map<string, Map<string, StoredTask>>()
   /** 这次打开以后开始、还没做完的。只有它们的副本不许清。 */
   const running = new Set<string>()
@@ -1202,11 +1205,14 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     },
 
     prune: () => enqueue(async () => {
-      const removed = await store.prune(now(), isProtected)
+      const moment = now()
+      if (!canPrune(moment.getTime())) return cleanupRecheckMs
+      const removed = await store.prune(moment, isProtected)
       for (const key of removed) {
         const [owner, taskId] = key.split('/')
         if (owner && taskId) owners.get(owner)?.delete(taskId)
       }
+      return undefined
     }),
   }
 

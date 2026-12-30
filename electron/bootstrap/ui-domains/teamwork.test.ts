@@ -258,9 +258,33 @@ describe('teamwork domain', () => {
     const longAgo = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000)
     fs.utimesSync(path.join(old, 'task.json'), longAgo, longAgo)
     fs.utimesSync(old, longAgo, longAgo)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
     const f = fixture(() => undefined)
-    await until(() => expect(fs.existsSync(old)).toBe(false))
-    f.rollback.dispose?.()
+    try {
+      await vi.advanceTimersByTimeAsync(299_999)
+      // 等首次清理出队，防止只验到文件操作还没结束。
+      await f.rollback.service.listTasks()
+      expect(fs.existsSync(old)).toBe(true)
+      await vi.advanceTimersByTimeAsync(1)
+      await until(() => expect(fs.existsSync(old)).toBe(false))
+    } finally {
+      f.rollback.dispose?.()
+      f.teamwork.dispose?.()
+      vi.useRealTimers()
+    }
+  })
+
+  it('cancels the pending cleanup check when the runtime is disposed', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    const f = fixture(() => undefined)
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      f.rollback.dispose?.()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      f.teamwork.dispose?.()
+      vi.useRealTimers()
+    }
   })
 
   it('is not there without the chat service', () => {

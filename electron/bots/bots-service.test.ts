@@ -1054,6 +1054,7 @@ describe('stopping', () => {
     expect(unwrap(await service.pause({ companionId })).state).toBe('running')
     expect(unwrap(await service.stopRun({ companionId })).state).toBe('paused')
     expect(kit.requests[0]?.signal.aborted).toBe(true)
+    expect(kit.clock.timerCount()).toBe(0)
     release(planFor(['合同', [1]]))
     await settle()
     expect(unwrap(await service.getCompanion({ companionId }))).toMatchObject({ state: 'paused', result: null, currentRun: { outcome: 'stopped' } })
@@ -1063,6 +1064,7 @@ describe('stopping', () => {
     const { companionId, release } = await waiting()
     kit.signIn('8')
     expect(kit.requests[0]?.signal.aborted).toBe(true)
+    expect(kit.clock.timerCount()).toBe(0)
     expect(unwrap(await service.getOverview()).companions).toEqual([])
     expect(await service.getCompanion({ companionId })).toMatchObject({ ok: false, error: { code: 'COMPANION_NOT_FOUND' } })
     kit.signIn('7')
@@ -1100,6 +1102,41 @@ describe('stopping', () => {
     await kit.clock.advance(61 * 60_000)
     expect((await until(read(companionId), ({ state }) => state === 'stopped')).stopReason).toBe('ran-too-long')
     expect(kit.requests[0]?.signal.aborted).toBe(true)
+  })
+
+  it('keeps the same request and schedule when the computer sleeps for over an hour', async () => {
+    const { companionId, release } = await waiting()
+    unwrap(await service.updateSettings({ companionId, scheduleEnabled: true, schedule: { frequency: 'daily', time: '16:00' } }))
+    await kit.clock.advance(20 * 60_000)
+    kit.clock.elapseWithoutTimers(2 * 3_600_000)
+    service.resumed()
+    await kit.clock.advance(0)
+    expect(kit.requests[0]?.signal.aborted).toBe(false)
+    release(planFor())
+    const done = await until(read(companionId), ({ state }) => state !== 'running')
+    expect(done).toMatchObject({ state: 'idle', stopReason: null, nextRunAt: expect.any(String), currentRun: { outcome: 'completed' } })
+    expect(kit.requests).toHaveLength(1)
+    expect(kit.clock.timerCount()).toBe(1)
+  })
+
+  it.each([
+    { order: 'timer first', asleep: 2 * 3_600_000 },
+    { order: 'resume first', asleep: 25_000 },
+  ])('preserves the last five seconds of awake time on wake with $order', async ({ order, asleep }) => {
+    const { companionId } = await waiting()
+    // 第一次检查晚了十秒，此后每隔十五秒检查，睡前还剩五秒。
+    kit.clock.elapseWithoutTimers(25_000)
+    await kit.clock.advance(3_600_000 - 25_000 - 5_000)
+    kit.clock.elapseWithoutTimers(asleep)
+    if (order === 'resume first') service.resumed()
+    await kit.clock.advance(0)
+    if (order === 'timer first') service.resumed()
+    await kit.clock.advance(4_999)
+    expect(kit.requests[0]?.signal.aborted).toBe(false)
+    await kit.clock.advance(1)
+    expect(kit.requests[0]?.signal.aborted).toBe(true)
+    expect((await until(read(companionId), ({ state }) => state === 'stopped')).stopReason).toBe('ran-too-long')
+    expect(kit.clock.timerCount()).toBe(0)
   })
 
   it('removes, can undo, and forgets for good a minute later', async () => {

@@ -1002,11 +1002,60 @@ describe('after a restart or an account switch', () => {
     expect(await create().domain.getTaskSnapshot({ taskId })).toMatchObject({ ok: false, error: { code: 'TASK_NOT_FOUND' } })
   })
 
+  it.each([false, true])('preserves the original through a temporary clock jump, restart: %s', async (restart) => {
+    const right = Date.now()
+    let wall = right
+    const now = () => new Date(wall)
+    const first = create({ now })
+    write('a.txt', 'original')
+    await begin(first)
+    await change(first, 'a.txt', 'changed')
+    await first.recorder.finishTask(taskId, 'completed')
+    const timer = vi.spyOn(performance, 'now').mockReturnValue(0)
+    await first.recorder.prune()
+    timer.mockReturnValue(300_000)
+    await first.recorder.prune()
+    wall += 40 * 86_400_000
+    const service = restart ? create({ now }) : first
+    await service.recorder.prune()
+    timer.mockReturnValue(599_999)
+    await service.recorder.prune()
+    wall = right + 300_000
+    timer.mockReturnValue(600_000)
+    await service.recorder.prune()
+    timer.mockRestore()
+    const reopened = create({ now })
+    expect(unwrap(await reopened.domain.listTasks()).items.map((item) => item.taskId)).toEqual([taskId])
+    await rollBack(reopened)
+    expect(read('a.txt')).toBe('original')
+  })
+
+  it('rechecks elapsed time after a second date change before removing expired backups', async () => {
+    const first = create()
+    await begin(first)
+    await first.recorder.finishTask(taskId, 'completed')
+    let wall = Date.now() + 40 * 86_400_000
+    const timer = vi.spyOn(performance, 'now').mockReturnValue(0)
+    const service = create({ now: () => new Date(wall) })
+    await service.recorder.prune()
+    wall += 15 * 86_400_000
+    timer.mockReturnValue(300_000)
+    await service.recorder.prune()
+    expect(unwrap(await service.domain.listTasks()).items).toHaveLength(1)
+    timer.mockReturnValue(600_000)
+    await service.recorder.prune()
+    expect(unwrap(await service.domain.listTasks()).items).toEqual([])
+    expect(fs.existsSync(path.join(base, 'data/task-rollback/xm-7', taskId))).toBe(false)
+  })
+
   it('removes records after thirty days but not those of a running task', async () => {
     const service = create({ now: () => new Date(Date.now() + 31 * 24 * 60 * 60 * 1000) })
     await begin(service)
     await begin(service, 'team-2')
     await service.recorder.finishTask('team-2', 'completed')
+    const timer = vi.spyOn(performance, 'now').mockReturnValue(0)
+    await service.recorder.prune()
+    timer.mockReturnValue(300_000)
     await service.recorder.prune()
     expect(unwrap(await service.domain.listTasks()).items.map((item) => item.taskId)).toEqual([taskId])
   })

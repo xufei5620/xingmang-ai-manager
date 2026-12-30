@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { localSlot, nextRunAt, type AutomationSchedule } from '../automations/schedule'
 import { createTaskScheduler, type DueTask, type DueTaskOutcome } from '../automations/scheduler'
 import type { UnattendedRateLimiter } from '../automations/unattended-rate-limiter'
+import { createCleanupClock } from '../cleanup-clock'
 import { realmOwnerKey, type RealmAccountOwner } from '../realm-account'
 import { uiErr, uiOk, type UiAccountLease, type UiActionHint, type UiResult } from '../ui-bridge/core/common'
 import {
@@ -100,6 +101,7 @@ interface Session {
   readonly cleanup: { reports: Set<string>; history: boolean; reminders: boolean }
   retentionDay: number
   clockJumpAt?: number
+  canClearReminders: (dateMs: number) => boolean
   readonly reports: Map<string, StoredReport>
   reminders: readonly StoredReminder[]
   reminded: readonly MailReminder[]
@@ -513,6 +515,9 @@ export function createMailService(options: MailServiceOptions): MailService {
     if (session.cleanup.history) session.history = imported
     else await writeHistory(session, imported)
     session.reminders = reminders.filter((item) => connected.has(item.mailboxId) && belongsToConnection(item))
+    // 提醒比汇报留得久，重开时可能只剩截止日，不能依赖汇报上的日期。
+    const earliest = session.reminders.reduce((day, { dueDate }) => Math.min(day, parseDayText(dueDate) ?? day), localDay(now()))
+    session.canClearReminders = createCleanupClock(earliest * DAY_MS)
     session.cleanup.reminders = session.reminders.length !== reminders.length
     await retryCleanup(session)
     for (const [reportId, report] of session.reports) session.reports.set(reportId, restoreHistory(report, session.history))
@@ -543,6 +548,7 @@ export function createMailService(options: MailServiceOptions): MailService {
     const session: Session = {
       lease, ownerKey, taskId: `mail:${ownerKey}`, controller: new AbortController(), store: options.createStore(owner, () => current === session), kept: restored, isProfileLost: false,
       cleanup: { reports: new Set(), history: false, reminders: false },
+      canClearReminders: createCleanupClock(),
       profile: defaultMailProfile, history: emptyMailHistory, retentionDay: localDay(now()), reports: new Map(), reminders: [], reminded: [], loading: null, isLoaded: false, isClosing: false, queue: Promise.resolve(), rulesVersion: 0, run: null,
       resumeAfter: skipMissed || expiredOwners.has(ownerKey) ? localSlot(now()) : null,
       mailboxControllers: new Map(), connecting: new Set(), reconnected: new Map(), requests: new Map(), started: new Map(), aiOptions: [], aiOptionsReadAt: null, readingOptions: null, lastAttemptAt: Number.NEGATIVE_INFINITY, isSwitchedOff: false,
@@ -1167,12 +1173,15 @@ export function createMailService(options: MailServiceOptions): MailService {
   async function remind(session: Session): Promise<void> {
     const moment = now()
     const today = localDay(moment)
+    if (!session.canClearReminders(today * DAY_MS)) return
     function isDue({ dueDate }: StoredReminder): boolean {
       const days = (parseDayText(dueDate) ?? 0) - today
       return days <= 0 || (days === 1 && moment.getHours() >= REMINDER_HOUR)
     }
     if (!session.reminders.some(isDue)) return
     const due = await change(session, async () => {
+      // 排队时系统可能刚好把日期校准了。
+      if (session.isClosing || localDay(now()) !== today) return []
       const found = session.reminders.filter(isDue)
       await writeReminders(session, session.reminders.filter((reminder) => !isDue(reminder)))
       return found
