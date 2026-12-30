@@ -111,7 +111,7 @@ function installFakeHost(testSettings) {
       confirmShown: async () => ok({ shown: true }),
       answer: async ({ choice }) => {
         calls.push(choice)
-        if (choice === 'cancel') window.emitClose({ type: 'resume-settings-draft' })
+        if (choice === 'cancel' && !window.deferResume) window.emitClose({ type: 'resume-settings-draft' })
         return ok({ accepted: true })
       },
     }
@@ -125,6 +125,7 @@ function installFakeHost(testSettings) {
         if (testSettings) window.profileReads++
         return ok(session.account)
       },
+      updateDisplayName: async ({ displayName }) => { calls.push(['rename', displayName]); return ok(null) },
       subscribe: (listener) => { accountListeners.add(listener); return () => accountListeners.delete(listener) },
       logout: async () => { calls.push('logout'); return ok(session) },
       listSavedAccounts: async () => ok([
@@ -223,6 +224,75 @@ export default function register({ check, open, visit }) {
     await name.fill('示例')
     assert.deepEqual(await report(), { boardCount: 0 })
     assert.deepEqual(await page.evaluate(() => window.calls), ['cancel'])
+  }, undefined, true)
+
+  checkHost('cancelling window close keeps Enter and Backspace off the nickname behind a pending question', async (page) => {
+    await goTo(page, '示例')
+    await page.getByRole('menuitem', { name: '设置' }).click()
+    const settings = page.getByRole('dialog', { name: '设置', exact: true })
+    await settings.getByRole('button', { name: '修改昵称' }).click()
+    const name = settings.getByRole('textbox', { name: '昵称' })
+    await name.fill('原来的昵称')
+    await settings.getByRole('button', { name: '关闭', exact: true }).click()
+    await question(page).waitFor()
+    await page.evaluate(() => window.emitClose({
+      type: 'close-asked', requestId: 'nested', runningTaskCount: 0, unsavedBoardCount: 0,
+      settingsDraftWarning: '昵称还没保存，退出后会丢失。',
+    }))
+    const close = page.getByRole('dialog', { name: '关闭窗口' })
+    await close.getByRole('button', { name: '继续编辑' }).click()
+    await close.waitFor({ state: 'detached' })
+    // 主进程的回复可以在关窗框卸载以后才到。
+    await page.evaluate(() => window.emitClose({ type: 'resume-settings-draft' }))
+    await page.keyboard.press('Backspace')
+    await page.keyboard.press('Enter')
+    assert.deepEqual(await page.evaluate(() => window.calls), ['cancel'])
+    assert.equal(await question(page).evaluate((dialog) => dialog.contains(document.activeElement)), true)
+    // 反向走过框里的按钮也不能落到设置页。Windows 这一层还多了窗口按钮。
+    for (let step = 0; step < 8; step++) {
+      await page.keyboard.press('Shift+Tab')
+      assert.notEqual(await page.evaluate(() => document.activeElement.closest('[role="dialog"]')?.getAttribute('aria-label')), '设置')
+    }
+    await keep(page)
+    assert.equal(await name.inputValue(), '原来的昵称')
+    await settings.getByRole('button', { name: '保存', exact: true }).click()
+    assert.deepEqual(await page.evaluate(() => window.calls), ['cancel', ['rename', '原来的昵称']])
+  }, () => { window.deferResume = true }, true)
+
+  checkHost('cancelling a native quit cannot reopen instructions behind the unsaved settings question', async (page) => {
+    await goTo(page, '示例')
+    await page.getByRole('menuitem', { name: '设置' }).click()
+    const settings = page.getByRole('dialog', { name: '设置', exact: true })
+    await settings.getByRole('button', { name: '对话偏好', exact: true }).click()
+    const edit = settings.getByRole('button', { name: '编辑' })
+    await edit.click()
+    const editor = page.getByRole('textbox', { name: '自定义指令' })
+    await editor.fill('保留原稿')
+    await page.keyboard.press('Escape')
+    await settings.getByRole('button', { name: '关闭', exact: true }).click()
+    await question(page).waitFor()
+    await page.evaluate(() => window.emitClose({ type: 'resume-settings-draft' }))
+    await page.keyboard.type('x')
+    assert.equal(await editor.count(), 0)
+    assert.equal(await question(page).evaluate((dialog) => dialog.contains(document.activeElement)), true)
+    await keep(page)
+    await edit.click()
+    assert.equal(await editor.inputValue(), '保留原稿')
+  }, undefined, true)
+
+  checkHost('the unsaved canvas hint names the actual close button with and without a settings draft', async (page) => {
+    const close = page.getByRole('dialog', { name: '关闭窗口' })
+    for (const [warning, label] of [[undefined, '取消'], ['昵称还没保存，退出后会丢失。', '继续编辑']]) {
+      await page.evaluate((settingsDraftWarning) => window.emitClose({
+        type: 'close-asked', requestId: settingsDraftWarning ? 'both' : 'canvas', runningTaskCount: 0,
+        unsavedBoardCount: 1, settingsDraftWarning,
+      }), warning)
+      const button = close.getByRole('button', { name: label, exact: true })
+      await button.waitFor()
+      assert.ok((await close.getByText(/有 1 个画布还没存上/).innerText()).includes(`点“${label}”`))
+      await button.click()
+      await close.waitFor({ state: 'detached' })
+    }
   }, undefined, true)
 
   checkHost('an unavailable close service cannot unmount settings and a later focus retries the draft report', async (page) => {

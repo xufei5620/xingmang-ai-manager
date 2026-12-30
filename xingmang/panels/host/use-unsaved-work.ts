@@ -6,6 +6,7 @@ import type { ToastMessage } from '../ui/Toast'
 import { pendingBotSave } from './bot-request-draft'
 import type { UiDomainApi } from './bridge'
 import { settle } from './settings/use-loaded'
+import { hasOpenDialog } from './shortcuts'
 import { unsavedWorkOf, type UnsavedWork } from './unsaved-work'
 
 interface UnsavedWorkOptions {
@@ -56,7 +57,11 @@ export function useUnsavedWork({ accountScope, closeWindow, atCanvas, showToast,
     report()
     const unsubscribe = work.subscribe(report)
     const stopListening = closeWindow?.subscribe((event) => {
-      if (event.type === 'resume-settings-draft') work.resumeSettingsDraft()
+      if (event.type !== 'resume-settings-draft') return
+      // 先让这次点击关掉关窗框。若原先的确认框还在，键盘归它，不能在背后编辑或提交。
+      queueMicrotask(() => {
+        if (!hasOpenDialog('settings')) work.resumeSettingsDraft()
+      })
     })
     document.addEventListener('visibilitychange', report)
     window.addEventListener('focus', report)
