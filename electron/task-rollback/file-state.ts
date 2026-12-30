@@ -3,7 +3,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { copyBoundedFileExclusive, readBoundedFileDigest } from '../bounded-file'
 import { resolveRelocatedPath } from '../relocated-folders'
-import { assertSafeDataFile, renameWithTransientRetry, withTransientFileRetry } from '../safe-local-data'
+import { renameWithTransientRetry } from '../safe-local-data'
 import type { TaskRollbackFailureReason } from '../ui-bridge/core/task-rollback-contract'
 
 /** 客户选的那个文件夹。AI 给的位置可能按客户看到的写，也可能按实际位置写，两种都认。 */
@@ -171,50 +171,6 @@ function assertNoLinksAbove(folder: ProjectFolder, file: FolderFile): void {
   if (resolveFolderFile(folder, file.relative).key !== file.key) throw new FolderFileError('unsafe-path')
 }
 
-function assertSameFile(now: fs.BigIntStats, expected: fs.BigIntStats, match: 'identity' | 'version' = 'version'): void {
-  if (!now.isFile() || now.nlink !== 1n || now.dev !== expected.dev || now.ino !== expected.ino) throw new FileChangedError()
-  if (match === 'version' && (now.size !== expected.size || now.mtimeNs !== expected.mtimeNs
-    || now.ctimeNs !== expected.ctimeNs || now.mode !== expected.mode)) throw new FileChangedError()
-}
-
-function checkCopyFile(filePath: string, expected: fs.BigIntStats, match: 'identity' | 'version' = 'version'): fs.BigIntStats {
-  if (!assertSafeDataFile(filePath, '文件')) throw new FileChangedError()
-  const now = fs.lstatSync(filePath, { bigint: true })
-  assertSameFile(now, expected, match)
-  return now
-}
-
-// Only the opened file may have its attributes changed. A path can be reused
-// even during chmod, and Windows won't replace a destination we still hold open.
-function setCopyMode(filePath: string, expected: fs.BigIntStats, mode: number, mtimeMs?: number): fs.BigIntStats {
-  checkCopyFile(filePath, expected)
-  const fd = fs.openSync(filePath, mtimeMs === undefined ? 'r' : 'r+')
-  try {
-    assertSameFile(fs.fstatSync(fd, { bigint: true }), expected)
-    if (mtimeMs !== undefined) fs.futimesSync(fd, mtimeMs / 1000, mtimeMs / 1000)
-    fs.fchmodSync(fd, mode)
-    try {
-      const updated = fs.fstatSync(fd, { bigint: true })
-      checkCopyFile(filePath, updated)
-      return updated
-    } catch (error) {
-      fs.fchmodSync(fd, Number(expected.mode & 0o777n))
-      throw error
-    }
-  } finally {
-    fs.closeSync(fd)
-  }
-}
-
-async function discardTemporary(filePath: string, expected: fs.BigIntStats): Promise<void> {
-  // Setting the time may have succeeded even when setting the mode failed.
-  const staged = checkCopyFile(filePath, expected, 'identity')
-  if (process.platform === 'win32' && !(staged.mode & 0o200n)) {
-    setCopyMode(filePath, staged, 0o666)
-  }
-  await fs.promises.rm(filePath, { force: true })
-}
-
 /** 把副本放回原处。先写在旁边再替换，写到一半断电不会留下半个文件。 */
 export async function placeCopy(options: {
   readonly folder: ProjectFolder
@@ -228,56 +184,20 @@ export async function placeCopy(options: {
   const { folder, target, copyPath, original, current, maximumBytes } = options
   const directory = path.dirname(target.absolute)
   assertNoLinksAbove(folder, target)
-  assertUnchanged(target.absolute, current)
-  let destination = current && fs.lstatSync(target.absolute, { bigint: true })
-  const readOnly = process.platform === 'win32' && current && !(current.mode & 0o200)
-  if (current && destination && Number(destination.mode & 0o777n) !== current.mode) throw new FileChangedError()
-  if (readOnly && (!destination?.ino || !current.sha256
-    || (await readBoundedFileDigest(target.absolute, maximumBytes, '文件')).sha256 !== current.sha256)) throw new FileChangedError()
   await fs.promises.mkdir(directory, { recursive: true })
   const temporary = path.join(directory, `.${randomUUID()}.xingmang.tmp`)
-  await copyBoundedFileExclusive(copyPath, temporary, maximumBytes, '副本')
-  let staged = fs.lstatSync(temporary, { bigint: true })
   try {
+    await copyBoundedFileExclusive(copyPath, temporary, maximumBytes, '副本')
     const copied = await readBoundedFileDigest(temporary, maximumBytes, '副本')
     if (copied.sha256 !== original.sha256) throw new Error('副本内容不完整')
-    staged = setCopyMode(temporary, staged, original.mode, original.mtimeMs)
-    const check = () => {
-      checkCopyFile(temporary, staged)
+    await fs.promises.utimes(temporary, original.mtimeMs / 1000, original.mtimeMs / 1000)
+    await fs.promises.chmod(temporary, original.mode)
+    await renameWithTransientRetry(temporary, target.absolute, () => {
       assertNoLinksAbove(folder, target)
       assertUnchanged(target.absolute, current)
-      if (destination) checkCopyFile(target.absolute, destination)
-    }
-    let unlock = false
-    await withTransientFileRetry(async () => {
-      if (!unlock || !destination || !current) {
-        try {
-          return await fs.promises.rename(temporary, target.absolute)
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code
-          unlock = !!readOnly && (code === 'EPERM' || code === 'EACCES')
-          throw error
-        }
-      }
-      // 只在系统确实拒绝覆盖时临时去掉只读。每次失败都先恢复，重试等待期间也不留成可写。
-      destination = setCopyMode(target.absolute, destination, current.mode | 0o200)
-      try {
-        check()
-        await fs.promises.rename(temporary, target.absolute)
-      } catch (error) {
-        // Restore the bit even after an in-place save, but never retry over that save.
-        const failed = checkCopyFile(target.absolute, destination, 'identity')
-        const restored = setCopyMode(target.absolute, failed, current.mode)
-        assertSameFile(failed, destination)
-        destination = restored
-        throw error
-      }
-    }, check)
-  } catch (error) {
-    // A failed exclusive copy owns its own cleanup. After a successful rename
-    // the temporary name is free for reuse and must not be touched again.
-    await discardTemporary(temporary, staged).catch(() => undefined)
-    throw error
+    })
+  } finally {
+    await fs.promises.rm(temporary, { force: true })
   }
 }
 
