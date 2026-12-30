@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createFakeNativeChatAdapter, type FakeNativeChatAdapter } from '../native-chat/fake-adapter.test-support'
+import { createFakeNativeChatAdapter, type FakeNativeChatAdapter, type FakeTurnScript } from '../native-chat/fake-adapter.test-support'
 import { createFakeHostedChatPort } from '../native-chat/internal/fake.test-support'
 import { connectHostedChats } from '../native-chat/internal/hosted-chats'
 import { createChatDomain } from '../native-chat/service'
@@ -1061,7 +1061,7 @@ describe('approvals', () => {
 })
 
 describe('versions', () => {
-  it('keeps an interrupted Codex follow-up out of the adopted version until a manual continuation finishes it', async () => {
+  function useHostedCodex(script: (page: string, turn: number) => FakeTurnScript) {
     const currentLease = () => lease
     const sent: string[] = []
     const work: string[] = []
@@ -1076,14 +1076,7 @@ describe('versions', () => {
             const folder = adapter.getCalls().openOrResumeSession.at(-1)!.projectFolder
             work.push(folder)
             sent.push(input.text)
-            const page = path.join(folder, 'index.html')
-            if (sent.length === 1) fs.writeFileSync(page, '<h1>咖啡</h1>')
-            if (sent.length === 2) {
-              fs.writeFileSync(page, '<h1 style="color:')
-              return { deltas: ['我会把首页主标题整体改为红色。'], stopReason: 'interrupted' }
-            }
-            if (sent.length === 3) fs.appendFileSync(page, 'red">咖啡</h1>')
-            return { deltas: ['已完成'], stopReason: 'completed' }
+            return script(path.join(folder, 'index.html'), sent.length)
           },
         })
         return { adapter, beginTurn: async () => {}, endTurn: () => {}, hasForwarded: () => true, getSensitiveValues: () => [] }
@@ -1093,6 +1086,19 @@ describe('versions', () => {
     const hosted = createHostedGroupChatPort({ port: chats.port('group'), readImage: vi.fn() })
     service.dispose()
     service = createService({ port: { ...hosted, listMembers: () => port.listMembers() } })
+    return { chats, hosted, sent, work }
+  }
+
+  it('keeps an interrupted Codex follow-up out of the adopted version until a manual continuation finishes it', async () => {
+    const { chats, hosted, sent, work } = useHostedCodex((page, turn) => {
+      if (turn === 1) fs.writeFileSync(page, '<h1>咖啡</h1>')
+      if (turn === 2) {
+        fs.writeFileSync(page, '<h1 style="color:')
+        return { deltas: ['我会把首页主标题整体改为红色。'], stopReason: 'interrupted' }
+      }
+      if (turn === 3) fs.appendFileSync(page, 'red">咖啡</h1>')
+      return { deltas: ['已完成'], stopReason: 'completed' }
+    })
     try {
       const project = folders.add('cafe', {})
       fs.mkdirSync(project, { recursive: true })
@@ -1129,6 +1135,86 @@ describe('versions', () => {
       hosted.dispose()
       await chats.dispose()
     }
+  })
+
+  it.each([
+    ['xm', 'permission', true], ['api', 'permission', false],
+    ['xm', 'question', false], ['api', 'question', true],
+  ] as const)('remembers a stop on %s while Codex awaits a %s even after the prompt closes (progress: %s)', async (siteId, kind, progress) => {
+    lease = { siteId, userId: 7, sessionRevision: 1 }
+    const partial = '我会把标题改成红色。'
+    const { chats, hosted, sent } = useHostedCodex((page, turn) => {
+      if (turn === 1) {
+        fs.writeFileSync(page, '<h1>咖啡</h1>')
+        return { deltas: ['已完成'] }
+      }
+      return {
+        deltas: progress ? [partial] : [],
+        actions: progress ? [{ actionId: 'read', actionType: 'read', title: '读取文件' }] : [],
+        ...(kind === 'permission'
+          ? { requireApproval: { approvalId: 'cmd', toolName: 'bash', summary: '执行命令', arguments: { command: 'git status' } } }
+          : { requireQuestion: { questionId: 'color', questions: [{ id: 'q', question: '选哪种红色？', multiSelect: false, options: [{ label: '深红' }] }] } }),
+      }
+    })
+    try {
+      fs.mkdirSync(folders.add('cafe', {}), { recursive: true })
+      const { groupId } = data(await service.start(startInput({ providerIds: ['codex'], folder: { kind: 'project', folderId: 'cafe' } })))
+      await untilStates(groupId, { codex: 'ready' })
+      data(await adoptVersion(groupId, 'codex'))
+      const events: string[] = []
+      hosted.subscribe(event => events.push(event.type))
+      data(await service.followUp({ groupId, clientRequestId: nextRequest(), providerIds: ['codex'], text: '把标题改成红色' }))
+      const [waiting] = (await untilStates(groupId, { codex: 'awaiting' })).members
+      expect(waiting.pendingRequest?.kind).toBe(kind)
+      if (progress) expect(waiting.activity).toBe('正在读取文件')
+      data(await service.stop({ groupId, providerId: 'codex' }))
+      const [stopped] = (await untilStates(groupId, { codex: 'stopped' })).members
+      expect(events.slice(-2)).toEqual(['request-resolved', 'stopped'])
+      await service.prepareToQuit()
+      service.dispose()
+      service = createService({ port: { ...hosted, listMembers: () => port.listMembers() } })
+      const [reopened] = data(await service.readAnswers({ groupId })).members
+      for (const member of [stopped, reopened]) {
+        expect(member.state).toBe('stopped')
+        expect(member.pendingRequest).toBeNull()
+        expect(member.currentVersion).toBe(1)
+        expect(member.versions).toHaveLength(1)
+        if (progress) {
+          expect(member.answer).toBe(partial)
+          expect(member.hasProgress).toBe(true)
+        }
+      }
+      expect(sent).toHaveLength(2)
+      expect([stopped, reopened].map(member => member.failure?.customerMessage))
+        .toEqual(['等待确认时停止，未生成新版本', '等待确认时停止，未生成新版本'])
+    } finally {
+      await service.prepareToQuit()
+      hosted.dispose()
+      await chats.dispose()
+    }
+  })
+
+  it('keeps the pending step on a confirmed close without a stop event, but not after continuing', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    port.finish('codex', { 'index.html': '咖啡' })
+    await untilStates(groupId, { codex: 'ready' })
+    await followUp(groupId, '修改标题', ['codex'])
+    const target = { groupId, providerId: 'codex' }
+    const turn = port.last('codex')
+    port.emit(turn, {
+      type: 'request-opened', request: { kind: 'permission', requestId: 'cmd', conversationId: turn.conversationId }, writeTargets: null,
+    })
+    vi.spyOn(port, 'stop').mockImplementationOnce(async () => {
+      port.emit(turn, { type: 'request-resolved', requestId: 'cmd' })
+      return { closed: true }
+    })
+    const [stopped] = data(await service.stop(target)).group.members
+    expect(stopped.failure?.customerMessage).toBe('等待确认时停止，未生成新版本')
+    data(await service.resume({ ...target, clientRequestId: nextRequest() }))
+    await until(() => expect(port.sends).toHaveLength(3))
+    expect(port.last('codex').text).toBe('继续')
+    const [next] = data(await service.stop(target)).group.members
+    expect(next.failure?.customerMessage).toBe('等待回复时停止，未生成新版本')
   })
 
   it.each([

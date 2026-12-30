@@ -191,6 +191,7 @@ interface LiveMember {
   /** 这一轮已经来过它做事的消息，能确定它收到了。 */
   answering: boolean
   requests: GroupChatPendingRequest[]
+  awaitingAtStop?: boolean
   readonly denials: Map<string, ReturnType<typeof setTimeout>>
   stopUnconfirmed: boolean
   turnId: string | null
@@ -347,8 +348,9 @@ function needsReplacementConfirmation(member: StoredMember): boolean {
 
 function stoppedFollowUp(member: StoredMember, live: LiveMember): UiDomainError | null {
   if ((member.round ?? 1) < 2 || member.currentVersion === null) return null
+  const awaiting = live.awaitingAtStop ?? (live.requests.length > 0)
   const step = member.state === 'preparing' ? '准备文件时停止'
-    : live.requests.length ? '等待确认时停止'
+    : awaiting ? '等待确认时停止'
       : live.activity ? `停在“${live.activity.label}”`
         : live.answer?.trim() ? '已收到部分回复' : '等待回复时停止'
   return groupChatFailure(new GroupChatError('CANCELLED', `${step}，未生成新版本`))
@@ -1317,6 +1319,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     member.hasProgress = outcome.hasProgress
     member.finishedAt = now().toISOString()
     delete member.sendUnsettled
+    delete live.awaitingAtStop
     live.activity = null
     live.requests = []
     for (const timer of live.denials.values()) clearTimeout(timer)
@@ -1671,6 +1674,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   async function stopMember(scope: Scope, group: LiveGroup, member: StoredMember): Promise<boolean> {
     const live = liveOf(group, member)
     if (!busyStates.has(member.state)) return true
+    // 对话服务先关确认框，再通知停止。重复叫停也要认第一次按下时的状态。
+    live.awaitingAtStop ??= live.requests.length > 0
     live.controller?.abort()
     let confirm: () => void = () => undefined
     const confirmed = new Promise<true>((resolve) => {
