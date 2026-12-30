@@ -111,14 +111,14 @@ function installTeamworkHost({ refuseFirst = false, pendingNote = false, withApp
     domains: {
       list: async () => ok({ ready: ['teamwork', 'taskRollback', ...withApps ? ['appCenter'] : []], failed: [] }),
       forSession: (revision) => ({
-        teamwork: {
-          ...teamwork,
+        // 用例会在页面打开以后换掉 teamworkService 的某一个方法，抄一份就换不到了。
+        teamwork: Object.assign(Object.create(teamwork), {
           async getByConversation(input) {
             window.teamworkReads.push([revision, input.conversationId])
             if (revision === null) return { ok: false, error: { code: 'LOGIN_REQUIRED', customerMessage: '登录过期，无法读取分工' } }
             return teamwork.getByConversation(input)
           },
-        },
+        }),
         taskRollback,
         appCenter: service({ subscribe: quiet, listApps: async () => ok([]) }),
       }),
@@ -369,7 +369,7 @@ export default function register({ check, open, visit }) {
       // visitTeamwork 会先在这个新页面上拦截非同源请求，再打开正式界面。
       await visitTeamwork(page, shared)
       await page.evaluate(async () => {
-        const { teamwork } = window.xingmangUi.domains.forSession()
+        const teamwork = window.teamworkService
         const task = { providerId: 'codex', stage: 1, phase: 'work', steps: [], reviews: [] }
         const team = {
           ...(await teamwork.getByConversation()).data, status: 'awaiting-customer', savePending: true,

@@ -121,6 +121,8 @@ describe('pictures that are paid for and have no folder yet', () => {
     const { turnId } = dataOf(await opened.service.generateImages(draw()))
     await f.idle(opened.host)
     opened.host.stop()
+    // The try that was already under way still finishes, and no folder is exchanged under it.
+    await f.stored(async () => expect(opened.desk.hasActiveRequests()).toBe(false))
     await f.moveDisk(f.mediaRoot, path.join(f.base, '拔走的盘'))
     await f.inbox.mediaRoots.replaceLost(f.state.userId, path.join(f.base, '新盘'))
     full.mockRestore()
@@ -139,6 +141,8 @@ describe('pictures that are paid for and have no folder yet', () => {
     dataOf(await opened.service.generateImages(draw({ projectId })))
     await f.idle(opened.host)
     opened.host.stop()
+    // The try that was already under way still finishes, and no folder is exchanged under it.
+    await f.stored(async () => expect(opened.desk.hasActiveRequests()).toBe(false))
     await f.moveDisk(f.mediaRoot, path.join(f.base, '拔走的盘'))
     await f.inbox.mediaRoots.replaceLost(f.state.userId, path.join(f.base, '新盘'))
     full.mockRestore()
