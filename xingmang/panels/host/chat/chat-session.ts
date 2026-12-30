@@ -325,6 +325,12 @@ export function isMissingImage(extra: DraftExtras[number]): boolean {
   return extra.kind === 'attachment' && (extra.name === '截图' || iconForFile(extra.name) === 'image')
 }
 
+/** 交出去以后主程序不留附件。只记名字和是不是图片，等客户按位置补选。 */
+function toMissingFiles(attachments: NonNullable<ChatMessageRecord['attachments']>): Pick<OpenConversation, 'missing' | 'draftSlots'> {
+  const missing = toExtras(attachments, [])
+  return { missing, draftSlots: missing.map((extra, i) => ({ extra, image: attachments[i].kind === 'image' })) }
+}
+
 /** 只按仍在输入框里的附件核对。已经确认的图片不能再按名字抵另一个位置。 */
 function withDraftFiles(current: OpenConversation, attachments: OpenConversation['attachments'], slots = current.draftSlots): OpenConversation {
   const missing = current.missing ?? noExtras
@@ -833,7 +839,7 @@ export function createChatSession(options: ChatSessionOptions) {
     const asked = lastAsked(detail)
     if (asked?.turnId !== turnId || asked.messageId !== userMessageId) return settled
     return {
-      ...settled, forkDraft: true, text: asked.content, missing: toExtras(asked.attachments ?? [], []),
+      ...settled, forkDraft: true, text: asked.content, ...toMissingFiles(asked.attachments ?? []),
       skills: (asked.skillIds ?? []).map(toChosenSkill),
     }
   }
@@ -2203,10 +2209,7 @@ export function createChatSession(options: ChatSessionOptions) {
         return notify('请先处理输入框里的草稿，再重试原问题')
       }
       // 附件交出去以后主程序就不留了。只记名字，等客户补选或明确忽略。
-      const attachments = asked.attachments
-      const missing = toExtras(attachments, [])
-      const draftSlots = missing.map((extra, i) => ({ extra, image: attachments[i].kind === 'image' }))
-      patch(id, current => ({ ...current, text: asked.content, skills, missing, draftSlots }))
+      patch(id, current => ({ ...current, text: asked.content, skills, ...toMissingFiles(asked.attachments ?? []) }))
       notify('请重新添加附件后再发送')
     },
 

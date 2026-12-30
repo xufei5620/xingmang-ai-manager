@@ -57,7 +57,10 @@ function createFixture(withTool = false, platform: NodeJS.Platform = 'win32', re
     userDataDirectory: path.resolve('fixture-user-data'),
     accountSessionReady: new Promise<void>((resolve) => { restored = resolve }),
     systemService: { accountToolSetup: setup, scanSystem, workbenchInstall: { installed: cliInstalled }, readStoredConfig: () => ({}), harnessRuntime: { inspect: async () => ({ ready: false }), launch }, enqueueDeepSeekDesktopLaunch: enqueue },
-    hostOptions: { externalShell: { openPath: vi.fn() } },
+    hostOptions: {
+      externalShell: { openPath: vi.fn() },
+      providerRoots: { userHome: path.resolve('fixture-user-data'), codexHome: path.resolve('fixture-user-data/.codex') },
+    },
     billing: { service: { subscribe: (listener: (event: unknown) => void) => { billing.add(listener); return () => { billing.delete(listener) } } } },
     resolveConversationWorkspace,
     captureAccount: () => withTool ? { lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, isCurrent: () => true } : null,
@@ -137,6 +140,7 @@ describe('agents runtime', () => {
     await done
     expect(state.confirm).toHaveBeenCalledExactlyOnceWith(main, expect.objectContaining({
       message: 'Claude Code 正在使用另一个账号',
+      detail: expect.stringContaining('工具换了账号或来源后会重新询问'),
       buttons: ['换成当前账号并打开', '照旧打开', '取消'],
       defaultId: 2, cancelId: 2,
     }))

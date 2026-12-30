@@ -11,6 +11,7 @@ import { macosFolderAccessHintLines } from '../cli-exit-hint'
 import { providerRoots, removeTemporaryHomes, temporaryHome } from '../config-files.test-support'
 import { createConfigReadCache } from '../config-read-cache'
 import { classifyConnectionResponse } from '../connection-check'
+import { fixture as externalFixture, removeTemporaryDirectories, selectedKey, selectedModel } from '../external-client-service.test-support'
 import { createInstallAccountCheck, InstallAccountGateError, type InstallAccountCheckDependencies } from '../install-account-gate'
 import { handOffInstallCancellation, InstallCancellationRegistry, InstallCancelledError } from '../install-cancellation'
 import { registerAntigravityHandlers } from '../ipc/handlers/antigravity'
@@ -1422,7 +1423,10 @@ describe('agents service', () => {
         const app = createFixture({
           'config:get': () => ({ providers: { claude: anotherAccount(), codex: anotherAccount() } }),
           'cli:launch': open,
-        }, undefined, { confirmAnotherAccount: ask, launchChoiceDirectory: directory })
+        }, undefined, {
+          confirmAnotherAccount: ask, launchChoiceDirectory: directory,
+          readSettings: () => ({ fingerprint: 'a'.repeat(64), start: 1, end: 1 }),
+        })
         onTestFinished(() => app.service.dispose())
         return app
       }
@@ -1440,6 +1444,105 @@ describe('agents service', () => {
       expect(open).toHaveBeenCalledTimes(4)
       expect(ask).toHaveBeenCalledTimes(3)
       for (const instance of [first, app]) expect(instance.run.mock.calls.map(([channel]) => channel)).not.toContain('config:switch-account-source')
+    })
+
+    it.each(['third-account', 'current', 'official', 'own-key', 'unreadable'] as const)(
+      'asks again after the previously accepted tool configuration changes (%s)', async scenario => {
+        const directory = fs.realpathSync(temporaryHome())
+        onTestFinished(removeTemporaryHomes)
+        let fingerprint: string | null = 'a'.repeat(64)
+        let other = true
+        const ask = vi.fn<() => Promise<'keep' | 'cancel'>>().mockResolvedValueOnce('keep').mockResolvedValue('cancel')
+        const open = vi.fn()
+        const app = createFixture({
+          'config:get': () => ({ providers: { codex: other ? anotherAccount() : { configurationOwnership: 'account', hasApiKey: true, matchesRelay: true } } }),
+          'cli:launch': open,
+          'config:switch-account-source': () => { other = false; return { message: '已切换' } },
+          'models:list': () => ['gpt-x'],
+          'config:save': () => { other = false },
+        }, undefined, {
+          confirmAnotherAccount: ask, launchChoiceDirectory: directory,
+          readSettings: () => fingerprint ? { fingerprint, start: 1, end: 1 } : null,
+        })
+        onTestFinished(() => app.service.dispose())
+        app.installed.add('codex')
+        app.installed.add('codex-desktop')
+        await app.ready()
+        await launch(app, 'codex')
+        expect(open).toHaveBeenCalledOnce()
+        // 两端共用配置。从桌面端换回去，再恢复原文件，不能把旧选择也恢复回来。
+        if (scenario === 'third-account') fingerprint = 'c'.repeat(64)
+        else if (scenario === 'unreadable') fingerprint = null
+        else if (scenario === 'own-key') {
+          expect(await app.service.saveOwnKey({ toolId: 'codex-desktop', ownApiKey: 'fixture-only' })).toMatchObject({ ok: true })
+        } else {
+          const changed = new Promise<void>(resolve => app.service.subscribe(event => {
+            if (event.type === 'notice' && event.action === 'change') resolve()
+          }))
+          const source = scenario === 'current' ? 'account' : 'official'
+          expect(await app.service.setSource({ toolId: 'codex-desktop', source })).toMatchObject({ ok: true })
+          await changed
+        }
+        if (scenario !== 'third-account' && scenario !== 'unreadable') expect(other).toBe(false)
+        other = true
+        await launch(app, 'codex')
+        expect(ask).toHaveBeenCalledTimes(2)
+        expect(open).toHaveBeenCalledOnce()
+      },
+    )
+
+    it.each(['workbuddy', 'claudeDesktop'] as const)('keeps only the confirmed external account for %s even with the same model', async tool => {
+      const external = externalFixture({ preserveExternalClientAccount: true })
+      onTestFinished(removeTemporaryDirectories)
+      external.runtimeStatuses.find(status => status.tool === tool)!.installed = true
+      const configure = async (user: number, apiKey: string) => {
+        external.setUser(user)
+        await external.service.configureExternalTool(tool, { apiKey, model: selectedModel }, undefined, 'account')
+        external.setUser(7)
+        expect((await external.service.scanExternalClient(tool)).usesAnotherAccount).toBe(true)
+      }
+      await configure(17, selectedKey)
+      const toolId = tool === 'workbuddy' ? tool : 'claude-desktop'
+      const ask = vi.fn<() => Promise<'keep' | 'cancel'>>().mockResolvedValueOnce('keep').mockResolvedValue('cancel')
+      const open = vi.fn()
+      const directory = path.join(fs.realpathSync(external.directory), 'choice')
+      const app = createFixture({ 'external-clients:launch': open }, undefined, {
+        confirmAnotherAccount: ask, launchChoiceDirectory: directory,
+        inspectExternalClient: id => external.service.scanExternalClient(id),
+      })
+      onTestFinished(() => app.service.dispose())
+      await app.ready()
+      await launch(app, toolId)
+      await launch(app, toolId)
+      expect(ask).toHaveBeenCalledOnce()
+      expect(open).toHaveBeenCalledTimes(2)
+      expect(fs.readFileSync(path.join(directory, fs.readdirSync(directory)[0]), 'utf8')).not.toContain(selectedKey)
+      await configure(19, 'sk-fixture-third')
+      await launch(app, toolId)
+      expect(ask).toHaveBeenCalledTimes(2)
+      expect(open).toHaveBeenCalledTimes(2)
+    })
+
+    it.each(['keep', 'replace'] as const)('does not apply a %s answer to a different account installed during the question', async choice => {
+      const directory = fs.realpathSync(temporaryHome())
+      onTestFinished(removeTemporaryHomes)
+      let fingerprint = 'a'.repeat(64)
+      const open = vi.fn()
+      const app = createFixture({
+        'config:get': () => ({ providers: { claude: anotherAccount() } }),
+        'cli:launch': open,
+      }, undefined, {
+        launchChoiceDirectory: directory,
+        readSettings: () => ({ fingerprint, start: 1, end: 1 }),
+        async confirmAnotherAccount() { fingerprint = 'c'.repeat(64); return choice },
+      })
+      onTestFinished(() => app.service.dispose())
+      await app.ready()
+      await launch(app, 'claude')
+      expect(open).not.toHaveBeenCalled()
+      expect(app.run.mock.calls.map(([channel]) => channel)).not.toContain('config:switch-account-source')
+      expect(app.notices()).toEqual([expect.stringContaining('来源已变化')])
+      expect(fs.readdirSync(directory)).toEqual([])
     })
 
     it.each(['manual', 'account', 'switch-failed', 'still-other'] as const)(
@@ -1821,6 +1924,51 @@ describe('agents service', () => {
       const readSettings = (provider: ActiveProviderId) => readToolSettings(provider, roots, now)
       return { file, now, observe, readSettings, advance() { time += 60_000 } }
     }
+
+    it.each(['started', 'running', 'quit', 'unknown'] as const)(
+      'uses the Mac process state after confirming an account switch (%s)', async scenario => {
+        const settings = macSettings()
+        let started: number | 'stopped' | null = scenario === 'started' ? 'stopped' : changedAt - 1
+        let switched = false
+        const launch = vi.fn()
+        const app = createFixture({
+          'config:get': () => ({ providers: { codex: {
+            hasApiKey: true, matchesRelay: true,
+            configurationOwnership: switched ? 'account' : 'unknown', usesAnotherAccount: !switched,
+          } } }),
+          'config:switch-account-source': () => {
+            switched = true
+            fs.writeFileSync(settings.file, 'model = "model-b"\n')
+            return { message: '已换成当前账号' }
+          },
+          'tools:inspect-running': () => ({ running: [], unknown: [], codexDesktopRunning: started !== 'stopped' }),
+          'desktop:launch-codex': launch,
+        }, undefined, {
+          platform: 'darwin', readSettings: settings.readSettings, macCodexSettings: settings.observe,
+          macCodexLaunchTime: async () => started, now: settings.now,
+          async confirmAnotherAccount() {
+            started = scenario === 'quit' ? 'stopped' : scenario === 'unknown' ? null : changedAt - 1
+            settings.advance()
+            return 'replace'
+          },
+        })
+        onTestFinished(() => app.service.dispose())
+        app.installed.add('codex-desktop')
+        await app.ready()
+        await openDesktop(app)
+        expect(switched).toBe(true)
+        if (scenario !== 'quit') {
+          expect(launch).not.toHaveBeenCalled()
+          expect(app.notices().at(-1)).toMatch(/账号已换好.*⌘Q.*完全退出/)
+          await openDesktop(app)
+          expect(launch).not.toHaveBeenCalled()
+          started = 'stopped'
+          await openDesktop(app)
+        }
+        expect(launch).toHaveBeenCalledOnce()
+        expect(app.notices().at(-1)).toBe('已打开 Codex 桌面端')
+      },
+    )
 
     it('distinguishes plain launches from advice without parsing the localized text', async () => {
       const settings = macSettings()
