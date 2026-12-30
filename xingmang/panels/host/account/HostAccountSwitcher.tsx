@@ -107,7 +107,11 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, readLo
     onSwitching(true)
     const result = await run(async () => {
       const outcome = await settle(() => account.switchSavedAccount({ savedAccountId: entry.savedAccountId }))
-      if (outcome.ok) return { ok: true }
+      if (outcome.ok) {
+        // 登录通知常比结果先到，这一框已经跟着换人关掉了，run 不再回结果，所以成了在这里就说。
+        onSwitched(entry.displayName?.trim() || entry.username)
+        return { ok: true }
+      }
       expired = outcome.error.code === 'SAVED_ACCOUNT_EXPIRED'
       actionHint = outcome.error.actionHint
       if ('problemCode' in outcome.error && typeof outcome.error.problemCode === 'string') problemCode = outcome.error.problemCode
@@ -115,8 +119,8 @@ export function HostAccountSwitcher({ account, avatars, runningTaskCount, readLo
     }).finally(() => onSwitching(false))
     if (!result) return
     setSwitchingId(undefined)
-    if (result.ok) onSwitched(entry.displayName?.trim() || entry.username)
-    else if (expired) onSignIn({ kind: 'expired', username: entry.username })
+    if (result.ok) return
+    if (expired) onSignIn({ kind: 'expired', username: entry.username })
     else setFailure({ message: result.message, actionHint, problemCode })
   }
 

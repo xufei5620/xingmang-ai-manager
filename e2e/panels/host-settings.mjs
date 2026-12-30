@@ -1095,6 +1095,35 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await called(page, 'switchAccount'), [[{ savedAccountId: 's8' }]])
   })
 
+  check('the switch result stays visible whichever arrives first, the answer or the new sign-in', async (page) => {
+    await openHost(page)
+    let userId = 7
+    for (const order of ['event-first', 'answer-first']) {
+      userId += 1
+      await page.evaluate(({ order, userId }) => {
+        const { account } = window.xingmangUi
+        const { getSession } = account
+        const signIn = async () => {
+          const { data } = await getSession()
+          const session = { ...data, sessionRevision: userId, account: { ...data.account, userId } }
+          account.getSession = async () => ({ ok: true, data: session })
+          window.fakeHost.emit('account', { type: 'session-changed', sessionRevision: userId, session })
+        }
+        account.switchSavedAccount = async () => {
+          if (order === 'event-first') await signIn()
+          else setTimeout(() => void signIn().then(() => { document.body.dataset.switched = 'late' }), 300)
+          return { ok: true, data: { switched: true } }
+        }
+      }, { order, userId })
+      await openAccountMenu(page)
+      await page.getByTitle('切换账号').click()
+      await page.getByRole('menuitemradio', { name: /小林/ }).click()
+      if (order === 'answer-first') await page.locator('body[data-switched="late"]').waitFor()
+      await page.getByText('已切换到 小林').waitFor()
+      await page.getByText('已切换到 小林').waitFor({ state: 'detached' })
+    }
+  })
+
   check('failed activity reads do not sign out or switch, and closing the menu cancels a slow check', async (page) => {
     await openHost(page)
     await page.evaluate(() => {

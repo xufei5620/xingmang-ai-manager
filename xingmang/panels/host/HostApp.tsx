@@ -167,6 +167,8 @@ export function HostApp(props: HostAppProps) {
   const showToast = useCallback((message: ToastMessage) => {
     if (currentOwner()) show(message)
   }, [currentOwner, show])
+  // 「已切换到」说的就是换人这件事。结果和登录通知谁先到不一定，不能跟着上一个人的提示一起收走。
+  const switchedNotice = useRef('')
   const notify = useCallback((text: string) => showToast({ text }), [showToast])
   const [hero, setHero] = useState<HeroPreferences>(defaultHostHeroPreferences)
   const [readyDomains, setReadyDomains] = useState<readonly string[]>(props.initialReadyDomains ?? [])
@@ -302,11 +304,14 @@ export function HostApp(props: HostAppProps) {
       updateState: setHostState,
       chat,
       onExpired: () => { expiredSettings.current = settingsText.tracker.warning() },
-      onOwnerChange: () => {
+      onOwnerChange: (signedIn) => {
         const current = ownerLifetime.begin()
         setCurrentOwner(() => current)
         setHero(defaultHostHeroPreferences)
         clearToasts()
+        const switched = switchedNotice.current
+        switchedNotice.current = ''
+        if (switched && signedIn) notifyWindow(switched)
       },
       // 找回密码时，登录可能已经恢复，设置新密码却没成功，表单不会回调 onSignedIn。
       onAuthenticated: () => {
@@ -1168,8 +1173,10 @@ export function HostApp(props: HostAppProps) {
                 onBack={() => setPanel('account')}
                 onSwitching={setSwitchingAccount}
                 onSwitched={(name) => {
-                  setPanel(null)
-                  notify(`已切换到 ${name}`)
+                  setPanel((current) => current === 'switch-account' ? null : current)
+                  const text = `已切换到 ${name}`
+                  if (currentOwner()) switchedNotice.current = text
+                  notifyWindow(text)
                 }}
                 onSignIn={(request) => {
                   setPanel(null)
