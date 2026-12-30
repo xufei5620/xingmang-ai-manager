@@ -53,7 +53,7 @@ export function createHostOperations(
   disposers.push(registerAntigravityHandlers(context, launches, 'agents'))
   registerToolHandlers(context)
   const imageSkill = options.xingmangAiSkill && userDataDirectory
-    ? createImageSkillAccount(context, userDataDirectory, () => syncCurrentImageSkill(context))
+    ? createImageSkillAccount(context, userDataDirectory, keys => syncCurrentImageSkill(context, keys))
     : undefined
   disposers.push(registerAccountKeyHandlers(context, imageSkill?.sync))
 

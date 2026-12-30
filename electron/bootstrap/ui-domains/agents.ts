@@ -165,6 +165,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
       setup?.accountChanged()
       agents.accountSettled()
     },
+    toolNoticed: () => agents.imageSkillChanged(),
     online: () => setup?.networkRecovered(),
     activeWork() {
       const count = agents.activeCount()

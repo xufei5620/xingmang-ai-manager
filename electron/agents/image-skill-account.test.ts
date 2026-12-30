@@ -6,7 +6,7 @@ import {
   clearXingmangAiSkillSecrets, resolveXingmangAiBundledSkillRoot, resolveXingmangAiSkillDirectories,
   XINGMANG_AI_LEGACY_SKILL_DIRECTORY, XINGMANG_AI_SKILL_KEY_NAME,
 } from '../xingmang-ai-skill'
-import type { ManagedSkillKeys } from '../managed-cli-key-store'
+import { ManagedCliKeyStore, type ManagedSkillKeys } from '../managed-cli-key-store'
 import { syncCurrentImageSkill } from '../ipc/handlers/account-keys'
 import type { IpcHandlerContext } from '../ipc/handlers/context'
 import { createImageSkillAccount, rememberClearedImageSkillOwner } from './image-skill-account'
@@ -43,10 +43,151 @@ function fixture() {
     return { ready: true, installed: 1, configured: 1 }
   })
   const start = () => createImageSkillAccount(context, directory, write)
-  return { home, account, file, write, config, start, directory }
+  return { home, account, file, write, config, start, directory, context }
 }
 
 describe('shared image skill on the agents page', () => {
+  it.each(['solov', 'solov-api'] as const)('confirms four copies for a standalone image account on %s and remembers the decision after restart', async site => {
+    const f = fixture()
+    const home = path.join(f.home, 'new-user')
+    for (const root of ['.claude', '.grok']) fs.mkdirSync(path.join(home, root), { recursive: true })
+    const old = path.join(home, '.gemini', 'skills', XINGMANG_AI_LEGACY_SKILL_DIRECTORY)
+    fs.mkdirSync(old, { recursive: true })
+    fs.writeFileSync(path.join(old, 'SKILL.md'), 'test')
+    const storePath = path.join(f.directory, 'cache.dat')
+    let writable = true
+    const createStore = () => new ManagedCliKeyStore(storePath, {
+      isEncryptionAvailable: () => writable,
+      encryptString: text => Buffer.from(text),
+      decryptString: data => data.toString(),
+    }, site)
+    const session = {
+      getSessionState: () => ({ authenticated: true, account: { userId: f.account.id } }),
+      getActiveSiteId: () => site, getSessionRevision: () => f.account.revision,
+      listUsableGroups: async () => [{ name: site === 'solov' ? '生图分组' : 'GPT-image2' }],
+      provisionCliKey: vi.fn(async ({ name }: { name: string }) => {
+        if (name !== XINGMANG_AI_SKILL_KEY_NAME) throw new Error('没有此分组')
+        return { name, id: f.account.id, key: 'sk-simulated-image-' + f.account.id }
+      }),
+    }
+    function start() {
+      const context = {
+        options: {
+          xingmangAiSkill: { userHome: home, bundledRoot: resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '../..')) },
+          managedCliKeys: createStore(),
+        },
+        service: {
+          getConfig: () => ({ providers: { codex: { baseUrl: site === 'solov' ? 'https://xm.solov.cc' : 'https://api.solov.cc' } } }),
+          readStoredConfig: () => ({}), fetchAvailableModels: async () => ['gpt-image-2'],
+        },
+        automaticProvisioning: session, accountService: session, currentBackupAccountId: () => JSON.stringify(f.account),
+      } as unknown as IpcHandlerContext
+      return createImageSkillAccount(context, f.directory, keys => syncCurrentImageSkill(context, keys))
+    }
+    const guard = start()
+    expect(await guard.sync()).toMatchObject({ ready: true, configured: 4 })
+    const files = [...resolveXingmangAiSkillDirectories(home), old].map(folder => path.join(folder, 'config.json'))
+    const read = () => files.map(file => JSON.parse(fs.readFileSync(file, 'utf8')).keyId ?? null)
+    expect(read()).toEqual([7, 7, 7, 7])
+    f.account.id++
+    f.account.revision++
+    expect(await guard.inspect()).toBe('another')
+    await clearXingmangAiSkillSecrets(home)
+    session.provisionCliKey.mockClear()
+    await guard.sync()
+    expect(session.provisionCliKey).not.toHaveBeenCalled()
+    expect(await guard.inspect()).toBe('paused')
+    expect(await guard.switchToCurrent()).toBe(true)
+    expect(read()).toEqual([8, 8, 8, 8])
+    expect(await createStore().read(8)).toEqual([])
+    expect(await guard.inspect()).toBeUndefined()
+    expect(await start().inspect()).toBeUndefined()
+    expect(await start().switchToCurrent()).toBe(false)
+    f.account.id++
+    f.account.revision++
+    await clearXingmangAiSkillSecrets(home)
+    writable = false
+    expect(await guard.switchToCurrent()).toBe(false)
+    expect(read()).toEqual([null, null, null, null])
+    expect(await guard.inspect()).toBe('paused')
+  })
+
+  it('restores the previous files on failed image verification', async () => {
+    const f = fixture()
+    const original = f.config(7)
+    fs.writeFileSync(f.file, original)
+    const guard = f.start()
+    await guard.sync()
+    f.account.id++
+    f.write.mockImplementationOnce(async () => {
+      fs.writeFileSync(f.file, f.config(8))
+      return { ready: true, installed: 2, configured: 2 }
+    })
+    expect(await guard.switchToCurrent()).toBe(false)
+    expect(fs.readFileSync(f.file, 'utf8')).toBe(original)
+    expect(await guard.inspect()).toBe('another')
+  })
+
+  it('does not switch an image skill when the store is for another site', async () => {
+    const f = fixture()
+    await f.start().sync()
+    f.account.id++
+    f.context.options.managedCliKeys!.getSiteId = () => 'solov-api'
+    expect(await f.start().switchToCurrent()).toBe(false)
+    expect(f.write).toHaveBeenCalledOnce()
+    expect(fs.readFileSync(f.file, 'utf8')).toBe(f.config(7))
+  })
+
+  it.each(['edited', 'unreadable'])('restores the other copies when a secondary image configuration is %s', async reason => {
+    const f = fixture()
+    const guard = f.start()
+    await guard.sync()
+    f.account.id++
+    const other = path.join(f.home, '.gemini', 'skills', XINGMANG_AI_LEGACY_SKILL_DIRECTORY, 'config.json')
+    fs.mkdirSync(path.dirname(other), { recursive: true })
+    fs.copyFileSync(f.file, other)
+    const changed = reason === 'edited' ? f.config(9) : '{'
+    f.write.mockImplementationOnce(async () => {
+      fs.writeFileSync(f.file, f.config(8))
+      fs.writeFileSync(other, changed)
+      return { ready: true, installed: 2, configured: 2 }
+    })
+    expect(await guard.switchToCurrent()).toBe(false)
+    expect(fs.readFileSync(other, 'utf8')).toBe(changed)
+    expect(fs.readFileSync(f.file, 'utf8')).toBe(f.config(7))
+  })
+
+  it('preserves a later edit made between reading the written copies and checking ownership', async () => {
+    const f = fixture()
+    const guard = f.start()
+    await guard.sync()
+    f.account.id++
+    const read = f.context.options.managedCliKeys!.readSkillKeys!
+    f.context.options.managedCliKeys!.readSkillKeys = async id => {
+      fs.writeFileSync(f.file, f.config(9))
+      return read(id)
+    }
+    expect(await guard.switchToCurrent()).toBe(false)
+    expect(fs.readFileSync(f.file, 'utf8')).toBe(f.config(9))
+  })
+
+  it('rejects a partial image switch when one of the paused copies was skipped', async () => {
+    const f = fixture()
+    const guard = f.start()
+    await guard.sync()
+    const old = path.join(f.home, '.gemini', 'skills', XINGMANG_AI_LEGACY_SKILL_DIRECTORY, 'config.json')
+    fs.mkdirSync(path.dirname(old), { recursive: true })
+    fs.copyFileSync(f.file, old)
+    f.account.id++
+    expect(await clearXingmangAiSkillSecrets(f.home)).toBe(2)
+    const before = fs.readFileSync(f.file, 'utf8')
+    expect(await guard.inspect()).toBe('paused')
+    expect(await guard.switchToCurrent()).toBe(false)
+    expect(fs.readFileSync(f.file, 'utf8')).toBe(before)
+    expect(fs.readFileSync(old, 'utf8')).toBe(before)
+    expect(await guard.inspect()).toBe('paused')
+  })
+
   it.each(['solov', 'solov-api'])('switches real managed and legacy files together only on confirmation on %s', async site => {
     const f = fixture()
     const home = path.join(f.home, 'profile')

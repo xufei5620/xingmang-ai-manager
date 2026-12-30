@@ -3688,6 +3688,8 @@ if (!hasSingleInstanceLock) {
           await clearXingmangAiSkillSecrets(os.homedir()).catch((error) => {
             runtimeLog.log('warn', 'account', 'xingmang-ai-skill.clear', error instanceof Error ? error.message : '星芒AI Skill 配置清理失败')
           })
+          // 换号通知早于画图配置清理。清完再读一次，清理不全也要以实际文件为准。
+          uiServices?.onToolNotice()
         },
       },
       ...(uiChat ? { chat: uiChat } : {}),
