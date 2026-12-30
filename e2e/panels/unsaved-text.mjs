@@ -97,7 +97,24 @@ function installFakeHost(testSettings) {
   if (testSettings) {
     session.capabilities.supportsDisplayNameUpdate = true
     window.profileReads = 0
-    domains.settings.getSettings = async () => ok({ settings: { scale: '100' }, unavailable: [], pendingRestart: [], instructions: '' })
+    const local = { settings: { scale: '100' }, unavailable: [], pendingRestart: [], instructions: '' }
+    domains.settings.getSettings = async () => ok(local)
+    domains.settings.saveInstructions = async ({ text }) => {
+      calls.push(['instructions', text])
+      local.instructions = text
+      return ok(local)
+    }
+    const updates = new Set()
+    let snapshot = { currentVersion: '1.0.0', required: true, releases: [], needsSystemInstaller: false, installNote: null, state: { status: 'current' } }
+    window.changeUpdate = (state, change) => {
+      snapshot = { ...snapshot, ...change, state }
+      for (const listener of updates) listener({ type: 'update-changed', snapshot })
+    }
+    domains.updates = {
+      subscribe(listener) { updates.add(listener); return () => updates.delete(listener) },
+      getState: async () => ok(snapshot),
+      install: async ({ version }) => { calls.push(['install', version]); return ok({ started: true }) },
+    }
     const listeners = new Set()
     window.emitClose = (event) => { for (const listener of listeners) listener(event) }
     window.reports = []
@@ -126,9 +143,15 @@ function installFakeHost(testSettings) {
       } : { ...session, runningWork: window.runningWork }),
       getProfile: async () => {
         if (testSettings) window.profileReads++
+        if (window.profileError) return { ok: false, error: { code: 'NETWORK_ERROR', customerMessage: window.profileError, retryable: true } }
         return ok(session.account)
       },
-      updateDisplayName: async ({ displayName }) => { calls.push(['rename', displayName]); return ok(null) },
+      updateDisplayName: async ({ displayName }) => {
+        calls.push(['rename', displayName])
+        if (window.renameError) return { ok: false, error: { customerMessage: window.renameError } }
+        session.account.displayName = displayName
+        return ok(null)
+      },
       subscribe: (listener) => { accountListeners.add(listener); return () => accountListeners.delete(listener) },
       logout: async () => { calls.push('logout'); return ok(session) },
       listSavedAccounts: async () => ok([
@@ -183,6 +206,103 @@ export default function register({ check, open, visit }) {
     await question(page).waitFor({ state: 'detached' })
   }
   const goTo = (page, name) => page.getByRole('button', { name }).first().click()
+
+  async function writeNickname(page) {
+    await goTo(page, '示例')
+    await page.getByRole('menuitem', { name: '设置' }).click()
+    const settings = page.getByRole('dialog', { name: '设置', exact: true })
+    await settings.getByRole('button', { name: '修改昵称' }).click()
+    await settings.getByRole('textbox', { name: '昵称' }).fill('昵称草稿')
+    return settings
+  }
+
+  checkHost('a required update keeps the nickname editable through dismissal and a failed save', async (page) => {
+    await writeNickname(page)
+    const reads = await page.evaluate(() => window.profileReads)
+    await page.evaluate(() => window.changeUpdate({ status: 'ready', version: '1.0.1' }))
+    const restart = page.getByRole('dialog', { name: '需要更新' }).getByRole('button', { name: '重启更新' })
+    await restart.click()
+    await keep(page)
+    const editor = page.getByRole('dialog', { name: '修改昵称' })
+    const input = editor.getByRole('textbox', { name: '昵称' })
+    assert.equal(await input.count(), 1)
+    assert.equal(await input.inputValue(), '昵称草稿')
+    assert.equal(await input.evaluate((node) => node === document.activeElement), true)
+    assert.equal(await page.locator('.xm-settings').evaluate((node) => !!node.closest('[inert]')), true)
+    assert.equal(await page.evaluate(() => window.profileReads), reads)
+    await input.fill('示例')
+    await input.fill('改过的昵称')
+    await page.keyboard.press('Escape')
+    await restart.click()
+    await question(page).getByText(/昵称还没保存/).waitFor()
+    await keep(page)
+    assert.equal(await input.inputValue(), '改过的昵称')
+    assert.deepEqual(await page.evaluate(() => window.calls), [])
+    await page.evaluate(() => { window.renameError = '暂时无法修改' })
+    await editor.getByRole('button', { name: '保存' }).click()
+    await editor.getByText('暂时无法修改').waitFor()
+    assert.equal(await input.inputValue(), '改过的昵称')
+    await page.evaluate(() => { window.renameError = null })
+    await input.press('Enter')
+    await restart.click()
+    assert.deepEqual(await page.evaluate(() => window.calls), [['rename', '改过的昵称'], ['rename', '改过的昵称'], ['install', '1.0.1']])
+  }, undefined, true)
+
+  checkHost('a required update keeps the nickname selectable if the profile cannot be reloaded', async (page) => {
+    const settings = await writeNickname(page)
+    await settings.getByRole('button', { name: '对话偏好', exact: true }).click()
+    await page.evaluate(() => {
+      window.profileError = '暂时读不到账号资料'
+      window.changeUpdate({ status: 'ready', version: '1.0.1' })
+    })
+    await page.getByRole('dialog', { name: '需要更新' }).getByRole('button', { name: '重启更新' }).click()
+    await keep(page)
+    const editor = page.getByRole('dialog', { name: '修改昵称' })
+    await editor.getByText('暂时读不到账号资料').waitFor()
+    const input = editor.getByRole('textbox', { name: '昵称' })
+    await input.press('Control+a')
+    assert.equal(await input.evaluate((node) => node.value.slice(node.selectionStart, node.selectionEnd)), '昵称草稿')
+    await page.evaluate(() => { window.profileError = null })
+    await editor.getByRole('button', { name: '重试' }).click()
+    await input.fill('重新读取后修改')
+    await page.evaluate(() => window.changeUpdate({ status: 'current' }))
+    await editor.waitFor({ state: 'detached' })
+    assert.equal(await settings.getByRole('textbox', { name: '昵称' }).inputValue(), '重新读取后修改')
+    assert.deepEqual(await page.evaluate(() => window.calls), [])
+  }, undefined, true)
+
+  checkHost('a required update offers both settings drafts and saving one keeps the other accessible', async (page) => {
+    const settings = await writeNickname(page)
+    await settings.getByRole('button', { name: '对话偏好', exact: true }).click()
+    await settings.getByRole('button', { name: '编辑' }).click()
+    const instructions = page.getByRole('dialog', { name: '自定义指令' })
+    await instructions.getByRole('textbox').fill('自定义指令草稿')
+    await page.keyboard.press('Escape')
+    await page.evaluate(() => window.changeUpdate({ status: 'ready', version: '1.0.1' }))
+    const restart = page.getByRole('dialog', { name: '需要更新' }).getByRole('button', { name: '重启更新' })
+    await restart.click()
+    await keep(page)
+    const choice = page.getByRole('dialog', { name: '选择要编辑的内容' })
+    assert.equal(await choice.count(), 1)
+    await choice.getByRole('button', { name: '自定义指令' }).click()
+    assert.equal(await instructions.getByRole('textbox').inputValue(), '自定义指令草稿')
+    await instructions.getByRole('textbox').fill('换页后保留的指令')
+    await page.keyboard.press('Escape')
+    await restart.click()
+    await keep(page)
+    await choice.getByRole('button', { name: '昵称' }).click()
+    const editor = page.getByRole('dialog', { name: '修改昵称' })
+    assert.equal(await editor.getByRole('textbox').inputValue(), '昵称草稿')
+    await editor.getByRole('button', { name: '保存' }).click()
+    await restart.click()
+    assert.deepEqual(await page.evaluate(() => window.reports.at(-1)), { boardCount: 0, settingsDraft: 'instructions' })
+    assert.deepEqual(await page.evaluate(() => window.calls), [['rename', '昵称草稿']])
+    await keep(page)
+    assert.equal(await instructions.getByRole('textbox').inputValue(), '换页后保留的指令')
+    await instructions.getByRole('button', { name: '保存' }).click()
+    await restart.click()
+    assert.deepEqual(await page.evaluate(() => window.calls), [['rename', '昵称草稿'], ['instructions', '换页后保留的指令'], ['install', '1.0.1']])
+  }, undefined, true)
 
   checkHost('settings drafts survive window close and resume in their editor after cancelled quit', async (page) => {
     const settings = page.getByRole('dialog', { name: '设置', exact: true })
@@ -1210,4 +1330,49 @@ export default function register({ check, open, visit }) {
     await page.locator('.bots-page').waitFor({ state: 'detached' })
     assert.deepEqual(await page.evaluate(() => window.calls), [['updateDraft', '每周五合并三张销售表，标出重复的']])
   }, () => { window.noBots = true; window.canKeepRequest = true })
+
+  async function editBotBeforeUpdate(page, label) {
+    await page.evaluate(() => window.changeUpdate({ status: 'ready', version: '1.0.1' }))
+    await page.getByRole('dialog', { name: '需要更新' }).getByRole('button', { name: '重启更新' }).click()
+    await keep(page)
+    const dialog = page.getByRole('dialog', { name: label })
+    assert.equal(await dialog.count(), 1)
+    assert.equal(await page.locator('.xm-sidebar').evaluate((item) => !!item.closest('[inert]')), true)
+    return dialog
+  }
+
+  checkHost('a required update lets a bot memory be edited without opening the rest of the page', async (page) => {
+    await goTo(page, /^Bot/)
+    await page.locator('.bots-page').getByRole('button', { name: /对账/ }).first().click()
+    await page.getByRole('button', { name: '添加记忆' }).click()
+    const field = page.getByRole('textbox', { name: '添加记忆' })
+    await field.fill('月底汇总')
+    const dialog = await editBotBeforeUpdate(page, 'Bot 的记忆')
+    assert.equal(await dialog.getByRole('textbox').inputValue(), '月底汇总')
+    await dialog.getByRole('textbox').fill('每周汇总')
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.changeUpdate({ status: 'current' }))
+    assert.equal(await field.inputValue(), '每周汇总')
+    assert.deepEqual(await page.evaluate(() => window.calls), [])
+  }, undefined, true)
+
+  checkHost('a required update lets a failed bot description be corrected and saved without generating', async (page) => {
+    await goTo(page, /^Bot/)
+    await page.getByRole('textbox', { name: '描述 Bot 的任务' }).fill('每周汇总')
+    await page.getByText(/任务描述没有保存/).waitFor()
+    const dialog = await editBotBeforeUpdate(page, 'Bot 的描述')
+    const field = dialog.getByRole('textbox')
+    assert.equal(await field.inputValue(), '每周汇总')
+    await field.fill('周五汇总')
+    await dialog.getByText(/任务描述没有保存/).waitFor()
+    await page.evaluate(() => { window.canKeepRequest = true })
+    await dialog.getByRole('button', { name: '重试保存' }).click()
+    await page.waitForFunction(() => sessionStorage.getItem('test-bot-request-7') === '周五汇总')
+    await dialog.getByRole('button', { name: '返回更新' }).click()
+    assert.equal(await page.evaluate(() => window.submissions), undefined)
+    assert.deepEqual(await page.evaluate(() => window.calls), [])
+    await page.getByRole('button', { name: '重启更新', exact: true }).click()
+    assert.deepEqual(await page.evaluate(() => window.calls), [['install', '1.0.1']])
+  }, () => { window.noBots = true }, true)
 }

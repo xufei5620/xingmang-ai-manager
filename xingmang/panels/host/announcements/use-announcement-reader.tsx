@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactElement } from 'react'
+import { createContext, useContext, useEffect, useRef, useState, type ReactElement } from 'react'
 import type { AnnouncementDetail, AnnouncementsDomainService, AnnouncementsSnapshot, AnnouncementSummary } from '../../../core/announcements-contract'
 import { AnnouncementDialog } from '../../app/AnnouncementDialog'
 import defaultPicture from '../../assets/announcements/release-1.0.webp'
@@ -8,6 +8,9 @@ import { buildAnnouncementView, hasAnnouncementEnded } from './announcement-view
 import { useAnnouncementTime } from './use-announcement-time'
 
 type AnnouncementsApi = UiDomainApi<AnnouncementsDomainService>
+
+/** 顶栏、消息页和自动公告的正文都可能在必须更新之后才回来。 */
+export const AnnouncementsPaused = createContext(false)
 
 const withdrawnNotice = '这条公告已经撤下'
 const updatedNotice = '这条公告已更新，请重新打开'
@@ -65,6 +68,7 @@ export function useAnnouncementDialog(
   automatic = false,
 ) {
   const [detail, setDetail] = useState<AnnouncementDetail | null>(null)
+  const paused = useContext(AnnouncementsPaused)
   const latest = useLatestRequest()
 
   function close(): void {
@@ -113,7 +117,7 @@ export function useAnnouncementDialog(
   const now = useAnnouncementTime(current?.announcement.endsAt)
   const view = current && buildAnnouncementView(current, defaultPicture, canRecharge, now)
   return {
-    dialog: view ? (
+    dialog: view && !paused ? (
       <AnnouncementDialog
         announcement={view.dialog}
         onClose={close}

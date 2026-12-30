@@ -85,7 +85,10 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
       connected = undefined
       return ok({ ...(await fixtures()).mailState, enabled: false, mailboxes: [], reports: [], reminders: [], nextRunAt: null })
     },
-    updateSettings: async ({ blockedKeywords }) => ok({ ...(await fixtures()).mailState.settings, blockedKeywords }),
+    updateSettings: async ({ blockedKeywords }) => {
+      if (window.failKeywordSave) return { ok: false, error: { code: 'SERVER_ERROR', customerMessage: '暂时无法保存关键词' } }
+      return ok({ ...(await fixtures()).mailState.settings, blockedKeywords })
+    },
     getReport: async () => ok((await fixtures()).todayReport),
     readMail: async ({ mailId }) => {
       const { mailBodies, sampleDraft } = await fixtures()
@@ -141,9 +144,14 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
   window.signInAs = (userId, sessionRevision) => {
     for (const listener of [...accountListeners]) listener({ type: 'session-changed', session: sessionOf(userId, sessionRevision) })
   }
+  const updateListeners = new Set()
+  const snapshot = { currentVersion: '1.0.0', state: { status: 'ready', version: '1.0.1' }, installNote: null }
+  window.requireMailUpdate = (required) => {
+    for (const listener of updateListeners) listener({ type: 'update-changed', snapshot: { ...snapshot, required } })
+  }
   const updates = service({
-    subscribe: quiet,
-    getState: async () => ok({ currentVersion: '1.0.0', state: { status: 'ready', version: '1.0.1' }, installNote: null }),
+    subscribe: (listener) => { updateListeners.add(listener); return () => updateListeners.delete(listener) },
+    getState: async () => ok(snapshot),
     install: async () => { window.updateInstalled = true; return ok(null) },
   })
   window.mailDraftReports = []
@@ -476,6 +484,91 @@ export default function register({ check, open, visit }) {
     await editor.press('Escape')
     await editor.waitFor({ state: 'detached' })
     assert.equal(await calls('draftReply'), 2)
+  }, { updateReady: true })
+
+  async function editBeforeMailUpdate(page, label) {
+    await page.getByRole('dialog', { name: '需要更新' }).getByRole('button', { name: '重启更新' }).click()
+    await answerUnsaved(page, label)
+    const editor = page.getByRole('dialog', { name: label })
+    assert.equal(await editor.count(), 1)
+    assert.equal(await editor.evaluate((node) => !!node.closest('.xm-dialog-nested') && node.contains(document.activeElement)), true)
+    assert.equal(await page.locator('main.xm-main').evaluate((main) => main.inert), true)
+    return editor
+  }
+
+  checkReader('a required update lets mail replies keep separate edits and copy filled blanks without opening webmail', async (page, button, calls) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.evaluate(() => {
+      window.savedReplies = { chen: [{ optionId: 'accept' }, { instruction: '周四联系' }, { optionId: 'decline' }] }
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => { window.copiedReply = text } } })
+    })
+    await button(/订购 40 只茶杯/).click()
+    await button(/周四联系/).click()
+    const text = page.getByRole('textbox', { name: '回复草稿，可编辑' })
+    await text.fill('周四给您回复')
+    await button('接受并报价').click()
+    await page.getByLabel('填写价格').fill('58')
+    // 正在读的这一稿没有改过，更新层仍要找得到前两份。
+    await button('婉拒').click()
+    await page.evaluate(() => window.requireMailUpdate(true))
+    const editor = await editBeforeMailUpdate(page, '邮件回复草稿')
+    assert.equal(await editor.getByRole('button', { name: /生成|打开邮箱|标为|发送|婉拒/ }).count(), 0)
+    await editor.getByRole('button', { name: '接受并报价' }).click()
+    const price = editor.getByLabel('填写价格')
+    assert.equal(await price.inputValue(), '58')
+    await price.fill('68')
+    await editor.getByLabel('填写日期').fill('周六')
+    await editor.getByRole('button', { name: '复制草稿' }).click()
+    assert.match(await page.evaluate(() => window.copiedReply), /单价 68 元，预计 周六 前送达/)
+    await editor.getByRole('button', { name: /周四联系/ }).click()
+    const draft = editor.getByRole('textbox', { name: '回复草稿，可编辑' })
+    assert.equal(await draft.textContent(), '周四给您回复')
+    await draft.fill('周五给您回复')
+    await draft.press('Escape')
+    await editor.waitFor({ state: 'detached' })
+    await editBeforeMailUpdate(page, '邮件回复草稿')
+    await editor.getByRole('button', { name: /周四联系/ }).click()
+    assert.equal(await draft.textContent(), '周五给您回复')
+    await editor.getByRole('button', { name: '返回更新' }).click()
+    await page.evaluate(() => window.requireMailUpdate(false))
+    await button('接受并报价').click()
+    assert.equal(await page.getByLabel('填写价格').inputValue(), '68')
+    assert.equal(await page.getByLabel('填写日期').inputValue(), '周六')
+    await button(/周四联系/).click()
+    assert.equal(await text.textContent(), '周五给您回复')
+    await expectMailDraftFlag(page, true)
+    assert.equal(await calls('draftReply'), 0)
+    assert.equal(await calls('openWebmail'), 0)
+    assert.equal(await page.evaluate(() => Boolean(window.updateInstalled)), false)
+  }, { updateReady: true })
+
+  checkReader('a required update keeps an unsaved mail keyword editable after a failed save', async (page, button, calls) => {
+    await button('汇报设置').click()
+    await page.getByLabel('添加关键词').fill('合同')
+    await page.evaluate(() => { window.failKeywordSave = true; window.requireMailUpdate(true) })
+    const editor = await editBeforeMailUpdate(page, '邮件过滤关键词')
+    const keyword = editor.getByLabel('添加关键词')
+    assert.equal(await keyword.inputValue(), '合同')
+    assert.equal(await editor.getByRole('switch').count(), 0)
+    await keyword.fill('')
+    await expectMailDraftFlag(page, false)
+    await keyword.fill('合同续签')
+    await keyword.press('Enter')
+    await editor.getByRole('alert').waitFor()
+    assert.equal(await keyword.inputValue(), '合同续签')
+    await expectMailDraftFlag(page, true)
+    await editor.getByRole('button', { name: '返回更新' }).click()
+    await editBeforeMailUpdate(page, '邮件过滤关键词')
+    assert.equal(await keyword.inputValue(), '合同续签')
+    await page.evaluate(() => { window.failKeywordSave = false })
+    await editor.getByRole('button', { name: '添加' }).click()
+    await editor.waitFor({ state: 'detached' })
+    await expectMailDraftFlag(page, false)
+    await page.evaluate(() => window.requireMailUpdate(false))
+    await button('移除“合同续签”').waitFor()
+    assert.equal(await page.getByLabel('添加关键词').inputValue(), '')
+    assert.equal(await calls('updateSettings'), 2)
+    assert.equal(await page.evaluate(() => Boolean(window.updateInstalled)), false)
   }, { updateReady: true })
 
   checkReader('mail asks before losing an unadded keyword on internal and host navigation', async (page, button, calls) => {
