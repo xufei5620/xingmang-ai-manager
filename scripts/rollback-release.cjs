@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 坏版本回退的预检，给 publish-release 与 rollback-release 两个工作流调用：
+// 发布与退回工作流共用。scope 校验授权，batch 预检并按批次撤回，legacy-status 只准备旧版状态。
 //
 //   version --manifest <file> --name <清单名>
 //     读出一份更新清单的版本号。发布新版之前，publish-release 用它把线上那份旧清单
@@ -28,11 +28,14 @@
 // 拼进对象路径，任何别的写法都不该出现在这里。
 const fs = require('node:fs')
 const { createHash } = require('node:crypto')
+const { isDeepStrictEqual } = require('node:util')
 const { macosManifestNames } = require('./macos-artifact-names.cjs')
 const {
+  MAX_METADATA_BYTES,
   UPDATE_MANIFEST_NAMES,
   compareReleaseVersions,
   parseLatestMetadata,
+  resolveUpdateUrlForVersion,
   verifyManifestArtifacts,
 } = require('./update-release-utils.cjs')
 
@@ -138,6 +141,374 @@ async function verifyBackup({ file, name, expected, live, baseUrl, allowLocalHtt
   })
 }
 
+const ROOTS = {
+  'xm/windows': 'latest.yml', 'xm/mac': 'latest-mac.yml',
+  'api/windows': 'latest.yml', 'api/mac': 'latest-mac.yml',
+  'xm/linux-x64': 'latest-linux.yml', 'xm/linux-arm64': 'latest-linux-arm64.yml',
+}
+const SLOTS = Object.keys(ROOTS)
+const FIRST_BATCH = SLOTS.slice(0, 4)
+const STATUS = 'service-status.json'
+
+function check(ok, message) {
+  if (!ok) throw new RollbackInputError(message)
+}
+
+// 裸平台按所选站点展开，也允许 xm/windows,api/mac 这样的不对称授权。
+function resolveScope(sites, input) {
+  check(['xm', 'api', 'xm api'].includes(sites), '请选择要退回的站点')
+  const selected = new Set()
+  for (const token of String(input ?? '').split(',')) {
+    const parts = token.trim().split('/')
+    const platform = parts.pop()
+    const matches = SLOTS.filter((slot) => {
+      const [site, name] = slot.split('/')
+      return sites.split(' ').includes(site) && (!parts.length || parts.length === 1 && parts[0] === site)
+        && (platform === name || platform === 'linux' && name.startsWith('linux-'))
+    })
+    check(matches.length > 0, '请明确填写本站支持的平台，多个用逗号隔开')
+    for (const slot of matches) selected.add(slot)
+  }
+  return SLOTS.filter((slot) => selected.has(slot))
+}
+
+function sha256(bytes) {
+  return createHash('sha256').update(bytes).digest('hex')
+}
+
+function matchesRecord(object, expected) {
+  return object && expected && object.id && object.id === expected.id && sha256(object.body) === expected.sha256
+}
+
+// service-status 写入的是 UTC 毫秒时间。不能让 Date.parse 自动纠正的日期参与新旧比较。
+function statusTime(value) {
+  const time = typeof value === 'string' ? Date.parse(value) : NaN
+  return Number.isFinite(time) && new Date(time).toISOString() === value ? time : NaN
+}
+
+// 操作回执与对象同写。重跑时只接受这批、这个键、这份原件产生的回执。
+function receipt(batch, key, original, body) {
+  return 'rb-' + sha256(JSON.stringify([batch, key, original.id, original.sha256, sha256(body)]))
+}
+
+function covers(platforms, platform) {
+  return platforms.includes(platform) || platforms.includes(platform.split('-')[0])
+    || ['x64', 'arm64'].every((arch) => platforms.includes(platform + '-' + arch))
+}
+
+// 撤回坏版本要覆盖整份清单，退回的目标则只要有一种安装包被撤回就不能用。
+// Windows 只发 x64，Mac 两种芯片共用一份清单，Linux 两种架构分别发布。
+function targetBlocked(platform, blocked) {
+  if (!blocked) return true
+  if (platform === 'mac') return blocked.some((name) => name === 'mac' || name.startsWith('mac-'))
+  const pkg = platform === 'windows' ? 'windows-x64' : platform
+  return blocked.includes(pkg) || blocked.includes(pkg.split('-')[0])
+}
+
+function withdrawal(status, version, platforms, { site, target }) {
+  const { applyBadVersions, validReleasePlatforms } = require('./service-status.cjs')
+  // 已有撤回保护也要复核目标，避免重跑时把客户指向装不了的版本。
+  const { minimumVersion, minimumVersionPlatforms } = status
+  if (minimumVersion !== undefined || minimumVersionPlatforms !== undefined) {
+    const scope = validReleasePlatforms(minimumVersionPlatforms)
+    check(typeof minimumVersion === 'string' && PLAIN_VERSION.test(minimumVersion)
+      && (minimumVersionPlatforms === undefined || scope), site + ' 最低版本或平台范围不明，停止回退')
+    if (compareReleaseVersions(minimumVersion, target) > 0) {
+      check(scope && !platforms.some((p) => scope.some((v) => v === p || v.startsWith(p + '-') || p.startsWith(v + '-'))),
+        site + ' 最低版本与退回范围冲突')
+    }
+  }
+  const versions = status.badVersions ?? []
+  const scopes = status.badVersionPlatforms ?? {}
+  check(Array.isArray(versions) && versions.length <= 100 && versions.every((v) => typeof v === 'string' && PLAIN_VERSION.test(v))
+    && typeof scopes === 'object' && !Array.isArray(scopes), '撤回名单格式不明，停止回退')
+  for (const [v, names] of Object.entries(scopes)) {
+    check(versions.includes(v) && validReleasePlatforms(names), '撤回范围不明，停止回退')
+  }
+  if (versions.includes(target)) {
+    const blocked = validReleasePlatforms(scopes[target])
+    const conflict = platforms.find((platform) => targetBlocked(platform, blocked))
+    check(!conflict, `回退目标 ${target} 已在 ${site}/${conflict} 撤回，请核对目标版本和平台，停止回退`)
+  }
+  const existing = validReleasePlatforms(scopes[version])
+  if (versions.includes(version) && (!existing || platforms.every((p) => covers(existing, p)))) return null
+  const next = applyBadVersions(versions, version + '@' + platforms.join('|'), scopes)
+  check(versions.length < 100 || versions.includes(version), '撤回名单超过客户端上限')
+  // 撤回同时阻止自动和手动安装。用唯一一条 rollout 停推会覆盖其他平台的比例。
+  return {
+    ...status,
+    badVersions: versions.includes(version) ? versions : [...versions, version],
+    badVersionPlatforms: { ...scopes, [version]: next.platforms[version] },
+  }
+}
+
+function prepareLegacyStatus(current, withdrawn, alreadySigned, destination) {
+  const tokens = withdrawn.trim().split(/\s+/)
+  const version = requirePlainVersion(tokens[0].split('@')[0], '撤回版本')
+  check(compareReleaseVersions(version, '1.0.0') < 0 && compareReleaseVersions(version, '0.2.20') >= 0,
+    '这个版本不能按旧流程撤回')
+  const platforms = tokens.map((token) => {
+    const [v, platform] = token.split('@')
+    check(v === version && token === version + '@' + platform && ['windows', 'mac', 'linux-x64', 'linux-arm64'].includes(platform),
+      '旧版撤回必须指定同一版本和明确的平台')
+    return platform
+  })
+  const next = withdrawal(current, version, platforms, destination)
+  if (!next && alreadySigned) return null
+  return { ...(next ?? current), updatedAt: new Date().toISOString() }
+}
+
+function classifyRoot(current, entry, record, key, name) {
+  const { target, badVersion, releaseBatchId } = record
+  const version = parseLatestMetadata(current.body.toString('utf8'), name).version
+  if (matchesRecord(current, entry.before) && version === entry.before.version
+    && (version === target || (target === '0.2.28' ? version === '0.2.27' : compareReleaseVersions(version, target) < 0))) return 'before'
+  if (version === target && sha256(current.body) === entry.archive.sha256
+    && current.id === receipt(releaseBatchId, key, entry.published, current.body)) return 'restored'
+  // 批号必须在原始字节里，不能只放在能单独改的元数据里。这样换批必换条件写的 ETag。
+  check(version === badVersion && matchesRecord(current, entry.published)
+    && require('yaml').parse(current.body.toString('utf8'), { maxAliasCount: 0 }).releaseBatchId === releaseBatchId,
+    key + ' 版本、摘要、批次或对象身份不符')
+  return 'published'
+}
+
+async function rollbackBatch({ record, scope, io }) {
+  const { releaseBatchId, target, badVersion, roots, statuses } = record
+  check(typeof releaseBatchId === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(releaseBatchId), '缺少可信发布批号')
+  check(requirePlainVersion(target, '目标') === target && requirePlainVersion(badVersion, '撤回') === badVersion
+    && compareReleaseVersions(target, badVersion) < 0, '撤回版本必须高于目标')
+  const batch = scope.every((s) => FIRST_BATCH.includes(s)) ? FIRST_BATCH : SLOTS.slice(4)
+  check(scope.length && scope.every((slot) => batch.includes(slot)), '每次只退一个发布批次，Linux 单独一批')
+  const sites = new Set(batch.map((slot) => slot.split('/')[0]))
+  const snapshot = new Map()
+  const plans = []
+  const changes = []
+  const feeds = new Set()
+  const audit = (data) => io.log?.({ releaseBatchId, target, badVersion, ...data })
+  async function capture(key, optional = false) {
+    const object = await io.read(key)
+    check(optional && object === null || object?.id && object.etag && Buffer.isBuffer(object.body), key + ' 读取失败或缺少对象身份')
+    snapshot.set(key, object)
+    return object
+  }
+  async function recheck() {
+    for (const [key, expected] of snapshot) {
+      check(isDeepStrictEqual(await io.read(key), expected), key + ' 在回退期间改变，停止后续写入')
+    }
+  }
+  for (const slot of SLOTS) {
+    const [site, platform] = slot.split('/')
+    if (!sites.has(site)) continue
+    const name = ROOTS[slot]
+    const key = site + '/' + name
+    const entry = roots[slot]
+    const outside = !batch.includes(slot)
+    const current = await capture(key, outside && entry?.before === null)
+    if (outside) {
+      check(current === null ? entry.before === null : matchesRecord(current, entry?.before), key + ' 批外对照不符')
+      audit({ key, state: 'outside', id: current?.id, sha256: current && sha256(current.body) })
+      continue
+    }
+    check(entry?.before?.id && entry.published?.id && entry.archive?.id && entry.published.id !== entry.before.id
+      && [entry.before, entry.published, entry.archive].every((item) => /^[a-f0-9]{64}$/.test(item.sha256)), key + ' 发布记录不完整')
+    const state = classifyRoot(current, entry, record, key, name)
+    const selected = scope.includes(slot)
+    const backup = await capture(site + '/manifests/' + target + '/' + name)
+    check(matchesRecord(backup, entry.archive) && parseLatestMetadata(backup.body.toString('utf8'), name).version === target,
+      key + ' 归档与记录不符')
+    audit({ key, state, selected, id: current.id, sha256: sha256(current.body) })
+    plans.push({ key, site, name, platform, backup, state, selected, entry })
+  }
+
+  for (const site of sites) {
+    const key = site + '/' + STATUS
+    const current = await io.read(key)
+    check(current?.etag && Buffer.isBuffer(current.body), key + ' 状态读取失败或缺少条件写入依据')
+    const baseline = statuses[site]
+    const status = JSON.parse(current.body.toString('utf8'))
+    check(baseline?.id && /^[a-f0-9]{64}$/.test(baseline.sha256), key + ' 缺少状态发布记录')
+    const prior = current.id === receipt(releaseBatchId, key, baseline, current.body)
+    const updated = !prior && !matchesRecord(current, baseline)
+    if (updated) {
+      // service-status 用普通上传替换状态，保留批号但不带 object-id。只接受签名时间
+      // 严格晚于冻结记录的同批状态。带未知身份的对象、缺时间依据的旧记录都不能猜。
+      const time = statusTime(status.updatedAt)
+      check(current.id === undefined && status.releaseBatchId === releaseBatchId
+        && (status.site === undefined || status.site === site)
+        && time > statusTime(baseline.updatedAt) && time <= Date.now(), key + ' 状态不属于本批或无法确认更新顺序')
+    }
+    const local = plans.filter((p) => p.site === site)
+    const restored = local.filter((p) => p.state === 'restored')
+    const hits = local.filter((p) => p.selected && p.state === 'published')
+    if (prior || restored.length || hits.length) {
+      check(status.releaseBatchId === releaseBatchId, key + ' 状态批号不符')
+      feeds.add(key)
+    }
+    io.verifyStatus(status)
+    snapshot.set(key, current)
+    if (updated) audit({ key, state: 'updated', updatedAt: status.updatedAt, sha256: sha256(current.body) })
+    if (restored.length) {
+      check(!withdrawal(status, badVersion, restored.map((p) => p.platform), { site, target }), key + ' 已恢复但缺少撤回保护，转人工处理')
+      for (const p of restored) feeds.add(p.key)
+    }
+    if (!hits.length) continue
+    const platforms = hits.map((p) => p.platform)
+    const next = withdrawal(status, badVersion, platforms, { site, target })
+    if (next) changes.push({ key, next, original: baseline })
+    audit({ key, platforms, action: next ? 'withdraw' : 'protected' })
+  }
+  // 本批整组先验完。未切换的旧根不送进 planPlatform，更不拿旧根的版本当坏版本。
+  for (const plan of plans) {
+    const { site, name, backup, selected, state } = plan
+    if (selected && state === 'published') check(planPlatform(badVersion, target) === 'rollback', '目标版本不对')
+    await io.verifyArchive(site, name, backup.body)
+  }
+  for (const change of changes) {
+    const now = new Date()
+    check(!change.next.updatedAt || Date.parse(change.next.updatedAt) < now.getTime(), '状态时间异常，停止签写')
+    const signed = io.sign({ ...change.next, updatedAt: now.toISOString() })
+    io.verifyStatus(signed)
+    change.body = Buffer.from(JSON.stringify(signed, null, 2) + '\n')
+    check(change.body.length <= 16384, '签名状态超过客户端上限')
+  }
+  for (const plan of plans.filter((p) => p.selected && p.state === 'published')) {
+    feeds.add(plan.key)
+    changes.push({ key: plan.key, body: plan.backup.body, original: plan.entry.published })
+  }
+  for (const { key, body, original } of changes) {
+    await recheck()
+    const previous = snapshot.get(key)
+    const id = receipt(releaseBatchId, key, original, body)
+    audit({ key, action: 'conditional', before: previous.id, etag: previous.etag, id, sha256: sha256(body) })
+    try {
+      await io.write(key, body, id, previous)
+    } catch (error) {
+      const actual = await io.read(key)
+      audit({ key, action: actual?.id === id && body.equals(actual.body) ? 'committed' : 'unconfirmed' })
+      throw error
+    }
+    const actual = await io.read(key)
+    check(actual?.id === id && actual.etag && body.equals(actual.body), key + ' 写后读回不符，停止后续写入')
+    if (key.endsWith(STATUS)) io.verifyStatus(JSON.parse(actual.body))
+    snapshot.set(key, actual)
+    audit({ key, action: 'committed', id, sha256: sha256(actual.body) })
+  }
+  await recheck()
+  for (const key of feeds) await io.verifyFeed(key, snapshot.get(key).body)
+  audit({ action: 'verified', writes: changes.length })
+}
+
+function dispatch(env) {
+  const scope = resolveScope(env.SITES, env.PLATFORMS)
+  const bad = requirePlainVersion(env.BAD_VERSION, '撤回版本')
+  const target = requirePlainVersion(env.TO_VERSION, '回退目标')
+  check(compareReleaseVersions(bad, '0.2.20') >= 0 && compareReleaseVersions(bad, target) > 0, '版本太早不支持按平台撤回，或回退目标不低于坏版本')
+  const batchId = env.BATCH_ID?.trim()
+  const mode = batchId || compareReleaseVersions(target, '0.2.28') >= 0 || compareReleaseVersions(bad, '1.0.0') >= 0 ? 'batch' : 'legacy'
+  check(mode === 'legacy' || batchId, '本次回退必须指定发布批号')
+  return { scope, bad, target, mode }
+}
+
+// ROLLBACK_RECORD 由 release 环境保管，发布前冻结，与本次授权的批号和版本分别核对。
+// roots[站/平台] = { before: { version, id, sha256 }, published: { id, sha256 }, archive: { id, sha256 } }
+// 批外只提供 before（确认不存在时为 null）；statuses[站] = { id, sha256, updatedAt }。id 是同一次
+// PUT 附带的唯一 object-id。批内新清单及状态的正文也要有 releaseBatchId，禁止相同字节跨批复用。
+function approvedRecord(env, request) {
+  check(request.mode === 'batch' && env.ROLLBACK_RECORD, '没有受信发布记录，停止回退')
+  check(sha256(env.ROLLBACK_RECORD) === env.RECORD_SHA256?.trim().toLowerCase(), '获批发布记录摘要缺失或不符，停止回退')
+  const record = JSON.parse(env.ROLLBACK_RECORD)
+  check(record.releaseBatchId === env.BATCH_ID?.trim() && record.badVersion === request.bad && record.target === request.target,
+    '批号或版本与受信发布记录不符')
+  for (const site of ['xm', 'api']) {
+    const digest = env[site.toUpperCase() + '_MAC_SHA256']?.trim()
+    if (!digest) continue
+    check(!request.scope.some((slot) => slot.startsWith('xm/linux-')), 'Linux 批次请留空 Mac 归档摘要')
+    check(record.roots?.[site + '/mac']?.archive?.sha256 === digest.toLowerCase(), site + ' 站 Mac 归档摘要不符')
+  }
+  return record
+}
+
+function createOrigin(env, run = require('node:child_process').spawnSync) {
+  const path = require('node:path')
+  check(/^[a-f0-9]{32}$/.test(env.R2_ACCOUNT_ID) && env.R2_BUCKET && env.RUNNER_TEMP, '源站参数不完整')
+  const dir = fs.mkdtempSync(path.join(env.RUNNER_TEMP, 'rollback-'))
+  const file = path.join(dir, 'object')
+  const endpoint = 'https://' + env.R2_ACCOUNT_ID + '.r2.cloudflarestorage.com'
+  function request(key, command, args) {
+    const [site, ...rest] = key.split('/')
+    const prefix = site === 'xm' ? env.OBJECT_PREFIX : env.API_OBJECT_PREFIX
+    const result = run('aws', ['s3api', command, '--endpoint-url', endpoint, '--bucket', env.R2_BUCKET,
+      '--key', [prefix, ...rest].join('/'), '--output', 'json', '--no-cli-pager', ...args], {
+      encoding: 'utf8', timeout: 60000, maxBuffer: 65536,
+      env: { PATH: env.PATH, AWS_DEFAULT_REGION: 'auto', AWS_MAX_ATTEMPTS: '1',
+        AWS_ACCESS_KEY_ID: env.AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY: env.AWS_SECRET_ACCESS_KEY },
+    })
+    if (command === 'get-object' && result.status !== 0 && /\(NoSuchKey\)/.test(result.stderr)) return null
+    check(result.status === 0, key + ' 源站读写失败或条件不满足，停止回退')
+    return JSON.parse(result.stdout || '{}')
+  }
+  return {
+    read(key) {
+      const limit = key.endsWith(STATUS) ? 16384 : MAX_METADATA_BYTES
+      const meta = request(key, 'get-object', ['--range', 'bytes=0-' + limit, file])
+      if (!meta) return null
+      const body = fs.readFileSync(file)
+      check(body.length <= limit && body.length === meta.ContentLength, key + ' 大小不符')
+      return { id: meta.Metadata?.['object-id'], etag: meta.ETag, body }
+    },
+    write(key, body, id, previous) {
+      fs.writeFileSync(file, body)
+      request(key, 'put-object', ['--body', file, '--if-match', previous.etag, '--metadata', 'object-id=' + id,
+        '--cache-control', 'no-cache', '--content-type', key.endsWith(STATUS) ? 'application/json; charset=utf-8' : 'text/yaml'])
+    },
+  }
+}
+
+async function verifyFeedBytes(key, expected, baseUrl) {
+  const name = key.split('/')[1]
+  const response = await fetch(new URL(name, baseUrl), {
+    redirect: 'error', signal: AbortSignal.timeout(30000), headers: { 'cache-control': 'no-cache' },
+  })
+  check(response.status === 200 && response.body, key + ' 更新线路读取失败')
+  let offset = 0
+  for await (const chunk of response.body) {
+    check(expected.subarray(offset, offset + chunk.length).equals(chunk), key + ' 更新线路尚未同步')
+    offset += chunk.length
+  }
+  check(offset === expected.length, key + ' 更新线路内容不完整')
+}
+
+function releaseIO(env) {
+  const { readPinnedPublicKeys, verifyManifestText, loadSigningKey } = require('./update-manifest-signature.cjs')
+  const { inspectStatusSignature, signStatus } = require('./service-status-signature.cjs')
+  const pinned = readPinnedPublicKeys()
+  const base = (site) => resolveUpdateUrlForVersion(require('../package.json').version, site)
+  return {
+    ...createOrigin(env),
+    verifyStatus(status) {
+      check(inspectStatusSignature(status, pinned) === 'signed', '源站状态验签不通过')
+    },
+    sign(status) {
+      return signStatus(status, loadSigningKey(env.XINGMANG_UPDATE_SIGNING_KEY), pinned)
+    },
+    async verifyArchive(site, name, body) {
+      const text = body.toString('utf8')
+      verifyManifestText(text, pinned, { site, name })
+      await verifyManifestArtifacts({ baseUrl: base(site), metadataText: text, metadataFile: name })
+    },
+    async verifyFeed(key, body) {
+      const [site, name] = key.split('/')
+      await verifyFeedBytes(key, body, base(site))
+      if (site === 'xm' && (name === STATUS || name === 'latest.yml')) {
+        await verifyFeedBytes(key, body, 'https://xm-direct.solov.cc/xingmang-manager/')
+      }
+    },
+    log(event) {
+      console.log(JSON.stringify({ time: new Date().toISOString(), actor: env.GITHUB_ACTOR, ...event }))
+    },
+  }
+}
+
 function parseArguments(argv) {
   const [command, ...rest] = argv
   const options = {}
@@ -151,6 +522,47 @@ function parseArguments(argv) {
 
 async function main(argv) {
   const { command, options } = parseArguments(argv)
+  if (command === 'legacy-status') {
+    const { parseCurrentStatus, describeStatus } = require('./service-status.cjs')
+    const { inspectStatusSignature } = require('./service-status-signature.cjs')
+    const { readPinnedPublicKeys } = require('./update-manifest-signature.cjs')
+    const { site } = options
+    check(site === 'xm' || site === 'api', '请选择要退回的站点')
+    const target = requirePlainVersion(options.target, '回退目标')
+    const text = fs.existsSync(options.current) ? fs.readFileSync(options.current, 'utf8') : null
+    const current = parseCurrentStatus(text)
+    const signature = text === null ? null : inspectStatusSignature(current, readPinnedPublicKeys())
+    const seeded = options.seed === 'yes'
+    const next = prepareLegacyStatus(current, options.withdrawn, !seeded && signature === 'signed', { site, target })
+    if (next) {
+      // stdout 只留给工作流读取动作。只展示待签的发布设置，不输出公告等自由文本。
+      console.warn(`== ${site === 'api' ? '历史站' : '星芒站'} 将签写的设置（${next.updatedAt}）`)
+      for (const line of describeStatus(next)) {
+        if (/^(撤回的版本|分批放量|最低版本)：/.test(line)) console.warn(line.replace(/[\r\n]/g, ' '))
+      }
+    }
+    if (signature === 'unsigned' || signature === 'signature') {
+      const source = seeded ? '历史站沿用的星芒站' : site === 'api' ? '历史站' : '星芒站'
+      const reason = signature === 'unsigned' ? '还没有发布者签名' : '跟发布者签名对不上'
+      // 工作流用命令替换读取 stdout 的 sign / protected，提醒要单独送到日志。
+      console.warn(`::warning::${source}状态文件中的撤回名单、分批放量和最低版本${reason}，本次将重新签名，请核对这些设置。`)
+    }
+    if (next) fs.writeFileSync(options.output, JSON.stringify(next, null, 2) + '\n')
+    console.log(next ? 'sign' : 'protected')
+    return
+  }
+  if (command === 'scope' || command === 'batch') {
+    const request = dispatch(process.env)
+    if (command === 'scope') {
+      console.log('mode=' + request.mode)
+      console.log('scope=' + request.scope.join(' '))
+      console.log('bad=' + request.bad)
+    } else {
+      const record = approvedRecord(process.env, request)
+      await rollbackBatch({ record, scope: request.scope, io: releaseIO(process.env) })
+    }
+    return
+  }
   if (command === 'version') {
     console.log(manifestVersion(options.manifest, options.name))
     return
@@ -177,7 +589,7 @@ async function main(argv) {
     })
     return
   }
-  throw new RollbackInputError(`用法：rollback-release.cjs version|plan|mac-mode|check-mac|verify --manifest <file> --name <${UPDATE_MANIFEST_NAMES.join('|')}> [--expect <版本> --live <版本> --base <更新目录>]`)
+  throw new RollbackInputError('用法：rollback-release.cjs scope|batch|legacy-status|version|plan|mac-mode|check-mac|verify')
 }
 
 if (require.main === module) {
@@ -187,4 +599,7 @@ if (require.main === module) {
   })
 }
 
-module.exports = { RollbackInputError, checkMacArchive, inspectBackup, macMode, manifestVersion, planPlatform, requirePlainVersion, verifyBackup }
+module.exports = {
+  RollbackInputError, checkMacArchive, inspectBackup, macMode, manifestVersion, planPlatform, requirePlainVersion, verifyBackup,
+  resolveScope, dispatch, approvedRecord, rollbackBatch, createOrigin, verifyFeedBytes, prepareLegacyStatus,
+}

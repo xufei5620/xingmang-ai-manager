@@ -1370,6 +1370,46 @@ test('verify-update-feed exposes a Linux mode that names both architectures', as
   assert.doesNotMatch(result.stdout, /Windows|macOS/)
 })
 
+for (const arch of ['x64', 'arm64']) {
+  test(`verify-update-feed checks only the selected Linux ${arch} manifest and deb after rollback`, async (t) => {
+    const { directory, debs } = await createLinuxFixtureDirectory(t)
+    const { manifest, fileName, contents } = debs[arch]
+    const requested = []
+    const baseUrl = await serveFixtureDirectory(t, directory, (request) => {
+      requested.push(request.url)
+      return false
+    })
+    const platform = `linux-${arch}`
+    const result = await runNodeScript(path.join(__dirname, 'verify-update-feed.cjs'), [
+      baseUrl, '--allow-local', '--site=xm', `--platform=${platform}`,
+    ])
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout.trim(), `更新源校验通过：星芒站：Linux ${arch} v1.2.3（Linux ${arch} 元数据、deb 安装包）`)
+    assert.deepEqual(requested, [`/${manifest}`, `/${fileName}`])
+
+    await fs.promises.writeFile(path.join(directory, fileName), Buffer.alloc(contents.length))
+    const options = { baseUrl, allowLocalHttp: true, platform }
+    await assert.rejects(verifyRemoteFeed(options), { code: 'REMOTE_ARTIFACT_HASH_MISMATCH' })
+    requested.length = 0
+    const metadataOnly = await verifyRemoteFeed({ ...options, verifyAssets: false })
+    assert.deepEqual(Object.keys(metadataOnly.linux), [arch])
+    assert.deepEqual(requested, [`/${manifest}`])
+  })
+}
+
+test('Linux feed verification rejects unknown architecture selectors before requesting a manifest', async (t) => {
+  const { directory } = await createLinuxFixtureDirectory(t)
+  const requested = []
+  const baseUrl = await serveFixtureDirectory(t, directory, (request) => {
+    requested.push(request.url)
+    return false
+  })
+  for (const platform of ['linux-', 'linux-ia32', 'linux-amd64', 'linux-x64-extra']) {
+    await assert.rejects(verifyRemoteFeed({ baseUrl, allowLocalHttp: true, platform }), { code: 'VERIFY_PLATFORM_INVALID' })
+  }
+  assert.deepEqual(requested, [])
+})
+
 test('a Linux manifest backup is verified by downloading its deb, with no blockmap to ask for', async (t) => {
   const { directory, debs } = await createLinuxFixtureDirectory(t)
   const baseUrl = await serveFixtureDirectory(t, directory)
