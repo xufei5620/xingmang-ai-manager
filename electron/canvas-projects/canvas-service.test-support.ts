@@ -1,5 +1,7 @@
-import { vi } from 'vitest'
-import type { CanvasDomainEvent } from '../ui-bridge/core/canvas-contract'
+import { randomUUID } from 'node:crypto'
+import path from 'node:path'
+import { expect, vi } from 'vitest'
+import type { CanvasDomainEvent, CanvasGenerateImagesInput, CanvasTurn } from '../ui-bridge/core/canvas-contract'
 import type { UiResult } from '../ui-bridge/core/common'
 import { canvasFixture, solidPng } from './canvas-fixture.test-support'
 import type { CanvasModelSource } from './canvas-models'
@@ -137,4 +139,34 @@ export async function canvasServiceFixture(options: Partial<CanvasServiceOptions
       }, { timeout: 25_000, interval: 10 })
     },
   }
+}
+
+/** 一次出图请求，每次一个新编号。 */
+export function draw(extra: Partial<CanvasGenerateImagesInput> = {}): CanvasGenerateImagesInput {
+  return { clientRequestId: randomUUID(), prompt: '一杯咖啡', modelId: 'gpt-image-2', ratio: '1:1', count: 1, referenceAssetIds: [], ...extra }
+}
+
+export function lastTurn(events: readonly { readonly type: string }[]): CanvasTurn {
+  const found = events.filter((event): event is { readonly type: 'turn-changed'; readonly turn: CanvasTurn } => event.type === 'turn-changed').at(-1)
+  if (!found) throw new Error('no turn event')
+  return found.turn
+}
+
+export async function boardWithRefusedPicture(siteId: 'solov' | 'solov-api', count: 1 | 2 = 1) {
+  const fixture = await canvasServiceFixture({ siteId })
+  const { service, host, events } = fixture.open()
+  const { projectId, revision } = dataOf(await service.createProject({}))
+  fixture.readSpace.mockResolvedValue({ availableBytes: 1024, totalBytes: 1024 ** 4, measuredPath: fixture.userData, deviceId: null })
+  dataOf(await service.generateImages(draw({ projectId, count })))
+  await fixture.idle(host)
+  fixture.readSpace.mockReset()
+  const [original, sibling] = lastTurn(events).outputs
+  expect(original).toMatchObject({ status: 'failed', charge: 'not-charged' })
+  expect(fixture.relay).not.toHaveBeenCalled()
+  const retry = draw({ projectId, retryOutputId: original.outputId })
+  const pendingTurns = [{ turnId: retry.clientRequestId, retryOutputId: original.outputId }]
+  const document = { nodes: [], edges: [], pendingTurns }
+  dataOf(await service.saveProject({ projectId, baseRevision: revision, document }))
+  const file = path.join(fixture.account(), 'projects', 'v1', projectId, 'turns.json')
+  return { fixture, projectId, retry, document, file, original, sibling }
 }
