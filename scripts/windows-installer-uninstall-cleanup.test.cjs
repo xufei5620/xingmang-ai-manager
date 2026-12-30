@@ -389,6 +389,8 @@ function createNsisRuntime({
   uninstallOldVersionImpl = () => ({ exitCode: 0, errors: false }),
   nativeFunctions = {},
   systemCall,
+  silent = false,
+  updated = false,
   messageBoxReply = null,
 } = {}) {
   const initialDefines = {
@@ -435,7 +437,7 @@ function createNsisRuntime({
   let errorFlag = false
   let errorLevel = 0
 
-  const expandVars = (text) => text.replace(/\$(R[0-9]|[0-9]|[A-Za-z_][A-Za-z0-9_.]*)/g, (whole, name) => (
+  const expandVars = (text) => text.replaceAll('$\\r', '\r').replaceAll('$\\n', '\n').replace(/\$(R[0-9]|[0-9]|[A-Za-z_][A-Za-z0-9_.]*)/g, (whole, name) => (
     vars.has(name) ? vars.get(name) : whole
   ))
 
@@ -476,6 +478,8 @@ function createNsisRuntime({
   const evalCondition = (condRaw) => {
     const cond = condRaw.trim()
     if (cond === '${Errors}') return errorFlag
+    if (cond === '${Silent}') return silent
+    if (cond === '${isUpdated}') return updated
     const fe = cond.match(/^\$\{FileExists\}\s+(.+)$/)
     if (fe) return fileExists(unquoteNsis(fe[1]))
     const m = cond.match(/^(.+?)\s+(==|!=|<>|<|>|<=|>=|=)\s+(.+)$/)
@@ -691,10 +695,12 @@ function createNsisRuntime({
 
       const msgMatch = line.match(/^MessageBox\s+([^\s]+)\s+"([^"]*)"(.*)$/)
       if (msgMatch) {
-        messageBoxes.push({ flags: msgMatch[1], text: expandVars(msgMatch[2]) })
         const tailArgs = parseNsisArguments(msgMatch[3].trim())
-        if (messageBoxReply && tailArgs.length >= 2) {
-          const replyIdx = tailArgs.indexOf(messageBoxReply)
+        const defaultReply = tailArgs[0] === '/SD' ? tailArgs.splice(0, 2)[1] : null
+        if (!silent || !defaultReply) messageBoxes.push({ flags: msgMatch[1], text: expandVars(msgMatch[2]) })
+        const reply = silent && defaultReply ? defaultReply : messageBoxReply
+        if (reply && tailArgs.length >= 2) {
+          const replyIdx = tailArgs.indexOf(reply)
           if (replyIdx !== -1 && tailArgs[replyIdx + 1]) {
             const label = tailArgs[replyIdx + 1]
             assert.ok(labels.has(label), `unknown MessageBox label ${label}`)
@@ -959,8 +965,7 @@ function createNsisRuntime({
           continue
         }
         if (fnName === 'uninstallOldVersion') {
-          stack.pop()
-          const res = uninstallOldVersionImpl()
+          const res = uninstallOldVersionImpl(stack.pop())
           errorFlag = Boolean(res.errors)
           vars.set('R0', String(res.exitCode ?? 0))
           ip += 1
@@ -974,8 +979,8 @@ function createNsisRuntime({
         continue
       }
 
-      if (systemCall && line.startsWith('System::Call ')) {
-        systemCall(line, vars)
+      if (systemCall && line.startsWith('System::')) {
+        systemCall(line, vars, stack)
         ip += 1
         continue
       }
@@ -1588,6 +1593,434 @@ test('renamed current build upgrades 0.2.19-0.2.27 using frozen historical filen
   assert.equal(hkcuMasquerade.runMacro('xingmangCheckPreviousInstall', ['HKCU']).outcome, 'quit')
 })
 
+// Run the real installer code with an in-memory process snapshot. Only Win32 API calls
+// are replaced. In particular the doubles never choose the directory, owner or session.
+function desktopSession({
+  sessionId = 17, user = '测试 用户', domain = 'PC', processes = [], scanFailure = false,
+  beforeScan, refuseClose = false, ...options
+} = {}) {
+  const buffers = new Map()
+  const closed = []
+  const handles = new Map()
+  const registry = buildRegistryForVersion({ version: '0.2.27' })
+  registry.HKCU = structuredClone(registry.HKLM)
+  let snapshot, index, saved
+  let scans = 0
+  function handle(key) {
+    assert.ok(handles.has(key), 'missing or prematurely closed handle ' + key)
+    return handles.get(key)
+  }
+  const runtime = createNsisRuntime({
+    registry,
+    systemCall(line, vars, stack) {
+      const set = (name, value) => vars.set(name, String(value))
+      const ok = success => set('R0', success ? 1 : 0)
+      const reg = name => name.startsWith('r') ? name.slice(1) : name
+      if (line === 'System::Store "s"') {
+        saved = [...vars].filter(([name]) => /^R?\d$/.test(name))
+      } else if (line === 'System::Store "l"') {
+        assert.equal(handles.size, 0)
+        assert.equal(buffers.size, 0)
+        for (const [name, value] of saved) vars.set(name, value)
+      } else if (line.includes('GetCurrentProcessId() i .R8')) set('R8', 301)
+      else if (line.includes('ProcessIdToSessionId(i R8, *i .R1) i .R0')) {
+        assert.equal(vars.get('R8'), '301')
+        set('R1', sessionId ?? 42)
+        ok(sessionId !== null)
+      } else if (line.includes('WTSQuerySessionInformationW')) {
+        assert.equal(vars.get('R1'), String(sessionId))
+        const [, field] = line.match(/\(p 0, i R1, i (5|7), \*p \.R2, \*i \.R3\) i \.R0/)
+        const value = field === '5' ? user : domain
+        ok(value !== null)
+        if (value !== null) {
+          buffers.set(field, value)
+          set('R2', field)
+          set('R3', 2 * (value.length + 1))
+        }
+      } else if (line.includes('lstrcpynW(w .R4, p R2, i 257)')) {
+        set('R4', buffers.get(vars.get('R2')).slice(0, 256))
+        set('R0', 3000)
+      } else if (line.includes('StrPBrkW(w R4, w R5) p .R0')) {
+        set('R0', [...vars.get('R4')].some(ch => vars.get('R5').includes(ch)) ? 3000 : 0)
+      } else if (line.includes('WTSFreeMemory(p R2)')) {
+        assert.ok(buffers.delete(vars.get('R2')))
+      } else if (line.includes('CreateToolhelp32Snapshot(i 2, i 0) p .R2')) {
+        beforeScan?.(++scans, processes)
+        snapshot = [...processes]
+        index = -1
+        set('R2', scanFailure === true ? -1 : 500)
+        if (scanFailure !== true) handles.set('500', snapshot)
+      } else if (line.includes('*(i 556, i, i, p, i, i, i, i, i, &w260) p .R3')) {
+        set('R3', 600)
+        buffers.set('600', 'entry')
+      } else if (/Process32(First|Next)W\(p R2, p R3\) i \.R4 \?e/.test(line)) {
+        assert.equal(handle(vars.get('R2')), snapshot)
+        assert.equal(buffers.get(vars.get('R3')), 'entry')
+        assert.equal(line.includes('FirstW'), index === -1)
+        index += 1
+        set('R4', index < snapshot.length ? 1 : 0)
+        stack.push(scanFailure === 'partial' ? '5' : '18')
+      } else if (line.includes('*$R3(i, i, i .r0, p, i, i, i, i, i, &w260 .r1)')) {
+        set('0', snapshot[index].pid ?? 1000 + index)
+        set('1', snapshot[index].image)
+      } else if (line.includes('OpenProcess(')) {
+        const [, access] = line.match(/OpenProcess\(i (0x100[01]), i 0, i r0\) p \.R9/)
+        const p = snapshot.find((item, i) => (item.pid ?? 1000 + i) === Number(vars.get('0')))
+        assert.ok(p)
+        set('R9', p.inaccessible ? 0 : 700)
+        if (!p.inaccessible) handles.set('700', { process: p, access })
+      } else if (line.includes('QueryFullProcessImageNameW(p R9, i 0, w .r2, *i 1024 r3) i .R0')) {
+        const { process: p } = handle(vars.get('R9'))
+        const location = p.directory === undefined ? oldFolder : p.directory
+        const imagePath = location + '\\' + (p.actualImage ?? p.image)
+        ok(Boolean(location) && imagePath.length < 1024)
+        set('2', imagePath)
+        set('3', imagePath.length)
+      } else if (line.includes('CompareStringOrdinal(')) {
+        const [, left, right, output] = line.match(/CompareStringOrdinal\(w (.\d), i -1, w (.\d), i -1, i 1\) i \.(.\d)/)
+        const a = vars.get(reg(left)).toUpperCase()
+        const b = vars.get(reg(right)).toUpperCase()
+        set(reg(output), a === b ? 2 : a < b ? 1 : 3)
+      } else if (line.includes('OpenProcessToken(p R9, i 8, *p .r5) i .R0')) {
+        const { process: p } = handle(vars.get('R9'))
+        ok(!p.noToken)
+        set('5', 800)
+        if (!p.noToken) handles.set('800', p)
+      } else if (line.includes('GetTokenInformation(p r5, i 12, *i .r2, i 4, *i .r3) i .R0')) {
+        const p = handle(vars.get('5'))
+        set('2', p.session)
+        ok(p.session !== null)
+      } else if (line === 'System::Alloc 96') {
+        stack.push('900')
+        buffers.set('900', null)
+      } else if (line.includes('GetTokenInformation(p r5, i 1, p r6, i 96, *i .r3) i .R0')) {
+        assert.ok(buffers.has(vars.get('6')))
+        const p = handle(vars.get('5'))
+        buffers.set(vars.get('6'), p.account)
+        ok(p.account !== undefined)
+      } else if (line.includes('*$6(p .r7)')) {
+        set('7', buffers.get(vars.get('6')) ?? '')
+      } else if (line.includes('LookupAccountSidW(p 0, p r7, w .r8, *i 1024, w .r9, *i 1024, *i .r3) i .R0')) {
+        const [tokenDomain, tokenUser] = vars.get('7').split('\\')
+        ok(Boolean(tokenUser))
+        set('3', 1)
+        set('8', tokenUser ?? '')
+        set('9', tokenDomain)
+      } else if (line.includes('TerminateProcess(p R9, i 1) i .R0')) {
+        const { process: p, access } = handle(vars.get('R9'))
+        assert.equal(access, '0x1001')
+        assert.ok(processes.includes(p))
+        closed.push(p)
+        if (!refuseClose) processes.splice(processes.indexOf(p), 1)
+        ok(!refuseClose)
+      } else if (line.includes('CloseHandle(')) {
+        const [, name] = line.match(/CloseHandle\(p (.\d)\)/)
+        assert.ok(handles.delete(vars.get(reg(name))))
+      } else if (line.startsWith('System::Free ')) {
+        assert.ok(buffers.delete(vars.get(line.split('$')[1])))
+      } else {
+        assert.fail(line)
+      }
+    },
+    ...options,
+  })
+  // Retry tests normally enter after the installer preflight and the builder's first attempt.
+  if (!options.buildUninstaller && !options.installDir) {
+    runtime.vars.set('xingmangShellAppDirectory', oldFolder)
+    runtime.vars.set('xingmangUserAppDirectory', oldFolder)
+  }
+  return { ...runtime, buffers, processes, closed }
+}
+
+test('a different installation never blocks a silent install or uninstall, even with the same desktop login', () => {
+  for (const buildUninstaller of [false, true]) {
+    const others = [newFolder, oldFolder + '-test', oldFolder + '\\archive'].map(directory => ({
+      image: HISTORICAL_EXECUTABLE, account: 'PC\\测试 用户', session: 17, directory,
+    }))
+    const rt = desktopSession({ buildUninstaller, silent: true, updated: true, processes: [...others] })
+    assert.equal(rt.runMacro('customCheckAppRunning').outcome, 'done')
+    assert.deepEqual(rt.processes, others)
+    assert.deepEqual(rt.messageBoxes, [])
+    assert.deepEqual(rt.execCalls, [])
+  }
+})
+
+test('interactive confirmation and the final check select the exact executable in the destination', () => {
+  for (const buildUninstaller of [false, true]) {
+    for (const image of ['星芒 AI.exe', HISTORICAL_EXECUTABLE]) {
+      const target = { image, account: 'PC\\测试 用户', session: 17, directory: newFolder }
+      const other = { ...target, directory: oldFolder }
+      const rt = desktopSession({
+        buildUninstaller, installDir: newFolder, appExecutableFilename: '星芒 AI.exe',
+        processes: [other, target], messageBoxReply: 'IDOK',
+      })
+      assert.equal(rt.runMacro('customCheckAppRunning').outcome, 'done')
+      assert.deepEqual(rt.processes, [other])
+      assert.equal(rt.messageBoxes.length, 1)
+    }
+  }
+})
+
+test('an unknown image path blocks handoff without attempting a close', () => {
+  for (const hook of ['customCheckAppRunning', 'customUnInstallCheck', 'customUnInstallCheckCurrentUser']) {
+    const unknown = { image: HISTORICAL_EXECUTABLE, account: 'PC\\测试 用户', session: 17, directory: null }
+    const rt = desktopSession({
+      processes: [unknown], messageBoxReply: hook === 'customCheckAppRunning' ? 'IDOK' : 'IDRETRY',
+      uninstallOldVersionImpl: () => assert.fail('ownership was not established'),
+    })
+    rt.vars.set('R0', '2')
+    assert.equal(rt.runMacro(hook).errorLevel, 2)
+    assert.deepEqual(rt.processes, [unknown])
+    assert.deepEqual(rt.closed, [])
+    assert.deepEqual(rt.execCalls, [])
+  }
+})
+
+test('a changed image, directory or owner at confirmation is checked again on a fresh handle', () => {
+  const target = { image: HISTORICAL_EXECUTABLE, account: 'PC\\测试 用户', session: 17, pid: 725 }
+  for (const [change, expected] of [
+    [{ actualImage: 'terminal.exe' }, 'done'], [{ directory: newFolder }, 'done'],
+    [{ directory: null }, 'quit'], [{ account: 'OTHER\\测试 用户' }, 'quit'],
+    [{ session: 18 }, 'quit'], [{ noToken: true }, 'quit'], [{ inaccessible: true }, 'quit'],
+  ]) {
+    const replacement = { ...target, ...change }
+    const rt = desktopSession({
+      processes: [target], messageBoxReply: 'IDOK',
+      beforeScan(scan, list) { if (scan === 2) list[0] = replacement },
+    })
+    assert.equal(rt.runMacro('customCheckAppRunning').outcome, expected)
+    assert.deepEqual(rt.processes, [replacement])
+    assert.deepEqual(rt.closed, [])
+  }
+})
+
+test('an incomplete enumeration or a newly busy target prevents handoff without closing another installation', () => {
+  const target = { image: HISTORICAL_EXECUTABLE, account: 'PC\\测试 用户', session: 17 }
+  const other = { ...target, directory: newFolder }
+  for (const buildUninstaller of [true, false]) {
+    const rt = desktopSession({
+      processes: [other], buildUninstaller, silent: true,
+      beforeScan(scan, list) { if (scan === 2) list.push(target) },
+    })
+    assert.equal(rt.runMacro('customCheckAppRunning').errorLevel, 2)
+    assert.deepEqual(rt.processes, [other, target])
+    assert.deepEqual(rt.closed, [])
+    const partial = desktopSession({ processes: [other], buildUninstaller, silent: true, scanFailure: 'partial' })
+    assert.equal(partial.runMacro('customCheckAppRunning').errorLevel, 2)
+    assert.deepEqual(partial.closed, [])
+  }
+})
+
+test('only the installer checks previously verified locations when the destination changes', () => {
+  for (const buildUninstaller of [true, false]) {
+    const outside = { image: HISTORICAL_EXECUTABLE, account: 'PC\\测试 用户', session: 17, directory: 'E:\\other' }
+    const old = { ...outside, directory: oldFolder }
+    const rt = desktopSession({
+      buildUninstaller, installDir: newFolder, processes: [old, outside], messageBoxReply: 'IDOK',
+    })
+    rt.vars.set('xingmangShellAppDirectory', oldFolder)
+    assert.equal(rt.runMacro('customCheckAppRunning').outcome, 'done')
+    assert.deepEqual(rt.closed, buildUninstaller ? [] : [old])
+    assert.deepEqual(rt.processes, buildUninstaller ? [old, outside] : [outside])
+    if (!buildUninstaller) assert.ok(rt.messageBoxes[0].text.includes(oldFolder))
+  }
+})
+
+test('a relocation cannot close an old copy if its installation record changes before confirmation', () => {
+  const old = { image: HISTORICAL_EXECUTABLE, account: 'PC\\测试 用户', session: 17, directory: oldFolder }
+  const registry = buildRegistryForVersion({ version: '0.2.27' })
+  const rt = desktopSession({
+    registry, installDir: newFolder, processes: [old], messageBoxReply: 'IDOK',
+    beforeScan(_scan, list) {
+      if (list.includes(old)) registry.HKLM['Software\\com.xingmang.ai.manager'].InstallLocation.value = newFolder
+    },
+  })
+  rt.vars.set('xingmangShellAppDirectory', oldFolder)
+  assert.equal(rt.runMacro('customCheckAppRunning').errorLevel, 2)
+  assert.deepEqual(rt.closed, [])
+  assert.deepEqual(rt.processes, [old])
+})
+
+test('each retry closes only the old installation from the failing registry view', () => {
+  const userFolder = 'E:\\本机个人版\\星芒'
+  for (const [hook, directory] of [['customUnInstallCheck', oldFolder], ['customUnInstallCheckCurrentUser', userFolder]]) {
+    const registry = buildRegistryForVersion({ version: '0.2.27' })
+    registry.HKCU = buildRegistryForVersion({ version: '0.2.27', installDir: userFolder }).HKLM
+    const processes = [oldFolder, userFolder, newFolder].map(folder => ({
+      image: HISTORICAL_EXECUTABLE, account: 'PC\\测试 用户', session: 17, directory: folder,
+    }))
+    const remaining = processes.filter(p => p.directory !== directory)
+    const rt = desktopSession({
+      registry, installDir: newFolder, processes, messageBoxReply: 'IDRETRY',
+      disk: new Map([...buildDiskForVersion('0.2.27'), ...buildDiskForVersion('0.2.27', userFolder)]),
+    })
+    for (const root of ['SHELL_CONTEXT', 'HKCU']) {
+      assert.equal(rt.runMacro('xingmangCheckPreviousInstall', [root]).outcome, 'done')
+    }
+    rt.vars.set('R0', '2')
+    assert.equal(rt.runMacro(hook).outcome, 'done')
+    assert.ok(rt.messageBoxes[0].text.includes(directory))
+    assert.deepEqual(rt.processes, remaining)
+  }
+})
+
+test('retry fails closed if the previous directory is missing or changed after preflight', () => {
+  for (const directory of ['', newFolder]) {
+    const own = { image: HISTORICAL_EXECUTABLE, account: 'PC\\测试 用户', session: 17, directory: oldFolder }
+    const other = { ...own, directory: newFolder }
+    const rt = desktopSession({
+      processes: [own, other], messageBoxReply: 'IDRETRY',
+      uninstallOldVersionImpl: () => assert.fail('the installation record changed'),
+    })
+    rt.registry.HKLM['Software\\com.xingmang.ai.manager'].InstallLocation.value = directory
+    rt.vars.set('R0', '2')
+    assert.equal(rt.runMacro('customUnInstallCheck').errorLevel, 2)
+    assert.deepEqual(rt.processes, [own, other])
+    assert.deepEqual(rt.closed, [])
+    assert.deepEqual(rt.execCalls, [])
+  }
+})
+
+test('a silent failure stops after the builder retries, without a dialog or another uninstall', () => {
+  for (const hook of ['customUnInstallCheck', 'customUnInstallCheckCurrentUser']) {
+    const rt = desktopSession({ silent: true, uninstallOldVersionImpl: () => assert.fail('unbounded retry') })
+    rt.vars.set('R0', '2')
+    const result = rt.runMacro(hook)
+    assert.equal(result.outcome, 'quit')
+    assert.equal(result.errorLevel, 2)
+    assert.deepEqual(rt.messageBoxes, [])
+    assert.deepEqual(rt.execCalls, [])
+  }
+})
+
+test('a retry only targets the desktop user in the initiating session and stops before a busy old uninstall', () => {
+  const image = HISTORICAL_EXECUTABLE
+  const account = 'PC\\测试 用户'
+  const others = [{ image, account, session: 18 }, { image, account: 'OTHER\\测试 用户', session: 17 }]
+  const rt = desktopSession({
+    processes: [{ image, account, session: 17 }, ...others],
+    messageBoxReply: 'IDRETRY',
+    uninstallOldVersionImpl: () => assert.fail('other sessions are still running'),
+  })
+  rt.vars.set('R0', '2')
+  const result = rt.runMacro('customUnInstallCheck')
+  assert.equal(result.outcome, 'quit')
+  assert.equal(result.errorLevel, 2)
+  assert.deepEqual(rt.processes, others)
+  assert.equal(rt.buffers.size, 0)
+})
+
+test('random process lists retain every other installation, user, session and unrelated image on retry', () => {
+  const fc = require('fast-check')
+  const account = 'PC\\测试 用户'
+  const app = '星芒 AI.exe'
+  const candidates = [app, HISTORICAL_EXECUTABLE, 'terminal.exe'].flatMap(image =>
+    [account, 'PC\\other', 'OTHER\\测试 用户'].flatMap(owner =>
+      [17, 18].flatMap(session =>
+        [oldFolder, newFolder].map(directory => ({ image, session, account: owner, directory })))))
+  fc.assert(fc.property(fc.array(fc.constantFrom(...candidates)), processes => {
+    const inScope = p => p.directory === oldFolder && p.image !== 'terminal.exe'
+    const remaining = processes.filter(p => !inScope(p) || p.account !== account || p.session !== 17)
+    const rt = desktopSession({ appExecutableFilename: app, messageBoxReply: 'IDRETRY', processes: [...processes] })
+    rt.vars.set('R0', '2')
+    const result = rt.runMacro('customUnInstallCheck')
+    assert.deepEqual(rt.processes, remaining)
+    assert.equal(result.outcome, remaining.some(inScope) ? 'quit' : 'done')
+    assert.deepEqual(rt.execCalls, [])
+  }))
+})
+
+test('both installer and uninstaller block an unattended handoff while another session is active', () => {
+  for (const buildUninstaller of [false, true]) {
+    for (const image of [HISTORICAL_EXECUTABLE, '星芒 AI.exe']) {
+      const other = { image, account: 'PC\\测试 用户', session: 20 }
+      const rt = desktopSession({
+        appExecutableFilename: '星芒 AI.exe', buildUninstaller, silent: true, updated: true, processes: [other],
+      })
+      const result = rt.runMacro('customCheckAppRunning')
+      assert.equal(result.outcome, 'quit')
+      assert.equal(result.errorLevel, 2)
+      assert.deepEqual(rt.processes, [other])
+      assert.deepEqual(rt.messageBoxes, [])
+      assert.equal(rt.buffers.size, 0)
+    }
+    const empty = desktopSession({ buildUninstaller, silent: true, sessionId: null })
+    assert.equal(empty.runMacro('customCheckAppRunning').outcome, 'done')
+    assert.deepEqual(empty.execCalls, [])
+    const unknown = desktopSession({ buildUninstaller, silent: true, scanFailure: true })
+    assert.equal(unknown.runMacro('customCheckAppRunning').outcome, 'quit')
+    assert.deepEqual(unknown.execCalls, [])
+  }
+})
+
+test('unknown or unsafe session attributes never fall back to a machine-wide close', () => {
+  for (const inputs of [
+    { sessionId: null }, { sessionId: 0 }, { sessionId: -1 }, { user: null }, { domain: null }, { user: '' },
+    { domain: '' }, { user: 'A" B' }, { domain: '*' }, { user: 'X?' }, { user: 'A\\B' }, { user: 'x'.repeat(257) },
+    { user: 'A\nB' }, { domain: 'X\r' },
+  ]) {
+    const rt = desktopSession({
+      ...inputs, messageBoxReply: 'IDRETRY', processes: [{
+        image: HISTORICAL_EXECUTABLE,
+        account: (inputs.domain ?? 'PC') + '\\' + (inputs.user ?? '测试 用户'),
+        session: inputs.sessionId ?? 17,
+      }],
+    })
+    rt.vars.set('R0', '2')
+    assert.equal(rt.runMacro('customUnInstallCheck').outcome, 'quit')
+    assert.deepEqual(rt.execCalls, [], JSON.stringify(inputs))
+    assert.deepEqual(rt.closed, [], JSON.stringify(inputs))
+    assert.equal(rt.buffers.size, 0)
+  }
+})
+
+test('only interactive consent can close a running copy, and a failed close blocks the upgrade', () => {
+  const own = { image: HISTORICAL_EXECUTABLE, account: 'PC\\Runner', session: 17 }
+  for (const buildUninstaller of [false, true]) {
+    for (const [silent, messageBoxReply] of [[true, 'IDOK'], [false, 'IDCANCEL'], [false, 'IDOK']]) {
+      const rt = desktopSession({ buildUninstaller, silent, user: 'Runner', messageBoxReply, processes: [own] })
+      const consent = !silent && messageBoxReply === 'IDOK'
+      assert.equal(rt.runMacro('customCheckAppRunning').outcome, consent ? 'done' : 'quit')
+      assert.deepEqual(rt.processes, consent ? [] : [own])
+      assert.deepEqual(rt.closed, consent ? [own] : [])
+      assert.deepEqual(rt.execCalls, [])
+      assert.equal(rt.messageBoxes.length, silent ? 0 : 1)
+    }
+    const held = desktopSession({ buildUninstaller, user: 'Runner', processes: [own], messageBoxReply: 'IDOK', refuseClose: true })
+    assert.equal(held.runMacro('customCheckAppRunning').errorLevel, 2)
+    assert.deepEqual(held.processes, [own])
+  }
+})
+
+test('a missing per-user uninstaller does not invalidate the previous machine install', () => {
+  for (const hook of ['customUnInstallCheck', 'customUnInstallCheckCurrentUser']) {
+    const rt = desktopSession()
+    rt.vars.set('xingmangPreviousDirectory', oldFolder)
+    rt.setErrors()
+    assert.equal(rt.runMacro(hook).outcome, 'done')
+    assert.equal(rt.vars.get('xingmangPreviousDirectory'), hook === 'customUnInstallCheck' ? '' : oldFolder)
+    assert.deepEqual(rt.messageBoxes, [])
+  }
+})
+
+test('a manual retry uses the original registry root and cancel never closes the app', () => {
+  for (const [hook, root] of [['customUnInstallCheck', 'SHELL_CONTEXT'], ['customUnInstallCheckCurrentUser', 'HKEY_CURRENT_USER']]) {
+    const roots = []
+    const rt = desktopSession({
+      messageBoxReply: 'IDRETRY',
+      uninstallOldVersionImpl: (key) => { roots.push(key); return { exitCode: 0 } },
+    })
+    rt.vars.set('R0', '2')
+    assert.equal(rt.runMacro(hook).outcome, 'done')
+    assert.deepEqual(roots, [root])
+    const cancel = desktopSession({ messageBoxReply: 'IDCANCEL' })
+    cancel.vars.set('R0', '2')
+    assert.equal(cancel.runMacro(hook).errorLevel, 2)
+    assert.deepEqual(cancel.execCalls, [])
+    assert.deepEqual(cancel.closed, [])
+  }
+})
+
 test('renamed current build allows legacy directory upgrade, closes legacy process on retry, and keeps 1.0 manifest intact', () => {
   const renamedExe = '星芒 AI.exe'
   const renamedUninstaller = 'Uninstall 星芒 AI.exe'
@@ -1627,34 +2060,25 @@ test('renamed current build allows legacy directory upgrade, closes legacy proce
   assert.equal(dirRefuse.runFunction('xingmangVerifyInstallDirectory').outcome, 'abort')
   assert.match(dirRefuse.messageBoxes[0]?.text ?? '', /已经有别的文件/)
 
-  // Retry force-closes both current renamed exe and historical 0.2.19-0.2.27 exe.
-  const retryRuntime = createNsisRuntime({
-    appExecutableFilename: renamedExe,
-    uninstallFilename: renamedUninstaller,
-    packageEntries: renamedEntries,
-    messageBoxReply: 'IDRETRY',
-    uninstallOldVersionImpl: () => ({ exitCode: 0, errors: false }),
-  })
-  retryRuntime.vars.set('R0', '2')
-  const retryResult = retryRuntime.runFunction('xingmangHandleOldUninstallResult')
-  assert.equal(retryResult.outcome, 'return')
-  assert.deepEqual(retryRuntime.execCalls, [
-    `"C:\\Windows\\System32\\taskkill.exe" /F /IM "${renamedExe}"`,
-    `"C:\\Windows\\System32\\taskkill.exe" /F /IM "${HISTORICAL_EXECUTABLE}"`,
-  ])
-
-  // Unchanged build only kills once (no duplicate taskkill).
-  const unchangedRetry = createNsisRuntime({
-    appExecutableFilename: HISTORICAL_EXECUTABLE,
-    uninstallFilename: HISTORICAL_UNINSTALLER,
-    messageBoxReply: 'IDRETRY',
-    uninstallOldVersionImpl: () => ({ exitCode: 0, errors: false }),
-  })
-  unchangedRetry.vars.set('R0', '2')
-  assert.equal(unchangedRetry.runFunction('xingmangHandleOldUninstallResult').outcome, 'return')
-  assert.deepEqual(unchangedRetry.execCalls, [
-    `"C:\\Windows\\System32\\taskkill.exe" /F /IM "${HISTORICAL_EXECUTABLE}"`,
-  ])
+  // Retry handles the renamed and historical executables independently, without a name-wide kill.
+  for (const app of [renamedExe, HISTORICAL_EXECUTABLE]) {
+    const copies = [...new Set([app, HISTORICAL_EXECUTABLE])].map(image => ({
+      image, account: 'PC\\测试 用户', session: 17, directory: oldFolder,
+    }))
+    const retryRuntime = desktopSession({
+      appExecutableFilename: app,
+      uninstallFilename: app === renamedExe ? renamedUninstaller : HISTORICAL_UNINSTALLER,
+      packageEntries: [...HISTORY_45_FILES, app],
+      processes: [...copies],
+      messageBoxReply: 'IDRETRY',
+      uninstallOldVersionImpl: () => ({ exitCode: 0, errors: false }),
+    })
+    retryRuntime.vars.set('R0', '2')
+    assert.equal(retryRuntime.runFunction('xingmangHandleOldUninstallResult').outcome, 'return')
+    assert.deepEqual(retryRuntime.closed, copies)
+    assert.deepEqual(retryRuntime.processes, [])
+    assert.deepEqual(retryRuntime.execCalls, [])
+  }
 
   // Both installer and uninstaller reference the manifest name variables (-WX safety).
   for (const buildUninstaller of [false, true]) {
