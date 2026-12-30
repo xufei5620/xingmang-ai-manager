@@ -26,11 +26,22 @@ export async function readAccountTasks(account: Pick<AccountDomainService, 'getS
   if (!result.ok) return null
   const work = result.data.runningWork
   if (!work) return { runningTaskCount: conversationCount }
-  // 装到一半的工具不跟着账号停。只剩这种时什么都不会断，不用拦着问。
-  const stopping = work.flatMap(({ count, keepsRunning = 0, ...task }) => (count > keepsRunning ? [{ ...task, count: count - keepsRunning }] : []))
-  const runningTaskCount = stopping.reduce((total, { count }) => total + count, 0)
+  // 已交给系统继续装的不用拦。消息可能已经送达，不能承诺换账号就能撤回。
+  const affected = work.flatMap(({ count, keepsRunning = 0, ...task }) => (count > keepsRunning ? [{ ...task, count: count - keepsRunning }] : []))
+  const pending = result.data.unconfirmedMessageCount ?? 0
+  const runningTaskCount = affected.reduce((total, { count }) => total + count, pending)
   if (!runningTaskCount) return { runningTaskCount }
-  const cost = stopping.some(({ mayCost }) => mayCost) ? '正在进行的任务可能已扣费。' : ''
+  const messages = pending ? `有 ${pending} 条消息可能已经发出，请先查看对话，避免重复发送。` : ''
+  const installing = listWork(affected.filter(task => task.mayStop))
+  const stopping = listWork(affected.filter(task => !task.mayStop))
+  const cost = affected.some(({ mayCost }) => mayCost) ? '正在进行的任务可能已扣费。' : ''
   const kept = listWork(work.flatMap(({ label, keepsRunning = 0 }) => (keepsRunning > 0 ? [{ label, count: keepsRunning }] : [])))
-  return { runningTaskCount, runningTaskWarning: `${listWork(stopping)}还在进行，${action}后将停止。${cost}${kept && `${kept}会继续，不受影响。`}` }
+  const runningTaskWarning = [
+    messages,
+    installing && `${installing}还在进行，${action}可能会中断安装。`,
+    stopping && `${stopping}还在进行，${action}后将停止。`,
+    cost,
+    kept && `${kept}会继续，不受影响。`,
+  ].join('')
+  return { runningTaskCount, runningTaskWarning }
 }

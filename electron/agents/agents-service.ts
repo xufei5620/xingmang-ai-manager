@@ -58,6 +58,7 @@ import {
   usesAnotherAccount,
   type AgentOperations,
   type AgentToolFacts,
+  type AgentToolTarget,
 } from './tool-facts'
 
 export interface AgentsServiceDependencies {
@@ -601,25 +602,50 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     return accepted
   }
 
-  async function installHarness(id: AgentToolId, target: RendererMessageTarget, stop: AbortSignal): Promise<void> {
-    const work = deps.beginAccountWork()
-    try {
-      await deps.system.harness.install({
-        signal: AbortSignal.any([work.signal, stop]),
-        run: (operation) => work.run(operation),
-        isCurrent: () => work.isCurrent(),
-      }, target, {
-        waiting: () => updateTask(id, { kind: 'waiting' }),
-        started: () => updateTask(id, { kind: 'running', step: 'runtime', percent: null }),
-      })
-    } finally {
-      work.release()
-    }
+  function startHarnessInstall(task: 'install' | 'update'): void {
+    const id = 'deepseek'
+    const account = deps.captureAccount()
+    const sameAccount = () => !disposed && account?.isCurrent() === true
+    // 核对期间取消要能马上再点。让 begin 直接等这一次核对，别等旧安装器逐层返回。
+    begin(id, task, async (_changed, stop) => {
+      const work = deps.beginAccountWork()
+      const signal = AbortSignal.any([work.signal, stop])
+      const isCurrent = () => !signal.aborted && sameAccount() && work.isCurrent()
+      function assertCurrent(): void {
+        if (!isCurrent()) throw new InstallCancelledError()
+      }
+      try {
+        await raceAbort(deps.operations.assertInstallAccount(id, signal), signal)
+        assertCurrent()
+        // 和首页一样，系统安装程序的收尾只占安装队列。保留换号时的取消信号，
+        // 交给 work.run 反而会撤下它，还会让切换账号等到安装结束。
+        await deps.system.harness.install({
+          signal,
+          run(operation) {
+            assertCurrent()
+            return operation()
+          },
+          isCurrent,
+        }, progressTarget(id), {
+          waiting: () => updateTask(id, { kind: 'waiting' }),
+          started: () => updateTask(id, { kind: 'running', step: 'runtime', percent: null }),
+        })
+        assertCurrent()
+        notify(id, 'success', task === 'update' ? 'DeepSeek 已更新' : 'DeepSeek 已装好，可以开始对话')
+      } catch (error) {
+        assertCurrent()
+        throw error
+      } finally {
+        work.release()
+      }
+    }, sameAccount)
   }
 
   /** 装好了、还有一件没做完的事要说，就把那句话交回去。 */
-  async function runInstaller(id: AgentToolId, task: 'install' | 'update', progress: RendererMessageTarget, signal: AbortSignal): Promise<string | undefined> {
-    const { target } = agentTools[id]
+  async function runInstaller(
+    id: AgentToolId, task: 'install' | 'update', progress: RendererMessageTarget,
+    target: Exclude<AgentToolTarget, { kind: 'deepseek' }>,
+  ): Promise<string | undefined> {
     // Mac 上换掉装着的那一份要说明是更新；Windows 上装和更新是同一件事。
     const desktopRequest = task === 'update' && deps.platform === 'darwin' ? [{ update: true, closeRunning: false }] : []
     switch (target.kind) {
@@ -644,25 +670,21 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         const result = await deps.operations.run('antigravity:install', [target.target], progress) as AntigravityInstallResult
         return result.configureError ? `${spaced(id)}已安装，开始使用时会再次配置账号。` : undefined
       }
-      case 'deepseek':
-        await installHarness(id, progress, signal)
     }
   }
 
   function startInstall(id: AgentToolId, task: 'install' | 'update'): void {
+    const { target } = agentTools[id]
+    if (target.kind === 'deepseek') return startHarnessInstall(task)
     const account = deps.captureAccount()
     begin(id, task, async (changed, signal) => {
-      const { target } = agentTools[id]
       const progress = progressTarget(id)
       // 只在安装器接手前允许立即结束。更新可能先卸后装，沿用安装器原有的取消边界。
-      const checksInHandler = target.kind === 'antigravity' || (task === 'install' && target.kind !== 'deepseek')
+      const checksInHandler = target.kind === 'antigravity' || task === 'install'
       // Antigravity 接手后也能取消，但要等它停下、清好下载的文件，不能提前当成结束。
       const checking = new AbortController()
       const stopChecking = () => checking.abort(signal.reason)
-      if (target.kind === 'deepseek') {
-        await raceAbort(deps.operations.assertInstallAccount(id, signal), signal)
-        signal.throwIfAborted()
-      } else if (checksInHandler) {
+      if (checksInHandler) {
         // 账号检查可能供多次安装共用。取消只结束本次等待，迟到的答复不能启动安装器。
         signal.addEventListener('abort', stopChecking, { once: true })
         onInstallReady(progress, signal, () => {
@@ -672,7 +694,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           aborts.delete(id)
         })
       }
-      const installing = runInstaller(id, task, progress, signal)
+      const installing = runInstaller(id, task, progress, target)
       const unfinished = await (checksInHandler ? raceAbort(installing, checking.signal) : installing)
       if (unfinished) {
         notify(id, 'problem', unfinished)
@@ -1493,6 +1515,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       }
       if (!userChanged) return
       // 上次安装可能因余额不足停下，这条提示只属于原账号。
+      aborts.get('deepseek')?.abort(new InstallCancelledError())
       aborts.get('deepseek-desktop')?.abort(new InstallCancelledError())
       if (tasks.get('deepseek-desktop')?.kind === 'failed') tasks.delete('deepseek-desktop')
       deps.installs?.clearFailure('deepseek-desktop')
@@ -1507,9 +1530,9 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     },
     activeCount: () => [...tasks.values()].filter(({ kind }) => kind !== 'failed').length,
     accountBoundCount() {
-      // DeepSeek 桌面端交给系统安装以前、命令行版轮到以前，都跟着点它的那个账号走。别的装到哪里都照装。
+      // 桌面端交给系统以后不再停。命令行版从核对账号到下载完成都跟着发起人走。
       const desktop = aborts.has('deepseek-desktop') ? 1 : 0
-      return desktop + (tasks.get('deepseek')?.kind === 'waiting' ? 1 : 0)
+      return desktop + (aborts.has('deepseek') ? 1 : 0)
     },
     dispose() {
       disposed = true

@@ -11,6 +11,22 @@ function state(listed: Record<string, string | null>, opened: Record<string, str
 }
 
 describe('running conversations', () => {
+  it.each(['切换账号', '退出登录'] as const)('warns before %s even when only the first message is unconfirmed', async action => {
+    const runningWork = [
+      { label: '首页工具安装', count: 1, mayCost: false, mayStop: true as const },
+      { label: '工具安装', count: 1, mayCost: false, keepsRunning: 1 },
+    ]
+    const session = createFakeSession({ runningWork: [], unconfirmedMessageCount: 1 })
+    const account = { getSession: async () => ({ ok: true as const, data: session }) }
+    const warning = '有 1 条消息可能已经发出，请先查看对话，避免重复发送。'
+    expect(await readAccountTasks(account, action, 0)).toEqual({ runningTaskCount: 1, runningTaskWarning: warning })
+    const mixed = { getSession: async () => ({ ok: true as const, data: { ...session, runningWork } }) }
+    expect(await readAccountTasks(mixed, action, 0)).toEqual({
+      runningTaskCount: 2,
+      runningTaskWarning: warning + `首页工具安装 1 项还在进行，${action}可能会中断安装。工具安装 1 项会继续，不受影响。`,
+    })
+  })
+
   it('prefers the current host summary over an older list and never counts the same chat twice', async () => {
     const work = [{ label: '对话', count: 1, mayCost: true }, { label: 'AI 群聊', count: 2, mayCost: true }]
     const account = { getSession: async () => ({ ok: true as const, data: createFakeSession({ runningWork: work }) }) }
