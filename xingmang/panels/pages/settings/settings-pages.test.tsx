@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { previewLegalDocuments } from '../../fixtures/login'
 import { ApiKeysPage } from './ApiKeysPage'
 import { ConversationPage } from './ConversationPage'
-import { DataPage } from './DataPage'
+import { DataPage, PrivacyPage } from './DataPage'
 import { DesktopControlPage, type DesktopControlState } from './DesktopControlPage'
 import { GeneralPage } from './GeneralPage'
 import { appendInstruction } from './InstructionsDialog'
@@ -244,6 +244,25 @@ describe('settings pages', () => {
     expect(html).toContain('查看用户协议和隐私政策')
     expect(html).not.toContain('开源许可')
     expect(drawData()).not.toContain('查看用户协议和隐私政策')
+  })
+
+  it('explains the separate signed-in version report even with both switches off or unreadable', () => {
+    const signedOut = renderToStaticMarkup(<PrivacyPage sendErrorReports={false} shareUsageStatistics={false} onPrivacyChange={doNothing} onOpenPolicy={doNothing} />)
+    for (const html of [drawData(), drawData({ reportsUnavailable: true, usageUnavailable: true }), signedOut]) {
+      expect(html).toContain('登录后')
+      expect(html).toContain('每天')
+      expect(html).toContain('账号所属站点、账号编号、星芒版本、操作系统和芯片架构')
+      expect(html).toContain('不受这两个开关影响')
+      expect(html).toContain('切换账号或升级后')
+    }
+    expect(signedOut).toContain('查看隐私政策')
+    expect(signedOut).not.toContain('工具配置备份')
+  })
+
+  it('keeps the policy available when the diagnostics service cannot open the agreement', () => {
+    const html = drawData({ onOpenPolicy: doNothing })
+    expect(html).toContain('查看隐私政策')
+    expect(html).not.toContain('查看用户协议')
   })
 
   it('limits the signature preference to the managed and built-in Claude tools', () => {

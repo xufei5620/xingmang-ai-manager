@@ -11,6 +11,7 @@ import type { SettingsActionResult } from '../../../pages/settings/use-settings-
 import { Dialog } from '../../../ui/Dialog'
 import { resolveProviderLogo } from '../../chat/provider-options'
 import { useLatestRequest } from '../../latest-request'
+import { useOpenActions } from '../../open-actions'
 import { HostLogsPage } from '../../pages/HelpHostPage'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
 import { settle, useLoaded } from '../use-loaded'
@@ -85,10 +86,12 @@ function DataSettings(props: DataSettingsProps) {
   return <DeviceDataSettings {...props} privacy={privacy} adoptSettings={adopt} />
 }
 
-function DeviceDataSettings({ domains, readyDomains, platform, openFeatures, openSection, showToast, privacy, adoptSettings }: DataSettingsProps & { privacy: PrivacyProps; adoptSettings: ReturnType<typeof useSettings>['adopt'] }) {
+function DeviceDataSettings({ domains, readyDomains, platform, openFeatures, openSection, openPrivacyPolicy, showToast, privacy, adoptSettings }: DataSettingsProps & { privacy: PrivacyProps; adoptSettings: ReturnType<typeof useSettings>['adopt'] }) {
   const { deviceData } = domains
   const [showingLogs, setShowingLogs] = useState(false)
-  const logsReady = readyDomains.includes('diagnostics') && openFeatures.has('help')
+  const diagnostics = readyDomains.includes('diagnostics') ? domains.diagnostics : undefined
+  const logsReady = diagnostics && openFeatures.has('help')
+  const openWebsite = useOpenActions(diagnostics ?? deviceData)
   const loadUsage = useCallback(() => deviceData.getStorageUsage(), [deviceData])
   const loadBackups = useCallback(() => deviceData.listBackups(), [deviceData])
   const usage = useLoaded<UiStorageUsage, string>(loadUsage)
@@ -146,6 +149,10 @@ function DeviceDataSettings({ domains, readyDomains, platform, openFeatures, ope
     setShowingLogs(false)
   }
 
+  function openDocument(link: 'terms' | 'privacy') {
+    if (diagnostics) void openWebsite(link, () => diagnostics.openLink({ link }), (text) => showToast({ text }), '网页未能打开，请重试')
+  }
+
   const page = (
     <DataPage
       transfer={transfer}
@@ -168,6 +175,8 @@ function DeviceDataSettings({ domains, readyDomains, platform, openFeatures, ope
       {...privacy}
       onCleanUp={cleanUp}
       onOpenLogs={openLogs}
+      onOpenTerms={diagnostics ? () => openDocument('terms') : undefined}
+      onOpenPolicy={diagnostics ? () => openDocument('privacy') : openPrivacyPolicy}
       backupHandlers={{ onRestore: restore, onBackUpNow: async () => toActionResult(await settle(() => deviceData.createBackup())) }}
     />
   )

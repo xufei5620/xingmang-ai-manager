@@ -10,6 +10,55 @@ export default function register({ check, open, visit }) {
     await visit(page, `${page.url()}&variant=${variant}`, '.settings-page')
   }
 
+  check('signed-in privacy opens the two real policy targets without turning reporting on', async (page) => {
+    const [client] = await Promise.all([page.waitForRequest(/\/deps\/react-dom_client\.js(?:\?|$)/), open('首页')])
+    await page.evaluate(async (client) => {
+      const { default: ReactDom } = await import(client)
+      const { dataSettings } = await import('/xingmang/panels/host/settings/local/DataSettings.tsx')
+      const ok = (data) => ({ ok: true, data })
+      const subscribe = () => () => {}
+      const calls = window.privacyCalls = []
+      const domains = {
+        settings: {
+          subscribe,
+          getSettings: async () => ok({ settings: { sendErrorReports: false, shareUsageStatistics: false }, unavailable: [] }),
+          updateSettings: async () => { calls.push('write') },
+        },
+        deviceData: { subscribe, getStorageUsage: async () => ok({ parts: [] }), listBackups: async () => ok({ backups: [], limit: 10 }) },
+        diagnostics: { openLink: async (input) => { calls.push(input); return ok({ opened: true }) } },
+      }
+      const place = document.createElement('div')
+      place.id = 'privacy-test'
+      place.style.cssText = 'position: fixed; inset: 0; z-index: 9999; overflow: auto; background: white'
+      document.body.append(place)
+      ReactDom.createRoot(place).render(dataSettings.render({ domains, readyDomains: Object.keys(domains), openFeatures: new Set(), platform: 'windows' }))
+    }, client.url())
+    const privacy = page.locator('#privacy-test')
+    await privacy.getByText('两项均已关闭').waitFor()
+    assert.match(await privacy.innerText(), /用户协议和隐私政策/)
+    await privacy.getByRole('button', { name: '查看用户协议', exact: true }).click()
+    await privacy.getByRole('button', { name: '查看隐私政策', exact: true }).click()
+    assert.deepEqual(await page.evaluate(() => window.privacyCalls), [{ link: 'terms' }, { link: 'privacy' }])
+  })
+
+  check('sign-out keeps the task warning and explains that remembered passwords stay on the device', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await open('账号6_退出登录', '.account-sign-out')
+    const message = await page.getByRole('dialog', { name: '退出登录' }).innerText()
+    assert.match(message, /进行中的任务将停止/)
+    assert.match(message, /已记住的密码仍会保留/)
+  })
+
+  check('removing a saved account distinguishes signing in again from clearing its password', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await open('账号5_切换账号', '.account-switcher-row')
+    await page.getByRole('button', { name: '移除账号 陶小铺' }).click()
+    const ask = page.getByRole('alertdialog', { name: '移除账号' })
+    assert.match(await ask.innerText(), /移除账号“陶小铺”.*重新登录.*已记住的密码仍会保留.*切换到该账号.*账号资料/)
+    await ask.getByRole('button', { name: '取消' }).click()
+    await page.getByRole('button', { name: '移除账号 陶小铺' }).waitFor()
+  })
+
   check('account and settings pages fit 960x560 without sideways scrolling or cut-off dialog buttons', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
     for (const scenario of ['账号_深色', '账号4_修改密码', '账号7_注销账号', '设置_API Key', '设置_API Key_新建', '设置_对话偏好', '设置_通用设置', '设置_外观设置', '设置_数据隐私_导入', '设置_版本更新_卸载']) {
