@@ -1,12 +1,15 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { randomUUID as nodeRandomUUID } from 'node:crypto'
+import { createHash, randomUUID as nodeRandomUUID } from 'node:crypto'
 import { isRecord } from './input-guards'
 import {
   assertSafeDataFile,
+  createUnchangedFileCheck,
   ensureSafeDataDirectory,
   readSafeFileBytes,
+  renameWithTransientRetry,
   SafeDataReadLimitError,
+  writeAtomicSafeBinaryFile,
   writeAtomicSafeUtf8File,
 } from './safe-local-data'
 
@@ -70,6 +73,14 @@ export interface AiAssetMetadataItem extends AiAssetLogicalMetadata {
 export interface AiAssetLibraryMetadata {
   records: Record<string, AiAssetLogicalMetadata>
   unavailable?: (assetId: string) => boolean
+  recoveryId?: string
+}
+
+interface DamagedFile {
+  userId: number
+  shard: number | undefined
+  digest: string
+  id: string
 }
 
 export interface AiAssetMetadataStoreOptions {
@@ -220,8 +231,7 @@ export function parseTransferredAiAssetMetadataItems(value: unknown): AiAssetMet
  * filed under the wrong shard is refused rather than moved, so it can never sit
  * unseen beside a second record for the same asset.
  */
-function parseStoredItems(content: string, userId: number, shard?: number): AiAssetMetadataItem[] {
-  const value = JSON.parse(content) as unknown
+function parseStoredItems(value: unknown, userId: number, shard?: number): AiAssetMetadataItem[] {
   if (!isRecord(value) || value.userId !== userId || !Array.isArray(value.items)) {
     throw new Error('AI 素材元数据版本、账号或数量无效')
   }
@@ -248,6 +258,29 @@ function parseStoredItems(content: string, userId: number, shard?: number): AiAs
     throw new Error('AI 素材元数据版本、账号或数量无效')
   }
   return parseItems(value.items, value.version)
+}
+
+// A syntactically valid file may belong to a newer client, another account
+// or a different shard. Never offer to reset those, even if its rows look broken.
+function canSetAside(value: unknown, bytes: Buffer, userId: number, shard?: number): boolean {
+  if (value === undefined) {
+    // Even a truncated file or one with invalid UTF-8 can still identify a
+    // newer format. Use surviving header fields only to veto recovery.
+    const header: Record<string, unknown> = {}
+    const text = bytes.toString('utf8')
+    for (const entry of text.matchAll(/"(version|userId|shard)"\s*:\s*([^,}\s]*)/g)) {
+      if (entry[1] in header) return false
+      header[entry[1]] = Number(entry[2])
+    }
+    value = header
+  }
+  if (!isRecord(value)) return true
+  if ('userId' in value && value.userId !== userId) return false
+  if ('shard' in value && value.shard !== shard) return false
+  if (!('version' in value)) return true
+  return shard === undefined
+    ? value.version === 1 || value.version === 2 || value.version === 3 || value.version === 4
+    : value.version === STORE_VERSION
 }
 
 // Written once and never cleared by the user, so an older record may fill them
@@ -320,6 +353,7 @@ export class AiAssetMetadataStore {
   private readonly randomUUID: () => string
   private readonly maximumShardBytes: number
   private readonly queues = new Map<number, Promise<void>>()
+  private recovery?: DamagedFile
 
   constructor(options: AiAssetMetadataStoreOptions) {
     this.outputRoot = path.resolve(options.outputRoot)
@@ -339,8 +373,63 @@ export class AiAssetMetadataStore {
   }
 
   /** Only a listing can act on a partial result. Exports and changes must still fail on unreadable records. */
-  getForLibrary(userId: number): Promise<AiAssetLibraryMetadata> {
-    return this.enqueue(userId, () => this.readRecords(userId, 'library'))
+  getForLibrary(userId: number, offerRecovery = false): Promise<AiAssetLibraryMetadata> {
+    return this.enqueue(userId, async () => {
+      if (!offerRecovery) return this.readRecords(userId, 'library')
+      // One confirmation covers one file. Only keep a fingerprint in memory.
+      let first: DamagedFile | undefined
+      const listing = await this.readRecords(userId, 'library', undefined, (bytes, shard) => {
+        if (first) return
+        const digest = createHash('sha256').update(bytes).digest('hex')
+        const previous = this.recovery
+        first = previous?.userId === userId && previous.shard === shard && previous.digest === digest
+          ? previous : { userId, shard, digest, id: nodeRandomUUID().replaceAll('-', '') }
+      })
+      this.recovery = first
+      return first ? { ...listing, recoveryId: first.id } : listing
+    })
+  }
+
+  /** Never run normal migration before recovering: the legacy file itself may be the unreadable one. */
+  recoverMetadata(userId: number, recoveryId: string, isCurrent: () => boolean): Promise<boolean> {
+    return this.enqueue(userId, async () => {
+      const offered = this.recovery
+      if (!offered || offered.userId !== userId || offered.id !== recoveryId || !isCurrent()) return false
+      const { shard } = offered
+      const file = shard === undefined ? this.legacyFilePath(userId) : this.shardPath(userId, shard)
+      const unchanged = createUnchangedFileCheck(file, FILE_LABEL)
+      if (!unchanged()) return false
+      const bytes = await readSafeFileBytes(file, FILE_LABEL, shard === undefined ? MAXIMUM_SHARD_BYTES : this.maximumShardBytes)
+      if (!bytes || createHash('sha256').update(bytes).digest('hex') !== offered.digest) return false
+
+      const backup = `${file}.damaged-${this.now().getTime()}-${this.randomUUID()}.bak`
+      const checkSource = () => {
+        if (!isCurrent() || this.recovery !== offered || !unchanged()) throw new Error('作品记录已变化，请重新读取')
+      }
+      const beforeBackup = () => {
+        checkSource()
+        if (assertSafeDataFile(backup, FILE_LABEL)) throw new Error('作品记录的备份已存在，请重新读取')
+      }
+      if (shard === undefined) {
+        // The single file is optional. New writes already use the shard layout.
+        await renameWithTransientRetry(file, backup, beforeBackup)
+      } else {
+        // Preserve the exact bytes, including invalid UTF-8. If the disk fills
+        // or the window changes accounts the original must still hide its rows.
+        await writeAtomicSafeBinaryFile(backup, bytes, FILE_LABEL, { beforeReplace: beforeBackup })
+        const kept = createUnchangedFileCheck(backup, FILE_LABEL)
+        if (!kept()) throw new Error('作品记录的备份读不到，请重新读取')
+        const empty = `${JSON.stringify({ version: STORE_VERSION, userId, shard, items: [] })}\n`
+        await writeAtomicSafeUtf8File(file, empty, FILE_LABEL, {
+          beforeReplace() {
+            checkSource()
+            if (!kept()) throw new Error('作品记录的备份读不到，请重新读取')
+          },
+        })
+      }
+      if (this.recovery === offered) this.recovery = undefined
+      return true
+    })
   }
 
   getMany(userId: number, assetIds: readonly string[]): Promise<Record<string, AiAssetLogicalMetadata>> {
@@ -352,11 +441,14 @@ export class AiAssetMetadataStore {
     })
   }
 
-  private async readRecords(userId: number, mode: 'strict' | 'library', wanted?: Set<string>): Promise<AiAssetLibraryMetadata> {
+  private async readRecords(
+    userId: number, mode: 'strict' | 'library', wanted?: Set<string>,
+    damaged?: (bytes: Buffer, shard?: number) => void,
+  ): Promise<AiAssetLibraryMetadata> {
     // Browsing old works must not create shards, move the single file or touch a backup.
     let legacy: AiAssetMetadataItem[]
     try {
-      legacy = await this.readStoredFile(userId) ?? []
+      legacy = await this.readStoredFile(userId, undefined, damaged) ?? []
     } catch (error) {
       if (mode === 'strict') throw error
       // An unreadable single file could hold a newer deletion for any id.
@@ -367,7 +459,7 @@ export class AiAssetMetadataStore {
     const items: AiAssetMetadataItem[] = []
     for (const shard of shards) {
       try {
-        for (const item of await this.readShard(userId, shard)) {
+        for (const item of await this.readStoredFile(userId, shard, damaged) ?? []) {
           if (!wanted || wanted.has(item.assetId)) items.push(item)
         }
       } catch (error) {
@@ -537,7 +629,7 @@ export class AiAssetMetadataStore {
    */
   mergeLegacy(userId: number, content: string): Promise<void> {
     return this.run(userId, async () => {
-      const incoming = parseStoredItems(content, userId)
+      const incoming = parseStoredItems(JSON.parse(content), userId)
       if (incoming.length === 0) return
       const failure = await this.mergeIntoShards(userId, incoming)
       if (failure !== null) throw failure
@@ -644,7 +736,9 @@ export class AiAssetMetadataStore {
     return await this.readStoredFile(userId, shard) ?? []
   }
 
-  private async readStoredFile(userId: number, shard?: number): Promise<AiAssetMetadataItem[] | null> {
+  private async readStoredFile(
+    userId: number, shard?: number, damaged?: (bytes: Buffer, shard?: number) => void,
+  ): Promise<AiAssetMetadataItem[] | null> {
     const filePath = shard === undefined ? this.legacyFilePath(userId) : this.shardPath(userId, shard)
     const limit = shard === undefined ? MAXIMUM_SHARD_BYTES : this.maximumShardBytes
     const message = '作品的名字、标签和回收站记录暂时读不到，原文件已保留'
@@ -659,10 +753,13 @@ export class AiAssetMetadataStore {
       throw error
     }
     if (bytes === null) return null
+    let value: unknown
     try {
-      return parseStoredItems(new TextDecoder('utf-8', { fatal: true }).decode(bytes), userId, shard)
+      value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+      return parseStoredItems(value, userId, shard)
     } catch {
       // A JSON syntax error may include a fragment of the customer's prompt.
+      if (damaged && canSetAside(value, bytes, userId, shard)) damaged(bytes, shard)
       throw new Error(message)
     }
   }

@@ -46,6 +46,14 @@ export const worksDomain = defineUiDomain<WorksDomainService>()({
   events: 'account',
   methods: {
     getWorks: { log: 'quiet-success', input: 'none' },
+    recoverMetadata: {
+      log: 'secret',
+      input(value) {
+        const { recoveryId } = requirePlainObject(value, ['recoveryId'], '照样显示')
+        if (typeof recoveryId !== 'string' || !/^[0-9a-f]{32}$/.test(recoveryId)) fail('请重新读取作品')
+        return { recoveryId }
+      },
+    },
     listHistory: { log: 'secret', input: parseHistoryQuery },
     readHistory: { log: 'secret', input: parseSelection },
     saveHistory: { log: 'secret', input: parseSelection },

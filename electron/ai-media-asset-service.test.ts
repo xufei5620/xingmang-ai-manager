@@ -685,6 +685,29 @@ describe('listOwnedLibrary', () => {
     }
   })
 
+  it('offers recovery only to My Works and shows hidden items again only after confirmation', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-recover-metadata-'))
+    try {
+      const { service, metadata, trash } = storedLibrary(root)
+      await metadata.softDelete(7, binned)
+      const file = path.join(root, 'user-7', 'asset-metadata', `shard-${aiAssetMetadataShardOf(binned).toString(16)}.json`)
+      fs.writeFileSync(file, '{broken')
+      const page = await service.listOwnedLibrary(7, {}, { includeMetadataRecovery: true })
+      expect(page.items.map((item) => item.assetId)).toEqual([pictureA, pictureB])
+      expect(page.metadataRecoveryId).toBeDefined()
+      expect(await service.listOwnedLibrary(7)).not.toHaveProperty('metadataRecoveryId')
+      expect(fs.readFileSync(file, 'utf8')).toBe('{broken')
+      await expect(service.recoverMetadata(7, page.metadataRecoveryId!, () => true)).resolves.toBe(true)
+      const next = await service.listOwnedLibrary(7, {}, { includeMetadataRecovery: true })
+      expect(next.items.map((item) => item.assetId)).toEqual([binned, pictureA, pictureB])
+      expect(next.metadataUnavailable).toBeUndefined()
+      expect(next.metadataRecoveryId).toBeUndefined()
+      expect(trash).not.toHaveBeenCalled()
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('browses a legacy library without migrating or renaming its metadata', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-legacy-library-'))
     try {

@@ -55,6 +55,8 @@ export interface WorksOverview {
   readonly recentUnavailable: boolean
   /** 部分作品的名字、标签或回收站记录读不到，暂时只列能确认的作品。 */
   readonly metadataUnavailable?: true
+  /** 仅确认记录损坏时提供。只对这次登录和这一份记录有效。 */
+  readonly metadataRecoveryId?: string
 }
 
 /** 作品那一层摆在主窗口里的位置，跟网页里量到的一样，单位是 CSS 像素。 */
@@ -80,6 +82,8 @@ export type WorksDomainEvent = { readonly sessionRevision: number } & (
 
 export interface WorksDomainService {
   getWorks(): Promise<UiResult<WorksOverview, WorksErrorCode>>
+  /** 客户确认「照样显示」后保留坏记录，另起一份。原来在回收站的作品也可能重新出现。 */
+  recoverMetadata(input: { readonly recoveryId: string }): Promise<UiResult<{ readonly recovered: true }, WorksErrorCode>>
   listHistory(input: WorkHistoryQuery): Promise<UiResult<WorkHistoryPage, WorksErrorCode>>
   /** 对话、画布、剪辑只读正文。原记录、素材和本地位置留在主程序。 */
   readHistory(input: { readonly id: string }): Promise<UiResult<{ readonly text: string }, WorksErrorCode>>
