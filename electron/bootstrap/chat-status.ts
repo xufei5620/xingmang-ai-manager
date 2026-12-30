@@ -19,6 +19,7 @@ interface ChatStatusOptions {
   readonly service: ChatDomainService & Partial<Pick<NativeChatService, 'getActiveTurns' | 'getUnfinishedHomeTurn'>>
   readonly dataDirectory?: string
   readonly currentLease: () => UiAccountLease | null
+  readonly onCatalog?: (snapshot: ChatProviderCatalogSnapshot) => void
   readonly platform: NodeJS.Platform
   readonly system?: Parameters<typeof readChatToolInstallations>[0]
 }
@@ -44,7 +45,7 @@ function validateFilter(input: ChatStatusInput): void {
 
 // The public index covers all pages, but only the live service knows about a
 // question awaiting an answer. Observe it even while the renderer is asleep.
-export function createChatStatus({ index, reads, service, currentLease, platform, system, dataDirectory }: ChatStatusOptions) {
+export function createChatStatus({ index, reads, service, currentLease, platform, system, dataDirectory, onCatalog }: ChatStatusOptions) {
   const scope = createChatScope(currentLease)
   const unfinished = dataDirectory ? createUnfinishedConversation(dataDirectory, index, scope, currentLease) : null
   const states = new Map<string, Pick<ChatConversationSummary, 'runState' | 'lastStopReason'>>()
@@ -89,6 +90,8 @@ export function createChatStatus({ index, reads, service, currentLease, platform
     if (!sameOwner(lease, snapshot.lease) || snapshot.lease?.sessionRevision !== lease.sessionRevision) return
     catalogRevision += 1
     catalog = snapshot
+    // 手动重读和余额恢复后的通知都走到这里。只有通过账号和先后顺序核对的名单才交给首次引导。
+    onCatalog?.(snapshot)
   }
 
   function noteSummary(lease: UiAccountLease, summary: ChatConversationSummary): void {

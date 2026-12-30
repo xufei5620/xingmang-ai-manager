@@ -17,13 +17,16 @@ import { attachAppearanceChangeListener } from '../platform/appearance-change-br
 import { installPlatformSystemApi } from '../platform/install-system-api'
 import { uiBridgeEventChannels, uiBridgeInvokeChannels, type ChatBridgeService, type UiWindowEvent } from '../ui-bridge/contract'
 import type { AccountDomainService } from '../ui-bridge/core/account-contract'
+import type { FirstRunDomainService } from '../ui-bridge/core/first-run-contract'
 import { exampleDomain } from '../ui-bridge/domains/example.test-support'
+import { firstRunDomain } from '../ui-bridge/domains/first-run'
 import { registerUiBridgeHandlers } from '../ui-bridge/register'
 import { readUiTrialPreferenceSync, writeUiTrialPreference } from '../ui-trial-preference'
 import { createWindowLifecycle, type WindowLifecycle } from '../window-lifecycle'
 import { parseWiringFile, startupCallback } from './main-source.test-support'
 import { createChatReadStore } from './chat-read-store'
 import { createUiChatHost } from './ui-chat'
+import { createRegisteredFirstRunRuntime } from './ui-domains/first-run'
 import { createUiDomainsHost } from './ui-domains/host'
 import type { UiDomainEnvironment, UiDomainRuntime } from './ui-domains/types'
 import {
@@ -456,7 +459,7 @@ describe('ui-services bootstrap host', () => {
       },
       domains: {} as NonNullable<UiServicesHostOptions['domains']>,
       createDomains: () => ({
-        beginQuiesce() {}, quiesced: async () => undefined, onAccountChanged() {}, onTransitionSettled() {}, onOnline() {}, onToolNotice() {}, onResumed() {}, onRendererReleased() {},
+        beginQuiesce() {}, quiesced: async () => undefined, onAccountChanged() {}, onTransitionSettled() {}, onOnline() {}, onHomeProviders() {}, onToolNotice() {}, onResumed() {}, onRendererReleased() {},
         activeWork: () => background, prepareToQuit: async () => undefined, resumeAfterAbortedQuit() {}, dispose() {},
       }),
     })
@@ -1025,6 +1028,7 @@ describe('ui-services bootstrap host', () => {
       onAccountChanged: () => { calls.push('account-changed') },
       onTransitionSettled: () => { calls.push('settled') },
       onOnline: () => { calls.push('online') },
+      onHomeProviders: vi.fn(),
       onToolNotice: () => { calls.push('tool-notice') },
       onResumed: () => { calls.push('resumed') },
       onRendererReleased: () => { calls.push('released') },
@@ -1235,6 +1239,112 @@ describe('ui-services bootstrap host', () => {
     }
   })
 
+  it.each([
+    ['manual reload', 'xm'], ['balance refresh', 'xm'],
+    ['manual reload', 'api'], ['balance refresh', 'api'],
+  ] as const)('clears the stale first-run warning when a %s recovers models without an online event on %s', async (source, siteId) => {
+    const owner = { ...chatOwner, siteId }
+    const missing: { readOptionsError?: NativeChatAdapterError } = { readOptionsError: new NativeChatAdapterError('TOOL_NOT_INSTALLED', '尚未安装') }
+    const tools = createChatFixture(missing, { currentLease: () => owner })
+    const offered = tools.listAccountModels.getMockImplementation()!
+    tools.listAccountModels.mockRejectedValue(new NativeChatAdapterError('NETWORK_ERROR', '网络连接失败。'))
+    const install = vi.fn(async () => { missing.readOptionsError = undefined })
+    const chat = createUiChatHost({
+      service: tools.chat, hostedChats: { holdNewTurns: () => () => {}, async quiesce() {}, async dispose() {} } as unknown as HostedChats,
+      onInstallationQueueChange: () => () => undefined, onRouteChange: () => () => undefined, onError: vi.fn(),
+    })
+    let home!: ChatBridgeService
+    let firstRun!: FirstRunDomainService
+    const { host, getCapturedAdapterOptions } = createHostHarness(tools.root, '1.0', true, {
+      chat, accountSessionReady: new Promise<void>(() => undefined),
+      registerBridge(bridge) { home = bridge.chat; return () => {} },
+      domains: {
+        userDataDirectory: tools.root, platform: 'linux', runtimeLog: { log: vi.fn(), exception: vi.fn() },
+        readAccountLease: () => owner, nativeChat: tools.chat, whenChatReady: async () => undefined,
+        mainWindow: () => null, notifyCustomer: vi.fn(),
+        launch: { hadPriorRun: false, currentVersion: '1.0.0', installedRelease: { justUpdated: false } },
+        hostOptions: {}, systemService: {
+          accountToolSetup: {}, subscribeToolsChanged: () => () => undefined, harnessRuntime: { install },
+        },
+      } as unknown as NonNullable<UiServicesHostOptions['domains']>,
+      createDomains: given => createUiDomainsHost({
+        ...given, ipcMain: { handle() {}, removeHandler() {} }, definitions: { firstRun: firstRunDomain },
+        factories: {
+          firstRun(environment) {
+            const runtime = createRegisteredFirstRunRuntime(environment)!
+            firstRun = runtime.service
+            return runtime
+          },
+        },
+      }),
+    })
+    try {
+      const initial = await firstRun.getState()
+      expect(initial).toMatchObject({ data: {
+        defaultTool: { effectiveProviderId: 'dsh', notice: 'DeepSeek 暂时无法连接，请稍后重试。' },
+        installState: { phase: 'idle', actionHint: 'retry' },
+      } })
+      expect(install).not.toHaveBeenCalled()
+      if (!initial.ok) throw new Error(initial.error.code)
+      // 首页分别收到名单、默认提示和安装状态。名单一到就检查，之后每次变化也检查，不能只看最后一帧。
+      let { defaultTool, installState } = initial.data
+      const initialMessage = defaultTool.notice
+      const phases: string[] = []
+      const stale: string[] = []
+      function observeHome() {
+        phases.push(installState.phase)
+        if (defaultTool.notice === initialMessage) stale.push('composer')
+        if (installState.actionHint === 'retry' || installState.retryable) stale.push('retry')
+      }
+      const offCatalog = home.subscribe(event => {
+        if (event.type === 'providers-changed' && event.snapshot.providers.some(tool => tool.id === 'dsh' && tool.availability === 'not-installed')) observeHome()
+      })
+      // 等界面真正会收到的两条通知。安装进度要落盘，不能假定一秒钟内写得完。
+      const notices: (string | null)[] = []
+      const finished = new Promise<void>(resolve => {
+        const off = firstRun.subscribe(event => {
+          if (event.type === 'default-tool-changed') {
+            defaultTool = event.defaultTool
+            notices.push(defaultTool.notice)
+          }
+          if (event.type === 'install-state-changed') installState = event.installState
+          if (phases.length) observeHome()
+          if (event.type === 'install-state-changed' && ['ready', 'failed'].includes(event.installState.phase)) {
+            off()
+            resolve()
+          }
+        })
+      })
+      tools.listAccountModels.mockImplementation(offered)
+      if (source === 'manual reload') {
+        expect(await home.listProviders()).toMatchObject({ data: { providers: expect.arrayContaining([
+          expect.objectContaining({ id: 'dsh', availability: 'not-installed' }),
+        ]) } })
+        observeHome()
+      } else {
+        getCapturedAdapterOptions()!.onBalanceRead?.(owner, {} as never)
+      }
+      await finished
+      offCatalog()
+      expect(stale).toEqual([])
+      expect(phases[0]).toBe('checking')
+      expect(phases.at(-1)).toBe('ready')
+      if (source === 'balance refresh') {
+        expect(tools.events.some(event => event.type === 'providers-changed'
+          && event.snapshot.providers.some(tool => tool.id === 'dsh' && tool.availability === 'not-installed'))).toBe(true)
+      }
+      expect(notices.at(-1)).toBeNull()
+      expect(await firstRun.getState()).toMatchObject({ data: {
+        defaultTool: { notice: null }, installState: { providerId: 'dsh', phase: 'ready' },
+      } })
+      expect(install).toHaveBeenCalledTimes(1)
+      expect(tools.beginTurn).not.toHaveBeenCalled()
+    } finally {
+      await host.prepareToQuit()
+      host.dispose()
+    }
+  })
+
   it('gives the home page a fresh list of tools when the network is back, not only a fresh balance', async () => {
     const tools = createChatFixture()
     const offered = tools.listAccountModels.getMockImplementation()!
@@ -1303,7 +1413,7 @@ describe('ui-services bootstrap host', () => {
     const { host } = createHostHarness(await makeTempUserDataDir(), '1.0', true, {
       domains: {} as NonNullable<UiServicesHostOptions['domains']>,
       createDomains: vi.fn(() => ({
-        beginQuiesce() {}, quiesced: () => slow, onAccountChanged() {}, onTransitionSettled() {}, onOnline() {}, onToolNotice() {}, onResumed() {}, onRendererReleased() {},
+        beginQuiesce() {}, quiesced: () => slow, onAccountChanged() {}, onTransitionSettled() {}, onOnline() {}, onHomeProviders() {}, onToolNotice() {}, onResumed() {}, onRendererReleased() {},
         activeWork: () => [], prepareToQuit: async () => undefined, resumeAfterAbortedQuit() {}, dispose() {},
       })),
       accountSessionReady: new Promise<void>(() => undefined),
