@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
 import { buildMailMessages } from '../mail/mail-notices'
-import { addressOf, answerNormally, createMailBench, credential, leaseA, leaseB, mailFrom, unwrap, type MailBench } from '../mail/mail-service.test-support'
+import { addressOf, answerNormally, createMailBench, credential, digestAnswer, leaseA, leaseB, mailFrom, unwrap, type MailBench } from '../mail/mail-service.test-support'
 import { createFakeMailbox } from '../mail/mailbox-server.test-support'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { createMessageCenter } from './center'
+import { buildArrivalNotices } from './desktop-notices'
 import type { MessageRecord } from './read-store'
 import { unwrapMessages } from './source-messages'
 
@@ -59,6 +60,32 @@ async function reconnect({ service, settle }: MailBench, mailboxId: string): Pro
 }
 
 describe('messages of the daily mail report', () => {
+  it('lists separate deadlines without mail content, a second desktop notice or a second unread badge', async () => {
+    const { bench, center, switchTo } = await createFixture()
+    await bench.connect()
+    bench.model.answer = ({ mails }) => digestAnswer(mails, () => ({ category: 'due', deadline: '周五下班前' }))
+    const { reportId, items } = await bench.accept()
+    for (const { mailId } of items) unwrap(await bench.service.changeMail({ reportId, mailId, change: { kind: 'reminder', on: true } }))
+    await bench.advance(day)
+    const due = buildMailMessages(await bench.service.readNotices()).filter(({ title }) => title === '邮件提醒')
+    expect(due).toHaveLength(2)
+    expect(buildArrivalNotices('mail', due)).toEqual([])
+    const reminders = async () => unwrapMessages(await center.service.getSnapshot()).items.filter(({ title }) => title === '邮件提醒')
+    const first = await reminders()
+    expect(new Set(first.map(({ id }) => id)).size).toBe(2)
+    for (const item of first) {
+      expect(item).toMatchObject({ unread: true, target: { kind: 'page', page: 'mail' }, at: bench.clock.toISOString() })
+      for (const secret of ['陈越', 'chen@example.test', '茶杯', '报价', addressOf.qq, credential]) expect(JSON.stringify(item)).not.toContain(secret)
+    }
+    unwrapMessages(await center.service.markRead({ id: first[0]!.id }))
+    await switchTo(leaseB)
+    expect(await reminders()).toEqual([])
+    await switchTo({ ...leaseA, sessionRevision: 3 })
+    expect(await reminders()).toEqual([{ ...first[0], unread: false }, first[1]])
+    center.dispose()
+    await bench.service.dispose()
+  })
+
   it('says nothing to a customer who never connected a mailbox, or only connected one', async () => {
     const { bench, messages, onError } = await createFixture()
     expect(await messages()).toEqual({ unreadCount: 0, items: [] })

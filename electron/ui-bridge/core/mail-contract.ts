@@ -298,7 +298,7 @@ export interface MailAppState {
   readonly sessionOnly: boolean
   /** 存着的邮箱和过滤设置读不出来了，每日汇报停着：要重新连接、重新设过滤。以前的汇报没有删。 */
   readonly settingsLost: boolean
-  /** 这次打开软件以后提醒过的。提醒时页面没开着，打开时补说一遍。 */
+  /** 已到期、还没点开或确认的。重开软件以后也能接着看。 */
   readonly reminders: readonly MailReminder[]
   /** 邮件汇报被远程停用了：连不了邮箱、不整理，以前的汇报照看。缺省是没停。 */
   readonly switchedOff?: boolean
@@ -375,8 +375,8 @@ export type MailEvent =
 
 /** 每个方法只收一个对象；是不是当前账号，由公用的桥在每次调用时核对。 */
 export interface MailDomainService {
-  /** 切走再回来，一次拿全。 */
-  getState(): MailResult<MailAppState>
+  /** 邮件页进出时带上展示状态，不再读取原信时可回传客户已查看的那一条。其他页只读，不带参数。 */
+  getState(input?: { readonly viewingMail: boolean } | { readonly seenReminderId: string }): MailResult<MailAppState>
   connectMailbox(input: MailConnectInput): MailResult<MailboxSummary>
   /** 删掉这个邮箱的授权码、它在每份汇报里的信和提醒。断开最后一个，每日汇报跟着关掉。 */
   disconnectMailbox(input: { readonly mailboxId: string }): MailResult<MailAppState>

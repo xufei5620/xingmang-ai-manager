@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
 /** 正式入口用的假主程序：连着一个邮箱，登录着谁由用例换。不联网。`refusal` 是还没连邮箱，一连就这样回，`code` 是哪一类。 */
-function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJECTED', holdConnection = false, updateReady = false, holdMailCard = false } = {}) {
+function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJECTED', holdConnection = false, updateReady = false, holdMailCard = false, dueMail = false } = {}) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const fixtures = () => import('/xingmang/panels/fixtures/mail.ts')
@@ -17,6 +17,8 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
   const mailCalls = []
   window.mailCalls = mailCalls
   window.mailSessions = []
+  window.mailViews = []
+  const reminders = dueMail ? [{ reminderId: 'old-mail', dueDate: '2027-01-02', summary: '续费确认', mail: null }] : []
   /** 交给主程序去连的，不记授权码。 */
   const mailConnections = []
   window.mailConnections = mailConnections
@@ -26,12 +28,17 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
   window.loseNextMailRead = () => { loseNextState = true }
   const mail = service({
     subscribe: quiet,
-    getState: async () => {
+    getState: async (input) => {
+      if (input && dueMail) {
+        window.mailViews.push(input)
+        if (input.seenReminderId && input.seenReminderId === reminders[0]?.reminderId) reminders.shift()
+      }
       if (loseNextState) {
         loseNextState = false
         throw new Error('Lost state reply')
       }
       const { mailState } = await fixtures()
+      if (dueMail) return ok({ ...mailState, reminders: [...reminders] })
       if (connected) return ok({ ...mailState, enabled: false, mailboxes: [connected], reports: [], reminders: [], nextRunAt: null, settingsLost: Boolean(window.mailSettingsLost) })
       return ok(agreed && refusal === null ? mailState : { ...mailState, enabled: false, reports: [], reminders: [], nextRunAt: null, ...(refusal === null ? {} : { mailboxes: [], aiOptions: [] }) })
     },
@@ -345,6 +352,35 @@ export default function register({ check, open, visit }) {
     for (const report of reports) assert.deepEqual(report, { boardCount: 0, ...('mailDraft' in report ? { mailDraft: Boolean(report.mailDraft) } : {}) })
     assert.equal(reports.at(-1)?.mailDraft ?? false, dirty)
   }
+
+  checkReader('mail keeps an unopened reminder after leaving and accepts a receipt without the original report', async (page, button) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    const toast = page.locator('.xm-toast').filter({ hasText: '续费确认' })
+    // StrictMode 会重挂页面，核对每次导航之后的实际状态和全部回执。
+    async function expectView(viewingMail, receipts) {
+      const calls = await page.evaluate(() => window.mailViews)
+      assert.deepEqual(calls.filter((input) => 'viewingMail' in input).at(-1), { viewingMail })
+      assert.deepEqual(calls.filter((input) => !('viewingMail' in input)), receipts)
+    }
+    const seen = [{ seenReminderId: 'old-mail' }]
+    await toast.getByText(/原汇报已清理/).waitFor()
+    await expectView(true, [])
+    await button('首页').first().click()
+    await toast.waitFor({ state: 'detached' })
+    await expectView(false, [])
+    await button('邮件汇报').click()
+    await toast.waitFor()
+    await expectView(true, [])
+    await toast.getByRole('button', { name: '知道了' }).click()
+    await toast.waitFor({ state: 'detached' })
+    await expectView(true, seen)
+    await button('首页').first().click()
+    await expectView(false, seen)
+    await button('邮件汇报').click()
+    await page.locator('.mail-report').waitFor()
+    assert.equal(await toast.count(), 0)
+    await expectView(true, seen)
+  }, { dueMail: true })
 
   checkReader('mail protects edited replies and filled blanks before leaving, but not untouched or restored drafts', async (page, button, calls) => {
     await button(/订购 40 只茶杯/).click()

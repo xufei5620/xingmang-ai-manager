@@ -220,7 +220,7 @@ export function createMailController(options: MailControllerOptions): MailContro
   }
 
   function forgetDisconnected(gone: ReadonlySet<string>): void {
-    // 主进程断开邮箱时会清掉本次登录的提醒。重连后同一封信仍可能用原编号。
+    // 撤下可能带有旧邮箱摘要的浮条，其他邮箱未查看的提醒从新状态恢复。
     reminders.abort()
     memory.shownReminders.clear()
     for (const id of gone) disconnected.add(id)
@@ -277,6 +277,16 @@ export function createMailController(options: MailControllerOptions): MailContro
     else readMissing()
   }
 
+  /** 原汇报已清理、或正文已有缓存时，不会再发 readMail，需要单独回执。 */
+  async function confirmReminder(reminderId: string, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return
+    const result = await settle(api.getState({ seenReminderId: reminderId }))
+    if (!result.ok && !signal.aborted) {
+      memory.shownReminders.delete(reminderId)
+      notify({ text: '没能保存查看记录，下次还会提醒' })
+    }
+  }
+
   function remind({ reminderId, summary, dueDate, mail }: MailReminder): void {
     const { signal } = reminders
     if (signal.aborted || memory.shownReminders.has(reminderId)) return
@@ -291,7 +301,10 @@ export function createMailController(options: MailControllerOptions): MailContro
     }
     const notice = { important: true, until, signal }
     const text = `${summary}，${describeDay(dueDate).monthDay}到期`
-    if (!mail) return notify({ ...notice, text: `${text}。原汇报已清理，请到邮箱中查看` })
+    if (!mail) return notify({
+      ...notice, text: `${text}。原汇报已清理，请到邮箱中查看`, actionLabel: '知道了',
+      onAction: () => void confirmReminder(reminderId, signal),
+    })
     notify({
       ...notice, text, actionLabel: '查看',
       onAction() {
@@ -305,10 +318,11 @@ export function createMailController(options: MailControllerOptions): MailContro
   }
 
   async function readState(after?: 'connect' | 'disconnect'): Promise<void> {
+    if (!isRunning) return
     // 进页面、连接和断开后的重读共用一个标记，较早的回音不能盖掉新状态。
     const request = Symbol()
     readingState = request
-    const result = await settle(api.getState(), '未能读取，请重试')
+    const result = await settle(api.getState({ viewingMail: true }), '未能读取，请重试')
     if (!isRunning || readingState !== request) return
     readingState = undefined
     if (result.ok) takeState(result.data)
@@ -345,6 +359,8 @@ export function createMailController(options: MailControllerOptions): MailContro
     memory.view = view
     bodyFailure = null
     publish()
+    const mailId = snapshot.body?.mailId
+    if (mailId && state?.reminders.some(({ reminderId }) => reminderId === mailId)) void confirmReminder(mailId, reminders.signal)
     readMissing()
   }
 
@@ -596,6 +612,10 @@ export function createMailController(options: MailControllerOptions): MailContro
       return () => {
         if (!isRunning) return
         isRunning = false
+        // 同一页续期会立即换一份接口重新订阅，这种情况不应给旧登录多发一次离页请求。
+        queueMicrotask(() => {
+          if (!memory.connectionPage) void settle(session.getState({ viewingMail: false }))
+        })
         reminders.abort()
         // 结果不明时只能在本页重新核对，离开后不复用未确认的表单。
         if (unconfirmedSetup) delete memory.addressDraft

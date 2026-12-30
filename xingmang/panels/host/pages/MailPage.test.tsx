@@ -721,6 +721,37 @@ describe('mail controller', () => {
     expect(fixture.toasts).toEqual([])
   })
 
+  it('reports page presence and acknowledges only the expired report the customer confirmed', async () => {
+    const fixture = createFixture({}, { ...mailState, reminders: [{ ...quoteReminder, mail: null }, { ...photoReminder, mail: null }] })
+    await fixture.settle()
+    expect(fixture.inputsOf('getState')).toEqual([{ viewingMail: true }])
+    const first = fixture.dismiss()
+    expect(first?.actionLabel).toBe('知道了')
+    first?.onAction?.()
+    await fixture.settle()
+    fixture.stop()
+    fixture.toasts[1]!.onAction?.()
+    await fixture.settle()
+    expect(fixture.inputsOf('getState')).toEqual([{ viewingMail: true }, { seenReminderId: 'chen' }, { viewingMail: false }])
+  })
+
+  it('acknowledges a reminder opened from a cached body without reading the same body twice', async () => {
+    const fixture = createFixture()
+    await fixture.settle()
+    fixture.controller.show({ screen: 'report', ...ref })
+    await fixture.settle()
+    expect(fixture.controller.getSnapshot().body?.mailId).toBe(ref.mailId)
+    fixture.controller.show({ screen: 'report', reportId, mailId: null })
+    fixture.hear({ type: 'reminder', sessionRevision: 1, reminder: quoteReminder })
+    fixture.hear({ type: 'state', sessionRevision: 1, state: { ...mailState, reminders: [quoteReminder] } })
+    fixture.dismiss()?.onAction?.()
+    await fixture.settle()
+    expect(fixture.controller.getSnapshot().body?.mailId).toBe(ref.mailId)
+    expect(fixture.inputsOf('readMail')).toEqual([ref])
+    expect(fixture.inputsOf('getState')).toContainEqual({ seenReminderId: ref.mailId })
+    fixture.stop()
+  })
+
   it('tells about a reminder once, also one that came while the page was closed', async () => {
     const reminder = { reminderId: 'chen', summary: '报价', dueDate: '2027-01-02', mail: ref }
     const fixture = createFixture({}, { ...mailState, reminders: [reminder] })

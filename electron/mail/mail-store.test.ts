@@ -245,6 +245,24 @@ describe('mail store', () => {
     expect((await open().load()).reminders).toEqual([reminder, dated])
   })
 
+  it('separates encrypted delivered reminders from the schedule and checks their owner and time', async () => {
+    const delivered = { ...reminder, at: '2026-12-31T01:00:00.000Z' }
+    await open().saveReminderInbox([delivered])
+    await open().saveReminders([reminder])
+    await open().saveReminders([])
+    expect(await open().load()).toMatchObject({ reminders: [], delivered: [delivered] })
+    const [file] = await listFiles()
+    const saved = await readFile(file!, 'utf8')
+    for (const field of [reminder.summary, reminder.mailId, delivered.at]) expect(saved).not.toContain(field)
+    await expect(open().saveReminderInbox([{ ...delivered, at: 'invalid' }])).rejects.toThrow(MailStoreError)
+    expect(await readFile(file!, 'utf8')).toBe(saved)
+    expect((await open({ owner: { ...owner, userId: '84' } }).load()).delivered).toBeUndefined()
+    await open().saveReminderInbox([])
+    expect(await listFiles()).toEqual([])
+    await open({ storage: fakeStorage(7, false) }).saveReminderInbox([delivered])
+    expect(await listFiles()).toEqual([])
+  })
+
   it('gives back exactly what was saved', async () => {
     const store = open()
     expect(await store.load()).toEqual({ profile: null, isProfileLost: false, reports: [], reminders: [] })

@@ -195,6 +195,11 @@ export interface StoredReminder {
   readonly checkedOn?: string
 }
 
+/** 已到期、还没打开的提醒。触发时间也要保留，重启时不能当成刚收到的。 */
+export interface DeliveredReminder extends Omit<StoredReminder, 'checkedOn'> {
+  readonly at: string
+}
+
 export const defaultMailProfile: StoredProfile = {
   revision: 1, dailyTime: '08:00', aiFamily: null, filtered: { bank: true, medical: true, payroll: true }, blockedKeywords: [], blockedSenders: [], importantSenders: [],
   consent: null, enabled: false, after: null, owed: null, mailboxes: [],
@@ -512,13 +517,26 @@ export function parseMailReport(value: unknown): StoredReport | null {
   })
 }
 
+function readReminder(reminder: Record<string, unknown>): StoredReminder {
+  return {
+    mailId: identifier(reminder.mailId), mailboxId: identifier(reminder.mailboxId), ...readConnection(reminder.connectionId),
+    dueDate: day(reminder.dueDate), summary: text(reminder.summary, 1_000),
+  }
+}
+
+export function parseReminderInbox(value: unknown): readonly DeliveredReminder[] | null {
+  return parse(() => list(record(value).delivered, 1_000, (item) => {
+    const reminder = record(item)
+    return { ...readReminder(reminder), at: moment(reminder.at) }
+  }))
+}
+
 export function parseMailReminders(value: unknown): readonly StoredReminder[] | null {
   return parse(() => list(record(value).reminders, 1_000, (item) => {
     const reminder = record(item)
     const checkedOn = reminder.checkedOn
     return {
-      mailId: identifier(reminder.mailId), mailboxId: identifier(reminder.mailboxId), ...readConnection(reminder.connectionId),
-      dueDate: day(reminder.dueDate), summary: text(reminder.summary, 1_000),
+      ...readReminder(reminder),
       ...(typeof checkedOn === 'string' && parseDayText(checkedOn) !== null ? { checkedOn } : {}),
     }
   }))
