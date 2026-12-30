@@ -28,11 +28,14 @@ function iconOf(name: string): IconName {
 const allowLabels: Readonly<Record<TeamworkApproval['kind'], string>> = { delete: '删除', 'oversized-file': '直接修改', write: '允许一次', command: '允许一次', other: '允许一次' }
 const denyLabels: Readonly<Record<TeamworkApproval['kind'], string>> = { delete: '保留', 'oversized-file': '跳过此文件', write: '拒绝', command: '拒绝', other: '拒绝' }
 
-function toChoiceAction({ kind, choices, canUndo }: TeamworkApproval, choice: TeamworkApprovalChoice): TeamworkRequestAction {
+function toChoiceAction({ kind, choices, canUndo, fileNames }: TeamworkApproval, choice: TeamworkApprovalChoice): TeamworkRequestAction {
   // 有「复制后修改」时，那一个才是不会丢东西的主按钮。
   const copies = choices.includes('edit-copy')
   if (choice === 'edit-copy') return { id: choice, label: '复制后修改', variant: 'primary' }
-  if (choice === 'deny') return { id: choice, label: denyLabels[kind], variant: kind === 'oversized-file' ? 'quiet' : 'plain' }
+  if (choice === 'deny') {
+    const skipBatch = fileNames.length > 1 && (kind === 'oversized-file' || kind === 'delete')
+    return { id: choice, label: skipBatch ? '跳过整批' : denyLabels[kind], variant: kind === 'oversized-file' ? 'quiet' : 'plain' }
+  }
   const direct = copies || kind === 'oversized-file' || (kind === 'delete' && !canUndo)
   return { id: choice, label: copies ? '直接修改' : allowLabels[kind], variant: direct ? 'plain' : 'primary' }
 }
@@ -41,8 +44,8 @@ function describeApproval({ kind, detail, canUndo }: TeamworkApproval): string {
   // AI 的说明即使提到「无法撤销」，也不能代替星芒自己的提醒。
   if (kind === 'other' && detail) return `${canUndo ? '' : '此操作无法撤销。'}${spokenByProvider}${detail}`
   if (canUndo) return detail ?? (kind === 'delete' ? '删除前会先尝试备份。无法备份时不会直接删除。' : '已备份，可撤销。')
-  if (kind === 'oversized-file') return '文件太大，无法备份，直接修改后无法撤销。'
   if (detail?.includes('无法撤销')) return detail
+  if (kind === 'oversized-file') return '文件太大，无法备份，直接修改后无法撤销。'
   return `此操作无法撤销。${detail ?? ''}`
 }
 

@@ -625,6 +625,49 @@ describe('teamwork permissions', () => {
     expect(read('旧表.csv')).toBe('原文')
   })
 
+  it.each([
+    { siteId: 'xm', operation: 'write', bothLarge: false },
+    { siteId: 'api', operation: 'write', bothLarge: true },
+    { siteId: 'xm', operation: 'delete', bothLarge: false },
+  ] as const)('shows the entire batch before refusing an oversized file ($siteId, $operation, both large: $bothLarge)', async ({ siteId, operation, bothLarge }) => {
+    lease = { siteId, userId: 7, sessionRevision: 1 }
+    const names = ['说明.md', '明细.csv']
+    const originals = [bothLarge ? 'a'.repeat(1_001) : '说明', 'b'.repeat(1_001)]
+    names.forEach((name, index) => fs.writeFileSync(at(name), originals[index]))
+    const world = create(behaveWell(plan({ writes: names }), {
+      work: async (turn) => {
+        const reply = await turn.request({ kind: 'files', files: names.map((path) => ({ path, operation })) })
+        if (reply.allow) {
+          for (const name of names) {
+            if (operation === 'delete') fs.unlinkSync(at(name))
+            else fs.writeFileSync(at(name), 'new')
+          }
+          reply.done()
+        }
+        turn.finish({ summary: String(reply.allow) })
+      },
+    }))
+    const { teamworkId } = await start(world)
+    if (operation === 'delete' || bothLarge) {
+      const { approvals: [first] } = await until(world, ({ approvals }) => approvals.length > 0)
+      expect(first.kind).toBe(operation === 'delete' ? 'delete' : 'oversized-file')
+      unwrap(await world.domain.respondApproval({ teamworkId, approvalId: first.approvalId, choice: 'allow-once' }))
+    }
+    const { approvals: [warning] } = await until(world, ({ approvals }) => approvals.length > 0)
+    expect(warning).toMatchObject({ fileNames: names, canUndo: false, choices: ['allow-once', 'deny'] })
+    expect(warning.detail).toContain('「明细.csv」太大')
+    expect(warning.detail).toContain('无法撤销')
+    expect(warning.detail).toContain('整批')
+    unwrap(await world.domain.respondApproval({ teamworkId, approvalId: warning.approvalId, choice: 'deny' }))
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.tasks[0].resultSummary).toBe('false')
+    const notice = operation === 'delete' ? '未同意删除「说明.md、明细.csv」' : '未同意修改「说明.md、明细.csv」'
+    expect(done.tasks[0].executionNotice).toContain(notice)
+    expect(done.summary.join('')).toContain(notice)
+    if (operation === 'write') expect(done.entries).toContainEqual(expect.objectContaining({ icon: 'skipped', text: '已跳过「说明.md、明细.csv」' }))
+    expect(names.map(read)).toEqual(originals)
+  })
+
   it('limits each no-backup approval to the listed file and version in a batch', async () => {
     const names = ['a.csv', 'b.csv']
     for (const name of names) fs.writeFileSync(at(name), name.repeat(400))
@@ -639,7 +682,8 @@ describe('teamwork permissions', () => {
     const { teamworkId } = await start(world, 'auto')
     for (const [index, name] of ['a.csv', 'b.csv', 'a.csv'].entries()) {
       const { approvals: [request] } = await until(world, ({ approvals, status }) => approvals.length > 0 || status === 'completed')
-      expect(request).toMatchObject({ kind: 'oversized-file', canUndo: false, fileNames: [name], choices: ['allow-once', 'deny'] })
+      expect(request).toMatchObject({ kind: 'oversized-file', canUndo: false, fileNames: names, choices: ['allow-once', 'deny'] })
+      expect(request.detail).toContain(`「${name}」太大`)
       if (index === 1) fs.appendFileSync(at('a.csv'), 'changed')
       unwrap(await world.domain.respondApproval({ teamworkId, approvalId: request.approvalId, choice: index === 2 ? 'deny' : 'allow-once' }))
     }

@@ -1439,11 +1439,16 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         const single = files.length === 1 && operation === 'write'
         const { deletions, mixed } = groupFileOperations(files)
         const deleting = deletions.length > 0
+        // 不备份的许可只给当前文件的这一版，工具却只能整批接受或拒绝。
+        const action = operation === 'delete' ? '删除' : operation === 'move' ? '移动' : '直接修改'
+        const detail = files.length > 1
+          ? `「${file.relative}」太大，无法备份，${action}后无法撤销。大文件需逐个确认，跳过将取消整批操作。`
+          : deleting ? '原文件太大，无法备份，删除后无法撤销。' : prepared.customerMessage
         addApproval(team, live, portApprovalId, { verdict: 'ask', kind: deleting ? 'delete' : 'write', files }, {
           kind: deleting ? 'delete' : 'oversized-file',
           title: mixed ? '删除和修改文件' : deleting ? '删除大文件' : '修改大文件',
-          detail: mixed ? `「${file.relative}」的原文件太大，无法备份，对它的操作无法撤销。` : deleting ? '原文件太大，无法备份，删除后无法撤销。' : prepared.customerMessage,
-          fileNames: mixed ? files.map((item) => item.file.relative) : [file.relative],
+          detail,
+          fileNames: files.map((item) => item.file.relative),
           command: null,
           canUndo: false,
           choices: single ? ['edit-copy', 'allow-once', 'deny'] : ['allow-once', 'deny'],
