@@ -68,13 +68,13 @@ export function digestEarlierResults(team: StoredTeamwork, task: StoredTask): st
   return createHash('sha256').update(JSON.stringify(drafts)).digest('hex')
 }
 
-function describeEarlierResults(team: StoredTeamwork, task: StoredTask): string[] {
+function describeEarlierResults(team: StoredTeamwork, task: StoredTask, includeText = true): string[] {
   const earlier = earlierTasks(team, task)
   if (!earlier.length) return []
   const lines = earlier.map((item) => item.status === 'skipped'
     ? `「${item.plan.title}」已跳过，没有结果。`
     : `「${item.plan.title}」：${item.resultSummary ?? '已完成'}${item.changed.length > 0 ? `。文件：${item.changed.slice(0, 40).join('、')}` : ''}`)
-  return [material('前面几项的结果', lines.join('\n')), ...answerMaterials(earlier)]
+  return [material('前面几项的结果', lines.join('\n')), ...includeText ? answerMaterials(earlier) : []]
 }
 
 /** 还算数的补充。客户点过忽略的只留在记录里。 */
@@ -133,13 +133,13 @@ export function buildWorkPrompt(team: StoredTeamwork, task: StoredTask, purpose:
   const carried = fresh && started && !partial && (!previous || purpose === 'continue') ? clip(task.lastText, maximumMaterialLength) : null
   const parts: string[] = []
   const isAssigned = fresh || includeAssignment || purpose === 'work'
+  // 只在原对话答过话、前稿又没变时省去全文。换人、重开、改稿或不确定有没有收到时仍交齐。
+  const hasContext = !fresh && purpose === 'continue' && !!task.lastText && task.earlierSeen === digestEarlierResults(team, task)
   if (isAssigned) {
-    // 原对话已经有回答、前面几项又没改过稿时，续做只补本项要求。换人、重开、换了稿或不确定有没有收到时仍交齐前置结果。
-    const hasContext = !fresh && purpose === 'continue' && !!task.lastText && task.earlierSeen === digestEarlierResults(team, task)
     parts.push(describeTask(team, task, !hasContext), workRules)
   } else {
-    // 客户可以同时要求重做前后两项，原来的对话里只有上一次的结果。
-    parts.push(...describeEarlierResults(team, task))
+    // 普通续做只提醒摘要。客户也可能同时要求重做前后两项，原来的对话里只有上一稿。
+    parts.push(...describeEarlierResults(team, task, !hasContext))
   }
   if (fresh && started && !textOnly) {
     parts.push(task.changed.length > 0
@@ -147,7 +147,8 @@ export function buildWorkPrompt(team: StoredTeamwork, task: StoredTask, purpose:
       : '这一项之前已经开始过。先看文件夹现在什么样，接着做，不要重复做过的。')
   }
   if (previous) parts.push(...answerMaterials([task]))
-  if (partial) parts.push(material(`中断时的草稿 ${createBlockId()}`, partial))
+  // 原对话刚说过的那段不用再抄一遍。跨消息拼回的草稿可能比它最后说的更完整。
+  if (partial && (!hasContext || partial !== task.lastText)) parts.push(material(`中断时的草稿 ${createBlockId()}`, partial))
   else if (carried?.text) parts.push(material('之前做到哪里', carried.text))
   if (purpose === 'continue') {
     if (textOnly) parts.push('刚才中断了。请保留已经写好的内容，补齐后从 [XM正文] 开始重新交成品全文，不要只交后半篇。')

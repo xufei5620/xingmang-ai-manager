@@ -106,9 +106,9 @@ export function createResultStream() {
     },
     interrupted(blockId: string, partial?: string) {
       const messages = combined()
-      if (resultMark.test(messages)) return readResultText(messages, blockId)
-      if (delivered) return readResultText(delivered, blockId)
-      return partial ? readResultText(messages, blockId, '', partial) : undefined
+      // 没标正文也要保留最后一次工具调用之后的段落。再次中断时，空标记不能抹掉已有草稿。
+      const draft = delivered && !resultMark.test(messages) ? delivered : messages
+      return readResultText(draft, blockId, '', partial) || partial
     },
     read(blockId: string, answer: string, partial?: string) {
       // 结束事件有时只剩回执，没有对应的最后一条增量。此时当前消息也是正文的一部分。
@@ -144,7 +144,7 @@ export function readResultText(answer: string, blockId: string, previous = '', p
     .replace(/^[ \t]*\[XM正文\][ \t]*(?:\n|$)/gm, '')
     .replace(/^(?:[ \t]*\n)+/, '')
     .trimEnd()
-  // 续做要求重新交全文。只给了未标记的后半篇时，接回此前明确交过的部分。
+  // 续做要求重新交全文。只给了未标记的后半篇时，接回中断前的草稿。
   const text = partial && !start && !written.startsWith(partial) ? joinMessages(partial, written) : written
   if (text.length <= maximumResultLength) return text
   const notice = '\n\n（正文过长，已截断）'

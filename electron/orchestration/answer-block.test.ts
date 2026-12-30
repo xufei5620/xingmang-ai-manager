@@ -30,6 +30,30 @@ describe('marked manuscripts', () => {
     expect(stream.read(id, '[XM正文]\n第一段\n第二段\n第三段', '第一段\n第二段')).toBe('第一段\n第二段\n第三段')
   })
 
+  it('keeps an unmarked draft after the last tool and joins only a new tail', () => {
+    const stream = createResultStream()
+    stream.append('intro', '先查资料')
+    stream.append('a', '[XM步骤 1]\n    开', true)
+    stream.append('a', '头')
+    stream.append('b', '中间')
+    const draft = stream.interrupted(id)
+    expect(draft).toBe('    开头\n中间')
+    const next = createResultStream()
+    expect(next.read(id, '结尾', draft)).toBe('    开头\n中间\n结尾')
+    expect(next.read(id, '    开头\n中间\n结尾', draft)).toBe('    开头\n中间\n结尾')
+    expect(next.read(id, '[XM正文]\n新的全文', draft)).toBe('新的全文')
+  })
+
+  it('does not turn steps or receipts into drafts or discard a draft on an empty interruption', () => {
+    const stream = createResultStream()
+    stream.append('a', '[XM步骤 1]\n' + receipt)
+    expect(stream.interrupted(id)).toBeUndefined()
+    expect(stream.interrupted(id, '开头')).toBe('开头')
+    const empty = createResultStream()
+    empty.append('a', '[XM正文]\n')
+    expect(empty.interrupted(id, '开头')).toBe('开头')
+  })
+
   it('does not lose the second paragraph when completion only carries the receipt', () => {
     const stream = createResultStream()
     stream.append('a', '[XM正文]\n开头')

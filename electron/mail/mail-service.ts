@@ -895,9 +895,11 @@ export function createMailService(options: MailServiceOptions): MailService {
       const mode = run.isScheduled ? 'automatic' : pausedForHistory(session, started) ? 'warned' : 'manual'
       let restored = restoreHistory(merged, session.history, mode)
       for (const other of session.reports.values()) if (other !== report) restored = adoptOutcomes(restored, other)
-      const isPending = previous !== null && resolveRerun(previous).kind !== 'none'
-      if (run.only && previous && isPending && !run.reconnected.size) {
-        // 网络自己恢复后的补收不能替客户点「重新分析」。保留原汇报和提醒编号，尤其不能重发上一次结果不明的信。
+      const isPending = run.only && previous !== null && resolveRerun(previous).kind !== 'none'
+      // 等客户重试时，只有手动重连的那一家能交新信。别家同时恢复的只补收。
+      const analyzable = isPending ? outcomes.filter(({ mailboxId }) => run.reconnected.has(mailboxId)) : outcomes
+      if (previous && isPending && analyzable.every(({ received }) => received.length === 0)) {
+        // 没有新信要交，原来的分析也没重试。沿用原汇报和时间，避免把已读的提醒当成新故障。
         const { reportId, createdAt, rerunAt, status, aiFamily } = previous
         await writeReport(session, { ...setAsideNew(restored, previous), reportId, createdAt, rerunAt, status, aiFamily })
         session.reports.delete(run.reportId)
@@ -906,8 +908,6 @@ export function createMailService(options: MailServiceOptions): MailService {
         // 客户自己重新连上的那一家，补到的信接着分析。以前没分析成的（不管哪一家）不能跟着补发，也不能因此失去原来的重试入口。
         if (run.only) {
           const pending = previous && isPending ? { status: previous.status, aiFamily: previous.aiFamily } : null
-          // 还有一批在等客户点重试时，同一趟顺带补到的别家的信也只收不发。
-          const analyzable = pending ? outcomes.filter(({ mailboxId }) => run.reconnected.has(mailboxId)) : outcomes
           run.catchUp = { mailIds: new Set(analyzable.flatMap(({ received }) => received.map(({ mailId }) => mailId))), aiFamily: restored.aiFamily, pending }
           // 中途退出时，重试入口也要跟着原来那一批的模型。
           if (previous && pending) restored = { ...setAsideNew(restored, previous, run.catchUp.mailIds), aiFamily: pending.aiFamily }
