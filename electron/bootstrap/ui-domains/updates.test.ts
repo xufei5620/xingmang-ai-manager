@@ -71,6 +71,11 @@ const macRejection = {
   error: { code: 'UPDATE_SIGNATURE_REJECTED', message: '请联系客服获取新版本安装包。' },
 } as const
 
+const blockedHandoff = {
+  phase: 'downloaded', availableVersion: '1.0.1', requiredVersion: '1.0.1', failedStep: 'install',
+  error: { code: 'UPDATE_HANDOFF_BLOCKED', message: '本机的安全设置不允许自动安装。' },
+} as const
+
 function cleanupFixture(platform: NodeJS.Platform = 'darwin') {
   const directory = temporaryHome()
   const roots = providerRoots(directory)
@@ -145,6 +150,41 @@ describe('Mac settings cleanup before manual removal', () => {
 })
 
 describe('updates domain', () => {
+  it.each([
+    ['xm', appReleaseDownloadUrl], ['api', apiSiteAppReleaseDownloadUrl],
+  ] as const)('offers the %s installer page on demand after Windows blocks the handoff', async (packageSite, url) => {
+    const f = createFixture({ phase: 'downloaded', availableVersion: '1.0.1', requiredVersion: '1.0.1' }, true, { platform: 'win32', packageSite })
+    f.push(blockedHandoff)
+    const expected = {
+      required: true, installNote: null,
+      state: { status: 'failed', version: '1.0.1', failedStep: 'install', manualInstallOnly: true, canOpenDownloadPage: true, message: blockedHandoff.error.message },
+    }
+    expect(f.events).toHaveBeenCalledExactlyOnceWith({ type: 'update-changed', snapshot: expect.objectContaining(expected) })
+    await expect(f.service.getState()).resolves.toMatchObject({ data: expected })
+    expect(f.openExternal).not.toHaveBeenCalled()
+    await expect(f.service.openDownloadPage()).resolves.toEqual({ ok: true, data: { opened: true } })
+    expect(f.openExternal).toHaveBeenCalledExactlyOnceWith(url)
+    await expect(f.service.install({ version: '1.0.1' })).resolves.toMatchObject({ ok: false, error: { retryable: false } })
+    await expect(f.service.download()).resolves.toMatchObject({ ok: false, error: { retryable: false } })
+    expect(f.confirm).not.toHaveBeenCalled()
+    expect(f.updater.install).not.toHaveBeenCalled()
+    expect(f.updater.download).not.toHaveBeenCalled()
+    f.push({ phase: 'downloaded', availableVersion: '1.0.2' })
+    await expect(f.service.openDownloadPage()).resolves.toMatchObject({ ok: false })
+    expect(f.openExternal).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps Windows installer links tied to the package allowlist and a current blocked handoff', async () => {
+    const denied = createFixture(blockedHandoff, true, { platform: 'win32', packageSite: 'api', allowlist: [appReleaseDownloadUrl, apiSiteAppReleaseDownloadUrl + '-other'] })
+    await expect(denied.service.openDownloadPage()).resolves.toMatchObject({ ok: false })
+    expect(denied.openExternal).not.toHaveBeenCalled()
+    for (const change of [{ downloadedBelowMinimum: true }, { failedStep: 'download' }, { phase: 'error' }] as const) {
+      const f = createFixture({ ...blockedHandoff, ...change }, true, { platform: 'win32' })
+      await expect(f.service.openDownloadPage()).resolves.toMatchObject({ ok: false })
+      expect(f.openExternal).not.toHaveBeenCalled()
+    }
+  })
+
   it.each([
     [undefined, appReleaseDownloadUrl], ['xm', appReleaseDownloadUrl], ['api', apiSiteAppReleaseDownloadUrl],
   ] as const)('opens only the allowed installer page for the %s package after a Mac signature rejection', async (packageSite, url) => {
@@ -606,7 +646,7 @@ describe('update snapshot', () => {
         status: 'failed', version: '1.0.1', manualInstallOnly: true,
         message: rejected ? '请下载新的安装包，退出星芒后盖上去，登录和作品都在。' : message,
       })
-      if (rejected) expect(state).toMatchObject({ canOpenDownloadPage: true })
+      if (rejected || (platform === 'win32' && code === 'UPDATE_HANDOFF_BLOCKED')) expect(state).toMatchObject({ canOpenDownloadPage: true })
       else expect(state).not.toHaveProperty('canOpenDownloadPage')
     }
   })

@@ -761,6 +761,7 @@ export function HostApp(props: HostAppProps) {
       account={activeBridge.account}
       readyDomains={settingsDomains}
       openPrivacyPolicy={() => openLink('privacy')}
+      openSupport={() => openLink('support')}
       dark={hostState.theme === 'dark'}
       platform={hostState.platform}
       openFeatures={openFeatures}

@@ -62,7 +62,7 @@ export interface UpdatesDomainService {
   download(): Promise<UiResult<{ readonly started: true }, UiUpdateErrorCode>>
   /** 只安装客户点击的那一版。有没做完的活，主进程会先问客户一句。 */
   install(input: { readonly version: string }): Promise<UiResult<{ readonly started: true }, UiUpdateErrorCode>>
-  /** Mac 拒绝签名后可用。主进程按安装包选站，界面不传网址。 */
+  /** Windows 拦下自动安装或 Mac 拒绝签名后可用。主进程按安装包选站，界面不传网址。 */
   openDownloadPage(): Promise<UiResult<{ readonly opened: true }, UiUpdateErrorCode>>
   /** 不收路径、不移走程序。成功表示要收回的设置都已处理完。 */
   removeCliHooks(): Promise<UiResult<{ readonly removed: true }, UiUpdateErrorCode>>

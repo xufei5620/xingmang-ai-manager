@@ -34,6 +34,7 @@ export interface HostSettingsProps<TDomain extends UiDomainId = UiDomainId> exte
   readonly unsaved: Pick<UnsavedWork, 'count' | 'save'>
   readonly intent: SettingsIntent | null
   openPrivacyPolicy?(): void
+  openSupport?(): void
   openSection(section: SettingsSectionId, intent?: SettingsIntent): void
 }
 

@@ -4,7 +4,7 @@ import { cliHookEventsDirectory } from '../../cli-hooks'
 import { removeManagedCliHooks } from '../../config-files'
 import { macKeychainUpdateHint } from '../../mac-keychain-update-copy'
 import { resolveAllowedExternalUrl } from '../../security'
-import { installAfterConfirmation, isOutdatedUpdate, updateSignatureRejectedCode, type UpdaterService, type UpdateSnapshot } from '../../updater'
+import { installAfterConfirmation, isOutdatedUpdate, updateHandoffBlockedCode, updateSignatureRejectedCode, type UpdaterService, type UpdateSnapshot } from '../../updater'
 import type { UiResult } from '../../ui-bridge/core/common'
 import type { UiReleaseNote, UiUpdateChangedEvent, UiUpdateErrorCode, UiUpdateSnapshot, UiUpdateState, UpdatesDomainService } from '../../ui-bridge/core/updates-contract'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
@@ -31,7 +31,15 @@ function needsMacInstaller(snapshot: UpdateSnapshot, platform: NodeJS.Platform):
       || (snapshot.phase === 'error' && snapshot.failedStep === 'download'))
 }
 
-const macInstallerMessage = '请下载新的安装包，退出星芒后盖上去，登录和作品都在。'
+function manualInstallerMessage(snapshot: UpdateSnapshot, platform: NodeJS.Platform): string | null {
+  if (needsMacInstaller(snapshot, platform)) return '请下载新的安装包，退出星芒后盖上去，登录和作品都在。'
+  // Windows 只有安装交接被系统拦下时才给下载页。签名核对失败仍沿用原来的处理。
+  if (platform === 'win32' && snapshot.phase === 'downloaded' && snapshot.failedStep === 'install'
+    && snapshot.error?.code === updateHandoffBlockedCode) {
+    return snapshot.error.message || '本机的安全设置不允许自动安装，请打开下载页手动安装。'
+  }
+  return null
+}
 
 function readState(snapshot: UpdateSnapshot, platform: NodeJS.Platform): UiUpdateState {
   const outdated = outdatedState(snapshot)
@@ -39,10 +47,11 @@ function readState(snapshot: UpdateSnapshot, platform: NodeJS.Platform): UiUpdat
   const version = snapshot.availableVersion
   const message = snapshot.error?.message
   const code = snapshot.error?.code
-  if (needsMacInstaller(snapshot, platform)) {
-    return { status: 'failed', version: version ?? '', failedStep: 'install', message: macInstallerMessage, manualInstallOnly: true, canOpenDownloadPage: true }
+  const installer = manualInstallerMessage(snapshot, platform)
+  if (installer) {
+    return { status: 'failed', version: version ?? '', failedStep: 'install', message: installer, manualInstallOnly: true, canOpenDownloadPage: true }
   }
-  const manual = code === 'UPDATE_HANDOFF_BLOCKED' || code === updateSignatureRejectedCode || code === 'UPDATE_SIGNATURE_UNCONFIGURED'
+  const manual = code === updateHandoffBlockedCode || code === updateSignatureRejectedCode || code === 'UPDATE_SIGNATURE_UNCONFIGURED'
     ? { manualInstallOnly: true } : {}
   switch (snapshot.phase) {
     case 'checking': return { status: 'checking' }
@@ -232,7 +241,8 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
         if (phase === 'downloading') return { ok: true, data: { started: true } }
         const outdated = outdatedState(selected)
         if (outdated) return refuse(outdated.blockedMessage ?? '此版本低于最低版本要求，请重新检查更新。', !outdated.blockedMessage)
-        if (needsMacInstaller(selected, platform)) return refuse(macInstallerMessage, false)
+        const installer = manualInstallerMessage(selected, platform)
+        if (installer) return refuse(installer, false)
         if (!availableVersion) return refuse('暂无可下载的更新')
         if (phase === 'downloaded') return refuse('更新已下载完成')
         if (phase !== 'available') return start('ui.download.failed', () => redownload(selected))
@@ -244,7 +254,8 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
         const selected = updater.getState()
         const outdated = outdatedState(selected)
         if (outdated) return refuse(outdated.blockedMessage ?? '已下载的版本过低，请重新检查更新。', !outdated.blockedMessage)
-        if (needsMacInstaller(selected, platform)) return refuse(macInstallerMessage, false)
+        const installer = manualInstallerMessage(selected, platform)
+        if (installer) return refuse(installer, false)
         if (selected.availableVersion !== version) {
           return refuse(selected.availableVersion
             ? `更新已换成 ${selected.availableVersion}，请核对后重新点击安装`
