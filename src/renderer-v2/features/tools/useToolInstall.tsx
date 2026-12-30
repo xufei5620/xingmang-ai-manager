@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react'
-import type { AccountSessionState, AccountSourceTarget, ExternalClientStatus, ExternalToolId, PlatformCapabilities } from '../../../../electron/ipc-contract'
+import type { AccountSessionState, AccountSourceTarget, ExternalClientStatus, ExternalToolId, PlatformCapabilities, ToolUninstallResult } from '../../../../electron/ipc-contract'
 import { isRemoteFeatureOffMessage } from '../../../../electron/remote-features'
-import type { LatestRequest } from '../../latest-request'
+import { useLatestRequest, type LatestRequest } from '../../latest-request'
 import { operationFailureFrom } from '../../business-common'
 import { operationTargetOf, presentOperationFailure } from '../../operation-error'
 import type { ToolInstallOutcome } from '../../pages-maintenance'
@@ -23,7 +23,8 @@ import { describeRuntimeInstallOutcome, type RuntimeInstallOutcome } from './run
 import { cliInstallStageLabel, cliNeedsNodeRuntime, planCliInstall, prepareSharedRuntime, runtimeStageFailureMessage, type InstallRuntimeId } from './runtime-readiness'
 import { jobToolName, withoutTool } from './tool-jobs'
 import { rememberRevertedToolUpdate } from './update-notice'
-import { uninstallHandOffNotice } from './uninstall-handoff'
+import { missingUninstallTarget, rescannedUninstallTarget, uninstallPrompt, uninstallTarget, type UninstallTarget } from './uninstall-confirmation'
+import { uninstallCopyNotice, uninstallHandOffNotice } from './uninstall-handoff'
 import { clientLaunchWaitLabel, externalLaunchWarning } from './launch-notice'
 import { externalAutoConnectAttemptKey, externalAutoConnectEligible, externalDetectedAutoConnectTarget, type ExternalAutoConnectOutcome } from './external-client-auto-connect'
 import { externalClientConnectedText } from './external-client-notice'
@@ -76,8 +77,21 @@ export function useToolInstall(options: ToolInstallOptions) {
   const [manualUninstall, setManualUninstall] = useState<ManualUninstallState | null>(null)
   const [runtimeRestart, setRuntimeRestart] = useState(false)
   // 官方安装器装的 Claude Code 换成星芒装的之前那一问（第三十一批 B）；answer(false) = 不换。
-  const [managedSwitch, setManagedSwitch] = useState<{ version: string; answer: (confirmed: boolean) => void } | null>(null)
+  const [managedSwitch, setManagedSwitch] = useState<{ version: string; target: UninstallTarget; answer: (confirmed: boolean) => void } | null>(null)
   const pendingManagedSwitch = useRef<((confirmed: boolean) => void) | null>(null)
+  const uninstallRequest = useLatestRequest()
+  // refresh 更新的是下次渲染的快照。这里要直接核对这一次强制检测的结果，不读旧闭包里的位置。
+  async function rescanUninstallTarget(id: ToolId) {
+    if (id === 'codexDesktop') return null
+    const previous = toolbox.snapshot?.system.clis[id]
+    const current = uninstallRequest.begin()
+    const sameAccount = accountEpoch.capture()
+    const result = await toolsApi.read(true).catch(() => null)
+    if (!current() || !sameAccount() || !mounted.current) return undefined
+    const system = result?.snapshot?.system
+    if (!previous || !system || system.cachedAt) return null
+    return rescannedUninstallTarget(previous, system.clis[id])
+  }
   // 换装时官方那份已经卸掉、正在装星芒那份的工具（L1）：这时点「取消」，原来那个版本已经不在了。
   const switchUninstalled = useRef(new Set<ToolId>())
   // 正在跑的那次安装（toolbox.run 的结果）：取消收下以后，等它真结束了再说结果（接手 #2375 的 A01）。
@@ -104,11 +118,16 @@ export function useToolInstall(options: ToolInstallOptions) {
     // 官方安装器装的 Claude Code 星芒更新不了，只能先卸掉再装回星芒自己的（第三十一批 B）。
     // 卸之前问一句；问之前上面已经确认过没断网、运行环境装得上。
     const switchVersion = current && canSwitchToManagedInstall(id, current.status) ? managedSwitchVersion(current, version) : null
+    uninstallRequest.invalidate()
+    let switchTarget = switchVersion ? uninstallTarget(current?.status) : null
     if (switchVersion) {
       // 这一份已经在换（比如首页点过、又在卡片「…」里点「重新安装」）：再问一遍「先把它卸掉」
       // 只会让人糊涂。和 toolbox.run 撞锁一样，当作已经在装。
       if (toolbox.jobs[id]) return 'skipped'
-      if (!await confirmManagedSwitch(switchVersion)) return 'declined'
+      if (switchTarget === undefined) switchTarget = await rescanUninstallTarget(id)
+      if (switchTarget === null) toast.show(missingUninstallTarget, 'warn')
+      if (!switchTarget) return 'skipped'
+      if (!await confirmManagedSwitch(switchVersion, switchTarget)) return 'declined'
       // 确认框里写的是哪一版，就点名装哪一版。
       version = switchVersion
     }
@@ -146,7 +165,7 @@ export function useToolInstall(options: ToolInstallOptions) {
         }
       }
       preparing = false
-      if (switchVersion) {
+      if (switchTarget) {
         // 运行环境备齐了才卸：卸完到装上之间越短越好，环境要重启电脑时官方那份也还在。
         // 确认框可能开着放了好一阵，运行环境也可能刚装了几分钟：真动手卸之前再看一眼网，
         // 断了就先不卸，免得卸完装不回来。
@@ -158,7 +177,7 @@ export function useToolInstall(options: ToolInstallOptions) {
         uninstalling = true
         report('正在卸载')
         try {
-          if (!await uninstallBeforeSwitch(id, toolName)) { outcome = 'skipped'; return }
+          if (!await uninstallBeforeSwitch(id, toolName, switchTarget)) { outcome = 'skipped'; return }
           switchUninstalled.current.add(id)
         }
         catch (cause) {
@@ -207,7 +226,7 @@ export function useToolInstall(options: ToolInstallOptions) {
     return finished ? outcome : 'skipped'
   }
   /** 弹「改用星芒安装」确认框，等客户点；关掉框和点「取消」一样算不换。 */
-  function confirmManagedSwitch(version: string): Promise<boolean> {
+  function confirmManagedSwitch(version: string, target: UninstallTarget): Promise<boolean> {
     pendingManagedSwitch.current?.(false)
     return new Promise<boolean>((resolve) => {
       const answer = (confirmed: boolean) => {
@@ -217,22 +236,30 @@ export function useToolInstall(options: ToolInstallOptions) {
         resolve(confirmed)
       }
       pendingManagedSwitch.current = answer
-      setManagedSwitch({ version, answer })
+      setManagedSwitch({ version, target, answer })
     })
   }
   /**
    * 「改用星芒安装」的前一半：和「卸载」走同一条路、同一套结果处理，只多带 reinstall，
-   * 主进程先看盘够不够装回来再动手。返回 false = 卸载转交给了别的窗口，这次先不装。
+   * 主进程先看盘够不够装回来再动手。转交给了别的窗口或还有别的副本时，这次先不装。
    */
-  async function uninstallBeforeSwitch(id: ToolId, name: string): Promise<boolean> {
-    const result = await toolsApi.uninstall(id, { reinstall: true })
+  async function uninstallBeforeSwitch(id: ToolId, name: string, target: UninstallTarget): Promise<boolean> {
+    const result = await toolsApi.uninstall(id, { reinstall: true, targetId: target.targetId })
+    if (result.outcome === 'not-installed') {
+      if (mounted.current) toast.show(missingUninstallTarget, 'warn')
+      void toolbox.refresh(true).catch(() => undefined)
+      return false
+    }
     // 程序已经卸掉，只剩几个旧版本文件没删掉（多半是 Claude Code 还开着）：照常装上，清理那一步交给客户。
     if (result.outcome === 'manual-required') setManualUninstall(manualUninstallState(name, id, result.manualHelp))
     const handedOff = uninstallHandOffNotice(result)
-    if (!handedOff) return true
+    const switchStopped = Boolean(result.remainingDirectory || result.remainingUnknown)
+    const notice = uninstallCopyNotice(result, { name, directory: switchStopped ? target.directory : undefined, switchStopped })
+    if (notice && mounted.current) toast.show(notice.text, notice.tone)
+    if (!handedOff && !switchStopped) return true
     // 同「卸载」：转交出去时官方那份可能已经卸掉了，刷新一次，这一行照实际情况显示。
     void toolbox.refresh(true).catch(() => undefined)
-    if (mounted.current) toast.show(handedOff, 'neutral')
+    if (handedOff && mounted.current) toast.show(handedOff, 'neutral')
     return false
   }
   /**
@@ -483,12 +510,25 @@ export function useToolInstall(options: ToolInstallOptions) {
       if (mounted.current && epoch()) toast.show('配置已保存，但尚未获取其当前状态，请点击「重新检测」。', 'warn')
     })
   }
-  function requestUninstall(id: ToolId) {
+  async function requestUninstall(id: ToolId) {
     const definition = tools.find((tool) => tool.id === id)!
-    setConfirmation({ title: `卸载 ${definition.name}？`, body: `将删除 ${spacedName(definition.name)}程序，配置和历史会话均会保留，重新安装后可直接使用。`, label: `卸载 ${definition.name}`, danger: true, tool: id, work: async () => {
-      let uninstalled = false
+    // 确认时和排队结束时可以是两次不同的检测，只把弹框时看到的标识交给主进程复核。
+    uninstallRequest.invalidate()
+    let target: UninstallTarget | null | undefined
+    if (id !== 'codexDesktop') {
+      target = uninstallTarget(toolbox.snapshot?.system.clis[id])
+      if (target === undefined) target = await rescanUninstallTarget(id)
+      if (target === null) toast.show(missingUninstallTarget, 'warn')
+      if (!target) return
+    }
+    const prompt = target ? uninstallPrompt(target) : { body: `将删除 ${spacedName(definition.name)}程序，配置和历史会话均会保留，重新安装后可直接使用。` }
+    setConfirmation({ title: `卸载 ${definition.name}？`, ...prompt, confirmationKey: target ? `uninstall:${target.targetId}` : undefined,
+      label: `卸载 ${definition.name}`, danger: true, tool: id, work: async () => {
+      const completed: { result?: ToolUninstallResult } = {}
       await toolbox.run(id, '正在卸载', async () => {
-        const result = await toolsApi.uninstall(id)
+        const result = target ? await toolsApi.uninstall(id, { targetId: target.targetId }) : await toolsApi.uninstall('codexDesktop')
+        completed.result = result
+        if (target && result.outcome === 'not-installed' && mounted.current) toast.show(missingUninstallTarget, 'warn')
         if (result.outcome === 'manual-required') {
           setManualUninstall(manualUninstallState(definition.name, id, result.manualHelp))
           return
@@ -496,21 +536,24 @@ export function useToolInstall(options: ToolInstallOptions) {
         // 管理员模式下卸载转交给普通窗口：是预料之中的一步，给中性提示，不当失败弹红框。
         const handedOff = uninstallHandOffNotice(result)
         if (handedOff && mounted.current) toast.show(handedOff, 'neutral')
-        uninstalled = result.outcome === 'uninstalled'
       }, { kind: 'uninstall' })
-      // 真卸掉了、紧接着的检测没读到（已知32）：卸载本身做成了，不弹「操作没有完成」，确认框
-      // 照常关，免得客户以为没卸成又点一次「卸载工具」。首页顶上检测自己的那句照旧。转交给
-      // 命令窗口的、要自己手动卸的，照旧当没做完。
+      const result = completed.result
+      const uninstalled = result?.outcome === 'uninstalled' || (result?.outcome === 'manual-required' && Boolean(result.removedDirectory || result.remainingUnknown))
+      // 检测出错只在首页重试检测。确认过具体目标的转交和手动清理也不能再跑一遍卸载，
+      // 它们各有自己的提示。桌面端仍按原来的「已知32」规则处理。
       const refreshed = await toolbox.refresh(true).then(() => true, (cause: unknown) => {
-        if (!uninstalled) throw cause
-        if (mounted.current) toast.show(`${definition.name} 已卸载，但最新状态尚未获取。请重新检测，无需重复卸载。`, 'warn')
+        if (!uninstalled && !(target && result)) throw cause
         return false
       })
-      // 转交给命令窗口的、要自己手动卸的不说这句（照字表）：那时程序还没卸掉。
-      if (uninstalled && refreshed && mounted.current) toast.show(`${spacedName(definition.name)}已卸载，配置已保留`, 'ok')
+      if (!uninstalled || !mounted.current) return
+      const notice = uninstallCopyNotice(result, { name: definition.name, directory: target?.directory, refreshFailed: !refreshed })
+      if (notice) toast.show(notice.text, notice.tone)
+      else if (!refreshed) toast.show(`${definition.name} 已卸载，但最新状态尚未获取。请重新检测，无需重复卸载。`, 'warn')
+      else toast.show(`${spacedName(definition.name)}已卸载，配置已保留`, 'ok')
     } })
   }
   function requestRevert(id: ToolId, version: string) {
+    uninstallRequest.invalidate()
     const name = tools.find((tool) => tool.id === id)?.name ?? '工具'
     const latestVersion = toolbox.snapshot ? presentTools(toolbox.snapshot).find((tool) => tool.id === id)?.latestVersion ?? null : null
     const shown = version.replace(/^v/, '')

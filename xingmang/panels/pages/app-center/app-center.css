@@ -46,6 +46,8 @@
 .app-work-options { max-height: 236px; overflow: hidden auto; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
 .app-work-options svg { color: var(--ink-2); }
 .app-work-options .xm-nowrap { overflow: hidden; text-overflow: ellipsis; }
+.app-work-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 0 2px 12px; line-height: 1.6; }
+.app-work-notice p { flex-basis: 100%; overflow-wrap: anywhere; }
 .app-work-dialog { padding: 24px; }
 .app-work-dialog h2 { font-size: 18px; line-height: 1.5; overflow-wrap: anywhere; }
 .app-work-dialog p { margin: 8px 0 0; line-height: 1.65; color: var(--ink-2); }

@@ -396,6 +396,100 @@ describe('teamwork permissions', () => {
     expect(read('旧.md')).toBe('旧')
   })
 
+  it('lets the customer undo what an allowed command changed, and says so when asking', async () => {
+    fs.writeFileSync(at('甲.txt'), '甲')
+    const world = create(behaveWell(plan({ title: '改甲', writes: ['甲.txt'] }), {
+      work: async (turn) => {
+        if ((await turn.request({ kind: 'command', command: 'Set-Content 甲.txt 甲改' })).allow) {
+          fs.writeFileSync(at('甲.txt'), '甲改')
+          fs.writeFileSync(at('新.txt'), '新')
+        }
+        turn.finish({ summary: '改好了' })
+      },
+    }))
+    await start(world)
+    const { teamworkId, approvals } = await until(world, (snapshot) => snapshot.approvals.length > 0)
+    expect(approvals[0]).toMatchObject({ canUndo: true, detail: '命令对项目文件的修改可以撤销。安装的组件、Git 记录和文件夹以外的影响无法撤销。' })
+    unwrap(await world.domain.respondApproval({ teamworkId, approvalId: approvals[0].approvalId, choice: 'allow-once' }))
+    await until(world, ({ status }) => status === 'completed')
+    const rollback = world.rollback.domain
+    const preview = unwrap(await rollback.previewRollback({ taskId: teamworkId, scope: 'whole-task' }))
+    unwrap(await rollback.executeRollback({ taskId: teamworkId, previewId: preview.previewId, scope: 'whole-task', confirmRecycleBinDelete: true }))
+    expect([read('甲.txt'), read('新.txt')]).toEqual(['甲', null])
+  })
+
+  it.each([
+    ['the customer stops', (world: ReturnType<typeof create>, teamworkId: string) => world.domain.stop({ teamworkId })],
+    ['the account changes', (world: ReturnType<typeof create>) => world.service.handleAccountChange()],
+    ['the app is quitting', (world: ReturnType<typeof create>) => world.service.suspend()],
+    ['the app has quit', (world: ReturnType<typeof create>) => world.service.dispose()],
+  ])('does not run an allowed command once %s while the originals are still being saved', async (_name, stop) => {
+    fs.writeFileSync(at('甲.txt'), '甲')
+    const answers: boolean[] = []
+    const world = create(behaveWell(plan({ title: '改甲', writes: ['甲.txt'] }), {
+      work: async (turn) => { answers.push((await turn.request({ kind: 'command', command: 'echo 1' })).allow) },
+    }))
+    await start(world)
+    const { teamworkId, approvals } = await until(world, (snapshot) => snapshot.approvals.length > 0)
+    const { recorder } = world.rollback
+    const begin = recorder.beginCommand
+    let saved = () => {}
+    const saving = new Promise<void>((resolve) => {
+      recorder.beginCommand = async (...input) => {
+        resolve()
+        await new Promise<void>((done) => { saved = done })
+        return begin(...input)
+      }
+    })
+    const allowing = world.domain.respondApproval({ teamworkId, approvalId: approvals[0].approvalId, choice: 'allow-once' })
+    await saving
+    const stopping = stop(world, teamworkId)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    saved()
+    await allowing
+    const stopped = await stopping
+    if (stopped) expect(unwrap(stopped).status).toBe('stopped')
+    expect(answers).toEqual([false])
+    expect(read('甲.txt')).toBe('甲')
+  })
+
+  it('asks again when what it promised to undo can no longer be kept', async () => {
+    fs.writeFileSync(at('甲.txt'), '甲')
+    const allowed: boolean[] = []
+    const world = create(behaveWell(plan({ title: '改甲', writes: ['甲.txt'] }), {
+      work: async (turn) => {
+        allowed.push((await turn.request({ kind: 'command', command: 'echo 1' })).allow)
+        turn.finish({ summary: '好了' })
+      },
+    }))
+    await start(world)
+    const first = await until(world, ({ approvals }) => approvals.length > 0)
+    world.rollback.recorder.keepOriginals = async () => ({ complete: true, kept: 4, missing: ['录像.mp4'] })
+    unwrap(await world.domain.respondApproval({ teamworkId: first.teamworkId, approvalId: first.approvals[0].approvalId, choice: 'allow-once' }))
+    const second = await until(world, ({ approvals }) => approvals.length > 0)
+    expect(allowed).toEqual([])
+    expect(second.approvals[0]).toMatchObject({ command: 'echo 1', canUndo: true, detail: '文件夹里的文件刚刚有变化，请重新确认。命令修改的文件大多可以撤销。「录像.mp4」没能先保存原文件，改动后无法撤销。' })
+    expect(second.tasks[0].status).toBe('awaiting-approval')
+    // 只重新问一次，文件一直在变也不会没完没了。
+    world.rollback.recorder.keepOriginals = async () => ({ complete: false, kept: 0, missing: [] })
+    unwrap(await world.domain.respondApproval({ teamworkId: second.teamworkId, approvalId: second.approvals[0].approvalId, choice: 'allow-once' }))
+    await until(world, ({ status }) => status === 'completed')
+    expect(allowed).toEqual([true])
+  })
+
+  it('says beforehand when what a command changes cannot be undone', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: [] }), {
+      work: async (turn) => {
+        await turn.request({ kind: 'command', command: 'echo 1' })
+        turn.finish({ summary: '好了' })
+      },
+    }))
+    world.rollback.recorder.keepOriginals = async () => ({ complete: false, kept: 0, missing: [] })
+    await start(world)
+    const { approvals } = await until(world, (snapshot) => snapshot.approvals.length > 0)
+    expect(approvals[0]).toMatchObject({ canUndo: false, detail: '文件夹里的文件太多，没能先保存原文件。这条命令改动的文件无法撤销。' })
+  })
+
   it('refuses writes outside the folder and offers only a refusal for a truncated request', async () => {
     const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), {
       work: async (turn) => {
@@ -436,7 +530,7 @@ describe('teamwork permissions', () => {
     fs.rmSync(at('甲.md'))
     await start(windows)
     const { teamworkId, approvals, tasks } = await until(windows, (snapshot) => snapshot.approvals.length > 0)
-    expect(approvals[0]).toMatchObject({ kind: 'command', command: 'type 甲.md', canUndo: false })
+    expect(approvals[0]).toMatchObject({ kind: 'command', command: 'type 甲.md', canUndo: true, detail: expect.stringMatching(/^用于查看文件内容。/) })
     expect(tasks[0].status).toBe('awaiting-approval')
     unwrap(await windows.domain.respondApproval({ teamworkId, approvalId: approvals[0].approvalId, choice: 'allow-once' }))
     await until(windows, ({ status }) => status === 'completed')

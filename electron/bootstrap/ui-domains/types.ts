@@ -167,6 +167,8 @@ export interface UiDomainActiveWork {
    * 不写就是全都会停。只管换账号、退出登录那两句提示，关掉软件时一样都会断。
    */
   readonly keepsRunning?: number
+  /** `count` 里有几项关掉软件也不丢、下次打开接着做，例如服务端已经收下的视频。退出、重启、关窗口都不拿它们来问。 */
+  readonly resumesNextTime?: number
   /** 客户写好的消息，不是在做的任务：`unsent` 退出就没了；`maybe-sent` 可能已经发出，不能叫他重发。 */
   readonly message?: 'unsent' | 'maybe-sent'
   /** 客户做好了、还没存上的东西，退出就没了。`label` 是它叫什么，例如「画布」。 */

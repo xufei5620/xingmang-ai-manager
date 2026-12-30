@@ -105,7 +105,10 @@ export function ChangeActions({ teamwork, onUndo, onRestore, onSaveAsBot }: Pick
   const restoreFailures = teamwork.restoreFailures ?? []
   const retryCount = restoreFailures.filter((file) => file.retryable).length
   const save = undone === null ? onSaveAsBot : undefined
-  const undo = teamwork.changes.some((change) => !change.undone) ? onUndo : undefined
+  const remaining = teamwork.changes.filter((change) => !change.undone)
+  // 点开也没有一处能选的，不给按钮，直接写明白。
+  const irreversible = remaining.length > 0 && remaining.every((change) => change.irreversible)
+  const undo = remaining.length > 0 && !irreversible ? onUndo : undefined
   return (
     <>
       {teamwork.undoFailures && teamwork.undoFailures.length > 0 && (
@@ -121,6 +124,7 @@ export function ChangeActions({ teamwork, onUndo, onRestore, onSaveAsBot }: Pick
           {onRestore && retryCount > 0 && <footer><Button onClick={onRestore}>重试恢复 {retryCount} 项</Button></footer>}
         </section>
       ) : undone !== null && <div className="teamwork-undone"><Icon name="undo-2" size={17} /><span className="teamwork-fill">{undone}</span><Button onClick={onRestore}>恢复</Button></div>}
+      {irreversible && onUndo && <div className="teamwork-text loose">{remaining.length} 个文件由命令改动，未能先保存原文件，无法撤销。</div>}
       {(save || undo) && (
         <div className="teamwork-summary-actions">
           {save && <Button variant="primary" onClick={save}><Icon name="calendar-sync" size={16} />设为 Bot</Button>}

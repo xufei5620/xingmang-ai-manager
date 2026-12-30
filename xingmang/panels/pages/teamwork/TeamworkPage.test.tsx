@@ -344,6 +344,18 @@ describe('teamwork page', () => {
     expect(render(teamworkSamples.finished)).not.toContain('title="完成后可查看"')
   })
 
+  it('explains instead of offering undo when a command left nothing to go back to', () => {
+    const { finished } = teamworkSamples
+    const [first, second] = finished.changes
+    const lost = [first, second].map((change) => ({ ...change, byCommand: true, irreversible: true, blockedReason: '命令改动前没能保存原文件，无法撤销。' }))
+    const html = render({ ...finished, changes: lost })
+    expect(html).toContain('2 个文件由命令改动，未能先保存原文件，无法撤销。')
+    expect(html).not.toContain('撤销本次修改</button>')
+    const mixed = render({ ...finished, changes: [first, ...lost.slice(1)] })
+    expect(mixed).toContain('撤销本次修改</button>')
+    expect(mixed).not.toContain('由命令改动')
+  })
+
   it('offers undo after stopping without resuming or claiming completion', () => {
     const { stopped, running, finished } = teamworkSamples
     const html = render({ ...stopped, changes: finished.changes })

@@ -60,6 +60,13 @@ describe('app uninstall row', () => {
 })
 
 describe('app uninstall dialog', () => {
+  it('names the local archives included in the optional sign-out', () => {
+    const markup = dialog()
+    for (const label of ['开票', '画图', '邮件汇报', 'DeepSeek', '手机遥控', '聊天记录和作品会保留']) {
+      expect(markup).toContain(label)
+    }
+  })
+
   it('leaves both extra clean-ups unticked by default', () => {
     const markup = dialog()
     expect(markup).toContain('卸载星芒')

@@ -3,6 +3,7 @@ import type { TeamworkResultPreview } from '../../../../core/teamwork-contract'
 import { PageHeader } from '../../../app/PageHeader'
 import { QuestionCard } from '../../../pages/conversation/QuestionCard'
 import type { QuestionResponse } from '../../../pages/conversation/question-draft'
+import { useQuestionDraftKeys } from '../../../pages/shared/question-drafts'
 import { EmptyResult, ResultInFolder, UndoDialog } from '../../../pages/teamwork/FileChanges'
 import { hasFileResult } from '../../../pages/teamwork/task-state'
 import { TeamworkPage } from '../../../pages/teamwork/TeamworkPage'
@@ -67,6 +68,7 @@ export function HostTeamwork({ accountScope, domains, signedIn, openedId, back, 
 
   const startOver = () => navigate('home')
   const snapshot = state?.snapshot
+  const [draftId] = useQuestionDraftKeys('teamwork', snapshot?.teamworkId, snapshot?.questions.map(({ taskId, providerId, questionId }) => [taskId, providerId, questionId]) ?? [])
   if (openedId === null || !session || !state || !snapshot) {
     const failed = state?.status === 'failed'
     return (
@@ -141,7 +143,7 @@ export function HostTeamwork({ accountScope, domains, signedIn, openedId, back, 
         result={hasFileResult(teamwork) ? <ResultPreview key={JSON.stringify([teamworkId, snapshot.revision, rollback?.updatedAt])} session={session} onCopy={copyResult} /> : undefined}
         selectedTaskId={selectedTaskId}
         composer={question && asking && askerName !== undefined
-          ? <QuestionCard key={question.questionId} questions={question.questions} providerName={askerName} owner={{ name: askerName, logo: resolveProviderLogo(question.providerId), task: asking.title, position: 1, total: snapshot.questions.length }} onSubmit={(response) => answer(question.questionId, response)} onStop={stop} />
+          ? <QuestionCard key={question.questionId} draftId={draftId} questions={question.questions} providerName={askerName} owner={{ name: askerName, logo: resolveProviderLogo(question.providerId), task: asking.title, position: 1, total: snapshot.questions.length }} onSubmit={(response) => answer(question.questionId, response)} onStop={stop} />
           : <TeamworkComposer
               {...composer}
               blockedBy={snapshot.savePending ? '请先保存分工进度再发送' : state.planPending ? '正在重新生成任务清单，请稍后发送' : composer.blockedBy}

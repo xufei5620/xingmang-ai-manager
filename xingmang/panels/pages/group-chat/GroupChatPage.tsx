@@ -10,6 +10,7 @@ import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderBadge } from '../../ui/ProviderLogo'
 import '../conversation/conversation.css'
 import '../home/home.css'
+import { useQuestionDraftKeys } from '../shared/question-drafts'
 import { FolderMenu } from './FolderMenu'
 import { FollowUpComposer } from './FollowUpComposer'
 import './group-chat.css'
@@ -139,6 +140,8 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
   // 弹窗开着时情况变了，那一条不在了、不能这样留了，弹窗也收掉。
   const keeping = notices.find(({ noticeId, reason }) => noticeId === keepingId && canKeepAsIs(reason))
   const prompt = pickPrompt(group, promptId)
+  const draftIds = useQuestionDraftKeys('group', groupId, group.members.map(({ providerId, pendingRequest: request }) =>
+    request?.kind === 'question' ? [providerId, request.conversationId, request.turnId, request.requestId] : null))
   const adoption = group.adoption && `${group.adoption.providerId}/${group.adoption.version}`
 
   useEffect(() => setReselecting(false), [adoption])
@@ -254,7 +257,7 @@ function OpenGroup({ group, zoomedId, onZoom, display = {}, onDisplayChange, pos
         )}
       <div className="group-chat-footer" inert={covered}>
         {prompt
-          ? <MemberPrompt key={`${prompt.member.providerId}/${prompt.member.pendingRequest?.requestId}`} prompt={prompt} busy={props.busy} onRespond={(response) => { setPromptId(null); props.onRespond(groupId, prompt.member.providerId, response) }} onStop={() => props.onStop(groupId, prompt.member.providerId)} onOpenLink={props.onOpenLink} onCopy={props.onCopy} />
+          ? <MemberPrompt key={`${prompt.member.providerId}/${prompt.member.pendingRequest?.requestId}`} draftId={draftIds[group.members.indexOf(prompt.member)]} prompt={prompt} busy={props.busy} onRespond={(response) => { setPromptId(null); props.onRespond(groupId, prompt.member.providerId, response) }} onStop={() => props.onStop(groupId, prompt.member.providerId)} onOpenLink={props.onOpenLink} onCopy={props.onCopy} />
           : (
             <FollowUpComposer
               openFeatures={props.openFeatures}

@@ -1,3 +1,4 @@
+import type { AgentsSnapshot } from '../../../core/agents-contract'
 import type { DesktopPlatform } from '../../app/types'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
 
@@ -27,6 +28,8 @@ export interface AgentFailure {
   detail: string
   /** 再点一次会做什么，例如“重试”“安装到 D 盘”。再点也没用的（要先重启电脑）不给，不摆按钮。 */
   retryLabel?: string
+  /** 按钮先去登录或充值，尚不会重试更新。 */
+  needsAccount?: true
   /** 要先重启电脑才能用的给它，按钮点了去重启电脑。 */
   restartLabel?: string
   /** 更新或重新安装没成，原来那份还在，照样能打开。不给就是没装上。 */
@@ -99,6 +102,10 @@ export interface AgentTool {
   canOpenInTerminal?: boolean
   canReinstall?: boolean
   canUninstall?: boolean
+  /** 本次更新（包括失败后的重试）要先卸掉检测到的这一份。 */
+  updateRequiresUninstall?: true
+  uninstallTargetId?: string
+  uninstallExternal?: boolean
 }
 
 export interface MoreTool {
@@ -127,9 +134,9 @@ export interface AgentsPageProps {
   onInstallAll(ids: ReadonlyArray<string>): void
   onRetry(id: string): void
   onCancel(id: string): void
-  onUpdate(id: string): void
+  onUpdate(id: string, targetId?: string): void
   onReinstall(id: string): void
-  onUninstall(id: string): void
+  onUninstall(id: string, targetId?: string): void
   onLaunch(id: string, destination: 'home' | 'original'): void
   onOpenInTerminal(id: string): void
   onRestart(id: string): void
@@ -137,6 +144,8 @@ export interface AgentsPageProps {
   onRestartComputer?(): void
   onRecheck(id: string): void
   switchingAccountIds?: ReadonlySet<string>
+  imageSkillAccount?: AgentsSnapshot['imageSkillAccount']
+  onSwitchImageSkill?(): void
   onSourceChange(id: string, source: Exclude<AgentSourceId, 'own-key'>, options?: { onlyIfAnotherAccount: true }): void
   /** 去填自有 API Key，填过的是去换一把。在 `OwnKeyDialog` 里填，这一页不经手密钥。 */
   onEnterOwnKey(id: string): void

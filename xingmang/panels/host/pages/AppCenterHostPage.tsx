@@ -23,13 +23,15 @@ declare module '../bridge' {
 
 function toPageWorks(overview: WorksView['overview']): LoadState<AppCenterWorks> {
   if (overview.status !== 'ready') return overview
-  const { added, recent, recentUnavailable } = overview.data
+  const { added, recent, recentUnavailable, metadataUnavailable, metadataRecoveryId } = overview.data
   return {
     status: 'ready',
     data: {
       added: added.map((work) => ({ ...work, ...workLooks[work.kind] })),
       recent: recent.map(({ id, title, kind }) => ({ id, title, icon: workLooks[kind].icon, finished: true })),
       recentUnavailable,
+      metadataUnavailable,
+      metadataRecoveryId,
     },
   }
 }
@@ -50,6 +52,8 @@ async function importPage(api: WorksView['api'], from: 'file' | 'folder') {
 
 function AppCenterHostPage({ domains, accountScope, openFeatures, failedFeatures, showToast, navigate, works, worksFailed, chat, fillComposer }: HostPageProps<'appCenter'>) {
   const { appCenter } = domains
+  // 确认只认这次读到的那一份。其他卡片更新时不要把正在看的确认框关掉。
+  const pageWorks = useMemo(() => works && toPageWorks(works.overview), [works?.overview, works?.api])
   const { history, media, close, save } = useWorkHistory(works?.api, accountScope, showToast, chat ? fillComposer : undefined)
   const [apps, setApps] = useState<LoadState<readonly AppCenterAppDescriptor[]>>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
@@ -146,12 +150,13 @@ function AppCenterHostPage({ domains, accountScope, openFeatures, failedFeatures
       history={history}
       apps={shownApps}
       attention={attention}
-      works={works ? toPageWorks(works.overview) : worksFailed ? { status: 'failed', message: `我的作品暂时打不开，${unavailableAdvice}` } : undefined}
+      works={pageWorks ?? (worksFailed ? { status: 'failed', message: `我的作品暂时打不开，${unavailableAdvice}` } : undefined)}
       onReloadApps={() => {
         setApps({ status: 'loading' })
         setAttempt((count) => count + 1)
       }}
       onReloadWorks={works ? () => works.reload() : undefined}
+      onRecoverMetadata={works ? (recoveryId) => change(() => works.api.recoverMetadata({ recoveryId })) : undefined}
       onOpenApp={openApp}
       onOpenTeamwork={openFeatures.has('teamwork') ? () => navigate('teamwork') : undefined}
       onOpenWork={(workId) => navigate(workPageId(workId))}

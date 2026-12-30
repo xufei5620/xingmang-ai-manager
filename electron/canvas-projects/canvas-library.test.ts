@@ -15,6 +15,58 @@ async function opened() {
 }
 
 describe('canvas library', () => {
+  it('drops pending slots if the session check at the end of the lock fails', async () => {
+    const { library, folder } = await opened()
+    const interrupted: typeof folder = {
+      ...folder,
+      async change(work) {
+        await folder.change(work)
+        throw new Error('login changed')
+      },
+    }
+    const changed = vi.fn()
+    await expect(library.reserve(interrupted, [randomUUID()], changed)).rejects.toThrow('login changed')
+    await expect(library.requireRoom(folder, 5_000)).resolves.toBeUndefined()
+    expect(changed).not.toHaveBeenCalled()
+  })
+
+  it('isolates occupied slots by site and user and keeps a slot across a fresh login', async () => {
+    const { fixture, library, folder } = await opened()
+    const historical = await canvasFixture({ siteId: 'solov-api' })
+    const slot = randomUUID()
+    await library.reserve(folder, [slot], vi.fn())
+    await expect(library.requireRoom(historical.folder(), 5_000)).resolves.toBeUndefined()
+    await fixture.switchAccount(8)
+    await expect(library.requireRoom(fixture.folder(), 5_000)).resolves.toBeUndefined()
+    await fixture.switchAccount(7)
+    await expect(library.requireRoom(fixture.folder(), 5_000)).rejects.toMatchObject({ code: 'LIMIT_REACHED' })
+    await library.release(fixture.folder(), [slot], vi.fn())
+    await expect(library.requireRoom(fixture.folder(), 5_000)).resolves.toBeUndefined()
+  })
+
+  it('keeps every live entry when the library fills up and checks room before publishing an import', async () => {
+    const { fixture, folder, library, projectId } = await opened()
+    const directory = path.join(fixture.account(), 'projects', 'v1')
+    fs.mkdirSync(directory, { recursive: true })
+    const file = path.join(directory, 'library.json')
+    const assets = Array.from({ length: 5_000 }, (_, index) => ({
+      assetId: randomUUID(), title: `图 ${index}`, origin: 'generated', modelName: null, width: 8, height: 8,
+      createdAt: new Date(fixture.now()).toISOString(), removedAt: index === 5 ? new Date(fixture.now()).toISOString() : null,
+    }))
+    fs.writeFileSync(file, JSON.stringify({ version: 1, assets }))
+    const next = { assetId: randomUUID(), width: 10, height: 10 }
+    await library.register(folder, next, { title: '最后一张', origin: 'generated' })
+    const full = fs.readFileSync(file, 'utf8')
+    expect(await library.describe(folder, assets[4999].assetId)).toMatchObject({ title: '图 4999' })
+    await library.register(folder, next, { title: '同一张', origin: 'generated' })
+    await expect(library.register(folder, { ...next, assetId: randomUUID() }, { title: '另一张', origin: 'generated' }))
+      .rejects.toMatchObject({ code: 'LIMIT_REACHED', message: expect.stringContaining('5000') })
+    await expect(library.add(folder, projectId, await solidPng(10, 10), { title: '导入', origin: 'imported' }))
+      .rejects.toMatchObject({ code: 'LIMIT_REACHED' })
+    expect(fs.existsSync(path.join(fixture.account(), 'stash', 'v1', projectId))).toBe(false)
+    expect(fs.readFileSync(file, 'utf8')).toBe(full)
+  })
+
   it('recovers a previous list for a fractional version but protects a real newer version', async () => {
     const { fixture, folder, library, projectId } = await opened()
     const saved = await library.add(folder, projectId, await solidPng(10, 10), { title: '杯子', origin: 'imported' })

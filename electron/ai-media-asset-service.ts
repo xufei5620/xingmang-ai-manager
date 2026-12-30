@@ -36,6 +36,7 @@ export interface AiMediaAssetListQuery {
 }
 
 export interface AiMediaAssetListPage {
+  metadataUnavailable?: true
   items: Array<
     | (AiStoredAsset & { createdAt: string; mediaType: 'image'; thumbnailUrl: string; displayName: string; favorite: boolean; tags: string[]; source: AiAssetSource; lastUsedAt?: string; deletedAt?: string; prompt?: string })
     | (AiStoredVideoAssetListItem & { displayName: string; favorite: boolean; tags: string[]; source: AiAssetSource; lastUsedAt?: string; deletedAt?: string; prompt?: string })
@@ -118,6 +119,9 @@ export interface AiMediaLibraryRow {
 }
 
 export interface AiMediaLibraryPage {
+  /** Some works are hidden because their recycle-bin status cannot be verified. */
+  metadataUnavailable?: true
+  metadataRecoveryId?: string
   items: AiMediaLibraryEntry[]
   offset: number
   limit: number
@@ -255,7 +259,8 @@ export function createAiMediaAssetService(options: {
   images: Pick<AiAssetStore, 'readOwned' | 'listOwnedIndex' | 'copy' | 'saveAs' | 'contextMenu' | 'resolveOwnedFilePath' | 'forgetOwned'>
   videos: Pick<AiVideoAssetStore, 'readOwned' | 'listOwnedIndex' | 'saveAs' | 'contextMenu' | 'resolveOwnedFilePath'> & Partial<Pick<AiVideoAssetStore, 'readOwnedMetadata'>>
   audios?: Pick<AiAudioAssetStore, 'readOwned' | 'listOwnedIndex' | 'saveAs' | 'contextMenu' | 'resolveOwnedFilePath'> & Partial<Pick<AiAudioAssetStore, 'readOwnedMetadata'>>
-  metadata: Pick<AiAssetMetadataStore, 'getAll' | 'rename' | 'updatePreferences' | 'markUsed' | 'setSource' | 'softDelete' | 'restore' | 'forget'>
+  metadata: Pick<AiAssetMetadataStore, 'getForLibrary' | 'getMany' | 'rename' | 'updatePreferences' | 'markUsed' | 'setSource' | 'softDelete' | 'restore' | 'forget'>
+    & Partial<Pick<AiAssetMetadataStore, 'recoverMetadata'>>
   /**
    * Hands the file to the OS recycle bin. Injected so tests never delete
    * anything real, and so the service never imports Electron's shell.
@@ -368,7 +373,7 @@ export function createAiMediaAssetService(options: {
     const entry = await indexedEntry(userId, assetId)
     if (!entry) throw new Error('AI 素材不存在或无权访问')
     rememberKind(userId, entry.assetId, entry.mediaType)
-    const metadata = await options.metadata.getAll(userId)
+    const metadata = await options.metadata.getMany(userId, [entry.assetId])
     const [item] = await hydrateRows(userId, [libraryRow(entry, metadata[entry.assetId])])
     if (!item) throw new Error('AI 素材不存在或无权访问')
     return item
@@ -405,10 +410,11 @@ export function createAiMediaAssetService(options: {
       mediaType === 'image' || mediaType === 'video' || !options.audios ? [] : options.audios.listOwnedIndex(userId),
     ])
     for (const entry of [...images, ...videos, ...audios]) rememberKind(userId, entry.assetId, entry.mediaType)
-    const metadata = await options.metadata.getAll(userId)
+    const { records, unavailable } = await options.metadata.getForLibrary(userId)
     const normalizedSearch = search.toLocaleLowerCase('zh-CN')
     const scoped = [...images, ...videos, ...audios]
-      .map((entry) => libraryRow(entry, metadata[entry.assetId]))
+      .filter((entry) => !unavailable?.(entry.assetId))
+      .map((entry) => libraryRow(entry, records[entry.assetId]))
       .filter((row) => !restriction || restriction.has(row.entry.assetId))
       .filter((row) => !promptFilter || row.prompt === promptFilter)
       // A deleted asset is absent from every view but the bin, and the bin
@@ -443,6 +449,7 @@ export function createAiMediaAssetService(options: {
       total: rows.length,
       hasMore: offset + page.length < rows.length,
       facets,
+      ...(unavailable ? { metadataUnavailable: true } : {}),
     }
   }
 
@@ -459,12 +466,13 @@ export function createAiMediaAssetService(options: {
    * through memory just to print a duration. The index is a fresh directory
    * listing, so a file removed outside the app is simply not listed.
    */
-  async function listOwnedLibraryRows(userId: number): Promise<AiMediaLibraryRow[]> {
+  async function readLibrary(userId: number, offerRecovery = false) {
     const [images, videos] = await Promise.all([options.images.listOwnedIndex(userId), options.videos.listOwnedIndex(userId)])
     for (const entry of [...images, ...videos]) rememberKind(userId, entry.assetId, entry.mediaType)
-    const metadata = await options.metadata.getAll(userId)
-    return [...images, ...videos]
-      .map((entry) => libraryRow(entry, metadata[entry.assetId]))
+    const { records, unavailable, recoveryId } = await options.metadata.getForLibrary(userId, offerRecovery)
+    const rows = [...images, ...videos]
+      .filter((entry) => !unavailable?.(entry.assetId))
+      .map((entry) => libraryRow(entry, records[entry.assetId]))
       // The bin belongs to the canvas library; what sits in it is not shown here.
       .filter((row) => !row.deletedAt)
       .map((row) => ({
@@ -478,12 +486,29 @@ export function createAiMediaAssetService(options: {
         tags: row.tags,
         source: row.source,
       }))
+    return { rows, metadataUnavailable: Boolean(unavailable), recoveryId }
+  }
+
+  async function listOwnedLibraryRows(userId: number): Promise<AiMediaLibraryRow[]> {
+    return (await readLibrary(userId)).rows
   }
 
   /** One folder's library page: the rows above, filtered and paged. */
-  async function listOwnedLibrary(userId: number, query: AiMediaLibraryQuery = {}): Promise<AiMediaLibraryPage> {
+  async function listOwnedLibrary(
+    userId: number, query: AiMediaLibraryQuery = {}, { includeMetadataRecovery = false } = {},
+  ): Promise<AiMediaLibraryPage> {
     assertAiMediaLibraryQuery(query)
-    return pageAiMediaLibraryRows(await listOwnedLibraryRows(userId), query)
+    const { rows, metadataUnavailable, recoveryId } = await readLibrary(userId, includeMetadataRecovery)
+    const page = pageAiMediaLibraryRows(rows, query)
+    if (metadataUnavailable) page.metadataUnavailable = true
+    if (includeMetadataRecovery && recoveryId && options.metadata.recoverMetadata) page.metadataRecoveryId = recoveryId
+    return page
+  }
+
+  async function recoverMetadata(userId: number, recoveryId: string, isCurrent: () => boolean): Promise<boolean> {
+    if (!await options.metadata.recoverMetadata?.(userId, recoveryId, isCurrent)) return false
+    emitChanged({ mediaType: 'all', reason: 'updated' })
+    return true
   }
 
   /**
@@ -659,6 +684,8 @@ export function createAiMediaAssetService(options: {
       const report = await references()
       if (report.inUse) throw new Error('该素材仍被工作流或运行记录引用，无法彻底删除')
     }
+    // Do not move the original to the OS trash only to discover that the bin record is unreadable.
+    await options.metadata.getMany(userId, [assetId])
     const filePath = kind === 'image'
       ? await options.images.resolveOwnedFilePath(userId, assetId)
       : kind === 'video'
@@ -678,7 +705,7 @@ export function createAiMediaAssetService(options: {
     throw new Error(message)
   }
 
-  return { readOwned, readOwnedDetail, listOwnedPage, listOwnedLibrary, listOwnedLibraryRows, copy, saveAs, contextMenu, rename, updateMetadata, markUsed, setSource, softDelete, restore, purge }
+  return { readOwned, readOwnedDetail, listOwnedPage, listOwnedLibrary, listOwnedLibraryRows, recoverMetadata, copy, saveAs, contextMenu, rename, updateMetadata, markUsed, setSource, softDelete, restore, purge }
 }
 
 export type AiMediaAssetService = ReturnType<typeof createAiMediaAssetService>

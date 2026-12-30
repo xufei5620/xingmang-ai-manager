@@ -5,7 +5,7 @@ function focusIsInside(locator) {
   return locator.evaluate((element) => element.contains(document.activeElement))
 }
 
-export default function register({ check, open }) {
+export default function register({ check, open, visit }) {
   const openPage = (scenario) => open(scenario, '.page-surface')
 
   check('pinning an app and adding a work by keyboard change the sidebar and the page, and can be undone', async (page) => {
@@ -46,6 +46,120 @@ export default function register({ check, open }) {
   }
 
   const calls = (page) => page.evaluate(() => window.appsHost.calls)
+
+  function recoveryControls(page) {
+    const notice = page.getByRole('region', { name: '我的作品' }).getByRole('alert')
+    const dialog = page.getByRole('dialog', { name: '照样显示这些作品' })
+    return {
+      notice, dialog,
+      reload: notice.getByRole('button', { name: '重新读取' }),
+      offer: notice.getByRole('button', { name: '照样显示' }),
+      confirm: dialog.getByRole('button', { name: '照样显示' }),
+    }
+  }
+
+  check('works: only damage offers recovery, and cancel, a fresh read or switching accounts discards consent', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await openPage('应用中心')
+    await openHost(page)
+    const { notice, reload, offer, dialog, confirm } = recoveryControls(page)
+    await page.evaluate(() => window.appsHost.showMetadataIssue())
+    await reload.waitFor()
+    assert.equal(await offer.count(), 0)
+    const damaged = () => page.evaluate(() => window.appsHost.showMetadataIssue('a'.repeat(32)))
+    await damaged()
+    await notice.getByText(/删掉过的可能会重新出现/).waitFor()
+    await offer.click()
+    await dialog.getByText(/原样保留.*删掉过的可能会重新出现/).waitFor()
+    assert.equal(await focusIsInside(dialog.getByRole('button', { name: '取消' })), true)
+    await page.keyboard.press('Enter')
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal(await focusIsInside(offer), true)
+    await offer.click()
+    // 双击打开时的第二下恰好落在确认上。
+    await confirm.dispatchEvent('click', { detail: 2 })
+    await dialog.waitFor()
+    // 同一份记录重读以后也要重新问。整次读取失败不能沿用上次的判断。
+    await damaged()
+    await dialog.waitFor({ state: 'detached' })
+    await offer.click()
+    await page.evaluate(() => window.appsHost.showMetadataIssue(null))
+    await dialog.waitFor({ state: 'detached' })
+    await reload.waitFor()
+    assert.equal(await offer.count(), 0)
+    await page.getByRole('button', { name: '打开新品海报' }).waitFor()
+    await damaged()
+    await offer.click()
+    await dialog.waitFor()
+    await page.evaluate(() => window.appsHost.switchAccount())
+    await dialog.waitFor({ state: 'detached' })
+    await page.locator('.composer textarea').waitFor()
+    assert.deepEqual(await calls(page), [])
+  })
+
+  check('works: recovery runs once per confirmation, reports failure and refreshes without losing history', async (page) => {
+    await visit(page, '/xingmang/panels/preview/apps-host.html', '.composer textarea')
+    const id = 'b'.repeat(32)
+    await page.evaluate((id) => {
+      window.appsHost.history = true
+      window.appsHost.showMetadataIssue(id)
+    }, id)
+    await page.locator('.xm-sidebar').getByRole('button', { name: '应用中心' }).click()
+    const history = page.getByRole('region', { name: '以前的内容' })
+    await history.getByRole('searchbox').fill('计划31')
+    await history.getByRole('button', { name: '查看旅行计划31' }).waitFor()
+    const { offer, reload, notice, confirm } = recoveryControls(page)
+    const request = ['recoverMetadata', { recoveryId: id }]
+    await page.evaluate(() => window.appsHost.holdMetadataRecovery())
+    await offer.click()
+    await confirm.evaluate((button) => { button.click(); button.click() })
+    await notice.getByText('正在处理').waitFor()
+    assert.equal(await reload.isDisabled(), true)
+    assert.deepEqual(await calls(page), [request])
+    await page.evaluate(() => window.appsHost.finishMetadataRecovery('failed'))
+    await notice.getByText('没能保留原来的记录，请重新读取后再试').waitFor()
+    assert.equal(await offer.count(), 0)
+    await reload.click()
+    await notice.getByText('没能保留原来的记录，请重新读取后再试').waitFor({ state: 'detached' })
+    await page.evaluate(() => window.appsHost.holdMetadataRecovery())
+    await offer.click()
+    await confirm.click()
+    await page.evaluate(() => window.appsHost.finishMetadataRecovery('silent'))
+    await notice.waitFor({ state: 'detached' })
+    await page.getByRole('button', { name: '添加作品' }).click()
+    await page.getByRole('menuitem', { name: '山间日出' }).waitFor()
+    await page.keyboard.press('Escape')
+    assert.deepEqual(await calls(page), [request, request])
+    assert.equal(await history.getByRole('searchbox').inputValue(), '计划31')
+    assert.equal(await page.evaluate(() => window.appsHost.historyScans), 1)
+  })
+
+  check('works: a late recovery failure never appears in a different account', async (page) => {
+    await openPage('应用中心')
+    await openHost(page)
+    const { offer, confirm, notice } = recoveryControls(page)
+    await page.evaluate(() => {
+      window.appsHost.showMetadataIssue('c'.repeat(32))
+      window.appsHost.holdMetadataRecovery()
+    })
+    await offer.click()
+    await confirm.click()
+    await notice.getByText('正在处理').waitFor()
+    await page.evaluate(() => window.appsHost.switchAccount())
+    await page.locator('.composer textarea').waitFor()
+    await page.locator('.xm-sidebar').getByRole('button', { name: '应用中心' }).click()
+    await page.getByRole('button', { name: '添加作品' }).waitFor()
+    await page.evaluate(() => window.appsHost.finishMetadataRecovery('failed'))
+    await page.evaluate(() => window.appsHost.showMetadataIssue('d'.repeat(32)))
+    await offer.waitFor()
+    assert.equal(await page.getByText(/没能保留原来的记录/).count(), 0)
+    await offer.click()
+    await confirm.click()
+    await notice.waitFor({ state: 'detached' })
+    await page.getByRole('button', { name: '添加作品' }).click()
+    await page.getByRole('menuitem', { name: '山间日出' }).waitFor()
+    assert.deepEqual(await calls(page), ['c', 'd'].map((id) => ['recoverMetadata', { recoveryId: id.repeat(32) }]))
+  })
 
   check('works: import a page, open it, keep it in the sidebar, and let menus cover it', async (page) => {
     await openPage('应用中心')

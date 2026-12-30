@@ -87,6 +87,26 @@ describe('Toast', () => {
     queue.dispose()
   })
 
+  it('clears visible and waiting notices together without reusing their dismiss keys', () => {
+    const shown: Array<string | undefined> = []
+    const queue = createToastQueue((message) => shown.push(message?.text))
+    const stopped: string[] = []
+    const until = (name: string) => () => () => { stopped.push(name) }
+    queue.show({ text: '第一条', actionLabel: '撤销', until: until('first') })
+    queue.show({ text: '第二条', actionLabel: '查看', until: until('second') })
+    queue.show({ text: '第三条' })
+    queue.clear()
+    expect(stopped).toEqual(['first', 'second'])
+    queue.show({ text: '新提示' })
+    queue.dismiss(1)
+    expect(shown.at(-1)).toBe('新提示')
+    queue.dismiss(4)
+    expect(shown.at(-1)).toBeUndefined()
+    expect(shown).not.toContain('第二条')
+    expect(shown).not.toContain('第三条')
+    queue.dispose()
+  })
+
   it('skips a cancelled queued action without losing the next live one', () => {
     const owner = new AbortController()
     const save = { key: 1, text: '没有存上', actionLabel: '重新保存' }

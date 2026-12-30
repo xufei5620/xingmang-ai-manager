@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
 import { actionTimeoutMs } from '../harness.mjs'
 
-function installModelsHost(scene) {
+async function prepareAgentPage(page, origin) {
+  page.setDefaultTimeout(actionTimeoutMs)
+  await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+}
+
+function installModelsHost(scene = 'models') {
   const desktopUpdates = scene === 'desktop-updates'
   const setup = import('/xingmang/panels/host/fake-bridge.ts')
   const ok = (data) => ({ ok: true, data })
@@ -28,7 +33,71 @@ function installModelsHost(scene) {
     },
     listModels: ({ toolId }) => new Promise((resolve, reject) => window.modelReads.push({ toolId, resolve, reject })),
   })
-  if (scene === 'workbuddy') {
+  if (scene === 'skill') {
+    window.skillRequests = []
+    window.sourceRequests = []
+    const snapshot = (imageSkillAccount) => ({
+      accountLabel: '当前账号',
+      imageSkillAccount,
+      tools: ['antigravity', 'antigravity-desktop'].map(id => ({
+        id, status: { kind: 'installed', version: '1.0', updateVersion: null },
+        sources: ['account', 'official'], source: null, usesAnotherAccount: true, modelId: null,
+      })),
+    })
+    agents.getSnapshot = async () => ok(snapshot('paused'))
+    agents.subscribe = (send) => {
+      window.skillStatus = state => send({ type: 'snapshot-changed', snapshot: snapshot(state) })
+      return () => undefined
+    }
+    agents.switchImageSkillAccount = async (...args) => {
+      window.skillRequests.push(args)
+      window.skillStatus('switching')
+      return ok({ accepted: true })
+    }
+    agents.setSource = async input => {
+      window.sourceRequests.push(input)
+      return ok({ accepted: true })
+    }
+  } else if (scene === 'uninstall') {
+    const snapshot = (targetId, uninstallExternal) => ({
+      accountLabel: '星芒账号',
+      tools: [{
+        id: 'codex', status: { kind: 'installed', version: '1.0', updateVersion: null }, sources: [], source: null, modelId: null,
+        canUninstall: true, uninstallTargetId: targetId, uninstallExternal, locationLabel: '用户文件夹\\' + 'long-folder'.repeat(12) + '\\npm',
+      }],
+    })
+    window.uninstalls = []
+    agents.getSnapshot = async () => ok(snapshot('a'.repeat(64), true))
+    agents.subscribe = (send) => {
+      window.showInstallation = (id, external) => send({ type: 'snapshot-changed', snapshot: snapshot(id, external) })
+      return () => undefined
+    }
+    agents.uninstall = async (input) => {
+      window.uninstalls.push(input)
+      return ok({ accepted: true })
+    }
+  } else if (scene === 'update') {
+    const snapshot = (changes = {}) => ({
+      accountLabel: '星芒账号',
+      tools: [{
+        id: 'claude', status: { kind: 'installed', version: '1.0', updateVersion: '2.0' }, sources: [], source: null, modelId: null,
+        canUninstall: true, updateRequiresUninstall: true, uninstallTargetId: 'a'.repeat(64), uninstallExternal: true,
+        locationLabel: '用户文件夹\\' + 'long-folder'.repeat(12) + '\\npm', ...changes,
+      }],
+    })
+    window.agentActions = []
+    agents.getSnapshot = async () => ok(snapshot())
+    agents.subscribe = (send) => {
+      window.showUpdate = (changes) => send({ type: 'snapshot-changed', snapshot: snapshot(changes) })
+      return () => undefined
+    }
+    for (const action of ['install', 'update', 'uninstall', 'recheck']) {
+      agents[action] = async (input) => {
+        window.agentActions.push({ action, input })
+        return ok({ accepted: true })
+      }
+    }
+  } else if (scene === 'workbuddy') {
     const snapshot = (source, usesAnotherAccount) => ({
       accountLabel: '星芒账号',
       tools: [{ id: 'workbuddy', status: { kind: 'installed', version: '1.0', updateVersion: null }, sources: ['account'], source, usesAnotherAccount, modelId: null }],
@@ -56,13 +125,42 @@ function installModelsHost(scene) {
 export default function register({ check, open, visit }) {
   const openAgents = (scenario) => open(scenario, '.agents-page')
 
-  check('Claude Desktop explains how to quit and offers a single open action after switching accounts', async (shared) => {
+  check('shared image skill and both Antigravity cards require separate account choices', async (shared) => {
     await openAgents('AI智能体')
     const origin = new URL(shared.url()).origin
     const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
     try {
       page.setDefaultTimeout(actionTimeoutMs)
-      await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.route(url => url.origin !== origin, route => route.abort())
+      await page.addInitScript(installModelsHost, 'skill')
+      await visit(page, '/xingmang/panels/host/index.html', '.composer')
+      await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+      const skill = page.getByRole('status', { name: '画图技能' })
+      await skill.getByText(/上一个账号/).waitFor()
+      assert.deepEqual(await page.evaluate(() => [window.skillRequests, window.sourceRequests]), [[], []])
+      await skill.getByRole('button', { name: '换成当前账号' }).click()
+      assert.equal(await skill.getByRole('button', { name: '正在切换' }).isDisabled(), true)
+      assert.deepEqual(await page.evaluate(() => [window.skillRequests, window.sourceRequests]), [[[]], []])
+      await page.evaluate(() => window.skillStatus(undefined))
+      await skill.waitFor({ state: 'hidden' })
+      for (const toolId of ['antigravity', 'antigravity-desktop']) {
+        const card = page.locator('[data-tool="' + toolId + '"]')
+        await card.getByText('正在使用另一个账号').waitFor()
+        await card.getByRole('button', { name: '换成当前账号' }).click()
+        assert.deepEqual(await page.evaluate(() => window.sourceRequests.at(-1)), { toolId, source: 'account', onlyIfAnotherAccount: true })
+      }
+      assert.deepEqual(await page.evaluate(() => window.skillRequests), [[]])
+    } finally {
+      await page.close()
+    }
+  })
+
+  check('Claude Desktop explains how to quit and offers a single open action after switching accounts', async (shared) => {
+    await openAgents('AI智能体')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await prepareAgentPage(page, origin)
       await page.addInitScript(installModelsHost)
       await visit(page, '/xingmang/panels/host/index.html', '.composer')
       await page.getByRole('button', { name: 'AI 智能体' }).first().click()
@@ -82,8 +180,7 @@ export default function register({ check, open, visit }) {
     const origin = new URL(shared.url()).origin
     const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
     try {
-      page.setDefaultTimeout(actionTimeoutMs)
-      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await prepareAgentPage(page, origin)
       await page.addInitScript(installModelsHost, 'workbuddy')
       await visit(page, '/xingmang/panels/host/index.html', '.composer')
       await page.getByRole('button', { name: 'AI 智能体' }).first().click()
@@ -143,8 +240,7 @@ export default function register({ check, open, visit }) {
     const errors = []
     page.on('pageerror', (error) => errors.push(error.message))
     try {
-      page.setDefaultTimeout(actionTimeoutMs)
-      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await prepareAgentPage(page, origin)
       await page.addInitScript(installModelsHost)
       await visit(page, '/xingmang/panels/host/index.html', '.composer')
       await page.getByRole('button', { name: 'AI 智能体' }).first().click()
@@ -277,6 +373,190 @@ export default function register({ check, open, visit }) {
     assert.ok(box && box.y + box.height <= 560)
     assert.ok(await page.locator('.agents-uninstall').isVisible())
     assert.equal(await page.evaluate(() => document.activeElement?.textContent), '取消')
+  })
+
+  check('CLI uninstall confirms only the displayed copy and never transfers approval to another installation', async (shared) => {
+    await openAgents('AI智能体')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    const errors = []
+    page.on('pageerror', error => errors.push(error.message))
+    try {
+      await prepareAgentPage(page, origin)
+      await page.addInitScript(installModelsHost, 'uninstall')
+      await visit(page, '/xingmang/panels/host/index.html', '.composer')
+      await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+      await page.getByRole('button', { name: '管理 Codex', exact: true }).click()
+      const dialog = page.getByRole('dialog', { name: 'Codex', exact: true })
+      const openConfirm = dialog.getByRole('button', { name: '卸载', exact: true })
+      const confirm = dialog.getByRole('group', { name: '卸载 Codex' })
+      const remove = confirm.getByRole('button', { name: '只卸载这一份' })
+      const consent = confirm.getByRole('checkbox', { name: /外部安装/ })
+      await openConfirm.click()
+      await consent.waitFor()
+      assert.match(await confirm.innerText(), /其他安装.*配置.*历史对话/)
+      assert.equal(await confirm.locator('code').textContent(), '用户文件夹\\' + 'long-folder'.repeat(12) + '\\npm')
+      assert.ok(await confirm.evaluate((node) => node.scrollWidth <= node.clientWidth))
+      assert.equal(await page.evaluate(() => document.activeElement?.textContent), '取消')
+      assert.ok(!await consent.isChecked() && await remove.isDisabled())
+      await consent.check()
+      assert.ok(await remove.isEnabled())
+
+      // 两次检测的显示位置相同，目标编号已经变了。
+      await page.evaluate(() => window.showInstallation('b'.repeat(64), true))
+      await confirm.waitFor({ state: 'detached' })
+      await openConfirm.click()
+      assert.ok(!await consent.isChecked() && await remove.isDisabled())
+      await consent.check()
+      await confirm.getByRole('button', { name: '取消' }).click()
+      assert.deepEqual(await page.evaluate(() => window.uninstalls), [])
+      await openConfirm.click()
+      assert.ok(!await consent.isChecked())
+      await page.evaluate(() => window.showInstallation(undefined, true))
+      await confirm.waitFor({ state: 'detached' })
+      await openConfirm.click()
+      await confirm.getByRole('alert').waitFor()
+      assert.ok(await remove.isDisabled())
+      assert.deepEqual(await page.evaluate(() => window.uninstalls), [])
+      await page.evaluate(() => window.showInstallation('b'.repeat(64), true))
+      await confirm.waitFor({ state: 'detached' })
+      await openConfirm.click()
+      await consent.check()
+      await remove.click()
+      assert.deepEqual(await page.evaluate(() => window.uninstalls), [{ toolId: 'codex', targetId: 'b'.repeat(64) }])
+
+      await page.evaluate(() => window.showInstallation('c'.repeat(64), false))
+      await openConfirm.click()
+      await remove.waitFor()
+      assert.equal(await consent.count(), 0)
+      await remove.click()
+      assert.deepEqual(await page.evaluate(() => window.uninstalls), [
+        { toolId: 'codex', targetId: 'b'.repeat(64) }, { toolId: 'codex', targetId: 'c'.repeat(64) },
+      ])
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
+  })
+
+  check('CLI updates and retries from the card and details confirm the displayed installation each time', async (shared) => {
+    await openAgents('AI智能体')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    const errors = []
+    page.on('pageerror', error => errors.push(error.message))
+    try {
+      await prepareAgentPage(page, origin)
+      await page.addInitScript(installModelsHost, 'update')
+      await visit(page, '/xingmang/panels/host/index.html', '.composer')
+      await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+      const card = page.getByRole('article', { name: 'Claude Code', exact: true })
+      const details = page.getByRole('dialog', { name: 'Claude Code', exact: true })
+      const confirm = page.getByRole('dialog', { name: '更新 Claude Code', exact: true })
+      const button = (scope, name) => scope.getByRole('button', { name, exact: true })
+      const consent = confirm.getByRole('checkbox', { name: /确认.*卸载/ })
+      const submit = button(confirm, '卸载并更新')
+      const actions = () => page.evaluate(() => window.agentActions)
+      const change = (changes) => page.evaluate((input) => window.showUpdate(input), changes)
+      const update = { action: 'update', input: { toolId: 'claude', targetId: 'b'.repeat(64) } }
+      const replacement = { uninstallTargetId: update.input.targetId, uninstallExternal: false, locationLabel: 'D:\\other' }
+      const retry = {
+        ...replacement, canUninstall: false,
+        status: { kind: 'failed', task: 'update', installed: true, shortLabel: '更新失败', title: '更新未完成', detail: '请重试' },
+      }
+
+      await button(card, '更新').click()
+      assert.deepEqual(await actions(), [])
+      await consent.waitFor()
+      assert.match(await confirm.innerText(), /先卸载.*外部安装/s)
+      assert.equal(await confirm.locator('code').textContent(), '用户文件夹\\' + 'long-folder'.repeat(12) + '\\npm')
+      assert.ok(await confirm.evaluate((node) => node.scrollWidth <= node.clientWidth))
+      assert.equal(await page.evaluate(() => document.activeElement?.textContent), '取消')
+      assert.ok(!await consent.isChecked() && await submit.isDisabled())
+      if (process.env.XINGMANG_SHOT_DIR) {
+        await page.evaluate(() => document.fonts.ready.then(() => undefined))
+        for (const theme of ['dark', 'light']) {
+          await page.locator('.xm-app').evaluate((app, value) => { app.dataset.theme = value }, theme)
+          await page.screenshot({ path: process.env.XINGMANG_SHOT_DIR + '/x422-update-' + theme + '.png', animations: 'disabled' })
+        }
+      }
+      await consent.check()
+      await button(confirm, '取消').click()
+      await button(card, '更新').click()
+      assert.ok(!await consent.isChecked() && await submit.isDisabled())
+      await consent.check()
+      // 更新事件与确认落在同一轮，旧按钮还没来得及消失也不能把请求发出去。
+      await submit.evaluate((button, uninstallTargetId) => { window.showUpdate({ uninstallTargetId }); button.click() }, replacement.uninstallTargetId)
+      await confirm.waitFor({ state: 'detached' })
+      assert.deepEqual(await actions(), [])
+
+      await button(card, '管理 Claude Code').click()
+      await button(details, '更新').click()
+      await consent.check()
+      await change({ ...replacement, uninstallExternal: true })
+      await confirm.waitFor({ state: 'detached' })
+      await button(details, '更新').click()
+      await consent.check()
+      await change(replacement)
+      await confirm.waitFor({ state: 'detached' })
+      await button(details, '更新').click()
+      assert.equal(await confirm.locator('code').textContent(), replacement.locationLabel)
+      assert.ok(!await consent.isChecked() && await submit.isDisabled())
+      await consent.check()
+      await submit.click()
+      assert.deepEqual(await actions(), [update])
+
+      await change(retry)
+      await button(details, '重试').click()
+      assert.ok(!await consent.isChecked() && await submit.isDisabled())
+      await consent.check()
+      await page.keyboard.press('Escape')
+      await confirm.waitFor({ state: 'detached' })
+      await button(details, '重试').click()
+      await consent.check()
+      await submit.click()
+      await page.keyboard.press('Escape')
+      await button(card, '重试').click()
+      assert.ok(!await consent.isChecked() && await submit.isDisabled())
+      assert.equal(await confirm.locator('code').textContent(), replacement.locationLabel)
+      await consent.check()
+      await submit.click()
+      assert.deepEqual(await actions(), [update, update, update])
+
+      await change({ ...retry, uninstallTargetId: undefined })
+      await button(card, '重试').click()
+      await confirm.getByRole('alert').waitFor()
+      assert.ok(await submit.isDisabled())
+      await change({ ...replacement, locationLabel: null })
+      await confirm.waitFor({ state: 'detached' })
+      await button(card, '更新').click()
+      await confirm.getByRole('alert').waitFor()
+      assert.ok(await submit.isDisabled())
+      await change({ ...replacement, updateRequiresUninstall: undefined })
+      await confirm.waitFor({ state: 'detached' })
+      assert.deepEqual(await actions(), [update, update, update])
+      await button(card, '更新').click()
+      await change({ ...retry, updateRequiresUninstall: undefined })
+      await button(card, '重试').click()
+      const plain = { action: 'update', input: { toolId: 'claude' } }
+      assert.deepEqual(await actions(), [update, update, update, plain, plain])
+      // 卸掉一份后重新检测到另一份，仍能管理它。没检测清楚时只允许重新检测。
+      await change({ ...replacement, updateRequiresUninstall: undefined, status: { kind: 'installed', version: '0.9', updateVersion: null } })
+      await button(card, '管理 Claude Code').click()
+      await button(details, '卸载').click()
+      assert.equal(await details.getByRole('group', { name: '卸载 Claude Code' }).locator('code').textContent(), replacement.locationLabel)
+      await change({ status: { kind: 'unknown' } })
+      await button(details, '重新检测').waitFor()
+      assert.equal(await details.getByRole('button', { name: /卸载|安装|更新|重试/ }).count(), 0)
+      await page.keyboard.press('Escape')
+      assert.equal(await card.getByRole('button', { name: /卸载|安装|更新|重试/ }).count(), 0)
+      await button(card, '重新检测').click()
+      assert.deepEqual((await actions()).map(({ action }) => action), ['update', 'update', 'update', 'update', 'update', 'recheck'])
+      assert.deepEqual((await actions()).at(-1).input, { toolId: 'claude' })
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
   })
 
   check('DeepSeek desktop keeps the uninstall warning and candidate notice readable in a small window', async (page) => {

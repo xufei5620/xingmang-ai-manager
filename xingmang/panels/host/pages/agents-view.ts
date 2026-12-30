@@ -41,7 +41,8 @@ function toFailure({ reason, actionHint, networkTimeout, diskSpace, task, instal
   const kept = installed ? { installed } : {}
   if (actionHint) {
     const copy = installAccountAction(actionHint, credited)
-    return { kind: 'failed', shortLabel: copy.title, title: copy.title, detail: copy.detail ?? detail, retryLabel: copy.label, ...kept }
+    const needsAccount = actionHint === 'sign-in' || !credited
+    return { kind: 'failed', shortLabel: copy.title, title: copy.title, detail: copy.detail ?? detail, retryLabel: copy.label, needsAccount: needsAccount || undefined, ...kept }
   }
   if (!reason) return { kind: 'failed', shortLabel, title, detail, retryLabel: '重试', ...kept }
   const copy = reason === 'needs-restart'
@@ -110,6 +111,9 @@ export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<
       canOpenInTerminal: look.group === 'command-line' && agentChatProvider(tool.id) !== undefined && tool.id !== 'deepseek',
       canReinstall: tool.canReinstall,
       canUninstall: tool.canUninstall,
+      updateRequiresUninstall: tool.updateRequiresUninstall,
+      uninstallTargetId: tool.uninstallTargetId,
+      uninstallExternal: tool.uninstallExternal,
     }
   })
 }

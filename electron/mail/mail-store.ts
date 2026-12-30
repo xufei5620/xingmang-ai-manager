@@ -12,7 +12,7 @@ import { isMailRecordId, parseMailHistory, parseMailProfile, parseMailReminders,
 const label = '邮件汇报数据'
 const MAX_PROFILE_BYTES = 4 * 1024 * 1024
 const MAX_REMINDERS_BYTES = 4 * 1024 * 1024
-const MAX_REPORT_BYTES = 64 * 1024 * 1024
+export const MAX_REPORT_BYTES = 64 * 1024 * 1024
 const MAX_HISTORY_BYTES = 64 * 1024 * 1024
 
 /** 系统和 JSON 的报错里会带路径和内容，不往外带（I13）。 */

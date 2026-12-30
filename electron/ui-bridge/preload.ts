@@ -164,7 +164,7 @@ const uiDomainMethods = {
   ],
 
   // AI 智能体（agents）
-  agents: ['getSnapshot', 'recheck', 'install', 'cancelInstall', 'update', 'reinstall', 'uninstall', 'launch', 'setSource', 'saveOwnKey', 'listModels', 'setModel', 'openLocation'],
+  agents: ['getSnapshot', 'recheck', 'switchImageSkillAccount', 'install', 'cancelInstall', 'update', 'reinstall', 'uninstall', 'launch', 'setSource', 'saveOwnKey', 'listModels', 'setModel', 'openLocation'],
 
   // 应用中心（appCenter）
   appCenter: [
@@ -202,7 +202,7 @@ const uiDomainMethods = {
   invites: ['getSummary', 'transferReward', 'copyCode', 'copyLink', 'copyImage', 'saveImage'],
 
   // 灵感和作品（inspiration）
-  works: ['getWorks', 'listHistory', 'readHistory', 'saveHistory', 'addWork', 'importPage', 'removeWork', 'setInSidebar', 'openWork', 'placeWork', 'captureWork', 'closeWork'],
+  works: ['getWorks', 'recoverMetadata', 'listHistory', 'readHistory', 'saveHistory', 'addWork', 'importPage', 'removeWork', 'setInSidebar', 'openWork', 'placeWork', 'captureWork', 'closeWork'],
 
   // 插件和技能（skills）
   skills: ['getOverview', 'listForChat', 'refresh', 'addItem', 'setEnabled', 'removeItem', 'importSkill', 'connectServer'],

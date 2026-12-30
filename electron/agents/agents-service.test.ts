@@ -1377,6 +1377,62 @@ describe('agents service', () => {
   })
 
   describe('managed configuration from another account', () => {
+    it('refreshes only the image reminder when cleanup finishes after the account transition', async () => {
+      let state: 'another' | 'paused' = 'another'
+      const inspect = vi.fn(async () => state)
+      const app = createFixture({}, undefined, {
+        operations: {
+          imageSkill: { inspect, switchToCurrent: vi.fn() },
+          run: async channel => channel === 'config:get' ? { providers: {} } : channel === 'antigravity:inspect' ? null : [],
+          assertInstallAccount: vi.fn(), confirmNewLaunchWorkspace: vi.fn(),
+        },
+      })
+      onTestFinished(() => app.service.dispose())
+      app.service.imageSkillChanged?.()
+      expect(inspect).not.toHaveBeenCalled()
+      await app.service.getSnapshot()
+      await vi.waitFor(() => expect(inspect).toHaveBeenCalledOnce())
+      app.switchUser()
+      app.service.accountSettled()
+      await vi.waitFor(() => expect(app.events).toContainEqual(expect.objectContaining({
+        type: 'snapshot-changed', sessionRevision: 2, snapshot: expect.objectContaining({ imageSkillAccount: 'another' }),
+      })))
+      state = 'paused'
+      app.service.imageSkillChanged?.()
+      await vi.waitFor(() => expect(app.events).toContainEqual(expect.objectContaining({
+        type: 'snapshot-changed', sessionRevision: 2, snapshot: expect.objectContaining({ imageSkillAccount: 'paused' }),
+      })))
+      expect(await app.service.getSnapshot()).toMatchObject({ data: { imageSkillAccount: 'paused' } })
+      expect(app.scan).toHaveBeenCalledOnce()
+    })
+
+    it('only switches a pending image skill once and discards a late answer after a user change', async () => {
+      const switching = deferred<boolean>()
+      const gate = createAccountWorkGate({ assertReady() {}, revision: () => 1 })
+      const imageSkill = { inspect: vi.fn(async () => 'paused' as const), switchToCurrent: vi.fn(() => switching.promise) }
+      const app = createFixture({}, undefined, {
+        beginAccountWork: gate.queue,
+        operations: {
+          imageSkill,
+          run: async channel => channel === 'config:get' ? { providers: {} } : channel === 'antigravity:inspect' ? null : [],
+          assertInstallAccount: vi.fn(), confirmNewLaunchWorkspace: vi.fn(),
+        },
+      })
+      expect(await app.service.switchImageSkillAccount()).toMatchObject({ ok: false })
+      await app.service.getSnapshot()
+      await vi.waitFor(() => expect(app.events).toContainEqual(expect.objectContaining({ snapshot: expect.objectContaining({ imageSkillAccount: 'paused' }) })))
+      const active = app.service.switchImageSkillAccount()
+      expect(await app.service.switchImageSkillAccount()).toMatchObject({ ok: false, error: { code: 'TOOL_BUSY' } })
+      expect(imageSkill.switchToCurrent).toHaveBeenCalledOnce()
+      expect(await app.service.getSnapshot()).toMatchObject({ data: { imageSkillAccount: 'switching' } })
+      app.switchUser()
+      switching.resolve(true)
+      expect(await active).toMatchObject({ ok: false })
+      const current = await app.service.getSnapshot()
+      expect(current.ok && current.data).not.toHaveProperty('imageSkillAccount')
+      app.service.dispose()
+    })
+
     function anotherAccount() {
       return { hasApiKey: true, matchesRelay: true, configurationOwnership: 'unknown', usesAnotherAccount: true }
     }
@@ -1392,6 +1448,54 @@ describe('agents service', () => {
       expect(await app.service.launch({ toolId })).toMatchObject({ ok: true })
       await finished
     }
+
+    it.each(['antigravity', 'antigravity-desktop'] as const)('stops before opening %s with an unverified managed account', async toolId => {
+      const open = vi.fn(() => ({}))
+      const ask = vi.fn(async () => 'keep' as const)
+      const app = createFixture({
+        'antigravity:inspect': () => ({
+          supported: true, cliInstalled: true, desktopInstalled: true, configured: false, accountUnverified: true,
+        }),
+        'antigravity:open-cli': open, 'antigravity:open-desktop': open,
+      }, undefined, { confirmAnotherAccount: ask })
+      onTestFinished(() => app.service.dispose())
+      await app.ready()
+      await launch(app, toolId)
+      expect(open).not.toHaveBeenCalled()
+      expect(ask).not.toHaveBeenCalled()
+      expect(app.events.at(-1)).toMatchObject({ type: 'notice', tone: 'problem', message: expect.stringContaining('未能确认') })
+    })
+
+    it.each(['antigravity', 'antigravity-desktop'] as const)('confirms %s independently and updates both snapshots after changing the shared gateway', async (toolId) => {
+      let switched = false
+      const ask = vi.fn(async () => 'cancel' as const)
+      const open = vi.fn()
+      const replace = vi.fn(() => { switched = true; return { message: '已切换' } })
+      const app = createFixture({
+        'antigravity:inspect': () => ({
+          supported: true, cliInstalled: true, desktopInstalled: true, configured: switched, usesAnotherAccount: !switched,
+        }),
+        'antigravity:switch-source': replace,
+        'antigravity:open-cli': open,
+        'antigravity:open-desktop': open,
+      }, undefined, { confirmAnotherAccount: ask })
+      await app.ready()
+      const cards = async () => {
+        const result = await app.service.getSnapshot()
+        return result.ok ? result.data.tools.filter(tool => tool.id.startsWith('antigravity')) : []
+      }
+      expect(await cards()).toMatchObject([{ usesAnotherAccount: true, source: null }, { usesAnotherAccount: true, source: null }])
+      await launch(app, toolId)
+      expect(ask).toHaveBeenCalledOnce()
+      expect(open).not.toHaveBeenCalled()
+      expect(replace).not.toHaveBeenCalled()
+      expect(await app.service.setSource({ toolId, source: 'account', onlyIfAnotherAccount: true })).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(app.notices()).toContain('已切换'))
+      expect(replace).toHaveBeenCalledExactlyOnceWith(['account', true], expect.anything())
+      expect(await cards()).toMatchObject([{ source: 'account' }, { source: 'account' }])
+      expect((await cards()).some(tool => tool.usesAnotherAccount)).toBe(false)
+      app.service.dispose()
+    })
 
     it.each(['claude', 'codex', 'grok', 'codex-desktop', 'claude-desktop', 'workbuddy'] as const)(
       'asks before opening %s, with cancellation leaving both the tool and the configuration alone',
@@ -3222,6 +3326,134 @@ describe('agents service', () => {
     expect(result.ok && result.data.tools.find(({ id }) => id === 'claude')?.source).toBeNull()
   })
 
+  function nativeUpdateScan(targetId?: string, installDirectory: string | null = '/opt/original') {
+    return {
+      clis: { claude: cli(true, {
+        installSource: 'native', installDirectory, updateAvailable: true, latestVersion: '2.0.0',
+        uninstall: { available: true, external: true, targetId },
+      }) },
+      desktopApps: { codex: cli(false) },
+    } as never
+  }
+
+  it('requires a current target and a displayable location before a replacement update', async () => {
+    const targetId = '1'.repeat(64)
+    const confirmed = { toolId: 'claude', targetId } as const
+    const fixture = createFixture()
+    fixture.scan.mockResolvedValue(nativeUpdateScan(targetId))
+    await fixture.ready()
+    await expect(fixture.service.update({ toolId: 'claude' })).resolves.toMatchObject({ ok: false })
+    await expect(fixture.service.update({ ...confirmed, targetId: '2'.repeat(64) })).resolves.toMatchObject({ ok: false })
+    for (const scan of [nativeUpdateScan(), nativeUpdateScan(targetId, null), nativeUpdateScan(targetId, '  ')]) {
+      const stale = createFixture()
+      stale.scan.mockResolvedValue(scan)
+      await stale.ready()
+      await expect(stale.service.update(confirmed)).resolves.toMatchObject({ ok: false })
+      expect(stale.run.mock.calls.filter(([channel]) => channel.startsWith('cli:'))).toEqual([])
+    }
+    expect(fixture.run.mock.calls.filter(([channel]) => channel.startsWith('cli:'))).toEqual([])
+    await expect(fixture.service.update(confirmed)).resolves.toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(fixture.run).toHaveBeenCalledWith('cli:install', ['claude'], expect.anything()))
+    expect(fixture.run.mock.calls.filter(([name]) => name === 'cli:uninstall').map(([, args]) => args))
+      .toEqual([['claude', { reinstall: true, targetId }]])
+  })
+
+  it('asks again for the current selection on a failed replacement update retry', async () => {
+    const first = '1'.repeat(64)
+    const second = '2'.repeat(64)
+    const fixture = createFixture({ 'cli:uninstall': () => { throw new Error('文件被占用') } })
+    fixture.scan.mockResolvedValueOnce(nativeUpdateScan(first)).mockResolvedValue(nativeUpdateScan(second, '/opt/new'))
+    await fixture.ready()
+    const request = { toolId: 'claude', targetId: first } as const
+    await fixture.service.update(request)
+    await vi.waitFor(async () => {
+      const snapshot = await fixture.service.getSnapshot()
+      expect(snapshot.ok && snapshot.data.tools.find(tool => tool.id === 'claude')).toMatchObject({
+        status: { kind: 'failed', task: 'update' }, updateRequiresUninstall: true,
+        locationLabel: '/opt/new', uninstallExternal: true, uninstallTargetId: second,
+      })
+    })
+    await expect(fixture.service.update({ toolId: 'claude' })).resolves.toMatchObject({ ok: false })
+    await expect(fixture.service.update(request)).resolves.toMatchObject({ ok: false })
+    expect(fixture.run.mock.calls.filter(([name]) => name === 'cli:uninstall')).toHaveLength(1)
+    await expect(fixture.service.update({ ...request, targetId: second })).resolves.toMatchObject({ ok: true })
+    expect(fixture.run).toHaveBeenCalledWith('cli:uninstall', ['claude', { reinstall: true, targetId: second }], expect.anything())
+  })
+
+  it('returns to management of the kept copy after a replacement update without retrying installation', async () => {
+    const targetId = '3'.repeat(64)
+    const onInstallFinished = vi.fn()
+    const fixture = createFixture({ 'cli:uninstall': () => ({
+      outcome: 'uninstalled', previousVersion: '1', removedDirectory: '/opt/original', remainingDirectory: '/opt/other',
+    }) }, undefined, { onInstallFinished })
+    fixture.scan.mockResolvedValueOnce(nativeUpdateScan(targetId)).mockResolvedValue({
+      clis: { claude: cli(true, { installDirectory: '/opt/other', version: '2.0.0' }) }, desktopApps: { codex: cli(false) },
+    } as never)
+    await fixture.ready()
+    const request = { toolId: 'claude', targetId } as const
+    await fixture.service.update(request)
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toEqual({ kind: 'installed', version: '2.0.0', updateVersion: null }))
+    expect(fixture.notices()).toEqual([expect.stringMatching(/已卸载.*original.*已保留.*other/)])
+    expect(fixture.run.mock.calls.some(([name]) => name === 'cli:install')).toBe(false)
+    expect(fixture.whenReady).not.toHaveBeenCalled()
+    expect(onInstallFinished).not.toHaveBeenCalled()
+    expect(fixture.scan).toHaveBeenLastCalledWith(true)
+  })
+
+  it('keeps a prior scan from clearing the need to verify a remaining launcher', async () => {
+    const targetId = '5'.repeat(64)
+    const prior = deferred<void>()
+    const fixture = createFixture({ 'cli:uninstall': () => ({
+      outcome: 'uninstalled', previousVersion: '1', removedDirectory: '/opt/original', remainingUnknown: true,
+    }) })
+    fixture.scan.mockResolvedValueOnce(nativeUpdateScan(targetId)).mockImplementationOnce(async () => {
+      await prior.promise
+      return { clis: { claude: cli(false) }, desktopApps: { codex: cli(false) } } as never
+    }).mockResolvedValue({
+      clis: { claude: cli(true, { installSource: 'path', path: null, version: null }) }, desktopApps: { codex: cli(false) },
+    } as never)
+    await fixture.ready()
+    await fixture.service.recheck()
+    await vi.waitFor(() => expect(fixture.scan).toHaveBeenCalledTimes(2))
+    await fixture.service.uninstall({ toolId: 'claude', targetId })
+    await vi.waitFor(() => expect(fixture.notices().at(-1)).toContain('未能确认'))
+    prior.resolve()
+    await vi.waitFor(() => expect(fixture.scan).toHaveBeenCalledTimes(3))
+    await vi.waitFor(() => expect(fixture.service.activeCount()).toBe(0))
+    expect(await fixture.statusOf('claude')).toEqual({ kind: 'unknown' })
+  })
+
+  it.each(['update', 'uninstall'] as const)('offers only a check for an unverified copy after %s and never reports a leftover launcher as usable', async action => {
+    const targetId = '4'.repeat(64)
+    const fixture = createFixture({ 'cli:uninstall': () => ({
+      outcome: 'uninstalled', previousVersion: '1', removedDirectory: '/opt/original', remainingUnknown: true,
+    }) })
+    fixture.scan.mockResolvedValueOnce(nativeUpdateScan(targetId)).mockResolvedValue({
+      clis: { claude: cli(true, { installSource: 'path', path: null, installDirectory: '/opt/other', version: null }) },
+      desktopApps: { codex: cli(false) },
+    } as never)
+    await fixture.ready()
+    const request = { toolId: 'claude', targetId } as const
+    await fixture.service[action](request)
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toEqual({ kind: 'unknown' }))
+    expect(fixture.notices()).toEqual([expect.stringMatching(/已卸载.*original.*未能确认.*重新检测/)])
+    fixture.run.mockClear()
+    fixture.scan.mockClear()
+    await fixture.service.recheck({ toolId: 'claude' })
+    await vi.waitFor(() => expect(fixture.scan).toHaveBeenCalledWith(true))
+    expect(await fixture.statusOf('claude')).toEqual({ kind: 'unknown' })
+    expect(fixture.run).not.toHaveBeenCalled()
+    // 另一家点重新检测仍需读自己的检测结果。
+    await fixture.service.recheck({ toolId: 'workbuddy' })
+    await vi.waitFor(() => expect(fixture.run).toHaveBeenCalledWith('external-clients:scan', [true], expect.anything()))
+    fixture.run.mockClear()
+    fixture.scan.mockResolvedValue({ clis: { claude: cli(false) }, desktopApps: { codex: cli(false) } } as never)
+    await fixture.service.recheck({ toolId: 'claude' })
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toEqual({ kind: 'not-installed' }))
+    expect(fixture.run).not.toHaveBeenCalled()
+    expect(fixture.retry).not.toHaveBeenCalled()
+  })
+
   it('uninstalls the program, and says so when the customer has to finish it', async () => {
     const fixture = createFixture()
     await fixture.ready()
@@ -3238,6 +3470,29 @@ describe('agents service', () => {
     }
   })
 
+  it('reports which CLI was removed and which was left alone after rechecking', async () => {
+    const fixture = createFixture({ 'cli:uninstall': () => ({
+      outcome: 'uninstalled', previousVersion: '1', removedDirectory: '/opt/a', remainingDirectory: '/opt/b',
+    }) })
+    await fixture.ready()
+    await fixture.service.uninstall({ toolId: 'claude' })
+    await vi.waitFor(() => expect(fixture.notices().at(-1)).toMatch(/已卸载.*\/opt\/a.*保留.*\/opt\/b/))
+  })
+
+  it('rejects stale and missing confirmations before dispatch and forwards the confirmed id', async () => {
+    const fixture = createFixture()
+    const targetId = 'a'.repeat(64)
+    fixture.scan.mockResolvedValueOnce({
+      clis: { claude: cli(true, { uninstall: { available: true, targetId } }) }, desktopApps: { codex: cli(false) },
+    } as never)
+    await fixture.ready()
+    await expect(fixture.service.uninstall({ toolId: 'claude', targetId: 'b'.repeat(64) })).resolves.toMatchObject({ ok: false })
+    await expect(fixture.service.uninstall({ toolId: 'claude' })).resolves.toMatchObject({ ok: false })
+    expect(fixture.run.mock.calls.some(([name]) => name === 'cli:uninstall')).toBe(false)
+    await expect(fixture.service.uninstall({ toolId: 'claude', targetId })).resolves.toMatchObject({ ok: true })
+    expect(fixture.run).toHaveBeenCalledWith('cli:uninstall', ['claude', { targetId }], expect.anything())
+  })
+
   async function delegate() {
     vi.useFakeTimers()
     const fixture = createFixture({ 'cli:uninstall': () => ({ outcome: 'delegated', previousVersion: '1.0.0' }) })
@@ -3250,6 +3505,119 @@ describe('agents service', () => {
     fixture.scan.mockClear()
     return fixture
   }
+
+  it('checks the exact delegated folder even if a different copy is visible or the search misses the target', async () => {
+    vi.useFakeTimers()
+    const installDirectory = path.join(temporaryHome(), '选中的工具')
+    onTestFinished(removeTemporaryHomes)
+    fs.mkdirSync(installDirectory)
+    const targetId = 'c'.repeat(64)
+    const fixture = createFixture({ 'cli:uninstall': () => ({ outcome: 'delegated', previousVersion: '1.0.0' }) })
+    fixture.scan.mockResolvedValueOnce({
+      clis: { claude: cli(true, { installDirectory, uninstall: { available: true, delegated: true, targetId } }) },
+      desktopApps: { codex: cli(false) },
+    } as never)
+    await fixture.ready()
+    await fixture.service.uninstall({ toolId: 'claude', targetId })
+    await vi.advanceTimersByTimeAsync(0)
+    fixture.installed.delete('claude')
+    fixture.service.foreground()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await fixture.statusOf('claude')).toMatchObject({ kind: 'installed' })
+    fs.rmdirSync(installDirectory)
+    fixture.installed.add('claude')
+    // 另一个名字已不够，第二份要有自己的安装包和程序。
+    const prefix = path.join(path.dirname(installDirectory), '保留的工具')
+    const other = path.join(prefix, 'node_modules', '@anthropic-ai', 'claude-code')
+    const command = path.join(prefix, 'claude.cmd')
+    fs.mkdirSync(other, { recursive: true })
+    fs.writeFileSync(command, '@node "%~dp0node_modules\\@anthropic-ai\\claude-code\\cli.js" %*')
+    fs.writeFileSync(path.join(other, 'package.json'), JSON.stringify({ name: '@anthropic-ai/claude-code', version: '1.0.0', bin: 'cli.js' }))
+    fs.writeFileSync(path.join(other, 'cli.js'), '#!/usr/bin/env node\n')
+    fixture.scan.mockResolvedValueOnce({
+      clis: { claude: cli(true, { installDirectory: other, path: command }) }, desktopApps: { codex: cli(false) },
+    } as never)
+    await vi.advanceTimersByTimeAsync(5_000)
+    await vi.waitFor(() => expect(fixture.notices().at(-1)).toMatch(/已卸载.*选中的工具.*已保留.*保留的工具.*claude-code/))
+    expect(fs.readFileSync(path.join(other, 'cli.js'), 'utf8')).toBe('#!/usr/bin/env node\n')
+    expect(await fixture.statusOf('claude')).toMatchObject({ kind: 'installed' })
+    expect(vi.getTimerCount()).toBe(0)
+    expect(fixture.retry).not.toHaveBeenCalled()
+  })
+
+  it('keeps the result of an interrupted post-uninstall scan distinct from a failed uninstall', async () => {
+    const fixture = createFixture({ 'cli:uninstall': () => ({
+      outcome: 'uninstalled', previousVersion: '1', removedDirectory: '/opt/a', remainingUnknown: true,
+    }) })
+    await fixture.ready()
+    await fixture.service.uninstall({ toolId: 'claude' })
+    await vi.waitFor(() => expect(fixture.notices().at(-1)).toMatch(/已卸载.*\/opt\/a.*未能确认.*重新检测/))
+    expect(fixture.events).toContainEqual(expect.objectContaining({ type: 'notice', tone: 'problem' }))
+  })
+
+  it('does not count a dangling command as an independent installation after a delegated uninstall', async () => {
+    const targetId = 'a'.repeat(64)
+    const directory = path.join(temporaryHome(), '甲')
+    onTestFinished(removeTemporaryHomes)
+    const fixture = createFixture({ 'cli:uninstall': () => ({ outcome: 'delegated', previousVersion: '1' }) })
+    onTestFinished(() => fixture.service.dispose())
+    fixture.scan.mockResolvedValueOnce({
+      clis: { codex: cli(true, { installDirectory: directory, uninstall: { available: true, delegated: true, targetId } }), claude: cli(true) },
+      desktopApps: { codex: cli(false) },
+    } as never).mockResolvedValue({
+      clis: { codex: cli(true, { installDirectory: '/opt/other', installSource: 'path', path: null, version: null }) },
+      desktopApps: { codex: cli(false) },
+    } as never)
+    fixture.cliInstalled.mockResolvedValue(true)
+    await fixture.ready()
+    await fixture.service.uninstall({ toolId: 'codex', targetId })
+    await vi.waitFor(() => expect(fixture.service.activeCount()).toBe(0))
+    fixture.service.foreground()
+    await vi.waitFor(() => expect(fixture.notices().at(-1)).toMatch(/已卸载.*甲.*未能确认.*重新检测/))
+    expect(await fixture.statusOf('codex')).toEqual({ kind: 'unknown' })
+    expect(fixture.notices().join('')).not.toContain('已保留')
+  })
+
+  it('coalesces repeated focus while identifying a remaining copy and drops late results after sign-out', async () => {
+    vi.useFakeTimers()
+    const targetId = 'd'.repeat(64)
+    const directory = path.join(temporaryHome(), 'removed')
+    onTestFinished(removeTemporaryHomes)
+    const fixture = createFixture({ 'cli:uninstall': () => ({ outcome: 'delegated', previousVersion: '1.0.0' }) })
+    const pending = deferred<void>()
+    fixture.scan.mockResolvedValueOnce({
+      clis: { claude: cli(true, { installDirectory: directory, uninstall: { available: true, delegated: true, targetId } }) },
+      desktopApps: { codex: cli(false) },
+    } as never).mockImplementationOnce(async () => {
+      await pending.promise
+      return { clis: { claude: cli(true) }, desktopApps: { codex: cli(false) } } as never
+    })
+    await fixture.ready()
+    await fixture.service.uninstall({ toolId: 'claude', targetId })
+    await vi.advanceTimersByTimeAsync(0)
+    fixture.service.foreground()
+    await vi.advanceTimersByTimeAsync(0)
+    fixture.service.foreground()
+    await vi.advanceTimersByTimeAsync(0)
+    fixture.switchUser()
+    pending.resolve()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fixture.cliInstalled).toHaveBeenCalledTimes(1)
+    expect(fixture.notices()).toHaveLength(1)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('keeps a retained-file warning without saying the selected copy failed to uninstall', async () => {
+    const fixture = createFixture({ 'cli:uninstall': () => ({
+      outcome: 'manual-required', previousVersion: '1', removedDirectory: '/opt/a', remainingDirectory: '/opt/b',
+      manualHelp: { reason: '旧版本文件仍在使用。', manualCommand: null },
+    }) })
+    await fixture.ready()
+    await fixture.service.uninstall({ toolId: 'claude' })
+    await vi.waitFor(() => expect(fixture.notices()).toHaveLength(1))
+    expect(fixture.notices()[0]).toMatch(/已卸载.*\/opt\/a.*保留.*\/opt\/b.*旧版本/)
+    expect(fixture.notices()[0]).not.toContain('未能自动卸载')
+  })
 
   it('pushes a delegated uninstall on return without scanning all tools or retrying setup', async () => {
     const fixture = await delegate()
@@ -3357,6 +3725,8 @@ describe('agents service', () => {
     await vi.advanceTimersByTimeAsync(30_000)
     const count = fixture.cliInstalled.mock.calls.length
     expect(count).toBeGreaterThan(2)
+    expect(fixture.notices().at(-1)).toMatch(/未能确认.*卸载.*重新检测/)
+    expect(fixture.events.at(-1)).toMatchObject({ type: 'notice', tone: 'problem' })
     expect(vi.getTimerCount()).toBe(0)
     fixture.service.foreground()
     expect(fixture.cliInstalled).toHaveBeenCalledTimes(count)

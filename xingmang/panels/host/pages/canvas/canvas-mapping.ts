@@ -222,8 +222,9 @@ const tileWidth = 200
 export function toCanvasAssets(assets: readonly CanvasAssetSummary[], openId: string | undefined, picture: PictureUrl, clip: ClipOf, now: Date): CanvasAsset[] {
   return assets.map(({ assetId, kind, title, modelName, width, height, createdAt, durationSeconds }) => ({
     id: assetId, kind, title, detail: [modelName, width > 1 ? `${width} × ${height}` : '', describeDay(createdAt, now)].filter(Boolean).join('，'),
-    url: (assetId === openId && kind === 'image' ? picture(assetId, 'preview') : undefined) ?? picture(assetId) ?? blankPicture,
-    ...(kind === 'video' ? { mediaUrl: clip(assetId)?.mediaUrl, ...(durationSeconds ? { durationLabel: describeDuration(durationSeconds) } : {}) } : {}),
+    // 列表只给临近视口的格子取缩略图。这里仅准备点开的大图，避免长列表反复挤掉缓存。
+    url: assetId === openId ? (kind === 'image' ? picture(assetId, 'preview') : undefined) ?? picture(assetId) ?? blankPicture : blankPicture,
+    ...(kind === 'video' ? { mediaUrl: assetId === openId ? clip(assetId)?.mediaUrl : undefined, ...(durationSeconds ? { durationLabel: describeDuration(durationSeconds) } : {}) } : {}),
     tileHeight: Math.round(Math.min(360, Math.max(110, tileWidth * height / width))),
   }))
 }

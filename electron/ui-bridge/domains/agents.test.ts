@@ -7,6 +7,10 @@ const { methods } = agentsDomain
 const toolMethods = ['cancelInstall', 'update', 'reinstall', 'uninstall', 'launch', 'listModels', 'openLocation'] as const
 
 describe('agents domain input', () => {
+  it('accepts no path, account or credential on the shared image skill switch', () => {
+    expect(methods.switchImageSkillAccount).toEqual({ log: 'normal', input: 'none' })
+  })
+
   it('takes exactly one known tool id for single-tool actions', () => {
     for (const name of toolMethods) {
       const { input } = methods[name]
@@ -14,6 +18,48 @@ describe('agents domain input', () => {
       for (const value of [undefined, null, {}, { toolId: 'gemini' }, { toolId: '../../x' }, { toolId: ['codex'] }, { toolId: 'codex', path: 'C:\\' }]) {
         expect(() => input(value), `${name} ${JSON.stringify(value)}`).toThrow()
       }
+    }
+  })
+
+  it('accepts only one opaque installation id on uninstall, never a path or an extra flag', () => {
+    const { input } = methods.uninstall
+    const targetId = '0123456789abcdef'.repeat(4)
+    const request = { toolId: 'codex', targetId }
+    expect(input(request)).toEqual(request)
+    for (const name of toolMethods) {
+      if (name !== 'uninstall') expect(() => methods[name].input(request)).toThrow()
+    }
+    for (const invalid of [undefined, null, 42, [targetId], {}, '', targetId.toUpperCase(), targetId.slice(1), targetId + '0', targetId + '\n', 'g'.repeat(64)]) {
+      expect(() => input({ ...request, targetId: invalid })).toThrow()
+    }
+    expect(() => input({ ...request, external: true })).toThrow()
+    expect(() => input({ ...request, path: 'C:\\tools' })).toThrow()
+    fc.assert(fc.property(fc.string(), (path) => {
+      expect(() => input({ ...request, targetId: '../' + path })).toThrow()
+    }))
+  })
+
+  it('accepts the selected installation only on a Claude replacement update', () => {
+    const targetId = 'abcdef01'.repeat(8)
+    const request = { toolId: 'claude', targetId }
+    expect(methods.update.input(request)).toEqual(request)
+    for (const toolId of AGENT_TOOL_IDS) {
+      if (toolId !== 'claude') expect(() => methods.update.input({ toolId, targetId })).toThrow()
+    }
+    for (const invalid of [null, undefined, [targetId], true, 1, targetId.slice(1), targetId.toUpperCase(), targetId + '\n']) {
+      expect(() => methods.update.input({ ...request, targetId: invalid })).toThrow()
+    }
+    for (const extra of [{ reinstall: true }, { path: 'D:\\cli' }, { external: false }]) {
+      expect(() => methods.update.input({ ...request, ...extra })).toThrow()
+    }
+  })
+
+  it('accepts the clicked tool or the existing empty request for a recheck, never an installation target', () => {
+    const { input } = methods.recheck
+    expect(input(undefined)).toBeUndefined()
+    expect(input({ toolId: 'claude' })).toEqual({ toolId: 'claude' })
+    for (const invalid of [null, {}, { toolId: 'unknown' }, { toolId: 'claude', targetId: 'a'.repeat(64) }, { path: '/opt' }]) {
+      expect(() => input(invalid)).toThrow()
     }
   })
 

@@ -4,6 +4,9 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as recoveryFiles from './recovery-files'
 import * as knownWorks from './media-root-known-works'
+import { listDefaultMediaRootFolders, mediaRootFolderName, suggestMediaRootFolders } from './media-root-choice'
+import { createMediaStorageService } from './media-storage/media-storage-service'
+import { configureRelocatedFolderAccess, setRelocatedFolderPolicy } from './relocated-folders'
 import { accountRealms } from './realm-account'
 import type { VaultContext } from './vault-context'
 import { pinVaultCopy } from './vault-copy'
@@ -11,6 +14,108 @@ import { openVaultCopyTarget } from './vault-copy-target'
 import { png, removeMediaFolders, save, read, tree, fixture, rows, copyTree, works } from './media-root-move.test-support'
 
 afterEach(removeMediaFolders)
+
+describe.runIf(process.platform === 'win32')('default media folders after a Windows profile move', () => {
+  afterEach(() => setRelocatedFolderPolicy(null))
+
+  function movedProfile(f: ReturnType<typeof fixture>, ancestor = false) {
+    const link = path.join(f.base, 'profile')
+    const moved = path.dirname(f.a)
+    const home = ancestor ? path.join(link, 'me') : link
+    const realHome = ancestor ? path.join(moved, 'me') : moved
+    fs.mkdirSync(realHome, { recursive: true })
+    fs.symlinkSync(moved, link, 'junction')
+    configureRelocatedFolderAccess('same-user', { homeDirectory: home })
+    const mount = path.parse(f.base).root
+    const choice = {
+      platform: 'win32' as const, home, userData: f.userData, env: { SystemDrive: mount.slice(0, 2) },
+      media: { localVolumes: async () => [mount] },
+      readSpace: async (measuredPath: string) => ({ availableBytes: 8 * 1024 ** 3, totalBytes: 20 * 1024 ** 3, measuredPath, deviceId: null }),
+    }
+    return { choice, directory: path.join(realHome, mediaRootFolderName) }
+  }
+
+  it.each([false, true])('checks and creates the default in the real home (ancestor moved: %s)', async (ancestor) => {
+    const f = fixture()
+    const { choice, directory } = movedProfile(f, ancestor)
+    await f.login()
+    const defaults = await listDefaultMediaRootFolders(choice)
+    expect(await f.manager.mediaRoots.findEarlier(7, defaults)).toEqual({ present: false, usable: null })
+    expect(defaults).toEqual([directory])
+    expect(fs.existsSync(directory)).toBe(false)
+    const [place] = await suggestMediaRootFolders(choice)
+    expect(place.directory).toBe(directory)
+    await f.manager.chooseFirstRoot(7, place.directory)
+    expect((await f.manager.mediaRoots.describe(7)).directory).toBe(directory)
+  })
+
+  it.each(['none', 'original', 'real'])('checks both sync paths without a space reading (OneDrive: %s)', async (syncPath) => {
+    const f = fixture()
+    const { choice, directory } = movedProfile(f)
+    const oneDrive = syncPath === 'original' ? choice.home : syncPath === 'real' ? path.dirname(directory) : undefined
+    const synced = oneDrive !== undefined
+    const host = createMediaStorageService({
+      recovery: f.manager, getLease: () => ({ siteId: 'xm', userId: 7, sessionRevision: 1 }),
+      choice: {
+        ...choice, readSpace: async () => null,
+        env: { ...choice.env, OneDrive: oneDrive },
+      },
+      pickFolder: async () => null, openDirectory: async () => {}, onFolderReady() {},
+    })
+    try {
+      await host.onAccountChanged()
+      expect(await host.service.getState()).toMatchObject({
+        ok: true, data: {
+          state: synced ? 'missing' : 'ready', createdByDefault: !synced,
+          displayLocation: synced ? null : expect.stringContaining('个人文件夹'),
+        },
+      })
+      expect(fs.existsSync(directory)).toBe(!synced)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('does not mistake a changed junction target for an empty home', async () => {
+    const f = fixture()
+    const { choice } = movedProfile(f)
+    const other = path.join(f.base, 'other')
+    fs.mkdirSync(other)
+    fs.unlinkSync(choice.home)
+    fs.symlinkSync(other, choice.home, 'junction')
+    const defaults = await listDefaultMediaRootFolders(choice)
+    expect(await f.manager.mediaRoots.findEarlier(7, defaults)).toEqual({ present: true, usable: null })
+    expect(fs.readdirSync(other)).toEqual([])
+  })
+
+  it('offers real earlier works and keeps an unreadable catalogue blocking automatic creation', async () => {
+    const f = fixture()
+    await f.deliver()
+    const { choice } = movedProfile(f)
+    const defaults = await listDefaultMediaRootFolders(choice)
+    expect(await f.manager.mediaRoots.findEarlier(7, defaults)).toEqual({
+      present: true, usable: { directory: f.a, works: 2, boards: 0 },
+    })
+    fs.writeFileSync(path.join(f.account(f.a), 'manifest.json'), '{')
+    expect(await f.manager.mediaRoots.findEarlier(7, defaults)).toEqual({ present: true, usable: null })
+  })
+
+  it('never follows a junction at the media folder itself or a profile junction while elevated', async () => {
+    const f = fixture()
+    const { choice, directory } = movedProfile(f)
+    await f.login()
+    const other = path.join(f.base, 'other')
+    fs.mkdirSync(other)
+    fs.symlinkSync(other, directory, 'junction')
+    const scan = async () => f.manager.mediaRoots.findEarlier(7, await listDefaultMediaRootFolders(choice))
+    expect(await scan()).toEqual({ present: true, usable: null })
+    await expect(f.manager.chooseFirstRoot(7, directory)).rejects.toThrow(/目录联接/)
+    expect(fs.readdirSync(other)).toEqual([])
+    fs.unlinkSync(directory)
+    configureRelocatedFolderAccess('trusted-only', { homeDirectory: choice.home })
+    expect(await scan()).toEqual({ present: true, usable: null })
+  })
+})
 
 describe('finding the media folder again', () => {
   it('follows the same folder when the system numbers its disks differently', async () => {

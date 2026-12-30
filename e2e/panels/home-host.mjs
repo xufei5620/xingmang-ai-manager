@@ -358,6 +358,52 @@ export default function register({ check, open, visit }) {
     await page.waitForTimeout(200)
   }
 
+  const customBackground = (page) => page.locator('.home-hero-image[style*="data:image/png"]')
+  async function uploadBackground(page) {
+    await page.getByRole('button', { name: '更换背景' }).click()
+    await page.locator('.background-tiles input').setInputFiles({
+      name: '背景.png', mimeType: 'image/png',
+      buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'),
+    })
+    await page.keyboard.press('Escape')
+  }
+
+  check('home: a custom background survives renewal but not an account change', async (page) => {
+    await enter(page)
+    await uploadBackground(page)
+    await customBackground(page).waitFor()
+    await signIn(page, 7)
+    assert.equal(await customBackground(page).count(), 1)
+    await signIn(page, 9)
+    assert.equal(await customBackground(page).count(), 0)
+    await page.getByRole('button', { name: '更换背景' }).click()
+    assert.equal(await page.locator('.background-tiles .upload i').count(), 0)
+    assert.equal(await page.getByRole('button', { name: '自动', exact: true }).getAttribute('aria-pressed'), 'true')
+    await signIn(page, 7)
+    assert.equal(await customBackground(page).count(), 0)
+  })
+
+  check('home: a delayed background read cannot follow a user through sign-out', async (page) => {
+    await enter(page)
+    await page.evaluate(() => {
+      const read = FileReader.prototype.readAsDataURL
+      FileReader.prototype.readAsDataURL = function (file) {
+        FileReader.prototype.readAsDataURL = read
+        window.finishPicture = () => new Promise((resolve) => {
+          this.addEventListener('loadend', () => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+          read.call(this, file)
+        })
+      }
+    })
+    await uploadBackground(page)
+    await signOut(page)
+    await signIn(page, 7)
+    await page.evaluate(() => window.finishPicture())
+    assert.equal(await customBackground(page).count(), 0)
+    await uploadBackground(page)
+    await customBackground(page).waitFor()
+  })
+
   check('home: switching accounts cannot bring back another person’s quick start undo', async (page) => {
     await enter(page)
     await box(page).fill('只有我写的草稿')

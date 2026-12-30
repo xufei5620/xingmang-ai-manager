@@ -1,4 +1,5 @@
 import type { ToolPresentation } from './model'
+import { uninstallPrompt, type UninstallPrompt, type UninstallTarget } from './uninstall-confirmation'
 
 /**
  * 「改用星芒安装」要装哪一版（第三十一批 B）。首页的「更新到推荐版本」「更新」和新手引导
@@ -17,20 +18,15 @@ export function managedSwitchVersion(
   return tool.latestVersion ?? advice?.recommendedVersion ?? null
 }
 
-export interface ManagedSwitchConfirmation {
+export interface ManagedSwitchConfirmation extends UninstallPrompt {
   title: string
-  body: string
   okLabel: string
 }
 
-/**
- * 确认框里的三句话，照 yoyo 2026-10-04 点过头的原话（另一颗按钮是 Confirm 默认的「取消」）。
- * 「工具配置、账号数据和历史记录会保留」与卸载确认框是同一句：卸载只删程序本身。
- */
-export function managedSwitchConfirmation(version: string): ManagedSwitchConfirmation {
+export function managedSwitchConfirmation(version: string, target: UninstallTarget): ManagedSwitchConfirmation {
   return {
     title: '是否改用星芒安装的 Claude Code？',
-    body: `本机的 Claude Code 由官方安装器安装，星芒无法直接更新。点击「改用星芒安装」后，星芒将先卸载原版本，再安装 ${version}。工具配置、账号数据和历史记录将保留，之后可在星芒中一键更新。`,
+    ...uninstallPrompt(target, version),
     okLabel: '改用星芒安装',
   }
 }

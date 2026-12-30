@@ -49,6 +49,7 @@ interface PendingStart {
 
 /** 跟着这一次登录走，切页时保留。 */
 export interface GroupChatKeeper {
+  readonly draftChanged?: () => void
   account: string | null
   work: GroupChatWork
   pendingStart: PendingStart | null
@@ -127,8 +128,8 @@ const loadingPicture: GroupChatPicture = { status: 'loading' }
 // 每轮在主进程还要分别读各家的记录，长群聊不能一次把所有轮都交过去。
 const maximumRoundReads = 4
 
-export function createGroupChatKeeper(): GroupChatKeeper {
-  return { account: null, work: emptyWork, pendingStart: null, followUp: createFollowUpMemory(), startDraft: createStartDraftMemory(), startError: null, images: new Map(), requests: new Map() }
+export function createGroupChatKeeper(draftChanged?: () => void): GroupChatKeeper {
+  return { account: null, work: emptyWork, pendingStart: null, followUp: createFollowUpMemory(draftChanged), startDraft: createStartDraftMemory(), startError: null, images: new Map(), requests: new Map(), draftChanged }
 }
 
 /** 默认勾上前两家能用的：一家算不上群聊，全勾上花得多。 */
@@ -496,7 +497,7 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
         return
       }
       const account = accountOf(snapshot.lease)
-      if (keeper.account !== account) Object.assign(keeper, createGroupChatKeeper(), { account })
+      if (keeper.account !== account) Object.assign(keeper, createGroupChatKeeper(keeper.draftChanged), { account })
       else if (starting?.accepted) early.groups.push(starting.accepted)
       if (keeper.pendingStart) keeper.pendingStart.finish = finishStart
       const groups = early.groups.reduce(placeGroup, snapshot.groups).filter(({ groupId }) => !early.removed.has(groupId))

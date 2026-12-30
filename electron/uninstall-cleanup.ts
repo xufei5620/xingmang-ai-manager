@@ -5,20 +5,25 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import type { App } from 'electron'
 import { accelerationProxyJournalPath } from './acceleration-development-host'
+import { readDirectoryEntriesSync } from './bounded-directory'
 import { isActiveProviderId, providerIds, type ProviderId } from './catalog'
 import { defaultProviderConfigRoots, type ProviderConfigRoots } from './codex-home'
 import { inspectManagedCliHookParts, providerConfigPaths, removeManagedCliHooks } from './config-files'
 import { trustedCommandEnvironment } from './command-runner'
 import { windowsAppUserModelId } from './login-launch'
+import { isMailRecordId } from './mail/mail-records'
+import { MAX_REPORT_BYTES } from './mail/mail-store'
 import { removeWindowsLoginItem } from './platform/system-service'
 import { createWindowsSystemProxy } from './platform/windows-system-proxy'
+import { accountRealms, requireRealmUserId } from './realm-account'
 import { configureRelocatedFolderAccess } from './relocated-folders'
 import { rememberRemovedCliHooks, type RemovedCliHooks } from './removed-cli-hooks'
-import { assertNoReparseComponents, removeSafeDataFile } from './safe-local-data'
+import { assertNoReparseComponents, readSafeUtf8File, removeSafeDataFile } from './safe-local-data'
 import { uninstallClearLoginArgument } from './uninstall-cleanup-entry'
 import { buildPowerShellModuleImportStatement } from './powershell-module-imports'
 import { resolveWindowsPowerShellExecutable } from './windows-elevation'
 import { resolveWindowsMachinePaths } from './windows-machine-paths'
+import { removeInstalledXingmangAiSkillLogin } from './xingmang-ai-skill'
 
 const execFileAsync = promisify(execFile)
 
@@ -26,7 +31,7 @@ const execFileAsync = promisify(execFile)
 // 来不及把系统代理改回去；系统代理还指着本机一个已经没人监听的端口，整台电脑
 // 上不了网，而「下次启动本程序再恢复」那条路，软件卸掉以后就不存在了。
 
-// 退出码按位记。卸载程序只把它写进详情，从不因此中止卸载：还原不了的代理、
+// 退出码按位记。勾选清除登录记录时还会提示清理失败，从不因此中止卸载：还原不了的代理、
 // 删不掉的开机项，都不值得让用户卡在一个卸不掉的软件上。
 export const uninstallCleanupExitCodes = {
   proxyNotRestored: 1,
@@ -89,14 +94,16 @@ export function loginRecordFiles(dataDirectory: string, entries: readonly string
 // the rest of the login behind.
 export async function clearLoginRecords(dataDirectory: string, report?: (line: string) => void): Promise<boolean> {
   let entries: string[] = []
+  let cleared = true
   try {
-    entries = fs.readdirSync(dataDirectory)
+    assertNoReparseComponents(dataDirectory, '登录记录')
+    entries = readDirectoryEntriesSync(dataDirectory, 10_000, '登录记录').map((entry) => entry.name)
   } catch (error) {
     if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return true
     // Without a listing only the fixed names are tried; the backups stay.
-    try { report?.(`login records: ${describeCleanupFailure(error)}`) } catch { /* Reporting must not change the result. */ }
+    cleared = false
+    try { report?.('login records: 无法核对登录记录备份') } catch { /* Reporting must not change the result. */ }
   }
-  let cleared = true
   for (const file of loginRecordFiles(dataDirectory, entries)) {
     try {
       await removeSafeDataFile(file, '登录记录')
@@ -191,12 +198,119 @@ export async function clearCodexRemoteRecords(dataDirectory: string, report?: (l
   return codex && current
 }
 
-// 两种凭据分别清理，一种失败仍尝试另一种。历史工程、聊天、剪辑和旧版 Local Storage
-// 还要供重装与回退读取，不能随登录记录删除或遍历。
-export async function clearLoginAndRemoteRecords(dataDirectory: string, report?: (line: string) => void): Promise<boolean> {
+// Only these opaque per-account partitions belong to the invoice portal. Never
+// walk other partitions: they include user-created works with their own data.
+const invoiceTree: OwnedTree = { report: 'invoice portal', label: '开票登录记录', maxDepth: 12 }
+
+interface UninstallProfile {
+  home: string
+  sessionData: string
+  clearInvoiceSession?(partition: string): Promise<void>
+}
+
+// Windows 在 Chromium 启动前清理。Mac 在应用内卸载，已打开的开票分区还可能把登录状态写回。
+function runningMacProfile(dataDirectory: string): UninstallProfile | undefined {
+  if (process.platform !== 'darwin' || !process.versions.electron) return undefined
+  const { app, session } = require('electron') as typeof import('electron')
+  if (!app.isPackaged || app.getPath('userData') !== dataDirectory) return undefined
+  return {
+    home: os.homedir(),
+    sessionData: app.getPath('sessionData'),
+    async clearInvoiceSession(partition) {
+      const target = session.fromPartition(partition)
+      await Promise.all([target.clearStorageData(), target.clearCache()])
+    },
+  }
+}
+
+/**
+ * 编号当文件名谁都能起，内容才说明是星芒存的汇报：mail-store.ts 只写系统加密后的 base64 正文，
+ * 加密正文以 v 加两位数字开头（Chromium 的 OSCrypt）。对不上的是客户自己放的文件，不动。
+ */
+async function isMailReportFile(file: string, label: string): Promise<boolean> {
+  const content = await readSafeUtf8File(file, label, MAX_REPORT_BYTES)
+  return content !== null && /^[A-Za-z0-9+/]+={0,2}$/.test(content) && /^v\d\d$/.test(Buffer.from(content.slice(0, 4), 'base64').toString('latin1'))
+}
+
+async function clearAccountArchives(
+  dataDirectory: string,
+  profile: UninstallProfile | undefined,
+  report?: (line: string) => void,
+): Promise<boolean> {
+  let cleared = true
+  function failed(label: string): void {
+    cleared = false
+    try { report?.(`login records: ${label}未全部清除`) } catch { /* Do not disclose file names or account identifiers. */ }
+  }
+  function entries(directory: string, label: string): string[] {
+    try {
+      assertNoReparseComponents(directory, label)
+      return readDirectoryEntriesSync(directory, 10_000, label).map((entry) => entry.name)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') failed(label)
+      return []
+    }
+  }
+  async function remove(file: string, label: string): Promise<void> {
+    try { await removeSafeDataFile(file, label) } catch { failed(label) }
+  }
+
+  // mail-store.ts and harness-account-store.ts own specific files, not a
+  // general purpose subtree. Keep unrelated files and unknown versions.
+  for (const realm of Object.keys(accountRealms)) {
+    for (const kind of ['mail-digest', 'harness-accounts']) {
+      const base = path.join(dataDirectory, kind, 'v1', realm)
+      const label = kind === 'mail-digest' ? '邮件汇报' : 'DeepSeek 账号记录'
+      for (const owner of entries(base, label)) {
+        if (!owner.startsWith('user-')) continue
+        try { requireRealmUserId(owner.slice(5)) } catch { continue }
+        const directory = path.join(base, owner)
+        if (kind === 'harness-accounts') {
+          await remove(path.join(directory, 'account.dat'), label)
+          continue
+        }
+        for (const name of entries(directory, label)) {
+          if (/^(?:profile|reminders|reminder-inbox|history(?:-recovery(?:-[2-7])?)?)\.dat$/.test(name)) {
+            await remove(path.join(directory, name), label)
+          }
+        }
+        const reports = path.join(directory, 'reports')
+        for (const name of entries(reports, label)) {
+          if (!name.endsWith('.dat') || !isMailRecordId(name.slice(0, -4))) continue
+          const file = path.join(reports, name)
+          try {
+            if (await isMailReportFile(file, label)) await remove(file, label)
+          } catch { failed(label) }
+        }
+      }
+    }
+  }
+  const partitions = path.join(profile?.sessionData ?? dataDirectory, 'Partitions')
+  for (const name of entries(partitions, invoiceTree.label)) {
+    if (!/^xingmang-invoice-[a-f0-9]{32}$/.test(name)) continue
+    const directory = path.join(partitions, name)
+    try {
+      assertNoReparseComponents(directory, invoiceTree.label)
+      await profile?.clearInvoiceSession?.(`persist:${name}`)
+    } catch { failed(invoiceTree.label) }
+    if (!await removeOwnedTree(directory, 0, invoiceTree)) failed(invoiceTree.label)
+  }
+  if (profile) {
+    try { await removeInstalledXingmangAiSkillLogin(profile.home) } catch { failed('内置画图技能') }
+  }
+  return cleared
+}
+
+// 各类凭据分别清理，一种失败仍尝试其余的。历史工程、聊天、剪辑和旧版 Local Storage 不动。
+export async function clearLoginAndRemoteRecords(
+  dataDirectory: string,
+  report?: (line: string) => void,
+  profile = runningMacProfile(dataDirectory),
+): Promise<boolean> {
   const login = await clearLoginRecords(dataDirectory, report)
   const remote = await clearCodexRemoteRecords(dataDirectory, report)
-  return login && remote
+  const archives = await clearAccountArchives(dataDirectory, profile, report)
+  return login && remote && archives
 }
 
 // 自动更新的缓存目录：Windows 上每次安装（自动更新也算）安装程序都把自己整份拷进来一份
@@ -523,7 +637,9 @@ export function startUninstallCleanup(
     recoverProxy: (journalPath) => createWindowsSystemProxy({ journalPath, commandTimeoutMs: proxyCommandTimeoutMs }).recover(),
     removeLoginItem: () => removeWindowsLoginItem({ app, executablePath: process.execPath }),
     removeCliHooks: () => removeCliHooks(dataDirectory),
-    clearLoginRecords: argv.includes(uninstallClearLoginArgument) ? () => clearLoginAndRemoteRecords(dataDirectory, report) : undefined,
+    clearLoginRecords: argv.includes(uninstallClearLoginArgument) ? () => clearLoginAndRemoteRecords(dataDirectory, report, {
+      home: app.getPath('home'), sessionData: app.getPath('sessionData'),
+    }) : undefined,
     removeUpdaterCache,
     report,
   }).then(exit, () => exit(uninstallCleanupExitCodes.proxyNotRestored))

@@ -47,6 +47,7 @@ import {
   type FolderFile,
   type ProjectFolder,
 } from './file-state'
+import { createCommandOriginalShelf, noOriginals, type CommandOriginalLimits, type CommandOriginals } from './command-originals'
 import { compareScans, FOLDER_SCAN_LIMITS, scanFolder, type FolderScan, type FolderScanChange, type FolderScanLimits } from './folder-scan'
 import {
   CopySpaceError,
@@ -67,6 +68,8 @@ import type { UiAccountLease, UiDomainError, UiResult } from '../ui-bridge/core/
 
 const previewLifetimeMs = 5 * 60_000
 const maximumCommandItems = 200
+const justKeptMs = 1_000
+const commandOriginalMissingNotice = '命令改动前没能保存原文件，无法撤销。'
 const stillWritingMessage = '未能确认程序已关闭，文件可能仍在变化，请稍后再试。仍然不行时，请重启电脑。'
 const uncheckedCommandNotice = '文件太多，没有逐个核对'
 const rewrittenMessage = '其中的文件已有变化，无法恢复这次撤销。'
@@ -136,6 +139,21 @@ export interface CommandCheck {
   readonly changed: ReadonlyArray<FolderScanChange>
   /** 命令期间变了，可同一时间也答应过别的写入去改它，分不清是谁改的。 */
   readonly contested: ReadonlyArray<string>
+  /** 改动太多，撤销清单里只列了前面一部分。 */
+  readonly truncated?: boolean
+}
+
+/** 命令跑以前留了多少原样：答应以前要照实告诉客户哪些撤销不了。 */
+export interface CommandOriginalsKept {
+  /** false：文件太多，没看完，一份都没留。 */
+  readonly complete: boolean
+  readonly kept: number
+  readonly missing: ReadonlyArray<string>
+}
+
+export interface CommandRunner {
+  readonly providerId: string
+  readonly providerName: string
 }
 
 export interface TaskReviewer {
@@ -161,6 +179,7 @@ export interface TaskRollbackServiceOptions {
   readonly limits?: TaskStoreLimits
   readonly onRecordSkipped?: (message: string) => void
   readonly scanLimits?: FolderScanLimits
+  readonly originalLimits?: CommandOriginalLimits
   readonly reviewRunner?: TaskReviewRunner
 }
 
@@ -170,7 +189,9 @@ export interface TaskChangeRecorder {
   prepareWrite(input: PrepareWriteInput): Promise<PrepareWriteResult>
   /** 写完、没写成、被拒绝都要来一次。以磁盘上看到的为准，不听 AI 说改没改；返回这个文件现在跟开头比有没有变。 */
   settleWrite(taskId: string, changeId: string): Promise<boolean>
-  beginCommand(taskId: string): Promise<string>
+  /** 先把文件夹现在的样子留一份，不算开始运行。 */
+  keepOriginals(taskId: string): Promise<CommandOriginalsKept>
+  beginCommand(taskId: string, by?: CommandRunner): Promise<string>
   finishCommand(commandRunId: string): Promise<CommandCheck>
   recordExternal(taskId: string, item: Readonly<{ kind: 'outside-folder' | 'external-action-sent'; summary: string }>): Promise<void>
   updateProgress(taskId: string, completedSteps: number): Promise<void>
@@ -209,6 +230,34 @@ interface IssuedCandidate {
   readonly taskKey: string
   readonly sessionRevision: number
   readonly reviewer: TaskReviewer
+}
+
+interface FileStart {
+  readonly existed: boolean
+  readonly copy: StoredCopy | null
+}
+
+/**
+ * 几条命令前后搭着跑时，后开始的看到的已经是前面改了一半的样子，谁先结束也说不准。
+ * 所以搭在一起的算一组，都从头一条开始前算起，那时留的才是客户原来的。
+ */
+interface CommandGroup {
+  readonly before: FolderScan
+  readonly originals: CommandOriginals
+  /** 跟 `lastChecked` 用同一个计数，比得出先后。 */
+  readonly at: number
+  /** 这一组开始前就登记过的改动，它们记着的原件比这一组留的更早。 */
+  readonly earlierChanges: ReadonlySet<string>
+  /** 这一组还没跑完就已经变回原样、不再列着的文件。后面再改到，还从这里算起。 */
+  readonly settled: Map<string, FileStart>
+}
+
+interface RunningCommand {
+  readonly task: StoredTask
+  readonly by: CommandRunner
+  readonly before: FolderScan
+  readonly originals: CommandOriginals
+  readonly group: CommandGroup
 }
 
 interface WriteAttempt {
@@ -360,6 +409,12 @@ function summarizeProgress(task: StoredTask): TaskInterruptionProgress {
   }
 }
 
+/** 一处都撤销不了时说明为什么，别只说没有。 */
+function describeNothingToRollBack(files: ReadonlyArray<TaskRollbackFileItem>): string {
+  const remaining = files.filter(({ rollbackStatus }) => rollbackStatus !== 'rolled-back')
+  return remaining.length > 0 && remaining.every(({ cannotRollbackCode }) => cannotRollbackCode === 'ran-by-command') ? `${TASK_ROLLBACK_COMMAND_UNTRACKED_NOTICE}。` : '没有可以撤销的文件。'
+}
+
 function parseChoices(raw: readonly TaskRollbackCustomerFileChoice[] | undefined): ReadonlyMap<string, 'overwrite' | 'skip'> | null {
   const choices = new Map<string, 'overwrite' | 'skip'>()
   if (raw === undefined) return choices
@@ -459,7 +514,10 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   const previews = new Map<string, IssuedPreview>()
   const restoreChoices = new WeakMap<StoredRollback, { sessionRevision: number; expiresAt: number; versions: Map<string, string> }>()
   const candidates = new Map<string, IssuedCandidate>()
-  const commands = new Map<string, { readonly task: StoredTask; readonly before: Promise<FolderScan> }>()
+  const commands = new Map<string, RunningCommand>()
+  let commandClock = 0
+  /** 每一条改动最近一次由命令核对过是什么时候。只在内存里，查不到就当没核对过，照旧先问客户。 */
+  const lastChecked = new WeakMap<StoredChange, number>()
   const listeners = new Set<(event: TaskRollbackDomainEvent) => void>()
   let queue: Promise<unknown> = Promise.resolve()
 
@@ -480,6 +538,40 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
 
   function keyOf(task: StoredTask): string {
     return taskKey(task.owner, task.taskId)
+  }
+
+  /** 客户点「允许」那一刻刚看过一遍，紧接着开始运行时不用再看一遍，免得多等。 */
+  const justKept = new Map<string, { readonly at: number; readonly before: FolderScan; readonly originals: CommandOriginals }>()
+  const originalShelf = createCommandOriginalShelf({ store, keyOf, isProtected, maxSingleFileBytes: limits.maxSingleFileBytes, limits: options.originalLimits })
+
+  async function keepOriginals(task: StoredTask, folder: ProjectFolder, before: FolderScan, at: number): Promise<CommandOriginals> {
+    justKept.delete(keyOf(task))
+    const originals = await originalShelf.refresh(task, folder, before)
+    await releaseOriginals(task, true, originals)
+    justKept.set(keyOf(task), { at, before, originals })
+    return originals
+  }
+
+  /** 任务还在做就留着最近一份给下一条命令用；还没核对完的命令，它们那几份不能收。 */
+  async function releaseOriginals(task: StoredTask, keepLatest: boolean, current?: CommandOriginals): Promise<void> {
+    await originalShelf.release(task, keepLatest, heldCopies(task, current))
+  }
+
+  /** 还没跑完的命令撤销时要用的那几份。 */
+  function heldCopies(task: StoredTask, current?: CommandOriginals): ReadonlySet<string> {
+    const held = [...commands.values()].filter((command) => command.task === task).flatMap(({ originals, group }) => [
+      ...originals.copies.values(), ...group.originals.copies.values(), ...[...group.settled.values()].flatMap(({ copy }) => copy ?? []),
+    ])
+    return new Set([...held, ...current?.copies.values() ?? []].map(({ copyId }) => copyId))
+  }
+
+  function runningGroup(task: StoredTask): CommandGroup | undefined {
+    return [...commands.values()].find((command) => command.task === task && command.group.before.complete)?.group
+  }
+
+  /** 这个文件在这一组命令开始前是什么样。 */
+  function startOf({ before, originals, settled }: CommandGroup, key: string): FileStart {
+    return settled.get(key) ?? { existed: before.files.has(key), copy: originals.copies.get(key) ?? null }
   }
 
   function timestamp(): string {
@@ -555,6 +647,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     for (const rollback of task.rollbacks) rollback.rewritten ??= inferRewrite(task, rollback)
     if (task.status === 'running') {
       if (task.uncheckedCommands > 0) await invalidateUnchecked(task, tasks)
+      await store.dropUnreferencedCopies(task).catch(() => undefined)
       task.status = 'interrupted'
       task.interruptionReason = 'app-crash-or-power-loss'
       changed = true
@@ -609,6 +702,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     let changed = false
     for (const change of [...task.changes]) {
       if (!change.pending) continue
+      const relative = shownPath(change)
       try {
         await observe(folder, task, change)
       } catch {
@@ -616,7 +710,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       }
       attempts.delete(change.changeId)
       change.uncertain = true
-      await discardIfUnchanged(task, change)
+      await discardIfUnchanged(task, change, relative)
       changed = true
     }
     return changed
@@ -676,18 +770,27 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       if (unused && unused.copyId !== change.copy?.copyId) await store.dropCopies(task, [unused]).catch(() => undefined)
       return false
     }
+    const relative = shownPath(change)
     await observe(folder, task, change)
-    await discardIfUnchanged(task, change)
+    await discardIfUnchanged(task, change, relative)
     return task.changes.includes(change)
   }
 
-  async function discardIfUnchanged(task: StoredTask, change: StoredChange): Promise<void> {
+  async function discardIfUnchanged(task: StoredTask, change: StoredChange, relative: string): Promise<void> {
     const neverExisted = change.originalPath === null && change.currentPath === null
     const unchanged = describeOperation(change) === 'modified' && sameContent(change.before, change.after)
     const referenced = task.rollbacks.some(({ files }) => files.some(({ changeId }) => changeId === change.changeId))
     if (referenced || !neverExisted && !unchanged) return
     task.changes = task.changes.filter((item) => item !== change)
-    if (change.copy) await store.dropCopies(task, [change.copy]).catch(() => undefined)
+    const { copy } = change
+    const group = runningGroup(task)
+    // 还没跑完的命令可能再改一次这个文件，那时还要靠这一份原件。
+    if (group && (change.source === 'command-diff-scan' || group.earlierChanges.has(change.changeId))) {
+      group.settled.set(fileKey(relative), { existed: change.originalPath !== null, copy })
+      if (copy) originalShelf.takeBack(task, copy)
+      return
+    }
+    if (copy) await store.dropCopies(task, [copy]).catch(() => undefined)
   }
 
   function describeFailure(change: StoredChange, reasonCode: TaskRollbackFailureReason, reasonMessage: string, retryable: boolean): TaskRollbackFailedFile {
@@ -814,7 +917,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   }
 
   async function findBlock(task: StoredTask, change: StoredChange, folder: ProjectFolder): Promise<readonly [TaskRollbackBlockReason, string] | null> {
-    if (change.operation !== null) return ['ran-by-command', TASK_ROLLBACK_COMMAND_UNTRACKED_NOTICE]
+    if (change.operation !== null) return ['ran-by-command', commandOriginalMissingNotice]
     if (task.status === 'running') return ['task-still-running', '任务仍在进行，请等待完成或停止后再撤销。']
     if (stillWriting.has(task.taskId)) return ['task-still-running', stillWritingMessage]
     if (change.pending) return ['backup-missing-or-expired', '未能核对此文件，请检查文件夹后重试。']
@@ -963,7 +1066,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       commandSummary: summarizeCommands(task),
       files,
       nonRollbackableExternalItems: task.external,
-      wholeTaskCannotRollbackReason: summary.canRollbackWholeTask ? null : task.status === 'running' ? '任务仍在进行，请等待完成或停止后再撤销。' : '没有可以撤销的文件。',
+      wholeTaskCannotRollbackReason: summary.canRollbackWholeTask ? null : task.status === 'running' ? '任务仍在进行，请等待完成或停止后再撤销。' : describeNothingToRollBack(files),
       rollbackHistory,
       latestReview: task.reviews.at(-1) ?? null,
       reviews: task.reviews,
@@ -1148,6 +1251,129 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     }
   }
 
+  /** 命令前留过原样的，登记成平常的一条改动，能撤销也能恢复；没留下的只列出来。 */
+  async function describeCommandChange(folder: ProjectFolder, item: FolderScanChange, group: CommandGroup, by: CommandRunner): Promise<StoredChange | null> {
+    const key = fileKey(item.relative)
+    const { copy } = startOf(group, key)
+    const originalPath = item.operation === 'created' ? null : group.before.files.get(key)?.relative ?? item.relative
+    const base = {
+      changeId: randomUUID(), originalPath, before: null, copy: null, after: null, pending: null, ...by, source: 'command-diff-scan',
+      oversized: false, uncertain: false, supersededBy: null, status: 'active', updatedAt: timestamp(),
+    } satisfies Partial<StoredChange>
+    let after: FileFingerprint | null | undefined
+    try {
+      after = await inspect(resolveFolderFile(folder, item.relative))
+    } catch {
+      // 换成了链接，或者暂时读不了：认不准现在是什么样，不能答应撤销。
+    }
+    if (after === undefined || item.operation !== 'created' && !copy) {
+      return { ...base, currentPath: item.operation === 'deleted' ? null : item.relative, operation: item.operation }
+    }
+    // 对比完又没了的新文件、又变回原样的旧文件，没有东西可列。
+    if (sameContent(copy?.fingerprint ?? null, after)) return null
+    return { ...base, currentPath: after ? item.relative : null, before: copy?.fingerprint ?? null, copy, after, operation: null }
+  }
+
+  async function checkCommand(command: RunningCommand): Promise<CommandCheck> {
+    const { task, before, originals, group } = command
+    const folder = openFolder(task)
+    const after = folder && before.complete ? await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS).catch(() => null) : null
+    if (!folder || !after?.complete) {
+      await invalidateUnchecked(task, await tasksOf(task.owner))
+      await announce(task)
+      return { complete: false, changed: [], contested: [] }
+    }
+    const checkedAt = commandClock += 1
+    const tracked = new Map<string, StoredChange>()
+    const elsewhere = new Set<string>()
+    const unsettled = new Set<string>()
+    for (const other of (await tasksOf(task.owner)).values()) {
+      const home = other === task ? folder : openFolder(other)
+      if (!home) continue
+      for (const change of other.changes) {
+        if (change.operation !== null || change.status === 'rolled-back') continue
+        for (const relative of [...changePaths(change), ...change.pending?.destination ? [change.pending.destination] : []]) {
+          const key = locationKey(other.folder, relative)
+          if (change.pending !== null) unsettled.add(key)
+          else if (other === task) tracked.set(key, change)
+          else if (await matches(home, relative, expectedAt(change, relative)).catch(() => false)) elsewhere.add(key)
+        }
+      }
+    }
+    const items = [...compareScans(before, after)]
+    const listedItems = new Set(items.map(({ relative }) => fileKey(relative)))
+    for (const change of new Set(tracked.values())) {
+      // 同一组里别的命令刚登记的，后来又变了，这一条自己前后比却看不出来：开始前没有，现在也没有。
+      const relative = shownPath(change)
+      if ((lastChecked.get(change) ?? 0) <= group.at || listedItems.has(fileKey(relative)) || await matches(folder, relative, change.after).catch(() => true)) continue
+      const present = after.files.get(fileKey(relative))
+      items.push({ relative, operation: present ? 'modified' : 'deleted', sizeBytes: present?.size ?? null })
+    }
+    const changed: FolderScanChange[] = []
+    const contested: string[] = []
+    const untracked: FolderScanChange[] = []
+    for (const item of items) {
+      const key = locationKey(task.folder, item.relative)
+      if (unsettled.has(key)) {
+        contested.push(item.relative)
+        continue
+      }
+      if (elsewhere.has(key)) continue
+      const change = tracked.get(key)
+      if (change && await matches(folder, item.relative, expectedAt(change, item.relative)).catch(() => false)) {
+        lastChecked.set(change, checkedAt)
+        continue
+      }
+      const fileId = fileKey(item.relative)
+      const start = startOf(group, fileId)
+      // 只碰了一下时间，内容还是原来的。
+      if (!change && start.copy && await matches(folder, item.relative, start.copy.fingerprint).catch(() => false)) continue
+      // 前面的命令改过、这一条没再改的，照样要能撤销，但不算这一条改的。
+      const own = group.before === before ? undefined : originals.copies.get(fileId)
+      if (change || !own || !await matches(folder, item.relative, own.fingerprint).catch(() => false)) changed.push(item)
+      if (change) {
+        // 扫描只知道命令期间内容变了，不能排除客户也按了保存。全是命令改出来的那种，
+        // 上次核对以后一直有命令在跑，或者两条命令之间没人动过，就接着算命令的。
+        const untouched = change.source === 'command-diff-scan' && !change.uncertain
+          && ((lastChecked.get(change) ?? 0) > group.at
+            || (start.copy ? sameContent(start.copy.fingerprint, change.after) : change.after === null && !start.existed))
+        await observe(folder, task, change).catch(() => undefined)
+        change.uncertain = !untouched
+        lastChecked.set(change, checkedAt)
+        await discardIfUnchanged(task, change, item.relative)
+        continue
+      }
+      noteRewrite(task, [fileId])
+      // 前面的命令刚建、这一条又删掉的，跟开始前一样，没有东西可列。
+      if (!start.existed && item.operation === 'deleted') continue
+      untracked.push({ ...item, operation: start.existed ? item.operation === 'deleted' ? 'deleted' : 'modified' : 'created' })
+    }
+    // 新建的只要拿走，动过原件的才怕漏：名额不够时先记后一种。
+    let listed = task.changes.filter(({ source }) => source === 'command-diff-scan').length
+    let truncated = false
+    for (const item of [...untracked.filter(({ operation }) => operation !== 'created'), ...untracked.filter(({ operation }) => operation === 'created')]) {
+      const known = task.changes.find((entry) => entry.operation !== null && fileKey(shownPath(entry)) === fileKey(item.relative))
+      if (known) {
+        known.operation = item.operation
+        known.updatedAt = timestamp()
+        continue
+      }
+      if (listed >= maximumCommandItems) {
+        truncated = true
+        continue
+      }
+      const change = await describeCommandChange(folder, item, group, command.by)
+      if (!change) continue
+      lastChecked.set(change, checkedAt)
+      task.changes.push(change)
+      listed += 1
+    }
+    if (!truncated) task.uncheckedCommands -= 1
+    await save(task)
+    await announce(task)
+    return { complete: true, changed, contested, ...(truncated ? { truncated } : {}) }
+  }
+
   const recorder: TaskChangeRecorder = {
     beginTask: (input) => enqueue(async () => {
       const lease = options.getLease()
@@ -1301,7 +1527,17 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       return written
     }),
 
-    beginCommand: async (taskId) => {
+    keepOriginals: async (taskId) => {
+      const task = await enqueue(() => requireTask(taskId))
+      const folder = reopenProjectFolder(task.folder)
+      const startedAt = Date.now()
+      const scan = await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS)
+      // 看文件夹的工夫任务可能已经结束，再留就没人来收了。
+      const { complete, copies, missing } = await enqueue(async () => running.has(keyOf(task)) ? keepOriginals(task, folder, scan, startedAt) : noOriginals)
+      return { complete, kept: copies.size, missing }
+    },
+
+    beginCommand: async (taskId, by) => {
       const task = await enqueue(async () => {
         const found = await requireTask(taskId)
         found.commandCount += 1
@@ -1309,10 +1545,19 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         await save(found)
         return found
       })
+      const folder = reopenProjectFolder(task.folder)
+      const fresh = justKept.get(keyOf(task))
+      const startedAt = Date.now()
+      const recent = fresh && startedAt - fresh.at < justKeptMs ? fresh : null
+      const before = recent?.before ?? await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS)
       const commandRunId = randomUUID()
-      const before = scanFolder(reopenProjectFolder(task.folder), options.scanLimits ?? FOLDER_SCAN_LIMITS)
-      commands.set(commandRunId, { task, before })
-      await before
+      await enqueue(async () => {
+        // 等着的时候别的命令又留过一份，这一份可能已经收走了。
+        const originals = recent && justKept.get(keyOf(task)) === recent ? recent.originals : await keepOriginals(task, folder, before, startedAt)
+        justKept.delete(keyOf(task))
+        const group = runningGroup(task) ?? { before, originals, at: commandClock += 1, earlierChanges: new Set(task.changes.map(({ changeId }) => changeId)), settled: new Map() }
+        commands.set(commandRunId, { task, before, originals, group, by: by ?? { providerId: task.providerId, providerName: task.providerName } })
+      })
       return commandRunId
     },
 
@@ -1320,80 +1565,11 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       const command = commands.get(commandRunId)
       if (!command) throw new Error('没有找到这次命令')
       commands.delete(commandRunId)
-      const { task } = command
-      const before = await command.before
-      const folder = openFolder(task)
-      const after = folder && before.complete ? await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS).catch(() => null) : null
-      if (!folder || !after?.complete) {
-        await invalidateUnchecked(task, await tasksOf(task.owner))
-        await announce(task)
-        return { complete: false, changed: [], contested: [] }
+      try {
+        return await checkCommand(command)
+      } finally {
+        await releaseOriginals(command.task, running.has(keyOf(command.task)))
       }
-      const tracked = new Map<string, StoredChange>()
-      const elsewhere = new Set<string>()
-      const unsettled = new Set<string>()
-      for (const other of (await tasksOf(task.owner)).values()) {
-        const home = other === task ? folder : openFolder(other)
-        if (!home) continue
-        for (const change of other.changes) {
-          if (change.operation !== null || change.status === 'rolled-back') continue
-          for (const relative of [...changePaths(change), ...change.pending?.destination ? [change.pending.destination] : []]) {
-            const key = locationKey(other.folder, relative)
-            if (change.pending !== null) unsettled.add(key)
-            else if (other === task) tracked.set(key, change)
-            else if (await matches(home, relative, expectedAt(change, relative)).catch(() => false)) elsewhere.add(key)
-          }
-        }
-      }
-      const changed: FolderScanChange[] = []
-      const contested: string[] = []
-      for (const item of compareScans(before, after)) {
-        const key = locationKey(task.folder, item.relative)
-        if (unsettled.has(key)) {
-          contested.push(item.relative)
-          continue
-        }
-        if (elsewhere.has(key)) continue
-        const change = tracked.get(key)
-        if (change && await matches(folder, item.relative, expectedAt(change, item.relative)).catch(() => false)) continue
-        changed.push(item)
-        if (change) {
-          // 扫描只知道命令期间内容变了，不能排除客户也按了保存。
-          await observe(folder, task, change).catch(() => undefined)
-          change.uncertain = true
-          await discardIfUnchanged(task, change)
-          continue
-        }
-        noteRewrite(task, [fileKey(item.relative)])
-        const known = task.changes.find((entry) => entry.operation !== null && locationKey(task.folder, shownPath(entry)) === key)
-        if (known) {
-          known.operation = item.operation
-          known.updatedAt = timestamp()
-        } else if (task.changes.filter(({ operation }) => operation !== null).length < maximumCommandItems) {
-          task.changes.push({
-            changeId: randomUUID(),
-            originalPath: item.operation === 'created' ? null : item.relative,
-            currentPath: item.operation === 'deleted' ? null : item.relative,
-            before: null,
-            copy: null,
-            after: null,
-            pending: null,
-            providerId: task.providerId,
-            providerName: task.providerName,
-            source: 'command-diff-scan',
-            operation: item.operation,
-            oversized: false,
-            uncertain: false,
-            supersededBy: null,
-            status: 'active',
-            updatedAt: timestamp(),
-          })
-        }
-      }
-      task.uncheckedCommands -= 1
-      await save(task)
-      await announce(task)
-      return { complete: true, changed, contested }
     }),
 
     recordExternal: (taskId, item) => enqueue(async () => {
@@ -1419,6 +1595,8 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       task.status = status
       task.interruptionReason = status === 'interrupted' ? reason ?? 'stopped-by-customer' : null
       running.delete(keyOf(task))
+      justKept.delete(keyOf(task))
+      await releaseOriginals(task, false)
       await save(task)
       await announce(task)
     }),
@@ -1523,7 +1701,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         targets = items.filter(({ fileChangeId }) => wanted.has(fileChangeId))
       }
       const rollbackableFiles = targets.filter(({ canRollback }) => canRollback)
-      if (rollbackableFiles.length === 0) return refuse('NOTHING_TO_ROLLBACK', '没有可以撤销的文件。')
+      if (rollbackableFiles.length === 0) return refuse('NOTHING_TO_ROLLBACK', describeNothingToRollBack(targets))
       const customerModifiedFiles = rollbackableFiles.filter(({ modifiedByCustomerAfterTask }) => modifiedByCustomerAfterTask)
       const cascadedLaterAiFiles = rollbackableFiles.filter(({ subsequentAiEdits }) => subsequentAiEdits.length > 0)
       const recycleBinFiles = rollbackableFiles.filter(({ operation }) => operation === 'created')

@@ -64,7 +64,7 @@ export const TASK_ROLLBACK_BLOCK_REASONS = [
 
 export type TaskRollbackBlockReason = (typeof TASK_ROLLBACK_BLOCK_REASONS)[number]
 
-export const TASK_ROLLBACK_COMMAND_UNTRACKED_NOTICE = '这几处由命令改动，退不回来' as const
+export const TASK_ROLLBACK_COMMAND_UNTRACKED_NOTICE = '这几处由命令改动，无法撤销' as const
 export const TASK_ROLLBACK_OVERSIZED_NOTICE = '这个文件太大，改了退不回来' as const
 
 export type TaskRollbackErrorCode =

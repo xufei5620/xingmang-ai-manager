@@ -41,6 +41,9 @@ export interface AppCenterWorks {
   readonly recent: ReadonlyArray<AppCenterWorkOption>
   /** 最近作品没读出来，跟“一个都没有”分开写。 */
   readonly recentUnavailable?: boolean
+  readonly metadataUnavailable?: true
+  /** 只有确定记录损坏时才有，只能用在这次读到的作品上。 */
+  readonly metadataRecoveryId?: string
 }
 
 export interface WorkHistoryProps {
@@ -69,6 +72,8 @@ export interface AppCenterPageProps {
   onReloadApps(): void
   /** 不给就没有「重新读取」：这一块没起来，重读也没用。 */
   onReloadWorks?(): void
+  /** 客户已经确认过可能重新看到删掉的作品。 */
+  onRecoverMetadata?(recoveryId: string): MaybePromise<HostActionResult>
   onOpenApp(appId: AppCenterAppId): void
   /** 打开多 AI 分工。没接通时不给，就没有那张卡片。 */
   onOpenTeamwork?(): void

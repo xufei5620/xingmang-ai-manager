@@ -4,12 +4,12 @@ import type { NewApiAccountKey } from '../../new-api-client'
 import { KeyQuotaReadError } from '../../relay-backend'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import { accessDomain } from '../../ui-bridge/domains/access'
-import { inspectXingmangAiSkillKeyIds } from '../../xingmang-ai-skill'
+import { inspectXingmangAiSkillKeyIds, readInstalledXingmangAiSkillKeyIds } from '../../xingmang-ai-skill'
 import { createAccessRuntime, readMaskedTail } from './access'
 import type { UiDomainEnvironment } from './types'
 
 vi.mock('electron', () => ({ clipboard: {} }))
-vi.mock('../../xingmang-ai-skill', () => ({ inspectXingmangAiSkillKeyIds: vi.fn() }))
+vi.mock('../../xingmang-ai-skill', () => ({ inspectXingmangAiSkillKeyIds: vi.fn(), readInstalledXingmangAiSkillKeyIds: vi.fn() }))
 
 const content = 'sk-example-full-content-7f2a'
 
@@ -33,7 +33,7 @@ function createFixture({ keys = [accountKey()], cached = [] as unknown[], backen
     listUsableGroups: vi.fn(async () => [{ name: 'default', description: ' 全部模型 ', ratio: 1 }, { name: 'media', description: '', ratio: 1 }]),
     createKey: vi.fn(async ({ name }: { name: string }) => { listed.unshift(accountKey({ id: 99, name, maskedKey: 'sk-new0****k3d8', usedQuota: 0 })) }),
     enableKey: vi.fn(async () => undefined),
-    revokeKey: vi.fn(async () => undefined),
+    revokeKey: vi.fn(async (_id: number) => undefined),
     revealKey: vi.fn(async () => content),
     ...backend,
   }
@@ -45,6 +45,7 @@ function createFixture({ keys = [accountKey()], cached = [] as unknown[], backen
     remove: vi.fn(async () => undefined),
   }
   const inspectSkill = vi.mocked(inspectXingmangAiSkillKeyIds).mockReset().mockResolvedValue([])
+  const installedSkill = vi.mocked(readInstalledXingmangAiSkillKeyIds).mockReset().mockResolvedValue([])
   const keyReplacements = { set: vi.fn(async () => undefined), remove: vi.fn(async () => undefined) }
   const chatKeyStore = { read: vi.fn(async (): Promise<unknown[]> => []), removeByKeyId: vi.fn(async () => undefined) }
   const readStoredConfig = vi.fn(() => ({ officialProviders: [] as string[], antigravityOfficial: false }))
@@ -78,7 +79,7 @@ function createFixture({ keys = [accountKey()], cached = [] as unknown[], backen
   const runtime = createAccessRuntime(environment, { writeText, now: () => (clock += 400) })!
   const events = vi.fn()
   runtime.service.subscribe(events)
-  return { ...runtime, client, managedCliKeys, keyReplacements, chatKeyStore, readStoredConfig, updateStoredConfig, revealApiKey, inspectForWorkbench, inspectSkill, getConfig, sensitiveClipboard, fetchAvailableModels, exception, writeText, events, switchAway() { current = false } }
+  return { ...runtime, client, managedCliKeys, keyReplacements, chatKeyStore, readStoredConfig, updateStoredConfig, revealApiKey, inspectForWorkbench, inspectSkill, installedSkill, getConfig, sensitiveClipboard, fetchAvailableModels, exception, writeText, events, switchAway() { current = false } }
 }
 
 describe('access domain', () => {
@@ -537,6 +538,37 @@ describe('access domain', () => {
     unreadable.managedCliKeys.read.mockRejectedValue(new Error('damaged'))
     await expect(unreadable.service.remove({ entryId: '11' })).resolves.toMatchObject({ ok: false, error: { code: 'REFUSED' } })
     expect(unreadable.client.revokeKey).not.toHaveBeenCalled()
+  })
+
+  it.each(['solov', 'solov-api'])('rechecks the installed drawing skill on %s right before a removal', async (site) => {
+    const f = createFixture({ keys: [accountKey(), accountKey({ id: 12 })], backend: { getActiveSiteId: () => site } })
+    f.installedSkill.mockResolvedValue([11])
+    const result = await f.service.remove({ entryId: '11' })
+    expect(result).toMatchObject({ ok: false, error: { code: 'REFUSED', customerMessage: '画图技能 正在使用该 API Key，无法删除' } })
+    expect(f.installedSkill).toHaveBeenCalledExactlyOnceWith('fixture-home', site)
+    expect(f.client.revokeKey).not.toHaveBeenCalled()
+    expect(f.managedCliKeys.remove).not.toHaveBeenCalled()
+    expect(f.chatKeyStore.removeByKeyId).not.toHaveBeenCalled()
+    expect(f.events).not.toHaveBeenCalled()
+    await expect(f.service.remove({ entryId: '12' })).resolves.toMatchObject({ ok: true })
+    f.installedSkill.mockResolvedValue([])
+    await expect(f.service.remove({ entryId: '11' })).resolves.toMatchObject({ ok: true })
+    expect(f.client.revokeKey.mock.calls).toEqual([[12], [11]])
+    expect(f.client.revealKey).not.toHaveBeenCalled()
+  })
+
+  it('does not revoke or clean up after a failed skill check or an account switch during it', async () => {
+    const f = createFixture()
+    f.installedSkill.mockRejectedValueOnce(new Error(content))
+    const failed = await f.service.remove({ entryId: '11' })
+    expect(failed).toMatchObject({ ok: false, error: { code: 'REFUSED', customerMessage: expect.stringContaining('暂未删除') } })
+    expect(JSON.stringify(failed)).not.toContain(content)
+    f.installedSkill.mockImplementationOnce(async () => { f.switchAway(); return [] })
+    await expect(f.service.remove({ entryId: '11' })).resolves.toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
+    expect(f.client.revokeKey).not.toHaveBeenCalled()
+    expect(f.managedCliKeys.remove).not.toHaveBeenCalled()
+    expect(f.chatKeyStore.removeByKeyId).not.toHaveBeenCalled()
+    expect(f.events).not.toHaveBeenCalled()
   })
 
   it('deletes one no tool is using and forgets the local copies, but not after the account changed', async () => {

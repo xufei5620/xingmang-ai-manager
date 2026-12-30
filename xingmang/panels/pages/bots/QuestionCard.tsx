@@ -1,13 +1,15 @@
 import type { ChatQuestionPromptRequest } from '../../../core/chat-contract'
-import { useId, useRef, useState, type KeyboardEvent } from 'react'
+import { useId, useRef, type KeyboardEvent } from 'react'
 import { classNames } from '../../ui/class-names'
 import { Button, Switch } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
+import { createQuestionDraftStore, type QuestionDraftId } from '../shared/question-drafts'
 import { ActionButton, usePending } from './ActionButton'
 import { limits } from './bot-state'
-import { buildAnswer, chooseOption, createQuestionState, describeNote, findNextQuestion, hasAnswer, skipQuestion, typeAnswer, type QuestionAnswer, type QuestionState } from './question-state'
+import { buildAnswer, chooseOption, createQuestionState, describeNote, findNextQuestion, hasAnswer, keepBotProgress, skipQuestion, typeAnswer, type QuestionAnswer, type QuestionState } from './question-state'
 
 interface QuestionCardProps {
+  draftId?: QuestionDraftId
   request: ChatQuestionPromptRequest
   /** 星芒重新打开以后还没答的，按钮写“回答并继续”。 */
   restored: boolean
@@ -16,13 +18,15 @@ interface QuestionCardProps {
   onStop(): unknown
 }
 
+const { useQuestionDraft } = createQuestionDraftStore(keepBotProgress)
+
 /** 没人看着时 AI 停下来问的那一题。没答就是没答，不替客户选。 */
-export function QuestionCard({ request, restored, initialState, onAnswer, onStop }: QuestionCardProps) {
-  const [state, setState] = useState(initialState ?? createQuestionState)
+export function QuestionCard({ draftId, request, restored, initialState, onAnswer, onStop }: QuestionCardProps) {
+  const { questions } = request
+  const [state, setState, discard] = useQuestionDraft(draftId, questions, initialState ?? createQuestionState())
   const [pending, run] = usePending()
   const titleId = useId()
   const card = useRef<HTMLDivElement>(null)
-  const { questions } = request
   const item = questions[state.index]
   if (!item) return null
   const typed = state.typed[item.id] ?? ''
@@ -33,9 +37,13 @@ export function QuestionCard({ request, restored, initialState, onAnswer, onStop
   const canRemember = questions.length === 1 && !item.secretInput
   const mark = classNames('bots-question-mark', item.multiSelect && 'square')
 
+  async function finish(result: unknown) {
+    if (await result !== false) discard()
+  }
+
   function advance(after: QuestionState) {
     const index = findNextQuestion(after, questions)
-    if (index === null) run(() => onAnswer(buildAnswer(after, request)))
+    if (index === null) run(() => finish(onAnswer(buildAnswer(after, request))))
     else setState({ ...after, index })
   }
 
@@ -114,7 +122,7 @@ export function QuestionCard({ request, restored, initialState, onAnswer, onStop
         </label>
       )}
       <div className="bots-question-actions">
-        <ActionButton variant="quiet" onAction={onStop}><i className="bots-stop-mark" />停止</ActionButton>
+        <ActionButton variant="quiet" onAction={() => finish(onStop())}><i className="bots-stop-mark" />停止</ActionButton>
         <span className="xm-spacer" />
         {canRemember && (
           <span className="bots-question-remember">

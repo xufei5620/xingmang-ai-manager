@@ -58,7 +58,7 @@ export function UndoDialog({ changes, providers, trashName = '回收站', onUndo
       <h2>撤销本次修改</h2>
       {available.length > 0 && (
         <div className="teamwork-card teamwork-undo-list">
-          {available.map(({ id, name, icon, kind, providerId, editedByCustomer, editedLater }) => {
+          {available.map(({ id, name, icon, kind, providerId, editedByCustomer, editedLater, byCommand }) => {
             const checked = selected.includes(id)
             return (
               <button key={id} type="button" role="checkbox" aria-checked={checked} onClick={() => toggle(id)}>
@@ -67,6 +67,7 @@ export function UndoDialog({ changes, providers, trashName = '回收站', onUndo
                 <span className="teamwork-fill">
                   <b title={name}>{name}</b>
                   {editedByCustomer && <small>完成后您修改过此文件</small>}
+                  {byCommand && !editedByCustomer && <small>运行命令期间改动</small>}
                   {editedLater && <small>此后的任务也修改过此文件，会一并撤销</small>}
                 </span>
                 <span className="teamwork-file-provider">{findProvider(providers, providerId)?.name}</span>

@@ -8,6 +8,7 @@ import { disposeStagedDarwinCliRecords } from './darwin-cli-staging'
 import { DarwinCliProvenanceError } from './macos-code-signing'
 import type { DarwinCodexStandaloneSelection } from './macos-codex'
 import {
+  canVerifyRemainingCli,
   classifyCliInstallDisplaySource,
   cliLaunchArgv,
   createNpmGlobalRootLookup,
@@ -174,6 +175,24 @@ afterEach(async () => {
 })
 
 describe('CLI installation resolution', () => {
+  it('rechecks a Windows CLI from a full scan even when only the status survived the uninstall window', async () => {
+    const prefix = temporaryDirectory()
+    const command = write(path.join(prefix, 'codex.cmd'), '@node "%~dp0node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n')
+    const directory = npmPackage(prefix, '@openai/codex', 'codex')
+    const status = {
+      installed: true, installSource: 'npm' as const, path: command, installDirectory: directory, version: '1.2.3',
+    }
+    await expect(canVerifyRemainingCli('codex', status, 'win32')).resolves.toBe(true)
+    await expect(canVerifyRemainingCli('codex', { ...status, version: '1.2.4' }, 'win32')).resolves.toBe(false)
+    await expect(canVerifyRemainingCli('codex', { ...status, path: null }, 'win32')).resolves.toBe(false)
+    await expect(canVerifyRemainingCli('codex', { ...status, detectionFailed: true }, 'win32')).resolves.toBe(false)
+    await expect(canVerifyRemainingCli('codex', {
+      ...status, installSource: 'path', installDirectory: prefix, version: null,
+    }, 'win32')).resolves.toBe(false)
+    fs.unlinkSync(path.join(directory, 'bin', 'codex.js'))
+    await expect(canVerifyRemainingCli('codex', status, 'win32')).resolves.toBe(false)
+  })
+
   it('only enables automatic npm uninstall for the managed prefix', () => {
     const installation = {
       commandPath: 'C:\\Users\\tester\\AppData\\Roaming\\npm\\codex.cmd',
@@ -191,7 +210,7 @@ describe('CLI installation resolution', () => {
       available: true,
       delegated: true,
       reason: '当前为用户级或非托管 npm 安装，将以普通用户权限打开窗口执行卸载',
-      manualCommand: 'npm.cmd uninstall -g @openai/codex',
+      manualCommand: "npm.cmd uninstall -g '--prefix=C:\\Users\\tester\\AppData\\Roaming\\npm' --ignore-scripts --no-audit --no-fund @openai/codex",
     })
 
     expect(cliUninstallCapability('codex', {
@@ -217,7 +236,28 @@ describe('CLI installation resolution', () => {
     expect(cliUninstallCapability('codex', installation, {
       managedNpmPrefix: '/Users/tester/Library/Application Support/XingMang/npm',
       platform: 'darwin',
-    }).manualCommand).toBe('npm uninstall -g @openai/codex')
+    }).manualCommand).toBe("npm uninstall -g '--prefix=/Users/tester/.npm-global' --ignore-scripts --no-audit --no-fund @openai/codex")
+  })
+
+  it('limits even the PowerShell fallback to the selected prefix and refuses ambiguous npm targets', () => {
+    const prefix = "D:\\用户\\O’Brien\\工具 目录"
+    const packageRoot = path.win32.join(prefix, 'node_modules', '@openai', 'codex')
+    const installation = {
+      commandPath: path.win32.join(prefix, 'codex.cmd'),
+      installDirectory: packageRoot, packageRoot, npmPrefix: prefix, source: 'npm' as const,
+    }
+    const options = { platform: 'win32' as const, windowsExecutionMode: 'trusted-only' as const }
+    expect(cliUninstallCapability('codex', installation, options)).toMatchObject({
+      available: true, delegated: true,
+      manualCommand: "npm.cmd uninstall -g '--prefix=D:\\用户\\O’’Brien\\工具 目录' --ignore-scripts --no-audit --no-fund @openai/codex",
+    })
+    for (const changed of [
+      { npmPrefix: 'C:\\other' }, { npmPrefix: null }, { packageRoot: null },
+      { packageRoot: path.win32.join(prefix, 'node_modules', '@anthropic-ai', 'claude-code') },
+    ]) {
+      expect(cliUninstallCapability('codex', { ...installation, ...changed }, options))
+        .toMatchObject({ available: false, manualCommand: null })
+    }
   })
 
   it('allows uninstalling a user-level npm install when the app is not elevated', () => {

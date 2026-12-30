@@ -1,6 +1,6 @@
 // AI 智能体页在主进程这一半：看工具装没装，装、更新、卸载、打开、换账号来源和型号。
 // 活都在后台做，界面关了、换页了照样做完；真正动手的都是现成的服务，排队、备份、退回也在那边。
-import type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravitySourceSwitchResult, AntigravityStatus } from '../antigravity-service'
+import { antigravityLaunchFingerprint, type AntigravityDesktopLaunchResult, type AntigravityInstallResult, type AntigravitySourceSwitchResult, type AntigravityStatus } from '../antigravity-service'
 import { AccountSourceRollbackError, restartHint, type AccountSourceSwitchResult, type AccountSourceTarget } from '../account-source-switch'
 import type { AccountToolSetup } from '../account-tool-setup-service'
 import { configRepairAttention, configRepairIssue } from '../account-tool-setup-plan'
@@ -22,8 +22,9 @@ import { redactSecretPatterns } from '../redaction-patterns'
 import { isKeyGroupRejectionMessage, modelProbeFailurePrefix, relayQuotaFailureInMessage, type RelayQuotaFailure } from '../relay-quota-failure'
 import { describeRunningTools, offersCodexDesktopRestart, type RunningToolsReport } from '../running-tools'
 import type { RuntimeLogStore } from '../runtime-log'
-import type { CliLaunchResult, RendererMessageTarget, SystemSnapshot, ToolUninstallResult } from '../system-service'
+import type { CliLaunchResult, CliUninstallDetails, RendererMessageTarget, SystemSnapshot, ToolUninstallResult } from '../system-service'
 import type { ToolInstallBoard, ToolInstallRun } from '../tool-install-board'
+import { canVerifyRemainingCli } from '../tool-installation'
 import { uiPageNames } from '../ui-page-names'
 import type { UiAccountLease, UiResult, UiUnsubscribe } from '../ui-bridge/core/common'
 import type { InstallFailureObserver } from '../usage-stats'
@@ -51,6 +52,7 @@ import {
   cliUpdateTarget,
   configProvider,
   currentSource,
+  describeLocation,
   detectedStatus,
   installDirectory,
   mayUseAnotherAccount,
@@ -73,7 +75,7 @@ export interface AgentsServiceDependencies {
   /** 客户在 WorkBuddy 里自己加的型号名，读不出来就抛错。 */
   readWorkBuddyOwnModels(): Promise<readonly string[]>
   confirmAnotherAccount(toolName: string): Promise<'replace' | 'keep' | 'cancel'>
-  readonly operations: Pick<HostOperations, 'run' | 'assertInstallAccount' | 'launchProject' | 'confirmNewLaunchWorkspace'>
+  readonly operations: Pick<HostOperations, 'run' | 'assertInstallAccount' | 'launchProject' | 'confirmNewLaunchWorkspace' | 'imageSkill'>
   resolveConversationWorkspace?(conversationId: string, providerId: 'codex' | 'claude' | 'dsh'): Promise<string | null>
   readonly deepSeekDesktop?: DeepSeekDesktop
   /** verify：排队等前面的装完以后、真交给终端以前，再核对一次文件夹还是这段对话的。 */
@@ -122,18 +124,19 @@ export interface AgentsService extends AgentsDomainService {
   accountChanged(userChanged: boolean): void
   /** 登录、切换做完以后重新看一遍；配置和官方账号都跟着人走。 */
   accountSettled(): void
+  imageSkillChanged(): void
   activeCount(): number
   /** 其中换账号就跟着停的几项。 */
   accountBoundCount(): number
   dispose(): void
 }
 
-type FactPart = 'system' | 'externals' | 'antigravity' | 'harness' | 'deepSeekDesktop' | 'config'
+type FactPart = 'system' | 'externals' | 'antigravity' | 'harness' | 'deepSeekDesktop' | 'config' | 'imageSkillAccount'
 type AgentActionResult = UiResult<AgentsAccepted, AgentsErrorCode>
 type ActiveAccount = NonNullable<ReturnType<AgentsServiceDependencies['captureAccount']>>
 
-const allParts: readonly FactPart[] = ['system', 'externals', 'antigravity', 'harness', 'deepSeekDesktop', 'config']
-const accountParts: readonly FactPart[] = ['externals', 'antigravity', 'config']
+const allParts: readonly FactPart[] = ['system', 'externals', 'antigravity', 'harness', 'deepSeekDesktop', 'config', 'imageSkillAccount']
+const accountParts: readonly FactPart[] = ['externals', 'antigravity', 'config', 'imageSkillAccount']
 /** 这么久没看过，再进这一页时重新看一遍。 */
 const factsExpireMs = 5 * 60_000
 const unreadableConfigMessage = '未能读取工具配置，请检查文件权限后重试。'
@@ -144,17 +147,24 @@ function changeKey(id: AgentToolId): string {
   return configProvider(id) ?? agentTools[id].target.kind
 }
 
-function withoutCli(system: NonNullable<AgentToolFacts['system']>, provider: ActiveProviderId): NonNullable<AgentToolFacts['system']> {
+function withoutCli(system: NonNullable<AgentToolFacts['system']>, provider: ActiveProviderId, detectionFailed = false): NonNullable<AgentToolFacts['system']> {
   return {
     ...system,
     clis: {
       ...system.clis,
       [provider]: {
         installed: false, version: null, path: null, installDirectory: null, latestVersion: null, updateAvailable: false,
+        ...(detectionFailed && { detectionFailed }),
         uninstall: { available: false, reason: null, manualCommand: null },
       },
     },
   }
+}
+
+function describeRemoval(id: AgentToolId, result: CliUninstallDetails): string {
+  const removed = result.removedDirectory ? `已卸载「${result.removedDirectory}」中的 ${agentTools[id].name}` : '已卸载选中的这一份'
+  if (result.remainingUnknown) return `${removed}，未能确认其他安装，请重新检测。`
+  return result.remainingDirectory ? `${removed}，已保留另一份「${result.remainingDirectory}」。` : ''
 }
 
 const accepted: UiResult<AgentsAccepted, never> = { ok: true, data: { accepted: true } }
@@ -246,6 +256,7 @@ interface LaunchSuccess {
 
 interface LaunchAccountDecision {
   hint: string
+  keptFingerprint?: string
   choice?: 'keep' | 'replace'
 }
 
@@ -293,6 +304,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   const connectAfterLogin = new Set<ExternalClientStatus['tool']>()
   const connectAttempts = new Set<string>()
   let facts: AgentToolFacts = { officialProviders: [] }
+  let switchingImageSkill = false
   let desktopScan: ReturnType<DeepSeekDesktop['inspect']> | undefined
   let refreshedAt: number | null = null
   /** 正在看的那一遍，和排在它后面、还没开始的那一遍。 */
@@ -304,11 +316,27 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   let disposed = false
   // 检测串行执行。交给另窗时启动的检测可能晚回来，不能拿它覆盖后来已确认卸掉的那一家。
   const removedDuringScan = new Set<ActiveProviderId>()
+  // 卸载后只看见命令入口，不代表还有第二份程序。普通扫描也不能把它改回「已安装」。
+  const unverifiedAfterRemoval = new Set<ActiveProviderId>()
   const delegated = createDelegatedUninstallChecks(deps.system.cliInstalled, (provider) => {
     removedDuringScan.add(provider)
     if (facts.system) facts = { ...facts, system: withoutCli(facts.system, provider) }
     publishChange()
-  }, now)
+  }, now, (provider) => {
+    notify(provider, 'problem', `未能确认 ${agentTools[provider].name} 是否已卸载。请查看卸载窗口并重新检测，仍有问题请联系客服。`)
+  }, async (provider, directory, isCurrent) => {
+    // 选中的目录已经没有了，按名称仍能找到工具，不能把另一份也报成已卸载。
+    unverifiedAfterRemoval.add(provider)
+    await refresh(['system'], true)
+    if (!isCurrent()) return
+    const remaining = facts.system?.clis[provider]?.installDirectory
+    const before = describeLocation(directory, deps.homeDirectory, deps.platform)
+    const after = remaining && describeLocation(remaining, deps.homeDirectory, deps.platform)
+    const verified = before && after && before !== after
+    notify(provider, verified ? 'success' : 'problem', describeRemoval(provider, {
+      removedDirectory: before ?? undefined, remainingDirectory: after ?? undefined, remainingUnknown: !verified,
+    }))
+  })
 
   /** 首页正在装的这一页也照样显示，两边说的是同一次安装。 */
   function operations(): AgentOperations {
@@ -335,7 +363,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       const state = deps.installs?.preparing(id)
       return state ? [[id, state] as const] : []
     }))
-    return buildAgentsSnapshot(facts, { operations: operations(), interrupted, preparing, needsRestart, homeDirectory: deps.homeDirectory, platform: deps.platform, accountLabel })
+    const shown = switchingImageSkill ? { ...facts, imageSkillAccount: 'switching' as const } : facts
+    return buildAgentsSnapshot(shown, { operations: operations(), interrupted, preparing, needsRestart, homeDirectory: deps.homeDirectory, platform: deps.platform, accountLabel })
   }
 
   function emit(build: (sessionRevision: number) => AgentsDomainEvent): void {
@@ -373,6 +402,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         return { system: await deps.system.scan(force) }
       case 'externals': return { externals: await deps.operations.run('external-clients:scan', [force], silent) as ExternalClientStatus[] }
       case 'antigravity': return { antigravity: await deps.operations.run('antigravity:inspect', [], silent) as AntigravityStatus }
+      case 'imageSkillAccount': return { imageSkillAccount: await deps.operations.imageSkill?.inspect() }
       case 'harness': return { harness: await deps.system.harness.inspect() }
       case 'deepSeekDesktop': {
         desktopScan = deps.deepSeekDesktop?.inspect()
@@ -392,6 +422,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   async function loadParts(parts: readonly FactPart[], force: boolean): Promise<void> {
     const account = deps.captureAccount()
     await Promise.all(parts.map(async (part) => {
+      // 只有卸载以后才开始的现场检测能确认另一份。上一次检测即使晚回来也不算。
+      const verifying = part === 'system' && force ? new Set(unverifiedAfterRemoval) : null
       let loaded: Partial<AgentToolFacts>
       try {
         loaded = await load(part, force)
@@ -406,6 +438,15 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       if (part === 'config' && loaded.config && deps.platform === 'darwin' && !changing.has('codex')) void inspectMacCodexSettings()
       if (part === 'system' && loaded.system) {
         let system = loaded.system
+        for (const provider of unverifiedAfterRemoval) {
+          const status = system.clis[provider]
+          if (verifying?.has(provider) && status && !status.detectionFailed
+            && (!status.installed || await canVerifyRemainingCli(provider, status, deps.platform))) {
+            unverifiedAfterRemoval.delete(provider)
+          } else {
+            system = withoutCli(system, provider, true)
+          }
+        }
         for (const provider of removedDuringScan) system = withoutCli(system, provider)
         loaded = { system }
       }
@@ -415,7 +456,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       for (const id of AGENT_TOOL_IDS) {
         const { kind } = detectedStatus(id, facts)
         const { target } = agentTools[id]
-        if (part === 'system' && kind === 'not-installed' && target.kind === 'cli') delegated.stop(target.provider)
+        if (part === 'system' && kind === 'not-installed' && target.kind === 'cli') delegated.observedMissing(target.provider)
         if (kind !== 'installed') continue
         const failedAtHome = deps.installs?.failure(id, 'home')
         deps.installs?.forget(id)
@@ -492,7 +533,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   function begin(
     id: AgentToolId,
     task: AgentToolProgress['task'],
-    work: (changed: () => void, signal: AbortSignal) => Promise<void | 'delegated'>,
+    work: (changed: () => void, signal: AbortSignal) => Promise<void | 'delegated' | 'removed'>,
     isCurrent: () => boolean = () => true,
   ): void {
     const { target } = agentTools[id]
@@ -511,13 +552,13 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     publishChange()
     void (async () => {
       let done = false
-      let handedOff = false
+      let outcome: void | 'delegated' | 'removed' = undefined
       let look = null as Promise<void> | null
       let failure: AgentToolFailure | undefined
       try {
-        handedOff = await work(() => { look = lookAfterChange(id) }, controller.signal) === 'delegated'
+        outcome = await work(() => { look = lookAfterChange(id) }, controller.signal)
         done = true
-        if (task !== 'uninstall' && isCurrent()) deps.onInstallFinished?.({ name: agentTools[id].name, task, succeeded: true })
+        if (task !== 'uninstall' && !outcome && isCurrent()) deps.onInstallFinished?.({ name: agentTools[id].name, task, succeeded: true })
       } catch (error) {
         const cancelled = !isCurrent() || isInstallCancelledError(error) || aborts.get(id)?.signal.aborted === true
         // 卡片上写着「原因已写入运行日志」，这里就得真的写进去；日志那一层会脱敏。
@@ -549,7 +590,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       else publishChange()
       try {
         // 另窗卸载这时只开了窗口。现在再扫一遍既看不到结果，还会挡住回到主窗口时的只读检测。
-        if (!handedOff) await (done ? look ?? lookAfterChange(id) : refresh(partsFor(id)))
+        if (outcome === 'removed') await refresh(['system'], true)
+        else if (outcome !== 'delegated') await (done ? look ?? lookAfterChange(id) : refresh(partsFor(id)))
       } finally {
         if (done) tasks.delete(id)
         publishChange()
@@ -635,8 +677,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     }
   }
 
-  /** 装好了、还有一件没做完的事要说，就把那句话交回去。 */
-  async function runInstaller(id: AgentToolId, task: 'install' | 'update', progress: RendererMessageTarget, signal: AbortSignal): Promise<string | undefined> {
+  /** 装好后还有提示时交回那句话。只卸了选中那份、不能继续装时，交回实际卸载结果。 */
+  async function runInstaller(id: AgentToolId, task: 'install' | 'update', progress: RendererMessageTarget, signal: AbortSignal, targetId?: string): Promise<string | ToolUninstallResult | undefined> {
     const { target } = agentTools[id]
     // Mac 上换掉装着的那一份要说明是更新；Windows 上装和更新是同一件事。
     const desktopRequest = task === 'update' && deps.platform === 'darwin' ? [{ update: true, closeRunning: false }] : []
@@ -646,8 +688,13 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         const update = task === 'update' && status ? cliUpdateTarget(target.provider, status) : null
         // 官方安装器装的那份先卸掉，不在它旁边另装一份。
         if (update && status && replacesNativeInstall(target.provider, status)) {
-          const removed = await deps.operations.run('cli:uninstall', [target.provider, { reinstall: true }], progress) as ToolUninstallResult
-          if (removed.outcome === 'manual-required') throw new Error('现有的版本未能自动移除，本次未更新。请联系客服。')
+          if (!targetId || targetId !== status.uninstall.targetId) throw new Error('请重新检测并确认要更新的安装位置。')
+          const removed = await deps.operations.run('cli:uninstall', [target.provider, { reinstall: true, targetId }], progress) as ToolUninstallResult
+          if (removed.remainingDirectory || removed.remainingUnknown) {
+            if (removed.remainingUnknown) unverifiedAfterRemoval.add(target.provider)
+            return removed
+          }
+          if (removed.outcome !== 'uninstalled') throw new Error('未能确认原来的版本已移除，本次未更新。请重新检测。')
         }
         await deps.operations.run('cli:install', update?.version ? [target.provider, update.version] : [target.provider], progress)
         return
@@ -667,7 +714,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     }
   }
 
-  function startInstall(id: AgentToolId, task: 'install' | 'update'): void {
+  function startInstall(id: AgentToolId, task: 'install' | 'update', targetId?: string): void {
     const account = deps.captureAccount()
     begin(id, task, async (changed, signal) => {
       const { target } = agentTools[id]
@@ -690,8 +737,14 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           aborts.delete(id)
         })
       }
-      const installing = runInstaller(id, task, progress, signal)
+      const installing = runInstaller(id, task, progress, signal, targetId)
       const unfinished = await (checksInHandler ? raceAbort(installing, checking.signal) : installing)
+      if (typeof unfinished === 'object') {
+        // 换装到此结束。另一份有自己的版本和管理入口，不能让上一份的「重试」盖住它。
+        const manual = unfinished.outcome === 'manual-required' ? '还有文件需要处理。' + customerSentence(unfinished.manualHelp.reason, '请联系客服协助处理。') : ''
+        if (account?.isCurrent()) notify(id, unfinished.remainingUnknown || manual ? 'problem' : 'success', describeRemoval(id, unfinished) + manual)
+        return 'removed' as const
+      }
       if (unfinished) {
         notify(id, 'problem', unfinished)
         return
@@ -803,6 +856,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   /** 选文件夹、弹确认框或读取模型期间，客户都可能手工改过配置。这里不使用卡片的旧快照。 */
   async function readSource(id: AgentToolId): Promise<AgentToolFacts> {
     const { target } = agentTools[id]
+    if (target.kind === 'antigravity') {
+      const { antigravity } = await load('antigravity', false)
+      if (!antigravity) throw new Error('未能确认 Antigravity 的账号来源。')
+      return { antigravity, officialProviders: [] }
+    }
     if (target.kind === 'external') {
       const status = await deps.inspectExternalClient(target.tool)
       return { externals: [status], officialProviders: [] }
@@ -825,14 +883,16 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       return reading?.effectiveFingerprint ?? reading?.fingerprint
     }
     const { target } = agentTools[id]
+    if (target.kind === 'antigravity' && current.antigravity) return antigravityLaunchFingerprint(current.antigravity)
     if (target.kind !== 'external') return
     const status = current.externals?.find(entry => entry.tool === target.tool)
     return status && externalLaunchFingerprint(status)
   }
 
   async function forgetLaunchChoice(id: AgentToolId, account: ActiveAccount): Promise<void> {
-    // Codex 的两个入口分开问，但换来源改的是同一份配置。
-    const tools: AgentToolId[] = configProvider(id) === 'codex' ? ['codex', 'codex-desktop'] : [id]
+    // 两个入口分开问，但换来源改的是同一份配置。
+    const tools: AgentToolId[] = configProvider(id) === 'codex' ? ['codex', 'codex-desktop']
+      : agentTools[id].target.kind === 'antigravity' ? ['antigravity', 'antigravity-desktop'] : [id]
     await Promise.all(tools.map(tool => launchAccountChoice(deps.launchChoiceDirectory, account.lease, tool).forget()))
   }
 
@@ -846,7 +906,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       return result === null ? null : sourceMessage(provider, source, result)
     }
     if (target.kind === 'antigravity') {
-      return await deps.operations.run('antigravity:switch-source', [source], silent) as AntigravitySourceSwitchResult
+      return await deps.operations.run('antigravity:switch-source', guard ? [source, true] : [source], silent) as AntigravitySourceSwitchResult
     }
     if (target.kind !== 'external') throw new Error('这个工具不能切换账号')
     const previous = current.externals?.find(({ tool }) => tool === target.tool)
@@ -893,7 +953,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     if (!account.isCurrent()) return
     const result = await work(account)
     // 确认框点了取消的什么都没改，原来答应过的照旧算数。
-    if (result !== null && (provider || agentTools[id].target.kind === 'external')) await forgetLaunchChoice(id, account)
+    if (result !== null && (provider || agentTools[id].target.kind === 'external' || agentTools[id].target.kind === 'antigravity')) await forgetLaunchChoice(id, account)
     if (!account.isCurrent()) return
     if (result === null) {
       // 取消时仍需刷新，弹框前客户可能刚在别处切到了 DeepSeek。
@@ -1091,6 +1151,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   }
 
   function openingConfig(id: AgentToolId): boolean {
+    if (agentTools[id].target.kind === 'antigravity') return opening.has('antigravity') || opening.has('antigravity-desktop')
     const provider = configProvider(id)
     return opening.has(id) || (provider === 'codex' && (opening.has('codex') || opening.has('codex-desktop')))
   }
@@ -1104,6 +1165,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       if (usesAnotherAccount(id, facts) || !provider) throw new Error('未能确认账号来源，请重新检测后再打开。')
       return { hint: '。未能确认账号来源，请在「…」（管理）中核对' }
     }
+    if (current.antigravity?.accountUnverified) throw new Error('未能确认 Antigravity 使用的账号，请重新检测后再打开。')
     if (!usesAnotherAccount(id, current)) {
       if (currentSource(id, current) !== null) await forgetLaunchChoice(id, account)
       if (needsRestart.has(id) && current.externals?.[0]) {
@@ -1126,14 +1188,14 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       const latest = await requireOtherAccount(id, account)
       if (!fingerprint) throw new Error('未能核实工具当前使用的账号，请重新检测后再打开。')
       if (fingerprint !== launchFingerprint(id, latest)) throw new Error(changedSourceMessage)
-      if (kept) return { hint: '' }
+      if (kept) return { hint: '', keptFingerprint: fingerprint }
       try {
         await preference.remember(fingerprint, assertCurrent)
       } catch {
         assertCurrent()
-        return { choice, hint: '。未能记住这次选择，下次打开时会再次询问' }
+        return { choice, keptFingerprint: fingerprint, hint: '。未能记住这次选择，下次打开时会再次询问' }
       }
-      return { choice, hint: '' }
+      return { choice, keptFingerprint: fingerprint, hint: '' }
     }
     let notice: string | undefined
     try {
@@ -1255,16 +1317,20 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         return launched(undefined, decision.hint)
       }
       case 'antigravity': {
-        if (target.target === 'cli') {
-          const workspace = await chooseWorkspace(window)
-          if (!workspace) return null
-          assertSameAccount()
-          await deps.operations.run('antigravity:open-cli', [workspace], window)
-          return done
+        const workspace = target.target === 'cli' ? await chooseWorkspace(window) : undefined
+        if (target.target === 'cli' && !workspace) return null
+        assertSameAccount()
+        const decision = await checkLaunchAccount(id, account, assertSameAccount)
+        if (!decision) return null
+        assertSameAccount()
+        const kept = decision.keptFingerprint ? [decision.keptFingerprint] : []
+        if (workspace) {
+          await deps.operations.run('antigravity:open-cli', [workspace, ...kept], window)
+          return launched(undefined, decision.hint)
         }
-        const result = await deps.operations.run('antigravity:open-desktop', [], window) as AntigravityDesktopLaunchResult
+        const result = await deps.operations.run('antigravity:open-desktop', kept, window) as AntigravityDesktopLaunchResult
         if (result.closeFirst) throw new Error('Antigravity 正在运行，请先将其关闭，再重新打开。')
-        return done
+        return launched(undefined, decision.hint)
       }
       case 'deepseek-desktop':
       case 'deepseek': {
@@ -1359,7 +1425,13 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       if (refreshedAt === null || now() - refreshedAt > factsExpireMs) void refresh(allParts)
       return { ok: true, data: snapshot() }
     },
-    async recheck() {
+    async recheck(input) {
+      const target = input && agentTools[input.toolId].target
+      if (target?.kind === 'cli' && unverifiedAfterRemoval.has(target.provider)) {
+        // 卸载结果不明时只复查安装，不做账号补配，也不重试安装。
+        void refresh(['system'], true)
+        return accepted
+      }
       for (const [id, task] of tasks) {
         if (task.kind !== 'failed') continue
         // 首页那一次由安装结果决定。重新检测仍没装上时，切回该工具还要看到原来的原因。
@@ -1427,12 +1499,18 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         : installingAtHome.has(toolId) ? { cancelled: false, reason: null } : cancelOwnInstall(toolId))
       return outcome.cancelled ? accepted : refused('NOT_CANCELLABLE', customerSentence(outcome.reason, '安装即将完成，无法取消。'))
     },
-    async update({ toolId }) {
+    async update({ toolId, targetId }) {
       if (isBusy(toolId)) return accepted
       const status = detectedStatus(toolId, facts)
       if (status.kind !== 'installed') return refused('NOT_SUPPORTED', `请先安装 ${agentTools[toolId].name}。`)
       if (!status.updateVersion) return refused('NOT_SUPPORTED', '当前已是可用的最新版本。')
-      startInstall(toolId, 'update')
+      const selected = snapshot().tools.find(({ id }) => id === toolId)
+      if (selected?.updateRequiresUninstall
+        ? !targetId || !selected.locationLabel?.trim() || typeof selected.uninstallExternal !== 'boolean' || targetId !== selected.uninstallTargetId
+        : targetId !== undefined) {
+        return refused('READ_FAILED', '请在「AI 智能体」重新检测并确认要更新的安装位置。')
+      }
+      startInstall(toolId, 'update', targetId)
       return accepted
     },
     async reinstall({ toolId }) {
@@ -1441,31 +1519,43 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       startInstall(toolId, 'install')
       return accepted
     },
-    async uninstall({ toolId }) {
+    async uninstall({ toolId, targetId }) {
       if (isBusy(toolId)) return refused('TOOL_BUSY', `${spaced(toolId)}正在处理上一项操作，请稍后再试。`, true)
       const { target } = agentTools[toolId]
       if (target.kind === 'deepseek-desktop') return changeDeepSeekDesktop('uninstall')
-      if (!snapshot().tools.find(({ id }) => id === toolId)?.canUninstall || (target.kind !== 'cli' && target.kind !== 'codex-desktop')) {
+      const selected = snapshot().tools.find(({ id }) => id === toolId)
+      if (!selected?.canUninstall || (target.kind !== 'cli' && target.kind !== 'codex-desktop')) {
         return refused('NOT_SUPPORTED', '该工具不支持在此卸载，请使用系统的卸载功能。')
       }
+      if (targetId !== selected.uninstallTargetId) {
+        return refused('READ_FAILED', '工具的安装位置或版本已变化，请重新检测并重新确认要卸载的那一份。')
+      }
+      const account = deps.captureAccount()
+      if (!account) return refused('READ_FAILED', '请先登录账号。')
+      const isCurrent = () => !disposed && account.isCurrent()
+      const directory = targetId ? installDirectory(toolId, facts) : null
       begin(toolId, 'uninstall', async () => {
         updateTask(toolId, { kind: 'running', step: 'install' })
-        const account = deps.captureAccount()
-        const onDelegated = target.kind === 'cli' && account ? delegated.beforeLaunch(target.provider, () => account.isCurrent()) : undefined
+        const onDelegated = target.kind === 'cli' ? delegated.beforeLaunch(target.provider, isCurrent, directory ?? undefined) : undefined
         const result = await (target.kind === 'cli'
-          ? deps.operations.run('cli:uninstall', [target.provider], silent)
+          ? deps.operations.run('cli:uninstall', targetId ? [target.provider, { targetId }] : [target.provider], silent)
           : deps.operations.run('desktop:uninstall-codex', [], silent)) as ToolUninstallResult
         needsRestart.delete(toolId)
+        if (target.kind === 'cli' && result.remainingUnknown) unverifiedAfterRemoval.add(target.provider)
+        const partial = describeRemoval(toolId, result)
+        if (!isCurrent()) return partial ? 'removed' as const : undefined
         if (result.outcome === 'manual-required') {
-          notify(toolId, 'problem', `${spaced(toolId)}未能自动卸载：${customerSentence(result.manualHelp.reason, '请联系客服协助处理。')}`)
+          const explanation = partial ? '还有文件需要处理。' : `${spaced(toolId)}未能自动卸载：`
+          notify(toolId, 'problem', partial + explanation + customerSentence(result.manualHelp.reason, '请联系客服协助处理。'))
         } else if (result.outcome === 'delegated') {
-          if (account?.isCurrent()) {
-            onDelegated?.()
-            notify(toolId, 'success', '请在打开的窗口中完成卸载。返回星芒后会自动检查是否已卸载。')
-          }
+          onDelegated?.()
+          notify(toolId, 'success', '请在打开的窗口中完成卸载。返回星芒后会自动检查是否已卸载。')
           return 'delegated' as const
+        } else if (partial) {
+          notify(toolId, result.remainingUnknown ? 'problem' : 'success', partial)
         } else notify(toolId, 'success', `${spaced(toolId)}已卸载`)
-      })
+        if (partial) return 'removed' as const
+      }, isCurrent)
       return accepted
     },
     async launch({ toolId, conversationId }) {
@@ -1506,6 +1596,30 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         }
       })()
       return accepted
+    },
+    async switchImageSkillAccount() {
+      const skill = deps.operations.imageSkill
+      if (!skill || !facts.imageSkillAccount || facts.imageSkillAccount === 'unreadable') {
+        return refused('NOT_SUPPORTED', '画图技能的账号状态已变化，请重新检测。')
+      }
+      if (switchingImageSkill) return refused('TOOL_BUSY', '正在切换画图技能的账号。', true)
+      const account = deps.captureAccount()
+      if (!account) return refused('READ_FAILED', '请先登录账号。')
+      const work = deps.beginAccountWork()
+      switchingImageSkill = true
+      publishChange()
+      try {
+        const switched = await work.run(() => skill.switchToCurrent())
+        if (account.isCurrent()) await refresh(['imageSkillAccount'])
+        if (switched && account.isCurrent() && !facts.imageSkillAccount) return accepted
+        return refused('READ_FAILED', '未能确认画图技能已切换，请重新检测后再试。', true)
+      } catch {
+        return refused('READ_FAILED', '画图技能的账号未能切换，请重新检测。', true)
+      } finally {
+        work.release()
+        switchingImageSkill = false
+        if (account.isCurrent()) publishChange()
+      }
     },
     async setSource({ toolId, source, onlyIfAnotherAccount }) {
       if (!agentTools[toolId].sources.includes(source)) return refused('NOT_SUPPORTED', '该工具不支持这种账号。')
@@ -1579,7 +1693,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       aborts.get('deepseek-desktop')?.abort(new InstallCancelledError())
       if (tasks.get('deepseek-desktop')?.kind === 'failed') tasks.delete('deepseek-desktop')
       deps.installs?.clearFailure('deepseek-desktop')
-      facts = { ...facts, externals: undefined, antigravity: undefined, config: undefined }
+      facts = { ...facts, externals: undefined, antigravity: undefined, config: undefined, imageSkillAccount: undefined }
+      switchingImageSkill = false
       needsRestart.clear()
       awaitingMacCodexExit = false
       pendingClaudeProcesses = undefined
@@ -1589,6 +1704,9 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     accountSettled() {
       // 没人看过这一页就不急着检测，打开页面时再看。
       if (deps.captureAccount() && refreshedAt !== null) void refresh(accountParts)
+    },
+    imageSkillChanged() {
+      if (refreshedAt !== null && deps.captureAccount() && deps.operations.imageSkill) void refresh(['imageSkillAccount'])
     },
     activeCount: () => [...tasks.values()].filter(({ kind }) => kind !== 'failed').length,
     accountBoundCount() {

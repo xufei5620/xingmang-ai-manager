@@ -102,7 +102,7 @@ export interface ManagedCliKeyStoreLike {
   saveGroupCheck?: (userId: number, check: ManagedCliGroupCheck) => Promise<void>
   /** 画图技能上次记下的两把（xingmang-ai-skill.ts 用，0.2.24 深查 R1）。缺省 = 不记，技能每次开机照旧取明文。 */
   readSkillKeys?: (userId: number) => Promise<ManagedSkillKeys | undefined>
-  saveSkillKeys?: (userId: number, keys: ManagedSkillKeys) => Promise<void>
+  saveSkillKeys?: (userId: number, keys: ManagedSkillKeys, options?: { allowStandalone: boolean }) => Promise<void>
 }
 
 interface ResolvedManagedCliKeys {

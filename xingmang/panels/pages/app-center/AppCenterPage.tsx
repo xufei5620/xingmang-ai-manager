@@ -3,6 +3,7 @@ import { PageHeader } from '../../app/PageHeader'
 import { AppTile } from '../../ui/AppTile'
 import { classNames } from '../../ui/class-names'
 import { Button, IconButton } from '../../ui/controls'
+import { isRepeatedClick } from '../../ui/deliberate-click'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
@@ -11,7 +12,7 @@ import type { HostActionResult, MaybePromise } from '../shared/host-action'
 import { PageStatus, WorkingLabel } from '../shared/PageStatus'
 import { useHostActions } from '../shared/use-host-actions'
 import { buildAppCards, describeAttention, teamworkCard, type AppCard, type AppPresentation } from './app-presentation'
-import type { AppAttention, AppCenterPageProps, AppCenterWork, AppCenterWorkOption } from './types'
+import type { AppAttention, AppCenterPageProps, AppCenterWork, AppCenterWorkOption, AppCenterWorks } from './types'
 import { WorkHistory } from './WorkHistory'
 import './app-center.css'
 
@@ -90,6 +91,55 @@ function RemoveWorkDialog({ work, onCancel, onConfirm }: { readonly work: AppCen
   )
 }
 
+interface WorkMetadataNoticeProps extends Pick<AppCenterPageProps, 'onReloadWorks' | 'onRecoverMetadata'> {
+  readonly works: AppCenterWorks
+}
+
+function WorkMetadataNotice({ works, onReloadWorks, onRecoverMetadata }: WorkMetadataNoticeProps) {
+  const actions = useHostActions()
+  const [asking, setAsking] = useState<AppCenterWorks>()
+  const [failure, setFailure] = useState<{ works: AppCenterWorks; message: string }>()
+  const recoveryId = works.metadataRecoveryId
+  // 上一次确认已经用过，重读拿到新的确认编号后才能再试。
+  const canRecover = Boolean(recoveryId && onRecoverMetadata && failure?.works !== works)
+  const busy = actions.anyBusy
+
+  async function recover() {
+    if (asking !== works || !recoveryId || !onRecoverMetadata) return
+    setAsking(undefined)
+    setFailure(undefined)
+    const result = await actions.run('recover', () => onRecoverMetadata(recoveryId), '没能重新显示作品，请重新读取后再试')
+    if (!result) return
+    if (result.ok) onReloadWorks?.()
+    else setFailure({ works, message: result.message })
+  }
+
+  return (
+    <>
+      <div className="app-work-notice page-failure" role="alert">
+        <p>部分作品的名字、标签和回收站记录读不到，已暂时隐藏这些作品。原文件还在。{canRecover && '如果照样显示，删掉过的可能会重新出现。'}</p>
+        {failure?.works === works && <p>{failure.message}</p>}
+        {onReloadWorks && <Button variant="quiet" small disabled={busy} onClick={onReloadWorks}>重新读取</Button>}
+        {canRecover && (
+          <Button small aria-haspopup="dialog" disabled={busy} onClick={() => setAsking(works)}>
+            {busy ? <WorkingLabel>正在处理</WorkingLabel> : '照样显示'}
+          </Button>
+        )}
+      </div>
+      {canRecover && asking === works && (
+        <Dialog label="照样显示这些作品" width={440} className="app-work-dialog" onClose={() => setAsking(undefined)}>
+          <h2>照样显示这些作品？</h2>
+          <p>星芒会把损坏的记录原样保留在一旁，另建一份。原来改过的名字和标签不会带过来，删掉过的可能会重新出现。</p>
+          <div className="xm-dialog-actions">
+            <Button data-autofocus onClick={() => setAsking(undefined)}>取消</Button>
+            <Button variant="danger" onClick={(event) => { if (!isRepeatedClick(event)) void recover() }}>照样显示</Button>
+          </div>
+        </Dialog>
+      )}
+    </>
+  )
+}
+
 function WorkCard({ work, onOpen, children }: { readonly work: AppCenterWork; onOpen(): void; readonly children: ReactNode }) {
   return (
     <li className="page-card app-work">
@@ -162,12 +212,20 @@ export function AppCenterPage(props: AppCenterPageProps) {
     if (works.status !== 'ready') {
       return <PageStatus loading="正在读取作品" failure={works.status === 'failed' ? works.message ?? '作品读取失败' : undefined} onRetry={props.onReloadWorks} />
     }
-    const { added, recent, recentUnavailable } = works.data
+    const { added, recent, recentUnavailable, metadataUnavailable } = works.data
     const canImport = props.onImportPage !== undefined
-    if (added.length === 0 && recent.length === 0 && !canImport) return null
+    if (added.length === 0 && recent.length === 0 && !canImport && !metadataUnavailable) return null
     const adding = actions.isBusy('add-work')
     return (
       <>
+        {metadataUnavailable && (
+          <WorkMetadataNotice
+            key={`${props.sessionRevision}:${works.data.metadataRecoveryId ?? ''}`}
+            works={works.data}
+            onReloadWorks={props.onReloadWorks}
+            onRecoverMetadata={props.onRecoverMetadata}
+          />
+        )}
         <ul className="app-center-grid">
           {added.map((work) => {
             const busy = actions.isBusy(`work:${work.id}`)

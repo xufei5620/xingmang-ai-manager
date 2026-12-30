@@ -27,6 +27,26 @@ const require = createRequire(import.meta.url)
 function compiled(name) {
   return require(path.join(repo, 'dist-electron', `${name}.js`))
 }
+const { encodeWindowsPowerShellCommand, resolveWindowsPowerShellExecutable } = compiled('windows-elevation')
+const { trustedCommandEnvironment, windowsSystemExecutable } = compiled('command-runner')
+
+// One budget per probe, not per step: the first call also pays the cold start,
+// and its duration is printed so a slow runner is visible in the log instead of
+// being guessed at from a timeout.
+const probeBudgetMs = 90_000
+const powershell = resolveWindowsPowerShellExecutable()
+
+// Where an application-control policy is enforced, every -Command string runs
+// in ConstrainedLanguage. Switching the session there first stands in for it;
+// how close that comes is written beside the checks that use it.
+const constrainedWrapper = "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'\nInvoke-Expression $env:XINGMANG_CONSTRAINED_SCRIPT"
+const unelevatedUninstallCheck = 'unelevated npm uninstall verifies the selected prefix in FullLanguage and ConstrainedLanguage'
+if (process.argv[2] === '--only-unelevated-uninstall') {
+  await checkUnelevatedNpmUninstall()
+  console.log(`ok   ${unelevatedUninstallCheck}`)
+  process.exit(0)
+}
+
 const {
   buildCodexDesktopCombinedProbeScript,
   buildCodexDesktopProcessProbeScript,
@@ -39,20 +59,12 @@ const {
 const { parseCodexDesktopPackageProbeJson, parseWindowsProcessesJson } = compiled('codex-desktop')
 const { buildAntigravityDesktopWindowsProcessScript, buildAntigravityWindowsInstallProcessScript, parseAntigravityDesktopWindowsProcesses } = compiled('antigravity-service')
 const { windowsExternalClientInventoryScript } = compiled('external-client-runtime')
-const { encodeWindowsPowerShellCommand, resolveWindowsPowerShellExecutable } = compiled('windows-elevation')
-const { trustedCommandEnvironment, windowsSystemExecutable } = compiled('command-runner')
 const { applyWindowsRootHardening } = compiled('trusted-temp')
 const {
   buildWindowsStoreAvailabilityScript,
   inspectWindowsStoreAvailability,
   parseWindowsStoreAvailability,
 } = compiled('windows-store-availability')
-
-// One budget per probe, not per step: the first call also pays the cold start,
-// and its duration is printed so a slow runner is visible in the log instead of
-// being guessed at from a timeout.
-const probeBudgetMs = 90_000
-const powershell = resolveWindowsPowerShellExecutable()
 
 function runPowerShell(argv, env = process.env) {
   return new Promise((resolve, reject) => {
@@ -77,13 +89,73 @@ function runEncoded(script) {
   return runPowerShell(['-EncodedCommand', encodeWindowsPowerShellCommand(script)])
 }
 
-// Where an application-control policy is enforced, every -Command string runs
-// in ConstrainedLanguage. Switching the session there first stands in for it;
-// how close that comes is written beside the checks that use it.
-const constrainedWrapper = "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'\nInvoke-Expression $env:XINGMANG_CONSTRAINED_SCRIPT"
-
 function runConstrained(script) {
   return runPowerShell(['-Command', constrainedWrapper], { ...trustedCommandEnvironment(), XINGMANG_CONSTRAINED_SCRIPT: script })
+}
+
+// No Explorer, visible shell or installation. Only our temporary npm shim and
+// a copy of this runner's node.exe are on PATH. The fake npm records its argv
+// and moves a fixture. Replace whoami's answer so even an elevated runner tests
+// both sides of the hand-off without changing its own token or any file ACL.
+async function checkUnelevatedNpmUninstall() {
+  const { buildUnelevatedCommandScript, decodeWindowsPowerShellCommand, powerShellLiteral } = compiled('windows-elevation')
+  const text = { title: 'Test', running: 'Start', succeeded: 'Done', failed: 'Failed {code}' }
+  const packageName = '@anthropic-ai/claude-code'
+  const whoami = `& ${powerShellLiteral(windowsSystemExecutable('whoami.exe'))} /groups /fo csv /nh`
+  const read = 'Get-Item -LiteralPath $current -Force -ErrorAction Stop'
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-uninstall-')))
+  try {
+    const fakeCli = path.join(root, 'node_modules', 'npm', 'bin', 'npm-cli.js')
+    fs.mkdirSync(path.dirname(fakeCli), { recursive: true })
+    fs.copyFileSync(process.execPath, path.join(root, 'node.exe'))
+    fs.writeFileSync(path.join(root, 'npm.cmd'), '@exit /b 99')
+    fs.writeFileSync(fakeCli, [
+      "const fs = require('node:fs')",
+      'const { SAMPLE, MODE, RECORD } = process.env',
+      'fs.writeFileSync(RECORD, JSON.stringify(process.argv.slice(2)))',
+      "if (MODE === 'kept') process.exit(0)",
+      "fs.renameSync(SAMPLE, SAMPLE + '-moved')",
+      "if (MODE === 'redirected') fs.symlinkSync(SAMPLE + '-moved', SAMPLE, 'junction')",
+      "if (MODE === 'failed') process.exit(17)",
+    ].join('\n'))
+    for (const language of ['FullLanguage', 'ConstrainedLanguage']) {
+      for (const mode of ['moved', 'kept', 'failed', 'redirected', 'denied', 'linked', 'elevated', 'unknown', 'multiple']) {
+        const label = `${language} ${mode}`
+        const prefix = path.join(root, "中文 [1] O’Brien's tool", label)
+        const packageRoot = path.join(prefix, 'node_modules', packageName)
+        const record = path.join(root, label + '.json')
+        fs.mkdirSync(packageRoot, { recursive: true })
+        if (mode === 'linked') {
+          fs.renameSync(prefix, prefix + '-moved')
+          fs.symlinkSync(prefix + '-moved', prefix, 'junction')
+        }
+        const cmd = buildUnelevatedCommandScript({ prefix, packageRoot, packageName }, text, windowsSystemExecutable('chcp.com'))
+        const program = decodeWindowsPowerShellCommand(cmd.match(/-EncodedCommand ([A-Za-z0-9+/=]+)/)[1])
+        assert.ok(program.includes(whoami) && program.includes(read), label)
+        const groups = mode === 'elevated' ? '"S-1-16-12288"' : mode === 'unknown' ? '"unavailable"'
+          : mode === 'multiple' ? '"S-1-16-8192","S-1-16-12288"' : '"S-1-16-8192"'
+        let script = program.replace(whoami, '$env:GROUPS; $LASTEXITCODE = 0')
+        if (mode === 'denied') {
+          script = script.replace(read, `if ($current -eq $root -and (Get-Item -LiteralPath ($root + '-moved') -ErrorAction SilentlyContinue)) { throw 'mock denied' } else { ${read} }`)
+        }
+        const constrained = language === 'ConstrainedLanguage'
+        const { error, stderr } = await runPowerShellCollecting(constrained ? constrainedWrapper : script, {
+          ...trustedCommandEnvironment(), PATH: root, PATHEXT: '.EXE;.CMD', SAMPLE: packageRoot, RECORD: record,
+          GROUPS: groups, MODE: mode, XINGMANG_CONSTRAINED_SCRIPT: script,
+        }, !constrained)
+        assert.equal(error?.code ?? 0, mode === 'moved' ? 0 : mode === 'failed' ? 17 : 1, `${label}: ${stderr}`)
+        if (['linked', 'elevated', 'unknown', 'multiple'].includes(mode)) {
+          assert.equal(fs.existsSync(record), false, label)
+        } else {
+          assert.deepEqual(JSON.parse(fs.readFileSync(record, 'utf8')), [
+            'uninstall', '--global', `--prefix=${prefix}`, '--ignore-scripts', '--no-audit', '--no-fund', packageName,
+          ], label)
+        }
+      }
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 }
 
 // Installation needs an explicit empty list. A failed query must never look
@@ -321,6 +393,7 @@ async function checkCodexhostProbe(count) {
 }
 
 const checks = [
+  [unelevatedUninstallCheck, checkUnelevatedNpmUninstall],
   ['CodexHost inspects two Windows children without modules and stops only the approved one', () => checkCodexhostProbe(2)],
   ['CodexHost inspects and stops a single Windows child without including its neighbour', () => checkCodexhostProbe(1)],
   ['workbench installation distinguishes empty, running and failed process listings in both language modes', checkWorkbenchInstallProcessProbes],
@@ -680,9 +753,10 @@ for (const [name, build] of codexSingleProbes) {
 // Autoloading switched off right after the imports: a cmdlet whose module a
 // probe forgot fails by name instead of silently costing 22 s. Only printed,
 // so it names the culprit if one of the checks above goes red again.
-function runPowerShellCollecting(script, env) {
+function runPowerShellCollecting(script, env, encoded = false) {
   return new Promise((resolve) => {
-    const child = execFile(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+    const argv = encoded ? ['-EncodedCommand', encodeWindowsPowerShellCommand(script)] : ['-Command', script]
+    const child = execFile(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', ...argv], {
       env, encoding: 'utf8', windowsHide: true, maxBuffer: 1024 * 1024, timeout: probeBudgetMs,
     }, (error, stdout, stderr) => resolve({ error, stdout, stderr }))
     child.stdin?.end()
@@ -1464,6 +1538,9 @@ checks.push(['the user environment scripts leave the same registry values behind
     }
     // The cheap look before any PowerShell, with the real reg.exe: exit code 1 is "not there".
     await deleteUserEnvironmentValue('AGY_LLM_GATEWAY_URL')
+    // The last step kept the customer's menu. Finding a value is not permission to remove it.
+    assert.equal(await hasWindowsAntigravityEnvironment(), true)
+    await deleteUserEnvironmentValue('AGY_LLM_GATEWAY_MODELS')
     probes.push(await hasWindowsAntigravityEnvironment())
     await setUserEnvironmentValue('AGY_LLM_GATEWAY_URL', 'REG_SZ', 'https://xm.solov.cc')
     probes.push(await hasWindowsAntigravityEnvironment())

@@ -120,7 +120,12 @@ export function registerToolHandlers(ctx: IpcHandlerContext): void {
     })
     try {
       const result = await service.uninstallCli(provider, uninstallOptions)
-      options.runtimeLog.log('info', 'maintenance', 'cli.uninstall.completed', `${providerName} 卸载完成`, {
+      let summary = '卸载完成'
+      if (result.outcome === 'delegated') summary = '已打开卸载窗口，等待确认'
+      else if (result.outcome === 'manual-required') summary = '仍需手动处理'
+      else if (result.remainingUnknown) summary = '已卸载这一份，其他安装待确认'
+      else if (result.remainingDirectory) summary = '已卸载这一份，保留其他安装'
+      options.runtimeLog.log('info', 'maintenance', 'cli.uninstall.completed', `${providerName} ${summary}`, {
         provider,
         outcome: result.outcome,
         previousVersion: result.previousVersion,

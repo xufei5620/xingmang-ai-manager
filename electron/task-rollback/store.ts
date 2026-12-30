@@ -143,6 +143,7 @@ const unreadableRecord = '读不到这次任务的撤销记录，已跳过清理
 const newerRecord = '这次任务的撤销记录来自新版星芒，已跳过清理。请用新版星芒打开。'
 const maximumTaskFileBytes = 16 * 1024 * 1024
 const maximumTasks = 5_000
+const freeSpaceReserveBytes = 1024 * 1024 * 1024
 const identifierPattern = /^[A-Za-z0-9_-]{1,100}$/
 const copyIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 
@@ -237,6 +238,10 @@ export interface TaskStore {
   dropCopies(task: StoredTask, copies: ReadonlyArray<StoredCopy>): Promise<void>
   /** 先腾出这么多地方。腾不出来就抛 CopySpaceError，什么都不清。 */
   makeRoom(bytes: number, isProtected: (taskKey: string) => boolean): Promise<void>
+  /** 不清别人的、也不把盘占满，还能再放多少。 */
+  availableBytes(): Promise<number>
+  /** 上次意外关闭时留在盘上、没有任何记录指着的副本。 */
+  dropUnreferencedCopies(task: StoredTask): Promise<void>
   /** 日期待确认时仍要核对过期候选的记录，让已经读不懂的缓存失效。 */
   prune(now: Date, isProtected: (taskKey: string) => boolean, mode?: 'check-only' | 'remove'): Promise<ReadonlyArray<string>>
 }
@@ -479,6 +484,27 @@ export function createTaskStore(
 
     copyPath,
     makeRoom,
+
+    async availableBytes() {
+      const { counted, reserved } = await readUsage()
+      const used = [...counted.values()].reduce((sum, size) => sum + size, reserved)
+      const disk = await fs.promises.statfs(rootDirectory).catch(() => null)
+      const free = disk ? disk.bavail * disk.bsize - freeSpaceReserveBytes : 0
+      return Math.max(0, Math.min(limits.maxTotalBackupBytes - used, free))
+    },
+
+    async dropUnreferencedCopies(task) {
+      const directory = copiesDirectory(taskKey(task.owner, task.taskId))
+      const referenced = new Set([
+        ...task.changes.flatMap(({ copy }) => copy ? [copy.copyId] : []),
+        ...task.rollbacks.flatMap(({ files }) => files.flatMap(({ steps }) => steps.flatMap(({ savedCopy }) => savedCopy ? [savedCopy.copyId] : []))),
+      ])
+      for (const entry of await listEntries(directory)) {
+        if (!entry.isFile() || !copyIdPattern.test(entry.name) || referenced.has(entry.name)) continue
+        await removeSafeDataFile(path.join(directory, entry.name), label)
+      }
+      usage = null
+    },
 
     async hasCopy(task, copy) {
       try {

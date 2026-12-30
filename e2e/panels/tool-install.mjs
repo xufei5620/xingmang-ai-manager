@@ -22,7 +22,7 @@ async function installFakeHost({ platform, payments }) {
   }
   const names = { dsh: 'DeepSeek', codex: 'Codex', claude: 'Claude Code' }
   const installed = { dsh: true, codex: false, claude: false }
-  const world = window.world = { calls: [], catalogReads: 0 }
+  const world = window.world = { calls: [], activity: [], catalogReads: 0 }
   world.balance = (quota, sessionRevision = 1, siteId = 'xm') => billingEvents.emit({
     type: 'balance-changed', sessionRevision, balance: { quota, quotaPerUnit: 100, displayAmount: quota / 100, siteId },
   })
@@ -46,6 +46,8 @@ async function installFakeHost({ platform, payments }) {
       ...(world.otherAccounts?.has(id) ? { source: null, usesAnotherAccount: true } : {}),
       needsRestart: false, modelId: id === 'codex' ? world.codexModel ?? null : null, locationLabel: null, canOpenLocation: false, canReinstall: false,
       canUninstall: id === 'codex' || id === 'deepseek-desktop' && agentStatus[id]?.kind === 'installed' && world.canUninstallDesktop === true,
+      ...(id === 'codex' && { uninstallTargetId: 'b'.repeat(64), locationLabel: '用户文件夹\\npm' }),
+      ...(id === 'claude' && world.updateTarget),
     })),
   })
   let reachable = true
@@ -133,9 +135,9 @@ async function installFakeHost({ platform, payments }) {
     await inOwnTask()
   }
   world.missing = (providerId) => { installed[providerId] = false }
-  world.pauseFirstMessage = () => {
+  world.showFirstMessage = (phase) => {
     const draft = { providerId: 'dsh', text: '等我装好再发', attachmentIds: [], skillIds: [], folderId: null }
-    firstRun = { ...firstRun, pendingSend: { ...pendingSend, phase: 'paused-on-install-failed', pendingSendId: 'p1', canWithdraw: true, canEdit: true, draft } }
+    firstRun = { ...firstRun, pendingSend: { ...pendingSend, phase, pendingSendId: 'p1', canWithdraw: true, canEdit: true, draft } }
     firstRunEvents.emit({ type: 'pending-send-changed', sessionRevision: 1, pendingSend: firstRun.pendingSend })
   }
   world.reconnect = () => { reachable = true }
@@ -185,7 +187,10 @@ async function installFakeHost({ platform, payments }) {
   }
   if (payments) domains.payments = service({ subscribe: quiet, getCurrent: async () => ok(null) })
   window.xingmangUi = {
-    window: service({ subscribe: quiet, openLink: record('openLink'), getState: async () => ok({ platform, maximized: false, theme: 'light', themeChoice: 'auto' }) }),
+    window: service({
+      subscribe: quiet, openLink: record('openLink'), getState: async () => ok({ platform, maximized: false, theme: 'light', themeChoice: 'auto' }),
+      reportReady: async (activity) => { world.activity.push(activity); return ok({ recorded: true }) },
+    }),
     account: service({ getSession: async () => ok(session), subscribe: accountEvents.subscribe }),
     billing: service({
       subscribe: billingEvents.subscribe,
@@ -269,7 +274,7 @@ export default function register({ check, open, visit }) {
       await card.getByRole('button', { name: '管理 Codex' }).click()
       const details = page.getByRole('dialog', { name: 'Codex', exact: true })
       await details.getByRole('button', { name: '卸载', exact: true }).click()
-      await details.getByRole('group', { name: '卸载 Codex' }).getByRole('button', { name: '卸载', exact: true }).click()
+      await details.getByRole('group', { name: '卸载 Codex' }).getByRole('button', { name: '只卸载这一份', exact: true }).click()
       await page.keyboard.press('Escape')
     } else {
       const labels = { install: '安装', update: '更新', recheck: '重新检测' }
@@ -784,10 +789,40 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await calls(page), [['agents.install', { toolIds: ['codex'] }]])
   }))
 
+  check('an unsent addition during installation keeps the window busy across pages until cleared', (shared) => withHost(shared, async (page) => {
+    await page.evaluate(() => {
+      window.world.missing('dsh')
+      window.world.showFirstMessage('queued-for-install')
+      return window.world.showInstall('dsh', 'installing-runtime', { step: 'runtime' })
+    })
+    const view = page.locator('.composer-notice').getByRole('button', { name: '查看' })
+    const input = page.getByPlaceholder('补充要求')
+    const activity = () => page.evaluate(() => window.world.activity)
+    const idle = { busy: false, work: [] }
+    const busy = { busy: true, work: [] }
+    await view.click()
+    await input.waitFor()
+    await page.waitForFunction(() => window.world.activity.length > 0)
+    assert.deepEqual(await activity(), [idle])
+    await input.fill('加上日期，保留格式')
+    await nextPaint(page)
+    assert.deepEqual(await activity(), [idle, busy])
+    await goHome(page)
+    await input.waitFor({ state: 'detached' })
+    assert.deepEqual(await activity(), [idle, busy])
+    await view.click()
+    assert.equal(await input.inputValue(), '加上日期，保留格式')
+    assert.deepEqual(await activity(), [idle, busy])
+    await input.fill('')
+    await nextPaint(page)
+    assert.deepEqual(await activity(), [idle, busy, idle])
+    assert.deepEqual(await calls(page), [])
+  }))
+
   check('a pending first message stays in place across the in-app top-up and a single install retry', (shared) => withHost(shared, async (page) => {
     await page.evaluate(() => {
       window.world.missing('dsh')
-      window.world.pauseFirstMessage()
+      window.world.showFirstMessage('paused-on-install-failed')
       return window.world.showInstall('dsh', 'failed', { actionHint: 'topup', failureKind: 'unknown', customerMessage: '当前账号余额为 $0，充值后即可安装。' })
     })
     await page.locator('.composer-notice').getByRole('button', { name: '查看' }).click({ timeout: 3000 })
@@ -803,6 +838,54 @@ export default function register({ check, open, visit }) {
     await page.getByText('等我装好再发', { exact: true }).first().waitFor({ timeout: 3000 })
     assert.deepEqual(await calls(page), [['install', { providerId: 'dsh' }]])
   }, 'windows', true))
+
+  check('a credit cannot silently remove an installation and retrying after credit still requires consent', (shared) => withHost(shared, async (page) => {
+    await page.evaluate(() => {
+      window.world.updateTarget = { updateRequiresUninstall: true, uninstallExternal: true, uninstallTargetId: 'c'.repeat(64), locationLabel: '用户文件夹\\npm' }
+      return window.world.showAgent('claude', { kind: 'failed', task: 'update', installed: true, actionHint: 'topup', title: '', shortLabel: '', detail: '请先充值。' })
+    })
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    const card = page.getByRole('article', { name: 'Claude Code', exact: true })
+    const topup = ['openLink', { target: 'account-website' }]
+    await card.getByRole('button', { name: '去充值' }).click({ timeout: 3000 })
+    await page.evaluate(() => window.world.balance(100))
+    const retry = card.getByRole('button', { name: '重试' })
+    await retry.waitFor({ timeout: 3000 })
+    assert.deepEqual(await calls(page), [topup])
+    await page.getByText(/AI 智能体.*确认.*卸载/).first().waitFor({ timeout: 3000 })
+    await retry.click()
+    const dialog = page.getByRole('dialog', { name: '更新 Claude Code' })
+    await dialog.getByRole('button', { name: '取消' }).click()
+    await retry.click()
+    assert.deepEqual(await calls(page), [topup])
+    await dialog.getByRole('checkbox').check()
+    await dialog.getByRole('button', { name: '卸载并更新' }).click()
+    assert.deepEqual(await calls(page), [topup, ['agents.update', { toolId: 'claude', targetId: 'c'.repeat(64) }]])
+    await card.getByRole('button', { name: '去充值' }).waitFor({ timeout: 3000 })
+  }))
+
+  check('a credit cannot transfer a blocked replacement to a different installation', (shared) => withHost(shared, async (page) => {
+    const failure = { kind: 'failed', task: 'update', installed: true, actionHint: 'topup', title: '', shortLabel: '', detail: '请先充值。' }
+    await page.evaluate((status) => {
+      window.world.updateTarget = { updateRequiresUninstall: true, uninstallExternal: true, uninstallTargetId: 'a'.repeat(64), locationLabel: '用户文件夹\\npm' }
+      return window.world.showAgent('claude', status)
+    }, failure)
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    const card = page.getByRole('article', { name: 'Claude Code', exact: true })
+    await card.getByRole('button', { name: '去充值' }).click({ timeout: 3000 })
+    await page.evaluate(async (status) => {
+      window.world.updateTarget = undefined
+      await window.world.showAgent('claude', status)
+      window.world.balance(100)
+    }, failure)
+    const retry = card.getByRole('button', { name: '重试' })
+    await retry.waitFor({ timeout: 3000 })
+    const topup = ['openLink', { target: 'account-website' }]
+    assert.deepEqual(await calls(page), [topup])
+    await retry.click()
+    await page.waitForFunction(() => window.world.calls.length >= 2, null, { timeout: 3000 })
+    assert.deepEqual(await calls(page), [topup, ['agents.update', { toolId: 'claude' }]])
+  }))
 
   for (const pageName of ['home', 'agents']) {
     async function blocked(page, actionHint) {

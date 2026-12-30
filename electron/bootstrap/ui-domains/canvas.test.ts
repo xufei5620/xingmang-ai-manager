@@ -128,7 +128,7 @@ describe('canvas runtime', () => {
   it('touches neither the account nor the disk until it is first used', async () => {
     const f = await fixture()
     expect(f.runtime.activeWork?.()).toEqual([
-      { label: '画布生成', count: 0, mayCost: true }, { label: '画布图片处理', count: 0, mayCost: false }, { label: '等待取回的视频', count: 0, mayCost: false, keepsRunning: 0 },
+      { label: '画布生成', count: 0, mayCost: true }, { label: '画布图片处理', count: 0, mayCost: false }, { label: '等待取回的视频', count: 0, mayCost: false, keepsRunning: 0, resumesNextTime: 0 },
     ])
     // Video is not switched on: nothing that would fetch an earlier clip may even look at the account.
     await Promise.resolve()
@@ -180,7 +180,7 @@ describe('canvas runtime', () => {
     dataOf(await runtime.service.generateVideo({ clientRequestId: randomUUID(), prompt: '跑鞋', modelId: 'minimax-h3-base', ratio: '16:9', seconds: 5 }))
     await asked(1)
     // Leaving loses nothing: the server has the order and the number is on disk.
-    expect(waiting()).toEqual({ label: '等待取回的视频', count: 1, mayCost: false, keepsRunning: 1 })
+    expect(waiting()).toEqual({ label: '等待取回的视频', count: 1, mayCost: false, keepsRunning: 1, resumesNextTime: 1 })
     runtime.online?.()
     runtime.resumed?.()
 
@@ -226,7 +226,7 @@ describe('canvas runtime', () => {
     dataOf(await runtime.service.generateVideo({ clientRequestId: randomUUID(), prompt: '跑鞋', modelId: 'minimax-h3-base', ratio: '16:9', seconds: 5 }))
     // Also when nobody is fetching it at the moment.
     await until(() => expect(runtimeLog.exception).toHaveBeenCalledWith('canvas', 'canvas.video.not-fetched', expect.any(Error)))
-    expect(waiting()).toEqual({ label: '等待取回的视频', count: 1, mayCost: true, keepsRunning: 0 })
+    expect(waiting()).toEqual({ label: '等待取回的视频', count: 1, mayCost: true, keepsRunning: 0, resumesNextTime: 0 })
     full.mockRestore()
     await runtime.service.listTurns({ place: 'video' })
     await until(() => expect(waiting()).toMatchObject({ mayCost: false }))

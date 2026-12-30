@@ -9,6 +9,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { cliCatalog, type ProviderId } from './catalog'
 import { isChineseSentence } from './chinese-sentence'
+import { managedCliPackageDirectory } from './cli-process-probe'
+import { cliUninstallTargetId, uninstallDirectoryLabel } from './cli-uninstall-target'
 import { resolveCliUserHomeDirectory } from './cli-user-home'
 import {
   buildClaudeNativeLayout,
@@ -41,10 +43,12 @@ import { createManagedNpmCache, ensureManagedNpmLayout } from './managed-cli'
 import { managedNativeProviderRoot } from './managed-cli-paths'
 import { uninstallVerifiedNativeCliFiles } from './native-cli-uninstall'
 import { describeNpmUninstallFailure, isNpmExitFailure } from './npm-command-failure'
+import { sameLocalPathIdentity } from './path-identity'
+import { localPathPresentSync } from './safe-local-data'
 import { redactHomeDirectory } from './startup-log'
-import type { CliLeftoverCleanupResult, CliUninstallOptions, ToolStatus, ToolUninstallResult } from './system-service'
+import type { CliLeftoverCleanupResult, CliUninstallDetails, CliUninstallOptions, ToolStatus, ToolUninstallResult } from './system-service'
 import { buildDarwinTrustedVerificationRunner, type ServiceContext } from './system-service-context'
-import { type CliInstallation, cliUninstallCapability, findNpmExecutable } from './tool-installation'
+import { canVerifyRemainingCli, type CliInstallation, cliUninstallCapability, findNpmExecutable } from './tool-installation'
 import { uiPageNames } from './ui-page-names'
 import {
   captureUninstallLeftovers,
@@ -290,6 +294,7 @@ export interface CliUninstallServiceDependencies {
     npmExecutable?: string | null,
     npmGlobalRoot?: string | null,
     executablePath?: string | null,
+    options?: { readOnly?: boolean },
   ) => Promise<{ status: ToolStatus; installation: CliInstallation | null }>
   invalidateCliUpdateCache: (provider: ProviderId) => void
   /** 卸了 Codex 以后，核型号名单时要重新找它在哪。 */
@@ -455,146 +460,174 @@ export function createCliUninstallService(context: ServiceContext, dependencies:
       const npmPath = await findInstalledExecutable('npm')
       const npmGlobalRoot = await resolveServiceNpmGlobalRoot(npmPath)
       const initial = await inspectCliTool(provider, npmPath, npmGlobalRoot)
-      if (!initial.status.installed || !initial.installation) {
+      const installation = initial.installation
+      if (options.targetId !== undefined && (!installation || !initial.status.installed
+        || options.targetId !== cliUninstallTargetId(provider, installation, initial.status.version))) {
+        throw new Error('工具的安装位置或版本已变化。请重新检测并重新确认要卸载的那一份。')
+      }
+      if (!initial.status.installed || !installation) {
         return { outcome: 'not-installed', previousVersion: null }
+      }
+      // The directory named in the dialog must belong to this very plan,
+      // including when the package manager runs in another window.
+      if (!installation.installDirectory || initial.status.installDirectory !== installation.installDirectory
+        || (installation.source === 'npm' && installation.packageRoot !== installation.installDirectory)) {
+        throw new Error('无法核对卸载位置，请重新检测后再试。')
       }
       // 和装的时候问同一句、用同一个门槛（installCliOperation），只是提前到动手卸之前。
       if (options.reinstall) await assertInstallDiskSpace(`${cliCatalog[provider].name} 安装失败`)
       // 同装的时候（installCliOperation）：手机遥控开着的那份 Codex 锁着包目录，npm 挪不开（Windows，#1407 P3-3）。
       await releaseRemoteCodex(provider, 'uninstall')
-      let current = initial
-      const removedInstallations: string[] = []
-      const retainedClaudeCommandFiles: string[] = []
-      const retainedClaudeVersionFiles: string[] = []
-      const retainedGrokFiles: string[] = []
-      for (let attempt = 0; attempt < 8 && current.installation; attempt += 1) {
-        const installation = current.installation
-        const uninstall = current.status.uninstall
-          ?? cliUninstallCapability(provider, installation, { platform, windowsExecutionMode })
-        if (!uninstall.available) {
-          throw new Error([
-            uninstall.reason,
-            uninstall.manualCommand ? `请在${platform === 'win32' ? '普通 PowerShell' : '终端'}中运行：${uninstall.manualCommand}` : null,
-          ].filter(Boolean).join('；'))
+      let retainedClaudeCommandFiles: string[] = []
+      let retainedClaudeVersionFiles: string[] = []
+      let retainedGrokFiles: string[] = []
+      const uninstall = initial.status.uninstall
+        ?? cliUninstallCapability(provider, installation, { platform, windowsExecutionMode })
+      if (!uninstall.available) {
+        throw new Error([
+          uninstall.reason,
+          uninstall.manualCommand ? `请在${platform === 'win32' ? '普通 PowerShell' : '终端'}中运行：${uninstall.manualCommand}` : null,
+        ].filter(Boolean).join('；'))
+      }
+      if (uninstall.delegated) {
+        // 普通窗口只接收检测出来的目标。展示用的手动命令不能当作执行计划。
+        if (!installation.npmPrefix || !installation.packageRoot || installation.source !== 'npm') {
+          throw new Error('无法确认要卸载的安装位置，请重新检测。')
         }
-        if (uninstall.delegated) {
-          // 包自带的卸载脚本位于用户可写目录，绝不能拿主进程的管理员令牌去跑。
-          if (!uninstall.manualCommand) throw new Error('缺少可执行的卸载命令')
-          const name = cliCatalog[provider].name
-          const machinePaths = resolveMachinePaths()
-          await launchUnelevatedWindow({
-            commandLine: uninstall.manualCommand,
-            // 窗口里的字说中文（已知33）；中间卸载程序自己吐的几行还是英文。
-            text: {
-              title: `星芒：卸载 ${name}`,
-              running: `正在卸载 ${name}，请稍候，请勿关闭此窗口。`,
-              succeeded: `卸载完成。现在可以关闭此窗口，${uiPageNames().afterUninstall}。`,
-              failed: `卸载未完成（错误代码 {code}）。请关闭此窗口，${uiPageNames().uninstallAgain}；如仍未卸载，请联系客服。`,
-            },
-            env: trustedCommandEnvironment(readProcessEnvironment(), machinePaths, 'win32'),
-            machinePaths,
+        const name = cliCatalog[provider].name
+        const machinePaths = resolveMachinePaths()
+        await launchUnelevatedWindow({
+          npmTarget: {
+            prefix: installation.npmPrefix, packageRoot: installation.packageRoot, packageName: cliCatalog[provider].packageName,
+          },
+          // 窗口里的字说中文（已知33）；中间卸载程序自己吐的几行还是英文。
+          text: {
+            title: `星芒：卸载 ${name}`,
+            running: `正在卸载 ${name}，请稍候，请勿关闭此窗口。`,
+            succeeded: `卸载完成。现在可以关闭此窗口，${uiPageNames().afterUninstall}。`,
+            failed: `卸载未完成（错误代码 {code}）。请关闭此窗口，${uiPageNames().uninstallAgain}；如仍未卸载，请联系客服。`,
+          },
+          env: trustedCommandEnvironment(readProcessEnvironment(), machinePaths, 'win32'),
+          machinePaths,
+        })
+        return { outcome: 'delegated', previousVersion: initial.status.version }
+      }
+      const managedInstallation = isManagedNpmInstallation(installation)
+      // isManagedNpmInstallation admits darwin, but the trusted resolution below is
+      // Windows-only in effect: findExecutable drops additionalPaths on the trusted
+      // branch, and the darwin trusted PATH is whatever the caller inherited — for a
+      // Finder-launched build that is launchd's, which contains no npm. The managed
+      // uninstall then failed to resolve npm at all. The sibling call twelve lines
+      // below already gates on win32; this one now matches it.
+      const npmExecutable = managedInstallation && platform === 'win32'
+        ? await findExecutable('npm', {
+            env: trustedCommandEnvironment(),
+            windowsPackageManagers: ['npm'],
+            trustedOnly: true,
           })
-          return { outcome: 'delegated', previousVersion: initial.status.version }
+        : await findNpmExecutable(commandEnvironment(), [installation.commandPath])
+          ?? npmPath
+      const plan = buildCliUninstallPlan(provider, installation, npmExecutable)
+      if (plan.kind === 'npm-uninstall') {
+        const expected = installation.npmPrefix && managedCliPackageDirectory(installation.npmPrefix, cliCatalog[provider].packageName, platform)
+        if (!expected || (expected !== plan.packageRoot && !sameLocalPathIdentity(expected, plan.packageRoot))) {
+          throw new Error('无法核对卸载位置，请重新检测后再试。')
         }
-        const managedInstallation = isManagedNpmInstallation(installation)
-        // isManagedNpmInstallation admits darwin, but the trusted resolution below is
-        // Windows-only in effect: findExecutable drops additionalPaths on the trusted
-        // branch, and the darwin trusted PATH is whatever the caller inherited — for a
-        // Finder-launched build that is launchd's, which contains no npm. The managed
-        // uninstall then failed to resolve npm at all. The sibling call twelve lines
-        // below already gates on win32; this one now matches it.
-        const npmExecutable = managedInstallation && platform === 'win32'
-          ? await findExecutable('npm', {
-              env: trustedCommandEnvironment(),
-              windowsPackageManagers: ['npm'],
-              trustedOnly: true,
-            })
-          : await findNpmExecutable(commandEnvironment(), [installation.commandPath])
-            ?? npmPath
-        const plan = buildCliUninstallPlan(provider, installation, npmExecutable)
-        if (plan.kind === 'npm-uninstall') {
-          const layout = managedInstallation ? await ensureManagedNpmLayout() : null
-          const cache = layout ? await createManagedNpmCache(layout) : null
-          try {
-            const trustedOnly = process.platform === 'win32' && windowsExecutionMode === 'trusted-only'
-            await runCommand({
-              executable: plan.executable,
-              argv: layout && cache
-                ? [
-                    ...plan.argv,
-                    `--cache=${cache}`,
-                    `--userconfig=${layout.userConfig}`,
-                    '--audit=false',
-                    '--fund=false',
-                  ]
-                : plan.argv,
-              windowsPackageManager: plan.windowsPackageManager,
-            }, {
-              env: trustedOnly ? trustedCommandEnvironment() : commandEnvironment(),
-              trustedOnly,
-              trustedPaths: layout && cache ? [layout.userConfig, cache] : undefined,
-              timeoutMs: 2 * 60_000,
-              maxOutputBytes: 4 * 1024 * 1024,
-            })
-          } catch (error) {
-            // 工具开着时 Windows 锁着它自己的文件，npm 挪不开包目录，报 EPERM / EBUSY 后原样退回。
-            // 原话只剩「命令执行失败（退出码 1）：node.exe」，客户看不出是工具开着（第三十三批 C），
-            // 所以和安装、更新一样接上 npm 的要点，再数一遍这个工具的进程。cause 用 Object.assign
-            // 挂成可枚举的：运行日志只记错误的可枚举字段（runtime-log.ts 的 sanitizeValue），
-            // npm 的原始输出要跟着进日志给客服看。
-            // Mac 不数：那边挪得动、删得掉正开着的程序文件，EPERM / EACCES 只会是权限不够（比如
-            // 用 sudo 装进 /usr/local 的那份），这时数到进程就会叫客户去关窗口，关了照样卸不掉。
-            // Linux 的进程检测本来就回 unsupported。
-            const detail = describeNpmUninstallFailure(error)
-            const occupied = await describeOccupiedCliFailure(
-              provider,
-              detail,
-              detail,
-              platform === 'darwin' ? null : plan.packageRoot,
-              '卸载',
-            )
-            // 不是开着的话只说中文原因和错误码（EPERM、EACCES 说成文件删不掉），原话照旧在 cause 里（#1100 第1条）。
-            const reason = npmSourceFailure(redactCommandText(detail), { commandFailed: isNpmExitFailure(error), uninstall: true })
-            throw Object.assign(new Error(occupied ?? npmFailureSentence(`${cliCatalog[provider].name} 卸载失败：`, [{ reason }])), { cause: error })
-          } finally {
-            if (cache) await fs.promises.rm(cache, { recursive: true, force: true }).catch(() => undefined)
-          }
-          if (fs.existsSync(plan.packageRoot)) {
-            throw new Error(`${cliCatalog[provider].name} 的 npm 包目录仍然存在，卸载未完成`)
-          }
-        } else if (plan.kind === 'grok-native') {
-          try {
-            retainedGrokFiles.push(...await uninstallNativeGrok(installation))
-          } catch (error) {
-            // Linux 和 macOS 一样：安全核对没过就交给客户手动卸，并说清为什么。
-            if (platform === 'darwin' || platform === 'linux') {
-              const manual = grokManualUninstallResult(initial.status.version, error)
-              // Mac 上每次都走到这里：命令入口删了，改名后的链接和程序文件按规矩留着。
-              if (!(error instanceof DarwinGrokRetainedPathsError) || !rememberUninstallLeftovers(provider, error.retainedPaths)) {
-                return manual
-              }
-              return { ...manual, manualHelp: { ...manual.manualHelp, cleanUpAvailable: true } }
+        const layout = managedInstallation ? await ensureManagedNpmLayout() : null
+        const cache = layout ? await createManagedNpmCache(layout) : null
+        try {
+          const trustedOnly = process.platform === 'win32' && windowsExecutionMode === 'trusted-only'
+          await runCommand({
+            executable: plan.executable,
+            argv: layout && cache
+              ? [
+                  ...plan.argv,
+                  `--cache=${cache}`,
+                  `--userconfig=${layout.userConfig}`,
+                  '--audit=false',
+                  '--fund=false',
+                ]
+              : plan.argv,
+            windowsPackageManager: plan.windowsPackageManager,
+          }, {
+            env: trustedOnly ? trustedCommandEnvironment() : commandEnvironment(),
+            trustedOnly,
+            trustedPaths: layout && cache ? [layout.userConfig, cache] : undefined,
+            timeoutMs: 2 * 60_000,
+            maxOutputBytes: 4 * 1024 * 1024,
+          })
+        } catch (error) {
+          // 工具开着时 Windows 锁着它自己的文件，npm 挪不开包目录，报 EPERM / EBUSY 后原样退回。
+          // 原话只剩「命令执行失败（退出码 1）：node.exe」，客户看不出是工具开着（第三十三批 C），
+          // 所以和安装、更新一样接上 npm 的要点，再数一遍这个工具的进程。cause 用 Object.assign
+          // 挂成可枚举的：运行日志只记错误的可枚举字段（runtime-log.ts 的 sanitizeValue），
+          // npm 的原始输出要跟着进日志给客服看。
+          // Mac 不数：那边挪得动、删得掉正开着的程序文件，EPERM / EACCES 只会是权限不够（比如
+          // 用 sudo 装进 /usr/local 的那份），这时数到进程就会叫客户去关窗口，关了照样卸不掉。
+          // Linux 的进程检测本来就回 unsupported。
+          const detail = describeNpmUninstallFailure(error)
+          const occupied = await describeOccupiedCliFailure(
+            provider,
+            detail,
+            detail,
+            platform === 'darwin' ? null : plan.packageRoot,
+            '卸载',
+          )
+          // 不是开着的话只说中文原因和错误码（EPERM、EACCES 说成文件删不掉），原话照旧在 cause 里（#1100 第1条）。
+          const reason = npmSourceFailure(redactCommandText(detail), { commandFailed: isNpmExitFailure(error), uninstall: true })
+          throw Object.assign(new Error(occupied ?? npmFailureSentence(`${cliCatalog[provider].name} 卸载失败：`, [{ reason }])), { cause: error })
+        } finally {
+          if (cache) await fs.promises.rm(cache, { recursive: true, force: true }).catch(() => undefined)
+        }
+        if (localPathPresentSync(plan.packageRoot)) {
+          throw new Error(`未能确认 ${cliCatalog[provider].name} 的程序目录已移除，卸载未完成。请重新检测。`)
+        }
+      } else if (plan.kind === 'grok-native') {
+        try {
+          retainedGrokFiles = await uninstallNativeGrok(installation)
+        } catch (error) {
+          // Linux 和 macOS 一样：安全核对没过就交给客户手动卸，并说清为什么。
+          if (platform === 'darwin' || platform === 'linux') {
+            const manual = grokManualUninstallResult(initial.status.version, error)
+            // Mac 上每次都走到这里：命令入口删了，改名后的链接和程序文件按规矩留着。
+            if (!(error instanceof DarwinGrokRetainedPathsError) || !rememberUninstallLeftovers(provider, error.retainedPaths)) {
+              return manual
             }
-            throw error
+            return { ...manual, manualHelp: { ...manual.manualHelp, cleanUpAvailable: true } }
+          }
+          throw error
+        }
+      } else {
+        const retained = await uninstallNativeClaude(installation)
+        retainedClaudeCommandFiles = retained.commandFiles
+        retainedClaudeVersionFiles = retained.versionFiles
+      }
+      // One confirmation covers one installation. A second probe is evidence
+      // for the result only, never permission to uninstall the next match.
+      invalidateCliUpdateCache(provider)
+      const next = await (platform === 'win32'
+        ? inspectCliTool(provider, npmPath, npmGlobalRoot, undefined, { readOnly: true })
+        : inspectCliTool(provider, npmPath, npmGlobalRoot)).catch(() => null)
+      const details: CliUninstallDetails = {}
+      if (!next || next.status.detectionFailed || next.status.installed) {
+        const home = providerRoots.userHome
+        details.removedDirectory = uninstallDirectoryLabel(installation.installDirectory, home, platform)
+        const remaining = next?.installation?.installDirectory
+        if (remaining && next?.status.installed && !next.status.detectionFailed) {
+          if (remaining === installation.installDirectory || sameLocalPathIdentity(remaining, installation.installDirectory)) {
+            throw new Error(`仍检测到同一份 ${cliCatalog[provider].name}，卸载未完成。请重新检测。`)
+          }
+          if (platform === 'win32' && !await canVerifyRemainingCli(provider, next.status, platform, next.installation)) {
+            details.remainingUnknown = true
+          } else {
+            details.remainingDirectory = uninstallDirectoryLabel(remaining, home, platform)
           }
         } else {
-          const retained = await uninstallNativeClaude(installation)
-          retainedClaudeCommandFiles.push(...retained.commandFiles)
-          retainedClaudeVersionFiles.push(...retained.versionFiles)
+          details.remainingUnknown = true
         }
-        removedInstallations.push(installation.installDirectory)
-        current = await inspectCliTool(provider, npmPath, npmGlobalRoot)
       }
-      if (current.status.installed) {
-        const removed = removedInstallations.length
-          ? `已移除 ${removedInstallations.length} 个安装：${removedInstallations.join('；')}。`
-          : '未移除任何安装。'
-        const remaining = current.installation?.installDirectory ?? current.status.path ?? '未知目录'
-        throw new Error(`${removed}仍检测到 ${cliCatalog[provider].name}：${remaining}`)
-      }
-      invalidateCliUpdateCache(provider)
       // Linux：删掉这个工具的小启动器，星芒装的一个都不剩时把终端启动设置里加的几行也去掉。
-      void cliTerminalAccess.release(provider)
+      if (!details.remainingDirectory && !details.remainingUnknown) void cliTerminalAccess.release(provider)
       const retainedReason = buildClaudeRetainedVersionFilesReason(
         retainedClaudeVersionFiles,
         process.platform,
@@ -605,6 +638,7 @@ export function createCliUninstallService(context: ServiceContext, dependencies:
         const cleanUpAvailable = rememberUninstallLeftovers(provider, retainedClaudeFiles)
         return {
           outcome: 'manual-required',
+          ...details,
           previousVersion: initial.status.version,
           error: retainedReason,
           manualHelp: {
@@ -619,6 +653,7 @@ export function createCliUninstallService(context: ServiceContext, dependencies:
         const cleanUpAvailable = rememberUninstallLeftovers(provider, retainedGrokFiles)
         return {
           outcome: 'manual-required',
+          ...details,
           previousVersion: initial.status.version,
           error: retainedGrokReason,
           manualHelp: {
@@ -628,7 +663,7 @@ export function createCliUninstallService(context: ServiceContext, dependencies:
           },
         }
       }
-      return { outcome: 'uninstalled', previousVersion: initial.status.version }
+      return { outcome: 'uninstalled', previousVersion: initial.status.version, ...details }
     } finally {
       installing.delete(provider)
     }

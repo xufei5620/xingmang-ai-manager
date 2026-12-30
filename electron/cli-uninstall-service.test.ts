@@ -3,10 +3,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore } from './app-settings'
+import * as commands from './command-runner'
+import { parseCliUninstallOptions } from './ipc/parsers/tools'
 import { createCliUninstallService, type CliUninstallServiceDependencies } from './cli-uninstall-service'
 import * as managedPaths from './managed-cli-paths'
 import * as nativeUninstall from './native-cli-uninstall'
 import * as toolInstallation from './tool-installation'
+import { createSystemScanService } from './system-scan-service'
 import { createServiceContext } from './system-service-context'
 import type { SystemServiceOptions } from './system-service'
 import { setPageNamesUi } from './ui-page-names'
@@ -19,15 +22,16 @@ import { buildUnelevatedCommandScript, type UnelevatedCommandWindowRequest } fro
 const temporaryDirectories: string[] = []
 
 afterEach(() => {
+  vi.unstubAllEnvs()
   setPageNamesUi('classic')
   for (const directory of temporaryDirectories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
-function createService(dependencies: Partial<CliUninstallServiceDependencies> = {}, options: SystemServiceOptions = {}) {
+function createContext(options: SystemServiceOptions) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-cli-uninstall-service-'))
   temporaryDirectories.push(root)
   const store = new AppSettingsStore(path.join(root, 'settings.json'), root)
-  const context = createServiceContext(store, {
+  return createServiceContext(store, {
     platform: 'linux',
     windowsExecutionMode: 'same-user',
     managerDataDirectory: root,
@@ -35,6 +39,10 @@ function createService(dependencies: Partial<CliUninstallServiceDependencies> = 
     findExecutable: async () => null,
     ...options,
   })
+}
+
+function createService(dependencies: Partial<CliUninstallServiceDependencies> = {}, options: SystemServiceOptions = {}) {
+  const context = createContext(options)
   const forgetCodexModelCatalogReaders = vi.fn()
   const service = createCliUninstallService(context, {
     inspectCliTool: async () => ({
@@ -49,6 +57,162 @@ function createService(dependencies: Partial<CliUninstallServiceDependencies> = 
 }
 
 describe('cli uninstall service', () => {
+  it('accepts only an opaque scan target, never a directory from the renderer', () => {
+    const targetId = '3a'.repeat(32)
+    expect(parseCliUninstallOptions({ targetId, reinstall: true })).toEqual({ targetId, reinstall: true })
+    for (const invalid of [null, {}, 'a', 'b'.repeat(65), '/opt/bin', 'x'.repeat(64)]) {
+      expect(() => parseCliUninstallOptions({ targetId: invalid })).toThrow('卸载参数')
+    }
+    expect(() => parseCliUninstallOptions({ targetId, npmPrefix: '/other' })).toThrow('卸载参数')
+  })
+
+  it.each(['other', 'blocked', 'unknown', 'same', 'changed', 'mismatched'] as const)('never follows a CLI uninstall to another copy: %s', async (after) => {
+    vi.stubEnv('XDG_DATA_HOME', '/opt/fake-data')
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-uninstall-copies-'))
+    temporaryDirectories.push(root)
+    function copy(folder: string, available = true) {
+      const npmPrefix = path.join(root, folder)
+      const packageRoot = path.join(npmPrefix, 'lib', 'node_modules', '@anthropic-ai', 'claude-code')
+      const commandPath = path.join(npmPrefix, 'bin', 'claude')
+      return {
+        status: { installed: true, version: '1.2.3', path: commandPath, installDirectory: packageRoot,
+          uninstall: { available, reason: available ? null : '另一份由客户管理', manualCommand: null } },
+        installation: { commandPath, installDirectory: packageRoot, packageRoot, npmPrefix, source: 'npm' as const },
+      }
+    }
+    const first = copy('工具 1')
+    const second = copy('个人 2', after !== 'blocked')
+    if (after === 'mismatched') {
+      first.status.installDirectory = second.installation.packageRoot
+      first.installation.installDirectory = second.installation.packageRoot
+    }
+    fs.mkdirSync(first.installation.packageRoot, { recursive: true })
+    fs.mkdirSync(second.installation.packageRoot, { recursive: true })
+    fs.writeFileSync(path.join(second.installation.packageRoot, 'example'), 'keep this copy')
+    const inspectCliTool = vi.fn().mockResolvedValueOnce(first)
+      .mockImplementationOnce(async () => {
+        if (after === 'unknown') throw new Error('检测失败')
+        return after === 'same' ? first : second
+      })
+      .mockResolvedValue({ status: { installed: false }, installation: null })
+    const forget = vi.fn()
+    const { service } = createService({ inspectCliTool, invalidateCliUpdateCache: forget })
+    const npm = vi.spyOn(toolInstallation, 'findNpmExecutable').mockResolvedValue(path.join(root, 'fake-npm'))
+    const run = vi.spyOn(commands, 'runCommand').mockImplementation(async (spec) => {
+      if (spec.argv.includes(`--prefix=${first.installation.npmPrefix}`)) fs.rmdirSync(first.installation.packageRoot)
+      return { executable: 'fake-npm', argv: [], exitCode: 0, signal: null, stdout: '', stderr: '', outputBytes: 0, durationMs: 1 }
+    })
+    try {
+      if (after === 'mismatched') {
+        await expect(service.uninstallCli('claude')).rejects.toThrow('卸载位置')
+        expect(run).not.toHaveBeenCalled()
+        return
+      }
+      if (after === 'changed') {
+        await expect(service.uninstallCli('claude', { targetId: '0'.repeat(64) })).rejects.toThrow('重新确认')
+        expect(run).not.toHaveBeenCalled()
+        return
+      }
+      const removal = service.uninstallCli('claude')
+      if (after === 'same') {
+        await expect(removal).rejects.toThrow('卸载未完成')
+      } else {
+        await expect(removal).resolves.toMatchObject({
+          outcome: 'uninstalled', removedDirectory: first.installation.packageRoot,
+          ...(after === 'unknown' ? { remainingUnknown: true } : { remainingDirectory: second.installation.packageRoot }),
+        })
+        expect(forget).toHaveBeenCalledWith('claude')
+      }
+      expect(run).toHaveBeenCalledTimes(1)
+      expect(run.mock.calls[0][0].argv).toContain(`--prefix=${first.installation.npmPrefix}`)
+      expect(inspectCliTool).toHaveBeenCalledTimes(2)
+      expect(fs.existsSync(first.installation.packageRoot)).toBe(false)
+      expect(fs.readFileSync(path.join(second.installation.packageRoot, 'example'), 'utf8')).toBe('keep this copy')
+    } finally {
+      npm.mockRestore()
+      run.mockRestore()
+    }
+  })
+
+  it.runIf(process.platform === 'win32').each([
+    'orphan', 'missing bin', 'missing platform package', 'unrelated package', 'independent', 'invalid exe', 'native',
+  ] as const)(
+    'checks the remaining Windows Codex program without running or removing its launcher: %s', async (other) => {
+      const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-uninstall-codex-')))
+      temporaryDirectories.push(root)
+      const first = path.join(root, '甲')
+      const second = path.join(root, '乙')
+      const env = {
+        USERPROFILE: path.join(root, 'home'), PATH: [first, second].join(path.delimiter),
+        ...(other === 'unrelated package' ? { npm_config_prefix: path.join(root, '丙') } : {}),
+      }
+      function installFixture(prefix: string) {
+        const packageRoot = path.join(prefix, 'node_modules', '@openai', 'codex')
+        const program = path.join(packageRoot, 'bin', 'codex.js')
+        fs.mkdirSync(path.dirname(program), { recursive: true })
+        fs.writeFileSync(path.join(packageRoot, 'package.json'), JSON.stringify({
+          name: '@openai/codex', version: '0.164.0', bin: { codex: 'bin/codex.js' },
+          ...(prefix === second && other === 'missing platform package'
+            ? { optionalDependencies: { '@openai/codex-win32-x64': '0.164.0' } } : {}),
+        }))
+        if (prefix === first || other !== 'missing bin') fs.writeFileSync(program, '#!/usr/bin/env node\n')
+        return { packageRoot, program }
+      }
+      const removed = installFixture(first)
+      const native = other === 'native' || other === 'invalid exe'
+      const remaining = other === 'orphan' || native ? null : installFixture(env.npm_config_prefix ?? second)
+      const firstEntry = path.join(first, 'codex.cmd')
+      const secondEntry = path.join(second, native ? 'codex.exe' : 'codex.cmd')
+      const launcher = native ? Buffer.alloc(512) : Buffer.from('@node "' + (env.npm_config_prefix ? removed : remaining ?? removed).program + '" %*\r\n')
+      if (other === 'native') {
+        launcher.write('MZ')
+        launcher.writeUInt32LE(0x80, 0x3c)
+        launcher.writeUInt32LE(0x00004550, 0x80)
+        launcher.writeUInt16LE(0x8664, 0x84)
+      }
+      fs.mkdirSync(second, { recursive: true })
+      fs.writeFileSync(firstEntry, '@node "' + removed.program + '" %*\r\n')
+      fs.writeFileSync(secondEntry, launcher)
+
+      // Use the real resolver and scan on a private PATH, never the developer's CLI or npm.
+      const execute = vi.fn(async () => { throw new Error('the scan must not execute a second copy') })
+      const context = createContext({
+        platform: 'win32', readWindowsLivePath: async () => '', runCommand: execute,
+        resolveCliInstallation: (provider, options) => toolInstallation.resolveCliInstallation(provider, { ...options, env }),
+      })
+      const scan = createSystemScanService(context, {
+        providerEnvironment: () => env,
+        inspectCodexDesktop: async () => { throw new Error('unexpected desktop probe') },
+        inspectCodexDesktopUpdate: async () => { throw new Error('unexpected desktop probe') },
+      })
+      const service = createCliUninstallService(context, { ...scan, forgetCodexModelCatalogReaders: vi.fn() })
+      const npm = vi.spyOn(toolInstallation, 'findNpmExecutable').mockResolvedValue(path.join(root, 'npm.cmd'))
+      const run = vi.spyOn(commands, 'runCommand').mockImplementation(async (spec) => {
+        expect(spec.argv).toContain('--prefix=' + first)
+        fs.unlinkSync(firstEntry)
+        fs.rmSync(removed.packageRoot, { recursive: true })
+        return { executable: 'fake-npm', argv: [], exitCode: 0, signal: null, stdout: '', stderr: '', outputBytes: 0, durationMs: 1 }
+      })
+      try {
+        const targetId = (await scan.inspectCliTool('codex')).status.uninstall?.targetId
+        expect(targetId).toBeDefined()
+        const result = await service.uninstallCli('codex', { targetId })
+        expect(run).toHaveBeenCalledTimes(1)
+        expect(execute).not.toHaveBeenCalled()
+        expect(fs.existsSync(removed.packageRoot)).toBe(false)
+        expect(fs.readFileSync(secondEntry)).toEqual(launcher)
+        const retained = other === 'independent' ? remaining?.packageRoot : other === 'native' ? fs.realpathSync.native(second) : null
+        expect(result).toEqual({
+          outcome: 'uninstalled', previousVersion: '0.164.0', removedDirectory: removed.packageRoot,
+          ...(retained ? { remainingDirectory: retained } : { remainingUnknown: true }),
+        })
+      } finally {
+        run.mockRestore()
+        npm.mockRestore()
+      }
+    },
+  )
+
   it.runIf(process.platform === 'win32')('asks for receipt-checked PATH cleanup after removing a verified managed Grok installation', async () => {
     const directory = 'C:\\ProgramData\\XingMangAI\\Cli\\native\\grok'
     const commandPath = path.join(directory, 'grok.exe')
@@ -190,7 +354,7 @@ describe('cli uninstall service', () => {
     })
     expect(delegatedRequests).toHaveLength(1)
     const request = delegatedRequests[0]!
-    expect(request.commandLine).toBe('npm.cmd uninstall -g @anthropic-ai/claude-code')
+    expect(request.npmTarget).toEqual({ prefix: userNpmPrefix, packageRoot, packageName: '@anthropic-ai/claude-code' })
     expect(request.machinePaths).toEqual(machinePaths)
     expect(request.env?.SAFE_FLAG).toBe('1')
     expect(request.env?.NODE_OPTIONS).toBeUndefined()
@@ -223,9 +387,9 @@ describe('cli uninstall service', () => {
     }, { platform: 'win32', windowsExecutionMode: 'trusted-only' })
 
     await expect(service.uninstallCli('claude')).resolves.toMatchObject({ outcome: 'delegated' })
-    const { commandLine, text } = requests[0]!
+    const { npmTarget, text } = requests[0]!
     expect(text).toEqual({ title: '星芒：卸载 Claude Code', running: '正在卸载 Claude Code，请稍候，请勿关闭此窗口。', succeeded, failed })
     // 带命令符号的说明文字会被拒掉，窗口就打不开。
-    expect(() => buildUnelevatedCommandScript(commandLine, text, 'D:\\Windows\\System32\\chcp.com')).not.toThrow()
+    expect(() => buildUnelevatedCommandScript(npmTarget, text, 'D:\\Windows\\System32\\chcp.com')).not.toThrow()
   })
 })

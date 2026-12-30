@@ -302,6 +302,8 @@ export interface SystemScanOptions {
 
 /** 卸载命令行工具的附加要求；缺省 = 只卸载（旧行为）。 */
 export interface CliUninstallOptions {
+  /** 确认框打开时那一份的标识。只供比对，不接收界面提供的路径。 */
+  targetId?: string
   /**
    * 这次卸载是「改用星芒安装」的前一半，卸完渲染层马上用 npm 装回来（第三十一批 B）。
    * 先按安装那一道门槛看盘：装不下就一个文件都不动，免得客户卸完落得一份都没有。
@@ -350,7 +352,14 @@ export interface CliLaunchResult {
   rememberedWorkspaceChosenAt?: number
 }
 
-export type ToolUninstallResult =
+export interface CliUninstallDetails {
+  /** 只给界面显示，不能拿这些字去卸下一份。 */
+  removedDirectory?: string
+  remainingDirectory?: string
+  remainingUnknown?: boolean
+}
+
+export type ToolUninstallResult = CliUninstallDetails & (
   | {
       /** delegated：已交给以登录用户身份运行的窗口执行，结果需用户完成后刷新确认。 */
       outcome: 'uninstalled' | 'not-installed' | 'delegated'
@@ -380,6 +389,7 @@ export type ToolUninstallResult =
         cleanUpAvailable?: boolean
       }
     }
+)
 
 /** 「一键清理」之后还剩几个文件（已知48）；0 = 删干净了。 */
 export interface CliLeftoverCleanupResult {
@@ -1299,6 +1309,7 @@ export function createSystemService(
   })
   // Antigravity 那一簇：装和打开排同一个安装队列（I11），写设置和别的工具配置排同一队。
   const readCurrentManagedCliKeys = serviceOptions.readCurrentManagedCliKeys
+  const readOtherManagedCliKeyAccounts = serviceOptions.readOtherManagedCliKeyAccounts
   const antigravity = createAntigravityService({
     platform,
     architecture: process.arch,
@@ -1314,6 +1325,10 @@ export function createSystemService(
     gatewayRouteSettled: () => relayRouting.selection(context.activeRelaySite().id) !== undefined,
     accountOwner: () => serviceOptions.getExternalClientAccountId?.() ?? null,
     ...(readCurrentManagedCliKeys ? { cachedAccountKeys: async () => antigravityAccountKeys(await readCurrentManagedCliKeys()) } : {}),
+    preserveAccount: serviceOptions.preserveExternalClientAccount,
+    ...(readOtherManagedCliKeyAccounts ? {
+      cachedOtherAccountKeys: async () => (await readOtherManagedCliKeyAccounts()).flatMap(({ keys }) => antigravityAccountKeys(keys)),
+    } : {}),
     onFollowed: () => serviceOptions.onAntigravityFollowed?.(),
     // 首页卡上选的账号（切回官方账号 / 改用当前账号），同命令行工具的 officialProviders 落在设置文件里。
     accountSource: () => store.read().antigravityOfficial === true ? 'official' : 'account',

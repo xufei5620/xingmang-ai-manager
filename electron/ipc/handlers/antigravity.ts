@@ -25,13 +25,20 @@ export function parseAntigravitySourceTarget(value: unknown): AccountSourceTarge
   return value
 }
 
-export function registerAntigravityHandlers(ctx: IpcHandlerContext, workspaceGuard: LaunchWorkspaceGuard): () => void {
+export function registerAntigravityHandlers(ctx: IpcHandlerContext, workspaceGuard: LaunchWorkspaceGuard, caller?: 'agents'): () => void {
   const { options, registerTrustedHandler, service, accountService, automaticProvisioning, explicitProvisioning } = ctx
   const recordInstallFailure = createInstallFailureObserver(options.observeOperation)
 
   function antigravity(): AntigravityService {
     if (!service.antigravity) throw new Error('当前版本不支持 Antigravity')
     return service.antigravity
+  }
+
+  // 仅主进程内部登记的处理器能收到刚刚确认过的配置指纹，经典界面的 IPC 契约不变。
+  function confirmedLaunch(value: unknown): string | undefined {
+    if (value === undefined) return undefined
+    if (caller !== 'agents' || typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) throw new Error('账号确认参数无效')
+    return value
   }
 
   // 客户亲手点的安装、打开才签：读坏的额度记录可以清掉再签，同「重新写入密钥」（explicitProvisioning）。
@@ -78,26 +85,33 @@ export function registerAntigravityHandlers(ctx: IpcHandlerContext, workspaceGua
     })
   })
 
-  registerTrustedHandler('antigravity:open-desktop', () => forClickedAccount(async (accountWork) => (
-    runWhenOn(options.remoteFeatures, 'launch:antigravityDesktop', toolLaunchOffMessage(antigravityNames.desktop), () => antigravity().openDesktop(resolveKey, accountWork))
-  )))
+  registerTrustedHandler('antigravity:open-desktop', (_event, guard: unknown) => {
+    const fingerprint = confirmedLaunch(guard)
+    return forClickedAccount(async (accountWork) => (
+      runWhenOn(options.remoteFeatures, 'launch:antigravityDesktop', toolLaunchOffMessage(antigravityNames.desktop), () => (
+        fingerprint ? antigravity().openDesktop(resolveKey, accountWork, fingerprint) : antigravity().openDesktop(resolveKey, accountWork)
+      ))
+    ))
+  })
 
   // 切回官方账号不用登录星芒（不签密钥）；改用当前账号要先登录，同 Claude Desktop 卡上的切换。
-  registerTrustedHandler('antigravity:switch-source', (_event, target: unknown) => {
+  registerTrustedHandler('antigravity:switch-source', (_event, target: unknown, guard: unknown) => {
     const parsed = parseAntigravitySourceTarget(target)
+    if (guard !== undefined && (caller !== 'agents' || guard !== true || parsed !== 'account')) throw new Error('账号切换参数无效')
     if (parsed === 'account' && !accountService.getSessionState().account?.userId) throw new Error('请先登录账号，再改用当前账号')
-    return antigravity().switchSource(parsed, resolveKey)
+    return guard ? antigravity().switchSource(parsed, resolveKey, true) : antigravity().switchSource(parsed, resolveKey)
   })
 
   // 开之前跟别的命令行工具一样，主目录、桌面这一类先问一句（#2375 B05）；关着的工具不先弹文件夹的问题，所以排在开关后面。
   // 客户最后没选文件夹就不打开，什么也不签、不写。
-  registerTrustedHandler('antigravity:open-cli', (event, workspace: unknown) => {
+  registerTrustedHandler('antigravity:open-cli', (event, workspace: unknown, guard: unknown) => {
+    const fingerprint = confirmedLaunch(guard)
     const target = parseWorkspace(workspace, service.readStoredConfig().workspace, process.platform)
     return forClickedAccount(async (accountWork) => (
       runWhenOn(options.remoteFeatures, 'launch:antigravityCli', toolLaunchOffMessage(antigravityNames.cli), async () => {
         const folder = await workspaceGuard.confirmNewLaunchWorkspace(event, target)
         if (folder === null) return
-        return antigravity().openCli(folder, resolveKey, accountWork)
+        return fingerprint ? antigravity().openCli(folder, resolveKey, accountWork, fingerprint) : antigravity().openCli(folder, resolveKey, accountWork)
       })
     ))
   })

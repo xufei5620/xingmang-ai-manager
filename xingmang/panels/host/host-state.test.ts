@@ -3,6 +3,7 @@ import { uiErr, uiOk, type AccountProfileSnapshot, type AccountSessionSnapshot, 
 import { createFakeBalance, createFakeBridge, createFakeSession, fakeWindowState, settle, type FakeBridge } from './fake-bridge'
 import { createInitialHostState, followHostAccount, mountHostSession, type HostUiState } from './host-state'
 import { diagnosisRequest } from './page-request'
+import { createObservable } from './observable'
 
 const expiredNotice = { expiredUserId: 7, identifierHint: 'member@example.com', reason: 'sessionExpired', customerMessage: '登录已过期' } as const
 
@@ -111,6 +112,22 @@ describe('host session', () => {
     expect(chat.disconnect).toHaveBeenCalledOnce()
   })
 
+  it('resets personal UI on every owner change even before the next render, but not on renewal', async () => {
+    const fake = createFakeBridge()
+    const onOwnerChange = vi.fn()
+    const session = mountHostSession(fake.bridge, { updateState: () => undefined, onOwnerChange })
+    await settle()
+    expect(onOwnerChange).toHaveBeenCalledOnce()
+    fake.emit.account({ type: 'session-expired', sessionRevision: 2, notice: expiredNotice })
+    session.applySession(createFakeSession({ revision: 3 }))
+    expect(onOwnerChange).toHaveBeenCalledOnce()
+    session.applySession(createFakeSession({ revision: 4, lease: { userId: 7, siteId: 'api', sessionRevision: 4 } }))
+    fake.emit.account({ type: 'account-scope-reset', sessionRevision: 5, lease: null })
+    session.applySession(createFakeSession({ revision: 6 }))
+    expect(onOwnerChange).toHaveBeenCalledTimes(4)
+    session.dispose()
+  })
+
   it('renews work left by a page only for the same owner, including the site, and ends it on disposal', async () => {
     const fake = createFakeBridge()
     const forSession = vi.spyOn(fake.bridge.domains, 'forSession')
@@ -190,6 +207,33 @@ describe('host session', () => {
     session.dispose()
     type(true)
     expect(reportReady).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps the renderer busy until the last page or conversation is safe to release', async () => {
+    const reports: unknown[] = []
+    const { bridge } = createFakeBridge({ window: {
+      reportReady: async (activity) => { reports.push(activity); return uiOk({ recorded: true as const }) },
+    } })
+    const pageActivity = createObservable(true)
+    const words = createObservable(false)
+    const session = mountHostSession(bridge, {
+      updateState: () => undefined, scheduleReadyFrame: (draw) => { draw(); return () => undefined },
+      pageActivity,
+      chat: {
+        connect: () => () => undefined, signIn: () => undefined, catalogSettled: async () => undefined, noteBalance: () => undefined,
+        subscribe: words.subscribe, hasUnsentWords: words.getState,
+      },
+    })
+    await settle()
+    expect(reports).toEqual([{ busy: true, work: [] }])
+    words.setState(() => true)
+    pageActivity.setState(() => false)
+    expect(reports).toHaveLength(1)
+    words.setState(() => false)
+    pageActivity.setState(() => true)
+    session.dispose()
+    pageActivity.setState(() => false)
+    expect(reports).toEqual([{ busy: true, work: [] }, { busy: false, work: [] }, { busy: true, work: [] }])
   })
 
   it('passes on the page the tray asks for without touching the window state', async () => {

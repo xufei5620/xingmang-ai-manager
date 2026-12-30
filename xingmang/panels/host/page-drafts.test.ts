@@ -3,12 +3,33 @@ import type { MailReplyDraft } from '../../core/mail-contract'
 import { taskDraftOf } from '../pages/code/task-draft'
 import { editDraft, readyDraft } from '../pages/mail/reply-work'
 import { createEmptyDraft, emptyFollowUp } from './group-chat/group-chat-store'
-import { groupChatKeeperOf, hasPageDraft, mailMemoryOf, pageDraftLabels, trackPendingDraft } from './page-drafts'
+import { groupChatKeeperOf, hasPageDraft, mailMemoryOf, pageDraftLabels, trackPendingDraft, watchPageDrafts } from './page-drafts'
 import { unsavedWorkOf } from './unsaved-work'
 
 const image = { id: 'file', name: '照片', icon: 'image', image: true } as const
 
 describe('in-memory page drafts', () => {
+  it('reports only changes in the combined flag and ignores the account left behind', () => {
+    const scope = {}
+    const reports: boolean[] = []
+    const stop = watchPageDrafts(scope, (busy) => reports.push(busy))
+    const { replyWork } = mailMemoryOf(scope)
+    replyWork.change('a', (work) => ({ ...work, instruction: '只在页面里' }))
+    taskDraftOf(scope).write('做一份报告')
+    replyWork.retain(new Set())
+    const clear = trackPendingDraft(scope)
+    taskDraftOf(scope).write('')
+    expect(reports).toEqual([false, true])
+    clear()
+    const release = unsavedWorkOf(scope).trackMailDraft()
+    release()
+    stop()
+    taskDraftOf(scope).write('旧账号的迟到修改')
+    const next = watchPageDrafts({}, (busy) => reports.push(busy))
+    expect(reports).toEqual([false, true, false, true, false, false])
+    next()
+  })
+
   it('checks new and existing group messages, including images without text', () => {
     const scope = {}
     const keeper = groupChatKeeperOf(scope)

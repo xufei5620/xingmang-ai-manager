@@ -13,9 +13,13 @@ import { requiredWorkspacePath } from './common'
 
 export function parseCliUninstallOptions(value: unknown): CliUninstallOptions {
   if (value === undefined) return {}
-  if (!isRecord(value) || Object.keys(value).some((key) => key !== 'reinstall')
+  if (!isRecord(value) || Object.keys(value).some((key) => key !== 'reinstall' && key !== 'targetId')
+    || (value.targetId !== undefined && (typeof value.targetId !== 'string' || !/^[0-9a-f]{64}$/.test(value.targetId)))
     || (value.reinstall !== undefined && typeof value.reinstall !== 'boolean')) throw new Error('卸载参数格式错误')
-  return value.reinstall === true ? { reinstall: true } : {}
+  return {
+    ...(value.reinstall === true ? { reinstall: true } : {}),
+    ...(value.targetId !== undefined ? { targetId: value.targetId } : {}),
+  }
 }
 
 export function parseConfigSavePayload(payload: unknown): ConfigSavePayload {

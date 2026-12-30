@@ -292,6 +292,24 @@ describe('agent tool facts', () => {
     expect(cliUpdateTarget('codex', ahead)).toBeNull()
   })
 
+  it.each([true, false])('carries only a removable CLI target and its external flag (%s) next to the redacted location', (external) => {
+    const targetId = 'a1'.repeat(32)
+    const uninstall = { available: true, targetId, external, manualCommand: 'never expose this' }
+    const given = facts({
+      clis: { codex: cli({ uninstall }), claude: cli({ uninstall: { ...uninstall, available: false } }), grok: cli({ installed: false, uninstall }) },
+      codexDesktop: { installed: true, uninstall },
+    })
+    const codex = tool('codex', given)
+    expect(codex).toMatchObject({
+      canUninstall: true, locationLabel: '用户文件夹\\AppData\\Roaming\\npm', uninstallTargetId: targetId, uninstallExternal: external,
+    })
+    expect(JSON.stringify(codex)).not.toMatch(/zhang|never expose this/)
+    for (const id of ['claude', 'grok', 'codex-desktop'] as const) {
+      expect(tool(id, given)).not.toHaveProperty('uninstallTargetId')
+      expect(tool(id, given)).not.toHaveProperty('uninstallExternal')
+    }
+  })
+
   it('never shows the user name in a location, and hides store folders', () => {
     expect(describeLocation(`${home}\\AppData\\Roaming\\npm`, home, 'win32')).toBe('用户文件夹\\AppData\\Roaming\\npm')
     expect(describeLocation('/Users/zhang/.xingmang/tools', '/Users/zhang', 'darwin')).toBe('用户文件夹/.xingmang/tools')

@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AiAssetMetadataStore, aiAssetMetadataShardOf, mergeAiAssetMetadataItems, parseTransferredAiAssetMetadataItems } from './ai-asset-metadata-store'
 
@@ -67,6 +68,184 @@ afterEach(() => {
 })
 
 describe('AiAssetMetadataStore', () => {
+  it('starts just the confirmed shard over, preserving the damaged bytes and the other recycle-bin marks', async () => {
+    const { root, store } = fixture()
+    const other = 'b'.repeat(43)
+    await store.softDelete(7, other)
+    await store.rename(7, assetId, '原名')
+    const file = shardPathOf(root, 7, assetId)
+    const broken = Buffer.from([0x7b, 0x22, 0xff, 0x22])
+    fs.writeFileSync(file, broken)
+    const listing = await store.getForLibrary(7, true)
+    expect(listing.unavailable?.(assetId)).toBe(true)
+    expect(listing.recoveryId).toMatch(/^[a-f0-9]{32}$/)
+    expect((await store.getForLibrary(7, true)).recoveryId).toBe(listing.recoveryId)
+    await expect(store.recoverMetadata(8, listing.recoveryId!, () => true)).resolves.toBe(false)
+    await expect(store.recoverMetadata(7, listing.recoveryId!, () => false)).resolves.toBe(false)
+    expect(fs.readFileSync(file)).toEqual(broken)
+    expect(fs.readdirSync(path.dirname(file))).toHaveLength(2)
+    const recover = () => store.recoverMetadata(7, listing.recoveryId!, () => true)
+    await expect(Promise.all([recover(), recover()])).resolves.toEqual([true, false])
+    const backups = fs.readdirSync(path.dirname(file)).filter((name) => name.endsWith('.bak'))
+    expect(backups).toHaveLength(1)
+    expect(fs.readFileSync(path.join(path.dirname(file), backups[0]))).toEqual(broken)
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ version: 5, userId: 7, shard: aiAssetMetadataShardOf(assetId), items: [] })
+    const sibling = idInShardOf('new')
+    await store.setSource(7, sibling, 'generated', '新图')
+    const next = await new AiAssetMetadataStore({ outputRoot: root }).getForLibrary(7, true)
+    expect(next.unavailable).toBeUndefined()
+    expect(next.recoveryId).toBeUndefined()
+    expect(next.records[sibling].prompt).toBe('新图')
+    expect(next.records[other].deletedAt).toBeDefined()
+  })
+
+  it('only offers to start over for confirmed damage, not a busy, future, oversized or foreign file', async () => {
+    const { root } = fixture()
+    const store = new AiAssetMetadataStore({ outputRoot: root, maximumShardBytes: 256 })
+    const file = shardPathOf(root, 7, assetId)
+    await store.rename(7, assetId, '原名')
+    const release = holdForScan(file)
+    expect(await store.getForLibrary(7, true)).not.toHaveProperty('recoveryId')
+    release()
+    const shard = aiAssetMetadataShardOf(assetId)
+    for (const content of [
+      ' '.repeat(257),
+      '{"version":6,"userId":7,"items":[',
+      JSON.stringify({ version: 6, userId: 7, shard, items: [] }),
+      JSON.stringify({ version: 5, userId: 8, shard, items: [] }),
+      JSON.stringify({ version: 5, userId: 7, shard: (shard + 1) % 16, items: [] }),
+    ]) {
+      fs.writeFileSync(file, content)
+      const listing = await store.getForLibrary(7, true)
+      expect(listing.unavailable?.(assetId)).toBe(true)
+      expect(listing.recoveryId).toBeUndefined()
+      expect(fs.readFileSync(file, 'utf8')).toBe(content)
+    }
+    fs.writeFileSync(file, JSON.stringify({ version: 5, userId: 7, shard, items: [null] }))
+    expect((await store.getForLibrary(7, true)).recoveryId).toBeDefined()
+  })
+
+  it('never applies a confirmation to a file changed while the warning was open', async () => {
+    const { root, store } = fixture()
+    const file = shardPathOf(root, 7, assetId)
+    await store.rename(7, assetId, '客户修好的名字')
+    const original = fs.readFileSync(file)
+    fs.writeFileSync(file, '{bad')
+    const { recoveryId } = await store.getForLibrary(7, true)
+    expect(recoveryId).toBeDefined()
+    fs.writeFileSync(file, '{new')
+    await expect(store.recoverMetadata(7, recoveryId!, () => true)).resolves.toBe(false)
+    const next = await store.getForLibrary(7, true)
+    expect(next.recoveryId).not.toBe(recoveryId)
+    fs.writeFileSync(file, original)
+    await expect(store.recoverMetadata(7, next.recoveryId!, () => true)).resolves.toBe(false)
+    expect(fs.readFileSync(file)).toEqual(original)
+    expect(fs.readdirSync(path.dirname(file))).toEqual([path.basename(file)])
+  })
+
+  it('does not reset a future layout even if the name in it is not valid UTF-8', async () => {
+    const { root, store } = fixture()
+    const file = shardPathOf(root, 7, assetId)
+    await store.rename(7, assetId, '名字')
+    const bytes = Buffer.from(fs.readFileSync(file, 'utf8').replace('"version":5', '"version":6'))
+    bytes[bytes.indexOf('名字')] = 0xff
+    fs.writeFileSync(file, bytes)
+    const listing = await store.getForLibrary(7, true)
+    expect(listing.unavailable?.(assetId)).toBe(true)
+    expect(listing.recoveryId).toBeUndefined()
+    expect(fs.readFileSync(file)).toEqual(bytes)
+  })
+
+  it('preserves damage on a backup failure and rechecks the source after a slow backup', async () => {
+    const { root, store } = fixture()
+    await store.rename(7, assetId, '外面修好了')
+    const file = shardPathOf(root, 7, assetId)
+    const original = fs.readFileSync(file)
+    fs.writeFileSync(file, '{broken')
+    const { recoveryId } = await store.getForLibrary(7, true)
+    const recover = () => store.recoverMetadata(7, recoveryId!, () => true)
+    const rename = fs.promises.rename
+    const write = vi.spyOn(fs.promises, 'rename').mockRejectedValueOnce(Object.assign(new Error('磁盘满了'), { code: 'ENOSPC' }))
+    await expect(recover()).rejects.toThrow()
+    expect(fs.readFileSync(file, 'utf8')).toBe('{broken')
+    expect(fs.readdirSync(path.dirname(file))).toEqual([path.basename(file)])
+    write.mockImplementationOnce(async (from, to) => {
+      await rename(from, to)
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      fs.writeFileSync(file, original)
+    })
+    await expect(recover()).rejects.toThrow('变化')
+    expect(fs.readFileSync(file)).toEqual(original)
+    const backup = fs.readdirSync(path.dirname(file)).find((name) => name.endsWith('.bak'))
+    expect(fs.readFileSync(path.join(path.dirname(file), backup!), 'utf8')).toBe('{broken')
+  })
+
+  it('requires separate confirmation for each damaged shard', async () => {
+    const { root, store } = fixture()
+    const other = 'b'.repeat(43)
+    await store.rename(7, assetId, '甲')
+    await store.rename(7, other, '乙')
+    for (const id of [assetId, other]) fs.writeFileSync(shardPathOf(root, 7, id), '{broken')
+    const first = await store.getForLibrary(7, true)
+    await expect(store.recoverMetadata(7, first.recoveryId!, () => true)).resolves.toBe(true)
+    const second = await store.getForLibrary(7, true)
+    expect(second.unavailable?.(assetId)).not.toEqual(second.unavailable?.(other))
+    expect(second.recoveryId).not.toBe(first.recoveryId)
+    await expect(store.recoverMetadata(7, first.recoveryId!, () => true)).resolves.toBe(false)
+    await expect(store.recoverMetadata(7, second.recoveryId!, () => true)).resolves.toBe(true)
+    expect((await store.getForLibrary(7, true)).unavailable).toBeUndefined()
+  })
+
+  it('archives the confirmed broken legacy file without discarding existing shards', async () => {
+    const { root, store } = fixture()
+    await store.rename(7, assetId, '保留的名字')
+    const directory = path.join(root, 'user-7')
+    const file = path.join(directory, 'asset-metadata.json')
+    fs.writeFileSync(file, '{broken')
+    const { recoveryId, unavailable } = await store.getForLibrary(7, true)
+    expect(unavailable?.(assetId)).toBe(true)
+    expect(recoveryId).toBeDefined()
+    await expect(store.recoverMetadata(7, recoveryId!, () => true)).resolves.toBe(true)
+    expect(fs.existsSync(file)).toBe(false)
+    const backup = fs.readdirSync(directory).find((name) => name.endsWith('.bak'))
+    expect(fs.readFileSync(path.join(directory, backup!), 'utf8')).toBe('{broken')
+    expect((await store.getAll(7))[assetId].displayName).toBe('保留的名字')
+  })
+
+  it('does not replace a broken shard or let an older name hide an unreadable recycle-bin mark', async () => {
+    const { root, store } = fixture()
+    const other = 'b'.repeat(43)
+    const updatedAt = '2026-08-01T00:00:00.000Z'
+    await store.softDelete(7, assetId)
+    const file = shardPathOf(root, 7, assetId)
+    const original = fs.readFileSync(file)
+    fs.writeFileSync(file, '{broken')
+    const legacy = path.join(root, 'user-7', 'asset-metadata.json')
+    const old = JSON.stringify({ version: 4, userId: 7, items: [
+      { assetId, displayName: '已放进回收站', updatedAt },
+      { assetId: other, displayName: '另一天', tags: ['保留'], updatedAt },
+    ] })
+    fs.writeFileSync(legacy, old)
+
+    await expect(store.getAll(7)).rejects.toThrow('回收站')
+    await expect(store.getMany(7, [assetId])).rejects.toThrow('回收站')
+    const partial = await store.getForLibrary(7)
+    expect(partial.unavailable?.(assetId)).toBe(true)
+    expect(partial.unavailable?.(other)).toBe(false)
+    expect(partial.records).toEqual({ [other]: { displayName: '另一天', tags: ['保留'], updatedAt } })
+    expect(shardFiles(path.dirname(legacy))).toEqual([path.basename(file)])
+    await expect(store.updatePreferences(7, assetId, { tags: ['新标签'] })).rejects.toThrow('回收站')
+    await expect(store.softDelete(7, idInShardOf('sibling'))).rejects.toThrow('回收站')
+    expect(fs.readFileSync(file, 'utf8')).toBe('{broken')
+    expect(fs.readFileSync(legacy, 'utf8')).toBe(old)
+    await expect(store.getMany(7, [other])).resolves.toMatchObject({ [other]: { displayName: '另一天', tags: ['保留'] } })
+    fs.writeFileSync(file, original)
+    await expect(store.getAll(7)).resolves.toMatchObject({
+      [assetId]: { displayName: '已放进回收站', deletedAt: '2026-08-14T09:00:00.000Z' },
+      [other]: { displayName: '另一天', tags: ['保留'] },
+    })
+  })
+
   it('moves assets to the recycle bin and back without touching any file', async () => {
     const { store } = fixture()
     await store.rename(7, assetId, '产品主视觉')
@@ -154,10 +333,10 @@ describe('AiAssetMetadataStore', () => {
       userId: 8,
       items: [{ assetId, deletedAt: 'yesterday', updatedAt: '2026-08-01T00:00:00.000Z' }],
     }), 'utf8')
-    // Unparseable state is quarantined rather than reinterpreted, so a bad
-    // timestamp cannot silently resurrect a deleted asset.
-    await expect(store.getMany(8, [assetId])).resolves.toEqual({})
-    expect(fs.readdirSync(otherRoot)).toContain('asset-metadata.json.corrupt-1786698000000-metadata-backup-id.bak')
+    // Unparseable state must keep blocking a fallback to an unnamed, visible asset.
+    await expect(store.getMany(8, [assetId])).rejects.toThrow('回收站')
+    expect(fs.readdirSync(otherRoot)).toEqual(['asset-metadata.json'])
+    expect(fs.readFileSync(path.join(otherRoot, 'asset-metadata.json'), 'utf8')).toContain('yesterday')
   })
 
   it('records the generating prompt beside the source and keeps it out of user edits', async () => {
@@ -274,14 +453,18 @@ describe('AiAssetMetadataStore', () => {
     }
   })
 
-  it('backs up malformed state and safely starts fresh metadata', async () => {
+  it('leaves malformed single-file state intact and resumes only after it can be read', async () => {
     const { root, store } = fixture()
     const accountRoot = path.join(root, 'user-7')
     fs.mkdirSync(accountRoot, { recursive: true })
     fs.writeFileSync(path.join(accountRoot, 'asset-metadata.json'), '{broken', 'utf8')
 
-    await expect(store.getMany(7, [assetId])).resolves.toEqual({})
-    expect(fs.readFileSync(path.join(accountRoot, 'asset-metadata.json.corrupt-1786698000000-metadata-backup-id.bak'), 'utf8')).toBe('{broken')
+    await expect(store.getMany(7, [assetId])).rejects.toThrow('回收站')
+    await expect(store.rename(7, assetId, '不能覆盖')).rejects.toThrow('回收站')
+    expect((await store.getForLibrary(7)).unavailable?.(assetId)).toBe(true)
+    expect(fs.readdirSync(accountRoot)).toEqual(['asset-metadata.json'])
+    expect(fs.readFileSync(path.join(accountRoot, 'asset-metadata.json'), 'utf8')).toBe('{broken')
+    fs.writeFileSync(path.join(accountRoot, 'asset-metadata.json'), JSON.stringify({ version: 4, userId: 7, items: [] }))
     await store.rename(7, assetId, '恢复后的名称')
     expect(readShards(accountRoot)).toEqual([{
       version: 5,
@@ -293,7 +476,7 @@ describe('AiAssetMetadataStore', () => {
     expect(fs.existsSync(path.join(accountRoot, 'asset-metadata.json'))).toBe(false)
   })
 
-  it('backs up a shard holding a record that belongs to another shard', async () => {
+  it('refuses a shard holding a record that belongs to another shard and leaves it in place', async () => {
     const { root, store } = fixture()
     const shardDirectory = path.join(root, 'user-7', 'asset-metadata')
     fs.mkdirSync(shardDirectory, { recursive: true })
@@ -306,9 +489,10 @@ describe('AiAssetMetadataStore', () => {
       items: [{ assetId, displayName: '放错了', updatedAt: '2026-08-01T00:00:00.000Z' }],
     }), 'utf8')
 
-    await expect(store.getAll(7)).resolves.toEqual({})
-    expect(fs.existsSync(misplaced)).toBe(false)
-    expect(fs.readdirSync(shardDirectory)).toContain(`shard-${wrong.toString(16)}.json.corrupt-1786698000000-metadata-backup-id.bak`)
+    await expect(store.getAll(7)).rejects.toThrow('回收站')
+    expect(fs.existsSync(misplaced)).toBe(true)
+    expect(fs.readdirSync(shardDirectory)).toEqual([path.basename(misplaced)])
+    expect(fs.readFileSync(misplaced, 'utf8')).toContain('放错了')
   })
 
   it('leaves a shard it cannot read right now as it is and saves nothing over it', async () => {
@@ -338,23 +522,51 @@ describe('AiAssetMetadataStore', () => {
     })
   })
 
-  it('starts a broken shard over only once the broken file is out of the way', async () => {
+  it('never renames a broken shard, even when a rename would succeed', async () => {
     const { root, store } = fixture()
     const shardPath = shardPathOf(root, 7, assetId)
     fs.mkdirSync(path.dirname(shardPath), { recursive: true })
     fs.writeFileSync(shardPath, '{broken', 'utf8')
     const rename = vi.spyOn(fs.promises, 'rename').mockRejectedValueOnce(busy('rename'))
 
-    // The backup could not be made, so writing now would leave no copy at all.
-    await expect(store.rename(7, assetId, '新名字')).rejects.toThrow('EBUSY')
+    await expect(store.rename(7, assetId, '新名字')).rejects.toThrow('回收站')
+    expect(rename).not.toHaveBeenCalled()
     expect(fs.readFileSync(shardPath, 'utf8')).toBe('{broken')
     rename.mockRestore()
 
-    await expect(store.rename(7, assetId, '新名字')).resolves.toMatchObject({ displayName: '新名字' })
-    expect(fs.readFileSync(`${shardPath}.corrupt-1786698000000-metadata-backup-id.bak`, 'utf8')).toBe('{broken')
+    await expect(store.rename(7, assetId, '新名字')).rejects.toThrow('回收站')
+    expect(fs.readFileSync(shardPath, 'utf8')).toBe('{broken')
+    expect(fs.readdirSync(path.dirname(shardPath))).toEqual([path.basename(shardPath)])
   })
 
-  it('sets aside a shard larger than it would ever write instead of refusing it forever', async () => {
+  it('preserves unknown versions with random inputs even when the records look valid', async () => {
+    const { root, store } = fixture()
+    const file = shardPathOf(root, 7, assetId)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const updatedAt = '2026-08-01T00:00:00.000Z'
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 6 }), fc.boolean(), async (version, deleted) => {
+      const items = [{ assetId, updatedAt, ...(deleted ? { deletedAt: updatedAt } : {}) }]
+      const bytes = JSON.stringify({ version, userId: 7, shard: aiAssetMetadataShardOf(assetId), items })
+      fs.writeFileSync(file, bytes)
+      await expect(store.getMany(7, [assetId])).rejects.toThrow('回收站')
+      await expect(store.forget(7, assetId)).rejects.toThrow('回收站')
+      expect(fs.readFileSync(file, 'utf8')).toBe(bytes)
+    }), { numRuns: 16 })
+  })
+
+  it('refuses to silently replace a damaged UTF-8 name on the next write', async () => {
+    const { root, store } = fixture()
+    await store.rename(7, assetId, '作品名字')
+    const file = shardPathOf(root, 7, assetId)
+    const bytes = fs.readFileSync(file)
+    bytes[bytes.indexOf('作品名字')] = 0xff
+    fs.writeFileSync(file, bytes)
+    await expect(store.markUsed(7, assetId)).rejects.toThrow('回收站')
+    expect((await store.getForLibrary(7)).unavailable?.(assetId)).toBe(true)
+    expect(fs.readFileSync(file)).toEqual(bytes)
+  })
+
+  it('keeps an oversized shard in place until a reader can handle it', async () => {
     const { root, store } = fixture()
     await store.setSource(7, assetId, 'generated', '猫'.repeat(2_000))
     const shardPath = shardPathOf(root, 7, assetId)
@@ -366,10 +578,11 @@ describe('AiAssetMetadataStore', () => {
       maximumShardBytes: size - 1,
     })
 
-    // No write of this store can produce it, so waiting would never make it
-    // readable; it is treated like any other content that is not metadata.
-    await expect(smaller.getAll(7)).resolves.toEqual({})
-    expect(fs.statSync(`${shardPath}.corrupt-1786698000000-metadata-backup-id.bak`).size).toBe(size)
+    await expect(smaller.getAll(7)).rejects.toThrow('回收站')
+    await expect(smaller.markUsed(7, assetId)).rejects.toThrow('回收站')
+    expect(fs.statSync(shardPath).size).toBe(size)
+    expect(fs.readdirSync(path.dirname(shardPath))).toEqual([path.basename(shardPath)])
+    expect((await store.getAll(7))[assetId].prompt).toBe('猫'.repeat(2_000))
   })
 
   it('merges legacy records without dropping either side and is idempotent', async () => {
@@ -450,6 +663,9 @@ describe('AiAssetMetadataStore', () => {
 
     const migrated = await store.getAll(7)
     expect(migrated).toEqual(Object.fromEntries(items.map(({ assetId: id, ...metadata }) => [id, metadata])))
+    expect(fs.readdirSync(accountRoot)).toEqual(['asset-metadata.json'])
+    expect(fs.readFileSync(path.join(accountRoot, 'asset-metadata.json'), 'utf8')).toBe(original)
+    await store.markUsed(7, items[1].assetId)
     expect(fs.existsSync(path.join(accountRoot, 'asset-metadata.json'))).toBe(false)
     expect(fs.readFileSync(path.join(accountRoot, 'asset-metadata.json.migrated-1786698000000-metadata-backup-id.bak'), 'utf8')).toBe(original)
     expect(readShards(accountRoot).flatMap((shard) => shard.items)).toHaveLength(40)
@@ -475,12 +691,14 @@ describe('AiAssetMetadataStore', () => {
     fs.linkSync(legacyPath, extraLink)
     const other = 'b'.repeat(43)
 
-    await expect(store.getAll(7)).resolves.toEqual({})
-    await store.rename(7, other, '升级后改的名')
+    await expect(store.getAll(7)).rejects.toThrow('单链接')
+    await expect(store.rename(7, other, '升级后改的名')).rejects.toThrow('单链接')
+    expect((await store.getForLibrary(7)).unavailable?.(assetId)).toBe(true)
     expect(fs.readFileSync(legacyPath, 'utf8')).toBe(content)
     expect(fs.readdirSync(accountRoot).filter((name) => name.endsWith('.bak'))).toEqual([])
 
     fs.rmSync(extraLink)
+    await store.rename(7, other, '升级后改的名')
     await expect(store.getAll(7)).resolves.toMatchObject({
       [assetId]: { displayName: '旧名称' },
       [other]: { displayName: '升级后改的名' },
@@ -507,6 +725,8 @@ describe('AiAssetMetadataStore', () => {
 
     fs.rmSync(blocker)
     await expect(store.getAll(7)).resolves.toMatchObject({ [assetId]: { prompt: '一只猫' } })
+    expect(fs.readFileSync(legacyPath, 'utf8')).toBe(content)
+    await store.markUsed(7, assetId)
     expect(fs.existsSync(legacyPath)).toBe(false)
     expect(readShards(accountRoot).flatMap((shard) => shard.items)).toHaveLength(1)
   })

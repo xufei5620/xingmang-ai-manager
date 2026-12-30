@@ -62,6 +62,22 @@ describe('resolveMacAppBundlePath', () => {
 })
 
 describe('runMacUninstall', () => {
+  it('waits for a login cleanup warning before quitting only if the requested step failed', async () => {
+    for (const clearLoginRecords of [true, false]) {
+      for (const success of [true, false]) {
+        const { calls, dependencies } = fixture({ clearLoginRecords: async () => success })
+        await runMacUninstall(dependencies, { clearLoginRecords, removeManagedTools: false }, async (message: string) => {
+          await Promise.resolve()
+          expect(message).toContain('登录记录')
+          calls.push('warning')
+        })
+        expect(calls.filter((call) => call === 'warning' || call === 'quit')).toEqual(
+          clearLoginRecords && !success ? ['warning', 'quit'] : ['quit'],
+        )
+      }
+    }
+  })
+
   it('takes the hooks back and restores the network before moving the app to the Trash and quitting', async () => {
     const { calls, dependencies } = fixture()
     const result = await runMacUninstall(dependencies, keepEverything)
@@ -111,7 +127,7 @@ describe('runMacUninstall', () => {
       clearLoginRecords: async () => false,
       report: (line) => { lines.push(line) },
     })
-    const result = await runMacUninstall(dependencies, { clearLoginRecords: true, removeManagedTools: true })
+    const result = await runMacUninstall(dependencies, { clearLoginRecords: true, removeManagedTools: true }, async () => undefined)
     expect(result).toEqual({ trashed: true, leftovers: ['cli-hooks', 'login-item', 'tools', 'records'] })
     expect(calls).toContain('quit')
     expect(lines).toEqual(['backup: disk full', 'cli hooks: locked'])

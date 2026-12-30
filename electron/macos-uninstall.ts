@@ -85,9 +85,15 @@ async function attempt(
   }
 }
 
+async function showLoginCleanupWarning(message: string): Promise<void> {
+  const { dialog } = require('electron') as typeof import('electron')
+  await dialog.showMessageBox({ type: 'warning', message, buttons: ['知道了'], noLink: true })
+}
+
 export async function runMacUninstall(
   dependencies: MacUninstallDependencies,
   request: AppUninstallRequest,
+  warn = showLoginCleanupWarning,
 ): Promise<AppUninstallResult> {
   if (dependencies.platform !== 'darwin') throw new Error('请在本机使用系统自带的方式卸载星芒')
   // 开发时的 execPath 是 node_modules 里的 Electron.app，移进废纸篓的就是它。
@@ -130,6 +136,10 @@ export async function runMacUninstall(
   await attempt(dependencies, 'update cache', () => dependencies.removeUpdaterCache())
   if (request.clearLoginRecords && !await attempt(dependencies, 'login records', () => dependencies.clearLoginRecords())) {
     leftovers.push('records')
+    // 移到废纸篓后会直接退出，界面收不到这次清理的结果。
+    try {
+      await warn('星芒已移到废纸篓，但登录记录未全部清除。请先不要把电脑交给别人，重新安装星芒后再清除，或联系客服。')
+    } catch { report(dependencies, 'login records: 未能显示清理提示') }
   }
   dependencies.quit()
   return { trashed: true, leftovers }

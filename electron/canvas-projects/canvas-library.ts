@@ -10,7 +10,7 @@ import { discardGenerationStash, publishGenerationResult, stashGenerationResult 
 import { readRecoveryFile, withRecoveryFile } from '../recovery-files'
 import { isRecoveryUuid, parseStrictJson } from '../recovery-inbox-v1'
 import { objectIndex, type RecoveryRoot } from '../recovery-media-root'
-import type { CanvasAssetOrigin, CanvasAssetPage, CanvasAssetSummary } from '../ui-bridge/core/canvas-contract'
+import type { CanvasAssetOrigin, CanvasAssetPage, CanvasAssetQuery, CanvasAssetSummary } from '../ui-bridge/core/canvas-contract'
 import { isCanvasTimestamp } from './canvas-document'
 import { CanvasFailure, canvasMessages } from './canvas-failure'
 import type { CanvasFolder } from './canvas-folder'
@@ -18,8 +18,10 @@ import { readKeptJson, writeKeptJson, type KeptJsonFormat } from './kept-json-fi
 
 export const maximumPictureBytes = 64 * 1024 * 1024
 export const maximumVideoBytes = 512 * 1024 * 1024
-/** 清单只记最近这么多张。再早的图还在文件夹里，用着它的画布照样显示。 */
+/** 不能为了多收一张，挤掉客户没有移走的作品。 */
 export const maximumListed = 5_000
+/** 一次最多导入 50 张。在下一次有可能放不下之前就提示。 */
+const warnWhenRemaining = 50
 const origins = ['generated', 'edited', 'local', 'imported'] as const
 const extensions = ['png', 'jpg', 'webp'] as const
 const maximumModelName = 120
@@ -64,7 +66,28 @@ export interface CanvasVideo {
   readonly durationSeconds?: number
 }
 
-export type NewAsset = Pick<StoredAsset, 'title' | 'origin'> & { readonly modelName?: string }
+type CapacityChanged = (capacity: CanvasAssetPage['capacity']) => void
+
+export type NewAsset = Pick<StoredAsset, 'title' | 'origin'> & {
+  readonly modelName?: string
+  readonly slot?: string
+  readonly onAdded?: CapacityChanged
+}
+type ListedPicture = Pick<CanvasPicture, 'assetId' | 'width' | 'height'> | CanvasVideo
+
+function remainingSlots(assets: readonly StoredAsset[]): number {
+  return maximumListed - assets.reduce((count, asset) => count + (asset.removedAt ? 0 : 1), 0)
+}
+
+function capacityOf(remaining: number): CanvasAssetPage['capacity'] {
+  return remaining <= warnWhenRemaining ? { remaining, limit: maximumListed } : undefined
+}
+
+function assertRoom(remaining: number, count: number): void {
+  if (remaining >= count) return
+  const reason = remaining ? `只剩 ${remaining} 个位置` : '已满'
+  throw new CanvasFailure('LIMIT_REACHED', `「我的素材」最多收录 ${maximumListed} 个素材，${reason}。请先保存到别处，再从「我的素材」删除不用的素材。`)
+}
 
 function isStoredAsset(value: unknown): value is StoredAsset {
   return hasExactKeys(value, ['assetId', 'title', 'origin', 'modelName', 'width', 'height', 'createdAt', 'removedAt'], ['kind', 'durationSeconds'])
@@ -165,6 +188,33 @@ async function locate(root: RecoveryRoot, folder: CanvasFolder, assetId: string,
 
 export function createCanvasLibrary(options: { now?(): number } = {}) {
   const now = options.now ?? Date.now
+  // 同一人重新登录、搬盘仍在等同一批作品。不同站上的同号账号不能互相占位置。
+  const reservations = new Map<string, Set<string>>()
+
+  function ownerKey({ owner }: CanvasFolder): string {
+    return `${owner.siteId}/${owner.userId}`
+  }
+
+  function available(folder: CanvasFolder, assets: readonly StoredAsset[]): number {
+    return Math.max(0, remainingSlots(assets) - (reservations.get(ownerKey(folder))?.size ?? 0))
+  }
+
+  function hold(folder: CanvasFolder, slots: readonly string[]): void {
+    const key = ownerKey(folder)
+    const held = reservations.get(key) ?? new Set<string>()
+    for (const slot of slots) held.add(slot)
+    reservations.set(key, held)
+  }
+
+  function free(folder: CanvasFolder, slots: readonly string[]): boolean {
+    const key = ownerKey(folder)
+    const held = reservations.get(key)
+    if (!held) return false
+    const before = held.size
+    for (const slot of slots) held.delete(slot)
+    if (!held.size) reservations.delete(key)
+    return held.size !== before
+  }
 
   function filePath(root: RecoveryRoot): string {
     return path.join(root.directory, 'projects', 'v1', 'library.json')
@@ -181,16 +231,54 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
     return { version: 1, assets: [] }
   }
 
-  async function update(folder: CanvasFolder, change: (assets: readonly StoredAsset[]) => readonly StoredAsset[]): Promise<void> {
+  async function requireRoom(folder: CanvasFolder, count: number): Promise<void> {
+    const { assets } = await folder.read((root) => load(root, 'update'))
+    assertRoom(available(folder, assets), count)
+  }
+
+  // 把核对和占位放在同一个写锁里。读旧图、排队和等服务器时都不占锁。
+  async function reserve(folder: CanvasFolder, slots: readonly string[], changed: CapacityChanged): Promise<void> {
+    if (!slots.length) return
+    try {
+      const capacity = await folder.change(async (root) => {
+        const { assets } = await load(root, 'update')
+        const remaining = available(folder, assets)
+        assertRoom(remaining, slots.length)
+        hold(folder, slots)
+        return capacityOf(remaining - slots.length)
+      })
+      if (capacity) changed(capacity)
+    } catch (error) {
+      // 写锁返回前还会核对登录和文件夹，回调跑完也可能失败。
+      free(folder, slots)
+      throw error
+    }
+  }
+
+  async function release(folder: CanvasFolder, slots: readonly string[], changed: CapacityChanged): Promise<void> {
+    if (!free(folder, slots)) return
+    try {
+      const { assets } = await folder.read((root) => load(root, 'update'))
+      const remaining = available(folder, assets)
+      if (remaining <= warnWhenRemaining + slots.length) changed(capacityOf(remaining))
+    } catch {
+      // 盘断开、换号或界面关闭时也要放手。刷新提醒失败不影响原来的结果。
+    }
+  }
+
+  async function checkBeforeSend(folder: CanvasFolder, slot: string): Promise<void> {
     await folder.change(async (root) => {
       const { assets } = await load(root, 'update')
-      const next = change(assets)
-      if (next === assets) return
-      // 装不下时先丢已经移走的，再丢最早的。
-      const kept = next.length <= maximumListed ? next : next.filter(({ removedAt }) => !removedAt).slice(0, maximumListed)
-      const version = kept.some(({ kind }) => kind === 'video') ? 2 : 1
-      await writeKeptJson(filePath(root), { version, assets: kept }, libraryFormat, folder.assertCurrent)
+      // 补存已付费的作品、换盘都可能让位置变少，按占位顺序把剩下的留给先来的。
+      const index = [...(reservations.get(ownerKey(folder)) ?? [])].indexOf(slot)
+      if (index < 0) throw new CanvasFailure('WRITE_FAILED', canvasMessages.writeFailed)
+      assertRoom(Math.max(0, remainingSlots(assets) - index), 1)
     })
+  }
+
+  async function save(root: RecoveryRoot, folder: CanvasFolder, assets: readonly StoredAsset[]): Promise<void> {
+    const version = assets.some(({ kind }) => kind === 'video') ? 2 : 1
+    await writeKeptJson(filePath(root), { version, assets }, libraryFormat, folder.assertCurrent)
   }
 
   async function readFrom(root: RecoveryRoot, folder: CanvasFolder, assetId: string, assertCurrent: () => void): Promise<CanvasPicture | 'unknown' | null> {
@@ -288,16 +376,40 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
     })
   }
 
-  /** 已经在素材文件夹里的（生成好的）记进清单。重复记不会变成两条。 */
-  async function register(folder: CanvasFolder, asset: Pick<CanvasPicture, 'assetId' | 'width' | 'height'> | CanvasVideo, details: NewAsset): Promise<CanvasAssetSummary> {
-    const video = 'kind' in asset ? asset : null
-    const entry: StoredAsset = {
-      assetId: asset.assetId, title: buildAssetTitle(details.title, video ? '视频' : '图片'), origin: details.origin, modelName: listedModelName(details.modelName),
-      ...assetSize(asset.width, asset.height, maximumListedSide), createdAt: new Date(now()).toISOString(), removedAt: null,
-      ...(video ? { kind: 'video', ...(isDuration(video.durationSeconds) ? { durationSeconds: video.durationSeconds } : {}) } : {}),
-    }
-    await update(folder, (assets) => assets.some(({ assetId }) => assetId === entry.assetId) ? assets : [entry, ...assets])
-    return summarize(entry)
+  /** 付过钱的作品可以反复补登记。导入的则在同一次写锁里先核余量，再写文件和清单。 */
+  async function register(folder: CanvasFolder, source: ListedPicture | ((root: RecoveryRoot) => Promise<ListedPicture>), details: NewAsset): Promise<CanvasAssetSummary> {
+    const stored = await folder.change(async (root) => {
+      const { assets } = await load(root, 'update')
+      if (typeof source !== 'function') {
+        const known = assets.find(({ assetId }) => assetId === source.assetId)
+        if (known) return { entry: known }
+      }
+      // 已生成的作品（直接传入原件）可以补记。上传和本机处理只能用尚未占用的位置。
+      const reserved = details.slot && reservations.get(ownerKey(folder))?.has(details.slot)
+      assertRoom(typeof source !== 'function' || reserved ? remainingSlots(assets) : available(folder, assets), 1)
+      const asset = typeof source === 'function' ? await source(root) : source
+      const video = 'kind' in asset ? asset : null
+      const entry: StoredAsset = {
+        assetId: asset.assetId, title: buildAssetTitle(details.title, video ? '视频' : '图片'), origin: details.origin, modelName: listedModelName(details.modelName),
+        ...assetSize(asset.width, asset.height, maximumListedSide), createdAt: new Date(now()).toISOString(), removedAt: null,
+        ...(video ? { kind: 'video', ...(isDuration(video.durationSeconds) ? { durationSeconds: video.durationSeconds } : {}) } : {}),
+      }
+      const next = [entry, ...assets]
+      // 尽量保留刚删除的那条，方便撤销。没有移走过任何素材时，上面的余量核对已拒绝写入。
+      if (next.length > maximumListed) {
+        let oldest = 0
+        for (const [index, { removedAt }] of next.entries()) {
+          if (removedAt && (!oldest || removedAt < next[oldest].removedAt!)) oldest = index
+        }
+        if (oldest) next.splice(oldest, 1)
+      }
+      await save(root, folder, next)
+      if (details.slot) free(folder, [details.slot])
+      return { entry, remaining: available(folder, next) }
+    })
+    // 只在真正新增并释放写锁后通知。生成页不必为了提醒余量再读一遍清单。
+    if (stored.remaining !== undefined) details.onAdded?.(capacityOf(stored.remaining))
+    return summarize(stored.entry)
   }
 
   /** 客户自己的图、本机处理出来的图：跟生成的图走同一条路存，先写旁边、核对过再放进去。 */
@@ -308,35 +420,43 @@ export function createCanvasLibrary(options: { now?(): number } = {}) {
     if (!size.width || !size.height || !isOneOf(size.extension, extensions)) {
       throw new CanvasFailure('PICTURE_UNSUPPORTED', canvasMessages.pictureUnsupported)
     }
+    const { width, height } = size
     const key: GenerationKey = { projectId, requestId: randomUUID() }
-    const assetId = await folder.change(async (root) => {
+    return register(folder, async (root) => {
       const stashed = await stashGenerationResult(root, key, bytes, folder.assertCurrent)
       const session = { owner: folder.owner, userData: folder.userData, assertCurrent: folder.assertCurrent }
       const published = await publishGenerationResult(session, root, key, stashed)
       try { discardGenerationStash(session, root, key, stashed) } catch { folder.assertCurrent() }
-      return published.objectId
-    })
-    return register(folder, { assetId, width: size.width, height: size.height }, details)
+      return { assetId: published.objectId, width, height }
+    }, details)
   }
 
   return {
-    read, register, add, openVideo, readVideoRange: readRange, measureVideo,
-    async list(folder: CanvasFolder, cursor: string | undefined, limit: number): Promise<CanvasAssetPage> {
+    read, register, add, requireRoom, reserve, release, checkBeforeSend, openVideo, readVideoRange: readRange, measureVideo,
+    // 已经付过费的视频恢复下载时仍要给它留位置，不能用满库挡住取回。
+    holdVideo: (folder: CanvasFolder, outputId: string) => hold(folder, [outputId]),
+    async list(folder: CanvasFolder, cursor: string | undefined, limit: number, query: CanvasAssetQuery = {}): Promise<CanvasAssetPage> {
       const { assets } = await folder.read(load)
+      const capacity = capacityOf(available(folder, assets))
+      const wanted = query.search?.trim().toLocaleLowerCase()
       // 按整份清单数位置：翻页中间刚好把上一页最后那张移走了，也接着往下，不从头再来。
       const after = cursor === undefined ? -1 : assets.findIndex(({ assetId }) => assetId === cursor)
-      if (cursor !== undefined && after < 0) return { assets: [] }
-      const rest = assets.slice(after + 1).filter(({ removedAt }) => !removedAt)
+      if (cursor !== undefined && after < 0) return { assets: [], capacity }
+      const rest = assets.slice(after + 1).filter(({ removedAt, kind, title }) => !removedAt
+        && (!query.kind || query.kind === (kind ?? 'image')) && (!wanted || title.toLocaleLowerCase().includes(wanted)))
       const page = rest.slice(0, limit)
-      return { assets: page.map(summarize), ...(rest.length > limit ? { nextCursor: page.at(-1)!.assetId } : {}) }
+      return { assets: page.map(summarize), ...(capacity && { capacity }), ...(rest.length > limit ? { nextCursor: page.at(-1)!.assetId } : {}) }
     },
     async describe(folder: CanvasFolder, assetId: string): Promise<CanvasAssetSummary | null> {
       const found = (await folder.read((root) => load(root, 'describe'))).assets.find((asset) => asset.assetId === assetId)
       return found ? summarize(found) : null
     },
-    setRemoved: (folder: CanvasFolder, assetId: string, removed: boolean) => update(folder, (assets) => {
-      if (!assets.some((asset) => asset.assetId === assetId)) throw new CanvasFailure('NOT_FOUND', canvasMessages.assetMissing)
-      return assets.map((asset) => asset.assetId === assetId ? { ...asset, removedAt: removed ? new Date(now()).toISOString() : null } : asset)
+    setRemoved: (folder: CanvasFolder, assetId: string, removed: boolean) => folder.change(async (root) => {
+      const { assets } = await load(root, 'update')
+      const current = assets.find((asset) => asset.assetId === assetId)
+      if (!current) throw new CanvasFailure('NOT_FOUND', canvasMessages.assetMissing)
+      if (!removed && current.removedAt) assertRoom(available(folder, assets), 1)
+      await save(root, folder, assets.map((asset) => asset.assetId === assetId ? { ...asset, removedAt: removed ? new Date(now()).toISOString() : null } : asset))
     }),
   }
 }

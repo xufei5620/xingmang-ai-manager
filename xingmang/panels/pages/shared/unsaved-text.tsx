@@ -83,7 +83,7 @@ export function useDraftWarnings(unsaved: string, saving: string, resume?: Resum
   useEffect(() => unsaved || saving ? track(unsaved, saving, resume, unconfirmed) : undefined, [unsaved, saving, track, resume, unconfirmed])
 }
 
-function createTracker(ask: (asking: Asking | null) => void): UnsavedTextTracker & { warning(asked?: string): string } {
+function createTracker(ask: (asking: Asking | null) => void, setDirty: (dirty: boolean) => void): UnsavedTextTracker & { warning(asked?: string): string } {
   const entries = new Set<TrackedText>()
   /** 客户已经答应离开，接着走的这一下，路上再碰到别的关口不再问一遍。 */
   let answered = false
@@ -102,10 +102,14 @@ function createTracker(ask: (asking: Asking | null) => void): UnsavedTextTracker
     track(unsaved, saving = '', resume, unconfirmed) {
       const entry = { unsaved, saving, resume, unconfirmed }
       entries.add(entry)
+      if (entries.size === 1) setDirty(true)
       return () => {
         entries.delete(entry)
         // 问着的时候存好了，或者整页被换掉（登录过期），这个问题就过时了。
-        if (entries.size === 0) ask(null)
+        if (entries.size === 0) {
+          setDirty(false)
+          ask(null)
+        }
       }
     },
     guard(leave) {
@@ -129,11 +133,12 @@ function createTracker(ask: (asking: Asking | null) => void): UnsavedTextTracker
 }
 
 /** 页面和设置各用一份：关设置时不问底下那一页，换页面时不问设置。退出登录、重启这类两处都要问，用 `joinLeaveGuards`。 */
-export function useUnsavedTextGuard(): { readonly tracker: ReturnType<typeof createTracker>; readonly question: ReactNode } {
+export function useUnsavedTextGuard(): { readonly tracker: ReturnType<typeof createTracker>; readonly question: ReactNode; readonly dirty: boolean } {
   const [asking, setAsking] = useState<Asking | null>(null)
-  const [tracker] = useState(() => createTracker(setAsking))
+  const [dirty, setDirty] = useState(false)
+  const [tracker] = useState(() => createTracker(setAsking, setDirty))
   const stay = useCallback(() => setAsking((current) => current === asking ? null : current), [asking])
-  return { tracker, question: asking && <UnsavedTextDialog asking={asking} onStay={stay} /> }
+  return { tracker, dirty, question: asking && <UnsavedTextDialog asking={asking} onStay={stay} /> }
 }
 
 /** 盖在页面上的那一层用：写了一半的只记自己的；要连底下那一页一起离开时，两处挨个问，都答应了才走。 */

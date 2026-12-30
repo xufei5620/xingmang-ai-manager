@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
 import { app, dialog, session, type BrowserWindow, type OpenDialogOptions } from 'electron'
-import type { AiMediaLibraryEntry } from '../../ai-media-asset-service'
+import type { AiMediaLibraryEntry, AiMediaLibraryPage } from '../../ai-media-asset-service'
 import { assetThumbnailUrl } from '../../asset-thumbnail'
 import type { ByteRange } from '../../byte-range'
 import type { UiResult } from '../../ui-bridge/core/common'
@@ -15,8 +15,13 @@ import type { UiAccountTicket, UiDomainEnvironment, UiDomainRuntime } from './ty
 import { createWorksHistory, type HistorySources } from './works-history'
 import { createWorksStore, listWorksAccounts, type SavedWork, type WorksAccount, type WorksStore } from './works-store'
 
+interface LibraryOptions {
+  readonly includeMetadataRecovery: true
+}
+
 export interface WorksDependencies extends HistorySources {
-  listLibrary(userId: number, limit: number): Promise<readonly AiMediaLibraryEntry[]>
+  listLibrary(userId: number, limit: number, options?: LibraryOptions): Promise<Pick<AiMediaLibraryPage, 'items' | 'metadataUnavailable' | 'metadataRecoveryId'>>
+  recoverMetadata(userId: number, recoveryId: string, isCurrent: () => boolean): Promise<boolean>
   readMedia(userId: number, kind: 'image' | 'video', assetId: string, select: (totalBytes: number) => ByteRange | null): Promise<{ readonly bytes: Buffer; readonly totalBytes: number; readonly mimeType: string }>
   store(account: WorksAccount): WorksStore
   accounts(): Promise<readonly WorksAccount[]>
@@ -46,7 +51,8 @@ function createDependencies(environment: UiDomainEnvironment): WorksDependencies
     legacyOutputRoot: () => environment.currentBusiness().aiOutputPlacement.root,
     legacyHome: app.isPackaged ? os.homedir() : undefined,
     captureRecovery: () => environment.currentBusiness().recovery.capture(),
-    listLibrary: async (userId, limit) => (await environment.currentBusiness().mediaAssets.listOwnedLibrary(userId, { limit })).items,
+    listLibrary: async (userId, limit, options) => environment.currentBusiness().mediaAssets.listOwnedLibrary(userId, { limit }, options),
+    recoverMetadata: (userId, recoveryId, isCurrent) => environment.currentBusiness().mediaAssets.recoverMetadata(userId, recoveryId, isCurrent),
     async readMedia(userId, kind, assetId, select) {
       const business = environment.currentBusiness()
       if (kind === 'video') {
@@ -93,6 +99,15 @@ function assetIdOf(work: Pick<SavedWork, 'id'>): string {
   return work.id.slice('image-'.length)
 }
 
+interface MetadataConfirmation {
+  readonly id: string
+  readonly storageId: string
+  readonly userId: number
+  readonly sessionRevision: number
+  readonly isCurrent: () => boolean
+  used: boolean
+}
+
 interface OpenedWork {
   readonly workId: string
   account: UiAccountTicket
@@ -116,6 +131,8 @@ export function createWorksRuntime(
   const listeners = new Set<(event: WorksDomainEvent) => void>()
   let opened: OpenedWork | null = null
   let choosing = false
+  let latestOverview: symbol | undefined
+  let confirmation: MetadataConfirmation | undefined
   // 名单改一次写一次，排着队来：同时改两样时后写的不能盖掉先写的。
   let tail: Promise<unknown> = Promise.resolve()
 
@@ -128,6 +145,20 @@ export function createWorksRuntime(
     // 公用部分已经挡过没登录的，走到这里没有只可能是正在换账号。
     if (!account) throw new Error('账号正在切换，请稍后重试')
     return account
+  }
+
+  function resetConfirmation(): void {
+    latestOverview = undefined
+    confirmation = undefined
+  }
+
+  async function readRecent(account: UiAccountTicket, options?: LibraryOptions) {
+    if (!account.isCurrent()) return null
+    const library = await dependencies.listLibrary(account.lease.userId, recentLimit, options).catch((error: unknown) => {
+      runtimeLog.exception('main', 'works.library-failed', error)
+      return null
+    })
+    return account.isCurrent() ? library : null
   }
 
   function change<T>(
@@ -284,18 +315,31 @@ export function createWorksRuntime(
     service: {
       async getWorks() {
         const account = requireAccount()
+        const { userId, sessionRevision } = account.lease
+        const request = Symbol()
+        latestOverview = request
+        const isCurrent = () => account.isCurrent() && account.lease.sessionRevision === sessionRevision
+        const stale = () => latestOverview !== request || !isCurrent()
+        const unreadable = failure('FAILED', '我的作品暂时读不到，请重新读取', true)
         let saved: readonly SavedWork[]
         try {
           await tail
+          if (stale()) return unreadable
           saved = (await dependencies.store(account.lease).read()).works
         } catch (error) {
+          if (!stale()) resetConfirmation()
           runtimeLog.exception('main', 'works.read-failed', error)
-          return failure('FAILED', '我的作品暂时读不到，请重新读取', true)
+          return unreadable
         }
-        const library = await dependencies.listLibrary(account.lease.userId, recentLimit).catch((error: unknown) => {
-          runtimeLog.exception('main', 'works.library-failed', error)
-          return null
-        })
+        if (stale()) return unreadable
+        const library = await readRecent(account, { includeMetadataRecovery: true })
+        if (stale()) return unreadable
+        // 同一份坏记录也要按登录隔离，不能把存储标识直接当作本次登录的确认编号。
+        const storageId = library?.metadataUnavailable && library.metadataRecoveryId
+        if (!storageId) confirmation = undefined
+        else if (confirmation?.storageId !== storageId || !confirmation.isCurrent()) {
+          confirmation = { id: randomBytes(16).toString('hex'), storageId, userId, sessionRevision, isCurrent, used: false }
+        }
         return {
           ok: true,
           data: {
@@ -303,9 +347,29 @@ export function createWorksRuntime(
               ...work,
               ...(work.kind === 'web' ? {} : { previewUrl: assetThumbnailUrl(assetIdOf(work), work.kind) }),
             })),
-            recent: (library ?? []).map(toRecent).filter(({ id }) => !saved.some((work) => work.id === id)),
+            recent: (library?.items ?? []).map(toRecent).filter(({ id }) => !saved.some((work) => work.id === id)),
             recentUnavailable: library === null,
+            ...(library?.metadataUnavailable ? { metadataUnavailable: true } : {}),
+            ...(confirmation ? { metadataRecoveryId: confirmation.id } : {}),
           },
+        }
+      },
+      async recoverMetadata({ recoveryId }) {
+        const mine = confirmation
+        const changed = failure('FAILED', '作品记录已变化，请重新读取', true)
+        if (!mine || mine.id !== recoveryId || mine.used || !mine.isCurrent()) return changed
+        mine.used = true
+        const isCurrent = () => mine === confirmation && mine.isCurrent()
+        try {
+          const recovered = await dependencies.recoverMetadata(mine.userId, mine.storageId, isCurrent)
+          if (!recovered || !isCurrent()) return changed
+          emit({ type: 'changed', sessionRevision: mine.sessionRevision })
+          return { ok: true, data: { recovered: true } }
+        } catch (error) {
+          runtimeLog.exception('main', 'works.recover-metadata-failed', error)
+          return failure('FAILED', '暂时无法显示这些作品，请重新读取', true)
+        } finally {
+          if (mine === confirmation) resetConfirmation()
         }
       },
       async listHistory(input) {
@@ -337,13 +401,11 @@ export function createWorksRuntime(
       async addWork({ workId }) {
         const account = requireAccount()
         // 只认这会儿真在这个账号作品库里的，界面交来的编号和名字都不算数。
-        const entry = (await dependencies.listLibrary(account.lease.userId, recentLimit)
-          .catch((error: unknown) => {
-            runtimeLog.exception('main', 'works.library-failed', error)
-            return []
-          })).map(toRecent).find(({ id }) => id === workId)
+        const library = await readRecent(account)
+        const entry = library?.items.map(toRecent).find(({ id }) => id === workId)
         return change<{ readonly workId: string }>(account, async (works, save) => {
           if (works.some(({ id }) => id === workId)) return { ok: true, data: { workId } }
+          if (!entry && library?.metadataUnavailable) return failure('FAILED', '暂时无法确认作品是否在回收站，请重新读取', true)
           if (!entry) return failure('NOT_FOUND', '这个作品已经不在了，请重新读取')
           if (works.length >= maximumWorks) return failure('TOO_MANY', `最多放 ${maximumWorks} 个作品，请先移除几个`)
           await save([...works, { ...entry, inSidebar: false }])
@@ -462,10 +524,12 @@ export function createWorksRuntime(
       },
     },
     quiesce() {
+      resetConfirmation()
       history.reset()
       hideOrClose()
     },
-    accountChanged({ userChanged, lease }) {
+    accountChanged({ userChanged, lease, previous }) {
+      if (userChanged || previous?.sessionRevision !== lease?.sessionRevision) resetConfirmation()
       history.reset()
       if (!userChanged || !opened) return
       if (opened.page?.state === 'expired') {
@@ -479,10 +543,12 @@ export function createWorksRuntime(
     },
     transitionSettled: applyPlace,
     rendererReleased() {
+      resetConfirmation()
       history.reset()
       closeView()
     },
     dispose() {
+      resetConfirmation()
       history.reset()
       unsubscribeExpiry?.()
       closeView()

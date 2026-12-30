@@ -185,7 +185,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
       isCurrent,
       emit: (event) => send({ ...event, sessionRevision }),
       turnChanged: (turn) => send({ type: 'turn-changed', sessionRevision, turn }),
-      assetsChanged: () => send({ type: 'assets-changed', sessionRevision }),
+      assetsChanged: (capacity) => send({ type: 'assets-changed', sessionRevision, ...(capacity && { capacity }) }),
     }
   }
 
@@ -361,24 +361,33 @@ export function createCanvasService(options: CanvasServiceOptions) {
     if (!converted) throw new CanvasFailure('LIMIT_REACHED', `这个画布的内容超过了 ${maximumCanvasNodes} 个，新画布放不下。`)
     const assets = new Map<string, string>()
     const copied = new Map<string, string>()
-    for (const [nodeId, classicAssetId] of converted.pictures) {
-      if (!account.isCurrent()) throw new Error('账号正在切换')
-      const known = copied.get(classicAssetId)
-      if (known) {
-        assets.set(nodeId, known)
-        continue
+    // 同一张原图可以出现在几格里。先给每张原图留一个位置，避免导入到一半被上传占满。
+    const slots = new Map([...new Set(converted.pictures.values())].map((id) => [id, randomUUID()]))
+    const reserved = [...slots.values()]
+    await library.reserve(account.folder, reserved, account.assetsChanged)
+    try {
+      for (const [nodeId, classicAssetId] of converted.pictures) {
+        if (!account.isCurrent()) throw new Error('账号正在切换')
+        const known = copied.get(classicAssetId)
+        if (known) {
+          assets.set(nodeId, known)
+          continue
+        }
+        try {
+          const bytes = await account.business.classic.readPicture(account.userId, project.id, classicAssetId)
+          const title = converted.document.nodes.find(({ id }) => id === nodeId)?.title ?? '图片'
+          const { assetId } = await addPicture(account, bytes, title, 'imported', slots.get(classicAssetId))
+          copied.set(classicAssetId, assetId)
+          assets.set(nodeId, assetId)
+        } catch (error) {
+          if (error instanceof CanvasFailure && error.code === 'LIMIT_REACHED') throw error
+          // 原图不在了、读不出来：留一个空格子，别的照样带过来。
+          account.folder.assertCurrent()
+          options.log?.('canvas.classic-picture.missing', error)
+        }
       }
-      try {
-        const bytes = await account.business.classic.readPicture(account.userId, project.id, classicAssetId)
-        const title = converted.document.nodes.find(({ id }) => id === nodeId)?.title ?? '图片'
-        const { assetId } = await addPicture(account, bytes, title, 'imported')
-        copied.set(classicAssetId, assetId)
-        assets.set(nodeId, assetId)
-      } catch (error) {
-        // 原图不在了、读不出来：留一个空格子，别的照样带过来。
-        account.folder.assertCurrent()
-        options.log?.('canvas.classic-picture.missing', error)
-      }
+    } finally {
+      await library.release(account.folder, reserved, account.assetsChanged)
     }
     const created = await boards.create(account.folder, converted.name, attachClassicPictures(converted.document, assets), project.id)
     account.emit({ type: 'projects-changed' })
@@ -493,11 +502,9 @@ export function createCanvasService(options: CanvasServiceOptions) {
     }
   }
 
-  async function addPicture(account: Account, bytes: Buffer, title: string, origin: 'imported' | 'local' | 'edited'): Promise<CanvasAssetSummary> {
+  async function addPicture(account: Account, bytes: Buffer, title: string, origin: 'imported' | 'local' | 'edited', slot?: string): Promise<CanvasAssetSummary> {
     const projectId = await account.desk.standaloneProject(account.userId)
-    const asset = await library.add(account.folder, projectId, bytes, { title, origin })
-    account.assetsChanged()
-    return asset
+    return library.add(account.folder, projectId, bytes, { title, origin, slot, onAdded: account.assetsChanged })
   }
 
   async function titleOf(account: Account, assetId: string): Promise<string> {
@@ -608,7 +615,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
       return work
     }),
 
-    listAssets: ({ cursor, limit }) => read('assets', (account) => library.list(account.folder, cursor, limit)),
+    listAssets: ({ cursor, limit, ...query }) => read('assets', (account) => library.list(account.folder, cursor, limit, query)),
     getAssetImage: ({ assetId, size }) => read('asset-image', async (account) => {
       const key = `${modelOwner(account)}/${assetId}`
       const known = size === 'thumbnail' ? thumbnails.get(key) : undefined
@@ -627,6 +634,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
       if (!paths.length) throw new CanvasFailure('CANCELLED', '没有选图片。')
       if (paths.length > 50) throw new CanvasFailure('LIMIT_REACHED', '一次最多选 50 张。')
       if (!account.isCurrent()) throw new Error('账号正在切换')
+      await library.requireRoom(account.folder, paths.length)
       const assets: CanvasAssetSummary[] = []
       const refused: RefusedFile[] = []
       const failures: CanvasFailure[] = []

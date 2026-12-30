@@ -103,7 +103,163 @@ describe('canvas service: previews after changing drives', () => {
   })
 })
 
+describe('canvas service: shared library capacity', () => {
+  function seed(fixture: Awaited<ReturnType<typeof canvasServiceFixture>>, remaining: number) {
+    const directory = path.join(fixture.account(), 'projects', 'v1')
+    fs.mkdirSync(directory, { recursive: true })
+    const assets = Array.from({ length: 5_000 - remaining }, () => ({
+      assetId: randomUUID(), title: '旧图', origin: 'generated', modelName: null, width: 8, height: 8,
+      createdAt: new Date(fixture.now()).toISOString(), removedAt: null,
+    }))
+    fs.writeFileSync(path.join(directory, 'library.json'), JSON.stringify({ version: 1, assets }))
+    return assets
+  }
+
+  it.each(['solov', 'solov-api'] as const)('checks distinct classic pictures before copying anything on %s', async (siteId) => {
+    const fixture = await canvasServiceFixture({ siteId })
+    const { service } = fixture.open()
+    const old = seed(fixture, 1)
+    const classicId = randomUUID()
+    const nodes = ['a', 'b', 'a'].map((assetId, index) => ({
+      id: String(index), kind: 'image', position: { x: index, y: 0 }, data: { result: { kind: 'image', assetId } },
+    }))
+    fixture.classic.list.mockResolvedValue([{ id: classicId, updatedAt: new Date(fixture.now()).toISOString(), workflow: { nodes, edges: [] } }])
+    expect(await service.importClassicProject({ classicId })).toMatchObject({
+      ok: false, error: { code: 'LIMIT_REACHED', customerMessage: expect.stringContaining('只剩 1 个位置') },
+    })
+    expect(fixture.classic.readPicture).not.toHaveBeenCalled()
+    expect(dataOf(await service.listProjects())).toEqual([])
+    expect(dataOf(await service.listAssets({ limit: 1 })).capacity?.remaining).toBe(1)
+    dataOf(await service.removeAsset({ assetId: old[0].assetId }))
+    const { project, missingAssets } = dataOf(await service.importClassicProject({ classicId }))
+    expect(missingAssets).toBe(0)
+    expect(fixture.classic.readPicture).toHaveBeenCalledTimes(2)
+    const opened = dataOf(await service.openProject({ projectId: project.projectId }))
+    const pictures = opened.document.nodes.map(({ assetId }) => assetId)
+    expect(pictures).toEqual([expect.any(String), expect.any(String), pictures[0]])
+    expect(pictures[0]).not.toBe(pictures[1])
+    expect(dataOf(await service.listAssets({ limit: 3 })).assets.map(({ assetId }) => assetId))
+      .toEqual([pictures[1], pictures[0], old[1].assetId])
+  })
+
+  it.each(['solov', 'solov-api'] as const)('keeps running and queued slots out of uploads and reports real space on %s', async (siteId) => {
+    const fixture = await canvasServiceFixture({ siteId })
+    const { service, host, events } = fixture.open()
+    const old = seed(fixture, 5)
+    const gate = hold<Response>()
+    const bytes = await solidPng(8, 8)
+    fixture.relay.mockImplementation(async () => (await gate.promise).clone())
+    try {
+      dataOf(await service.generateImages(draw({ count: 4 })))
+      await fixture.seen(() => expect(fixture.relay).toHaveBeenCalledTimes(4))
+      const queued = dataOf(await service.generateImages(draw()))
+      expect(queued.outputs[0].status).toBe('queued')
+      expect(dataOf(await service.listAssets({ limit: 1 })).capacity?.remaining).toBe(0)
+      expect(events).toContainEqual({ type: 'assets-changed', sessionRevision: 1, capacity: { remaining: 0, limit: 5_000 } })
+      fixture.dialogs.pickPictures.mockResolvedValue(['1', '2', '3', '4', '5'])
+      expect(await service.importPictures({ source: 'files', multiple: true })).toMatchObject({ ok: false, error: { code: 'LIMIT_REACHED' } })
+      expect(fixture.dialogs.readPicture).not.toHaveBeenCalled()
+      expect(await service.importPictureBytes({ name: '手动.png', bytes })).toMatchObject({ ok: false, error: { code: 'LIMIT_REACHED' } })
+    } finally {
+      gate.release(relayAnswer({ data: [{ b64_json: bytes.toString('base64') }] }))
+      await fixture.idle(host)
+    }
+    expect(fixture.relay).toHaveBeenCalledTimes(5)
+    const listed = dataOf(await service.listAssets({ limit: 6 }))
+    expect(listed.assets[5].assetId).toBe(old[0].assetId)
+    expect(listed.capacity?.remaining).toBe(0)
+    expect(fixture.log).not.toHaveBeenCalledWith('canvas.turn.settle-failed', expect.anything())
+  })
+
+  it('releases only the cancelled slot and prevents an undo from taking a running slot', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host } = fixture.open()
+    const [removed] = seed(fixture, 4)
+    dataOf(await service.removeAsset({ assetId: removed.assetId }))
+    const gate = hold<Response>()
+    const bytes = await solidPng(8, 8)
+    fixture.relay.mockImplementation(async () => (await gate.promise).clone())
+    try {
+      dataOf(await service.generateImages(draw({ count: 4 })))
+      const queued = dataOf(await service.generateImages(draw()))
+      expect(await service.restoreAsset({ assetId: removed.assetId })).toMatchObject({ ok: false, error: { code: 'LIMIT_REACHED' } })
+      dataOf(await service.stopTurn({ turnId: queued.turnId }))
+      expect(dataOf(await service.listAssets({ limit: 1 })).capacity?.remaining).toBe(1)
+      dataOf(await service.restoreAsset({ assetId: removed.assetId }))
+      expect(dataOf(await service.listAssets({ limit: 1 })).capacity?.remaining).toBe(0)
+    } finally {
+      gate.release(relayAnswer({ data: [{ b64_json: bytes.toString('base64') }] }))
+      await fixture.idle(host)
+    }
+    expect(fixture.relay).toHaveBeenCalledTimes(4)
+    expect(dataOf(await service.listAssets({ limit: 5 })).assets[4].assetId).toBe(removed.assetId)
+  })
+
+  it('rechecks a queued request before sending and still files paid results after space is freed', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host } = fixture.open()
+    seed(fixture, 5)
+    const gate = hold<Response>()
+    const bytes = await solidPng(8, 8)
+    fixture.relay.mockImplementation(async () => (await gate.promise).clone())
+    const input = draw()
+    try {
+      dataOf(await service.generateImages(draw({ count: 4 })))
+      await fixture.seen(() => expect(fixture.relay).toHaveBeenCalledTimes(4))
+      expect(dataOf(await service.generateImages(input)).outputs[0].status).toBe('queued')
+      // 另一份清单写回了已付费的旧作品，把剩余位置全部占满。
+      seed(fixture, 0)
+    } finally {
+      gate.release(relayAnswer({ data: [{ b64_json: bytes.toString('base64') }] }))
+      await fixture.idle(host)
+    }
+    expect(fixture.relay).toHaveBeenCalledTimes(4)
+    const turns = dataOf(await service.listTurns({ place: 'image' }))
+    expect(turns.find(({ turnId }) => turnId === input.clientRequestId)?.outputs[0]).toMatchObject({
+      status: 'failed', charge: 'not-charged', customerMessage: expect.stringContaining('素材'),
+    })
+    const done = turns.find(({ turnId }) => turnId !== input.clientRequestId)!.outputs
+    const { assets } = dataOf(await service.listAssets({ limit: 4 }))
+    for (const { assetId } of assets) dataOf(await service.removeAsset({ assetId }))
+    dataOf(await service.listTurns({ place: 'image' }))
+    expect(new Set(dataOf(await service.listAssets({ limit: 4 })).assets.map(({ assetId }) => assetId)))
+      .toEqual(new Set(done.map(({ assetId }) => assetId)))
+    expect(fixture.relay).toHaveBeenCalledTimes(4)
+  })
+})
+
 describe('canvas service: generating pictures', () => {
+  it('searches the whole library before paging, warns before capacity and refuses a batch that cannot fit before sending', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    const directory = path.join(fixture.account(), 'projects', 'v1')
+    fs.mkdirSync(directory, { recursive: true })
+    const assets = Array.from({ length: 5_000 }, (_, index) => ({
+      assetId: randomUUID(), title: index >= 4996 ? 'Sunset' : '白天', origin: 'generated', modelName: null, width: 8, height: 8,
+      createdAt: new Date(fixture.now()).toISOString(), removedAt: index === 4998 ? new Date(fixture.now()).toISOString() : null,
+      ...(index === 4997 ? {} : { kind: 'video' }),
+    }))
+    fs.writeFileSync(path.join(directory, 'library.json'), JSON.stringify({ version: 2, assets }))
+    const input = { search: 'sunset', kind: 'video' as const, limit: 1 }
+    const first = dataOf(await service.listAssets(input))
+    expect(first.assets.map(({ assetId }) => assetId)).toEqual([assets[4996].assetId])
+    expect(first).toMatchObject({ nextCursor: assets[4996].assetId, capacity: { remaining: 1, limit: 5_000 } })
+    const last = dataOf(await service.listAssets({ ...input, cursor: first.nextCursor }))
+    expect(last.assets.map(({ assetId }) => assetId)).toEqual([assets[4999].assetId])
+    expect(last.nextCursor).toBeUndefined()
+    expect(await service.generateImages(draw({ count: 2 }))).toMatchObject({ ok: false, error: { code: 'LIMIT_REACHED' } })
+    expect(fixture.relay).not.toHaveBeenCalled()
+    dataOf(await service.generateImages(draw()))
+    await fixture.idle(host)
+    expect(fixture.relay).toHaveBeenCalledTimes(1)
+    expect(dataOf(await service.listAssets({ limit: 1 }))).toMatchObject({ capacity: { remaining: 0 } })
+    expect(events).toContainEqual({ type: 'assets-changed', sessionRevision: 1, capacity: { remaining: 0, limit: 5_000 } })
+    dataOf(await service.removeAsset({ assetId: assets[0].assetId }))
+    dataOf(await service.removeAsset({ assetId: assets[1].assetId }))
+    dataOf(await service.importPictureBytes({ name: '日落.png', bytes: await solidPng(4, 4) }))
+    expect(events.at(-1)).toMatchObject({ type: 'assets-changed', capacity: { remaining: 1, limit: 5_000 } })
+  })
+
   it('never calls an unanswered request free, never repeats it on its own, and blocks the retry until the customer insists', async () => {
     const fixture = await canvasServiceFixture()
     const { service, host, events } = fixture.open()

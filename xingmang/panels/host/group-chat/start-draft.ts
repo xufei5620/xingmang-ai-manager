@@ -12,6 +12,7 @@ export interface StartDraftMemory {
   latest: GroupChatStartDraft | null
   /** 最后一版没存成，现在退出就没了。 */
   notSaved: boolean
+  saving?: boolean
 }
 
 export function createStartDraftMemory(): StartDraftMemory {
@@ -36,15 +37,19 @@ export function toStartInput(keeper: GroupChatKeeper, draft: GroupChatDraft, mem
 export async function saveStartDraft(keeper: GroupChatKeeper, domain: GroupChatDomain, draft: GroupChatStartDraft, notify: (text: string) => void): Promise<void> {
   const memory = keeper.startDraft
   memory.latest = draft
+  memory.saving = true
+  keeper.draftChanged?.()
   let result: Awaited<ReturnType<GroupChatDomain['saveStartDraft']>> | undefined
   try {
     result = await domain.saveStartDraft(draft)
   } catch {
     // 原始错误可能带路径，不给客户看。
   }
-  if (memory.latest !== draft) return
+  if (keeper.startDraft !== memory || memory.latest !== draft) return
   const told = memory.notSaved
+  memory.saving = false
   memory.notSaved = !result?.ok
+  keeper.draftChanged?.()
   // 登录续期时旧接口接不住，回到这一页会再存一次，先不吓人。
   if (result?.ok || told || result?.error.code === 'ACCOUNT_SWITCHED') return
   notify(startDraftSaveFailure)
@@ -67,6 +72,7 @@ export function forgetStartDraft(keeper: GroupChatKeeper): void {
   keeper.requests.delete('start')
   keeper.requests.delete('start-draft')
   keeper.startDraft = { ...createStartDraftMemory(), loaded: true }
+  keeper.draftChanged?.()
 }
 
 /** 点过的「仍要提供」「下载并使用」不带回来，发出去以前再问一次。 */

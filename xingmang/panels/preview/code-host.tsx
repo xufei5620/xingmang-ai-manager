@@ -6,7 +6,7 @@ import { CODE_WORKBENCH_LIMITS, type CodeWorkbenchConversation, type CodeWorkben
 import type { ChatConversationDetail, ChatDomainEvent, ChatInteractiveRequest } from '../../core/index'
 import { createFakeBridge, createFakeCatalog, createFakeConversation, createFakeMessage, createFakeProvider } from '../host/fake-bridge'
 import { HostApp } from '../host/HostApp'
-import type { XingmangUiBridgeApi } from '../host/bridge'
+import type { UiWindowActivity, XingmangUiBridgeApi } from '../host/bridge'
 import type { CodingApi } from '../host/code/code-session'
 import { blankSnapshot } from '../host/pages/agents-view'
 
@@ -23,6 +23,7 @@ interface Saved {
 declare global {
   interface Window {
     codeHost: {
+      activity: UiWindowActivity[]
       /** 发出去的每一句。 */
       sent: Array<{ readonly conversationId: string; readonly text: string }>
       restored: string[]
@@ -142,6 +143,12 @@ const agents = {
 }
 
 const fake = createFakeBridge({
+  window: {
+    reportReady: async (activity) => {
+      window.codeHost.activity.push(activity)
+      return ok({ recorded: true as const })
+    },
+  },
   chat: {
     listProviders: async () => ok(createFakeCatalog([createFakeProvider('codex'), createFakeProvider('claude', claudeDown ? { availability: 'not-configured' } : {}), createFakeProvider('dsh', { displayName: 'DeepSeek Harness', availability: deepseek.kind === 'installed' ? 'ready' : 'not-installed' })])),
     listConversations: async () => ok({ items: [], nextCursor: null, hasMore: false }),
@@ -317,6 +324,7 @@ const coding: CodingApi = {
 }
 
 window.codeHost = {
+  activity: [],
   sent: [],
   restored: [],
   folders: [],

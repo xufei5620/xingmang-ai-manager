@@ -3,11 +3,14 @@ import type { ChatQuestionItem } from '../../../core/chat-contract'
 import { classNames } from '../../ui/class-names'
 import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
+import { createQuestionDraftStore, type QuestionDraftId } from '../shared/question-drafts'
 import { PromptOwner, usePromptGuard, type PromptOwnerProps } from './prompt'
-import { acceptsText, answerOf, buildQuestionResponse, chooseOption, findNextQuestion, isAnswered, skipQuestion, writeText, type QuestionAnswers, type QuestionResponse } from './question-draft'
+import { acceptsText, answerOf, buildQuestionResponse, chooseOption, findNextQuestion, isAnswered, keepQuestionProgress, skipQuestion, writeText, type QuestionAnswers, type QuestionResponse } from './question-draft'
 import './question.css'
 
 export interface QuestionCardProps {
+  /** 来自哪一页、哪个对象、哪次请求。预览不填。 */
+  draftId?: QuestionDraftId
   questions: ReadonlyArray<ChatQuestionItem>
   /** 答案会交给谁，保密内容下面要写明。 */
   providerName: string
@@ -30,15 +33,15 @@ export interface QuestionCardProps {
 }
 
 const advanceMilliseconds = 260
+const { useQuestionDraft } = createQuestionDraftStore(keepQuestionProgress)
 
 /**
  * AI 停下来问的问题，占的是输入框的位置。什么都不替客户选；没答的如实说没答。
  * 一次提问一张，换一条提问时要换 key。
  */
-export function QuestionCard({ questions, providerName, owner, mode = 'waiting', resumes, busy: submitting, stopping, children, initialAnswers = {}, initialIndex = 0, onSubmit, onStop, onCancel }: QuestionCardProps) {
+export function QuestionCard({ draftId, questions, providerName, owner, mode = 'waiting', resumes, busy: submitting, stopping, children, initialAnswers = {}, initialIndex = 0, onSubmit, onStop, onCancel }: QuestionCardProps) {
   const busy = submitting || stopping
-  const [answers, setAnswers] = useState(initialAnswers)
-  const [index, setIndex] = useState(initialIndex)
+  const [{ answers, index }, change, discard] = useQuestionDraft(draftId, questions, { answers: initialAnswers, index: initialIndex })
   const [revealed, setRevealed] = useState(false)
   const advance = useRef<number | undefined>(undefined)
   const { card, isReady } = usePromptGuard()
@@ -46,7 +49,7 @@ export function QuestionCard({ questions, providerName, owner, mode = 'waiting',
   const titleId = useId()
   const question = questions[index]
 
-  useEffect(() => () => window.clearTimeout(advance.current), [])
+  useEffect(() => () => window.clearTimeout(advance.current), [draftId?.key])
 
   // 换到下一题时原来那个按钮没了，光标接到新一题的第一项上，键盘才能接着用。
   useLayoutEffect(() => {
@@ -63,32 +66,42 @@ export function QuestionCard({ questions, providerName, owner, mode = 'waiting',
   const next = findNextQuestion(questions, answers, index)
   const textChosen = text.trim() !== '' && (multiSelect || selected.length === 0)
 
-  function show(target: number) {
+  function show(target: number, current = answers) {
+    if (busy) return
     window.clearTimeout(advance.current)
     setRevealed(false)
-    setIndex(target)
+    change({ index: target, answers: current })
   }
 
   function finish(current: QuestionAnswers) {
     const following = findNextQuestion(questions, current, index)
-    if (following === undefined) onSubmit(buildQuestionResponse(questions, current))
-    else show(following)
+    if (following !== undefined) return show(following, current)
+    // 补答会作为新消息交给输入框。正在等回答的题要等主程序收下再清，失败了还可以改。
+    if (mode === 'late') discard()
+    onSubmit(buildQuestionResponse(questions, current))
+  }
+
+  function abandon() {
+    window.clearTimeout(advance.current)
+    discard()
+    if (mode === 'late') onCancel?.()
+    else onStop()
   }
 
   function choose(option: number) {
     if (busy || !question) return
     const updated = chooseOption(answers, question, option)
-    setAnswers(updated)
+    change({ index, answers: updated })
     window.clearTimeout(advance.current)
     const following = findNextQuestion(questions, updated, index)
     // 单选选完自动到下一题；最后一题要客户自己点提交。
-    if (!multiSelect && isAnswered(updated, question) && following !== undefined) advance.current = window.setTimeout(() => show(following), advanceMilliseconds)
+    if (!multiSelect && isAnswered(updated, question) && following !== undefined) advance.current = window.setTimeout(() => show(following, updated), advanceMilliseconds)
   }
 
   function write(value: string) {
     if (busy || !question) return
     window.clearTimeout(advance.current)
-    setAnswers(writeText(answers, question, value))
+    change({ index, answers: writeText(answers, question, value) })
   }
 
   function submit() {
@@ -97,9 +110,7 @@ export function QuestionCard({ questions, providerName, owner, mode = 'waiting',
 
   function skip() {
     if (busy || !question || !isReady()) return
-    const updated = skipQuestion(answers, question)
-    setAnswers(updated)
-    finish(updated)
+    finish(skipQuestion(answers, question))
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
@@ -167,7 +178,7 @@ export function QuestionCard({ questions, providerName, owner, mode = 'waiting',
         </>
       )}
       <div className="conversation-prompt-actions">
-        {mode === 'late' ? <Button variant="quiet" onClick={onCancel}>取消</Button> : <Button variant="quiet" disabled={stopping} onClick={onStop}><i className="conversation-stop-mark" />{stopping ? '正在停止' : '停止'}</Button>}
+        {mode === 'late' ? <Button variant="quiet" onClick={abandon}>取消</Button> : <Button variant="quiet" disabled={stopping} onClick={abandon}><i className="conversation-stop-mark" />{stopping ? '正在停止' : '停止'}</Button>}
         <span className="xm-spacer" />
         {children}
         {mode === 'waiting' && !question.required && <Button variant="quiet" disabled={stopping} aria-disabled={submitting || undefined} onClick={skip}>跳过</Button>}

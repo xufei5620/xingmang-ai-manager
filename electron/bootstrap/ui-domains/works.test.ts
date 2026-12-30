@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { chatHistoryDirectoryName } from '../../ai-chat-history-store'
 import { createActiveIdentityReader } from '../../active-identity'
@@ -47,7 +48,8 @@ describe('works domain', () => {
     const deleteStorage = vi.fn(async (_storageKey: string) => undefined)
     const dependencies: WorksDependencies = {
       legacyOutputRoot: () => path.join(root, 'output'),
-      listLibrary: async () => library,
+      listLibrary: async () => ({ items: library }),
+      recoverMetadata: async () => false,
       readMedia,
       store: (account) => createWorksStore(data, account),
       accounts: () => listWorksAccounts(data),
@@ -407,6 +409,196 @@ describe('works domain', () => {
     await fixture.call('addWork', { workId: videoId })
     const broken = createFixture({ listLibrary: async () => { throw new Error('EIO') } })
     expect(await broken.overview()).toMatchObject({ recent: [], recentUnavailable: true, added: [{ id: videoId }] })
+  })
+
+  it('reports partial metadata without losing readable works and clears the warning on recovery', async () => {
+    let partial = true
+    const fixture = createDomainFixture({
+      definition: worksDomain,
+      create: createWorksRuntime,
+      parts: {
+        userDataDirectory: root,
+        currentBusiness: () => ({
+          mediaAssets: {
+            async listOwnedLibrary() {
+              return { items: [library[0]], ...(partial ? { metadataUnavailable: true } : {}) }
+            },
+          },
+        } as never),
+      },
+    })
+    const recent = [{ id: imageId, title: '一只在屋顶上的猫', kind: 'image' }]
+    await expect(fixture.call('getWorks')).resolves.toMatchObject({ ok: true, data: { recent, recentUnavailable: false, metadataUnavailable: true } })
+    await expect(fixture.call('addWork', { workId: videoId })).resolves.toMatchObject({
+      ok: false, error: { code: 'FAILED', retryable: true, customerMessage: expect.stringContaining('回收站') },
+    })
+    await expect(fixture.call('addWork', { workId: imageId })).resolves.toMatchObject({ ok: true })
+    await expect(fixture.call('getWorks')).resolves.toMatchObject({ data: { added: [{ id: imageId }], recent: [], metadataUnavailable: true } })
+    partial = false
+    await expect(fixture.call('getWorks')).resolves.toMatchObject({ data: { recentUnavailable: false, added: [{ id: imageId }] } })
+    await expect(fixture.call('getWorks')).resolves.not.toHaveProperty('data.metadataUnavailable')
+  })
+
+  describe('metadata recovery', () => {
+    const storageId = 'a'.repeat(32)
+    const damaged = { items: [], metadataUnavailable: true as const, metadataRecoveryId: storageId }
+
+    function createMetadataFixture() {
+      const listOwnedLibrary = vi.fn<() => ReturnType<WorksDependencies['listLibrary']>>().mockResolvedValue(damaged)
+      const recoverMetadata = vi.fn<WorksDependencies['recoverMetadata']>().mockResolvedValue(true)
+      const fixture = createDomainFixture({
+        definition: worksDomain,
+        create: createWorksRuntime,
+        parts: {
+          userDataDirectory: root,
+          currentBusiness: () => ({ mediaAssets: { listOwnedLibrary, recoverMetadata } } as never),
+        },
+      })
+      return {
+        ...fixture, listOwnedLibrary, recoverMetadata,
+        readId: async () => (await fixture.call('getWorks') as { data: WorksOverview }).data.metadataRecoveryId,
+        confirm: (recoveryId: string | undefined) => fixture.call('recoverMetadata', { recoveryId }),
+      }
+    }
+
+    it('offers a separate confirmation only for known damage and refreshes once after confirmation', async () => {
+      const fixture = createMetadataFixture()
+      fixture.listOwnedLibrary.mockResolvedValueOnce({ items: [], metadataUnavailable: true })
+      expect(await fixture.readId()).toBeUndefined()
+      expect(fixture.listOwnedLibrary).toHaveBeenCalledWith(7, { limit: 30 }, { includeMetadataRecovery: true })
+      expect(await fixture.confirm(storageId)).toMatchObject({ ok: false })
+      const id = await fixture.readId()
+      expect(id).toMatch(/^[0-9a-f]{32}$/)
+      expect(id).not.toBe(storageId)
+      expect(await fixture.readId()).toBe(id)
+      expect(await fixture.confirm(storageId)).toMatchObject({ ok: false })
+      expect(fixture.recoverMetadata).not.toHaveBeenCalled()
+      expect(await fixture.confirm(id)).toEqual({ ok: true, data: { recovered: true } })
+      expect(fixture.recoverMetadata).toHaveBeenCalledWith(7, storageId, expect.any(Function))
+      expect(await fixture.confirm(id)).toMatchObject({ ok: false })
+      expect(fixture.recoverMetadata).toHaveBeenCalledOnce()
+      expect(fixture.events()).toEqual([{ type: 'changed', sessionRevision: 1 }])
+    })
+
+    it('revokes stale confirmations after new damage, a failed read or a late reply', async () => {
+      const fixture = createMetadataFixture()
+      const id = await fixture.readId()
+      const started = deferred<void>()
+      const late = deferred<typeof damaged>()
+      fixture.listOwnedLibrary.mockImplementationOnce(() => {
+        started.resolve()
+        return late.promise
+      })
+      const pending = fixture.call('getWorks')
+      await started.promise
+      fixture.listOwnedLibrary.mockResolvedValueOnce({ ...damaged, metadataRecoveryId: 'b'.repeat(32) })
+      const updated = await fixture.readId()
+      expect(updated).not.toBe(id)
+      late.resolve(damaged)
+      await expect(pending).resolves.not.toHaveProperty('data.metadataRecoveryId')
+      expect(await fixture.confirm(id)).toMatchObject({ ok: false })
+      fixture.listOwnedLibrary.mockRejectedValueOnce(new Error('EIO'))
+      expect(await fixture.readId()).toBeUndefined()
+      expect(await fixture.confirm(updated)).toMatchObject({ ok: false })
+      expect(fixture.recoverMetadata).not.toHaveBeenCalled()
+    })
+
+    it('never transfers a confirmation across sites, users, sessions or a released renderer', async () => {
+      const fixture = createMetadataFixture()
+      let previous = await fixture.readId()
+      for (const lease of [
+        { siteId: 'api', userId: 7, sessionRevision: 3 },
+        { siteId: 'xm', userId: 7, sessionRevision: 5 },
+        { siteId: 'xm', userId: 8, sessionRevision: 7 },
+        { siteId: 'xm', userId: 8, sessionRevision: 9 },
+      ] as const) {
+        fixture.beginSwitch()
+        fixture.finishSwitch(lease)
+        const current = await fixture.readId()
+        expect(current).not.toBe(previous)
+        expect(await fixture.confirm(previous)).toMatchObject({ ok: false })
+        previous = current
+      }
+      fixture.host.onRendererReleased()
+      expect(await fixture.confirm(previous)).toMatchObject({ ok: false })
+      expect(fixture.recoverMetadata).not.toHaveBeenCalled()
+    })
+
+    it('discards a late read without disturbing the new account confirmation', async () => {
+      const fixture = createMetadataFixture()
+      const started = deferred<void>()
+      const late = deferred<typeof damaged>()
+      fixture.listOwnedLibrary.mockImplementationOnce(() => {
+        started.resolve()
+        return late.promise
+      })
+      const pending = fixture.call('getWorks')
+      await started.promise
+      fixture.beginSwitch()
+      fixture.finishSwitch({ siteId: 'xm', userId: 8, sessionRevision: 3 })
+      const current = await fixture.readId()
+      late.resolve({ ...damaged, metadataRecoveryId: 'b'.repeat(32) })
+      await expect(pending).resolves.toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+      expect(await fixture.confirm(current)).toEqual({ ok: true, data: { recovered: true } })
+      expect(fixture.recoverMetadata).toHaveBeenCalledWith(8, storageId, expect.any(Function))
+      expect(fixture.events()).toEqual([{ type: 'changed', sessionRevision: 3 }])
+    })
+
+    it('cancels a pending write even when the same person signs in again', async () => {
+      const fixture = createMetadataFixture()
+      const started = deferred<() => boolean>()
+      const finished = deferred<boolean>()
+      fixture.recoverMetadata.mockImplementationOnce(async (_userId, _id, isCurrent) => {
+        started.resolve(isCurrent)
+        return finished.promise
+      })
+      const id = await fixture.readId()
+      expect(id).toMatch(/^[0-9a-f]{32}$/)
+      const pending = fixture.confirm(id)
+      const isCurrent = await started.promise
+      expect(isCurrent()).toBe(true)
+      expect(await fixture.confirm(id)).toMatchObject({ ok: false })
+      expect(fixture.recoverMetadata).toHaveBeenCalledOnce()
+      fixture.beginSwitch()
+      fixture.finishSwitch({ siteId: 'xm', userId: 7, sessionRevision: 3 })
+      expect(isCurrent()).toBe(false)
+      finished.resolve(true)
+      await expect(pending).resolves.toMatchObject({ ok: false })
+      expect(fixture.events()).toEqual([])
+    })
+
+    it('requires a fresh read after the file changes and does not expose storage errors', async () => {
+      const fixture = createMetadataFixture()
+      fixture.recoverMetadata.mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('private-file-path'))
+      const id = await fixture.readId()
+      expect(await fixture.confirm(id)).toMatchObject({ ok: false, error: { code: 'FAILED', customerMessage: expect.stringContaining('重新读取') } })
+      expect(await fixture.confirm(id)).toMatchObject({ ok: false })
+      expect(fixture.recoverMetadata).toHaveBeenCalledOnce()
+      const result = await fixture.confirm(await fixture.readId())
+      expect(result).toMatchObject({ ok: false, error: { code: 'FAILED', retryable: true, customerMessage: expect.stringContaining('重新读取') } })
+      expect(JSON.stringify(result)).not.toContain('private-file-path')
+      expect(fixture.recoverMetadata).toHaveBeenCalledTimes(2)
+      expect(fixture.events()).toEqual([])
+    })
+
+    it('accepts only a single lowercase hexadecimal confirmation field', async () => {
+      const fixture = createMetadataFixture()
+      const recoveryId = await fixture.readId()
+      for (const input of [
+        undefined, null, {}, [recoveryId], { recoveryId, userId: 7 }, { recoveryId, path: 'file' },
+        { recoveryId: 123 }, { recoveryId: storageId.toUpperCase() }, { recoveryId: storageId.slice(1) },
+        { recoveryId: storageId + '0' }, { recoveryId: ' ' + storageId }, { recoveryId: storageId + '\n' },
+      ]) {
+        expect(await fixture.call('recoverMetadata', input)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+      }
+      expect(fixture.recoverMetadata).not.toHaveBeenCalled()
+      const { input, log } = worksDomain.methods.recoverMetadata
+      expect(log).toBe('secret')
+      fc.assert(fc.property(fc.string(), fc.anything(), (key, value) => {
+        fc.pre(key !== 'recoveryId')
+        expect(() => input({ recoveryId, [key]: value })).toThrow()
+      }))
+    })
   })
 
   it('copies a chosen page in, and removing it deletes only that copy', async () => {

@@ -1839,6 +1839,39 @@ export async function inspectXingmangAiSkillKeyIds(
   return [...ids]
 }
 
+/**
+ * 这台电脑上装着的画图技能现在填着哪几把密钥，只看配置文件本身。本机记录可能没存上、读坏了，
+ * 只装技能、没配过命令行工具的客户也可能没有，都不能当成没在用。有一份读不出、认不准就抛错，由调用方决定。
+ */
+export async function readInstalledXingmangAiSkillKeyIds(userHome: string, siteId: 'solov' | 'solov-api'): Promise<number[]> {
+  const ids = new Set<number>()
+  for (const directory of skillDirectoriesForConfig(userHome)) {
+    // 只剩配置、没有技能本身的目录，没有工具会去用它。
+    if (!bundledSkillFileExists(path.join(directory, 'SKILL.md'))) continue
+    const raw = await readSafeUtf8File(path.join(directory, XINGMANG_AI_CONFIG_FILE), '星芒AI Skill 配置', MAX_SKILL_CONFIG_BYTES)
+    if (raw === null) continue
+    let record: unknown
+    try {
+      record = JSON.parse(raw)
+    } catch {
+      // JSON.parse 的报错会带上文件片段，里面可能有密钥。
+      throw new Error('星芒AI Skill 配置格式错误')
+    }
+    if (!isRecord(record)) throw new Error('星芒AI Skill 配置格式错误')
+    const slots = [[record.apiKey, record.keyId], [record.codexApiKey, record.codexKeyId]].filter(([key]) => key)
+    if (!slots.length) continue
+    const baseUrl = typeof record.baseUrl === 'string' && record.baseUrl.trim() ? record.baseUrl.trim() : XINGMANG_AI_DEFAULT_BASE_URL
+    // 填的是别的地址，就不会是这个站的密钥。
+    if (relaySiteEndpointIdForBaseUrl(siteId, 'claude', baseUrl) === null) continue
+    for (const [, id] of slots) {
+      const keyId = optionalPositiveId(id)
+      if (!keyId) throw new Error('星芒AI Skill 配置里的密钥没有编号')
+      ids.add(keyId)
+    }
+  }
+  return [...ids]
+}
+
 class SkillRouteSkipped extends Error {
   constructor(readonly reason: XingmangAiSkillRouteSkip) {
     super('画图技能这次没有换线路')
@@ -1997,6 +2030,64 @@ export async function clearXingmangAiSkillSecrets(
     if (options.shouldClear && !options.shouldClear()) return 0
     return clearXingmangAiSkillSecretsInDirectories(userHome)
   })
+}
+
+const SKILL_LOGIN_FIELDS = ['apiKey', 'keyId', 'keyName', 'codexApiKey', 'codexKeyId', 'codexKeyName'] as const
+
+/**
+ * 卸载时清掉画图技能里的登录信息。卸载后没有下一次登录来补，读不到、认不准、写不回的都要说出来，所以跟退出登录
+ * 那条分开：固定位置逐个核对（包括改名前留下的旧副本），只拿掉登录用的那几项，客户自己加的设置原样留着。
+ */
+export async function removeInstalledXingmangAiSkillLogin(userHome: string): Promise<void> {
+  await serializeSkillDirectoryWork(async () => {
+    let complete = true
+    for (const directory of new Set([
+      ...XINGMANG_AI_USER_SKILL_ROOTS.flatMap((segments) => [XINGMANG_AI_SKILL_DIRECTORY, XINGMANG_AI_LEGACY_SKILL_DIRECTORY]
+        .map((name) => path.join(path.resolve(userHome), ...segments, name))),
+      ...earlyXingmangAiSkillDirectories(userHome),
+    ])) {
+      try {
+        if (!await removeSkillLoginInDirectory(directory)) complete = false
+      } catch {
+        complete = false
+      }
+    }
+    if (!complete) throw new Error('内置画图技能的登录记录未全部清除')
+  })
+}
+
+/** false 是里面还有登录信息，但说不准是不是星芒写的，没有动。 */
+async function removeSkillLoginInDirectory(directory: string): Promise<boolean> {
+  const manifest = await readSafeUtf8File(path.join(directory, XINGMANG_AI_MANAGED_MANIFEST_FILE), '星芒AI Skill 清单', 16 * 1024)
+  // images 是个常见的名字，没有清单就是客户自己的技能。
+  if (manifest === null && path.basename(directory) === XINGMANG_AI_SKILL_DIRECTORY) return true
+  const filePath = path.join(directory, XINGMANG_AI_CONFIG_FILE)
+  const raw = await readSafeUtf8File(filePath, '星芒AI Skill 配置', MAX_SKILL_CONFIG_BYTES)
+  if (raw === null) return true
+  const record: unknown = JSON.parse(raw)
+  if (!isRecord(record)) return false
+  if (!record.apiKey && !record.codexApiKey) return true
+  const { baseUrl } = record
+  if (typeof baseUrl === 'string' && baseUrl.trim()) {
+    const ours = (['solov', 'solov-api'] as const).some((siteId) => relaySiteEndpointIdForBaseUrl(siteId, 'claude', baseUrl.trim()) !== null)
+    // 连的是别家：没有星芒的密钥编号，就是客户自己填的，不归这次清理。
+    if (!ours) return !record.keyId && !record.codexKeyId
+  } else if (parseManagedManifest(manifest) === null && !await isShippedSkillDirectory(directory)) {
+    // 早期配置不写地址，这时只有技能文件本身能说明是星芒装的。
+    return false
+  }
+  const next = Object.fromEntries(Object.entries(record).filter(([name]) => !SKILL_LOGIN_FIELDS.some((field) => field === name)))
+  await writeAtomicSafeUtf8File(filePath, `${JSON.stringify(next, null, 2)}\n`, '星芒AI Skill 配置', {
+    beforeReplace() {
+      if (readSafeUtf8FileSync(filePath, '星芒AI Skill 配置', MAX_SKILL_CONFIG_BYTES) !== raw) throw new Error('星芒AI Skill 配置刚刚变过')
+    },
+  })
+  return true
+}
+
+async function isShippedSkillDirectory(directory: string): Promise<boolean> {
+  const content = await readSafeUtf8File(path.join(directory, 'SKILL.md'), '星芒AI Skill 文件', MAX_STALE_SKILL_FILE_BYTES)
+  return content !== null && isShippedSkillFile(managedFileKey('SKILL.md'), content)
 }
 
 async function clearXingmangAiSkillSecretsInDirectories(userHome: string): Promise<number> {

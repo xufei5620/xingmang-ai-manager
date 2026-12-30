@@ -13,6 +13,7 @@ import type {
 } from '../../core/index'
 import type { UiDomainApis, UiRequestedPage, UiScaleShortcut, UiThemeChoice, UiWindowState, XingmangUiBridgeApi } from './bridge'
 import { diagnosisRequest } from './page-request'
+import type { Observable } from './observable'
 
 /**
  * starting：还没问到。restoring：正在恢复上次的登录，先进首页，不让客户对着登录页等。
@@ -210,6 +211,9 @@ export interface MountHostSessionOptions {
   readonly chat?: HostSessionFollower
   /** 设置窗口隐藏后会撤销草稿登记。只在刚过期时记一次提醒。 */
   readonly onExpired?: () => void
+  /** 退出、换人时立即收回上一人的界面回调。两次切换可能在同一帧里完成。 */
+  readonly onOwnerChange?: (signedIn: boolean) => void
+  readonly pageActivity?: Pick<Observable<boolean>, 'getState' | 'subscribe'>
   /** 从未登录、恢复中或过期转为已登录。会话通知和表单回执可能先后报同一次登录。 */
   readonly onAuthenticated?: () => void
   /** 托盘、系统通知点了要打开某一页。需要确认离开的，等真的打开才调用第二个参数。 */
@@ -278,6 +282,7 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
     // 过期时人没变，内容留着；真退出、换了人才清。
     const owner = ownerOf(state)
     if (owner !== ownerOf(before)) {
+      options.onOwnerChange?.(owner !== null)
       endAccountWork()
       if (owner !== null && options.chat) {
         work = { owner: new AbortController(), renew: new Set() }
@@ -414,6 +419,7 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
       }
     }),
     ...(options.chat ? [options.chat.connect(), options.chat.subscribe(reportActivity)] : []),
+    ...(options.pageActivity ? [options.pageActivity.subscribe(reportActivity)] : []),
   ]
 
   async function start(): Promise<void> {
@@ -447,9 +453,9 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
     })
   }
 
-  /** 准备好了说一次；以后输入框里有没有没发的字变了再说。有的时候主进程不会为省内存关掉界面、也不会趁空闲装更新。 */
+  /** 只报整扇窗口是否可以释放。页面名称、哪道题和输入内容都不出界面。 */
   function reportActivity(): void {
-    const busy = options.chat?.hasUnsentWords() ?? false
+    const busy = Boolean(options.chat?.hasUnsentWords() || options.pageActivity?.getState())
     if (disposed || !ready || busy === reportedBusy) return
     reportedBusy = busy
     void bridge.window.reportReady({ busy, work: [] }).catch(() => undefined)

@@ -40,6 +40,17 @@ function card(html: string, name: string): string {
 }
 
 describe('AgentsPage', () => {
+  it('offers a single shared image skill switch without requiring an installed CLI', () => {
+    const props = { ...base, tools: [], moreTools: [], onSwitchImageSkill: doNothing }
+    const html = renderToStaticMarkup(<AgentsPage {...props} imageSkillAccount="paused" />)
+    expect(html).toContain('画图技能')
+    expect(html).toContain('上一个账号')
+    expect(html.match(/>换成当前账号<\/button>/g)).toHaveLength(1)
+    expect(renderToStaticMarkup(<AgentsPage {...props} />)).not.toContain('换成当前账号')
+    const busy = renderToStaticMarkup(<AgentsPage {...props} imageSkillAccount="switching" />)
+    expect(busy).toMatch(/<button[^>]+disabled[^>]*>正在切换<\/button>/)
+  })
+
   it('says on the card itself that an open desktop client must be quit before the new account applies', () => {
     const waiting = agentTools.map((tool) => ({ ...tool, status: { kind: 'installed' } as const, needsRestart: true }))
     const html = renderToStaticMarkup(<AgentsPage {...base} tools={waiting} />)

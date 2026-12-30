@@ -98,12 +98,20 @@ export interface AgentToolSnapshot {
   readonly canOpenLocation: boolean
   readonly canReinstall: boolean
   readonly canUninstall: boolean
+  /** 此次更新（包括重试）必须先让客户确认要移除的那一份。 */
+  readonly updateRequiresUninstall?: true
+  /** 这次检测到的命令行安装。确认卸载时原样交回，不收界面传来的路径。 */
+  readonly uninstallTargetId?: string
+  /** 外部安装须由客户单独确认。 */
+  readonly uninstallExternal?: boolean
 }
 
 export interface AgentsSnapshot {
   /** 界面上怎么称呼现在登录的这种账号。 */
   readonly accountLabel: string
   readonly tools: readonly AgentToolSnapshot[]
+  /** 各工具共享一份画图技能，只报状态，不提供原账号或配置。 */
+  readonly imageSkillAccount?: 'another' | 'paused' | 'unverified' | 'unreadable' | 'switching'
 }
 
 export type AgentsErrorCode =
@@ -115,6 +123,10 @@ export type AgentsErrorCode =
 
 export interface AgentToolInput {
   readonly toolId: AgentToolId
+}
+
+export interface AgentUninstallInput extends AgentToolInput {
+  readonly targetId?: string
 }
 
 export interface AgentLaunchInput extends AgentToolInput {
@@ -193,18 +205,20 @@ export type AgentsDomainEvent =
 export interface AgentsDomainService {
   /** 手上现有的情况，马上就回；还没检测完的那几个是 `checking`。 */
   getSnapshot(): Promise<UiResult<AgentsSnapshot, AgentsErrorCode>>
-  /** 重新看一遍装没装、有没有新版本。 */
-  recheck(): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  /** 重新看一遍装没装、有没有新版本。针对刚卸载且结果不明的工具，只复查安装。 */
+  recheck(input?: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   install(input: AgentInstallInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   cancelInstall(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
-  update(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  update(input: AgentUninstallInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   reinstall(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /** 只卸程序，工具的配置和历史对话留在本机。 */
-  uninstall(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  uninstall(input: AgentUninstallInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /** 从对话打开时跟随它的项目。没有指定项目时，桌面端交给系统打开，命令行版在选定的项目文件夹里打开。 */
   launch(input: AgentLaunchInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /** 换之前先备份，换不成退回原样。 */
   setSource(input: AgentSetSourceInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  /** 只切换共用的画图技能。主进程核对当前账号并写完后才返回。 */
+  switchImageSkillAccount(): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /**
    * 客户自己填的密钥。先核对能不能用，再写进这个工具的配置；写不成，原来的设置不动。
    * 填过的只能再填一把新的，看不到原来那把。等做完才回，填错了界面留在原处改。

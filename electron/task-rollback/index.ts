@@ -2,6 +2,7 @@ export { createTaskRollbackService } from './service'
 export type {
   BeginTaskInput,
   CommandCheck,
+  CommandOriginalsKept,
   PrepareWriteInput,
   PrepareWriteResult,
   TaskChangeRecorder,
