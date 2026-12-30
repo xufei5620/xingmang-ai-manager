@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -33,6 +34,8 @@ export interface RuntimeLogEntry {
   event: string
   message: string
   detail: Record<string, unknown> | null
+  /** 同一编号的后续记录给出累计次数，旧日志没有这个字段。 */
+  occurrences?: number
 }
 
 export interface RuntimeLogSnapshot {
@@ -151,9 +154,19 @@ const MAX_DETAIL_DEPTH = 5
 const MAX_DETAIL_ITEMS = 128
 const MAX_LINE_BYTES = 256 * 1024
 const MAX_SNAPSHOT_LIMIT = 2_000
+const REPEAT_WINDOW_MS = 60_000
+const MAX_REPEAT_GROUPS = 64
 // 写不进文件的日志先留在内存里，好让反馈页和报告照样看得到；只留最近这么多条，
 // 写入一直失败的机器上内存也是有界的。
 const MAX_UNSAVED_ENTRIES = 200
+
+interface RepeatGroup {
+  started: number
+  id: string
+  count: number
+  pending?: RuntimeLogEntry
+  timer: ReturnType<typeof setTimeout>
+}
 
 // Lives in startup-log because that module must redact without importing
 // anything that could itself be the failure it is recording. Re-exported here
@@ -352,6 +365,8 @@ function normalizeEntry(value: RuntimeLogEntry, safeText: LogText): RuntimeLogEn
     event: safeText(value.event, 120),
     message: safeText(value.message),
     detail: sanitizeDetail(value.detail, safeText),
+    ...(value.occurrences && Number.isSafeInteger(value.occurrences) && value.occurrences > 1
+      ? { occurrences: value.occurrences } : {}),
   }
 }
 
@@ -403,14 +418,49 @@ function parseRuntimeLogFile(content: string, pending?: WeakSet<RuntimeLogEntry>
     normalized.set(entry, next)
     return next
   }
-  return {
+  return foldRepeats({
     entries: recent.slice(-MAX_SNAPSHOT_LIMIT).map(normalize),
     nonDebugEntries: recentNonDebug.slice(-MAX_SNAPSHOT_LIMIT).map(normalize),
     total,
     counts,
     sources: [...sources],
     sizeBytes: Buffer.byteLength(content, 'utf8'),
+  })
+}
+
+// 首次错误立即写入，次数随后追加。跨轮转、跨快照只保留同一编号的最后一次汇总，
+// 不能修改归档缓存里的原对象，也不能让重复行挤掉报告中其他来源的消息。
+function foldRepeats(summary: RuntimeLogFileSummary): RuntimeLogFileSummary {
+  if (!summary.nonDebugEntries.some(entry => entry.occurrences)) {
+    summary.entries = summary.entries.slice(-MAX_SNAPSHOT_LIMIT)
+    summary.nonDebugEntries = summary.nonDebugEntries.slice(-MAX_SNAPSHOT_LIMIT)
+    return summary
   }
+  const latest = new Map<string, RuntimeLogEntry>()
+  const replaced = new Set<RuntimeLogEntry>()
+  for (const entry of summary.nonDebugEntries) {
+    if (entry.level !== 'warn' && entry.level !== 'error') continue
+    const previous = latest.get(entry.id)
+    if (previous && (entry.occurrences || previous.occurrences) && previous.level === entry.level
+      && previous.source === entry.source && previous.event === entry.event) {
+      // 没能写进文件的早期记录会从内存最后补进来，不能盖掉已写入的较大计数。
+      const older = (previous.occurrences ?? 1) > (entry.occurrences ?? 1) ? entry : previous
+      replaced.add(older)
+      summary.total--
+      summary.counts[entry.level]--
+      if (older === entry) continue
+    }
+    latest.set(entry.id, entry)
+  }
+  function recent(entries: RuntimeLogEntry[]) {
+    // 汇总可能比稍后的另一条日志更晚落盘，按实际发生时间取最后几条。
+    const kept = entries.filter(entry => !replaced.has(entry))
+    kept.sort((a, b) => a.timestamp.localeCompare(b.timestamp))
+    return kept.slice(-MAX_SNAPSHOT_LIMIT)
+  }
+  summary.entries = recent(summary.entries)
+  summary.nonDebugEntries = recent(summary.nonDebugEntries)
+  return summary
 }
 
 function mergeSummaries(parts: readonly RuntimeLogFileSummary[]): RuntimeLogFileSummary {
@@ -428,10 +478,10 @@ function mergeSummaries(parts: readonly RuntimeLogFileSummary[]): RuntimeLogFile
     }
     for (const source of part.sources) sources.add(source)
   }
-  merged.entries = entries.slice(-MAX_SNAPSHOT_LIMIT)
-  merged.nonDebugEntries = nonDebugEntries.slice(-MAX_SNAPSHOT_LIMIT)
+  merged.entries = entries
+  merged.nonDebugEntries = nonDebugEntries
   merged.sources = [...sources]
-  return merged
+  return foldRepeats(merged)
 }
 
 /**
@@ -520,6 +570,8 @@ export class RuntimeLogStore {
   private readonly parsedFiles = new Map<string, { fingerprint: string; summary: RuntimeLogFileSummary }>()
   // 这里只标出需要按当前配置复核的记录，不另留一份日志或配置。轮转、清空后随缓存一起释放。
   private readonly pendingEntries = new WeakSet<RuntimeLogEntry>()
+  private readonly repeats = new Map<string, RepeatGroup>()
+  private firstWrite?: RepeatGroup
   private sequence = 0
   private readonly unsavedEntries: RuntimeLogEntry[] = []
   private writeFailure: (RuntimeLogWriteFailure & { detail: string }) | null = null
@@ -614,7 +666,8 @@ export class RuntimeLogStore {
     message: string,
     detail?: unknown,
   ): void {
-    const timestamp = this.now().toISOString()
+    const now = this.now()
+    const timestamp = now.toISOString()
     const safeText = this.localLogText()
     const entry: RuntimeLogEntry = {
       id: `${timestamp}:${process.pid}:${this.sequence += 1}`,
@@ -625,6 +678,54 @@ export class RuntimeLogStore {
       message: safeText(message),
       detail: sanitizeDetail(detail, safeText),
     }
+    // 先按脱敏后的完整内容区分故障，再截过大的详情。索引只留摘要，不再保存一份正文。
+    if (level !== 'error' && level !== 'warn') {
+      if (this.firstWrite) this.flushRepeat(this.firstWrite)
+      return this.writeEntry(entry)
+    }
+    const identity = JSON.stringify([level, entry.source, entry.event, entry.message, entry.detail])
+    const key = createHash('sha256').update(identity).digest('hex')
+    if (Buffer.byteLength(identity, 'utf8') > MAX_LINE_BYTES) entry.detail = { truncated: '[TRUNCATED: detail too large]' }
+    const group = this.repeats.get(key)
+    if (this.firstWrite && this.firstWrite !== group) this.flushRepeat(this.firstWrite)
+    const time = now.getTime()
+    if (group && time >= group.started && time - group.started < REPEAT_WINDOW_MS) {
+      group.count++
+      group.pending = { ...entry, id: group.id, occurrences: group.count }
+      if (this.writeSynchronously) this.flushRepeat(group)
+      return
+    }
+    if (group) this.finishRepeat(key)
+    if (this.repeats.size >= MAX_REPEAT_GROUPS) this.finishRepeat(this.repeats.keys().next().value!)
+    const timer = setTimeout(() => this.finishRepeat(key), REPEAT_WINDOW_MS)
+    timer.unref()
+    const first = { started: time, id: entry.id, count: 1, timer, pending: entry }
+    this.repeats.set(key, first)
+    if (this.writeSynchronously) return this.flushRepeat(first)
+    // 同一次调用栈里连报几十次，只排一次写入。第一条不等一分钟，退出、读日志也不会越过它。
+    this.firstWrite = first
+    queueMicrotask(() => {
+      if (this.firstWrite === first) this.flushRepeat(first)
+    })
+  }
+
+  private flushRepeat(group: RepeatGroup): void {
+    if (group === this.firstWrite) this.firstWrite = undefined
+    const entry = group.pending
+    if (!entry) return
+    group.pending = undefined
+    this.writeEntry(group.count === 1 ? entry : { ...entry, message: `（共 ${group.count} 次）${entry.message}` })
+  }
+
+  private finishRepeat(key: string): void {
+    const group = this.repeats.get(key)
+    if (!group) return
+    clearTimeout(group.timer)
+    this.repeats.delete(key)
+    this.flushRepeat(group)
+  }
+
+  private writeEntry(entry: RuntimeLogEntry): void {
     let stored = entry
     let line = `${JSON.stringify(entry)}\n`
     if (Buffer.byteLength(line, 'utf8') > MAX_LINE_BYTES) {
@@ -655,6 +756,7 @@ export class RuntimeLogStore {
    */
   writeSynchronouslyFromNowOn(): void {
     this.writeSynchronously = true
+    for (const group of this.repeats.values()) this.flushRepeat(group)
   }
 
   /**
@@ -760,6 +862,7 @@ export class RuntimeLogStore {
   }
 
   private runExclusive<T>(task: () => Promise<T>): Promise<T> {
+    for (const group of this.repeats.values()) this.flushRepeat(group)
     // Reads and clears share the write queue so an in-flight append can never
     // rotate or truncate a file while it is being read.
     this.queuedTasks += 1
@@ -876,6 +979,10 @@ export class RuntimeLogStore {
   }
 
   clear(): Promise<void> {
+    // 在入队时划界，clear 返回之前新写的同类错误属于下一批。
+    this.firstWrite = undefined
+    for (const group of this.repeats.values()) clearTimeout(group.timer)
+    this.repeats.clear()
     return this.runExclusive(async () => {
       this.parsedFiles.clear()
       this.unsavedEntries.length = 0

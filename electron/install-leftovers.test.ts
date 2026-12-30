@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import fc from 'fast-check'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   buildInstallLeftoverLocations,
   installLeftoverMinimumAgeMs,
@@ -19,7 +20,7 @@ import {
 let root: string
 
 beforeEach(() => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), 'install-leftovers-test-'))
+  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'install-leftovers-test-')))
 })
 
 afterEach(() => {
@@ -90,7 +91,7 @@ describe('buildInstallLeftoverLocations', () => {
       windowsExecutionMode: 'same-user',
       temporaryDirectory: 'C:\\Temp',
       trustedCacheRoot: 'C:\\ProgramData\\XingMangAI\\InstallerCache',
-    })).toEqual([{ directory: 'C:\\Temp', prefixes: userTemporaryLeftoverPrefixes }])
+    })).toEqual([{ directory: 'C:\\Temp', prefixes: [...userTemporaryLeftoverPrefixes, 'xingmang-deepseek-desktop-'] }])
   })
 
   it('sweeps the temp directory and the private installer cache on macOS', () => {
@@ -100,7 +101,9 @@ describe('buildInstallLeftoverLocations', () => {
       temporaryDirectory: '/tmp/x',
       trustedCacheRoot: '/tmp/x/xingmang-installer-cache',
     })
-    expect(locations.map((location) => location.directory)).toEqual(['/tmp/x', '/tmp/x/xingmang-installer-cache'])
+    expect(locations.map((location) => location.directory)).toEqual([
+      '/tmp/x', '/tmp/x/xingmang-installer-cache', '/Applications', path.join(os.homedir(), 'Applications'),
+    ])
     expect(locations[0].prefixes).toContain('InstallerCache-')
   })
 
@@ -120,7 +123,11 @@ describe('buildInstallLeftoverLocations', () => {
         temporaryDirectory: '/tmp/x',
         trustedCacheRoot: '/tmp/x/xingmang-installer-cache',
         managedNpmCacheRoot: directory,
-      }).map((location) => location.directory)).toEqual(['/tmp/x', '/tmp/x/xingmang-installer-cache', directory])
+      }).map((location) => location.directory)).toEqual([
+        '/tmp/x', '/tmp/x/xingmang-installer-cache',
+        ...(platform === 'darwin' ? ['/Applications', path.join(os.homedir(), 'Applications')] : []),
+        directory,
+      ])
       expect(buildInstallLeftoverLocations({
         platform,
         windowsExecutionMode: 'same-user',
@@ -148,11 +155,92 @@ describe('buildInstallLeftoverLocations', () => {
       temporaryDirectory: 'C:\\Temp',
       trustedCacheRoot: 'C:\\ProgramData\\XingMangAI\\InstallerCache',
       managedNpmCacheRoot: 'C:\\ProgramData\\XingMangAI\\Cli\\npm-cache',
-    })).toEqual([{ directory: 'C:\\Temp', prefixes: userTemporaryLeftoverPrefixes }])
+    })).toEqual([{ directory: 'C:\\Temp', prefixes: [...userTemporaryLeftoverPrefixes, 'xingmang-deepseek-desktop-'] }])
   })
 })
 
 describe('sweepInstallLeftovers', () => {
+  it.each([
+    ['win32', 'temp', 'xingmang-deepseek-desktop-', 'deepseek-harness.exe'],
+    ['darwin', 'cache', 'deepseek-desktop-', 'deepseek-harness.zip'],
+  ] as const)('only measures and removes stale DeepSeek downloads in the %s installer directory', async (platform, folder, prefix, file) => {
+    const locations = buildInstallLeftoverLocations({
+      platform, windowsExecutionMode: 'same-user',
+      temporaryDirectory: path.join(root, 'temp'),
+      trustedCacheRoot: path.join(root, 'cache'),
+    }).filter(location => location.directory.startsWith(root + path.sep))
+    const leftover = makeDirectory(path.join(folder, prefix + 'Ab12Cd'), old, { [file]: 2048 })
+    const empty = makeDirectory(path.join(folder, prefix + 'Mn78Op'), old)
+    const mixed = makeDirectory(path.join(folder, prefix + 'Ij56Kl'), old, { [file]: 512, 'notes.txt': 10 })
+    const kept = [
+      makeDirectory(path.join(folder, prefix + 'Ef34Gh'), 60_000, { [file]: 512 }),
+      makeDirectory(path.join(folder, prefix + 'Ab12Cd-copy'), old),
+      makeDirectory(path.join(folder, prefix + 'Qr90St'), old, { [file + '/notes.txt']: 10 }),
+      makeDirectory(path.join(folder, prefix + 'Uv12Wx'), old, { 'other.zip': 10 }),
+      makeDirectory('temp/deepseek-desktop-Ab12Cd', old),
+      makeDirectory('cache/xingmang-deepseek-desktop-Ab12Cd', old),
+      makeDirectory('temp/.xingmang-deepseek-Ab12Cd', old),
+    ]
+
+    await expect(measureInstallLeftovers(locations)).resolves.toBe(2048)
+    await expect(sweepInstallLeftovers(locations)).resolves.toEqual({ removed: 2, freedBytes: 2048, failed: 0 })
+    expect(fs.existsSync(leftover)).toBe(false)
+    expect(fs.existsSync(empty)).toBe(false)
+    for (const directory of kept) expect(fs.existsSync(directory)).toBe(true)
+    expect(fs.readdirSync(mixed).sort()).toEqual([file, 'notes.txt'])
+  })
+
+  it('preserves linked DeepSeek downloads and directories even during a manual clean', async () => {
+    const locations = buildInstallLeftoverLocations({
+      platform: 'win32', windowsExecutionMode: 'same-user', temporaryDirectory: root, trustedCacheRoot: null,
+    })
+    const target = makeDirectory('customer', old, { 'deepseek-harness.exe': 2048 })
+    const link = path.join(root, 'xingmang-deepseek-desktop-Ab12Cd')
+    fs.symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir')
+    const folder = makeDirectory('xingmang-deepseek-desktop-Ef34Gh', old)
+    const hardLink = path.join(folder, 'deepseek-harness.exe')
+    fs.linkSync(path.join(target, 'deepseek-harness.exe'), hardLink)
+
+    await expect(sweepInstallLeftovers(locations, { minimumAgeMs: 0 })).resolves.toEqual({ removed: 0, freedBytes: 0, failed: 0 })
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true)
+    expect(fs.lstatSync(hardLink).nlink).toBe(2)
+  })
+
+  it('does not remove a replacement directory after unlinking a DeepSeek download', async () => {
+    const locations = buildInstallLeftoverLocations({
+      platform: 'win32', windowsExecutionMode: 'same-user', temporaryDirectory: root, trustedCacheRoot: null,
+    })
+    const directory = makeDirectory('xingmang-deepseek-desktop-Ab12Cd', old, { 'deepseek-harness.exe': 2048 })
+    const unlink = fs.promises.unlink
+    const hook = vi.spyOn(fs.promises, 'unlink').mockImplementationOnce(async file => {
+      await unlink(file)
+      fs.renameSync(directory, path.join(root, 'original'))
+      fs.mkdirSync(directory)
+    })
+    try {
+      await expect(sweepInstallLeftovers(locations)).resolves.toEqual({ removed: 0, freedBytes: 0, failed: 1 })
+      expect(fs.existsSync(directory)).toBe(true)
+    } finally {
+      hook.mockRestore()
+    }
+  })
+
+  it('ignores DeepSeek prefixes outside the supported platform and root with random suffixes', () => {
+    const [elevated] = buildInstallLeftoverLocations({
+      platform: 'win32', windowsExecutionMode: 'trusted-only', temporaryDirectory: 'temp', trustedCacheRoot: 'cache',
+    })
+    for (const platform of ['linux', 'darwin'] as const) {
+      const [temp, cache] = buildInstallLeftoverLocations({
+        platform, windowsExecutionMode: 'same-user', temporaryDirectory: 'temp', trustedCacheRoot: 'cache',
+      })
+      fc.assert(fc.property(fc.stringMatching(/^[A-Za-z0-9]{6}$/), suffix => {
+        expect(isInstallLeftoverName('xingmang-deepseek-desktop-' + suffix, temp.prefixes)).toBe(false)
+        expect(isInstallLeftoverName('deepseek-desktop-' + suffix, elevated.prefixes)).toBe(false)
+        if (platform === 'linux') expect(isInstallLeftoverName('deepseek-desktop-' + suffix, cache.prefixes)).toBe(false)
+      }))
+    }
+  })
+
   it('removes old leftovers and reports their size', async () => {
     const leftover = makeDirectory('xingmang-npm-transaction-Ab12Cd', old, { 'attempt-0/cache/blob': 4096, 'pkg.tgz': 1024 })
     const result = await sweepInstallLeftovers([{ directory: root, prefixes: userTemporaryLeftoverPrefixes }])

@@ -118,9 +118,12 @@ function pickLogDetail(detail: RuntimeLogEntry['detail']): Record<string, string
 export function describeBundleLogEntry(entry: RuntimeLogEntry, redactor: BundleRedactor): string {
   const source = redactor.text(plainToken(entry.source) ?? 'unknown')
   const event = redactor.text(plainToken(entry.event) ?? 'unknown')
+  const repeated = entry.occurrences && Number.isSafeInteger(entry.occurrences) && entry.occurrences > 1
+    ? `（共 ${entry.occurrences} 次）` : ''
+  const omitted = entry.message.startsWith(repeated) ? entry.message.length - repeated.length : entry.message.length
   const message = canIncludeLogMessage(entry.source)
     ? redactor.text(entry.message).replace(/\s+/g, ' ').trim()
-    : `[略去 ${entry.message.length} 字]`
+    : `${repeated}[略去 ${omitted} 字]`
   const detail = pickLogDetail(entry.detail)
   const time = isoTime.test(entry.timestamp) ? entry.timestamp : '-'
   const header = `${time} ${entry.level.toUpperCase()} ${source}/${event}`

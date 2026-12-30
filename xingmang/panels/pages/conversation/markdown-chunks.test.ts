@@ -18,6 +18,24 @@ describe('splitting an answer into independent parts', () => {
     expect(splitMarkdown('[a][1]\n\n二\n\n[1]: https://example.com')).toHaveLength(1)
   })
 
+  it.each([
+    ['backticks', '```md\n[1]: https://example.com\n```\n\n结尾', 3],
+    ['tildes and CRLF', '~~~md\r\n[1]: https://example.com\r\n~~~\r\n\r\n结尾', 3],
+    ['an unfinished longer fence', '````md\n```\n\n[1]: https://example.com', 2],
+  ] as const)('keeps splitting around reference examples inside %s', (_kind, example, count) => {
+    const text = '[文档][1]\n\n' + example
+    const chunks = splitMarkdown(text)
+    expect(chunks).toHaveLength(count)
+    expect(chunks.map(render).join('')).toBe(render(text))
+  })
+
+  it('keeps real reference definitions after a code block with their links', () => {
+    const text = '[文档][1]\n\n```md\n[1]: https://example.com/sample\n```\n\n[1]: https://example.com/real'
+    expect(splitMarkdown(text)).toEqual([text])
+    expect(render(text)).toContain('href="https://example.com/real"')
+    expect(splitMarkdown('[文档][a b]\n\n[a\nb]: https://example.com')).toHaveLength(1)
+  })
+
   it('looks exactly like the unsplit answer, with random inputs', () => {
     const line = fc.constantFrom('', '', '文字 **粗** `码`', '# 标题', '- 项', '1. 序', '  续行', '    缩进', '```', '```py', '~~~', '````', '> 引用', '---', '| a | b |', '|---|---|', '| 1 | 2 |', '* 点', '<b>x</b>', '[a]: https://example.com')
     fc.assert(fc.property(fc.array(line, { maxLength: 14 }), (lines) => {

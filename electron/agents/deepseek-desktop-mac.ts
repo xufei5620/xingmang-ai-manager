@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { runCommand, trustedCommandEnvironment } from '../command-runner'
 import { isDarwinForeignWritablePath } from '../darwin-path-trust'
+import { deepSeekStagingPrefix, deepSeekUnpackDirectory } from '../install-leftovers'
 import {
   extractMacosDesktopArchive,
   resolveApplicationsDirectory,
@@ -144,7 +145,7 @@ async function prepareStaging(options: DeepSeekMacOptions) {
     assertNoReparseComponents(directory, identity.name)
     if (isDarwinForeignWritablePath(directory)) throw new Error(unsafeLocation)
     // A private sibling keeps the final rename on one volume even when HOME is elsewhere.
-    const staging = await fs.promises.mkdtemp(path.posix.join(directory, '.xingmang-deepseek-'))
+    const staging = await fs.promises.mkdtemp(path.posix.join(directory, deepSeekStagingPrefix))
     return { directory, staging, sameStaging: captureDirectory(staging) }
   } catch {
     throw new Error(cannotInstall)
@@ -159,15 +160,20 @@ export async function installDeepSeekMac(file: string, options: DeepSeekMacOptio
   if (!path.isAbsolute(file) || !assertSafeDataFile(file, identity.name)) throw new Error(unsafeLocation)
   const { directory, staging, sameStaging } = await prepareStaging(options)
   try {
+    let bundle: string
     try {
-      await extractMacosDesktopArchive('zip', file, staging, createRunner(options))
-      const entries = await fs.promises.readdir(staging)
-      if (entries.length !== 1 || entries[0] !== bundleName) throw new Error()
+      if (!sameStaging()) throw new Error(changed)
+      const unpack = deepSeekUnpackDirectory(staging)
+      await fs.promises.mkdir(unpack, { mode: 0o700 })
+      const sameUnpack = captureDirectory(unpack)
+      await extractMacosDesktopArchive('zip', file, unpack, createRunner(options))
+      const entries = await fs.promises.readdir(unpack)
+      if (!sameStaging() || !sameUnpack() || entries.length !== 1 || entries[0] !== bundleName) throw new Error(changed)
+      bundle = path.posix.join(unpack, bundleName)
     } catch {
       assertCurrent(options)
       throw new Error('无法解压并确认 DeepSeek 桌面版安装包的内容，请重新安装。')
     }
-    const bundle = path.posix.join(staging, bundleName)
     const check = await verifyBundle(bundle, options, true)
     await beforeChange(options, bundles)
     check()

@@ -170,6 +170,156 @@ describe('summarizeRuntimeLogFile', () => {
 })
 
 describe('RuntimeLogStore', () => {
+  it('writes a synchronous burst only once and keeps separate error details intact', async () => {
+    const store = createStore()
+    const detail = { reason: 'a'.repeat(6_000), context: 'b'.repeat(6_000), nested: { text: 'c'.repeat(6_000) } }
+    for (let index = 0; index < 30; index++) store.log('error', 'install', 'failed', '安装失败', detail)
+    await store.idle()
+    const lines = fs.readFileSync(store.filePath, 'utf8').trim().split('\n')
+    expect(lines).toHaveLength(1)
+    expect(JSON.parse(lines[0])).toMatchObject({ occurrences: 30, detail })
+  })
+
+  it('counts identical oversized failures but never joins different discarded details', async () => {
+    const store = createStore()
+    const fields = Object.fromEntries(Array.from({ length: 38 }, (_, i) => [i, 'x'.repeat(7_000)]))
+    for (const code of [1, 1, 2]) store.log('error', 'main', 'check', '检查出错', { ...fields, code })
+    const snapshot = await store.snapshot()
+    expect(snapshot.entries).toHaveLength(2)
+    expect(snapshot.entries[1].message).toContain('2 次')
+    expect(snapshot.entries.every(entry => entry.detail?.truncated === '[TRUNCATED: detail too large]')).toBe(true)
+  })
+
+  it('keeps the latest count after the first append fails and the next succeeds', async () => {
+    const store = createStore()
+    fs.mkdirSync(store.filePath)
+    store.log('error', 'network', 'offline', '无法连接')
+    await store.idle()
+    fs.rmdirSync(store.filePath)
+    store.log('error', 'network', 'offline', '无法连接')
+    const snapshot = await store.snapshot()
+    expect(snapshot.writeFailure?.lostEntries).toBe(1)
+    expect(snapshot.entries).toHaveLength(1)
+    expect(snapshot.entries[0].message).toContain('2 次')
+  })
+
+  it('appends a count on expiry without a reader and folds it across log rotation', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const store = createStore({ maxFileBytes: 275, archiveCount: 1 })
+      const error = new Error('检查失败')
+      store.exception('main', 'check.failed', error)
+      await store.idle()
+      store.exception('main', 'check.failed', error)
+      const append = vi.spyOn(fs.promises, 'open')
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(vi.getTimerCount()).toBe(0)
+      await store.idle()
+      expect(append).toHaveBeenCalled()
+      expect(fs.existsSync(store.filePath + '.1')).toBe(true)
+      const snapshot = await store.snapshot()
+      expect(snapshot.entries).toHaveLength(1)
+      expect(snapshot.entries[0].message).toContain('2 次')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the repeat count visible even when exported log messages are omitted', async () => {
+    const store = createStore()
+    for (let index = 0; index < 25; index++) store.log('warn', 'codex-remote', 'retry', '内容不应该导出')
+    const { entries } = await store.snapshot()
+    const { redactor } = store.prepareFeedback(true)
+    const text = buildLogExport(entries, redactor)
+    expect(text).not.toContain('内容不应该导出')
+    expect(text).toContain('25 次')
+    expect(text).toContain('略去')
+  })
+
+  it('does not push a newer failure out of a short report when an older burst is flushed late', async () => {
+    let now = Date.parse('2026-12-30T02:00:00Z')
+    const store = createStore({ now: () => new Date(now) })
+    store.log('error', 'main', 'first', '旧错误')
+    now += 100
+    store.log('error', 'main', 'first', '旧错误')
+    now += 200
+    store.log('error', 'main', 'next', '新错误')
+    expect((await store.snapshot(1)).entries[0].event).toBe('next')
+  })
+
+  it('keeps a burst of failures in one slot before applying the log or feedback limit', async () => {
+    let now = Date.parse('2026-12-30T01:10:40Z')
+    const store = createStore({ now: () => new Date(now) })
+    store.log('info', 'main', 'started', '开始检查')
+    for (let index = 0; index < 40; index++) {
+      store.log('error', 'main', 'mail.failed', '邮件检查失败', { name: 'ReadError', password: 'hiddenMarker' })
+      if (index === 0) await store.idle()
+      if (index === 10) store.log('debug', 'main', 'poll', '轮询')
+      now += 1_500
+    }
+    const snapshot = await store.snapshot(2, { excludeDebug: true })
+    expect(snapshot.entries.map(entry => entry.event)).toEqual(['mail.failed', 'started'])
+    expect(snapshot.entries[0].message).toContain('40 次')
+    expect(snapshot.entries[0].detail).toMatchObject({ name: 'ReadError', password: '[REDACTED]' })
+    expect(snapshot.counts).toEqual({ debug: 1, info: 1, warn: 0, error: 1 })
+    const report = await store.feedbackReport(2)
+    expect(report).toContain('开始检查')
+    expect(report).toContain('40 次')
+    expect(report).not.toContain('hiddenMarker')
+    const written = fs.readFileSync(store.filePath, 'utf8')
+    expect(written).not.toContain('hiddenMarker')
+    expect(written.trim().split('\n').length).toBeLessThanOrEqual(4)
+    const cold = new RuntimeLogStore({ directory: store.directory, appName: '星芒', appVersion: '1', packaged: false })
+    expect((await cold.snapshot(2, { excludeDebug: true })).entries).toEqual(snapshot.entries)
+  })
+
+  it('separates different failures, normal events and new windows without sliding the minute', async () => {
+    let now = Date.parse('2026-12-30T02:00:00Z')
+    const store = createStore({ now: () => new Date(now) })
+    const warn = () => store.log('warn', 'network', 'retry', '连接失败', { code: 1 })
+    warn()
+    store.log('error', 'network', 'retry', '连接失败', { code: 1 })
+    store.log('warn', 'account', 'retry', '连接失败', { code: 1 })
+    store.log('warn', 'network', 'read', '连接失败', { code: 1 })
+    store.log('warn', 'network', 'retry', '读取失败', { code: 1 })
+    store.log('warn', 'network', 'retry', '连接失败', { code: 2 })
+    for (let index = 0; index < 2; index++) store.log('info', 'main', 'ready', '就绪')
+    now += 59_999
+    warn()
+    now++
+    warn()
+    const snapshot = await store.snapshot()
+    expect(snapshot.counts).toEqual({ debug: 0, info: 2, warn: 6, error: 1 })
+    expect(snapshot.total).toBe(9)
+    expect(snapshot.truncated).toBe(false)
+    expect(snapshot.entries[0].message).toBe('连接失败')
+    expect(snapshot.entries.filter(entry => entry.message.includes('2 次'))).toHaveLength(1)
+  })
+
+  it('keeps a stable id through reads, flushes at quit and never revives a cleared burst', async () => {
+    const store = createStore()
+    const fail = () => store.log('error', 'main', 'background.failed', '后台检查失败')
+    fail()
+    const first = (await store.snapshot()).entries[0]
+    fail()
+    const next = (await store.snapshot()).entries
+    expect(next).toHaveLength(1)
+    expect(next[0]).toMatchObject({ id: first.id, message: expect.stringContaining('2 次') })
+    expect(first.message).toBe('后台检查失败')
+    fail()
+    const clearing = store.clear()
+    fail()
+    await clearing
+    const clean = await store.snapshot()
+    expect(clean.entries).toHaveLength(1)
+    expect(clean.entries[0].id).not.toBe(first.id)
+    expect(clean.entries[0].message).toBe('后台检查失败')
+    fail()
+    store.writeSynchronouslyFromNowOn()
+    expect(fs.readFileSync(store.filePath, 'utf8')).toContain('2 次')
+    expect((await store.snapshot()).entries).toHaveLength(1)
+  })
+
   it('keeps only this package in startup and failover reports without changing the local log', async () => {
     const store = createStore()
     const routes = createRelayEndpointRoutingSnapshot()

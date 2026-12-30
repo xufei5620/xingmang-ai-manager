@@ -1,8 +1,8 @@
 import { findLastIndex } from './find-last'
 
-const fencePattern = /^ {0,3}(`{3,}|~{3,})(.*)$/
+const fencePattern = /^ {0,3}(`{3,}|~{3,})(.*)\r?$/
 const listPattern = /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:\s|$)/
-const definitionPattern = /^ {0,3}\[[^\]]+\]:/m
+const labelStartPattern = /^ {0,3}\[(?!\])/
 
 /** 看完这一行以后还开着哪个代码块：没开着是空的，开着就是开头那串反引号或波浪线。 */
 function trackFence(fence: string, line: string): string {
@@ -18,18 +18,26 @@ function trackFence(fence: string, line: string): string {
  * 只在切开也不会变样的地方切：代码块里面、列表中间、缩进的续行都不切；有“引用链接”定义的整篇不切。
  */
 export function splitMarkdown(text: string): ReadonlyArray<string> {
-  if (definitionPattern.test(text)) return [text]
   const chunks: string[] = []
   let current: string[] = []
   let fence = ''
+  let inLabel = false
   let blank = false
   let hasList = false
   for (const line of text.split('\n')) {
     const insideFence = fence !== ''
     if (!insideFence && line.trim() === '') {
       blank = true
+      inLabel = false
       current.push(line)
       continue
+    }
+    // 引用标签可以跨行，但代码里的 [1]: 只是示例，不影响其他段落。
+    inLabel = !insideFence && (inLabel || labelStartPattern.test(line))
+    if (inLabel) {
+      const end = line.indexOf(']')
+      if (end >= 0 && line[end + 1] === ':') return [text]
+      inLabel = end < 0
     }
     if (!insideFence && blank) {
       const continues = /^\s/.test(line) || (listPattern.test(line) && hasList)

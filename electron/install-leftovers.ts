@@ -1,5 +1,9 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import { isDarwinForeignWritablePath } from './darwin-path-trust'
+import { removeTree } from './remove-tree'
+import { assertNoReparseComponents, createUnchangedFileCheck } from './safe-local-data'
 
 /**
  * 装工具时下载的包、npm 的临时缓存和解出来的安装包都放在每次安装自己的临时目录里，
@@ -14,6 +18,21 @@ import path from 'node:path'
 
 /** mkdtemp 在前缀后面追加的 6 位随机串。 */
 const mkdtempSuffixPattern = /^[A-Za-z0-9]{6}$/
+
+// deepseek-desktop.ts 只允许普通权限的 Windows 和 Mac 安装。下载器只在各自的根目录建这一种。
+const deepSeekDownloads = {
+  win32: { prefix: 'xingmang-deepseek-desktop-', file: 'deepseek-harness.exe' },
+  darwin: { prefix: 'deepseek-desktop-', file: 'deepseek-harness.zip' },
+}
+
+export const deepSeekStagingPrefix = '.xingmang-deepseek-'
+
+// Applications 里不能只凭名字认领。解包子目录与星芒刚建的那一份私有目录绑定，
+// 被复制到别处的、老版本没有这层标记的都不碰。
+export function deepSeekUnpackDirectory(staging: string): string {
+  const stats = fs.lstatSync(staging, { bigint: true })
+  return path.join(staging, `unpack-${stats.ino}-${stats.birthtimeNs}`)
+}
 
 /** 普通权限运行时各安装流程在系统临时目录里建的目录前缀。 */
 export const userTemporaryLeftoverPrefixes: readonly string[] = [
@@ -130,7 +149,7 @@ export function buildInstallLeftoverLocations(options: InstallLeftoverLocationOp
         ...managedNpmCache,
       ]
     }
-    return [{ directory: options.temporaryDirectory, prefixes: userTemporaryLeftoverPrefixes }]
+    return [{ directory: options.temporaryDirectory, prefixes: [...userTemporaryLeftoverPrefixes, deepSeekDownloads.win32.prefix] }]
   }
   // macOS 从不提权；受信缓存根也在当前用户自己的临时目录下（0700）。它不属于自己时
   // 会退到 InstallerCache-XXXXXX 这样的随机名根，那整个根也是星芒自己建的。
@@ -139,7 +158,15 @@ export function buildInstallLeftoverLocations(options: InstallLeftoverLocationOp
     prefixes: [...userTemporaryLeftoverPrefixes, 'InstallerCache-'],
   }]
   if (options.trustedCacheRoot) {
-    locations.push({ directory: options.trustedCacheRoot, prefixes: trustedCacheLeftoverPrefixes })
+    const prefixes = options.platform === 'darwin'
+      ? [...trustedCacheLeftoverPrefixes, deepSeekDownloads.darwin.prefix]
+      : trustedCacheLeftoverPrefixes
+    locations.push({ directory: options.trustedCacheRoot, prefixes })
+  }
+  if (options.platform === 'darwin') {
+    for (const directory of ['/Applications', path.join(os.homedir(), 'Applications')]) {
+      locations.push({ directory, prefixes: [deepSeekStagingPrefix] })
+    }
   }
   locations.push(...managedNpmCache)
   return locations
@@ -235,6 +262,94 @@ async function containsAnyEntry(directory: string, names: readonly string[]): Pr
   return false
 }
 
+interface InstallLeftoverCandidate {
+  bytes: number
+  remove(): Promise<void>
+}
+
+// deepseek-desktop-download.ts writes directly to one file, even on resume.
+// Never recursively remove a lookalike, a replacement or unrelated contents.
+async function inspectDeepSeekDownload(directory: string, fileName: string): Promise<InstallLeftoverCandidate | null> {
+  const label = 'DeepSeek 桌面端安装包'
+  try {
+    assertNoReparseComponents(directory, label)
+    const original = fs.lstatSync(directory, { bigint: true })
+    if (!original.isDirectory() || (process.getuid && original.uid !== BigInt(process.getuid()))) return null
+    const names = await fs.promises.readdir(directory)
+    if (names.length > 1 || (names.length === 1 && names[0] !== fileName)) return null
+    const file = path.join(directory, fileName)
+    const unchanged = createUnchangedFileCheck(file, label)
+    if (names.length && !unchanged()) return null
+    function checkDirectory(beforeUnlink: boolean) {
+      assertNoReparseComponents(directory, label)
+      const current = fs.lstatSync(directory, { bigint: true })
+      if (current.dev !== original.dev || current.ino !== original.ino || (beforeUnlink && current.ctimeNs !== original.ctimeNs)) {
+        throw new Error('DeepSeek 桌面端安装目录已变化')
+      }
+    }
+    return {
+      bytes: names.length ? fs.lstatSync(file).size : 0,
+      async remove() {
+        checkDirectory(true)
+        if (names.length && unchanged()) {
+          await fs.promises.unlink(file)
+          // Removing the file changed the directory timestamps, but never its identity.
+          checkDirectory(false)
+        }
+        await fs.promises.rmdir(directory)
+      },
+    }
+  } catch {
+    return null
+  }
+}
+
+async function inspectDeepSeekStaging(staging: string): Promise<InstallLeftoverCandidate | null> {
+  const label = 'DeepSeek 桌面端暂存目录'
+  try {
+    function privateDirectory(directory: string) {
+      assertNoReparseComponents(directory, label)
+      const stats = fs.lstatSync(directory, { bigint: true })
+      if (!stats.isDirectory() || isDarwinForeignWritablePath(directory)
+        || (process.getuid && (stats.uid !== BigInt(process.getuid()) || (stats.mode & 0o077n) !== 0n))) {
+        throw new Error('无法确认暂存目录归属')
+      }
+      return stats
+    }
+    const original = privateDirectory(staging)
+    const unpack = deepSeekUnpackDirectory(staging)
+    const bundle = path.join(unpack, 'DeepSeek Harness.app')
+    const inner = privateDirectory(unpack)
+    if (fs.readdirSync(staging).length !== 1) return null
+    const contents = fs.readdirSync(unpack)
+    if (contents.length > 1 || (contents.length === 1 && contents[0] !== path.basename(bundle))) return null
+    const app = contents.length ? fs.lstatSync(bundle, { bigint: true }) : undefined
+    if (app && (!app.isDirectory() || app.isSymbolicLink() || isDarwinForeignWritablePath(bundle))) return null
+    function check(directory: string, before: fs.BigIntStats) {
+      const after = privateDirectory(directory)
+      if (before.dev !== after.dev || before.ino !== after.ino) throw new Error('暂存目录已变化')
+    }
+    return {
+      bytes: app ? await measureDirectoryBytes(bundle) : 0,
+      async remove() {
+        check(staging, original)
+        check(unpack, inner)
+        if (app) {
+          const current = fs.lstatSync(bundle, { bigint: true })
+          if (current.dev !== app.dev || current.ino !== app.ino || current.ctimeNs !== app.ctimeNs) throw new Error('暂存应用已变化')
+          await removeTree(bundle)
+          check(unpack, inner)
+        }
+        await fs.promises.rmdir(unpack)
+        check(staging, original)
+        await fs.promises.rmdir(staging)
+      },
+    }
+  } catch {
+    return null
+  }
+}
+
 /**
  * 一处一处地交出这次会删的候选目录。清理和「星芒占用空间」那一行量大小走同一套判断，
  * 卡片上写的就是点「清理」能腾出来的。
@@ -242,7 +357,7 @@ async function containsAnyEntry(directory: string, names: readonly string[]): Pr
 async function* installLeftoverCandidates(
   locations: readonly InstallLeftoverLocation[],
   options: InstallLeftoverSweepOptions,
-): AsyncGenerator<string> {
+): AsyncGenerator<InstallLeftoverCandidate> {
   const cutoff = (options.now ?? Date.now()) - (options.minimumAgeMs ?? installLeftoverMinimumAgeMs)
   for (const location of locations) {
     let rootStats: fs.Stats
@@ -261,7 +376,21 @@ async function* installLeftoverCandidates(
       const candidate = await inspectCandidate(location.directory, resolvedRoot, name, cutoff)
       if (!candidate) continue
       if (location.preserveIfContains && await containsAnyEntry(candidate, location.preserveIfContains)) continue
-      yield candidate
+      if (name.startsWith(deepSeekStagingPrefix)) {
+        const leftover = await inspectDeepSeekStaging(candidate)
+        if (leftover) yield leftover
+        continue
+      }
+      const download = Object.values(deepSeekDownloads).find(({ prefix }) => name.startsWith(prefix))
+      if (download) {
+        const leftover = await inspectDeepSeekDownload(candidate, download.file)
+        if (leftover) yield leftover
+        continue
+      }
+      yield {
+        bytes: await measureDirectoryBytes(candidate),
+        remove: () => fs.promises.rm(candidate, { recursive: true, force: true, maxRetries: 2, retryDelay: 200 }),
+      }
     }
   }
 }
@@ -272,15 +401,14 @@ export async function sweepInstallLeftovers(
 ): Promise<InstallLeftoverSweepResult> {
   const result: InstallLeftoverSweepResult = { removed: 0, freedBytes: 0, failed: 0 }
   for await (const candidate of installLeftoverCandidates(locations, options)) {
-    const bytes = await measureDirectoryBytes(candidate)
     try {
-      await fs.promises.rm(candidate, { recursive: true, force: true, maxRetries: 2, retryDelay: 200 })
+      await candidate.remove()
     } catch {
       result.failed++
       continue
     }
     result.removed++
-    result.freedBytes += bytes
+    result.freedBytes += candidate.bytes
   }
   return result
 }
@@ -291,6 +419,6 @@ export async function measureInstallLeftovers(
   options: InstallLeftoverSweepOptions = {},
 ): Promise<number> {
   let total = 0
-  for await (const candidate of installLeftoverCandidates(locations, options)) total += await measureDirectoryBytes(candidate)
+  for await (const candidate of installLeftoverCandidates(locations, options)) total += candidate.bytes
   return total
 }
