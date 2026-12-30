@@ -1,7 +1,7 @@
 import type { DiagnosticsReport } from '../diagnostics'
 import { redactDiagnosticsReport } from '../diagnostics-redaction'
 import { isRecord } from '../input-guards'
-import type { RuntimeLogEntry } from '../runtime-log'
+import { formatLogMessage, type RuntimeLogEntry } from '../runtime-log'
 import { bundleRedactorVersion, canIncludeLogMessage, redactReportFields, type BundleRedactor } from './redactor'
 import { cutAtBreak } from '../wrapped-secrets'
 import { buildZip } from './zip'
@@ -118,12 +118,12 @@ function pickLogDetail(detail: RuntimeLogEntry['detail']): Record<string, string
 export function describeBundleLogEntry(entry: RuntimeLogEntry, redactor: BundleRedactor): string {
   const source = redactor.text(plainToken(entry.source) ?? 'unknown')
   const event = redactor.text(plainToken(entry.event) ?? 'unknown')
-  const message = canIncludeLogMessage(entry.source)
-    ? redactor.text(entry.message).replace(/\s+/g, ' ').trim()
-    : `[略去 ${entry.message.length} 字]`
-  const detail = pickLogDetail(entry.detail)
   const time = isoTime.test(entry.timestamp) ? entry.timestamp : '-'
   const header = `${time} ${entry.level.toUpperCase()} ${source}/${event}`
+  const message = canIncludeLogMessage(entry.source)
+    ? formatLogMessage(entry.message, redactor, logLineLimit - header.length - 1)
+    : `[略去 ${entry.message.length} 字]`
+  const detail = pickLogDetail(entry.detail)
   const line = `${header} ${message}${detail ? ` ${redactor.text(JSON.stringify(detail))}` : ''}`
   const shown = line.length > logLineLimit ? `${cutAtBreak(line, logLineLimit)}…` : line
   if (redactor.isClean(shown, logReportFields(shown))) return shown
@@ -133,10 +133,13 @@ export function describeBundleLogEntry(entry: RuntimeLogEntry, redactor: BundleR
   return redactor.isClean(hidden, logReportFields(hidden)) ? hidden : shown
 }
 
-/** Only the leading timestamp and the finite set of log levels belong to
- * the formatter. Check all other text, including lines without that prefix. */
+/** Only the timestamp, log level and an omitted message's length belong to
+ * the formatter. Check the source, event and any remaining text as usual. */
 export function logReportFields(text: string): string[] {
-  return text.split('\n').map((line) => line.replace(/^(?:-|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)) (?:INFO|WARN|ERROR|DEBUG) /, ''))
+  return text.split('\n').map((line) => {
+    const body = line.replace(/^(?:-|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)) (?:INFO|WARN|ERROR|DEBUG) /, '')
+    return body === line ? line : body.replace(/^(\S+\/\S+) \[略去 \d+ 字\](?= |$)/, '$1')
+  })
 }
 
 export function diagnosticBundleFileName(at: Date): string {

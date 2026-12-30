@@ -16,6 +16,33 @@ import type { IpcHandlerContext } from './context'
 // The preview travels whole to the renderer and into a read-only textarea.
 const FEEDBACK_REPORT_MAX_LENGTH = 2_000_000
 
+/** Only the two SupportIdentity formats have trusted metadata. Never treat an
+ * arbitrary "账号" line in a failure or a name supplied by the renderer as the
+ * current account. The full original still goes through the final check. */
+function supportTextFields(text: string, ctx: IpcHandlerContext): string {
+  const lines = text.split('\n')
+  const bundle = lines[0] === '星芒AI管理工具 · 给客服的信息'
+  const identity = bundle ? lines[1] : lines[0].split(' · 星芒AI管理工具')[0]
+  if (!identity || (identity !== '未登录' && !identity.startsWith('账号 '))) return text
+  if (!bundle && !lines[0].startsWith(identity + ' · 星芒AI管理工具')) return text
+  if (bundle && !lines[2]?.startsWith('版本 ')) return text
+  if (identity !== '未登录') {
+    const session = ctx.accountService.getSessionState()
+    const account = session.authenticated ? session.account : null
+    const name = account?.username.trim()
+    const id = account?.userId
+    const suffix = typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? '（ID ' + id + '）' : ''
+    if (name && /^[\p{L}\p{N}_. -]+$/u.test(name) && identity === '账号 ' + name + suffix) {
+      const index = bundle ? 1 : 0
+      lines[index] = lines[index].slice(identity.length)
+    }
+  }
+  const version = bundle ? 2 : 0
+  lines[version] = lines[version].replace(/ · (?:Windows|macOS|Linux)(?=$|（)/, '')
+  if (bundle && /^时间 \d{4}-\d\d-\d\d \d\d:\d\d$/.test(lines[3])) lines[3] = ''
+  return lines.join('\n')
+}
+
 export function registerRuntimeLogHandlers(ctx: IpcHandlerContext): () => void {
   const { options, registerTrustedHandler, externalShell, exportedFiles, rememberExportedFile } = ctx
   const revealInFolder = options.revealInFolder ?? ((filePath: string) => shell.showItemInFolder(filePath))
@@ -139,7 +166,8 @@ export function registerRuntimeLogHandlers(ctx: IpcHandlerContext): () => void {
     if (isRecord(target) && Object.hasOwn(target, 'verifySupportText')) {
       const text = parseSupportTextCheck(target)
       const { redactor } = prepareFeedback()
-      if (/^\[REDACTED\]$/m.test(text) || redactor.text(text) !== text || !redactor.isClean(text)) throw new ReportPrivacyError()
+      const fields = supportTextFields(text, ctx)
+      if (/^\[REDACTED\]$/m.test(text) || redactor.text(fields) !== fields || !redactor.isClean(text, [fields])) throw new ReportPrivacyError()
       return { entries: 0, supportTextChecked: true }
     }
     if (isRecord(target)) return copyFeedbackMessage(event.sender.id, parseFeedbackMessageCopyRequest(target))

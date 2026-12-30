@@ -121,6 +121,24 @@ export function decodePercent(value: string): string {
   return value.replace(encodedByte, (bytes) => decodeBytes(hexBytes(bytes.replaceAll('%', ''))))
 }
 
+// Short counters and method names can round-trip through the decoders by
+// chance. This only suppresses the opaque-data heuristic. Explicit secrets,
+// identities and nested encodings must still be inspected below.
+function isShortDiagnosticLabel(run: string, bytes: string): boolean {
+  if (!/^[\x20-\x7e]{5,9}$/.test(bytes)) return false
+  const hasWord = /[a-z0-9]{4}/i.test(bytes)
+  if (/^(?:\d{10}|\d{12})$/.test(run) && run.length === bytes.length * 2) {
+    if (!hasWord) return true
+    // Limit numeric collisions to five-byte repeats and simple counting
+    // sequences. Six-digit codes and arbitrary packed words stay private.
+    return bytes.length === 5 && (/^([A-Z])\1{4}$/.test(bytes)
+      || (/^ ?\d{4,5}$/.test(bytes) && '0123456789'.includes(bytes.trimStart())))
+  }
+  if (bytes.length <= 7 && !hasWord && /^[a-zA-Z][a-z]+(?:[A-Z][a-z]+)?$/.test(run)) return true
+  return /^(?:[A-Za-z][a-z]{2,}(?:[A-Z][a-z]{2,}){1,2}|[a-z]{3,}-[a-z]{3,})$/.test(run)
+    && !/[a-z]{3}|[A-Z]{3}|[\d\s@=\\/]/.test(bytes)
+}
+
 /** 前后可能粘着别的字，所以每种对齐都试。短片段必须整段可读，或者确实带着敏感值。 */
 function hidesPacked(run: string, hideAll: boolean, sensitive: (text: string) => boolean): boolean {
   if (run === 'REDACTED' || run === 'REDACTED_EMAIL' || run === 'TRUNCATED') return false
@@ -129,12 +147,7 @@ function hidesPacked(run: string, hideAll: boolean, sensitive: (text: string) =>
       const whole = complete && piece.length === body.length
       if (piece.length < (whole ? 3 : minimumReadableBytes)) continue
       if (hideAll && piece.length >= minimumOpaqueBytes) return true
-      // A short identifier can round-trip to just a few punctuation marks.
-      // Always inspect the decoded bytes against the actual sensitive values.
-      if (hideAll && whole && piece.length >= minimumReadableBytes) {
-        const label = /^(?:[a-zA-Z][a-z]+(?:[A-Z][a-z]+)?|\d{10})$/.test(run)
-        if (!label || !/^[\x20-\x7e]{5,7}$/.test(piece) || /[a-z0-9]{4}/i.test(piece)) return true
-      }
+      if (hideAll && whole && piece.length >= minimumReadableBytes && !isShortDiagnosticLabel(run, piece)) return true
       if (sensitive(decodeBytes(piece))) return true
     }
     return false

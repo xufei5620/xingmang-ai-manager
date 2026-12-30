@@ -203,10 +203,11 @@ function diagnosticMessage(value: string): string {
   try {
     const parsed: unknown = JSON.parse(value)
     if (isRecord(parsed)) {
-      // 外层常常只有「安装失败」。先留具体原因和编号，免得短一些的列表再次截掉它们。
       const error = isRecord(parsed.error) ? parsed.error : undefined
       const messages = [error?.message, parsed.message].filter((item): item is string => typeof item === 'string' && !!item.trim())
       if (!messages.length) return value
+      // 内外两层都可能是一整页输出。先留短的一句，等长时仍以里层为先。
+      messages.sort((left, right) => left.length - right.length)
       const code = error?.code ?? parsed.code
       if (typeof code === 'number' || (typeof code === 'string' && /^[\w.:+-]{1,64}$/.test(code))) messages.unshift(String(code))
       return [...new Set(messages)].join(' ')
@@ -215,6 +216,23 @@ function diagnosticMessage(value: string): string {
     // 一段普通报错也可能以左花括号开头。
   }
   return value
+}
+
+function redactDiagnosticMessage(protectedText: string, redactor: BundleRedactor): string {
+  const message = diagnosticMessage(protectedText)
+  // 去掉终端控制字符或解开 JSON 后，原来隔开的两段可能拼成一个完整的已知值。
+  return message === protectedText ? message : redactor.text(cleanCommandOutput(message), Number.POSITIVE_INFINITY)
+}
+
+/** 列表和导出的单行上限比落盘短。只有这一行放不下原文时才提取报错。 */
+export function formatLogMessage(value: string, redactor: BundleRedactor, limit: number): string {
+  const protectedText = redactor.text(value)
+  const line = protectedText.replace(/\s+/g, ' ').trim()
+  if (line.length <= limit) return line
+  const message = redactDiagnosticMessage(protectedText, redactor)
+  if (message === protectedText) return line
+  const compact = message.replace(/\s+/g, ' ').trim()
+  return compact === message ? message : redactor.text(compact)
 }
 
 // 读旧日志时把需要缩短的字段留到快照阶段，再按该次请求的值保护。写入期间只用内存，
@@ -232,10 +250,8 @@ function createLogText(getRedactor: () => BundleRedactor = createLogRedactor, de
     }
     try {
       redactor ??= getRedactor()
-      // 去掉终端控制字符或解开 JSON 后，原来隔开的两段可能拼成一个完整的已知值。
       const protectedText = redactor.text(cleanCommandOutput(value), Number.POSITIVE_INFINITY)
-      const source = value.length > limit ? diagnosticMessage(protectedText) : protectedText
-      const shown = localText(source === protectedText ? source : redactor.text(cleanCommandOutput(source), Number.POSITIVE_INFINITY))
+      const shown = localText(value.length > limit ? redactDiagnosticMessage(protectedText, redactor) : protectedText)
       if (shown.length <= limit) return shown
       const head = cutAtBreak(shown, limit - truncated.length, 'pending-secrets')
       return head + truncated

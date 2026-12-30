@@ -747,6 +747,11 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
       (error) => { if (ticket()) setSupportCopy(supportCopyFailure(error, text)) },
     )
   }
+  // 两个「联系客服」出口和「需要帮助」都会把帮助框叠在引导上，旧检查不能覆盖那里新复制的身份信息。
+  const runFailureAction = (id: OperationActionId) => {
+    if (id === 'support') cancelSupportCopy()
+    onFailureAction?.(id)
+  }
   const switchAccount = () => {
     if (!isGuideToolRoute(route) || !onSwitchAccount || locked) return
     const chosen = route
@@ -870,7 +875,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   const pause = () => { if (locked) return; supportRequest.invalidate(); if (route) saveProgress(route, step); onBack?.() }
   const footer = <>
     {step !== 'ready' && onBack && <Button variant="ghost" disabled={locked} onClick={pause} testId="guide-pause">稍后继续</Button>}
-    {onHelp && <Button variant="ghost" disabled={locked} onClick={onHelp} testId="guide-help">需要帮助</Button>}
+    {onHelp && <Button variant="ghost" disabled={locked} onClick={() => { cancelSupportCopy(); onHelp() }} testId="guide-help">需要帮助</Button>}
     <span className="auth-footer-spacer" />
     <span className="auth-guide-count">第 {currentStep + 1} 步，共 4 步</span>
     {step !== 'choose' && <Button variant="secondary" disabled={locked} onClick={() => { setError(''); move(steps[currentStep - 1].id) }} testId="guide-back">上一步</Button>}
@@ -917,7 +922,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
           {readiness.prepared && <p className="auth-guide-lead" data-testid={walletFirst ? 'guide-wallet-empty' : undefined}>{walletFirst ? walletEmptyLead : route === 'chat' ? '请从一个问题开始，逐步熟悉星芒。' : readiness.connected ? unverifiedSwitch ? `${name} 已改用当前账号，但未能确认连接可用。` : `${name} 已准备好。打开工具，即可开始第一次任务。` : '工具或配置状态已变化，请返回复核。'}</p>}
           {walletFirst && route && <div className="auth-form-actions" data-testid="guide-recharge"><Button variant="primary" icon={Zap} disabled={locked} onClick={() => recharge(route)} testId="guide-recharge-button">前往充值</Button></div>}
           {/* 「已用当前账号连好。想换密钥或模型，点这里」引导里不再出（D46）：新手用不着，下面一行已经写着用的是当前账号。 */}
-          {switchedHere && <div className="auth-hint auth-guide-connected" data-testid="guide-switched-note" data-backup-id={switchedHere.backupId.trim() || undefined}><p>{switchReceipt(switchedHere)}</p>{switchedHere.target === 'account' && !switchedHere.verified && onFailureAction && guideFailureExits(switchedHere.message).map((action) => <Button key={action.id} size="sm" disabled={locked} onClick={() => onFailureAction(action.id)} testId={`guide-exit-${action.id}`}>{action.label}</Button>)}</div>}
+          {switchedHere && <div className="auth-hint auth-guide-connected" data-testid="guide-switched-note" data-backup-id={switchedHere.backupId.trim() || undefined}><p>{switchReceipt(switchedHere)}</p>{switchedHere.target === 'account' && !switchedHere.verified && onFailureAction && guideFailureExits(switchedHere.message).map((action) => <Button key={action.id} size="sm" disabled={locked} onClick={() => runFailureAction(action.id)} testId={`guide-exit-${action.id}`}>{action.label}</Button>)}</div>}
           {result && <GuideResultCard result={result} collapse />}
           {/* 只给那句中文：「新开一个终端，敲这一条」引导里不给（D46），点「打开」星芒就替他敲了，首页那份照旧。 */}
           {definition?.firstRun && readyToOpen && <FirstRunSteps key={`${route}:${tool?.freshFolder === true}`} name={name} firstRun={definition.firstRun} testId="guide-first-run" freshFolder={tool?.freshFolder === true} withCommand={false} />}
@@ -941,7 +946,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
           {replaceFirst && failed && <Button variant="primary" disabled={locked} onClick={() => onFailureAction?.('replaceNode', () => void run(failed.action, failed.work))} testId="guide-exit-replaceNode">更新 Node.js</Button>}
           {failed && <Button icon={RefreshCw} disabled={locked} onClick={() => void run(failed.action, failed.work)} testId="guide-retry">重试</Button>}
           {support && failureNote && supportCopy?.state !== 'withheld' && <Button icon={Copy} disabled={locked} onClick={copySupport} testId="guide-copy-support">复制给客服</Button>}
-          {onFailureAction && failureExits.filter((action) => action.id !== 'replaceNode').map((action) => <Button key={action.id} disabled={locked} onClick={() => onFailureAction(action.id)} testId={`guide-exit-${action.id}`}>{action.label}</Button>)}
+          {onFailureAction && failureExits.filter((action) => action.id !== 'replaceNode').map((action) => <Button key={action.id} disabled={locked} onClick={() => runFailureAction(action.id)} testId={`guide-exit-${action.id}`}>{action.label}</Button>)}
         </div>}
         {error && supportCopy && supportCopy.state !== 'canceled' && <p className="auth-hint" role="status" data-testid="guide-copy-support-status">{supportCopy.state === 'checking' ? '正在检查要复制的内容…' : supportCopy.state === 'withheld' ? supportCopy.text : supportCopy.state === 'ok' ? '已复制，请发送给客服' : '复制失败，请手动选中以下内容复制'}</p>}
         {error && supportCopy?.state === 'failed' && <pre className="auth-guide-support-text" data-testid="guide-copy-support-text">{supportCopy.text}</pre>}

@@ -192,6 +192,12 @@ const STRUCTURED_FIELD = new RegExp(`(${QUOTED_FIELD_NAME}["']\\s*[:=：]\\s*)(-
 // Chinese text, quoted values, numeric suffixes and assignments stay private.
 const controlFailure = /^(?:按钮|页面|邮箱)?(?:(?:点击|点了|按了|点|按|输入|填写|发送|重置|修改|获取|更新|重试)(?:发送|获取|复制|保存|确认|重试|重置|登录)?(?:验证码|按钮)?(?:后|以后|之后)?)?(?:界面|页面)?(?:一直|还是|总是|完全|仍然|始终|都|就|也)?(?:卡住了?|没有反应|没反应|无反应|没响应|没有响应|(?:收不到|没收到|没有收到)(?:邮件|验证码)?|无法登录|登录失败|无法复制|复制失败|打不开|点不动|一直转圈|在转圈|不生效|无法保存|保存失败|发送失败|提示错误)$/
 const controlFollowUp = /^(?:(?:等了(?:好久|很久|一会儿|(?:好?几|半个|一两?|十几)(?:分钟|小时))|重试了几次)(?:也|还是|仍然|都)?(?:没收到|没有收到|收不到|没反应|没有反应|不行|没用)(?:验证码|邮件)?|请(?:帮忙|帮我)(?:看一下|看看|处理一下))$/
+// Keep the full label and sentence paired. In particular, a bare 密钥
+// field must not inherit all the failure phrases of the API Key control.
+const namedControlFailure = /^(?:API Key[:：][ \t]*无法新建|验证码：[ \t]*提示已过期|密钥：[ \t]*额度用完了)[。！？]?$/i
+// The email is masked separately. Recognize both passes so that the
+// literal 账号 label survives the final check of the assembled message.
+const followingEmail = /^[ \t]+(?:[\w.%+-]+|[\w.%+-]\*{3})@(?:[\w-]+\.)+[a-z]{2,}(?=$|[\s,;，。！？；])/i
 
 // Never exempt an entire field just because it starts like a support
 // request. Keep only complete, recognized sentences up to the first
@@ -394,9 +400,10 @@ function markSecretFields(value: string): string {
     .replace(SINGLE_QUOTED_SECRET_FIELD, redactQuotedField)
     .replace(SECRET_FIELD, (field, name: string, index: number, line: string) => {
       const hiddenValue = field.slice(name.length)
-      const control = /^(?:验证码|API Key)：[ \t]*$/i.test(name)
-        || (/^密码：[ \t]*$/.test(name) && /(?:忘记|找回|重置|修改)$/.test(line.slice(Math.max(0, index - 2), index)))
-      if (control && !/["'\\]/.test(hiddenValue)) {
+      if (namedControlFailure.test(field)) return field
+      const passwordControl = /^密码：[ \t]*$/.test(name) && /(?:忘记|找回|重置|修改)$/.test(line.slice(Math.max(0, index - 2), index))
+      if (passwordControl && hiddenValue === '账号' && followingEmail.test(line.slice(index + field.length))) return field
+      if ((passwordControl || /^(?:验证码|API Key)：[ \t]*$/i.test(name)) && !/["'\\]/.test(hiddenValue)) {
         const description = controlDescription(hiddenValue)
         if (description) return name + description
       }
@@ -462,6 +469,16 @@ const EMAIL_ADDRESS = new RegExp(
   `((?:[\\p{L}\\p{N}-]+[ \\t]{0,8}(?:${EMAIL_DOT.source})[ \\t]{0,8})+(?:xn--[a-z0-9-]+|\\p{L}{2,}))(?![\\p{L}\\p{N}_-])`, 'giu',
 )
 
+// A dotted prerelease can end in letters just like a domain. Only the
+// product release or an explicit npm scope establishes a package context.
+// A bare name, a different domain suffix or an encoded separator must not.
+export function isPublicPrereleasePin(value: string, index: number, address: string): boolean {
+  const pin = /^([a-z0-9][a-z0-9._-]{0,127})@(?:0|[1-9]\d{0,7})(?:\.(?:0|[1-9]\d{0,7})){2}-(?:alpha|beta|rc)\.(?:alpha|beta|rc|final)$/.exec(address)
+  if (!pin) return false
+  if (pin[1] === 'xingmang-ai-manager') return true
+  return /(?:^|[\s"'(])@[a-z0-9][a-z0-9._-]{0,63}\/$/.test(value.slice(Math.max(0, index - 68), index))
+}
+
 /**
  * Half-hides email addresses: `alice@qq.com` becomes `a***@qq.com`. Support can
  * still match a feedback report to the customer by asking for the address,
@@ -471,7 +488,8 @@ const EMAIL_ADDRESS = new RegExp(
  */
 export function maskEmailAddresses(value: string, replacement?: string): string {
   if (!EMAIL_AT.test(value)) return value
-  return value.replace(EMAIL_ADDRESS, (address: string, first: string, domain: string) => {
+  return value.replace(EMAIL_ADDRESS, (address: string, first: string, domain: string, index: number) => {
+    if (isPublicPrereleasePin(value, index, address)) return address
     // The ideographic stop is also a domain separator. Only disambiguate
     // mention-related prose. Keep IDNs and obfuscated addresses masked.
     if (/^[\p{Script=Han}]+[ \t]*[@＠][ \t]*[\p{Script=Han}]+。[\p{Script=Han}]+$/u.test(address)

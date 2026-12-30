@@ -15,7 +15,7 @@ vi.mock('electron', () => ({
 }))
 vi.mock('../../safe-local-data', () => ({ writeAtomicSafeUtf8File: writes.file }))
 
-function fixture(store?: RuntimeLogStore) {
+function fixture(store?: RuntimeLogStore, username?: string) {
   const handlers = new Map<string, TrustedIpcHandler>()
   const source = '/Users/sourceMarker/project/notes.txt'
   const snapshot = {
@@ -39,6 +39,7 @@ function fixture(store?: RuntimeLogStore) {
   const rememberExportedFile = vi.fn()
   registerRuntimeLogHandlers({
     options: { runtimeLog: store ?? runtimeLog, diagnosticsService: {} },
+    accountService: { getSessionState: () => ({ authenticated: !!username, account: username ? { username, userId: 7 } : null }) },
     registerTrustedHandler(channel: string, handler: TrustedIpcHandler) { handlers.set(channel, handler) },
     rememberExportedFile,
   } as unknown as IpcHandlerContext)
@@ -74,6 +75,11 @@ describe('classic feedback privacy', () => {
     '重置密码，账号：abc@qq.com',
     '我的账号 abc@qq.com 忘记密码',
     '修改密码 abc@qq.com',
+    '忘记登录密码 abc@qq.com',
+    '忘记密码：账号 abc@qq.com',
+    '重置密钥 abc@qq.com',
+    '忘记密码！abc@qq.com',
+    '忘记密码~ abc@qq.com',
     '忘记密码~',
   ])('copies a short password request in classic feedback: %s', async (description) => {
     const { invoke } = fixture()
@@ -104,7 +110,8 @@ describe('classic feedback privacy', () => {
     vi.spyOn(store, 'captureFeedbackReport').mockResolvedValue({ text: '自检正常 ' + marker, entries: 1 })
     const { invoke } = fixture(store)
     const request = { type: 'bug', attachReport, contact: 'wx-test', identity: '测试账号', lastFailure: '最近一次出错：网络超时' }
-    for (const description of ['登录验证码：示例内容', '关于短信验证码：示例内容', '授权码：示例内容', 'token=fixtureMarker', '问题描述：192.168.1.2', '问题描述：' + marker]) {
+    for (const description of ['登录验证码：示例内容', '关于短信验证码：示例内容', '授权码：示例内容', 'token=fixtureMarker', '问题描述：192.168.1.2',
+      '/home/tester', '问题描述：/home/tester', '邮箱地址：abc@qq.com', '邮箱验证码：示例内容', '问题描述：' + marker]) {
       await expect(invoke('copy-feedback', { ...request, description })).rejects.toThrow(/隐私.*重新描述/)
     }
     expect(writes.clipboard).not.toHaveBeenCalled()
@@ -139,10 +146,49 @@ describe('classic feedback privacy', () => {
     expect(await invoke('list')).toMatchObject({ counts: { info: 1 }, entries: [{ level: 'info', message: '电脑名 [USER]' }] })
   })
 
+  it.each(['500', 'true', 'false'])('keeps typed snapshot values when the login name is %s', async (name) => {
+    vi.spyOn(startup, 'drainStartupFailures').mockReturnValue(null)
+    const store = new RuntimeLogStore({ directory: 'fixture', appName: '测试软件', appVersion: '1', packaged: false })
+    store.attachFeedbackRedaction(() => ({ userHome: '/home/' + name, codexHome: '/home/' + name + '/.codex', secrets: [] }))
+    const { snapshot } = fixture()
+    const detail = { result: { status: 500, pending: false, attempts: [true, name] } }
+    vi.spyOn(store, 'snapshot').mockResolvedValue({
+      ...snapshot, entries: [{ ...snapshot.entries[0], level: 'warn', detail, message: '电脑 ' + name }],
+    })
+    const { invoke } = fixture(store)
+    expect(await invoke('list')).toMatchObject({
+      truncated: false, entries: [{ message: '电脑 [USER]', detail: { result: { status: 500, pending: false, attempts: [true, '[USER]'] } } }],
+    })
+  })
+
+  it.each(['FixturePerson', '小星', 'Windows', '2026'])('checks only the actual account and formatted labels as such when the home name is %s', async (name) => {
+    vi.spyOn(startup, 'drainStartupFailures').mockReturnValue(null)
+    const store = new RuntimeLogStore({ directory: 'fixture', appName: '测试软件', appVersion: '1', packaged: false })
+    store.attachFeedbackRedaction(() => ({ userHome: '/home/' + name, codexHome: '/home/' + name + '/.codex', secrets: ['opaqueMarker'] }))
+    const account = name === '2026' || name === 'Windows' ? 'member' : name
+    const signedIn = fixture(store, account)
+    const verify = (verifySupportText: string) => signedIn.invoke('copy-feedback', { verifySupportText })
+    const line = '账号 ' + account + '（ID 7） · 星芒AI管理工具 1.0.0 · Windows'
+    const note = '星芒AI管理工具 · 给客服的信息\n账号 ' + account + '（ID 7）\n版本 1.0.0 · Windows\n时间 2026-12-28 10:35\n结果：安装失败'
+    for (const text of [line, line + '\n最近一次出错：10:35 安装失败', note]) {
+      await expect(verify(text)).resolves.toEqual({ entries: 0, supportTextChecked: true })
+      for (const extra of ['\n原话：' + name, '\n原话：opaqueMarker', '\n原话：C:\\Users\\visitor\\doc.txt']) {
+        await expect(verify(text + extra)).rejects.toThrow(/隐私/)
+      }
+    }
+    if (account === name) {
+      await expect(verify(line.replace('ID 7', 'ID 8'))).rejects.toThrow(/隐私/)
+      await expect(fixture(store).invoke('copy-feedback', { verifySupportText: line })).rejects.toThrow(/隐私/)
+      await expect(fixture(store, 'other').invoke('copy-feedback', { verifySupportText: line })).rejects.toThrow(/隐私/)
+    }
+    expect(writes.clipboard).not.toHaveBeenCalled()
+  })
+
   it('keeps ordinary Chinese failure descriptions on the clipboard with and without a report', async () => {
     const { invoke } = fixture()
     for (const attachReport of [true, false]) {
       for (const description of ['关于验证码：点了发送以后界面一直卡住。', '重置密码：收不到验证码', '验证码：点击发送后一直没有反应', 'API Key：点了复制没有反应', '群聊里输入@助手。没有反应',
+        'API Key: 无法新建', 'API Key：无法新建', '验证码：提示已过期', '密钥：额度用完了',
         '验证码：点击发送后没有反应。等了几分钟还是没收到。', '重置密码：一直收不到验证码。请帮忙看看。', 'API Key：点了复制按钮没反应，重试也一样。']) {
         await invoke('copy-feedback', { type: 'bug', description, attachReport })
         expect(writes.clipboard.mock.calls.at(-1)?.[0]).toContain(description)
