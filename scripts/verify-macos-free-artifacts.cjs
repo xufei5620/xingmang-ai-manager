@@ -1066,6 +1066,17 @@ function isBusyDetachError(error) {
   return [error?.message, error?.stderr].some((text) => typeof text === 'string' && /hdiutil: [^\n]* - Resource busy/.test(text))
 }
 
+// 报「没有这个文件」有两种：那个卷已经不在了，要做的事就算做完了；或者卷还挂着，那才是真没卸掉。
+// 不看它嘴上怎么说，只看挂载点还在不在、还是不是另一块盘。
+function isAlreadyDetached(error, mountPoint) {
+  if (![error?.message, error?.stderr].some((text) => typeof text === 'string' && /hdiutil: detach failed - No such file or directory/.test(text))) return false
+  try {
+    return fs.lstatSync(mountPoint).dev === fs.lstatSync(path.dirname(mountPoint)).dev
+  } catch (missing) {
+    return missing.code === 'ENOENT'
+  }
+}
+
 function waitMilliseconds(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds))
 }
@@ -1076,6 +1087,7 @@ async function detachMountPoint(mountPoint, commandRunner, wait) {
       await commandRunner('/usr/bin/hdiutil', ['detach', mountPoint, '-force'])
       return
     } catch (error) {
+      if (isAlreadyDetached(error, mountPoint)) return
       if (attempt >= DETACH_RETRY_DELAYS_MS.length || !isBusyDetachError(error)) throw error
       await wait(DETACH_RETRY_DELAYS_MS[attempt])
     }

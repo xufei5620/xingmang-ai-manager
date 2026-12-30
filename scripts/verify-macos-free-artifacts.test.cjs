@@ -1237,6 +1237,10 @@ function inspectableDmgCommandRunner(sourceApp, certificate, infoPlist, options 
     if (command === '/usr/bin/hdiutil' && args[0] === 'detach') {
       calls.push(args)
       if (options.detachFails) throw new Error('resource temporarily unavailable')
+      if (options.alreadyGone) {
+        options.alreadyGone(args[1])
+        throw new Error('Command failed: /usr/bin/hdiutil detach\nhdiutil: detach failed - No such file or directory\n')
+      }
       if (runner.detached().length <= (options.busyDetaches || 0)) {
         throw new Error('Command failed: /usr/bin/hdiutil detach\nhdiutil: couldn\'t unmount "disk9" - Resource busy\n')
       }
@@ -1735,6 +1739,41 @@ test('reports a DMG that stays mounted after a successful inspection', async (t)
     commandRunner,
     wait: () => assert.fail('only a busy image is worth waiting for'),
   }), /DMG 卸载失败.*需人工清理/)
+})
+
+test('takes a volume that is already gone as detached, but not one that is still mounted', async (t) => {
+  const fixture = await createInspectableZipFixture(t)
+  const certificateSha256 = crypto.createHash('sha256').update(fixture.certificate).digest('hex')
+  const verifyWith = (alreadyGone) => {
+    const commandRunner = inspectableDmgCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist, { alreadyGone })
+    t.after(() => commandRunner.cleanup())
+    return {
+      commandRunner,
+      verified: verifyDmgApplication(dmgPathFor(fixture), 'arm64', {
+        expectedCertificateSha256: certificateSha256,
+        expectedVersion: '1.2.3',
+        codexhostManifest: fixture.codexhostManifest,
+        commandRunner,
+        wait: () => assert.fail('nothing is left to wait for'),
+      }),
+    }
+  }
+
+  const gone = verifyWith((mountPoint) => fs.rmSync(mountPoint, { recursive: true, force: true }))
+  assert.equal((await gone.verified).architecture, 'arm64')
+  assert.equal(gone.commandRunner.detached().length, 1)
+
+  // A volume still mounted is another device than the folder it hangs under.
+  const { lstatSync } = fs
+  t.after(() => { fs.lstatSync = lstatSync })
+  const mounted = verifyWith((mountPoint) => {
+    fs.lstatSync = (target, ...rest) => {
+      const stat = lstatSync(target, ...rest)
+      if (target === mountPoint) stat.dev += 1
+      return stat
+    }
+  })
+  await assert.rejects(() => mounted.verified, /DMG 卸载失败.*No such file or directory/s)
 })
 
 test('waits for an image that something else still holds, and still fails when it is never let go', async (t) => {
