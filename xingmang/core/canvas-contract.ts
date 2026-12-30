@@ -175,9 +175,16 @@ export interface CanvasAssetImage {
   readonly video?: { readonly mediaUrl: string; readonly durationSeconds?: number }
 }
 
+export interface CanvasAssetQuery {
+  readonly search?: string
+  readonly kind?: 'image' | 'video'
+}
+
 export interface CanvasAssetPage {
   readonly assets: readonly CanvasAssetSummary[]
   readonly nextCursor?: string
+  /** 快放满时给出整份清单的余量，不受搜索和筛选影响。 */
+  readonly capacity?: { readonly remaining: number; readonly limit: number }
 }
 
 export interface CanvasImportResult {
@@ -423,7 +430,7 @@ export interface CanvasPlan {
 export type CanvasDomainEvent =
   /** 一轮里有一张变了，交回整轮，界面整轮换掉。 */
   | { readonly type: 'turn-changed'; readonly sessionRevision: number; readonly turn: CanvasTurn }
-  | { readonly type: 'assets-changed'; readonly sessionRevision: number }
+  | { readonly type: 'assets-changed'; readonly sessionRevision: number; readonly capacity?: CanvasAssetPage['capacity'] }
   | { readonly type: 'projects-changed'; readonly sessionRevision: number }
   /** 抠图、放大在本机做完了，或者没做成。 */
   | {
@@ -462,7 +469,7 @@ export interface CanvasDomainService {
   /** 抄一份成新画布，旧的一个字都不改。同一份正在导入时再叫一次，等到的是同一份结果。 */
   importClassicProject(input: { readonly classicId: string }): Promise<UiResult<CanvasClassicImportResult, CanvasErrorCode>>
 
-  listAssets(input: { readonly cursor?: string; readonly limit: number }): Promise<UiResult<CanvasAssetPage, CanvasErrorCode>>
+  listAssets(input: CanvasAssetQuery & { readonly cursor?: string; readonly limit: number }): Promise<UiResult<CanvasAssetPage, CanvasErrorCode>>
   /** 视频交回来的是封面，宽高是视频自己的；这台电脑取不出封面时是一张透明的，界面看到的就是空底。 */
   getAssetImage(input: { readonly assetId: string; readonly size: CanvasAssetImageSize }): Promise<UiResult<CanvasAssetImage, CanvasErrorCode>>
   /** 弹系统的选文件窗口，或者读剪贴板里的图。 */

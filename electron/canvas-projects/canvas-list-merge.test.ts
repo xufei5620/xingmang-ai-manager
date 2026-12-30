@@ -136,6 +136,13 @@ describe('the two files of a list', () => {
     return combineCanvasList(file, files, parted)
   }
 
+  it('stops a folder merge before a live asset would disappear from the library', async () => {
+    const full = range(5_000, (index) => asset(`图 ${index}`, index))
+    await expect(combine([listed(...full)], [listed(two)])).rejects.toThrow(/5000/)
+    const result = await combine([listed(...full)], [listed(full[0], full[1])])
+    expect(result).toBeNull()
+  })
+
   it('puts both together and keeps the version it came from', async () => {
     expect(await combine([listed(two), listed()], [listed(one), damaged])).toEqual({ text: listed(two, one), previous: listed(two) })
     expect(await combine([listed(two, one), listed()], [listed(one)])).toBeNull()

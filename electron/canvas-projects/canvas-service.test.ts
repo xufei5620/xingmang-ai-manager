@@ -104,6 +104,37 @@ describe('canvas service: previews after changing drives', () => {
 })
 
 describe('canvas service: generating pictures', () => {
+  it('searches the whole library before paging, warns before capacity and refuses a batch that cannot fit before sending', async () => {
+    const fixture = await canvasServiceFixture()
+    const { service, host, events } = fixture.open()
+    const directory = path.join(fixture.account(), 'projects', 'v1')
+    fs.mkdirSync(directory, { recursive: true })
+    const assets = Array.from({ length: 5_000 }, (_, index) => ({
+      assetId: randomUUID(), title: index >= 4996 ? 'Sunset' : '白天', origin: 'generated', modelName: null, width: 8, height: 8,
+      createdAt: new Date(fixture.now()).toISOString(), removedAt: index === 4998 ? new Date(fixture.now()).toISOString() : null,
+      ...(index === 4997 ? {} : { kind: 'video' }),
+    }))
+    fs.writeFileSync(path.join(directory, 'library.json'), JSON.stringify({ version: 2, assets }))
+    const input = { search: 'sunset', kind: 'video' as const, limit: 1 }
+    const first = dataOf(await service.listAssets(input))
+    expect(first.assets.map(({ assetId }) => assetId)).toEqual([assets[4996].assetId])
+    expect(first).toMatchObject({ nextCursor: assets[4996].assetId, capacity: { remaining: 1, limit: 5_000 } })
+    const last = dataOf(await service.listAssets({ ...input, cursor: first.nextCursor }))
+    expect(last.assets.map(({ assetId }) => assetId)).toEqual([assets[4999].assetId])
+    expect(last.nextCursor).toBeUndefined()
+    expect(await service.generateImages(draw({ count: 2 }))).toMatchObject({ ok: false, error: { code: 'LIMIT_REACHED' } })
+    expect(fixture.relay).not.toHaveBeenCalled()
+    dataOf(await service.generateImages(draw()))
+    await fixture.idle(host)
+    expect(fixture.relay).toHaveBeenCalledTimes(1)
+    expect(dataOf(await service.listAssets({ limit: 1 }))).toMatchObject({ capacity: { remaining: 0 } })
+    expect(events).toContainEqual({ type: 'assets-changed', sessionRevision: 1, capacity: { remaining: 0, limit: 5_000 } })
+    dataOf(await service.removeAsset({ assetId: assets[0].assetId }))
+    dataOf(await service.removeAsset({ assetId: assets[1].assetId }))
+    dataOf(await service.importPictureBytes({ name: '日落.png', bytes: await solidPng(4, 4) }))
+    expect(events.at(-1)).toMatchObject({ type: 'assets-changed', capacity: { remaining: 1, limit: 5_000 } })
+  })
+
   it('never calls an unanswered request free, never repeats it on its own, and blocks the retry until the customer insists', async () => {
     const fixture = await canvasServiceFixture()
     const { service, host, events } = fixture.open()

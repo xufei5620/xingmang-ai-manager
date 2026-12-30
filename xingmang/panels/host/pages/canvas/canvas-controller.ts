@@ -1,5 +1,5 @@
 import type {
-  CanvasAssetSummary, CanvasClassicProjectSummary, CanvasDomainEvent, CanvasGenerateVideoInput, CanvasGenerationOptions, CanvasOverview, CanvasProjectSnapshot, CanvasProjectSummary, CanvasTemplateSummary, CanvasTurn, CanvasTurnPlace,
+  CanvasAssetPage, CanvasAssetQuery, CanvasAssetSummary, CanvasClassicProjectSummary, CanvasDomainEvent, CanvasGenerateVideoInput, CanvasGenerationOptions, CanvasOverview, CanvasProjectSnapshot, CanvasProjectSummary, CanvasTemplateSummary, CanvasTurn, CanvasTurnPlace,
 } from '../../../../core/canvas-contract'
 import type { UiResult } from '../../../../core/common'
 import type { BoardClipboard, BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
@@ -18,7 +18,6 @@ import { captureFrame } from './capture-frame'
 import { createPromptShelf, type PromptShelfState } from './prompt-shelf'
 
 const pageSize = 60
-const maximumListed = 1_000
 const maximumReferences = 4
 const maximumPictureBytes = 64 * 1024 * 1024
 const keptSessions = 12
@@ -93,6 +92,10 @@ export interface CanvasViewState extends PendingCreations {
   /** 首帧、尾帧，按顺序。 */
   readonly frames: readonly Pick<CanvasAssetSummary, 'assetId'>[]
   readonly assets: readonly CanvasAssetSummary[]
+  readonly assetQuery?: CanvasAssetQuery
+  readonly assetCapacity?: CanvasAssetPage['capacity']
+  readonly readingAssets?: boolean
+  readonly assetProblem?: string
   /** 后面还有，写着从哪一张接着读。 */
   readonly assetsCursor?: string
   readonly openAssetId?: string
@@ -174,7 +177,6 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   let historyNotice: AbortController | undefined
   const importing = new Map<BoardSession, number>()
   let assetReads = 0
-  let readingMore = false
   /** 客户点了「重新生成」才走的那一次。 */
   let payAgain: (() => void) | undefined
   /** 同时只能交一笔。保存编号到主进程接手之间，查不到这次重试不代表它没发出去。 */
@@ -340,35 +342,37 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     })
   }
 
-  /** 从头读。翻到过第几张就还读到那么多，客户正看着的那一页不会突然缩回去。 */
-  async function loadAssets(): Promise<void> {
+  /** 搜索从头读，滚动只接下一页。清单有变动时，已翻到的那几页一起更新。 */
+  async function loadAssets(more = false): Promise<void> {
+    const current = api
+    if (!current || (more && (!state.assetsCursor || state.readingAssets))) return
     const ticket = assetReads += 1
-    const wanted = state.assets.length + (readingMore ? 1 : 0)
-    const assets: CanvasAssetSummary[] = []
-    let cursor: string | undefined
+    const { kind, search } = state.assetQuery ?? {}
+    const query = { ...(kind && { kind }), ...(search?.trim() && { search: search.trim() }) }
+    const wanted = state.assets.length + (more ? 1 : 0)
+    const assets = more ? [...state.assets] : []
+    let cursor = more ? state.assetsCursor : undefined
+    let capacity: CanvasAssetPage['capacity']
+    set({ readingAssets: true, assetProblem: undefined })
     do {
-      const from = cursor
-      cursor = undefined
-      const loaded = await load((current) => current.listAssets({ limit: pageSize, ...(from ? { cursor: from } : {}) }), (page) => {
-        assets.push(...page.assets)
-        cursor = page.nextCursor
-      })
-      if (!loaded || ticket !== assetReads) return
+      // 已经翻了很多页时按接口允许的最大批量补读，避免每 60 条反复解析整份清单。
+      const limit = Math.min(200, Math.max(pageSize, wanted - assets.length))
+      const result = await ask(() => current.listAssets({ ...query, limit, ...(cursor && { cursor }) }))
+      if (ticket !== assetReads || current !== api) return
+      if (!result.ok) {
+        if (result.error.code === 'FOLDER_NOT_READY') folderLost()
+        return set({ readingAssets: false, assetProblem: result.error.customerMessage })
+      }
+      assets.push(...result.data.assets)
+      cursor = result.data.nextCursor
+      capacity = result.data.capacity
     } while (cursor !== undefined && assets.length < wanted)
-    set({ assets, assetsCursor: assets.length < maximumListed ? cursor : undefined })
+    set({ assets, assetsCursor: cursor, assetCapacity: capacity, readingAssets: false })
   }
 
-  async function loadMoreAssets(): Promise<void> {
-    const { assetsCursor: cursor } = state
-    if (cursor === undefined || readingMore) return
-    const ticket = assetReads += 1
-    readingMore = true
-    await load((current) => current.listAssets({ limit: pageSize, cursor }), (page) => {
-      if (ticket !== assetReads) return
-      const next = [...state.assets, ...page.assets]
-      set({ assets: next, assetsCursor: next.length < maximumListed ? page.nextCursor : undefined })
-    })
-    readingMore = false
+  function searchAssets(assetQuery: CanvasAssetQuery): Promise<void> {
+    set({ assetQuery, assets: [], assetsCursor: undefined, openAssetId: undefined })
+    return loadAssets()
   }
 
   async function start(fresh: boolean): Promise<void> {
@@ -387,7 +391,10 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     await Promise.all([checked.then(loadProjects), loadClassic(), loadOptions()])
     if (signal.aborted) return
     if (state.prompts.status === undefined) void promptShelf.load()
-    if (fresh) await refreshTurns()
+    if (fresh) {
+      if (state.section === 'assets' || state.section === 'upscale') void loadAssets()
+      await refreshTurns()
+    }
   }
 
   /** 素材文件夹换了、好了、坏了，整个重新对一遍。能用了就把没存的存上，刚才没读到的补回来。 */
@@ -1511,7 +1518,9 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   const assets = {
     open: (openAssetId: string | undefined) => set({ openAssetId }),
     upload: () => importTo(() => undefined, true),
-    more: loadMoreAssets,
+    search: searchAssets,
+    retry: () => loadAssets(),
+    more: () => loadAssets(true),
     find: findClip,
     addToBoard: (assetId: string) => state.assets.some((asset) => asset.assetId === assetId && asset.kind === 'video') ? addClipToBoard(assetId) : addToBoard([assetId]),
     edit: (assetId: string) => editAsset(assetId),
@@ -1591,9 +1600,15 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
         return
       }
       case 'projects-changed': return void loadProjects()
-      case 'assets-changed':
+      case 'assets-changed': {
+        const { capacity } = event
+        if (state.section !== 'assets' && capacity && (!state.assetCapacity || (state.assetCapacity.remaining > 0 && !capacity.remaining))) {
+          notify({ text: capacity.remaining ? `「我的素材」还可添加 ${capacity.remaining} 个素材，请及时整理。` : '素材已满，请到「我的素材」另存需要保留的素材，再删除不用的。' })
+        }
+        if (capacity || state.assetCapacity) set({ assetCapacity: capacity })
         if (state.section === 'assets' || state.section === 'upscale') void loadAssets()
         return
+      }
       case 'local-work-finished': return finishLocalWork(event)
       case 'folder-changed': return void checkFolder()
     }
@@ -1614,7 +1629,10 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       void loadClassic()
     }
     if (section === 'image' || section === 'edit' || section === 'kit' || section === 'video') void loadTurns(section)
-    if (section === 'assets' || section === 'upscale') void loadAssets()
+    if (section === 'assets' || section === 'upscale') {
+      if (section === 'upscale' && state.assetQuery) void searchAssets({})
+      else void loadAssets()
+    }
     if (section === 'templates') void loadTemplates()
     if (section === 'prompts') void promptShelf.load()
   }

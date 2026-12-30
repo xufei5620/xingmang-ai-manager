@@ -167,6 +167,7 @@
 .canvas-classic b { display: block; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .canvas-classic small { font-size: 13px; color: var(--ink-3); }
 .canvas-more-below { height: 1px; }
+.canvas-asset-capacity { flex: none; padding: 10px 24px 0; color: var(--ink-2); font-size: 13px; line-height: 1.5; }
 .canvas-unresolved { padding: 22px 24px 20px; background: var(--card); border-radius: 22px; box-shadow: 0 0 0 1px var(--line), 0 30px 80px #0c1a3355; }
 .canvas-unresolved h2 { font-size: 18px; }
 .canvas-unresolved p { margin: 10px 0 20px; line-height: 1.65; color: var(--ink-2); }

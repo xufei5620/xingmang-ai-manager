@@ -71,6 +71,14 @@ function parse(name: Method, value: unknown): unknown {
 }
 
 describe('canvas domain input', () => {
+  it('accepts only bounded searches and known media kinds on the assets list', () => {
+    const input = { cursor: id, limit: 60, search: '跑鞋', kind: 'video' }
+    expect(parse('listAssets', input)).toEqual(input)
+    for (const change of [{ kind: 'sound' }, { search: 1 }, { search: 'a'.repeat(241) }, { search: 'a\0b' }, { limit: 201 }]) {
+      expect(() => parse('listAssets', { ...input, ...change })).toThrow()
+    }
+  })
+
   it('has a sample for every method that takes input', () => {
     const withInput = Object.entries(canvasDomain.methods).filter(([, { input }]) => input !== 'none').map(([name]) => name)
     expect([...Object.keys(samples), 'getGenerationOptions'].sort()).toEqual(withInput.sort())
