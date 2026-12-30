@@ -123,6 +123,9 @@ describe('wrapped secrets', () => {
     }
     expect(redactTruncatedSuffix('marker', ['marker. one two'])).toBe('marker')
     expect(redactTruncatedSuffix('safe' + tail, ['marker. one two'])).toBe('safe' + tail)
+    // A message can hold two shortened layers, so every cut is checked, not only the last one.
+    expect(redactTruncatedSuffix(`first marker. one${tail} second marker. o${tail} rest marker`, ['marker. one two']))
+      .toBe(`first [REDACTED]${tail} second [REDACTED]${tail} rest marker`)
   })
 
   it('never keeps even a single character of a matching clipped suffix with random inputs', () => {

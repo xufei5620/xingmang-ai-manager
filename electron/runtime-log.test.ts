@@ -456,6 +456,54 @@ describe('RuntimeLogStore', () => {
     expect(fs.readFileSync(store.filePath + '.1', 'utf8')).toBe(archive)
   })
 
+  const long = (length: number) => '字'.repeat(length)
+  it.each([
+    ['both layers overflowing the file', { message: `安装失败。${long(8200)}`, error: { code: 'ENOSPC', message: `磁盘空间不足。${long(8300)}` } }],
+    ['both layers overflowing the file, inner first', { error: { code: 'ENOSPC', message: `磁盘空间不足。${long(8300)}` }, message: `安装失败。${long(8200)}` }],
+    ['both layers overflowing only the list', { error: { code: 'ENOSPC', message: `磁盘空间不足。${long(710)}` }, message: `安装失败。${long(610)}` }],
+    ['a plain English outer layer', { message: `安装失败 npm warn ${'deprecated package is not supported '.repeat(300)}`, error: { code: 'ENOSPC', message: `磁盘空间不足。${long(8200)}` } }],
+    ['the reason only in the summary', { message: '安装失败', error: { code: 'ENOSPC', summary: '磁盘空间不足', detail: long(650) } }],
+  ])('keeps the code and the beginning of both layers with %s', async (_, response) => {
+    const message = JSON.stringify(response)
+    const store = createStore()
+    fs.writeFileSync(store.filePath + '.1', JSON.stringify({
+      id: 'old', timestamp: '2026-12-27T00:00:00Z', level: 'error', source: 'install', event: 'failed', message, detail: null,
+    }))
+    store.log('error', 'install', 'failed', message)
+    const request = store.prepareFeedback()
+    const { entries } = await request.snapshot()
+    expect(entries.every((row) => row.message.length <= 8192)).toBe(true)
+    const { redactor } = request
+    const listed = presentLogEntries(entries, redactor)
+    expect(listed.every((row) => row.message.length <= 301)).toBe(true)
+    const texts = {
+      file: `${fs.readFileSync(store.filePath, 'utf8')}${fs.readFileSync(store.filePath + '.1', 'utf8')}`,
+      captured: (await request.capture(600, 2_000_000)).text,
+      classic: await store.feedbackReport(),
+      list: JSON.stringify(listed),
+      exported: buildLogExport(entries, redactor),
+      bundle: (await store.captureFeedbackReport(600, 200_000, (row) => describeBundleLogEntry(row, redactor))).text,
+    }
+    for (const [name, text] of Object.entries(texts)) {
+      for (const kept of ['ENOSPC', '安装失败', '磁盘空间不足']) expect(text.split(kept).length, `${name} ${kept}`).toBe(3)
+    }
+  })
+
+  it('protects a key cut in the middle of a message once it becomes known', async () => {
+    const secret = 'markerKey。keep-this-private'
+    const store = createStore()
+    store.log('error', 'install', 'failed', JSON.stringify({
+      message: `安装失败${long(100)}${secret}${long(8300)}`, error: { code: 'ENOSPC', message: `磁盘空间不足${long(8200)}` },
+    }))
+    await store.prepareFeedback().snapshot()
+    const { message } = JSON.parse(fs.readFileSync(store.filePath, 'utf8').trim()) as RuntimeLogEntry
+    expect(message).toMatch(/安装失败.*\[TRUNCATED\] 磁盘空间不足/)
+    expect(message).not.toContain('keep-this-private')
+    const redactor = redaction.createBundleRedactor({ userHome: '/Users/tester', codexHome: '/Users/tester/.codex', identityNames: [], secrets: [secret] })
+    expect(redactor.text(message)).toMatch(/安装失败.*\[TRUNCATED\] 磁盘空间不足/)
+    expect(redactor.text(message)).not.toContain('markerKey')
+  })
+
   it('rechecks text assembled from separate installer fields before the list or export can clip it', () => {
     const redactor = redaction.createBundleRedactor({
       userHome: '/Users/tester', codexHome: '/Users/tester/.codex', identityNames: [], secrets: ['LMARK assembledFixture'],

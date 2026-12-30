@@ -24,7 +24,7 @@ import { describeRunningTools, offersCodexDesktopRestart, type RunningToolsRepor
 import type { RuntimeLogStore } from '../runtime-log'
 import type { CliLaunchResult, RendererMessageTarget, SystemSnapshot, ToolUninstallResult } from '../system-service'
 import type { ToolInstallBoard, ToolInstallRun } from '../tool-install-board'
-import { uiPageNames, withLaunchButton } from '../ui-page-names'
+import { uiPageNames } from '../ui-page-names'
 import type { UiAccountLease, UiResult, UiUnsubscribe } from '../ui-bridge/core/common'
 import type { InstallFailureObserver } from '../usage-stats'
 import {
@@ -1422,7 +1422,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           const problem = !account.isCurrent()
             ? '账号已更换，请重新打开。'
             : customerSentence(error, `未能打开 ${agentTools[toolId].name}，请重试或联系客服。`)
-          notify(toolId, 'problem', withLaunchButton(problem, toolId), origin)
+          notify(toolId, 'problem', problem, origin)
           // 客户可能刚在系统里卸掉了桌面端。马上重看，下一次点就能改开命令行版，不必等五分钟。
           if (toolId === 'deepseek-desktop' || toolId === 'deepseek') void refresh(['deepSeekDesktop'])
         } finally {

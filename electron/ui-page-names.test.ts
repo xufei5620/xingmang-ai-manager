@@ -411,7 +411,7 @@ describe('page names in what the main process says', () => {
     expect(said.filter((sentence) => sentence.includes('自检未完成'))).toEqual([expect.stringContaining('检查网络和配置')])
     // 先去系统设置放行，再回来打开。
     const [denied] = said.filter((sentence) => sentence.startsWith('Mac 未允许星芒访问'))
-    expect(denied).toMatch(/请打开「系统设置 .+然后再次点击 Codex、Claude Code 的「打开原版」或 Grok 的「打开」。$/)
+    expect(denied).toMatch(/请打开「系统设置 .+然后再次打开这个工具。$/)
     expect(missingFromNewInterface(said, namesElsewhere)).toEqual([])
     // 文件夹没了，要说清去哪里换一个，跟 Linux 上一样。
     expect(said.filter((sentence) => sentence.includes('如文件夹已不存在'))).toEqual([expect.stringMatching(/如文件夹已不存在，请返回星芒，在「设置 › 对话偏好」中更改「工作文件夹」。$/)])

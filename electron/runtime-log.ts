@@ -9,7 +9,7 @@ import { isRecord } from './input-guards'
 import { installedPackageSite } from './installed-package-site'
 import { credentialArgumentValues, isSensitiveFieldName, maskEmailAddresses } from './redaction-patterns'
 import { drainStartupFailures, redactHomeDirectory, STARTUP_LOG_FILE_NAME } from './startup-log'
-import { cutAtBreak, redactWrappedSecrets } from './wrapped-secrets'
+import { cutAtBreak, cutLayerHead, redactWrappedSecrets } from './wrapped-secrets'
 import {
   appendSafeUtf8File,
   appendSafeUtf8FileSync,
@@ -197,31 +197,46 @@ function localText(value: string): string {
   return maskEmailAddresses(redactWrappedSecrets(value, { redactPlain: redactCommandText }))
 }
 
+// 两层报错都很长、这一行放不下时，长的那层只留开头这么多字，短的那层接在后面，谁的原因都不丢。
+// 列表一行只有三百字，两层的开头都要落在里面。
+const layerHeadLimit = 120
+
 // 安装程序会在错误原因之前放整页依赖清单。只选取明文报错，解开的内容仍须完整脱敏。
-function diagnosticMessage(value: string): string {
-  if (!/^\s*\{/.test(value)) return value
+function diagnosticMessages(value: string): { code: string | null; messages: string[] } | null {
+  if (!/^\s*\{/.test(value)) return null
   try {
     const parsed: unknown = JSON.parse(value)
     if (isRecord(parsed)) {
       const error = isRecord(parsed.error) ? parsed.error : undefined
-      const messages = [error?.message, parsed.message].filter((item): item is string => typeof item === 'string' && !!item.trim())
-      if (!messages.length) return value
+      const outer = [parsed.message].filter(isSentence)
+      // npm 把原因写在 error.summary。外层没有说明时原样留着，编号和原因本来就在最前面。
+      const inner = [error?.message, outer.length ? error?.summary : undefined].filter(isSentence).slice(0, 1)
+      if (!inner.length && !outer.length) return null
       // 内外两层都可能是一整页输出。先留短的一句，等长时仍以里层为先。
-      messages.sort((left, right) => left.length - right.length)
+      const messages = [...new Set([...inner, ...outer])].sort((left, right) => left.length - right.length)
       const code = error?.code ?? parsed.code
-      if (typeof code === 'number' || (typeof code === 'string' && /^[\w.:+-]{1,64}$/.test(code))) messages.unshift(String(code))
-      return [...new Set(messages)].join(' ')
+      return { code: typeof code === 'number' || (typeof code === 'string' && /^[\w.:+-]{1,64}$/.test(code)) ? String(code) : null, messages }
     }
   } catch {
     // 一段普通报错也可能以左花括号开头。
   }
-  return value
+  return null
 }
 
-function redactDiagnosticMessage(protectedText: string, redactor: BundleRedactor): string {
-  const message = diagnosticMessage(protectedText)
+function isSentence(value: unknown): value is string {
+  return typeof value === 'string' && !!value.trim()
+}
+
+function redactDiagnosticMessage(protectedText: string, redactor: BundleRedactor, limit: number): string {
+  const found = diagnosticMessages(protectedText)
+  if (!found) return protectedText
   // 去掉终端控制字符或解开 JSON 后，原来隔开的两段可能拼成一个完整的已知值。
-  return message === protectedText ? message : redactor.text(cleanCommandOutput(message), Number.POSITIVE_INFINITY)
+  const joined = (parts: readonly (string | null)[]) => redactor.text(cleanCommandOutput(parts.filter((part) => part !== null).join(' ')), Number.POSITIVE_INFINITY)
+  const whole = joined([found.code, ...found.messages])
+  const [short, long] = found.messages
+  if (long === undefined || short.length <= layerHeadLimit || whole.replace(/\s+/g, ' ').trim().length <= limit) return whole
+  // 先整段脱敏再截，截断的地方留记号：以后读到新的密钥，还会照记号回头再认一遍。
+  return joined([found.code, cutLayerHead(joined([long]), layerHeadLimit) + truncated, short])
 }
 
 /** 列表和导出的单行上限比落盘短。只有这一行放不下原文时才提取报错。 */
@@ -229,7 +244,7 @@ export function formatLogMessage(value: string, redactor: BundleRedactor, limit:
   const protectedText = redactor.text(value)
   const line = protectedText.replace(/\s+/g, ' ').trim()
   if (line.length <= limit) return line
-  const message = redactDiagnosticMessage(protectedText, redactor)
+  const message = redactDiagnosticMessage(protectedText, redactor, limit)
   if (message === protectedText) return line
   const compact = message.replace(/\s+/g, ' ').trim()
   return compact === message ? message : redactor.text(compact)
@@ -240,7 +255,7 @@ export function formatLogMessage(value: string, redactor: BundleRedactor, limit:
 function createLogText(getRedactor: () => BundleRedactor = createLogRedactor, defer?: () => void): LogText {
   let redactor: BundleRedactor | undefined
   return (value, limit = MAX_TEXT_LENGTH) => {
-    if (value.length <= limit && !value.endsWith(truncated)) {
+    if (value.length <= limit && !value.includes(truncated)) {
       const shown = localText(value)
       if (shown.length <= limit) return shown
     }
@@ -251,7 +266,7 @@ function createLogText(getRedactor: () => BundleRedactor = createLogRedactor, de
     try {
       redactor ??= getRedactor()
       const protectedText = redactor.text(cleanCommandOutput(value), Number.POSITIVE_INFINITY)
-      const shown = localText(value.length > limit ? redactDiagnosticMessage(protectedText, redactor) : protectedText)
+      const shown = localText(value.length > limit ? redactDiagnosticMessage(protectedText, redactor, limit) : protectedText)
       if (shown.length <= limit) return shown
       const head = cutAtBreak(shown, limit - truncated.length, 'pending-secrets')
       return head + truncated

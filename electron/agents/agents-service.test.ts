@@ -1771,9 +1771,8 @@ describe('agents service', () => {
     expect(result.ok && result.data.tools.find(({ id }) => id === 'claude')?.needsRestart).toBe(true)
   })
 
-  it.each([
-    ['codex', '打开原版'], ['claude', '打开原版'], ['grok', '打开'],
-  ] as const)('names only the matching card button after a failed %s launch', async (toolId, button) => {
+  // The same notice can follow a click on the card, in its dialog (「在终端中打开」) or in the terminal, so it names no button.
+  it.each(['codex', 'claude', 'grok'] as const)('names no button that may be out of reach after a failed %s launch', async (toolId) => {
     setPageNamesUi('1.0')
     onTestFinished(() => setPageNamesUi('classic'))
     const app = createFixture({
@@ -1784,7 +1783,7 @@ describe('agents service', () => {
     await app.service.launch({ toolId })
     await vi.waitFor(() => expect(app.notices()).toHaveLength(1))
     const advice = app.notices()[0]!.split('再返回星芒').at(-1)
-    expect(advice).toBe('点击「' + button + '」。')
+    expect(advice).toBe('打开这个工具。')
   })
 
   describe('opening Codex Desktop after a settings change', () => {
