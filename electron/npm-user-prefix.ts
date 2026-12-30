@@ -254,3 +254,54 @@ export async function resolveSameUserNpmPrefix(
   if (!isDirectoryOnPath(npmPrefixBinDirectory(prefix, platform), pathValue, platform)) return null
   return { prefix, userConfigPath }
 }
+
+interface WindowsNpmPrefixOptions extends Omit<ResolveSameUserNpmPrefixOptions, 'platform'> {
+  resolveNodeDirectory: () => Promise<string | null>
+}
+
+/**
+ * Resolve the destination of our same-user Windows install without running npm.
+ * Only a user prefix the installer would actually pass as --prefix can take
+ * effect: it supplies an empty --userconfig for everything else. The Node
+ * installer ships a prefix in npm's own npmrc, while portable copies may not.
+ */
+export async function resolveWindowsNpmInstallPrefix(
+  npmExecutable: string,
+  options: WindowsNpmPrefixOptions,
+): Promise<string | null> {
+  const { env } = options
+  const platform = 'win32'
+  const home = resolveNpmHomeDirectory(env, platform, options.homedir)
+  const context = { env, home, platform } as const
+  const explicit = npmConfigEnvironmentValue(env, 'prefix')
+  if (explicit) return resolveNpmPathConfigValue(explicit, context)
+  const user = await resolveSameUserNpmPrefix({ ...options, platform })
+  if (user) return user.prefix
+
+  async function readConfig(file: string): Promise<string | null> {
+    try {
+      return await (options.readFile ?? readUserNpmrc)(file)
+    } catch (error) {
+      // A missing file contributes no settings. A refused file may override
+      // the destination, so do not advertise a guessed path in that case.
+      return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? '' : null
+    }
+  }
+
+  const directory = path.win32.dirname(npmExecutable)
+  const builtin = await readConfig(path.win32.join(directory, 'node_modules', 'npm', 'npmrc'))
+  if (builtin === null) return null
+  const base = parseNpmrcTopLevelString(builtin, 'prefix') ?? environmentValue(env, 'PREFIX', platform)
+  const prefix = base === undefined ? await options.resolveNodeDirectory() : resolveNpmPathConfigValue(base, context)
+  if (!prefix) return null
+
+  const globalConfig = npmConfigEnvironmentValue(env, 'globalconfig') ?? parseNpmrcTopLevelString(builtin, 'globalconfig')
+  const file = globalConfig === null
+    ? path.win32.join(prefix, 'etc', 'npmrc')
+    : resolveNpmPathConfigValue(globalConfig, context)
+  if (!file) return null
+  const global = await readConfig(file)
+  if (global === null) return null
+  const override = parseNpmrcTopLevelString(global, 'prefix')
+  return override === null ? prefix : resolveNpmPathConfigValue(override, context)
+}

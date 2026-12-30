@@ -14,6 +14,7 @@ import { createServiceContext } from './system-service-context'
 const temporaryDirectories: string[] = []
 
 afterEach(() => {
+  vi.unstubAllEnvs()
   for (const directory of temporaryDirectories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
@@ -53,6 +54,43 @@ function traceFetch(body: string) {
 }
 
 describe('system scan service', () => {
+  it.runIf(process.platform === 'win32')('uses the bundled npm prefix for both Windows package probes and the install target', async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-npm-root-')))
+    temporaryDirectories.push(root)
+    const node = path.join(root, 'Program Files', 'nodejs')
+    const npm = path.join(node, 'npm.cmd')
+    const appData = path.join(root, 'AppData', 'Roaming')
+    const bundled = path.join(node, 'node_modules', 'npm')
+    fs.mkdirSync(bundled, { recursive: true })
+    fs.writeFileSync(path.join(bundled, 'npmrc'), 'prefix=${APPDATA}\\npm\r\n')
+    vi.stubEnv('APPDATA', appData)
+    vi.stubEnv('HOME', root)
+    vi.stubEnv('npm_config_userconfig', undefined)
+    vi.stubEnv('npm_config_prefix', undefined)
+    vi.stubEnv('npm_config_globalconfig', undefined)
+    vi.stubEnv('PREFIX', undefined)
+    const resolveCliInstallation = vi.fn(async () => null)
+    const { service } = createService({
+      platform: 'win32',
+      windowsExecutionMode: 'same-user',
+      findExecutable: async (command) => command === 'npm' ? npm : null,
+      resolveCliInstallation,
+    })
+
+    const globalRoot = path.join(appData, 'npm', 'node_modules')
+    const status = await service.inspectCliUpdate('codex')
+    expect(status.installTarget).toBe(path.join(globalRoot, '@openai', 'codex'))
+    expect(resolveCliInstallation).toHaveBeenCalledWith('codex', expect.objectContaining({ npmGlobalRoot: globalRoot }))
+
+    // A user prefix is passed to the installer only when its shims are reachable.
+    const custom = path.join(root, 'custom')
+    fs.writeFileSync(path.join(root, '.npmrc'), 'prefix=${HOME}\\custom\n')
+    expect((await service.inspectCliUpdate('codex')).installTarget).toBe(status.installTarget)
+    vi.stubEnv('PATH', custom)
+    expect((await service.inspectCliUpdate('codex')).installTarget)
+      .toBe(path.join(custom, 'node_modules', '@openai', 'codex'))
+  })
+
   it('takes the region from a pinned mirror policy without probing the network', async () => {
     const networkLocationFetch = traceFetch('ip=203.0.113.8\nloc=US\n')
     const { store, service } = createService({ networkLocationFetch })

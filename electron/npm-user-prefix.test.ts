@@ -11,6 +11,7 @@ import {
   resolveNpmPathConfigValue,
   resolveSameUserNpmPrefix,
   resolveUserNpmrcPath,
+  resolveWindowsNpmInstallPrefix,
 } from './npm-user-prefix'
 
 const temporaryDirectories: string[] = []
@@ -140,6 +141,52 @@ describe('npm prefix layout', () => {
     expect(isDirectoryOnPath('D:\\npm-global', 'C:\\Windows;D:\\npm-global-old', 'win32')).toBe(false)
     expect(isDirectoryOnPath('/opt/npm/bin', '/usr/bin:/opt/npm/bin/', 'linux')).toBe(true)
     expect(isDirectoryOnPath('/opt/npm/bin', '/usr/bin:/OPT/npm/bin', 'linux')).toBe(false)
+  })
+})
+
+describe('resolveWindowsNpmInstallPrefix', () => {
+  const npm = 'C:\\Node\\npm.cmd'
+  const builtin = 'C:\\Node\\node_modules\\npm\\npmrc'
+  const roaming = 'D:\\Roaming'
+  const env = { HOME: 'C:\\Home', AppData: roaming, PREFIX: 'D:\\portable' }
+
+  function lookup(files: Record<string, string>, environment: NodeJS.ProcessEnv = env) {
+    return resolveWindowsNpmInstallPrefix(npm, {
+      env: environment,
+      resolveNodeDirectory: async () => 'C:\\Node',
+      async readFile(file) {
+        if (files[file] === undefined) throw Object.assign(new Error('missing'), { code: 'ENOENT' })
+        return files[file]
+      },
+    })
+  }
+
+  it('distinguishes the Node installer from a portable copy and honours PREFIX only as a default', async () => {
+    await expect(lookup({ [builtin]: 'prefix=${APPDATA}\\npm\r\n' })).resolves.toBe('D:\\Roaming\\npm')
+    await expect(lookup({})).resolves.toBe('D:\\portable')
+    await expect(lookup({}, { APPDATA: roaming })).resolves.toBe('C:\\Node')
+  })
+
+  it('uses global settings below a usable user prefix and above the built-in prefix', async () => {
+    const files = {
+      [builtin]: 'prefix=${APPDATA}\\npm\n',
+      'D:\\Roaming\\npm\\etc\\npmrc': 'prefix=E:\\global',
+      'D:\\custom.npmrc': 'prefix=F:\\global',
+      'C:\\Home\\.npmrc': 'prefix=G:\\user',
+    }
+    await expect(lookup(files)).resolves.toBe('E:\\global')
+    await expect(lookup(files, { ...env, NPM_CONFIG_GLOBALCONFIG: 'D:\\custom.npmrc' })).resolves.toBe('F:\\global')
+    await expect(lookup(files, { ...env, Path: 'G:\\user' })).resolves.toBe('G:\\user')
+    await expect(lookup(files, { ...env, Path: 'G:\\user', NPM_CONFIG_PREFIX: 'H:\\explicit' })).resolves.toBe('H:\\explicit')
+  })
+
+  it('does not guess a directory when an effective config cannot be resolved or safely read', async () => {
+    await expect(lookup({ [builtin]: 'prefix=${UNKNOWN}\\npm' })).resolves.toBeNull()
+    await expect(resolveWindowsNpmInstallPrefix(npm, {
+      env,
+      resolveNodeDirectory: async () => 'C:\\Node',
+      readFile: async () => { throw new Error('refused') },
+    })).resolves.toBeNull()
   })
 })
 
