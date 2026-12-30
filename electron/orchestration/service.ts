@@ -2580,7 +2580,13 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     },
   }
 
+  /** 停住的事要排队等，正在留原文件的那条命令这时就得知道不能再放行。 */
+  function refuseLateCommands(): void {
+    for (const live of lives.values()) live.stopRequested = true
+  }
+
   async function stopEverything(reason: StopReason): Promise<void> {
+    refuseLateCommands()
     await Promise.all([...teams.values()].map((team) => enqueue(team.teamworkId, async () => {
       const busy = team.rounds.some(({ state }) => state === 'prepared') || team.status === 'running' || team.status === 'planning' || team.status === 'summarizing' || liveRoundsOf(team).length > 0
       if (busy) await stopTeam(team, reason)
@@ -2596,6 +2602,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     getActiveCount: () => new Set([...lives.values()].map(({ teamworkId }) => teamworkId)).size,
     async handleAccountChange() {
       drawing?.abort()
+      refuseLateCommands()
       leaving = leaving.then(async () => {
         await stopEverything('stopped-by-customer')
         await tellAllUnclosed()

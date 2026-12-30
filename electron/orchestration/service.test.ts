@@ -418,7 +418,12 @@ describe('teamwork permissions', () => {
     expect([read('甲.txt'), read('新.txt')]).toEqual(['甲', null])
   })
 
-  it('does not run an allowed command once the customer stops while the originals are still being saved', async () => {
+  it.each([
+    ['the customer stops', (world: ReturnType<typeof create>, teamworkId: string) => world.domain.stop({ teamworkId })],
+    ['the account changes', (world: ReturnType<typeof create>) => world.service.handleAccountChange()],
+    ['the app is quitting', (world: ReturnType<typeof create>) => world.service.suspend()],
+    ['the app has quit', (world: ReturnType<typeof create>) => world.service.dispose()],
+  ])('does not run an allowed command once %s while the originals are still being saved', async (_name, stop) => {
     fs.writeFileSync(at('甲.txt'), '甲')
     const answers: boolean[] = []
     const world = create(behaveWell(plan({ title: '改甲', writes: ['甲.txt'] }), {
@@ -438,11 +443,12 @@ describe('teamwork permissions', () => {
     })
     const allowing = world.domain.respondApproval({ teamworkId, approvalId: approvals[0].approvalId, choice: 'allow-once' })
     await saving
-    const stopping = world.domain.stop({ teamworkId })
+    const stopping = stop(world, teamworkId)
     await new Promise((resolve) => setTimeout(resolve, 20))
     saved()
-    unwrap(await allowing)
-    expect(unwrap(await stopping).status).toBe('stopped')
+    await allowing
+    const stopped = await stopping
+    if (stopped) expect(unwrap(stopped).status).toBe('stopped')
     expect(answers).toEqual([false])
     expect(read('甲.txt')).toBe('甲')
   })
