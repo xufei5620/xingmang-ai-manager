@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from 'react'
+import { useContext, useEffect, useRef, useState } from 'react'
 import type { MailFrequentSender, MailPrivacyCategory, MailSettings } from '../../../core/mail-contract'
 import { Button, IconButton, Switch } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon, type IconName } from '../../ui/Icon'
-import { UpdateDraftDialog } from '../shared/unsaved-text'
-import { useUnsavedMail } from './unsaved-mail'
+import { UpdateDraftDialog, useUpdateEditor } from '../shared/unsaved-text'
+import { MailDraftContext } from './unsaved-mail'
 import { useSentValue } from './use-sent-value'
 
 const categories: ReadonlyArray<{ id: MailPrivacyCategory; label: string; hint: string; icon: IconName }> = [
@@ -32,11 +32,12 @@ function keywordKey(word: string): string {
 
 function KeywordFilter({ saved, onChange }: { saved: ReadonlyArray<string>; onChange(keywords: ReadonlyArray<string>): Promise<unknown> }) {
   const [keywords, changeKeywords] = useSentValue(saved, onChange)
-  const [text, setText] = useState('')
+  const local = useState('')
+  const [text, setText] = useContext(MailDraftContext)?.keyword ?? local
   const [submission, setSubmission] = useState<'saving' | 'settled' | 'failed'>()
   const word = text.trim()
   const saving = submission === 'saving' || submission === 'settled'
-  const editor = useUnsavedMail('邮件过滤关键词', !!word, saving)
+  const editor = useUpdateEditor('邮件过滤关键词', !!word, saving)
   const input = useRef<HTMLInputElement>(null)
 
   // 保存队列失败时也会正常返回。更新前只有确认已存的列表里有这个词，才能放下原稿。

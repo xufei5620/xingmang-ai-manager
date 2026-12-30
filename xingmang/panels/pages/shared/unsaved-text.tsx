@@ -83,11 +83,22 @@ export function useDraftWarnings(unsaved: string, saving: string, resume?: Resum
   useEffect(() => unsaved || saving ? track(unsaved, saving, resume, unconfirmed) : undefined, [unsaved, saving, track, resume, unconfirmed])
 }
 
-function createTracker(ask: (asking: Asking | null) => void): UnsavedTextTracker {
+function createTracker(ask: (asking: Asking | null) => void): UnsavedTextTracker & { warning(asked?: string): string } {
   const entries = new Set<TrackedText>()
   /** 客户已经答应离开，接着走的这一下，路上再碰到别的关口不再问一遍。 */
   let answered = false
   return {
+    // 重登时设置和当前页一起问。这里只取项目名称，不留编辑器回调或输入内容。
+    warning(asked) {
+      const labels = new Set<string>()
+      const saving = new Set<string>()
+      for (const entry of entries) {
+        if (entry.unsaved && entry.unsaved !== asked) labels.add(entry.unsaved)
+        if (entry.saving) saving.add(entry.saving)
+      }
+      return (labels.size ? `${[...labels].join('、')}还没保存。` : '')
+        + (saving.size ? `${[...saving].join('、')}还不能确认是否已保存。` : '')
+    },
     track(unsaved, saving = '', resume, unconfirmed) {
       const entry = { unsaved, saving, resume, unconfirmed }
       entries.add(entry)
@@ -118,7 +129,7 @@ function createTracker(ask: (asking: Asking | null) => void): UnsavedTextTracker
 }
 
 /** 页面和设置各用一份：关设置时不问底下那一页，换页面时不问设置。退出登录、重启这类两处都要问，用 `joinLeaveGuards`。 */
-export function useUnsavedTextGuard(): { readonly tracker: UnsavedTextTracker; readonly question: ReactNode } {
+export function useUnsavedTextGuard(): { readonly tracker: ReturnType<typeof createTracker>; readonly question: ReactNode } {
   const [asking, setAsking] = useState<Asking | null>(null)
   const [tracker] = useState(() => createTracker(setAsking))
   const stay = useCallback(() => setAsking((current) => current === asking ? null : current), [asking])

@@ -912,6 +912,49 @@ export default function register({ check, open, visit }) {
     assert.equal(await editableRequest(page).inputValue(), draftText)
   }, () => { window.noBots = true; window.delaySave = true })
 
+  checkHost('expired login combines settings and bot memory drafts before each way out', async (page) => {
+    await goTo(page, /^Bot/)
+    await page.locator('.bots-page').getByRole('button', { name: /对账/ }).first().click()
+    await page.getByRole('button', { name: '添加记忆' }).click()
+    const memory = page.getByRole('textbox', { name: '添加记忆' })
+    await memory.fill('记忆里的原文')
+    const settings = await writeNickname(page)
+    const nickname = settings.getByRole('textbox', { name: '昵称' })
+    await page.evaluate(() => {
+      window.xingmangUi.account.reauthenticate = async () => ({ ok: true, data: { status: 'two-factor-required' } })
+      window.expire()
+    })
+    const login = page.getByRole('dialog', { name: '重新登录' })
+    await login.waitFor()
+    assert.equal(await settings.isVisible(), false)
+    for (const target of ['切换账号', '登录', '忘记密码']) {
+      if (target === '登录') await login.getByRole('textbox', { name: '密码' }).fill('fixture')
+      await login.getByRole('button', { name: target, exact: target === '登录' }).click()
+      const confirm = page.getByRole('dialog', { name: target === '切换账号' ? '切换账号' : '继续登录' })
+      await confirm.or(page.locator('.login-form')).waitFor()
+      assert.equal(await page.locator('.login-form').count(), 0)
+      const warning = await confirm.innerText()
+      assert.match(warning, /昵称/)
+      assert.match(warning, /Bot 的记忆/)
+      assert.doesNotMatch(warning, /记忆里的原文|昵称草稿/)
+      assert.equal(await question(page).count(), 0)
+      if (target === '忘记密码') {
+        await confirm.getByRole('button', { name: '继续' }).click()
+        await page.getByRole('heading', { name: '找回密码' }).waitFor()
+        assert.equal(await memory.isVisible(), false)
+      } else {
+        await confirm.getByRole('button', { name: '取消' }).click()
+        await login.waitFor()
+      }
+    }
+    await page.evaluate(() => window.renew())
+    assert.equal(await nickname.inputValue(), '昵称草稿')
+    await settings.getByRole('button', { name: '关闭', exact: true }).click()
+    await drop(page)
+    assert.equal(await memory.inputValue(), '记忆里的原文')
+    assert.deepEqual(await page.evaluate(() => window.calls), [])
+  }, undefined, true)
+
   checkHost('bot draft is checked when changing accounts from the expired sign-in prompt', async (page) => {
     await goTo(page, /^Bot/)
     await editableRequest(page).fill(draftText)
