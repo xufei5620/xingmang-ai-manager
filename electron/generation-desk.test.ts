@@ -864,6 +864,28 @@ describe('results that could not be saved', () => {
     expect(f.desk.countUnsavedResults()).toBe(0)
   })
 
+  it('keeps the addresses still to download when the account changes while the other pictures are being written', async () => {
+    const f = await fixture()
+    const value = f.input()
+    await expect(f.desk.generate(7, value, async () => {
+      setImmediate(() => {
+        f.relogin()
+        f.state.userId = 8
+        void f.desk.list(8, f.projectId).catch(() => undefined)
+      })
+      return { kind: 'link', url: 'https://files.example.test/one', moreUrls: ['https://files.example.test/two'], files: [png] }
+    })).rejects.toThrow()
+    f.relogin()
+    f.state.userId = 7
+    const download = vi.fn(async () => ({ status: 200, files: [png] }))
+    await f.desk.list(7, f.projectId)
+    const saved = await f.desk.recover(7, f.key(value), { download })
+    expect(saved.phase).toBe('saved')
+    expect(saved.assets).toHaveLength(3)
+    expect(download.mock.calls.flat().filter((item) => typeof item === 'string')).toEqual(['https://files.example.test/one', 'https://files.example.test/two'])
+    expect(f.desk.countUnsavedResults()).toBe(0)
+  })
+
   it('fetches by the original task id after a restart, and a refused check never means "not submitted"', async () => {
     const f = await fixture()
     const value = f.input()

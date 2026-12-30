@@ -108,6 +108,12 @@ describe('storage domain', () => {
     // One of them belongs to an account that is not signed in: signing out does not touch it.
     f.business.generationDesk.countUnsavedResults.mockImplementation((userId?: number) => (userId === 7 ? 1 : 2))
     expect(f.runtime.activeWork?.()).toContainEqual({ label: '生成好的作品', count: 2, mayCost: false, unsaved: true, keepsRunning: 1 })
+    // Not knowing whose they are must not silence the warning.
+    f.business.generationDesk.countUnsavedResults.mockImplementation((userId?: number) => {
+      if (userId !== undefined) throw new Error('account is gone')
+      return 2
+    })
+    expect(f.runtime.activeWork?.()).toContainEqual({ label: '生成好的作品', count: 2, mayCost: false, unsaved: true })
     f.runtime.dispose?.()
   })
 

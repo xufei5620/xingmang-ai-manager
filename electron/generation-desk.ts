@@ -103,6 +103,11 @@ interface Volatile {
   taskId?: string | null
 }
 
+/** What the later copy does not know must not wipe what the earlier one had: bytes and addresses may come from two copies of one order. */
+function merged(earlier: Volatile | undefined, later: Volatile | undefined): Volatile {
+  return { ...earlier, ...Object.fromEntries(Object.entries(later ?? {}).filter(([, value]) => value !== undefined && value !== null)) }
+}
+
 /** Everything known for one login. A later login starts from the files alone. */
 interface Desk {
   session: RecoverySession
@@ -153,7 +158,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
     if (!held.files && !held.urls && !held.taskId) return
     const { inbox } = desk.session
     const list = late.get(inbox) ?? new Map<string, Volatile>()
-    late.set(inbox, list.set(id, { ...list.get(id), ...held }))
+    late.set(inbox, list.set(id, merged(list.get(id), held)))
   }
 
   function deskFor(userId: number): Desk {
@@ -175,7 +180,7 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
       if (!desk.active.size) desks.delete(other)
     }
     const volatile = same?.volatile ?? new Map<string, Volatile>()
-    for (const [key, held] of late.get(session.inbox) ?? []) volatile.set(key, { ...held, ...volatile.get(key) })
+    for (const [key, held] of late.get(session.inbox) ?? []) volatile.set(key, merged(held, volatile.get(key)))
     late.delete(session.inbox)
     const desk: Desk = {
       session, orphans: new Map(), projects: new Map(), active: same?.active ?? new Map(), recovering: new Map(),

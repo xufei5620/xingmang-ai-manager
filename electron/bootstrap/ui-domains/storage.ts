@@ -35,8 +35,14 @@ export function createStorageRuntime(environment: UiDomainEnvironment): UiDomain
   function countUnsaved(): [total: number, others: number] {
     const { generationDesk } = currentBusiness()
     const total = generationDesk.countUnsavedResults()
-    const userId = total ? environment.captureAccount()?.lease.userId : undefined
-    return [total, userId === undefined ? 0 : total - generationDesk.countUnsavedResults(userId)]
+    try {
+      const userId = total ? environment.captureAccount()?.lease.userId : undefined
+      return [total, userId === undefined ? 0 : total - generationDesk.countUnsavedResults(userId)]
+    } catch (error) {
+      // 分不清是谁的也要提醒：宁可多说一句，不能因为分账号没分成就不提退出会丢。
+      runtimeLog.exception('main', 'storage.count-unsaved.failed', error)
+      return [total, 0]
+    }
   }
 
   const host = createMediaStorageService({
