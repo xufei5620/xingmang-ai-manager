@@ -846,6 +846,16 @@ async function verifyPackagedSpeechEngine({ appPath, executable, packagedPackage
   return { ...engine, signedBinaries: binaries.length }
 }
 
+function mainExecutable(appPath) {
+  const macosDirectory = safeBundleDirectory(appPath, path.join('Contents', 'MacOS'), '主可执行文件目录')
+  const executableNames = fs.readdirSync(macosDirectory).filter((name) => {
+    const candidate = path.join(macosDirectory, name)
+    return fs.lstatSync(candidate).isFile() && !fs.lstatSync(candidate).isSymbolicLink()
+  })
+  if (executableNames.length !== 1) throw new Error('应用必须包含唯一的主可执行文件')
+  return safeRegularFile(appPath, path.join('Contents', 'MacOS', executableNames[0]), '主可执行文件')
+}
+
 async function inspectPackagedApplication(
   appPath,
   architecture,
@@ -858,13 +868,7 @@ async function inspectPackagedApplication(
   const applicationIdentity = captureDirectoryIdentity(appPath, '应用目录')
   const updateConfig = verifyPackagedUpdateConfig(appPath, expectedUpdateUrl)
   const infoPlist = await verifyPackagedInfoPlist(appPath, expectedVersion, commandRunner)
-  const macosDirectory = path.join(appPath, 'Contents', 'MacOS')
-  const executableNames = fs.readdirSync(macosDirectory).filter((name) => {
-    const candidate = path.join(macosDirectory, name)
-    return fs.lstatSync(candidate).isFile() && !fs.lstatSync(candidate).isSymbolicLink()
-  })
-  if (executableNames.length !== 1) throw new Error('应用必须包含唯一的主可执行文件')
-  const executable = safeRegularFile(appPath, path.join('Contents', 'MacOS', executableNames[0]), '主可执行文件')
+  const executable = mainExecutable(appPath)
   const executableIdentity = captureRegularFileIdentity(executable, '主可执行文件')
   const asarPath = safeRegularFile(appPath, path.join('Contents', 'Resources', 'app.asar'), 'app.asar')
   const asarIdentity = captureRegularFileIdentity(asarPath, 'app.asar')
@@ -990,7 +994,7 @@ async function inspectPackagedApplication(
   }
 }
 
-async function verifyZipApplication(zipPath, architecture, options) {
+async function withZipApplication(zipPath, options, inspect) {
   const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-macos-zip-'))
   const env = options.env || process.env
   const commandRunner = options.commandRunner || ((command, args) => defaultCommandRunner(command, args, {
@@ -1013,15 +1017,7 @@ async function verifyZipApplication(zipPath, architecture, options) {
     assertFileIdentity(privateZip.path, privateZip.privateIdentity, 'ZIP 私有副本')
     assertExtractedTreeSafe(temporaryDirectory)
     const appPath = findExtractedApplication(temporaryDirectory)
-    return await inspectPackagedApplication(
-      appPath,
-      architecture,
-      options.expectedCertificateSha256,
-      options.expectedUpdateUrl || DEFAULT_UPDATE_URL,
-      options.expectedVersion,
-      commandRunner,
-      { codexhostManifest: options.codexhostManifest, developerId: options.developerId },
-    )
+    return await inspect(appPath, commandRunner)
   } finally {
     fs.rmSync(temporaryDirectory, { recursive: true, force: true })
   }
@@ -1122,7 +1118,7 @@ function assertDmgApplicationsLink(mountPoint) {
   }
 }
 
-async function verifyDmgApplication(dmgPath, architecture, options) {
+async function withDmgApplication(dmgPath, options, inspect) {
   const mountRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-macos-dmg-'))
   const env = options.env || process.env
   const commandRunner = options.commandRunner || ((command, args) => defaultCommandRunner(command, args, {
@@ -1143,15 +1139,7 @@ async function verifyDmgApplication(dmgPath, architecture, options) {
     // puts a /Applications symlink next to the .app by design. Inside the bundle
     // every link must still stay within it.
     assertExtractedTreeSafe(appPath)
-    result = await inspectPackagedApplication(
-      appPath,
-      architecture,
-      options.expectedCertificateSha256,
-      options.expectedUpdateUrl || DEFAULT_UPDATE_URL,
-      options.expectedVersion,
-      commandRunner,
-      { codexhostManifest: options.codexhostManifest, developerId: options.developerId },
-    )
+    result = await inspect(appPath, commandRunner)
   } catch (error) {
     inspectionError = error
   }
@@ -1173,6 +1161,47 @@ async function verifyDmgApplication(dmgPath, architecture, options) {
     throw new Error(`DMG 卸载失败，挂载目录 ${mountRoot} 需人工清理：${detachFailures.join('；')}`)
   }
   return result
+}
+
+function packageInspector(architecture, options) {
+  return (appPath, commandRunner) => inspectPackagedApplication(
+    appPath,
+    architecture,
+    options.expectedCertificateSha256,
+    options.expectedUpdateUrl || DEFAULT_UPDATE_URL,
+    options.expectedVersion,
+    commandRunner,
+    { codexhostManifest: options.codexhostManifest, developerId: options.developerId },
+  )
+}
+
+function verifyZipApplication(zipPath, architecture, options) {
+  return withZipApplication(zipPath, options, packageInspector(architecture, options))
+}
+
+function verifyDmgApplication(dmgPath, architecture, options) {
+  return withDmgApplication(dmgPath, options, packageInspector(architecture, options))
+}
+
+// A second pass on the final, renamed artifacts. Keep the release verifier's
+// private extraction, read-only mount and cleanup even if the client refuses.
+async function inspectMacArtifactChannel(file, inspect, options = {}) {
+  const kind = path.extname(file)
+  if (kind !== '.zip' && kind !== '.dmg') throw new Error('无法识别 Mac 安装包格式')
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-macos-channel-'))
+  try {
+    const copy = await copyPrivateRegularFile(file, path.join(directory, 'artifact' + kind), 'Mac 成品')
+    const probe = appPath => inspect(mainExecutable(appPath))
+    const result = kind === '.zip'
+      ? await withZipApplication(copy.path, { ...options, privateSource: true }, probe)
+      : await withDmgApplication(copy.path, options, probe)
+    if (kind === '.dmg') await rebaseInspectedPrivateCopy(copy, 'DMG 私有副本')
+    assertFileIdentity(copy.path, copy.privateIdentity, 'Mac 成品私有副本')
+    assertFileIdentity(file, copy.sourceIdentity, 'Mac 成品')
+    return result
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
 }
 
 async function writeSha256Manifest(outputDirectory, entries) {
@@ -1365,6 +1394,7 @@ module.exports = {
   expectedFreeArtifactNames,
   formatSha256Manifest,
   hashArtifactFiles,
+  inspectMacArtifactChannel,
   parseDesignatedRequirement,
   parseDeveloperIdRequirement,
   parseHdiutilMountPoints,

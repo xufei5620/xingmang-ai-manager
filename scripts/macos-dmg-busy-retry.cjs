@@ -31,7 +31,7 @@ const MAX_PROGRAM_NAME_LENGTH = 64
 // The exact failure and nothing near it: dmgbuild's own sentence, carrying
 // hdiutil's refusal within the few lines hdiutil prints. A detach that fails for
 // another reason, or "Resource busy" from another step, does not match.
-const BUSY_DETACH_FAILURE = /Unable to detach device cleanly: (?:[^\n]*\n){0,3}?[^\n]*hdiutil: couldn't (?:eject|unmount) "disk\w+" - Resource busy/
+const BUSY_DETACH_FAILURE = /Unable to detach device cleanly: (?:[^\n]*\n){0,3}?[^\n]*hdiutil: couldn't (?:eject|unmount) "(disk\d+(?:s\d+)*)" - Resource busy/
 const HOLDERS_LINE = /XINGMANG_DMG_HOLDERS (\{[^\n\r\x1b]*\})/g
 
 function errorText(error) {
@@ -95,12 +95,40 @@ function resolveDmgbuildCommand(file, args, execOptions, fileExists = fs.existsS
 // dmgbuild writes `.temp<random><image name>` beside the image and converts it
 // into place at the end. Neither may survive a failed attempt: a leftover must
 // not be mistaken for the image the next attempt was supposed to make.
-function discardUnfinishedImage(imagePath) {
+function unfinishedImages(imagePath) {
   const directory = path.dirname(imagePath)
   const imageName = path.basename(imagePath)
-  const leftovers = fs.readdirSync(directory).filter((name) => name === imageName
+  return fs.readdirSync(directory).filter((name) => name === imageName
     || (name.startsWith('.temp') && name.endsWith(imageName) && name.length > '.temp'.length + imageName.length))
-  for (const name of leftovers) fs.rmSync(path.join(directory, name), { force: true })
+    .map(name => path.join(directory, name))
+}
+
+// A volume name can be reused while dmgbuild is waiting. Bind the disk in
+// the actual error to one new image in this attempt's output directory and
+// re-read the mapping immediately before detaching the device, never the name.
+async function mountedImage(exec, mountPoint, device, candidates) {
+  if (candidates.length !== 1) return null
+  const { parse } = createRequire(require.resolve('app-builder-lib'))('plist')
+  // builder-util overrides maxBuffer. Bound the plist before parsing it and
+  // never print the inventory of other mounted disks, even in debug mode.
+  const info = await exec(HDIUTIL_PATH, ['info', '-plist'], { timeout: 10_000 }, false)
+  if (Buffer.byteLength(info) > 4 * 1024 * 1024) return null
+  const { images } = parse(info)
+  const matches = images.filter(image => image['system-entities'].some(entry =>
+    entry['mount-point'] === mountPoint || entry['dev-entry'] === device))
+  if (matches.length !== 1) return null
+  const [image] = matches
+  const entries = image['system-entities']
+  const mounts = entries.filter(entry => entry['mount-point'])
+  if (mounts.length !== 1 || mounts[0]['mount-point'] !== mountPoint
+    || !entries.some(entry => entry['dev-entry'] === device)) return null
+  const slice = mounts[0]['dev-entry']
+  if (slice !== device && !new RegExp('^' + device + '(?:s[0-9]+)+$').test(slice)) return null
+  const file = image['image-path']
+  if (file !== candidates[0]) return null
+  const stat = fs.lstatSync(file, { bigint: true })
+  if (!stat.isFile() || stat.nlink !== 1n) return null
+  return [file, slice, stat.dev, stat.ino, stat.birthtimeNs].join('\0')
 }
 
 function defaultWait(milliseconds) {
@@ -120,10 +148,10 @@ function createDmgbuildRetryExec(originalExec, dependencies = {}) {
   // A volume of the failed attempt that is still mounted would push the next one
   // to "<name> 1", and dmgbuild records where the volume was mounted in the
   // window background it writes. Get it out of the way or do not try again.
-  async function releaseMountedVolume(mountPoint) {
-    if (!fileExists(mountPoint)) return true
+  async function releaseMountedVolume(mountPoint, device, candidates, identity) {
+    if (!identity || await mountedImage(originalExec, mountPoint, device, candidates).catch(() => null) !== identity) return false
     try {
-      await originalExec(HDIUTIL_PATH, ['detach', '-force', mountPoint])
+      await originalExec(HDIUTIL_PATH, ['detach', '-force', device])
     } catch {
       // The check below is what decides.
     }
@@ -134,10 +162,11 @@ function createDmgbuildRetryExec(originalExec, dependencies = {}) {
     const command = resolveDmgbuildCommand(file, args, execOptions, fileExists)
     const imageName = path.basename(call.imagePath)
     const mountPoint = path.join(volumesRoot, call.volumeName)
-    // A volume that was there before the first attempt is somebody else's.
-    const mountedBefore = fileExists(mountPoint)
     let failures = 0
     while (true) {
+      // Never claim a pre-existing volume or leftover from an earlier build.
+      const mountedBefore = fileExists(mountPoint)
+      const existing = new Set(unfinishedImages(call.imagePath))
       try {
         return await originalExec(command.file, command.args, command.execOptions, ...rest)
       } catch (error) {
@@ -146,11 +175,22 @@ function createDmgbuildRetryExec(originalExec, dependencies = {}) {
         const programs = parseHolderPrograms(errorText(error))
         const holders = programs.length > 0 ? `占着它的程序：${programs.join('、')}` : '没查到占着它的程序'
         writeLine(`${imageName} 第 ${failures} 次弹出映像时被占用，${holders}`)
-        try {
-          discardUnfinishedImage(call.imagePath)
-        } catch {
-          throw new Error(`${imageName} 打到一半的映像删不掉，不再重打`, { cause: error })
+        const candidates = unfinishedImages(call.imagePath).filter(file => !existing.has(file))
+        const device = '/dev/' + BUSY_DETACH_FAILURE.exec(errorText(error))[1]
+        const mounted = !mountedBefore && fileExists(mountPoint)
+        const identity = mounted ? await mountedImage(originalExec, mountPoint, device, candidates).catch(() => null) : null
+        if (mounted && !identity) {
+          writeLine(`${imageName} 无法核对安装盘的归属，不再重打`)
+          throw error
         }
+        const discard = () => {
+          try {
+            for (const file of candidates) fs.rmSync(file, { force: true })
+          } catch {
+            throw new Error(`${imageName} 打到一半的映像删不掉，不再重打`, { cause: error })
+          }
+        }
+        if (!mounted) discard()
         if (failures > RETRY_DELAYS_MS.length) {
           writeLine(`${imageName} 重打 ${RETRY_DELAYS_MS.length} 次还是被占用，这次构建停在这里`)
           throw error
@@ -158,10 +198,12 @@ function createDmgbuildRetryExec(originalExec, dependencies = {}) {
         const delay = RETRY_DELAYS_MS[failures - 1]
         writeLine(`${imageName} 等 ${delay / 1000} 秒后只重打这一个映像，应用不重新签名`)
         await wait(delay)
-        if (!mountedBefore && !(await releaseMountedVolume(mountPoint))) {
+        if (!mountedBefore && fileExists(mountPoint)
+          && !(await releaseMountedVolume(mountPoint, device, candidates, identity))) {
           writeLine(`${imageName} 上一次的映像还挂着，不再重打`)
           throw error
         }
+        if (mounted) discard()
       }
     }
   }
