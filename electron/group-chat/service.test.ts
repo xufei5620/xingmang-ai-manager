@@ -860,6 +860,37 @@ describe('approvals', () => {
     return { chats, groupId, project, shown, clientRequestId: input.clientRequestId }
   }
 
+  it('lets Codex edit its adopted copy after replying and declining an outside write without sending twice', async () => {
+    const { chats, groupId, project } = await hostedApprovals(['codex', 'claude'])
+    const work = chats.opened().find(input => input.providerId === 'codex')?.projectPath
+    if (!work) throw new Error('missing work folder')
+    const page = path.join(work, 'index.html')
+    const original = path.join(project, 'index.html')
+    fs.writeFileSync(page, '<h1>咖啡</h1>')
+    for (const turn of chats.turns) turn.complete('好了')
+    await untilStates(groupId, { codex: 'ready', claude: 'ready' })
+    data(await adoptVersion(groupId, 'codex'))
+    data(await service.followUp({ groupId, clientRequestId: nextRequest(), text: '把标题改成红色', providerIds: ['codex'] }))
+    await until(() => expect(chats.turns).toHaveLength(3))
+    const turn = chats.turns[2]
+    turn.text('我会把首页主标题整体改为红色。')
+    expect(await turn.askApproval({ writeTargets: [{ absolutePath: original, change: 'modify' }] })).toMatchObject({ decision: 'deny' })
+    expect((await view(groupId)).members[0]).toMatchObject({ state: 'running', currentVersion: 1 })
+    expect(await turn.askApproval({ writeTargets: [{ absolutePath: page, change: 'modify' }] })).toEqual({ decision: 'allow-once' })
+    fs.writeFileSync(page, '<h1 style="color:red">咖啡</h1>')
+    turn.complete('标题已改为红色')
+    const group = await untilStates(groupId, { codex: 'ready' })
+    expect(group.members[0]).toMatchObject({ currentVersion: 2, round: 2 })
+    expect(group.members[1].round).toBe(1)
+    expect(group.adoption).toEqual({ providerId: 'codex', version: 1 })
+    expect(chats.turns).toHaveLength(3)
+    expect(fs.readFileSync(original, 'utf8')).toBe('<h1>咖啡</h1>')
+    expect(turn.input.text).toMatch(/^把标题改成红色\n\n.*当前文件夹.*副本/)
+    expect(turn.input.text).not.toContain(project)
+    data(await adoptVersion(groupId, 'codex', 2))
+    expect(fs.readFileSync(original, 'utf8')).toBe('<h1 style="color:red">咖啡</h1>')
+  })
+
   it('refuses outside writes without asking and lets both AIs finish, preview and adopt their pages in the same turns', async () => {
     const providerIds = ['codex', 'claude']
     const { chats, groupId, project, shown, clientRequestId } = await hostedApprovals(providerIds)
@@ -1030,6 +1061,104 @@ describe('approvals', () => {
 })
 
 describe('versions', () => {
+  it('keeps an interrupted Codex follow-up out of the adopted version until a manual continuation finishes it', async () => {
+    const currentLease = () => lease
+    const sent: string[] = []
+    const work: string[] = []
+    const chat = createChatDomain({
+      currentLease, store: createNativeChatIndexStore(path.join(root, 'chats')),
+      chooseFolder: async () => null, defaultProjectPath: () => path.join(root, 'workspace'),
+      listAccountModels: async () => ['fake-model-standard'],
+      createRuntime({ providerId }) {
+        const adapter: FakeNativeChatAdapter = createFakeNativeChatAdapter({
+          providerId,
+          onSendMessage(input) {
+            const folder = adapter.getCalls().openOrResumeSession.at(-1)!.projectFolder
+            work.push(folder)
+            sent.push(input.text)
+            const page = path.join(folder, 'index.html')
+            if (sent.length === 1) fs.writeFileSync(page, '<h1>咖啡</h1>')
+            if (sent.length === 2) {
+              fs.writeFileSync(page, '<h1 style="color:')
+              return { deltas: ['我会把首页主标题整体改为红色。'], stopReason: 'interrupted' }
+            }
+            if (sent.length === 3) fs.appendFileSync(page, 'red">咖啡</h1>')
+            return { deltas: ['已完成'], stopReason: 'completed' }
+          },
+        })
+        return { adapter, beginTurn: async () => {}, endTurn: () => {}, hasForwarded: () => true, getSensitiveValues: () => [] }
+      },
+    })
+    const chats = connectHostedChats({ currentLease, home: chat, hidden: chat })
+    const hosted = createHostedGroupChatPort({ port: chats.port('group'), readImage: vi.fn() })
+    service.dispose()
+    service = createService({ port: { ...hosted, listMembers: () => port.listMembers() } })
+    try {
+      const project = folders.add('cafe', {})
+      fs.mkdirSync(project, { recursive: true })
+      const page = path.join(project, 'index.html')
+      const { groupId } = data(await service.start(startInput({ providerIds: ['codex'], folder: { kind: 'project', folderId: 'cafe' } })))
+      await untilStates(groupId, { codex: 'ready' })
+      data(await adoptVersion(groupId, 'codex'))
+      const target = { groupId, providerId: 'codex' }
+      data(await service.followUp({ groupId, clientRequestId: nextRequest(), providerIds: ['codex'], text: '把标题改成红色' }))
+      const partial = await until(async () => {
+        const [member] = (await view(groupId)).members
+        expect(['failed', 'stopped', 'interrupted', 'ready']).toContain(member.state)
+        return member
+      })
+      expect(partial.currentVersion).toBe(1)
+      expect(partial.versions).toHaveLength(1)
+      expect(partial.hasProgress).toBe(true)
+      expect(partial.failure?.customerMessage).toContain('中断')
+      expect(partial.answer).toContain('改为红色')
+      expect(sent).toHaveLength(2)
+      expect(fs.readFileSync(page, 'utf8')).toBe('<h1>咖啡</h1>')
+      data(await service.resume({ ...target, clientRequestId: nextRequest() }))
+      const [finished] = (await untilStates(groupId, { codex: 'ready' })).members
+      expect(sent).toHaveLength(3)
+      expect(sent[2]).toBe('继续')
+      expect(new Set(work).size).toBe(1)
+      expect(finished).toMatchObject({ currentVersion: 2, failure: null, round: 2 })
+      expect(data(await service.describeVersion({ ...target, version: 2 })).pages).toEqual(['index.html'])
+      expect(fs.readFileSync(page, 'utf8')).toBe('<h1>咖啡</h1>')
+      data(await adoptVersion(groupId, 'codex', 2))
+      expect(fs.readFileSync(page, 'utf8')).toBe('<h1 style="color:red">咖啡</h1>')
+    } finally {
+      await service.prepareToQuit()
+      hosted.dispose()
+      await chats.dispose()
+    }
+  })
+
+  it.each([
+    ['reply', '部分回复'], ['write', '编辑文件'], ['wait', '等待回复'], ['confirmation', '等待确认'],
+  ])('remembers where the adopted Codex follow-up stopped during a %s', async (stage, detail) => {
+    fs.mkdirSync(folders.add('cafe', {}), { recursive: true })
+    const { groupId } = await startRunning({ providerIds: ['codex'], folder: { kind: 'project', folderId: 'cafe' } })
+    port.finish('codex', { 'index.html': '咖啡' })
+    await untilStates(groupId, { codex: 'ready' })
+    data(await adoptVersion(groupId, 'codex'))
+    await followUp(groupId, '把标题改成红色', ['codex'])
+    const turn = port.last('codex')
+    if (stage !== 'wait') port.emit(turn, { type: 'text', delta: '我会把首页主标题整体改为红色。' })
+    if (stage === 'write') port.emit(turn, { type: 'activity', label: '正在编辑文件' })
+    expect((await view(groupId)).members[0].state).toBe('running')
+    if (stage === 'confirmation') port.emit(turn, {
+      type: 'request-opened', request: { kind: 'permission', requestId: 'edit', conversationId: turn.conversationId }, writeTargets: null,
+    })
+    port.emit(turn, { type: 'stopped', hasProgress: stage !== 'reply' && stage !== 'wait' })
+    const [member] = (await untilStates(groupId, { codex: 'stopped' })).members
+    expect(member.failure?.customerMessage).toContain(detail)
+    expect(member.failure?.customerMessage).toContain('未生成新版本')
+    if (stage !== 'wait') expect(member.answer).toContain('红色')
+    expect(member.hasProgress).toBe(stage !== 'wait')
+    expect(member.currentVersion).toBe(1)
+    expect(port.sends).toHaveLength(2)
+    await reopen(groupId)
+    expect((await view(groupId)).members[0].failure).toEqual(member.failure)
+  })
+
   it('keeps old versions, continues from a chosen one, and shares only the referenced version', async () => {
     folders.add('shop', { 'index.html': 'old' })
     const { groupId } = await startRunning({ folder: { kind: 'project', folderId: 'shop' }, providerIds: ['codex', 'claude'] })

@@ -345,6 +345,15 @@ function needsReplacementConfirmation(member: StoredMember): boolean {
   return member.restoreVersion !== null && member.workReady && member.workVersion === null && !member.resultUnsaved
 }
 
+function stoppedFollowUp(member: StoredMember, live: LiveMember): UiDomainError | null {
+  if ((member.round ?? 1) < 2 || member.currentVersion === null) return null
+  const step = member.state === 'preparing' ? '准备文件时停止'
+    : live.requests.length ? '等待确认时停止'
+      : live.activity ? `停在“${live.activity.label}”`
+        : live.answer?.trim() ? '已收到部分回复' : '等待回复时停止'
+  return groupChatFailure(new GroupChatError('CANCELLED', `${step}，未生成新版本`))
+}
+
 function createLiveMember(): LiveMember {
   return {
     replacePreviewId: shortId(),
@@ -1302,10 +1311,10 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     readonly hasProgress: boolean
     readonly failure?: UiDomainError
   }): void {
+    // 清空进度之前记下最后一步。自动叫停已有的具体原因优先。
+    member.failure = outcome.failure ?? (outcome.state === 'stopped' ? member.failure ?? stoppedFollowUp(member, live) : null)
     member.state = outcome.state
     member.hasProgress = outcome.hasProgress
-    // 自动叫停时先记下原因。工具回报停止和直接确认关掉都会在这里收尾。
-    member.failure = outcome.failure ?? (outcome.state === 'stopped' ? member.failure : null)
     member.finishedAt = now().toISOString()
     delete member.sendUnsettled
     live.activity = null
@@ -1645,7 +1654,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       live.requests = []
       if (member.state === 'awaiting') member.state = 'running'
       track(group, finishTurn(scope, group, member, live))
-    } else if (event.type === 'stopped') settle(scope, group, member, live, { state: 'stopped', hasProgress: event.hasProgress })
+    } else if (event.type === 'stopped') settle(scope, group, member, live, { state: 'stopped', hasProgress: event.hasProgress || !!live.answer?.trim() })
     else settle(scope, group, member, live, { state: 'failed', hasProgress: event.hasProgress, failure: event.failure })
   }
 
@@ -1863,6 +1872,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     const rounds = [...fillRounds(record)]
     rounds.push({ text: input.text, attachments: describeFiles(input.attachments), askedAt: now().toISOString(), members: input.providerIds.map((providerId) => ({ providerId })) })
     const members = [...record.members]
+    const adopted = record.adoptions.at(-1)
     const plans: Array<{ current?: StoredMember; next: StoredMember; turn: TurnRequest }> = []
     for (const [providerId, option] of optionsById) {
       const current = record.members.find((candidate) => candidate.providerId === providerId)
@@ -1899,6 +1909,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
           text: input.text,
           originalRequest: needsFirst ? record.requestText : null,
           restoredVersion: member.restoreVersion ?? member.restoredVersion ?? null,
+          adoptedCopy: providerId === 'codex' && adopted?.providerId === providerId && member.workVersion === adopted.version,
           referencePaths: references.map((reference) => `${referenceDirectoryName}/${referenceName(reference)}`),
         }),
         attachments: needsFirst ? combineAttachments(record.attachments, input.attachments) : input.attachments,
