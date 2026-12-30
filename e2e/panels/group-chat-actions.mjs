@@ -70,7 +70,7 @@ export default function register({ check, open }) {
     assert.equal(await earlier.count(), 1)
     await earlier.click()
     assert.equal(await earlier.isChecked(), true)
-    // 示例页的主程序切版会弹“这一步还没做”，中断时只看旧版不能调用它。
+    assert.match(await card.locator('.group-chat-strip').innerText(), /仅预览第 1 版.*在第 2 版上/)
     assert.equal(await page.getByText('这一步还没做', { exact: true }).count(), 0)
     await card.getByRole('button', { name: '继续', exact: true }).click({ trial: true })
     await card.getByRole('button', { name: '采用第 1 版' }).click()

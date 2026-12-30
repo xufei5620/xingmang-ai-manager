@@ -4,6 +4,7 @@ import { mockGroupChatAdoptionPreview } from '../../../core/mocks/group-chat-moc
 import { emptyFollowUpDraft, emptyGroupChatDraft, groupChatFixtures, groupChatInspections, groupChatMembers, groupChatProjects, samplePicture, sampleRoundTexts, sampleVersionFiles, type GroupChatFixture } from '../../fixtures/group-chat'
 import { composerProviders, composerSelections } from '../../fixtures/home'
 import { GroupChatPage } from '../../pages/group-chat/GroupChatPage'
+import { describeUnfinished } from '../../pages/group-chat/group-chat-state'
 import type { GroupChatDraft, GroupChatFollowUpDraft } from '../../pages/group-chat/types'
 import { settleSelection } from '../../pages/home/composer-state'
 import type { ComposerSelection } from '../../pages/home/types'
@@ -71,9 +72,20 @@ function GroupChatPreview({ fixture, context }: { fixture: GroupChatFixture; con
       onResume={context.notYet}
       onStop={(groupId, providerId) => updateGroup(groupId, (group) => ({ ...group, members: group.members.map((member) => member.state === 'running' && (providerId === undefined || member.providerId === providerId) ? { ...member, state: 'stopped', activity: null } : member) }))}
       onRespond={context.notYet}
-      onSelectVersion={context.notYet}
+      onSelectVersion={(groupId, { providerId, version }) => {
+        const replacePreviewId = crypto.randomUUID()
+        updateGroup(groupId, (group) => ({
+          ...group,
+          members: group.members.map((member) => {
+            if (member.providerId !== providerId) return member
+            const preview = describeUnfinished(member) && member.hasProgress
+              ? { unfinishedFromVersion: member.unfinishedFromVersion ?? member.currentVersion ?? undefined, replacePreviewId }
+              : {}
+            return { ...member, ...preview, currentVersion: version }
+          }),
+        }))
+      }}
       onPreviewAdoption={(groupId, { providerId, version }) => change({ dialog: { kind: 'adopt', preview: { ...mockGroupChatAdoptionPreview, groupId, providerId, version } } })}
-      onDropAdoptionPreview={() => undefined}
       onBrowseDestination={context.notYet}
       onAdopt={() => {
         if (dialog?.kind !== 'adopt') return

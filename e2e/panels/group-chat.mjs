@@ -33,7 +33,7 @@ function installGroupChatHost(withGroup = false) {
       }
       if (location.search === '?two-versions' && !groups.length) {
         const [group] = (await sample()).groupChatUndrawnFixtures.versionRounds.groups
-        groups.push({ ...group, members: group.members.map((member) => member.providerId === 'codex' ? { ...member, state: 'stopped' } : member) })
+        groups[0] ??= { ...group, members: group.members.map((member) => member.providerId === 'codex' ? { ...member, state: 'stopped' } : member) }
       }
       return ok({ lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, groups: [...groups], unreadable: 0 })
     },
@@ -42,6 +42,16 @@ function installGroupChatHost(withGroup = false) {
       const [claude, codex] = groups[0].members
       groups[0] = { ...groups[0], members: [claude, { ...codex, state: 'running', activity: '已拒绝，等待 AI 回复', pendingRequest: null }] }
       return ok(groups[0])
+    },
+    selectVersion: async ({ groupId, providerId, version }) => {
+      const index = groups.findIndex((group) => group.groupId === groupId)
+      const members = groups[index].members.map((member) => {
+        if (member.providerId !== providerId) return member
+        const preview = member.state === 'stopped' ? { unfinishedFromVersion: 2, replacePreviewId: 'abcd1234ef56' } : {}
+        return { ...member, ...preview, currentVersion: version }
+      })
+      groups[index] = { ...groups[index], members }
+      return ok(groups[index])
     },
     previewAdoption: async (input) => {
       // 停下的那一家有两版，读清单要等测试放行。
@@ -144,6 +154,43 @@ export default function register({ check, open, visit }) {
       await codex.getByText('已停止', { exact: true }).waitFor()
       assert.deepEqual((await calls()).slice(1), [{ groupId: 'a1b2c3d4e5f6', afterAdoption: '012345abcdef' }])
       await page.locator('.group-chat-card.featured[data-provider="claude"]').waitFor()
+    } finally {
+      await page.close()
+    }
+  })
+
+  check('selecting an older version on a stopped card asks before replacing unfinished work', async (shared) => {
+    await openGroupChat('5已完成')
+    const page = await shared.context().browser().newPage({ viewport: { width: 1280, height: 800 } })
+    try {
+      await visitGroupHost(page, shared, false, '?two-versions')
+      await page.locator('.xm-sidebar').getByRole('button', { name: 'AI 群聊' }).click()
+      await page.locator('.group-chat-entry').first().click()
+      const card = page.locator('.group-chat-card[data-provider="codex"]')
+      await card.getByRole('radio', { name: '版本 1' }).click()
+      await card.getByRole('button', { name: '采用第 1 版' }).waitFor()
+      const draft = '给这一版换个标题'
+      const input = page.getByPlaceholder('补充修改要求')
+      await input.fill(draft)
+      await input.press('Enter')
+      const dialog = page.getByRole('dialog', { name: '换回旧版并发送' })
+      await page.waitForFunction(() => window.groupFollowUps.length || document.querySelector('[role="dialog"]'))
+      assert.deepEqual(await page.evaluate(() => window.groupFollowUps), [])
+      assert.match(await dialog.innerText(), /Codex 的第 1 版/)
+      await dialog.getByRole('button', { name: '取消' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      assert.equal(await input.inputValue(), draft)
+      assert.match(await card.locator('.group-chat-strip').innerText(), /仅预览第 1 版.*在第 2 版上/)
+      assert.deepEqual(await page.evaluate(() => window.groupFollowUps), [])
+      await input.press('Enter')
+      await dialog.getByRole('button', { name: '换回旧版并发送' }).click()
+      await page.waitForFunction(() => window.finishGroupFollowUp)
+      const sent = await page.evaluate(() => window.groupFollowUps)
+      assert.equal(sent.length, 1)
+      assert.equal(sent[0].text, draft)
+      assert.ok(sent[0].providerIds.includes('codex'))
+      assert.deepEqual(sent[0].replacePreviewIds, ['abcd1234ef56'])
+      await page.evaluate(() => window.finishGroupFollowUp())
     } finally {
       await page.close()
     }
