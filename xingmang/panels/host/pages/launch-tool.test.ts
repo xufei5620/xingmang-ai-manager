@@ -14,7 +14,32 @@ function fixture() {
   return { agents, emit(event: AgentsDomainEvent) { for (const listener of [...listeners]) listener(event) }, listeners }
 }
 
+const stillOpening = { text: '正在打开，请稍候。第一次打开会慢一些。', until: expect.any(Function) }
+
 describe('native launch notices', () => {
+  it('says it is still opening once nothing has happened for a while, and stays quiet when it was quick', async () => {
+    vi.useFakeTimers()
+    try {
+      const { agents, emit } = fixture()
+      const result = { toolId: 'codex-desktop', sessionRevision: 1, type: 'notice', action: 'launch', message: '已打开', tone: 'success' } as const
+      const quick = vi.fn()
+      await launchTool(agents, 'codex-desktop', quick)
+      emit(result)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(quick.mock.calls.map(([{ text }]) => text)).toEqual(['已打开'])
+      const slow = vi.fn()
+      await launchTool(agents, 'codex-desktop', slow)
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(slow).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(slow).toHaveBeenCalledExactlyOnceWith(stillOpening)
+      emit(result)
+      expect(slow).toHaveBeenLastCalledWith(expect.objectContaining({ text: '已打开' }))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it.each([
     { tone: 'success', warning: undefined, important: false },
     { tone: 'success', warning: true, important: true },
@@ -33,8 +58,10 @@ describe('native launch notices', () => {
     const { agents, emit, listeners } = fixture()
     const first = vi.fn()
     const second = vi.fn()
+    const again = vi.fn()
     await launchTool(agents, 'codex-desktop', first, 'talk-1')
-    await launchTool(agents, 'codex-desktop', first, 'talk-1')
+    await launchTool(agents, 'codex-desktop', again, 'talk-1')
+    expect(again).toHaveBeenCalledExactlyOnceWith(stillOpening)
     await launchTool(agents, 'codex-desktop', second, 'talk-2')
     expect(agents.launch.mock.calls).toEqual([
       [{ toolId: 'codex-desktop', conversationId: 'talk-1' }],
