@@ -502,7 +502,15 @@ async function main() {
     if (process.env.XINGMANG_VERIFY_APP_XVFB === '1') progress('skipping the window buttons: this virtual display has no window manager')
     else if (process.platform !== 'darwin') {
       progress('verifying custom maximize, restore, minimize, and close-to-tray buttons')
-      await mainWindow.locator('button[aria-label="最大化"]').filter({ visible: true }).first().click({ timeout: stepBudgetMs })
+      await mainWindow.locator('button[aria-label="最大化"]').filter({ visible: true }).first().click({ timeout: stepBudgetMs }).catch(async (error) => {
+        // 证据要下载附件才看得到，日志里也留一句：窗口当时多大、是不是已经最大化、页面上有哪些按钮。
+        const state = await evaluateInMain('window state', ({ BrowserWindow }) => BrowserWindow.getAllWindows()
+          .map((win) => ({ page: win.webContents.getURL().split('?')[0], maximized: win.isMaximized(), visible: win.isVisible(), bounds: win.getBounds() }))).catch(() => null)
+        const buttons = await mainWindow.locator('button').evaluateAll((all) => all.slice(0, 40).map((button) => button.getAttribute('aria-label') ?? button.textContent)).catch(() => null)
+        console.error(`[verify-app-1.0] window buttons: ${JSON.stringify({ state, buttons })}`)
+        await capture('failed-window-buttons').catch(() => undefined)
+        throw error
+      })
       await waitForMainWindowCondition('window maximized', ({ BrowserWindow }) => {
         const win = BrowserWindow.getAllWindows().find((entry) => entry.webContents.getURL().startsWith('xingmang://app/'))
         return Boolean(win?.isMaximized())
