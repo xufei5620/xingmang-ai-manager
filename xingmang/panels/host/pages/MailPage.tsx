@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { MailDomainService } from '../../../core/mail-contract'
-import { MailApp } from '../../pages/mail/MailApp'
+import { MailApp, settleMailView } from '../../pages/mail/MailApp'
 import { describeDisclosure } from '../../pages/mail/mail-view'
 import { MailDraftContext } from '../../pages/mail/unsaved-mail'
-import { useLeaveGuard } from '../../pages/shared/unsaved-text'
+import { useLeaveGuard, useUnsavedText } from '../../pages/shared/unsaved-text'
 import { Button } from '../../ui/controls'
 import type { UiDomainApi } from '../bridge'
 import { mailMemoryOf } from '../page-drafts'
@@ -47,6 +47,16 @@ function MailHostPage({ domains, accountScope, signedIn, back, showToast, naviga
   const { state: confirmed, stateFailure, unconfirmedSetup, view, ...shown } = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot)
   // 核实连接、续期时保留正在填的这一页。换人或离页时表单照常卸载，授权码不进跨页记忆。
   const state = confirmed ?? (view.screen === 'setup' && view.step === 'credential' ? unconfirmedSetup : null)
+  // 只保留输入中的词，不拿上次的邮箱状态恢复操作。重新读取失败也要继续挡住离页和退出。
+  const keyword = useState('')
+  const [text, setText] = keyword
+  const current = state && settleMailView(view, state)
+  const hasFilter = current?.screen === 'settings' || (current?.screen === 'setup' && current.step === 'privacy' && state?.settingsLost)
+  if (state && !hasFilter && text) setText('')
+  const dirty = !!text.trim()
+  const work = unsavedWorkOf(accountScope)
+  useLayoutEffect(() => dirty ? work.trackMailDraft() : undefined, [dirty, work])
+  useUnsavedText('邮件过滤关键词', !state && dirty)
   if (!state) {
     // 联网后会自动登录，这时叫客户“请先登录”，他会去退出重来。
     if (!signedIn) return <div className="mail-empty" role="status"><p>登录恢复后显示邮件汇报</p></div>
@@ -54,7 +64,7 @@ function MailHostPage({ domains, accountScope, signedIn, back, showToast, naviga
       : <div className="mail-empty" role="alert"><p>{stateFailure}</p><Button onClick={controller.reloadState}>重新读取</Button></div>
   }
   return (
-    <MailDraftContext.Provider value={unsavedWorkOf(accountScope).trackMailDraft}>
+    <MailDraftContext value={{ track: work.trackMailDraft, keyword }}>
       <MailApp
         data={{
           state, ...shown, now, disclosure: describeDisclosure, initialAddress: memory.addressDraft,
@@ -68,7 +78,7 @@ function MailHostPage({ domains, accountScope, signedIn, back, showToast, naviga
         onRetryCleanup={controller.reloadState}
         notify={showToast}
       />
-    </MailDraftContext.Provider>
+    </MailDraftContext>
   )
 }
 

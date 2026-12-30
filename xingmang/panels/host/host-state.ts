@@ -208,6 +208,8 @@ export interface HostSessionFollower {
 export interface MountHostSessionOptions {
   readonly updateState: (updater: (current: HostUiState) => HostUiState) => void
   readonly chat?: HostSessionFollower
+  /** 设置窗口隐藏后会撤销草稿登记。只在刚过期时记一次提醒。 */
+  readonly onExpired?: () => void
   /** 从未登录、恢复中或过期转为已登录。会话通知和表单回执可能先后报同一次登录。 */
   readonly onAuthenticated?: () => void
   /** 托盘、系统通知点了要打开某一页。需要确认离开的，等真的打开才调用第二个参数。 */
@@ -269,6 +271,7 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
     if (disposed) return
     const before = state
     state = updater({ ...createInitialHostState(), ...before })
+    if (before.phase !== 'expired' && state.phase === 'expired') options.onExpired?.()
     apply(updater)
     // 恢复后可能马上再次过期，等界面重画就看不到中间的已登录状态了。
     if (before.phase !== 'signed-in' && state.phase === 'signed-in') options.onAuthenticated?.()
