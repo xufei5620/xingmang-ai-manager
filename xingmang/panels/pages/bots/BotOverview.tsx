@@ -7,6 +7,7 @@ import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { useSubmitOnceShown } from '../../ui/use-submit-once'
 import { SettingsSubdialog } from '../settings/SettingsSubdialog'
+import { questionDraftId, useDiscardQuestionDraft } from '../shared/question-drafts'
 import { UpdateDraftDialog, useLeaveGuard, useUpdateEditor } from '../shared/unsaved-text'
 import { ActionButton, usePending } from './ActionButton'
 import { BirdTile, Notice } from './BotParts'
@@ -273,9 +274,17 @@ export function BotWelcome({ kinds, voiceButton, actions, requestDraft, describi
 /** 点了一个，另外几个也先灰掉，同一题不会答两次。 */
 function QuickAnswers({ companionId, request, question, actions }: { companionId: string; request: ChatQuestionPromptRequest; question: ChatQuestionItem; actions: BotsActions }) {
   const [pending, run] = usePending()
-  return question.options.map(({ label }) => (
-    <Button key={label} disabled={pending} onClick={() => run(() => actions.onAnswer(companionId, request.requestId, { answers: { [question.id]: [label] } }))}>{label}</Button>
-  ))
+  const discardDraft = useDiscardQuestionDraft(questionDraftId('bot', companionId, request.conversationId, request.turnId, request.requestId))
+
+  function answer(label: string): ActionResult {
+    const sent = actions.onAnswer(companionId, request.requestId, { answers: { [question.id]: [label] } })
+    return sent && sent.then((answered) => {
+      if (answered) discardDraft()
+      return answered
+    })
+  }
+
+  return question.options.map(({ label }) => <Button key={label} disabled={pending} onClick={() => run(() => answer(label))}>{label}</Button>)
 }
 
 function AttentionButtons({ bot, actions }: { bot: CompanionSummary; actions: BotsActions }) {

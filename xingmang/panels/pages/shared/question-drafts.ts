@@ -86,6 +86,12 @@ export function useQuestionDraftKeys(source: 'group' | 'teamwork' | 'bot', owner
   return ids
 }
 
+/** 同一题在别处答完了，题卡上留着的那半截也要一起清掉，不然退出时还说有没存的字。 */
+export function useDiscardQuestionDraft(id: QuestionDraftId): () => void {
+  const scope = useContext(QuestionDraftScope)
+  return () => { if (scope) discard(scope, id.key) }
+}
+
 /** 两种题卡的答案结构不同，分别保管。窗口只需要知道还有没有没答完的题。 */
 export function createQuestionDraftStore<State>(forStorage: (state: State, questions: readonly ChatQuestionItem[]) => State | undefined) {
   const byScope = new WeakMap<object, Map<string, State>>()

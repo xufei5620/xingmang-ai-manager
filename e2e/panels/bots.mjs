@@ -1030,6 +1030,26 @@ export default function register({ check, open, visit }) {
     assert.equal(await note.count(), 0)
   })
 
+  check('answering from the overview also clears the half-finished answer left on the card, but only once it got through', async (page) => {
+    await enter(page, 'asking')
+    const busy = () => page.evaluate(() => window.botActivity.at(-1)?.busy)
+    const card = page.locator('.bots-question')
+    await page.locator('.bots-entry').getByText('销售对账').click()
+    await card.getByRole('radio', { name: /不计入/ }).click()
+    await page.getByText('全部 Bot', { exact: true }).click()
+    await card.waitFor({ state: 'detached' })
+    await page.waitForFunction(() => window.botActivity.at(-1)?.busy === true)
+    const quick = page.locator('.bots-overview').getByRole('button', { name: '不计入', exact: true })
+    await page.evaluate(() => { window.rejectBotAnswer = true })
+    await quick.click()
+    await page.getByText('回答没有送达').waitFor()
+    assert.equal(await busy(), true)
+    await quick.click()
+    await quick.waitFor({ state: 'detached' })
+    await page.waitForFunction(() => window.botActivity.at(-1)?.busy === false)
+    assert.equal((await calls(page)).filter(([method]) => method === 'answerQuestion').length, 2)
+  })
+
   check('bot question drafts survive a failed answer and can be edited before retry or discarded by stopping', async (page) => {
     await enter(page, 'asking')
     const sales = page.locator('.bots-entry').getByText('销售对账')
