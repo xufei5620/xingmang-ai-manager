@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { localSlot, nextRunAt } from './schedule'
 import type { AutomationConversationEvent } from './conversation-port'
 import type { AutomationState, StoredRun, StoredTask } from './store'
+import { CHAT_MODEL_UNAVAILABLE_MESSAGE } from '../ui-bridge/core/chat-contract'
 import {
   AUTOMATION_LIMITS,
   type AutomationFailureReason, type AutomationRunView, type AutomationSkipReason, type AutomationTaskView,
@@ -85,7 +86,7 @@ export function resumeTask(state: AutomationState, taskId: string, now: Date): A
   }
 }
 
-export function describeAutomationPause(run: Pick<StoredRun, 'trigger' | 'status' | 'pauseReason'>): string {
+export function describeAutomationPause(run: Pick<StoredRun, 'trigger' | 'status' | 'pauseReason' | 'failureReason'>): string {
   if (run.trigger === 'trial' && run.pauseReason === 'ran-too-long') {
     return run.status === 'unconfirmed' ? '试运行满 1 小时，结果未确认' : '试运行满 1 小时，已停止'
   }
@@ -94,7 +95,10 @@ export function describeAutomationPause(run: Pick<StoredRun, 'trigger' | 'status
     if (run.pauseReason === 'ran-too-long') return '结果未确认，运行满 1 小时，已暂停'
     return '结果未确认，请查看'
   }
-  return run.pauseReason === 'failed-repeatedly' ? '连着 3 次没做成，先停下了' : '已经运行 1 小时，先停下了'
+  if (run.pauseReason !== 'failed-repeatedly') return '已经运行 1 小时，先停下了'
+  return run.failureReason === 'model-unavailable'
+    ? `连续 3 次未完成，已暂停。${CHAT_MODEL_UNAVAILABLE_MESSAGE}`
+    : '连着 3 次没做成，先停下了'
 }
 
 export function clearFailures(task: StoredTask): StoredTask {

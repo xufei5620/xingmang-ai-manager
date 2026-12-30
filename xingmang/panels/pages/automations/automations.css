@@ -56,7 +56,7 @@
 .automations-run-state { flex: 1; min-width: 0; }
 .automations-run-state > span { display: inline-flex; max-width: 100%; align-items: center; gap: 6px; font-size: 14px; font-weight: 500; white-space: nowrap; }
 .automations-run-state > span > span { overflow: hidden; text-overflow: ellipsis; }
-.automations-update-stop { white-space: normal; }
+.automations-run-notice { white-space: normal; }
 .automations-tone-success { color: var(--success); }
 .automations-tone-running { color: var(--blue); }
 .automations-tone-running svg { animation: xm-spin 1.1s linear infinite; }
