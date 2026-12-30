@@ -6,6 +6,20 @@ import { describeInstall, readInstallView } from '../../pages/first-run/install-
 import { agentLooks, blankSnapshot, findAgentToolId, isAgentToolId, toAgentStatus, toAgentTools } from './agents-view'
 
 describe('agents page view', () => {
+  it('keeps the update warning and exact installation on a failed retry even without a separate uninstall action', () => {
+    const base = blankSnapshot('checking')
+    const selected = { updateRequiresUninstall: true, uninstallTargetId: 'ab'.repeat(32), uninstallExternal: false, locationLabel: '用户文件夹\\npm' } as const
+    const failed = { kind: 'failed', task: 'update', installed: true, shortLabel: '更新失败', title: '更新未完成', detail: '稍后重试' } as const
+    const claude = { ...base.tools[0], id: 'claude', updateRequiresUninstall: true } as const
+    const [installed] = toAgentTools({ ...base, tools: [{ ...claude, status: { kind: 'installed', version: '1', updateVersion: '2' }, ...selected }] }, {}, 'windows')
+    const [retry] = toAgentTools({ ...base, tools: [{ ...claude, status: failed, ...selected }] }, {}, 'windows')
+    const [incomplete] = toAgentTools({ ...base, tools: [{ ...claude, status: failed }] }, {}, 'windows')
+    expect(installed).toMatchObject(selected)
+    expect(retry).toMatchObject({ ...selected, canUninstall: false })
+    expect(incomplete.updateRequiresUninstall).toBe(true)
+    expect(incomplete.uninstallTargetId).toBeUndefined()
+  })
+
   it('keeps the selected CLI installation and its origin together on the agent card', () => {
     const base = blankSnapshot('checking')
     const selected = { uninstallTargetId: 'ab'.repeat(32), uninstallExternal: true, locationLabel: '用户文件夹\\npm', canUninstall: true }

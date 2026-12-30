@@ -7,12 +7,14 @@ import { useLatestRequest } from '../latest-request'
 
 type BlockedInstall =
   | { providerId: string; defaultProviderId: string | null }
-  | { toolId: AgentToolId; task: 'install' | 'update' }
+  | { toolId: AgentToolId; task: 'install' | 'update'; updateRequiresUninstall?: true }
 
 export interface InstallAccountActions {
   signIn(): void
   /** 在哪里充的都算：现在有余额，而且这一项还没拿这个余额重试过。 */
   credited(id: string): boolean
+  /** 客户在智能体页确认后已用这笔余额重试。 */
+  triedUpdate(id: AgentToolId): void
   topup(target: BlockedInstall): void
 }
 
@@ -22,8 +24,12 @@ async function resumeInstall(domains: UiDomainApis, target: BlockedInstall, curr
     const { toolId, task } = target
     const result = await domains.agents.getSnapshot()
     if (!current() || !result.ok) return result
-    const status = result.data.tools.find((tool) => tool.id === toolId)?.status
+    const tool = result.data.tools.find((tool) => tool.id === toolId)
+    const status = tool?.status
     if (status?.kind !== 'failed' || status.actionHint !== 'topup' || status.task !== task) return
+    // 到账只解除余额限制。客户仍要看过这次检测的位置，勾选同意后才能卸掉原来的安装。
+    if (task === 'update' && tool?.updateRequiresUninstall) return '请回到「AI 智能体」点「重试」，确认要卸载的安装位置后再更新。'
+    if (target.updateRequiresUninstall) return '安装情况已变化，请回到「AI 智能体」重新检查后再更新。'
     const started = await (task === 'update' ? domains.agents.update({ toolId }) : domains.agents.install({ toolIds: [toolId] }))
     if (current()) attempted?.()
     return started
@@ -61,7 +67,9 @@ export function useInstallAccount(
     const current = latest.begin()
     try {
       const result = await resumeInstall(domains, target, current, attempted)
-      if (current() && result && !result.ok) notify(result.error.customerMessage)
+      if (!current() || !result) return
+      if (typeof result === 'string') notify(result)
+      else if (!result.ok) notify(result.error.customerMessage)
     } catch {
       if (current()) notify('未能继续安装，请重试')
     }
@@ -83,15 +91,20 @@ export function useInstallAccount(
     }
   }, [accountUserId, billing, domains, latest, resume, sessionRevision, siteId])
 
+  function markTried(id: string) {
+    if (credited(id)) setTried((before) => [...before, `${credit}:${id}`])
+  }
+
   return {
     signIn,
     credited,
+    triedUpdate: markTried,
     topup(target) {
       latest.invalidate()
       const id = 'toolId' in target ? target.toolId : target.providerId
       if (credited(id)) {
         waiting.current = null
-        void resume(target, () => setTried((before) => [...before, `${credit}:${id}`]))
+        void resume(target, () => markTried(id))
         return
       }
       waiting.current = target

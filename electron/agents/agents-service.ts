@@ -22,8 +22,9 @@ import { redactSecretPatterns } from '../redaction-patterns'
 import { isKeyGroupRejectionMessage, modelProbeFailurePrefix, relayQuotaFailureInMessage, type RelayQuotaFailure } from '../relay-quota-failure'
 import { describeRunningTools, offersCodexDesktopRestart, type RunningToolsReport } from '../running-tools'
 import type { RuntimeLogStore } from '../runtime-log'
-import type { CliLaunchResult, RendererMessageTarget, SystemSnapshot, ToolUninstallResult } from '../system-service'
+import type { CliLaunchResult, CliUninstallDetails, RendererMessageTarget, SystemSnapshot, ToolUninstallResult } from '../system-service'
 import type { ToolInstallBoard, ToolInstallRun } from '../tool-install-board'
+import { canVerifyRemainingCli } from '../tool-installation'
 import { uiPageNames } from '../ui-page-names'
 import type { UiAccountLease, UiResult, UiUnsubscribe } from '../ui-bridge/core/common'
 import type { InstallFailureObserver } from '../usage-stats'
@@ -145,17 +146,24 @@ function changeKey(id: AgentToolId): string {
   return configProvider(id) ?? agentTools[id].target.kind
 }
 
-function withoutCli(system: NonNullable<AgentToolFacts['system']>, provider: ActiveProviderId): NonNullable<AgentToolFacts['system']> {
+function withoutCli(system: NonNullable<AgentToolFacts['system']>, provider: ActiveProviderId, detectionFailed = false): NonNullable<AgentToolFacts['system']> {
   return {
     ...system,
     clis: {
       ...system.clis,
       [provider]: {
         installed: false, version: null, path: null, installDirectory: null, latestVersion: null, updateAvailable: false,
+        ...(detectionFailed && { detectionFailed }),
         uninstall: { available: false, reason: null, manualCommand: null },
       },
     },
   }
+}
+
+function describeRemoval(id: AgentToolId, result: CliUninstallDetails): string {
+  const removed = result.removedDirectory ? `已卸载「${result.removedDirectory}」中的 ${agentTools[id].name}` : '已卸载选中的这一份'
+  if (result.remainingUnknown) return `${removed}，未能确认其他安装，请重新检测。`
+  return result.remainingDirectory ? `${removed}，已保留另一份「${result.remainingDirectory}」。` : ''
 }
 
 const accepted: UiResult<AgentsAccepted, never> = { ok: true, data: { accepted: true } }
@@ -307,6 +315,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   let disposed = false
   // 检测串行执行。交给另窗时启动的检测可能晚回来，不能拿它覆盖后来已确认卸掉的那一家。
   const removedDuringScan = new Set<ActiveProviderId>()
+  // 卸载后只看见命令入口，不代表还有第二份程序。普通扫描也不能把它改回「已安装」。
+  const unverifiedAfterRemoval = new Set<ActiveProviderId>()
   const delegated = createDelegatedUninstallChecks(deps.system.cliInstalled, (provider) => {
     removedDuringScan.add(provider)
     if (facts.system) facts = { ...facts, system: withoutCli(facts.system, provider) }
@@ -315,16 +325,16 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     notify(provider, 'problem', `未能确认 ${agentTools[provider].name} 是否已卸载。请查看卸载窗口并重新检测，仍有问题请联系客服。`)
   }, async (provider, directory, isCurrent) => {
     // 选中的目录已经没有了，按名称仍能找到工具，不能把另一份也报成已卸载。
+    unverifiedAfterRemoval.add(provider)
     await refresh(['system'], true)
     if (!isCurrent()) return
     const remaining = facts.system?.clis[provider]?.installDirectory
     const before = describeLocation(directory, deps.homeDirectory, deps.platform)
     const after = remaining && describeLocation(remaining, deps.homeDirectory, deps.platform)
-    if (before && after && before !== after) {
-      notify(provider, 'success', `已卸载「${before}」中的 ${agentTools[provider].name}，已保留另一份「${after}」。`)
-    } else {
-      notify(provider, 'problem', '未能确认其他安装的状态，请重新检测。')
-    }
+    const verified = before && after && before !== after
+    notify(provider, verified ? 'success' : 'problem', describeRemoval(provider, {
+      removedDirectory: before ?? undefined, remainingDirectory: after ?? undefined, remainingUnknown: !verified,
+    }))
   })
 
   /** 首页正在装的这一页也照样显示，两边说的是同一次安装。 */
@@ -411,6 +421,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   async function loadParts(parts: readonly FactPart[], force: boolean): Promise<void> {
     const account = deps.captureAccount()
     await Promise.all(parts.map(async (part) => {
+      // 只有卸载以后才开始的现场检测能确认另一份。上一次检测即使晚回来也不算。
+      const verifying = part === 'system' && force ? new Set(unverifiedAfterRemoval) : null
       let loaded: Partial<AgentToolFacts>
       try {
         loaded = await load(part, force)
@@ -425,6 +437,15 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       if (part === 'config' && loaded.config && deps.platform === 'darwin' && !changing.has('codex')) void inspectMacCodexSettings()
       if (part === 'system' && loaded.system) {
         let system = loaded.system
+        for (const provider of unverifiedAfterRemoval) {
+          const status = system.clis[provider]
+          if (verifying?.has(provider) && status && !status.detectionFailed
+            && (!status.installed || await canVerifyRemainingCli(provider, status, deps.platform))) {
+            unverifiedAfterRemoval.delete(provider)
+          } else {
+            system = withoutCli(system, provider, true)
+          }
+        }
         for (const provider of removedDuringScan) system = withoutCli(system, provider)
         loaded = { system }
       }
@@ -511,7 +532,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   function begin(
     id: AgentToolId,
     task: AgentToolProgress['task'],
-    work: (changed: () => void, signal: AbortSignal) => Promise<void | 'delegated'>,
+    work: (changed: () => void, signal: AbortSignal) => Promise<void | 'delegated' | 'removed'>,
     isCurrent: () => boolean = () => true,
   ): void {
     const { target } = agentTools[id]
@@ -530,13 +551,13 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     publishChange()
     void (async () => {
       let done = false
-      let handedOff = false
+      let outcome: void | 'delegated' | 'removed' = undefined
       let look = null as Promise<void> | null
       let failure: AgentToolFailure | undefined
       try {
-        handedOff = await work(() => { look = lookAfterChange(id) }, controller.signal) === 'delegated'
+        outcome = await work(() => { look = lookAfterChange(id) }, controller.signal)
         done = true
-        if (task !== 'uninstall' && isCurrent()) deps.onInstallFinished?.({ name: agentTools[id].name, task, succeeded: true })
+        if (task !== 'uninstall' && !outcome && isCurrent()) deps.onInstallFinished?.({ name: agentTools[id].name, task, succeeded: true })
       } catch (error) {
         const cancelled = !isCurrent() || isInstallCancelledError(error) || aborts.get(id)?.signal.aborted === true
         // 卡片上写着「原因已写入运行日志」，这里就得真的写进去；日志那一层会脱敏。
@@ -568,7 +589,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       else publishChange()
       try {
         // 另窗卸载这时只开了窗口。现在再扫一遍既看不到结果，还会挡住回到主窗口时的只读检测。
-        if (!handedOff) await (done ? look ?? lookAfterChange(id) : refresh(partsFor(id)))
+        if (outcome === 'removed') await refresh(['system'], true)
+        else if (outcome !== 'delegated') await (done ? look ?? lookAfterChange(id) : refresh(partsFor(id)))
       } finally {
         if (done) tasks.delete(id)
         publishChange()
@@ -654,8 +676,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     }
   }
 
-  /** 装好了、还有一件没做完的事要说，就把那句话交回去。 */
-  async function runInstaller(id: AgentToolId, task: 'install' | 'update', progress: RendererMessageTarget, signal: AbortSignal): Promise<string | undefined> {
+  /** 装好后还有提示时交回那句话。只卸了选中那份、不能继续装时，交回实际卸载结果。 */
+  async function runInstaller(id: AgentToolId, task: 'install' | 'update', progress: RendererMessageTarget, signal: AbortSignal, targetId?: string): Promise<string | ToolUninstallResult | undefined> {
     const { target } = agentTools[id]
     // Mac 上换掉装着的那一份要说明是更新；Windows 上装和更新是同一件事。
     const desktopRequest = task === 'update' && deps.platform === 'darwin' ? [{ update: true, closeRunning: false }] : []
@@ -665,12 +687,13 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         const update = task === 'update' && status ? cliUpdateTarget(target.provider, status) : null
         // 官方安装器装的那份先卸掉，不在它旁边另装一份。
         if (update && status && replacesNativeInstall(target.provider, status)) {
-          const targetId = status.uninstall.targetId
+          if (!targetId || targetId !== status.uninstall.targetId) throw new Error('请重新检测并确认要更新的安装位置。')
           const removed = await deps.operations.run('cli:uninstall', [target.provider, { reinstall: true, targetId }], progress) as ToolUninstallResult
           if (removed.remainingDirectory || removed.remainingUnknown) {
-            throw new Error('已卸载原来那一份，其他安装未改动。请重新检测后再更新。')
+            if (removed.remainingUnknown) unverifiedAfterRemoval.add(target.provider)
+            return removed
           }
-          if (removed.outcome === 'manual-required') throw new Error('现有的版本未能自动移除，本次未更新。请联系客服。')
+          if (removed.outcome !== 'uninstalled') throw new Error('未能确认原来的版本已移除，本次未更新。请重新检测。')
         }
         await deps.operations.run('cli:install', update?.version ? [target.provider, update.version] : [target.provider], progress)
         return
@@ -690,7 +713,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     }
   }
 
-  function startInstall(id: AgentToolId, task: 'install' | 'update'): void {
+  function startInstall(id: AgentToolId, task: 'install' | 'update', targetId?: string): void {
     const account = deps.captureAccount()
     begin(id, task, async (changed, signal) => {
       const { target } = agentTools[id]
@@ -713,8 +736,14 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           aborts.delete(id)
         })
       }
-      const installing = runInstaller(id, task, progress, signal)
+      const installing = runInstaller(id, task, progress, signal, targetId)
       const unfinished = await (checksInHandler ? raceAbort(installing, checking.signal) : installing)
+      if (typeof unfinished === 'object') {
+        // 换装到此结束。另一份有自己的版本和管理入口，不能让上一份的「重试」盖住它。
+        const manual = unfinished.outcome === 'manual-required' ? '还有文件需要处理。' + customerSentence(unfinished.manualHelp.reason, '请联系客服协助处理。') : ''
+        if (account?.isCurrent()) notify(id, unfinished.remainingUnknown || manual ? 'problem' : 'success', describeRemoval(id, unfinished) + manual)
+        return 'removed' as const
+      }
       if (unfinished) {
         notify(id, 'problem', unfinished)
         return
@@ -1394,7 +1423,13 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       if (refreshedAt === null || now() - refreshedAt > factsExpireMs) void refresh(allParts)
       return { ok: true, data: snapshot() }
     },
-    async recheck() {
+    async recheck(input) {
+      const target = input && agentTools[input.toolId].target
+      if (target?.kind === 'cli' && unverifiedAfterRemoval.has(target.provider)) {
+        // 卸载结果不明时只复查安装，不做账号补配，也不重试安装。
+        void refresh(['system'], true)
+        return accepted
+      }
       for (const [id, task] of tasks) {
         if (task.kind !== 'failed') continue
         // 首页那一次由安装结果决定。重新检测仍没装上时，切回该工具还要看到原来的原因。
@@ -1462,12 +1497,18 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         : installingAtHome.has(toolId) ? { cancelled: false, reason: null } : cancelOwnInstall(toolId))
       return outcome.cancelled ? accepted : refused('NOT_CANCELLABLE', customerSentence(outcome.reason, '安装即将完成，无法取消。'))
     },
-    async update({ toolId }) {
+    async update({ toolId, targetId }) {
       if (isBusy(toolId)) return accepted
       const status = detectedStatus(toolId, facts)
       if (status.kind !== 'installed') return refused('NOT_SUPPORTED', `请先安装 ${agentTools[toolId].name}。`)
       if (!status.updateVersion) return refused('NOT_SUPPORTED', '当前已是可用的最新版本。')
-      startInstall(toolId, 'update')
+      const selected = snapshot().tools.find(({ id }) => id === toolId)
+      if (selected?.updateRequiresUninstall
+        ? !targetId || !selected.locationLabel?.trim() || typeof selected.uninstallExternal !== 'boolean' || targetId !== selected.uninstallTargetId
+        : targetId !== undefined) {
+        return refused('READ_FAILED', '请在「AI 智能体」重新检测并确认要更新的安装位置。')
+      }
+      startInstall(toolId, 'update', targetId)
       return accepted
     },
     async reinstall({ toolId }) {
@@ -1498,11 +1539,9 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
           ? deps.operations.run('cli:uninstall', targetId ? [target.provider, { targetId }] : [target.provider], silent)
           : deps.operations.run('desktop:uninstall-codex', [], silent)) as ToolUninstallResult
         needsRestart.delete(toolId)
-        if (!isCurrent()) return
-        const removed = result.removedDirectory ? `已卸载「${result.removedDirectory}」中的 ${agentTools[toolId].name}` : '已卸载选中的这一份'
-        const partial = result.remainingDirectory
-          ? `${removed}，已保留另一份「${result.remainingDirectory}」。`
-          : result.remainingUnknown ? `${removed}，未能确认其他安装，请重新检测。` : ''
+        if (target.kind === 'cli' && result.remainingUnknown) unverifiedAfterRemoval.add(target.provider)
+        const partial = describeRemoval(toolId, result)
+        if (!isCurrent()) return partial ? 'removed' as const : undefined
         if (result.outcome === 'manual-required') {
           const explanation = partial ? '还有文件需要处理。' : `${spaced(toolId)}未能自动卸载：`
           notify(toolId, 'problem', partial + explanation + customerSentence(result.manualHelp.reason, '请联系客服协助处理。'))
@@ -1513,6 +1552,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         } else if (partial) {
           notify(toolId, result.remainingUnknown ? 'problem' : 'success', partial)
         } else notify(toolId, 'success', `${spaced(toolId)}已卸载`)
+        if (partial) return 'removed' as const
       }, isCurrent)
       return accepted
     },

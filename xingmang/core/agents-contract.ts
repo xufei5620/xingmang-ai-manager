@@ -97,6 +97,8 @@ export interface AgentToolSnapshot {
   readonly canOpenLocation: boolean
   readonly canReinstall: boolean
   readonly canUninstall: boolean
+  /** 此次更新（包括重试）必须先让客户确认要移除的那一份。 */
+  readonly updateRequiresUninstall?: true
   /** 这次检测到的命令行安装。确认卸载时原样交回，不收界面传来的路径。 */
   readonly uninstallTargetId?: string
   /** 外部安装须由客户单独确认。 */
@@ -202,11 +204,11 @@ export type AgentsDomainEvent =
 export interface AgentsDomainService {
   /** 手上现有的情况，马上就回；还没检测完的那几个是 `checking`。 */
   getSnapshot(): Promise<UiResult<AgentsSnapshot, AgentsErrorCode>>
-  /** 重新看一遍装没装、有没有新版本。 */
-  recheck(): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  /** 重新看一遍装没装、有没有新版本。针对刚卸载且结果不明的工具，只复查安装。 */
+  recheck(input?: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   install(input: AgentInstallInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   cancelInstall(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
-  update(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  update(input: AgentUninstallInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   reinstall(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /** 只卸程序，工具的配置和历史对话留在本机。 */
   uninstall(input: AgentUninstallInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>

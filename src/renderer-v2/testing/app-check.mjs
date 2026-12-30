@@ -4053,6 +4053,43 @@ test('an English probe failure reads as a plain Chinese sentence on the home row
     await clean(page)
   } finally { await page.close() }
 })
+async function acknowledgeExternalCopy(dialog, label = '改用星芒安装') {
+  await expect(dialog).toContainText('C:\\Fixture')
+  const acknowledgment = dialog.getByRole('checkbox', { name: '这份程序可能是自行安装的，我确认卸载' })
+  await expect(acknowledgment).not.toBeChecked()
+  const confirm = dialog.getByRole('button', { name: label, exact: true })
+  await expect(confirm).toBeDisabled()
+  await acknowledgment.check()
+  await expect(confirm).toBeEnabled()
+}
+
+test('a home uninstall rescans an old snapshot before asking about an external copy', async () => {
+  for (const theme of ['light', 'dark']) {
+    const page = await open('nativeInstall=1&oldUninstallSnapshot=1&remainingUnknown=1&theme=' + theme)
+    try {
+      await page.getByRole('button', { name: 'Claude Code 更多操作', exact: true }).click()
+      await page.evaluate(() => window.v2Test.holdNextScan())
+      await page.getByRole('menuitem', { name: '卸载…', exact: true }).click()
+      const dialog = page.getByRole('dialog', { name: '卸载 Claude Code？', exact: true })
+      await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'scanSystem' && entry.args[0] === true)
+        || Boolean(document.querySelector('dialog[open]')))
+      assert.equal(await dialog.count(), 0)
+      assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'scanSystem' && entry.args[0] === true)
+        .map((entry) => entry.args)), [[true]])
+      await page.evaluate(() => window.v2Test.releaseScan())
+      await dialog.waitFor()
+      await page.screenshot({ path: path.join(artifacts, 'uninstall-external-' + theme + '.png'), animations: 'disabled' })
+      await acknowledgeExternalCopy(dialog, '卸载 Claude Code')
+      const removals = () => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'uninstallCli'))
+      assert.deepEqual(await removals(), [])
+      await dialog.getByRole('button', { name: '卸载 Claude Code', exact: true }).click()
+      await waitForToast(page, '已卸载「C:\\Fixture」中的 Claude Code。尚未确认是否还有其他副本。请重新检测，无需重复卸载。')
+      assert.deepEqual(await removals(), [{ method: 'uninstallCli', args: ['claude', { targetId: 'a'.repeat(64) }] }])
+      await clean(page)
+    } finally { await page.close() }
+  }
+})
+
 // 「安装卸载」页拆掉以后，「重新安装」在首页工具卡片的「…」里（第 10 批，问 2）。
 test('the home 重新安装 does not reinstall over a CLI from an official installer the app cannot replace', async () => {
   const page = await open('nativeCodex=1&nativeInstall=1')
@@ -4078,17 +4115,18 @@ test('the home 重新安装 does not reinstall over a CLI from an official insta
     // 「重新安装」不点名版本：框里写的 1.2.3 必须原样交给主进程，而不是由主进程另挑一版。
     await page.getByRole('button', { name: 'Claude Code 更多操作', exact: true }).click()
     await page.getByTestId('tool-claude-reinstall').click()
+    await acknowledgeExternalCopy(dialog)
     await dialog.getByRole('button', { name: '改用星芒安装', exact: true }).click()
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installCli'))
     assert.deepEqual(await switched(), [
-      { method: 'uninstallCli', args: ['claude', { reinstall: true }] },
+      { method: 'uninstallCli', args: ['claude', { reinstall: true, targetId: 'a'.repeat(64) }] },
       { method: 'installCli', args: ['claude', '1.2.3'] },
     ])
     await clean(page)
   } finally { await page.close() }
 })
 test('switching the official-installer Claude Code to the app asks first, then uninstalls and installs the named version', async () => {
-  const page = await open('cliUpdate=1&nativeInstall=1')
+  const page = await open('cliUpdate=1&nativeInstall=1&oldUninstallSnapshot=1')
   try {
     const row = page.getByTestId('tool-row-claude')
     const update = row.getByTestId('tool-claude-update')
@@ -4098,7 +4136,10 @@ test('switching the official-installer Claude Code to the app asks first, then u
     const dialog = page.getByTestId('managed-switch-confirm')
     await update.click()
     await dialog.getByText('是否改用星芒安装的 Claude Code？', { exact: true }).waitFor()
-    assert.match(await dialog.innerText(), /星芒将先卸载原版本，再安装 2\.0\.0。工具配置、账号数据和历史记录将保留，之后可在星芒中一键更新。/)
+    assert.equal(await page.evaluate(() => window.v2Test.calls.some((entry) => entry.method === 'scanSystem' && entry.args[0] === true)), true)
+    assert.match(await dialog.innerText(), /只卸载下面这一份，确认没有其他副本后再安装 2\.0\.0。/)
+    assert.match(await dialog.innerText(), /工具配置、账号数据和历史记录均会保留。/)
+    await acknowledgeExternalCopy(dialog)
     // 点「取消」什么都不动。
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
     await dialog.waitFor({ state: 'detached' })
@@ -4107,13 +4148,14 @@ test('switching the official-installer Claude Code to the app asks first, then u
     // 再点一次、点「改用星芒安装」：这一行先「正在卸载」，卸完才装，装的正是框里写的那一版。
     await page.evaluate(() => window.v2Test.holdNextUninstall())
     await update.click()
+    await acknowledgeExternalCopy(dialog)
     await dialog.getByRole('button', { name: '改用星芒安装', exact: true }).click()
     await row.getByText('更新到 v2.0.0 · 正在卸载', { exact: true }).waitFor()
     assert.deepEqual((await switched()).map((entry) => entry.method), ['uninstallCli'])
     await page.evaluate(() => window.v2Test.releaseUninstall())
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installCli'))
     assert.deepEqual(await switched(), [
-      { method: 'uninstallCli', args: ['claude', { reinstall: true }] },
+      { method: 'uninstallCli', args: ['claude', { reinstall: true, targetId: 'a'.repeat(64) }] },
       { method: 'installCli', args: ['claude', '2.0.0'] },
     ])
     await row.getByText('v2.0.0', { exact: false }).waitFor()
@@ -4127,6 +4169,7 @@ async function startManagedSwitch(page, { hold = false } = {}) {
   await row.getByTestId('tool-claude-update').waitFor()
   if (hold) await page.evaluate(() => window.v2Test.holdNextUninstall())
   await row.getByTestId('tool-claude-update').click()
+  await acknowledgeExternalCopy(page.getByTestId('managed-switch-confirm'))
   await page.getByTestId('managed-switch-confirm').getByRole('button', { name: '改用星芒安装', exact: true }).click()
   const switched = () => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'uninstallCli' || entry.method === 'installCli'))
   return { row, switched }
@@ -4184,7 +4227,7 @@ test('the uninstall step of a switch to the app cannot be cancelled, and asking 
     await page.evaluate(() => window.v2Test.releaseUninstall())
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installCli'))
     assert.deepEqual(await switched(), [
-      { method: 'uninstallCli', args: ['claude', { reinstall: true }] },
+      { method: 'uninstallCli', args: ['claude', { reinstall: true, targetId: 'a'.repeat(64) }] },
       { method: 'installCli', args: ['claude', '2.0.0'] },
     ])
     await clean(page)
@@ -4233,7 +4276,7 @@ test('a switch goes on to install when the uninstall leaves old version files be
     await page.getByTestId('manual-uninstall-reason').getByText('可能仍有 Claude Code 在运行', { exact: false }).waitFor()
     await row.getByText('v2.0.0', { exact: false }).waitFor()
     assert.deepEqual(await switched(), [
-      { method: 'uninstallCli', args: ['claude', { reinstall: true }] },
+      { method: 'uninstallCli', args: ['claude', { reinstall: true, targetId: 'a'.repeat(64) }] },
       { method: 'installCli', args: ['claude', '2.0.0'] },
     ])
     await clean(page)
@@ -4288,8 +4331,8 @@ test('a switch stops before uninstalling when the uninstall is handed to another
   try {
     const { row, switched } = await startManagedSwitch(handOff)
     await waitForToast(handOff, '已打开卸载窗口，请在该窗口中完成卸载后，返回点击「重新检测」。')
-    assert.deepEqual(await switched(), [{ method: 'uninstallCli', args: ['claude', { reinstall: true }] }])
-    // 官方那份在转交之前已经卸掉了：刷新一次，这一行不再挂着它的「更新」。
+    assert.deepEqual(await switched(), [{ method: 'uninstallCli', args: ['claude', { reinstall: true, targetId: 'a'.repeat(64) }] }])
+    // 转交后重新检测到官方那份已不在了，这一行不再挂着它的「更新」。
     await row.getByRole('button', { name: '安装', exact: true }).waitFor()
     assert.equal(await row.getByTestId('tool-claude-update').count(), 0)
     await clean(handOff)
@@ -4303,6 +4346,7 @@ test('a switch stops before uninstalling when the uninstall is handed to another
     await dialog.getByText('是否改用星芒安装的 Claude Code？', { exact: true }).waitFor()
     await page.context().setOffline(true)
     await page.getByTestId('offline-banner').waitFor()
+    await acknowledgeExternalCopy(dialog)
     await dialog.getByRole('button', { name: '改用星芒安装', exact: true }).click()
     await waitForToast(page, '网络未连接，请在网络恢复后重试。')
     assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'uninstallCli' || entry.method === 'installCli')), [])
@@ -12681,7 +12725,7 @@ test('an uninstall that worked but whose rescan failed closes the dialog and say
     await page.getByRole('menuitem', { name: '卸载…', exact: true }).click()
     await page.evaluate(() => { window.v2Test.fail = 'scanSystem'; window.v2Test.failMessage = '检测未完成，请重试。' })
     await page.getByRole('dialog', { name: '卸载 Grok CLI？', exact: true }).getByRole('button', { name: '卸载 Grok CLI', exact: true }).click()
-    await waitForToast(page, 'Grok CLI 已卸载，但最新状态尚未获取。请重新检测，无需重复卸载。')
+    await waitForToast(page, '已卸载「C:\\Fixture」中的 Grok CLI。首页状态尚未更新。请重新检测，无需重复卸载。')
     await expect(page.getByRole('dialog', { name: '卸载 Grok CLI？', exact: true })).toHaveCount(0)
     assert.equal(await page.getByTestId('operation-error').count(), 0)
     const scanFailure = page.getByTestId('home-scan-error').filter({ hasText: '检测未完成，请重试。' })
@@ -12695,7 +12739,7 @@ test('an uninstall that worked but whose rescan failed closes the dialog and say
   } finally { await page.close() }
 })
 
-// 已知32 只管真卸掉了的：以管理员身份运行时转交给命令窗口的那种还没卸完，检测没读到照旧算没做完。
+// 已知32 只管真卸掉了的：转交后检测没读到，首页报检测失败，不让客户再发一次卸载。
 test('a handed-off uninstall whose rescan failed still reports the failure (known 32)', async () => {
   const page = await open('allInstalled=1&uninstallHandOff=1')
   try {
@@ -12703,7 +12747,12 @@ test('a handed-off uninstall whose rescan failed still reports the failure (know
     await page.getByRole('menuitem', { name: '卸载…', exact: true }).click()
     await page.evaluate(() => { window.v2Test.fail = 'scanSystem'; window.v2Test.failMessage = '检测未完成，请重试。' })
     await page.getByRole('dialog', { name: '卸载 Grok CLI？', exact: true }).getByRole('button', { name: '卸载 Grok CLI', exact: true }).click()
-    await page.getByTestId('operation-error').getByText('检测未完成，请重试。', { exact: true }).waitFor()
+    await page.getByTestId('home-scan-error').filter({ hasText: '检测未完成，请重试。' }).waitFor()
+    await waitForToast(page, '已打开卸载窗口，请在该窗口中完成卸载后，返回点击「重新检测」。')
+    assert.equal(await page.getByTestId('operation-error').count(), 0)
+    assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'uninstallCli')), [
+      { method: 'uninstallCli', args: ['grok', { targetId: 'b'.repeat(64) }] },
+    ])
     await assertNoToast(page, 'Grok CLI 已卸载，但最新状态尚未获取。请重新检测，无需重复卸载。')
     await page.evaluate(() => { window.v2Test.fail = ''; window.v2Test.failMessage = '' })
     await clean(page)

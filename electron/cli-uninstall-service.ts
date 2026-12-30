@@ -48,7 +48,7 @@ import { localPathPresentSync } from './safe-local-data'
 import { redactHomeDirectory } from './startup-log'
 import type { CliLeftoverCleanupResult, CliUninstallDetails, CliUninstallOptions, ToolStatus, ToolUninstallResult } from './system-service'
 import { buildDarwinTrustedVerificationRunner, type ServiceContext } from './system-service-context'
-import { type CliInstallation, cliUninstallCapability, findNpmExecutable } from './tool-installation'
+import { canVerifyRemainingCli, type CliInstallation, cliUninstallCapability, findNpmExecutable } from './tool-installation'
 import { uiPageNames } from './ui-page-names'
 import {
   captureUninstallLeftovers,
@@ -294,6 +294,7 @@ export interface CliUninstallServiceDependencies {
     npmExecutable?: string | null,
     npmGlobalRoot?: string | null,
     executablePath?: string | null,
+    options?: { readOnly?: boolean },
   ) => Promise<{ status: ToolStatus; installation: CliInstallation | null }>
   invalidateCliUpdateCache: (provider: ProviderId) => void
   /** 卸了 Codex 以后，核型号名单时要重新找它在哪。 */
@@ -604,7 +605,9 @@ export function createCliUninstallService(context: ServiceContext, dependencies:
       // One confirmation covers one installation. A second probe is evidence
       // for the result only, never permission to uninstall the next match.
       invalidateCliUpdateCache(provider)
-      const next = await inspectCliTool(provider, npmPath, npmGlobalRoot).catch(() => null)
+      const next = await (platform === 'win32'
+        ? inspectCliTool(provider, npmPath, npmGlobalRoot, undefined, { readOnly: true })
+        : inspectCliTool(provider, npmPath, npmGlobalRoot)).catch(() => null)
       const details: CliUninstallDetails = {}
       if (!next || next.status.detectionFailed || next.status.installed) {
         const home = providerRoots.userHome
@@ -614,7 +617,11 @@ export function createCliUninstallService(context: ServiceContext, dependencies:
           if (remaining === installation.installDirectory || sameLocalPathIdentity(remaining, installation.installDirectory)) {
             throw new Error(`仍检测到同一份 ${cliCatalog[provider].name}，卸载未完成。请重新检测。`)
           }
-          details.remainingDirectory = uninstallDirectoryLabel(remaining, home, platform)
+          if (platform === 'win32' && !await canVerifyRemainingCli(provider, next.status, platform, next.installation)) {
+            details.remainingUnknown = true
+          } else {
+            details.remainingDirectory = uninstallDirectoryLabel(remaining, home, platform)
+          }
         } else {
           details.remainingUnknown = true
         }

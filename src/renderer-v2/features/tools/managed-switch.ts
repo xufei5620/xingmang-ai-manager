@@ -23,13 +23,10 @@ export interface ManagedSwitchConfirmation extends UninstallPrompt {
   okLabel: string
 }
 
-/** 旧快照没有可核对的目标，保留原来的确认文字。 */
-export function managedSwitchConfirmation(version: string, target?: UninstallTarget): ManagedSwitchConfirmation {
+export function managedSwitchConfirmation(version: string, target: UninstallTarget): ManagedSwitchConfirmation {
   return {
     title: '是否改用星芒安装的 Claude Code？',
-    ...(target ? uninstallPrompt(target, version) : {
-      body: `本机的 Claude Code 由官方安装器安装，星芒无法直接更新。点击「改用星芒安装」后，星芒将先卸载原版本，再安装 ${version}。工具配置、账号数据和历史记录将保留，之后可在星芒中一键更新。`,
-    }),
+    ...uninstallPrompt(target, version),
     okLabel: '改用星芒安装',
   }
 }

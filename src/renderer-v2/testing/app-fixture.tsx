@@ -721,6 +721,14 @@ const methods = {
     }
     if (query.has('desktopEvent')) window.v2Test.emit('onCodexDesktopStatus', { status: { ...system.desktopApps.codex, appVersion: '9.9.9' } })
     const result = structuredClone(system)
+    // 升级前的快照不知道要卸哪一份。只有真正重新检测后才能拿到位置和标识。
+    if (!query.has('oldUninstallSnapshot') || _force) {
+      for (const [id, cli] of Object.entries(result.clis)) {
+        if (!cli.installed || !cli.uninstall.available) continue
+        cli.uninstall = { ...cli.uninstall, targetId: (id === 'claude' ? 'a' : 'b').repeat(64),
+          displayDirectory: 'C:\\Fixture', external: cli.installSource === 'native' }
+      }
+    }
     if (startupScan) await startupScan
     else if (holdScan) { holdScan = false; await new Promise<void>((resolve) => { releaseScan = resolve }) }
     return result
@@ -996,7 +1004,9 @@ const methods = {
     }
     const previousVersion = system.clis[provider].version
     system.clis[provider] = { ...system.clis[provider], installed: false, version: null, path: null, installDirectory: null, installSource: undefined }
-    // 管理员模式下的第二轮：官方安装器那份已经卸掉，剩下的交给普通窗口去卸，等客户在那边卸完。
+    if (query.has('remainingUnknown')) return { outcome: 'uninstalled' as const, previousVersion,
+      removedDirectory: 'C:\\Fixture', remainingDirectory: 'D:\\Unverified', remainingUnknown: true }
+    // 管理员模式下交给普通窗口去卸，随后重新检测时这份已不在了。
     if (query.has('uninstallHandOff')) return { outcome: 'delegated' as const, previousVersion }
     // 程序已经卸掉，只剩几个旧版本文件删不掉（Claude Code 还开着）。
     if (query.has('uninstallLeftovers')) {

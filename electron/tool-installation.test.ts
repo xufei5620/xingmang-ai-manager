@@ -8,6 +8,7 @@ import { disposeStagedDarwinCliRecords } from './darwin-cli-staging'
 import { DarwinCliProvenanceError } from './macos-code-signing'
 import type { DarwinCodexStandaloneSelection } from './macos-codex'
 import {
+  canVerifyRemainingCli,
   classifyCliInstallDisplaySource,
   cliLaunchArgv,
   createNpmGlobalRootLookup,
@@ -174,6 +175,24 @@ afterEach(async () => {
 })
 
 describe('CLI installation resolution', () => {
+  it('rechecks a Windows CLI from a full scan even when only the status survived the uninstall window', async () => {
+    const prefix = temporaryDirectory()
+    const command = write(path.join(prefix, 'codex.cmd'), '@node "%~dp0node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n')
+    const directory = npmPackage(prefix, '@openai/codex', 'codex')
+    const status = {
+      installed: true, installSource: 'npm' as const, path: command, installDirectory: directory, version: '1.2.3',
+    }
+    await expect(canVerifyRemainingCli('codex', status, 'win32')).resolves.toBe(true)
+    await expect(canVerifyRemainingCli('codex', { ...status, version: '1.2.4' }, 'win32')).resolves.toBe(false)
+    await expect(canVerifyRemainingCli('codex', { ...status, path: null }, 'win32')).resolves.toBe(false)
+    await expect(canVerifyRemainingCli('codex', { ...status, detectionFailed: true }, 'win32')).resolves.toBe(false)
+    await expect(canVerifyRemainingCli('codex', {
+      ...status, installSource: 'path', installDirectory: prefix, version: null,
+    }, 'win32')).resolves.toBe(false)
+    fs.unlinkSync(path.join(directory, 'bin', 'codex.js'))
+    await expect(canVerifyRemainingCli('codex', status, 'win32')).resolves.toBe(false)
+  })
+
   it('only enables automatic npm uninstall for the managed prefix', () => {
     const installation = {
       commandPath: 'C:\\Users\\tester\\AppData\\Roaming\\npm\\codex.cmd',

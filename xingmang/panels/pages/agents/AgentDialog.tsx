@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react'
 import { classNames } from '../../ui/class-names'
 import { Button, IconButton } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
+import { SettingsSubdialog } from '../settings/SettingsSubdialog'
 import { ChoiceButton, DeepSeekAlternative, ProgressBar } from './AgentParts'
-import { agentChatProvider, deepSeekDesktopNotice, describeProgress, describeStatus, installLabel, installSpaceHint, installStepsFor, isBusy, requiresManualInstall, sameUninstallTarget, spaceAfter } from './agents-state'
+import { agentChatProvider, deepSeekDesktopNotice, describeProgress, describeStatus, installLabel, installSpaceHint, installStepsFor, isBusy, requiresManualInstall, sameUninstallTarget, sameUpdateTarget, spaceAfter, updateTargetId } from './agents-state'
 import type { AgentProgress, AgentsPageProps, AgentSourceId, AgentTool, MoreTool } from './types'
 
 interface AgentDialogProps extends AgentsPageProps {
@@ -139,6 +140,68 @@ function InstalledDetails({ tool, title, ...props }: AgentDialogProps & { tool: 
   )
 }
 
+type UpdateActions = Pick<AgentsPageProps, 'onRetry' | 'onUpdate' | 'onRecheck'>
+
+function ConfirmUpdate({ tool, actions, close }: { tool: AgentTool; actions: UpdateActions; close(): void }) {
+  const [accepted, setAccepted] = useState(false)
+  const targetId = updateTargetId(tool)
+
+  function confirm() {
+    if (!accepted || !targetId) return
+    close()
+    actions.onUpdate(tool.id, targetId)
+  }
+
+  return (
+    <SettingsSubdialog
+      label={`更新 ${tool.name}`}
+      className="small"
+      width={480}
+      top={210}
+      onClose={close}
+      footer={<>
+        <Button data-autofocus onClick={close}>取消</Button>
+        {!targetId && <Button onClick={() => { close(); actions.onRecheck(tool.id) }}>重新检测</Button>}
+        <Button variant="danger" disabled={!accepted || !targetId} onClick={confirm}>卸载并更新</Button>
+      </>}
+    >
+      <h2>更新 {tool.name}</h2>
+      <p className="settings-lead">更新前需要先卸载当前安装的这一份。{tool.uninstallExternal && '这里可能有外部安装，请核对位置。'}</p>
+      {targetId ? (
+        <>
+          <p>安装位置</p>
+          <p className="settings-lead"><code style={{ overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }}>{tool.locationLabel}</code></p>
+          <label><input type="checkbox" style={{ outline: 'revert' }} checked={accepted} onChange={(event) => setAccepted(event.currentTarget.checked)} /> 我确认卸载这一份并安装新版本</label>
+        </>
+      ) : <p role="alert">无法确认安装位置，请重新检测后再试。</p>}
+    </SettingsSubdialog>
+  )
+}
+
+/** 卡片和管理弹窗共用确认流程。取消、换目标或切回普通更新都会卸下弹窗，勾选不沿用。 */
+export function UpdateOrRetryButton({ tool, actions, ...button }: {
+  tool: AgentTool | MoreTool
+  actions: UpdateActions
+} & Omit<ComponentProps<typeof Button>, 'onClick'>) {
+  const [selected, setSelected] = useState<AgentTool>()
+  const confirming = selected && 'sources' in tool && sameUpdateTarget(selected, tool)
+  useEffect(() => {
+    if (selected && !confirming) setSelected(undefined)
+  }, [selected, confirming])
+
+  function request() {
+    const { status } = tool
+    if ('sources' in tool && tool.updateRequiresUninstall && !(status.kind === 'failed' && status.needsAccount)) setSelected(tool)
+    else if (status.kind === 'failed') actions.onRetry(tool.id)
+    else actions.onUpdate(tool.id)
+  }
+
+  return <>
+    <Button {...button} onClick={request} />
+    {confirming && <ConfirmUpdate tool={selected} actions={actions} close={() => setSelected(undefined)} />}
+  </>
+}
+
 function ConfirmUninstall({ title, tool, onCancel, onConfirm }: { title: string; tool: AgentTool; onCancel(): void; onConfirm(): void }) {
   const box = useRef<HTMLDivElement>(null)
   const [accepted, setAccepted] = useState(false)
@@ -235,7 +298,7 @@ export function AgentDialog(props: AgentDialogProps) {
     switch (status.kind) {
       case 'checking': return null
       case 'unknown': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" /><Button variant="primary" onClick={() => props.onRecheck(tool.id)}>重新检测</Button></>
-      case 'failed': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" />{status.installed && launchButtons}{status.retryLabel && <Button variant="primary" onClick={() => props.onRetry(tool.id)}>{status.retryLabel}</Button>}{status.restartLabel && props.onRestartComputer && <Button variant="primary" onClick={props.onRestartComputer}>{status.restartLabel}</Button>}</>
+      case 'failed': return <><Button variant="quiet" onClick={() => props.onSupport(tool.id)}>联系客服</Button><span className="xm-spacer" />{status.installed && launchButtons}{status.retryLabel && <UpdateOrRetryButton tool={tool} actions={props} variant="primary">{status.retryLabel}</UpdateOrRetryButton>}{status.restartLabel && props.onRestartComputer && <Button variant="primary" onClick={props.onRestartComputer}>{status.restartLabel}</Button>}</>
       case 'not-installed': return requiresManualInstall(tool.id)
         ? <><Button variant="quiet" onClick={close}>取消</Button><Button variant="primary" onClick={() => props.onRecheck(tool.id)}>重新检测</Button></>
         : <><span className="xm-spacer" /><Button variant="primary" onClick={install}><Icon name="download" size={16} />{installLabel(status)}</Button></>
@@ -244,7 +307,7 @@ export function AgentDialog(props: AgentDialogProps) {
           {!confirming && managed?.canUninstall && <Button variant="quiet" className="agents-uninstall-button" onClick={() => setSelected(managed)}>卸载</Button>}
           {!confirming && managed?.canReinstall && <Button variant="quiet" onClick={() => props.onReinstall(tool.id)}>重新安装</Button>}
           <span className="xm-spacer" />
-          {status.updateVersion && <Button onClick={() => props.onUpdate(tool.id)}>更新</Button>}
+          {status.updateVersion && <UpdateOrRetryButton tool={tool} actions={props}>更新</UpdateOrRetryButton>}
           {launchButtons}
         </>
       )

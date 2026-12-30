@@ -41,10 +41,30 @@ export function isBusy(status: AgentStatus): status is Extract<AgentStatus, { ki
 }
 
 /** 后台检测会刷新同一张卡片，不能把对上一份安装的确认沿用到新的一份。 */
-export function sameUninstallTarget(selected: AgentTool, current: AgentTool): boolean {
-  return current.status.kind === 'installed' && current.canUninstall === true && !current.desktopUnsupported
-    && selected.id === current.id && selected.uninstallTargetId === current.uninstallTargetId
+function sameInstallation(selected: AgentTool, current: AgentTool): boolean {
+  return !current.desktopUnsupported && selected.id === current.id && selected.uninstallTargetId === current.uninstallTargetId
     && selected.uninstallExternal === current.uninstallExternal && selected.locationLabel === current.locationLabel
+}
+
+export function sameUninstallTarget(selected: AgentTool, current: AgentTool): boolean {
+  return current.status.kind === 'installed' && current.canUninstall === true && sameInstallation(selected, current)
+}
+
+/** 更新失败时不能单独卸载，但重试仍可能需要先卸。同一张卡上切回普通更新时也要撤销确认。 */
+export function sameUpdateTarget(selected: AgentTool, current: AgentTool): boolean {
+  if (!selected.updateRequiresUninstall || !current.updateRequiresUninstall || !sameInstallation(selected, current)) return false
+  const { status } = current
+  if (status.kind === 'installed' && selected.status.kind === 'installed') {
+    return !!status.updateVersion && status.updateVersion === selected.status.updateVersion && status.version === selected.status.version
+  }
+  return status.kind === 'failed' && selected.status.kind === 'failed' && !status.needsAccount
+    && !!status.retryLabel && status.retryLabel === selected.status.retryLabel && status.installed === selected.status.installed
+}
+
+export function updateTargetId(tool: AgentTool): string | undefined {
+  const { locationLabel, uninstallTargetId, uninstallExternal } = tool
+  return tool.updateRequiresUninstall && locationLabel?.trim() && typeof uninstallExternal === 'boolean'
+    && uninstallTargetId && /^[0-9a-f]{64}$/.test(uninstallTargetId) ? uninstallTargetId : undefined
 }
 
 function withPercent(text: string, percent: number | null): string {
@@ -130,6 +150,6 @@ export function requiresManualInstall(id: string): boolean {
 
 /** DeepSeek 桌面端是候选版，只有客户单独点它才装。未检测出来、更新失败但原版还在的也不批量装。 */
 export function missingToolIds(tools: ReadonlyArray<AgentTool>): ReadonlyArray<string> {
-  return tools.filter(({ id, status }) => id !== 'deepseek-desktop' && !requiresManualInstall(id)
+  return tools.filter(({ id, status, updateRequiresUninstall }) => !updateRequiresUninstall && id !== 'deepseek-desktop' && !requiresManualInstall(id)
     && (status.kind === 'not-installed' || (status.kind === 'failed' && !status.installed))).map(({ id }) => id)
 }

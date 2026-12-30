@@ -39,6 +39,30 @@ describe('agents domain input', () => {
     }))
   })
 
+  it('accepts the selected installation only on a Claude replacement update', () => {
+    const targetId = 'abcdef01'.repeat(8)
+    const request = { toolId: 'claude', targetId }
+    expect(methods.update.input(request)).toEqual(request)
+    for (const toolId of AGENT_TOOL_IDS) {
+      if (toolId !== 'claude') expect(() => methods.update.input({ toolId, targetId })).toThrow()
+    }
+    for (const invalid of [null, undefined, [targetId], true, 1, targetId.slice(1), targetId.toUpperCase(), targetId + '\n']) {
+      expect(() => methods.update.input({ ...request, targetId: invalid })).toThrow()
+    }
+    for (const extra of [{ reinstall: true }, { path: 'D:\\cli' }, { external: false }]) {
+      expect(() => methods.update.input({ ...request, ...extra })).toThrow()
+    }
+  })
+
+  it('accepts the clicked tool or the existing empty request for a recheck, never an installation target', () => {
+    const { input } = methods.recheck
+    expect(input(undefined)).toBeUndefined()
+    expect(input({ toolId: 'claude' })).toEqual({ toolId: 'claude' })
+    for (const invalid of [null, {}, { toolId: 'unknown' }, { toolId: 'claude', targetId: 'a'.repeat(64) }, { path: '/opt' }]) {
+      expect(() => input(invalid)).toThrow()
+    }
+  })
+
   it('only accepts a conversation id for opening a matching native tool', () => {
     for (const toolId of AGENT_TOOL_IDS) {
       const request = { toolId, conversationId: 'talk-123' }

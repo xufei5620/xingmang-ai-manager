@@ -2,7 +2,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { cliCatalog, type ProviderId } from './catalog'
-import { readBoundedUtf8FileSync } from './bounded-file'
+import { readBoundedFileSize, readBoundedUtf8FileSync } from './bounded-file'
+import { findMissingCliNativePackage } from './cli-native-package'
 import { isCodexDesktopExecutable } from './codex-desktop'
 import { releaseStagedDarwinCli } from './darwin-cli-staging'
 import { verifyDarwinClaudeNativeExecutable } from './macos-claude'
@@ -33,10 +34,12 @@ import {
 } from './npm-user-prefix'
 import { sameLocalPathIdentity } from './path-identity'
 import { localPathPresentSync } from './safe-local-data'
+import type { ToolStatus } from './system-service'
 import { stageVerifiedNativeCli } from './trusted-native-cli'
 import { uiPageNames } from './ui-page-names'
 import { isNewerVersion } from './versions'
 import { isSafeWindowsNpmUninstallTarget, powerShellLiteral, type WindowsCliExecutionMode } from './windows-elevation'
+import { inspectWindowsExecutableMachine } from './windows-processor'
 
 export type CliInstallSource = 'npm' | 'native'
 
@@ -803,6 +806,44 @@ function codexNativePackageBinPath(packageRoot: string): string | null {
     return realCandidate
   } catch {
     return null
+  }
+}
+
+// 卸载后只读复核，不能为了证明另一份能用就运行它。PATH 上的脚本可能只转发到刚卸掉
+// 的那一份，扫描也可能把它配给别处的全局包。只有同一前缀下能独立解析的程序才算数。
+export async function canVerifyRemainingCli(
+  provider: ProviderId,
+  status: ToolStatus,
+  platform: NodeJS.Platform,
+  installation?: CliInstallation | null,
+): Promise<boolean> {
+  if (!status.installed || status.detectionFailed || status.unrecognizedInstall) return false
+  if (platform !== 'win32') return true
+  // 只读扫描不把启动路径放进状态。另窗卸载后客户点「重新检测」时则只有完整扫描的状态。
+  const commandPath = installation?.commandPath ?? status.path
+  const directory = status.installDirectory
+  if (!commandPath || !directory || (installation && installation.installDirectory !== directory)) return false
+  const { packageName, command } = cliCatalog[provider]
+  try {
+    const prefix = path.dirname(commandPath)
+    if (path.parse(commandPath).name.toLowerCase() !== command) return false
+    if (!await readBoundedFileSize(commandPath, '命令入口')) return false
+    if ((installation?.source ?? status.installSource) !== 'npm') {
+      return sameLocalPathIdentity(prefix, directory)
+        && await inspectWindowsExecutableMachine(commandPath) !== null
+    }
+    if (installation && (installation.packageRoot !== directory || !installation.npmPrefix
+      || !sameLocalPathIdentity(prefix, installation.npmPrefix))) return false
+    if (!sameLocalPathIdentity(directory, packagePath(path.join(prefix, 'node_modules'), packageName))) return false
+    const manifest = readManifest(directory)
+    if (manifest?.name !== packageName || (status.version && manifest.version !== status.version)) return false
+    const native = provider === 'codex' ? codexNativePackageBinPath(directory) : null
+    const bin = native ?? packageBinPath(directory, provider)
+    if (!bin || !await readBoundedFileSize(bin, '工具主程序')) return false
+    if (path.extname(bin).toLowerCase() === '.exe') return await inspectWindowsExecutableMachine(bin) !== null
+    return await findMissingCliNativePackage(directory, packageName, 'win32') === null
+  } catch {
+    return false
   }
 }
 

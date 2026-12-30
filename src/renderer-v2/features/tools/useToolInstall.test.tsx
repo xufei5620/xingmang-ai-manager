@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import type { CliStatus, ToolUninstallResult } from '../../../../electron/ipc-contract'
+import { createLatestRequest } from '../../latest-request'
 import { Confirm } from '../../ui'
 import type { PendingConfirmation, ToolsApi } from '../app/runtime-context'
 import { managedSwitchConfirmation } from './managed-switch'
@@ -13,8 +14,11 @@ const removed = { outcome: 'uninstalled', previousVersion: '1.0.0', removedDirec
 
 function fixture(result: ToolUninstallResult, external = true) {
   const capability: CliStatus['uninstall'] = { available: true, reason: null, manualCommand: null, external, targetId, displayDirectory: removedDirectory }
-  const cli = { installed: true, installSource: 'native', uninstall: capability, installDirectory: 'C:\\Users\\private-name\\.local\\bin' }
+  const cli = { installed: true, installSource: 'native', uninstall: capability, installDirectory: 'C:\\Users\\private-name\\.local\\bin',
+    path: 'C:\\Users\\private-name\\.local\\bin\\claude.exe', version: '1.0.0' }
   const uninstall = vi.fn<ToolsApi['uninstall']>().mockResolvedValue(result)
+  const read = vi.fn()
+  const accountEpoch = createLatestRequest()
   const install = vi.fn()
   const show = vi.fn()
   const refresh = vi.fn().mockResolvedValue(undefined)
@@ -29,7 +33,7 @@ function fixture(result: ToolUninstallResult, external = true) {
       },
       run: async (_id: string, _label: string, work: (report: () => void) => Promise<void>) => { await work(() => undefined); return true },
     },
-    toolsApi: { uninstall, install }, toast: { show }, refreshRecent: vi.fn(),
+    toolsApi: { uninstall, install, read }, toast: { show }, refreshRecent: vi.fn(), accountEpoch,
     session: { authenticated: false }, mounted: { current: true }, offlineNow: { current: false },
     setConfirmation: (value: PendingConfirmation) => { confirmation = value },
   } as unknown as Parameters<typeof useToolInstall>[0]
@@ -41,7 +45,25 @@ function fixture(result: ToolUninstallResult, external = true) {
     return null
   }
   return {
-    capability, uninstall, install, show, refresh,
+    capability, uninstall, install, show, refresh, read, accountEpoch,
+    oldSnapshot(patch: Partial<CliStatus> = {}) {
+      const fresh = { ...cli, uninstall: { ...capability }, ...patch }
+      delete capability.targetId
+      delete capability.external
+      delete capability.displayDirectory
+      read.mockResolvedValue({ snapshot: { system: { clis: { claude: fresh } } }, failures: [] })
+    },
+    async rescan(then?: (actions: ReturnType<typeof useToolInstall>) => void) {
+      renderToStaticMarkup(<Probe switchInstall={false} />)
+      const scanning = actions.requestUninstall('claude')
+      then?.(actions)
+      await scanning
+      return confirmation
+    },
+    rescanForSwitch() {
+      renderToStaticMarkup(<Probe switchInstall />)
+      return { prompt: actions.managedSwitch, switching }
+    },
     request(id: 'claude' | 'codexDesktop' = 'claude') {
       renderToStaticMarkup(<Probe switchInstall={false} />)
       actions.requestUninstall(id)
@@ -97,14 +119,61 @@ describe('uninstalling a single confirmed copy', () => {
     expect(harness.show).toHaveBeenCalledWith(expect.stringContaining('重新检测'), 'warn')
   })
 
-  it('accepts an old snapshot without selection metadata', async () => {
-    const harness = fixture({ outcome: 'uninstalled', previousVersion: '1.0.0' })
-    delete harness.capability.targetId
-    delete harness.capability.external
-    delete harness.capability.displayDirectory
-    await harness.request().work()
-    expect(harness.uninstall.mock.calls).toEqual([['claude']])
-    expect(harness.show).toHaveBeenCalledWith('Claude Code 已卸载，配置已保留', 'ok')
+  it('rescans an old snapshot and requires a new opt-in before handing off the exact copy', async () => {
+    const harness = fixture({ outcome: 'delegated', previousVersion: '1.0.0' })
+    harness.oldSnapshot()
+    const pending = await harness.rescan()
+    expect(harness.read.mock.calls).toEqual([[true]])
+    expect(harness.uninstall).not.toHaveBeenCalled()
+    const html = renderToStaticMarkup(<Confirm {...pending} okLabel={pending.label} onOk={() => undefined} />)
+    expect(html).toContain(removedDirectory)
+    expect(html).not.toContain('private-name')
+    expect(html).toContain('type="checkbox"')
+    expect(html).not.toContain('checked=""')
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*><span>卸载 Claude Code/)
+    await pending.work()
+    expect(harness.uninstall.mock.calls).toEqual([['claude', { targetId }]])
+    expect(harness.show.mock.calls).toEqual([[expect.stringContaining('卸载窗口'), 'neutral']])
+  })
+
+  it.each([
+    { installed: false }, { detectionFailed: true }, { installDirectory: remainingDirectory },
+    { path: 'D:\\Tools\\claude.exe' }, { version: '1.0.1' },
+    { uninstall: { available: false, manualCommand: null, reason: null, external: false, targetId } },
+    { uninstall: { available: true, manualCommand: null, reason: null, external: true, targetId: 'bad' } },
+    { uninstall: { available: true, manualCommand: null, reason: null } },
+    { uninstall: { available: true, manualCommand: null, reason: null, targetId, displayDirectory: removedDirectory } },
+  ])('does not ask to remove an unknown or changed copy after a rescan: %o', async (patch) => {
+    const harness = fixture(removed)
+    harness.oldSnapshot(patch)
+    expect(await harness.rescan()).toBeUndefined()
+    expect(harness.read.mock.calls).toEqual([[true]])
+    expect(harness.uninstall).not.toHaveBeenCalled()
+    expect(harness.show).toHaveBeenCalledWith(expect.stringContaining('重新检测'), 'warn')
+  })
+
+  it('does not replace a newer confirmation with an older scan result', async () => {
+    const harness = fixture(removed)
+    harness.oldSnapshot()
+    const pending = await harness.rescan((actions) => actions.requestRevert('claude', '1.0.0'))
+    expect(pending.title).toBe('退回 v1.0.0？')
+    expect(harness.uninstall).not.toHaveBeenCalled()
+    expect(harness.show).not.toHaveBeenCalled()
+  })
+
+  it('stops on a failed scan or a change of account while locating an old copy', async () => {
+    const failed = fixture(removed)
+    failed.oldSnapshot()
+    failed.read.mockRejectedValue(new Error('检测失败'))
+    expect(await failed.rescan()).toBeUndefined()
+    expect(failed.show).toHaveBeenCalledWith(expect.stringContaining('重新检测'), 'warn')
+    expect(failed.uninstall).not.toHaveBeenCalled()
+    const stale = fixture(removed)
+    stale.oldSnapshot()
+    const pending = stale.rescan(() => stale.accountEpoch.invalidate())
+    expect(await pending).toBeUndefined()
+    expect(stale.show).not.toHaveBeenCalled()
+    expect(stale.uninstall).not.toHaveBeenCalled()
   })
 
   it('warns about an unknown remaining copy without retrying a completed removal', async () => {
@@ -158,6 +227,27 @@ describe('uninstalling a single confirmed copy', () => {
 })
 
 describe('switching to a managed installation', () => {
+  it('stops a switch when a forced rescan no longer finds the original native installation', async () => {
+    const harness = fixture(removed)
+    harness.oldSnapshot({ installSource: 'npm' })
+    const { prompt, switching } = harness.rescanForSwitch()
+    expect(harness.read.mock.calls).toEqual([[true]])
+    expect(prompt).toBeNull()
+    expect(await switching).toBe('skipped')
+    expect(harness.show).toHaveBeenCalledWith(expect.stringContaining('重新检测'), 'warn')
+    expect(harness.uninstall).not.toHaveBeenCalled()
+    expect(harness.install).not.toHaveBeenCalled()
+  })
+
+  it('does not install a replacement when the confirmed installation has disappeared', async () => {
+    const harness = fixture({ outcome: 'not-installed', previousVersion: null })
+    const { prompt, switching } = harness.switchInstall()
+    prompt.answer(true)
+    expect(await switching).toBe('skipped')
+    expect(harness.install).not.toHaveBeenCalled()
+    expect(harness.show).toHaveBeenCalledWith(expect.stringContaining('重新检测'), 'warn')
+  })
+
   it('names the original folder and asks before touching an external copy', async () => {
     const harness = fixture(removed)
     const { prompt, switching, props } = harness.switchInstall()

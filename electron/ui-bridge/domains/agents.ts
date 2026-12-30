@@ -25,12 +25,21 @@ function toolInput(value: unknown): { toolId: AgentToolId } {
 
 const toolAction = { log: 'normal', input: toolInput } as const
 
+function uninstallInput(value: unknown) {
+  const input = requirePlainObject(value, ['toolId', 'targetId'], '卸载请求')
+  const toolId = requireToolId(input.toolId)
+  if (!('targetId' in input)) return { toolId }
+  const { targetId } = input
+  if (typeof targetId !== 'string' || !/^[0-9a-f]{64}$/.test(targetId)) fail('卸载目标无效，请重新检测')
+  return { toolId, targetId }
+}
+
 export const agentsDomain = defineUiDomain<AgentsDomainService>()({
   id: 'agents',
   events: 'account',
   methods: {
     getSnapshot: { log: 'quiet-success', input: 'none' },
-    recheck: { log: 'normal', input: 'none' },
+    recheck: { log: 'normal', input: value => value === undefined ? undefined : toolInput(value) },
     switchImageSkillAccount: { log: 'normal', input: 'none' },
     install: {
       log: 'normal',
@@ -43,19 +52,16 @@ export const agentsDomain = defineUiDomain<AgentsDomainService>()({
       },
     },
     cancelInstall: toolAction,
-    update: toolAction,
-    reinstall: toolAction,
-    uninstall: {
+    update: {
       log: 'normal',
       input(value) {
-        const input = requirePlainObject(value, ['toolId', 'targetId'], '卸载请求')
-        const toolId = requireToolId(input.toolId)
-        if (!('targetId' in input)) return { toolId }
-        const { targetId } = input
-        if (typeof targetId !== 'string' || !/^[0-9a-f]{64}$/.test(targetId)) fail('卸载目标无效，请重新检测')
-        return { toolId, targetId }
+        const input = uninstallInput(value)
+        if (input.targetId && input.toolId !== 'claude') fail('该工具更新时不需要卸载')
+        return input
       },
     },
+    reinstall: toolAction,
+    uninstall: { log: 'normal', input: uninstallInput },
     launch: {
       log: 'normal',
       input(value) {
