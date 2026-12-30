@@ -369,7 +369,8 @@ export function CanvasHostPage({ domains, accountScope, signedIn, platform, open
       submitting={state.submitting}
       modelProblem={signedIn && state.overview?.folderReady && state.optionsFailure ? {
         videoOnly: state.optionsFailure === 'video', needsPreparation: state.optionsFailure === 'prepare',
-        groupsIncomplete: state.options.imageGroupsIncomplete || state.options.videoGroupsIncomplete,
+        // 断网时视频那半是跟着一起没读到的，不算「缺一组」，要提醒看网络。
+        groupsIncomplete: state.optionsFailure === 'video' ? state.options.videoGroupsIncomplete : state.options.imageGroupsIncomplete,
         loading: state.readingOptions, onReload: controller.retryOptions,
       } : undefined}
       boardId={state.board?.projectId ?? state.board?.key}

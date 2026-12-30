@@ -2591,6 +2591,7 @@ export default function register({ check, open, visit }) {
   check('the video page that could not read its models names the way back, and that way works', async (page) => {
     await openVideoHost(page, { modelsUnread: true })
     try {
+      await page.locator('.canvas-model-problem').getByText('没有读到模型，请检查网络后再试。').waitFor()
       await videoSection(page).click()
       await page.locator('.canvas-nothing').getByText('没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。').waitFor()
       assert.equal(await page.locator('.canvas-prompt').count(), 0)

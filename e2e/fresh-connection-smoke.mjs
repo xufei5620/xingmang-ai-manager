@@ -109,8 +109,10 @@ async function main() {
         received.length = 0
         await warmUp(call, origin)
         await (await call(origin + '/chat', { ...post('paid'), redirect })).text()
-        await assert.rejects(call(origin + '/drop', { ...post('paid'), redirect }))
-        assert.deepEqual([count('/chat'), count('/drop')], [1, 1], redirect)
+        let refusal
+        await assert.rejects(call(origin + '/drop', { ...post('paid'), redirect }), (error) => { refusal = error; return true })
+        // 一次都没送到时要知道是谁断的，所以把当时的报错一起写出来。
+        assert.deepEqual([count('/chat'), count('/drop')], [1, 1], redirect + '; the caller saw: ' + String(refusal) + ' ' + String(refusal?.cause ?? ''))
       }
     })
 
