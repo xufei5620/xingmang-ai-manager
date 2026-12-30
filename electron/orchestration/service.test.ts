@@ -341,7 +341,10 @@ describe('teamwork permissions', () => {
     await start(world)
     const asking = await until(world, ({ approvals }) => approvals.length > 0)
     expect(asking.status).toBe('awaiting-customer')
-    expect(asking.approvals[0]).toMatchObject({ kind: 'write', fileNames: ['别的.md'], choices: ['allow-once', 'deny'] })
+    expect(asking.approvals[0]).toMatchObject({
+      kind: 'write', fileNames: ['别的.md'], choices: ['allow-once', 'deny'], canUndo: false, detail: expect.stringContaining('先检查'),
+    })
+    expect(asking.approvals[0].detail).not.toMatch(/已备份|可撤销/)
     unwrap(await world.domain.respondApproval({ teamworkId: asking.teamworkId, approvalId: asking.approvals[0].approvalId, choice: 'deny' }))
     const done = await until(world, ({ status }) => status === 'completed')
     expect(done.tasks[0].resultSummary).toBe('只写了一个')
@@ -611,6 +614,8 @@ describe('teamwork permissions', () => {
     unwrap(await world.domain.respondApproval({ teamworkId, approvalId: first.approvalId, choice: 'allow-once' }))
     const { approvals: [large] } = await until(world, ({ approvals }) => approvals.some(({ approvalId }) => approvalId !== first.approvalId))
     expect(large).toMatchObject({ kind: 'delete', title: expect.stringContaining('删除'), canUndo: false, choices: ['allow-once', 'deny'] })
+    expect(large.fileNames).toEqual(['大表.csv', '旧表.csv'])
+    expect(large.detail).toContain('大表.csv')
     expect(large.detail).toContain('无法撤销')
     unwrap(await world.domain.respondApproval({ teamworkId, approvalId: large.approvalId, choice: 'deny' }))
     const done = await until(world, ({ status }) => status === 'completed')
@@ -618,6 +623,73 @@ describe('teamwork permissions', () => {
     expect(done.tasks[0].executionNotice).toContain('未同意删除「旧表.csv」')
     expect(read('大表.csv')).toHaveLength(2_000)
     expect(read('旧表.csv')).toBe('原文')
+  })
+
+  it.each([
+    { siteId: 'xm', operation: 'write', bothLarge: false },
+    { siteId: 'api', operation: 'write', bothLarge: true },
+    { siteId: 'xm', operation: 'delete', bothLarge: false },
+  ] as const)('shows the entire batch before refusing an oversized file ($siteId, $operation, both large: $bothLarge)', async ({ siteId, operation, bothLarge }) => {
+    lease = { siteId, userId: 7, sessionRevision: 1 }
+    const names = ['说明.md', '明细.csv']
+    const originals = [bothLarge ? 'a'.repeat(1_001) : '说明', 'b'.repeat(1_001)]
+    names.forEach((name, index) => fs.writeFileSync(at(name), originals[index]))
+    const world = create(behaveWell(plan({ writes: names }), {
+      work: async (turn) => {
+        const reply = await turn.request({ kind: 'files', files: names.map((path) => ({ path, operation })) })
+        if (reply.allow) {
+          for (const name of names) {
+            if (operation === 'delete') fs.unlinkSync(at(name))
+            else fs.writeFileSync(at(name), 'new')
+          }
+          reply.done()
+        }
+        turn.finish({ summary: String(reply.allow) })
+      },
+    }))
+    const { teamworkId } = await start(world)
+    if (operation === 'delete' || bothLarge) {
+      const { approvals: [first] } = await until(world, ({ approvals }) => approvals.length > 0)
+      expect(first.kind).toBe(operation === 'delete' ? 'delete' : 'oversized-file')
+      unwrap(await world.domain.respondApproval({ teamworkId, approvalId: first.approvalId, choice: 'allow-once' }))
+    }
+    const { approvals: [warning] } = await until(world, ({ approvals }) => approvals.length > 0)
+    expect(warning).toMatchObject({ fileNames: names, canUndo: false, choices: ['allow-once', 'deny'] })
+    expect(warning.detail).toContain('「明细.csv」太大')
+    expect(warning.detail).toContain('无法撤销')
+    expect(warning.detail).toContain('整批')
+    unwrap(await world.domain.respondApproval({ teamworkId, approvalId: warning.approvalId, choice: 'deny' }))
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.tasks[0].resultSummary).toBe('false')
+    const notice = operation === 'delete' ? '未同意删除「说明.md、明细.csv」' : '未同意修改「说明.md、明细.csv」'
+    expect(done.tasks[0].executionNotice).toContain(notice)
+    expect(done.summary.join('')).toContain(notice)
+    if (operation === 'write') expect(done.entries).toContainEqual(expect.objectContaining({ icon: 'skipped', text: '已跳过「说明.md、明细.csv」' }))
+    expect(names.map(read)).toEqual(originals)
+  })
+
+  it('limits each no-backup approval to the listed file and version in a batch', async () => {
+    const names = ['a.csv', 'b.csv']
+    for (const name of names) fs.writeFileSync(at(name), name.repeat(400))
+    const world = create(behaveWell(plan({ writes: names }), {
+      work: async (turn) => {
+        const reply = await turn.request({ kind: 'files', files: names.map((name) => ({ path: name, operation: 'write' as const })) })
+        if (reply.allow) for (const name of names) fs.writeFileSync(at(name), 'new')
+        reply.done()
+        turn.finish({ summary: String(reply.allow) })
+      },
+    }))
+    const { teamworkId } = await start(world, 'auto')
+    for (const [index, name] of ['a.csv', 'b.csv', 'a.csv'].entries()) {
+      const { approvals: [request] } = await until(world, ({ approvals, status }) => approvals.length > 0 || status === 'completed')
+      expect(request).toMatchObject({ kind: 'oversized-file', canUndo: false, fileNames: names, choices: ['allow-once', 'deny'] })
+      expect(request.detail).toContain(`「${name}」太大`)
+      if (index === 1) fs.appendFileSync(at('a.csv'), 'changed')
+      unwrap(await world.domain.respondApproval({ teamworkId, approvalId: request.approvalId, choice: index === 2 ? 'deny' : 'allow-once' }))
+    }
+    await until(world, ({ status }) => status === 'completed')
+    expect(read('a.csv')).toBe('a.csv'.repeat(400) + 'changed')
+    expect(read('b.csv')).toBe('b.csv'.repeat(400))
   })
 
   it('works on a copy of a large file when the customer says so', async () => {
@@ -642,6 +714,73 @@ describe('teamwork permissions', () => {
 })
 
 describe('what the customer changed while the work is going on', () => {
+  it.each(['write', 'delete'] as const)('pauses an automatic %s when a command changed a moved original', async (operation) => {
+    fs.writeFileSync(at('原稿.md'), 'before')
+    const session = create(behaveWell(plan({ writes: ['原稿.md'] }), {
+      work: async (turn) => {
+        const move = await turn.request({ kind: 'files', files: [{ operation: 'move', path: '原稿.md', destination: '现稿.md' }] })
+        if (move.allow) fs.renameSync(at('原稿.md'), at('现稿.md'))
+        move.done()
+        const command = await turn.request({ kind: 'command', command: 'format .' })
+        if (command.allow) fs.writeFileSync(at('现稿.md'), 'saved during command')
+        command.done()
+        const reply = await turn.request({ kind: 'files', files: [{ operation, path: '现稿.md' }] })
+        if (reply.allow && operation === 'delete') fs.unlinkSync(at('现稿.md'))
+        if (reply.allow && operation === 'write') fs.writeFileSync(at('现稿.md'), 'new')
+        reply.done()
+        turn.finish({ summary: String(reply.allow) })
+      },
+    }))
+    const { teamworkId } = await start(session, 'auto')
+    for (const kind of operation === 'delete' ? ['command', 'delete'] : ['command']) {
+      const { approvals: [request] } = await until(session, ({ approvals }) => approvals.length > 0)
+      expect(request.kind).toBe(kind)
+      unwrap(await session.domain.respondApproval({ teamworkId, approvalId: request.approvalId, choice: 'allow-once' }))
+    }
+    const { approvals: [warning] } = await until(session, ({ approvals, status }) => approvals.length > 0 || status === 'completed')
+    expect(read('现稿.md')).toBe('saved during command')
+    expect(warning).toMatchObject({ kind: operation, canUndo: false, fileNames: ['现稿.md'] })
+    expect(warning.detail).toContain('原文件')
+    expect(warning.detail).not.toMatch(/已备份|可撤销|太大/)
+    const choice = operation === 'delete' ? 'deny' : 'allow-once'
+    unwrap(await session.domain.respondApproval({ teamworkId, approvalId: warning.approvalId, choice }))
+    const done = await until(session, ({ approvals, status }) => approvals.length > 0 || status === 'completed')
+    expect(done.status).toBe('completed')
+    expect(read('现稿.md')).toBe(choice === 'deny' ? 'saved during command' : 'new')
+    if (choice === 'allow-once') {
+      const input = { taskId: teamworkId, scope: 'whole-task' as const }
+      const { previewId } = unwrap(await session.rollback.domain.previewRollback(input))
+      expect(unwrap(await session.rollback.domain.executeRollback({ ...input, previewId })).outcome).toBe('all-succeeded')
+      expect([read('原稿.md'), read('现稿.md')]).toEqual([null, 'saved during command'])
+    }
+    expect(session.errors).toEqual([])
+  })
+
+  it('never grants a batch on an unexpected unprotected write result', async () => {
+    fs.writeFileSync(at('b.md'), 'customer')
+    const session = create(behaveWell(plan({}), {
+      work: async (turn) => {
+        const reply = await turn.request({ kind: 'files', files: [{ path: 'a.md', operation: 'write' }, { path: 'b.md', operation: 'write' }] })
+        if (reply.allow) fs.writeFileSync(at('b.md'), 'new')
+        reply.done()
+        turn.finish({ summary: String(reply.allow) })
+      },
+    }))
+    const { recorder } = session.rollback
+    const prepare = recorder.prepareWrite
+    vi.spyOn(recorder, 'prepareWrite').mockImplementation(async (input) => {
+      const result = await prepare(input)
+      return input.path === 'b.md' && result.ok ? { ...result, hasCopy: false } : result
+    })
+    const settle = vi.spyOn(recorder, 'settleWrite')
+    const { teamworkId } = await start(session, 'auto')
+    const next = await until(session, ({ tasks, status }) => !!tasks[0]?.decision || status === 'completed')
+    expect(next.tasks[0].decision?.kind).toBe('backup-failed')
+    expect(settle).toHaveBeenCalledTimes(2)
+    expect(unwrap(await session.rollback.domain.getTaskSnapshot({ taskId: teamworkId })).files).toEqual([])
+    expect(read('b.md')).toBe('customer')
+  })
+
   function world(second: (turn: FakeTurn) => Promise<void>) {
     let reviews = 0
     return create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), {
@@ -876,6 +1015,11 @@ describe('teamwork file queueing', () => {
     answer.done()
     const stuck = await until(world, (snapshot) => snapshot.tasks.filter(({ decision }) => decision?.kind === 'file-conflict').length >= 2)
     expect([task(stuck, '甲'), task(stuck, '乙')].map(({ status }) => status)).toEqual(['needs-decision', 'needs-decision'])
+    // 锁已经让给丙。命令期间的修改不一定来自命令，丙不能靠自动模式直接盖掉它。
+    const { approvals: [warning] } = await until(world, ({ approvals }) => approvals.length === 1)
+    expect(warning).toMatchObject({ taskId: task(stuck, '丙').taskId, fileNames: ['甲.md'], canUndo: false })
+    expect(read('甲.md')).toBe('命令改动')
+    unwrap(await world.domain.respondApproval({ teamworkId, approvalId: warning.approvalId, choice: 'allow-once' }))
     expect((await waiting).allow).toBe(true)
   })
 

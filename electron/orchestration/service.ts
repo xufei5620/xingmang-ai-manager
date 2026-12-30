@@ -150,12 +150,12 @@ interface UnclosedTool {
 
 /** 客户看过提醒、点了同意的那几样，只对这一次请求有效。 */
 interface AcceptedRisks {
-  readonly noCopy: boolean
-  /** 哪个文件的哪一版可以盖掉。 */
+  /** 按操作和文件分别记住客户看过的版本，一项同意不能代替整批。 */
+  readonly noCopy: Readonly<Record<string, string>>
   readonly edits: Readonly<Record<string, string>>
 }
 
-const nothingAccepted: AcceptedRisks = { noCopy: false, edits: {} }
+const nothingAccepted: AcceptedRisks = { noCopy: {}, edits: {} }
 
 interface PendingApproval {
   readonly live: LiveRound
@@ -1469,52 +1469,67 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     const provider = providerOf(team, live.round.providerId)
     const changes: GrantedChange[] = []
     for (const { file, operation, destination } of files) {
-      const prepared = await recorder.prepareWrite({
+      const key = `${operation}:${file.key}`
+      let prepared = await recorder.prepareWrite({
         taskId: team.teamworkId,
         path: file.relative,
         kind: operation,
         ...(destination ? { destination: destination.relative } : {}),
         providerId: live.round.providerId,
         providerName: provider?.displayName ?? live.round.providerId,
-        customerAcceptedNoCopy: accepted.noCopy,
-        customerAcceptedEdit: accepted.edits[file.key],
+        customerAcceptedNoCopy: accepted.noCopy[key],
+        customerAcceptedEdit: accepted.edits[key],
       }).catch((error: unknown) => {
         report('teamwork-backup-failed', error)
         return { ok: false, reason: 'copy-failed', customerMessage: '未能备份文件，请检查电脑剩余空间后重试。' } as const
       })
+      if (prepared.ok && !prepared.hasCopy && !accepted.noCopy[key]) {
+        await recorder.settleWrite(team.teamworkId, prepared.changeId).catch((error) => report('teamwork-settle-failed', error))
+        prepared = { ok: false, reason: 'copy-failed', customerMessage: '未能确认文件备份，已暂停。请检查文件后重试。' }
+      }
       if (prepared.ok) {
         const target = destination ?? file
         changes.push({ changeId: prepared.changeId, relative: target.relative, before: await versionBeforeWrite(team, task, target) })
         continue
       }
       for (const { changeId } of changes) await recorder.settleWrite(team.teamworkId, changeId).catch((error) => report('teamwork-settle-failed', error))
-      if (prepared.reason === 'too-large') {
+      if (prepared.reason === 'too-large' && prepared.currentVersion) {
         const single = files.length === 1 && operation === 'write'
         const { deletions, mixed } = groupFileOperations(files)
         const deleting = deletions.length > 0
+        // 不备份的许可只给当前文件的这一版，工具却只能整批接受或拒绝。
+        const action = operation === 'delete' ? '删除' : operation === 'move' ? '移动' : '直接修改'
+        const detail = files.length > 1
+          ? `「${file.relative}」太大，无法备份，${action}后无法撤销。大文件需逐个确认，跳过将取消整批操作。`
+          : deleting ? '原文件太大，无法备份，删除后无法撤销。' : prepared.customerMessage
         addApproval(team, live, portApprovalId, { verdict: 'ask', kind: deleting ? 'delete' : 'write', files }, {
           kind: deleting ? 'delete' : 'oversized-file',
           title: mixed ? '删除和修改文件' : deleting ? '删除大文件' : '修改大文件',
-          detail: mixed ? '有文件太大，无法备份，对大文件的操作无法撤销。' : deleting ? '原文件太大，无法备份，删除后无法撤销。' : prepared.customerMessage,
+          detail,
           fileNames: files.map((item) => item.file.relative),
           command: null,
           canUndo: false,
           choices: single ? ['edit-copy', 'allow-once', 'deny'] : ['allow-once', 'deny'],
-        }, { ...accepted, noCopy: true })
+        }, { ...accepted, noCopy: { ...accepted.noCopy, [key]: prepared.currentVersion } })
         return
       }
-      if (prepared.reason === 'edited-since' && prepared.currentVersion) {
-        addApproval(team, live, portApprovalId, { verdict: 'ask', kind: operation === 'delete' ? 'delete' : 'write', files }, {
-          kind: operation === 'delete' ? 'delete' : 'write',
-          title: operation === 'delete' ? '删除有新改动的文件' : '修改有新改动的文件',
-          detail: operation === 'delete'
-            ? 'AI 改过之后，此文件又有新的改动。删除会丢失这些改动，无法撤销。' + (prepared.hasOriginalCopy ? '只能找回最初的原文件。' : '')
-            : 'AI 改过之后，此文件又有新的改动。直接修改会覆盖这些改动，无法撤销。',
-          fileNames: [file.relative],
+      if ((prepared.reason === 'edited-since' || prepared.reason === 'original-unavailable') && prepared.currentVersion) {
+        const { deletions, mixed } = groupFileOperations(files)
+        const kind = deletions.length > 0 ? 'delete' : 'write'
+        const verb = operation === 'delete' ? '删除' : '修改'
+        const missing = prepared.reason === 'original-unavailable'
+        const detail = missing ? prepared.customerMessage : operation === 'delete'
+          ? 'AI 改过之后，此文件又有新的改动。删除会丢失这些改动，无法撤销。' + (prepared.hasOriginalCopy ? '只能找回最初的原文件。' : '')
+          : 'AI 改过之后，此文件又有新的改动。直接修改会覆盖这些改动，无法撤销。'
+        addApproval(team, live, portApprovalId, { verdict: 'ask', kind, files }, {
+          kind,
+          title: mixed ? '删除和修改文件' : verb + (missing ? '没有原始备份的文件' : '有新改动的文件'),
+          detail: mixed ? `这次会${verb}「${file.relative}」。${detail}` : detail,
+          fileNames: mixed ? files.map((item) => item.file.relative) : [file.relative],
           command: null,
           canUndo: false,
           choices: files.length === 1 && operation === 'write' ? ['edit-copy', 'allow-once', 'deny'] : ['allow-once', 'deny'],
-        }, { ...accepted, edits: { ...accepted.edits, [file.key]: prepared.currentVersion } })
+        }, { ...accepted, edits: { ...accepted.edits, [key]: prepared.currentVersion } })
         return
       }
       cancelReservation(holder, portApprovalId)
@@ -1589,10 +1604,10 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       addApproval(team, live, event.approvalId, decision, {
         kind: decision.kind,
         title: mixed ? '删除和修改文件' : decision.kind === 'delete' ? `删除 ${names.length} 个文件` : `修改 ${names.length} 个文件`,
-        detail: null,
+        detail: '同意后会先检查文件。遇到无法撤销的改动，会停下来提醒您。',
         fileNames: names,
         command: null,
-        canUndo: true,
+        canUndo: false,
         choices: ['allow-once', 'deny'],
       })
     }
