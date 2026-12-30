@@ -15,6 +15,20 @@ const manifest = 'latest-mac.yml'
 const url = 'https://updatesnew.shenfengwl.fun/xingmang-manager/'
 const developerUrl = url + 'developer-id/'
 
+test('the Mac builder runs the client channel check on final packages before any upload', () => {
+  const workflow = YAML.parse(fs.readFileSync(path.join(__dirname, '../.github/workflows/publish-release.yml'), 'utf8'))
+  const steps = workflow.jobs['macos-build'].steps
+  const index = steps.findIndex(step => step.run?.includes('macos-dual-release.cjs prepare'))
+  const upload = steps.findIndex(step => step.uses?.startsWith('actions/upload-artifact@'))
+  assert.ok(index >= 0 && index < upload)
+  const commands = steps[index].run.trim().split('\n')
+  assert.equal(commands[0], 'set -euo pipefail')
+  assert.equal(commands.at(-1), 'node scripts/macos-dual-release.cjs identify')
+  assert.equal(steps[index].if, steps[upload].if)
+  assert.deepEqual(Object.keys(steps[index].env), ['PACKAGE_VERSION'])
+  assert.ok(!steps[index]['continue-on-error'])
+})
+
 test('the frozen Mac archive checks both channels before storing the fifth manifest', () => {
   const workflow = fs.readFileSync(path.join(__dirname, '../.github/workflows/publish-release.yml'), 'utf8')
   const archive = workflow.slice(workflow.indexOf('\n  archive:'), workflow.indexOf('\n  cos-sync:'))
@@ -51,6 +65,38 @@ async function candidate(t, version, label) {
 function read(directory) {
   return fs.readFileSync(path.join(directory, manifest), 'utf8')
 }
+
+test('the client must recognize every chip and format, including when the two releases are reversed', async t => {
+  const { identifyChannels, prepareDeveloperId } = require('./macos-dual-release.cjs')
+  const version = '0.2.28'
+  const classic = await candidate(t, version, 'classic')
+  const official = await candidate(t, version, 'official')
+  await prepareDeveloperId(official, version, fingerprint)
+  const expected = new Map()
+  for (const arch of ARCHITECTURES) {
+    for (const kind of ['zip', 'dmg']) {
+      expected.set(path.join(classic, releaseArtifactNames(version, arch)[kind]), { kind: 'free' })
+      expected.set(path.join(official, developerIdArtifactNames(version, arch)[kind]), { kind: 'developer-id', certificateSha1: fingerprint })
+    }
+  }
+  const calls = []
+  const readChannel = async file => {
+    calls.push(file)
+    return expected.get(file)
+  }
+  await identifyChannels(classic, official, version, readChannel)
+  assert.deepEqual(calls.sort(), [...expected.keys()].sort())
+  const free = { kind: 'free' }
+  const signed = { kind: 'developer-id', certificateSha1: fingerprint }
+  await assert.rejects(identifyChannels(classic, official, version,
+    async file => expected.get(file).kind === 'free' ? signed : free), /签名线路/)
+  for (const [target, valid] of expected) {
+    for (const wrong of [null, valid.kind === 'free' ? signed : free, { ...signed, certificateSha1: 'CD'.repeat(20) }]) {
+      await assert.rejects(identifyChannels(classic, official, version,
+        async file => file === target ? wrong : expected.get(file)), /签名线路/)
+    }
+  }
+})
 
 test('a line marker alone must never turn a self-signed manifest into a Developer ID update', async t => {
   const classic = await candidate(t, '0.2.28', 'classic')

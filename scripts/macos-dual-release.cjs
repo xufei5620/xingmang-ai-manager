@@ -135,6 +135,24 @@ async function checkPair(classic, official, version) {
   if (!isDeepStrictEqual(current.xingmangDeveloperIdDmgs, officialImages)) throw new Error('正式版安装包与构建记录不符')
 }
 
+async function identifyChannels(classic, official, version, readChannel) {
+  readCandidate(classic, version, false)
+  const current = readCandidate(official, version, true)
+  for (const arch of ARCHITECTURES) {
+    for (const kind of ['zip', 'dmg']) {
+      const free = path.join(classic, releaseArtifactNames(version, arch)[kind])
+      const signed = path.join(official, developerIdArtifactNames(version, arch)[kind])
+      sizeOf(free, MAX_ARTIFACT_BYTES)
+      sizeOf(signed, MAX_ARTIFACT_BYTES)
+      if ((await readChannel(free))?.kind !== 'free') throw new Error(`${arch} 自签 ${kind} 签名线路不符`)
+      const channel = await readChannel(signed)
+      if (channel?.kind !== 'developer-id' || channel.certificateSha1 !== current.xingmangDeveloperIdSha1) {
+        throw new Error(`${arch} 正式版 ${kind} 签名线路不符`)
+      }
+    }
+  }
+}
+
 // Keep the reader from #2766 (ae3e321cc) verbatim for the frozen-archive compatibility test.
 async function checkRecovery(current, text, { verifySignature, verifyAssets }) {
   verifySignature(text)
@@ -157,6 +175,13 @@ async function main(action) {
     const proof = directory + '.sha1'
     if (sizeOf(proof, 40) !== 40) throw new Error('正式版缺少本次签名的证书记录')
     await prepareDeveloperId(directory, version, fs.readFileSync(proof, 'utf8'))
+  } else if (action === 'identify') {
+    if (process.platform !== 'darwin') throw new Error('请在打包的 Mac 上核对签名线路')
+    const { inspectMacUpdateChannel } = require('../dist-electron/macos-update-channel.js')
+    const { inspectMacArtifactChannel } = require('./verify-macos-free-artifacts.cjs')
+    const directory = path.join(process.env.RUNNER_TEMP, 'developer-id-xm-' + version)
+    await identifyChannels(path.resolve('release-free-' + version), directory, version,
+      file => inspectMacArtifactChannel(file, inspectMacUpdateChannel))
   } else if (action === 'check') {
     await checkPair('release-artifacts', 'release-artifacts-developer-id', version)
   } else throw new Error('未指定 Mac 正式版核对步骤')
@@ -169,4 +194,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { prepareDeveloperId, checkPair, checkRecovery }
+module.exports = { prepareDeveloperId, checkPair, checkRecovery, identifyChannels }

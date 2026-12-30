@@ -60,6 +60,64 @@ describe('Mac release signature identification', () => {
     expect(fs.existsSync(directory)).toBe(false)
   })
 
+  it.each([
+    ['a Finder label', '.\n', '', true],
+    ['a custom Finder icon', '.\n./Icon\r\n', './Icon\r\n', true],
+    ['an attribute on the binary', '.\n./Contents/MacOS/tool\n', '', false],
+    ['a resource fork in the bundle', '.\n', './Contents/Resources/data\n', false],
+    ['a resource fork on the app', '.\n', '.\n', false],
+    ['no Finder metadata', '', '', false],
+    ['an incomplete scan', '.', '', false],
+  ] as const)('limits signature compatibility to Finder decoration: %s', async (_, info, forks, allowed) => {
+    const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-test-update-identity-')))
+    mock.temporary.mockResolvedValue(directory)
+    mock.run.mockImplementation(async ({ executable: tool, argv }: CommandSpec) => {
+      if (argv[0] === '--display') fs.writeFileSync(argv[1].slice('--extract-certificates='.length) + '0', publicCertificate)
+      if (argv.includes('--strict')) throw Object.assign(new Error('verification failed'), { code: 'EXIT_NON_ZERO', exitCode: 1 })
+      if (tool === '/usr/bin/find') {
+        const stdout = argv.includes('com.apple.FinderInfo') ? info : forks
+        return { stdout, stderr: '', outputBytes: Buffer.byteLength(stdout) }
+      }
+      return { exitCode: 0, stdout: '', stderr: '' }
+    })
+    const result = await inspectMacUpdateChannel(executable)
+    expect(result).toEqual(allowed ? { kind: 'developer-id', certificateSha1: sha1 } : null)
+    const checks = mock.run.mock.calls.filter(([spec]) => spec.argv[0] === '--verify')
+    expect(checks).toHaveLength(allowed ? 2 : 1)
+    if (allowed) {
+      const [strict, finder] = checks
+      expect(finder[0]).toEqual({ executable: '/usr/bin/codesign',
+        argv: ['--verify', '--strict=symlinks', '--all-architectures', strict[0].argv[3], app] })
+      for (const [spec, options] of mock.run.mock.calls.filter(([spec]) => spec.executable === '/usr/bin/find')) {
+        expect(options.cwd).toBe(app)
+        expect(spec.argv).toEqual(['-P', '.', '-xattrname', expect.any(String), '-print'])
+      }
+    }
+    expect(fs.existsSync(directory)).toBe(false)
+  })
+
+  it.each(['timeout', 'unreadable', 'sanitized output', 'invalid signature'])('fails closed with Finder metadata and %s', async failure => {
+    const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-test-update-identity-')))
+    mock.temporary.mockResolvedValue(directory)
+    mock.run.mockImplementation(async ({ executable: tool, argv }: CommandSpec) => {
+      if (argv[0] === '--display') fs.writeFileSync(argv[1].slice('--extract-certificates='.length) + '0', publicCertificate)
+      if (argv.includes('--strict')) {
+        throw Object.assign(new Error('strict'), { code: failure === 'timeout' ? 'TIMEOUT' : 'EXIT_NON_ZERO' })
+      }
+      if (tool === '/usr/bin/find') {
+        if (failure === 'unreadable') throw new Error('cannot read metadata')
+        const stdout = argv.includes('com.apple.FinderInfo') ? '.\n' : ''
+        return { stdout, outputBytes: failure === 'sanitized output' ? 20 : stdout.length, stderr: '' }
+      }
+      if (argv.includes('--strict=symlinks') && failure === 'invalid signature') throw new Error('damaged')
+      return { exitCode: 0, stdout: '', stderr: '' }
+    })
+    expect(await inspectMacUpdateChannel(executable)).toBeNull()
+    const retried = mock.run.mock.calls.some(([spec]) => spec.argv.includes('--strict=symlinks'))
+    expect(retried).toBe(failure === 'invalid signature')
+    expect(fs.existsSync(directory)).toBe(false)
+  })
+
   it('never treats a missing certificate or an unexpected executable path as the free release', async () => {
     for (const bad of ['bin', '/tmp/fake', '/tmp/Id.app/Contents/Other/tool']) {
       expect(await inspectMacUpdateChannel(bad)).toBeNull()

@@ -24,6 +24,40 @@ export function macUpdateSigningRequirement(sha1: string, sha256: string): { cha
   }
 }
 
+const options = {
+  env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'C' },
+  trustedOnly: false, maxOutputBytes: 64 * 1024,
+}
+
+// --strict=symlinks skips the sideband check for the entire bundle. Limit
+// that exception to Finder's bundle flag and its top-level custom icon.
+// Compare the full output, including byte counts before log sanitization.
+async function hasOnlyFinderDecoration(bundle: string): Promise<boolean> {
+  const list = async (attribute: string) => {
+    const result = await runCommand({
+      executable: '/usr/bin/find', argv: ['-P', '.', '-xattrname', attribute, '-print'],
+    }, { ...options, cwd: bundle, timeoutMs: 10_000 })
+    return result.outputBytes === Buffer.byteLength(result.stdout) && !result.stderr ? result.stdout : null
+  }
+  const info = await list('com.apple.FinderInfo')
+  if (info !== '.\n' && info !== '.\n./Icon\r\n') return false
+  const forks = await list('com.apple.ResourceFork')
+  return forks === '' || forks === './Icon\r\n'
+}
+
+export async function verifyMacUpdateSignature(bundle: string, requirement: string): Promise<void> {
+  const verify = (strict: string) => runCommand({
+    executable: '/usr/bin/codesign', argv: ['--verify', strict, '--all-architectures', `-R=${requirement}`, bundle],
+  }, { ...options, timeoutMs: darwinDeepVerificationTimeoutMs })
+  try {
+    await verify('--strict')
+  } catch (error) {
+    if (!(error instanceof Error) || !('code' in error) || error.code !== 'EXIT_NON_ZERO'
+      || !await hasOnlyFinderDecoration(bundle)) throw error
+    await verify('--strict=symlinks')
+  }
+}
+
 // codesign's printed Authority and TeamIdentifier are not a trust decision.
 // Pin the extracted leaf in the verification itself. A missing, ad-hoc, foreign
 // self-signed or damaged signature must never fall through to the free feed.
@@ -31,10 +65,6 @@ export async function inspectMacUpdateChannel(executable: string): Promise<MacUp
   const bundle = path.posix.dirname(path.posix.dirname(path.posix.dirname(executable)))
   if (!path.posix.isAbsolute(executable) || !bundle.endsWith('.app')
     || path.posix.dirname(executable) !== `${bundle}/Contents/MacOS`) return null
-  const options = {
-    env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'C' },
-    trustedOnly: false, maxOutputBytes: 64 * 1024,
-  }
   try {
     const directory = await createTrustedTemporaryDirectory('mac-update-identity')
     try {
@@ -48,9 +78,7 @@ export async function inspectMacUpdateChannel(executable: string): Promise<MacUp
         createHash('sha1').update(leaf).digest('hex').toUpperCase(),
         createHash('sha256').update(leaf).digest('hex').toUpperCase(),
       )
-      await runCommand({
-        executable: '/usr/bin/codesign', argv: ['--verify', '--strict', '--all-architectures', `-R=${requirement}`, bundle],
-      }, { ...options, timeoutMs: darwinDeepVerificationTimeoutMs })
+      await verifyMacUpdateSignature(bundle, requirement)
       return channel
     } finally {
       await rm(directory, { recursive: true, force: true })
