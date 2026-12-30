@@ -15,7 +15,7 @@ import {
   type CommandErrorCode, type CommandSpec, type RunCommandOptions,
 } from './command-runner'
 import {
-  externalClientOfficialDownloadUrls, externalToolIds, isExternalToolId,
+  externalClientOfficialDownloadUrls, externalClientProcessIds, externalToolIds, isExternalToolId,
   type DesktopAppUpdateRequest, type ExternalClientInstallProgress, type ExternalClientLaunchResult, type ExternalClientRuntimeStatus,
 } from './external-client-contract'
 import type { ExternalToolId, WorkBuddyEdition } from './external-tool-config'
@@ -103,6 +103,7 @@ interface LocatedClient {
   path: string
   version: string | null
   running: boolean
+  processIds?: number[]
   applicationId?: string
   /** 只有 WorkBuddy 有：认出来的是哪一版。 */
   edition?: WorkBuddyEdition
@@ -558,7 +559,7 @@ try {
   foreach ($package in @(Get-AppxPackage -Name Claude)) {
     if ($package.PackageFamilyName -ceq 'Claude_pzs8sxrjxfjjc') {
       $exe = Join-Path $package.InstallLocation 'app\Claude.exe'
-      $clients += ,[ordered]@{ tool='claudeDesktop'; path=$exe; version=[string]$package.Version; running=($processes -contains $exe); family=[string]$package.PackageFamilyName; publisher=[string]$package.Publisher; installLocation=[string]$package.InstallLocation; applicationId='Claude_pzs8sxrjxfjjc!Claude' }
+      $clients += ,[ordered]@{ tool='claudeDesktop'; path=$exe; version=[string]$package.Version; running=($processes -contains $exe); processIds=@($processIds[$exe]); family=[string]$package.PackageFamilyName; publisher=[string]$package.Publisher; installLocation=[string]$package.InstallLocation; applicationId='Claude_pzs8sxrjxfjjc!Claude' }
     }
   }
 } catch { $errors.claudeDesktop = '无法读取当前用户 Claude 桌面端的 AppX 注册信息'; $errorDetails.claudeDesktop = [string]$_.Exception.Message }
@@ -696,7 +697,13 @@ foreach ($root in $roots) {
   }
 }
 $timings['registryMs'] = Get-ElapsedMs $clock; $clock = [datetime]::UtcNow
-$processes = @(Get-Process -Name ${deepSeek ? "'DeepSeek Harness'" : 'WorkBuddy,WorkBuddyAI,Claude'} -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Path } catch {} })
+$processIds = @{}
+$processes = @(Get-Process -Name ${deepSeek ? "'DeepSeek Harness'" : 'WorkBuddy,WorkBuddyAI,Claude'} -ErrorAction SilentlyContinue | ForEach-Object {
+  try {
+    $processPath = $_.Path
+    if ($processPath) { $processPath; $processIds[$processPath] += @($_.Id) }
+  } catch {}
+})
 $timings['processMs'] = Get-ElapsedMs $clock; $clock = [datetime]::UtcNow
 $products = @(
   @{ tool='workbuddy'; edition='domestic'; code='BFD312E9-1019-4F57-9F44-F86246833B50'; name='^WorkBuddy(?!\s?AI(?:\s|$))(?:\s|$)'; exe='WorkBuddy.exe' },
@@ -745,7 +752,7 @@ foreach ($product in $products) {
         }${deepSeek ? `
         # FileVersion keeps the release suffix from the signed program; ProductVersion drops it.
         if ($file.VersionInfo.ProductName -cne 'DeepSeek Harness') { $errors[$product.tool] = '未能确认 DeepSeek 桌面端的程序信息'; continue }` : ''}
-        $clients += ,[ordered]@{ tool=$product.tool; edition=[string]$product.edition; path=$exe; version=[string]${deepSeek ? '$file.VersionInfo.FileVersion' : '$entry.DisplayVersion'}; running=($processes -contains $exe); signatureStatus=$signatureStatus; signatureSubject=$signatureSubject; signatureStamp=$stamp }
+        $clients += ,[ordered]@{ tool=$product.tool; edition=[string]$product.edition; path=$exe; version=[string]${deepSeek ? '$file.VersionInfo.FileVersion' : '$entry.DisplayVersion'}; running=($processes -contains $exe); processIds=@($processIds[$exe]); signatureStatus=$signatureStatus; signatureSubject=$signatureSubject; signatureStamp=$stamp }
       } catch { $errors[$product.tool] = '无法读取客户端数字签名'; $errorDetails[$product.tool] = [string]$_.Exception.Message }
     }
   }
@@ -967,7 +974,9 @@ function createClientRuntime(options: ExternalClientRuntimeOptions) {
         } else if (item.signatureStatus !== 'Valid' || !publisherPatterns[tool].test(textValue(item.signatureSubject) ?? '')) {
           throw new Error(signatureMismatchMessage)
         }
-        clients.push({ tool, path: canonical, version: versionValue(item.version), running: item.running === true, ...(applicationId ? { applicationId } : {}), ...(program ? { edition: program.edition } : {}) })
+        const ids = item.processIds
+        const processIds = tool === 'claudeDesktop' && Array.isArray(ids) && ids.every(id => Number.isSafeInteger(id) && id > 0) ? ids : undefined
+        clients.push({ tool, path: canonical, version: versionValue(item.version), running: item.running === true, processIds, ...(applicationId ? { applicationId } : {}), ...(program ? { edition: program.edition } : {}) })
       } catch (error) {
         errors[tool] = errorText(error)
         if (item.family !== undefined && errors[tool] === appxPathIdentityMessage) errors[tool] = otherVolumeMessage(item) ?? errors[tool]
@@ -1050,9 +1059,14 @@ function createClientRuntime(options: ExternalClientRuntimeOptions) {
             lastMacVerificationFailures.delete(canonical)
             if (fingerprint !== null) verifiedBundles.set(canonical, { fingerprint, verifiedAt: now() })
           }
-          const processes = tool === 'deepseekDesktop' ? null : await execute({ executable: '/bin/ps', argv: ['-axo', 'comm='] }, { ...systemOptions(), trustedOnly: false })
-          const running = processes?.stdout.split(/\r?\n/).some((line) => line.trim().startsWith(`${canonical}/Contents/MacOS/`)) ?? false
-          clients.push({ tool, path: canonical, version: versionValue(data.CFBundleShortVersionString), running, ...(definition.edition ? { edition: definition.edition } : {}) })
+          const columns = tool === 'claudeDesktop' ? 'pid=,comm=' : 'comm='
+          const processes = tool === 'deepseekDesktop' ? null : await execute({ executable: '/bin/ps', argv: ['-axo', columns] }, { ...systemOptions(), trustedOnly: false })
+          const matches = (processes?.stdout ?? '').split(/\r?\n/).flatMap(line => {
+            const match = /^(?:(\d+)\s+(?:\d+\s+)?)?(\/.*)$/.exec(line.trim())
+            return match?.[2].startsWith(`${canonical}/Contents/MacOS/`) ? [Number(match[1])] : []
+          })
+          const processIds = matches.every(id => Number.isSafeInteger(id) && id > 0) ? matches : undefined
+          clients.push({ tool, path: canonical, version: versionValue(data.CFBundleShortVersionString), running: matches.length > 0, processIds, ...(definition.edition ? { edition: definition.edition } : {}) })
           delete errors[tool]
           if (scope.firstCopy) break
         } catch (error) {
@@ -1077,11 +1091,14 @@ function createClientRuntime(options: ExternalClientRuntimeOptions) {
     const platformHint = tool === 'workbuddy' ? null : noInstallHint(tool)
     const route = platform === 'win32' && platformHint === null ? windowsInstallRoute(tool, Boolean(winget.executable)) : null
     const editions = located.flatMap((item) => item.edition ? [item.edition] : [])
+    const running = located.filter(item => item.running)
+    const identified = tool === 'claudeDesktop' && running.length > 0 && running.every(item => item.processIds?.length)
     return {
       tool, installed: Boolean(client), version: client?.version ?? null, path: client?.path ?? null,
       installDirectory: client ? (platform === 'win32' ? path.win32.dirname(client.path) : client.path) : null,
       // 同一家认出来几份（两版 WorkBuddy、几条卸载登记、Mac 上两个「应用程序」）有一份开着就算开着：换线路、换 Key 照旧等它退出。
-      running: located.some((item) => item.running),
+      running: running.length > 0,
+      ...(identified ? { [externalClientProcessIds]: [...new Set(running.flatMap(item => item.processIds ?? []))] } : {}),
       installSupported: tool !== 'workbuddy' && platformHint === null && (platform === 'darwin' || Boolean(route?.oneClick)),
       launchSupported: Boolean(client) && (platform === 'win32' || (platform === 'darwin' && !runningAsRoot())),
       detectionError: inspection.errors[tool] ?? null, installHint: platformHint ?? route?.hint ?? null,

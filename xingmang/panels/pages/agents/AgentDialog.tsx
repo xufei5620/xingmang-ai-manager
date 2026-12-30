@@ -117,7 +117,14 @@ function InstalledDetails({ tool, title, ...props }: AgentDialogProps & { tool: 
           <button key={id} type="button" role="radio" aria-checked={tool.sourceId === id} className="agents-card" onClick={() => choose(id)}><i /><b>{label}</b><span>{detail}</span></button>
         ))}
       </div>
-      {tool.needsRestart && <div className="agents-restart" role="status"><Icon name="refresh-cw" size={17} /><span>{spaceAfter(title)}正在运行，重新打开后生效</span><Button onClick={() => props.onRestart(tool.id)}>重新打开</Button></div>}
+      {tool.needsRestart && (
+        <div className="agents-restart" role="status">
+          <Icon name="refresh-cw" size={17} />
+          {tool.id === 'claude-desktop'
+            ? <span>请先完全退出 Claude 桌面端，再点下方的「打开」让新设置生效。</span>
+            : <><span>{spaceAfter(title)}正在运行，重新打开后生效</span><Button onClick={() => props.onRestart(tool.id)}>重新打开</Button></>}
+        </div>
+      )}
       {rows.length > 0 && <div className="agents-card agents-settings">{rows}</div>}
     </>
   )

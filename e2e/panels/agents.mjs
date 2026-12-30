@@ -8,14 +8,19 @@ function installModelsHost() {
     get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '未接入' } })),
   })
   window.modelReads = []
+  window.agentLaunches = []
   const agents = service({
     getSnapshot: async () => ok({
       accountLabel: '星芒账号',
       tools: ['codex', 'claude'].map((id) => ({
         id, status: { kind: 'installed', version: '1.0', updateVersion: null },
         sources: ['account', 'official'], source: 'account', modelId: id + '-current',
-      })),
+      })).concat({
+        id: 'claude-desktop', status: { kind: 'installed', version: '1.0', updateVersion: null },
+        sources: ['account', 'official'], source: 'account', modelId: null, needsRestart: true,
+      }),
     }),
+    launch: async ({ toolId }) => { window.agentLaunches.push(toolId); return ok({ accepted: true }) },
     listModels: ({ toolId }) => new Promise((resolve, reject) => window.modelReads.push({ toolId, resolve, reject })),
   })
   window.xingmangUi = {
@@ -29,6 +34,27 @@ function installModelsHost() {
 
 export default function register({ check, open, visit }) {
   const openAgents = (scenario) => open(scenario, '.agents-page')
+
+  check('Claude Desktop explains how to quit and offers a single open action after switching accounts', async (shared) => {
+    await openAgents('AI智能体')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      page.setDefaultTimeout(actionTimeoutMs)
+      await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.addInitScript(installModelsHost)
+      await visit(page, '/xingmang/panels/host/index.html', '.composer')
+      await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+      await page.getByRole('button', { name: '管理 Claude 桌面端', exact: true }).click()
+      const dialog = page.getByRole('dialog')
+      assert.match(await dialog.locator('.agents-restart').innerText(), /完全退出.*「打开」/)
+      assert.equal(await dialog.getByRole('button', { name: '重新打开', exact: true }).count(), 0)
+      await dialog.getByRole('button', { name: '打开', exact: true }).click()
+      assert.deepEqual(await page.evaluate(() => window.agentLaunches), ['claude-desktop'])
+    } finally {
+      await page.close()
+    }
+  })
 
   check('agent model list failures keep the selection, retry in place and ignore late replies', async (shared) => {
     await openAgents('AI智能体')

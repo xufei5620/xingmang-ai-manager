@@ -26,6 +26,7 @@ import type { AgentsDomainEvent, AgentToolId, ConversationToolId } from '../ui-b
 import { agentsDomain } from '../ui-bridge/domains/agents'
 import { setPageNamesUi } from '../ui-page-names'
 import { createInstallFailureObserver } from '../usage-stats'
+import { externalClientProcessIds } from '../external-client-contract'
 import { createAgentsService, describeOwnKeyFailure, type ExpiredKeyChoice } from './agents-service'
 import { createMacCodexSettings, readToolSettings } from './codex-settings'
 import type { DeepSeekDesktopChange, DeepSeekDesktopStatus, DeepSeekDesktopUninstall } from './deepseek-desktop'
@@ -1615,6 +1616,77 @@ describe('agents service', () => {
       expect(app.run.mock.calls.map(([channel]) => channel)).not.toContain('external-clients:switch-source')
       expect(open).toHaveBeenCalledOnce()
       expect(save.mock.invocationCallOrder[0]).toBeLessThan(open.mock.invocationCallOrder[0])
+    })
+
+    function externalSwitch(tool: 'workbuddy' | 'claudeDesktop', replaceModel: boolean) {
+      const toolId = tool === 'workbuddy' ? 'workbuddy' : 'claude-desktop'
+      let switched = false
+      const model = tool === 'workbuddy' ? 'gpt-6.3-astra' : 'claude-opus-5'
+      const old = replaceModel ? 'claude-sonnet-4-6' : model
+      let processes: number[] | undefined = [51, 52]
+      const open = vi.fn()
+      const save = vi.fn(() => {
+        switched = true
+        return { model, restartRequired: tool === 'claudeDesktop' }
+      })
+      const app = createFixture({
+        'external-clients:scan': () => [{
+          tool, installed: true, running: true, [externalClientProcessIds]: processes,
+          model: switched ? model : old, configured: switched, usesAnotherAccount: !switched,
+          configurationSource: switched ? 'xingmang' : 'other',
+        }],
+        'models:list-configured': () => [model],
+        'config:configure-external-tool': save,
+        'external-clients:launch': open,
+      }, undefined, { confirmAnotherAccount: async () => 'replace' })
+      async function switchCard() {
+        await app.ready()
+        expect(await app.service.setSource({ toolId, source: 'account', onlyIfAnotherAccount: true })).toMatchObject({ ok: true })
+        await vi.waitFor(() => expect(app.notices()).toHaveLength(1))
+      }
+      async function pending() {
+        const state = await app.service.getSnapshot()
+        return state.ok && state.data.tools.find(({ id }) => id === toolId)?.needsRestart
+      }
+      return { app, open, save, switchCard, pending, setProcesses(ids?: number[]) { processes = ids } }
+    }
+
+    it.each(['workbuddy', 'claudeDesktop'] as const)('reports the confirmed replacement model on the %s card', async tool => {
+      const f = externalSwitch(tool, true)
+      await f.switchCard()
+      expect(f.save).toHaveBeenCalledExactlyOnceWith([tool, expect.objectContaining({ model: 'claude-sonnet-4-6' }), true], expect.anything())
+      expect(f.app.notices()[0]).toContain('型号')
+      expect(f.app.notices()[0]).toContain(tool === 'workbuddy' ? 'gpt-6.3-astra' : 'claude-opus-5')
+      expect(await f.pending()).toBe(tool === 'claudeDesktop')
+    })
+
+    it.each([true, false])('opens a running WorkBuddy after its live account switch, replacement=%s', async replaceModel => {
+      const f = externalSwitch('workbuddy', replaceModel)
+      await f.app.ready()
+      await launch(f.app, 'workbuddy')
+      expect(f.open).toHaveBeenCalledOnce()
+      expect(await f.pending()).toBe(false)
+      expect(f.app.notices()[0]).not.toContain('完全退出')
+      if (replaceModel) expect(f.app.notices()[0]).toContain('gpt-6.3-astra')
+    })
+
+    it.each(['launch', 'recheck'])('recognizes a manual Claude restart on %s only once all old processes have left', async entry => {
+      const f = externalSwitch('claudeDesktop', false)
+      await f.switchCard()
+      for (const ids of [undefined, [52, 61]]) {
+        f.setProcesses(ids)
+        await launch(f.app, 'claude-desktop')
+        expect(f.open).not.toHaveBeenCalled()
+        expect(await f.pending()).toBe(true)
+      }
+      f.setProcesses([61, 62])
+      if (entry === 'recheck') {
+        await f.app.service.recheck()
+        await vi.waitFor(async () => expect(await f.pending()).toBe(false))
+      }
+      await launch(f.app, 'claude-desktop')
+      expect(f.open).toHaveBeenCalledOnce()
+      expect(await f.pending()).toBe(false)
     })
 
     it('uses the current running state on the next open after switching an external tool', async () => {

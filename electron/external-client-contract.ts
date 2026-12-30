@@ -3,6 +3,10 @@ import { claudeDesktopDownloadPageUrl } from './claude-desktop-install-failure'
 import type { ExternalClientCheckResult } from './external-client-connection'
 import type { ExternalToolId, WorkBuddyEdition } from './external-tool-config'
 
+// Only compare processes in the main process. Symbol keys survive object spreads but
+// are omitted from both structured clones (IPC) and the JSON snapshot cache.
+export const externalClientProcessIds = Symbol('externalClientProcessIds')
+
 export interface ExternalClientRuntimeStatus {
   tool: ExternalToolId
   installed: boolean
@@ -10,6 +14,7 @@ export interface ExternalClientRuntimeStatus {
   path: string | null
   installDirectory: string | null
   running: boolean
+  readonly [externalClientProcessIds]?: readonly number[]
   installSupported: boolean
   launchSupported: boolean
   detectionError: string | null
@@ -218,6 +223,12 @@ export interface ExternalClientConfigRequest {
    * 不写、报错，免得盖掉客户这几秒里自己刚保存的那份。缺省 = 客户自己点的保存（旧行为）。
    */
   automatic?: true
+}
+
+/** 仅主进程内确认换号时使用。核过的清单和本机配置一起决定替代型号。 */
+export interface ExternalAccountModelFallback {
+  model: string
+  unavailable: ReadonlySet<string>
 }
 
 export interface ExternalClientConfigResult {
