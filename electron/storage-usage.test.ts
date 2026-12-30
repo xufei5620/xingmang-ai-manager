@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   clearThumbnailCache,
   createConcurrencyGate,
@@ -64,6 +64,24 @@ describe('measureDirectoryBytes', () => {
     await expect(measureDirectoryBytes(folder, options)).resolves.toBe(100)
     writeFile('many/more', 200)
     await expect(measureDirectoryBytes(folder, options)).rejects.toThrow()
+  })
+
+  it('counts a file that vanished while measuring as nothing, but an unreadable one as unknown', async () => {
+    writeFile('busy/kept.json', 100)
+    const saving = writeFile('busy/saving.tmp', 50)
+    const folder = path.join(root, 'busy')
+    const lstat = vi.spyOn(fs.promises, 'lstat')
+    try {
+      lstat.mockImplementation(async (file) => {
+        if (file === saving) throw Object.assign(new Error('gone'), { code: 'ENOENT' })
+        return fs.lstatSync(file)
+      })
+      await expect(measureDirectoryBytes(folder, { requireComplete: true })).resolves.toBe(100)
+      lstat.mockRejectedValue(Object.assign(new Error('denied'), { code: 'EPERM' }))
+      await expect(measureDirectoryBytes(folder, { requireComplete: true })).rejects.toThrow('denied')
+    } finally {
+      lstat.mockRestore()
+    }
   })
 
   // Real symbolic links need the privilege Windows does not grant by default; the walk itself is the same.

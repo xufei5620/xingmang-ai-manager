@@ -80,6 +80,11 @@ const MEASURE_CONCURRENCY = 16
  */
 const MAXIMUM_MEASURED_ENTRIES = 500_000
 
+// A running task saves by renaming, so what readdir just listed may be gone. Gone uses nothing and is not unknown.
+function isGone(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === 'ENOENT'
+}
+
 export interface MeasureDirectoryOptions {
   gate?: ConcurrencyGate
   maximumEntries?: number
@@ -107,7 +112,7 @@ export async function measureDirectoryBytes(directory: string, options: MeasureD
   try {
     rootStats = await gate.run(() => fs.promises.stat(directory))
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0
+    if (isGone(error)) return 0
     throw error
   }
   if (!rootStats.isDirectory()) return rootStats.isFile() ? rootStats.size : 0
@@ -121,7 +126,7 @@ export async function measureDirectoryBytes(directory: string, options: MeasureD
     try {
       entries = await gate.run(() => fs.promises.readdir(current, { withFileTypes: true }))
     } catch (error) {
-      if (current === directory || options.requireComplete) throw error
+      if (current === directory || (options.requireComplete && !isGone(error))) throw error
       continue
     }
     const files: string[] = []
@@ -138,7 +143,7 @@ export async function measureDirectoryBytes(directory: string, options: MeasureD
         const stats = await fs.promises.lstat(file)
         return stats.isFile() ? stats.size : 0
       } catch (error) {
-        if (options.requireComplete) throw error
+        if (options.requireComplete && !isGone(error)) throw error
         // Gone or locked since readdir listed it: counts as nothing.
         return 0
       }
