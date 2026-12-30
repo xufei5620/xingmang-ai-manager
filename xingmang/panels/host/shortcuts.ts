@@ -11,7 +11,7 @@ export interface ShortcutState {
   readonly phase: HostAccountPhase
   /** 登录着又去登录页加一个账号，这时左侧栏和菜单都不在。 */
   readonly signingIn: boolean
-  /** 打开着网页作品：去帮助会把它关掉，填了一半的字就没了。返回也一样，见 HostApp 给外壳的 onBack。 */
+  /** 帮助、新建对话、返回都会关闭网页作品，填了一半的字就没了。设置只在上面盖一层。 */
   readonly webWorkOpen: boolean
 }
 
@@ -33,7 +33,7 @@ export function readPageShortcut(event: KeyPress, platform: DesktopPlatform): Sh
 /** 登录页和托盘一样能开本机设置。加账号和登录过期时先处理这一层，不换底下的页面。 */
 export function runPageShortcut(event: KeyPress, state: ShortcutState, dialogOpen: boolean, open: (page: ShortcutPage) => void): void {
   const page = readPageShortcut(event, state.platform)
-  if (page === null || (page === 'help' && state.webWorkOpen) || event.defaultPrevented || state.signingIn) return
+  if (page === null || (state.webWorkOpen && page !== 'settings') || event.defaultPrevented || state.signingIn) return
   if (state.phase !== 'signed-in' && state.phase !== 'restoring' && !(state.phase === 'signed-out' && page === 'settings')) return
   event.preventDefault()
   // 按住不放只算一次；弹窗开着时不把底下的页面换掉。

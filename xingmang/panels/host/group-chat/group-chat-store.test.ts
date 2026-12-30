@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { GROUP_CHAT_LIMITS, type GroupChatEvent, type GroupChatFollowUpDraft, type GroupChatFollowUpInput, type GroupChatStartDraft, type GroupChatView } from '../../../core/group-chat-contract'
 import { createMockGroupChatMember, createMockGroupChatView, mockGroupChatAdoptionPreview, mockGroupChatInspection, mockGroupChatMembers } from '../../../core/mocks/group-chat-mock'
 import type { ToastMessage } from '../../ui/Toast'
-import { groupChatKeeperOf, pageDraftLabels } from '../page-drafts'
+import { groupChatKeeperOf, pageDraftLabels, watchPageDrafts } from '../page-drafts'
 import { createGroupChatKeeper, createGroupChatStore, maximumImageBytes, placeGroup, type GroupChatDomain, type GroupChatKeeper, type GroupChatStore } from './group-chat-store'
 
 const lease = { siteId: 'xm', userId: 7, sessionRevision: 1 } as const
@@ -363,6 +363,24 @@ describe('the group chat page on real data', () => {
     // 字没动，换了勾选也不丢上次的编号和收件人。
     live.changeFollowUp(groupId, { chosenIds: ['claude'] })
     expect(events.saveFollowUpDraft).toHaveBeenLastCalledWith({ ...sent, chosenIds: ['claude'], unconfirmed: true })
+  })
+
+  it('keeps failed group edits busy off page until the latest save succeeds or the draft is cleared', async () => {
+    const scope = {}
+    const reports: boolean[] = []
+    const stop = watchPageDrafts(scope, (busy) => reports.push(busy))
+    const { domain } = createDomain({ saveStartDraft: async () => failed('STORAGE_FAILED') })
+    const live = await open(domain, groupChatKeeperOf(scope))
+    live.changeDraft({ text: '新群聊' })
+    await vi.waitFor(() => expect(pageDraftLabels(scope)).toEqual(['AI 群聊']))
+    live.dispose()
+    expect(reports).toEqual([false, true])
+    const again = await open(createDomain().domain, groupChatKeeperOf(scope))
+    await vi.waitFor(() => expect(reports.at(-1)).toBe(false))
+    again.changeFollowUp(group.groupId, { text: '追问' })
+    expect(reports.at(-1)).toBe(true)
+    await vi.waitFor(() => expect(reports).toEqual([false, true, false, true, false]))
+    stop()
   })
 
   it('tells a refused follow-up from one that may have been sent after reopening', async () => {

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { TeamworkSnapshot } from '../../../../core/teamwork-contract'
 import { hasTeamworkDraft, teamworkDraftsOf } from './drafts'
 import type { TeamworkDomains } from './teamwork-session'
+import { watchPageDrafts } from '../../page-drafts'
 
 function storage() {
   const listFollowUpDrafts = vi.fn<TeamworkDomains['teamwork']['listFollowUpDrafts']>().mockResolvedValue({ ok: true, data: [] })
@@ -16,6 +17,19 @@ function fixture() {
 }
 
 describe('unsent teamwork messages', () => {
+  it('releases the renderer on a save receipt even after the conversation has unmounted', async () => {
+    const { session, drafts } = fixture()
+    const reports: boolean[] = []
+    const stop = watchPageDrafts(session, (busy) => reports.push(busy))
+    const close = drafts.connect('a', storage(), () => undefined)
+    await vi.waitFor(() => expect(drafts.read('a').loading).toBe(false))
+    drafts.change('a', '补充')
+    close()
+    expect(reports).toEqual([false, true])
+    await vi.waitFor(() => expect(reports).toEqual([false, true, false]))
+    stop()
+  })
+
   it('warn on leaving only while something this account wrote is not on disk', async () => {
     const { session, drafts } = fixture()
     const { listFollowUpDrafts, saveFollowUpDraft } = storage()

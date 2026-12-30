@@ -9,6 +9,20 @@ export interface QuestionAnswer {
 
 export type QuestionAnswers = Readonly<Record<string, QuestionAnswer>>
 
+interface QuestionProgress {
+  answers: QuestionAnswers
+  index: number
+}
+
+/** 保密题只在眼前的卡片上填写，换页后需要重填。同一组里别的答案和进度照常留下。 */
+export function keepQuestionProgress({ answers, index }: QuestionProgress, questions: readonly ChatQuestionItem[]): QuestionProgress | undefined {
+  const kept = questions.flatMap(({ id, secretInput }) => {
+    const answer = answers[id]
+    return !secretInput && answer && (answer.selected.length || answer.text || answer.skipped) ? [[id, answer] as const] : []
+  })
+  return kept.length ? { index, answers: Object.fromEntries(kept) } : undefined
+}
+
 export interface QuestionResponse {
   answers: Readonly<Record<string, ReadonlyArray<string>>>
   freeTextAnswers?: Readonly<Record<string, string>>

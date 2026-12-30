@@ -22,7 +22,7 @@ async function installFakeHost({ platform, payments }) {
   }
   const names = { dsh: 'DeepSeek', codex: 'Codex', claude: 'Claude Code' }
   const installed = { dsh: true, codex: false, claude: false }
-  const world = window.world = { calls: [], catalogReads: 0 }
+  const world = window.world = { calls: [], activity: [], catalogReads: 0 }
   world.balance = (quota, sessionRevision = 1, siteId = 'xm') => billingEvents.emit({
     type: 'balance-changed', sessionRevision, balance: { quota, quotaPerUnit: 100, displayAmount: quota / 100, siteId },
   })
@@ -134,9 +134,9 @@ async function installFakeHost({ platform, payments }) {
     await inOwnTask()
   }
   world.missing = (providerId) => { installed[providerId] = false }
-  world.pauseFirstMessage = () => {
+  world.showFirstMessage = (phase) => {
     const draft = { providerId: 'dsh', text: '等我装好再发', attachmentIds: [], skillIds: [], folderId: null }
-    firstRun = { ...firstRun, pendingSend: { ...pendingSend, phase: 'paused-on-install-failed', pendingSendId: 'p1', canWithdraw: true, canEdit: true, draft } }
+    firstRun = { ...firstRun, pendingSend: { ...pendingSend, phase, pendingSendId: 'p1', canWithdraw: true, canEdit: true, draft } }
     firstRunEvents.emit({ type: 'pending-send-changed', sessionRevision: 1, pendingSend: firstRun.pendingSend })
   }
   world.reconnect = () => { reachable = true }
@@ -186,7 +186,10 @@ async function installFakeHost({ platform, payments }) {
   }
   if (payments) domains.payments = service({ subscribe: quiet, getCurrent: async () => ok(null) })
   window.xingmangUi = {
-    window: service({ subscribe: quiet, openLink: record('openLink'), getState: async () => ok({ platform, maximized: false, theme: 'light', themeChoice: 'auto' }) }),
+    window: service({
+      subscribe: quiet, openLink: record('openLink'), getState: async () => ok({ platform, maximized: false, theme: 'light', themeChoice: 'auto' }),
+      reportReady: async (activity) => { world.activity.push(activity); return ok({ recorded: true }) },
+    }),
     account: service({ getSession: async () => ok(session), subscribe: accountEvents.subscribe }),
     billing: service({
       subscribe: billingEvents.subscribe,
@@ -785,10 +788,40 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await calls(page), [['agents.install', { toolIds: ['codex'] }]])
   }))
 
+  check('an unsent addition during installation keeps the window busy across pages until cleared', (shared) => withHost(shared, async (page) => {
+    await page.evaluate(() => {
+      window.world.missing('dsh')
+      window.world.showFirstMessage('queued-for-install')
+      return window.world.showInstall('dsh', 'installing-runtime', { step: 'runtime' })
+    })
+    const view = page.locator('.composer-notice').getByRole('button', { name: '查看' })
+    const input = page.getByPlaceholder('补充要求')
+    const activity = () => page.evaluate(() => window.world.activity)
+    const idle = { busy: false, work: [] }
+    const busy = { busy: true, work: [] }
+    await view.click()
+    await input.waitFor()
+    await page.waitForFunction(() => window.world.activity.length > 0)
+    assert.deepEqual(await activity(), [idle])
+    await input.fill('加上日期，保留格式')
+    await nextPaint(page)
+    assert.deepEqual(await activity(), [idle, busy])
+    await goHome(page)
+    await input.waitFor({ state: 'detached' })
+    assert.deepEqual(await activity(), [idle, busy])
+    await view.click()
+    assert.equal(await input.inputValue(), '加上日期，保留格式')
+    assert.deepEqual(await activity(), [idle, busy])
+    await input.fill('')
+    await nextPaint(page)
+    assert.deepEqual(await activity(), [idle, busy, idle])
+    assert.deepEqual(await calls(page), [])
+  }))
+
   check('a pending first message stays in place across the in-app top-up and a single install retry', (shared) => withHost(shared, async (page) => {
     await page.evaluate(() => {
       window.world.missing('dsh')
-      window.world.pauseFirstMessage()
+      window.world.showFirstMessage('paused-on-install-failed')
       return window.world.showInstall('dsh', 'failed', { actionHint: 'topup', failureKind: 'unknown', customerMessage: '当前账号余额为 $0，充值后即可安装。' })
     })
     await page.locator('.composer-notice').getByRole('button', { name: '查看' }).click({ timeout: 3000 })

@@ -1,11 +1,23 @@
 import { describe, expect, it } from 'vitest'
 import type { ChatQuestionItem } from '../../../core/chat-contract'
-import { buildAnswer, chooseOption, createQuestionState, describeNote, findNextQuestion, skipQuestion, typeAnswer } from './question-state'
+import { buildAnswer, chooseOption, createQuestionState, describeNote, findNextQuestion, keepBotProgress, skipQuestion, typeAnswer } from './question-state'
 
 const single: ChatQuestionItem = { id: 'a', question: '是否计入销售额？', multiSelect: false, allowFreeText: true, options: [{ label: '不计入' }, { label: '计入', recommended: true }] }
 const multiple: ChatQuestionItem = { id: 'b', question: '包含哪些？', multiSelect: true, allowFreeText: true, options: [{ label: '甲' }, { label: '乙' }] }
 
 describe('question answers', () => {
+  it('keeps only the non-private answers and meaningful progress across visits', () => {
+    const secret = { ...single, secretInput: true }
+    const ordinary = typeAnswer(chooseOption(createQuestionState(), multiple, '乙'), multiple, '补充')
+    const state = { ...typeAnswer(ordinary, secret, '不应保留'), index: 1, remember: true, note: '不能记' }
+    expect(keepBotProgress(state, [secret, multiple])).toEqual({ ...ordinary, index: 1 })
+    expect(keepBotProgress({ ...state, index: 0 }, [secret])).toBeUndefined()
+    expect(keepBotProgress(typeAnswer(createQuestionState(), single, ''), [single])).toBeUndefined()
+    expect(keepBotProgress({ ...createQuestionState(), index: 1 }, [single, multiple])).toBeUndefined()
+    const remember = { ...createQuestionState(), remember: true }
+    expect(keepBotProgress(remember, [single])).toEqual(remember)
+  })
+
   it('reports an unanswered question instead of choosing the recommended option', () => {
     expect(buildAnswer(createQuestionState(), { questions: [single] })).toEqual({ answers: {}, unanswered: true })
     expect(buildAnswer(skipQuestion(chooseOption(createQuestionState(), single, '计入'), single), { questions: [single] })).toEqual({ answers: {}, unanswered: true })

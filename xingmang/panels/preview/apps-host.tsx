@@ -15,6 +15,7 @@ import type { XingmangUiBridgeApi } from '../host/bridge'
 declare global {
   interface Window {
     appsHost: {
+      activity: unknown[]
       calls: Array<readonly [name: string, input?: unknown]>
       history?: boolean
       historyScans: number
@@ -312,6 +313,12 @@ function sessionOf(userId: number) {
 }
 
 const fake = createFakeBridge({
+  window: {
+    reportReady: async (activity) => {
+      window.appsHost.activity.push(activity)
+      return ok({ recorded: true as const })
+    },
+  },
   chat: {
     async createConversation() {
       calls.push(['createConversation'])
@@ -354,6 +361,7 @@ function worksForSession(session: number | null) {
   }
 }
 window.appsHost = {
+  activity: [],
   calls,
   historyScans: 0,
   reportRecovery(count, createdByDefault, sessionRevision = revision) {

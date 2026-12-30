@@ -130,6 +130,55 @@ export default function register({ check, open, visit }) {
     await visit(page, `/xingmang/panels/host/index.html${search}`, '.xm-sidebar')
   }
 
+  check('group question drafts stay with each member when switching prompts and leaving the page', async (shared) => {
+    await openGroupChat('1新建')
+    const page = await shared.context().browser().newPage()
+    const errors = []
+    page.on('pageerror', error => errors.push(error.message))
+    try {
+      await visitGroupHost(page, shared)
+      await page.evaluate(async () => {
+        const { groupChat } = window.xingmangUi.domains.forSession()
+        const [base] = (await import('/xingmang/panels/fixtures/group-chat.ts')).groupChatUndrawnFixtures.awaiting.groups
+        const initial = await groupChat.getSnapshot()
+        const members = base.members.slice(0, 2).map((member, index) => ({
+          ...member, displayName: index ? '乙' : '甲',
+          pendingRequest: {
+            ...member.pendingRequest, kind: 'question', requestId: 'same-id',
+            questions: [{ id: 'cover', question: '哪张做封面？', options: [] }],
+          },
+        }))
+        const group = { ...base, presentation: 'answers', members }
+        groupChat.getSnapshot = async () => ({ ok: true, data: { ...initial.data, groups: [group] } })
+        groupChat.readAnswers = async () => ({ ok: true, data: group })
+      })
+      const sidebar = page.locator('.xm-sidebar')
+      async function enter() {
+        await sidebar.getByRole('button', { name: /^AI 群聊/ }).click()
+        await page.locator('.group-chat-entry').click()
+        await page.locator('.group-chat-prompt').waitFor()
+      }
+      async function answerOf(name) {
+        await page.getByRole('button', { name: '查看 ' + name + ' 的请求' }).click()
+        return page.getByRole('region', { name: name + ' 待确认' }).getByRole('textbox')
+      }
+      await enter()
+      await (await answerOf('甲')).fill('用合影')
+      const other = await answerOf('乙')
+      assert.equal(await other.inputValue(), '')
+      await other.fill('用风景')
+      assert.equal(await (await answerOf('甲')).inputValue(), '用合影')
+      await sidebar.getByRole('button', { name: '首页', exact: true }).click()
+      await page.locator('.group-chat-main').waitFor({ state: 'detached' })
+      await enter()
+      assert.equal(await (await answerOf('乙')).inputValue(), '用风景')
+      assert.deepEqual(await page.evaluate(() => window.groupActions), [])
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
+  })
+
   check('a group approval identifies the task and adoption lets the customer stop only its peers', async (shared) => {
     await openGroupChat('1新建')
     const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })

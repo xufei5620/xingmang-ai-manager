@@ -12,6 +12,7 @@ import { BotSettingsCard, ChangeFolderButton } from './BotSettingsCard'
 import { describeOlderResult, formatDate, formatWeekday, readRunDate, resolveHeaderActions, resolveNotice, resolvePresetSchedule, type NoticeAction } from './bot-state'
 import { NewsPaper, NewsSettings, NewsWorking } from './NewsBoard'
 import { QuestionCard } from './QuestionCard'
+import { useQuestionDraftKeys } from '../shared/question-drafts'
 import { ResultCard } from './ResultCard'
 import { TidyBoard, TidyStart } from './TidyBoard'
 import type { ActionResult, BotsActions } from './types'
@@ -141,6 +142,7 @@ function CustomBody({ bot, now, actions }: BotDetailProps) {
   const working = state === 'running' || state === 'queued'
   const skipped = state === 'running' && history[0]?.outcome === 'skipped-still-running'
   const stopped = state === 'stopped' && question !== null
+  const [draftId] = useQuestionDraftKeys('bot', companionId, question && !stopped ? [[question.conversationId, question.turnId, question.requestId]] : [])
   const older = describeOlderResult(bot, now)
   const stuck = bot.stopReason !== null && bot.stopReason !== 'customer'
   return (
@@ -148,7 +150,7 @@ function CustomBody({ bot, now, actions }: BotDetailProps) {
       {question && !stopped && state !== 'paused' && (
         <>
           <h2 className="bots-question-day">{describeRun(currentRun)}<PendingTag>待回答</PendingTag></h2>
-          <QuestionCard key={question.requestId} request={question} restored={bot.questionRestored} onAnswer={(answer) => actions.onAnswer(companionId, question.requestId, answer)} onStop={() => actions.onStop(companionId)} />
+          <QuestionCard key={question.requestId} draftId={draftId} request={question} restored={bot.questionRestored} onAnswer={(answer) => actions.onAnswer(companionId, question.requestId, answer)} onStop={() => actions.onStop(companionId)} />
         </>
       )}
       {stopped && (

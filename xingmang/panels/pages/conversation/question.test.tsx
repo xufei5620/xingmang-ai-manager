@@ -4,7 +4,8 @@ import { describe, expect, it, vi } from 'vitest'
 import type { ChatConversationDetail, ChatMessageRecord, ChatQuestionItem, ChatQuestionPromptRequest } from '../../../core/chat-contract'
 import { askQuestions, questionScenarios } from '../../fixtures/questions'
 import { buildConversationFixture } from '../../fixtures/conversation'
-import { buildRecordEntries, buildQuestionResponse, canAnswerLater, chooseOption, findNextQuestion, skipQuestion, writeLateAnswer, writeText, type QuestionAnswers } from './question-draft'
+import { createQuestionDraftStore, hasQuestionDraft, questionDraftId, reconcileConversationQuestions, subscribeQuestionDrafts } from '../shared/question-drafts'
+import { buildRecordEntries, buildQuestionResponse, canAnswerLater, chooseOption, findNextQuestion, keepQuestionProgress, skipQuestion, writeLateAnswer, writeText, type QuestionAnswers } from './question-draft'
 import { logQuestionEvent, logQuestionResponse, mergeQuestionRecords, settleQuestion } from './question-log'
 import { QuestionCard } from './QuestionCard'
 import { QuestionRecord } from './QuestionRecord'
@@ -17,6 +18,16 @@ const secret: ChatQuestionItem = { id: 'key', question: '请输入密钥', multi
 const questions = [single, multiple, secret]
 
 describe('question draft', () => {
+  it('keeps the current step and skips but drops private fields and cleared answers', () => {
+    const ordinary = skipQuestion(writeText(chooseOption({}, multiple, 1), multiple, '补充'), single)
+    const answers = writeText(ordinary, secret, '不能留下')
+    expect(keepQuestionProgress({ answers, index: 2 }, questions)).toEqual({ answers: ordinary, index: 2 })
+    expect(keepQuestionProgress({ answers, index: 0 }, [secret])).toBeUndefined()
+    expect(keepQuestionProgress({ answers: writeText({}, multiple, ''), index: 0 }, questions)).toBeUndefined()
+    expect(keepQuestionProgress({ answers: writeText({}, multiple, ''), index: 1 }, questions)).toBeUndefined()
+    expect(keepQuestionProgress({ answers: writeText({}, secret, '不保留'), index: 2 }, questions)).toBeUndefined()
+  })
+
   it('never sends both a choice and written text for a single-choice question', () => {
     const chosen = chooseOption({}, single, 1)
     expect(buildQuestionResponse([single], writeText(chosen, single, '网页'))).toEqual({ answers: {}, freeTextAnswers: { format: '网页' } })
@@ -66,6 +77,7 @@ describe('question draft with random inputs', () => {
         else if (question.options.length > 0) answers = chooseOption(answers, question, option)
       }
       answers = writeText(answers, secret, key)
+      expect(keepQuestionProgress({ answers, index: 2 }, questions)?.answers ?? {}).not.toHaveProperty(secret.id)
       const response = buildQuestionResponse(questions, answers)
       expect(response.freeTextAnswers?.key).toBe(key)
       expect(JSON.stringify(buildRecordEntries(questions, response))).not.toContain(key)
@@ -82,6 +94,51 @@ describe('question draft with random inputs', () => {
 const user: ChatMessageRecord = { messageId: 'user', turnId: 'turn-1', role: 'user', content: '写通知', createdAt: '2025-12-26T06:00:00.000Z', status: 'completed' }
 const reply: ChatMessageRecord = { ...user, messageId: 'reply', role: 'assistant', content: '先确认格式。' }
 const request: ChatQuestionPromptRequest = { kind: 'question', requestId: 'request-1', conversationId: 'conversation-orders', turnId: 'turn-1', sessionRevision: 1, questions: [single], createdAt: user.createdAt }
+
+describe('question drafts within a login', () => {
+  const { conversationId, turnId, requestId } = request
+  const id = questionDraftId('conversation', conversationId, turnId, requestId)
+  const written = { answers: writeText({}, single, '通知'), index: 0 }
+
+  it('drops a resolved question while away without clearing a stale, loading or unrelated conversation', () => {
+    const scope = {}
+    const store = createQuestionDraftStore(keepQuestionProgress)
+    const statuses: boolean[] = []
+    const unsubscribe = subscribeQuestionDrafts(scope, () => statuses.push(hasQuestionDraft(scope)))
+    store.write(scope, id, written, [single])
+    expect(store.read({}, id)).toBeUndefined()
+    const closed = { conversationId, pendingRequest: null }
+    reconcileConversationQuestions(scope, {})
+    reconcileConversationQuestions(scope, { [conversationId]: {} })
+    reconcileConversationQuestions(scope, { [conversationId]: { detail: closed, detailStale: true } })
+    reconcileConversationQuestions(scope, { [conversationId]: { detail: { ...closed, conversationId: 'other' } } })
+    reconcileConversationQuestions(scope, { [conversationId]: { detail: { conversationId, pendingRequest: { ...request } } } })
+    expect(store.read(scope, id)).toEqual(written)
+    expect(statuses).toEqual([true])
+    reconcileConversationQuestions(scope, { [conversationId]: { detail: closed } })
+    expect(store.read(scope, id)).toBeUndefined()
+    expect(statuses).toEqual([true, false])
+    unsubscribe()
+    store.write(scope, id, written, [single])
+    expect(statuses).toEqual([true, false])
+  })
+
+  it('retires a superseded turn without touching another source or object using the same request id', () => {
+    const scope = {}
+    const store = createQuestionDraftStore(keepQuestionProgress)
+    const group = questionDraftId('group', conversationId, turnId, requestId)
+    const other = questionDraftId('conversation', 'second', turnId, requestId)
+    for (const key of [id, group, other]) store.write(scope, key, written, [single])
+    const pendingRequest = { ...request, turnId: 'new-turn' }
+    reconcileConversationQuestions(scope, { [conversationId]: { detail: { conversationId, pendingRequest } } })
+    expect(store.read(scope, id)).toBeUndefined()
+    expect(store.read(scope, other)).toEqual(written)
+    expect(store.read(scope, group)).toEqual(written)
+    expect(hasQuestionDraft(scope)).toBe(true)
+    for (const key of [group, other]) store.write(scope, key, { answers: {}, index: 0 }, [single])
+    expect(hasQuestionDraft(scope)).toBe(false)
+  })
+})
 
 function conversation(change: Partial<ChatConversationDetail> = {}): ChatConversationDetail {
   const { state } = buildConversationFixture({ detail: { messages: [user, reply], ...askQuestions([single]), pendingRequest: request, ...change } })

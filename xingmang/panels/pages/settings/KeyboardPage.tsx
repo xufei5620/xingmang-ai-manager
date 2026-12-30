@@ -38,7 +38,7 @@ interface KeyboardPageProps {
 }
 
 export const appShortcuts: ReadonlyArray<ReservedShortcut> = [
-  { label: '新建对话', note: '光标在作品里时除外', keys: ['CommandOrControl', 'N'] },
+  { label: '新建对话', note: '打开网页作品或光标在作品里时除外', keys: ['CommandOrControl', 'N'] },
   { label: '搜索页面、设置和对话', keys: ['CommandOrControl', 'K'] },
   { label: '打开设置', keys: ['CommandOrControl', ','] },
   { label: '帮助与客服', note: '打开网页作品时除外', keys: ['F1'] },
