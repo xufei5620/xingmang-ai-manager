@@ -167,6 +167,7 @@ describe('cli install service', () => {
 // 托管目录替换和 Grok 链接事务，npm、签名/版本探针和终端配置都不碰本机。
 describe('npm install commit', () => {
   interface WorkbenchChecks {
+    seedPrefix?(prefix: string): void
     verified(): void
     assertAllowed(): Promise<void>
     prepare(registerRollback?: CliTerminalAccessTarget['registerRollback']): Promise<void>
@@ -190,6 +191,7 @@ describe('npm install commit', () => {
     fs.mkdirSync(prefix)
     const original = fs.statSync(prefix, { bigint: true })
     fs.writeFileSync(path.join(prefix, 'other-tool.txt'), 'untouched')
+    workbench?.seedPrefix?.(prefix)
     vi.spyOn(os, 'homedir').mockReturnValue(root)
     vi.spyOn(userPrefix, 'resolveSameUserNpmPrefix').mockResolvedValue(
       platform === 'win32' ? { prefix, userConfigPath: path.join(root, '.npmrc') } : null,
@@ -418,6 +420,28 @@ describe('npm install commit', () => {
     expect(fs.readFileSync(path.join(run.prefix, 'other-tool.txt'), 'utf8')).toBe('untouched')
     expect(committed).not.toHaveBeenCalled()
     expect(installGitRuntime).not.toHaveBeenCalled()
+  })
+
+  it.runIf(process.platform === 'win32')('updates Codex alongside a linked Claude executable in the managed Windows prefix', async () => {
+    const pkg = path.join('node_modules', '@anthropic-ai', 'claude-code')
+    const bin = path.join(pkg, 'bin', 'claude.exe')
+    const native = path.join(pkg, 'node_modules', '@anthropic-ai', 'claude-code-win32-x64', 'claude.exe')
+    const committed = vi.fn()
+    const run = startInstall('codex', 'win32', {
+      verified: vi.fn(), assertAllowed: async () => {}, prepare: vi.fn(), onCommitted: committed,
+      windowsExecutionMode: 'trusted-only',
+      seedPrefix(prefix) {
+        fs.mkdirSync(path.dirname(path.join(prefix, bin)), { recursive: true })
+        fs.mkdirSync(path.dirname(path.join(prefix, native)), { recursive: true })
+        fs.writeFileSync(path.join(prefix, native), 'existing Claude')
+        fs.linkSync(path.join(prefix, native), path.join(prefix, bin))
+      },
+    })
+    await run.job
+    expect(committed).toHaveBeenCalledOnce()
+    expect(run.sent).toContainEqual(expect.objectContaining({ state: 'success' }))
+    expect(fs.existsSync(run.installedManifest)).toBe(true)
+    for (const file of [bin, native]) expect(fs.readFileSync(path.join(run.prefix, file), 'utf8')).toBe('existing Claude')
   })
 
   it.runIf(process.platform === 'win32')('preserves the whole verified transaction while its backup is busy and never rolls it back', async () => {

@@ -8,7 +8,7 @@ import {
   managedNpmPrefix,
   managedProductRoot,
 } from './managed-cli-paths'
-import { readSafeUtf8File, writeAtomicSafeUtf8File } from './safe-local-data'
+import { assertNoReparseComponents, readSafeUtf8File, writeAtomicSafeUtf8File } from './safe-local-data'
 import {
   assertPlainDirectory,
   createTrustedTemporaryDirectory,
@@ -41,31 +41,101 @@ export function managedNpmDirectoryId(directory: string): string {
   return [stats.dev, stats.ino, stats.birthtimeNs].join(':')
 }
 
+function unverifiablePrefix(): Error {
+  return new Error('托管 npm 目录含有无法核对的文件，已停止安装')
+}
+
+interface PrefixLinks {
+  stats: fs.BigIntStats
+  names: string[]
+}
+
+function assertLinkedFile(expected: fs.BigIntStats, actual: fs.BigIntStats): void {
+  if (!actual.isFile() || actual.dev !== expected.dev || actual.ino !== expected.ino
+    || actual.nlink !== expected.nlink || actual.mode !== expected.mode || actual.size !== expected.size
+    || actual.mtimeNs !== expected.mtimeNs || actual.ctimeNs !== expected.ctimeNs) throw unverifiablePrefix()
+}
+
+// Claude's launcher and its platform package can name the same executable. Only the
+// prefix inventory can prove that every name is local. Keep the general bounded-file
+// reader single-link only, and bind this read to that inventory on both sides of open.
+function checkPrefixLinks(root: string, group: PrefixLinks): void {
+  if (BigInt(group.names.length) !== group.stats.nlink) throw unverifiablePrefix()
+  for (const name of group.names) {
+    const file = path.join(root, name)
+    assertNoReparseComponents(file, '托管 npm 文件')
+    assertLinkedFile(group.stats, fs.lstatSync(file, { bigint: true }))
+  }
+}
+
+async function linkedFileDigest(root: string, group: PrefixLinks): Promise<string> {
+  checkPrefixLinks(root, group)
+  const size = Number(group.stats.size)
+  if (!Number.isSafeInteger(size) || size < 0) throw unverifiablePrefix()
+  const handle = await fs.promises.open(
+    path.join(root, group.names[0]),
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0),
+  )
+  try {
+    assertLinkedFile(group.stats, await handle.stat({ bigint: true }))
+    const hash = createHash('sha256')
+    const buffer = Buffer.allocUnsafe(Math.min(size, 1024 * 1024))
+    let offset = 0
+    while (offset < size) {
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - offset), offset)
+      if (!bytesRead) throw unverifiablePrefix()
+      hash.update(buffer.subarray(0, bytesRead))
+      offset += bytesRead
+    }
+    assertLinkedFile(group.stats, await handle.stat({ bigint: true }))
+    return hash.digest('hex')
+  } finally {
+    await handle.close()
+  }
+}
+
 // A rollback must restore the entire shared prefix, including other tools. Hash relative
 // names and contents before the first move. POSIX npm bin links are data, never traversal.
 async function prefixDigest(root: string): Promise<string> {
   const hash = createHash('sha256')
+  const links = new Map<string, PrefixLinks>()
   async function visit(relative: string): Promise<void> {
     const directory = path.join(root, relative)
     assertPlainDirectory(directory, process.platform)
     for (const name of (await fs.promises.readdir(directory)).sort()) {
       const child = path.join(relative, name)
       const file = path.join(root, child)
-      const stats = await fs.promises.lstat(file)
+      const stats = await fs.promises.lstat(file, { bigint: true })
       if (stats.isDirectory()) {
         hash.update(JSON.stringify(['directory', child]))
         await visit(child)
       } else if (stats.isSymbolicLink() && process.platform !== 'win32') {
         hash.update(JSON.stringify(['link', child, await fs.promises.readlink(file)]))
-      } else if (stats.isFile() && stats.nlink === 1) {
-        const { sha256 } = await readBoundedFileDigest(file, Math.max(1, stats.size), '托管 npm 文件')
-        hash.update(JSON.stringify(['file', child, stats.mode, sha256]))
+      } else if (stats.isFile() && stats.nlink === 1n) {
+        const { sha256 } = await readBoundedFileDigest(file, Math.max(1, Number(stats.size)), '托管 npm 文件')
+        hash.update(JSON.stringify(['file', child, Number(stats.mode), sha256]))
+      } else if (stats.isFile() && stats.nlink > 1n && stats.ino !== 0n) {
+        const key = `${stats.dev}:${stats.ino}`
+        const group = links.get(key)
+        if (group) {
+          assertLinkedFile(group.stats, stats)
+          group.names.push(child)
+        } else {
+          links.set(key, { stats, names: [child] })
+        }
       } else {
-        throw new Error('托管 npm 目录含有无法核对的文件，已停止安装')
+        throw unverifiablePrefix()
       }
     }
   }
   await visit('')
+  // Append groups in traversal order. Existing single-link recovery records keep
+  // their exact digest, while splitting or regrouping identical files changes it.
+  for (const group of links.values()) {
+    const digest = await linkedFileDigest(root, group)
+    hash.update(JSON.stringify(['hardlinks', group.names, Number(group.stats.mode), digest]))
+  }
+  for (const group of links.values()) checkPrefixLinks(root, group)
   return hash.digest('hex')
 }
 

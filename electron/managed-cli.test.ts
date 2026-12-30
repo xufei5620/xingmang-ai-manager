@@ -64,6 +64,17 @@ async function interruptBeforePromotion(prefix: string, transaction: string, ver
   return staged
 }
 
+function linkedClaudeFiles(prefix: string) {
+  const pkg = path.join(prefix, 'node_modules', '@anthropic-ai', 'claude-code')
+  const bin = path.join(pkg, 'bin', 'claude.exe')
+  const native = path.join(pkg, 'node_modules', '@anthropic-ai', 'claude-code-win32-x64', 'claude')
+  fs.mkdirSync(path.dirname(bin), { recursive: true })
+  fs.mkdirSync(path.dirname(native), { recursive: true })
+  fs.writeFileSync(native, 'old executable')
+  fs.linkSync(native, bin)
+  return { bin, native }
+}
+
 describe('managed CLI paths', () => {
   it('keeps the permanent npm prefix and cache below ProgramData', () => {
     const env = { ProgramData: 'E:\\attacker' }
@@ -259,6 +270,99 @@ describe('managed CLI paths', () => {
 
     await expect(ensureManagedNpmLayout(options)).rejects.toThrow('多个未完成的 npm 安装事务')
   })
+
+  it('hashes a linked Claude binary once per check and restores both names after interrupted promotion', async () => {
+    const options = layoutOptionsForThisPlatform()
+    const { prefix, cacheRoot } = await ensureManagedNpmLayout(options)
+    const { bin, native } = linkedClaudeFiles(prefix)
+    const original = fs.statSync(bin, { bigint: true })
+    const transaction = path.join(cacheRoot, 'npm-transaction-crash')
+    const open = vi.spyOn(fs.promises, 'open')
+    const binaryReads = () => open.mock.calls.filter(([file]) => ['claude', 'claude.exe'].includes(path.basename(String(file))))
+    try {
+      const staged = await interruptBeforePromotion(prefix, transaction)
+      expect(binaryReads()).toHaveLength(1)
+      open.mockClear()
+      fs.renameSync(staged, prefix)
+      await ensureManagedNpmLayout(options)
+      expect(binaryReads()).toHaveLength(1)
+    } finally {
+      open.mockRestore()
+    }
+    expect(fs.existsSync(transaction)).toBe(false)
+    for (const file of [bin, native]) {
+      expect(fs.statSync(file, { bigint: true })).toMatchObject({ ino: original.ino, nlink: 2n })
+      expect(fs.readFileSync(file, 'utf8')).toBe('old executable')
+    }
+  })
+
+  it('does not read a linked file or move the old prefix unless all names are inside it', async () => {
+    const { prefix, cacheRoot } = await ensureManagedNpmLayout(layoutOptionsForThisPlatform())
+    const { bin, native } = linkedClaudeFiles(prefix)
+    fs.linkSync(bin, path.join(cacheRoot, 'outside'))
+    const transaction = path.join(cacheRoot, 'npm-transaction-external')
+    const open = vi.spyOn(fs.promises, 'open')
+    try {
+      await expect(interruptBeforePromotion(prefix, transaction)).rejects.toThrow('无法核对')
+      expect(open.mock.calls.some(([file]) => file === bin || file === native)).toBe(false)
+    } finally {
+      open.mockRestore()
+    }
+    expect(fs.existsSync(path.join(transaction, 'prefix-recovery'))).toBe(false)
+    expect(fs.readFileSync(bin, 'utf8')).toBe('old executable')
+  })
+
+  it('checks every chunk of linked files and every name in separate groups with random inputs', async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 2, max: 5 }), fc.integer({ min: 1, max: 256 }), async (count, tail) => {
+      const options = layoutOptionsForThisPlatform()
+      const { prefix, cacheRoot } = await ensureManagedNpmLayout(options)
+      const transaction = path.join(cacheRoot, 'npm-transaction-groups')
+      const bytes = Buffer.alloc(1024 * 1024 + tail)
+      for (const name of ['a', 'b']) {
+        const file = path.join(prefix, name)
+        fs.writeFileSync(file, bytes)
+        for (let i = 1; i < count; i++) fs.linkSync(file, file + i)
+      }
+      const staged = await interruptBeforePromotion(prefix, transaction)
+      fs.renameSync(staged, prefix)
+      const previous = path.join(transaction, 'previous-prefix')
+      const first = path.join(previous, 'a1')
+      const second = path.join(previous, 'b1')
+      bytes[bytes.length - 1] = 1
+      fs.writeFileSync(first, bytes)
+      await expect(ensureManagedNpmLayout(options)).rejects.toThrow('备份完整')
+      bytes[bytes.length - 1] = 0
+      fs.writeFileSync(first, bytes)
+      // Same names, contents and link counts, but a different pairing.
+      fs.unlinkSync(first)
+      fs.unlinkSync(second)
+      fs.linkSync(path.join(previous, 'b'), first)
+      fs.linkSync(path.join(previous, 'a'), second)
+      await expect(ensureManagedNpmLayout(options)).rejects.toThrow('备份完整')
+      expect(fs.readFileSync(path.join(prefix, 'version.txt'), 'utf8')).toBe('new')
+    }), { numRuns: 8 })
+  })
+
+  it.each(['edited', 'split into identical copies', 'linked outside'])(
+    'keeps both versions when a linked Claude backup is %s', async damage => {
+      const options = layoutOptionsForThisPlatform()
+      const { prefix, cacheRoot } = await ensureManagedNpmLayout(options)
+      const { bin } = linkedClaudeFiles(prefix)
+      const transaction = path.join(cacheRoot, 'npm-transaction-changed')
+      const staged = await interruptBeforePromotion(prefix, transaction)
+      fs.renameSync(staged, prefix)
+      const backup = path.join(transaction, 'previous-prefix', path.relative(prefix, bin))
+      if (damage === 'edited') fs.writeFileSync(backup, 'bad executable')
+      if (damage === 'split into identical copies') {
+        fs.unlinkSync(backup)
+        fs.writeFileSync(backup, 'old executable')
+      }
+      if (damage === 'linked outside') fs.linkSync(backup, path.join(cacheRoot, 'outside'))
+      await expect(ensureManagedNpmLayout(options)).rejects.toThrow(/无法确认|无法核对/)
+      expect(fs.readFileSync(path.join(prefix, 'version.txt'), 'utf8')).toBe('new')
+      expect(fs.existsSync(backup)).toBe(true)
+    },
+  )
 
   it('keeps a verified update when its previous prefix cannot be retired', async () => {
     const options = layoutOptionsForThisPlatform()
