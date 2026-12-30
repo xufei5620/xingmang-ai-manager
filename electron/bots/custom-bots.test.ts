@@ -1417,6 +1417,73 @@ describe('news', () => {
     expect(kit.requests).toHaveLength(1)
   })
 
+  it.each(['undo', 'retry'])('keeps one default after expiry and removes it from the next news request on unmark (%s)', async (action) => {
+    const companionId = await ready()
+    await kit.clock.advance(day)
+    const detail = await until(read(companionId), ({ result }) => result !== null)
+    const itemId = (detail.result as CompanionNewsResult).items[0]!.itemId
+    const reduce = (reduced: boolean) => service.setNewsItemReduced({ companionId, itemId, reduced })
+    const original = unwrap(await reduce(true)).memories[0]!
+    const undo = { companionId, restoreId: original.memoryId, text: original.text }
+    unwrap(await service.removeMemory({ companionId, memoryId: original.memoryId }))
+    if (action === 'retry') {
+      kit.storage.available = false
+      expect(await service.saveMemory(undo)).toMatchObject({ ok: false, error: { code: 'SECURE_STORAGE_UNAVAILABLE' } })
+      kit.storage.available = true
+    }
+    kit.signOut()
+    expect(await read(companionId)()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
+    kit.signIn('7')
+    unwrap(await reduce(true))
+    const restored = unwrap(await service.saveMemory(undo))
+    expect.soft(restored.memories).toEqual([original])
+    expect((restored.result as CompanionNewsResult).items[0]!.reduced).toBe(true)
+    const cleared = unwrap(await reduce(false))
+    expect.soft(cleared.memories).toEqual([])
+    expect((cleared.result as CompanionNewsResult).items[0]!.reduced).toBe(false)
+
+    await service.dispose()
+    // 第二天有新文章，确实要发一次请求，才能查到传过去的记忆。
+    web = { ...web, collect: async () => [{ url: 'https://example.com/new', title: '新文章', text }] }
+    service = start()
+    await service.start()
+    const reopened = unwrap(await read(companionId)())
+    expect.soft(reopened.memories).toEqual([])
+    expect((reopened.result as CompanionNewsResult).items[0]!.reduced).toBe(false)
+    await kit.clock.advance(day)
+    await until(read(companionId), ({ state }) => state === 'idle')
+    expect(kit.requests).toHaveLength(2)
+    expect(sent().at(-1)).not.toContain(original.text)
+  })
+
+  it('preserves an edited original, a handwritten copy and a different article with the same title after expiry', async () => {
+    const companionId = await ready()
+    answers(JSON.stringify({ items: [1, 2].map((article) => ({ article, topic: '手机', title: '同名', summary: '便宜了', quote: '折叠屏手机今天开卖' })) }))
+    await kit.clock.advance(day)
+    const detail = await until(read(companionId), ({ result }) => result !== null)
+    const { items } = detail.result as CompanionNewsResult
+    const reduce = (index: number, reduced: boolean) => service.setNewsItemReduced({ companionId, itemId: items[index]!.itemId, reduced })
+    const first = unwrap(await reduce(0, true)).memories[0]!
+    const edited = { ...first, text: '保留质检报道' }
+    unwrap(await service.saveMemory({ companionId, ...edited }))
+    unwrap(await service.removeMemory({ companionId, memoryId: edited.memoryId }))
+    const second = unwrap(await reduce(1, true)).memories[0]!
+    const manual = unwrap(await service.saveMemory({ companionId, text: first.text })).memories[1]!
+    kit.signOut()
+    kit.signIn('7')
+    const marked = unwrap(await reduce(0, true)).memories[2]!
+    expect(marked.memoryId).not.toBe(first.memoryId)
+    unwrap(await service.saveMemory({ companionId, restoreId: edited.memoryId, text: edited.text }))
+    unwrap(await service.removeMemory({ companionId, memoryId: marked.memoryId }))
+    kit.signOut()
+    kit.signIn('7')
+    unwrap(await reduce(0, true))
+    unwrap(await service.saveMemory({ companionId, restoreId: marked.memoryId, text: marked.text }))
+    const cleared = unwrap(await reduce(0, false))
+    expect(cleared.memories).toEqual([second, manual, edited])
+    expect((cleared.result as CompanionNewsResult).items.map((item) => item.reduced)).toEqual([false, true])
+  })
+
   it('keeps edited news memories separate from a later mark through batch undo, unmark and restart', async () => {
     const companionId = await ready()
     await kit.clock.advance(day)

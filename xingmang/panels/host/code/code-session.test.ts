@@ -362,6 +362,39 @@ describe('coding page session', () => {
     expect(chat.resend).not.toHaveBeenCalled()
   })
 
+  it.each([
+    [true, false], [true, true], [false, false], [false, true],
+  ] as const)('takes up only the stopped turn on a double click (missing: %s, progress: %s)', async (missing, progress) => {
+    const { session, api, chat, conversations, layout, notify } = createFixture({
+      projects: [project('shop', [conversation('a', { state: 'stopped', hasProgress: progress })])], tasks: [],
+    })
+    session.connect(api)
+    await settle()
+    const messages = [
+      createFakeMessage('m1', 't1', 'user', '写甲的说明'),
+      createFakeMessage('m2', 't1', 'assistant', '甲的说明写好了'),
+      ...(!missing ? [createFakeMessage('m3', 't2', 'user', '核对乙的字数')] : []),
+      {
+        ...createFakeMessage('m4', 't2', missing ? 'system' : 'assistant', !missing && progress ? '已核对第一段' : ''),
+        status: 'stopped' as const, stopReason: 'user-stopped' as const, hasProgress: progress, requestSent: progress,
+        ...(missing && { historyMissing: true as const }),
+      },
+    ]
+    chat.reload.mockImplementationOnce(async () => {
+      conversations.a = { status: 'ready', detail: createFakeConversation('a', {
+        messages, lastStopReason: 'user-stopped', lastStopHasProgress: progress, lastStopRequestSent: progress,
+      }) }
+      return { ok: true }
+    })
+    await Promise.all([session.resume('shop', 'a'), session.resume('shop', 'a')])
+    expect(layout().focusedId).toBe('a')
+    expect(chat.reload).toHaveBeenCalledExactlyOnceWith('a')
+    expect(chat.retry.mock.calls).toEqual(!missing && !progress ? [['a', 't2']] : [])
+    expect(chat.say.mock.calls).toEqual(!missing && progress ? [['a', '继续']] : [])
+    expect(chat.resend).not.toHaveBeenCalled()
+    expect(notify).not.toHaveBeenCalled()
+  })
+
   it('only opens a stale continue button if the workbench reports an unconfirmed send during reload', async () => {
     const { session, api, chat, conversations, emit } = createFixture({
       projects: [project('shop', [conversation('a', { state: 'failed', hasProgress: true })])], tasks: [],

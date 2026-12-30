@@ -11,6 +11,7 @@ type Listener = (retries: readonly MemoryRetry[], bot?: CompanionDetail) => void
 
 interface Group {
   items: RemovedMemory[]
+  latest: Map<string, symbol>
   pending: number
   timer?: ReturnType<typeof setTimeout>
 }
@@ -24,10 +25,11 @@ interface Check {
 // 跟 Toast 普通显示的时长一致。鼠标停在提示上时，过了合并期仍能点原来的撤销。
 const memoryUndoGroupMs = 4200
 
+export type MemoryApi = Pick<BotsApi, 'getCompanion' | 'saveMemory' | 'removeMemory'>
 export type MemoryUndo = ReturnType<typeof createMemoryUndo>
 
 /** 只随这一次登录走。切页只换监听的人，不能取消已经点过的整批恢复。 */
-export function createMemoryUndo(scope: AbortSignal, service: () => BotsApi, showToast: (message: ToastMessage) => void) {
+export function createMemoryUndo(scope: AbortSignal, service: () => MemoryApi, showToast: (message: ToastMessage) => void) {
   const listeners = new Set<Listener>()
   const checks = new Set<Check>()
   const unobservedWrites = new Set<Check>()
@@ -155,7 +157,11 @@ export function createMemoryUndo(scope: AbortSignal, service: () => BotsApi, sho
     if (scope.aborted) return Promise.resolve(false)
     forgetRetries(item.companionId, new Set([item.memoryId]))
     // 按点击时刻合并，即使第二次写盘比第一条提示的显示时间还长。
-    const batch = group ??= { items: [], pending: 0 }
+    const batch = group ??= { items: [], latest: new Map<string, symbol>(), pending: 0 }
+    // 切页后两次删除可以先后写成、倒着回信。即使新提示已被点过，旧回信也不能再给一次撤销。
+    const key = `${item.companionId}:${item.memoryId}`
+    const deletion = Symbol()
+    batch.latest.set(key, deletion)
     clearTimeout(batch.timer)
     batch.pending += 1
     return enqueue(item.companionId, () => write({
@@ -165,7 +171,7 @@ export function createMemoryUndo(scope: AbortSignal, service: () => BotsApi, sho
         if (message) showToast({ text: message, signal: scope })
         batch.pending -= 1
         if (!batch.pending) batch.timer = setTimeout(() => { group = undefined }, memoryUndoGroupMs)
-        if (ok) {
+        if (ok && batch.latest.get(key) === deletion) {
           // 一条记忆在提示消失前又被改过、删过，只能恢复最后一次的文字。
           const earlier = batch.items.findIndex((entry) => entry.companionId === item.companionId && entry.memoryId === item.memoryId)
           if (earlier >= 0) batch.items.splice(earlier, 1)

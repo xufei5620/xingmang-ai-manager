@@ -63,6 +63,9 @@ export type SuggestedKind = CompanionOverview['suggestedKinds'][number]
  */
 export type ActionResult = Promise<boolean> | void
 
+/** 回执和读回都失败时，只能核对这一次，不能再新增一条。 */
+export type MemorySaveResult = boolean | { recheck(): Promise<MemorySaveResult> }
+
 export interface MemoryRetry {
   readonly companionId: string
   readonly memoryId: string
@@ -105,7 +108,7 @@ export interface BotsActions {
   onResume(companionId: string): ActionResult
   onRemove(companionId: string): ActionResult
   onChangeSettings(companionId: string, change: SettingsChange): ActionResult
-  onSaveMemory(companionId: string, text: string, memoryId?: string): ActionResult
+  onSaveMemory(companionId: string, text: string, memoryId?: string): Promise<MemorySaveResult> | void
   onRemoveMemory(companionId: string, memoryId: string): ActionResult
   onAnswer(companionId: string, requestId: string, answer: QuestionAnswer): ActionResult
   onDecideNewFiles(bot: Pick<CompanionDetail, 'companionId' | 'newFiles'>, decision: 'allow' | 'ignore'): ActionResult

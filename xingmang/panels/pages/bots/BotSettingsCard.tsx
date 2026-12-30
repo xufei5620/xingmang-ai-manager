@@ -8,23 +8,24 @@ import { useLeaveGuard, useUnsavedText } from '../shared/unsaved-text'
 import { ActionButton, isRepeatedClick, usePending } from './ActionButton'
 import { AiMenu, Bird, FrequencyMenu, SettingRow, SiteRows, TimeStepper } from './BotParts'
 import { canChangeFolder, formatFileSize, limits, resolveHeaderActions, resolvePose, resolvePresetSchedule, resolveTone } from './bot-state'
-import type { BotDetailView, BotsActions, SettingsChange } from './types'
+import type { BotDetailView, BotsActions, MemorySaveResult, SettingsChange } from './types'
 
 interface MemoryEditorProps {
   initial: string
   pending: boolean
+  unconfirmed: boolean
   onSave(text: string): void
   onCancel(): void
 }
 
-function MemoryEditor({ initial, pending, onSave, onCancel }: MemoryEditorProps) {
+function MemoryEditor({ initial, pending, unconfirmed, onSave, onCancel }: MemoryEditorProps) {
   const [text, setText] = useState(initial)
   const leave = useLeaveGuard()
-  useUnsavedText('Bot 的记忆', text.trim() !== '' && text.trim() !== initial, pending)
+  useUnsavedText('Bot 的记忆', text.trim() !== '' && text.trim() !== initial, unconfirmed ? 'unconfirmed' : pending)
   function submit(event: FormEvent) {
     event.preventDefault()
     if (pending) return
-    if (text.trim() === '' || text.trim() === initial) onCancel()
+    if (!unconfirmed && (text.trim() === '' || text.trim() === initial)) onCancel()
     else onSave(text.trim())
   }
   return (
@@ -33,8 +34,8 @@ function MemoryEditor({ initial, pending, onSave, onCancel }: MemoryEditorProps)
       event.stopPropagation()
       if (!pending) leave(onCancel)
     }}>
-      <input autoFocus readOnly={pending} autoComplete="off" maxLength={limits.maxMemoryLength} aria-label={initial ? '编辑记忆' : '添加记忆'} placeholder="例如：标题保持简短" value={text} onChange={(event) => setText(event.target.value)} />
-      <Button type="submit" variant="quiet" disabled={pending}>保存</Button>
+      <input autoFocus readOnly={pending || unconfirmed} autoComplete="off" maxLength={limits.maxMemoryLength} aria-label={initial ? '编辑记忆' : '添加记忆'} placeholder="例如：标题保持简短" value={text} onChange={(event) => setText(event.target.value)} />
+      <Button type="submit" variant="quiet" disabled={pending}>{unconfirmed ? '重新核对' : '保存'}</Button>
     </form>
   )
 }
@@ -42,33 +43,43 @@ function MemoryEditor({ initial, pending, onSave, onCancel }: MemoryEditorProps)
 function Memories({ bot, actions }: { bot: BotDetailView; actions: BotsActions }) {
   /** 正在改哪一条；'new' 是新加的那条。 */
   const [editing, setEditing] = useState<string | null>(null)
+  const [check, setCheck] = useState<Exclude<MemorySaveResult, boolean> | null>(null)
   // 保存成功会关掉编辑框，等结果时不能换到另一条记忆或继续改动已提交的文字。
   const [pending, run] = usePending()
   const leave = useLeaveGuard()
   const { memories, companionId, memoryRetries = [] } = bot
   const full = memories.length >= limits.maxMemories
+  function edit(id: string | null) {
+    setCheck(null)
+    setEditing(id)
+  }
   function save(text: string, memoryId?: string) {
     run(async () => {
-      if (await actions.onSaveMemory(companionId, text, memoryId) !== false) setEditing(null)
+      const result = await (check ? check.recheck() : actions.onSaveMemory(companionId, text, memoryId))
+      if (typeof result === 'object') setCheck(result)
+      else if (result === false) setCheck(null)
+      else edit(null)
     })
   }
+  const editor = { pending, unconfirmed: check !== null, onCancel: () => edit(null) }
   return (
     <>
       <div className="bots-side-heading">
         <h3>记忆</h3>
-        <Button variant="quiet" disabled={full || pending} title={full ? `最多 ${limits.maxMemories} 条，请先删除不用的` : undefined} onClick={() => { if (editing !== 'new') leave(() => setEditing('new')) }}><Icon name="plus" size={15} />添加记忆</Button>
+        <Button variant="quiet" disabled={full || pending} title={full ? `最多 ${limits.maxMemories} 条，请先删除不用的` : undefined} onClick={() => { if (editing !== 'new') leave(() => edit('new')) }}><Icon name="plus" size={15} />添加记忆</Button>
       </div>
       <div className="bots-card bots-memories">
+        {check && <p role="status">还不能确认是否已保存。请重新核对，不会重复添加。</p>}
         {memories.map(({ memoryId, text }) => editing === memoryId
-          ? <MemoryEditor key={memoryId} initial={text} pending={pending} onSave={(next) => save(next, memoryId)} onCancel={() => setEditing(null)} />
+          ? <MemoryEditor key={memoryId} {...editor} initial={text} onSave={(next) => save(next, memoryId)} />
           : (
             <div key={memoryId}>
               <span>{text}</span>
-              <IconButton icon="pencil" iconSize={15} label="编辑" disabled={pending} onClick={() => leave(() => setEditing(memoryId))} />
+              <IconButton icon="pencil" iconSize={15} label="编辑" disabled={pending} onClick={() => leave(() => edit(memoryId))} />
               <IconButton icon="x" iconSize={15} label="删除" onClick={(event) => { if (!isRepeatedClick(event)) void actions.onRemoveMemory(companionId, memoryId) }} />
             </div>
           ))}
-        {editing === 'new' && <MemoryEditor initial="" pending={pending} onSave={(text) => save(text)} onCancel={() => setEditing(null)} />}
+        {editing === 'new' && <MemoryEditor {...editor} initial="" onSave={(text) => save(text)} />}
         {memoryRetries.map(({ memoryId, text, retry }) => (
           <div key={`retry:${memoryId}`} role="status">
             <span>未恢复 · {text}</span>

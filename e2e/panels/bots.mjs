@@ -178,6 +178,11 @@ function installBotsHost() {
   // 主程序会在写之前和交回结果时分别核对登录。存好以后换了登录，界面拿不到这一次的结果。
   async function written(revision, result) {
     stored.set(result.companionId, result)
+    if (window.loseMemoryReply) {
+      window.loseMemoryReply = false
+      window.cannotCheckMemory = true
+      throw new Error('reply lost after saving')
+    }
     if (window.delayBotReply) {
       window.delayBotReply = false
       await new Promise((resolve) => { window.finishBotWrite = resolve })
@@ -188,6 +193,7 @@ function installBotsHost() {
   const bots = (revision) => service({
     getOverview: async () => ok({ ...(await sample()).overview, sessionRevision: revision }),
     getCompanion: async ({ companionId }) => {
+      if (window.cannotCheckMemory) throw new Error('read unavailable')
       if (window.switchingBotLogin) {
         window.readWhileSwitching = true
         return switched
@@ -614,6 +620,30 @@ export default function register({ check, open, visit }) {
     await page.getByRole('button', { name: '撤销' }).click()
     await remove.waitFor()
     assert.deepEqual(await page.evaluate(() => window.botCalls), [['remove', 'sales'], ['undo', 'restore-sales']])
+  }))
+
+  check('an unconfirmed Bot memory stays visible and rechecking it never saves twice', (shared) => withSalesBot(shared, async (page) => {
+    const list = page.locator('.bots-memories')
+    const text = '每周五核对退款'
+    await page.getByRole('button', { name: '添加记忆', exact: true }).click()
+    const input = list.getByRole('textbox', { name: '添加记忆' })
+    await input.fill(text)
+    await page.evaluate(() => { window.loseMemoryReply = true })
+    await input.press('Enter')
+    await page.waitForFunction(() => window.cannotCheckMemory)
+    await list.locator('form button:enabled').waitFor()
+    assert.equal(await input.inputValue(), text)
+    assert.equal(await list.getByRole('button', { name: '重新核对' }).count(), 1)
+    await input.press('Escape')
+    const question = page.getByRole('dialog')
+    assert.match(await question.innerText(), /还不能确认是否已保存/)
+    assert.doesNotMatch(await question.innerText(), /不保存|离开就没了/)
+    await question.getByRole('button', { name: '留在这里' }).click()
+    await page.evaluate(() => { window.cannotCheckMemory = false })
+    await list.getByRole('button', { name: '重新核对' }).click()
+    await input.waitFor({ state: 'detached' })
+    assert.equal(await list.getByText(text, { exact: true }).count(), 1)
+    assert.deepEqual(await page.evaluate(() => window.botCalls), [['save', 'sales', text]])
   }))
 
   check('deleting two bot memories leaves both recoverable from the visible undo button', (shared) => withSalesBot(shared, async (page) => {

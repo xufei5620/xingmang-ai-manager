@@ -160,7 +160,7 @@ function insertNotes(messages: ChatMessageRecord[], notes: readonly ChatMessageR
   if (complete && record && !record.retiredRequests && turns.length === record.receipts.length) {
     record.receipts.forEach(({ turnId }, i) => targets.set(turnId, turns[i]))
   }
-  const ending = last && (last.requestSent !== undefined || last.stopReason || needsTurnMatch(record?.lastStopReason))
+  const ending = last && (last.requestSent !== undefined || last.stopReason || needsTurnMatch(record))
   if (record && receipt && last && ending) {
     const native = receipt.nativeTurnDigest && turns.find(id => quotaFingerprint(record.conversationId, id) === receipt.nativeTurnDigest)
     if (native || !receipt.nativeTurnDigest || last.historyMissing) targets.set(receipt.turnId, native || last.turnId)
@@ -196,22 +196,36 @@ function turnsBefore(messages: readonly ChatMessageRecord[], time: string): Chat
   return messages.filter(({ turnId }) => started.get(turnId)!.slice(0, 19) < second)
 }
 
-// Codex can acknowledge a question but exit before writing it to history.
-// A separate local ending keeps the previous answer intact. With no question
-// to retry from this turn, only offer to continue, never replay the old one.
+/** The native tool may already have another turn following the one we stopped. */
+export function isOtherTurnAfterManualStop(record: IndexedConversation, turnId: string): boolean {
+  if (record.providerId !== 'codex' || record.lastStopReason !== 'user-stopped') return false
+  const receipt = record.receipts.at(-1)
+  return !!receipt?.nativeTurnDigest && turnId !== receipt.turnId
+    && quotaFingerprint(record.conversationId, turnId) !== receipt.nativeTurnDigest
+}
+
+// Codex can acknowledge a question but stop before writing it to history.
+// A separate local ending keeps the previous answer intact. A manual stop
+// retains the actual progress flag. Missing history alone blocks taking it up.
 function restoreMissingTurn(messages: ChatMessageRecord[], record: IndexedConversation, complete: boolean): boolean {
   const last = messages.at(-1)
   const receipt = record.receipts.at(-1)
   const reason = record.lastStopReason
   if (!receipt || record.activeTurnId || record.providerId !== 'codex' || last?.turnId === receipt.turnId
-    || !needsTurnMatch(reason)) return false
+    || !reason || !needsTurnMatch(record)) return false
   const recorded = last?.createdAt.slice(0, 19)
   const interrupted = record.updatedAt.slice(0, 19)
-  if (recorded && recorded > interrupted) return false
+  const later = recorded && recorded > interrupted
+  if (later && (receipt.nativeTurnDigest || reason !== 'user-stopped')) return false
   const turns = new Set(messages.map(message => message.turnId))
   if (receipt.nativeTurnDigest) {
     // A later answer in the tool supersedes the interruption, even in the same second.
     for (const id of turns) if (quotaFingerprint(record.conversationId, id) === receipt.nativeTurnDigest) return false
+  } else if (reason === 'user-stopped') {
+    // A manual stop can offer to resend verbatim. With no native ID, only a
+    // complete one-to-one history can associate it with the last question.
+    const accepted = record.receipts.filter(item => item.status === 'accepted').length
+    if (complete && !record.retiredRequests && !later && turns.size === accepted) return false
   } else {
     // Older indexes have no native ID. The timestamp of an answer may be
     // the start of its turn. Only a full history with fewer turns proves a gap.
@@ -220,7 +234,7 @@ function restoreMissingTurn(messages: ChatMessageRecord[], record: IndexedConver
   messages.push({
     messageId: receipt.turnId + '-end', turnId: receipt.turnId, role: 'system', content: '',
     createdAt: record.updatedAt, status: 'stopped', stopReason: reason, historyMissing: true,
-    hasProgress: true, requestSent: record.lastStopRequestSent,
+    hasProgress: reason === 'user-stopped' ? record.lastStopHasProgress : true, requestSent: record.lastStopRequestSent,
   })
   return true
 }
@@ -264,7 +278,9 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
   // The tool knows that a turn was cut short, but not always why, and never
   // whether anything was charged for it. That is in our own record.
   function explain(messages: ChatMessageRecord[], record: IndexedConversation): void {
-    const last = messages.at(-1)
+    let index = messages.length - 1
+    while (index >= 0 && isOtherTurnAfterManualStop(record, messages[index].turnId)) index--
+    const last = messages[index]
     // Only a turn ending can take this information. Individual steps may
     // fail inside a successful answer written later in the native tool.
     if (!last || last.activity || (last.role !== 'assistant' && last.role !== 'system')
@@ -276,7 +292,7 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
       const { match } = quota
       if (!quota.requestSent || last.stopReason || !('question' in match)
         || last.createdAt < match.startedAt || last.createdAt > match.endedAt) return
-      messages[messages.length - 1] = { ...last, requestSent: true, hasProgress: true }
+      messages[index] = { ...last, requestSent: true, hasProgress: true }
       return
     }
     // Old indexes sometimes inferred the wrong reason but still recorded a
@@ -284,7 +300,7 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     const reason = record.lastStopReason === 'insufficient-balance' ? undefined : record.lastStopReason
     if (!reason && !record.lastStopRequestSent) return
     const unknownStop = last.status === 'stopped' && !reason && !last.stopReason
-    messages[messages.length - 1] = {
+    messages[index] = {
       ...last, ...(reason && !last.stopReason && { stopReason: reason }),
       hasProgress: unknownStop || last.hasProgress || record.lastStopHasProgress, requestSent: record.lastStopRequestSent,
     }
@@ -303,7 +319,7 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     // Resolve ambiguous ends before slicing for display. Never read more than
     // one bounded history page or change the page size the customer asked for.
     const reconcile = newest && (record.receipts.length > 1 && savedNotes.length > 0
-      || record.providerId === 'codex' && needsTurnMatch(record.lastStopReason)
+      || record.providerId === 'codex' && needsTurnMatch(record)
       || record.providerId === 'claude' && record.lastStopReason === 'app-restarted')
     const result = await history(lease, {
       providerId: record.providerId === 'dsh' ? 'deepseek' : record.providerId, nativeSessionId: record.nativeSessionId,
