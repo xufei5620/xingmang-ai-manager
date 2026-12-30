@@ -245,7 +245,12 @@ function describeRetryCost({ mayHaveCharged, hasProgress, failure }: GroupChatMe
 export function describeUnfinished(member: GroupChatMemberView): FailureView | undefined {
   if (member.stopUnconfirmed) return { title: '未确认停止', detail: `${member.displayName} 可能仍在运行`, actionLabel: '再次停止' }
   const actionLabel = member.hasProgress ? '继续' : '重试'
-  if (member.state === 'stopped') return { title: '已停止', detail: describeRetryCost(member), actionLabel }
+  if (member.state === 'stopped') {
+    // 旧记录没有停下时的步骤，只有本轮确实留下的文字能说明进度。
+    const partial = member.round > 1 && member.currentVersion !== null && member.answer?.trim()
+    const detail = describeRetryCost(member) ?? (partial ? '已收到部分回复，未生成新版本' : undefined)
+    return { title: '已停止', detail, actionLabel }
+  }
   if (member.state === 'interrupted') return { title: '已中断', detail: member.failure?.customerMessage, actionLabel: '继续' }
   if (member.state !== 'failed') return undefined
   if (member.failure?.code === 'INSUFFICIENT_BALANCE') {

@@ -191,6 +191,7 @@ interface LiveMember {
   /** 这一轮已经来过它做事的消息，能确定它收到了。 */
   answering: boolean
   requests: GroupChatPendingRequest[]
+  awaitingAtStop?: boolean
   readonly denials: Map<string, ReturnType<typeof setTimeout>>
   stopUnconfirmed: boolean
   turnId: string | null
@@ -343,6 +344,16 @@ function oldVersionRequest(providerId: string, createdAt: string, rounds: readon
 
 function needsReplacementConfirmation(member: StoredMember): boolean {
   return member.restoreVersion !== null && member.workReady && member.workVersion === null && !member.resultUnsaved
+}
+
+function stoppedFollowUp(member: StoredMember, live: LiveMember): UiDomainError | null {
+  if ((member.round ?? 1) < 2 || member.currentVersion === null) return null
+  const awaiting = live.awaitingAtStop ?? (live.requests.length > 0)
+  const step = member.state === 'preparing' ? '准备文件时停止'
+    : awaiting ? '等待确认时停止'
+      : live.activity ? `停在“${live.activity.label}”`
+        : live.answer?.trim() ? '已收到部分回复' : '等待回复时停止'
+  return groupChatFailure(new GroupChatError('CANCELLED', `${step}，未生成新版本`))
 }
 
 function createLiveMember(): LiveMember {
@@ -1304,12 +1315,12 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     readonly mayHaveCharged?: true
     readonly failure?: UiDomainError
   }): void {
+    // 清空进度之前记下最后一步。自动叫停已有的具体原因优先。
+    member.failure = outcome.failure ?? (outcome.state === 'stopped' ? member.failure ?? stoppedFollowUp(member, live) : null)
     member.state = outcome.state
     member.hasProgress = outcome.hasProgress
     if (outcome.mayHaveCharged) member.mayHaveCharged = true
     else delete member.mayHaveCharged
-    // 自动叫停时先记下原因。工具回报停止和直接确认关掉都会在这里收尾。
-    member.failure = outcome.failure ?? (outcome.state === 'stopped' ? member.failure : null)
     member.finishedAt = now().toISOString()
     delete member.sendUnsettled
     if (!member.resultUnsaved) track(group, keepAnswer(scope, group, member, live))
@@ -1318,6 +1329,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   }
 
   function endActivity(scope: Scope, group: LiveGroup, live: LiveMember): void {
+    delete live.awaitingAtStop
     live.activity = null
     live.requests = []
     for (const timer of live.denials.values()) clearTimeout(timer)
@@ -1672,7 +1684,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       live.requests = []
       if (member.state === 'awaiting') member.state = 'running'
       track(group, finishTurn(scope, group, member, live))
-    } else if (event.type === 'stopped') settle(scope, group, member, live, { state: 'stopped', hasProgress: event.hasProgress, mayHaveCharged: event.mayHaveCharged })
+    } else if (event.type === 'stopped') settle(scope, group, member, live, { state: 'stopped', hasProgress: event.hasProgress || !!live.answer?.trim(), mayHaveCharged: event.mayHaveCharged })
     else settle(scope, group, member, live, { state: 'failed', hasProgress: event.hasProgress, mayHaveCharged: event.mayHaveCharged, failure: event.failure })
   }
 
@@ -1689,6 +1701,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   async function stopMember(scope: Scope, group: LiveGroup, member: StoredMember): Promise<boolean> {
     const live = liveOf(group, member)
     if (!busyStates.has(member.state)) return true
+    // 对话服务先关确认框，再通知停止。重复叫停也要认第一次按下时的状态。
+    live.awaitingAtStop ??= live.requests.length > 0
     live.controller?.abort()
     let confirm: () => void = () => undefined
     const confirmed = new Promise<true>((resolve) => {
@@ -1890,6 +1904,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     const rounds = [...fillRounds(record)]
     rounds.push({ text: input.text, attachments: describeFiles(input.attachments), askedAt: now().toISOString(), members: input.providerIds.map((providerId) => ({ providerId })) })
     const members = [...record.members]
+    const adopted = record.adoptions.at(-1)
     const plans: Array<{ current?: StoredMember; next: StoredMember; turn: TurnRequest }> = []
     for (const [providerId, option] of optionsById) {
       const current = record.members.find((candidate) => candidate.providerId === providerId)
@@ -1926,6 +1941,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
           text: input.text,
           originalRequest: needsFirst ? record.requestText : null,
           restoredVersion: member.restoreVersion ?? member.restoredVersion ?? null,
+          adoptedCopy: providerId === 'codex' && adopted?.providerId === providerId && member.workVersion === adopted.version,
           referencePaths: references.map((reference) => `${referenceDirectoryName}/${referenceName(reference)}`),
         }),
         attachments: needsFirst ? combineAttachments(record.attachments, input.attachments) : input.attachments,

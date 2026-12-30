@@ -286,7 +286,13 @@ function begin(
       return
     }
     stream.accept(event)
-    if (event.type === 'turn-completed') end({ status: 'completed' })
+    if (event.type === 'turn-completed') {
+      // Codex also emits turn/completed for an interrupted turn. Keep its partial
+      // text, but never let group chat publish the unfinished files as a version.
+      if (origin === 'group' && room?.record.providerId === 'codex' && event.stopReason === 'interrupted') {
+        end(eventError(failure('PROVIDER_RESPONSE_FAILED', 'Codex 处理时中断，未生成新版本')))
+      } else end({ status: 'completed' })
+    }
   }
 
   // A single closer owns terminal events, receipt settlement and native teardown.
