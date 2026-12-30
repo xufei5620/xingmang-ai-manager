@@ -81,6 +81,17 @@ async function rollBack(service: Service, options: Partial<TaskRollbackExecuteIn
   return unwrap(await service.domain.executeRollback({ ...input, previewId: preview.previewId, confirmRecycleBinDelete: true, confirmCascadeLaterAiEdits: true }))
 }
 
+async function expectProtectedEdit(service: Service, relative: string) {
+  const input = { taskId, scope: 'whole-task' as const }
+  const preview = unwrap(await service.domain.previewRollback(input))
+  expect(preview.customerModifiedFiles).toMatchObject([{
+    relativeLocation: relative, canRollback: true, modifiedByCustomerAfterTask: true, customerModifiedNotice: '完成后您修改过此文件',
+  }])
+  expect(await service.domain.executeRollback({ ...input, previewId: preview.previewId, confirmRecycleBinDelete: true }))
+    .toMatchObject({ ok: false, error: { code: 'CUSTOMER_FILE_CHOICE_REQUIRED' } })
+  return preview.customerModifiedFiles[0].fileChangeId
+}
+
 beforeEach(() => {
   base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-rollback-')))
   folder = path.join(base, '经营数据')
@@ -310,9 +321,11 @@ describe('keeping the original before a write', () => {
     const service = create({ limits: { maxSingleFileBytes: 5, maxTotalBackupBytes: 100, retentionDays: 30 } })
     await begin(service)
     const input = { taskId, path: '视频.mov', kind: 'write' as const, providerId: 'claude', providerName: 'Claude Code' }
-    expect(await service.recorder.prepareWrite(input)).toMatchObject({ ok: false, reason: 'too-large', sizeBytes: 10 })
+    const asked = await service.recorder.prepareWrite(input)
+    expect(asked).toMatchObject({ ok: false, reason: 'too-large', sizeBytes: 10, currentVersion: expect.any(String) })
+    if (asked.ok) throw new Error('not asked')
     expect(await filesOf(service)).toEqual([])
-    await change(service, '视频.mov', '01234', { customerAcceptedNoCopy: true })
+    await change(service, '视频.mov', '01234', { customerAcceptedNoCopy: asked.currentVersion })
     await service.recorder.finishTask(taskId, 'completed')
     expect(await fileOf(service, '视频.mov')).toMatchObject({ canRollback: false, cannotRollbackCode: 'oversized-without-backup', oversizedBackupSkipped: true })
   })
@@ -321,11 +334,15 @@ describe('keeping the original before a write', () => {
     write('视频.mov', '0123456789')
     const service = create({ limits: { maxSingleFileBytes: 5, maxTotalBackupBytes: 100, retentionDays: 30 } })
     await begin(service)
-    await change(service, '视频.mov', '01234', { customerAcceptedNoCopy: true })
     const input = { taskId, path: '视频.mov', kind: 'delete' as const, providerId: 'claude', providerName: 'Claude Code' }
-    expect(await service.recorder.prepareWrite(input)).toMatchObject({ ok: false, reason: 'too-large' })
+    const first = await service.recorder.prepareWrite({ ...input, kind: 'write' })
+    if (first.ok) throw new Error('not asked')
+    await change(service, '视频.mov', '01234', { customerAcceptedNoCopy: first.currentVersion })
+    const asked = await service.recorder.prepareWrite(input)
+    expect(asked).toMatchObject({ ok: false, reason: 'too-large', currentVersion: expect.any(String) })
+    if (asked.ok) throw new Error('not asked')
     write('视频.mov', 'edits')
-    expect(await service.recorder.prepareWrite({ ...input, customerAcceptedNoCopy: true })).toMatchObject({
+    expect(await service.recorder.prepareWrite({ ...input, customerAcceptedNoCopy: asked.currentVersion })).toMatchObject({
       ok: false, reason: 'edited-since', hasOriginalCopy: false, currentVersion: expect.any(String),
     })
     expect(read('视频.mov')).toBe('edits')
@@ -361,7 +378,7 @@ describe('keeping the original before a write', () => {
     expect(await fileOf(service, 'c.txt', 'team-2')).toMatchObject({ canRollback: false, cannotRollbackCode: 'backup-missing-or-expired' })
   })
 
-  it('keeps the present file as the new original when the first copy was cleared to make room', async () => {
+  it('asks before using the present version when the first copy was cleared to make room', async () => {
     const service = create({ limits: { maxSingleFileBytes: 100, maxTotalBackupBytes: 11, retentionDays: 30 } })
     write('a.txt', '最初')
     write('b.txt', '123456')
@@ -373,11 +390,68 @@ describe('keeping the original before a write', () => {
     await service.recorder.finishTask('team-2', 'completed')
     expect(await fileOf(service, 'a.txt')).toMatchObject({ canRollback: false, cannotRollbackCode: 'backup-missing-or-expired' })
     expect(await service.recorder.resumeTask(taskId)).toBe(true)
-    await change(service, 'a.txt', 'second')
+    const asked = await service.recorder.prepareWrite({ taskId, path: 'a.txt', kind: 'write', providerId: 'claude', providerName: 'Claude' })
+    expect(asked).toMatchObject({ ok: false, reason: 'original-unavailable', currentVersion: expect.any(String) })
+    if (asked.ok) throw new Error('not asked')
+    await change(service, 'a.txt', 'second', { customerAcceptedEdit: asked.currentVersion })
     await service.recorder.finishTask(taskId, 'completed')
     expect(await fileOf(service, 'a.txt')).toMatchObject({ canRollback: true })
     expect(await rollBack(service)).toMatchObject({ outcome: 'all-succeeded' })
     expect(read('a.txt')).toBe('first')
+  })
+
+  it.each(['write', 'delete'] as const)('asks about the exact version before a %s after a move and a command', async (kind) => {
+    write('a.txt', 'before')
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', '', { kind: 'move', destination: 'b.txt' })
+    const run = await service.recorder.beginCommand(taskId)
+    write('b.txt', 'command output')
+    await service.recorder.finishCommand(run)
+    const input = { taskId, path: 'b.txt', kind, providerId: 'claude', providerName: 'Claude' }
+    const asked = await service.recorder.prepareWrite(input)
+    expect(asked).toMatchObject({ ok: false, reason: 'original-unavailable', currentVersion: expect.any(String) })
+    if (asked.ok) throw new Error('not asked')
+    write('b.txt', 'changed again')
+    const again = await service.recorder.prepareWrite({ ...input, customerAcceptedEdit: asked.currentVersion, customerAcceptedNoCopy: asked.currentVersion })
+    expect(again).toMatchObject({ ok: false, reason: 'original-unavailable' })
+    if (again.ok) throw new Error('not asked again')
+    expect(again.currentVersion).not.toBe(asked.currentVersion)
+    expect(read('b.txt')).toBe('changed again')
+    await service.recorder.finishTask(taskId, 'completed')
+    expect(await fileOf(create(), 'b.txt')).toMatchObject({ previousRelativeLocation: 'a.txt', canRollback: false, modifiedByCustomerAfterTask: true })
+  })
+
+  it('does not rely on a same-size but damaged original when authorizing a deletion', async () => {
+    write('a.txt', 'before')
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', 'after')
+    const copies = path.join(base, 'data/task-rollback/xm-7', taskId, 'files')
+    fs.writeFileSync(path.join(copies, fs.readdirSync(copies)[0]), 'broken')
+    expect(await service.recorder.prepareWrite({ taskId, path: 'a.txt', kind: 'delete', providerId: 'claude', providerName: 'Claude' }))
+      .toMatchObject({ ok: false, reason: 'original-unavailable' })
+    expect(read('a.txt')).toBe('after')
+  })
+
+  it('keeps the move record when a new starting point was accepted but never written', async () => {
+    write('a.txt', 'initial')
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', '', { kind: 'move', destination: 'b.txt' })
+    write('b.txt', 'customer')
+    const input = { taskId, path: 'b.txt', kind: 'write' as const, providerId: 'claude', providerName: 'Claude' }
+    const asked = await service.recorder.prepareWrite(input)
+    if (asked.ok) throw new Error('not asked')
+    const accepted = await service.recorder.prepareWrite({ ...input, customerAcceptedEdit: asked.currentVersion })
+    if (!accepted.ok) throw new Error('not allowed')
+    expect(await service.recorder.settleWrite(taskId, accepted.changeId)).toBe(false)
+    expect(await service.recorder.prepareWrite(input)).toMatchObject({ ok: false, reason: 'original-unavailable' })
+    await service.recorder.finishTask(taskId, 'completed')
+    const reopened = create()
+    await expectProtectedEdit(reopened, 'b.txt')
+    expect(await fileOf(reopened, 'b.txt')).toMatchObject({ previousRelativeLocation: 'a.txt' })
+    expect(read('b.txt')).toBe('customer')
   })
 
   it('refuses to undo or restore while a stopped tool may still be writing', async () => {
@@ -568,6 +642,35 @@ describe('keeping the original before a write', () => {
 })
 
 describe('rolling back', () => {
+  it.each([true, false])('protects a manual edit across moves and a restart (existing: %s)', async (existing) => {
+    if (existing) write('a.txt', 'original')
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', 'AI')
+    write('a.txt', 'customer')
+    await change(service, 'a.txt', '', { kind: 'move', destination: 'b.txt' })
+    await change(service, 'b.txt', '', { kind: 'move', destination: 'c.txt' })
+    await service.recorder.finishTask(taskId, 'completed')
+    const reopened = create()
+    await expectProtectedEdit(reopened, 'c.txt')
+    expect(read('c.txt')).toBe('customer')
+    expect(fs.readdirSync(bin)).toEqual([])
+  })
+
+  it('does not select a file changed between preparing a move and observing its destination', async () => {
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', 'AI')
+    const prepared = await service.recorder.prepareWrite({ taskId, path: 'a.txt', kind: 'move', destination: 'b.txt', providerId: 'claude', providerName: 'Claude' })
+    if (!prepared.ok) throw new Error('not allowed')
+    fs.renameSync(at('a.txt'), at('b.txt'))
+    write('b.txt', 'customer')
+    await service.recorder.settleWrite(taskId, prepared.changeId)
+    await service.recorder.finishTask(taskId, 'completed')
+    await expectProtectedEdit(service, 'b.txt')
+    expect(read('b.txt')).toBe('customer')
+  })
+
   it('returns every kind of change to where it was, and can bring all of it back', async () => {
     write('modified.txt', 'before')
     write('deleted.txt', 'gone')
@@ -948,7 +1051,7 @@ describe('commands', () => {
     expect(snapshot.files.every(({ canRollback, cannotRollbackCode }) => !canRollback && cannotRollbackCode === 'ran-by-command')).toBe(true)
   })
 
-  it('still undoes a file whose original was kept before a command changed it again', async () => {
+  it('still undoes a backed-up file after a command, but only by explicit choice', async () => {
     write('a.txt', 'before')
     const service = create()
     await begin(service)
@@ -957,9 +1060,24 @@ describe('commands', () => {
     write('a.txt', 'formatted by a command')
     await service.recorder.finishCommand(run)
     await service.recorder.finishTask(taskId, 'completed')
-    expect(await filesOf(service)).toMatchObject([{ canRollback: true, modifiedByCustomerAfterTask: false }])
-    await rollBack(service)
+    const fileChangeId = await expectProtectedEdit(service, 'a.txt')
+    expect(read('a.txt')).toBe('formatted by a command')
+    await rollBack(service, { customerFileChoices: [{ fileChangeId, decision: 'overwrite' }] })
     expect(read('a.txt')).toBe('before')
+  })
+
+  it('does not let a command absorb a customer save into the next automatic write', async () => {
+    const service = create()
+    await begin(service)
+    await change(service, 'new.txt', 'AI')
+    const run = await service.recorder.beginCommand(taskId)
+    write('new.txt', 'customer')
+    await service.recorder.finishCommand(run)
+    expect(await service.recorder.prepareWrite({ taskId, path: 'new.txt', kind: 'write', providerId: 'claude', providerName: 'Claude' }))
+      .toMatchObject({ ok: false, reason: 'edited-since' })
+    await service.recorder.finishTask(taskId, 'completed')
+    await expectProtectedEdit(create(), 'new.txt')
+    expect(read('new.txt')).toBe('customer')
   })
 
   it('says it did not check when there are too many files, instead of guessing', async () => {
@@ -1013,6 +1131,25 @@ describe('commands', () => {
 })
 
 describe('after a restart or an account switch', () => {
+  it.each([false, true])('rechecks an unfinished write when a cached offline folder returns (reopen: %s)', async (reopen) => {
+    write('a.txt', 'before')
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', 'AI')
+    const prepared = await service.recorder.prepareWrite({ taskId, path: 'a.txt', kind: 'write', providerId: 'claude', providerName: 'Claude' })
+    expect(prepared.ok).toBe(true)
+    const offline = path.join(base, 'offline')
+    fs.renameSync(folder, offline)
+    await service.recorder.finishTask(taskId, 'interrupted')
+    const cached = reopen ? create() : service
+    expect(await fileOf(cached, 'a.txt')).toMatchObject({ canRollback: false })
+    fs.writeFileSync(path.join(offline, 'a.txt'), 'customer saved offline')
+    fs.renameSync(offline, folder)
+    await expectProtectedEdit(cached, 'a.txt')
+    await expectProtectedEdit(create(), 'a.txt')
+    expect(read('a.txt')).toBe('customer saved offline')
+  })
+
   it('reports an unfinished task as interrupted and still undoes it', async () => {
     write('a.txt', 'before')
     write('b.txt', 'before')
