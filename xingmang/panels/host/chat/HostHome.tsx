@@ -96,7 +96,8 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
   const { starting: startingTeamwork, recovery } = useTeamworkCreation(teamworkStarter, 'home', onOpenTeamwork)
   const visit = useLatestRequest()
 
-  const attachmentBlock = teamworkEnabled ? '多 AI 分工暂不支持附件' : queues ? `${provider.name} 就绪后才能发送附件` : undefined
+  const attachmentBlock = teamworkEnabled ? '多 AI 分工暂不支持附件'
+    : queues || provider.installable || installingElsewhere ? `${provider.name} 就绪后才能发送附件` : undefined
 
   const missing = describeMissing(state.homeMissing)
   const { block: skillBlock, ...skillProps } = buildSkillProps({
@@ -159,7 +160,7 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
         text: homeText,
         missing: missing === undefined ? undefined : { text: missing, onDismiss: () => chat.dismissMissing(null) },
         attachments: homeAttachments.map(toComposerAttachment),
-        // 装好之前先收着的那一条、开分工的那一条都带不了附件。
+        // 未安装的工具不一定已经开始排队，粘贴和拖放也要说明为什么加不了。
         ...(attachmentBlock === undefined && state.acceptsAttachments
           ? { onUpload: () => void chat.addAttachments(null, 'dialog'), onPasteFiles: () => void chat.addAttachments(null, 'paste'), onDropFiles: (dropped) => void chat.addAttachments(null, dropped) }
           : attachmentBlock === undefined ? {} : { onPasteFiles: () => onNotify(attachmentBlock), onDropFiles: () => onNotify(attachmentBlock) }),
