@@ -222,8 +222,14 @@ export function fileChangeProofs(record: IndexedConversation, messages: readonly
 }
 
 function canOpen(file: string): boolean {
-  const name = path.basename(file)
-  return isSafeSystemOpenFileName(name) && !isRunnableFileName(name)
+  // File identity alone does not tell us which name the system will use to select an application.
+  let name: string
+  try {
+    name = path.basename(fs.realpathSync.native(file))
+  } catch {
+    return false
+  }
+  return name === path.basename(file) && isSafeSystemOpenFileName(name) && !isRunnableFileName(name)
     && (process.platform === 'win32' || (fs.lstatSync(file).mode & 0o111) === 0)
 }
 
