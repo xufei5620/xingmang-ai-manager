@@ -42,6 +42,9 @@ export async function scanFolder(folder: ProjectFolder, limits: FolderScanLimits
       if (entries > limits.maxEntries || now() - startedAt > limits.maxDurationMs) return { complete: false, files }
       const relative = parent ? `${parent}/${entry.name}` : entry.name
       if (entry.isDirectory()) {
+        // 依赖和仓库内部文件常比整个项目还多，别让它们用掉核对源文件的名额。
+        const name = fileKey(entry.name)
+        if (name === '.git' || name === 'node_modules') continue
         pending.push(relative)
         continue
       }

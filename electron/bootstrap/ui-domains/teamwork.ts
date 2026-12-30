@@ -5,7 +5,8 @@ import { createPagePictureMaker, type PagePictureMaker } from '../../group-chat/
 import { buildTeamworkMessages, unwrapMessages } from '../../message-center/source-messages'
 import { createHostedAgents, createTeamworkService, type TeamworkService } from '../../orchestration'
 import { createTaskRollbackService, type TaskRollbackService } from '../../task-rollback'
-import type { TaskRollbackDomainService } from '../../ui-bridge/core/task-rollback-contract'
+import { uiErr, type UiResult } from '../../ui-bridge/core/common'
+import type { TaskRollbackDomainService, TaskRollbackErrorCode } from '../../ui-bridge/core/task-rollback-contract'
 import type { TeamworkUiService } from '../../ui-bridge/core/teamwork-contract'
 import { teamworkDomain } from '../../ui-bridge/domains/teamwork'
 import { createFollowUpDraftStore } from './follow-up-draft-store'
@@ -124,6 +125,22 @@ export function createTaskRollbackRuntime(environment: UiDomainEnvironment): UiD
   const { recorder, domain } = parts.rollback
   let timer: NodeJS.Timeout | undefined
   let disposed = false
+  let quitting = false
+  let switching = false
+  const writes = new Set<Promise<unknown>>()
+
+  // 从入队起算，直到文件和对应记录都写完。单次失败仍交给调用者，不让收尾漏等后面的操作。
+  async function runWrite<T>(write: () => Promise<UiResult<T, TaskRollbackErrorCode>>): Promise<UiResult<T, TaskRollbackErrorCode>> {
+    if (disposed || quitting) return uiErr('TASK_STILL_RUNNING', '星芒正在退出，暂时不能撤销或恢复文件。')
+    if (switching) return uiErr('ACCOUNT_SWITCHED', '正在切换账号，请稍后再试。')
+    const pending = write()
+    writes.add(pending)
+    try {
+      return await pending
+    } finally {
+      writes.delete(pending)
+    }
+  }
 
   function prune(): void {
     void recorder.prune().catch((error) => environment.runtimeLog.exception('main', 'task-rollback.prune-failed', error))
@@ -137,7 +154,25 @@ export function createTaskRollbackRuntime(environment: UiDomainEnvironment): UiD
   })
 
   return {
-    service: domain,
+    service: {
+      ...domain,
+      executeRollback: (input) => runWrite(() => domain.executeRollback(input)),
+      undoRollback: (input) => runWrite(() => domain.undoRollback(input)),
+    },
+    async quiesce() {
+      switching = true
+      await Promise.allSettled(writes)
+    },
+    transitionSettled() {
+      switching = false
+    },
+    async prepareToQuit() {
+      quitting = true
+      await Promise.allSettled(writes)
+    },
+    quitAborted() {
+      quitting = false
+    },
     accountChanged(change) {
       if (isNewSession(change)) recorder.handleAccountChange()
     },
