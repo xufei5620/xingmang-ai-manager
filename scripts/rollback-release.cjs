@@ -74,9 +74,7 @@ function planPlatform(live, expected) {
 function macMode(freeFile, developerFile) {
   const free = freeFile ? readManifest(freeFile, 'latest-mac.yml') : null
   const developer = developerFile ? readManifest(developerFile, 'latest-mac.yml') : null
-  if (free?.xingmangDeveloperIdSha1 !== undefined) {
-    throw new RollbackInputError('自签线路不能使用 Developer ID 清单，什么也没改')
-  }
+  if (free) checkFreeMac(free)
   if (![free, developer].some((entry) => entry && compareReleaseVersions(entry.version, '1.0.0') >= 0)) return 'single'
   if (!free || !developer || free.version !== developer.version) {
     throw new RollbackInputError('星芒站自签和 Developer ID 两条 Mac 线路必须都有线上清单且版本一致，什么也没改')
@@ -99,18 +97,20 @@ function originalMacManifest(file, digest, label) {
 }
 
 function checkMacArchive(file, digest, developerLiveFile, liveDigest) {
-  if (developerLiveFile === undefined) {
-    const archive = originalMacManifest(file, digest, '自签 Mac 目标版')
-    if (archive.xingmangDeveloperIdSha1 !== undefined) {
-      throw new RollbackInputError('自签线路不能恢复 Developer ID 备份，什么也没改')
-    }
-    return
-  }
+  if (developerLiveFile === undefined) return checkFreeMac(originalMacManifest(file, digest, '自签 Mac 目标版'))
+  const current = originalMacManifest(developerLiveFile, liveDigest, 'Developer ID 线上版')
+  const archive = originalMacManifest(file, digest, 'Developer ID 目标版')
+  checkDeveloperMac(current, archive)
+}
+
+function checkFreeMac(metadata) {
+  check(metadata.xingmangDeveloperIdSha1 === undefined, '自签线路不能使用 Developer ID 清单，什么也没改')
+}
+
+function checkDeveloperMac(current, archive) {
   // The two Ed25519 signatures bind ZIP names and hashes, not the certificate
   // field. Trust neither identity until BOTH raw documents match the digests
   // recorded by their respective release jobs, independently of the bucket.
-  const current = originalMacManifest(developerLiveFile, liveDigest, 'Developer ID 线上版')
-  const archive = originalMacManifest(file, digest, 'Developer ID 目标版')
   macosManifestNames(current)
   macosManifestNames(archive)
   if (!current.xingmangDeveloperIdSha1 || archive.xingmangDeveloperIdSha1 !== current.xingmangDeveloperIdSha1) {
@@ -149,6 +149,25 @@ const ROOTS = {
 const SLOTS = Object.keys(ROOTS)
 const FIRST_BATCH = SLOTS.slice(0, 4)
 const STATUS = 'service-status.json'
+const DEVELOPER_DIR = 'developer-id/'
+const DEVELOPER_MAC = DEVELOPER_DIR + ROOTS['xm/mac']
+
+function pairedMacBatch(version) {
+  return compareReleaseVersions(version, '1.0.0') >= 0
+}
+
+// Authorization and withdrawal use platform slots. Each physical root has its
+// own frozen objects, conditional write and receipt, including on a partial retry.
+function batchManifests({ badVersion, roots }) {
+  return SLOTS.flatMap((slot) => {
+    const entry = roots?.[slot]
+    const manifests = [{ slot, entry, prefix: '' }]
+    if (slot === 'xm/mac' && pairedMacBatch(badVersion)) {
+      manifests.push({ slot, entry: entry?.developerId, prefix: DEVELOPER_DIR })
+    }
+    return manifests
+  })
+}
 
 function check(ok, message) {
   if (!ok) throw new RollbackInputError(message)
@@ -271,9 +290,19 @@ function prepareLegacyStatus(current, withdrawn, alreadySigned, destination) {
   return { ...(next ?? current), updatedAt: new Date().toISOString() }
 }
 
-function classifyRoot(current, entry, record, key, name) {
+function checkRootRecord(entry, key) {
+  const recorded = (object) => typeof object?.id === 'string' && object.id.length > 0
+    && typeof object.sha256 === 'string' && /^[a-f0-9]{64}$/.test(object.sha256)
+  // The first Developer ID release can start with only a recovery archive.
+  // Explicit prior absence never excuses a missing current root.
+  const firstOfficial = key === 'xm/' + DEVELOPER_MAC && entry?.before === null
+  check((firstOfficial || recorded(entry?.before) && PLAIN_VERSION.test(entry.before.version))
+    && recorded(entry.published) && recorded(entry.archive) && entry.published.id !== entry.before?.id,
+    key + ' 发布记录不完整')
+}
+
+function classifyRoot(current, entry, record, key, version) {
   const { target, badVersion, releaseBatchId } = record
-  const version = parseLatestMetadata(current.body.toString('utf8'), name).version
   if (matchesRecord(current, entry.before) && version === entry.before.version
     && (version === target || (target === '0.2.28' ? version === '0.2.27' : compareReleaseVersions(version, target) < 0))) return 'before'
   if (version === target && sha256(current.body) === entry.archive.sha256
@@ -286,7 +315,7 @@ function classifyRoot(current, entry, record, key, name) {
 }
 
 async function rollbackBatch({ record, scope, io, approvals = {} }) {
-  const { releaseBatchId, target, badVersion, roots, statuses } = record
+  const { releaseBatchId, target, badVersion, statuses } = record
   check(typeof releaseBatchId === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(releaseBatchId), '缺少可信发布批号')
   check(requirePlainVersion(target, '目标') === target && requirePlainVersion(badVersion, '撤回') === badVersion
     && compareReleaseVersions(target, badVersion) < 0, '撤回版本必须高于目标')
@@ -309,28 +338,39 @@ async function rollbackBatch({ record, scope, io, approvals = {} }) {
       check(isDeepStrictEqual(await io.read(key), expected), key + ' 在回退期间改变，停止后续写入')
     }
   }
-  for (const slot of SLOTS) {
+  for (const { slot, entry, prefix } of batchManifests(record)) {
     const [site, platform] = slot.split('/')
     if (!sites.has(site)) continue
     const name = ROOTS[slot]
-    const key = site + '/' + name
-    const entry = roots[slot]
+    const relative = prefix + name
+    const key = site + '/' + relative
     const outside = !batch.includes(slot)
+    if (!outside) checkRootRecord(entry, key)
     const current = await capture(key, outside && entry?.before === null)
     if (outside) {
       check(current === null ? entry.before === null : matchesRecord(current, entry?.before), key + ' 批外对照不符')
       audit({ key, state: 'outside', id: current?.id, sha256: current && sha256(current.body) })
       continue
     }
-    check(entry?.before?.id && entry.published?.id && entry.archive?.id && entry.published.id !== entry.before.id
-      && [entry.before, entry.published, entry.archive].every((item) => /^[a-f0-9]{64}$/.test(item.sha256)), key + ' 发布记录不完整')
-    const state = classifyRoot(current, entry, record, key, name)
+    const live = parseLatestMetadata(current.body.toString('utf8'), name)
+    const state = classifyRoot(current, entry, record, key, live.version)
     const selected = scope.includes(slot)
-    const backup = await capture(site + '/manifests/' + target + '/' + name)
-    check(matchesRecord(backup, entry.archive) && parseLatestMetadata(backup.body.toString('utf8'), name).version === target,
-      key + ' 归档与记录不符')
+    const backup = await capture(site + '/' + prefix + 'manifests/' + target + '/' + name)
+    check(matchesRecord(backup, entry.archive), key + ' 归档与记录不符')
+    const archive = parseLatestMetadata(backup.body.toString('utf8'), name)
+    check(archive.version === target, key + ' 归档与记录不符')
+    if (platform === 'mac') {
+      if (relative === DEVELOPER_MAC) checkDeveloperMac(live, archive)
+      else {
+        checkFreeMac(live)
+        checkFreeMac(archive)
+      }
+      if (slot === 'xm/mac' && state === 'published' && pairedMacBatch(badVersion)) {
+        await io.verifyLiveMac(site, relative, current.body)
+      }
+    }
     audit({ key, state, selected, id: current.id, sha256: sha256(current.body) })
-    plans.push({ key, site, name, platform, backup, state, selected, entry })
+    plans.push({ key, site, name: relative, platform, backup, state, selected, entry })
   }
 
   for (const site of sites) {
@@ -350,9 +390,9 @@ async function rollbackBatch({ record, scope, io, approvals = {} }) {
         && statusTime(status.updatedAt) <= Date.now(), key + ' 无法核对本站本批最新获批状态，停止回退')
     }
     const local = plans.filter((p) => p.site === site)
-    const restored = local.filter((p) => p.state === 'restored')
-    const hits = local.filter((p) => p.selected && p.state === 'published')
-    if (prior || restored.length || hits.length) {
+    const restored = [...new Set(local.filter((p) => p.state === 'restored').map((p) => p.platform))]
+    const platforms = [...new Set(local.filter((p) => p.selected && p.state === 'published').map((p) => p.platform))]
+    if (prior || restored.length || platforms.length) {
       check(status.releaseBatchId === releaseBatchId, key + ' 状态批号不符')
       feeds.add(key)
     }
@@ -360,11 +400,16 @@ async function rollbackBatch({ record, scope, io, approvals = {} }) {
     snapshot.set(key, current)
     if (updated) audit({ key, state: 'updated', updatedAt: status.updatedAt, sha256: sha256(current.body) })
     if (restored.length) {
-      check(!withdrawal(status, badVersion, restored.map((p) => p.platform), { site, target }), key + ' 已恢复但缺少撤回保护，转人工处理')
-      for (const p of restored) feeds.add(p.key)
+      check(!withdrawal(status, badVersion, restored, { site, target }), key + ' 已恢复但缺少撤回保护，转人工处理')
     }
-    if (!hits.length) continue
-    const platforms = hits.map((p) => p.platform)
+    // A published half can be paired with an untouched or already restored
+    // half. Only write the former, but read back both through their own feeds.
+    for (const plan of local) {
+      if (!restored.includes(plan.platform) && !platforms.includes(plan.platform)) continue
+      check(plan.state !== 'published' || plan.selected, '星芒站 Mac 只恢复了一条线路，请按原授权范围包含 xm/mac 重跑')
+      feeds.add(plan.key)
+    }
+    if (!platforms.length) continue
     const next = withdrawal(status, badVersion, platforms, { site, target })
     if (next) changes.push({ key, next, original })
     audit({ key, platforms, action: next ? 'withdraw' : 'protected' })
@@ -386,7 +431,6 @@ async function rollbackBatch({ record, scope, io, approvals = {} }) {
     check(change.body.length <= 16384, '签名状态超过客户端上限')
   }
   for (const plan of plans.filter((p) => p.selected && p.state === 'published')) {
-    feeds.add(plan.key)
     changes.push({ key: plan.key, body: plan.backup.body, original: plan.entry.published })
   }
   for (const { key, body, original } of changes) {
@@ -425,6 +469,7 @@ function dispatch(env) {
 
 // ROLLBACK_RECORD 由 release 环境保管，发布前冻结，与本次授权的批号和版本分别核对。
 // roots[站/平台] = { before: { version, id, sha256 }, published: { id, sha256 }, archive: { id, sha256 } }
+// 1.0 起 roots['xm/mac'].developerId 同结构，单独记录正式签名线路，不增加可选平台。
 // 批外只提供 before（确认不存在时为 null）；statuses[站] = { id, sha256, updatedAt }。id 是同一次
 // PUT 附带的唯一 object-id。批内新清单及状态的正文也要有 releaseBatchId，禁止相同字节跨批复用。
 function approvedRecord(env, request) {
@@ -433,12 +478,21 @@ function approvedRecord(env, request) {
   const record = JSON.parse(env.ROLLBACK_RECORD)
   check(record.releaseBatchId === env.BATCH_ID?.trim() && record.badVersion === request.bad && record.target === request.target,
     '批号或版本与受信发布记录不符')
-  for (const site of ['xm', 'api']) {
-    const digest = env[site.toUpperCase() + '_MAC_SHA256']?.trim()
+  const mac = record.roots?.['xm/mac']
+  const paired = pairedMacBatch(request.bad)
+  const linux = request.scope.some((slot) => slot.startsWith('xm/linux-'))
+  for (const [field, expected] of [
+    ['XM_MAC_SHA256', mac?.archive],
+    ['API_MAC_SHA256', record.roots?.['api/mac']?.archive],
+    ['XM_DEVELOPER_ID_SHA256', paired && mac?.developerId?.archive],
+    ['XM_LIVE_DEVELOPER_ID_SHA256', paired && mac?.developerId?.published],
+  ]) {
+    const digest = env[field]?.trim()
     if (!digest) continue
-    check(!request.scope.some((slot) => slot.startsWith('xm/linux-')), 'Linux 批次请留空 Mac 归档摘要')
-    check(record.roots?.[site + '/mac']?.archive?.sha256 === digest.toLowerCase(), site + ' 站 Mac 归档摘要不符')
+    check(!linux, 'Linux 批次请留空 Mac 归档摘要')
+    check(expected?.sha256 === digest.toLowerCase(), field + ' 与批次记录摘要不符')
   }
+  if (paired) check(mac?.developerId, '缺少星芒站 Mac Developer ID 发布记录，停止回退')
   return record
 }
 
@@ -479,7 +533,8 @@ function createOrigin(env, run = require('node:child_process').spawnSync) {
 }
 
 async function verifyFeedBytes(key, expected, baseUrl) {
-  const name = key.split('/')[1]
+  const name = key.slice(key.indexOf('/') + 1)
+  check(name === STATUS || MANIFEST_NAMES.has(name) || key === 'xm/' + DEVELOPER_MAC, '不认识的更新线路')
   const response = await fetch(new URL(name, baseUrl), {
     redirect: 'error', signal: AbortSignal.timeout(30000), headers: { 'cache-control': 'no-cache' },
   })
@@ -497,6 +552,12 @@ function releaseIO(env) {
   const { inspectStatusSignature, signStatus } = require('./service-status-signature.cjs')
   const pinned = readPinnedPublicKeys()
   const base = (site) => resolveUpdateUrlForVersion(require('../package.json').version, site)
+  function verifyManifest(site, relative, body) {
+    const name = relative === DEVELOPER_MAC ? 'latest-mac.yml' : relative
+    const text = body.toString('utf8')
+    verifyManifestText(text, pinned, { site, name })
+    return { metadataText: text, metadataFile: name }
+  }
   return {
     ...createOrigin(env),
     verifyStatus(status) {
@@ -505,15 +566,15 @@ function releaseIO(env) {
     sign(status) {
       return signStatus(status, loadSigningKey(env.XINGMANG_UPDATE_SIGNING_KEY), pinned)
     },
-    async verifyArchive(site, name, body) {
-      const text = body.toString('utf8')
-      verifyManifestText(text, pinned, { site, name })
-      await verifyManifestArtifacts({ baseUrl: base(site), metadataText: text, metadataFile: name })
+    verifyLiveMac: verifyManifest,
+    async verifyArchive(site, relative, body) {
+      const baseUrl = relative === DEVELOPER_MAC ? new URL(DEVELOPER_DIR, base(site)).href : base(site)
+      await verifyManifestArtifacts({ baseUrl, ...verifyManifest(site, relative, body) })
     },
     async verifyFeed(key, body) {
-      const [site, name] = key.split('/')
+      const [site] = key.split('/')
       await verifyFeedBytes(key, body, base(site))
-      if (site === 'xm' && (name === STATUS || name === 'latest.yml')) {
+      if (key === 'xm/' + STATUS || key === 'xm/latest.yml') {
         await verifyFeedBytes(key, body, 'https://xm-direct.solov.cc/xingmang-manager/')
       }
     },

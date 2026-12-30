@@ -51,11 +51,11 @@ on:
         type: string
         required: false
       xm_developer_id_sha256:
-        description: 星芒站目标版发布记录中 developer-id/latest-mac.yml 的 SHA-256（退星芒站 Mac 1.0 及以上时必填）
+        description: 星芒站目标版 developer-id/latest-mac.yml 的 SHA-256（批次记录已含，填写时须一致）
         type: string
         required: false
       xm_live_developer_id_sha256:
-        description: 星芒站当前线上版发布记录中 developer-id/latest-mac.yml 的 SHA-256（退星芒站 Mac 1.0 及以上时必填）
+        description: 星芒站撤回版 developer-id/latest-mac.yml 的 SHA-256（批次记录已含，填写时须一致）
         type: string
         required: false
       api_mac_sha256:
@@ -152,6 +152,8 @@ jobs:
           ROLLBACK_STATUS_API: ${{ vars.ROLLBACK_STATUS_API }}
           XM_MAC_SHA256: ${{ inputs.xm_mac_sha256 }}
           API_MAC_SHA256: ${{ inputs.api_mac_sha256 }}
+          XM_DEVELOPER_ID_SHA256: ${{ inputs.xm_developer_id_sha256 }}
+          XM_LIVE_DEVELOPER_ID_SHA256: ${{ inputs.xm_live_developer_id_sha256 }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}

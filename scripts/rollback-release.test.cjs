@@ -957,6 +957,18 @@ const { resolveScope, rollbackBatch } = require('./rollback-release.cjs')
 const first = ['xm/windows', 'xm/mac', 'api/windows', 'api/mac']
 const linux = ['xm/linux-x64', 'xm/linux-arm64']
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex')
+const freeMac = 'xm/latest-mac.yml'
+const officialMac = 'xm/developer-id/latest-mac.yml'
+const officialBackup = 'xm/developer-id/manifests/0.2.28/latest-mac.yml'
+const macIdentity = 'A'.repeat(40)
+
+function officialManifest(version, identity = macIdentity) {
+  return manifestFixture(version, 'latest-mac.yml', 'xm', undefined, identity)
+}
+
+function expectedRoots(slots, manifests) {
+  return slots.flatMap((slot) => slot === 'xm/mac' ? [freeMac, officialMac] : [manifests[slot]])
+}
 
 function batchFixture(switched = 4, initial = 0, batch = first) {
   const record = { releaseBatchId: 'batch-123', badVersion: '1.0.0', target: '0.2.28', roots: {}, statuses: {} }
@@ -987,6 +999,15 @@ function batchFixture(switched = 4, initial = 0, batch = first) {
     record.roots[slot] = { before, archive, published }
     if (batch.indexOf(slot) >= switched) objects.set(key, old)
   }
+  const before = { ...put(officialMac, 'dev-before', officialManifest('0.2.28')), version: '0.2.28' }
+  const developerId = { before }
+  record.roots['xm/mac'].developerId = developerId
+  if (batch.includes('xm/mac')) {
+    const old = objects.get(officialMac)
+    developerId.archive = put(officialBackup, 'dev-archive', officialManifest('0.2.28'))
+    developerId.published = put(officialMac, 'dev-published', officialManifest('1.0.0') + 'releaseBatchId: batch-123\n')
+    if (batch.indexOf('xm/mac') >= switched) objects.set(officialMac, old)
+  }
   for (const site of ['xm', 'api']) {
     record.statuses[site] = put(site + '/service-status.json', 'status-' + site, JSON.stringify({
       releaseBatchId: 'batch-123', badVersions: ['0.2.21'], badVersionPlatforms: { '0.2.21': ['linux'] },
@@ -998,6 +1019,7 @@ function batchFixture(switched = 4, initial = 0, batch = first) {
     read: (key) => objects.get(key),
     verifyStatus: (status) => assert.equal(status.releaseBatchId, 'batch-123'),
     sign: (status) => ({ ...status, signed: true }),
+    verifyLiveMac: (site, name) => checks.push('live:' + site + '/' + name),
     verifyArchive: (site, name) => checks.push('archive:' + site + '/' + name),
     verifyFeed: (key) => checks.push('feed:' + key),
     write(key, bytes, id, previous) {
@@ -1005,9 +1027,9 @@ function batchFixture(switched = 4, initial = 0, batch = first) {
       if (!key.endsWith('.json')) {
         const [site, name] = key.split('/')
         const status = bodyOf(site + '/service-status.json')
-        const platform = Object.keys(manifests).find((slot) => manifests[slot] === key).split('/')[1]
+        const platform = key === officialMac ? 'mac' : Object.keys(manifests).find((slot) => manifests[slot] === key).split('/')[1]
         assert.ok(status.signed && status.badVersionPlatforms['1.0.0'].includes(platform))
-        assert.deepEqual(bytes, objects.get(site + '/manifests/0.2.28/' + name).body)
+        assert.deepEqual(bytes, objects.get(key === officialMac ? officialBackup : site + '/manifests/0.2.28/' + name).body)
       }
       writes.push(key)
       put(key, id, bytes)
@@ -1018,6 +1040,130 @@ function batchFixture(switched = 4, initial = 0, batch = first) {
   return { record, objects, put, bodyOf, manifests, writes, checks, io, approvals, run }
 }
 
+test('restores both xm Mac feeds under one authorization and verifies each at its own path', async () => {
+  const f = batchFixture()
+  await f.run(['xm/mac'])
+  assert.deepEqual(f.writes, ['xm/service-status.json', freeMac, officialMac])
+  assert.deepEqual(f.bodyOf('xm/service-status.json').badVersionPlatforms['1.0.0'], ['mac'])
+  for (const key of [freeMac, officialMac]) {
+    for (const action of ['live', 'archive', 'feed']) assert.ok(f.checks.includes(action + ':' + key), action + ':' + key)
+  }
+  assert.throws(() => resolveScope('xm', 'xm/mac/developer-id'), RollbackInputError)
+})
+
+test('stops the batch before signing when either xm Mac record or the official archive is missing', async () => {
+  for (const omit of ['developerId', 'published', 'archive', 'before', 'version', 'backup', 'live']) {
+    const f = batchFixture()
+    const mac = f.record.roots['xm/mac']
+    if (omit === 'developerId') delete mac.developerId
+    else if (omit === 'version') delete mac.developerId.before.version
+    else if (omit === 'backup') f.objects.delete(officialBackup)
+    else if (omit === 'live') f.objects.delete(officialMac)
+    else delete mac.developerId[omit]
+    let signs = 0
+    f.io.sign = (status) => { signs++; return { ...status, signed: true } }
+    await assert.rejects(f.run(['api/windows']), RollbackInputError, omit)
+    assert.equal(signs, 0)
+    assert.deepEqual(f.writes, [])
+  }
+})
+
+test('resumes just the unfinished xm Mac feed and checks both even after the final write', async () => {
+  const f = batchFixture()
+  const write = f.io.write
+  f.io.write = (key, ...args) => {
+    if (key === officialMac) throw new Error('interrupted')
+    write(key, ...args)
+  }
+  await assert.rejects(f.run(['xm/mac']), /interrupted/)
+  assert.deepEqual(f.writes, ['xm/service-status.json', freeMac])
+  f.io.sign = () => assert.fail('already protected')
+  f.io.write = write
+  await assert.rejects(f.run(['api/mac']), /xm\/mac/)
+  assert.deepEqual(f.writes, ['xm/service-status.json', freeMac])
+  await f.run(['xm/mac'])
+  assert.deepEqual(f.writes, ['xm/service-status.json', freeMac, officialMac])
+  f.io.write = () => assert.fail('both already restored')
+  const readback = []
+  f.io.verifyFeed = (key, body) => {
+    readback.push(key)
+    assert.deepEqual(body, f.objects.get(key).body)
+    if (key === officialMac) throw new Error('still stale')
+  }
+  await assert.rejects(f.run(['xm/mac']), /still stale/)
+  assert.deepEqual(readback, ['xm/service-status.json', freeMac, officialMac])
+})
+
+test('reads the complete nested xm Mac feed path without falling back to the self-signed feed', async () => {
+  const { verifyFeedBytes } = require('./rollback-release.cjs')
+  const bytes = Buffer.from('official')
+  await withFeed({ 'latest-mac.yml': Buffer.from('self'), 'developer-id/latest-mac.yml': bytes }, async (base) => {
+    await verifyFeedBytes(officialMac, bytes, base)
+    await assert.rejects(verifyFeedBytes(officialMac, Buffer.from('self'), base), RollbackInputError)
+  })
+})
+
+test('rejects mismatched xm Mac feeds, certificates and archives before signing even outside the selection', async () => {
+  for (const fault of ['identity', 'free', 'official', 'old', 'other-batch', 'swapped', 'bad-signature', 'package']) {
+    const f = batchFixture()
+    const mac = f.record.roots['xm/mac']
+    const dev = mac.developerId
+    if (fault === 'identity') dev.archive = f.put(officialBackup, 'archive', officialManifest('0.2.28', 'B'.repeat(40)))
+    if (fault === 'free') mac.published = f.put(freeMac, 'free', f.objects.get(officialMac).body)
+    if (fault === 'official') dev.published = f.put(officialMac, 'dev', f.objects.get(freeMac).body)
+    if (fault === 'old') dev.archive = f.put(officialBackup, 'archive', officialManifest('1.0.0'))
+    if (fault === 'other-batch') dev.published = f.put(officialMac, 'dev', officialManifest('1.0.0') + 'releaseBatchId: other\n')
+    if (fault === 'swapped') f.put(officialBackup, 'unknown', f.objects.get(officialBackup).body)
+    if (fault === 'bad-signature') f.io.verifyLiveMac = (site, name) => {
+      if (site + '/' + name === officialMac) throw new Error('invalid signature')
+    }
+    if (fault === 'package') f.io.verifyArchive = (site, name) => {
+      if (site + '/' + name === officialMac) throw new Error('invalid ZIP')
+    }
+    f.io.sign = () => assert.fail('must preflight both feeds')
+    await assert.rejects(f.run(['api/windows']), fault === 'bad-signature' ? /invalid signature/ : fault === 'package' ? /invalid ZIP/ : RollbackInputError, fault)
+    assert.deepEqual(f.writes, [])
+  }
+})
+
+test('checks the frozen xm Mac feed bytes even if just whitespace changes with random inputs', async () => {
+  const fc = require('fast-check')
+  await fc.assert(fc.asyncProperty(fc.constantFrom(officialMac, officialBackup), fc.integer({ min: 1, max: 64 }), async (key, count) => {
+    const f = batchFixture()
+    const { id, body } = f.objects.get(key)
+    f.put(key, id, body + '\n'.repeat(count))
+    await assert.rejects(f.run(), RollbackInputError)
+    assert.deepEqual(f.writes, [])
+  }))
+})
+
+test('checks the second xm Mac feed again before writing, and only compares it for Linux', async () => {
+  const f = batchFixture()
+  const write = f.io.write
+  f.io.write = (...args) => {
+    write(...args)
+    if (args[0] === freeMac) f.put(officialMac, 'changed', f.objects.get(officialMac).body)
+  }
+  await assert.rejects(f.run(['xm/mac']), /回退期间改变/)
+  assert.deepEqual(f.writes, ['xm/service-status.json', freeMac])
+  const outside = batchFixture(2, 0, linux)
+  outside.put(officialMac, 'changed', outside.objects.get(officialMac).body)
+  await assert.rejects(outside.run(), /批外对照/)
+  assert.deepEqual(outside.writes, [])
+})
+
+test('leaves an unswitched xm Mac feed alone and still verifies the complete served pair', async () => {
+  for (const unswitched of [freeMac, officialMac]) {
+    const f = batchFixture(4, 15)
+    const before = batchFixture(0, 15).objects.get(unswitched)
+    f.objects.set(unswitched, before)
+    await f.run(['xm/mac'])
+    assert.deepEqual(f.writes, ['xm/service-status.json', unswitched === freeMac ? officialMac : freeMac])
+    assert.deepEqual(f.objects.get(unswitched), before)
+    for (const key of [freeMac, officialMac]) assert.ok(f.checks.includes('feed:' + key))
+  }
+})
+
 test('accepts only explicitly selected sites and platforms and keeps Linux architectures separate', () => {
   assert.deepEqual(resolveScope('xm api', 'windows,mac'), first)
   assert.deepEqual(resolveScope('xm api', 'xm/mac,api/windows'), ['xm/mac', 'api/windows'])
@@ -1026,6 +1172,55 @@ test('accepts only explicitly selected sites and platforms and keeps Linux archi
   for (const bad of ['', '*', 'api/linux', 'macos', 'xm/windows,', 'Linux/x64', 'api/windows']) {
     assert.throws(() => resolveScope('xm', bad), RollbackInputError)
   }
+})
+
+test('binds both optional Developer ID digests to the approved record without substituting for it', () => {
+  const { dispatch, approvedRecord } = require('./rollback-release.cjs')
+  const job = YAML.parse(fs.readFileSync(path.join(root, '.github/workflows/rollback-release.yml'), 'utf8')).jobs.rollback
+  const step = job.steps.find((s) => s.run === 'node scripts/rollback-release.cjs batch')
+  const { record } = batchFixture()
+  const mac = record.roots['xm/mac']
+  const env = {
+    SITES: 'xm', PLATFORMS: 'mac', BAD_VERSION: record.badVersion, TO_VERSION: record.target, BATCH_ID: record.releaseBatchId,
+    XM_DEVELOPER_ID_SHA256: ' ' + mac.developerId.archive.sha256.toUpperCase() + ' ',
+    XM_LIVE_DEVELOPER_ID_SHA256: mac.developerId.published.sha256,
+  }
+  const approve = (values) => {
+    const text = JSON.stringify(record)
+    return approvedRecord({ ...values, ROLLBACK_RECORD: text, RECORD_SHA256: digest(text) }, dispatch(values))
+  }
+  assert.deepEqual(approve(env), record)
+  for (const input of ['xm_developer_id_sha256', 'xm_live_developer_id_sha256']) {
+    assert.equal(step.env[input.toUpperCase()], '${{ inputs.' + input + ' }}')
+    assert.throws(() => approve({ ...env, [input.toUpperCase()]: '0'.repeat(64) }), /摘要/)
+  }
+  assert.throws(() => approve({ ...env, PLATFORMS: 'linux' }), /Linux.*Mac/)
+  delete mac.developerId
+  assert.throws(() => approve({ ...env, XM_DEVELOPER_ID_SHA256: '', XM_LIVE_DEVELOPER_ID_SHA256: '' }), /Developer ID/)
+})
+
+test('accepts a first published Developer ID root with explicit prior absence but never guesses a missing live root', async () => {
+  const f = batchFixture()
+  f.record.roots['xm/mac'].developerId.before = null
+  const current = f.objects.get(officialMac)
+  f.objects.set(officialMac, null)
+  await assert.rejects(f.run(['xm/mac']), RollbackInputError)
+  assert.deepEqual(f.writes, [])
+  f.objects.set(officialMac, current)
+  await f.run(['xm/mac'])
+  await f.run(['xm/mac'])
+  assert.deepEqual(f.writes, ['xm/service-status.json', freeMac, officialMac])
+})
+
+test('keeps a pre-1.0 batch on the original four manifests', async () => {
+  const f = batchFixture(0)
+  f.record.badVersion = '0.2.29'
+  delete f.record.roots['xm/mac'].developerId
+  f.objects.delete(officialMac)
+  f.objects.delete(officialBackup)
+  await f.run()
+  assert.deepEqual(f.writes, [])
+  assert.deepEqual(f.checks, first.map((slot) => 'archive:' + f.manifests[slot]))
 })
 
 test('checks just the Linux batch site and restores only the selected architecture', async () => {
@@ -1132,7 +1327,7 @@ test('keeps the latest approved announcements and percentages per site across ro
   }
   await f.run()
   await f.run()
-  assert.equal(f.writes.length, 6)
+  assert.equal(f.writes.length, 7)
   for (const [site, percent] of [['xm', 12], ['api', 27]]) {
     const status = f.bodyOf(site + '/service-status.json')
     assert.equal(status.maintenance.message, site + ' 公告')
@@ -1141,7 +1336,7 @@ test('keeps the latest approved announcements and percentages per site across ro
   }
   f.approvals.api = f.approvals.xm
   await assert.rejects(f.run(), RollbackInputError)
-  assert.equal(f.writes.length, 6)
+  assert.equal(f.writes.length, 7)
 })
 
 test('records the verified status from the publishing job and takes approvals only from the release environment', (t) => {
@@ -1186,9 +1381,9 @@ test('preserves a newer verified status from the status workflow and recognizes 
   assert.deepEqual(status.rollout, f.current.rollout)
   assert.equal(status.rollout.percent, 15)
   assert.deepEqual(status.badVersionPlatforms['1.0.0'], ['windows', 'mac'])
-  assert.deepEqual(f.writes, [f.key, 'api/service-status.json', ...first.map((slot) => f.manifests[slot])])
+  assert.deepEqual(f.writes, [f.key, 'api/service-status.json', ...expectedRoots(first, f.manifests)])
   await f.run()
-  assert.equal(f.writes.length, 6)
+  assert.equal(f.writes.length, 7)
 })
 
 test('requires verifiable newer status and unchanged preflight snapshots before writing', async () => {
@@ -1229,7 +1424,7 @@ test('covers every first-batch publish cut, pre-release mix and authorized subse
         const before = new Map(f.objects)
         await f.run(scope)
         const states = [...new Set(expected.map((slot) => slot.split('/')[0] + '/service-status.json'))]
-        assert.deepEqual(f.writes, [...states, ...expected.map((slot) => f.manifests[slot])])
+        assert.deepEqual(f.writes, [...states, ...expectedRoots(expected, f.manifests)])
         for (const [key, object] of before) {
           if (!f.writes.includes(key)) assert.deepEqual(f.objects.get(key), object)
         }
@@ -1248,7 +1443,7 @@ test('covers every first-batch publish cut, pre-release mix and authorized subse
 })
 
 test('resumes after each committed status or root, including the last one, without repeating writes or signatures', async () => {
-  for (let stop = 1; stop <= 6; stop++) {
+  for (let stop = 1; stop <= 7; stop++) {
     const f = batchFixture()
     const write = f.io.write
     let signatures = 0
@@ -1261,13 +1456,13 @@ test('resumes after each committed status or root, including the last one, witho
     await assert.rejects(f.run(), /interrupted/)
     f.io.write = write
     await f.run()
-    assert.deepEqual(f.writes, ['xm/service-status.json', 'api/service-status.json', ...first.map((slot) => f.manifests[slot])])
-    assert.equal(new Set(f.writes).size, 6)
+    assert.deepEqual(f.writes, ['xm/service-status.json', 'api/service-status.json', ...expectedRoots(first, f.manifests)])
+    assert.equal(new Set(f.writes).size, 7)
     const signed = signatures
     f.checks.length = 0
     await f.run()
     assert.equal(signatures, signed)
-    assert.equal(f.writes.length, 6)
+    assert.equal(f.writes.length, 7)
     for (const key of f.writes) assert.ok(f.checks.includes('feed:' + key))
     assert.deepEqual(f.bodyOf('xm/service-status.json').badVersionPlatforms['1.0.0'], ['windows', 'mac'])
   }
@@ -1464,7 +1659,7 @@ test('keeps unrelated target withdrawals intact and checks again when the select
   const f = batchFixture()
   withdrawTarget(f, 'api', ['mac-arm64'])
   await f.run(['xm/mac', 'api/windows'])
-  assert.deepEqual(f.writes, ['xm/service-status.json', 'api/service-status.json', 'xm/latest-mac.yml', 'api/latest.yml'])
+  assert.deepEqual(f.writes, ['xm/service-status.json', 'api/service-status.json', freeMac, officialMac, 'api/latest.yml'])
   assert.deepEqual(f.bodyOf('api/service-status.json').badVersionPlatforms['0.2.28'], ['mac-arm64'])
   f.writes.length = 0
   await f.run(['api/windows'])

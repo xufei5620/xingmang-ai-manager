@@ -159,13 +159,27 @@ GitHub 用不了的时候：
    | 退哪些平台 `platforms` | 同一范围填 `windows,mac`，两站不同时可填 `xm/mac,api/windows`。Linux 填 `linux`、`linux-x64` 或 `linux-arm64`。 |
    | 批号 `release_batch_id` 和记录摘要 `record_sha256` | 批次回退必填。照批准的发布记录填批号和记录**原文**的 64 位 SHA-256，原文的换行和空格也参与计算。 |
    | 各站 Mac 归档摘要 `xm_mac_sha256`、`api_mac_sha256` | 旧版流程要恢复 Mac 时，填对应站点目标版 `latest-mac.yml` 原件的 SHA-256。批次记录已含摘要，留空即可。Linux 批次必须留空。 |
+   | 星芒站 Mac 正式签名摘要 `xm_developer_id_sha256`、`xm_live_developer_id_sha256` | 分别对应目标归档和获批撤回版本的正式清单。两项须与批次记录一致，重跑仍用原批次的值。Linux 批次留空。 |
 
 2. 目标在 `0.2.28` 及以上、坏版本在 `1.0.0` 及以上，或填了批号，任一项满足都走**批次回退**。确认 release 环境的 `ROLLBACK_RECORD` 已按本批冻结。不能拿事故时的线上文件临时补记录。其他情况走**旧版回退**，例如星芒站 Windows 从 `0.2.27` 退到 `0.2.26`。
 3. 经授权后点 Run workflow，在 Waiting 时通过 **Review deployments** 核对并批准 **release**。先查日志中的范围、备份、签名、安装包和撤回保护。目标已被撤回或受适用的最低版本阻挡，先停止并核对，不能靠清空设置来通过。
-   - **批次回退**先核对本批两站的四份 Windows、Mac 清单，或星芒站的两份 Linux 清单。只对本批所涉站点做批外清单对照。发布时在 `statuses[站点]` 冻结 `id`、`sha256` 和状态原有的 `updatedAt`（UTC 毫秒时间）。发布后改过公告、开关或放量时，按下面的「状态核对值」准备最新记录，再批准回退。
+   - **批次回退**先核对本批两站的 Windows、Mac 清单（撤回 1.0.0 及以上版本共五份），或星芒站的两份 Linux 清单。只对本批所涉站点做批外清单对照。发布时在 `statuses[站点]` 冻结 `id`、`sha256` 和状态原有的 `updatedAt`（UTC 毫秒时间）。发布后改过公告、开关或放量时，按下面的「状态核对值」准备最新记录，再批准回退。
    - **旧版回退**按站核对所选备份。历史站和 Mac 只用已签名的归档。星芒站的早期 Windows、Linux 归档补签前必须与 GitHub Release 的安装包逐字节对上。日志按站列出要签的撤回名单、放量和最低版本，核对是否符合预期。
 4. 先写撤回保护，再恢复命中平台的清单，最后复核更新线路。批次中断后，保留原审批依据，重新预检并核对已写入项。看到部分写入或线路未同步时，保持撤回保护并交主控核查。确认客户端能收到退回提示，已装坏版本和还没升级的电脑都要核实。
 5. 涉及星芒站时，经授权打开[安装教程页的 sites 工作流](https://github.com/xufei5620/codex-tutorial-cn/actions/workflows/sites.yml)，选 `main` 并点 **Run workflow**，完成后核对各平台的下载按钮。
+
+**星芒站 Mac 双线回退**
+
+撤回 1.0.0 及以上版本时，填一次 `xm/mac` 就包括自签和正式签名两条线路。历史站仍用自己的一份 Mac 清单。准备 `ROLLBACK_RECORD` 时，按下表分别冻结。
+
+| 记录 | 星芒站根目录下的清单 | 同站目标归档 |
+|---|---|---|
+| `roots["xm/mac"]` | `latest-mac.yml` | `manifests/<目标版>/latest-mac.yml` |
+| `roots["xm/mac"].developerId` | `developer-id/latest-mac.yml` | `developer-id/manifests/<目标版>/latest-mac.yml` |
+
+两份记录各填 `before`（切换前）、`published`（本批发布）、`archive`（目标归档）。每项保存对象的 `id` 和原始字节的 `sha256`，`before` 另记 `version`。第一次发布正式签名版前若只有归档，确认当时没有根清单后可将正式线路的 `before` 记为 `null`。回退时仍须能读到两份根清单。Linux 批次只用两条线路各自的 `before` 作批外对照。
+
+先核对两份清单、两套安装包及正式版证书。中断后用原审批记录和原范围重跑，已恢复的清单不再写。分别核实两条更新地址读回的内容，再确认回退完成。
 
 **状态核对值**
 
