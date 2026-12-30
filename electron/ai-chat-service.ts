@@ -430,8 +430,14 @@ const rejectedRequestMessages: readonly { test: RegExp; message: string }[] = [
 ]
 
 // 型号可能带小数点。只认紧跟在「模型」后的型号，不能把下一句话里找不到的文件也算进去。
-const modelNotFound = /\bmodel_not_found\b|\bmodel\s+(?:["'`]?[\w./:-]{1,128}["'`]?\s+)?(?:does not exist|not found)\b|模型\s*(?:[「“"'`]?[\w./:-]{1,128}[」”"'`]?\s*)?不存在/i
-const modelDenied = /无权(?:限)?(?:访问|使用)(?:该|此|这个|所选)?模型|(?:(?:no permission|not authorized|not allowed) to (?:access|use)|no access to) (?:the |this )?model\b|\bmodel_access_denied\b/i
+const modelNotFound = /\bmodel_not_found\b|\bmodel\s+(?:["'`]?[\w./:-]{1,128}["'`]?\s+)?(?:does not exist|not found)\b|模型\s*(?:[「“"'`]?[\w./:-]{1,128}[」”"'`]?\s*)?(?:不存在|未找到)/i
+// 请求里漏了 model 这一栏时，说法里也有「model … not found」。那是这次请求没写对，换模型没有用。
+const missingParameter = /\bmissing_required_parameter\b|\b(?:missing|required)\b[^.。]{0,60}\b(?:parameter|param|field|argument)s?\b|\bmodel\s+["'`]?(?:parameter|param|field|argument)\b|缺少[^。]{0,20}参数/i
+const modelDenied = /(?:无权(?:限)?|没有权限)(?:访问|使用)(?:该|此|这个|所选)?模型|没有(?:访问|使用)(?:该|此|这个|所选)?模型的权限|(?:(?:no permission|not authorized|not allowed) to (?:access|use)|no access to|(?:does not|doesn't|do not|don't) have (?:access to|permission to (?:access|use))) (?:the |this )?model\b|\bmodel_access_denied\b/i
+
+function isUnknownModel(detail: string): boolean {
+  return modelNotFound.test(detail) && !missingParameter.test(detail)
+}
 
 /** new-api 在所选分组下这个型号没有可用渠道时回 JSON 503「当前分组 x 下对于模型 y 无可用渠道」。 */
 const noChannelPattern = /无可用(?:的)?渠道|no available channel/i
@@ -455,7 +461,7 @@ function safeHttpFailure(status: number, headers: Headers, payload: unknown, bac
   if (quota) return new StreamFailure('upstream-http-error', quota.message, quota.kind)
   if (status === 401 || status === 403) {
     // IP 限制也会回 JSON 403。只有明确拒绝这个型号或分组，才让 Bot 暂停并请客户更换模型。
-    const refused = status === 403 && json && (modelNotFound.test(detail) || modelDenied.test(detail)
+    const refused = status === 403 && json && (isUnknownModel(detail) || modelDenied.test(detail)
       || classifyChatRequestFailure(status, detail)?.code === 'MODEL_UNAVAILABLE')
     return new StreamFailure('upstream-http-error', '当前密钥无权使用所选模型或分组', null, refused)
   }
@@ -465,7 +471,7 @@ function safeHttpFailure(status: number, headers: Headers, payload: unknown, bac
   if (status === 400 || status === 404) {
     const rejected = rejectedRequestMessages.find((entry) => entry.test.test(detail))
     if (rejected) return new StreamFailure('upstream-http-error', rejected.message)
-    if (modelNotFound.test(detail)) return new StreamFailure('upstream-http-error', SAFE_ERROR_MESSAGES['model-unavailable'], null, true)
+    if (isUnknownModel(detail)) return new StreamFailure('upstream-http-error', SAFE_ERROR_MESSAGES['model-unavailable'], null, true)
   }
   if (status === 400) {
     return new StreamFailure('upstream-http-error', 'AI 服务未接受本次请求（HTTP 400）。请更换模型，或将参数恢复默认后重试；如问题持续，请联系客服。')

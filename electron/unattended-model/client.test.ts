@@ -224,6 +224,10 @@ describe('unattended model client', () => {
     [403, { message: 'No permission to access model private-model' }, undefined],
     [403, { message: '无权访问 private-model 分组' }, 'sub2api'],
     [403, { code: 'model_not_found', message: 'private-model' }, undefined],
+    [403, { message: 'Project does not have access to model private-model' }, undefined],
+    [403, { message: '没有权限使用该模型' }, 'sub2api'],
+    [404, { message: '该模型未找到' }, undefined],
+    [400, { message: 'The model `private-model-1.5` does not exist or you do not have access to it.' }, undefined],
   ] as const)('refreshes the model list only on the next lookup after an explicit rejection (%s %j)', async (status, error, backend) => {
     const { client, fetch, listGroups } = setup(async () => Response.json({ error }, { status }), backend)
     const pending = client.complete(request())
@@ -235,6 +239,12 @@ describe('unattended model client', () => {
     expect(fetch).toHaveBeenCalledOnce()
   })
 
+  it('treats a missing model field as a broken request, whatever the wording says', async () => {
+    const error = { code: 'missing_required_parameter', param: 'model', message: 'model not found' }
+    const { client } = setup(async () => Response.json({ error }, { status: 400 }))
+    await expect(client.complete(request())).rejects.toMatchObject({ kind: 'rejected', reason: 'other' })
+  })
+
   it.each([
     [403, 'IP access denied', undefined],
     [403, '访问受限，请联系管理员', 'sub2api'],
@@ -242,6 +252,10 @@ describe('unattended model client', () => {
     [404, 'Model loaded. File not found', undefined],
     [400, '模型参数不存在', 'sub2api'],
     [400, 'maximum context length exceeded', undefined],
+    [400, 'Required model parameter not found', undefined],
+    [400, 'Missing required parameter: model not found', 'sub2api'],
+    [400, 'model field not found', undefined],
+    [403, 'Project does not have access to this IP range', undefined],
   ] as const)('does not suggest another model for an unrelated refusal (%s %s)', async (status, message, backend) => {
     const { client, fetch, listGroups } = setup(async () => Response.json({ error: { message } }, { status }), backend)
     await expect(client.complete(request())).rejects.toMatchObject({ kind: 'rejected', reason: 'other' })
