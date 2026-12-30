@@ -225,12 +225,6 @@ export interface ExternalClientConfigRequest {
   automatic?: true
 }
 
-/** 仅主进程内确认换号时使用。核过的清单和本机配置一起决定替代型号。 */
-export interface ExternalAccountModelFallback {
-  model: string
-  unavailable: ReadonlySet<string>
-}
-
 export interface ExternalClientConfigResult {
   tool: ExternalToolId
   model: string

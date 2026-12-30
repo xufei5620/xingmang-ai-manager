@@ -112,7 +112,8 @@ describe('external clients follow the connection route the user selected (batch 
         expect(visible).not.toContain(selectedKey)
       })
 
-      it.each([false, true])('replaces a missing default in the same transaction, already listed=%s', async (alreadyListed) => {
+      // WorkBuddy keeps one key per entry, so an entry the customer added there never stands in for the default.
+      it.each(tool === 'workbuddy' ? [false] : [false, true])('replaces a missing default in the same transaction, already listed=%s', async (alreadyListed) => {
         const { f, files, before, confirm } = await confirmedSwitch(tool, true)
         const alternate = alreadyListed ? secondModel : tool === 'claudeDesktop' ? 'claude-opus-5' : 'gpt-6.3-astra'
         f.relayFetch.mockImplementation(async () => Response.json({ data: [{ id: 'dall-e-3' }, { id: alternate }, { id: secondModel }] }))
@@ -134,8 +135,8 @@ describe('external clients follow the connection route the user selected (batch 
             expect(saved.models.slice(1).map(({ id }: { id: string }) => id)).toEqual(expected)
             expect(saved.availableModels).toEqual(expected)
             // 夹具的第二条沿用了旧型号的名字。显示名是客户起的，不能拿它当 ID 一起替换。
-            expect(saved.models.at(-1)).toMatchObject({ id: secondModel, name: selectedModel })
-            if (!alreadyListed) expect(saved.models[1].name).toBe('keep')
+            expect(saved.models[2]).toEqual({ ...JSON.parse(before).models[2], url: saved.models[2].url, apiKey: replacement })
+            expect(saved.models[1].name).toBe('keep')
           }
         }
         expect(await f.service.scanExternalClient(tool)).toMatchObject({ configured: true, model: alternate })
@@ -215,10 +216,10 @@ describe('external clients follow the connection route the user selected (batch 
       })
     })
 
-    it('keeps the array form when several unavailable WorkBuddy entries collapse into one', async () => {
+    it('keeps the array form when the WorkBuddy default is replaced', async () => {
       const { f, files, before, confirm } = await confirmedSwitch('workbuddy')
-      const [personal, first, second] = JSON.parse(before).models
-      const original = [{ ...first, name: first.id }, personal, second, { ...second, id: 'old-extra' }]
+      const [personal, first] = JSON.parse(before).models
+      const original = [{ ...first, name: first.id }, personal]
       for (const file of files) fs.writeFileSync(file, JSON.stringify(original), 'utf8')
       const model = 'gpt-6-astra'
       f.relayFetch.mockImplementation(async () => Response.json({ data: [{ id: model }] }))
@@ -232,6 +233,63 @@ describe('external clients follow the connection route the user selected (batch 
       }
     })
 
+    // The customer can copy the entry written for them and only change the model. Nothing in the file tells the two
+    // apart, so an entry other than the default may get the new key, but is never removed, renamed or enabled.
+    describe('when the customer added a model of their own on the same connection', () => {
+      const alternate = 'gpt-6.3-astra'
+
+      async function withOwnEntry(edition: number, enabled: boolean) {
+        const switching = await confirmedSwitch('workbuddy')
+        const plain = JSON.parse(switching.before)
+        plain.models.pop()
+        plain.availableModels = [selectedModel]
+        const edited = structuredClone(plain)
+        edited.models.push({ ...edited.models[1], id: secondModel, name: '我自己加的', supportsImages: true })
+        if (enabled) edited.availableModels.push(secondModel)
+        const contents = switching.files.map((_file, index) => JSON.stringify(index === edition ? edited : plain, null, 2))
+        switching.files.forEach((file, index) => fs.writeFileSync(file, contents[index], 'utf8'))
+        return { ...switching, contents, own: edited.models[2] }
+      }
+
+      it.each([[0, false], [0, true], [1, false], [1, true]] as const)('keeps it as it was in edition %s, enabled=%s', async (edition, enabled) => {
+        const { f, files, confirm, own } = await withOwnEntry(edition, enabled)
+        f.relayFetch.mockImplementation(async () => Response.json({ data: [{ id: secondModel }, { id: alternate }] }))
+        expect(await confirm()).toMatchObject({ model: alternate })
+        files.forEach((file, index) => {
+          const saved = JSON.parse(fs.readFileSync(file, 'utf8'))
+          expect(saved.models[1]).toMatchObject({ id: alternate, name: 'keep', apiKey: replacement })
+          expect(saved.models.slice(2)).toEqual(index === edition ? [{ ...own, apiKey: replacement }] : [])
+          expect(saved.availableModels).toEqual(index === edition && enabled ? [alternate, secondModel] : [alternate])
+        })
+      })
+
+      it.each([
+        [0, false, alternate, '部分型号'], [1, false, alternate, '部分型号'], [0, true, alternate, '部分型号'], [1, true, alternate, '部分型号'],
+        [0, false, secondModel, '单独添加'], [1, false, secondModel, '单独添加'], [0, true, secondModel, '单独添加'], [1, true, secondModel, '单独添加'],
+      ] as const)('leaves both editions alone if it is in edition %s, enabled=%s, and only %s is offered', async (edition, enabled, offeredModel, reason) => {
+        const { f, files, contents, confirm } = await withOwnEntry(edition, enabled)
+        f.relayFetch.mockImplementation(async () => Response.json({ data: [{ id: offeredModel }] }))
+        const error = await confirm().then(() => null, (failure: Error) => failure)
+        expect(error?.message).toContain(reason)
+        expect(error?.message).toContain('请先在 WorkBuddy 中移除用不了的型号')
+        files.forEach((file, index) => {
+          expect(fs.readFileSync(file, 'utf8')).toBe(contents[index])
+          expect(backupsOf(file)).toEqual([])
+        })
+      })
+    })
+
+    it('keeps the Claude Desktop menu when an entry besides the default is unavailable too', async () => {
+      const { f, file, before, confirm } = await confirmedSwitch('claudeDesktop')
+      const original = JSON.parse(before)
+      const content = JSON.stringify({ ...original, inferenceModels: [selectedModel, { name: secondModel, label: '我自己加的' }] }, null, 2)
+      fs.writeFileSync(file, content, 'utf8')
+      f.relayFetch.mockImplementation(async () => Response.json({ data: [{ id: 'claude-opus-5' }] }))
+      await expect(confirm()).rejects.toThrow('请先在 Claude Desktop 中移除用不了的型号')
+      expect(fs.readFileSync(file, 'utf8')).toBe(content)
+      expect(backupsOf(file)).toEqual([])
+    })
+
     it('skips a model name reserved by a personal entry in just one WorkBuddy edition', async () => {
       const { f, files, before, confirm } = await confirmedSwitch('workbuddy')
       const reserved = 'gpt-6.3-astra'
@@ -239,7 +297,12 @@ describe('external clients follow the connection route the user selected (batch 
       const personal = { ...JSON.parse(before).models[0], id: reserved }
       const edited = JSON.parse(before)
       edited.models[0] = personal
-      fs.writeFileSync(files[1], JSON.stringify(edited), 'utf8')
+      const plain = JSON.parse(before)
+      for (const [index, content] of [plain, edited].entries()) {
+        content.models.pop()
+        content.availableModels.pop()
+        fs.writeFileSync(files[index], JSON.stringify(content), 'utf8')
+      }
       f.relayFetch.mockImplementation(async () => Response.json({ data: [{ id: reserved }, { id: available }] }))
       expect(await confirm()).toMatchObject({ model: available })
       for (const [index, path] of files.entries()) {

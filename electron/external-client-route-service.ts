@@ -690,17 +690,25 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       assertCurrent()
       const offered = await fetchAvailableModels(apiKey, { bypassCache: true, site })
       assertCurrent()
-      const unavailable = new Set(models.filter(name => !offered.includes(name)))
+      const name = externalClientNames[tool]
+      // 除了默认那条，别的可能是客户沿用同一份连接自己加的，分不出是谁加的就不删也不改写，请客户自己先移除。
+      if (models.some(entry => entry !== found.model && !offered.includes(entry))) {
+        throw new Error(`当前账号不支持 ${name} 正在使用的部分型号，已保留原配置。请先在 ${name} 中移除用不了的型号，再重新切换。`)
+      }
       // 只替换确认为旧账号写入、现在不能用的默认型号。不抢占客户自己添加的同名条目。
-      if (found.model && unavailable.has(found.model)) {
+      if (found.model && !offered.includes(found.model)) {
         const claude = tool === 'claudeDesktop'
-        const choices = offered.filter(name => isCliModelName(name) && !isNonInteractiveCliModel(name)
-          && !reserved?.has(name) && (!claude || /claude/i.test(name)))
+        const choices = offered.filter(entry => isCliModelName(entry) && !isNonInteractiveCliModel(entry)
+          && !reserved?.has(entry) && (!claude || /claude/i.test(entry)))
         const replacement = resolveDefaultCliModel(claude ? 'claude' : 'codex', choices)
-        if (!replacement) throw new Error('当前账号没有适用于这个工具的可用型号，已保留原配置。')
+        if (!replacement) {
+          throw new Error(models.some(entry => offered.includes(entry))
+            ? `当前账号能用的型号都已在 ${name} 中单独添加，已保留原配置。请先在 ${name} 中移除用不了的型号，再重新切换。`
+            : '当前账号没有适用于这个工具的可用型号，已保留原配置。')
+        }
         savedModel = replacement
-      } else if (!offered.includes(model) || unavailable.size) {
-        throw new Error(`当前账号不支持 ${externalClientNames[tool]} 正在使用的部分型号，已保留原配置。`)
+      } else if (!offered.includes(model)) {
+        throw new Error(`当前账号不支持 ${name} 正在使用的部分型号，已保留原配置。`)
       }
       const latest = await externalClientRuntime.scanOne(tool, { requireKnownInstallation: true })
       if (!latest.installed || latest.detectionError || latest.tool !== tool || latest.path !== status.path
@@ -708,7 +716,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       const matches = await externalOwnership.readOtherAccountMatcher(owner)
       if (!matches?.(tool, change.baseUrl, change.from)) throw changed()
       assertCurrent()
-      return savedModel === model ? null : { model: savedModel, unavailable }
+      return savedModel === model ? null : savedModel
     }
     let saved: { path: string; files: string[]; backups: string[] }
     if (tool === 'claudeDesktop') {

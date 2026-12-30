@@ -4,7 +4,7 @@ import { applyEdits, getNodeValue, modify, parseTree, type Node, type ParseError
 import { localPathPresentSync, readSafeUtf8FileSync } from './safe-local-data'
 import { commitClaudeDesktopFiles } from './claude-desktop-local-transaction'
 import { claudeDesktopStartupCheckModel } from './claude-desktop-models'
-import type { ExternalAccountModelFallback, ExternalClientConnectionStatus } from './external-client-contract'
+import type { ExternalClientConnectionStatus } from './external-client-contract'
 import { isCcSwitchClaudeDesktopProfile } from './cc-switch-leftover'
 
 const label = 'Claude Desktop 第三方推理配置'
@@ -557,31 +557,29 @@ export function createClaudeDesktopConfigService(options: ClaudeDesktopConfigOpt
       editOwnedGateway({ baseUrl: from, apiKey },
         () => [['inferenceGatewayBaseUrl', buildClaudeDesktopGatewayConfig({ baseUrl: to, apiKey }).inferenceGatewayBaseUrl]], '换线路', beforeCommit)
     ),
-    /** 1.0 确认换号。默认型号不可用才调整菜单，已在菜单里的替代项保留自己的附加字段。 */
+    /**
+     * 1.0 确认换号。默认型号不可用才调整菜单，只换默认那一项：已在菜单里的替代项连同自己的附加字段挪到最前，
+     * 其余各项原样留着。别的项里有当前账号用不了的，verify 整笔拒绝，不替客户删。
+     */
     switchAccount: (
       change: { baseUrl: string; from: string; to: string; nextBaseUrl: string; model: string | null },
-      verify: (models: readonly string[]) => Promise<ExternalAccountModelFallback | null>,
+      verify: (models: readonly string[]) => Promise<string | null>,
     ): Promise<{ path: string; backups: string[] }> => {
       const next = buildClaudeDesktopGatewayConfig({ baseUrl: change.nextBaseUrl, apiKey: change.to })
-      let fallback: ExternalAccountModelFallback | null = null
+      let replacement: string | null = null
       return editOwnedGateway({ baseUrl: change.baseUrl, apiKey: change.from }, (gateway) => {
         const edits: [string, unknown][] = [['inferenceGatewayApiKey', next.inferenceGatewayApiKey]]
         if (!sameBaseUrl(change.baseUrl, next.inferenceGatewayBaseUrl)) edits.push(['inferenceGatewayBaseUrl', next.inferenceGatewayBaseUrl])
-        if (fallback && Array.isArray(gateway.inferenceModels)) {
-          const { model, unavailable } = fallback
+        if (replacement && Array.isArray(gateway.inferenceModels)) {
           const [first, ...rest] = gateway.inferenceModels
-          const preferred = rest.find(item => modelName(item) === model)
-            ?? (typeof first === 'string' ? model : { ...first, name: model })
-          const kept = rest.filter(item => {
-            const name = modelName(item)
-            return name !== null && name !== model && !unavailable.has(name)
-          })
-          edits.push(['inferenceModels', [preferred, ...kept]])
+          const listed = rest.findIndex(item => modelName(item) === replacement)
+          const preferred = listed >= 0 ? rest[listed] : typeof first === 'string' ? replacement : { ...first, name: replacement }
+          edits.push(['inferenceModels', [preferred, ...rest.filter((_item, index) => index !== listed)]])
         }
         return edits
       }, '切换账号', undefined, async (gateway) => {
         if (firstModel(gateway.inferenceModels) !== change.model) throw new Error(`${label}的型号已变化，请重新检测`)
-        fallback = await verify(modelNames(gateway.inferenceModels))
+        replacement = await verify(modelNames(gateway.inferenceModels))
       })
     },
     /**

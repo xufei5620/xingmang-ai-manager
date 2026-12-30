@@ -2,7 +2,7 @@ import path from 'node:path'
 import { applyEdits, getNodeValue, modify, parseTree, type Node, type ParseError } from 'jsonc-parser'
 import { executeFilePlans, type NativeConfigWriteHooks } from './config-files'
 import { ensureSafeDataDirectory, localPathPresentSync, readSafeUtf8FileSync } from './safe-local-data'
-import type { ExternalAccountModelFallback, ExternalClientConnectionStatus } from './external-client-contract'
+import type { ExternalClientConnectionStatus } from './external-client-contract'
 import { relayRouteSiteIds, relaySiteKnownOrigins } from './relay-sites'
 
 /** 外部客户端不属于四个 CLI Provider，凭据由服务层解析后传入。 */
@@ -552,30 +552,18 @@ export interface ExternalToolKeyFollowResult extends ExternalToolConfigSaveResul
   unsupportedModels: string[]
 }
 
-// jsonc-parser 删除紧挨着 ] 的末项时可能留下最后一个字符。按已解析的条目边界保留原文，
-// 既能处理单行的 models.json，也不重新序列化客户自己的条目。
-function omitWorkBuddyEntries(content: string, omitted: ReadonlySet<number>): string {
-  if (!omitted.size) return content
-  const root = parseTree(content)
-  const list = root?.type === 'array' ? root : root?.children?.find(field => field.children?.[0].value === 'models')?.children?.[1]
-  const items = list?.children
-  if (list?.type !== 'array' || !items || items.length <= omitted.size) configError('在切换账号前已变化')
-  const first = items[0].offset
-  const last = items[items.length - 1]
-  const separator = content.slice(first + items[0].length, items[1].offset)
-  const kept = items.flatMap((item, index) => omitted.has(index) ? [] : [content.slice(item.offset, item.offset + item.length)])
-  return content.slice(0, first) + kept.join(separator) + content.slice(last.offset + last.length)
-}
-
 /**
  * 1.0 确认换号：先锁定同一地址和旧密钥的所有型号，两版都核对完才一起提交。
  * 不能像同账号换密钥那样跳过不支持的型号，否则它们仍然会用上一个账号。
+ * 默认型号当前账号用不了时只替换默认那一条。客户可能沿用这份连接自己加过别的型号，文件里分不出是谁加的，
+ * 所以别的条目只换密钥和地址，名称、选项和启用状态都不动，也不拿它们的型号去顶替默认；有当前账号用不了的，
+ * verify 整笔拒绝，两版都原样留着。
  */
 export async function switchWorkBuddyAccount(
   platform: ExternalToolPlatform,
   rootsInput: ExternalToolPathRoots,
   change: { baseUrl: string; from: string; to: string; nextBaseUrl: string; model: string | null },
-  verify: (models: readonly string[], reserved: ReadonlySet<string>) => Promise<ExternalAccountModelFallback | null>,
+  verify: (models: readonly string[], reserved: ReadonlySet<string>) => Promise<string | null>,
   assertCurrent: () => void,
 ): Promise<ExternalToolConfigSaveResult> {
   const next = normalizedOptions('workbuddy', { baseUrl: change.nextBaseUrl, apiKey: change.to })
@@ -597,37 +585,29 @@ export async function switchWorkBuddyAccount(
       }
       managed.set(model, { index, record })
       models.add(model)
+      if (model !== change.model) reserved.add(model)
     }
     if (!change.model || !managed.has(change.model) || (allowed?.length && !allowed.includes(change.model))) configError('在切换账号前已变化')
     return { target, prefix, allowed, managed }
   })
-  const fallback = await verify([...models], reserved)
+  const replacement = await verify([...models], reserved)
   assertCurrent()
   const plans = editions.map(({ target, prefix, allowed, managed }) => {
     const edits: ConfigEdit[] = []
-    const omitted = new Set<number>()
-    // 替代项原来就在这份里时，连同它的自定义设置移到原位置，最后再去重以免下标错位。
     for (const [model, { index, record }] of managed) {
       const path = [...prefix, index]
-      if (fallback && model === change.model) {
-        const existing = managed.get(fallback.model)?.record
-        const item = existing ?? { ...record, id: fallback.model, ...(record.name === model ? { name: fallback.model } : {}) }
+      if (replacement && model === change.model) {
+        const item = { ...record, id: replacement, ...(record.name === model ? { name: replacement } : {}) }
         edits.push({ path, value: { ...item, apiKey: next.apiKey, url: `${next.baseUrl}/chat/completions` } })
-      } else if (fallback && (fallback.unavailable.has(model) || model === fallback.model)) {
-        omitted.add(index)
       } else {
         edits.push({ path: [...path, 'apiKey'], value: next.apiKey })
         if (from !== next.baseUrl) edits.push({ path: [...path, 'url'], value: `${next.baseUrl}/chat/completions` })
       }
     }
-    if (fallback && allowed?.length) {
-      const names = allowed.flatMap(name => {
-        if (name === change.model) return [fallback.model]
-        return managed.has(name) && (fallback.unavailable.has(name) || name === fallback.model) ? [] : [name]
-      })
-      edits.push({ path: ['availableModels'], value: [...new Set(names)] })
+    if (replacement && allowed?.length) {
+      edits.push({ path: ['availableModels'], value: [...new Set(allowed.map(name => name === change.model ? replacement : name))] })
     }
-    const content = omitWorkBuddyEntries(applyConfigEdits(target.content, edits, true), omitted)
+    const content = applyConfigEdits(target.content, edits, true)
     workBuddyModels(parseConfig('workbuddy', content))
     return { path: target.path, content }
   })
