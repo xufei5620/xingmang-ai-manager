@@ -110,8 +110,9 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   const isEnabled = options.isEnabled ?? (() => true)
   const listeners = new Set<(event: CompanionDomainEvent) => void>()
   const undoTokens = new Map<string, { key: string; botId: string; removedAt: string }>()
-  // 只认本次登录、这一条资讯确实删掉的默认记忆。换账号或换一批资讯后，不留已删的原文。
-  const removedDefaults = new WeakSet<StoredNewsResult['items'][number]>()
+  // 登录失效再回来，存档读出的资讯是新对象。撤销仍在，只按 Bot、资讯和记忆的编号认，不留原文。
+  const removedDefaults = new Map<string, Map<string, string>>()
+  let defaultsOwner: string | null = null
   /** 当前账号另选的目录，换人或重开后不能替客户沿用。 */
   let otherOutputRoot: string | null = null
   const openingOutputs = new WeakMap<StoredCustomResult['outputs'][number], Promise<void>>()
@@ -187,6 +188,10 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     if (!account || key === null) {
       current = null
       return null
+    }
+    if (defaultsOwner !== key) {
+      removedDefaults.clear()
+      defaultsOwner = key
     }
     const { lease, owner } = account
     if (keptOptions?.key === key) aiOptions = keptOptions.options
@@ -391,6 +396,19 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   function addMemory(bot: StoredBot, text: string, memoryId: string = randomUUID()): StoredBot {
     if (bot.memories.length >= COMPANION_LIMITS.maxMemories) throw new BotRequestError('MEMORY_FULL', `已记满 ${COMPANION_LIMITS.maxMemories} 条`)
     return { ...bot, memories: [...bot.memories, { memoryId, text }] }
+  }
+
+  function rememberNewsRemoval(session: BotSession, botId: string, result: StoredNewsResult, memoryId: string, text: string): void {
+    // 重试可能一直留着。按现有 Bot 和每个 Bot 当前这批资讯限量，不用定时清掉还能重试的编号。
+    for (const id of removedDefaults.keys()) if (!session.peek(id)) removedDefaults.delete(id)
+    const previous = removedDefaults.get(botId)
+    const removed = new Map<string, string>()
+    for (const { itemId, reducedBy, title } of result.items) {
+      if (!reducedBy) continue
+      const wasDefault = reducedBy === memoryId ? text === newsPreferenceText(title) : previous?.get(itemId) === reducedBy
+      if (wasDefault) removed.set(itemId, reducedBy)
+    }
+    removedDefaults.set(botId, removed)
   }
 
   function requireRoom(session: BotSession): void {
@@ -712,6 +730,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       disposed = true
       held = null
       undoTokens.clear()
+      removedDefaults.clear()
       stopWatching()
       return close()
     },
@@ -1076,11 +1095,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       await session.update(botId, (bot) => {
         const memory = bot.memories.find((entry) => entry.memoryId === memoryId)
         if (!memory) return bot
-        const item = bot.result?.kind === 'news' ? bot.result.items.find((entry) => entry.reducedBy === memoryId) : undefined
-        if (item) {
-          if (memory.text === newsPreferenceText(item.title)) removedDefaults.add(item)
-          else removedDefaults.delete(item)
-        }
+        if (bot.result?.kind === 'news') rememberNewsRemoval(session, botId, bot.result, memoryId, memory.text)
         return { ...bot, memories: bot.memories.filter((entry) => entry.memoryId !== memoryId) }
       })
     }),
@@ -1094,7 +1109,8 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         const known = bot.memories.some(({ memoryId }) => memoryId === item.reducedBy)
         if (known === reduced) return bot
         // 客户改写过的原编号留给撤销或重试，否则重新标记的默认文字会被误认成已恢复。
-        const memoryId = item.reducedBy && (!reduced || removedDefaults.has(item)) ? item.reducedBy : randomUUID()
+        const wasDefault = removedDefaults.get(botId)?.get(itemId) === item.reducedBy
+        const memoryId = item.reducedBy && (!reduced || wasDefault) ? item.reducedBy : randomUUID()
         const changed = reduced
           ? addMemory(bot, newsPreferenceText(item.title), memoryId)
           : { ...bot, memories: bot.memories.filter((memory) => memory.memoryId !== item.reducedBy) }

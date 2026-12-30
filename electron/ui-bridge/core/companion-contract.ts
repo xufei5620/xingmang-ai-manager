@@ -395,7 +395,7 @@ export interface CompanionDomainService {
   }): Reply<CompanionDetail>
   decideNewFiles(input: Target & { readonly fileIds: readonly string[]; readonly decision: 'allow' | 'ignore' }): Reply<CompanionDetail>
 
-  /** 编辑用 memoryId，撤销删除用原来的 restoreId，两个都不传才是新建。 */
+  /** 编辑用 memoryId。restoreId 只补写缺少的编号，撤销用原编号，手动添加用本次新编号。都不传时由主进程生成。 */
   saveMemory(input: Target & { readonly memoryId?: string; readonly restoreId?: string; readonly text: string }): Reply<CompanionDetail>
   removeMemory(input: Target & { readonly memoryId: string }): Reply<CompanionDetail>
   setNewsItemReduced(input: Target & { readonly itemId: string; readonly reduced: boolean }): Reply<CompanionDetail>

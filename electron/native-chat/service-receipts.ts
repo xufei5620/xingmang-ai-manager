@@ -14,8 +14,10 @@ import { toStoredQuotaFailure } from './types'
 export type Accepted = Extract<ChatSendMessageResult, { accepted: true }>
 
 /** These interruptions can occur after acceptance but before a native history entry exists. */
-export function needsTurnMatch(reason: ChatTurnStopReason | null | undefined) {
-  return reason === 'network-disconnected' || reason === 'app-restarted' || reason === 'tool-exited' || reason === 'context-full'
+export function needsTurnMatch(record?: Pick<IndexedConversation, 'providerId' | 'lastStopReason'>) {
+  const reason = record?.lastStopReason
+  return (record?.providerId === 'codex' && reason === 'user-stopped') || reason === 'network-disconnected'
+    || reason === 'app-restarted' || reason === 'tool-exited' || reason === 'context-full'
 }
 
 /** A tool's arbitrary ID or a customer's question must never be copied into a failure receipt. */

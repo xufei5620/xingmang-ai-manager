@@ -17,12 +17,13 @@ type Resume = (editor: DraftEditor | null) => void
 interface TrackedText {
   readonly unsaved: string
   readonly saving: string
+  readonly unconfirmed?: boolean
   readonly resume?: Resume
 }
 
 interface UnsavedTextTracker {
   /** 已经提交的保存不会随离开撤销，不能再让客户选「不保存」。 */
-  track(unsaved: string, saving?: string, resume?: Resume): () => void
+  track(unsaved: string, saving?: string, resume?: Resume, unconfirmed?: boolean): () => void
   /** 没有待处理的内容就直接走，否则等客户确认离开。先问的那次没有返回值。 */
   guard<T>(leave: () => T): T | undefined
 }
@@ -40,14 +41,14 @@ export function useLeaveGuard(): UnsavedTextTracker['guard'] {
 }
 
 /** 只给字写得多的几处用。邮箱授权码、充值码这类不能留的不要用它。 */
-export function useUnsavedText(label: string, dirty: boolean, saving = false): void {
-  useDraftWarnings(dirty && !saving ? label : '', saving ? label : '')
+export function useUnsavedText(label: string, dirty: boolean, saving: boolean | 'unconfirmed' = false): void {
+  useDraftWarnings(dirty && !saving ? label : '', saving ? label : '', undefined, saving === 'unconfirmed')
 }
 
 /** 一次离开只问一次。两组都只传项目名称，不传客户输入的内容。 */
-export function useDraftWarnings(unsaved: string, saving: string, resume?: Resume): void {
+export function useDraftWarnings(unsaved: string, saving: string, resume?: Resume, unconfirmed = false): void {
   const { track } = useContext(UnsavedTextContext)
-  useEffect(() => unsaved || saving ? track(unsaved, saving, resume) : undefined, [unsaved, saving, track, resume])
+  useEffect(() => unsaved || saving ? track(unsaved, saving, resume, unconfirmed) : undefined, [unsaved, saving, track, resume, unconfirmed])
 }
 
 function createTracker(ask: (asking: Asking | null) => void): UnsavedTextTracker {
@@ -55,8 +56,8 @@ function createTracker(ask: (asking: Asking | null) => void): UnsavedTextTracker
   /** 客户已经答应离开，接着走的这一下，路上再碰到别的关口不再问一遍。 */
   let answered = false
   return {
-    track(unsaved, saving = '', resume) {
-      const entry = { unsaved, saving, resume }
+    track(unsaved, saving = '', resume, unconfirmed) {
+      const entry = { unsaved, saving, resume, unconfirmed }
       entries.add(entry)
       return () => {
         entries.delete(entry)
@@ -132,7 +133,7 @@ function UnsavedTextDialog({ asking, onStay }: { asking: Asking; onStay(): void 
   return (
     <SettingsSubdialog label={title} width={400} top={250} className="small centered" onClose={onStay} footer={footer}>
       <h2>{title}</h2>
-      {saving && <p>正在保存，离开后仍可能存上。</p>}
+      {saving && <p>{asking.unconfirmed ? '还不能确认是否已保存。离开后请先核对，再决定是否重新保存。' : '正在保存，离开后仍可能存上。'}</p>}
       {unsaved && <p>{unsaved}{saving && '的新修改'}还没保存，现在离开就没了。</p>}
     </SettingsSubdialog>
   )

@@ -214,6 +214,104 @@ describe('createBotsController', () => {
     expect(shownBot(controller).ai).toBe(salesDoneBot.ai)
   })
 
+  it.each(['add', 'edit'])('checks a lost memory %s reply without an event or a second write', async (mode) => {
+    const first = salesDoneBot.memories[0]!
+    const text = mode === 'add' ? first.text : '只核对本月发票'
+    const memoryId = mode === 'edit' ? first.memoryId : undefined
+    let stored = salesDoneBot
+    const { actions, controller, names, toasts } = await openBot(stored, {
+      getCompanion: () => ok(stored),
+      saveMemory(input: { restoreId?: string }) {
+        stored = { ...stored, memories: memoryId
+          ? stored.memories.map((m) => m.memoryId === memoryId ? { ...m, text } : m)
+          : [...stored.memories, { memoryId: input.restoreId ?? 'generated', text }] }
+        if (memoryId) return refused('OPERATION_FAILED', '回执丢失')
+        throw new Error('reply lost after commit')
+      },
+    })
+    expect(await actions.onSaveMemory('sales', text, memoryId)).toBe(true)
+    expect(names()).toEqual(['saveMemory', 'getCompanion'])
+    expect(shownBot(controller).memories).toEqual(stored.memories)
+    expect(stored.memories.filter((m) => m.text === text)).toHaveLength(memoryId ? 1 : 2)
+    expect(toasts).toEqual([])
+  })
+
+  it('does not mistake a pre-existing identical memory for a confirmed addition', async () => {
+    const { actions, names, toasts } = await openBot(salesDoneBot, {
+      saveMemory: () => refused('UNAVAILABLE', '回执丢失'),
+    })
+    expect(await actions.onSaveMemory('sales', salesDoneBot.memories[0]!.text)).toBe(false)
+    expect(names()).toEqual(['saveMemory', 'getCompanion'])
+    expect(toasts.map(({ text }) => text)).toEqual(['这条记忆还没存上，请再保存一次。'])
+  })
+
+  it('uses the same id if a lost addition becomes visible only after the first read', async () => {
+    let stored = salesDoneBot
+    let delayed = true
+    const { actions, calls } = await openBot(stored, {
+      getCompanion: () => ok(delayed ? salesDoneBot : stored),
+      saveMemory({ restoreId, text }: { restoreId: string; text: string }) {
+        if (!stored.memories.some((entry) => entry.memoryId === restoreId)) {
+          stored = { ...stored, memories: [...stored.memories, { memoryId: restoreId, text }] }
+        }
+        return delayed ? refused('UNAVAILABLE', '没有回音') : ok(stored)
+      },
+    })
+    const text = '每周一汇总'
+    expect(await actions.onSaveMemory('sales', text)).toBe(false)
+    delayed = false
+    expect(await actions.onSaveMemory('sales', text)).toBe(true)
+    expect(stored.memories.filter((m) => m.text === text)).toHaveLength(1)
+    // 成功以后重新手写同样的字算另一条。
+    expect(await actions.onSaveMemory('sales', text)).toBe(true)
+    expect(stored.memories.filter((m) => m.text === text)).toHaveLength(2)
+    expect(calls.filter(([name]) => name === 'saveMemory').map(([, input]) => input.restoreId)).toEqual(['id-1', 'id-1', 'id-2'])
+  })
+
+  it('does not replace a later edit with a late successful save reply', async () => {
+    const [first] = salesDoneBot.memories
+    const changed = (text: string) => ({ ...salesDoneBot, memories: [{ ...first!, text }] })
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    const { actions, controller, emit } = await openBot(salesDoneBot, {
+      async saveMemory() {
+        await held
+        return ok(changed('第一份'))
+      },
+    })
+    const saved = actions.onSaveMemory('sales', '第一份', first!.memoryId)
+    await settle()
+    emit({ type: 'companion-changed', sessionRevision: 1, detail: changed('第一份') })
+    emit({ type: 'companion-changed', sessionRevision: 1, detail: changed('后来改写的') })
+    release()
+    expect(await saved).toBe(true)
+    expect(shownBot(controller).memories[0]!.text).toBe('后来改写的')
+  })
+
+  it('only reads on retry after a lost write and read, and stops checking when the owner changes', async () => {
+    let stored = salesDoneBot
+    let blocked = false
+    const { actions, controller, names, switchAccount } = await openBot(stored, {
+      getCompanion: () => blocked ? refused('UNAVAILABLE', '稍后再试') : ok(stored),
+      saveMemory({ restoreId, text }: { restoreId: string; text: string }) {
+        stored = { ...stored, memories: [...stored.memories, { memoryId: restoreId, text }] }
+        blocked = true
+        throw new Error('lost reply')
+      },
+    })
+    const check = await actions.onSaveMemory('sales', '只写一遍')
+    if (typeof check !== 'object') throw new Error('expected a read-only check')
+    expect(await check.recheck()).toEqual(expect.objectContaining({ recheck: expect.any(Function) }))
+    blocked = false
+    expect(await check.recheck()).toBe(true)
+    expect(shownBot(controller).memories.filter(({ text }) => text === '只写一遍')).toHaveLength(1)
+    const other = await actions.onSaveMemory('sales', '不能写给别人')
+    if (typeof other !== 'object') throw new Error('expected another check')
+    switchAccount()
+    expect(await other.recheck()).toBe(false)
+    expect(names()).toEqual(['saveMemory', 'getCompanion', 'getCompanion', 'getCompanion', 'saveMemory', 'getCompanion'])
+  })
+
   it('puts a deleted memory back', async () => {
     const [memory] = salesDoneBot.memories
     const { actions, calls, toasts } = await openBot(salesDoneBot, { removeMemory: () => ok(salesDoneBot), saveMemory: () => ok(salesDoneBot) })
