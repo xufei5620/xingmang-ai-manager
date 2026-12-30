@@ -51,7 +51,7 @@ describe('notices', () => {
   })
 
   it('warns that continuing after an unknown result may charge again', () => {
-    const notice = resolveNotice({ ...salesFailedBot, stopReason: 'result-unknown' })
+    const notice = resolveNotice({ ...salesFailedBot, stopReason: 'result-unknown', stopDetail: null })
     expect(notice?.detail).toContain('可能已经扣费')
     expect(notice?.primary).toBe(false)
   })

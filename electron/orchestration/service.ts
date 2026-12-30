@@ -2459,9 +2459,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     }, 'stop'),
 
     resume: (input) => withTeam(input.teamworkId, async (team, lease) => {
+      // 停下又继续后仍可能再停。只有客户看过的那一版可以重新派发。
+      if (team.revision !== input.revision) return stale()
       if (input.retrySave) {
         const pending = pendingSaves.get(team.teamworkId)
-        if (!pending || team.revision !== input.revision) return stale()
+        if (!pending) return stale()
         await commit(team, 'retry')
         if (suspended || !isCurrent(lease)) return
         // 只恢复明确还没发过的轮次。已经停下的、中断的、等充值的都仍由客户决定。

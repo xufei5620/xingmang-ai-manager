@@ -162,7 +162,8 @@ export function HostTeamwork({ accountScope, domains, signedIn, openedId, back, 
           const file = rollback?.files.find(({ fileChangeId }) => fileChangeId === changeId)
           if (file) void session.showInFolder(file.relativeLocation)
         }}
-        onResume={() => void session.act('resume', ({ revision }, api) => api.resume({ teamworkId, revision }))}
+        onResume={() => void session.resume(snapshot)}
+        resumeMayCharge={snapshot.tasks.some((task) => (task.status === 'stopped' || task.status === 'interrupted') && task.interruption?.mayHaveCharged)}
         onRetrySave={() => void session.retrySave(snapshot)}
         retryingSave={state.retryingSave}
         planAttempt={`${teamworkId}:${snapshot.revision}`}

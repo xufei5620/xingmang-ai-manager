@@ -64,7 +64,10 @@
 .automations-tone-failed { color: var(--danger); }
 .automations-tone-idle { color: var(--ink-3); }
 .automations-run-cost { width: 70px; flex: none; font-size: 14px; color: var(--ink-3); }
-.automations-run > .xm-button.quiet + .xm-button { margin-left: -8px; }
+.automations-run-actions { display: grid; flex: none; justify-items: end; row-gap: 4px; }
+.automations-run-actions > .xm-button:last-of-type { grid-column: 2; }
+.automations-run-actions > .xm-button + .xm-button { margin-left: 10px; }
+.automations-run-warning { grid-column: 1 / span 2; color: var(--gold); font-size: 13px; white-space: nowrap; }
 
 /* 新建、编辑 */
 .automations-editor-close { position: sticky; top: 16px; height: 0; z-index: 2; display: flex; justify-content: flex-end; padding-right: 16px; }

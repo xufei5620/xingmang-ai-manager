@@ -17,6 +17,7 @@
 .first-run-bar-text { display: flex; align-items: center; gap: 11px; flex: 1; }
 .first-run-bar-text > * { white-space: nowrap; }
 .first-run-bar-text > span { color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; }
+.first-run-bar-text > .first-run-send-hint { white-space: normal; }
 .first-run-bar:is(.waiting, .failed) .first-run-bar-text { flex-wrap: wrap; row-gap: 2px; min-width: 0; }
 .first-run-bar.failed:has(> .xm-problem-code) { flex-wrap: wrap; row-gap: 6px; }
 .first-run-bar.failed:has(> .xm-problem-code) .first-run-bar-text { flex-basis: 13em; }

@@ -62,6 +62,8 @@ export interface StoredRun {
   readonly requestIds: readonly string[]
   /** 真的交出去过几次。确定没发出去的不算。 */
   readonly sentCount: number
+  /** 交给工具后，回执明确未转发或在开始前就被拒绝的次数。旧记录没有这项。 */
+  readonly unbilledCount?: number
   /** 有失败回执，但本轮是否交出去还不确定。恢复后也不能据此重新发送。 */
   readonly sendUncertain?: true
   /** 本次确实没发，或收到了本轮的关闭回执。旧版只存了结果，不能凭它允许重发。 */
@@ -162,7 +164,9 @@ export function isStoredRun(value: unknown): value is StoredRun {
     && isText(value.summary) && isNullable(value.scheduledFor, isIsoDate) && isIsoDate(value.startedAt)
     && isNullable(value.endedAt, isIsoDate) && isNullable(value.conversationId, isShortText)
     && Array.isArray(value.requestIds) && value.requestIds.every((id) => isText(id, 200))
-    && Number.isSafeInteger(value.sentCount)
+    && typeof value.sentCount === 'number' && Number.isSafeInteger(value.sentCount)
+    && (value.unbilledCount === undefined || (typeof value.unbilledCount === 'number' && Number.isSafeInteger(value.unbilledCount)
+      && value.unbilledCount >= 0 && value.unbilledCount <= value.sentCount))
     && (value.sendUncertain === undefined || value.sendUncertain === true)
     && (value.settledRequestId === undefined || isText(value.settledRequestId, 200))
     && typeof value.hasProgress === 'boolean' && isNullable(value.pendingRequestId, isShortText)

@@ -575,6 +575,52 @@ export default function register({ check, open, visit }) {
     await page.getByRole('dialog').getByText('版本更新').first().waitFor()
   }))
 
+  check('only retries with a possible earlier charge carry a warning', (shared) => withHost(shared, async (page, entry) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.evaluate(async () => {
+      const { sampleOverview } = await import('/xingmang/panels/fixtures/automations.ts')
+      const runs = ['首次余额不足', '未转发', '已转发'].map((title, index) => ({
+        ...sampleOverview.runs[0], title, runId: String(index), conversationId: String(index), requestCount: 1,
+        status: 'failed', failureReason: index === 0 ? 'insufficient-balance' : 'network', resume: 'retry', mayHaveCharged: index === 2,
+      }))
+      window.xingmangUi.domains.forSession(1).automations.getOverview = async () => ({ ok: true, data: { ...sampleOverview, runs } })
+    })
+    await entry.click()
+    for (const title of ['首次余额不足', '未转发', '已转发']) {
+      const row = page.locator('.automations-run', { hasText: title })
+      await row.waitFor()
+      assert.deepEqual(await row.getByRole('button').allInnerTexts(), ['查看', '重试'])
+      const retry = row.getByRole('button', { name: '重试 ' + title })
+      assert.equal(await row.getByText('重试可能再次扣费', { exact: true }).count(), title === '已转发' ? 1 : 0)
+      assert.equal(await retry.getAttribute('aria-describedby') !== null, title === '已转发')
+    }
+  }))
+
+  check('viewing a failed run opens its own conversation without retrying at the smallest size', (shared) => withHost(shared, async (page, entry) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.evaluate(async () => {
+      const { sampleOverview } = await import('/xingmang/panels/fixtures/automations.ts')
+      const { createFakeConversation, createFakeMessage } = await import('/xingmang/panels/host/fake-bridge.ts')
+      const api = window.xingmangUi.domains.forSession(1).automations
+      const failed = { ...sampleOverview.runs.find(run => run.status === 'failed'), title: '周报', resume: 'retry', conversationId: 'weekly' }
+      window.taskActions = []
+      api.getOverview = async () => ({ ok: true, data: { ...sampleOverview, runs: [sampleOverview.runs[1], failed] } })
+      api.continueRun = async () => { window.taskActions.push('sent') }
+      window.xingmangUi.chat.getConversation = async ({ conversationId }) => ({
+        ok: true, data: createFakeConversation(conversationId, { messages: [createFakeMessage('a', 't', 'assistant', `原对话内容 ${conversationId}`)] }),
+      })
+    })
+    await entry.click()
+    const row = page.locator('.automations-run', { hasText: '周报' })
+    await row.waitFor()
+    assert.deepEqual(await row.getByRole('button').allInnerTexts(), ['查看', '重试'])
+    await row.getByText('重试可能再次扣费', { exact: true }).waitFor()
+    assert.equal(await row.evaluate((item) => item.scrollWidth <= item.clientWidth), true)
+    await row.getByRole('button', { name: '查看 周报' }).click()
+    await page.getByText('原对话内容 weekly', { exact: true }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.taskActions), [])
+  }))
+
   check('trial timeouts leave the daily schedule enabled and an uncertain result view-only', (shared) => withHost(shared, async (page, entry) => {
     await page.setViewportSize({ width: 960, height: 560 })
     await page.evaluate(async () => {
@@ -594,7 +640,7 @@ export default function register({ check, open, visit }) {
     const rows = page.locator('.automations-run')
     assert.deepEqual(await rows.locator('.automations-run-state').allInnerTexts(), ['试运行结果未确认', '试运行已停止'])
     assert.deepEqual(await rows.first().getByRole('button').allInnerTexts(), ['查看'])
-    assert.deepEqual(await rows.last().getByRole('button').allInnerTexts(), ['继续'])
+    assert.deepEqual(await rows.last().getByRole('button').allInnerTexts(), ['查看', '继续'])
     for (const row of await rows.all()) {
       assert.match(await row.locator('small').innerText(), /满 1 小时，计划照常执行/)
       assert.equal(await row.locator('.automations-run-state span span').evaluate((label) => label.scrollWidth <= label.clientWidth), true)

@@ -1395,10 +1395,18 @@ describe('teamwork text results', () => {
     }))
     const { teamworkId } = await start(world)
     await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
-    unwrap(await world.domain.stop({ teamworkId }))
+    const beforeCheck = unwrap(await world.domain.stop({ teamworkId }))
+    // 发出检查时还没收到结论。等结论落盘、画面更新后再用新版本继续。
+    const record = vi.spyOn(world.rollback.recorder, 'recordReview')
+    let checked = false
+    const unsubscribe = world.domain.subscribe((event) => {
+      if (event.type === 'teamwork-updated' && record.mock.calls.length > 0) checked = true
+    })
     await world.service.reviewRunner.start({ taskId: teamworkId, reviewId: 'extra', providerId: 'deepseek', focusNote: '核对' })
-    await happens(() => rounds(world, 'review').length === 2)
+    await happens(() => checked && rounds(world, 'review').length === 2)
+    unsubscribe()
     expect.soft(rounds(world, 'review')[1].prompt).not.toMatch(/起初的定稿|修改到这里|前任摘要/)
+    expect(await world.domain.resume({ teamworkId, revision: beforeCheck.revision })).toMatchObject({ ok: false, error: { code: 'STALE_REVISION' } })
     const stopped = await current(world)
     world.lost.add(rounds(world, 'work')[1].sessionId)
     unwrap(await world.domain.resume({ teamworkId, revision: stopped.revision }))
@@ -2340,6 +2348,7 @@ describe('teamwork interruptions', () => {
       kind: 'insufficient-balance', allowTopup: true, hasProgress: true, customerMessage: expect.stringMatching(/余额不足.*未能确认.*可能已扣费.*没有自动重新发送.*充值/),
     })
     expect(restored.status).toBe('stopped')
+    expect(restored.tasks[0].interruption?.mayHaveCharged).toBe(true)
     expect(restored.entries.at(-1)).toMatchObject({ kind: 'notice', text: expect.stringContaining('「甲」' + restored.tasks[0].interruption?.customerMessage) })
     expect(world.port.send).toHaveBeenCalledTimes(1)
     expect(reopened.opens).toEqual([])
@@ -2574,6 +2583,7 @@ describe('teamwork interruptions', () => {
       const broken = await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
       const warned = requestSent !== false && failure !== 'insufficient-balance'
       expect(broken.tasks[0].interruption?.hasProgress).toBe(false)
+      expect(Boolean(broken.tasks[0].interruption?.mayHaveCharged)).toBe(warned)
       expect(broken.tasks[0].interruption?.customerMessage.endsWith('。重试可能再次扣费。')).toBe(warned)
       expect(rounds(world, 'work')).toHaveLength(1)
       // 问主 AI 的那句没有「重试」，要自己再发一次，也得先说。
@@ -2611,6 +2621,7 @@ describe('teamwork interruptions', () => {
     await world.service.dispose()
     const restored = await current(create(behaveWell(null)))
     expect(JSON.stringify(restored)).not.toContain('可能已扣费')
+    expect(restored.tasks[0].interruption?.mayHaveCharged).not.toBe(true)
   })
 
   it('does not send when the round cannot be recorded first', async () => {
@@ -2643,6 +2654,27 @@ describe('teamwork interruptions', () => {
 
 describe('teamwork stop, restart and account change', () => {
   const never: FakeBehavior = () => undefined
+
+  it('does not resume a later stop from an earlier header even if both show stopped', async () => {
+    const world = create(behaveWell(plan({}), { work: never }))
+    const { teamworkId } = await start(world)
+    await until(world, () => rounds(world, 'work').length === 1)
+    const first = unwrap(await world.domain.stop({ teamworkId }))
+    const click = { teamworkId, revision: first.revision }
+    unwrap(await world.domain.resume(click))
+    await until(world, () => rounds(world, 'work').length === 2)
+    const second = unwrap(await world.domain.stop({ teamworkId }))
+    expect(second.revision).toBeGreaterThan(first.revision)
+
+    expect(await world.domain.resume(click)).toMatchObject({ ok: false, error: { code: 'STALE_REVISION' } })
+    expect(await current(world)).toMatchObject({ status: 'stopped', revision: second.revision })
+    expect(rounds(world, 'work')).toHaveLength(2)
+
+    world.control.behave = behaveWell(null)
+    unwrap(await world.domain.resume({ teamworkId, revision: second.revision }))
+    await until(world, ({ status }) => status === 'completed')
+    expect(rounds(world, 'work')).toHaveLength(3)
+  })
 
   it('previews, undoes and restores a stopped team write without starting another round', async () => {
     fs.writeFileSync(at('甲.md'), '原文')

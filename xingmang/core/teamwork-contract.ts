@@ -110,6 +110,8 @@ export interface TeamworkInterruption {
   readonly customerMessage: string
   /** 这一轮做没做过事，主进程说了算；做过的只能继续，不能从头重试。 */
   readonly hasProgress: boolean
+  /** 整组停止后处理卡会收起，顶栏继续前仍需提示上一次可能已扣费。 */
+  readonly mayHaveCharged?: boolean
   readonly allowTopup: boolean
   /** 只列能用的；余额不足时只列不扣星芒余额的，没有就是空的。 */
   readonly switchChoices: readonly TeamworkProviderChoice[]

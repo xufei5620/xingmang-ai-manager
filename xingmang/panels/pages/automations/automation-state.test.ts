@@ -67,20 +67,20 @@ describe('automation run actions', () => {
   ] as const)('names %s and keeps the action chosen by the main process', (failureReason, label) => {
     const interrupted = run('failed', { failureReason, resume: 'continue' })
     expect(describeRun(interrupted).label).toBe(label)
-    expect(runActions(interrupted)).toEqual(['continue'])
+    expect(runActions(interrupted)).toEqual(['view', 'continue'])
   })
 
   it('suggests changing the model and keeps the normal continue action after progress', () => {
     const interrupted = run('failed', { failureReason: 'model-unavailable', resume: 'continue' })
     expect(describeRun(interrupted).label).toBe('这个模型暂时用不了，换一个模型试试')
-    expect(runActions(interrupted)).toEqual(['continue'])
+    expect(runActions(interrupted)).toEqual(['view', 'continue'])
     expect(describeRun(run('failed', { failureReason: 'insufficient-balance' })).label).toBe('余额不足')
   })
 
   it('explains how to free the Codex conversation and keeps the normal continue action', () => {
     const blocked = run('failed', { failureReason: 'conversation-in-use', resume: 'continue' })
     expect(describeRun(blocked).label).toContain('完全退出 Codex')
-    expect(runActions(blocked)).toEqual(['continue'])
+    expect(runActions(blocked)).toEqual(['view', 'continue'])
   })
 
   it('never offers to allow a request from the list, only to decline it or look at it', () => {
@@ -125,11 +125,19 @@ describe('automation run actions', () => {
     expect(runActions(paused)).toEqual(['view'])
   })
 
-  it('offers what the main process says about continuing or retrying, and nothing else', () => {
-    expect(runActions(run('failed', { resume: 'continue' }))).toEqual(['continue'])
-    expect(runActions(run('failed', { resume: 'retry' }))).toEqual(['retry'])
-    expect(runActions(run('failed', { resume: null }))).toEqual(['view'])
-    expect(runActions(run('stopped', { resume: null, conversationId: null }))).toEqual([])
+  it.each(['failed', 'paused', 'stopped'] as const)('keeps the conversation alongside only the permitted resume action for a %s run', (status) => {
+    expect(runActions(run(status, { resume: 'continue' }))).toEqual(['view', 'continue'])
+    expect(runActions(run(status, { resume: 'retry' }))).toEqual(['view', 'retry'])
+    expect(runActions(run(status, { resume: null }))).toEqual(['view'])
+    expect(runActions(run(status, { resume: 'retry', conversationId: null }))).toEqual(['retry'])
+    expect(runActions(run(status, { resume: null, conversationId: null }))).toEqual([])
+  })
+
+  it('keeps the update interruption wording without granting permission to send', () => {
+    const stopped = run('stopped', { updateInterrupted: true })
+    expect(runActions({ ...stopped, resume: 'retry' })).toEqual(['view', 'continue'])
+    expect(runActions({ ...stopped, resume: null })).toEqual(['view'])
+    expect(runActions({ ...stopped, resume: 'retry', conversationId: null, requestCount: 0 })).toEqual(['continue'])
   })
 
   it('does not show queued and skipped runs as if they had run', () => {

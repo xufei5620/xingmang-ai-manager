@@ -135,6 +135,7 @@ describe('the home page during the first run', () => {
       expect(html).not.toMatch(/安装未完成|配置未完成|已就绪/)
     }
     expect(drawHome(home)).toContain('重新检测')
+    expect(drawHome(home)).toContain('检测成功后自动发送等待中的消息')
   })
 
   it('keeps sending blocked even if the tool list already has models for the unconfigured tool', () => {
@@ -167,7 +168,30 @@ describe('the home page during the first run', () => {
     expect(sendButton(bar)).toContain('disabled')
     expect(card).toContain('未发送')
     expect(card).toContain('成功后自动发送')
-    expect(bar).not.toContain('成功后自动发送')
+    expect(bar).toContain(retryable ? '配置成功后自动发送等待中的消息' : '检测成功后自动发送等待中的消息')
+  })
+
+  it('asks for review when the pending message has an unsubmitted addition and explains how it is sent on the card', () => {
+    const home = preparing({ phase: 'failed', actionHint: 'configure-tool', retryable: true })
+    home.control.setAddition('再加一项未定的要求')
+    const bar = drawHome(home)
+    expect(bar).toContain('请先核对补充要求')
+    expect(bar).not.toContain('再加一项未定的要求')
+    expect(bar).toContain('请先核对补充要求，配置成功后自动发送等待中的消息')
+    expect(drawPending(home)).toContain('配置成功后自动发送这条消息和补充要求')
+  })
+
+  it('does not promise automatic dispatch on home for an absent, edited, failed or unrelated message', () => {
+    const home = preparing({ phase: 'failed', actionHint: 'configure-tool', retryable: true })
+    for (const phase of ['none', 'editing', 'dispatch-failed', 'dispatched', 'withdrawn'] as const) {
+      const pendingSend = { ...home.snapshot.pendingSend, phase }
+      expect(drawHome({ ...home, snapshot: { ...home.snapshot, pendingSend } })).not.toContain('成功后自动发送')
+    }
+    const claude = toComposerProvider(createFakeProvider('claude', { availability: 'not-installed' }))
+    const otherInstalls = [{ ...home.snapshot.installState, providerId: 'claude' }]
+    const html = drawHome({ ...home, snapshot: { ...home.snapshot, otherInstalls } }, { ...state, providerId: 'claude', providers: [missing, claude] })
+    expect(html).toContain('重试配置')
+    expect(html).not.toContain('成功后自动发送')
   })
 
   it('offers a manual resend with configuration and keeps the addition field after a dispatch failure', () => {

@@ -137,7 +137,7 @@ describe('changing the waiting message', () => {
       return { ok: true, data: pendingOf() }
     })
     control.setAddition('补上一句')
-    await control.install()
+    await control.retrySetupWithAddition(control.readAddition())
     expect(firstRun.commitEditPendingSend).toHaveBeenCalledOnce()
     expect(firstRun.retryDefaultToolInstall).not.toHaveBeenCalled()
     expect(page.notify).toHaveBeenCalledWith(expect.stringContaining('权限'))
@@ -307,6 +307,47 @@ describe('sending again', () => {
 })
 
 describe('installing from the home page', () => {
+  it.each([true, false])('opens the pending message without committing a hidden addition on home retry (retryable=%s)', async (retryable) => {
+    const pending = pendingOf({ phase: 'paused-on-install-failed' })
+    const { control, firstRun, page } = setup(snapshotOf('failed', pending, { actionHint: 'configure-tool', retryable }))
+    const addition = ' 补上日期\n再列出要点 '
+    control.setAddition(addition)
+    await control.install()
+    expect(firstRun.beginEditPendingSend).not.toHaveBeenCalled()
+    expect(firstRun.commitEditPendingSend).not.toHaveBeenCalled()
+    expect(firstRun.retryDefaultToolInstall).not.toHaveBeenCalled()
+    expect(firstRun.retryDispatchPendingSend).not.toHaveBeenCalled()
+    expect(page.onOpenPending).toHaveBeenCalledOnce()
+    expect(page.notify).toHaveBeenCalledWith(expect.stringContaining('补充要求'))
+    expect(control.readAddition()).toBe(addition)
+
+    await control.retrySetupWithAddition(control.readAddition())
+    expect(firstRun.commitEditPendingSend).toHaveBeenCalledExactlyOnceWith({ pendingSendId: 'p1', text: '做周报\n补上日期\n再列出要点' })
+    expect(firstRun.retryDefaultToolInstall).toHaveBeenCalledExactlyOnceWith({})
+    expect(control.readAddition()).toBe('')
+  })
+
+  it.each(['', '  \n  '])('resumes the waiting message from home with no extra words (%j)', async (text) => {
+    const pending = pendingOf({ phase: 'paused-on-install-failed' })
+    const { control, firstRun, page } = setup(snapshotOf('failed', pending, { actionHint: 'configure-tool' }))
+    control.setAddition(text)
+    await control.install()
+    expect(firstRun.beginEditPendingSend).not.toHaveBeenCalled()
+    expect(firstRun.retryDefaultToolInstall).toHaveBeenCalledExactlyOnceWith({})
+    expect(page.onOpenPending).not.toHaveBeenCalled()
+  })
+
+  it('does not reuse the pending addition when installing a different tool', async () => {
+    const pending = pendingOf({ phase: 'paused-on-install-failed' })
+    const { control, firstRun, page } = setup(snapshotOf('failed', pending, { actionHint: 'configure-tool' }))
+    control.setAddition('补上日期')
+    await control.install('claude')
+    expect(firstRun.beginEditPendingSend).not.toHaveBeenCalled()
+    expect(firstRun.retryDefaultToolInstall).toHaveBeenCalledExactlyOnceWith({ providerId: 'claude' })
+    expect(control.readAddition()).toBe('补上日期')
+    expect(page.onOpenPending).not.toHaveBeenCalled()
+  })
+
   it('confirms the authorization only after the customer was told about it', async () => {
     const waiting = setup(snapshotOf('waiting-elevation'))
     await waiting.control.install()

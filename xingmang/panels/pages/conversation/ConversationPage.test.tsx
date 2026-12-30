@@ -66,6 +66,30 @@ describe('the conversation page', () => {
     expect(html).not.toContain('>继续</')
   })
 
+  it.each([true, false])('warns only when retrying a dispatched turn stopped before progress (standalone: %s)', (standalone) => {
+    const user = { messageId: 'question', turnId: 't1', role: 'user', content: '写通知', createdAt: '2025-12-26T06:32:00.000Z', status: 'completed' } as const
+    const back = standalone ? { label: '历史对话', onBack: () => undefined } : undefined
+    function draw({ requestSent, hasProgress = false, lastStopRequestSent, historical }: { requestSent?: boolean; hasProgress?: boolean; lastStopRequestSent?: boolean; historical?: boolean }) {
+      const stopped = { ...user, messageId: 't1:end', role: 'system', content: '', status: 'stopped', stopReason: 'user-stopped', hasProgress, requestSent } as const
+      const messages = historical ? [user, stopped, { ...user, messageId: 'next', turnId: 't2' }] : [user, stopped]
+      const scenario = { detail: { messages, lastStopRequestSent } }
+      return renderToStaticMarkup(<ConversationPreview scenario={scenario} openFeatures={allFeatures} back={back} onNotify={() => undefined} />)
+    }
+    for (const html of [draw({ requestSent: true }), draw({ lastStopRequestSent: true })]) {
+      expect(html).toContain('已停止，重试可能再次扣费')
+      expect(html).toContain('>重试</')
+      expect(html.match(/重试可能再次扣费/g)).toHaveLength(1)
+    }
+    for (const html of [draw({ requestSent: false }), draw({})]) {
+      expect(html).toContain('>重试</')
+      expect(html).not.toContain('重试可能再次扣费')
+    }
+    const working = draw({ requestSent: true, hasProgress: true })
+    expect(working).toContain('>继续</')
+    expect(working).not.toContain('重试可能再次扣费')
+    expect(draw({ requestSent: true, historical: true })).not.toMatch(/>重试<|重试可能再次扣费/)
+  })
+
   it.each([true, false])('warns before retrying a sent request after recharge (standalone: %s)', (standalone) => {
     function draw(requestSent: boolean | undefined, hasProgress: boolean, lastStopRequestSent?: boolean) {
       const user = { messageId: 'question', turnId: 't1', role: 'user', content: '写通知', createdAt: '2025-12-26T06:32:00.000Z', status: 'completed' } as const
