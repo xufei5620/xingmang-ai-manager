@@ -10,6 +10,7 @@ import { assertNoReparseComponents, createUnchangedFileCheck, withTransientFileR
 import { createTrustedTemporaryDirectory } from '../trusted-temp'
 import type { WindowsCliExecutionMode } from '../windows-elevation'
 import { createWorkbenchDownloadGuard } from '../workbench-download'
+import { trackDeepSeekDownload } from './deepseek-download-owner'
 
 interface DownloadOptions {
   platform: 'win32' | 'darwin'
@@ -86,10 +87,12 @@ async function readFeed(options: DownloadOptions): Promise<Release> {
   return parseFeed(text, options.platform)
 }
 
-async function downloadPackage(options: DownloadOptions, release: Release, file: string): Promise<void> {
-  let last = 0
+async function downloadPackage(
+  options: DownloadOptions, release: Release, file: string, owner: ReturnType<typeof trackDeepSeekDownload>,
+): Promise<void> {
+  let last = -1
   const result = await downloadWithResume({
-    targetPath: file, fileMode: 0o600, maximumBytes: release.size,
+    targetPath: file, fileMode: 0o600, maximumBytes: release.size, onFileCreated: owner.onFileCreated,
     oversizeMessage: 'DeepSeek 桌面端安装包超过了公布的大小',
     signal: AbortSignal.any([options.signal, AbortSignal.timeout(downloadCeilingMs)]),
     responseTimeoutMs: 20_000, idleTimeoutMs: 45_000, wait: options.waitForResume,
@@ -103,8 +106,9 @@ async function downloadPackage(options: DownloadOptions, release: Release, file:
       options.assertCurrent()
       const percent = Math.min(99, Math.floor(transferred * 100 / release.size))
       if (percent === last) return
+      owner.checkpoint(transferred)
       last = percent
-      options.onProgress(percent)
+      if (percent > 0) options.onProgress(percent)
     },
   })
   if (result.size !== release.size) throw new Error('DeepSeek 桌面端安装包未下载完整')
@@ -147,7 +151,7 @@ export async function withDeepSeekDesktopDownload(
   // Rejecting an account check must cancel even a pending range retry.
   const { signal, assertCurrent } = createWorkbenchDownloadGuard(input.signal, () => {}, input.assertCurrent)
   const options = { ...input, signal, assertCurrent }
-  let directory: string | undefined
+  let owner: ReturnType<typeof trackDeepSeekDownload> | undefined
   let cleanFile: (() => Promise<void>) | undefined
   try {
     let file: string
@@ -157,13 +161,14 @@ export async function withDeepSeekDesktopDownload(
       options.onProgress(0)
       release = await readFeed(options)
       assertCurrent()
-      directory = await privateDirectory(options)
+      const directory = await privateDirectory(options)
       assertNoReparseComponents(directory, packageLabel)
-      directory = fs.realpathSync.native(directory)
-      file = path.join(directory, 'deepseek-harness' + platforms[options.platform].extension)
-      await downloadPackage(options, release, file)
+      file = path.join(fs.realpathSync.native(directory), 'deepseek-harness' + platforms[options.platform].extension)
+      owner = trackDeepSeekDownload(file)
+      await downloadPackage(options, release, file, owner)
       const unchanged = createUnchangedFileCheck(file, packageLabel)
       if (!unchanged()) throw new Error('未找到下载的安装包')
+      owner.checkpoint(release.size)
       cleanFile = () => withTransientFileRetry(async () => {
         if (unchanged()) await fs.promises.unlink(file)
       })
@@ -185,6 +190,6 @@ export async function withDeepSeekDesktopDownload(
     // downloadWithResume owns partial files. Never recursively remove a
     // replacement or unrelated contents, even when signature checking fails.
     await cleanFile?.().catch(() => undefined)
-    if (directory) await fs.promises.rmdir(directory).catch(() => undefined)
+    await owner?.release().catch(() => undefined)
   }
 }

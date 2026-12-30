@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { trackDeepSeekDownload } from './agents/deepseek-download-owner'
 import {
   buildInstallLeftoverLocations,
   installLeftoverMinimumAgeMs,
@@ -41,6 +42,25 @@ function makeDirectory(name: string, ageMs: number, contents: Record<string, num
 }
 
 const old = installLeftoverMinimumAgeMs + 60_000
+
+// Leave the same receipt the downloader would leave if interrupted just
+// before removing the package, or just after removing it.
+async function leaveDownload(name: string, file: string, size = 2048): Promise<string> {
+  const directory = makeDirectory(name, 0)
+  if (process.getuid) fs.chmodSync(directory, 0o700)
+  const target = path.join(directory, file)
+  const owner = trackDeepSeekDownload(target)
+  const fd = fs.openSync(target, 'wx', 0o600)
+  try {
+    owner.onFileCreated(fs.fstatSync(fd, { bigint: true }))
+    fs.writeFileSync(fd, Buffer.alloc(size))
+  } finally {
+    fs.closeSync(fd)
+  }
+  owner.checkpoint(size)
+  await owner.release()
+  return directory
+}
 
 describe('install leftover names', () => {
   it('accepts only known prefixes followed by a mkdtemp suffix', () => {
@@ -161,6 +181,24 @@ describe('buildInstallLeftoverLocations', () => {
 
 describe('sweepInstallLeftovers', () => {
   it.each([
+    ['win32', 'xingmang-deepseek-desktop-', 'deepseek-harness.exe'],
+    ['darwin', 'deepseek-desktop-', 'deepseek-harness.zip'],
+  ] as const)('leaves unclaimed %s folders and packages untouched even when their names match', async (platform, prefix, file) => {
+    const locations = buildInstallLeftoverLocations({
+      platform, windowsExecutionMode: 'same-user', temporaryDirectory: root, trustedCacheRoot: root,
+    }).filter(location => location.directory === root)
+    const directories = fc.sample(fc.stringMatching(/^[A-Za-z0-9]{5}$/), { numRuns: 8 }).map((suffix, index) =>
+      makeDirectory(prefix + index + suffix, old, { [file]: 2048 }))
+    const empty = makeDirectory(prefix + 'Ab1234', old)
+    for (const options of [{}, { minimumAgeMs: 0 }]) {
+      expect(await measureInstallLeftovers(locations, options)).toBe(0)
+      expect(await sweepInstallLeftovers(locations, options)).toEqual({ removed: 0, freedBytes: 0, failed: 0 })
+    }
+    expect(fs.readdirSync(empty)).toEqual([])
+    for (const directory of directories) expect(fs.statSync(path.join(directory, file)).size).toBe(2048)
+  })
+
+  it.each([
     ['win32', 'temp', 'xingmang-deepseek-desktop-', 'deepseek-harness.exe'],
     ['darwin', 'cache', 'deepseek-desktop-', 'deepseek-harness.zip'],
   ] as const)('only measures and removes stale DeepSeek downloads in the %s installer directory', async (platform, folder, prefix, file) => {
@@ -169,8 +207,11 @@ describe('sweepInstallLeftovers', () => {
       temporaryDirectory: path.join(root, 'temp'),
       trustedCacheRoot: path.join(root, 'cache'),
     }).filter(location => location.directory.startsWith(root + path.sep))
-    const leftover = makeDirectory(path.join(folder, prefix + 'Ab12Cd'), old, { [file]: 2048 })
-    const empty = makeDirectory(path.join(folder, prefix + 'Mn78Op'), old)
+    const leftover = await leaveDownload(path.join(folder, prefix + 'Ab12Cd'), file)
+    const empty = await leaveDownload(path.join(folder, prefix + 'Mn78Op'), file)
+    fs.unlinkSync(path.join(empty, file))
+    const when = new Date(Date.now() - old)
+    for (const directory of [leftover, empty]) fs.utimesSync(directory, when, when)
     const mixed = makeDirectory(path.join(folder, prefix + 'Ij56Kl'), old, { [file]: 512, 'notes.txt': 10 })
     const kept = [
       makeDirectory(path.join(folder, prefix + 'Ef34Gh'), 60_000, { [file]: 512 }),
@@ -206,11 +247,44 @@ describe('sweepInstallLeftovers', () => {
     expect(fs.lstatSync(hardLink).nlink).toBe(2)
   })
 
+  it('applies the same ownership check inside a temporary Mac installer cache', async () => {
+    const locations = buildInstallLeftoverLocations({
+      platform: 'darwin', windowsExecutionMode: 'same-user', temporaryDirectory: root, trustedCacheRoot: null,
+    }).filter(location => location.directory === root)
+    const options = { now: Date.now() + old }
+    const file = 'deepseek-harness.zip'
+    const own = await leaveDownload('InstallerCache-Ab12Cd/deepseek-desktop-Ef34Gh', file)
+    const other = makeDirectory('InstallerCache-Ij56Kl/deepseek-desktop-Mn78Op', old, { [file]: 123 })
+    expect(await measureInstallLeftovers(locations, options)).toBe(2048)
+    expect(await sweepInstallLeftovers(locations, options)).toEqual({ removed: 1, freedBytes: 2048, failed: 0 })
+    expect(fs.existsSync(own)).toBe(false)
+    expect(fs.statSync(path.join(other, file)).size).toBe(123)
+  })
+
+  it.each(['extra', 'receipt', 'package link', 'receipt link'])('does not sweep a claimed download after a change to its contents: %s', async change => {
+    const locations = buildInstallLeftoverLocations({
+      platform: 'win32', windowsExecutionMode: 'same-user', temporaryDirectory: root, trustedCacheRoot: null,
+    })
+    const directory = await leaveDownload('xingmang-deepseek-desktop-Ab12Cd', 'deepseek-harness.exe')
+    const file = path.join(directory, 'deepseek-harness.exe')
+    const receipt = path.join(directory, 'xingmang-download.v1')
+    if (change === 'extra') fs.writeFileSync(path.join(directory, 'notes.txt'), 'keep')
+    if (change === 'receipt') fs.writeFileSync(receipt, 'invalid')
+    if (change.endsWith('link')) fs.linkSync(change === 'package link' ? file : receipt, path.join(root, 'keep'))
+    const options = { minimumAgeMs: 0 }
+    expect(await measureInstallLeftovers(locations, options)).toBe(0)
+    expect(await sweepInstallLeftovers(locations, options)).toEqual({ removed: 0, freedBytes: 0, failed: 0 })
+    expect(fs.statSync(file).size).toBe(2048)
+    expect(fs.existsSync(receipt)).toBe(true)
+  })
+
   it('does not remove a replacement directory after unlinking a DeepSeek download', async () => {
     const locations = buildInstallLeftoverLocations({
       platform: 'win32', windowsExecutionMode: 'same-user', temporaryDirectory: root, trustedCacheRoot: null,
     })
-    const directory = makeDirectory('xingmang-deepseek-desktop-Ab12Cd', old, { 'deepseek-harness.exe': 2048 })
+    const directory = await leaveDownload('xingmang-deepseek-desktop-Ab12Cd', 'deepseek-harness.exe')
+    const when = new Date(Date.now() - old)
+    fs.utimesSync(directory, when, when)
     const unlink = fs.promises.unlink
     const hook = vi.spyOn(fs.promises, 'unlink').mockImplementationOnce(async file => {
       await unlink(file)

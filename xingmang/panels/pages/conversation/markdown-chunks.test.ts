@@ -4,6 +4,7 @@ import { createElement } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { describe, expect, it } from 'vitest'
+import { Markdown } from './Markdown'
 import { closeUnfinished, splitMarkdown } from './markdown-chunks'
 
 function render(text: string): string {
@@ -36,6 +37,34 @@ describe('splitting an answer into independent parts', () => {
     expect(splitMarkdown('[文档][a b]\n\n[a\nb]: https://example.com')).toHaveLength(1)
   })
 
+  describe.each([true, false])('the answer component with streaming=%s', (streaming) => {
+    it.each([
+      ['ordered', '1. ~~~md\n   x\n   ~~~'],
+      ['unordered', '- ```md\n  x\n  ```'],
+      ['nested', '- 外层\n  1. ~~~md\n     x\n     ~~~'],
+      ['unfinished', '1. 示例\n\n   ```md\n   x'],
+    ] as const)('renders the real link after list code (%s)', (_kind, code) => {
+      const text = `[手册][1]\n\n${code}\n\n说明\n\n[1]: https://example.com/docs`
+      const html = renderToStaticMarkup(createElement(Markdown, { text, streaming, onOpenLink: () => undefined, onCopy: () => undefined }))
+      expect(html).toMatch(/<a href="https:\/\/example\.com\/docs"[^>]*>手册<\/a>/)
+      expect(html).toContain('<code>x</code>')
+    })
+  })
+
+  it.each([
+    '1. ~~~md\n   [1]: https://example.com/sample\n   ~~~',
+    '- ```md\n  [1]: https://example.com/sample\n  ```',
+    '  12) - ~~~~md\n        [1]: https://example.com/sample\n        ~~~~',
+    '- ~~~md\n  [1]: https://example.com/sample',
+    '+\t~~~md\r\n\t[1]: https://example.com/sample\r\n\t~~~',
+  ])('keeps paragraphs independent around a reference example in list code %s', (code) => {
+    const text = `[手册][1]\n\n${code}\n\n说明`
+    const chunks = splitMarkdown(text)
+    expect(chunks).toHaveLength(3)
+    expect(chunks.map(render).join('')).toBe(render(text))
+    expect(render(text)).toContain('<code class="language-md">[1]: https://example.com/sample')
+  })
+
   it('looks exactly like the unsplit answer, with random inputs', () => {
     const line = fc.constantFrom('', '', '文字 **粗** `码`', '# 标题', '- 项', '1. 序', '  续行', '    缩进', '```', '```py', '~~~', '````', '> 引用', '---', '| a | b |', '|---|---|', '| 1 | 2 |', '* 点', '<b>x</b>', '[a]: https://example.com')
     fc.assert(fc.property(fc.array(line, { maxLength: 14 }), (lines) => {
@@ -60,6 +89,9 @@ describe('the part that is still being written', () => {
     expect(closeUnfinished('```\n|')).toBe('```\n|')
     expect(closeUnfinished('```\n| a | b |\n``')).toBe('```\n| a | b |')
     expect(closeUnfinished('```\n| a |\n```\n| 客户')).toContain('| --- |')
+    const listCode = '- ```sh\n  | sort'
+    expect(closeUnfinished(listCode)).toBe(listCode)
+    expect(closeUnfinished(listCode + '\n  ```\n| 客户')).toContain('| --- |')
   })
 
   it('shows a table from its first cell on, at every point of being written', () => {

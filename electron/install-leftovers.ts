@@ -1,9 +1,10 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { inspectDeepSeekDownload } from './agents/deepseek-download-owner'
 import { isDarwinForeignWritablePath } from './darwin-path-trust'
 import { removeTree } from './remove-tree'
-import { assertNoReparseComponents, createUnchangedFileCheck } from './safe-local-data'
+import { assertNoReparseComponents } from './safe-local-data'
 
 /**
  * 装工具时下载的包、npm 的临时缓存和解出来的安装包都放在每次安装自己的临时目录里，
@@ -152,7 +153,7 @@ export function buildInstallLeftoverLocations(options: InstallLeftoverLocationOp
     return [{ directory: options.temporaryDirectory, prefixes: [...userTemporaryLeftoverPrefixes, deepSeekDownloads.win32.prefix] }]
   }
   // macOS 从不提权；受信缓存根也在当前用户自己的临时目录下（0700）。它不属于自己时
-  // 会退到 InstallerCache-XXXXXX 这样的随机名根，那整个根也是星芒自己建的。
+  // 会退到 InstallerCache-XXXXXX 这样的随机名根。DeepSeek 下载在两种根下都要单独核对。
   const locations: InstallLeftoverLocation[] = [{
     directory: options.temporaryDirectory,
     prefixes: [...userTemporaryLeftoverPrefixes, 'InstallerCache-'],
@@ -267,43 +268,6 @@ interface InstallLeftoverCandidate {
   remove(): Promise<void>
 }
 
-// deepseek-desktop-download.ts writes directly to one file, even on resume.
-// Never recursively remove a lookalike, a replacement or unrelated contents.
-async function inspectDeepSeekDownload(directory: string, fileName: string): Promise<InstallLeftoverCandidate | null> {
-  const label = 'DeepSeek 桌面端安装包'
-  try {
-    assertNoReparseComponents(directory, label)
-    const original = fs.lstatSync(directory, { bigint: true })
-    if (!original.isDirectory() || (process.getuid && original.uid !== BigInt(process.getuid()))) return null
-    const names = await fs.promises.readdir(directory)
-    if (names.length > 1 || (names.length === 1 && names[0] !== fileName)) return null
-    const file = path.join(directory, fileName)
-    const unchanged = createUnchangedFileCheck(file, label)
-    if (names.length && !unchanged()) return null
-    function checkDirectory(beforeUnlink: boolean) {
-      assertNoReparseComponents(directory, label)
-      const current = fs.lstatSync(directory, { bigint: true })
-      if (current.dev !== original.dev || current.ino !== original.ino || (beforeUnlink && current.ctimeNs !== original.ctimeNs)) {
-        throw new Error('DeepSeek 桌面端安装目录已变化')
-      }
-    }
-    return {
-      bytes: names.length ? fs.lstatSync(file).size : 0,
-      async remove() {
-        checkDirectory(true)
-        if (names.length && unchanged()) {
-          await fs.promises.unlink(file)
-          // Removing the file changed the directory timestamps, but never its identity.
-          checkDirectory(false)
-        }
-        await fs.promises.rmdir(directory)
-      },
-    }
-  } catch {
-    return null
-  }
-}
-
 async function inspectDeepSeekStaging(staging: string): Promise<InstallLeftoverCandidate | null> {
   const label = 'DeepSeek 桌面端暂存目录'
   try {
@@ -376,6 +340,20 @@ async function* installLeftoverCandidates(
       const candidate = await inspectCandidate(location.directory, resolvedRoot, name, cutoff)
       if (!candidate) continue
       if (location.preserveIfContains && await containsAnyEntry(candidate, location.preserveIfContains)) continue
+      // A fallback cache wraps a single install. Never let the generic recursive
+      // sweep bypass the receipt check, including when the download is still active.
+      if (name.startsWith('InstallerCache-')) {
+        const entries = await fs.promises.readdir(candidate).catch(() => null)
+        if (!entries) continue
+        const { prefix, file } = deepSeekDownloads.darwin
+        if (entries.some(entry => entry.startsWith(prefix))) {
+          if (entries.length !== 1 || !isInstallLeftoverName(entries[0], [prefix])) continue
+          const nested = await inspectCandidate(candidate, path.join(resolvedRoot, name), entries[0], cutoff)
+          const leftover = nested && await inspectDeepSeekDownload(nested, file)
+          if (leftover) yield leftover
+          continue
+        }
+      }
       if (name.startsWith(deepSeekStagingPrefix)) {
         const leftover = await inspectDeepSeekStaging(candidate)
         if (leftover) yield leftover
