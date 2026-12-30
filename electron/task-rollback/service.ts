@@ -257,6 +257,49 @@ function originalAt(change: StoredChange, relative: string): FileFingerprint | n
   return change.originalPath !== null && fileKey(change.originalPath) === fileKey(relative) ? change.before : null
 }
 
+/** 例如先把 A 移到 B，又新建 A。撤销前要先腾出 A，恢复时则先把原件移回 B。 */
+function occupyingChange(task: StoredTask, change: StoredChange): StoredChange | undefined {
+  if (!change.originalPath) return undefined
+  const key = fileKey(change.originalPath)
+  if (change.currentPath && fileKey(change.currentPath) === key) return undefined
+  return task.changes.find((other) => other !== change && other.operation === null && other.status !== 'rolled-back'
+    && !other.supersededBy && other.currentPath && fileKey(other.currentPath) === key)
+}
+
+function rollbackOrder(task: StoredTask, wanted: ReadonlySet<string>): StoredChange[] | null {
+  const ordered: StoredChange[] = []
+  const seen = new Set<string>()
+  for (const change of task.changes) {
+    if (!wanted.has(change.changeId) || seen.has(change.changeId)) continue
+    const chain: StoredChange[] = []
+    let next: StoredChange | undefined = change
+    while (next && !seen.has(next.changeId)) {
+      if (!wanted.has(next.changeId) || chain.includes(next)) return null
+      chain.push(next)
+      next = occupyingChange(task, next)
+    }
+    for (const item of chain.reverse()) {
+      ordered.push(item)
+      seen.add(item.changeId)
+    }
+  }
+  return ordered
+}
+
+function rollbackPaths(file: StoredRollbackFile): readonly string[] {
+  return file.moved ? [file.moved.from, file.moved.to] : file.steps.map(({ path }) => path)
+}
+
+/** 后做的那一步还占着这里，就算只重试前一步，也不能把原件当成后来修改的文件送进回收站。 */
+function restoreBlocker(rollback: StoredRollback, file: StoredRollbackFile): StoredRollbackFile | undefined {
+  const destinations = file.moved ? [file.moved.from] : file.steps.filter(({ saved }) => saved).map(({ path }) => path)
+  const keys = new Set(destinations.map(fileKey))
+  return rollback.files.slice(rollback.files.indexOf(file) + 1).find((other) => {
+    if (other.state === 'undone' || other.state === 'failed') return false
+    return other.moved ? keys.has(fileKey(other.moved.to)) : other.steps.some((step) => step.target && keys.has(fileKey(step.path)))
+  })
+}
+
 function classifyOutcome(succeeded: number, failed: number): TaskRollbackExecutionOutcome {
   if (failed === 0) return 'all-succeeded'
   return succeeded === 0 ? 'all-failed' : 'partial-succeeded'
@@ -309,8 +352,7 @@ function noteRewrite(task: StoredTask, keys: readonly string[], changeId?: strin
     rollback.rewritten = rollback.files.some((file) => {
       if (file.state === 'failed' || file.state === 'pending') return false
       if (file.changeId === changeId) return true
-      const paths = file.moved ? [file.moved.from, file.moved.to] : file.steps.map(({ path }) => path)
-      return paths.some((relative) => keys.includes(fileKey(relative)))
+      return rollbackPaths(file).some((relative) => keys.includes(fileKey(relative)))
     })
   }
 }
@@ -336,11 +378,10 @@ function inferRewrite(task: StoredTask, rollback: StoredRollback): boolean {
   return false
 }
 
-function toRecordSummary(task: StoredTask, rollback: StoredRollback): TaskRollbackRecordSummary {
+function toRecordSummary(task: StoredTask, rollback: StoredRollback, unavailable: string | null): TaskRollbackRecordSummary {
   const affected = rollback.files.filter(({ state }) => state !== 'failed' && state !== 'pending')
-  const remaining = affected.filter(({ state }) => state === 'done')
+  const remaining = affected.filter(({ state }) => state === 'done' || state === 'undo-pending')
   const undone = affected.length > 0 && remaining.length === 0
-  const rewritten = rollback.rewritten === true
   const undoStarted = undone || rollback.undoFailed.length > 0 || affected.some(({ state }) => state === 'undone')
   return {
     rollbackRecordId: rollback.rollbackId,
@@ -352,13 +393,12 @@ function toRecordSummary(task: StoredTask, rollback: StoredRollback): TaskRollba
     recycleBinFileChangeIds: affected.filter(({ recycled }) => recycled).map(({ changeId }) => changeId),
     failedFiles: rollback.failed,
     canRetryFailedFiles: rollback.failed.some(({ retryable }) => retryable),
-    canUndoRollback: remaining.length > 0 && !rewritten,
-    undoUnavailableReason: rewritten ? rewrittenMessage
-      : remaining.length > 0 ? null : undone ? '这次撤销已经恢复。' : '没有撤销任何文件，无需恢复。',
+    canUndoRollback: remaining.length > 0 && !unavailable,
+    undoUnavailableReason: unavailable ?? (remaining.length > 0 ? null : undone ? '这次撤销已经恢复。' : '没有撤销任何文件，无需恢复。'),
     undone,
     undoOutcome: undoStarted ? classifyOutcome(affected.length - remaining.length, rollback.undoFailed.length) : null,
     undoFailedFiles: rollback.undoFailed,
-    canRetryUndoFailedFiles: !rewritten && rollback.undoFailed.some(({ retryable }) => retryable),
+    canRetryUndoFailedFiles: !unavailable && rollback.undoFailed.some(({ retryable }) => retryable),
     createdAt: rollback.createdAt,
   }
 }
@@ -384,6 +424,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   const stillWriting = new Set<string>()
   const versions = new Map<string, number>()
   const previews = new Map<string, IssuedPreview>()
+  const restoreChoices = new WeakMap<StoredRollback, { sessionRevision: number; expiresAt: number; versions: Map<string, string> }>()
   const candidates = new Map<string, IssuedCandidate>()
   const commands = new Map<string, { readonly task: StoredTask; readonly before: Promise<FolderScan> }>()
   const listeners = new Set<(event: TaskRollbackDomainEvent) => void>()
@@ -444,11 +485,11 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     const ownerKey = `${owner.siteId}-${owner.userId}`
     const known = owners.get(ownerKey)
     if (known) return known
-    const tasks = new Map<string, StoredTask>()
-    for (const task of await store.load({ siteId: owner.siteId, userId: owner.userId })) {
+    const loaded = await store.load({ siteId: owner.siteId, userId: owner.userId })
+    const tasks = new Map(loaded.map((task) => [task.taskId, task]))
+    for (const task of loaded) {
       skipped.delete(keyOf(task))
-      tasks.set(task.taskId, task)
-      await recover(task)
+      await recover(task, tasks)
     }
     owners.set(ownerKey, tasks)
     return tasks
@@ -476,10 +517,11 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   }
 
   /** 上次没正常收尾的：文件以磁盘上现在的样子为准，什么都不替客户改。 */
-  async function recover(task: StoredTask): Promise<void> {
+  async function recover(task: StoredTask, tasks: ReadonlyMap<string, StoredTask>): Promise<void> {
     let changed = false
     for (const rollback of task.rollbacks) rollback.rewritten ??= inferRewrite(task, rollback)
     if (task.status === 'running') {
+      if (task.uncheckedCommands > 0) await invalidateUnchecked(task, tasks)
       task.status = 'interrupted'
       task.interruptionReason = 'app-crash-or-power-loss'
       changed = true
@@ -499,11 +541,27 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       if (await recoverWrites(task, folder)) changed = true
       for (const rollback of task.rollbacks) {
         for (const file of rollback.files) {
-          if (file.state !== 'pending') continue
+          if (file.state !== 'pending' && file.state !== 'undo-pending') continue
           const change = task.changes.find(({ changeId }) => changeId === file.changeId)
+          if (file.state === 'undo-pending') {
+            const restored = change && await isRestored(folder, change, file).catch(() => false)
+            file.state = restored ? 'undone' : 'done'
+            rollback.undoFailed = rollback.undoFailed.filter((item) => item.fileChangeId !== file.changeId)
+            if (change && restored) {
+              change.status = 'restored-after-undo'
+              await markSuperseded(file, null, tasks)
+            } else if (change) {
+              rollback.undoFailed.push(describeFailure(change, 'other', '软件关闭，未能确认此文件已恢复。请核对后重试。', true))
+            }
+            changed = true
+            continue
+          }
           const done = change !== undefined && await isApplied(folder, change, file).catch(() => false)
           file.state = done ? 'done' : 'failed'
-          if (change && done) change.status = 'rolled-back'
+          if (change && done) {
+            change.status = 'rolled-back'
+            await markSuperseded(file, rollback.rollbackId, tasks)
+          }
           if (change && !done) rollback.failed.push(describeFailure(change, 'other', '软件关闭，此文件没有撤销。', true))
           changed = true
         }
@@ -529,6 +587,12 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       changed = true
     }
     return changed
+  }
+
+  async function isRestored(folder: ProjectFolder, change: StoredChange, file: StoredRollbackFile): Promise<boolean> {
+    if (file.moved) return await matches(folder, file.moved.from, change.after) && await matches(folder, file.moved.to, null)
+    for (const step of file.steps) if (!await matches(folder, step.path, step.saved)) return false
+    return true
   }
 
   async function isApplied(folder: ProjectFolder, change: StoredChange, file: StoredRollbackFile): Promise<boolean> {
@@ -612,6 +676,29 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     return fileKey(path.join(folder.real, relative))
   }
 
+  /** 命令能改到目录下别的任务的文件，不能拿半张清单去猜哪些没动。 */
+  async function invalidateUnchecked(task: StoredTask, tasks: ReadonlyMap<string, StoredTask>): Promise<void> {
+    const root = fileKey(path.join(task.folder.real, path.sep))
+    for (const other of tasks.values()) {
+      let invalidated = false
+      for (const rollback of other.rollbacks) {
+        if (rollback.unchecked || rollback.rewritten || !rollback.files.some(({ state }) => state === 'done')) continue
+        const overlaps = rollback.files.some((file) => {
+          if (file.state === 'failed' || file.state === 'pending') return false
+          return rollbackPaths(file).some((relative) => locationKey(other.folder, relative).startsWith(root))
+        })
+        if (overlaps) {
+          rollback.unchecked = true
+          invalidated = true
+        }
+      }
+      if (invalidated) {
+        await save(other)
+        if (other !== task && owners.has(`${task.owner.siteId}-${task.owner.userId}`)) await announce(other)
+      }
+    }
+  }
+
   async function laterEdits(task: StoredTask, change: StoredChange): Promise<ReadonlyArray<{ readonly task: StoredTask; readonly change: StoredChange }>> {
     const keys = new Set(changePaths(change).map((value) => locationKey(task.folder, value)))
     const later: { task: StoredTask; change: StoredChange }[] = []
@@ -626,9 +713,11 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   }
 
   /** 磁盘上的既不是 AI 改完的样子，也不是原来的样子，那就是客户后来动过。 */
-  async function wasEdited(folder: ProjectFolder, change: StoredChange, later: Awaited<ReturnType<typeof laterEdits>>): Promise<boolean> {
+  async function wasEdited(folder: ProjectFolder, task: StoredTask, change: StoredChange, later: Awaited<ReturnType<typeof laterEdits>>): Promise<boolean> {
     for (const relative of changePaths(change)) {
       const accepted = [expectedAt(change, relative), originalAt(change, relative), ...later.flatMap((item) => changePaths(item.change).filter((value) => locationKey(item.task.folder, value) === locationKey(folder, relative)).map((value) => expectedAt(item.change, value)))]
+      const occupant = occupyingChange(task, change)
+      if (occupant && !occupant.uncertain && !occupant.pending && relative === change.originalPath) accepted.push(occupant.after)
       let known = false
       for (const fingerprint of accepted) {
         if (await matches(folder, relative, fingerprint)) {
@@ -641,10 +730,14 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     return false
   }
 
-  async function wasEditedAfterRollback(folder: ProjectFolder, change: StoredChange, file: StoredRollbackFile): Promise<boolean> {
-    if (file.moved) return !await isApplied(folder, change, file) && !(await matches(folder, file.moved.from, change.after) && await matches(folder, file.moved.to, null))
+  async function wasEditedAfterRollback(folder: ProjectFolder, change: StoredChange, file: StoredRollbackFile, targets: ReadonlyMap<string, FileFingerprint | null>): Promise<boolean> {
+    if (file.moved) {
+      if (await isRestored(folder, change, file)) return false
+      return !await matches(folder, file.moved.to, change.after) || !await matches(folder, file.moved.from, targets.get(fileKey(file.moved.from)) ?? null)
+    }
     for (const step of file.steps) {
-      if (!await matches(folder, step.path, step.target) && !await matches(folder, step.path, step.saved)) return true
+      // 同一批中先腾出、后放回原件的位置，核对的是整批结束时的版本。
+      if (!await matches(folder, step.path, targets.get(fileKey(step.path)) ?? null) && !await matches(folder, step.path, step.saved)) return true
     }
     return false
   }
@@ -678,7 +771,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     return matchesFingerprint(store.copyPath(task, change.copy), change.before, limits.maxSingleFileBytes).catch(() => false)
   }
 
-  async function findBlock(task: StoredTask, change: StoredChange): Promise<readonly [TaskRollbackBlockReason, string] | null> {
+  async function findBlock(task: StoredTask, change: StoredChange, folder: ProjectFolder): Promise<readonly [TaskRollbackBlockReason, string] | null> {
     if (change.operation !== null) return ['ran-by-command', TASK_ROLLBACK_COMMAND_UNTRACKED_NOTICE]
     if (task.status === 'running') return ['task-still-running', '任务仍在进行，请等待完成或停止后再撤销。']
     if (stillWriting.has(task.taskId)) return ['task-still-running', stillWritingMessage]
@@ -689,16 +782,37 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     if (change.oversized) return ['oversized-without-backup', TASK_ROLLBACK_OVERSIZED_NOTICE]
     if (change.originalPath === null || isMoveOnly(change)) return null
     if (!await hasOriginalCopy(task, change)) return ['backup-missing-or-expired', '找不到可靠的原文件备份，无法撤销。']
+    try {
+      const current = await statFolderFile(resolveFolderFile(folder, change.originalPath).absolute)
+      if (current && current.size > limits.maxSingleFileBytes) return ['oversized-without-backup', '现在的文件太大，撤销前无法先保存一份。']
+    } catch {
+      // 暂时读不到的仍可重试，真正替换前照常重新检查。
+    }
     return null
   }
 
-  async function buildItem(task: StoredTask, change: StoredChange, folder: ProjectFolder | null, applied: StoredRollbackFile | 'rewritten' | undefined): Promise<TaskRollbackFileItem> {
-    const block = folder ? await findBlock(task, change) : ['backup-missing-or-expired', '找不到原来的文件夹，无法撤销。'] as const
+  async function recordSummary(task: StoredTask, rollback: StoredRollback): Promise<TaskRollbackRecordSummary> {
+    if (rollback.rewritten) return toRecordSummary(task, rollback, rewrittenMessage)
+    if (rollback.unchecked) return toRecordSummary(task, rollback, '命令执行后未能核对全部文件，无法恢复这次撤销。')
+    for (const file of rollback.files) {
+      if (file.state === 'undo-pending') return toRecordSummary(task, rollback, '未能确认上次恢复的结果，请接好原来的文件夹后重新打开星芒。')
+      if (file.state !== 'done') continue
+      for (const step of file.steps) {
+        if (!step.saved || sameContent(step.saved, step.target)) continue
+        if (!step.savedCopy) return toRecordSummary(task, rollback, '此文件较大，没有另外保存，请从回收站找回。')
+        if (!await store.hasCopy(task, step.savedCopy)) return toRecordSummary(task, rollback, '保存的副本已丢失或不完整，无法恢复这次撤销。')
+      }
+    }
+    return toRecordSummary(task, rollback, null)
+  }
+
+  async function buildItem(task: StoredTask, change: StoredChange, folder: ProjectFolder | null, applied: { file: StoredRollbackFile; targets: ReadonlyMap<string, FileFingerprint | null> } | string | undefined): Promise<TaskRollbackFileItem> {
+    const block = folder ? await findBlock(task, change, folder) : ['backup-missing-or-expired', '找不到原来的文件夹，无法撤销。'] as const
     const later = change.operation === null ? await laterEdits(task, change) : []
     const settled = folder !== null && change.operation === null && change.pending === null
     const edited = settled && change.status !== 'rolled-back' && change.supersededBy === null
-      && (change.uncertain || await wasEdited(folder, change, later).catch(() => true))
-    const editedAfterRollback = settled && applied !== undefined && applied !== 'rewritten' && await wasEditedAfterRollback(folder, change, applied).catch(() => true)
+      && (change.uncertain || await wasEdited(folder, task, change, later).catch(() => true))
+    const editedAfterRollback = settled && typeof applied === 'object' && await wasEditedAfterRollback(folder, change, applied.file, applied.targets).catch(() => true)
     const relativeLocation = shownPath(change)
     const operation = describeOperation(change)
     const subsequentAiEdits: TaskFileSubsequentEdit[] = later.map((item) => ({
@@ -719,7 +833,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       changeSource: change.source,
       canRollback: block === null,
       cannotRollbackCode: block?.[0] ?? null,
-      cannotRollbackReason: applied === 'rewritten' && block?.[0] === 'already-rolled-back' ? rewrittenMessage : block?.[1] ?? null,
+      cannotRollbackReason: typeof applied === 'string' && block?.[0] === 'already-rolled-back' ? applied : block?.[1] ?? null,
       modifiedByCustomerAfterTask: edited,
       customerModifiedNotice: !edited ? null : change.uncertain && task.interruptionReason === 'app-crash-or-power-loss' ? '软件曾意外关闭，无法确认此文件是否改完' : '完成后您修改过此文件',
       modifiedByCustomerAfterRollback: editedAfterRollback,
@@ -740,14 +854,22 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     }
   }
 
-  async function buildItems(task: StoredTask): Promise<ReadonlyArray<TaskRollbackFileItem>> {
+  async function buildItems(task: StoredTask, history?: ReadonlyArray<TaskRollbackRecordSummary>): Promise<ReadonlyArray<TaskRollbackFileItem>> {
     const folder = openFolder(task)
     if (folder && await recoverWrites(task, folder)) await save(task)
     const items: TaskRollbackFileItem[] = []
-    const applied = new Map<string, StoredRollbackFile | 'rewritten'>()
-    for (const rollback of task.rollbacks) {
+    const applied = new Map<string, { file: StoredRollbackFile; targets: ReadonlyMap<string, FileFingerprint | null> } | string>()
+    for (const [index, rollback] of task.rollbacks.entries()) {
+      const summary = history?.[index] ?? await recordSummary(task, rollback)
+      const targets = new Map<string, FileFingerprint | null>()
       for (const file of rollback.files) {
-        if (file.state === 'done') applied.set(file.changeId, rollback.rewritten ? 'rewritten' : file)
+        if (file.state !== 'done' && file.state !== 'undo-pending') continue
+        if (file.moved) {
+          targets.set(fileKey(file.moved.from), null)
+          targets.set(fileKey(file.moved.to), task.changes.find((change) => change.changeId === file.changeId)?.after ?? null)
+        }
+        for (const step of file.steps) targets.set(fileKey(step.path), step.target)
+        applied.set(file.changeId, summary.undoUnavailableReason ?? { file, targets })
       }
     }
     for (const change of task.changes) {
@@ -785,7 +907,9 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   }
 
   async function buildSnapshot(task: StoredTask): Promise<TaskRollbackSnapshot> {
-    const files = await buildItems(task)
+    const rollbackHistory: TaskRollbackRecordSummary[] = []
+    for (const rollback of task.rollbacks) rollbackHistory.push(await recordSummary(task, rollback))
+    const files = await buildItems(task, rollbackHistory)
     const summary = summarize(task, files)
     return structuredClone({
       ...summary,
@@ -794,7 +918,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       files,
       nonRollbackableExternalItems: task.external,
       wholeTaskCannotRollbackReason: summary.canRollbackWholeTask ? null : task.status === 'running' ? '任务仍在进行，请等待完成或停止后再撤销。' : '没有可以撤销的文件。',
-      rollbackHistory: task.rollbacks.map((rollback) => toRecordSummary(task, rollback)),
+      rollbackHistory,
       latestReview: task.reviews.at(-1) ?? null,
       reviews: task.reviews,
     })
@@ -825,10 +949,11 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   }
 
   /** 撤销这一项之前要另存多少。算不出来的先当 0，真要存的时候会照实报出来。 */
-  async function sizeToKeep(folder: ProjectFolder, change: StoredChange): Promise<number> {
+  async function sizeToKeep(task: StoredTask, folder: ProjectFolder, change: StoredChange): Promise<number> {
     if (isMoveOnly(change)) return 0
     let bytes = 0
     for (const relative of changePaths(change)) {
+      if (relative === change.originalPath && occupyingChange(task, change)) continue
       const saved = await inspect(resolveFolderFile(folder, relative)).catch(() => null)
       if (saved && saved.size <= limits.maxSingleFileBytes && !sameContent(saved, originalAt(change, relative))) bytes += saved.size
     }
@@ -839,7 +964,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   async function planRollback(task: StoredTask, folder: ProjectFolder, changes: ReadonlyArray<StoredChange>, rollback: StoredRollback): Promise<void> {
     const kept = new Set(task.rollbacks.flatMap(({ files }) => files.flatMap(({ steps }) => steps.flatMap(({ savedCopy }) => savedCopy ? [savedCopy.copyId] : []))))
     let bytes = 0
-    for (const change of changes) bytes += await sizeToKeep(folder, change).catch(() => 0)
+    for (const change of changes) bytes += await sizeToKeep(task, folder, change).catch(() => 0)
     await store.makeRoom(bytes, isProtected)
     for (const change of changes) {
       try {
@@ -871,6 +996,11 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     const steps: StoredPathStep[] = []
     for (const relative of changePaths(change)) {
       const target = originalAt(change, relative)
+      if (relative === change.originalPath && occupyingChange(task, change)) {
+        // 同名的新文件由它自己的那一项留副本，轮到原件时这里应该已是空的。
+        steps.push({ path: relative, saved: null, savedCopy: null, target })
+        continue
+      }
       const earlier = previous?.steps.find((step) => fileKey(step.path) === fileKey(relative))
       steps.push(earlier && await matches(folder, relative, target) ? earlier : await keepCurrent(task, folder, relative, target))
     }
@@ -901,10 +1031,31 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     }
   }
 
-  async function undoFile(task: StoredTask, folder: ProjectFolder, change: StoredChange, file: StoredRollbackFile): Promise<void> {
+  async function restoreVersions(folder: ProjectFolder, files: readonly StoredRollbackFile[]): Promise<Map<string, string>> {
+    const seen = new Map<string, string>()
+    for (const file of files) {
+      for (const relative of rollbackPaths(file)) {
+        const key = fileKey(relative)
+        if (seen.has(key)) continue
+        try {
+          seen.set(key, versionOf(await inspect(resolveFolderFile(folder, relative))))
+        } catch {
+          seen.set(key, 'unreadable')
+        }
+      }
+    }
+    return seen
+  }
+
+  async function undoFile(task: StoredTask, folder: ProjectFolder, change: StoredChange, file: StoredRollbackFile, seen: Map<string, string>): Promise<void> {
+    async function checked(target: FolderFile): Promise<FileFingerprint | null> {
+      const current = await inspect(target)
+      if (versionOf(current) !== seen.get(target.key)) throw new FileChangedError()
+      return current
+    }
     if (file.moved) {
       const back = resolveFolderFile(folder, file.moved.to)
-      const current = await inspect(back)
+      const current = await checked(back)
       const destination = resolveFolderFile(folder, file.moved.from)
       if (!current) {
         if (await matches(folder, file.moved.from, change.after)) return
@@ -912,27 +1063,36 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       }
       if (await statFolderFile(destination.absolute)) throw new UnrecoverableFileError('恢复的位置已有同名文件，无法恢复。')
       await moveFile(folder, back, destination, current)
+      seen.set(back.key, versionOf(null))
+      seen.set(destination.key, versionOf(current))
       return
     }
     for (const step of [...file.steps].reverse()) {
       const target = resolveFolderFile(folder, step.path)
-      let current = await inspect(target)
+      let current = await checked(target)
       if (sameContent(current, step.saved)) continue
-      if (step.saved && !step.savedCopy) throw new UnrecoverableFileError('此文件较大，没有另外保存，请从回收站找回。')
+      if (step.saved && !step.savedCopy) throw new UnrecoverableFileError('没有可用的副本，请检查回收站。')
       // The customer's own later version has no copy anywhere, so it goes to the recycle
       // bin instead of being overwritten.
       if (current && (!step.saved || !sameContent(current, step.target))) {
+        if (step.saved && step.savedCopy) {
+          if (!await matchesFingerprint(store.copyPath(task, step.savedCopy), step.saved, limits.maxSingleFileBytes)) {
+            throw new UnrecoverableFileError('保存的副本已丢失或不完整，无法恢复。')
+          }
+          current = await checked(target)
+          if (!current) throw new FileChangedError()
+        }
         await moveToRecycleBin(folder, target, current, options.trashItem)
         current = null
       }
       if (step.saved && step.savedCopy) {
         await placeCopy({ folder, target, copyPath: store.copyPath(task, step.savedCopy), original: step.saved, current, maximumBytes: limits.maxSingleFileBytes })
       }
+      seen.set(target.key, versionOf(step.saved))
     }
   }
 
-  async function markSuperseded(task: StoredTask, file: StoredRollbackFile, rollbackId: string | null): Promise<void> {
-    const tasks = await tasksOf(task.owner)
+  async function markSuperseded(file: StoredRollbackFile, rollbackId: string | null, tasks: ReadonlyMap<string, StoredTask>): Promise<void> {
     for (const { taskId, changeId } of file.superseded) {
       const other = tasks.get(taskId)
       const change = other?.changes.find((item) => item.changeId === changeId)
@@ -1115,10 +1275,11 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       if (!command) throw new Error('没有找到这次命令')
       commands.delete(commandRunId)
       const { task } = command
-      const folder = reopenProjectFolder(task.folder)
       const before = await command.before
-      const after = await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS)
-      if (!before.complete || !after.complete) {
+      const folder = openFolder(task)
+      const after = folder && before.complete ? await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS).catch(() => null) : null
+      if (!folder || !after?.complete) {
+        await invalidateUnchecked(task, await tasksOf(task.owner))
         await announce(task)
         return { complete: false, changed: [], contested: [] }
       }
@@ -1396,7 +1557,8 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       if (wanted.some(({ operation }) => operation === 'created') && input.confirmRecycleBinDelete !== true) return refuse('RECYCLE_BIN_CONFIRMATION_REQUIRED', '新建的文件将放入回收站，请先确认。')
 
       const wantedIds = new Set(wanted.map(({ fileChangeId }) => fileChangeId))
-      const changes = task.changes.filter(({ changeId }) => wantedIds.has(changeId))
+      const changes = rollbackOrder(task, wantedIds)
+      if (!changes) return refuse('FILE_NOT_ROLLBACKABLE', '原来的位置还有本次任务放入的文件，请先一起撤销相关修改。')
       // 本来就改过的，看清单以后可能又改了一次：那一版客户没有答应盖掉。
       for (const change of changes) if (await readVersion(folder, change) !== preview.seenVersions.get(change.changeId)) return expired
       const rollback: StoredRollback = {
@@ -1429,17 +1591,18 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         const change = changes.find(({ changeId }) => changeId === file.changeId)
         if (!change) continue
         try {
+          if (occupyingChange(task, change)) throw new FileChangedError()
           await applyFile(task, folder, change, file)
           file.state = 'done'
           change.status = 'rolled-back'
-          await markSuperseded(task, file, rollback.rollbackId)
+          await markSuperseded(file, rollback.rollbackId, await tasksOf(task.owner))
         } catch (error) {
           file.state = 'failed'
           rollback.failed.push(explainFailure(change, error, folder))
         }
         await save(task)
       }
-      const summary = toRecordSummary(task, rollback)
+      const summary = await recordSummary(task, rollback)
       const succeeded = new Set(summary.affectedFileChangeIds)
       for (const earlier of task.rollbacks) {
         if (earlier !== rollback) earlier.failed = earlier.failed.filter(({ fileChangeId }) => !succeeded.has(fileChangeId))
@@ -1472,7 +1635,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       if (stillWriting.has(task.taskId)) return refuse('TASK_STILL_RUNNING', stillWritingMessage)
       const rollback = task.rollbacks.find(({ rollbackId }) => rollbackId === input.rollbackRecordId)
       if (!rollback) return refuse('ROLLBACK_RECORD_NOT_FOUND', '没有找到这次撤销的记录。')
-      const before = toRecordSummary(task, rollback)
+      const before = await recordSummary(task, rollback)
       if (before.undone) return refuse('ROLLBACK_ALREADY_UNDONE', '这次撤销已经恢复。')
       const folder = openFolder(task)
       if (!before.canUndoRollback || !folder) return refuse('ROLLBACK_CANNOT_BE_UNDONE', before.undoUnavailableReason ?? '找不到原来的文件夹，无法恢复。')
@@ -1483,14 +1646,27 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         const change = task.changes.find((item) => item.changeId === changeId)
         if (change && await isUsedByRunningTask(task, change)) return refuse('TASK_STILL_RUNNING', '另一个任务正在修改其中的文件，请等待完成或停止后再恢复。')
       }
+      const seen = await restoreVersions(folder, files)
       const items = await buildItems(task)
       const customerModifiedFiles = items.filter((item) => item.modifiedByCustomerAfterRollback && files.some(({ changeId }) => changeId === item.fileChangeId))
-      if (customerModifiedFiles.some(({ fileChangeId }) => !choices.has(fileChangeId))) {
+      const confirmation = restoreChoices.get(rollback)
+      restoreChoices.delete(rollback)
+      const askAgain = customerModifiedFiles.some(({ fileChangeId }) => {
+        if (choices.get(fileChangeId) === 'skip') return false
+        if (!choices.has(fileChangeId) || !confirmation || confirmation.sessionRevision !== lease.sessionRevision || confirmation.expiresAt <= now().getTime()) return true
+        const file = files.find(({ changeId }) => changeId === fileChangeId)
+        return !file || rollbackPaths(file).some((relative) => confirmation.versions.get(fileKey(relative)) !== seen.get(fileKey(relative)))
+      })
+      if (askAgain) {
+        restoreChoices.set(rollback, { sessionRevision: lease.sessionRevision, expiresAt: now().getTime() + previewLifetimeMs, versions: seen })
         return { ok: true, data: { executed: false, requiresCustomerChoice: true, customerModifiedFiles, undoneRecord: before, snapshot: await buildSnapshot(task), customerNotice: '有文件在撤销后修改过，请先选择是否恢复。' } }
       }
       const restored: string[] = []
       const skipped: string[] = []
       const failed: TaskRollbackFailedFile[] = []
+      // 撤销时先收走了同名新文件，恢复时必须先把占位的原件移开。
+      const paths = files.flatMap((file) => rollbackPaths(file).map(fileKey))
+      if (new Set(paths).size < paths.length) files.reverse()
       for (const file of files) {
         const change = task.changes.find(({ changeId }) => changeId === file.changeId)
         if (!change) continue
@@ -1498,13 +1674,26 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
           file.state = 'kept'
           skipped.push(file.changeId)
         } else {
+          const blocker = restoreBlocker(rollback, file)
+          if (blocker) {
+            failed.push(describeFailure(change, 'other', '同名文件还在原位，未能恢复。', blocker.state !== 'kept'))
+            continue
+          }
+          file.state = 'undo-pending'
           try {
-            await undoFile(task, folder, change, file)
+            await save(task)
+          } catch (error) {
+            file.state = 'done'
+            throw error
+          }
+          try {
+            await undoFile(task, folder, change, file, seen)
             file.state = 'undone'
             change.status = 'restored-after-undo'
             restored.push(file.changeId)
-            await markSuperseded(task, file, null)
+            await markSuperseded(file, null, await tasksOf(task.owner))
           } catch (error) {
+            if (file.state === 'undo-pending') file.state = 'done'
             failed.push(explainFailure(change, error, folder))
           }
         }
@@ -1518,7 +1707,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         executed: true,
         requiresCustomerChoice: false,
         outcome: classifyOutcome(restored.length + skipped.length, rollback.undoFailed.length),
-        undoneRecord: toRecordSummary(task, rollback),
+        undoneRecord: snapshot.rollbackHistory[task.rollbacks.indexOf(rollback)],
         restoredToPreRollbackFileChangeIds: restored,
         skippedFileChangeIds: skipped,
         failedFiles: rollback.undoFailed,
