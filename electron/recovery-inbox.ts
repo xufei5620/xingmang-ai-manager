@@ -413,7 +413,7 @@ export function createRecoveryInbox(options: RecoveryInboxOptions) {
       withMediaRoot(userId, (session) => adoptMediaRoot(session, directory, acceptedMissing)),
     /** Bytes that older contents of the folders take up although the same files are there again. */
     measureOlderCopies: (userId: number): Promise<number> => withMediaRoot(userId, measureOlderCopies),
-    removeOlderCopies: (userId: number): Promise<number> => withMediaRoot(userId, removeOlderCopies),
+    removeOlderCopies: (userId: number) => withMediaRoot(userId, removeOlderCopies),
   }
 
   function captureAuthorization(userId: number) { return capture(userId).assertCurrent }

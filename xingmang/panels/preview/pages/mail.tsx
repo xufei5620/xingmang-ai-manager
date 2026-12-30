@@ -75,9 +75,15 @@ function MailPreview({ sample, context }: { sample: MailSample; context: Preview
     recharge: () => context.goTo('recharge'),
     reloadReport: () => {},
     reloadMail: () => {},
-    setDone: (mail, done) => change(mail, { done }),
+    async setDone(mail, done) {
+      change(mail, { done })
+      return { sameView: true }
+    },
     setBucket: (mail, bucket) => change(mail, { bucket: bucket ?? 'other' }),
-    setImportant: (mail, importantSender) => change(mail, { importantSender, bucket: importantSender ? 'reply' : 'other' }),
+    async setImportant(mail, importantSender) {
+      change(mail, { importantSender, bucket: importantSender ? 'reply' : 'other' })
+      return { sameView: true }
+    },
     setReminder: async (mail, on) => {
       change(mail, { reminder: on ? 'on' : 'off' })
       return { data: null }

@@ -634,6 +634,55 @@ describe('teamwork page session', () => {
     expect(f.notify).toHaveBeenCalledWith('1 个文件在撤销后修改过，已保留您的版本')
   })
 
+  it('stops when another file changes during the automatic skip and never claims a restore', async () => {
+    const record = batch('r', { affectedFileChangeIds: ['a', 'b'] })
+    const latest = rollbackState(record)
+    const undoRollback = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { executed: false, customerModifiedFiles: [{ fileChangeId: 'a' }] } })
+      .mockResolvedValueOnce({ ok: true, data: {
+        executed: false, snapshot: latest, customerModifiedFiles: [{ fileChangeId: 'a' }, { fileChangeId: 'b' }],
+        customerNotice: '有文件在撤销后修改过，请先选择是否恢复。',
+      } })
+    const f = await fixture({}, { getTaskSnapshot: async () => ({ ok: true, data: rollbackState(record) }), undoRollback })
+    f.emit(snapshot(3, { status: 'stopped' }))
+    await f.session.restore('r')
+    expect(undoRollback).toHaveBeenCalledTimes(2)
+    expect(undoRollback).toHaveBeenLastCalledWith({ taskId: 't', rollbackRecordId: 'r', customerFileChoices: [{ fileChangeId: 'a', decision: 'skip' }] })
+    expect(f.notify).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/变动.*未恢复.*重试/))
+    expect(f.notify.mock.calls[0][0]).not.toMatch(/已保留|已恢复|选择/)
+    expect(f.session.getState().rollback).toBe(latest)
+    expect(f.session.canRestore('r')).toBe(true)
+    f.stop()
+  })
+
+  it('counts kept and failed files together and limits both retry calls to retryable changes', async () => {
+    const record = batch('r', { affectedFileChangeIds: ['move', 'locked', 'blocked'] })
+    const failedFiles = [
+      { fileChangeId: 'locked', relativeLocation: 'a.txt', displayName: 'a.txt', reasonCode: 'file-in-use' as const, reasonMessage: '文件正在使用中', retryable: true },
+      { fileChangeId: 'blocked', relativeLocation: 'b.txt', displayName: 'b.txt', reasonCode: 'other' as const, reasonMessage: '请从回收站找回。', retryable: false },
+    ]
+    const after = rollbackState({ ...record, undoOutcome: 'partial-succeeded', undoFailedFiles: failedFiles, canRetryUndoFailedFiles: true })
+    const undoRollback = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { executed: false, customerModifiedFiles: [{ fileChangeId: 'move' }] } })
+      .mockResolvedValueOnce({ ok: true, data: {
+        executed: true, snapshot: after, keptFileCount: 2, skippedFileChangeIds: ['move'], restoredToPreRollbackFileChangeIds: [], failedFiles, customerNotice: '部分文件未恢复',
+      } })
+      .mockResolvedValueOnce({ ok: true, data: { executed: false, customerModifiedFiles: [{ fileChangeId: 'locked' }] } })
+      .mockResolvedValueOnce({ ok: true, data: {
+        executed: true, snapshot: after, keptFileCount: 1, skippedFileChangeIds: ['locked'], restoredToPreRollbackFileChangeIds: [], failedFiles: [failedFiles[1]], customerNotice: '部分文件未恢复',
+      } })
+    const f = await fixture({}, { getTaskSnapshot: async () => ({ ok: true, data: rollbackState(record) }), undoRollback })
+    f.emit(snapshot(3, { status: 'completed' }))
+    await f.session.restore('r')
+    await f.session.restore('r')
+    const retry = { taskId: 't', rollbackRecordId: 'r', retryFileChangeIds: ['locked'] }
+    expect(undoRollback).toHaveBeenNthCalledWith(3, retry)
+    expect(undoRollback).toHaveBeenNthCalledWith(4, { ...retry, customerFileChoices: [{ fileChangeId: 'locked', decision: 'skip' }] })
+    expect(f.notify.mock.calls[0][0]).toMatch(/2 个文件.*已保留.*2 项未能恢复/)
+    expect(f.notify.mock.calls[1][0]).toMatch(/1 个文件.*已保留.*1 项未能恢复.*b.txt.*回收站/)
+    f.stop()
+  })
+
   it('names the blocked replacement alongside a kept edit and again on the next restore', async () => {
     const record = batch('r', { affectedFileChangeIds: ['move', 'create'] })
     const failedFiles = [{ fileChangeId: 'create', relativeLocation: '资料/A.md', displayName: 'A.md', reasonCode: 'other' as const, reasonMessage: '同名文件还在原位，未能恢复。', retryable: false }]
@@ -654,6 +703,7 @@ describe('teamwork page session', () => {
       expect(notice).toContain('同名')
     }
     expect(f.notify.mock.calls[1][0]).not.toContain('已保留')
+    expect(undoRollback).toHaveBeenCalledTimes(2)
     f.stop()
   })
 

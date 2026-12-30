@@ -4,7 +4,7 @@ import type { MailReport } from '../../../core/mail-contract'
 import { mailNow, mailState, quietReport, stoppedReport, todayReport } from '../../fixtures/mail'
 import { MailReportPage } from './MailReportPage'
 import { createReplyWorkStore } from './reply-work'
-import type { MailActions } from './types'
+import type { MailActions, MailData } from './types'
 
 const nothing = () => {}
 const done = async () => ({ data: null })
@@ -12,17 +12,61 @@ const actions: MailActions = {
   connect: done, disconnect: done, openWebmail: nothing, copy: async () => true,
   setDailyTime: done, setAiFamily: nothing, setFiltered: nothing, setSenderBlocked: nothing, setKeywords: done,
   acceptAndStart: done, runNow: nothing, rerun: nothing, recharge: nothing, reloadReport: nothing, reloadMail: nothing,
-  setDone: nothing, setBucket: nothing, setImportant: nothing, setReminder: done,
+  setDone: async () => null, setBucket: nothing, setImportant: async () => null, setReminder: done,
   draftReply: async () => ({ error: '' }), translate: async () => ({ error: '' }),
 }
 const empty: MailReport = {
   ...todayReport, receivedCount: 0, items: [], filtered: { verification: 0, bank: 0, medical: 0, payroll: 0, custom: 0 },
 }
 
-function draw(report: MailReport, state = mailState): string {
-  const data = { state, now: mailNow, report, reportFailure: null, body: null, bodyFailure: null, disclosure: () => '' }
-  return renderToStaticMarkup(<MailReportPage data={data} report={report} mailId={null} actions={actions} replyWork={createReplyWorkStore()} onView={nothing} notify={nothing} />)
+function draw(report: MailReport, state = mailState, mailId: string | null = null, change: Partial<MailData> = {}): string {
+  const data = { state, now: mailNow, report, reportFailure: null, body: null, bodyFailure: null, disclosure: () => '', ...change }
+  return renderToStaticMarkup(<MailReportPage data={data} report={report} mailId={mailId} actions={actions} replyWork={createReplyWorkStore()} onView={nothing} notify={nothing} />)
 }
+
+describe('MailReportPage marks', () => {
+  it.each([null, 'o1'])('disables an ineligible sender with a visible reason before a click (%s)', (mailId) => {
+    const other = todayReport.items.find((mail) => mail.mailId === 'o1')!
+    const html = draw({ ...todayReport, items: [{ ...other, canMarkImportant: false }] }, mailState, mailId)
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>标为重要<\/button>/)
+    expect(html).toContain('>无有效发件地址<')
+    expect(html).toContain(other.subject)
+  })
+
+  it.each([null, 'o1'])('keeps eligible and legacy senders available without inspecting display names (%s)', (mailId) => {
+    const other = todayReport.items.find((mail) => mail.mailId === 'o1')!
+    for (const item of [other, { ...other, canMarkImportant: true }]) {
+      const html = draw({ ...todayReport, items: [item] }, mailState, mailId)
+      expect(html).toMatch(/<button(?![^>]*disabled)[^>]*>标为重要<\/button>/)
+      expect(html).not.toContain('无有效发件地址')
+    }
+  })
+
+  it('keeps the separate done action available when the sender cannot be marked', () => {
+    const other = todayReport.items.find((mail) => mail.mailId === 'o1')!
+    const html = draw({ ...todayReport, items: [{ ...other, needsLook: true, canMarkImportant: false }] }, mailState, 'o1')
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>标为重要<\/button>/)
+    expect(html).toMatch(/<button(?![^>]*disabled)[^>]*>标为已处理<\/button>/)
+  })
+
+  it.each([null, 'o1'])('explains the missing address in the original view (%s)', (mailId) => {
+    const message = '这封邮件没有发件地址，无法标记'
+    const html = draw(todayReport, mailState, mailId, { markFailure: { reportId: todayReport.reportId, mailId: 'o1', message } })
+    expect(html).toMatch(/role="alert"[^]*?这封邮件没有发件地址，无法标记/)
+    expect(html).toContain(mailId ? '拉坯机年末最后三天' : '其他邮件')
+  })
+
+  it.each([['chen', '标为已回复'], ['rent', '标为已处理'], ['o1', '标为重要']] as const)('disables the pending mark for %s', (mailId, label) => {
+    const html = draw(todayReport, mailState, mailId, { marking: new Set([mailId]) })
+    expect(html).toMatch(new RegExp(`<button[^>]*disabled=""[^>]*>${label}</button>`))
+  })
+
+  it('disables only the corresponding item in the other mail list', () => {
+    const html = draw(todayReport, mailState, null, { marking: new Set(['o1']) })
+    expect(html.match(/<button[^>]*disabled=""[^>]*>标为重要<\/button>/g)).toHaveLength(1)
+    expect(html).toMatch(/<button(?![^>]*disabled)[^>]*>标为重要<\/button>/)
+  })
+})
 
 describe('MailReportPage counts', () => {
   it('keeps the received count separate from skipped mail without assuming an order', () => {

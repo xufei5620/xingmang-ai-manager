@@ -10,7 +10,7 @@ const nothing = () => {}
 const done = async () => ({ data: null })
 const actions: MailActions = {
   connect: done, disconnect: done, openWebmail: nothing, copy: async () => true, setDailyTime: done, setAiFamily: nothing, setFiltered: nothing,
-  setSenderBlocked: nothing, setKeywords: done, acceptAndStart: done, runNow: nothing, rerun: nothing, recharge: nothing, reloadReport: nothing, reloadMail: nothing, setDone: nothing, setBucket: nothing, setImportant: nothing,
+  setSenderBlocked: nothing, setKeywords: done, acceptAndStart: done, runNow: nothing, rerun: nothing, recharge: nothing, reloadReport: nothing, reloadMail: nothing, setDone: async () => null, setBucket: nothing, setImportant: async () => null,
   setReminder: done, draftReply: async () => ({ error: '' }), translate: async () => ({ error: '' }),
 }
 const reportView: MailView = { screen: 'report', reportId: null, mailId: null }

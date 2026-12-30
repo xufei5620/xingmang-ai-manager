@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { StorageFolderState, StorageFoundFolder, StorageSnapshot } from '../../../core/storage-contract'
+import type { StorageCopyCleanup, StorageFolderState, StorageFoundFolder, StorageSnapshot } from '../../../core/storage-contract'
 import type { UiResult } from '../../../core/common'
 import { Button } from '../../ui/controls'
 import { readResult } from '../shared/read-result'
@@ -39,6 +39,7 @@ interface StorageFolderCardProps {
   onViewUsage?(): void
   /** 来回换文件夹留下的旧副本，太少就不提。 */
   olderCopyBytes?: number
+  cleanup?: StorageCopyCleanup
   onCleanCopies?(): void
 }
 
@@ -56,8 +57,19 @@ function FolderActions({ snapshot, pending, onChoose, onFind, onRecheck, onOpen,
   }
 }
 
+function copySpace(bytes: number): string {
+  return bytes < 1024 ** 2 ? '不到 1 MB' : formatSpace(bytes)
+}
+
+function describeCopyCleanup({ freedBytes, remaining }: StorageCopyCleanup): string {
+  if (!remaining) return freedBytes ? `已清理，释放 ${copySpace(freedBytes)}` : '没有可以清理的文件'
+  const released = freedBytes ? `已释放 ${copySpace(freedBytes)}，剩余` : '有'
+  return `${released} ${remaining.count} 个文件未能清理，请稍后重试`
+}
+
 export function StorageFolderCard(props: StorageFolderCardProps) {
-  const { snapshot, pending, failure, onAcceptChanged, onViewUsage, olderCopyBytes = 0, onCleanCopies } = props
+  const { snapshot, pending, failure, onAcceptChanged, onViewUsage, olderCopyBytes = 0, cleanup, onCleanCopies } = props
+  const remaining = cleanup?.remaining
   const { state, progress, lastMove, needsReviewWorks } = snapshot
   const { title, description } = summarizeFolder(snapshot)
   return (
@@ -75,12 +87,13 @@ export function StorageFolderCard(props: StorageFolderCardProps) {
             {onViewUsage && <Button onClick={onViewUsage}>查看用量</Button>}
           </SettingsRow>
         )}
-        {olderCopyBytes >= noticeableCopyBytes && (
-          <SettingsRow title="重复的旧副本" description={`更换文件夹时留下，约占 ${formatSpace(olderCopyBytes)}`}>
+        {(remaining || olderCopyBytes >= noticeableCopyBytes) && (
+          <SettingsRow title="重复的旧副本" description={remaining ? `尚未清理，约占 ${copySpace(remaining.bytes)}` : `更换文件夹时留下，约占 ${formatSpace(olderCopyBytes)}`}>
             <Button disabled={pending} aria-label="清理重复的旧副本" onClick={onCleanCopies}>清理</Button>
           </SettingsRow>
         )}
       </SettingsCard>
+      {cleanup && <p className="storage-outcome" role="status">{describeCopyCleanup(cleanup)}</p>}
       {state !== 'moving' && lastMove && lastMove.result !== 'failed' && <p className="storage-outcome" role="status">{lastMove.customerMessage}</p>}
       <FailureLine message={failure ?? (state !== 'moving' && lastMove?.result === 'failed' ? lastMove.customerMessage : undefined)} />
       {state === 'ready' && lastMove?.changedWorkPlaceId && <div className="storage-accept"><Button disabled={pending} onClick={onAcceptChanged}>按现在的样子搬</Button></div>}
@@ -97,7 +110,7 @@ export function StorageFolderSection({ service, isWindows, onViewUsage, onStateC
   const [choosing, setChoosing] = useState<'choose' | 'lost'>()
   const [askingLost, setAskingLost] = useState(false)
   const [found, setFound] = useState<StorageFoundFolder>()
-  const [copies, setCopies] = useState<{ bytes: number; message?: string }>({ bytes: 0 })
+  const [copies, setCopies] = useState<{ bytes: number; cleanup?: StorageCopyCleanup }>({ bytes: 0 })
   const [askingCopies, setAskingCopies] = useState(false)
   const { pending, run } = useSettingsAction()
   const ready = snapshot?.state === 'ready'
@@ -114,7 +127,7 @@ export function StorageFolderSection({ service, isWindows, onViewUsage, onStateC
       if (current && result.ok) setCopies({ bytes: result.data.bytes })
     }, () => undefined)
     return () => { current = false }
-  }, [service, ready, lastMoveAt])
+  }, [service, ready, lastMoveAt, snapshot?.sessionRevision])
 
   useEffect(() => {
     let current = true
@@ -181,6 +194,7 @@ export function StorageFolderSection({ service, isWindows, onViewUsage, onStateC
             onCancel={() => void act(() => service.cancelMove(), setSnapshot)}
             onViewUsage={onViewUsage}
             olderCopyBytes={copies.bytes}
+            cleanup={copies.cleanup}
             onCleanCopies={() => setAskingCopies(true)}
           />
         )
@@ -191,7 +205,6 @@ export function StorageFolderSection({ service, isWindows, onViewUsage, onStateC
               : <SettingsRow className="wraps" title={<span role="alert">{readFailure}</span>}><Button onClick={() => setAttempt((value) => value + 1)}>重试</Button></SettingsRow>}
           </SettingsCard>
         )}
-      {copies.message && <p className="storage-outcome" role="status">{copies.message}</p>}
       {askingCopies && (
         <SettingsSubdialog
           label="清理重复的旧副本"
@@ -205,16 +218,16 @@ export function StorageFolderSection({ service, isWindows, onViewUsage, onStateC
               <Button
                 variant="primary"
                 disabled={pending}
-                onClick={() => void act(() => service.removeOlderCopies(), ({ freedBytes }) => {
+                onClick={() => void act(() => service.removeOlderCopies(), (cleanup) => {
                   setAskingCopies(false)
-                  setCopies({ bytes: 0, message: freedBytes > 0 ? `已清理，释放 ${formatSpace(freedBytes)}` : '没有可以清理的文件' })
+                  setCopies({ bytes: cleanup.remaining?.bytes ?? 0, cleanup })
                 })}
               >{pending ? '正在清理' : '清理'}</Button>
             </>
           )}
         >
           <h2>清理重复的旧副本？</h2>
-          <p>只删除与现有作品完全相同的文件，约 {formatSpace(copies.bytes)}，删除后无法恢复。内容不同的文件会保留。</p>
+          <p>只删除与现有作品完全相同的文件，约 {copySpace(copies.bytes)}，删除后无法恢复。内容不同的文件会保留。</p>
           <FailureLine message={failure} />
         </SettingsSubdialog>
       )}

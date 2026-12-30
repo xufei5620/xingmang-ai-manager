@@ -84,6 +84,7 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
   const [trail, setTrail] = useState<readonly HelpScreen[]>([homeScreen])
   const [view, setView] = useState<HelpView>({ query: '', categoryId: null })
   const [check, setCheck] = useState(emptyCheck)
+  const resetRevision = useRef(emptyCheck.revision)
   const [services, setServices] = useState<LoadState<HelpServiceStatus>>(loading)
   const [servicesAttempt, setServicesAttempt] = useState(0)
   const [solved, setSolved] = useState<ReadonlyArray<string>>([])
@@ -103,7 +104,10 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
   useEffect(() => {
     let current = true
     function accept(next: DiagnosticsCheckState) {
-      if (current) setCheck((known) => next.revision > known.revision ? next : known)
+      if (!current) return
+      // 清空检测结果和结束修复可能紧接着到，不能等页面重新渲染才知道这一轮已失效。
+      if (next.run.status === 'idle') resetRevision.current = Math.max(resetRevision.current, next.revision)
+      setCheck((known) => next.revision > known.revision ? next : known)
     }
     const unsubscribe = diagnostics.subscribe((event) => {
       if (event.type === 'check-changed') accept(event.state)
@@ -261,6 +265,7 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
         onStart={startCheck}
         onStop={() => runHostAction(diagnostics.stopCheck())}
         onFix={fixIssue}
+        isCheckCurrent={() => check.revision > resetRevision.current}
         onUndo={(issueId) => waiter.start(diagnostics.undoFix({ issueId }))}
         onInstall={(itemId) => waiter.start(diagnostics.installOptional({ itemId }))}
         onOpenLogs={openLogs}

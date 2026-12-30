@@ -103,6 +103,12 @@ export type StorageDomainEvent =
   | { readonly type: 'storage-changed'; readonly sessionRevision: number; readonly snapshot: StorageSnapshot }
   | { readonly type: 'account-scope-reset'; readonly sessionRevision: number; readonly lease: UiAccountLease | null }
 
+export interface StorageCopyCleanup {
+  readonly freedBytes: number
+  /** 核对或删除失败时才有。大小是清理前估算的，不含确认过内容不同的文件。 */
+  readonly remaining?: { readonly count: number; readonly bytes: number }
+}
+
 export interface StorageDomainService {
   getState(): Promise<UiResult<StorageSnapshot, StorageErrorCode>>
   /** 找不到文件夹时再看一次，例如客户把它放回原处以后。 */
@@ -126,7 +132,7 @@ export interface StorageDomainService {
   /** 来回换文件夹留下的、现在的文件夹里也有的旧副本占多少。只看名字和大小，不改动。 */
   measureOlderCopies(): Promise<UiResult<{ readonly bytes: number }, StorageErrorCode>>
   /** 客户点头后调。逐个读过、内容完全相同才删旧的那份，不一样的都留着。 */
-  removeOlderCopies(): Promise<UiResult<{ readonly freedBytes: number }, StorageErrorCode>>
+  removeOlderCopies(): Promise<UiResult<StorageCopyCleanup, StorageErrorCode>>
   openFolder(): Promise<UiResult<null, StorageErrorCode>>
   subscribe(listener: (event: StorageDomainEvent) => void): UiUnsubscribe
 }

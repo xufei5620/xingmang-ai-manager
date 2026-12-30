@@ -1,9 +1,9 @@
 import type {
-  MailAppState, MailBody, MailDomainService, MailProviderId, MailRef, MailReminder, MailReport, MailSettingsChange,
+  MailAppState, MailBody, MailChange, MailDomainService, MailProviderId, MailRef, MailReminder, MailReport, MailSettingsChange,
 } from '../../../core/mail-contract'
 import { describeDay } from '../../pages/mail/mail-view'
 import { createReplyWorkStore, type ReplyWorkStore } from '../../pages/mail/reply-work'
-import type { ActionResult, MailActions, MailView } from '../../pages/mail/types'
+import type { ActionResult, MailActions, MailMarkReceipt, MailView } from '../../pages/mail/types'
 import type { ToastMessage } from '../../ui/Toast'
 import type { UiDomainApi } from '../bridge'
 import type { PageRequest } from '../page-request'
@@ -41,6 +41,8 @@ export interface MailSnapshot {
   readonly view: MailView
   readonly report: MailReport | null
   readonly reportFailure: string | null
+  readonly marking: ReadonlySet<string>
+  readonly markFailure: (MailRef & { readonly message: string }) | null
   readonly body: MailBody | null
   readonly bodyFailure: string | null
 }
@@ -108,6 +110,9 @@ export function createMailController(options: MailControllerOptions): MailContro
   let connectionFailure: string | null = null
   let reportFailure: { readonly id: string; readonly message: string } | null = null
   let bodyFailure: { readonly id: string; readonly message: string } | null = null
+  const marking = new Set<string>()
+  let marks = new AbortController()
+  let markFailure: MailSnapshot['markFailure'] = null
   /** 改设置一个接一个存，每次都带上刚存好的版本号。 */
   let saving: Promise<void> = Promise.resolve()
   let saveFailures = 0
@@ -130,6 +135,8 @@ export function createMailController(options: MailControllerOptions): MailContro
       state, stateFailure, unconfirmedSetup, connectionFailure, view: memory.view, connecting: memory.connecting,
       report,
       reportFailure: reportFailure?.id === reportId ? reportFailure?.message ?? null : null,
+      marking: new Set(marking),
+      markFailure: markFailure?.reportId === reportId ? markFailure : null,
       body: mailId !== null && report?.items.some((mail) => mail.mailId === mailId) ? bodies.get(mailId) ?? null : null,
       bodyFailure: bodyFailure?.id === mailId ? bodyFailure?.message ?? null : null,
     }
@@ -179,6 +186,10 @@ export function createMailController(options: MailControllerOptions): MailContro
   }
 
   function clearContent(): void {
+    marks.abort()
+    marks = new AbortController()
+    marking.clear()
+    markFailure = null
     // 同一编号下可能是多个邮箱的信。换一组在读记录，让旧请求既不能写回来，也不挡重读。
     reading = new Set()
     // 已写好的译文下次随正文读回来。只在跨页的请求还没结束时需要接着等。
@@ -383,6 +394,7 @@ export function createMailController(options: MailControllerOptions): MailContro
     delete memory.addressDraft
     memory.view = view
     bodyFailure = null
+    markFailure = null
     publish()
     const mailId = snapshot.body?.mailId
     if (mailId && state?.reminders.some(({ reminderId }) => reminderId === mailId)) void confirmReminder(mailId, reminders.signal)
@@ -473,11 +485,35 @@ export function createMailController(options: MailControllerOptions): MailContro
     return { reportId: moved?.reportId ?? reportId, mailId }
   }
 
-  async function changeMail(mail: MailRef, change: Parameters<MailApi['changeMail']>[0]['change']): Promise<Reply<MailReport>> {
+  async function changeMail(mail: MailRef, change: MailChange): Promise<Reply<MailReport>> {
     const batch = reading
     const result = await settle(api.changeMail({ ...locate(mail), change }))
     if (result.ok && isRunning && batch === reading) takeReport(result.data)
     return result
+  }
+
+  async function saveMark(mail: MailRef, change: Extract<MailChange, { kind: 'done' | 'important-sender' }>): Promise<MailMarkReceipt | null> {
+    if (!isRunning || marking.has(mail.mailId)) return null
+    const { view } = memory
+    const { signal } = marks
+    const target = locate(mail)
+    marking.add(mail.mailId)
+    markFailure = null
+    publish()
+    const result = await changeMail(target, change)
+    // 换人、断开后又读到同一编号，旧操作不能替新操作解锁或弹出撤销。
+    if (signal.aborted) return null
+    marking.delete(mail.mailId)
+    const sameView = memory.view === view && shownReportId() === target.reportId
+    if (!result.ok) {
+      const message = result.error.customerMessage
+      // 操作原处直接显示，不能排在其他邮件的提醒和撤销按钮后面。
+      if (sameView && (shownMailId() === target.mailId || (shownMailId() === null && change.kind === 'important-sender' && change.important))) {
+        markFailure = { ...target, message }
+      } else notify({ text: message, signal })
+    }
+    publish()
+    return result.ok ? { sameView, signal } : null
   }
 
   const actions: MailActions = {
@@ -580,9 +616,9 @@ export function createMailController(options: MailControllerOptions): MailContro
       publish()
       readMissing()
     },
-    setDone(mail, done) { void changeMail(mail, { kind: 'done', done }).then(tell) },
+    setDone: (mail, done) => saveMark(mail, { kind: 'done', done }),
     setBucket(mail, bucket) { void changeMail(mail, { kind: 'bucket', bucket }).then(tell) },
-    setImportant(mail, important) { void changeMail(mail, { kind: 'important-sender', important }).then(tell) },
+    setImportant: (mail, important) => saveMark(mail, { kind: 'important-sender', important }),
     async setReminder(mail, on) {
       const result = await changeMail(mail, { kind: 'reminder', on })
       return result.ok ? { data: null } : { error: result.error.customerMessage }

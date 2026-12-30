@@ -1,4 +1,4 @@
-import type { TaskRollbackFileItem, TaskRollbackRecordSummary, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
+import type { TaskRollbackFailedFile, TaskRollbackFileItem, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
 import type { TeamworkApproval, TeamworkApprovalChoice, TeamworkArtifactKind, TeamworkEntry as StoredEntry, TeamworkListItem, TeamworkSnapshot, TeamworkTask as StoredTask, TeamworkTaskAction } from '../../../../core/teamwork-contract'
 import type { HistoryEntry, HistoryStatus } from '../../../pages/history/history-list'
 import { findLast } from '../../../pages/conversation/find-last'
@@ -199,16 +199,25 @@ function toTask(task: StoredTask, latestByLocation: ReadonlyMap<string, TaskRoll
 type RollbackView = Pick<TaskRollbackSnapshot, 'files'> & Partial<Pick<TaskRollbackSnapshot, 'rollbackHistory' | 'taskStatus'>>
 
 /** 历史按写入顺序追加。只跳过已经恢复的记录，遇到全失败或已失效的一次，不能替客户往前找。 */
-function restorableRecord(rollback: RollbackView | null): TaskRollbackRecordSummary | undefined {
-  if (!rollback?.rollbackHistory || rollback.taskStatus === 'running') return undefined
-  const record = findLast(rollback.rollbackHistory, (item) => !item.undone)
-  return record?.canUndoRollback && record.outcome !== 'all-failed' ? record : undefined
+export function teamworkRestore(rollback: RollbackView | null) {
+  const current = findLast(rollback?.rollbackHistory ?? [], (item) => !item.undone)
+  const record = rollback?.taskStatus !== 'running' && current?.canUndoRollback && current.outcome !== 'all-failed' ? current : undefined
+  // 即使这批副本已经不可用，重开详情仍要能看到没恢复的文件和原因。
+  const failures = current?.undoFailedFiles ?? []
+  const retryFileChangeIds = record?.canRetryUndoFailedFiles ? failures.filter((file) => file.retryable).map((file) => file.fileChangeId) : []
+  return { record, failures, retryFileChangeIds }
+}
+
+export function failureName({ relativeLocation, displayName }: TaskRollbackFailedFile): string {
+  const location = relativeLocation || displayName
+  return /^(?:[a-z]:|[\\/])/i.test(location) ? location.split(/[\\/]/).at(-1) || '文件' : location || '文件'
 }
 
 /** 主程序给的快照换成画面要的样子。只换样子，不替客户定任何事。 */
 export function toTeamwork(snapshot: TeamworkSnapshot, rollback: RollbackView | null): Teamwork {
   const files = rollback?.files ?? []
-  const restore = restorableRecord(rollback)
+  const { record: restore, failures: restoreFailures, retryFileChangeIds } = teamworkRestore(rollback)
+  const retryable = new Set(retryFileChangeIds)
   const failures = rollback?.rollbackHistory?.at(-1)?.failedFiles
   const failed = snapshot.status === 'plan-failed'
   // 仅能当主 AI 的也能列清单，领子任务时才不能选。
@@ -244,7 +253,8 @@ export function toTeamwork(snapshot: TeamworkSnapshot, rollback: RollbackView | 
     primaryTaskId: snapshot.primaryTaskId ?? undefined,
     changes: files.map(toFileChange),
     restoreCount: restore && (restore.undoFailedFiles.length || restore.affectedFileChangeIds.length),
-    undoFailures: failures?.map((file) => ({ id: file.fileChangeId, name: file.relativeLocation || file.displayName, reason: file.reasonMessage })),
+    undoFailures: failures?.map((file) => ({ id: file.fileChangeId, name: failureName(file), reason: file.reasonMessage })),
+    restoreFailures: restoreFailures.map((file) => ({ id: file.fileChangeId, name: failureName(file), reason: file.reasonMessage, retryable: retryable.has(file.fileChangeId) })),
   }
 }
 
@@ -253,7 +263,7 @@ export function findArtifactLocation(snapshot: TeamworkSnapshot, taskId: string)
 }
 
 export function findRestorable(rollback: TaskRollbackSnapshot | null): string | undefined {
-  return restorableRecord(rollback)?.rollbackRecordId
+  return teamworkRestore(rollback).record?.rollbackRecordId
 }
 
 const historyStatuses: Readonly<Record<TeamworkSnapshot['status'], HistoryStatus | undefined>> = {

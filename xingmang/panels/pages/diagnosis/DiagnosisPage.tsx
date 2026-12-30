@@ -116,7 +116,9 @@ export function DiagnosisPage(props: DiagnosisPageProps) {
       for (const issue of targets) {
         setFixingId(issue.id)
         const result = await actions.run(`fix:${issue.id}`, () => props.onFix(issue.id), '修复失败，请重试或联系客服')
-        if (!result) {
+        if (!result || props.isCheckCurrent?.() === false) {
+          // 登录过期会清空问题行，错误需要单独提示，也不能再修旧清单里的下一项。
+          if (result && !result.ok) onNotify({ text: result.message })
           interrupted = true
           break
         }

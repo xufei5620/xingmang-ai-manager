@@ -28,11 +28,18 @@ import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 type Result<T> = UiResult<T, DiagnosticsErrorCode>
 
+interface ActionOutcome {
+  readonly ok: boolean
+  readonly canceled?: true
+  readonly customerMessage?: string
+}
+
 interface CheckRun {
   cancelled: boolean
 }
 
 const topicLabels: Readonly<Record<DiagnosticsSupportTopic, string>> = { problem: '遇到问题', billing: '充值与账单', suggestion: '功能建议' }
+const repairSessionChanged: ActionOutcome = { ok: false, customerMessage: '登录状态已变化，请重新检测确认' }
 const exportHistoryLimit = 20
 const progressIntervalMs = 100
 /** 先让首页检测完工具，接着用它的结果，不再起一轮。 */
@@ -225,14 +232,16 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
   }
 
   /** 先回“开始了”，做完另发结果。抛出来的原文可能带路径，只记日志，界面用自己的说法。 */
-  function startAction(event: string, work: () => Promise<{ readonly ok: boolean; readonly canceled?: true; readonly customerMessage?: string }>): Result<DiagnosticsActionStarted> {
+  function startAction(event: string, work: () => Promise<ActionOutcome>, repairOwner?: number): Result<DiagnosticsActionStarted> {
     const actionId = randomUUID()
-    void work().catch((error: unknown) => {
+    void work().catch((error: unknown): ActionOutcome => {
       runtimeLog.exception('diagnostics', event, error)
       return { ok: false }
     }).then((outcome) => {
-      changed()
-      emit({ type: 'action-settled', actionId, ...outcome })
+      if (repairOwner === undefined || repairOwner === person) changed()
+      // 复查完成和通知页面是两步。中间换了人，旧结果不能再当作当前账号的修复结果。
+      const result = repairOwner !== undefined && repairOwner !== person && !outcome.canceled ? repairSessionChanged : outcome
+      emit({ type: 'action-settled', actionId, ...result })
     })
     return ok({ actionId })
   }
@@ -252,8 +261,8 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       await systemService.installNodeRuntime(silentTarget())
       return {}
     }
+    const owner = person
     if (kind === 'clear-user-proxy') {
-      const owner = person
       return support.clearStaleProxy(async (entries) => {
         if (disposed || person !== owner) return false
         const agreed = await support.confirm(
@@ -270,6 +279,8 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
       '将删除当前 Windows 用户下单独设置的工具地址和密钥，删除后不能撤销。依赖这些设置连接其他服务的方式将失效。',
       '删除',
     )) return { canceled: true }
+    // 等待确认期间换了人，旧确认不能再用来删除设置。
+    if (owner !== person) return {}
     return support.fix(kind, onMoved)
   }
 
@@ -368,8 +379,9 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
           let move: SetAsideMove | null = null
           const applied = await applyFix(kind, (done) => { move = done })
           if (applied.canceled) return { ok: false, canceled: true }
+          if (startedBy !== person) return repairSessionChanged
           const after = await recheck(item.code, startedBy, kind === 'install-node' ? ['RUNTIME_NPM'] : [])
-          if (startedBy !== person) return { ok: true }
+          if (startedBy !== person) return repairSessionChanged
           if (applied.cleared?.length === 0 && !applied.machineRemaining) return { ok: false, customerMessage: '代理设置或连接状态已变化，本次未清除，请重新检测' }
           if (after && after.state !== 'pass' && resolveCheckFix(after) !== null) return { ok: false, customerMessage: '处理后问题仍然存在，请联系客服' }
           if (applied.machineRemaining) return { ok: false, customerMessage: '还有一份作用于整台电脑的设置，需管理员权限才能修改，请联系客服' }
@@ -382,7 +394,7 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
         } finally {
           changing = false
         }
-      })
+      }, startedBy)
     },
     async undoFix({ issueId }) {
       if (changing || currentRun) return failed('BUSY', '正在处理其他项，请稍候')

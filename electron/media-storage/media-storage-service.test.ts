@@ -98,6 +98,16 @@ function fixture(options: { defaultFolder?: boolean; base?: string } = {}) {
 }
 
 describe('media storage service', () => {
+  it('passes the unremoved copy count and size through to settings', async () => {
+    const f = fixture({ defaultFolder: true })
+    await f.host.onAccountChanged()
+    await f.recovery.images.flush(7)
+    const report = { freedBytes: 120, remaining: { count: 2, bytes: 75 } }
+    const remove = vi.spyOn(f.recovery.mediaRoots, 'removeOlderCopies').mockResolvedValue(report)
+    await expect(f.service.removeOlderCopies()).resolves.toEqual({ ok: true, data: report })
+    expect(remove).toHaveBeenCalledExactlyOnceWith(7)
+  })
+
   it('announces a committed delivery once and does not repeat it on reconnect or a later login', async () => {
     const f = fixture({ defaultFolder: true })
     const write = recoveryFiles.writeRecoveryJson

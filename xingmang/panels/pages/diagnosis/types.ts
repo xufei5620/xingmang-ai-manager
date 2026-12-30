@@ -71,6 +71,8 @@ export interface DiagnosisPageProps {
   onStop(): MaybePromise<HostActionResult>
   /** 修好并且重新查过没有问题才算成功。成功后由主程序把这一项从 issues 挪到 fixed。 */
   onFix(issueId: string): MaybePromise<HostActionResult>
+  /** 修复途中登录状态变化、原检测结果被清空时返回 false。 */
+  isCheckCurrent?(): boolean
   onUndo(issueId: string): MaybePromise<HostActionResult>
   /** 装完才返回，装的过程里进度从 optional 传进来。 */
   onInstall(itemId: string): MaybePromise<HostActionResult>

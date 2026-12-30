@@ -163,6 +163,7 @@ export interface Teamwork {
   /** 恢复只对应一次撤销，文件清单还包括其他批次的历史。 */
   restoreCount?: number
   undoFailures?: ReadonlyArray<{ id: string; name: string; reason: string }>
+  restoreFailures?: ReadonlyArray<{ id: string; name: string; reason: string; retryable: boolean }>
 }
 
 export type TeamworkTab = 'graph' | 'result' | 'files'
