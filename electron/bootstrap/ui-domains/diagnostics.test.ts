@@ -223,6 +223,58 @@ describe('diagnostics domain', () => {
     expect(await fixture.state()).toMatchObject({ issues: [], fixed: [{ id: 'node' }] })
   })
 
+  it.each([
+    ['sign-in', null, { siteId: 'xm', userId: 7, sessionRevision: 1 }],
+    ['expiry', { siteId: 'xm', userId: 7, sessionRevision: 1 }, null],
+    ['user switch', { siteId: 'xm', userId: 7, sessionRevision: 1 }, { siteId: 'xm', userId: 8, sessionRevision: 2 }],
+    ['site switch', { siteId: 'xm', userId: 7, sessionRevision: 1 }, { siteId: 'api', userId: 7, sessionRevision: 2 }],
+  ] as const)('does not confirm a fix after %s during its recheck', async (_reason, previous, lease) => {
+    let finish!: (report: DiagnosticsReport) => void
+    const fixture = createFixture({
+      runCheck: async ({ onlyCodes }) => onlyCodes ? new Promise<DiagnosticsReport>((resolve) => { finish = resolve }) : report([dotenv]),
+    }, previous)
+    await fixture.check()
+    const started = await fixture.service.fixIssue({ issueId: 'codex-dotenv' })
+    if (!started.ok) throw new Error('repair did not start')
+    await vi.waitFor(() => expect(finish).toBeDefined())
+    fixture.account.lease = lease
+    fixture.runtime.accountChanged?.({ previous, lease, userChanged: true })
+    const reset = await fixture.state()
+    expect(reset).toMatchObject({ run: { status: 'idle' }, issues: [], fixed: [], healthy: [] })
+    finish(report([item('CODEX_DOTENV')]))
+    expect(await fixture.settled()).toEqual({
+      type: 'action-settled', actionId: started.data.actionId, ok: false, customerMessage: '登录状态已变化，请重新检测确认',
+    })
+    expect(await fixture.state()).toEqual(reset)
+    expect(await fixture.service.startCheck()).toMatchObject({ ok: true })
+  })
+
+  it('continues a repair when the same customer renews their session', async () => {
+    const fixture = createFixture({ runCheck: async ({ onlyCodes }) => report(onlyCodes ? [item('CODEX_DOTENV')] : [dotenv]) })
+    await fixture.check()
+    const previous = fixture.account.lease!
+    const lease = { ...previous, sessionRevision: previous.sessionRevision + 1 }
+    await fixture.service.fixIssue({ issueId: 'codex-dotenv' })
+    fixture.account.lease = lease
+    fixture.runtime.accountChanged?.({ previous, lease, userChanged: false })
+    expect(await fixture.settled()).toMatchObject({ ok: true })
+    expect(await fixture.state()).toMatchObject({ issues: [], fixed: [{ id: 'codex-dotenv' }] })
+  })
+
+  it('checks the repair owner again before announcing a successful result', async () => {
+    const fixture = createFixture({ runCheck: async ({ onlyCodes }) => report(onlyCodes ? [item('CODEX_DOTENV')] : [dotenv]) })
+    await fixture.check()
+    fixture.service.subscribe((event) => {
+      if (event.type !== 'check-changed' || !event.state.fixed.length) return
+      const previous = fixture.account.lease
+      fixture.account.lease = null
+      fixture.runtime.accountChanged?.({ previous, lease: null, userChanged: true })
+    })
+    await fixture.service.fixIssue({ issueId: 'codex-dotenv' })
+    expect(await fixture.settled()).toMatchObject({ ok: false, customerMessage: '登录状态已变化，请重新检测确认' })
+    expect(await fixture.state()).toMatchObject({ run: { status: 'idle' }, issues: [], fixed: [], healthy: [] })
+  })
+
   it('keeps the problem when it is still there after the fix', async () => {
     const fixture = createFixture({ runCheck: async () => report([dotenv]) })
     await fixture.check()
@@ -255,6 +307,20 @@ describe('diagnostics domain', () => {
     await fixture.service.fixIssue({ issueId: 'provider-environment-override' })
     expect(await fixture.settled()).toEqual({ type: 'action-settled', actionId: expect.any(String), ok: false, canceled: true })
     expect(fixture.support.fix).not.toHaveBeenCalled()
+  })
+
+  it('does not apply a late approval to delete overrides after the account changes', async () => {
+    let approve!: (agreed: boolean) => void
+    const fixture = createFixture({ confirm: () => new Promise((resolve) => { approve = resolve }) })
+    await fixture.check()
+    await fixture.service.fixIssue({ issueId: 'provider-environment-override' })
+    const previous = fixture.account.lease
+    fixture.account.lease = null
+    fixture.runtime.accountChanged?.({ previous, lease: null, userChanged: true })
+    approve(true)
+    expect(await fixture.settled()).toMatchObject({ ok: false, customerMessage: '登录状态已变化，请重新检测确认' })
+    expect(fixture.support.fix).not.toHaveBeenCalled()
+    expect(fixture.support.runCheck).toHaveBeenCalledOnce()
   })
 
   it('asks once per proxy repair, leaves a declined issue pending and never sends addresses to the page', async () => {
@@ -486,7 +552,8 @@ describe('diagnostics domain', () => {
     for (const finish of release) finish()
     release = []
     for (const result of await Promise.all(pending)) expect(result).toMatchObject({ ok: false })
-    await fixture.settled()
+    expect(await fixture.settled()).toMatchObject({ ok: false, customerMessage: '登录状态已变化，请重新检测确认' })
+    expect(fixture.support.runCheck).toHaveBeenCalledOnce()
     expect(await fixture.state()).toMatchObject({ run: { status: 'idle' }, issues: [], fixed: [], healthy: [] })
   })
 

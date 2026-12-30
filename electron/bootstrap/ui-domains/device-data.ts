@@ -88,8 +88,9 @@ export function createDeviceDataRuntime(
         if ((await usage.inspect('downloads')).installing) throw new DeviceDataError('BUSY', '有工具正在安装，请完成后再清理')
         const results = [await usage.clean('thumbnails'), await usage.clean('downloads')]
         const freedBytes = results.reduce((total, result) => total + result.freedBytes, 0)
-        if (freedBytes === 0 && results.some(({ kept }) => kept > 0)) throw new DeviceDataError('BUSY', '文件正被占用，请稍后重试')
-        return { freedBytes }
+        const kept = results.reduce((total, result) => total + result.kept, 0)
+        if (freedBytes === 0 && kept > 0) throw new DeviceDataError('BUSY', `有 ${kept} 项未能清理，文件可能正被占用，请稍后重试`)
+        return kept > 0 ? { freedBytes, kept } : { freedBytes }
       }),
       listBackups: () => settle('list', new DeviceDataError('UNAVAILABLE', '暂时无法读取备份，请稍后重试'), async () => ({
         backups: backupStore.list(await readCurrentBackupAccountContext(hostOptions, client)).flatMap((entry): UiToolBackup[] => (

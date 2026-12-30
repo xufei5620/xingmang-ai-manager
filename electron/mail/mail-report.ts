@@ -47,6 +47,7 @@ export function buildMailItem(mail: StoredMail, reminders: readonly StoredRemind
     suspicious,
     foreignLanguage: mail.foreignLanguage,
     truncated: mail.truncated, done: mail.done, importantSender: mail.important,
+    canMarkImportant: mail.senderAddress.includes('@'),
     reminder: reminders.some(({ mailId }) => mailId === mail.mailId) ? 'on' : canRemind(mail, now) ? 'off' : 'unavailable',
   }
 }

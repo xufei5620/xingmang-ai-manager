@@ -132,6 +132,17 @@ interface Session {
   isSwitchedOff: boolean
 }
 
+interface MailEdit {
+  readonly history: StoredMailHistory
+  readonly reports: readonly StoredReport[]
+}
+
+interface MailChanges extends Partial<MailEdit> {
+  readonly profile?: StoredProfile
+  readonly reminders?: readonly StoredReminder[]
+  readonly delivered?: readonly DeliveredReminder[]
+}
+
 class MailFailure extends Error {
   constructor(readonly code: MailErrorCode, message: string, readonly options: { readonly retryable?: boolean; readonly actionHint?: UiActionHint } = {}) {
     super(message)
@@ -349,10 +360,14 @@ export function createMailService(options: MailServiceOptions): MailService {
     return next
   }
 
+  function profileForWrite(session: Session, profile: StoredProfile): StoredProfile {
+    // 读不懂的那份从这里起被盖掉。以前的汇报是哪几个邮箱的要记下来，不然下次打开会当成断开了的删掉。
+    return session.isProfileLost && !profile.former ? { ...profile, former: [...listMailboxIds([...session.reports.values()], [...session.reminders, ...session.delivered])].slice(0, 100) } : profile
+  }
+
   async function writeProfile(session: Session, profile: StoredProfile): Promise<void> {
     if (profile === session.profile) return
-    // 读不懂的那份从这里起被盖掉。以前的汇报是哪几个邮箱的要记下来，不然下次打开会当成断开了的删掉。
-    const next = session.isProfileLost && !profile.former ? { ...profile, former: [...listMailboxIds([...session.reports.values()], [...session.reminders, ...session.delivered])].slice(0, 100) } : profile
+    const next = profileForWrite(session, profile)
     await session.store.saveProfile(next)
     requireCurrent(session)
     session.profile = next
@@ -418,19 +433,75 @@ export function createMailService(options: MailServiceOptions): MailService {
     session.delivered = delivered
   }
 
+  function removeReminder(session: Session, mailId: string): MailChanges {
+    const reminders = session.reminders.filter((item) => item.mailId !== mailId)
+    const delivered = session.delivered.filter((item) => item.mailId !== mailId)
+    return {
+      ...(reminders.length !== session.reminders.length && { reminders }),
+      ...(delivered.length !== session.delivered.length && { delivered }),
+    }
+  }
+
   async function acknowledgeReminder(session: Session, mailId: string): Promise<void> {
-    const rest = session.delivered.filter((item) => item.mailId !== mailId)
-    if (rest.length === session.delivered.length) return
-    // 断电可能留下两份，先删待触发的那份，免得读完以后又弹一次。
-    if (session.reminders.some((item) => item.mailId === mailId)) await writeReminders(session, session.reminders.filter((item) => item.mailId !== mailId))
-    await writeInbox(session, rest)
+    const changes = removeReminder(session, mailId)
+    if (changes.delivered) await commitMailChanges(session, changes)
   }
 
   /** 标记和草稿先按信保存，汇报只是副本。等待模型时可能已换过汇报，甚至正在补收。 */
-  async function writeMail(session: Session, mail: StoredMail, update: (mail: StoredMail) => StoredMail, keepResult = false): Promise<void> {
+  function buildMailEdit(session: Session, mail: StoredMail, update: (mail: StoredMail) => StoredMail): MailEdit {
     const { mailId } = mail
     const latest = applyEdit(mail, session.history.edits.find((entry) => entry.mailId === mailId))
     const history = rememberEdit(session.history, update(latest), localDay(now()), connectionOf(session, mail.mailboxId))
+    const reports: StoredReport[] = []
+    for (const report of session.reports.values()) {
+      if (!report.mails.some((item) => item.mailId === mailId)) continue
+      reports.push({ ...report, mails: report.mails.map((item) => item.mailId === mailId ? update(item) : item) })
+    }
+    return { history, reports }
+  }
+
+  /** 只在 change 的同一次排队里做。全部写成才让读者看到，失败只倒序恢复这次已经写成的文件。 */
+  async function commitMailChanges(session: Session, changes: MailChanges): Promise<void> {
+    const { history, reports = [], reminders, delivered, profile } = changes
+    const { store } = session
+    const undo: Array<() => Promise<void>> = []
+    async function save<T>(previous: T, next: T, write: (value: T) => Promise<void>): Promise<void> {
+      requireCurrent(session)
+      await write(next)
+      undo.push(() => write(previous))
+    }
+    try {
+      if (history) await save(session.history, history, (value) => store.saveHistory(value))
+      for (const report of reports) await save(requireReport(session, report.reportId), report, (value) => store.saveReport(value))
+      // 断电可能留下两份，先删待触发的那份，免得读完以后又弹一次。
+      if (reminders) await save(session.reminders, reminders, (value) => store.saveReminders(value))
+      if (delivered) await save(session.delivered, delivered, (value) => store.saveReminderInbox(value))
+      // 设置可能是读不懂后重建的，最后才替换，不能把默认值当作旧文件恢复。
+      if (profile) await save(session.profile, profile, (value) => store.saveProfile(value))
+      requireCurrent(session)
+    } catch (error) {
+      let incomplete = false
+      for (const restore of undo.reverse()) {
+        requireCurrent(session)
+        try {
+          await restore()
+        } catch {
+          incomplete = true
+        }
+      }
+      if (incomplete) throw new MailStoreError('邮件修改失败，部分记录未能恢复，请重试')
+      throw error
+    }
+    if (history) session.history = history
+    for (const report of reports) session.reports.set(report.reportId, report)
+    if (reminders) session.reminders = reminders
+    if (delivered) session.delivered = delivered
+    if (profile) session.profile = profile
+  }
+
+  /** 草稿和翻译可能已经扣费，仍尽量让客户拿到结果。 */
+  async function writeMail(session: Session, mail: StoredMail, update: (mail: StoredMail) => StoredMail, keepResult = false): Promise<void> {
+    const { history, reports } = buildMailEdit(session, mail, update)
     try {
       await writeHistory(session, history)
     } catch (error) {
@@ -439,10 +510,7 @@ export function createMailService(options: MailServiceOptions): MailService {
       onError(error)
       session.history = history
     }
-    for (const report of [...session.reports.values()]) {
-      if (!report.mails.some((mail) => mail.mailId === mailId)) continue
-      await keepReport(session, { ...report, mails: report.mails.map((item) => item.mailId === mailId ? update(item) : item) })
-    }
+    for (const report of reports) await keepReport(session, report)
   }
 
   function emitMail(session: Session, mailId: string): void {
@@ -1549,37 +1617,35 @@ export function createMailService(options: MailServiceOptions): MailService {
     const { mailId, mailboxId, senderAddress } = mail
     switch (input.kind) {
       case 'done':
-        await writeMail(session, mail, (latest) => ({ ...latest, done: input.done }))
-        if (input.done && session.reminders.some((reminder) => reminder.mailId === mailId)) await writeReminders(session, session.reminders.filter((reminder) => reminder.mailId !== mailId))
-        if (input.done) await acknowledgeReminder(session, mailId)
-        return
+        return commitMailChanges(session, {
+          ...buildMailEdit(session, mail, (latest) => ({ ...latest, done: input.done })),
+          ...(input.done && removeReminder(session, mailId)),
+        })
       case 'bucket':
-        await writeMail(session, mail, (latest) => ({ ...latest, bucketOverride: input.bucket }))
-        return
+        return commitMailChanges(session, buildMailEdit(session, mail, (latest) => ({ ...latest, bucketOverride: input.bucket })))
       case 'important-sender': {
         if (!senderAddress.includes('@')) throw new MailFailure('NOT_AVAILABLE_FOR_MAIL', '这封邮件没有发件地址，无法标记')
         const others = session.profile.importantSenders.filter((address) => address !== senderAddress)
-        await writeProfile(session, { ...session.profile, importantSenders: input.important ? [...others, senderAddress].slice(-1_000) : others })
-        await writeMail(session, mail, (latest) => ({ ...latest, important: input.important }))
-        return
+        return commitMailChanges(session, {
+          ...buildMailEdit(session, mail, (latest) => ({ ...latest, important: input.important })),
+          profile: profileForWrite(session, { ...session.profile, importantSenders: input.important ? [...others, senderAddress].slice(-1_000) : others }),
+        })
       }
       case 'reminder': {
+        if (!input.on) return commitMailChanges(session, removeReminder(session, mailId))
         const others = session.reminders.filter((reminder) => reminder.mailId !== mailId)
         const dueDate = mail.conclusion?.deadline?.date
-        if (input.on) {
-          const moment = now()
-          if (!dueDate || !canRemind(mail, moment)) throw new MailFailure('NOT_AVAILABLE_FOR_MAIL', '期限不足两天或日期不明确，无法提醒')
-          // 设置成功就给到期那天留出位置。交接时断电留下的同一封信只算一次。
-          const reserved = new Set([...session.delivered, ...session.reminders].map((item) => item.mailId))
-          if (!reserved.has(mailId) && reserved.size >= MAX_REMINDERS) {
-            throw new MailFailure('NOT_AVAILABLE_FOR_MAIL', `邮件提醒已达 ${MAX_REMINDERS} 条上限，请先查看到期提醒或取消其他提醒`)
-          }
-          const today = localDay(moment)
-          const checkedOn = session.canNotifyReminders(today * DAY_MS) ? formatDay(today) : undefined
-          others.push({ mailId, mailboxId, connectionId: connectionOf(session, mailboxId), dueDate, summary: mail.conclusion?.summary ?? mail.subject, checkedOn })
+        const moment = now()
+        if (!dueDate || !canRemind(mail, moment)) throw new MailFailure('NOT_AVAILABLE_FOR_MAIL', '期限不足两天或日期不明确，无法提醒')
+        // 设置成功就给到期那天留出位置。交接时断电留下的同一封信只算一次。
+        const reserved = new Set([...session.delivered, ...session.reminders].map((item) => item.mailId))
+        if (!reserved.has(mailId) && reserved.size >= MAX_REMINDERS) {
+          throw new MailFailure('NOT_AVAILABLE_FOR_MAIL', `邮件提醒已达 ${MAX_REMINDERS} 条上限，请先查看到期提醒或取消其他提醒`)
         }
+        const today = localDay(moment)
+        const checkedOn = session.canNotifyReminders(today * DAY_MS) ? formatDay(today) : undefined
+        others.push({ mailId, mailboxId, connectionId: connectionOf(session, mailboxId), dueDate, summary: mail.conclusion?.summary ?? mail.subject, checkedOn })
         await writeReminders(session, others)
-        if (!input.on) await acknowledgeReminder(session, mailId)
       }
     }
   }

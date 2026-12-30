@@ -9,7 +9,7 @@ import { useLeaveGuard } from '../shared/unsaved-text'
 import { useUnsavedMail } from './unsaved-mail'
 import { avatarColor, avatarLetter, describeDay, draftKey, formatReceivedAt } from './mail-view'
 import { editDraft, readDraft, readyDraft, requestedDraft, savedDraftsFor, type DraftPiece, type DraftState, type ReplyWorkStore } from './reply-work'
-import type { MailActions } from './types'
+import type { MailActions, MailMarkReceipt } from './types'
 
 type DraftSource = MailReplyDraft['source']
 
@@ -20,11 +20,36 @@ interface MailReaderProps {
   reportId: string
   body: MailBody | null
   bodyFailure: string | null
+  marking: boolean
+  markFailure?: string
   now: Date
   actions: MailActions
   replyWork: ReplyWorkStore
   notify(message: ToastMessage): void
   onClose(): void
+  onImportant(): void
+}
+
+/** 读信区和“其他邮件”共用同一条确认路径，撤销沿用原信的编号。 */
+export async function confirmMailMark(save: (value: boolean) => Promise<MailMarkReceipt | null>, text: string, notify: MailReaderProps['notify'], close?: () => void): Promise<void> {
+  const saved = await save(true)
+  if (!saved || saved.signal?.aborted) return
+  if (saved.sameView) close?.()
+  notify({
+    text, actionLabel: '撤销', signal: saved.signal,
+    onAction() { if (!saved.signal?.aborted) void save(false) },
+  })
+}
+
+export function MarkImportantButton({ mail, marking, onImportant, inList }: Pick<MailReaderProps, 'mail' | 'marking' | 'onImportant'> & { inList?: boolean }) {
+  const reason = mail.canMarkImportant === false ? '无有效发件地址' : undefined
+  return (
+    <>
+      {reason && inList && <em className="unclear">{reason}</em>}
+      <Button variant={inList ? 'quiet' : 'plain'} disabled={marking || !!reason} aria-description={reason} onClick={onImportant}>标为重要</Button>
+      {reason && !inList && <small>{reason}</small>}
+    </>
+  )
 }
 
 function markRange(text: string, range: { start: number; end: number } | null, warning = false): ReactNode {
@@ -191,7 +216,7 @@ function ReplyArea({ mail, mailboxLabel, mailRef, replyDrafts, actions, replyWor
   )
 }
 
-export function MailReader({ mail, mailboxLabel, reportId, body, bodyFailure, now, actions, replyWork, notify, onClose }: MailReaderProps) {
+export function MailReader({ mail, mailboxLabel, reportId, body, bodyFailure, marking, markFailure, now, actions, replyWork, notify, onClose, onImportant }: MailReaderProps) {
   const leave = useLeaveGuard()
   const mailRef: MailRef = { reportId, mailId: mail.mailId }
   const panel = useRef<HTMLElement>(null)
@@ -220,11 +245,8 @@ export function MailReader({ mail, mailboxLabel, reportId, body, bodyFailure, no
   }
 
   function finish() {
-    actions.setDone(mailRef, !mail.done)
-    if (!mail.done) {
-      onClose()
-      notify({ text: '已标记', actionLabel: '撤销', onAction: () => actions.setDone(mailRef, false) })
-    }
+    if (mail.done) void actions.setDone(mailRef, false)
+    else void confirmMailMark((done) => actions.setDone(mailRef, done), '已标记', notify, onClose)
   }
 
   async function toggleReminder() {
@@ -236,12 +258,6 @@ export function MailReader({ mail, mailboxLabel, reportId, body, bodyFailure, no
       eve.setUTCDate(eve.getUTCDate() - 1)
       notify({ text: `将于 ${describeDay(eve.toISOString().slice(0, 10)).monthDay}提醒` })
     } else notify({ text: '已取消提醒' })
-  }
-
-  function markImportant() {
-    actions.setImportant(mailRef, true)
-    onClose()
-    notify({ text: `已将“${mail.senderName}”设为重要发件人`, actionLabel: '撤销', onAction: () => actions.setImportant(mailRef, false) })
   }
 
   const reminder = mail.reminder !== 'unavailable' && !mail.done && <Button small={mail.bucket === 'reply'} variant={mail.bucket === 'reply' ? 'quiet' : 'plain'} onClick={() => void toggleReminder()}><Icon name="bell" size={16} />{mail.reminder === 'on' ? '已设置提醒' : '提前一天提醒'}</Button>
@@ -283,14 +299,15 @@ export function MailReader({ mail, mailboxLabel, reportId, body, bodyFailure, no
           </div>
         </ScrollArea>
       </div>
+      {markFailure && <div className="mail-notice failed" role="alert"><span>{markFailure}</span></div>}
       {mail.bucket === 'reply' && !mail.done && !mail.suspicious
-        ? <ReplyArea mail={mail} mailboxLabel={mailboxLabel} mailRef={mailRef} replyDrafts={body?.replyDrafts} actions={actions} replyWork={replyWork} notify={notify} marks={<>{reminder}<Button small variant="quiet" onClick={() => leave(finish)}>标为已回复</Button></>} />
+        ? <ReplyArea mail={mail} mailboxLabel={mailboxLabel} mailRef={mailRef} replyDrafts={body?.replyDrafts} actions={actions} replyWork={replyWork} notify={notify} marks={<>{reminder}<Button small variant="quiet" disabled={marking} onClick={() => leave(finish)}>标为已回复</Button></>} />
         : mail.bucket === 'other' ? !mail.suspicious && (
           <div className="mail-reader-foot row">
-            <Button onClick={markImportant}>标为重要</Button>
-            {mail.needsLook && <Button variant="quiet" onClick={finish}>{mail.done ? '取消标记' : '标为已处理'}</Button>}
+            <MarkImportantButton mail={mail} marking={marking} onImportant={onImportant} />
+            {mail.needsLook && <Button variant="quiet" disabled={marking} onClick={finish}>{mail.done ? '取消标记' : '标为已处理'}</Button>}
           </div>
-        ) : <div className="mail-reader-foot row">{reminder}<Button variant="quiet" onClick={finish}>{mail.done ? '取消标记' : '标为已处理'}</Button></div>}
+        ) : <div className="mail-reader-foot row">{reminder}<Button variant="quiet" disabled={marking} onClick={finish}>{mail.done ? '取消标记' : '标为已处理'}</Button></div>}
     </section>
   )
 }

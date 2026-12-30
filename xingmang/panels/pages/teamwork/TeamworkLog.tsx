@@ -102,6 +102,8 @@ export function RequestCard({ request, provider, onRespond }: { request: Teamwor
 
 export function ChangeActions({ teamwork, onUndo, onRestore, onSaveAsBot }: Pick<LogActions, 'onUndo' | 'onRestore' | 'onSaveAsBot'> & { teamwork: Teamwork }) {
   const undone = onRestore ? describeUndone(teamwork.changes, teamwork.restoreCount) : null
+  const restoreFailures = teamwork.restoreFailures ?? []
+  const retryCount = restoreFailures.filter((file) => file.retryable).length
   const save = undone === null ? onSaveAsBot : undefined
   const undo = teamwork.changes.some((change) => !change.undone) ? onUndo : undefined
   return (
@@ -112,7 +114,13 @@ export function ChangeActions({ teamwork, onUndo, onRestore, onSaveAsBot }: Pick
           <ul>{teamwork.undoFailures.map(({ id, name, reason }) => <li key={id}><bdi>{name}</bdi>　{reason}</li>)}</ul>
         </section>
       )}
-      {undone !== null && <div className="teamwork-undone"><Icon name="undo-2" size={17} /><span className="teamwork-fill">{undone}</span><Button onClick={onRestore}>恢复</Button></div>}
+      {restoreFailures.length > 0 ? (
+        <section className="teamwork-request error teamwork-undo-failures" role="status">
+          <b>以下文件未能恢复</b>
+          <ul>{restoreFailures.map(({ id, name, reason, retryable }) => <li key={id}><bdi>{name}</bdi>　{reason}{retryable && onRestore && '（可重试）'}</li>)}</ul>
+          {onRestore && retryCount > 0 && <footer><Button onClick={onRestore}>重试恢复 {retryCount} 项</Button></footer>}
+        </section>
+      ) : undone !== null && <div className="teamwork-undone"><Icon name="undo-2" size={17} /><span className="teamwork-fill">{undone}</span><Button onClick={onRestore}>恢复</Button></div>}
       {(save || undo) && (
         <div className="teamwork-summary-actions">
           {save && <Button variant="primary" onClick={save}><Icon name="calendar-sync" size={16} />设为 Bot</Button>}
