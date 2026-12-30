@@ -2,7 +2,7 @@
 // 存档作业只接受两个站的 Windows 和 Mac 成品。对象名从版本和架构推导，
 // 不从出包目录枚举，根清单和放量文件没有写入口。
 const { spawnSync } = require('node:child_process')
-const { createHash } = require('node:crypto')
+const { createHash, randomUUID } = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 const { ARCHITECTURES, PRODUCT_PREFIX, releaseArtifactNames, developerIdArtifactNames } = require('./macos-artifact-names.cjs')
@@ -141,6 +141,13 @@ async function archiveRelease({ directory, version, pinnedKeys, env, run = spawn
       throw new Error(`不能读取 ${item.key}，无法确认是否已存档`)
     }
     await compare(item)
+    if (item.digest) {
+      const id = JSON.parse(read.stdout || '{}').Metadata?.['object-id']
+      if (typeof id !== 'string' || !/^[\w-]{1,128}$/.test(id) || (item.id && id !== item.id)) {
+        throw new Error(`${item.key} 归档对象身份缺失或与写入时不符`)
+      }
+      item.id = id
+    }
     return true
   }
 
@@ -153,10 +160,13 @@ async function archiveRelease({ directory, version, pinnedKeys, env, run = spawn
     for (const item of [...packages, ...manifests]) {
       if (missing.has(item)) {
         const args = ['--if-none-match', '*', '--body', item.file, '--content-type', item.type]
-        if (item.type === 'text/yaml') args.push('--cache-control', 'no-cache')
+        if (item.digest) {
+          item.id = randomUUID()
+          args.push('--cache-control', 'no-cache', '--metadata', 'object-id=' + item.id)
+        }
         const write = storage('put-object', item, args)
         // 冲突或结果未知，只回读，不退回普通覆盖写。
-        if (write.status !== 0 && !await exists(item)) throw new Error(`未能存档 ${item.key}`)
+        if ((item.digest || write.status !== 0) && !await exists(item)) throw new Error(`未能存档 ${item.key}`)
       }
       const read = run('curl', ['--fail', '--silent', '--show-error', '--proto', '=https',
         '--max-time', '900', '--max-filesize', String(item.size), '--output', copy,
@@ -171,6 +181,9 @@ async function archiveRelease({ directory, version, pinnedKeys, env, run = spawn
   for (const item of manifests) {
     lines.push(`- ${item.url} · ${item.size} 字节 · ${item.digestKey}=${item.digest}`)
   }
+  // 后续发布用这次获批作业的原件核对，不能把桶里现有的内容当作批准依据。
+  const evidence = Object.fromEntries(manifests.map(item => [item.key, { id: item.id, sha256: item.digest }]))
+  lines.push('', '将下列等号右侧原文保留在 release 环境的同名变量中。', '', '```', 'ROLLBACK_ARCHIVES=' + JSON.stringify(evidence), '```')
   lines.push('', '安装包和差分文件', '')
   for (const item of packages) lines.push(`- ${item.url} · ${item.size} 字节 · SHA-512 \`${item.sha512}\``)
   return lines.join('\n') + '\n'

@@ -2910,6 +2910,7 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
   let concurrent
   let stale
   let storageCalls = 0
+  const archiveIds = new Map()
   function run(command, args) {
     storageCalls++
     const value = flag => args[args.indexOf(flag) + 1]
@@ -2926,7 +2927,7 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
       if (readError === key) return { status: 1, stderr: 'AccessDenied' }
       if (!bucket.has(key)) return { status: 1, stderr: 'An error occurred (NoSuchKey) when calling the GetObject operation' }
       fs.writeFileSync(args.at(-1), bucket.get(key))
-      return { status: 0 }
+      return { status: 0, stdout: JSON.stringify({ Metadata: { 'object-id': archiveIds.get(key) } }) }
     }
     assert.equal(args[1], 'put-object')
     assert.equal(value('--if-none-match'), '*')
@@ -2936,6 +2937,12 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
       return { status: 1, stderr: 'PreconditionFailed' }
     }
     writes.push(key)
+    if (key.endsWith('.yml')) {
+      assert.ok(args.includes('--metadata'), 'frozen manifests must carry the object identity in the conditional PUT')
+      const id = value('--metadata').match(/^object-id=([\w-]+)$/)?.[1]
+      assert.ok(id && ![...archiveIds.values()].includes(id))
+      archiveIds.set(key, id)
+    }
     bucket.set(key, fs.readFileSync(value('--body')))
     return { status: key === lostResponse ? 1 : 0 }
   }
@@ -2992,6 +2999,10 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
   const officialKeys = fs.readdirSync(official).map(name => name === signedMac.name ? signedMac.key : signedMac.prefix + '/' + name)
   assert.deepEqual(writes.filter(key => key.includes('/developer-id/')).sort(), officialKeys.sort())
   assert.ok(summary.includes('xm_developer_id_sha256=' + approved))
+  const evidence = JSON.parse(summary.match(/^ROLLBACK_ARCHIVES=(.+)$/m)[1])
+  for (const { key, signed } of manifests) {
+    assert.deepEqual(evidence[key], { id: archiveIds.get(key), sha256: createHash('sha256').update(signed).digest('hex') })
+  }
   assert.deepEqual(downloads.sort(), [...writes].sort())
   for (const [key, value] of bucket) {
     if (!writes.includes(key)) assert.equal(value, 'live', key)
@@ -3023,6 +3034,11 @@ test('archive-only freezes both signed feeds and their versioned downloads for r
   writes.length = 0
   await archive()
   assert.deepEqual(writes, [])
+  const originalId = archiveIds.get(signedMac.key)
+  archiveIds.delete(signedMac.key)
+  await assert.rejects(archive(), /对象身份/)
+  assert.deepEqual(writes, [])
+  archiveIds.set(signedMac.key, originalId)
   // 正式版和自签版的 DMG 同名。补正式版时，只取它自己的那一份。
   const damaged = signedMac.prefix + '/' + path.basename(intelDmg)
   bucket.delete(damaged)
