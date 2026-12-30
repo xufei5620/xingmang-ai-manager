@@ -172,7 +172,7 @@ describe('storage usage in the 1.0 settings', () => {
     }))
     write(path.join(other, 'assets/personal.png'), 'unregistered')
     await expect(service.getStorageUsage()).resolves.toEqual(before)
-    const freed = await media.manager.mediaRoots.removeOlderCopies(7)
+    const { freedBytes: freed } = await media.manager.mediaRoots.removeOlderCopies(7)
     expect(freed).toBeGreaterThan(0)
     await expect(service.getStorageUsage()).resolves.toMatchObject({ data: { parts: [
       { part: 'works', bytes: bytes - freed }, { part: 'conversations' }, { bytes: 10 },
