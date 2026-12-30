@@ -2890,6 +2890,8 @@ export default function register({ check, open, visit }) {
     await page.getByTitle('切换账号').click()
     const switcher = page.getByRole('menu', { name: '切换账号' })
     await switcher.getByRole('menuitemradio', { name: /小林/ }).waitFor()
+    // 侧栏收起有一小段动画，慢机器上量到半路的宽度就对不上。
+    await sidebar.evaluate(element => Promise.all(element.getAnimations().map(({ finished }) => finished.catch(() => undefined))))
     const right = await sidebar.evaluate(element => element.getBoundingClientRect().right)
     const left = await switcher.evaluate(element => element.getBoundingClientRect().left)
     assert.ok(left >= right, `switcher starts at ${left}, sidebar ends at ${right}`)
