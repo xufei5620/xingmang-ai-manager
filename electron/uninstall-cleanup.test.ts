@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readMainWiringSource } from './bootstrap/main-source.test-support'
 import { accelerationProxyJournalPath } from './acceleration-development-host'
 import { windowsAppUserModelId } from './login-launch'
+import { createMailStore } from './mail/mail-store'
 import { providerBaseUrls } from './catalog'
 import { inspectManagedCliHookTargets, inspectProviderConfig, providerConfigPaths, saveProviderConfig } from './config-files'
 import { readRemovedCliHooks, removedCliHooksRecordPath } from './removed-cli-hooks'
@@ -62,6 +63,8 @@ function writeRecord(root: string, name: string, data = 'fixture'): string {
   fs.writeFileSync(file, data)
   return file
 }
+
+const encryptedReport = Buffer.from('v10' + 'simulated ciphertext').toString('base64')
 
 function cleanupFixture() {
   const profile = temporaryDataDirectory()
@@ -497,9 +500,10 @@ describe('uninstall cleanup', () => {
     for (const realm of ['xm-account', 'api-account']) {
       for (const user of ['user-7', 'user-18']) {
         const mail = `mail-digest/v1/${realm}/${user}`
-        for (const file of ['profile.dat', 'history.dat', 'history-recovery.dat', 'history-recovery-7.dat', 'reminders.dat', 'reports/report-001.dat']) {
+        for (const file of ['profile.dat', 'history.dat', 'history-recovery.dat', 'history-recovery-7.dat', 'reminders.dat', 'reminder-inbox.dat']) {
           erase.push(writeRecord(profile, `${mail}/${file}`))
         }
+        erase.push(writeRecord(profile, `${mail}/reports/report-001.dat`, encryptedReport))
         erase.push(writeRecord(profile, `harness-accounts/v1/${realm}/${user}/account.dat`))
       }
     }
@@ -539,6 +543,75 @@ describe('uninstall cleanup', () => {
     }
     expect(fs.readFileSync(skill, 'utf8')).toBe('fixture')
     expect(fs.readFileSync(other, 'utf8')).toBe('personal')
+  })
+
+  it('clears an old drawing skill without a manifest and keeps the settings a customer added', async () => {
+    const { home, run } = cleanupFixture()
+    // 0.1.30 真发出去的那份。
+    const shipped = fs.readFileSync(path.join(__dirname, 'test-fixtures/xingmang-ai-skill-history/2026-09-03/SKILL.md'), 'utf8')
+    writeRecord(home, '.codex/skills/星芒AI/SKILL.md', shipped)
+    const login = { keyId: 7, keyName: 'images', apiKey: 'sk-fixture-image', codexKeyId: 8, codexKeyName: 'codex', codexApiKey: 'sk-fixture-codex' }
+    const own = { group: 'custom', model: 'gpt-image-2', output: { folder: '我的图', size: 2048 }, note: '自己写的' }
+    // 早期配置不写地址，只能靠技能文件认出来；另一份是历史站的线路。
+    const early = writeRecord(home, '.codex/skills/星芒AI/config.json', JSON.stringify({ ...login, ...own }))
+    const history = writeRecord(home, '.gemini/skills/星芒AI/config.json', JSON.stringify({ baseUrl: 'https://api-direct.solov.cc', ...own, ...login }))
+    expect(await run(true)).toBe(0)
+    expect(JSON.parse(fs.readFileSync(early, 'utf8'))).toEqual(own)
+    expect(JSON.parse(fs.readFileSync(history, 'utf8'))).toEqual({ baseUrl: 'https://api-direct.solov.cc', ...own })
+  })
+
+  it('never rewrites personal settings that only share the folder name', async () => {
+    const { home, run } = cleanupFixture()
+    const kept = [
+      writeRecord(home, '.codex/skills/星芒AI/config.json', '{ "theme": "dark",  "size": 3 }'),
+      writeRecord(home, '.claude/skills/星芒AI/config.json', JSON.stringify({ baseUrl: 'https://images.example.com', apiKey: 'personal' })),
+      writeRecord(home, '.agents/skills/images/config.json', JSON.stringify({ apiKey: 'personal' })),
+    ]
+    writeRecord(home, '.grok/skills/images/.xingmang-managed.json', '{"version":1,"files":{}}')
+    kept.push(writeRecord(home, '.grok/skills/images/config.json', JSON.stringify({ baseUrl: 'https://xm.solov.cc', group: 'custom', model: 'gpt-image-2' })))
+    const before = kept.map((file) => fs.readFileSync(file))
+    expect(await run(true)).toBe(0)
+    expect(kept.map((file) => fs.readFileSync(file))).toEqual(before)
+  })
+
+  it.each([
+    ['a sign-in without an address or our skill files', '{ "apiKey": "unknown-owner" }'],
+    ['a numbered key on an unknown address', JSON.stringify({ baseUrl: 'https://images.example.com', keyId: 7, apiKey: 'unknown-owner' })],
+    ['damaged settings', '{ "apiKey": "unknown-owner"'],
+    ['settings in another format', '["unknown-owner"]'],
+  ])('keeps %s and says the records remain', async (_name, content) => {
+    const { profile, home, run } = cleanupFixture()
+    const file = writeRecord(home, '.codex/skills/星芒AI/config.json', content)
+    const saved = writeRecord(profile, 'account-session.dat')
+    expect(await run(true)).toBe(codes.loginRecordsRemain)
+    expect(fs.readFileSync(file, 'utf8')).toBe(content)
+    expect(fs.existsSync(saved)).toBe(false)
+  })
+
+  it('removes only the reports the mail digest stored and leaves other files byte-for-byte intact', async () => {
+    const { profile, run } = cleanupFixture()
+    const storage = {
+      isEncryptionAvailable: () => true,
+      encryptString: (text: string) => Buffer.concat([Buffer.from('v10'), Buffer.from(text).reverse()]),
+      decryptString: (data: Buffer) => Buffer.from(data.subarray(3)).reverse().toString(),
+    }
+    const store = createMailStore({ userDataDirectory: profile, owner: { realmId: 'xm-account', userId: '7' }, storage, isCurrent: () => true })
+    await store.saveReport({
+      reportId: 'report-new-1', date: '2026-12-30', createdAt: '2026-12-30T00:00:00.000Z', status: 'ready', mails: [], filtered: [],
+      skipped: {}, failedMailboxIds: [], lateGeneratedAt: null, aiFamily: 'deepseek',
+    })
+    const reports = path.join(profile, 'mail-digest/v1/xm-account/user-7/reports')
+    writeRecord(reports, 'report-old-1.dat', encryptedReport)
+    expect(fs.readdirSync(reports).sort()).toEqual(['report-new-1.dat', 'report-old-1.dat'])
+    // 名字跟汇报编号一个样，里面不是星芒写的。
+    const personal = {
+      'holiday-photos.dat': 'personal notes', '20261230-backup.dat': Buffer.from('v1 personal backup').toString('base64'),
+      'budget-2026.dat': `${encryptedReport}\npersonal line`, 'empty-file.dat': '',
+    }
+    const files = Object.entries(personal).map(([name, content]) => writeRecord(reports, name, content))
+    expect(await run(true)).toBe(0)
+    expect(fs.readdirSync(reports).sort()).toEqual(Object.keys(personal).sort())
+    expect(files.map((file) => fs.readFileSync(file, 'utf8'))).toEqual(Object.values(personal))
   })
 
   it('reports a blocked drawing skill without suppressing the other cleanups', async () => {

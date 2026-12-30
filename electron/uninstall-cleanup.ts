@@ -12,17 +12,18 @@ import { inspectManagedCliHookParts, providerConfigPaths, removeManagedCliHooks 
 import { trustedCommandEnvironment } from './command-runner'
 import { windowsAppUserModelId } from './login-launch'
 import { isMailRecordId } from './mail/mail-records'
+import { MAX_REPORT_BYTES } from './mail/mail-store'
 import { removeWindowsLoginItem } from './platform/system-service'
 import { createWindowsSystemProxy } from './platform/windows-system-proxy'
 import { accountRealms, requireRealmUserId } from './realm-account'
 import { configureRelocatedFolderAccess } from './relocated-folders'
 import { rememberRemovedCliHooks, type RemovedCliHooks } from './removed-cli-hooks'
-import { assertNoReparseComponents, removeSafeDataFile } from './safe-local-data'
+import { assertNoReparseComponents, readSafeUtf8File, removeSafeDataFile } from './safe-local-data'
 import { uninstallClearLoginArgument } from './uninstall-cleanup-entry'
 import { buildPowerShellModuleImportStatement } from './powershell-module-imports'
 import { resolveWindowsPowerShellExecutable } from './windows-elevation'
 import { resolveWindowsMachinePaths } from './windows-machine-paths'
-import { clearXingmangAiSkillSecrets } from './xingmang-ai-skill'
+import { removeInstalledXingmangAiSkillLogin } from './xingmang-ai-skill'
 
 const execFileAsync = promisify(execFile)
 
@@ -222,6 +223,15 @@ function runningMacProfile(dataDirectory: string): UninstallProfile | undefined 
   }
 }
 
+/**
+ * 编号当文件名谁都能起，内容才说明是星芒存的汇报：mail-store.ts 只写系统加密后的 base64 正文，
+ * 加密正文以 v 加两位数字开头（Chromium 的 OSCrypt）。对不上的是客户自己放的文件，不动。
+ */
+async function isMailReportFile(file: string, label: string): Promise<boolean> {
+  const content = await readSafeUtf8File(file, label, MAX_REPORT_BYTES)
+  return content !== null && /^[A-Za-z0-9+/]+={0,2}$/.test(content) && /^v\d\d$/.test(Buffer.from(content.slice(0, 4), 'base64').toString('latin1'))
+}
+
 async function clearAccountArchives(
   dataDirectory: string,
   profile: UninstallProfile | undefined,
@@ -260,13 +270,17 @@ async function clearAccountArchives(
           continue
         }
         for (const name of entries(directory, label)) {
-          if (/^(?:profile|reminders|history(?:-recovery(?:-[2-7])?)?)\.dat$/.test(name)) {
+          if (/^(?:profile|reminders|reminder-inbox|history(?:-recovery(?:-[2-7])?)?)\.dat$/.test(name)) {
             await remove(path.join(directory, name), label)
           }
         }
         const reports = path.join(directory, 'reports')
         for (const name of entries(reports, label)) {
-          if (name.endsWith('.dat') && isMailRecordId(name.slice(0, -4))) await remove(path.join(reports, name), label)
+          if (!name.endsWith('.dat') || !isMailRecordId(name.slice(0, -4))) continue
+          const file = path.join(reports, name)
+          try {
+            if (await isMailReportFile(file, label)) await remove(file, label)
+          } catch { failed(label) }
         }
       }
     }
@@ -282,7 +296,7 @@ async function clearAccountArchives(
     if (!await removeOwnedTree(directory, 0, invoiceTree)) failed(invoiceTree.label)
   }
   if (profile) {
-    try { await clearXingmangAiSkillSecrets(profile.home, { requireComplete: true }) } catch { failed('内置画图技能') }
+    try { await removeInstalledXingmangAiSkillLogin(profile.home) } catch { failed('内置画图技能') }
   }
   return cleared
 }

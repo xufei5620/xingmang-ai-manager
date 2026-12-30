@@ -2020,8 +2020,6 @@ export async function restoreSwitchedImageSkill(options: {
 export interface ClearXingmangAiSkillSecretsOptions {
   /** 排到队头真正动文件前再确认一次：切走或退出后若已经登上了新的星芒账号，不顶掉新账号的密钥。 */
   shouldClear?: () => boolean
-  /** 卸载后没有下一次登录来补清理，不能把读不到、写不回当成已经清空。 */
-  requireComplete?: boolean
 }
 
 export async function clearXingmangAiSkillSecrets(
@@ -2030,33 +2028,76 @@ export async function clearXingmangAiSkillSecrets(
 ): Promise<number> {
   return serializeSkillDirectoryWork(async () => {
     if (options.shouldClear && !options.shouldClear()) return 0
-    return clearXingmangAiSkillSecretsInDirectories(userHome, options.requireComplete)
+    return clearXingmangAiSkillSecretsInDirectories(userHome)
   })
 }
 
-async function clearXingmangAiSkillSecretsInDirectories(userHome: string, requireComplete = false): Promise<number> {
-  // 登录时的发现逻辑会跳过看不清的目录。卸载要逐个核对固定位置，包括改名前留下的旧副本。
-  const directories = requireComplete ? [
-    ...XINGMANG_AI_USER_SKILL_ROOTS.flatMap((segments) => [
-      path.join(userHome, ...segments, XINGMANG_AI_SKILL_DIRECTORY),
-      path.join(userHome, ...segments, XINGMANG_AI_LEGACY_SKILL_DIRECTORY),
-    ]),
-    ...earlyXingmangAiSkillDirectories(userHome),
-  ] : skillDirectoriesForConfig(userHome)
+const SKILL_LOGIN_FIELDS = ['apiKey', 'keyId', 'keyName', 'codexApiKey', 'codexKeyId', 'codexKeyName'] as const
+
+/**
+ * 卸载时清掉画图技能里的登录信息。卸载后没有下一次登录来补，读不到、认不准、写不回的都要说出来，所以跟退出登录
+ * 那条分开：固定位置逐个核对（包括改名前留下的旧副本），只拿掉登录用的那几项，客户自己加的设置原样留着。
+ */
+export async function removeInstalledXingmangAiSkillLogin(userHome: string): Promise<void> {
+  await serializeSkillDirectoryWork(async () => {
+    let complete = true
+    for (const directory of new Set([
+      ...XINGMANG_AI_USER_SKILL_ROOTS.flatMap((segments) => [XINGMANG_AI_SKILL_DIRECTORY, XINGMANG_AI_LEGACY_SKILL_DIRECTORY]
+        .map((name) => path.join(path.resolve(userHome), ...segments, name))),
+      ...earlyXingmangAiSkillDirectories(userHome),
+    ])) {
+      try {
+        if (!await removeSkillLoginInDirectory(directory)) complete = false
+      } catch {
+        complete = false
+      }
+    }
+    if (!complete) throw new Error('内置画图技能的登录记录未全部清除')
+  })
+}
+
+/** false 是里面还有登录信息，但说不准是不是星芒写的，没有动。 */
+async function removeSkillLoginInDirectory(directory: string): Promise<boolean> {
+  const manifest = await readSafeUtf8File(path.join(directory, XINGMANG_AI_MANAGED_MANIFEST_FILE), '星芒AI Skill 清单', 16 * 1024)
+  // images 是个常见的名字，没有清单就是客户自己的技能。
+  if (manifest === null && path.basename(directory) === XINGMANG_AI_SKILL_DIRECTORY) return true
+  const filePath = path.join(directory, XINGMANG_AI_CONFIG_FILE)
+  const raw = await readSafeUtf8File(filePath, '星芒AI Skill 配置', MAX_SKILL_CONFIG_BYTES)
+  if (raw === null) return true
+  const record: unknown = JSON.parse(raw)
+  if (!isRecord(record)) return false
+  if (!record.apiKey && !record.codexApiKey) return true
+  const { baseUrl } = record
+  if (typeof baseUrl === 'string' && baseUrl.trim()) {
+    const ours = (['solov', 'solov-api'] as const).some((siteId) => relaySiteEndpointIdForBaseUrl(siteId, 'claude', baseUrl.trim()) !== null)
+    // 连的是别家：没有星芒的密钥编号，就是客户自己填的，不归这次清理。
+    if (!ours) return !record.keyId && !record.codexKeyId
+  } else if (parseManagedManifest(manifest) === null && !await isShippedSkillDirectory(directory)) {
+    // 早期配置不写地址，这时只有技能文件本身能说明是星芒装的。
+    return false
+  }
+  const next = Object.fromEntries(Object.entries(record).filter(([name]) => !SKILL_LOGIN_FIELDS.some((field) => field === name)))
+  await writeAtomicSafeUtf8File(filePath, `${JSON.stringify(next, null, 2)}\n`, '星芒AI Skill 配置', {
+    beforeReplace() {
+      if (readSafeUtf8FileSync(filePath, '星芒AI Skill 配置', MAX_SKILL_CONFIG_BYTES) !== raw) throw new Error('星芒AI Skill 配置刚刚变过')
+    },
+  })
+  return true
+}
+
+async function isShippedSkillDirectory(directory: string): Promise<boolean> {
+  const content = await readSafeUtf8File(path.join(directory, 'SKILL.md'), '星芒AI Skill 文件', MAX_STALE_SKILL_FILE_BYTES)
+  return content !== null && isShippedSkillFile(managedFileKey('SKILL.md'), content)
+}
+
+async function clearXingmangAiSkillSecretsInDirectories(userHome: string): Promise<number> {
   let cleared = 0
-  let incomplete = false
-  for (const directory of directories) {
+  for (const directory of skillDirectoriesForConfig(userHome)) {
     const filePath = path.join(directory, XINGMANG_AI_CONFIG_FILE)
     let raw: string | null | undefined
     try {
-      if (requireComplete && path.basename(directory) === XINGMANG_AI_SKILL_DIRECTORY
-        && !assertSafeDataFile(path.join(directory, XINGMANG_AI_MANAGED_MANIFEST_FILE), '星芒AI Skill 清单')) continue
       raw = await readSafeUtf8File(filePath, '星芒AI Skill 配置', MAX_SKILL_CONFIG_BYTES)
     } catch {
-      if (requireComplete) {
-        incomplete = true
-        continue
-      }
       raw = undefined
     }
     if (raw === null) continue
@@ -2080,9 +2121,7 @@ async function clearXingmangAiSkillSecretsInDirectories(userHome: string, requir
       cleared += 1
     } catch {
       // Logout must still succeed if a secondary skill root is blocked.
-      incomplete = true
     }
   }
-  if (requireComplete && incomplete) throw new Error('内置画图技能的登录记录未全部清除')
   return cleared
 }
