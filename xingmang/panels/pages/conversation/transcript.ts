@@ -183,7 +183,7 @@ function readStop(messages: ReadonlyArray<ChatMessageRecord>, fallback: Pick<Cha
       code: marked.failure?.code,
       customerMessage: marked.failure?.customerMessage,
       hasProgress: marked.hasProgress ?? findLast(messages, ({ hasProgress }) => hasProgress !== undefined)?.hasProgress ?? true,
-      requestSent: findLast(messages, ({ requestSent }) => requestSent !== undefined)?.requestSent,
+      requestSent: fallback?.lastStopRequestSent || findLast(messages, ({ requestSent }) => requestSent !== undefined)?.requestSent,
     }
   }
   // 对话上这一份在下一轮开始时就清掉，有它就是这一轮停在半路。前面有没有说完的话都不影响。

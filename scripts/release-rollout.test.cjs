@@ -4,6 +4,7 @@ const path = require('node:path')
 const test = require('node:test')
 const { spawnSync } = require('node:child_process')
 const YAML = require('yaml')
+const { releaseArtifactNames, developerIdArtifactNames } = require('./macos-artifact-names.cjs')
 const { RolloutInputError, describeResign, describeRolloutChoice, parseRolloutChoice, planReleaseRollout } = require('./release-rollout.cjs')
 const { signStatus } = require('./service-status-signature.cjs')
 const { PRESERVE_SYMLINKS, createPinnedWorkspace, createTestSigner } = require('./service-status-signature.test-support.cjs')
@@ -18,6 +19,7 @@ function signedStatus(status) {
 const root = path.resolve(__dirname, '..')
 const workflow = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'publish-release.yml'), 'utf8'))
 const rolloutInput = workflow.on.workflow_dispatch.inputs.rollout
+const officialMac = 'developer-id/latest-mac.yml'
 
 function live(entries) {
   return new Map(Object.entries(entries))
@@ -27,9 +29,16 @@ function plan(options) {
   return planReleaseRollout({ version: '0.2.23', percent: 20, current: {}, publishing: ['latest.yml', 'latest-mac.yml'], live: live({}), ...options })
 }
 
-function manifestText(version, name = `XingMang-AI-Manager-${version}-Setup.exe`) {
+function manifestText(version, name = 'latest.yml') {
   const sha512 = require('node:crypto').createHash('sha512').update(version).digest('base64')
-  return YAML.stringify({ version, files: [{ url: name, sha512, size: 7 }], path: name, sha512, releaseDate: '2026-10-28T00:00:00.000Z' })
+  const names = name === officialMac ? developerIdArtifactNames : releaseArtifactNames
+  const urls = name.endsWith('latest-mac.yml')
+    ? ['arm64', 'x64'].map(arch => names(version, arch).zip)
+    : [`XingMang-AI-Manager-${version}-Setup.exe`]
+  return YAML.stringify({
+    version, files: urls.map(url => ({ url, sha512, size: 7 })), path: urls[0], sha512, releaseDate: '2026-10-28T00:00:00.000Z',
+    ...(name === officialMac ? { xingmangDeveloperIdSha1: 'A'.repeat(40) } : {}),
+  })
 }
 
 test('every option the publish workflow offers reads as a percentage, and the default is two in ten', () => {
@@ -149,14 +158,19 @@ test('the plan refuses what it cannot reason about', () => {
 })
 
 // 发布作业里那样跑一遍命令行：产物目录、线上清单目录、线上状态文件，写出新的状态文件。
-function runPlan({ rollout = '20: 先推给两成电脑（平时都选这个）', artifacts = ['latest.yml'], liveManifests = {}, current = null, site = null, seed = undefined }) {
+function runPlan({ version = '0.2.23', rollout = '20: 先推给两成电脑（平时都选这个）', artifacts = ['latest.yml'], liveManifests = {}, current = null, site = null, seed = undefined }) {
   const workspace = createPinnedWorkspace('xingmang-release-rollout-', [signer.publicKey])
   const artifactsDirectory = path.join(workspace, 'release-artifacts')
   const liveDirectory = path.join(workspace, 'live')
   fs.mkdirSync(artifactsDirectory)
   fs.mkdirSync(liveDirectory)
-  for (const name of artifacts) fs.writeFileSync(path.join(artifactsDirectory, name), manifestText('0.2.23'))
-  for (const [name, version] of Object.entries(liveManifests)) fs.writeFileSync(path.join(liveDirectory, name), manifestText(version))
+  for (const name of artifacts) fs.writeFileSync(path.join(artifactsDirectory, name), manifestText(version, name))
+  for (const [name, value] of Object.entries(liveManifests)) {
+    const file = path.join(liveDirectory, name)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    // null 是确实读到 404；不传这一项则没有核过正式线路。
+    if (value !== null) fs.writeFileSync(file, Buffer.isBuffer(value) ? value : manifestText(value, name))
+  }
   const currentPath = path.join(workspace, 'current.json')
   if (current !== null) fs.writeFileSync(currentPath, current)
   const outputPath = path.join(workspace, 'next.json')
@@ -167,7 +181,7 @@ function runPlan({ rollout = '20: 先推给两成电脑（平时都选这个）'
   const result = spawnSync(process.execPath, [
     ...PRESERVE_SYMLINKS,
     path.join(workspace, 'scripts', 'release-rollout.cjs'), 'plan',
-    '--version', '0.2.23', '--rollout', rollout,
+    '--version', version, '--rollout', rollout,
     '--artifacts', artifactsDirectory, '--live', liveDirectory,
     '--current', currentPath, '--output', outputPath, '--summary', summaryPath,
     ...(site === null ? [] : ['--site', site]),
@@ -178,6 +192,70 @@ function runPlan({ rollout = '20: 先推给两成电脑（平时都选这个）'
   fs.rmSync(workspace, { recursive: true, force: true })
   return { status: result.status, output: result.stdout + result.stderr, next, summary }
 }
+
+for (const [platforms, artifacts] of [['both', ['latest.yml', 'latest-mac.yml']], ['macos', ['latest-mac.yml']]]) {
+  for (const first of [officialMac, 'latest-mac.yml']) {
+    test(`rerunning ${platforms} preserves the exact pause after only ${first} switched`, () => {
+      const version = '1.0.0'
+      const paused = { version, percent: 0, platforms: ['mac-x64'] }
+      const liveManifests = { 'latest.yml': '0.2.28', 'latest-mac.yml': '0.2.28', [officialMac]: null, [first]: version }
+      const run = runPlan({ version, site: 'xm', artifacts, liveManifests, current: JSON.stringify({ rollout: paused }) })
+      assert.equal(run.status, 0, run.output)
+      assert.deepEqual(run.next.rollout, paused)
+    })
+  }
+}
+
+test('later interruption points keep a signed pause untouched even when the rerun requests 100 percent', () => {
+  const version = '1.0.0'
+  const current = signedStatus({ rollout: { version, percent: 0, platforms: ['mac-arm64'] } })
+  const both = ['latest.yml', 'latest-mac.yml']
+  for (const [artifacts, switched] of [[both, ['latest.yml']], [both, both], [['latest-mac.yml'], ['latest-mac.yml']]]) {
+    const liveManifests = { 'latest.yml': '0.2.28', 'latest-mac.yml': '0.2.28', [officialMac]: version }
+    for (const name of switched) liveManifests[name] = version
+    const run = runPlan({ version, site: 'xm', artifacts, current, liveManifests, rollout: '100' })
+    assert.equal(run.status, 0, run.output)
+    assert.equal(run.next, null)
+    assert.match(run.summary, /重跑/)
+  }
+})
+
+test('a batch reads both Mac feeds before acting on either, including a confirmed first-time 404', () => {
+  const version = '1.0.0'
+  const options = { version, site: 'xm', artifacts: ['latest-mac.yml'], current: JSON.stringify({ rollout: { version, percent: 0 } }) }
+  const first = runPlan({ ...options, liveManifests: { 'latest-mac.yml': '0.2.28', [officialMac]: null } })
+  assert.equal(first.status, 0, first.output)
+  assert.deepEqual(first.next.rollout, { version, percent: 20 })
+  for (const [liveManifests, reason] of [
+    [{ 'latest-mac.yml': version }, /没有核对 Mac 正式线路/],
+    [{ 'latest-mac.yml': version, [officialMac]: Buffer.from('<html>unavailable</html>') }, /HTML/],
+    [{ 'latest-mac.yml': Buffer.from('<html>unavailable</html>'), [officialMac]: version }, /HTML/],
+    [{ 'latest-mac.yml': version, [officialMac]: Buffer.from(manifestText(version, 'latest-mac.yml')) }, /签名线路不符/],
+    [{ 'latest-mac.yml': Buffer.from(manifestText(version, officialMac)), [officialMac]: version }, /签名线路不符/],
+  ]) {
+    const blocked = runPlan({ ...options, liveManifests })
+    assert.equal(blocked.status, 1, blocked.output)
+    assert.match(blocked.output, reason)
+    assert.equal(blocked.next, null)
+  }
+})
+
+test('a legacy release only consults its own root manifests', () => {
+  const version = '0.2.28'
+  const liveManifests = { 'latest-mac.yml': '0.2.27', [officialMac]: version }
+  const run = runPlan({ version, site: 'xm', artifacts: ['latest-mac.yml'], liveManifests })
+  assert.equal(run.status, 0, run.output)
+  assert.deepEqual(run.next.rollout, { version, percent: 20 })
+})
+
+test('shipping only Windows later still extends the scope without resuming a paused Mac feed', () => {
+  const version = '1.0.1'
+  const current = JSON.stringify({ rollout: { version, percent: 0, platforms: ['mac-x64'] } })
+  const liveManifests = { 'latest.yml': '0.2.28', 'latest-mac.yml': '0.2.28', [officialMac]: version }
+  const run = runPlan({ version, site: 'xm', current, liveManifests })
+  assert.equal(run.status, 0, run.output)
+  assert.deepEqual(run.next.rollout, { version, percent: 0, platforms: ['mac-x64', 'windows'] })
+})
 
 test('the command line writes the new rollout and keeps every other switch as it was', () => {
   const current = JSON.stringify({ badVersions: ['0.2.10'], minimumVersion: '0.2.22', updatedAt: '2026-10-27T04:22:00.000Z' })

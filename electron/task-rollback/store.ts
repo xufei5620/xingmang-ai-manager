@@ -75,7 +75,7 @@ export interface StoredRollbackFile {
   readonly steps: ReadonlyArray<StoredPathStep>
   readonly recycled: boolean
   readonly superseded: ReadonlyArray<{ readonly taskId: string; readonly changeId: string }>
-  state: 'pending' | 'done' | 'failed' | 'undone' | 'kept'
+  state: 'pending' | 'done' | 'failed' | 'undo-pending' | 'undone' | 'kept'
 }
 
 export interface StoredRollback {
@@ -84,6 +84,8 @@ export interface StoredRollback {
   readonly createdAt: string
   /** 分工继续后又写过这批文件。旧记录没有这一项，重开时按修改记录补判。 */
   rewritten?: boolean
+  /** 命令没有核对完，无法确认原来的恢复记录仍然适用。 */
+  unchecked?: boolean
   readonly skippedIds: string[]
   files: StoredRollbackFile[]
   failed: TaskRollbackFailedFile[]
@@ -198,7 +200,7 @@ function isRollbackFile(value: unknown): boolean {
     && isNullOr(value.moved, (moved) => isRecord(moved) && isText(moved.from) && isText(moved.to))
     && isEvery(value.steps, isStep) && typeof value.recycled === 'boolean'
     && isEvery(value.superseded, (item) => isRecord(item) && isText(item.taskId) && isText(item.changeId))
-    && isText(value.state) && ['pending', 'done', 'failed', 'undone', 'kept'].includes(value.state)
+    && isText(value.state) && ['pending', 'done', 'failed', 'undo-pending', 'undone', 'kept'].includes(value.state)
 }
 
 function isFailedFile(value: unknown): boolean {
@@ -209,6 +211,7 @@ function isFailedFile(value: unknown): boolean {
 function isRollback(value: unknown): boolean {
   return isRecord(value) && isText(value.rollbackId) && isText(value.scope) && isText(value.createdAt) && isEvery(value.skippedIds, isText)
     && (value.rewritten === undefined || typeof value.rewritten === 'boolean')
+    && (value.unchecked === undefined || typeof value.unchecked === 'boolean')
     && isEvery(value.files, isRollbackFile) && isEvery(value.failed, isFailedFile) && isEvery(value.undoFailed, isFailedFile)
 }
 
@@ -247,7 +250,7 @@ export function createTaskStore(
   limits: TaskStoreLimits = TASK_ROLLBACK_LIMITS,
   onRecordSkipped?: (key: string, message: string) => void,
 ): TaskStore {
-  /** 每个任务的副本占多少。第一次用到时数一遍，后面自己加减。 */
+  /** 只缓存完整的盘点；有目录暂时读不到时，下一次申请空间再数。 */
   let usage: Map<string, number> | null = null
 
   function taskDirectory(key: string): string {
@@ -283,40 +286,79 @@ export function createTaskStore(
     return value
   }
 
-  async function listNames(directory: string, wanted: 'directory' | 'file'): Promise<ReadonlyArray<string>> {
+  async function listEntries(directory: string): Promise<ReadonlyArray<fs.Dirent>> {
     try {
       assertNoReparseComponents(directory, label)
-      const entries = await readDirectoryEntries(directory, maximumTasks, label)
-      return entries.filter((entry) => wanted === 'file' ? entry.isFile() : entry.isDirectory()).map(({ name }) => name)
+      return await readDirectoryEntries(directory, maximumTasks, label)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
       throw error
     }
   }
 
-  async function listTaskKeys(): Promise<ReadonlyArray<string>> {
+  async function listTaskKeys() {
     const keys: string[] = []
-    for (const owner of await listNames(rootDirectory, 'directory')) {
-      if (!/^(?:xm|api)-\d+$/.test(owner)) continue
-      for (const taskId of await listNames(path.join(rootDirectory, owner), 'directory')) {
-        if (isStorableIdentifier(taskId)) keys.push(`${owner}/${taskId}`)
+    let complete = true
+    for (const owner of await listEntries(rootDirectory)) {
+      if (!/^(?:xm|api)-\d+$/.test(owner.name)) continue
+      const tasks = owner.isDirectory() ? await listEntries(path.join(rootDirectory, owner.name)).catch(() => null) : null
+      if (!tasks) {
+        complete = false
+        continue
+      }
+      for (const task of tasks) {
+        if (!isStorableIdentifier(task.name)) continue
+        if (task.isDirectory()) keys.push(`${owner.name}/${task.name}`)
+        else complete = false
       }
     }
-    return keys
+    return { keys, complete }
   }
 
-  async function readUsage(): Promise<Map<string, number>> {
-    if (usage) return usage
-    const counted = new Map<string, number>()
-    for (const key of await listTaskKeys()) {
-      let total = 0
-      for (const name of await listNames(copiesDirectory(key), 'file')) {
-        total += (await fs.promises.lstat(path.join(copiesDirectory(key), name))).size
+  // A partial directory still costs space, but it is never safe to evict it
+  // recursively. Keep counting the other copies even if one was just locked.
+  async function inspectCopies(key: string) {
+    const directory = copiesDirectory(key)
+    const entries = await listEntries(directory).catch(() => null)
+    if (!entries) return { size: 0, complete: false }
+    let size = 0
+    let complete = true
+    for (const entry of entries) {
+      const file = entry.isFile() ? await fs.promises.lstat(path.join(directory, entry.name)).catch(() => null) : null
+      if (!file?.isFile()) {
+        complete = false
+        continue
       }
-      counted.set(key, total)
+      size += file.size
+      if (file.nlink !== 1 || !copyIdPattern.test(entry.name)) complete = false
     }
-    usage = counted
-    return counted
+    return { size, complete }
+  }
+
+  async function canExpireTask(key: string): Promise<boolean> {
+    // Expiry removes the entire task, not just its copies. Being able to open
+    // a known child does not imply that the parent can be listed safely.
+    const entries = await listEntries(taskDirectory(key)).catch(() => null)
+    if (!entries?.every((entry) => (entry.name === 'task.json' && entry.isFile()) || (entry.name === 'files' && entry.isDirectory()))) return false
+    return (await inspectCopies(key)).complete
+  }
+
+  async function readUsage() {
+    if (usage) return { counted: usage, reserved: 0 }
+    const counted = new Map<string, number>()
+    const tasks = await listTaskKeys()
+    let complete = tasks.complete
+    let reserved = 0
+    for (const key of tasks.keys) {
+      const copies = await inspectCopies(key)
+      if (copies.complete) counted.set(key, copies.size)
+      else {
+        complete = false
+        reserved += copies.size
+      }
+    }
+    if (complete) usage = counted
+    return { counted, reserved }
   }
 
   async function recordStat(key: string): Promise<fs.BigIntStats | null> {
@@ -358,13 +400,15 @@ export function createTaskStore(
   }
 
   /** 不够放就从最旧的清起；正在做的不清，清完还不够就不留、也就不答应写。 */
-  async function makeRoom(bytes: number, isProtected: (taskKey: string) => boolean): Promise<void> {
-    const used = await readUsage()
-    const total = [...used.values()].reduce((sum, size) => sum + size, 0)
+  async function makeRoom(bytes: number, isProtected: (taskKey: string) => boolean, destination?: string): Promise<void> {
+    const { counted, reserved } = await readUsage()
+    const total = [...counted.values()].reduce((sum, size) => sum + size, reserved)
     const needed = total + bytes - limits.maxTotalBackupBytes
     if (needed <= 0) return
+    // 跨账号盘点可以略过坏目录，但不能为了写进这样的目录先删掉别人的副本。
+    if (destination) await listEntries(copiesDirectory(destination))
     const candidates: { key: string; size: number; record: fs.BigIntStats }[] = []
-    for (const [key, size] of used) {
+    for (const [key, size] of counted) {
       if (size === 0 || isProtected(key)) continue
       const record = await recordStat(key)
       if (record) candidates.push({ key, size, record })
@@ -375,6 +419,8 @@ export function createTaskStore(
     let freeable = 0
     for (const candidate of candidates) {
       if (!await readTask(candidate.key)) continue
+      const copies = await inspectCopies(candidate.key)
+      if (!copies.complete || copies.size !== candidate.size) continue
       removable.push(candidate)
       freeable += candidate.size
       if (freeable >= needed) break
@@ -394,9 +440,9 @@ export function createTaskStore(
     async load(owner) {
       const tasks: StoredTask[] = []
       const directory = path.join(rootDirectory, `${owner.siteId}-${owner.userId}`)
-      for (const taskId of await listNames(directory, 'directory')) {
-        if (!isStorableIdentifier(taskId)) continue
-        const task = await readTask(taskKey(owner, taskId))
+      for (const entry of await listEntries(directory)) {
+        if (!entry.isDirectory() || !isStorableIdentifier(entry.name)) continue
+        const task = await readTask(taskKey(owner, entry.name))
         if (task) tasks.push(task)
       }
       return tasks
@@ -411,8 +457,8 @@ export function createTaskStore(
     async keepCopy(task, sourcePath, isProtected) {
       const before = await fingerprintFile(sourcePath, limits.maxSingleFileBytes)
       if (!before || before.sha256 === null) throw new SourceChangedError()
-      await makeRoom(before.size, isProtected)
       const key = taskKey(task.owner, task.taskId)
+      await makeRoom(before.size, isProtected, key)
       ensureSafeDataDirectory(copiesDirectory(key), label)
       const copy: StoredCopy = { copyId: randomUUID(), fingerprint: before }
       const target = copyPath(task, copy)
@@ -426,8 +472,8 @@ export function createTaskStore(
       } finally {
         if (!kept) await fs.promises.rm(target, { force: true }).catch(() => undefined)
       }
-      const used = await readUsage()
-      used.set(key, (used.get(key) ?? 0) + before.size)
+      // A fresh scan here would already include the copy we just wrote.
+      if (usage) usage.set(key, (usage.get(key) ?? 0) + before.size)
       return copy
     },
 
@@ -445,17 +491,16 @@ export function createTaskStore(
 
     async dropCopies(task, copies) {
       const key = taskKey(task.owner, task.taskId)
-      const used = await readUsage()
       for (const copy of copies) {
         await removeSafeDataFile(copyPath(task, copy), label)
-        used.set(key, Math.max(0, (used.get(key) ?? 0) - copy.fingerprint.size))
+        if (usage) usage.set(key, Math.max(0, (usage.get(key) ?? 0) - copy.fingerprint.size))
       }
     },
 
     async prune(now, isProtected, mode = 'remove') {
       const oldest = now.getTime() - limits.retentionDays * 24 * 60 * 60 * 1000
       const removed: string[] = []
-      for (const key of await listTaskKeys()) {
+      for (const key of (await listTaskKeys()).keys) {
         if (isProtected(key)) continue
         const record = await recordStat(key)
         if (!record || Number(record.mtimeMs) >= oldest) continue
@@ -463,6 +508,7 @@ export function createTaskStore(
           await readTask(key)
           continue
         }
+        if (!await canExpireTask(key)) continue
         if (await removeSnapshotDirectory(key, taskDirectory(key), record, isProtected)) removed.push(key)
       }
       return removed

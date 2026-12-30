@@ -8,6 +8,7 @@ import type { BoardNode } from './board/board-model'
 import { CreationAssistant } from './board/CreationAssistant'
 import { CanvasColumn } from './CanvasColumn'
 import { EditImagePage, type EditImagePageProps } from './EditImagePage'
+import { PromptBar } from './GenerationControls'
 import { ImageGenerationPage, VideoGenerationPage } from './GenerationPages'
 import { AllBoardsPage, AssetsPage, PromptLibraryPage, TemplatesPage } from './LibraryPages'
 import { listCategories, matchesPrompt } from './prompt-list'
@@ -65,6 +66,19 @@ it('says on a picture without an image where it is, and nothing once it is there
   expect(drawBoard({}, [lost])).not.toContain('拖入图片')
   expect(drawBoard({}, [{ ...lost, pictureProblem: 'missing' }])).toContain('没有找到这张图片')
   expect(drawBoard({}, [picture])).not.toContain('原来的素材文件夹')
+})
+it('keeps an unreadable clip or picture distinct from a blank node and offers a local read only', () => {
+  for (const kind of ['image', 'video'] as const) {
+    const node = { ...picture, kind, previewUrl: undefined }
+    const waiting = drawBoard({}, [node])
+    expect(waiting).toContain('正在读取')
+    expect(waiting).not.toContain('拖入')
+    const failed = drawBoard({ onRetryPicture: nothing }, [{ ...node, pictureProblem: 'unreadable' }])
+    expect(failed).toContain('读取失败')
+    expect(button(failed, '重新读取')).toContain('data-board-control')
+    expect(failed).not.toContain('拖入')
+    expect(drawBoard({}, [{ ...node, assetId: undefined }])).toContain('拖入')
+  }
 })
 it('offers to store a paid picture again instead of saying that it may have cost something', () => {
   const html = drawBoard({}, [{ ...picture, previewUrl: undefined, assetId: undefined, state: 'unconfirmed', unsaved: true }])
@@ -154,6 +168,37 @@ describe('canvas features switched off from outside', () => {
 })
 
 describe('canvas model list notices', () => {
+  it('offers an explicit switch without displaying or paying for another model in place of an unread one', () => {
+    const [openai, google] = sampleImageProviders
+    const selections = { ...sampleSelections, image: { ...sampleSelections.image, providerId: 'google', modelIds: { google: 'nano-banana-2' } } }
+    const prompt = (image: GenerationOptions['image']) => draw(
+      <PromptBar task="image" options={{ ...options, image, selections }} text="山间" references={[]} onTextChange={nothing} onAddReference={nothing} onSubmit={nothing} />,
+    )
+    for (const partial of [[openai], [{ ...google, models: google.models.slice(0, 1) }]]) {
+      const waiting = prompt(partial)
+      expect(waiting).toContain('原模型没读到')
+      expect(waiting).toContain('另选模型')
+      expect(waiting).not.toMatch(/GPT Image|Nano Banana 3/)
+      expect(button(waiting, '生成')).toContain('disabled=""')
+    }
+    const ready = prompt([google])
+    expect(ready).toContain('Nano Banana 2')
+    expect(button(ready, '生成')).not.toContain('disabled=""')
+  })
+
+  it('shows the in-flight submission when returning to the canvas and disables another click', () => {
+    const status = draw(<CanvasColumn section="image" boardId={undefined} boards={[]} features={everything} onOpen={nothing} onOpenBoard={nothing} submitting />)
+    expect(status).toContain('正在提交')
+    expect(button(drawBoard({ submitting: true }), '生成')).toContain('disabled=""')
+  })
+
+  it('labels a partial group read explicitly and offers only the read-only retry', () => {
+    const status = draw(<CanvasColumn section="all" boardId={undefined} boards={[]} features={everything} onOpen={nothing} onOpenBoard={nothing} modelProblem={{ loading: false, videoOnly: false, groupsIncomplete: true, onReload: nothing }} />)
+    expect(status).toContain('有一组没读到，点一下重试')
+    expect(status.match(/>重新读取<\/button>/g)).toHaveLength(1)
+    expect(button(status, '重新读取')).not.toMatch(/disabled|按用量扣费/)
+  })
+
   it('offers a single read-only retry as soon as the canvas opens and keeps it separate from the generation buttons', () => {
     const column = (loading: boolean, videoOnly = false) => draw(
       <CanvasColumn section="all" boardId={undefined} boards={sampleBoards} features={everything} onOpen={nothing} onOpenBoard={nothing} modelProblem={{ loading, videoOnly, onReload: nothing }} />,
@@ -400,10 +445,10 @@ describe('canvas prompts', () => {
 })
 
 describe('canvas video page', () => {
-  function drawClip(output: GenerationOutput | null, unavailable?: string, text = '跑鞋'): string {
+  function drawClip(output: GenerationOutput | null, unavailable?: string, text = '跑鞋', grabbing?: string): string {
     return draw(
       <VideoGenerationPage
-        turns={output ? [{ id: 'turn', prompt: text, detail: '', durationLabel: '0:05', output }] : []} unavailable={unavailable} options={options}
+        turns={output ? [{ id: 'turn', prompt: text, detail: '', durationLabel: '0:05', output }] : []} unavailable={unavailable} options={options} grabbing={grabbing}
         prompt={{ text: '跑鞋', references: [], onTextChange: nothing, onAddReference: nothing, onRemoveReference: nothing, onSubmit: nothing }}
         actions={{ onRegenerate: nothing, onRetry: nothing, onStop: nothing, onCheck: nothing }} onEditAgain={nothing} onFindVideo={nothing} onAddToBoard={nothing} onGrabFrame={nothing} onDownload={nothing}
       />,
@@ -423,6 +468,19 @@ describe('canvas video page', () => {
     expect(button(refused, '改描述')).not.toBe('')
     expect(button(refused, '重试')).toBe('')
     expect(button(refused, '重新生成')).toBe('')
+  })
+
+  it('disables editing a rejected prompt only while the video prompt is unavailable', () => {
+    const output = { id: 'clip', status: 'rejected', charge: 'unknown' } as const
+    expect(button(drawClip(output, '当前账号没有能用的视频模型。'), '改描述')).toContain('disabled')
+    expect(button(drawClip(output), '改描述')).not.toContain('disabled')
+  })
+
+  it('labels only the clip being captured and keeps other clips from starting a second capture', () => {
+    const output = { id: 'clip', status: 'done', url: 'cover.webp' } as const
+    expect(button(drawClip(output, undefined, '竖屏', 'clip'), '正在截取')).toContain('disabled')
+    expect(button(drawClip(output, undefined, '横屏', 'other'), '截取画面')).toContain('disabled')
+    expect(button(drawClip(output), '截取画面')).not.toContain('disabled')
   })
 
   it('says that a failed clip may have been charged and where to check', () => {

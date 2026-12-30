@@ -129,9 +129,10 @@ function buildInterruption(team: StoredTeamwork, task: StoredTask): TeamworkInte
   // 因余额不足直接等着、没开下一轮时，不能用上一轮执行者的扣费方式替检查者作判断。
   const fromBalance = usesBalance(team, round?.providerId === providerId && (round.state === 'failed' || round.state === 'unconfirmed') ? round : { providerId })
   const allowTopup = kind === 'insufficient-balance' && fromBalance
+  const uncertainCharge = unconfirmed && round?.state === 'unconfirmed' && fromBalance
   const reason = kind === 'insufficient-balance' && !allowTopup && !unconfirmed
     ? '所选 AI 的余额不足，请检查扣费顺序或换一个 AI。'
-    : describeInterruption(kind, unconfirmed, round?.state === 'unconfirmed' && fromBalance)
+    : describeInterruption(kind, unconfirmed, uncertainCharge)
   // 跟首页对话的停止卡片同一句。
   const customerMessage = mayHaveCharged && fromBalance ? `${reason.replace(/。$/, '')}。重试可能再次扣费。` : reason
   const switchChoices = team.providers
@@ -139,7 +140,8 @@ function buildInterruption(team: StoredTeamwork, task: StoredTask): TeamworkInte
     .filter((provider) => task.phase === 'work' || provider.providerId !== task.providerId)
     .filter((provider) => kind !== 'local-network-offline' && ((!allowTopup && team.hold !== 'insufficient-balance') || provider.billingSource !== 'xingmang-account'))
     .map((provider) => buildChoice(team, provider))
-  return { kind, customerMessage, hasProgress, allowTopup, switchChoices }
+  const warnOnRetry = uncertainCharge || (mayHaveCharged && fromBalance)
+  return { kind, customerMessage, hasProgress, allowTopup, switchChoices, ...(warnOnRetry ? { mayHaveCharged: true } : {}) }
 }
 
 /** 只提取简单查看命令的文件名用于说明，不保存命令，也不据此决定权限。 */

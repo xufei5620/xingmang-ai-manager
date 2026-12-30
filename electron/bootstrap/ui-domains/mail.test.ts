@@ -41,7 +41,7 @@ const bob: UiAccountLease = { siteId: 'xm', userId: 2, sessionRevision: 2 }
 const directories: string[] = []
 const runtimes: Array<ReturnType<typeof createMailRuntime>> = []
 
-async function createFixture(savedDirectory?: string, expiredOwner?: RealmAccountOwner) {
+async function createFixture(savedDirectory?: string, expiredOwner?: RealmAccountOwner, inFront = false) {
   const userDataDirectory = savedDirectory ?? fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-mail-')))
   if (!savedDirectory) directories.push(userDataDirectory)
   let lease: UiAccountLease | null = alice
@@ -52,6 +52,7 @@ async function createFixture(savedDirectory?: string, expiredOwner?: RealmAccoun
   const model = createFakeModel()
   const log = vi.fn()
   const notifyCustomer = vi.fn((_notice: CustomerNotification) => 'requested' as const)
+  const notifyWhenAway = vi.fn((notice: CustomerNotification) => inFront ? 'ignored' as const : notifyCustomer(notice))
   let rejectSession: ((owner: RealmAccountOwner) => void) | null = null
   const openExternal = vi.fn(async () => undefined)
   const runtime = createMailRuntime({
@@ -62,7 +63,7 @@ async function createFixture(savedDirectory?: string, expiredOwner?: RealmAccoun
       const captured = lease
       return captured && !isSwitching ? { lease: captured, isCurrent: () => !isSwitching && lease === captured } : null
     },
-    notifyCustomer,
+    notifyCustomer, notifyWhenAway,
     hostOptions: {
       realmAccounts: {
         onSessionExpired(listener: (owner: RealmAccountOwner) => void) {
@@ -97,7 +98,7 @@ async function createFixture(savedDirectory?: string, expiredOwner?: RealmAccoun
     runtime.transitionSettled?.()
   }
   return {
-    runtime, mailbox, sockets, model, log, notifyCustomer, openExternal, events, userDataDirectory, beginSwitch, finishSwitch,
+    runtime, mailbox, sockets, model, log, notifyCustomer, notifyWhenAway, openExternal, events, userDataDirectory, beginSwitch, finishSwitch,
     /** 停着的时候会叫到它的都来一遍：联网、睡醒、密码输错没换成、续期。哪一样都不该把它叫起来。 */
     async knock() {
       runtime.online?.()
@@ -148,6 +149,21 @@ afterEach(async () => {
 })
 
 describe('mail runtime', () => {
+  it('does not add a desktop notification when the reminder is shown in the foreground', async () => {
+    const factory = vi.spyOn(mail, 'createMailService')
+    try {
+      const fixture = await createFixture(undefined, undefined, true)
+      const notify = factory.mock.calls[0][0].notifyReminder
+      notify({ reminderId: 'due-mail', dueDate: '2027-01-02' }, true)
+      expect(fixture.notifyCustomer).not.toHaveBeenCalled()
+      expect(fixture.notifyWhenAway).toHaveBeenCalledOnce()
+      notify({ reminderId: 'other-mail', dueDate: '2027-01-02' }, false)
+      expect(fixture.notifyCustomer).toHaveBeenCalledOnce()
+    } finally {
+      factory.mockRestore()
+    }
+  })
+
   it('respects task preferences for reminders and opens mail only for the original account', async () => {
     const factory = vi.spyOn(mail, 'createMailService')
     const open = vi.fn()
@@ -179,7 +195,7 @@ describe('mail runtime', () => {
     try {
       const runtime = createMailRuntime({
         userDataDirectory: '', runtimeLog: { log: vi.fn(), exception: vi.fn() }, accountSessionReady: Promise.resolve(),
-        captureAccount: () => ({ lease: alice, isCurrent: () => true }), notifyCustomer: () => 'requested', hostOptions: {},
+        captureAccount: () => ({ lease: alice, isCurrent: () => true }), notifyCustomer: () => 'requested', notifyWhenAway: () => 'requested', hostOptions: {},
       }, { model: bench.model, limiter: { acquire: async () => undefined } })
       const visits = mailbox.hosts.length
       mailbox.options.mails.push(mailFrom(2, bench.clock))

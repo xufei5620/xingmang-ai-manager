@@ -196,7 +196,8 @@ function failedRun(bot: StoredBot, { stopReason, step, summary, detail }: RunFai
   const reason = stopReason ?? (count >= 3 ? 'failed-repeatedly' : null)
   const run = bot.run!
   if (bot.draft) {
-    const message = stopReason === 'result-unknown' ? `${summary}，本次可能已经扣费` : summary
+    const message = stopReason !== 'result-unknown' ? summary
+      : detail ? `${detail}还没收到 AI 的回复，重试可能再次扣费` : `${summary}，本次可能已经扣费`
     return failDraft({ ...bot, stopReason, stopDetail: detail ?? null }, bot.draft, message)
   }
   const rewound = stopReason === null ? rewindAnswer(bot) : null
@@ -554,8 +555,12 @@ export function createBotSession(options: BotSessionOptions) {
     return { stopReason: null, step: '保存结果', summary: error.message }
   }
 
-  function classifyFailure(active: ActiveWork, error: unknown, handedOver: boolean): RunFailure {
+  function classifyFailure(active: ActiveWork, error: unknown, handedOver: boolean, run: StoredRun | null): RunFailure {
     if (error instanceof BotRecordError) return recordRejection(error)
+    // 只在等待回复时可能重复扣费。回复已存好、处理结果时超时，继续会直接用原回复。
+    if (active.tooLong && handedOver && run?.answer === null) {
+      return { stopReason: 'result-unknown', step: '等待 AI 回复', summary: '没有收到 AI 的回复', detail: '运行满 1 小时' }
+    }
     if (active.tooLong) return { stopReason: 'ran-too-long', step: '运行', summary: '运行满 1 小时' }
     if (error instanceof UnattendedModelError) {
       if (error.kind === 'unknown') return { stopReason: 'result-unknown', step: '等待 AI 回复', summary: '没有收到 AI 的回复' }
@@ -574,7 +579,7 @@ export function createBotSession(options: BotSessionOptions) {
   }
 
   function recordFailure(entry: Entry, active: ActiveWork, error: unknown, handedOver: boolean): Promise<void> {
-    const failure = classifyFailure(active, error, handedOver)
+    const failure = classifyFailure(active, error, handedOver, entry.bot.run)
     return update(entry, (bot) => failedRun(bot, failure))
   }
 

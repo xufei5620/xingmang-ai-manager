@@ -360,6 +360,52 @@ export default function register({ check, open, visit }) {
     await visit(page, '/xingmang/panels/host/index.html', '.composer-model-bar .model')
   }
 
+  check('the teamwork header refreshes a stale stop without resuming until the customer sees the charge warning and clicks again', async (shared) => {
+    await openTeamwork('多AI分工01_拆分任务')
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    const errors = []
+    page.on('pageerror', (error) => errors.push(error.message))
+    try {
+      await visitTeamwork(page, shared)
+      await page.evaluate(async () => {
+        const teamwork = window.teamworkService
+        const team = {
+          ...(await teamwork.getByConversation()).data, status: 'stopped',
+          tasks: [{ taskId: 'edit', title: '整理', status: 'stopped', providerId: 'codex', stage: 1, phase: 'work', steps: [], reviews: [] }],
+        }
+        teamwork.getByConversation = async () => ({ ok: true, data: structuredClone(team) })
+        teamwork.resume = async (input) => {
+          window.planCalls.push(input)
+          if (input.revision === 7) {
+            team.revision = 8
+            team.tasks[0].interruption = { kind: 'unknown-error', mayHaveCharged: true, customerMessage: '未能确认上一次的结果', switchChoices: [] }
+            return { ok: false, error: { code: 'STALE_REVISION', customerMessage: '任务清单已更新，请查看后重试。' } }
+          }
+          return { ok: true, data: { ...team, status: 'running', revision: 9 } }
+        }
+      })
+      await page.locator('.xm-sidebar').getByRole('button', { name: '历史对话' }).click()
+      await page.locator('li.history-row').getByText('整理旅行照片').click()
+      const header = page.locator('.teamwork .xm-page-header')
+      const resume = header.getByRole('button', { name: '继续', exact: true })
+      const warning = header.getByText('重试可能再次扣费')
+      await resume.waitFor()
+      assert.equal(await warning.count(), 0)
+      await resume.click()
+      await page.getByText('任务清单已更新，请查看后重试。').waitFor()
+      await warning.waitFor()
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [{ teamworkId: 'team', revision: 7 }])
+      assert.equal(await header.evaluate((element) => element.scrollWidth <= element.clientWidth), true)
+      await resume.click()
+      await resume.waitFor({ state: 'detached' })
+      assert.equal(await warning.count(), 0)
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [{ teamworkId: 'team', revision: 7 }, { teamworkId: 'team', revision: 8 }])
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
+  })
+
   check('an unsaved teamwork keeps results, questions, approvals and stop usable and retries saving separately from resuming', async (shared) => {
     await openTeamwork('多AI分工01_拆分任务')
     const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })

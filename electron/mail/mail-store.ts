@@ -7,7 +7,7 @@ import { requireAccountRealm, requireRealmUserId, type RealmAccountOwner } from 
 import { resolveRelocatedPath } from '../relocated-folders'
 import { ensureSafeDataDirectory, findReparseComponent, localPathPresentSync, readSafeUtf8File, removeSafeDataFile, writeAtomicSafeUtf8File } from '../safe-local-data'
 import { isSafeStorageUsable } from '../safe-storage-backend'
-import { isMailRecordId, parseMailHistory, parseMailProfile, parseMailReminders, parseMailReport, reportForStorage, type StoredMailHistory, type StoredProfile, type StoredReminder, type StoredReport } from './mail-records'
+import { isMailRecordId, parseMailHistory, parseMailProfile, parseMailReminders, parseMailReport, parseReminderInbox, reportForStorage, type DeliveredReminder, type StoredMailHistory, type StoredProfile, type StoredReminder, type StoredReport } from './mail-records'
 
 const label = '邮件汇报数据'
 const MAX_PROFILE_BYTES = 4 * 1024 * 1024
@@ -33,6 +33,7 @@ export interface StoredMailData {
   readonly recoveredHistory?: readonly StoredMailHistory[]
   readonly reports: readonly StoredReport[]
   readonly reminders: readonly StoredReminder[]
+  readonly delivered?: readonly DeliveredReminder[]
 }
 
 /** 一个账号一份。整份加密：发件人、标题、正文、授权码、草稿、译文都在里面。 */
@@ -49,6 +50,7 @@ export interface MailStore {
   removeReport(reportId: string): Promise<void>
   /** 空的就把文件删掉。 */
   saveReminders(reminders: readonly StoredReminder[]): Promise<void>
+  saveReminderInbox(delivered: readonly DeliveredReminder[]): Promise<void>
 }
 
 export interface MailStoreOptions {
@@ -73,6 +75,7 @@ export function createMailStore(options: MailStoreOptions): MailStore {
   let historyTarget = historyFile
   const mergedFiles: string[] = []
   const remindersFile = path.join(directory, 'reminders.dat')
+  const inboxFile = path.join(directory, 'reminder-inbox.dat')
   const sessionOnly = !isSafeStorageUsable(storage)
 
   function reportFile(reportId: string): string {
@@ -202,9 +205,12 @@ export function createMailStore(options: MailStoreOptions): MailStore {
         const history = await loadHistory()
         const profile = await read(profileFile, MAX_PROFILE_BYTES, parseMailProfile)
         const reminders = await read(remindersFile, MAX_REMINDERS_BYTES, parseMailReminders)
+        const inbox = await read(inboxFile, MAX_REMINDERS_BYTES, parseReminderInbox)
+        if (inbox?.value === null) throw new MailStoreError('邮件提醒读取失败')
         return {
           profile: profile?.value ?? null, isProfileLost: profile !== null && profile.value === null,
           reports: await loadReports(), reminders: reminders?.value ?? [], ...history,
+          ...(inbox && { delivered: inbox.value }),
         }
       })
     },
@@ -220,5 +226,6 @@ export function createMailStore(options: MailStoreOptions): MailStore {
     saveReport: (report) => write(reportFile(report.reportId), reportForStorage(report), MAX_REPORT_BYTES, parseMailReport),
     removeReport: (reportId) => remove(reportFile(reportId)),
     saveReminders: (reminders) => reminders.length === 0 ? remove(remindersFile) : write(remindersFile, { reminders }, MAX_REMINDERS_BYTES, parseMailReminders),
+    saveReminderInbox: (delivered) => delivered.length === 0 ? remove(inboxFile) : write(inboxFile, { delivered }, MAX_REMINDERS_BYTES, parseReminderInbox),
   }
 }

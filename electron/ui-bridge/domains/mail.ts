@@ -47,7 +47,17 @@ export const mailDomain = defineUiDomain<MailDomainService>()({
   id: 'mail',
   events: 'account',
   methods: {
-    getState: { log: 'quiet-success', input: 'none' },
+    getState: {
+      log: 'quiet-success',
+      input(value) {
+        if (value === undefined) return undefined
+        const input = requirePlainObject(value, ['viewingMail', 'seenReminderId'], '邮件提醒')
+        if ('viewingMail' in input) {
+          return { viewingMail: requireBoolean(requirePlainObject(value, ['viewingMail']).viewingMail, '邮件页状态') }
+        }
+        return { seenReminderId: requireIdentifier(input.seenReminderId, '提醒编号') }
+      },
+    },
     connectMailbox: {
       // 授权码只在这一条里过来，成功失败都不记入参（I3）。
       log: 'secret',

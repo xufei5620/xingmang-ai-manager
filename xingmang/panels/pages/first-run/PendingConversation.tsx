@@ -10,7 +10,7 @@ import { resolveBirdMood } from './bird-motion'
 import { FirstRunBirds } from './FirstRunBirds'
 import { InstallButtons } from './InstallButtons'
 import { InstallProgress } from './InstallProgress'
-import { countBirds, describeInstall, describeSendFailure, describeStage, restartWithMessageDetail } from './install-copy'
+import { countBirds, describeInstall, describeSendFailure, describeSetupSend, describeStage, restartWithMessageDetail } from './install-copy'
 import { PendingMessage, type PendingMessageActions } from './PendingMessage'
 import type { InstallActions, InstallTarget, InstallView, PendingBalance, PendingMessageView, SendFailure } from './types'
 import { usePendingAction } from './use-pending-action'
@@ -21,6 +21,7 @@ export interface PendingConversationProps extends PendingMessageActions {
   target: InstallTarget
   install: InstallView
   installActions: InstallActions
+  hasAddition?: boolean
   message: PendingMessageView
   editing: boolean
   /** 已经交出去、还没得到回复的那一小会儿。 */
@@ -96,7 +97,7 @@ function InstallCard(props: PendingConversationProps) {
         <b>{copy.title}</b>
         <p>
           {copy.detail}
-          {configuration && (configuration === 'retry' ? '配置成功后自动发送。' : '检测成功后自动发送。')}
+          {configuration && `${describeSetupSend(configuration, props.hasAddition)}。`}
           {install.status === 'failed' && <ProblemCode code={install.problemCode} />}
         </p>
         <span className="first-run-card-buttons"><InstallButtons copy={copy} actions={installActions} /></span>

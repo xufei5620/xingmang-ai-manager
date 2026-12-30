@@ -200,8 +200,10 @@ export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatA
         const refused: (RefusedFile & { readonly picture: boolean })[] = []
         const picture = source === 'paste' ? await host.readClipboardImage() : null
         scope.check(lease)
-        if (picture?.length) added.push(hold(lease, '截图', readImage(picture, host.codec)))
-        else {
+        if (picture?.length) {
+          if (!kinds.includes('image')) reject('ATTACHMENT_IMAGES_UNSUPPORTED')
+          added.push(hold(lease, '截图', readImage(picture, host.codec)))
+        } else {
           const files = input.files?.map(dropped)
             ?? [...new Set(source === 'paste' ? await host.readClipboardFiles() : await host.pickFiles(kinds))].map(filePath => onDisk(filePath, host))
           scope.check(lease)

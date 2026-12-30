@@ -9,7 +9,7 @@ import { spendTitle } from './generation-options'
 import { OutputTile, type OutputAction, type OutputRecovery } from './OutputTile'
 import { Picture } from './Picture'
 import { useSubmitOnce, useSubmitOnceShown } from '../../ui/use-submit-once'
-import { VideoPlayer } from './VideoPlayer'
+import { VideoPlayer, type FindVideo } from './VideoPlayer'
 import type { CanvasFeatures, EditTool, GenerationOptions, GenerationOutput, GenerationTurn, VideoTurn } from './types'
 
 interface PromptState {
@@ -83,7 +83,7 @@ function GenerationLayout({ title, video, unavailable, options, prompt, count, f
     if (focusRequest > 0) bar.current?.querySelector('input')?.focus()
   }, [focusRequest])
   return (
-    <div className="canvas-section">
+    <div className={video ? 'canvas-section canvas-video-page' : 'canvas-section'}>
       <PageHeader title={title} />
       <div className="canvas-scroll">
         <ScrollArea viewRef={view}>
@@ -150,6 +150,8 @@ export function ImageGenerationPage({ features, turns, options, prompt, actions,
 
 interface VideoGenerationPageProps {
   turns: ReadonlyArray<VideoTurn>
+  /** 截取画面的那一段，其他片段等它结束。 */
+  grabbing?: string
   /** 一个能用的模型都没有时写为什么，不给点了必失败的按钮。以前做好的照样看得到。 */
   unavailable?: string
   options: GenerationOptions
@@ -158,21 +160,17 @@ interface VideoGenerationPageProps {
   /** 没过审核的，描述、首尾帧、比例、时长一起放回下面，改了再发。 */
   onEditAgain(turnId: string): void
   /** 点了播放，片子的地址却没有：再去找一次，真没有的由它说一声。 */
-  onFindVideo(outputId: string): void
+  onFindVideo: FindVideo
   onAddToBoard(outputId: string): void
   onGrabFrame(outputId: string, seconds: number): void
   onDownload(outputId: string): void
 }
 
-function VideoTurnView({ turn, blocked, options, actions, onEditPrompt, ...handlers }: Pick<VideoGenerationPageProps, 'options' | 'actions' | 'onFindVideo' | 'onAddToBoard' | 'onGrabFrame' | 'onDownload'> & { turn: VideoTurn; blocked: boolean; onEditPrompt(): void }) {
-  const [playing, setPlaying] = useState(false)
+function VideoTurnView({ turn, blocked, options, actions, grabbing, unavailable, onEditPrompt, ...handlers }: Pick<VideoGenerationPageProps, 'options' | 'actions' | 'grabbing' | 'unavailable' | 'onFindVideo' | 'onAddToBoard' | 'onGrabFrame' | 'onDownload'> & { turn: VideoTurn; blocked: boolean; onEditPrompt(): void }) {
   const player = useRef<HTMLVideoElement>(null)
   const grabOnce = useSubmitOnce()
   const { output } = turn
-  function play() {
-    setPlaying(true)
-    if (!turn.videoUrl) handlers.onFindVideo(output.id)
-  }
+  const capturing = grabbing === output.id
   return (
     <section>
       <TurnHeader turn={turn} outputs={[output]} options={options} actions={actions} video blocked={blocked} />
@@ -180,12 +178,10 @@ function VideoTurnView({ turn, blocked, options, actions, onEditPrompt, ...handl
         {output.status === 'done'
           ? (
             <Picture className="canvas-video" src={turn.posterUrl}>
-              {playing && turn.videoUrl
-                ? <VideoPlayer player={player} src={turn.videoUrl} />
-                : <><button type="button" className="canvas-play large" aria-label="播放视频" onClick={play}><Icon name="play" size={29} /></button><span className="canvas-duration">{turn.durationLabel}</span></>}
+              <VideoPlayer key={output.id} label="播放视频" player={player} src={turn.videoUrl} durationLabel={turn.durationLabel} onFind={() => handlers.onFindVideo(output.id)} />
             </Picture>
           )
-          : <div className="canvas-video"><OutputTile output={output} label={turn.prompt || turn.detail} video actions={[]} blocked={options.block !== undefined || blocked} redone={actions.redone?.has(output.id)} onRetry={() => actions.onRetry(turn.id, output.id)} onEditPrompt={onEditPrompt} onRecharge={options.onRecharge} onCheck={() => actions.onCheck(turn.id, output.id)} /></div>}
+          : <div className="canvas-video"><OutputTile output={output} label={turn.prompt || turn.detail} video actions={[]} blocked={options.block !== undefined || blocked} redone={actions.redone?.has(output.id)} onRetry={() => actions.onRetry(turn.id, output.id)} editUnavailable={unavailable} onEditPrompt={onEditPrompt} onRecharge={options.onRecharge} onCheck={() => actions.onCheck(turn.id, output.id)} /></div>}
         {(turn.firstFrameUrl || turn.lastFrameUrl) && (
           <div className="canvas-frames">
             {turn.firstFrameUrl && <Picture src={turn.firstFrameUrl} alt="首帧"><span>首帧</span></Picture>}
@@ -196,7 +192,7 @@ function VideoTurnView({ turn, blocked, options, actions, onEditPrompt, ...handl
       {output.status === 'done' && (
         <div className="canvas-video-actions">
           <Button onClick={() => handlers.onAddToBoard(output.id)}><Icon name="workflow" size={16} />添加到画布</Button>
-          <Button onClick={() => grabOnce(() => handlers.onGrabFrame(output.id, player.current?.currentTime ?? 0))}><Icon name="image" size={16} />截取画面</Button>
+          <Button disabled={grabbing !== undefined} aria-busy={capturing} onClick={() => grabOnce(() => handlers.onGrabFrame(output.id, player.current?.currentTime ?? 0))}><Icon name="image" size={16} />{capturing ? '正在截取' : '截取画面'}</Button>
           <Button onClick={() => handlers.onDownload(output.id)}><Icon name="download" size={16} />导出 MP4</Button>
         </div>
       )}
@@ -213,6 +209,7 @@ export function VideoGenerationPage({ turns, unavailable, options, prompt, actio
           key={turn.id}
           turn={turn}
           blocked={unavailable !== undefined || prompt.submitting === true}
+          unavailable={unavailable}
           options={options}
           actions={actions}
           onEditPrompt={() => {

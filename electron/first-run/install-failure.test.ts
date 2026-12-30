@@ -17,6 +17,9 @@ describe('classifyInstallFailure', () => {
     ['disk-space', new Error('C 盘空间不足，只剩 200 MB，至少需要 1.0 GB，请先清理 C 盘再试')],
     ['disk-space', Object.assign(new Error('write'), { code: 'ENOSPC' })],
     ['file-access', Object.assign(new Error('rename'), { code: 'EPERM' })],
+    ['file-access', new Error('Git 安装失败，本机无法写入 Git 安装包，请检查临时文件夹是否可写后重试。')],
+    ['file-access', new Error('Git 安装失败，本机无法创建临时文件夹，请检查文件夹权限后重试。')],
+    ['file-access', new Error('Codex 安装失败：安装位置为只读，无法写入文件（错误码 EROFS）。')],
     ['antivirus-or-permission', new Error('安装文件被安全软件拦截')],
     ['file-access', new Error('DeepSeek Harness 安装失败：安装目录拒绝访问（错误码 EACCES）')],
     ['file-busy', Object.assign(new Error('rename'), { code: 'EBUSY' })],
@@ -56,6 +59,19 @@ describe('classifyInstallFailure', () => {
     ['本次更新未能完成，且旧版本回滚失败，工具当前可能无法打开（错误码 EBUSY）。', '未能恢复旧版本，工具可能无法打开。请重新安装，如仍失败，请联系客服。'],
   ])('keeps the next step the installer already knows (%#)', (text, message) => {
     expect(classifyInstallFailure(new Error(text))).toEqual({ restart: false, kind: 'unknown', message })
+  })
+
+  it.each([
+    ['Git 安装失败，本机无法启动 Git 安装程序。', '无法启动 Git 安装程序'],
+    ['Git 安装失败，Git 安装程序未能完成安装。', 'Git 安装程序未能完成安装'],
+    ['Git 安装失败，本机无法读取 Git 安装包或安装包在校验后被修改。', '无法确认 Git 安装包'],
+    ['Codex 安装失败：本机无法启动安装程序（错误码 SPAWN_FAILED）。', '无法启动安装程序'],
+    ['Claude Code 安装失败：本机安全检查已阻止安装程序运行（错误码 UNSAFE_COMMAND）。', '安全检查'],
+  ])('keeps local installer guidance ahead of a previous network error (%#)', (message, reason) => {
+    const error = new Error(message + ' C:\\Users\\private\\setup.exe', { cause: new Error('HTTP 503') })
+    const failure = classifyInstallFailure(error)
+    expect(failure).toMatchObject({ restart: false, kind: 'unknown', message: expect.stringContaining(reason) })
+    expect(JSON.stringify(failure)).not.toMatch(/private|setup\.exe|SPAWN_FAILED|UNSAFE_COMMAND|网络|503/)
   })
 
   it('goes by the last word of the install service, not by a source that failed earlier', () => {

@@ -70,7 +70,7 @@ import {
   resolveDarwinGrokCanonicalSelection,
   runDarwinGrokPostInstallTransaction,
 } from './macos-grok'
-import { ensureManagedNpmLayout, type ManagedNpmLayout } from './managed-cli'
+import { ensureManagedNpmLayout, managedNpmDirectoryId, prepareManagedNpmRecovery, type ManagedNpmLayout } from './managed-cli'
 import { managedNpmCacheRoot } from './managed-cli-paths'
 import { isRegisteredTrustedManagedWindowsPath } from './managed-path-trust'
 import { officialRegistryUnreachableMarker } from './network-failure'
@@ -80,6 +80,7 @@ import {
   isMachineBoundNpmFailure,
   isNpmExitFailure,
   npmDownloadTimedOutMessage,
+  npmInstallBlockReason,
 } from './npm-command-failure'
 import { npmErrorCodesClause } from './npm-failure-reasons'
 import { noteCliFailureStage } from './usage-stats'
@@ -100,7 +101,7 @@ import { withSystemCertificateTrust } from './system-certificate-trust'
 import type { NetworkRegion, NpmPackageReleaseMetadata, RendererMessageTarget, ToolStatus } from './system-service'
 import { buildDarwinTrustedVerificationRunner, type ServiceContext } from './system-service-context'
 import type { CliInstallation, CliInstallDisplaySource } from './tool-installation'
-import { assertPlainDirectory, trustedInstallerCacheRoot } from './trusted-temp'
+import { trustedInstallerCacheRoot } from './trusted-temp'
 import { uiPageNames } from './ui-page-names'
 import { isExactCliVersion } from './versions'
 import type { CliTerminalAccessTarget } from './windows-cli-shell-access'
@@ -661,9 +662,7 @@ interface ManagedNpmWorkbenchGuard {
 
 function managedDirectoryIdentity(directory: string): string {
   try {
-    assertPlainDirectory(directory, process.platform)
-    const stats = fs.lstatSync(directory, { bigint: true })
-    return [stats.dev, stats.ino, stats.birthtimeNs].join(':')
+    return managedNpmDirectoryId(directory)
   } catch {
     throw new WorkbenchInstallStopped('无法核对安装目录，请重新检测。')
   }
@@ -682,10 +681,7 @@ function assertManagedDestinationFree(directory: string): void {
 }
 
 export interface ManagedNpmReplaceResult {
-  /**
-   * 检查通过后，旧版那份是否已改名成 superseded-prefix。false 时它还叫 previous-prefix：
-   * 收尾删除没做完的话，下次安装开头的恢复仍会把它当成「更新没做完」退回去，和以前一样。
-   */
+  /** false 表示新版已通过检查，但旧目录仍被占用，调用方必须完整保留事务。 */
   backupRetired: boolean
 }
 
@@ -697,12 +693,8 @@ function isTransientManagedNpmRenameError(error: unknown): boolean {
 }
 
 /**
- * 新版检查通过以后，previous-prefix 就不该再是「断了要退回的那份」。下次装、更新、卸载开头的
- * 恢复（managed-cli.ts）只认这个名字：「完成」之后、临时文件夹删完之前退出、关机、崩掉，或者
- * 删到一半失败，以前都会被它当成更新没做完，把检查过的新版换回旧版，删了一半的话换回来的
- * 还是残缺的旧版。同一个目录里改名一步完成，所以不另写记号文件：删到一半时记号可能先没了、
- * 备份还在。安全软件正攥着里面的文件时照 safe-local-data.ts 的规矩重试几次；还不行就留着
- * 原名，和以前一样，不影响经典安装报完成。工作台在这里交回授权，退役失败就仍按未提交处理。
+ * 先改名再允许递归清理，清理中途停下也不会留下可供恢复的残缺备份。改名仍受阻时，
+ * 经典安装另存提交结果再报完成。工作台在这里交回授权，改名失败仍按未提交处理。
  */
 async function retireVerifiedManagedNpmBackup(
   backup: string,
@@ -769,13 +761,17 @@ export async function replaceManagedNpmPrefixAtomically(
     assertManagedDestinationFree(superseded)
     workbench.assertCurrent()
   }
-  if (workbench) {
+  function assertBeforeSwap() {
+    if (!workbench) return
     assertManagedDirectory(transaction, workbench.transaction)
     assertManagedDirectory(active, workbench.original)
     assertManagedDirectory(staged, workbench.staged)
     assertManagedDestinationFree(backup)
     workbench.assertCurrent()
   }
+  assertBeforeSwap()
+  const recovery = await prepareManagedNpmRecovery(transaction, active, staged, assertBeforeSwap)
+  assertBeforeSwap()
   await operations.rename(active, backup)
   let promoted = false
   let committed = false
@@ -801,10 +797,14 @@ export async function replaceManagedNpmPrefixAtomically(
       })
       return { backupRetired }
     }
+    const backupRetired = await retireVerifiedManagedNpmBackup(backup, superseded, operations)
+    if (!backupRetired) await recovery?.commit()
+    return { backupRetired }
   } catch (error) {
     if (committed) throw error
     let rollbackError: unknown = null
     try {
+      await recovery?.checkRollback(!workbench && promoted ? active : undefined)
       if (workbench) {
         assertManagedDirectory(transaction, workbench.transaction)
         try {
@@ -847,9 +847,6 @@ export async function replaceManagedNpmPrefixAtomically(
       )
     }
     throw error
-  }
-  return {
-    backupRetired: await retireVerifiedManagedNpmBackup(backup, superseded, operations),
   }
 }
 
@@ -1843,6 +1840,8 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
         cancellation?.throwIfCancelled()
         const raw = describeNpmCommandFailure(error)
         const reason = npmSourceFailure(redactCommandText(raw), { commandFailed: isNpmExitFailure(error) })
+        const blocked = npmInstallBlockReason(error, reason, platform)
+        if (blocked) throw new Error(npmFailureSentence(`${definition.name} 安装失败：`, [{ reason: blocked }]), { cause: error })
         // 这一步只走官方源，换镜像绕不过去；连不上时说清这一点和下一步（#1057 第5b条）。加速已经开着、
         // 或者这个平台没有加速（Linux）时，叫人开加速没用，改说换个网络。
         if (reason.kind === 'network') {
@@ -2087,20 +2086,31 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
           const label = registry === npmMirrorRegistry ? '国内 npm 镜像' : 'npm 官方源'
           const redacted = redactCommandText(detail).replace(/\s+/g, ' ').trim().slice(0, 300) || '安装失败'
           installErrors.push(`${label}：${redacted}`)
-          installFailures.push({ label, reason: npmSourceFailure(redacted, { commandFailed: isNpmExitFailure(error) }) })
+          const reason = npmSourceFailure(redacted, { commandFailed: isNpmExitFailure(error) })
+          const blocked = npmInstallBlockReason(error, reason, platform)
+          installFailures.push({ label, reason })
           // 这个源下了一半的东西先删掉再换源：下载最长能等 30 分钟，留到整次安装结束才删，
           // 盘快满时下一个源更容易写不下。删不掉就算了，结束时 finally 还会整个再删一次。
           await fs.promises.rm(attemptRoot, { recursive: true, force: true }).catch(() => undefined)
           // 复制正在用的工具目录这一步跟从哪个源下的无关，换个源下完还是复制同一份、撞上同一个错（多半是
           // 没有权限读，#1157 第 14 条），所以这一步怎么失败的都不换源。
-          if (copyingFolderInUse || isMachineBoundNpmFailure(detail, writingFolderInUse)) {
+          if (blocked || copyingFolderInUse || isMachineBoundNpmFailure(detail, writingFolderInUse)) {
             runtimeLog?.log(
               'warn',
               'install',
               'cli.install.machine-bound-failure',
-              `${definition.name} 写不进本机（盘满、文件被占用或没有权限），换 npm 源也一样，不再换源`,
+              `${definition.name} 在本机无法运行安装程序或写入文件，不再换 npm 源`,
               { provider, registry, writingFolderInUse, copyingFolderInUse },
             )
+            // 暂存目录、下载缓存写不进去，不能怪正在运行的旧版占着文件。
+            // 上一个源的网络错误只留在日志里，不能盖过真正拦住安装的本机原因。
+            if (blocked) {
+              const message = npmFailureSentence(`${definition.name} 安装失败：`, [{ reason: blocked }])
+              const occupied = writingFolderInUse || copyingFolderInUse
+                ? await describeOccupiedCliFailure(provider, blocked.code, blocked.code ?? '', occupancyProbeRoot, updatingExistingInstall ? '更新' : '安装')
+                : null
+              throw new Error(occupied ?? message, { cause: new Error(installErrors.join('；')) })
+            }
             break
           }
         }
@@ -2203,11 +2213,12 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
           throw new Error(occupied, { cause: error })
         }
         if (!promotion.backupRetired) {
+          preserveManagedNpmTransaction = true
           runtimeLog?.log(
             'warn',
             'install',
             'cli.install.backup-retire-failed',
-            `${definition.name} 新版已检查通过，但旧版那份没能标成已换下；临时文件夹删完之前退出的话，下次装工具时会被退回旧版`,
+            `${definition.name} 新版已检查通过，旧目录暂时无法清理，已保留备份供稍后清理`,
             { provider },
           )
         }

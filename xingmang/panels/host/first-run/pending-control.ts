@@ -135,7 +135,7 @@ export function createPendingControl(options: PendingControlOptions) {
     return draft && chosen ? commit(mergePendingText(draft.text, text), chosen) : false
   }
 
-  /** 两处重试都要先交补充和当前权限。提交失败、撤回或换人后不能只发原话。 */
+  /** 只有待发页能交补充要求。两处都要核对当前权限，提交失败、撤回或换人后不能只发原话。 */
   async function retrySetupWithAddition(text: string): Promise<boolean> {
     const pending = current()
     if (retrying || !pending?.pendingSendId || !pending.draft || pending.phase !== 'paused-on-install-failed') return false
@@ -284,7 +284,12 @@ export function createPendingControl(options: PendingControlOptions) {
       if (retrying) return
       const state = options.getSnapshot()?.installState
       if (providerId === undefined && state?.actionHint === 'configure-tool' && current()?.phase === 'paused-on-install-failed') {
-        await retrySetupWithAddition(readAddition())
+        // 首页看不到还没提交的字。配置成功会自动发送，必须先回到看得见补充要求的地方。
+        if (readAddition().trim()) {
+          notify('补充要求还没提交，请核对后再重试')
+          return options.onOpenPending()
+        }
+        await retrySetupWithAddition('')
         return
       }
       const elevationConfirmed = providerId === undefined && (state?.phase === 'waiting-elevation' || state?.failureKind === 'elevation-declined')

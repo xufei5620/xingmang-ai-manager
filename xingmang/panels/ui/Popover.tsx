@@ -81,6 +81,16 @@ export function Popover({ anchor, boundary, width, label, compact, fromSidebar, 
     return () => trigger?.focus({ preventScroll: true })
   }, [anchor, sidebarMenu, overlayRoot])
 
+  // 提示条在账号菜单的遮罩上面。只在按钮真正触发时先收起菜单，让接着打开的弹窗接住焦点。
+  useLayoutEffect(() => {
+    if (!sidebarMenu || !overlayRoot) return undefined
+    function closeForToastAction(event: MouseEvent) {
+      if (event.target instanceof Element && event.target.closest('.xm-toast > button')) onClose()
+    }
+    overlayRoot.addEventListener('click', closeForToastAction, true)
+    return () => overlayRoot.removeEventListener('click', closeForToastAction, true)
+  }, [sidebarMenu, overlayRoot, onClose])
+
   // 进下一级、退回上一级时，点过的那一行被换掉，焦点跟着没了，方向键就不管用。这时把焦点放回菜单，按方向键从新列表的第一行开始。
   useLayoutEffect(() => {
     const element = panel.current

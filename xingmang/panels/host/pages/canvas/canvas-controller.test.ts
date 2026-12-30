@@ -190,6 +190,106 @@ const draw: BoardGenerateRequest = { prompt: '一杯咖啡', linkedTexts: [], ta
 describe('canvas controller, recovering the model list', () => {
   const missed = uiErr('READ_FAILED', '没有读到能用的模型，请检查网络后再试。')
 
+  it('keeps the chosen model and the draft while retrying an incomplete image list without paying', async () => {
+    const { controller, fake } = await open()
+    controller.open('image')
+    controller.image.setPrompt('下一张的草稿')
+    controller.select('image', { ...controller.getState().selections.image, providerId: 'google', amount: 4 })
+    const { selections } = controller.getState()
+    fake.service.getGenerationOptions.mockResolvedValueOnce(uiOk({ image: [], video: [], imageGroupsIncomplete: true }))
+    await controller.checkFolder()
+    expect(controller.getState()).toMatchObject({ optionsFailure: 'all', selections })
+    await controller.image.submit()
+    controller.retryOptions()
+    controller.retryOptions()
+    await settleWork()
+    expect(fake.service.getGenerationOptions).toHaveBeenCalledTimes(3)
+    expect(controller.getState()).toMatchObject({ options: sampleOptions, selections, prompt: '下一张的草稿' })
+    expect(controller.getState().optionsFailure).toBeUndefined()
+    expect(fake.service.generateImages).not.toHaveBeenCalled()
+  })
+
+  it('offers a read-only retry if the group disappears between listing and submitting', async () => {
+    const { controller, fake } = await open()
+    controller.open('image')
+    controller.image.setPrompt('留着我')
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('IMAGE_GROUP_UNREAD', '有一组没读到，点一下重试。'))
+    await controller.image.submit()
+    expect(controller.getState()).toMatchObject({ optionsFailure: 'all', options: { imageGroupsIncomplete: true, image: [] }, prompt: '留着我' })
+    controller.retryOptions()
+    await settleWork()
+    expect(controller.getState().optionsFailure).toBeUndefined()
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    expect(fake.service.getGenerationOptions).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([{ amount: 1 }, { amount: 4 }, { ratio: '1:1' }, { ratio: '9:16' }])('keeps the chosen Google model across a missing group, size click %j and reload', async (change) => {
+    const options: CanvasGenerationOptions = {
+      image: [sampleOptions.image[0], {
+        ...sampleOptions.image[1], automaticRatio: false,
+        models: [...sampleOptions.image[1].models, { id: 'nano-pro', name: 'Nano Pro', resolutions: ['1K', '2K'], tasks: ['image'] }],
+      }],
+      video: [],
+    }
+    const { controller, fake } = await open(({ service }) => service.getGenerationOptions.mockResolvedValue(uiOk(options)))
+    controller.open('image')
+    controller.image.setPrompt('江边的晚霞')
+    const { image } = controller.getState().selections
+    controller.select('image', { ...image, providerId: 'google', modelIds: { ...image.modelIds, google: 'nano-pro' }, resolution: '2K' })
+    const { selections } = controller.getState()
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('IMAGE_GROUP_UNREAD', '有一组没读到，点一下重试。'))
+    await controller.image.submit()
+    controller.select('image', { ...controller.getState().selections.image, ...change })
+    const expected = { ...selections.image, ...change }
+    expect(controller.getState().selections).toEqual({ ...selections, image: expected })
+    controller.retryOptions()
+    await settleWork()
+    expect(fake.service.getGenerationOptions.mock.calls).toEqual([[], []])
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    expect(fake.turns).toHaveLength(0)
+    expect(controller.getState()).toMatchObject({ prompt: '江边的晚霞', selections: { image: expected } })
+    await controller.image.submit()
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+    expect(fake.service.generateImages.mock.calls[1][0]).toMatchObject({
+      prompt: '江边的晚霞', modelId: 'nano-pro', resolution: '2K', ratio: expected.ratio, count: expected.amount,
+    })
+  })
+
+  it('can use a verified model on the first partial read and retry without resubmitting', async () => {
+    const { controller, fake } = await open(({ service }) => service.getGenerationOptions.mockResolvedValueOnce(uiOk({
+      image: [sampleOptions.image[1]], imageGroupsIncomplete: true, video: [],
+    })))
+    controller.open('image')
+    controller.image.setPrompt('一杯茶')
+    expect(controller.getState()).toMatchObject({ optionsFailure: 'all', selections: { image: { providerId: 'google', modelIds: { google: 'nano' } } } })
+    await controller.image.submit()
+    expect(fake.service.generateImages.mock.calls[0][0]).toMatchObject({ modelId: 'nano', prompt: '一杯茶' })
+    controller.retryOptions()
+    await settleWork()
+    expect(controller.getState().selections.image.providerId).toBe('google')
+    expect(controller.getState().optionsFailure).toBeUndefined()
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+  })
+
+  it('never substitutes a different model from the same provider on a partial read, but accepts an explicit switch', async () => {
+    const { controller, fake } = await open()
+    controller.open('image')
+    controller.image.setPrompt('一杯咖啡')
+    const { image } = controller.getState().selections
+    const provider = sampleOptions.image[0]
+    fake.service.getGenerationOptions.mockResolvedValueOnce(uiOk({
+      image: [{ ...provider, models: [{ ...provider.models[0], id: 'other' }] }], imageGroupsIncomplete: true, video: [],
+    }))
+    await controller.checkFolder()
+    await controller.image.submit()
+    expect(fake.service.generateImages).not.toHaveBeenCalled()
+    controller.select('image', { ...controller.getState().selections.image, amount: 2 })
+    expect(controller.getState().selections.image).toEqual({ ...image, amount: 2 })
+    controller.select('image', { ...controller.getState().selections.image, modelIds: { openai: 'other' } })
+    await controller.image.submit()
+    expect(fake.service.generateImages.mock.calls[0][0]).toMatchObject({ modelId: 'other', count: 2, prompt: '一杯咖啡' })
+  })
+
   it('prepares legacy models only on Generate, never on reconnect or manual reload, and keeps the draft', async () => {
     const fake = createFakeCanvas()
     const controller = createCanvasController({ notify: vi.fn() })
@@ -328,6 +428,72 @@ describe('canvas controller, recovering the model list', () => {
     await settleWork()
     expect(controller.getState().optionsFailure).toBeUndefined()
     expect(fake.service.getGenerationOptions).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['image', 'edit', 'kit', 'board'] as const)('shares the first model read and retries when returning to %s', async (section) => {
+    const { controller, fake } = await open(({ service }) => {
+      service.getGenerationOptions.mockResolvedValueOnce(missed)
+    })
+    controller.open(section)
+    await settleWork()
+    expect(fake.service.getGenerationOptions).toHaveBeenCalledOnce()
+    controller.open('all')
+    controller.open(section)
+    await settleWork()
+    expect(fake.service.getGenerationOptions.mock.calls).toEqual([[], []])
+    expect(controller.getState().optionsFailure).toBeUndefined()
+    expect(fake.turns).toEqual([])
+  })
+
+  it('reads the models once on returning to painting after a failed reconnect and keeps the draft', async () => {
+    const { fake, controller } = await open(({ service }) => {
+      service.getGenerationOptions.mockResolvedValueOnce(missed).mockResolvedValueOnce(missed)
+    })
+    controller.setOnline(false)
+    controller.open('image')
+    controller.image.setPrompt('湖边')
+    expect(fake.service.getGenerationOptions).toHaveBeenCalledOnce()
+    controller.setOnline(true)
+    await settleWork()
+    expect(controller.getState().optionsFailure).toBe('all')
+    controller.open('image')
+    controller.open('image')
+    await settleWork()
+    expect(fake.service.getGenerationOptions.mock.calls).toEqual([[], [], []])
+    expect(controller.getState()).toMatchObject({ options: sampleOptions, prompt: '湖边' })
+    expect(fake.service.generateImages).not.toHaveBeenCalled()
+  })
+
+  it.each(['当前账号没有能用的视频模型。', '当前账号暂时不能生成视频。'])('does not ask again when returning to a restricted video page (%s)', async (videoUnavailable) => {
+    const { controller, fake } = await open(({ service }) => {
+      service.getGenerationOptions.mockResolvedValue(uiOk({ ...sampleOptions, videoUnavailable }))
+    })
+    controller.open('video')
+    controller.open('image')
+    await settleWork()
+    expect(fake.service.getGenerationOptions).toHaveBeenCalledOnce()
+  })
+
+  it('never automatically rereads a model list that needs explicit preparation, including a reconnect during the read', async () => {
+    const fake = createFakeCanvas()
+    const controller = createCanvasController({ notify: vi.fn() })
+    const prepare = uiErr('MODEL_UNAVAILABLE', '点「生成」准备模型。')
+    fake.service.getGenerationOptions.mockResolvedValue(prepare)
+    controller.connect(fake.service)
+    await settleWork()
+    expect(controller.getState().optionsFailure).toBe('prepare')
+    controller.setOnline(false)
+    controller.setOnline(true)
+    controller.open('image')
+    controller.open('video')
+    await settleWork()
+    expect(fake.service.getGenerationOptions.mock.calls).toEqual([[]])
+    controller.retryOptions()
+    controller.setOnline(false)
+    controller.setOnline(true)
+    await settleWork()
+    expect(fake.service.getGenerationOptions.mock.calls).toEqual([[], []])
+    expect(controller.getState().optionsFailure).toBe('prepare')
   })
 
   it('does not reread for a signed-out session or let its delayed overview trigger another request on the next connection', async () => {
@@ -2381,6 +2547,42 @@ describe('canvas controller, paid work on a board', () => {
     expect(fake.projects.size).toBe(0)
   })
 
+  it('keeps the submission lock across a round trip before the first image order is registered, even without a draft', async () => {
+    const { controller, fake, disconnect } = await open()
+    const scope = {}
+    const hide = showCanvas(scope, controller)
+    const register = fake.service.generateImages.getMockImplementation()!
+    let resume!: () => void
+    const gate = new Promise<void>((resolve) => { resume = resolve })
+    fake.service.generateImages.mockImplementationOnce(async (input) => {
+      await gate
+      return register(input)
+    })
+    controller.open('image')
+    controller.image.setPrompt('第一张')
+    const pending = controller.image.submit()
+    controller.image.setPrompt('')
+    controller.open('all')
+    hide()
+    disconnect()
+    const back = canvasOf(scope) ?? createCanvasController({ notify: vi.fn() })
+    const leave = showCanvas(scope, back)
+    const stop = back.connect(fake.service)
+    await settleWork()
+    expect(fake.turns).toHaveLength(0)
+    expect(back.getState().submitting).toBe(true)
+    back.open('image')
+    back.image.setPrompt('第二张')
+    await back.image.submit()
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    resume()
+    await pending
+    expect(back.getState()).toMatchObject({ submitting: false, prompt: '第二张', turns: { image: [{ prompt: '第一张' }] } })
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    leave()
+    stop()
+  })
+
   it('sends one request for one click, however often it is pressed while registering', async () => {
     const { fake, controller, nodes, projectId } = await openWithBoard()
     await Promise.all([controller.board.generate(draw), controller.board.generate(draw)])
@@ -2730,6 +2932,45 @@ describe('canvas controller, paid work on a board', () => {
 })
 
 describe('canvas controller, single pages', () => {
+  it('retries just the chosen thumbnail after a temporary failure without resending or changing the board', async () => {
+    const { fake, controller } = await open()
+    const project = fake.addProject('海报', savedDocument({
+      nodes: [
+        createNode('image', 'a', { x: 0, y: 0 }, { assetId: 'photo' }),
+        createNode('video', 'b', { x: 300, y: 0 }, { assetId: 'film' }),
+        createNode('image', 'c', { x: 600, y: 0 }, { assetId: 'gone' }),
+        createNode('video', 'd', { x: 900, y: 0 }, { assetId: 'drive' }),
+      ], edges: [],
+    }))
+    controller.board.open(project)
+    await settleWork()
+    const { getAssetImage } = fake.service
+    const mediaUrl = 'xingmang-asset://canvas-video/film'
+    getAssetImage.mockResolvedValueOnce(uiErr('READ_FAILED', '请重试。'))
+      .mockRejectedValueOnce(new Error('ipc closed'))
+      .mockResolvedValueOnce(uiErr('NOT_FOUND', '图片不在了。'))
+      .mockResolvedValueOnce(uiErr('PICTURE_ELSEWHERE', '请接回硬盘。'))
+    const paint = () => controller.paintBoard(controller.getState().board!.history).present.nodes
+    paint()
+    await settleWork()
+    expect(paint().map(({ pictureProblem }) => pictureProblem)).toEqual(['unreadable', 'unreadable', 'missing', 'elsewhere'])
+    await settleWork()
+    expect(getAssetImage).toHaveBeenCalledTimes(4)
+    getAssetImage.mockResolvedValueOnce(uiOk({ assetId: 'film', width: 720, height: 1280, dataUrl: 'data:film', video: { mediaUrl } }))
+    await Promise.all([controller.retryPicture('film'), controller.retryPicture('film')])
+    expect(getAssetImage).toHaveBeenCalledTimes(5)
+    expect(getAssetImage).toHaveBeenLastCalledWith({ assetId: 'film', size: 'thumbnail' })
+    expect(paint()[1]).toMatchObject({ mediaUrl, previewUrl: 'data:film', pictureProblem: undefined })
+    expect(paint()[0].pictureProblem).toBe('unreadable')
+    await controller.retryPicture('photo')
+    expect(paint()[0]).toMatchObject({ previewUrl: 'data:image/png;base64,thumbnail-photo', pictureProblem: undefined })
+    await settleWork()
+    expect(getAssetImage).toHaveBeenCalledTimes(6)
+    expect(fake.service.saveProject).not.toHaveBeenCalled()
+    expect(fake.service.generateImages).not.toHaveBeenCalled()
+    expect(fake.service.generateVideo).not.toHaveBeenCalled()
+  })
+
   it('keeps unsaved edits reachable across a folder change even if the original cannot be reopened', async () => {
     const { fake, controller } = await open()
     controller.edit.open('photo')
@@ -3412,6 +3653,43 @@ describe('canvas controller, video', () => {
     return { ...opened, capture, made }
   }
 
+  it('retains the chosen video settings after a partial group read and never submits on retry', async () => {
+    const { controller, fake } = await openVideo()
+    controller.video.setPrompt('日落')
+    controller.select('video', { providerId: 'grok', modelIds: {}, amount: 10, ratio: '9:16' })
+    const { selections } = controller.getState()
+    fake.service.getGenerationOptions.mockResolvedValueOnce(uiOk({
+      image: [], video: [], videoGroupsIncomplete: true, videoUnavailable: '有一组没读到，点一下重试。',
+    }))
+    await controller.checkFolder()
+    expect(controller.getState()).toMatchObject({ optionsFailure: 'video', selections })
+    controller.retryOptions()
+    await settleWork()
+    expect(controller.getState()).toMatchObject({ options: videoOptions, selections, videoPrompt: '日落' })
+    expect(controller.getState().optionsFailure).toBeUndefined()
+    expect(fake.service.generateVideo).not.toHaveBeenCalled()
+  })
+
+  it('waits for the chosen video provider instead of silently using a different verified provider', async () => {
+    const { controller, fake } = await openVideo()
+    controller.video.setPrompt('夕阳')
+    controller.select('video', { ...controller.getState().selections.video, providerId: 'grok' })
+    const { video } = controller.getState().selections
+    fake.service.getGenerationOptions.mockResolvedValueOnce(uiOk({
+      image: [], video: [videoOptions.video[0]], videoGroupsIncomplete: true,
+    }))
+    await controller.checkFolder()
+    await controller.video.submit()
+    expect(fake.service.generateVideo).not.toHaveBeenCalled()
+    controller.select('video', { ...controller.getState().selections.video, amount: 10 })
+    expect(controller.getState().selections.video).toEqual({ ...video, amount: 10 })
+    controller.retryOptions()
+    await settleWork()
+    expect(fake.service.generateVideo).not.toHaveBeenCalled()
+    await controller.video.submit()
+    expect(fake.service.generateVideo.mock.calls[0][0]).toMatchObject({ modelId: 'grok-imagine-video', prompt: '夕阳', seconds: 10 })
+  })
+
   it('sends what was chosen, once per click, and clears the description only when it was accepted', async () => {
     const { fake, controller } = await openVideo()
     const { video } = controller
@@ -3545,15 +3823,46 @@ describe('canvas controller, video', () => {
       return importing(input)
     })
     const first = controller.video.grabFrame(outputId, 1)
+    expect(controller.getState().grabbing).toBe(outputId)
     await settleWork()
     // The picture is taken, but not in the folder yet.
     await controller.video.grabFrame(outputId, 1.2)
+    expect(controller.getState().grabbing).toBe(outputId)
     stored()
     await first
+    expect(controller.getState().grabbing).toBeUndefined()
     expect(capture).toHaveBeenCalledOnce()
     expect(fake.service.importPictureBytes).toHaveBeenCalledOnce()
     await controller.video.grabFrame(outputId, 3)
     expect(fake.service.importPictureBytes).toHaveBeenCalledTimes(2)
+  })
+
+  it('removes control characters from a frame name and unlocks the button after a failed save', async () => {
+    const { fake, controller, made } = await openVideo()
+    const { outputId } = await made()
+    const turn = { ...fake.turns[0], prompt: '海\u0000上\u001f\r\n升\u007f起🌄' }
+    fake.emit({ type: 'turn-changed', sessionRevision: 1, turn })
+    fake.service.importPictureBytes.mockResolvedValueOnce(uiErr('WRITE_FAILED', '存不下来。'))
+    await controller.video.grabFrame(outputId, 1)
+    expect(fake.service.importPictureBytes.mock.calls[0][0].name).toBe('海 上 升 起🌄 画面.png')
+    expect(controller.getState().grabbing).toBeUndefined()
+    await controller.video.grabFrame(outputId, 2)
+    expect(fake.service.importPictureBytes).toHaveBeenCalledTimes(2)
+  })
+
+  it('shares one cold thumbnail between playback and the library and explains when the video is on another drive', async () => {
+    const { fake, controller, texts } = await openVideo()
+    controller.video.setPrompt('跑鞋')
+    await controller.video.submit()
+    const { outputs: [{ outputId }] } = fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'film' })
+    const { getAssetImage } = fake.service
+    getAssetImage.mockResolvedValueOnce(uiErr('PICTURE_ELSEWHERE', '素材还在原来的文件夹里。'))
+    expect(await controller.video.find(outputId)).toBeUndefined()
+    expect(texts()).toEqual(['视频在原来的素材文件夹里，接上那块硬盘后再试。'])
+    expect(getAssetImage).toHaveBeenCalledOnce()
+    expect(await Promise.all([controller.video.find(outputId), controller.assets.find('film')])).toEqual([mediaUrl, mediaUrl])
+    expect(getAssetImage).toHaveBeenCalledTimes(2)
+    expect(controller.clip('film')).toMatchObject({ mediaUrl })
   })
 
   it('says that a clip is gone wherever it is played or taken a frame from', async () => {
@@ -3703,6 +4012,77 @@ describe('canvas controller, video', () => {
     expect(fake.service.exportPictures).toHaveBeenLastCalledWith({ assetIds: ['film'] })
     await controller.video.download(outputId)
     expect(fake.service.exportPictures).toHaveBeenCalledTimes(2)
+  })
+
+  it('waits for an uncached vertical clip before putting it on a board and leaves a failed read retryable', async () => {
+    const { fake, controller, nodes, texts } = await openVideo()
+    controller.video.setPrompt('跑鞋')
+    await controller.video.submit()
+    const { outputs: [{ outputId }] } = fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'film' })
+    fake.service.getAssetImage.mockResolvedValueOnce(uiErr('READ_FAILED', '这段视频暂时打不开，请重试。'))
+    await controller.video.addToBoard(outputId)
+    expect(texts()).toEqual(['这段视频暂时打不开，请重试。'])
+    expect(shown(controller)).toEqual(['video', undefined])
+    await controller.video.addToBoard(outputId)
+    expect(nodes()).toMatchObject([{ kind: 'video', assetId: 'film', width: 240, height: 427, durationLabel: '0:05' }])
+    expect(fake.service.getAssetImage).toHaveBeenCalledTimes(2)
+    expect(fake.service.generateVideo).toHaveBeenCalledOnce()
+  })
+
+  it('does not put a slow clip on another board or pull the customer away from another page', async () => {
+    const { fake, controller, nodes } = await openVideo()
+    fake.assets.push(sampleAsset('film', { kind: 'video', width: 720, height: 1280, durationSeconds: 5.04 }))
+    controller.open('assets')
+    await settleWork()
+    const read = fake.service.getAssetImage.getMockImplementation()!
+    let finish = () => {}
+    fake.service.getAssetImage.mockImplementationOnce(async (input) => {
+      await new Promise<void>((resolve) => { finish = resolve })
+      return read(input)
+    })
+    const adding = controller.assets.addToBoard('film')
+    await settleWork()
+    controller.open('board')
+    controller.open('all')
+    finish()
+    await adding
+    expect(nodes()).toEqual([])
+    expect(controller.getState().section).toBe('all')
+    await controller.assets.addToBoard('film')
+    expect(nodes()).toMatchObject([{ kind: 'video', assetId: 'film', width: 240, height: 427, durationLabel: '0:05' }])
+  })
+
+  it('explains missing video dimensions instead of storing a guessed shape', async () => {
+    const { fake, controller, texts } = await openVideo()
+    controller.video.setPrompt('海上日出')
+    await controller.video.submit()
+    const { outputs: [{ outputId }] } = fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'film' })
+    // The library reports 1×1 if the MP4 has no measured size.
+    fake.service.getAssetImage.mockResolvedValueOnce(uiOk({ assetId: 'film', dataUrl: 'data:film', width: 1, height: 1, video: { mediaUrl } }))
+    await controller.video.addToBoard(outputId)
+    expect(texts().at(-1)).toContain('视频的尺寸')
+    expect(shown(controller)).toEqual(['video', undefined])
+    expect(fake.service.createProject).not.toHaveBeenCalled()
+  })
+
+  it('uses the measured duration from the library and never guesses one from the requested length', async () => {
+    const { fake, controller, nodes, texts } = await openVideo()
+    fake.assets.push(sampleAsset('film', { kind: 'video', width: 720, height: 1280, durationSeconds: 7.1 }))
+    controller.open('assets')
+    await settleWork()
+    fake.service.getAssetImage.mockImplementation(async ({ assetId }) => uiOk({
+      assetId, dataUrl: 'data:film', width: 720, height: 1280, video: { mediaUrl },
+    }))
+    await controller.assets.addToBoard('film')
+    expect(nodes()[0]).toMatchObject({ height: 427, durationLabel: '0:07' })
+    expect(texts()).toEqual([])
+    controller.open('video')
+    controller.video.setPrompt('海上日出')
+    await controller.video.submit()
+    const { outputs: [{ outputId }] } = fake.settle(fake.turns[0].turnId, { status: 'done', assetId: 'other' })
+    await controller.video.addToBoard(outputId)
+    expect(nodes()[1].durationLabel).toBeUndefined()
+    expect(texts()).toEqual(['已添加到画布，没能读到这段视频的时长。'])
   })
 
   it('gives the reason on the video page when no model at all could be read, and recovers from there', async () => {

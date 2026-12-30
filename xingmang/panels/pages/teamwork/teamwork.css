@@ -74,6 +74,7 @@ button.teamwork-trace:hover { background: var(--fill); color: var(--ink); }
 .teamwork-request footer { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 .teamwork-plan-failure { overflow-wrap: anywhere; }
 .teamwork-plan-failure .teamwork-charge-warning { margin-top: 8px; color: var(--ink); font-weight: 600; }
+.teamwork-resume-warning { flex: none; font-size: 14px; color: var(--ink-2); }
 .teamwork-plan-failure footer { align-items: center; }
 .teamwork-plan-failure .xm-button { max-width: 100%; height: auto; min-height: 36px; white-space: normal; }
 

@@ -48,6 +48,140 @@ export default function register({ check, open, visit }) {
     return node(page, (await selectedIds(page))[0])
   }
 
+  check('canvas video actions stay above the prompt when the tools wrap', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await open('应用2_生成视频', '.canvas-video-actions')
+    // 窄窗口再带上参考帧。底栏的内容会变高，不应盖住最后一条的按钮。
+    const prompt = page.locator('.canvas-floating-prompt')
+    await prompt.evaluate((bar) => {
+      bar.style.maxWidth = '420px'
+      const frames = document.createElement('div')
+      frames.className = 'canvas-references'
+      frames.style.height = '60px'
+      bar.firstElementChild.prepend(frames)
+    })
+    await page.locator('.canvas-scroll .xm-scroll-view').evaluate((view) => { view.scrollTop = view.scrollHeight })
+    const actions = await page.locator('.canvas-video-actions').last().boundingBox()
+    assert.ok(actions.y + actions.height <= (await prompt.boundingBox()).y)
+  })
+
+  check('a failed play request does not start by itself when the drive comes back', async (page) => {
+    await open('应用2_生成视频', '.canvas-video-actions')
+    const play = page.getByRole('button', { name: '播放视频' })
+    await play.click()
+    // 预览里的查找不会返回地址。稍后补齐封面并刷新画面，不再点播放。
+    await page.evaluate(async () => {
+      const { sampleVideoTurns } = await import('/xingmang/panels/fixtures/canvas.ts')
+      sampleVideoTurns[0].videoUrl = '/restored-clip.webm'
+    })
+    await page.getByRole('textbox', { name: '描述你想生成的视频' }).fill('片段')
+    assert.equal(await play.count(), 1)
+    assert.equal(await page.locator('.canvas-video video').count(), 0)
+  })
+
+  check('a focused video in the asset viewer keeps arrow keys for seeking and Escape still closes it', async (page) => {
+    await open('应用2_我的素材', '.canvas-assets')
+    const title = await page.evaluate(async () => {
+      const { sampleAssets } = await import('/xingmang/panels/fixtures/canvas.ts')
+      const clip = sampleAssets.find(({ kind }) => kind === 'video')
+      clip.mediaUrl = '/viewer-clip.webm'
+      return clip.title
+    })
+    const film = '**/viewer-clip.webm'
+    const { promise, resolve } = Promise.withResolvers()
+    await page.route(film, async (route) => {
+      await promise
+      await route.fulfill({ contentType: 'video/webm', body: '' })
+    })
+    try {
+      await page.getByRole('button', { name: `查看素材，${title}` }).click()
+      const viewer = page.getByRole('dialog', { name: '查看素材' })
+      await viewer.getByRole('button', { name: '播放', exact: true }).click()
+      const player = viewer.locator('video')
+      assert.ok(await player.evaluate((video) => video === document.activeElement))
+      for (const key of ['ArrowRight', 'ArrowLeft']) {
+        await page.keyboard.press(key)
+        assert.equal(await viewer.locator('.canvas-viewer-bar b').textContent(), title)
+      }
+      resolve()
+      await viewer.getByRole('button', { name: '重试播放' }).waitFor()
+      await page.keyboard.press('Escape')
+      await viewer.waitFor({ state: 'detached' })
+    } finally {
+      resolve()
+      await page.unroute(film)
+    }
+  })
+
+  check('the canvas player owns its drag and arrow keys and can retry a broken clip', async (page) => {
+    const [client] = await Promise.all([page.waitForRequest(/\/deps\/react-dom_client\.js(?:\?|$)/), open('应用2_全部画布', '.xm-app-layout')])
+    await page.evaluate(async (clientUrl) => {
+      const { default: ReactDom } = await import(clientUrl)
+      const { canvasPage } = await import('/xingmang/panels/host/pages/CanvasPage.tsx')
+      const ok = (data) => ({ ok: true, data })
+      const subscribe = () => () => undefined
+      const canvas = {
+        subscribe,
+        getOverview: async () => ok({ folderReady: true, maximumNodes: 500, features: { image: true, video: true } }),
+        getGenerationOptions: async () => ok({ image: [], video: [] }),
+        listProjects: async () => ok([]),
+        listTurns: async ({ place }) => ok(place === 'video' ? [{
+          turnId: 'turn', place, prompt: '跑鞋', modelName: '示例', video: { seconds: 5 }, referenceAssetIds: [],
+          outputs: [{ outputId: 'out', status: 'done', assetId: 'clip' }],
+        }] : []),
+        getAssetImage: async ({ assetId }) => ok({ assetId, width: 320, height: 180, dataUrl: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=', video: { mediaUrl: '/test-player.webm', durationSeconds: 5 } }),
+        createProject: async () => ok({ projectId: 'board', name: '视频', revision: 1, document: { nodes: [], edges: [] } }),
+        saveProject: async () => ok({ projectId: 'board', revision: 2 }),
+      }
+      const place = document.createElement('div')
+      place.style.display = 'contents'
+      document.querySelector('.xm-app-layout').replaceWith(place)
+      ReactDom.createRoot(place).render(canvasPage.render({
+        domains: { canvas, storage: { subscribe } }, signedIn: true, platform: 'windows',
+        accountScope: {}, openFeatures: new Set(), showToast() {},
+      }))
+    }, client.url())
+    const { promise, resolve } = Promise.withResolvers()
+    const film = '**/test-player.webm'
+    // 先让播放控件接到拖动和按键，再让读取失败。第二次请求也在本机结束。
+    let reads = 0
+    await page.route(film, async (route) => {
+      reads++
+      await promise
+      await route.fulfill({ contentType: 'video/webm', body: '' })
+    })
+    try {
+      await page.locator('.xm-column').getByText('生成视频', { exact: true }).click()
+      await page.getByRole('button', { name: '添加到画布' }).click()
+      const tile = page.locator('[data-node].video')
+      await tile.locator('.canvas-play').click()
+      const player = tile.locator('video')
+      await player.waitFor()
+      const id = await tile.getAttribute('data-node')
+      const before = await placeOf(page, id)
+      const focused = await player.evaluate((video) => document.activeElement === video)
+      assert.equal(await player.getAttribute('data-board-control'), 'true')
+      await page.keyboard.down('Space')
+      const panning = await page.locator('.canvas-board.hand').count()
+      await page.keyboard.up('Space')
+      assert.equal(panning, 0)
+      const from = await middle(player)
+      await drag(page, from, { x: from.x + 42, y: from.y })
+      await player.press('ArrowRight')
+      await boardAtRest(page)
+      assert.deepEqual(await placeOf(page, id), before)
+      assert.ok(focused)
+      resolve()
+      await tile.getByText('视频打不开，可能已经移走了').waitFor()
+      await tile.getByRole('button', { name: '重试播放' }).click()
+      await tile.getByText('视频打不开，可能已经移走了').waitFor()
+      assert.equal(reads, 2)
+    } finally {
+      resolve()
+      await page.unroute(film)
+    }
+  })
+
   check('canvas nodes can be dragged, undone and redone, and Escape cancels a drag halfway', async (page) => {
     await openBoard()
     const start = await placeOf(page, 'product')

@@ -32,6 +32,8 @@ export interface OutputRecovery {
   redone?: boolean
   /** 没过审核时去改哪里。套图没有描述可改，按钮上的字要跟点了做的事对得上。 */
   editLabel?: string
+  /** 视频页没有描述框时，不能把客户带回去编辑。 */
+  editUnavailable?: string
   onEditPrompt(): void
   onRecharge(): void
   /** 结果没查清、图没存下来时，只去查和取回，不再提交一次。 */
@@ -55,6 +57,7 @@ interface Problem {
   title: string
   detail: string
   action: string
+  unavailable?: string
   /** 点了会再扣一次费，写着重做的是什么。 */
   spends?: string
   onAction(): void
@@ -73,7 +76,7 @@ export function describeProblem(output: GenerationOutput, recovery: OutputRecove
     case 'rejected': return {
       icon: 'shield-alert', title: recovery.editLabel ? '内容未通过审核' : rejectedPromptTitle,
       detail: recovery.editLabel ? withMessage(output, video) : chargeLabel(output.charge, video ? 'video' : undefined),
-      action: recovery.editLabel ?? '改描述', onAction: recovery.onEditPrompt,
+      action: recovery.editLabel ?? '改描述', onAction: recovery.onEditPrompt, unavailable: recovery.editUnavailable,
     }
     case 'insufficient-balance': return { icon: 'wallet', title: '余额不足', detail: video ? withMessage({ charge: output.charge ?? 'unknown', message: '已暂停生成' }, video) : '已暂停生成', action: '充值', onAction: recovery.onRecharge }
     case 'unconfirmed': return { icon: 'hourglass', title: '结果待核对', detail: output.message ?? (video ? '可能已扣费，请到用量明细核对；查询不会再扣' : '可能已扣费，查询不会再扣'), action: '查询结果', onAction: recovery.onCheck }
@@ -85,7 +88,7 @@ export function describeProblem(output: GenerationOutput, recovery: OutputRecove
 /** `shared` 由外面给的，几个按钮合着数：它们会挪到「停止」原来的位置上。只管会扣费的。 */
 export function ProblemButton({ problem, blocked, shared }: { problem: Problem; blocked: boolean; shared?: SubmitOnceShown }) {
   const own = useSubmitOnceShown({ replaces: false })
-  return <SettlingButton guard={problem.spends && shared ? shared : own} title={problem.spends && spendTitle(problem.spends)} disabled={problem.spends !== undefined && blocked} onSubmit={problem.onAction}>{problem.action}</SettlingButton>
+  return <SettlingButton guard={problem.spends && shared ? shared : own} title={problem.unavailable ?? (problem.spends && spendTitle(problem.spends))} disabled={problem.unavailable !== undefined || (problem.spends !== undefined && blocked)} onSubmit={problem.onAction}>{problem.action}</SettlingButton>
 }
 
 /** 「重新生成」会出现在刚点过的「取消排队」上，连点的第二下不能重新扣费。 */

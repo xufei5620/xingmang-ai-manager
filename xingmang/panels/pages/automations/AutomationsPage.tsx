@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { AutomationFolder, AutomationOverview, AutomationRunView, AutomationTaskDraft, AutomationTaskView } from '../../../core/automation-contract'
 import { PageHeader } from '../../app/PageHeader'
 import emptyImage from '../../assets/automations/empty.webp'
@@ -133,6 +133,10 @@ function RunRow({ run, task, attention, now, busy, onAction }: RunRowProps) {
   const look = describeRun(run, attention)
   const state = look.detail ?? look.label
   const note = describeRunNote(run, task)
+  const actions = runActions(run)
+  const warningId = useId()
+  const mayHaveCharged = run.mayHaveCharged ?? run.requestCount > 0
+  const resend = mayHaveCharged ? actions.find(action => action === 'continue' || action === 'retry') : undefined
   return (
     <li className="automations-run">
       {/* 没运行的那一次写它本来该几点，不写记下来的时间。 */}
@@ -144,17 +148,23 @@ function RunRow({ run, task, attention, now, busy, onAction }: RunRowProps) {
         </span>
       </span>
       <span className="automations-run-cost">{run.costLabel}</span>
-      {runActions(run).map((action) => (
-        <Button
-          key={action}
-          variant={action === 'answer' || action === 'review' ? 'primary' : action === 'decline' || action === 'stop' ? 'quiet' : 'plain'}
-          aria-label={`${runActionLabels[action]} ${run.title}`}
-          disabled={busy}
-          onClick={() => onAction(action)}
-        >
-          {runActionLabels[action]}
-        </Button>
-      ))}
+      {actions.length > 0 && (
+        <span className="automations-run-actions">
+          {actions.map((action) => (
+            <Button
+              key={action}
+              variant={action === 'answer' || action === 'review' ? 'primary' : action === 'decline' || action === 'stop' ? 'quiet' : 'plain'}
+              aria-label={`${runActionLabels[action]} ${run.title}`}
+              aria-describedby={action === resend ? warningId : undefined}
+              disabled={busy}
+              onClick={() => onAction(action)}
+            >
+              {runActionLabels[action]}
+            </Button>
+          ))}
+          {resend && <span id={warningId} className="automations-run-warning">重试可能再次扣费</span>}
+        </span>
+      )}
     </li>
   )
 }

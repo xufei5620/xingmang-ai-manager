@@ -206,6 +206,23 @@ describe('Mac Codex settings observations', () => {
     expect(await app.observe(120)).toBe('outdated')
   })
 
+  it('keeps the conditional hint for a window predating the first observation after restoring the model', async () => {
+    const app = fixture()
+    app.save('model-a')
+    expect(await app.observe(99)).toBe('unknown')
+    app.at(200)
+    await app.observe()
+    app.at(300)
+    app.save('model-b')
+    expect(await app.observe(99)).toBe('outdated')
+    app.at(400)
+    app.save('model-a')
+    const reopened = app.create()
+    expect(await reopened(99)).toBe('unknown')
+    expect(await reopened(100)).toBe('current')
+    expect(await reopened(150)).toBe('current')
+  })
+
   it('does not mistake a previous format digest for a change to the files', async () => {
     const app = fixture()
     app.save()

@@ -5,7 +5,7 @@ import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import type { MailAiFamily, MailEvent, MailProviderId, MailReminder, MailReport } from '../ui-bridge/core/mail-contract'
 import { createFakeMailbox, type FakeMail, type FakeMailbox } from './mailbox-server.test-support'
 import type { MailModelClient } from './mail-ai'
-import { parseMailHistory, parseMailProfile, parseMailReminders, parseMailReport, reportForStorage } from './mail-records'
+import { parseMailHistory, parseMailProfile, parseMailReminders, parseMailReport, parseReminderInbox, reportForStorage } from './mail-records'
 import { createMailService, type MailService, type MailServiceOptions } from './mail-service'
 import { MailStoreError, type MailStore } from './mail-store'
 
@@ -125,7 +125,7 @@ function createDiskStore(disk: FakeDisk, owner: string, isCurrent: () => boolean
       await Promise.resolve()
       if (disk.isBroken) throw new MailStoreError('邮件汇报读取失败')
       const reports = [...disk.files.keys()].filter((name) => name.startsWith(`${owner}/reports/`)).map((name) => read(name.slice(owner.length + 1), parseMailReport)!)
-      return { profile: disk.isProfileLost ? null : read('profile', parseMailProfile), isProfileLost: disk.isProfileLost, reports, reminders: read('reminders', parseMailReminders) ?? [], history: read('history', parseMailHistory) ?? undefined }
+      return { profile: disk.isProfileLost ? null : read('profile', parseMailProfile), isProfileLost: disk.isProfileLost, reports, reminders: read('reminders', parseMailReminders) ?? [], delivered: read('inbox', parseReminderInbox) ?? [], history: read('history', parseMailHistory) ?? undefined }
     },
     async saveProfile(profile) {
       await write('profile', profile)
@@ -135,6 +135,7 @@ function createDiskStore(disk: FakeDisk, owner: string, isCurrent: () => boolean
     saveReport: (report) => write(`reports/${report.reportId}`, reportForStorage(report)),
     removeReport: (reportId) => run(() => { disk.files.delete(`${owner}/reports/${reportId}`) }),
     saveReminders: (reminders) => reminders.length === 0 ? run(() => { disk.files.delete(`${owner}/reminders`) }) : write('reminders', { reminders }),
+    saveReminderInbox: (delivered) => delivered.length === 0 ? run(() => { disk.files.delete(`${owner}/inbox`) }) : write('inbox', { delivered }),
   }
 }
 
@@ -166,6 +167,7 @@ export interface MailBench {
   readonly servers: Record<MailProviderId, FakeMailbox>
   readonly events: MailEvent[]
   readonly notices: Pick<MailReminder, 'reminderId' | 'dueDate'>[]
+  readonly noticeViews: boolean[]
   readonly errors: unknown[]
   readonly opened: string[]
   readonly acquired: number[]
@@ -177,6 +179,8 @@ export interface MailBench {
   /** 等在做的都做完。 */
   settle(): Promise<void>
   until(condition: () => boolean): Promise<void>
+  /** 等第一条提醒或报错。真的写盘的用例用它：一来就醒，不按圈数猜，慢的机器上写一次要好几秒。 */
+  noticed(): Promise<void>
   connect(providerId?: MailProviderId): Promise<string>
   accept(): Promise<MailReport>
   runNow(): Promise<MailReport>
@@ -215,6 +219,7 @@ export async function createMailBench(options: MailBenchOptions = {}): Promise<M
   const events: MailEvent[] = []
   const notices: Pick<MailReminder, 'reminderId' | 'dueDate'>[] = []
   const errors: unknown[] = []
+  const listeners = new Set<() => void>()
   const opened: string[] = []
   const acquired: number[] = []
   // 碰过几次外面的东西：硬盘、邮箱、模型、开关、通知。
@@ -233,7 +238,7 @@ export async function createMailBench(options: MailBenchOptions = {}): Promise<M
     return () => { timers.delete(timer) }
   }
   const bench: MailBench = {
-    service: undefined as unknown as MailService, model, disk, servers, events, notices, errors, opened, acquired, timers,
+    service: undefined as unknown as MailService, model, disk, servers, events, notices, noticeViews: [], errors, opened, acquired, timers,
     featureOff: null,
     // 2026-12-23 是星期三。
     clock: options.now ?? new Date(2026, 11, 23, 9, 0),
@@ -248,6 +253,10 @@ export async function createMailBench(options: MailBenchOptions = {}): Promise<M
     async until(condition) {
       for (let round = 0; round < 5_000 && !condition(); round += 1) await waitOneRound()
       if (!condition()) throw new Error('condition never became true')
+    },
+    noticed() {
+      if (notices.length + errors.length > 0) return Promise.resolve()
+      return new Promise((resolve) => { listeners.add(resolve) })
     },
     async advance(ms) {
       const target = bench.clock.getTime() + ms
@@ -307,13 +316,16 @@ export async function createMailBench(options: MailBenchOptions = {}): Promise<M
       opened.push(url)
       return Promise.resolve(true)
     },
-    notifyReminder(notice) {
+    notifyReminder(notice, viewingMail) {
       countUse()
       notices.push(notice)
+      bench.noticeViews.push(viewingMail === true)
+      for (const listener of listeners) listener()
     },
     onError(error) {
       countUse()
       errors.push(error)
+      for (const listener of listeners) listener()
     },
     openSocket(host) {
       countUse()

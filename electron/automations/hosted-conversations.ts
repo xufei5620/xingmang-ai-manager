@@ -65,8 +65,13 @@ function isGone({ code }: HostedChatError): boolean {
   return code === 'ACCOUNT_SWITCHED' || code === 'UNAUTHENTICATED' || code === 'CONVERSATION_NOT_FOUND'
 }
 
+function turnEnd(event: Extract<HostedChatEvent, { type: 'stopped' | 'failed' }>) {
+  const { conversationId, clientRequestId, hasProgress, requestSent, toolClosed } = event
+  return { conversationId, clientRequestId, hasProgress, requestSent, stillOpen: !toolClosed }
+}
+
 function toStopEvent(event: Extract<HostedChatEvent, { type: 'stopped' }>): AutomationConversationEvent {
-  const end = { conversationId: event.conversationId, clientRequestId: event.clientRequestId, hasProgress: event.hasProgress, stillOpen: !event.toolClosed }
+  const end = turnEnd(event)
   switch (event.reason) {
     case 'network-disconnected':
       return { ...end, type: 'failed', reason: 'network' }
@@ -131,10 +136,7 @@ export function toConversationEvent(event: HostedChatEvent): AutomationConversat
     case 'stopped':
       return toStopEvent(event)
     case 'failed':
-      return {
-        conversationId, clientRequestId: event.clientRequestId, type: 'failed', reason: toFailureReason(event.error),
-        hasProgress: event.hasProgress, stillOpen: !event.toolClosed,
-      }
+      return { ...turnEnd(event), type: 'failed', reason: toFailureReason(event.error) }
   }
 }
 

@@ -8,6 +8,7 @@ import { createToastQueue, type ToastLine, type ToastMessage } from '../../ui/To
 import type { UiDomainApis, XingmangUiBridgeApi } from '../bridge'
 import { HostApp } from '../HostApp'
 import { createInitialHostState, type HostUiState } from '../host-state'
+import { mailReminderRequest } from '../page-request'
 import { createMailController, createMailPageMemory, type MailApi } from './mail-controller'
 import { mailPage } from './MailPage'
 
@@ -721,6 +722,37 @@ describe('mail controller', () => {
     expect(fixture.toasts).toEqual([])
   })
 
+  it('reports page presence and acknowledges only the expired report the customer confirmed', async () => {
+    const fixture = createFixture({}, { ...mailState, reminders: [{ ...quoteReminder, mail: null }, { ...photoReminder, mail: null }] })
+    await fixture.settle()
+    expect(fixture.inputsOf('getState')).toEqual([{ viewingMail: true }])
+    const first = fixture.dismiss()
+    expect(first?.actionLabel).toBe('知道了')
+    first?.onAction?.()
+    await fixture.settle()
+    fixture.stop()
+    fixture.toasts[1]!.onAction?.()
+    await fixture.settle()
+    expect(fixture.inputsOf('getState')).toEqual([{ viewingMail: true }, { seenReminderId: 'chen' }, { viewingMail: false }])
+  })
+
+  it('acknowledges a reminder opened from a cached body without reading the same body twice', async () => {
+    const fixture = createFixture()
+    await fixture.settle()
+    fixture.controller.show({ screen: 'report', ...ref })
+    await fixture.settle()
+    expect(fixture.controller.getSnapshot().body?.mailId).toBe(ref.mailId)
+    fixture.controller.show({ screen: 'report', reportId, mailId: null })
+    fixture.hear({ type: 'reminder', sessionRevision: 1, reminder: quoteReminder })
+    fixture.hear({ type: 'state', sessionRevision: 1, state: { ...mailState, reminders: [quoteReminder] } })
+    fixture.dismiss()?.onAction?.()
+    await fixture.settle()
+    expect(fixture.controller.getSnapshot().body?.mailId).toBe(ref.mailId)
+    expect(fixture.inputsOf('readMail')).toEqual([ref])
+    expect(fixture.inputsOf('getState')).toContainEqual({ seenReminderId: ref.mailId })
+    fixture.stop()
+  })
+
   it('tells about a reminder once, also one that came while the page was closed', async () => {
     const reminder = { reminderId: 'chen', summary: '报价', dueDate: '2027-01-02', mail: ref }
     const fixture = createFixture({}, { ...mailState, reminders: [reminder] })
@@ -822,6 +854,48 @@ describe('mail controller', () => {
     fixture.controller.reloadState()
     await fixture.settle()
     expect(fixture.dismiss()?.text).toBe('报价，1 月 2 日到期')
+    fixture.stop()
+  })
+
+  it('handles a message click on the open mail page only for a pending reminder in the same session', async () => {
+    const state = { ...mailState, reminders: [{ ...quoteReminder, mail: null }, photoReminder] }
+    const fixture = createFixture({}, state)
+    await fixture.settle()
+    fixture.dismiss()
+    fixture.dismiss()
+    fixture.stop()
+
+    const domains = {}
+    const request = mailReminderRequest(domains)
+    const stop = fixture.controller.start(fixture.service, request)
+    await fixture.settle()
+    mailReminderRequest({}).ask('chen')
+    expect(fixture.dismiss()).toBeUndefined()
+    mailReminderRequest(domains).ask('chen')
+    const reopened = fixture.dismiss()
+    expect(reopened?.text).toContain('报价')
+    expect(reopened?.actionLabel).toBe('知道了')
+    reopened?.onAction?.()
+    fixture.hear({ type: 'state', sessionRevision: 1, state: { ...state, reminders: [photoReminder] } })
+    request.ask('chen')
+    expect(fixture.dismiss()).toBeUndefined()
+    expect(request.take()).toBeNull()
+    stop()
+    request.ask('mia')
+    expect(fixture.dismiss()).toBeUndefined()
+    expect(request.take()).toBe('mia')
+  })
+
+  it('withdraws a queued reminder when its message has already been read from the report', async () => {
+    const fixture = createFixture({}, { ...mailState, reminders: [quoteReminder, photoReminder] })
+    await fixture.settle()
+    fixture.controller.show({ screen: 'report', ...photoReminder.mail })
+    await fixture.settle()
+    fixture.hear({ type: 'state', sessionRevision: 1, state: { ...mailState, reminders: [quoteReminder] } })
+    const first = fixture.dismiss()
+    expect(first?.text).toContain('报价')
+    first?.onAction?.()
+    expect(fixture.dismiss()).toBeUndefined()
     fixture.stop()
   })
 

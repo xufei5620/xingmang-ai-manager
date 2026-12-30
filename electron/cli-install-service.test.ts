@@ -6,8 +6,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore } from './app-settings'
 import { cliCatalog } from './catalog'
 import * as nativePackage from './cli-native-package'
+import * as cliProcesses from './cli-process-probe'
 import { createCliInstallService, fetchNpmPackageReleaseMetadata, type CliInstallServiceDependencies } from './cli-install-service'
 import { resolveCliInstallVersion } from './cli-verified-versions'
+import { CommandRunnerError, type CommandErrorCode } from './command-runner'
 import * as grokInstaller from './grok-installer'
 import { InstallCancelledError } from './install-cancellation'
 import { usageEventForOperation } from './usage-stats'
@@ -167,11 +169,13 @@ describe('cli install service', () => {
 // 托管目录替换和 Grok 链接事务，npm、签名/版本探针和终端配置都不碰本机。
 describe('npm install commit', () => {
   interface WorkbenchChecks {
+    seedPrefix?(prefix: string): void
     verified(): void
     assertAllowed(): Promise<void>
     prepare(registerRollback?: CliTerminalAccessTarget['registerRollback']): Promise<void>
     transfer?: AbortSignal
     registryFetch?: typeof fetch
+    beforeNpm?(argv: readonly string[]): void
     onNpm?(signal: AbortSignal | undefined, offline: boolean): void
     onCommitted?(): void
     windowsExecutionMode?: 'same-user' | 'trusted-only'
@@ -180,7 +184,7 @@ describe('npm install commit', () => {
 
   function startInstall(
     provider: 'codex' | 'grok' | 'claude', platform: 'darwin' | 'linux' | 'win32',
-    scenario: 'verify' | 'finish' | WorkbenchChecks, blockRollback = false,
+    scenario: 'verify' | 'finish' | 'trusted' | WorkbenchChecks, blockRollback = false,
   ) {
     const workbench = typeof scenario === 'object' ? scenario : undefined
     const cancelAt = typeof scenario === 'string' ? scenario : undefined
@@ -190,6 +194,7 @@ describe('npm install commit', () => {
     fs.mkdirSync(prefix)
     const original = fs.statSync(prefix, { bigint: true })
     fs.writeFileSync(path.join(prefix, 'other-tool.txt'), 'untouched')
+    workbench?.seedPrefix?.(prefix)
     vi.spyOn(os, 'homedir').mockReturnValue(root)
     vi.spyOn(userPrefix, 'resolveSameUserNpmPrefix').mockResolvedValue(
       platform === 'win32' ? { prefix, userConfigPath: path.join(root, '.npmrc') } : null,
@@ -243,9 +248,10 @@ describe('npm install commit', () => {
       },
     }, {
       platform,
-      windowsExecutionMode: workbench?.windowsExecutionMode ?? 'same-user',
+      windowsExecutionMode: scenario === 'trusted' ? 'trusted-only' : workbench?.windowsExecutionMode ?? 'same-user',
       findExecutable: async (command) => command === 'npm' ? path.join(root, 'npm') : null,
       runCommand: async (spec, options) => {
+        workbench?.beforeNpm?.(spec.argv)
         if (spec.argv.includes('--offline')) pointLinksTo(version)
         if (spec.argv.includes('--package-lock-only') && options?.cwd) {
           const packages = { '': { dependencies: { [name]: version } }, [`node_modules/${name}`]: { version, integrity } }
@@ -296,6 +302,122 @@ describe('npm install commit', () => {
       : service.installCli(provider, target, version)
     return { job, cancelAnswers, finish, installedManifest, links, sent, target, prefix, original, root, takeBackUnreadableCodexModelCatalog }
   }
+
+  function npmCommandError(code: CommandErrorCode, message: string, stderr = '') {
+    return new CommandRunnerError(message, {
+      code, executable: 'node', argv: [], exitCode: code === 'EXIT_NON_ZERO' ? 1 : null, signal: null,
+      stdout: '', stderr, outputBytes: stderr.length, maxOutputBytes: 8192, durationMs: 1,
+    })
+  }
+
+  it.each([
+    ['download', npmCommandError('UNSAFE_COMMAND', '出于安全考虑，已阻止运行这条命令：node'), '本机安全检查已阻止安装程序运行'],
+    ['download', npmCommandError('INVALID_COMMAND', '命令无效：node'), '本机无法启动安装程序'],
+    ['install', npmCommandError('SPAWN_FAILED', '无法启动命令：node'), '本机无法启动安装程序'],
+    ['download', npmCommandError('EXIT_NON_ZERO', '命令执行失败（退出码 1）：node', 'npm error code EACCES\nnpm error syscall open'), 'EACCES'],
+    ['download', npmCommandError('EXIT_NON_ZERO', '命令执行失败（退出码 1）：node', 'npm error code EPERM\nnpm error syscall mkdir'), 'EPERM'],
+    ['download', npmCommandError('EXIT_NON_ZERO', '命令执行失败（退出码 1）：node', 'npm error code EBUSY\nnpm error syscall rename'), 'EBUSY'],
+    ['download', npmCommandError('EXIT_NON_ZERO', '命令执行失败（退出码 1）：node', 'npm error code ETXTBSY\nnpm error syscall open'), 'ETXTBSY'],
+    ['download', Object.assign(new Error('write denied'), { code: 'EACCES' }), 'EACCES'],
+    ['install', npmCommandError('EXIT_NON_ZERO', '命令执行失败（退出码 1）：node', 'npm error code EROFS\nnpm error syscall open'), '只读'],
+  ] as const)('stops a blocked npm %s without downloading again on Windows (%#)', async (stage, failure, reason) => {
+    // 在用的工具不能占着这一次下载才新建的缓存或暂存目录。
+    const probe = vi.spyOn(cliProcesses, 'probeRunningCliProcesses').mockResolvedValue({
+      status: 'checked', processes: [{ processId: 1234, name: 'codex', executablePath: '/opt/codex' }],
+    })
+    let downloads = 0
+    const run = startInstall('codex', 'win32', {
+      verified: vi.fn(), assertAllowed: async () => {}, prepare: vi.fn(),
+      beforeNpm(argv) {
+        if (argv[0] === 'ci') downloads++
+        if (stage === 'download' ? argv[0] === 'ci' : argv.includes('--offline')) throw failure
+      },
+    })
+    await expect(run.job).rejects.toThrow(reason)
+    expect(downloads).toBe(1)
+    expect(probe).not.toHaveBeenCalled()
+    expect(run.sent).not.toContainEqual(expect.objectContaining({ stage: 'switch-route' }))
+    expect(run.finish).not.toHaveBeenCalled()
+    expect(fs.existsSync(run.installedManifest)).toBe(false)
+    expect(fs.readdirSync(run.root)).not.toContainEqual(expect.stringMatching(/^npm-transaction-/))
+  })
+
+  it('explains a blocked Windows command before comparing the official dependency graph', async () => {
+    const beforeNpm = vi.fn(() => { throw npmCommandError('UNSAFE_COMMAND', '已阻止执行：/private/folder') })
+    const run = startInstall('codex', 'win32', {
+      verified: vi.fn(), assertAllowed: async () => {}, prepare: vi.fn(), beforeNpm,
+    })
+    await expect(run.job).rejects.toThrow('本机安全检查已阻止安装程序运行')
+    expect(beforeNpm).toHaveBeenCalledOnce()
+    expect(JSON.stringify(run.sent)).not.toContain('private')
+  })
+
+  it('still probes the active Windows folder when the in-place replacement was denied', async () => {
+    const probe = vi.spyOn(cliProcesses, 'probeRunningCliProcesses').mockResolvedValue({
+      status: 'checked', processes: [{ processId: 1234, name: 'codex', executablePath: 'C:\\tools\\codex.exe' }],
+    })
+    const run = startInstall('codex', 'win32', {
+      verified: vi.fn(), assertAllowed: async () => {}, prepare: vi.fn(),
+      beforeNpm(argv) {
+        if (argv.includes('--offline')) throw npmCommandError('EXIT_NON_ZERO', '命令执行失败', 'npm error code EPERM')
+      },
+    })
+    await expect(run.job).rejects.toThrow('文件被占用，检测到 Codex CLI 正在运行')
+    expect(probe).toHaveBeenCalledOnce()
+    expect(run.sent).not.toContainEqual(expect.objectContaining({ stage: 'switch-route' }))
+  })
+
+  it.runIf(process.platform === 'win32')('stops when a fresh Windows staging folder is busy without blaming a running CLI', async () => {
+    const probe = vi.spyOn(cliProcesses, 'probeRunningCliProcesses').mockResolvedValue({ status: 'checked', processes: [] })
+    const run = startInstall('codex', 'win32', {
+      verified: vi.fn(), assertAllowed: async () => {}, prepare: vi.fn(), windowsExecutionMode: 'trusted-only',
+      beforeNpm(argv) {
+        if (argv.includes('--offline')) throw npmCommandError('EXIT_NON_ZERO', '命令执行失败', 'npm error code EBUSY')
+      },
+    })
+    await expect(run.job).rejects.toThrow('文件被占用（错误码 EBUSY）')
+    expect(probe).not.toHaveBeenCalled()
+    expect(run.sent).not.toContainEqual(expect.objectContaining({ stage: 'switch-route' }))
+    expect(fs.existsSync(run.installedManifest)).toBe(false)
+  })
+
+  it('shows only the local launch failure after a previous registry failed', async () => {
+    let downloads = 0
+    const run = startInstall('codex', 'win32', {
+      verified: vi.fn(), assertAllowed: async () => {}, prepare: vi.fn(),
+      beforeNpm(argv) {
+        if (argv[0] !== 'ci') return
+        if (++downloads === 1) throw npmCommandError('EXIT_NON_ZERO', '命令执行失败', 'npm error code E503')
+        throw npmCommandError('UNSAFE_COMMAND', '已阻止执行：/private/folder')
+      },
+    })
+    const error = await run.job.catch((failure: unknown) => failure)
+    expect(error).toMatchObject({
+      message: expect.stringContaining('本机安全检查已阻止安装程序运行'),
+      cause: { message: expect.stringContaining('E503') },
+    })
+    expect(JSON.stringify(run.sent)).not.toMatch(/E503|private/)
+    expect(downloads).toBe(2)
+  })
+
+  it.each([
+    ['win32', 'E503'], ['win32', 'ECONNRESET'], ['linux', 'EBUSY'], ['darwin', 'EPERM'],
+  ] as const)('still switches sources on %s after %s on a fresh attempt', async (platform, code) => {
+    let downloads = 0
+    const run = startInstall('codex', platform, {
+      verified: vi.fn(), assertAllowed: async () => {}, prepare: vi.fn(),
+      beforeNpm(argv) {
+        if (argv[0] === 'ci') downloads++
+        if (downloads === 1 && (platform === 'win32' ? argv[0] === 'ci' : argv.includes('--offline'))) {
+          throw npmCommandError('EXIT_NON_ZERO', '命令执行失败（退出码 1）：node', `npm error code ${code}`)
+        }
+      },
+    })
+    await run.job
+    expect(downloads).toBe(2)
+    expect(run.sent).toContainEqual(expect.objectContaining({ stage: 'switch-route' }))
+    expect(run.finish).toHaveBeenCalledOnce()
+  })
 
   it.each(['metadata', 'command'])('interrupts active npm %s on revocation and does not retry', async stage => {
     const transfer = new AbortController()
@@ -418,6 +540,61 @@ describe('npm install commit', () => {
     expect(fs.readFileSync(path.join(run.prefix, 'other-tool.txt'), 'utf8')).toBe('untouched')
     expect(committed).not.toHaveBeenCalled()
     expect(installGitRuntime).not.toHaveBeenCalled()
+  })
+
+  it.runIf(process.platform === 'win32')('updates Codex alongside a linked Claude executable in the managed Windows prefix', async () => {
+    const pkg = path.join('node_modules', '@anthropic-ai', 'claude-code')
+    const bin = path.join(pkg, 'bin', 'claude.exe')
+    const native = path.join(pkg, 'node_modules', '@anthropic-ai', 'claude-code-win32-x64', 'claude.exe')
+    const committed = vi.fn()
+    const run = startInstall('codex', 'win32', {
+      verified: vi.fn(), assertAllowed: async () => {}, prepare: vi.fn(), onCommitted: committed,
+      windowsExecutionMode: 'trusted-only',
+      seedPrefix(prefix) {
+        fs.mkdirSync(path.dirname(path.join(prefix, bin)), { recursive: true })
+        fs.mkdirSync(path.dirname(path.join(prefix, native)), { recursive: true })
+        fs.writeFileSync(path.join(prefix, native), 'existing Claude')
+        fs.linkSync(path.join(prefix, native), path.join(prefix, bin))
+      },
+    })
+    await run.job
+    expect(committed).toHaveBeenCalledOnce()
+    expect(run.sent).toContainEqual(expect.objectContaining({ state: 'success' }))
+    expect(fs.existsSync(run.installedManifest)).toBe(true)
+    for (const file of [bin, native]) expect(fs.readFileSync(path.join(run.prefix, file), 'utf8')).toBe('existing Claude')
+  })
+
+  it.runIf(process.platform === 'win32')('preserves the whole verified transaction while its backup is busy and never rolls it back', async () => {
+    const recover = managedCli.ensureManagedNpmLayout
+    const rename = fs.promises.rename
+    const attempts: string[] = []
+    const busy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (path.basename(String(to)) === 'superseded-prefix') {
+        attempts.push(String(from))
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+      await rename(from, to)
+    })
+    const run = startInstall('codex', 'win32', 'trusted')
+    await run.job
+    expect(attempts).toHaveLength(5)
+    expect(run.sent).toContainEqual(expect.objectContaining({ state: 'success' }))
+    const backup = path.join(attempts[0], 'other-tool.txt')
+    expect(fs.readFileSync(backup, 'utf8')).toBe('untouched')
+
+    vi.spyOn(managedPaths, 'managedProductRoot').mockReturnValue(run.root)
+    vi.spyOn(managedPaths, 'managedCliRoot').mockReturnValue(run.root)
+    vi.spyOn(managedPaths, 'managedNpmCacheRoot').mockReturnValue(run.root)
+    vi.spyOn(managedPaths, 'managedNpmPrefix').mockReturnValue(run.prefix)
+    const options = { platform: 'win32' as const, applyWindowsAcl: vi.fn(async () => undefined) }
+    await recover(options)
+    expect(fs.existsSync(run.installedManifest)).toBe(true)
+    expect(fs.readFileSync(backup, 'utf8')).toBe('untouched')
+    busy.mockRestore()
+    await recover(options)
+    expect(fs.existsSync(run.installedManifest)).toBe(true)
+    expect(fs.readFileSync(path.join(run.prefix, 'other-tool.txt'), 'utf8')).toBe('untouched')
+    expect(fs.existsSync(backup)).toBe(false)
   })
 
   it('does not roll back over another directory that appeared during managed verification', async () => {

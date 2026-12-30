@@ -8,6 +8,7 @@ import type { BotsService } from './bots-service'
 import { createBotsKit, settle, until, unwrap } from './bots.test-support'
 import type { CompanionCustomResult, CompanionDetail, CompanionDraft, CompanionNewsResult } from './contract'
 import { buildZip, readWorkbook } from './office-files'
+import * as outputs from './outputs'
 import * as sources from './source-files'
 import { createWebReader, type WebReader } from './web-reader'
 
@@ -972,6 +973,48 @@ describe('building a bot', () => {
     expect(await service.updateDraft({ draftId, revision: revision - 1, name: '旧的' })).toMatchObject({ ok: false, error: { code: 'STALE_REVISION' } })
     expect(await service.getCompanion({ companionId: draftId })).toMatchObject({ ok: false, error: { code: 'COMPANION_NOT_FOUND' } })
     expect(kit.requests).toHaveLength(1)
+  })
+
+  it('warns about paying again when a trial reaches one hour after handover', async () => {
+    const draft = await tried()
+    let handedOver = false
+    kit.answer = async (request) => {
+      await request.onHandedOver({ group: 'g', model: 'm' })
+      handedOver = true
+      return new Promise(() => undefined)
+    }
+    unwrap(await service.tryDraft({ draftId: draft.draftId, revision: draft.revision, clientRequestId: requestId() }))
+    while (!handedOver) await settle()
+    await kit.clock.advance(60 * 60_000)
+    const failed = await untilDraft(draft.draftId, ({ failedAt }) => failedAt === 'trying')
+    expect(failed).toMatchObject({
+      phase: 'reviewing', stopReason: 'result-unknown', result: draft.result,
+      failureMessage: expect.stringContaining('重试可能再次扣费'),
+    })
+    expect(kit.requests).toHaveLength(3)
+  })
+
+  it('keeps the saved answer when the hour expires during workbook output', async () => {
+    const { companionId } = await enabled()
+    answers(result('对账单'))
+    let interrupt!: () => void
+    const save = vi.spyOn(outputs, 'saveOutput').mockImplementationOnce(() => new Promise((_, reject) => {
+      interrupt = () => reject(new Error('写入中断'))
+    }))
+    try {
+      unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+      while (!interrupt) await settle()
+      await kit.clock.advance(60 * 60_000)
+      interrupt()
+      const stopped = await until(read(companionId), ({ state }) => state === 'stopped')
+      expect(stopped.stopReason).toBe('ran-too-long')
+      unwrap(await service.continueRun({ companionId, clientRequestId: requestId() }))
+      await until(read(companionId), ({ state }) => state === 'idle')
+      expect(save).toHaveBeenCalledTimes(2)
+      expect(kit.requests).toHaveLength(3)
+    } finally {
+      save.mockRestore()
+    }
   })
 
   it('keeps the last good result when trying again fails', async () => {

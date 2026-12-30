@@ -1,10 +1,11 @@
-import { Fragment, memo, useLayoutEffect, useMemo, useState, type ReactNode } from 'react'
+import { Fragment, memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ChatConversationDetail, ChatMessageRecord } from '../../../core/chat-contract'
 import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
 import { AssistantRow, UserBubble } from './Bubbles'
 import { FileChanges, type FileChangeActions, type FileDiff } from './FileChanges'
+import { findLast } from './find-last'
 import { formatClock, formatDuration, iconForFile, toSkillBubble } from './format'
 import { Markdown, type MarkdownActions } from './Markdown'
 import { NoticeCard } from './NoticeCard'
@@ -12,7 +13,7 @@ import { canAnswerLater } from './question-draft'
 import type { QuestionLogEntry } from './question-log'
 import { QuestionRecord, UnansweredQuestion } from './QuestionRecord'
 import { Step, StepRow, Subagents, Thinking } from './Steps'
-import { describeInstalling, describeRecharged, describeStop, resumeAction, type NoticeActionId, type StopCause, type StopNotice } from './stop-notice'
+import { describeInstalling, describeRecharged, describeStop, resumeAction, retryChargeWarning, type NoticeActionId, type StopCause, type StopNotice } from './stop-notice'
 import { buildTurn, sameMessages, splitAtRecords, type TranscriptItem, type TurnStop } from './transcript'
 
 export interface TranscriptActions extends MarkdownActions, FileChangeActions {
@@ -43,7 +44,7 @@ interface StopCardProps extends StopProgress {
 function noticeFor(cause: StopCause, { rechargedBalanceLabel, installPercent }: StopProgress): StopNotice {
   if (rechargedBalanceLabel !== undefined && (cause.code ? cause.code === 'INSUFFICIENT_BALANCE' : cause.reason === 'insufficient-balance')) {
     const notice = describeRecharged(rechargedBalanceLabel, cause.hasProgress)
-    return cause.requestSent && !cause.hasProgress ? { ...notice, detail: '重试可能再次扣费' } : notice
+    return cause.requestSent && !cause.hasProgress ? { ...notice, detail: retryChargeWarning } : notice
   }
   if (installPercent !== undefined && cause.code === 'TOOL_NOT_INSTALLED') return describeInstalling(cause.providerName)
   return describeStop({ ...cause, inConversation: true })
@@ -113,7 +114,13 @@ export interface TurnViewProps extends TranscriptProviderInfo, StopProgress {
 function Stopped({ stop, latest, turnId, onAction }: { stop: TurnStop; latest: boolean; turnId: string; onAction: TranscriptActions['onNoticeAction'] }) {
   if (stop.historyMissing) return <div className="conversation-stopped" role="status"><span>已停止。未读到本轮记录，请先核对对话内容。</span></div>
   const resume = resumeAction(stop.hasProgress)
-  return <div className="conversation-stopped"><span>已停止</span>{latest && <Button onClick={() => onAction(resume, turnId)}>{resume === 'continue' ? '继续' : '重试'}</Button>}</div>
+  const warn = latest && resume === 'retry' && stop.requestSent
+  return (
+    <div className="conversation-stopped">
+      <span>{warn ? `已停止，${retryChargeWarning}` : '已停止'}</span>
+      {latest && <Button onClick={() => onAction(resume, turnId)}>{resume === 'continue' ? '继续' : '重试'}</Button>}
+    </div>
+  )
 }
 
 /** 只看正在写的正文；客户打字或对话重读了同一份内容，都不能把这 30 秒往后推。 */
@@ -127,10 +134,33 @@ function StalledReplyHint({ text }: { text: string }) {
   return stalled ? <div className="conversation-step-row waiting" role="status"><Icon name="circle-alert" size={16} />还没收到新内容，网络可能断了</div> : null
 }
 
+/** 展开很长的处理过程时，正文可能还在屏幕外。只在这一段真的出现后才启用末尾的已读判断。 */
+function FoldedReply({ item, actions, onSeen }: ItemProps & { onSeen(key: string): void }) {
+  const body = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const node = body.current
+    if (!node) return
+    const observer = new IntersectionObserver((entries) => {
+      if (!node.isConnected || !entries.at(-1)?.isIntersecting || node.closest('[hidden], [inert]')) return
+      observer.disconnect()
+      onSeen(item.key)
+    })
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [item.key, onSeen])
+  return <div ref={body}><Item item={item} actions={actions} /></div>
+}
+
 function TurnContent(props: TurnViewProps) {
   const { turnId, messages, active, latest, lastStop, waiting, planMarkdown, questions, actions, providerName } = props
   const turn = useMemo(() => buildTurn({ turnId, messages }, { active, lastStop, questions }), [active, lastStop, messages, questions, turnId])
   const { user, items, process, stop, fileChanges } = turn
+  const lastMessage = latest ? messages.at(-1) : undefined
+  const foldedReply = lastMessage?.role === 'assistant' && !turn.answerText && !fileChanges
+    ? findLast(process, (item) => item.type === 'text') : undefined
+  const [seenBody, setSeenBody] = useState<string>()
+  const waitingForBody = foldedReply !== undefined && seenBody !== foldedReply.key
+  const clock = turn.finishedAt && formatClock(turn.finishedAt)
   const showsPlan = planMarkdown !== undefined && !items.some((item) => item.type === 'text' && item.text.trim() === planMarkdown.trim())
   const waitingSubagent = items.some((item) => item.type === 'subagents' && item.agents.some(({ status }) => status === 'awaiting-approval'))
   const last = items.at(-1)
@@ -159,7 +189,9 @@ function TurnContent(props: TurnViewProps) {
         <AssistantRow logo={props.providerLogo}>
           {process.length > 0 && (
             <StepRow icon="list-checks" label="处理过程" note={formatDuration(turn.processDurationMs)} detailsClassName="conversation-process">
-              {process.map((item) => <Item key={item.key} item={item} actions={actions} />)}
+              {process.map((item) => item === foldedReply
+                ? <FoldedReply key={item.key} item={item} actions={actions} onSeen={setSeenBody} />
+                : <Item key={item.key} item={item} actions={actions} />)}
             </StepRow>
           )}
           {rest.filter(({ key }) => key !== props.reopenedQuestionId).map((item) => <Item key={item.key} item={item} actions={actions} canReopen={canResume && !active} />)}
@@ -173,12 +205,16 @@ function TurnContent(props: TurnViewProps) {
           {stop && !(unanswered && canResume && stop.byCustomer) && (stop.byCustomer
             ? <Stopped stop={stop} latest={latest} turnId={turnId} onAction={actions.onNoticeAction} />
             : latest
-              ? <StopCard cause={{ ...stop, requestSent: stop.requestSent || lastStop?.lastStopRequestSent, providerName, modelName: props.modelName, canChangeModel: props.canChangeModel, canCompact: props.canCompact }} turnId={turnId} onAction={actions.onNoticeAction} rechargedBalanceLabel={props.rechargedBalanceLabel} installPercent={props.installPercent} />
+              ? <StopCard cause={{ ...stop, providerName, modelName: props.modelName, canChangeModel: props.canChangeModel, canCompact: props.canCompact }} turnId={turnId} onAction={actions.onNoticeAction} rechargedBalanceLabel={props.rechargedBalanceLabel} installPercent={props.installPercent} />
               : <div className="conversation-stopped"><span>{describeStop({ ...stop, providerName, modelName: props.modelName }).title}</span></div>)}
           {turn.finishedAt && (
             <div className="conversation-reply-footer">
               {turn.answerText && <IconButton icon="copy" iconSize={16} label="复制" onClick={() => actions.onCopy(turn.answerText, 'text')} />}
-              <time dateTime={turn.finishedAt} data-reply-end={latest && (turn.answerText || fileChanges) ? messages.at(-1)?.messageId : undefined}>{formatClock(turn.finishedAt)}</time>
+              {/* 宿主在打开对话时就开始观察终点。保持同一个节点，正文没看到前只显示普通时间。 */}
+              <time dateTime={turn.finishedAt} data-reply-end={turn.answerText || fileChanges ? lastMessage?.messageId : undefined}>
+                {(!foldedReply || waitingForBody) && clock}
+                {foldedReply && <span data-reply-end={lastMessage?.messageId} hidden={waitingForBody}>{!waitingForBody && clock}</span>}
+              </time>
             </div>
           )}
         </AssistantRow>

@@ -8017,6 +8017,163 @@ describe('Windows install handoff (S01)', () => {
     }
   })
 
+  it.each(['EBUSY', 'EPERM', 'EACCES'])('waits for a Windows package locked with %s at both digest checks', async (code) => {
+    const client = new FakeUpdater()
+    const verifyPackageSignature = vi.fn(() => ({ ok: true as const }))
+    const runtime = windowsRuntime({ verifyPackageSignature })
+    const service = createUpdaterService(client, runtime)
+    const locked = Object.assign(new Error('locked'), { code })
+    vi.useFakeTimers()
+    try {
+      runtime.verifyPackageDigest.mockRejectedValueOnce(locked)
+      client.emit('update-downloaded', setupInfo())
+      await vi.advanceTimersByTimeAsync(0)
+      expect(runtime.verifyPackageDigest).toHaveBeenCalledOnce()
+      expect(verifyPackageSignature).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(service.getState().phase).toBe('downloaded')
+      expect(verifyPackageSignature).toHaveBeenCalledOnce()
+
+      runtime.verifyPackageDigest.mockRejectedValueOnce(locked)
+      service.install()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(runtime.windowsInstallHandoff).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(runtime.verifyPackageDigest).toHaveBeenCalledTimes(4)
+      expect(runtime.windowsInstallHandoff).toHaveBeenCalledOnce()
+      expect(client.downloadUpdate).not.toHaveBeenCalled()
+    } finally {
+      service.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps a locked, unverified download for local verification against the next matching offer', async () => {
+    const client = new FakeUpdater()
+    const verifyPackageSignature = vi.fn(() => ({ ok: true as const }))
+    const runtime = windowsRuntime({ verifyPackageSignature })
+    const service = createUpdaterService(client, runtime)
+    vi.useFakeTimers()
+    try {
+      runtime.verifyPackageDigest.mockRejectedValue(Object.assign(new Error(setupFile), { code: 'EBUSY' }))
+      client.emit('update-available', setupInfo())
+      client.emit('update-downloaded', setupInfo())
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(service.getState()).toMatchObject({
+        phase: 'error', failedStep: 'download', error: { message: expect.stringContaining('文件正被别的程序占用') },
+      })
+      expect(service.getState().error?.message).not.toMatch(/重新下载|测试 用户/)
+      expect(verifyPackageSignature).not.toHaveBeenCalled()
+      expect(() => service.install()).toThrow('更新尚未下载并校验完成')
+
+      const offer = setupInfo()
+      const entry = { ...offer.files[0], signature: 'fresh' }
+      client.checkForUpdates.mockImplementation(async () => {
+        client.emit('update-available', { ...updateInfo(), files: [entry] })
+      })
+      runtime.verifyPackageDigest.mockResolvedValue(true)
+      await service.check({ manual: true })
+      await service.download()
+      expect(client.downloadUpdate).not.toHaveBeenCalled()
+      expect(runtime.verifyPackageDigest).toHaveBeenLastCalledWith(setupFile, digest)
+      expect(verifyPackageSignature).toHaveBeenCalledWith('1.1.0', entry)
+      expect(service.getState().phase).toBe('downloaded')
+    } finally {
+      service.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['new digest', 'bad signature'] as const)('does not carry trust across a locked download and a %s', async (change) => {
+    const client = new FakeUpdater()
+    const verifyPackageSignature = vi.fn(() => ({
+      ok: false as const, code: 'UPDATE_SIGNATURE_INVALID' as const, message: '签名无效',
+    }))
+    const runtime = windowsRuntime({ verifyPackageSignature })
+    const service = createUpdaterService(client, runtime)
+    vi.useFakeTimers()
+    try {
+      runtime.verifyPackageDigest.mockRejectedValue(Object.assign(new Error('locked'), { code: 'EPERM' }))
+      client.emit('update-downloaded', setupInfo())
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(service.getState().error?.code).toBe('UPDATE_PACKAGE_BUSY')
+      runtime.verifyPackageDigest.mockResolvedValue(true)
+      runtime.verifyPackageDigest.mockClear()
+      const offer = setupInfo()
+      if (change === 'new digest') offer.files[0].sha512 = 'replacement'
+      client.emit('update-available', offer)
+      await service.download()
+      if (change === 'new digest') {
+        expect(client.downloadUpdate).toHaveBeenCalledOnce()
+        expect(runtime.verifyPackageDigest).not.toHaveBeenCalled()
+      } else {
+        expect(client.downloadUpdate).not.toHaveBeenCalled()
+        expect(verifyPackageSignature).toHaveBeenCalledOnce()
+        expect(service.getState().error?.code).toBe('UPDATE_SIGNATURE_INVALID')
+      }
+      expect(() => service.install()).toThrow('更新尚未下载并校验完成')
+      expect(runtime.windowsInstallHandoff).not.toHaveBeenCalled()
+    } finally {
+      service.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('stops retrying a locked package superseded during download or withdrawn during installation', async () => {
+    const client = new FakeUpdater()
+    const runtime = windowsRuntime()
+    const service = createUpdaterService(client, runtime)
+    const locked = Object.assign(new Error('locked'), { code: 'EBUSY' })
+    vi.useFakeTimers()
+    try {
+      runtime.verifyPackageDigest.mockRejectedValueOnce(locked)
+      client.emit('update-downloaded', setupInfo())
+      await vi.advanceTimersByTimeAsync(0)
+      client.emit('update-downloaded', setupInfo('1.2.0'))
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(service.getState()).toMatchObject({ phase: 'downloaded', availableVersion: '1.2.0', error: null })
+      expect(runtime.verifyPackageDigest).toHaveBeenCalledTimes(2)
+
+      runtime.verifyPackageDigest.mockRejectedValueOnce(locked)
+      service.install()
+      await vi.advanceTimersByTimeAsync(0)
+      service.setServiceStatus({ maintenance: null, badVersions: ['1.2.0'], rollout: null })
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(runtime.verifyPackageDigest).toHaveBeenCalledTimes(3)
+      expect(service.getState()).toMatchObject({ phase: 'idle', availableVersion: null })
+      expect(runtime.installQuitAborted).toHaveBeenCalledOnce()
+      expect(runtime.windowsInstallHandoff).not.toHaveBeenCalled()
+    } finally {
+      service.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the verified package when the final read stays locked but refuses changed bytes on retry', async () => {
+    const runtime = windowsRuntime()
+    const { service } = await downloaded(runtime)
+    vi.useFakeTimers()
+    try {
+      runtime.verifyPackageDigest.mockRejectedValue(Object.assign(new Error('locked'), { code: 'EACCES' }))
+      service.install()
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(service.getState()).toMatchObject({
+        phase: 'downloaded', failedStep: 'install', error: { message: expect.stringContaining('文件正被别的程序占用') },
+      })
+      expect(service.getState().installHandoffLocked).toBeUndefined()
+      expect(runtime.installQuitAborted).toHaveBeenCalledOnce()
+      runtime.verifyPackageDigest.mockResolvedValueOnce(false)
+      service.install()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(service.getState()).toMatchObject({ phase: 'error', error: { code: 'UPDATE_PACKAGE_CHANGED' } })
+      expect(runtime.windowsInstallHandoff).not.toHaveBeenCalled()
+      expect(runtime.quitForInstall).not.toHaveBeenCalled()
+    } finally {
+      service.dispose()
+      vi.useRealTimers()
+    }
+  })
+
   it('stops before any elevation prompt when the package no longer matches what was verified, and goes back to downloading', async () => {
     const runtime = windowsRuntime()
     const { client, service } = await downloaded(runtime)
@@ -8082,16 +8239,18 @@ describe('Windows install handoff (S01)', () => {
     service.dispose()
   })
 
-  it('reports a handoff that did not get through with the message customers already know, and stays installable', async () => {
-    const runtime = windowsRuntime({ windowsInstallHandoff: vi.fn<Handoff>(async () => ({ kind: 'failed', reason: '安装脚本没有启动' })) })
+  it.each(['安装脚本没有启动', '提权请求退出码 5', '安装脚本停在 failed'])('reports a failed handoff without assuming a cancelled prompt (%s)', async (reason) => {
+    const runtime = windowsRuntime({ windowsInstallHandoff: vi.fn<Handoff>(async () => ({ kind: 'failed', reason })) })
     const { service } = await downloaded(runtime)
     clickInstall(service)
     await vi.waitFor(() => expect(service.getState().error?.code).toBe('UPDATE_HANDOFF_FAILED'))
     expect(service.getState()).toMatchObject({
       phase: 'downloaded',
       failedStep: 'install',
-      error: { message: expect.stringContaining('可能是 Windows 授权窗口被关闭'), detail: '安装脚本没有启动' },
+      error: { message: expect.stringContaining('重新安装'), detail: reason },
     })
+    expect(service.getState().error?.message).not.toMatch(/授权窗口|「是」|取消|退出码/)
+    expect(runtime.quitForInstall).not.toHaveBeenCalled()
     expect(runtime.installQuitAborted).toHaveBeenCalledOnce()
     expect(service.install()).toEqual({ accepted: true })
     service.dispose()

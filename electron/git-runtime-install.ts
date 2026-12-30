@@ -135,6 +135,34 @@ function errorText(reason: unknown): string {
   return '未知错误'
 }
 
+function failLocalInstall(options: InstallGitRuntimeOptions, source: GitRuntimeSource | null, reason: string): never {
+  const message = 'Git 安装失败，' + reason
+  report(options, { phase: 'error', source, message, percent: null })
+  throw new Error(message)
+}
+
+function errorCode(error: unknown): unknown {
+  return error && typeof error === 'object' && 'code' in error ? error.code : undefined
+}
+
+function localFileFailure(error: unknown): string | null {
+  // A network error can also carry a path or EACCES. Only file operations
+  // from downloadWithResume should stop the source loop.
+  const syscall = error && typeof error === 'object' && 'syscall' in error ? error.syscall : undefined
+  const fileOperation = typeof syscall === 'string' && /^(open|write|fsync|fstat|lstat|close|mkdir)$/.test(syscall)
+  if (syscall && !fileOperation) return null
+  const code = errorCode(error)
+  if (code === 'ENOSPC' || code === 'EDQUOT') return '磁盘空间不足，请清理后重试。'
+  if (code === 'EACCES' || code === 'EPERM') {
+    return '本机拒绝访问临时文件夹，无法保存 Git 安装包。请检查文件夹权限和安全软件的拦截记录后重试。'
+  }
+  if (code === 'EBUSY' || code === 'ETXTBSY') return 'Git 安装包文件被占用，请关闭正在使用它的程序后重试。'
+  if (code === 'EROFS' || code === 'EIO' || fileOperation || errorText(error) === '安装包写入磁盘失败') {
+    return '本机无法写入 Git 安装包，请检查临时文件夹是否可写后重试。'
+  }
+  return null
+}
+
 export function normalizeGitRuntimeArchitecture(architecture: NodeJS.Architecture): GitRuntimeArchitecture {
   if (architecture === 'x64' || architecture === 'arm64') return architecture
   throw new Error(`本机处理器（${architecture}）暂不支持自动安装 Git`)
@@ -370,13 +398,19 @@ const defaultDependencies: GitRuntimeInstallerDependencies = {
   removeTemporaryDirectory: (directory) => fs.promises.rm(directory, { recursive: true, force: true }),
 }
 
-async function installFromSource(
+interface DownloadedGitInstaller {
+  installerPath: string
+  sha256: string
+  size: number
+}
+
+async function downloadFromSource(
   source: GitRuntimeDownloadSource,
   architecture: GitRuntimeArchitecture,
   temporaryDirectory: string,
   options: InstallGitRuntimeOptions,
   dependencies: GitRuntimeInstallerDependencies,
-): Promise<void> {
+): Promise<DownloadedGitInstaller> {
   const expectedSha256 = dependencies.expectedSha256(architecture)
   // 前一个源失败可能留下半截文件，各源分开放。
   const installerPath = path.join(temporaryDirectory, `${source.id}-${gitForWindowsInstallerFileName(architecture)}`)
@@ -389,27 +423,49 @@ async function installFromSource(
   const download = await downloadInstaller(source, installerPath, options, dependencies)
   report(options, { phase: 'verifying', source: source.id, message: '正在校验安装包完整性', percent: null })
   if (download.sha256 !== expectedSha256) throw new Error('安装包与官方发布版本不一致')
+  return { installerPath, ...download }
+}
+
+// Both sources must serve the same pinned bytes. After this point another
+// download cannot fix a local failure and could start the installer twice.
+async function runGitInstaller(
+  source: GitRuntimeSource,
+  download: DownloadedGitInstaller,
+  options: InstallGitRuntimeOptions,
+  dependencies: GitRuntimeInstallerDependencies,
+): Promise<void> {
+  const { installerPath } = download
   const trustedOnly = options.temporaryDirectoryMode !== 'same-user'
   const plan = buildGitRuntimeInstallPlan(installerPath, trustedOnly, options.environment ?? process.env)
   let assertUnchanged: (() => void) | undefined
-  if (options.beforeNewInstall) {
-    assertUnchanged = await verifyWorkbenchRuntimeInstaller(installerPath, download, 'Git 安装包')
-  } else {
-    const stat = await fs.promises.stat(installerPath)
-    if (!stat.isFile() || stat.size !== download.size || await hashFileSha256(installerPath) !== expectedSha256) {
-      throw new Error('安装包在校验后被修改')
-    }
-  }
-  report(options, { phase: 'installing', source: source.id, message: '正在安装 Git', percent: null })
   try {
-    if (options.beforeNewInstall) await options.beforeNewInstall()
-    assertUnchanged?.()
-    options.assertCurrent?.()
-  } catch (cause) {
-    throw new GitInstallStopped('无法继续安装 Git', { cause })
+    if (options.beforeNewInstall) {
+      assertUnchanged = await verifyWorkbenchRuntimeInstaller(installerPath, download, 'Git 安装包')
+    } else {
+      const stat = await fs.promises.stat(installerPath)
+      if (!stat.isFile() || stat.size !== download.size || await hashFileSha256(installerPath) !== download.sha256) {
+        throw new Error('安装包在校验后被修改')
+      }
+    }
+  } catch {
+    throwIfAborted(options.signal)
+    failLocalInstall(options, source, '本机无法读取 Git 安装包或安装包在校验后被修改。请检查安全软件的拦截记录后重试。')
   }
+  report(options, { phase: 'installing', source, message: '正在安装 Git', percent: null })
+  if (options.beforeNewInstall) await options.beforeNewInstall()
+  assertUnchanged?.()
+  options.assertCurrent?.()
   throwIfAborted(options.signal)
-  await dependencies.runProcess(plan, options.signal)
+  try {
+    await dependencies.runProcess(plan, options.signal)
+  } catch (error) {
+    throwIfAborted(options.signal)
+    const code = errorCode(error)
+    if (code === 'SPAWN_FAILED' || code === 'UNSAFE_COMMAND' || code === 'EPERM' || code === 'EACCES') {
+      failLocalInstall(options, source, '本机无法启动 Git 安装程序。请检查安全软件的拦截记录，或联系电脑管理员。')
+    }
+    failLocalInstall(options, source, localFileFailure(error) ?? 'Git 安装程序未能完成安装。请检查安装目录权限和安全软件的拦截记录后重试。')
+  }
 }
 
 /**
@@ -472,18 +528,19 @@ export async function installGitRuntimeWith(
   try {
     temporaryDirectory = await dependencies.createTemporaryDirectory()
   } catch (error) {
-    const message = `Git 安装失败：无法创建临时目录（${errorText(error)}）`
-    report(options, { phase: 'error', source: null, message, percent: null })
-    throw new Error(message)
+    failLocalInstall(options, null, localFileFailure(error) ?? '本机无法创建临时文件夹，请检查文件夹权限后重试。')
   }
   try {
     for (const source of gitRuntimeDownloadSources(options.networkRegion, architecture)) {
       throwIfAborted(options.signal)
+      let installer: DownloadedGitInstaller
       try {
-        await installFromSource(source, architecture, temporaryDirectory, options, dependencies)
+        installer = await downloadFromSource(source, architecture, temporaryDirectory, options, dependencies)
       } catch (error) {
         if (error instanceof GitInstallStopped) throw error.cause
         if (options.signal?.aborted) throw error
+        const local = localFileFailure(error)
+        if (local) failLocalInstall(options, source.id, local)
         failures.push(`${source.label}：${errorText(error)}`)
         report(options, {
           phase: 'checking',
@@ -493,6 +550,7 @@ export async function installGitRuntimeWith(
         })
         continue
       }
+      await runGitInstaller(source.id, installer, options, dependencies)
       return await verifyInstalledGit(source.id, architecture, options)
     }
   } finally {

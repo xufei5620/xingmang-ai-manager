@@ -61,8 +61,10 @@ interface DataPageProps extends PrivacyProps {
   backupLimit: number
   /** 导出、导入没接通就不给，那一行也不显示。 */
   transfer?: DataTransfer
-  /** 没读到就不给，不显示一个点了没内容的按钮。 */
+  /** 预览有本地正文，正式版沿用帮助页的两个固定链接。 */
   legalDocuments?: ReadonlyArray<LoginLegalDocument>
+  onOpenTerms?(): void
+  onOpenPolicy?(): void
   /** 一进来就开着的弹窗，例如从别处点“查看备份”过来。 */
   initialDialog?: DataDialog
   onCleanUp(): Promise<SettingsActionResult>
@@ -135,6 +137,10 @@ function PrivacyRows(props: PrivacyProps) {
         title={<span role="status">{status}</span>}
         description={unavailable ? problemReportingUnavailable : `要停止发送所有错误报告和匿名使用统计，请同时关闭以上两项。${problemReportingExplanation}`}
       />
+      <SettingsRow
+        title="登录后的版本报告"
+        description="星芒通常每天向管理后台发送一次报告，包含账号所属服务、账号编号、星芒版本、操作系统和芯片架构。切换账号或升级后，当天可能再次发送。版本报告不受这两个开关影响。"
+      />
     </>
   )
 }
@@ -183,7 +189,14 @@ export function DataPage(props: DataPageProps) {
       <SettingsCard>
         <PrivacyRows {...props} />
         <SettingsRow title="运行日志"><Button aria-label="查看运行日志" onClick={props.onOpenLogs}>查看</Button></SettingsRow>
-        {legalDocuments && <SettingsRow title="用户协议和隐私政策"><Button aria-label="查看用户协议和隐私政策" onClick={() => setDialog('legal')}>查看</Button></SettingsRow>}
+        {legalDocuments?.length ? (
+          <SettingsRow title="用户协议和隐私政策"><Button aria-label="查看用户协议和隐私政策" onClick={() => setDialog('legal')}>查看</Button></SettingsRow>
+        ) : props.onOpenPolicy && (
+          <SettingsRow title={props.onOpenTerms ? '用户协议和隐私政策' : '隐私政策'} className="wraps">
+            {props.onOpenTerms && <Button onClick={props.onOpenTerms}>查看用户协议</Button>}
+            <Button onClick={props.onOpenPolicy}>查看隐私政策</Button>
+          </SettingsRow>
+        )}
       </SettingsCard>
       {dialog === 'backups' && <BackupDialog backups={props.backups} limit={props.backupLimit} {...props.backupHandlers} onClose={closeDialog} />}
       {transfer && dialog === 'export' && <ExportDialog parts={transfer.exportParts} state={transfer.exportState} {...transfer.exportHandlers} onClose={() => leaveTransfer()} />}

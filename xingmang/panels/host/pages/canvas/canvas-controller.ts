@@ -82,6 +82,8 @@ export interface CanvasViewState extends PendingCreations {
   readonly prompt: string
   readonly references: readonly CanvasAssetSummary[]
   readonly videoPrompt: string
+  /** 正在截取、保存画面的那一段，存好以前不能再截。 */
+  readonly grabbing?: string
   /** 首帧、尾帧，按顺序。 */
   readonly frames: readonly Pick<CanvasAssetSummary, 'assetId'>[]
   readonly assets: readonly CanvasAssetSummary[]
@@ -180,6 +182,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   let removedAssets: { readonly ids: readonly string[]; readonly at: number; readonly actionGroup: symbol } | undefined
   let connectionLifetime: AbortController | undefined
   let optionRead: { reconnected: boolean } | undefined
+  let openedPictureTools = false
   /** 改图没成要重做时，涂的位置只有这里还记着。 */
   const editRequests = new Map<string, { readonly assetId: string; readonly request: EditRequest }>()
 
@@ -207,7 +210,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     if (result.ok) return result.data
     const { code, customerMessage } = result.error
     const problem = code === 'PICTURE_ELSEWHERE' || code === 'FOLDER_NOT_READY' ? 'elsewhere' : code === 'NOT_FOUND' ? 'missing' : undefined
-    return { problem, customerMessage }
+    return { code, problem, customerMessage }
   }, () => set({}))
   const picture: PictureUrl = (assetId, size = 'thumbnail') => pictures.get(assetId, size)?.dataUrl
   const clip: ClipOf = (assetId) => pictures.get(assetId, 'thumbnail')?.video
@@ -228,18 +231,23 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     return result.ok
   }
 
-  /**
-   * 放一段视频、截一张画面之前要它的地址。封面没读出来的就没有地址，点那一下再去问一次：
-   * 在就补上，文件已经不在了，把主进程那句话说给客户，不能点了没反应。
-   */
+  /** 播放、截帧和添加到画布都等同一份封面。暂时没读到的，点的时候再取一次。 */
+  async function readClip(assetId: string) {
+    const signal = connectionLifetime?.signal
+    if (!signal || signal.aborted) return
+    const image = await pictures.load(assetId, 'thumbnail')
+    if (signal.aborted) return
+    if (image?.video?.mediaUrl) return image
+    const code = pictures.code(assetId, 'thumbnail')
+    if (code === 'FOLDER_NOT_READY') folderLost()
+    const text = code === 'PICTURE_ELSEWHERE'
+      ? '视频在原来的素材文件夹里，接上那块硬盘后再试。'
+      : pictures.message(assetId, 'thumbnail') || '这段视频暂时打不开，请稍后再试。'
+    if (code !== 'CANCELLED') notify({ text })
+  }
+
   async function findClip(assetId: string | undefined): Promise<string | undefined> {
-    if (assetId === undefined) return undefined
-    const known = clip(assetId)?.mediaUrl
-    if (known) return known
-    let mediaUrl: string | undefined
-    await load((current) => current.getAssetImage({ assetId, size: 'thumbnail' }), ({ video }) => { mediaUrl = video?.mediaUrl })
-    if (mediaUrl) await pictures.load(assetId, 'thumbnail')
-    return mediaUrl
+    return assetId === undefined ? undefined : (await readClip(assetId))?.video?.mediaUrl
   }
 
   function folderLost(): void {
@@ -249,6 +257,15 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   const loadProjects = () => load((current) => current.listProjects(), (projects) => set({ projects }))
   const loadClassic = async () => state.overview?.features.classicImport === true && load((current) => current.listClassicProjects(), (classic) => set({ classic }), true)
   const loadTemplates = () => load((current) => current.listTemplates(), (templates) => set({ templates }))
+
+  function receiveOptions(options: CanvasGenerationOptions): void {
+    const videoFailed = options.videoGroupsIncomplete || options.videoUnavailable?.startsWith('没有读到')
+    set({
+      options, readingOptions: optionRead !== undefined,
+      optionsFailure: options.imageGroupsIncomplete ? 'all' : videoFailed ? 'video' : undefined,
+      selections: settleSelections(options, state.selections),
+    })
+  }
 
   async function loadOptions(request?: { readonly prepareForGeneration: true }): Promise<void> {
     const current = api
@@ -263,13 +280,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     if (!result.ok && result.error.code === 'FOLDER_NOT_READY') folderLost()
     if (!state.overview?.folderReady) return set({ readingOptions: false })
     if (result.ok) {
-      const options = result.data
-      const videoFailed = options.videoUnavailable === videoModelsNotRead
-      const selections = settleSelections(options, state.selections)
-      set({
-        options, readingOptions: false, optionsFailure: videoFailed ? 'video' : undefined,
-        selections: videoFailed ? { ...selections, video: state.selections.video } : selections,
-      })
+      receiveOptions(result.data)
     } else if (result.error.code === 'MODEL_UNAVAILABLE') {
       // 历史账号还没有可用的绘图密钥。联网和「重新读取」都不能替客户点「生成」。
       set({ readingOptions: false, optionsFailure: 'prepare' })
@@ -280,7 +291,12 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       set({ options: missingVideo ? { ...options, videoUnavailable: videoModelsNotRead } : options, readingOptions: false, optionsFailure: 'all' })
     }
     // 主进程会合并同时在读的请求。断网那次还没回来就连上了，等它确实失败再补读一次。
-    if (pending.reconnected && state.online && state.optionsFailure) await loadOptions()
+    if (pending.reconnected && shouldRecoverOptions()) await loadOptions()
+  }
+
+  /** 自动补读只管上次没读成的。需要客户点「生成」准备的，仍等客户自己点。 */
+  function shouldRecoverOptions(section?: 'image' | 'video'): boolean {
+    return state.online && (state.optionsFailure === 'all' || (section !== 'image' && state.optionsFailure === 'video'))
   }
 
   function retryOptions(): void {
@@ -296,7 +312,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     set({ online })
     if (!online) return
     if (optionRead) optionRead.reconnected = true
-    else retryOptions()
+    else if (shouldRecoverOptions()) void loadOptions()
   }
 
   async function loadTurns(place: TurnPlace, fresh = false): Promise<void> {
@@ -429,6 +445,13 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       if (result.error.code === 'NO_ANSWER') {
         notify({ text: '没有得到回应，可能已经提交。请先看看有没有做出来，不要马上重做。' })
         return await refreshTurns()
+      }
+      // 型号缓存可能刚过期，主进程在下单前才发现缺组。只让客户重读，绝不重放刚才的生成。
+      if (result.error.code === 'IMAGE_GROUP_UNREAD' || result.error.code === 'VIDEO_GROUP_UNREAD') {
+        if (api !== current) return
+        return receiveOptions(result.error.code === 'IMAGE_GROUP_UNREAD'
+          ? { ...state.options, image: [], imageGroupsIncomplete: true }
+          : { ...state.options, video: [], videoGroupsIncomplete: true, videoUnavailable: result.error.customerMessage })
       }
       refuse(result.error)
     } finally {
@@ -628,19 +651,28 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   }
 
   /** 从别的页面送图过来：放到正开着的、或者最近一张画布上，都没有就新建。 */
-  async function addToBoard(assetIds: readonly string[], kind?: 'video'): Promise<void> {
+  async function addToBoard(assetIds: readonly string[], video?: Pick<NewPicture, 'kind' | 'ratio' | 'durationLabel'>): Promise<void> {
     if (assetIds.length === 0 || !await findRoom() || !session) return
     const left = session.place({
-      pictures: assetIds.map((assetId) => ({ id: crypto.randomUUID(), title: titleOf(assetId), assetId, ...(kind ? describeClip(assetId) : {}) })), center: besideContent(session.read().history.present, assetIds.length),
+      pictures: assetIds.map((assetId) => ({ id: crypto.randomUUID(), title: titleOf(assetId), assetId, ...video })), center: besideContent(session.read().history.present, assetIds.length),
     })
     openSession(session)
     tell(describeLeft(left))
+    if (!left && video && !video.durationLabel) notify({ text: '已添加到画布，没能读到这段视频的时长。' })
   }
 
-  /** 视频放到画布上那一格：照它自己的宽高摆，写上多长。 */
-  function describeClip(assetId: string): Pick<NewPicture, 'kind' | 'ratio' | 'durationLabel'> {
-    const { width, height, video: made } = pictures.get(assetId, 'thumbnail') ?? { width: 16, height: 9 }
-    return { kind: 'video', ratio: `${width}:${height}`, ...(made?.durationSeconds ? { durationLabel: describeDuration(made.durationSeconds) } : {}) }
+  /** 先读到视频的宽高再放，免得把还没读完的竖视频当成横的存进画布。 */
+  async function addClipToBoard(assetId: string | undefined): Promise<void> {
+    if (!assetId) return
+    const stillWanted = claimOpening()
+    const image = await readClip(assetId)
+    if (!image || !stillWanted()) return
+    const saved = state.assets.find((asset) => asset.assetId === assetId && asset.kind === 'video')
+    // 素材库量不出尺寸时用 1 占位。清单上也没有，就不猜。
+    const { width, height } = image.width > 1 && image.height > 1 ? image : saved ?? image
+    if (!(width > 1 && height > 1)) return notify({ text: '没有读到这段视频的尺寸，暂时不能添加到画布。' })
+    const seconds = image.video?.durationSeconds ?? saved?.durationSeconds
+    await addToBoard([assetId], { kind: 'video', ratio: `${width}:${height}`, ...(seconds ? { durationLabel: describeDuration(seconds) } : {}) })
   }
 
   function titleOf(assetId: string): string | undefined {
@@ -1122,7 +1154,6 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
 
   /** 客户点过「查询结果」的那几段。取回来可能要好几分钟，有了说法再告诉他。 */
   const askedClips = new Set<string>()
-  let grabbing = false
 
   function tellAsked(turn: CanvasTurn): void {
     for (const { outputId, status } of turn.outputs) {
@@ -1225,14 +1256,14 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     repeat: repeatVideo,
     editAgain,
     find: (outputId: string) => findClip(assetOf('video', outputId)),
-    addToBoard: (outputId: string) => addToBoard(only(assetOf('video', outputId)), 'video'),
+    addToBoard: (outputId: string) => addClipToBoard(assetOf('video', outputId)),
     /** 截下来的跟自己上传的图一样，放进「我的素材」。 */
     async grabFrame(outputId: string, seconds: number) {
       const found = findOutput(state.turns.video, outputId)
       const clipId = found?.output.assetId
-      if (!found || !clipId || grabbing) return
+      if (!found || !clipId || state.grabbing !== undefined) return
       // 存好了才算完：连点几下只留一张。
-      grabbing = true
+      set({ grabbing: outputId })
       try {
         const mediaUrl = await findClip(clipId)
         if (!mediaUrl) return
@@ -1242,12 +1273,13 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
           await load((current) => current.getAssetImage({ assetId: clipId, size: 'preview' }), () => notify({ text: '没有截到画面，请看看这段视频能不能播放，再试一次。' }))
           return
         }
-        const name = `${[...found.turn.prompt.replace(/\s+/g, ' ')].slice(0, 30).join('')} 画面.png`
+        const title = [...found.turn.prompt.replace(/[\s\p{Cc}]+/gu, ' ').trim()].slice(0, 30).join('').trimEnd()
+        const name = title ? `${title} 画面.png` : '画面.png'
         await load((current) => current.importPictureBytes({ name, bytes }), ({ assetId }) => notify({
           text: '已截取画面，放进了「我的素材」', actionLabel: '添加到画布', onAction: () => void addToBoard([assetId]),
         }))
       } finally {
-        grabbing = false
+        set({ grabbing: undefined })
       }
     },
     download: (outputId: string) => download(only(assetOf('video', outputId))),
@@ -1469,7 +1501,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     upload: () => importTo(() => undefined, true),
     more: loadMoreAssets,
     find: findClip,
-    addToBoard: (assetId: string) => addToBoard([assetId], state.assets.some((asset) => asset.assetId === assetId && asset.kind === 'video') ? 'video' : undefined),
+    addToBoard: (assetId: string) => state.assets.some((asset) => asset.assetId === assetId && asset.kind === 'video') ? addClipToBoard(assetId) : addToBoard([assetId]),
     edit: (assetId: string) => editAsset(assetId),
     download: (assetId: string) => download([assetId]),
     async remove(assetId: string) {
@@ -1556,6 +1588,12 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   }
 
   function open(section: CanvasSection): void {
+    // 首次进入绘图页沿用打开画布时的读取，避免一次点击问两遍。视频页的错误提示明确让客户点左栏重读。
+    if (section === 'image' || section === 'edit' || section === 'kit' || section === 'board') {
+      if (openedPictureTools && !state.options.image.length && shouldRecoverOptions('image')) void loadOptions()
+      openedPictureTools = true
+    }
+    if (section === 'video' && shouldRecoverOptions('video')) void loadOptions()
     // 点左栏的「新画布」会回到没存过的那一张。
     if (section === 'board' && !session) return newBoard()
     set({ section, choosingFolder: false, arrivedNodeId: undefined })
@@ -1564,8 +1602,6 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       void loadClassic()
     }
     if (section === 'image' || section === 'edit' || section === 'kit' || section === 'video') void loadTurns(section)
-    // 上次没问到有哪些模型的，回到这一页再问一次。
-    if (section === 'video' && state.options.videoUnavailable) void loadOptions()
     if (section === 'assets' || section === 'upscale') void loadAssets()
     if (section === 'templates') void loadTemplates()
     if (section === 'prompts') void promptShelf.load()
@@ -1587,6 +1623,9 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       return () => { listeners.delete(listener) }
     },
     picture,
+    async retryPicture(assetId: string) {
+      if (pictures.problem(assetId) === 'unreadable') await pictures.load(assetId, 'thumbnail')
+    },
     clip,
     paintBoard: createBoardPainter(picture, clip, pictures.problem),
     /** 原图有多大。大图、小图哪一份先到都写着。 */
@@ -1594,6 +1633,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     /** 登录的那一份接口。同一个人续期会换一份，换的时候把没存的先存上、漏掉的结果补回来。 */
     connect(next: CanvasApi) {
       const again = state.overview !== undefined
+      openedPictureTools = false
       const replaced = api && api !== next
       api = next
       if (replaced) {

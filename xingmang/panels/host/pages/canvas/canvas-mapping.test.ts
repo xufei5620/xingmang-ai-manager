@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import { describe, expect, it, vi } from 'vitest'
 import type { CanvasGenerationOptions, CanvasOutput, CanvasTurn } from '../../../../core/canvas-contract'
 import { startHistory } from '../../../pages/canvas/board/board-history'
@@ -86,6 +87,24 @@ describe('canvas mapping', () => {
     expect(resolveChoice([], 'image', first.image)).toBeNull()
   })
 
+  it('keeps every other choice across random size clicks while the chosen provider is missing', () => {
+    const initial = settleSelections(sampleOptions)
+    const chosen = settleSelections(sampleOptions, { ...initial, image: { ...initial.image, providerId: 'google' } })
+    const click = fc.oneof(fc.record({ amount: fc.constantFrom(1, 2, 4) }), fc.record({ ratio: fc.constantFrom('1:1', '3:4', '9:16') }))
+    fc.assert(fc.property(fc.array(fc.tuple(fc.boolean(), click), { minLength: 1 }), (steps) => {
+      let selections = chosen
+      let expected = chosen.image
+      for (const [partial, change] of steps) {
+        const options: CanvasGenerationOptions = { image: partial ? [sampleOptions.image[0]] : [], video: [], imageGroupsIncomplete: true }
+        expected = { ...expected, ...change }
+        selections = settleSelections(options, { ...selections, image: { ...selections.image, ...change } })
+        expect(selections.image).toEqual(expected)
+        expect(resolveChoice(options.image, 'image', selections.image)).toBeNull()
+      }
+      expect(settleSelections(sampleOptions, selections).image).toEqual(expected)
+    }))
+  })
+
   it('follows a picture through every edit made from it, newest first', () => {
     const done = (assetId: string): CanvasOutput => ({ outputId: assetId, status: 'done', assetId })
     const turns = [
@@ -150,6 +169,23 @@ describe('canvas pictures', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('distinguishes a finished thumbnail read with no usable data from a pending read', async () => {
+    const fetchImage = vi.fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ customerMessage: '暂时无法显示。' })
+      .mockResolvedValueOnce(image('a'))
+    const pictures = createCanvasPictures(fetchImage, () => undefined)
+    const pending = pictures.load('a', 'thumbnail')
+    expect(pictures.problem('a')).toBeUndefined()
+    await pending
+    expect(pictures.problem('a')).toBe('unreadable')
+    await pictures.load('a', 'thumbnail')
+    expect(pictures.problem('a')).toBe('unreadable')
+    await pictures.load('a', 'thumbnail')
+    expect(pictures.problem('a')).toBeUndefined()
+    expect(pictures.get('a', 'thumbnail')).toEqual(image('a'))
   })
 
   it('does not keep asking for a picture that is gone until told to try again', async () => {

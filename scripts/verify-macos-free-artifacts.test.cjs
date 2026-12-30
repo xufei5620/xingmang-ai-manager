@@ -65,6 +65,7 @@ const {
   parseHdiutilMountPoints,
   formatSha256Manifest,
   hashArtifactFiles,
+  inspectMacArtifactChannel,
   parseDesignatedRequirement,
   parseDeveloperIdRequirement,
   parseLatestMacMetadata,
@@ -1262,6 +1263,45 @@ function inspectableDmgCommandRunner(sourceApp, certificate, infoPlist, options 
 function dmgPathFor(fixture) {
   return fixture.zipPath.replace(/\.zip$/, '.dmg')
 }
+
+test('the update channel probe sees the actual extracted executable and always releases its package', async t => {
+  const directory = temporaryDirectory(t)
+  const sourceApp = path.join(directory, 'Fixture.app')
+  fs.mkdirSync(path.join(sourceApp, 'Contents', 'MacOS'), { recursive: true })
+  fs.writeFileSync(path.join(sourceApp, 'Contents', 'MacOS', 'Real Binary'), 'signed bytes')
+  for (const kind of ['zip', 'dmg']) {
+    const artifact = path.join(directory, 'release.' + kind)
+    fs.writeFileSync(artifact, 'archive')
+    const create = kind === 'zip' ? inspectableZipCommandRunner : inspectableDmgCommandRunner
+    const commandRunner = create(sourceApp, Buffer.from('test'))
+    let seen
+    const inspect = async executable => {
+      seen = executable
+      assert.notEqual(executable, path.join(sourceApp, 'Contents', 'MacOS', 'Real Binary'))
+      assert.equal(fs.readFileSync(executable, 'utf8'), 'signed bytes')
+      return { kind: 'free' }
+    }
+    assert.deepEqual(await inspectMacArtifactChannel(artifact, inspect, { commandRunner }), { kind: 'free' })
+    assert.equal(fs.existsSync(seen), false)
+    await assert.rejects(inspectMacArtifactChannel(artifact, async executable => {
+      seen = executable
+      throw new Error('channel failed')
+    }, { commandRunner }), /channel failed/)
+    assert.equal(fs.existsSync(seen), false)
+    if (kind === 'dmg') {
+      assert.equal(commandRunner.detached().length, 2)
+      for (const attach of commandRunner.calls.filter(args => args[0] === 'attach')) {
+        assert.ok(attach.includes('-readonly'))
+        assert.notEqual(attach.at(-1), artifact)
+        assert.equal(fs.existsSync(attach.at(-1)), false)
+      }
+    }
+    await assert.rejects(inspectMacArtifactChannel(artifact, async () => {
+      fs.writeFileSync(artifact, 'replaced')
+      return { kind: 'free' }
+    }, { commandRunner }), /变更/)
+  }
+})
 
 test('requires a hardened runtime flag on every codesign CodeDirectory line', () => {
   assert.equal(assertHardenedRuntime('CodeDirectory v=20500 flags=0x10000(runtime) hashes=1\n', '应用'), 1)

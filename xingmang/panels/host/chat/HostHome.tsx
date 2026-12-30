@@ -88,12 +88,16 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
   // 选着的这一家正在「AI 智能体」那边装：底边那一条说着进度，这里就不能再说它没安装。
   const installingElsewhere = install?.providerId !== undefined && (install.view.status === 'installing' || install.view.status === 'queued')
   const pending = firstRun?.snapshot.pendingSend
+  const pendingSetup = pending?.phase === 'paused-on-install-failed' && pending.draft?.providerId === providerId && defaultTool?.effectiveProviderId === providerId
+    ? firstRun?.control.readAddition().trim() ? 'review' : 'send'
+    : undefined
   const [queueing, setQueueing] = useState(false)
 
   const { starting: startingTeamwork, recovery } = useTeamworkCreation(teamworkStarter, 'home', onOpenTeamwork)
   const visit = useLatestRequest()
 
-  const attachmentBlock = teamworkEnabled ? '多 AI 分工暂不支持附件' : queues ? `${provider.name} 就绪后才能发送附件` : undefined
+  const attachmentBlock = teamworkEnabled ? '多 AI 分工暂不支持附件'
+    : queues || provider.installable || installingElsewhere ? `${provider.name} 就绪后才能发送附件` : undefined
 
   const missing = describeMissing(state.homeMissing)
   const { block: skillBlock, ...skillProps } = buildSkillProps({
@@ -156,7 +160,7 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
         text: homeText,
         missing: missing === undefined ? undefined : { text: missing, onDismiss: () => chat.dismissMissing(null) },
         attachments: homeAttachments.map(toComposerAttachment),
-        // 装好之前先收着的那一条、开分工的那一条都带不了附件。
+        // 未安装的工具不一定已经开始排队，粘贴和拖放也要说明为什么加不了。
         ...(attachmentBlock === undefined && state.acceptsAttachments
           ? { onUpload: () => void chat.addAttachments(null, 'dialog'), onPasteFiles: () => void chat.addAttachments(null, 'paste'), onDropFiles: (dropped) => void chat.addAttachments(null, dropped) }
           : attachmentBlock === undefined ? {} : { onPasteFiles: () => onNotify(attachmentBlock), onDropFiles: () => onNotify(attachmentBlock) }),
@@ -183,7 +187,7 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
             {recovery && <div className="composer-notice">上次提交的分工<Button variant="quiet" small onClick={() => { recovery.restore(); setTeamworkEnabled(teamworkStarter?.isHomeTeamworkEnabled() ?? false) }}>{recovery.label}</Button></div>}
             {offline && <div className="composer-notice"><Button variant="quiet" small disabled={offline.retrying} onClick={offline.onRetry}>{offline.retrying ? '正在重试' : '重试'}</Button></div>}
             {hasWaitingMessage(pending) && <div className="composer-notice">{pending?.phase === 'dispatch-failed' ? '有一条消息未发送' : '有一条消息等待发送'}<Button variant="quiet" small onClick={onOpenPending}>查看</Button></div>}
-            {firstRun && install && <InstallBar target={install.target} view={install.view} platform={platform} actions={{
+            {firstRun && install && <InstallBar target={install.target} view={install.view} platform={platform} pendingSetup={pendingSetup} actions={{
               ...firstRun.actions,
               onTopup: firstRun.actions.onTopup && (() => firstRun.actions.onTopup?.(provider.id)),
               onInstall: () => install.view.status === 'failed' && install.view.onAgentsPage ? onOpenAgents(findAgentToolId(provider.id)) : firstRun.control.install(install.providerId),

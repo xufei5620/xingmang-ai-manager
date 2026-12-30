@@ -886,12 +886,12 @@ describe('schedule', () => {
   })
 })
 
-/** 请求已经交出去，等客户那边动作。 */
-async function waiting(): Promise<{ companionId: string; release: (answer: string) => void }> {
+/** 默认已经交出请求，也可以让它停在交出之前。 */
+async function waiting(stage: 'before-handover' | 'after-handover' = 'after-handover'): Promise<{ companionId: string; release: (answer: string) => void }> {
   kit.write('a.pdf')
   let release!: (answer: string) => void
   kit.answer = async (request) => {
-    await request.onHandedOver({ group: 'g', model: 'm' })
+    if (stage === 'after-handover') await request.onHandedOver({ group: 'g', model: 'm' })
     return new Promise((resolve) => { release = resolve })
   }
   const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
@@ -1215,11 +1215,27 @@ describe('stopping', () => {
     expect(kit.requests).toHaveLength(1)
   })
 
-  it('stops after one hour', async () => {
-    const { companionId } = await waiting()
+  it('stops after one hour before handing the request over', async () => {
+    const { companionId } = await waiting('before-handover')
     await kit.clock.advance(61 * 60_000)
     expect((await until(read(companionId), ({ state }) => state === 'stopped')).stopReason).toBe('ran-too-long')
     expect(kit.requests[0]?.signal.aborted).toBe(true)
+  })
+
+  it('keeps an unanswered request unknown at the hour limit without resending on restart', async () => {
+    const { companionId, release } = await waiting()
+    unwrap(await service.updateSettings({ companionId, scheduleEnabled: true }))
+    await kit.clock.advance(60 * 60_000)
+    expect(kit.requests[0]?.signal.aborted).toBe(true)
+    const stopped = { state: 'stopped', stopReason: 'result-unknown', needsCustomer: true, stopDetail: '运行满 1 小时', nextRunAt: null, result: null }
+    expect(await until(read(companionId), ({ state }) => state === 'stopped')).toMatchObject(stopped)
+    expect(unwrap(await service.getOverview()).companions[0]).toMatchObject({ stopReason: 'result-unknown', attentionText: '没有收到 AI 的回复，已暂停' })
+    release(planFor(['合同', [1]]))
+    await settle()
+    await restart()
+    await kit.clock.advance(8 * day)
+    expect(unwrap(await service.getCompanion({ companionId }))).toMatchObject(stopped)
+    expect(kit.requests).toHaveLength(1)
   })
 
   it('keeps the same request and schedule when the computer sleeps for over an hour', async () => {
@@ -1253,7 +1269,7 @@ describe('stopping', () => {
     expect(kit.requests[0]?.signal.aborted).toBe(false)
     await kit.clock.advance(1)
     expect(kit.requests[0]?.signal.aborted).toBe(true)
-    expect((await until(read(companionId), ({ state }) => state === 'stopped')).stopReason).toBe('ran-too-long')
+    expect((await until(read(companionId), ({ state }) => state === 'stopped')).stopReason).toBe('result-unknown')
     expect(kit.clock.timerCount()).toBe(0)
   })
 

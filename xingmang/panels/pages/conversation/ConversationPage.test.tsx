@@ -32,6 +32,21 @@ describe('the conversation page', () => {
     expect(render('对话状态08_回答完成')).toContain('aria-label="发送"')
   })
 
+  it('reserves the final message for reading folded text without treating a step as an answer', () => {
+    function draw(text: string, final: string) {
+      const first = { turnId: 'one', messageId: 'body', role: 'assistant', content: text, status: 'completed', createdAt: '2026-12-26T06:32:00.000Z' } as const
+      const step = { ...first, messageId: 'work', role: 'tool', content: '检查文件', activity: { activityId: 'read', kind: 'read-file', sequence: 1, status: 'completed' } } as const
+      const messages = [first, step, { ...first, messageId: 'end', content: final }]
+      return renderToStaticMarkup(<ConversationPreview scenario={{ detail: { messages } }} openFeatures={allFeatures} onNotify={() => undefined} />)
+    }
+    const folded = draw('检查完毕', '\n')
+    expect(folded).toContain('处理过程')
+    expect(folded).not.toContain('检查完毕')
+    expect(folded).toMatch(/<[^>]*data-reply-end="end"[^>]*hidden/)
+    expect(draw(' ', '\n')).not.toContain('data-reply-end')
+    expect(draw('检查完毕', '没有变动')).toMatch(/<time [^>]*data-reply-end="end">/)
+  })
+
   it.each([
     { scenario: questionScenarios.AI提问01_单选, actions: ['跳过', '提交'] },
     { scenario: conversationScenarios.对话状态12_批准运行命令, actions: ['拒绝', '允许一次'] },
@@ -64,6 +79,30 @@ describe('the conversation page', () => {
     expect(html).toContain('>更换模型</')
     expect(html).toContain('>重试</')
     expect(html).not.toContain('>继续</')
+  })
+
+  it.each([true, false])('warns only when retrying a dispatched turn stopped before progress (standalone: %s)', (standalone) => {
+    const user = { messageId: 'question', turnId: 't1', role: 'user', content: '写通知', createdAt: '2025-12-26T06:32:00.000Z', status: 'completed' } as const
+    const back = standalone ? { label: '历史对话', onBack: () => undefined } : undefined
+    function draw({ requestSent, hasProgress = false, lastStopRequestSent, historical }: { requestSent?: boolean; hasProgress?: boolean; lastStopRequestSent?: boolean; historical?: boolean }) {
+      const stopped = { ...user, messageId: 't1:end', role: 'system', content: '', status: 'stopped', stopReason: 'user-stopped', hasProgress, requestSent } as const
+      const messages = historical ? [user, stopped, { ...user, messageId: 'next', turnId: 't2' }] : [user, stopped]
+      const scenario = { detail: { messages, lastStopRequestSent } }
+      return renderToStaticMarkup(<ConversationPreview scenario={scenario} openFeatures={allFeatures} back={back} onNotify={() => undefined} />)
+    }
+    for (const html of [draw({ requestSent: true }), draw({ lastStopRequestSent: true })]) {
+      expect(html).toContain('已停止，重试可能再次扣费')
+      expect(html).toContain('>重试</')
+      expect(html.match(/重试可能再次扣费/g)).toHaveLength(1)
+    }
+    for (const html of [draw({ requestSent: false }), draw({})]) {
+      expect(html).toContain('>重试</')
+      expect(html).not.toContain('重试可能再次扣费')
+    }
+    const working = draw({ requestSent: true, hasProgress: true })
+    expect(working).toContain('>继续</')
+    expect(working).not.toContain('重试可能再次扣费')
+    expect(draw({ requestSent: true, historical: true })).not.toMatch(/>重试<|重试可能再次扣费/)
   })
 
   it.each([true, false])('warns before retrying a sent request after recharge (standalone: %s)', (standalone) => {

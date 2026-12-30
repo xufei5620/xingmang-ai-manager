@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
 /** 正式入口用的假主程序：连着一个邮箱，登录着谁由用例换。不联网。`refusal` 是还没连邮箱，一连就这样回，`code` 是哪一类。 */
-function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJECTED', holdConnection = false, updateReady = false, holdMailCard = false } = {}) {
+function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJECTED', holdConnection = false, updateReady = false, holdMailCard = false, dueMail = false } = {}) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const fixtures = () => import('/xingmang/panels/fixtures/mail.ts')
@@ -17,6 +17,28 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
   const mailCalls = []
   window.mailCalls = mailCalls
   window.mailSessions = []
+  window.mailViews = []
+  const reminders = dueMail ? [{ reminderId: 'old-mail', dueDate: '2027-01-02', summary: '续费确认', mail: null }] : []
+  const messageDomains = {}
+  if (dueMail === 'messages') {
+    reminders.push({ reminderId: 'other-mail', dueDate: '2027-01-03', summary: '确认参会', mail: null })
+    const items = reminders.map(({ reminderId, dueDate }) => ({
+      id: `mail:reminder:${reminderId}:${dueDate}`, source: 'mail', category: 'waiting', title: '邮件提醒',
+      detail: `有一封邮件的截止日期是 1 月 ${Number(dueDate.slice(-2))} 日`, at: new Date().toISOString(),
+      unread: true, target: { kind: 'page', page: 'mail', reminderId },
+    }))
+    const snapshot = () => ({ categories: ['waiting'], items, unreadCount: items.filter((item) => item.unread).length })
+    messageDomains.messages = service({
+      subscribe: quiet, getSnapshot: async () => ok(snapshot()), takeRequested: async () => ok({ target: null }),
+      markRead: async ({ id }) => {
+        items.find((item) => item.id === id).unread = false
+        return ok(snapshot())
+      },
+    })
+    messageDomains.announcements = service({
+      subscribe: quiet, getSnapshot: async () => ok({ items: [], unreadCount: 0, popupId: null, loaded: true }),
+    })
+  }
   /** 交给主程序去连的，不记授权码。 */
   const mailConnections = []
   window.mailConnections = mailConnections
@@ -26,12 +48,17 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
   window.loseNextMailRead = () => { loseNextState = true }
   const mail = service({
     subscribe: quiet,
-    getState: async () => {
+    getState: async (input) => {
+      if (input && dueMail) {
+        window.mailViews.push(input)
+        if (input.seenReminderId && input.seenReminderId === reminders[0]?.reminderId) reminders.shift()
+      }
       if (loseNextState) {
         loseNextState = false
         throw new Error('Lost state reply')
       }
       const { mailState } = await fixtures()
+      if (dueMail) return ok({ ...mailState, reminders: [...reminders] })
       if (connected) return ok({ ...mailState, enabled: false, mailboxes: [connected], reports: [], reminders: [], nextRunAt: null, settingsLost: Boolean(window.mailSettingsLost) })
       return ok(agreed && refusal === null ? mailState : { ...mailState, enabled: false, reports: [], reminders: [], nextRunAt: null, ...(refusal === null ? {} : { mailboxes: [], aiOptions: [] }) })
     },
@@ -133,7 +160,7 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
     // 续上登录会换成新的一份，跟真的一样。
-    domains: { list: async () => ok({ ready: ['mail', 'closeWindow', ...(refusal === null && !holdMailCard ? [] : ['appCenter']), ...(updateReady ? ['updates'] : [])], failed: [] }), forSession: (revision) => ({ mail: mailForSession(revision), appCenter, updates, closeWindow }) },
+    domains: { list: async () => ok({ ready: ['mail', 'closeWindow', ...Object.keys(messageDomains), ...(refusal === null && !holdMailCard ? [] : ['appCenter']), ...(updateReady ? ['updates'] : [])], failed: [] }), forSession: (revision) => ({ mail: mailForSession(revision), appCenter, updates, closeWindow, ...messageDomains }) },
   }
 }
 
@@ -320,7 +347,7 @@ export default function register({ check, open, visit }) {
         await page.addInitScript(installFakeHost, options)
         await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
         const button = (name) => page.getByRole('button', { name, exact: typeof name === 'string' })
-        const entry = button('邮件汇报')
+        const entry = button(options.dueMail === 'messages' ? /^邮件汇报/ : '邮件汇报')
         const calls = (method) => page.evaluate((key) => window.mailCalls.filter((name) => name === key).length, method)
         await entry.click()
         await run(page, button, calls)
@@ -345,6 +372,56 @@ export default function register({ check, open, visit }) {
     for (const report of reports) assert.deepEqual(report, { boardCount: 0, ...('mailDraft' in report ? { mailDraft: Boolean(report.mailDraft) } : {}) })
     assert.equal(reports.at(-1)?.mailDraft ?? false, dirty)
   }
+
+  checkReader('mail keeps an unopened reminder after leaving and accepts a receipt without the original report', async (page, button) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    const toast = page.locator('.xm-toast').filter({ hasText: '续费确认' })
+    // StrictMode 会重挂页面，核对每次导航之后的实际状态和全部回执。
+    async function expectView(viewingMail, receipts) {
+      const calls = await page.evaluate(() => window.mailViews)
+      assert.deepEqual(calls.filter((input) => 'viewingMail' in input).at(-1), { viewingMail })
+      assert.deepEqual(calls.filter((input) => !('viewingMail' in input)), receipts)
+    }
+    const seen = [{ seenReminderId: 'old-mail' }]
+    await toast.getByText(/原汇报已清理/).waitFor()
+    await expectView(true, [])
+    await button('首页').first().click()
+    await toast.waitFor({ state: 'detached' })
+    await expectView(false, [])
+    await button('邮件汇报').click()
+    await toast.waitFor()
+    await expectView(true, [])
+    await toast.getByRole('button', { name: '知道了' }).click()
+    await toast.waitFor({ state: 'detached' })
+    await expectView(true, seen)
+    await button('首页').first().click()
+    await expectView(false, seen)
+    await button('邮件汇报').click()
+    await page.locator('.mail-report').waitFor()
+    assert.equal(await toast.count(), 0)
+    await expectView(true, seen)
+  }, { dueMail: true })
+
+  checkReader('mail reopens the selected reminder from messages after its toast expires and only confirms that one', async (page, button) => {
+    const toast = page.locator('.xm-toast')
+    await toast.getByText(/续费确认/).waitFor()
+    await toast.getByText(/确认参会/).waitFor()
+    await button('首页').first().click()
+    await button('消息，2 条未读').click()
+    await button('查看全部消息').click()
+    const center = page.locator('.message-center')
+    assert.equal(await center.getByText(/续费确认|确认参会/).count(), 0)
+    await center.getByText('有一封邮件的截止日期是 1 月 2 日').click()
+    await page.locator('.mail-report').waitFor()
+    await toast.waitFor()
+    assert.match(await toast.textContent(), /续费确认.*原汇报已清理/)
+    await toast.getByRole('button', { name: '知道了' }).click()
+    await toast.getByText(/确认参会/).waitFor()
+    await button('首页').first().click()
+    await button(/^邮件汇报/).click()
+    await toast.getByText(/确认参会/).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.mailViews.filter((input) => input.seenReminderId)), [{ seenReminderId: 'old-mail' }])
+  }, { dueMail: 'messages' })
 
   checkReader('mail protects edited replies and filled blanks before leaving, but not untouched or restored drafts', async (page, button, calls) => {
     await button(/订购 40 只茶杯/).click()

@@ -13,7 +13,8 @@ export type MessageTarget =
   | { readonly kind: 'conversation'; readonly conversationId: string }
   | { readonly kind: 'teamwork'; readonly conversationId: string }
   | { readonly kind: 'group-chat'; readonly groupId: string }
-  | { readonly kind: 'page'; readonly page: 'automations' | 'bots' | 'mail' | 'agents' }
+  | { readonly kind: 'page'; readonly page: 'automations' | 'bots' | 'agents' }
+  | { readonly kind: 'page'; readonly page: 'mail'; readonly reminderId?: string }
   | { readonly kind: 'announcement'; readonly announcementId: string }
   /** 帮助里的「检测修复」。 */
   | { readonly kind: 'diagnosis' }

@@ -119,6 +119,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           onGenerate={(request) => void controller.board.generate(request)}
           onCancelNode={controller.board.cancelNode}
           onRetryNode={(id) => void controller.board.retryNode(id)}
+          onRetryPicture={controller.retryPicture}
           onEditNodePrompt={controller.board.editNodePrompt}
           onCheckNode={(id) => void controller.board.checkNode(id)}
           onImport={(files, center) => void controller.board.importPictures(files, center)}
@@ -162,6 +163,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
         <VideoGenerationPage
           turns={toVideoTurns(turns.video, picture, clip)}
           unavailable={state.options.videoUnavailable}
+          grabbing={state.grabbing}
           options={options}
           prompt={{
             text: state.videoPrompt,
@@ -180,7 +182,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
             onCheck: (turnId, outputId) => void controller.video.check(turnId, outputId),
           }}
           onEditAgain={(turnId) => void controller.video.editAgain(turnId)}
-          onFindVideo={(id) => void controller.video.find(id)}
+          onFindVideo={controller.video.find}
           onAddToBoard={(id) => void controller.video.addToBoard(id)}
           onGrabFrame={(id, seconds) => void controller.video.grabFrame(id, seconds)}
           onDownload={(id) => void controller.video.download(id)}
@@ -263,7 +265,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           assets={toCanvasAssets(state.assets, state.openAssetId, picture, clip, now)}
           openId={state.openAssetId}
           onOpen={controller.assets.open}
-          onFindVideo={(id) => void controller.assets.find(id)}
+          onFindVideo={controller.assets.find}
           onUpload={() => void controller.assets.upload()}
           onReachEnd={state.assetsCursor === undefined ? undefined : () => void controller.assets.more()}
           onAddToBoard={(id) => void controller.assets.addToBoard(id)}
@@ -364,8 +366,10 @@ export function CanvasHostPage({ domains, accountScope, signedIn, platform, open
       back={{ label: '首页', onBack: () => navigate('home') }}
       section={state.section}
       features={state.overview?.features ?? nothingReady}
+      submitting={state.submitting}
       modelProblem={signedIn && state.overview?.folderReady && state.optionsFailure ? {
         videoOnly: state.optionsFailure === 'video', needsPreparation: state.optionsFailure === 'prepare',
+        groupsIncomplete: state.options.imageGroupsIncomplete || state.options.videoGroupsIncomplete,
         loading: state.readingOptions, onReload: controller.retryOptions,
       } : undefined}
       boardId={state.board?.projectId ?? state.board?.key}

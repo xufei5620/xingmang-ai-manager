@@ -104,10 +104,14 @@ const previewEdge = 1_600
 const maximumInlineBytes = 3 * 1024 * 1024
 const keptThumbnails = 300
 
-const retryable: ReadonlySet<CanvasErrorCode> = new Set(['READ_FAILED', 'WRITE_FAILED', 'FOLDER_NOT_READY'])
+const retryable: ReadonlySet<CanvasErrorCode> = new Set(['READ_FAILED', 'WRITE_FAILED', 'FOLDER_NOT_READY', 'IMAGE_GROUP_UNREAD', 'VIDEO_GROUP_UNREAD'])
 
 /** 一张透明的图：这台电脑取不出视频封面时给界面垫着。 */
 const noCover = 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA='
+
+function isAssetLookupFailure(error: unknown): error is CanvasFailure {
+  return error instanceof CanvasFailure && (error.code === 'NOT_FOUND' || error.code === 'PICTURE_ELSEWHERE')
+}
 
 /** 文件名当图片名用，后面的 .png 不要。 */
 export function readPictureTitle(fileName: string): string {
@@ -377,15 +381,33 @@ export function createCanvasService(options: CanvasServiceOptions) {
     return { project: summarize({ state: 'ready', project: created }), skippedNodes: converted.skippedNodes, missingAssets: converted.pictures.size - assets.size }
   }
 
+  async function imageOptions(account: Account, catalog: CanvasModelSource): Promise<CanvasGenerationOptions> {
+    try {
+      const list = await models.catalog(modelOwner(account), catalog)
+      const options = buildGenerationOptions(list.models)
+      return list.incomplete ? { ...options, imageGroupsIncomplete: true } : options
+    } catch (error) {
+      if (error instanceof CanvasFailure && error.code === 'IMAGE_GROUP_UNREAD') return { image: [], video: [], imageGroupsIncomplete: true }
+      throw error
+    }
+  }
+
   /** 能用的视频模型，或者为什么一个都没有。读不出来只影响视频这一页，图片照样能出。 */
-  async function videoOptions(account: Account): Promise<Pick<CanvasGenerationOptions, 'video' | 'videoUnavailable'>> {
+  async function videoOptions(account: Account): Promise<Pick<CanvasGenerationOptions, 'video' | 'videoUnavailable' | 'videoGroupsIncomplete'>> {
     if (!features.video) return { video: [] }
     if (!account.collectVideo) return { video: [], videoUnavailable: videoMessages.accountUnsupported }
     try {
-      const video = buildVideoProviders(await videoModels.load(modelOwner(account), modelSourceFor(account)))
-      return video.length ? { video } : { video, videoUnavailable: videoMessages.noModel }
+      const list = await videoModels.catalog(modelOwner(account), modelSourceFor(account))
+      const video = buildVideoProviders(list.models)
+      if (!video.length) return { video, videoUnavailable: videoMessages.noModel }
+      return list.incomplete ? { video, videoGroupsIncomplete: true } : { video }
     } catch (error) {
       if (!account.isCurrent()) throw error
+      if (error instanceof CanvasFailure && (error.code === 'VIDEO_GROUP_UNREAD' || error.code === 'READ_FAILED')) {
+        // 唯一有视频型号的那组也可能正好没读到。左栏仍给重读入口，空页保留原来的操作说明。
+        const videoUnavailable = error.code === 'VIDEO_GROUP_UNREAD' ? error.message : videoMessages.modelsNotReadPage
+        return { video: [], videoUnavailable, videoGroupsIncomplete: true }
+      }
       if (!(error instanceof CanvasFailure)) options.log?.('canvas.video-models.failed', error)
       return { video: [], videoUnavailable: videoMessages.modelsNotReadPage }
     }
@@ -416,11 +438,14 @@ export function createCanvasService(options: CanvasServiceOptions) {
     try {
       return render(await library.read(account.folder, assetId), edge)
     } catch (error) {
-      // 不是图片，就看看是不是视频。两样都不是（文件不见了），清单上记着是哪一样就按哪一样说。
-      if (!(error instanceof CanvasFailure) || error.code !== 'NOT_FOUND') throw error
+      // 一块旧盘离线时，没查到图片也会报「在原来的文件夹」。视频可能就在另一块接着的旧盘上。
+      if (!isAssetLookupFailure(error)) throw error
       return renderVideoCover(account, assetId).catch(async (problem: unknown) => {
-        if (!(problem instanceof CanvasFailure) || problem.code !== 'NOT_FOUND') throw problem
+        if (!isAssetLookupFailure(problem)) throw problem
+        // 只有一路指向旧盘时，按对象索引说。两路都指向旧盘时再查清单，单凭编号分不出图片和视频。
+        if (error.code !== problem.code) throw error.code === 'PICTURE_ELSEWHERE' ? error : problem
         const known = await library.describe(account.folder, assetId).catch(() => null)
+        if (!known && error.code === 'PICTURE_ELSEWHERE') throw new CanvasFailure(error.code, canvasMessages.assetElsewhere)
         throw known?.kind === 'video' ? problem : error
       })
     }
@@ -665,8 +690,8 @@ export function createCanvasService(options: CanvasServiceOptions) {
 
     getGenerationOptions: (input) => read('models', async (account) => {
       const catalog = modelSourceFor(account, input?.prepareForGeneration === true)
-      const [image, video] = await Promise.all([models.load(modelOwner(account), catalog), videoOptions(account)])
-      return { ...buildGenerationOptions(image), ...video }
+      const [image, video] = await Promise.all([imageOptions(account, catalog), videoOptions(account)])
+      return { ...image, ...video }
     }),
     listTurns: ({ place, projectId }) => read('turns', async (account) => {
       if (place === 'board') {
