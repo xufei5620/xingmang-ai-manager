@@ -35,9 +35,9 @@ function hasGroupMessage(draft: Pick<GroupChatFollowUpDraft, 'text' | 'attachmen
   return !!draft && (draft.text.trim() !== '' || draft.attachments.length > 0)
 }
 
-/** 新开的那份只在内存里。追问每改一次就存盘，只剩没存成的要提醒。 */
-function hasGroupDraft({ work, followUp }: GroupChatKeeper): boolean {
-  return hasGroupMessage(work.draft) || Object.entries(work.followUps).some(([groupId, draft]) => followUp.notSaved.has(groupId) && hasGroupMessage(draft))
+/** 新开的那份和追问都是每改一次就存盘，只剩没存成的要提醒。 */
+function hasGroupDraft({ work, followUp, startDraft }: GroupChatKeeper): boolean {
+  return (startDraft.notSaved && hasGroupMessage(work.draft)) || Object.entries(work.followUps).some(([groupId, draft]) => followUp.notSaved.has(groupId) && hasGroupMessage(draft))
 }
 
 /**

@@ -1,6 +1,6 @@
 import {
   parseAdoptInput, parseChooseImagesInput, parseFollowUpDraft, parseFollowUpInput, parseGroupInput, parseInspectFolderInput, parsePagePictureInput,
-  parsePreviewAdoptionInput, parseRespondInput, parseRoundInput, parseResumeInput, parseShowInFolderInput, parseStartInput, parseStopInput, parseUndoInput, parseVersionInput,
+  parsePreviewAdoptionInput, parseRespondInput, parseRoundInput, parseResumeInput, parseShowInFolderInput, parseStartDraft, parseStartInput, parseStopInput, parseUndoInput, parseVersionInput,
 } from '../../group-chat/inputs'
 import type { GroupChatDomainService, GroupChatRespondInput } from '../core/group-chat-contract'
 import { UiBridgeValidationError, requirePlainObject } from '../validators'
@@ -25,6 +25,8 @@ export const groupChatDomain = defineUiDomain<GroupChatDomainService>()({
   id: 'groupChat',
   events: 'account',
   methods: {
+    readStartDraft: { log: 'secret', input: 'none' },
+    saveStartDraft: { log: 'secret', input: checked(['clientRequestId', 'text', 'providerIds', 'folder', 'attachments'], parseStartDraft) },
     listFollowUpDrafts: { log: 'secret', input: 'none' },
     saveFollowUpDraft: { log: 'secret', input: checked(['groupId', 'text', 'clientRequestId', 'attachments', 'target', 'chosenIds', 'unconfirmed'], parseFollowUpDraft) },
     listFolders: { log: 'quiet-success', input: 'none' },

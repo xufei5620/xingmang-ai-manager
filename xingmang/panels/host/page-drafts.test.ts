@@ -16,6 +16,9 @@ describe('in-memory page drafts', () => {
     keeper.work = { currentGroupId: 'b', draft: { ...empty, text: '  ' }, followUps: { b: emptyFollowUp } }
     expect(hasPageDraft(scope)).toBe(false)
     keeper.work = { ...keeper.work, draft: { ...empty, text: '新消息' } }
+    // 新开的那份也是每改一次就存，没存成的才拦着问。
+    expect(hasPageDraft(scope)).toBe(false)
+    keeper.startDraft.notSaved = true
     expect(hasPageDraft(scope)).toBe(true)
     keeper.work = { ...keeper.work, draft: { ...empty, attachments: [image] } }
     expect(hasPageDraft(scope)).toBe(true)
@@ -66,6 +69,7 @@ describe('in-memory page drafts', () => {
     mail.replyWork.change('a', (work) => ({ ...work, instruction: '这句话不能出现在提醒里' }))
     const keeper = groupChatKeeperOf(scope)
     keeper.work = { ...keeper.work, draft: { ...createEmptyDraft([]), text: '新消息' } }
+    keeper.startDraft.notSaved = true
     taskDraftOf(scope).write('任务内容')
     const endEdit = trackPendingDraft(scope)
     expect(pageDraftLabels(scope)).toEqual(['邮件汇报', 'AI 群聊', '智能编程', '待发送消息'])

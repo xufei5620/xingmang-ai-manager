@@ -67,7 +67,7 @@ export function NewGroupChat({ openFeatures, members, projects, draft, inspectio
           </div>
         ))}
         <div className="composer-toolbar">
-          <IconButton icon="plus" iconSize={20} label="添加附件" onClick={() => onUpload(null)} />
+          <IconButton icon="plus" iconSize={20} label="添加图片" onClick={() => onUpload(null)} />
           <button type="button" ref={folderButton} className="group-chat-folder-button" title="工作文件夹" aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setMenuOpen(true)}>
             {folder.kind === 'project' ? <FolderTile project={project ?? otherFolder} size={20} /> : <Icon name={folder.kind === 'none' ? 'message-circle' : 'folder-plus'} size={17} />}
             <span>{folderName}</span><Icon name="chevron-down" size={15} />

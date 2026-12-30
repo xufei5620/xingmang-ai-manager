@@ -467,7 +467,21 @@ export interface GroupChatFollowUpDraft {
   readonly unconfirmed?: true
 }
 
+/** 新建群聊写了一半的，一个账号一份。点过的「仍要提供」「下载并使用」不留，重开以后再问一次。 */
+export interface GroupChatStartDraft {
+  /** 开成以后，晚到的同一份不再存下来。 */
+  readonly clientRequestId: string
+  readonly text: string
+  readonly providerIds: readonly string[]
+  readonly folder: GroupChatFolderInput
+  readonly attachments: readonly ChatMessageAttachmentInput[]
+}
+
 export interface GroupChatDomainService {
+  /** 没有写了一半的是 null。 */
+  readStartDraft(): Promise<UiResult<GroupChatStartDraft | null, GroupChatErrorCode>>
+  /** 字和图片都没有就是清掉。 */
+  saveStartDraft(input: GroupChatStartDraft): Promise<UiResult<null, GroupChatErrorCode>>
   listFollowUpDrafts(): Promise<UiResult<readonly GroupChatFollowUpDraft[], GroupChatErrorCode>>
   saveFollowUpDraft(input: GroupChatFollowUpDraft): Promise<UiResult<null, GroupChatErrorCode>>
   /** 用过的在前。 */

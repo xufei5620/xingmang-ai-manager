@@ -147,7 +147,7 @@ const uiDomainMethods = {
 
   // AI 群聊（groupChat）
   groupChat: [
-    'listFollowUpDrafts', 'saveFollowUpDraft',
+    'readStartDraft', 'saveStartDraft', 'listFollowUpDrafts', 'saveFollowUpDraft',
     'listFolders', 'chooseFolder', 'chooseImages', 'showInFolder', 'getSnapshot', 'listMembers', 'inspectFolder', 'start', 'cancelStart',
     'followUp', 'resume', 'stop', 'respond', 'readAnswers', 'readRound', 'selectVersion', 'describeVersion', 'getPagePicture', 'previewAdoption', 'adopt',
     'previewUndo', 'undoAdoption', 'previewDeletion', 'deleteGroup',

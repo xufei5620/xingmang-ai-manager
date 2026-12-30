@@ -100,7 +100,7 @@ export function FollowUpComposer({ openFeatures, group, members, chosenIds, onCh
       <AttachmentChips attachments={attachments} onChange={(next) => onDraftChange({ attachments: next })} />
       <textarea ref={inputRef} rows={1} value={text} placeholder={target.placeholder} aria-label={target.placeholder} autoComplete="off" onChange={(event) => onDraftChange({ text: event.target.value })} onKeyDown={sendOnEnter} onPaste={(event) => pasteFiles(event, onPasteFiles)} />
       <div>
-        <IconButton icon="plus" iconSize={20} label="添加附件" onClick={onUpload} />
+        <IconButton icon="plus" iconSize={20} label="添加图片" onClick={onUpload} />
         {focusedId === null
           ? <><MemberPicker members={members} chosenIds={chosenIds} onChange={onChosenChange} /><span className="xm-spacer" /><span className="group-chat-billing">{billing}</span></>
           : tuning ? <TuningBar {...tuning} /> : <><span className="xm-spacer" /><span className="group-chat-billing">{billing}</span></>}
