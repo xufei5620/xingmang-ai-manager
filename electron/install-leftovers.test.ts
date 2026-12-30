@@ -46,7 +46,10 @@ const old = installLeftoverMinimumAgeMs + 60_000
 // Leave the same receipt the downloader would leave if interrupted just
 // before removing the package, or just after removing it.
 async function leaveDownload(name: string, file: string, size = 2048): Promise<string> {
-  const directory = makeDirectory(name, 0)
+  // Setting a modification time earlier than the creation time also moves the
+  // creation time back on macOS, and the receipt pins it. Start from an older
+  // folder so that ageing it afterwards leaves its creation time alone.
+  const directory = makeDirectory(name, old * 2)
   if (process.getuid) fs.chmodSync(directory, 0o700)
   const target = path.join(directory, file)
   const owner = trackDeepSeekDownload(target)
