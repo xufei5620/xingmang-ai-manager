@@ -235,10 +235,17 @@ export function requestOf(group: GroupChatView, member: GroupChatMemberView): st
   return version.request ?? (member.round === 1 ? rounds[0].text : '')
 }
 
+/** 跟首页对话的停止卡片同一句：什么都没回、请求却已经发出去的，点「重试」以前先说清。 */
+function describeRetryCost({ mayHaveCharged, hasProgress, failure }: GroupChatMemberView): string | undefined {
+  const reason = failure?.customerMessage
+  if (!mayHaveCharged || hasProgress) return reason
+  return reason ? `${reason.replace(/。$/, '')}，重试可能再次扣费` : '重试可能再次扣费'
+}
+
 export function describeUnfinished(member: GroupChatMemberView): FailureView | undefined {
   if (member.stopUnconfirmed) return { title: '未确认停止', detail: `${member.displayName} 可能仍在运行`, actionLabel: '再次停止' }
   const actionLabel = member.hasProgress ? '继续' : '重试'
-  if (member.state === 'stopped') return { title: '已停止', detail: member.failure?.customerMessage, actionLabel }
+  if (member.state === 'stopped') return { title: '已停止', detail: describeRetryCost(member), actionLabel }
   if (member.state === 'interrupted') return { title: '已中断', detail: member.failure?.customerMessage, actionLabel: '继续' }
   if (member.state !== 'failed') return undefined
   if (member.failure?.code === 'INSUFFICIENT_BALANCE') {
@@ -246,7 +253,7 @@ export function describeUnfinished(member: GroupChatMemberView): FailureView | u
     if (member.hasProgress) return { title: '回答已中断', detail: '已保留本轮进度', actionLabel }
     return { title: '余额不足', detail: undefined, actionLabel, canRecharge: true }
   }
-  return { title: member.versions.length > 0 ? '修改失败' : '生成失败', detail: member.failure?.customerMessage, actionLabel }
+  return { title: member.versions.length > 0 ? '修改失败' : '生成失败', detail: describeRetryCost(member), actionLabel }
 }
 
 function listNames(files: ReadonlyArray<string>): string {

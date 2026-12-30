@@ -33,6 +33,8 @@ export interface StoredMember {
   sendUnsettled?: true
   failure: UiDomainError | null
   hasProgress: boolean
+  /** 见 GroupChatMemberView.mayHaveCharged。重启以后提醒还在。 */
+  mayHaveCharged?: true
   /** 工具做完了，可这一版没存下来（例如磁盘满）。「继续」时只重新存，不再发一轮。 */
   resultUnsaved: boolean
   /** 回复没能写进本轮文件。重启后只接受工具里与这次相同的内容。 */
@@ -162,6 +164,7 @@ function isStoredMember(value: unknown): value is StoredMember {
     && (value.round === undefined || (value.round !== null && isNullableVersion(value.round)))
     && (value.finishedAt === undefined || typeof value.finishedAt === 'string')
     && (value.sendUnsettled === undefined || value.sendUnsettled === true)
+    && (value.mayHaveCharged === undefined || value.mayHaveCharged === true)
     && (value.failure === null || (isRecord(value.failure) && typeof value.failure.customerMessage === 'string'))
     && Array.isArray(value.lastReferences) && value.lastReferences.every((reference) => isRecord(reference)
       && isProviderId(reference.providerId) && reference.version !== null && isNullableVersion(reference.version))

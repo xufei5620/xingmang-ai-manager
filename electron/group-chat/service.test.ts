@@ -1576,6 +1576,25 @@ describe('versions', () => {
     expect(await answersOf(groupId, 1)).toEqual({ codex: '' })
   })
 
+  it.each([true, false])('keeps saying that a retry may cost again, also after a restart (request sent: %s)', async (sent) => {
+    const { groupId } = await startRunning({ providerIds: ['codex'], folder: { kind: 'none' } })
+    port.emit(port.last('codex'), {
+      type: 'failed', hasProgress: false, failure: { code: 'PROVIDER_ERROR', customerMessage: '网络已断开', retryable: true },
+      ...(sent ? { mayHaveCharged: true as const } : {}),
+    })
+    const warned = async () => (await view(groupId)).members[0].mayHaveCharged
+    await untilStates(groupId, { codex: 'failed' })
+    expect(await warned()).toBe(sent ? true : undefined)
+    await reopen(groupId)
+    expect(await warned()).toBe(sent ? true : undefined)
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await untilStates(groupId, { codex: 'running' })
+    expect(await warned()).toBeUndefined()
+    port.finish('codex', {}, '好了')
+    await untilStates(groupId, { codex: 'ready' })
+    expect(await warned()).toBeUndefined()
+  })
+
   it('keeps every question with the answers it got, also after a restart', async () => {
     const { groupId } = await startRunning({ providerIds: ['dsh', 'codex'], folder: { kind: 'none' } })
     port.finish('dsh', {}, '一甲')

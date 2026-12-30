@@ -942,6 +942,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       answer: live.answer,
       failure: pending ? groupChatFailure(unsavedAnswerError(live)) : member.failure,
       hasProgress: pending || member.hasProgress,
+      ...(!pending && member.mayHaveCharged ? { mayHaveCharged: true as const } : {}),
       stopUnconfirmed: live.stopUnconfirmed,
       pendingRequest: live.requests[0] ?? null,
       ...(member.finishedAt === undefined ? {} : { finishedAt: member.finishedAt }),
@@ -1300,10 +1301,13 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   function settle(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember, outcome: {
     readonly state: 'ready' | 'failed' | 'stopped' | 'interrupted'
     readonly hasProgress: boolean
+    readonly mayHaveCharged?: true
     readonly failure?: UiDomainError
   }): void {
     member.state = outcome.state
     member.hasProgress = outcome.hasProgress
+    if (outcome.mayHaveCharged) member.mayHaveCharged = true
+    else delete member.mayHaveCharged
     // 自动叫停时先记下原因。工具回报停止和直接确认关掉都会在这里收尾。
     member.failure = outcome.failure ?? (outcome.state === 'stopped' ? member.failure : null)
     member.finishedAt = now().toISOString()
@@ -1327,6 +1331,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     member.failure = null
     delete member.finishedAt
     member.hasProgress = false
+    delete member.mayHaveCharged
     member.resultUnsaved = false
     member.lastPrompt = turn.prompt
     member.lastAttachments = turn.attachments
@@ -1645,8 +1650,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       live.requests = []
       if (member.state === 'awaiting') member.state = 'running'
       track(group, finishTurn(scope, group, member, live))
-    } else if (event.type === 'stopped') settle(scope, group, member, live, { state: 'stopped', hasProgress: event.hasProgress })
-    else settle(scope, group, member, live, { state: 'failed', hasProgress: event.hasProgress, failure: event.failure })
+    } else if (event.type === 'stopped') settle(scope, group, member, live, { state: 'stopped', hasProgress: event.hasProgress, mayHaveCharged: event.mayHaveCharged })
+    else settle(scope, group, member, live, { state: 'failed', hasProgress: event.hasProgress, mayHaveCharged: event.mayHaveCharged, failure: event.failure })
   }
 
   async function requestStop(target: GroupChatConversationInput): ReturnType<GroupChatPort['stop']> {

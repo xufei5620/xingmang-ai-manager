@@ -37,6 +37,15 @@ describe('group chat state', () => {
     expect(describeUnfinished(createMockGroupChatMember('codex'))).toBeUndefined()
   })
 
+  it('says what a retry may cost only when nothing came back from a request that went out', () => {
+    const failure = { code: 'PROVIDER_ERROR', customerMessage: '网络已断开。', retryable: true }
+    const failed = createMockGroupChatMember('codex', { state: 'failed', versions: [], currentVersion: null, hasProgress: false, failure })
+    expect(describeUnfinished({ ...failed, mayHaveCharged: true })).toMatchObject({ detail: '网络已断开，重试可能再次扣费', actionLabel: '重试' })
+    expect(describeUnfinished({ ...failed, state: 'stopped', failure: null, mayHaveCharged: true })).toMatchObject({ title: '已停止', detail: '重试可能再次扣费' })
+    expect(describeUnfinished(failed)?.detail).toBe('网络已断开。')
+    expect(describeUnfinished({ ...failed, hasProgress: true, mayHaveCharged: true })?.detail).toBe('网络已断开。')
+  })
+
   it('explains an automatic stop without adding a reason to a manual stop', () => {
     const stopped = createMockGroupChatMember('claude', { state: 'stopped', hasProgress: true, failure: null })
     const failure = { code: 'REQUEST_EXPIRED', customerMessage: '未能确认工具收到拒绝答复，本次任务未完成', retryable: false }

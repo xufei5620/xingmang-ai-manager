@@ -87,7 +87,13 @@ export interface StoredTask {
   earlierSeen?: string
   contextOmitted: boolean
   unchecked: boolean
-  interruption: { readonly kind: AgentFailureKind | 'app-restarted'; readonly hasProgress: boolean; readonly unconfirmed: boolean } | null
+  interruption: {
+    readonly kind: AgentFailureKind | 'app-restarted'
+    readonly hasProgress: boolean
+    readonly unconfirmed: boolean
+    /** 一点进展都没有，请求却发出去了，或说不准有没有发出去。再来一遍可能再扣一次。旧记录没有。 */
+    readonly mayHaveCharged?: true
+  } | null
   decision: { readonly kind: TeamworkDecisionKind; readonly customerMessage: string } | null
 }
 

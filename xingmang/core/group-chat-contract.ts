@@ -129,6 +129,8 @@ export interface GroupChatMemberView {
   readonly failure: UiDomainError | null
   /** 停下之前做过事没有。做过就给「继续」，没做过给「重试」。 */
   readonly hasProgress: boolean
+  /** 一个字都没回，请求却发出去了，或说不准有没有发出去。「重试」会原样再发一遍，得先说可能再扣一次。 */
+  readonly mayHaveCharged?: true
   /** 点了停止，但没等到工具确认。 */
   readonly stopUnconfirmed: boolean
   readonly pendingRequest: ChatInteractiveRequest | null

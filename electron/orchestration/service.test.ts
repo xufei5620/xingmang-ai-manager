@@ -2308,6 +2308,23 @@ describe('teamwork interruptions', () => {
     expect(rounds(world, 'work')).toHaveLength(1)
   })
 
+  it.each([[false, 'service-unreachable'], [true, 'service-unreachable'], [undefined, 'tool-exited'], [true, 'insufficient-balance']] as const)(
+    'says that a retry may cost again once a request went out without an answer (sent %s, %s)', async (requestSent, failure) => {
+      const lose: FakeBehavior = ({ sessionId, roundId }) => world.emit({ type: 'round-failed', sessionId, roundId, failure, hasProgress: false, toolClosed: true, requestSent })
+      const world: World = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), { work: lose, message: lose }))
+      const ready = await prepare(world)
+      unwrap(await world.domain.start({ teamworkId: ready.teamworkId, revision: ready.revision }))
+      const broken = await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
+      const warned = requestSent !== false && failure !== 'insufficient-balance'
+      expect(broken.tasks[0].interruption?.hasProgress).toBe(false)
+      expect(broken.tasks[0].interruption?.customerMessage.endsWith('。重试可能再次扣费。')).toBe(warned)
+      expect(rounds(world, 'work')).toHaveLength(1)
+      // 问主 AI 的那句没有「重试」，要自己再发一次，也得先说。
+      unwrap(await world.domain.sendMessage({ teamworkId: ready.teamworkId, clientRequestId: 'ask', text: '怎么了？' }))
+      const told = await until(world, ({ entries }) => entries.some((entry) => 'text' in entry && entry.text.includes('主 AI 未能回复')))
+      expect(told.entries.some((entry) => 'text' in entry && entry.text.endsWith('。这次可能已扣费，请先核对用量。'))).toBe(warned)
+    })
+
   it('uses the saved provider for an older or unrecognised billing source without rejecting the task', async () => {
     const world = create(behaveWell(plan({ title: '甲' })))
     const { teamworkId, revision } = await prepare(world)

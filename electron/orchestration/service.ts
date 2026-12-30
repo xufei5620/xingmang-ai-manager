@@ -180,6 +180,13 @@ interface WaitingWrite {
   timer: NodeJS.Timeout
 }
 
+/** 一轮没做完时知道的事。requestMayHaveGone 只在确认没发出去时为 false；不写的是还没交给工具。 */
+interface RoundProgress {
+  readonly hasProgress: boolean
+  readonly unconfirmed: boolean
+  readonly requestMayHaveGone?: boolean
+}
+
 interface LaunchInput {
   readonly purpose: RoundPurpose
   readonly task: StoredTask | null
@@ -872,18 +879,19 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     if (review?.verdict === 'running') task.reviews[task.reviews.length - 1] = { ...review, verdict: 'failed' }
   }
 
-  function interruptTask(team: StoredTeamwork, task: StoredTask, kind: AgentFailureKind, progress: { readonly hasProgress: boolean; readonly unconfirmed: boolean }): void {
+  function interruptTask(team: StoredTeamwork, task: StoredTask, kind: AgentFailureKind, progress: RoundProgress): void {
     task.status = 'interrupted'
     task.decision = null
     // 之前的轮次改过文件的，这一轮哪怕什么都没做，也不能当成从头开始。
     const hasProgress = progress.hasProgress || task.phase === 'work' && task.next === 'continue'
     if (hasProgress && task.phase === 'work') task.next = 'continue'
-    task.interruption = { kind, hasProgress, unconfirmed: progress.unconfirmed }
+    const mayHaveCharged = progress.requestMayHaveGone && !hasProgress && !progress.unconfirmed && kind !== 'insufficient-balance'
+    task.interruption = { kind, hasProgress, unconfirmed: progress.unconfirmed, ...(mayHaveCharged ? { mayHaveCharged } : {}) }
     endRunningReview(task)
     releaseTaskFiles(team, task)
   }
 
-  async function failRound(team: StoredTeamwork, round: StoredRound, kind: AgentFailureKind, progress: { readonly hasProgress: boolean; readonly unconfirmed: boolean }): Promise<void> {
+  async function failRound(team: StoredTeamwork, round: StoredRound, kind: AgentFailureKind, progress: RoundProgress): Promise<void> {
     round.state = progress.unconfirmed ? 'unconfirmed' : 'failed'
     const task = taskOf(team, round.taskId)
     if (kind === 'insufficient-balance' && usesBalance(team, round)) {
@@ -894,9 +902,10 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       for (const live of liveRoundsOf(team)) {
         if (live.round === round) continue
         const other = taskOf(team, live.round.taskId)
+        const wasSent = live.round.state === 'accepted'
         await stopLive(team, live)
         if (other) interruptTask(team, other, kind, { hasProgress: true, unconfirmed: false })
-        else await finishWithoutCoordinator(team, live.round, kind)
+        else await finishWithoutCoordinator(team, live.round, kind, wasSent)
       }
     }
     if (task) {
@@ -904,12 +913,15 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       await commit(team)
       return
     }
-    await finishWithoutCoordinator(team, round, kind)
+    await finishWithoutCoordinator(team, round, kind, progress.unconfirmed || progress.requestMayHaveGone)
   }
 
-  async function finishWithoutCoordinator(team: StoredTeamwork, round: StoredRound, kind: AgentFailureKind): Promise<void> {
+  async function finishWithoutCoordinator(team: StoredTeamwork, round: StoredRound, kind: AgentFailureKind, requestMayHaveGone = false): Promise<void> {
     const reason = kind === 'model-unavailable' || kind === 'conversation-in-use' || kind === 'tool-not-configured'
       || kind === 'subscription-limit' || kind === 'chat-allowance-limit' ? describeInterruption(kind, false) : null
+    // 追问和单独检查没有「重试」，要客户自己再发一次。发以前先说清上一次可能扣过。
+    const charge = requestMayHaveGone && kind !== 'insufficient-balance' && usesBalance(team, round) ? '这次可能已扣费，请先核对用量。' : ''
+    const withCharge = (text: string): string => charge ? `${text.replace(/。$/, '')}。${charge}` : text
     // 汇总失败时沿用各项的摘要，把原因另记进对话。
     if (reason && (round.purpose === 'summary' || (round.purpose === 'plan' && kind === 'conversation-in-use'))) addEntry(team, { kind: 'notice', icon: 'kept', text: reason })
     if (round.purpose === 'plan') {
@@ -919,8 +931,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       team.planProblem = describePlanFailure(kind, round.state === 'unconfirmed', usesBalance(team, round))
     } else if (round.purpose === 'message') {
       const balanceNotice = usesBalance(team, round) ? '余额不足，主 AI 未能回复。请充值后重新发送。' : '主 AI 的余额不足，请检查扣费顺序后重新发送。'
-      addEntry(team, { kind: 'notice', icon: 'kept', text: kind === 'insufficient-balance' ? balanceNotice
-        : kind === 'local-network-offline' ? '网络已断开，主 AI 未能回复。请检查网络后重新发送。' : reason ?? '主 AI 未能回复，请重新发送。' })
+      addEntry(team, { kind: 'notice', icon: 'kept', text: withCharge(kind === 'insufficient-balance' ? balanceNotice
+        : kind === 'local-network-offline' ? '网络已断开，主 AI 未能回复。请检查网络后重新发送。' : reason ?? '主 AI 未能回复，请重新发送。') })
       await commit(team)
       await pump(team)
       return
@@ -929,7 +941,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       await finishTeam(team, [])
       return
     } else if (round.purpose === 'extra-review') {
-      await recordExtraReview(team, round, 'failed', kind === 'insufficient-balance' ? '余额不足，检查未完成。请充值后重新检查。' : reason ?? '检查没有完成，请稍后重试。')
+      await recordExtraReview(team, round, 'failed', kind === 'insufficient-balance' ? '余额不足，检查未完成。请充值后重新检查。' : withCharge(reason ?? '检查没有完成，请稍后重试。'))
     }
     await commit(team)
   }
@@ -1683,7 +1695,10 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
         const acted = task !== null && live.round.purpose !== 'review' && task.changed.length > 0
         // 说做完了，可是工具没关掉：它还可能在改文件，不能接着检查或者交给下一项。
         const failure = event.type === 'round-completed' ? 'tool-exited' : event.failure
-        await failRound(team, live.round, failure, { hasProgress: event.type === 'round-completed' || event.hasProgress || acted, unconfirmed: false })
+        await failRound(team, live.round, failure, {
+          hasProgress: event.type === 'round-completed' || event.hasProgress || acted, unconfirmed: false,
+          requestMayHaveGone: event.type === 'round-completed' || event.requestSent !== false,
+        })
       }
     }).catch(async (error: unknown) => {
       report('teamwork-event-failed', error)
