@@ -66,7 +66,7 @@ import { createVideoStudioToCanvasOpener } from './video-studio-to-canvas-migrat
 import { createStorageUsageService } from './storage-usage-service'
 import { launchArgumentsRelaunchedWithout } from './launch-argument-relaunch'
 import { createLoginQuietPeriod, hasLoginLaunchArgument, loginQuietPeriodMs, resolveLoginLaunch, shouldRevealInitialWindow, windowsAppUserModelId } from './login-launch'
-import { buildChatReplyQuitPrompt, buildCloseWindowWarning, buildUnfinishedRestartWorkPrompt, confirmQuitInterruptions, confirmUpdateRestart, confirmWindowsRestartWork, countUnsavedWorks, describeNotKept, describeUnsavedWorks, isRollbackInstall, resolveInstallableUpdateOnQuit, resolveInterruptibleInstallTask, waitForUpdateInstallFailure, waitForWindowsUpdateHandoff, type ChatReplyQuitPrompt, type InterruptibleInstallTask, type UnfinishedRestartWork, type UnfinishedRestartWorkPrompt } from './quit-blocking-tasks'
+import { buildChatReplyQuitPrompt, buildCloseWindowWarning, buildUnfinishedRestartWorkPrompt, confirmQuitInterruptions, confirmUpdateRestart, confirmWindowsRestartWork, countUnsavedWorks, describeNotKept, describeUnsavedWorks, isRollbackInstall, resolveInstallableUpdateOnQuit, resolveInterruptibleInstallTask, stoppedByQuit, waitForUpdateInstallFailure, waitForWindowsUpdateHandoff, type ChatReplyQuitPrompt, type InterruptibleInstallTask, type UnfinishedRestartWork, type UnfinishedRestartWorkPrompt } from './quit-blocking-tasks'
 import { createUpdateInstallPrompter, selectQuitUpdate } from './update-install-prompt'
 import { LAUNCH_INSTALL_NOTICE_MS, QUIT_INSTALL_NOTICE_MS, buildAutoInstallNotice, canInstallUnattended, createPendingUpdateStore, decideLaunchInstall, decideQuitInstall, isBackgroundInstallFailed, isRelaunchAfterBackgroundInstall, memoizeUnattendedInstall, quitInstallPrompt, resolveDownloadedVersionToRecord, resolveLaunchInstallMode, resolveRecordToWriteAtLaunch, shouldStillInstallAtLaunch, undoLaunchInstallAttempt, undoQuitInstallAttempt, type LaunchInstallAttempt, type LaunchInstallMode, type QuitInstallAttempt } from './auto-update-install'
 import { createWindowResponsivenessGuard } from './window-responsiveness'
@@ -1419,6 +1419,8 @@ if (!hasSingleInstanceLock) {
     }
     const urlPolicy = applicationUrlPolicy(uiShell)
     let uiServices: UiServicesHost | null = null
+    /** 退出、重启、关窗口会断掉的那些。下次打开能接着做的不算。 */
+    const workLostOnQuit = () => stoppedByQuit(uiServices?.activeWork() ?? [])
     let managedMainWindow: BrowserWindow | null = null
     let mainRendererRelease: RendererRelease | null = null
     // 账号、订单、更新只发主窗口（#1069），聊天回复还得是发起请求的那一个。
@@ -3556,7 +3558,7 @@ if (!hasSingleInstanceLock) {
         runningWorkConfirmed = true
         try { return await uiServices?.switchTrialUi() ?? false } finally { runningWorkConfirmed = false }
       },
-      countRunningTasks: () => uiServices?.activeWork().reduce((total, { count }) => total + count, 0),
+      countRunningTasks: () => uiServices ? workLostOnQuit().reduce((total, { count }) => total + count, 0) : undefined,
       createSupportQr: async () => (await import('qrcode')).default.toDataURL(accounts.getSiteId() === 'solov' ? supportServiceUrl : sub2ApiSupportServiceUrl, { width: 320, margin: 1, errorCorrectionLevel: 'M' }),
       exportReport: async () => {
         const saveOptions = {
@@ -3955,7 +3957,7 @@ if (!hasSingleInstanceLock) {
       if ([...businesses.values()].some((business) => business.canvasImageService.hasPendingWork() || business.canvasRuns.hasActiveRuns()) || canvasController.hasActiveLocalExports()) running.push('canvas')
       return running
     }
-    const unfinishedRestartWork = (): UnfinishedRestartWorkPrompt | null => buildUnfinishedRestartWorkPrompt(runningRestartWork(), uiServices?.activeWork())
+    const unfinishedRestartWork = (): UnfinishedRestartWorkPrompt | null => buildUnfinishedRestartWorkPrompt(runningRestartWork(), workLostOnQuit())
     const confirmUnfinishedRestartWork = async (prompt: UnfinishedRestartWorkPrompt): Promise<boolean> => {
       // 托盘「重启并安装」时主窗口通常是隐藏的，挂在隐藏窗口上的模态框用户看不见。
       if (!mainWindow.isVisible()) showMainWindow()
@@ -4127,7 +4129,7 @@ if (!hasSingleInstanceLock) {
         const trayReady = applicationTray?.available ?? false
         // 1.0 自己画询问框。界面没答应（没接上、卡住）和没有托盘时，照旧用系统的框。
         function closeStatus() {
-          const work = uiServices?.activeWork() ?? []
+          const work = workLostOnQuit()
           // 还没存进素材文件夹的作品不是在跑的任务，另外说。
           const running = work.reduce((total, { count }) => total + count, 0) - countUnsavedWorks(work)
           // 智能体页和检测修复页自己报过的安装，不再从队列里算一次。
@@ -4137,11 +4139,11 @@ if (!hasSingleInstanceLock) {
         }
         if (trayReady) {
           const status = closeStatus()
-          const lost = describeUnsavedWorks(uiServices?.activeWork() ?? [], '退出')
+          const lost = describeUnsavedWorks(workLostOnQuit(), '退出')
           const choice = await askUiCloseChoice(lost ? { ...status, quitWarning: lost + (status.quitWarning ?? '') } : status)
           if (choice) return choice
         }
-        const { detail, buttons } = closeDecisionDialogText(process.platform, trayReady, describeNotKept(uiServices?.activeWork() ?? [], '退出'))
+        const { detail, buttons } = closeDecisionDialogText(process.platform, trayReady, describeNotKept(workLostOnQuit(), '退出'))
         const { quitWarning } = closeStatus()
         const result = await dialog.showMessageBox(mainWindow, {
           type: 'question', title: closeTitle, message: '关闭窗口后如何处理？',
@@ -4188,7 +4190,7 @@ if (!hasSingleInstanceLock) {
           installTask: () => resolveInterruptibleInstallTask(systemService.inspectInstallationQueue()),
           confirmInstall: confirmInterruptingInstall,
           // 跟重启装更新那一问看的是同一份（界面报上来的 rendererWork）；不看 rendererBusy，开着的对话框不算在回复。
-          chatReply: () => runningWorkConfirmed ? null : buildChatReplyQuitPrompt(mainRendererRelease?.rendererWork ?? [], uiServices?.activeWork()),
+          chatReply: () => runningWorkConfirmed ? null : buildChatReplyQuitPrompt(mainRendererRelease?.rendererWork ?? [], workLostOnQuit()),
           // 头一问问着的时候主窗口没了，照常退出。
           confirmChatReply: async (prompt) => mainWindow.isDestroyed() || await confirmChatReplyQuit(prompt),
           log: (event, message) => runtimeLog.log('info', 'window', event, message),

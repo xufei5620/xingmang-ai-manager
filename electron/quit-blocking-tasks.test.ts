@@ -26,6 +26,7 @@ import {
   type UnfinishedRestartWorkPrompt,
   type UpdateRestartConfirmation,
   type WindowsRestartConfirmation,
+  stoppedByQuit,
 } from './quit-blocking-tasks'
 import type { UpdateSnapshot } from './updater'
 
@@ -380,6 +381,24 @@ describe('confirming a computer restart from the restart dialog', () => {
     await expect(confirmWindowsRestartWork(host)).resolves.toBe(true)
     expect(unfinishedWork).not.toHaveBeenCalled()
     expect(host.confirmWork).not.toHaveBeenCalled()
+  })
+})
+
+describe('work that carries on the next time the app opens', () => {
+  const clips = (count: number, resumesNextTime: number) => ({ label: '等待取回的视频', count, mayCost: count > resumesNextTime, resumesNextTime })
+
+  it('is not named when quitting, restarting or closing the window', () => {
+    const left = stoppedByQuit([clips(2, 2)])
+    expect(left).toEqual([])
+    expect(buildChatReplyQuitPrompt([], left)).toBeNull()
+    expect(buildUnfinishedRestartWorkPrompt([], left)).toBeNull()
+    expect(buildCloseWindowWarning(left, false)).toBeUndefined()
+  })
+
+  it('still warns about the part that would be lost, and about everything else', () => {
+    const left = stoppedByQuit([clips(2, 1), { label: '画布生成', count: 1, mayCost: true }])
+    expect(left).toEqual([{ label: '等待取回的视频', count: 1, mayCost: true }, { label: '画布生成', count: 1, mayCost: true }])
+    expect(buildChatReplyQuitPrompt([], left)?.message).toBe('等待取回的视频还有 1 项未完成，画布生成还有 1 项未完成，现在退出将停止，可能已产生扣费。')
   })
 })
 

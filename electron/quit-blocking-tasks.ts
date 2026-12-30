@@ -99,6 +99,19 @@ export interface UnfinishedDomainWork {
   /** 客户做好了、还没存上的东西，也等不来「完成」，退出就没了。 */
   readonly unsaved?: true
   readonly keepsRunning?: number
+  /** 关掉软件也不丢、下次打开接着做的那几项，见 stoppedByQuit。 */
+  readonly resumesNextTime?: number
+}
+
+/**
+ * 退出、重启、关窗口那几问只看这一份。卡片上写着「提交后可以关掉软件，下次打开接着取」，
+ * 再说「现在退出将停止」就自相矛盾，客户会守着不敢关。
+ */
+export function stoppedByQuit(work: readonly UnfinishedDomainWork[]): UnfinishedDomainWork[] {
+  return work.flatMap(({ resumesNextTime = 0, ...entry }) => {
+    const count = entry.count - resumesNextTime
+    return count > 0 ? [{ ...entry, count }] : []
+  })
 }
 
 function describeDomainWork(work: Iterable<UnfinishedDomainWork>): string[] {
