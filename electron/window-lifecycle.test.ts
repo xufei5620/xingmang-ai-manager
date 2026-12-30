@@ -275,6 +275,33 @@ describe('window close coordination', () => {
     expect(options.quit).toHaveBeenCalledOnce()
   })
 
+  it.each(['quit', 'install-update'] as const)('waits for chat cleanup independently of failed background work on %s', async reason => {
+    const chat = deferred<void>()
+    const stopChatForQuit = vi.fn(() => chat.promise)
+    const { lifecycle, options } = fixture({
+      prepareToQuit: async () => { throw new Error('unrelated cleanup failed') },
+      stopChatForQuit,
+    })
+    const result = reason === 'quit' ? lifecycle.requestQuit() : lifecycle.prepareUpdateQuit()
+    await vi.advanceTimersByTimeAsync(2_100)
+    expect(lifecycle.isQuitting).toBe(false)
+    expect(stopChatForQuit).toHaveBeenCalledExactlyOnceWith(reason)
+    chat.resolve()
+    await result
+    expect(lifecycle.isQuitting).toBe(true)
+    expect(options.quit).toHaveBeenCalledTimes(reason === 'quit' ? 1 : 0)
+  })
+
+  it('bounds the extra wait for an unresponsive chat process tree', async () => {
+    const { lifecycle, options } = fixture({ stopChatForQuit: () => new Promise<void>(() => {}) })
+    const result = lifecycle.requestQuit()
+    await vi.advanceTimersByTimeAsync(3_499)
+    expect(options.quit).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await result).toBe('quit-requested')
+    expect(options.onError).toHaveBeenCalledOnce()
+  })
+
   it('still hides when saving window state rejects', async () => {
     const failure = new Error('state persistence failed')
     const { options, lifecycle } = fixture({ readPreference: () => 'tray', flushWindowState: async () => { throw failure } })

@@ -1,5 +1,11 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process'
 import { windowsSystemExecutable } from './command-runner'
+import {
+  assertNativeChatLaunch,
+  nativeChatLaunchEpoch,
+  trackNativeChatProcess,
+  type NativeChatProcess,
+} from './native-chat/quit-processes'
 import type { AppServerProcess, AppServerReadable, AppServerWritable } from './codex-remote-app-server'
 import type { ResolvedCliCommand } from './tool-installation'
 
@@ -40,6 +46,8 @@ class SpawnedAppServer implements AppServerProcess {
   readonly stdout: AppServerReadable
   readonly stderr: AppServerReadable
   private exited = false
+  private readonly nativeChat?: NativeChatProcess
+  private taskkillPending = false
 
   constructor(
     private readonly child: ChildProcessWithoutNullStreams,
@@ -50,6 +58,16 @@ class SpawnedAppServer implements AppServerProcess {
     this.stdout = child.stdout
     this.stderr = child.stderr
     child.once('exit', () => { this.exited = true })
+    // Only native chat sets this option, including false on Windows.
+    // The phone remote has a separate shutdown owner.
+    if (options.detachedProcessGroup !== undefined) {
+      this.nativeChat = trackNativeChatProcess(
+        child,
+        options.platform ?? process.platform,
+        options.detachedProcessGroup,
+        () => { this.kill('SIGKILL') },
+      )
+    }
   }
 
   on(event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown
@@ -62,6 +80,7 @@ class SpawnedAppServer implements AppServerProcess {
   kill(signal?: NodeJS.Signals): boolean {
     const platform = this.options.platform ?? process.platform
     const pid = this.child.pid
+    if (this.nativeChat && !this.nativeChat.isAlive()) return false
     if (!pid || this.exited) return this.child.kill(signal)
     if (platform !== 'win32') {
       if (this.options.detachedProcessGroup === true) {
@@ -74,7 +93,13 @@ class SpawnedAppServer implements AppServerProcess {
       }
       return this.child.kill(signal)
     }
-    const fallback = () => { this.child.kill(signal) }
+    if (this.nativeChat && this.taskkillPending) return true
+    this.taskkillPending = true
+    const fallback = () => {
+      this.taskkillPending = false
+      if (this.nativeChat) this.nativeChat.killChild(signal)
+      else this.child.kill(signal)
+    }
     try {
       const resolve = this.options.resolveWindowsSystemExecutable ?? ((fileName: string) => windowsSystemExecutable(fileName))
       const killer = this.spawnProcess(resolve('taskkill.exe'), ['/PID', String(pid), '/T', '/F'], {
@@ -84,8 +109,9 @@ class SpawnedAppServer implements AppServerProcess {
       killer.once('error', fallback)
       killer.once('exit', (code) => {
         if (code !== 0) fallback()
+        else this.taskkillPending = false
       })
-      killer.unref()
+      killer.unref?.()
     } catch {
       fallback()
     }
@@ -94,6 +120,7 @@ class SpawnedAppServer implements AppServerProcess {
 }
 
 export async function spawnCodexAppServer(options: CodexAppServerSpawnOptions): Promise<AppServerProcess> {
+  const epoch = options.detachedProcessGroup === undefined ? undefined : nativeChatLaunchEpoch()
   const command = await options.resolveCommand()
   const spawnProcess: SpawnAppServerProcess = options.spawnProcess ?? spawn
   const platform = options.platform ?? process.platform
@@ -108,6 +135,7 @@ export async function spawnCodexAppServer(options: CodexAppServerSpawnOptions): 
   }
   let child: ChildProcessWithoutNullStreams
   try {
+    if (epoch !== undefined) assertNativeChatLaunch(epoch)
     child = spawnProcess(
       command.executable,
       buildCodexAppServerArgv(command, options.prefixArgs),
@@ -117,6 +145,7 @@ export async function spawnCodexAppServer(options: CodexAppServerSpawnOptions): 
     await command.release?.()
     throw error
   }
+  const server = new SpawnedAppServer(child, options, spawnProcess)
   child.once('exit', () => { void command.release?.() })
   // 可执行文件起不来时 Node 只发 error、不发 exit：先等它真起来，免得握手干等到超时。
   await new Promise<void>((resolve, reject) => {
@@ -133,5 +162,5 @@ export async function spawnCodexAppServer(options: CodexAppServerSpawnOptions): 
     child.once('error', onError)
     child.once('spawn', onSpawn)
   })
-  return new SpawnedAppServer(child, options, spawnProcess)
+  return server
 }

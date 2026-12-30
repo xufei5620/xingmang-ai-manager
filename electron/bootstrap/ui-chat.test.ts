@@ -122,6 +122,21 @@ describe('ui chat host', () => {
     expect(hosted.accountSwitched).toHaveBeenCalledWith(service.accountSwitched.mock.results[0]?.value)
   })
 
+  it('waits for the other chat service after a stop fails before the shared worker can close', async () => {
+    const { host, hosted, service } = createHarness()
+    const failure = new Error('home failed')
+    service.quiesce.mockRejectedValueOnce(failure)
+    let finish!: () => void
+    hosted.quiesce.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(undefined) }))
+    const closed = vi.fn()
+    const result = host.quiesce().catch(closed)
+    await new Promise(resolve => setImmediate(resolve))
+    expect(closed).not.toHaveBeenCalled()
+    finish()
+    await result
+    expect(closed).toHaveBeenCalledExactlyOnceWith(failure)
+  })
+
   it('holds new messages at the entrance that covers the home page and every other feature', () => {
     const { host, hosted } = createHarness()
     const letGo = host.holdNewTurns('released')

@@ -62,6 +62,8 @@ export interface WindowLifecycleOptions {
   needsShutdownCleanup?(): boolean
   /** 清理在调用安装器之前，只有这次的退出选择能说明是不是为安装而停。 */
   prepareToQuit(reason: QuitReason): Promise<void>
+  /** 与常规清理并行。即使清理别的任务失败，也要等本机对话停止。 */
+  stopChatForQuit?(reason: QuitReason): Promise<void>
   /** 只有安装器发起的退出真撤回时，才重新启用退出准备暂停的后台任务。 */
   onUpdateQuitAborted?(): void
   flushWindowState(): Promise<void>
@@ -86,6 +88,8 @@ interface ApplicationQuitSource {
 }
 
 const quitCleanupBudgetMs = 2_000
+// 对话等回执最多 2 秒，另给共享宿主和命令行进程树留 1.5 秒（宿主 750ms + Windows 600ms）。
+const chatQuitBudgetMs = quitCleanupBudgetMs + 1_500
 // On WM_ENDSESSION Electron terminates the process immediately (no
 // before-quit, no will-quit), so cleanup that must finish has to run while
 // shutdown is held at query-session-end. Restoring the system proxy starts a
@@ -223,14 +227,19 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
       if (timer) clearTimeout(timer)
     }
   }
+  const prepareQuit = (reason: QuitReason, budgetMs = quitCleanupBudgetMs, extensions?: Set<() => void>) => {
+    const stopChat = options.stopChatForQuit
+    return Promise.all([
+      stopChat && cleanup(() => stopChat(reason), chatQuitBudgetMs),
+      cleanup(() => options.prepareToQuit(reason), budgetMs, extensions),
+      cleanup(options.flushWindowState, budgetMs, extensions),
+    ])
+  }
   const runQuit = async (installUpdate: boolean, budgetMs: number): Promise<WindowCloseResult> => {
     // The user already chose to quit. Saving placement or cleaning up a
     // background task must never veto that choice or wait on a renderer.
     extendQuitCleanup = new Set()
-    await Promise.all([
-      cleanup(() => options.prepareToQuit(installUpdate && !systemShuttingDown() ? 'install-update' : 'quit'), budgetMs, extendQuitCleanup),
-      cleanup(options.flushWindowState, budgetMs, extendQuitCleanup),
-    ])
+    await prepareQuit(installUpdate && !systemShuttingDown() ? 'install-update' : 'quit', budgetMs, extendQuitCleanup)
     // 关机预告可能在清理期间才到（#2587）。撤回安装记录也是清理的一部分：写完或
     // 超时前继续拦住 close / before-quit，重复预告也不能另起一轮清理（#2593）。
     const interruptedByShutdown = systemShuttingDown()
@@ -359,7 +368,7 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
     prepareUpdateQuit() {
       if (quitting) return undefined
       if (disposed) return Promise.reject(new Error('窗口已关闭，无法安装更新'))
-      return Promise.all([cleanup(() => options.prepareToQuit('install-update')), cleanup(options.flushWindowState)]).then(() => {
+      return prepareQuit('install-update').then(() => {
         if (disposed) throw new Error('窗口已关闭，无法安装更新')
         quitting = true
         updateQuit = true

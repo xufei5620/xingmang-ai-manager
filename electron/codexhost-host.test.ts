@@ -613,6 +613,149 @@ describe('codexhost-host', () => {
     await expect(host.ping()).rejects.toMatchObject({ code: 'workerDisposed' })
   })
 
+  it.each([
+    ['suspendForQuit', 'suspended', 'workerSuspended'],
+    ['dispose', 'disposed', 'workerDisposed'],
+    ['quiesce', 'idle', 'accountSwitched'],
+  ] as const)('interrupts the pending worker handshake on %s without waiting for ready (X-506)', async (method, status, code) => {
+    const worker = new MockUtilityChild(2_147_483_647)
+    const forkWorker = vi.fn(() => worker)
+    const killProcessTree = vi.fn(() => new Promise<void>(() => {}))
+    const kill = vi.spyOn(worker, 'kill')
+    const host = createCodexhostHost({
+      ...createFixtureDirs(),
+      platform: 'win32',
+      assertPathSafe: () => undefined,
+      windowsCliExecution: { mode: 'same-user', elapsedMs: 1, highIntegrity: false },
+      forkWorker,
+      killProcessTree,
+    })
+    vi.useFakeTimers()
+    try {
+      const request = host.ping().catch((error: unknown) => error)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(forkWorker).toHaveBeenCalledTimes(1)
+      const stopped = host[method]()
+      await vi.advanceTimersByTimeAsync(1_350)
+      expect(killProcessTree).toHaveBeenCalledTimes(1)
+      expect(killProcessTree).toHaveBeenCalledWith(worker.pid)
+      expect(kill).toHaveBeenCalledTimes(1)
+      expect(host.getState()).toMatchObject({ status, pid: null, lastError: null })
+      await stopped
+      worker.emitWorkerMessage({ type: 'ready', pid: 12345 })
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(await request).toMatchObject({ code })
+      expect(forkWorker).toHaveBeenCalledTimes(1)
+      expect(killProcessTree).toHaveBeenCalledTimes(1)
+      expect(worker.sentMessages).toEqual([])
+      expect(host.getState()).toMatchObject({ status, pid: null })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['spawn', 'exit', 'timeout'] as const)('bounds shutdown before a worker PID is available on %s (X-506)', async (outcome) => {
+    let pid: number | undefined
+    const worker = new MockUtilityChild()
+    Object.defineProperty(worker, 'pid', { get: () => pid })
+    const kill = vi.spyOn(worker, 'kill')
+    const killProcessTree = vi.fn()
+    const host = createCodexhostHost({
+      ...createFixtureDirs(),
+      platform: 'win32',
+      assertPathSafe: () => undefined,
+      windowsCliExecution: { mode: 'same-user', elapsedMs: 1, highIntegrity: false },
+      forkWorker: () => worker,
+      killProcessTree,
+    })
+    vi.useFakeTimers()
+    try {
+      const request = host.ping().catch((error: unknown) => error)
+      await vi.advanceTimersByTimeAsync(0)
+      const stopped = host.suspendForQuit()
+      worker.emitWorkerMessage({ type: 'ready', pid: 12345 })
+      await vi.advanceTimersByTimeAsync(100)
+      expect(kill).not.toHaveBeenCalled()
+      if (outcome === 'spawn') {
+        pid = 2_147_483_647
+        worker.emit('spawn')
+      } else if (outcome === 'exit') {
+        worker.emit('exit', 0)
+      }
+      await vi.advanceTimersByTimeAsync(outcome === 'timeout' ? 650 : 0)
+      expect(host.getState()).toMatchObject({ status: 'suspended', lastError: null })
+      await stopped
+      expect(await request).toMatchObject({ code: 'workerSuspended' })
+      expect(worker.listenerCount('spawn')).toBe(0)
+      if (outcome === 'spawn') expect(killProcessTree).toHaveBeenCalledExactlyOnceWith(pid)
+      else expect(killProcessTree).not.toHaveBeenCalled()
+      expect(kill).toHaveBeenCalledTimes(outcome === 'exit' ? 0 : 1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('shares startup cleanup across shutdown calls and ignores a racing ready PID (X-506)', async () => {
+    const worker = new MockUtilityChild()
+    const killProcessTree = vi.fn()
+    const host = createCodexhostHost({
+      ...createFixtureDirs(),
+      platform: 'linux',
+      getuid: () => 1000,
+      geteuid: () => 1000,
+      assertPathSafe: () => undefined,
+      forkWorker: () => worker,
+      killProcessTree,
+    })
+    const request = host.ping().catch((error: unknown) => error)
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(worker.listenerCount('message')).toBe(1)
+    const stopped = Promise.all([host.quiesce(), host.suspendForQuit(), host.dispose()])
+    worker.emitWorkerMessage({ type: 'ready', pid: 12345 })
+    await stopped
+    expect(await request).toMatchObject({ code: 'workerDisposed' })
+    expect(killProcessTree).toHaveBeenCalledTimes(1)
+    expect(killProcessTree).toHaveBeenCalledWith(worker.pid)
+    expect(host.getState()).toMatchObject({ status: 'disposed', pid: null, lastError: null })
+  })
+
+  it('does not block shutdown on a pre-fork privilege check or launch its stale worker after resume (X-506)', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const forkWorker = vi.fn(() => new MockUtilityChild())
+    const host = createCodexhostHost({
+      ...createFixtureDirs(),
+      platform: 'win32',
+      assertPathSafe: () => undefined,
+      resolveWindowsExecution: async () => {
+        await gate
+        return { mode: 'same-user', elapsedMs: 1, highIntegrity: false }
+      },
+      forkWorker,
+      killProcessTree: vi.fn(),
+    })
+    const request = host.ping().catch((error: unknown) => error)
+    const stopped = host.suspendForQuit()
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(host.getState().status).toBe('suspended')
+    await stopped
+    host.resumeAfterAbortedQuit()
+    release()
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(forkWorker).not.toHaveBeenCalled()
+    expect(await request).toMatchObject({ code: 'accountSwitched' })
+    await host.dispose()
+  })
+
+  it('does not suspend the host again when quit is aborted before shutdown finishes (X-506)', async () => {
+    const host = createCodexhostHost(createFixtureDirs())
+    const stopped = host.suspendForQuit()
+    host.resumeAfterAbortedQuit()
+    await stopped
+    expect(host.getState().status).toBe('idle')
+    await host.dispose()
+  })
+
   it('validates app.asar bundle paths safely while rejecting traversal, directories, and hardlinks', () => {
     const dir = makeTempDir('codexhost-asar-path-')
     const archivePath = path.join(dir, 'app.asar')
