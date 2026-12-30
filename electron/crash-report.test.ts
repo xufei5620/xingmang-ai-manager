@@ -334,6 +334,13 @@ describe('buildCrashReportEvent', () => {
     '2350413d-cb87-478d-bf19-a3c38b597c98',
     'e7855476-2024-4647-a245-a8aca162aa32',
   ] as const
+  const cleanId = 'abcdef01-2345-4678-9abc-def012345678'
+
+  function refuseFirst(count: number) {
+    const draws = vi.mocked(crypto.randomUUID).mockClear().mockReturnValue(cleanId)
+    for (let attempt = 0; attempt < count; attempt += 1) draws.mockReturnValueOnce(refusedIds[attempt % refusedIds.length])
+    return draws
+  }
 
   it('draws another event id instead of dropping the report when a random one looks private', () => {
     for (const id of refusedIds) vi.mocked(crypto.randomUUID).mockReturnValueOnce(id)
@@ -343,14 +350,22 @@ describe('buildCrashReportEvent', () => {
     expect(buildCrashReportEnvelope(event, fixedNow)).toContain('页面异常')
   })
 
+  it('uses the eighth draw when it is the first clean event id', () => {
+    const draws = refuseFirst(7)
+    const event = buildCrashReportEvent({ mechanism: 'renderer-error', source: 'renderer', error: '页面异常' }, runtime, fixedNow)
+    expect(draws).toHaveBeenCalledTimes(8)
+    expect(event.event_id).toBe(cleanId.replaceAll('-', ''))
+    expect(buildCrashReportEnvelope(event, fixedNow)).toContain('页面异常')
+  })
+
   it('still refuses such an id when the caller passes it, and gives up when every draw is refused', () => {
     const input = { mechanism: 'renderer-error', source: 'renderer', error: '页面异常' } as const
     for (const id of refusedIds) {
       expect(() => buildCrashReportEvent(input, runtime, fixedNow, id.replaceAll('-', ''))).toThrow(/发送前检查/)
     }
-    const draws = vi.mocked(crypto.randomUUID)
-    for (let attempt = 0; attempt < 8; attempt += 1) draws.mockReturnValueOnce(refusedIds[attempt % refusedIds.length])
+    const draws = refuseFirst(8)
     expect(() => buildCrashReportEvent(input, runtime, fixedNow)).toThrow(/发送前检查/)
+    expect(draws).toHaveBeenCalledTimes(8)
   })
 
   it('still caps long numeric build metadata and exact source map identifiers', () => {

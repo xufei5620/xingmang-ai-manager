@@ -4,7 +4,10 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CanvasGenerateImagesInput, CanvasTurn } from '../ui-bridge/core/canvas-contract'
 import { removeCanvasFixtures, solidPng } from './canvas-fixture.test-support'
+import type { StoredAsset } from './canvas-library'
+import { combineCanvasList } from './canvas-list-merge'
 import { canvasServiceFixture, dataOf, relayAnswer } from './canvas-service.test-support'
+import type { StoredTurn } from './canvas-turns'
 
 afterEach(async () => {
   vi.restoreAllMocks()
@@ -141,6 +144,40 @@ describe('going back to a folder whose disk was away', () => {
     await f.move(f.first)
     expect(await f.shown()).toEqual(both)
     expect(f.relay).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps an unanswered round between the two older works and all four works in order across a round trip', async () => {
+    // Exercise the full history without repeating the expensive picture and disk operations above.
+    const deskProjectId = randomUUID()
+    const turns = ['旧一', '旧的没查清', '旧二', '新一', '新二'].map((prompt, index): StoredTurn => ({
+      turnId: randomUUID(), place: 'image', deskProjectId, projectId: null, createdAt: new Date(index * 60_000).toISOString(),
+      prompt, modelId: 'gpt-image-2', modelName: 'gpt-image-2', ratio: '1:1', resolution: null, referenceAssetIds: [],
+      outputs: [{ outputId: randomUUID(), operationId: randomUUID(), kitItem: null, settled: index !== 1, ending: null, message: null }],
+    }))
+    const assets = [turns[4], turns[3], turns[2], turns[0]].map(({ prompt, createdAt }): StoredAsset => ({
+      assetId: randomUUID(), title: prompt, origin: 'generated', modelName: null, width: 8, height: 8, createdAt, removedAt: null,
+    }))
+    const parted = Date.parse(turns[2].createdAt)
+    for (const [name, oldDisk, newDisk, both] of [
+      ['library', { assets: assets.slice(2) }, { assets: assets.slice(0, 2) }, { assets }],
+      ['turns-image', { turns: turns.slice(0, 3) }, { turns: turns.slice(3) }, { turns }],
+    ] as const) {
+      const main = `projects/v1/${name}.json`
+      const [older, newer, expected] = [oldDisk, newDisk, both].map((list) => JSON.stringify({ version: 1, ...list }))
+      function move(kept: string, other: string) {
+        const files = { kept, other }
+        return combineCanvasList(main, {
+          size: (side, file) => file === main ? Buffer.byteLength(files[side]) : undefined,
+          read: async (side) => Buffer.from(files[side]),
+        }, parted)
+      }
+      const merged = await move(newer, older)
+      expect(merged).toEqual({ text: expected, previous: newer })
+      // The new disk still has its original list. On the way back both already have the merged list.
+      const complete = merged!.text!
+      expect(await move(complete, newer)).toBeNull()
+      expect(await move(complete, complete)).toBeNull()
+    }
   })
 
   it('does not bring back what was put away, and undoing it still works', async () => {
