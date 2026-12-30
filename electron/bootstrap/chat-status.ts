@@ -16,7 +16,7 @@ import { createUnfinishedConversation } from './unfinished-conversation'
 interface ChatStatusOptions {
   readonly index: Pick<NativeChatIndexStore, 'read'>
   readonly reads: ReturnType<typeof createChatReadStore>
-  readonly service: ChatDomainService & Partial<Pick<NativeChatService, 'getActiveTurns' | 'getUnfinishedHomeTurn'>>
+  readonly service: ChatDomainService & Partial<Pick<NativeChatService, 'getActiveTurns' | 'getUnfinishedHomeTurn' | 'getLoadedConversationState'>>
   readonly dataDirectory?: string
   readonly currentLease: () => UiAccountLease | null
   readonly onCatalog?: (snapshot: ChatProviderCatalogSnapshot) => void
@@ -49,6 +49,9 @@ export function createChatStatus({ index, reads, service, currentLease, platform
   const scope = createChatScope(currentLease)
   const unfinished = dataDirectory ? createUnfinishedConversation(dataDirectory, index, scope, currentLease) : null
   const states = new Map<string, Pick<ChatConversationSummary, 'runState' | 'lastStopReason'>>()
+  // The completion carries only the final segment. Remember which turn
+  // published visible assistant text, never the text or the reasoning.
+  const turnsWithText = new Map<string, string>()
   const pendingWrites = new Set<Promise<unknown>>()
 
   let readSessionId = scope.nextId()
@@ -118,7 +121,9 @@ export function createChatStatus({ index, reads, service, currentLease, platform
     if (!current()) return
     const { conversationId: id, turnId, message } = event
     states.set(id, { runState: 'idle' })
-    if (message.turnId !== turnId || !hasCompletedChatAnswer(message, event.fileChanges)) {
+    const earlierText = turnsWithText.get(id) === turnId && message.role === 'assistant' && message.status === 'completed'
+    turnsWithText.delete(id)
+    if (message.turnId !== turnId || (!earlierText && !hasCompletedChatAnswer(message, event.fileChanges))) {
       notify(lease, id)
       return
     }
@@ -132,7 +137,14 @@ export function createChatStatus({ index, reads, service, currentLease, platform
   }
 
   function observe(event: ChatDomainEvent): void {
-    if (event.type === 'message-delta' || event.type === 'reasoning-delta' || event.type === 'tool-activity') return
+    if (event.type === 'message-delta') {
+      if (event.sessionRevision === scope.getOwner()?.sessionRevision
+        && turnsWithText.get(event.conversationId) !== event.turnId && /\S/.test(event.delta)) {
+        turnsWithText.set(event.conversationId, event.turnId)
+      }
+      return
+    }
+    if (event.type === 'reasoning-delta' || event.type === 'tool-activity') return
     if (event.type === 'turn-completed') return completed(event)
     const lease = scope.getLease()
     if (!lease || event.sessionRevision !== lease.sessionRevision) return
@@ -145,6 +157,7 @@ export function createChatStatus({ index, reads, service, currentLease, platform
     switch (event.type) {
       case 'turn-started':
         clearOccupied(id)
+        turnsWithText.delete(id)
         states.set(id, { runState: 'running' })
         break
       case 'interactive-request-opened':
@@ -154,13 +167,16 @@ export function createChatStatus({ index, reads, service, currentLease, platform
         states.set(id, { runState: 'running' })
         break
       case 'turn-failed':
+        turnsWithText.delete(id)
         states.set(id, { runState: 'failed' })
         break
       case 'turn-stopped':
+        turnsWithText.delete(id)
         states.set(id, { runState: event.reason === 'user-stopped' ? 'idle' : 'failed' })
         break
       case 'conversation-removed':
         clearOccupied(id)
+        turnsWithText.delete(id)
         states.delete(id)
         unavailable.delete(id)
         direct.delete(id)
@@ -200,10 +216,11 @@ export function createChatStatus({ index, reads, service, currentLease, platform
         const active = new Set(service.getActiveTurns?.().map(turn => turn.conversationId))
         const records = conversations.map(record => {
           const { conversationId: id, providerId, projectFolder, title, updatedAt } = record
-          // Use the same evidence as the conversation list for a cold room.
-          // Only an unowned reservation indicates an interrupted turn.
+          // A cancelled switch clears our event cache, but the list still
+          // knows when a later answer superseded a disconnect in the index.
           const { runState, lastStopReason } = states.get(id) ?? (
-            record.activeTurnId && !active.has(id) ? { runState: 'failed', lastStopReason: null } : describe(lease, newRoom(record))
+            record.activeTurnId && !active.has(id) ? { runState: 'failed', lastStopReason: null }
+              : service.getLoadedConversationState?.(lease, id) ?? describe(lease, newRoom(record))
           )
           const busy = runState === 'awaiting-answer' || runState === 'running' || runState === 'stopping'
           const codex = providerId === 'codex' && !!record.nativeSessionId
@@ -273,6 +290,7 @@ export function createChatStatus({ index, reads, service, currentLease, platform
     readSessionId = scope.nextId()
     for (const id of occupied.keys()) clearOccupied(id)
     states.clear()
+    turnsWithText.clear()
     unavailable.clear()
     direct.clear()
     catalogRevision += 1
