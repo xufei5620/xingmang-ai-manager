@@ -732,7 +732,9 @@ describe('main process launch install', () => {
     expect(launchWork).toContain('paymentWindow.isOpen()')
     expect(launchWork).toContain('uiServices?.activeWork()')
     // 重启装更新前那一问读的也是这一份，两边说的「在忙」不会走样。
-    expect(variableInitializer('unfinishedRestartWork')).toContain('buildUnfinishedRestartWorkPrompt(runningRestartWork(), uiServices?.activeWork())')
+    expect(variableInitializer('unfinishedRestartWork')).toContain('buildUnfinishedRestartWorkPrompt(runningRestartWork(), workLostOnQuit())')
+    // 下次打开会接着做的不算进「会停下」，其余几处读的都是这一份（X-134）。
+    expect(variableInitializer('workLostOnQuit')).toContain('stoppedByQuit(uiServices?.activeWork() ?? [])')
   })
 
   it('stops a pending launch install during quit cleanup before waiting on other work', () => {
@@ -1573,10 +1575,10 @@ describe('main process 1.0 UI shell wiring', () => {
     expect(sourceText).toContain('stopProcesses: forceStopNativeChatProcesses')
     expect(sourceText).toMatch(/stopChatForQuit,\s*prepareToQuit: async/)
     expect(sourceText).toMatch(/onUpdateQuitAborted: \(\) => \{\s*resumeNativeChatProcesses\(\)/)
-    expect(sourceText).toContain('buildChatReplyQuitPrompt(mainRendererRelease?.rendererWork ?? [], uiServices?.activeWork())')
+    expect(sourceText).toContain('buildChatReplyQuitPrompt(mainRendererRelease?.rendererWork ?? [], workLostOnQuit())')
     expect(sourceText).toContain('mainRendererRelease?.rendererBusy === true || (uiServices?.activeWork().length ?? 0) > 0')
     // 关窗口时的系统框选了退出就不再问第二遍，会没的东西要在这个框里说。
-    expect(sourceText).toContain("closeDecisionDialogText(process.platform, trayReady, describeNotKept(uiServices?.activeWork() ?? [], '退出'))")
+    expect(sourceText).toContain("closeDecisionDialogText(process.platform, trayReady, describeNotKept(workLostOnQuit(), '退出'))")
 
     const suspendHookAt = sourceText.indexOf('uiServices?.onQuiesceBeforePaymentSuspend()')
     const paymentSuspendAt = sourceText.indexOf('paymentWindow.suspend(')

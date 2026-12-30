@@ -2476,8 +2476,8 @@ describe('createAntigravityService follow', () => {
           overrides: { packageSite, gatewayBaseUrl: () => url },
         })
         expect(await h.service.inspect()).toMatchObject({ configured: false, accountUnverified: true })
-        await expect(h.service.openCli(windowsWorkspace, h.resolver)).rejects.toThrow('账号')
-        await expect(h.service.openDesktop(h.resolver)).rejects.toThrow('账号')
+        await expect(h.service.openCli(windowsWorkspace, h.resolver)).rejects.toThrow('以前的设置归属')
+        await expect(h.service.openDesktop(h.resolver)).rejects.toThrow('以前的设置归属')
         expect(h.resolver).not.toHaveBeenCalled()
         expect(h.legacyClears).toEqual([])
         expect(h.writes).toEqual([])
