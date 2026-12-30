@@ -1,7 +1,7 @@
-// Claude Desktop、WorkBuddy 装好以后替客户连一次账号。挑密钥、挑型号的规矩跟旧界面的配置窗口一样，
-// 挑不准就不连。真写之前 configure-external-tool 还会排在写配置的队里再核一遍：从没配置过、没开着才写。
+// Claude Desktop、WorkBuddy 装好以后替客户连一次账号。自动连接的写入条件由
+// configure-external-tool 排到写配置的队里再核一遍，避免盖掉客户刚保存的配置。
 import type { ActiveProviderId } from '../catalog'
-import { resolveDefaultCliModel } from '../cli-model-defaults'
+import { isCliModelName, resolveDefaultCliModel } from '../cli-model-defaults'
 import type { ActiveExternalToolId, ExternalClientStatus } from '../external-client-contract'
 import type { AccountKey, AccountKeysPage, AppConfigSummary } from '../ipc-contract'
 
@@ -109,7 +109,10 @@ export async function connectExternalClient(
   const listed = await ports.listModels(choice.credential)
   if (!isCurrent()) return 'stale'
   if (existingModel && !listed.includes(existingModel)) return 'no-model'
-  const model = existingModel || pickExternalModel(tool, choice.model, listed)
+  // 单独装的 WorkBuddy 没有命令行工具的默认型号可沿用。只从这次选中的账号密钥能用的对话型号里挑。
+  const model = existingModel || (tool === 'workbuddy' && choice.credential.kind === 'account'
+    ? resolveDefaultCliModel('codex', listed.filter(isCliModelName))
+    : pickExternalModel(tool, choice.model, listed))
   if (!model) return 'no-model'
   await ports.configure(tool, { credential: choice.credential, model, ...(automatic ? { automatic: true as const } : {}) })
   return 'connected'

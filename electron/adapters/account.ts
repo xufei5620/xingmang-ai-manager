@@ -841,7 +841,7 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
     return buildCapabilitiesFor(siteId, readSessionFlags(realmAccounts.client.getSessionState()).sessionOnly)
   }
 
-  // 只有改密后更新旧记录时才传入用户名作兼容。资料页必须查到本站的归属，不能靠名字推断。
+  // 旧版本没记登录名归属，才按本站用户名兼容。查到的归属优先，即使另一个账号跟它同名。
   async function rememberedLoginMatches(siteId: RealmAccountSiteId, identifier: string, userId: number, legacyUsername: string | null): Promise<boolean | null> {
     const normalized = normalizeRealmLoginIdentifier(identifier)
     const realmId = realmForExplicitSite(siteId)
@@ -855,7 +855,8 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
   }
 
   async function matchesProfile(owner: ActiveOwner, identifier: string): Promise<boolean> {
-    const matches = await rememberedLoginMatches(owner.siteId, identifier, owner.userId, null).catch(() => null)
+    if (!realmAccounts.loginHintOwner) return unknownRememberedLogin()
+    const matches = await rememberedLoginMatches(owner.siteId, identifier, owner.userId, owner.username).catch(() => null)
     assertCurrentOwner(owner)
     return matches ?? unknownRememberedLogin()
   }

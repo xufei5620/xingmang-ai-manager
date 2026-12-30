@@ -413,9 +413,10 @@ describe('M1-03b part1 main-process account adapter', () => {
     const hidden = { ok: true, data: { identifier: null, hasStoredCredential: false } }
     await expect(f.service.getRememberedLogin()).resolves.toEqual(hidden)
     f.state.hints.clear()
-    await expect(f.service.getRememberedLogin()).resolves.toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('暂时无法确认') } })
-    await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false })
+    await expect(f.service.getRememberedLogin()).resolves.toEqual(hidden)
+    await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
     expect(f.storeCalls.clear).not.toHaveBeenCalled()
+    expect(f.state.remembered['solov-api']?.identifier).toBe(identifier)
     f.state.hints.set(identifier.toLowerCase(), { realmId: 'api-account', userId: '7' })
     await expect(f.service.getRememberedLogin()).resolves.toEqual({ ok: true, data: { identifier, hasStoredCredential: true } })
     await expect(f.service.clearRememberedLogin()).resolves.toEqual({ ok: true, data: { cleared: true } })
@@ -467,15 +468,35 @@ describe('M1-03b part1 main-process account adapter', () => {
     expect(f.storeCalls.clear).not.toHaveBeenCalled()
   })
 
-  it('does not infer ownership from the profile name alone when the site has no record', async () => {
+  it.each([
+    ['solov', 'Alice', 'Alice'],
+    ['solov-api', 'alice@example.test', 'Alice@example.test'],
+  ] as const)('recognizes and clears a legacy login by username on %s when no hint exists', async (siteId, username, identifier) => {
+    const f = createAccountFixture(siteId)
+    adaptersToDispose.push(() => f.adapter.dispose())
+    f.state.authenticated = true
+    f.state.account = { userId: 7, username, group: null, role: 1, quota: 10, usedQuota: 0 }
+    f.state.remembered[siteId] = { identifier, password: 'local-only' }
+    await expect(f.service.getRememberedLogin()).resolves.toEqual({ ok: true, data: { identifier, hasStoredCredential: true } })
+    await expect(f.service.clearRememberedLogin()).resolves.toEqual({ ok: true, data: { cleared: true } })
+    expect(f.storeCalls.clear).toHaveBeenCalledExactlyOnceWith(siteId)
+    await expect(f.service.getRememberedLogin()).resolves.toEqual({ ok: true, data: { identifier: null, hasStoredCredential: false } })
+  })
+
+  it('keeps a differently cased legacy username private and rechecks ownership before clearing a match', async () => {
     const f = createAccountFixture()
     adaptersToDispose.push(() => f.adapter.dispose())
     f.state.authenticated = true
     f.state.account = { userId: 7, username: 'alice', group: null, role: 1, quota: 10, usedQuota: 0 }
-    f.state.remembered.solov = { identifier: 'alice', password: 'local-only' }
-    await expect(f.service.getRememberedLogin()).resolves.toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('暂时无法确认') } })
-    await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false })
+    f.state.remembered.solov = { identifier: 'Alice', password: 'local-only' }
+    await expect(f.service.getRememberedLogin()).resolves.toEqual({ ok: true, data: { identifier: null, hasStoredCredential: false } })
+    await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
     expect(f.storeCalls.clear).not.toHaveBeenCalled()
+    f.state.remembered.solov = { identifier: 'alice', password: 'local-only' }
+    f.realmAccounts.loginHintOwner.mockResolvedValueOnce(null).mockResolvedValueOnce({ realmId: 'xm-account', userId: '8' })
+    await expect(f.service.clearRememberedLogin()).resolves.toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+    expect(f.storeCalls.clear).not.toHaveBeenCalled()
+    expect(f.state.remembered.solov?.identifier).toBe('alice')
   })
 
   it('does not clear a different credential saved during the owner check', async () => {

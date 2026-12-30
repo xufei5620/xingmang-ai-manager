@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { actionTimeoutMs } from '../harness.mjs'
 
-function installModelsHost() {
+function installModelsHost(workBuddy = false) {
   const setup = import('/xingmang/panels/host/fake-bridge.ts')
   const ok = (data) => ({ ok: true, data })
   const service = (methods) => new Proxy({ subscribe: () => () => undefined, ...methods }, {
@@ -18,6 +18,22 @@ function installModelsHost() {
     }),
     listModels: ({ toolId }) => new Promise((resolve, reject) => window.modelReads.push({ toolId, resolve, reject })),
   })
+  if (workBuddy) {
+    const snapshot = (source, usesAnotherAccount) => ({
+      accountLabel: '星芒账号',
+      tools: [{ id: 'workbuddy', status: { kind: 'installed', version: '1.0', updateVersion: null }, sources: ['account'], source, usesAnotherAccount, modelId: null }],
+    })
+    window.sourceRequests = []
+    agents.getSnapshot = async () => ok(snapshot(null, false))
+    agents.subscribe = (send) => {
+      window.showWorkBuddy = (source, another = false) => send({ type: 'snapshot-changed', snapshot: snapshot(source, another) })
+      return () => undefined
+    }
+    agents.setSource = async (input) => {
+      window.sourceRequests.push(input)
+      return { ok: false, error: { code: 'READ_FAILED', customerMessage: '暂时没有可用的模型' } }
+    }
+  }
   window.xingmangUi = {
     window: service({ getState: async () => ok((await setup).fakeWindowState) }),
     account: service({ getSession: async () => ok((await setup).createFakeSession()) }),
@@ -29,6 +45,36 @@ function installModelsHost() {
 
 export default function register({ check, open, visit }) {
   const openAgents = (scenario) => open(scenario, '.agents-page')
+
+  check('WorkBuddy details distinguish an available account from a connected account', async (shared) => {
+    await openAgents('AI智能体')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      page.setDefaultTimeout(actionTimeoutMs)
+      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.addInitScript(installModelsHost, true)
+      await visit(page, '/xingmang/panels/host/index.html', '.composer')
+      await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+      await page.getByRole('button', { name: '管理 WorkBuddy' }).click()
+      const dialog = page.getByRole('dialog', { name: 'WorkBuddy' })
+      const connect = dialog.getByRole('button', { name: '连接星芒账号' })
+      assert.match(await dialog.innerText(), /未连接/)
+      await connect.click()
+      await page.getByText('暂时没有可用的模型', { exact: true }).first().waitFor()
+      assert.deepEqual(await page.evaluate(() => window.sourceRequests), [{ toolId: 'workbuddy', source: 'account' }])
+      assert.match(await dialog.innerText(), /未连接/)
+      await page.evaluate(() => window.showWorkBuddy(null, true))
+      await dialog.getByText('正在使用另一个账号').waitFor()
+      assert.equal(await connect.count(), 0)
+      await page.evaluate(() => window.showWorkBuddy('account'))
+      await dialog.getByText('星芒账号', { exact: true }).waitFor()
+      assert.doesNotMatch(await dialog.innerText(), /未连接|另一个账号/)
+      assert.equal(await connect.count(), 0)
+    } finally {
+      await page.close()
+    }
+  })
 
   check('agent model list failures keep the selection, retry in place and ignore late replies', async (shared) => {
     await openAgents('AI智能体')

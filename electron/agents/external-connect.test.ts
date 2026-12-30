@@ -41,6 +41,35 @@ describe('desktop app connection', () => {
     }
   }
 
+  it.each([true, false])('connects standalone WorkBuddy with a model offered by its account key (automatic: %s)', async automatic => {
+    const listModels = vi.fn(async () => ['dall-e-3', 'codex-auto-review', 'gpt-6-astra'])
+    const given = ports({
+      readConfig: async () => ({ workspace: '', providers: providers({}) }),
+      listKeys: async () => ({ keys: [key(1, 'gone'), key(2, 'ok', 'disabled', 2), key(3, 'ok')] }) as never,
+      usableGroups: async () => ['ok'],
+      listModels,
+    })
+    const credential = { kind: 'account', keyId: 3 }
+    expect(await connectExternalClient('workbuddy', given, () => true, automatic)).toBe('connected')
+    expect(listModels).toHaveBeenCalledExactlyOnceWith(credential)
+    expect(given.configure).toHaveBeenCalledExactlyOnceWith('workbuddy', {
+      credential, model: 'gpt-6-astra', ...(automatic ? { automatic: true } : {}),
+    })
+  })
+
+  it('never invents an interactive model or writes for a stale standalone WorkBuddy login', async () => {
+    const given = ports({
+      readConfig: async () => ({ workspace: '', providers: providers({}) }),
+      listKeys: async () => ({ keys: [key(3, 'ok')] }) as never,
+      listModels: async () => ['gpt-image-1', 'text-embedding-3-small', 'codex-auto-review'],
+    })
+    expect(await connectExternalClient('workbuddy', given, () => true, true)).toBe('no-model')
+    let current = true
+    const listModels = async () => { current = false; return ['gpt-6'] }
+    expect(await connectExternalClient('workbuddy', { ...given, listModels }, () => current, false)).toBe('stale')
+    expect(given.configure).not.toHaveBeenCalled()
+  })
+
   it('writes nothing once the account has changed', async () => {
     const given = ports()
     let current = true
