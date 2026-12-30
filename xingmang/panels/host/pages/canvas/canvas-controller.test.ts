@@ -1968,6 +1968,47 @@ describe('canvas controller, paid work on a board', () => {
     expect(fake.service.generateImages).toHaveBeenCalledOnce()
   })
 
+  it('keeps a checked charge and the original board slot until Generate is explicitly confirmed', async () => {
+    const { fake, controller, projectId, nodes } = await openWithBoard()
+    controller.board.setPrompt(draw.prompt)
+    await controller.board.generate(draw)
+    const { turnId, outputs: [{ outputId }] } = fake.settle(fake.turns[0].turnId, { status: 'unconfirmed' })
+    const [{ id }] = nodes()
+    fake.service.checkOutput.mockImplementationOnce(async () => uiOk(fake.settle(turnId, {
+      status: 'failed', charge: 'charged', customerMessage: '图找不回来，请联系客服。',
+    })))
+    await controller.board.checkNode(id, true)
+    const generate = () => controller.board.generate({ ...draw, targetId: id })
+    await generate()
+    expect(controller.getState().unresolved).toBe('charged')
+    controller.answerUnresolved(false)
+    controller.answerUnresolved(true)
+    await settleWork()
+    expect(fake.turns).toHaveLength(1)
+    expect(nodes()).toMatchObject([{ id, operationId: outputId, state: 'failed', charge: 'charged' }])
+    expect(controller.getState().board?.prompt).toBe(draw.prompt)
+    expect(fake.service.checkOutput).toHaveBeenCalledExactlyOnceWith({ projectId, turnId, outputId, checkCharge: true })
+
+    await generate()
+    expect(controller.getState().unresolved).toBe('charged')
+    controller.answerUnresolved(true)
+    controller.answerUnresolved(true)
+    await settleWork()
+    expect(fake.turns).toHaveLength(2)
+    expect(fake.service.generateImages.mock.lastCall![0]).toMatchObject({ projectId, prompt: draw.prompt, retryOutputId: outputId, startNew: true })
+    expect(nodes()).toMatchObject([{ id, state: 'running', operationId: fake.turns[1].outputs[0].outputId }])
+  })
+
+  it.each(['not-charged', 'refunded'] as const)('does not ask about a prior debit on a %s slot', async (charge) => {
+    const { fake, controller, nodes } = await openWithBoard()
+    await controller.board.generate(draw)
+    fake.settle(fake.turns[0].turnId, { status: 'failed', charge })
+    await controller.board.generate({ ...draw, targetId: nodes()[0].id })
+    expect(controller.getState().unresolved).toBe(false)
+    expect(fake.turns).toHaveLength(2)
+    expect(fake.service.generateImages.mock.lastCall![0]).not.toHaveProperty('startNew')
+  })
+
   it('asks before retrying a confirmed charge without forgetting the receipt', async () => {
     const { fake, controller, nodes } = await openWithBoard()
     await controller.board.generate(draw)
@@ -2982,6 +3023,22 @@ describe('canvas controller, single pages', () => {
     expect(fake.service.saveProject).not.toHaveBeenCalled()
     expect(fake.service.generateImages).not.toHaveBeenCalled()
     expect(fake.service.generateVideo).not.toHaveBeenCalled()
+  })
+
+  it('only requests a charge check on an explicit result lookup, even after the save target expires', async () => {
+    const { controller, fake } = await open()
+    controller.open('image')
+    controller.image.setPrompt('海报')
+    await controller.image.submit()
+    const { turnId, outputs: [{ outputId }] } = fake.settle(fake.turns[0].turnId, { status: 'unsaved' })
+    fake.settle(turnId, { status: 'unconfirmed' })
+    await controller.image.check(turnId, outputId)
+    await controller.image.check(turnId, outputId, true)
+    expect(fake.service.checkOutput.mock.calls).toEqual([
+      [{ turnId, outputId }],
+      [{ turnId, outputId, checkCharge: true }],
+    ])
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
   })
 
   it('keeps unsaved edits reachable across a folder change even if the original cannot be reopened', async () => {

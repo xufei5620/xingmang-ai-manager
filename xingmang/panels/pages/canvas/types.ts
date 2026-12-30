@@ -176,11 +176,20 @@ export type EditRequest =
 
 export type KitItemId = 'main' | 'poster' | 'banner' | 'detail'
 
+export type EarlierKitAttempt = {
+  id: string
+  /** 同一商品、同一种图从第一张起数，查清后仍用原来的次序。 */
+  attempt: number
+  message?: string
+} & ({ status: 'unconfirmed' | 'unsaved' } | { status: 'failed'; charge: Exclude<ChargeState, 'unknown'> })
+
 export interface KitItem {
   id: KitItemId
   output?: GenerationOutput
   /** 这一种更早做过、到现在还没拿到的。新的一张盖在上面以后，也要能接着查。 */
   earlierIds?: ReadonlyArray<string>
+  /** 除了还可以查的，也保留已经核对过扣费的那几次。 */
+  earlierAttempts?: ReadonlyArray<EarlierKitAttempt>
 }
 
 export interface CanvasAsset {

@@ -105,6 +105,16 @@ describe('canvas domain input', () => {
     expect(() => parse('useTemplate', { templateId: '../x' })).toThrow()
   })
 
+  it('allows only an explicit charge lookup on a picture check', () => {
+    const target = { turnId: id, outputId: other }
+    expect(parse('checkOutput', target)).toEqual(target)
+    expect(parse('checkOutput', { ...target, checkCharge: true })).toEqual({ ...target, checkCharge: true })
+    for (const checkCharge of [false, 1, 'true', null, {}]) {
+      expect(() => parse('checkOutput', { ...target, checkCharge })).toThrow()
+    }
+    expect(() => parse('stopTurn', { ...target, checkCharge: true })).toThrow()
+  })
+
   it('keeps whole-turn stops but never treats an invalid target as a whole-turn stop', () => {
     expect(parse('stopTurn', { turnId: id })).toEqual({ turnId: id })
     for (const outputId of ['', null, 7, '../other']) expect(() => parse('stopTurn', { turnId: id, outputId })).toThrow()

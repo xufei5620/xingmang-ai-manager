@@ -24,31 +24,95 @@ function page(...charges: number[]): NewApiAccountUsagePage {
   })
 }
 
-async function missingPicture(options: { board?: boolean; noId?: boolean; historical?: boolean } = {}) {
+async function missingPicture(options: { board?: boolean; noId?: boolean; historical?: boolean; link?: boolean } = {}) {
   const getUsage = vi.fn(async (_query?: NewApiAccountUsageQuery) => page(25))
   const getBalance = vi.fn(async () => ({
     quota: 30, usedQuota: 20, quotaPerUnit: 500_000, usdExchangeRate: 7, displayAmount: 0, quotaDisplayType: 'USD',
   }))
-  const f = await canvasServiceFixture({ pictureBilling: { getUsage, getBalance }, siteId: options.historical ? 'solov-api' : 'solov' })
+  const f = await canvasServiceFixture({
+    pictureBilling: { getUsage, getBalance }, siteId: options.historical ? 'solov-api' : 'solov', saveRetryMs: 60_000,
+  })
   const { service, host, desk, events } = f.open()
   const projectId = options.board ? dataOf(await service.createProject({})).projectId : undefined
   // The gateway answered but the connection broke before we could read the picture.
-  f.relay.mockResolvedValueOnce(new Response('{', { headers: options.noId ? {} : { 'x-oneapi-request-id': requestId } }))
+  const body = options.link ? JSON.stringify({ data: [{ url: 'https://files.example.test/picture' }] }) : '{'
+  if (options.link) f.download.mockRejectedValueOnce(new Error('offline'))
+  f.relay.mockResolvedValueOnce(new Response(body, { headers: options.noId ? {} : { 'x-oneapi-request-id': requestId } }))
   const { turnId, outputs: [{ outputId }] } = dataOf(await service.generateImages(draw({ projectId })))
   await f.idle(host)
-  expect(lastTurn(events).outputs[0].status).toBe('unconfirmed')
+  expect(lastTurn(events).outputs[0].status).toBe(options.link ? 'unsaved' : 'unconfirmed')
   expect(getUsage).not.toHaveBeenCalled()
-  const check = async () => dataOf(await service.checkOutput({ turnId, outputId, projectId })).outputs[0]
+  const check = async () => dataOf(await service.checkOutput({ turnId, outputId, projectId, checkCharge: true })).outputs[0]
   const deskId = projectId ?? await desk.standaloneProject(f.state.userId)
   const request = async () => (await desk.list(7, deskId)).requests.find((row) => row.requestId === outputId)!
-  return { f, getUsage, getBalance, check, request, service, turnId, outputId, projectId, desk }
+  return { f, getUsage, getBalance, check, request, service, turnId, outputId, projectId, desk, host, events }
 }
 
 describe('checking a lost picture against the account', () => {
+  const lost = { status: 'unconfirmed', charge: 'unknown', customerMessage: expect.stringMatching(/无法找回.*扣费还没确认.*用量明细/) }
+  const expired = () => Object.assign(new Error('expired'), { code: 'AI_IMAGE_DOWNLOAD_FAILED', httpStatus: 410 })
+
+  it.each([false, true])('does not read the bill when saving an expired link (board: %s)', async (board) => {
+    const { f, service, turnId, outputId, projectId, getUsage, getBalance, check, request } = await missingPicture({ board, link: true })
+    f.download.mockRejectedValueOnce(expired())
+    getUsage.mockResolvedValueOnce(page())
+    const save = async () => dataOf(await service.checkOutput({ turnId, outputId, projectId })).outputs[0]
+    const result = await save()
+    expect(getUsage).not.toHaveBeenCalled()
+    expect(result).toMatchObject(lost)
+    expect(result.chargeChecked).toBeUndefined()
+    expect(result.customerMessage).not.toMatch(/重新保存|已扣费|生成并扣费/)
+    // A second click from the old save button is still not a request to check the bill.
+    expect(await save()).toMatchObject(lost)
+    expect(getUsage).not.toHaveBeenCalled()
+    expect(await check()).toMatchObject(lost)
+    expect(getUsage).toHaveBeenCalledOnce()
+    expect(getBalance).not.toHaveBeenCalled()
+    expect((await request()).settlement).toBeNull()
+    expect(dataOf(await service.listTurns({ place: board ? 'board' : 'image', projectId }))[0].outputs[0]).toMatchObject(lost)
+    f.state.time += 60_000
+    expect(await check()).toMatchObject({ status: 'failed', charge: 'charged' })
+    expect(getUsage).toHaveBeenCalledTimes(2)
+    expect(f.download).toHaveBeenCalledTimes(2)
+    expect(f.relay).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    { place: 'image', historical: false }, { place: 'board', historical: false },
+    { place: 'image', historical: true }, { place: 'board', historical: true },
+  ] as const)('shows a lost link on $place after restarting without reading the bill (historical: $historical)', async ({ place, historical }) => {
+    const { f, host, turnId, outputId, projectId, getUsage, getBalance } = await missingPicture({ board: place === 'board', historical, link: true })
+    host.stop()
+    const { service } = f.open()
+    const target = { turnId, outputId, projectId }
+    expect(dataOf(await service.listTurns({ place, projectId }))[0].outputs[0]).toMatchObject(lost)
+    expect(dataOf(await service.checkOutput(target)).outputs[0]).toMatchObject(lost)
+    expect(getUsage).not.toHaveBeenCalled()
+    const result = dataOf(await service.checkOutput({ ...target, checkCharge: true })).outputs[0]
+    expect(result).toMatchObject(historical ? lost : { status: 'failed', charge: 'charged' })
+    expect(getUsage).toHaveBeenCalledTimes(historical ? 0 : 1)
+    expect(getBalance).toHaveBeenCalledTimes(historical ? 0 : 1)
+    expect(f.download).toHaveBeenCalledOnce()
+    expect(f.relay).toHaveBeenCalledOnce()
+  })
+
+  it('announces an expired link during automatic saving without looking up the bill', async () => {
+    const { f, host, events, getUsage, getBalance } = await missingPicture({ link: true })
+    f.download.mockRejectedValueOnce(expired())
+    const previous = lastTurn(events)
+    host.resumeSaving()
+    await f.seen(() => expect(lastTurn(events)).not.toBe(previous))
+    expect(lastTurn(events).outputs[0]).toMatchObject(lost)
+    expect(f.download).toHaveBeenCalledTimes(2)
+    expect(getUsage).not.toHaveBeenCalled()
+    expect(getBalance).not.toHaveBeenCalled()
+    expect(f.relay).toHaveBeenCalledOnce()
+  })
+
   it.each([false, true])('remembers a charge after reopening and still asks before a paid retry (board: %s)', async (board) => {
     const { f, getUsage, check, request, service, outputId, projectId } = await missingPicture({ board })
     getUsage.mockResolvedValue(page(25, 25, -10))
-    const expected = { status: 'failed', charge: 'charged', customerMessage: expect.stringContaining('图找不回来') }
+    const expected = { status: 'failed', charge: 'charged', chargeChecked: true, customerMessage: expect.stringContaining('图找不回来') }
     expect(await check()).toMatchObject(expected)
     expect(getUsage).toHaveBeenCalledExactlyOnceWith({ requestId, page: 1, pageSize: 100, recordsOnly: true, requireCompleteRequest: true })
     expect(await request()).toMatchObject({ settlement: { debitQuota: 50, refundQuota: 10 }, chargeSource: 'balance' })
@@ -83,7 +147,7 @@ describe('checking a lost picture against the account', () => {
       expect(getUsage).toHaveBeenCalledOnce()
       f.state.time += 60_000
     }
-    expect(await check()).toMatchObject({ status: 'failed', charge, customerMessage: expect.stringContaining('没找到图') })
+    expect(await check()).toMatchObject({ status: 'failed', charge, chargeChecked: true, customerMessage: expect.stringContaining('没找到图') })
     expect((await request()).phase).toBe(phase)
     const file = path.join(f.account(), 'projects', 'v1', 'turns-image.json')
     const { turns: [turn] }: StoredTurns = JSON.parse(fs.readFileSync(file, 'utf8'))

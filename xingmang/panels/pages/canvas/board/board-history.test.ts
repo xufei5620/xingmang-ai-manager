@@ -14,6 +14,16 @@ function counter() {
 }
 
 describe('board history', () => {
+  it('keeps the lookup advice through undo, clears it on recovery and never saves it to the board', () => {
+    const moved = record(startHistory(start), nudge(start, 10))
+    const failureMessage = '图片已无法找回，扣费还没确认。'
+    const lost = applyResult(moved, 'a', { state: 'unconfirmed', failureMessage })
+    expect(undo(lost).present.nodes[0].failureMessage).toBe(failureMessage)
+    expect(savedDocument(lost.present).nodes[0]).not.toHaveProperty('failureMessage')
+    expect(applyResult(lost, 'a', { state: 'unconfirmed', unsaved: true }).present.nodes[0].failureMessage).toBeUndefined()
+    expect(applyResult(lost, 'a', { state: undefined, assetId: 'restored' }).present.nodes[0].failureMessage).toBeUndefined()
+  })
+
   it('undoes and redoes step by step', () => {
     const moved = record(startHistory(start), nudge(start, 10))
     expect(undo(moved).present).toBe(start)

@@ -53,6 +53,17 @@ it.each([
   }
 })
 
+it('explains that a missing picture has no receipt yet and offers a lookup on both surfaces', () => {
+  const message = '图片已无法找回，扣费还没确认。'
+  const output = drawTurn({ id: 'o', status: 'unconfirmed', message })
+  const board = drawBoard({}, [{ ...picture, assetId: undefined, previewUrl: undefined, state: 'unconfirmed', failureMessage: message }])
+  for (const html of [output, board]) {
+    expect(html).toContain(message)
+    expect(button(html, '查询结果')).not.toBe('')
+    expect(html).not.toMatch(/已生成并扣费|已经生成并扣费|重新保存/)
+  }
+})
+
 it('shows where the pictures already saved from a partial reply went', () => {
   const message = '已保存 2 张图片，可在「我的素材」查看。'
   for (const status of ['unsaved', 'unconfirmed'] as const) {

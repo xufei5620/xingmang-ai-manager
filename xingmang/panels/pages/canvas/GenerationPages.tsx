@@ -31,7 +31,7 @@ export interface TurnActions {
   /** 只重做没成的那一张，做好的几张不再扣一遍。 */
   onRetry(turnId: string, outputId: string): void
   onStop(turnId: string): void
-  onCheck(turnId: string, outputId: string): void
+  onCheck(turnId: string, outputId: string, checkCharge?: true): void
 }
 
 function isWaiting(output: GenerationOutput): boolean {
@@ -131,7 +131,7 @@ export function ImageGenerationPage({ features, turns, options, prompt, actions,
         setFocusRequest((current) => current + 1)
       },
       onRecharge: options.onRecharge,
-      onCheck: () => actions.onCheck(turn.id, output.id),
+      onCheck: () => actions.onCheck(turn.id, output.id, output.status === 'unconfirmed' ? true : undefined),
     }
   }
   return (

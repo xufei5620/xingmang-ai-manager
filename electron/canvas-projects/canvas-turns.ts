@@ -186,6 +186,7 @@ export const outputMessages = {
   stopped: '已停止。',
   neverSent: '这次没有发出去。',
   unconfirmed: '发出去了，但没有拿到结果，可能已扣费。请先核对，不要急着重做。',
+  pictureLost: '图片已无法找回，扣费还没确认。请到用量明细核对。',
   unsaved: '图片没有存下来。已经生成并扣费，重新保存不会再扣。',
   unsavedYet: '图片已经生成并扣费，还没有存进素材文件夹。能存了会自动存好，先别退出星芒。',
   unsavedVideo: '视频已经做好，还没有存进素材文件夹。请点「重新保存」，不会再扣费。',
@@ -247,10 +248,10 @@ export function describeOutput(
     && !stored.message && !request.taskId && !request.recovery && !request.assets.length) {
     if (isProvenFree(request)) {
       const charge = request.phase === 'failed_refunded_zero' ? 'refunded' : 'not-charged'
-      return { ...base, status: 'failed', charge, customerMessage: '没找到图。' }
+      return { ...base, status: 'failed', charge, chargeChecked: true, customerMessage: '没找到图。' }
     }
     if (request.settlement.debitQuota > request.settlement.refundQuota) {
-      return { ...base, status: 'failed', charge: 'charged', customerMessage: '图找不回来，请联系客服。' }
+      return { ...base, status: 'failed', charge: 'charged', chargeChecked: true, customerMessage: '图找不回来，请联系客服。' }
     }
   }
   if (!video && (request.phase === 'save_failed_after_charge' || request.phase === 'pending_reconcile')) {
@@ -260,6 +261,10 @@ export function describeOutput(
       return request.recovery
         ? { ...base, status: 'unsaved', assetId: saved[0], customerMessage: message + (isInHand(request) ? '其余图片会自动再取，不会再扣费，先别退出星芒。' : '请先别退出，点「重新保存」取回其余图片，不会再扣费。') }
         : { ...base, status: 'unconfirmed', assetId: saved[0], customerMessage: message + '其余图片暂时无法取回，请先核对用量明细，不要急着重做。' }
+    }
+    // 临时链接过期或退出后，原来的保存失败记录还在，但既没有图可存，也不能凭它判定已经扣费。
+    if (request.phase === 'save_failed_after_charge' && !request.recovery && !request.taskId && !request.assets.length) {
+      return { ...base, status: 'unconfirmed', charge: 'unknown', customerMessage: outputMessages.pictureLost }
     }
   }
   switch (request.phase) {

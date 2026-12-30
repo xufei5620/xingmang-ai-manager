@@ -369,17 +369,20 @@
 .canvas-kit-items .xm-number { font-size: 12px; color: var(--ink-3); }
 .canvas-kit-model { margin: 9px 0 0 -4px; }
 .canvas-kit-submit { width: 100%; height: 40px; margin-top: 9px; }
-.canvas-kit-results { flex: 1; display: grid; grid-template: 'main banner' 222px 'main detail' 142px 'poster detail' 400px / 384fr 380fr; gap: 16px; align-content: start; }
+.canvas-kit-results { flex: 1; display: grid; grid-template: 'main banner' minmax(222px, auto) 'main detail' 142px 'poster detail' minmax(400px, auto) / 384fr 380fr; gap: 16px; align-content: start; }
 .canvas-kit-results > .main { grid-area: main; }
 .canvas-kit-results > .poster { grid-area: poster; }
 .canvas-kit-results > .banner { grid-area: banner; }
 .canvas-kit-results > .detail { grid-area: detail; }
-.canvas-kit-result { position: relative; }
-.canvas-kit-result > .canvas-output { height: 100%; border-radius: 18px; box-shadow: 0 0 0 1px #14284a1a, 0 10px 26px #12294d1f; }
+.canvas-kit-result { position: relative; display: flex; flex-direction: column; }
+.canvas-kit-result > .canvas-output { flex: 1; min-height: 190px; height: auto; border-radius: 18px; box-shadow: 0 0 0 1px #14284a1a, 0 10px 26px #12294d1f; }
 .canvas-kit-result .canvas-picture-actions { left: 11px; right: 11px; bottom: 11px; height: 52px; }
 .canvas-kit-label { position: absolute; left: 11px; top: 11px; background: #fffffff0; color: #16243d; border-radius: 9px; font-size: 13px; font-weight: 600; padding: 4px 11px; }
-.canvas-kit-earlier { position: absolute; right: 11px; top: 11px; display: flex; align-items: center; gap: 8px; background: #fffffff0; color: #16243d; border-radius: 9px; font-size: 13px; padding: 4px 11px; }
-.canvas-kit-earlier > button { color: #2560b8; font-weight: 600; }
+.canvas-kit-earlier { flex: none; max-height: 150px; overflow: hidden auto; margin-top: 8px; padding: 8px 12px; background: var(--card); color: var(--ink-2); border-radius: 12px; font-size: 13px; }
+.canvas-kit-earlier b { color: var(--ink); }
+.canvas-kit-earlier > div { display: flex; gap: 8px; align-items: center; }
+.canvas-kit-earlier > div + div { border-top: 1px solid var(--line); padding-top: 6px; margin-top: 6px; }
+.canvas-kit-earlier [role='status'] { flex: 1; overflow-wrap: anywhere; }
 .canvas-kit-slot { border-radius: 18px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--ink-3); box-shadow: inset 0 0 0 1.5px var(--line-2); }
 .canvas-kit-slot b { color: var(--ink); margin-top: 6px; }
 .canvas-kit-slot .xm-button { color: var(--ink); margin-top: 8px; }
@@ -406,7 +409,7 @@
 
 /* 窗口小的时候 */
 @container xm-main (max-width: 900px) {
-  .canvas-kit-results { grid-template: 'main' 300px 'poster' 400px 'banner' 190px 'detail' 420px / 1fr; }
+  .canvas-kit-results { grid-template: 'main' minmax(300px, auto) 'poster' minmax(400px, auto) 'banner' minmax(190px, auto) 'detail' minmax(420px, auto) / 1fr; }
   .canvas-featured > img { mask: linear-gradient(90deg, #0000 32%, #000 74%); }
 }
 /* 窗口矮时，花钱的那个按钮不用滚就看得见。 */

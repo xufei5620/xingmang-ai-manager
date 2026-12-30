@@ -121,7 +121,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           onRetryNode={(id) => void controller.board.retryNode(id)}
           onRetryPicture={controller.retryPicture}
           onEditNodePrompt={controller.board.editNodePrompt}
-          onCheckNode={(id) => void controller.board.checkNode(id)}
+          onCheckNode={controller.board.checkNode}
           onImport={(files, center) => void controller.board.importPictures(files, center)}
           onEditImage={controller.edit.open}
           onUpscaleImage={controller.upscale.choose}
@@ -150,7 +150,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
             onRegenerate: (turnId) => void controller.image.regenerate(turnId),
             onRetry: (turnId, outputId) => void controller.image.retry(turnId, outputId),
             onStop: (turnId) => void controller.image.stop(turnId),
-            onCheck: (turnId, outputId) => void controller.image.check(turnId, outputId),
+            onCheck: controller.image.check,
           }}
           onAddToBoard={(id) => void controller.image.addToBoard(id)}
           onEdit={controller.image.edit}
@@ -196,7 +196,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           key={rootId ?? 'none'}
           features={features}
           image={editable(currentId)}
-          generationHistory={<GenerationHistory {...historyActions} turns={turns.edit} onCheck={(_, id) => controller.edit.check(id)} />}
+          generationHistory={<GenerationHistory {...historyActions} turns={turns.edit} onCheck={(_, id, checkCharge) => controller.edit.check(id, checkCharge)} />}
           versions={currentId === undefined ? [] : toImageVersions(versions, currentId, picture)}
           currentVersionId={currentId}
           backgrounds={noBackgrounds}
@@ -210,7 +210,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           onPickImage={() => void controller.edit.pick()}
           onStop={() => void controller.edit.stop()}
           onRetry={(id) => void controller.edit.retry(id)}
-          onCheck={(id) => void controller.edit.check(id)}
+          onCheck={controller.edit.check}
           onSubmit={(request) => void controller.edit.submit(request)}
           onCrop={(box) => void controller.edit.crop(box)}
           onRecrop={controller.edit.recrop}
@@ -238,7 +238,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           onDownload={(id) => void controller.kit.download(id)}
           onAddToBoard={() => void controller.kit.addToBoard()}
           onDownloadAll={() => void controller.kit.downloadAll()}
-          onCheck={(id) => void controller.kit.check(id)}
+          onCheck={controller.kit.check}
         />
       )
     }

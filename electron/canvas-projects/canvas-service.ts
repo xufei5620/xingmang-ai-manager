@@ -790,9 +790,10 @@ export function createCanvasService(options: CanvasServiceOptions) {
       const board = projectId ?? null
       return generation.stop(account, turnId, await generation.findPlace(account, turnId, board), board, outputId)
     }),
-    checkOutput: ({ turnId, outputId, projectId }) => write('check', async (account) => {
+    checkOutput: ({ turnId, outputId, projectId, checkCharge }) => write('check', async (account) => {
       const board = projectId ?? null
-      return generation.check(account, turnId, outputId, await generation.findPlace(account, turnId, board, outputId), board)
+      const place = await generation.findPlace(account, turnId, board, outputId)
+      return generation.check(account, turnId, outputId, place, board, checkCharge === true)
     }),
 
     cropPicture: ({ assetId, box }) => write('crop', async (account) => {

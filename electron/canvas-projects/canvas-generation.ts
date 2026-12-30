@@ -358,6 +358,8 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     return {
       ...shown, outputs: shown.outputs.map((output): CanvasOutput => {
         if (output.outputId !== outputId || !isOpenStatus(output)) return output
+        // 临时链接已失效、账单又未能证实时，保留两件事的说明，不能只说还没查到。
+        if (output.status === 'unconfirmed' && output.charge === 'unknown' && !output.assetId && output.customerMessage) return output
         // 同一单已保存的图片仍可取用，不能用「暂无可恢复的本地副本」盖掉它们的去向。
         if (output.assetId && message === generationLostMessage) return output
         // 已经做好、只是又没存上的，不能说成「还没有查到结果」。手上那份也没了、存不回来的才换一句。
@@ -1137,7 +1139,9 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       return refresh(account, turnId, place, projectId)
     },
 
-    async check(account: CanvasAccount, turnId: string, outputId: string, place: CanvasTurnPlace, projectId: string | null): Promise<CanvasTurn> {
+    async check(
+      account: CanvasAccount, turnId: string, outputId: string, place: CanvasTurnPlace, projectId: string | null, askedForCharge: boolean,
+    ): Promise<CanvasTurn> {
       const turns = await account.folder.read((root) => readTurns(root, place, projectId))
       const turn = turns.find((entry) => entry.turnId === turnId)
       const stored = turn?.outputs.find((output) => output.outputId === outputId)
@@ -1152,8 +1156,8 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       if (!live.has(outputId)) {
         ({ message } = await recoverPicture(account, turn, outputId))
         keepSaving(account)
-        // 自动补存不查账。只有客户主动查询且本地已无可恢复内容时，才按原请求核对。
-        if (message === generationLostMessage) {
+        // 补存可能刚好碰到链接失效，甚至来自过期的按钮。只有点「查询结果」才读本人明细。
+        if (askedForCharge && message === generationLostMessage) {
           const { requests, uncertain } = await known(account, turn.deskProjectId)
           const request = requests.get(outputId)
           if (!uncertain && request && request.operationId === stored.operationId && !request.assets.length) {
