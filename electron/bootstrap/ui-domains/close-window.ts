@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto'
 import type { WebContents } from 'electron'
 import type { NativeChatService } from '../../native-chat/service'
 import { attachUiCloseChoice, type UiCloseChoiceRequest } from '../../platform/close-choice-bridge'
-import { chatDraftWork, describeNotKept, mailDraftWork, supportDraftLabels, type UnfinishedDomainWork } from '../../quit-blocking-tasks'
+import { chatDraftWork, describeNotKept, describeSettingsDraftLoss, mailDraftWork, settingsDraftLabels, supportDraftLabels, type UnfinishedDomainWork } from '../../quit-blocking-tasks'
 import type { UiResult } from '../../ui-bridge/core/common'
-import type { CloseWindowDomainService, PendingChatDraft, PendingSupportDraft, UiCloseWindowErrorCode, UiCloseWindowEvent } from '../../ui-bridge/core/close-window-contract'
+import type { CloseWindowDomainService, PendingChatDraft, PendingSettingsDraft, PendingSupportDraft, UiCloseWindowErrorCode, UiCloseWindowEvent } from '../../ui-bridge/core/close-window-contract'
 import type { WindowCloseChoice } from '../../window-lifecycle'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
@@ -36,6 +36,7 @@ export function createCloseWindowRuntime(environment: CloseWindowEnvironment): U
   let supportDraft: PendingSupportDraft | undefined
   let mailDraft = false
   let chatDraft: PendingChatDraft | undefined
+  let settingsDraft: PendingSettingsDraft | undefined
   let watched: WebContents | null = null
 
   // 超长的文字不会交给主进程。附件刚好相反：界面可能只剩名称，主进程也可能还留着已关掉的对话选过的文件。
@@ -56,19 +57,21 @@ export function createCloseWindowRuntime(environment: CloseWindowEnvironment): U
     supportDraft = undefined
     mailDraft = false
     chatDraft = undefined
+    settingsDraft = undefined
     watched?.removeListener('render-process-gone', forgetUnsaved)
     watched?.removeListener('did-navigate', forgetUnsaved)
     watched = null
   }
 
-  function noteUnsaved(boardCount: number, draft?: PendingSupportDraft, mail = false, chat?: PendingChatDraft): void {
+  function noteUnsaved(boardCount: number, draft?: PendingSupportDraft, mail = false, chat?: PendingChatDraft, settings?: PendingSettingsDraft): void {
     forgetUnsaved()
     unsavedBoards = boardCount
     supportDraft = draft
     mailDraft = mail
     chatDraft = chat
+    settingsDraft = settings
     const window = environment.mainWindow()
-    if ((!boardCount && !draft && !mail && !chat) || !window || window.isDestroyed()) return
+    if ((!boardCount && !draft && !mail && !chat && !settings) || !window || window.isDestroyed()) return
     watched = window.webContents
     watched.on('render-process-gone', forgetUnsaved)
     // 只认整页重新加载。页面里嵌的小窗口加载也会报 did-start-loading，那时画布还在。
@@ -81,7 +84,7 @@ export function createCloseWindowRuntime(environment: CloseWindowEnvironment): U
 
   function ask({ runningTaskCount, quitWarning }: UiCloseChoiceRequest): Promise<WindowCloseChoice | null> {
     // 主程序传来的是开框时的总数。重问时只更新草稿和画布，不能再从任务里减一遍。
-    const tasks = runningTaskCount - unsavedBoards - (supportDraft ? 1 : 0) - writtenDrafts().length
+    const tasks = runningTaskCount - unsavedBoards - (supportDraft ? 1 : 0) - writtenDrafts().length - (settingsDraft ? 1 : 0)
     return showPrompt(Math.max(0, tasks), quitWarning)
   }
 
@@ -98,6 +101,7 @@ export function createCloseWindowRuntime(environment: CloseWindowEnvironment): U
       const warnedDraft = supportDraft
       const warnedMail = mailDraft
       const warnedChat = chatAtRisk()
+      const warnedSettings = settingsDraft
       const warning = (quitWarning ?? '') + (describeNotKept(writtenDrafts(), '退出') ?? '')
       // 界面在问的时候崩了、重新加载了，那句话就没人答了，交还给系统询问框。
       const abandon = () => request.settle(null)
@@ -115,7 +119,8 @@ export function createCloseWindowRuntime(environment: CloseWindowEnvironment): U
           const currentChat = chatAtRisk()
           const newChat = currentChat && currentChat !== warnedChat && warnedChat !== 'both'
           const newSupport = supportDraft && supportDraft !== warnedDraft && warnedDraft !== 'both'
-          if (choice?.decision === 'quit' && (newChat || newSupport || (mailDraft && !warnedMail))) {
+          const newSettings = settingsDraft && settingsDraft !== warnedSettings && warnedSettings !== 'both'
+          if (choice?.decision === 'quit' && (newChat || newSupport || (mailDraft && !warnedMail) || newSettings)) {
             resolve(showPrompt(runningTaskCount, quitWarning))
             return
           }
@@ -126,11 +131,22 @@ export function createCloseWindowRuntime(environment: CloseWindowEnvironment): U
       contents.on('render-process-gone', abandon)
       contents.on('did-start-loading', abandon)
       pending = request
-      publish({ type: 'close-asked', requestId, runningTaskCount, unsavedBoardCount: unsavedBoards, ...(warning && { quitWarning: warning }), ...(warnedDraft ? { supportDraft: warnedDraft } : {}) })
+      publish({
+        type: 'close-asked', requestId, runningTaskCount, unsavedBoardCount: unsavedBoards,
+        ...(warning && { quitWarning: warning }),
+        ...(warnedDraft && { supportDraft: warnedDraft }),
+        ...(warnedSettings && { settingsDraftWarning: describeSettingsDraftLoss(settingsDraftLabels[warnedSettings], '退出') }),
+      })
     })
   }
 
-  const detach = attachUiCloseChoice({ ask, dismiss: () => pending?.settle({ decision: 'cancel' }) })
+  const detach = attachUiCloseChoice({
+    ask,
+    dismiss: () => pending?.settle({ decision: 'cancel' }),
+    resumeSettingsDraft() {
+      if (settingsDraft) publish({ type: 'resume-settings-draft' })
+    },
+  })
   const abandonPending = () => pending?.settle(null)
   // 已经在退出了，当成客户没选：回 null 的话主进程会再弹一个系统框。
   const cancelPending = () => pending?.settle({ decision: 'cancel' })
@@ -147,8 +163,8 @@ export function createCloseWindowRuntime(environment: CloseWindowEnvironment): U
         pending.settle({ decision: decisions[choice], remember: remember && choice !== 'cancel' }, true)
         return { ok: true, data: { accepted: true } }
       },
-      async reportUnsaved({ boardCount, supportDraft, mailDraft, chatDraft }) {
-        noteUnsaved(boardCount, supportDraft, mailDraft, chatDraft)
+      async reportUnsaved({ boardCount, supportDraft, mailDraft, chatDraft, settingsDraft }) {
+        noteUnsaved(boardCount, supportDraft, mailDraft, chatDraft, settingsDraft)
         return { ok: true, data: { noted: true } }
       },
       subscribe(listener) {
@@ -164,6 +180,7 @@ export function createCloseWindowRuntime(environment: CloseWindowEnvironment): U
       const work: UnfinishedDomainWork[] = [{ label: '画布', count: unsavedBoards, mayCost: false, unsaved: true }]
       if (supportDraft) work.push({ label: supportDraftLabels[supportDraft], count: 1, mayCost: false, unsaved: true })
       work.push(...writtenDrafts())
+      if (settingsDraft) work.push({ label: settingsDraftLabels[settingsDraft], count: 1, mayCost: false, unsaved: true })
       return work
     },
     prepareToQuit: cancelPending,

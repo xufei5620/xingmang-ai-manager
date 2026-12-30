@@ -17,7 +17,7 @@ import { settle, useLoaded } from '../use-loaded'
 import { toAvatar } from './avatar-image'
 import { describeLastActive, describeLoginDevice } from './device-name'
 import { SettingsState } from './SettingsState'
-import { useSettingsDraft } from './settings-drafts'
+import { useNicknameInput, useSettingsDraft } from './settings-drafts'
 import { useAvatar } from './use-avatar'
 
 interface LocalAccount {
@@ -85,6 +85,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, readLoc
   }, [refreshLocal, refreshProfile])
   const { avatar, imageUrl } = useAvatar(domains.avatars)
   const [nameDraft, setNameDraft, , trackRename] = useSettingsDraft('display-name')
+  const nicknameInput = useNicknameInput()
   const [dialog, setDialog] = useState<'avatar' | 'password' | 'reset-code' | 'sign-out'>()
   // 同号续登后两份资料会重读。等待读取时别把正在编辑的弹窗换成加载页，换人时整页按账号重建。
   const [editing, setEditing] = useState<{ local: typeof localResult; data: typeof profileResult }>()
@@ -188,6 +189,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, readLoc
           }
         } : undefined}
         nameDraft={nameDraft}
+        nicknameInput={nicknameInput}
         onNameDraftChange={(draft) => setNameDraft(draft, draft !== undefined && draft !== name ? '昵称' : undefined)}
         onChangeAvatar={() => {
           setPhoto(undefined)

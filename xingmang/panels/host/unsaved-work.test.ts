@@ -18,6 +18,27 @@ function createSource(count: number) {
 }
 
 describe('unsaved work', () => {
+  it('only reopens the latest settings draft of the current account, separate from mail and boards', () => {
+    const work = unsavedWorkOf({})
+    const first = vi.fn()
+    const next = vi.fn()
+    const leave = work.trackSettingsDraft('nickname', first)
+    const saved = work.trackSettingsDraft('both', next)
+    leave()
+    expect(work.settingsDraft).toBe('both')
+    expect(work.mailDraft).toBe(false)
+    expect(work.count()).toBe(0)
+    unsavedWorkOf({}).resumeSettingsDraft()
+    expect(next).not.toHaveBeenCalled()
+    work.resumeSettingsDraft()
+    expect(first).not.toHaveBeenCalled()
+    expect(next).toHaveBeenCalledOnce()
+    saved()
+    expect(work.settingsDraft).toBeUndefined()
+    work.resumeSettingsDraft()
+    expect(next).toHaveBeenCalledOnce()
+  })
+
   it('tracks mail text for one account independently of canvas and support drafts', () => {
     const work = unsavedWorkOf({})
     const changed = vi.fn()
