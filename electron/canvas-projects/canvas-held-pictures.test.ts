@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as results from '../generation-results'
 import type { CanvasOutput } from '../ui-bridge/core/canvas-contract'
@@ -131,6 +132,38 @@ describe('pictures that are paid for and have no folder yet', () => {
     expect(dataOf(await opened.service.listTurns({ place: 'image' }))).toMatchObject([{ turnId, prompt: '一杯咖啡' }])
     expect(dataOf(await opened.service.listAssets({ limit: 10 })).assets).toHaveLength(1)
     expect(f.relay).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['before the page has read the list', false],
+    ['when the earlier round could not be written down in the new folder', true],
+  ])('asks before the same product picture is paid for again in a new folder, %s', async (_, listed) => {
+    const f = await canvasServiceFixture()
+    const { service, host, desk } = f.open()
+    const product = async () => dataOf(await service.importPictureBytes({ name: '杯子', bytes: await solidPng(40, 20) })).assetId
+    const kit = (productAssetId: string, item: 'main' | 'banner', more = {}) =>
+      ({ clientRequestId: randomUUID(), modelId: 'gpt-image-2', productAssetId, items: [item], ...more })
+    const cup = await product()
+    const full = fullDisk()
+    dataOf(await service.generateKit(kit(cup, 'main')))
+    await f.idle(host)
+    full.mockRestore()
+    await f.moveDisk(f.mediaRoot, path.join(f.base, '拔走的盘'))
+    await f.inbox.mediaRoots.replaceLost(f.state.userId, path.join(f.base, '新盘'))
+    const again = await product()
+    const busy = vi.spyOn(desk, 'restore').mockRejectedValue(new Error('busy'))
+    if (listed) expect(dataOf(await service.listTurns({ place: 'kit' }))).toEqual([])
+
+    expect(await service.generateKit(kit(again, 'main'))).toMatchObject({ ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } })
+    expect(f.relay).toHaveBeenCalledTimes(1)
+
+    // Another item of the same product is not held up, and neither is the click that says "make it again".
+    dataOf(await service.generateKit(kit(again, 'banner')))
+    await f.idle(host)
+    dataOf(await service.generateKit(kit(again, 'main', { startNew: true })))
+    await f.idle(host)
+    expect(f.relay).toHaveBeenCalledTimes(3)
+    busy.mockRestore()
   })
 
   it('keeps a picture of a board in the works of the new folder without making that board there', async () => {

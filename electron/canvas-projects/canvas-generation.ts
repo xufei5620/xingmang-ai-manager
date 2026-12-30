@@ -869,9 +869,15 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   /**
    * 套图不属于哪张画布，记在素材文件夹自己的编号下面。换过盘又搬回来的，两块盘各有一个编号，
    * 上一次没查清的可能在另一个下面。同一件商品图的操作编号跟着编号变，所以每个都重算一遍再查。
+   * 扣过费、还拿在手上的也算：换了新盘还没补记进去时，列表里没有那一轮，只看列表就会不问再扣一次。
    */
   async function isKitUnresolvedElsewhere(account: CanvasAccount, { place, projectId }: NewTurn, deskProjectId: string, build: BuildOutputs): Promise<boolean> {
     const turns = await account.folder.read((root) => readTurns(root, place, projectId))
+    for (const [heldId, held] of heldPictures) {
+      if (held.turn.place !== place || !isOwner(account, held)) continue
+      const paid = held.turn.outputs.find(({ outputId }) => outputId === heldId)?.operationId
+      if ((await build(held.turn.deskProjectId)).some(({ operationId }) => operationId === paid)) return true
+    }
     for (const earlier of new Set(turns.map((turn) => turn.deskProjectId))) {
       if (earlier !== deskProjectId && await isUnresolved(account, place, earlier, await build(earlier), turns)) return true
     }
