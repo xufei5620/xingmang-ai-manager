@@ -152,6 +152,8 @@ export const UI_BACKEND_METHOD_IDS = [
   'coding.setChangeViewed',
   'coding.addTask',
   'coding.setTaskDone',
+  'coding.removeTasks',
+  'coding.restoreTasks',
   'coding.assignTask',
   'coding.subscribe',
 ] as const
@@ -892,6 +894,16 @@ export const UI_BACKEND_CAPABILITY_MATRIX: Readonly<Record<UiBackendMethodId, Ui
     sites: { xm: 'supported', api: 'supported' },
     platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
     note: '划掉或改回待处理。',
+  },
+  'coding.removeTasks': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '删掉一项或清理已完成的，对话保留；同次登录里能撤回。',
+  },
+  'coding.restoreTasks': {
+    sites: { xm: 'supported', api: 'supported' },
+    platforms: { windows: 'unverified', macos: 'unverified', linux: 'unverified' },
+    note: '整批找回，成功以后这个编号作废。',
   },
   'coding.assignTask': {
     sites: { xm: 'supported', api: 'supported' },
