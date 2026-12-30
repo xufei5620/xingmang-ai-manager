@@ -1,8 +1,85 @@
 import assert from 'node:assert/strict'
 
-export default function register({ check, open }) {
+// 两段对话故意给出相同的题号、请求号、轮次和题目，只有对话编号不同。
+function installQuestionHost() {
+  if (location.search !== '?question-drafts') return
+  const ok = (data) => ({ ok: true, data })
+  const sample = import('/xingmang/panels/host/fake-bridge.ts')
+  const quiet = () => () => undefined
+  const service = (known) => new Proxy({ subscribe: quiet, ...known }, {
+    get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '暂不可用' } })),
+  })
+  const details = sample.then(({ createFakeConversation, createFakeMessage }) => ['甲', '乙'].map((conversationId) => createFakeConversation(conversationId, {
+    title: conversationId + '的通知',
+    runState: 'awaiting-answer', activeTurnId: 'turn', hasPendingRequest: true,
+    messages: [createFakeMessage('prior', 'turn', 'user', '写一份通知')],
+    pendingRequest: {
+      kind: 'question', conversationId, requestId: 'ask', turnId: 'turn', sessionRevision: 1,
+      questions: [
+        { id: 'format', question: '选格式', multiSelect: true, allowFreeText: true, options: [{ label: '图片' }, { label: '文档' }] },
+        { id: 'private', question: '保密内容', secretInput: true, multiSelect: false, options: [] },
+        { id: 'name', question: '落款', multiSelect: false, options: [] },
+      ],
+    },
+  })))
+  window.questionWrites = []
+  window.xingmangUi = {
+    account: service({ getSession: async () => ok((await sample).createFakeSession()) }),
+    window: service({ getState: async () => ok((await sample).fakeWindowState) }),
+    billing: service({}), recovery: service({}),
+    chat: service({
+      async listProviders() {
+        const { createFakeProvider, createFakeCatalog } = await sample
+        return ok(createFakeCatalog([createFakeProvider('codex')]))
+      },
+      listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [] }),
+      listConversations: async () => ok({ items: await details, nextCursor: null }),
+      getConversation: async ({ conversationId }) => ok(structuredClone((await details).find(item => item.conversationId === conversationId))),
+      saveDraft: async (draft) => { window.questionWrites.push(draft); return ok({ kept: true }) },
+      respondInteractiveRequest: async (answer) => { window.questionWrites.push(answer); return ok(null) },
+    }),
+    domains: { list: async () => ok({ ready: [], failed: [] }), forSession: () => ({}) },
+  }
+}
+
+export default function register({ check, open, visit }) {
   const openQuestion = (scenario) => open(scenario, '.question')
   const focused = (locator) => locator.evaluate((element) => element === document.activeElement)
+
+  check('question drafts follow the conversation and current step without retaining private answers', async (page) => {
+    await page.addInitScript(installQuestionHost)
+    await visit(page, '/xingmang/panels/host/index.html?question-drafts', '.composer-model-bar .model')
+    async function select(title) {
+      await page.locator('.xm-sidebar').getByRole('button', { name: '历史对话' }).click()
+      await page.locator('.history-open').filter({ hasText: title }).click()
+      await page.locator('.question').waitFor()
+    }
+    const step = (index) => page.locator('.question-steps button').nth(index)
+    const option = page.getByRole('checkbox', { name: /图片/ })
+    const input = page.locator('.question input')
+    await select('甲的通知')
+    await option.click()
+    await input.fill('再附一份表格')
+    await step(1).click()
+    await input.fill('不应带回来')
+    await step(2).click()
+    await input.fill('编辑部')
+    await select('乙的通知')
+    assert.equal(await option.getAttribute('aria-checked'), 'false')
+    assert.equal(await input.inputValue(), '')
+    await input.fill('乙的文字')
+    await select('甲的通知')
+    assert.equal(await step(2).getAttribute('aria-current'), 'step')
+    assert.equal(await input.inputValue(), '编辑部')
+    await step(1).click()
+    assert.equal(await input.inputValue(), '')
+    await step(0).click()
+    assert.equal(await option.getAttribute('aria-checked'), 'true')
+    assert.equal(await input.inputValue(), '再附一份表格')
+    await select('乙的通知')
+    assert.equal(await input.inputValue(), '乙的文字')
+    assert.deepEqual(await page.evaluate(() => window.questionWrites), [])
+  })
 
   check('a question is answered from the keyboard, and keys typed before the card has focus are ignored', async (page) => {
     await openQuestion('AI提问01_单选')

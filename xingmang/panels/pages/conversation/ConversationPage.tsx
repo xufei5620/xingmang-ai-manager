@@ -7,6 +7,7 @@ import { Popover, PopoverCard } from '../../ui/Popover'
 import { useSubmitOnceShown } from '../../ui/use-submit-once'
 import '../history/history.css'
 import { pasteFiles } from '../home/Composer'
+import { questionDraftId } from '../shared/question-drafts'
 import { ApprovalCard, PlanCard } from './ApprovalCard'
 import { AssistantRow, UserBubble, type BubbleAttachment } from './Bubbles'
 import { ConversationComposer, type ConversationComposerMenu, type ConversationComposerProps } from './ConversationComposer'
@@ -357,12 +358,16 @@ export function ConversationPage(props: ConversationPageProps) {
     if (!detail) return undefined
     if (request?.kind === 'permission') return <ApprovalCard key={request.requestId} approval={request.approval} {...identity} {...promptActions} onOpenFolder={actions.onOpenFolder} onDeny={() => actions.onApproval(request.requestId, 'deny')} onAllow={() => actions.onApproval(request.requestId, 'allow-once')} />
     if (request?.kind === 'plan') return <PlanCard key={request.requestId} folder={folder} {...promptActions} onRefine={() => actions.onPlanDecision(request.requestId, 'continue-refining')} onExecute={() => actions.onPlanDecision(request.requestId, 'start-execution')} />
-    if (request?.kind === 'question') return <QuestionCard key={request.requestId} questions={request.questions} providerName={provider.name} resumes={request.replyAsMessage} {...promptActions} onSubmit={(response) => actions.onQuestion(request.requestId, response)} />
+    if (request?.kind === 'question') {
+      const draftId = questionDraftId('conversation', detail.conversationId, request.turnId, request.requestId)
+      return <QuestionCard key={draftId.key} draftId={draftId} questions={request.questions} providerName={provider.name} resumes={request.replyAsMessage} {...promptActions} onSubmit={(response) => actions.onQuestion(request.requestId, response)} />
+    }
     if (reopened) {
       const { requestId, questions } = reopened
       return (
         <QuestionCard
           key={`late:${requestId}`}
+          draftId={questionDraftId('late', detail.conversationId, reopened.turnId, requestId)}
           mode="late"
           questions={questions}
           providerName={provider.name}

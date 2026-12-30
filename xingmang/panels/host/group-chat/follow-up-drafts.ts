@@ -9,6 +9,8 @@ const saveFailure = '追问草稿没能保存到电脑，退出账号或关闭�
 
 /** 跟账号走。页面换过以后，旧页面只交回结果，刷新和提示都交给现在这一页。 */
 export interface FollowUpMemory {
+  readonly saving: Set<string>
+  readonly changed?: () => void
   readonly drafts: Map<string, SavedDraft>
   readonly pending: Map<string, SavedDraft>
   readonly accepted: Map<string, GroupChatView>
@@ -20,8 +22,8 @@ export interface FollowUpMemory {
   }
 }
 
-export function createFollowUpMemory(): FollowUpMemory {
-  return { drafts: new Map(), pending: new Map(), accepted: new Map(), notSaved: new Set(), errors: new Map() }
+export function createFollowUpMemory(changed?: () => void): FollowUpMemory {
+  return { drafts: new Map(), pending: new Map(), accepted: new Map(), notSaved: new Set(), errors: new Map(), saving: new Set(), changed }
 }
 
 export function uniqueImages(images: readonly ChatMessageAttachmentInput[], existing: readonly ComposerAttachment[] = []): ChatMessageAttachmentInput[] {
@@ -89,6 +91,8 @@ export function forgetFollowUp(keeper: GroupChatKeeper, groupId: string): void {
   keeper.requests.delete(groupId)
   const { [groupId]: _gone, ...followUps } = keeper.work.followUps
   keeper.work = { ...keeper.work, followUps }
+  keeper.followUp.saving.delete(groupId)
+  keeper.draftChanged?.()
 }
 
 function releaseSentImages(keeper: GroupChatKeeper, sent: SavedDraft): void {
@@ -101,7 +105,9 @@ function releaseSentImages(keeper: GroupChatKeeper, sent: SavedDraft): void {
 }
 
 function clearSaveFailure(memory: FollowUpMemory, groupId: string): void {
+  memory.saving.delete(groupId)
   memory.notSaved.delete(groupId)
+  memory.changed?.()
   if (memory.errors.get(groupId) === saveFailure) memory.errors.delete(groupId)
 }
 
@@ -109,6 +115,8 @@ function clearSaveFailure(memory: FollowUpMemory, groupId: string): void {
 async function save(memory: FollowUpMemory, domain: GroupChatDomain, draft: SavedDraft): Promise<boolean> {
   const { groupId } = draft
   memory.drafts.set(groupId, draft)
+  memory.saving.add(groupId)
+  memory.changed?.()
   let result
   try {
     result = await domain.saveFollowUpDraft(draft)
@@ -123,9 +131,11 @@ async function save(memory: FollowUpMemory, domain: GroupChatDomain, draft: Save
   if (result?.error.code === 'ACCOUNT_SWITCHED' && memory.page && memory.page.domain !== domain) {
     return save(memory, memory.page.domain, draft)
   }
-  if (memory.notSaved.has(groupId)) return false
+  memory.saving.delete(groupId)
+  const told = memory.notSaved.has(groupId)
   memory.notSaved.add(groupId)
-  if (result?.error.code === 'ACCOUNT_SWITCHED') return false
+  memory.changed?.()
+  if (told || result?.error.code === 'ACCOUNT_SWITCHED') return false
   memory.errors.set(groupId, saveFailure)
   memory.page?.refresh(groupId)
   return false
@@ -235,5 +245,6 @@ export async function sendFollowUp(keeper: GroupChatKeeper, domain: GroupChatDom
     if (result?.error.code !== 'ACCOUNT_SWITCHED') memory.errors.set(groupId, result?.error.customerMessage ?? '还不能确认追问是否发出，请先查看群聊记录')
   }
   if (uncertain) display(keeper, groupId, { ...keeper.work.followUps[groupId], unconfirmed: true })
+  memory.changed?.()
   memory.page?.refresh(groupId)
 }

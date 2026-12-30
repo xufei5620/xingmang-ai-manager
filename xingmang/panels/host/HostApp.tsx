@@ -17,6 +17,7 @@ import type { PendingSupportDraft } from '../../core/close-window-contract'
 import { LeaveUnsavedDialog } from '../pages/account/LeaveUnsavedDialog'
 import { SignOutDialog } from '../pages/account/SignOutDialog'
 import { InstallMark } from '../pages/first-run/InstallMark'
+import { QuestionDraftScope, reconcileConversationQuestions } from '../pages/shared/question-drafts'
 import { joinLeaveGuards, UnsavedTextProvider, useUnsavedTextGuard } from '../pages/shared/unsaved-text'
 import { UpgradeNotice } from '../pages/upgrade/UpgradeNotice'
 import { teamworkCard } from '../pages/app-center/app-presentation'
@@ -54,7 +55,8 @@ import { MessagesPopover } from './messages/MessagesPopover'
 import { openMessageTarget, useMessages, useRequestedMessages } from './messages/use-messages'
 import { diagnosisRequest, resolveMenuRequest, settingsRequest } from './page-request'
 import { useOpenActions } from './open-actions'
-import { teamworkStartDraftOf } from './page-drafts'
+import { createObservable } from './observable'
+import { teamworkStartDraftOf, trackPendingDraft, watchPageDrafts } from './page-drafts'
 import { canvasOf } from './pages/canvas/kept-canvas'
 import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
 import { teamworkEntryPrefix, toTeamworkHistoryEntry } from './pages/teamwork/to-teamwork'
@@ -181,6 +183,7 @@ export function HostApp(props: HostAppProps) {
   /** 写了一半的字：页面上的和设置里的分开问。 */
   const pageText = useUnsavedTextGuard()
   const settingsText = useUnsavedTextGuard()
+  const [pageActivity] = useState(() => createObservable(false))
   /** 设置里的「退出登录」「重启更新」会把底下那一页也带走，两处都问。只关设置、换页面的各问各的。 */
   const [leavingText] = useState(() => joinLeaveGuards(settingsText.tracker, pageText.tracker))
   const accountRef = useRef<HTMLButtonElement>(null)
@@ -211,6 +214,7 @@ export function HostApp(props: HostAppProps) {
   const accountPrices = useAccountPrices(owner)
   const [savedPlace, setPlace] = useState<Place>(() => startAt(owner, props.initialPageId))
   const place = resolvePlace(savedPlace, owner, hostState.phase)
+  useEffect(() => reconcileConversationQuestions(place.scope, chatState.conversations), [place.scope, chatState.conversations])
   const signOutRequest = useLatestRequest()
   useEffect(() => signOutRequest.invalidate, [signOutRequest, place.scope, hostState.sessionRevision])
   const teamworkDraft = teamworkStartDraftOf(place.scope)
@@ -293,6 +297,7 @@ export function HostApp(props: HostAppProps) {
     const mounted = mountHostSession(activeBridge, {
       updateState: setHostState,
       chat,
+      pageActivity,
       // 找回密码时，登录可能已经恢复，设置新密码却没成功，表单不会回调 onSignedIn。
       onAuthenticated: () => {
         setLeftRelogin(null)
@@ -307,7 +312,7 @@ export function HostApp(props: HostAppProps) {
       session.current = null
       mounted.dispose()
     }
-  }, [activeBridge, chat, notify, requestScale])
+  }, [activeBridge, chat, notify, requestScale, pageActivity])
 
   useEffect(() => {
     if (!activeBridge) return undefined
@@ -629,6 +634,17 @@ export function HostApp(props: HostAppProps) {
     onLeavePending: () => { if (showingPending) openPage('home', 'sidebar') },
   })
   const pendingSend = firstRun?.snapshot.pendingSend
+  // 页面只管输入框在场的那一份。外壳也登记一份，切页卸载输入框时不能瞬间报成空闲。
+  const pendingControl = hasWaitingMessage(pendingSend) ? firstRun?.control : undefined
+  const hasAddition = useSyncExternalStore(pendingControl?.subscribeAddition ?? noSubscription,
+    () => !!pendingControl?.readAddition().trim(), () => false)
+  useLayoutEffect(() => hasAddition ? trackPendingDraft(place.scope) : undefined, [hasAddition, place.scope])
+
+  // 网页作品隔离在另一层，主窗口不读取它的输入；打开期间都按可能有字处理。
+  const keepPage = webWorkOpen || pageText.dirty || settingsText.dirty
+  useLayoutEffect(() => watchPageDrafts(place.scope, (busy) => {
+    pageActivity.setState(() => keepPage || busy)
+  }), [place.scope, pageActivity, keepPage])
 
   /** 退出、换号都先过了页面那一问。登录过期后去登录页的没问过，那时传 false。 */
   function readLocalWork(askedOnPage = true) {
@@ -1025,7 +1041,7 @@ export function HostApp(props: HostAppProps) {
           />
         )}
       >
-        <UnsavedTextProvider tracker={pageText.tracker}><PageContent draw={() => drawPage(header)} /></UnsavedTextProvider>
+        <UnsavedTextProvider tracker={pageText.tracker}><PageContent accountScope={place.scope} draw={() => drawPage(header)} /></UnsavedTextProvider>
       </PageBoundary>
     )
   }
@@ -1298,6 +1314,6 @@ export function HostApp(props: HostAppProps) {
 }
 
 /** 在兜底那一层里面画，页面自己画不出来时才接得住。 */
-function PageContent({ draw }: { draw(): ReactNode }) {
-  return draw()
+function PageContent({ accountScope, draw }: { accountScope: object; draw(): ReactNode }) {
+  return <QuestionDraftScope value={accountScope}>{draw()}</QuestionDraftScope>
 }

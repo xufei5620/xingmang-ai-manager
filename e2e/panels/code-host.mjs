@@ -686,12 +686,19 @@ export default function register({ check, open }) {
     const app = page.locator('.code-app')
     const tasks = app.getByRole('button', { name: '任务清单' })
     const input = page.getByRole('textbox', { name: '输入任务' })
+    const activity = () => page.evaluate(() => window.codeHost.activity)
+    const idle = { busy: false, work: [] }
+    const busy = { busy: true, work: [] }
+    await page.waitForFunction(() => window.codeHost.activity.length > 0)
+    assert.deepEqual(await activity(), [idle])
     for (const tabs of [1, 2]) {
       await tasks.click()
       await input.fill('改首页的配色，先不添加')
       for (let step = 0; step < tabs; step += 1) await page.keyboard.press('Tab')
+      assert.deepEqual(await activity(), [idle, busy])
       await page.keyboard.press('Escape')
       await app.waitFor({ state: 'detached' })
+      assert.deepEqual(await activity(), [idle, busy])
       await page.getByRole('button', { name: '智能编程' }).first().click()
       await tasks.click()
       assert.equal(await input.inputValue(), '改首页的配色，先不添加')
@@ -699,9 +706,11 @@ export default function register({ check, open }) {
     }
     await input.press('Enter')
     await page.getByRole('button', { name: '文件夹：小店官网' }).waitFor()
+    assert.deepEqual(await activity(), [idle, busy])
     await input.press('Enter')
     await page.locator('.code-task', { hasText: '改首页的配色' }).waitFor()
     assert.equal(await input.inputValue(), '')
+    assert.deepEqual(await activity(), [idle, busy, idle])
     assert.deepEqual(await page.evaluate(() => window.codeHost.sent), [])
   })
 

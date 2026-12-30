@@ -134,8 +134,12 @@ function installFakeHost(testSettings) {
     }
   }
   window.calls = calls
+  window.pageActivity = []
   window.xingmangUi = {
-    window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
+    window: service({
+      subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }),
+      reportReady: async (activity) => { window.pageActivity.push(activity); return ok({ recorded: true }) },
+    }),
     account: service({
       getSession: async () => ok(window.restoringLogin ? {
         ...session, authenticated: false, account: null, lease: null,
@@ -455,9 +459,12 @@ export default function register({ check, open, visit }) {
     await question(page).getByText('自动任务还没保存').waitFor()
     await keep(page)
     assert.equal(await content.inputValue(), '改过的内容')
+    assert.deepEqual(await page.evaluate(() => window.pageActivity), [{ busy: false, work: [] }, { busy: true, work: [] }])
     await close.click()
     await drop(page)
     assert.equal(await editor.count(), 0)
+    await page.waitForFunction(() => window.pageActivity.at(-1)?.busy === false)
+    assert.deepEqual(await page.evaluate(() => window.pageActivity), [{ busy: false, work: [] }, { busy: true, work: [] }, { busy: false, work: [] }])
     await card.click({ position: { x: 20, y: 120 } })
     assert.equal(await content.inputValue(), before)
   })

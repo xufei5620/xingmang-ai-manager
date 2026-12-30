@@ -105,7 +105,14 @@ function installSetupHost() {
           needsCustomer: true, waiting: { id: 'save-1', since: null }, attentionText: '空间不够，回答还没存下，清出空间后点「重新保存」',
         }
       }
-      if (location.search === '?bots-host=asking' && !bot) bot = (await import('/xingmang/panels/fixtures/bots.ts')).salesAskingBot
+      if (location.search === '?bots-host=asking' && !bot) {
+        const { salesAskingBot } = await import('/xingmang/panels/fixtures/bots.ts')
+        bot = salesAskingBot
+        window.repeatBotQuestion = () => {
+          bot = structuredClone(salesAskingBot)
+          for (const listener of listeners) listener({ type: 'companion-changed', sessionRevision: 1, detail: bot })
+        }
+      }
       if (location.search === '?bots-host=unconfirmed' && !bot && !removed) {
         const { newsBot } = await import('/xingmang/panels/fixtures/bots.ts')
         bot = { ...newsBot, scheduleEnabled: false, scheduleNeedsConfirmation: true, nextRunAt: null }
@@ -119,7 +126,14 @@ function installSetupHost() {
     discardDraft: record('discardDraft', () => { discarded = true; return ok(null) }),
     tryDraft: record('tryDraft', () => ok(null)),
     enableDraft: record('enableDraft', () => ok(null)),
-    answerQuestion: record('answerQuestion', async () => save((await import('/xingmang/panels/fixtures/bots.ts')).salesDoneBot)),
+    answerQuestion: record('answerQuestion', async () => {
+      if (window.rejectBotAnswer) {
+        window.rejectBotAnswer = false
+        return { ok: false, error: { code: 'OPERATION_FAILED', customerMessage: '回答没有送达', retryable: true } }
+      }
+      return save((await import('/xingmang/panels/fixtures/bots.ts')).salesDoneBot)
+    }),
+    stopRun: record('stopRun', async () => save((await import('/xingmang/panels/fixtures/bots.ts')).salesStoppedBot)),
     addPreset: record('addPreset', async ({ kind }) => {
       const { newsSetupBot, tidySetupBot } = await import('/xingmang/panels/fixtures/bots.ts')
       const news = { topics: [], sites: [], recommendedSources: { available: false, enabled: false } }
@@ -157,8 +171,13 @@ function installSetupHost() {
     remove: record('remove', () => { removed = bot; bot = null; return ok({ undoToken: 'undo' }) }),
     undoRemove: record('undoRemove', () => save(removed)),
   })
+  window.botActivity = []
   window.xingmangUi = {
-    window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
+    window: service({
+      subscribe: quiet,
+      getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }),
+      reportReady: async activity => { window.botActivity.push(activity); return ok({ recorded: true }) },
+    }),
     account: service({ getSession: async () => ok(session), subscribe: quiet }),
     billing: service({ subscribe: quiet, topup: service({}) }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }) }),
@@ -975,6 +994,73 @@ export default function register({ check, open, visit }) {
       }
     })
   }
+
+  check('bot question drafts keep the answer, remember switch and edited note across page visits', async (page) => {
+    await enter(page, 'asking')
+    const activity = () => page.evaluate(() => window.botActivity)
+    const idle = { busy: false, work: [] }
+    const busy = { busy: true, work: [] }
+    const openSalesQuestion = () => page.locator('.bots-entry').getByText('销售对账').click()
+    await openSalesQuestion()
+    const answer = page.locator('.bots-question input')
+    const remember = page.getByRole('switch', { name: '以后按此处理' })
+    const note = page.locator('.bots-question-note textarea')
+    await answer.fill('月底核对后再计入')
+    await remember.click()
+    await note.fill('按月末清单核对')
+    await button(page, '返回首页').click()
+    await answer.waitFor({ state: 'detached' })
+    assert.deepEqual(await activity(), [idle, busy])
+    await page.locator('.xm-sidebar').getByRole('button', { name: /^Bot/ }).click()
+    await openSalesQuestion()
+    assert.equal(await answer.inputValue(), '月底核对后再计入')
+    assert.equal(await remember.getAttribute('aria-checked'), 'true')
+    assert.equal(await note.inputValue(), '按月末清单核对')
+    assert.deepEqual(await calls(page), [])
+    await button(page, '提交').click()
+    await answer.waitFor({ state: 'detached' })
+    await page.waitForFunction(() => window.botActivity.at(-1)?.busy === false)
+    assert.deepEqual(await activity(), [idle, busy, idle])
+    assert.deepEqual((await calls(page)).map(([method, { freeTextAnswers, remember }]) => [method, freeTextAnswers, remember]), [
+      ['answerQuestion', { transfer: '月底核对后再计入' }, '按月末清单核对'],
+    ])
+    await page.evaluate(() => window.repeatBotQuestion())
+    assert.equal(await answer.inputValue(), '')
+    assert.equal(await remember.getAttribute('aria-checked'), 'false')
+    assert.equal(await note.count(), 0)
+  })
+
+  check('bot question drafts survive a failed answer and can be edited before retry or discarded by stopping', async (page) => {
+    await enter(page, 'asking')
+    const sales = page.locator('.bots-entry').getByText('销售对账')
+    const card = page.locator('.bots-question')
+    const option = card.getByRole('radio', { name: /不计入/ })
+    const answer = card.locator('input')
+    await sales.click()
+    await option.click()
+    await page.evaluate(() => { window.rejectBotAnswer = true })
+    await button(page, '提交').click()
+    await page.getByText('回答没有送达').waitFor()
+    await button(page, '返回首页').click()
+    await card.waitFor({ state: 'detached' })
+    await page.locator('.xm-sidebar').getByRole('button', { name: /^Bot/ }).click()
+    await sales.click()
+    assert.equal(await option.getAttribute('aria-checked'), 'true')
+    await answer.fill('改为月底核对')
+    await button(page, '提交').click()
+    await card.waitFor({ state: 'detached' })
+    assert.deepEqual((await calls(page)).map(([, { answers, freeTextAnswers }]) => [answers, freeTextAnswers]), [
+      [{ transfer: ['不计入'] }, undefined], [{}, { transfer: '改为月底核对' }],
+    ])
+    await page.evaluate(() => window.repeatBotQuestion())
+    await answer.fill('这次放弃')
+    await card.getByRole('button', { name: '停止' }).click()
+    await card.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.repeatBotQuestion())
+    assert.equal(await answer.inputValue(), '')
+    assert.deepEqual((await calls(page)).map(([method]) => method), ['answerQuestion', 'answerQuestion', 'stopRun'])
+    assert.deepEqual(await page.evaluate(() => window.botActivity.map(({ busy }) => busy)), [false, true, false, true, false])
+  })
 
   check('the bot host receives the selected answer for the right question exactly once', async (page) => {
     await enter(page, 'asking')

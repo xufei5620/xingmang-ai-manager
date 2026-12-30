@@ -22,6 +22,7 @@ type Send = () => Promise<{ readonly ok: true; readonly data: TeamworkSnapshot }
 type Listener = (draft: TeamworkDraft, receipt?: TeamworkSnapshot | null) => void
 
 interface Conversation {
+  changed(): void
   readonly conversationId: string
   readonly listeners: Set<Listener>
   readonly latestRead: LatestRequest
@@ -35,6 +36,7 @@ interface Conversation {
 
 function update(entry: Conversation, draft: TeamworkDraft, receipt?: TeamworkSnapshot | null) {
   entry.draft = draft
+  entry.changed()
   for (const listener of entry.listeners) listener(draft, receipt)
 }
 
@@ -52,6 +54,7 @@ async function save(entry: Conversation, storage: DraftStorage) {
   entry.stored = result.ok
   const saveWarning = result.ok ? undefined : text ? '草稿未能保存到本机，请在退出前复制文字。' : '本机草稿未能清空，再次登录后可能还会看到原文。'
   if (saveWarning !== entry.draft.saveWarning) update(entry, { ...entry.draft, saveWarning })
+  else entry.changed()
 }
 
 async function restore(entry: Conversation, storage: DraftStorage, createId: () => string) {
@@ -94,6 +97,10 @@ async function requestReceipt(send: Send) {
 
 function createTeamworkDrafts(createId: () => string) {
   const entries = new Map<string, Conversation>()
+  const listeners = new Set<() => void>()
+  function changed(): void {
+    for (const listener of listeners) listener()
+  }
 
   function empty(): TeamworkDraft {
     return { text: '', requestId: createId(), loading: false, sending: false }
@@ -102,12 +109,16 @@ function createTeamworkDrafts(createId: () => string) {
   function conversation(conversationId: string): Conversation {
     const known = entries.get(conversationId)
     if (known) return known
-    const entry: Conversation = { conversationId, draft: empty(), loaded: false, stored: false, listeners: new Set(), latestRead: createLatestRequest(), latestSave: createLatestRequest() }
+    const entry: Conversation = { conversationId, changed, draft: empty(), loaded: false, stored: false, listeners: new Set(), latestRead: createLatestRequest(), latestSave: createLatestRequest() }
     entries.set(conversationId, entry)
     return entry
   }
 
   return {
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
     /** 写了、本机又没存好的。存好的换人、退出都还在，不用拦着问。 */
     hasUnsaved: () => [...entries.values()].some(({ draft, stored }) => draft.text.trim() !== '' && !stored),
     read: (id: string) => conversation(id).draft,

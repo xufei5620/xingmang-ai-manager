@@ -360,6 +360,46 @@ export default function register({ check, open, visit }) {
     await visit(page, '/xingmang/panels/host/index.html', '.composer-model-bar .model')
   }
 
+  check('teamwork question drafts survive a page change but not an account change', async (shared) => {
+    await openTeamwork('多AI分工01_拆分任务')
+    const page = await shared.context().browser().newPage()
+    const errors = []
+    page.on('pageerror', error => errors.push(error.message))
+    try {
+      await visitTeamwork(page, shared)
+      await page.evaluate(async () => {
+        const teamwork = window.teamworkService
+        const team = {
+          ...(await teamwork.getByConversation()).data, status: 'awaiting-customer',
+          tasks: [{ taskId: 'ask', title: '选图', providerId: 'codex', status: 'awaiting-answer', stage: 1, phase: 'work', steps: [], reviews: [] }],
+          questions: [{ questionId: 'q', taskId: 'ask', providerId: 'codex', questions: [{ id: 'cover', question: '哪张做封面？', options: [] }] }],
+        }
+        teamwork.getByConversation = async () => ({ ok: true, data: structuredClone(team) })
+      })
+      const sidebar = page.locator('.xm-sidebar')
+      const answer = page.getByRole('textbox', { name: '哪张做封面？' })
+      async function enter() {
+        await sidebar.getByRole('button', { name: '历史对话' }).click()
+        await page.locator('li.history-row').getByText('整理旅行照片').click()
+        await answer.waitFor()
+      }
+      await enter()
+      await answer.fill('选第二张')
+      await sidebar.getByRole('button', { name: '首页', exact: true }).click()
+      await answer.waitFor({ state: 'detached' })
+      await enter()
+      assert.equal(await answer.inputValue(), '选第二张')
+      await page.evaluate(() => window.changeTeamworkLogin(8, 2))
+      await answer.waitFor({ state: 'detached' })
+      await enter()
+      assert.equal(await answer.inputValue(), '')
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [])
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
+  })
+
   check('the teamwork header refreshes a stale stop without resuming until the customer sees the charge warning and clicks again', async (shared) => {
     await openTeamwork('多AI分工01_拆分任务')
     const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })

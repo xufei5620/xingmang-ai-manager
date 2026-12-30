@@ -23,6 +23,17 @@ export function createQuestionState(): QuestionState {
   return { index: 0, chosen: {}, typed: {}, skipped: [], remember: false, note: null }
 }
 
+/** 切走时只带走普通题的进度。“以后按此处理”和改过的记忆也只属于一道非保密题。 */
+export function keepBotProgress(state: QuestionState, questions: readonly ChatQuestionItem[]): QuestionState | undefined {
+  const allowed = new Set(questions.filter(item => !item.secretInput).map(item => item.id))
+  const chosen = Object.fromEntries(Object.entries(state.chosen).filter(([id, labels]) => allowed.has(id) && labels.length))
+  const typed = Object.fromEntries(Object.entries(state.typed).filter(([id, text]) => allowed.has(id) && text))
+  const skipped = state.skipped.filter(id => allowed.has(id))
+  const remember = state.remember && questions.length === 1 && allowed.size === 1
+  if (!remember && !skipped.length && !Object.keys(chosen).length && !Object.keys(typed).length) return undefined
+  return { index: state.index, chosen, typed, skipped, remember, note: remember ? state.note : null }
+}
+
 function without<TValue>(record: Readonly<Record<string, TValue>>, key: string): Readonly<Record<string, TValue>> {
   return Object.fromEntries(Object.entries(record).filter(([name]) => name !== key))
 }

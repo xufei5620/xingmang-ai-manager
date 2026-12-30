@@ -142,6 +142,25 @@ export default function register({ check, open, visit }) {
     assert.equal(await page.getByText(/以前的内容|想去看海|旅行计划31/).count(), 0)
   })
 
+  check('web works: keep the window busy across a new chat shortcut until the customer leaves', async (page) => {
+    await visit(page, '/xingmang/panels/preview/apps-host.html', '.composer textarea')
+    await page.locator('.xm-sidebar').getByRole('button', { name: '应用中心' }).click()
+    await page.getByRole('button', { name: '添加作品' }).click()
+    await page.getByRole('menuitem', { name: '导入网页文件', exact: true }).click()
+    await page.getByRole('button', { name: '打开记账小工具' }).click()
+    await page.waitForFunction(() => document.querySelector('.works-slot') && !document.querySelector('.works-message'))
+    const activity = () => page.evaluate(() => window.appsHost.activity)
+    assert.deepEqual(await activity(), [{ busy: false, work: [] }, { busy: true, work: [] }])
+    await page.keyboard.press('Control+n')
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+    assert.equal(await page.locator('.works-slot').count(), 1)
+    assert.equal(await page.evaluate(() => window.appsHost.calls.some(([name]) => name === 'close')), false)
+    await page.getByRole('button', { name: '返回应用中心' }).click()
+    await page.locator('.works-slot').waitFor({ state: 'detached' })
+    await page.waitForFunction(() => window.appsHost.activity.at(-1)?.busy === false)
+    assert.deepEqual(await activity(), [{ busy: false, work: [] }, { busy: true, work: [] }, { busy: false, work: [] }])
+  })
+
   check('an opened work fills the panel at every window size and folds the sidebar away', async (page) => {
     for (const viewport of [{ width: 960, height: 560 }, { width: 1440, height: 900 }, { width: 1920, height: 1080 }]) {
       await page.setViewportSize(viewport)

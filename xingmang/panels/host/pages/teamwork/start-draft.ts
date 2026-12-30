@@ -27,7 +27,7 @@ export function teamworkChoice(provider: ComposerProvider, base: ChatChoice | un
 }
 
 /** 「多 AI 分工」那一页写了一半的，跟首页的输入框各是各的。每改一次就交给主进程存，关掉再开也在。 */
-export function createTeamworkStartDraftKeeper() {
+export function createTeamworkStartDraftKeeper(changed?: () => void) {
   const draft = createObservable<TeamworkStartDraftState>({ ...blank, reading: true })
   let connection: { readonly domain: DraftDomain; notify(text: string): void } | undefined
   let loaded = false
@@ -58,6 +58,7 @@ export function createTeamworkStartDraftKeeper() {
 
   async function save(): Promise<void> {
     const saving = lastSave = {}
+    changed?.()
     const from = connection
     const { text, folder, missingFolder } = draft.getState()
     let result: Awaited<ReturnType<DraftDomain['saveStartDraft']>> | undefined
@@ -68,8 +69,10 @@ export function createTeamworkStartDraftKeeper() {
     }
     // 只让最后一版的结果说话。没存成的只提醒一次，存成以后再没存成才再说。
     if (lastSave !== saving) return
+    lastSave = undefined
     const told = notSaved
     notSaved = !result?.ok
+    changed?.()
     if (result?.ok || told || !from || result?.error.code === 'ACCOUNT_SWITCHED') return
     from.notify(startDraftSaveFailure)
   }
@@ -119,6 +122,7 @@ export function createTeamworkStartDraftKeeper() {
       draft.setState((state) => ({ ...state, coordinatorId: undefined, changes: {} }))
       change({ text: '', folder })
     },
+    saving: () => lastSave !== undefined,
     /** 最后一版没存成，现在退出就没了。 */
     atRisk: () => notSaved && draft.getState().text.trim() !== '',
   }

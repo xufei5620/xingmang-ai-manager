@@ -4,9 +4,11 @@ import { ApprovalCard, PlanCard } from '../conversation/ApprovalCard'
 import { flattenStatement } from '../conversation/format'
 import { Markdown, type MarkdownActions } from '../conversation/Markdown'
 import { QuestionCard } from '../conversation/QuestionCard'
+import type { QuestionDraftId } from '../shared/question-drafts'
 import { logoOf, type PendingPrompt } from './group-chat-state'
 
 interface MemberPromptProps extends MarkdownActions {
+  draftId?: QuestionDraftId
   prompt: PendingPrompt
   busy?: boolean
   onRespond(response: ChatInteractiveResponseInput): void
@@ -14,7 +16,7 @@ interface MemberPromptProps extends MarkdownActions {
 }
 
 /** 几家同时在问时一次处理一个。换了一家或者换了一条要换 key，防误点的半秒才会重新算。 */
-export function MemberPrompt({ prompt: { member, task, position, total }, busy, onRespond, onStop, onOpenLink, onCopy }: MemberPromptProps) {
+export function MemberPrompt({ draftId, prompt: { member, task, position, total }, busy, onRespond, onStop, onOpenLink, onCopy }: MemberPromptProps) {
   const { pendingRequest: request, displayName, providerId } = member
   if (!request) return null
   const logo = logoOf(providerId)
@@ -54,6 +56,7 @@ export function MemberPrompt({ prompt: { member, task, position, total }, busy, 
       )}
       {request.kind === 'question' && (
         <QuestionCard
+          draftId={draftId}
           questions={request.questions}
           providerName={displayName}
           busy={busy}

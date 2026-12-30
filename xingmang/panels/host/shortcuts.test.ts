@@ -95,6 +95,14 @@ describe('page shortcuts of the 1.0 host', () => {
     expect(run(press(',', { ctrlKey: true }), { webWorkOpen: true })).toEqual(['settings'])
   })
 
+  it('keeps a web work open when the main window receives the new chat shortcut', () => {
+    for (const platform of ['windows', 'linux', 'macos'] as const) {
+      const event = press('n', platform === 'macos' ? { metaKey: true } : { ctrlKey: true })
+      expect(run(event, { platform, webWorkOpen: true })).toEqual([])
+      expect(event.preventDefault).not.toHaveBeenCalled()
+    }
+  })
+
   it('does the same for a key pressed inside a work', () => {
     const did: string[] = []
     const actions = { openPage: (page: string) => did.push(page), onSearch: () => did.push('搜索'), onBack: () => did.push('返回') }
@@ -106,6 +114,6 @@ describe('page shortcuts of the 1.0 host', () => {
     // 那一页写了新的，这里没有就红：以前写着的有三个按了没反应。
     expect(appShortcuts.map(({ keys }) => keys.join('+'))).toEqual(['CommandOrControl+N', 'CommandOrControl+K', 'CommandOrControl+,', 'F1', 'Esc'])
     // 在作品里不管用的两个，那一页照实写。
-    expect(appShortcuts.flatMap(({ keys, note }) => note ? [`${keys.join('+')} ${note}`] : [])).toEqual(['CommandOrControl+N 光标在作品里时除外', 'F1 打开网页作品时除外'])
+    expect(appShortcuts.flatMap(({ keys, note }) => note ? [`${keys.join('+')} ${note}`] : [])).toEqual(['CommandOrControl+N 打开网页作品或光标在作品里时除外', 'F1 打开网页作品时除外'])
   })
 })

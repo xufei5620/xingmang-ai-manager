@@ -3,6 +3,7 @@ import { uiErr, uiOk, type AccountProfileSnapshot, type AccountSessionSnapshot, 
 import { createFakeBalance, createFakeBridge, createFakeSession, fakeWindowState, settle, type FakeBridge } from './fake-bridge'
 import { createInitialHostState, followHostAccount, mountHostSession, type HostUiState } from './host-state'
 import { diagnosisRequest } from './page-request'
+import { createObservable } from './observable'
 
 const expiredNotice = { expiredUserId: 7, identifierHint: 'member@example.com', reason: 'sessionExpired', customerMessage: '登录已过期' } as const
 
@@ -190,6 +191,33 @@ describe('host session', () => {
     session.dispose()
     type(true)
     expect(reportReady).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps the renderer busy until the last page or conversation is safe to release', async () => {
+    const reports: unknown[] = []
+    const { bridge } = createFakeBridge({ window: {
+      reportReady: async (activity) => { reports.push(activity); return uiOk({ recorded: true as const }) },
+    } })
+    const pageActivity = createObservable(true)
+    const words = createObservable(false)
+    const session = mountHostSession(bridge, {
+      updateState: () => undefined, scheduleReadyFrame: (draw) => { draw(); return () => undefined },
+      pageActivity,
+      chat: {
+        connect: () => () => undefined, signIn: () => undefined, catalogSettled: async () => undefined, noteBalance: () => undefined,
+        subscribe: words.subscribe, hasUnsentWords: words.getState,
+      },
+    })
+    await settle()
+    expect(reports).toEqual([{ busy: true, work: [] }])
+    words.setState(() => true)
+    pageActivity.setState(() => false)
+    expect(reports).toHaveLength(1)
+    words.setState(() => false)
+    pageActivity.setState(() => true)
+    session.dispose()
+    pageActivity.setState(() => false)
+    expect(reports).toEqual([{ busy: true, work: [] }, { busy: false, work: [] }, { busy: true, work: [] }])
   })
 
   it('passes on the page the tray asks for without touching the window state', async () => {
