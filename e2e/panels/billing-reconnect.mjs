@@ -55,7 +55,7 @@ function installReconnectBridge() {
   window.xingmangUi = {
     window: { subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }), reportReady: async () => ok({ recorded: true }) },
     account: { subscribe: quiet, getProfile: async () => ({ ok: false }), getSession: async () => ok((await import('/xingmang/panels/host/fake-bridge.ts')).createFakeSession({ lease: { ...owner, sessionRevision: 1 } })) },
-    chat: { subscribe: quiet, getConversationStatus: async () => ({ ok: false }), listDrafts: async () => ok({ owner, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) },
+    chat: { subscribe: quiet, getConversationStatus: async () => ({ ok: false }), listConversations: async () => ok({ items: [], nextCursor: null }), listDrafts: async () => ok({ owner, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) },
     domains: { list: async () => ok({ ready: Object.keys(domains), failed: [] }), forSession: () => domains },
     billing: service({
       subscribe: quiet,

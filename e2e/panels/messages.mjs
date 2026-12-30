@@ -33,7 +33,8 @@ function installMessageHost({ platform, remote, remotePaused }) {
       },
       async markRead({ id }) {
         const item = items.find((item) => item.id === id)
-        if (item.target.kind === 'notice') items.splice(items.indexOf(item), 1)
+        // 真消息中心只收走「这个版本暂时不可用」那条，「手机遥控已打开」看过还留着。
+        if (remotePaused && item.id === 'r') items.splice(items.indexOf(item), 1)
         else item.unread = false
         for (const listener of listeners) listener({ type: 'changed', sessionRevision: 1, snapshot: snapshot() })
         return ok(snapshot())
