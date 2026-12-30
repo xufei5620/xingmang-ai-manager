@@ -46,6 +46,7 @@ async function installFakeHost({ platform, payments }) {
       ...(world.otherAccounts?.has(id) ? { source: null, usesAnotherAccount: true } : {}),
       needsRestart: false, modelId: id === 'codex' ? world.codexModel ?? null : null, locationLabel: null, canOpenLocation: false, canReinstall: false,
       canUninstall: id === 'codex' || id === 'deepseek-desktop' && agentStatus[id]?.kind === 'installed' && world.canUninstallDesktop === true,
+      ...(id === 'claude' && world.updateTarget),
     })),
   })
   let reachable = true
@@ -803,6 +804,54 @@ export default function register({ check, open, visit }) {
     await page.getByText('等我装好再发', { exact: true }).first().waitFor({ timeout: 3000 })
     assert.deepEqual(await calls(page), [['install', { providerId: 'dsh' }]])
   }, 'windows', true))
+
+  check('a credit cannot silently remove an installation and retrying after credit still requires consent', (shared) => withHost(shared, async (page) => {
+    await page.evaluate(() => {
+      window.world.updateTarget = { updateRequiresUninstall: true, uninstallExternal: true, uninstallTargetId: 'c'.repeat(64), locationLabel: '用户文件夹\\npm' }
+      return window.world.showAgent('claude', { kind: 'failed', task: 'update', installed: true, actionHint: 'topup', title: '', shortLabel: '', detail: '请先充值。' })
+    })
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    const card = page.getByRole('article', { name: 'Claude Code', exact: true })
+    const topup = ['openLink', { target: 'account-website' }]
+    await card.getByRole('button', { name: '去充值' }).click({ timeout: 3000 })
+    await page.evaluate(() => window.world.balance(100))
+    const retry = card.getByRole('button', { name: '重试' })
+    await retry.waitFor({ timeout: 3000 })
+    assert.deepEqual(await calls(page), [topup])
+    await page.getByText(/AI 智能体.*确认.*卸载/).first().waitFor({ timeout: 3000 })
+    await retry.click()
+    const dialog = page.getByRole('dialog', { name: '更新 Claude Code' })
+    await dialog.getByRole('button', { name: '取消' }).click()
+    await retry.click()
+    assert.deepEqual(await calls(page), [topup])
+    await dialog.getByRole('checkbox').check()
+    await dialog.getByRole('button', { name: '卸载并更新' }).click()
+    assert.deepEqual(await calls(page), [topup, ['agents.update', { toolId: 'claude', targetId: 'c'.repeat(64) }]])
+    await card.getByRole('button', { name: '去充值' }).waitFor({ timeout: 3000 })
+  }))
+
+  check('a credit cannot transfer a blocked replacement to a different installation', (shared) => withHost(shared, async (page) => {
+    const failure = { kind: 'failed', task: 'update', installed: true, actionHint: 'topup', title: '', shortLabel: '', detail: '请先充值。' }
+    await page.evaluate((status) => {
+      window.world.updateTarget = { updateRequiresUninstall: true, uninstallExternal: true, uninstallTargetId: 'a'.repeat(64), locationLabel: '用户文件夹\\npm' }
+      return window.world.showAgent('claude', status)
+    }, failure)
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    const card = page.getByRole('article', { name: 'Claude Code', exact: true })
+    await card.getByRole('button', { name: '去充值' }).click({ timeout: 3000 })
+    await page.evaluate(async (status) => {
+      window.world.updateTarget = undefined
+      await window.world.showAgent('claude', status)
+      window.world.balance(100)
+    }, failure)
+    const retry = card.getByRole('button', { name: '重试' })
+    await retry.waitFor({ timeout: 3000 })
+    const topup = ['openLink', { target: 'account-website' }]
+    assert.deepEqual(await calls(page), [topup])
+    await retry.click()
+    await page.waitForFunction(() => window.world.calls.length >= 2, null, { timeout: 3000 })
+    assert.deepEqual(await calls(page), [topup, ['agents.update', { toolId: 'claude' }]])
+  }))
 
   for (const pageName of ['home', 'agents']) {
     async function blocked(page, actionHint) {

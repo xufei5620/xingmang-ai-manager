@@ -9,6 +9,7 @@ import { createCliUninstallService, type CliUninstallServiceDependencies } from 
 import * as managedPaths from './managed-cli-paths'
 import * as nativeUninstall from './native-cli-uninstall'
 import * as toolInstallation from './tool-installation'
+import { createSystemScanService } from './system-scan-service'
 import { createServiceContext } from './system-service-context'
 import type { SystemServiceOptions } from './system-service'
 import { setPageNamesUi } from './ui-page-names'
@@ -26,11 +27,11 @@ afterEach(() => {
   for (const directory of temporaryDirectories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
-function createService(dependencies: Partial<CliUninstallServiceDependencies> = {}, options: SystemServiceOptions = {}) {
+function createContext(options: SystemServiceOptions) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-cli-uninstall-service-'))
   temporaryDirectories.push(root)
   const store = new AppSettingsStore(path.join(root, 'settings.json'), root)
-  const context = createServiceContext(store, {
+  return createServiceContext(store, {
     platform: 'linux',
     windowsExecutionMode: 'same-user',
     managerDataDirectory: root,
@@ -38,6 +39,10 @@ function createService(dependencies: Partial<CliUninstallServiceDependencies> = 
     findExecutable: async () => null,
     ...options,
   })
+}
+
+function createService(dependencies: Partial<CliUninstallServiceDependencies> = {}, options: SystemServiceOptions = {}) {
+  const context = createContext(options)
   const forgetCodexModelCatalogReaders = vi.fn()
   const service = createCliUninstallService(context, {
     inspectCliTool: async () => ({
@@ -128,6 +133,85 @@ describe('cli uninstall service', () => {
       run.mockRestore()
     }
   })
+
+  it.runIf(process.platform === 'win32').each([
+    'orphan', 'missing bin', 'missing platform package', 'unrelated package', 'independent', 'invalid exe', 'native',
+  ] as const)(
+    'checks the remaining Windows Codex program without running or removing its launcher: %s', async (other) => {
+      const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-uninstall-codex-')))
+      temporaryDirectories.push(root)
+      const first = path.join(root, '甲')
+      const second = path.join(root, '乙')
+      const env = {
+        USERPROFILE: path.join(root, 'home'), PATH: [first, second].join(path.delimiter),
+        ...(other === 'unrelated package' ? { npm_config_prefix: path.join(root, '丙') } : {}),
+      }
+      function installFixture(prefix: string) {
+        const packageRoot = path.join(prefix, 'node_modules', '@openai', 'codex')
+        const program = path.join(packageRoot, 'bin', 'codex.js')
+        fs.mkdirSync(path.dirname(program), { recursive: true })
+        fs.writeFileSync(path.join(packageRoot, 'package.json'), JSON.stringify({
+          name: '@openai/codex', version: '0.164.0', bin: { codex: 'bin/codex.js' },
+          ...(prefix === second && other === 'missing platform package'
+            ? { optionalDependencies: { '@openai/codex-win32-x64': '0.164.0' } } : {}),
+        }))
+        if (prefix === first || other !== 'missing bin') fs.writeFileSync(program, '#!/usr/bin/env node\n')
+        return { packageRoot, program }
+      }
+      const removed = installFixture(first)
+      const native = other === 'native' || other === 'invalid exe'
+      const remaining = other === 'orphan' || native ? null : installFixture(env.npm_config_prefix ?? second)
+      const firstEntry = path.join(first, 'codex.cmd')
+      const secondEntry = path.join(second, native ? 'codex.exe' : 'codex.cmd')
+      const launcher = native ? Buffer.alloc(512) : Buffer.from('@node "' + (env.npm_config_prefix ? removed : remaining ?? removed).program + '" %*\r\n')
+      if (other === 'native') {
+        launcher.write('MZ')
+        launcher.writeUInt32LE(0x80, 0x3c)
+        launcher.writeUInt32LE(0x00004550, 0x80)
+        launcher.writeUInt16LE(0x8664, 0x84)
+      }
+      fs.mkdirSync(second, { recursive: true })
+      fs.writeFileSync(firstEntry, '@node "' + removed.program + '" %*\r\n')
+      fs.writeFileSync(secondEntry, launcher)
+
+      // Use the real resolver and scan on a private PATH, never the developer's CLI or npm.
+      const execute = vi.fn(async () => { throw new Error('the scan must not execute a second copy') })
+      const context = createContext({
+        platform: 'win32', readWindowsLivePath: async () => '', runCommand: execute,
+        resolveCliInstallation: (provider, options) => toolInstallation.resolveCliInstallation(provider, { ...options, env }),
+      })
+      const scan = createSystemScanService(context, {
+        providerEnvironment: () => env,
+        inspectCodexDesktop: async () => { throw new Error('unexpected desktop probe') },
+        inspectCodexDesktopUpdate: async () => { throw new Error('unexpected desktop probe') },
+      })
+      const service = createCliUninstallService(context, { ...scan, forgetCodexModelCatalogReaders: vi.fn() })
+      const npm = vi.spyOn(toolInstallation, 'findNpmExecutable').mockResolvedValue(path.join(root, 'npm.cmd'))
+      const run = vi.spyOn(commands, 'runCommand').mockImplementation(async (spec) => {
+        expect(spec.argv).toContain('--prefix=' + first)
+        fs.unlinkSync(firstEntry)
+        fs.rmSync(removed.packageRoot, { recursive: true })
+        return { executable: 'fake-npm', argv: [], exitCode: 0, signal: null, stdout: '', stderr: '', outputBytes: 0, durationMs: 1 }
+      })
+      try {
+        const targetId = (await scan.inspectCliTool('codex')).status.uninstall?.targetId
+        expect(targetId).toBeDefined()
+        const result = await service.uninstallCli('codex', { targetId })
+        expect(run).toHaveBeenCalledTimes(1)
+        expect(execute).not.toHaveBeenCalled()
+        expect(fs.existsSync(removed.packageRoot)).toBe(false)
+        expect(fs.readFileSync(secondEntry)).toEqual(launcher)
+        const retained = other === 'independent' ? remaining?.packageRoot : other === 'native' ? fs.realpathSync.native(second) : null
+        expect(result).toEqual({
+          outcome: 'uninstalled', previousVersion: '0.164.0', removedDirectory: removed.packageRoot,
+          ...(retained ? { remainingDirectory: retained } : { remainingUnknown: true }),
+        })
+      } finally {
+        run.mockRestore()
+        npm.mockRestore()
+      }
+    },
+  )
 
   it.runIf(process.platform === 'win32')('asks for receipt-checked PATH cleanup after removing a verified managed Grok installation', async () => {
     const directory = 'C:\\ProgramData\\XingMangAI\\Cli\\native\\grok'

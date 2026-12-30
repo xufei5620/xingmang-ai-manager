@@ -1,8 +1,43 @@
+import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { agentMoreTools, agentTools, withStatus } from '../../fixtures/agents'
-import { announceProgress, describeProgress, describeStatus, filterMoreTools, filterTools, installStepsFor, missingToolIds, requiresManualInstall, sameUninstallTarget, spaceAfter } from './agents-state'
+import { announceProgress, describeProgress, describeStatus, filterMoreTools, filterTools, installStepsFor, missingToolIds, requiresManualInstall, sameUninstallTarget, sameUpdateTarget, spaceAfter, updateTargetId } from './agents-state'
 
 describe('agents state', () => {
+  const claudeUpdate = { ...agentTools[2], status: { kind: 'installed', version: '1.0', updateVersion: '2.0' }, updateRequiresUninstall: true } as const
+
+  it('requires a complete target for both managed and external updates, including failed retries', () => {
+    const selected = { ...claudeUpdate, uninstallTargetId: 'a'.repeat(64), uninstallExternal: false }
+    const retry = { ...selected, canUninstall: false, status: { kind: 'failed', retryLabel: '重试', shortLabel: '更新失败', title: '更新未完成', detail: '请重试' } } as const
+    expect(sameUpdateTarget(selected, retry)).toBe(false)
+    expect(sameUpdateTarget(retry, { ...retry, status: { ...retry.status, needsAccount: true } })).toBe(false)
+    for (const tool of [selected, retry, { ...selected, uninstallExternal: true }]) {
+      expect(updateTargetId(tool)).toBe(selected.uninstallTargetId)
+      expect(sameUpdateTarget(tool, { ...tool, modelId: 'other' })).toBe(true)
+      for (const change of [
+        { uninstallTargetId: undefined }, { uninstallTargetId: 'invalid' }, { uninstallExternal: undefined },
+        { locationLabel: undefined }, { locationLabel: '   ' }, { updateRequiresUninstall: undefined },
+      ]) {
+        expect(sameUpdateTarget(tool, { ...tool, ...change })).toBe(false)
+        expect(updateTargetId({ ...tool, ...change })).toBeUndefined()
+      }
+    }
+  })
+
+  it('never transfers update consent to another target, location or origin with random inputs', () => {
+    fc.assert(fc.property(fc.string(), fc.string(), fc.boolean(), (id, path, external) => {
+      const tool = { ...claudeUpdate, uninstallTargetId: id, uninstallExternal: external, locationLabel: path }
+      expect(sameUpdateTarget(tool, { ...tool, uninstallTargetId: id + 'b' })).toBe(false)
+      expect(sameUpdateTarget(tool, { ...tool, uninstallExternal: !external })).toBe(false)
+      expect(sameUpdateTarget(tool, { ...tool, locationLabel: path + 'other' })).toBe(false)
+    }))
+  })
+
+  it('never treats a failed update that requires removal as a missing tool during bulk installation', () => {
+    const status = { kind: 'failed', shortLabel: '更新失败', title: '更新未完成', detail: '请重试', retryLabel: '重试' } as const
+    expect(missingToolIds([{ ...claudeUpdate, status }])).toEqual([])
+  })
+
   it('never transfers uninstall consent to another installation or a changed origin', () => {
     const selected = { ...agentTools[1], uninstallTargetId: 'a'.repeat(64), uninstallExternal: true }
     expect(sameUninstallTarget(selected, { ...selected, modelId: 'other' })).toBe(true)

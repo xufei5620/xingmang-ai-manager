@@ -3222,6 +3222,134 @@ describe('agents service', () => {
     expect(result.ok && result.data.tools.find(({ id }) => id === 'claude')?.source).toBeNull()
   })
 
+  function nativeUpdateScan(targetId?: string, installDirectory: string | null = '/opt/original') {
+    return {
+      clis: { claude: cli(true, {
+        installSource: 'native', installDirectory, updateAvailable: true, latestVersion: '2.0.0',
+        uninstall: { available: true, external: true, targetId },
+      }) },
+      desktopApps: { codex: cli(false) },
+    } as never
+  }
+
+  it('requires a current target and a displayable location before a replacement update', async () => {
+    const targetId = '1'.repeat(64)
+    const confirmed = { toolId: 'claude', targetId } as const
+    const fixture = createFixture()
+    fixture.scan.mockResolvedValue(nativeUpdateScan(targetId))
+    await fixture.ready()
+    await expect(fixture.service.update({ toolId: 'claude' })).resolves.toMatchObject({ ok: false })
+    await expect(fixture.service.update({ ...confirmed, targetId: '2'.repeat(64) })).resolves.toMatchObject({ ok: false })
+    for (const scan of [nativeUpdateScan(), nativeUpdateScan(targetId, null), nativeUpdateScan(targetId, '  ')]) {
+      const stale = createFixture()
+      stale.scan.mockResolvedValue(scan)
+      await stale.ready()
+      await expect(stale.service.update(confirmed)).resolves.toMatchObject({ ok: false })
+      expect(stale.run.mock.calls.filter(([channel]) => channel.startsWith('cli:'))).toEqual([])
+    }
+    expect(fixture.run.mock.calls.filter(([channel]) => channel.startsWith('cli:'))).toEqual([])
+    await expect(fixture.service.update(confirmed)).resolves.toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(fixture.run).toHaveBeenCalledWith('cli:install', ['claude'], expect.anything()))
+    expect(fixture.run.mock.calls.filter(([name]) => name === 'cli:uninstall').map(([, args]) => args))
+      .toEqual([['claude', { reinstall: true, targetId }]])
+  })
+
+  it('asks again for the current selection on a failed replacement update retry', async () => {
+    const first = '1'.repeat(64)
+    const second = '2'.repeat(64)
+    const fixture = createFixture({ 'cli:uninstall': () => { throw new Error('文件被占用') } })
+    fixture.scan.mockResolvedValueOnce(nativeUpdateScan(first)).mockResolvedValue(nativeUpdateScan(second, '/opt/new'))
+    await fixture.ready()
+    const request = { toolId: 'claude', targetId: first } as const
+    await fixture.service.update(request)
+    await vi.waitFor(async () => {
+      const snapshot = await fixture.service.getSnapshot()
+      expect(snapshot.ok && snapshot.data.tools.find(tool => tool.id === 'claude')).toMatchObject({
+        status: { kind: 'failed', task: 'update' }, updateRequiresUninstall: true,
+        locationLabel: '/opt/new', uninstallExternal: true, uninstallTargetId: second,
+      })
+    })
+    await expect(fixture.service.update({ toolId: 'claude' })).resolves.toMatchObject({ ok: false })
+    await expect(fixture.service.update(request)).resolves.toMatchObject({ ok: false })
+    expect(fixture.run.mock.calls.filter(([name]) => name === 'cli:uninstall')).toHaveLength(1)
+    await expect(fixture.service.update({ ...request, targetId: second })).resolves.toMatchObject({ ok: true })
+    expect(fixture.run).toHaveBeenCalledWith('cli:uninstall', ['claude', { reinstall: true, targetId: second }], expect.anything())
+  })
+
+  it('returns to management of the kept copy after a replacement update without retrying installation', async () => {
+    const targetId = '3'.repeat(64)
+    const onInstallFinished = vi.fn()
+    const fixture = createFixture({ 'cli:uninstall': () => ({
+      outcome: 'uninstalled', previousVersion: '1', removedDirectory: '/opt/original', remainingDirectory: '/opt/other',
+    }) }, undefined, { onInstallFinished })
+    fixture.scan.mockResolvedValueOnce(nativeUpdateScan(targetId)).mockResolvedValue({
+      clis: { claude: cli(true, { installDirectory: '/opt/other', version: '2.0.0' }) }, desktopApps: { codex: cli(false) },
+    } as never)
+    await fixture.ready()
+    const request = { toolId: 'claude', targetId } as const
+    await fixture.service.update(request)
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toEqual({ kind: 'installed', version: '2.0.0', updateVersion: null }))
+    expect(fixture.notices()).toEqual([expect.stringMatching(/已卸载.*original.*已保留.*other/)])
+    expect(fixture.run.mock.calls.some(([name]) => name === 'cli:install')).toBe(false)
+    expect(fixture.whenReady).not.toHaveBeenCalled()
+    expect(onInstallFinished).not.toHaveBeenCalled()
+    expect(fixture.scan).toHaveBeenLastCalledWith(true)
+  })
+
+  it('keeps a prior scan from clearing the need to verify a remaining launcher', async () => {
+    const targetId = '5'.repeat(64)
+    const prior = deferred<void>()
+    const fixture = createFixture({ 'cli:uninstall': () => ({
+      outcome: 'uninstalled', previousVersion: '1', removedDirectory: '/opt/original', remainingUnknown: true,
+    }) })
+    fixture.scan.mockResolvedValueOnce(nativeUpdateScan(targetId)).mockImplementationOnce(async () => {
+      await prior.promise
+      return { clis: { claude: cli(false) }, desktopApps: { codex: cli(false) } } as never
+    }).mockResolvedValue({
+      clis: { claude: cli(true, { installSource: 'path', path: null, version: null }) }, desktopApps: { codex: cli(false) },
+    } as never)
+    await fixture.ready()
+    await fixture.service.recheck()
+    await vi.waitFor(() => expect(fixture.scan).toHaveBeenCalledTimes(2))
+    await fixture.service.uninstall({ toolId: 'claude', targetId })
+    await vi.waitFor(() => expect(fixture.notices().at(-1)).toContain('未能确认'))
+    prior.resolve()
+    await vi.waitFor(() => expect(fixture.scan).toHaveBeenCalledTimes(3))
+    await vi.waitFor(() => expect(fixture.service.activeCount()).toBe(0))
+    expect(await fixture.statusOf('claude')).toEqual({ kind: 'unknown' })
+  })
+
+  it.each(['update', 'uninstall'] as const)('offers only a check for an unverified copy after %s and never reports a leftover launcher as usable', async action => {
+    const targetId = '4'.repeat(64)
+    const fixture = createFixture({ 'cli:uninstall': () => ({
+      outcome: 'uninstalled', previousVersion: '1', removedDirectory: '/opt/original', remainingUnknown: true,
+    }) })
+    fixture.scan.mockResolvedValueOnce(nativeUpdateScan(targetId)).mockResolvedValue({
+      clis: { claude: cli(true, { installSource: 'path', path: null, installDirectory: '/opt/other', version: null }) },
+      desktopApps: { codex: cli(false) },
+    } as never)
+    await fixture.ready()
+    const request = { toolId: 'claude', targetId } as const
+    await fixture.service[action](request)
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toEqual({ kind: 'unknown' }))
+    expect(fixture.notices()).toEqual([expect.stringMatching(/已卸载.*original.*未能确认.*重新检测/)])
+    fixture.run.mockClear()
+    fixture.scan.mockClear()
+    await fixture.service.recheck({ toolId: 'claude' })
+    await vi.waitFor(() => expect(fixture.scan).toHaveBeenCalledWith(true))
+    expect(await fixture.statusOf('claude')).toEqual({ kind: 'unknown' })
+    expect(fixture.run).not.toHaveBeenCalled()
+    // 另一家点重新检测仍需读自己的检测结果。
+    await fixture.service.recheck({ toolId: 'workbuddy' })
+    await vi.waitFor(() => expect(fixture.run).toHaveBeenCalledWith('external-clients:scan', [true], expect.anything()))
+    fixture.run.mockClear()
+    fixture.scan.mockResolvedValue({ clis: { claude: cli(false) }, desktopApps: { codex: cli(false) } } as never)
+    await fixture.service.recheck({ toolId: 'claude' })
+    await vi.waitFor(async () => expect(await fixture.statusOf('claude')).toEqual({ kind: 'not-installed' }))
+    expect(fixture.run).not.toHaveBeenCalled()
+    expect(fixture.retry).not.toHaveBeenCalled()
+  })
+
   it('uninstalls the program, and says so when the customer has to finish it', async () => {
     const fixture = createFixture()
     await fixture.ready()
@@ -3294,8 +3422,20 @@ describe('agents service', () => {
     expect(await fixture.statusOf('claude')).toMatchObject({ kind: 'installed' })
     fs.rmdirSync(installDirectory)
     fixture.installed.add('claude')
+    // 另一个名字已不够，第二份要有自己的安装包和程序。
+    const prefix = path.join(path.dirname(installDirectory), '保留的工具')
+    const other = path.join(prefix, 'node_modules', '@anthropic-ai', 'claude-code')
+    const command = path.join(prefix, 'claude.cmd')
+    fs.mkdirSync(other, { recursive: true })
+    fs.writeFileSync(command, '@node "%~dp0node_modules\\@anthropic-ai\\claude-code\\cli.js" %*')
+    fs.writeFileSync(path.join(other, 'package.json'), JSON.stringify({ name: '@anthropic-ai/claude-code', version: '1.0.0', bin: 'cli.js' }))
+    fs.writeFileSync(path.join(other, 'cli.js'), '#!/usr/bin/env node\n')
+    fixture.scan.mockResolvedValueOnce({
+      clis: { claude: cli(true, { installDirectory: other, path: command }) }, desktopApps: { codex: cli(false) },
+    } as never)
     await vi.advanceTimersByTimeAsync(5_000)
-    expect(fixture.notices().at(-1)).toMatch(/已卸载.*选中的工具.*保留.*\/opt\/tools/)
+    await vi.waitFor(() => expect(fixture.notices().at(-1)).toMatch(/已卸载.*选中的工具.*已保留.*保留的工具.*claude-code/))
+    expect(fs.readFileSync(path.join(other, 'cli.js'), 'utf8')).toBe('#!/usr/bin/env node\n')
     expect(await fixture.statusOf('claude')).toMatchObject({ kind: 'installed' })
     expect(vi.getTimerCount()).toBe(0)
     expect(fixture.retry).not.toHaveBeenCalled()
@@ -3309,6 +3449,29 @@ describe('agents service', () => {
     await fixture.service.uninstall({ toolId: 'claude' })
     await vi.waitFor(() => expect(fixture.notices().at(-1)).toMatch(/已卸载.*\/opt\/a.*未能确认.*重新检测/))
     expect(fixture.events).toContainEqual(expect.objectContaining({ type: 'notice', tone: 'problem' }))
+  })
+
+  it('does not count a dangling command as an independent installation after a delegated uninstall', async () => {
+    const targetId = 'a'.repeat(64)
+    const directory = path.join(temporaryHome(), '甲')
+    onTestFinished(removeTemporaryHomes)
+    const fixture = createFixture({ 'cli:uninstall': () => ({ outcome: 'delegated', previousVersion: '1' }) })
+    onTestFinished(() => fixture.service.dispose())
+    fixture.scan.mockResolvedValueOnce({
+      clis: { codex: cli(true, { installDirectory: directory, uninstall: { available: true, delegated: true, targetId } }), claude: cli(true) },
+      desktopApps: { codex: cli(false) },
+    } as never).mockResolvedValue({
+      clis: { codex: cli(true, { installDirectory: '/opt/other', installSource: 'path', path: null, version: null }) },
+      desktopApps: { codex: cli(false) },
+    } as never)
+    fixture.cliInstalled.mockResolvedValue(true)
+    await fixture.ready()
+    await fixture.service.uninstall({ toolId: 'codex', targetId })
+    await vi.waitFor(() => expect(fixture.service.activeCount()).toBe(0))
+    fixture.service.foreground()
+    await vi.waitFor(() => expect(fixture.notices().at(-1)).toMatch(/已卸载.*甲.*未能确认.*重新检测/))
+    expect(await fixture.statusOf('codex')).toEqual({ kind: 'unknown' })
+    expect(fixture.notices().join('')).not.toContain('已保留')
   })
 
   it('coalesces repeated focus while identifying a remaining copy and drops late results after sign-out', async () => {

@@ -325,9 +325,13 @@ function toolSnapshot(id: AgentToolId, facts: AgentToolFacts, options: AgentTool
   const preparing = detected.kind === 'not-installed' ? options.preparing?.get(id) : undefined
   const status = describeTool(detected, operation, preparing, options.interrupted?.has(id) === true)
   const installed = status.kind === 'installed'
-  const directory = installed ? installDirectory(id, facts) : null
+  const cli = target.kind === 'cli' ? facts.system?.clis[target.provider] : undefined
+  // 安装失败后「重试」也可能先卸载。确认要用刚检测到的目标，不能沿用上次点过的那份。
+  const updateRequiresUninstall = (installed || (status.kind === 'failed' && status.task === 'update'))
+    && detected.kind === 'installed' && detected.updateVersion && target.kind === 'cli' && cli && replacesNativeInstall(target.provider, cli)
+  const directory = installed || updateRequiresUninstall ? installDirectory(id, facts) : null
   const locationLabel = directory ? describeLocation(directory, options.homeDirectory, options.platform) : null
-  const uninstall = installed && target.kind === 'cli' ? facts.system?.clis[target.provider]?.uninstall : undefined
+  const uninstall = installed || updateRequiresUninstall ? cli?.uninstall : undefined
   const provider = configProvider(id)
   const source = installed ? currentSource(id, facts) : null
   const configIssue = installed && provider ? configRepairIssue(facts.config?.providers[provider]) : undefined
@@ -346,6 +350,7 @@ function toolSnapshot(id: AgentToolId, facts: AgentToolFacts, options: AgentTool
     canOpenLocation: locationLabel !== null,
     canReinstall: installed && canReinstall(id, facts),
     canUninstall: installed && canUninstall(id, facts),
+    ...(updateRequiresUninstall && { updateRequiresUninstall: true }),
     ...(uninstall?.available && uninstall.targetId ? { uninstallTargetId: uninstall.targetId } : {}),
     ...(uninstall?.available && uninstall.external !== undefined ? { uninstallExternal: uninstall.external } : {}),
   }

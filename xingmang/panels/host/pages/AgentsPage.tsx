@@ -101,6 +101,7 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
   const { agents } = domains
   const openLocation = useOpenActions(agents)
   const [snapshot, setSnapshot] = useState(() => blankSnapshot('checking'))
+  const latestSnapshot = useRef(snapshot)
   const [openToolId, setOpenToolId] = useState<string>()
   const [models, setModels] = useState<Partial<Record<AgentToolId, readonly string[]>>>({})
   const [modelsAttempt, setModelsAttempt] = useState(0)
@@ -112,8 +113,12 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
   useEffect(() => {
     if (!signedIn) return undefined
     mounted.current = true
+    function showSnapshot(next: typeof snapshot) {
+      latestSnapshot.current = next
+      setSnapshot(next)
+    }
     function showUnread(text: string): void {
-      setSnapshot((shown) => (shown.tools.some(({ status }) => status.kind !== 'checking') ? shown : blankSnapshot('unknown')))
+      if (latestSnapshot.current.tools.every(({ status }) => status.kind === 'checking')) showSnapshot(blankSnapshot('unknown'))
       showToast({ text, until: untilLoginEnds })
     }
     let current = true
@@ -123,6 +128,7 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
     const detach = observer.attach({
       expire() {
         current = false
+        showSnapshot(blankSnapshot('checking'))
         setOwnKeyToolId(undefined)
         setModels({})
         setSwitchingAccountIds(undefined)
@@ -135,14 +141,14 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
           showToast({ text: installed ? `${agentLooks.deepseek.name} ${deepSeekInstalled}` : event.message, until: untilLoginEnds })
         } else if (event.type === 'snapshot-changed') {
           pushed = true
-          setSnapshot(event.snapshot)
+          showSnapshot(event.snapshot)
         }
       },
     })
     void agents.getSnapshot().then((result) => {
       // 等它回来的时候已经推来更新的一份了，不拿旧的盖回去。
       if (!current || pushed) return
-      if (result.ok) setSnapshot(result.data)
+      if (result.ok) showSnapshot(result.data)
       else showUnread(result.error.customerMessage)
     }, () => { if (current && !pushed) showUnread('暂时无法读取工具，请重试') })
     return () => {
@@ -179,6 +185,15 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
 
   function forTool(run: (toolId: AgentToolId) => void): (id: string) => void {
     return (id) => { if (isAgentToolId(id)) run(id) }
+  }
+
+  function update(toolId: string, targetId?: string) {
+    // 事件可能已经到了，按钮还没来得及换。旧画面上的确认不能用在刚检测到的另一份上。
+    if (!isAgentToolId(toolId) || latestSnapshot.current !== snapshot) return
+    const tool = snapshot.tools.find(({ id }) => id === toolId)
+    if (!tool || (tool.updateRequiresUninstall ? !targetId || targetId !== tool.uninstallTargetId : targetId !== undefined)) return
+    if (tool.status.kind === 'failed' && tool.status.actionHint === 'topup') installAccount?.triedUpdate(toolId)
+    void send(() => agents.update(targetId === undefined ? { toolId } : { toolId, targetId }))
   }
 
   const install = forTool((toolId) => void send(() => agents.install({ toolIds: [toolId] })))
@@ -263,18 +278,19 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
           else showToast({ text: '常用工具已全部安装', until: untilLoginEnds })
         }}
         onRetry={forTool((toolId) => {
-          const status = snapshot.tools.find(({ id }) => id === toolId)?.status
+          const tool = snapshot.tools.find(({ id }) => id === toolId)
+          const status = tool?.status
           if (status?.kind === 'failed' && status.actionHint) {
             setOpenToolId(undefined)
             if (status.actionHint === 'sign-in') installAccount?.signIn()
-            else installAccount?.topup({ toolId, task: status.task })
+            else installAccount?.topup({ toolId, task: status.task, updateRequiresUninstall: tool?.updateRequiresUninstall })
             return
           }
-          if (status?.kind === 'failed' && status.task === 'update') void send(() => agents.update({ toolId }))
+          if (status?.kind === 'failed' && status.task === 'update') update(toolId)
           else install(toolId)
         })}
         onCancel={forTool((toolId) => void send(() => agents.cancelInstall({ toolId })))}
-        onUpdate={forTool((toolId) => void send(() => agents.update({ toolId })))}
+        onUpdate={update}
         onReinstall={forTool((toolId) => void send(() => agents.reinstall({ toolId })))}
         onUninstall={(toolId, targetId) => {
           if (isAgentToolId(toolId)) void send(() => agents.uninstall(targetId === undefined ? { toolId } : { toolId, targetId }))
@@ -283,7 +299,7 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
         onOpenInTerminal={openOwnWindow}
         onRestart={openOwnWindow}
         onRestartComputer={restartComputer}
-        onRecheck={() => void send(() => agents.recheck())}
+        onRecheck={(toolId) => void send(() => isAgentToolId(toolId) ? agents.recheck({ toolId }) : agents.recheck())}
         switchingAccountIds={switchingAccountIds}
         onSourceChange={(id, source, options) => {
           if (!isAgentToolId(id)) return
