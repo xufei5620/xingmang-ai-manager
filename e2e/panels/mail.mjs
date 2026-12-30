@@ -87,7 +87,13 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
     },
     updateSettings: async ({ blockedKeywords }) => {
       if (window.failKeywordSave) return { ok: false, error: { code: 'SERVER_ERROR', customerMessage: '暂时无法保存关键词' } }
-      return ok({ ...(await fixtures()).mailState.settings, blockedKeywords })
+      const saved = new Map()
+      for (const word of blockedKeywords ?? []) {
+        const text = word.trim().replace(/\s+/g, ' ')
+        const key = text.replace(/\s+/g, '').toLowerCase()
+        if (!saved.has(key)) saved.set(key, text)
+      }
+      return ok({ ...(await fixtures()).mailState.settings, blockedKeywords: [...saved.values()] })
     },
     getReport: async () => ok((await fixtures()).todayReport),
     readMail: async ({ mailId }) => {
@@ -541,6 +547,32 @@ export default function register({ check, open, visit }) {
     assert.equal(await calls('openWebmail'), 0)
     assert.equal(await page.evaluate(() => Boolean(window.updateInstalled)), false)
   }, { updateReady: true })
+
+  for (const duplicate of [false, true]) {
+    checkReader(`a required update accepts a ${duplicate ? 'duplicate' : 'space-normalized'} mail keyword only once`, async (page, button) => {
+      await button('汇报设置').click()
+      const keyword = page.getByLabel('添加关键词')
+      if (duplicate) {
+        await keyword.fill('Project A')
+        await keyword.press('Enter')
+        await button('移除“Project A”').waitFor()
+      }
+      await keyword.fill(duplicate ? 'project a' : 'Project   A')
+      await page.evaluate(() => window.requireMailUpdate(true))
+      const editor = await editBeforeMailUpdate(page, '邮件过滤关键词')
+      await editor.getByRole('button', { name: '添加' }).click()
+      await page.waitForFunction(() => !document.querySelector('[role="dialog"][aria-label="邮件过滤关键词"]')
+        || !!document.querySelector('[aria-label="邮件过滤关键词"] [role="alert"]'))
+      assert.equal(await editor.count(), 0)
+      await expectMailDraftFlag(page, false)
+      await page.getByRole('dialog', { name: '需要更新' }).getByRole('button', { name: '重启更新' }).click()
+      await page.waitForFunction(() => window.updateInstalled)
+      await page.evaluate(() => window.requireMailUpdate(false))
+      await button('移除“Project A”').waitFor()
+      assert.equal(await page.locator('.mail-keyword').count(), 1)
+      assert.equal(await keyword.inputValue(), '')
+    }, { updateReady: true })
+  }
 
   checkReader('a required update keeps an unsaved mail keyword editable after a failed save', async (page, button, calls) => {
     await button('汇报设置').click()

@@ -87,7 +87,10 @@ function installFakeBridge() {
         : { status: 'authenticated', session: session({ sessionRevision: 3 }) })),
       sendPasswordResetCode: async () => ok({}),
       resetPassword: async () => ok({ status: 'needs-two-factor' }),
-      submitTwoFactorCode: async () => {
+      submitTwoFactorCode: async ({ twoFactorCode }) => {
+        if (disk.withUpdate) return twoFactorCode === '123456'
+          ? ok(session({ sessionRevision: 3 }))
+          : fail('TWO_FACTOR_INVALID_CODE', '验证码不正确')
         // 临时密码登录成功的会话通知先到，设置新密码的结果却未能确认。
         signIn(true)
         return fail('PASSWORD_CHANGE_UNCONFIRMED', '未能确认新密码是否生效')
@@ -301,11 +304,13 @@ function installFakeBridge() {
     }
     const { list, forSession } = window.xingmangUi.domains
     window.xingmangUi.domains.list = async () => ok({ ready: [...(await list()).data.ready, 'updates'], failed: [] })
-    window.xingmangUi.domains.forSession = () => {
+    window.xingmangUi.domains.forSession = (revision) => {
       const domains = forSession()
       return {
         ...domains,
-        canvas: { ...domains.canvas, saveProject: record('saveProject', domains.canvas.saveProject) },
+        canvas: { ...domains.canvas, saveProject: record('saveProject', (input) => {
+          return disk.renew && revision !== 3 ? fail('UNAUTHENTICATED', '请先登录') : domains.canvas.saveProject(input)
+        }) },
         updates: {
           getState: async () => ok(snapshot),
           subscribe: listen('updates'),
@@ -1131,6 +1136,61 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await called(page, 'install'), [[{ version: '1.0.1' }]])
     assert.equal((await called(page, 'saveProject')).length, 1)
   })
+
+  for (const scenario of ['password', 'two factors', 'a background board']) {
+    check(`a required update renews the expired canvas owner with ${scenario} without leaving the update`, async (page) => {
+      await openHost(page, { withUpdate: true })
+      await openCanvas(page)
+      await draw(page, '原稿')
+      await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0]?.document.nodes[0]?.text === '原稿')
+      await setDisk(page, { renew: true })
+      await write(page, '新的一行')
+      if (scenario === 'a background board') {
+        await saveFailed(page).waitFor()
+        await page.getByRole('button', { name: '首页' }).first().click()
+        await page.locator('.composer').waitFor()
+      }
+      await page.evaluate(() => window.fakeHost.expire())
+      const login = page.getByRole('dialog', { name: '重新登录' })
+      await login.waitFor()
+      await page.evaluate(() => window.fakeHost.requireUpdate('1.0.1'))
+      const update = page.getByRole('dialog', { name: '需要更新' })
+      const restart = update.getByRole('button', { name: '重启更新' })
+      await restart.click()
+      await update.getByText(/1 个画布还没存上/).waitFor()
+      assert.match(await update.textContent(), /登录已过期/)
+      assert.doesNotMatch(await update.textContent(), /检查硬盘/)
+      assert.deepEqual(await savedWords(page), ['原稿'])
+      const renew = update.getByRole('button', { name: '重新登录' })
+      await renew.click()
+      await login.waitFor()
+      assert.equal(await login.evaluate((node) => !!node.closest('.xm-dialog-nested') && node.contains(document.activeElement)), true)
+      assert.equal(await login.getByRole('button', { name: /切换账号|忘记密码/ }).count(), 0)
+      await login.getByRole('button', { name: '返回更新' }).click()
+      await renew.click()
+      await login.getByRole('textbox', { name: '密码' }).fill(scenario === 'two factors' ? 'needs-code' : 'demo-password')
+      await login.getByRole('button', { name: '登录', exact: true }).click()
+      if (scenario === 'two factors') {
+        const code = login.getByRole('textbox', { name: /验证码/ })
+        await code.fill('000000')
+        await code.press('Enter')
+        await login.getByText('验证码不正确').waitFor()
+        assert.deepEqual(await called(page, 'install'), [])
+        await code.fill('123456')
+        await code.press('Enter')
+      }
+      await login.waitFor({ state: 'detached' })
+      assert.equal(await page.locator('main.xm-main').evaluate((main) => main.inert), true)
+      // 登录按钮和重启按钮位置接近，useLeftoverClicks 会挡掉登录后 600 毫秒内原处的连点。
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 600)))))
+      assert.deepEqual(await called(page, 'install'), [])
+      await restart.click()
+      await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'install')
+        || document.querySelector('.settings-required')?.textContent.includes('重新保存并更新'))
+      assert.deepEqual(await savedWords(page), ['原稿,新的一行'])
+      assert.deepEqual(await called(page, 'install'), [[{ version: '1.0.1' }]])
+    })
+  }
 
   for (const interruption of ['a replacement package', 'going offline']) {
     check(`a required update discards consent after ${interruption} during a canvas save`, async (page) => {

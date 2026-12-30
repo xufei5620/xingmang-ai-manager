@@ -55,6 +55,7 @@ import { openMessageTarget, useMessages, useRequestedMessages } from './messages
 import { diagnosisRequest, resolveMenuRequest, settingsRequest } from './page-request'
 import { useOpenActions } from './open-actions'
 import { teamworkStartDraftOf } from './page-drafts'
+import { canvasOf } from './pages/canvas/kept-canvas'
 import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
 import { teamworkEntryPrefix, toTeamworkHistoryEntry } from './pages/teamwork/to-teamwork'
 import { useTeamworkList } from './pages/teamwork/teamwork-list'
@@ -774,6 +775,15 @@ export function HostApp(props: HostAppProps) {
     /></UnsavedTextProvider></KnownPricesContext></Activity>
   )
 
+  async function saveBoardsForUpdate(): Promise<number> {
+    if (expired) return unsaved.count()
+    // 已经切到别页的画布不会重新挂载。只让这一位留在后台的画布用续期后的接口存稿。
+    if (hostState.authenticated && domains && unsaved.count() > 0) {
+      canvasOf(place.scope)?.renewBackgroundSave(domains.canvas)
+    }
+    return saveBeforeLeaving(unsaved)
+  }
+
   // 必须更新和关窗口都跟账号无关，启动、登录和主界面共用。
   function windowPrompts(questions?: ReactNode) {
     return (
@@ -785,7 +795,16 @@ export function HostApp(props: HostAppProps) {
             updates={domains.updates}
             dark={hostState.theme === 'dark'}
             guard={leavingText.guard}
-            saveBoards={() => saveBeforeLeaving(unsaved)}
+            saveBoards={saveBoardsForUpdate}
+            renewSession={expired && activeBridge ? (onBackToUpdate) => (
+              <HostRelogin
+                account={activeBridge.account}
+                name={hostState.accountName}
+                accountLabel={hostState.loginHint ?? hostState.accountName}
+                onSignedIn={onSignedIn}
+                onBackToUpdate={onBackToUpdate}
+              />
+            ) : undefined}
             onSupport={() => openLink('support')}
           >
             {questions}

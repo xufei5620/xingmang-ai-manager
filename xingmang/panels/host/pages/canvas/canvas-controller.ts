@@ -166,6 +166,7 @@ const removedTogetherMilliseconds = 10_000
 export function createCanvasController({ notify, capture = captureFrame }: CanvasControllerOptions) {
   let state = startState()
   let api: CanvasApi | undefined
+  let backgroundSaveApi: CanvasApi | undefined
   let session: BoardSession | undefined
   let opening = 0
   let readingBoard: { id: string; ready: Promise<BoardSession | undefined> } | undefined
@@ -548,7 +549,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
 
   function createSession(opened?: CanvasProjectSnapshot): BoardSession {
     const created: BoardSession = createBoardSession({
-      api: requireApi,
+      api: () => backgroundSaveApi ?? requireApi(),
       changed() {
         const { projectId } = created.read()
         // 换了素材文件夹另建一份的，编号也换了。
@@ -1641,8 +1642,13 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     paintBoard: createBoardPainter(picture, clip, pictures.problem),
     /** 原图有多大。大图、小图哪一份先到都写着。 */
     describePicture: (assetId: string): PictureSize | undefined => pictures.get(assetId, 'preview') ?? pictures.get(assetId, 'thumbnail') ?? state.edit.local.find((version) => version.assetId === assetId),
+    /** 更新前只补画板存盘，不重新订阅，也不让离页前的其他操作改用新接口。 */
+    renewBackgroundSave(next: CanvasApi) {
+      if (connectionLifetime?.signal.aborted) backgroundSaveApi = next
+    },
     /** 登录的那一份接口。同一个人续期会换一份，换的时候把没存的先存上、漏掉的结果补回来。 */
     connect(next: CanvasApi) {
+      backgroundSaveApi = undefined
       const again = state.overview !== undefined
       openedPictureTools = false
       const replaced = api && api !== next

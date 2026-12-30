@@ -23,6 +23,13 @@ interface PrivacyFiltersProps {
   onKeywordsChange(keywords: ReadonlyArray<string>): Promise<unknown>
 }
 
+// 和主进程 readKeywords、normalizeKeyword 一样认同一个词。列表保留先存的写法，不能拿输入原文找。
+function keywordKey(word: string): string {
+  const text = word.replace(/\s+/g, ' ').trim().normalize('NFKC')
+  const visible = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\ufff9-\ufffb]|\udb40[\udc00-\uddef]/g, '')
+  return visible.toLowerCase().replace(/[\s·•・_*|~-]+/g, '')
+}
+
 function KeywordFilter({ saved, onChange }: { saved: ReadonlyArray<string>; onChange(keywords: ReadonlyArray<string>): Promise<unknown> }) {
   const [keywords, changeKeywords] = useSentValue(saved, onChange)
   const [text, setText] = useState('')
@@ -35,7 +42,8 @@ function KeywordFilter({ saved, onChange }: { saved: ReadonlyArray<string>; onCh
   // 保存队列失败时也会正常返回。更新前只有确认已存的列表里有这个词，才能放下原稿。
   useEffect(() => {
     if (submission !== 'settled') return
-    if (!saved.includes(word)) {
+    const key = keywordKey(word)
+    if (!key || !saved.some((other) => keywordKey(other) === key)) {
       setSubmission('failed')
       return
     }
