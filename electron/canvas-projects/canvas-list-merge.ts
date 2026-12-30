@@ -91,7 +91,7 @@ export function mergeAssets(kept: readonly StoredAsset[], other: readonly Stored
   })
   const added = other.filter(({ assetId }) => !known.has(assetId))
   return [...trim(interleave([...own].reverse(), [...added].reverse()), maximumListed, [
-    // 装不下时跟平时一样，先丢移走了的，再丢最早的。另一边还显示着的那条不能先丢，丢了再合一次它又冒出来。
+    // 先腾出两边都移走了的。这里只算候选清单，写入前还需确认没有挤掉在用的素材。
     ({ assetId, removedAt }) => removedAt !== null && others.get(assetId)?.removedAt !== null,
     () => true,
   ])].reverse()
@@ -215,10 +215,17 @@ async function combine<T>(
 /** 一份清单两边合起来。什么都不用动时回 null。 */
 export function combineCanvasList(main: string, files: ListFiles, parted: number): Promise<CombinedList | null> {
   if (main.endsWith('/library.json')) {
-    return combine(libraryFormat, (kept, other) => ({
-      version: other.version > kept.version ? other.version : kept.version,
-      assets: mergeAssets(kept.assets, other.assets, parted),
-    }), files, main)
+    return combine(libraryFormat, (kept, other) => {
+      const assets = mergeAssets(kept.assets, other.assets, parted)
+      if (kept.assets.length + other.assets.length > maximumListed) {
+        // 只按编号核对，保留合并后的移除标记，断电重来时也不会恢复另一边已经移走的图。
+        const listed = new Set(assets.map(({ assetId }) => assetId))
+        if ([...kept.assets, ...other.assets].some(({ assetId, removedAt }) => !removedAt && !listed.has(assetId))) {
+          throw new Error(`合并后「我的素材」会超过 ${maximumListed} 个，已停止搬家。请保留两个文件夹，整理素材后再试。`)
+        }
+      }
+      return { version: other.version > kept.version ? other.version : kept.version, assets }
+    }, files, main)
   }
   if (main.endsWith('/prompts.json')) return combine(promptsFormat, mergePrompts, files, main)
   const video = main.endsWith('/turns-video.json')

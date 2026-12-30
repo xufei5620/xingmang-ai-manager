@@ -194,8 +194,13 @@ export const canvasDomain = defineUiDomain<CanvasDomainService>()({
     listAssets: {
       log: 'quiet-success',
       input(value) {
-        const input = requirePlainObject(value, ['cursor', 'limit'], '素材')
-        return { ...present('cursor', optionalUuid(input.cursor, '素材')), limit: requireSafeIntInRange(input.limit, '素材数量', 1, 200) }
+        const input = requirePlainObject(value, ['cursor', 'limit', 'search', 'kind'], '素材')
+        return {
+          ...present('cursor', optionalUuid(input.cursor, '素材')),
+          limit: requireSafeIntInRange(input.limit, '素材数量', 1, 200),
+          ...present('search', input.search === undefined ? undefined : requireNonEmptyString(input.search, '搜索内容', 240)),
+          ...present('kind', input.kind === undefined ? undefined : requireOneOf(input.kind, ['image', 'video'] as const, '素材类型')),
+        }
       },
     },
     getAssetImage: {

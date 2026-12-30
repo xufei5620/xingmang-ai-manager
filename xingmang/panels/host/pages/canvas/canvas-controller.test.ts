@@ -3409,6 +3409,56 @@ describe('canvas controller, single pages', () => {
     expect(nodes()[1].x).toBeGreaterThan(200)
   })
 
+  it('warns once before the library fills up without making the customer leave the drawing page', async () => {
+    const { controller, texts, fake } = await open()
+    controller.open('image')
+    for (const remaining of [50, 49, 1, 0]) {
+      fake.emit({ type: 'assets-changed', sessionRevision: 1, capacity: { remaining, limit: 5_000 } })
+    }
+    expect(texts()).toEqual([expect.stringContaining('还可添加 50 个'), expect.stringContaining('素材已满')])
+    expect(controller.getState().section).toBe('image')
+    expect(fake.service.listAssets).not.toHaveBeenCalled()
+  })
+
+  it('searches beyond the visible page, ignores late answers and keeps both filters while paging', async () => {
+    const { fake, controller } = await open()
+    controller.open('assets')
+    await settleWork()
+    let finish = () => {}
+    fake.service.listAssets.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve(uiOk({ assets: [sampleAsset('late')] }))
+    }))
+    const old = controller.assets.search({ search: '旧' })
+    const query = { search: '日落', kind: 'video' as const }
+    const capacity = { remaining: 2, limit: 5_000 }
+    fake.service.listAssets.mockResolvedValueOnce(uiOk({ assets: [sampleAsset('one')], nextCursor: 'one', capacity }))
+    await controller.assets.search(query)
+    expect(fake.service.listAssets).toHaveBeenLastCalledWith({ ...query, limit: 60 })
+    finish()
+    await old
+    expect(controller.getState()).toMatchObject({ assets: [{ assetId: 'one' }], assetCapacity: capacity })
+    fake.service.listAssets.mockResolvedValueOnce(uiOk({ assets: [sampleAsset('last')], capacity }))
+    await controller.assets.more()
+    expect(fake.service.listAssets).toHaveBeenLastCalledWith({ ...query, limit: 60, cursor: 'one' })
+    expect(controller.getState().assets.map(({ assetId }) => assetId)).toEqual(['one', 'last'])
+    await controller.assets.search({ search: '  ' })
+    expect(fake.service.listAssets).toHaveBeenLastCalledWith({ limit: 60 })
+    expect(controller.getState().assetCapacity).toBeUndefined()
+  })
+
+  it('reaches the last asset beyond page seventeen and can refresh without losing it', async () => {
+    const { fake, controller } = await open()
+    fake.assets.push(...Array.from({ length: 5_000 }, (_, index) => sampleAsset(`a${index}`)))
+    controller.open('assets')
+    await settleWork()
+    for (let i = 1; i < 84; i++) await controller.assets.more()
+    expect(controller.getState().assets).toHaveLength(5_000)
+    expect(controller.getState().assetsCursor).toBeUndefined()
+    fake.assets[4999] = sampleAsset('last')
+    fake.emit({ type: 'assets-changed', sessionRevision: 1 })
+    await vi.waitFor(() => expect(controller.getState().assets.at(-1)?.assetId).toBe('last'))
+  })
+
   it('reads the pictures page by page and keeps what was already shown when something changes', async () => {
     const { fake, controller } = await open()
     fake.assets.push(...Array.from({ length: 130 }, (_, index) => sampleAsset(`a${index}`)))

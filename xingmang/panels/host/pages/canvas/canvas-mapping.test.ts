@@ -4,11 +4,22 @@ import type { CanvasGenerationOptions, CanvasOutput, CanvasTurn } from '../../..
 import { startHistory } from '../../../pages/canvas/board/board-history'
 import {
   createBoardPainter, describeDay, describeDuration, latestKitOutputs, listVersions, pendingEdits, resolveChoice, resolveVideoShape, settleSelections, toCanvasEntries, toClassicBoards, toGenerationOutput, toGenerationTurns, toKitItems, toNodeResult,
-  toVideoTurns,
+  toCanvasAssets, toVideoTurns,
 } from './canvas-mapping'
 import { createCanvasPictures } from './canvas-pictures'
 
 const now = new Date(2026, 11, 26, 10, 0)
+
+it('does not request five thousand thumbnails when mapping the library for the viewer', () => {
+  const picture = vi.fn(() => 'picture')
+  const clip = vi.fn(() => undefined)
+  const assets = Array.from({ length: 5_000 }, (_, index) => ({
+    assetId: String(index), title: '日落', kind: 'image' as const, origin: 'generated' as const, width: 8, height: 8, createdAt: now.toISOString(),
+  }))
+  expect(toCanvasAssets(assets, '4999', picture, clip, now).at(-1)?.url).toBe('picture')
+  expect(picture).toHaveBeenCalledExactlyOnceWith('4999', 'preview')
+  expect(clip).not.toHaveBeenCalled()
+})
 
 const sampleOptions: CanvasGenerationOptions = {
   image: [

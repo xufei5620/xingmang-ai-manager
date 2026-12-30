@@ -263,11 +263,15 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
         <AssetsPage
           kinds={features.video ? ['image', 'video'] : ['image']}
           assets={toCanvasAssets(state.assets, state.openAssetId, picture, clip, now)}
+          library={{
+            query: state.assetQuery ?? {}, capacity: state.assetCapacity, reading: state.readingAssets, problem: state.assetProblem,
+            search: controller.assets.search, retry: controller.assets.retry, thumbnail: picture,
+          }}
           openId={state.openAssetId}
           onOpen={controller.assets.open}
           onFindVideo={controller.assets.find}
           onUpload={() => void controller.assets.upload()}
-          onReachEnd={state.assetsCursor === undefined ? undefined : () => void controller.assets.more()}
+          onReachEnd={!state.assetsCursor || state.readingAssets || state.assetProblem ? undefined : () => void controller.assets.more()}
           onAddToBoard={(id) => void controller.assets.addToBoard(id)}
           onEdit={controller.assets.edit}
           onDownload={(id) => void controller.assets.download(id)}

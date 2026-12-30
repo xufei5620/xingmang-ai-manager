@@ -181,7 +181,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
       isCurrent,
       emit: (event) => send({ ...event, sessionRevision }),
       turnChanged: (turn) => send({ type: 'turn-changed', sessionRevision, turn }),
-      assetsChanged: () => send({ type: 'assets-changed', sessionRevision }),
+      assetsChanged: (capacity) => send({ type: 'assets-changed', sessionRevision, ...(capacity && { capacity }) }),
     }
   }
 
@@ -491,9 +491,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
 
   async function addPicture(account: Account, bytes: Buffer, title: string, origin: 'imported' | 'local' | 'edited'): Promise<CanvasAssetSummary> {
     const projectId = await account.desk.standaloneProject(account.userId)
-    const asset = await library.add(account.folder, projectId, bytes, { title, origin })
-    account.assetsChanged()
-    return asset
+    return library.add(account.folder, projectId, bytes, { title, origin, onAdded: account.assetsChanged })
   }
 
   async function titleOf(account: Account, assetId: string): Promise<string> {
@@ -604,7 +602,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
       return work
     }),
 
-    listAssets: ({ cursor, limit }) => read('assets', (account) => library.list(account.folder, cursor, limit)),
+    listAssets: ({ cursor, limit, ...query }) => read('assets', (account) => library.list(account.folder, cursor, limit, query)),
     getAssetImage: ({ assetId, size }) => read('asset-image', async (account) => {
       const key = `${modelOwner(account)}/${assetId}`
       const known = size === 'thumbnail' ? thumbnails.get(key) : undefined
@@ -623,6 +621,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
       if (!paths.length) throw new CanvasFailure('CANCELLED', '没有选图片。')
       if (paths.length > 50) throw new CanvasFailure('LIMIT_REACHED', '一次最多选 50 张。')
       if (!account.isCurrent()) throw new Error('账号正在切换')
+      await library.requireRoom(account.folder, paths.length)
       const assets: CanvasAssetSummary[] = []
       const refused: RefusedFile[] = []
       const failures: CanvasFailure[] = []

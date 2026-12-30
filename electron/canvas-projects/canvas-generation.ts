@@ -8,7 +8,7 @@ import type { GenerationRequest } from '../generation-records'
 import type { GenerationContent } from '../generation-results'
 import type { RecoveryRoot } from '../recovery-media-root'
 import { matchRelayQuotaFailureMessage } from '../relay-quota-failure'
-import type { CanvasBoardDocument, CanvasOutput, CanvasTurn, CanvasTurnPlace } from '../ui-bridge/core/canvas-contract'
+import type { CanvasAssetPage, CanvasBoardDocument, CanvasOutput, CanvasTurn, CanvasTurnPlace } from '../ui-bridge/core/canvas-contract'
 import { buildAcceptedOrder, createAcceptedVideos } from './canvas-accepted-videos'
 import { CanvasFailure, canvasMessages } from './canvas-failure'
 import type { CanvasFolder } from './canvas-folder'
@@ -37,7 +37,7 @@ export interface CanvasAccount {
   isCurrent(): boolean
   /** 有一轮变了。换了账号以后不会再叫。 */
   turnChanged(turn: CanvasTurn): void
-  assetsChanged(): void
+  assetsChanged(capacity?: CanvasAssetPage['capacity']): void
 }
 
 export type NewTurn = Omit<StoredTurn, 'deskProjectId' | 'createdAt' | 'outputs'>
@@ -288,9 +288,10 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
           const asset = await (turn.video ? options.library.measureVideo : options.library.read)(account.folder, assetId)
           await options.library.register(account.folder, asset, {
             title: turn.prompt, origin: turn.place === 'edit' ? 'edited' : 'generated', modelName: turn.modelName,
+            onAdded: account.assetsChanged,
           })
         } catch (error) {
-          const reason = error instanceof CanvasFailure && error.code === 'WRITE_FAILED' ? error.message : null
+          const reason = error instanceof CanvasFailure && (error.code === 'WRITE_FAILED' || error.code === 'LIMIT_REACHED') ? error.message : null
           if (turn.video && !reason) throw error
           account.folder.assertCurrent()
           options.log?.('canvas.turn.settle-failed', error)
@@ -303,7 +304,6 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
             : `${turn.video ? '视频' : '图片'}已生成，暂时没有列入「我的素材」。${help}` }
           continue
         }
-        if (account.isCurrent()) account.assetsChanged()
       }
       if (open || !listed) continue
       await changeTurns(account, turn.place, turn.projectId, (turns) => updateOutput(turns, turn.turnId, output.outputId, (current) => {
@@ -847,6 +847,8 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       const unresolved = !startNew && (await isUnresolved(account, turn.place, deskProjectId, outputs, turns)
         || (outputs.some(({ kitItem }) => kitItem) && await isKitUnresolvedElsewhere(account, turn, deskProjectId, build)))
       if (unresolved) throw new CanvasFailure('PREVIOUS_UNRESOLVED', generationUnresolvedMessage)
+      // 登记、扣费前算上正在做的那几张。原单查询和补存不走这里，不能把已付费的图挡在外面。
+      await options.library.requireRoom(account.folder, outputs.length + reserved.size - operations.size + live.size + finishing + fetching.size)
       return await register(account, turn, startNew, deskProjectId, outputs)
     } finally {
       for (const id of operations) reserved.delete(id)

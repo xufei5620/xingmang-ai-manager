@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import templateCover from '../../assets/canvas/template-ecommerce.webp'
 import { PageHeader } from '../../app/PageHeader'
 import { classNames } from '../../ui/class-names'
@@ -12,8 +12,8 @@ import type { CanvasAsset, CanvasEntry, CanvasTemplate, ClassicBoard, PromptSamp
 import { useSubmitOnce, useSubmitOnceSettled } from '../../ui/use-submit-once'
 import { VideoPlayer, type FindVideo } from './VideoPlayer'
 
-function SearchField({ label, value, onChange }: { label: string; value: string; onChange(value: string): void }) {
-  return <label className="canvas-search"><Icon name="search" size={17} /><input aria-label={label} placeholder={label} value={value} onChange={(event) => onChange(event.target.value)} /></label>
+function SearchField({ label, value, onChange, maxLength }: { label: string; value: string; onChange(value: string): void; maxLength?: number }) {
+  return <label className="canvas-search"><Icon name="search" size={17} /><input aria-label={label} placeholder={label} maxLength={maxLength} value={value} onChange={(event) => onChange(event.target.value)} /></label>
 }
 
 function NothingFound({ text }: { text: string }) {
@@ -98,6 +98,11 @@ function MoreBelow({ count, onReach }: { count: number; onReach(): void }) {
 
 type AssetFilter = 'all' | CanvasAsset['kind']
 
+interface AssetQuery {
+  readonly search?: string
+  readonly kind?: 'image' | 'video'
+}
+
 const assetFilters: ReadonlyArray<{ value: AssetFilter; label: string }> = [
   { value: 'all', label: '全部' }, { value: 'image', label: '图片' }, { value: 'video', label: '视频' }, { value: 'audio', label: '声音' }, { value: 'text', label: '文字' },
 ]
@@ -106,6 +111,16 @@ interface AssetsPageProps {
   /** 素材库里会有哪几种，没有的不给筛选。 */
   kinds: ReadonlyArray<CanvasAsset['kind']>
   assets: ReadonlyArray<CanvasAsset>
+  /** 预览只有本页的示例数据。接上素材库后由主进程先查整份清单再分页。 */
+  library?: {
+    query: AssetQuery
+    capacity?: { readonly remaining: number; readonly limit: number }
+    reading?: boolean
+    problem?: string
+    search(query: AssetQuery): void
+    retry(): void
+    thumbnail(id: string): string | undefined
+  }
   /** 正在看大图的那一个。 */
   openId?: string
   onOpen(id: string | undefined): void
@@ -120,10 +135,49 @@ interface AssetsPageProps {
   onDelete(id: string): void
 }
 
-export function AssetsPage({ kinds, assets, openId, onOpen, onUpload, onReachEnd, ...actions }: AssetsPageProps) {
-  const [filter, setFilter] = useState<AssetFilter>('all')
-  const [search, setSearch] = useState('')
-  const shown = assets.filter((asset) => (filter === 'all' || asset.kind === filter) && matches(search, asset.title))
+/** 图片由主进程现取，光靠 img 的懒加载挡不住取图。离开视口后也要放手，否则翻过缓存上限会一直重读。 */
+function useAssetThumbnails() {
+  const [nearby, setNearby] = useState<ReadonlySet<string>>(new Set())
+  const watcher = useRef<IntersectionObserver | null>(null)
+  const watch = useCallback((tile: HTMLButtonElement | null) => {
+    if (!tile) return
+    const observer = watcher.current ??= new IntersectionObserver((entries) => {
+      setNearby((previous) => {
+        const next = new Set(previous)
+        for (const { target, isIntersecting } of entries) {
+          const id = target.getAttribute('data-asset-id')
+          if (id) {
+            if (isIntersecting) next.add(id)
+            else next.delete(id)
+          }
+        }
+        return next
+      })
+    }, { root: tile.closest('.xm-scroll-view'), rootMargin: '600px' })
+    observer.observe(tile)
+    return () => observer.unobserve(tile)
+  }, [])
+  return { nearby, watch }
+}
+
+export function AssetsPage({ kinds, assets, library, openId, onOpen, onUpload, onReachEnd, ...actions }: AssetsPageProps) {
+  const [localFilter, setFilter] = useState<AssetFilter>('all')
+  const [localSearch, setSearch] = useState('')
+  const filter = library?.query.kind ?? localFilter
+  const search = library?.query.search ?? localSearch
+  const { nearby, watch } = useAssetThumbnails()
+  const scroll = useRef<HTMLDivElement>(null)
+  const shown = library ? assets : assets.filter((asset) => (filter === 'all' || asset.kind === filter) && matches(search, asset.title))
+  const capacity = library?.capacity
+  function update(search: string, kind: AssetFilter) {
+    // 同一帧就能读回来的搜索结果不会经历空列表，不能靠内容变短让滚动条自己归零。
+    if (scroll.current) scroll.current.scrollTop = 0
+    if (library) library.search({ search, ...(kind === 'video' || kind === 'image' ? { kind } : {}) })
+    else {
+      setSearch(search)
+      setFilter(kind)
+    }
+  }
   const open = shown.find(({ id }) => id === openId)
   function move(step: number) {
     const index = shown.findIndex(({ id }) => id === openId)
@@ -133,23 +187,29 @@ export function AssetsPage({ kinds, assets, openId, onOpen, onUpload, onReachEnd
     <div className="canvas-section">
       <PageHeader title="我的素材" />
       <div className="canvas-filters">
-        {kinds.length > 1 && <Segmented<AssetFilter> label="素材类型" options={assetFilters.filter(({ value }) => value === 'all' || kinds.includes(value))} value={filter} onChange={setFilter} />}
-        <span className="xm-spacer" /><SearchField label="搜索素材" value={search} onChange={setSearch} /><Button variant="primary" onClick={onUpload}><Icon name="upload" size={16} />上传</Button>
+        {kinds.length > 1 && <Segmented<AssetFilter> label="素材类型" options={assetFilters.filter(({ value }) => value === 'all' || kinds.includes(value))} value={filter} onChange={(value) => update(search, value)} />}
+        <span className="xm-spacer" /><SearchField label="搜索素材" value={search} maxLength={240} onChange={(value) => update(value, filter)} /><Button variant="primary" disabled={capacity?.remaining === 0} onClick={onUpload}><Icon name="upload" size={16} />上传</Button>
       </div>
+      {capacity && <div className="canvas-asset-capacity" role="status">
+        {capacity.remaining ? `还可添加 ${capacity.remaining} 个素材` : '素材已满'}（上限 {capacity.limit} 个）。请先另存需要保留的素材，再删除不用的。
+      </div>}
       <div className="canvas-scroll below-filters">
-        <ScrollArea>
+        <ScrollArea viewRef={scroll}>
           {shown.length > 0
             ? (
               <div className="canvas-assets">
                 {shown.map((asset) => (
-                  <button key={asset.id} type="button" className={asset.kind} aria-label={`查看素材，${asset.title}`} style={{ height: asset.tileHeight }} onClick={() => onOpen(asset.id)}>
-                    {asset.kind === 'image' || asset.kind === 'video' ? <img src={asset.url} alt="" loading="lazy" /> : <span className="canvas-asset-text"><Icon name={asset.kind === 'audio' ? 'music' : 'type'} size={20} />{asset.title}</span>}
+                  <button key={asset.id} ref={library ? watch : undefined} data-asset-id={asset.id} type="button" className={asset.kind} aria-label={`查看素材，${asset.title}`} style={{ height: asset.tileHeight }} onClick={() => onOpen(asset.id)}>
+                    {asset.kind === 'image' || asset.kind === 'video'
+                      ? (!library || nearby.has(asset.id)) && <img src={library?.thumbnail(asset.id) ?? asset.url} alt="" loading="lazy" />
+                      : <span className="canvas-asset-text"><Icon name={asset.kind === 'audio' ? 'music' : 'type'} size={20} />{asset.title}</span>}
                     {asset.durationLabel && <span className="canvas-duration">{asset.durationLabel}</span>}
                   </button>
                 ))}
               </div>
             )
-            : <NothingFound text={onReachEnd ? '正在查找' : assets.length === 0 ? '还没有素材，生成或上传的内容会放在这里' : '没有找到素材'} />}
+            : !library?.problem && <NothingFound text={onReachEnd || library?.reading ? '正在查找' : assets.length === 0 && !search.trim() && filter === 'all' ? '还没有素材，生成或上传的内容会放在这里' : '没有找到素材'} />}
+          {library?.problem && <div className="canvas-asset-capacity" role="alert">{library.problem} <Button onClick={library.retry}>重试</Button></div>}
           {onReachEnd && <MoreBelow count={assets.length} onReach={onReachEnd} />}
         </ScrollArea>
       </div>
