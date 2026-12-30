@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process'
 import { windowsSystemExecutable } from './command-runner'
+import { spawnInChatJob } from './native-chat/windows-chat-job'
 import {
   assertNativeChatLaunch,
   nativeChatLaunchEpoch,
@@ -136,11 +137,12 @@ export async function spawnCodexAppServer(options: CodexAppServerSpawnOptions): 
   let child: ChildProcessWithoutNullStreams
   try {
     if (epoch !== undefined) assertNativeChatLaunch(epoch)
-    child = spawnProcess(
+    const launch = () => spawnProcess(
       command.executable,
       buildCodexAppServerArgv(command, options.prefixArgs),
       spawnOptions,
     )
+    child = epoch === undefined ? launch() : spawnInChatJob(platform, launch)
   } catch (error) {
     await command.release?.()
     throw error

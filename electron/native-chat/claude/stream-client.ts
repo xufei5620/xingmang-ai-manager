@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
 import { windowsSystemExecutable } from '../../command-runner'
 import { assertNativeChatLaunch, trackNativeChatProcess } from '../quit-processes'
+import { spawnInChatJob } from '../windows-chat-job'
 import {
   NATIVE_CHAT_CUSTOMER_MESSAGES,
   NativeChatAdapterError,
@@ -252,14 +253,14 @@ export async function spawnClaudeStreamClient(
   let child: ChildProcess
   try {
     assertNativeChatLaunch()
-    child = spawnImpl(options.resolvedCommand.executable, fullArgs, {
+    child = spawnInChatJob(platform, () => spawnImpl(options.resolvedCommand.executable, fullArgs, {
       cwd: options.cwd,
       env: options.env,
       detached,
       windowsHide: true,
       shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
-    })
+    }))
   } catch (err) {
     const code = err && typeof err === 'object' && 'code' in err
       ? String((err as { code?: unknown }).code ?? '')

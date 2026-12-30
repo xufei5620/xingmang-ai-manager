@@ -19,6 +19,23 @@ export interface NativeChatProcess {
   killChild(signal?: NodeJS.Signals): void
 }
 
+function stopRemainingGroup(pid: number): void {
+  // A detached POSIX child starts its own session. Its process group may
+  // still own pipes after the leader is reaped. Never target a replacement
+  // leader, and never retry this numeric id later on close or a timer.
+  try {
+    process.kill(pid, 0)
+    return
+  } catch (error) {
+    if (!(error instanceof Error) || !('code' in error) || error.code !== 'ESRCH') return
+  }
+  try {
+    process.kill(-pid, 'SIGKILL')
+  } catch {
+    // Usually the group is already empty.
+  }
+}
+
 export function trackNativeChatProcess(
   child: ChildProcess,
   platform: NodeJS.Platform,
@@ -27,6 +44,7 @@ export function trackNativeChatProcess(
 ): NativeChatProcess {
   let finish!: () => void
   let fallback: NodeJS.Timeout | undefined
+  let groupStopped = false
   const exited = new Promise<void>((resolve) => { finish = resolve })
   const isAlive = () => children.has(child) && child.exitCode == null && child.signalCode == null
   const forget = () => {
@@ -34,7 +52,14 @@ export function trackNativeChatProcess(
     children.delete(child)
     finish()
   }
-  child.once('exit', forget)
+  child.once('exit', () => {
+    const pid = child.pid
+    if (children.has(child) && !groupStopped && platform !== 'win32' && detached
+      && pid && Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid) {
+      stopRemainingGroup(pid)
+    }
+    forget()
+  })
   child.once('close', forget)
   child.once('error', () => {
     // A failed spawn has no pid and may never emit exit. An error after
@@ -63,6 +88,7 @@ export function trackNativeChatProcess(
         fallback.unref()
         killWindowsTree(pid)
       } else if (detached) {
+        groupStopped = true
         process.kill(-pid, 'SIGKILL')
       } else {
         killChild('SIGKILL')

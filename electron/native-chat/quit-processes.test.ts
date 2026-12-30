@@ -50,6 +50,38 @@ afterEach(() => {
 })
 
 describe('native chat process cleanup', () => {
+  it('stops the detached Claude group when its leader exits but a writer still holds the pipe', async () => {
+    vi.useFakeTimers()
+    const child = fakeChild(1101)
+    const client = await spawnClaudeStreamClient({ ...claudeOptions(child), platform: 'darwin' })
+    const kill = vi.spyOn(process, 'kill').mockImplementation((_pid, signal) => {
+      if (signal === 0) throw Object.assign(new Error('gone'), { code: 'ESRCH' })
+      return true
+    })
+    const stopping = client.forceKill()
+    child.emit('exit', 0, null)
+    await vi.advanceTimersByTimeAsync(400)
+    child.emit('close', 0, null)
+    await stopping
+    expect(kill).toHaveBeenCalledWith(-1101, 'SIGTERM')
+    expect(kill).toHaveBeenCalledWith(-1101, 'SIGKILL')
+    expect(child.kill).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('does not reuse a departed group id if the leader pid is occupied or cannot be checked', async () => {
+    const kill = vi.spyOn(process, 'kill').mockReturnValue(true)
+    for (const pid of [1201, 1202]) {
+      const child = fakeChild(pid)
+      await spawnCodexAppServer(codexOptions(child, { platform: 'linux', detachedProcessGroup: true }))
+      if (pid === 1202) kill.mockImplementation(() => { throw Object.assign(new Error('denied'), { code: 'EPERM' }) })
+      child.emit('exit', 0, null)
+      child.emit('close', 0, null)
+    }
+    await forceStopNativeChatProcesses()
+    expect(kill.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([])
+  })
+
   it('does not target a recycled Claude pid between exit and the last pipe closing', async () => {
     const child = fakeChild(10101)
     const options = claudeOptions(child)
