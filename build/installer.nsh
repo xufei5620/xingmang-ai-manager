@@ -832,6 +832,7 @@ Var xingmangManifestUninstaller
       # 先离开安装目录，否则它被当前进程占着删不掉。
       SetOutPath $TEMP
 
+      StrCpy $R8 0
       ${DoWhile} $xingmangVerifiedEntries != ""
         !insertmacro xingmangTakePackageName $xingmangVerifiedEntries $R6
         ${If} ${isUpdated}
@@ -846,12 +847,24 @@ Var xingmangManifestUninstaller
             Abort "星芒AI管理工具还在运行，或文件被别的程序占用。请先退出软件（包括右下角托盘里的图标），再重新安装。"
           ${EndIf}
         ${Else}
-          ${If} ${FileExists} "$INSTDIR\$R6\*.*"
-            # 子目录（resources、locales）整个是我们装的，可以递归删。
-            RMDir /r "$INSTDIR\$R6"
-          ${Else}
-            Delete "$INSTDIR\$R6"
-          ${EndIf}
+          # 刚退出的星芒、正在扫描的杀毒软件会把文件多占一会儿。只删一次的话，卸载报成功，
+          # 主程序却留在原处。删不掉就等等再删，所有文件合起来最多等 10 秒，
+          # 一直占着的照旧留下。原地运行的卸载程序删不掉自己，不为它等。
+          ${Do}
+            ${If} ${FileExists} "$INSTDIR\$R6\*.*"
+              # 子目录（resources、locales）整个是我们装的，可以递归删。
+              RMDir /r "$INSTDIR\$R6"
+            ${Else}
+              Delete "$INSTDIR\$R6"
+            ${EndIf}
+            ${IfNot} ${FileExists} "$INSTDIR\$R6"
+            ${OrIf} "$INSTDIR\$R6" == $EXEPATH
+            ${OrIf} $R8 >= 40
+              ${ExitDo}
+            ${EndIf}
+            IntOp $R8 $R8 + 1
+            Sleep 250
+          ${Loop}
         ${EndIf}
       ${Loop}
 

@@ -113,6 +113,10 @@ test('the uninstaller only removes the entries recorded at install time', () => 
   assert.match(remove, /\$\{DoWhile\} \$xingmangVerifiedEntries != ""\s+!insertmacro xingmangTakePackageName \$xingmangVerifiedEntries \$R6[\s\S]*?Push "\\\$R6"\s+Call un\.xingmangMoveAside/)
   assert.match(remove, /RMDir \/r "\$INSTDIR\\\$R6"/)
   assert.match(remove, /Delete "\$INSTDIR\\\$R6"/)
+  // 文件被多占一会儿时等等再删，合起来最多 40 次、每次 250 毫秒；正在运行的卸载程序自己不等。
+  const retry = bodyOf(remove, '${Do}', '${Loop}')
+  assert.match(retry, /RMDir \/r[\s\S]*Delete "[\s\S]*\$\{IfNot\} \$\{FileExists\} "\$INSTDIR\\\$R6"\s+\$\{OrIf\} "\$INSTDIR\\\$R6" == \$EXEPATH\s+\$\{OrIf\} \$R8 >= 40\s+\$\{ExitDo\}\s+\$\{EndIf\}\s+IntOp \$R8 \$R8 \+ 1\s+Sleep 250/)
+  assert.match(remove, /StrCpy \$R8 0\s+\$\{DoWhile\}/)
   // 收尾只用不带 /r 的 RMDir：目录里还剩着不是我们装的东西就留着。
   assert.match(remove, /^\s*RMDir "\$INSTDIR"$/m)
 })
