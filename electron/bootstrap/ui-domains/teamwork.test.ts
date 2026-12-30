@@ -50,7 +50,7 @@ function fixture(onTurn: (turn: FakeHostedTurn) => void | Promise<void>) {
   const environment = {
     platform: 'win32', externalShell: { openPath }, userDataDirectory: base, runtimeLog: { log: vi.fn(), exception: vi.fn() },
     hostedChats: () => ({ port: () => port }), captureAccount: () => lease && { lease, isCurrent: () => true },
-    accountSessionReady: Promise.resolve(), hostOptions: {},
+    accountSessionReady: Promise.resolve(), hostOptions: { systemService: { windowsExecutionMode: 'same-user' } },
   } as unknown as UiDomainEnvironment
   const teamwork = createTeamworkRuntime(environment)
   const rollback = createTaskRollbackRuntime(environment)
@@ -82,6 +82,38 @@ describe('teamwork domain', () => {
     expect(saveFollowUpDraft.input({ ...draft, unconfirmed: true })).toEqual({ ...draft, unconfirmed: true })
     for (const change of [{ conversationId: '../x' }, { clientRequestId: '' }, { text: null }, { text: 'a'.repeat(20_001) }, { siteId: 'api' }, { unconfirmed: 'yes' }]) {
       expect(() => saveFollowUpDraft.input({ ...draft, ...change })).toThrow()
+    }
+  })
+
+  it('takes a start draft with a folder id only, never a location', () => {
+    const { saveStartDraft, readStartDraft } = teamworkDomain.methods
+    expect([saveStartDraft.log, readStartDraft.log]).toEqual(['secret', 'secret'])
+    const draft = { clientRequestId: 'request', text: '  保留换行\n', folderId: null }
+    expect(saveStartDraft.input(draft)).toEqual(draft)
+    expect(saveStartDraft.input({ ...draft, folderId: 'picked', missingFolder: '项目' })).toEqual({ ...draft, folderId: 'picked', missingFolder: '项目' })
+    for (const change of [{ folderId: '/Users/a' }, { folderId: undefined }, { clientRequestId: '../x' }, { text: null }, { text: 'a'.repeat(20_001) }, { missingFolder: 3 }, { path: '/tmp' }]) {
+      expect(() => saveStartDraft.input({ ...draft, ...change })).toThrow()
+    }
+  })
+
+  it('brings an unsent start back after a restart, starts in that folder, and forgets it once started', async () => {
+    const draft = { clientRequestId: 'r', text: '写周报', folderId: 'picked' }
+    const original = fixture(() => undefined)
+    const saving = original.teamwork.service.saveStartDraft(draft)
+    await original.teamwork.prepareToQuit?.()
+    expect(await saving).toMatchObject({ ok: true })
+    original.teamwork.dispose?.()
+    original.rollback.dispose?.()
+    const next = fixture((turn) => finish(turn, plan))
+    try {
+      expect(await next.teamwork.service.readStartDraft()).toEqual({ ok: true, data: { clientRequestId: 'r', text: '写周报', folder: { folderId: 'picked', name: '项目' } } })
+      expect(await next.teamwork.service.create(request)).toMatchObject({ ok: true })
+      await next.until('awaiting-start')
+      expect(await next.teamwork.service.saveStartDraft(draft)).toMatchObject({ ok: true })
+      expect(await next.teamwork.service.readStartDraft()).toEqual({ ok: true, data: null })
+    } finally {
+      next.teamwork.dispose?.()
+      next.rollback.dispose?.()
     }
   })
 

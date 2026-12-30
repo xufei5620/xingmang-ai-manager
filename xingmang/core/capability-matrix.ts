@@ -945,7 +945,7 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
   },
   teamwork: {
     methods: [
-      'listFollowUpDrafts', 'saveFollowUpDraft',
+      'readStartDraft', 'saveStartDraft', 'listFollowUpDrafts', 'saveFollowUpDraft',
       'create', 'regeneratePlan', 'getByConversation', 'list', 'changePlan', 'start', 'sendMessage',
       'respondApproval', 'respondQuestion', 'actOnTask', 'stop', 'showInFolder', 'getResultPicture', 'resume', 'subscribe',
     ],

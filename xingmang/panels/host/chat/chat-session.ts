@@ -1798,6 +1798,9 @@ export function createChatSession(options: ChatSessionOptions) {
       return folders.open(JSON.stringify({ projectId }), () => chat.openProjectFolder({ projectId }), notify, unfinishedMessage)
     },
 
+    /** 只选一个，不替首页选上：分工那一页有自己的输入框。 */
+    chooseFolder: () => pickFolder(() => chat.selectProjectFolder()),
+
     async browseFolder() {
       const folder = await pickFolder(() => chat.selectProjectFolder())
       if (folder) useFolder(folder)

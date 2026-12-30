@@ -308,8 +308,25 @@ export interface TeamworkFollowUpDraft {
   readonly unconfirmed?: true
 }
 
+/** 「多 AI 分工」那一页写了一半、还没开始的，一个账号一份，跟首页的输入框分开。 */
+export interface TeamworkStartDraft {
+  /** 开成以后，晚到的同一份不再存下来。 */
+  readonly clientRequestId: string
+  readonly text: string
+  /** 上次选好的工作文件夹。主进程自己记着位置，编号每次登录另给。 */
+  readonly folder: { readonly folderId: string; readonly name: string } | null
+  /** 上次选的文件夹现在打不开了，只剩名字，要客户重新选。 */
+  readonly missingFolder?: string
+}
+
+export type TeamworkStartDraftInput = Omit<TeamworkStartDraft, 'folder'> & { readonly folderId: string | null }
+
 /** 草稿留在本机，不交给派活服务。 */
 export interface TeamworkUiService extends TeamworkDomainService {
+  /** 没有写了一半的是 null。 */
+  readStartDraft(): Promise<UiResult<TeamworkStartDraft | null, TeamworkErrorCode>>
+  /** 字清空了就是清掉。 */
+  saveStartDraft(input: TeamworkStartDraftInput): Promise<UiResult<null, TeamworkErrorCode>>
   listFollowUpDrafts(): Promise<UiResult<readonly TeamworkFollowUpDraft[], TeamworkErrorCode>>
   saveFollowUpDraft(input: TeamworkFollowUpDraft): Promise<UiResult<null, TeamworkErrorCode>>
 }

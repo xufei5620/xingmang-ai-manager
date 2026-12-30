@@ -53,6 +53,7 @@ import { MessagesPopover } from './messages/MessagesPopover'
 import { openMessageTarget, useMessages, useRequestedMessages } from './messages/use-messages'
 import { diagnosisRequest, resolveMenuRequest, settingsRequest } from './page-request'
 import { useOpenActions } from './open-actions'
+import { teamworkStartDraftOf } from './page-drafts'
 import { createTeamworkStarter } from './pages/teamwork/start-teamwork'
 import { teamworkEntryPrefix, toTeamworkHistoryEntry } from './pages/teamwork/to-teamwork'
 import { useTeamworkList } from './pages/teamwork/teamwork-list'
@@ -210,7 +211,8 @@ export function HostApp(props: HostAppProps) {
   const place = resolvePlace(savedPlace, owner, hostState.phase)
   const signOutRequest = useLatestRequest()
   useEffect(() => signOutRequest.invalidate, [signOutRequest, place.scope, hostState.sessionRevision])
-  const starter = useMemo(() => chat && createTeamworkStarter({ chat, notify }), [chat, notify, place.scope])
+  const teamworkDraft = teamworkStartDraftOf(place.scope)
+  const starter = useMemo(() => chat && createTeamworkStarter({ chat, draft: teamworkDraft, notify }), [chat, notify, teamworkDraft])
   useLayoutEffect(() => starter?.reset, [starter])
   const openWebsite = useOpenActions(place.scope, hostState.sessionRevision)
   const toolColumns = useToolColumns(activeBridge?.chat, owner, chatState.providers.filter(({ unavailable }) => !unavailable).map(({ id }) => id))
@@ -258,6 +260,7 @@ export function HostApp(props: HostAppProps) {
   })
   const teamwork = workingFeatures.has('teamwork') ? domains?.teamwork : undefined
   const teamworks = useTeamworkList(hostState.authenticated ? teamwork : undefined)
+  useEffect(() => hostState.authenticated && teamwork ? teamworkDraft.connect(teamwork, notify) : undefined, [hostState.authenticated, teamwork, teamworkDraft, notify])
 
   const { imageUrl: avatarUrl } = useAvatar(domains && hostState.authenticated && readyDomains.includes('avatars') ? domains.avatars : null)
   const automationCount = useAutomationCount(domains && hostState.authenticated && readyDomains.includes('automations') ? domains.automations : null, owner)
@@ -877,7 +880,7 @@ export function HostApp(props: HostAppProps) {
         chatState,
         works,
         worksFailed: failedDomains.includes('works'),
-        teamworkEntrance: teamwork && starter ? { items: teamworks, starter, start: (id) => starter.start(teamwork, owner, 'teamwork', id), open: openTeamwork } : undefined,
+        teamworkEntrance: teamwork && starter ? { items: teamworks, starter, draft: teamworkDraft, start: (id) => starter.start(teamwork, owner, 'teamwork', id), open: openTeamwork } : undefined,
       })
     }
     if (isWorkPage(trail.current)) {

@@ -167,6 +167,10 @@ export function connectHostedChats({ currentLease, home, hidden }: HostedChatDep
         const found = await home.hosted.inspectFolder(folderId)
         return found.ok ? { ok: true, data: { projectPath: found.data.projectPath, displayName: found.data.projectFolder.displayName } } : found
       }),
+      grantFolder: ({ lease, projectPath }) => owned({ lease }, async () => {
+        const granted = await home.hosted.grantFolder(projectPath)
+        return granted.ok ? { ok: true, data: { folderId: granted.data.folderId, displayName: granted.data.displayName } } : granted
+      }),
       async open({ lease, providerId, projectPath, permission, title, modelId, reasoningEffort }) {
         const folder = projectPath === null ? null : await owned({ lease }, () => service.hosted.grantFolder(projectPath))
         if (folder && !folder.ok) return folder

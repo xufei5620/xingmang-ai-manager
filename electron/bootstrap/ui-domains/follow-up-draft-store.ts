@@ -6,11 +6,12 @@ import { isSafeStorageUsable } from '../../safe-storage-backend'
 import { uiErr, uiOk, type UiResult } from '../../ui-bridge/core/common'
 import type { GroupChatFollowUpDraft, GroupChatStartDraft } from '../../ui-bridge/core/group-chat-contract'
 import type { TeamworkFollowUpDraft } from '../../ui-bridge/core/teamwork-contract'
+import type { StoredTeamworkStart } from './teamwork-start-draft'
 import type { UiAccountTicket, UiDomainEnvironment } from './types'
 
 /** 新建那一页写了一半的（`…-start`）跟追问同一种存法，一个账号只有一份。 */
-type Draft = GroupChatFollowUpDraft | TeamworkFollowUpDraft | GroupChatStartDraft
-type DraftDomain = 'teamwork' | 'group-chat' | 'group-chat-start'
+type Draft = GroupChatFollowUpDraft | TeamworkFollowUpDraft | GroupChatStartDraft | StoredTeamworkStart
+type DraftDomain = 'teamwork' | 'teamwork-start' | 'group-chat' | 'group-chat-start'
 type Reply<T> = UiResult<T, 'ACCOUNT_SWITCHED' | 'STORAGE_FAILED'>
 
 export const startDraftKey = 'start'

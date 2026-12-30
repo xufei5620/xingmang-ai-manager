@@ -1,37 +1,49 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { UiDomainApis } from '../../bridge'
 import { createChatSession, emptyChatState, type ChatSessionState } from '../../chat/chat-session'
-import { emptyChoice, type ChatChoice } from '../../chat/provider-options'
-import { createFakeBridge } from '../../fake-bridge'
+import { emptyChoice, toComposerProvider, type ChatChoice } from '../../chat/provider-options'
+import { createFakeBridge, createFakeProvider } from '../../fake-bridge'
+import { createTeamworkStartDraftKeeper } from './start-draft'
 import { createTeamworkStarter } from './start-teamwork'
 
 type Create = UiDomainApis['teamwork']['create']
 
-function fixture(create: (input: Parameters<Create>[0]) => Promise<unknown>, permissionMode: ChatChoice['permissionMode'] = 'ask') {
+const savedDraft = { ok: true, data: null } as const
+
+/** 分工页自己的输入框，里面已经写好了一句。 */
+async function pageDraft(text = '整理资料') {
+  const draft = createTeamworkStartDraftKeeper()
+  draft.connect({ readStartDraft: async () => ({ ok: true, data: null }), saveStartDraft: async () => savedDraft }, vi.fn())
+  await vi.waitFor(() => expect(draft.getState().reading).toBe(false))
+  draft.setText(text)
+  return draft
+}
+
+function fixture(create: (input: Parameters<Create>[0]) => Promise<unknown>, permissionMode: ChatChoice['permissionMode'] = 'ask', draft = createTeamworkStartDraftKeeper()) {
   const notify = vi.fn()
   const chat = createChatSession({ chat: createFakeBridge().bridge.chat, createId: () => 'id', now: () => new Date(0), notify })
   chat.setHomeText('写周报')
   const options: Partial<ChatSessionState> = { catalog: 'ready', providerId: 'codex', choices: { codex: { ...emptyChoice, permissionMode } } }
   const calls = vi.fn(create)
-  const starter = createTeamworkStarter({ chat: { ...chat, getState: () => ({ ...chat.getState(), ...options }) }, notify })
+  const starter = createTeamworkStarter({ chat: { ...chat, getState: () => ({ ...chat.getState(), ...options }) }, draft, notify })
   return {
-    starter, calls, notify, chat, options, type: chat.setHomeText, text: () => chat.getState().homeText,
+    starter, calls, notify, chat, options, draft, type: chat.setHomeText, text: () => chat.getState().homeText,
     start: (owner = 'xm:7', from: 'home' | 'teamwork' = 'home', coordinator?: string) => starter.start({ create: calls } as unknown as UiDomainApis['teamwork'], owner, from, coordinator),
   }
 }
 
 describe('starting a teamwork from the home page', () => {
-  it.each(['home', 'teamwork'] as const)('clears the submitted folder only after acceptance from %s', async (from) => {
+  it('clears the submitted folder only after acceptance', async () => {
     const f = fixture(async () => ({ ok: true }))
     f.chat.selectFolder('picked')
-    const pending = f.start('xm:7', from)
+    const pending = f.start()
     expect(f.chat.getState().folderId).toBe('picked')
     expect(f.calls.mock.calls[0][0].projectId).toBe('picked')
     const first = await pending
     expect(f.chat.getState()).toMatchObject({ homeText: '', folderId: null })
     f.type('写月报')
-    const next = f.start('xm:7', 'teamwork')
-    expect(f.starter.getState()?.phase).toBe('creating')
+    const next = f.start()
+    expect(f.starter.getState().home?.phase).toBe('creating')
     expect(await next).not.toBe(first)
     expect(f.calls.mock.calls[1][0].projectId).toBeNull()
   })
@@ -52,10 +64,10 @@ describe('starting a teamwork from the home page', () => {
     f.starter.reset()
     expect(await pending).toBeUndefined()
     expect(f.chat.getState()).toMatchObject({ homeText: '写周报', folderId: 'picked' })
-    expect(f.starter.getState()).toBeNull()
+    expect(f.starter.getState()).toEqual({ home: null, teamwork: null })
   })
 
-  it('keeps the folder on refusal or an unknown outcome and retries the same request across entrances', async () => {
+  it('keeps the folder on refusal or an unknown outcome and retries the same request', async () => {
     for (const lost of [false, true]) {
       const f = fixture(async () => {
         if (lost) throw new Error('gone')
@@ -64,7 +76,7 @@ describe('starting a teamwork from the home page', () => {
       f.chat.selectFolder('picked')
       await f.start()
       expect(f.chat.getState()).toMatchObject({ homeText: '写周报', folderId: 'picked' })
-      await f.start('xm:7', 'teamwork')
+      await f.start()
       expect(f.calls.mock.calls[1][0]).toEqual(f.calls.mock.calls[0][0])
     }
   })
@@ -94,7 +106,7 @@ describe('starting a teamwork from the home page', () => {
     await f.start()
     f.options.creating = false
     f.options.homeMissing = [{ kind: 'folder', name: '工作' }]
-    await f.start('xm:7', 'teamwork')
+    await f.start()
     expect(f.calls).not.toHaveBeenCalled()
     expect(f.text()).toBe('写周报')
   })
@@ -105,13 +117,13 @@ describe('starting a teamwork from the home page', () => {
     f.type('另一个问题')
     f.starter.setHomeTeamwork(false)
     await pending
-    f.starter.swapDraft()
+    f.starter.swapDraft('home')
     expect(f.text()).toBe('写周报')
     expect(f.starter.isHomeTeamworkEnabled()).toBe(false)
-    f.starter.swapDraft()
+    f.starter.swapDraft('home')
     expect(f.text()).toBe('另一个问题')
     expect(f.starter.isHomeTeamworkEnabled()).toBe(false)
-    f.starter.swapDraft()
+    f.starter.swapDraft('home')
     f.starter.setHomeTeamwork(true)
     expect(f.starter.isHomeTeamworkEnabled()).toBe(true)
     await f.start()
@@ -129,15 +141,13 @@ describe('starting a teamwork from the home page', () => {
     expect(f.starter.isHomeTeamworkEnabled()).toBe(true)
     f.starter.reset()
     expect(f.starter.isHomeTeamworkEnabled()).toBe(false)
-    await f.start('xm:8', 'teamwork')
-    expect(f.starter.isHomeTeamworkEnabled()).toBe(false)
   })
 
-  it('allows just one submission across both entrances even after the draft changes', async () => {
+  it('allows just one submission from the home composer even after the draft changes', async () => {
     const f = fixture(async () => ({ ok: true }))
     const first = f.start()
     f.type('写月报')
-    const second = f.start('xm:7', 'teamwork')
+    const second = f.start()
     expect(f.calls).toHaveBeenCalledTimes(1)
     expect(await first).toBe(f.calls.mock.calls[0][0].conversationId)
     expect(await second).toBeUndefined()
@@ -164,7 +174,7 @@ describe('starting a teamwork from the home page', () => {
       choices: { dsh: { ...emptyChoice, permissionMode: 'ask', modelId: 'old' }, codex: { ...emptyChoice, permissionMode: 'ask', modelId: 'own' } },
     }
     const create = vi.fn(async () => ({ ok: true }))
-    const starter = createTeamworkStarter({ chat: { getState: () => state, setHomeText: vi.fn(), dropFolder: vi.fn() }, notify: vi.fn() })
+    const starter = createTeamworkStarter({ chat: { getState: () => state, setHomeText: vi.fn(), dropFolder: vi.fn() }, draft: createTeamworkStartDraftKeeper(), notify: vi.fn() })
     await starter.start({ create } as unknown as UiDomainApis['teamwork'], 'xm:7', 'home', 'codex')
     expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ coordinatorProviderId: 'codex', modelId: 'own', text: '写周报', projectId: 'picked' }))
     expect(state.providerId).toBe('dsh')
@@ -225,5 +235,61 @@ describe('starting a teamwork from the home page', () => {
     expect(await unset.start()).toBeUndefined()
     expect(unset.notify).toHaveBeenCalledExactlyOnceWith('请先选择权限')
     expect(unset.calls).not.toHaveBeenCalled()
+  })
+})
+
+describe('starting a teamwork from its own page', () => {
+  const picked = { folderId: 'picked', name: '项目' } as const
+
+  it('sends its own words and folder and leaves the home composer alone', async () => {
+    const draft = await pageDraft()
+    const f = fixture(async () => ({ ok: true }), 'ask', draft)
+    f.chat.selectFolder('home-folder')
+    draft.selectFolder(picked)
+    expect(await f.start('xm:7', 'teamwork')).toBe(f.calls.mock.calls[0][0].conversationId)
+    expect(f.calls.mock.calls[0][0]).toMatchObject({ text: '整理资料', projectId: 'picked' })
+    expect(draft.getState()).toMatchObject({ text: '', folder: null })
+    expect(f.chat.getState()).toMatchObject({ homeText: '写周报', folderId: 'home-folder' })
+  })
+
+  it('lets the home composer and the page submit at the same time without mixing results', async () => {
+    const draft = await pageDraft()
+    const f = fixture(async ({ text }) => text === '写周报' ? { ok: false, error: { customerMessage: '未能创建分工' } } : { ok: true }, 'ask', draft)
+    const [home, page] = await Promise.all([f.start(), f.start('xm:7', 'teamwork')])
+    expect(home).toBeUndefined()
+    expect(page).toBe(f.calls.mock.calls[1][0].conversationId)
+    expect(f.starter.getState()).toMatchObject({ home: { phase: 'failed' }, teamwork: { phase: 'created' } })
+    f.starter.opened('teamwork')
+    expect(f.starter.isHomeTeamworkEnabled()).toBe(true)
+    expect(f.text()).toBe('写周报')
+  })
+
+  it('uses the model picked on the page without changing the home default', async () => {
+    const draft = await pageDraft()
+    const f = fixture(async () => ({ ok: true }), 'ask', draft)
+    const codex = toComposerProvider(createFakeProvider('codex'))
+    const modelId = codex.models[1].id
+    f.options.providers = [codex]
+    draft.changeSelection(codex, { modelId })
+    await f.start('xm:7', 'teamwork')
+    expect(f.calls.mock.calls[0][0]).toMatchObject({ modelId, permissionMode: 'ask' })
+    expect(f.options.choices?.codex.modelId).toBe(emptyChoice.modelId)
+    await f.start()
+    expect(f.calls.mock.calls[1][0]).not.toHaveProperty('modelId')
+  })
+
+  it('waits for the saved draft and for a lost folder to be chosen again', async () => {
+    const f = fixture(async () => ({ ok: true }))
+    f.draft.setText('整理资料')
+    await f.start('xm:7', 'teamwork')
+    expect(f.calls).not.toHaveBeenCalled()
+    const draft = createTeamworkStartDraftKeeper()
+    draft.connect({ readStartDraft: async () => ({ ok: true, data: { clientRequestId: 'old', text: '整理资料', folder: null, missingFolder: '工作' } }), saveStartDraft: async () => savedDraft }, vi.fn())
+    await vi.waitFor(() => expect(draft.getState().missingFolder).toBe('工作'))
+    const lost = fixture(async () => ({ ok: true }), 'ask', draft)
+    await lost.start('xm:7', 'teamwork')
+    expect(lost.calls).not.toHaveBeenCalled()
+    draft.dismissMissing()
+    expect(await lost.start('xm:7', 'teamwork')).toBeTruthy()
   })
 })

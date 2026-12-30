@@ -19,8 +19,10 @@ function suggestCoordinator(items: readonly TeamworkListItem[], providers: ChatS
   return [...ready].find((id) => !rejected.has(id)) ?? (rejected.has(homeId) ? '' : homeId)
 }
 
-export function useTeamworkCoordinator(chat: ChatSession, state: Pick<ChatSessionState, 'providerId' | 'providers' | 'catalog'>, items: readonly TeamworkListItem[] = noItems, enabled = true) {
-  const [chosen, choose] = useState<string>()
+export function useTeamworkCoordinator(chat: ChatSession, state: Pick<ChatSessionState, 'providerId' | 'providers' | 'catalog'>, items: readonly TeamworkListItem[] = noItems, enabled = true, kept?: { readonly id?: string }) {
+  const [picked, choose] = useState<string>()
+  // 分工页选的跟着没写完的那份走，切走再回来还是它。
+  const chosen = kept ? kept.id : picked
   const { providerId: homeId, providers, catalog } = state
   const recent = useMemo(() => enabled ? [...items].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)) : noItems, [enabled, items])
   const providerId = enabled ? chosen ?? suggestCoordinator(recent, providers, homeId) : homeId

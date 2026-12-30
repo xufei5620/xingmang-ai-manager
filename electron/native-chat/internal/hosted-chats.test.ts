@@ -408,6 +408,16 @@ describe('hosted chats', () => {
     expect(await port.inspectFolder(input)).toMatchObject({ ok: false })
   })
 
+  it('gives a folder kept from an earlier start a new id, unless it is gone or belongs to another login', async () => {
+    const f = fixture()
+    const port = f.chats.port('teamwork')
+    const { folderId } = take(await port.grantFolder({ lease: account, projectPath: f.project }))
+    expect(take(await port.inspectFolder({ lease: account, folderId })).projectPath).toBe(f.project)
+    expect(await port.grantFolder({ lease: account, projectPath: path.join(f.root, 'gone') })).toMatchObject({ ok: false })
+    await f.switchTo({ ...account, sessionRevision: 8 })
+    expect(await port.grantFolder({ lease: account, projectPath: f.project })).toMatchObject({ ok: false, error: { code: 'ACCOUNT_SWITCHED' } })
+  })
+
   it('shows a picked folder to nobody but the login that picked it', async () => {
     const f = fixture()
     const { folder } = take(await f.home.selectProjectFolder())

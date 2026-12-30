@@ -15,7 +15,7 @@ import { describeMissingProvider, resolveProviderLogo } from '../../chat/provide
 import { copyText } from '../../settings/billing/copy'
 import type { HostPageProps } from '../define'
 import { describeComposer } from './composer-state'
-import { TeamworkComposer } from './TeamworkComposer'
+import { noFilesHint, TeamworkComposer } from './TeamworkComposer'
 import { createTeamworkSession, type TeamworkSession } from './teamwork-session'
 import { findArtifactLocation, findRestorable, listRequests, toFileChange, toTeamwork } from './to-teamwork'
 
@@ -150,6 +150,7 @@ export function HostTeamwork({ accountScope, domains, signedIn, openedId, back, 
               sending={draft.sending}
               draftNotice={[draft.notice, draft.saveWarning].filter(Boolean).join(' ')}
               onTextChange={session.changeDraft}
+              onPasteFiles={() => showToast({ text: noFilesHint })}
               onSend={() => void session.sendFollowUp(teamworkId, draft.requestId)}
               onStop={stop}
             />}

@@ -11,6 +11,7 @@ import { createChatSession, emptyChatState } from '../host/chat/chat-session'
 import { unfinishedComposerProps } from '../host/chat/composer-props'
 import { toComposerProvider } from '../host/chat/provider-options'
 import { createFakeBridge, createFakeProvider } from '../host/fake-bridge'
+import type { TeamworkStartDraftKeeper, TeamworkStartDraftState } from '../host/pages/teamwork/start-draft'
 import { TeamworkStart } from '../host/pages/teamwork/TeamworkStart'
 import { AgentsPage } from '../pages/agents/AgentsPage'
 import { InstallBar } from '../pages/first-run/InstallBar'
@@ -90,8 +91,10 @@ describe.each([[1067, 622], [960, 560], [853, 498]])('minimum window at %i × %i
   it('keeps the install action beside the missing coordinator notice', async () => {
     const provider = toComposerProvider(createFakeProvider('dsh', { displayName: 'DeepSeek', availability: 'not-installed', models: [], permissionSupport: { supported: false } }))
     const chat = createChatSession({ chat: createFakeBridge().bridge.chat, createId: () => 'id', now: () => new Date(0), notify: noop })
+    const written: TeamworkStartDraftState = { text: '', folder: null, changes: {}, reading: false }
+    const draft = { getState: () => written, subscribe: () => noop } as Partial<TeamworkStartDraftKeeper> as TeamworkStartDraftKeeper
     await show(<TeamworkStart chat={chat} state={{ ...emptyChatState, catalog: 'ready', providers: [provider], providerId: provider.id }}
-      entrance={{ items: [], start: async () => undefined, open: noop }} back={{ label: '应用中心', shortcut: 'Alt ←', onBack: noop }} onOpenAgents={noop} />)
+      entrance={{ items: [], draft, start: async () => undefined, open: noop }} back={{ label: '应用中心', shortcut: 'Alt ←', onBack: noop }} onNotify={noop} onOpenAgents={noop} />)
     const text = await bounds(page.getByText('DeepSeek 未安装', { exact: true }))
     const action = await bounds(page.getByRole('button', { name: '去安装' }))
     const box = await bounds(page.locator('.composer'))

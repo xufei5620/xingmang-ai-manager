@@ -6,7 +6,7 @@ import { TeamworkComposer } from './TeamworkComposer'
 
 function render(change: Partial<TeamworkSnapshot>, text = ''): string {
   const snapshot = { coordinatorProviderId: 'claude', providers: [{ providerId: 'claude', displayName: 'Claude Code' }], ...change } as TeamworkSnapshot
-  return renderToStaticMarkup(<TeamworkComposer {...describeComposer(snapshot)} text={text} onTextChange={() => undefined} onSend={() => undefined} onStop={() => undefined} />)
+  return renderToStaticMarkup(<TeamworkComposer {...describeComposer(snapshot)} text={text} onTextChange={() => undefined} onPasteFiles={() => undefined} onSend={() => undefined} onStop={() => undefined} />)
 }
 
 describe('teamwork composer', () => {
