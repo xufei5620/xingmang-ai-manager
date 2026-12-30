@@ -2,8 +2,8 @@ import type { ChargeState } from '../types'
 
 export type BoardNodeKind = 'image' | 'text' | 'video' | 'audio' | 'group'
 
-/** `elsewhere`：在原来的素材文件夹里，硬盘接回来就有。`missing`：哪边都没找到。 */
-export type PictureProblem = 'elsewhere' | 'missing'
+/** `elsewhere`：在原来的素材文件夹里，硬盘接回来就有。`missing`：哪边都没找到。`unreadable`：暂时读不出。 */
+export type PictureProblem = 'elsewhere' | 'missing' | 'unreadable'
 
 export interface BoardNode {
   id: string

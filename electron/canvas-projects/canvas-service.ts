@@ -109,6 +109,10 @@ const retryable: ReadonlySet<CanvasErrorCode> = new Set(['READ_FAILED', 'WRITE_F
 /** 一张透明的图：这台电脑取不出视频封面时给界面垫着。 */
 const noCover = 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA='
 
+function isAssetLookupFailure(error: unknown): error is CanvasFailure {
+  return error instanceof CanvasFailure && (error.code === 'NOT_FOUND' || error.code === 'PICTURE_ELSEWHERE')
+}
+
 /** 文件名当图片名用，后面的 .png 不要。 */
 export function readPictureTitle(fileName: string): string {
   return fileName.replace(/\.(?:png|jpe?g|webp|gif|bmp|avif)$/i, '')
@@ -416,11 +420,14 @@ export function createCanvasService(options: CanvasServiceOptions) {
     try {
       return render(await library.read(account.folder, assetId), edge)
     } catch (error) {
-      // 不是图片，就看看是不是视频。两样都不是（文件不见了），清单上记着是哪一样就按哪一样说。
-      if (!(error instanceof CanvasFailure) || error.code !== 'NOT_FOUND') throw error
+      // 一块旧盘离线时，没查到图片也会报「在原来的文件夹」。视频可能就在另一块接着的旧盘上。
+      if (!isAssetLookupFailure(error)) throw error
       return renderVideoCover(account, assetId).catch(async (problem: unknown) => {
-        if (!(problem instanceof CanvasFailure) || problem.code !== 'NOT_FOUND') throw problem
+        if (!isAssetLookupFailure(problem)) throw problem
+        // 只有一路指向旧盘时，按对象索引说。两路都指向旧盘时再查清单，单凭编号分不出图片和视频。
+        if (error.code !== problem.code) throw error.code === 'PICTURE_ELSEWHERE' ? error : problem
         const known = await library.describe(account.folder, assetId).catch(() => null)
+        if (!known && error.code === 'PICTURE_ELSEWHERE') throw new CanvasFailure(error.code, canvasMessages.assetElsewhere)
         throw known?.kind === 'video' ? problem : error
       })
     }

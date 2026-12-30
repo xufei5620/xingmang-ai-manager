@@ -86,6 +86,8 @@ export interface CanvasBoardProps {
   onCancelNode(nodeId: string): void
   /** 只重做这一格，会再扣一次费。 */
   onRetryNode(nodeId: string): void
+  /** 只重新读取原来的素材，不触发生成。 */
+  onRetryPicture?(assetId: string): void
   onEditNodePrompt?(nodeId: string, linked: readonly string[]): void
   /** 只去查已经发出去的那一次，不再发。 */
   onCheckNode(nodeId: string): void
@@ -493,7 +495,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    if (!onBoard(event) || isTyping(event.target)) return
+    if (!onBoard(event) || isTyping(event.target) || event.target instanceof HTMLMediaElement) return
     const command = event.ctrlKey || event.metaKey
     const key = event.key.toLowerCase()
     const onControl = event.target instanceof HTMLButtonElement
@@ -534,6 +536,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
   }
 
   function onKeyUp(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.target instanceof HTMLMediaElement) return
     if (event.key === ' ' && spaceHeld) {
       setSpaceHeld(false)
       const id = event.target instanceof Element ? event.target.getAttribute('data-node') : null
@@ -752,6 +755,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
           onText={setText}
           onEditEnd={endEditing}
           onRetry={onRetryNode}
+          onRetryPicture={props.onRetryPicture}
           onEditPrompt={editPrompt}
           onCancel={props.onCancelNode}
           onCheck={onCheckNode}

@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef } from 'react'
 import { classNames } from '../../../ui/class-names'
 import { Button } from '../../../ui/controls'
 import { Icon, type IconName } from '../../../ui/Icon'
@@ -17,13 +17,14 @@ export interface BoardNodeHandlers {
   onText(id: string, text: string, height: number): void
   onEditEnd(): void
   onRetry(id: string): void
+  onRetryPicture?(assetId: string): void
   onEditPrompt(id: string): void
   onCancel(id: string): void
   onCheck(id: string): void
   blocked: boolean
 }
 
-function NodeState({ node, blocked, onRetry, onEditPrompt, onCheck, onCancel }: Pick<BoardNodeHandlers, 'blocked' | 'onRetry' | 'onEditPrompt' | 'onCheck' | 'onCancel'> & { node: BoardNode }) {
+function NodeState({ node, blocked, onRetry, onRetryPicture, onEditPrompt, onCheck, onCancel }: Pick<BoardNodeHandlers, 'blocked' | 'onRetry' | 'onRetryPicture' | 'onEditPrompt' | 'onCheck' | 'onCancel'> & { node: BoardNode }) {
   const once = useSubmitOnce()
   // 重试刚送出就能取消排队，只有重复点取消才拦。
   const cancelOnce = useSubmitOnce()
@@ -57,18 +58,17 @@ function NodeState({ node, blocked, onRetry, onEditPrompt, onCheck, onCancel }: 
   if (node.previewUrl || node.kind === 'audio' || node.state === 'planned') return null
   if (node.pictureProblem === 'elsewhere') return <span className="canvas-node-state problem"><b>{node.kind === 'video' ? '视频' : '图片'}在原来的素材文件夹里</b><small>那块硬盘接回来后自动显示</small></span>
   if (node.pictureProblem === 'missing') return <span className="canvas-node-state problem"><b>没有找到{node.kind === 'video' ? '这段视频' : '这张图片'}</b></span>
+  const { assetId } = node
+  if (assetId && node.pictureProblem === 'unreadable') {
+    return (
+      <span className="canvas-node-state problem" role="status">
+        <b>{node.kind === 'video' ? '视频' : '图片'}读取失败</b>
+        {onRetryPicture && <Button small data-board-control onClick={() => onRetryPicture(assetId)}>重新读取</Button>}
+      </span>
+    )
+  }
+  if (assetId) return <span className="canvas-node-state" role="status">正在读取{node.kind === 'video' ? '视频' : '图片'}</span>
   return <span className="canvas-node-state"><Icon name={nodeIcons[node.kind]} size={22} />{node.kind === 'video' ? '拖入视频' : '拖入图片，或在下方描述'}</span>
-}
-
-function VideoBody({ node }: { node: BoardNode }) {
-  const [playing, setPlaying] = useState(false)
-  if (playing && node.mediaUrl) return <VideoPlayer src={node.mediaUrl} onEnded={() => setPlaying(false)} />
-  return (
-    <>
-      {node.previewUrl && !node.state && <button type="button" className="canvas-play" aria-label={`播放${node.title}`} data-board-control onClick={() => setPlaying(true)}><Icon name="play" size={23} /></button>}
-      {node.durationLabel && <span className="canvas-duration">{node.durationLabel}</span>}
-    </>
-  )
 }
 
 interface TextBodyProps extends Pick<BoardNodeHandlers, 'onText' | 'onEditEnd'> {
@@ -137,7 +137,7 @@ export const BoardNodeView = memo(function BoardNodeView({ node, selected, tabSt
           ? <div className="canvas-node-group" />
           : (
             <Picture className="canvas-node-body" src={node.previewUrl}>
-              {node.kind === 'video' && <VideoBody node={node} />}
+              {node.kind === 'video' && node.previewUrl && !node.state && <VideoPlayer key={node.mediaUrl} board label={`播放${node.title}`} src={node.mediaUrl} durationLabel={node.durationLabel} />}
               {node.kind === 'audio' && (node.mediaUrl ? <audio src={node.mediaUrl} controls data-board-control /> : <span className="canvas-node-audio"><Icon name="music" size={20} />{node.durationLabel ?? '拖入声音'}</span>)}
               <NodeState node={node} {...recovery} />
             </Picture>
