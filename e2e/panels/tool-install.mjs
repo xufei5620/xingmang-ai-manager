@@ -46,6 +46,7 @@ async function installFakeHost({ platform, payments }) {
       ...(world.otherAccounts?.has(id) ? { source: null, usesAnotherAccount: true } : {}),
       needsRestart: false, modelId: id === 'codex' ? world.codexModel ?? null : null, locationLabel: null, canOpenLocation: false, canReinstall: false,
       canUninstall: id === 'codex' || id === 'deepseek-desktop' && agentStatus[id]?.kind === 'installed' && world.canUninstallDesktop === true,
+      ...(id === 'codex' && { uninstallTargetId: 'b'.repeat(64), locationLabel: '用户文件夹\\npm' }),
       ...(id === 'claude' && world.updateTarget),
     })),
   })
@@ -273,7 +274,7 @@ export default function register({ check, open, visit }) {
       await card.getByRole('button', { name: '管理 Codex' }).click()
       const details = page.getByRole('dialog', { name: 'Codex', exact: true })
       await details.getByRole('button', { name: '卸载', exact: true }).click()
-      await details.getByRole('group', { name: '卸载 Codex' }).getByRole('button', { name: '卸载', exact: true }).click()
+      await details.getByRole('group', { name: '卸载 Codex' }).getByRole('button', { name: '只卸载这一份', exact: true }).click()
       await page.keyboard.press('Escape')
     } else {
       const labels = { install: '安装', update: '更新', recheck: '重新检测' }
