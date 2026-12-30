@@ -1085,7 +1085,7 @@ export function HostApp(props: HostAppProps) {
                 openFeatures={openFeatures}
                 account={account}
                 restoring={hostState.phase === 'restoring'}
-                showBalance={narrow}
+                showBalance={narrow || insideApp}
                 themeChoice={hostState.themeChoice}
                 onThemeChange={chooseTheme}
                 onOpen={(target) => {
@@ -1106,7 +1106,7 @@ export function HostApp(props: HostAppProps) {
             </Popover>
           )}
           {panel === 'switch-account' && activeBridge && (
-            <Popover anchor={accountRef} width={328} label="切换账号" fromSidebar={insideApp ? 'collapsed' : 'expanded'} onClose={() => setPanel(null)}>
+            <Popover anchor={accountRef} width={328} label="切换账号" fromSidebar={readNarrow() || insideApp ? 'collapsed' : 'expanded'} onClose={() => setPanel(null)}>
               <HostAccountSwitcher
                 account={activeBridge.account}
                 avatars={domains && readyDomains.includes('avatars') ? domains.avatars : null}
