@@ -1,8 +1,10 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ensureManagedNpmLayout, type ManagedNpmLayoutOptions } from './managed-cli'
+import { replaceManagedNpmPrefixAtomically } from './cli-install-service'
+import { ensureManagedNpmLayout, prepareManagedNpmRecovery, type ManagedNpmLayoutOptions } from './managed-cli'
 import {
   managedCliRoot,
   managedNpmBinDirectory,
@@ -49,6 +51,28 @@ function layoutOptionsForThisPlatform(): ManagedNpmLayoutOptions {
     }
   }
   return { env: { ...process.env, HOME: root, XDG_DATA_HOME: '' }, platform: process.platform }
+}
+
+// Follow the installer's first move, so the crash fixtures carry the actual rollback
+// record and preserve the identity of the staged directory across the second move.
+async function interruptBeforePromotion(prefix: string, transaction: string, version = 'new'): Promise<string> {
+  const staged = path.join(transaction, 'staged-prefix')
+  fs.mkdirSync(staged, { recursive: true })
+  fs.writeFileSync(path.join(staged, 'version.txt'), version)
+  await prepareManagedNpmRecovery(transaction, prefix, staged)
+  fs.renameSync(prefix, path.join(transaction, 'previous-prefix'))
+  return staged
+}
+
+function linkedClaudeFiles(prefix: string) {
+  const pkg = path.join(prefix, 'node_modules', '@anthropic-ai', 'claude-code')
+  const bin = path.join(pkg, 'bin', 'claude.exe')
+  const native = path.join(pkg, 'node_modules', '@anthropic-ai', 'claude-code-win32-x64', 'claude')
+  fs.mkdirSync(path.dirname(bin), { recursive: true })
+  fs.mkdirSync(path.dirname(native), { recursive: true })
+  fs.writeFileSync(native, 'old executable')
+  fs.linkSync(native, bin)
+  return { bin, native }
 }
 
 describe('managed CLI paths', () => {
@@ -199,8 +223,7 @@ describe('managed CLI paths', () => {
     const layout = await ensureManagedNpmLayout(options)
     fs.writeFileSync(path.join(layout.prefix, 'version.txt'), 'old', 'utf8')
     const transaction = path.join(layout.cacheRoot, 'npm-transaction-crashed')
-    fs.mkdirSync(transaction)
-    fs.renameSync(layout.prefix, path.join(transaction, 'previous-prefix'))
+    await interruptBeforePromotion(layout.prefix, transaction)
 
     await ensureManagedNpmLayout(options)
 
@@ -220,10 +243,8 @@ describe('managed CLI paths', () => {
     const layout = await ensureManagedNpmLayout(options)
     fs.writeFileSync(path.join(layout.prefix, 'version.txt'), 'old', 'utf8')
     const transaction = path.join(layout.cacheRoot, 'npm-transaction-crashed')
-    fs.mkdirSync(transaction)
-    fs.renameSync(layout.prefix, path.join(transaction, 'previous-prefix'))
-    fs.mkdirSync(layout.prefix)
-    fs.writeFileSync(path.join(layout.prefix, 'version.txt'), 'new', 'utf8')
+    const staged = await interruptBeforePromotion(layout.prefix, transaction)
+    fs.renameSync(staged, layout.prefix)
 
     await ensureManagedNpmLayout(options)
 
@@ -250,6 +271,243 @@ describe('managed CLI paths', () => {
     await expect(ensureManagedNpmLayout(options)).rejects.toThrow('多个未完成的 npm 安装事务')
   })
 
+  it('hashes a linked Claude binary once per check and restores both names after interrupted promotion', async () => {
+    const options = layoutOptionsForThisPlatform()
+    const { prefix, cacheRoot } = await ensureManagedNpmLayout(options)
+    const { bin, native } = linkedClaudeFiles(prefix)
+    const original = fs.statSync(bin, { bigint: true })
+    const transaction = path.join(cacheRoot, 'npm-transaction-crash')
+    const open = vi.spyOn(fs.promises, 'open')
+    const binaryReads = () => open.mock.calls.filter(([file]) => ['claude', 'claude.exe'].includes(path.basename(String(file))))
+    try {
+      const staged = await interruptBeforePromotion(prefix, transaction)
+      expect(binaryReads()).toHaveLength(1)
+      open.mockClear()
+      fs.renameSync(staged, prefix)
+      await ensureManagedNpmLayout(options)
+      expect(binaryReads()).toHaveLength(1)
+    } finally {
+      open.mockRestore()
+    }
+    expect(fs.existsSync(transaction)).toBe(false)
+    for (const file of [bin, native]) {
+      expect(fs.statSync(file, { bigint: true })).toMatchObject({ ino: original.ino, nlink: 2n })
+      expect(fs.readFileSync(file, 'utf8')).toBe('old executable')
+    }
+  })
+
+  it('does not read a linked file or move the old prefix unless all names are inside it', async () => {
+    const { prefix, cacheRoot } = await ensureManagedNpmLayout(layoutOptionsForThisPlatform())
+    const { bin, native } = linkedClaudeFiles(prefix)
+    fs.linkSync(bin, path.join(cacheRoot, 'outside'))
+    const transaction = path.join(cacheRoot, 'npm-transaction-external')
+    const open = vi.spyOn(fs.promises, 'open')
+    try {
+      await expect(interruptBeforePromotion(prefix, transaction)).rejects.toThrow('无法核对')
+      expect(open.mock.calls.some(([file]) => file === bin || file === native)).toBe(false)
+    } finally {
+      open.mockRestore()
+    }
+    expect(fs.existsSync(path.join(transaction, 'prefix-recovery'))).toBe(false)
+    expect(fs.readFileSync(bin, 'utf8')).toBe('old executable')
+  })
+
+  it('checks every chunk of linked files and every name in separate groups with random inputs', async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 2, max: 5 }), fc.integer({ min: 1, max: 256 }), async (count, tail) => {
+      const options = layoutOptionsForThisPlatform()
+      const { prefix, cacheRoot } = await ensureManagedNpmLayout(options)
+      const transaction = path.join(cacheRoot, 'npm-transaction-groups')
+      const bytes = Buffer.alloc(1024 * 1024 + tail)
+      for (const name of ['a', 'b']) {
+        const file = path.join(prefix, name)
+        fs.writeFileSync(file, bytes)
+        for (let i = 1; i < count; i++) fs.linkSync(file, file + i)
+      }
+      const staged = await interruptBeforePromotion(prefix, transaction)
+      fs.renameSync(staged, prefix)
+      const previous = path.join(transaction, 'previous-prefix')
+      const first = path.join(previous, 'a1')
+      const second = path.join(previous, 'b1')
+      bytes[bytes.length - 1] = 1
+      fs.writeFileSync(first, bytes)
+      await expect(ensureManagedNpmLayout(options)).rejects.toThrow('备份完整')
+      bytes[bytes.length - 1] = 0
+      fs.writeFileSync(first, bytes)
+      // Same names, contents and link counts, but a different pairing.
+      fs.unlinkSync(first)
+      fs.unlinkSync(second)
+      fs.linkSync(path.join(previous, 'b'), first)
+      fs.linkSync(path.join(previous, 'a'), second)
+      await expect(ensureManagedNpmLayout(options)).rejects.toThrow('备份完整')
+      expect(fs.readFileSync(path.join(prefix, 'version.txt'), 'utf8')).toBe('new')
+    }), { numRuns: 8 })
+  })
+
+  it.each(['edited', 'split into identical copies', 'linked outside'])(
+    'keeps both versions when a linked Claude backup is %s', async damage => {
+      const options = layoutOptionsForThisPlatform()
+      const { prefix, cacheRoot } = await ensureManagedNpmLayout(options)
+      const { bin } = linkedClaudeFiles(prefix)
+      const transaction = path.join(cacheRoot, 'npm-transaction-changed')
+      const staged = await interruptBeforePromotion(prefix, transaction)
+      fs.renameSync(staged, prefix)
+      const backup = path.join(transaction, 'previous-prefix', path.relative(prefix, bin))
+      if (damage === 'edited') fs.writeFileSync(backup, 'bad executable')
+      if (damage === 'split into identical copies') {
+        fs.unlinkSync(backup)
+        fs.writeFileSync(backup, 'old executable')
+      }
+      if (damage === 'linked outside') fs.linkSync(backup, path.join(cacheRoot, 'outside'))
+      await expect(ensureManagedNpmLayout(options)).rejects.toThrow(/无法确认|无法核对/)
+      expect(fs.readFileSync(path.join(prefix, 'version.txt'), 'utf8')).toBe('new')
+      expect(fs.existsSync(backup)).toBe(true)
+    },
+  )
+
+  it('keeps a verified update when its previous prefix cannot be retired', async () => {
+    const options = layoutOptionsForThisPlatform()
+    const layout = await ensureManagedNpmLayout(options)
+    const transaction = path.join(layout.cacheRoot, 'npm-transaction-Ab12Cd')
+    const staged = path.join(transaction, 'staged-prefix')
+    fs.mkdirSync(staged, { recursive: true })
+    fs.writeFileSync(path.join(layout.prefix, 'version.txt'), 'old')
+    fs.writeFileSync(path.join(staged, 'version.txt'), 'new')
+    const result = await replaceManagedNpmPrefixAtomically(layout.prefix, staged, transaction, async () => {}, {
+      async rename(from, to) {
+        if (path.basename(to) === 'superseded-prefix') throw new Error('unavailable')
+        await fs.promises.rename(from, to)
+      },
+    })
+    expect(result.backupRetired).toBe(false)
+    expect(fs.readFileSync(path.join(transaction, 'previous-prefix', 'version.txt'), 'utf8')).toBe('old')
+    await ensureManagedNpmLayout(options)
+    await ensureManagedNpmLayout(options)
+    expect(fs.readFileSync(path.join(layout.prefix, 'version.txt'), 'utf8')).toBe('new')
+  })
+
+  it('does not replace an installation with a leftover lacking a rollback record', async () => {
+    const options = layoutOptionsForThisPlatform()
+    const layout = await ensureManagedNpmLayout(options)
+    const previous = path.join(layout.cacheRoot, 'npm-transaction-Ab12Cd', 'previous-prefix')
+    fs.mkdirSync(previous, { recursive: true })
+    fs.writeFileSync(path.join(previous, 'partial.txt'), 'leftover')
+    fs.writeFileSync(path.join(layout.prefix, 'other-tool.txt'), 'current')
+    await ensureManagedNpmLayout(options)
+    expect(fs.readFileSync(path.join(layout.prefix, 'other-tool.txt'), 'utf8')).toBe('current')
+    expect(fs.readFileSync(path.join(previous, 'partial.txt'), 'utf8')).toBe('leftover')
+  })
+
+  it('rolls back instead of returning success when neither retirement nor recording success works', async () => {
+    const options = layoutOptionsForThisPlatform()
+    const layout = await ensureManagedNpmLayout(options)
+    const transaction = path.join(layout.cacheRoot, 'npm-transaction-Ab12Cd')
+    const staged = path.join(transaction, 'staged-prefix')
+    fs.mkdirSync(staged, { recursive: true })
+    fs.writeFileSync(path.join(layout.prefix, 'version.txt'), 'old')
+    fs.writeFileSync(path.join(staged, 'version.txt'), 'new')
+    await expect(replaceManagedNpmPrefixAtomically(layout.prefix, staged, transaction, async () => {}, {
+      async rename(from, to) {
+        if (path.basename(to) === 'superseded-prefix') {
+          const file = path.join(transaction, 'prefix-recovery')
+          fs.unlinkSync(file)
+          fs.mkdirSync(file)
+          throw new Error('unavailable')
+        }
+        await fs.promises.rename(from, to)
+      },
+    })).rejects.toThrow('恢复记录')
+    expect(fs.readFileSync(path.join(layout.prefix, 'version.txt'), 'utf8')).toBe('old')
+    expect(fs.readFileSync(path.join(transaction, 'rejected-prefix', 'version.txt'), 'utf8')).toBe('new')
+  })
+
+  it('does not restore a damaged prefix even during the original installation', async () => {
+    const options = layoutOptionsForThisPlatform()
+    const layout = await ensureManagedNpmLayout(options)
+    const transaction = path.join(layout.cacheRoot, 'npm-transaction-Ab12Cd')
+    const staged = path.join(transaction, 'staged-prefix')
+    const previous = path.join(transaction, 'previous-prefix')
+    fs.mkdirSync(staged, { recursive: true })
+    fs.writeFileSync(path.join(layout.prefix, 'version.txt'), 'old')
+    fs.writeFileSync(path.join(layout.prefix, 'other-tool.txt'), 'keep')
+    fs.writeFileSync(path.join(staged, 'version.txt'), 'new')
+    await expect(replaceManagedNpmPrefixAtomically(layout.prefix, staged, transaction, async () => {
+      fs.unlinkSync(path.join(previous, 'version.txt'))
+      throw new Error('verification failed')
+    })).rejects.toMatchObject({ preserveTransaction: true })
+    await expect(ensureManagedNpmLayout(options)).rejects.toThrow('备份完整')
+    expect(fs.readFileSync(path.join(layout.prefix, 'version.txt'), 'utf8')).toBe('new')
+    expect(fs.readFileSync(path.join(previous, 'other-tool.txt'), 'utf8')).toBe('keep')
+  })
+
+  it.each(['missing file', 'same size edit', 'empty directory', 'bad record', 'foreign prefix'])(
+    'preserves both copies when rollback cannot be verified: %s', async damage => {
+      const options = layoutOptionsForThisPlatform()
+      const layout = await ensureManagedNpmLayout(options)
+      const transaction = path.join(layout.cacheRoot, 'npm-transaction-Ab12Cd')
+      const previous = path.join(transaction, 'previous-prefix')
+      fs.mkdirSync(path.join(layout.prefix, 'other-tool'))
+      fs.writeFileSync(path.join(layout.prefix, 'other-tool', 'cli.js'), 'abc')
+      fs.writeFileSync(path.join(layout.prefix, 'version.txt'), 'old')
+      const staged = await interruptBeforePromotion(layout.prefix, transaction)
+      fs.renameSync(staged, layout.prefix)
+      const file = path.join(previous, 'other-tool', 'cli.js')
+      if (damage === 'missing file') fs.unlinkSync(file)
+      if (damage === 'same size edit') fs.writeFileSync(file, 'xyz')
+      if (damage === 'empty directory') {
+        fs.unlinkSync(file)
+        fs.rmdirSync(path.dirname(file))
+        fs.unlinkSync(path.join(previous, 'version.txt'))
+      }
+      if (damage === 'bad record') fs.writeFileSync(path.join(transaction, 'prefix-recovery'), '{')
+      if (damage === 'foreign prefix') {
+        fs.renameSync(layout.prefix, staged)
+        fs.mkdirSync(layout.prefix)
+        fs.writeFileSync(path.join(layout.prefix, 'version.txt'), 'foreign')
+      }
+
+      await expect(ensureManagedNpmLayout(options)).rejects.toThrow('备份完整')
+      expect(fs.readFileSync(path.join(layout.prefix, 'version.txt'), 'utf8')).toBe(damage === 'foreign prefix' ? 'foreign' : 'new')
+      expect(fs.existsSync(previous)).toBe(true)
+      expect(fs.existsSync(path.join(transaction, 'interrupted-prefix'))).toBe(false)
+    },
+  )
+
+  it('only restores a shared prefix with the original bytes of every other tool', async () => {
+    await fc.assert(fc.asyncProperty(fc.uint8Array({ minLength: 1, maxLength: 256 }), fc.nat(), async (bytes, position) => {
+      const options = layoutOptionsForThisPlatform()
+      const layout = await ensureManagedNpmLayout(options)
+      const transaction = path.join(layout.cacheRoot, 'npm-transaction-Ab12Cd')
+      const other = path.join('node_modules', 'other', 'cli')
+      fs.mkdirSync(path.dirname(path.join(layout.prefix, other)), { recursive: true })
+      fs.writeFileSync(path.join(layout.prefix, other), bytes)
+      const staged = await interruptBeforePromotion(layout.prefix, transaction)
+      fs.renameSync(staged, layout.prefix)
+      const backup = path.join(transaction, 'previous-prefix', other)
+      const changed = Buffer.from(bytes)
+      changed[position % changed.length] ^= 1
+      fs.writeFileSync(backup, changed)
+      await expect(ensureManagedNpmLayout(options)).rejects.toThrow('备份完整')
+      expect(fs.readFileSync(path.join(layout.prefix, 'version.txt'), 'utf8')).toBe('new')
+
+      fs.writeFileSync(backup, bytes)
+      await ensureManagedNpmLayout(options)
+      expect(fs.readFileSync(path.join(layout.prefix, other))).toEqual(Buffer.from(bytes))
+    }), { numRuns: 12 })
+  })
+
+  it('does not create a fresh prefix when the only backup is incomplete', async () => {
+    const options = layoutOptionsForThisPlatform()
+    const layout = await ensureManagedNpmLayout(options)
+    const transaction = path.join(layout.cacheRoot, 'npm-transaction-Ab12Cd')
+    fs.writeFileSync(path.join(layout.prefix, 'version.txt'), 'old')
+    await interruptBeforePromotion(layout.prefix, transaction)
+    fs.unlinkSync(path.join(transaction, 'previous-prefix', 'version.txt'))
+
+    await expect(ensureManagedNpmLayout(options)).rejects.toThrow('备份完整')
+    expect(fs.existsSync(layout.prefix)).toBe(false)
+    expect(fs.existsSync(path.join(transaction, 'previous-prefix'))).toBe(true)
+  })
+
   it('keeps a verified update when only its superseded copy was left behind', async () => {
     const options = layoutOptionsForThisPlatform()
     const layout = await ensureManagedNpmLayout(options)
@@ -274,10 +532,8 @@ describe('managed CLI paths', () => {
     fs.writeFileSync(path.join(verified, 'superseded-prefix', 'version.txt'), 'v1', 'utf8')
     fs.writeFileSync(path.join(layout.prefix, 'version.txt'), 'v2', 'utf8')
     const unverified = path.join(layout.cacheRoot, 'npm-transaction-Ef34Gh')
-    fs.mkdirSync(unverified)
-    fs.renameSync(layout.prefix, path.join(unverified, 'previous-prefix'))
-    fs.mkdirSync(layout.prefix)
-    fs.writeFileSync(path.join(layout.prefix, 'version.txt'), 'v3', 'utf8')
+    const staged = await interruptBeforePromotion(layout.prefix, unverified, 'v3')
+    fs.renameSync(staged, layout.prefix)
 
     await ensureManagedNpmLayout(options)
 
@@ -291,12 +547,10 @@ describe('managed CLI paths', () => {
     const layout = await ensureManagedNpmLayout(options)
     fs.writeFileSync(path.join(layout.prefix, 'version.txt'), 'old', 'utf8')
     const transaction = path.join(layout.cacheRoot, 'npm-transaction-Ab12Cd')
-    fs.mkdirSync(transaction)
-    fs.renameSync(layout.prefix, path.join(transaction, 'previous-prefix'))
+    const staged = await interruptBeforePromotion(layout.prefix, transaction)
     // The earlier recovery moved the unverified prefix aside and then stopped before
     // putting the previous one back, so no prefix is left at all.
-    fs.mkdirSync(path.join(transaction, 'interrupted-prefix'))
-    fs.writeFileSync(path.join(transaction, 'interrupted-prefix', 'version.txt'), 'new', 'utf8')
+    fs.renameSync(staged, path.join(transaction, 'interrupted-prefix'))
 
     await ensureManagedNpmLayout(options)
 

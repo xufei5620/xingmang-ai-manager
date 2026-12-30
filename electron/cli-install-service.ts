@@ -70,7 +70,7 @@ import {
   resolveDarwinGrokCanonicalSelection,
   runDarwinGrokPostInstallTransaction,
 } from './macos-grok'
-import { ensureManagedNpmLayout, type ManagedNpmLayout } from './managed-cli'
+import { ensureManagedNpmLayout, managedNpmDirectoryId, prepareManagedNpmRecovery, type ManagedNpmLayout } from './managed-cli'
 import { managedNpmCacheRoot } from './managed-cli-paths'
 import { isRegisteredTrustedManagedWindowsPath } from './managed-path-trust'
 import { officialRegistryUnreachableMarker } from './network-failure'
@@ -101,7 +101,7 @@ import { withSystemCertificateTrust } from './system-certificate-trust'
 import type { NetworkRegion, NpmPackageReleaseMetadata, RendererMessageTarget, ToolStatus } from './system-service'
 import { buildDarwinTrustedVerificationRunner, type ServiceContext } from './system-service-context'
 import type { CliInstallation, CliInstallDisplaySource } from './tool-installation'
-import { assertPlainDirectory, trustedInstallerCacheRoot } from './trusted-temp'
+import { trustedInstallerCacheRoot } from './trusted-temp'
 import { uiPageNames } from './ui-page-names'
 import { isExactCliVersion } from './versions'
 import type { CliTerminalAccessTarget } from './windows-cli-shell-access'
@@ -662,9 +662,7 @@ interface ManagedNpmWorkbenchGuard {
 
 function managedDirectoryIdentity(directory: string): string {
   try {
-    assertPlainDirectory(directory, process.platform)
-    const stats = fs.lstatSync(directory, { bigint: true })
-    return [stats.dev, stats.ino, stats.birthtimeNs].join(':')
+    return managedNpmDirectoryId(directory)
   } catch {
     throw new WorkbenchInstallStopped('无法核对安装目录，请重新检测。')
   }
@@ -683,10 +681,7 @@ function assertManagedDestinationFree(directory: string): void {
 }
 
 export interface ManagedNpmReplaceResult {
-  /**
-   * 检查通过后，旧版那份是否已改名成 superseded-prefix。false 时它还叫 previous-prefix：
-   * 收尾删除没做完的话，下次安装开头的恢复仍会把它当成「更新没做完」退回去，和以前一样。
-   */
+  /** false 表示新版已通过检查，但旧目录仍被占用，调用方必须完整保留事务。 */
   backupRetired: boolean
 }
 
@@ -698,12 +693,8 @@ function isTransientManagedNpmRenameError(error: unknown): boolean {
 }
 
 /**
- * 新版检查通过以后，previous-prefix 就不该再是「断了要退回的那份」。下次装、更新、卸载开头的
- * 恢复（managed-cli.ts）只认这个名字：「完成」之后、临时文件夹删完之前退出、关机、崩掉，或者
- * 删到一半失败，以前都会被它当成更新没做完，把检查过的新版换回旧版，删了一半的话换回来的
- * 还是残缺的旧版。同一个目录里改名一步完成，所以不另写记号文件：删到一半时记号可能先没了、
- * 备份还在。安全软件正攥着里面的文件时照 safe-local-data.ts 的规矩重试几次；还不行就留着
- * 原名，和以前一样，不影响经典安装报完成。工作台在这里交回授权，退役失败就仍按未提交处理。
+ * 先改名再允许递归清理，清理中途停下也不会留下可供恢复的残缺备份。改名仍受阻时，
+ * 经典安装另存提交结果再报完成。工作台在这里交回授权，改名失败仍按未提交处理。
  */
 async function retireVerifiedManagedNpmBackup(
   backup: string,
@@ -770,13 +761,17 @@ export async function replaceManagedNpmPrefixAtomically(
     assertManagedDestinationFree(superseded)
     workbench.assertCurrent()
   }
-  if (workbench) {
+  function assertBeforeSwap() {
+    if (!workbench) return
     assertManagedDirectory(transaction, workbench.transaction)
     assertManagedDirectory(active, workbench.original)
     assertManagedDirectory(staged, workbench.staged)
     assertManagedDestinationFree(backup)
     workbench.assertCurrent()
   }
+  assertBeforeSwap()
+  const recovery = await prepareManagedNpmRecovery(transaction, active, staged, assertBeforeSwap)
+  assertBeforeSwap()
   await operations.rename(active, backup)
   let promoted = false
   let committed = false
@@ -802,10 +797,14 @@ export async function replaceManagedNpmPrefixAtomically(
       })
       return { backupRetired }
     }
+    const backupRetired = await retireVerifiedManagedNpmBackup(backup, superseded, operations)
+    if (!backupRetired) await recovery?.commit()
+    return { backupRetired }
   } catch (error) {
     if (committed) throw error
     let rollbackError: unknown = null
     try {
+      await recovery?.checkRollback(!workbench && promoted ? active : undefined)
       if (workbench) {
         assertManagedDirectory(transaction, workbench.transaction)
         try {
@@ -848,9 +847,6 @@ export async function replaceManagedNpmPrefixAtomically(
       )
     }
     throw error
-  }
-  return {
-    backupRetired: await retireVerifiedManagedNpmBackup(backup, superseded, operations),
   }
 }
 
@@ -2217,11 +2213,12 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
           throw new Error(occupied, { cause: error })
         }
         if (!promotion.backupRetired) {
+          preserveManagedNpmTransaction = true
           runtimeLog?.log(
             'warn',
             'install',
             'cli.install.backup-retire-failed',
-            `${definition.name} 新版已检查通过，但旧版那份没能标成已换下；临时文件夹删完之前退出的话，下次装工具时会被退回旧版`,
+            `${definition.name} 新版已检查通过，旧目录暂时无法清理，已保留备份供稍后清理`,
             { provider },
           )
         }
