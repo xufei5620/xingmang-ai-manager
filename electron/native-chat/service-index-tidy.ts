@@ -24,7 +24,7 @@ function newestThatFit(turns: readonly ChatSkillTurn[], room: number): { readonl
   return { kept: turns.slice(from), size }
 }
 
-function fingerprint(requestId: string): string {
+export function requestFingerprint(requestId: string): string {
   return createHash('sha256').update(requestId).digest('hex').slice(0, fingerprintLength)
 }
 
@@ -32,14 +32,18 @@ function fingerprint(requestId: string): string {
  * have saved the first turn even if its acknowledgement never reached us.
  * Keep its number retired too, without treating it as an accepted receipt. */
 export function inheritedRequests(item: IndexedConversation): string {
-  return (item.retiredRequests + item.receipts.filter(r => r.status !== 'pending').map(r => fingerprint(r.requestId)).join(''))
+  return (item.retiredRequests + item.receipts.filter(r => r.status !== 'pending').map(r => requestFingerprint(r.requestId)).join(''))
     .slice(-recentReceipts * fingerprintLength)
 }
 
 /** This number was accepted long ago. All that is left to say is that it must not be sent again. */
 export function isRetired(item: IndexedConversation, requestId: string): boolean {
+  return hasRetiredFingerprint(item, requestFingerprint(requestId))
+}
+
+export function hasRetiredFingerprint(item: IndexedConversation, wanted: string): boolean {
+  if (wanted.length !== fingerprintLength) return false
   const { retiredRequests } = item
-  const wanted = fingerprint(requestId)
   for (let at = retiredRequests.indexOf(wanted); at >= 0; at = retiredRequests.indexOf(wanted, at + 1)) {
     if (at % fingerprintLength === 0) return true
   }
@@ -83,7 +87,7 @@ export function tidyNativeChatIndex(index: NativeChatIndex): void {
       const retired: string[] = []
       item.receipts = item.receipts.filter(receipt => {
         if (receipt.status !== 'accepted' || receipt.turnId === item.activeTurnId || spare-- <= 0) return true
-        retired.push(fingerprint(receipt.requestId))
+        retired.push(requestFingerprint(receipt.requestId))
         return false
       })
       item.retiredRequests += retired.join('')
