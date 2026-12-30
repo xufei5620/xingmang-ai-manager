@@ -6,7 +6,7 @@
 
 > **OpenCode 2026-12-06 下架**（yoyo「整个下架」）：首页、检查页、配置弹窗都不再有它，星芒不检测、不安装、不打开、不替它换线路换密钥，已经装着的和它的配置不卸不删。下文里讲 OpenCode 的部分留作历史，代码还在（`ExternalToolId` 里留着它读老数据，入口由 `isActiveExternalToolId` 拒掉），只是走不到。
 
-首页「工具」区按厂商把 **WorkBuddy、Claude Desktop** 和命令行工具、Codex 桌面端排在同一组卡片里（`src/renderer-v2/features/tools/Home.tsx`）。卡片主按钮按实际状态显示「安装 → 确认连接 → 打开」（WorkBuddy 没装时说明写「装好 WorkBuddy 后，星芒会自动连上当前账号」、按钮是「重新检测」，星芒不给下载也不给安装指南；Windows 上 OpenCode 一键装不了的是「前往官网下载」），安装期间显示进度，检测失败显示「重新检测」。已安装的卡片在「…」菜单里留着「配置…」（主按钮已是「确认连接」时换成「打开」）。Codex 卡片「…」菜单里的「换用别家模型…」是原来的非 GPT 模型入口。
+首页「工具」区按厂商把 **WorkBuddy、Claude Desktop** 和命令行工具、Codex 桌面端排在同一组卡片里（`src/renderer-v2/features/tools/Home.tsx`）。卡片主按钮按实际状态显示「安装 → 确认连接 → 打开」（WorkBuddy 没装时说明写「装好 WorkBuddy 后，星芒会自动连上当前账号」、按钮是「重新检测」，星芒不给下载也不给安装指南；Windows 上 OpenCode 一键装不了的是「前往官网下载」），安装期间显示进度，检测失败显示「重新检测」。已安装的卡片在「…」菜单里留着「配置…」（主按钮已是「确认连接」时换成「打开」）。Codex 卡片「…」菜单里的「切换模型服务…」是原来的非 GPT 模型入口。
 
 首次使用未安装的客户端时，先点击「安装」；安装完成并重新检测后，再从同一张卡片点击「确认连接」打开配置弹窗。保存配置会刷新工具状态；完成后回到卡片点击「打开」。已有其他来源配置的客户端保留可打开状态，要连接星芒就用「…」菜单里的「配置…」。
 
@@ -18,7 +18,7 @@ WorkBuddy 另有三处不同（2026-11-18，产品负责人回「改」）：一
 
 1. 选择密钥来源：已有工具当前站点的星芒密钥、已登录账号中的启用密钥，或“自己填写星芒密钥”。
 2. 点击“检测模型”，从该 Key 返回的列表中选择模型。改变密钥来源后需要重新检测。
-3. OpenCode 还需选择“模型类型”（界面上写「Codex / GPT 系列模型」即 Responses，「其他模型」即 Chat Completions），默认为 Responses。WorkBuddy 使用 Chat Completions；Claude Desktop 应选择支持 Anthropic Messages 的 Claude 模型。
+3. WorkBuddy 使用 Chat Completions；Claude Desktop 应选择支持 Anthropic Messages 的 Claude 模型。
 4. 点击“保存配置”。结果显示本地配置路径、备份数量和后续操作；Claude Desktop 保存后需完全退出并重新打开客户端。取消未保存的修改不会写入客户端配置。
 
 已有完整 Key 由主进程读取，不随配置摘要或操作结果返回界面；手动填写的 Key 经保存请求交给主进程。保存前重新查询模型权限，并在网络请求后、提交前检查账号和站点是否变化。写入地址固定来自当前账号站点，界面不能指定其他服务地址。
@@ -35,7 +35,7 @@ Claude Desktop 的“已配好”依据当前生效的本地第三方推理配�
 | --- | --- | --- | --- |
 | 腾讯 WorkBuddy | v2 弹窗、用户级 `.workbuddy/models.json` 增量事务写入 | 已安装桌面版 5.5.6 源码确认路径、数组/对象兼容及字段；历史 lite-wb 2.151.0 通过本地 mock 流式与 Read 工具回传 | 修正配置后的桌面模型加载、客户端自身发出的生产推理请求、其他版本 |
 | Claude Desktop | v2 弹窗、开发模式与本地 configLibrary 配置、系统策略冲突检测 | 2.2553.1.0 安装包源码与官方文档核实本地保存契约；验证结果见下文 | 客户端自身发出的生产推理与工具调用、macOS 原生窗口 |
-| OpenCode | v2 弹窗、JSON/JSONC 优先级合并、SDK 选择和默认模型 | 真实 CLI 1.18.31、本地 mock 的两种协议流式响应及工具回传 | 客户端自身发出的生产上游请求、OpenCode 桌面 UI、其他版本 |
+| OpenCode（已下架） | v2 弹窗、JSON/JSONC 优先级合并、SDK 选择和默认模型 | 真实 CLI 1.18.31、本地 mock 的两种协议流式响应及工具回传 | 客户端自身发出的生产上游请求、OpenCode 桌面 UI、其他版本 |
 
 “检测到模型”和“配置已保存”分别证明权限列表可读、配置操作完成，不等于真实模型调用已经验证。
 
@@ -61,7 +61,7 @@ Claude Desktop 为什么不查清单：它每次启动、每次点「Check again
 
 2026-10-13 起，Windows 上 WorkBuddy 改成客户自己到腾讯官网下载安装，星芒只管识别和写配置。2026-11-18 起两个平台都不再给下载：官网那颗按钮下到的多是海外版「WorkBuddy AI」，星芒原来不认，客户装好了首页还说没装。现在两个版本都认：国内版是卸载记录 `BFD312E9…`、`WorkBuddy.exe`，Mac 上 `WorkBuddy.app`（`com.tencent.workbuddy.mac`）；海外版是卸载记录 `C02C88CB-5DAE-4330-AEC1-572CFD048A59`、`WorkBuddyAI.exe`，Mac 上 `WorkBuddy AI.app`（`com.workbuddy.workbuddy-ai`）。两个版本签名主体相同（Windows 腾讯 Authenticode，Mac 团队 `FN2V63AD2J`），签名核对一处没放宽；识别跟谁装的、装在哪个盘无关。首页那一行说明「装好 WorkBuddy 后，星芒会自动连上当前账号」，按钮「重新检测」；没装时回到星芒窗口也会单独看一眼 WorkBuddy（`external-clients:scan` 带 `{ only: 'workbuddy' }`，没加通道；两次之间至少隔 2 分钟，只查这一家、复用已核过的签名，检测失败的那次不改首页）。安装记录在、程序没认的（指向联接、程序不在了），原因进运行日志 `external-client.candidate-rejected`，按主目录脱敏。旧版本留下的开机快照里那条 `https://www.workbuddy.ai/` 照常读、读出来丢掉，升级后第一次打开不会空着。原来的 winget 安装与固定 5.5.6 腾讯安装包兜底（`workbuddy-installer.ts`，两枚 SHA-256）一并删除；那段历史见 `docs/archive/IMPLEMENTATION-PROGRESS-2026-09-17.md`。其他客户端的 winget 网络失败仍显示中文原因和错误码。
 
-2026-09-19 本机只读识别的 Claude 商店版为 2.2553.1.0（9 月 17 日为 2.110.1.0），AUMID 为 `Claude_pzs8sxrjxfjjc!Claude`；本工具此次没有安装或更新 Claude。OpenCode 桌面端仍未安装，也没有在 macOS 上执行安装或启动验收。一键安装路径和启动动作由主进程处理，渲染层不传入任意命令或可执行路径。实际安装包来源、hash、签名证据及读取限制见 [官方安装来源记录](../artifacts/external-client-install-sources.md)。
+2026-09-19 本机只读识别的 Claude 商店版为 2.2553.1.0（9 月 17 日为 2.110.1.0），AUMID 为 `Claude_pzs8sxrjxfjjc!Claude`；本工具此次没有安装或更新 Claude。OpenCode 桌面端仍未安装，也没有在 macOS 上执行安装或启动验收。一键安装路径和启动动作由主进程处理，渲染层不传入任意命令或可执行路径。实际安装包来源、hash、签名证据及读取限制见 官方安装来源记录（当时存在本机，没入库）。
 
 ## 腾讯 WorkBuddy
 
@@ -93,9 +93,9 @@ Claude Desktop 为什么不查清单：它每次启动、每次点「Check again
 
 2026-09-17，官方 `@tencent-ai/codebuddy-code@2.151.0` 包内的 WorkBuddy lite 运行时 `codebuddy-lite-wb.mjs`，在隔离用户目录与临时工作区实际读取当时写入器生成的 `.codebuddy/models.json`。新建模型与保留已有 `vendor: Anthropic` 的合并场景均使用 Chat Completions SSE，完成 Read 工具执行、文件内容回传和最终流式回答，退出码均为 0。该历史结果只验收这个 lite 运行时，不能证明 WorkBuddy 桌面版加载了同一路径。
 
-配置中的合成 Key 仅用于 localhost mock，外网连接与辅助子进程均被拦截。该版本在 `supportsToolCall` 缺省时保留工具功能，保留 Anthropic vendor 也没有改变模型 URL 所决定的 Chat Completions 协议。详见 [WorkBuddy 历史运行时报告及纠正](../artifacts/workbuddy-client-audit-report.md)。当时没有启动 WorkBuddy 桌面窗口，也没有验收星芒生产模型。
+配置中的合成 Key 仅用于 localhost mock，外网连接与辅助子进程均被拦截。该版本在 `supportsToolCall` 缺省时保留工具功能，保留 Anthropic vendor 也没有改变模型 URL 所决定的 Chat Completions 协议。详见 WorkBuddy 历史运行时报告及纠正（当时存在本机，没入库）。当时没有启动 WorkBuddy 桌面窗口，也没有验收星芒生产模型。
 
-2026-09-18 已从实际安装的桌面版 5.5.6 `app.asar` 核实路径、模型字段、保存和刷新行为，证据见 [桌面配置契约](../artifacts/workbuddy-model-contract-2026-09-18/report.md)。这次源码核实同样不代表真实模型调用已经通过。
+2026-09-18 已从实际安装的桌面版 5.5.6 `app.asar` 核实路径、模型字段、保存和刷新行为，证据见 桌面配置契约（当时存在本机，没入库）。这次源码核实同样不代表真实模型调用已经通过。
 
 ## Claude Desktop
 
@@ -154,7 +154,7 @@ Claude Desktop 为什么不查清单：它每次启动、每次点「Check again
 
 官方依据：[3P 概述](https://claude.com/docs/third-party/claude-desktop/overview)、[gateway](https://claude.com/docs/third-party/claude-desktop/gateway)、[配置键](https://claude.com/docs/third-party/claude-desktop/configuration)、[Windows 策略优先级](https://claude.com/docs/third-party/claude-desktop/mdm)、[应用内配置](https://claude.com/docs/third-party/claude-desktop/in-app-configuration)。
 
-## OpenCode
+## OpenCode（已下架，留作历史）
 
 默认全局目录为 `~/.config/opencode`；Windows 为 `%USERPROFILE%\.config\opencode`。本机设置了有效的绝对路径 `XDG_CONFIG_HOME` 时，使用其下的 `opencode` 目录。OpenCode CLI 和桌面端使用同一配置体系，本轮真实验收对象为 CLI。
 
@@ -177,7 +177,7 @@ OpenCode 在它里面接过别家（`/connect`、`opencode auth login`）时把�
 
 四个场景全部通过：新建 Chat Completions、新建 Responses、Chat provider 下的 Responses 模型覆盖、Responses provider 下的 Chat 模型覆盖。两种协议均完成流式文本；两组覆盖场景均完成 read 工具调用与工具结果回传。同时验证 JSONC 优先级、注释保留、兄弟模型保留和原文件备份。
 
-详细记录与重跑方式见 [OpenCode 真实客户端报告](../artifacts/opencode-client-audit-report.md)。该记录未调用星芒生产接口，也未操作 OpenCode 桌面 UI；不证明生产渠道可用性、账号模型权限或其他版本兼容性。
+详细记录与重跑方式见 OpenCode 真实客户端报告（当时存在本机，没入库）。该记录未调用星芒生产接口，也未操作 OpenCode 桌面 UI；不证明生产渠道可用性、账号模型权限或其他版本兼容性。
 
 官方依据：[配置文档](https://opencode.ai/docs/config/)、[配置 Schema](https://opencode.ai/config.json)、[自定义 provider](https://opencode.ai/docs/providers/#custom-provider)。
 
@@ -196,4 +196,4 @@ Claude 本地配置改造的 10 个相关测试文件 **688 项通过、32 项�
 | `electron/claude-desktop-config.ts`、`claude-desktop-paths.ts`、`claude-desktop-manifest.ts`、`claude-desktop-policy.ts` | Claude 本地第三方配置事务、安装清单与虚拟化对应路径、只读策略冲突检查 |
 | `electron/external-client-service.test.ts`、`.route-follow.test.ts`、`.key-follow.test.ts`、`.account-follow.test.ts` | 服务接线与写入边界集成测试（按 describe 拆成四个文件，共用 `external-client-service.test-support.ts` 的夹具，#2006） |
 
-本轮另将三个次级页面按需加载，同条件生产首屏 JavaScript 减少 19.7%，并验证导航保活与账号隔离，详见 [首屏加载报告](../artifacts/startup-audit-report.md)。该结果不代表 Electron 整体冷/热启动速度，客户端配置测试也不作为启动提速证据。
+本轮另将三个次级页面按需加载，同条件生产首屏 JavaScript 减少 19.7%，并验证导航保活与账号隔离，详见 首屏加载报告（当时存在本机，没入库）。该结果不代表 Electron 整体冷/热启动速度，客户端配置测试也不作为启动提速证据。

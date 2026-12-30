@@ -2,7 +2,7 @@
 
 GHSA-ch52-4w7c-c8xp 影响 `http-cache-semantics <=4.2.0`，2026-10-03 核实 npm 最新版本仍为 4.2.0、公告没有修补版。本项目运行时审计为零漏洞，受影响链来自开发打包器：`app-builder-lib → @electron/get 3 → got → cacheable-request → http-cache-semantics`。
 
-根 overrides 将所有 `@electron/get` 固定为 Electron 43 已使用的 5.0.0，去掉旧缓存依赖。`electron-builder` 固定为 26.15.3，`undici 7.30.0` 明确列为构建 devDependency；审计继续要求零漏洞，没有例外清单。
+根 overrides 将所有 `@electron/get` 固定为 Electron 自己已使用的 5.0.0，去掉旧缓存依赖。`electron-builder` 固定为 26.15.3，`undici 7.30.1` 明确列为构建 devDependency；审计继续要求零漏洞，没有例外清单。
 
 根 overrides 另把 `tar` 换成 8.0.4（2026-12-02）：tar 7.x 每一版都中 12-02 新出的一批公告，修好的只有 8.0.2 起，而 app-builder-lib 26.18.0、node-gyp 13.1.0 这些最新版仍要 `^7.5.x`。tar 8 是新接口，打包器用到的两处照旧能用：`app-builder-lib/out/util/electronGet.js` 的 `extract({ file, cwd, strip })`（只解 `.tar.gz` 的 Electron 包，我们下的是 `.zip`）和 `out/targets/archive.js` 的 `create({ file, … }, [目录])`（只给 `tar.*` 目标用，我们只出 dmg、zip、nsis、deb）。Linux、Windows 打包时记下的调用是 0 次，打出来的东西前后逐文件一致。**有一处坏了但现在走不到**：node-gyp `lib/install.js` 下载 Node 头文件时把 `tar.extract({ strip, cwd, … })` 当可写流接在 `pipeline` 末尾，tar 8 返回的是 Promise，解出来是空目录、不报错。只有生产依赖里有要现编的原生模块、`@electron/rebuild` 叫起 node-gyp 时才走到；现在生产依赖全是纯 JS。**哪天要加原生模块**，先确认 node-gyp 已经跟上 tar 8（或上游打包器已经换到 tar 8），再动这条 overrides。
 

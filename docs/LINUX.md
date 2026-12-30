@@ -2,6 +2,8 @@
 
 星芒AI管理工具本身的 Linux 桌面版（带界面，和 Windows、Mac 版并列），装在客户自己的 Linux 电脑上用。不是服务器命令行版。
 
+**2026-12-17 已随 0.2.27 对外发布**，GitHub Release 上有 x64 和 arm64 两个 deb；真机验收还没有完成的记录（第 5 节）。下面一段是首发前写的，留着看来龙去脉。
+
 **现在的状态（2026-12-04）**：yoyo 2026-12-04 同意 Linux 对外发一版，随 0.2.27 首发（第 4 节）；到 0.2.26 为止线上只有 Windows 和 Mac。能打出 `.deb`，CI 每次都在 x64 和 arm64 的原生机器上真装一遍、以普通用户真开一次；发版流程（publish-release）出 Linux 发布包，传不传看仓库变量 `XINGMANG_PUBLISH_LINUX`。第一版要带的客户侧功能（拆分 ②～⑩）都已合进 main，公司证书（⑪）和加速（⑫）不进第一版。2026-10-26 在云端 Linux 容器里以普通用户走过一遍客户的路子：星芒自己装 Node.js → 装 Codex CLI、Claude Code、Grok CLI → 手动填密钥 → 点「打开」→ 自己开的终端里直接敲工具名，三家都问通（开发目录启动、中转换成本机假接口，不是 deb，也没登录星芒账号）。首发前的真机验收见第 5 节。命令行工具只有 Claude Code、Codex、Grok 三家：Gemini CLI 2026-10-14 下线，Linux 上同样不装（`catalog.ts` 的 `retiredProviderIds`）。本地出包（第 2 节）只出本地测试包，更新器关着；发布包只走 `npm run release:package:linux`（无签名发布模式），`electron-builder.config.cjs` 的 `beforePack` 拒绝 Linux 用两种签名发布模式出包。
 
 ## 1. 已定的做法
@@ -68,7 +70,7 @@ xvfb-run -a node e2e/linux-deb-smoke.mjs /usr/bin/xingmang-ai-manager
 ## 3. CI
 
 - `quality.yml` 的 `linux-package`（进 quality-gate）：x64 在 `ubuntu-24.04`、arm64 在 `ubuntu-24.04-arm`，各自打包 → 两道产物校验 → apt 真装 → 打开 Ubuntu 24.04 的用户命名空间限制 → 普通用户真开一次（上面的冒烟）→ 再跑一遍 `packaged-hardening-smoke.mjs`（迁移只做一次、拒绝远程调试参数）→ 卸载并确认 `/opt`、`/usr/bin`、菜单文件、AppArmor 配置一样不留。typecheck 与 npm test 由 `linux-test` 跑，这里不重复。
-- `package-for-testing.yml` 选 `linux`：先在 x64 上跑一遍 typecheck 和 npm test，再两个架构各自走和发版同一条 `release:package:linux` 出包、校验、真装真开，过了才上传。与 Windows 测试包一样只多一个 `XINGMANG_TESTING_BUILD=1`：自动更新开着、照样报崩溃，记在 Sentry 的 `testing` 下（2026-11-18 起；之前是本地构建模式，不报错也不更新）。artifact 名字带 `TESTING`，只有 deb、不带更新清单。Linux 还没对外发时更新源上没有 Linux 清单，装上以后开机那次检查更新查不到，首页不弹，更新页说「更新文件还没放好」。Linux 发过以后，没改版本号的分支会被发布前置检查拦下（和 Windows 那份一样，见 `docs/CI-PACKAGING.md` 第 3 节）。选 `both` 仍只出 Windows 和 macOS。
+- `package-for-testing.yml` 选 `linux`：先在 x64 上跑一遍 typecheck 和 npm test，再两个架构各自走和发版同一条 `release:package:linux` 出包、校验、真装真开，过了才上传。与 Windows 测试包一样只多一个 `XINGMANG_TESTING_BUILD=1`：自动更新开着、照样报崩溃，记在 Sentry 的 `testing` 下（2026-11-18 起；之前是本地构建模式，不报错也不更新）。artifact 名字带 `TESTING`，只有 deb、不带更新清单。Linux 0.2.27 已经发过，没改版本号的分支会被发布前置检查拦下（和 Windows 那份一样，见 `docs/CI-PACKAGING.md` 第 3 节）。选 `both` 仍只出 Windows 和 macOS。
 - `publish-release.yml` 的 Linux 那半见第 4 节。
 
 ## 4. 发版
@@ -94,7 +96,7 @@ Linux 和 Windows / Mac 用同一个版本号、同一次 publish-release。
 | ⑥ | 已做（#757）：没有系统密码库也能登录（不记住，绝不明文） |
 | ⑦ | 已做（#758）：路径信任、环境变量收紧、拒绝 root、画布沙箱检查、日志脱敏 |
 | ⑧ | 已做（#760）：自动更新交给系统安装器，不用 electron-updater 的 DebUpdater；要等线上有两个 Linux 版本才能真机演一次 |
-| ⑨ | 已接上发版流水线、更新目录、回滚 / 服务状态（第 4 节，开关默认关）；还欠 dl.solov.cc 落地页和教程站下载区里的 Linux 下载说明 |
+| ⑨ | 已接上发版流水线、更新目录、回滚 / 服务状态（第 4 节），0.2.27 起已对外发；还欠 dl.solov.cc 落地页和教程站下载区里的 Linux 下载说明 |
 | ⑩ | 已做：托盘、开机自启、菜单、窗口图标、中文输入法、加速页与桌面端行隐藏、教程文案、客服信息带发行版（第 1 节）。没做：标题栏在各家桌面上的样子、Wayland 下从托盘图标打开窗口能不能到最前面（推测有的桌面不行），都要真机看；应用内卸载和卸载后清 CLI 配置里的钩子路径另做 |
 | ⑪ | 没做，不进第一版：软件自己联网也认系统里装的公司证书 |
 | ⑫ | 没做，不进第一版：Linux 加速（加速页已隐藏） |

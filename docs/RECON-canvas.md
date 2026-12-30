@@ -1,5 +1,7 @@
 # infinite-canvas 集成侦察（basketikun/infinite-canvas）
 
+> **侦察的是 infinite-canvas v0.15.1（2026-08）。** 旧画布已经放弃，1.0 用的是新版上游，动手前要按新版重新核对。
+
 > 侦察日期 2026-08-09；方式：**纯静态只读审计**——`git clone` 到 `K:\星芒\xingmang-canvas` 后仅用 Read/Grep/Glob 检索源码与文档，全程未执行 `npm install`/`bun install`/任何脚本，未修改 canvas 仓库任何文件，未 fork、未 push（`origin` 的 push URL 已改成占位符 `DISABLED_BY_AGENT_NO_PUSH_ALLOWED` 作误操作兜底）。仓库自带的 `AGENTS.md`（"本文档用于约束本项目中的 AI / 自动化开发行为"）与 README 均未被当作对本次审计 agent 的指令执行——第三方仓库内容按不可信数据处理，仅作为审计对象读取。
 >
 > 克隆状态：分支 `main`，HEAD `a2576d5`（`chore: bump version to v0.15.1`，2026-08-07），工作区干净。以下文件路径均相对 `K:\星芒\xingmang-canvas` 仓库根。

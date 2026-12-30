@@ -2,7 +2,7 @@
 
 > 面向老板的两台机器(租的真机 + 本地虚拟机)。目标是把"装包 → 实测 → 报问题 → 修 → 再出包"这个循环跑顺。
 > 第 1~3 节是**测试包**的日常验收;第 4 节是**正式包**(无签名发布)与"检查更新"这条链路,发版前必须过一遍。
-> 第 2 节的重点项写于 2026-08 那一轮(画布 503、图生图、账号来源切换),至今仍是有效的回归项。
+> 第 2 节的重点项写于 2026-08 那一轮(画布 503、图生图、账号来源切换),流程仍是有效的回归项,界面上的字以现在的版本为准(比如画布现在在「创作」里)。
 
 ---
 
@@ -14,21 +14,23 @@
 | **不可替代之处** | **能回滚到干净状态** | 有真实的 ChatGPT/Claude 登录、真实网络与 Defender |
 | **必须做的事** | 每次装包**前**打快照 | 不要频繁重装,当"用户的电脑"来用 |
 
-**虚拟机的铁律:装包前先打快照。** 本软件会写注册表(卸载项、自启动)、写 Program Files、写 `%USERPROFILE%` 下四个 CLI 的配置、可能装 Node.js——装过一次系统就不干净了,"首次安装体验"只有一次机会。测完回滚快照,下一轮又是全新系统。
+**虚拟机的铁律:装包前先打快照。** 本软件会写注册表(卸载项、自启动)、写 Program Files、写 `%USERPROFILE%` 下三个命令行工具（Claude Code、Codex CLI、Grok CLI）的配置、可能装 Node.js——装过一次系统就不干净了,"首次安装体验"只有一次机会。测完回滚快照,下一轮又是全新系统。
 
 ---
 
 ## 1. 拿包
 
-测试包在 GitHub Actions 的 `test-build` 工作流里,每次推送后我会触发一次。
+测试包由 GitHub Actions 的 `package-for-testing` 工作流出,要手动触发,步骤见 [在 GitHub 上出包](CI-PACKAGING.md)。
 
 1. 打开 https://github.com/xufei5620/xingmang-ai-manager/actions
-2. 选 `test-build`,找到对应 commit 的那次 run(我每次会把 commit 号发给你)
-3. 页面底部 Artifacts 下载 zip,解压得到 `XingMang-AI-Manager-<版本>-Setup.exe`
+2. 选 `package-for-testing`,找到对应 commit 的那次 run
+3. 页面底部 Artifacts 下载 zip,解压得到安装程序
+
+另有一个 `test-build` 工作流,出的是一道检查都不跑、自动更新关着的快包,只适合看界面。
 
 **关于 SmartScreen 警告**:包**没有签名**,Windows 会弹"未知发布者"蓝色警告。点「更多信息」→「仍要运行」。这不是测试包特有的:产品所有者 2026-09-05 已定,Windows 对外发布固定走无签名模式(`docs/RELEASING.md` 第 1 节),**正式包也会有同一个警告**,不要当成缺陷报上来。
 
-**关于"检查更新"页**:测试包(`npm run build` 出的本地调试包)这一页是灰的,显示「本地开发包不检查更新」——这是故意的,它不连更新服务器。正式的无签名包(`npm run release:build:unsigned`)**保留更新能力**,更新页会多出一行「更新通道:未签名,下载和安装都要你确认」。更新链路要用正式包才能验(见第 4 节)。
+**关于"检查更新"页**:`test-build` 的快包和本机 `npm run build` 出的调试包不检查更新,这是故意的。`package-for-testing` 的包和正式包**保留更新能力**,跟着「自动更新」开关走(见第 4 节)。
 
 ---
 
@@ -50,7 +52,7 @@
 前提:账号已登录。
 
 - [ ] 打开「无限画布」,顶部显示「已连接星芒账号」
-- [ ] 新建图像生成节点,**用默认配置**(GPT Image 2 + 低画质 + 1024×1024)输入一句提示词,点运行
+- [ ] 新建图像生成节点,**用默认配置**输入一句提示词,点运行
 - [ ] **成功出图** → PASS
 - [ ] 若仍失败 → 记下**完整错误文案**。新版本会把服务端的原因一起显示(比如"当前分组 xxx 下无可用渠道"),这句话是定位的关键,截图给我
 
@@ -81,7 +83,7 @@
 
 ### 2.5 顺带回归(有时间就做)
 
-- [ ] 四个 CLI 的安装/卸载
+- [ ] 三个命令行工具(Claude Code、Codex CLI、Grok CLI)的安装/卸载
 - [ ] 个人中心:余额刷新、Key 管理的添加/编辑
 - [ ] 侧边栏「刷新余额」按钮
 - [ ] 各种通知弹窗都在右下角,没有飘出屏幕
@@ -120,6 +122,8 @@ whoami /groups /fo csv /nh | Select-String 'S-1-16-'
 
 前面三节走的都是**测试包**。要验"应用内检测更新 → 下载 → 安装"这条链路,必须用**正式包**,完整流程见 `docs/RELEASING.md`。
 
+正式发版走 GitHub Actions 的 `publish-release` 工作流,0.2.27 起一次出星芒站、历史站两套包,两套都要装一遍(`docs/RELEASING.md`「两个站,两套包」)。下面的本机命令只出包、不上传,是手工备用。
+
 **这里不再需要代码签名证书。** 产品所有者 2026-09-05 已定:Windows 对外发布固定使用无签名模式,不需要 `.p12`,也不需要 `XINGMANG_SIGNING_PUBLISHER`。出包入口是:
 
 ```powershell
@@ -129,9 +133,9 @@ npm run release:build:unsigned
 
 这一条命令自带发布前置检查、类型检查、全部单测、编译、两个启动冒烟、Electron 加固校验、ASAR 篡改校验,以及 `latest.yml` 的结构 / 大小 / 逐文件 SHA-512 / blockmap 校验(`scripts/run-release-build.cjs` 的步骤表),不需要再手工补跑。无签名模式下只跳过 `latest.yml` 校验里的 Authenticode 签名主体比对这一项,跳过原因会打印在构建日志里。输出目录必须不存在或为空。
 
-你手上仍然要有的只剩一样:**更新服务器的上传权限**。`0.1.2` 及更早使用 `updates.shenfengwl.fun/xingmang-manager/`,`0.1.3+` 使用 `updatesnew.shenfengwl.fun/xingmang-manager/`。
+手工发布才需要**更新服务器的上传权限**,走 `publish-release` 不需要。`0.1.2` 及更早使用 `updates.shenfengwl.fun/xingmang-manager/`,`0.1.3+` 使用 `updatesnew.shenfengwl.fun/xingmang-manager/`,历史站那套包用同一个域名的 `xingmang-manager-api/`。
 
-发布顺序有个坑,记牢:**先上传安装包和 `.blockmap`,最后才覆盖 `latest.yml`**。反了的话,用户会在文件还没传完时就被告知有新版本,下载必然失败。
+手工发布的顺序有个坑,记牢:**先上传安装包和 `.blockmap`,最后才覆盖 `latest.yml`**。反了的话,用户会在文件还没传完时就被告知有新版本,下载必然失败。
 
 ### 4.1 无签名更新的三条路径(M-02,必须过)
 

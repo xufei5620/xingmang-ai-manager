@@ -1,5 +1,7 @@
 # Canvas Industry Template Pack Implementation Plan
 
+> **2026-12-22 归档，只当历史看。** 旧画布（`canvas-v2/`）已经放弃，不再照这份计划做。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 把当前三套平铺模板升级为可按行业发现、可在插入前配置、生成数量与真实付费请求一致的 20 套行业任务模板包，同时保持画布主进程付费执行和安全边界不变。

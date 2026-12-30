@@ -4,7 +4,7 @@
 
 ## 工具清单与版本
 - `catalog.ts` — **工具身份的单一定义源**：`providerIds`、`cliCatalog`（命令名、npm 包名）、各工具托管 Key 的分组与名字（`managedCliKeyProfiles`，历史账号那套后端另有一份）、写进配置的地址、配置目录名都在这里；下线的 Gemini CLI 在 `retiredProviderIds`，「替每个工具做点什么」一律走 `activeProviderIds`；新签密钥的「用户名-分组」命名（`buildAccountKeyName`）和 xm 站老分组名换新名的对照也在这。零依赖，是 `ipc-contract.ts` 唯一的值导出来源（I6），加第 5 个 CLI 从这里起步（T2）
-- `cli-verified-versions.ts` — 四个 CLI 的推荐版本与已知坏版本区间：安装、更新默认装推荐版而不是 latest，因为这些 CLI 针对第三方地址的回归反复出现，客户一更新整条链路就断。零 Node 依赖，建议文案经 `ipc-contract.ts` 的类型进渲染层（I6）；名单怎么维护见 `docs/CLI-VERIFIED-VERSIONS.md`
+- `cli-verified-versions.ts` — 各 CLI 的推荐版本与已知坏版本区间：安装、更新默认装推荐版而不是 latest，因为这些 CLI 针对第三方地址的回归反复出现，客户一更新整条链路就断。零 Node 依赖，建议文案经 `ipc-contract.ts` 的类型进渲染层（I6）；名单怎么维护见 `docs/CLI-VERIFIED-VERSIONS.md`
 - `cli-update-history.ts` — 每个工具最近一次更新「从哪版到哪版」，落盘在数据目录；更新后 14 天内首页多一个「退回更新前的版本」。读坏了当没记录，不挡别的
 - `cli-model-defaults.ts` — 各工具新配时的默认型号、上一代、两站都已下架的型号三张表（Codex 默认 gpt-6-astra，gpt-5.5 在下架名单里）；服务状态文件的 `cliModels` 可以覆盖，读不到就用程序自带的。只 `import type`，渲染层老引导也引它
 - `cli-model-hints-store.ts` — 把最近一次读成功的型号表记到本地 `cli-model-hints.json`（#1154 第 6 条），这次打开以后状态文件一次也没读成功过时用它；没写型号表的那次记成没有。读回来的内容用状态文件同一个解析器重新校验
@@ -195,7 +195,7 @@ OpenCode 下架后代码没删：`external-client-contract.ts` 的 `retiredExter
 - `macos-install-location.ts` — 认出是不是直接从磁盘映像或系统的随机隔离副本（App Translocation）里运行：那样加速内核一推出就被杀，提示搬进「应用程序」；纯路径判断，不用挂盘就能单测
 - `macos-uninstall.ts` — 设置里「卸载星芒」的 Mac 版：先收回工具配置里指向 .app 的钩子与状态行，删开机项、托管工具和更新缓存，再把自己移进废纸篓并退出；安装队列有活时不卸（I11），Key 和工具设置照 Windows 的口径保留
 
-## Linux 相关模块（规则见 `.claude/rules/linux-platform.md`；发布开关还关着，见 `docs/LINUX.md`）
+## Linux 相关模块（规则见 `.claude/rules/linux-platform.md`；0.2.27 起对外发布，见 `docs/LINUX.md`）
 
 - `linux-launch-guard.ts` — 拒绝以 root 或替别的账号运行（Linux 上本软件从不需要 root，没有「管理员模式」可退）；零 import，`platform/entry.ts` 查完打包版启动开关后最先调用
 - `linux-path-trust.ts` — 路径信任判定：问 macOS 那个问题，但组可写目录按 `/etc/group`、`/etc/passwd` 的实际成员判（LDAP 这类查不清成员的组一律不信），解析后和字面两条链都走；规则见 `.claude/rules/linux-platform.md`

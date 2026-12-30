@@ -16,7 +16,7 @@
 
 ## 1. 这是什么项目
 
-**星芒AI管理工具** — 面向 Windows 与 macOS 的 Electron 桌面客户端（Linux 在做），是 AI API 中转服务商星芒发给付费客户的配套软件。
+**星芒AI管理工具** — 面向 Windows 与 macOS 的 Electron 桌面客户端（Linux 版 0.2.27 起也对外发布，只出 deb），是 AI API 中转服务商星芒发给付费客户的配套软件。
 
 **它解决的问题**：普通用户想用 Claude Code、Codex CLI 这类 AI 编程工具，得先装 Node.js、再用 npm 装 CLI、再手工编辑配置文件填 API Key 和 base URL——门槛太高。本工具把整条链路包成图形界面。
 
@@ -29,7 +29,7 @@
 - **无限画布 + AI 工作区**（2026-08）：节点式工作流编辑器（`canvas-v2/`，@xyflow/react 底座），在独立隔离窗口运行；AI 聊天与图像生成走主进程，与 CLI 共用同一账号额度。画布内核来自私有仓库 xingmang-canvas（0.2.23 起，#1393），按版本 tag 由同步脚本搬进 `canvas-v2/`，**不要在本仓直接改**（见 T13）。
 - **线路自动切换与网络加速**：客户端在线路1、线路2 之间自己切（`relay-route-controller.ts` / `relay-line-fetch.ts`）；网络加速（原游戏加速）是本机 Mihomo 系统代理（`acceleration-*`，见 `docs/GLOBAL-ACCELERATION.md`），**2026-10-30 已下线**：`platform-capabilities.ts` 的 `acceleration` 三个平台都是 false，界面入口、托盘那一行、替桌面端连的那次都关了；内核和开机改回残留系统代理那一套（`createAccelerationHost` 的 `recover()`）还在，别一起删。
 
-**技术栈**：Electron 45 + React 19（旧回滚界面隔离保留 React 18）+ TypeScript 5.7 + Vite 8 + vitest。**桌面端自身没有后端**；线上资产 = 静态更新目录 + 两个账号后端（`xm.solov.cc` 是 new-api 生产实例，版本会跟上游漂移；`api.solov.cc` 是 sub2api），new-api 端点事实见 `docs/RECON-new-api.md`。⚠️ **自动化测试绝不对生产实例发真实请求，一律 mock**。Windows 与 macOS 双平台；Linux（只出 deb）已能打包并在 CI 里真装真开，第一版功能已做完（不带加速），发布开关还关着，见 `docs/LINUX.md`。
+**技术栈**：Electron 45 + React 19（旧回滚界面隔离保留 React 18）+ TypeScript 5.7 + Vite 8 + vitest。**桌面端自身没有后端**；线上资产 = 静态更新目录 + 两个账号后端（`xm.solov.cc` 是 new-api 生产实例，版本会跟上游漂移；`api.solov.cc` 是 sub2api），new-api 端点事实见 `docs/RECON-new-api.md`。⚠️ **自动化测试绝不对生产实例发真实请求，一律 mock**。Windows 与 macOS 双平台；Linux 只出 deb、不带加速，0.2.27 起对外发布，真机验收还没有完成的记录，见 `docs/LINUX.md`。0.2.27 起每版出**两套包**：星芒站、历史站各一套，各认一种账号、更新目录分开（Linux 只有星芒站那套），见 `docs/RELEASING.md` 第 3 节「哪个站的包」。
 
 ---
 
@@ -334,7 +334,7 @@ yoyo 2026-09-19 就 `R-S12` 拍板：legacy 回滚版**保留但冻结**（三�
 |---|---|
 | 领任务、提 PR | `docs/AGENT-RUNBOOK.md`、`docs/COLLABORATION.md` |
 | 找文件、看模块职责 | `docs/MODULE-MAP.md` |
-| 改账号 / 计费 | `docs/RECON-new-api.md`、`docs/ACCOUNT-PLAN.md`（**必读**） |
+| 改账号 / 计费 | `docs/RECON-new-api.md`（**必读**）、`docs/module-map/main-account-route.md` |
 | 改画布 / AI 工作区 | `docs/RECON-canvas.md`、`docs/CANVAS-V2-PLAN.md`、`docs/AI-CHAT.md`、`docs/CANVAS-THIRD-PARTY.md`（**必读**；2026-08-12 起执行搬进主进程，早于该日期的描述以代码为准） |
 | 改界面（renderer-v2） | `ui-spec/v4/README.md`（v4.0 基线），再按需看 `ui-spec/` 与 `docs/UI-V3.1.1-V2-REBUILD.md`（见第 10 节） |
 | 改 macOS 相关 | `.claude/rules/macos-platform.md`（自动加载）、`docs/MACOS_DEVELOPMENT.md`、`docs/MACOS_FREE_DISTRIBUTION.md` |
@@ -344,8 +344,8 @@ yoyo 2026-09-19 就 `R-S12` 拍板：legacy 回滚版**保留但冻结**（三�
 | 排查测试基线 | `docs/TEST-BASELINE.md` |
 | 开 PR 前挑要查的、合并前复核 | `docs/RELIABILITY-CHECKLIST.md`（`npm run checklist`） |
 | CI 红了想重跑 | `docs/CI-RERUN-LEDGER.md`（`npm run ci:rerun-ledger`） |
-| 了解产品背景与优先级 | `docs/ROADMAP.md`、`README.md` |
-| 已确认问题与修复计划 | `docs/IMPROVEMENT-PLAN.md` |
+| 了解产品背景 | `README.md`、本文件第 1 节 |
+| 其余文档在哪、哪些已停更 | `docs/README.md` |
 
 `docs/archive/` 里是某一天的快照和停更的旧文档（含 2026-09-18 停更的交接快照 `HANDOFF.md`、0.2.9 及更早的变更记录），**只当历史看**：与本文件或代码冲突时以代码为准。待办以 GitHub 上开着的 issue 为准。
 
