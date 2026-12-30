@@ -34,7 +34,7 @@ function RemoveAccountAsk({ name, onConfirm, onCancel }: { name: string; onConfi
   return (
     <PopoverCard>
       <div className="account-switcher-ask" role="alertdialog" aria-label="移除账号" aria-describedby="account-switcher-remove">
-        <p id="account-switcher-remove">移除账号“{name}”？这台电脑上不再保存它的登录，以后使用要重新登录。</p>
+        <p id="account-switcher-remove">移除账号“{name}”？下次使用时要重新登录，已记住的密码仍会保留。如需清除，请先切换到该账号，再前往「设置 › 账号资料」。</p>
         <div><Button variant="quiet" autoFocus onClick={onCancel}>取消</Button><Button variant="primary" onClick={(event) => accept(event, onConfirm)}>移除</Button></div>
       </div>
     </PopoverCard>

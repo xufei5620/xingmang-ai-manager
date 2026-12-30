@@ -28,7 +28,7 @@ export function SignOutDialog({ name, restoring, avatarUrl, runningTaskCount, ru
   const { pending, run } = useSettingsAction()
   const { guard, question } = useAccountLeave('before-open')
   const lost = [
-    ...(restoring ? ['正在恢复登录。现在退出，下次登录需要重新输入密码。'] : []),
+    ...(restoring ? ['正在恢复登录。若未记住密码，下次登录可能需要重新输入密码。'] : []),
     ...(supportDraft ? [describeSupportLoss(supportDraft, '退出登录')] : []),
     ...(unsavedBoardCount > 0 ? [`有 ${unsavedBoardCount} 个画布还没存上，退出登录后就没了，请先回去存好。`] : []),
     ...(draftWarning ? [draftWarning] : []),
@@ -46,6 +46,7 @@ export function SignOutDialog({ name, restoring, avatarUrl, runningTaskCount, ru
       <Avatar name={name} imageUrl={avatarUrl} size={56} />
       <h2>退出登录？</h2>
       <p>{lost.join('') || '对话和文件会保留在本机。'}</p>
+      <p>已记住的密码仍会保留。{!restoring && '如需清除，请先前往「设置 › 账号资料」。'}</p>
       <FailureLine message={failure} />
       {question}
     </SettingsSubdialog>
