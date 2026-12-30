@@ -32,7 +32,7 @@ import { AnnouncementPopup } from './announcements/AnnouncementPopup'
 import { BarAnnouncement } from './announcements/BarAnnouncement'
 import { AnnouncementsPaused } from './announcements/use-announcement-reader'
 import { HostAccountSwitcher, type SignInRequest } from './account/HostAccountSwitcher'
-import { HostLogin } from './account/HostLogin'
+import { cancelLoginCode, HostLogin, type LeftRelogin } from './account/HostLogin'
 import { HostRelogin } from './account/HostRelogin'
 import { readLocalAccountWork } from './account/leave-drafts'
 import { pendingBotSave } from './bot-request-draft'
@@ -104,7 +104,6 @@ export interface HostAppProps {
   readonly initialSettingsSection?: SettingsSectionId
 }
 
-type LeftRelogin = 'switch-account' | 'forgot-password' | 'code'
 type Leaving = { readonly unsavedBoardCount: number; readonly supportDraft?: PendingSupportDraft } & ({ readonly by: 'sign-out'; readonly tasks: AccountTasks } | { readonly by: 'relogin'; readonly to: LeftRelogin; readonly draftWarning?: string })
 
 /** 走到了哪里。换了人整份重来，不留上一个人打开过的页面。 */
@@ -823,16 +822,18 @@ export function HostApp(props: HostAppProps) {
   }
 
   const textQuestions = <>{pageText.question}{installLogin.question}{settingsText.question}</>
+  // 原页面在验证期间隐藏且不可操作。更新问到的草稿也要挂在当前登录页的更新框里。
+  const loginQuestions = keepWorkspace && requiredUpdate ? textQuestions : hostState.phase === 'signed-out' && settingsText.question
 
   // 还没问到登没登录时先空着，免得登录页一闪就没了。
   if (hostState.phase === 'starting') return <SignedOutShell {...shell} overlays={windowPrompts()}>{null}</SignedOutShell>
   const loginScreen = (hostState.phase === 'signed-out' || (expired && leftRelogin !== null)) && (
-    <SignedOutShell {...shell} overHero overlays={<>{hostState.phase === 'signed-out' && settingsDialog}{windowPrompts(hostState.phase === 'signed-out' && settingsText.question)}</>}>
+    <SignedOutShell {...shell} overHero overlays={<>{hostState.phase === 'signed-out' && settingsDialog}{windowPrompts(loginQuestions)}</>}>
       {activeBridge && (
         <HostLogin
           bridge={activeBridge}
           host={hostState}
-          startAt={leftRelogin?.to === 'switch-account' ? undefined : leftRelogin?.to}
+          startAt={leftRelogin?.to}
           onSignedIn={onSignedIn}
           onNotify={notify}
           onOpenLink={openLink}
@@ -1233,7 +1234,10 @@ export function HostApp(props: HostAppProps) {
                 setLeaving(null)
                 setLeftRelogin({ to: leaving.to, keepDrafts: !!leaving.draftWarning })
               }}
-              onClose={() => setLeaving(null)}
+              onClose={() => {
+                setLeaving(null)
+                if (leaving.to === 'code' && activeBridge) cancelLoginCode(activeBridge, notify)
+              }}
             />
           )}
           {hostState.authenticated && domains && readyDomains.includes('announcements') && (
@@ -1262,7 +1266,7 @@ export function HostApp(props: HostAppProps) {
             />
           )}
           {/* 登录页自己放着更新和关窗口两个框。 */}
-          {keepWorkspace ? textQuestions : windowPrompts(textQuestions)}
+          {!keepWorkspace && windowPrompts(textQuestions)}
         </>
       )}
     >

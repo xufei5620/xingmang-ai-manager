@@ -664,6 +664,63 @@ export default function register({ check, open, visit }) {
     assert.equal(await calls('updateSettings'), 0)
   })
 
+  for (const reset of [false, true]) {
+    checkReader(`a required update can edit an expired mail keyword ${reset ? 'during password recovery' : 'before leaving relogin'}`, async (page, button, calls) => {
+      await button('汇报设置').click()
+      await page.getByLabel('添加关键词').fill('  合同  ')
+      await page.evaluate(() => window.expireLogin())
+      const relogin = page.getByRole('dialog', { name: '重新登录' })
+      await relogin.waitFor()
+      if (reset) {
+        await relogin.getByRole('button', { name: '忘记密码' }).click()
+        await page.getByRole('dialog', { name: '继续登录' }).getByRole('button', { name: '继续' }).click()
+        await page.getByRole('heading', { name: '找回密码' }).waitFor()
+      }
+      await page.evaluate(() => window.requireMailUpdate(true))
+      const restart = page.getByRole('dialog', { name: '需要更新' }).getByRole('button', { name: '重启更新' })
+      for (const expected of ['  合同  ', '续签']) {
+        await restart.click()
+        assert.equal(await page.getByRole('dialog', { name: '有没保存的内容' }).isVisible(), true)
+        await answerUnsaved(page, '邮件过滤关键词')
+        const editor = page.getByRole('dialog', { name: '邮件过滤关键词' })
+        assert.equal(await editor.isVisible(), true)
+        const input = editor.getByLabel('添加关键词')
+        assert.equal(await input.inputValue(), expected)
+        assert.equal(await input.evaluate((node) => !!node.closest('.xm-dialog-nested') && node === document.activeElement), true)
+        await input.fill('')
+        await input.fill('续签')
+        await input.press('Enter')
+        await editor.getByRole('button', { name: '返回更新' }).click()
+        await expectMailDraftFlag(page, true)
+      }
+      await page.evaluate(() => window.requireMailUpdate(false))
+      await page.evaluate(() => window.signInAs(7, 3))
+      assert.equal(await page.getByLabel('添加关键词').inputValue(), '续签')
+      assert.equal(await calls('updateSettings'), 0)
+      assert.equal(await page.evaluate(() => Boolean(window.updateInstalled)), false)
+    }, { updateReady: true })
+  }
+
+  checkReader('a required update drops the expired mail keyword editor when the account changes', async (page, button, calls) => {
+    await button('汇报设置').click()
+    const input = page.getByLabel('添加关键词')
+    await input.fill('原账号未添加的词')
+    await page.evaluate(() => window.expireLogin())
+    await page.getByRole('dialog', { name: '重新登录' }).waitFor()
+    await page.evaluate(() => window.requireMailUpdate(true))
+    const editor = await editBeforeMailUpdate(page, '邮件过滤关键词')
+    await input.fill('原账号改过的词')
+    await page.evaluate(() => window.signInAs(8, 3))
+    await editor.waitFor({ state: 'detached' })
+    await expectMailDraftFlag(page, false)
+    await page.evaluate(() => window.requireMailUpdate(false))
+    await button('邮件汇报').click()
+    await button('汇报设置').click()
+    assert.equal(await input.inputValue(), '')
+    assert.equal(await calls('updateSettings'), 0)
+    assert.equal(await page.evaluate(() => Boolean(window.updateInstalled)), false)
+  }, { updateReady: true })
+
   checkReader('an expired login asks once about an edited mail reply before two-factor verification', async (page, button, calls) => {
     await button(/订购 40 只茶杯/).click()
     await button('接受并报价').click()
