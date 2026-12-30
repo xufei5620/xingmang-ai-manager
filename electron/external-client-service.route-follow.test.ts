@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { externalLaunchFingerprint } from './agents/launch-account-choice'
 import { resolveManagedCliKeyProfiles } from './catalog'
 import { externalClientNames, externalToolIds, type ActiveExternalToolId, type ExternalClientRuntimeStatus } from './external-client-contract'
 import { ExternalClientOwnershipStore } from './external-client-ownership'
@@ -97,6 +98,20 @@ describe('external clients follow the connection route the user selected (batch 
     }
 
     describe.each(externalToolIds)('explicitly switching %s', (tool) => {
+      it('keeps the verified launch identity out of the status, copies and logs', async () => {
+        const { f, confirm } = await confirmedSwitch(tool)
+        const status = await f.service.scanExternalClient(tool)
+        const fingerprint = externalLaunchFingerprint(status)
+        expect(fingerprint).toMatch(/^[a-f0-9]{64}$/)
+        expect(externalLaunchFingerprint(await f.service.scanExternalClient(tool))).toBe(fingerprint)
+        expect(externalLaunchFingerprint(structuredClone(status))).toBeUndefined()
+        await confirm()
+        expect(externalLaunchFingerprint(await f.service.scanExternalClient(tool))).toBeUndefined()
+        const visible = JSON.stringify([status, f.runtimeLog.log.mock.calls])
+        expect(visible).not.toContain(fingerprint)
+        expect(visible).not.toContain(selectedKey)
+      })
+
       it.each([false, true])('changes only the account fields in one backup transaction, cross-site=%s', async (crossSite) => {
         const { f, files, before, confirm } = await confirmedSwitch(tool, crossSite)
         const result = await confirm()

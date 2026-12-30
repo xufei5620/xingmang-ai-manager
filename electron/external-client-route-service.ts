@@ -5,8 +5,10 @@
 //
 // 各簇共用的那份在 system-service-context.ts；查当前密钥能用哪些型号由 createSystemService 传进来
 // （ExternalClientRouteServiceDependencies）。这里只 import system-service.ts 的类型。
+import { createHash } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
+import { bindExternalLaunchFingerprint } from './agents/launch-account-choice'
 import { cliCatalog, isRetiredProviderId, type ProviderId } from './catalog'
 import { claudeCodeSeedPlatform, claudeDesktopAsarPath, createClaudeCodeSeedProgressRelay, createClaudeDesktopCodeSeeder } from './claude-desktop-code-seed'
 import { claudeDesktopMacAsarPath, type ClaudeDesktopVmArchitecture } from './claude-desktop-component-manifest'
@@ -516,7 +518,11 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     if (!matches.size || !attempt.current()) return clients
     return clients.map((client) => {
       const found = matches.get(client.tool)
-      return found ? { ...client, model: found.model, usesAnotherAccount: true } : client
+      if (!found) return client
+      const status: ExternalClientStatus = { ...client, model: found.model, usesAnotherAccount: true }
+      // 只认这次核实过归属的那份连接。同一型号也可能换了账号。
+      bindExternalLaunchFingerprint(status, createHash('sha256').update(JSON.stringify([found.baseUrl, found.apiKey])).digest('hex'))
+      return status
     })
   }
 
