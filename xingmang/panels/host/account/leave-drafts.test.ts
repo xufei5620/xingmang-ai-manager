@@ -20,6 +20,26 @@ const message: FirstRunPendingSendSnapshot = {
 }
 
 describe('leaving an account', () => {
+  it('says nothing about words that are still being written, and warns as soon as they could not be kept', async () => {
+    const owner = { siteId: 'xm', userId: 7 } as const
+    let finish: (result: ReturnType<typeof uiOk<{ kept: boolean; problem?: 'no-room' }>>) => void = () => undefined
+    const { bridge } = createFakeBridge({
+      chat: { listDrafts: async () => uiOk({ owner, maxTextLength: 100, drafts: [] }), saveDraft: () => new Promise((resolve) => { finish = resolve }) },
+    })
+    const chat = createChatSession({ chat: bridge.chat, createId: () => 'id', now: () => new Date(), notify: vi.fn() })
+    chat.signIn('xm:7', true)
+    await settle()
+    chat.setHomeText('刚打完就退出')
+    // Still busy for everything that would close the page to save memory.
+    expect(chat.hasUnsentWords()).toBe(true)
+    expect(pendingChatDraft(chat.getState())).toBeUndefined()
+    expect(readLocalAccountWork({}, chat.getState(), chat).draftWarning).toBeUndefined()
+    finish(uiOk({ kept: false, problem: 'no-room' }))
+    await settle()
+    expect(pendingChatDraft(chat.getState())).toBe('text')
+    expect(readLocalAccountWork({}, chat.getState(), chat).draftWarning).toMatch(/对话草稿.*不会保留.*复制/)
+  })
+
   it('warns before losing offline home text and keeps it until the original account saves it', async () => {
     const owner = { siteId: 'xm', userId: 7 } as const
     const saveDraft = vi.fn(async () => uiOk({ kept: true }))

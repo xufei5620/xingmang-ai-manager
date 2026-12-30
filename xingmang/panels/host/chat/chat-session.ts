@@ -134,8 +134,10 @@ export interface ChatSessionState {
     failedMessage?: string
   }
   conversations: Readonly<Record<string, OpenConversation>>
-  /** 文字、选择的名称或删空操作还没有确认写入。 */
+  /** 文字、选择的名称写不进去或没地方写，现在关窗、退出登录就没了。 */
   wordsAtRisk: boolean
+  /** 还在写、或删空还没确认。走的时候会等它写完，不用提醒；这时还不能把界面收起来省内存。 */
+  wordsSaving: boolean
 }
 
 export interface StartProject {
@@ -173,6 +175,7 @@ export const emptyChatState: ChatSessionState = {
   list: { status: 'loading', items: [], nextCursor: null, loadingMore: false },
   conversations: {},
   wordsAtRisk: false,
+  wordsSaving: false,
 }
 
 type SkillSource = Pick<UiDomainApi<SkillsDomainService>, 'listForChat'>
@@ -247,8 +250,8 @@ function resolveHistoryCursor(page: Pick<ChatSessionState['list'], 'items' | 'ne
 }
 
 /** 草稿确认写入后可以靠名称提醒客户重选。建对话、持有工作文件夹或还有待发送的消息时仍不能关。 */
-export function hasUnsentWords({ creating, folderId, conversations, wordsAtRisk }: ChatSessionState): boolean {
-  return wordsAtRisk || creating || folderId !== null || Object.values(conversations).some(({ outgoing, heldQuestions }) =>
+export function hasUnsentWords({ creating, folderId, conversations, wordsAtRisk, wordsSaving }: ChatSessionState): boolean {
+  return wordsAtRisk || wordsSaving || creating || folderId !== null || Object.values(conversations).some(({ outgoing, heldQuestions }) =>
     outgoing !== undefined || heldQuestions?.some(item => !item.dismissed && item.retryExtras?.length))
 }
 
@@ -450,7 +453,10 @@ export function createChatSession(options: ChatSessionOptions) {
   let skillService: SkillSource | null = null
   const skillReads = new Map<string, number>()
   const pendingDefaults = new Map<string, Partial<ChatChoice>>()
-  const drafts = createDraftKeeper({ chat, notify, getState: store.getState, onRestore: restoreDrafts, onRiskChange: (wordsAtRisk) => store.getState().wordsAtRisk !== wordsAtRisk && update({ wordsAtRisk }) })
+  const drafts = createDraftKeeper({ chat, notify, getState: store.getState, onRestore: restoreDrafts, onRiskChange({ atRisk, saving }) {
+    const state = store.getState()
+    if (state.wordsAtRisk !== atRisk || state.wordsSaving !== saving) update({ wordsAtRisk: atRisk, wordsSaving: saving })
+  } })
   store.subscribe(drafts.follow)
 
   function update(change: Partial<ChatSessionState>) {

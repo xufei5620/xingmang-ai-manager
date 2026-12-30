@@ -35,8 +35,8 @@ export interface DraftKeeperOptions {
   notify(text: string): void
   /** 上次没发出去的字读回来了，填回输入框。 */
   onRestore(drafts: ReadonlyArray<ChatDraft>, folder: ChatDraftsSnapshot['homeFolder']): void
-  /** 文字和选择的名称是否还没确认写入，或删空还没确认。 */
-  onRiskChange(atRisk: boolean): void
+  /** `atRisk`：写不进去、没地方写的，现在走就没了。`saving`：交给主程序了、还没回话，或删空还没确认，走的时候会等它写完。 */
+  onRiskChange(risk: { readonly atRisk: boolean; readonly saving: boolean }): void
 }
 
 const tooLongMessage = '这段文字太长，退出账号或关闭星芒后不会保留'
@@ -176,8 +176,8 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
   const handedSelections = new WeakSet<NonNullable<OpenConversation['outgoing']>>()
 
   function reportRisk() {
-    // 交给主程序、还没写完的不算：关窗、退出登录、换账号都会等它写完。写不进去、太长的才会没。
-    onRiskChange(!!moving || [...handed.values()].some(({ lost }) => lost))
+    const all = [...handed.values()]
+    onRiskChange({ atRisk: !!moving || all.some(({ lost }) => lost), saving: all.some(({ pending }) => pending) })
   }
 
   async function hand(id: string | null, words: Words, transfer?: typeof moving): Promise<void> {
@@ -251,7 +251,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
   function follow() {
     const state = getState()
     const boxes: ReadonlyArray<readonly [string | null, Words]> = [[null, homeWordsOf(state, !!kept?.supportsFolder)], ...Object.entries(state.conversations).map(([id, view]) => [id, wordsOf(view)] as const)]
-    if (!kept) return onRiskChange(boxes.some(([, words]) => !isEmpty(words)))
+    if (!kept) return onRiskChange({ atRisk: boxes.some(([, words]) => !isEmpty(words)), saving: false })
     for (const [id, words] of boxes) {
       const outgoing = id === null ? undefined : state.conversations[id]?.outgoing
       const selected = outgoing?.retrySlots && !handedSelections.has(outgoing)

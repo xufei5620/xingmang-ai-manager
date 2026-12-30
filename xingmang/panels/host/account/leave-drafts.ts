@@ -37,7 +37,7 @@ export function readLocalAccountWork(scope: object, state: ChatSessionState, cha
     if (view.outgoing?.status.kind === 'blocked' && view.outgoing.status.code === 'SEND_UNCONFIRMED') uncertain = true
   }
   if (uncertain) notes.push('有消息还没确认送达，请先核对对话。')
-  else if (hasUnsentWords(state) && !draft && !starting) notes.push('对话里还有待发送的内容或临时选择，请先检查。')
+  else if (hasUnsentWords({ ...state, wordsSaving: false }) && !draft && !starting) notes.push('对话里还有待发送的内容或临时选择，请先检查。')
   if (pending && hasWaitingMessage(pending)) notes.push(describeWaitingMessage(pending))
   return { starting, draftWarning: notes.join('') || undefined }
 }
