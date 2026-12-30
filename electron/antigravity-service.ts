@@ -9,7 +9,10 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { assertNoReparseComponents, assertSafeDataFile, localPathPresentSync } from './safe-local-data'
+import {
+  assertNoReparseComponents, assertSafeDataFile, ensureSafeDataDirectory, localPathPresentSync,
+  readSafeUtf8File, removeSafeDataFile, writeAtomicSafeUtf8File,
+} from './safe-local-data'
 import type { WorkbenchToolConfiguration, WorkbenchToolInstallation, WorkbenchToolState } from './workbench-tool-state'
 import type { AntigravityManagedKey } from './account-cli-provisioner'
 import type { AccountSourceTarget } from './account-source-switch'
@@ -193,6 +196,8 @@ export interface AntigravityServiceDependencies {
   architecture: NodeJS.Architecture
   env: NodeJS.ProcessEnv
   userHome: string
+  /** Windows 上记下尚未确认桌面端已读到的设置改写时间。缺省只在内存里记。 */
+  managerDataDirectory?: string
   executionMode: WindowsCliExecutionMode
   /**
    * 安装队列（I11）：同 key 复用同一次，双击不会装两遍；signal 中止时还在排队的直接出队；
@@ -596,8 +601,12 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   // 启动时的设置，起得比这早的那一份拿的是旧的，点「打开」时请客户先关掉，不能只看这一次点击写没写（别处已经写过，这次
   // 是 unchanged）。按进程启动时间判、不记「请关掉过」：客户自己关了、从开始菜单或桌面重新打开的，起得比改写晚，
   // 资源管理器已经换上新设置，不再请他关（复查 A 第 2 轮第 2 条）。开着的都比它晚（或都没开）以后清掉。
-  // 只记在这次运行里：星芒重启后没有这一笔，改写时开着、一直没关的那一份点「打开」会被直接叫到前面（同 #2156 以前）。
-  let windowsSettingsWrittenAt: number | null = null
+  // Antigravity 存插件偏好也会改 config.json 的时间。星芒另记自己的改写时间，重开后第一次打开桌面端时才读。
+  const windowsTimeFile = platform === 'win32' && deps.managerDataDirectory
+    ? path.join(deps.managerDataDirectory, 'antigravity-settings-written-at') : null
+  const windowsTimeLabel = 'Antigravity 设置改写时间'
+  let pendingWindowsWrite: { writtenAt: number } | null | undefined
+  let windowsTimeSave = Promise.resolve()
   // Windows 上撤以前那份环境变量时，通知被时限掐断以后补发的那一声（announceWindowsSettingsAgain）；发完清掉。
   let windowsAnnouncement: Promise<void> | null = null
   // 补发还没发完时星芒自己起过桌面端：第一次是在什么时候（起之前那一刻）。补发完清掉。
@@ -692,7 +701,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   async function clearLegacySettings(values: AntigravityEnvironmentValues): Promise<AntigravityEnvironmentClearOutcome> {
     if (platform !== 'win32') return (deps.clearMacosEnvironment ?? clearMacosAntigravityEnvironment)({ platform, homeDirectory: userHome })
     const outcome = await (deps.clearWindowsEnvironment ?? clearWindowsAntigravityEnvironment)(values, { platform, unannounced: announceWindowsSettingsAgain })
-    if (outcome === 'removed') noteWindowsSettingsWritten()
+    if (outcome === 'removed') await noteWindowsSettingsWritten()
     return outcome
   }
 
@@ -730,6 +739,8 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
               homeDirectory: userHome, platform,
               canReplace: (current) => !officialSelected() && sameJsonValue(current, blocks),
             }) === 'written'
+            // 环境变量可能已经被别处撤掉，迁入设置文件本身也算一次改写。
+            if (moved) await noteWindowsSettingsWritten()
           }
         }
         return { moved, outcome: await clearLegacySettings(values) }
@@ -909,7 +920,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
         },
       })
       // 哪一步写的都记（安装、打开命令行、后台跟、打开桌面端）：开着的桌面端不重读这个文件，哪一次都拿不到（复查 A 第 3 轮）。
-      if (outcome === 'written') noteWindowsSettingsWritten()
+      if (outcome === 'written') await noteWindowsSettingsWritten()
       return outcome
     })
   }
@@ -927,7 +938,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     const cleared = await deps.serializeSettingsWrite(async () => {
       const outcome = await (deps.clearSettingsFile ?? clearAntigravityConfigFile)({ homeDirectory: userHome, platform }, isManagedSettings)
       const restored = await restoreExternalSettings()
-      if (outcome === 'removed' || restored) noteWindowsSettingsWritten()
+      if (outcome === 'removed' || restored) await noteWindowsSettingsWritten()
       return { outcome, restored }
     })
     await retireLegacySettings()
@@ -1403,8 +1414,34 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   // 起得比这早的拿不到新设置（开着的不重读设置文件）。写完才记，之后从开始菜单、桌面打开的都读到新的。撤以前那份环境变量时
   // 同样记，那次的系统通知被时限掐断的，补发完再记一遍（announceWindowsSettingsAgain）。
   // Mac 上不用记：星芒起的那一份认设置的指纹（macSpawn），别处打开的本来就带不上设置。
-  function noteWindowsSettingsWritten(): void {
-    if (platform === 'win32') windowsSettingsWrittenAt = (deps.now ?? Date.now)()
+  async function noteWindowsSettingsWritten(): Promise<void> {
+    if (platform === 'win32') await saveWindowsSettingsTime((deps.now ?? Date.now)())
+  }
+
+  async function restoreWindowsSettingsTime(): Promise<void> {
+    if (!windowsTimeFile || pendingWindowsWrite !== undefined) return
+    try {
+      const raw = await readSafeUtf8File(windowsTimeFile, windowsTimeLabel, 16)
+      const writtenAt = Number(raw)
+      // 读盘期间可能已经跟随新线路改写。时钟拨回去后也不能一直要求客户重开。
+      if (pendingWindowsWrite !== undefined) return
+      const valid = raw === String(writtenAt) && Number.isSafeInteger(writtenAt) && writtenAt > 0
+      pendingWindowsWrite = valid && writtenAt <= (deps.now ?? Date.now)() ? { writtenAt } : null
+    } catch {
+      log('warn', 'antigravity.settings.time-unreadable', '上次改写 Antigravity 设置的时间没读到')
+    }
+  }
+
+  function saveWindowsSettingsTime(writtenAt: number | null): Promise<void> {
+    pendingWindowsWrite = writtenAt === null ? null : { writtenAt }
+    if (!windowsTimeFile) return Promise.resolve()
+    // 补发通知和打开后的清理都不在配置写入队列里。按发生顺序落盘，记录失败也保留本次运行的判断。
+    windowsTimeSave = windowsTimeSave.then(async () => {
+      if (writtenAt === null) return removeSafeDataFile(windowsTimeFile, windowsTimeLabel)
+      ensureSafeDataDirectory(path.dirname(windowsTimeFile), windowsTimeLabel)
+      await writeAtomicSafeUtf8File(windowsTimeFile, String(writtenAt), windowsTimeLabel)
+    }).catch(() => log('warn', 'antigravity.settings.time-not-saved', 'Antigravity 设置改写时间未能保存'))
+    return windowsTimeSave
   }
 
   /**
@@ -1417,11 +1454,12 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   function announceWindowsSettingsAgain(error: unknown): void {
     log('warn', 'antigravity.settings.unannounced', '以前写的 Antigravity 设置已撤掉，系统通知没发完，在后台补发', { error })
     const round: Promise<void> = announceWindowsSettingsAfter(windowsAnnouncement).finally(() => {
-      noteWindowsSettingsAnnounced()
+      const saved = noteWindowsSettingsAnnounced()
       if (windowsAnnouncement === round) {
         windowsAnnouncement = null
         windowsLaunchedWhileAnnouncing = null
       }
+      return saved
     })
     windowsAnnouncement = round
   }
@@ -1431,12 +1469,12 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
    * 补发完不能把它当成旧的、下次点「打开」请客户关掉它。那次起之前从开始菜单打开的照旧算旧；起之后、补发完之前
    * 从开始菜单打开的认不出来，跟以前一样最坏是那一份还用旧设置。比这晚的改写（写设置、撤设置）照旧算数。
    */
-  function noteWindowsSettingsAnnounced(): void {
-    if (platform !== 'win32') return
+  function noteWindowsSettingsAnnounced(): Promise<void> {
+    if (platform !== 'win32') return Promise.resolve()
     const announcedAt = (deps.now ?? Date.now)()
     const launchedAt = windowsLaunchedWhileAnnouncing
     const settledAt = launchedAt === null ? announcedAt : Math.min(announcedAt, launchedAt)
-    windowsSettingsWrittenAt = Math.max(windowsSettingsWrittenAt ?? settledAt, settledAt)
+    return saveWindowsSettingsTime(Math.max(pendingWindowsWrite?.writtenAt ?? settledAt, settledAt))
   }
 
   /** 等前一次补发发完再发这一次；发不完只记日志，不往外抛（打开桌面端那一步在等它）。 */
@@ -1524,13 +1562,14 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     }
     // 撤以前那份环境变量的那声通知没发完、正在补发时不等它（复查第 3 块 A7：升级后第一次打开，以前要干等最长两分钟）。
     // 打开的这一份设置是直接交给它的，不靠这声通知；下面记下这次起的时刻，补发完记改写时刻时不把它当成旧的。
+    await restoreWindowsSettingsTime()
     const processes = await windowsDesktopProcesses(executable)
     const running = processes === null ? null : processes.length > 0
     // 开着的里头有起得比最近一次改写早的（这次刚改的，或者之前装、打开命令行、后台跟时改的）：它拿的是旧的（或没有），请客户先关掉。
     // 启动时间读不出来的也算早。主程序和它的辅助进程同名同路径，只要主程序早就算早。
     // 看不出开没开着就照常打开：开着的话第二个自己退出、把原来的叫到前面，最坏是客户看到的还是旧设置，不会开出两个。
-    const writtenAt = windowsSettingsWrittenAt
-    if (writtenAt !== null && processes?.some((startedAt) => startedAt === null || startedAt <= writtenAt)) {
+    const pending = pendingWindowsWrite
+    if (pending && processes?.some((startedAt) => startedAt === null || startedAt <= pending.writtenAt)) {
       return { opened: false, closeFirst: true }
     }
     // yoyo 11-23「Antigravity 免核签名」：装好的 Antigravity.exe 本身没有签名（只有安装包有），打开前不核
@@ -1551,8 +1590,9 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       env: environment ? withAntigravityEnvironment(commandEnvironment(env), environment) : withoutManagedAntigravityEnvironment(commandEnvironment(env)),
       windowsHide: false,
     }, chinese, (port) => resolveWindowsAntigravityDebugPortListeners(port, { env, netstatExecutable: windowsNetstat(), run: execute }), isPortOpen)
-    if (processes !== null) windowsSettingsWrittenAt = null
     if (windowsAnnouncement) windowsLaunchedWhileAnnouncing ??= launchedAt
+    // 启动途中可能又换了线路，哪怕两笔落在同一毫秒，也只能消掉刚才核对过的那一笔。
+    if (processes !== null && pending && pending === pendingWindowsWrite) await saveWindowsSettingsTime(null)
     log('info', 'antigravity.desktop.opened', '已打开 Antigravity', { running, outcome, official, chinese: chinese !== null })
     return { opened: true }
   }
