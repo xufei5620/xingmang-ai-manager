@@ -21,7 +21,7 @@ interface UpdatesScene {
 
 function UpdatesPreview({ data, context }: { data: UpdatesScene; context: PreviewContext }) {
   const [update, setUpdate] = useState<UpdateState>(data.update ?? { status: 'available', version: '1.0.1' })
-  const [updatePreferences, setUpdatePreferences] = useState({ downloadAutomatically: true })
+  const [updatePreferences, setUpdatePreferences] = useState({ checkUpdatesOnStart: true, downloadAutomatically: true })
   const [updating, setUpdating] = useState(data.updating ?? false)
   useSteps(data.steps)
   return (
@@ -34,7 +34,7 @@ function UpdatesPreview({ data, context }: { data: UpdatesScene; context: Previe
         {...updatePreferences}
         runningTaskCount={data.runningTasks ?? 0}
         uninstall={{ dataSizeLabel: '1.7 GB', toolsSizeLabel: '1.6 GB', onUninstall: succeed }}
-        onPreferencesChange={(change) => setUpdatePreferences({ ...updatePreferences, ...change })}
+        onPreferencesChange={(change) => setUpdatePreferences((current) => ({ ...current, ...change }))}
         onCheck={() => setUpdate({ status: 'available', version: '1.0.1' })}
         onDownload={() => setUpdate({ status: 'ready', version: '1.0.1' })}
         onCancelDownload={() => setUpdate({ status: 'available', version: '1.0.1' })}

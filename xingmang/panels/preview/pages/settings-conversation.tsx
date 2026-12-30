@@ -16,7 +16,7 @@ function ConversationPreview({ data, context }: { data: ConversationScene; conte
   const [teamwork, setTeamwork] = useState({ enabled: true, crossCheck: true, memberIds: ['deepseek', 'codex', 'claude-code', 'grok'] as ReadonlyArray<string> })
   const [style, setStyle] = useState<ConversationStyle>('chat')
   const [styleOverrides, setStyleOverrides] = useState<Readonly<Record<string, ConversationStyle>>>({})
-  const [work, setWork] = useKept('work', { folderLabel: 'D:\\项目', instructions: '用中文回答；修改文件前先告知我', omitAiSignature: false, autoUpdateTools: false })
+  const [work, setWork] = useKept('work', { folderLabel: 'D:\\项目', instructions: '用中文回答；修改文件前先告知我', claudeWritesInsideProject: false, omitAiSignature: false, autoUpdateTools: false })
   const [draft, setDraft] = useKept<string | undefined>('instructions-draft', undefined)
   useSteps(data.steps)
   return (

@@ -26,6 +26,7 @@ export interface WorkPreferences {
   /** 只给客户看的名字，不是拿去用的路径。 */
   folderLabel: string
   instructions: string
+  claudeWritesInsideProject: boolean
   omitAiSignature: boolean
   autoUpdateTools: boolean
 }
@@ -51,7 +52,7 @@ interface ConversationPageProps {
   onTeamworkChange?(change: Partial<TeamworkPreferences>): void
   onStyleChange?(style: ConversationStyle): void
   onStyleOverride?(providerId: string, style: ConversationStyle): void
-  onWorkChange(change: Partial<Pick<WorkPreferences, 'omitAiSignature' | 'autoUpdateTools'>>): void
+  onWorkChange(change: Partial<Pick<WorkPreferences, 'claudeWritesInsideProject' | 'omitAiSignature' | 'autoUpdateTools'>>): void
   onPickFolder(): void
   /** 没存就关掉的自定义指令。放在外面，去看别的页再回来还在。 */
   instructionsDraft?: string
@@ -212,6 +213,11 @@ export function ConversationPage(props: ConversationPageProps) {
       <SettingsCard>
         <SettingsRow title="工作文件夹" description={<><span>{work.folderLabel}</span><br />用于命令行工具和插件，首页对话和智能编程需单独选择。</>}><Button onClick={props.onPickFolder}><Icon name="folder-open" size={16} />更改</Button></SettingsRow>
         <SettingsRow title="自定义指令" description={props.instructionsDraft !== undefined && props.instructionsDraft.trim() !== work.instructions.trim() ? '有未保存的修改' : work.instructions || '未设置'} className="settings-one-line"><Button onClick={() => setEditing(true)}>编辑</Button></SettingsRow>
+        {!unavailable.includes('claudeWritesInsideProject') && (
+          <SettingsRow title="只在项目文件夹内写入" description="仅对星芒配置的 Claude Code 生效，需重新打开。只限制新建和修改文件，读取文件和终端命令不受此限制。你在 Claude Code 里设过这一项，就沿用你的设置。">
+            <Switch label="只在项目文件夹内写入" checked={work.claudeWritesInsideProject} onChange={(claudeWritesInsideProject) => props.onWorkChange({ claudeWritesInsideProject })} />
+          </SettingsRow>
+        )}
         {!unavailable.includes('omitAiSignature') && <SettingsRow title="提交代码时不添加 AI 署名" description="仅对星芒配置的 Claude Code 和星芒内的 Claude Code 对话生效"><Switch label="提交代码时不添加 AI 署名" checked={work.omitAiSignature} onChange={(omitAiSignature) => props.onWorkChange({ omitAiSignature })} /></SettingsRow>}
         <SettingsRow title="命令行工具始终安装最新版本"><Switch label="命令行工具始终安装最新版本" checked={work.autoUpdateTools} onChange={(autoUpdateTools) => props.onWorkChange({ autoUpdateTools })} /></SettingsRow>
       </SettingsCard>

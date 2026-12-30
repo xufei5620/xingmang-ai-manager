@@ -13,7 +13,7 @@ const settings: UiSettings = {
   theme: 'system', highContrast: false, scale: '100', largeText: false, reduceMotion: false, hardwareAcceleration: true,
   launchAtLogin: false, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: true,
   notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true,
-  route: 'auto', remindRestart: true, downloadSource: 'auto', omitAiSignature: false, autoUpdateTools: false,
+  route: 'auto', remindRestart: true, downloadSource: 'auto', claudeWritesInsideProject: false, omitAiSignature: false, autoUpdateTools: false,
   sendErrorReports: true, shareUsageStatistics: true, checkUpdatesOnStart: true, downloadUpdatesAutomatically: true,
 }
 
@@ -40,7 +40,8 @@ describe('device settings', () => {
   })
 
   it('resets the appearance without the settings this computer cannot change', () => {
-    expect(pickResettable(['theme', 'highContrast'])).toEqual({ scale: '100', largeText: false, reduceMotion: false, hardwareAcceleration: true })
+    expect(pickResettable(['theme', 'highContrast'])).toEqual({ resetTextSize: true, reduceMotion: false })
+    expect(pickResettable([])).toEqual({ resetTextSize: true, theme: 'system', reduceMotion: false, highContrast: false })
   })
 
   it('marks the window only for the display settings that are on', () => {

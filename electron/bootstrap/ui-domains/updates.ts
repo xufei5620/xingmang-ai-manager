@@ -145,7 +145,12 @@ export function createUpdatesRuntime(environment: UiDomainEnvironment): UiDomain
   // 经典界面打开后由界面叫这一次（update:startup）；1.0 由主进程自己来，等开机那阵静下来。
   void environment.accountSessionReady
     .then(() => hostOptions.startupQuiet?.whenOver())
-    .then(() => (disposed ? undefined : updater.startup()))
+    .then(() => {
+      if (disposed) return
+      // 安静期内客户可能改过选项。只跳过普通的启动检查，已知的最低版本要求仍要处理。
+      if (!updater.getState().requiredVersion && systemService.readStoredConfig().checkUpdatesOnStartup === false) return
+      return updater.startup()
+    })
     .catch(reportFailure('ui.startup.failed'))
 
   function start(event: string, operation: () => Promise<unknown>): UiResult<{ readonly started: true }, UiUpdateErrorCode> {

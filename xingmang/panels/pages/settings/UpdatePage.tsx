@@ -38,6 +38,7 @@ interface UpdatePageProps extends UpdateHandlers {
   isMac?: boolean
   dark: boolean
   releases: ReadonlyArray<ReleaseNote>
+  checkUpdatesOnStart: boolean
   downloadAutomatically: boolean
   runningTaskCount: number
   /** 装之前要说的一句，下载好了、能点“重启更新”时才显示。 */
@@ -46,7 +47,7 @@ interface UpdatePageProps extends UpdateHandlers {
   uninstall?: { dataSizeLabel?: string; toolsSizeLabel?: string; onUninstall(choice: UninstallChoice): Promise<SettingsActionResult> }
   /** Mac 客户自己卸载应用前，只撤下星芒给命令行加的提醒和状态行。 */
   onRemoveCliHooks?(): Promise<SettingsActionResult>
-  onPreferencesChange(change: { downloadAutomatically: boolean }): void
+  onPreferencesChange(change: { checkUpdatesOnStart: boolean } | { downloadAutomatically: boolean }): void
 }
 
 interface UpdateSummary {
@@ -145,7 +146,10 @@ export function UpdatePage(props: UpdatePageProps) {
         <>
           <SettingsHeading>更新</SettingsHeading>
           <SettingsCard>
-            <SettingsRow title="自动下载更新" description="星芒启动时会检查更新。开启后会自动下载，并可能在启动、空闲或退出时自动安装。">
+            <SettingsRow title="启动时检查新版本" description="关闭后仍可手动检查，运行期间的定时检查不受影响。">
+              <Switch label="启动时检查新版本" checked={props.checkUpdatesOnStart} onChange={(checkUpdatesOnStart) => props.onPreferencesChange({ checkUpdatesOnStart })} />
+            </SettingsRow>
+            <SettingsRow title="自动下载更新" description="开启后，自动检查发现新版本时会下载，并可能在启动、空闲或退出时自动安装。">
               <Switch label="自动下载更新" checked={props.downloadAutomatically} onChange={(downloadAutomatically) => props.onPreferencesChange({ downloadAutomatically })} />
             </SettingsRow>
           </SettingsCard>

@@ -23,6 +23,8 @@ function createFixture(initial: Partial<UpdateSnapshot> = {}, confirmed = true, 
   packageSite?: 'xm' | 'api'
   allowlist?: readonly string[]
   cleanup?: ReturnType<typeof cleanupFixture>
+  settings?: { checkUpdatesOnStartup?: boolean; autoUpdate?: boolean }
+  startupQuiet?: Promise<void>
 } = {}) {
   let current = updateSnapshot(initial)
   const listeners = new Set<(snapshot: UpdateSnapshot) => void>()
@@ -46,11 +48,12 @@ function createFixture(initial: Partial<UpdateSnapshot> = {}, confirmed = true, 
     externalShell: { openExternal },
     hostOptions: {
       updaterService: updater, broadcastUpdate, confirmUpdateInstall: confirm, packageSite: options.packageSite,
+      startupQuiet: options.startupQuiet && { whenOver: () => options.startupQuiet },
       providerRoots: options.cleanup?.roots,
       externalUrlAllowlist: options.allowlist ?? [appReleaseDownloadUrl, apiSiteAppReleaseDownloadUrl],
     },
     userDataDirectory: options.cleanup?.directory,
-    systemService: options.cleanup?.system,
+    systemService: { ...options.cleanup?.system, readStoredConfig: () => options.settings ?? {} },
     runtimeLog,
     accountSessionReady: Promise.resolve(),
   } as unknown as UiDomainEnvironment
@@ -316,6 +319,38 @@ describe('updates domain', () => {
     await settled()
     expect(closed.updater.startup).not.toHaveBeenCalled()
     expect(closed.listeners.size).toBe(0)
+  })
+
+  it('respects a saved startup opt-out even with automatic downloads enabled, while allowing manual checks', async () => {
+    const f = createFixture({}, true, { settings: { checkUpdatesOnStartup: false, autoUpdate: true } })
+    await settled()
+    expect(f.updater.startup).not.toHaveBeenCalled()
+    expect(f.updater.check).not.toHaveBeenCalled()
+    expect(f.updater.download).not.toHaveBeenCalled()
+    await expect(f.service.check()).resolves.toMatchObject({ ok: true })
+    expect(f.updater.check).toHaveBeenCalledExactlyOnceWith({ manual: true })
+  })
+
+  it.each([true, false])('uses the latest startup preference after the quiet period (enabled: %s)', async (enabled) => {
+    let release!: () => void
+    const startupQuiet = new Promise<void>((resolve) => { release = resolve })
+    const settings = { checkUpdatesOnStartup: !enabled, autoUpdate: false }
+    const f = createFixture({}, true, { settings, startupQuiet })
+    await settled()
+    expect(f.updater.startup).not.toHaveBeenCalled()
+    settings.checkUpdatesOnStartup = enabled
+    release()
+    await settled()
+    expect(f.updater.startup).toHaveBeenCalledTimes(enabled ? 1 : 0)
+    expect(f.runtimeLog.exception).not.toHaveBeenCalled()
+  })
+
+  it('keeps a known required update active when startup checks are off', async () => {
+    const f = createFixture({}, true, { settings: { checkUpdatesOnStartup: false } })
+    f.push({ requiredVersion: '1.0.2' })
+    await settled()
+    expect(f.updater.startup).toHaveBeenCalledOnce()
+    await expect(f.service.getState()).resolves.toMatchObject({ data: { required: true } })
   })
 
   it('answers at once and tells the result through events', async () => {

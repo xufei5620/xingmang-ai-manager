@@ -7,7 +7,7 @@ import { UpdatePage } from './UpdatePage'
 vi.mock('../../ui/Dialog', () => ({ Dialog: ({ children }: { children: ReactNode }) => children }))
 
 function drawPage(change: Partial<Parameters<typeof UpdatePage>[0]>) {
-  return renderToStaticMarkup(<UpdatePage state={{ status: 'current' }} currentVersion="1.0.0" dark={false} releases={[]}
+  return renderToStaticMarkup(<UpdatePage checkUpdatesOnStart state={{ status: 'current' }} currentVersion="1.0.0" dark={false} releases={[]}
     downloadAutomatically runningTaskCount={0} onCheck={vi.fn()} onDownload={vi.fn()} onRestart={vi.fn()} onPreferencesChange={vi.fn()} {...change} />)
 }
 

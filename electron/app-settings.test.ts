@@ -823,6 +823,24 @@ describe('UI and window preferences', () => {
     expect(readAppSettings(filePath).textSizeChosen).toBe(true)
   })
 
+  it.each([true, false])('resumes following Windows text size after an appearance reset with large text %s', async (largeText) => {
+    const filePath = temporarySettingsPath()
+    await updateAppSettings(filePath, { version: 2, uiScale: '125', largeText: !largeText })
+    await updateAppSettings(filePath, { version: 2, uiScale: 'auto', largeText, followSystemTextSize: true })
+    await updateAppSettings(filePath, { version: 2, theme: 'light' })
+    const reset = readAppSettings(filePath)
+    expect(reset).not.toHaveProperty('textSizeChosen')
+    expect(reset).not.toHaveProperty('uiScale')
+    expect(reset.followSystemTextSize).toBe(true)
+    expect(reset.largeText === true).toBe(largeText)
+
+    for (const choice of [{ largeText: false }, { largeText: true }, { uiScale: 'auto' }, { uiScale: '100' }] as const) {
+      const chosen = mergeAppSettings(reset, { version: 2, ...choice })
+      expect(chosen.textSizeChosen).toBe(true)
+      expect(chosen).not.toHaveProperty('followSystemTextSize')
+    }
+  })
+
   it('rejects malformed persisted notification preferences without discarding other settings', () => {
     const filePath = temporarySettingsPath()
     fs.writeFileSync(filePath, JSON.stringify({ ...settings({ uiSkin: 'mist' }), desktopNotifications: 'enabled' }), 'utf8')

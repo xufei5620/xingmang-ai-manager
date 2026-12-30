@@ -14,11 +14,9 @@ type DevicePageProps = HostSettingsProps<'settings'>
 /** 「恢复默认」改回去的几项。跟主进程没设过时的默认一样。 */
 export const defaultAppearance: UiUpdateSettingsInput = {
   theme: 'system',
-  scale: '100',
-  largeText: false,
+  resetTextSize: true,
   reduceMotion: false,
   highContrast: false,
-  hardwareAcceleration: true,
 }
 
 /** 这台电脑上改不了的不带上，免得一项不行整次都算没存成。 */
@@ -35,8 +33,8 @@ function LoadedSettings({ props, section, children }: { props: DevicePageProps; 
 function GeneralSettings(props: DevicePageProps) {
   return (
     <LoadedSettings props={props} section="general">
-      {(settings, { unavailable, launchAtLoginNote }, change) => (
-        <GeneralPage platform={props.platform} preferences={settings} unavailable={unavailable} launchNote={launchAtLoginNote ?? undefined} onChange={change} />
+      {(settings, { unavailable, launchAtLoginNote, partialNotifications }, change) => (
+        <GeneralPage platform={props.platform} preferences={settings} unavailable={unavailable} partialNotifications={partialNotifications} launchNote={launchAtLoginNote ?? undefined} onChange={change} />
       )}
     </LoadedSettings>
   )
