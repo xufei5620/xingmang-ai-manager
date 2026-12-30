@@ -55,7 +55,7 @@ describe('canvas service: a board that is stored apart takes its records along',
     const answer = hold<Response>()
     fixture.relay.mockReturnValueOnce(answer.promise)
     dataOf(await service.generateImages(draw({ projectId: from })))
-    await vi.waitFor(() => expect(fixture.relay).toHaveBeenCalled())
+    await fixture.seen(() => expect(fixture.relay).toHaveBeenCalled())
     const { projectId } = dataOf(await service.createProject({ turnsFrom: from }))
     expect(dataOf(await service.listTurns({ place: 'board', projectId }))[0].outputs).toEqual([expect.objectContaining({ status: 'running' })])
     answer.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
