@@ -454,7 +454,8 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     onMoveTidyFile: (companionId, fileId, targetFolderId) => editPlan(companionId, { moveFile: { fileId, targetFolderId } }),
     onRenameTidyFolder: (companionId, folderId, name) => editPlan(companionId, { renameFolder: { folderId, name } }),
     onConfirmTidy: (companionId) => onPlan(companionId, 'confirm', ({ planId, revision }) => options.service().confirmTidyPlan({ companionId, planId, revision })),
-    onContinueTidy: (companionId) => onPlan(companionId, 'continue-tidy', ({ planId }) => options.service().continueTidyPlan({ companionId, planId })),
+    onContinueTidy: (companionId, save) => onPlan(companionId, 'continue-tidy', ({ planId }) =>
+      options.service().continueTidyPlan({ companionId, planId, ...save })),
     onRestoreTidy: (companionId, runId) => runId === undefined
       ? onPlan(companionId, 'restore', ({ planId }) => options.service().restoreTidyPlan({ companionId, planId }))
       : onBot(companionId, 'restore', async () => (await call(() => options.service().restoreTidyPlan({ companionId, planId: runId }), showBot)).ok),

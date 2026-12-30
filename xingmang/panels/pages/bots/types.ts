@@ -121,7 +121,7 @@ export interface BotsActions {
   onRenameTidyFolder(companionId: string, folderId: string, name: string): ActionResult
   onConfirmTidy(companionId: string): ActionResult
   /** 接着做没做成的那些，不再用 AI。 */
-  onContinueTidy(companionId: string): ActionResult
+  onContinueTidy(companionId: string, save?: { planId: string; saveRevision: number }): ActionResult
   /** 传 runId 就是还原历史里的那一次。 */
   onRestoreTidy(companionId: string, runId?: string): ActionResult
   onOpenTidyFolder(companionId: string, folderId?: string): ActionResult

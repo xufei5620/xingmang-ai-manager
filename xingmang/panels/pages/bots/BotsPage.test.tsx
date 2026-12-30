@@ -244,6 +244,20 @@ describe('BotsPage', () => {
     expect(tidy).toContain('选择要整理的文件夹')
   })
 
+  it('offers a save-only retry instead of progress or another run for an unsettled tidy', () => {
+    const plan = tidyMovingBot.result as CompanionTidyPlan
+    const html = renderBot({
+      ...tidyMovingBot, state: 'awaiting-confirmation', statusLabel: '还原记录待保存',
+      attentionText: '检查磁盘空间后重新保存，文件不会再移动。', needsCustomer: true,
+      result: { ...plan, phase: 'save-pending' },
+    })
+    expect(html).toContain('检查磁盘空间')
+    expect(readButton(html, '重新保存')).not.toBe('')
+    expect(html).not.toContain('role="progressbar"')
+    expect(html).not.toContain('立即运行')
+    expect(readButton(html, '更换文件夹')).toContain('disabled')
+  })
+
   it('offers to restore again when some files were not put back', () => {
     const { bot } = botsScenarios.应用7_Bot_整理3移动中!.view as { bot: CompanionDetail }
     const plan = bot.result as CompanionTidyPlan
