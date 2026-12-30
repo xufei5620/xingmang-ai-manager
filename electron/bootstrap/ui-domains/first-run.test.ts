@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { IpcMainInvokeEvent } from 'electron'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createMockUiBackend } from '../../../xingmang/core'
 import { createAccountWorkGate } from '../../account-work-gate'
 import type { FirstRunProvider } from '../../first-run/default-tool'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
@@ -32,6 +33,7 @@ function createDataDirectory(): string {
 function createFixture(platform: NodeJS.Platform = 'linux', windowsExecutionMode: 'trusted-only' | 'same-user' = 'same-user', userDataDirectory = createDataDirectory()) {
   const world = {
     lease: { siteId: 'xm', userId: 7, sessionRevision: 1 } as UiAccountLease | null,
+    offline: false,
     ready: false,
     sent: [] as string[],
     events: [] as FirstRunDomainEvent[],
@@ -58,7 +60,7 @@ function createFixture(platform: NodeJS.Platform = 'linux', windowsExecutionMode
   const ports: FirstRunPorts = {
     chat: {
       listProviders: async () => [{
-        id: 'codex', displayName: 'Codex', homepageFeatured: true, availability: world.ready ? 'ready' : 'not-installed',
+        id: 'codex', displayName: 'Codex', homepageFeatured: true, availability: world.offline ? 'unavailable' : world.ready ? 'ready' : 'not-installed',
         permissionSupport: world.ready ? { supported: true, modes: ['ask'], defaultMode: 'ask' } : { supported: false },
         billingSource: { activeSource: 'xingmang-account' },
       }] satisfies FirstRunProvider[],
@@ -107,10 +109,42 @@ function createFixture(platform: NodeJS.Platform = 'linux', windowsExecutionMode
     await host.prepareToQuit()
     host.dispose()
   }
-  return { world, host, systemService, call, state, close, whenToolReady: vi.mocked(ports.whenToolReady) }
+  return { world, host, systemService, call, state, close, whenToolReady: vi.mocked(ports.whenToolReady), chat: ports.chat }
 }
 
 describe('first run runtime', () => {
+  it('checks the unreachable default only once for concurrent catalogs from the current sign-in', async () => {
+    const { world, host, state, chat, close } = createFixture()
+    const reads = vi.spyOn(chat, 'listProviders')
+    try {
+      world.offline = true
+      expect((await state()).installState).toMatchObject({ providerId: 'codex', phase: 'idle', actionHint: 'retry' })
+      const result = await createMockUiBackend().chat.listProviders()
+      if (!result.ok || !world.lease) throw new Error('expected a catalog')
+      const current = { ...result.data, lease: world.lease }
+      const recovered = { ...current, providers: current.providers.map(tool => ({ ...tool, availability: 'ready' as const })) }
+      reads.mockClear()
+      host.onHomeProviders({ ...recovered, lease: { ...world.lease, sessionRevision: 0 } })
+      host.onHomeProviders({ ...recovered, lease: { ...world.lease, userId: 8 } })
+      host.onHomeProviders({ ...recovered, providers: recovered.providers.filter(tool => tool.id !== 'codex') })
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(reads).not.toHaveBeenCalled()
+
+      world.offline = false
+      world.ready = true
+      host.onHomeProviders(recovered)
+      host.onHomeProviders(structuredClone(recovered))
+      await until(async () => expect((await state()).installState.phase).toBe('ready'))
+      host.onHomeProviders(recovered)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(reads).toHaveBeenCalledTimes(1)
+      expect(world.installs).toHaveLength(0)
+      expect(world.sent).toHaveLength(0)
+    } finally {
+      await close()
+    }
+  })
+
   it('repairs only the installed provider and checks again before sending the held message', async () => {
     const { world, systemService, whenToolReady, call, state, close } = createFixture()
     let configured = false

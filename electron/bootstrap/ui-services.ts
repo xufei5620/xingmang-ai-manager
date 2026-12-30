@@ -592,6 +592,7 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
   const status = index && chat && options.domains
     ? createChatStatus({
         index, service: chat.service, currentLease: options.domains.readAccountLease,
+        onCatalog: snapshot => domains?.onHomeProviders(snapshot),
         reads: createChatReadStore(options.userDataDirectory), dataDirectory: options.userDataDirectory,
         platform: options.platform, system: options.domains.systemService,
       })

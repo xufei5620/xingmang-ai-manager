@@ -49,10 +49,11 @@ async function fixture(records: IndexedConversation[] = [record(1)], currentLeas
     },
     sendMessage: vi.fn(async () => ({ ok: false as const, error: failure('CONVERSATION_IN_USE') })),
   }
-  const open = () => createChatStatus({ index, currentLease, service, reads, platform: 'win32' })
+  const onCatalog = vi.fn()
+  const open = () => createChatStatus({ index, currentLease, service, reads, platform: 'win32', onCatalog })
   const host = open()
   return {
-    open, host, index, reads, service, listeners,
+    open, host, index, reads, service, listeners, onCatalog,
     emit(event: ChatDomainEvent) { for (const listener of listeners) listener(event) },
     status: host.methods.getConversationStatus,
     mark: host.methods.markConversationRead,
@@ -420,7 +421,7 @@ describe('conversation status in the main window', () => {
   })
 
   it('never replaces newer tool facts with an older catalog response or another account', async () => {
-    const { status, host, service, emit } = await fixture()
+    const { status, host, service, emit, onCatalog } = await fixture()
     const seed = take(await service.listProviders())
     const newer = { ...seed, lease, providers: seed.providers.map(p => ({ ...p, availability: 'ready' as const })) }
     const older = { ...seed, lease, providers: seed.providers.map(p => ({ ...p, availability: 'not-installed' as const })) }
@@ -429,6 +430,7 @@ describe('conversation status in the main window', () => {
     emit({ type: 'providers-changed', sessionRevision: 3, snapshot: newer })
     await pending
     emit({ type: 'providers-changed', sessionRevision: 3, snapshot: { ...older, lease: { ...lease, userId: 9 } } })
+    expect(onCatalog).toHaveBeenCalledExactlyOnceWith(newer)
     expect(take(await status()).tools.map(tool => tool.installed)).toEqual([true, true, true])
     expect(catalog).toHaveBeenCalledOnce()
     host.pause()

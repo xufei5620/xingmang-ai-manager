@@ -21,7 +21,7 @@ import { createInstallFailureObserver } from '../../usage-stats'
 import { resolveSharedElevatedInstallPrompt } from '../elevated-install-prompt'
 import { buildInstallNotice } from '../install-notice'
 import { closeToolInstalls, readInstallDiskSpace, resolveToolInstalls } from '../tool-installs'
-import type { UiDomainEnvironment, UiDomainRuntime } from './types'
+import type { UiAccountTicket, UiDomainEnvironment, UiDomainRuntime } from './types'
 
 /** 从对话服务和工具密钥那两边借的几样，由 createRegisteredFirstRunRuntime 接好。 */
 export interface FirstRunPorts {
@@ -178,6 +178,24 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     void host.onToolsChanged().catch((error: unknown) => runtimeLog.exception('main', 'first_run.refresh_failed', error))
   }
 
+  // 余额读通只说明能再问一次。等对话服务真的读到了这一家，才让首次引导照原规则决定装不装。
+  let recovering: UiAccountTicket | undefined
+  async function checkRecovery(reached: readonly string[]): Promise<void> {
+    const account = environment.captureAccount()
+    if (!account) return
+    const { sessionRevision } = account.lease
+    const result = await host.service.getState()
+    if (!result.ok || !account.isCurrent() || account.lease.sessionRevision !== sessionRevision || recovering?.isCurrent()) return
+    const { phase, actionHint, providerId } = result.data.installState
+    if (phase !== 'idle' || actionHint !== 'retry' || !providerId || !reached.includes(providerId)) return
+    recovering = account
+    try {
+      await host.onToolsChanged()
+    } finally {
+      if (recovering === account) recovering = undefined
+    }
+  }
+
   const unsubscribe = ports.subscribeToolsChanged(refreshTools)
 
   return {
@@ -193,6 +211,9 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     },
     transitionSettled: () => host.transitionSettled(),
     online: refreshTools,
+    homeProviders(reached) {
+      void checkRecovery(reached).catch((error: unknown) => runtimeLog.exception('main', 'first_run.refresh_failed', error))
+    },
     // 正在装的由安装队列那一问管，这里再报就要连问两次。
     activeWork() {
       const message = host.pendingMessage()
