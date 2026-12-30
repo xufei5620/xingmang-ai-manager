@@ -8,7 +8,16 @@ export const FOLDER_SCAN_LIMITS = { maxEntries: 20_000, maxDurationMs: 3_000 } a
 export interface FolderScan {
   /** false：文件太多或者看得太久，没看完，不能拿来下结论。 */
   readonly complete: boolean
-  readonly files: ReadonlyMap<string, Readonly<{ relative: string; stamp: string; size: number }>>
+  readonly files: ReadonlyMap<string, ScannedFile>
+}
+
+export interface ScannedFile {
+  readonly relative: string
+  readonly stamp: string
+  readonly size: number
+  readonly link: boolean
+  /** 前后两次一样，就是中间没人写过。刚写完的不给，那几秒里再写一次有的盘上时间看不出来。 */
+  readonly version: string | null
 }
 
 export interface FolderScanChange {
@@ -22,9 +31,13 @@ export interface FolderScanLimits {
   readonly maxDurationMs: number
 }
 
+const freshlyWrittenMs = 3_000
+/** 客户打开文件夹看一眼，系统自己就会写。 */
+const systemFiles = new Set(['.ds_store', 'thumbs.db'])
+
 /** 只记名字、大小和修改时间，不读内容，也不跟着链接走到文件夹外面去。 */
 export async function scanFolder(folder: ProjectFolder, limits: FolderScanLimits = FOLDER_SCAN_LIMITS, now: () => number = Date.now): Promise<FolderScan> {
-  const files = new Map<string, { relative: string; stamp: string; size: number }>()
+  const files = new Map<string, ScannedFile>()
   const startedAt = now()
   const pending = ['']
   let entries = 0
@@ -48,9 +61,12 @@ export async function scanFolder(folder: ProjectFolder, limits: FolderScanLimits
         pending.push(relative)
         continue
       }
+      if (systemFiles.has(entry.name.toLowerCase())) continue
       try {
         const stats = await fs.promises.lstat(path.join(folder.real, relative))
-        files.set(fileKey(relative), { relative, size: stats.size, stamp: `${stats.size}:${stats.mtimeMs}:${stats.ino}` })
+        const stamp = `${stats.size}:${stats.mtimeMs}:${stats.ino}`
+        const settled = Date.now() - Math.max(stats.ctimeMs, stats.mtimeMs) > freshlyWrittenMs
+        files.set(fileKey(relative), { relative, size: stats.size, stamp, link: stats.isSymbolicLink(), version: settled ? `${stamp}:${stats.ctimeMs}` : null })
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return { complete: false, files }
       }

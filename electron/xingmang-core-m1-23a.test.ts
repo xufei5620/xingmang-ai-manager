@@ -47,7 +47,7 @@ describe('xingmang/core M1-23a taskRollback & second-AI review contracts', () =>
     expect(TASK_FILE_OPERATIONS).toEqual(['created', 'modified', 'moved', 'deleted'])
     expect(TASK_ROLLBACK_BLOCK_REASONS).toContain('ran-by-command')
     expect(TASK_ROLLBACK_BLOCK_REASONS).toContain('oversized-without-backup')
-    expect(TASK_ROLLBACK_COMMAND_UNTRACKED_NOTICE).toContain('退不回来')
+    expect(TASK_ROLLBACK_COMMAND_UNTRACKED_NOTICE).toContain('无法撤销')
     expect(TASK_ROLLBACK_OVERSIZED_NOTICE).toContain('退不回来')
 
     const backend = createMockUiBackend({ scenario: 'ready', siteId: 'xm', userId: 77 })

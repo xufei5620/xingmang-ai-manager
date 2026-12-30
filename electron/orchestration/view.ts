@@ -13,6 +13,7 @@ import type {
   TeamworkTaskStatus,
   TeamworkTaskStep,
 } from '../ui-bridge/core/teamwork-contract'
+import type { CommandOriginalsKept } from '../task-rollback'
 import { activeTasks, failedPlan, finishedStatuses, isCoordinatorBusy, rejectedCoordinatorIds, stuckStatuses, type StoredRound, type StoredTask, type StoredTeamwork } from './state'
 
 const statusLabels: Readonly<Record<TeamworkTaskStatus, string>> = {
@@ -145,6 +146,25 @@ function buildInterruption(team: StoredTeamwork, task: StoredTask): TeamworkInte
 }
 
 /** 只提取简单查看命令的文件名用于说明，不保存命令，也不据此决定权限。 */
+/** 命令会改到什么事先说不准。跑以前留得下原样的才说能撤销，留不下的照实写。 */
+export function describeCommandApproval(originals: CommandOriginalsKept, forReview: boolean): Pick<TeamworkApproval, 'detail' | 'canUndo'> {
+  const purpose = forReview ? '用于查看文件内容。' : ''
+  const { complete, kept, missing } = originals
+  if (!complete) return { canUndo: false, detail: `${purpose}文件夹里的文件太多，没能先保存原文件。这条命令改动的文件无法撤销。` }
+  if (missing.length === 0) return { canUndo: true, detail: `${purpose}命令对项目文件的修改可以撤销。安装的组件、Git 记录和文件夹以外的影响无法撤销。` }
+  if (kept === 0) return { canUndo: false, detail: `${purpose}没能先保存原文件。这条命令改动的文件无法撤销。` }
+  const names = missing.slice(0, 3).map((name) => `「${cleanLine(name, 60)}」`).join('、')
+  return { canUndo: true, detail: `${purpose}命令修改的文件大多可以撤销。${names}${missing.length > 3 ? `等 ${missing.length} 个文件` : ''}没能先保存原文件，改动后无法撤销。` }
+}
+
+/** 客户看着那张卡点的同意，只算到卡上写的为止。 */
+export function losesOriginals(shown: CommandOriginalsKept, now: CommandOriginalsKept): boolean {
+  if (!shown.complete || shown.kept === 0 && shown.missing.length > 0) return false
+  if (!now.complete) return true
+  const known = new Set(shown.missing)
+  return now.missing.some((name) => !known.has(name))
+}
+
 export function describeDenial(approval: TeamworkApproval): string {
   if (approval.command !== null) {
     const name = /^(?:type|cat|Get-Content)\s+(?:-(?:Literal)?Path\s+)?["']?(?:\.[\\/])?([\p{L}\p{N}_-][\p{L}\p{N}._-]{0,100}\.\w{1,10})["']?$/iu.exec(approval.command.trim())?.[1]

@@ -1403,18 +1403,187 @@ describe('commands', () => {
     expect(read('a.txt')).toBe('new command output')
   })
 
-  it('lists what a command changed as impossible to undo', async () => {
-    write('a.txt', 'x')
+  it('undoes and restores everything a command changed', async () => {
+    write('a.txt', '甲')
+    write('b.txt', '乙')
+    write('旧/c.txt', '丙')
+    const service = create()
+    await begin(service)
+    const run = await service.recorder.beginCommand(taskId, { providerId: 'codex', providerName: 'Codex' })
+    write('a.txt', '甲改')
+    fs.rmSync(at('旧'), { recursive: true })
+    write('out/result.txt', 'made by a command')
+    expect(await service.recorder.finishCommand(run)).toMatchObject({ complete: true, changed: [{ relative: 'a.txt', operation: 'modified' }, { relative: 'out/result.txt', operation: 'created' }, { relative: '旧/c.txt', operation: 'deleted' }] })
+    await service.recorder.finishTask(taskId, 'completed')
+    const snapshot = unwrap(await service.domain.getTaskSnapshot({ taskId }))
+    expect(snapshot).toMatchObject({ canRollbackWholeTask: true, commandSummary: { ranCommands: true, commandCount: 1, untrackedDiffCount: 0, notice: null } })
+    expect(snapshot.files).toHaveLength(3)
+    for (const file of snapshot.files) {
+      expect(file).toMatchObject({ canRollback: true, modifiedByCustomerAfterTask: false, changeSource: 'command-diff-scan', executedByProviderId: 'codex' })
+    }
+    const { record } = await rollBack(service)
+    expect([read('a.txt'), read('b.txt'), read('旧/c.txt'), read('out/result.txt')]).toEqual(['甲', '乙', '丙', null])
+    // 重开以后也还能恢复。
+    expect(await create().domain.undoRollback({ taskId, rollbackRecordId: record.rollbackRecordId })).toMatchObject({ ok: true, data: { executed: true } })
+    expect([read('a.txt'), read('b.txt'), read('旧/c.txt'), read('out/result.txt')]).toEqual(['甲改', '乙', null, 'made by a command'])
+  })
+
+  it('goes back to the version before the first of several commands', async () => {
+    write('a.txt', 'before')
+    const service = create()
+    await begin(service)
+    for (const content of ['first', 'second']) {
+      const run = await service.recorder.beginCommand(taskId)
+      write('a.txt', content)
+      await service.recorder.finishCommand(run)
+    }
+    await service.recorder.finishTask(taskId, 'completed')
+    expect(await filesOf(service)).toMatchObject([{ relativeLocation: 'a.txt', canRollback: true, modifiedByCustomerAfterTask: false }])
+    await rollBack(service)
+    expect(read('a.txt')).toBe('before')
+  })
+
+  it('asks before undoing a file the customer saved between two commands', async () => {
+    write('a.txt', 'before')
+    const service = create()
+    await begin(service)
+    const first = await service.recorder.beginCommand(taskId)
+    write('a.txt', 'first command')
+    await service.recorder.finishCommand(first)
+    write('a.txt', 'saved by the customer')
+    const second = await service.recorder.beginCommand(taskId)
+    write('a.txt', 'second command')
+    await service.recorder.finishCommand(second)
+    await service.recorder.finishTask(taskId, 'completed')
+    await expectProtectedEdit(service, 'a.txt')
+  })
+
+  it('keeps the version each overlapping command started from', async () => {
+    write('a.txt', 'before')
+    const service = create()
+    await begin(service)
+    const first = await service.recorder.beginCommand(taskId)
+    write('a.txt', 'halfway')
+    const second = await service.recorder.beginCommand(taskId)
+    write('a.txt', 'finished')
+    await service.recorder.finishCommand(first)
+    await service.recorder.finishCommand(second)
+    await service.recorder.finishTask(taskId, 'completed')
+    await rollBack(service)
+    expect(read('a.txt')).toBe('before')
+  })
+
+  it('does not list a file whose content a command left as it was', async () => {
+    write('a.txt', 'same')
     const service = create()
     await begin(service)
     const run = await service.recorder.beginCommand(taskId)
-    write('out/result.txt', 'made by a command')
-    fs.rmSync(at('a.txt'))
-    expect(await service.recorder.finishCommand(run)).toMatchObject({ complete: true, changed: [{ relative: 'out/result.txt', operation: 'created' }, { relative: 'a.txt', operation: 'deleted' }] })
+    fs.utimesSync(at('a.txt'), new Date('2027-01-01T00:00:00Z'), new Date('2027-01-01T00:00:00Z'))
+    expect(await service.recorder.finishCommand(run)).toEqual({ complete: true, changed: [], contested: [] })
+    expect(await filesOf(service)).toEqual([])
+  })
+
+  it('says which files it could not keep and lists them as impossible to undo', async () => {
+    write('a.txt', 'x')
+    write('large.bin', 'larger than allowed')
+    const service = create({ limits: { maxSingleFileBytes: 10, maxTotalBackupBytes: 1_000, retentionDays: 30 } })
+    await begin(service)
+    expect(await service.recorder.keepOriginals(taskId)).toEqual({ complete: true, kept: 1, missing: ['large.bin'] })
+    const run = await service.recorder.beginCommand(taskId)
+    write('a.txt', 'y')
+    write('large.bin', 'changed all the same')
+    await service.recorder.finishCommand(run)
     await service.recorder.finishTask(taskId, 'completed')
-    const snapshot = unwrap(await service.domain.getTaskSnapshot({ taskId }))
-    expect(snapshot.commandSummary).toEqual({ ranCommands: true, commandCount: 1, untrackedDiffCount: 2, notice: '这几处由命令改动，退不回来' })
-    expect(snapshot.files.every(({ canRollback, cannotRollbackCode }) => !canRollback && cannotRollbackCode === 'ran-by-command')).toBe(true)
+    expect(await fileOf(service, 'large.bin')).toMatchObject({ canRollback: false, cannotRollbackCode: 'ran-by-command', cannotRollbackReason: '命令改动前没能保存原文件，无法撤销。' })
+    expect(await rollBack(service)).toMatchObject({ outcome: 'all-succeeded' })
+    expect([read('a.txt'), read('large.bin')]).toEqual(['x', 'changed all the same'])
+  })
+
+  it('names the command as the reason when nothing it changed can be undone', async () => {
+    write('a.txt', 'x')
+    const service = create({ originalLimits: { maxFiles: 0, maxTotalBytes: 1_000, maxDurationMs: 60_000 } })
+    await begin(service)
+    const run = await service.recorder.beginCommand(taskId)
+    write('a.txt', 'y')
+    await service.recorder.finishCommand(run)
+    await service.recorder.finishTask(taskId, 'completed')
+    expect(unwrap(await service.domain.getTaskSnapshot({ taskId }))).toMatchObject({
+      canRollbackWholeTask: false, wholeTaskCannotRollbackReason: '这几处由命令改动，无法撤销。',
+      commandSummary: { untrackedDiffCount: 1, notice: '这几处由命令改动，无法撤销' },
+    })
+    expect(await service.domain.previewRollback({ taskId, scope: 'whole-task' })).toMatchObject({ ok: false, error: { customerMessage: '这几处由命令改动，无法撤销。' } })
+  })
+
+  it('reuses what it kept and throws the rest away when the task ends', async () => {
+    for (const name of ['a.txt', 'b.txt', 'c.txt']) {
+      write(name, name)
+      fs.utimesSync(at(name), new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z'))
+    }
+    const service = create()
+    const copies = path.join(base, 'data/task-rollback/xm-7', taskId, 'files')
+    await begin(service)
+    await service.recorder.keepOriginals(taskId)
+    const run = await service.recorder.beginCommand(taskId)
+    expect(fs.readdirSync(copies)).toHaveLength(3)
+    write('b.txt', 'changed')
+    await service.recorder.finishCommand(run)
+    await service.recorder.finishTask(taskId, 'completed')
+    expect(fs.readdirSync(copies)).toHaveLength(1)
+    await rollBack(service)
+    expect(read('b.txt')).toBe('b.txt')
+  })
+
+  it('never clears an earlier task to keep files a command might change', async () => {
+    write('a.txt', 'first')
+    const service = create({ limits: { maxSingleFileBytes: 100, maxTotalBackupBytes: 12, retentionDays: 30 } })
+    await begin(service)
+    await change(service, 'a.txt', '1234567890')
+    await service.recorder.finishTask(taskId, 'completed')
+    await begin(service, 'team-2')
+    expect(await service.recorder.keepOriginals('team-2')).toEqual({ complete: true, kept: 0, missing: ['a.txt'] })
+    expect(await fileOf(service, 'a.txt')).toMatchObject({ canRollback: true })
+  })
+
+  it('clears what an interrupted command left behind', async () => {
+    write('a.txt', 'x')
+    write('b.txt', 'x')
+    const service = create()
+    await begin(service)
+    await change(service, 'b.txt', 'y')
+    await service.recorder.beginCommand(taskId)
+    const copies = path.join(base, 'data/task-rollback/xm-7', taskId, 'files')
+    expect(fs.readdirSync(copies)).toHaveLength(3)
+    const reopened = create()
+    expect(await fileOf(reopened, 'b.txt')).toMatchObject({ canRollback: true })
+    expect(fs.readdirSync(copies)).toHaveLength(1)
+  })
+
+  it('brings the folder back whatever a command did to it, with random inputs', async () => {
+    const names = ['a.txt', 'b.txt', '目录/c.txt', '目录/深/d.txt']
+    const contents = fc.array(fc.option(fc.constantFrom('', '一', '二二', 'x'.repeat(40)), { nil: null }), { minLength: names.length, maxLength: names.length })
+    let round = 0
+    await fc.assert(fc.asyncProperty(contents, fc.array(contents, { minLength: 1, maxLength: 3 }), async (start, commands) => {
+      const id = `random-${round += 1}`
+      const apply = (state: ReadonlyArray<string | null>) => names.forEach((name, index) => {
+        const next = state[index]
+        if (next === null) fs.rmSync(at(name), { force: true })
+        else if (read(name) !== next) write(name, next)
+      })
+      apply(start)
+      const service = create()
+      await begin(service, id)
+      for (const state of commands) {
+        const run = await service.recorder.beginCommand(id)
+        apply(state)
+        await service.recorder.finishCommand(run)
+      }
+      await service.recorder.finishTask(id, 'completed')
+      const preview = await service.domain.previewRollback({ taskId: id, scope: 'whole-task' })
+      const changed = names.some((_name, index) => start[index] !== commands.at(-1)?.[index])
+      expect(preview.ok).toBe(changed)
+      if (preview.ok) await rollBack(service, { taskId: id })
+      expect(names.map(read)).toEqual(start)
+    }), { numRuns: 25 })
   })
 
   it('still undoes a backed-up file after a command, but only by explicit choice', async () => {

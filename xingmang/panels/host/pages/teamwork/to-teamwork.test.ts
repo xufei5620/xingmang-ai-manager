@@ -220,6 +220,8 @@ describe('teamwork on screen', () => {
   it('says why a file cannot be undone and when somebody changed it later', () => {
     expect(toFileChange(file({ canRollback: false, cannotRollbackReason: '由命令修改' }))).toMatchObject({ name: '数据/汇总.xlsx', kind: 'created', blockedReason: '由命令修改' })
     expect(toFileChange(file({ subsequentAiEdits: [{}] as never }))).toMatchObject({ editedLater: true, editedByCustomer: false })
+    expect(toFileChange(file({ changeSource: 'command-diff-scan' }))).toMatchObject({ byCommand: true, irreversible: false, blockedReason: undefined })
+    expect(toFileChange(file({ changeSource: 'command-diff-scan', canRollback: false, cannotRollbackCode: 'ran-by-command' }))).toMatchObject({ byCommand: true, irreversible: true })
   })
 
   it('restores the latest undo that can still be restored', () => {

@@ -169,6 +169,7 @@ export function toFileChange(item: TaskRollbackFileItem): TeamworkFileChange {
     editedByCustomer: item.modifiedByCustomerAfterTask,
     editedLater: item.subsequentAiEdits.length > 0,
     blockedReason: item.canRollback ? undefined : item.cannotRollbackReason ?? '无法撤销',
+    ...item.changeSource === 'command-diff-scan' ? { byCommand: true, irreversible: item.cannotRollbackCode === 'ran-by-command' } : {},
   }
 }
 

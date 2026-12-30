@@ -115,6 +115,10 @@ export interface TeamworkFileChange {
   editedLater?: boolean
   /** 有值就是退不回来，写明原因。 */
   blockedReason?: string
+  /** 运行命令那段时间里变的。也可能是客户自己存的，撤销前要能看出来。 */
+  byCommand?: boolean
+  /** 命令改动前没留下原样，以后也撤销不了。 */
+  irreversible?: boolean
 }
 
 export interface ConsentedFile {
