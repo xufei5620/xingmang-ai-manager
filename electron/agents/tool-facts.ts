@@ -54,6 +54,7 @@ export const agentTools: Readonly<Record<AgentToolId, AgentToolDefinition>> = {
 
 /** undefined = 还没看完；null = 看了，没看出来。 */
 export interface AgentToolFacts {
+  readonly imageSkillAccount?: AgentsSnapshot['imageSkillAccount']
   readonly system?: Pick<SystemSnapshot, 'clis' | 'desktopApps'> | null
   readonly externals?: readonly ExternalClientStatus[] | null
   readonly antigravity?: AntigravityStatus | null
@@ -267,6 +268,7 @@ export function usesAnotherAccount(id: AgentToolId, facts: AgentToolFacts): bool
       && !config.configurationAccountMatched && !config.codexDeepSeek
   }
   const { target } = agentTools[id]
+  if (target.kind === 'antigravity') return facts.antigravity?.usesAnotherAccount === true
   if (target.kind !== 'external') return false
   const status = facts.externals?.find(entry => entry.tool === target.tool)
   return status?.usesAnotherAccount === true && !status.cachedAt && !status.configurationError && !status.detectionError
@@ -356,5 +358,9 @@ export function buildAgentsSnapshot(facts: AgentToolFacts, options: AgentToolVie
     if (target.kind === 'external' || target.kind === 'codex-desktop') return options.platform !== 'linux'
     return true
   })
-  return { accountLabel: options.accountLabel, tools: available.map((id) => toolSnapshot(id, facts, options)) }
+  return {
+    accountLabel: options.accountLabel,
+    tools: available.map((id) => toolSnapshot(id, facts, options)),
+    ...(facts.imageSkillAccount ? { imageSkillAccount: facts.imageSkillAccount } : {}),
+  }
 }

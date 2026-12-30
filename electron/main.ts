@@ -44,6 +44,7 @@ import { attachEditContextMenu } from './context-menu'
 import { askUiCloseChoice, dismissUiCloseChoice } from './platform/close-choice-bridge'
 import { createSensitiveClipboard } from './sensitive-clipboard'
 import { discardSkillArchiveExtractions } from './skill-archive'
+import { rememberClearedImageSkillOwner } from './agents/image-skill-account'
 import { createMenuBarRecovery, fitOversizedWindow, preferredWindowBounds, recoverOffscreenWindow, rememberWindowFit, revealMainWindow, watchMainWindowRecovery } from './window-recovery'
 import { createWindowLifecycle } from './window-lifecycle'
 import { createAccelerationHostLoader, createAccelerationRouting, createAccelerationServices, type AccelerationHostOptions } from './bootstrap/acceleration'
@@ -3678,9 +3679,16 @@ if (!hasSingleInstanceLock) {
           business.videoService.cancelAll()
           paymentWindow.destroy()
         },
-        clearSkillSecrets: () => clearXingmangAiSkillSecrets(os.homedir()).then(() => undefined, (error) => {
-          runtimeLog.log('warn', 'account', 'xingmang-ai-skill.clear', error instanceof Error ? error.message : '星芒AI Skill 配置清理失败')
-        }),
+        async clearSkillSecrets(previousOwner) {
+          if (previousOwner) {
+            await rememberClearedImageSkillOwner(managerDataDirectory, previousOwner).catch(() => {
+              runtimeLog.log('warn', 'account', 'xingmang-ai-skill.owner', '未能记录画图技能原来使用的账号。')
+            })
+          }
+          await clearXingmangAiSkillSecrets(os.homedir()).catch((error) => {
+            runtimeLog.log('warn', 'account', 'xingmang-ai-skill.clear', error instanceof Error ? error.message : '星芒AI Skill 配置清理失败')
+          })
+        },
       },
       ...(uiChat ? { chat: uiChat } : {}),
       readThemeChoice: () => {

@@ -14,7 +14,7 @@ export interface UiAccountHostOptions extends Omit<AccountAdapterOptions, 'realm
   /** 客户点退出时，先停掉这个账号还在做的事、关掉付款窗口。 */
   stopAccountWork(): void
   /** 画图技能的密钥是上一个账号自己的，换了人、退出就清。自己收住错误，不抛。 */
-  clearSkillSecrets(): Promise<void>
+  clearSkillSecrets(previousOwner?: string): Promise<void>
 }
 
 export interface UiAccountHost {
@@ -73,7 +73,7 @@ export function createUiAccountHost(options: UiAccountHostOptions): UiAccountHos
     return async (...args) => {
       const previousOwner = currentOwner()
       const result = await run(...args)
-      if (previousOwner !== null && previousOwner !== currentOwner()) await clearSkillSecrets()
+      if (previousOwner !== null && previousOwner !== currentOwner()) await clearSkillSecrets(previousOwner)
       return result
     }
   }
@@ -99,9 +99,10 @@ export function createUiAccountHost(options: UiAccountHostOptions): UiAccountHos
       switchSavedAccount: clearsSkillSecrets(async (input) => withLoginProblem(await service.switchSavedAccount(input))),
       async logout() {
         if (realmAccounts.isTransitioning?.()) return accountErr('BUSY', undefined, { retryable: true, actionHint: 'retry' })
+        const previousOwner = currentOwner()
         stopAccountWork()
         const result = await service.logout()
-        if (result.ok) await clearSkillSecrets()
+        if (result.ok) await clearSkillSecrets(previousOwner ?? undefined)
         return result
       },
     },

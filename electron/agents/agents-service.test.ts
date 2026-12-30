@@ -1377,6 +1377,33 @@ describe('agents service', () => {
   })
 
   describe('managed configuration from another account', () => {
+    it('only switches a pending image skill once and discards a late answer after a user change', async () => {
+      const switching = deferred<boolean>()
+      const gate = createAccountWorkGate({ assertReady() {}, revision: () => 1 })
+      const imageSkill = { inspect: vi.fn(async () => 'paused' as const), switchToCurrent: vi.fn(() => switching.promise) }
+      const app = createFixture({}, undefined, {
+        beginAccountWork: gate.queue,
+        operations: {
+          imageSkill,
+          run: async channel => channel === 'config:get' ? { providers: {} } : channel === 'antigravity:inspect' ? null : [],
+          assertInstallAccount: vi.fn(), confirmNewLaunchWorkspace: vi.fn(),
+        },
+      })
+      expect(await app.service.switchImageSkillAccount()).toMatchObject({ ok: false })
+      await app.service.getSnapshot()
+      await vi.waitFor(() => expect(app.events).toContainEqual(expect.objectContaining({ snapshot: expect.objectContaining({ imageSkillAccount: 'paused' }) })))
+      const active = app.service.switchImageSkillAccount()
+      expect(await app.service.switchImageSkillAccount()).toMatchObject({ ok: false, error: { code: 'TOOL_BUSY' } })
+      expect(imageSkill.switchToCurrent).toHaveBeenCalledOnce()
+      expect(await app.service.getSnapshot()).toMatchObject({ data: { imageSkillAccount: 'switching' } })
+      app.switchUser()
+      switching.resolve(true)
+      expect(await active).toMatchObject({ ok: false })
+      const current = await app.service.getSnapshot()
+      expect(current.ok && current.data).not.toHaveProperty('imageSkillAccount')
+      app.service.dispose()
+    })
+
     function anotherAccount() {
       return { hasApiKey: true, matchesRelay: true, configurationOwnership: 'unknown', usesAnotherAccount: true }
     }
@@ -1392,6 +1419,37 @@ describe('agents service', () => {
       expect(await app.service.launch({ toolId })).toMatchObject({ ok: true })
       await finished
     }
+
+    it.each(['antigravity', 'antigravity-desktop'] as const)('confirms %s independently and updates both snapshots after changing the shared gateway', async (toolId) => {
+      let switched = false
+      const ask = vi.fn(async () => 'cancel' as const)
+      const open = vi.fn()
+      const replace = vi.fn(() => { switched = true; return { message: '已切换' } })
+      const app = createFixture({
+        'antigravity:inspect': () => ({
+          supported: true, cliInstalled: true, desktopInstalled: true, configured: switched, usesAnotherAccount: !switched,
+        }),
+        'antigravity:switch-source': replace,
+        'antigravity:open-cli': open,
+        'antigravity:open-desktop': open,
+      }, undefined, { confirmAnotherAccount: ask })
+      await app.ready()
+      const cards = async () => {
+        const result = await app.service.getSnapshot()
+        return result.ok ? result.data.tools.filter(tool => tool.id.startsWith('antigravity')) : []
+      }
+      expect(await cards()).toMatchObject([{ usesAnotherAccount: true, source: null }, { usesAnotherAccount: true, source: null }])
+      await launch(app, toolId)
+      expect(ask).toHaveBeenCalledOnce()
+      expect(open).not.toHaveBeenCalled()
+      expect(replace).not.toHaveBeenCalled()
+      expect(await app.service.setSource({ toolId, source: 'account', onlyIfAnotherAccount: true })).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(app.notices()).toContain('已切换'))
+      expect(replace).toHaveBeenCalledExactlyOnceWith(['account', true], expect.anything())
+      expect(await cards()).toMatchObject([{ source: 'account' }, { source: 'account' }])
+      expect((await cards()).some(tool => tool.usesAnotherAccount)).toBe(false)
+      app.service.dispose()
+    })
 
     it.each(['claude', 'codex', 'grok', 'codex-desktop', 'claude-desktop', 'workbuddy'] as const)(
       'asks before opening %s, with cancellation leaving both the tool and the configuration alone',

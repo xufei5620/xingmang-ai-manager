@@ -980,7 +980,7 @@ export const UI_DOMAIN_CAPABILITY_MATRIX = {
   },
   agents: {
     methods: [
-      'getSnapshot', 'recheck', 'install', 'cancelInstall', 'update', 'reinstall', 'uninstall', 'launch',
+      'getSnapshot', 'recheck', 'switchImageSkillAccount', 'install', 'cancelInstall', 'update', 'reinstall', 'uninstall', 'launch',
       'setSource', 'saveOwnKey', 'listModels', 'setModel', 'openLocation', 'subscribe',
     ],
     sites: { xm: 'supported', api: 'supported' },

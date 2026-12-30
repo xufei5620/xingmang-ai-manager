@@ -4,7 +4,8 @@
 import type { IpcMainInvokeEvent, WebContents } from 'electron'
 import type { IpcRegistrationOptions } from '../ipc'
 import { ipcChannelPolicies, type IpcInvokeChannel } from '../ipc-channel-policy'
-import { registerAccountKeyHandlers } from '../ipc/handlers/account-keys'
+import { registerAccountKeyHandlers, syncCurrentImageSkill } from '../ipc/handlers/account-keys'
+import { createImageSkillAccount } from './image-skill-account'
 import { registerAntigravityHandlers } from '../ipc/handlers/antigravity'
 import { registerConfigHandlers } from '../ipc/handlers/config'
 import { createIpcHandlerContext } from '../ipc/handlers/context'
@@ -15,6 +16,7 @@ import type { TrustedIpcHandler } from '../ipc/trusted-handler'
 import type { CliLaunchResult, CodexDesktopLaunchMode, RendererMessageTarget, VerifiedLaunchProject } from '../system-service'
 
 export interface HostOperations {
+  imageSkill?: Pick<ReturnType<typeof createImageSkillAccount>, 'inspect' | 'switchToCurrent'>
   confirmNewLaunchWorkspace(target: RendererMessageTarget, workspace: string): Promise<string | null>
   /** `target` 收进度；要弹系统对话框的给主窗口的，对话框才有归属。 */
   run(channel: IpcInvokeChannel, args: readonly unknown[], target: RendererMessageTarget): Promise<unknown>
@@ -32,6 +34,7 @@ export function createHostOperations(
   options: IpcRegistrationOptions,
   accountSessionReady: Promise<void>,
   confirmDeepSeekSwitch?: () => Promise<boolean>,
+  userDataDirectory?: string,
 ): HostOperations {
   const handlers = new Map<IpcInvokeChannel, TrustedIpcHandler>()
   const context = createIpcHandlerContext({
@@ -47,11 +50,15 @@ export function createHostOperations(
   const disposers = [registerConfigHandlers(context, 'agents', confirmDeepSeekSwitch)]
   registerExternalClientHandlers(context)
   const launches = registerLaunchHandlers(context)
-  disposers.push(registerAntigravityHandlers(context, launches))
+  disposers.push(registerAntigravityHandlers(context, launches, 'agents'))
   registerToolHandlers(context)
-  disposers.push(registerAccountKeyHandlers(context))
+  const imageSkill = options.xingmangAiSkill && userDataDirectory
+    ? createImageSkillAccount(context, userDataDirectory, () => syncCurrentImageSkill(context))
+    : undefined
+  disposers.push(registerAccountKeyHandlers(context, imageSkill?.sync))
 
   return {
+    imageSkill,
     confirmNewLaunchWorkspace(target, workspace) {
       return launches.confirmNewLaunchWorkspace({ sender: target as WebContents } as IpcMainInvokeEvent, workspace)
     },

@@ -283,6 +283,8 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
         onRestartComputer={restartComputer}
         onRecheck={() => void send(() => agents.recheck())}
         switchingAccountIds={switchingAccountIds}
+        imageSkillAccount={snapshot.imageSkillAccount}
+        onSwitchImageSkill={() => void send(() => agents.switchImageSkillAccount())}
         onSourceChange={(id, source, options) => {
           if (!isAgentToolId(id)) return
           void send(() => agents.setSource({ toolId: id, source, ...options }), id, options?.onlyIfAnotherAccount)

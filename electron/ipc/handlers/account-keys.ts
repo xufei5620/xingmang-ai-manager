@@ -50,7 +50,31 @@ export function describeImageSkillUpdate(result: XingmangAiSkillUpdateResult): A
   return result.warnings.some((warning) => imageSkillBusyPattern.test(warning)) ? { updated: false, busy: true } : { updated: false }
 }
 
-export function registerAccountKeyHandlers(ctx: IpcHandlerContext): () => void {
+/** 单独确认画图技能时只走这一段，不能顺手重签其他工具的密钥。 */
+export async function syncCurrentImageSkill(ctx: IpcHandlerContext) {
+  const { options, service, automaticProvisioning } = ctx
+  const skill = options.xingmangAiSkill
+  if (!skill) return
+  return syncXingmangAiSkill({
+    // 撤销后待补的额度设置照抄，读不到记录就停下，不另签一把不限额的 Codex Key。
+    accountService: automaticProvisioning,
+    bundledRoot: skill.bundledRoot,
+    userHome: skill.userHome,
+    // Use the active main-process route, never the editable native URL.
+    baseUrl: new URL(service.getConfig(false).providers.codex.baseUrl).origin,
+    officialCodex: (service.readStoredConfig().officialProviders ?? []).includes('codex'),
+    serializeConfigWrite: service.serializeToolConfigWrite,
+    syncImageMcp: skill.syncImageMcp,
+    resolveScriptNode: skill.resolveScriptNode,
+    clientVersion: skill.clientVersion,
+    fetchAvailableModels: (apiKey) => service.fetchAvailableModels(apiKey),
+    loadAccountGroupHints: () => loadAccountGroupHints(automaticProvisioning),
+    // 明文已在本机缓存时不再取一次，取明文和登录共用限流。
+    keyStore: options.managedCliKeys,
+  })
+}
+
+export function registerAccountKeyHandlers(ctx: IpcHandlerContext, autoImageSkill?: () => ReturnType<typeof syncCurrentImageSkill>): () => void {
   const {
     options, registerTrustedHandler, service, accountService, sensitiveClipboard, invalidateAccountKeyCaches,
     keyReplacements, replacementSlot, logManagedCliFailures, automaticProvisioning, explicitProvisioning,
@@ -64,24 +88,8 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): () => void {
     const summary = await syncManagedCliKeySummary(automaticProvisioning, options.managedCliKeys)
     if (!options.xingmangAiSkill) return summary
     try {
-      const skill = await syncXingmangAiSkill({
-        // 跟上面工具那一轮同一层包装：撤销后待补的额度设置照抄，读不到记录就停下，不另签一把不限额的 Codex Key。
-        accountService: automaticProvisioning,
-        bundledRoot: options.xingmangAiSkill.bundledRoot,
-        userHome: options.xingmangAiSkill.userHome,
-        // The expected endpoint comes from the active main-process route, not
-        // the editable native URL or a preference awaiting an app restart.
-        baseUrl: new URL(service.getConfig(false).providers.codex.baseUrl).origin,
-        officialCodex: (service.readStoredConfig().officialProviders ?? []).includes('codex'),
-        serializeConfigWrite: service.serializeToolConfigWrite,
-        syncImageMcp: options.xingmangAiSkill.syncImageMcp,
-        resolveScriptNode: options.xingmangAiSkill.resolveScriptNode,
-        clientVersion: options.xingmangAiSkill.clientVersion,
-        fetchAvailableModels: (apiKey) => service.fetchAvailableModels(apiKey),
-        loadAccountGroupHints: () => loadAccountGroupHints(automaticProvisioning),
-        // 服务端挑出来的正好是这台电脑已经知道明文的那把，就不再取一次（取明文跟登录共用按 IP 的限流）。
-        keyStore: options.managedCliKeys,
-      })
+      const skill = await (autoImageSkill ? autoImageSkill() : syncCurrentImageSkill(ctx))
+      if (!skill) return summary
       for (const warning of skill.directoryWarnings ?? []) {
         options.runtimeLog.log('warn', 'account', 'xingmang-ai-skill.sync', warning)
       }

@@ -101,6 +101,8 @@ export interface AntigravityStatus {
    * 只看本机，不问服务端：密钥还能不能用、型号菜单是不是最新，每次打开时都会重新签、重新写一遍。
    */
   configured: boolean
+  /** 1.0 只标本机确实为本站别的账号缓存过的配置。来源不明、另一站、自填的都不猜。 */
+  usesAnotherAccount?: true
   /**
    * 客户在首页选了「Google 账号」（切回官方账号）：星芒撤掉了自己写的设置，打开时不签密钥、不写设置，
    * Antigravity 用客户自己的 Google 账号登录。命令行和桌面端读的是同一份设置，所以两张卡一起算。缺省 = 用当前账号。
@@ -111,6 +113,14 @@ export interface AntigravityStatus {
    * 这时不带 official，界面不能把它写成 Google 账号。
    */
   external?: true
+}
+
+// Keep the launch consent bound to this observation only. Neither a serialized
+// status nor a shallow copy may carry a reusable credential fingerprint.
+const launchFingerprints = new WeakMap<AntigravityStatus, string>()
+
+export function antigravityLaunchFingerprint(status: AntigravityStatus): string | undefined {
+  return launchFingerprints.get(status)
 }
 
 /** 首页 Antigravity 卡上「切回官方账号 / 改用当前账号」的结果：两张卡的新状态和直接上屏的一句话。 */
@@ -171,6 +181,8 @@ export interface AntigravityEnvironmentWriteOptions {
   assertBeforeWrite?: () => void
   /** 后台等账号、等排队期间，客户可能已换掉或停用原来的网关，或给两项加了字段。 */
   follow?: AntigravityConfigFollow
+  /** 自动配置在取密钥前看到的两项，排到写入时仍需一致。 */
+  previous?: AntigravityConfigBlocks
 }
 
 export class AntigravityElevatedSessionError extends Error {
@@ -221,6 +233,9 @@ export interface AntigravityServiceDependencies {
    * 没签过交空的。首页「当前账号」和换账号后跟不跟都靠它比；明文只在主进程里比（I3）。缺省 = 只比地址（旧行为）。
    */
   cachedAccountKeys?(): Promise<readonly string[]>
+  /** 1.0 仅在客户确认后才换掉原账号。经典界面维持原有的登录同步。 */
+  preserveAccount?: boolean
+  cachedOtherAccountKeys?(): Promise<readonly string[]>
   /**
    * 换账号、换线路以后替它跟上了：叫一声，界面只重读 Antigravity 两张卡（main.ts 发 antigravity:settings-followed）。
    * 不借线路那一声：那一声还会让界面把三个外部客户端重新检测一遍（复查 A 第 2 轮第 2 条）。
@@ -321,6 +336,7 @@ const restoredExternalMessage = '已恢复 Antigravity 原来的外部配置。�
 // 切回官方账号的那一下和一次还没写完的写设置撞上了（打开、装好、后台跟各自签密钥要几秒）：客户刚选的算数，那一笔不写。
 const officialSelectedMessage = '已切回官方账号，本次未修改 Antigravity 的设置'
 const switchUnavailableMessage = '当前版本不支持切换 Antigravity 的账号'
+const changedSettingsMessage = 'Antigravity 的设置已变化，请重新检测后再试。'
 // 官方账号时打开的那一份不带设置；拿它当「设置指纹」，跟星芒带着设置起的那一份区分开（不是 sha256 的样子，撞不上）。
 const officialFingerprint = 'official'
 const probeTimeoutMs = 15_000
@@ -616,6 +632,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   // 没撤成的由写、撤、跟的那几步再试。同一时刻只跑一轮。
   let legacyRetired = false
   let legacyTried = false
+  let externalLegacyGateway = false
   let legacyRound: Promise<void> | null = null
   // 换账号、换线路以后自己跟的那一步取密钥用的：IPC 那一层注册通道时交来（手里有账号的只有那一层），撤通道时收回。
   let followKey: AntigravityKeyResolver | null = null
@@ -725,6 +742,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     try {
       const values = await readLegacySettings()
       if (!isManagedSettings(values)) {
+        externalLegacyGateway = hasGatewayValues(values)
         legacyRetired = true
         return
       }
@@ -795,6 +813,30 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     } catch {
       return []
     }
+  }
+
+  // An unrecognized key could be a customer's own, a stale cache or another
+  // account's. Only a positive match in this site's other-account cache can
+  // authorize the guarded switch. Keep the exact blocks for the final write.
+  async function accountSettings() {
+    const owner = deps.accountOwner?.() ?? null
+    const previous = await readSettingsBlocks()
+    const values = antigravityConfigFollowValues(previous)
+    let source: 'empty' | 'current' | 'other' | 'unknown' = 'unknown'
+    if (!('gateway' in previous || 'models' in previous)) {
+      if (owner && !externalLegacyGateway && !hasGatewayValues(withoutManagedAntigravityEnvironment(env))) source = 'empty'
+    } else if (owner && values && isManagedSettings(values) && deps.cachedAccountKeys) {
+      const key = values.AGY_LLM_GATEWAY_API_KEY
+      const current = await deps.cachedAccountKeys().catch(() => null)
+      if (current?.includes(key)) source = 'current'
+      else if (current && (await deps.cachedOtherAccountKeys?.().catch(() => null))?.includes(key)) source = 'other'
+    }
+    function assertCurrent(): void {
+      if (owner !== (deps.accountOwner?.() ?? null)) throw new Error(staleAccountMessage)
+      if (officialSelected()) throw new Error(changedSettingsMessage)
+    }
+    assertCurrent()
+    return { source, previous, values, assertCurrent }
   }
 
   /** 设置文件以外的网关：当前用户的环境变量（Mac 是 gateway.sh），和星芒会原样交给 Antigravity 的那几个。只读，不迁移。 */
@@ -883,6 +925,20 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     }
     let configured = false
     try {
+      if (deps.preserveAccount) {
+        // 迁完才读，避免把刚搬到文件里的上一位账号当成未配置。
+        await retiring
+        const { source, values } = await accountSettings()
+        const status: AntigravityStatus = {
+          supported: true, cliInstalled: cliInstalled(), desktopInstalled: desktopInstalled(),
+          configured: source === 'current' && !!values && isAntigravityEnvironmentCurrent(values, deps.gatewayBaseUrl()),
+        }
+        if (source === 'other' && values) {
+          status.usesAnotherAccount = true
+          launchFingerprints.set(status, antigravityEnvironmentFingerprint(values))
+        }
+        return status
+      }
       const values = await readSettings()
       const baseUrl = deps.gatewayBaseUrl()
       // 地址对上了才去读账号缓存：没写过、写的是别的线路的，用不着解一遍缓存。
@@ -907,7 +963,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       if (officialSelected()) throw new Error(officialSelectedMessage)
       options.assertBeforeWrite?.()
       // 主动打开只覆盖刚核对、已按需备份的两项。后台跟随只更新最初读到的本站网关。
-      const before = !options.follow && deps.externalGatewayBackupPath ? await readSettingsBlocks() : undefined
+      const before = options.previous ?? (!options.follow && deps.externalGatewayBackupPath ? await readSettingsBlocks() : undefined)
       if (before) await backUpExternalSettings(before)
       const outcome = await (deps.writeSettingsFile ?? writeAntigravityConfigFile)(environment, {
         homeDirectory: userHome, platform, follow: options.follow,
@@ -1000,6 +1056,32 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       models: environment.AGY_LLM_GATEWAY_MODELS.split(',').length,
     })
     return { environment, outcome }
+  }
+
+  /** 1.0 打开、安装和更新都只给空配置或已核实的当前账号写入。照旧打开由工具读它自己的文件，不带入新密钥。 */
+  async function configureForUse(
+    resolveKey: AntigravityKeyResolver,
+    options: { launch?: boolean, fingerprint?: string, assertBeforeWrite?: () => void } = {},
+  ): Promise<{ environment: AntigravityGatewayEnvironment | null, outcome: AntigravityEnvironmentWriteOutcome, fingerprint?: string }> {
+    if (!deps.preserveAccount) return configureNow(resolveKey, { assertBeforeWrite: options.assertBeforeWrite })
+    await retireLegacySettings()
+    const { source, previous, values, assertCurrent } = await accountSettings()
+    options.assertBeforeWrite?.()
+    const fingerprint = values ? antigravityEnvironmentFingerprint(values) : undefined
+    // 排队、选目录期间可能换了第三个人。只准打开刚同意的那一份，也不能以未确认的普通打开代替照旧。
+    if (options.launch && (options.fingerprint !== undefined || source === 'other')
+      && (source !== 'other' || !fingerprint || fingerprint !== options.fingerprint)) throw new Error(changedSettingsMessage)
+    if (source === 'other' || source === 'unknown' || (source === 'current' && deps.gatewayRouteSettled?.() === false)) {
+      return { environment: null, outcome: 'unchanged', fingerprint }
+    }
+    return configureNow(resolveKey, {
+      // 已有型号菜单可能带客户添加的说明。复用换账号的逐项核对，保留原菜单及附加字段。
+      ...(source === 'current' ? { follow: { action: 'switch-account' as const, previous } } : { previous }),
+      assertBeforeWrite() {
+        options.assertBeforeWrite?.()
+        assertCurrent()
+      },
+    })
   }
 
   async function installCliNow(onProgress?: (progress: AntigravityProgress) => void, checks?: AntigravityNewInstallChecks, signal = shutdown.signal): Promise<void> {
@@ -1262,7 +1344,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     }
     try {
       assertSameUser()
-      await configureNow(resolveKey, { assertBeforeWrite: assertOwner })
+      await configureForUse(resolveKey, { assertBeforeWrite: assertOwner })
     } catch (error) {
       configureError = errorText(error)
       // 记整个错（运行日志会带上 cause）：上屏的是中文那句，被掐断还是报错退出、stderr 写了什么在 cause 里。
@@ -1276,7 +1358,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   async function configure(resolveKey: AntigravityKeyResolver): Promise<AntigravityStatus> {
     assertSupported()
     assertSameUser()
-    await configureNow(resolveKey)
+    await configureForUse(resolveKey)
     return inspect()
   }
 
@@ -1287,12 +1369,19 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
    *   卡上写「待连接」，那句原因交给界面，下次点「打开」再写。
    * 命令行和桌面端读的是同一份设置，两张卡一起切。
    */
-  async function switchSource(target: AccountSourceTarget, resolveKey: AntigravityKeyResolver): Promise<AntigravitySourceSwitchResult> {
+  async function switchSource(target: AccountSourceTarget, resolveKey: AntigravityKeyResolver, onlyIfAnotherAccount = false): Promise<AntigravitySourceSwitchResult> {
     if (target !== 'account' && target !== 'official') throw new Error('未知的账号来源')
     assertSupported()
     assertSameUser()
     if (!deps.saveAccountSource) throw new Error(switchUnavailableMessage)
     const previous: AccountSourceTarget = officialSelected() ? 'official' : 'account'
+    let guard: AntigravityEnvironmentWriteOptions | undefined
+    if (onlyIfAnotherAccount) {
+      if (!deps.preserveAccount || target !== 'account' || previous !== 'account') throw new Error(changedSettingsMessage)
+      const checked = await accountSettings()
+      if (checked.source !== 'other') throw new Error(changedSettingsMessage)
+      guard = { assertBeforeWrite: checked.assertCurrent, follow: { action: 'switch-account', previous: checked.previous } }
+    }
     // 先记下再撤：排着队的写设置（打开、装好、后台跟各自要先签密钥）轮到时看到的就是官方账号，不再写。
     await deps.saveAccountSource(target)
     if (target === 'official') {
@@ -1311,7 +1400,8 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       if (cleared.restored) return { status, message: restoredExternalMessage }
       return { status, message: status.external ? externalInUseMessage : switchedToOfficialMessage }
     }
-    const { outcome } = await configureNow(resolveKey)
+    guard?.assertBeforeWrite?.()
+    const { outcome } = await configureNow(resolveKey, guard)
     log('info', 'antigravity.settings.account', 'Antigravity 已改用当前账号', { outcome })
     return { status: await inspect(), message: switchedToAccountMessage }
   }
@@ -1378,10 +1468,13 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       previous = await readSettingsBlocks()
       const values = antigravityConfigFollowValues(previous)
       if (!values || !isManagedSettings(values)) return
+      const keys = await accountKeys()
+      // 1.0 登录、换线都不能替客户换账号。缓存还没就绪或无法核对时同样不动。
+      if (deps.preserveAccount && !keys?.includes(values.AGY_LLM_GATEWAY_API_KEY)) return
       plan = planAntigravityFollow(values, {
         gatewayBaseUrl: deps.gatewayBaseUrl(),
         routeSettled: deps.gatewayRouteSettled?.() ?? true,
-        accountKeys: await accountKeys(),
+        accountKeys: keys,
       })
     } catch (error) {
       log('warn', 'antigravity.settings.follow-failed', 'Antigravity 的设置这次没读出来，打开时会重新写', { reason, error: errorText(error) })
@@ -1544,21 +1637,27 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     return executable
   }
 
-  async function openDesktopOnWindows(resolveKey: AntigravityKeyResolver): Promise<AntigravityDesktopLaunchResult> {
+  async function launchSettings(resolveKey: AntigravityKeyResolver, fingerprint?: string) {
+    const official = officialSelected()
+    if (!official) return { official, ...await configureForUse(resolveKey, { launch: true, fingerprint }) }
+    if (fingerprint !== undefined) throw new Error(changedSettingsMessage)
+    // 1.0 切回 Google 时已清过一次。后来客户另放进去的配置不能在打开时再清掉。
+    const outcome = deps.preserveAccount ? 'unchanged' as const : (await clearManagedSettings()).outcome
+    return { official, outcome, environment: null, fingerprint: officialFingerprint }
+  }
+
+  // 照旧打开时程序自己读文件。在等账号缓存、进程探测、中文词表期间客户可能又改过它。
+  async function assertKeptSettings(expected: string): Promise<void> {
+    const values = antigravityConfigFollowValues(await readSettingsBlocks())
+    if (!values || officialSelected() || antigravityEnvironmentFingerprint(values) !== expected) throw new Error(changedSettingsMessage)
+  }
+
+  async function openDesktopOnWindows(resolveKey: AntigravityKeyResolver, expected?: string): Promise<AntigravityDesktopLaunchResult> {
     const executable = windowsDesktopExecutable()
     if (!executable) throw new Error(desktopNotInstalledMessage)
     // 先写设置再看开没开着：写进设置文件，客户之后从开始菜单、桌面打开的也读到新设置。
     // 官方账号时反过来，先撤掉星芒写的那份（多半上次切换时已经撤了，这次答 unchanged），撤了同样请开着的那一份先关掉。
-    const official = officialSelected()
-    let environment: AntigravityGatewayEnvironment | null = null
-    let outcome: AntigravityEnvironmentWriteOutcome | AntigravityEnvironmentClearOutcome
-    if (official) {
-      outcome = (await clearManagedSettings()).outcome
-    } else {
-      const configured = await configureNow(resolveKey)
-      environment = configured.environment
-      outcome = configured.outcome
-    }
+    const { official, environment, outcome } = await launchSettings(resolveKey, expected)
     // 撤以前那份环境变量的那声通知没发完、正在补发时不等它（复查第 3 块 A7：升级后第一次打开，以前要干等最长两分钟）。
     // 打开的这一份设置是直接交给它的，不靠这声通知；下面记下这次起的时刻，补发完记改写时刻时不把它当成旧的。
     await restoreWindowsSettingsTime()
@@ -1581,6 +1680,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     // 已经开着时不带口：第二个自己退出、把原来的叫到前面，口开不起来。原来那个要是星芒这次运行里带口起的，
     // 送脚本的连接还挂着，照旧是中文；客户自己开的那个照旧英文，关掉再从星芒打开才换。
     const chinese = running === true ? null : await prepareDesktopChinese()
+    if (expected) await assertKeptSettings(expected)
     const launchedAt = (deps.now ?? Date.now)()
     await launchDesktop({
       executable,
@@ -1664,16 +1764,13 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     return pid
   }
 
-  async function openDesktopOnMac(resolveKey: AntigravityKeyResolver): Promise<AntigravityDesktopLaunchResult> {
+  async function openDesktopOnMac(resolveKey: AntigravityKeyResolver, expected?: string): Promise<AntigravityDesktopLaunchResult> {
     const bundle = macDesktopBundle()
     if (!bundle) throw new Error(desktopNotInstalledMessage)
     const executable = await verifyMacDesktop(bundle)
-    // 官方账号时不写设置，先撤掉星芒写的那份，起它时也不带设置。
-    const official = officialSelected()
-    let environment: AntigravityGatewayEnvironment | null = null
-    if (official) await clearManagedSettings()
-    else environment = (await configureNow(resolveKey)).environment
-    const fingerprint = environment ? antigravityEnvironmentFingerprint(environment) : officialFingerprint
+    const settings = await launchSettings(resolveKey, expected)
+    const { official, environment } = settings
+    const fingerprint = environment ? antigravityEnvironmentFingerprint(environment) : settings.fingerprint
     const running = await macDesktopProcesses(bundle)
     if (running?.length) {
       // 开着的就是星芒带着同一份设置起的那一个：只把它叫到前面。别的（客户自己从程序坞开的、设置后来变了的）
@@ -1681,6 +1778,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       // 当初带没带中转设置，宁可请客户关掉重开一次。
       const ours = macSpawn !== null && macSpawn.bundle === bundle && macSpawn.fingerprint === fingerprint && running.includes(macSpawn.pid)
       if (!ours) return { opened: false, closeFirst: true }
+      if (expected) await assertKeptSettings(expected)
       await execute({ executable: '/usr/bin/open', argv: ['-a', bundle] }, {
         env: commandEnvironment(env), trustedOnly: false, timeoutMs: probeTimeoutMs, maxOutputBytes: maximumProbeBytes,
       })
@@ -1690,6 +1788,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     // 直接起主程序，设置文件它自己会读，同一份另外放在环境里交给它（密钥不进命令行参数）。从程序坞、访达打开的
     // 也读设置文件，可带不上调试口，所以上面认得出自己起的那一个。
     const chinese = await prepareDesktopChinese()
+    if (expected) await assertKeptSettings(expected)
     const pid = await launchDesktop({
       executable,
       argv: chinese ? buildAntigravityDesktopDebugArguments(chinese.port) : [],
@@ -1697,7 +1796,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       env: environment ? withAntigravityEnvironment(commandEnvironment(env), environment) : withoutManagedAntigravityEnvironment(commandEnvironment(env)),
       windowsHide: false,
     }, chinese, (port) => resolveMacAntigravityDebugPortListeners(port, { env, run: execute }))
-    macSpawn = pid === null ? null : { bundle, pid, fingerprint }
+    macSpawn = pid === null || !fingerprint ? null : { bundle, pid, fingerprint }
     log('info', 'antigravity.desktop.opened', '已打开 Antigravity', { chinese: chinese !== null, official })
     if (!chinese) stopChinese()
     return { opened: true }
@@ -1713,17 +1812,17 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   }
 
   /** 带着设置打开桌面端。和装、卸载排同一队（I11）：装到一半时不会从换了一半的位置起。 */
-  function openDesktop(resolveKey: AntigravityKeyResolver, accountWork?: QueuedAccountWork): Promise<AntigravityDesktopLaunchResult> {
+  function openDesktop(resolveKey: AntigravityKeyResolver, accountWork?: QueuedAccountWork, expected?: string): Promise<AntigravityDesktopLaunchResult> {
     try {
       assertSupported()
       assertSameUser()
     } catch (error) {
       return Promise.reject(error)
     }
-    return enqueueForAccount(antigravityDesktopLaunchQueueKey, () => platform === 'win32' ? openDesktopOnWindows(resolveKey) : openDesktopOnMac(resolveKey), accountWork)
+    return enqueueForAccount(antigravityDesktopLaunchQueueKey, () => platform === 'win32' ? openDesktopOnWindows(resolveKey, expected) : openDesktopOnMac(resolveKey, expected), accountWork)
   }
 
-  async function openCliNow(workspace: string, resolveKey: AntigravityKeyResolver): Promise<void> {
+  async function openCliNow(workspace: string, resolveKey: AntigravityKeyResolver, expected?: string): Promise<void> {
     const target = cliTarget()
     if (!target || !cliInstalled()) throw new Error(cliNotInstalledMessage)
     if (platform === 'win32') {
@@ -1735,14 +1834,11 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       }
       // agy 自己读设置文件；星芒自己的环境是它启动那一刻从资源管理器继承的，可能还带着以前写的那四个变量（它们盖过
       // 设置文件），所以这次的设置也直接交给终端，同名的旧值整组换掉。官方账号时撤掉星芒写的那份，继承来的旧值也不交给终端。
-      let terminalEnv: NodeJS.ProcessEnv
-      if (officialSelected()) {
-        await clearManagedSettings()
-        terminalEnv = withoutManagedAntigravityEnvironment(deps.terminalEnvironment(env))
-      } else {
-        const { environment } = await configureNow(resolveKey)
-        terminalEnv = withAntigravityEnvironment(deps.terminalEnvironment(env), environment)
-      }
+      const { environment } = await launchSettings(resolveKey, expected)
+      const terminalEnv = environment
+        ? withAntigravityEnvironment(deps.terminalEnvironment(env), environment)
+        : withoutManagedAntigravityEnvironment(deps.terminalEnvironment(env))
+      if (expected) await assertKeptSettings(expected)
       await (deps.launchWindowsTerminal ?? launchCliPowerShell)({
         executable: target.executablePath,
         argv: [],
@@ -1766,16 +1862,15 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     // agy 自己读设置文件，「终端」的启动脚本里不另写密钥。官方账号时撤掉星芒写的那份，agy 回到谷歌登录。
     // 启动文件那一段只管让客户自己开的终端能直接敲 agy。
     await ensureCliOnPath()
-    const official = officialSelected()
-    if (official) await clearManagedSettings()
-    else await configureNow(resolveKey)
-    const terminalEnv = official ? withoutManagedAntigravityEnvironment(deps.terminalEnvironment(env)) : deps.terminalEnvironment(env)
+    const { environment } = await launchSettings(resolveKey, expected)
+    const terminalEnv = environment ? deps.terminalEnvironment(env) : withoutManagedAntigravityEnvironment(deps.terminalEnvironment(env))
+    if (expected) await assertKeptSettings(expected)
     await (deps.launchMacosTerminal ?? launchMacosTerminal)({ executable: target.executablePath, argv: [], workspace, env: terminalEnv })
     log('info', 'antigravity.cli.opened', '已打开 Antigravity 命令行')
   }
 
   /** 在客户选的文件夹里开一个终端跑 agy。和别的命令行工具一样排进安装队列，前缀 cli:launch:（I11）。 */
-  function openCli(workspace: string, resolveKey: AntigravityKeyResolver, accountWork?: QueuedAccountWork): Promise<void> {
+  function openCli(workspace: string, resolveKey: AntigravityKeyResolver, accountWork?: QueuedAccountWork, expected?: string): Promise<void> {
     try {
       assertSupported()
       assertSameUser()
@@ -1784,7 +1879,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     } catch (error) {
       return Promise.reject(error)
     }
-    return enqueueForAccount(antigravityCliLaunchQueueKey(workspace, platform), () => openCliNow(workspace, resolveKey), accountWork)
+    return enqueueForAccount(antigravityCliLaunchQueueKey(workspace, platform), () => openCliNow(workspace, resolveKey, expected), accountWork)
   }
 
   function dispose(): void {

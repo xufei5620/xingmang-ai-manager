@@ -1,6 +1,6 @@
 // AI 智能体页在主进程这一半：看工具装没装，装、更新、卸载、打开、换账号来源和型号。
 // 活都在后台做，界面关了、换页了照样做完；真正动手的都是现成的服务，排队、备份、退回也在那边。
-import type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravitySourceSwitchResult, AntigravityStatus } from '../antigravity-service'
+import { antigravityLaunchFingerprint, type AntigravityDesktopLaunchResult, type AntigravityInstallResult, type AntigravitySourceSwitchResult, type AntigravityStatus } from '../antigravity-service'
 import { AccountSourceRollbackError, restartHint, type AccountSourceSwitchResult, type AccountSourceTarget } from '../account-source-switch'
 import type { AccountToolSetup } from '../account-tool-setup-service'
 import { configRepairAttention, configRepairIssue } from '../account-tool-setup-plan'
@@ -73,7 +73,7 @@ export interface AgentsServiceDependencies {
   /** 客户在 WorkBuddy 里自己加的型号名，读不出来就抛错。 */
   readWorkBuddyOwnModels(): Promise<readonly string[]>
   confirmAnotherAccount(toolName: string): Promise<'replace' | 'keep' | 'cancel'>
-  readonly operations: Pick<HostOperations, 'run' | 'assertInstallAccount' | 'launchProject' | 'confirmNewLaunchWorkspace'>
+  readonly operations: Pick<HostOperations, 'run' | 'assertInstallAccount' | 'launchProject' | 'confirmNewLaunchWorkspace' | 'imageSkill'>
   resolveConversationWorkspace?(conversationId: string, providerId: 'codex' | 'claude' | 'dsh'): Promise<string | null>
   readonly deepSeekDesktop?: DeepSeekDesktop
   /** verify：排队等前面的装完以后、真交给终端以前，再核对一次文件夹还是这段对话的。 */
@@ -128,12 +128,12 @@ export interface AgentsService extends AgentsDomainService {
   dispose(): void
 }
 
-type FactPart = 'system' | 'externals' | 'antigravity' | 'harness' | 'deepSeekDesktop' | 'config'
+type FactPart = 'system' | 'externals' | 'antigravity' | 'harness' | 'deepSeekDesktop' | 'config' | 'imageSkillAccount'
 type AgentActionResult = UiResult<AgentsAccepted, AgentsErrorCode>
 type ActiveAccount = NonNullable<ReturnType<AgentsServiceDependencies['captureAccount']>>
 
-const allParts: readonly FactPart[] = ['system', 'externals', 'antigravity', 'harness', 'deepSeekDesktop', 'config']
-const accountParts: readonly FactPart[] = ['externals', 'antigravity', 'config']
+const allParts: readonly FactPart[] = ['system', 'externals', 'antigravity', 'harness', 'deepSeekDesktop', 'config', 'imageSkillAccount']
+const accountParts: readonly FactPart[] = ['externals', 'antigravity', 'config', 'imageSkillAccount']
 /** 这么久没看过，再进这一页时重新看一遍。 */
 const factsExpireMs = 5 * 60_000
 const unreadableConfigMessage = '未能读取工具配置，请检查文件权限后重试。'
@@ -246,6 +246,7 @@ interface LaunchSuccess {
 
 interface LaunchAccountDecision {
   hint: string
+  keptFingerprint?: string
   choice?: 'keep' | 'replace'
 }
 
@@ -293,6 +294,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   const connectAfterLogin = new Set<ExternalClientStatus['tool']>()
   const connectAttempts = new Set<string>()
   let facts: AgentToolFacts = { officialProviders: [] }
+  let switchingImageSkill = false
   let desktopScan: ReturnType<DeepSeekDesktop['inspect']> | undefined
   let refreshedAt: number | null = null
   /** 正在看的那一遍，和排在它后面、还没开始的那一遍。 */
@@ -335,7 +337,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       const state = deps.installs?.preparing(id)
       return state ? [[id, state] as const] : []
     }))
-    return buildAgentsSnapshot(facts, { operations: operations(), interrupted, preparing, needsRestart, homeDirectory: deps.homeDirectory, platform: deps.platform, accountLabel })
+    const shown = switchingImageSkill ? { ...facts, imageSkillAccount: 'switching' as const } : facts
+    return buildAgentsSnapshot(shown, { operations: operations(), interrupted, preparing, needsRestart, homeDirectory: deps.homeDirectory, platform: deps.platform, accountLabel })
   }
 
   function emit(build: (sessionRevision: number) => AgentsDomainEvent): void {
@@ -373,6 +376,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         return { system: await deps.system.scan(force) }
       case 'externals': return { externals: await deps.operations.run('external-clients:scan', [force], silent) as ExternalClientStatus[] }
       case 'antigravity': return { antigravity: await deps.operations.run('antigravity:inspect', [], silent) as AntigravityStatus }
+      case 'imageSkillAccount': return { imageSkillAccount: await deps.operations.imageSkill?.inspect() }
       case 'harness': return { harness: await deps.system.harness.inspect() }
       case 'deepSeekDesktop': {
         desktopScan = deps.deepSeekDesktop?.inspect()
@@ -803,6 +807,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   /** 选文件夹、弹确认框或读取模型期间，客户都可能手工改过配置。这里不使用卡片的旧快照。 */
   async function readSource(id: AgentToolId): Promise<AgentToolFacts> {
     const { target } = agentTools[id]
+    if (target.kind === 'antigravity') {
+      const { antigravity } = await load('antigravity', false)
+      if (!antigravity) throw new Error('未能确认 Antigravity 的账号来源。')
+      return { antigravity, officialProviders: [] }
+    }
     if (target.kind === 'external') {
       const status = await deps.inspectExternalClient(target.tool)
       return { externals: [status], officialProviders: [] }
@@ -825,14 +834,16 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       return reading?.effectiveFingerprint ?? reading?.fingerprint
     }
     const { target } = agentTools[id]
+    if (target.kind === 'antigravity' && current.antigravity) return antigravityLaunchFingerprint(current.antigravity)
     if (target.kind !== 'external') return
     const status = current.externals?.find(entry => entry.tool === target.tool)
     return status && externalLaunchFingerprint(status)
   }
 
   async function forgetLaunchChoice(id: AgentToolId, account: ActiveAccount): Promise<void> {
-    // Codex 的两个入口分开问，但换来源改的是同一份配置。
-    const tools: AgentToolId[] = configProvider(id) === 'codex' ? ['codex', 'codex-desktop'] : [id]
+    // 两个入口分开问，但换来源改的是同一份配置。
+    const tools: AgentToolId[] = configProvider(id) === 'codex' ? ['codex', 'codex-desktop']
+      : agentTools[id].target.kind === 'antigravity' ? ['antigravity', 'antigravity-desktop'] : [id]
     await Promise.all(tools.map(tool => launchAccountChoice(deps.launchChoiceDirectory, account.lease, tool).forget()))
   }
 
@@ -846,7 +857,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       return result === null ? null : sourceMessage(provider, source, result)
     }
     if (target.kind === 'antigravity') {
-      return await deps.operations.run('antigravity:switch-source', [source], silent) as AntigravitySourceSwitchResult
+      return await deps.operations.run('antigravity:switch-source', guard ? [source, true] : [source], silent) as AntigravitySourceSwitchResult
     }
     if (target.kind !== 'external') throw new Error('这个工具不能切换账号')
     const previous = current.externals?.find(({ tool }) => tool === target.tool)
@@ -893,7 +904,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     if (!account.isCurrent()) return
     const result = await work(account)
     // 确认框点了取消的什么都没改，原来答应过的照旧算数。
-    if (result !== null && (provider || agentTools[id].target.kind === 'external')) await forgetLaunchChoice(id, account)
+    if (result !== null && (provider || agentTools[id].target.kind === 'external' || agentTools[id].target.kind === 'antigravity')) await forgetLaunchChoice(id, account)
     if (!account.isCurrent()) return
     if (result === null) {
       // 取消时仍需刷新，弹框前客户可能刚在别处切到了 DeepSeek。
@@ -1091,6 +1102,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   }
 
   function openingConfig(id: AgentToolId): boolean {
+    if (agentTools[id].target.kind === 'antigravity') return opening.has('antigravity') || opening.has('antigravity-desktop')
     const provider = configProvider(id)
     return opening.has(id) || (provider === 'codex' && (opening.has('codex') || opening.has('codex-desktop')))
   }
@@ -1126,14 +1138,14 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       const latest = await requireOtherAccount(id, account)
       if (!fingerprint) throw new Error('未能核实工具当前使用的账号，请重新检测后再打开。')
       if (fingerprint !== launchFingerprint(id, latest)) throw new Error(changedSourceMessage)
-      if (kept) return { hint: '' }
+      if (kept) return { hint: '', keptFingerprint: fingerprint }
       try {
         await preference.remember(fingerprint, assertCurrent)
       } catch {
         assertCurrent()
-        return { choice, hint: '。未能记住这次选择，下次打开时会再次询问' }
+        return { choice, keptFingerprint: fingerprint, hint: '。未能记住这次选择，下次打开时会再次询问' }
       }
-      return { choice, hint: '' }
+      return { choice, keptFingerprint: fingerprint, hint: '' }
     }
     let notice: string | undefined
     try {
@@ -1255,16 +1267,20 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         return launched(undefined, decision.hint)
       }
       case 'antigravity': {
-        if (target.target === 'cli') {
-          const workspace = await chooseWorkspace(window)
-          if (!workspace) return null
-          assertSameAccount()
-          await deps.operations.run('antigravity:open-cli', [workspace], window)
-          return done
+        const workspace = target.target === 'cli' ? await chooseWorkspace(window) : undefined
+        if (target.target === 'cli' && !workspace) return null
+        assertSameAccount()
+        const decision = await checkLaunchAccount(id, account, assertSameAccount)
+        if (!decision) return null
+        assertSameAccount()
+        const kept = decision.keptFingerprint ? [decision.keptFingerprint] : []
+        if (workspace) {
+          await deps.operations.run('antigravity:open-cli', [workspace, ...kept], window)
+          return launched(undefined, decision.hint)
         }
-        const result = await deps.operations.run('antigravity:open-desktop', [], window) as AntigravityDesktopLaunchResult
+        const result = await deps.operations.run('antigravity:open-desktop', kept, window) as AntigravityDesktopLaunchResult
         if (result.closeFirst) throw new Error('Antigravity 正在运行，请先将其关闭，再重新打开。')
-        return done
+        return launched(undefined, decision.hint)
       }
       case 'deepseek-desktop':
       case 'deepseek': {
@@ -1507,6 +1523,30 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       })()
       return accepted
     },
+    async switchImageSkillAccount() {
+      const skill = deps.operations.imageSkill
+      if (!skill || !facts.imageSkillAccount || facts.imageSkillAccount === 'unreadable') {
+        return refused('NOT_SUPPORTED', '画图技能的账号状态已变化，请重新检测。')
+      }
+      if (switchingImageSkill) return refused('TOOL_BUSY', '正在切换画图技能的账号。', true)
+      const account = deps.captureAccount()
+      if (!account) return refused('READ_FAILED', '请先登录账号。')
+      const work = deps.beginAccountWork()
+      switchingImageSkill = true
+      publishChange()
+      try {
+        const switched = await work.run(() => skill.switchToCurrent())
+        if (account.isCurrent()) await refresh(['imageSkillAccount'])
+        if (switched && account.isCurrent() && !facts.imageSkillAccount) return accepted
+        return refused('READ_FAILED', '未能确认画图技能已切换，请重新检测后再试。', true)
+      } catch {
+        return refused('READ_FAILED', '画图技能的账号未能切换，请重新检测。', true)
+      } finally {
+        work.release()
+        switchingImageSkill = false
+        if (account.isCurrent()) publishChange()
+      }
+    },
     async setSource({ toolId, source, onlyIfAnotherAccount }) {
       if (!agentTools[toolId].sources.includes(source)) return refused('NOT_SUPPORTED', '该工具不支持这种账号。')
       const provider = configProvider(toolId)
@@ -1579,7 +1619,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       aborts.get('deepseek-desktop')?.abort(new InstallCancelledError())
       if (tasks.get('deepseek-desktop')?.kind === 'failed') tasks.delete('deepseek-desktop')
       deps.installs?.clearFailure('deepseek-desktop')
-      facts = { ...facts, externals: undefined, antigravity: undefined, config: undefined }
+      facts = { ...facts, externals: undefined, antigravity: undefined, config: undefined, imageSkillAccount: undefined }
+      switchingImageSkill = false
       needsRestart.clear()
       awaitingMacCodexExit = false
       pendingClaudeProcesses = undefined

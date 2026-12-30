@@ -46,6 +46,29 @@ function AccountReminder({ tool, onSourceChange, switchingAccountIds }: { tool: 
   )
 }
 
+function ImageSkillReminder({ imageSkillAccount: state, onSwitchImageSkill, onRecheck }: Pick<AgentsPageProps, 'imageSkillAccount' | 'onSwitchImageSkill' | 'onRecheck'>) {
+  if (!state) return null
+  const message = {
+    another: '正在使用另一个账号',
+    paused: '上一个账号已断开，画图技能已暂停',
+    unverified: '无法确认是否在使用当前账号',
+    unreadable: '暂时无法读取账号设置',
+    switching: '正在切换账号',
+  }[state]
+  return (
+    <div className="agents-account-reminder agents-skill" role="status" aria-label="画图技能">
+      <b>画图技能</b>
+      <span>{message}</span>
+      <span className="xm-spacer" />
+      {state === 'unreadable'
+        ? <Button small variant="quiet" onClick={() => onRecheck('image-skill')}>重新检测</Button>
+        : <Button small variant="quiet" disabled={state === 'switching'} onClick={onSwitchImageSkill}>
+          {state === 'switching' ? '正在切换' : '换成当前账号'}
+        </Button>}
+    </div>
+  )
+}
+
 function ManageButton({ tool, onOpenTool }: { tool: AgentTool } & Pick<CardActions, 'onOpenTool'>) {
   return <IconButton icon="ellipsis" label={`管理 ${tool.name}`} title="管理" onClick={() => onOpenTool(tool.id)} />
 }
@@ -227,6 +250,7 @@ export function AgentsPage(props: AgentsPageProps) {
           <Button variant="primary" disabled={missing.length === 0} title={missing.length === 0 ? '没有待安装的工具' : undefined} onClick={() => props.onInstallAll(missing)}><Icon name="download" size={16} />全部安装</Button>
         </label>
         <div className="agents-lists">
+          <ImageSkillReminder {...props} />
           {commandLine.length > 0 && <Section title="命令行"><div className="agents-grid command-line">{commandLine.map((tool) => <CommandLineCard key={tool.id} {...props} tool={tool} />)}</div></Section>}
           {desktop.length > 0 && <Section title="桌面应用"><div className="agents-grid desktop">{desktop.map((tool) => <DesktopCard key={tool.id} {...props} tool={tool} />)}</div></Section>}
           {more.length > 0 && (

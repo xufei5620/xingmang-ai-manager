@@ -104,6 +104,8 @@ export interface AgentsSnapshot {
   /** 界面上怎么称呼现在登录的这种账号。 */
   readonly accountLabel: string
   readonly tools: readonly AgentToolSnapshot[]
+  /** 各工具共享一份画图技能，只报状态，不提供原账号或配置。 */
+  readonly imageSkillAccount?: 'another' | 'paused' | 'unverified' | 'unreadable' | 'switching'
 }
 
 export type AgentsErrorCode =
@@ -205,6 +207,8 @@ export interface AgentsDomainService {
   launch(input: AgentLaunchInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /** 换之前先备份，换不成退回原样。 */
   setSource(input: AgentSetSourceInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  /** 只切换共用的画图技能。主进程核对当前账号并写完后才返回。 */
+  switchImageSkillAccount(): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /**
    * 客户自己填的密钥。先核对能不能用，再写进这个工具的配置；写不成，原来的设置不动。
    * 填过的只能再填一把新的，看不到原来那把。等做完才回，填错了界面留在原处改。
