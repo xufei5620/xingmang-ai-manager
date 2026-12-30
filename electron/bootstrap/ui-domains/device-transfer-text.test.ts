@@ -65,6 +65,35 @@ describe('parseTransferText', () => {
     expect(read('{"at":"C:\\\\Users\\\\private\\\\a.txt","on":"\\\\\\\\private\\\\share\\\\a.txt"}')).toBe('{"at":"[本机路径]","on":"[本机路径]"}')
   })
 
+  it('hides the whole path when a computer or a folder has a Chinese name', () => {
+    const read = (content: string) => parseTransferText({ messages: [{ role: 'user', content }] }).messages[0].content
+    for (const path of [
+      String.raw`\\文件服务器\共享\private.txt`, String.raw`\\\\文件服务器\\共享\\private.txt`, String.raw`C:\Users\张三\我的 文档\private.txt`,
+      String.raw`D:\资料\我的 个人 文档\private.txt`, '/Users/alice/My 文档/秘密/private.txt', '/home/张三/我的 文档/private.txt',
+      String.raw`\/Users\/alice\/private.txt`, String.raw`\/home\/张三\/我的 文档\/private.txt`,
+      '/Users/alice/v1.2 beta/secret/private.txt', String.raw`D:\a.b c\secret\private.txt`, '/data/alice/private.txt', '/run/media/alice/private.txt',
+    ]) {
+      expect(read(`打开 ${path}，再看`)).toBe('打开 [本机路径]，再看')
+      expect(read(`{"at":"${path}"}`)).toBe('{"at":"[本机路径]"}')
+    }
+    // Still the customer's own words, not a folder.
+    expect(read(String.raw`把 D:\work\a.txt 和 b\c 都改了`)).toBe(String.raw`把 [本机路径] 和 b\c 都改了`)
+    expect(read('把 /Users/alice/a.ts 和 src/b.ts 都改了')).toBe('把 [本机路径] 和 src/b.ts 都改了')
+    expect(read('把 /Users/alice/work 和 b/c 都改了')).toBe('把 [本机路径] 和 b/c 都改了')
+    expect(read(String.raw`把 D:\work 和 E:\home 都改了`)).toBe('把 [本机路径] 和 [本机路径] 都改了')
+    for (const kept of [String.raw`{"url":"https:\/\/example.org\/home\/page"}`, String.raw`"\\\\d+\\\\w" 和 "\\(a\\)"`]) expect(read(kept)).toBe(kept)
+  })
+
+  it('hides a private folder name wherever the space is, with random inputs', () => {
+    const name = fc.stringMatching(/^[一-龥a-z]{1,5}$/)
+    fc.assert(fc.property(fc.array(name, { minLength: 1, maxLength: 3 }), fc.constantFrom('/', '\\'), (words, slash) => {
+      const root = slash === '/' ? '/Users/' : 'C:\\Users\\'
+      const content = `${root}${words.join(' ')}${slash}secret.txt`
+      const read = parseTransferText({ messages: [{ role: 'user', content }] }).messages[0].content
+      if (slash === '\\' || words.length < 3) expect(read).toBe('[本机路径]')
+    }))
+  })
+
   it('never changes slashes between ordinary words with random inputs', () => {
     const word = fc.stringMatching(/^[一-龥]{1,6}$|^[1-9]{1,3} 元$|^v[1-9]$|^li$|^div$/)
     fc.assert(fc.property(fc.array(word, { minLength: 1, maxLength: 6 }), fc.constantFrom('/', ' / ', '</', '/ '), (words, slash) => {

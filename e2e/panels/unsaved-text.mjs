@@ -380,6 +380,30 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await page.evaluate(() => window.calls), [])
   }, offlineHome)
 
+  checkHost('a draft that is still being written to disk is not called lost, one that could not be written is', async (page) => {
+    const input = page.locator('.composer textarea').first()
+    await page.evaluate(() => {
+      window.xingmangUi.chat.saveDraft = () => new Promise((resolve) => { window.finishSave = resolve })
+    })
+    await input.fill('刚打完就关窗口')
+    await page.waitForFunction(() => window.finishSave)
+    assert.equal(await page.evaluate(() => window.lastReport?.chatDraft), undefined)
+    await page.evaluate(() => window.finishSave({ ok: true, data: { kept: false, problem: 'no-room' } }))
+    await page.waitForFunction(() => window.lastReport?.chatDraft === 'text')
+    await leaveAccount(page, 'logout')
+    const ask = page.getByRole('dialog', { name: '退出登录' })
+    assert.match(await ask.innerText(), /对话草稿.*退出登录.*不会保留.*复制/)
+    await ask.getByRole('button', { name: '取消' }).click()
+    assert.deepEqual(await page.evaluate(() => window.calls), [])
+  }, () => {
+    window.closeService = {
+      subscribe: () => () => undefined,
+      reportUnsaved: async (report) => { window.lastReport = report; return { ok: true, data: { noted: true } } },
+      confirmShown: async () => ({ ok: true, data: { shown: true } }),
+      answer: async () => ({ ok: true, data: { accepted: true } }),
+    }
+  })
+
   const draftText = '现在每周五汇总'
   checkHost('one sign-out question covers the unsaved support draft and a running Bot', async (page) => {
     await page.keyboard.press('F1')

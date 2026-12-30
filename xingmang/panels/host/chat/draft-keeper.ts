@@ -176,7 +176,8 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
   const handedSelections = new WeakSet<NonNullable<OpenConversation['outgoing']>>()
 
   function reportRisk() {
-    onRiskChange(!!moving || [...handed.values()].some(({ pending, lost }) => pending || lost))
+    // 交给主程序、还没写完的不算：关窗、退出登录、换账号都会等它写完。写不进去、太长的才会没。
+    onRiskChange(!!moving || [...handed.values()].some(({ lost }) => lost))
   }
 
   async function hand(id: string | null, words: Words, transfer?: typeof moving): Promise<void> {

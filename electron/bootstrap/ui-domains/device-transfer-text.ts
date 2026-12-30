@@ -44,11 +44,18 @@ function checkCount(count: number): void {
 // home directory misses the other machine's paths, including escaped JSON.
 // Only real roots count: "red/green/blue", "</p></div>" and "/v1/models" are
 // the customer's own words, and a dropped word is never reported anywhere.
-const windowsRoots = String.raw`\bfile:[\\/]+|(?<![a-z0-9])[a-z]:[\\/]|(?<!\\)(?:\\\\(?=[\w.$-]+\\(?!\\))|\\{4}(?=[\w.$-]+\\\\))|(?:~|%userprofile%|\$home)[\\/]`
-const unixRoots = String.raw`(?<![\w./])\/(?:[Uu]sers|home|root|private|var|tmp|etc|usr|mnt|opt|srv|media|Volumes|Applications|Library)\/(?=[^\s/])`
+// A shared folder may be on a computer with a Chinese name, so its name is anything but the signs of a pattern in code.
+const computerName = String.raw`[^\\/\s"'<>|+*?()[\]{}^，。；！？\x60]+`
+const windowsRoots = String.raw`\bfile:[\\/]+|(?<![a-z0-9])[a-z]:[\\/]|(?<!\\)(?:\\\\(?=${computerName}\\(?!\\))|\\{4}(?=${computerName}\\\\))|(?:~|%userprofile%|\$home)[\\/]`
+// JSON may write every slash as "\/". The address before "example.org\/home\/" stays an address.
+const unixRoots = String.raw`(?<![\w./]|[\w./]\\)\\?\/(?:[Uu]sers|home|root|private|var|tmp|etc|usr|mnt|opt|srv|media|data|run|Volumes|Applications|Library)\\?\/(?=[^\s/])`
+const pathEnds = String.raw`\\/:"'<>|，。；！？\x60`
 // A folder name may hold a space ("/Users/first last/docs"), but not one right
-// after a file extension or before Chinese text: that is the sentence going on.
-const pathRest = String.raw`(?:(?:[^\\/:\s"'<>|，。；！？\x60]|(?<!\.\w{1,8})[ ](?![ \p{Script=Han}]))*[\\/])*[^\s"'<>|，。；！？\x60)\]}]*`
+// after a file extension: that is the sentence going on. So is Chinese text.
+// Either one is still the name of a folder when a separator follows it, though.
+// Hiding one word too many is better than showing half of a path.
+const nameSpace = String.raw`[ ](?=[^${pathEnds}\s]{1,80}\\)|(?<!\.[a-z]\w{0,7})[ ](?:(?![ \p{Script=Han}])|(?=\p{Script=Han}(?:[^${pathEnds}\s]{0,80}[\\/]|[^${pathEnds}\r\n\t]{0,80}\\)))`
+const pathRest = String.raw`(?:(?:[^${pathEnds}\s]|${nameSpace})*[\\/])*[^\s"'<>|，。；！？\x60)\]}]*`
 const localPaths = [new RegExp(`(?:${windowsRoots})${pathRest}`, 'giu'), new RegExp(unixRoots + pathRest, 'gu')]
 
 function cleanText(text: string): string {
@@ -56,7 +63,7 @@ function cleanText(text: string): string {
     .replace(/\b(?:blob:[^\s"'<>]+|data:[^\s,:]{0,256};base64,[a-z0-9+/=_-]+)/gi, '[附件未迁移]')
     .replace(/\bsk-[a-z0-9_-]{6,}(?:\.[a-z0-9_-]+)*/gi, '[已隐去]')
     // "sub-agents" and "sub-category" are ordinary words. A key is long and has digits.
-    .replace(/\b(?:newa|sub)-(?=[a-z0-9_-]*\d)[a-z0-9_-]{16,}(?:\.[a-z0-9_-]+)*/gi, '[已隐去]')
+    .replace(/\b(?:newa|sub)-(?=[a-z0-9_-]{0,64}\d)[a-z0-9_-]{16,}(?:\.[a-z0-9_-]+)*/gi, '[已隐去]')
   return localPaths.reduce((value, pattern) => value.replace(pattern, '[本机路径]'), redactSecretPatterns(visible))
 }
 
