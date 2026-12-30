@@ -24,6 +24,8 @@ export interface ResumableDownloadOptions {
   targetPath: string
   /** Mode for the newly created file (it is always created exclusively). */
   fileMode?: number
+  /** Only the exclusive open establishes ownership. Never infer it from a later lookup by name. */
+  onFileCreated?(opened: fs.BigIntStats): void
   /** Hard ceiling on bytes written, checked on every chunk. */
   maximumBytes: number
   /** Message for the error thrown when the body grows past the declared or maximum size. */
@@ -269,6 +271,7 @@ export async function downloadWithResume(options: ResumableDownloadOptions): Pro
         }
         if (!response.body) throw new Error('服务器没有返回安装包内容')
         state.file = await fs.promises.open(options.targetPath, 'wx', options.fileMode ?? 0o666)
+        options.onFileCreated?.(await state.file.stat({ bigint: true }))
       } else if (
         response.status !== 206
         || state.total === null

@@ -5,6 +5,7 @@ import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { runCommand } from '../command-runner'
 import { isDarwinForeignWritablePath } from '../darwin-path-trust'
+import { buildInstallLeftoverLocations, installLeftoverMinimumAgeMs, measureInstallLeftovers, sweepInstallLeftovers } from '../install-leftovers'
 import { installDeepSeekMac, uninstallDeepSeekMac, type DeepSeekMacOptions } from './deepseek-desktop-mac'
 
 // The temporary tree belongs to the test even when its parent is world-writable.
@@ -65,6 +66,31 @@ function fixture() {
 }
 
 describe('DeepSeek desktop on macOS', () => {
+  it('recognizes its interrupted unpack directory without treating an installed app or a lookalike as disposable', async () => {
+    const f = fixture()
+    const locations = buildInstallLeftoverLocations({
+      platform: 'darwin', windowsExecutionMode: 'same-user', temporaryDirectory: path.join(f.root, 'temp'),
+      trustedCacheRoot: null,
+    }).filter(location => location.directory === '/Applications').map(location => ({ ...location, directory: f.applications }))
+    const old = { now: Date.now() + installLeftoverMinimumAgeMs + 60_000 }
+    const lookalike = path.join(f.applications, '.xingmang-deepseek-ABC123')
+    makeBundle(path.join(lookalike, app))
+    // Simulate interruption by preventing the installer's final unlink, never operating on a real Applications directory.
+    const cleanup = vi.spyOn(fs.promises, 'rm').mockRejectedValueOnce(new Error('busy'))
+    f.beforeChange.mockRejectedValueOnce(new Error('interrupted'))
+    await expect(installDeepSeekMac(f.archive, f.options)).rejects.toThrow('interrupted')
+    cleanup.mockRestore()
+    makeBundle(f.system)
+    expect(await measureInstallLeftovers(locations)).toBe(0)
+    expect(await measureInstallLeftovers(locations, old)).toBe(8)
+    vi.mocked(isDarwinForeignWritablePath).mockReturnValue(true)
+    expect(await measureInstallLeftovers(locations, old)).toBe(0)
+    vi.mocked(isDarwinForeignWritablePath).mockReturnValue(false)
+    await expect(sweepInstallLeftovers(locations, old)).resolves.toEqual({ removed: 1, freedBytes: 8, failed: 0 })
+    expect(fs.readdirSync(f.applications).sort()).toEqual(['.xingmang-deepseek-ABC123', app])
+    expect(fs.readFileSync(path.join(f.system, main), 'utf8')).toBe('app')
+  })
+
   it('checks the single extracted app, pinned signing identity and Gatekeeper before committing', async () => {
     const f = fixture()
     f.beforeChange.mockImplementation(async () => {

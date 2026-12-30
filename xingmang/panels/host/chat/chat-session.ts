@@ -9,6 +9,7 @@ import type {
   ChatProjectFolderRef,
   ChatInteractiveResponseInput,
   ChatMessageAttachmentInput,
+  ChatMessageRecord,
   ChatPlanDecision,
   ChatProviderCatalogSnapshot,
   ChatProviderOption,
