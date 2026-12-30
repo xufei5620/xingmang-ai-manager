@@ -1,10 +1,11 @@
-import { Fragment, memo, useLayoutEffect, useMemo, useState, type ReactNode } from 'react'
+import { Fragment, memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ChatConversationDetail, ChatMessageRecord } from '../../../core/chat-contract'
 import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
 import { AssistantRow, UserBubble } from './Bubbles'
 import { FileChanges, type FileChangeActions, type FileDiff } from './FileChanges'
+import { findLast } from './find-last'
 import { formatClock, formatDuration, iconForFile, toSkillBubble } from './format'
 import { Markdown, type MarkdownActions } from './Markdown'
 import { NoticeCard } from './NoticeCard'
@@ -126,10 +127,33 @@ function StalledReplyHint({ text }: { text: string }) {
   return stalled ? <div className="conversation-step-row waiting" role="status"><Icon name="circle-alert" size={16} />还没收到新内容，网络可能断了</div> : null
 }
 
+/** 展开很长的处理过程时，正文可能还在屏幕外。只在这一段真的出现后才启用末尾的已读判断。 */
+function FoldedReply({ item, actions, onSeen }: ItemProps & { onSeen(key: string): void }) {
+  const body = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const node = body.current
+    if (!node) return
+    const observer = new IntersectionObserver((entries) => {
+      if (!node.isConnected || !entries.at(-1)?.isIntersecting || node.closest('[hidden], [inert]')) return
+      observer.disconnect()
+      onSeen(item.key)
+    })
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [item.key, onSeen])
+  return <div ref={body}><Item item={item} actions={actions} /></div>
+}
+
 function TurnContent(props: TurnViewProps) {
   const { turnId, messages, active, latest, lastStop, waiting, planMarkdown, questions, actions, providerName } = props
   const turn = useMemo(() => buildTurn({ turnId, messages }, { active, lastStop, questions }), [active, lastStop, messages, questions, turnId])
   const { user, items, process, stop, fileChanges } = turn
+  const lastMessage = latest ? messages.at(-1) : undefined
+  const foldedReply = lastMessage?.role === 'assistant' && !turn.answerText && !fileChanges
+    ? findLast(process, (item) => item.type === 'text') : undefined
+  const [seenBody, setSeenBody] = useState<string>()
+  const waitingForBody = foldedReply !== undefined && seenBody !== foldedReply.key
+  const clock = turn.finishedAt && formatClock(turn.finishedAt)
   const showsPlan = planMarkdown !== undefined && !items.some((item) => item.type === 'text' && item.text.trim() === planMarkdown.trim())
   const waitingSubagent = items.some((item) => item.type === 'subagents' && item.agents.some(({ status }) => status === 'awaiting-approval'))
   const last = items.at(-1)
@@ -156,7 +180,9 @@ function TurnContent(props: TurnViewProps) {
         <AssistantRow logo={props.providerLogo}>
           {process.length > 0 && (
             <StepRow icon="list-checks" label="处理过程" note={formatDuration(turn.processDurationMs)} detailsClassName="conversation-process">
-              {process.map((item) => <Item key={item.key} item={item} actions={actions} />)}
+              {process.map((item) => item === foldedReply
+                ? <FoldedReply key={item.key} item={item} actions={actions} onSeen={setSeenBody} />
+                : <Item key={item.key} item={item} actions={actions} />)}
             </StepRow>
           )}
           {rest.filter(({ key }) => key !== props.reopenedQuestionId).map((item) => <Item key={item.key} item={item} actions={actions} canReopen={latest && !active} />)}
@@ -175,7 +201,11 @@ function TurnContent(props: TurnViewProps) {
           {turn.finishedAt && (
             <div className="conversation-reply-footer">
               {turn.answerText && <IconButton icon="copy" iconSize={16} label="复制" onClick={() => actions.onCopy(turn.answerText, 'text')} />}
-              <time dateTime={turn.finishedAt} data-reply-end={latest && (turn.answerText || fileChanges) ? messages.at(-1)?.messageId : undefined}>{formatClock(turn.finishedAt)}</time>
+              {/* 宿主在打开对话时就开始观察终点。保持同一个节点，正文没看到前只显示普通时间。 */}
+              <time dateTime={turn.finishedAt} data-reply-end={turn.answerText || fileChanges ? lastMessage?.messageId : undefined}>
+                {(!foldedReply || waitingForBody) && clock}
+                {foldedReply && <span data-reply-end={lastMessage?.messageId} hidden={waitingForBody}>{!waitingForBody && clock}</span>}
+              </time>
             </div>
           )}
         </AssistantRow>

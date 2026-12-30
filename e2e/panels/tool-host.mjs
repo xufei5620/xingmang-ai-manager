@@ -839,6 +839,84 @@ export default function register({ check, open }) {
     assert.equal((await calls(page, 'read')).length, count)
   }
 
+  async function reopenAnswer(page) {
+    await page.reload()
+    await page.locator('.xm-sidebar').getByRole('button', { name: '历史对话', exact: true }).click()
+    await openTalk(page, answering)
+    await page.getByRole('button', { name: /处理过程/ }).waitFor()
+  }
+
+  async function openProcessReply(page, kind, text, steps = 1) {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await enter(page, { from: null })
+    // 模拟关掉软件时已经存好的整轮记录，最后一条只有换行，未读状态由主程序另存。
+    await page.evaluate(({ id, kind, text, steps }) => {
+      window.homeHost.finish(id, '\n', true)
+      const key = 'home-host:conversations:7'
+      const saved = JSON.parse(sessionStorage.getItem(key))
+      const detail = new Map(saved).get(id)
+      const end = detail.messages.at(-1)
+      // 交替两类步骤，避免相邻的操作在页面上合成一行。
+      const process = Array.from({ length: steps }, (_, i) => ({
+        ...end, messageId: `activity-${i}`, role: 'tool', content: '核对明细',
+        activity: { activityId: `work-${i}`, sequence: i + 1, kind: i % 2 ? 'command' : kind, status: 'completed' },
+      }))
+      process.splice(Math.floor(steps / 2), 0, { ...end, messageId: 'body', content: text })
+      detail.messages = [{ ...end, messageId: 'ask', role: 'user', content: detail.title }, ...process, end]
+      sessionStorage.setItem(key, JSON.stringify(saved))
+    }, { id: answeringId, kind, text, steps })
+    await reopenAnswer(page)
+    await page.locator('.conversation-reply-footer time').waitFor()
+    await markIs(row(page, answering), '有新回答')
+    await expectReads(page, 0)
+    await page.getByRole('button', { name: /处理过程/ }).click()
+  }
+
+  for (const kind of ['read-file', 'thinking']) {
+    check(`a folded reply before ${kind} and a final newline is read only after its text and end are visible`, async (page) => {
+      const long = kind === 'thinking'
+      await openProcessReply(page, kind, '本轮的正文' + (long ? '\n\n接下来的内容。'.repeat(60) : ''))
+      const body = page.locator('.conversation-process').getByText('本轮的正文', { exact: true })
+      await body.waitFor()
+      if (long) {
+        await body.evaluate(node => node.scrollIntoView({ block: 'center' }))
+        await expectReads(page, 0)
+        await page.locator('.conversation-reply-footer time').scrollIntoViewIfNeeded()
+      }
+      await page.waitForFunction(() => window.homeHost.calls.some(([name]) => name === 'read'), undefined, { timeout: 5000 })
+      assert.deepEqual((await calls(page, 'read')).map(input => input.conversationId), [answeringId])
+      await row(page, '按供应商拆分明细').click()
+      await titleIs(page, '按供应商拆分明细')
+      await row(page, answering).click()
+      await titleIs(page, answering)
+      assert.deepEqual(await marks(row(page, answering)), [])
+      await expectReads(page, 1)
+      await reopenAnswer(page)
+      await expectReads(page, 0)
+      assert.deepEqual(await marks(row(page, answering)), [])
+    })
+  }
+
+  check('a folded reply skipped on the way to the end stays unread until its body is seen', async (page) => {
+    await openProcessReply(page, 'read-file', '夹在中间的正文', 50)
+    const body = page.locator('.conversation-process').getByText('夹在中间的正文')
+    const end = page.locator('.conversation-reply-footer time')
+    await end.scrollIntoViewIfNeeded()
+    await expectReads(page, 0)
+    await body.scrollIntoViewIfNeeded()
+    await expectReads(page, 0)
+    await end.scrollIntoViewIfNeeded()
+    await page.waitForFunction(() => window.homeHost.calls.some(([name]) => name === 'read'), undefined, { timeout: 5000 })
+    await expectReads(page, 1)
+  })
+
+  check('a folded reply with only thinking and whitespace cannot acknowledge an unread status', async (page) => {
+    await openProcessReply(page, 'thinking', ' \n')
+    await page.locator('.conversation-process').getByText('思考过程').waitFor()
+    await expectReads(page, 0)
+    await markIs(row(page, answering), '有新回答')
+  })
+
   check('the end of a new answer below the scroll area stays unread until it is visible', async (page) => {
     await readWhileAnswering(page)
     await page.evaluate(id => window.homeHost.finish(id, '第一段内容。\n\n'.repeat(60)), answeringId)
