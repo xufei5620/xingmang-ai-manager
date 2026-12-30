@@ -171,6 +171,67 @@ describe('conversation status in the main window', () => {
     host.close()
   })
 
+  it.each([
+    { kind: 'an answer', first: '已完成第一步。', channel: 'text', unread: true },
+    { kind: 'whitespace', first: ' \n', channel: 'text', unread: false },
+    { kind: 'reasoning', first: '正在思考', channel: 'reasoning', unread: false },
+  ] as const)('checks the entire turn when $kind precedes a trailing newline', async ({ first, channel, unread }) => {
+    const f = nativeFixture({
+      onSendMessage({ nativeSessionId, requestId }, { emit }) {
+        const ids = { nativeSessionId, requestId, turnId: 'split-answer' }
+        emit({ ...ids, type: 'turn-started' })
+        emit({ ...ids, type: 'text-delta', channel, delta: first })
+        emit({ ...ids, type: 'message-ended' })
+        emit({ ...ids, type: 'text-delta', delta: '\n' })
+        emit({ ...ids, type: 'turn-completed' })
+        return { ...ids, accepted: true }
+      },
+    })
+    const open = () => createChatStatus({
+      currentLease: () => account, service: f.chat, index: f.store, reads: createChatReadStore(f.root), platform: 'win32',
+    })
+    const host = open()
+    const id = await f.create()
+    take(await f.send(id))
+    await f.idle()
+    await host.drain()
+    expect(f.events.find(event => event.type === 'turn-completed')?.message.content).toBe('\n')
+    const item = take(await host.methods.getConversationStatus()).items[0]
+    host.close()
+    const reopened = open()
+    const restored = take(await reopened.methods.getConversationStatus()).items[0]
+    reopened.close()
+    for (const status of [item, restored]) {
+      expect(status.unread === true).toBe(unread)
+      expect(status.answeredAt !== null).toBe(unread)
+    }
+    expect(f.beginTurn).toHaveBeenCalledOnce()
+  })
+
+  it('only credits text from the matching conversation, turn and login, including while draining', async () => {
+    const { host, emit, reads } = await fixture()
+    const text = { ...turn, type: 'message-delta', messageId: 'early', delta: '正文' } as const
+    const end = { ...completed, message: { ...message, content: '\n' } }
+    emit({ ...text, conversationId: 'other' })
+    emit({ ...text, turnId: 'previous' })
+    emit({ ...text, sessionRevision: 2 })
+    emit(end)
+    await host.drain()
+    expect(await reads.read(lease)).toEqual(new Map())
+    emit(text)
+    host.pause()
+    host.settle()
+    emit(end)
+    await host.drain()
+    expect(await reads.read(lease)).toEqual(new Map())
+    host.pause()
+    emit(text)
+    emit(end)
+    await host.drain()
+    expect((await reads.read(lease)).get(turn.conversationId)?.turnId).toBe(turn.turnId)
+    host.close()
+  })
+
   it.each(['codex', 'claude', 'dsh'] as const)('does not announce an empty %s completion', async provider => {
     const f = nativeFixture({ defaultScript: { deltas: [], completionText: '' } })
     const host = createChatStatus({
@@ -225,6 +286,35 @@ describe('conversation status in the main window', () => {
     expect(await attention()).toBeNull()
     take(await service.updateConversation({ conversationId: id, pinned: true }))
     expect(await attention()).toBeNull()
+    host.pause()
+    await service.quiesce()
+    await host.drain()
+    host.settle()
+    await service.accountSwitched()
+    expect(take(await host.methods.listConversations()).items[0]).toMatchObject({
+      conversationId: id, pinned: true, runState: 'idle', lastStopReason: null,
+    })
+    expect(await attention()).toBeNull()
+    host.close()
+  })
+
+  it('does not let history from a different login hide an interruption with the same conversation id', async () => {
+    const f = nativeFixture()
+    const id = await f.create()
+    let current = account
+    const host = createChatStatus({
+      currentLease: () => current, service: f.chat, index: f.store, reads: createChatReadStore(f.root), platform: 'win32',
+    })
+    // The status service is released before the chat service finishes switching.
+    for (const next of [{ ...account, siteId: 'api' } as const, { ...account, userId: 8 }, { ...account, sessionRevision: 7 }]) {
+      host.pause()
+      current = next
+      await f.store.update(next, draft => {
+        draft.conversations = [{ ...record(1), conversationId: id, lastStopReason: 'network-disconnected' }]
+      })
+      host.settle()
+      expect(take(await host.methods.getConversationStatus()).tools[0].attention).toEqual({ conversationId: id, kind: 'unfinished' })
+    }
     host.close()
   })
 
