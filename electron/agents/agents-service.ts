@@ -864,7 +864,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       const outcome = await connectExternalClient(target.tool, connectPorts(!!guard), account.isCurrent, false, guard ? previous?.model : undefined)
       if (typeof outcome === 'object' && 'kept' in outcome) {
         // 客户平时选的那个名字还是他自己的服务，不说清楚他会以为已经在用星芒账号。
-        return { message: `已加入模型 ${outcome.added}，原有的 ${outcome.kept} 未改动。使用星芒账号，请在 WorkBuddy 中选择新加入的模型。` }
+        return { message: `已加入模型 ${outcome.added}，原有的 ${outcome.kept} 未改动。请在 WorkBuddy 中选择新加入的模型。` }
       }
       if (typeof outcome === 'object') {
         const model = outcome.model
