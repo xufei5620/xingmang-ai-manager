@@ -31,7 +31,7 @@ describe('parseTransferText', () => {
       '打开 "/Users/private name/docs/plan.txt"、file:///tmp/private.txt 或 \\\\private\\share\\docs\\a.doc',
       '  hello\n    world\n  // keep this comment\n  /srv/private/source',
       'data:image/png;base64,cHJpdmF0ZQ== blob:private/secret',
-      'api_key=private-value 以及 sk-private-thing.hiddentail 和 sub-private-thing',
+      'api_key=private-value 以及 sk-private-thing.hiddentail 和 sub-private0thing1private2',
     ].map(content => ({ role: 'user', content }))
     const result = parseTransferText({ title: '  ', messages })
     expect(result.title).toBe('未命名对话')
@@ -39,6 +39,38 @@ describe('parseTransferText', () => {
     expect(result.messages[2].content).toContain('  hello\n    world\n  // keep this comment\n  ')
     expect(JSON.stringify(result)).not.toMatch(/private|hiddentail|file:|blob:|data:image|cHJpdmF0ZQ/i)
     expect(parseTransferText(result)).toEqual(result)
+  })
+
+  it('keeps ordinary words that only look like a path or a key', () => {
+    const texts = [
+      '主题支持红色/绿色/蓝色三种，默认红色。',
+      '每月 100 元/人/月，运费另算',
+      '<ul><li>一</li></ul></p></div>',
+      '调用 /v1/chat/completions、/api/user/self，图片在 /img/logo.png',
+      "router.push('/home') 和 GET /users，再看 /tmp",
+      '<script src="//cdn.example.org/a/b.js"></script>',
+      String.raw`正则 "\\d+\\w/\\s" 和换行 \\ 下一行`,
+      '交给 sub-agents 按 sub-category 分开做',
+      'src/pages/home/index.tsx 里 import ../home/a/b',
+    ]
+    const messages = texts.map(content => ({ role: 'user', content }))
+    expect(parseTransferText({ title: '红/绿/蓝', messages })).toEqual({ title: '红/绿/蓝', messages })
+  })
+
+  it('stops a path where the sentence goes on', () => {
+    const read = (content: string) => parseTransferText({ messages: [{ role: 'user', content }] }).messages[0].content
+    expect(read('把 D:\\work\\private.txt 和 b/c 都改了')).toBe('把 [本机路径] 和 b/c 都改了')
+    expect(read('Compare /Users/private/a.txt with b/c please')).toBe('Compare [本机路径] with b/c please')
+    expect(read('/home/private name/docs/plan.txt')).toBe('[本机路径]')
+    expect(read('{"at":"C:\\\\Users\\\\private\\\\a.txt","on":"\\\\\\\\private\\\\share\\\\a.txt"}')).toBe('{"at":"[本机路径]","on":"[本机路径]"}')
+  })
+
+  it('never changes slashes between ordinary words with random inputs', () => {
+    const word = fc.stringMatching(/^[一-龥]{1,6}$|^[1-9]{1,3} 元$|^v[1-9]$|^li$|^div$/)
+    fc.assert(fc.property(fc.array(word, { minLength: 1, maxLength: 6 }), fc.constantFrom('/', ' / ', '</', '/ '), (words, slash) => {
+      const content = `${slash}${words.join(slash)}。`
+      expect(parseTransferText({ messages: [{ role: 'user', content }] }).messages[0].content).toBe(content)
+    }))
   })
 
   it('replaces old attachment-only messages without copying their contents or file names', () => {

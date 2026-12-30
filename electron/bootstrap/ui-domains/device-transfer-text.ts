@@ -42,13 +42,22 @@ function checkCount(count: number): void {
 
 // A transfer can come from a different machine. Looking only for the current
 // home directory misses the other machine's paths, including escaped JSON.
-const localPath = /(?:\bfile:[\\/]+|(?<![a-z0-9])[a-z]:[\\/]|\\\\|(?<![\w:/])\/\/(?=[^\s/]+\/)|(?:~|%userprofile%|\$home)[\\/]|(?<![\w./])\/(?=[^/\s]+\/|(?:home|users|root|tmp|etc|var|usr|private|mnt|opt|volumes)\b))(?:[^\\/:\r\n"'<>|，。；！？\x60]*[\\/])*[^\s"'<>|，。；！？\x60)\]}]*/gi
+// Only real roots count: "red/green/blue", "</p></div>" and "/v1/models" are
+// the customer's own words, and a dropped word is never reported anywhere.
+const windowsRoots = String.raw`\bfile:[\\/]+|(?<![a-z0-9])[a-z]:[\\/]|(?<!\\)(?:\\\\(?=[\w.$-]+\\(?!\\))|\\{4}(?=[\w.$-]+\\\\))|(?:~|%userprofile%|\$home)[\\/]`
+const unixRoots = String.raw`(?<![\w./])\/(?:[Uu]sers|home|root|private|var|tmp|etc|usr|mnt|opt|srv|media|Volumes|Applications|Library)\/(?=[^\s/])`
+// A folder name may hold a space ("/Users/first last/docs"), but not one right
+// after a file extension or before Chinese text: that is the sentence going on.
+const pathRest = String.raw`(?:(?:[^\\/:\s"'<>|，。；！？\x60]|(?<!\.\w{1,8})[ ](?![ \p{Script=Han}]))*[\\/])*[^\s"'<>|，。；！？\x60)\]}]*`
+const localPaths = [new RegExp(`(?:${windowsRoots})${pathRest}`, 'giu'), new RegExp(unixRoots + pathRest, 'gu')]
 
 function cleanText(text: string): string {
   const visible = text
     .replace(/\b(?:blob:[^\s"'<>]+|data:[^\s,:]{0,256};base64,[a-z0-9+/=_-]+)/gi, '[附件未迁移]')
-    .replace(/\b(?:sk|newa|sub)-[a-z0-9_-]{6,}(?:\.[a-z0-9_-]+)*/gi, '[已隐去]')
-  return redactSecretPatterns(visible).replace(localPath, '[本机路径]')
+    .replace(/\bsk-[a-z0-9_-]{6,}(?:\.[a-z0-9_-]+)*/gi, '[已隐去]')
+    // "sub-agents" and "sub-category" are ordinary words. A key is long and has digits.
+    .replace(/\b(?:newa|sub)-(?=[a-z0-9_-]*\d)[a-z0-9_-]{16,}(?:\.[a-z0-9_-]+)*/gi, '[已隐去]')
+  return localPaths.reduce((value, pattern) => value.replace(pattern, '[本机路径]'), redactSecretPatterns(visible))
 }
 
 function messageBody(item: Record<string, unknown>): string {
