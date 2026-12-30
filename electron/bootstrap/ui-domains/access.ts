@@ -2,7 +2,6 @@ import { clipboard } from 'electron'
 import { accountKeyAmount, accountKeyEnableExpiredMessage, accountKeyEnableUsedUpMessage, accountKeyQuota, resolveHistoricalKeyTotal } from '../../account-key-quota'
 import { AccountKeyRevokeRefusedError, revokeAccountKey } from '../../account-key-revoke'
 import { accountKeyNameMaxBytes, accountKeyNameTooLongMessage, cliCatalog, utf8Length, type ProviderId } from '../../catalog'
-import { managedKeyDigest, type StoredManagedSkillKey } from '../../managed-cli-key-store'
 import { createMemoryManagedKeyReplacementStore } from '../../managed-key-replacement-store'
 import { isChatKeyName, type NewApiAccountKey } from '../../new-api-client'
 import { KeyQuotaReadError, type RelayBackendClient } from '../../relay-backend'
@@ -108,14 +107,6 @@ function chatConsumer(group: string): string {
   if (/deepseek/i.test(group)) return '首页对话（DeepSeek 模型）'
   const label = describeKnownScope(group)
   return label ? `首页对话（${label}）` : 'AI 对话与画布'
-}
-
-function skillKeyUsage({ id, group, key }: StoredManagedSkillKey) {
-  return { id, group, digest: managedKeyDigest(key) }
-}
-
-function refuseUnverifiedRemoval(): never {
-  throw new AccessError('REFUSED', '未能确认该 API Key 是否正被本机工具使用，暂未删除。请重新打开软件后重试。')
 }
 
 export interface AccessRuntimeParts {
@@ -262,29 +253,12 @@ export function createAccessRuntime(
     return content
   }
 
-  async function drawingSkillUsesKey(account: Account, id: number): Promise<boolean> {
-    const { previewOnboarding, xingmangAiSkill } = hostOptions
-    if (previewOnboarding || !xingmangAiSkill) return false
-    const { managedCliKeyStore } = environment.currentBusiness()
-    if (managedCliKeyStore.getSiteId() !== account.siteId) refuseUnverifiedRemoval()
-    const skills = await managedCliKeyStore.readSkillKeys(account.userId).catch(refuseUnverifiedRemoval)
-    account.assertCurrent()
-    if (!skills || (skills.image?.id !== id && skills.codex?.id !== id)) return false
-    // 列表打开后配置可能已经换过。双密钥配置要同时核对两把，不能只传待删的那一把。
-    const ids = await inspectXingmangAiSkillKeyIds(xingmangAiSkill.userHome, account.siteId, {
-      image: skills.image && skillKeyUsage(skills.image),
-      codex: skills.codex && skillKeyUsage(skills.codex),
-    }).catch(refuseUnverifiedRemoval)
-    account.assertCurrent()
-    return ids.includes(id)
-  }
-
   /** 本机工具正在用的不许删：删了那个工具马上连不上，而这里没有地方给它换一把。 */
-  async function assertNotInUse(account: Account, id: number): Promise<void> {
-    const cached = await hostOptions.managedCliKeys?.read(account.userId).catch(refuseUnverifiedRemoval)
-    account.assertCurrent()
+  async function assertNotInUse(userId: number, id: number): Promise<void> {
+    const cached = await hostOptions.managedCliKeys?.read(userId).catch(() => {
+      throw new AccessError('REFUSED', '未能确认该 API Key 是否正被本机工具使用，暂未删除。请重新打开软件后重试。')
+    })
     const users = [...new Set((cached ?? []).filter((entry) => entry.id === id).map(({ provider }) => toolNames[provider]))]
-    if (!users.length && await drawingSkillUsesKey(account, id)) users.push('画图技能')
     if (users.length > 0) throw new AccessError('REFUSED', `${users.join('、')} 正在使用该 API Key，无法删除`)
   }
 
@@ -441,7 +415,7 @@ export function createAccessRuntime(
       remove: ({ entryId }) => settle('remove', new AccessError('UNCONFIRMED', '未能确认是否删除成功，请查看列表后再决定是否重试'), async () => {
         const account = requireAccount()
         const id = Number(entryId)
-        await assertNotInUse(account, id)
+        await assertNotInUse(account.userId, id)
         account.assertCurrent()
         try {
           await revokeAccountKey({

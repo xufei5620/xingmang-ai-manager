@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
 import { accountKeyEnableExpiredMessage, accountKeyEnableUsedUpMessage } from '../../account-key-quota'
-import { managedKeyDigest } from '../../managed-cli-key-store'
 import type { NewApiAccountKey } from '../../new-api-client'
 import { KeyQuotaReadError } from '../../relay-backend'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
@@ -538,68 +537,6 @@ describe('access domain', () => {
     unreadable.managedCliKeys.read.mockRejectedValue(new Error('damaged'))
     await expect(unreadable.service.remove({ entryId: '11' })).resolves.toMatchObject({ ok: false, error: { code: 'REFUSED' } })
     expect(unreadable.client.revokeKey).not.toHaveBeenCalled()
-  })
-
-  it.each(['solov', 'solov-api'])('protects a key used only by the drawing skill on %s and rechecks it before removal', async (site) => {
-    const image = { id: 11, name: 'drawing', group: 'image', key: content }
-    const skills = { image: { id: image.id, group: image.group, digest: managedKeyDigest(content) } }
-    const f = createFixture({ keys: [accountKey({ name: image.name, group: image.group })], backend: { getActiveSiteId: () => site } })
-    f.managedCliKeys.readUsage.mockResolvedValue({ tools: [], skills })
-    f.managedCliKeys.readSkillKeys.mockResolvedValue({ image })
-    f.inspectSkill.mockResolvedValue([image.id])
-    await expect(f.service.list()).resolves.toMatchObject({ ok: true, data: { entries: [{ usage: { consumers: ['画图技能'] } }] } })
-    f.inspectSkill.mockClear()
-
-    const result = await f.service.remove({ entryId: '11' })
-    expect(result).toMatchObject({ ok: false, error: { code: 'REFUSED', customerMessage: expect.stringContaining('画图技能') } })
-    expect(f.inspectSkill).toHaveBeenCalledExactlyOnceWith('fixture-home', site, skills)
-    expect(f.client.revokeKey).not.toHaveBeenCalled()
-    expect(f.managedCliKeys.remove).not.toHaveBeenCalled()
-    expect(f.chatKeyStore.removeByKeyId).not.toHaveBeenCalled()
-    expect(f.events).not.toHaveBeenCalled()
-    expect(f.client.revealKey).not.toHaveBeenCalled()
-    expect(f.client.listKeys).toHaveBeenCalledOnce()
-
-    // 配置换掉后，旧缓存和先前的标签都不能挡住删除。
-    f.inspectSkill.mockResolvedValue([])
-    await expect(f.service.remove({ entryId: '11' })).resolves.toMatchObject({ ok: true })
-    expect(f.client.revokeKey).toHaveBeenCalledExactlyOnceWith(image.id)
-  })
-
-  it('checks both roles together even without listing first and only blocks the configured id', async () => {
-    const f = createFixture()
-    const image = { id: 11, name: 'image', group: 'image', key: content }
-    const codex = { id: 12, name: 'coding', group: 'GPT', key: 'local-codex-fixture' }
-    f.managedCliKeys.readSkillKeys.mockResolvedValue({ image, codex })
-    f.inspectSkill.mockResolvedValue([codex.id])
-    await expect(f.service.remove({ entryId: '12' })).resolves.toMatchObject({ ok: false, error: { code: 'REFUSED', customerMessage: expect.stringContaining('画图技能') } })
-    expect(f.managedCliKeys.readSkillKeys).toHaveBeenCalledExactlyOnceWith(7)
-    expect(f.inspectSkill).toHaveBeenCalledExactlyOnceWith('fixture-home', 'solov', {
-      image: { id: 11, group: 'image', digest: managedKeyDigest(image.key) },
-      codex: { id: 12, group: 'GPT', digest: managedKeyDigest(codex.key) },
-    })
-    await expect(f.service.remove({ entryId: '11' })).resolves.toMatchObject({ ok: true })
-    expect(f.client.revokeKey).toHaveBeenCalledExactlyOnceWith(image.id)
-    expect(f.client.listKeys).not.toHaveBeenCalled()
-  })
-
-  it('does not revoke or clean up after a failed skill check, a site mismatch or an account switch', async () => {
-    const f = createFixture()
-    f.managedCliKeys.readSkillKeys.mockResolvedValue({ image: { id: 11, group: 'image', key: content } })
-    f.managedCliKeys.getSiteId.mockReturnValueOnce('solov-api')
-    await expect(f.service.remove({ entryId: '11' })).resolves.toMatchObject({ ok: false })
-    expect(f.managedCliKeys.readSkillKeys).not.toHaveBeenCalled()
-    f.inspectSkill.mockRejectedValueOnce(new Error(content))
-    const failed = await f.service.remove({ entryId: '11' })
-    expect(failed).toMatchObject({ ok: false, error: { code: 'REFUSED' } })
-    expect(JSON.stringify(failed)).not.toContain(content)
-    expect(f.exception).not.toHaveBeenCalled()
-    f.inspectSkill.mockImplementationOnce(async () => { f.switchAway(); return [] })
-    await expect(f.service.remove({ entryId: '11' })).resolves.toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
-    expect(f.client.revokeKey).not.toHaveBeenCalled()
-    expect(f.managedCliKeys.remove).not.toHaveBeenCalled()
-    expect(f.chatKeyStore.removeByKeyId).not.toHaveBeenCalled()
-    expect(f.events).not.toHaveBeenCalled()
   })
 
   it('deletes one no tool is using and forgets the local copies, but not after the account changed', async () => {
