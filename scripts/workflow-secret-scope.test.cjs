@@ -37,6 +37,8 @@ const environmentSecrets = new Map([
   ['R2_BUCKET', 'release'],
   ['R2_ACCESS_KEY_ID', 'release'],
   ['R2_SECRET_ACCESS_KEY', 'release'],
+  ['R2_READ_ACCESS_KEY_ID', 'release'],
+  ['R2_READ_SECRET_ACCESS_KEY', 'release'],
   ['XINGMANG_UPDATE_SIGNING_KEY', 'release'],
   // release-build.yml is disabled until a CA certificate arrives, but it is still
   // dispatchable, so its signing secrets keep the same rule.
@@ -150,6 +152,36 @@ test('every stored secret is read only by a job behind the environment that hold
   const workflows = readWorkflows()
   assert.ok(workflows.length > 0, '.github/workflows must still hold the workflows')
   assert.deepEqual(workflows.flatMap(({ name, workflow }) => findSecretScopeViolations(name, workflow)), [])
+})
+
+test('only a manual release approval on main can inspect the original feeds with read-only credentials', () => {
+  const file = readWorkflows().find(entry => entry.name === 'inspect-rollback-legacy.yml')
+  assert.ok(file, 'missing manual inspection before the first batch')
+  const { workflow } = file
+  assert.deepEqual(workflow.on, { workflow_dispatch: null })
+  assert.deepEqual(workflow.permissions, { contents: 'read' })
+  assert.deepEqual(Object.keys(workflow.jobs), ['inspect'])
+  const job = workflow.jobs.inspect
+  assert.equal(job.environment, 'release')
+  assert.equal(job.if, "github.ref == 'refs/heads/main'")
+  assert.equal(job.permissions, undefined)
+  assert.ok(job['timeout-minutes'] > 0)
+  assert.deepEqual(collectSecretReferences(job), {
+    names: ['R2_ACCOUNT_ID', 'R2_BUCKET', 'R2_READ_ACCESS_KEY_ID', 'R2_READ_SECRET_ACCESS_KEY'], dynamic: false,
+  })
+  const [checkout, setup, install, inspect] = job.steps
+  assert.equal(job.steps.length, 4)
+  assert.match(checkout.uses, /^actions\/checkout@[a-f0-9]{40}$/)
+  assert.equal(checkout.with['persist-credentials'], false)
+  assert.match(setup.uses, /^actions\/setup-node@[a-f0-9]{40}$/)
+  assert.equal(setup.with['package-manager-cache'], false)
+  assert.match(install.run, /^npm ci --ignore-scripts --no-audit --no-fund --registry=https:\/\/registry\.npmjs\.org\/$/)
+  assert.deepEqual(collectSecretReferences([checkout, setup, install]).names, [])
+  assert.equal(inspect.run, 'node scripts/inspect-rollback-legacy.cjs')
+  assert.equal(inspect['continue-on-error'], undefined)
+  assert.equal(inspect.env.AWS_ACCESS_KEY_ID, '${{ secrets.R2_READ_ACCESS_KEY_ID }}')
+  assert.equal(inspect.env.AWS_SECRET_ACCESS_KEY, '${{ secrets.R2_READ_SECRET_ACCESS_KEY }}')
+  assert.doesNotMatch(JSON.stringify(workflow), /ROLLBACK_LEGACY|github\.token|secrets\.GITHUB_TOKEN/i)
 })
 
 test('the scan sees the secrets the release, sync and repository-level jobs really read', () => {

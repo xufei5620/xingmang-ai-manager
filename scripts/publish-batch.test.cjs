@@ -279,6 +279,213 @@ function classicFixture(t, selected) {
   return f
 }
 
+function copiedLegacyLine(summary) {
+  assert.match(summary, /ROLLBACK_LEGACY/)
+  const blocks = [...summary.matchAll(/^```json\n([^\r\n]+)\n```$/gm)]
+  assert.equal(blocks.length, 1, 'copying the summary code block must give one JSON value without a variable name')
+  return blocks[0][1]
+}
+
+test('the read-only inspection hands the exact classic originals to the real batch freeze', async t => {
+  const { inspectLegacy } = require('./inspect-rollback-legacy.cjs')
+  for (const selected of [desktop.slice(0, 3), [desktop[0]], desktop.slice(1, 3)]) {
+    const f = classicFixture(t, selected)
+    const expected = JSON.parse(f.env.ROLLBACK_LEGACY)
+    delete f.env.ROLLBACK_LEGACY
+    const copy = 'api/manifests/0.2.27/latest-mac.yml'
+    const physical = { versionId: 'copy-13', lastModified: '2026-12-05T05:23:45+00:00' }
+    Object.assign(f.files.get(copy), physical)
+    Object.assign(expected[bucketKey(copy)], physical)
+    const summary = await inspectLegacy(f.io)
+    f.env.ROLLBACK_LEGACY = copiedLegacyLine(summary)
+    assert.deepEqual(JSON.parse(f.env.ROLLBACK_LEGACY), expected)
+    assert.equal(Object.keys(expected).length, 14)
+    assert.deepEqual(f.feeds.map(bucketKey).sort(), Object.keys(expected).sort())
+    const rows = summary.split('\n').filter(line => /^\| (星芒站|历史站) /.test(line))
+    assert.equal(rows.length, 14)
+    for (const [key, value] of Object.entries(expected)) {
+      assert.ok(rows.some(row => row.includes(key) && row.includes(value.sha256)), key)
+    }
+    assert.match(summary, /历史站 \| Mac .*0\.2\.27/)
+    assert.match(summary, /星芒站 \| Linux arm64 .*0\.2\.27/)
+    assert.doesNotMatch(summary, /fixtureSigned|badVersions|https?:\/\//)
+    assert.equal(await inspectLegacy(f.io), summary)
+    f.prepare()
+    await f.save()
+    assert.deepEqual(f.writes, [])
+  }
+})
+
+test('freeze rejects changed bytes or a changed storage version on each of the fourteen inspected originals', async t => {
+  const { inspectLegacy } = require('./inspect-rollback-legacy.cjs')
+  const f = classicFixture(t)
+  const summary = await inspectLegacy(f.io)
+  f.env.ROLLBACK_LEGACY = copiedLegacyLine(summary)
+  f.prepare()
+  let checked = 0
+  for (const [key, object] of f.files) {
+    if (object.id !== undefined) continue
+    f.files.set(key, { ...object, versionId: 'replaced' })
+    await assert.rejects(f.save, error => error.message.includes(key) && error.message.includes('核准记录'))
+    // 保持公开副本与改后的源站一致，确认能发现格式和签名都没变的原始字节差异。
+    const body = Buffer.concat([object.body, Buffer.from('\n')])
+    const live = key.startsWith('api/') ? 'excluded-api-before-' + path.basename(key)
+      : key.endsWith('.json') ? 'rollout-current.json' : 'rollout-live/' + path.basename(key)
+    const backup = key.includes('/manifests/')
+    if (!backup) f.local(live, body)
+    f.files.set(key, { ...object, body })
+    await assert.rejects(f.save, error => error.message.includes(key) && error.message.includes(backup ? '原件不同' : '核准记录'))
+    f.files.set(key, object)
+    if (!backup) f.local(live, object.body)
+    checked++
+  }
+  assert.equal(checked, 14)
+  assert.deepEqual(f.writes, [])
+  await f.save()
+})
+
+test('inspection names a missing, mismatched or replaced original without publishing a partial record', async t => {
+  const { inspectLegacy } = require('./inspect-rollback-legacy.cjs')
+  const root = 'api/latest-mac.yml'
+  const backup = archiveKey(root, '0.2.27')
+  const status = 'xm/service-status.json'
+  for (const [key, change] of [
+    [root, f => f.files.delete(root)],
+    [backup, f => f.files.delete(backup)],
+    [backup, f => { f.files.get(backup).body = Buffer.concat([f.files.get(root).body, Buffer.from('\n')]) }],
+    [backup, f => { f.files.get(backup).id = 'new-object' }],
+    [root, f => { f.files.get(root).body = manifest(root, '0.2.26') }],
+    [root, f => { f.files.get(root).body = Buffer.concat([f.files.get(root).body, Buffer.from('releaseBatchId: later\n')]) }],
+    [status, f => { f.files.get(status).body = Buffer.from('{"site":"api"}') }],
+    [status, f => { f.io.verifyStatus = () => { throw new Error('private data') } }],
+    ['xm/latest.yml', f => { f.io.verifyManifest = () => { throw new Error('private data') } }],
+    [linux[1], f => f.files.delete(linux[1])],
+    [linux[0], f => { delete f.files.get(linux[0]).lastModified }],
+    [root, f => { f.io.verifyFeed = async key => { if (key === root) throw new Error('private data') } }],
+    [backup, f => { f.io.verifyFeed = async key => { if (key === backup) throw new Error('private data') } }],
+    [status, f => { f.io.verifyFeed = async key => { if (key === status) f.files.get(key).versionId = 'later' } }],
+  ]) {
+    const f = classicFixture(t)
+    change(f)
+    await assert.rejects(() => inspectLegacy(f.io), error =>
+      error.message.includes(key) && !/private data|ROLLBACK_LEGACY|sha256/.test(error.message), key)
+    assert.deepEqual(f.writes, [])
+    assert.ok(!fs.existsSync(f.env.GITHUB_STEP_SUMMARY))
+  }
+})
+
+test('absent Linux feeds need two confirmed public absences and cannot disappear while inspecting', async t => {
+  const { inspectLegacy } = require('./inspect-rollback-legacy.cjs')
+  const f = classicFixture(t)
+  for (const key of linux) {
+    f.files.delete(key)
+    fs.unlinkSync(path.join(f.directory, 'rollout-live', path.basename(key)))
+  }
+  const missing = []
+  f.io.verifyMissing = key => missing.push(key)
+  const summary = await inspectLegacy(f.io)
+  assert.deepEqual(missing, linux)
+  f.env.ROLLBACK_LEGACY = copiedLegacyLine(summary)
+  assert.equal(Object.keys(JSON.parse(f.env.ROLLBACK_LEGACY)).length, 10)
+  f.prepare()
+  await f.save()
+  f.io.verifyMissing = () => { throw new Error('stale public copy') }
+  await assert.rejects(() => inspectLegacy(f.io), /xm\/latest-linux.yml/)
+  f.io.verifyMissing = key => f.files.set(key, { body: manifest(key, '0.2.27') })
+  await assert.rejects(() => inspectLegacy(f.io), /xm\/latest-linux.yml/)
+})
+
+test('inspection keeps an identified recovery archive out of the legacy approvals', async t => {
+  const { inspectLegacy } = require('./inspect-rollback-legacy.cjs')
+  const f = classicFixture(t)
+  const key = 'api/latest-mac.yml'
+  const copy = archiveKey(key)
+  const { body } = f.files.get(copy)
+  f.files.set(key, { ...f.files.get(key), body })
+  f.local('excluded-api-before-latest-mac.yml', body)
+  f.env.ROLLBACK_LEGACY = copiedLegacyLine(await inspectLegacy(f.io))
+  const proofs = JSON.parse(f.env.ROLLBACK_LEGACY)
+  assert.equal(proofs[bucketKey(key)].sha256, sha(body))
+  assert.equal(proofs[bucketKey(copy)], undefined)
+  assert.equal(proofs[bucketKey(archiveKey(key, '0.2.27'))], undefined)
+  f.prepare()
+  await f.save()
+  delete f.files.get(copy).id
+  await assert.rejects(() => inspectLegacy(f.io), /api\/manifests\/0.2.28\/latest-mac.yml/)
+})
+
+test('the inspection reader only gets bounded objects and checks both public routes without credentials', async t => {
+  const { createLegacyReader, inspectLegacy } = require('./inspect-rollback-legacy.cjs')
+  const f = classicFixture(t)
+  const objects = new Map([...f.files].map(([key, object]) => [bucketKey(key), object]))
+  const gets = []
+  const reader = createLegacyReader({ ...f.env, R2_ACCOUNT_ID: '1'.repeat(32), R2_BUCKET: 'fixture' }, (command, args) => {
+    assert.equal(command, 'aws')
+    assert.deepEqual(args.slice(0, 2), ['s3api', 'get-object'])
+    assert.ok(args.includes('--range'))
+    const key = args[args.indexOf('--key') + 1]
+    gets.push(key)
+    const { etag, lastModified, body } = objects.get(key)
+    fs.writeFileSync(args.at(-1), body)
+    return { status: 0, stdout: JSON.stringify({ ETag: etag, LastModified: lastModified, ContentLength: body.length }) }
+  })
+  t.after(reader.close)
+  assert.deepEqual(Object.keys(reader).sort(), ['close', 'read', 'verifyFeed', 'verifyManifest', 'verifyMissing', 'verifyStatus'])
+  const urls = []
+  let stale = false
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const url = new URL(input)
+    assert.equal(url.protocol, 'https:')
+    assert.equal(options.redirect, 'error')
+    assert.equal(new Headers(options.headers).has('authorization'), false)
+    assert.ok(options.signal)
+    urls.push(url.href)
+    const { body } = objects.get(url.pathname.slice(1))
+    return new Response(stale && url.hostname === 'xm-direct.solov.cc' ? Buffer.concat([body, Buffer.from(' ')]) : body)
+  })
+  const io = { ...reader, verifyManifest: f.io.verifyManifest, verifyStatus: f.io.verifyStatus }
+  const line = copiedLegacyLine(await inspectLegacy(io))
+  const keys = Object.keys(JSON.parse(line))
+  assert.deepEqual(gets.sort(), [...keys, ...keys].sort())
+  assert.deepEqual(urls.sort(), [
+    ...keys.map(key => 'https://updatesnew.shenfengwl.fun/' + key),
+    'https://xm-direct.solov.cc/xingmang-manager/latest.yml',
+    'https://xm-direct.solov.cc/xingmang-manager/service-status.json',
+  ].sort())
+  stale = true
+  await assert.rejects(() => inspectLegacy(io), /xm\/latest.yml.*公开地址/)
+})
+
+test('the manual job only emits a copyable summary after all checks succeed and closes on failure', async t => {
+  const { runInspection } = require('./inspect-rollback-legacy.cjs')
+  const f = classicFixture(t)
+  const env = {
+    ...f.env, GITHUB_REF: 'refs/heads/main', GITHUB_EVENT_NAME: 'workflow_dispatch',
+    AWS_ACCESS_KEY_ID: 'fixture', AWS_SECRET_ACCESS_KEY: 'fixture',
+  }
+  delete env.ROLLBACK_LEGACY
+  let closed = 0
+  const makeReader = () => ({ ...f.io, close() { closed++ } })
+  for (const invalid of [{ GITHUB_REF: 'refs/heads/other' }, { GITHUB_EVENT_NAME: 'push' }, { AWS_SECRET_ACCESS_KEY: '' }]) {
+    await assert.rejects(() => runInspection({ ...env, ...invalid }, makeReader), /只读配置/)
+  }
+  assert.equal(closed, 0)
+  const last = archiveKey(linux[1], '0.2.27')
+  const original = f.files.get(last)
+  f.files.delete(last)
+  await assert.rejects(() => runInspection(env, makeReader), /latest-linux-arm64.yml/)
+  assert.equal(closed, 1)
+  assert.ok(!fs.existsSync(env.GITHUB_STEP_SUMMARY))
+  f.files.set(last, original)
+  await runInspection(env, makeReader)
+  assert.equal(closed, 2)
+  assert.equal(env.ROLLBACK_LEGACY, undefined)
+  assert.ok(!fs.existsSync(env.GITHUB_OUTPUT))
+  f.env.ROLLBACK_LEGACY = copiedLegacyLine(fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8'))
+  f.prepare()
+  await f.save()
+})
+
 test('accepts independently approved classic objects without changing the read-only site or old backups', async t => {
   for (const selected of [desktop.slice(0, 3), [desktop[0]], desktop.slice(1, 3)]) {
     const f = classicFixture(t, selected)
