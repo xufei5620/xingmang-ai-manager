@@ -6,27 +6,19 @@ import { MailDraftContext } from '../../pages/mail/unsaved-mail'
 import { useLeaveGuard } from '../../pages/shared/unsaved-text'
 import { Button } from '../../ui/controls'
 import type { UiDomainApi } from '../bridge'
+import { mailMemoryOf } from '../page-drafts'
 import { unsavedWorkOf } from '../unsaved-work'
 import { defineHostPage, type HostPageProps } from './define'
 import { untilLoginEnds } from './launch-tool'
-import { createMailController, createMailPageMemory, type MailPageMemory } from './mail-controller'
+import { createMailController } from './mail-controller'
 
 declare module '../bridge' {
   interface UiDomainApis { readonly mail: UiDomainApi<MailDomainService> }
 }
 
 const clockMs = 60_000
-/** 停在哪一屏、写到一半的回信跟着人走：换到别的页面时续上登录，回来还在。 */
-const memories = new WeakMap<object, MailPageMemory>()
-
-function memoryOf(accountScope: object): MailPageMemory {
-  const memory = memories.get(accountScope) ?? createMailPageMemory()
-  memories.set(accountScope, memory)
-  return memory
-}
-
 function MailHostPage({ domains, accountScope, signedIn, back, showToast, navigate }: HostPageProps<'mail'>) {
-  const memory = memoryOf(accountScope)
+  const memory = mailMemoryOf(accountScope)
   const leave = useLeaveGuard()
   const [now, setNow] = useState(() => new Date())
   // navigate 每次画都是新的，写进下面的依赖会让数据一直重新读。

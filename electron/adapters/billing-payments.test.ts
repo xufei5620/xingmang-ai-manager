@@ -1040,6 +1040,34 @@ describe('billing payments', () => {
     after.adapter.dispose()
   })
 
+  it.each(['solov', 'solov-api'] as const)('keeps an unresolved %s checkout through a clock jump, offline restart and late receipt', async site => {
+    const store = memoryStore()
+    const before = fixture(store, site)
+    expect(await before.pay()).toMatchObject({ ok: true })
+    before.closeWindow(firstOrder.tradeNo, false)
+    before.adapter.dispose()
+
+    vi.setSystemTime(startedAt + 365 * 24 * 60 * 60 * 1_000)
+    const after = fixture(store, site)
+    try {
+      after.readStatus.mockRejectedValue(new Error('offline'))
+      expect(await after.pay()).toMatchObject(blocked)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(after.readStatus).toHaveBeenCalledWith(firstOrder.tradeNo)
+      expect(await after.payments.getCurrent()).toMatchObject({ data: { ...firstOrder, stage: 'unconfirmed', acknowledged: false, canReopen: false } })
+      expect(after.window.openUrl).not.toHaveBeenCalled()
+      vi.setSystemTime(startedAt + 60_000)
+      after.readStatus.mockResolvedValue('success')
+      after.adapter.onOnline()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(await after.payments.getCurrent()).toMatchObject({ data: { ...firstOrder, stage: 'success', acknowledged: false } })
+      expect(await after.pay()).toMatchObject(blocked)
+      expect(after.client.createTopupPayment).not.toHaveBeenCalled()
+    } finally {
+      after.adapter.dispose()
+    }
+  })
+
   it('restores an unread top-up only to its owner and rejects the old dismissal after switching back', async () => {
     const f = fixture(memoryStore(), 'solov-api')
     const signIn = (userId: number) => { f.state.userId = userId; f.state.revision += 1; f.adapter.onSessionChanged() }
@@ -1455,7 +1483,7 @@ describe('billing payments that are not simply unpaid', () => {
     f.adapter.dispose()
   })
 
-  it('remembers an unanswered balance purchase across a restart and never for another account', async () => {
+  it.each([0, 4])('remembers an unanswered balance purchase across a restart after %i days and never for another account', async days => {
     const store = memoryStore()
     const before = await balanceFixture(store)
     before.client.purchaseSubscriptionWithBalance.mockImplementationOnce(async () => {
@@ -1465,6 +1493,7 @@ describe('billing payments that are not simply unpaid', () => {
     void before.buy()
     await vi.advanceTimersByTimeAsync(0)
     before.adapter.dispose()
+    vi.setSystemTime(startedAt + days * 24 * 60 * 60 * 1_000)
     const after = await balanceFixture(store)
     expect(await currentStage(after.payments)).toBe('review')
     expect((await after.buy()).ok).toBe(false)
@@ -1946,7 +1975,7 @@ describe('billing payment store', () => {
     }
   })
 
-  it('keeps an unread top-up on disk past the follow-up limit without reviving stale pending orders', async () => {
+  it('keeps an old pending order behind an unread top-up until the server confirms expiry', async () => {
     const directory = path.join(root, 'payments')
     const store = createBillingPaymentStore(directory)
     const mine = { siteId: 'xm', userId: 3 } as const
@@ -1962,7 +1991,43 @@ describe('billing payment store', () => {
       expect(await after.payments.getCurrent()).toMatchObject({ data: { ...firstOrder, stage: 'success', canReopen: false } })
       expect(after.readStatus).not.toHaveBeenCalled()
       await after.payments.acknowledge(await receipt(after.payments))
+      expect(await after.pay()).toMatchObject(blocked)
+      expect(after.client.createTopupPayment).not.toHaveBeenCalled()
+      expect(await after.payments.getCurrent()).toMatchObject({ data: { tradeNo: 'unpaid', stage: 'unconfirmed', canReopen: false } })
+      expect(await store.read(mine)).toEqual([{ ...payment, createdAt, tradeNo: 'unpaid' }])
+      after.readStatus.mockResolvedValue('expired')
+      expect(await after.payments.check({ tradeNo: 'unpaid' })).toMatchObject({ data: { stage: 'expired' } })
+      after.state.userId = 4
+      after.state.revision += 1
+      after.adapter.onSessionChanged()
+      expect(await currentStage(after.payments)).toBeNull()
       expect(await store.read(mine)).toEqual([])
+    } finally {
+      after.adapter.dispose()
+    }
+  })
+
+  it.each(['solov', 'solov-api'] as const)('still checks dismissed unresolved %s orders after three days and clears only seen successes', async site => {
+    const owner = { siteId: site === 'solov' ? 'xm' : 'api', userId: 3 } as const
+    const store = createBillingPaymentStore(root)
+    const seen = { ...payment, createdAt: new Date(Date.now() - storedPaymentLifetimeMs - 1).toISOString(), acknowledged: true }
+    const unresolved: StoredPayment[] = [
+      seen,
+      { ...seen, tradeNo: 'quote', confirmation: { quoted: null } },
+      { ...seen, tradeNo: 'processing', receipt: 'crediting' },
+      { ...seen, tradeNo: 'uncertain', receipt: 'review' },
+    ]
+    await store.write(owner, [{ ...seen, tradeNo: 'settled', receipt: 'success' }, ...unresolved])
+    const after = fixture(createBillingPaymentStore(root), site)
+    try {
+      after.readStatus.mockResolvedValue('unknown')
+      expect(await after.payments.getCurrent()).toMatchObject({ data: { tradeNo: 'uncertain', stage: 'review', acknowledged: true, canReopen: false } })
+      expect(after.readStatus.mock.calls).toEqual(unresolved.map(order => [order.tradeNo]))
+      after.readStatus.mockResolvedValue('success')
+      expect(await after.payments.check({ tradeNo: 'uncertain' })).toMatchObject({ data: { stage: 'success', acknowledged: false } })
+      expect(await after.pay()).toMatchObject(blocked)
+      expect(after.client.createTopupPayment).not.toHaveBeenCalled()
+      expect(await store.read(owner)).toEqual([...unresolved.slice(0, -1), { ...seen, tradeNo: 'uncertain', receipt: 'success', acknowledged: false }])
     } finally {
       after.adapter.dispose()
     }

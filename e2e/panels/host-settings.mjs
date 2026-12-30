@@ -206,6 +206,25 @@ function installFakeBridge() {
           subscribe: quiet,
         },
         deviceData: {
+          ...(setup.transfer && {
+            exportTransfer: record('exportTransfer', async ({ settings, conversations }) => ok({ settings, conversations: conversations ? 2 : 0 })),
+            chooseTransfer: record('chooseTransfer', async () => ok(setup.transfer.files?.shift() ?? null)),
+            cancelTransfer: record('cancelTransfer', async () => ok({ canceled: true })),
+            importTransfer: record('importTransfer', async ({ replaceSettings }) => {
+              if (setup.transfer.expired) {
+                setup.transfer.expired = false
+                return fail('TRANSFER_FAILED', '预览已过期，请重新选择文件。')
+              }
+              if (replaceSettings) setSnapshot({ ...snapshot, settings: { ...snapshot.settings, largeText: true } })
+              if (setup.transfer.settingsOnly) return ok({ added: 0, existing: 0, settings: 1 })
+              return ok({ added: 1, existing: 1, settings: replaceSettings ? 1 : 0 })
+            }),
+            listTransferred: record('listTransferred', async () => ok({ items: [{ id: 'copy-a', title: '昨天的笔记' }] })),
+            readTransferred: record('readTransferred', async () => ok({
+              title: '昨天的笔记',
+              messages: [{ role: 'user', content: '查看笔记' }, { role: 'assistant', content: '<a>只读文字</a>\n第二行' }],
+            })),
+          }),
           getStorageUsage: record('getStorageUsage', async () => {
             if (setup.usageFails) return fail('UNAVAILABLE', '暂时无法计算占用空间')
             if (reclaimable === 0 && setup.stalledRead === 'usageAfterClean') await new Promise((resolve) => { release = resolve })
@@ -284,12 +303,14 @@ function installFakeBridge() {
           subscribe: quiet,
         },
         closeWindow: {
+          reportUnsaved: record('reportUnsaved', async () => ok({ noted: true })),
           confirmShown: record('confirmShown', async () => ok({ shown: true })),
           answer: record('answerClose', async () => ok({ accepted: true })),
           subscribe: listen('closeWindow'),
         },
         settings: {
           getSettings: async () => {
+            if (setup.transfer) calls.push(['getSettings'])
             if (heldSettings) await heldSettings
             return read('settings', ok(snapshot))
           },
@@ -389,6 +410,113 @@ export default function register({ check, open, visit }) {
   /** 确认按钮画出来半秒以后才收。在页面里数，机器慢、画得晚也一样准。 */
   const readTheQuestion = (page) => page.evaluate(() => new Promise((resolve) => { requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 600))) }))
   const called = (page, name) => page.evaluate((wanted) => window.fakeHost.calls.filter(([other]) => other === wanted).map(([, ...args]) => args), name)
+
+  check('a failed draft write protects sign-out and account switching and clears after saving', async (page) => {
+    await openHost(page, { runningWork: [] })
+    await page.evaluate(() => {
+      window.xingmangUi.chat.saveDraft = async () => ({ ok: true, data: { kept: false, problem: 'no-room' } })
+    })
+    const input = page.locator('.composer textarea').first()
+    await input.fill('刚刚编辑的内容')
+    await page.getByText(/没发出去的文字太多/).waitFor()
+    assert.deepEqual((await called(page, 'reportUnsaved')).at(-1), [{ boardCount: 0, chatDraft: 'text' }])
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    const logout = page.getByRole('dialog', { name: '退出登录' })
+    await logout.getByText(/对话草稿/).waitFor()
+    await logout.getByRole('button', { name: '取消' }).click()
+    assert.deepEqual(await called(page, 'logout'), [])
+    await openAccountMenu(page)
+    await page.getByTitle('切换账号').click()
+    await page.getByRole('menuitemradio', { name: /小林/ }).click()
+    const ask = page.getByRole('alertdialog', { name: '切换账号' })
+    await ask.getByText(/对话草稿/).waitFor()
+    await ask.getByRole('button', { name: '取消' }).click()
+    await page.keyboard.press('Escape')
+    assert.equal(await input.inputValue(), '刚刚编辑的内容')
+    await page.evaluate(() => {
+      window.xingmangUi.chat.saveDraft = async () => ({ ok: true, data: { kept: true } })
+    })
+    await input.fill('写好以后存下')
+    await page.waitForFunction(() => window.fakeHost.calls.filter(([name]) => name === 'reportUnsaved').at(-1)?.[1]?.chatDraft === undefined)
+    assert.deepEqual((await called(page, 'reportUnsaved')).at(-1), [{ boardCount: 0 }])
+  })
+
+  check('renewing a session does not discard the profile form or submit it', async (page) => {
+    await openSettings(page)
+    await settings(page).getByRole('button', { name: '修改密码' }).click()
+    const form = page.getByRole('dialog', { name: '修改密码' })
+    const input = form.getByRole('textbox', { name: '新密码' })
+    await input.fill('draft-for-this-form')
+    await page.evaluate(() => window.fakeHost.emit('account', {
+      type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' },
+    }))
+    const prompt = page.getByRole('dialog', { name: '重新登录' })
+    await prompt.waitFor()
+    assert.equal(await form.isVisible(), false)
+    await page.evaluate(async () => {
+      const { data } = await window.xingmangUi.account.getSession()
+      window.fakeHost.emit('account', { type: 'session-changed', sessionRevision: 3, session: { ...data, sessionRevision: 3 } })
+    })
+    await prompt.waitFor({ state: 'detached' })
+    await form.waitFor()
+    assert.equal(await input.inputValue(), 'draft-for-this-form')
+    assert.deepEqual(await called(page, 'changePassword'), [])
+  })
+
+  check('finishing a two-factor renewal returns to the same open settings draft', async (page) => {
+    await openSettings(page, {}, '对话偏好')
+    await settings(page).getByRole('button', { name: '编辑' }).click()
+    const editor = page.getByRole('dialog', { name: '自定义指令' })
+    const input = editor.getByRole('textbox', { name: '自定义指令' })
+    await input.fill('同一个账号接着写')
+    await page.evaluate(() => {
+      window.xingmangUi.account.reauthenticate = async () => ({ ok: true, data: { status: 'needs-two-factor' } })
+      window.fakeHost.emit('account', { type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' } })
+    })
+    const prompt = page.getByRole('dialog', { name: '重新登录' })
+    await prompt.getByRole('textbox', { name: '密码' }).fill('fixture')
+    await prompt.getByRole('button', { name: '登录', exact: true }).click()
+    await page.getByRole('heading', { name: '两步验证' }).waitFor()
+    await page.keyboard.press('Control+k')
+    assert.equal(await editor.isVisible(), false)
+    await page.locator('[data-login-field="c6"]').fill('123456')
+    await page.locator('.login-form').waitFor({ state: 'detached' })
+    await page.locator('.xm-sidebar').waitFor()
+    assert.equal(await page.getByRole('dialog', { name: '搜索' }).count(), 0)
+    assert.equal(await editor.count(), 1)
+    assert.equal(await input.inputValue(), '同一个账号接着写')
+  })
+
+  check('an expired session keeps the open instructions editor only for its original owner', async (page) => {
+    await openSettings(page, {}, '对话偏好')
+    await settings(page).getByRole('button', { name: '编辑' }).click()
+    const editor = page.getByRole('dialog', { name: '自定义指令' })
+    const input = editor.getByRole('textbox', { name: '自定义指令' })
+    const draft = '先问我想要的格式'
+    await input.fill(draft)
+    const expire = (revision) => page.evaluate((sessionRevision) => window.fakeHost.emit('account', {
+      type: 'session-expired', sessionRevision, notice: { expiredUserId: 7, identifierHint: 'demo', reason: 'sessionExpired', customerMessage: '登录已过期' },
+    }), revision)
+    const signIn = (id, revision) => page.evaluate(async ([userId, sessionRevision]) => {
+      const { data } = await window.xingmangUi.account.getSession()
+      window.fakeHost.emit('account', { type: 'session-changed', sessionRevision, session: { ...data, sessionRevision, account: { ...data.account, userId } } })
+    }, [id, revision])
+    const prompt = page.getByRole('dialog', { name: '重新登录' })
+    await expire(2)
+    await prompt.waitFor()
+    assert.equal(await prompt.evaluate((dialog) => dialog.contains(document.activeElement)), true)
+    await signIn(7, 3)
+    await prompt.waitFor({ state: 'detached' })
+    assert.equal(await editor.count(), 1)
+    assert.equal(await input.inputValue(), draft)
+    await expire(4)
+    await prompt.waitFor()
+    await signIn(8, 5)
+    await prompt.waitFor({ state: 'detached' })
+    assert.equal(await settings(page).count(), 0)
+    assert.deepEqual(await called(page, 'saveInstructions'), [])
+  })
 
   check('global search opens a loaded setting without changing it and excludes unavailable settings', async (page) => {
     await openHost(page, { unavailable: ['launchAtLogin'], capabilities: { supportsLoginDevices: false } })
@@ -1002,6 +1130,18 @@ export default function register({ check, open, visit }) {
     await page.locator('.login-form').waitFor()
     assert.equal(await dialog.count(), 0)
     assert.equal((await called(page, 'logout')).length, 1)
+  })
+
+  check('signing out with finished works that have no folder yet says they are kept for this account', async (page) => {
+    await openHost(page, { runningWork: [{ label: '生成好的作品', count: 2, mayCost: false, unsaved: true }] })
+    await openAccountMenu(page)
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    const dialog = page.getByRole('dialog', { name: '退出登录' })
+    const warning = await dialog.innerText()
+    assert.match(warning, /有 2 件生成好的作品还没存进素材文件夹。退出登录后先留着，重新登录这个账号会自动接着存；退出星芒 AI 就没了，重新生成会再扣费。/)
+    assert.doesNotMatch(warning, /将停止|可能已扣费/)
+    await dialog.getByRole('button', { name: '取消' }).click()
+    assert.deepEqual(await called(page, 'logout'), [])
   })
 
   check('profile sign-out describes the work that will stop and keeps local-only work separate from charges', async (page) => {
@@ -1968,6 +2108,141 @@ export default function register({ check, open, visit }) {
     await dialog.getByRole('button', { name: '清理', exact: true }).click()
     await settings(page).getByText('已清理，释放 97 MB').waitFor()
     assert.equal(await clean.count(), 0)
+  })
+
+  const deviceFile = { token: 'preview-a', conversations: 2, settings: ['大字模式'], excluded: ['匿名使用统计', '作品', '附件'] }
+
+  check('device transfer exports only checked data through the native picker and protects the pending write', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await openSettings(page, { transfer: {}, held: 'exportTransfer' }, '数据隐私')
+    await settings(page).getByRole('button', { name: '导出', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '导出', exact: true })
+    const conversations = dialog.getByRole('checkbox', { name: '对话记录' })
+    const save = dialog.getByRole('button', { name: '选择位置并导出' })
+    assert.equal(await conversations.getAttribute('aria-checked'), 'false')
+    await dialog.getByRole('checkbox', { name: '设置' }).click()
+    assert.equal(await save.isDisabled(), true)
+    await conversations.press('Space')
+    await dialog.getByText(/不含附件、账号密码或密钥/).waitFor()
+    await dialog.getByText(/请妥善保管/).waitFor()
+    await save.dblclick()
+    await dialog.getByText('正在导出', { exact: true }).waitFor()
+    await page.keyboard.press('Escape')
+    assert.equal(await dialog.isVisible(), true)
+    assert.equal(await dialog.getByRole('progressbar').count(), 0)
+    assert.equal(await dialog.getByRole('button', { name: '关闭' }).count(), 0)
+    assert.deepEqual(await called(page, 'exportTransfer'), [[{ settings: false, conversations: true }]])
+    await page.evaluate(() => window.fakeHost.release())
+    await dialog.getByText(/已导出2 段对话/).waitFor()
+    assert.equal(await dialog.getByRole('button', { name: '打开文件夹' }).count(), 0)
+    await dialog.getByRole('button', { name: '完成' }).click()
+    await settings(page).getByRole('button', { name: '导出', exact: true }).click()
+    assert.equal(await conversations.getAttribute('aria-checked'), 'false')
+  })
+
+  check('device transfer resets consent on replacement, refreshes settings and reopens a read-only copy', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    const files = [{ ...deviceFile, conversations: 0 }, { ...deviceFile, token: 'preview-b' }]
+    await openSettings(page, { transfer: { files }, held: 'importTransfer' }, '数据隐私')
+    await settings(page).getByRole('button', { name: '导入', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '导入', exact: true })
+    const submit = dialog.getByRole('button', { name: '导入', exact: true })
+    const keep = dialog.getByRole('radio', { name: '保留本机' })
+    assert.doesNotMatch(await dialog.innerText(), /拖入|文件夹/)
+    await dialog.getByRole('button', { name: /选择迁移文件/ }).press('Enter')
+    await dialog.getByText('大字模式').waitFor()
+    await dialog.getByText('匿名使用统计、作品、附件').waitFor()
+    assert.equal(await keep.getAttribute('aria-checked'), 'true')
+    assert.equal(await submit.isDisabled(), true)
+    await dialog.getByRole('radio', { name: '使用导入的' }).click()
+    assert.equal(await submit.isEnabled(), true)
+    await dialog.getByRole('button', { name: '更换' }).click()
+    await dialog.getByText('2 段对话').waitFor()
+    await dialog.getByText(/不覆盖本机对话/).waitFor()
+    assert.equal(await keep.getAttribute('aria-checked'), 'true')
+    assert.doesNotMatch(await dialog.innerText(), /preview-a|preview-b/)
+    assert.deepEqual(await called(page, 'cancelTransfer'), [[{ token: 'preview-a' }]])
+    assert.equal(await dialog.locator('.settings-sub-body').evaluate((element) => element.scrollWidth <= element.clientWidth), true)
+    assert.equal(await submit.evaluate((button) => {
+      const rect = button.getBoundingClientRect()
+      return button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))
+    }), true)
+    const reads = (await called(page, 'getSettings')).length
+    await submit.dblclick()
+    await dialog.getByText('正在导入', { exact: true }).waitFor()
+    await page.keyboard.press('Escape')
+    assert.equal(await dialog.isVisible(), true)
+    assert.equal(await dialog.getByRole('progressbar').count(), 0)
+    assert.deepEqual(await called(page, 'importTransfer'), [[{ token: 'preview-b', replaceSettings: false }]])
+    await page.evaluate(() => window.fakeHost.release())
+    await dialog.getByText(/新增 1 段对话，跳过 1 段重复对话/).waitFor()
+    assert.ok((await called(page, 'getSettings')).length > reads)
+    await dialog.getByRole('button', { name: '查看对话' }).click()
+    const list = page.getByRole('dialog', { name: '导入的对话' })
+    const copy = list.getByRole('button', { name: '查看对话 昨天的笔记' })
+    await copy.press('Enter')
+    const detail = page.getByRole('dialog', { name: '对话正文' })
+    await detail.getByText(/只读副本/).waitFor()
+    await detail.getByText('<a>只读文字</a> 第二行').waitFor()
+    await page.keyboard.press('Tab')
+    assert.equal(await detail.getByRole('region', { name: '只读对话内容' }).evaluate((element) => element === document.activeElement), true)
+    assert.equal(await detail.locator('a, img, textarea, input').count(), 0)
+    assert.deepEqual(await called(page, 'readTransferred'), [[{ id: 'copy-a' }]])
+    await page.keyboard.press('Escape')
+    await copy.waitFor()
+    await page.keyboard.press('Escape')
+    await settings(page).getByRole('button', { name: '查看导入的对话' }).click()
+    await copy.waitFor()
+    assert.deepEqual(await called(page, 'listTransferred'), [[], []])
+  })
+
+  check('device transfer drops late previews after closing or switching accounts', async (page) => {
+    const files = [deviceFile, { ...deviceFile, token: 'preview-b' }]
+    await openSettings(page, { transfer: { files }, held: 'chooseTransfer' }, '数据隐私')
+    const start = settings(page).getByRole('button', { name: '导入', exact: true })
+    const dialog = page.getByRole('dialog', { name: '导入', exact: true })
+    for (const changeAccount of [false, true]) {
+      await start.click()
+      await dialog.getByRole('button', { name: /选择迁移文件/ }).dblclick()
+      await dialog.getByText('正在读取', { exact: true }).waitFor()
+      if (changeAccount) {
+        await page.evaluate(() => window.fakeHost.emit('account', {
+          type: 'session-changed', sessionRevision: 2,
+          session: { authenticated: true, sessionRevision: 2, account: { userId: 8, username: 'lin', displayName: '小林', group: null }, capabilities: window.fakeHost.capabilities },
+        }))
+      } else {
+        await page.keyboard.press('Escape')
+      }
+      await dialog.waitFor({ state: 'detached' })
+      await page.evaluate(() => window.fakeHost.release())
+      await page.waitForFunction((n) => window.fakeHost.calls.filter(([name]) => name === 'cancelTransfer').length === n, changeAccount ? 2 : 1)
+    }
+    assert.deepEqual(await called(page, 'cancelTransfer'), [[{ token: 'preview-a' }], [{ token: 'preview-b' }]])
+    assert.deepEqual(await called(page, 'importTransfer'), [])
+  })
+
+  check('device transfer requires another file after an expired preview', async (page) => {
+    const files = [deviceFile, null, { ...deviceFile, token: 'fresh', conversations: 0 }]
+    await openSettings(page, { transfer: { files, expired: true, settingsOnly: true } }, '数据隐私')
+    await settings(page).getByRole('button', { name: '导入', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '导入', exact: true })
+    const choose = dialog.getByRole('button', { name: /选择迁移文件/ })
+    await choose.click()
+    await dialog.getByRole('radio', { name: '使用导入的' }).click()
+    await dialog.getByRole('button', { name: '导入', exact: true }).click()
+    await dialog.getByRole('alert').filter({ hasText: '预览已过期' }).waitFor()
+    assert.equal(await dialog.getByRole('radio').count(), 0)
+    await choose.click()
+    await dialog.getByRole('alert').waitFor({ state: 'detached' })
+    await choose.waitFor()
+    assert.deepEqual(await called(page, 'importTransfer'), [[{ token: 'preview-a', replaceSettings: true }]])
+    await choose.click()
+    await dialog.getByRole('radio', { name: '使用导入的' }).click()
+    await dialog.getByRole('button', { name: '导入', exact: true }).click()
+    await dialog.getByText('已替换 1 项设置。').waitFor()
+    assert.equal(await dialog.getByRole('button', { name: '查看对话' }).count(), 0)
+    assert.equal(await page.locator('html').getAttribute('data-large-text'), 'true')
+    assert.deepEqual((await called(page, 'importTransfer')).at(-1), [{ token: 'fresh', replaceSettings: true }])
   })
 
   check('storage is cleaned and a tool backup is made and restored', async (page) => {

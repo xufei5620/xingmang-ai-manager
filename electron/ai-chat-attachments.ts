@@ -1,9 +1,11 @@
 import { AI_CHAT_LIMITS } from './ai-chat-protocol'
 import { inspectAiImage, type AiOwnedAssetRead, type AiStoredAsset } from './ai-asset-store'
+import { describeDroppedFile } from './dropped-files'
 import { attachmentName, PickedPictureError, type PickedFileProblem, type RefusedFile } from './picked-file'
+import type { ChatDroppedFile } from './ui-bridge/core/chat-contract'
 
-// 聊天里附带的图片只从两处来：系统的选文件框和剪贴板（截图，或在文件夹里复制的图片文件），
-// 都在主进程里拿，渲染层给不出任何路径或字节（I15 同一思路：渲染层只拿到存好之后的引用）。
+// 聊天里附带的图片从三处来：系统的选文件框、剪贴板（截图，或在文件夹里复制的图片文件）都在主进程里拿；
+// 拖进输入框的由界面交内容。渲染层给不出任何路径（I15 同一思路），内容走的是同一套检查。
 export const CHAT_ATTACHMENT_LIMITS = {
   // 原图读进内存前的上限。手机照片、4K 截图都在这之内。
   sourceBytes: 20 * 1024 * 1024,
@@ -55,6 +57,8 @@ export interface ChatAttachmentService {
    */
   pick(userId: number, remaining: number, pickFiles?: () => Promise<string[]>, limit?: number, onRefused?: (file: RefusedFile) => void): Promise<AiStoredAsset[]>
   paste(userId: number, remaining: number, limit?: number, onRefused?: (file: RefusedFile) => void): Promise<AiStoredAsset[]>
+  /** 客户拖进输入框的，内容由界面读好交过来。 */
+  drop(userId: number, remaining: number, files: readonly ChatDroppedFile[], limit?: number, onRefused?: (file: RefusedFile) => void): Promise<AiStoredAsset[]>
   readDataUri(userId: number, assetId: string): Promise<string>
 }
 
@@ -99,6 +103,12 @@ export function prepareImageReference(bytes: Buffer, codec: ChatImageCodec): Buf
   return prepareChatImage(bytes, codec, CHAT_ATTACHMENT_LIMITS.referenceSourceBytes)
 }
 
+/** 要加的一张，不管是选来的、复制来的还是拖来的。 */
+interface PictureFile {
+  readonly fileName: string
+  prepare(): Promise<Buffer>
+}
+
 export function createChatAttachmentService(options: ChatAttachmentServiceOptions): ChatAttachmentService {
   function assertRemaining(remaining: number, limit: number): void {
     if (!Number.isSafeInteger(remaining) || remaining < 1 || remaining > limit) {
@@ -106,34 +116,52 @@ export function createChatAttachmentService(options: ChatAttachmentServiceOption
     }
   }
 
-  async function prepareFile(filePath: string): Promise<Buffer> {
-    const { sourceBytes } = CHAT_ATTACHMENT_LIMITS
-    let bytes: Buffer
-    try {
-      bytes = await options.store.readLocalFile(filePath, sourceBytes)
-    } catch {
-      throw new PickedPictureError(await options.store.inspectLocalFile(filePath, sourceBytes), filePath, sourceBytes)
-    }
+  function prepareNamed(bytes: Buffer, fileName: string): Buffer {
     try {
       return prepareChatImage(bytes, options.codec)
     } catch (error) {
-      throw new PickedPictureError(error instanceof Error ? error : 'unreadable', filePath, sourceBytes)
+      throw new PickedPictureError(error instanceof Error ? error : 'unreadable', fileName, CHAT_ATTACHMENT_LIMITS.sourceBytes)
     }
   }
 
-  async function storeFiles(userId: number, remaining: number, paths: readonly string[], onRefused?: (file: RefusedFile) => void): Promise<AiStoredAsset[]> {
-    if (paths.length > remaining) throw new Error(`该消息还可添加 ${remaining} 张图片，本次选择了 ${paths.length} 张，请减少选择数量`)
+  function onDisk(filePath: string): PictureFile {
+    return {
+      fileName: filePath,
+      async prepare() {
+        const { sourceBytes } = CHAT_ATTACHMENT_LIMITS
+        const bytes = await options.store.readLocalFile(filePath, sourceBytes).catch(async () => {
+          throw new PickedPictureError(await options.store.inspectLocalFile(filePath, sourceBytes), filePath, sourceBytes)
+        })
+        return prepareNamed(bytes, filePath)
+      },
+    }
+  }
+
+  function dropped(file: ChatDroppedFile): PictureFile {
+    const { size, bytes } = describeDroppedFile(file)
+    return {
+      fileName: file.name,
+      async prepare() {
+        const { sourceBytes } = CHAT_ATTACHMENT_LIMITS
+        if (size === 0 || size > sourceBytes || !bytes) throw new PickedPictureError(size === 0 ? 'empty' : size > sourceBytes ? 'too-large' : 'unreadable', file.name, sourceBytes)
+        return prepareNamed(bytes, file.name)
+      },
+    }
+  }
+
+  async function storeFiles(userId: number, remaining: number, files: readonly PictureFile[], onRefused?: (file: RefusedFile) => void): Promise<AiStoredAsset[]> {
+    if (files.length > remaining) throw new Error(`该消息还可添加 ${remaining} 张图片，本次选择了 ${files.length} 张，请减少选择数量`)
     // Everything is read and checked before anything is stored, so a page
     // that cannot say what was left out gets no half-added batch.
     const prepared: Buffer[] = []
     const refused: PickedPictureError[] = []
-    for (const filePath of paths) {
+    for (const { fileName, prepare } of files) {
       try {
-        prepared.push(await prepareFile(filePath))
+        prepared.push(await prepare())
       } catch (error) {
         if (!(error instanceof PickedPictureError) || !onRefused) throw error
         refused.push(error)
-        onRefused({ name: attachmentName(filePath), reason: error.customerMessage })
+        onRefused({ name: attachmentName(fileName), reason: error.customerMessage })
       }
     }
     if (prepared.length === 0 && refused.length > 0) throw refused[0]
@@ -152,7 +180,7 @@ export function createChatAttachmentService(options: ChatAttachmentServiceOption
     assertRemaining(remaining, limit)
     const paths = await pickFiles()
     if (!paths.length) return []
-    return storeFiles(userId, remaining, paths, onRefused)
+    return storeFiles(userId, remaining, paths.map(onDisk), onRefused)
   }
 
   // 截图在前：剪贴板里位图和文件都有时照旧用位图，以前贴得进来的一张都不变。
@@ -163,7 +191,12 @@ export function createChatAttachmentService(options: ChatAttachmentServiceOption
     if (bytes && bytes.length > 0) return [await options.store.storeLocalBytes(userId, prepareChatImage(bytes, options.codec))]
     const paths = await options.readClipboardFiles()
     if (!paths.length) return []
-    return storeFiles(userId, remaining, paths, onRefused)
+    return storeFiles(userId, remaining, paths.map(onDisk), onRefused)
+  }
+
+  async function drop(userId: number, remaining: number, files: readonly ChatDroppedFile[], limit: number = AI_CHAT_LIMITS.imagesPerMessage, onRefused?: (file: RefusedFile) => void): Promise<AiStoredAsset[]> {
+    assertRemaining(remaining, limit)
+    return storeFiles(userId, remaining, files.map(dropped), onRefused)
   }
 
   async function readDataUri(userId: number, assetId: string): Promise<string> {
@@ -174,5 +207,5 @@ export function createChatAttachmentService(options: ChatAttachmentServiceOption
     return `data:${owned.asset.mimeType};base64,${owned.bytes.toString('base64')}`
   }
 
-  return { pick, paste, readDataUri }
+  return { pick, paste, drop, readDataUri }
 }

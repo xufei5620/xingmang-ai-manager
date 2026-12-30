@@ -2,12 +2,13 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import * as TOML from '@iarna/toml'
 import { readBoundedFileSync, readBoundedUtf8FileSync } from './bounded-file'
 import { readDirectoryEntriesSync } from './bounded-directory'
 import { isProviderId, isRetiredProviderId, type ProviderId } from './catalog'
 import { providerConfigRoot, type ProviderConfigRoots } from './codex-home'
-import { codexDeepSeekConfigSnapshotName, inspectProviderConfig, providerConfigPaths } from './config-files'
-import { assertSafeConfigPath } from './config-files-context'
+import { classifyCodexConfigProfile, codexDeepSeekConfigSnapshotName, inspectProviderConfig, providerConfigPaths } from './config-files'
+import { assertSafeConfigPath, withoutByteOrderMark } from './config-files-context'
 import { noteToolConfigWrite } from './config-read-cache'
 import { installedPackageSite } from './installed-package-site'
 import { accountSiteFor, type PackageSite } from './package-site'
@@ -127,6 +128,8 @@ interface ConfigBackupOrigin {
   provider: ProviderId
   sourceRoot: string
   includeDeepSeekSnapshot?: boolean
+  /** Only undoing a restore of a DeepSeek switch reads a pre-restore. Everything else starts from a pre-save. */
+  reason?: 'pre-restore'
 }
 
 type BackupAccess = 'read-only' | 'restore' | ConfigBackupOrigin
@@ -591,7 +594,7 @@ function allowedBackupTargets(
   roots: ProviderConfigRoots,
   access: BackupAccess,
 ): Map<string, AllowedTarget> {
-  if (typeof access !== 'string') return originalSnapshotTargets(manifest, roots, access, 'pre-save')
+  if (typeof access !== 'string') return originalSnapshotTargets(manifest, roots, access, access.reason ?? 'pre-save')
   if (manifest.version === 1) return v1AllowedTargetMap(manifest.provider, roots)
   // A transition manifest can identify its extra file for display only. It must
   // never grant ordinary restore the right to overwrite or remove that file.
@@ -698,6 +701,25 @@ function originalSnapshotTargets(
   return new Map(paths.map((targetPath, i) => [
     rootRelativeTargetKey(kind, manifest.files[i].targetRelativePath), { targetPath, rootDirectory: sourceRoot },
   ]))
+}
+
+/** 切换来源时存下的文件跟现在的对不上，不能放回去。现在的设置没有动过。 */
+export class DeepSeekRestoreChangedError extends Error {
+  constructor() {
+    super('Codex 的来源或 DeepSeek 设置后来又改过，无法还原这份备份。当前设置没有改动。')
+  }
+}
+
+function readCodexProfile(file: string, sha256?: string | null) {
+  const bytes = readBoundedFileSync(file, MAX_BACKUP_FILE_BYTES, '备份文件')
+  if (sha256 !== undefined && createHash('sha256').update(bytes).digest('hex') !== sha256) throw new DeepSeekRestoreChangedError()
+  const text = withoutByteOrderMark(bytes.toString('utf8'))
+  try {
+    return { text, profile: classifyCodexConfigProfile(TOML.parse(text), '') }
+  } catch {
+    // TOML errors can quote the customer's configuration.
+    throw new DeepSeekRestoreChangedError()
+  }
 }
 
 function manifestFingerprint(manifest: ConfigBackupManifest): string {
@@ -1002,6 +1024,59 @@ export class ConfigBackupStore {
     } catch {
       // 保留策略失败不能让已成功落盘的备份创建报错。
     }
+  }
+
+  /**
+   * 1.0「查看备份」里撤销从 DeepSeek 到星芒的切换，或者再撤销那次还原（「还原前」）。
+   * 两份都是三个文件，换过去、换回来都能走。普通还原仍不能写入第三个文件。
+   */
+  restoreDeepSeekSwitch(id: string, context?: ConfigBackupAccountContext | null): ConfigRestoreResult {
+    const sourceRoot = this.providerRoots.codexHome
+    const reason = readManifest(validateBackupDirectory(this.userDataDirectory, id)).reason === 'pre-restore' ? 'pre-restore' : undefined
+    const origin = { provider: 'codex', sourceRoot, includeDeepSeekSnapshot: true, reason } as const
+    // originalSnapshotTargets binds a v2 backup to this exact directory and
+    // the complete ordered set. Never take an additional path from the caller.
+    const { manifest, targets } = validateBackup(this.userDataDirectory, this.providerRoots, id, origin)
+    const [config, auth, snapshot] = targets
+    if (!config.backupPath || !auth.backupPath) throw new DeepSeekRestoreChangedError()
+    const saved = readCodexProfile(config.backupPath, config.sha256)
+    const versions = new Map(targets.map(({ targetPath, rootDirectory }) => {
+      const file = resolveRelocatedPath(targetPath)
+      assertSafeTargetPath(file, resolveRelocatedPath(rootDirectory))
+      return [file, fileSnapshotIfPresent(file, '当前配置文件')] as const
+    }))
+    const rootVersion = sourceRootDigest(sourceRoot)
+    // Only replace the snapshot our switch would have written. The active
+    // config is copied without its BOM and with a final newline on departure.
+    let expected: string | undefined
+    if (saved.profile === 'deepseek') {
+      expected = createHash('sha256').update(saved.text.endsWith('\n') ? saved.text : saved.text + '\n').digest('hex')
+    } else {
+      const currentConfig = resolveRelocatedPath(config.targetPath)
+      // Undoing the restore puts the account's config back, together with the snapshot the
+      // switch left. That only makes sense while DeepSeek is the source in use. Codex may
+      // have saved its own settings since, so its content need not match: the pre-restore
+      // taken by restore() keeps the current three files.
+      if (!reason || !snapshot.backupPath || readCodexProfile(snapshot.backupPath, snapshot.sha256).profile !== 'deepseek'
+        || !versions.get(currentConfig) || readCodexProfile(currentConfig).profile !== 'deepseek') throw new DeepSeekRestoreChangedError()
+    }
+    const snapshotPath = resolveRelocatedPath(snapshot.targetPath)
+    const currentSnapshot = versions.get(snapshotPath)
+    if (expected && (!currentSnapshot || sha256File(snapshotPath) !== expected)) throw new DeepSeekRestoreChangedError()
+    return this.restore(id, context, {
+      ...origin,
+      preSaveFingerprint: manifestFingerprint(manifest),
+      assertCurrent() {
+        if (sourceRootDigest(sourceRoot) !== rootVersion) throw new DeepSeekRestoreChangedError()
+      },
+      assertFileVersion(file) {
+        const original = versions.get(file)
+        if (original === undefined) throw new DeepSeekRestoreChangedError()
+        if (original) assertFileMatchesSnapshot(file, original, '当前配置文件')
+        else assertPathAbsent(file, '配置目标')
+        if (expected && file === snapshotPath && (!original || sha256File(file) !== expected)) throw new DeepSeekRestoreChangedError()
+      },
+    })
   }
 
   restore(id: string, context?: ConfigBackupAccountContext | null, guard?: ConfigRestoreGuard): ConfigRestoreResult {

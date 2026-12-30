@@ -62,6 +62,13 @@ function installGroupChatHost(withGroup = false) {
       return ok({ group: groups[0], stopped: ['codex'], unconfirmed: [] })
     },
     resume: async (input) => { window.groupRetries.push(input); return ok(groups[0]) },
+    // 放在页面外面，重开页面就像重开星芒。
+    readStartDraft: async () => ok(JSON.parse(sessionStorage.getItem('group-start-draft') ?? 'null')),
+    async saveStartDraft(input) {
+      if (input.text || input.attachments.length) sessionStorage.setItem('group-start-draft', JSON.stringify(input))
+      else sessionStorage.removeItem('group-start-draft')
+      return ok(null)
+    },
     listFollowUpDrafts: async () => ok(structuredClone([...drafts.values()])),
     async saveFollowUpDraft(input) {
       if (input.text || input.attachments.length) drafts.set(input.groupId, structuredClone(input))
@@ -88,6 +95,7 @@ function installGroupChatHost(withGroup = false) {
           delete window.finishGroupStart
           if (!accepted) return resolve({ ok: false, error: { code: 'STORAGE_FAILED', customerMessage: '发送失败，请重试' } })
           groups.push(group)
+          sessionStorage.removeItem('group-start-draft')
           resolve(ok(group))
         }
       })
@@ -435,7 +443,7 @@ export default function register({ check, open, visit }) {
       await reopen()
       assert.equal(await input.inputValue(), '')
       await input.fill('换用这张图')
-      await composer.getByRole('button', { name: '添加附件' }).click()
+      await composer.getByRole('button', { name: '添加图片' }).click()
       const picture = composer.getByRole('button', { name: '移除 门头.png' })
       await picture.waitFor()
       assert.equal(await composer.locator('.composer-send:disabled').count(), 1)
@@ -459,6 +467,33 @@ export default function register({ check, open, visit }) {
       const [everyone, one] = await page.evaluate(() => window.groupFollowUps.map(({ providerIds }) => providerIds.length))
       assert.ok(everyone > 1)
       assert.equal(one, 1)
+    } finally {
+      await page.close()
+    }
+  })
+
+  check('a half-written new group chat is still there after the app is opened again', async (shared) => {
+    await openGroupChat('1新建')
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await visitGroupHost(page, shared)
+      const box = page.locator('.group-chat-new')
+      const show = () => page.locator('.xm-sidebar').getByRole('button', { name: /^AI 群聊/ }).click()
+      const chosen = () => box.locator('[role="checkbox"][aria-checked="true"], [aria-pressed="true"]').evaluateAll((ticks) => ticks.map((tick) => tick.getAttribute('aria-label') ?? tick.textContent))
+      await show()
+      await box.locator('textarea').fill('给花店做官网')
+      await box.getByRole('button', { name: '添加图片' }).click()
+      await box.getByRole('button', { name: '移除 门头.png' }).waitFor()
+      await box.locator('.group-chat-folder-button').click()
+      await page.getByRole('menuitemradio', { name: /花店/ }).or(page.getByRole('menuitem', { name: /花店/ })).first().click()
+      const picked = await chosen()
+      await page.reload()
+      await show()
+      await box.getByRole('button', { name: '移除 门头.png' }).waitFor()
+      assert.equal(await box.locator('textarea').inputValue(), '给花店做官网')
+      assert.match(await box.locator('.group-chat-folder-button').innerText(), /花店/)
+      assert.deepEqual(await chosen(), picked)
+      assert.deepEqual(await page.evaluate(() => window.groupStarts), [])
     } finally {
       await page.close()
     }

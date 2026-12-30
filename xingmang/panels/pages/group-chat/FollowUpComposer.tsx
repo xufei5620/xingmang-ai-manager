@@ -6,6 +6,7 @@ import { ContextRing } from '../../ui/ContextRing'
 import { IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
+import { useFileDrop, type DroppedFiles } from '../../ui/use-file-drop'
 import { SendOrStopButton } from '../conversation/SendOrStopButton'
 import { pasteFiles } from '../home/Composer'
 import { ContextMenu, EffortMenu, ModelMenu, PermissionMenu } from '../home/ComposerMenus'
@@ -32,6 +33,8 @@ interface FollowUpComposerProps {
   onStopAll(): void
   onUpload(): void
   onPasteFiles(): void
+  /** 从文件夹、桌面拖进来的，落在页面哪儿都算。 */
+  onDropFiles(dropped: DroppedFiles): void
   onVoice(): void
 }
 
@@ -71,7 +74,9 @@ function TuningBar({ provider, selection, onChange }: GroupChatTuning) {
   )
 }
 
-export function FollowUpComposer({ openFeatures, group, members, chosenIds, onChosenChange, focusedId, draft, onDraftChange, inputRef, tuning, busy, onSend, onStopAll, onUpload, onPasteFiles, onVoice }: FollowUpComposerProps) {
+export function FollowUpComposer({ openFeatures, group, members, chosenIds, onChosenChange, focusedId, draft, onDraftChange, inputRef, tuning, busy, onSend, onStopAll, onUpload, onPasteFiles, onDropFiles, onVoice }: FollowUpComposerProps) {
+  const box = useRef<HTMLDivElement>(null)
+  const dropping = useFileDrop(box, onDropFiles)
   const { text, attachments } = draft
   const target = resolveFollowUp(group, chosenIds, focusedId)
   const running = isGroupBusy(group)
@@ -95,12 +100,12 @@ export function FollowUpComposer({ openFeatures, group, members, chosenIds, onCh
   }
 
   return (
-    <div className="group-chat-composer">
+    <div className="group-chat-composer" ref={box} data-dropping={dropping || undefined}>
       {draft.unconfirmed && <span role="status" className="group-chat-folder-notice">上次追问可能已发出，请先查看群聊记录。修改后再发会作为新问题。</span>}
       <AttachmentChips attachments={attachments} onChange={(next) => onDraftChange({ attachments: next })} />
       <textarea ref={inputRef} rows={1} value={text} placeholder={target.placeholder} aria-label={target.placeholder} autoComplete="off" onChange={(event) => onDraftChange({ text: event.target.value })} onKeyDown={sendOnEnter} onPaste={(event) => pasteFiles(event, onPasteFiles)} />
       <div>
-        <IconButton icon="plus" iconSize={20} label="添加附件" onClick={onUpload} />
+        <IconButton icon="plus" iconSize={20} label="添加图片" onClick={onUpload} />
         {focusedId === null
           ? <><MemberPicker members={members} chosenIds={chosenIds} onChange={onChosenChange} /><span className="xm-spacer" /><span className="group-chat-billing">{billing}</span></>
           : tuning ? <TuningBar {...tuning} /> : <><span className="xm-spacer" /><span className="group-chat-billing">{billing}</span></>}

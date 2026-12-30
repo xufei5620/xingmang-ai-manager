@@ -168,6 +168,43 @@ describe('the group chat domain', () => {
     expect(data(await service.listFollowUpDrafts())).toEqual([next])
   })
 
+  it('keeps a half-written new chat over a restart until it has started, whatever arrives late', async () => {
+    const attachments = data(await runtime.service.chooseImages({ attached: 0 })).images
+    const folder = { kind: 'project' as const, folderId: data(await runtime.service.chooseFolder())!.folderId }
+    const draft = { clientRequestId: 'request-new', text: '做网页', providerIds: ['codex'], folder, attachments }
+    expect(data(await runtime.service.readStartDraft())).toBeNull()
+    void runtime.service.saveStartDraft({ ...draft, text: '做' })
+    void runtime.service.saveStartDraft(draft)
+    await runtime.prepareToQuit?.()
+    runtime.dispose?.()
+    runtime = createGroupChatRuntime(createEnvironment({ port: () => chats.port } as unknown as HostedChats), { pictures, home: root })!
+    expect(data(await runtime.service.readStartDraft())).toEqual(draft)
+    expect(data(await runtime.service.listFollowUpDrafts())).toEqual([])
+    expect(chats.turns).toHaveLength(0)
+    expect(await runtime.service.start({ ...draft, folder: { kind: 'project', folderId: 'folder-gone' } })).toMatchObject({ ok: false })
+    expect(data(await runtime.service.readStartDraft())).toEqual(draft)
+    data(await runtime.service.start(draft))
+    data(await runtime.service.saveStartDraft(draft))
+    expect(data(await runtime.service.readStartDraft())).toBeNull()
+    const next = { ...draft, clientRequestId: 'request-next', text: '下一个' }
+    data(await runtime.service.saveStartDraft(next))
+    expect(data(await runtime.service.readStartDraft())).toEqual(next)
+    data(await runtime.service.saveStartDraft({ ...next, text: '', attachments: [] }))
+    expect(data(await runtime.service.readStartDraft())).toBeNull()
+  })
+
+  it('accepts only bounded new-chat drafts and keeps their contents private', () => {
+    const { saveStartDraft, readStartDraft } = groupChatDomain.methods
+    expect([saveStartDraft.log, readStartDraft.log]).toEqual(['secret', 'secret'])
+    const draft = { clientRequestId: 'request-1', text: '  图\n', providerIds: [], folder: { kind: 'none' }, attachments: [] }
+    expect(saveStartDraft.input(draft)).toEqual(draft)
+    for (const invalid of [
+      { userId: 8 }, { clientRequestId: 'x' }, { text: '字'.repeat(100_001) }, { providerIds: ['../x'] }, { providerIds: ['codex', 'codex'] },
+      { folder: { kind: 'project' } }, { folder: { kind: 'none', folderId: 'folder-1' } }, { folder: { kind: 'project', folderId: 'folder-1', path: 'x' } },
+      { attachments: [{ attachmentId: 'asset-1', name: '图片 1', kind: 'file', sizeBytes: 10 }] },
+    ]) expect(() => saveStartDraft.input({ ...draft, ...invalid })).toThrow()
+  })
+
   it('accepts only bounded follow-up drafts and keeps their contents private', () => {
     const { saveFollowUpDraft, listFollowUpDrafts } = groupChatDomain.methods
     expect([saveFollowUpDraft.log, listFollowUpDrafts.log]).toEqual(['secret', 'secret'])
@@ -540,6 +577,7 @@ describe('what the interface may send', () => {
   const version = { groupId, providerId: 'codex', version: 1 }
   const inputs: Record<string, Record<string, unknown>> = {
     saveFollowUpDraft: { groupId, clientRequestId: 'request-1', text: '调整', attachments: [] },
+    saveStartDraft: { clientRequestId: 'request-1', text: '做网页', providerIds: ['codex'], folder: { kind: 'new' }, attachments: [] },
     chooseImages: { attached: 0, source: 'paste' },
     showInFolder: { groupId },
     inspectFolder: { folderId: 'folder-1' },

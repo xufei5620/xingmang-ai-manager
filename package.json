@@ -136,12 +136,12 @@
     "@electron/asar": "$@electron/asar",
     "@electron/get": "5.0.0",
     "katex": "$katex",
-    "minimatch@^9.0.3": "11.0.10",
-    "minimatch@^10.2.5": "11.0.10",
+    "minimatch@^9.0.3": "11.0.25",
+    "minimatch@^10.2.5": "11.0.25",
     "plist@^3.0.0": "5.0.1",
     "semver@~7.7.3": "7.8.6",
     "shell-quote": "1.12.0",
-    "tar": "8.1.12",
+    "tar": "8.2.2",
     "temp": {
       "rimraf": "2.2.8"
     }

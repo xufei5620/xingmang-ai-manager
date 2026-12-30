@@ -425,10 +425,11 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
     listLogs: () => guarded('logs.read-failed', 'READ_FAILED', '日志读取失败，请重试', async () => {
       const redactor = createRedactor()
       const entries = await support.readLogs(logViewLimit, redactor)
-      const logs = presentLogEntries(entries, redactor)
+      const fields: unknown[] = []
+      const logs = presentLogEntries(entries, redactor, fields)
       // 编号要原样交回来才能找到同一条日志，不能把不同编号换成同一个占位符。
       if (logs.some(({ id, at }) => !isSafeLogReference(id, redactor) || !isSafeLogReference(at, redactor))
-        || !redactor.isClean(JSON.stringify(logs), logs.flatMap(({ id, at, message, detail }) => [id, at, message, detail]))) return privacyFailure('READ_FAILED')
+        || !redactor.isClean(JSON.stringify(logs), fields)) return privacyFailure('READ_FAILED')
       return ok(logs)
     }),
     openLogFolder: () => guarded('logs.open-failed', 'OPEN_FAILED', '日志文件夹打开失败', async () => {

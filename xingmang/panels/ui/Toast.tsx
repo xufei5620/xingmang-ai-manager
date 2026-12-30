@@ -7,6 +7,8 @@ export interface ToastMessage {
   detail?: string
   actionLabel?: string
   onAction?(): void
+  /** 仅当新按钮已经包含同一批的全部操作时，才用同一个标记原位更新。 */
+  actionGroup?: symbol
   /** 主按钮之外还能做的另一件事，例如采用群聊版本后的撤销。 */
   secondaryAction?: { label: string; onAction(): void }
   /** 重要提示依次展示，带按钮的也排队。普通的“撤销”等操作可以临时插到前面。 */
@@ -41,17 +43,29 @@ export interface ToastLine {
 
 export const emptyToastLine: ToastLine = { waiting: [] }
 
+/** 先后：过一会儿就点不到的“撤销”“继续支付”，要客户知道的重要提示，普通提示。 */
+function toastRank({ actionLabel, important }: ToastMessage): 0 | 1 | 2 {
+  return important ? 1 : actionLabel ? 0 : 2
+}
+
 /**
- * 正显示的那条带按钮时，后来的普通提示排在后面，等它收走再一条一条出来：
- * 不然客户还没点到“撤销”就没了，“没有存上”这类也可能一次都没露面。同一句话只排一次。
+ * “撤销”这类按钮之间按先后排队，谁也不挤掉谁；重要提示给它们让一下，再接着显示。
+ * 同名的“撤销”也可能属于两次操作，不按文字去重。
  */
 export function receiveToast(line: ToastLine, message: KeyedToast): ToastLine {
   if (message.signal?.aborted) return line
   const { shown, waiting } = line
-  if (message.actionLabel && !message.important) return { shown: message, waiting: shown?.important ? [shown, ...waiting] : waiting }
-  if (!shown || (!shown.actionLabel && !shown.important && waiting.length === 0)) return { shown: message, waiting }
-  if ([shown, ...waiting].some((toast) => toast.text === message.text && toast.detail === message.detail && toast.until === message.until && toast.important === message.important && toast.signal === message.signal)) return line
-  const before = message.important ? waiting.findIndex((item) => !item.important) : -1
+  const group = message.actionGroup
+  if (group && shown?.actionGroup === group) return { shown: message, waiting }
+  if (group && waiting.some((item) => item.actionGroup === group)) return { shown, waiting: waiting.map((item) => item.actionGroup === group ? message : item) }
+  if (!shown) return { shown: message, waiting }
+  const rank = toastRank(message)
+  if (rank === 0 && toastRank(shown) !== 0) return { shown: message, waiting: shown.important ? [shown, ...waiting] : waiting }
+  if (rank !== 0) {
+    if (toastRank(shown) === 2 && waiting.length === 0) return { shown: message, waiting }
+    if ([shown, ...waiting].some((toast) => toast.text === message.text && toast.detail === message.detail && toast.actionLabel === message.actionLabel && toast.until === message.until && toast.important === message.important && toast.signal === message.signal)) return line
+  }
+  const before = waiting.findIndex((item) => toastRank(item) > rank)
   return { shown, waiting: before < 0 ? [...waiting, message] : [...waiting.slice(0, before), message, ...waiting.slice(before)] }
 }
 

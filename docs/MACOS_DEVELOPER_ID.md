@@ -47,6 +47,8 @@
 - 仍走手动触发、需审批的 `release` 环境，在一次性 GitHub 托管的 Mac 上运行。先按目标站和界面完成原有的检查、编译与打包资源准备，这些步骤都不传新保密项。
 - 自签包完成并撤销临时钥匙串后，重新编译星芒站。只在 `node scripts/macos-notarize-build.cjs` 这一步绑定上表六项，指定 `XINGMANG_MAC_DEVELOPER_ID_RELEASE=1`、`XINGMANG_PACKAGE_SITE=xm`，`RUNNER_ENVIRONMENT` 取自 `runner.environment`，界面由版本号决定。不要混入另一条线路的签名身份或测试包设置。
 - 程序用临时钥匙串验证团队、证书和公证凭据。应用签名后先用临时 ZIP [提交公证](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)，给应用贴票再打包。更新 ZIP 重新解开核验。手动安装的 DMG 压缩完成后单独签名、公证、贴票和核验，之后不能重新压缩。
+- 公证只说明是谁打的包、没有已知恶意代码。两种芯片的 ZIP 和 DMG 都再打开一遍，用自签包那套检查（`verify-macos-free-artifacts.cjs`）核对里面真正交付的应用：主程序和每个辅助程序的权限、强化运行时、芯片、Electron 安全开关、签名团队和证书、更新地址、版本、许可文件和随包资源。任何一项不符或查不清，两套都不出。日志只写没过的是哪一项，团队编号、证书和本机路径会隐去。
+- 正式签名包不带旧网络加速的组件，也就没有开机改回残留系统代理那一步。加速 2026-10-30 已下线，带它的旧版会自己改回；系统代理还指着旧端口的电脑连安装包都下载不了，得先在旧版里恢复。随包的加速内核是上游签名，放进来过不了公证。
 - 无论成功、失败还是取消，`always()` 都运行 `node scripts/macos-notary-cleanup.cjs`。它从搜索列表移除这次的临时钥匙串，删除钥匙串及 `RUNNER_TEMP` 中由构建器标记的 `xm-notary-*` 目录，不需要六项凭据。取消排练时确认搜索列表恢复，临时目录已清空。构建失败时按日志中的固定步骤名定位，不上传工具原始日志。
 - 只收取成功后的 `$RUNNER_TEMP/developer-id-xm-<版本>`。Apple 芯片和 Intel 各有一份 DMG、ZIP 和 ZIP 的 blockmap。准备步骤用该目录旁的 `.sha1` 记录核验过的证书身份，把 ZIP 与差分文件换成带 `Developer-ID` 的名称，再写清单。只传这七个文件，证书记录文件留在构建机。
 - 首次启用前，按 0.2.28 的只存档流程准备同证书正式回退包。正式清单和备份在 `xingmang-manager/developer-id/` 下，服务状态和撤回名单与自签版共用。保留每次发布摘要中的 `xm_mac_sha256` 和 `xm_developer_id_sha256`。回退时还要查当前正式版发布记录，详见发布手册。

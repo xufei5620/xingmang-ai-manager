@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { awakeCheckIntervalMs, createAwakeClock } from '../awake-deadline'
 import { localSlot, type SlotMark } from '../automations/schedule'
 import { createTaskScheduler, type DueTask, type DueTaskOutcome, type TaskSchedulerOptions } from '../automations/scheduler'
 import type { UnattendedRateLimiter } from '../automations/unattended-rate-limiter'
@@ -161,6 +162,10 @@ export function createBotSession(options: BotSessionOptions) {
   const { owner, store, engines, now, onChange, onError } = options
   const entries = new Map<string, Entry>()
   const setTimer = options.timers?.setTimer ?? startTimer
+  // 注入的定时器跟随调度器的钟。实际运行用单调时钟，调系统日期不影响运行时限。
+  const monotonicNow = options.timers?.setTimer ? () => now().getTime() : () => performance.now()
+  let resumedAt = -Infinity
+  const cleanups = new Set<() => void>()
   let disposed = false
   let readIssues: { unreadable: number; newerVersion: number } | undefined
   const scheduler = createTaskScheduler({ ...options.timers, now, onDue: claimDue, onClockCorrected, onError })
@@ -324,12 +329,43 @@ export function createBotSession(options: BotSessionOptions) {
     active.done = execute(entry, active, engine)
   }
 
-  async function execute(entry: Entry, active: ActiveWork, engine: BotEngine): Promise<void> {
+  function limitRun(active: ActiveWork): () => void {
     const { signal } = active.controller
-    const cancelTimer = setTimer(() => {
+    if (signal.aborted) return () => undefined
+    let sampledAt = monotonicNow()
+    const clock = createAwakeClock({ now: () => sampledAt })
+    let previous = 0
+    let remaining = maximumRunMs
+    let cancel = setTimer(check, awakeCheckIntervalMs)
+    signal.addEventListener('abort', stop, { once: true })
+
+    function check(): void {
+      if (signal.aborted) return
+      const resumed = resumedAt > sampledAt
+      sampledAt = monotonicNow()
+      const { awakeMs, woke } = clock.read()
+      // 到期回调可能比唤醒通知先到。睡眠那一拍不能扣掉公共时钟补的十五秒，
+      // 否则只剩几秒的 Bot 刚醒就会被叫停，后面的定时也会一起停下。
+      if (!woke) remaining -= resumed ? sampledAt - resumedAt : awakeMs - previous
+      previous = awakeMs
+      if (remaining > 0) {
+        cancel = setTimer(check, Math.min(awakeCheckIntervalMs, Math.ceil(remaining)))
+        return
+      }
       active.tooLong = true
       active.controller.abort()
-    }, maximumRunMs)
+    }
+
+    function stop(): void {
+      cancel()
+      signal.removeEventListener('abort', stop)
+    }
+    return stop
+  }
+
+  async function execute(entry: Entry, active: ActiveWork, engine: BotEngine): Promise<void> {
+    const { signal } = active.controller
+    const cancelTimer = limitRun(active)
 
     /** 停下以后还在排队的写入一律不算。 */
     function advance(change: Partial<StoredRun>): Promise<void> {
@@ -629,7 +665,10 @@ export function createBotSession(options: BotSessionOptions) {
     },
     get readIssues() { return readIssues },
     wake: (): void => scheduler.wake(),
-    resumed: (): void => scheduler.resumed(),
+    resumed(): void {
+      resumedAt = monotonicNow()
+      scheduler.resumed()
+    },
     list: (): readonly LiveBot[] => [...entries.values()].filter(({ bot }) => bot.removedAt === null && !bot.draft),
     drafts: (): readonly LiveBot[] => [...entries.values()].filter(({ bot }) => bot.draft !== null),
     peek: (botId: string): LiveBot | undefined => entries.get(botId),

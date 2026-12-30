@@ -9,11 +9,14 @@ export type UiCloseChoice = 'background' | 'quit' | 'cancel'
 /** 只报哪一部分还在内存里。截图和草稿原文都不经这个通道。 */
 export type PendingSupportDraft = 'text' | 'screenshot' | 'both'
 
+/** 普通对话只报没存下来的内容种类。存过附件名称不代表存过附件内容。 */
+export type PendingChatDraft = 'text' | 'attachment' | 'both'
+
 export interface UiCloseAskedEvent {
   readonly type: 'close-asked'
   readonly requestId: string
   readonly runningTaskCount: number
-  /** 选退出时才显示的扣费、安装中断提醒，由主进程按正在做的任务给出。 */
+  /** 选退出时才显示的扣费、安装中断和对话草稿提醒。 */
   readonly quitWarning?: string
   /** 还没存上的画布，不算在上面那个数里。退出以后就没了，要先跟客户说。 */
   readonly unsavedBoardCount: number
@@ -42,9 +45,9 @@ export interface CloseWindowDomainService {
   confirmShown(input: { readonly requestId: string }): Promise<UiResult<{ readonly shown: true }, UiCloseWindowErrorCode>>
   answer(input: UiCloseAnswer): Promise<UiResult<{ readonly accepted: true }, UiCloseWindowErrorCode>>
   /**
-   * 还没存上的画布有几个、客服和邮件是否有未保存的内容。只报状态，不传文字、邮箱或截图。
-   * 退出、重启之前照这个数问客户。登录过期时也要能报，所以跟账号没关系。
+   * 还没存上的画布有几个，客服、邮件和对话里有没有写了一半的。只报种类，不传文字、邮箱或附件。
+   * 一变就报一次，存好了就清掉，退出、重启之前照这一份问客户。登录过期时也要能报，所以跟账号没关系。
    */
-  reportUnsaved(input: { readonly boardCount: number; readonly supportDraft?: PendingSupportDraft; readonly mailDraft?: boolean }): Promise<UiResult<{ readonly noted: true }, UiCloseWindowErrorCode>>
+  reportUnsaved(input: { readonly boardCount: number; readonly supportDraft?: PendingSupportDraft; readonly mailDraft?: boolean; readonly chatDraft?: PendingChatDraft }): Promise<UiResult<{ readonly noted: true }, UiCloseWindowErrorCode>>
   subscribe(listener: (event: UiCloseWindowEvent) => void): UiUnsubscribe
 }

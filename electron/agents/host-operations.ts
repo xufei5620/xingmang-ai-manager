@@ -28,7 +28,11 @@ export interface HostOperations {
   dispose(): void
 }
 
-export function createHostOperations(options: IpcRegistrationOptions, accountSessionReady: Promise<void>): HostOperations {
+export function createHostOperations(
+  options: IpcRegistrationOptions,
+  accountSessionReady: Promise<void>,
+  confirmDeepSeekSwitch?: () => Promise<boolean>,
+): HostOperations {
   const handlers = new Map<IpcInvokeChannel, TrustedIpcHandler>()
   const context = createIpcHandlerContext({
     options,
@@ -40,7 +44,7 @@ export function createHostOperations(options: IpcRegistrationOptions, accountSes
     },
   })
   // 换线路要的备份和密钥核对、自动写密钥、Antigravity 跟账号，也是在这几个登记的时候接上的。
-  const disposers = [registerConfigHandlers(context, 'agents')]
+  const disposers = [registerConfigHandlers(context, 'agents', confirmDeepSeekSwitch)]
   registerExternalClientHandlers(context)
   const launches = registerLaunchHandlers(context)
   disposers.push(registerAntigravityHandlers(context, launches))

@@ -71,6 +71,20 @@ export const teamworkDomain = defineUiDomain<TeamworkUiService>()({
         }
       },
     },
+    readStartDraft: { log: 'secret', input: 'none' },
+    saveStartDraft: {
+      log: 'secret',
+      input(value) {
+        const input = requirePlainObject(value, ['clientRequestId', 'text', 'folderId', 'missingFolder'], '分工草稿')
+        if (typeof input.text !== 'string' || input.text.length > maximumTextLength || input.text.includes('\0')) fail('草稿内容格式错误')
+        return {
+          clientRequestId: requireIdentifier(input.clientRequestId, '请求编号'),
+          text: input.text,
+          folderId: input.folderId === null ? null : requireIdentifier(input.folderId, '文件夹编号'),
+          ...(input.missingFolder !== undefined && { missingFolder: requireDisplayLabel(input.missingFolder, '文件夹名称') }),
+        }
+      },
+    },
     create: {
       log: 'secret',
       input(value) {
@@ -173,6 +187,15 @@ export const teamworkDomain = defineUiDomain<TeamworkUiService>()({
         }
       },
     },
-    resume: { log: 'normal', input: parseTarget },
+    resume: {
+      log: 'normal',
+      input(value) {
+        const input = requirePlainObject(value, ['teamworkId', 'revision', 'retrySave'], label)
+        const target = readTarget(input)
+        if (input.retrySave === undefined) return target
+        if (input.retrySave !== true) fail('重新保存格式错误')
+        return { ...target, retrySave: true as const }
+      },
+    },
   },
 })

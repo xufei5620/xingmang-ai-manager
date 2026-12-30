@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `settings` | 通用、通知、网络、隐私各页的开关，自定义指令 | `settings-contract.ts` |
 | `access` | API Key | `access-contract.ts` |
-| `deviceData` | 占用空间、工具配置备份、运行日志 | `device-data-contract.ts` |
+| `deviceData` | 占用空间、工具配置备份、迁移到新电脑、运行日志 | `device-data-contract.ts` |
 | `updates` | 软件更新 | `updates-contract.ts` |
 | `avatars` | 头像，见 [13](13-account-adapter.md) | `avatar-contract.ts` |
 | `closeWindow` | 关闭窗口时问一次 | `close-window-contract.ts` |
@@ -18,7 +18,10 @@
 - **API Key 不进界面**：列表只有掩码，复制由主进程直接写剪贴板。删除和经典界面用同一段代码（`account-key-revoke.ts`）。正被本机工具用着的不许删，会说出是哪个工具；经典界面是删完马上换一把新的，这里没有换新这一步。
 - **恢复备份**和经典界面用同一段代码（`account-backup-restore.ts`），备份里是别的账号的密钥、或者说不准是谁的，界面要先提醒用量会计入别处，带上 `acceptOtherOwner` 主进程才还原。
 - 开源许可读的是安装包 `resources` 里的 `THIRD-PARTY-NOTICES.txt`，位置写死在主进程，界面不带参数。没打包时没有这份文件，显示读取失败。
-- 还没接的不出入口：把数据导出或从别的电脑搬来、用户协议正文、停用 API Key。
+- **迁移到新电脑**在「数据隐私」里。导出默认只选设置，也可勾选当前账号的对话正文。导入时选择 0.2.27 或 1.0 导出的 JSON，先看本机哪些设置会变，默认全部保留。工具配置、隐私开关、长期嘱咐、附件、作品、视频分镜和草稿不随文字迁移。
+- 在「导入的对话」查看只读文字副本，切换站点或账号后分别保存。相同标题和正文的副本只存一份。每次最多导出 200 段，导入的副本合计也最多 200 段。文件上限 64 MB。
+- 主进程只接收选项和本次预览编号。确认后先准备对话和主题，最后原子替换 `settings.json`，同时启用新记录和选中的设置。没有生效标记的记录不显示、不导出。
+- 还没接的不出入口：用户协议正文、停用 API Key。
 
 ## 关闭窗口时问一次
 

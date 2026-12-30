@@ -113,9 +113,26 @@ describe('group chat on top of the hosted chats', () => {
     if (event?.type !== 'failed') throw new Error('missing failure')
     expect(event.hasProgress).toBe(false)
     expect(event).not.toHaveProperty('sendUnconfirmed')
-    expect(event.failure.customerMessage).toContain('这个模型暂时用不了，换一个模型试试')
-    expect(event.failure.customerMessage.includes('扣费')).toBe(requestSent !== false)
+    expect(event.failure.customerMessage).toBe('这个模型暂时用不了，换一个模型试试')
+    expect(event.mayHaveCharged).toBe(requestSent === false ? undefined : true)
     expect(chats.turns).toHaveLength(1)
+  })
+
+  it.each([false, true, undefined])('says the same about a lost connection and a stop before the first word: %s', async (requestSent) => {
+    const { chats, send, events, port, target } = await setUp({ requestSent })
+    await send()
+    chats.turns[0].fail(failure('NETWORK_ERROR'))
+    expect(events.at(-1)).toMatchObject({ type: 'failed', hasProgress: false })
+    expect('mayHaveCharged' in (events.at(-1) ?? {})).toBe(requestSent !== false)
+    await send()
+    await port.stop(target)
+    expect(events.at(-1)).toMatchObject({ type: 'stopped', hasProgress: false })
+    expect('mayHaveCharged' in (events.at(-1) ?? {})).toBe(requestSent !== false)
+    await send()
+    chats.turns[2].text('写到一半')
+    chats.turns[2].fail(failure('NETWORK_ERROR'))
+    expect(events.at(-1)).toMatchObject({ type: 'failed', hasProgress: true })
+    expect(events.at(-1)).not.toHaveProperty('mayHaveCharged')
   })
 
   it.each(['INSUFFICIENT_BALANCE', 'PROVIDER_UNAVAILABLE'] as const)('keeps a genuine %s distinct from a model failure', async (code) => {

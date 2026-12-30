@@ -66,6 +66,7 @@ const {
   formatSha256Manifest,
   hashArtifactFiles,
   parseDesignatedRequirement,
+  parseDeveloperIdRequirement,
   parseLatestMacMetadata,
   parseZipEntryListing,
   resolveFrameworkFuseBinary,
@@ -425,6 +426,8 @@ function inspectableZipCommandRunner(sourceApp, certificate, infoPlist, {
   helperEntitlements = [...SELF_SIGNED_ENTITLEMENT_KEYS],
   teamIdentifier = 'not set',
   helperTeamIdentifier = teamIdentifier,
+  architecture = 'arm64',
+  requirement = null,
   unsignedFile = null,
   verifiedFiles = [],
 } = {}) {
@@ -442,7 +445,7 @@ function inspectableZipCommandRunner(sourceApp, certificate, infoPlist, {
       if (target.endsWith('entitlements.plist')) return { stdout: JSON.stringify(parseEntitlementsSnapshot(target)) }
       return { stdout: JSON.stringify(infoPlist) }
     }
-    if (command === '/usr/bin/lipo') return { stdout: 'arm64\n' }
+    if (command === '/usr/bin/lipo') return { stdout: `${architecture}\n` }
     if (command === '/usr/bin/codesign' && args[0] === '--verify' && args.includes('-R')) {
       assert.equal(args[args.indexOf('-R') + 1], `=certificate leaf = H"${certificateSha1}"`)
       const name = path.basename(args.at(-1))
@@ -468,7 +471,7 @@ function inspectableZipCommandRunner(sourceApp, certificate, infoPlist, {
     }
     if (command === '/usr/bin/codesign' && args.includes('-r-')) {
       return {
-        stdout: `designated => identifier "com.xingmang.ai.manager" and certificate root = H"${certificateSha1}"\n`,
+        stdout: requirement ?? `designated => identifier "com.xingmang.ai.manager" and certificate root = H"${certificateSha1}"\n`,
         stderr: 'Executable=/tmp/Fixture.app/Contents/MacOS/Fixture\n',
       }
     }
@@ -1234,6 +1237,10 @@ function inspectableDmgCommandRunner(sourceApp, certificate, infoPlist, options 
     if (command === '/usr/bin/hdiutil' && args[0] === 'detach') {
       calls.push(args)
       if (options.detachFails) throw new Error('resource temporarily unavailable')
+      if (options.alreadyGone) {
+        options.alreadyGone(args[1])
+        throw new Error('Command failed: /usr/bin/hdiutil detach\nhdiutil: detach failed - No such file or directory\n')
+      }
       if (runner.detached().length <= (options.busyDetaches || 0)) {
         throw new Error('Command failed: /usr/bin/hdiutil detach\nhdiutil: couldn\'t unmount "disk9" - Resource busy\n')
       }
@@ -1552,6 +1559,98 @@ test('keeps only hdiutil mount points that live under the random mount root', (t
   ].join('\n'), mountRoot), [path.join(realRoot, 'dmg.Ab12Cd')])
 })
 
+const developerIdTeam = 'TESTTEAM01'
+
+// What codesign itself writes for a Developer ID Application identity.
+function developerIdRequirement(team = developerIdTeam) {
+  return 'designated => identifier "com.xingmang.ai.manager" and anchor apple generic'
+    + ' and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */'
+    + ` and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = ${team}\n`
+}
+
+function inspectDeveloperIdPackage(kind, fixture, runnerOptions = {}, expected = {}) {
+  const create = kind === 'DMG' ? inspectableDmgCommandRunner : inspectableZipCommandRunner
+  const commandRunner = create(fixture.sourceApp, fixture.certificate, fixture.infoPlist, {
+    teamIdentifier: developerIdTeam,
+    entitlements: [...BASE_ENTITLEMENT_KEYS],
+    helperEntitlements: [...BASE_ENTITLEMENT_KEYS],
+    requirement: developerIdRequirement(),
+    ...runnerOptions,
+  })
+  const verify = kind === 'DMG' ? verifyDmgApplication : verifyZipApplication
+  return verify(kind === 'DMG' ? dmgPathFor(fixture) : fixture.zipPath, 'arm64', {
+    developerId: {
+      identitySha1: crypto.createHash('sha1').update(fixture.certificate).digest('hex').toUpperCase(),
+      teamIdentifier: developerIdTeam,
+      ...expected,
+    },
+    expectedVersion: '1.2.3',
+    codexhostManifest: fixture.codexhostManifest,
+    commandRunner,
+  })
+}
+
+test('inspects Developer ID packages against the team and certificate that signed them', async (t) => {
+  const fixture = await createInspectableZipFixture(t)
+  for (const kind of ['ZIP', 'DMG']) {
+    const result = await inspectDeveloperIdPackage(kind, fixture)
+    assert.equal(result.teamIdentifier, developerIdTeam)
+    assert.deepEqual(result.entitlementKeys, [...BASE_ENTITLEMENT_KEYS])
+    assert.equal(result.designatedRequirement, developerIdRequirement().trim())
+  }
+})
+
+test('refuses a Developer ID package that is signed and notarized but not built the way it must be', async (t) => {
+  const fixture = await createInspectableZipFixture(t)
+  const loose = [...BASE_ENTITLEMENT_KEYS, LIBRARY_VALIDATION_EXCEPTION_KEY]
+  for (const kind of ['ZIP', 'DMG']) {
+    for (const [runnerOptions, reason] of [
+      [{ entitlements: loose }, /主可执行文件 的 entitlements/],
+      [{ helperEntitlements: loose }, /helper .* 的 entitlements/],
+      [{ entitlements: null }, /没有任何 entitlements/],
+      [{ flags: '0x0(none)' }, /未启用强化运行时/],
+      [{ helperFlags: '0x0(none)' }, /未启用强化运行时/],
+      [{ architecture: 'x86_64' }, /arm64 单一架构/],
+      [{ architecture: 'x86_64 arm64' }, /arm64 单一架构/],
+      [{ teamIdentifier: 'not set', entitlements: loose, helperEntitlements: loose }, /预期的 Developer ID 团队/],
+      [{ teamIdentifier: 'WRONGTEAM0' }, /预期的 Developer ID 团队/],
+      [{ helperTeamIdentifier: 'WRONGTEAM0' }, /team identifier 与主可执行文件不一致/],
+      [{ requirement: null }, /指定要求/],
+      [{ requirement: developerIdRequirement('WRONGTEAM0') }, /指定要求/],
+    ]) {
+      await assert.rejects(() => inspectDeveloperIdPackage(kind, fixture, runnerOptions), reason, `${kind} ${JSON.stringify(runnerOptions)}`)
+    }
+    await assert.rejects(() => inspectDeveloperIdPackage(kind, fixture, {}, { identitySha1: 'A'.repeat(40) }), /Developer ID 证书不匹配/)
+  }
+})
+
+test('refuses a Developer ID package that could run as a bare Node runtime', async (t) => {
+  const fuseStates = hardenedFuseStates()
+  fuseStates[0] = fuseStates[0] === 48 ? 49 : 48
+  const fixture = await createInspectableZipFixture(t, { fuseStates })
+  for (const kind of ['ZIP', 'DMG']) await assert.rejects(() => inspectDeveloperIdPackage(kind, fixture), /fuse/i)
+})
+
+test('accepts the standard Developer ID requirement in any clause order and nothing looser', () => {
+  const standard = developerIdRequirement()
+  for (const text of [
+    standard,
+    standard.replace(developerIdTeam, `"${developerIdTeam}"`),
+    standard.replaceAll('/* exists */', 'exists'),
+    'designated => anchor apple generic and identifier "com.xingmang.ai.manager" and certificate leaf[subject.OU] = TESTTEAM01'
+      + ' and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */',
+  ]) assert.equal(parseDeveloperIdRequirement(text, developerIdTeam).designatedRequirement, text.trim())
+  for (const text of [
+    '',
+    'designated => cdhash H"0123456789012345678901234567890123456789"',
+    standard.replace(' and anchor apple generic', ''),
+    standard.replace('manager"', 'other"'),
+    standard.trim() + ' and cdhash H"0123456789012345678901234567890123456789"',
+    standard.trim() + ' or anchor apple generic',
+    standard.replace('6.1.13', '6.1.14'),
+  ]) assert.throws(() => parseDeveloperIdRequirement(text, developerIdTeam), /指定要求/, text)
+})
+
 test('mounts a DMG read-only, runs the packaged inspection, and detaches it', async (t) => {
   const fixture = await createInspectableZipFixture(t)
   const certificateSha256 = crypto.createHash('sha256').update(fixture.certificate).digest('hex')
@@ -1640,6 +1739,41 @@ test('reports a DMG that stays mounted after a successful inspection', async (t)
     commandRunner,
     wait: () => assert.fail('only a busy image is worth waiting for'),
   }), /DMG 卸载失败.*需人工清理/)
+})
+
+test('takes a volume that is already gone as detached, but not one that is still mounted', async (t) => {
+  const fixture = await createInspectableZipFixture(t)
+  const certificateSha256 = crypto.createHash('sha256').update(fixture.certificate).digest('hex')
+  const verifyWith = (alreadyGone) => {
+    const commandRunner = inspectableDmgCommandRunner(fixture.sourceApp, fixture.certificate, fixture.infoPlist, { alreadyGone })
+    t.after(() => commandRunner.cleanup())
+    return {
+      commandRunner,
+      verified: verifyDmgApplication(dmgPathFor(fixture), 'arm64', {
+        expectedCertificateSha256: certificateSha256,
+        expectedVersion: '1.2.3',
+        codexhostManifest: fixture.codexhostManifest,
+        commandRunner,
+        wait: () => assert.fail('nothing is left to wait for'),
+      }),
+    }
+  }
+
+  const gone = verifyWith((mountPoint) => fs.rmSync(mountPoint, { recursive: true, force: true }))
+  assert.equal((await gone.verified).architecture, 'arm64')
+  assert.equal(gone.commandRunner.detached().length, 1)
+
+  // A volume still mounted is another device than the folder it hangs under.
+  const { lstatSync } = fs
+  t.after(() => { fs.lstatSync = lstatSync })
+  const mounted = verifyWith((mountPoint) => {
+    fs.lstatSync = (target, ...rest) => {
+      const stat = lstatSync(target, ...rest)
+      if (target === mountPoint) stat.dev += 1
+      return stat
+    }
+  })
+  await assert.rejects(() => mounted.verified, /DMG 卸载失败.*No such file or directory/s)
 })
 
 test('waits for an image that something else still holds, and still fails when it is never let go', async (t) => {

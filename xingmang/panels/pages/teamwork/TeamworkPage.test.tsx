@@ -77,6 +77,45 @@ describe('teamwork page', () => {
     expect(html).not.toMatch(/<strong|<script|<a |<textarea/)
   })
 
+  it('keeps unsaved results readable and offers to save them without announcing completion', () => {
+    const teamwork = { ...textDelivery(), savePending: true }
+    const props = { tab: 'result' as const, onRetrySave: doNothing, onCopyResult: doNothing }
+    const html = render(teamwork, props)
+    expect(html).toContain('重新保存')
+    expect(html).toContain('磁盘空间')
+    expect(html).toMatch(/退出.*丢失/)
+    expect(html).toContain('最终文案\n\n第二段')
+    expect(html).toContain('复制原文')
+    expect(html).not.toMatch(/文案已备好|设为 Bot/)
+  })
+
+  it('leaves approvals and the composer available without promising a handoff during a failed save', () => {
+    const pending = { ...teamworkSamples.running, requests: [commandRequest], savePending: true }
+    const html = render(pending, { onRetrySave: doNothing })
+    expect(html).toContain('允许一次')
+    expect(html).toContain('data-testid="composer"')
+    expect(html).toContain('保存后会继续分派尚未发出的任务')
+    expect(html).toContain('3 项任务进行中')
+    const waiting = render({ ...textDelivery(), phase: 'running', savePending: true }, { selectedTaskId: 'final' })
+    expect(waiting).toContain('最终文案')
+    expect(waiting).not.toMatch(/正在交接结果|正在分配任务|由其他 AI 检查/)
+    const interrupted = render({ ...teamworkSamples.interrupted, requests: [], savePending: true }, { selectedTaskId: 'prices' })
+    expect(interrupted).not.toContain('更换 AI')
+  })
+
+  it('does not resume stopped work or restart planning while a save is pending', () => {
+    const stopped = render({ ...teamworkSamples.stopped, savePending: true }, { onRetrySave: doNothing })
+    expect(stopped).toContain('已停止')
+    expect(stopped).toContain('重新保存')
+    expect(stopped).not.toMatch(/继续分派|继续<\/button>/)
+    for (const sample of [teamworkSamples.planned, teamworkSamples.planFailed]) {
+      const html = render({ ...sample, savePending: true }, { onRetrySave: doNothing })
+      expect(html).toMatch(/<fieldset[^>]*disabled=""/)
+      expect(html).toContain('重新保存')
+      expect(html).not.toContain('继续分派')
+    }
+  })
+
   it('opens the completed step text while other steps are still running and copies it verbatim', () => {
     const resultText = '  第一行\n\n  <img src=x onerror=alert(1)>\n| 时间 | 项目 |\n| --- | --- |\n| 周一 | 写作 |\n'
     const copy = vi.fn()

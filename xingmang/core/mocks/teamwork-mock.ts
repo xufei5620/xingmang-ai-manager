@@ -2,6 +2,7 @@
 import { uiErr, uiOk, type UiAccountLease, type UiResult } from '../common'
 import type {
   TeamworkFollowUpDraft,
+  TeamworkStartDraft,
   TeamworkUiService,
   TeamworkErrorCode,
   TeamworkEvent,
@@ -48,6 +49,7 @@ export function createMockTeamworkService(options: MockTeamworkOptions): Teamwor
   const listeners = new Set<(event: TeamworkEvent) => void>()
   const teams = new Map<string, TeamworkSnapshot>()
   const drafts = new Map<string, Map<string, TeamworkFollowUpDraft>>()
+  const startDrafts = new Map<string, TeamworkStartDraft>()
 
   function change(teamworkId: string, next: Partial<TeamworkSnapshot>): UiResult<TeamworkSnapshot, TeamworkErrorCode> {
     const lease = options.getLease()
@@ -65,6 +67,19 @@ export function createMockTeamworkService(options: MockTeamworkOptions): Teamwor
   }
 
   return {
+    async readStartDraft() {
+      const lease = options.getLease()
+      if (!lease) return uiErr('UNAUTHENTICATED', '请先登录。')
+      return uiOk(startDrafts.get(`${lease.siteId}-${lease.userId}`) ?? null)
+    },
+    async saveStartDraft({ folderId, ...draft }) {
+      const lease = options.getLease()
+      if (!lease) return uiErr('UNAUTHENTICATED', '请先登录。')
+      const owner = `${lease.siteId}-${lease.userId}`
+      if (draft.text) startDrafts.set(owner, { ...draft, folder: folderId === null ? null : { folderId, name: '工作文件夹' } })
+      else startDrafts.delete(owner)
+      return uiOk(null)
+    },
     async listFollowUpDrafts() {
       const lease = options.getLease()
       if (!lease) return uiErr('UNAUTHENTICATED', '请先登录。')

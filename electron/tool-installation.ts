@@ -25,7 +25,12 @@ import {
   resolveDarwinGrokCanonicalSelection,
   stageDarwinGrokCanonicalSelection,
 } from './macos-grok'
-import { resolveNpmHomeDirectory, resolveUserNpmrcPath } from './npm-user-prefix'
+import {
+  npmPrefixGlobalRoot,
+  resolveNpmHomeDirectory,
+  resolveUserNpmrcPath,
+  resolveWindowsNpmInstallPrefix,
+} from './npm-user-prefix'
 import { sameLocalPathIdentity } from './path-identity'
 import { localPathPresentSync } from './safe-local-data'
 import { stageVerifiedNativeCli } from './trusted-native-cli'
@@ -553,13 +558,27 @@ export async function resolveNpmGlobalRoot(
   platform: NodeJS.Platform = process.platform,
   /** 排在 PATH 最前的目录：跑这份 npm 的 node 从这里找（第三十四批 A）。 */
   additionalPaths: readonly string[] = [],
+  windowsExecutionMode: WindowsCliExecutionMode = 'trusted-only',
 ): Promise<string | null> {
   if (!npmExecutable) return null
   const env = commandEnvironment(envInput, additionalPaths)
   if (platform === 'win32') {
-    // Running `npm root --global` from an elevated Electron process executes
-    // npm-cli.js with administrator rights. The Windows global root is beside
-    // the npm shim; package discovery also checks APPDATA and explicit prefixes.
+    if (windowsExecutionMode === 'same-user') {
+      const prefix = await resolveWindowsNpmInstallPrefix(npmExecutable, {
+        env,
+        async resolveNodeDirectory() {
+          // npm defaults to the directory of process.execPath. Match the
+          // runner's sibling-first selection without spawning a registry probe.
+          const directory = path.win32.dirname(npmExecutable)
+          if (path.win32.extname(npmExecutable).toLowerCase() === '.exe'
+            || isFile(path.win32.join(directory, 'node.exe'))) return directory
+          const node = await findExecutable('node', { env, windowsNodeInstallPaths: [] })
+          return node ? path.win32.dirname(node) : null
+        },
+      })
+      return prefix ? npmPrefixGlobalRoot(prefix, platform) : null
+    }
+    // Never run npm or let a user-controlled npmrc select an elevated target.
     return path.win32.join(path.win32.dirname(npmExecutable), 'node_modules')
   }
   return queryNpmRoot(npmExecutable, env)
@@ -578,6 +597,7 @@ export interface NpmGlobalRootLookup {
 export interface NpmGlobalRootLookupOptions {
   queryNpmRoot?: ResolveCliInstallationOptions['queryNpmRoot']
   platform?: NodeJS.Platform
+  windowsExecutionMode?: WindowsCliExecutionMode
   /** 判断「还是不是上次那份 npm」的依据；读不出（null）就照旧现问，也不记。 */
   readIdentity?: (npmExecutable: string, env: NodeJS.ProcessEnv) => Promise<string | null>
 }
@@ -623,7 +643,7 @@ export function createNpmGlobalRootLookup(options: NpmGlobalRootLookupOptions = 
   ): Promise<string | null> {
     // Windows 本来就不跑 npm，没有可省的。
     if (!npmExecutable || platform === 'win32') {
-      return resolveNpmGlobalRoot(npmExecutable, envInput, queryNpmRoot, platform, additionalPaths)
+      return resolveNpmGlobalRoot(npmExecutable, envInput, queryNpmRoot, platform, additionalPaths, options.windowsExecutionMode)
     }
     const env = commandEnvironment(envInput, additionalPaths)
     const identity = await readIdentity(npmExecutable, env)

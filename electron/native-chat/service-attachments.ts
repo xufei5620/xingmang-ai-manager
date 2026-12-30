@@ -2,16 +2,18 @@ import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { CHAT_ATTACHMENT_LIMITS, prepareChatImage, type ChatImageCodec } from '../ai-chat-attachments'
 import { inspectAiImage } from '../ai-asset-store'
+import { describeDroppedFile } from '../dropped-files'
 import { attachmentName, describePickedPicture, describeRefusedFiles, namePicture, type RefusedFile } from '../picked-file'
 import type {
-  ChatAttachmentCompatibilityWarning, ChatAttachmentLimits, ChatDomainService, ChatMessageAttachmentInput, ChatModelOption,
+  ChatAttachmentCompatibilityWarning, ChatAttachmentLimits, ChatDomainService, ChatDroppedFile, ChatMessageAttachmentInput, ChatModelOption,
 } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { ResolvedNativeChatAttachment } from './attachments'
 import { checkFields, failure, reject, sameOwner, ServiceFault, validId, type ChatScope } from './service-scope'
 
 // The renderer only learns a number, a name and a size. Paths and contents
-// come from the system dialog or the clipboard and stay in this process. They
+// come from the system dialog or the clipboard and stay in this process, except
+// for files dropped on the page: those arrive as bytes, never as a path. They
 // are held in memory: a draft that outlives the app has to be given its files again.
 
 export interface NativeChatAttachmentHost {
@@ -39,6 +41,15 @@ const noLimits: ChatAttachmentLimits = Object.freeze({
   maxCount: 0, maxSingleFileBytes: 0, maxTotalBytes: 0, allowedKinds: Object.freeze([]),
 })
 const maximumHeld = 64 * megabyte
+
+/** One file to add, wherever the customer took it from. */
+interface Picked {
+  readonly name: string
+  /** Lower case, with its dot. */
+  readonly extension: string
+  inspect(): Promise<{ readonly size: number; readonly head: Buffer }>
+  read(): Promise<Buffer>
+}
 
 interface Held {
   readonly lease: UiAccountLease
@@ -118,11 +129,26 @@ export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatA
     return [...value]
   }
 
-  async function read(filePath: string, name: string): Promise<ResolvedNativeChatAttachment> {
-    const { inspectFile, readLocalFile, codec } = host ?? reject('UNSUPPORTED')
+  function onDisk(filePath: string, { inspectFile, readLocalFile }: NativeChatAttachmentHost): Picked {
+    return {
+      name: attachmentName(filePath), extension: path.extname(filePath).toLowerCase(),
+      inspect: () => inspectFile(filePath, headBytes),
+      read: () => readLocalFile(filePath, limits.maxSingleFileBytes),
+    }
+  }
+
+  function dropped(file: ChatDroppedFile): Picked {
+    const { name, extension, size: fileSize, head, bytes } = describeDroppedFile(file)
+    return {
+      name, extension,
+      inspect: async () => ({ size: fileSize, head }),
+      read: async () => bytes ?? Promise.reject(new Error('not read by the page')),
+    }
+  }
+
+  async function read({ name, extension, ...file }: Picked, codec: ChatImageCodec): Promise<ResolvedNativeChatAttachment> {
     const unreadable = (): never => reject('UNSUPPORTED', describePickedPicture('unreadable', name, limits.maxSingleFileBytes))
-    const { size: fileSize, head } = await inspectFile(filePath, headBytes).catch(unreadable)
-    const extension = path.extname(filePath).toLowerCase()
+    const { size: fileSize, head } = await file.inspect().catch(unreadable)
     const claimsPicture = pictureExtensions.has(extension)
     if (fileSize === 0) reject('UNSUPPORTED', describePickedPicture('empty', name, limits.maxSingleFileBytes))
     const kind = inspectPictureHead(head, extension)
@@ -133,7 +159,7 @@ export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatA
         ? describePickedPicture('too-large', name, limits.maxSingleFileBytes)
         : `“${name}”超过 ${limits.maxSingleFileBytes / megabyte} MB。请将文件放入工作文件夹，再让 AI 读取。`)
     }
-    const bytes = await readLocalFile(filePath, limits.maxSingleFileBytes).catch(unreadable)
+    const bytes = await file.read().catch(unreadable)
     const picture = withoutTrailer(bytes)
     if (isImage(picture)) return readImage(picture, codec, name)
     if (claimsPicture) reject('UNSUPPORTED', `“${name}”不完整或已损坏，请重新保存或更换图片。`)
@@ -160,12 +186,12 @@ export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatA
   const methods: Pick<ChatDomainService, 'selectAttachments' | 'removeAttachment'> = {
     selectAttachments(input = {}) {
       return scope.scoped(async lease => {
-        checkFields(input, ['source', 'conversationId', 'providerId', 'modelId', 'existingAttachmentIds', 'allowedKinds', 'items'])
+        checkFields(input, ['source', 'conversationId', 'providerId', 'modelId', 'existingAttachmentIds', 'allowedKinds', 'items', 'files'])
         const { source = 'dialog', allowedKinds = limits.allowedKinds } = input
         if (!Array.isArray(allowedKinds)) reject('INVALID_INPUT')
         const kinds = limits.allowedKinds.filter(kind => allowedKinds.includes(kind))
-        // The renderer never names a file, so there is nothing to do for `items` and `drop`.
-        if (!host || !kinds.length || input.items?.length || (source !== 'dialog' && source !== 'paste')) reject('UNSUPPORTED')
+        // The renderer never names a file on this computer, so there is nothing to do for `items`.
+        if (!host || !kinds.length || input.items?.length || (source === 'drop') !== (input.files !== undefined)) reject('UNSUPPORTED')
         const existing = parseIds(input.existingAttachmentIds).map(id => find(lease, id)).filter(item => item !== undefined)
         const remaining = limits.maxCount - existing.length
         const full = `每条消息最多添加 ${limits.maxCount} 个附件。`
@@ -176,21 +202,22 @@ export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatA
         scope.check(lease)
         if (picture?.length) added.push(hold(lease, '截图', readImage(picture, host.codec)))
         else {
-          const files = source === 'paste' ? await host.readClipboardFiles() : await host.pickFiles(kinds)
+          const files = input.files?.map(dropped)
+            ?? [...new Set(source === 'paste' ? await host.readClipboardFiles() : await host.pickFiles(kinds))].map(filePath => onDisk(filePath, host))
           scope.check(lease)
           if (files.length > remaining) reject('ATTACHMENT_LIMIT_EXCEEDED', full)
           // The good files are added and the bad ones named. Only when none is good does the whole thing fail.
           let firstFault: ServiceFault | null = null
-          for (const filePath of new Set(files)) {
-            const name = attachmentName(filePath)
+          for (const file of files) {
+            const { name } = file
             try {
-              const content = await read(filePath, name)
+              const content = await read(file, host.codec)
               if (!kinds.some(kind => kind === content.kind)) reject('UNSUPPORTED', `暂不支持添加“${name}”。`)
               added.push(hold(lease, name, content))
             } catch (error) {
               if (!(error instanceof ServiceFault)) throw error
               firstFault ??= error
-              refused.push({ name, reason: error.detail.customerMessage, picture: pictureExtensions.has(path.extname(filePath).toLowerCase()) })
+              refused.push({ name, reason: error.detail.customerMessage, picture: pictureExtensions.has(file.extension) })
             }
             scope.check(lease)
           }
@@ -222,6 +249,7 @@ export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatA
 
   return {
     methods,
+    hasPendingAttachments: () => held.size > 0,
     limits: () => host ? limits : noLimits,
     parseIds,
     /** What goes out with a message. The renderer's own idea of names and sizes is not used. */

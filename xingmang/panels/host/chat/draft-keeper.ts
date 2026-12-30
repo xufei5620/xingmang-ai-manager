@@ -1,6 +1,6 @@
 import type { ChatDomainService, ChatDraft, ChatDraftsSnapshot } from '../../../core/index'
 import type { ChatSessionState, OpenConversation } from './chat-session'
-import { joinExtras, noExtras, sameExtras, toExtras, type DraftExtras } from './draft-extras'
+import { joinExtras, needsImageConfirmation, noExtras, sameExtras, toExtras, type DraftExtras } from './draft-extras'
 
 type Words = Omit<ChatDraft, 'conversationId'> & { readonly homeFolderId?: string }
 type SplitDrafts = (source: OpenConversation, target: OpenConversation) => { left: OpenConversation; next: OpenConversation }
@@ -35,8 +35,8 @@ export interface DraftKeeperOptions {
   notify(text: string): void
   /** 上次没发出去的字读回来了，填回输入框。 */
   onRestore(drafts: ReadonlyArray<ChatDraft>, folder: ChatDraftsSnapshot['homeFolder']): void
-  /** 文字和选择的名称是否还没确认写入，或删空还没确认。 */
-  onRiskChange(atRisk: boolean): void
+  /** `atRisk`：写不进去、没地方写的，现在走就没了。`saving`：交给主程序了、还没回话，或删空还没确认，走的时候会等它写完。 */
+  onRiskChange(risk: { readonly atRisk: boolean; readonly saving: boolean }): void
 }
 
 const tooLongMessage = '这段文字太长，退出账号或关闭星芒后不会保留'
@@ -105,10 +105,26 @@ export function outgoingExtrasOf({ outgoing, outgoingAttachments = [], outgoingS
   return [...outgoingMissing, ...toExtras(outgoingAttachments, outgoingSkills)]
 }
 
+/** 部分补回时仍按原位置各记一个名字。同名不能去重，已确认的图片记新名字。 */
+function composerExtrasOf({ draftSlots, missing = noExtras, attachments, skills }: OpenConversation): DraftExtras {
+  if (!draftSlots) return joinExtras(missing, toExtras(attachments, skills))
+  const ordered = draftSlots.map(slot => slot.file ? toExtras([slot.file], [])[0] : slot.extra)
+  // 等客户指认的图片仍用原来的占位，不能同时把候选图也记成下一次必选的附件。
+  let pending = draftSlots.filter(needsImageConfirmation).length
+  const added = attachments.filter(file => {
+    if (draftSlots.some(slot => slot.file === file)) return false
+    if (file.kind !== 'image' || !pending) return true
+    pending -= 1
+    return false
+  })
+  const others = missing.filter(extra => !draftSlots.some(slot => slot.extra === extra))
+  return [...ordered, ...joinExtras(others, toExtras(added, skills))]
+}
+
 /** 说不准发没发出去的那一句单独记，下次打开先对一遍记录。占用挡下的那句另存，其他没发出的字放回输入框。 */
 function wordsOf(view: OpenConversation): Words {
-  const { text, attachments, skills, missing = noExtras, outgoing, outgoingRepeats, forkDraft, choice, retryChoice, heldQuestions } = view
-  const extras = joinExtras(missing, toExtras(attachments, skills))
+  const { text, outgoing, outgoingRepeats, forkDraft, choice, retryChoice, heldQuestions } = view
+  const extras = composerExtrasOf(view)
   const held = heldQuestions?.length ? { heldQuestions } : {}
   const forkDraftChoice = forkDraft && text.trim() ? choice : undefined
   const typed = { ...toWords(text, extras), ...held, ...(outgoing && forkDraftChoice && { forkDraftChoice }) }
@@ -176,7 +192,8 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
   const handedSelections = new WeakSet<NonNullable<OpenConversation['outgoing']>>()
 
   function reportRisk() {
-    onRiskChange(!!moving || [...handed.values()].some(({ pending, lost }) => pending || lost))
+    const all = [...handed.values()]
+    onRiskChange({ atRisk: !!moving || all.some(({ lost }) => lost), saving: all.some(({ pending }) => pending) })
   }
 
   async function hand(id: string | null, words: Words, transfer?: typeof moving): Promise<void> {
@@ -250,7 +267,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
   function follow() {
     const state = getState()
     const boxes: ReadonlyArray<readonly [string | null, Words]> = [[null, homeWordsOf(state, !!kept?.supportsFolder)], ...Object.entries(state.conversations).map(([id, view]) => [id, wordsOf(view)] as const)]
-    if (!kept) return onRiskChange(boxes.some(([, words]) => !isEmpty(words)))
+    if (!kept) return onRiskChange({ atRisk: boxes.some(([, words]) => !isEmpty(words)), saving: false })
     for (const [id, words] of boxes) {
       const outgoing = id === null ? undefined : state.conversations[id]?.outgoing
       const selected = outgoing?.retrySlots && !handedSelections.has(outgoing)

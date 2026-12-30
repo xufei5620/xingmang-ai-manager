@@ -3,6 +3,7 @@ import { createAccountStartupGate } from '../account-startup-gate'
 import { NewApiLoginRejectedError, NewApiNetworkError, NewApiTwoFactorRequiredError, twoFactorInvalidCodeMessage } from '../new-api-client'
 import { networkFailureMessages, proxyAuthRequiredMessage } from '../network-failure'
 import { accountRealms, RealmAccountError } from '../realm-account'
+import { unsavedWorks } from '../quit-blocking-tasks'
 import { createUiAccountHost, type UiAccountHostOptions } from './ui-account'
 
 const savedId = '8'.repeat(64)
@@ -66,6 +67,7 @@ describe('1.0 account host', () => {
       { label: '邮件汇报', count: 1, mayCost: false },
       { label: '安装', count: 2, mayCost: false, keepsRunning: 2 },
       { label: '画布', count: 1, mayCost: false, unsaved: true as const },
+      unsavedWorks(3, 1),
       { label: '消息', count: 1, mayCost: true, message: 'maybe-sent' as const },
       { label: 'Bot', count: 0, mayCost: true },
     ]
@@ -75,11 +77,28 @@ describe('1.0 account host', () => {
       { label: '多 AI 分工', count: 2, mayCost: true },
       { label: '邮件汇报', count: 1, mayCost: false },
       { label: '安装', count: 2, mayCost: false, keepsRunning: 2 },
+      { label: '生成好的作品', count: 3, mayCost: false, unsaved: true, keepsRunning: 1 },
     ])
     work.length = 0
     expect(await host.service.getSession()).toMatchObject({ ok: true, data: { runningWork: [] } })
     expect(order).toEqual([])
     host.dispose()
+  })
+
+  it('includes live Bot work but never unsent messages or work from a signed-out session', async () => {
+    const bot = { label: 'Bot', count: 1, mayCost: true }
+    const moving = { label: '文件整理', count: 2, mayCost: false }
+    const activeWork = vi.fn(() => [bot, moving, { label: '消息', count: 1, mayCost: false, message: 'unsent' as const }])
+    const { host } = createFixture(undefined, false, 'api-account', activeWork)
+    try {
+      const result = await host.service.getSession()
+      expect(result.ok && result.data.runningWork).toEqual([bot, moving])
+      expect(await host.service.logout()).toMatchObject({ ok: true })
+      const signedOut = await host.service.getSession()
+      expect(signedOut).toMatchObject({ ok: true, data: { authenticated: false } })
+      expect(signedOut).not.toHaveProperty('data.runningWork')
+      expect(activeWork).toHaveBeenCalledOnce()
+    } finally { host.dispose() }
   })
 
   describe.each(['xm-account', 'api-account'] as const)('%s login failures', (realmId) => {

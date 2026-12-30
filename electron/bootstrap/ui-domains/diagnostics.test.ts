@@ -746,6 +746,11 @@ describe('diagnostic and support output privacy', () => {
     '重置密码，账号：abc@qq.com',
     '我的账号 abc@qq.com 忘记密码',
     '修改密码 abc@qq.com',
+    '忘记登录密码 abc@qq.com',
+    '忘记密码：账号 abc@qq.com',
+    '重置密钥 abc@qq.com',
+    '忘记密码！abc@qq.com',
+    '忘记密码~ abc@qq.com',
     '忘记密码~',
   ])('copies a short password request in support messages: %s', async (text) => {
     const fixture = createFixture()
@@ -780,7 +785,8 @@ describe('diagnostic and support output privacy', () => {
       const copy = (text: string) => fixture.service.copySupportMessage({ topic: 'problem', text, reportId, screenshotId: shot.data.screenshotId })
       const write = vi.mocked(fixture.support.copy)
       write.mockClear()
-      for (const text of ['登录验证码：示例内容', '关于短信验证码：示例内容', '授权码：示例内容', 'token=fixtureMarker', '问题描述：192.168.1.2']) {
+      for (const text of ['登录验证码：示例内容', '关于短信验证码：示例内容', '授权码：示例内容', 'token=fixtureMarker', '问题描述：192.168.1.2',
+        'C:\\Users\\Alice', '问题描述：C:\\Users\\Alice', '邮箱地址：abc@qq.com', '邮箱验证码：示例内容']) {
         expect(await copy(text)).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED', customerMessage: expect.stringContaining('重新描述') } })
       }
       expect(write).not.toHaveBeenCalled()
@@ -840,6 +846,24 @@ describe('diagnostic and support output privacy', () => {
     expect(entry.message).toBe('操作失败 error')
   })
 
+  it('keeps status counters and omitted lengths when machine names match their values', async () => {
+    const entry = logEntry('1', { message: '电脑 500', detail: { status: 500, nested: { pending: false, owner: '500' } } })
+    const omitted = { ...chatEntry, message: '文'.repeat(500), detail: null }
+    const fixture = createFixture({ identityNames: ['500', 'false'], readLogs: async () => [entry, omitted] })
+    expect(await fixture.service.listLogs()).toMatchObject({
+      ok: true, data: expect.arrayContaining([expect.objectContaining({
+        message: '电脑 [USER]', detail: 'status: 500\nnested: {"pending":false,"owner":"[USER]"}',
+      })]),
+    })
+    expect(await fixture.service.copyLog({ entryId: omitted.id })).toMatchObject({ ok: true })
+    expect(fixture.support.copy).toHaveBeenCalledWith(expect.stringContaining('[略去 500 字]'))
+    expect(await fixture.service.exportLogs({ entryIds: [entry.id, omitted.id] })).toMatchObject({ ok: true })
+    const output = fs.readFileSync(path.join(fixture.downloads, fs.readdirSync(fixture.downloads)[0]), 'utf8')
+    expect(output).toContain('[略去 500 字]')
+    expect(output).not.toContain(omitted.message)
+    expect(await fixture.service.exportBundle()).toMatchObject({ ok: true })
+  })
+
   it('tells the customer when a required part could not be collected instead of saving silently', async () => {
     const fixture = createFixture({ latestReport: () => { throw new Error('fixture') } })
     expect(await fixture.service.exportBundle()).toMatchObject({ ok: false, error: { code: 'WRITE_FAILED', customerMessage: expect.stringMatching(/未能|未保存/) } })
@@ -855,6 +879,7 @@ describe('diagnostic and support output privacy', () => {
     if (!preview.ok) throw new Error('missing preview')
     for (const reportId of [preview.data.reportId, null]) {
       for (const text of ['关于验证码：点了发送以后界面一直卡住。', '重置密码：收不到验证码', '验证码：点击发送后一直没有反应', 'API Key：点了复制没有反应', '群聊里输入@助手。没有反应',
+        'API Key: 无法新建', 'API Key：无法新建', '验证码：提示已过期', '密钥：额度用完了',
         '验证码：点击发送后没有反应。等了几分钟还是没收到。', '重置密码：一直收不到验证码。请帮忙看看。', 'API Key：点了复制按钮没反应，重试也一样。']) {
         const result = await fixture.service.copySupportMessage({ topic: 'problem', text, reportId, screenshotId: null })
         expect(result.ok).toBe(true)

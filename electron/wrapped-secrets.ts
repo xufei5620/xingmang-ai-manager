@@ -121,6 +121,24 @@ export function decodePercent(value: string): string {
   return value.replace(encodedByte, (bytes) => decodeBytes(hexBytes(bytes.replaceAll('%', ''))))
 }
 
+// Short counters and method names can round-trip through the decoders by
+// chance. This only suppresses the opaque-data heuristic. Explicit secrets,
+// identities and nested encodings must still be inspected below.
+function isShortDiagnosticLabel(run: string, bytes: string): boolean {
+  if (!/^[\x20-\x7e]{5,9}$/.test(bytes)) return false
+  const hasWord = /[a-z0-9]{4}/i.test(bytes)
+  if (/^(?:\d{10}|\d{12})$/.test(run) && run.length === bytes.length * 2) {
+    if (!hasWord) return true
+    // Limit numeric collisions to five-byte repeats and simple counting
+    // sequences. Six-digit codes and arbitrary packed words stay private.
+    return bytes.length === 5 && (/^([A-Z])\1{4}$/.test(bytes)
+      || (/^ ?\d{4,5}$/.test(bytes) && '0123456789'.includes(bytes.trimStart())))
+  }
+  if (bytes.length <= 7 && !hasWord && /^[a-zA-Z][a-z]+(?:[A-Z][a-z]+)?$/.test(run)) return true
+  return /^(?:[A-Za-z][a-z]{2,}(?:[A-Z][a-z]{2,}){1,2}|[a-z]{3,}-[a-z]{3,})$/.test(run)
+    && !/[a-z]{3}|[A-Z]{3}|[\d\s@=\\/]/.test(bytes)
+}
+
 /** 前后可能粘着别的字，所以每种对齐都试。短片段必须整段可读，或者确实带着敏感值。 */
 function hidesPacked(run: string, hideAll: boolean, sensitive: (text: string) => boolean): boolean {
   if (run === 'REDACTED' || run === 'REDACTED_EMAIL' || run === 'TRUNCATED') return false
@@ -129,12 +147,7 @@ function hidesPacked(run: string, hideAll: boolean, sensitive: (text: string) =>
       const whole = complete && piece.length === body.length
       if (piece.length < (whole ? 3 : minimumReadableBytes)) continue
       if (hideAll && piece.length >= minimumOpaqueBytes) return true
-      // A short identifier can round-trip to just a few punctuation marks.
-      // Always inspect the decoded bytes against the actual sensitive values.
-      if (hideAll && whole && piece.length >= minimumReadableBytes) {
-        const label = /^(?:[a-zA-Z][a-z]+(?:[A-Z][a-z]+)?|\d{10})$/.test(run)
-        if (!label || !/^[\x20-\x7e]{5,7}$/.test(piece) || /[a-z0-9]{4}/i.test(piece)) return true
-      }
+      if (hideAll && whole && piece.length >= minimumReadableBytes && !isShortDiagnosticLabel(run, piece)) return true
       if (sensitive(decodeBytes(piece))) return true
     }
     return false
@@ -168,12 +181,19 @@ export interface WrappedSecretOptions {
 
 const privacyMarkers = [redacted, '[已隐去]', '[REDACTED_EMAIL]', '[REDACTED_URL]', '[TRUNCATED]', '[ABSOLUTE_PATH]', '[USER]', '[CODEX_HOME]', '[MEDIA]', '[IP]', '[文件]', '%USERPROFILE%']
 
+const cutMarker = '[TRUNCATED]'
+
 // 启动早期还读不到配置。那时已缩短的字段，等有了配置再看一遍记号前的尾巴。
+// 一段话里可能截过不止一处，每个记号前都看。
 // 只对单个字段做，不能在拼好的报告里跨行匹配。用前缀表避免遇到一长串重复字时反复回读。
 export function redactTruncatedSuffix(value: string, secretForms: readonly string[]): string {
-  const marker = '[TRUNCATED]'
-  if (!value.endsWith(marker)) return value
-  const end = value.length - marker.length
+  const pieces = value.split(cutMarker)
+  const rest = pieces.pop() ?? ''
+  return pieces.map((piece) => redactCutTail(piece + cutMarker, secretForms)).join('') + rest
+}
+
+function redactCutTail(value: string, secretForms: readonly string[]): string {
+  const end = value.length - cutMarker.length
   let longest = 0
   for (const secret of secretForms) {
     const size = Math.min(secret.length, end)
@@ -196,9 +216,9 @@ export function redactTruncatedSuffix(value: string, secretForms: readonly strin
   for (const secret of secretForms) {
     if (secret.length < 2 || secret.length > end) continue
     const window = value.slice(Math.max(0, start - secret.length + 1), Math.min(end, start + secret.length - 1))
-    if (window.includes(secret)) return redacted + marker
+    if (window.includes(secret)) return redacted + cutMarker
   }
-  return value.slice(0, start) + redacted + marker
+  return value.slice(0, start) + redacted + cutMarker
 }
 
 // Long installer output has no fixed sentence delimiter. Keep complete words,
@@ -215,6 +235,12 @@ function diagnosticPrefix(prefix: string): string {
   let end = 0
   while (word.test(prefix)) end = word.lastIndex
   return prefix.slice(0, end).trimEnd()
+}
+
+/** 一层报错只留开头。停在中文、句末或认得出的词后面，认不全的一串整个不要。 */
+export function cutLayerHead(value: string, maximum: number): string {
+  if (value.length <= maximum) return value
+  return cutAtBreak(value, maximum, 'pending-secrets') || diagnosticPrefix(value.slice(0, maximum))
 }
 
 /** 已脱敏的内容优先停在空白处。中文长段落没有空格时也要留出正文，别把记号或代理对切开。 */

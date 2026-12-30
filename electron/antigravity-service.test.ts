@@ -1293,6 +1293,143 @@ describe('createAntigravityService configure', () => {
   })
 })
 
+describe('Antigravity settings across Windows manager restarts', () => {
+  const directories: string[] = []
+  const writtenAt = 1_764_000_000_000
+  const timeFile = 'antigravity-settings-written-at'
+
+  afterEach(() => {
+    for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
+  })
+
+  function dataDirectory(): string {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-agy-time-')))
+    directories.push(directory)
+    return directory
+  }
+
+  function reopen(managerDataDirectory: string, runningWindows: HarnessOptions['runningWindows']) {
+    return harness({
+      files: [windowsDesktop], runningWindows, writeOutcome: 'unchanged',
+      overrides: { managerDataDirectory, now: () => writtenAt + 60_000 },
+    })
+  }
+
+  it('still asks to close a desktop started before a write in the previous manager session', async () => {
+    const managerDataDirectory = dataDirectory()
+    const previous = harness({ overrides: { managerDataDirectory, now: () => writtenAt } })
+    await previous.service.configure(resolveKey)
+    previous.service.dispose()
+
+    const current = reopen(managerDataDirectory, [windowsProcess(windowsDesktop, writtenAt - 1)])
+    await expect(current.service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
+    expect(current.launches).toEqual([])
+    expect(fs.readFileSync(path.join(managerDataDirectory, timeFile), 'utf8')).toBe(String(writtenAt))
+  })
+
+  it.runIf(process.platform === 'win32')('does not mistake an unrelated preference edit for a new gateway', async () => {
+    const userHome = dataDirectory()
+    const managerDataDirectory = path.join(userHome, 'manager')
+    const overrides = { userHome, managerDataDirectory, writeSettingsFile: writeAntigravityConfigFile, readSettingsFile: readAntigravityConfigFile }
+    const previous = harness({ overrides: { ...overrides, now: () => writtenAt } })
+    await previous.service.configure(resolveKey)
+    previous.service.dispose()
+    const config = antigravityConfigFilePath(userHome)
+    const edited = JSON.stringify({ ...JSON.parse(fs.readFileSync(config, 'utf8')), userSettings: { theme: 'light' } })
+    fs.writeFileSync(config, edited)
+    const current = harness({
+      files: [windowsDesktop], runningWindows: [windowsProcess(windowsDesktop, writtenAt + 1)],
+      overrides: { ...overrides, now: () => writtenAt + 60_000 },
+    })
+    await expect(current.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    expect(fs.readFileSync(config, 'utf8')).toBe(edited)
+    expect(fs.existsSync(path.join(managerDataDirectory, timeFile))).toBe(false)
+  })
+
+  it('remembers a migrated gateway even if there are no legacy values left to remove', async () => {
+    const managerDataDirectory = dataDirectory()
+    const previous = harness({
+      files: [windowsDesktop], legacy: writtenEnvironment,
+      overrides: { managerDataDirectory, now: () => writtenAt, accountOwner: () => 'test-owner', clearWindowsEnvironment: async () => 'unchanged' },
+    })
+    await previous.service.follow('account-changed')
+    expect(previous.writes).toHaveLength(1)
+    await expect(reopen(managerDataDirectory, [windowsDesktop]).service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
+  })
+
+  it('ignores broken or future records and keeps the in-memory check when saving fails', async () => {
+    const directory = dataDirectory()
+    const record = path.join(directory, timeFile)
+    for (const value of ['invalid', '0', '-1', '1.5', '1e9', String(writtenAt + 120_000), '9'.repeat(100)]) {
+      fs.writeFileSync(record, value)
+      await expect(reopen(directory, [windowsDesktop]).service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    }
+    const current = harness({
+      files: [windowsDesktop], runningWindows: [windowsDesktop],
+      overrides: { managerDataDirectory: record, now: () => writtenAt },
+    })
+    await current.service.configure(resolveKey)
+    current.deps.writeSettingsFile = async () => 'unchanged'
+    await expect(current.service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
+    expect(current.logs.map((entry) => entry.event)).toContain('antigravity.settings.time-not-saved')
+  })
+
+  it('keeps the time through a failed probe and forgets it only after a confirmed fresh launch', async () => {
+    const directory = dataDirectory()
+    const previous = harness({ overrides: { managerDataDirectory: directory, now: () => writtenAt } })
+    await previous.service.configure(resolveKey)
+    await expect(reopen(directory, 'probe-fails').service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    const unknown = [{ path: windowsDesktop, started: '' }]
+    for (const processes of [unknown, [windowsProcess(windowsDesktop, writtenAt)]]) {
+      await expect(reopen(directory, processes).service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
+    }
+    await expect(reopen(directory, [windowsProcess(windowsDesktop, writtenAt + 1)]).service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    await expect(reopen(directory, unknown).service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+  })
+
+  it('remembers a switch back to the official account without storing the old gateway', async () => {
+    const managerDataDirectory = dataDirectory()
+    const previous = harness({
+      stored: writtenEnvironment,
+      overrides: { managerDataDirectory, now: () => writtenAt, saveAccountSource: async () => undefined },
+    })
+    await previous.service.switchSource('official', resolveKey)
+    const current = reopen(managerDataDirectory, [windowsDesktop])
+    current.deps.accountSource = () => 'official'
+    await expect(current.service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
+    expect(current.writes).toEqual([])
+  })
+
+  it('does not clear a concurrent settings write when the earlier launch finishes', async () => {
+    const managerDataDirectory = dataDirectory()
+    const current = harness({
+      files: [windowsDesktop],
+      overrides: {
+        managerDataDirectory, now: () => writtenAt,
+        launchProcess: async () => {
+          await current.service.configure(resolveKey)
+          return 42
+        },
+      },
+    })
+    await expect(current.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    expect(current.writes).toHaveLength(2)
+    await expect(reopen(managerDataDirectory, [windowsDesktop]).service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
+  })
+
+  it('does not use a Windows write time to decide whether to focus a Mac app', async () => {
+    const managerDataDirectory = dataDirectory()
+    const previous = harness({ overrides: { managerDataDirectory, now: () => writtenAt } })
+    await previous.service.configure(resolveKey)
+    const mac = harness({
+      platform: 'darwin', directories: [macBundle], files: [macExecutable],
+      overrides: { managerDataDirectory, now: () => writtenAt + 120_000 },
+    })
+    await expect(mac.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    await expect(reopen(managerDataDirectory, [windowsProcess(windowsDesktop, writtenAt + 1)]).service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+  })
+})
+
 describe('createAntigravityService openDesktop on Windows', () => {
   it('says the app is missing before writing anything', async () => {
     const h = harness()

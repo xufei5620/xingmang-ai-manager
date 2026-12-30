@@ -15,7 +15,7 @@ import { describeMissingProvider, resolveProviderLogo } from '../../chat/provide
 import { copyText } from '../../settings/billing/copy'
 import type { HostPageProps } from '../define'
 import { describeComposer } from './composer-state'
-import { TeamworkComposer } from './TeamworkComposer'
+import { noFilesHint, TeamworkComposer } from './TeamworkComposer'
 import { createTeamworkSession, type TeamworkSession } from './teamwork-session'
 import { findArtifactLocation, findRestorable, listRequests, toFileChange, toTeamwork } from './to-teamwork'
 
@@ -50,17 +50,20 @@ function AcceptWithoutNoteDialog({ title, onClose, onAccept }: { title: string; 
   )
 }
 
-export function HostTeamwork({ accountScope, domains, openedId, back, platform, showToast, navigate }: HostPageProps<'teamwork' | 'taskRollback'>) {
+export function HostTeamwork({ accountScope, domains, signedIn, openedId, back, platform, showToast, navigate }: HostPageProps<'teamwork' | 'taskRollback'>) {
+  // 过期时停订，登录框底下留着原来的任务。空登录的接口读不到任务，等续上以后再用新的接口读。
+  const [active, setActive] = useState({ accountScope, domains })
+  if (active.accountScope !== accountScope || (signedIn && active.domains !== domains)) setActive({ accountScope, domains })
   const session = useMemo(
-    () => openedId === null ? null : createTeamworkSession({ accountScope, domains, conversationId: openedId, notify: (text) => showToast({ text }) }),
-    [accountScope, domains, openedId, showToast],
+    () => openedId === null ? null : createTeamworkSession({ ...active, conversationId: openedId, notify: (text) => showToast({ text }) }),
+    [active, openedId, showToast],
   )
   const state = useSyncExternalStore(session?.subscribe ?? noSubscription, session?.getState ?? readNothing, session?.getState ?? readNothing)
   const [tab, setTab] = useState<TeamworkTab>()
   const [selectedTaskId, setSelectedTaskId] = useState<string>()
   const [acceptance, setAcceptance] = useState<{ teamworkId: string; revision: number; taskId: string }>()
 
-  useEffect(() => session?.start(), [session])
+  useEffect(() => signedIn ? session?.start() : undefined, [session, signedIn])
 
   const startOver = () => navigate('home')
   const snapshot = state?.snapshot
@@ -77,7 +80,7 @@ export function HostTeamwork({ accountScope, domains, openedId, back, platform, 
 
   const { teamworkId, revision } = snapshot
   // 确认只对眼前的补充有效。换了分工或又来一条，不能替客户确认新的那一份。
-  const pending = acceptance?.teamworkId === teamworkId && acceptance.revision === revision
+  const pending = !snapshot.savePending && acceptance?.teamworkId === teamworkId && acceptance.revision === revision
     ? snapshot.tasks.find((task) => task.taskId === acceptance.taskId && task.hasPendingNote)
     : undefined
   const { draft } = state
@@ -141,12 +144,13 @@ export function HostTeamwork({ accountScope, domains, openedId, back, platform, 
           ? <QuestionCard key={question.questionId} questions={question.questions} providerName={askerName} owner={{ name: askerName, logo: resolveProviderLogo(question.providerId), task: asking.title, position: 1, total: snapshot.questions.length }} onSubmit={(response) => answer(question.questionId, response)} onStop={stop} />
           : <TeamworkComposer
               {...composer}
-              blockedBy={state.planPending ? '正在重新生成任务清单，请稍后发送' : composer.blockedBy}
+              blockedBy={snapshot.savePending ? '请先保存分工进度再发送' : state.planPending ? '正在重新生成任务清单，请稍后发送' : composer.blockedBy}
               text={draft.text}
               loading={draft.loading}
               sending={draft.sending}
               draftNotice={[draft.notice, draft.saveWarning].filter(Boolean).join(' ')}
               onTextChange={session.changeDraft}
+              onFiles={() => showToast({ text: noFilesHint })}
               onSend={() => void session.sendFollowUp(teamworkId, draft.requestId)}
               onStop={stop}
             />}
@@ -159,6 +163,8 @@ export function HostTeamwork({ accountScope, domains, openedId, back, platform, 
           if (file) void session.showInFolder(file.relativeLocation)
         }}
         onResume={() => void session.act('resume', ({ revision }, api) => api.resume({ teamworkId, revision }))}
+        onRetrySave={() => void session.retrySave(snapshot)}
+        retryingSave={state.retryingSave}
         planAttempt={`${teamworkId}:${snapshot.revision}`}
         planPending={state.planPending || draft.sending || snapshot.coordinatorBusy}
         onPlanAgain={(providerId) => void session.regeneratePlan(snapshot, providerId)}

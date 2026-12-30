@@ -81,6 +81,8 @@ export interface AgentTool {
   sources: ReadonlyArray<AgentSource>
   /** 现在用的是哪一种。认不出来时不给，一个都不亮。 */
   sourceId?: AgentSourceId
+  /** 已识别但不能在本页选择的来源，只显示说明。 */
+  sourceNotice?: string
   configIssue?: 'broken' | 'incomplete'
   /** 只认主程序核实的结果，来源为空不代表另一个账号。 */
   usesAnotherAccount?: true

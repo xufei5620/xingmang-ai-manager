@@ -185,8 +185,7 @@ export function createRecoveryAccount(options: RecoveryAccountOptions) {
     function locked<T>(operation: () => Promise<T>, mediaDirectory?: string): Promise<T> {
       const work = tail.then(async () => {
         assertCurrent()
-        assertRecoveryPath(inbox)
-        requireEvidence(recoveryDirectoryExists(inbox))
+        requireEvidence(recoveryDirectoryExists(inbox, 'check-reparse'))
         const lockedUserData = directoryIdentity(userData)
         requireEvidence(lockedUserData !== null)
         const lockedInbox = inboxChain.map(directoryIdentity)

@@ -35,6 +35,7 @@ export type {
   GroupChatRoundInput,
   GroupChatRoundView,
   GroupChatShowInFolderInput,
+  GroupChatStartDraft,
   GroupChatStartInput,
   GroupChatStopInput,
   GroupChatUndoInput,

@@ -942,6 +942,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       answer: live.answer,
       failure: pending ? groupChatFailure(unsavedAnswerError(live)) : member.failure,
       hasProgress: pending || member.hasProgress,
+      ...(!pending && member.mayHaveCharged ? { mayHaveCharged: true as const } : {}),
       stopUnconfirmed: live.stopUnconfirmed,
       pendingRequest: live.requests[0] ?? null,
       ...(member.finishedAt === undefined ? {} : { finishedAt: member.finishedAt }),
@@ -1273,7 +1274,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     if (live?.missingAnswerFor && isSameLease(live.missingAnswerFor, options.currentLease())) {
       return new GroupChatError('STORAGE_FAILED', '没能找回这轮回复。点「继续」再找一次，或直接追问，跳过这段回复')
     }
-    return new GroupChatError('STORAGE_FAILED', '回复没有保存，请检查磁盘空间后点「继续」重新保存，不会再次发送')
+    return new GroupChatError('STORAGE_FAILED', '回复还没存好，请先不要关闭星芒。检查磁盘空间后点「继续」重新保存，不会再次发送')
   }
 
   async function retryAnswer(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember): Promise<void> {
@@ -1296,18 +1297,27 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     if (live.answerUnsaved) throw unsavedAnswerError()
   }
 
-  /** 这一轮到此为止。钱花没花、事做没做，都落在记录里。 */
+  /** 没有正常做完的轮次也保留已经收到的文字。完成的轮次由 finishTurn 等到版本入账。 */
   function settle(scope: Scope, group: LiveGroup, member: StoredMember, live: LiveMember, outcome: {
-    readonly state: 'ready' | 'failed' | 'stopped' | 'interrupted'
+    readonly state: 'failed' | 'stopped' | 'interrupted'
     readonly hasProgress: boolean
+    readonly mayHaveCharged?: true
     readonly failure?: UiDomainError
   }): void {
     member.state = outcome.state
     member.hasProgress = outcome.hasProgress
+    if (outcome.mayHaveCharged) member.mayHaveCharged = true
+    else delete member.mayHaveCharged
     // 自动叫停时先记下原因。工具回报停止和直接确认关掉都会在这里收尾。
     member.failure = outcome.failure ?? (outcome.state === 'stopped' ? member.failure : null)
     member.finishedAt = now().toISOString()
     delete member.sendUnsettled
+    if (!member.resultUnsaved) track(group, keepAnswer(scope, group, member, live))
+    void save(scope, group).catch((error: unknown) => log('save', error))
+    endActivity(scope, group, live)
+  }
+
+  function endActivity(scope: Scope, group: LiveGroup, live: LiveMember): void {
     live.activity = null
     live.requests = []
     for (const timer of live.denials.values()) clearTimeout(timer)
@@ -1315,8 +1325,6 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     live.stopUnconfirmed = false
     live.controller = null
     for (const waiter of [...live.waiters]) waiter()
-    if (!member.resultUnsaved) track(group, keepAnswer(scope, group, member, live))
-    void save(scope, group).catch((error: unknown) => log('save', error))
     emit(scope, group)
   }
 
@@ -1327,6 +1335,7 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
     member.failure = null
     delete member.finishedAt
     member.hasProgress = false
+    delete member.mayHaveCharged
     member.resultUnsaved = false
     member.lastPrompt = turn.prompt
     member.lastAttachments = turn.attachments
@@ -1525,13 +1534,31 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       await keepAnswer(scope, group, member, live)
       if (live.answerUnsaved) throw unsavedAnswerError()
       await save(scope, group)
-      await saveVersion(scope, group, member, live)
-      member.resultUnsaved = false
-      settle(scope, group, member, live, { state: 'ready', hasProgress: true })
+      // 版本文件写好不等于群聊里找得到它。最后一笔写成以前，快照和其他成员的保存都不能看到「已完成」。
+      const ready: StoredMember = {
+        ...member, versions: [...member.versions], state: 'ready', resultUnsaved: false, hasProgress: true, failure: null,
+      }
+      await saveVersion(scope, group, ready, live)
+      await queueSave(group, async () => {
+        const { record } = group
+        ready.finishedAt = now().toISOString()
+        record.updatedAt = ready.finishedAt
+        const members = record.members.map((current) => current === member ? ready : current)
+        await scope.store.save({ ...record, members })
+        // 对话事件仍然指向原来的成员对象。
+        Object.assign(member, ready)
+      })
     } catch (error) {
       log('save-version', error)
-      settle(scope, group, member, live, { state: 'failed', hasProgress: true, failure: groupChatFailure(toGroupChatError(error)) })
+      const failure = toGroupChatError(error)
+      const reason = failure.code === 'INSUFFICIENT_SPACE' ? '磁盘空间不足，请清理后' : '请检查磁盘空间后'
+      const problem = failure.code === 'INSUFFICIENT_SPACE' || failure.code === 'STORAGE_FAILED'
+        ? new GroupChatError(failure.code, `已收到回复，结果还没存好，请先不要关闭星芒。${reason}点「继续」重新保存，不会再次发送`)
+        : failure
+      settle(scope, group, member, live, { state: 'failed', hasProgress: true, failure: groupChatFailure(problem) })
+      return
     }
+    endActivity(scope, group, live)
   }
 
   function clearDenial(live: LiveMember, requestId: string): boolean {
@@ -1645,8 +1672,8 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
       live.requests = []
       if (member.state === 'awaiting') member.state = 'running'
       track(group, finishTurn(scope, group, member, live))
-    } else if (event.type === 'stopped') settle(scope, group, member, live, { state: 'stopped', hasProgress: event.hasProgress })
-    else settle(scope, group, member, live, { state: 'failed', hasProgress: event.hasProgress, failure: event.failure })
+    } else if (event.type === 'stopped') settle(scope, group, member, live, { state: 'stopped', hasProgress: event.hasProgress, mayHaveCharged: event.mayHaveCharged })
+    else settle(scope, group, member, live, { state: 'failed', hasProgress: event.hasProgress, mayHaveCharged: event.mayHaveCharged, failure: event.failure })
   }
 
   async function requestStop(target: GroupChatConversationInput): ReturnType<GroupChatPort['stop']> {
@@ -2168,9 +2195,10 @@ export function createGroupChatService(options: GroupChatServiceOptions): GroupC
   async function saveBeforeQuit(scope: Scope, group: LiveGroup, member: StoredMember): Promise<void> {
     const live = liveOf(group, member)
     await live.keeping
-    if (!member.pendingAnswerDigest || !live.answerUnsaved || busyStates.has(member.state) || group.removing || group.removed) return
-    // 工具重开后不一定还记得回复。只补存内存里的内容，整轮做完的还要存版本。
+    if (busyStates.has(member.state) || group.removing || group.removed || live.answer === null) return
+    // 正文可能已经写好了，只差版本或群聊记录。重启后只剩摘要、没找回原文的不算完成。
     if (member.resultUnsaved) return finishTurn(scope, group, member, live)
+    if (!member.pendingAnswerDigest || !live.answerUnsaved) return
     await keepAnswer(scope, group, member, live)
     if (!live.answerUnsaved) {
       await save(scope, group).catch((error: unknown) => log('save', error))

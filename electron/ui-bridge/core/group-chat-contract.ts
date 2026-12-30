@@ -1,5 +1,5 @@
 // 不要改这里。这一份抄自 xingmang/core/group-chat-contract.ts，改那一份，再跑 node scripts/sync-ui-contracts.cjs
-import type { ChatBillingSourceKind, ChatInteractiveRequest, ChatInteractiveResponseInput, ChatMessageAttachmentInput } from './chat-contract'
+import type { ChatBillingSourceKind, ChatDroppedFile, ChatInteractiveRequest, ChatInteractiveResponseInput, ChatMessageAttachmentInput } from './chat-contract'
 import type { UiAccountLease, UiDomainError, UiResult, UiUnsubscribe } from './common'
 
 /**
@@ -130,6 +130,8 @@ export interface GroupChatMemberView {
   readonly failure: UiDomainError | null
   /** 停下之前做过事没有。做过就给「继续」，没做过给「重试」。 */
   readonly hasProgress: boolean
+  /** 一个字都没回，请求却发出去了，或说不准有没有发出去。「重试」会原样再发一遍，得先说可能再扣一次。 */
+  readonly mayHaveCharged?: true
   /** 点了停止，但没等到工具确认。 */
   readonly stopUnconfirmed: boolean
   readonly pendingRequest: ChatInteractiveRequest | null
@@ -245,8 +247,10 @@ export interface GroupChatFolder {
 export interface GroupChatChooseImagesInput {
   /** 已经加了几张，跟这次选的一起不超过上限。 */
   readonly attached: number
-  /** 客户在输入框里粘贴。图片由主进程去剪贴板取，不写就是打开选择窗口。 */
+  /** 客户在输入框里粘贴。图片由主进程去剪贴板取；两样都不写就是打开选择窗口。 */
   readonly source?: 'paste'
+  /** 客户拖进输入框的。 */
+  readonly files?: readonly ChatDroppedFile[]
 }
 
 export interface GroupChatShowInFolderInput {
@@ -466,7 +470,21 @@ export interface GroupChatFollowUpDraft {
   readonly unconfirmed?: true
 }
 
+/** 新建群聊写了一半的，一个账号一份。点过的「仍要提供」「下载并使用」不留，重开以后再问一次。 */
+export interface GroupChatStartDraft {
+  /** 开成以后，晚到的同一份不再存下来。 */
+  readonly clientRequestId: string
+  readonly text: string
+  readonly providerIds: readonly string[]
+  readonly folder: GroupChatFolderInput
+  readonly attachments: readonly ChatMessageAttachmentInput[]
+}
+
 export interface GroupChatDomainService {
+  /** 没有写了一半的是 null。 */
+  readStartDraft(): Promise<UiResult<GroupChatStartDraft | null, GroupChatErrorCode>>
+  /** 字和图片都没有就是清掉。 */
+  saveStartDraft(input: GroupChatStartDraft): Promise<UiResult<null, GroupChatErrorCode>>
   listFollowUpDrafts(): Promise<UiResult<readonly GroupChatFollowUpDraft[], GroupChatErrorCode>>
   saveFollowUpDraft(input: GroupChatFollowUpDraft): Promise<UiResult<null, GroupChatErrorCode>>
   /** 用过的在前。 */

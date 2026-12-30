@@ -2,17 +2,18 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { classNames } from '../../ui/class-names'
 import { PageHeader } from '../../app/PageHeader'
 import type { BackTarget } from '../../ui/BackButton'
-import { Button, IconButton, MenuRow } from '../../ui/controls'
+import { Button, IconButton, MenuRow, SettlingButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { readReducedMotion } from '../../ui/reduced-motion'
 import { ScrollArea } from '../../ui/ScrollArea'
+import { useSubmitOnceShown } from '../../ui/use-submit-once'
 import { EmptyResult, FileChangeList, ResultInFolder } from './FileChanges'
 import { PlanCard, type PlanActions } from './PlanCard'
 import { PlanFailureCard, type PlanRetryActions } from './PlanFailureCard'
 import { TaskDetail, type TaskActions } from './TaskDetail'
-import { describeProgress, findPrimaryTask, findProvider } from './task-state'
+import { describeProgress, findPrimaryTask, findProvider, isTaskWorking } from './task-state'
 import { TeamworkGraph } from './TeamworkGraph'
 import { ChangeActions, CompletedSummary, CoordinatorRow, CustomerBubble, RequestCard, TeamworkEntries, TraceRow, type LogActions } from './TeamworkLog'
 import { findTextResult, TextResult } from './TextResult'
@@ -34,6 +35,8 @@ export interface TeamworkPageProps extends PlanActions, PlanRetryActions, TaskAc
   onSelectTask(taskId: string | undefined): void
   onOpenChange(changeId: string): void
   onResume(): void
+  onRetrySave?(): void
+  retryingSave?: boolean
   /** 另一份清单不能沿用这里还没确认的选择。 */
   planAttempt?: string
   /** 没给的不显示。 */
@@ -42,6 +45,20 @@ export interface TeamworkPageProps extends PlanActions, PlanRetryActions, TaskAc
 }
 
 const tabs: ReadonlyArray<{ id: TeamworkTab; label: string }> = [{ id: 'graph', label: '分工' }, { id: 'result', label: '结果' }, { id: 'files', label: '文件' }]
+
+function SaveNotice({ teamwork, onRetrySave, retryingSave }: Pick<TeamworkPageProps, 'teamwork' | 'onRetrySave' | 'retryingSave'>) {
+  const guard = useSubmitOnceShown({ submitting: retryingSave, place: teamwork.phase })
+  return (
+    <section className="teamwork-save-notice" aria-label="分工进度未保存">
+      <div className="teamwork-fill" role="alert">
+        <b>分工进度未保存</b>
+        <p>未保存的内容只在本次运行中保留，退出星芒会丢失。请清理磁盘空间后重试。</p>
+        {teamwork.phase === 'running' && <p>已暂停分派新任务。保存后会继续分派尚未发出的任务。</p>}
+      </div>
+      {onRetrySave && <SettlingButton guard={guard} variant="primary" disabled={retryingSave} onSubmit={onRetrySave}>{retryingSave ? '正在保存' : '重新保存'}</SettlingButton>}
+    </section>
+  )
+}
 
 function MoreMenu({ teamwork, onOpenInTool, onContinueInTerminal, onOpenFolder }: Pick<TeamworkPageProps, 'teamwork' | 'onOpenInTool' | 'onContinueInTerminal' | 'onOpenFolder'>) {
   const [open, setOpen] = useState(false)
@@ -103,9 +120,11 @@ export function TeamworkPage(props: TeamworkPageProps) {
   const coordinator = findProvider(teamwork.providers, teamwork.coordinatorId)
   const planned = teamwork.phase !== 'planning' && teamwork.phase !== 'plan-failed' && teamwork.phase !== 'awaiting-start'
   const view = useStickToBottom(planned)
-  const progress = describeProgress(teamwork)
+  const progress = teamwork.savePending && !teamwork.tasks.some(isTaskWorking) ? null : describeProgress(teamwork)
   const selected = teamwork.tasks.find(({ id }) => id === props.selectedTaskId)
   const finished = teamwork.phase === 'completed'
+  const showSummary = finished && !teamwork.savePending
+  const saveNotice = teamwork.savePending && <SaveNotice {...props} />
   const count = teamwork.tasks.filter(({ status }) => status !== 'skipped').length
   const primary = findPrimaryTask(teamwork)
   const delivery = findTextResult(teamwork, primary, Boolean(props.result))
@@ -141,12 +160,14 @@ export function TeamworkPage(props: TeamworkPageProps) {
   const header = (
     <PageHeader title={teamwork.title} back={props.back}>
       <IconButton icon="square-pen" label="新建对话" onClick={props.onNewConversation} />
-      {teamwork.phase === 'stopped' && <Button variant="primary" onClick={props.onResume}><Icon name="play" size={15} />继续</Button>}
-      {planned && <MoreMenu {...props} />}
+      {!teamwork.savePending && teamwork.phase === 'stopped' && <Button variant="primary" onClick={props.onResume}><Icon name="play" size={15} />继续</Button>}
+      {planned && <MoreMenu {...props} onContinueInTerminal={teamwork.savePending ? undefined : props.onContinueInTerminal} />}
     </PageHeader>
   )
 
   if (!planned) {
+    const plan = teamwork.phase === 'plan-failed' ? <PlanFailureCard key={props.planAttempt} {...props} />
+      : teamwork.phase === 'awaiting-start' ? <PlanCard {...props} /> : null
     return (
       <div className="teamwork planning" ref={page}>
         {header}
@@ -156,21 +177,22 @@ export function TeamworkPage(props: TeamworkPageProps) {
               <div className="teamwork-log-content">
                 <CustomerBubble>{teamwork.request}</CustomerBubble>
                 <CoordinatorRow provider={coordinator}>
-                  {teamwork.phase === 'planning' && <span className="teamwork-thinking" role="status">正在拆分任务</span>}
-                  {teamwork.phase === 'plan-failed' && <PlanFailureCard key={props.planAttempt} {...props} />}
-                  {teamwork.phase === 'awaiting-start' && <><TraceRow icon="folder-open" text={`已查看 ${teamwork.folderLabel}`} detail={teamwork.folderContents} /><PlanCard {...props} /></>}
+                  {teamwork.phase === 'planning' && !teamwork.savePending && <span className="teamwork-thinking" role="status">正在拆分任务</span>}
+                  {teamwork.phase === 'awaiting-start' && <TraceRow icon="folder-open" text={`已查看 ${teamwork.folderLabel}`} detail={teamwork.folderContents} />}
+                  {teamwork.savePending && plan ? <fieldset className="teamwork-unsaved-plan" disabled>{plan}</fieldset> : plan}
                 </CoordinatorRow>
                 <TeamworkEntries teamwork={teamwork} onOpenTask={openTask} />
               </div>
             </ScrollArea>
           </div>
+          {saveNotice}
           {props.composer}
         </div>
       </div>
     )
   }
 
-  const status = finished || progress !== null || teamwork.requests.length > 0 || teamwork.phase === 'stopped'
+  const status = showSummary || progress !== null || teamwork.requests.length > 0 || teamwork.phase === 'stopped'
   return (
     <div className="teamwork working" ref={page}>
       {header}
@@ -183,7 +205,7 @@ export function TeamworkPage(props: TeamworkPageProps) {
               <TeamworkEntries teamwork={teamwork} onOpenTask={openTask} />
               {status && (
                 <CoordinatorRow provider={coordinator}>
-                  {finished && <CompletedSummary {...props} onOpenTask={openTask} textResult={delivery && { text: delivery.task.resultText, missing: delivery.missing, onOpen: () => onTabChange('result') }} />}
+                  {showSummary && <CompletedSummary {...props} onOpenTask={openTask} textResult={delivery && { text: delivery.task.resultText, missing: delivery.missing, onOpen: () => onTabChange('result') }} />}
                   {teamwork.requests.map((request) => <RequestCard key={request.id} request={request} provider={findProvider(teamwork.providers, request.providerId)} onRespond={props.onRespond} />)}
                   {progress !== null && <span className="teamwork-thinking" role="status">{progress}</span>}
                   {teamwork.phase === 'stopped' && (
@@ -221,9 +243,10 @@ export function TeamworkPage(props: TeamworkPageProps) {
             </ScrollArea>
           )}
           {tab === 'graph' && (selected
-            ? <TaskDetail key={selected.id} {...props} task={selected} onBack={() => props.onSelectTask(undefined)} />
+            ? <TaskDetail key={selected.id} {...props} task={selected} switchProviderIds={teamwork.savePending ? [] : props.switchProviderIds} onReviewAgain={teamwork.savePending ? undefined : props.onReviewAgain} onBack={() => props.onSelectTask(undefined)} />
             : <TeamworkGraph {...teamwork} finished={finished} result={delivery && { title: delivery.task.title, icon: 'file-text', detail: delivery.missing ?? delivery.task.executionNotice ?? '查看原文' }} onOpenTask={openTask} onOpenResult={() => onTabChange('result')} />)}
         </div>
+        {saveNotice}
       </section>
     </div>
   )

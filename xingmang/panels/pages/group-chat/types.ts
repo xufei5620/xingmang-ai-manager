@@ -15,6 +15,7 @@ import type { ChatInteractiveResponseInput } from '../../../core/chat-contract'
 import type { OpenFeatures } from '../../app/features'
 import type { BackTarget } from '../../ui/BackButton'
 import type { IconName } from '../../ui/Icon'
+import type { DroppedFiles } from '../../ui/use-file-drop'
 import type { ComposerAttachment, ComposerProvider, ComposerSelection, VoiceInputState } from '../home/types'
 
 export interface GroupChatProject {
@@ -95,6 +96,8 @@ export interface GroupChatActions {
   onUpload(groupId: string | null): void
   /** 粘贴的是图片或文件。内容由主进程去剪贴板取。 */
   onPasteFiles(groupId: string | null): void
+  /** 从文件夹、桌面拖进来的，落在页面哪儿都算。 */
+  onDropFiles(groupId: string | null, dropped: DroppedFiles): void
   onStart(): void
   onCancelStart(groupId: string): void
   onFollowUpDraftChange(groupId: string, change: Partial<GroupChatFollowUpDraft>): void

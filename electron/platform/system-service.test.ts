@@ -102,6 +102,17 @@ function setup(platform = 'win32', packaged = true) {
 }
 
 describe('platform system preferences', () => {
+  it('refreshes an imported theme without persisting a stale second write', async () => {
+    const state = setup()
+    const changed = vi.fn()
+    state.service.subscribe(changed)
+    await state.store.update({ themePreference: 'dark' })
+    await state.service.refreshAfterTransfer()
+    expect(state.nativeTheme.themeSource).toBe('dark')
+    expect(state.store.update).toHaveBeenCalledTimes(1)
+    expect(changed).toHaveBeenCalledWith(expect.objectContaining({ preferences: expect.objectContaining({ themePreference: 'dark' }) }))
+  })
+
   it('follows native theme updates without rewriting unrelated preferences', async () => {
     const state = setup()
     const changed = vi.fn()

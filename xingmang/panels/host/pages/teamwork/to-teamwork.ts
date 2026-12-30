@@ -121,6 +121,8 @@ export function listRequests(snapshot: TeamworkSnapshot): ReadonlyArray<TaskRequ
     request: toApprovalRequest(approval),
     commands: Object.fromEntries(approval.choices.map((choice) => [choice, { kind: 'approval', approvalId: approval.approvalId, choice }])),
   }))
+  // 已经在跑的任务仍能等客户点头。换人、重试等会派新任务，等保存成功再给。
+  if (snapshot.savePending) return approvals
   const troubles = snapshot.tasks.flatMap((task): TaskRequest[] => {
     const providerId = task.phase === 'review' ? task.reviewerProviderId ?? task.providerId : task.providerId
     const name = snapshot.providers.find((provider) => provider.providerId === providerId)?.displayName ?? describeMissingProvider(providerId).name
@@ -221,6 +223,7 @@ export function toTeamwork(snapshot: TeamworkSnapshot, rollback: RollbackView | 
     title: snapshot.title,
     request: snapshot.request,
     phase: phases[snapshot.status],
+    savePending: snapshot.savePending,
     coordinatorId: snapshot.coordinatorProviderId,
     permissionMode: snapshot.permissionMode,
     coordinatorRejected: failed && (snapshot.coordinatorRejected === true || snapshot.rejectedCoordinatorIds?.includes(snapshot.coordinatorProviderId) === true),

@@ -110,6 +110,7 @@ function InstalledDetails({ tool, title, ...props }: AgentDialogProps & { tool: 
   return (
     <>
       <b className="agents-dialog-heading">账号来源</b>
+      {tool.sourceNotice && <p className="agents-opening-hint" role="status">{tool.sourceNotice}</p>}
       {tool.configIssue && <p role="alert">{tool.configIssue === 'broken' ? '配置文件已损坏' : '配置中缺少默认模型的设置'}。重新选择账号来源后，将先备份原配置再修复。</p>}
       <div className="agents-sources" role="radiogroup" aria-label="账号来源" style={{ gridTemplateColumns: `repeat(${tool.sources.length}, 1fr)` }}>
         {tool.sources.map(({ id, label, detail }) => (

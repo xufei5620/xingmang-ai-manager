@@ -169,13 +169,15 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
         return end({ ...turn, type: 'completed', answer: event.answer }, event.toolClosed)
       case 'stopped':
       case 'failed': {
+        // 没有回字不代表请求没发出去。只有确认没发才省去扣费提醒。送没送到都说不准的，另有一句更重的。
+        const mayHaveCharged = event.requestSent !== false
         const interrupted = {
           ...turn, hasProgress: event.hasProgress,
+          ...(mayHaveCharged && !event.hasProgress && !event.sendUnconfirmed ? { mayHaveCharged: true as const } : {}),
           ...(event.sendUnconfirmed ? { sendUnconfirmed: true as const } : {}),
         }
         if (event.type === 'stopped') return end({ ...interrupted, type: 'stopped' }, event.toolClosed)
-        // 没有回字不代表请求没发出去。只有确认没发才省去扣费提醒。
-        return end({ ...interrupted, type: 'failed', failure: inGroup(event.error, event.requestSent !== false) }, event.toolClosed)
+        return end({ ...interrupted, type: 'failed', failure: inGroup(event.error, mayHaveCharged && event.hasProgress) }, event.toolClosed)
       }
     }
   }

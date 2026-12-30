@@ -1310,6 +1310,39 @@ describe('npm global root lookup', () => {
     expect(readIdentity).not.toHaveBeenCalled()
   })
 
+  it('only uses the effective npm environment for same-user Windows lookups, without launching npm', async () => {
+    const npm = 'C:\\Program Files\\nodejs\\npm.cmd'
+    const env = { Npm_Config_Prefix: '${LOCALAPPDATA}\\bin', LocalAppData: 'D:\\用户' }
+    const queryNpmRoot = vi.fn(async () => 'must-not-run')
+    const options = { platform: 'win32', queryNpmRoot } as const
+    const sameUser = createNpmGlobalRootLookup({ ...options, windowsExecutionMode: 'same-user' })
+    await expect(sameUser.resolve(npm, env)).resolves.toBe('D:\\用户\\bin\\node_modules')
+    await expect(sameUser.resolve(npm, { npm_config_prefix: 'E:\\tools' })).resolves.toBe('E:\\tools\\node_modules')
+    await expect(sameUser.resolve(npm, { NPM_CONFIG_PREFIX: 'relative' })).resolves.toBeNull()
+    await expect(sameUser.resolve(null, env)).resolves.toBeNull()
+
+    const elevated = createNpmGlobalRootLookup({ ...options, windowsExecutionMode: 'trusted-only' })
+    await expect(elevated.resolve(npm, env)).resolves.toBe('C:\\Program Files\\nodejs\\node_modules')
+    await expect(createNpmGlobalRootLookup(options).resolve(npm, env)).resolves.toBe('C:\\Program Files\\nodejs\\node_modules')
+    expect(queryNpmRoot).not.toHaveBeenCalled()
+  })
+
+  it.runIf(process.platform === 'win32')('defaults to the Node runtime directory when the Windows npm shim is installed separately', async () => {
+    const root = fs.realpathSync(temporaryDirectory())
+    const shim = path.join(root, 'shims')
+    const runtime = path.join(root, 'runtime')
+    const npm = write(path.join(shim, 'npm.cmd'))
+    write(path.join(runtime, 'node.exe'))
+    const env = { HOME: root, PATH: runtime }
+    const queryNpmRoot = vi.fn(async () => 'must-not-run')
+    const lookup = createNpmGlobalRootLookup({ windowsExecutionMode: 'same-user', queryNpmRoot })
+
+    await expect(lookup.resolve(npm, env)).resolves.toBe(path.join(runtime, 'node_modules'))
+    write(path.join(shim, 'node.exe'))
+    await expect(lookup.resolve(npm, env)).resolves.toBe(path.join(shim, 'node_modules'))
+    expect(queryNpmRoot).not.toHaveBeenCalled()
+  })
+
   it('tells a replaced npm or an edited user npm config apart by the files themselves', async () => {
     const root = fs.realpathSync(temporaryDirectory())
     const home = path.join(root, 'home')

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
 /** 给真分工页一份待处理的记录。所有发送都只记在本页。 */
-function installTeamworkHost({ refuseFirst = false, pendingNote = false }) {
+function installTeamworkHost({ refuseFirst = false, pendingNote = false, withApps = false }) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '当前版本尚未接入' } })) })
@@ -28,7 +28,27 @@ function installTeamworkHost({ refuseFirst = false, pendingNote = false }) {
     }]
   }
   const drafts = new Map()
+  const accountListeners = new Set()
+  let customer = 7
+  window.changeTeamworkLogin = async (userId, revision) => {
+    // 真程序按账号分开存。换成另一个人，就读不到上一个人没发的那句。
+    if (userId !== null && userId !== customer) drafts.clear()
+    if (userId !== null) customer = userId
+    const { createFakeSession } = await setup
+    const event = userId === null
+      ? { type: 'session-expired', sessionRevision: revision, notice: { expiredUserId: 7, identifierHint: 'member-7', reason: 'sessionExpired', customerMessage: '登录已过期' } }
+      : { type: 'session-changed', sessionRevision: revision, session: createFakeSession({ userId, revision }) }
+    for (const listen of accountListeners) listen(event)
+  }
+  window.teamworkReads = []
   const teamwork = {
+    // 放在页面外面，重开页面就像重开星芒。
+    readStartDraft: async () => ok(JSON.parse(sessionStorage.getItem('teamwork-start-draft') ?? 'null')),
+    async saveStartDraft({ folderId, ...words }) {
+      if (words.text) sessionStorage.setItem('teamwork-start-draft', JSON.stringify({ ...words, folder: folderId && { folderId, name: '销售数据' } }))
+      else sessionStorage.removeItem('teamwork-start-draft')
+      return ok(null)
+    },
     listFollowUpDrafts: async () => ok(structuredClone([...drafts.values()])),
     async saveFollowUpDraft(input) {
       if (input.text) drafts.set(input.conversationId, structuredClone(input))
@@ -69,9 +89,14 @@ function installTeamworkHost({ refuseFirst = false, pendingNote = false }) {
       return ok({ ...structuredClone(failed), revision: 8, status: 'planning', coordinatorProviderId: input.coordinatorProviderId })
     },
   }
+  // 每次登录拿到的是新包的一层；用例要改返回的内容，改这一份。
+  window.teamworkService = teamwork
   const taskRollback = service({ subscribe: quiet })
   window.xingmangUi = {
-    account: service({ getSession: async () => ok((await setup).createFakeSession()), subscribe: quiet }),
+    account: service({
+      getSession: async () => ok((await setup).createFakeSession()),
+      subscribe(listen) { accountListeners.add(listen); return () => accountListeners.delete(listen) },
+    }),
     window: service({ getState: async () => ok((await setup).fakeWindowState), subscribe: quiet }),
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({
@@ -83,7 +108,21 @@ function installTeamworkHost({ refuseFirst = false, pendingNote = false }) {
       listConversations: async () => ok({ items: [], nextCursor: null }),
       listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [] }),
     }),
-    domains: { list: async () => ok({ ready: ['teamwork', 'taskRollback'], failed: [] }), forSession: () => ({ teamwork, taskRollback }) },
+    domains: {
+      list: async () => ok({ ready: ['teamwork', 'taskRollback', ...withApps ? ['appCenter'] : []], failed: [] }),
+      forSession: (revision) => ({
+        // 用例会在页面打开以后换掉 teamworkService 的某一个方法，抄一份就换不到了。
+        teamwork: Object.assign(Object.create(teamwork), {
+          async getByConversation(input) {
+            window.teamworkReads.push([revision, input.conversationId])
+            if (revision === null) return { ok: false, error: { code: 'LOGIN_REQUIRED', customerMessage: '登录过期，无法读取分工' } }
+            return teamwork.getByConversation(input)
+          },
+        }),
+        taskRollback,
+        appCenter: service({ subscribe: quiet, listApps: async () => ok([]) }),
+      }),
+    },
   }
 }
 
@@ -120,11 +159,12 @@ export default function register({ check, open, visit }) {
     return { field, send, card, sidebar }
   }
 
-  check('teamwork creation from home stays blocked in both entrances until it is accepted', async (page) => {
+  check('teamwork creation from home stays blocked there until accepted, while its own page can be written', async (page) => {
     const { field, send, card, sidebar } = await startSlowTeamwork(page, true)
     await card.click()
-    assert.equal(await field.inputValue(), '制作陶艺课预约网页')
-    assert.equal(await send.isDisabled(), true)
+    assert.equal(await field.inputValue(), '')
+    await field.fill('整理上周的销售数据')
+    assert.equal(await send.isEnabled(), true)
     await page.getByRole('button', { name: /^返回/ }).click()
     await sidebar.getByRole('button', { name: '首页', exact: true }).click()
     await page.getByText('正在创建分工', { exact: true }).waitFor()
@@ -132,6 +172,68 @@ export default function register({ check, open, visit }) {
     await page.evaluate(() => window.pendingTeamwork.resolve(true))
     await page.waitForFunction(() => window.appsHost.openedTeamwork === window.pendingTeamwork.id)
     assert.deepEqual(await page.evaluate(() => window.appsHost.calls), [['teamwork', '制作陶艺课预约网页']])
+  })
+
+  check('a half-written teamwork and its model survive reopening without touching the home page', async (shared) => {
+    await openTeamwork('多AI分工01_拆分任务')
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await visitTeamwork(page, shared, { withApps: true })
+      const sidebar = page.locator('.xm-sidebar')
+      page.setDefaultTimeout(8_000)
+      const field = page.locator('.composer textarea')
+      const model = page.locator('.composer-model-bar .model')
+      const enter = async () => {
+        await sidebar.getByRole('button', { name: '应用中心' }).click()
+        await page.getByRole('button', { name: '打开多 AI 分工' }).click()
+        await page.locator('.teamwork-start').waitFor()
+      }
+      const goHome = async () => {
+        await sidebar.getByRole('button', { name: '首页', exact: true }).click()
+        await page.locator('.home-page').waitFor()
+      }
+      await field.fill('给我讲个笑话')
+      const usual = await model.innerText()
+      await enter()
+      assert.equal(await field.inputValue(), '')
+      await field.fill('整理上周的销售数据')
+      await model.click()
+      const others = page.locator('[role="menuitemradio"][aria-checked="false"]')
+      await others.first().click()
+      await others.waitFor({ state: 'detached' })
+      assert.notEqual(await model.innerText(), usual)
+      await goHome()
+      assert.equal(await field.inputValue(), '给我讲个笑话')
+      assert.equal(await model.innerText(), usual)
+      await page.reload()
+      await model.waitFor()
+      await enter()
+      assert.equal(await field.inputValue(), '整理上周的销售数据')
+      await field.evaluate((node) => {
+        const clipboardData = new DataTransfer()
+        clipboardData.items.add(new File(['x'], '截图.png', { type: 'image/png' }))
+        node.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
+      })
+      await page.getByText('多 AI 分工暂不支持图片和文件，请把文件放进工作文件夹').waitFor()
+      // 文件夹没了：说清是哪一个，点过才能开始。
+      await page.evaluate(() => sessionStorage.setItem('teamwork-start-draft', JSON.stringify({ clientRequestId: 'old', text: '整理上周的销售数据', folder: null, missingFolder: '销售数据' })))
+      await page.reload()
+      await model.waitFor()
+      await enter()
+      const send = page.locator('.composer-send')
+      await page.locator('.composer').getByText(/销售数据”没有保留/).waitFor()
+      await page.locator('.teamwork-start').evaluate((node) => {
+        const dataTransfer = new DataTransfer()
+        dataTransfer.items.add(new File(['x'], '截图.png', { type: 'image/png' }))
+        node.dispatchEvent(new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true }))
+      })
+      await page.getByText('多 AI 分工暂不支持图片和文件，请把文件放进工作文件夹').waitFor()
+      assert.equal(await send.isDisabled(), true)
+      await page.getByRole('button', { name: '知道了' }).click()
+      assert.equal(await send.isEnabled(), true)
+    } finally {
+      await page.close()
+    }
   })
 
   check('teamwork creation keeps the rejected words as well as edits made while waiting', async (page) => {
@@ -258,6 +360,90 @@ export default function register({ check, open, visit }) {
     await visit(page, '/xingmang/panels/host/index.html', '.composer-model-bar .model')
   }
 
+  check('an unsaved teamwork keeps results, questions, approvals and stop usable and retries saving separately from resuming', async (shared) => {
+    await openTeamwork('多AI分工01_拆分任务')
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    const errors = []
+    page.on('pageerror', (error) => errors.push(error.message))
+    try {
+      // visitTeamwork 会先在这个新页面上拦截非同源请求，再打开正式界面。
+      await visitTeamwork(page, shared)
+      await page.evaluate(async () => {
+        const teamwork = window.teamworkService
+        const task = { providerId: 'codex', stage: 1, phase: 'work', steps: [], reviews: [] }
+        const team = {
+          ...(await teamwork.getByConversation()).data, status: 'awaiting-customer', savePending: true,
+          tasks: [
+            { ...task, taskId: 'draft', title: '起草', status: 'completed', resultText: '已收到的照片说明' },
+            { ...task, taskId: 'ask', title: '选图', status: 'awaiting-answer' },
+            { ...task, taskId: 'edit', title: '整理', status: 'awaiting-approval' },
+          ],
+          entries: [{ entryId: 'done', kind: 'task-completed', taskId: 'draft' }],
+          questions: [{ questionId: 'q', taskId: 'ask', providerId: 'codex', questions: [{ id: 'cover', question: '哪张做封面？', options: [] }] }],
+          approvals: [{ approvalId: 'a', taskId: 'edit', providerId: 'codex', kind: 'write', title: '写入文件', fileNames: ['照片说明.txt'], canUndo: true, choices: ['allow-once', 'deny'] }],
+        }
+        const read = () => ({ ok: true, data: structuredClone(team) })
+        const change = (input, fields) => {
+          window.planCalls.push(input)
+          Object.assign(team, fields)
+          team.revision++
+          return read()
+        }
+        teamwork.getByConversation = async () => read()
+        teamwork.respondApproval = async (input) => change(input, { approvals: [] })
+        teamwork.respondQuestion = async (input) => change(input, { questions: [], status: 'running' })
+        teamwork.stop = async (input) => change(input, { status: 'stopped' })
+        teamwork.resume = async (input) => {
+          if (input.retrySave && team.status !== 'stopped') {
+            window.planCalls.push(input)
+            await new Promise((resolve) => { window.finishSave = resolve })
+            return { ok: false, error: { code: 'STORAGE_FAILED', customerMessage: '仍然无法保存' } }
+          }
+          return change(input, input.retrySave ? { savePending: false } : { status: 'running' })
+        }
+      })
+      await page.locator('.xm-sidebar').getByRole('button', { name: '历史对话' }).click()
+      await page.locator('li.history-row').getByText('整理旅行照片').click()
+      const warning = page.getByRole('region', { name: '分工进度未保存' })
+      const save = warning.getByRole('button', { name: '重新保存' })
+      await page.locator('.teamwork-delivery').click()
+      await page.locator('.teamwork-detail').getByText('已收到的照片说明').waitFor()
+      const panel = await page.locator('.teamwork-panel-body').boundingBox()
+      const notice = await warning.boundingBox()
+      assert.ok(panel.height > 0 && panel.y + panel.height <= notice.y && notice.y + notice.height <= 560)
+      await save.dblclick()
+      await warning.getByRole('button', { name: '正在保存' }).waitFor()
+      await page.evaluate(() => window.finishSave())
+      await save.waitFor()
+      await page.getByRole('button', { name: '允许一次' }).click()
+      await page.getByRole('textbox', { name: '哪张做封面？' }).fill('合影')
+      await page.getByRole('button', { name: '提交', exact: true }).click()
+      const draft = page.locator('.teamwork textarea')
+      await draft.fill('还有一个要求')
+      await draft.press('Enter')
+      await page.getByRole('button', { name: '停止', exact: true }).click()
+      await page.locator('.teamwork-stopped').waitFor()
+      const resume = page.getByRole('button', { name: '继续', exact: true })
+      assert.equal(await resume.count(), 0)
+      await save.click()
+      await warning.waitFor({ state: 'detached' })
+      assert.equal(await draft.inputValue(), '还有一个要求')
+      await resume.click()
+      await resume.waitFor({ state: 'detached' })
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [
+        { teamworkId: 'team', revision: 7, retrySave: true },
+        { teamworkId: 'team', approvalId: 'a', choice: 'allow-once' },
+        { teamworkId: 'team', questionId: 'q', answers: {}, freeTextAnswers: { cover: '合影' } },
+        { teamworkId: 'team' },
+        { teamworkId: 'team', revision: 10, retrySave: true },
+        { teamworkId: 'team', revision: 11 },
+      ])
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
+  })
+
   check('a teamwork follow-up accepted while away stays cleared on return', async (shared) => {
     await openTeamwork('多AI分工01_拆分任务')
     const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
@@ -311,6 +497,38 @@ export default function register({ check, open, visit }) {
       assert.deepEqual(await page.evaluate(() => window.planCalls), [
         { teamworkId: 'team', revision: 8, taskId: 'draft', action: { kind: 'accept-without-note' } },
       ])
+    } finally { await page.close() }
+  })
+
+  check('teamwork keeps the open task and its unsent follow-up across expiry only for the same account', async (shared) => {
+    await openTeamwork('多AI分工01_拆分任务')
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await visitTeamwork(page, shared)
+      const openTask = async () => {
+        await page.locator('.xm-sidebar').getByRole('button', { name: '历史对话' }).click()
+        await page.locator('li.history-row').getByText('整理旅行照片').click()
+        await page.locator('.teamwork textarea').waitFor()
+      }
+      await openTask()
+      const draft = page.locator('.teamwork textarea')
+      await draft.fill('  图片保留原日期  ')
+      const before = await page.evaluate(() => window.teamworkReads)
+      await page.evaluate(() => window.changeTeamworkLogin(null, 2))
+      await page.getByRole('dialog', { name: '重新登录' }).waitFor()
+      assert.deepEqual(await page.evaluate(() => window.teamworkReads), before)
+      assert.doesNotMatch(await page.locator('.teamwork').innerText(), /无法读取分工|未能读取此任务|没有找到此任务/)
+      assert.equal(await draft.inputValue(), '  图片保留原日期  ')
+      await page.evaluate(() => window.changeTeamworkLogin(7, 3))
+      await page.waitForFunction(() => window.teamworkReads.some(([revision]) => revision === 3))
+      await page.getByRole('region', { name: '任务清单生成失败' }).waitFor()
+      assert.equal(await draft.inputValue(), '  图片保留原日期  ')
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [])
+      await page.evaluate(() => window.changeTeamworkLogin(8, 4))
+      await page.locator('.teamwork').waitFor({ state: 'detached' })
+      await openTask()
+      assert.equal(await draft.inputValue(), '')
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [])
     } finally {
       await page.close()
     }
@@ -395,7 +613,8 @@ export default function register({ check, open, visit }) {
     try {
       await visitTeamwork(page, shared)
       await page.evaluate(async () => {
-        const { teamwork, taskRollback } = window.xingmangUi.domains.forSession()
+        const { taskRollback } = window.xingmangUi.domains.forSession()
+        const teamwork = window.teamworkService
         const team = (await teamwork.getByConversation()).data
         teamwork.getByConversation = async () => ({ ok: true, data: { ...team, status: 'completed', startBlockedReason: null } })
         const file = {
@@ -596,7 +815,7 @@ export default function register({ check, open, visit }) {
       const place = document.createElement('div')
       document.querySelector('.teamwork').replaceWith(place)
       ReactDom.createRoot(place).render(React.createElement(OverlayRootContext.Provider, { value: document.querySelector('.xm-overlay-root') },
-        teamworkPage.render({ accountScope: {}, domains, openedId: data.conversationId, back: { label: '历史对话' }, showToast() {} })))
+        teamworkPage.render({ domains, accountScope: {}, signedIn: true, openedId: data.conversationId, back: { label: '历史对话' }, showToast() {} })))
     }, { client: client.url(), react: react.url(), original, draft, missing, file })
     if (file) {
       const tab = page.getByRole('radio', { name: '结果', exact: true })

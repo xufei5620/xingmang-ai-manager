@@ -94,7 +94,7 @@ CI 上也走这条带线路的路径。`--ci-temporary-signing` 与两个加速�
 
 ### 2.1 Mac 双线路发布
 
-星芒站 1.0 及预发布版选中 Mac 后，审批一次出两套同版包，再按原流程审批上传。签名材料、取消清理和客户覆盖安装说明见 [Developer ID 手册](MACOS_DEVELOPER_ID.md)。旧自签包继续用 `build/entitlements.mac.adhoc.plist`，正式签名包用 `build/entitlements.mac.plist`。历史站和其他平台保持原有范围。
+星芒站 1.0 起选中 Mac 后，审批一次出两套同版包，再按原流程审批上传。正式发布只收 `1.0.0` 这样的版本号，预发布版（`1.0.0-rc.1`）在出包以前就停下：清单备份、分批放量、撤回和回退都不认它，发出去没有退路。签名材料、取消清理和客户覆盖安装说明见 [Developer ID 手册](MACOS_DEVELOPER_ID.md)。旧自签包继续用 `build/entitlements.mac.adhoc.plist`，正式签名包用 `build/entitlements.mac.plist`。历史站和其他平台保持原有范围。
 
 | 客户正在使用的包 | 更新目录 | 回退备份相对该目录的位置 |
 |---|---|---|
@@ -102,8 +102,8 @@ CI 上也走这条带线路的路径。`--ci-temporary-signing` 与两个加速�
 | Developer ID 正式版 | `xingmang-manager/developer-id/` | `manifests/<版本>/latest-mac.yml` |
 
 1. 第一次发 1.0 前，先在具备本流程的 0.2.28 提交上按原批准流程只存档。除原有两站四份清单，还要有同一张 Developer ID 证书签的星芒站 Mac 双架构包和第五份清单。存档只补缺件，已有对象必须逐字节相同。保留发布作业摘要。
-2. 正常发布时，两条线路先核版本、说明、两种芯片的 DMG、ZIP 和差分文件，再分别给更新清单双签。正式版 ZIP 名有 `Developer-ID` 标识。上传前核对 0.2.28 正式归档及回退包。任一套缺件就停。两套都上传并通过下载核对、清单备份与读回后，才切换根清单。两套共用星芒站根目录的撤回名单与放量比例。
-3. 更新目录的根清单逐份写入。写入中断时先查两份根清单和对应发布摘要，核对两个目录实际提供的版本，再按第 8 节处理。正式线路用 `npm run update:verify-feed -- --platform=macos --site=xm --developer-id` 复核。
+2. 正常发布时，两条线路先核版本、说明、两种芯片的 DMG、ZIP 和差分文件，再分别给更新清单双签。正式版 ZIP 名有 `Developer-ID` 标识。差分文件按块核对，拿错芯片、拿错线路的都停。上传前核对 0.2.28 正式归档及回退包。任一套缺件就停。两套都上传并通过下载核对、清单备份与读回后，才切换根清单。两套共用星芒站根目录的撤回名单与放量比例。
+3. 更新目录的根清单逐份写入。写入中断时先查两份根清单和对应发布摘要，核对两个目录实际提供的版本，再按第 8 节处理。回退写到一半断了，用同样的输入重跑 `rollback-release` 即可，见第 8 节。正式线路用 `npm run update:verify-feed -- --platform=macos --site=xm --developer-id` 复核。
 4. GitHub Release 和教程页使用的 COS 镜像只收正式版 Mac 安装包。重跑镜像用这次发布的 `cos-sync` 作业。独立 `dl:publish` 需要 `--mac-dir` 指向包含两种架构和归档双签清单的正式产物目录，`--checksums` 中的 `latest-mac.yml  N bytes  SHA256=<hex>` 从本次发布摘要取得。
 
 ### 2.2 原自签线路的签名身份不可更换
@@ -647,7 +647,7 @@ npm run update:verify-feed -- http://127.0.0.1:8123/ --allow-local --platform=wi
 
 退回依赖 publish-release 在每次发布时存到 `manifests/<版本>/` 的清单备份，并在 `service-status.json` 里撤回坏版本。只有被撤回版本上的客户端才会接受更低的版本号。
 
-星芒站 Mac 1.0 起两条线路一起退。在 `rollback-release` 用目标版发布摘要的 `xm_mac_sha256`、`xm_developer_id_sha256` 填同名项，另把**当前线上版**发布摘要的 `xm_developer_id_sha256` 填进 `xm_live_developer_id_sha256`。先核两套线上版本和存档，正式包还要比对当前与目标版签名证书。缺档、版本不同或证书不同就停止。切换后分别读回两条线路核对。
+星芒站 Mac 1.0 起两条线路一起退。在 `rollback-release` 用目标版发布摘要的 `xm_mac_sha256`、`xm_developer_id_sha256` 填同名项，另把**当前线上版**发布摘要的 `xm_developer_id_sha256` 填进 `xm_live_developer_id_sha256`。先核两套线上版本和存档，正式包还要比对当前与目标版签名证书。缺档、版本不同或证书不同就停止。切换后分别读回两条线路核对。只有一种版本不同能接着做：上一次退到一半断了，一条已经是目标版、另一条还是坏版本。这时用跟上次完全一样的输入重跑，流程先核清已退成的那条跟目标版原件逐字节相同，再补完另一条。对不上原件的照旧停下，什么也不改。
 另外要知道的：
 
 - 0.2.27 起两个站各有各的清单、备份和状态文件，service-status 和 rollback-release 都多了一项「改哪套包」/「退哪套包」，默认两套一起（`docs/SERVICE-STATUS.md`「两个站各一份」）。历史站的备份从 0.2.27 起才有。

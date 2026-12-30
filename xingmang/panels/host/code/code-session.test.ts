@@ -2,8 +2,8 @@ import { describe, expect, it, vi } from 'vitest'
 import type { AgentsDomainEvent, AgentToolId, AgentToolStatus } from '../../../core/agents-contract'
 import type { CodeWorkbenchChanges, CodeWorkbenchConversation, CodeWorkbenchDomainEvent, CodeWorkbenchProject, CodeWorkbenchSnapshot } from '../../../core/code-workbench-contract'
 import type { OutgoingMessage } from '../../pages/conversation/ConversationPage'
-import { createFakeConversation, createFakeMessage, createFakeProvider, settle } from '../fake-bridge'
-import type { ChatSession } from '../chat/chat-session'
+import { createChatSession, type ChatSession } from '../chat/chat-session'
+import { createFakeBridge, createFakeConversation, createFakeMessage, createFakeProvider, settle } from '../fake-bridge'
 import { blankSnapshot } from '../pages/agents-view'
 import { createCodeSession, type CodingApi } from './code-session'
 
@@ -519,6 +519,40 @@ describe('coding page session', () => {
     expect(chat.retry).toHaveBeenCalledTimes(1)
   })
 
+  it('restores the attachment reminder from the running list without sending or mixing drafts', async () => {
+    const { api, notify } = createFixture({
+      projects: [project('shop', [conversation('a', { state: 'stopped', hasProgress: false })])], tasks: [],
+    })
+    const sendMessage = vi.fn(async () => refused('NETWORK_ERROR', '未发送'))
+    const { bridge } = createFakeBridge({ chat: {
+      sendMessage,
+      getConversation: async () => ok(createFakeConversation('a', {
+        lastStopReason: 'network-disconnected', lastStopHasProgress: false,
+        messages: [{
+          ...createFakeMessage('m1', 't1', 'user', '检查截图'), skillIds: ['检查'],
+          attachments: [{ attachmentId: 'expired', name: '截图.png', kind: 'image', sizeBytes: 1 }],
+        }],
+      })),
+    } })
+    const now = () => new Date(time)
+    const chat = createChatSession({ chat: bridge.chat, createId: () => 'unused', now, notify })
+    const code = createCodeSession({ chat, now, notify, setTimer: () => () => undefined })
+    const disconnect = code.connect(api)
+    await settle()
+    await code.prepare('shop', 'a')
+    chat.setText('a', '下一句')
+    await code.resume('shop', 'a')
+    expect(chat.getState().conversations.a).toMatchObject({ text: '下一句', skills: [] })
+    chat.setText('a', '')
+    await code.resume('shop', 'a')
+    expect(chat.getState().conversations.a).toMatchObject({
+      text: '检查截图', skills: [{ id: '检查' }], missing: [{ kind: 'attachment', name: '截图.png' }],
+    })
+    chat.send('a')
+    expect(sendMessage).not.toHaveBeenCalled()
+    disconnect()
+  })
+
   it('assigns once per task until its draft opens, without blocking other tasks', async () => {
     const { session, api, chat } = createFixture({
       projects: [project('shop')], tasks: ['a', 'b'].map((taskId) => ({ taskId, projectId: 'shop', title: taskId, state: 'todo', updatedAt: time })),
@@ -764,6 +798,95 @@ describe('coding page session', () => {
     expect(timers.size).toBe(0)
     await session.prepare('shop', 'fresh')
     expect(chat.setText).not.toHaveBeenCalled()
+  })
+
+  it.each(['assignment', 'opening'])('keeps the unsent task across a page remount during %s for this sign-in only', async (step) => {
+    const task = { taskId: 't1', projectId: 'shop', title: '改导航', state: 'todo' as const, updatedAt: time }
+    const { session, api, chat } = createFixture({ projects: [project('shop')], tasks: [task] })
+    const reply = holdReply()
+    if (step === 'assignment') {
+      vi.mocked(api.assignTask).mockImplementationOnce(async () => {
+        await reply.waiting
+        return ok({ projectId: 'shop', conversationId: 'fresh' })
+      })
+    } else {
+      vi.mocked(api.openConversation).mockImplementationOnce(async () => {
+        await reply.waiting
+        return ok({ resumed: false })
+      })
+    }
+    const leave = session.connect(api)
+    await settle()
+    const assigning = session.assignTask('t1', 'claude')
+    await settle()
+    leave()
+    reply.release()
+    expect(await assigning).toBeUndefined()
+    expect(chat.open).not.toHaveBeenCalled()
+    expect(chat.setText).not.toHaveBeenCalled()
+    vi.mocked(api.getWorkspace).mockResolvedValue(ok({
+      projects: [project('shop', [conversation('fresh')])],
+      tasks: [{ ...task, state: 'running', providerId: 'claude', conversationId: 'fresh' }],
+    }))
+    const visit = async (coding: CodingApi) => {
+      const page = createCodeSession({ chat, now: () => new Date(time), notify: vi.fn(), setTimer: () => () => undefined })
+      const disconnect = page.connect(coding)
+      await settle()
+      expect(await page.prepare('shop', 'fresh')).toBe(true)
+      disconnect()
+    }
+    await visit({ ...api })
+    expect(chat.setText).not.toHaveBeenCalled()
+    await visit(api)
+    await visit(api)
+    expect(chat.setText).toHaveBeenCalledExactlyOnceWith('fresh', '改导航')
+    expect(chat.say).not.toHaveBeenCalled()
+  })
+
+  it.each(['', '我刚写的另一句'])('checks an already open composer when the assignment arrives, preserving "%s"', async (typed) => {
+    const task = { taskId: 't1', projectId: 'shop', title: '改导航', state: 'todo' as const, updatedAt: time }
+    const { session, api, chat, conversations } = createFixture({ projects: [project('shop')], tasks: [task] })
+    const reply = holdReply()
+    vi.mocked(api.assignTask).mockImplementationOnce(async () => {
+      await reply.waiting
+      return ok({ projectId: 'shop', conversationId: 'fresh' })
+    })
+    session.connect(api)
+    await settle()
+    const assigning = session.assignTask('t1', 'claude')
+    await session.prepare('shop', 'fresh')
+    Object.assign(conversations.fresh, { text: typed })
+    reply.release()
+    expect(await assigning).toBe('shop')
+    await session.prepare('shop', 'fresh')
+    expect(chat.setText.mock.calls).toEqual(typed ? [] : [['fresh', '改导航']])
+    expect(api.openConversation).toHaveBeenCalledOnce()
+    expect(chat.say).not.toHaveBeenCalled()
+  })
+
+  it('does not lose the new assignment when an earlier failure arrives after re-entry', async () => {
+    const task = { taskId: 't1', projectId: 'shop', title: '改导航', state: 'todo' as const, updatedAt: time }
+    const { session, api, chat, emit } = createFixture({ projects: [project('shop')], tasks: [task] })
+    const failure = holdReply()
+    const success = holdReply()
+    vi.mocked(api.assignTask)
+      .mockImplementationOnce(async () => { await failure.waiting; return refused('OPEN_FAILED', '未能打开') })
+      .mockImplementationOnce(async () => { await success.waiting; return ok({ projectId: 'shop', conversationId: 'fresh' }) })
+    const leave = session.connect(api)
+    await settle()
+    const old = session.assignTask('t1', 'claude')
+    leave()
+    session.connect(api)
+    await settle()
+    const next = session.assignTask('t1', 'codex')
+    failure.release()
+    await old
+    emit({ projects: [project('shop', [conversation('fresh')])], tasks: [{ ...task, state: 'running', providerId: 'codex', conversationId: 'fresh' }] })
+    await session.prepare('shop', 'fresh')
+    success.release()
+    expect(await next).toBe('shop')
+    expect(chat.setText).toHaveBeenCalledExactlyOnceWith('fresh', '改导航')
+    expect(chat.say).not.toHaveBeenCalled()
   })
 
   it('writes an assigned task into the composer without sending it', async () => {

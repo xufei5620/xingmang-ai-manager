@@ -6,7 +6,7 @@ import { readDirectoryEntriesSync } from './bounded-directory'
 import { sameLocalPathIdentity } from './path-identity'
 import { activeRelocatedFolderPolicy, resolveRelocatedPath } from './relocated-folders'
 import { readBoundedFile, readBoundedFileDigest, readBoundedFileSync } from './bounded-file'
-import { assertNoReparseComponents, renameWithTransientRetrySync, unlinkWithTransientRetrySync } from './safe-local-data'
+import { assertNoReparseComponents, createReparseCheck, renameWithTransientRetrySync, unlinkWithTransientRetrySync } from './safe-local-data'
 import { isRecoveryUuid, parseRecoveryRecord, parseRecoveryState, parseStrictJson, type RecoveryOwner, type RecoveryRecord } from './recovery-inbox-v1'
 
 const label = '找回文件'
@@ -66,7 +66,7 @@ export function ownershipProbeRoot(userData: string): string {
 // Walk the *original* components before any helper that resolves a relocated
 // home. A non-directory ancestor is an error even on Windows where a lookup
 // below a regular file can report ENOENT. An offline volume is not an empty one.
-function inspectPath(file: string, parent?: fs.BigIntStats): fs.BigIntStats | null {
+function inspectPath(file: string, parent?: fs.BigIntStats, reparse?: ReturnType<typeof createReparseCheck>): fs.BigIntStats | null {
   const { root, segments } = localPathParts(file)
   let current = root
   let stats = fs.lstatSync(root, { bigint: true })
@@ -74,6 +74,7 @@ function inspectPath(file: string, parent?: fs.BigIntStats): fs.BigIntStats | nu
     if (stats.isSymbolicLink()) throw new Error('找回路径不能经过符号链接或目录联接。')
     const native = fs.realpathSync.native(current)
     if (windows ? native.toLowerCase() !== current.toLowerCase() : native !== current) changed()
+    if (index > 0) reparse?.visit(current, stats)
     if (index === segments.length) {
       if (!stats.isDirectory() && (!stats.isFile() || stats.nlink !== 1n)) throw new Error('找回文件必须是单链接普通文件。')
       return stats
@@ -87,9 +88,34 @@ function inspectPath(file: string, parent?: fs.BigIntStats): fs.BigIntStats | nu
   }
 }
 
+// Only combine walks over identical components. A missing child still
+// requires the independent identity check on its deepest existing ancestor.
+function inspectWithReparseCheck(file: string): fs.BigIntStats | null {
+  const reparse = createReparseCheck(label)
+  const stats = inspectPath(file, undefined, reparse)
+  reparse.finish()
+  return stats
+}
+
 export function assertRecoveryPath(file: string): void {
-  inspectPath(file)
-  assertNoReparseComponents(file, label)
+  if (activeRelocatedFolderPolicy() || path.resolve(file) !== file) {
+    inspectPath(file)
+    assertNoReparseComponents(file, label)
+  } else inspectWithReparseCheck(file)
+}
+
+function checkedSnapshot(file: string): fs.BigIntStats | null {
+  if (path.resolve(file) !== file) {
+    assertRecoveryPath(file)
+    return inspectPath(file)
+  }
+  if (activeRelocatedFolderPolicy()) {
+    // Never carry a snapshot across a policy callback. A redirect after the
+    // original link-free walk means the path changed underneath us.
+    inspectPath(file)
+    if (resolveRelocatedPath(file) !== file) changed()
+  }
+  return inspectWithReparseCheck(file)
 }
 
 function directoryAt(dir: string, expected?: fs.BigIntStats): fs.BigIntStats {
@@ -98,8 +124,8 @@ function directoryAt(dir: string, expected?: fs.BigIntStats): fs.BigIntStats {
   return stats
 }
 
-export function recoveryDirectoryExists(dir: string): boolean {
-  const stats = inspectPath(dir)
+export function recoveryDirectoryExists(dir: string, mode?: 'check-reparse'): boolean {
+  const stats = mode === 'check-reparse' ? checkedSnapshot(dir) : inspectPath(dir)
   if (stats && !stats.isDirectory()) throw new Error('找回路径必须是普通目录。')
   return stats !== null
 }
@@ -136,9 +162,11 @@ export function ensureRecoveryDirectory(dir: string): void {
   syncDirectory(parent, before)
 }
 
-async function readChecked<T>(file: string, maxBytes: number, read: (expected: fs.BigIntStats) => Promise<T>): Promise<T | null> {
+async function readChecked<T>(
+  file: string, maxBytes: number, read: (expected: fs.BigIntStats) => Promise<T>, mode?: 'check-reparse',
+): Promise<T | null> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new Error('找回文件读取上限无效。')
-  const before = inspectPath(file)
+  const before = mode === 'check-reparse' ? checkedSnapshot(file) : inspectPath(file)
   if (!before) return null
   if (!before.isFile()) throw new Error('找回文件必须是单链接普通文件。')
   const result = await read(before)
@@ -148,6 +176,10 @@ async function readChecked<T>(file: string, maxBytes: number, read: (expected: f
 
 export function readRecoveryFile(file: string, maxBytes: number): Promise<Buffer | null> {
   return readChecked(file, maxBytes, () => readBoundedFile(file, maxBytes, label))
+}
+
+export function readRecoveryFileSnapshot(file: string, maxBytes: number): Promise<JsonSnapshot | null> {
+  return readChecked(file, maxBytes, async (stats) => ({ stats, bytes: await readBoundedFile(file, maxBytes, label) }), 'check-reparse')
 }
 
 /**
@@ -499,7 +531,9 @@ function installJson(
       assertCurrent()
       directoryAt(dir, parent)
       assertUnchanged(tmp, staged)
-      assertUnchanged(file, previous)
+      // For a first publication publishExclusive checks absence immediately
+      // before the exclusive link. Replacements must match on every retry.
+      if (previous) assertUnchanged(file, previous)
     }
     if (previous) {
       renameWithTransientRetrySync(tmp, file, verify)

@@ -1,6 +1,7 @@
 import { platformSystemService } from '../../platform/system-service-bridge'
 import type { AppActivity } from '../../app-center/service'
 import type { CustomerNotification, DesktopNotificationResult } from '../../desktop-notifications'
+import type { ChatProviderCatalogSnapshot } from '../../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { MessageSource } from '../../ui-bridge/core/messages-contract'
 import type { UiBridgeConnection } from '../../ui-bridge/registrar'
@@ -44,6 +45,7 @@ export interface UiDomainsHost {
   onAccountChanged(): void
   onTransitionSettled(): void
   onOnline(): void
+  onHomeProviders(snapshot: ChatProviderCatalogSnapshot): void
   onToolNotice(): void
   onResumed(): void
   onRendererReleased(): void
@@ -293,6 +295,13 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     },
     onOnline() {
       if (!disposed) forEachRuntime('online', (runtime) => runtime.online?.())
+    },
+    onHomeProviders({ lease, providers }) {
+      if (disposed || transitioning || quitting || !lease) return
+      const current = readAccountLease()
+      if (!isSameUser(current, lease) || current?.sessionRevision !== lease.sessionRevision) return
+      const reached = providers.filter(tool => tool.availability !== 'unavailable').map(tool => tool.id)
+      if (reached.length) forEachRuntime('home-providers', runtime => runtime.homeProviders?.(reached))
     },
     onToolNotice() {
       if (!disposed) forEachRuntime('tool-notice', (runtime) => runtime.toolNoticed?.())

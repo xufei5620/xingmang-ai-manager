@@ -50,6 +50,10 @@ function observeAgents(agents: AgentsApi, showToast: HostPageProps['showToast'])
       showSwitching()
       if (waited || view) showToast({ text: event.message, detail: event.restartHint, important: true, until: untilLoginEnds })
       release()
+    } else if (event.type === 'change-cancelled') {
+      changes.delete(event.toolId)
+      showSwitching()
+      release()
     } else view?.receive(event)
   })
 

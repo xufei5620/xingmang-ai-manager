@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { GROUP_CHAT_LIMITS, type GroupChatEvent, type GroupChatFollowUpDraft, type GroupChatFollowUpInput, type GroupChatView } from '../../../core/group-chat-contract'
+import { GROUP_CHAT_LIMITS, type GroupChatEvent, type GroupChatFollowUpDraft, type GroupChatFollowUpInput, type GroupChatStartDraft, type GroupChatView } from '../../../core/group-chat-contract'
 import { createMockGroupChatMember, createMockGroupChatView, mockGroupChatAdoptionPreview, mockGroupChatInspection, mockGroupChatMembers } from '../../../core/mocks/group-chat-mock'
 import type { ToastMessage } from '../../ui/Toast'
+import { groupChatKeeperOf, pageDraftLabels } from '../page-drafts'
 import { createGroupChatKeeper, createGroupChatStore, maximumImageBytes, placeGroup, type GroupChatDomain, type GroupChatKeeper, type GroupChatStore } from './group-chat-store'
 
 const lease = { siteId: 'xm', userId: 7, sessionRevision: 1 } as const
@@ -20,6 +21,7 @@ function failed(code: string, customerMessage = '没有做成') {
 function createDomain(known: Partial<Record<keyof GroupChatDomain, unknown>> = {}) {
   const listeners = new Set<(event: GroupChatEvent) => void>()
   const drafts = new Map<string, GroupChatFollowUpDraft>()
+  let startDraft: GroupChatStartDraft | null = null
   const methods = {
     getSnapshot: vi.fn(async () => ok({ lease, groups: [group], unreadable: 0 })),
     listMembers: vi.fn(async () => ok(members)),
@@ -27,6 +29,11 @@ function createDomain(known: Partial<Record<keyof GroupChatDomain, unknown>> = {
     saveFollowUpDraft: vi.fn(async (draft: GroupChatFollowUpDraft) => {
       if (draft.text || draft.attachments.length) drafts.set(draft.groupId, draft)
       else drafts.delete(draft.groupId)
+      return ok(null)
+    }),
+    readStartDraft: vi.fn(async (): Promise<unknown> => ok(startDraft)),
+    saveStartDraft: vi.fn(async (draft: GroupChatStartDraft): Promise<unknown> => {
+      startDraft = draft.text || draft.attachments.length ? draft : null
       return ok(null)
     }),
     listFolders: vi.fn(async () => ok([{ folderId: 'flower-shop', name: '花店' }])),
@@ -1026,6 +1033,25 @@ describe('the group chat page on real data', () => {
     expect(start).toHaveBeenCalledWith(expect.objectContaining({ attachments: [image] }))
   })
 
+  it('hands over dropped pictures and never passes them on once the page belongs to someone else', async () => {
+    const picture = { attachmentId: 'asset-1', name: '图片 1', kind: 'image' as const, mimeType: 'image/png', sizeBytes: 3 }
+    const chooseImages = vi.fn(async () => ok({ images: [picture] }))
+    const live = await open(createDomain({ chooseImages }).domain)
+    const dropped = { files: [new File([new Uint8Array([1, 2, 3])], '门头.png')], folders: 0 }
+    await live.addImages(null, { files: [], folders: 1 })
+    expect(toasts).toEqual([{ text: '暂不支持拖入文件夹，请在新建时选择工作文件夹' }])
+    expect(chooseImages).not.toHaveBeenCalled()
+    await live.addImages(null, dropped)
+    expect(chooseImages).toHaveBeenCalledWith({ attached: 0, files: [{ name: '门头.png', sizeBytes: 3, bytes: new Uint8Array([1, 2, 3]) }] })
+    expect(live.getState().draft?.attachments).toHaveLength(1)
+    const reading = live.addImages(null, dropped)
+    await live.addImages(null, dropped)
+    expect(toasts.at(-1)).toEqual({ text: '上一次选的还在添加，请稍后再拖一次' })
+    live.dispose()
+    await reading
+    expect(chooseImages).toHaveBeenCalledOnce()
+  })
+
   it('adds the same picture only once', async () => {
     const picture = (attachmentId: string, name: string) => ({ attachmentId, name, kind: 'image' as const, mimeType: 'image/png', sizeBytes: 3 })
     const chooseImages = vi.fn(async () => ok({ images: [picture('asset-1', '图片 1')] }))
@@ -1037,6 +1063,74 @@ describe('the group chat page on real data', () => {
     chooseImages.mockResolvedValueOnce(ok({ images: [picture('asset-1', '图片 2'), picture('asset-2', '图片 3')] }))
     await live.addImages(null)
     expect(live.getState().draft?.attachments.map(({ id }) => id)).toEqual(['asset-1', 'asset-2'])
+  })
+
+  it('brings a half-written new chat back after a restart and starts it only when asked', async () => {
+    const picture = { attachmentId: 'asset-1', name: '图片 1', kind: 'image' as const, mimeType: 'image/png', sizeBytes: 3 }
+    const start = vi.fn(async (_input: { clientRequestId: string }) => failed('STORAGE_FAILED', '发送失败，请重试'))
+    const inspectFolder = vi.fn(async () => ok(mockGroupChatInspection))
+    const { domain } = createDomain({ start, inspectFolder, chooseImages: async () => ok({ images: [picture] }) })
+    const first = await open(domain)
+    first.changeDraft({ text: '做网页', providerIds: ['claude'] })
+    first.changeDraft({ folder: { kind: 'project', folderId: 'flower-shop' } })
+    first.changeDraft({ includeSecretFiles: true })
+    await first.addImages(null)
+    const { clientRequestId } = vi.mocked(domain.saveStartDraft).mock.lastCall![0]
+    first.dispose()
+    inspectFolder.mockClear()
+    const again = await open(domain)
+    const chips = [{ id: 'asset-1', name: '图片 1', icon: 'image', image: true }]
+    // 点过的「仍要提供」不带回来，发出去以前再问一次。
+    expect(again.getState()).toMatchObject({
+      currentGroupId: null, draft: { text: '做网页', providerIds: ['claude'], folder: { kind: 'project', folderId: 'flower-shop' }, attachments: chips, includeSecretFiles: false },
+    })
+    expect(inspectFolder).toHaveBeenCalledWith({ folderId: 'flower-shop' })
+    expect(start).not.toHaveBeenCalled()
+    await again.start()
+    expect(start.mock.calls[0][0]).toMatchObject({ clientRequestId, text: '做网页', attachments: [picture] })
+    // 没收下的还在，改过又改回来，仍是同一次。
+    again.changeDraft({ text: '做网页！' })
+    again.changeDraft({ text: '做网页' })
+    await again.start()
+    expect(start.mock.calls[1][0].clientRequestId).toBe(clientRequestId)
+  })
+
+  it('leaves nothing behind once the new chat has started, and never replaces newer words with the stored ones', async () => {
+    const { domain } = createDomain({ start: async () => ok(later({ title: '已开始' })) })
+    const keeper = createGroupChatKeeper()
+    const live = await open(domain, keeper)
+    live.changeDraft({ text: '做网页' })
+    const reading = open(domain, keeper)
+    expect((await reading).getState().draft?.text).toBe('做网页')
+    await store!.start()
+    expect(keeper.startDraft).toEqual({ loaded: true, latest: null, notSaved: false })
+    expect(keeper.work.draft).toBeNull()
+  })
+
+  it('says once that a new chat could not be kept, and asks before leaving only then', async () => {
+    const scope = {}
+    const saveStartDraft = vi.fn(async (_draft: GroupChatStartDraft): Promise<unknown> => failed('STORAGE_FAILED'))
+    const live = await open(createDomain({ saveStartDraft }).domain, groupChatKeeperOf(scope))
+    live.changeDraft({ text: '做' })
+    live.changeDraft({ text: '做网页' })
+    await nextTask()
+    live.changeDraft({ text: '做网页吧' })
+    await nextTask()
+    expect(toasts).toEqual([{ text: '这段内容没能保存到电脑，退出账号或关闭星芒后可能丢失' }])
+    expect(pageDraftLabels(scope)).toEqual(['AI 群聊'])
+    saveStartDraft.mockResolvedValue(ok(null))
+    // 回到这一页会再存一次，存成了就不再拦。
+    const again = await open(createDomain({ saveStartDraft }).domain, groupChatKeeperOf(scope))
+    await nextTask()
+    expect(again.getState().draft?.text).toBe('做网页吧')
+    expect(pageDraftLabels(scope)).toEqual([])
+    expect(toasts).toEqual([])
+  })
+
+  it('says that the words of last time cannot be read instead of showing an empty box silently', async () => {
+    const live = await open(createDomain({ readStartDraft: async () => failed('STORAGE_FAILED') }).domain)
+    expect(live.getState()).toMatchObject({ phase: 'ready', draft: null })
+    expect(toasts).toEqual([{ text: '上次没发出去的内容暂时读不出来，请重新打开群聊再试' }])
   })
 
   it('adds no more pictures than can go out together, and says so', async () => {

@@ -30,12 +30,14 @@ export type GroupChatTurnEvent =
     }
   | { readonly type: 'request-resolved'; readonly conversationId: string; readonly requestId: string; readonly confirmed?: boolean }
   | { readonly type: 'completed'; readonly conversationId: string; readonly turnId: string; readonly answer: string }
-  | { readonly type: 'stopped'; readonly conversationId: string; readonly turnId: string; readonly hasProgress: boolean; readonly sendUnconfirmed?: true }
+  | { readonly type: 'stopped'; readonly conversationId: string; readonly turnId: string; readonly hasProgress: boolean; readonly mayHaveCharged?: true; readonly sendUnconfirmed?: true }
   | {
       readonly type: 'failed'
       readonly conversationId: string
       readonly turnId: string
       readonly hasProgress: boolean
+      /** 没有回字，也没确认过没发出去。原样再发一遍可能再扣一次。 */
+      readonly mayHaveCharged?: true
       readonly sendUnconfirmed?: true
       readonly failure: UiDomainError
     }

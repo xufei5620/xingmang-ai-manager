@@ -837,7 +837,7 @@ describe('results that could not be saved', () => {
     expect(f.desk.countUnsavedResults()).toBe(0)
   })
 
-  it('never transfers a pending set of downloads to another account or restores it from disk', async () => {
+  it('hands a pending set of downloads back to the same account only, and never from disk', async () => {
     const f = await fixture()
     const value = f.input()
     await f.desk.generate(7, value, async () => ({
@@ -849,13 +849,41 @@ describe('results that could not be saved', () => {
     f.state.userId = 8
     const download = vi.fn(async () => ({ status: 200, files: [png] }))
     await expect(f.desk.recover(8, f.key(value), { download })).rejects.toThrow()
+    expect(f.desk.countUnsavedResults(8)).toBe(0)
+    expect(f.desk.countUnsavedResults()).toBe(1)
     f.relogin()
     f.state.userId = 7
-    for (const desk of [f.desk, f.open()]) {
-      await expect(desk.recover(7, f.key(value), { download })).rejects.toThrow(/暂无可恢复/)
-      expect((await desk.list(7, f.projectId)).requests[0].assets).toHaveLength(1)
-    }
+    const restarted = f.open()
+    await expect(restarted.recover(7, f.key(value), { download })).rejects.toThrow(/暂无可恢复/)
+    expect((await restarted.list(7, f.projectId)).requests[0].assets).toHaveLength(1)
     expect(download).not.toHaveBeenCalled()
+    expect(f.desk.countUnsavedResults(7)).toBe(1)
+    expect((await f.desk.list(7, f.projectId)).requests).toMatchObject([{ phase: 'save_failed_after_charge', recovery: 'temp-url' }])
+    expect(await f.desk.recover(7, f.key(value), { download })).toMatchObject({ phase: 'saved' })
+    expect(download.mock.calls.flat().filter((item) => typeof item === 'string')).toEqual(['https://files.example.test/one', 'https://files.example.test/two'])
+    expect(f.desk.countUnsavedResults()).toBe(0)
+  })
+
+  it('keeps the addresses still to download when the account changes while the other pictures are being written', async () => {
+    const f = await fixture()
+    const value = f.input()
+    await expect(f.desk.generate(7, value, async () => {
+      setImmediate(() => {
+        f.relogin()
+        f.state.userId = 8
+        void f.desk.list(8, f.projectId).catch(() => undefined)
+      })
+      return { kind: 'link', url: 'https://files.example.test/one', moreUrls: ['https://files.example.test/two'], files: [png] }
+    })).rejects.toThrow()
+    f.relogin()
+    f.state.userId = 7
+    const download = vi.fn(async () => ({ status: 200, files: [png] }))
+    await f.desk.list(7, f.projectId)
+    const saved = await f.desk.recover(7, f.key(value), { download })
+    expect(saved.phase).toBe('saved')
+    expect(saved.assets).toHaveLength(3)
+    expect(download.mock.calls.flat().filter((item) => typeof item === 'string')).toEqual(['https://files.example.test/one', 'https://files.example.test/two'])
+    expect(f.desk.countUnsavedResults()).toBe(0)
   })
 
   it('fetches by the original task id after a restart, and a refused check never means "not submitted"', async () => {
@@ -911,7 +939,7 @@ describe('results that could not be saved', () => {
     expect(await f.desk.recover(7, f.key(value), { task: async () => [mp4] })).toMatchObject({ phase: 'saved' })
   })
 
-  it('shows and stores nothing once another person signed in', async () => {
+  it('shows and stores nothing once another person signed in, and gives it back to the owner later', async () => {
     const f = await fixture()
     const value = f.input()
     const send = async (): Promise<GenerationReply> => {
@@ -921,12 +949,18 @@ describe('results that could not be saved', () => {
       return { kind: 'content', files: [png] }
     }
     await expect(f.desk.generate(7, value, send)).rejects.toThrow()
-    expect(f.desk.countUnsavedResults()).toBe(0)
+    expect(f.desk.countUnsavedResults(8)).toBe(0)
+    expect(f.desk.countUnsavedResults()).toBe(1)
+    expect(f.desk.isHeld(f.key(value))).toBe(true)
+    await expect(f.desk.recover(8, f.key(value))).rejects.toThrow()
     f.state.userId = 7
     f.relogin()
     expect(files(path.join(f.account(), 'assets'))).toEqual([])
     expect(files(path.join(f.account(), 'stash'))).toEqual([])
-    expect((await f.desk.list(7, f.projectId)).requests).toMatchObject([{ phase: 'pending_reconcile' }])
+    expect((await f.desk.list(7, f.projectId)).requests).toMatchObject([{ phase: 'save_failed_after_charge', recovery: 'memory' }])
+    expect(await f.desk.recover(7, f.key(value))).toMatchObject({ phase: 'saved' })
+    expect(f.desk.countUnsavedResults()).toBe(0)
+    expect(f.desk.isHeld(f.key(value))).toBe(false)
   })
 
   it('still saves a result when the same person signed in again meanwhile', async () => {

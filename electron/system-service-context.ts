@@ -336,7 +336,7 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
   // 同一阵子里的检测、装工具、开工具共用一次结果；强制重新检测、装完 Node.js 时重新判断。
   let preferredNodeProbe: { at: number; directory: Promise<string | null> } | null = null
   // Mac、Linux 上 `npm root --global` 每问一次起一个 node 进程；同一份 npm 的答案记到这次运行结束，装过 Node.js 作废。
-  const npmGlobalRoots = createNpmGlobalRootLookup()
+  const npmGlobalRoots = createNpmGlobalRootLookup({ windowsExecutionMode })
   const inspectExecutableMachine = serviceOptions.inspectExecutableMachine ?? inspectWindowsExecutableMachine
   const inspectOfficialUsage = serviceOptions.fetchOfficialChatGptUsage
     ?? (process.env.VITEST ? async () => null : fetchOfficialChatGptUsage)

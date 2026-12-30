@@ -79,6 +79,7 @@ function reviewedUses() {
   allow('electron/tool-path-probe.ts', 'assertToolPathOrigin', xm)
   allow('electron/account-tool-setup-plan.ts', 'describeToolSetupSkip/reason', xm)
   allow('electron/agents/agents-service.ts', "createAgentsService/snapshot/accountLabel if deps.captureAccount()?.lease.siteId === 'xm'", xm)
+  allow('electron/bootstrap/ui-domains/agents.ts', "createAgentsRuntime/confirmDeepSeekSwitch/name if account.lease.siteId === 'xm'", xm)
   allow('electron/remote-control/messages.ts', 'phoneMessages/accountChanged', xm)
   allow('electron/ui-page-names.ts', 'pageNames/1.0/resetConfig', xm)
   for (const provider of ['emptyProvider', 'availableProvider']) {

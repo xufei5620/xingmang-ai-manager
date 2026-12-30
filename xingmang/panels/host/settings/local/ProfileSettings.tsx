@@ -8,7 +8,7 @@ import { ResetCodeDialog } from '../../../pages/account/ResetCodeDialog'
 import { SignOutDialog } from '../../../pages/account/SignOutDialog'
 import { useSupportWarning } from '../../../pages/account/SupportDraftWarning'
 import { useLeaveGuard } from '../../../pages/shared/unsaved-text'
-import { useSettingsAction, type SettingsActionResult } from '../../../pages/settings/use-settings-action'
+import type { SettingsActionResult } from '../../../pages/settings/use-settings-action'
 import { useLatestRequest } from '../../latest-request'
 import { saveBeforeLeaving } from '../../unsaved-work'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
@@ -23,6 +23,21 @@ import { useAvatar } from './use-avatar'
 interface LocalAccount {
   readonly session: AccountSessionSnapshot
   readonly remembered: boolean | null
+}
+
+interface PendingClear {
+  readonly login: string
+  readonly result: Promise<SettingsActionResult>
+}
+
+// 关闭设置不会撤销主进程的清除。只共享还没返回的操作，不缓存登录名或清除结果。
+const pendingClears = new WeakMap<AccountDomainService, PendingClear>()
+
+function profileLogin(session: AccountSessionSnapshot): string | null {
+  if (!session.authenticated || !session.account) return null
+  // 与 host-state 的 sessionSite 一致，旧快照只有账号类型。
+  const site = session.lease?.siteId ?? (session.capabilities.accountKind === 'legacy' ? 'api' : 'xm')
+  return JSON.stringify([site, session.account.userId, session.sessionRevision])
 }
 
 const systemLabels = { windows: 'Windows', macos: 'macOS', linux: 'Linux' } as const
@@ -59,12 +74,11 @@ function useLoginDevices(account: AccountDomainService, supported: boolean, syst
   return { devices: { status: 'ready', systemLabel, others }, reload: retry, refresh }
 }
 
-function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved, showToast }: HostSettingsProps<'avatars'>) {
+function ProfileSettings({ account, domains, platform, runningTaskCount, readLocalWork, unsaved, showToast }: HostSettingsProps<'avatars'>) {
   const loadLocal = useCallback(() => readLocalAccount(account), [account])
   const loadProfile = useCallback(() => account.getProfile(), [account])
-  const { data: local, retry: retryLocal, refresh: refreshLocal, refreshAfterWrite } = useLoaded(loadLocal)
-  const clearing = useSettingsAction()
-  const { data, retry, refresh: refreshProfile } = useLoaded(loadProfile, { retryOnReconnect: true })
+  const { data: localResult, retry: retryLocal, refresh: refreshLocal, refreshAfterWrite } = useLoaded(loadLocal)
+  const { data: profileResult, retry, refresh: refreshProfile } = useLoaded(loadProfile, { retryOnReconnect: true })
   const refresh = useCallback(() => {
     refreshLocal()
     refreshProfile()
@@ -72,6 +86,16 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
   const { avatar, imageUrl } = useAvatar(domains.avatars)
   const [nameDraft, setNameDraft, , trackRename] = useSettingsDraft('display-name')
   const [dialog, setDialog] = useState<'avatar' | 'password' | 'reset-code' | 'sign-out'>()
+  // 同号续登后两份资料会重读。等待读取时别把正在编辑的弹窗换成加载页，换人时整页按账号重建。
+  const [editing, setEditing] = useState<{ local: typeof localResult; data: typeof profileResult }>()
+  if (!dialog && editing) setEditing(undefined)
+  else if (dialog && localResult.status === 'ready' && profileResult.status === 'ready'
+    && (editing?.local !== localResult || editing.data !== profileResult)) setEditing({ local: localResult, data: profileResult })
+  const local = dialog && editing && localResult.status === 'loading' ? editing.local : localResult
+  const data = dialog && editing && profileResult.status === 'loading' ? editing.data : profileResult
+  const [pending, setPending] = useState(() => pendingClears.get(account))
+  const login = local.status === 'ready' ? profileLogin(local.value.session) : null
+  const clearing = pending?.login === login ? pending : undefined
   const checking = useLatestRequest()
   const [signOut, setSignOut] = useState<AccountTasks & { unsavedBoardCount: number }>()
   const [codeNote, setCodeNote] = useState('')
@@ -83,6 +107,18 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
   const { devices, reload: reloadDevices, refresh: refreshDevices } = useLoginDevices(account, capabilities?.supportsLoginDevices ?? false, systemLabels[platform])
 
   useEffect(() => account.subscribe((event) => { if (event.type === 'profile-changed') refresh() }), [account, refresh])
+  useEffect(() => {
+    if (!clearing) return
+    let current = true
+    void clearing.result.then((result) => {
+      if (!current) return
+      setPending(undefined)
+      // 清除已经成功，不等本机状态回读，也不卸载资料页或重读登录设备。
+      if (result.ok) refreshAfterWrite((shown) => ({ ...shown, remembered: false }))
+      else showToast({ text: result.message })
+    })
+    return () => { current = false }
+  }, [clearing, refreshAfterWrite, showToast])
 
   if (local.status !== 'ready' || data.status !== 'ready' || !capabilities) {
     const failure = local.status === 'failed' ? local.message : data.status === 'failed' ? data.message : undefined
@@ -103,7 +139,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
     const current = checking.begin()
     const unsavedBoardCount = await saveBeforeLeaving(unsaved)
     if (!current()) return
-    const tasks = await readAccountTasks(account, '退出登录', runningTaskCount)
+    const tasks = await readAccountTasks(account, '退出登录', runningTaskCount, readLocalWork)
     if (!current()) return
     if (!tasks) return showToast({ text: taskReadFailure })
     setSignOut({ ...tasks, unsavedBoardCount })
@@ -121,12 +157,14 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
     if (message) showToast({ text: message })
   }
 
-  async function clearRemembered() {
-    const result = await clearing.run(() => toAction(() => account.clearRememberedLogin()))
-    if (!result) return
-    // 清除已经成功，不等本机状态回读，也不卸载资料页或重读登录设备。
-    if (result.ok) refreshAfterWrite((shown) => ({ ...shown, remembered: false }))
-    else showToast({ text: result.message })
+  function clearRemembered() {
+    if (!login || pendingClears.get(account)?.login === login) return
+    const next = { login, result: toAction(() => account.clearRememberedLogin()) }
+    pendingClears.set(account, next)
+    setPending(next)
+    void next.result.then(() => {
+      if (pendingClears.get(account) === next) pendingClears.delete(account)
+    })
   }
 
   return (
@@ -135,7 +173,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
         profile={{ kind, name, username: profile.username, email, avatarUrl: imageUrl, hasPassword: true }}
         devices={devices}
         rememberPassword={capabilities.supportsRememberLogin ? remembered : undefined}
-        clearingPassword={clearing.pending}
+        clearingPassword={Boolean(clearing)}
         onRename={capabilities.supportsDisplayNameUpdate ? async (displayName) => {
           const finish = trackRename('昵称')
           try {
@@ -162,7 +200,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
         onCopyUsername={copyUsername}
         needsNewPassword={needsNewPassword}
         onChangePassword={capabilities.supportsChangePassword ? () => setDialog('password') : undefined}
-        onRememberPasswordChange={() => void clearRemembered()}
+        onRememberPasswordChange={clearRemembered}
         onReloadDevices={reloadDevices}
         onSignOutDevice={async (deviceSessionId) => {
           const result = await toAction(() => account.revokeLoginDevice({ deviceSessionId }))

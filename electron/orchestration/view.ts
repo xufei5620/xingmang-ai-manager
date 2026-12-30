@@ -123,15 +123,17 @@ export function usesBalance(team: StoredTeamwork, round: Pick<StoredRound, 'prov
 
 function buildInterruption(team: StoredTeamwork, task: StoredTask): TeamworkInterruption | null {
   if (!task.interruption) return null
-  const { kind, hasProgress, unconfirmed } = task.interruption
+  const { kind, hasProgress, unconfirmed, mayHaveCharged } = task.interruption
   const providerId = task.phase === 'review' ? task.reviewerProviderId ?? task.providerId : task.providerId
-  const round = unconfirmed || kind === 'insufficient-balance' ? team.rounds.filter((item) => item.taskId === task.plan.taskId).at(-1) : undefined
+  const round = unconfirmed || mayHaveCharged || kind === 'insufficient-balance' ? team.rounds.filter((item) => item.taskId === task.plan.taskId).at(-1) : undefined
   // 因余额不足直接等着、没开下一轮时，不能用上一轮执行者的扣费方式替检查者作判断。
   const fromBalance = usesBalance(team, round?.providerId === providerId && (round.state === 'failed' || round.state === 'unconfirmed') ? round : { providerId })
   const allowTopup = kind === 'insufficient-balance' && fromBalance
-  const customerMessage = kind === 'insufficient-balance' && !allowTopup && !unconfirmed
+  const reason = kind === 'insufficient-balance' && !allowTopup && !unconfirmed
     ? '所选 AI 的余额不足，请检查扣费顺序或换一个 AI。'
     : describeInterruption(kind, unconfirmed, round?.state === 'unconfirmed' && fromBalance)
+  // 跟首页对话的停止卡片同一句。
+  const customerMessage = mayHaveCharged && fromBalance ? `${reason.replace(/。$/, '')}。重试可能再次扣费。` : reason
   const switchChoices = team.providers
     .filter((provider) => canWork(provider) && provider.providerId !== providerId)
     .filter((provider) => task.phase === 'work' || provider.providerId !== task.providerId)
@@ -247,7 +249,7 @@ export function buildSnapshot(team: StoredTeamwork, open: OpenRequests): Teamwor
     const view = buildTask(team, task)
     tasks.push(view)
     // 整组停止时界面收起了每项的处理卡。点继续之前也要看得见提醒，恢复后随卡片更新，不写进对话历史。
-    if (team.status === 'stopped' && view.interruption && (task.interruption?.unconfirmed || view.interruption.allowTopup)) {
+    if (team.status === 'stopped' && view.interruption && (task.interruption?.unconfirmed || task.interruption?.mayHaveCharged || view.interruption.allowTopup)) {
       entries.push({ entryId: `interruption-${view.taskId}`, kind: 'notice', icon: 'kept', text: `「${view.title}」${view.interruption.customerMessage}` })
     }
   }

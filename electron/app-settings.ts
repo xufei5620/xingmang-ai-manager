@@ -14,6 +14,7 @@ import {
   assertSafeDataFile,
   ensureSafeDataDirectory,
   readSafeFileBytesSync,
+  readSafeUtf8FileSync,
   removeSafeDataFile,
   renameWithTransientRetry,
 } from './safe-local-data'
@@ -774,6 +775,63 @@ export function readProblemReportingBatch(filePath: string, usageBatch: string):
   return prefs.batch ? usageBatch + ':' + prefs.batch : usageBatch
 }
 
+// An import writes an immutable archive before committing its digest. The same
+// rename publishes both the archive and the new preferences. Keep this local
+// index out of AppSettings, which can be returned to a renderer.
+interface TransferIndex {
+  archives: Record<string, string>
+  themeBatch?: string
+}
+
+const transferDigest = /^[a-f0-9]{64}$/
+
+function transferIndex(content: string | null): TransferIndex {
+  if (!content) return { archives: {} }
+  const value: unknown = JSON.parse(content.replace(/^\uFEFF/, ''))
+  if (!isRecord(value) || value.transferIndex === undefined) return { archives: {} }
+  const index = value.transferIndex
+  if (!isRecord(index) || !isRecord(index.archives)
+    || (index.themeBatch !== undefined && !isRecoveryUuid(index.themeBatch))) throw new Error('无法读取迁移记录')
+  const archives: Record<string, string> = {}
+  for (const [owner, digest] of Object.entries(index.archives)) {
+    if (!transferDigest.test(owner) || typeof digest !== 'string' || !transferDigest.test(digest)) throw new Error('无法读取迁移记录')
+    archives[owner] = digest
+  }
+  return { archives, ...(index.themeBatch ? { themeBatch: index.themeBatch } : {}) }
+}
+
+export function readTransferIndex(filePath: string): TransferIndex {
+  return transferIndex(readSafeUtf8FileSync(filePath, '应用设置文件', MAX_SETTINGS_BYTES))
+}
+
+export function commitDataTransfer(filePath: string, input: {
+  owner: string
+  previous: string | undefined
+  archive: string | undefined
+  themeBatch?: string
+  update: AppSettingsUpdate
+  check(current: AppSettings): void
+}): Promise<void> {
+  return enqueueSettingsOperation(filePath, async () => {
+    const record = readSettingsRecord(filePath, os.homedir())
+    const merged = settingsForWrite(record, input.update, true)
+    const current = readSafeUtf8FileSync(filePath, '应用设置文件', MAX_SETTINGS_BYTES)
+    if ((current === null) !== (record.source === 'new')) throw new Error('本机设置已变化，请重新选择文件')
+    const index = transferIndex(current)
+    if (!transferDigest.test(input.owner) || index.archives[input.owner] !== input.previous
+      || (input.archive !== undefined && !transferDigest.test(input.archive))
+      || (input.themeBatch !== undefined && !isRecoveryUuid(input.themeBatch))) throw new Error('迁移记录已改变，请重新选择文件')
+    input.check(record.settings)
+    if (input.archive) index.archives[input.owner] = input.archive
+    if (input.themeBatch) index.themeBatch = input.themeBatch
+    const content = settingsContent(merged, current, index)
+    if (content === current) return
+    await performAtomicSettingsWrite(filePath, merged, {
+      beforeReplace: () => input.check(record.settings),
+    }, undefined, content)
+  })
+}
+
 function primaryText(filePath: string): string | null {
   try {
     const content = readSettingsContent(filePath)
@@ -783,7 +841,7 @@ function primaryText(filePath: string): string | null {
   }
 }
 
-function settingsContent(settings: AppSettings, current: string | null): string {
+function settingsContent(settings: AppSettings, current: string | null, index = transferIndex(current)): string {
   const next = parseSettingsValue(settings)
   // Keep this local generation out of AppSettings (also returned over IPC).
   // Revoke it in the same atomic replacement as the opt-out. A crash or a
@@ -794,9 +852,22 @@ function settingsContent(settings: AppSettings, current: string | null): string 
   } catch {
     // Do not restore the notice or the generation from a damaged primary.
   }
-  if (!previous) return `${JSON.stringify(next, null, 2)}\n`
-  const problemReportingBatch = previous.enabled === (next.crashReporting !== false) ? previous.batch : randomUUID()
-  return `${JSON.stringify({ ...next, problemReportingNoticeShown: true, problemReportingBatch }, null, 2)}\n`
+  const reporting = previous ? {
+    problemReportingNoticeShown: true,
+    problemReportingBatch: previous.enabled === (next.crashReporting !== false) ? previous.batch : randomUUID(),
+  } : {}
+  const transfer = index.themeBatch || Object.keys(index.archives).length ? { transferIndex: index } : {}
+  const content = `${JSON.stringify({ ...next, ...reporting, ...transfer }, null, 2)}\n`
+  if (Buffer.byteLength(content) > MAX_SETTINGS_BYTES) throw new Error('应用设置文件过大，本次未保存')
+  return content
+}
+
+function preservedTransferIndex(filePath: string, current: string | null, recovery?: SettingsRecovery): TransferIndex {
+  if (!recovery) {
+    if (current === null && settingsFileIdentity(filePath) !== null) throw new Error('无法读取应用设置文件')
+    return transferIndex(current)
+  }
+  return recovery.damagedBackup ? { archives: {} } : readTransferIndex(`${filePath}.bak`)
 }
 
 async function writeDurableUtf8(filePath: string, content: string): Promise<void> {
@@ -827,8 +898,12 @@ async function performAtomicSettingsWrite(
   settings: AppSettings,
   hooks: AppSettingsWriteHooks,
   recovery?: SettingsRecovery,
-  content = settingsContent(settings, primaryText(filePath)),
+  content?: string,
 ): Promise<void> {
+  if (content === undefined) {
+    const current = primaryText(filePath)
+    content = settingsContent(settings, current, preservedTransferIndex(filePath, current, recovery))
+  }
   const directory = path.dirname(filePath)
   const temporaryPath = path.join(directory, `.${path.basename(filePath)}.${randomUUID()}.tmp`)
   const backupPath = `${filePath}.bak`
@@ -929,7 +1004,7 @@ async function writeSettingsIfChanged(
   recovery?: SettingsRecovery,
 ): Promise<boolean> {
   const current = primaryText(filePath)
-  const content = settingsContent(settings, current)
+  const content = settingsContent(settings, current, preservedTransferIndex(filePath, current, recovery))
   if (current === content) return false
   await performAtomicSettingsWrite(filePath, settings, hooks, recovery, content)
   return true

@@ -545,11 +545,15 @@ export default function register({ check, open, visit }) {
     for (let step = 0; step < 40; step += 1) {
       order.push(await page.evaluate(() => {
         const current = document.activeElement
-        return current.closest('.canvas-board-header, .canvas-tools, .canvas-node-tools, .canvas-board-prompt, .canvas-zoom, [data-node]')?.className.split(' ')[0]
+        const area = current.closest('.canvas-board-header, .canvas-tools, .canvas-node-tools, .canvas-board-prompt, .canvas-zoom, [data-node]')?.className.split(' ')[0]
+        return { area, item: current.getAttribute('aria-label') || current.textContent.trim().slice(0, 12) || current.tagName }
       }))
       await page.keyboard.press('Tab')
     }
-    assert.deepEqual([...new Set(order)].filter(Boolean).slice(0, 6), ['canvas-board-header', 'canvas-tools', 'canvas-node', 'canvas-node-tools', 'canvas-board-prompt', 'canvas-zoom'])
+    const areas = [...new Set(order.map(({ area }) => area))].filter(Boolean).slice(0, 6)
+    // 少一块时，光看停过哪几块说不清焦点去了哪。
+    if (areas.length < 6) console.log(`焦点依次停在：${order.map(({ area, item }) => `${area ?? '画布外'} ${item}`).join('，')}`)
+    assert.deepEqual(areas, ['canvas-board-header', 'canvas-tools', 'canvas-node', 'canvas-node-tools', 'canvas-board-prompt', 'canvas-zoom'])
   })
 
   check('asset deletion asks about the current item, keeps it on cancel or Escape, and offers undo', async (page) => {

@@ -30,11 +30,13 @@ import { needsModelReload, needsReinstall, type SendFailure } from '../../pages/
 import type { ComposerAttachment, ComposerFolder, ComposerProvider, ComposerSelection } from '../../pages/home/types'
 import { findSendBlock, isFlashModel } from '../../pages/home/composer-state'
 import { createHostActionRunner } from '../../pages/shared/host-action'
+import type { DroppedFiles } from '../../ui/use-file-drop'
+import { dropAgainHint, folderDropHint, readDroppedFiles } from '../dropped-files'
 import { createLatestRequest } from '../latest-request'
 import { createObservable } from '../observable'
 import { createOpenActions } from '../open-actions'
 import { deliversReply } from '../tools/reply-visibility'
-import { describeMissing, joinExtras, noExtras, toExtras, withoutChosen, type DraftExtras } from './draft-extras'
+import { describeMissing, joinExtras, needsImageConfirmation, noExtras, toExtras, withoutChosen, type DraftAttachmentSlot, type DraftExtras } from './draft-extras'
 import { createDraftKeeper, joinHomeWords, joinWords, outgoingExtrasOf } from './draft-keeper'
 import { replayEvents } from './pending-events'
 import type { UiDomainApi } from '../bridge'
@@ -66,6 +68,8 @@ export interface OpenConversation {
   restoredSkillIds?: readonly string[]
   /** 输入框里的字以前带着、现在没有了的，要客户重新选。 */
   missing?: DraftExtras
+  /** 补齐后也要留着原来的位置，移除附件时才能重新提示。 */
+  draftSlots?: readonly DraftAttachmentSlot[]
   /** 客户在这条对话里改过的选项。没改过就照对话自己记的。 */
   choice?: ChatChoice
   /** 接续的问题还在输入框，不能按默认模型发出去。 */
@@ -134,8 +138,10 @@ export interface ChatSessionState {
     failedMessage?: string
   }
   conversations: Readonly<Record<string, OpenConversation>>
-  /** 文字、选择的名称或删空操作还没有确认写入。 */
+  /** 文字、选择的名称写不进去或没地方写，现在关窗、退出登录就没了。 */
   wordsAtRisk: boolean
+  /** 还在写、或删空还没确认。走的时候会等它写完，不用提醒；这时还不能把界面收起来省内存。 */
+  wordsSaving: boolean
 }
 
 export interface StartProject {
@@ -173,6 +179,7 @@ export const emptyChatState: ChatSessionState = {
   list: { status: 'loading', items: [], nextCursor: null, loadingMore: false },
   conversations: {},
   wordsAtRisk: false,
+  wordsSaving: false,
 }
 
 type SkillSource = Pick<UiDomainApi<SkillsDomainService>, 'listForChat'>
@@ -247,8 +254,8 @@ function resolveHistoryCursor(page: Pick<ChatSessionState['list'], 'items' | 'ne
 }
 
 /** 草稿确认写入后可以靠名称提醒客户重选。建对话、持有工作文件夹或还有待发送的消息时仍不能关。 */
-export function hasUnsentWords({ creating, folderId, conversations, wordsAtRisk }: ChatSessionState): boolean {
-  return wordsAtRisk || creating || folderId !== null || Object.values(conversations).some(({ outgoing, heldQuestions }) =>
+export function hasUnsentWords({ creating, folderId, conversations, wordsAtRisk, wordsSaving }: ChatSessionState): boolean {
+  return wordsAtRisk || wordsSaving || creating || folderId !== null || Object.values(conversations).some(({ outgoing, heldQuestions }) =>
     outgoing !== undefined || heldQuestions?.some(item => !item.dismissed && item.retryExtras?.length))
 }
 
@@ -314,6 +321,48 @@ export function retryImageConflict(view: OpenConversation, provider: ComposerPro
 /** 旧草稿只存显示名。剪贴板图片统一叫“截图”，没有扩展名。 */
 export function isMissingImage(extra: DraftExtras[number]): boolean {
   return extra.kind === 'attachment' && (extra.name === '截图' || iconForFile(extra.name) === 'image')
+}
+
+/** 只按仍在输入框里的附件核对。已经确认的图片不能再按名字抵另一个位置。 */
+function withDraftFiles(current: OpenConversation, attachments: OpenConversation['attachments'], slots = current.draftSlots): OpenConversation {
+  const missing = current.missing ?? noExtras
+  const required: DraftAttachmentSlot[] = [...slots ?? []]
+  for (const extra of missing) {
+    if (extra.kind === 'attachment' && !slots?.some(slot => slot.extra === extra)) {
+      required.push({ extra, image: extra.name === '图片' || isMissingImage(extra) })
+    }
+  }
+  const others = missing.filter(extra => extra.kind !== 'attachment')
+  const unchosen = withoutChosen(others, toExtras([], current.skills))
+  if (!required.length) return { ...current, attachments, missing: current.missing && unchosen }
+  const names = toExtras(attachments, [])
+  const available = attachments.map((file, i) => ({ file, name: names[i].name })).filter(({ file }) => !slots?.some(slot => slot.file === file))
+  const draftSlots = required.map((slot): DraftAttachmentSlot => {
+    if (slot.file && attachments.includes(slot.file)) return slot
+    const empty = { extra: slot.extra, image: slot.image }
+    if (needsImageConfirmation(empty)) return empty
+    const index = available.findIndex(({ file, name }) => name === slot.extra.name && (!slot.image || file.kind === 'image'))
+    return index < 0 ? empty : { ...empty, file: available.splice(index, 1)[0].file }
+  })
+  const { files, left } = retryFiles(draftSlots)
+  return {
+    ...current, draftSlots,
+    attachments: [...files, ...available.map(item => item.file)],
+    missing: [...left, ...unchosen],
+  }
+}
+
+export function retryImageChoice(view: OpenConversation) {
+  const slots = view.draftSlots
+  if (!slots?.some(needsImageConfirmation)) return
+  const file = view.attachments.find(item => item.kind === 'image' && !slots.some(slot => slot.file === item))
+  if (!file) return
+  let number = 0
+  const positions = slots.flatMap((slot, index) => {
+    if (slot.image) number += 1
+    return needsImageConfirmation(slot) ? [{ number, index }] : []
+  })
+  return { file, positions }
 }
 
 function needsIndividualPick(slot: RetrySlot): boolean {
@@ -411,10 +460,13 @@ interface SendOptions {
   skills?: OpenConversation['skills']
   forkChoice?: ChatChoice
   /** 和正在发送的原句一起更新，不能在两次写盘之间留下空草稿。 */
-  composer?: Partial<Pick<OpenConversation, 'text' | 'attachments' | 'skills' | 'restoredSkillIds' | 'missing' | 'forkDraft'>>
+  composer?: Partial<Pick<OpenConversation, 'text' | 'attachments' | 'skills' | 'restoredSkillIds' | 'missing' | 'draftSlots' | 'forkDraft'>>
 }
 
 export type ChatSession = ReturnType<typeof createChatSession>
+
+/** 主进程一条消息最多收这么多，多了它会说。这里只用来决定要不要先把内容读出来。 */
+const maximumAttachments = 5
 
 /** 对话这一块的状态：首页输入框、历史列表、打开过的每条对话。界面只读这一份，点了什么都从这里出去。 */
 export function createChatSession(options: ChatSessionOptions) {
@@ -450,7 +502,10 @@ export function createChatSession(options: ChatSessionOptions) {
   let skillService: SkillSource | null = null
   const skillReads = new Map<string, number>()
   const pendingDefaults = new Map<string, Partial<ChatChoice>>()
-  const drafts = createDraftKeeper({ chat, notify, getState: store.getState, onRestore: restoreDrafts, onRiskChange: (wordsAtRisk) => store.getState().wordsAtRisk !== wordsAtRisk && update({ wordsAtRisk }) })
+  const drafts = createDraftKeeper({ chat, notify, getState: store.getState, onRestore: restoreDrafts, onRiskChange({ atRisk, saving }) {
+    const state = store.getState()
+    if (state.wordsAtRisk !== atRisk || state.wordsSaving !== saving) update({ wordsAtRisk: atRisk, wordsSaving: saving })
+  } })
   store.subscribe(drafts.follow)
 
   function update(change: Partial<ChatSessionState>) {
@@ -1330,7 +1385,7 @@ export function createChatSession(options: ChatSessionOptions) {
     return {
       ...current, outgoing: undefined, outgoingAttachments: undefined, outgoingSkills: undefined, outgoingMissing: undefined, outgoingRepeats: undefined,
       retryChoice: undefined, selectingRetry: false,
-      ...(keepsWriting ? {} : { text: '', attachments: [], skills: [], restoredSkillIds: undefined, missing: undefined }),
+      ...(keepsWriting ? {} : { text: '', attachments: [], skills: [], restoredSkillIds: undefined, missing: undefined, draftSlots: undefined }),
     }
   }
 
@@ -1478,14 +1533,14 @@ export function createChatSession(options: ChatSessionOptions) {
   /** 重新选上了的，不用再说少了它。 */
   function forgetChosen(id: string | null) {
     if (id === null) store.setState((current) => ({ ...current, homeMissing: withoutChosen(current.homeMissing, toExtras(current.homeAttachments, current.homeSkills, folderNameOf(current))) }))
-    else patch(id, (current) => current.missing ? { ...current, missing: withoutChosen(current.missing, toExtras(current.attachments, current.skills)) } : current)
+    else patch(id, current => current.missing?.length ? withDraftFiles(current, current.attachments) : current)
   }
 
   /** 一处草稿：首页的，或者某条对话的。 */
   function changeAttachments(id: string | null, change: (current: ReadonlyArray<ChatMessageAttachmentInput>) => ReadonlyArray<ChatMessageAttachmentInput>) {
-    if (id === null) store.setState((current) => ({ ...current, homeAttachments: change(current.homeAttachments) }))
-    else patch(id, (current) => ({ ...current, attachments: change(current.attachments) }))
-    forgetChosen(id)
+    if (id !== null) return patch(id, current => withDraftFiles(current, change(current.attachments)))
+    store.setState(current => ({ ...current, homeAttachments: change(current.homeAttachments) }))
+    forgetChosen(null)
   }
 
   async function updateSummary(input: { readonly conversationId: string; readonly title?: string; readonly pinned?: boolean }): Promise<void> {
@@ -1577,7 +1632,16 @@ export function createChatSession(options: ChatSessionOptions) {
     /** 客户看过了少了哪几样，不用再写着。null 是首页。 */
     dismissMissing(id: string | null) {
       if (id === null) update({ homeMissing: noExtras, suspendedProject: undefined })
-      else patch(id, (current) => ({ ...current, missing: undefined }))
+      else patch(id, current => ({ ...current, missing: undefined, draftSlots: undefined }))
+    },
+
+    confirmRetryImage(id: string, attachmentId: string, index: number) {
+      patch(id, current => {
+        const choice = retryImageChoice(current)
+        if (!choice || choice.file.attachmentId !== attachmentId || !choice.positions.some(position => position.index === index)) return current
+        const slots = current.draftSlots?.map((slot, i) => i === index ? { ...slot, file: choice.file } : slot)
+        return withDraftFiles(current, current.attachments, slots)
+      })
     },
 
     /** 首页默认用哪一家由主程序定。客户自己选过、或者名单里没有这一家，就不换。 */
@@ -1715,18 +1779,26 @@ export function createChatSession(options: ChatSessionOptions) {
       })
     },
 
-    /** `id` 是 null 时加到首页的输入框。文件只由主程序去选、去读，这里只知道名字和大小。 */
-    async addAttachments(id: string | null, source: 'dialog' | 'paste', homeProvider = store.getState().providerId): Promise<void> {
+    /** `id` 是 null 时加到首页的输入框。选来、贴来的由主程序去读，这里只知道名字和大小；拖来的由这里交内容。 */
+    async addAttachments(id: string | null, from: 'dialog' | 'paste' | DroppedFiles, homeProvider = store.getState().providerId): Promise<void> {
       const { homeAttachments, choices } = store.getState()
       const view = id === null ? undefined : conversation(id)
       const providerId = view?.detail?.providerId ?? homeProvider
-      if ((id !== null && !view?.detail) || picking.has(id)) return
+      if (id !== null && !view?.detail) return
+      // 拖放没有按钮可以变灰，不说一声客户会以为加上了。
+      if (picking.has(id)) return typeof from === 'object' ? notify(dropAgainHint) : undefined
       const { modelId } = id === null ? choices[providerId] ?? emptyChoice : choiceFor(id)
       const acceptsImages = providerOf(providerId).models.find((model) => model.id === modelId)?.acceptsImages ?? true
+      const dropped = typeof from === 'object' ? from : undefined
+      if (dropped && dropped.folders > 0) notify(folderDropHint)
+      if (dropped && dropped.files.length === 0) return
       const started = generation
       picking.add(id)
+      const files = dropped && await readDroppedFiles(dropped, maximumAttachments - (view?.attachments ?? homeAttachments).length)
+      // 读到一半换了账号，上一个人的文件不能交到这个人名下。
+      if (started !== generation) return
       const result = await ask(() => chat.selectAttachments({
-        source,
+        ...(typeof from === 'object' ? { source: 'drop', files } : { source: from }),
         providerId,
         ...(id === null ? {} : { conversationId: id }),
         ...(modelId === null ? {} : { modelId }),
@@ -1791,6 +1863,9 @@ export function createChatSession(options: ChatSessionOptions) {
     openProject(projectId: string) {
       return folders.open(JSON.stringify({ projectId }), () => chat.openProjectFolder({ projectId }), notify, unfinishedMessage)
     },
+
+    /** 只选一个，不替首页选上：分工那一页有自己的输入框。 */
+    chooseFolder: () => pickFolder(() => chat.selectProjectFolder()),
 
     async browseFolder() {
       const folder = await pickFolder(() => chat.selectProjectFolder())
@@ -1936,7 +2011,11 @@ export function createChatSession(options: ChatSessionOptions) {
     },
 
     setText(id: string, text: string) {
-      patch(id, (current) => ({ ...current, text, missing: text.trim() === '' ? undefined : current.missing }))
+      patch(id, current => {
+        // 全选改写时输入框会短暂变空，不能替客户确认忽略附件。
+        const clear = text.trim() === '' && !current.missing?.some(extra => extra.kind === 'attachment')
+        return { ...current, text, missing: clear ? undefined : current.missing }
+      })
     },
 
     choiceFor,
@@ -1993,7 +2072,7 @@ export function createChatSession(options: ChatSessionOptions) {
       }
       void submit(id, text, 'draft', {
         attachments, skills, forkChoice,
-        composer: { text: '', attachments: [], skills: [], restoredSkillIds: undefined, missing: undefined, forkDraft: false },
+        composer: { text: '', attachments: [], skills: [], restoredSkillIds: undefined, missing: undefined, draftSlots: undefined, forkDraft: false },
       })
     },
 
@@ -2067,15 +2146,25 @@ export function createChatSession(options: ChatSessionOptions) {
 
     /** 把那一轮客户的原话重新发一次。只在那一轮什么都没做时才有这个按钮。 */
     retry(id: string, turnId: string) {
-      const messages = conversation(id)?.detail?.messages
+      const view = conversation(id)
+      if (!view?.detail || isBusy(view) || inFlight.has(id)) return
+      const { messages } = view.detail
       // 历史记录补齐后，旧按钮的回调也不能把已经做过的事从头再发。
-      if (!messages || messages.some(message => message.turnId === turnId && message.hasProgress)) return
+      if (messages.some(message => message.turnId === turnId && message.hasProgress)) return
       const asked = messages.find((message) => message.turnId === turnId && message.role === 'user')
       if (!asked) return
       const skills = (asked.skillIds ?? []).map(toChosenSkill)
       if (!asked.attachments?.length) return void submit(id, asked.content, 'action', { skills })
-      // 附件交出去以后主程序就不留了。少带附件重发，等于花钱问另一句话。
-      patch(id, (current) => ({ ...current, text: current.text === '' ? asked.content : current.text, skills: joinSkills(skills, current.skills) }))
+      // 输入框只放一条消息。不能把旧技能带给下一句，也不能借用下一句选的同名附件。
+      if (view.outgoing || view.forking) return notify('请先处理当前未发送的消息，再重试原问题')
+      if (view.text !== '' || view.attachments.length || view.skills.length || view.missing?.length || view.forkDraft || picking.has(id)) {
+        return notify('请先处理输入框里的草稿，再重试原问题')
+      }
+      // 附件交出去以后主程序就不留了。只记名字，等客户补选或明确忽略。
+      const attachments = asked.attachments
+      const missing = toExtras(attachments, [])
+      const draftSlots = missing.map((extra, i) => ({ extra, image: attachments[i].kind === 'image' }))
+      patch(id, current => ({ ...current, text: asked.content, skills, missing, draftSlots }))
       notify('请重新添加附件后再发送')
     },
 

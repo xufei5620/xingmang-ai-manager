@@ -102,8 +102,8 @@ export interface AccountPendingTwoFactorState {
  */
 export interface AccountSessionSnapshot {
   readonly authenticated: boolean
-  /** 退出、切换前用 getSession 现查。只含任务类别和数量，不传任务内容。旧宿主无此字段。`keepsRunning` 是其中照样做完的几项。 */
-  readonly runningWork?: readonly { readonly label: string; readonly count: number; readonly mayCost: boolean; readonly keepsRunning?: number }[]
+  /** 退出、切换前用 getSession 现查。只含任务类别和数量，不传任务内容。旧宿主无此字段。`keepsRunning` 是其中照样做完的几项。`unsaved` 不是任务，是做好了还没存进素材文件夹的作品。 */
+  readonly runningWork?: readonly { readonly label: string; readonly count: number; readonly mayCost: boolean; readonly keepsRunning?: number; readonly unsaved?: true }[]
   readonly sessionRevision: number
   readonly lease: UiAccountLease | null
   readonly account: AccountBasicProfile | null

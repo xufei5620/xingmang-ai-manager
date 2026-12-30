@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { runCommand, trustedCommandEnvironment } from './command-runner'
 import { buildPowerShellModuleImportStatement } from './powershell-module-imports'
 import { isRealmRecord, realmForExplicitSite } from './realm-account'
-import { assertRecoveryPath, ensureRecoveryDirectory, readRecoveryFile, recoveryDirectoryExists, resumeGenerationPublication, writeRecoveryJson } from './recovery-files'
+import { assertRecoveryPath, ensureRecoveryDirectory, readRecoveryFile, readRecoveryFileSnapshot, recoveryDirectoryExists, resumeGenerationPublication, writeRecoveryJson } from './recovery-files'
 import { isRecoveryOwner, isRecoveryUuid, parseStrictJson, type RecoveryMediaAsset, type RecoveryOwner } from './recovery-inbox-v1'
 import { localPathPresentSync } from './safe-local-data'
 import { encodeWindowsPowerShellCommand, resolveWindowsPowerShellExecutable } from './windows-elevation'
@@ -306,7 +306,10 @@ export function objectIndex(directory: string): string {
 
 export function guardRecoveryFile(file: string): () => void {
   assertRecoveryPath(file)
-  const before = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false })
+  return fileGuard(file, fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }))
+}
+
+function fileGuard(file: string, before: fs.BigIntStats | undefined): () => void {
   if (!before?.isFile() || before.nlink !== 1n) invalid()
   return () => {
     const now = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false })
@@ -325,13 +328,13 @@ function directoryGuard(directory: string): () => void {
 
 async function requiredDocument(file: string, current: () => void, guards: Array<() => void>): Promise<unknown> {
   current()
-  const check = guardRecoveryFile(file)
-  const bytes = await readRecoveryFile(file, jsonLimit)
+  const snapshot = await readRecoveryFileSnapshot(file, jsonLimit)
   current()
+  if (!snapshot) invalid()
+  const check = fileGuard(file, snapshot.stats)
   check()
-  if (!bytes) invalid()
   guards.push(check)
-  return parseStrictJson(bytes, jsonLimit)
+  return parseStrictJson(snapshot.bytes, jsonLimit)
 }
 
 async function openRoot(registry: Registry, rootId: string): Promise<RecoveryRoot> {

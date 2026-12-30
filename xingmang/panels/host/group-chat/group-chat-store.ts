@@ -16,14 +16,18 @@ import type { ComposerAttachment } from '../../pages/home/types'
 import type { GroupChatDevice, GroupChatDialog, GroupChatDraft, GroupChatFollowUp, GroupChatFollowUpDraft, GroupChatPicture, GroupChatProject, GroupChatRoundTexts, UndoNotice } from '../../pages/group-chat/types'
 import { listUnrestored, needsRoundRead, toUndoNotice, versionLabel } from '../../pages/group-chat/group-chat-state'
 import type { ToastMessage } from '../../ui/Toast'
+import type { DroppedFiles } from '../../ui/use-file-drop'
 import type { UiDomainApi, UiDomainBaseErrorCode } from '../bridge'
+import { dropAgainHint, folderDropHint, readDroppedFiles } from '../dropped-files'
 import { createObservable, type Observable } from '../observable'
+import { createStartDraftMemory, forgetStartDraft, restoreStartDraft, saveStartDraft, startRequestOf, toStartInput, type StartDraftMemory } from './start-draft'
 import { createFollowUpMemory, editFollowUp, emptyFollowUp, forgetFollowUp, imageChips, restoreFollowUps, retryFollowUpSaves, sendFollowUp, uniqueImages, type FollowUpMemory } from './follow-up-drafts'
 
 export { emptyFollowUp } from './follow-up-drafts'
 
 /** 契约里的 `GROUP_CHAT_LIMITS.imageBytes`。这一层只能从契约引入类型，两个数由用例核对。 */
 export const maximumImageBytes = 6 * 1024 ** 2
+const maximumImages = 8
 
 export type GroupChatDomain = UiDomainApi<GroupChatDomainService>
 type GroupChatOutcome<TData> = UiResult<TData, GroupChatErrorCode | UiDomainBaseErrorCode>
@@ -49,6 +53,7 @@ export interface GroupChatKeeper {
   work: GroupChatWork
   pendingStart: PendingStart | null
   followUp: FollowUpMemory
+  startDraft: StartDraftMemory
   startError: string | null
   /** 加过的图片。界面只画名字，发送时按编号换回来。 */
   images: Map<string, ChatMessageAttachmentInput>
@@ -87,7 +92,7 @@ export interface GroupChatStore extends Observable<GroupChatStoreState> {
   openGroup(groupId: string): void
   changeDraft(change: Partial<GroupChatDraft>): void
   browseFolder(): Promise<void>
-  addImages(groupId: string | null, source?: 'paste'): Promise<void>
+  addImages(groupId: string | null, source?: 'paste' | DroppedFiles): Promise<void>
   start(): Promise<void>
   cancelStart(groupId: string): Promise<void>
   changeFollowUp(groupId: string, change: Partial<GroupChatFollowUpDraft>): void
@@ -123,7 +128,7 @@ const loadingPicture: GroupChatPicture = { status: 'loading' }
 const maximumRoundReads = 4
 
 export function createGroupChatKeeper(): GroupChatKeeper {
-  return { account: null, work: emptyWork, pendingStart: null, followUp: createFollowUpMemory(), startError: null, images: new Map(), requests: new Map() }
+  return { account: null, work: emptyWork, pendingStart: null, followUp: createFollowUpMemory(), startDraft: createStartDraftMemory(), startError: null, images: new Map(), requests: new Map() }
 }
 
 /** 默认勾上前两家能用的：一家算不上群聊，全勾上花得多。 */
@@ -348,13 +353,22 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
     if (result && mine === inspections) set({ inspection: result.data })
   }
 
+  function keepDraft(draft: GroupChatDraft): void {
+    const input = toStartInput(keeper, draft, store.getState().members)
+    const { text, folder, attachments } = input
+    const saved = { clientRequestId: startRequestOf(keeper, input, createId).id, text, providerIds: draft.providerIds, folder, attachments }
+    void saveStartDraft(keeper, domain, saved, (failure) => { if (!disposed) notify({ text: failure }) })
+  }
+
   function changeDraft(change: Partial<GroupChatDraft>): void {
     if (keeper.pendingStart) return
     const { draft, members } = store.getState()
     const current = draft ?? createEmptyDraft(members)
     // 换了文件夹，上一个文件夹里点过的同意不带过来。
     const consent = change.folder ? { includeSecretFiles: false, downloadCloudFiles: false } : {}
-    set({ draft: { ...current, ...consent, ...change } })
+    const next = { ...current, ...consent, ...change }
+    set({ draft: next })
+    keepDraft(next)
     if (change.folder?.kind === 'project') void inspect(change.folder.folderId)
     else if (change.folder) {
       inspections += 1
@@ -387,10 +401,6 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       if (group && currentGroupId === groupId) readMissingAnswers(group)
       if (currentGroupId === null || currentGroupId === groupId) reportFollowUpError(groupId)
     },
-  }
-
-  function imagesOf(attachments: readonly ComposerAttachment[]): ChatMessageAttachmentInput[] {
-    return attachments.flatMap(({ id }) => keeper.images.get(id) ?? [])
   }
 
   async function chooseFolder(): Promise<string | undefined> {
@@ -474,10 +484,11 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
         return undefined
       }
       const starting = keeper.pendingStart
-      const [snapshot, members, saved] = await Promise.all([
+      const [snapshot, members, saved, savedStart] = await Promise.all([
         read(() => domain.getSnapshot()),
         read(() => domain.listMembers()),
         domain.listFollowUpDrafts().catch(() => undefined),
+        domain.readStartDraft().catch(() => undefined),
       ])
       if (disposed || mine !== loads) return
       if (!snapshot || !members) {
@@ -497,6 +508,15 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       if (saved?.ok) restoreFollowUps(keeper, groups, saved.data)
       else if (saved?.error.code !== 'ACCOUNT_SWITCHED') notify({ text: '上次的追问草稿暂时读不出来，请重新打开群聊再试' })
       retryFollowUpSaves(memory, domain)
+      // 在这一页写过新的，不拿上次的盖掉。
+      if (!keeper.startDraft.loaded && keeper.work.draft === null) {
+        if (savedStart?.ok) {
+          keeper.startDraft.loaded = true
+          if (savedStart.data) keeper.work = { ...keeper.work, draft: restoreStartDraft(keeper, members, savedStart.data) }
+        } else if (savedStart?.error.code !== 'ACCOUNT_SWITCHED') notify({ text: '上次没发出去的内容暂时读不出来，请重新打开群聊再试' })
+      } else if (keeper.startDraft.notSaved && keeper.startDraft.latest) {
+        void saveStartDraft(keeper, domain, keeper.startDraft.latest, (failure) => { if (!disposed) notify({ text: failure }) })
+      }
       const { currentGroupId, draft, followUps } = keeper.work
       set({ phase: 'ready', groups: accepted.reduce(placeGroup, groups), members, unreadable: snapshot.unreadable, draft, followUps, currentGroupId: groups.some(({ groupId }) => groupId === currentGroupId) ? currentGroupId : null })
       if (draft?.folder.kind === 'project') void inspect(draft.folder.folderId)
@@ -524,9 +544,16 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       if (folderId) changeDraft({ folder: { kind: 'project', folderId } })
     }),
 
-    addImages: (groupId, source) => once('choose-images', async () => {
+    // 拖放没有按钮可以变灰，不说一声客户会以为加上了。
+    addImages: async (groupId, source) => typeof source === 'object' && !disposed && inFlight.has('choose-images') ? notify({ text: dropAgainHint }) : once('choose-images', async () => {
       const attachments = () => (groupId === null ? store.getState().draft?.attachments : store.getState().followUps[groupId]?.attachments) ?? []
-      const result = await ask(() => domain.chooseImages({ attached: attachments().length, ...(source ? { source } : {}) }), '图片添加失败，请重试')
+      const dropped = typeof source === 'object' ? source : undefined
+      if (dropped && dropped.folders > 0) notify({ text: folderDropHint })
+      if (dropped && dropped.files.length === 0) return
+      const files = dropped && await readDroppedFiles(dropped, maximumImages - attachments().length)
+      // 读到一半换了账号，上一个人的图片不能交到这个人名下。
+      if (disposed) return
+      const result = await ask(() => domain.chooseImages({ attached: attachments().length, ...(files ? { files } : source === 'paste' ? { source } : {}) }), '图片添加失败，请重试')
       if (!result) return
       const { images: chosen, skippedReason } = result.data
       if (chosen.length === 0) {
@@ -555,30 +582,23 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
     start: () => once('start', async () => {
       const draft = store.getState().draft
       if (!draft || keeper.pendingStart || store.getState().busy) return
-      const available = store.getState().members.filter((member) => member.available).map(({ providerId }) => providerId)
-      const input = {
-        text: draft.text,
-        // 选好以后变得不能用的，界面上已经不显示成选中了。
-        providerIds: draft.providerIds.filter((id) => available.includes(id)),
-        folder: draft.folder,
-        includeSecretFiles: draft.includeSecretFiles,
-        downloadCloudFiles: draft.downloadCloudFiles,
-        attachments: imagesOf(draft.attachments),
-      }
+      const input = toStartInput(keeper, draft, store.getState().members)
       // 扫描大文件夹时页面可能已换过几次。回话先记在这一次登录下，再交给现在打开的页面。
       const sending: PendingStart = { finish: finishStart }
       keeper.pendingStart = sending
       set()
       let outcome: GroupChatOutcome<GroupChatView> | undefined
+      const request = startRequestOf(keeper, input, createId)
+      keeper.requests.set('start', request)
       try {
-        outcome = await domain.start({ clientRequestId: requestIdFor('start', input), ...input })
+        outcome = await domain.start({ clientRequestId: request.id, ...input })
       } catch {
         // 抛出的原文可能带路径，不给客户看。
       }
       if (keeper.pendingStart !== sending) return
       keeper.pendingStart = null
       if (outcome?.ok) {
-        keeper.requests.delete('start')
+        forgetStartDraft(keeper)
         keeper.work = { ...keeper.work, draft: null, currentGroupId: keeper.work.currentGroupId ?? outcome.data.groupId }
         sending.accepted = outcome.data
       } else if (outcome?.error.code !== 'ACCOUNT_SWITCHED') {

@@ -18,6 +18,7 @@ declare global {
   interface Window {
     homeHost: {
       calls: Array<readonly [name: string, input?: unknown]>
+      nextPicture?: { attachmentId: string; name: string }
       /** 这台电脑上装着的技能。null 是读不出来。 */
       skills: ReadonlyArray<{ readonly id: string; readonly name: string; readonly summary: string }> | null
       /** “打开文件夹”没打开时的原因。null 是打开了。 */
@@ -323,9 +324,12 @@ const fake = createFakeBridge({
       calls.push(['select-folder', {}])
       return ok({ canceled: false, folder: { folderId: 'folder-1', displayName: '网店', isDefaultWorkspace: false } })
     },
-    async selectAttachments() {
-      calls.push(['select-attachments'])
-      return ok({ canceled: false, added: [{ attachmentId: 'picture-1', name: '订单.png', kind: 'image', sizeBytes: 42 }], limits: catalog.attachmentLimits })
+    async selectAttachments({ files }: Parameters<ChatBridgeService['selectAttachments']>[0] = {}) {
+      calls.push(files ? ['drop', files.map(({ name, bytes }) => [name, bytes.length])] : ['select-attachments'])
+      if (files) return ok({ canceled: false, added: files.map(({ name, sizeBytes }) => ({ attachmentId: name, name, kind: 'text', sizeBytes })), limits: catalog.attachmentLimits })
+      const picture = window.homeHost.nextPicture ?? { attachmentId: 'picture-1', name: '订单.png' }
+      delete window.homeHost.nextPicture
+      return ok({ canceled: false, added: [{ ...picture, kind: 'image', sizeBytes: 42 }], limits: catalog.attachmentLimits })
     },
     async getProjectFolderStatus(input: Parameters<ChatBridgeService['getProjectFolderStatus']>[0]) {
       if ('conversationId' in input) {

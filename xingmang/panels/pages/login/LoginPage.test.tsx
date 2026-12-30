@@ -503,6 +503,65 @@ describe('LoginPage', () => {
     expect(resetHtml).toContain('data-login-field="lnk"')
   })
 
+  it('keeps both exits closed from the last digit until the two-factor reply arrives', async () => {
+    const onReturnToAccount = vi.fn()
+    const onLeaveTwoFactor = vi.fn()
+    const onVerifyCode = vi.fn(async (): Promise<LoginActionResult> => ({
+      error: { field: 'c6', message: '正在处理，请稍后重试', highlightBox: false },
+    }))
+    const props: LoginPageProps = {
+      initialState: { step: 'code', codePurpose: '2fa' }, returningAccountName: '示例',
+      onReturnToAccount, onLeaveTwoFactor, onVerifyCode,
+    }
+    const exits = (tree: ReactNode) => ['login-return', 'login-back'].map((name) =>
+      findElement(tree, (element) => element.type === 'button' && String(element.props.className).includes(name)))
+    let tree = renderWithHooks(props)
+    const beforeRender = exits(tree)
+    findElement(tree, (element) => element.props['data-login-field'] === 'c6')
+      ?.props.onChange?.({ target: { value: '123456' }, nativeEvent: { inputType: 'insertText' } })
+    expect(onVerifyCode).toHaveBeenCalledOnce()
+    for (const exit of beforeRender) exit?.props.onClick?.()
+    expect(onReturnToAccount).not.toHaveBeenCalled()
+    expect(onLeaveTwoFactor).not.toHaveBeenCalled()
+    tree = renderWithHooks(props, false)
+    for (const exit of exits(tree)) expect(exit?.props.disabled).toBe(true)
+    await Promise.resolve()
+    tree = renderWithHooks(props, false)
+    for (const exit of exits(tree)) expect(exit?.props.disabled).toBeFalsy()
+    exits(tree)[0]?.props.onClick?.()
+    expect(onReturnToAccount).toHaveBeenCalledOnce()
+  })
+
+  it('blocks both return buttons while a two-factor backup code is submitted', () => {
+    const tree = renderWithHooks({ initialState: { step: 'bak', codePurpose: '2fa' }, returningAccountName: '示例', submitting: true })
+    for (const name of ['login-return', 'login-back']) {
+      const button = findElement(tree, (element) => element.type === 'button' && String(element.props.className).includes(name))
+      expect(button?.props.disabled).toBe(true)
+    }
+  })
+
+  it.each(['busy', 'rejected', 'empty'])('offers an explicit two-factor retry without erasing the code (%s)', async (kind) => {
+    const onVerifyCode = vi.fn(async (): Promise<LoginActionResult> => {
+      if (kind === 'rejected') throw new Error('unavailable')
+      if (kind === 'empty') return {}
+      return { error: { message: '服务繁忙，请稍后重试', field: 'c6', highlightBox: false } }
+    })
+    const props: LoginPageProps = { initialState: { step: 'code', codePurpose: '2fa' }, onVerifyCode }
+    const input = (tree: ReactNode) => findElement(tree, (element) => element.props['data-login-field'] === 'c6')
+    let tree = renderWithHooks(props)
+    input(tree)?.props.onChange?.({ target: { value: '123456' }, nativeEvent: { inputType: 'insertText' } })
+    await Promise.resolve()
+    tree = renderWithHooks(props, false)
+    expect(input(tree)?.props.value).toBe('123456')
+    expect(input(tree)?.props['aria-invalid']).toBe(false)
+    expect(renderToStaticMarkup(tree)).toContain('重试验证')
+    expect(onVerifyCode).toHaveBeenCalledOnce()
+    findElement(tree, (element) => element.type === 'form')?.props.onSubmit?.({ preventDefault() {} })
+    await Promise.resolve()
+    expect(onVerifyCode).toHaveBeenCalledTimes(2)
+    expect(onVerifyCode).toHaveBeenLastCalledWith('123456', 'two-factor')
+  })
+
   it('keeps the two-factor code on a network failure and only retries on explicit submit', async () => {
     const onOpenNetworkSettings = vi.fn()
     const onVerifyCode = vi.fn(async (): Promise<LoginActionResult> => ({ error: { message: '验证码不正确', field: 'c6' } }))

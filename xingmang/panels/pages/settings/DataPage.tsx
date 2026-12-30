@@ -24,7 +24,7 @@ export interface StorageUsage {
   reclaimableLabel?: string
 }
 
-export type DataDialog = 'backups' | 'export' | 'import' | 'legal'
+export type DataDialog = 'backups' | 'export' | 'import' | 'transferred' | 'legal'
 
 export interface DataTransfer {
   exportParts: ReadonlyArray<ExportPart>
@@ -32,6 +32,8 @@ export interface DataTransfer {
   importState: ImportState
   exportHandlers: ExportHandlers
   importHandlers: ImportHandlers
+  onDismiss?(): void
+  renderTransferred?(onClose: () => void): ReactNode
 }
 
 export interface PrivacyProps {
@@ -153,6 +155,10 @@ export function DataPage(props: DataPageProps) {
   const { transfer, legalDocuments } = props
   const [dialog, setDialog] = useState(props.initialDialog)
   const closeDialog = () => setDialog(undefined)
+  function leaveTransfer(next?: 'transferred') {
+    transfer?.onDismiss?.()
+    setDialog(next)
+  }
   return (
     <SettingsPage section="privacy">
       <SettingsHeading>占用空间</SettingsHeading>
@@ -167,6 +173,11 @@ export function DataPage(props: DataPageProps) {
         </SettingsRow>
         {transfer && <SettingsRow title="导出设置和对话记录"><Button onClick={() => setDialog('export')}><Icon name="download" size={16} />导出</Button></SettingsRow>}
         {transfer && <SettingsRow title="从其他电脑导入"><Button onClick={() => setDialog('import')}><Icon name="upload" size={16} />导入</Button></SettingsRow>}
+        {transfer?.renderTransferred && (
+          <SettingsRow title="导入的对话" description="仅当前账号可在本机查看文字副本">
+            <Button aria-label="查看导入的对话" onClick={() => setDialog('transferred')}>查看</Button>
+          </SettingsRow>
+        )}
       </SettingsCard>
       <SettingsHeading>隐私</SettingsHeading>
       <SettingsCard>
@@ -175,8 +186,16 @@ export function DataPage(props: DataPageProps) {
         {legalDocuments && <SettingsRow title="用户协议和隐私政策"><Button aria-label="查看用户协议和隐私政策" onClick={() => setDialog('legal')}>查看</Button></SettingsRow>}
       </SettingsCard>
       {dialog === 'backups' && <BackupDialog backups={props.backups} limit={props.backupLimit} {...props.backupHandlers} onClose={closeDialog} />}
-      {transfer && dialog === 'export' && <ExportDialog parts={transfer.exportParts} state={transfer.exportState} {...transfer.exportHandlers} onClose={closeDialog} />}
-      {transfer && dialog === 'import' && <ImportDialog state={transfer.importState} {...transfer.importHandlers} onClose={closeDialog} />}
+      {transfer && dialog === 'export' && <ExportDialog parts={transfer.exportParts} state={transfer.exportState} {...transfer.exportHandlers} onClose={() => leaveTransfer()} />}
+      {transfer && dialog === 'import' && (
+        <ImportDialog
+          state={transfer.importState}
+          {...transfer.importHandlers}
+          onViewConversations={transfer.renderTransferred ? () => leaveTransfer('transferred') : transfer.importHandlers.onViewConversations}
+          onClose={() => leaveTransfer()}
+        />
+      )}
+      {dialog === 'transferred' && transfer?.renderTransferred?.(closeDialog)}
       {legalDocuments && dialog === 'legal' && <LegalDialog documents={legalDocuments} onClose={closeDialog} />}
     </SettingsPage>
   )

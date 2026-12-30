@@ -98,7 +98,11 @@ function installFakeHost() {
   window.xingmangUi = {
     window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
     account: service({
-      getSession: async () => ok(session), getProfile: async () => ok(session.account),
+      getSession: async () => ok(window.restoringLogin ? {
+        ...session, authenticated: false, account: null, lease: null,
+        restoring: { userId, retrying: true, customerMessage: '暂时连不上账号服务' },
+      } : { ...session, runningWork: window.runningWork }),
+      getProfile: async () => ok(session.account),
       subscribe: (listener) => { accountListeners.add(listener); return () => accountListeners.delete(listener) },
       logout: async () => { calls.push('logout'); return ok(session) },
       listSavedAccounts: async () => ok([
@@ -109,7 +113,10 @@ function installFakeHost() {
     }),
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
-    domains: { list: async () => ok({ ready: Object.keys(domains), failed: [] }), forSession: () => domains },
+    domains: {
+      list: async () => ok({ ready: Object.keys(domains).concat(window.closeService ? ['closeWindow'] : []), failed: [] }),
+      forSession: () => window.closeService ? { ...domains, closeWindow: window.closeService } : domains,
+    },
   }
 }
 
@@ -271,7 +278,161 @@ export default function register({ check, open, visit }) {
     await page.getByTitle('切换账号').click()
     await page.getByRole('menuitemradio', { name: /另一位/ }).click()
   }
+  function offlineHome() {
+    window.restoringLogin = true
+    window.reports = []
+    window.closeService = {
+      subscribe: (listener) => { window.askClose = listener; return () => { window.askClose = null } },
+      reportUnsaved: async (report) => {
+        window.reports.push(report)
+        if (window.deferFailure) {
+          window.deferFailure = false
+          await new Promise(resolve => { window.failReport = resolve })
+          throw new Error('report failed')
+        }
+        if (window.refuseNextReport || window.refuseReports) {
+          window.refuseNextReport = false
+          return { ok: false, error: { code: 'EXPIRED' } }
+        }
+        window.lastReport = report
+        return { ok: true, data: { noted: true } }
+      },
+      confirmShown: async () => ({ ok: true, data: { shown: true } }),
+      answer: async ({ choice }) => { window.calls.push(choice); return { ok: true, data: { accepted: true } } },
+    }
+  }
+
+  checkHost('offline home protects the draft on close and logout until the same account saves it', async (page) => {
+    const input = page.locator('.composer textarea').first()
+    const text = '这段文字还没有存到本机'
+    await input.fill(text)
+    assert.deepEqual(await page.evaluate(() => window.lastReport), { boardCount: 0, chatDraft: 'text' })
+    await page.evaluate(() => window.askClose({
+      type: 'close-asked', requestId: 'offline', runningTaskCount: 0, unsavedBoardCount: 0,
+      quitWarning: '对话草稿中未保存的文字在退出后不会保留。请取消退出，先复制原文。',
+    }))
+    const close = page.getByRole('dialog', { name: '关闭窗口' })
+    await close.getByRole('radio', { name: /退出星芒/ }).click()
+    assert.match(await close.innerText(), /对话草稿.*退出后不会保留.*复制/)
+    await close.getByRole('button', { name: '取消' }).click()
+    await page.getByRole('button', { name: '正在登录 的账号' }).click()
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    const ask = page.getByRole('dialog', { name: '退出登录' })
+    assert.match(await ask.innerText(), /正在恢复登录.*重新输入密码.*对话草稿.*退出登录.*不会保留.*复制/)
+    assert.doesNotMatch(await ask.innerText(), /这段文字/)
+    await ask.getByRole('button', { name: '取消' }).click()
+    assert.equal(await input.inputValue(), text)
+    assert.deepEqual(await page.evaluate(() => window.calls), ['cancel'])
+    await page.evaluate(() => { window.restoringLogin = false; window.renew() })
+    await page.waitForFunction(() => window.lastReport.chatDraft === undefined)
+    assert.equal(await input.inputValue(), text)
+    assert.deepEqual(await page.evaluate(() => window.lastReport), { boardCount: 0 })
+  }, offlineHome)
+
+  checkHost('offline home retries a rejected draft report without waiting for a focus change', async (page) => {
+    const input = page.locator('.composer textarea').first()
+    await page.evaluate(() => { window.refuseNextReport = true })
+    await input.fill('开机后先写下这句话')
+    const report = { boardCount: 0, chatDraft: 'text' }
+    assert.deepEqual(await page.evaluate(() => window.reports), [report, report])
+    assert.deepEqual(await page.evaluate(() => window.lastReport), report)
+    await page.evaluate(() => { window.refuseNextReport = true })
+    await input.fill('')
+    assert.deepEqual(await page.evaluate(() => window.lastReport), { boardCount: 0 })
+    await page.evaluate(() => { window.refuseReports = true })
+    await input.fill('持续失败也只重试一次')
+    assert.deepEqual(await page.evaluate(() => window.reports.slice(4)), [report, report])
+  }, offlineHome)
+
+  checkHost('offline home ignores a late report failure after the customer clears the input', async (page) => {
+    const input = page.locator('.composer textarea').first()
+    await page.evaluate(() => { window.deferFailure = true })
+    await input.fill('后来删掉的字')
+    await input.fill('')
+    await page.evaluate(() => window.failReport())
+    assert.deepEqual(await page.evaluate(() => window.reports), [{ boardCount: 0, chatDraft: 'text' }, { boardCount: 0 }])
+    await page.getByRole('button', { name: '正在登录 的账号' }).click()
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    const ask = page.getByRole('dialog', { name: '退出登录' })
+    assert.doesNotMatch(await ask.innerText(), /草稿|复制/)
+    await ask.getByRole('button', { name: '退出登录' }).click()
+    await page.waitForFunction(() => window.calls.length > 0)
+    assert.deepEqual(await page.evaluate(() => window.calls), ['logout'])
+  }, offlineHome)
+
+  checkHost('offline home still warns when sign-in finishes before the first report and the draft does not fit', async (page) => {
+    const input = page.locator('.composer textarea').first()
+    await page.evaluate(() => { window.deferFailure = true })
+    await input.fill('恢复登录时一直没存进去的草稿')
+    await page.evaluate(() => {
+      window.xingmangUi.chat.saveDraft = async () => ({ ok: true, data: { kept: false, problem: 'no-room' } })
+      window.restoringLogin = false
+      window.renew()
+    })
+    await page.getByText(/没发出去的文字太多/).waitFor()
+    await page.evaluate(() => window.failReport())
+    assert.deepEqual(await page.evaluate(() => window.lastReport), { boardCount: 0, chatDraft: 'text' })
+    await leaveAccount(page, 'logout')
+    const ask = page.getByRole('dialog', { name: '退出登录' })
+    assert.match(await ask.innerText(), /对话草稿.*退出登录.*不会保留.*复制/)
+    await ask.getByRole('button', { name: '取消' }).click()
+    assert.equal(await input.inputValue(), '恢复登录时一直没存进去的草稿')
+    assert.deepEqual(await page.evaluate(() => window.calls), [])
+  }, offlineHome)
+
+  checkHost('a draft that is still being written to disk is not called lost, one that could not be written is', async (page) => {
+    const input = page.locator('.composer textarea').first()
+    await page.evaluate(() => {
+      window.xingmangUi.chat.saveDraft = () => new Promise((resolve) => { window.finishSave = resolve })
+    })
+    await input.fill('刚打完就关窗口')
+    await page.waitForFunction(() => window.finishSave)
+    assert.equal(await page.evaluate(() => window.lastReport?.chatDraft), undefined)
+    await page.evaluate(() => window.finishSave({ ok: true, data: { kept: false, problem: 'no-room' } }))
+    await page.waitForFunction(() => window.lastReport?.chatDraft === 'text')
+    await leaveAccount(page, 'logout')
+    const ask = page.getByRole('dialog', { name: '退出登录' })
+    assert.match(await ask.innerText(), /对话草稿.*退出登录.*不会保留.*复制/)
+    await ask.getByRole('button', { name: '取消' }).click()
+    assert.deepEqual(await page.evaluate(() => window.calls), [])
+  }, () => {
+    window.closeService = {
+      subscribe: () => () => undefined,
+      reportUnsaved: async (report) => { window.lastReport = report; return { ok: true, data: { noted: true } } },
+      confirmShown: async () => ({ ok: true, data: { shown: true } }),
+      answer: async () => ({ ok: true, data: { accepted: true } }),
+    }
+  })
+
   const draftText = '现在每周五汇总'
+  checkHost('one sign-out question covers the unsaved support draft and a running Bot', async (page) => {
+    await page.keyboard.press('F1')
+    await goTo(page, '提交问题')
+    const support = page.getByRole('dialog', { name: '联系客服' })
+    const input = support.getByRole('textbox', { name: '问题描述' })
+    await input.fill('这里还没写完')
+    await page.keyboard.press('Escape')
+    await support.waitFor({ state: 'detached' })
+    for (const choice of ['取消', '退出登录']) {
+      await leaveAccount(page, 'logout')
+      const warning = page.getByRole('alertdialog', { name: '退出登录' }).or(page.getByRole('dialog', { name: '退出登录' }))
+      await warning.getByText(/客服草稿里未保存的文字/).waitFor()
+      assert.match(await warning.innerText(), /Bot/)
+      assert.deepEqual(await page.evaluate(() => window.calls), [])
+      await confirmAfterPaint(page, warning.getByRole('button', { name: choice }))
+      if (choice === '取消') {
+        await page.keyboard.press('Escape')
+        await page.keyboard.press('F1')
+        await goTo(page, '提交问题')
+        assert.equal(await input.inputValue(), '这里还没写完')
+        await page.keyboard.press('Escape')
+        await support.waitFor({ state: 'detached' })
+      }
+    }
+    await page.waitForFunction(() => window.calls.length > 0)
+    assert.deepEqual(await page.evaluate(() => window.calls), ['logout'])
+  }, () => { window.runningWork = [{ label: 'Bot', count: 1, mayCost: true }] })
+
   const editBothDrafts = async (page, withScreenshot = false) => {
     await page.keyboard.press('F1')
     await goTo(page, '提交问题')

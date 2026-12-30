@@ -28,6 +28,8 @@ interface Conversation {
   readonly latestSave: LatestRequest
   storage?: DraftStorage
   loaded: boolean
+  /** 眼前这句已经在本机存好，退出以后还能找回。 */
+  stored: boolean
   draft: TeamworkDraft
 }
 
@@ -37,6 +39,7 @@ function update(entry: Conversation, draft: TeamworkDraft, receipt?: TeamworkSna
 }
 
 async function save(entry: Conversation, storage: DraftStorage) {
+  entry.stored = false
   const current = entry.latestSave.begin()
   const { text, requestId, unconfirmed } = entry.draft
   // 每次编辑立即交给主进程排队，不等切页或退出才动手。只让最后一笔的结果改提示。
@@ -46,6 +49,7 @@ async function save(entry: Conversation, storage: DraftStorage) {
     void save(entry, entry.storage)
     return
   }
+  entry.stored = result.ok
   const saveWarning = result.ok ? undefined : text ? '草稿未能保存到本机，请在退出前复制文字。' : '本机草稿未能清空，再次登录后可能还会看到原文。'
   if (saveWarning !== entry.draft.saveWarning) update(entry, { ...entry.draft, saveWarning })
 }
@@ -71,6 +75,7 @@ async function restore(entry: Conversation, storage: DraftStorage, createId: () 
     })
     void save(entry, storage)
   } else {
+    entry.stored = true
     update(entry, {
       ...entry.draft, loading: false, saveWarning: undefined,
       ...(saved && { text: saved.text, requestId: saved.clientRequestId }),
@@ -97,12 +102,14 @@ function createTeamworkDrafts(createId: () => string) {
   function conversation(conversationId: string): Conversation {
     const known = entries.get(conversationId)
     if (known) return known
-    const entry: Conversation = { conversationId, draft: empty(), loaded: false, listeners: new Set(), latestRead: createLatestRequest(), latestSave: createLatestRequest() }
+    const entry: Conversation = { conversationId, draft: empty(), loaded: false, stored: false, listeners: new Set(), latestRead: createLatestRequest(), latestSave: createLatestRequest() }
     entries.set(conversationId, entry)
     return entry
   }
 
   return {
+    /** 写了、本机又没存好的。存好的换人、退出都还在，不用拦着问。 */
+    hasUnsaved: () => [...entries.values()].some(({ draft, stored }) => draft.text.trim() !== '' && !stored),
     read: (id: string) => conversation(id).draft,
     connect(id: string, storage: DraftStorage, listener: Listener) {
       const entry = conversation(id)
@@ -119,6 +126,7 @@ function createTeamworkDrafts(createId: () => string) {
       const entry = conversation(id)
       if (entry.draft.loading || entry.draft.text === text) return
       const unconfirmed = text ? entry.draft.unconfirmed : undefined
+      entry.stored = false
       update(entry, { ...entry.draft, text, requestId: createId(), unconfirmed, notice: unconfirmed ? checkFirst : undefined })
       if (entry.loaded && entry.storage) void save(entry, entry.storage)
     },
@@ -142,6 +150,7 @@ function createTeamworkDrafts(createId: () => string) {
       const restored = next.text
         ? { ...next, sending: false, requestId: createId(), text: submitted.text + '\n' + next.text, notice: reason + ' 上一句已放回新输入的内容前面。' }
         : { ...submitted, notice: reason }
+      entry.stored = false
       update(entry, unknown ? { ...restored, unconfirmed: true } : restored, unknown ? null : undefined)
       // 原文最后一笔保存也可能失败，按原来的编号再存一次草稿，绝不自动重发。
       if (entry.storage && entry.loaded) void save(entry, entry.storage)
@@ -153,6 +162,11 @@ function createTeamworkDrafts(createId: () => string) {
 // 登录续期会换接口，accountScope 不变。换人或退出后只从当前账号的主进程存档恢复。
 type TeamworkDrafts = ReturnType<typeof createTeamworkDrafts>
 const kept = new WeakMap<object, TeamworkDrafts>()
+
+
+export function hasTeamworkDraft(accountScope: object): boolean {
+  return kept.get(accountScope)?.hasUnsaved() ?? false
+}
 
 export function teamworkDraftsOf(accountScope: object, createId = () => crypto.randomUUID() as string): TeamworkDrafts {
   const known = kept.get(accountScope)

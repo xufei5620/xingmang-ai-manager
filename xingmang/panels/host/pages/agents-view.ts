@@ -97,6 +97,7 @@ export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<
       status: toAgentStatus(tool.status, platform, credited?.(tool.id)),
       desktopUnsupported: tool.desktopUnsupported,
       sources: toSources(tool, snapshot.accountLabel),
+      sourceNotice: tool.codexDeepSeek ? '正在使用 DeepSeek 开放平台（自己的密钥）' : undefined,
       configIssue: tool.configIssue,
       usesAnotherAccount: tool.usesAnotherAccount,
       sourceId: tool.configIssue ? undefined : tool.source === 'customer-own-credential' ? 'own-key' : tool.source ?? undefined,

@@ -6,6 +6,7 @@ import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ProviderLogo } from '../../ui/ProviderLogo'
+import { useFileDrop, type DroppedFiles } from '../../ui/use-file-drop'
 import { AddMenu, ContextMenu, EffortMenu, hasAddMenuEntries, ModelMenu, PermissionMenu, ProviderMenu, VoiceMenu, type AddMenuActions, type AddMenuOptions } from './ComposerMenus'
 import { MissingNotice, type MissingExtras } from './MissingNotice'
 import { buildComposerChips, findSendBlock, formatContextSize, resolveComposer, type ComposerChip, type ResolvedComposer } from './composer-state'
@@ -20,6 +21,8 @@ export interface ComposerActions extends AddMenuActions {
   onRemoveAttachment(id: string): void
   /** 粘贴的是图片或文件。内容由主程序去剪贴板取；还不能加附件时不给。 */
   onPasteFiles?(): void
+  /** 从文件夹、桌面拖进来的，落在页面哪儿都算。 */
+  onDropFiles?(dropped: DroppedFiles): void
   /** 打开选好的工作文件夹看看。不给就没有这个按钮。 */
   onOpenFolder?(id: string): void
   onCompact?(): void
@@ -106,6 +109,7 @@ export function Composer(props: ComposerProps) {
   const [menu, setMenu] = useState<ComposerMenu | null>(null)
   const ownContainer = useRef<HTMLDivElement>(null)
   const container = props.containerRef ?? ownContainer
+  const dropping = useFileDrop(container, props.onDropFiles)
   const anchor = useRef<HTMLButtonElement>(null)
   const provider = props.providers.find(({ id }) => id === props.providerId)
   const { model, efforts, effort, permission } = provider ? resolveComposer(provider, props.selection) : nothingResolved
@@ -156,7 +160,7 @@ export function Composer(props: ComposerProps) {
   }
 
   return (
-    <div className="composer" ref={container}>
+    <div className="composer" ref={container} data-dropping={dropping || undefined}>
       {(chips.length > 0 || props.sample) && (
         <div className="composer-attachments">
           {props.sample && (

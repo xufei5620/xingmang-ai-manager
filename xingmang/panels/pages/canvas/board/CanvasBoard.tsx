@@ -6,6 +6,7 @@ import { IconButton, MenuRow } from '../../../ui/controls'
 import { Icon, type IconName } from '../../../ui/Icon'
 import { Popover, PopoverCard } from '../../../ui/Popover'
 import type { ToastMessage } from '../../../ui/Toast'
+import { coveredByOverlay } from '../../../ui/use-file-drop'
 import { nodeKindAvailable } from '../features'
 import { PromptBar } from '../GenerationControls'
 import type { PromptListProps } from '../prompt-list'
@@ -139,11 +140,6 @@ function idAt(target: EventTarget, attribute: 'node' | 'port' | 'resize' | 'edge
 
 function isTyping(target: EventTarget): boolean {
   return target instanceof Element && target.closest('input, textarea') !== null
-}
-
-// 菜单和里面的二次确认画在画板外，不像弹窗那样一定会把后面设成 inert。
-function coveredByOverlay(surface: HTMLElement): boolean {
-  return Boolean(surface.closest('[inert], [hidden]') || surface.ownerDocument.querySelector('.xm-overlay-root .xm-popover, .xm-overlay-root .xm-dialog-layer'))
 }
 
 function recoverBoardFocus(surface: HTMLElement | null): void {

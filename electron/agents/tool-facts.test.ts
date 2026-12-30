@@ -215,6 +215,20 @@ describe('agent tool facts', () => {
     expect(tool('codex', facts({ providers: { codex: provider({ codexAuthMode: 'chatgpt' }) } }))?.source).toBe('official')
   })
 
+  it.each(['codex', 'codex-desktop'] as const)('shows the existing DeepSeek account without offering it for %s', id => {
+    const codex = provider({ codexDeepSeek: true, matchesRelay: false, configurationOwnership: 'manual' })
+    const given = facts({ codexDesktop: { installed: true }, providers: { codex }, rest: { officialProviders: ['codex'] } })
+    expect(tool(id, given)).toMatchObject({
+      codexDeepSeek: true, source: null, modelId: null,
+      sources: ['account', 'official', 'customer-own-credential'],
+    })
+    expect(tool('deepseek', given)).not.toHaveProperty('codexDeepSeek')
+    for (const overrides of [{ configReadFailed: true }, { hasApiKey: false }, { codexAuthBroken: true }, { codexAuthMode: 'chatgpt' }]) {
+      const other = facts({ codexDesktop: { installed: true }, providers: { codex: { ...codex, ...overrides } } })
+      expect(tool(id, other)).not.toHaveProperty('codexDeepSeek')
+    }
+  })
+
   it('lets the customer choose the same source again only when Grok needs a rebuild', () => {
     const grok = (configBroken: boolean, officialProviders: string[]) => tool('grok', facts({
       clis: { grok: cli() }, providers: { grok: provider({ configBroken }) }, rest: { officialProviders },

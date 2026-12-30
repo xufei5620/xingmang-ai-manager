@@ -1520,6 +1520,42 @@ describe('first run journey', () => {
     await finishInstall()
     expect(unsent.texts()).toEqual([])
     expect(host.pendingMessage()).toBe('maybe-sent')
+    expect((await state()).pendingSend).not.toHaveProperty('savedForReturn')
+  })
+
+  it('tells the page the wording is stored only once the copy really is on disk', async () => {
+    const unsent = createUnsent()
+    let finishWriting = () => undefined as void
+    unsent.store.keep.mockImplementation(async (_owner, id, draft) => {
+      await new Promise<void>((resolve) => { finishWriting = resolve })
+      unsent.kept.set(id, draft)
+    })
+    unsent.store.isKept = (_owner, id) => unsent.kept.get(id)?.text === current
+    let current = message.text
+    const { world, service, state, finishInstall, enqueue } = createWorld({ unsent: unsent.store })
+    await state()
+    const pendingSendId = await enqueue()
+    const told = () => world.events.flatMap((event) => event.type === 'pending-send-changed' ? [event.pendingSend.savedForReturn ?? false] : [])
+    expect(told()).toEqual([false])
+    finishWriting()
+    await vi.waitFor(() => expect(told()).toEqual([false, true]))
+    expect((await state()).pendingSend.savedForReturn).toBe(true)
+
+    current = '改好的一句'
+    await service.beginEditPendingSend({ pendingSendId })
+    await service.commitEditPendingSend({ pendingSendId, text: current })
+    expect((await state()).pendingSend).not.toHaveProperty('savedForReturn')
+    finishWriting()
+    await vi.waitFor(async () => expect((await state()).pendingSend.savedForReturn).toBe(true))
+
+    // 明确被拒的照样留着原文；真发出去以后就没有这句话了。
+    world.balance = 0
+    await finishInstall()
+    finishWriting()
+    await vi.waitFor(async () => expect((await state()).pendingSend).toMatchObject({ phase: 'dispatch-failed', savedForReturn: true }))
+    world.balance = 10
+    await service.retryDispatchPendingSend({ pendingSendId })
+    expect((await state()).pendingSend).not.toHaveProperty('savedForReturn')
   })
 
   it('still warns before leaving while the copy could not be written', async () => {

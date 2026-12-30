@@ -91,6 +91,7 @@ export interface CanvasServiceOptions {
   readonly video?: boolean
   /** 只给测试用：素材文件夹用不了时隔多久再看一眼。 */
   readonly folderRetryMs?: number
+  readonly saveRetryMs?: number
   now?(): number
   log?(event: string, error: unknown): void
 }
@@ -137,7 +138,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
   /** 正在换账号时停下来的本机处理。没换成的话，界面还等着一句话。 */
   const interruptedWork: { readonly account: Account; readonly workId: string }[] = []
   const generation = createCanvasGeneration({
-    library, now, log: options.log, renew, folderRetryMs: options.folderRetryMs,
+    library, now, log: options.log, renew, folderRetryMs: options.folderRetryMs, saveRetryMs: options.saveRetryMs,
     pendingBoardTurns: async (folder, projectId) => (await boards.open(folder, projectId)).project.document.pendingTurns,
     boardIds: async (root) => (await boards.listAt(root)).flatMap((board) => board.state === 'ready' ? [board.project.projectId] : []),
   })
@@ -762,7 +763,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
     }),
     checkOutput: ({ turnId, outputId, projectId }) => write('check', async (account) => {
       const board = projectId ?? null
-      return generation.check(account, turnId, outputId, await generation.findPlace(account, turnId, board), board)
+      return generation.check(account, turnId, outputId, await generation.findPlace(account, turnId, board, outputId), board)
     }),
 
     cropPicture: ({ assetId, box }) => write('crop', async (account) => {
@@ -854,6 +855,10 @@ export function createCanvasService(options: CanvasServiceOptions) {
       const account = features.video ? openAccount() : null
       if (!account) return
       await generation.resumeVideos(account).catch((error: unknown) => { if (account.isCurrent()) options.log?.('canvas.video.resume-failed', error) })
+    },
+    /** 还没存进素材文件夹的图，马上再存一次，见 canvas-generation.ts。 */
+    resumeSaving(): void {
+      generation.resumeSaving(openAccount)
     },
     /** 换账号这件事有结果了。还是这个人的，把刚才做完、停下的都告诉界面。 */
     async transitionSettled(): Promise<void> {

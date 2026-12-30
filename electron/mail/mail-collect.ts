@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { MailConnectionError, MAX_TEXT_BYTES, openMailSession, type MailHeader, type OpenMailSocket, type ReadOnlyMailSession } from './imap-session'
 import { localDay } from './mail-dates'
+import { CLOCK_MARGIN_MS } from './mail-history'
 import type { StoredFilteredMail, StoredMail, StoredMailbox, StoredSender } from './mail-records'
 import { classifyMail, detectImpersonation, findBlockReason, type MailRuleSettings } from './mail-rules'
 import { toFilteredMail } from './mail-run'
@@ -16,7 +17,6 @@ const HEADER_BATCH = 10
 const DAY_MS = 86_400_000
 /** 汇报留七天，今天算一天。再往回就认不出哪些已经整理过，会重列、重扣一次费。 */
 const MAX_MISSED_DAYS = 6
-const HOUR_MS = 3_600_000
 const MAX_SUBJECT = 300
 
 export type MailboxAccess = Pick<StoredMailbox, 'mailboxId' | 'providerId' | 'address' | 'credential' | 'missedSince'>
@@ -50,13 +50,13 @@ export function createMailId(mailboxId: string, uidValidity: string, uid: number
 }
 
 /**
- * 平时看最近 24 小时。上一次收信稍早了一点的，从那时接着看，免得两次之间漏掉几分钟；软件停了好几天的不往回补。
+ * 平时看最近 24 小时。往西换时区，两次当地早八点最多隔 50 小时，从上次接着看；停了好几天的不往回补。
  * 整理过、只是这个邮箱没连上或者没收完的，从没收到的那时接着看，不然中间那段的信哪一天的汇报里都没有。
  */
 export function resolveWindowStart(now: Date, { receivedUntil, missedSince }: Pick<StoredMailbox, 'receivedUntil' | 'missedSince'>): Date {
   const usual = now.getTime() - DAY_MS
   const previous = receivedUntil === null ? Number.NaN : Date.parse(receivedUntil)
-  const start = previous < usual && previous >= usual - 3 * HOUR_MS ? previous : usual
+  const start = previous < usual && previous >= usual - CLOCK_MARGIN_MS ? previous : usual
   const earliest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - MAX_MISSED_DAYS).getTime()
   return new Date(missedSince === undefined ? start : Math.min(start, Math.max(Date.parse(missedSince), earliest)))
 }

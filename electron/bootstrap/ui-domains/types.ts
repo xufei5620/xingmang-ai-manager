@@ -186,6 +186,8 @@ export interface UiDomainRuntime<TService> {
   transitionSettled?(): void
   /** 断网以后又连上了。 */
   online?(): void
+  /** 首页这次查到状态的工具，包含尚未安装的。 */
+  homeProviders?(reached: readonly string[]): void
   /** 电脑从睡眠里醒来，这时不一定已经联网。到点该做、睡过去了的在这里补。 */
   resumed?(): void
   /** 换了线路要客户重开工具、Codex 的对话太大这类话，可能有新的了（设置快照里的 toolRouteRestartHint、codexPayloadNotice）。 */

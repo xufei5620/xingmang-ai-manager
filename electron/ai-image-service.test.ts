@@ -232,6 +232,38 @@ describe('AI image service', () => {
     expect(assets.storeRemoteUrl).not.toHaveBeenCalled()
   })
 
+  it('keeps valid results in order without looking past eight entries to replace rejected inline pictures', async () => {
+    const first = 'https://images.example/first.png'
+    const last = 'https://images.example/last.png'
+    const fetchImpl = vi.fn(async () => response({ data: [
+      { url: first, revised_prompt: 'first' },
+      ...Array.from({ length: 6 }, () => ({ b64_json: pngHeader(8, 8).toString('base64') })),
+      { url: last, revised_prompt: 'last' },
+      { url: 'https://images.example/ninth.png' },
+    ] }))
+    const { service, assets } = setup(fetchImpl)
+    vi.mocked(assets.storeBase64).mockResolvedValue(null)
+    const result = await service.generate(4, { requestId: 'mixed', group: '图片模型', model: 'gpt-image-2', prompt: '图' })
+    expect(result.map((asset) => asset.revisedPrompt)).toEqual(['first', 'last'])
+    expect(assets.storeBase64).toHaveBeenCalledTimes(6)
+    expect(vi.mocked(assets.storeRemoteUrl).mock.calls.map((call) => call[1])).toEqual([first, last])
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
+  it('does not report success or resubmit when all inline Markdown images are rejected', async () => {
+    const fetchImpl = vi.fn(async () => response({
+      choices: [{ message: { content: '![one](data:image/jpeg;base64,/9g=)\n![two](data:image/jpeg;base64,/9g=)' } }],
+    }))
+    const { service, assets } = setup(fetchImpl)
+    vi.mocked(assets.storeBase64).mockResolvedValue(null)
+    await expect(service.generate(4, {
+      requestId: 'all-invalid', group: '图片模型', model: 'gemini-3.1-flash-image', prompt: '图',
+    })).rejects.toThrow(/结果不明确.*请勿立即重复提交/)
+    expect(assets.storeBase64).toHaveBeenCalledTimes(2)
+    expect(assets.storeRemoteUrl).not.toHaveBeenCalled()
+    expect(fetchImpl).toHaveBeenCalledOnce()
+  })
+
   it('distinguishes a generated remote image download failure from an output write failure', async () => {
     const fetchImpl = vi.fn(async () => response({ data: [{ url: 'https://imgen.x.ai/result.jpg' }] })) as unknown as typeof fetch
     const { service, assets } = setup(fetchImpl)

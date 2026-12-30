@@ -1,5 +1,5 @@
 import { unsavedWorkOf } from '../../unsaved-work'
-import type { CanvasController } from './canvas-controller'
+import type { CanvasController, CanvasViewState } from './canvas-controller'
 
 interface KeptCanvas {
   readonly controller: CanvasController
@@ -10,7 +10,20 @@ interface KeptCanvas {
 
 const kept = new WeakMap<object, KeptCanvas>()
 
-/** 上次离开画布时还有没存上的，手上那一份还在。 */
+/** 只在内存里的输入和修改不会计入画板的自动保存。套图从最后一轮读回的选图不算新草稿。 */
+function hasDraft(state: CanvasViewState): boolean {
+  const [productId, styleId] = state.turns.kit.at(-1)?.referenceAssetIds ?? []
+  return Boolean(state.prompt.trim() || state.references.length || state.videoPrompt.trim() || state.frames.length
+    || state.edit.currentId || state.edit.local.length || state.upscale.assetId
+    || (state.kit.productId && state.kit.productId !== productId) || (state.kit.styleId && state.kit.styleId !== styleId))
+}
+
+export function hasCanvasDraft(accountScope: object): boolean {
+  const controller = canvasOf(accountScope)
+  return !!controller && (hasDraft(controller.getState()) || controller.hasPendingImports())
+}
+
+/** 上次离开画布时还有要接着做的，手上那一份还在。 */
 export function canvasOf(accountScope: object): CanvasController | undefined {
   return kept.get(accountScope)?.controller
 }
@@ -34,10 +47,14 @@ function keep(accountScope: object, controller: CanvasController): KeptCanvas {
 function releaseWhenSaved(entry: KeptCanvas): void {
   // 生成回执或导入的图片还没到时，盘上的画布可能已存好，接图的仍是这一份。
   const { controller } = entry
-  if (!entry.shown && !controller.getState().submitting && !controller.hasPendingImports() && controller.countUnsaved() === 0) entry.release()
+  if (entry.shown || controller.hasPendingImports() || controller.countUnsaved() > 0) return
+  const state = controller.getState()
+  if (state.submitting || state.unresolved || hasDraft(state)) return
+  // 存好的普通画板照旧放掉。其他子页记住上次停在哪里，光看过一页不会触发换号提醒。
+  if (state.section === 'all' || state.section === 'board') entry.release()
 }
 
-/** 画布页开着的时候叫。交回的那一下是离开：都存上了就放掉，下次从头读；还有没存上的留着，回来接着画。 */
+/** 离页时检查一次；保存、导入或生成稍后才完成时，由订阅再检查。 */
 export function showCanvas(accountScope: object, controller: CanvasController): () => void {
   const held = kept.get(accountScope)
   if (held && held.controller !== controller) held.release()

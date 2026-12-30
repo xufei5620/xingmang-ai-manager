@@ -43,6 +43,23 @@ describe('wrapped secrets', () => {
     }
   })
 
+  it('checks bounded short identifiers against known values and still hides packed words and codes', () => {
+    const options = { hideAllPacked: true }
+    for (const raw of ['ABCDE', '19650', '123456', 'private', '短语', 'a@b.co', 'pwd=x']) {
+      for (const encoding of ['base64', 'base64url', 'hex'] as const) {
+        expect(redactWrappedSecrets(Buffer.from(raw).toString(encoding), options), raw).toBe('[REDACTED]')
+      }
+    }
+    fc.assert(fc.property(fc.integer({ min: 100000, max: 999999 }), (n) => {
+      const code = Buffer.from(String(n)).toString('hex')
+      expect(redactWrappedSecrets(code, options)).toBe('[REDACTED]')
+    }))
+    for (const label of ['fileSystems', 'all-file', 'allCalls', '3132333435']) {
+      const known = Buffer.from(label, /^\d+$/.test(label) ? 'hex' : 'base64url').toString()
+      expect(redactWrappedSecrets(label, { ...options, mentions: (part) => part === known })).toBe('[REDACTED]')
+    }
+  })
+
   it('distinguishes long ordinary letters from oversized encoded blobs at the diagnostic display limit', () => {
     for (const plain of ['A', 'x', 'status', 'PlainText']) {
       const source = plain.repeat(Math.ceil(204_096 / plain.length))
@@ -106,6 +123,9 @@ describe('wrapped secrets', () => {
     }
     expect(redactTruncatedSuffix('marker', ['marker. one two'])).toBe('marker')
     expect(redactTruncatedSuffix('safe' + tail, ['marker. one two'])).toBe('safe' + tail)
+    // A message can hold two shortened layers, so every cut is checked, not only the last one.
+    expect(redactTruncatedSuffix(`first marker. one${tail} second marker. o${tail} rest marker`, ['marker. one two']))
+      .toBe(`first [REDACTED]${tail} second [REDACTED]${tail} rest marker`)
   })
 
   it('never keeps even a single character of a matching clipped suffix with random inputs', () => {

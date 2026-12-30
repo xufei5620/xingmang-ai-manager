@@ -180,6 +180,26 @@ describe('cleanup of locked task snapshots', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe('123456')
   })
 
+  it('checks unreadable tasks immediately but waits to remove valid copies until the clock settles', async () => {
+    const { directory, file } = await savedCopy()
+    const other = path.join(directory, '..', 'broken')
+    fs.mkdirSync(other)
+    const record = path.join(other, 'task.json')
+    fs.writeFileSync(record, '{}')
+    const later = new Date(Date.now() + 31 * 86_400_000)
+    const onRecordSkipped = vi.fn()
+    const service = create({ now: () => later, onRecordSkipped })
+    const timer = vi.spyOn(performance, 'now').mockReturnValue(0)
+    expect(await service.recorder.prune()).toBe(300_000)
+    expect(onRecordSkipped).toHaveBeenCalledWith(expect.stringContaining('读不到'))
+    expect(fs.readFileSync(file, 'utf8')).toBe('123456')
+    timer.mockReturnValue(300_000)
+    expect(await service.recorder.prune()).toBeUndefined()
+    expect(onRecordSkipped).toHaveBeenCalledTimes(1)
+    expect(fs.existsSync(directory)).toBe(false)
+    expect(fs.readFileSync(record, 'utf8')).toBe('{}')
+  })
+
   it('does not present a cached task as recoverable once cleanup detects a newer record', async () => {
     const { directory, file } = await savedCopy()
     const later = new Date(Date.now() + 31 * 24 * 60 * 60 * 1000)
@@ -1143,11 +1163,60 @@ describe('after a restart or an account switch', () => {
     expect(await create().domain.getTaskSnapshot({ taskId })).toMatchObject({ ok: false, error: { code: 'TASK_NOT_FOUND' } })
   })
 
+  it.each([false, true])('preserves the original through a temporary clock jump, restart: %s', async (restart) => {
+    const right = Date.now()
+    let wall = right
+    const now = () => new Date(wall)
+    const first = create({ now })
+    write('a.txt', 'original')
+    await begin(first)
+    await change(first, 'a.txt', 'changed')
+    await first.recorder.finishTask(taskId, 'completed')
+    const timer = vi.spyOn(performance, 'now').mockReturnValue(0)
+    await first.recorder.prune()
+    timer.mockReturnValue(300_000)
+    await first.recorder.prune()
+    wall += 40 * 86_400_000
+    const service = restart ? create({ now }) : first
+    await service.recorder.prune()
+    timer.mockReturnValue(599_999)
+    await service.recorder.prune()
+    wall = right + 300_000
+    timer.mockReturnValue(600_000)
+    await service.recorder.prune()
+    timer.mockRestore()
+    const reopened = create({ now })
+    expect(unwrap(await reopened.domain.listTasks()).items.map((item) => item.taskId)).toEqual([taskId])
+    await rollBack(reopened)
+    expect(read('a.txt')).toBe('original')
+  })
+
+  it('rechecks elapsed time after a second date change before removing expired backups', async () => {
+    const first = create()
+    await begin(first)
+    await first.recorder.finishTask(taskId, 'completed')
+    let wall = Date.now() + 40 * 86_400_000
+    const timer = vi.spyOn(performance, 'now').mockReturnValue(0)
+    const service = create({ now: () => new Date(wall) })
+    await service.recorder.prune()
+    wall += 15 * 86_400_000
+    timer.mockReturnValue(300_000)
+    await service.recorder.prune()
+    expect(unwrap(await service.domain.listTasks()).items).toHaveLength(1)
+    timer.mockReturnValue(600_000)
+    await service.recorder.prune()
+    expect(unwrap(await service.domain.listTasks()).items).toEqual([])
+    expect(fs.existsSync(path.join(base, 'data/task-rollback/xm-7', taskId))).toBe(false)
+  })
+
   it('removes records after thirty days but not those of a running task', async () => {
     const service = create({ now: () => new Date(Date.now() + 31 * 24 * 60 * 60 * 1000) })
     await begin(service)
     await begin(service, 'team-2')
     await service.recorder.finishTask('team-2', 'completed')
+    const timer = vi.spyOn(performance, 'now').mockReturnValue(0)
+    await service.recorder.prune()
+    timer.mockReturnValue(300_000)
     await service.recorder.prune()
     expect(unwrap(await service.domain.listTasks()).items.map((item) => item.taskId)).toEqual([taskId])
   })

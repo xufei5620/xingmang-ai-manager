@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { classifyOperationError } from '../src/renderer-v2/operation-error'
 import { AppSettingsStore } from './app-settings'
+import * as cliProcesses from './cli-process-probe'
 import { cliVerifiedVersions } from './cli-verified-versions'
 import { CommandRunnerError } from './command-runner'
 import { createSystemService, isMachineBoundNpmFailure, type SystemServiceOptions } from './system-service'
@@ -133,7 +134,7 @@ function writePlatformBuild(nodeModules: string, platformBuild: string): void {
 
 /**
  * Windows 上没用管理员身份开的星芒更新工具：没有暂存目录，npm install --global 直接写进
- * Node.js 旁边那个正在用的全局目录（这里的 nodejs/node_modules），里面先放着一份旧版。
+ * 正在用的全局目录，里面先放着一份旧版。Windows 夹具按官方安装包把它和 Node.js 分开。
  * 假 npm 只认这次安装会跑的几条命令，其余一律报错。
  */
 function createInPlaceUpdateFixture(options: InPlaceUpdateOptions) {
@@ -143,7 +144,9 @@ function createInPlaceUpdateFixture(options: InPlaceUpdateOptions) {
   const root = fs.realpathSync(temporaryRoot)
   const homeDirectory = path.join(root, 'home')
   const nodeDirectory = path.join(root, 'nodejs')
-  const globalRoot = path.join(nodeDirectory, 'node_modules')
+  const appData = path.join(root, 'Roaming')
+  const prefix = process.platform === 'win32' ? path.join(appData, 'npm') : nodeDirectory
+  const globalRoot = path.join(prefix, 'node_modules')
   const livePackage = path.join(globalRoot, ...definition.name.split('/'))
   fs.mkdirSync(homeDirectory, { recursive: true })
   vi.stubEnv('HOME', homeDirectory)
@@ -153,10 +156,18 @@ function createInPlaceUpdateFixture(options: InPlaceUpdateOptions) {
   vi.stubEnv('npm_config_userconfig', undefined)
   writePackage(livePackage, definition.name, previousVersion, definition.platformBuild)
   if (definition.platformBuild) writePlatformBuild(path.join(livePackage, 'node_modules'), definition.platformBuild)
-  const npmExecutable = path.join(nodeDirectory, 'npm')
-  // 只有找全局目录的 `npm root --global` 会真的起这个脚本，它不走注入的 runCommand。
-  fs.writeFileSync(npmExecutable, `#!/bin/sh\nif [ "$1" = root ]; then printf '%s\\n' '${globalRoot}'; fi\nexit 0\n`)
-  fs.chmodSync(npmExecutable, 0o700)
+  const npmExecutable = path.join(nodeDirectory, process.platform === 'win32' ? 'npm.cmd' : 'npm')
+  if (process.platform === 'win32') {
+    vi.stubEnv('APPDATA', appData)
+    vi.stubEnv('npm_config_globalconfig', undefined)
+    const bundled = path.join(nodeDirectory, 'node_modules', 'npm')
+    fs.mkdirSync(bundled, { recursive: true })
+    fs.writeFileSync(path.join(bundled, 'npmrc'), 'prefix=${APPDATA}\\npm\n')
+  } else {
+    // 只有找全局目录的 `npm root --global` 会真的起这个脚本，它不走注入的 runCommand。
+    fs.writeFileSync(npmExecutable, `#!/bin/sh\nif [ "$1" = root ]; then printf '%s\\n' '${globalRoot}'; fi\nexit 0\n`)
+    fs.chmodSync(npmExecutable, 0o700)
+  }
 
   const metadataUrl = new RegExp(`/${encodeURIComponent(definition.name)}/([^/]+)$`)
   vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
@@ -273,10 +284,10 @@ function createInPlaceUpdateFixture(options: InPlaceUpdateOptions) {
 
   const resolveInstallation = vi.fn<typeof resolveCliInstallation>(async () => fs.existsSync(path.join(livePackage, 'package.json'))
     ? {
-        commandPath: path.join(nodeDirectory, `${definition.command}.cmd`),
+        commandPath: path.join(prefix, `${definition.command}.cmd`),
         installDirectory: livePackage,
         packageRoot: livePackage,
-        npmPrefix: nodeDirectory,
+        npmPrefix: prefix,
         packageVersion: installedVersion(),
         source: 'npm',
       }
@@ -289,6 +300,8 @@ function createInPlaceUpdateFixture(options: InPlaceUpdateOptions) {
     {
       platform: 'win32',
       windowsExecutionMode: 'same-user',
+      providerRoots: { userHome: homeDirectory, codexHome: path.join(homeDirectory, '.codex') },
+      inspectCodexDesktopForModelCatalog: async () => ({ installed: false, version: null }),
       runCommand: runCommand as unknown as SystemServiceOptions['runCommand'],
       findExecutable: vi.fn(async (command: string) => command === 'npm' ? npmExecutable : null),
       resolveCliInstallation: resolveInstallation,
@@ -346,9 +359,20 @@ describe('isMachineBoundNpmFailure', () => {
   })
 })
 
-// 注入的 platform 管不到更新前那次进程检测：它读的是真实的 process.platform，在 Windows 主机上
-// 会起一个真的 PowerShell，单元测试不许这样做；假 npm 也是 POSIX 脚本。所以只在 macOS / Linux
-// 主机上跑，走的仍是 platform: 'win32' + same-user 这一段。
+it.runIf(process.platform === 'win32')('checks the active Windows npm package and offers its pre-update version', async () => {
+  const probe = vi.spyOn(cliProcesses, 'probeRunningCliProcesses').mockResolvedValue({ status: 'checked', processes: [] })
+  const fixture = createInPlaceUpdateFixture({ provider: 'codex' })
+
+  await fixture.service.installCli('codex', fixture.target)
+
+  expect(probe).toHaveBeenCalledWith(fixture.livePackage)
+  const status = await fixture.service.inspectCliUpdate('codex', true)
+  expect(status.installTarget).toBe(fixture.livePackage)
+  expect(status.version).toBe(expectedVersion('codex'))
+  expect(status.revertVersion).toBe(previousVersion)
+})
+
+// 下列用例没有替换进程检测，只在 macOS / Linux 上跑，避免启动真实的 PowerShell。
 describe.runIf(process.platform !== 'win32')('updating a CLI in place on Windows without administrator rights', () => {
   it('skips a source whose download lacks the platform build before npm touches the folder in use', async () => {
     const fixture = createInPlaceUpdateFixture({

@@ -44,7 +44,7 @@ export interface UiPageNames {
   readonly resume: string
   /** 命令窗口进不去项目文件夹时，换一个文件夹。 */
   readonly changeFolder: string
-  /** 工具没打开成，再打开一次。1.0 里 Codex、Claude Code 是前一颗按钮，别的工具是后一颗。 */
+  /** 同一句话在卡片、管理弹窗和终端里都会出现，各处按钮名不同，不写死按钮。 */
   readonly openAgain: string
   /** 同上，Codex 桌面端那一颗。 */
   readonly openCodexDesktopAgain: string
@@ -219,7 +219,7 @@ const pageNames: Readonly<Record<PackageUi, UiPageNames>> = {
     checkAgain: `到${newChecks}中检查网络和配置`,
     resume: '如需继续使用，请返回星芒重新打开',
     changeFolder: '请返回星芒，在「设置 › 对话偏好」中更改「工作文件夹」',
-    openAgain: '点击「在终端中打开」或「打开」',
+    openAgain: '打开这个工具',
     openCodexDesktopAgain: '点击「打开原版」',
     codexDesktopDetectionUnfinished: 'Codex 桌面端检测未完成，请重试',
     codexDesktopVersionUnreadable: '已检测到 Codex 桌面端，但无法读取已安装的版本，请点击「重试」',

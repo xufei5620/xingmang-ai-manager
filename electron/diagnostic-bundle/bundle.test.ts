@@ -96,6 +96,22 @@ function sources(overrides: Partial<DiagnosticBundleSources> = {}): DiagnosticBu
 }
 
 describe('diagnostic bundle', () => {
+  it.each([8192, 8193])('retains the code and cause following padding in a %i-character installer response inside the zip', async (length) => {
+    const response = { padding: '', message: '安装失败', error: { code: 'ENOSPC', message: '磁盘空间不足' } }
+    response.padding = '字'.repeat(length - JSON.stringify(response).length)
+    const message = JSON.stringify(response)
+    const logs = [entry({ message }), entry({ source: 'chat', message })]
+    const redactor = createBundleRedactor(windowsContext)
+    const bundle = await buildDiagnosticBundle(sources({ logs: async () => logs }), redactor, now)
+    expect(bundle.missing).toEqual([])
+    const log = readZip(bundle.content).get('01-xingmang-core/main-runtime.log')!
+    expect(log.match(/ENOSPC/g)).toHaveLength(1)
+    expect(log.match(/磁盘空间不足/g)).toHaveLength(1)
+    expect(log).toContain('略去 ' + length + ' 字')
+    expect(log.trimEnd().split('\n').every((line) => line.length <= 601)).toBe(true)
+    expect(redactor.isClean(log)).toBe(true)
+  })
+
   it('keeps the current download page and reason in the archived log after a package switch', async () => {
     const redactor = createBundleRedactor({ ...windowsContext, packageSite: 'xm' })
     const message = '下载失败 ' + apiSiteAppReleaseDownloadUrl + ' ENOTFOUND ' + appReleaseDownloadUrl

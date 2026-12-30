@@ -23,6 +23,8 @@ function assertReleaseSite(site, version) {
 function buildReleasePlan(version, platforms, archiveOnly = false) {
   if (!['all', 'both', 'windows', 'macos', 'linux'].includes(platforms)) throw new Error('发布平台不正确')
   const selected = releaseSites(version)
+  // 清单备份、分批放量、撤回和回退都只认 x.y.z。预发布版真发出去就没有退路，所以在出包以前停下。
+  if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('正式发布只收 1.0.0 这样的版本号，不能发预发布版')
   if (archiveOnly && (platforms !== 'both' || selected.length !== 2)) {
     throw new Error('只存档需要两个站的 Windows 和 macOS 四份清单，不能扩大本版的发布范围')
   }

@@ -2045,6 +2045,63 @@ describe('teamwork interruptions', () => {
     expect(world.stops).toEqual([])
   })
 
+  it.each(['return', 'review-again'] as const)('retries a paid decision after a balance hold (%s)', async (kind) => {
+    const world = create(behaveWell(plan({ title: '甲', provider: kind === 'return' ? 'claude' : 'grok' }), {
+      review: (turn) => turn.finish({ passed: false, summary: '合计不对' }),
+      message: (turn) => turn.fail('insufficient-balance', false),
+    }))
+    const { teamworkId } = await start(world)
+    await until(world, ({ tasks }) => tasks[0].decision?.kind === 'rework-limit')
+    // 等客户决定时主 AI 的另一条消息才报余额不足。
+    unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'question', text: '进度如何？' }))
+    const held = await until(world, ({ entries }) => entries.at(-1)?.kind === 'notice')
+    expect(held.entries.at(-1)).toMatchObject({ text: expect.stringContaining('余额不足') })
+    expect(held.tasks[0].status).toBe('needs-decision')
+    world.control.behave = behaveWell(null)
+    const before = world.turns.length
+    const action = kind === 'return' ? { kind, reason: '重算合计' } as const : { kind, providerId: 'deepseek' } as const
+    const retry = unwrap(await world.domain.actOnTask({ teamworkId, taskId: 't1', revision: held.revision, action }))
+    expect(retry.tasks[0].status).toBe(kind === 'return' ? 'reworking' : 'checking')
+    await until(world, ({ status }) => status === 'completed')
+    const sent = world.turns.slice(before)
+    expect(sent.map(({ purpose }) => purpose)).toEqual(kind === 'return' ? ['work', 'review', 'summary'] : ['review', 'summary'])
+    if (kind === 'return') expect(sent[0].prompt).toContain('重算合计')
+    expect(sent.find(({ purpose }) => purpose === 'review')?.providerId).toBe('deepseek')
+  })
+
+  it('releases a balance hold for a paid switch and dispatches ready work without waiting for its reply', async () => {
+    const world = create(behaveWell(plan({ title: '甲' }, { title: '乙' }, { title: '丙', after: [2] }), { work: () => undefined }))
+    const { teamworkId } = await startWithChecks(world, false)
+    await happens(() => rounds(world, 'work').length === 2)
+    const [first, second] = rounds(world, 'work')
+    first.fail('insufficient-balance', false)
+    const paused = await until(world, ({ tasks }) => tasks[0].interruption?.allowTopup === true)
+    const invalid = await world.domain.actOnTask({ teamworkId, revision: paused.revision, taskId: 't1', action: { kind: 'switch-provider', providerId: 'claude' } })
+    expect(invalid.ok).toBe(false)
+    second.finish({ summary: '乙已写好' })
+    const held = await until(world, ({ tasks }) => tasks[1].status === 'completed')
+    expect(held.tasks[2].status).toBe('waiting')
+    const input = { teamworkId, revision: held.revision, taskId: 't1', action: { kind: 'switch-provider', providerId: 'deepseek' } } as const
+    const retry = unwrap(await world.domain.actOnTask(input))
+    expect(retry.tasks.map(({ status }) => status)).toEqual(['running', 'completed', 'running'])
+    expect(await world.domain.actOnTask(input)).toMatchObject({ ok: false })
+    await happens(() => rounds(world, 'work').length === 4)
+    expect(rounds(world, 'work').map((turn) => [titleOf(turn), turn.providerId])).toEqual([
+      ['甲', 'claude'], ['乙', 'claude'], ['甲', 'deepseek'], ['丙', 'claude'],
+    ])
+  })
+
+  it('pauses again when the replacement reports insufficient balance and never retries it automatically', async () => {
+    const world = create(behaveWell(plan({}), { work: (turn) => turn.fail('insufficient-balance', false) }))
+    const { teamworkId } = await start(world)
+    const paused = await until(world, ({ tasks }) => tasks[0].interruption?.allowTopup === true)
+    unwrap(await world.domain.actOnTask({ teamworkId, revision: paused.revision, taskId: 't1', action: { kind: 'switch-provider', providerId: 'deepseek' } }))
+    const again = await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
+    expect(again.tasks[0].interruption).toMatchObject({ kind: 'insufficient-balance', allowTopup: true })
+    await settle()
+    expect(rounds(world, 'work').map(({ providerId }) => providerId)).toEqual(['claude', 'deepseek'])
+  })
+
   it.each(['unknown', 'not-sent', 'accepted'] as const)('honours a pending %s receipt after another task runs out of balance', async (outcome) => {
     const world = create(behaveWell(plan({ title: '甲' }, { title: '乙', writes: ['乙.md'], provider: 'deepseek' }), { work: () => undefined }))
     const { teamworkId, revision } = await prepare(world)
@@ -2307,6 +2364,23 @@ describe('teamwork interruptions', () => {
     await settle()
     expect(rounds(world, 'work')).toHaveLength(1)
   })
+
+  it.each([[false, 'service-unreachable'], [true, 'service-unreachable'], [undefined, 'tool-exited'], [true, 'insufficient-balance']] as const)(
+    'says that a retry may cost again once a request went out without an answer (sent %s, %s)', async (requestSent, failure) => {
+      const lose: FakeBehavior = ({ sessionId, roundId }) => world.emit({ type: 'round-failed', sessionId, roundId, failure, hasProgress: false, toolClosed: true, requestSent })
+      const world: World = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), { work: lose, message: lose }))
+      const ready = await prepare(world)
+      unwrap(await world.domain.start({ teamworkId: ready.teamworkId, revision: ready.revision }))
+      const broken = await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
+      const warned = requestSent !== false && failure !== 'insufficient-balance'
+      expect(broken.tasks[0].interruption?.hasProgress).toBe(false)
+      expect(broken.tasks[0].interruption?.customerMessage.endsWith('。重试可能再次扣费。')).toBe(warned)
+      expect(rounds(world, 'work')).toHaveLength(1)
+      // 问主 AI 的那句没有「重试」，要自己再发一次，也得先说。
+      unwrap(await world.domain.sendMessage({ teamworkId: ready.teamworkId, clientRequestId: 'ask', text: '怎么了？' }))
+      const told = await until(world, ({ entries }) => entries.some((entry) => 'text' in entry && entry.text.includes('主 AI 未能回复')))
+      expect(told.entries.some((entry) => 'text' in entry && entry.text.endsWith('。这次可能已扣费，请先核对用量。'))).toBe(warned)
+    })
 
   it('uses the saved provider for an older or unrecognised billing source without rejecting the task', async () => {
     const world = create(behaveWell(plan({ title: '甲' })))
@@ -2962,7 +3036,15 @@ describe('teamwork conversation with the customer', () => {
     const { teamworkId } = await start(world)
     await until(world, ({ status }) => status === 'completed')
     clock += 40 * 24 * 60 * 60 * 1000
-    await world.rollback.recorder.prune()
+    const timer = vi.spyOn(performance, 'now').mockReturnValue(0)
+    try {
+      await world.rollback.recorder.prune()
+      expect(await world.rollback.domain.getTaskSnapshot({ taskId: teamworkId })).toMatchObject({ ok: true })
+      timer.mockReturnValue(300_000)
+      await world.rollback.recorder.prune()
+    } finally {
+      timer.mockRestore()
+    }
     expect(await world.rollback.domain.getTaskSnapshot({ taskId: teamworkId })).toMatchObject({ ok: false })
     unwrap(await world.domain.sendMessage({ teamworkId, clientRequestId: 'second', text: '再改一下' }))
     await until(world, ({ status }) => status === 'completed' && rounds(world, 'work').length === 2)

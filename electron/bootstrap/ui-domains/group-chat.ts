@@ -10,7 +10,7 @@ import type { GroupChatDomainService } from '../../ui-bridge/core/group-chat-con
 import { groupChatDomain } from '../../ui-bridge/domains/group-chat'
 import { buildGroupChatMessages, unwrapMessages } from '../../message-center/source-messages'
 import { describeRefusedFiles, PickedPictureError, type RefusedFile } from '../../picked-file'
-import { createFollowUpDraftStore } from './follow-up-draft-store'
+import { createFollowUpDraftStore, startDraftKey } from './follow-up-draft-store'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 /** 用例里换成假的：不开窗口，不碰系统的选择框。 */
@@ -31,6 +31,7 @@ export function createGroupChatRuntime(environment: UiDomainEnvironment, parts: 
 
   const currentLease = () => environment.captureAccount()?.lease ?? null
   const drafts = createFollowUpDraftStore(environment, 'group-chat', groupChatDomain.methods.saveFollowUpDraft.input)
+  const startDrafts = createFollowUpDraftStore(environment, 'group-chat-start', groupChatDomain.methods.saveStartDraft.input)
   const pictures = parts.pictures ?? createPagePictureMaker()
 
   async function pickFolder(): Promise<string | null> {
@@ -115,6 +116,17 @@ export function createGroupChatRuntime(environment: UiDomainEnvironment, parts: 
     // 批准和提问在主进程里只认编号，内容是对话服务原样给的，跟契约是同一份。
     service: {
       ...service,
+      async readStartDraft() {
+        const saved = await startDrafts.listFollowUpDrafts()
+        return saved.ok ? { ok: true as const, data: saved.data[0] ?? null } : saved
+      },
+      saveStartDraft: startDrafts.saveFollowUpDraft,
+      async start(input) {
+        const ticket = environment.captureAccount()
+        const result = await service.start(input)
+        if (result.ok) await startDrafts.forget(ticket, startDraftKey, input.clientRequestId)
+        return result
+      },
       listFollowUpDrafts: drafts.listFollowUpDrafts,
       saveFollowUpDraft: drafts.saveFollowUpDraft,
       async followUp(input) {
@@ -131,15 +143,17 @@ export function createGroupChatRuntime(environment: UiDomainEnvironment, parts: 
       },
       listFolders: () => answer('list-folders', () => folders.list()),
       chooseFolder: () => answer('choose-folder', () => folders.choose()),
-      chooseImages: ({ attached, source }) => answer('choose-images', async () => {
+      chooseImages: ({ attached, source, files }) => answer('choose-images', async () => {
         const lease = currentLease()
         if (!lease) throw new GroupChatError('UNAUTHENTICATED')
         const remaining = groupChatLimits.images - attached
         if (remaining <= 0) throw new GroupChatError('INVALID_INPUT', `最多附加 ${groupChatLimits.images} 张图片`)
         const refused: RefusedFile[] = []
-        const stored = await (source === 'paste'
-          ? chatAttachments.paste(lease.userId, remaining, groupChatLimits.images, (file) => refused.push(file))
-          : chatAttachments.pick(lease.userId, remaining, pickPictures, groupChatLimits.images, (file) => refused.push(file))
+        const stored = await (files
+          ? chatAttachments.drop(lease.userId, remaining, files, groupChatLimits.images, (file) => refused.push(file))
+          : source === 'paste'
+            ? chatAttachments.paste(lease.userId, remaining, groupChatLimits.images, (file) => refused.push(file))
+            : chatAttachments.pick(lease.userId, remaining, pickPictures, groupChatLimits.images, (file) => refused.push(file))
         ).catch((error: unknown) => {
           if (error instanceof PickedPictureError) throw new GroupChatError('INVALID_INPUT', error.customerMessage)
           throw new GroupChatError('INVALID_INPUT', error instanceof Error && /[\u4e00-\u9fff]/.test(error.message) ? error.message : '图片无法读取，请重新选择')
@@ -187,7 +201,7 @@ export function createGroupChatRuntime(environment: UiDomainEnvironment, parts: 
     },
     async prepareToQuit() {
       await service.prepareToQuit()
-      await drafts.flush()
+      await Promise.all([drafts.flush(), startDrafts.flush()])
     },
     quitAborted() {
       service.quitAborted()

@@ -262,7 +262,7 @@ function ambiguousVideoSubmission(): Error {
  * 这个答复，轮询就此停下。别的失败——网断了一下、等回应超时、5xx、408、429、网关页、
  * 中间哪一层回的网页——只说明这一次没问到，任务在服务端照常生成。
  */
-class VideoPollRejected extends Error {}
+export class VideoPollRejected extends Error {}
 
 /** 不再等这一单了，但跟客户说好了「下次启动时将继续查询」：这句话靠本机那条任务记录兑现。 */
 class VideoPollStopped extends Error {}

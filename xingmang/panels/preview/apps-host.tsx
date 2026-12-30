@@ -223,6 +223,8 @@ const oldTeamwork: TeamworkListItem = {
 }
 const teamwork = {
   list: async () => ok([oldTeamwork]),
+  readStartDraft: async () => ok(null),
+  saveStartDraft: async () => ok(null),
   async create(input: { conversationId: string; text: string }) {
     calls.push(['teamwork', input.text])
     if (window.appsHost.waitForTeamwork && !await window.appsHost.waitForTeamwork(input.conversationId)) {

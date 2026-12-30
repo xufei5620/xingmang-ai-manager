@@ -140,14 +140,14 @@ const uiDomainMethods = {
 
   // 多 AI 分工（teamwork）
   teamwork: [
-    'listFollowUpDrafts', 'saveFollowUpDraft',
+    'readStartDraft', 'saveStartDraft', 'listFollowUpDrafts', 'saveFollowUpDraft',
     'create', 'regeneratePlan', 'getByConversation', 'list', 'changePlan', 'start', 'sendMessage',
     'respondApproval', 'respondQuestion', 'actOnTask', 'stop', 'showInFolder', 'getResultPicture', 'resume',
   ],
 
   // AI 群聊（groupChat）
   groupChat: [
-    'listFollowUpDrafts', 'saveFollowUpDraft',
+    'readStartDraft', 'saveStartDraft', 'listFollowUpDrafts', 'saveFollowUpDraft',
     'listFolders', 'chooseFolder', 'chooseImages', 'showInFolder', 'getSnapshot', 'listMembers', 'inspectFolder', 'start', 'cancelStart',
     'followUp', 'resume', 'stop', 'respond', 'readAnswers', 'readRound', 'selectVersion', 'describeVersion', 'getPagePicture', 'previewAdoption', 'adopt',
     'previewUndo', 'undoAdoption', 'previewDeletion', 'deleteGroup',
@@ -240,7 +240,10 @@ const uiDomainMethods = {
   access: ['list', 'listModelScopes', 'create', 'changeQuota', 'enable', 'disable', 'saveGroups', 'remove', 'copyContent', 'copyAddress', 'test'],
 
   // 占用空间、工具配置备份、运行日志（deviceData）
-  deviceData: ['getStorageUsage', 'cleanUp', 'listBackups', 'createBackup', 'restoreBackup', 'openLogs', 'readLicenses'],
+  deviceData: [
+    'getStorageUsage', 'cleanUp', 'listBackups', 'createBackup', 'restoreBackup', 'openLogs', 'readLicenses',
+    'exportTransfer', 'chooseTransfer', 'importTransfer', 'cancelTransfer', 'listTransferred', 'readTransferred',
+  ],
 
   // 素材文件夹（storage）
   storage: [

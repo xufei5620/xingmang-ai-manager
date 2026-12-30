@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import type { WebContents } from 'electron'
+import type { NativeChatService } from '../../native-chat/service'
 import { attachUiCloseChoice, type UiCloseChoiceRequest } from '../../platform/close-choice-bridge'
-import { describeMailDraftLoss, mailDraftLabel, supportDraftLabels } from '../../quit-blocking-tasks'
+import { chatDraftWork, describeNotKept, mailDraftWork, supportDraftLabels, type UnfinishedDomainWork } from '../../quit-blocking-tasks'
 import type { UiResult } from '../../ui-bridge/core/common'
-import type { CloseWindowDomainService, PendingSupportDraft, UiCloseWindowErrorCode, UiCloseWindowEvent } from '../../ui-bridge/core/close-window-contract'
+import type { CloseWindowDomainService, PendingChatDraft, PendingSupportDraft, UiCloseWindowErrorCode, UiCloseWindowEvent } from '../../ui-bridge/core/close-window-contract'
 import type { WindowCloseChoice } from '../../window-lifecycle'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
@@ -23,32 +24,51 @@ function expired<TData>(): UiResult<TData, UiCloseWindowErrorCode> {
   return { ok: false, error: { code: 'EXPIRED', customerMessage: '请重新点击关闭按钮', retryable: false } }
 }
 
-export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 'mainWindow' | 'showMainWindow'>): UiDomainRuntime<CloseWindowDomainService> {
+interface CloseWindowEnvironment extends Pick<UiDomainEnvironment, 'mainWindow' | 'showMainWindow'> {
+  readonly nativeChat: Pick<NativeChatService, 'hasPendingAttachments'> | null
+}
+
+export function createCloseWindowRuntime(environment: CloseWindowEnvironment): UiDomainRuntime<CloseWindowDomainService> {
   const listeners = new Set<(event: UiCloseWindowEvent) => void>()
   let pending: PendingClose | null = null
   /** 界面报上来的、还没存上的画布。 */
   let unsavedBoards = 0
   let supportDraft: PendingSupportDraft | undefined
   let mailDraft = false
+  let chatDraft: PendingChatDraft | undefined
   let watched: WebContents | null = null
+
+  // 超长的文字不会交给主进程。附件刚好相反：界面可能只剩名称，主进程也可能还留着已关掉的对话选过的文件。
+  function chatAtRisk(): PendingChatDraft | undefined {
+    if (!chatDraft || chatDraft === 'text' || environment.nativeChat?.hasPendingAttachments()) return chatDraft
+    return chatDraft === 'both' ? 'text' : undefined
+  }
+
+  /** 邮件和对话里写了一半的字。只有种类，没有原文。 */
+  function writtenDrafts(): UnfinishedDomainWork[] {
+    const chat = chatAtRisk()
+    return [...(mailDraft ? [mailDraftWork()] : []), ...(chat ? [chatDraftWork(chat)] : [])]
+  }
 
   /** 界面崩了、重新加载了，那几个画布已经没了，不能再拿它们问客户。 */
   function forgetUnsaved(): void {
     unsavedBoards = 0
     supportDraft = undefined
     mailDraft = false
+    chatDraft = undefined
     watched?.removeListener('render-process-gone', forgetUnsaved)
     watched?.removeListener('did-navigate', forgetUnsaved)
     watched = null
   }
 
-  function noteUnsaved(boardCount: number, draft?: PendingSupportDraft, mail = false): void {
+  function noteUnsaved(boardCount: number, draft?: PendingSupportDraft, mail = false, chat?: PendingChatDraft): void {
     forgetUnsaved()
     unsavedBoards = boardCount
     supportDraft = draft
     mailDraft = mail
+    chatDraft = chat
     const window = environment.mainWindow()
-    if ((!boardCount && !draft && !mail) || !window || window.isDestroyed()) return
+    if ((!boardCount && !draft && !mail && !chat) || !window || window.isDestroyed()) return
     watched = window.webContents
     watched.on('render-process-gone', forgetUnsaved)
     // 只认整页重新加载。页面里嵌的小窗口加载也会报 did-start-loading，那时画布还在。
@@ -61,7 +81,7 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
 
   function ask({ runningTaskCount, quitWarning }: UiCloseChoiceRequest): Promise<WindowCloseChoice | null> {
     // 主程序传来的是开框时的总数。重问时只更新草稿和画布，不能再从任务里减一遍。
-    const tasks = runningTaskCount - unsavedBoards - (supportDraft ? 1 : 0) - (mailDraft ? 1 : 0)
+    const tasks = runningTaskCount - unsavedBoards - (supportDraft ? 1 : 0) - writtenDrafts().length
     return showPrompt(Math.max(0, tasks), quitWarning)
   }
 
@@ -69,7 +89,7 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
     const window = environment.mainWindow()
     if (!window || window.isDestroyed()) return Promise.resolve(null)
     const contents = window.webContents
-    if ( contents.isDestroyed() || contents.isCrashed() || listeners.size === 0) return Promise.resolve(null)
+    if (contents.isDestroyed() || contents.isCrashed() || listeners.size === 0) return Promise.resolve(null)
     pending?.settle(null)
     // 从任务栏右键关掉一个最小化的窗口，框画在里面看不见。
     if (window.isMinimized() || !window.isVisible()) environment.showMainWindow()
@@ -77,7 +97,8 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
       const requestId = randomUUID()
       const warnedDraft = supportDraft
       const warnedMail = mailDraft
-      const warning = warnedMail ? (quitWarning ?? '') + describeMailDraftLoss('退出') : quitWarning
+      const warnedChat = chatAtRisk()
+      const warning = (quitWarning ?? '') + (describeNotKept(writtenDrafts(), '退出') ?? '')
       // 界面在问的时候崩了、重新加载了，那句话就没人答了，交还给系统询问框。
       const abandon = () => request.settle(null)
       const request: PendingClose = {
@@ -91,8 +112,10 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
           contents.removeListener('did-start-loading', abandon)
           if (!answered) publish({ type: 'close-withdrawn', requestId })
           // 截图可能在客户选退出时才回来。只为还没提醒过的内容重问，新编号让旧框的连点失效。
+          const currentChat = chatAtRisk()
+          const newChat = currentChat && currentChat !== warnedChat && warnedChat !== 'both'
           const newSupport = supportDraft && supportDraft !== warnedDraft && warnedDraft !== 'both'
-          if (choice?.decision === 'quit' && (newSupport || (mailDraft && !warnedMail))) {
+          if (choice?.decision === 'quit' && (newChat || newSupport || (mailDraft && !warnedMail))) {
             resolve(showPrompt(runningTaskCount, quitWarning))
             return
           }
@@ -124,8 +147,8 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
         pending.settle({ decision: decisions[choice], remember: remember && choice !== 'cancel' }, true)
         return { ok: true, data: { accepted: true } }
       },
-      async reportUnsaved({ boardCount, supportDraft, mailDraft }) {
-        noteUnsaved(boardCount, supportDraft, mailDraft)
+      async reportUnsaved({ boardCount, supportDraft, mailDraft, chatDraft }) {
+        noteUnsaved(boardCount, supportDraft, mailDraft, chatDraft)
         return { ok: true, data: { noted: true } }
       },
       subscribe(listener) {
@@ -138,9 +161,9 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
       forgetUnsaved()
     },
     activeWork() {
-      const work = [{ label: '画布', count: unsavedBoards, mayCost: false, unsaved: true as const }]
+      const work: UnfinishedDomainWork[] = [{ label: '画布', count: unsavedBoards, mayCost: false, unsaved: true }]
       if (supportDraft) work.push({ label: supportDraftLabels[supportDraft], count: 1, mayCost: false, unsaved: true })
-      if (mailDraft) work.push({ label: mailDraftLabel, count: 1, mayCost: false, unsaved: true })
+      work.push(...writtenDrafts())
       return work
     },
     prepareToQuit: cancelPending,

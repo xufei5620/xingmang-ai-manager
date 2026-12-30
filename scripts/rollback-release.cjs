@@ -11,9 +11,11 @@
 //     比它旧就报错。两个平台分开判断（#547）：只有 Windows 升到了坏版本、Mac 还停在
 //     要退回的那一版时，Mac 那一半该跳过，而不是连带挡住 Windows 的回退。
 //
-//   mac-mode --free <自签线上清单> --developer-id <正式线上清单>
+//   mac-mode --free <自签线上清单> --developer-id <正式线上清单> --expect <要退回的版本>
 //     星芒站从 1.0 起两条 Mac 线路只算一个平台，任一条已上线就要核对另一条。
-//     空文件名只表示对应地址返回 404。
+//     空文件名只表示对应地址返回 404。上一次退到一半断了、只有一条已经是要退回的版本时，
+//     打印还没退成的是哪一条（finish-free / finish-developer-id），由工作流核清已退成的那条
+//     跟目标原件逐字节相同后补完。别的版本不一致照旧停下。
 //
 //   check-mac --manifest <备份> --sha256 <发布记录摘要> [--developer-id-live <正式线上清单> --live-sha256 <线上发布记录摘要>]
 //     两条线路各自核对原件。正式线路还要核对两次发布使用的是同一张证书。
@@ -68,20 +70,22 @@ function planPlatform(live, expected) {
   return 'rollback'
 }
 
-function macMode(freeFile, developerFile) {
+function macMode(freeFile, developerFile, expected) {
   const free = freeFile ? readManifest(freeFile, 'latest-mac.yml') : null
   const developer = developerFile ? readManifest(developerFile, 'latest-mac.yml') : null
   if (free?.xingmangDeveloperIdSha1 !== undefined) {
     throw new RollbackInputError('自签线路不能使用 Developer ID 清单，什么也没改')
   }
-  if (![free, developer].some((entry) => entry && compareReleaseVersions(entry.version, '1.0.0') >= 0)) return 'single'
-  if (!free || !developer || free.version !== developer.version) {
-    throw new RollbackInputError('星芒站自签和 Developer ID 两条 Mac 线路必须都有线上清单且版本一致，什么也没改')
-  }
-  if (!developer.xingmangDeveloperIdSha1) {
+  if (![free, developer].some((entry) => entry && compareReleaseVersions(entry.version, '1.0.0-0') >= 0)) return 'single'
+  if (developer && !developer.xingmangDeveloperIdSha1) {
     throw new RollbackInputError('线上 Developer ID 清单缺少证书指纹，什么也没改')
   }
-  return 'paired'
+  if (free && developer) {
+    if (free.version === developer.version) return 'paired'
+    if (free.version === expected && compareReleaseVersions(developer.version, expected) > 0) return 'finish-developer-id'
+    if (developer.version === expected && compareReleaseVersions(free.version, expected) > 0) return 'finish-free'
+  }
+  throw new RollbackInputError('星芒站自签和 Developer ID 两条 Mac 线路必须都有线上清单且版本一致，什么也没改')
 }
 
 function originalMacManifest(file, digest, label) {
@@ -160,7 +164,7 @@ async function main(argv) {
     return
   }
   if (command === 'mac-mode') {
-    console.log(macMode(options.free, options['developer-id']))
+    console.log(macMode(options.free, options['developer-id'], options.expect))
     return
   }
   if (command === 'check-mac') {

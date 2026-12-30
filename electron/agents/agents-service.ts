@@ -750,7 +750,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     if (macCodex) await inspectMacCodexSettings(result?.runningTools?.codexDesktopRunning === false ? 'stopped' : undefined, after)
     // 原样重存不提示，也不撤销上一次确实改过、还在等原版退出的记号。
     if (before && after && (before.fingerprint === after.fingerprint
-      || (provider === 'codex' && before.effectiveFingerprint && before.effectiveFingerprint === after.effectiveFingerprint))) return
+      || (provider === 'codex' && before.effectiveFingerprint && before.effectiveFingerprint === after.effectiveFingerprint
+        && before.loginFingerprint === after.loginFingerprint))) return
     if (!isCurrent()) return
     const report = result?.runningTools ?? await inspectRunning(provider)
     if (!isCurrent()) return
@@ -797,13 +798,13 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     return current
   }
 
-  async function changeSource(id: AgentToolId, source: AccountSourceTarget, guard?: ActiveAccount): Promise<ChangeResult> {
+  async function changeSource(id: AgentToolId, source: AccountSourceTarget, guard?: ActiveAccount): Promise<ChangeResult | null> {
     const { target } = agentTools[id]
     const provider = configProvider(id)
     const current = guard ? await requireOtherAccount(id, guard) : facts
     if (provider) {
-      const result = await deps.operations.run('config:switch-account-source', guard ? [provider, source, true] : [provider, source], silent) as AccountSourceSwitchResult
-      return sourceMessage(provider, source, result)
+      const result = await deps.operations.run('config:switch-account-source', guard ? [provider, source, true] : [provider, source], silent) as AccountSourceSwitchResult | null
+      return result === null ? null : sourceMessage(provider, source, result)
     }
     if (target.kind === 'antigravity') {
       return await deps.operations.run('antigravity:switch-source', [source], silent) as AntigravitySourceSwitchResult
@@ -833,13 +834,18 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   }
 
   async function applyChange(
-    id: AgentToolId, account: ActiveAccount, work: (account: ActiveAccount) => Promise<ChangeResult>, verifyAccount: boolean,
+    id: AgentToolId, account: ActiveAccount, work: (account: ActiveAccount) => Promise<ChangeResult | null>, verifyAccount: boolean,
   ) {
     const provider = configProvider(id)
     const before = provider ? await beforeConfigChange(provider) : null
     if (!account.isCurrent()) return
     const result = await work(account)
     if (!account.isCurrent()) return
+    if (result === null) {
+      // 取消时仍需刷新，弹框前客户可能刚在别处切到了 DeepSeek。
+      await refresh(['config'])
+      return null
+    }
     let hint = provider ? await afterConfigChange(provider, before, account.isCurrent, result) : undefined
     if (!account.isCurrent()) return
     await refresh(partsFor(id))
@@ -859,7 +865,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   }
 
   /** 改配置的活一个工具一次只做一件；Codex 两端共用一份配置，算同一个。 */
-  function change(id: AgentToolId, fallback: string, work: (account: ActiveAccount) => Promise<ChangeResult>, verifyAccount = false): AgentActionResult {
+  function change(id: AgentToolId, fallback: string, work: (account: ActiveAccount) => Promise<ChangeResult | null>, verifyAccount = false): AgentActionResult {
     const key = changeKey(id)
     const account = deps.captureAccount()
     if (!account) return refused('READ_FAILED', '请先登录账号。')
@@ -870,7 +876,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     void (async () => {
       try {
         const result = await applyChange(id, account, work, verifyAccount)
-        if (!result || !account.isCurrent()) return
+        if (!account.isCurrent()) return
+        if (!result) return emit((sessionRevision) => ({ type: 'change-cancelled', sessionRevision, toolId: id }))
         notify(id, 'success', result.message, result.hint ? { ...origin, restartHint: result.hint } : origin)
       } catch (error) {
         deps.runtimeLog.exception('config', 'agents.change-failed', error, { tool: id })

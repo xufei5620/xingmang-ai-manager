@@ -50,7 +50,7 @@ function fixture(onTurn: (turn: FakeHostedTurn) => void | Promise<void>) {
   const environment = {
     platform: 'win32', externalShell: { openPath }, userDataDirectory: base, runtimeLog: { log: vi.fn(), exception: vi.fn() },
     hostedChats: () => ({ port: () => port }), captureAccount: () => lease && { lease, isCurrent: () => true },
-    accountSessionReady: Promise.resolve(), hostOptions: {},
+    accountSessionReady: Promise.resolve(), hostOptions: { systemService: { windowsExecutionMode: 'same-user' } },
   } as unknown as UiDomainEnvironment
   const teamwork = createTeamworkRuntime(environment)
   const rollback = createTaskRollbackRuntime(environment)
@@ -82,6 +82,38 @@ describe('teamwork domain', () => {
     expect(saveFollowUpDraft.input({ ...draft, unconfirmed: true })).toEqual({ ...draft, unconfirmed: true })
     for (const change of [{ conversationId: '../x' }, { clientRequestId: '' }, { text: null }, { text: 'a'.repeat(20_001) }, { siteId: 'api' }, { unconfirmed: 'yes' }]) {
       expect(() => saveFollowUpDraft.input({ ...draft, ...change })).toThrow()
+    }
+  })
+
+  it('takes a start draft with a folder id only, never a location', () => {
+    const { saveStartDraft, readStartDraft } = teamworkDomain.methods
+    expect([saveStartDraft.log, readStartDraft.log]).toEqual(['secret', 'secret'])
+    const draft = { clientRequestId: 'request', text: '  保留换行\n', folderId: null }
+    expect(saveStartDraft.input(draft)).toEqual(draft)
+    expect(saveStartDraft.input({ ...draft, folderId: 'picked', missingFolder: '项目' })).toEqual({ ...draft, folderId: 'picked', missingFolder: '项目' })
+    for (const change of [{ folderId: '/Users/a' }, { folderId: undefined }, { clientRequestId: '../x' }, { text: null }, { text: 'a'.repeat(20_001) }, { missingFolder: 3 }, { path: '/tmp' }]) {
+      expect(() => saveStartDraft.input({ ...draft, ...change })).toThrow()
+    }
+  })
+
+  it('brings an unsent start back after a restart, starts in that folder, and forgets it once started', async () => {
+    const draft = { clientRequestId: 'r', text: '写周报', folderId: 'picked' }
+    const original = fixture(() => undefined)
+    const saving = original.teamwork.service.saveStartDraft(draft)
+    await original.teamwork.prepareToQuit?.()
+    expect(await saving).toMatchObject({ ok: true })
+    original.teamwork.dispose?.()
+    original.rollback.dispose?.()
+    const next = fixture((turn) => finish(turn, plan))
+    try {
+      expect(await next.teamwork.service.readStartDraft()).toEqual({ ok: true, data: { clientRequestId: 'r', text: '写周报', folder: { folderId: 'picked', name: '项目' } } })
+      expect(await next.teamwork.service.create(request)).toMatchObject({ ok: true })
+      await next.until('awaiting-start')
+      expect(await next.teamwork.service.saveStartDraft(draft)).toMatchObject({ ok: true })
+      expect(await next.teamwork.service.readStartDraft()).toEqual({ ok: true, data: null })
+    } finally {
+      next.teamwork.dispose?.()
+      next.rollback.dispose?.()
     }
   })
 
@@ -268,15 +300,42 @@ describe('teamwork domain', () => {
       fs.writeFileSync(record, text)
       fs.utimesSync(record, longAgo, longAgo)
     }
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
     const f = fixture(() => undefined)
-    await until(() => expect(fs.existsSync(old)).toBe(false))
-    await f.rollback.service.listTasks()
-    expect(fs.readFileSync(path.join(rootDirectory, 'xm-7', 'broken', 'task.json'), 'utf8')).toBe('{}')
-    expect(fs.readFileSync(path.join(rootDirectory, 'xm-7', 'future', 'task.json'), 'utf8')).toBe('{"schemaVersion":2}')
-    expect(f.log).toHaveBeenCalledWith('warn', 'main', 'task-rollback.record-skipped', expect.stringContaining('读不到'))
-    expect(f.log).toHaveBeenCalledWith('warn', 'main', 'task-rollback.record-skipped', expect.stringContaining('新版'))
-    expect(JSON.stringify(vi.mocked(f.log).mock.calls)).not.toMatch(/xm-7|xingmang-teamwork-domain|broken|future/)
-    f.rollback.dispose?.()
+    try {
+      // 首次只核对记录；磁盘读完、复核定时器挂上以后，才开始拨这五分钟。
+      await vi.advanceTimersByTimeAsync(0)
+      await f.rollback.service.listTasks()
+      await vi.advanceTimersByTimeAsync(299_999)
+      expect(fs.existsSync(old)).toBe(true)
+      await vi.advanceTimersByTimeAsync(1)
+      await f.rollback.service.listTasks()
+      expect(fs.existsSync(old)).toBe(false)
+      expect(fs.readFileSync(path.join(rootDirectory, 'xm-7', 'broken', 'task.json'), 'utf8')).toBe('{}')
+      expect(fs.readFileSync(path.join(rootDirectory, 'xm-7', 'future', 'task.json'), 'utf8')).toBe('{"schemaVersion":2}')
+      expect(f.log).toHaveBeenCalledWith('warn', 'main', 'task-rollback.record-skipped', expect.stringContaining('读不到'))
+      expect(f.log).toHaveBeenCalledWith('warn', 'main', 'task-rollback.record-skipped', expect.stringContaining('新版'))
+      expect(JSON.stringify(vi.mocked(f.log).mock.calls)).not.toMatch(/xm-7|xingmang-teamwork-domain|broken|future/)
+    } finally {
+      f.rollback.dispose?.()
+      f.teamwork.dispose?.()
+      vi.useRealTimers()
+    }
+  })
+
+  it('cancels the pending cleanup check when the runtime is disposed', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    const f = fixture(() => undefined)
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      await f.rollback.service.listTasks()
+      expect(vi.getTimerCount()).toBeGreaterThan(0)
+      f.rollback.dispose?.()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      f.teamwork.dispose?.()
+      vi.useRealTimers()
+    }
   })
 
   it('is not there without the chat service', () => {

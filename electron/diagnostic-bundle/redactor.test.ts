@@ -20,6 +20,16 @@ const packageMarkers = {
 describe('outgoing diagnostic text', () => {
   const redactor = createBundleRedactor(context)
 
+  it('distinguishes typed fields from text and still checks every nested name, string and known value', () => {
+    const guard = createBundleRedactor({ ...context, identityNames: ['500', 'false', 'true'] })
+    const checked = (field: unknown) => guard.isClean(JSON.stringify({ fixed: field }), [field])
+    expect(checked({ status: 500, flags: [false, true], tokens: { input: 500 } })).toBe(true)
+    for (const field of [{ owner: '500' }, { nested: ['false'] }, { 'true': 1 }, { nested: { key: 'samplePrefix' } }]) {
+      expect(checked(field)).toBe(false)
+    }
+    expect(createBundleRedactor({ ...context, secrets: ['500'] }).isClean('{"status":500}', [500])).toBe(false)
+  })
+
   it('preserves the useful part of long Chinese log messages after a short prefix', () => {
     const text = 'Error: ' + '找不到安装位置'.repeat(120)
     expect(redactor.text(text, 80)).toContain('找不到安装位置')

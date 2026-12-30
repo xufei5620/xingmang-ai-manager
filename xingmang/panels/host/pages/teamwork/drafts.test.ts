@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { TeamworkSnapshot } from '../../../../core/teamwork-contract'
-import { teamworkDraftsOf } from './drafts'
+import { hasTeamworkDraft, teamworkDraftsOf } from './drafts'
 import type { TeamworkDomains } from './teamwork-session'
 
 function storage() {
@@ -16,6 +16,39 @@ function fixture() {
 }
 
 describe('unsent teamwork messages', () => {
+  it('warn on leaving only while something this account wrote is not on disk', async () => {
+    const { session, drafts } = fixture()
+    const { listFollowUpDrafts, saveFollowUpDraft } = storage()
+    const connect = (id: string) => drafts.connect(id, { listFollowUpDrafts, saveFollowUpDraft }, () => undefined)
+    expect(hasTeamworkDraft({})).toBe(false)
+    drafts.change('b', '   ')
+    expect(hasTeamworkDraft(session)).toBe(false)
+
+    connect('a')
+    await vi.waitFor(() => expect(drafts.read('a').loading).toBe(false))
+    drafts.change('a', '再加一张表')
+    expect(hasTeamworkDraft(session)).toBe(true)
+    expect(hasTeamworkDraft({})).toBe(false)
+    await vi.waitFor(() => expect(hasTeamworkDraft(session)).toBe(false))
+    expect(teamworkDraftsOf(session).read('a').text).toBe('再加一张表')
+
+    saveFollowUpDraft.mockResolvedValue({ ok: false, error: { code: 'UNAVAILABLE', customerMessage: '磁盘已满', retryable: true } })
+    drafts.change('a', '再加两张表')
+    await vi.waitFor(() => expect(drafts.read('a').saveWarning).toMatch(/未能保存/))
+    expect(hasTeamworkDraft(session)).toBe(true)
+    drafts.change('a', '')
+    expect(hasTeamworkDraft(session)).toBe(false)
+  })
+
+  it('stay quiet about a draft read back from this computer', async () => {
+    const { session, drafts } = fixture()
+    const { listFollowUpDrafts, saveFollowUpDraft } = storage()
+    listFollowUpDrafts.mockResolvedValue({ ok: true, data: [{ conversationId: 'a', text: '上次写的', clientRequestId: 'saved' }] })
+    drafts.connect('a', { listFollowUpDrafts, saveFollowUpDraft }, () => undefined)
+    await vi.waitFor(() => expect(drafts.read('a').text).toBe('上次写的'))
+    expect(hasTeamworkDraft(session)).toBe(false)
+  })
+
   it('are still there after leaving and coming back, each with its own teamwork', () => {
     const { session, drafts } = fixture()
     drafts.change('a', '金额保留两位小数')

@@ -404,6 +404,13 @@ describe('collecting alternative mail bodies', () => {
 })
 
 describe('resolveWindowStart', () => {
+  it.each([28, 37, 40, 50])('continues at the previous collection across a %i-hour local day', (hours) => {
+    const previous = new Date(now.getTime() - hours * 3_600_000)
+    const mailbox = { receivedUntil: previous.toISOString() }
+    expect(resolveWindowStart(now, mailbox)).toEqual(previous)
+    expect(resolveMissedSince(now, mailbox)).toBe(mailbox.receivedUntil)
+  })
+
   it('closes a small gap but does not go back days', () => {
     const startAfter = (receivedUntil: string | null) => resolveWindowStart(now, { receivedUntil })
     expect(startAfter(null)).toEqual(since)

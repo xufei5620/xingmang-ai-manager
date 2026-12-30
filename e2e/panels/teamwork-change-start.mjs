@@ -58,7 +58,7 @@ export default function register({ check, open }) {
       place.style.cssText = 'position: absolute; inset: 0; z-index: 10; background: var(--panel)'
       document.querySelector('.xm-main').append(place)
       ReactDom.createRoot(place).render(React.createElement(OverlayRootContext.Provider, { value: document.querySelector('.xm-overlay-root') },
-        React.createElement(HostTeamwork, { accountScope: {}, domains: { teamwork, taskRollback }, openedId: 'conversation', back: { label: '首页', onBack: quiet }, showToast: quiet })))
+        React.createElement(HostTeamwork, { domains: { teamwork, taskRollback }, accountScope: {}, signedIn: true, openedId: 'conversation', back: { label: '首页', onBack: quiet }, showToast: quiet })))
     }, { status, modules })
     if (status !== 'waiting') await page.locator('.teamwork-node[data-task-id="sales"]').click()
   }
