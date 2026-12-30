@@ -127,13 +127,25 @@ describe('update actions', () => {
     expect(html).not.toMatch(/重启|重新安装|重新下载/)
   })
 
-  it('offers the download page instead of a retry only when the Mac installer requires it', () => {
+  it('offers the Windows installer and support without the Mac keychain instructions', () => {
+    const state = { status: 'failed', version: '1.0.1', failedStep: 'install', manualInstallOnly: true,
+      canOpenDownloadPage: true, message: '本机的安全设置不允许自动安装。' } as const
+    const html = renderToStaticMarkup(<UpdatePage state={state} currentVersion="1.0.0" dark={false} releases={[]}
+      downloadAutomatically runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing}
+      onOpenDownloadPage={doNothing} onSupport={doNothing} onPreferencesChange={doNothing} />)
+    expect(html).toContain(state.message)
+    expect(html).toMatch(/<button\b(?![^>]*disabled)[^>]*>打开下载页<\/button>/)
+    expect(html).toMatch(/<button\b(?![^>]*disabled)[^>]*>联系客服<\/button>/)
+    expect(html).not.toMatch(/钥匙串|Mac|重新安装|重新下载|重启更新/)
+  })
+
+  it('shows the keychain instructions for the Mac installer only', () => {
     const message = '请下载新的安装包，退出星芒后盖上去，登录和作品都在。'
     const failed = { status: 'failed', version: '1.0.1', failedStep: 'install', manualInstallOnly: true, message } as const
     function draw(state: UpdateState) {
       return renderToStaticMarkup(<UpdatePage state={state} currentVersion="1.0.0" dark={false} releases={[]}
         downloadAutomatically runningTaskCount={0} onCheck={doNothing} onDownload={doNothing}
-        onOpenDownloadPage={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
+        isMac onOpenDownloadPage={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
     }
     const html = draw({ ...failed, canOpenDownloadPage: true })
     expect(html).toContain(message)

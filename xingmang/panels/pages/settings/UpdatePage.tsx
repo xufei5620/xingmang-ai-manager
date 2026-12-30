@@ -22,6 +22,7 @@ export interface UpdateHandlers {
   onCheck(): void
   onDownload(): void
   onOpenDownloadPage?(): void
+  onSupport?(): void
   /** 不给就不能中途取消，按钮显示“正在下载”。 */
   onCancelDownload?(): void
   onRestart(): void
@@ -34,6 +35,7 @@ interface UpdatePageProps extends UpdateHandlers {
   currentVersion: string
   pausedAfterRollback?: boolean
   rollbackRecordUnreadable?: boolean
+  isMac?: boolean
   dark: boolean
   releases: ReadonlyArray<ReleaseNote>
   downloadAutomatically: boolean
@@ -70,7 +72,7 @@ export function describeUpdate(state: UpdateState, currentVersion: string, pause
   }
 }
 
-function UpdateAction({ state, onRestart, ...handlers }: { state: UpdateState; onRestart(): void } & Pick<UpdateHandlers, 'onCheck' | 'onDownload' | 'onCancelDownload' | 'onOpenDownloadPage'>) {
+function UpdateAction({ state, onRestart, ...handlers }: { state: UpdateState } & UpdateHandlers) {
   switch (state.status) {
     case 'idle':
     case 'current':
@@ -82,9 +84,14 @@ function UpdateAction({ state, onRestart, ...handlers }: { state: UpdateState; o
     case 'outdated': return state.blockedMessage ? null : <Button variant="primary" onClick={handlers.onCheck}>检查更新</Button>
     case 'failed':
       if (state.manualInstallOnly) {
-        return state.canOpenDownloadPage && handlers.onOpenDownloadPage
-          ? <Button variant="primary" onClick={handlers.onOpenDownloadPage}>打开下载页</Button>
-          : null
+        const openPage = state.canOpenDownloadPage && handlers.onOpenDownloadPage
+        if (!openPage && !handlers.onSupport) return null
+        return (
+          <span className="settings-update-manual">
+            {handlers.onSupport && <Button onClick={handlers.onSupport}>联系客服</Button>}
+            {openPage && <Button variant="primary" onClick={openPage}>打开下载页</Button>}
+          </span>
+        )
       }
       return state.failedStep === 'install'
         ? <Button variant="primary" onClick={onRestart}>重新安装</Button>
@@ -123,12 +130,13 @@ export function UpdatePage(props: UpdatePageProps) {
             onDownload={props.onDownload}
             onCancelDownload={props.onCancelDownload}
             onOpenDownloadPage={props.onOpenDownloadPage}
+            onSupport={props.onSupport}
             onRestart={() => props.onRestartAfterTasks && props.runningTaskCount > 0 ? setDialog('restart') : props.onRestart()}
           />
         </div>
         {pausedAfterRollback && <p className="settings-update-note">{props.rollbackRecordUnreadable ? '无法确认上次运行的版本' : '您已装回旧版'}，自动更新已暂停。您仍可手动更新。</p>}
         {state.status === 'ready' && props.installNote && <p className="settings-update-note">{props.installNote}</p>}
-        {state.status === 'failed' && state.canOpenDownloadPage && (
+        {props.isMac && state.status === 'failed' && state.canOpenDownloadPage && (
           <p className="settings-update-note">首次打开新版时，Mac 可能会请求访问钥匙串。如果拒绝，可能需要重新登录。</p>
         )}
         {state.status === 'downloading' && <ProgressBar percent={state.percent} label="下载进度" />}

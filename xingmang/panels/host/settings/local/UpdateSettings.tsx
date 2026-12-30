@@ -25,7 +25,7 @@ export function toUpdateState(state: UiUpdateState): UpdateState {
   return state.status === 'downloading' ? { status: 'downloading', version: state.version, percent: Math.round(state.percent), progressLabel: describeDownload(state) } : state
 }
 
-function UpdateSettings({ domains, platform, dark, runningTaskCount, showToast }: HostSettingsProps<'updates' | 'settings'>) {
+function UpdateSettings({ domains, platform, dark, runningTaskCount, showToast, openSupport }: HostSettingsProps<'updates' | 'settings'>) {
   const { updates } = domains
   const open = useOpenActions(updates)
   const [update, setUpdate] = useState<Loaded<UiUpdateSnapshot>>({ status: 'loading' })
@@ -93,7 +93,9 @@ function UpdateSettings({ domains, platform, dark, runningTaskCount, showToast }
       releases={update.value.releases}
       downloadAutomatically={settings.value.settings.downloadUpdatesAutomatically}
       runningTaskCount={runningTaskCount}
+      isMac={platform === 'macos'}
       installNote={update.value.installNote}
+      onSupport={openSupport}
       onCheck={() => void start(() => updates.check())}
       onDownload={() => void start(() => updates.download())}
       onOpenDownloadPage={() => void open('download-page', () => updates.openDownloadPage(), (text) => showToast({ text }), '下载页未能打开，请重试')}

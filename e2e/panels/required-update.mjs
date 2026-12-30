@@ -37,6 +37,11 @@ function installHost({ signedOut, initial, holdRead, bots, dark, settings, annou
       return window.downloadError ? { ok: false, error: { customerMessage: window.downloadError } } : ok({ started: true })
     },
     install: async ({ version }) => { calls.push(['install', version]); return ok({ started: true }) },
+    openDownloadPage: async (...args) => {
+      calls.push(['openDownloadPage', ...args])
+      if (window.holdPage) await new Promise((resolve) => { window.finishPage = resolve })
+      return window.pageError ? { ok: false, error: { customerMessage: window.pageError } } : ok({ opened: true })
+    },
   }
   const domains = { updates }
   if (announcements) {
@@ -341,6 +346,71 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await page.evaluate(() => window.updateCalls), ['support', 'download', ['install', '1.0.1']])
     // 系统询问里选暂缓时没有新通知，不能卡在「正在更新」。
     assert.equal(await restart.isEnabled(), true)
+  })
+
+  const manual = {
+    status: 'failed', version: '1.0.1', failedStep: 'install', manualInstallOnly: true, canOpenDownloadPage: true,
+    message: '新版本已下载，但本机的安全设置不允许自动安装。',
+  }
+
+  checkUpdate('a required update keeps Windows blocked with installer and support actions after a denied handoff', { initial: ready }, async (page, dialog) => {
+    await dialog.getByRole('button', { name: '重启更新' }).click()
+    await change(page, manual)
+    await painted(page)
+    assert.equal(await dialog.isVisible(), true)
+    await dialog.getByText(manual.message, { exact: true }).waitFor()
+    for (const key of ['Escape', 'Control+k']) await page.keyboard.press(key)
+    assert.equal(await page.locator('.xm-sidebar').evaluate((node) => !!node.closest('[inert]')), true)
+    assert.equal(await dialog.getByRole('button', { name: /重启更新|重新安装|重新下载/ }).count(), 0)
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [['install', '1.0.1']])
+    await dialog.getByRole('button', { name: '联系客服' }).click()
+    const openPage = dialog.getByRole('button', { name: '打开下载页' })
+    await page.evaluate(() => { window.holdPage = true; window.pageError = '下载页未能打开，请重试' })
+    await openPage.dblclick()
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [['install', '1.0.1'], 'support', ['openDownloadPage']])
+    await page.evaluate(() => { window.holdPage = false; window.finishPage() })
+    await dialog.getByText('下载页未能打开，请重试', { exact: true }).waitFor()
+    await page.evaluate(() => { window.pageError = null })
+    await openPage.click()
+    await dialog.getByText(manual.message, { exact: true }).waitFor()
+    assert.equal(await dialog.getByRole('button', { name: '联系客服' }).isEnabled(), true)
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [['install', '1.0.1'], 'support', ['openDownloadPage'], ['openDownloadPage']])
+    await change(page, { status: 'current' })
+    await dialog.waitFor({ state: 'detached' })
+  })
+
+  checkUpdate('a required update ignores a late installer page error before sign-in', { initial: manual, signedOut: true, dark: true }, async (page, dialog) => {
+    const openPage = dialog.getByRole('button', { name: '打开下载页' })
+    await openPage.waitFor()
+    assert.equal(await page.locator('.login-form').evaluate((node) => !!node.closest('[inert]')), true)
+    await page.evaluate(() => { window.holdPage = true; window.pageError = '旧版下载页未能打开' })
+    await openPage.click()
+    await page.waitForFunction(() => !!window.finishPage)
+    await change(page, { ...available, version: '1.0.2' })
+    const download = dialog.getByRole('button', { name: '立即更新' })
+    await download.waitFor()
+    await page.evaluate(() => window.finishPage())
+    await painted(page)
+    assert.equal(await download.isEnabled(), true)
+    assert.equal(await dialog.getByText('旧版下载页未能打开').count(), 0)
+    assert.equal(await openPage.count(), 0)
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [['openDownloadPage']])
+  })
+
+  checkUpdate('a manual Windows update offers both actions in settings without Mac instructions', withSettings, async (page, dialog) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await change(page, manual, { required: false })
+    await page.getByRole('button', { name: '版本 1.0.0' }).click()
+    const panel = page.getByRole('dialog', { name: '设置', exact: true })
+    await panel.getByText(manual.message, { exact: true }).waitFor()
+    assert.equal(await dialog.count(), 0)
+    assert.equal(await panel.getByText(/钥匙串|Mac/).count(), 0)
+    assert.equal(await panel.locator('.settings-update').evaluate((card) => card.scrollWidth <= card.clientWidth), true)
+    assert.equal(await panel.getByRole('button', { name: /重启更新|重新安装|重新下载/ }).count(), 0)
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [])
+    await panel.getByRole('button', { name: '打开下载页' }).click()
+    await panel.getByRole('button', { name: '联系客服' }).click()
+    assert.deepEqual(await page.evaluate(() => window.updateCalls), [['openDownloadPage'], 'support'])
   })
 
   checkUpdate('a required update works before login and ignores a stale startup read', { signedOut: true, initial: { status: 'current' }, holdRead: true, dark: true }, async (page, dialog) => {

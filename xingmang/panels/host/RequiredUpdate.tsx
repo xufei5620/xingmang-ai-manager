@@ -28,7 +28,7 @@ export function readRequiredUpdate(snapshot: UiUpdateSnapshot | null, online: bo
   if (!online || !snapshot?.required || snapshot.pausedAfterRollback) return null
   const { state, currentVersion } = snapshot
   if (state.status !== 'available' && state.status !== 'downloading' && state.status !== 'ready' && state.status !== 'failed') return null
-  if (state.status === 'failed' && state.manualInstallOnly) return null
+  if (state.status === 'failed' && state.manualInstallOnly && !state.canOpenDownloadPage) return null
   const version = /^v?(\d+\.\d+\.\d+)/
   const current = version.exec(currentVersion.trim())?.[1]
   const next = version.exec(state.version.trim())?.[1]
@@ -87,7 +87,7 @@ function UpdatePrompt({ appUpdate, updates, dark, guard, saveBoards, renewSessio
   const login = renewSession && renewal?.snapshot === snapshot ? renewal : undefined
   if (renewal && !login) setRenewal(undefined)
 
-  async function start(step: 'download' | 'install', current = lifetime.capture()) {
+  async function start(step: 'download' | 'install' | 'open-page', current = lifetime.capture()) {
     // “开始了”不等于已重启。系统询问里选择等待后没有新事件，按钮要能再点。
     const active = () => current() && appUpdate.isCurrent() && navigator.onLine
     if (!active()) return
@@ -105,7 +105,8 @@ function UpdatePrompt({ appUpdate, updates, dark, guard, saveBoards, renewSessio
         if (count > 0) return { ok: false, message: `有 ${count} 个画布还没存上，已暂停更新。请检查硬盘空间和素材文件夹后重试。` }
         failedStep = 'install'
       }
-      const reply = step === 'install' ? await updates.install({ version: offer.version }) : await updates.download()
+      const reply = step === 'open-page' ? await updates.openDownloadPage()
+        : step === 'install' ? await updates.install({ version: offer.version }) : await updates.download()
       return reply.ok ? { ok: true } : { ok: false, message: reply.error.customerMessage }
     })
     if (!result || !active()) return
@@ -122,6 +123,8 @@ function UpdatePrompt({ appUpdate, updates, dark, guard, saveBoards, renewSessio
     guard(() => void start('install', current))
   }
 
+  // 打开网页失败时只换提示，按钮仍按主进程最后确认的状态走，不能变成重新下载。
+  const manual = offer.status === 'failed' && offer.manualInstallOnly && offer.canOpenDownloadPage
   return (
     <RequiredUpdateDialog
       version={offer.version}
@@ -130,6 +133,7 @@ function UpdatePrompt({ appUpdate, updates, dark, guard, saveBoards, renewSessio
       pending={pending || !appUpdate.isCurrent()}
       needsSystemInstaller={snapshot.needsSystemInstaller}
       onDownload={() => void start('download')}
+      onOpenDownloadPage={manual ? () => void start('open-page') : undefined}
       onRestart={() => snapshot.installNote ? setAsking(snapshot) : restart()}
       renewal={login && { count: login.count, onLogin: () => setRenewal({ ...login, open: true }) }}
       onSupport={onSupport}

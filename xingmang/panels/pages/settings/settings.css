@@ -229,6 +229,7 @@
 .settings-update-summary b { display: block; font-size: 18px; }
 .settings-update-summary small { display: block; font-size: 14px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .settings-update-summary small.failed { color: var(--danger); }
+.settings-update-manual { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
 .settings-update-note { margin: 14px 0 0; font-size: 14px; line-height: 21px; color: var(--ink-2); }
 .settings-update > .settings-progress { margin-top: 18px; }
 .xm-dialog.settings-releases { --side: 0px; --bottom: 12px; }
@@ -302,6 +303,8 @@
 .settings-key-scopes span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 @container settings-page (max-width: 680px) {
+  .settings-update-summary:has(.settings-update-manual) { flex-wrap: wrap; }
+  .settings-update-manual { flex-basis: 100%; }
   .settings-row.settings-key { padding-inline: 14px; gap: 10px; }
   .settings-row.wraps { flex-wrap: wrap; row-gap: 8px; }
   .settings-row.wraps > .settings-row-text { flex-basis: 100%; }
