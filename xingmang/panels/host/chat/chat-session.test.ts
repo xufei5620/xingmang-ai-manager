@@ -2782,6 +2782,39 @@ describe('chat session in a conversation', () => {
     expect(sent).toHaveLength(2)
   })
 
+  it('counts every screenshot of a refused Codex continuation, so one new picture cannot stand in for two', async () => {
+    const shot = { attachmentId: 'new-1', name: '截图', kind: 'image', mimeType: 'image/png', sizeBytes: 10 } as const
+    const second = { ...shot, attachmentId: 'new-2' }
+    const picks = [[shot], [second]]
+    const { session, stored, emit, sent, view, sendMessage } = await occupied({
+      selectAttachments: async () => uiOk({ canceled: false, added: picks.shift() ?? [], limits: { maxCount: 5, maxSingleFileBytes: 1024, maxTotalBytes: 4096, allowedKinds: ['image'] } }),
+    })
+    stored.set('talk-2', createFakeConversation('talk-2', { lastStopReason: 'insufficient-balance' }))
+    sendMessage.mockImplementationOnce(async input => accepted(input))
+    expect(await session.forkAndResend('talk-1', () => true)).toBe('talk-2')
+    emit({
+      type: 'turn-started', sessionRevision: 1, conversationId: 'talk-2', turnId: 'turn-1',
+      message: { ...createFakeMessage('turn-1:user', 'turn-1', 'user', '接着写'), attachments: [{ ...shot, attachmentId: 'old-1' }, { ...shot, attachmentId: 'old-2' }] },
+    })
+    await settle()
+    emit({
+      type: 'turn-failed', sessionRevision: 1, conversationId: 'talk-2', turnId: 'turn-1',
+      error: { code: 'INSUFFICIENT_BALANCE', customerMessage: '余额不足', retryable: false },
+      stopReason: 'insufficient-balance', hasProgress: false, requestSent: true,
+    })
+    await settle()
+    expect(view('talk-2')).toMatchObject({ text: '接着写', missing: [{ name: '截图' }, { name: '截图' }] })
+    await session.addAttachments('talk-2', 'paste')
+    session.send('talk-2')
+    expect(sent).toHaveLength(2)
+    expect(view('talk-2').missing).toEqual([{ kind: 'attachment', name: '截图' }])
+    await session.addAttachments('talk-2', 'paste')
+    session.send('talk-2')
+    session.send('talk-2')
+    expect(sent).toHaveLength(3)
+    expect(sent[2].attachments).toEqual([shot, second])
+  })
+
   it('keeps a newer draft separate from a refused continuation and never treats an uncertain send as a wallet refusal', async () => {
     for (const code of ['INSUFFICIENT_BALANCE', 'SEND_UNCONFIRMED'] as const) {
       const { session, stored, view, sendMessage, sent } = await occupied()

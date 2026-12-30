@@ -93,6 +93,12 @@ function installChat(mode) {
         fileNumber += 1
         return ok({ canceled: true, added: [] })
       }
+      if (mode === 'balance-pictures') {
+        const count = state.sends.length > 1 ? 1 : 2
+        return ok({ added: Array.from({ length: count }, () => ({
+          attachmentId: 'shot-' + ++fileNumber, kind: 'image', name: '截图', mimeType: 'image/png', sizeBytes: 10,
+        })) })
+      }
       if (mode === 'retry-image') return ok({ added: [{ attachmentId: 'picture', kind: 'image', name: '示意图.png', mimeType: 'image/png', sizeBytes: 10 }] })
       const attachmentId = savedOriginal ? ['next-file', 'original-file'][fileNumber++] : 'file1'
       return ok({ added: [{ attachmentId, kind: 'text', name: '清单.txt', sizeBytes: 10 }] })
@@ -114,6 +120,14 @@ function installChat(mode) {
       const detail = input.conversationId === 'original' ? await original : state.next
       const turnId = 'answer-' + state.sends.length
       const userMessageId = 'asked-' + state.sends.length
+      if (mode === 'balance-pictures' && state.sends.length === 2) {
+        detail.lastStopReason = 'insufficient-balance'
+        detail.messages = [...detail.messages, { ...createFakeMessage(userMessageId, turnId, 'user', input.text), attachments: input.attachments }, {
+          ...createFakeMessage('stop', turnId, 'system', ''), status: 'failed', requestSent: true, hasProgress: false,
+          stopReason: 'insufficient-balance', failure: fail('INSUFFICIENT_BALANCE', '余额不足').error,
+        }]
+        return ok({ accepted: true, conversationId: input.conversationId, turnId, userMessageId })
+      }
       detail.messages = [...detail.messages, createFakeMessage(userMessageId, turnId, 'user', input.text), createFakeMessage('reply-' + state.sends.length, turnId, 'assistant', '已经收到')]
       return ok({ accepted: true, conversationId: input.conversationId, turnId, userMessageId })
     },
@@ -516,6 +530,46 @@ export default function register({ check, visit }) {
       }
     })
   }
+
+  check('Codex busy history: an accepted copy stopped by the balance asks for both screenshots back', async (shared) => {
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await page.addInitScript(installChat, 'balance-pictures')
+      await visit(page, '/xingmang/panels/host/index.html', '.composer-model-bar .model')
+      const button = (name) => page.getByRole('button', { name, exact: true })
+      const addPictures = async () => {
+        await button('添加内容').click()
+        await page.getByRole('menuitem', { name: /^上传/ }).click()
+      }
+      await page.getByRole('navigation', { name: '页面' }).getByRole('button', { name: '历史对话' }).click()
+      await page.locator('.history-open').filter({ hasText: '当前记录' }).click()
+      await page.getByText('保留的前文').waitFor()
+      await addPictures()
+      const editor = page.locator('.conversation-composer textarea')
+      await editor.fill('对比两张图片')
+      await editor.press('Enter')
+      await button('新开一条接着聊').click()
+      const missing = page.getByText('附件“截图”没有保留，请重新选择')
+      await missing.waitFor()
+      assert.equal(await editor.inputValue(), '对比两张图片')
+      await addPictures()
+      await page.locator('.conversation-composer').getByText('截图', { exact: true }).waitFor()
+      await missing.waitFor()
+      await editor.press('Enter')
+      assert.equal(await page.evaluate(() => window.busyChat.sends.length), 2)
+      await addPictures()
+      await missing.waitFor({ state: 'detached' })
+      await editor.press('Enter')
+      await page.getByText('已经收到').waitFor()
+      const { sends, copies } = await page.evaluate(() => window.busyChat)
+      assert.deepEqual(copies, [{ conversationId: 'original' }])
+      assert.equal(sends.length, 3)
+      assert.equal(sends[2].text, '对比两张图片')
+      assert.deepEqual(sends[2].attachments.map(({ attachmentId }) => attachmentId), ['shot-3', 'shot-4'])
+    } finally {
+      await page.close()
+    }
+  })
 
   for (const mode of ['fork', 'failed', 'retry', 'search', 'model', 'retry-model', 'reopen', 'balance']) {
     check(`Codex busy history: ${mode} preserves the question, attachment and selected options`, async (shared) => {
