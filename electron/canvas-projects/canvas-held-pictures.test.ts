@@ -116,14 +116,13 @@ describe('pictures that are paid for and have no folder yet', () => {
   })
 
   it('puts them into the new folder when the old disk is gone for good', async () => {
-    const f = await canvasServiceFixture({ saveRetryMs: 30 })
+    // No try of its own starts while the folder is being exchanged. The one after `resumeSaving` starts at once.
+    const f = await canvasServiceFixture({ saveRetryMs: 60_000 })
     const opened = f.open()
     const full = fullDisk()
     const { turnId } = dataOf(await opened.service.generateImages(draw()))
     await f.idle(opened.host)
     opened.host.stop()
-    // The try that was already under way still finishes, and no folder is exchanged under it.
-    await f.stored(async () => expect(opened.desk.hasActiveRequests()).toBe(false))
     await f.moveDisk(f.mediaRoot, path.join(f.base, '拔走的盘'))
     await f.inbox.mediaRoots.replaceLost(f.state.userId, path.join(f.base, '新盘'))
     full.mockRestore()
@@ -138,7 +137,7 @@ describe('pictures that are paid for and have no folder yet', () => {
     ['before the page has read the list', false],
     ['when the earlier round could not be written down in the new folder', true],
   ])('asks before the same product picture is paid for again in a new folder, %s', async (_, listed) => {
-    const f = await canvasServiceFixture()
+    const f = await canvasServiceFixture({ saveRetryMs: 60_000 })
     const { service, host, desk } = f.open()
     const product = async () => dataOf(await service.importPictureBytes({ name: '杯子', bytes: await solidPng(40, 20) })).assetId
     const kit = (productAssetId: string, item: 'main' | 'banner', more = {}) =>
@@ -167,15 +166,14 @@ describe('pictures that are paid for and have no folder yet', () => {
   })
 
   it('keeps a picture of a board in the works of the new folder without making that board there', async () => {
-    const f = await canvasServiceFixture({ saveRetryMs: 30 })
+    // No try of its own starts while the folder is being exchanged. The one after `resumeSaving` starts at once.
+    const f = await canvasServiceFixture({ saveRetryMs: 60_000 })
     const opened = f.open()
     const { projectId } = dataOf(await opened.service.createProject({ name: '海报' }))
     const full = fullDisk()
     dataOf(await opened.service.generateImages(draw({ projectId })))
     await f.idle(opened.host)
     opened.host.stop()
-    // The try that was already under way still finishes, and no folder is exchanged under it.
-    await f.stored(async () => expect(opened.desk.hasActiveRequests()).toBe(false))
     await f.moveDisk(f.mediaRoot, path.join(f.base, '拔走的盘'))
     await f.inbox.mediaRoots.replaceLost(f.state.userId, path.join(f.base, '新盘'))
     full.mockRestore()

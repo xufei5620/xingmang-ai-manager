@@ -58,12 +58,15 @@ export function useFileDrop(box: RefObject<HTMLElement | null>, onDrop: ((droppe
     }
     document.addEventListener('dragstart', start)
     document.addEventListener('dragend', end)
+    // 拖到一半页面换了版面，指着的元素变了，浏览器这一下只发 dragenter。不在这里接住，紧接着松手就等于没拖。
+    document.addEventListener('dragenter', hover)
     document.addEventListener('dragover', hover)
     document.addEventListener('dragleave', leave)
     document.addEventListener('drop', drop)
     return () => {
       document.removeEventListener('dragstart', start)
       document.removeEventListener('dragend', end)
+      document.removeEventListener('dragenter', hover)
       document.removeEventListener('dragover', hover)
       document.removeEventListener('dragleave', leave)
       document.removeEventListener('drop', drop)
