@@ -58,6 +58,10 @@ export function createFakeClock(start: string) {
       }
       time = end
     },
+    /** 主进程没能执行回调，下一次 advance(0) 时补执行已经到期的定时器。 */
+    elapseWithoutTimers(milliseconds: number) {
+      time += milliseconds
+    },
     /** 睡眠、改系统时间：钟跳过去，定时器该等多久还等多久。 */
     jump(to: string) {
       const moved = new Date(to).getTime() - time

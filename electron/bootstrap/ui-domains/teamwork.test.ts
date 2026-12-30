@@ -300,15 +300,42 @@ describe('teamwork domain', () => {
       fs.writeFileSync(record, text)
       fs.utimesSync(record, longAgo, longAgo)
     }
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
     const f = fixture(() => undefined)
-    await until(() => expect(fs.existsSync(old)).toBe(false))
-    await f.rollback.service.listTasks()
-    expect(fs.readFileSync(path.join(rootDirectory, 'xm-7', 'broken', 'task.json'), 'utf8')).toBe('{}')
-    expect(fs.readFileSync(path.join(rootDirectory, 'xm-7', 'future', 'task.json'), 'utf8')).toBe('{"schemaVersion":2}')
-    expect(f.log).toHaveBeenCalledWith('warn', 'main', 'task-rollback.record-skipped', expect.stringContaining('读不到'))
-    expect(f.log).toHaveBeenCalledWith('warn', 'main', 'task-rollback.record-skipped', expect.stringContaining('新版'))
-    expect(JSON.stringify(vi.mocked(f.log).mock.calls)).not.toMatch(/xm-7|xingmang-teamwork-domain|broken|future/)
-    f.rollback.dispose?.()
+    try {
+      // 首次只核对记录；磁盘读完、复核定时器挂上以后，才开始拨这五分钟。
+      await vi.advanceTimersByTimeAsync(0)
+      await f.rollback.service.listTasks()
+      await vi.advanceTimersByTimeAsync(299_999)
+      expect(fs.existsSync(old)).toBe(true)
+      await vi.advanceTimersByTimeAsync(1)
+      await f.rollback.service.listTasks()
+      expect(fs.existsSync(old)).toBe(false)
+      expect(fs.readFileSync(path.join(rootDirectory, 'xm-7', 'broken', 'task.json'), 'utf8')).toBe('{}')
+      expect(fs.readFileSync(path.join(rootDirectory, 'xm-7', 'future', 'task.json'), 'utf8')).toBe('{"schemaVersion":2}')
+      expect(f.log).toHaveBeenCalledWith('warn', 'main', 'task-rollback.record-skipped', expect.stringContaining('读不到'))
+      expect(f.log).toHaveBeenCalledWith('warn', 'main', 'task-rollback.record-skipped', expect.stringContaining('新版'))
+      expect(JSON.stringify(vi.mocked(f.log).mock.calls)).not.toMatch(/xm-7|xingmang-teamwork-domain|broken|future/)
+    } finally {
+      f.rollback.dispose?.()
+      f.teamwork.dispose?.()
+      vi.useRealTimers()
+    }
+  })
+
+  it('cancels the pending cleanup check when the runtime is disposed', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    const f = fixture(() => undefined)
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      await f.rollback.service.listTasks()
+      expect(vi.getTimerCount()).toBeGreaterThan(0)
+      f.rollback.dispose?.()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      f.teamwork.dispose?.()
+      vi.useRealTimers()
+    }
   })
 
   it('is not there without the chat service', () => {

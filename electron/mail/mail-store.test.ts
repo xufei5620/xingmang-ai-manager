@@ -239,6 +239,12 @@ describe('mail store', () => {
     expect(await readFile(file, 'utf8')).toBe(original)
   })
 
+  it('keeps each confirmed reminder date across a restart alongside legacy reminders', async () => {
+    const dated = { ...reminder, mailId: 'dated-mail', checkedOn: '2026-12-27' }
+    await open().saveReminders([reminder, dated])
+    expect((await open().load()).reminders).toEqual([reminder, dated])
+  })
+
   it('gives back exactly what was saved', async () => {
     const store = open()
     expect(await store.load()).toEqual({ profile: null, isProfileLost: false, reports: [], reminders: [] })

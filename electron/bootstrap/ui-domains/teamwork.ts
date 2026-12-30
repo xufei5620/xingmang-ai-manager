@@ -137,16 +137,20 @@ export function createTaskRollbackRuntime(environment: UiDomainEnvironment): UiD
   let timer: NodeJS.Timeout | undefined
   let disposed = false
 
-  function prune(): void {
-    void recorder.prune().catch((error) => environment.runtimeLog.exception('main', 'task-rollback.prune-failed', error))
+  async function prune(): Promise<void> {
+    if (disposed) return
+    let delay = pruneIntervalMs
+    try {
+      delay = await recorder.prune() ?? pruneIntervalMs
+    } catch (error) {
+      environment.runtimeLog.exception('main', 'task-rollback.prune-failed', error)
+    }
+    if (disposed) return
+    timer = setTimeout(prune, delay)
+    timer.unref()
   }
 
-  void Promise.all([environment.accountSessionReady, environment.hostOptions.startupQuiet?.whenOver()]).catch(() => undefined).then(() => {
-    if (disposed) return
-    prune()
-    timer = setInterval(prune, pruneIntervalMs)
-    timer.unref()
-  })
+  void Promise.all([environment.accountSessionReady, environment.hostOptions.startupQuiet?.whenOver()]).catch(() => undefined).then(prune)
 
   return {
     service: domain,
@@ -155,7 +159,7 @@ export function createTaskRollbackRuntime(environment: UiDomainEnvironment): UiD
     },
     dispose() {
       disposed = true
-      clearInterval(timer)
+      clearTimeout(timer)
     },
   }
 }

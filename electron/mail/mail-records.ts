@@ -191,6 +191,8 @@ export interface StoredReminder {
   readonly mailboxId: string
   readonly dueDate: string
   readonly summary: string
+  /** 上一次核准的本地日期，旧记录没有，不能拿截止日推算。 */
+  readonly checkedOn?: string
 }
 
 export const defaultMailProfile: StoredProfile = {
@@ -513,6 +515,11 @@ export function parseMailReport(value: unknown): StoredReport | null {
 export function parseMailReminders(value: unknown): readonly StoredReminder[] | null {
   return parse(() => list(record(value).reminders, 1_000, (item) => {
     const reminder = record(item)
-    return { mailId: identifier(reminder.mailId), mailboxId: identifier(reminder.mailboxId), ...readConnection(reminder.connectionId), dueDate: day(reminder.dueDate), summary: text(reminder.summary, 1_000) }
+    const checkedOn = reminder.checkedOn
+    return {
+      mailId: identifier(reminder.mailId), mailboxId: identifier(reminder.mailboxId), ...readConnection(reminder.connectionId),
+      dueDate: day(reminder.dueDate), summary: text(reminder.summary, 1_000),
+      ...(typeof checkedOn === 'string' && parseDayText(checkedOn) !== null ? { checkedOn } : {}),
+    }
   }))
 }

@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { cleanupRecheckMs, createCleanupClock } from '../cleanup-clock'
 import {
   TASK_ROLLBACK_COMMAND_UNTRACKED_NOTICE,
   TASK_ROLLBACK_LIMITS,
@@ -178,7 +179,8 @@ export interface TaskChangeRecorder {
   setMayStillWrite(taskId: string, value: boolean): void
   recordReview(taskId: string, review: TaskReviewRecord): Promise<void>
   handleAccountChange(): void
-  prune(): Promise<void>
+  /** 日期还不能确认时，返回下次复核要等的毫秒数。 */
+  prune(): Promise<number | undefined>
 }
 
 export interface TaskRollbackService {
@@ -358,6 +360,7 @@ function toRecordSummary(task: StoredTask, rollback: StoredRollback): TaskRollba
 export function createTaskRollbackService(options: TaskRollbackServiceOptions): TaskRollbackService {
   const limits = options.limits ?? TASK_ROLLBACK_LIMITS
   const now = options.now ?? (() => new Date())
+  const canPrune = createCleanupClock()
   const owners = new Map<string, Map<string, StoredTask>>()
   const skipped = new Map<string, string>()
   const store = createTaskStore(options.rootDirectory, limits, (key, message) => {
@@ -1222,11 +1225,14 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     },
 
     prune: () => enqueue(async () => {
-      const removed = await store.prune(now(), isProtected)
+      const moment = now()
+      const confirmed = canPrune(moment.getTime())
+      const removed = await store.prune(moment, isProtected, confirmed ? 'remove' : 'check-only')
       for (const key of removed) {
         forgetTask(key)
         skipped.delete(key)
       }
+      return confirmed ? undefined : cleanupRecheckMs
     }),
   }
 

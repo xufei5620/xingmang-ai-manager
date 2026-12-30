@@ -234,8 +234,8 @@ export interface TaskStore {
   dropCopies(task: StoredTask, copies: ReadonlyArray<StoredCopy>): Promise<void>
   /** 先腾出这么多地方。腾不出来就抛 CopySpaceError，什么都不清。 */
   makeRoom(bytes: number, isProtected: (taskKey: string) => boolean): Promise<void>
-  /** 清掉过期的，返回清了哪几份。 */
-  prune(now: Date, isProtected: (taskKey: string) => boolean): Promise<ReadonlyArray<string>>
+  /** 日期待确认时仍要核对过期候选的记录，让已经读不懂的缓存失效。 */
+  prune(now: Date, isProtected: (taskKey: string) => boolean, mode?: 'check-only' | 'remove'): Promise<ReadonlyArray<string>>
 }
 
 export function taskKey(owner: TaskOwner, taskId: string): string {
@@ -452,13 +452,17 @@ export function createTaskStore(
       }
     },
 
-    async prune(now, isProtected) {
+    async prune(now, isProtected, mode = 'remove') {
       const oldest = now.getTime() - limits.retentionDays * 24 * 60 * 60 * 1000
       const removed: string[] = []
       for (const key of await listTaskKeys()) {
         if (isProtected(key)) continue
         const record = await recordStat(key)
         if (!record || Number(record.mtimeMs) >= oldest) continue
+        if (mode === 'check-only') {
+          await readTask(key)
+          continue
+        }
         if (await removeSnapshotDirectory(key, taskDirectory(key), record, isProtected)) removed.push(key)
       }
       return removed
