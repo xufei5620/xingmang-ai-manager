@@ -179,6 +179,8 @@ export interface MailBench {
   /** 等在做的都做完。 */
   settle(): Promise<void>
   until(condition: () => boolean): Promise<void>
+  /** 等第一条提醒或报错。真的写盘的用例用它：一来就醒，不按圈数猜，慢的机器上写一次要好几秒。 */
+  noticed(): Promise<void>
   connect(providerId?: MailProviderId): Promise<string>
   accept(): Promise<MailReport>
   runNow(): Promise<MailReport>
@@ -217,6 +219,7 @@ export async function createMailBench(options: MailBenchOptions = {}): Promise<M
   const events: MailEvent[] = []
   const notices: Pick<MailReminder, 'reminderId' | 'dueDate'>[] = []
   const errors: unknown[] = []
+  const listeners = new Set<() => void>()
   const opened: string[] = []
   const acquired: number[] = []
   // 碰过几次外面的东西：硬盘、邮箱、模型、开关、通知。
@@ -250,6 +253,10 @@ export async function createMailBench(options: MailBenchOptions = {}): Promise<M
     async until(condition) {
       for (let round = 0; round < 5_000 && !condition(); round += 1) await waitOneRound()
       if (!condition()) throw new Error('condition never became true')
+    },
+    noticed() {
+      if (notices.length + errors.length > 0) return Promise.resolve()
+      return new Promise((resolve) => { listeners.add(resolve) })
     },
     async advance(ms) {
       const target = bench.clock.getTime() + ms
@@ -313,10 +320,12 @@ export async function createMailBench(options: MailBenchOptions = {}): Promise<M
       countUse()
       notices.push(notice)
       bench.noticeViews.push(viewingMail === true)
+      for (const listener of listeners) listener()
     },
     onError(error) {
       countUse()
       errors.push(error)
+      for (const listener of listeners) listener()
     },
     openSocket(host) {
       countUse()
