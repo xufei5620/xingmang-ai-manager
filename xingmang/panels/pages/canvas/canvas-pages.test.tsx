@@ -66,6 +66,19 @@ it('says on a picture without an image where it is, and nothing once it is there
   expect(drawBoard({}, [{ ...lost, pictureProblem: 'missing' }])).toContain('没有找到这张图片')
   expect(drawBoard({}, [picture])).not.toContain('原来的素材文件夹')
 })
+it('keeps an unreadable clip or picture distinct from a blank node and offers a local read only', () => {
+  for (const kind of ['image', 'video'] as const) {
+    const node = { ...picture, kind, previewUrl: undefined }
+    const waiting = drawBoard({}, [node])
+    expect(waiting).toContain('正在读取')
+    expect(waiting).not.toContain('拖入')
+    const failed = drawBoard({ onRetryPicture: nothing }, [{ ...node, pictureProblem: 'unreadable' }])
+    expect(failed).toContain('读取失败')
+    expect(button(failed, '重新读取')).toContain('data-board-control')
+    expect(failed).not.toContain('拖入')
+    expect(drawBoard({}, [{ ...node, assetId: undefined }])).toContain('拖入')
+  }
+})
 it('offers to store a paid picture again instead of saying that it may have cost something', () => {
   const html = drawBoard({}, [{ ...picture, previewUrl: undefined, assetId: undefined, state: 'unconfirmed', unsaved: true }])
   expect(html).toMatch(/图片没有存下来.*已经生成并扣费，重新保存不会再扣.*重新保存/)
@@ -400,10 +413,10 @@ describe('canvas prompts', () => {
 })
 
 describe('canvas video page', () => {
-  function drawClip(output: GenerationOutput | null, unavailable?: string, text = '跑鞋'): string {
+  function drawClip(output: GenerationOutput | null, unavailable?: string, text = '跑鞋', grabbing?: string): string {
     return draw(
       <VideoGenerationPage
-        turns={output ? [{ id: 'turn', prompt: text, detail: '', durationLabel: '0:05', output }] : []} unavailable={unavailable} options={options}
+        turns={output ? [{ id: 'turn', prompt: text, detail: '', durationLabel: '0:05', output }] : []} unavailable={unavailable} options={options} grabbing={grabbing}
         prompt={{ text: '跑鞋', references: [], onTextChange: nothing, onAddReference: nothing, onRemoveReference: nothing, onSubmit: nothing }}
         actions={{ onRegenerate: nothing, onRetry: nothing, onStop: nothing, onCheck: nothing }} onEditAgain={nothing} onFindVideo={nothing} onAddToBoard={nothing} onGrabFrame={nothing} onDownload={nothing}
       />,
@@ -423,6 +436,19 @@ describe('canvas video page', () => {
     expect(button(refused, '改描述')).not.toBe('')
     expect(button(refused, '重试')).toBe('')
     expect(button(refused, '重新生成')).toBe('')
+  })
+
+  it('disables editing a rejected prompt only while the video prompt is unavailable', () => {
+    const output = { id: 'clip', status: 'rejected', charge: 'unknown' } as const
+    expect(button(drawClip(output, '当前账号没有能用的视频模型。'), '改描述')).toContain('disabled')
+    expect(button(drawClip(output), '改描述')).not.toContain('disabled')
+  })
+
+  it('labels only the clip being captured and keeps other clips from starting a second capture', () => {
+    const output = { id: 'clip', status: 'done', url: 'cover.webp' } as const
+    expect(button(drawClip(output, undefined, '竖屏', 'clip'), '正在截取')).toContain('disabled')
+    expect(button(drawClip(output, undefined, '横屏', 'other'), '截取画面')).toContain('disabled')
+    expect(button(drawClip(output), '截取画面')).not.toContain('disabled')
   })
 
   it('says that a failed clip may have been charged and where to check', () => {

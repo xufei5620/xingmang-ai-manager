@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { GenerationNotSubmitted } from '../generation-desk'
 import * as results from '../generation-results'
 import { relayQuotaFailureMessages } from '../relay-quota-failure'
-import { removeCanvasFixtures, solidPng } from './canvas-fixture.test-support'
+import { plainVideo, removeCanvasFixtures, solidPng } from './canvas-fixture.test-support'
+import { createCanvasLibrary } from './canvas-library'
 import { canvasServiceFixture, dataOf, draw, hold, lastTurn, relayAnswer } from './canvas-service.test-support'
 
 afterEach(async () => {
@@ -14,6 +15,93 @@ afterEach(async () => {
 })
 
 const missing = randomUUID()
+
+describe('canvas service: previews after changing drives', () => {
+  async function storeClip(f: Awaited<ReturnType<typeof canvasServiceFixture>>) {
+    const folder = f.folder()
+    const key = { projectId: randomUUID(), requestId: randomUUID() }
+    const bytes = plainVideo(720, 1280, 4_000)
+    const { objectId: assetId, relativePath } = await folder.change(async (root) => results.publishGenerationResult(
+      folder, root, key, await results.stashGenerationResult(root, key, bytes, folder.assertCurrent),
+    ))
+    return { assetId, relativePath, bytes }
+  }
+
+  it.each(['solov', 'solov-api'] as const)('previews and plays a clip from the middle drive while the oldest is offline on %s', async (siteId) => {
+    const f = await canvasServiceFixture({ siteId })
+    const middle = path.join(f.base, 'B')
+    const current = path.join(f.base, 'C')
+    await f.moveDisk(f.mediaRoot, f.mediaRoot + '-offline')
+    await f.inbox.mediaRoots.replaceLost(f.state.userId, middle)
+    const { assetId, relativePath, bytes } = await storeClip(f)
+    await f.moveDisk(middle, middle + '-offline')
+    await f.inbox.mediaRoots.replaceLost(f.state.userId, current)
+    await f.moveDisk(middle + '-offline', middle)
+    const { service } = f.open()
+    const index = path.join(f.account(current), 'objects', 'v1', assetId.slice(0, 2), assetId + '.json')
+    expect(fs.existsSync(index)).toBe(false)
+    expect(await f.folder().earlier()).toMatchObject({ absent: true, roots: [{ root: { directory: f.account(middle) } }] })
+    const range = await createCanvasLibrary().readVideoRange(f.folder(), assetId, () => ({ start: 4, end: 11 }))
+    expect(range.bytes).toEqual(bytes.subarray(4, 12))
+    for (const size of ['thumbnail', 'preview'] as const) {
+      expect(dataOf(await service.getAssetImage({ assetId, size }))).toMatchObject({
+        assetId, width: 720, height: 1280, video: { mediaUrl: `xingmang-asset://canvas-video/${assetId}`, durationSeconds: 4 },
+      })
+      expect(f.videoCover).toHaveBeenLastCalledWith(path.join(f.account(middle), relativePath))
+    }
+    expect(fs.existsSync(index)).toBe(false)
+    expect(f.relay).not.toHaveBeenCalled()
+  })
+
+  it.each(['solov', 'solov-api'] as const)('names only the known media type when the only old drive is offline on %s', async (siteId) => {
+    const f = await canvasServiceFixture({ siteId })
+    const { assetId } = await storeClip(f)
+    const library = createCanvasLibrary()
+    const video = await library.measureVideo(f.folder(), assetId)
+    const picture = await library.add(f.folder(), randomUUID(), await solidPng(8, 6), { title: '杯子', origin: 'imported' })
+    await f.moveDisk(f.mediaRoot, f.mediaRoot + '-offline')
+    await f.inbox.mediaRoots.replaceLost(f.state.userId, path.join(f.base, '新素材'))
+    const { service } = f.open()
+    const expectOffline = async (id: string, kind: string) => {
+      expect.soft(await service.getAssetImage({ assetId: id, size: 'preview' })).toMatchObject({
+        ok: false, error: { code: 'PICTURE_ELSEWHERE', customerMessage: `${kind}在原来的素材文件夹里，接上那块硬盘后再试。` },
+      })
+    }
+    await expectOffline(assetId, '素材')
+    await library.register(f.folder(), video, { title: '短片', origin: 'generated' })
+    await library.register(f.folder(), { assetId: picture.assetId, width: picture.width, height: picture.height }, { title: '杯子', origin: 'imported' })
+    await expectOffline(assetId, '视频')
+    await expectOffline(picture.assetId, '图片')
+    expect(f.videoCover).not.toHaveBeenCalled()
+    expect(f.relay).not.toHaveBeenCalled()
+  })
+
+  it('uses the index for an unlisted offline clip but never revives a deleted clip when the drive returns', async () => {
+    const f = await canvasServiceFixture()
+    const { assetId } = await storeClip(f)
+    const current = path.join(f.base, '新素材')
+    const offline = f.mediaRoot + '-offline'
+    await f.moveDisk(f.mediaRoot, offline)
+    await f.inbox.mediaRoots.replaceLost(f.state.userId, current)
+    await f.moveDisk(offline, f.mediaRoot)
+    // Signing in while the drive is connected brings back its index, not the clip itself.
+    await f.switchAccount()
+    const index = path.join(f.account(current), 'objects', 'v1', assetId.slice(0, 2), assetId + '.json')
+    const row = JSON.parse(fs.readFileSync(index, 'utf8'))
+    await f.moveDisk(f.mediaRoot, offline)
+    const { service } = f.open()
+    expect(dataOf(await service.listAssets({ limit: 9 })).assets).toEqual([])
+    expect(await service.getAssetImage({ assetId, size: 'preview' })).toMatchObject({
+      ok: false, error: { code: 'PICTURE_ELSEWHERE', customerMessage: '视频在原来的素材文件夹里，接上那块硬盘后再试。' },
+    })
+    fs.writeFileSync(index, JSON.stringify({ ...row, deleted: true }))
+    await f.moveDisk(offline, f.mediaRoot)
+    await f.switchAccount()
+    expect((await f.folder().earlier()).absent).toBe(false)
+    expect(await service.getAssetImage({ assetId, size: 'preview' })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+    expect(f.videoCover).not.toHaveBeenCalled()
+  })
+})
 
 describe('canvas service: generating pictures', () => {
   it('never calls an unanswered request free, never repeats it on its own, and blocks the retry until the customer insists', async () => {

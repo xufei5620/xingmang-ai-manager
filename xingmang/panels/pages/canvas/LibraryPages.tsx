@@ -10,7 +10,7 @@ import { Picture } from './Picture'
 import { usePromptList, type PromptListProps } from './prompt-list'
 import type { CanvasAsset, CanvasEntry, CanvasTemplate, ClassicBoard, PromptSample } from './types'
 import { useSubmitOnce, useSubmitOnceSettled } from '../../ui/use-submit-once'
-import { VideoPlayer } from './VideoPlayer'
+import { VideoPlayer, type FindVideo } from './VideoPlayer'
 
 function SearchField({ label, value, onChange }: { label: string; value: string; onChange(value: string): void }) {
   return <label className="canvas-search"><Icon name="search" size={17} /><input aria-label={label} placeholder={label} value={value} onChange={(event) => onChange(event.target.value)} /></label>
@@ -110,7 +110,7 @@ interface AssetsPageProps {
   openId?: string
   onOpen(id: string | undefined): void
   /** 点了播放，片子的地址却没有：再去找一次，真没有的由它说一声。 */
-  onFindVideo(id: string): void
+  onFindVideo: FindVideo
   onUpload(): void
   /** 还有没拿来的才给：快滚到底时叫一次。 */
   onReachEnd?(): void
@@ -166,16 +166,11 @@ interface AssetViewerProps extends Pick<AssetsPageProps, 'onFindVideo' | 'onAddT
 }
 
 function AssetViewer({ asset, alone, onMove, onClose, onFindVideo, onAddToBoard, onEdit, onDownload, onDelete }: AssetViewerProps) {
-  const [playingId, setPlayingId] = useState<string>()
   const [confirmingId, setConfirmingId] = useState<string>()
   // 删掉这一张会换成下一张，「删除」还在原来的位置，手抖的第二下会把下一张也删了。
   const [deletedId, setDeletedId] = useState<string>()
   const deleteGuard = useSubmitOnceSettled(deletedId !== undefined && deletedId !== asset.id ? deletedId : '')
   const playable = asset.kind === 'video' || asset.kind === 'audio'
-  function play() {
-    setPlayingId(asset.id)
-    if (!asset.mediaUrl) onFindVideo(asset.id)
-  }
   function cancelDelete() {
     setConfirmingId(undefined)
   }
@@ -186,12 +181,14 @@ function AssetViewer({ asset, alone, onMove, onClose, onFindVideo, onAddToBoard,
   }
   return (
     <Dialog label="查看素材" width={1440} bare closeOnScrim className="canvas-viewer" onClose={onClose}>
-      <div className="canvas-viewer-keys" onKeyDown={(event) => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') onMove(event.key === 'ArrowLeft' ? -1 : 1) }}>
+      <div className="canvas-viewer-keys" onKeyDown={(event) => {
+        if (event.target instanceof HTMLMediaElement) return
+        if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') onMove(event.key === 'ArrowLeft' ? -1 : 1)
+      }}>
         {!alone && <button type="button" className="canvas-viewer-step previous" title="上一个 ←" aria-label="上一个" onClick={() => onMove(-1)}><Icon name="chevron-left" size={26} /></button>}
         <div className="canvas-viewer-picture">
-          {playable && playingId === asset.id && asset.mediaUrl
-            ? <VideoPlayer src={asset.mediaUrl} />
-            : <>{asset.kind !== 'audio' && asset.kind !== 'text' && <img src={asset.url} alt={asset.title} />}{playable && <button type="button" className="canvas-play large" aria-label="播放" onClick={play}><Icon name="play" size={29} /></button>}</>}
+          {asset.kind !== 'audio' && asset.kind !== 'text' && <img src={asset.url} alt={asset.title} />}
+          {playable && <VideoPlayer key={asset.id} label="播放" src={asset.mediaUrl} onFind={() => onFindVideo(asset.id)} />}
           {asset.kind === 'text' && <p>{asset.title}</p>}
         </div>
         {!alone && <button type="button" className="canvas-viewer-step next" title="下一个 →" aria-label="下一个" onClick={() => onMove(1)}><Icon name="chevron-right" size={26} /></button>}

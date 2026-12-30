@@ -22,6 +22,7 @@ export const canvasMessages = {
   projectChanged: '文件夹里已经有另一份，这次没有存。',
   projectLimit: '画布太多了，请先删掉不用的再新建。',
   assetMissing: '没有找到这张图片，可能已经移走了。',
+  assetElsewhere: '素材在原来的素材文件夹里，接上那块硬盘后再试。',
   pictureElsewhere: '图片在原来的素材文件夹里，接上那块硬盘后再试。',
   videoElsewhere: '视频在原来的素材文件夹里，接上那块硬盘后再试。',
   videoMissing: '没有找到这段视频，可能已经移走了。',

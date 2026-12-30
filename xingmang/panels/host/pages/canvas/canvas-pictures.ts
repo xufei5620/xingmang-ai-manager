@@ -9,6 +9,7 @@ const longestLook = 10 * 60_000
 const kept: Readonly<Record<CanvasAssetImageSize, number>> = { thumbnail: 1_200, preview: 60 }
 
 interface PictureFailure {
+  readonly code?: string
   readonly problem?: PictureProblem
   readonly customerMessage: string
 }
@@ -24,6 +25,7 @@ export interface CanvasPictures {
   problem(assetId: string): PictureProblem | undefined
   /** 缩略图能打开，大图仍可能超限。只取这一次要看的那一份的提示。 */
   message(assetId: string, size: CanvasAssetImageSize): string | undefined
+  code(assetId: string, size: CanvasAssetImageSize): string | undefined
   /** 客户刚回到窗口里：原来那块硬盘可能接上了，不等到点就看一眼。 */
   lookAgain(): void
 }
@@ -84,13 +86,14 @@ export function createCanvasPictures(fetchImage: (assetId: string, size: CanvasA
         const answer = await fetchImage(assetId, size)
         missing.delete(key)
         if (!answer || 'customerMessage' in answer) {
-          missing.set(key, { assetId, size, ...answer })
+          // 没有问题标记表示还在等；读完了却没拿到图，也要给客户一个重读的出口。
+          missing.set(key, { assetId, size, ...answer, problem: answer?.problem ?? 'unreadable' })
           return null
         }
         keep(size, answer)
         return answer
       } catch {
-        missing.set(key, { assetId, size })
+        missing.set(key, { assetId, size, problem: 'unreadable' })
         return null
       } finally {
         loading.delete(key)
@@ -138,6 +141,7 @@ export function createCanvasPictures(fetchImage: (assetId: string, size: CanvasA
     retryMissing: () => { for (const key of missing.keys()) stale.add(key) },
     problem: (assetId) => missing.get(`thumbnail:${assetId}`)?.problem,
     message: (assetId, size) => missing.get(`${size}:${assetId}`)?.customerMessage,
+    code: (assetId, size) => missing.get(`${size}:${assetId}`)?.code,
     lookAgain() {
       if (lookTimer === undefined) return
       clearTimeout(lookTimer)

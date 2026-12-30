@@ -152,6 +152,23 @@ describe('canvas pictures', () => {
     }
   })
 
+  it('distinguishes a finished thumbnail read with no usable data from a pending read', async () => {
+    const fetchImage = vi.fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ customerMessage: '暂时无法显示。' })
+      .mockResolvedValueOnce(image('a'))
+    const pictures = createCanvasPictures(fetchImage, () => undefined)
+    const pending = pictures.load('a', 'thumbnail')
+    expect(pictures.problem('a')).toBeUndefined()
+    await pending
+    expect(pictures.problem('a')).toBe('unreadable')
+    await pictures.load('a', 'thumbnail')
+    expect(pictures.problem('a')).toBe('unreadable')
+    await pictures.load('a', 'thumbnail')
+    expect(pictures.problem('a')).toBeUndefined()
+    expect(pictures.get('a', 'thumbnail')).toEqual(image('a'))
+  })
+
   it('does not keep asking for a picture that is gone until told to try again', async () => {
     const fetchImage = vi.fn(async () => null)
     const pictures = createCanvasPictures(fetchImage, () => undefined)

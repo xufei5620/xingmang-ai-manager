@@ -108,6 +108,10 @@
 
 /* 生成图片、生成视频 */
 .canvas-turns { padding: 20px 24px 170px; display: flex; flex-direction: column; gap: 26px; }
+/* 视频的首尾帧、断网提示和折行工具会一起撑高输入栏，让列表只占剩下的空间。 */
+.canvas-video-page > .canvas-floating-prompt { position: relative; bottom: auto; flex: none; margin-bottom: 20px; }
+.canvas-video-page .canvas-turns { padding-bottom: 20px; }
+.canvas-video-page .canvas-nothing { padding-block: 20px; }
 .canvas-turn-header { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; min-height: 40px; }
 .canvas-turn-header > .canvas-picture { width: 40px; height: 40px; border-radius: 11px; flex: none; box-shadow: 0 0 0 1px #14284a1a; }
 .canvas-turn-header > b { flex: 1; font-size: 16px; font-weight: 500; }
@@ -134,13 +138,13 @@
 .canvas-video-row { display: flex; gap: 16px; }
 .canvas-video { flex: 836 1 0; aspect-ratio: 836 / 470; border-radius: 18px; box-shadow: 0 0 0 1px #14284a1a, 0 12px 32px #12294d24; }
 .canvas-video video { position: absolute; inset: 0; width: 100%; height: 100%; background: #0b1424; }
-.canvas-video-broken { position: absolute; inset: 0; display: grid; place-items: center; padding: 12px; background: #0b1424; color: #fff; text-align: center; }
+.canvas-video-broken { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 8px; background: #0b1424; color: #fff; text-align: center; pointer-events: auto; }
 .canvas-video > .canvas-output { height: 100%; border-radius: 18px; }
 .canvas-frames { flex: 264 1 0; display: flex; flex-direction: column; gap: 12px; }
 .canvas-frames .canvas-picture { flex: 1; border-radius: 16px; box-shadow: 0 0 0 1px #14284a1a; }
 .canvas-frames .canvas-picture > img { height: calc(100% + 1px); translate: 0 -.5px; }
 .canvas-frames .canvas-picture > span { position: absolute; left: 10px; top: 10px; background: #fffffff0; color: #16243d; border-radius: 8px; font-size: 12px; font-weight: 600; padding: 3px 9px; }
-.canvas-video-actions { display: flex; gap: 8px; margin-top: 14px; }
+.canvas-video-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 
 /* 全部画布、素材、提示词、模板 */
 .canvas-search { width: 230px; height: 36px; border-radius: 10px; background: var(--card); box-shadow: 0 0 0 1px var(--line-2); padding: 0 12px; display: flex; align-items: center; gap: 9px; color: var(--ink-3); flex: 0 1 230px; }
