@@ -545,7 +545,7 @@ export default function register({ check, open, visit }) {
     await page.getByText(/计划为 12 间客房/).waitFor()
     assert.equal(await page.locator('.mail-reader-foot').evaluate(async (foot) => {
       const warning = foot.querySelector('[role="alert"]')
-      await Promise.all(warning.getAnimations().map((animation) => animation.finished))
+      await Promise.all(warning.getAnimations().map((animation) => animation.finished.catch(() => undefined)))
       return foot.scrollWidth <= foot.clientWidth && warning.getBoundingClientRect().bottom <= foot.getBoundingClientRect().bottom
     }), true)
     await button('接受并报价').click()

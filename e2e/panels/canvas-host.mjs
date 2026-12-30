@@ -2099,7 +2099,7 @@ export default function register({ check, open, visit }) {
     await draw(page, '还没存')
     const toast = page.locator('.xm-toast')
     async function assertClear(...covered) {
-      await toast.evaluate((element) => Promise.all(element.getAnimations().map(({ finished }) => finished)))
+      await toast.evaluate((element) => Promise.all(element.getAnimations().map(({ finished }) => finished.catch(() => undefined))))
       const message = await toast.boundingBox()
       for (const part of covered) {
         const box = await part.boundingBox()
