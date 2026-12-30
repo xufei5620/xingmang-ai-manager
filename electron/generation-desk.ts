@@ -856,17 +856,26 @@ export function createGenerationDesk(options: GenerationDeskOptions) {
    */
   async function settle(
     userId: number, key: GenerationKey, settlement: GenerationSettlement, charge: { source: string | null; micros: number; ended: boolean },
+    expected?: GenerationRequest,
   ): Promise<GenerationRequest> {
     const desk = deskFor(userId)
     await open(desk)
     return update(desk, key, (request) => {
+      // A manual lookup runs outside the lock. Do not let its answer overwrite a
+      // newer check, a recovered picture or another copy after a folder change.
+      if (expected) requireEvidence(request.revision === expected.revision && request.phase === expected.phase
+        && request.gatewayRequestId === expected.gatewayRequestId && request.operationId === expected.operationId
+        && request.createdAt === expected.createdAt && !request.settlement && !request.taskId && !request.recovery
+        && !request.assets.length && !desk.recovering.has(keyOf(key)))
       requireEvidence(!desk.active.has(keyOf(key)) && request.phase !== 'not_submitted' && request.phase !== 'unconfirmed'
         && (charge.ended || request.phase !== 'pending_reconcile')
         && (!request.settlement || (request.settlement.debitQuota === settlement.debitQuota
           && request.settlement.refundQuota === settlement.refundQuota)))
       // An unclear order that brought nothing is over once it is proven to have cost nothing.
       const held = desk.volatile.get(keyOf(key))
-      const empty = request.phase === 'pending_reconcile' && !request.assets.length && !held?.files && !held?.urls
+      if (expected) requireEvidence(!held?.files && !held?.urls)
+      const empty = (request.phase === 'pending_reconcile' || request.phase === 'save_failed_after_charge')
+        && !request.recovery && !request.taskId && !request.assets.length && !held?.files && !held?.urls
       const ended = request.phase.startsWith('failed_') || empty
       return {
         settlement: request.settlement ?? settlement, chargeSource: charge.source, nextCheckAt: null,

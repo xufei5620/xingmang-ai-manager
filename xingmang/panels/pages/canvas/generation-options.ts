@@ -69,6 +69,8 @@ export function settleGeneration(providers: ReadonlyArray<GenerationProvider>, t
 
 export function chargeLabel(charge: ChargeState, task?: GenerationTask): string {
   if (charge === 'not-charged') return '未扣费'
+  if (charge === 'charged') return '已扣费'
+  if (charge === 'refunded') return '已退款，实际扣费为零'
   return task === 'video' ? '可能已扣费，请到用量明细核对' : '可能已扣费，以用量明细为准'
 }
 

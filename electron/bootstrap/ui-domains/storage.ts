@@ -58,7 +58,10 @@ export function createStorageRuntime(environment: UiDomainEnvironment): UiDomain
       get media() { return currentBusiness().recoveryMedia },
     },
     pickFolder, openDirectory,
-    onFolderReady: fetchWaiting,
+    onFolderReady(userId) {
+      fetchWaiting(userId)
+      environment.mediaFolderReady?.(userId)
+    },
     log(level, event, error) {
       if (error === undefined) runtimeLog.log(level, 'main', event, '素材文件夹')
       else runtimeLog.exception('main', event, error)
@@ -81,7 +84,8 @@ export function createStorageRuntime(environment: UiDomainEnvironment): UiDomain
       else if (environment.captureAccount()) follow()
     },
     transitionSettled: follow,
-    online: () => host.resumeWaiting(),
+    // 画布自己也收到了联网通知，不要再把它当成刚换好素材文件夹。
+    online: () => host.resumeWaiting(fetchWaiting),
     activeWork: () => [
       { label: '更换素材文件夹', count: host.moving() ? 1 : 0, mayCost: false },
       unsavedWorks(...countUnsaved()),

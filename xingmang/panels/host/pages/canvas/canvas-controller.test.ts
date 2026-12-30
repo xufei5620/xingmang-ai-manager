@@ -1802,6 +1802,19 @@ describe('canvas controller, paid work on a board', () => {
     expect(fake.service.generateImages).toHaveBeenCalledOnce()
   })
 
+  it('asks before retrying a confirmed charge without forgetting the receipt', async () => {
+    const { fake, controller, nodes } = await openWithBoard()
+    await controller.board.generate(draw)
+    fake.settle(fake.turns[0].turnId, { status: 'failed', charge: 'charged', customerMessage: '图找不回来，请联系客服。' })
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('PREVIOUS_UNRESOLVED', '请确认。'))
+    await controller.board.retryNode(nodes()[0].id)
+    expect(controller.getState().unresolved).toBe('charged')
+    controller.answerUnresolved(false)
+    await settleWork()
+    expect(fake.turns).toHaveLength(1)
+    expect(nodes()[0].charge).toBe('charged')
+  })
+
   it('shows the board refusal reason, asks only about the charge, and clears the reason on success', async () => {
     const { fake, controller, nodes } = await openWithBoard()
     await controller.board.generate(draw)

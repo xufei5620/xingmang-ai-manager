@@ -25,7 +25,13 @@ const keptSessions = 12
 
 type TurnPlace = Exclude<CanvasTurnPlace, 'board'>
 type PaidResult = Promise<UiResult<CanvasTurn, string>>
+type RetryWarning = true | 'failed' | 'charged'
 interface PaidTicket { readonly clientRequestId: string; readonly startNew?: true }
+
+function pictureRetryWarning(output?: CanvasTurn['outputs'][number]): RetryWarning {
+  if (output?.status !== 'failed') return true
+  return output.charge === 'charged' ? 'charged' : 'failed'
+}
 
 export interface EditState {
   readonly rootId?: string
@@ -76,8 +82,8 @@ export interface CanvasViewState extends PendingCreations {
   readonly selections: CanvasSelections
   /** 正在登记一次会扣费的生成，这时再点不算。 */
   readonly submitting: boolean
-  /** 上一次的结果还没查清又点了生成：先问客户要不要再花一次钱。`failed` 是上一次没做成、扣没扣费说不准。 */
-  readonly unresolved: boolean | 'failed'
+  /** 重做前先问客户。`failed` 还不知道扣没扣费，`charged` 已经通过用量明细核实。 */
+  readonly unresolved: false | RetryWarning
   readonly turns: Readonly<Record<TurnPlace, readonly CanvasTurn[]>>
   readonly prompt: string
   readonly references: readonly CanvasAssetSummary[]
@@ -415,7 +421,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
    * 点一下只发一次：登记回来之前再点不算。上一次还没查清时不自己重发，弹窗问过客户才再发。
    * 每次真的要发都新取一个编号；接口没回应时不知道发没发，只叫客户先看结果。
    */
-  async function pay(run: (current: CanvasApi, ticket: PaidTicket) => PaidResult, accept: (turn: CanvasTurn) => void, startNew = false, earlier: true | 'failed' = true): Promise<void> {
+  async function pay(run: (current: CanvasApi, ticket: PaidTicket) => PaidResult, accept: (turn: CanvasTurn) => void, startNew = false, earlier: RetryWarning = true): Promise<void> {
     if (state.submitting || !api) return
     set({ submitting: true })
     const current = api
@@ -977,7 +983,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       if (output?.status === 'rejected') return
       await pay(
         (latest, ticket) => submitBoard(current, ticket, found, (projectId) => repeat({ ...found.turn, projectId }, 1, found.outputId)(latest, ticket)),
-        current.acceptTurn, false, output?.status === 'failed' ? 'failed' : true,
+        current.acceptTurn, false, pictureRetryWarning(output),
       )
     },
     async checkRecord(turnId: string, outputId: string) {
@@ -1110,7 +1116,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       const turn = state.turns.image.find((item) => item.turnId === turnId)
       const output = turn?.outputs.find((item) => item.outputId === outputId)
       if (!turn || !output || output.status === 'rejected') return
-      await pay(trackRetry(outputId, repeat(turn, 1, outputId)), acceptTurn('image'), false, output.status === 'failed' ? 'failed' : true)
+      await pay(trackRetry(outputId, repeat(turn, 1, outputId)), acceptTurn('image'), false, pictureRetryWarning(output))
     },
     addToBoard: (outputId: string) => addToBoard(only(assetOf('image', outputId))),
     edit: (outputId: string, tool: EditTool) => editAsset(assetOf('image', outputId), tool),
@@ -1304,7 +1310,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
         // 图可能比这句回话先做好，那时还不知道是谁要的，没有跟过去；现在照手上最新的那份补上。
         followEdit(state.turns.edit.find(({ turnId }) => turnId === turn.turnId) ?? turn)
       },
-      false, retryOutputId ? 'failed' : true,
+      false, retryOutputId ? pictureRetryWarning(findOutput(state.turns.edit, retryOutputId)?.output) : true,
     )
   }
 
@@ -1386,10 +1392,11 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       const choice = productId && items.length > 0 ? choose('edit') : null
       if (!choice || !productId) return
       const latest = latestKitOutputs(state.turns.kit, productId)
-      const failed = items.every((id) => latest.get(id)?.status === 'failed')
+      const warnings = items.map((id) => pictureRetryWarning(latest.get(id)))
+      const earlier = warnings.includes(true) ? true : warnings.includes('charged') ? 'charged' : 'failed'
       await pay((current, ticket) => current.generateKit({
         ...ticket, modelId: choice.modelId, productAssetId: productId, items, ...(choice.resolution ? { resolution: choice.resolution } : {}), ...(styleId && styleId !== productId ? { styleAssetId: styleId } : {}),
-      }), acceptTurn('kit'), false, failed ? 'failed' : true)
+      }), acceptTurn('kit'), false, earlier)
     },
     edit: (outputId: string) => editAsset(kitAsset(outputId)),
     async cancel(outputId: string) {

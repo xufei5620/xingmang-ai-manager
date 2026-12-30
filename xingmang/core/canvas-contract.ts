@@ -225,7 +225,7 @@ export interface CanvasGenerationOptions {
 
 // ---- 生成 ----
 
-export type CanvasChargeState = 'not-charged' | 'unknown'
+export type CanvasChargeState = 'not-charged' | 'charged' | 'refunded' | 'unknown'
 
 /**
  * `unconfirmed`：发出去了，没拿到结果，可能已经扣费；`checkOutput` 只核对和取回，不会再发。

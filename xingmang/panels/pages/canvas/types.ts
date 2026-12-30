@@ -92,7 +92,7 @@ export interface GenerationOptions {
 }
 
 /** 没扣费只有主程序查实了才能写；说不准的请客户看用量明细。 */
-export type ChargeState = 'not-charged' | 'unknown'
+export type ChargeState = 'not-charged' | 'charged' | 'refunded' | 'unknown'
 
 export type GenerationOutput =
   | { id: string; status: 'done'; url: string; position?: string }

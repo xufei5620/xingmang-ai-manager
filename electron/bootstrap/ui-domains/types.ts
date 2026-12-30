@@ -131,6 +131,8 @@ export interface UiDomainEnvironment extends UiDomainHostParts {
   readonly externalShell: ExternalShellLauncher
   /** 没登录、正在换账号时给 null。 */
   captureAccount(): UiAccountTicket | null
+  /** 素材盘已重新核对，可以补存当前账号手里的作品。 */
+  mediaFolderReady?(userId: number): void
   /** 客户正看着主窗口时不弹，页面上自己会显示；别的跟 `notifyCustomer` 一样。做完了、在等他处理的用这个。 */
   notifyWhenAway(notice: CustomerNotification): DesktopNotificationResult
   /** 开机启动跟设置页是同一个开关。读不到、这台电脑设不了是 null。 */
@@ -186,6 +188,7 @@ export interface UiDomainRuntime<TService> {
   transitionSettled?(): void
   /** 断网以后又连上了。 */
   online?(): void
+  folderReady?(): void
   /** 首页这次查到状态的工具，包含尚未安装的。 */
   homeProviders?(reached: readonly string[]): void
   /** 电脑从睡眠里醒来，这时不一定已经联网。到点该做、睡过去了的在这里补。 */

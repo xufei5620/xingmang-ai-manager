@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { StorageDomainEvent } from '../../ui-bridge/core/storage-contract'
 import { storageDomain } from '../../ui-bridge/domains/storage'
+import { until } from '../../until.test-support'
 import { createStorageRuntime } from './storage'
 import type { UiDomainEnvironment } from './types'
 
@@ -32,8 +33,9 @@ function fixture(options: { takeOver?: () => Promise<unknown>; ready?: Promise<v
     unsavedImages: { flush: vi.fn(async () => 1) },
   }
   const runtimeLog = { log: vi.fn(), exception: vi.fn() }
+  const mediaFolderReady = vi.fn()
   const runtime = createStorageRuntime({
-    platform: 'linux', runtimeLog, externalShell: { openPath: electron.openPath },
+    platform: 'linux', runtimeLog, mediaFolderReady, externalShell: { openPath: electron.openPath },
     accountSessionReady: options.ready ?? Promise.resolve(),
     mainWindow: () => null,
     currentBusiness: () => business,
@@ -41,7 +43,7 @@ function fixture(options: { takeOver?: () => Promise<unknown>; ready?: Promise<v
   } as unknown as UiDomainEnvironment)
   const events: StorageDomainEvent[] = []
   runtime.service.subscribe((event) => events.push(event))
-  return { runtime, business, runtimeLog, events, setLease: (next: UiAccountLease | null) => { lease = next } }
+  return { runtime, business, runtimeLog, mediaFolderReady, events, setLease: (next: UiAccountLease | null) => { lease = next } }
 }
 
 afterEach(() => {
@@ -50,6 +52,19 @@ afterEach(() => {
 })
 
 describe('storage domain', () => {
+  it('wakes the canvas when the media folder becomes ready, not when merely replaying online', async () => {
+    const f = fixture()
+    try {
+      await until(() => expect(f.business.unsavedImages.flush).toHaveBeenCalledOnce())
+      expect(f.mediaFolderReady).toHaveBeenCalledExactlyOnceWith(7)
+      f.runtime.online?.()
+      expect(f.mediaFolderReady).toHaveBeenCalledOnce()
+      expect(f.business.unsavedImages.flush).toHaveBeenCalledTimes(2)
+    } finally {
+      f.runtime.dispose?.()
+    }
+  })
+
   it('continues fetching if the recovery notice subscription is unavailable', async () => {
     const f = fixture()
     f.business.recovery.onDelivered.mockImplementationOnce(() => { throw new Error('unavailable') })
