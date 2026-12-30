@@ -4,7 +4,7 @@ import type { SidebarPageId } from '../../app/features'
 import type { ToastMessage } from '../../ui/Toast'
 import { useAnnouncementReader } from '../announcements/use-announcement-reader'
 import type { UiDomainApi, UiDomainApis } from '../bridge'
-import { diagnosisRequest, groupRequest, settingsRequest } from '../page-request'
+import { diagnosisRequest, groupRequest, mailReminderRequest, settingsRequest } from '../page-request'
 import { teamworkEntryPrefix } from '../pages/teamwork/to-teamwork'
 import { hasOpenDialog, watchDialogs } from '../shortcuts'
 
@@ -177,6 +177,7 @@ export function useMessageActions({ domains, snapshot, canRecharge, showToast, n
       reader.close()
       // 没记上不挡客户去看，下次还显示未读而已。
       void domains.messages.markRead({ id }).catch(() => undefined)
+      if (target.kind === 'page' && target.page === 'mail' && target.reminderId) mailReminderRequest(domains).ask(target.reminderId)
       openMessageTarget(target, { navigate, openConversation })
     },
     readAll() {

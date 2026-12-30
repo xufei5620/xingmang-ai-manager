@@ -21,7 +21,7 @@ export interface MailRuntimeParts extends Pick<MailServiceOptions, 'model' | 'li
   readonly openSocket?: OpenMailSocket
 }
 
-export interface MailRuntimeEnvironment extends Pick<UiDomainEnvironment, 'userDataDirectory' | 'runtimeLog' | 'accountSessionReady' | 'captureAccount' | 'notifyCustomer'> {
+export interface MailRuntimeEnvironment extends Pick<UiDomainEnvironment, 'userDataDirectory' | 'runtimeLog' | 'accountSessionReady' | 'captureAccount' | 'notifyCustomer' | 'notifyWhenAway'> {
   readonly hostOptions: Pick<UiDomainEnvironment['hostOptions'], 'remoteFeatures' | 'externalShell'> & {
     readonly realmAccounts?: Pick<RealmAccountService, 'onSessionExpired'>
   }
@@ -41,7 +41,7 @@ export function describeReminder(dueDate: string): string {
 }
 
 export function createMailRuntime(environment: MailRuntimeEnvironment, parts: MailRuntimeParts): UiDomainRuntime<MailDomainService> {
-  const { runtimeLog, hostOptions, notifyCustomer } = environment
+  const { runtimeLog, hostOptions } = environment
   const externalShell = hostOptions.externalShell ?? createExternalShellLauncher()
   let disposed = false
   /** 准备退出以后，到退出、或者没退成为止：谁来叫都不重新打开。 */
@@ -77,11 +77,14 @@ export function createMailRuntime(environment: MailRuntimeEnvironment, parts: Ma
     setTimer: startTimer,
     readFeatureOff,
     openUrl,
-    notifyReminder({ reminderId, dueDate }) {
+    notifyReminder({ reminderId, dueDate }, viewingMail) {
       const account = environment.captureAccount()
-      notifyCustomer({
+      if (!account) return
+      // 只有前台邮件页会显示页内提醒，正看其他页面或已最小化时仍需系统提醒。
+      const notify = viewingMail ? environment.notifyWhenAway : environment.notifyCustomer
+      notify({
         key: `mail:${reminderId}`, kind: 'task', title: '邮件提醒', body: describeReminder(dueDate),
-        onClick: () => { if (account) requestUiPage('mail', account.isCurrent) },
+        onClick: () => { requestUiPage('mail', account.isCurrent) },
       })
     },
     // 只记出了什么类型的错：报错原文里可能带着路径、地址或信里的字（I13）。

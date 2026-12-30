@@ -5,7 +5,7 @@ import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import type { MailAiFamily, MailEvent, MailProviderId, MailReminder, MailReport } from '../ui-bridge/core/mail-contract'
 import { createFakeMailbox, type FakeMail, type FakeMailbox } from './mailbox-server.test-support'
 import type { MailModelClient } from './mail-ai'
-import { parseMailHistory, parseMailProfile, parseMailReminders, parseMailReport, reportForStorage } from './mail-records'
+import { parseMailHistory, parseMailProfile, parseMailReminders, parseMailReport, parseReminderInbox, reportForStorage } from './mail-records'
 import { createMailService, type MailService, type MailServiceOptions } from './mail-service'
 import { MailStoreError, type MailStore } from './mail-store'
 
@@ -125,7 +125,7 @@ function createDiskStore(disk: FakeDisk, owner: string, isCurrent: () => boolean
       await Promise.resolve()
       if (disk.isBroken) throw new MailStoreError('邮件汇报读取失败')
       const reports = [...disk.files.keys()].filter((name) => name.startsWith(`${owner}/reports/`)).map((name) => read(name.slice(owner.length + 1), parseMailReport)!)
-      return { profile: disk.isProfileLost ? null : read('profile', parseMailProfile), isProfileLost: disk.isProfileLost, reports, reminders: read('reminders', parseMailReminders) ?? [], history: read('history', parseMailHistory) ?? undefined }
+      return { profile: disk.isProfileLost ? null : read('profile', parseMailProfile), isProfileLost: disk.isProfileLost, reports, reminders: read('reminders', parseMailReminders) ?? [], delivered: read('inbox', parseReminderInbox) ?? [], history: read('history', parseMailHistory) ?? undefined }
     },
     async saveProfile(profile) {
       await write('profile', profile)
@@ -135,6 +135,7 @@ function createDiskStore(disk: FakeDisk, owner: string, isCurrent: () => boolean
     saveReport: (report) => write(`reports/${report.reportId}`, reportForStorage(report)),
     removeReport: (reportId) => run(() => { disk.files.delete(`${owner}/reports/${reportId}`) }),
     saveReminders: (reminders) => reminders.length === 0 ? run(() => { disk.files.delete(`${owner}/reminders`) }) : write('reminders', { reminders }),
+    saveReminderInbox: (delivered) => delivered.length === 0 ? run(() => { disk.files.delete(`${owner}/inbox`) }) : write('inbox', { delivered }),
   }
 }
 
@@ -166,6 +167,7 @@ export interface MailBench {
   readonly servers: Record<MailProviderId, FakeMailbox>
   readonly events: MailEvent[]
   readonly notices: Pick<MailReminder, 'reminderId' | 'dueDate'>[]
+  readonly noticeViews: boolean[]
   readonly errors: unknown[]
   readonly opened: string[]
   readonly acquired: number[]
@@ -233,7 +235,7 @@ export async function createMailBench(options: MailBenchOptions = {}): Promise<M
     return () => { timers.delete(timer) }
   }
   const bench: MailBench = {
-    service: undefined as unknown as MailService, model, disk, servers, events, notices, errors, opened, acquired, timers,
+    service: undefined as unknown as MailService, model, disk, servers, events, notices, noticeViews: [], errors, opened, acquired, timers,
     featureOff: null,
     // 2026-12-23 是星期三。
     clock: options.now ?? new Date(2026, 11, 23, 9, 0),
@@ -307,9 +309,10 @@ export async function createMailBench(options: MailBenchOptions = {}): Promise<M
       opened.push(url)
       return Promise.resolve(true)
     },
-    notifyReminder(notice) {
+    notifyReminder(notice, viewingMail) {
       countUse()
       notices.push(notice)
+      bench.noticeViews.push(viewingMail === true)
     },
     onError(error) {
       countUse()

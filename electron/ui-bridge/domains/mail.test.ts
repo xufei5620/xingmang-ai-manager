@@ -30,6 +30,15 @@ function parse(name: MethodName, value: unknown): unknown {
 }
 
 describe('mail domain', () => {
+  it('only accepts page presence or a single reminder receipt on a state request', () => {
+    const parseState = mailDomain.methods.getState.input
+    expect(parseState(undefined)).toBeUndefined()
+    for (const input of [{ viewingMail: true }, { viewingMail: false }, { seenReminderId: ref.mailId }]) expect(parseState(input)).toEqual(input)
+    for (const input of [null, {}, [], { viewingMail: 1 }, { seenReminderId: '../other' }, { viewingMail: true, seenReminderId: ref.mailId }, { viewingMail: true, extra: 1 }]) {
+      expect(() => parseState(input)).toThrow()
+    }
+  })
+
   it('accepts a complete input and passes nothing else on', () => {
     for (const name of Object.keys(inputs) as MethodName[]) {
       const parsed = parse(name, inputs[name])

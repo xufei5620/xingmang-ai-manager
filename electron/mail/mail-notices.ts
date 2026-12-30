@@ -1,6 +1,6 @@
 import type { SourceMessage } from '../message-center/types'
 import type { MailProviderId, MailReportStatus } from '../ui-bridge/core/mail-contract'
-import type { StoredProfile, StoredReport } from './mail-records'
+import type { DeliveredReminder, StoredProfile, StoredReport } from './mail-records'
 import { buildReportSummary, isSuspicious, needsLook, sortReports } from './mail-report'
 import { mailProviders } from './providers'
 
@@ -9,6 +9,7 @@ export interface MailNotices {
   /** 被远程停用了：客户点进去什么也做不了，等客户处理的先不催，恢复以后再说。 */
   readonly isOff: boolean
   readonly settingsLost: boolean
+  readonly reminders?: readonly Pick<DeliveredReminder, 'mailId' | 'dueDate' | 'at'>[]
   readonly readIssue?: 'records-unavailable' | 'storage-unavailable'
   readonly failing: readonly { readonly mailboxId: string; readonly providerId: MailProviderId; readonly needsCredential: boolean; readonly serviceOff?: boolean; readonly since: string | null }[]
   /** 每天一份，新的在前，正在整理的不在里面。 */
@@ -24,7 +25,7 @@ export interface MailNotices {
   }[]
 }
 
-export function buildNotices({ mailboxes }: Pick<StoredProfile, 'mailboxes'>, settingsLost: boolean, stored: readonly StoredReport[], isOff: boolean): MailNotices {
+export function buildNotices({ mailboxes }: Pick<StoredProfile, 'mailboxes'>, settingsLost: boolean, stored: readonly StoredReport[], isOff: boolean, delivered: readonly DeliveredReminder[]): MailNotices {
   const days = new Set<string>()
   const sorted = sortReports(stored)
   // 新一天一封也没收到，不代表上一次被拒的分析已经做完。新一份正在整理时仍等结果。
@@ -32,6 +33,7 @@ export function buildNotices({ mailboxes }: Pick<StoredProfile, 'mailboxes'>, se
   return {
     isOff,
     settingsLost,
+    reminders: delivered.map(({ mailId, dueDate, at }) => ({ mailId, dueDate, at })),
     failing: mailboxes.flatMap(({ mailboxId, providerId, health, serviceOff, failingSince }) => (
       health === 'ok' ? [] : [{ mailboxId, providerId, needsCredential: health === 'credential-invalid', serviceOff, since: failingSince ?? null }]
     )),
@@ -54,9 +56,18 @@ const stoppedDetails: Readonly<Partial<Record<MailReportStatus, string>>> = {
   'analysis-failed': '汇报未完成',
 }
 
-export function buildMailMessages({ isOff, settingsLost, readIssue, failing, reports }: MailNotices): readonly SourceMessage[] {
+export function buildMailMessages({ isOff, settingsLost, readIssue, failing, reports, reminders = [] }: MailNotices): readonly SourceMessage[] {
   const shared = { title: '邮件汇报', target: { kind: 'page', page: 'mail' } } as const
   const messages: readonly SourceMessage[] = [
+    ...reminders.map(({ mailId, dueDate, at }): SourceMessage => {
+      const [, month, day] = dueDate.split('-')
+      // 只在邮件页展示摘要。到期的系统提醒由邮件服务发，消息中心不再发第二次。
+      return {
+        target: { kind: 'page', page: 'mail', reminderId: mailId },
+        key: `reminder:${mailId}:${dueDate}`, title: '邮件提醒', category: 'waiting', at, quiet: true,
+        detail: `有一封邮件的截止日期是 ${Number(month)} 月 ${Number(day)} 日`,
+      }
+    }),
     ...(readIssue ? [{
       ...shared, key: readIssue, category: 'waiting' as const, at: null,
       detail: readIssue === 'storage-unavailable'

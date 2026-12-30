@@ -43,3 +43,11 @@ export const groupRequest = createPageRequest<string>()
 export const settingsRequest = createPageRequest<SettingsSectionId>()
 /** 帮助那一页：直接打开「检测修复」。 */
 export const diagnosisRequest = createPageRequest<true>()
+
+// 只在本次登录的页面之间传编号。换人或续期换了接口，未取走的请求也一起失效。
+const mailRequests = new WeakMap<object, PageRequest<string>>()
+export function mailReminderRequest(domains: object): PageRequest<string> {
+  const request = mailRequests.get(domains) ?? createPageRequest<string>()
+  mailRequests.set(domains, request)
+  return request
+}

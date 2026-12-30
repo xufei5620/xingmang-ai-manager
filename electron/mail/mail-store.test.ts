@@ -245,6 +245,81 @@ describe('mail store', () => {
     expect((await open().load()).reminders).toEqual([reminder, dated])
   })
 
+  it('separates encrypted delivered reminders from the schedule and checks their owner and time', async () => {
+    const delivered = { ...reminder, at: '2026-12-31T01:00:00.000Z' }
+    await open().saveReminderInbox([delivered])
+    await open().saveReminders([reminder])
+    await open().saveReminders([])
+    expect(await open().load()).toMatchObject({ reminders: [], delivered: [delivered] })
+    const [file] = await listFiles()
+    const saved = await readFile(file!, 'utf8')
+    for (const field of [reminder.summary, reminder.mailId, delivered.at]) expect(saved).not.toContain(field)
+    await expect(open().saveReminderInbox([{ ...delivered, at: 'invalid' }])).rejects.toThrow(MailStoreError)
+    expect(await readFile(file!, 'utf8')).toBe(saved)
+    expect((await open({ owner: { ...owner, userId: '84' } }).load()).delivered).toBeUndefined()
+    await open().saveReminderInbox([])
+    expect(await listFiles()).toEqual([])
+    await open({ storage: fakeStorage(7, false) }).saveReminderInbox([delivered])
+    expect(await listFiles()).toEqual([])
+  })
+
+  it('reserves the last inbox slot only once and explains the limit before accepting a new reminder', async () => {
+    const store = open()
+    await store.saveProfile({ ...profile, enabled: false })
+    const other = { ...mail, mailId: 'other-mail' }
+    await store.saveReport({ ...report, mails: [mail, other] })
+    await store.saveReminderInbox(Array.from({ length: 999 }, (_, i) => ({
+      ...reminder, mailId: `unread-mail-${i}`, dueDate: '2026-12-27', at: '2026-12-26T01:00:00.000Z',
+    })))
+    const { service } = await createMailBench({ createStore: () => open(), now: new Date(2026, 11, 28, 9) })
+    const set = (mailId: string) => service.changeMail({ reportId: report.reportId, mailId, change: { kind: 'reminder', on: true } })
+    unwrap(await set(mail.mailId))
+    unwrap(await set(mail.mailId))
+    expect(await set(other.mailId)).toMatchObject({ ok: false, error: { customerMessage: expect.stringContaining('1000') } })
+    expect((await store.load()).reminders.map(({ mailId }) => mailId)).toEqual([mail.mailId])
+    unwrap(await service.getState({ seenReminderId: 'unread-mail-0' }))
+    unwrap(await set(other.mailId))
+    await service.dispose()
+    expect((await store.load()).reminders.map(({ mailId }) => mailId)).toEqual([mail.mailId, other.mailId])
+  })
+
+  it('delivers what fits and retries the rest after the deadline and a restart without evicting unread mail', async () => {
+    const createStore = () => open()
+    const store = createStore()
+    await store.saveProfile({ ...profile, enabled: false })
+    const old = Array.from({ length: 999 }, (_, i) => ({
+      ...reminder, mailId: `unread-mail-${i}`, dueDate: '2026-12-29', at: '2026-12-28T01:00:00.000Z',
+    }))
+    const next = { ...reminder, mailId: 'next-mail' }
+    await store.saveReminderInbox(old)
+    await store.saveReminders([reminder, next])
+    const visit = await createMailBench({ createStore, now: new Date(2026, 11, 31, 9) })
+    await visit.until(() => visit.notices.length > 0 || visit.errors.length > 0)
+    await visit.service.dispose()
+    expect(visit.notices).toEqual([{ reminderId: reminder.mailId, dueDate: reminder.dueDate }])
+    expect(visit.errors).toEqual([])
+    const full = await store.load()
+    expect(full.delivered?.slice(0, 999)).toEqual(old)
+    expect(full.delivered).toHaveLength(1_000)
+    expect(full.reminders.map(({ mailId }) => mailId)).toEqual([next.mailId])
+
+    const later = await createMailBench({ createStore, now: new Date(2027, 0, 3, 9) })
+    await later.advance(5 * 60_000)
+    expect(later.notices).toEqual([])
+    unwrap(await later.service.getState({ seenReminderId: old[0]!.mailId }))
+    await later.advance(5 * 60_000)
+    await later.until(() => later.notices.length > 0 || later.errors.length > 0)
+    await later.service.dispose()
+    expect(later.errors).toEqual([])
+    expect(later.notices).toEqual([{ reminderId: next.mailId, dueDate: next.dueDate }])
+    const reopened = await createMailBench({ createStore, now: later.clock })
+    const state = unwrap(await reopened.service.getState())
+    expect(state.reminders.map(({ reminderId }) => reminderId)).toEqual([...old.slice(1), reminder, next].map(({ mailId }) => mailId))
+    expect(reopened.notices).toEqual([])
+    expect((await store.load()).reminders).toEqual([])
+    await reopened.service.dispose()
+  })
+
   it('gives back exactly what was saved', async () => {
     const store = open()
     expect(await store.load()).toEqual({ profile: null, isProfileLost: false, reports: [], reminders: [] })

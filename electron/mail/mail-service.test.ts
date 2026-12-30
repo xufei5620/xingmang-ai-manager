@@ -2118,6 +2118,126 @@ describe('reminders', () => {
     }
   })
 
+  it.each(['open', 'left', 'renewed'])('scopes the reminder view to the current page and session: %s', async (view) => {
+    const { bench, ref } = await createWithDeadline('12 月 26 日前')
+    unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'reminder', on: true } }))
+    unwrap(await bench.service.getState({ viewingMail: true }))
+    if (view === 'left') unwrap(await bench.service.getState({ viewingMail: false }))
+    if (view === 'renewed') await bench.service.switchAccount({ ...leaseA, sessionRevision: 2 })
+    // Bot 和应用中心也会读现状，不应改变提醒该不该弹。
+    unwrap(await bench.service.getState())
+    await bench.advance(2 * DAY)
+    expect(bench.noticeViews).toEqual([view === 'open'])
+    expect(bench.events.filter(({ type }) => type === 'reminder')).toHaveLength(1)
+    await bench.service.dispose()
+  })
+
+  it('keeps an unopened due reminder for its owner after a restart without notifying twice', async () => {
+    const { bench, ref } = await createWithDeadline('12 月 26 日前')
+    unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'reminder', on: true } }))
+    bench.servers.qq.options.mails = []
+    await bench.advance(2 * DAY)
+    expect(bench.notices).toEqual([{ reminderId: ref.mailId, dueDate: '2026-12-26' }])
+    await bench.service.dispose()
+
+    const visit = await createMailBench({ disk: bench.disk, now: bench.clock })
+    const { service } = visit
+    const expected = [{ reminderId: ref.mailId, summary: '域名续费', dueDate: '2026-12-26', mail: ref }]
+    expect(unwrap(await service.getState()).reminders).toEqual(expected)
+    const notices = () => service.readNotices().then(buildMailMessages)
+    const reported = (await notices()).filter(({ title }) => title === '邮件提醒')
+    expect(reported).toMatchObject([{ target: { kind: 'page', page: 'mail' }, detail: expect.stringContaining('12 月 26 日') }])
+    expect(JSON.stringify(await service.readNotices())).not.toContain('域名续费')
+    await service.switchAccount(leaseB)
+    await visit.settle()
+    expect(unwrap(await service.getState()).reminders).toEqual([])
+    expect(await notices()).toEqual([])
+    await service.switchAccount({ ...leaseA, sessionRevision: 3 })
+    await visit.settle()
+    expect(unwrap(await service.getState()).reminders).toEqual(expected)
+    expect((await notices()).filter(({ title }) => title === '邮件提醒')).toEqual(reported)
+    expect(visit.notices).toEqual([])
+    unwrap(await service.readMail(ref))
+    await service.dispose()
+    const opened = await createMailBench({ disk: bench.disk, now: bench.clock })
+    expect(unwrap(await opened.service.getState()).reminders).toEqual([])
+    expect(opened.notices).toEqual([])
+    await opened.service.dispose()
+  })
+
+  it('does not publish a due reminder until saved, and recovers it even without its report', async () => {
+    const { bench, ref, mail } = await createWithDeadline()
+    unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'reminder', on: true } }))
+    bench.servers.qq.options.mails = []
+    await bench.advance(9 * DAY - HOUR)
+    bench.disk.isBroken = true
+    await bench.advance(HOUR)
+    expect(bench.notices).toEqual([])
+    expect(unwrap(await bench.service.getState()).reminders).toEqual([])
+    expect(buildMailMessages(await bench.service.readNotices()).some(({ title }) => title === '邮件提醒')).toBe(false)
+    bench.disk.isBroken = false
+    bench.service.wake()
+    bench.service.resumed()
+    await bench.settle()
+    expect(bench.notices).toHaveLength(1)
+    await bench.service.dispose()
+    const visit = await createMailBench({ disk: bench.disk, now: bench.clock })
+    expect(unwrap(await visit.service.getState()).reminders).toEqual([{ reminderId: ref.mailId, summary: '域名续费', dueDate: '2027-01-02', mail: null }])
+    expect(visit.notices).toEqual([])
+    unwrap(await visit.service.disconnectMailbox({ mailboxId: mail.mailboxId }))
+    await visit.service.dispose()
+    const again = await createMailBench({ disk: bench.disk, now: bench.clock })
+    expect(unwrap(await again.service.getState()).reminders).toEqual([])
+    expect(buildMailMessages(await again.service.readNotices())).toEqual([])
+    expect(diskText(again)).not.toContain('域名续费')
+    await again.service.dispose()
+  })
+
+  it('only clears the confirmed reminder after the original report is gone', async () => {
+    const { disk, reminderId } = await schedulePair('1 月 2 日前', '1 月 2 日前')
+    const visit = await createMailBench({ disk, now: new Date(2026, 11, 23, 10) })
+    await visit.advance(9 * DAY)
+    const state = unwrap(await visit.service.getState({ viewingMail: true }))
+    expect(state.reminders.map(({ mail }) => mail)).toEqual([null, null])
+    const expected = state.reminders.filter((item) => item.reminderId !== reminderId)
+    expect(unwrap(await visit.service.getState({ seenReminderId: reminderId })).reminders).toEqual(expected)
+    await visit.service.dispose()
+    const after = await createMailBench({ disk, now: visit.clock })
+    expect(unwrap(await after.service.getState()).reminders).toEqual(expected)
+    expect(after.notices).toEqual([])
+    await after.service.dispose()
+  })
+
+  it('deduplicates both files left by an interrupted handover and keeps the other mailbox', async () => {
+    const bench = await createConnected(1)
+    await bench.connect('netease')
+    bench.servers.netease.options.mails = [mailFrom(2, new Date(bench.clock.getTime() - HOUR))]
+    bench.model.answer = ({ mails }) => digestAnswer(mails, () => ({ category: 'due', deadline: '周五下班前' }))
+    const report = await bench.accept()
+    expect(report.items).toHaveLength(2)
+    for (const { mailId } of report.items) {
+      unwrap(await bench.service.changeMail({ reportId: report.reportId, mailId, change: { kind: 'reminder', on: true } }))
+    }
+    const pending = [...bench.disk.files].find(([name]) => name.endsWith('/reminders'))!
+    await bench.advance(DAY)
+    expect(bench.notices).toHaveLength(2)
+    await bench.service.dispose()
+    // 已存到达记录，但移除待提醒列表以前退出。
+    bench.disk.files.set(...pending)
+    const visit = await createMailBench({ disk: bench.disk, now: bench.clock })
+    expect(visit.notices).toEqual([])
+    expect(bench.disk.files.has(pending[0])).toBe(false)
+    expect(unwrap(await visit.service.getState()).reminders).toHaveLength(2)
+    const [first, second] = report.items
+    const state = unwrap(await visit.service.disconnectMailbox({ mailboxId: first!.mailboxId }))
+    expect(state.reminders).toMatchObject([{ reminderId: second!.mailId }])
+    await visit.service.dispose()
+    const reopened = await createMailBench({ disk: bench.disk, now: bench.clock })
+    expect(unwrap(await reopened.service.getState()).reminders).toEqual(state.reminders)
+    expect(reopened.notices).toEqual([])
+    await reopened.service.dispose()
+  })
+
   it('outlives the report, reminds once and is gone', async () => {
     const { bench, ref } = await createWithDeadline()
     expect(unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'reminder', on: true } })).items[0]!.reminder).toBe('on')
