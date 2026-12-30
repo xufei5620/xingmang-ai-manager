@@ -46,7 +46,7 @@ interface GenerationControlProps {
 
 function useGeneration({ task, options }: GenerationControlProps) {
   const providers = task === 'video' ? options.video : options.image
-  const selection = settleGeneration(providers, task, options.selections[task])
+  const selection = options.selections[task]
   const provider = findProvider(providers, selection)
   return { providers, selection, provider, model: findModel(provider, selection, task) }
 }
@@ -59,10 +59,27 @@ export function ModelBar({ task, options }: GenerationControlProps) {
   const resolutionRef = useRef<HTMLButtonElement>(null)
   const { providers, selection, provider, model } = useGeneration({ task, options })
   if (options.block === 'prepare-models' || !model && (options.block === 'models-not-read' || options.block === 'offline' && !options.loading)) return null
-  if (!provider || !model) return <span className="canvas-model-empty">{options.loading ? '正在读取模型' : '暂无可用模型'}</span>
+  if (!providers.length) return <span className="canvas-model-empty">{options.loading ? '正在读取模型' : '暂无可用模型'}</span>
   function choose(change: Partial<typeof selection>) {
     options.onSelectionChange(task, settleGeneration(providers, task, { ...selection, ...change }))
     setMenu(null)
+  }
+  if (!provider || !model) {
+    return (
+      <span className="canvas-model-bar">
+        <button ref={modelRef} type="button" className="canvas-model-choice" aria-haspopup="menu" aria-expanded={menu === 'model'} title="原模型没读到，请重新读取或另选模型" onClick={() => setMenu('model')}>
+          <span>另选模型</span><Icon name="chevron-down" size={14} />
+        </button>
+        {menu === 'model' && (
+          <Popover anchor={modelRef} width={300} label="另选模型" compact onClose={() => setMenu(null)}>
+            <PopoverCard>{providers.flatMap((group) => group.models.map((item) => (
+              <ChoiceRow key={`${group.id}:${item.id}`} selected={false} title={item.name} detail={group.name} unavailable={unavailableReason(task, item.tasks)}
+                onSelect={() => choose({ providerId: group.id, modelIds: { ...selection.modelIds, [group.id]: item.id } })} />
+            )))}</PopoverCard>
+          </Popover>
+        )}
+      </span>
+    )
   }
   return (
     <span className="canvas-model-bar">

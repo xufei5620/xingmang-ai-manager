@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as results from '../generation-results'
+import { ChatGroupPreparationRequiredError } from '../chat-credential-coordinator'
 import type { CanvasBoardDocument, CanvasGenerateKitInput } from '../ui-bridge/core/canvas-contract'
 import { isCanvasBoardDocument } from './canvas-document'
 import { removeCanvasFixtures, solidPng } from './canvas-fixture.test-support'
@@ -81,6 +82,79 @@ describe('canvas service: a board that is stored apart takes its records along',
 })
 
 describe('canvas service: models', () => {
+  it.each(['solov', 'solov-api'] as const)('keeps only price-confirmed images usable on %s and never caches that partial list', async (siteId) => {
+    const f = await canvasServiceFixture({ siteId })
+    const { service, host } = f.open()
+    const credential = vi.spyOn(f.credentials, 'resolveCredential')
+    const dedicated = siteId === 'solov' ? { image: true as const } : {}
+    vi.mocked(f.modelSource.listGroups).mockResolvedValue([
+      { name: '高', ratio: 2, ...dedicated }, { name: '缺', ratio: '0.5', ...dedicated }, { name: '低', ratio: 0.5, ...dedicated },
+    ])
+    let restored = false
+    vi.mocked(f.modelSource.listModels).mockImplementation(async (group) => {
+      if (group === '缺' && !restored) throw new Error('quota exhausted')
+      return group === '低' ? ['gpt-image-2'] : ['gemini-3.1-flash-image', 'gpt-image-2']
+    })
+    const partial = dataOf(await service.getGenerationOptions())
+    expect(partial.image.flatMap(({ models }) => models.map(({ id }) => id))).toEqual(['gpt-image-2'])
+    expect(partial.imageGroupsIncomplete).toBe(true)
+    const gemini = draw({ modelId: 'gemini-3.1-flash-image' })
+    expect(await service.generateImages(gemini)).toMatchObject({ ok: false, error: { code: 'IMAGE_GROUP_UNREAD' } })
+    expect(credential).not.toHaveBeenCalled()
+    expect(f.relay).not.toHaveBeenCalled()
+    dataOf(await service.generateImages(draw()))
+    await f.idle(host)
+    expect(credential).toHaveBeenCalledExactlyOnceWith('低')
+    restored = true
+    const complete = dataOf(await service.getGenerationOptions())
+    expect(complete.imageGroupsIncomplete).toBeUndefined()
+    expect(complete.image.map(({ id }) => id)).toEqual(['openai', 'google'])
+    expect(f.modelSource.listGroups).toHaveBeenCalledTimes(4)
+    expect(f.relay).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    [1, '2', true], [0, 0, true], [1, 0.25, false], [1, 'unknown', false], [' ', 1, false], ['unknown', 4, false],
+  ] as const)('compares a listed image group (%s) with an empty group (%s)', async (ratio, missingRatio, usable) => {
+    const f = await canvasServiceFixture()
+    vi.mocked(f.modelSource.listGroups).mockResolvedValue([{ name: '有', ratio }, { name: '缺', ratio: missingRatio }])
+    vi.mocked(f.modelSource.listModels).mockImplementation(async (group) => group === '有' ? ['gpt-image-2'] : [])
+    const { service } = f.open()
+    const options = dataOf(await service.getGenerationOptions())
+    expect(options.imageGroupsIncomplete).toBe(true)
+    expect(options.image.map(({ id }) => id)).toEqual(usable ? ['openai'] : [])
+    if (!usable) expect(await service.generateImages(draw())).toMatchObject({ ok: false, error: { code: 'IMAGE_GROUP_UNREAD' } })
+    expect(f.relay).not.toHaveBeenCalled()
+  })
+
+  it('does not prepare a missing legacy group just to list a cheaper model', async () => {
+    const f = await canvasServiceFixture({ siteId: 'solov-api' })
+    const { service } = f.open()
+    f.modelSource.prepareModels = vi.fn(async () => ['gpt-image-2'])
+    vi.mocked(f.modelSource.listModels).mockImplementation(async (group) => {
+      if (group === '画图') throw new ChatGroupPreparationRequiredError()
+      return ['gpt-image-2']
+    })
+    const options = dataOf(await service.getGenerationOptions())
+    expect(options.image[0].models[0].id).toBe('gpt-image-2')
+    expect(options.imageGroupsIncomplete).toBe(true)
+    expect(f.modelSource.prepareModels).not.toHaveBeenCalled()
+    expect(f.relay).not.toHaveBeenCalled()
+  })
+
+  it('never probes general groups after an empty dedicated response', async () => {
+    const { modelSource, open } = await canvasServiceFixture()
+    vi.mocked(modelSource.listGroups).mockResolvedValue([
+      { name: '普通', ratio: 1 }, { name: '空', ratio: 2, image: true }, { name: '无图', ratio: 1, image: true },
+    ])
+    vi.mocked(modelSource.listModels).mockImplementation(async (group) => {
+      if (group === '空') return []
+      return group === '普通' ? ['gpt-image-2'] : ['claude-sonnet-5']
+    })
+    expect(dataOf(await open().service.getGenerationOptions())).toMatchObject({ image: [], imageGroupsIncomplete: true })
+    expect(modelSource.listModels).not.toHaveBeenCalledWith('普通')
+  })
+
   it.each(['solov', 'solov-api'] as const)('never lists, caches or pays through a dearer image group after a partial read on %s', async (siteId) => {
     const fixture = await canvasServiceFixture({ siteId })
     const { service, host } = fixture.open()

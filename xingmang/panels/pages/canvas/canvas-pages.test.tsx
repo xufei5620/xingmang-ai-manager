@@ -8,6 +8,7 @@ import type { BoardNode } from './board/board-model'
 import { CreationAssistant } from './board/CreationAssistant'
 import { CanvasColumn } from './CanvasColumn'
 import { EditImagePage, type EditImagePageProps } from './EditImagePage'
+import { PromptBar } from './GenerationControls'
 import { ImageGenerationPage, VideoGenerationPage } from './GenerationPages'
 import { AllBoardsPage, AssetsPage, PromptLibraryPage, TemplatesPage } from './LibraryPages'
 import { listCategories, matchesPrompt } from './prompt-list'
@@ -154,6 +155,24 @@ describe('canvas features switched off from outside', () => {
 })
 
 describe('canvas model list notices', () => {
+  it('offers an explicit switch without displaying or paying for another model in place of an unread one', () => {
+    const [openai, google] = sampleImageProviders
+    const selections = { ...sampleSelections, image: { ...sampleSelections.image, providerId: 'google', modelIds: { google: 'nano-banana-2' } } }
+    const prompt = (image: GenerationOptions['image']) => draw(
+      <PromptBar task="image" options={{ ...options, image, selections }} text="山间" references={[]} onTextChange={nothing} onAddReference={nothing} onSubmit={nothing} />,
+    )
+    for (const partial of [[openai], [{ ...google, models: google.models.slice(0, 1) }]]) {
+      const waiting = prompt(partial)
+      expect(waiting).toContain('原模型没读到')
+      expect(waiting).toContain('另选模型')
+      expect(waiting).not.toMatch(/GPT Image|Nano Banana 3/)
+      expect(button(waiting, '生成')).toContain('disabled=""')
+    }
+    const ready = prompt([google])
+    expect(ready).toContain('Nano Banana 2')
+    expect(button(ready, '生成')).not.toContain('disabled=""')
+  })
+
   it('shows the in-flight submission when returning to the canvas and disables another click', () => {
     const status = draw(<CanvasColumn section="image" boardId={undefined} boards={[]} features={everything} onOpen={nothing} onOpenBoard={nothing} submitting />)
     expect(status).toContain('正在提交')

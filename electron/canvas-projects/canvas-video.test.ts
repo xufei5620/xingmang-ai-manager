@@ -862,6 +862,46 @@ describe('canvas video', () => {
     expect(f.asked).toEqual({ polls: 0, downloads: 0 })
   })
 
+  it('keeps a verified video when the only dedicated image group fails', async () => {
+    const f = await videoFixture()
+    const { service } = f.open()
+    vi.mocked(f.modelSource.listModels).mockImplementation(async (group) => {
+      if (group === '画图') throw new Error('offline')
+      return ['gpt-image-2', 'minimax-h3-base']
+    })
+    const options = dataOf(await service.getGenerationOptions())
+    expect(options).toMatchObject({ image: [], imageGroupsIncomplete: true, videoGroupsIncomplete: true })
+    expect(options.video[0].models[0].id).toBe('minimax-h3-base')
+    expect(options.videoUnavailable).toBeUndefined()
+    expect(f.relay).not.toHaveBeenCalled()
+  })
+
+  it('keeps a cheaper video usable when another group is unread and never offers the pricier model', async () => {
+    const f = await videoFixture()
+    const { service, host } = f.open()
+    vi.mocked(f.modelSource.listGroups).mockResolvedValue([
+      { name: '画图', ratio: 1, image: true }, { name: '视频', ratio: 2 }, { name: '视频便宜', ratio: 0.5 }, { name: '聊天', ratio: 1 },
+    ])
+    const list = vi.mocked(f.modelSource.listModels)
+    list.mockImplementation(async (group) => {
+      if (group === '聊天') throw new Error('offline')
+      if (group === '画图') return ['gpt-image-2']
+      return group === '视频便宜' ? ['minimax-h3-base'] : ['grok-imagine-video']
+    })
+    const partial = dataOf(await service.getGenerationOptions())
+    expect(partial.image[0].models[0].id).toBe('gpt-image-2')
+    expect(partial.videoGroupsIncomplete).toBe(true)
+    expect(partial.videoUnavailable).toBeUndefined()
+    expect(partial.video.flatMap(({ models }) => models.map(({ id }) => id))).toEqual(['minimax-h3-base'])
+    expect(await service.generateVideo(f.input({ modelId: 'grok-imagine-video' }))).toMatchObject({ ok: false, error: { code: 'VIDEO_GROUP_UNREAD' } })
+    expect(f.relay).not.toHaveBeenCalled()
+    dataOf(await service.generateVideo(f.input()))
+    await f.idle(host)
+    expect(f.sent).toHaveLength(1)
+    expect(new Set(f.readKey.mock.calls.map(([, group]) => group))).toEqual(new Set(['视频便宜']))
+    expect(list.mock.calls.filter(([name]) => name === '聊天')).toHaveLength(3)
+  })
+
   it('keeps pictures available but does not place a video order through a dearer group after a partial read', async () => {
     const f = await videoFixture()
     const { service } = f.open()

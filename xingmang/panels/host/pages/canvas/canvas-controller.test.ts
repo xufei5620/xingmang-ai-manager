@@ -223,6 +223,73 @@ describe('canvas controller, recovering the model list', () => {
     expect(fake.service.getGenerationOptions).toHaveBeenCalledTimes(2)
   })
 
+  it.each([{ amount: 1 }, { amount: 4 }, { ratio: '1:1' }, { ratio: '9:16' }])('keeps the chosen Google model across a missing group, size click %j and reload', async (change) => {
+    const options: CanvasGenerationOptions = {
+      image: [sampleOptions.image[0], {
+        ...sampleOptions.image[1], automaticRatio: false,
+        models: [...sampleOptions.image[1].models, { id: 'nano-pro', name: 'Nano Pro', resolutions: ['1K', '2K'], tasks: ['image'] }],
+      }],
+      video: [],
+    }
+    const { controller, fake } = await open(({ service }) => service.getGenerationOptions.mockResolvedValue(uiOk(options)))
+    controller.open('image')
+    controller.image.setPrompt('江边的晚霞')
+    const { image } = controller.getState().selections
+    controller.select('image', { ...image, providerId: 'google', modelIds: { ...image.modelIds, google: 'nano-pro' }, resolution: '2K' })
+    const { selections } = controller.getState()
+    fake.service.generateImages.mockResolvedValueOnce(uiErr('IMAGE_GROUP_UNREAD', '有一组没读到，点一下重试。'))
+    await controller.image.submit()
+    controller.select('image', { ...controller.getState().selections.image, ...change })
+    const expected = { ...selections.image, ...change }
+    expect(controller.getState().selections).toEqual({ ...selections, image: expected })
+    controller.retryOptions()
+    await settleWork()
+    expect(fake.service.getGenerationOptions.mock.calls).toEqual([[], []])
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+    expect(fake.turns).toHaveLength(0)
+    expect(controller.getState()).toMatchObject({ prompt: '江边的晚霞', selections: { image: expected } })
+    await controller.image.submit()
+    expect(fake.service.generateImages).toHaveBeenCalledTimes(2)
+    expect(fake.service.generateImages.mock.calls[1][0]).toMatchObject({
+      prompt: '江边的晚霞', modelId: 'nano-pro', resolution: '2K', ratio: expected.ratio, count: expected.amount,
+    })
+  })
+
+  it('can use a verified model on the first partial read and retry without resubmitting', async () => {
+    const { controller, fake } = await open(({ service }) => service.getGenerationOptions.mockResolvedValueOnce(uiOk({
+      image: [sampleOptions.image[1]], imageGroupsIncomplete: true, video: [],
+    })))
+    controller.open('image')
+    controller.image.setPrompt('一杯茶')
+    expect(controller.getState()).toMatchObject({ optionsFailure: 'all', selections: { image: { providerId: 'google', modelIds: { google: 'nano' } } } })
+    await controller.image.submit()
+    expect(fake.service.generateImages.mock.calls[0][0]).toMatchObject({ modelId: 'nano', prompt: '一杯茶' })
+    controller.retryOptions()
+    await settleWork()
+    expect(controller.getState().selections.image.providerId).toBe('google')
+    expect(controller.getState().optionsFailure).toBeUndefined()
+    expect(fake.service.generateImages).toHaveBeenCalledOnce()
+  })
+
+  it('never substitutes a different model from the same provider on a partial read, but accepts an explicit switch', async () => {
+    const { controller, fake } = await open()
+    controller.open('image')
+    controller.image.setPrompt('一杯咖啡')
+    const { image } = controller.getState().selections
+    const provider = sampleOptions.image[0]
+    fake.service.getGenerationOptions.mockResolvedValueOnce(uiOk({
+      image: [{ ...provider, models: [{ ...provider.models[0], id: 'other' }] }], imageGroupsIncomplete: true, video: [],
+    }))
+    await controller.checkFolder()
+    await controller.image.submit()
+    expect(fake.service.generateImages).not.toHaveBeenCalled()
+    controller.select('image', { ...controller.getState().selections.image, amount: 2 })
+    expect(controller.getState().selections.image).toEqual({ ...image, amount: 2 })
+    controller.select('image', { ...controller.getState().selections.image, modelIds: { openai: 'other' } })
+    await controller.image.submit()
+    expect(fake.service.generateImages.mock.calls[0][0]).toMatchObject({ modelId: 'other', count: 2, prompt: '一杯咖啡' })
+  })
+
   it('prepares legacy models only on Generate, never on reconnect or manual reload, and keeps the draft', async () => {
     const fake = createFakeCanvas()
     const controller = createCanvasController({ notify: vi.fn() })
@@ -3496,6 +3563,26 @@ describe('canvas controller, video', () => {
     expect(controller.getState()).toMatchObject({ options: videoOptions, selections, videoPrompt: '日落' })
     expect(controller.getState().optionsFailure).toBeUndefined()
     expect(fake.service.generateVideo).not.toHaveBeenCalled()
+  })
+
+  it('waits for the chosen video provider instead of silently using a different verified provider', async () => {
+    const { controller, fake } = await openVideo()
+    controller.video.setPrompt('夕阳')
+    controller.select('video', { ...controller.getState().selections.video, providerId: 'grok' })
+    const { video } = controller.getState().selections
+    fake.service.getGenerationOptions.mockResolvedValueOnce(uiOk({
+      image: [], video: [videoOptions.video[0]], videoGroupsIncomplete: true,
+    }))
+    await controller.checkFolder()
+    await controller.video.submit()
+    expect(fake.service.generateVideo).not.toHaveBeenCalled()
+    controller.select('video', { ...controller.getState().selections.video, amount: 10 })
+    expect(controller.getState().selections.video).toEqual({ ...video, amount: 10 })
+    controller.retryOptions()
+    await settleWork()
+    expect(fake.service.generateVideo).not.toHaveBeenCalled()
+    await controller.video.submit()
+    expect(fake.service.generateVideo.mock.calls[0][0]).toMatchObject({ modelId: 'grok-imagine-video', prompt: '夕阳', seconds: 10 })
   })
 
   it('sends what was chosen, once per click, and clears the description only when it was accepted', async () => {

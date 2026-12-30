@@ -223,7 +223,7 @@ export interface CanvasGenerationProvider {
 export interface CanvasGenerationOptions {
   readonly image: readonly CanvasGenerationProvider[]
   readonly video: readonly CanvasGenerationProvider[]
-  /** 分组没读全时只清空对应的清单，保留客户的选择，重读不提交。 */
+  /** 分组没读全时只列已确认不会更贵的型号，保留客户的选择，重读不提交。 */
   readonly imageGroupsIncomplete?: true
   readonly videoGroupsIncomplete?: true
   /** 一个能用的视频模型都没有时写为什么，整页就显示这一句。 */

@@ -19,13 +19,18 @@ export const maximumPrompt = 8_000
 const amounts = { image: [1, 2, 4], video: [5, 10, 15] } as const
 
 export function findProvider(providers: ReadonlyArray<GenerationProvider>, selection: GenerationSelection): GenerationProvider | undefined {
-  return providers.find(({ id }) => id === selection.providerId) ?? providers[0]
+  return providers.find(({ id }) => id === selection.providerId)
 }
 
+function defaultModel(provider: GenerationProvider, task: GenerationTask): GenerationModel | undefined {
+  return provider.models.find(({ tasks }) => tasks.includes(task)) ?? provider.models[0]
+}
+
+/** 显示和下单都按客户选的编号找。还没选过才用默认值，选过但没读到的不能替换。 */
 export function findModel(provider: GenerationProvider | undefined, selection: GenerationSelection, task: GenerationTask): GenerationModel | undefined {
   if (!provider) return undefined
-  const remembered = provider.models.find(({ id }) => id === selection.modelIds[provider.id])
-  return remembered?.tasks.includes(task) ? remembered : provider.models.find(({ tasks }) => tasks.includes(task)) ?? provider.models[0]
+  const chosen = selection.modelIds[provider.id]
+  return chosen === undefined ? defaultModel(provider, task) : provider.models.find(({ id }) => id === chosen)
 }
 
 /** 做不了这件活的写明原因，不让选。 */
@@ -60,9 +65,11 @@ export function sizeLabel(task: GenerationTask, provider: GenerationProvider | u
 
 /** 换了厂商或型号，清晰度跟着换到新型号能选的；原来那档还在就不动。 */
 export function settleGeneration(providers: ReadonlyArray<GenerationProvider>, task: GenerationTask, selection: GenerationSelection): GenerationSelection {
-  const provider = findProvider(providers, selection)
-  const model = findModel(provider, selection, task)
-  if (!provider || !model) return selection
+  const provider = findProvider(providers, selection) ?? providers[0]
+  if (!provider) return selection
+  const remembered = findModel(provider, selection, task)
+  const model = remembered?.tasks.includes(task) ? remembered : defaultModel(provider, task)
+  if (!model) return selection
   const resolution = selection.resolution !== undefined && model.resolutions.includes(selection.resolution) ? selection.resolution : model.resolutions[0]
   return { ...selection, providerId: provider.id, modelIds: { ...selection.modelIds, [provider.id]: model.id }, resolution }
 }

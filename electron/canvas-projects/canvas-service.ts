@@ -379,7 +379,9 @@ export function createCanvasService(options: CanvasServiceOptions) {
 
   async function imageOptions(account: Account, catalog: CanvasModelSource): Promise<CanvasGenerationOptions> {
     try {
-      return buildGenerationOptions(await models.load(modelOwner(account), catalog))
+      const list = await models.catalog(modelOwner(account), catalog)
+      const options = buildGenerationOptions(list.models)
+      return list.incomplete ? { ...options, imageGroupsIncomplete: true } : options
     } catch (error) {
       if (error instanceof CanvasFailure && error.code === 'IMAGE_GROUP_UNREAD') return { image: [], video: [], imageGroupsIncomplete: true }
       throw error
@@ -391,8 +393,10 @@ export function createCanvasService(options: CanvasServiceOptions) {
     if (!features.video) return { video: [] }
     if (!account.collectVideo) return { video: [], videoUnavailable: videoMessages.accountUnsupported }
     try {
-      const video = buildVideoProviders(await videoModels.load(modelOwner(account), modelSourceFor(account)))
-      return video.length ? { video } : { video, videoUnavailable: videoMessages.noModel }
+      const list = await videoModels.catalog(modelOwner(account), modelSourceFor(account))
+      const video = buildVideoProviders(list.models)
+      if (!video.length) return { video, videoUnavailable: videoMessages.noModel }
+      return list.incomplete ? { video, videoGroupsIncomplete: true } : { video }
     } catch (error) {
       if (!account.isCurrent()) throw error
       if (error instanceof CanvasFailure && (error.code === 'VIDEO_GROUP_UNREAD' || error.code === 'READ_FAILED')) {

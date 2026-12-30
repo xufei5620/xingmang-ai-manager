@@ -2,7 +2,7 @@ import { resolveAiModelCapability, type MiniMaxVideoResolution } from '../ai-cha
 import { mapWithConcurrency } from '../async-map'
 import type { CanvasGenerateVideoInput, CanvasGenerationProvider, CanvasVideoSeconds } from '../ui-bridge/core/canvas-contract'
 import { CanvasFailure, canvasMessages } from './canvas-failure'
-import { costOf, createKeptModels, type CanvasModelSource } from './canvas-models'
+import { confirmedModelGroups, costOf, createKeptModels, readModelGroup, type CanvasModelSource } from './canvas-models'
 
 export type CanvasVideoRatio = CanvasGenerateVideoInput['ratio']
 export const canvasVideoRatios: readonly CanvasVideoRatio[] = ['16:9', '9:16', '1:1']
@@ -53,25 +53,28 @@ export function describeVideoModel(model: string, group: string): CanvasVideoMod
 }
 
 /** 账号现在真能用的视频型号。视频型号不在专门出图的分组里，每个分组都要问；同一个型号用倍率最低的那个分组。 */
-export async function loadVideoModels(source: CanvasModelSource): Promise<readonly CanvasVideoModel[]> {
+async function readVideoCatalog(source: CanvasModelSource) {
   const groups = [...await source.listGroups()].sort((left, right) => costOf(left.ratio) - costOf(right.ratio))
-  const listed = await mapWithConcurrency(groups, 3, async ({ name }) => {
-    try { return { name, models: await source.listModels(name) } } catch { return null }
-  })
+  const listed = await mapWithConcurrency(groups, 3, (group) => readModelGroup(source, group))
+  const { groups: confirmed, incomplete } = confirmedModelGroups(listed)
   const found = new Map<string, CanvasVideoModel>()
-  for (const entry of listed) {
-    for (const model of entry?.models ?? []) {
-      const described = describeVideoModel(model, entry!.name)
+  for (const { name, models } of confirmed) {
+    for (const model of models ?? []) {
+      const described = describeVideoModel(model, name)
       if (described && !found.has(described.fullName)) found.set(described.fullName, described)
     }
   }
   // 有视频的正好是没读到的那一组时，不能说成这个账号没有。
-  if (listed.includes(null)) {
-    if (!found.size) throw new CanvasFailure('READ_FAILED', videoMessages.modelsNotRead)
-    // 已读到的型号在缺的那组里可能更便宜，不能拿这一份缓存或下单。
+  if (incomplete && !found.size) {
+    const sawVideo = listed.some(({ models, name }) => models?.some((model) => describeVideoModel(model, name)))
+    if (!sawVideo) throw new CanvasFailure('READ_FAILED', videoMessages.modelsNotRead)
     throw new CanvasFailure('VIDEO_GROUP_UNREAD', canvasMessages.groupUnread)
   }
-  return [...found.values()]
+  return { models: [...found.values()], incomplete }
+}
+
+export async function loadVideoModels(source: CanvasModelSource): Promise<readonly CanvasVideoModel[]> {
+  return (await readVideoCatalog(source)).models
 }
 
 export function buildVideoProviders(models: readonly CanvasVideoModel[]): readonly CanvasGenerationProvider[] {
@@ -92,13 +95,5 @@ export const videoMessages = {
 } as const
 
 export function createCanvasVideoModels(now: () => number = Date.now) {
-  const { load, forget } = createKeptModels(now, loadVideoModels)
-  return {
-    load, forget,
-    async require(owner: string, source: CanvasModelSource, modelId: string): Promise<CanvasVideoModel> {
-      const model = (await load(owner, source)).find(({ id }) => id === modelId)
-      if (!model) throw new CanvasFailure('MODEL_UNAVAILABLE', '这个模型现在用不了，请换一个再试。')
-      return model
-    },
-  }
+  return createKeptModels(now, readVideoCatalog, 'VIDEO_GROUP_UNREAD')
 }

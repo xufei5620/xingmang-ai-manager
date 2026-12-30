@@ -252,13 +252,10 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
 
   function receiveOptions(options: CanvasGenerationOptions): void {
     const videoFailed = options.videoGroupsIncomplete || options.videoUnavailable === videoModelsNotRead
-    const choices = settleSelections(options, state.selections)
-    // 清单不全时保留上次的选择，重读成功后再核对型号、尺寸和数量。
-    const pictures = options.imageGroupsIncomplete ? state.selections : choices
     set({
       options, readingOptions: optionRead !== undefined,
       optionsFailure: options.imageGroupsIncomplete ? 'all' : videoFailed ? 'video' : undefined,
-      selections: { ...pictures, video: videoFailed ? state.selections.video : choices.video },
+      selections: settleSelections(options, state.selections),
     })
   }
 
