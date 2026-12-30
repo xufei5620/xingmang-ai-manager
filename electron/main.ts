@@ -39,7 +39,7 @@ import { createChatHistoryFlush } from './chat-history-flush'
 import { createManagedKeyReplacementStore } from './managed-key-replacement-store'
 import type { StoredManagedCliKey } from './managed-cli-key-store'
 import { AppSettingsStore, readAppSettings, type AppTheme } from './app-settings'
-import { calculateUiZoom, mainWindowMinimumSize, resolveWindowPlacement, shouldDefaultToLargeText, shouldFollowSystemTextSize } from './window-preferences'
+import { calculateUiZoom, mainWindowMinimumSize, resolveSystemTextSizeUpdate, resolveWindowPlacement, shouldDefaultToLargeText } from './window-preferences'
 import { attachEditContextMenu } from './context-menu'
 import { askUiCloseChoice, dismissUiCloseChoice } from './platform/close-choice-bridge'
 import { createSensitiveClipboard } from './sensitive-clipboard'
@@ -1355,10 +1355,11 @@ if (!hasSingleInstanceLock) {
       })
     }
 
-    // Windows「文本大小」调大了就替没定过字号的客户开「大字」（D81）。读注册表要起一次 reg.exe，
-    // 这里先发出去、和下面的迁移与执行模式探测叠着跑，建窗口前看一眼答没答；建窗口不等它。
+    // 读一次 Windows「文本大小」，和迁移与执行模式探测叠着跑。开机跟随和外观恢复默认用同一个读数。
     let systemTextScale: number | null | undefined
-    if (process.platform === 'win32') void readWindowsTextScaleFactor().then((factor) => { systemTextScale = factor })
+    const pendingTextScale = process.platform === 'win32'
+      ? readWindowsTextScaleFactor().then((factor) => { systemTextScale = factor })
+      : undefined
 
     // 必须在第一次配置迁移之前比对换线现场。只有原件或写后结果完全相符才能恢复归属。
     const routeRecovery = await recoverPendingToolRoutes(managerDataDirectory, rootedOptions.system.providerRoots)
@@ -2015,13 +2016,8 @@ if (!hasSingleInstanceLock) {
       readPrivacySwitches: () => ({ crashReporting: crashReportingEnabled(), anonymousUsage: readUsageBatch() !== null }),
     })
     const desktopNotifications = createDesktopNotificationController({
+      // 星芒自身的版本提醒沿用桌面通知总开关，不能借用工具安装、工具更新的偏好。
       readEnabled: () => systemService.readStoredConfig().desktopNotifications !== false,
-      readUpdatesEnabled: () => {
-        if (uiShell.activeUi !== '1.0') return true
-        // 后台的首次检查可能早于主窗口，平台服务还没建好。
-        const { notifications } = new PlatformSettingsStore(platformPreferencesPath).read()
-        return notifications?.install !== false && notifications?.cliUpdate !== false
-      },
       focusMainWindow: () => {
         if (managedMainWindow) revealMainWindow(managedMainWindow)
       },
@@ -3432,7 +3428,7 @@ if (!hasSingleInstanceLock) {
           runtimeLog.log('info', 'display', 'preference.changed', update.hardwareAcceleration ? '显卡加速显示已打开，重开后生效' : '显卡加速显示已关闭，重开后生效')
         }
         desktopNotifications.refresh()
-        void updaterService.autoUpdateChanged().catch((cause: unknown) => {
+        if (update.autoUpdate !== undefined) void updaterService.autoUpdateChanged().catch((cause: unknown) => {
           runtimeLog.exception('updater', 'auto.download.failed', cause)
         })
       },
@@ -3841,16 +3837,19 @@ if (!hasSingleInstanceLock) {
       })
     }
     attachTrayAvailability(() => applicationTray?.available ?? false)
-    // 必须在建窗口之前写好：界面一加载就读设置，之后再改它看不见。还没读回来（起进程特别慢的电脑）
-    // 这次就不管，下次打开再看；写不进去也不挡窗口，只记日志。
+    // 界面一加载就读设置。只在客户恢复了跟随时等这次查询（自带超时），首次自动开启仍不等（D81）。
+    if (pendingTextScale && systemTextScale === undefined && storedSettings.followSystemTextSize) await pendingTextScale
     if (systemTextScale === undefined) {
       if (process.platform === 'win32') runtimeLog.log('info', 'window', 'large-text.system-scale-late', '系统文本大小还没读回来，这次不跟')
-    } else if (shouldFollowSystemTextSize(systemService.readStoredConfig(), systemTextScale)) {
-      try {
-        await systemService.updateStoredConfig({ version: 2, largeText: true })
-        runtimeLog.log('info', 'window', 'large-text.follow-system', 'Windows 文本大小调大了，已自动打开「大字」', { textScale: systemTextScale })
-      } catch (error) {
-        runtimeLog.exception('window', 'large-text.follow-system-failed', error)
+    } else {
+      const textSizeUpdate = resolveSystemTextSizeUpdate(systemService.readStoredConfig(), systemTextScale)
+      if (textSizeUpdate) {
+        try {
+          await systemService.updateStoredConfig({ version: 2, ...textSizeUpdate })
+          runtimeLog.log('info', 'window', 'large-text.follow-system', '已按 Windows 文本大小调整「大字」', { textScale: systemTextScale, largeText: textSizeUpdate.largeText })
+        } catch (error) {
+          runtimeLog.exception('window', 'large-text.follow-system-failed', error)
+        }
       }
     }
     const mainWindow = createWindow(systemService, urlPolicy, runtimeLog, () => shouldRevealInitialWindow({

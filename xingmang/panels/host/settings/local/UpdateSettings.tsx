@@ -91,6 +91,7 @@ function UpdateSettings({ domains, platform, dark, runningTaskCount, showToast }
       rollbackRecordUnreadable={update.value.rollbackRecordUnreadable}
       dark={dark}
       releases={update.value.releases}
+      checkUpdatesOnStart={settings.value.settings.checkUpdatesOnStart}
       downloadAutomatically={settings.value.settings.downloadUpdatesAutomatically}
       runningTaskCount={runningTaskCount}
       installNote={update.value.installNote}
@@ -99,7 +100,7 @@ function UpdateSettings({ domains, platform, dark, runningTaskCount, showToast }
       onOpenDownloadPage={() => void open('download-page', () => updates.openDownloadPage(), (text) => showToast({ text }), '下载页未能打开，请重试')}
       onRestart={() => leave(() => restart(update.value.state))}
       onRemoveCliHooks={platform === 'macos' && update.value.canRemoveCliHooks === true && typeof updates.removeCliHooks === 'function' ? removeCliHooks : undefined}
-      onPreferencesChange={({ downloadAutomatically }) => change({ downloadUpdatesAutomatically: downloadAutomatically })}
+      onPreferencesChange={(input) => change('checkUpdatesOnStart' in input ? input : { downloadUpdatesAutomatically: input.downloadAutomatically })}
     />
   )
 }

@@ -37,6 +37,8 @@ export default function register({ check, open }) {
       ['发票抬头', '订单发票', '.rec-setting'],
       ['全部扣费方式', '用量明细', '.rec-chip'],
       ['运行日志', '数据隐私', '.settings-row'],
+      ['只在项目文件夹内写入', '对话偏好', '.settings-row'],
+      ['启动时检查新版本', '版本更新', '.settings-row'],
     ]) {
       await open('首页6_搜索', '.xm-search')
       await page.getByRole('combobox').fill(query)

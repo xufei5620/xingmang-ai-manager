@@ -16,14 +16,14 @@ function doNothing() {}
 
 describe('update actions', () => {
   function drawPaused(state: UpdateState, rollbackRecordUnreadable = false) {
-    return renderToStaticMarkup(<UpdatePage state={state} currentVersion="1.0.0" dark={false} releases={[]}
+    return renderToStaticMarkup(<UpdatePage checkUpdatesOnStart state={state} currentVersion="1.0.0" dark={false} releases={[]}
       pausedAfterRollback rollbackRecordUnreadable={rollbackRecordUnreadable}
       installNote="安装时需要确认" downloadAutomatically runningTaskCount={0}
       onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
   }
 
   it('keeps the manual check available before the updater has a result', () => {
-    const html = renderToStaticMarkup(<UpdatePage state={{ status: 'idle' }} currentVersion="1.0.0" dark={false} releases={[]}
+    const html = renderToStaticMarkup(<UpdatePage checkUpdatesOnStart state={{ status: 'idle' }} currentVersion="1.0.0" dark={false} releases={[]}
       downloadAutomatically runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
     expect(html).toContain('待检查更新')
     expect(html).toContain('当前版本 1.0.0')
@@ -39,7 +39,7 @@ describe('update actions', () => {
   })
 
   it('asks the customer to let work finish before restarting instead of promising to preserve running tasks', () => {
-    const html = renderToStaticMarkup(<UpdatePage state={{ status: 'ready', version: '1.0.1' }} currentVersion="1.0.0" dark={false} releases={[]}
+    const html = renderToStaticMarkup(<UpdatePage checkUpdatesOnStart state={{ status: 'ready', version: '1.0.1' }} currentVersion="1.0.0" dark={false} releases={[]}
       downloadAutomatically runningTaskCount={1} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
     expect(html).toContain('历史对话会保留')
     expect(html).toContain('请先等任务完成')
@@ -54,6 +54,7 @@ describe('update actions', () => {
     expect(html).toContain('当前版本 v1.0.0')
     expect(html).toContain('检查更新</button>')
     expect(html).not.toContain('启动时检查更新')
+    expect(html).not.toContain('启动时检查新版本')
     expect(html).not.toMatch(/最新版本|自动下载更新/)
   })
 
@@ -85,21 +86,22 @@ describe('update actions', () => {
   })
 
   it('describes automatic installation as well as downloads', () => {
-    const html = renderToStaticMarkup(<UpdatePage state={{ status: 'current' }} currentVersion="1.0.0" dark={false} releases={[]}
+    const html = renderToStaticMarkup(<UpdatePage checkUpdatesOnStart state={{ status: 'current' }} currentVersion="1.0.0" dark={false} releases={[]}
       downloadAutomatically runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
     expect(html).toContain('启动、空闲或退出时自动安装')
   })
 
-  it('keeps manual checks and automatic downloads without offering to disable startup checks', () => {
-    const html = renderToStaticMarkup(<UpdatePage state={{ status: 'current' }} currentVersion="1.0.0" dark={false} releases={[]}
+  it('keeps manual checks and automatic downloads separate from the startup preference', () => {
+    const html = renderToStaticMarkup(<UpdatePage checkUpdatesOnStart={false} state={{ status: 'current' }} currentVersion="1.0.0" dark={false} releases={[]}
       downloadAutomatically={false} runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
     expect(html).toContain('检查更新</button>')
     expect(html).toContain('aria-label="自动下载更新"')
-    expect(html).not.toContain('aria-label="启动时检查更新"')
+    expect(html).toContain('aria-checked="false" aria-label="启动时检查新版本"')
+    expect(html).not.toContain('星芒启动时会检查更新')
   })
 
   it('does not call a candidate already downloaded or offer to download it when it is too old', () => {
-    const html = renderToStaticMarkup(<UpdatePage state={{ status: 'outdated', version: '1.2.0' }}
+    const html = renderToStaticMarkup(<UpdatePage checkUpdatesOnStart state={{ status: 'outdated', version: '1.2.0' }}
       currentVersion="1.1.0" dark={false} releases={[]} downloadAutomatically
       runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
     expect(html).toContain('低于最低版本要求')
@@ -109,7 +111,7 @@ describe('update actions', () => {
 
   it('shows the recovery instructions without an ineffective action during a locked handoff', () => {
     const blockedMessage = '系统未能准备好安装包，请完全退出星芒后重新打开。'
-    const html = renderToStaticMarkup(<UpdatePage state={{ status: 'outdated', version: '1.2.0', blockedMessage }}
+    const html = renderToStaticMarkup(<UpdatePage checkUpdatesOnStart state={{ status: 'outdated', version: '1.2.0', blockedMessage }}
       currentVersion="1.1.0" dark={false} releases={[]} installNote="重启提示" downloadAutomatically
       runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
     expect(html).toContain('1.2.0')
@@ -118,7 +120,7 @@ describe('update actions', () => {
   })
 
   it('offers only a fresh check when the downloaded version is too old to install', () => {
-    const html = renderToStaticMarkup(<UpdatePage state={{ status: 'outdated', version: '1.0.1' }}
+    const html = renderToStaticMarkup(<UpdatePage checkUpdatesOnStart state={{ status: 'outdated', version: '1.0.1' }}
       currentVersion="1.0.0" dark={false} releases={[]} installNote="重启提示" downloadAutomatically
       runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
     expect(html).toContain('1.0.1')
@@ -131,7 +133,7 @@ describe('update actions', () => {
     const message = '请下载新的安装包，退出星芒后盖上去，登录和作品都在。'
     const failed = { status: 'failed', version: '1.0.1', failedStep: 'install', manualInstallOnly: true, message } as const
     function draw(state: UpdateState) {
-      return renderToStaticMarkup(<UpdatePage state={state} currentVersion="1.0.0" dark={false} releases={[]}
+      return renderToStaticMarkup(<UpdatePage checkUpdatesOnStart state={state} currentVersion="1.0.0" dark={false} releases={[]}
         downloadAutomatically runningTaskCount={0} onCheck={doNothing} onDownload={doNothing}
         onOpenDownloadPage={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
     }
@@ -150,7 +152,7 @@ describe('update actions', () => {
         status: 'failed' as const, version: '1.0.1', message: '请联系客服获取新版本安装包。', manualInstallOnly,
         failedStep: step === 'install' ? 'install' as const : undefined,
       }
-      return renderToStaticMarkup(<UpdatePage state={state} currentVersion="1.0.0" dark={false} releases={[]}
+      return renderToStaticMarkup(<UpdatePage checkUpdatesOnStart state={state} currentVersion="1.0.0" dark={false} releases={[]}
         downloadAutomatically runningTaskCount={0} onCancelDownload={doNothing} onCheck={doNothing}
         onDownload={doNothing} onRestart={doNothing} onPreferencesChange={doNothing} />)
     }
@@ -176,9 +178,19 @@ function drawControl(state: DesktopControlState): string {
 
 const preferences = { launchAtLogin: true, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: false, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true } as const
 
+it('distinguishes partially enabled notification groups from disabled switches', () => {
+  const html = renderToStaticMarkup(<GeneralPage platform="windows" preferences={{ ...preferences, desktopNotifications: true, notifyLowBalance: false }}
+    partialNotifications={['notifyLowBalance']} onChange={doNothing} />)
+  expect(html).toContain('部分开启')
+  expect(html).toContain('全部开启')
+  expect(html).toContain('全部关闭')
+  expect(html).not.toContain('aria-label="余额不足"')
+  expect(html).toContain('aria-label="任务中断"')
+})
+
 function drawWork(unavailable: string[] = []): string {
   return renderToStaticMarkup(<ConversationPage providers={[]} defaultCandidateIds={[]} defaultProviderId="" selections={{}}
-    work={{ folderLabel: '示例项目', instructions: '', omitAiSignature: false, autoUpdateTools: false }} unavailable={unavailable}
+    work={{ folderLabel: '示例项目', instructions: '', claudeWritesInsideProject: false, omitAiSignature: false, autoUpdateTools: false }} unavailable={unavailable}
     onDefaultProviderChange={doNothing} onSelectionChange={doNothing} onWorkChange={doNothing} onPickFolder={doNothing}
     onInstructionsDraftChange={doNothing} onSaveInstructions={succeed} />)
 }

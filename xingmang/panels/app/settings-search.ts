@@ -83,6 +83,7 @@ const items: Record<SettingsSectionId, readonly Setting[]> = {
   ],
   conversation: [
     row('工作设置'), row('工作文件夹', '工作目录 更改'), row('自定义指令', '编辑 指令'),
+    row('只在项目文件夹内写入', 'Claude Code 修改文件 写入范围', 'claudeWritesInsideProject'),
     row('提交代码时不添加 AI 署名', '署名', 'omitAiSignature'), row('命令行工具始终安装最新版本', '自动更新工具'),
   ],
   'desktop-control': [
@@ -121,8 +122,8 @@ const items: Record<SettingsSectionId, readonly Setting[]> = {
     row('运行日志', '查看运行日志'),
   ],
   updates: [
-    block('当前版本', '.settings-update-summary', '更新内容 检查更新 启动时检查更新 下载更新 重启更新 重新安装 重新下载'),
-    row('更新'), row('自动下载更新'),
+    block('当前版本', '.settings-update-summary', '更新内容 检查更新 下载更新 重启更新 重新安装 重新下载'),
+    row('更新'), row('启动时检查新版本', '启动时检查更新', 'checkUpdatesOnStart'), row('自动下载更新'),
   ],
 }
 

@@ -199,6 +199,12 @@ export function createDesktopNotificationController(
   const readAutoUpdate = (): boolean => {
     try { return options.readAutoUpdate?.() === true } catch { return false }
   }
+  const readUpdatesEnabled = (): boolean => {
+    try { return options.readUpdatesEnabled?.() !== false } catch (error) {
+      report(error)
+      return true
+    }
+  }
   const remember = (key: string): boolean => {
     if (seen.has(key)) return false
     seen.add(key)
@@ -212,7 +218,7 @@ export function createDesktopNotificationController(
       if (!options.readEnabled()) { closeAll(); return 'ignored' }
       const update = updateDesktopNotification(snapshot, readAutoUpdate())
       if (!update) return 'ignored'
-      if (options.readUpdatesEnabled?.() === false) {
+      if (!readUpdatesEnabled()) {
         for (const key of active.keys()) close(key)
         return 'ignored'
       }

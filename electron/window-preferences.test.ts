@@ -7,6 +7,7 @@ import {
   resolveCloseAction,
   resolveFittedWindowBounds,
   resolveRecoveredWindowBounds,
+  resolveSystemTextSizeUpdate,
   resolveWindowPlacement,
   shouldDefaultToLargeText,
   shouldFollowSystemTextSize,
@@ -578,6 +579,24 @@ describe('following the Windows text size (D81)', () => {
   it('never turns large text on again once a text size was chosen', () => {
     expect(shouldFollowSystemTextSize({ textSizeChosen: true }, 150)).toBe(false)
     expect(shouldFollowSystemTextSize({ textSizeChosen: true, largeText: false }, 225)).toBe(false)
+  })
+
+  it('keeps following both directions after a reset without rewriting unchanged or unreadable sizes', () => {
+    const reset = { followSystemTextSize: true }
+    const raised = { ...reset, largeText: true }
+    expect(resolveSystemTextSizeUpdate(reset, 150)).toEqual(raised)
+    expect(resolveSystemTextSizeUpdate(raised, 100)).toEqual({ ...reset, largeText: false })
+    expect(resolveSystemTextSizeUpdate(raised, 125)).toBeNull()
+    expect(resolveSystemTextSizeUpdate(reset, 100)).toBeNull()
+    expect(resolveSystemTextSizeUpdate(raised, null)).toBeNull()
+    expect(resolveSystemTextSizeUpdate({ ...reset, textSizeChosen: true }, 125)).toBeNull()
+    expect(resolveSystemTextSizeUpdate({ ...raised, uiScale: '100' }, 100)).toBeNull()
+  })
+
+  it('preserves the one-time default and never turns off large text in older settings', () => {
+    expect(resolveSystemTextSizeUpdate({}, 150)).toEqual({ largeText: true })
+    expect(resolveSystemTextSizeUpdate({ largeText: true }, 100)).toBeNull()
+    expect(resolveSystemTextSizeUpdate({ textSizeChosen: true }, 150)).toBeNull()
   })
 })
 

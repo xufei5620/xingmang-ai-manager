@@ -61,11 +61,13 @@ function installFakeBridge() {
   const profile = () => ({ userId: 7, username: 'demo', displayName, email: 'demo@example.com', group: null, updatedAt: new Date().toISOString() })
   let avatar = { kind: 'initial' }
   let snapshot = {
+    partialNotifications: setup.partialNotifications ?? [],
     problemReportingNoticeShown: setup.problemReportingNoticeShown,
     settings: {
       theme: 'system', highContrast: false, scale: '100', largeText: false, reduceMotion: false, hardwareAcceleration: true,
       launchAtLogin: false, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: true, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true,
-      route: 'auto', remindRestart: true, downloadSource: 'auto', omitAiSignature: false, autoUpdateTools: false, sendErrorReports: true, shareUsageStatistics: true, checkUpdatesOnStart: true, downloadUpdatesAutomatically: true,
+      route: 'auto', remindRestart: true, downloadSource: 'auto', claudeWritesInsideProject: false, omitAiSignature: false, autoUpdateTools: false, sendErrorReports: true, shareUsageStatistics: true, checkUpdatesOnStart: true, downloadUpdatesAutomatically: true,
+      ...setup.deviceSettings,
       ...setup.privacy,
     },
     unavailable: setup.unavailable ?? [], pendingRestart: [], launchAtLoginNote: null, workFolderName: null, instructions: setup.instructions ?? '',
@@ -321,7 +323,14 @@ function installFakeBridge() {
               setSnapshot({ ...snapshot, problemReportingNoticeShown: true })
               return ok(snapshot)
             }
-            setSnapshot({ ...snapshot, settings: { ...snapshot.settings, ...input }, pendingRestart: 'hardwareAcceleration' in input && !input.hardwareAcceleration ? ['hardwareAcceleration'] : [] })
+            const { resetTextSize, ...changes } = input
+            const settings = { ...snapshot.settings, ...changes }
+            if (resetTextSize) Object.assign(settings, { scale: '100', largeText: setup.largeTextByDefault === true })
+            setSnapshot({
+              ...snapshot, settings,
+              partialNotifications: snapshot.partialNotifications.filter((key) => !(key in input)),
+              pendingRestart: settings.hardwareAcceleration ? [] : ['hardwareAcceleration'],
+            })
             if (setup.delayReportReply && 'sendErrorReports' in input) {
               const saved = snapshot
               await new Promise((resolve) => { release = resolve })
@@ -1299,6 +1308,49 @@ export default function register({ check, open, visit }) {
     await settings(page).getByRole('button', { name: '恢复默认' }).click()
     await page.waitForFunction((attributes) => attributes.every((attribute) => !document.documentElement.hasAttribute(attribute)), switches.map(([, attribute]) => attribute))
     assert.deepEqual((await called(page, 'updateSettings')).slice(0, 4), [[{ reduceMotion: true }], [{ largeText: true }], [{ highContrast: true }], [{ hardwareAcceleration: false }]])
+    assert.deepEqual((await called(page, 'updateSettings')).at(-1), [{ resetTextSize: true, theme: 'system', reduceMotion: false, highContrast: false }])
+    assert.equal(await settings(page).getByRole('switch', { name: '硬件加速' }).getAttribute('aria-checked'), 'false')
+    await settings(page).getByText('重启星芒后生效').waitFor()
+  })
+
+  check('resetting appearance restores the system text size on a large text computer', async (page) => {
+    await openSettings(page, { largeTextByDefault: true, deviceSettings: { scale: '125', hardwareAcceleration: false } }, '外观设置')
+    const panel = settings(page)
+    await panel.getByRole('button', { name: '恢复默认' }).click()
+    await panel.getByRole('switch', { name: '大字模式', checked: true }).waitFor()
+    await panel.getByRole('radio', { name: '100%', checked: true }).waitFor()
+    assert.equal(await panel.getByRole('switch', { name: '硬件加速' }).getAttribute('aria-checked'), 'false')
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ theme: 'system', resetTextSize: true, reduceMotion: false, highContrast: false }]])
+  })
+
+  check('mixed notification choices survive the master switch until explicitly changed', async (page) => {
+    await openSettings(page, { partialNotifications: ['notifyLowBalance', 'notifyInstallResults'] }, '通用设置')
+    const panel = settings(page)
+    const master = panel.getByRole('switch', { name: '桌面通知' })
+    const partial = panel.getByText('部分开启', { exact: true })
+    await partial.first().waitFor()
+    assert.equal(await partial.count(), 2)
+    await master.click()
+    await partial.first().waitFor({ state: 'hidden' })
+    await master.click()
+    await partial.first().waitFor()
+    assert.equal(await partial.count(), 2)
+    await panel.getByRole('button', { name: '余额不足全部开启' }).click()
+    await panel.getByRole('switch', { name: '余额不足', checked: true }).waitFor()
+    assert.equal(await partial.count(), 1)
+    await panel.getByRole('button', { name: '安装与更新结果全部关闭' }).click()
+    await panel.getByRole('switch', { name: '安装与更新结果', checked: false }).waitFor()
+    assert.deepEqual(await called(page, 'updateSettings'), [
+      [{ desktopNotifications: false }], [{ desktopNotifications: true }], [{ notifyLowBalance: true }], [{ notifyInstallResults: false }],
+    ])
+  })
+
+  check('a legacy Claude write preference can be changed without touching the signature switch', async (page) => {
+    await openSettings(page, { deviceSettings: { claudeWritesInsideProject: true } }, '对话偏好')
+    const panel = settings(page)
+    await panel.getByRole('switch', { name: '只在项目文件夹内写入', checked: true }).click()
+    await panel.getByRole('switch', { name: '只在项目文件夹内写入', checked: false }).waitFor()
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ claudeWritesInsideProject: false }]])
   })
 
   check('reducing motion stops window animations and resetting still respects the system', async (page) => {
@@ -2629,13 +2681,24 @@ export default function register({ check, open, visit }) {
     assert.equal(await page.getByRole('button', { name: '移除星芒写入的设置' }).count(), 0)
   })
 
+  check('a legacy startup update choice stays independent of automatic downloads and manual checks', async (page) => {
+    await openSettings(page, { deviceSettings: { checkUpdatesOnStart: false } }, '版本更新')
+    const panel = settings(page)
+    await panel.getByRole('switch', { name: '启动时检查新版本', checked: false }).click()
+    await panel.getByRole('switch', { name: '启动时检查新版本', checked: true }).waitFor()
+    await panel.getByRole('switch', { name: '自动下载更新', checked: true }).click()
+    await panel.getByRole('switch', { name: '自动下载更新', checked: false }).waitFor()
+    assert.deepEqual(await called(page, 'updateSettings'), [[{ checkUpdatesOnStart: true }], [{ downloadUpdatesAutomatically: false }]])
+    assert.deepEqual(await called(page, 'check'), [])
+  })
+
   check('a rollback pauses automatic updates without changing preferences or blocking manual installation', async (page) => {
     await openSettings(page, {}, '版本更新')
     const panel = settings(page)
     const automatic = panel.getByRole('switch', { name: '自动下载更新' })
     await automatic.waitFor()
-    const startup = panel.getByRole('switch', { name: '启动时检查更新' })
-    assert.equal(await startup.count(), 0)
+    const startup = panel.getByRole('switch', { name: '启动时检查新版本' })
+    assert.equal(await startup.getAttribute('aria-checked'), 'true')
     await page.evaluate(() => window.fakeHost.setUpdate({ status: 'current' }, { pausedAfterRollback: true }))
     await panel.getByText('已暂停自动更新', { exact: true }).waitFor()
     assert.equal(await panel.getByText('已是最新版本').count(), 0)
@@ -2654,6 +2717,7 @@ export default function register({ check, open, visit }) {
     await page.evaluate(() => window.fakeHost.setUpdate({ status: 'current' }, { pausedAfterRollback: false }))
     await automatic.waitFor()
     assert.equal(await automatic.getAttribute('aria-checked'), 'true')
+    assert.equal(await startup.getAttribute('aria-checked'), 'true')
     assert.equal((await called(page, 'updateSettings')).length, 0)
   })
 
