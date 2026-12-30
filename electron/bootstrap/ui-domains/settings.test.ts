@@ -155,6 +155,30 @@ describe('settings domain', () => {
     await expect(unavailable.service.updateSettings({ claudeWritesInsideProject: true })).resolves.toMatchObject({ ok: false })
   })
 
+  it.each([
+    ['written', 'enabled'],
+    ['unchanged', 'enabled'],
+    ['kept', 'personal-disabled'],
+    ['later', 'later'],
+  ] as const)('keeps the write preference separate from its status after %s and on the next visit', async (applied, status) => {
+    let enabled = false
+    const inspect = vi.fn(() => enabled ? status : 'disabled' as const)
+    const f = createFixture({ service: {
+      inspectClaudeWriteBoundary: inspect,
+      setClaudeWriteBoundary: async (next) => {
+        enabled = next
+        await f.updateStoredConfig({ version: 2, claudeWritesInsideProject: next })
+        return { enabled, applied }
+      },
+    } })
+    const expected = { settings: { claudeWritesInsideProject: true }, claudeWriteBoundary: status }
+    await expect(f.service.updateSettings({ claudeWritesInsideProject: true })).resolves.toMatchObject({ ok: true, data: expected })
+    expect(f.events).toHaveBeenLastCalledWith(expect.objectContaining({ snapshot: expect.objectContaining({ claudeWriteBoundary: status }) }))
+    await expect(f.service.getSettings()).resolves.toMatchObject({ ok: true, data: expected })
+    inspect.mockReturnValue('later')
+    await expect(f.service.getSettings()).resolves.toMatchObject({ data: { ...expected, claudeWriteBoundary: 'later' } })
+  })
+
   it('accepts a text reset but rejects ambiguous or untrusted settings', () => {
     const parse = settingsDomain.methods.updateSettings.input
     expect(parse({ resetTextSize: true, theme: 'system' })).toEqual({ resetTextSize: true, theme: 'system' })
@@ -162,7 +186,7 @@ describe('settings domain', () => {
     for (const input of [
       { resetTextSize: false }, { resetTextSize: 1 }, { resetTextSize: true, scale: '100' },
       { resetTextSize: true, largeText: false }, { resetTextSize: true, problemReportingNoticeShown: true },
-      { partialNotifications: [] }, { claudeWritesInsideProject: 1 },
+      { partialNotifications: [] }, { claudeWritesInsideProject: 1 }, { claudeWriteBoundary: 'enabled' },
     ]) expect(() => parse(input)).toThrow()
   })
 

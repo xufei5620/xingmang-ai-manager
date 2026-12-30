@@ -60,6 +60,8 @@ import {
   applyClaudeToggle,
   type ClaudeToggle,
   type ClaudeToggleOutcome,
+  type ClaudeWriteBoundaryStatus,
+  readClaudeWriteBoundary,
   inspectCodexModelCatalogOnDisk,
   inspectManagedCliHookParts,
   inspectManagedCliHookTargets,
@@ -90,6 +92,7 @@ import {
   toNativeConfigSummary,
   unreadableGrokConfig,
   withRecordedConfigReads,
+  withSharedConfigReads,
 } from './config-files'
 import { type EditorId, ensureEditorClaudeLoginPromptDisabled } from './editor-claude-login-prompt'
 import type { MacosCodexAppInspection } from './macos-codex-app'
@@ -1180,11 +1183,28 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
     return { enabled, applied }
   }
 
-  function alignClaudeToggleNow(toggle: ClaudeToggle, enabled: boolean, backup?: () => void): ClaudeToggleOutcome | 'later' {
+  function canApplyClaudeToggle(read: () => NativeConfigInspection): boolean {
     const owner = serviceOptions.getExternalClientAccountId?.() ?? null
-    if (!owner || store.read().officialProviders?.includes('claude')) return 'later'
-    const config = inspectNativeProviderConfig('claude')
-    if (!config.hasApiKey || !config.matchesRelay || configOwnership.read('claude', config, owner) !== 'account') return 'later'
+    if (!owner || store.read().officialProviders?.includes('claude')) return false
+    const config = read()
+    return config.hasApiKey && config.matchesRelay && configOwnership.read('claude', config, owner) === 'account'
+  }
+
+  function inspectClaudeWriteBoundary(): ClaudeWriteBoundaryStatus {
+    // 账号、配置和个人选择都可能在上次保存后变过。归属和开关必须读到同一份内容。
+    try {
+      return withSharedConfigReads(() => {
+        const inspect = serviceOptions.inspectProviderConfig ?? inspectProviderConfig
+        if (!canApplyClaudeToggle(() => inspect('claude', providerRoots, activeRelaySite().providerBaseUrls, { requireCompleteRead: true }))) return 'later'
+        return readClaudeWriteBoundary(providerRoots)
+      })
+    } catch {
+      return 'unknown'
+    }
+  }
+
+  function alignClaudeToggleNow(toggle: ClaudeToggle, enabled: boolean, backup?: () => void): ClaudeToggleOutcome | 'later' {
+    if (!canApplyClaudeToggle(() => inspectNativeProviderConfig('claude'))) return 'later'
     backup?.()
     return applyClaudeToggle(providerRoots, toggle, enabled).outcome
   }
@@ -2047,5 +2067,5 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
     })
   }
 
-  return { refreshGrokHooksForShellChange, addMissingGrokHooks, takeBackUnreadableCodexModelCatalog, forgetCodexModelCatalogReaders, rememberedWorkspaceFor, repairGrokHooksBeforeLaunch, buildConfigSummary, inspectCodexReadiness, revealApiKey, saveConfig, mergeToolRouteLocked, checkCodexDeepSeekKey, saveCodexDeepSeek, repairCliHooks, setClaudeWriteBoundary, setClaudeCommitAttribution, saveStandingInstructions, autoRepairStaleCliHooks, restoreCliHooksRemovedByUninstall, toolModelChecker, guardCodexModelCatalogAtStartup, reclaimRetiredToolIntegrations, fillToolTemplateDefaultsThenSyncPickers, stopTemplateFillWaits }
+  return { refreshGrokHooksForShellChange, addMissingGrokHooks, takeBackUnreadableCodexModelCatalog, forgetCodexModelCatalogReaders, rememberedWorkspaceFor, repairGrokHooksBeforeLaunch, buildConfigSummary, inspectCodexReadiness, revealApiKey, saveConfig, mergeToolRouteLocked, checkCodexDeepSeekKey, saveCodexDeepSeek, repairCliHooks, inspectClaudeWriteBoundary, setClaudeWriteBoundary, setClaudeCommitAttribution, saveStandingInstructions, autoRepairStaleCliHooks, restoreCliHooksRemovedByUninstall, toolModelChecker, guardCodexModelCatalogAtStartup, reclaimRetiredToolIntegrations, fillToolTemplateDefaultsThenSyncPickers, stopTemplateFillWaits }
 }

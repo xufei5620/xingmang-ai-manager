@@ -207,6 +207,7 @@ export function createSettingsRuntime(
     })
     return {
       settings,
+      claudeWriteBoundary: systemService.inspectClaudeWriteBoundary?.() ?? 'unknown',
       partialNotifications,
       problemReportingNoticeShown: !stored.settingsUnavailable && stored.problemReportingNoticeShown === true,
       unavailable,

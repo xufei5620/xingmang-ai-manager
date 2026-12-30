@@ -62,6 +62,7 @@ function installFakeBridge() {
   let avatar = { kind: 'initial' }
   let snapshot = {
     partialNotifications: setup.partialNotifications ?? [],
+    claudeWriteBoundary: setup.claudeWriteBoundary,
     problemReportingNoticeShown: setup.problemReportingNoticeShown,
     settings: {
       theme: 'system', highContrast: false, scale: '100', largeText: false, reduceMotion: false, hardwareAcceleration: true,
@@ -328,6 +329,8 @@ function installFakeBridge() {
             if (resetTextSize) Object.assign(settings, { scale: '100', largeText: setup.largeTextByDefault === true })
             setSnapshot({
               ...snapshot, settings,
+              ...(input.claudeWritesInsideProject !== undefined && setup.writeBoundaryAfterSave
+                ? { claudeWriteBoundary: setup.writeBoundaryAfterSave } : {}),
               partialNotifications: snapshot.partialNotifications.filter((key) => !(key in input)),
               pendingRestart: settings.hardwareAcceleration ? [] : ['hardwareAcceleration'],
             })
@@ -1352,6 +1355,26 @@ export default function register({ check, open, visit }) {
     await panel.getByRole('switch', { name: '只在项目文件夹内写入', checked: false }).waitFor()
     assert.deepEqual(await called(page, 'updateSettings'), [[{ claudeWritesInsideProject: false }]])
   })
+
+  for (const [status, message] of [
+    ['enabled', '已应用，写入限制已开启'],
+    ['personal-disabled', '沿用个人设置，写入限制已关闭'],
+    ['later', '仅保存了偏好'],
+  ]) {
+    check(`Claude write boundary shows ${status} after saving and reopening preferences`, async (page) => {
+      await openSettings(page, { claudeWriteBoundary: 'disabled', writeBoundaryAfterSave: status }, '对话偏好')
+      const panel = settings(page)
+      const toggle = panel.getByRole('switch', { name: '只在项目文件夹内写入' })
+      await toggle.click()
+      await panel.getByText(message, { exact: false }).first().waitFor()
+      await panel.getByRole('button', { name: '外观设置', exact: true }).click()
+      await panel.getByRole('button', { name: '对话偏好', exact: true }).click()
+      await panel.getByText(message, { exact: false }).first().waitFor()
+      assert.equal(await toggle.getAttribute('aria-checked'), 'true')
+      if (status !== 'enabled') assert.doesNotMatch(await panel.innerText(), /已应用，写入限制已开启/)
+      assert.deepEqual(await called(page, 'updateSettings'), [[{ claudeWritesInsideProject: true }]])
+    })
+  }
 
   check('reducing motion stops window animations and resetting still respects the system', async (page) => {
     await page.emulateMedia({ reducedMotion: 'no-preference' })
