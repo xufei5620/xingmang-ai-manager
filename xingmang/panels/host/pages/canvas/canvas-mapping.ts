@@ -1,5 +1,5 @@
 import type {
-  CanvasAssetImage, CanvasAssetSummary, CanvasBoardDocument, CanvasClassicProjectSummary, CanvasDomainService, CanvasGenerationChoice, CanvasKitItemId, CanvasOutput, CanvasProjectSummary, CanvasTemplateSummary, CanvasTurn, CanvasVideoSeconds,
+  CanvasAssetImage, CanvasAssetSummary, CanvasBoardDocument, CanvasClassicProjectSummary, CanvasDomainService, CanvasGenerationChoice, CanvasGenerationOptions, CanvasKitItemId, CanvasOutput, CanvasProjectSummary, CanvasTemplateSummary, CanvasTurn, CanvasVideoSeconds,
 } from '../../../../core/canvas-contract'
 import type { UiResult } from '../../../../core/common'
 import type { BoardDocument, BoardNode, PictureProblem, Point } from '../../../pages/canvas/board/board-model'
@@ -239,12 +239,18 @@ export function toCanvasTemplates(templates: readonly CanvasTemplateSummary[], p
 export type CanvasSelections = Readonly<Record<GenerationTask, GenerationSelection>>
 
 /** 第一次打开、或者能用的型号变了：原来选的还在就留着。默认一张，不替客户多花钱。 */
-export function settleSelections(options: Readonly<Record<'image' | 'video', readonly GenerationProvider[]>>, current?: CanvasSelections): CanvasSelections {
+export function settleSelections(options: CanvasGenerationOptions, current?: CanvasSelections): CanvasSelections {
   function settle(task: GenerationTask): GenerationSelection {
     const providers = task === 'video' ? options.video : options.image
+    const start: GenerationSelection = current?.[task] ?? { providerId: '', modelIds: {}, ratio: task === 'video' ? '16:9' : '1:1', amount: task === 'video' ? 5 : 1 }
+    if (!providers.length) return start
+    const provider = findProvider(providers, start)
+    const incomplete = task === 'video' ? options.videoGroupsIncomplete : options.imageGroupsIncomplete
+    // 重读和点张数、比例都经过这里。缺组时，没列出来不代表客户选的型号已经下架。
+    if (incomplete && start.providerId && !findModel(provider, start, task)?.tasks.includes(task)) return start
+    if (provider) return settleGeneration(providers, task, start)
     const first = providers.find(({ models }) => models.some(({ tasks }) => tasks.includes(task))) ?? providers[0]
-    const start = current?.[task] ?? { providerId: '', modelIds: {}, ratio: task === 'video' ? '16:9' : '1:1', amount: task === 'video' ? 5 : 1 }
-    return settleGeneration(providers, task, providers.some(({ id }) => id === start.providerId) ? start : { ...start, providerId: first?.id ?? '' })
+    return settleGeneration(providers, task, { ...start, providerId: first.id })
   }
   return { image: settle('image'), edit: settle('edit'), mask: settle('mask'), video: settle('video') }
 }

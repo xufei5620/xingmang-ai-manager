@@ -4,11 +4,17 @@ import { classifyImageModelFamily, imageModelAliasRank, imageModelDisplayName, s
 import type {
   CanvasGenerationModel, CanvasGenerationOptions, CanvasGenerationProvider, CanvasGenerationTask, CanvasProviderLogo,
 } from '../ui-bridge/core/canvas-contract'
-import { CanvasFailure } from './canvas-failure'
+import { CanvasFailure, canvasMessages } from './canvas-failure'
+
+interface ModelGroup {
+  readonly name: string
+  readonly ratio: number | string
+  readonly image?: true
+}
 
 export interface CanvasModelSource {
   /** 账号能用的分组，`image` 是专门出图的。 */
-  listGroups(): Promise<readonly { readonly name: string; readonly ratio: number | string; readonly image?: true }[]>
+  listGroups(): Promise<readonly ModelGroup[]>
   listModels(group: string): Promise<readonly string[]>
   /** 仅限点「生成」后补齐历史账号缺少的密钥，普通读取不调用。 */
   prepareModels?(group: string): Promise<readonly string[]>
@@ -106,8 +112,39 @@ export function describeImageModel(model: string, group: string): CanvasImageMod
 }
 
 export function costOf(ratio: number | string): number {
+  if (typeof ratio === 'string' && !ratio.trim()) return Number.POSITIVE_INFINITY
   const value = typeof ratio === 'number' ? ratio : Number(ratio)
   return Number.isFinite(value) && value >= 0 ? value : Number.POSITIVE_INFINITY
+}
+
+interface GroupListing {
+  readonly name: string
+  readonly cost: number
+  readonly models: readonly string[] | null
+  readonly preparation?: ChatGroupPreparationRequiredError
+}
+
+export async function readModelGroup(source: CanvasModelSource, { name, ratio }: ModelGroup): Promise<GroupListing> {
+  const cost = costOf(ratio)
+  try {
+    return { name, cost, models: await source.listModels(name) }
+  } catch (error) {
+    return { name, cost, models: null, preparation: error instanceof ChatGroupPreparationRequiredError ? error : undefined }
+  }
+}
+
+/** 空响应也可能是这一组暂时读不到。只用不比任何缺组贵的报价，不能把未知倍率当成高价。 */
+export function confirmedModelGroups(listed: readonly GroupListing[]) {
+  const missing = listed.filter(({ models }) => !models?.length)
+  if (!missing.length) return { groups: listed, incomplete: false }
+  if (missing.some(({ cost }) => !Number.isFinite(cost))) return { groups: [], incomplete: true }
+  const limit = missing.reduce((lowest, { cost }) => Math.min(lowest, cost), Infinity)
+  return { groups: listed.filter(({ cost }) => cost <= limit), incomplete: true }
+}
+
+interface ModelCatalog<T> {
+  readonly models: readonly T[]
+  readonly incomplete: boolean
 }
 
 const maximumImageGroups = 12
@@ -116,32 +153,36 @@ const maximumOtherGroups = 4
 const keepListMs = 5 * 60_000
 
 /** 账号现在真能用的出图型号。先看专门出图的分组，一个都没有再看别的分组。 */
-export async function loadImageModels(source: CanvasModelSource): Promise<readonly CanvasImageModel[]> {
+async function readImageCatalog(source: CanvasModelSource): Promise<ModelCatalog<CanvasImageModel>> {
   const groups = [...await source.listGroups()].sort((left, right) => costOf(left.ratio) - costOf(right.ratio))
   const dedicated = groups.filter(({ image }) => image)
   for (const candidates of [dedicated.slice(0, maximumImageGroups), groups.filter(({ image }) => !image).slice(0, maximumOtherGroups)]) {
-    const listed = await Promise.all(candidates.map(async ({ name }) => {
-      // 有一个分组没读出来，别的照样能用。
-      try { return { name, models: await source.listModels(name) } } catch (error) {
-        // 还没有准备好不等于没有这个型号。尤其不能跳过这一组，换到更贵的那组。
-        if (error instanceof ChatGroupPreparationRequiredError) throw new CanvasFailure('MODEL_UNAVAILABLE', error.message)
-        return null
-      }
-    }))
-    if (candidates.length && listed.every((entry) => entry === null)) throw new CanvasFailure('READ_FAILED', '没有读到能用的模型，请检查网络后再试。')
+    const listed = await Promise.all(candidates.map((group) => readModelGroup(source, group)))
+    const { groups: confirmed, incomplete } = confirmedModelGroups(listed)
     const found = new Map<string, CanvasImageModel>()
-    for (const entry of listed) {
-      for (const model of entry?.models ?? []) {
-        const described = describeImageModel(model, entry!.name)
+    for (const { name, models } of confirmed) {
+      for (const model of models ?? []) {
+        const described = describeImageModel(model, name)
         if (!described) continue
         // 同一个显示名只留一个：站上的 nano-banana-* 和谷歌原名是同一个东西。
         const same = found.get(described.name)
         if (!same || imageModelAliasRank(model) < imageModelAliasRank(same.id)) found.set(described.name, described)
       }
     }
-    if (found.size) return [...found.values()]
+    if (found.size) return { models: [...found.values()], incomplete }
+    // 专组没问全不能转去普通组。需要客户点「生成」才能准备的，仍走原有的确认入口。
+    if (incomplete) {
+      const preparation = listed.find((entry) => entry.preparation)?.preparation
+      if (preparation) throw new CanvasFailure('MODEL_UNAVAILABLE', preparation.message)
+      // 即使所有出图专组都没读到，失败也只属于图片，不能抹掉同时查到的视频型号。
+      throw new CanvasFailure('IMAGE_GROUP_UNREAD', canvasMessages.groupUnread)
+    }
   }
-  return []
+  return { models: [], incomplete: false }
+}
+
+export async function loadImageModels(source: CanvasModelSource): Promise<readonly CanvasImageModel[]> {
+  return (await readImageCatalog(source)).models
 }
 
 export function buildGenerationOptions(models: readonly CanvasImageModel[]): CanvasGenerationOptions {
@@ -156,29 +197,44 @@ export function buildGenerationOptions(models: readonly CanvasImageModel[]): Can
 }
 
 /** 型号清单五分钟内不重复问服务端；换了账号从头来。 */
-export function createKeptModels<T>(now: () => number, read: (source: CanvasModelSource) => Promise<readonly T[]>) {
-  let known: { readonly owner: string; readonly at: number; readonly models: Promise<readonly T[]> } | null = null
+export function createKeptModels<T extends { readonly id: string }>(
+  now: () => number, read: (source: CanvasModelSource) => Promise<ModelCatalog<T>>, unread: 'IMAGE_GROUP_UNREAD' | 'VIDEO_GROUP_UNREAD',
+) {
+  let known: { readonly owner: string; readonly at: number; readonly result: Promise<ModelCatalog<T>> } | null = null
+
+  function catalog(owner: string, source: CanvasModelSource): Promise<ModelCatalog<T>> {
+    if (known?.owner === owner && now() - known.at < keepListMs) return known.result
+    const result = read(source)
+    const entry = { owner, at: now(), result }
+    known = entry
+    // 同时在读的共用一次。缺组时即使有能用的型号，下一次查询或下单也要重新比价。
+    const discard = () => { if (known === entry) known = null }
+    void result.then(({ models, incomplete }) => { if (incomplete || !models.length) discard() }, discard)
+    return result
+  }
+
   return {
-    load(owner: string, source: CanvasModelSource): Promise<readonly T[]> {
-      if (known?.owner === owner && now() - known.at < keepListMs) return known.models
-      const models = read(source)
-      const entry = { owner, at: now(), models }
-      known = entry
-      // 没读到的不记着，下一次再问。
-      void models.then((list) => { if (!list.length && known === entry) known = null }, () => { if (known === entry) known = null })
-      return models
+    catalog,
+    async load(owner: string, source: CanvasModelSource): Promise<readonly T[]> {
+      return (await catalog(owner, source)).models
+    },
+    async require(owner: string, source: CanvasModelSource, modelId: string): Promise<T> {
+      const { models, incomplete } = await catalog(owner, source)
+      const model = models.find(({ id }) => id === modelId)
+      if (model) return model
+      if (incomplete) throw new CanvasFailure(unread, canvasMessages.groupUnread)
+      throw new CanvasFailure('MODEL_UNAVAILABLE', '这个模型现在用不了，请换一个再试。')
     },
     forget(): void { known = null },
   }
 }
 
 export function createCanvasModels(now: () => number = Date.now) {
-  const { load, forget } = createKeptModels(now, loadImageModels)
+  const kept = createKeptModels(now, readImageCatalog, 'IMAGE_GROUP_UNREAD')
   return {
-    load, forget,
+    ...kept,
     async require(owner: string, source: CanvasModelSource, modelId: string, task: CanvasGenerationTask): Promise<CanvasImageModel> {
-      const model = (await load(owner, source)).find(({ id }) => id === modelId)
-      if (!model) throw new CanvasFailure('MODEL_UNAVAILABLE', '这个模型现在用不了，请换一个再试。')
+      const model = await kept.require(owner, source, modelId)
       if (!model.tasks.includes(task)) {
         throw new CanvasFailure('MODEL_UNAVAILABLE', task === 'mask' ? '这个模型不支持局部重绘，请换一个再试。' : '这个模型不支持改图，请换一个再试。')
       }

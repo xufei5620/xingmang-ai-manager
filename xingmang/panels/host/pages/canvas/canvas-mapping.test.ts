@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import { describe, expect, it, vi } from 'vitest'
 import type { CanvasGenerationOptions, CanvasOutput, CanvasTurn } from '../../../../core/canvas-contract'
 import { startHistory } from '../../../pages/canvas/board/board-history'
@@ -84,6 +85,24 @@ describe('canvas mapping', () => {
     expect(resolveChoice(sampleOptions.image, 'image', first.image)).toEqual({ modelId: 'gpt-image-2', count: 1, ratio: '1:1', resolution: '1K' })
     expect(resolveChoice(sampleOptions.image, 'mask', { ...first.mask, providerId: 'google' })).toBeNull()
     expect(resolveChoice([], 'image', first.image)).toBeNull()
+  })
+
+  it('keeps every other choice across random size clicks while the chosen provider is missing', () => {
+    const initial = settleSelections(sampleOptions)
+    const chosen = settleSelections(sampleOptions, { ...initial, image: { ...initial.image, providerId: 'google' } })
+    const click = fc.oneof(fc.record({ amount: fc.constantFrom(1, 2, 4) }), fc.record({ ratio: fc.constantFrom('1:1', '3:4', '9:16') }))
+    fc.assert(fc.property(fc.array(fc.tuple(fc.boolean(), click), { minLength: 1 }), (steps) => {
+      let selections = chosen
+      let expected = chosen.image
+      for (const [partial, change] of steps) {
+        const options: CanvasGenerationOptions = { image: partial ? [sampleOptions.image[0]] : [], video: [], imageGroupsIncomplete: true }
+        expected = { ...expected, ...change }
+        selections = settleSelections(options, { ...selections, image: { ...selections.image, ...change } })
+        expect(selections.image).toEqual(expected)
+        expect(resolveChoice(options.image, 'image', selections.image)).toBeNull()
+      }
+      expect(settleSelections(sampleOptions, selections).image).toEqual(expected)
+    }))
   })
 
   it('follows a picture through every edit made from it, newest first', () => {

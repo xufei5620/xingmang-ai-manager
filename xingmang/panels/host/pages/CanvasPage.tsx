@@ -366,8 +366,10 @@ export function CanvasHostPage({ domains, accountScope, signedIn, platform, open
       back={{ label: '首页', onBack: () => navigate('home') }}
       section={state.section}
       features={state.overview?.features ?? nothingReady}
+      submitting={state.submitting}
       modelProblem={signedIn && state.overview?.folderReady && state.optionsFailure ? {
         videoOnly: state.optionsFailure === 'video', needsPreparation: state.optionsFailure === 'prepare',
+        groupsIncomplete: state.options.imageGroupsIncomplete || state.options.videoGroupsIncomplete,
         loading: state.readingOptions, onReload: controller.retryOptions,
       } : undefined}
       boardId={state.board?.projectId ?? state.board?.key}

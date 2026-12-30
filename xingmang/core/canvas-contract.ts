@@ -25,6 +25,9 @@ export type CanvasErrorCode =
   /** 素材文件夹还没选好，或者所在的硬盘没插上。 */
   | 'FOLDER_NOT_READY'
   | 'MODEL_UNAVAILABLE'
+  /** 提交时重新读型号，分组没读全。这次没有发起生成。 */
+  | 'IMAGE_GROUP_UNREAD'
+  | 'VIDEO_GROUP_UNREAD'
   /** 上一次的结果还没核对清楚。客户确定要新做一次时，带 `startNew: true` 再发。 */
   | 'PREVIOUS_UNRESOLVED'
   /** 同一张还在做，这一次没有发。等它做完再点，带 `startNew` 也一样。 */
@@ -219,6 +222,9 @@ export interface CanvasGenerationProvider {
 export interface CanvasGenerationOptions {
   readonly image: readonly CanvasGenerationProvider[]
   readonly video: readonly CanvasGenerationProvider[]
+  /** 分组没读全时只列已确认不会更贵的型号，保留客户的选择，重读不提交。 */
+  readonly imageGroupsIncomplete?: true
+  readonly videoGroupsIncomplete?: true
   /** 一个能用的视频模型都没有时写为什么，整页就显示这一句。 */
   readonly videoUnavailable?: string
 }
