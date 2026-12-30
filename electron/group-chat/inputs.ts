@@ -1,3 +1,4 @@
+import { parseDroppedFiles } from '../dropped-files'
 import type { ChatMessageAttachmentInput } from '../native-chat/types'
 import { isSafeRelativePath } from './file-rules'
 import { isGroupId, isProviderId } from './store'
@@ -19,6 +20,7 @@ import {
   type GroupChatResumeInput,
   type GroupChatRoundInput,
   type GroupChatShowInFolderInput,
+  type GroupChatStartDraft,
   type GroupChatStartInput,
   type GroupChatStopInput,
   type GroupChatVersionInput,
@@ -145,10 +147,12 @@ function parseNoticeRef(value: unknown): GroupChatNoticeRef {
 }
 
 export function parseChooseImagesInput(value: unknown): GroupChatChooseImagesInput {
-  const { attached, source } = record(value)
+  const { attached, source, files } = record(value)
   if (source !== undefined && source !== 'paste') return fail()
+  const dropped = files === undefined ? undefined : parseDroppedFiles(files) ?? fail()
+  if (dropped && source) return fail()
   if (!Number.isSafeInteger(attached) || Number(attached) < 0 || Number(attached) > maximumAttachments) return fail()
-  return { attached: Number(attached), ...(source ? { source } : {}) }
+  return { attached: Number(attached), ...(source ? { source } : {}), ...(dropped ? { files: dropped } : {}) }
 }
 
 export function parseShowInFolderInput(value: unknown): GroupChatShowInFolderInput {
@@ -198,23 +202,50 @@ export function parseFollowUpInput(value: unknown): GroupChatFollowUpInput & Req
   }
 }
 
-/** 草稿可以只有图片、空行或完全清空。图片只记主程序给过的编号和显示信息。 */
-export function parseFollowUpDraft(value: unknown) {
-  const input = record(value)
-  if (typeof input.text !== 'string' || input.text.length > groupChatLimits.textLength || input.text.includes('\0')) return fail()
-  if (!Array.isArray(input.attachments)) return fail()
-  const images = attachments(input.attachments)
+/** 草稿可以是空的，也可以只有空行。 */
+function draftText(value: unknown): string {
+  return typeof value === 'string' && value.length <= groupChatLimits.textLength && !value.includes('\0') ? value : fail()
+}
+
+/** 草稿里的图片只记主程序给过的编号和显示信息。 */
+function draftImages(value: unknown): ChatMessageAttachmentInput[] {
+  if (!Array.isArray(value)) return fail()
+  const images = attachments(value)
   if (new Set(images.map((image) => image.attachmentId)).size !== images.length) return fail()
   for (const [index, image] of images.entries()) {
-    if (Object.keys(record(input.attachments[index])).some((key) => !['attachmentId', 'name', 'kind', 'mimeType', 'sizeBytes'].includes(key))) return fail()
+    if (Object.keys(record(value[index])).some((key) => !['attachmentId', 'name', 'kind', 'mimeType', 'sizeBytes'].includes(key))) return fail()
     if (image.kind !== 'image' || /[\\/\u0000-\u001f]/.test(image.name)) return fail()
     if (image.mimeType !== undefined && !/^image\/[a-zA-Z0-9.+-]+$/.test(image.mimeType)) return fail()
   }
+  return images
+}
+
+/** 一家都没勾也是客户自己的选择，不能换成整组或默认的两家。 */
+function draftProviderIds(value: unknown): string[] {
+  return Array.isArray(value) && value.length === 0 ? [] : providerIds(value)
+}
+
+export function parseStartDraft(value: unknown): GroupChatStartDraft {
+  const input = record(value)
+  const chosen = record(input.folder)
+  if (Object.keys(chosen).some((key) => key !== 'kind' && (key !== 'folderId' || chosen.kind !== 'project'))) return fail()
+  return {
+    clientRequestId: requestId(input.clientRequestId),
+    text: draftText(input.text),
+    providerIds: draftProviderIds(input.providerIds),
+    folder: folder(chosen),
+    attachments: draftImages(input.attachments),
+  }
+}
+
+/** 草稿可以只有图片、空行或完全清空。 */
+export function parseFollowUpDraft(value: unknown) {
+  const input = record(value)
+  const images = draftImages(input.attachments)
   if (input.unconfirmed !== undefined && input.unconfirmed !== true) return fail()
   const draft = {
-    groupId: parseGroupId(input.groupId), clientRequestId: requestId(input.clientRequestId), text: input.text, attachments: images,
-    // 一家都没勾也是客户自己的选择，不能换成整组。
-    ...(input.chosenIds !== undefined && { chosenIds: Array.isArray(input.chosenIds) && input.chosenIds.length === 0 ? [] : providerIds(input.chosenIds) }),
+    groupId: parseGroupId(input.groupId), clientRequestId: requestId(input.clientRequestId), text: draftText(input.text), attachments: images,
+    ...(input.chosenIds !== undefined && { chosenIds: draftProviderIds(input.chosenIds) }),
     ...(input.unconfirmed === true && { unconfirmed: true as const }),
   }
   if (input.target === undefined) return draft

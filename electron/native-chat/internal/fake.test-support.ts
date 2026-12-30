@@ -231,6 +231,13 @@ export function createFakeHostedChatPort(options: FakeHostedChatOptions) {
       const found = folderId === null ? undefined : options.folders?.[folderId]
       return found ? { ok: true, data: { ...found } } : { ok: false, error: failure('INVALID_INPUT') }
     },
+    async grantFolder({ lease, projectPath }) {
+      const error = refused(lease)
+      if (error) return { ok: false, error }
+      const known = Object.entries(options.folders ?? {}).find(([, folder]) => folder.projectPath === projectPath)
+      if (!known) return { ok: false, error: failure('PROJECT_FOLDER_NOT_FOUND') }
+      return { ok: true, data: { folderId: known[0], displayName: known[1].displayName } }
+    },
     async open(input) {
       const error = refused(input.lease)
       if (error) return { ok: false, error }

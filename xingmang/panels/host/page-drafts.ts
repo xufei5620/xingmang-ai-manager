@@ -1,13 +1,16 @@
 import { describePage } from '../app/page-trail'
+import { teamworkCard } from '../pages/app-center/app-presentation'
 import { hasTaskDraft } from '../pages/code/task-draft'
 import type { GroupChatFollowUpDraft } from '../pages/group-chat/types'
 import { createGroupChatKeeper, type GroupChatKeeper } from './group-chat/group-chat-store'
 import { createMailPageMemory, type MailPageMemory } from './pages/mail-controller'
+import { createTeamworkStartDraftKeeper, type TeamworkStartDraftKeeper } from './pages/teamwork/start-draft'
 import { unsavedWorkOf } from './unsaved-work'
 
 // 和页面用同一份，切走、续期都还在。退出或换人以后，同一个账号再登录也会拿到新的 scope。
 const mail = new WeakMap<object, MailPageMemory>()
 const groups = new WeakMap<object, GroupChatKeeper>()
+const teamworks = new WeakMap<object, TeamworkStartDraftKeeper>()
 const pending = new WeakMap<object, Set<symbol>>()
 
 export function mailMemoryOf(accountScope: object): MailPageMemory {
@@ -19,6 +22,12 @@ export function mailMemoryOf(accountScope: object): MailPageMemory {
 export function groupChatKeeperOf(accountScope: object): GroupChatKeeper {
   const keeper = groups.get(accountScope) ?? createGroupChatKeeper()
   groups.set(accountScope, keeper)
+  return keeper
+}
+
+export function teamworkStartDraftOf(accountScope: object): TeamworkStartDraftKeeper {
+  const keeper = teamworks.get(accountScope) ?? createTeamworkStartDraftKeeper()
+  teamworks.set(accountScope, keeper)
   return keeper
 }
 
@@ -35,9 +44,9 @@ function hasGroupMessage(draft: Pick<GroupChatFollowUpDraft, 'text' | 'attachmen
   return !!draft && (draft.text.trim() !== '' || draft.attachments.length > 0)
 }
 
-/** 新开的那份只在内存里。追问每改一次就存盘，只剩没存成的要提醒。 */
-function hasGroupDraft({ work, followUp }: GroupChatKeeper): boolean {
-  return hasGroupMessage(work.draft) || Object.entries(work.followUps).some(([groupId, draft]) => followUp.notSaved.has(groupId) && hasGroupMessage(draft))
+/** 新开的那份和追问都是每改一次就存盘，只剩没存成的要提醒。 */
+function hasGroupDraft({ work, followUp, startDraft }: GroupChatKeeper): boolean {
+  return (startDraft.notSaved && hasGroupMessage(work.draft)) || Object.entries(work.followUps).some(([groupId, draft]) => followUp.notSaved.has(groupId) && hasGroupMessage(draft))
 }
 
 /**
@@ -49,6 +58,7 @@ export function pageDraftLabels(accountScope: object, askedOnPage = false): stri
   if (mail.get(accountScope)?.replyWork.hasDraft() && !(askedOnPage && unsavedWorkOf(accountScope).mailDraft)) labels.push(describePage('mail'))
   const group = groups.get(accountScope)
   if (group && hasGroupDraft(group)) labels.push(describePage('group-chat'))
+  if (teamworks.get(accountScope)?.atRisk()) labels.push(teamworkCard.name)
   if (hasTaskDraft(accountScope)) labels.push(describePage('coding'))
   if (pending.get(accountScope)?.size) labels.push('待发送消息')
   return labels

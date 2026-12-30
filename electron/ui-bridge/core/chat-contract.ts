@@ -159,6 +159,16 @@ export interface ChatProviderOption {
 export type ChatAttachmentKind = 'image' | 'text' | 'file'
 export type ChatAttachmentSource = 'dialog' | 'paste' | 'drop'
 
+/** 一次最多交几个、单个多大以内才连内容一起交。再大的只交开头几个字节，由主进程说原因。 */
+export const chatDropLimits = { files: 32, fileBytes: 20 * 1024 * 1024, headBytes: 16 } as const
+
+/** 客户拖进输入框的一个文件。只有名字、大小和内容，没有它在电脑上的位置。 */
+export interface ChatDroppedFile {
+  readonly name: string
+  readonly sizeBytes: number
+  readonly bytes: Uint8Array
+}
+
 export interface ChatAttachmentLimits {
   readonly maxCount: number
   readonly maxSingleFileBytes: number
@@ -181,6 +191,8 @@ export interface ChatSelectAttachmentsInput {
   readonly existingAttachmentIds?: readonly string[]
   readonly allowedKinds?: readonly ChatAttachmentKind[]
   readonly items?: readonly ChatStagedAttachmentDraft[]
+  /** 只跟 `source: 'drop'` 一起写。 */
+  readonly files?: readonly ChatDroppedFile[]
   readonly simulateCancel?: boolean
 }
 

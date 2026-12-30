@@ -143,6 +143,24 @@ describe('chat attachment service', () => {
     expect(pickFiles).not.toHaveBeenCalled()
   })
 
+  it('stores dropped pictures like picked ones and names the ones it cannot use', async () => {
+    const files = store()
+    const service = createChatAttachmentService({ store: files, codec: codec(10), pickFiles: async () => [], readClipboardImage: async () => null, readClipboardFiles: async () => [] })
+    const file = (name: string, bytes: Buffer, sizeBytes = bytes.length) => ({ name, sizeBytes, bytes: new Uint8Array(bytes) })
+    const refused: RefusedFile[] = []
+    const added = await service.drop(7, 8, [
+      file('门头.png', png(800, 600)), file('说明.txt', Buffer.from('文字')), file('空.png', Buffer.alloc(0)), file('大.png', png(10, 10).subarray(0, 16), 30 * 1024 * 1024),
+      file('占着.png', Buffer.alloc(0), 100),
+    ], 8, (item) => refused.push(item))
+    expect(added).toHaveLength(1)
+    expect(refused.map(({ reason }) => reason)).toEqual([
+      '“说明.txt”不是可用的图片，仅支持 PNG、JPG 和 WebP', '“空.png”是空文件，没有内容。', '“大.png”超过 20 MB，请更换较小的图片。',
+      '“占着.png”无法读取，可能已被移走、正被其他程序使用，或没有权限。',
+    ])
+    await expect(service.drop(7, 1, [file('a.png', png(8, 8)), file('b.png', png(8, 8))])).rejects.toThrow('还可添加 1 张图片')
+    expect(files.readLocalFile).not.toHaveBeenCalled()
+  })
+
   it('reads a pasted screenshot from the clipboard, or nothing when it holds no image', async () => {
     const files = store()
     const empty = createChatAttachmentService({ store: files, codec: codec(10), pickFiles: async () => [], readClipboardImage: async () => null, readClipboardFiles: async () => [] })

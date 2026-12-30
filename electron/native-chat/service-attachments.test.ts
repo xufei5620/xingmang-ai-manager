@@ -62,8 +62,29 @@ describe('files that go with a message', () => {
     expect(take(await f.chat.selectAttachments({ source: 'paste' })).added).toMatchObject([{ name: '截图', kind: 'image' }])
     readClipboardImage.mockResolvedValue(null)
     expect(take(await f.chat.selectAttachments({ source: 'paste' })).added).toMatchObject([{ name: 'a.txt', kind: 'text' }])
-    for (const input of [{ source: 'drop' as const }, { items: [{ name: 'a.txt', kind: 'text' as const, sizeBytes: 1 }] }]) {
+    for (const input of [{ source: 'drop' as const }, { files: [{ name: 'a.txt', sizeBytes: 3, bytes: Buffer.from('一') }] }, { items: [{ name: 'a.txt', kind: 'text' as const, sizeBytes: 1 }] }]) {
       expect(await f.chat.selectAttachments(input)).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED' } })
+    }
+  })
+
+  it('checks what is dropped on the page like any other file, and says what could not be added', async () => {
+    const f = fixture(answer, { attachments: host({}) })
+    const file = (name: string, content: Buffer | string, sizeBytes?: number) => {
+      const bytes = new Uint8Array(Buffer.from(content))
+      return { name, sizeBytes: sizeBytes ?? bytes.byteLength, bytes }
+    }
+    const drop = (...files: ReturnType<typeof file>[]) => f.chat.selectAttachments({ source: 'drop', files })
+    const mixed = take(await drop(file('图.png', png), file('说明.txt', '第一行'), file('程序.exe', Buffer.from([0x4d, 0x5a, 0, 0]))))
+    expect(mixed.added).toMatchObject([{ name: '图.png', kind: 'image', sizeBytes: png.length }, { name: '说明.txt', kind: 'text' }])
+    expect(mixed.skippedReason).toContain('程序.exe')
+    for (const [files, reason] of [
+      [[file('大图.png', png.subarray(0, 16), 30 * 1024 * 1024)], '“大图.png”超过 20 MB，请更换较小的图片。'],
+      [[file('空.txt', '')], '“空.txt”是空文件，没有内容。'],
+      [[file('占着.png', png.subarray(0, 16), png.length)], '“占着.png”无法读取，可能已被移走、正被其他程序使用，或没有权限。'],
+      [[file('假图.png', '不是图片')], '“假图.png”不是可用的图片，请更换文件。'],
+      [Array.from({ length: 6 }, (_, index) => file(`${index}.txt`, '字')), '每条消息最多添加 5 个附件。'],
+    ] as const) {
+      expect(await drop(...files)).toMatchObject({ ok: false, error: { customerMessage: reason } })
     }
   })
 

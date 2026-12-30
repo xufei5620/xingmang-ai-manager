@@ -82,7 +82,7 @@ export function HostToolStart({ chat, state, provider, openFeatures, header, pro
         text: state.homeText,
         missing: missing === undefined ? undefined : { text: missing, onDismiss: () => chat.dismissMissing(null) },
         attachments: state.homeAttachments.map(toComposerAttachment),
-        ...(state.acceptsAttachments ? { onUpload: () => void chat.addAttachments(null, 'dialog', providerId), onPasteFiles: () => void chat.addAttachments(null, 'paste', providerId) } : {}),
+        ...(state.acceptsAttachments ? { onUpload: () => void chat.addAttachments(null, 'dialog', providerId), onPasteFiles: () => void chat.addAttachments(null, 'paste', providerId), onDropFiles: (dropped) => void chat.addAttachments(null, dropped, providerId) } : {}),
         onRemoveAttachment: (attachmentId) => chat.removeAttachment(null, attachmentId),
         selection: toSelection(provider, state.choices[providerId] ?? emptyChoice, null, state.notices[providerId]),
         folders: state.folders,

@@ -4,19 +4,23 @@ import { isRecord } from '../../input-guards'
 import { ensureSafeDataDirectory, localPathPresentSync, readSafeFileBytes, removeSafeDataFile, writeAtomicSafeBinaryFile } from '../../safe-local-data'
 import { isSafeStorageUsable } from '../../safe-storage-backend'
 import { uiErr, uiOk, type UiResult } from '../../ui-bridge/core/common'
-import type { GroupChatFollowUpDraft } from '../../ui-bridge/core/group-chat-contract'
+import type { GroupChatFollowUpDraft, GroupChatStartDraft } from '../../ui-bridge/core/group-chat-contract'
 import type { TeamworkFollowUpDraft } from '../../ui-bridge/core/teamwork-contract'
+import type { StoredTeamworkStart } from './teamwork-start-draft'
 import type { UiAccountTicket, UiDomainEnvironment } from './types'
 
-type Draft = GroupChatFollowUpDraft | TeamworkFollowUpDraft
+/** 新建那一页写了一半的（`…-start`）跟追问同一种存法，一个账号只有一份。 */
+type Draft = GroupChatFollowUpDraft | TeamworkFollowUpDraft | GroupChatStartDraft | StoredTeamworkStart
+type DraftDomain = 'teamwork' | 'teamwork-start' | 'group-chat' | 'group-chat-start'
 type Reply<T> = UiResult<T, 'ACCOUNT_SWITCHED' | 'STORAGE_FAILED'>
 
-const label = '追问草稿'
+export const startDraftKey = 'start'
 const maximumBytes = 4 * 1024 * 1024
 const maximumDrafts = 256
 
 function keyOf(draft: Draft): string {
-  return 'groupId' in draft ? draft.groupId : draft.conversationId
+  if ('groupId' in draft) return draft.groupId
+  return 'conversationId' in draft ? draft.conversationId : startDraftKey
 }
 
 function assertCurrent(ticket: UiAccountTicket) {
@@ -32,9 +36,10 @@ function ownerOf(ticket: UiAccountTicket): string {
 /** 跟客服草稿一样，按站点和账号加密保存。图片用群聊已有的附件编号，不另存图片或路径。 */
 export function createFollowUpDraftStore<T extends Draft>(
   environment: Pick<UiDomainEnvironment, 'userDataDirectory' | 'captureAccount' | 'runtimeLog'>,
-  domain: 'teamwork' | 'group-chat',
+  domain: DraftDomain,
   parse: (value: unknown) => T,
 ) {
+  const label = domain.endsWith('-start') ? '没发出去的内容' : '追问草稿'
   let tail = Promise.resolve()
   let pending: { ticket: UiAccountTicket; draft: T; done: Promise<Reply<null>> } | undefined
   // 发送已成功，即使清除旧稿时磁盘暂不可写，也不能让迟到的同一稿再次出现在输入框里。
@@ -55,14 +60,14 @@ export function createFollowUpDraftStore<T extends Draft>(
     assertCurrent(ticket)
     const drafts = new Map<string, T>()
     if (!content && !localPathPresentSync(file)) return drafts
-    if (!content || !isSafeStorageUsable(safeStorage)) throw new Error('无法读取追问草稿')
+    if (!content || !isSafeStorageUsable(safeStorage)) throw new Error(`无法读取${label}`)
     const record: unknown = JSON.parse(safeStorage.decryptString(content))
     if (!isRecord(record) || record.version !== 1 || record.owner !== ownerOf(ticket) || record.domain !== domain ||
-      !Array.isArray(record.drafts) || record.drafts.length > maximumDrafts) throw new Error('无法识别追问草稿')
+      !Array.isArray(record.drafts) || record.drafts.length > maximumDrafts) throw new Error(`无法识别${label}`)
     for (const value of record.drafts) {
       const draft = parse(value)
       const id = keyOf(draft)
-      if (drafts.has(id)) throw new Error('追问草稿重复')
+      if (drafts.has(id)) throw new Error(`${label}重复`)
       drafts.set(id, draft)
     }
     return drafts
@@ -72,11 +77,11 @@ export function createFollowUpDraftStore<T extends Draft>(
     assertCurrent(ticket)
     const file = fileFor(ticket)
     if (!drafts.size) return removeSafeDataFile(file, label)
-    if (drafts.size > maximumDrafts || !isSafeStorageUsable(safeStorage)) throw new Error('无法安全保存追问草稿')
+    if (drafts.size > maximumDrafts || !isSafeStorageUsable(safeStorage)) throw new Error(`无法安全保存${label}`)
     const json = JSON.stringify({ version: 1, owner: ownerOf(ticket), domain, drafts: [...drafts.values()] })
-    if (Buffer.byteLength(json) > maximumBytes) throw new Error('追问草稿太多')
+    if (Buffer.byteLength(json) > maximumBytes) throw new Error(`${label}太多`)
     const content = safeStorage.encryptString(json)
-    if (content.length > maximumBytes) throw new Error('追问草稿太多')
+    if (content.length > maximumBytes) throw new Error(`${label}太多`)
     ensureSafeDataDirectory(path.dirname(file), label)
     await writeAtomicSafeBinaryFile(file, content, label, { beforeReplace: () => assertCurrent(ticket) })
   }
@@ -89,7 +94,7 @@ export function createFollowUpDraftStore<T extends Draft>(
           const data = await work(ticket)
           if (ticket.isCurrent()) return uiOk(data)
         } catch {
-          if (ticket.isCurrent()) return uiErr('STORAGE_FAILED', '追问草稿暂时无法读写，请检查磁盘空间后重试。')
+          if (ticket.isCurrent()) return uiErr('STORAGE_FAILED', `${label}暂时无法读写，请检查磁盘空间后重试。`)
         }
       }
       return uiErr('ACCOUNT_SWITCHED', '账号已变化，请重新打开。')
@@ -149,7 +154,7 @@ export function createFollowUpDraftStore<T extends Draft>(
     })
     if (!result.ok) {
       if (requestId !== undefined && ticket?.isCurrent()) retryCleanup.add(ownerOf(ticket))
-      environment.runtimeLog.log('warn', 'main', 'follow-up-drafts.clear', '追问草稿未能清除', { domain, code: result.error.code })
+      environment.runtimeLog.log('warn', 'main', 'follow-up-drafts.clear', `${label}未能清除`, { domain, code: result.error.code })
     }
   }
 

@@ -13,6 +13,6 @@ describe('group chat contract', () => {
 
   it('offers every operation of the interface contract that needs no window of the system', () => {
     expectTypeOf<Exclude<keyof contract.GroupChatDomainService, keyof GroupChatService>>()
-      .toEqualTypeOf<'listFolders' | 'chooseFolder' | 'chooseImages' | 'showInFolder' | 'listFollowUpDrafts' | 'saveFollowUpDraft'>()
+      .toEqualTypeOf<'listFolders' | 'chooseFolder' | 'chooseImages' | 'showInFolder' | 'listFollowUpDrafts' | 'saveFollowUpDraft' | 'readStartDraft' | 'saveStartDraft'>()
   })
 })

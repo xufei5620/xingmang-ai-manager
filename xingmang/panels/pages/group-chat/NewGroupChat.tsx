@@ -10,6 +10,7 @@ import { Icon } from '../../ui/Icon'
 import { isImeComposing } from '../../ui/ime'
 import { Popover, PopoverCard } from '../../ui/Popover'
 import { ScrollArea } from '../../ui/ScrollArea'
+import { useFileDrop } from '../../ui/use-file-drop'
 import { pasteFiles } from '../home/Composer'
 import { AttachmentChips } from './AttachmentChips'
 import { FolderMenu, FolderTile } from './FolderMenu'
@@ -21,7 +22,7 @@ const examples = ['为花店制作官网', '撰写母亲节贺卡文案'] as con
 const otherFolder = { icon: 'folder', background: '#dfe9f5' } as const
 const samplePages = [deepseekPage, codexPage, claudePage] as const
 
-interface NewGroupChatProps extends Pick<GroupChatActions, 'onDraftChange' | 'onBrowseFolder' | 'onUpload' | 'onPasteFiles' | 'onStart' | 'onVoice'> {
+interface NewGroupChatProps extends Pick<GroupChatActions, 'onDraftChange' | 'onBrowseFolder' | 'onUpload' | 'onPasteFiles' | 'onDropFiles' | 'onStart' | 'onVoice'> {
   openFeatures: OpenFeatures
   members: ReadonlyArray<GroupChatMemberOption>
   projects: ReadonlyArray<GroupChatProject>
@@ -31,10 +32,11 @@ interface NewGroupChatProps extends Pick<GroupChatActions, 'onDraftChange' | 'on
   starting?: boolean
 }
 
-export function NewGroupChat({ openFeatures, members, projects, draft, inspection, busy, starting, onDraftChange, onBrowseFolder, onUpload, onPasteFiles, onStart, onVoice }: NewGroupChatProps) {
+export function NewGroupChat({ openFeatures, members, projects, draft, inspection, busy, starting, onDraftChange, onBrowseFolder, onUpload, onPasteFiles, onDropFiles, onStart, onVoice }: NewGroupChatProps) {
   const [menuOpen, setMenuOpen] = useState(false)
   const folderButton = useRef<HTMLButtonElement>(null)
   const box = useRef<HTMLFieldSetElement>(null)
+  const dropping = useFileDrop(box, starting ? undefined : (dropped) => onDropFiles(null, dropped))
   const { folder } = draft
   const project = folder.kind === 'project' ? projects.find(({ id }) => id === folder.folderId) : undefined
   const folderName = folder.kind === 'none' ? '不使用文件夹' : folder.kind === 'new' ? '新建文件夹' : project?.name ?? (inspection?.folderId === folder.folderId ? inspection.name : '所选文件夹')
@@ -51,7 +53,7 @@ export function NewGroupChat({ openFeatures, members, projects, draft, inspectio
   const form = (
     <div className="group-chat-new">
       <h1>{starting ? <span role="status">正在发送</span> : '一次提问，多个 AI 同时作答'}</h1>
-      <fieldset className="composer" ref={box} disabled={starting} style={{ border: 0, minWidth: 0 }}>
+      <fieldset className="composer" ref={box} data-dropping={dropping || undefined} disabled={starting} style={{ border: 0, minWidth: 0 }}>
         <AttachmentChips attachments={draft.attachments} onChange={(attachments) => onDraftChange({ attachments })} />
         <div className="composer-input"><textarea value={draft.text} disabled={starting} placeholder="输入你的需求" aria-label="输入你的需求" onChange={(event) => onDraftChange({ text: event.target.value })} onKeyDown={sendOnEnter} onPaste={(event) => pasteFiles(event, () => onPasteFiles(null))} /></div>
         <MemberPicker named members={members} chosenIds={draft.providerIds} onChange={(providerIds) => onDraftChange({ providerIds })} />
@@ -67,7 +69,7 @@ export function NewGroupChat({ openFeatures, members, projects, draft, inspectio
           </div>
         ))}
         <div className="composer-toolbar">
-          <IconButton icon="plus" iconSize={20} label="添加附件" onClick={() => onUpload(null)} />
+          <IconButton icon="plus" iconSize={20} label="添加图片" onClick={() => onUpload(null)} />
           <button type="button" ref={folderButton} className="group-chat-folder-button" title="工作文件夹" aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setMenuOpen(true)}>
             {folder.kind === 'project' ? <FolderTile project={project ?? otherFolder} size={20} /> : <Icon name={folder.kind === 'none' ? 'message-circle' : 'folder-plus'} size={17} />}
             <span>{folderName}</span><Icon name="chevron-down" size={15} />

@@ -100,6 +100,7 @@
 .home-composer { position: relative; width: min(840px, 100%); margin: 0 auto; }
 .composer { position: relative; width: min(840px, 100%); margin: 0 auto; background: var(--card); border-radius: 24px; padding: 20px 14px 14px; box-shadow: 0 0 0 1px #14284a0f, 0 2px 6px #12294d14, 0 26px 60px #0f2d5e33; }
 .composer:focus-within { outline: 2px solid #4a86d8; outline-offset: 2px; }
+.composer[data-dropping] { outline: 2px dashed var(--blue); outline-offset: 2px; background: linear-gradient(var(--selected), var(--selected)), var(--card); }
 .composer button:focus-visible { outline-offset: 1px; }
 .composer-attachments { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; padding: 0 8px; margin: -4px 0 12px; }
 .composer-attachments > span { display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 5px 0 10px; border-radius: 9px; background: var(--fill); font-size: 13px; font-weight: 500; }

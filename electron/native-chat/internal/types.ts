@@ -197,6 +197,12 @@ export interface HostedChatPort {
    * not leave the main process.
    */
   inspectFolder(input: Owned & { readonly folderId: string | null }): Promise<HostedChatResult<{ readonly projectPath: string; readonly displayName: string }>>
+  /**
+   * An id for a folder that the customer picked earlier and that the main
+   * process has kept, so that it can be shown as chosen again. Never pass on a
+   * path from the renderer. Fails when the folder is gone.
+   */
+  grantFolder(input: Owned & { readonly projectPath: string }): Promise<HostedChatResult<{ readonly folderId: string; readonly displayName: string }>>
   /** Starts no tool and sends nothing. */
   open(input: HostedChatOpenInput): Promise<HostedChatResult<{ readonly conversationId: string }>>
   /** Needed once per conversation after the app has been restarted. Sends nothing. */

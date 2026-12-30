@@ -9,6 +9,7 @@ import type { TaskRollbackDomainService } from '../../ui-bridge/core/task-rollba
 import type { TeamworkUiService } from '../../ui-bridge/core/teamwork-contract'
 import { teamworkDomain } from '../../ui-bridge/domains/teamwork'
 import { createFollowUpDraftStore } from './follow-up-draft-store'
+import { createTeamworkStartDrafts } from './teamwork-start-draft'
 import type { UiDomainAccountChange, UiDomainEnvironment, UiDomainRuntime } from './types'
 
 const pruneIntervalMs = 24 * 60 * 60 * 1000
@@ -17,6 +18,7 @@ interface TeamworkParts {
   readonly teamwork: TeamworkService
   readonly rollback: TaskRollbackService
   readonly pictures: PagePictureMaker
+  readonly startDrafts: ReturnType<typeof createTeamworkStartDrafts>
 }
 
 // 分工和撤销是两个领域，用的是同一份记录：谁先建，另一个就接着用。
@@ -53,6 +55,7 @@ function buildParts(environment: UiDomainEnvironment): TeamworkParts | null {
     },
   })
   const pictures = createPagePictureMaker()
+  const startDrafts = createTeamworkStartDrafts(environment, chats)
   const teamwork: TeamworkService = createTeamworkService({
     rootDirectory: path.join(environment.userDataDirectory, 'teamwork'),
     getLease,
@@ -63,12 +66,13 @@ function buildParts(environment: UiDomainEnvironment): TeamworkParts | null {
     async resolveProject(folderId) {
       const lease = getLease()
       const found = lease ? await chats.inspectFolder({ lease, folderId }) : null
-      return found?.ok ? { folder: found.data.projectPath, displayName: found.data.displayName } : null
+      if (found?.ok) return { folder: found.data.projectPath, displayName: found.data.displayName }
+      return folderId === null ? null : startDrafts.pickedFolder(folderId)
     },
     showInFolder: createShowInFolder(environment),
     onError: (event, error) => environment.runtimeLog.exception('main', `teamwork.${event}`, error),
   })
-  return { teamwork, rollback, pictures }
+  return { teamwork, rollback, pictures, startDrafts }
 }
 
 function partsOf(environment: UiDomainEnvironment): TeamworkParts | null {
@@ -82,11 +86,19 @@ function partsOf(environment: UiDomainEnvironment): TeamworkParts | null {
 export function createTeamworkRuntime(environment: UiDomainEnvironment): UiDomainRuntime<TeamworkUiService> | null {
   const parts = partsOf(environment)
   if (!parts) return null
-  const { teamwork } = parts
+  const { teamwork, startDrafts } = parts
   const drafts = createFollowUpDraftStore(environment, 'teamwork', teamworkDomain.methods.saveFollowUpDraft.input)
   return {
     service: {
       ...teamwork.domain,
+      readStartDraft: startDrafts.readStartDraft,
+      saveStartDraft: startDrafts.saveStartDraft,
+      async create(input) {
+        const ticket = environment.captureAccount()
+        const result = await teamwork.domain.create(input)
+        if (result.ok) await startDrafts.started(ticket, input.clientRequestId)
+        return result
+      },
       listFollowUpDrafts: drafts.listFollowUpDrafts,
       saveFollowUpDraft: drafts.saveFollowUpDraft,
       async sendMessage(input) {
@@ -108,7 +120,7 @@ export function createTeamworkRuntime(environment: UiDomainEnvironment): UiDomai
     activeWork: () => [{ label: '多 AI 分工', count: teamwork.getActiveCount(), mayCost: true }],
     async prepareToQuit() {
       await teamwork.suspend()
-      await drafts.flush()
+      await Promise.all([drafts.flush(), startDrafts.flush()])
     },
     quitAborted: () => teamwork.resume(),
     dispose: () => {

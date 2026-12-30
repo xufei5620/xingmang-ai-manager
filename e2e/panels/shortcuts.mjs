@@ -14,8 +14,8 @@ export default function register({ check, open }) {
   check('shortcuts: icon buttons explain themselves on keyboard focus without adding a tab stop', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
     for (const [scenario, selector, label] of [
-      ['应用3_AI群聊_1新建', '.group-chat-new', '添加附件'],
-      ['应用3_AI群聊_5已完成', '.group-chat-composer', '添加附件'],
+      ['应用3_AI群聊_1新建', '.group-chat-new', '添加图片'],
+      ['应用3_AI群聊_5已完成', '.group-chat-composer', '添加图片'],
       ['技能插件', '.plugins-page', '添加 钉钉'],
       ['应用7_Bot_对账1已完成', '.bots-schedule', '提前 30 分钟'],
     ]) {
@@ -44,7 +44,7 @@ export default function register({ check, open }) {
     await draft.fill('还在输入')
     await page.keyboard.press('Escape')
     assert.equal(await draft.inputValue(), '还在输入')
-    await page.locator('.group-chat-new').getByRole('button', { name: '添加附件' }).focus()
+    await page.locator('.group-chat-new').getByRole('button', { name: '添加图片' }).focus()
     await page.keyboard.press('Escape')
     await page.locator('.group-chat-main').waitFor({ state: 'detached', timeout: 3000 })
 

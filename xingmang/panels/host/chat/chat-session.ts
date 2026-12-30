@@ -30,6 +30,8 @@ import { needsModelReload, needsReinstall, type SendFailure } from '../../pages/
 import type { ComposerAttachment, ComposerFolder, ComposerProvider, ComposerSelection } from '../../pages/home/types'
 import { findSendBlock, isFlashModel } from '../../pages/home/composer-state'
 import { createHostActionRunner } from '../../pages/shared/host-action'
+import type { DroppedFiles } from '../../ui/use-file-drop'
+import { folderDropHint, readDroppedFiles } from '../dropped-files'
 import { createLatestRequest } from '../latest-request'
 import { createObservable } from '../observable'
 import { createOpenActions } from '../open-actions'
@@ -418,6 +420,9 @@ interface SendOptions {
 }
 
 export type ChatSession = ReturnType<typeof createChatSession>
+
+/** 主进程一条消息最多收这么多，多了它会说。这里只用来决定要不要先把内容读出来。 */
+const maximumAttachments = 5
 
 /** 对话这一块的状态：首页输入框、历史列表、打开过的每条对话。界面只读这一份，点了什么都从这里出去。 */
 export function createChatSession(options: ChatSessionOptions) {
@@ -1721,18 +1726,24 @@ export function createChatSession(options: ChatSessionOptions) {
       })
     },
 
-    /** `id` 是 null 时加到首页的输入框。文件只由主程序去选、去读，这里只知道名字和大小。 */
-    async addAttachments(id: string | null, source: 'dialog' | 'paste', homeProvider = store.getState().providerId): Promise<void> {
+    /** `id` 是 null 时加到首页的输入框。选来、贴来的由主程序去读，这里只知道名字和大小；拖来的由这里交内容。 */
+    async addAttachments(id: string | null, from: 'dialog' | 'paste' | DroppedFiles, homeProvider = store.getState().providerId): Promise<void> {
       const { homeAttachments, choices } = store.getState()
       const view = id === null ? undefined : conversation(id)
       const providerId = view?.detail?.providerId ?? homeProvider
       if ((id !== null && !view?.detail) || picking.has(id)) return
       const { modelId } = id === null ? choices[providerId] ?? emptyChoice : choiceFor(id)
       const acceptsImages = providerOf(providerId).models.find((model) => model.id === modelId)?.acceptsImages ?? true
+      const dropped = typeof from === 'object' ? from : undefined
+      if (dropped && dropped.folders > 0) notify(folderDropHint)
+      if (dropped && dropped.files.length === 0) return
       const started = generation
       picking.add(id)
+      const files = dropped && await readDroppedFiles(dropped, maximumAttachments - (view?.attachments ?? homeAttachments).length)
+      // 读到一半换了账号，上一个人的文件不能交到这个人名下。
+      if (started !== generation) return
       const result = await ask(() => chat.selectAttachments({
-        source,
+        ...(typeof from === 'object' ? { source: 'drop', files } : { source: from }),
         providerId,
         ...(id === null ? {} : { conversationId: id }),
         ...(modelId === null ? {} : { modelId }),
@@ -1797,6 +1808,9 @@ export function createChatSession(options: ChatSessionOptions) {
     openProject(projectId: string) {
       return folders.open(JSON.stringify({ projectId }), () => chat.openProjectFolder({ projectId }), notify, unfinishedMessage)
     },
+
+    /** 只选一个，不替首页选上：分工那一页有自己的输入框。 */
+    chooseFolder: () => pickFolder(() => chat.selectProjectFolder()),
 
     async browseFolder() {
       const folder = await pickFolder(() => chat.selectProjectFolder())

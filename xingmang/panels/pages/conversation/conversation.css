@@ -169,6 +169,7 @@ button.conversation-file:hover { background: var(--fill); }
 /* 输入框 */
 .conversation-composer { position: relative; flex: none; background: var(--card); border-radius: 20px; padding: 13px 10px 10px 18px; box-shadow: 0 0 0 1px var(--line-2), var(--shadow-popover); }
 .conversation-composer:focus-within { outline: 2px solid #4a86d8; outline-offset: 2px; }
+.conversation-composer[data-dropping] { outline: 2px dashed var(--blue); outline-offset: 2px; background: linear-gradient(var(--selected), var(--selected)), var(--card); }
 .conversation-composer button:focus-visible { outline-offset: 1px; }
 .conversation-composer > textarea { display: block; width: 100%; min-height: 34px; max-height: min(190px, 30cqb); padding: 6.5px 8px 5px 0; resize: none; field-sizing: content; font-size: 15px; line-height: 22.5px; scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
 .conversation-composer .composer-attachments { margin: 0 0 8px; padding: 0; }

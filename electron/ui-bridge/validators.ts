@@ -1,3 +1,4 @@
+import { parseDroppedFiles } from '../dropped-files'
 import { isRecord } from '../input-guards'
 import { CHAT_PROJECT_CONVERSATION_FIELDS, isChatProjectDisplayName } from './core/chat-contract'
 import type {
@@ -510,7 +511,7 @@ function validateSelectAttachments(args: readonly unknown[]): ChatSelectAttachme
   if (raw === undefined) return undefined
   const obj = requirePlainObject(
     raw,
-    ['source', 'conversationId', 'providerId', 'modelId', 'existingAttachmentIds', 'allowedKinds', 'items'],
+    ['source', 'conversationId', 'providerId', 'modelId', 'existingAttachmentIds', 'allowedKinds', 'items', 'files'],
     '附件选择参数',
   )
   const source = obj.source === undefined ? undefined : requireEnumValue(obj.source, CHAT_ATTACHMENT_SOURCES, '附件来源')
@@ -531,6 +532,7 @@ function validateSelectAttachments(args: readonly unknown[]): ChatSelectAttachme
       items.push(parseStagedAttachmentDraft(obj.items[index]))
     }
   }
+  const files = obj.files === undefined ? undefined : parseDroppedFiles(obj.files) ?? fail('拖入的文件格式错误')
   return {
     ...(source !== undefined ? { source } : {}),
     ...(conversationId !== undefined ? { conversationId } : {}),
@@ -539,6 +541,7 @@ function validateSelectAttachments(args: readonly unknown[]): ChatSelectAttachme
     ...(existingAttachmentIds !== undefined ? { existingAttachmentIds } : {}),
     ...(allowedKinds !== undefined ? { allowedKinds } : {}),
     ...(items !== undefined ? { items } : {}),
+    ...(files !== undefined ? { files } : {}),
   }
 }
 
