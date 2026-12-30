@@ -51,11 +51,11 @@ export function StorageNotice(props: StorageNoticeProps) {
     // 主程序每次续上登录都从零开始数；文件夹的提示则跟着账号。
     let reported = 0
     let pushed = false
-    let active: { readonly state?: StorageSnapshot['state']; readonly controller: AbortController } | undefined
+    let active: { readonly state?: StorageSnapshot['state']; readonly said: boolean; readonly controller: AbortController } | undefined
     /** 上一件已经过去了，还排在别的按钮后面的也要收走。 */
-    function begin(state?: StorageSnapshot['state']): AbortSignal {
+    function begin(said: boolean, state?: StorageSnapshot['state']): AbortSignal {
       active?.controller.abort()
-      active = { state, controller: new AbortController() }
+      active = { state, said, controller: new AbortController() }
       return active.controller.signal
     }
     function tell(value: StorageSnapshot): void {
@@ -70,13 +70,15 @@ export function StorageNotice(props: StorageNoticeProps) {
         if (recovered <= reported || !message) return
         reported = recovered
         told.current.add(snapshot.state)
-        const signal = begin()
+        const signal = begin(true)
         setFolder(undefined)
         latest.current.showToast({ ...message, signal, onAction() { if (!signal.aborted) latest.current.onRecovered?.() } })
         return
       }
-      if (active?.state === snapshot.state || (reported > 0 && snapshot.state === 'ready')) return
-      const signal = begin(snapshot.state)
+      if (reported > 0 && snapshot.state === 'ready') return
+      // 刚登录时先报一次“在用”，还不知道放在哪儿；随后补上位置的那次才有话要说，不能当成重复的。
+      if (active?.state === snapshot.state && (active.said || !message)) return
+      const signal = begin(message !== null, snapshot.state)
       setFolder(message && !told.current.has(snapshot.state) ? { state: snapshot.state, message, signal } : undefined)
     }
     const unsubscribe = storage.subscribe((event) => {

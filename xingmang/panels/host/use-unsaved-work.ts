@@ -7,6 +7,9 @@ import { pendingBotSave } from './bot-request-draft'
 import type { UiDomainApi } from './bridge'
 import { unsavedWorkOf, type UnsavedWork } from './unsaved-work'
 
+// 几张没存上每次离开画布都重数，旧的数字不排着。
+const backToCanvas = Symbol()
+
 type UnsavedReport = Parameters<CloseWindowDomainService['reportUnsaved']>[0]
 
 interface UnsavedWorkOptions {
@@ -84,7 +87,7 @@ export function useUnsavedWork({ accountScope, closeWindow, chatDraft, atCanvas,
     let current = true
     void work.save().then(() => {
       const count = work.count()
-      if (current && count > 0) latest.current.showToast({ text: describeUnsavedBoards(count), actionLabel: '回到画布', onAction: () => latest.current.onBackToCanvas() })
+      if (current && count > 0) latest.current.showToast({ text: describeUnsavedBoards(count), actionLabel: '回到画布', actionGroup: backToCanvas, onAction: () => latest.current.onBackToCanvas() })
     })
     return () => { current = false }
   }, [work, atCanvas])
