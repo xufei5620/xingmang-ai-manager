@@ -17,7 +17,7 @@ import { settle, useLoaded } from '../use-loaded'
 import { toAvatar } from './avatar-image'
 import { describeLastActive, describeLoginDevice } from './device-name'
 import { SettingsState } from './SettingsState'
-import { useSettingsDraft } from './settings-drafts'
+import { useNicknameInput, useSettingsDraft } from './settings-drafts'
 import { useAvatar } from './use-avatar'
 
 interface LocalAccount {
@@ -71,6 +71,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
   }, [refreshLocal, refreshProfile])
   const { avatar, imageUrl } = useAvatar(domains.avatars)
   const [nameDraft, setNameDraft, , trackRename] = useSettingsDraft('display-name')
+  const nicknameInput = useNicknameInput()
   const [dialog, setDialog] = useState<'avatar' | 'password' | 'reset-code' | 'sign-out'>()
   const checking = useLatestRequest()
   const [signOut, setSignOut] = useState<AccountTasks & { unsavedBoardCount: number }>()
@@ -150,6 +151,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, unsaved
           }
         } : undefined}
         nameDraft={nameDraft}
+        nicknameInput={nicknameInput}
         onNameDraftChange={(draft) => setNameDraft(draft, draft !== undefined && draft !== name ? '昵称' : undefined)}
         onChangeAvatar={() => {
           setPhoto(undefined)

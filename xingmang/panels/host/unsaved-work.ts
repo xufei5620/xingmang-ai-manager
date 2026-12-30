@@ -1,4 +1,4 @@
-import type { PendingSupportDraft } from '../../core/close-window-contract'
+import type { PendingSettingsDraft, PendingSupportDraft } from '../../core/close-window-contract'
 
 /** 一处做好了、还没到硬盘上的东西。 */
 export interface UnsavedSource {
@@ -15,10 +15,14 @@ export interface UnsavedWork extends UnsavedSource {
   setSupportDraft(draft?: PendingSupportDraft): void
   readonly mailDraft: boolean
   trackMailDraft(): () => void
+  readonly settingsDraft?: PendingSettingsDraft
+  trackSettingsDraft(draft: PendingSettingsDraft, resume: () => void): () => void
+  resumeSettingsDraft(): void
 }
 
 function createUnsavedWork(): UnsavedWork {
   let supportDraft: PendingSupportDraft | undefined
+  let settings: { draft: PendingSettingsDraft; resume(): void } | undefined
   const mailDrafts = new Set<symbol>()
   const sources = new Map<UnsavedSource, () => void>()
   const listeners = new Set<() => void>()
@@ -28,6 +32,18 @@ function createUnsavedWork(): UnsavedWork {
   }
 
   return {
+    get settingsDraft() { return settings?.draft },
+    trackSettingsDraft(draft, resume) {
+      const current = { draft, resume }
+      settings = current
+      changed()
+      return () => {
+        if (settings !== current) return
+        settings = undefined
+        changed()
+      }
+    },
+    resumeSettingsDraft() { settings?.resume() },
     get mailDraft() { return mailDrafts.size > 0 },
     trackMailDraft() {
       const token = Symbol()

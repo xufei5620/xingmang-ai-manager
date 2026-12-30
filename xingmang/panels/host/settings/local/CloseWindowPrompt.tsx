@@ -17,7 +17,7 @@ export function CloseWindowPrompt({ service, platform }: CloseWindowPromptProps)
 
   useEffect(() => service.subscribe((event) => {
     if (event.type === 'close-asked') setAsked(event)
-    else setAsked((current) => current?.requestId === event.requestId ? undefined : current)
+    else if (event.type === 'close-withdrawn') setAsked((current) => current?.requestId === event.requestId ? undefined : current)
   }), [service])
 
   const requestId = asked?.requestId
@@ -46,6 +46,7 @@ export function CloseWindowPrompt({ service, platform }: CloseWindowPromptProps)
       quitWarning={asked.quitWarning}
       unsavedBoardCount={asked.unsavedBoardCount}
       supportDraft={asked.supportDraft}
+      settingsDraftWarning={asked.settingsDraftWarning}
       onConfirm={answer}
       onClose={() => answer('cancel', false)}
     />

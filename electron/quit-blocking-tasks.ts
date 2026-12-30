@@ -2,7 +2,7 @@ import { cliCatalog, isProviderId } from './catalog'
 import { externalClientNames, isExternalToolId } from './external-client-contract'
 import type { InstallationQueueSnapshot } from './installation-queue'
 import type { RendererRestartWork } from './ipc-contract'
-import type { PendingSupportDraft } from './ui-bridge/core/close-window-contract'
+import type { PendingSettingsDraft, PendingSupportDraft } from './ui-bridge/core/close-window-contract'
 import { updateInstallLaunchTimeoutCode, type UpdateSnapshot } from './updater'
 import { isUpdateBelowRequiredVersion } from './versions'
 
@@ -114,6 +114,16 @@ export const supportDraftLabels: Readonly<Record<PendingSupportDraft, string>> =
 
 export const mailDraftLabel = '邮件回复或过滤关键词'
 
+export const settingsDraftLabels: Readonly<Record<PendingSettingsDraft, string>> = {
+  nickname: '昵称',
+  instructions: '自定义指令',
+  both: '昵称和自定义指令',
+}
+
+export function describeSettingsDraftLoss(label: string, action: '退出' | '重启'): string {
+  return `${label}还没保存，${action}后会丢失。`
+}
+
 export function describeMailDraftLoss(action: '退出' | '重启'): string {
   return `${mailDraftLabel}还没保存，${action}后会丢失。请先复制回复或添加关键词。`
 }
@@ -122,6 +132,7 @@ function describeUnsaved(work: readonly UnfinishedDomainWork[], action: '退出'
   return work.flatMap(({ label, count, unsaved }) => {
     if (!unsaved || count <= 0) return []
     if (label === mailDraftLabel) return [describeMailDraftLoss(action)]
+    if (Object.values(settingsDraftLabels).includes(label)) return [describeSettingsDraftLoss(label, action)]
     // 客服截图只在内存里，没有“存好”按钮。
     if (Object.values(supportDraftLabels).includes(label)) return [`${label}在${action}后不会保留，请先回到帮助与客服复制。`]
     return [`有 ${count} 个${label}还没存上，${action}后就没了，请先回去存好。`]
@@ -247,7 +258,11 @@ export function buildChatReplyQuitPrompt(running: Iterable<UnfinishedRestartWork
   const notKept = describeNotKept(domainWork, '退出')
   const prompt = mergeQuitPrompt(buildRendererQuitPrompt(running), others, domainWork)
   if (notKept === null) return prompt
-  return prompt ? { ...prompt, message: `${prompt.message}\n${notKept}` } : { message: notKept, buttons: ['取消', '仍然退出'] }
+  const editing = domainWork.some(({ label, count, unsaved }) => unsaved && count > 0 && Object.values(settingsDraftLabels).includes(label))
+  return {
+    message: prompt ? `${prompt.message}\n${notKept}` : notKept,
+    buttons: editing ? ['继续编辑', '仍然退出'] : prompt?.buttons ?? ['取消', '仍然退出'],
+  }
 }
 
 function mergeQuitPrompt(prompt: ChatReplyQuitPrompt | null, others: string, domainWork: readonly UnfinishedDomainWork[]): ChatReplyQuitPrompt | null {

@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import type { WebContents } from 'electron'
 import { attachUiCloseChoice, type UiCloseChoiceRequest } from '../../platform/close-choice-bridge'
-import { describeMailDraftLoss, mailDraftLabel, supportDraftLabels } from '../../quit-blocking-tasks'
+import { describeMailDraftLoss, describeSettingsDraftLoss, mailDraftLabel, settingsDraftLabels, supportDraftLabels } from '../../quit-blocking-tasks'
 import type { UiResult } from '../../ui-bridge/core/common'
-import type { CloseWindowDomainService, PendingSupportDraft, UiCloseWindowErrorCode, UiCloseWindowEvent } from '../../ui-bridge/core/close-window-contract'
+import type { CloseWindowDomainService, PendingSettingsDraft, PendingSupportDraft, UiCloseWindowErrorCode, UiCloseWindowEvent } from '../../ui-bridge/core/close-window-contract'
 import type { WindowCloseChoice } from '../../window-lifecycle'
 import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
@@ -30,6 +30,7 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
   let unsavedBoards = 0
   let supportDraft: PendingSupportDraft | undefined
   let mailDraft = false
+  let settingsDraft: PendingSettingsDraft | undefined
   let watched: WebContents | null = null
 
   /** 界面崩了、重新加载了，那几个画布已经没了，不能再拿它们问客户。 */
@@ -37,18 +38,20 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
     unsavedBoards = 0
     supportDraft = undefined
     mailDraft = false
+    settingsDraft = undefined
     watched?.removeListener('render-process-gone', forgetUnsaved)
     watched?.removeListener('did-navigate', forgetUnsaved)
     watched = null
   }
 
-  function noteUnsaved(boardCount: number, draft?: PendingSupportDraft, mail = false): void {
+  function noteUnsaved(boardCount: number, draft?: PendingSupportDraft, mail = false, settings?: PendingSettingsDraft): void {
     forgetUnsaved()
     unsavedBoards = boardCount
     supportDraft = draft
     mailDraft = mail
+    settingsDraft = settings
     const window = environment.mainWindow()
-    if ((!boardCount && !draft && !mail) || !window || window.isDestroyed()) return
+    if ((!boardCount && !draft && !mail && !settings) || !window || window.isDestroyed()) return
     watched = window.webContents
     watched.on('render-process-gone', forgetUnsaved)
     // 只认整页重新加载。页面里嵌的小窗口加载也会报 did-start-loading，那时画布还在。
@@ -61,7 +64,7 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
 
   function ask({ runningTaskCount, quitWarning }: UiCloseChoiceRequest): Promise<WindowCloseChoice | null> {
     // 主程序传来的是开框时的总数。重问时只更新草稿和画布，不能再从任务里减一遍。
-    const tasks = runningTaskCount - unsavedBoards - (supportDraft ? 1 : 0) - (mailDraft ? 1 : 0)
+    const tasks = runningTaskCount - unsavedBoards - (supportDraft ? 1 : 0) - (mailDraft ? 1 : 0) - (settingsDraft ? 1 : 0)
     return showPrompt(Math.max(0, tasks), quitWarning)
   }
 
@@ -77,6 +80,7 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
       const requestId = randomUUID()
       const warnedDraft = supportDraft
       const warnedMail = mailDraft
+      const warnedSettings = settingsDraft
       const warning = warnedMail ? (quitWarning ?? '') + describeMailDraftLoss('退出') : quitWarning
       // 界面在问的时候崩了、重新加载了，那句话就没人答了，交还给系统询问框。
       const abandon = () => request.settle(null)
@@ -92,7 +96,8 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
           if (!answered) publish({ type: 'close-withdrawn', requestId })
           // 截图可能在客户选退出时才回来。只为还没提醒过的内容重问，新编号让旧框的连点失效。
           const newSupport = supportDraft && supportDraft !== warnedDraft && warnedDraft !== 'both'
-          if (choice?.decision === 'quit' && (newSupport || (mailDraft && !warnedMail))) {
+          const newSettings = settingsDraft && settingsDraft !== warnedSettings && warnedSettings !== 'both'
+          if (choice?.decision === 'quit' && (newSupport || (mailDraft && !warnedMail) || newSettings)) {
             resolve(showPrompt(runningTaskCount, quitWarning))
             return
           }
@@ -103,11 +108,22 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
       contents.on('render-process-gone', abandon)
       contents.on('did-start-loading', abandon)
       pending = request
-      publish({ type: 'close-asked', requestId, runningTaskCount, unsavedBoardCount: unsavedBoards, ...(warning && { quitWarning: warning }), ...(warnedDraft ? { supportDraft: warnedDraft } : {}) })
+      publish({
+        type: 'close-asked', requestId, runningTaskCount, unsavedBoardCount: unsavedBoards,
+        ...(warning && { quitWarning: warning }),
+        ...(warnedDraft && { supportDraft: warnedDraft }),
+        ...(warnedSettings && { settingsDraftWarning: describeSettingsDraftLoss(settingsDraftLabels[warnedSettings], '退出') }),
+      })
     })
   }
 
-  const detach = attachUiCloseChoice({ ask, dismiss: () => pending?.settle({ decision: 'cancel' }) })
+  const detach = attachUiCloseChoice({
+    ask,
+    dismiss: () => pending?.settle({ decision: 'cancel' }),
+    resumeSettingsDraft() {
+      if (settingsDraft) publish({ type: 'resume-settings-draft' })
+    },
+  })
   const abandonPending = () => pending?.settle(null)
   // 已经在退出了，当成客户没选：回 null 的话主进程会再弹一个系统框。
   const cancelPending = () => pending?.settle({ decision: 'cancel' })
@@ -124,8 +140,8 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
         pending.settle({ decision: decisions[choice], remember: remember && choice !== 'cancel' }, true)
         return { ok: true, data: { accepted: true } }
       },
-      async reportUnsaved({ boardCount, supportDraft, mailDraft }) {
-        noteUnsaved(boardCount, supportDraft, mailDraft)
+      async reportUnsaved({ boardCount, supportDraft, mailDraft, settingsDraft }) {
+        noteUnsaved(boardCount, supportDraft, mailDraft, settingsDraft)
         return { ok: true, data: { noted: true } }
       },
       subscribe(listener) {
@@ -141,6 +157,7 @@ export function createCloseWindowRuntime(environment: Pick<UiDomainEnvironment, 
       const work = [{ label: '画布', count: unsavedBoards, mayCost: false, unsaved: true as const }]
       if (supportDraft) work.push({ label: supportDraftLabels[supportDraft], count: 1, mayCost: false, unsaved: true })
       if (mailDraft) work.push({ label: mailDraftLabel, count: 1, mayCost: false, unsaved: true })
+      if (settingsDraft) work.push({ label: settingsDraftLabels[settingsDraft], count: 1, mayCost: false, unsaved: true })
       return work
     },
     prepareToQuit: cancelPending,

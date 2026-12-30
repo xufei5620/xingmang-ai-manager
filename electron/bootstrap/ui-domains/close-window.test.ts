@@ -5,6 +5,7 @@ import { askUiCloseChoice, dismissUiCloseChoice } from '../../platform/close-cho
 import { buildChatReplyQuitPrompt, buildUnfinishedRestartWorkPrompt } from '../../quit-blocking-tasks'
 import { createRendererRelease, rendererReleaseDelayMs, rendererReleaseRecheckMs } from '../../renderer-release'
 import { closeWindowDomain } from '../../ui-bridge/domains/close-window'
+import { createWindowLifecycle } from '../../window-lifecycle'
 import type { UiCloseAskedEvent, UiCloseWindowEvent } from '../../ui-bridge/core/close-window-contract'
 import { closePromptShownBudgetMs, createCloseWindowRuntime } from './close-window'
 
@@ -104,6 +105,87 @@ describe('close window domain', () => {
     active.contents.emit(reason)
     expect(active.runtime.activeWork?.()).toEqual([expect.objectContaining({ count: 0 })])
     expect(active.contents.eventNames()).toEqual([])
+  })
+
+  it.each([['nickname', '昵称'], ['instructions', '自定义指令'], ['both', '昵称和自定义指令']] as const)('names unsaved settings on close and quit without counting %s as a task', async (settingsDraft, label) => {
+    active = fixture()
+    const { runtime, lastAsked, contents } = active
+    const report = { boardCount: 1, mailDraft: true, supportDraft: 'text', settingsDraft } as const
+    await runtime.service.reportUnsaved(report)
+    const work = runtime.activeWork?.()
+    const prompt = buildChatReplyQuitPrompt([], work)
+    expect(prompt?.message).toContain(label)
+    expect(prompt?.buttons).toEqual(['继续编辑', '仍然退出'])
+    expect(buildUnfinishedRestartWorkPrompt([], work)?.detail).toContain(label)
+    const answer = askUiCloseChoice({ runningTaskCount: 5, quitWarning: '安装会中断。' })
+    expect(lastAsked()).toMatchObject({ runningTaskCount: 1, unsavedBoardCount: 1, supportDraft: 'text' })
+    expect(lastAsked().settingsDraftWarning).toContain(label)
+    expect(lastAsked().quitWarning).toContain('邮件')
+    expect(lastAsked().quitWarning).toContain('安装会中断。')
+    await runtime.service.answer({ requestId: lastAsked().requestId, choice: 'background', remember: false })
+    expect(await answer).toMatchObject({ decision: 'hide' })
+    expect(buildChatReplyQuitPrompt([], runtime.activeWork?.())?.message).toContain(label)
+    contents.emit('did-navigate')
+    expect(buildChatReplyQuitPrompt([], runtime.activeWork?.())).toBeNull()
+  })
+
+  it('accepts only the known settings draft flags, never the contents', () => {
+    active = fixture()
+    const parse = closeWindowDomain.methods.reportUnsaved.input
+    if (typeof parse !== 'function') throw new Error('missing validator')
+    for (const settingsDraft of ['nickname', 'instructions', 'both']) {
+      const report = { boardCount: 0, settingsDraft }
+      expect(parse(report)).toEqual(report)
+    }
+    for (const settingsDraft of ['my draft', 1, null, { text: 'private' }, ['nickname']]) {
+      expect(() => parse({ boardCount: 0, settingsDraft })).toThrow()
+    }
+  })
+
+  it('asks again only for a newly affected setting and ignores the previous answer', async () => {
+    active = fixture()
+    const { runtime, lastAsked } = active
+    const name = { boardCount: 0, settingsDraft: 'nickname' } as const
+    await runtime.service.reportUnsaved(name)
+    const answer = askUiCloseChoice({ runningTaskCount: 1 })
+    const first = { requestId: lastAsked().requestId, choice: 'quit', remember: false } as const
+    await runtime.service.reportUnsaved({ ...name, settingsDraft: 'both' })
+    await runtime.service.answer(first)
+    expect(lastAsked().requestId).not.toBe(first.requestId)
+    expect(lastAsked().settingsDraftWarning).toContain('昵称和自定义指令')
+    expect(await runtime.service.answer(first)).toMatchObject({ ok: false })
+    await runtime.service.reportUnsaved(name)
+    await runtime.service.answer({ ...first, requestId: lastAsked().requestId })
+    expect(await answer).toMatchObject({ decision: 'quit' })
+  })
+
+  it('resumes the settings editor on cancelled native quit and window close but never on hide or after saving', async () => {
+    active = fixture()
+    const { runtime, events } = active
+    const draft = { boardCount: 0, settingsDraft: 'instructions' } as const
+    await runtime.service.reportUnsaved(draft)
+    const confirmQuit = vi.fn(async () => 'cancel' as const)
+    let hide = true
+    const lifecycle = createWindowLifecycle({
+      readPreference: () => hide ? 'tray' : 'ask',
+      trayAvailable: () => true,
+      requestCloseDecision: async () => 'cancel',
+      confirmQuit, prepareToQuit: async () => {}, flushWindowState: async () => {},
+      show: vi.fn(), hide: vi.fn(), quit: vi.fn(), onError: vi.fn(),
+    })
+    expect(await lifecycle.requestClose()).toBe('hidden')
+    expect(confirmQuit).not.toHaveBeenCalled()
+    expect(events).toEqual([])
+    expect(await lifecycle.requestQuit()).toBe('cancelled')
+    expect(events.map(({ type }) => type)).toEqual(['resume-settings-draft'])
+    hide = false
+    expect(await lifecycle.requestClose()).toBe('cancelled')
+    expect(events.map(({ type }) => type)).toEqual(['resume-settings-draft', 'resume-settings-draft'])
+    await runtime.service.reportUnsaved({ boardCount: 0 })
+    expect(await lifecycle.requestQuit()).toBe('cancelled')
+    expect(events).toHaveLength(2)
+    expect(buildChatReplyQuitPrompt([], runtime.activeWork?.())).toBeNull()
+    lifecycle.dispose()
   })
 
   it('accepts only a flag for unsaved mail and warns on quit and restart without counting it as a running task', async () => {
