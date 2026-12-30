@@ -10,7 +10,7 @@ const {
   MAX_METADATA_BYTES, assertReleaseManifestPlatform, assertMacosUpdateArchitectureInventory,
   compareReleaseVersions, parseLatestMetadata,
 } = require('./update-release-utils.cjs')
-const { requirePlainVersion } = require('./rollback-release.cjs')
+const { requirePlainVersion, classicReference, publishedRoot } = require('./rollback-release.cjs')
 const { parseCurrentStatus, parseReleaseWithdrawals } = require('./service-status.cjs')
 const { assessPublish } = require('./publish-guard.cjs')
 const { buildReleasePlan } = require('./release-sites.cjs')
@@ -97,13 +97,13 @@ function identity(object, key) {
   return { id: object.id, sha256: sha256(object.body) }
 }
 
-function statusRecord(object, site, io) {
+function statusRecord(object, site, io, reference = identity(object, site)) {
   const status = JSON.parse(object.body)
   check((status.site === undefined || status.site === site) && new Date(status.updatedAt).toISOString() === status.updatedAt,
     site + ' 的状态站点或时间不符')
   parseReleaseWithdrawals(object.body)
   io.verifyStatus(status)
-  return { ...identity(object, site), updatedAt: status.updatedAt }
+  return { ...reference, updatedAt: status.updatedAt }
 }
 
 function checkManifest(io, site, relative, body, version) {
@@ -124,14 +124,47 @@ function backupKey(site, relative, version) {
   return site + '/' + relative.replace(/latest[^/]*$/, 'manifests/' + version + '/$&')
 }
 
+function bucketKey(key) {
+  return key.replace(/^xm\//, 'xingmang-manager/').replace(/^api\//, 'xingmang-manager-api/')
+}
+
+// Only the protected prior record may authorize an already shipped platform.
+// On the second pass the immutable plan itself supplies that decision.
+function carryPlatform({ env, io }, approved, record, slot, relative, current, entry) {
+  const prior = approved ?? JSON.parse(env.ROLLBACK_RECORD || '{}')
+  const root = prior.roots?.[slot]
+  const previous = relative === OFFICIAL ? root?.developerId : root
+  const batch = previous?.carriedFrom ?? prior.releaseBatchId
+  const original = publishedRoot(previous)
+  const key = 'xm/' + relative
+  check(/^desktop-[1-9]\d{0,24}-[1-9]\d{0,9}$/.test(batch) && batch !== record.releaseBatchId
+    && prior.commit === record.commit && prior.badVersion === record.badVersion && prior.target === TARGET
+    && isDeepStrictEqual(previous?.archive, entry.archive) && original?.id === current.id
+    && original.sha256 === entry.before.sha256 && current.id === batch + '-' + sha256(key).slice(0, 32)
+    && YAML.parse(current.body.toString('utf8'), { maxAliasCount: 0 }).releaseBatchId === batch,
+    key + ' 缺少同一提交、同一版本的获批发布记录')
+  checkManifest(io, 'xm', relative, current.body, record.badVersion)
+  entry.carriedFrom = batch
+}
+
 async function plan(args, approved) {
   const { io, env } = args
   const { selected, linux, releaseBatchId, version } = scope(args)
-  const record = { releaseBatchId, badVersion: version, target: TARGET, roots: {}, statuses: {} }
+  check(/^[a-f0-9]{40}$/.test(env.GITHUB_SHA), '缺少发布提交号')
+  const record = { releaseBatchId, commit: env.GITHUB_SHA, badVersion: version, target: TARGET, roots: {}, statuses: {} }
   const snapshot = new Map()
   const changes = []
   const backups = []
   const proofs = approved ? null : JSON.parse(env.ROLLBACK_ARCHIVES || '{}')
+  const legacy = approved ? null : JSON.parse(env.ROLLBACK_LEGACY || '{}')
+  function original(object, key) {
+    if (object.id !== undefined) return identity(object, key)
+    const { id, sha256, evidence } = classicReference(key, object)
+    // The frozen bytes bind all three fields (and VersionId if present) to
+    // this exact key. Publish re-derives the reference and compares the plan.
+    if (!approved) check(isDeepStrictEqual(legacy[bucketKey(key)], evidence), key + ' 与经典版核准记录不符')
+    return { id, sha256 }
+  }
   function capture(key) {
     const object = io.read(key)
     check(object === null || object?.etag && Buffer.isBuffer(object.body), key + ' 缺少条件写入依据')
@@ -153,10 +186,27 @@ async function plan(args, approved) {
     const key = site + '/' + relative
     const current = capture(key)
     const name = path.basename(relative)
-    if (!official) compareLive(current, site === 'api' ? 'excluded-api-before-' + name : 'rollout-live/' + name)
+    compareLive(current, site === 'api' ? 'excluded-api-before-' + name : 'rollout-live/' + relative)
     const old = current && parseLatestMetadata(current.body.toString('utf8'), name)
-    const before = current && { ...identity(current, key), version: old.version }
+    const classic = current && current.id === undefined
+    if (classic) {
+      check(!official && ['0.2.27', TARGET].includes(old.version)
+        && !Object.hasOwn(YAML.parse(current.body.toString('utf8'), { maxAliasCount: 0 }), 'releaseBatchId'),
+        key + ' 不能使用经典版原件记录')
+      if (platform === 'mac' && old.version === '0.2.27') {
+        // v0.2.27 signed the application itself, not its Mac YAML.
+        check(!Object.hasOwn(old, 'xingmangDeveloperIdSha1'), '经典版 Mac 线路不符')
+        assertMacosUpdateArchitectureInventory(old)
+      } else checkManifest(io, site, relative, current.body, old.version)
+    }
+    const before = current && { ...original(current, key), version: old.version }
     const entry = { before }
+    if (classic && old.version === '0.2.27') {
+      const copy = backupKey(site, relative, old.version)
+      const saved = capture(copy)
+      check(saved?.body.equals(current.body), copy + ' 与经典版原件不同')
+      entry.classicBackup = original(saved, copy)
+    }
     if (official) record.roots[slot].developerId = entry
     else record.roots[slot] = entry
     if (linux !== platform.startsWith('linux-')) continue
@@ -168,13 +218,17 @@ async function plan(args, approved) {
     entry.archive = identity(backup, archive)
     const prior = approved?.roots[slot]
     const expected = approved ? (official ? prior.developerId : prior).archive
-      : proofs[archive.replace(/^xm\//, 'xingmang-manager/').replace(/^api\//, 'xingmang-manager-api/')]
+      : proofs[bucketKey(archive)]
     check(isDeepStrictEqual(entry.archive, expected), key + ' 的回退归档未获核准或已改变')
     const target = checkManifest(io, site, relative, backup.body, TARGET)
     if (old?.version === TARGET) check(current.body.equals(backup.body), key + ' 与已冻结的回退档案不同')
     if (!approved) await io.verifyArchive(site, relative, backup.body)
 
     if (!file) {
+      if (site === 'xm' && old?.version === version) {
+        carryPlatform(args, approved, record, slot, relative, current, entry)
+        continue
+      }
       // 整批预检包括没有出包的站点。原件和归档照常冻结，不给未发布的根编造写入记录。
       check(!old || ['0.2.27', TARGET].includes(old.version), key + ' 不是可保持原样的回退基线')
       entry.unchanged = true
@@ -197,23 +251,33 @@ async function plan(args, approved) {
     // 回退端无法区分尚未创建和已发布后丢失，必须拒绝恢复其他已切的根。
     if (official && !current) changes.unshift(item)
     else changes.push(item)
-    if (old && old.version !== TARGET && old.version !== version) {
+    if (entry.classicBackup) {
+      await io.verifyFeed(backupKey(site, relative, old.version), current.body)
+    } else if (old && old.version !== TARGET && old.version !== version) {
       backups.push(change(backupKey(site, relative, requirePlainVersion(old.version, '线上版本')), current.body))
     }
     backups.push(change(backupKey(site, relative, version), body))
   }
 
+  const mac = record.roots['xm/mac']
+  check(mac.carriedFrom === mac.developerId.carriedFrom, '两条 Mac 线路须来自同一获批批次')
   const statusKey = 'xm/' + STATUS
   const previous = capture(statusKey)
   compareLive(previous, 'rollout-current.json')
-  record.previousStatus = previous && { sha256: sha256(previous.body), id: previous.id ?? null }
+  if (previous && previous.id === undefined && !Object.hasOwn(JSON.parse(previous.body), 'releaseBatchId')) {
+    record.previousStatus = statusRecord(previous, 'xm', io, original(previous, statusKey))
+  } else {
+    record.previousStatus = previous && { sha256: sha256(previous.body), id: previous.id ?? null }
+  }
   const status = change(statusKey, local(path.join(env.RUNNER_TEMP, 'rollout-status.json'), 16384))
   check(JSON.parse(status.body).releaseBatchId === releaseBatchId, '状态文件不属于本批')
   check(!parseReleaseWithdrawals(status.body).includes(version), '该版本已撤回')
   record.statuses.xm = statusRecord(status, 'xm', io)
   const other = capture('api/' + STATUS)
   compareLive(other, 'excluded-api-before-' + STATUS)
-  record.statuses.api = statusRecord(other, 'api', io)
+  check(other && (other.id !== undefined || !Object.hasOwn(JSON.parse(other.body), 'releaseBatchId')),
+    '历史站缺少原状态核对依据')
+  record.statuses.api = statusRecord(other, 'api', io, original(other, 'api/' + STATUS))
   return { record, snapshot, changes, backups, status }
 }
 
@@ -252,6 +316,7 @@ async function publish(args) {
   }
 
   // 先留好全部旧版和新版。0.2.28 只能读，绝不把某次取到的根清单补成冻结档案。
+  recheck()
   for (const item of backups) {
     const previous = io.read(item.key)
     if (previous?.body.equals(item.body)) {

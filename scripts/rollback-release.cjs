@@ -203,6 +203,26 @@ function matchesRecord(object, expected) {
   return object && expected && object.id && object.id === expected.id && sha256(object.body) === expected.sha256
 }
 
+// Only a pre-batch original may use this reference. Its namespace is deliberately
+// disjoint from PUT object-id values. Never apply it to a publication or archive.
+function classicReference(key, object) {
+  check(object && object.id === undefined && typeof object.etag === 'string' && object.etag
+    && typeof object.lastModified === 'string' && Number.isFinite(Date.parse(object.lastModified))
+    && (object.versionId === undefined || typeof object.versionId === 'string' && object.versionId),
+    key + ' 缺少经典版原件的核对依据')
+  const digest = sha256(object.body)
+  const evidence = { etag: object.etag, lastModified: object.lastModified, sha256: digest }
+  if (object.versionId !== undefined) evidence.versionId = object.versionId
+  return { id: 'classic:' + sha256(JSON.stringify([key, evidence])), sha256: digest, evidence }
+}
+
+function matchesOriginal(key, object, expected) {
+  if (typeof expected?.id !== 'string' || !expected.id.startsWith('classic:')) return matchesRecord(object, expected)
+  if (!object || object.id !== undefined) return false
+  const actual = classicReference(key, object)
+  return actual.id === expected.id && actual.sha256 === expected.sha256
+}
+
 // service-status 写入的是 UTC 毫秒时间。不能让 Date.parse 自动纠正的日期参与新旧比较。
 function statusTime(value) {
   const time = typeof value === 'string' ? Date.parse(value) : NaN
@@ -294,12 +314,28 @@ function prepareLegacyStatus(current, withdrawn, alreadySigned, destination) {
   return { ...(next ?? current), updatedAt: new Date().toISOString() }
 }
 
-function checkRootRecord(entry, key) {
+// 补发没有写入先发平台。它的原件、回退回执和可选的正式签名摘要都沿用切换前的那一份。
+function publishedRoot(entry) {
+  return entry?.carriedFrom ? entry.before : entry?.published
+}
+
+function checkRootRecord(entry, key, record) {
   const recorded = (object) => typeof object?.id === 'string' && object.id.length > 0
     && typeof object.sha256 === 'string' && /^[a-f0-9]{64}$/.test(object.sha256)
   // The first Developer ID release can start with only a recovery archive.
   // A published root must still be present even when its prior state was absent.
   const firstOfficial = key === 'xm/' + DEVELOPER_MAC && entry?.before === null
+  if (entry?.carriedFrom !== undefined) {
+    check(['xm/latest.yml', 'xm/latest-mac.yml', 'xm/' + DEVELOPER_MAC].includes(key)
+      && /^desktop-[1-9]\d{0,24}-[1-9]\d{0,9}$/.test(entry.carriedFrom)
+      && entry.carriedFrom !== record.releaseBatchId && /^[a-f0-9]{40}$/.test(record.commit)
+      && pairedMacBatch(record.badVersion) && record.target === '0.2.28'
+      && recorded(entry.before) && entry.before.version === record.badVersion && recorded(entry.archive)
+      && entry.before.id === entry.carriedFrom + '-' + sha256(key).slice(0, 32)
+      && !Object.hasOwn(entry, 'published') && !Object.hasOwn(entry, 'unchanged'),
+      key + ' 补发前的批次记录不完整')
+    return
+  }
   check((firstOfficial || recorded(entry?.before) && PLAIN_VERSION.test(entry.before.version))
     && recorded(entry.archive) && (entry.unchanged === true
       ? !Object.hasOwn(entry, 'published')
@@ -309,13 +345,14 @@ function checkRootRecord(entry, key) {
 
 function classifyRoot(current, entry, record, key, version) {
   const { target, badVersion, releaseBatchId } = record
-  if (matchesRecord(current, entry.before) && version === entry.before.version
+  if (matchesOriginal(key, current, entry.before) && version === entry.before.version
     && (version === target || (target === '0.2.28' ? version === '0.2.27' : compareReleaseVersions(version, target) < 0))) return 'before'
+  const published = publishedRoot(entry)
   if (version === target && sha256(current.body) === entry.archive.sha256
-    && current.id === receipt(releaseBatchId, key, entry.published, current.body)) return 'restored'
+    && current.id === receipt(releaseBatchId, key, published, current.body)) return 'restored'
   // 批号必须在原始字节里，不能只放在能单独改的元数据里。这样换批必换条件写的 ETag。
-  check(version === badVersion && matchesRecord(current, entry.published)
-    && require('yaml').parse(current.body.toString('utf8'), { maxAliasCount: 0 }).releaseBatchId === releaseBatchId,
+  check(version === badVersion && matchesRecord(current, published)
+    && require('yaml').parse(current.body.toString('utf8'), { maxAliasCount: 0 }).releaseBatchId === (entry.carriedFrom ?? releaseBatchId),
     key + ' 版本、摘要、批次或对象身份不符')
   return 'published'
 }
@@ -333,9 +370,10 @@ async function rollbackBatch({ record, scope, io, approvals = {} }) {
   const changes = []
   const feeds = new Set()
   const audit = (data) => io.log?.({ releaseBatchId, target, badVersion, ...data })
-  async function capture(key, optional = false) {
+  async function capture(key, optional = false, before) {
     const object = await io.read(key)
-    check(optional && object === null || object?.id && object.etag && Buffer.isBuffer(object.body), key + ' 读取失败或缺少对象身份')
+    check(optional && object === null || object?.etag && Buffer.isBuffer(object.body)
+      && (object.id || matchesOriginal(key, object, before)), key + ' 读取失败或缺少对象身份')
     snapshot.set(key, object)
     return object
   }
@@ -351,11 +389,11 @@ async function rollbackBatch({ record, scope, io, approvals = {} }) {
     const relative = prefix + name
     const key = site + '/' + relative
     const outside = !batch.includes(slot)
-    if (!outside) checkRootRecord(entry, key)
+    if (!outside) checkRootRecord(entry, key, record)
     const unchanged = entry?.unchanged === true
-    const current = await capture(key, (outside || unchanged) && entry?.before === null)
+    const current = await capture(key, (outside || unchanged) && entry?.before === null, entry?.before)
     if (outside) {
-      check(current === null ? entry.before === null : matchesRecord(current, entry?.before), key + ' 批外对照不符')
+      check(current === null ? entry.before === null : matchesOriginal(key, current, entry?.before), key + ' 批外对照不符')
       audit({ key, state: 'outside', id: current?.id, sha256: current && sha256(current.body) })
       continue
     }
@@ -363,11 +401,12 @@ async function rollbackBatch({ record, scope, io, approvals = {} }) {
     // 两条 Mac 线路均未发布，正式线路可仍不存在，回退归档依然必须核对。
     if (prefix === DEVELOPER_DIR) {
       check(unchanged === (record.roots['xm/mac'].unchanged === true), '两条 Mac 线路的发布范围不一致')
+      check(entry.carriedFrom === record.roots['xm/mac'].carriedFrom, '两条 Mac 线路的原批次不一致')
     }
     const live = current && parseLatestMetadata(current.body.toString('utf8'), name)
     if (unchanged) {
       check(pairedMacBatch(badVersion) && target === '0.2.28', key + ' 不支持未发布标记')
-      const same = current === null ? entry.before === null : matchesRecord(current, entry.before)
+      const same = current === null ? entry.before === null : matchesOriginal(key, current, entry.before)
         && live.version === entry.before.version && (live.version === target || live.version === '0.2.27')
       check(same, key + ' 未发布的清单与冻结记录不符')
     }
@@ -407,7 +446,7 @@ async function rollbackBatch({ record, scope, io, approvals = {} }) {
     // A newer approval supersedes the frozen bytes and any earlier rollback receipts.
     const original = approval ? { id: baseline.id, sha256: approval } : baseline
     const prior = current.id === receipt(releaseBatchId, key, original, current.body)
-    const updated = !prior && (Boolean(approval) || !matchesRecord(current, baseline))
+    const updated = !prior && (Boolean(approval) || !matchesOriginal(key, current, baseline))
     if (updated) {
       check(current.id === undefined && approval && approval === statusApproval(record, site, current.body, status)
         && statusTime(status.updatedAt) <= Date.now(), key + ' 无法核对本站本批最新获批状态，停止回退')
@@ -454,7 +493,7 @@ async function rollbackBatch({ record, scope, io, approvals = {} }) {
     check(change.body.length <= 16384, '签名状态超过客户端上限')
   }
   for (const plan of plans.filter((p) => p.selected && p.state === 'published')) {
-    changes.push({ key: plan.key, body: plan.backup.body, original: plan.entry.published })
+    changes.push({ key: plan.key, body: plan.backup.body, original: publishedRoot(plan.entry) })
   }
   for (const { key, body, original } of changes) {
     await recheck()
@@ -495,7 +534,8 @@ function dispatch(env) {
 // 1.0 起 roots['xm/mac'].developerId 同结构，单独记录正式签名线路，不增加可选平台。
 // 整批预检中未出包的项写 unchanged: true，保留 before、archive，禁止带 published 或改写。
 // 批外只提供 before（确认不存在时为 null）；statuses[站] = { id, sha256, updatedAt }。id 是同一次
-// PUT 附带的唯一 object-id。批内新清单及状态的正文也要有 releaseBatchId，禁止相同字节跨批复用。
+// PUT 附带的唯一 object-id。补发时先发平台用 carriedFrom 记录获批原批号，只保留 before 和 archive。
+// 经典版切换前的只读对照可用 classicReference。批内新清单及状态的正文也要有 releaseBatchId。
 function approvedRecord(env, request) {
   check(request.mode === 'batch' && env.ROLLBACK_RECORD, '没有受信发布记录，停止回退')
   check(sha256(env.ROLLBACK_RECORD) === env.RECORD_SHA256?.trim().toLowerCase(), '获批发布记录摘要缺失或不符，停止回退')
@@ -509,7 +549,7 @@ function approvedRecord(env, request) {
     ['XM_MAC_SHA256', mac?.archive],
     ['API_MAC_SHA256', record.roots?.['api/mac']?.archive],
     ['XM_DEVELOPER_ID_SHA256', paired && mac?.developerId?.archive],
-    ['XM_LIVE_DEVELOPER_ID_SHA256', paired && mac?.developerId?.published],
+    ['XM_LIVE_DEVELOPER_ID_SHA256', paired && publishedRoot(mac?.developerId)],
   ]) {
     const digest = env[field]?.trim()
     if (!digest) continue
@@ -554,7 +594,12 @@ function createOrigin(env, run = require('node:child_process').spawnSync) {
       if (!meta) return null
       const body = fs.readFileSync(file)
       check(body.length > 0 && body.length <= limit && body.length === meta.ContentLength && meta.ETag, key + ' 缺少内容或条件写入依据')
-      return { id: meta.Metadata?.['object-id'], etag: meta.ETag, body }
+      const object = { id: meta.Metadata?.['object-id'], etag: meta.ETag, body }
+      if (object.id === undefined) {
+        if (meta.LastModified) object.lastModified = meta.LastModified
+        if (meta.VersionId) object.versionId = meta.VersionId
+      }
+      return object
     },
     write(key, body, id, previous) {
       check(previous?.etag, key + ' 缺少条件写入依据')
@@ -730,4 +775,5 @@ if (require.main === module) {
 module.exports = {
   RollbackInputError, checkMacArchive, inspectBackup, macMode, manifestVersion, planPlatform, requirePlainVersion, verifyBackup,
   resolveScope, dispatch, approvedRecord, rollbackBatch, createOrigin, verifyFeedBytes, prepareLegacyStatus,
+  classicReference, publishedRoot,
 }

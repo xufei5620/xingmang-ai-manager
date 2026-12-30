@@ -1920,8 +1920,14 @@ jobs:
             current="$RUNNER_TEMP/rollout-current$suffix.json"
             output="$RUNNER_TEMP/rollout-status$suffix.json"
             mkdir -p "$live"
-            for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
-              code=$(curl --silent --show-error --max-time 60 --output "$live/$manifest" \
+            # 正式线路可能是中断前唯一已经切换的一份。404 也保留已查过的目录。
+            manifests=(latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml)
+            if [[ "$PACKAGE_VERSION" != 0.* && "$site" = xm ]]; then
+              mkdir -p "$live/developer-id"
+              manifests+=(developer-id/latest-mac.yml)
+            fi
+            for manifest in "${manifests[@]}"; do
+              code=$(curl --silent --show-error --proto '=https' --max-time 60 --max-filesize 1048576 --output "$live/$manifest" \
                 --write-out '%{http_code}' "$base/$manifest")
               case "$code" in
                 200) ;;
@@ -2027,6 +2033,8 @@ jobs:
           XM_MAC_SHA256: ${{ steps.mac-verified.outputs.xm_mac_sha256 }}
           XM_DEVELOPER_ID_SHA256: ${{ steps.mac-verified.outputs.xm_developer_id_sha256 }}
           ROLLBACK_ARCHIVES: ${{ vars.ROLLBACK_ARCHIVES }}
+          ROLLBACK_RECORD: ${{ vars.ROLLBACK_RECORD }}
+          ROLLBACK_LEGACY: ${{ vars.ROLLBACK_LEGACY }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}

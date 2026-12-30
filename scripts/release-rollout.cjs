@@ -17,12 +17,15 @@ const fs = require('node:fs')
 const path = require('node:path')
 // update-release-utils.cjs 顶层不引第三方包（yaml 到 parseLatestMetadata 真用时才加载），release-tag 作业只跑
 // describe、不装依赖也能 require 这个脚本。
-const { UPDATE_MANIFEST_NAMES, compareReleaseVersions, parseLatestMetadata } = require('./update-release-utils.cjs')
+const {
+  MAX_METADATA_BYTES, UPDATE_MANIFEST_NAMES, assertMacosUpdateArchitectureInventory, compareReleaseVersions, parseLatestMetadata,
+} = require('./update-release-utils.cjs')
 const { StatusInputError, applyStatusChanges, describeStatus, parseCurrentStatus, validReleasePlatforms } = require('./service-status.cjs')
 const { inspectStatusSignature } = require('./service-status-signature.cjs')
 const { readPinnedPublicKeys } = require('./update-manifest-signature.cjs')
 
 const PLAIN_VERSION = /^\d{1,5}\.\d{1,5}\.\d{1,5}$/
+const DEVELOPER_ID_MANIFEST = 'developer-id/latest-mac.yml'
 // 每份清单是哪个平台的，写法与 service-status.cjs 的平台表一致（只对这几种安装包分批时用）。
 const MANIFEST_PLATFORMS = {
   'latest.yml': 'windows',
@@ -83,13 +86,29 @@ function describeRolloutChoice(version, percent) {
   return { lines, warning }
 }
 
-function readLiveVersions(directory) {
+function readLiveVersions(directory, batch) {
   const live = new Map()
+  // 工作流核过正式线路后才会留下这个目录。首次发版读到 404 可以没有文件，不能把漏查当 404。
+  if (batch && (!directory || !fs.lstatSync(path.join(directory, 'developer-id'), { throwIfNoEntry: false })?.isDirectory())) {
+    throw new RolloutInputError('没有核对 Mac 正式线路的线上清单，算不清分批放量')
+  }
   if (!directory) return live
-  for (const name of UPDATE_MANIFEST_NAMES) {
-    const file = path.join(directory, name)
-    if (!fs.existsSync(file)) continue
-    live.set(name, String(parseLatestMetadata(fs.readFileSync(file, 'utf8'), name).version).trim().replace(/^v/i, ''))
+  for (const relative of batch ? [...UPDATE_MANIFEST_NAMES, DEVELOPER_ID_MANIFEST] : UPDATE_MANIFEST_NAMES) {
+    const file = path.join(directory, relative)
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false })
+    if (!stat) continue
+    if (batch && (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_METADATA_BYTES)) {
+      throw new RolloutInputError(`${relative} 不是有效的线上清单，算不清分批放量`)
+    }
+    const name = path.basename(relative)
+    const metadata = parseLatestMetadata(fs.readFileSync(file, 'utf8'), name)
+    if (batch && name === 'latest-mac.yml') {
+      if (Object.hasOwn(metadata, 'xingmangDeveloperIdSha1') !== (relative === DEVELOPER_ID_MANIFEST)) {
+        throw new RolloutInputError(`${relative} 与 Mac 签名线路不符，算不清分批放量`)
+      }
+      assertMacosUpdateArchitectureInventory(metadata)
+    }
+    live.set(relative, metadata.version)
   }
   return live
 }
@@ -118,7 +137,8 @@ function sameVersion(left, right) {
  * 算这次发布要把状态文件里的分批放量改成什么，返回 { input, message }。input 是交给 service-status.cjs
  * 的「分批放量」写法（「0.2.23 20」「none」「0.2.23 20@linux」），null 表示状态文件不用动。
  *
- * - 这次要发的清单线上全都已经是这个版本：同一次发布被重跑（Re-run failed jobs）。放量照线上不动：
+ * - 这次要发的清单线上全都已经是这个版本，或 1.0 起这批包含 Mac、已有一条 Mac 线路切换：
+ *   同一次发布被重跑（Re-run failed jobs）。放量照线上不动：
  *   这期间可能已经有人填过 0 停住，重跑一次收尾不能又把它放回两成。
  * - 这个版本哪个平台都还没发出去：照这次选的写。线上要是已经有这一版的放量（以前的做法是发布之前先跑
  *   service-status，或者上一次触发写了、没发出去就取消了），也换成这次选的：批的人看着这次的选项批的。
@@ -136,10 +156,16 @@ function planReleaseRollout({ version, percent, current = {}, publishing, live }
   const existing = rolloutOf(current)
   const existingForTarget = existing && sameVersion(existing.version, target) ? existing : null
   const currentLine = describeStatus(current).find((line) => line.startsWith('分批放量'))
+  // 两条 Mac 线路共用一次放量。首次切正式线路可能早于 Windows 和普通版，
+  // 重跑不能把剩下的清单当成补发，连后来收窄到某个架构的范围也要原样保留。
+  const macShipped = !target.startsWith('0.') && (isLive('latest-mac.yml') || isLive(DEVELOPER_ID_MANIFEST))
+  if (macShipped && publishing.includes('latest-mac.yml')) {
+    return { input: null, message: `已有 Mac 线路发出 ${target}（同一次发布重跑），分批放量照线上不动。现在线上的${currentLine}` }
+  }
   if (publishing.every(isLive)) {
     return { input: null, message: `这次要发的清单线上已经都是 ${target}（同一次发布重跑），分批放量照线上不动。现在线上的${currentLine}` }
   }
-  if (!UPDATE_MANIFEST_NAMES.some(isLive)) {
+  if (!macShipped && !UPDATE_MANIFEST_NAMES.some(isLive)) {
     if (percent < 100) return { input: `${target} ${percent}`, message: `分批放量写成「${target} ${percent}」：${describePercent(percent)}` }
     if (!existing) return { input: null, message: '这次选了全部放开，线上本来就没有分批放量，状态文件不用改' }
     return { input: 'none', message: `这次选了全部放开，清掉线上原来的${currentLine}` }
@@ -225,7 +251,7 @@ function main(argv) {
       percent: parseRolloutChoice(options.rollout),
       current,
       publishing: publishingManifests(options.artifacts),
-      live: readLiveVersions(options.live),
+      live: readLiveVersions(options.live, !plainVersion(options.version).startsWith('0.')),
     })
     const resign = currentText !== null && plan.input === null ? describeResign(current, readPinnedPublicKeys()) : null
     const seeded = seedText === null ? null : '线上还没有状态文件，照星芒站线上那份整份抄过来（维护提示、远程开关、分组对照、型号表、撤回名单、最低版本都跟它一样），再在上面写分批放量。'
