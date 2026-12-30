@@ -2,7 +2,7 @@ import { randomInt } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { assertNoReparseComponents, renameWithTransientRetry } from '../safe-local-data'
-import { inspectFile, isRealFolder, sameIdentity, type FileIdentity } from './tidy-folder'
+import { inspectFile, isPlainFileName, isRealFolder, sameIdentity, type FileIdentity } from './tidy-folder'
 
 /** 一个文件从哪到哪。整份写盘以后才开始搬，断电以后照着核对每个文件现在在哪。 */
 export interface FileMove {
@@ -58,10 +58,12 @@ export function locateMove(journal: MoveJournal, move: FileMove): MovePlace {
   return home || (move.reserved && target) ? 'changed' : 'missing'
 }
 
-function numberedName(name: string, count: number): string {
+function numberedName(name: string, count: number): string | null {
   if (count === 0) return name
   const extension = path.extname(name)
-  return `${name.slice(0, name.length - extension.length)} (${count + 1})${extension}`
+  const candidate = `${name.slice(0, name.length - extension.length)} (${count + 1})${extension}`
+  // 编号只会越来越长。预留和搬动时都要在改清单前检查，否则连已搬文件的还原记录也存不下。
+  return isPlainFileName(candidate) ? candidate : null
 }
 
 function describeFailure(error: unknown): string {
@@ -134,6 +136,7 @@ function reserveNames(journal: MoveJournal): MoveJournal {
       if (move.reserved || locateMove(journal, move) !== 'home') return move
       for (let count = 0; count < maximumRenames; count += 1) {
         const targetName = numberedName(move.name, count)
+        if (targetName === null) break
         if (!fs.existsSync(path.join(journal.root, move.folderName, targetName))) return { ...move, targetName, reserved: true }
       }
       return move
@@ -218,9 +221,13 @@ export async function runMoves(start: MoveJournal, { signal, save, onProgress }:
         await recordChange()
       }
       removeStaleClaim(targetPath(journal, journal.moves[index]!), journal.claimMark)
-      let result: 'done' | 'occupied' | 'changed' = 'occupied'
+      let result: 'done' | 'occupied' | 'changed' | 'too-long' = 'occupied'
       for (let count = 0; result === 'occupied' && count < maximumRenames; count += 1) {
         const targetName = numberedName(name, count)
+        if (targetName === null) {
+          result = 'too-long'
+          break
+        }
         const target = path.join(folder.path, targetName)
         // 先跳过明摆着有人占的，免得为每个编号都写一次盘。
         if (fs.existsSync(target)) continue
@@ -232,6 +239,7 @@ export async function runMoves(start: MoveJournal, { signal, save, onProgress }:
         result = await claimAndRename(homePath(journal, original), target, original.identity, journal.claimMark)
       }
       if (result === 'occupied') fail(`“${original.folderName}”中已有同名文件`)
+      if (result === 'too-long') fail('重名后加编号会使文件名过长，已留在原处')
       if (result === 'changed') fail('文件有变动')
     } catch (error) {
       fail(describeFailure(error))

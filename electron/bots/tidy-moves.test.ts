@@ -78,6 +78,22 @@ describe('tidy moves', () => {
     expect(tree()).toEqual({ 'a.pdf': 'new', '合同/a.pdf': 'old' })
   })
 
+  it('keeps an oversized numbered name out of every saved journal and moves the next file', async () => {
+    const name = `${'a'.repeat(248)}.txt`
+    write(name, 'new')
+    write(`合同/${name}`, 'old')
+    write('next.txt')
+    const before = tree()
+    const { journal, saved, problems } = await run(plan({ [name]: '合同', 'next.txt': '合同' }))
+    for (const record of [...saved, journal]) {
+      expect(record.moves[0]).toMatchObject({ targetName: name, reserved: false })
+    }
+    expect(problems).toEqual([{ fileId: 'file-0', name, reason: '重名后加编号会使文件名过长，已留在原处' }])
+    expect(tree()).toEqual({ [name]: 'new', [`合同/${name}`]: 'old', '合同/next.txt': 'next.txt' })
+    expect(await restore(journal)).toEqual({ problems: [], restoredCount: 1 })
+    expect(tree()).toEqual(before)
+  })
+
   it('leaves files that changed after the plan was made', async () => {
     write('a.txt')
     const journal = plan({ 'a.txt': '文档' })

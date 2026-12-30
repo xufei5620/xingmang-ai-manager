@@ -127,6 +127,29 @@ describe('tidy records on a full disk', () => {
     expect(kit.requests).toHaveLength(1)
   })
 
+  it('only saves the skipped file on retry even if a shorter numbered name is now free', async () => {
+    let full = true
+    await failWritesWhen(({ tidy }) => full && tidy?.phase === 'moved')
+    const name = 'x'.repeat(251)
+    kit.write(name, 'original')
+    const folder = path.join(kit.downloads, '合同')
+    fs.mkdirSync(folder)
+    kit.write(path.join('合同', name), 'existing')
+    for (let i = 2; i <= 9; i += 1) kit.write(path.join('合同', `${name} (${i})`), 'existing')
+    sortInto('合同')
+    const waiting = await confirm(await planned())
+    const { companionId } = waiting
+    const { planId, revision } = planOf(waiting)
+    expect(planOf(waiting).phase).toBe('save-pending')
+    full = false
+    fs.renameSync(path.join(folder, `${name} (2)`), path.join(folder, 'other'))
+    const saved = unwrap(await service.continueTidyPlan({ companionId, planId, saveRevision: revision }))
+    expect(planOf(saved).notMoved).toMatchObject([{ name, reason: expect.stringContaining('文件名过长') }])
+    expect(fs.readFileSync(path.join(kit.downloads, name), 'utf8')).toBe('original')
+    expect(fs.existsSync(path.join(folder, `${name} (2)`))).toBe(false)
+    expect(kit.requests).toHaveLength(1)
+  })
+
   it('retains the exact partial move and new folders when two save clicks race', async () => {
     let disk: 'ready' | 'full' | 'cleared' = 'ready'
     await failWritesWhen(({ tidy }) => {
@@ -271,6 +294,40 @@ describe('moves that were not restored', () => {
 })
 
 describe('names and accounts', () => {
+  it('allows immediate undo when the first move takes the last usable numbered name', async () => {
+    const stem = 'a'.repeat(247)
+    const first = `${stem}.txt`
+    const second = `${stem} (2).txt`
+    kit.write(first, 'first')
+    kit.write(second, 'second')
+    const newer = new Date('2026-12-02T00:00:00Z')
+    fs.utimesSync(path.join(kit.downloads, first), newer, newer)
+    const folder = path.join(kit.downloads, '合同')
+    fs.mkdirSync(folder)
+    kit.write(path.join('合同', first), 'existing')
+    kit.answer = async (request) => {
+      await request.onHandedOver({ group: 'g', model: 'm' })
+      return JSON.stringify({ folders: [{ name: '合同', files: [1, 2] }] })
+    }
+
+    const moved = await confirm(await planned())
+    expect(moved).toMatchObject({
+      statusLabel: '整理未完成',
+      result: { phase: 'moved', notMoved: [{ name: second, reason: '重名后加编号会使文件名过长，已留在原处' }] },
+    })
+    expect(fs.readFileSync(path.join(folder, second), 'utf8')).toBe('first')
+    expect(fs.readFileSync(path.join(kit.downloads, second), 'utf8')).toBe('second')
+    const { companionId } = moved
+    unwrap(await service.restoreTidyPlan({ companionId, planId: planOf(moved).planId }))
+    const restored = await until(read(companionId), ({ state }) => state === 'idle')
+    expect(restored.statusLabel).toBe('已还原 1 个文件')
+    expect(fs.readdirSync(folder)).toEqual([first])
+    expect(fs.readFileSync(path.join(folder, first), 'utf8')).toBe('existing')
+    expect(fs.readFileSync(path.join(kit.downloads, first), 'utf8')).toBe('first')
+    expect(fs.readFileSync(path.join(kit.downloads, second), 'utf8')).toBe('second')
+    expect(kit.requests).toHaveLength(1)
+  })
+
   it.runIf(process.platform !== 'win32')('skips a file whose name contains a backslash and tidies the rest', async () => {
     kit.write('a.pdf')
     kit.write('旧\\资料.txt')
