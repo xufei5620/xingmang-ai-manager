@@ -6,9 +6,10 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { switchAccountSource } from '../account-source-switch'
 import type { AccountToolSetup, ToolSetupState } from '../account-tool-setup-service'
 import { createAccountWorkGate } from '../account-work-gate'
-import type { ActiveProviderId } from '../catalog'
+import { providerBaseUrls, type ActiveProviderId } from '../catalog'
 import { macosFolderAccessHintLines } from '../cli-exit-hint'
-import { providerRoots, removeTemporaryHomes, temporaryHome } from '../config-files.test-support'
+import { inspectProviderConfig, saveProviderConfig, switchProviderToOfficialAccount, toNativeConfigSummary } from '../config-files'
+import { chatGptTokens, providerRoots, removeTemporaryHomes, temporaryHome, testModels } from '../config-files.test-support'
 import { createConfigReadCache } from '../config-read-cache'
 import { classifyConnectionResponse } from '../connection-check'
 import { fixture as externalFixture, removeTemporaryDirectories, selectedKey, selectedModel } from '../external-client-service.test-support'
@@ -47,6 +48,7 @@ type Handler = (args: readonly unknown[], target: RendererMessageTarget) => unkn
 
 function createFixture(overrides: Record<string, Handler> = {}, window: RendererMessageTarget | null = { isDestroyed: () => false, send: vi.fn() }, extra: Partial<Parameters<typeof createAgentsService>[0]> = {}, launchProject?: HostOperations['launchProject']) {
   const installed = new Set<string>(['claude'])
+  const officialProviders: string[] = []
   const cliInstalled = vi.fn(async (provider: ActiveProviderId) => installed.has(provider))
   const scan = vi.fn(async () => ({ clis: Object.fromEntries(['codex', 'claude', 'grok', 'gemini'].map((id) => [id, cli(installed.has(id))])), desktopApps: { codex: cli(installed.has('codex-desktop')) } }) as never)
   let toolsChanged = () => {}
@@ -95,7 +97,7 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
     system: {
       scan, cliInstalled,
       subscribeToolsChanged(listener) { toolsChanged = listener; return () => { toolsChanged = () => {} } },
-      officialProviders: () => [],
+      officialProviders: () => officialProviders,
       harness: { inspect: async () => ({ installedVersion: null, nodeVersion: null, ready: false }), install: installHarness },
       toolSetup: { whenReady, retry, confirmReplacement, states: () => setupStates },
     },
@@ -121,7 +123,7 @@ function createFixture(overrides: Record<string, Handler> = {}, window: Renderer
     await vi.waitFor(async () => expect(await statusOf('claude')).toMatchObject({ kind: 'installed' }))
     await vi.waitFor(() => expect(run.mock.calls.map(([channel]) => channel)).toContain('config:get'))
   }
-  return { service, runtimeLog, run, events, notices, statusOf, ready, whenReady, retry, confirmReplacement, setupStates, confirmExpiredKey, assertInstallAccount, installHarness, installed, config, scan, cliInstalled, toolsChanged: () => toolsChanged(), switchUser() { revision += 1; userId += 1; service.accountChanged(true) } }
+  return { service, runtimeLog, run, events, notices, statusOf, ready, whenReady, retry, confirmReplacement, setupStates, confirmExpiredKey, assertInstallAccount, installHarness, installed, officialProviders, config, scan, cliInstalled, toolsChanged: () => toolsChanged(), switchUser() { revision += 1; userId += 1; service.accountChanged(true) } }
 }
 
 function createCheckedInstallFixture(reads: Pick<InstallAccountCheckDependencies, 'readBalance' | 'readSubscription'>) {
@@ -1889,22 +1891,65 @@ describe('agents service', () => {
     expect(advice).toBe('打开这个工具。')
   })
 
+  // 变更记录会真的原子落盘。等服务的完成事件，不用轮询猜写完了没有。
+  function nextNotice(app: ReturnType<typeof createFixture>): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const unsubscribe = app.service.subscribe((event) => {
+        if (event.type !== 'notice') return
+        unsubscribe()
+        resolve()
+      })
+    })
+  }
+
+  it.each([
+    ['codex', 'chatgpt'],
+    ['codex-desktop', 'apikey'],
+  ] as const)('lets %s switch back to official once with %s on a relay and refreshes both tools from disk', async (toolId, mode) => {
+    const roots = providerRoots(fs.realpathSync(temporaryHome()))
+    onTestFinished(removeTemporaryHomes)
+    saveProviderConfig('codex', 'test-only', testModels.codex, 'reset', roots, {}, providerBaseUrls)
+    if (mode === 'chatgpt') {
+      // 在终端重新登录只改了登录文件，地址还留在原处。
+      fs.writeFileSync(path.join(roots.codexHome, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', tokens: chatGptTokens() }))
+    }
+    const read = () => toNativeConfigSummary(inspectProviderConfig('codex', roots))
+    const switchSource = vi.fn(() => {
+      switchProviderToOfficialAccount('codex', roots)
+      return { message: '已切回官方账号' }
+    })
+    const app = createFixture({
+      'config:get': () => ({ providers: { codex: read() } }),
+      'config:switch-account-source': switchSource,
+    })
+    app.installed.add('codex')
+    app.installed.add('codex-desktop')
+    if (mode === 'apikey') app.officialProviders.push('codex')
+    await app.ready()
+    const before = read()
+    expect(before).toMatchObject({ codexAuthMode: mode, hasApiKey: mode === 'apikey', matchesRelay: mode === 'apikey' })
+    expect(before.actualBaseUrl).toBe(providerBaseUrls.codex)
+    const done = nextNotice(app)
+    expect(await app.service.setSource({ toolId, source: 'official' })).toEqual({ ok: true, data: { accepted: true } })
+    await done
+    expect(app.notices()).toEqual(['已切回官方账号'])
+    expect(app.run).toHaveBeenCalledWith('config:switch-account-source', ['codex', 'official'], expect.anything())
+    const after = read()
+    expect(after).toMatchObject({ actualBaseUrl: '', hasApiKey: false })
+    if (mode === 'chatgpt') expect(after.codexAuthMode).toBe('chatgpt')
+    const snapshot = await app.service.getSnapshot()
+    for (const id of ['codex', 'codex-desktop'] as const) {
+      expect(snapshot.ok && snapshot.data.tools.find((tool) => tool.id === id)?.source).toBe('official')
+      expect(await app.service.setSource({ toolId: id, source: 'official' })).toMatchObject({ data: { noChange: true } })
+    }
+    expect(switchSource).toHaveBeenCalledTimes(1)
+  })
+
   describe('opening Codex Desktop after a settings change', () => {
     const desktop = { toolId: 'codex-desktop' } as const
     const changedAt = Date.parse('2026-12-28T06:00:00.000Z')
 
     afterEach(removeTemporaryHomes)
-
-    // 变更记录会真的原子落盘。等服务的完成事件，不用轮询猜写完了没有。
-    function nextNotice(app: ReturnType<typeof createFixture>): Promise<void> {
-      return new Promise<void>((resolve) => {
-        const unsubscribe = app.service.subscribe((event) => {
-          if (event.type !== 'notice') return
-          unsubscribe()
-          resolve()
-        })
-      })
-    }
 
     async function openDesktop(app: ReturnType<typeof createFixture>, twice = false) {
       const completed = nextNotice(app)
