@@ -98,6 +98,7 @@ describe('the coding pages', () => {
         addingTask
         assigning={new Set(['reschedule'])}
         onAddTask={async () => false}
+        onRemoveTasks={doNothing}
         onProjectChange={doNothing}
         onAddFolder={doNothing}
         onDoneChange={doNothing}
@@ -112,7 +113,33 @@ describe('the coding pages', () => {
     }
     expect(html).toContain('aria-label="指派中：支持修改预约时间"')
     expect(html).toContain('aria-label="指派：修正周末价格计算"')
+    expect(html.match(/<button[^>]*aria-label="删除任务：支持修改预约时间"[^>]*>/)?.[0]).toContain('disabled')
+    expect(html.match(/<button[^>]*aria-label="删除任务：修正周末价格计算"[^>]*>/)?.[0]).not.toContain('disabled')
+    expect(html).toContain('aria-label="删除任务：报表增加退款数据"')
+    expect(html).toContain('aria-label="删除任务：按日期整理照片"')
+    expect(html).toContain('清理已完成（1）')
     expect(html.match(/<input[^>]*aria-label="输入任务"[^>]*>/)?.[0]).not.toContain('disabled')
+  })
+
+  it('hides empty cleanup and keeps assignment and removal apart during either operation', () => {
+    const html = renderToStaticMarkup(
+      <TasksPage
+        {...frame({})}
+        tasks={[{ ...codeTasks[1], assigningTo: 'Codex' }, codeTasks[2]]}
+        removingTasks={new Set(['weekend'])}
+        onAddTask={async () => false}
+        onRemoveTasks={doNothing}
+        onProjectChange={doNothing}
+        onAddFolder={doNothing}
+        onDoneChange={doNothing}
+        onAssign={doNothing}
+        onOpenTask={doNothing}
+      />,
+    )
+    expect(html).not.toContain('清理已完成')
+    expect(html.match(/<button[^>]*aria-label="删除任务：支持修改预约时间"[^>]*>/)?.[0]).toContain('disabled')
+    expect(html.match(/<button[^>]*aria-label="删除任务：修正周末价格计算"[^>]*>/)?.[0]).toContain('aria-busy="true"')
+    expect(html.match(/<button[^>]*aria-label="指派：修正周末价格计算"[^>]*>/)?.[0]).toContain('disabled')
   })
 
   it('only lets a customer refuse from the running page, or look at what is asked', () => {

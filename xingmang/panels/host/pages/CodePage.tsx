@@ -33,6 +33,18 @@ function startTimer(callback: () => void, delayMs: number): () => void {
   return () => window.clearTimeout(timer)
 }
 
+/** 换人通知可能先于页面卸载到达。删除和点击撤销以后等结果的这段时间也要守住。 */
+async function whileSignedIn<T>(action: (signal: AbortSignal) => Promise<T>) {
+  const controller = new AbortController()
+  const stop = untilLoginEnds(() => controller.abort())
+  try {
+    const result = await action(controller.signal)
+    return controller.signal.aborted ? undefined : result
+  } finally {
+    stop()
+  }
+}
+
 type View = { readonly section: CodeSectionId } | { readonly projectId: string }
 /** 安装服务没起来时，已经装好的工具和原有项目照常使用。 */
 type CodePageProps = HostPageProps<'coding'> & { readonly domains: Partial<HostPageProps<'agents'>['domains']> }
@@ -185,6 +197,17 @@ function ConnectedCodePage({ accountScope, chat, chatState, domains, signedIn, o
     if (undo) showToast({ text: '已从列表移除', actionLabel: '撤销', onAction: () => void undo() })
   }
 
+  async function removeTasks(input: Parameters<CodeSession['removeTasks']>[0]) {
+    const result = await whileSignedIn((signal) => code.removeTasks(input, signal))
+    if (!result) return
+    showToast({
+      text: 'taskId' in input ? '已删除 1 项任务' : `已清理 ${result.removed} 项已完成任务`,
+      actionLabel: '撤销',
+      until: untilLoginEnds,
+      onAction: () => void whileSignedIn(result.undo),
+    })
+  }
+
   async function assign(taskId: string, toolId: CodeToolId) {
     const providerId = toProviderId(toolId)
     const opened = providerId && await code.assignTask(taskId, providerId)
@@ -285,12 +308,14 @@ function ConnectedCodePage({ accountScope, chat, chatState, domains, signedIn, o
         {...frame}
         tasks={toCodeTasks(snapshot, now)}
         assigning={state.assigning}
+        removingTasks={state.removingTasks}
         projectId={projectId}
         onProjectChange={setChosenProjectId}
         onAddFolder={() => void addFolder()}
         addingTask={state.addingTask}
         draft={taskDraftOf(accountScope)}
         onAddTask={async (title) => projectId !== undefined && await code.addTask(projectId, title)}
+        onRemoveTasks={(input) => void removeTasks(input)}
         onDoneChange={(taskId, done) => void code.setTaskDone(taskId, done)}
         onAssign={(taskId, toolId) => void assign(taskId, toolId)}
         onOpenTask={(taskId) => openById(snapshot.tasks.find((task) => task.taskId === taskId)?.conversationId)}

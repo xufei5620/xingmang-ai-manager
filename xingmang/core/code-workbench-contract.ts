@@ -182,6 +182,10 @@ export interface CodeWorkbenchDomainService {
   }): Reply<{ readonly viewed: boolean }>
   addTask(input: { readonly projectId: string; readonly title: string }): Reply<CodeWorkbenchTask>
   setTaskDone(input: { readonly taskId: string; readonly done: boolean }): Reply<CodeWorkbenchTask>
+  /** 只从清单移除一项，或清空当前可见项目中已完成的任务。关联的对话不变。 */
+  removeTasks(input: { readonly taskId: string } | { readonly completed: true }): Reply<{ readonly removed: number; readonly undoId: string }>
+  /** 用本次登录收到的撤销编号，按原顺序恢复整批任务。成功后编号失效。 */
+  restoreTasks(input: { readonly undoId: string }): Reply<{ readonly restored: number }>
   /** 只是开一段新对话，把任务写进输入框由界面做，发不发由客户定。 */
   assignTask(input: {
     readonly taskId: string

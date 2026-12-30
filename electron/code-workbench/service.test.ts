@@ -58,6 +58,7 @@ function createFixture(shared: { disk?: ReturnType<typeof createMemoryStore>; fa
       return { get lease() { return lease ?? captured }, isCurrent: () => !switching && started === epoch }
     },
     chooseFolder: vi.fn(async () => folders.shift() ?? null),
+    confirmCleanup: vi.fn(async () => true),
     isFolder: () => true,
     openFolder: vi.fn(async () => undefined),
     now: () => new Date(clock += 1_000),
@@ -468,6 +469,236 @@ describe('code workbench changes', () => {
     vi.mocked(fixture.options.readChanges).mockImplementationOnce(async () => { throw new Error('C:\\secret') })
     expect(await fixture.service.listChanges({ projectId })).toEqual({ ok: false, error: { code: 'READ_FAILED', customerMessage: '读取失败，请重试。', retryable: true } })
     expect(take(await fixture.service.listChanges({ projectId }))).toMatchObject({ status: 'ready' })
+  })
+})
+
+function fullWorkbench(full: 'projects' | 'tasks') {
+  const fixture = createFixture()
+  const time = '2026-12-26T00:00:00.000Z'
+  const current = { projectId: 'current', path: shop, lastUsedAt: time, conversations: [], viewedChangeIds: [], layout: null }
+  const archive = {
+    ...current, projectId: 'old', path: site, removed: true, viewedChangeIds: ['important'],
+    layout: { windowIds: ['history'] },
+    conversations: [{ conversationId: 'history', providerId: 'codex', title: '记录', untitled: false, state: 'done', createdAt: time, updatedAt: time }],
+  }
+  const projects = [archive, current, ...Array.from({ length: full === 'projects' ? limits.maxProjects - 2 : 0 }, (_, index) =>
+    ({ ...current, projectId: `p-${index}`, path: path.join(home, `p-${index}`) }))]
+  const tasks = Array.from({ length: full === 'tasks' ? limits.maxTasks : 3 }, (_, index) => ({
+    taskId: `task-${index}`, projectId: index < 3 ? 'old' : 'current', title: `任务${index}`, done: index === 2, updatedAt: time,
+    ...(index === 1 ? { providerId: 'codex', conversationId: 'history' } : {}),
+  }))
+  fixture.disk.files.set('xm:7', JSON.stringify({ projects, tasks }))
+  const add = () => {
+    if (full === 'tasks') return fixture.service.addTask({ projectId: 'current', title: '新任务' })
+    fixture.folders.push(path.join(home, 'new'))
+    return fixture.service.addProject()
+  }
+  return { ...fixture, add, archive, tasks }
+}
+
+describe.each(['tasks', 'projects'] as const)('code workbench at capacity: %s', (full) => {
+  it('keeps the whole removed project after a failed write and the next successful save', async () => {
+    const fixture = fullWorkbench(full)
+    fixture.disk.state.failing = true
+    expect(await fixture.add()).toMatchObject({ ok: false, error: { code: 'SAVE_FAILED' } })
+    fixture.disk.state.failing = false
+    take(await fixture.service.saveLayout({ projectId: 'current', layout: { windowIds: [] } }))
+    const saved = JSON.parse(fixture.disk.files.get('xm:7')!)
+    expect(saved.projects[0]).toMatchObject(fixture.archive)
+    expect(saved.tasks).toEqual(fixture.tasks)
+    take(await fixture.service.restoreProject({ projectId: 'old' }))
+    expect((await fixture.workspace()).tasks.slice(0, 3).map(({ state }) => state)).toEqual(['todo', 'running', 'done'])
+  })
+
+  it('asks once for the exact unfinished count and leaves the archive intact on cancel', async () => {
+    const fixture = fullWorkbench(full)
+    const confirm = vi.fn(async () => false)
+    fixture.options.confirmCleanup = confirm
+    const answer = await fixture.add()
+    expect(confirm).toHaveBeenCalledExactlyOnceWith({ name: '官网', tasks: 3, unfinished: 2 })
+    if (full === 'projects') expect(answer).toMatchObject({ ok: true, data: { canceled: true, project: null } })
+    else expect(answer.ok).toBe(false)
+    expect(fixture.disk.state.writes).toBe(0)
+    take(await fixture.service.restoreProject({ projectId: 'old' }))
+    expect((await fixture.workspace()).tasks).toHaveLength(fixture.tasks.length)
+  })
+
+  it('reclaims only the agreed project and persists the addition in the same write', async () => {
+    const fixture = fullWorkbench(full)
+    expect(await fixture.add()).toMatchObject({ ok: true })
+    expect(fixture.options.confirmCleanup).toHaveBeenCalledExactlyOnceWith({ name: '官网', tasks: 3, unfinished: 2 })
+    expect(fixture.disk.state.writes).toBe(1)
+    const reopened = createFixture({ disk: fixture.disk })
+    expect(await reopened.service.restoreProject({ projectId: 'old' })).toMatchObject({ ok: false, error: { code: 'PROJECT_NOT_FOUND' } })
+    const { projects, tasks } = await reopened.workspace()
+    if (full === 'tasks') {
+      expect(tasks).toHaveLength(limits.maxTasks - 2)
+      expect(tasks[0].title).toBe('新任务')
+    } else {
+      expect(projects).toHaveLength(limits.maxProjects)
+      expect(projects.some(({ name }) => name === 'new')).toBe(true)
+    }
+  })
+
+  it('does not reclaim a project restored during confirmation', async () => {
+    const fixture = fullWorkbench(full)
+    fixture.options.confirmCleanup = async () => {
+      take(await fixture.service.restoreProject({ projectId: 'old' }))
+      return true
+    }
+    expect(await fixture.add()).toMatchObject({ ok: false, error: { code: 'LIMIT_REACHED' } })
+    expect((await fixture.workspace()).tasks).toHaveLength(fixture.tasks.length)
+  })
+
+  it('does not reuse a cleanup confirmation after switching accounts', async () => {
+    const fixture = fullWorkbench(full)
+    fixture.options.confirmCleanup = async () => {
+      fixture.beginSwitch()
+      await fixture.finishSwitch({ siteId: 'api', userId: 7, sessionRevision: 2 })
+      return true
+    }
+    await fixture.add()
+    expect(fixture.disk.state.writes).toBe(0)
+    expect(await fixture.workspace()).toEqual({ projects: [], tasks: [] })
+  })
+})
+
+describe('code workbench task cleanup', () => {
+  it('restores separate batches in any order without sorting by completion time', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const add = async (title: string) => take(await fixture.service.addTask({ projectId, title }))
+    const oldest = await add('旧任务')
+    const middle = await add('中间的任务')
+    await add('第三项')
+    take(await fixture.service.setTaskDone({ taskId: oldest.taskId, done: true }))
+    const original = await fixture.workspace()
+    const first = take(await fixture.service.removeTasks({ completed: true }))
+    const second = take(await fixture.service.removeTasks({ taskId: middle.taskId }))
+    const latest = await add('新任务')
+    take(await fixture.service.restoreTasks({ undoId: first.undoId }))
+    take(await fixture.service.restoreTasks({ undoId: second.undoId }))
+    expect((await fixture.workspace()).tasks).toEqual([latest, ...original.tasks])
+  })
+
+  it('does not show or save a pending deletion when another save follows a failed write', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const task = take(await fixture.service.addTask({ projectId, title: '待处理' }))
+    let reject!: (error: Error) => void
+    vi.spyOn(fixture.disk.store, 'write').mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail }))
+    const removal = fixture.service.removeTasks({ taskId: task.taskId })
+    await vi.waitFor(() => expect(reject).toBeDefined())
+    const reading = await fixture.workspace()
+    const saving = fixture.service.saveLayout({ projectId, layout: { windowIds: [] } })
+    reject(new Error('disk full'))
+    expect(await removal).toMatchObject({ ok: false, error: { code: 'SAVE_FAILED' } })
+    take(await saving)
+    expect(reading.tasks).toEqual([task])
+    expect((await createFixture({ disk: fixture.disk }).workspace()).tasks).toEqual([task])
+  })
+
+  it('releases capacity on an all-visible full list without purging an unrelated empty project', async () => {
+    const fixture = fullWorkbench('tasks')
+    const saved = JSON.parse(fixture.disk.files.get('xm:7')!)
+    saved.tasks = fixture.tasks.map((task) => ({ ...task, projectId: 'current' }))
+    fixture.disk.files.set('xm:7', JSON.stringify(saved))
+    expect(await fixture.add()).toMatchObject({ ok: false, error: { code: 'LIMIT_REACHED', customerMessage: expect.stringContaining('清理已完成') } })
+    expect(fixture.options.confirmCleanup).not.toHaveBeenCalled()
+    expect(fixture.disk.state.writes).toBe(0)
+    const { removed } = take(await fixture.service.removeTasks({ completed: true }))
+    expect(removed).toBe(1)
+    expect(await fixture.add()).toMatchObject({ ok: true })
+    expect((await fixture.workspace()).tasks).toHaveLength(limits.maxTasks)
+    take(await fixture.service.restoreProject({ projectId: 'old' }))
+  })
+
+  it('removes just one assigned task without closing its conversation and restores it once', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const { taskId } = take(await fixture.service.addTask({ projectId, title: '留住对话' }))
+    await fixture.service.assignTask({ taskId, providerId: 'codex' })
+    const before = await fixture.workspace()
+    const { undoId, removed } = take(await fixture.service.removeTasks({ taskId }))
+    expect(removed).toBe(1)
+    expect(fixture.events.at(-1)?.snapshot).toEqual({ projects: before.projects, tasks: [] })
+    expect(take(await fixture.service.restoreTasks({ undoId }))).toEqual({ restored: 1 })
+    expect(await fixture.service.restoreTasks({ undoId })).toMatchObject({ ok: false, error: { code: 'TASK_NOT_FOUND' } })
+    expect(await createFixture({ disk: fixture.disk }).workspace()).toEqual(before)
+  })
+
+  it('never resurrects a conversation removed while its task was waiting for undo', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const { taskId } = take(await fixture.service.addTask({ projectId, title: '留住任务' }))
+    const { conversationId } = take(await fixture.service.assignTask({ taskId, providerId: 'codex' }))
+    const { undoId } = take(await fixture.service.removeTasks({ taskId }))
+    fixture.fake.emit({ type: 'conversation-removed', sessionRevision: 1, conversationId })
+    take(await fixture.service.restoreTasks({ undoId }))
+    const [task] = (await fixture.workspace()).tasks
+    expect(task.state).toBe('todo')
+    expect(task.conversationId).toBeUndefined()
+    expect(task.providerId).toBeUndefined()
+  })
+
+  it('rejects cleanup while assigning and consumes an undo id only once on a double click', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const { taskId } = take(await fixture.service.addTask({ projectId, title: '改首页' }))
+    const opening = fixture.service.assignTask({ taskId, providerId: 'claude' })
+    const removal = fixture.service.removeTasks({ taskId })
+    const hiding = fixture.service.removeProject({ projectId })
+    expect(await removal).toMatchObject({ ok: false, error: { code: 'PROJECT_BUSY' } })
+    expect(await hiding).toMatchObject({ ok: false, error: { code: 'PROJECT_BUSY' } })
+    take(await opening)
+    const { undoId } = take(await fixture.service.removeTasks({ taskId }))
+    const replies = await Promise.all([fixture.service.restoreTasks({ undoId }), fixture.service.restoreTasks({ undoId })])
+    expect(replies.map((reply) => reply.ok)).toEqual([true, false])
+    expect((await fixture.workspace()).tasks).toHaveLength(1)
+  })
+
+  it('clears only visible completed tasks and restores their order without losing later additions', async () => {
+    const fixture = fullWorkbench('tasks')
+    const { service } = fixture
+    take(await service.setTaskDone({ taskId: 'task-3', done: true }))
+    take(await service.setTaskDone({ taskId: 'task-5', done: true }))
+    const before = await fixture.workspace()
+    expect(await service.removeTasks({ taskId: 'task-2' })).toMatchObject({ ok: false })
+    const { undoId, removed } = take(await service.removeTasks({ completed: true }))
+    expect(removed).toBe(2)
+    const tasks = (await fixture.workspace()).tasks
+    expect(tasks).toEqual(before.tasks.filter(({ state }) => state !== 'done'))
+    const added = take(await service.addTask({ projectId: 'current', title: '新任务' }))
+    expect(await service.restoreTasks({ undoId })).toMatchObject({ ok: false, error: { code: 'LIMIT_REACHED' } })
+    expect(fixture.options.confirmCleanup).not.toHaveBeenCalled()
+    take(await service.removeTasks({ taskId: 'task-4' }))
+    expect(take(await service.restoreTasks({ undoId }))).toEqual({ restored: 2 })
+    expect((await fixture.workspace()).tasks).toEqual([added, ...before.tasks.filter(({ taskId }) => taskId !== 'task-4')])
+    take(await service.restoreProject({ projectId: 'old' }))
+    expect((await fixture.workspace()).tasks.find(({ taskId }) => taskId === 'task-2')?.state).toBe('done')
+  })
+
+  it('keeps both the list and undo available after failed writes, but never across logins', async () => {
+    const fixture = createFixture()
+    const { projectId } = await fixture.addProject()
+    const { taskId } = take(await fixture.service.addTask({ projectId, title: '待办' }))
+    const before = await fixture.workspace()
+    fixture.disk.state.failing = true
+    expect(await fixture.service.removeTasks({ taskId })).toMatchObject({ ok: false, error: { code: 'SAVE_FAILED' } })
+    expect(await fixture.workspace()).toEqual(before)
+    fixture.disk.state.failing = false
+    const { undoId } = take(await fixture.service.removeTasks({ taskId }))
+    fixture.disk.state.failing = true
+    expect(await fixture.service.restoreTasks({ undoId })).toMatchObject({ ok: false, error: { code: 'SAVE_FAILED' } })
+    expect((await fixture.workspace()).tasks).toEqual([])
+    fixture.disk.state.failing = false
+    take(await fixture.service.restoreTasks({ undoId }))
+    expect(await fixture.workspace()).toEqual(before)
+    const next = take(await fixture.service.removeTasks({ taskId }))
+    fixture.disk.files.set('api:7', fixture.disk.files.get('xm:7')!)
+    await fixture.finishSwitch({ siteId: 'api', userId: 7, sessionRevision: 2 })
+    expect(await fixture.service.restoreTasks({ undoId: next.undoId })).toMatchObject({ ok: false })
+    expect((await fixture.workspace()).tasks).toEqual([])
   })
 })
 

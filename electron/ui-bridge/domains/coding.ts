@@ -3,7 +3,7 @@ import {
   type CodeWorkbenchDomainService, type CodeWorkbenchLayout,
 } from '../core/code-workbench-contract'
 import {
-  optionalBoolean, requireBoolean, requireBoundedStringArray, requireDisplayLabel, requireEnumValue, requireIdentifier, requirePlainObject,
+  fail, optionalBoolean, requireBoolean, requireBoundedStringArray, requireDisplayLabel, requireEnumValue, requireIdentifier, requirePlainObject,
   requireSafeIntInRange, requireSingleLineId,
 } from '../validators'
 import { defineUiDomain } from './define'
@@ -87,6 +87,24 @@ export const codingDomain = defineUiDomain<CodeWorkbenchDomainService>()({
       input(value) {
         const input = requirePlainObject(value, ['taskId', 'done'], '任务')
         return { taskId: requireIdentifier(input.taskId, '任务'), done: requireBoolean(input.done, '完成') }
+      },
+    },
+    removeTasks: {
+      log: 'normal',
+      input(value) {
+        const input = requirePlainObject(value, ['taskId', 'completed'], '移除任务')
+        const fields = Object.keys(input)
+        if (fields.length !== 1) fail('请指定一项任务或清空已完成的任务')
+        if (fields[0] === 'taskId') return { taskId: requireIdentifier(input.taskId, '任务') }
+        if (input.completed !== true) fail('清空已完成的任务需要确认')
+        return { completed: true }
+      },
+    },
+    restoreTasks: {
+      log: 'normal',
+      input(value) {
+        const input = requirePlainObject(value, ['undoId'], '撤销移除任务')
+        return { undoId: requireIdentifier(input.undoId, '撤销编号') }
       },
     },
     assignTask: {
