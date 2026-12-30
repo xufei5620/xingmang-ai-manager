@@ -17,7 +17,8 @@ import { createMainStallMonitor, createUsageStatsReporter, type UsageStatsReport
 let directory = ''
 
 beforeEach(async () => {
-  directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'xm-usage-stats-test-'))
+  // Mac 上系统临时目录本身是链接，存问题的那一层见到链接就不写，先换成实际位置。
+  directory = await fs.promises.mkdtemp(path.join(fs.realpathSync.native(os.tmpdir()), 'xm-usage-stats-test-'))
 })
 
 afterEach(async () => {

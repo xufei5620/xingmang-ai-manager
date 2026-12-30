@@ -6,7 +6,7 @@ function installPaymentMethods() {
   const { methods, old } = JSON.parse(window.name)
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
-  const partial = (api) => new Proxy(api, { get: (target, key) => target[key] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', retryable: false } })) })
+  const partial = (api) => new Proxy(api, { get: (target, key) => target[key] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '当前版本尚未接入', retryable: false } })) })
   const session = { authenticated: true, sessionRevision: 1, lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, account: { userId: 7, username: '示例', displayName: '示例' }, restoring: null, expiredNotice: null, sessionOnly: false, capabilities: { accountKind: 'xingmang' } }
   const listeners = new Set()
   const data = window.methodTest = { methods, sent: [], reopened: [] }
