@@ -413,7 +413,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
         return { video: [], videoUnavailable, videoGroupsIncomplete: true }
       }
       if (!(error instanceof CanvasFailure)) options.log?.('canvas.video-models.failed', error)
-      return { video: [], videoUnavailable: videoMessages.modelsNotReadPage }
+      return { video: [], videoUnavailable: videoMessages.modelsNotReadPage, videoGroupsIncomplete: true }
     }
   }
 

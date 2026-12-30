@@ -265,10 +265,9 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   const loadTemplates = () => load((current) => current.listTemplates(), (templates) => set({ templates }))
 
   function receiveOptions(options: CanvasGenerationOptions): void {
-    const videoFailed = options.videoGroupsIncomplete || options.videoUnavailable?.startsWith('没有读到')
     set({
       options, readingOptions: optionRead !== undefined,
-      optionsFailure: options.imageGroupsIncomplete ? 'all' : videoFailed ? 'video' : undefined,
+      optionsFailure: options.imageGroupsIncomplete ? 'all' : options.videoGroupsIncomplete ? 'video' : undefined,
       selections: settleSelections(options, state.selections),
     })
   }
@@ -294,7 +293,7 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       // 断网时连图片的型号都没读到，主进程来不及单说视频。上回读到过的仍留着。
       const { options } = state
       const missingVideo = overview.features.video && !options.video.length && !options.videoUnavailable
-      set({ options: missingVideo ? { ...options, videoUnavailable: videoModelsNotRead } : options, readingOptions: false, optionsFailure: 'all' })
+      set({ options: missingVideo ? { ...options, videoUnavailable: videoModelsNotRead, videoGroupsIncomplete: true } : options, readingOptions: false, optionsFailure: 'all' })
     }
     // 主进程会合并同时在读的请求。断网那次还没回来就连上了，等它确实失败再补读一次。
     if (pending.reconnected && shouldRecoverOptions()) await loadOptions()

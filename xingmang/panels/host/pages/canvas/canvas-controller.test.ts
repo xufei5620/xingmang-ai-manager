@@ -4059,7 +4059,7 @@ describe('canvas controller, video', () => {
     controller.select('video', { providerId: 'grok', modelIds: {}, amount: 10, ratio: '9:16' })
     const { selections } = controller.getState()
     controller.setOnline(false)
-    fake.service.getGenerationOptions.mockResolvedValueOnce(uiOk({ image: [], video: [], videoUnavailable: '没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。' }))
+    fake.service.getGenerationOptions.mockResolvedValueOnce(uiOk({ image: [], video: [], videoGroupsIncomplete: true, videoUnavailable: '没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。' }))
     await controller.checkFolder()
     expect(controller.getState().optionsFailure).toBe('video')
     controller.setOnline(true)
@@ -4166,7 +4166,7 @@ describe('canvas controller, video', () => {
     }
     expect((await openUnread(false)).controller.getState().options).toEqual({ image: [], video: [] })
     const { fake, controller, texts } = await openUnread(true)
-    expect(controller.getState().options).toEqual({ image: [], video: [], videoUnavailable: '没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。' })
+    expect(controller.getState().options).toEqual({ image: [], video: [], videoGroupsIncomplete: true, videoUnavailable: '没有读到能用的视频模型，请检查网络，再点一下左边的「生成视频」。' })
     expect(texts()).toEqual([])
     fake.service.getGenerationOptions.mockResolvedValue(uiOk(videoOptions))
     controller.open('video')
@@ -4182,10 +4182,10 @@ describe('canvas controller, video', () => {
 
   it('asks for the models again when the page is opened once more, also from that page itself', async () => {
     const { fake, controller } = await openVideo()
-    fake.service.getGenerationOptions.mockResolvedValue(uiOk({ image: [], video: [], videoUnavailable: '没有读到能用的模型。' }))
+    fake.service.getGenerationOptions.mockResolvedValue(uiOk({ image: [], video: [], videoGroupsIncomplete: true, videoUnavailable: '这句话怎么写都不影响重读。' }))
     controller.connect(fake.service)
     await settleWork()
-    expect(controller.getState().options.videoUnavailable).toBe('没有读到能用的模型。')
+    expect(controller.getState().options.videoUnavailable).toBe('这句话怎么写都不影响重读。')
     fake.service.getGenerationOptions.mockResolvedValue(uiOk(videoOptions))
     expect(controller.getState().section).toBe('video')
     controller.open('video')
