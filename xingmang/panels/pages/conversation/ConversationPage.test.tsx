@@ -32,6 +32,21 @@ describe('the conversation page', () => {
     expect(render('对话状态08_回答完成')).toContain('aria-label="发送"')
   })
 
+  it('reserves the final message for reading folded text without treating a step as an answer', () => {
+    function draw(text: string, final: string) {
+      const first = { turnId: 'one', messageId: 'body', role: 'assistant', content: text, status: 'completed', createdAt: '2026-12-26T06:32:00.000Z' } as const
+      const step = { ...first, messageId: 'work', role: 'tool', content: '检查文件', activity: { activityId: 'read', kind: 'read-file', sequence: 1, status: 'completed' } } as const
+      const messages = [first, step, { ...first, messageId: 'end', content: final }]
+      return renderToStaticMarkup(<ConversationPreview scenario={{ detail: { messages } }} openFeatures={allFeatures} onNotify={() => undefined} />)
+    }
+    const folded = draw('检查完毕', '\n')
+    expect(folded).toContain('处理过程')
+    expect(folded).not.toContain('检查完毕')
+    expect(folded).toMatch(/<[^>]*data-reply-end="end"[^>]*hidden/)
+    expect(draw(' ', '\n')).not.toContain('data-reply-end')
+    expect(draw('检查完毕', '没有变动')).toMatch(/<time [^>]*data-reply-end="end">/)
+  })
+
   it.each([
     { scenario: questionScenarios.AI提问01_单选, actions: ['跳过', '提交'] },
     { scenario: conversationScenarios.对话状态12_批准运行命令, actions: ['拒绝', '允许一次'] },
