@@ -17,7 +17,7 @@
 #  10. 换目录重装：在旧注册表记录被替换前记下已核验的安装位置，收尾时修正当前用户的
 #      开始菜单入口和补建的桌面图标、收掉旧安装包留下的空目录（installer-relocation.nsh）。
 #  11. 公共开始菜单入口可用后，收掉旧版留在当前用户开始菜单的同一份默认入口。
-#  12. customCheckAppRunning：安装、卸载、重试都只关当前桌面用户在这个会话里的星芒。
+#  12. customCheckAppRunning：安装、卸载、重试只关本次安装目录、当前桌面用户和会话里的星芒。
 #
 # 2 和 3 是一对。老版本允许用户把安装目录选成任意已有目录（比如 D:\下载），
 # 而卸载时执行的是 electron-builder 默认的 `RMDir /r $INSTDIR`——整个目录连
@@ -84,6 +84,8 @@
 
 !ifndef BUILD_UNINSTALLER
   Var xingmangUninstallRoot
+  Var xingmangShellAppDirectory
+  Var xingmangUserAppDirectory
   !ifdef INSTALL_MODE_PER_ALL_USERS
     Var xingmangPreviousDirectory
     Var xingmangPreviousExe
@@ -350,6 +352,12 @@ Var xingmangManifestUninstaller
     Push $R1
     !insertmacro xingmangRequireInstalledEntries ${ROOT}
     Pop $R1
+    # 只记通过清单核对的位置，按用户装的不能盖掉整机那份。
+    ${If} "${ROOT}" == "SHELL_CONTEXT"
+      StrCpy $xingmangShellAppDirectory $R1
+    ${Else}
+      StrCpy $xingmangUserAppDirectory $R1
+    ${EndIf}
     !ifdef INSTALL_MODE_PER_ALL_USERS
       # 卸载器和新安装器都会改注册表。只留这一次通过检查的 HKLM 记录；
       # 后面另外检查 HKCU 时，不能让用户可写的路径盖过它。
@@ -375,19 +383,6 @@ Var xingmangManifestUninstaller
   ClearErrors
 !macroend
 
-# 这里只查，绝不用插件按名字关。603 才是没有；查不了也不能让旧卸载程序接手。
-!macro xingmangFindApp
-  nsProcess::_FindProcess /NOUNLOAD "${APP_EXECUTABLE_FILENAME}"
-  Pop $R0
-  !if "${APP_EXECUTABLE_FILENAME}" != "星芒AI管理工具.exe"
-    ${If} $R0 == "603"
-      nsProcess::_FindProcess /NOUNLOAD "星芒AI管理工具.exe"
-      Pop $R0
-    ${EndIf}
-  !endif
-  nsProcess::_Unload
-!macroend
-
 # WTSUserName / WTSDomainName 是登录桌面的人。借另一个管理员账号过 UAC 时，
 # 安装进程自己的用户名和环境变量都不能拿来认人。缺一项就不关，不退回到只看名字。
 !macro xingmangSessionName FIELD RESULT
@@ -395,8 +390,7 @@ Var xingmangManifestUninstaller
   System::Call 'wtsapi32::WTSQuerySessionInformationW(p 0, i R1, i ${FIELD}, *p .R2, *i .R3) i .R0'
   ${If} $R0 == "1"
   ${AndIf} $R2 <> 0
-    # Byte count includes the terminator. Never pass a truncated filter, a
-    # wildcard or a string that could break the quoted DOMAIN\user argument.
+    # Byte count includes the terminator. Reject truncated or ambiguous account names.
     ${If} $R3 > 2
     ${AndIf} $R3 <= 514
       System::Call 'kernel32::lstrcpynW(w .R4, p R2, i 257) p .R0'
@@ -412,56 +406,227 @@ Var xingmangManifestUninstaller
   ${EndIf}
 !macroend
 
+# 查询和关闭共用一份检查。快照里的名字只用来筛选候选项，不能据此决定关谁。
+Var xingmangAppDirectory
+Var xingmangAppState
+Var xingmangAppAction
+
+!macro xingmangScanApps ACTION
+  StrCpy $xingmangAppAction "${ACTION}"
+  !ifdef BUILD_UNINSTALLER
+    Call un.xingmangScanApps
+  !else
+    Call xingmangScanApps
+  !endif
+!macroend
+
 !macro xingmangCloseDesktopApp
-  System::Call 'kernel32::GetCurrentProcessId() i .R8'
-  System::Call 'kernel32::ProcessIdToSessionId(i R8, *i .R1) i .R0'
-  ${If} $R0 == "1"
-  ${AndIf} $R1 > 0
-    !insertmacro xingmangSessionName 5 $R6
-    !insertmacro xingmangSessionName 7 $R7
-    ${If} $R6 != ""
-    ${AndIf} $R7 != ""
-      # No shell, PATH lookup or /T. An elevated install must leave other
-      # sessions, other users in this session and customer terminals alone.
-      nsExec::Exec `"$SYSDIR\taskkill.exe" /F /FI "SESSION eq $R1" /FI "USERNAME eq $R7\$R6" /FI "PID ne $R8" /IM "${APP_EXECUTABLE_FILENAME}"`
-      Pop $R0
-      !if "${APP_EXECUTABLE_FILENAME}" != "星芒AI管理工具.exe"
-        nsExec::Exec `"$SYSDIR\taskkill.exe" /F /FI "SESSION eq $R1" /FI "USERNAME eq $R7\$R6" /FI "PID ne $R8" /IM "星芒AI管理工具.exe"`
-        Pop $R0
-      !endif
-      Sleep 1000
-    ${EndIf}
-  ${EndIf}
+  !insertmacro xingmangScanApps close
+  Sleep 1000
 !macroend
 
 !macro xingmangRequireAppStopped
-  !insertmacro xingmangFindApp
-  ${If} $R0 != "603"
-    MessageBox MB_OK|MB_ICONEXCLAMATION "无法确认星芒已退出。请让这台电脑上正在使用星芒的人保存工作并退出星芒，再重试。" /SD IDOK
+  !insertmacro xingmangScanApps find
+  ${If} $xingmangAppState != "clear"
+    MessageBox MB_OK|MB_ICONEXCLAMATION "无法确认这份星芒已退出。请让正在使用它的人保存工作并退出星芒，再重试。" /SD IDOK
     SetErrorLevel 2
     Quit
   ${EndIf}
 !macroend
 
-# 模板在旧卸载器之前和卸载器自己启动时都会查进程，必须同时接替这两处。
-# 更新交接时先给旧程序一点时间退出。静默模式下还有人用就停，不替客户同意强制退出。
+!macro xingmangRequireAppLocation ROOT
+  ReadRegStr $R1 ${ROOT} "${INSTALL_REGISTRY_KEY}" InstallLocation
+  ${If} $xingmangAppDirectory == ""
+  ${OrIf} $xingmangAppDirectory != $R1
+    MessageBox MB_OK|MB_ICONEXCLAMATION "无法确认旧版本的安装位置。请退出安装程序，重新打开后再试。" /SD IDOK
+    SetErrorLevel 2
+    Quit
+  ${EndIf}
+!macroend
+
+!macro xingmangAppFunctions PREFIX
+  # $R9 是已核实路径的进程句柄。令牌里的会话和登录人都要和桌面相符。
+  # 查不到或不相符都只报占用，不准关闭。$0 返回是否匹配。
+  Function ${PREFIX}xingmangCheckDesktopOwner
+    StrCpy $0 "no"
+    ${If} $R1 <= 0
+    ${OrIf} $R6 == ""
+    ${OrIf} $R7 == ""
+      Return
+    ${EndIf}
+    System::Call 'advapi32::OpenProcessToken(p R9, i 8, *p .r5) i .R0'
+    ${If} $R0 = 0
+      Return
+    ${EndIf}
+    System::Call 'advapi32::GetTokenInformation(p r5, i 12, *i .r2, i 4, *i .r3) i .R0'
+    ${If} $R0 = 0
+    ${OrIf} $2 <> $R1
+      System::Call 'kernel32::CloseHandle(p r5)'
+      Return
+    ${EndIf}
+
+    # TOKEN_USER contains a pointer into this buffer. Keep it alive through LookupAccountSid.
+    System::Alloc 96
+    Pop $6
+    ${If} $6 = 0
+      System::Call 'kernel32::CloseHandle(p r5)'
+      Return
+    ${EndIf}
+    System::Call 'advapi32::GetTokenInformation(p r5, i 1, p r6, i 96, *i .r3) i .R0'
+    System::Call 'kernel32::CloseHandle(p r5)'
+    ${If} $R0 <> 0
+      System::Call '*$6(p .r7)'
+      System::Call 'advapi32::LookupAccountSidW(p 0, p r7, w .r8, *i ${NSIS_MAX_STRLEN}, w .r9, *i ${NSIS_MAX_STRLEN}, *i .r3) i .R0'
+      ${If} $R0 <> 0
+      ${AndIf} $3 = 1
+        System::Call 'kernel32::CompareStringOrdinal(w r8, i -1, w R6, i -1, i 1) i .R0'
+        System::Call 'kernel32::CompareStringOrdinal(w r9, i -1, w R7, i -1, i 1) i .r3'
+        ${If} $R0 = 2
+        ${AndIf} $3 = 2
+          StrCpy $0 "yes"
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    System::Free $6
+  FunctionEnd
+
+  # $0 是进程号，$1 是快照中的程序名。只在客户确认后才申请关闭权限。
+  # Query and terminate on the same handle. A second lookup by PID could refer to a different process.
+  Function ${PREFIX}xingmangInspectApp
+    ${If} $xingmangAppAction == "close"
+      System::Call 'kernel32::OpenProcess(i 0x1001, i 0, i r0) p .R9'
+    ${Else}
+      System::Call 'kernel32::OpenProcess(i 0x1000, i 0, i r0) p .R9'
+    ${EndIf}
+    ${If} $R9 = 0
+      StrCpy $xingmangAppState "unknown"
+      Return
+    ${EndIf}
+    System::Call 'kernel32::QueryFullProcessImageNameW(p R9, i 0, w .r2, *i ${NSIS_MAX_STRLEN} r3) i .R0'
+    ${If} $R0 = 0
+    ${OrIf} $3 <= 0
+    ${OrIf} $3 >= ${NSIS_MAX_STRLEN}
+      StrCpy $xingmangAppState "unknown"
+    ${Else}
+      StrCpy $4 "$xingmangAppDirectory\$1"
+      System::Call 'kernel32::CompareStringOrdinal(w r2, i -1, w r4, i -1, i 1) i .R0'
+      ${If} $R0 = 0
+        StrCpy $xingmangAppState "unknown"
+      ${ElseIf} $R0 = 2
+        Call ${PREFIX}xingmangCheckDesktopOwner
+        ${If} $0 != "yes"
+          StrCpy $xingmangAppState "busy"
+        ${ElseIf} $xingmangAppAction == "close"
+          System::Call 'kernel32::TerminateProcess(p R9, i 1) i .R0'
+        ${ElseIf} $xingmangAppState == "clear"
+          StrCpy $xingmangAppState "running"
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    System::Call 'kernel32::CloseHandle(p R9)'
+  FunctionEnd
+
+  Function ${PREFIX}xingmangScanApps
+    System::Store "s"
+    StrCpy $xingmangAppState "unknown"
+    StrCpy $R0 $xingmangAppDirectory 2 1
+    StrLen $R1 $xingmangAppDirectory
+    # Reserve space for the separator and the complete image name, including the terminator.
+    IntOp $R1 $R1 + 261
+    ${If} $R0 == ":\"
+    ${AndIf} $R1 <= ${NSIS_MAX_STRLEN}
+      StrCpy $R6 ""
+      StrCpy $R7 ""
+      System::Call 'kernel32::GetCurrentProcessId() i .R8'
+      System::Call 'kernel32::ProcessIdToSessionId(i R8, *i .R1) i .R0'
+      ${If} $R0 == "1"
+      ${AndIf} $R1 > 0
+        !insertmacro xingmangSessionName 5 $R6
+        !insertmacro xingmangSessionName 7 $R7
+      ${EndIf}
+      System::Call 'kernel32::CreateToolhelp32Snapshot(i 2, i 0) p .R2'
+      ${If} $R2 <> -1
+        # PROCESSENTRY32W in the 32-bit NSIS stub: 9 DWORDs including the pointer, plus 260 WCHARs.
+        System::Call '*(i 556, i, i, p, i, i, i, i, i, &w260) p .R3'
+        ${If} $R3 <> 0
+          StrCpy $xingmangAppState "clear"
+          System::Call 'kernel32::Process32FirstW(p R2, p R3) i .R4 ?e'
+          Pop $R5
+          ${DoWhile} $R4 <> 0
+            System::Call '*$R3(i, i, i .r0, p, i, i, i, i, i, &w260 .r1)'
+            ${If} $0 <> $R8
+              ${If} $1 == "${APP_EXECUTABLE_FILENAME}"
+              ${OrIf} $1 == "星芒AI管理工具.exe"
+                Call ${PREFIX}xingmangInspectApp
+              ${EndIf}
+            ${EndIf}
+            System::Call 'kernel32::Process32NextW(p R2, p R3) i .R4 ?e'
+            Pop $R5
+          ${Loop}
+          # ERROR_NO_MORE_FILES is the only successful end of enumeration.
+          ${If} $R5 <> 18
+            StrCpy $xingmangAppState "unknown"
+          ${EndIf}
+          System::Free $R3
+        ${EndIf}
+        System::Call 'kernel32::CloseHandle(p R2)'
+      ${EndIf}
+    ${EndIf}
+    System::Store "l"
+  FunctionEnd
+
+  Function ${PREFIX}xingmangConfirmAppExit
+    !insertmacro xingmangScanApps find
+    ${If} $xingmangAppState == "running"
+      MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "这份星芒还在运行：$\r$\n$xingmangAppDirectory$\r$\n请先保存工作。点「确定」会强制关闭你在本次登录中打开的这份星芒，未保存的内容会丢失。" /SD IDCANCEL IDOK xingmangCloseConfirmed
+      SetErrorLevel 2
+      Quit
+      xingmangCloseConfirmed:
+      !ifndef BUILD_UNINSTALLER
+        # 新位置是本次选定的。另一个位置必须仍是模板将要卸载的那一份。
+        ${If} $xingmangAppDirectory != $INSTDIR
+          ${If} $xingmangAppDirectory == $xingmangShellAppDirectory
+            !insertmacro xingmangRequireAppLocation SHELL_CONTEXT
+          ${Else}
+            !insertmacro xingmangRequireAppLocation HKCU
+          ${EndIf}
+        ${EndIf}
+      !endif
+      !insertmacro xingmangCloseDesktopApp
+    ${EndIf}
+    !insertmacro xingmangRequireAppStopped
+  FunctionEnd
+!macroend
+
+# 换目录安装时，新位置和模板即将卸载的旧位置分别核对、分别确认。
+# 卸载程序只管自己的 $INSTDIR，静默卸载时此处早于 initMultiUser。
 !macro customCheckAppRunning
   ${If} ${isUpdated}
     Sleep 1300
   ${EndIf}
-  !insertmacro xingmangFindApp
-  ${If} $R0 == "0"
-    MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "星芒还在运行。请先保存工作。点「确定」会强制关闭你在本次登录中打开的星芒，未保存的内容会丢失。" /SD IDCANCEL IDOK xingmangCloseConfirmed
-    SetErrorLevel 2
-    Quit
-    xingmangCloseConfirmed:
-    !insertmacro xingmangCloseDesktopApp
-  ${EndIf}
-  !insertmacro xingmangRequireAppStopped
+  StrCpy $xingmangAppDirectory $INSTDIR
+  !ifdef BUILD_UNINSTALLER
+    Call un.xingmangConfirmAppExit
+  !else
+    Call xingmangConfirmAppExit
+    ${If} $xingmangShellAppDirectory != ""
+    ${AndIf} $xingmangShellAppDirectory != $INSTDIR
+      StrCpy $xingmangAppDirectory $xingmangShellAppDirectory
+      Call xingmangConfirmAppExit
+    ${EndIf}
+    ${If} $installMode == "all"
+    ${AndIf} $xingmangUserAppDirectory != ""
+    ${AndIf} $xingmangUserAppDirectory != $INSTDIR
+    ${AndIf} $xingmangUserAppDirectory != $xingmangShellAppDirectory
+      StrCpy $xingmangAppDirectory $xingmangUserAppDirectory
+      Call xingmangConfirmAppExit
+    ${EndIf}
+  !endif
 !macroend
 
 !macro customHeader
   !ifndef BUILD_UNINSTALLER
+    !insertmacro xingmangAppFunctions ""
     !ifdef INSTALL_MODE_PER_ALL_USERS
       !include "installer-relocation.nsh"
     !endif
@@ -685,10 +850,22 @@ Var xingmangManifestUninstaller
         ${EndIf}
         DetailPrint "旧版本的卸载程序没能挪开旧文件。"
         DetailPrint "（排查用代码：$R0）"
-        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION|MB_TOPMOST|MB_SETFOREGROUND "新版本这次没装上：旧版本的文件被别的程序占着，挪不走。旧版本没动，照样能用。$\r$\n$\r$\n请先保存工作。点「重试」会强制关闭你在本次登录中打开的星芒，再装一次。$\r$\n$\r$\n如果其他人也在用星芒，请等他们保存工作并退出后再试。" /SD IDCANCEL IDRETRY xingmangOldUninstallRetry
+        ${If} $xingmangUninstallRoot == "HKEY_CURRENT_USER"
+          StrCpy $R1 $xingmangUserAppDirectory
+        ${Else}
+          StrCpy $R1 $xingmangShellAppDirectory
+        ${EndIf}
+        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION|MB_TOPMOST|MB_SETFOREGROUND "新版本这次没装上：旧版本的文件被别的程序占着，挪不走。旧版本没动，照样能用。$\r$\n$\r$\n请先保存工作。点「重试」会强制关闭你在本次登录中从以下位置打开的星芒，再装一次。$\r$\n$R1$\r$\n$\r$\n如果其他人也在用星芒，请等他们保存工作并退出后再试。" /SD IDCANCEL IDRETRY xingmangOldUninstallRetry
         SetErrorLevel 2
         Quit
       xingmangOldUninstallRetry:
+        # 只读这次失败的那份记录。安装位置自清单核对后变了就停，不改用新位置。
+        StrCpy $xingmangAppDirectory $R1
+        ${If} $xingmangUninstallRoot == "HKEY_CURRENT_USER"
+          !insertmacro xingmangRequireAppLocation HKCU
+        ${Else}
+          !insertmacro xingmangRequireAppLocation SHELL_CONTEXT
+        ${EndIf}
         !insertmacro xingmangCloseDesktopApp
         !insertmacro xingmangRequireAppStopped
         Push $xingmangUninstallRoot
@@ -698,6 +875,7 @@ Var xingmangManifestUninstaller
   !endif
 
   !ifdef BUILD_UNINSTALLER
+    !insertmacro xingmangAppFunctions "un."
     # 把一个顶层条目挪进 $PLUGINSDIR\old-install（升级路径专用）。
     # 入栈 "\条目名"，出栈 0 表示成功，否则是挪不动的那个文件的完整路径。
     # 清单里有、目录里已经没了的算成功：没有东西要挪，当成挪不动的话以后每次升级都卡在这一项。

@@ -455,17 +455,23 @@ test('retrying and both builder entry points use the same scoped close and check
   const builder = fs.readFileSync(require.resolve('app-builder-lib/templates/nsis/include/allowOnlyOneInstallerInstance.nsh'), 'utf8')
   assert.match(builder, /!ifmacrodef customCheckAppRunning\s+!insertmacro customCheckAppRunning\s+!else/)
   const check = bodyOf(contents, '!macro customCheckAppRunning', '!macroend')
-  for (const entry of [check, retry]) {
+  assert.match(check, /StrCpy \$xingmangAppDirectory \$INSTDIR[\s\S]*Call un\.xingmangConfirmAppExit[\s\S]*Call xingmangConfirmAppExit/)
+  const confirm = bodyOf(contents, 'Function ${PREFIX}xingmangConfirmAppExit', 'FunctionEnd')
+  for (const entry of [confirm, retry]) {
     assert.match(entry, /!insertmacro xingmangCloseDesktopApp[\s\S]*!insertmacro xingmangRequireAppStopped/)
   }
-  const kills = [...contents.matchAll(/^\s*nsExec::Exec `([^`]*taskkill[^`]*)`/gmi)]
-  assert.equal(kills.length, 2)
-  for (const [, command] of kills) {
-    // I14 仍须走系统目录，不能把用户打开的终端也一起关掉。
-    assert.match(command, /^"\$SYSDIR\\taskkill\.exe" /)
-    assert.match(command, /\/FI "SESSION eq \$R1" \/FI "USERNAME eq \$R7\\\$R6"/)
-    assert.doesNotMatch(command, /\/T\b/i)
-  }
+  const inspect = bodyOf(contents, 'Function ${PREFIX}xingmangInspectApp', 'FunctionEnd')
+  const owner = bodyOf(contents, 'Function ${PREFIX}xingmangCheckDesktopOwner', 'FunctionEnd')
+  // The 32-bit System plug-in needs an explicit DWORD dwSize, and the in/out
+  // length following the input value must be a destination, without a dot.
+  assert.match(contents, /\*\(i 556, i, i, p, i, i, i, i, i, &w260\) p \.R3/)
+  assert.match(inspect, /QueryFullProcessImageNameW\(p R9, i 0, w \.r2, \*i \$\{NSIS_MAX_STRLEN\} r3\)/)
+  // Check the full path, token session and desktop identity on the very same process handle.
+  assert.match(inspect, /QueryFullProcessImageNameW\(p R9,[\s\S]*\$xingmangAppDirectory\\\$1[\s\S]*CompareStringOrdinal[\s\S]*Call \$\{PREFIX\}xingmangCheckDesktopOwner[\s\S]*TerminateProcess\(p R9,/)
+  assert.match(owner, /OpenProcessToken\(p R9,[\s\S]*GetTokenInformation\(p r5, i 12,[\s\S]*GetTokenInformation\(p r5, i 1,[\s\S]*LookupAccountSidW/)
+  assert.match(owner, /CompareStringOrdinal\(w r8, i -1, w R6,[\s\S]*CompareStringOrdinal\(w r9, i -1, w R7,/)
+  assert.doesNotMatch(contents, /taskkill|nsProcess::|\/T\b/i)
+  assert.equal((contents.match(/::TerminateProcess\(/g) ?? []).length, 1)
   assert.match(retry, /!insertmacro xingmangRequireAppStopped\s+Push \$xingmangUninstallRoot\s+Call uninstallOldVersion\s+Goto xingmangOldUninstallCheck/)
   // 走回开头再看一遍结果：没起来照常装、成功就往下装、又失败再问。
   assert.ok(handle.indexOf('xingmangOldUninstallCheck:') < handle.indexOf('${If} ${Errors}'))
