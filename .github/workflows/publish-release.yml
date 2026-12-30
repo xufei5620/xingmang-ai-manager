@@ -1024,6 +1024,7 @@ jobs:
           node scripts/macos-dual-release.cjs prepare
           node e2e/macos-launch-smoke.mjs "$RUNNER_TEMP/developer-id-xm-$PACKAGE_VERSION"
           node e2e/macos-launch-smoke.mjs "$RUNNER_TEMP/developer-id-xm-$PACKAGE_VERSION" --arch x64
+          node scripts/macos-dual-release.cjs identify
 
       - name: Upload only the verified Developer ID Mac packages
         if: ${{ needs.release-tag.outputs.developer_id == 'true' }}

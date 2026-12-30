@@ -4,6 +4,8 @@ const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
 const { spawnSync } = require('node:child_process')
+const { createRequire } = require('node:module')
+const plist = createRequire(require.resolve('app-builder-lib'))('plist')
 const {
   HOLDERS_SCRIPT_PATH,
   PRELOAD_PATH,
@@ -49,14 +51,22 @@ function harness(t, outcomes, overrides = {}) {
   const lines = []
   const dmgbuild = path.join(directory, 'toolset', 'dmgbuild')
   const args = ['-s', path.join(directory, 'settings.json'), VOLUME_NAME, imagePath]
-  const exec = createDmgbuildRetryExec(async (file, callArgs, options) => {
+  const exec = createDmgbuildRetryExec(async (file, callArgs, options, logOutput) => {
+    if (file === '/usr/bin/hdiutil' && callArgs[0] === 'info') {
+      assert.deepEqual(callArgs, ['info', '-plist'])
+      assert.equal(logOutput, false)
+      return overrides.info()
+    }
     calls.push({ file, args: callArgs, options, directory: fs.readdirSync(directory).sort() })
     if (path.basename(file) === 'hdiutil') return overrides.detach?.()
     return outcomes[calls.filter((call) => path.basename(call.file) !== 'hdiutil').length - 1]({ directory, imagePath })
   }, {
     fileExists: overrides.fileExists || (() => false),
     volumesRoot: overrides.volumesRoot,
-    wait: async (milliseconds) => { waits.push(milliseconds) },
+    wait: async (milliseconds) => {
+      waits.push(milliseconds)
+      overrides.onWait?.(milliseconds)
+    },
     writeLine: (line) => { lines.push(line) },
   })
   return { args, calls, directory, dmgbuild, exec, imagePath, lines, waits }
@@ -194,12 +204,89 @@ test('a leftover that cannot be removed ends the build instead of being built ov
   assert.deepEqual(run.waits, [])
 })
 
+function attachment(image, mount, disk = '/dev/disk2') {
+  return { 'image-path': image, 'system-entities': [
+    { 'dev-entry': disk }, { 'dev-entry': disk + 's1', 'mount-point': mount },
+  ] }
+}
+
+test('a same-name volume appearing or changing during either wait is never detached', async t => {
+  const volumesRoot = temporaryDirectory(t)
+  const mountPoint = path.join(volumesRoot, VOLUME_NAME)
+  for (const delay of RETRY_DELAYS_MS) {
+    for (const change of ['appeared', 'device', 'image', 'mount', 'ambiguous', 'unreadable', 'replaced', 'unrelated']) {
+      let mounted = false
+      let changed = false
+      let temporary
+      const fail = ({ directory }) => {
+        temporary = path.join(directory, '.temp12345678' + IMAGE_NAME)
+        fs.writeFileSync(temporary, 'incomplete')
+        mounted = change !== 'appeared'
+        throw busyError()
+      }
+      const attempts = delay === RETRY_DELAYS_MS[0] ? [fail] : [busy(), fail]
+      const run = harness(t, [...attempts, image('never')], {
+        volumesRoot, fileExists: file => file === mountPoint && mounted,
+        onWait: ms => {
+          if (ms !== delay) return
+          changed = mounted = true
+          if (change === 'replaced') {
+            fs.renameSync(temporary, temporary + '.old')
+            fs.writeFileSync(temporary, 'another image')
+          }
+        },
+        info: () => {
+          const other = path.join(run.directory, '.temp87654321' + IMAGE_NAME)
+          const own = attachment(temporary, mountPoint)
+          const foreign = attachment(other, mountPoint)
+          if (change === 'unrelated') return plist.build({ images: [foreign] })
+          if (!changed) return plist.build({ images: [own] })
+          if (change === 'unreadable') throw new Error('cannot read mounts')
+          const images = change === 'device' ? [attachment(temporary, mountPoint, '/dev/disk22')]
+            : change === 'image' ? [foreign] : change === 'ambiguous' ? [own, foreign]
+              : change === 'mount' ? [attachment(temporary, mountPoint + ' 1')] : [own]
+          return plist.build({ images })
+        },
+        detach: () => { mounted = false },
+      })
+      await assert.rejects(run.exec(run.dmgbuild, run.args, {}), isBusyDetachFailure, change)
+      assert.equal(run.calls.filter(call => call.file === '/usr/bin/hdiutil').length, 0, change)
+      assert.equal(run.calls.length, attempts.length, change)
+    }
+  }
+})
+
+test('a matching disk from a previous build is neither removed nor detached', async t => {
+  const directory = temporaryDirectory(t)
+  const volumesRoot = temporaryDirectory(t)
+  const mountPoint = path.join(volumesRoot, VOLUME_NAME)
+  const previous = path.join(directory, '.temp12345678' + IMAGE_NAME)
+  fs.writeFileSync(previous, 'previous')
+  let mounted = false
+  const run = harness(t, [() => {
+    mounted = true
+    throw busyError()
+  }, image('never')], {
+    directory, volumesRoot, fileExists: file => mounted && file === mountPoint,
+    info: () => plist.build({ images: [attachment(previous, mountPoint)] }),
+  })
+  await assert.rejects(run.exec(run.dmgbuild, run.args, {}), isBusyDetachFailure)
+  assert.equal(run.calls.length, 1)
+  assert.equal(fs.readFileSync(previous, 'utf8'), 'previous')
+})
+
 test('a volume left mounted by the failed attempt is released first, or there is no next attempt', async (t) => {
   const volumesRoot = temporaryDirectory(t)
   const mountPoint = path.join(volumesRoot, VOLUME_NAME)
   let mounted = false
-  const overrides = { volumesRoot, fileExists: (file) => file === mountPoint && mounted }
-  const busyAndMounted = () => {
+  let temporary
+  const overrides = {
+    volumesRoot, fileExists: (file) => file === mountPoint && mounted,
+    info: () => plist.build({ images: [attachment(temporary, mountPoint)] }),
+  }
+  const busyAndMounted = ({ directory }) => {
+    temporary = path.join(directory, '.temp12345678' + IMAGE_NAME)
+    fs.writeFileSync(temporary, 'writable')
     mounted = true
     throw busyError()
   }
@@ -208,7 +295,8 @@ test('a volume left mounted by the failed attempt is released first, or there is
   await released.exec(released.dmgbuild, released.args, {})
   assert.deepEqual(released.calls.map((call) => path.basename(call.file)), ['dmgbuild', 'hdiutil', 'dmgbuild'])
   assert.equal(released.calls[1].file, '/usr/bin/hdiutil')
-  assert.deepEqual(released.calls[1].args, ['detach', '-force', mountPoint])
+  assert.deepEqual(released.calls[1].args, ['detach', '-force', '/dev/disk2'])
+  assert.equal(fs.existsSync(temporary), false)
 
   const stuck = harness(t, [busyAndMounted, image('never')], {
     ...overrides,
