@@ -10,6 +10,7 @@ type Enqueue = (lane: string, work: () => Promise<boolean>, needsPrevious: boole
 type Listener = (retries: readonly MemoryRetry[], bot?: CompanionDetail) => void
 
 interface Group {
+  readonly actionGroup: symbol
   items: RemovedMemory[]
   pending: number
   timer?: ReturnType<typeof setTimeout>
@@ -142,6 +143,7 @@ export function createMemoryUndo(scope: AbortSignal, service: () => BotsApi, sho
     showToast({
       text: items.length === 1 ? '已删除记忆' : botCount === 1 ? `已删除 ${items.length} 条记忆` : `已从 ${botCount} 个 Bot 删除 ${items.length} 条记忆`,
       actionLabel: '撤销',
+      actionGroup: batch.actionGroup,
       signal: scope,
       onAction() {
         if (batch.items !== items || scope.aborted) return
@@ -155,7 +157,7 @@ export function createMemoryUndo(scope: AbortSignal, service: () => BotsApi, sho
     if (scope.aborted) return Promise.resolve(false)
     forgetRetries(item.companionId, new Set([item.memoryId]))
     // 按点击时刻合并，即使第二次写盘比第一条提示的显示时间还长。
-    const batch = group ??= { items: [], pending: 0 }
+    const batch = group ??= { items: [], pending: 0, actionGroup: Symbol() }
     clearTimeout(batch.timer)
     batch.pending += 1
     return enqueue(item.companionId, () => write({

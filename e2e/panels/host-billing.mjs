@@ -9,7 +9,7 @@ function installFakeBridge() {
   const ok = (data) => ({ ok: true, data })
   const fail = (code, customerMessage) => ({ ok: false, error: { code, customerMessage, retryable: false } })
   const calls = []
-  const listeners = { account: new Set(), billing: new Set(), payments: new Set(), invoice: new Set(), window: new Set() }
+  const listeners = { account: new Set(), billing: new Set(), payments: new Set(), invoice: new Set(), window: new Set(), storage: new Set() }
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
@@ -22,6 +22,7 @@ function installFakeBridge() {
   })
   let previousQuote = null
   let payment = setup.payment ? { statusRevision: 1, ...setup.payment } : null
+  let folder = { sessionRevision: 1, state: 'ready', createdByDefault: false }
   // 模拟桥按发送顺序处理关窗和查询。客户连着点时，关窗的通知会在下一次查询途中才送达。
   const pendingDismissals = []
   const dismiss = (reply) => setup.deferDismissal
@@ -191,6 +192,15 @@ function installFakeBridge() {
     domains: {
       list: async () => ok({ ready: setup.domains ?? ['payments', 'usage', 'invoice'], failed: setup.failedDomains ?? [] }),
       forSession: () => ({
+        settings: partly({ subscribe: quiet }),
+        storage: {
+          subscribe: listen('storage'),
+          getState: async () => {
+            const initial = folder
+            if (setup.holdFolder) await new Promise((resolve) => { window.fakeHost.finishFolderRead = resolve })
+            return ok(initial)
+          },
+        },
         payments: {
           getCurrent: async () => {
             if (window.fakeHost.historyReview && (!payment || payment.acknowledged)) return historyBlocked()
@@ -302,6 +312,10 @@ function installFakeBridge() {
   window.fakeHost.historyReview = setup.historyReview
   window.fakeHost.usageRows = usageRows
   window.fakeHost.changedPrices = setup.changedPrices
+  window.fakeHost.setFolder = (state) => {
+    folder = { ...folder, state }
+    emit('storage', { type: 'storage-changed', sessionRevision: 1, snapshot: folder })
+  }
   window.fakeHost.requestUsage = () => emit('window', { type: 'page-requested', page: 'usage', source: 'notification' })
 }
 
@@ -1468,6 +1482,111 @@ export default function register({ check, open, visit }) {
     ...priorOrder, tradeNo: 'SUBUSR-prior', kind: 'subscription', stage: 'unconfirmed', planId: 3, planTitle: '进阶套餐',
     topupAmount: null, creditedUsd: null, payable: { amount: 10, currency: 'CNY' }, confirmation: { quoted: { amount: 10, currency: 'USD' } },
   }
+
+  const continueKept = (page) => page.locator('.xm-toast').getByRole('button', { name: '继续支付' })
+  async function leaveKeptPayment(page, setup = {}) {
+    await openRecharge(page, { payment: { ...priorOrder, stage: 'waiting' }, ...setup })
+    await payDialog(page).getByRole('button', { name: '取消' }).click()
+    await continueKept(page).waitFor()
+    await page.keyboard.press('Escape')
+    await settings(page).waitFor({ state: 'detached' })
+  }
+
+  check('a kept payment toast reopens only the original order once after closing settings', async (page) => {
+    await leaveKeptPayment(page)
+    await continueKept(page).evaluate((button) => { button.click(); button.click() })
+    await payDialog(page).getByText('等待支付宝付款').waitFor()
+    assert.deepEqual(await called(page, 'reopen'), [[{ tradeNo: priorOrder.tradeNo }]])
+    assert.deepEqual(await called(page, 'createTopup'), [])
+  })
+
+  check('a kept plan toast returns from a different section without confirming a new price', async (page) => {
+    await openRecharge(page, { payment: quotedPlan })
+    await payDialog(page).getByRole('button', { name: '暂不支付' }).click()
+    await tier(page, '订单发票').click()
+    await continueKept(page).click()
+    await payDialog(page).getByText('本单按人民币收取 ¥10.00').waitFor()
+    assert.deepEqual(await called(page, 'reopen'), [[{ tradeNo: quotedPlan.tradeNo }]])
+    assert.deepEqual(await called(page, 'createSubscription'), [])
+  })
+
+  async function switchCustomer(page) {
+    await page.evaluate(() => window.fakeHost.emitAccount({ type: 'account-scope-reset', sessionRevision: 2, lease: null }))
+    await page.evaluate(() => window.fakeHost.emitAccount({ type: 'session-changed', session: { ...window.fakeHost.session, sessionRevision: 3, lease: { siteId: 'xm', userId: 8, sessionRevision: 3 }, account: { userId: 8, username: '乙', displayName: '乙', group: 'default' } } }))
+    await page.getByText('乙', { exact: true }).first().waitFor()
+  }
+
+  check('a kept payment toast cannot follow a customer into the next account', async (page) => {
+    await leaveKeptPayment(page)
+    await switchCustomer(page)
+    assert.equal(await continueKept(page).count(), 0)
+    assert.deepEqual(await called(page, 'reopen'), [])
+  })
+
+  check('a late kept payment response cannot open settings for the next account', async (page) => {
+    await leaveKeptPayment(page, { hold: 'reopen' })
+    await continueKept(page).click()
+    await page.waitForFunction(() => !!window.fakeHost.release)
+    await switchCustomer(page)
+    await page.evaluate(() => {
+      window.fakeHost.release()
+      return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    })
+    assert.equal(await settings(page).count(), 0)
+    assert.equal(await payDialog(page).count(), 0)
+    assert.deepEqual(await called(page, 'reopen'), [[{ tradeNo: priorOrder.tradeNo }]])
+    assert.deepEqual(await called(page, 'createTopup'), [])
+  })
+
+  check('an old kept payment cannot open the order that replaced it', async (page) => {
+    await leaveKeptPayment(page)
+    await push(page, { tradeNo: 'USR-other' })
+    await continueKept(page).click()
+    await page.locator('.xm-toast', { hasText: '订单已变' }).waitFor()
+    assert.equal(await payDialog(page).count(), 0)
+    assert.deepEqual(await called(page, 'reopen'), [[{ tradeNo: priorOrder.tradeNo }]])
+    assert.deepEqual(await called(page, 'createTopup'), [])
+  })
+
+  const withStorage = { domains: ['payments', 'settings', 'storage', 'deviceData'] }
+
+  check('a storage warning waits behind a kept payment after leaving recharge settings', async (page) => {
+    await openRecharge(page, { ...withStorage, payment: { ...priorOrder, stage: 'waiting' } })
+    await payDialog(page).getByRole('button', { name: '取消' }).click()
+    await page.evaluate(() => window.fakeHost.setFolder('unavailable'))
+    await page.keyboard.press('Escape')
+    await settings(page).waitFor({ state: 'detached' })
+    await continueKept(page).click()
+    await payDialog(page).waitFor()
+    await page.locator('.xm-toast', { hasText: '未找到素材文件夹' }).waitFor()
+  })
+
+  check('closing settings announces only the latest unresolved storage problem', async (page) => {
+    await openRecharge(page, { ...withStorage, holdFolder: true })
+    await page.evaluate(() => {
+      window.fakeHost.setFolder('unavailable')
+      window.fakeHost.setFolder('ready')
+      window.fakeHost.setFolder('move-paused')
+      window.fakeHost.finishFolderRead()
+    })
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+    await page.keyboard.press('Escape')
+    await settings(page).waitFor({ state: 'detached' })
+    await page.locator('.xm-toast', { hasText: '上次更换素材文件夹未完成' }).waitFor()
+  })
+
+  check('a storage warning that cleared while settings were open is not marked as seen', async (page) => {
+    await openRecharge(page, withStorage)
+    await page.evaluate(() => {
+      window.fakeHost.setFolder('unavailable')
+      window.fakeHost.setFolder('ready')
+    })
+    await page.keyboard.press('Escape')
+    await settings(page).waitFor({ state: 'detached' })
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+    await page.evaluate(() => window.fakeHost.setFolder('unavailable'))
+    await page.locator('.xm-toast', { hasText: '未找到素材文件夹' }).waitFor()
+  })
 
   for (const mode of ['topup', 'balance']) {
     check(`a declined plan quote allows a new ${mode} without opening the old checkout`, async (page) => {

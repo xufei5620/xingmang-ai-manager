@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { createToastQueue, dismissToast, emptyToastLine, readingMilliseconds, receiveToast, shortenQuotedNames, Toast } from './Toast'
+import { createToastQueue, dismissToast, emptyToastLine, readingMilliseconds, receiveToast, shortenQuotedNames, Toast, type ToastLine } from './Toast'
 
 const longName = `${'第三季度各门店销售明细汇总'.repeat(8)}.xlsx`
 
@@ -64,6 +64,40 @@ describe('Toast', () => {
     expect(receiveToast(line, { ...undo, signal: owner.signal })).toBe(line)
   })
 
+  it('loses no action even when labels and notices are identical, time-sensitive ones first', () => {
+    const result: string[] = []
+    let shown: ToastLine['shown']
+    const queue = createToastQueue((message) => { shown = message })
+    queue.show({ text: '没有存上', actionLabel: '重新保存', important: true, onAction: () => result.push('save') })
+    queue.show({ text: '已复制' })
+    queue.show({ text: '已删除', actionLabel: '撤销', onAction: () => result.push('first') })
+    queue.show({ text: '请核对账号', important: true })
+    queue.show({ text: '已删除', actionLabel: '撤销', onAction: () => result.push('second') })
+    queue.show({ text: '订单已保留', actionLabel: '继续支付', onAction: () => result.push('pay') })
+    // “重新保存”给几颗过会儿就没了的按钮让一下，轮完再回来，后面才是没有按钮的。
+    for (const key of [3, 5, 6, 1]) {
+      expect(shown?.key).toBe(key)
+      shown?.onAction?.()
+      queue.dismiss(key)
+    }
+    expect(result).toEqual(['first', 'second', 'pay', 'save'])
+    expect(shown?.text).toBe('请核对账号')
+    queue.dismiss(4)
+    expect(shown?.text).toBe('已复制')
+    queue.dispose()
+  })
+
+  it('skips a cancelled queued action without losing the next live one', () => {
+    const owner = new AbortController()
+    const save = { key: 1, text: '没有存上', actionLabel: '重新保存' }
+    const undo = { key: 2, text: '已删除', actionLabel: '撤销', signal: owner.signal }
+    const pay = { key: 3, text: '订单已保留', actionLabel: '继续支付' }
+    const line = [save, undo, pay].reduce(receiveToast, emptyToastLine)
+    owner.abort()
+    expect(line.shown).toBe(save)
+    expect(dismissToast(line)).toEqual({ shown: pay, waiting: [] })
+  })
+
   it('shows anything newer at once when nothing would be lost', () => {
     const saved = { key: 1, text: '已保存' }
     const copied = { key: 2, text: '已复制' }
@@ -71,7 +105,21 @@ describe('Toast', () => {
     const newerUndo = { key: 4, text: '画布已删除', actionLabel: '撤销' }
     expect([saved, copied].reduce(receiveToast, emptyToastLine)).toEqual({ shown: copied, waiting: [] })
     expect([saved, undo].reduce(receiveToast, emptyToastLine).shown).toBe(undo)
-    expect([undo, newerUndo].reduce(receiveToast, emptyToastLine).shown).toBe(newerUndo)
+    const both = [undo, newerUndo].reduce(receiveToast, emptyToastLine)
+    expect(both).toEqual({ shown: undo, waiting: [newerUndo] })
+    expect(dismissToast(both)).toEqual({ shown: newerUndo, waiting: [] })
+  })
+
+  it('updates a combined undo in place without replacing another action or keeping a stale callback', () => {
+    const batch = Symbol()
+    const first = { key: 1, text: '订单已保留', actionLabel: '继续支付' }
+    const one = { key: 2, text: '已删除', actionLabel: '撤销', actionGroup: batch }
+    const unrelated = { ...one, key: 3, actionGroup: Symbol() }
+    const both = { ...one, key: 4, text: '已删除 2 个素材' }
+    const line = [first, one, unrelated, both].reduce(receiveToast, emptyToastLine)
+    expect(line).toEqual({ shown: first, waiting: [both, unrelated] })
+    const more = { ...one, key: 5, text: '已删除 3 个素材' }
+    expect(receiveToast(dismissToast(line), more)).toEqual({ shown: more, waiting: [unrelated] })
   })
 
   it('keeps both important notices ahead of a routine success while giving undo priority', () => {

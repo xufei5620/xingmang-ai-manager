@@ -501,6 +501,7 @@ export function createPaymentController(options: PaymentControllerOptions) {
     subscribe: store.subscribe,
     /** 开始听主进程的消息，并读一次还没看完结果的那一单。返回的函数用来停。 */
     connect,
+    isConnected: () => !disposed,
     place,
     notifyFailure,
     canRetry(payment: PaymentSnapshot) {
@@ -511,11 +512,13 @@ export function createPaymentController(options: PaymentControllerOptions) {
     /** 从提示、订单里点“继续支付”：回到同一单，不能回去就只把它摆出来。 */
     resume(tradeNo?: string) {
       const { payment, placing, busy } = store.getState()
-      if (disposed || !payment || placing || busy) return
-      if (tradeNo !== undefined && tradeNo !== payment.tradeNo) {
-        if (payment.otherConfirmableTradeNos?.includes(tradeNo)) void resumeQuote(tradeNo)
+      if (disposed || placing || busy) return
+      if (tradeNo !== undefined && tradeNo !== payment?.tradeNo) {
+        if (payment?.otherConfirmableTradeNos?.includes(tradeNo)) void resumeQuote(tradeNo)
+        else options.notify('订单已变化，请到订单发票查看。')
         return
       }
+      if (!payment) return
       if (hasQuote(payment) && payment.canReopen) return void resumeQuote(payment.tradeNo)
       dismissed.delete(payment.tradeNo)
       patch({ open: true })
