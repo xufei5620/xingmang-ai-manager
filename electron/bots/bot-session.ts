@@ -11,7 +11,7 @@ import type { BotEngine, EngineContext, FinishedRun } from './bot-engine'
 import { BotRequestError, BotStepError } from './bot-errors'
 import { invalid } from './bot-input'
 import { archiveTidy, botLimits, pushHistory, subscriptionStopDetail, type StoredBot, type StoredDraft, type StoredRun, type StoredTidy } from './bot-schema'
-import type { BotStore } from './bot-store'
+import { BotRecordError, type BotStore } from './bot-store'
 import { describeTidy, isSetUp, type BotActivity } from './bot-view'
 import type { CompanionKind, CompanionRunOutcome, CompanionRunRecord, CompanionStopReason } from './contract'
 import { rewindAnswer } from './custom-engine'
@@ -176,6 +176,38 @@ function failDraft(bot: StoredBot, draft: StoredDraft, message: string): StoredB
   return { ...bot, run: null, last: phase === 'reviewing' ? bot.last : null, failures: null, draft: { ...draft, revision: draft.revision + 1, phase, failedAt, failureMessage: message.slice(0, 200) } }
 }
 
+function describeRun(bot: StoredBot, run: StoredRun, outcome: CompanionRunOutcome, summary: string): CompanionRunRecord {
+  return { runId: run.runId, companionId: bot.botId, outcome: run.late && outcome === 'completed' ? 'completed-late' : outcome, scheduledFor: run.scheduledFor, startedAt: run.startedAt, summary: summary.slice(0, 200) }
+}
+
+interface RunFailure {
+  stopReason: CompanionStopReason | null
+  step: string
+  summary: string
+  detail?: string
+}
+
+function failedRun(bot: StoredBot, { stopReason, step, summary, detail }: RunFailure): StoredBot {
+  const count = bot.failures?.step === step ? bot.failures.count + 1 : 1
+  const reason = stopReason ?? (count >= 3 ? 'failed-repeatedly' : null)
+  const run = bot.run!
+  if (bot.draft) {
+    const message = stopReason === 'result-unknown' ? `${summary}，本次可能已经扣费` : summary
+    return failDraft({ ...bot, stopReason, stopDetail: detail ?? null }, bot.draft, message)
+  }
+  const rewound = stopReason === null ? rewindAnswer(bot) : null
+  if (rewound) return { ...rewound, stopDetail: `${step}：${summary}`.slice(0, 200), last: describeRun(bot, run, 'failed', summary) }
+  // 额度恢复后点继续，仍用上次确认过的材料。
+  const keepsRun = reason === 'insufficient-balance' || reason === 'subscription-limit'
+    || reason === 'ai-unavailable' || reason === 'result-unknown' || reason === 'ran-too-long'
+  return {
+    ...bot, stopReason: reason, stopDetail: stopReason === null ? `${step}：${summary}`.slice(0, 200) : detail ?? null,
+    failures: stopReason === null ? { step, count } : bot.failures,
+    last: describeRun(bot, run, 'failed', summary),
+    run: keepsRun ? run : null, question: null,
+  }
+}
+
 /** 一个账号登录期间的全部 Bot。退出或换账号就整个作废，晚到的结果不写。 */
 export function createBotSession(options: BotSessionOptions) {
   const { owner, store, engines, now, onChange, onError } = options
@@ -251,6 +283,7 @@ export function createBotSession(options: BotSessionOptions) {
       try {
         await store.save(owner, bot, isCurrent)
       } catch (error) {
+        if (error instanceof BotRecordError) throw error
         if (stage && !bot.draft && entry.bot.run && isCurrent() && entry.active?.kind === 'run') {
           const { runId, startedAt, phase } = entry.bot.run
           entry.pendingSave = {
@@ -319,10 +352,6 @@ export function createBotSession(options: BotSessionOptions) {
 
   function engineOf(bot: StoredBot): BotEngine | undefined {
     return engines[bot.draft?.phase === 'writing' ? 'describe' : bot.kind]
-  }
-
-  function describeRun(bot: StoredBot, run: StoredRun, outcome: CompanionRunOutcome, summary: string): CompanionRunRecord {
-    return { runId: run.runId, companionId: bot.botId, outcome: run.late && outcome === 'completed' ? 'completed-late' : outcome, scheduledFor: run.scheduledFor, startedAt: run.startedAt, summary: summary.slice(0, 200) }
   }
 
   interface StartOptions {
@@ -448,17 +477,25 @@ export function createBotSession(options: BotSessionOptions) {
     return queueWrite(entry, async () => {
       const pending = entry.pendingSave
       if (!pending || pending.notice.id !== saveAnswerId || entry.active) throw invalid('这份回答已不在等待保存，请查看当前结果')
-      const { snapshot, stage } = pending
+      const { snapshot } = pending
+      let stage = pending.stage
       // 等清理空间期间错过的自动任务不补跑，免得刚点完保存就又发一次。
-      const bot = { ...snapshot, ...rearmed(snapshot) }
+      let bot: StoredBot = { ...snapshot, ...rearmed(snapshot) }
       const engine = engineOf(bot)
       if (stage === 'answer' && (!engine || bot.run?.answer == null)) throw invalid()
       try {
         await store.save(owner, bot, isCurrent)
       } catch (error) {
         assertCurrent()
-        onError(error)
-        throw new BotRequestError('OPERATION_FAILED', saveMessage(error))
+        if (!(error instanceof BotRecordError)) {
+          onError(error)
+          throw new BotRequestError('OPERATION_FAILED', saveMessage(error))
+        }
+        // 第一次可能在加密时就失败，补存时才知道超限。只保存失败记录，不再处理这份回答。
+        bot = failedRun({ ...entry.bot, ...rearmed(entry.bot) }, recordRejection(error))
+        stage = 'result'
+        entry.pendingSave = { ...pending, stage, snapshot: bot }
+        await store.save(owner, bot, isCurrent)
       }
       assertCurrent()
       entry.bot = bot
@@ -473,7 +510,12 @@ export function createBotSession(options: BotSessionOptions) {
     })
   }
 
-  function classifyFailure(active: ActiveWork, error: unknown, handedOver: boolean): { stopReason: CompanionStopReason | null; step: string; summary: string; detail?: string } {
+  function recordRejection(error: BotRecordError): RunFailure {
+    return { stopReason: null, step: '保存结果', summary: error.message }
+  }
+
+  function classifyFailure(active: ActiveWork, error: unknown, handedOver: boolean): RunFailure {
+    if (error instanceof BotRecordError) return recordRejection(error)
     if (active.tooLong) return { stopReason: 'ran-too-long', step: '运行', summary: '运行满 1 小时' }
     if (error instanceof UnattendedModelError) {
       if (error.kind === 'unknown') return { stopReason: 'result-unknown', step: '等待 AI 回复', summary: '没有收到 AI 的回复' }
@@ -492,27 +534,8 @@ export function createBotSession(options: BotSessionOptions) {
   }
 
   function recordFailure(entry: Entry, active: ActiveWork, error: unknown, handedOver: boolean): Promise<void> {
-    const { stopReason, step, summary, detail } = classifyFailure(active, error, handedOver)
-    return update(entry, (bot) => {
-      const count = bot.failures?.step === step ? bot.failures.count + 1 : 1
-      const reason = stopReason ?? (count >= 3 ? 'failed-repeatedly' : null)
-      const run = bot.run!
-      if (bot.draft) {
-        const message = stopReason === 'result-unknown' ? `${summary}，本次可能已经扣费` : summary
-        return failDraft({ ...bot, stopReason, stopDetail: detail ?? null }, bot.draft, message)
-      }
-      const rewound = stopReason === null ? rewindAnswer(bot) : null
-      if (rewound) return { ...rewound, stopDetail: `${step}：${summary}`.slice(0, 200), last: describeRun(bot, run, 'failed', summary) }
-      // 额度恢复后点继续，仍用上次确认过的材料。
-      const keepsRun = reason === 'insufficient-balance' || reason === 'subscription-limit'
-        || reason === 'ai-unavailable' || reason === 'result-unknown' || reason === 'ran-too-long'
-      return {
-        ...bot, stopReason: reason, stopDetail: stopReason === null ? `${step}：${summary}`.slice(0, 200) : detail ?? null,
-        failures: stopReason === null ? { step, count } : bot.failures,
-        last: describeRun(bot, run, 'failed', summary),
-        run: keepsRun ? run : null, question: null,
-      }
-    })
+    const failure = classifyFailure(active, error, handedOver)
+    return update(entry, (bot) => failedRun(bot, failure))
   }
 
   /** 马上停。整理到一半的等手上这一个文件搬完，把数字报准。 */
