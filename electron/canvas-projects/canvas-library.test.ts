@@ -15,6 +15,35 @@ async function opened() {
 }
 
 describe('canvas library', () => {
+  it('drops pending slots if the session check at the end of the lock fails', async () => {
+    const { library, folder } = await opened()
+    const interrupted: typeof folder = {
+      ...folder,
+      async change(work) {
+        await folder.change(work)
+        throw new Error('login changed')
+      },
+    }
+    const changed = vi.fn()
+    await expect(library.reserve(interrupted, [randomUUID()], changed)).rejects.toThrow('login changed')
+    await expect(library.requireRoom(folder, 5_000)).resolves.toBeUndefined()
+    expect(changed).not.toHaveBeenCalled()
+  })
+
+  it('isolates occupied slots by site and user and keeps a slot across a fresh login', async () => {
+    const { fixture, library, folder } = await opened()
+    const historical = await canvasFixture({ siteId: 'solov-api' })
+    const slot = randomUUID()
+    await library.reserve(folder, [slot], vi.fn())
+    await expect(library.requireRoom(historical.folder(), 5_000)).resolves.toBeUndefined()
+    await fixture.switchAccount(8)
+    await expect(library.requireRoom(fixture.folder(), 5_000)).resolves.toBeUndefined()
+    await fixture.switchAccount(7)
+    await expect(library.requireRoom(fixture.folder(), 5_000)).rejects.toMatchObject({ code: 'LIMIT_REACHED' })
+    await library.release(fixture.folder(), [slot], vi.fn())
+    await expect(library.requireRoom(fixture.folder(), 5_000)).resolves.toBeUndefined()
+  })
+
   it('keeps every live entry when the library fills up and checks room before publishing an import', async () => {
     const { fixture, folder, library, projectId } = await opened()
     const directory = path.join(fixture.account(), 'projects', 'v1')
