@@ -57,6 +57,56 @@ async function fixture(teamwork: Partial<TeamworkDomains['teamwork']> = {}, task
 }
 
 describe('teamwork page session', () => {
+  it('retries only the unsaved revision on screen and keeps a newer result received during the save', async () => {
+    let finish!: () => void
+    const resume = vi.fn<TeamworkDomains['teamwork']['resume']>(async () => {
+      await new Promise<void>((resolve) => { finish = resolve })
+      return { ok: true as const, data: snapshot(4) }
+    })
+    const f = await fixture({ resume })
+    const shown = snapshot(3, { savePending: true })
+    f.emit(shown)
+    await f.session.retrySave({ ...shown, revision: 2 })
+    await f.session.retrySave({ ...shown, teamworkId: 'other' })
+    expect(resume).not.toHaveBeenCalled()
+    const first = f.session.retrySave(shown)
+    expect(f.session.getState().retryingSave).toBe(true)
+    await f.session.retrySave(shown)
+    const newer = snapshot(5, { savePending: true, status: 'completed', summary: ['新结果'] })
+    f.emit(newer)
+    finish()
+    await first
+    expect(f.session.getState()).toMatchObject({ snapshot: newer, retryingSave: false })
+    f.emit(snapshot(6, { status: 'completed' }))
+    await f.session.retrySave(snapshot(6))
+    expect(resume).toHaveBeenCalledExactlyOnceWith({ teamworkId: 't', revision: 3, retrySave: true })
+    f.stop()
+  })
+
+  it('keeps a refused save retryable without sending a draft or starting a new plan', async () => {
+    const unsaved = { ...failedPlan(), savePending: true }
+    const resume = vi.fn<TeamworkDomains['teamwork']['resume']>()
+      .mockResolvedValueOnce({ ok: false, error: { code: 'STORAGE_FAILED', customerMessage: '仍然无法保存', retryable: true } })
+      .mockResolvedValueOnce({ ok: true, data: { ...failedPlan(), revision: 4 } })
+    const sendMessage = vi.fn<TeamworkDomains['teamwork']['sendMessage']>()
+    const regeneratePlan = vi.fn<TeamworkDomains['teamwork']['regeneratePlan']>()
+    const f = await fixture({ sendMessage, regeneratePlan, resume, getByConversation: async () => ({ ok: true, data: unsaved }) })
+    f.session.changeDraft('补一行')
+    expect(await f.session.sendFollowUp('t', f.session.getState().draft.requestId)).toBe(false)
+    await f.session.regeneratePlan(unsaved)
+    expect(sendMessage).not.toHaveBeenCalled()
+    expect(regeneratePlan).not.toHaveBeenCalled()
+    await f.session.retrySave(unsaved)
+    expect(f.notify).toHaveBeenCalledExactlyOnceWith('仍然无法保存')
+    expect(f.session.getState()).toMatchObject({ snapshot: unsaved, retryingSave: false, draft: { text: '补一行' } })
+    expect(resume).toHaveBeenCalledTimes(1)
+    await f.session.retrySave(unsaved)
+    expect(resume).toHaveBeenCalledTimes(2)
+    expect(f.session.getState().snapshot?.savePending).toBeUndefined()
+    expect(f.session.getState().draft.text).toBe('补一行')
+    f.stop()
+  })
+
   it('delivers a message receipt to the reopened conversation even after the login API changed', async () => {
     const scope = {}
     const first = await fixture({}, {}, scope)

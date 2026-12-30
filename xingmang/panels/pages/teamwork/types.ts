@@ -129,6 +129,8 @@ export interface Teamwork {
   title: string
   request: string
   phase: TeamworkPhase
+  /** 进度和保存分开看，没写进磁盘时仍能查看已收到的结果。 */
+  savePending?: boolean
   coordinatorId: string
   permissionMode: ChatPermissionMode
   coordinatorRejected?: boolean
