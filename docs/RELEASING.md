@@ -324,10 +324,16 @@ git push origin v0.2.6
 
 #### 1.0 首次发布和同版补发
 
+首次发 1.0 前，先准备经典版原件记录。此时两站还要保留旧版根清单。
+
+1. 确认下文的 `release` 环境已限制到 `main`、设有批准人并配好独立的只读凭据。在 Actions 选 **inspect-rollback-legacy**，从 `main` 手动运行。批准这次读取后，作业只在运行摘要里给出一行 JSON 和一张核对表。它不能改存储、签发清单或填写环境变量。
+2. 批准人对照旧版发布记录和独立留存的源站清单，逐行核准站点、平台、版本、路径和 SHA-256。两站各查 Windows、Mac 和状态，状态行写更新时间。星芒站还查 Linux x64 和 arm64。两架构在源站和公开地址都不存在时摘要会注明，须确认符合实际。每份根清单都要与公开地址和同站同版本的备份逐字节一致。0.2.27 的 Mac 清单当时没有单独签名，尤其要对照留存的原件。
+3. 核准后，由批准人将摘要代码框内的**一整行 JSON** 原样存入 **Settings → Environments → release → Environment variables → ROLLBACK_LEGACY**。不加变量名或等号。缺件、内容不同或读取中途有变动，作业会指出路径并停止。先查明原因再重跑，不能用临时读到的值代替批准。核准后到首次发布前若有变动，重新核对。
+
 在批准上传前，核对 `release` 环境中的三份记录。各项都按原始字节核对，记录里不放凭据、状态正文或下载链接。
 
 - `ROLLBACK_ARCHIVES` 沿用 0.2.28 存档作业给出的原文。桌面批含两站 Windows、两站 Mac 和星芒站 Mac 正式签名线路，共五份。
-- `ROLLBACK_LEGACY` 仅用于旧作业没有写入对象编号的原件。按旧版发布记录和独立留存的源站清单，逐一核准两站根清单、状态、已有的星芒站 Linux 双架构清单，以及 0.2.27 根清单对应的同站同名版本备份。不得用发布时刚读到的值代替批准。记录是一个 JSON 对象，以含站点前缀的完整存储路径为键，例如 `xingmang-manager-api/manifests/0.2.27/latest-mac.yml`。每项填 `etag`（含原引号）、`lastModified`（与源站返回的时间原文一致）、`sha256`（原始字节的小写摘要），有 `VersionId` 的还要填 `versionId`。旧备份和根清单分别登记，旧备份只读。核不齐先停下交主控。0.2.28 回退归档仍须有存档作业写入的对象编号。
+- `ROLLBACK_LEGACY` 用上面核准的原文。它只记旧作业没写入对象编号的原件，根清单和 0.2.27 同名备份分别按完整存储路径登记，例如 `xingmang-manager-api/manifests/0.2.27/latest-mac.yml`。每项保留 `etag`（含原引号）、`lastModified`（源站返回的时间原文）、`sha256`（原始字节的小写摘要）及存在时的 `versionId`。旧备份只读。0.2.28 回退归档仍须有存档作业写入的对象编号，单独核准。
 - 只发 Windows 或 Mac 以后，在同一提交上补发另一个平台前，把上一次获批发布的 `ROLLBACK_RECORD.json` 原文保留在 `ROLLBACK_RECORD`。补发不改先发平台的原件。留好两次记录及各自的摘要。补发后按最新获批记录和指定站点、平台回退，Mac 两条线路始终一起核对。换批时清除旧批次的状态核对值。
 
 重跑失败的发布作业前，核对星芒站两条 Mac 线路和最新放量设置。若本次包含 Mac 且已有一条线路发出该版本，重跑会保留现有的暂停、比例和适用范围。
@@ -462,7 +468,7 @@ git push origin v0.2.6
 
 1. 打开 **Required reviewers**，把自己加进去。
 2. **Deployment branches** 限制为 `main`。
-3. 加下面九个 secret。**必须放环境级，不要放仓库级**：`workflow_dispatch` 可以指定任意分支，仓库级 secret 对任意分支可见。
+3. 将下表的 secret **只放在环境级**。`workflow_dispatch` 可以指定任意分支，仓库级 secret 对任意分支可见。
 
 | Secret | 是什么 | 谁用 |
 |---|---|---|
@@ -470,18 +476,20 @@ git push origin v0.2.6
 | `XINGMANG_MAC_SIGNING_P12_BASE64` | 发布签名证书（含私钥）导出的 `.p12`，base64 | macOS 出包 |
 | `XINGMANG_MAC_SIGNING_P12_PASSWORD` | 上面那个 `.p12` 的密码 | macOS 出包 |
 | `XINGMANG_MAC_SIGNING_SHA256` | 该证书的 SHA-256 指纹（不是机密，但要和上面成套；格式见 2.2） | macOS 出包 |
-| `R2_ACCOUNT_ID` | R2 账号 ID，拼 S3 端点用 | 上传 |
-| `R2_BUCKET` | 桶名 | 上传 |
+| `R2_ACCOUNT_ID` | R2 账号 ID，拼 S3 端点用 | 上传、核对原件 |
+| `R2_BUCKET` | 桶名 | 上传、核对原件 |
+| `R2_READ_ACCESS_KEY_ID` | 独立的 R2 只读凭据 | 仅 inspect-rollback-legacy |
+| `R2_READ_SECRET_ACCESS_KEY` | 同一对 R2 只读凭据 | 仅 inspect-rollback-legacy |
 | `R2_ACCESS_KEY_ID` | R2 凭据 | 上传 |
 | `R2_SECRET_ACCESS_KEY` | R2 凭据 | 上传 |
 | `XINGMANG_UPDATE_SIGNING_KEY` | 更新包签名私钥（Ed25519，PKCS8 DER 的 base64），生成方法见下面「更新包签名」 | 上传前给 Windows、macOS、Linux 的清单签名，旧版回退按下文限定的范围补签。`acceleration-nodes` 给在线加速节点签名；`service-status`、`rollback-release` 和发布作业给状态文件里的撤回名单、分批放量、最低版本签名（`docs/SERVICE-STATUS.md`「发布者签名」） |
 
-R2 凭据的**权限只给 `xingmang-manager/` 和 `xingmang-manager-api/`（0.2.27 起历史站那套包，见第 5 节「按站发布」）两个前缀的写入**，不要给整桶、不要给删除。
+核对原件的凭据只允许读取更新对象，不授予写入或删除权限，不复用上传凭据。上传凭据的**写入权限只给 `xingmang-manager/` 和 `xingmang-manager-api/`（0.2.27 起历史站那套包，见第 5 节「按站发布」）两个前缀**，不要给整桶、不要给删除。
 
 工作流这一边由 `scripts/workflow-secret-scope.test.cjs` 钉住（#1090）：读上表这些 secret 的作业必须挂 `environment: release`，读 COS 那两把的必须挂 `cos-sync`；仓库级只许巡检密钥 `XINGMANG_CLI_PATROL_KEY`、Claude 分组的巡检密钥 `XINGMANG_CLI_PATROL_KEY_CLAUDE`（2026-11-09 加，new-api 一把令牌只属于一个分组）和访问统计令牌 `CLOUDFLARE_ANALYTICS_TOKEN` 三把（2026-10-18 定，见 `COLLABORATION.md`「一次性探测工作流」）。新加一把 secret 不登记就过不了 CI。GitHub 上的 secret 实际放在哪一级，门禁看不到，要隔一段时间在设置里核一遍：
 
 1. **Settings → Secrets and variables → Actions**，看 **Repository secrets** 那一栏：只应该有上面那三把（或更少）。多出来的名字（`R2_`、`CSC_`、`XINGMANG_MAC_`、`XINGMANG_UPDATE_SIGNING_KEY`、`COS_`、`WIN_CSC_` 这些），先确认第 2 步的环境里有同名的一份，再把仓库级这份删掉：只挪不删等于没挪。
-2. **Settings → Environments → release**：Required reviewers 里有批准的人；Deployment branches and tags 只有 `main`；Environment secrets 里有上表九把。**cos-sync**：Deployment branches and tags 只有 `main`（它不设批准人，挡住别的分支全靠这一条）；Environment secrets 里有 `COS_SECRET_ID`、`COS_SECRET_KEY`。
+2. 在 **Settings → Environments → release** 核实 Required reviewers 里有批准人，Deployment branches and tags 只有 `main`，Environment secrets 里有上表各项。**cos-sync** 的 Deployment branches and tags 也只有 `main`（它不设批准人，挡住别的分支全靠这一条），Environment secrets 里有 `COS_SECRET_ID`、`COS_SECRET_KEY`。
 
 `.p12` 只能从钥匙串里导出、用 GitHub 的 secret 输入框直接粘，**不要经过任何聊天、工单或邮件**：那份私钥泄露等于别人能签出一个客户端会当成「同一发布者」的更新包。`XINGMANG_MAC_SIGNING_SHA256` 填的必须是 2.2 里登记的那张已发布证书的指纹，换一张证书会在签名预检那一步直接失败。
 
