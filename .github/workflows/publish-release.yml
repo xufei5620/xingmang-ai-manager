@@ -1525,6 +1525,15 @@ jobs:
             echo "sites=$SITES"
           } >> "$GITHUB_OUTPUT"
 
+      # 先写批号再签发和取整份摘要。只存档作业不复用这一步，重跑不能改变冻结原件。
+      - name: Stamp the release batch on every selected manifest
+        if: ${{ !startsWith(env.PACKAGE_VERSION, '0.') }}
+        env: &batch-scope
+          PLATFORMS: ${{ inputs.platforms }}
+          SITES: ${{ steps.feed.outputs.sites }}
+          DEVELOPER_ID: ${{ steps.feed.outputs.developer_id }}
+        run: node scripts/publish-batch.cjs stamp
+
       # 往更新目录写任何东西之前，先给 Windows 清单签名（更新包签名，见
       # electron/update-package-signature.ts）。Windows 安装包没有 Authenticode 签名，
       # latest.yml 又和安装包同放在 R2：只凭 SHA-512，拿到上传密钥的人换掉两者照样
@@ -1940,7 +1949,14 @@ jobs:
               --output "$output" --summary "$GITHUB_STEP_SUMMARY"
             if [ -f "$output" ]; then write=true; fi
           done
+          # 1.0 起即使比例不变也要把新批号写入本站状态，已有的停推比例不动。
+          if [[ "$PACKAGE_VERSION" != 0.* ]]; then write=true; fi
           echo "write=$write" >> "$GITHUB_OUTPUT"
+
+      - name: Bind the rollout to the selected batch before signing
+        if: ${{ !startsWith(env.PACKAGE_VERSION, '0.') }}
+        env: *batch-scope
+        run: node scripts/publish-batch.cjs status
 
       # 撤回名单、分批放量、最低版本签上发布者签名再传（D85，scripts/service-status-signature.cjs 开头）：
       # 0.2.25 起的客户端只认签过名的这几项。线上那份还没签过时，上一步就算放量不用改也会照原样重写一份交到这里，
@@ -1966,7 +1982,7 @@ jobs:
       # 过几分钟用 Re-run failed jobs 重跑：上传前那道关认得出同一批文件，会放行。洛杉矶那份
       # （xm-direct）是 nginx 原样转发这里、不加缓存（服务端 10-17 核过），不用另核。
       - name: Upload the rollout before the manifests switch
-        if: ${{ steps.rollout.outputs.write == 'true' }}
+        if: ${{ steps.rollout.outputs.write == 'true' && startsWith(env.PACKAGE_VERSION, '0.') }}
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
@@ -1999,6 +2015,49 @@ jobs:
           done
           echo "可以换清单了"
 
+      # 受信记录保留在本次获批运行中，不能从更新目录反推。只传记录，不传状态正文或凭据。
+      - name: Freeze the rollback record before switching any feed
+        id: freeze
+        if: ${{ !startsWith(env.PACKAGE_VERSION, '0.') }}
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+          SITES: ${{ steps.feed.outputs.sites }}
+          DEVELOPER_ID: ${{ steps.feed.outputs.developer_id }}
+          XM_MAC_SHA256: ${{ steps.mac-verified.outputs.xm_mac_sha256 }}
+          XM_DEVELOPER_ID_SHA256: ${{ steps.mac-verified.outputs.xm_developer_id_sha256 }}
+          ROLLBACK_ARCHIVES: ${{ vars.ROLLBACK_ARCHIVES }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: node scripts/publish-batch.cjs freeze
+
+      - name: Retain the rollback record for the approved run
+        if: ${{ !startsWith(env.PACKAGE_VERSION, '0.') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rollback-record-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ROLLBACK_RECORD.json
+          if-no-files-found: error
+
+      # 批次发布必须先核对冻结记录，按归档、放量、根清单的顺序条件写并读回。失败不走旧流程。
+      - name: Publish the frozen batch and verify both Mac feeds
+        if: ${{ !startsWith(env.PACKAGE_VERSION, '0.') }}
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+          SITES: ${{ steps.feed.outputs.sites }}
+          DEVELOPER_ID: ${{ steps.feed.outputs.developer_id }}
+          XM_MAC_SHA256: ${{ steps.mac-verified.outputs.xm_mac_sha256 }}
+          XM_DEVELOPER_ID_SHA256: ${{ steps.mac-verified.outputs.xm_developer_id_sha256 }}
+          RECORD_SHA256: ${{ steps.freeze.outputs.sha256 }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: node scripts/publish-batch.cjs publish
+
       # 第三步，且必须是最后一步：更新清单。到这里为止线上仍是旧版本，随时可以放弃。
       # 每份清单都在这一步，别的步骤一律不许碰它们 —— 顺手 cp 一次就让上面这道顺序
       # 形同虚设，由 scripts/publish-workflow-config.test.cjs 钉住。
@@ -2012,6 +2071,7 @@ jobs:
       # 两个站：先把两个站的备份都做完，再一起换。备份在哪个站停下，两个站的清单都还是旧的；
       # 各站的备份放在各自目录的 manifests/ 下，rollback-release 按站退。
       - name: Publish the update manifests
+        if: ${{ startsWith(env.PACKAGE_VERSION, '0.') }}
         env:
           XM_MAC_SHA256: ${{ steps.mac-verified.outputs.xm_mac_sha256 }}
           XM_DEVELOPER_ID_SHA256: ${{ steps.mac-verified.outputs.xm_developer_id_sha256 }}

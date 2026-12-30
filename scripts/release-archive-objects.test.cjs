@@ -21,6 +21,7 @@ function mockStorage(t) {
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }))
   fs.writeFileSync(path.join(cwd, 'candidate'), 'original')
   const script = `
+    node() { "$TEST_NODE" "$@"; }
     aws() {
       printf '%s\\n' "$*" >> calls
       case "$1 $2" in
@@ -40,6 +41,7 @@ function mockStorage(t) {
       cwd, timeout: 10_000, encoding: 'utf8',
       env: {
         PATH: '/usr/bin:/bin', RUNNER_TEMP: '.', HOME: '.', R2_ACCOUNT_ID: 'stub', R2_BUCKET: 'stub',
+        TEST_NODE: process.execPath.replaceAll('\\', '/'),
         HELPER: path.join(__dirname, 'put-rollback-object.sh').replaceAll('\\', '/'), RESULT: result,
       },
     })
@@ -53,6 +55,7 @@ function mockStorage(t) {
     for (const write of writes) {
       assert.ok(write.includes(' --if-none-match * '), write)
       assert.equal(write.includes(' --cache-control no-cache'), manifest)
+      if (manifest) assert.match(write, / --metadata object-id=[a-zA-Z0-9_-]+(?: |$)/)
     }
     assert.equal(calls.filter(line => line.startsWith('s3api get-object ')).length, result === 'created' ? 0 : 1)
   }
