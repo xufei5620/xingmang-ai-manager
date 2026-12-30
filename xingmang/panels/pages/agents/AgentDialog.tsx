@@ -105,7 +105,16 @@ function InstalledDetails({ tool, title, ...props }: AgentDialogProps & { tool: 
 
   if (tool.sources.length <= 1) {
     if (!onlySource && rows.length === 0) return null
-    return <div className="agents-card">{onlySource && <Row title="账号来源"><Plain>{onlySource.label}</Plain></Row>}{rows}</div>
+    return (
+      <div className="agents-card">
+        {onlySource && (tool.usesAnotherAccount
+          ? <Row title="账号来源"><Plain>正在使用另一个账号</Plain></Row>
+          : tool.sourceId === onlySource.id
+            ? <Row title="账号来源"><Plain>{onlySource.label}</Plain></Row>
+            : <Row title="账号来源" note="未连接"><Button onClick={() => choose(onlySource.id)}>连接{onlySource.label}</Button></Row>)}
+        {rows}
+      </div>
+    )
   }
   return (
     <>
