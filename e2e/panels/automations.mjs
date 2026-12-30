@@ -667,7 +667,7 @@ export default function register({ check, open, visit }) {
     const state = page.locator('.automations-run-state span span')
     assert.equal(await state.innerText(), `连续 3 次未完成，已暂停。${hint}`)
     assert.equal(await state.evaluate((node) => node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight), true)
-    assert.deepEqual(await page.locator('.automations-run').getByRole('button').allInnerTexts(), ['继续'])
+    assert.deepEqual(await page.locator('.automations-run').getByRole('button').allInnerTexts(), ['查看', '继续'])
   }))
 
   check('resuming a paused schedule never retries its unconfirmed run', (shared) => withHost(shared, async (page, entry) => {
