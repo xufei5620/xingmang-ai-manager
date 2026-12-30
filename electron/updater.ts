@@ -1068,6 +1068,32 @@ export const updateHandoffBlockedCode = 'UPDATE_HANDOFF_BLOCKED'
 export const updateHandoffBlockedMessage = `新版本已下载，但本机的安全设置不允许自动安装，重试也无法解决。${uiPageNames().updateByHand}。`
 const macPackageMissingMessage = '未找到已下载的安装包。请重新下载。'
 const updatePackageCheckFailedMessage = '已下载的安装包未能完成校验，为确保安全已停止安装。请点击「重新下载」重试。'
+const windowsPackageBusyMessage = '更新文件正被别的程序占用或无法读取。安装包已保留，请稍后重试。如仍失败，请检查文件夹权限。'
+
+function isWindowsFileBusy(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code
+  return code === 'EBUSY' || code === 'EPERM' || code === 'EACCES'
+}
+
+// Windows 扫描刚落盘的安装包时，短暂的读失败不代表内容有变。只重试读取，
+// 仍由原来的校验器重新打开并核对整份文件，摘要不符、路径不安全都不重试。
+async function verifyWindowsPackage(
+  verify: NonNullable<UpdaterRuntime['verifyPackageDigest']>,
+  path: string,
+  expected: string,
+  current: () => boolean,
+): Promise<boolean> {
+  for (const delay of [150, 350]) {
+    try {
+      return await verify(path, expected)
+    } catch (error) {
+      if (!isWindowsFileBusy(error)) throw error
+      await new Promise((resolve) => setTimeout(resolve, delay))
+      if (!current()) throw error
+    }
+  }
+  return verify(path, expected)
+}
 
 const updateSignatureRejectedMessage = `新版本已下载，但未通过本机系统校验，无法自动安装，重试也无法解决。${uiPageNames().updateByHand}。`
 
@@ -1323,6 +1349,8 @@ export function createUpdaterService(
   // 下载后 SHA-512（和发布者签名）核对通过的那个安装包，连同核对用的校验值。'system-installer' 通道
   // 把它原样交给系统安装程序；Windows 的交接（S01）按这个校验值在安装前再核一次，并交给提权脚本去核。
   let verifiedPackage: WindowsUpdateHandoffPackage | null = null
+  // 第一次读取就失败的包不能进入 downloaded。只留本地线索，重查到同一份清单项才复用。
+  let pendingWindowsPackage: { path: string; version: string; url: string | undefined; sha512: string } | null = null
   // Track the event, not just the version. A new download can reuse both the version and the cache path.
   let latestDownload = 0
   // 正在下载的那一次的看门狗（见 downloadWatched）；没在下载时为 null。
@@ -1552,6 +1580,7 @@ export function createUpdaterService(
   // 已经找到或下载好的版本刚被撤回：收回这个提议，界面回到「没有可装的更新」。
   const withdrawOffer = () => {
     verifiedPackage = null
+    pendingWindowsPackage = null
     lastOfferedInfo = null
     emit({
       phase: 'idle',
@@ -1888,9 +1917,15 @@ export function createUpdaterService(
     void (async () => {
       let unchanged: boolean
       try {
-        unchanged = await verifyPackageDigest(updatePackage.path, updatePackage.sha512)
+        unchanged = platform === 'win32'
+          ? await verifyWindowsPackage(verifyPackageDigest, updatePackage.path, updatePackage.sha512, canLaunch)
+          : await verifyPackageDigest(updatePackage.path, updatePackage.sha512)
       } catch (error) {
         if (stopIfSuperseded()) return
+        if (platform === 'win32' && isWindowsFileBusy(error)) {
+          failInstall({ code: 'UPDATE_PACKAGE_BUSY', message: windowsPackageBusyMessage })
+          return
+        }
         abortInstallQuit()
         if ((error as { code?: unknown } | null)?.code === 'ENOENT') {
           rejectDownloadedUpdate('UPDATE_PACKAGE_PATH_MISSING', updatePackageMissingMessage)
@@ -1943,7 +1978,11 @@ export function createUpdaterService(
         failInstall({ code: 'UPDATE_INSTALL_CANCELLED', message: updateInstallCancelledMessage })
         return
       }
-      failInstall({ code: 'UPDATE_HANDOFF_FAILED', message: windowsInstallLaunchFailedMessage, detail: outcome.reason.slice(0, 500) })
+      failInstall({
+        code: 'UPDATE_HANDOFF_FAILED',
+        message: '未能启动新版本安装。请点击「重新安装」重试。如仍失败，请检查安全软件的拦截记录或联系客服。',
+        detail: outcome.reason.slice(0, 500),
+      })
     })()
     return true
   }
@@ -2055,9 +2094,23 @@ export function createUpdaterService(
     }
     let matched: boolean
     try {
-      matched = await verifyPackageDigest(downloadedFile, expected)
+      matched = platform === 'win32'
+        ? await verifyWindowsPackage(verifyPackageDigest, downloadedFile, expected, () => !disposed && download === latestDownload)
+        : await verifyPackageDigest(downloadedFile, expected)
     } catch (error) {
       if (disposed || download !== latestDownload) return
+      if (platform === 'win32' && isWindowsFileBusy(error)) {
+        if (shouldWithdrawOffer(version)) {
+          withdrawOffer()
+          return
+        }
+        pendingWindowsPackage = { path: downloadedFile, version, url: entry?.url, sha512: expected }
+        clearDownloadRetry()
+        applyInfo('error', { ...event, version }, {
+          failedStep: 'download', error: { code: 'UPDATE_PACKAGE_BUSY', message: windowsPackageBusyMessage },
+        })
+        return
+      }
       rejectDownloadedUpdate(
         'UPDATE_PACKAGE_DIGEST_FAILED',
         platform === 'darwin' ? macPackageCheckFailure(error) : updatePackageCheckFailedMessage,
@@ -2195,6 +2248,7 @@ export function createUpdaterService(
       if (disposed || (installRequest && installWatchdogTimer)) return
       if (pausedAfterRollback() && (snapshot.phase !== 'downloading' || snapshot.availableVersion !== event.version)) return
       const download = ++latestDownload
+      pendingWindowsPackage = null
       if (blockIncompatibleMacUpdate(event)) return
       const manifest = localManifest(event)
       downloadedPackageBytes = resolveDownloadedPackageBytes(manifest, event.downloadedFile)
@@ -2859,6 +2913,19 @@ export function createUpdaterService(
       downloadedPackageBytes = null
       // 紧急更新可能在手动检查后接手。只有这次真正发起下载的选择才能留给安装阶段。
       manualUpdateRequested = mode === 'manual'
+      const pending = pendingWindowsPackage
+      pendingWindowsPackage = null
+      const offer = lastOfferedInfo
+      if (pending && offer && pending.version === offer.version && !shouldWithdrawOffer(offer.version)) {
+        const entry = manifestPackageEntry(offer, pending.path)
+        if (entry?.url === pending.url && manifestPackageDigest(offer, entry) === pending.sha512) {
+          // 新清单可能换了签名。不能沿用上次的核对结果，也不能把重试当作同意安装。
+          const download = ++latestDownload
+          emit({ phase: 'downloading', progress: null, error: null })
+          await verifyDownloadedUpdate({ ...offer, downloadedFile: pending.path }, download)
+          return cloneSnapshot(snapshot)
+        }
+      }
       const startedAt = Date.now()
       const receivedAtStart = readReceivedBytes()
       emit({ phase: 'downloading', progress: null, error: null })
@@ -3170,6 +3237,7 @@ export function createUpdaterService(
       inFlightRefresh = null
       downloadInFlight = null
       lastOfferedInfo = null
+      pendingWindowsPackage = null
       minimumFollowUpPromise = null
       resetMinimumFollowUp()
       endInstallRequest()

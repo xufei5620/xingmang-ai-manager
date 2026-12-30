@@ -225,6 +225,95 @@ describe('git-runtime-install', () => {
     expect(fs.existsSync(directory)).toBe(false)
   })
 
+  it.each([
+    ['SPAWN_FAILED', '无法启动 Git 安装程序'],
+    ['EPERM', '无法启动 Git 安装程序'],
+    ['EXIT_NON_ZERO', 'Git 安装程序未能完成安装'],
+  ])('does not download or launch the verified installer again after a local %s', async (code, reason) => {
+    const body = installerBytes(1)
+    const digest = createHash('sha256').update(body).digest('hex')
+    const fetch = vi.fn<typeof globalThis.fetch>(async input => streamResponse(body, String(input)))
+    const runProcess = vi.fn<GitRuntimeInstallerDependencies['runProcess']>(async plan => {
+      throw Object.assign(new Error('spawn ' + plan.executable), { code })
+    })
+    const events: GitRuntimeInstallProgress[] = []
+    const deps = dependencies({ fetch, runProcess, expectedSha256: () => digest })
+    const failure = await installGitRuntimeWith('x64', {
+      networkRegion: 'unknown', temporaryDirectoryMode: 'same-user', environment: userEnvironment,
+      onProgress: event => events.push(event),
+    }, deps).catch((error: Error) => error)
+
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(runProcess).toHaveBeenCalledOnce()
+    expect(failure).toBeInstanceOf(Error)
+    expect(failure.message).toContain(reason)
+    expect(events.at(-1)).toMatchObject({ phase: 'error', source: 'npmmirror', message: failure.message })
+    expect(events.map(event => event.message).join('\n')).not.toMatch(/更换下载地址|下载失败|spawn|\.exe|xingmang-git-runtime-test/)
+    expect(fs.existsSync(path.dirname(runProcess.mock.calls[0][0].executable))).toBe(false)
+  })
+
+  it.each([
+    ['EACCES', '拒绝访问'],
+    ['EPERM', '拒绝访问'],
+    ['EROFS', '无法写入'],
+    ['EBUSY', '文件被占用'],
+    ['ENOSPC', '磁盘空间不足'],
+  ])('reports a local %s while saving the download without switching sources or exposing the path', async (code, reason) => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(new Uint8Array([1])))
+    const deps = dependencies({ fetch })
+    const events: GitRuntimeInstallProgress[] = []
+    const open = vi.spyOn(fs.promises, 'open').mockRejectedValue(Object.assign(
+      new Error('open C:\\Users\\private\\Temp\\Git.exe'), { code, syscall: 'open' },
+    ))
+    try {
+      const failure = await installGitRuntimeWith('x64', {
+        networkRegion: 'unknown', temporaryDirectoryMode: 'same-user', environment: userEnvironment,
+        onProgress: event => events.push(event),
+      }, deps).catch((error: Error) => error)
+      expect(fetch).toHaveBeenCalledOnce()
+      expect(deps.runProcess).not.toHaveBeenCalled()
+      expect(failure).toBeInstanceOf(Error)
+      expect(failure.message).toContain(reason)
+      expect(events.at(-1)).toMatchObject({ phase: 'error', source: 'npmmirror', message: failure.message })
+      expect(events.map(event => event.message).join('\n')).not.toMatch(/更换下载地址|下载失败|private|Git\.exe/)
+    } finally {
+      open.mockRestore()
+    }
+  })
+
+  it('keeps the temporary directory private when Windows refuses to create it', async () => {
+    const deps = dependencies({
+      createTemporaryDirectory: async () => {
+        throw Object.assign(new Error('mkdir C:\\Users\\private\\Temp'), { code: 'EACCES' })
+      },
+    })
+    const events: GitRuntimeInstallProgress[] = []
+    await expect(installGitRuntimeWith('x64', {
+      networkRegion: 'unknown', onProgress: event => events.push(event),
+    }, deps)).rejects.toThrow(/^Git 安装失败，[^\\]*拒绝访问[^\\]*$/)
+    expect(deps.fetch).not.toHaveBeenCalled()
+    expect(events).toEqual([expect.objectContaining({ phase: 'error', source: null, message: expect.not.stringContaining('private') })])
+  })
+
+  it('treats a remote request path as a source failure and reports only the subsequent local failure', async () => {
+    const body = installerBytes(7)
+    const [mirror, official] = gitRuntimeDownloadSources('unknown', 'x64')
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockRejectedValueOnce(Object.assign(new Error('fetch failed'), { code: 'ECONNRESET', path: new URL(mirror.url).pathname }))
+      .mockResolvedValueOnce(streamResponse(body, official.url))
+    const deps = dependencies({
+      fetch, expectedSha256: () => createHash('sha256').update(body).digest('hex'),
+      runProcess: async () => { throw Object.assign(new Error('spawn failed'), { code: 'SPAWN_FAILED' }) },
+    })
+    const events: GitRuntimeInstallProgress[] = []
+    await expect(installGitRuntimeWith('x64', {
+      networkRegion: 'unknown', temporaryDirectoryMode: 'same-user', environment: userEnvironment,
+      onProgress: event => events.push(event),
+    }, deps)).rejects.toThrow(/^Git 安装失败，本机无法启动 Git 安装程序/)
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([mirror.url, official.url])
+    expect(events.at(-1)).toMatchObject({ phase: 'error', source: 'official', message: expect.not.stringContaining('fetch failed') })
+  })
+
   it('hands off a rejected mirror to the official source once without deleting a preexisting target', async () => {
     const good = installerBytes(4)
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-git-runtime-test-'))
