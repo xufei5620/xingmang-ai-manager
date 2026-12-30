@@ -1293,6 +1293,7 @@ export function createSystemService(
     architecture: process.arch,
     env: process.env,
     userHome: providerRoots.userHome,
+    managerDataDirectory: serviceOptions.managerDataDirectory ?? store.dataDirectory,
     executionMode: context.windowsExecutionMode,
     enqueue: (key, task, options) => installationQueue.enqueue(key, task, options),
     serializeSettingsWrite: serializeConfigWrite,
