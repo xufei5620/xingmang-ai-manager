@@ -1357,6 +1357,21 @@ describe('Antigravity settings across Windows manager restarts', () => {
     await expect(reopen(managerDataDirectory, [windowsDesktop]).service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
   })
 
+  it('saves the time of a verified removal even when the manager directory is new', async () => {
+    const managerDataDirectory = path.join(dataDirectory(), 'manager')
+    const h = harness({
+      files: [windowsDesktop], legacy: writtenEnvironment,
+      overrides: {
+        managerDataDirectory, now: () => writtenAt, accountSource: () => 'official', saveAccountSource: async () => undefined,
+        externalGatewayBackupPath: path.join(managerDataDirectory, 'external.json'),
+      },
+    })
+    await h.service.switchSource('official', resolveKey)
+    expect(h.legacyClears).toEqual([writtenEnvironment])
+    expect(fs.readdirSync(managerDataDirectory)).toEqual([timeFile])
+    expect(fs.readFileSync(path.join(managerDataDirectory, timeFile), 'utf8')).toBe(String(writtenAt))
+  })
+
   it('ignores broken or future records and keeps the in-memory check when saving fails', async () => {
     const directory = dataDirectory()
     const record = path.join(directory, timeFile)
@@ -2771,6 +2786,178 @@ describe('createAntigravityService retiring what an older version wrote', () => 
   const previousMenu = { ...writtenEnvironment, AGY_LLM_GATEWAY_MODELS: 'gemini-3.8-flash,gemini-4-argon,gemini-4-carbon,gemini-4-hydrogen,gemini-4-neon,gemini-4-neon-max' }
   const ownGateway: AntigravityEnvironmentValues = { ...writtenEnvironment, AGY_LLM_GATEWAY_URL: 'https://gateway.example.com' }
 
+  it('finishes an older interrupted Windows removal using the settings that received the migration', async () => {
+    const { AGY_LLM_GATEWAY_URL: _address, ...left } = previousMenu
+    const h = harness({ files: [windowsDesktop], legacy: left, stored: writtenEnvironment, overrides: { hasWindowsEnvironment: async () => true } })
+    await h.service.configure(resolveKey)
+    expect(h.legacyClears).toEqual([left])
+    expect(h.writes).toEqual([writtenEnvironment])
+    expect(JSON.stringify(h.logs)).not.toContain(managedKey.key)
+  })
+
+  it.each([1, 2, 3])('resumes after %i Windows removals on restart, even without a gateway in the config file', async (count) => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-agy-retire-')))
+    try {
+      const options = {
+        hasWindowsEnvironment: async () => true,
+        accountSource: () => 'official' as const, saveAccountSource: async () => undefined,
+        externalGatewayBackupPath: path.join(root, 'external.json'),
+      }
+      const first = harness({
+        files: [windowsDesktop], legacy: previousMenu,
+        overrides: { ...options, clearWindowsEnvironment: async () => { throw new Error('interrupted') } },
+      })
+      await expect(first.service.switchSource('official', resolveKey)).rejects.toThrow('interrupted')
+      const left: AntigravityEnvironmentValues = { ...previousMenu }
+      for (const name of (['AGY_LLM_GATEWAY_API_KEY', 'AGY_LLM_GATEWAY_MODELS', 'AGY_LLM_GATEWAY_WIRE_PROTOCOL'] as const).slice(0, count)) delete left[name]
+      const restart = harness({ files: [windowsDesktop], legacy: left, overrides: options })
+      for (const file of fs.readdirSync(root)) expect(fs.readFileSync(path.join(root, file), 'utf8')).not.toContain(managedKey.key)
+      await restart.service.switchSource('official', resolveKey)
+      expect(restart.legacyClears).toEqual([left])
+      expect(restart.writes).toEqual([])
+      expect(fs.readdirSync(root)).toEqual([])
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps the original evidence when switching to Google removes the gateway before the old settings', async () => {
+    const { AGY_LLM_GATEWAY_URL: _address, ...left } = previousMenu
+    let stored: AntigravityEnvironmentValues = writtenEnvironment
+    const h = harness({
+      files: [windowsDesktop], legacy: left,
+      overrides: {
+        accountSource: () => 'official', saveAccountSource: async () => undefined, hasWindowsEnvironment: async () => true,
+        readSettingsFile: async () => stored,
+        clearSettingsFile: async (_options, managed) => {
+          if (!managed(stored)) return 'unchanged'
+          stored = {}
+          return 'removed'
+        },
+      },
+    })
+    await h.service.switchSource('official', resolveKey)
+    expect(h.legacyClears).toEqual([left])
+    expect(h.writes).toEqual([])
+    expect(stored).toEqual({})
+  })
+
+  it('keeps Windows removal progress separate when an old remainder has no site address', async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-agy-retire-')))
+    try {
+      const { AGY_LLM_GATEWAY_URL: _address, ...left } = previousMenu
+      const { AGY_LLM_GATEWAY_API_KEY: _key, ...after } = left
+      const options = {
+        hasWindowsEnvironment: async () => true, accountSource: () => 'official' as const, saveAccountSource: async () => undefined,
+        externalGatewayBackupPath: path.join(root, 'external.json'),
+      }
+      const first = harness({
+        legacy: left, stored: writtenEnvironment,
+        overrides: { ...options, packageSite: 'xm', clearWindowsEnvironment: async () => { throw new Error('interrupted') } },
+      })
+      await expect(first.service.switchSource('official', resolveKey)).rejects.toThrow('interrupted')
+      const other = harness({ legacy: after, overrides: { ...options, packageSite: 'api' } })
+      await expect(other.service.switchSource('official', resolveKey)).resolves.toMatchObject({ status: { external: true } })
+      expect(other.legacyClears).toEqual([])
+      const restart = harness({ legacy: after, overrides: { ...options, packageSite: 'xm' } })
+      await restart.service.switchSource('official', resolveKey)
+      expect(restart.legacyClears).toEqual([after])
+      expect(fs.readdirSync(root)).toEqual([])
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('can resume a second interruption after the old version already removed the address and credential', async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-agy-retire-')))
+    try {
+      const { AGY_LLM_GATEWAY_WIRE_PROTOCOL, AGY_LLM_GATEWAY_MODELS } = writtenEnvironment
+      const options = {
+        hasWindowsEnvironment: async () => true, accountSource: () => 'official' as const, saveAccountSource: async () => undefined,
+        externalGatewayBackupPath: path.join(root, 'external.json'),
+      }
+      const first = harness({
+        legacy: { AGY_LLM_GATEWAY_WIRE_PROTOCOL, AGY_LLM_GATEWAY_MODELS }, stored: writtenEnvironment,
+        overrides: { ...options, clearWindowsEnvironment: async () => { throw new Error('interrupted') } },
+      })
+      await expect(first.service.switchSource('official', resolveKey)).rejects.toThrow('interrupted')
+      const restart = harness({ legacy: { AGY_LLM_GATEWAY_WIRE_PROTOCOL }, overrides: options })
+      await restart.service.switchSource('official', resolveKey)
+      expect(restart.legacyClears).toEqual([{ AGY_LLM_GATEWAY_WIRE_PROTOCOL }])
+      expect(fs.readdirSync(root)).toEqual([])
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('never claims a different or incomplete third-party configuration as evidence for a leftover credential', async () => {
+    const { AGY_LLM_GATEWAY_URL: _address, ...left } = previousMenu
+    for (const stored of [ownGateway, { ...writtenEnvironment, AGY_LLM_GATEWAY_API_KEY: 'other-customer' }, {}]) {
+      const h = harness({ files: [windowsDesktop], legacy: left, stored, overrides: { hasWindowsEnvironment: async () => true } })
+      await h.service.inspect()
+      await h.service.configure(resolveKey)
+      expect(h.legacyClears).toEqual([])
+      expect(h.logs.some(({ event }) => event === 'antigravity.settings.legacy-retired')).toBe(false)
+    }
+  })
+
+  it('does not use a superseded gateway when a retry leaves the config untouched', async () => {
+    const { AGY_LLM_GATEWAY_URL: _address, ...left } = previousMenu
+    const h = harness({
+      files: [windowsDesktop], legacy: left, stored: ownGateway,
+      overrides: {
+        accountSource: () => 'official', saveAccountSource: async () => undefined, hasWindowsEnvironment: async () => true,
+        clearSettingsFile: async (_options, managed) => {
+          expect(managed(writtenEnvironment)).toBe(true)
+          expect(managed(ownGateway)).toBe(false)
+          return 'unchanged'
+        },
+      },
+    })
+    await expect(h.service.switchSource('official', resolveKey)).rejects.toThrow('归属')
+    expect(h.legacyClears).toEqual([])
+  })
+
+  it('does not hand a verified Windows remainder back to either program on the official account', async () => {
+    const { AGY_LLM_GATEWAY_URL: _address, ...left } = previousMenu
+    const h = harness({
+      files: [windowsDesktop, windowsCli], legacy: left, stored: writtenEnvironment,
+      overrides: {
+        env: { LOCALAPPDATA: windowsLocalAppData, PATH: 'C:\\Windows\\System32', ...left, AGY_LLM_GATEWAY_HEADERS: 'keep' },
+        hasWindowsEnvironment: async () => true, accountSource: () => 'official',
+      },
+    })
+    await h.service.openDesktop(resolveKey)
+    await h.service.openCli(windowsWorkspace, resolveKey)
+    for (const env of [h.launches[0].env, h.windowsTerminals[0].env]) {
+      expect(Object.keys(env ?? {}).filter((key) => key.startsWith('AGY_'))).toEqual(['AGY_LLM_GATEWAY_HEADERS'])
+    }
+  })
+
+  it('does not block an official launch for a partial unrelated gateway', async () => {
+    const own = { AGY_LLM_GATEWAY_URL: 'https://other.example.com' }
+    const h = harness({
+      files: [windowsDesktop], legacy: own,
+      overrides: {
+        env: { LOCALAPPDATA: windowsLocalAppData, ...own },
+        hasWindowsEnvironment: async () => true, accountSource: () => 'official',
+      },
+    })
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    expect(h.launches[0].env).toMatchObject(own)
+    expect(h.legacyClears).toEqual([])
+  })
+
+  it('does not treat a custom model list as proof just because normalizing it would drop the extra model', async () => {
+    const left = { AGY_LLM_GATEWAY_MODELS: previousMenu.AGY_LLM_GATEWAY_MODELS + ',customer-model' }
+    const h = harness({
+      files: [windowsDesktop], legacy: left, stored: writtenEnvironment,
+      overrides: { hasWindowsEnvironment: async () => true, accountSource: () => 'official' },
+    })
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    expect(h.legacyClears).toEqual([])
+  })
+
   it('moves the old values into the config file on the first look, takes them away, and tells the window once', async () => {
     const onFollowed = vi.fn()
     const hasWindowsEnvironment = vi.fn(async () => true)
@@ -3079,6 +3266,46 @@ describe('createAntigravityService on the official account', () => {
     }
     const unreadable = officialHarness({ files, overrides: { readSettingsFile: async () => { throw new Error('无法读取 Antigravity 的设置') } } })
     await expect(unreadable.service.inspect()).resolves.toEqual({ ...both, external: true })
+  })
+
+  it('checks the inherited remainder the same way for the cards, workbench and launch', async () => {
+    const { AGY_LLM_GATEWAY_URL: _address, ...left } = writtenEnvironment
+    const env = { LOCALAPPDATA: windowsLocalAppData, ...left }
+    const h = officialHarness({
+      files: [windowsDesktop], legacy: left, stored: writtenEnvironment, source: 'account',
+      overrides: { env, hasWindowsEnvironment: async () => true },
+    })
+    const result = await h.service.switchSource('official', resolveKey)
+    expect(result.status).toMatchObject({ official: true })
+    expect((await h.service.inspectForWorkbench()).desktop.configuration).toBe('official')
+    env.AGY_LLM_GATEWAY_MODELS = 'custom'
+    await expect(h.service.inspect()).resolves.toMatchObject({ external: true })
+    expect((await h.service.inspectForWorkbench()).desktop.configuration).toBe('custom')
+  })
+
+  it('shares the removed gateway with an inspection already waiting for the Windows probe', async () => {
+    const { AGY_LLM_GATEWAY_URL: _address, ...left } = writtenEnvironment
+    let resume!: () => void
+    const probe = new Promise<void>((resolve) => { resume = resolve })
+    const h = officialHarness({
+      files: [windowsDesktop], legacy: left, stored: writtenEnvironment, source: 'account',
+      overrides: { hasWindowsEnvironment: async () => { await probe; return true } },
+    })
+    await h.service.inspect()
+    const switching = h.service.switchSource('official', resolveKey)
+    await vi.waitFor(() => expect(h.clears).toHaveLength(1))
+    resume()
+    await expect(switching).resolves.toMatchObject({ status: { official: true } })
+    expect(h.legacyClears).toEqual([left])
+    expect(h.writes).toEqual([])
+  })
+
+  it.each([['xm', otherSite], ['api', writtenEnvironment]] as const)('keeps a partial Windows gateway of the other site in the %s package', async (packageSite, other) => {
+    const legacy = { AGY_LLM_GATEWAY_URL: other.AGY_LLM_GATEWAY_URL }
+    const h = officialHarness({ files: [windowsDesktop], legacy, source: 'account', overrides: { packageSite } })
+    await expect(h.service.switchSource('official', resolveKey)).resolves.toMatchObject({ status: { external: true }, message: externalInUse })
+    expect(h.legacyClears).toEqual([])
+    expect(h.writes).toEqual([])
   })
 
   // 另一个站点的安装包留下的那份，这个包不动它。选了官方账号以后 Antigravity 还照那份连，哪一处都不能说成 Google 账号。

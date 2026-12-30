@@ -1503,6 +1503,83 @@ describe('damaged settings recovery', () => {
 })
 
 describe('startup settings normalization', () => {
+  it('rebuilds a missing primary once from the intact backup without restoring reporting consent', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const preferences = settings({ workspace: 'D:\\Restored', uiScale: '110', officialProviders: ['claude'] })
+    const backup = JSON.stringify({ ...preferences, problemReportingNoticeShown: true, problemReportingBatch: '7b28b724-39c9-4ef9-8c2d-42aeb55ad090' })
+    fs.writeFileSync(filePath + '.bak', backup)
+    const recovered = { ...preferences, crashReporting: false }
+    expect(store.read()).toEqual({ ...recovered, settingsUnavailable: true })
+    await expect(store.update({ version: 2, problemReportingNoticeShown: true })).rejects.toThrow()
+    expect(fs.existsSync(filePath)).toBe(false)
+    expect(await store.normalize()).toEqual({ written: true, settings: recovered })
+    expect(JSON.parse(fs.readFileSync(filePath, 'utf8'))).toEqual(recovered)
+    expect(fs.readFileSync(filePath + '.bak', 'utf8')).toBe(backup)
+    expect(fs.readdirSync(path.dirname(filePath)).sort()).toEqual(['settings.json', 'settings.json.bak'])
+    const restarted = new AppSettingsStore(filePath)
+    expect(await restarted.normalize()).toEqual({ written: false, settings: recovered })
+    await restarted.update({ version: 2, reducedMotion: true })
+    expect(restarted.read()).toEqual({ ...recovered, reducedMotion: true })
+  })
+
+  it.each(['normalize', 'setOfficialProvider'] as const)('preserves the private transfer index on %s with only a valid backup', async operation => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const transferIndex = { archives: { ['a'.repeat(64)]: 'b'.repeat(64) }, themeBatch: '7b28b724-39c9-4ef9-8c2d-42aeb55ad090' }
+    const backup = JSON.stringify({ ...settings({ problemReportingNoticeShown: true }), transferIndex })
+    fs.writeFileSync(filePath + '.bak', backup)
+    if (operation === 'normalize') await store.normalize()
+    else await store.setOfficialProvider('codex', true)
+    expect(readTransferIndex(filePath)).toEqual(transferIndex)
+    expect(store.read()).not.toHaveProperty('transferIndex')
+    expect(store.read()).not.toHaveProperty('problemReportingNoticeShown')
+    expect(store.read().crashReporting).toBe(false)
+    expect(fs.readFileSync(filePath + '.bak', 'utf8')).toBe(backup)
+  })
+
+  it('can merge a first save into a legacy backup when the primary is missing', async () => {
+    await fc.assert(fc.asyncProperty(fc.string({ maxLength: 48 }), async suffix => {
+      const filePath = temporarySettingsPath()
+      const store = new AppSettingsStore(filePath)
+      const workspace = 'D:\\Restored' + suffix
+      const backup = JSON.stringify({ version: 1, workspace, scanOnStartup: true })
+      fs.writeFileSync(filePath + '.bak', backup)
+      await store.update({ version: 2, reducedMotion: true, crashReporting: true })
+      expect(store.read()).toEqual(settings({ workspace, runDiagnosticsOnStartup: true, reducedMotion: true, crashReporting: false }))
+      expect(fs.readFileSync(filePath + '.bak', 'utf8')).toBe(backup)
+    }), { numRuns: 12 })
+  })
+
+  it.each(['primary', 'backup'] as const)('abandons a missing-primary recovery if the %s changes before replacement', async changed => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const backup = JSON.stringify(settings({ largeText: true }))
+    fs.writeFileSync(filePath + '.bak', backup)
+    const newer = JSON.stringify(settings({ theme: 'dark' }))
+    const beforeReplace = vi.fn(() => fs.writeFileSync(changed === 'primary' ? filePath : filePath + '.bak', newer))
+    await expect(store.setOfficialProvider('codex', true, { beforeReplace })).rejects.toThrow()
+    expect(beforeReplace).toHaveBeenCalledOnce()
+    if (changed === 'primary') expect(fs.readFileSync(filePath, 'utf8')).toBe(newer)
+    else expect(fs.existsSync(filePath)).toBe(false)
+    expect(fs.readFileSync(filePath + '.bak', 'utf8')).toBe(changed === 'backup' ? newer : backup)
+  })
+
+  it('refuses to recreate a missing primary from a hard-linked backup', async () => {
+    const filePath = temporarySettingsPath()
+    const store = new AppSettingsStore(filePath)
+    const original = path.join(path.dirname(filePath), 'other.json')
+    const content = JSON.stringify(settings({ largeText: true }))
+    fs.writeFileSync(original, content)
+    fs.linkSync(original, filePath + '.bak')
+    expect((await store.normalize()).written).toBe(false)
+    expect(store.read().largeText).toBeUndefined()
+    await expect(store.update({ version: 2, theme: 'dark' })).rejects.toThrow()
+    expect(fs.existsSync(filePath)).toBe(false)
+    expect(fs.readFileSync(original, 'utf8')).toBe(content)
+    expect(fs.statSync(original).nlink).toBe(2)
+  })
+
   it.each([
     ['a newer BOM-prefixed primary and an old backup', '\uFEFF{"version":3}', JSON.stringify(settings({ uiScale: '110' }))],
     ['a broken primary and a newer BOM-prefixed backup', '{', '\uFEFF{"version":3}'],
@@ -1516,12 +1593,20 @@ describe('startup settings normalization', () => {
     ['an explicitly invalid workspace', '{"version":2,"workspace":null}', undefined],
     ['an unknown format and an old backup', '{}', JSON.stringify(settings({ problemReportingNoticeShown: true }))],
     ['an unreadable backup alone', undefined, '{'],
-    ['an old backup alone', undefined, JSON.stringify(settings())],
-  ])('keeps %s untouched at startup and when recording a notice', async (_name, primary, backup) => {
+    ['a newer backup alone', undefined, '{"version":3}'],
+    ['an old backup alone when primary access is denied', undefined, JSON.stringify(settings()), 'EACCES'],
+  ])('keeps %s untouched at startup and when recording a notice', async (_name, primary, backup, errorCode?: string) => {
     const filePath = temporarySettingsPath()
     const store = new AppSettingsStore(filePath)
     if (primary !== undefined) fs.writeFileSync(filePath, primary)
     if (backup !== undefined) fs.writeFileSync(filePath + '.bak', backup)
+    if (errorCode) {
+      const lstatSync = fs.lstatSync
+      vi.spyOn(fs, 'lstatSync').mockImplementation(((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+        if (String(target) === filePath) throw Object.assign(new Error('access denied'), { code: errorCode })
+        return lstatSync(target, options)
+      }) as typeof fs.lstatSync)
+    }
     const snapshot = () => fs.readdirSync(path.dirname(filePath)).map((name) => [name, fs.readFileSync(path.join(path.dirname(filePath), name), 'utf8')])
     const before = snapshot()
     expect((await store.normalize()).written).toBe(false)

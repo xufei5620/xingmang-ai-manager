@@ -47,7 +47,7 @@ describe('works domain', () => {
     const deleteStorage = vi.fn(async (_storageKey: string) => undefined)
     const dependencies: WorksDependencies = {
       legacyOutputRoot: () => path.join(root, 'output'),
-      listLibrary: async () => library,
+      listLibrary: async () => ({ items: library }),
       readMedia,
       store: (account) => createWorksStore(data, account),
       accounts: () => listWorksAccounts(data),
@@ -407,6 +407,34 @@ describe('works domain', () => {
     await fixture.call('addWork', { workId: videoId })
     const broken = createFixture({ listLibrary: async () => { throw new Error('EIO') } })
     expect(await broken.overview()).toMatchObject({ recent: [], recentUnavailable: true, added: [{ id: videoId }] })
+  })
+
+  it('reports partial metadata without losing readable works and clears the warning on recovery', async () => {
+    let partial = true
+    const fixture = createDomainFixture({
+      definition: worksDomain,
+      create: createWorksRuntime,
+      parts: {
+        userDataDirectory: root,
+        currentBusiness: () => ({
+          mediaAssets: {
+            async listOwnedLibrary() {
+              return { items: [library[0]], ...(partial ? { metadataUnavailable: true } : {}) }
+            },
+          },
+        } as never),
+      },
+    })
+    const recent = [{ id: imageId, title: '一只在屋顶上的猫', kind: 'image' }]
+    await expect(fixture.call('getWorks')).resolves.toMatchObject({ ok: true, data: { recent, recentUnavailable: false, metadataUnavailable: true } })
+    await expect(fixture.call('addWork', { workId: videoId })).resolves.toMatchObject({
+      ok: false, error: { code: 'FAILED', retryable: true, customerMessage: expect.stringContaining('回收站') },
+    })
+    await expect(fixture.call('addWork', { workId: imageId })).resolves.toMatchObject({ ok: true })
+    await expect(fixture.call('getWorks')).resolves.toMatchObject({ data: { added: [{ id: imageId }], recent: [], metadataUnavailable: true } })
+    partial = false
+    await expect(fixture.call('getWorks')).resolves.toMatchObject({ data: { recentUnavailable: false, added: [{ id: imageId }] } })
+    await expect(fixture.call('getWorks')).resolves.not.toHaveProperty('data.metadataUnavailable')
   })
 
   it('copies a chosen page in, and removing it deletes only that copy', async () => {

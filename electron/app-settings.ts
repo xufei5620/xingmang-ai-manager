@@ -699,7 +699,8 @@ function readPrimarySettings(filePath: string, identity: string | null, homeDire
 }
 
 interface SettingsRecovery {
-  readonly primaryIdentity: string
+  /** null means the safe read confirmed absence, not that verification is optional. */
+  readonly primaryIdentity: string | null
   readonly backupIdentity: string | null
   readonly damagedBackup: boolean
 }
@@ -708,7 +709,7 @@ type SettingsRead = {
   readonly settings: AppSettings
 } & (
   | { readonly source: 'primary' | 'new' | 'unavailable'; readonly recovery?: never }
-  | { readonly source: 'damaged'; readonly recovery: SettingsRecovery }
+  | { readonly source: 'recoverable'; readonly recovery: SettingsRecovery }
 )
 
 function readSettingsRecord(filePath: string, homeDirectory: string): SettingsRead {
@@ -719,12 +720,17 @@ function readSettingsRecord(filePath: string, homeDirectory: string): SettingsRe
   const backupIdentity = settingsFileIdentity(`${filePath}.bak`)
   const backup = tryReadSettings(`${filePath}.bak`, homeDirectory)
   const settings = primary.settings ?? backup.settings ?? defaultAppSettings(homeDirectory)
-  if (primary.state === 'missing' && backup.state === 'missing' && primaryIdentity === null && backupIdentity === null) {
-    return { source: 'new', settings }
+  if (primary.state === 'missing' && primaryIdentity === null) {
+    if (backup.state === 'missing' && backupIdentity === null) return { source: 'new', settings }
+    // A failed stat alone also yields null. Require the safe read to confirm
+    // absence and a supported, identifiable backup before rebuilding anything.
+    if (backup.state === 'valid' && backupIdentity !== null) {
+      return { source: 'recoverable', settings, recovery: { primaryIdentity, backupIdentity, damagedBackup: false } }
+    }
   }
   if (primary.state === 'damaged' && primaryIdentity !== null && backup.state !== 'unavailable'
     && (backup.state === 'missing') === (backupIdentity === null)) {
-    return { source: 'damaged', settings, recovery: { primaryIdentity, backupIdentity, damagedBackup: backup.state === 'damaged' } }
+    return { source: 'recoverable', settings, recovery: { primaryIdentity, backupIdentity, damagedBackup: backup.state === 'damaged' } }
   }
   return { source: 'unavailable', settings }
 }
@@ -748,7 +754,7 @@ function recoveredSettings(settings: AppSettings, update?: AppSettingsUpdate): A
 }
 
 function settingsForWrite(record: SettingsRead, update: AppSettingsUpdate, requireCurrent = false): AppSettings {
-  if (record.source === 'unavailable' || (requireCurrent && record.source === 'damaged')) {
+  if (record.source === 'unavailable' || (requireCurrent && record.source === 'recoverable')) {
     throw new Error('无法读取当前设置，原文件已保留。请检查后重试。')
   }
   const merged = mergeAppSettings(record.settings, update)
@@ -901,7 +907,7 @@ async function performAtomicSettingsWrite(
   content?: string,
 ): Promise<void> {
   if (content === undefined) {
-    const current = primaryText(filePath)
+    const current = recovery ? null : primaryText(filePath)
     content = settingsContent(settings, current, preservedTransferIndex(filePath, current, recovery))
   }
   const directory = path.dirname(filePath)
@@ -910,7 +916,7 @@ async function performAtomicSettingsWrite(
   const backupTemporaryPath = `${backupPath}.${randomUUID()}.tmp`
 
   ensureSafeDataDirectory(directory, '应用设置目录')
-  const identity = recovery?.primaryIdentity ?? settingsFileIdentity(filePath)
+  const identity = recovery ? recovery.primaryIdentity : settingsFileIdentity(filePath)
   const kept: Array<{ path: string; identity: string }> = []
 
   async function preserveDamaged(original: string): Promise<void> {
@@ -955,14 +961,14 @@ async function performAtomicSettingsWrite(
     // A damaged primary must never replace the last known-good backup.
     assertUnchanged()
     const primary = tryReadSettings(filePath, settings.workspace)
-    if (primary.state === 'unavailable' || (primary.state === 'missing' && identity !== null)
-      || (primary.state === 'damaged') !== Boolean(recovery)) {
+    if (primary.state === 'unavailable' || (primary.state === 'missing') !== (identity === null)
+      || (primary.state === 'damaged') !== (recovery !== undefined && identity !== null)) {
       throw new Error('无法核对当前设置，原文件已保留。请重试。')
     }
     if (recovery) {
       // Keep the original bytes (even invalid UTF-8) durably before the atomic
       // replacement. Never rotate a damaged primary into the recovery source.
-      await preserveDamaged(filePath)
+      if (identity !== null) await preserveDamaged(filePath)
       if (recovery.damagedBackup) await preserveDamaged(backupPath)
     } else if (primary.state === 'valid') {
       assertSafeDataFile(backupPath, '应用设置备份')
@@ -1003,7 +1009,7 @@ async function writeSettingsIfChanged(
   hooks: AppSettingsWriteHooks,
   recovery?: SettingsRecovery,
 ): Promise<boolean> {
-  const current = primaryText(filePath)
+  const current = recovery ? null : primaryText(filePath)
   const content = settingsContent(settings, current, preservedTransferIndex(filePath, current, recovery))
   if (current === content) return false
   await performAtomicSettingsWrite(filePath, settings, hooks, recovery, content)

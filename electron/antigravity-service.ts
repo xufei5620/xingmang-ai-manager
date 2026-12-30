@@ -74,6 +74,7 @@ import {
   clearWindowsAntigravityEnvironment,
   hasWindowsAntigravityEnvironment,
   readWindowsAntigravityEnvironment,
+  windowsAntigravityClearOrder,
 } from './antigravity-windows-environment'
 import { raceAbort } from './bounded-response'
 import { CommandRunnerError, commandEnvironment, runCommand, trustedCommandEnvironment, windowsSystemExecutable, type CommandResult, type CommandSpec } from './command-runner'
@@ -431,14 +432,14 @@ export function withAntigravityEnvironment(env: NodeJS.ProcessEnv, environment: 
  * antigravityEnvironmentLine 认得出是中转的），整组去掉，免得 Antigravity 照旧连中转；认不出的（客户自己接的别的网关）
  * 原样交下去，同撤设置那一步只撤星芒写的。Windows 上名字不分大小写。
  */
-export function withoutManagedAntigravityEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function withoutManagedAntigravityEnvironment(env: NodeJS.ProcessEnv, removedRemainder?: string): NodeJS.ProcessEnv {
   const names = new Set<string>(antigravityGatewayVariableNames)
   const values: AntigravityEnvironmentValues = {}
   for (const [key, value] of Object.entries(env)) {
     const name = antigravityGatewayVariableNames.find((candidate) => candidate === key.toUpperCase())
     if (name && typeof value === 'string') values[name] = value
   }
-  if (!antigravityEnvironmentLine(values)) return env
+  if (!antigravityEnvironmentLine(values) && (!removedRemainder || removedRemainder !== legacySnapshotId(values))) return env
   return Object.fromEntries(Object.entries(env).filter(([key]) => !names.has(key.toUpperCase())))
 }
 
@@ -582,6 +583,27 @@ function hasGatewayValues(values: NodeJS.ProcessEnv): boolean {
   return antigravityGatewayVariableNames.some((name) => values[name] !== undefined)
 }
 
+const legacyProgressLabel = 'Antigravity 旧设置清理进度'
+
+function legacySnapshotId(values: AntigravityEnvironmentValues): string {
+  const entries = windowsAntigravityClearOrder.filter((name) => values[name] !== undefined).map((name) => [name, values[name]])
+  return createHash('sha256').update(JSON.stringify(entries)).digest('hex')
+}
+
+// The old order may have removed the credential already. Keep that verified
+// snapshot too in case the next removal stops before the first change.
+// Never persist the credential, even hashed.
+function removalProgress(values: AntigravityEnvironmentValues): string {
+  const remaining = { ...values }
+  const marks = remaining.AGY_LLM_GATEWAY_API_KEY === undefined ? [legacySnapshotId(remaining)] : []
+  for (const name of windowsAntigravityClearOrder) {
+    if (remaining[name] === undefined) continue
+    delete remaining[name]
+    if (remaining.AGY_LLM_GATEWAY_API_KEY === undefined && Object.keys(remaining).length) marks.push(legacySnapshotId(remaining))
+  }
+  return marks.join('\n')
+}
+
 export function createAntigravityService(deps: AntigravityServiceDependencies) {
   const { platform, architecture, env, userHome } = deps
   const site = accountSiteFor(deps.packageSite ?? installedPackageSite)
@@ -617,6 +639,12 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   let legacyRetired = false
   let legacyTried = false
   let legacyRound: Promise<void> | null = null
+  // 首页可能已经在读旧环境，切换账号却先排到了写入。只在这轮清理期间保留实际撤掉的本站网关。
+  let legacyRemovalSource: AntigravityEnvironmentValues | undefined
+  // 用户环境变了，星芒自己继承的那份不会变。只在内存中比对本次确实撤掉的尾段。
+  let removedRemainder: string | undefined
+  const progressFile = platform === 'win32' && deps.externalGatewayBackupPath
+    ? `${deps.externalGatewayBackupPath}.${site}.retiring` : undefined
   // 换账号、换线路以后自己跟的那一步取密钥用的：IPC 那一层注册通道时交来（手里有账号的只有那一层），撤通道时收回。
   let followKey: AntigravityKeyResolver | null = null
   // 跟的那一轮同一时刻只跑一轮；跑着时又叫的记下最后那个原因，跑完再看一遍（同 followManagedKeysNow）。
@@ -685,8 +713,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   }
 
   /**
-   * 以前的版本写下的那份：Windows 先用 reg.exe 问地址那一个值在不在，不在就不起 PowerShell（大多数电脑上没有）；
-   * reg.exe 看不准时照旧用 PowerShell 读全四个。Mac 读 gateway.sh，只是读一个小文件。
+   * Windows 有任何一项或 reg.exe 看不准时用 PowerShell 读全四个。Mac 两种终端的文件单独核对。
    */
   async function readLegacySettings(): Promise<AntigravityEnvironmentValues> {
     if (platform !== 'win32') return (deps.readMacosEnvironment ?? readMacosAntigravityEnvironment)({ platform, homeDirectory: userHome })
@@ -699,11 +726,38 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   }
 
   /** 撤掉以前那一份里认出是星芒写的值。Windows 撤了也记一笔改写时刻：开着的那一份带的是旧的，点「打开」时请客户先关掉。 */
-  async function clearLegacySettings(values: AntigravityEnvironmentValues): Promise<AntigravityEnvironmentClearOutcome> {
-    if (platform !== 'win32') return (deps.clearMacosEnvironment ?? clearMacosAntigravityEnvironment)({ platform, homeDirectory: userHome })
-    const outcome = await (deps.clearWindowsEnvironment ?? clearWindowsAntigravityEnvironment)(values, { platform, unannounced: announceWindowsSettingsAgain })
-    if (outcome === 'removed') await noteWindowsSettingsWritten()
+  async function clearLegacySettings(values: AntigravityEnvironmentValues, resuming: boolean): Promise<AntigravityEnvironmentClearOutcome> {
+    if (platform !== 'win32') return (deps.clearMacosEnvironment ?? clearMacosAntigravityEnvironment)({ platform, homeDirectory: userHome, expected: values })
+    // 旧版先撤地址，剩下的项目也要在按新顺序撤除之前记好进度。
+    if (progressFile) {
+      ensureSafeDataDirectory(path.dirname(progressFile), legacyProgressLabel)
+      await writeAtomicSafeUtf8File(progressFile, removalProgress(values), legacyProgressLabel)
+    }
+    const outcome = await (deps.clearWindowsEnvironment ?? clearWindowsAntigravityEnvironment)(values, {
+      platform, unannounced: announceWindowsSettingsAgain, ...(resuming && { verifiedRemainder: true }),
+    })
+    if (outcome === 'removed') {
+      if (resuming) removedRemainder = legacySnapshotId(values)
+      await noteWindowsSettingsWritten()
+    }
+    if (progressFile) await removeSafeDataFile(progressFile, legacyProgressLabel)
     return outcome
+  }
+
+  async function canResumeRemoval(values: AntigravityEnvironmentValues): Promise<boolean> {
+    if (values.AGY_LLM_GATEWAY_API_KEY === undefined && progressFile) {
+      const progress = await readSafeUtf8File(progressFile, legacyProgressLabel, 256)
+      if (progress?.split('\n').includes(legacySnapshotId(values))) return true
+    }
+    // 旧版没有进度，依次撤地址、凭据、协议、菜单。只有与已迁移的设置吻合的尾段才可续做；
+    // 不能仅凭同名环境变量或当前登录账号就把客户另外接的网关当成自己的。
+    const first = antigravityGatewayVariableNames.findIndex((name) => values[name] !== undefined)
+    if (first < 1 || !antigravityGatewayVariableNames.slice(first).every((name) => values[name]?.trim())) return false
+    const stored = legacyRemovalSource ?? await readSettings()
+    if (!isManagedSettings(stored)) return false
+    const migrated = legacyEnvironment({ ...stored, ...values })
+    return migrated !== null && antigravityGatewayVariableNames.slice(first).every((name) =>
+      values[name] === stored[name] || (name === 'AGY_LLM_GATEWAY_MODELS' && values.AGY_LLM_GATEWAY_API_KEY !== undefined && migrated[name] === stored[name]))
   }
 
   /**
@@ -724,13 +778,23 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     legacyTried = true
     try {
       const values = await readLegacySettings()
-      if (!isManagedSettings(values)) {
+      const count = antigravityGatewayVariableNames.filter((name) => values[name] !== undefined).length
+      const address = values.AGY_LLM_GATEWAY_URL
+      const resuming = platform === 'win32' && count > 0 && count < antigravityGatewayVariableNames.length
+        && (address === undefined || relaySiteEndpointIdForBaseUrl(site, 'gemini', address) !== null)
+      if (!resuming && !isManagedSettings(values)) {
+        if (count === 0 && progressFile && localPathPresentSync(progressFile)) await removeSafeDataFile(progressFile, legacyProgressLabel)
         legacyRetired = true
         return
       }
-      const { moved, outcome } = await deps.serializeSettingsWrite(async () => {
+      const retired = await deps.serializeSettingsWrite(async () => {
         let moved = false
-        if (!officialSelected()) {
+        if (resuming && !await canResumeRemoval(values)) {
+          // 单独的菜单、协议也可能是客户自己设的。不能据此清理，也不影响客户使用官方账号。
+          if (address === undefined && values.AGY_LLM_GATEWAY_API_KEY === undefined) return null
+          throw new Error('无法确认 Antigravity 以前的设置归属，已保留原设置，请检查后重试')
+        }
+        if (!resuming && !officialSelected()) {
           // 停用的网关在 readSettings() 里也是空的。只有原文件根本没有 gateway 才能迁入。
           const blocks = await readSettingsBlocks()
           const environment = 'gateway' in blocks ? null : legacyEnvironment(values)
@@ -744,8 +808,10 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
             if (moved) await noteWindowsSettingsWritten()
           }
         }
-        return { moved, outcome: await clearLegacySettings(values) }
+        return { moved, outcome: await clearLegacySettings(values, resuming) }
       })
+      if (!retired) return
+      const { moved, outcome } = retired
       legacyRetired = true
       // 只记词，不记地址、不记密钥（I13）。
       log('info', 'antigravity.settings.legacy-retired', '以前写的 Antigravity 设置已搬进它自己的设置文件', { moved, outcome })
@@ -799,7 +865,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
 
   /** 设置文件以外的网关：当前用户的环境变量（Mac 是 gateway.sh），和星芒会原样交给 Antigravity 的那几个。只读，不迁移。 */
   async function gatewayOutsideSettings(): Promise<boolean> {
-    return hasGatewayValues(withoutManagedAntigravityEnvironment(env)) || hasGatewayValues(await readLegacySettings())
+    return hasGatewayValues(withoutManagedAntigravityEnvironment(env, removedRemainder)) || hasGatewayValues(await readLegacySettings())
   }
 
   /** 选了官方账号以后，Antigravity 是不是真的会用 Google 账号。读不出来的不算。 */
@@ -933,13 +999,24 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
    * 以前反过来，旧的一撤不掉就直接报错，设置文件一次都没撤。
    */
   async function clearManagedSettings(): Promise<{ outcome: AntigravityEnvironmentClearOutcome, restored: boolean }> {
+    let removedConfig: AntigravityEnvironmentValues | undefined
     const cleared = await deps.serializeSettingsWrite(async () => {
-      const outcome = await (deps.clearSettingsFile ?? clearAntigravityConfigFile)({ homeDirectory: userHome, platform }, isManagedSettings)
+      const outcome = await (deps.clearSettingsFile ?? clearAntigravityConfigFile)({ homeDirectory: userHome, platform }, (values) => {
+        if (!isManagedSettings(values)) return false
+        removedConfig = values
+        return true
+      })
       const restored = await restoreExternalSettings()
       if (outcome === 'removed' || restored) await noteWindowsSettingsWritten()
+      // 写入前文件有变化会重算，曾经认出过的网关未必真的被撤了。出队前把最终结果交给正在等待的那一轮。
+      if (platform === 'win32' && outcome === 'removed') legacyRemovalSource = removedConfig
       return { outcome, restored }
     })
-    await retireLegacySettings()
+    try {
+      await retireLegacySettings()
+    } finally {
+      if (legacyRemovalSource === removedConfig) legacyRemovalSource = undefined
+    }
     return cleared
   }
 
@@ -1586,7 +1663,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       executable,
       argv: chinese ? buildAntigravityDesktopDebugArguments(chinese.port) : [],
       cwd: userHome,
-      env: environment ? withAntigravityEnvironment(commandEnvironment(env), environment) : withoutManagedAntigravityEnvironment(commandEnvironment(env)),
+      env: environment ? withAntigravityEnvironment(commandEnvironment(env), environment) : withoutManagedAntigravityEnvironment(commandEnvironment(env), removedRemainder),
       windowsHide: false,
     }, chinese, (port) => resolveWindowsAntigravityDebugPortListeners(port, { env, netstatExecutable: windowsNetstat(), run: execute }), isPortOpen)
     if (windowsAnnouncement) windowsLaunchedWhileAnnouncing ??= launchedAt
@@ -1738,7 +1815,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       let terminalEnv: NodeJS.ProcessEnv
       if (officialSelected()) {
         await clearManagedSettings()
-        terminalEnv = withoutManagedAntigravityEnvironment(deps.terminalEnvironment(env))
+        terminalEnv = withoutManagedAntigravityEnvironment(deps.terminalEnvironment(env), removedRemainder)
       } else {
         const { environment } = await configureNow(resolveKey)
         terminalEnv = withAntigravityEnvironment(deps.terminalEnvironment(env), environment)

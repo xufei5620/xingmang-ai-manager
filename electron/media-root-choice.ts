@@ -1,6 +1,8 @@
 import path from 'node:path'
 import { readDiskSpace } from './disk-space'
+import { ownershipProbeRoot } from './recovery-files'
 import { assertDataVolume, localVolumes, overlaps, type RecoveryRootOptions } from './recovery-media-root'
+import { activeRelocatedFolderPolicy, resolveRelocatedPath } from './relocated-folders'
 import { isInsideOneDrive } from './starter-workspace'
 
 export const mediaRootFolderName = '星芒AI素材'
@@ -30,6 +32,17 @@ function systemDrive(env: NodeJS.ProcessEnv): string {
   return /^[a-z]:$/i.test(env.SystemDrive ?? '') ? env.SystemDrive!.toUpperCase() : 'C:'
 }
 
+export function defaultMediaRootInHome({ platform, home }: Pick<MediaRootChoiceContext, 'platform' | 'home'>): string {
+  if (platform !== 'win32') return path.posix.join(home, mediaRootFolderName)
+  // Resolve only the OS profile prefix under the same-user policy. The media
+  // folder itself and everything below it must still pass the strict walk.
+  const policy = activeRelocatedFolderPolicy()
+  const knownHome = (directory: string) => policy?.homeDirectories.some((entry) => path.win32.relative(entry, directory) === '')
+  const resolved = knownHome(home) ? resolveRelocatedPath(home, policy) : home
+  // A junction retargeted since startup is not a newly discovered empty home.
+  return path.win32.join(knownHome(resolved) ? resolved : home, mediaRootFolderName)
+}
+
 export function resolveMediaRootFolder(directory: string, platform: NodeJS.Platform): string {
   const impl = platform === 'win32' ? path.win32 : path.posix
   const normalized = impl.resolve(directory)
@@ -40,6 +53,14 @@ export function detectSyncedFolder(
   directory: string, context: Pick<MediaRootChoiceContext, 'platform' | 'home' | 'env'>,
 ): MediaRootPlace['syncedBy'] {
   const { platform, home, env } = context
+  if (platform === 'win32' && path.win32.basename(directory) === mediaRootFolderName) {
+    // OneDrive may still advertise its original path after a profile move.
+    const original = path.win32.join(home, mediaRootFolderName)
+    if (directory !== original && directory === defaultMediaRootInHome(context)) {
+      const synced = detectSyncedFolder(original, context)
+      if (synced) return synced
+    }
+  }
   if (platform === 'win32' && isInsideOneDrive(directory, env)) return 'OneDrive'
   const segments = directory.split(platform === 'win32' ? /[\\/]+/ : /\/+/).map((part) => part.toLowerCase())
   if (segments.some((part) => /^(?:百度网盘|百度云|baidunetdisk|baiduyun|baidusyncdisk)/.test(part))) return '百度网盘'
@@ -82,13 +103,20 @@ export async function suggestMediaRootFolders(context: MediaRootChoiceContext): 
 
 /** Every place where the app would put a folder by itself, whether or not it is suitable right now. */
 export async function listDefaultMediaRootFolders(context: MediaRootChoiceContext): Promise<string[]> {
-  const { platform, home, media, userData } = context
+  const { platform, home, media } = context
+  const inHome = defaultMediaRootInHome(context)
+  const relocated = platform === 'win32' && inHome !== path.win32.join(home, mediaRootFolderName)
+  const userData = relocated ? ownershipProbeRoot(context.userData) : context.userData
   const volumes = await localVolumes(media, userData)
   media.assertCurrent?.()
   assertDataVolume(volumes, userData, platform)
-  const folders = platform === 'win32'
+  if (relocated) assertDataVolume(volumes, inHome, platform)
+  const folders = new Set(platform === 'win32'
     ? volumes.mounts.map((mount) => mount.slice(0, 2).toUpperCase() === systemDrive(context.env)
-      ? path.win32.join(home, mediaRootFolderName) : path.win32.join(mount, mediaRootFolderName))
-    : [path.posix.join(home, mediaRootFolderName)]
-  return folders.filter((folder) => !volumes.blocked.some((entry) => overlaps(entry, folder)))
+      ? inHome : path.win32.join(mount, mediaRootFolderName))
+    : [inHome])
+  // The original system drive may be missing from this probe, while the
+  // actual profile and the app data are both on a recognised internal drive.
+  if (relocated) folders.add(inHome)
+  return [...folders].filter((folder) => !volumes.blocked.some((entry) => overlaps(entry, folder)))
 }

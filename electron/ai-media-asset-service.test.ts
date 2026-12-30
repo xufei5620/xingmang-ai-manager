@@ -1,10 +1,14 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { AiAssetMetadataStore, aiAssetMetadataShardOf } from './ai-asset-metadata-store'
 import { createAiMediaAssetService, pageAiMediaLibraryRows, type AiMediaLibraryRow } from './ai-media-asset-service'
 import { missingAiAssetMessages } from './ai-asset-missing'
 import { recoveryVideoId } from './recovery-video-id'
 
 function metadataStore(overrides: Record<string, unknown> = {}) {
-  return {
+  const metadata = {
     getAll: vi.fn(async () => ({})),
     rename: vi.fn(),
     updatePreferences: vi.fn(),
@@ -14,6 +18,11 @@ function metadataStore(overrides: Record<string, unknown> = {}) {
     restore: vi.fn(),
     forget: vi.fn(),
     ...overrides,
+  }
+  return {
+    ...metadata,
+    getForLibrary: vi.fn(async () => ({ records: await metadata.getAll() })),
+    getMany: vi.fn(async () => metadata.getAll()),
   }
 }
 
@@ -620,6 +629,83 @@ describe('listOwnedLibrary', () => {
   const film = 'd'.repeat(43)
   const song = 'e'.repeat(43)
   const binned = 'f'.repeat(43)
+
+  function storedLibrary(outputRoot: string) {
+    const metadata = new AiAssetMetadataStore({ outputRoot, maximumShardBytes: 1024 })
+    const images = {
+      listOwnedIndex: async () => [
+        indexEntry(binned, 'binned.png', '2026-11-21T05:00:00.000Z', 'image'),
+        indexEntry(pictureA, 'a.png', '2026-11-20T01:00:00.000Z', 'image'),
+        indexEntry(pictureB, 'b.png', '2026-11-19T01:00:00.000Z', 'image'),
+      ],
+      readOwned: vi.fn(async (_userId: number, id: string) => ({
+        asset: { assetId: id, localUrl: `xingmang-asset://image/${id}`, mimeType: 'image/png' as const, fileName: 'image.png' },
+        bytes: Buffer.from('image'),
+      })),
+      resolveOwnedFilePath: vi.fn(), forgetOwned: vi.fn(), copy: vi.fn(), saveAs: vi.fn(), contextMenu: vi.fn(),
+    }
+    const trash = vi.fn()
+    const service = createAiMediaAssetService({ images, videos: { ...emptyVideos(), resolveOwnedFilePath: vi.fn() }, metadata, trashItem: trash })
+    return { service, metadata, trash }
+  }
+
+  it.each([
+    ['broken', '{broken'],
+    ['oversized', ' '.repeat(1025)],
+    ['newer', JSON.stringify({ version: 6, userId: 7, shard: aiAssetMetadataShardOf(binned), items: [] })],
+  ])('keeps binned works out of a partial listing when a shard is %s and keeps other dates usable', async (_, damaged) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-partial-library-'))
+    try {
+      const { service, metadata, trash } = storedLibrary(root)
+      await metadata.rename(7, pictureA, '橘猫')
+      await metadata.updatePreferences(7, pictureA, { tags: ['海报'] })
+      await metadata.softDelete(7, binned)
+      const shard = path.join(root, 'user-7', 'asset-metadata', `shard-${aiAssetMetadataShardOf(binned).toString(16)}.json`)
+      const before = fs.readFileSync(shard)
+      fs.writeFileSync(shard, damaged)
+
+      const page = await service.listOwnedLibrary(7, { limit: 1 })
+      expect(page.items.map((item) => item.assetId)).toEqual([pictureA])
+      expect(page).toMatchObject({ metadataUnavailable: true, total: 2, hasMore: true, counts: { image: 2 } })
+      expect((await service.listOwnedLibrary(7, { search: '海报' })).items).toMatchObject([{ assetId: pictureA, name: '橘猫' }])
+      expect((await service.listOwnedLibraryRows(7)).map((item) => item.assetId)).toEqual([pictureA, pictureB])
+      expect((await storedLibrary(root).service.listOwnedPage(7)).items.map((item) => item.assetId)).toEqual([pictureA, pictureB])
+      await expect(service.readOwnedDetail(7, pictureA)).resolves.toMatchObject({ displayName: '橘猫' })
+      await expect(service.readOwnedDetail(7, binned)).rejects.toThrow('回收站')
+      await expect(service.purge(7, binned)).rejects.toThrow()
+      expect(trash).not.toHaveBeenCalled()
+      expect(fs.readFileSync(shard, 'utf8')).toBe(damaged)
+      expect(fs.readdirSync(path.dirname(shard)).filter((name) => name.includes('.bak'))).toEqual([])
+
+      fs.writeFileSync(shard, before)
+      expect(await service.listOwnedLibrary(7)).not.toHaveProperty('metadataUnavailable')
+      expect((await service.listOwnedPage(7, { view: 'trash' })).items.map((item) => item.assetId)).toEqual([binned])
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('browses a legacy library without migrating or renaming its metadata', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-legacy-library-'))
+    try {
+      const { service } = storedLibrary(root)
+      const folder = path.join(root, 'user-7')
+      fs.mkdirSync(folder)
+      const file = path.join(folder, 'asset-metadata.json')
+      const updatedAt = '2026-11-21T05:00:00.000Z'
+      const original = JSON.stringify({ version: 4, userId: 7, items: [
+        { assetId: binned, deletedAt: updatedAt, updatedAt },
+        { assetId: pictureA, displayName: '旧名字', tags: ['旧标签'], updatedAt },
+      ] })
+      fs.writeFileSync(file, original)
+      expect((await service.listOwnedLibrary(7)).items.map((item) => item.assetId)).toEqual([pictureA, pictureB])
+      expect((await service.listOwnedLibrary(7, { search: '旧标签' })).items).toMatchObject([{ assetId: pictureA, name: '旧名字' }])
+      expect(fs.readdirSync(folder)).toEqual(['asset-metadata.json'])
+      expect(fs.readFileSync(file, 'utf8')).toBe(original)
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
 
   function library(logical: Record<string, unknown> = {}) {
     const images = {

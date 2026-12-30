@@ -55,6 +55,15 @@ describe('the Windows Antigravity environment scripts', () => {
   const clear = buildClearWindowsAntigravityEnvironmentScript()
   const announce = buildAnnounceWindowsAntigravityEnvironmentScript()
 
+  it('removes the credential first and the identifying address last in both language modes', () => {
+    const parts = splitConstrainedLanguageBranch(clear)
+    for (const part of [parts.branch, parts.fullLanguage]) {
+      const names = ['AGY_LLM_GATEWAY_API_KEY', 'AGY_LLM_GATEWAY_MODELS', 'AGY_LLM_GATEWAY_WIRE_PROTOCOL', 'AGY_LLM_GATEWAY_URL'] as const
+      expect(part).toContain(`$names = @(${names.map((name) => `'${name}'`).join(', ')})`)
+      expect(part).toContain(`$expected = @(${names.map((name) => `$env:${antigravityEnvironmentClearVariable(name)}`).join(', ')})`)
+    }
+  })
+
   it('take every value from the child environment and carry none in the script text', () => {
     for (const name of antigravityGatewayVariableNames) {
       expect(clear).toContain(`$env:${antigravityEnvironmentClearVariable(name)}`)
@@ -110,6 +119,29 @@ describe('parseClearAntigravityEnvironmentOutput', () => {
 })
 
 describe('clearWindowsAntigravityEnvironment', () => {
+  it('targets only a verified remainder and cannot remove an isolated credential', async () => {
+    const { AGY_LLM_GATEWAY_URL: _removed, ...left } = environment
+    const scripts: string[] = []
+    const run: PowerShellRunner = async (script) => {
+      scripts.push(script)
+      return 'removed'
+    }
+    const options = { platform: 'win32', verifiedRemainder: true, run } as const
+    await expect(clearWindowsAntigravityEnvironment({ AGY_LLM_GATEWAY_API_KEY: key }, options)).rejects.toThrow()
+    expect(scripts).toHaveLength(0)
+    await expect(clearWindowsAntigravityEnvironment(left, options)).resolves.toBe('removed')
+    const { branch, fullLanguage } = splitConstrainedLanguageBranch(scripts[0])
+    for (const part of [branch, fullLanguage]) {
+      expect(part).not.toContain('AGY_LLM_GATEWAY_URL')
+      expect(part).not.toContain(key)
+      expect(part).toContain("$names = @('AGY_LLM_GATEWAY_API_KEY', 'AGY_LLM_GATEWAY_MODELS', 'AGY_LLM_GATEWAY_WIRE_PROTOCOL')")
+    }
+    const stopped = failingThenReading(() => Promise.reject(killedByTimeout()), async () => storedAnswer({}))
+    await expect(clearWindowsAntigravityEnvironment(left, { ...options, run: stopped.run })).resolves.toBe('removed')
+    const remaining = failingThenReading(() => Promise.reject(killedByTimeout()), async () => storedAnswer(left))
+    await expect(clearWindowsAntigravityEnvironment(left, { ...options, run: remaining.run })).rejects.toThrow('无法确认')
+  })
+
   it('hands what was read and setx to the script through its environment', async () => {
     let seen: NodeJS.ProcessEnv = {}
     let script = ''
@@ -245,6 +277,13 @@ describe('hasWindowsAntigravityEnvironment', () => {
   function regExit(code: number): Error {
     return Object.assign(new Error('Command failed: reg.exe query HKCU\\Environment /v AGY_LLM_GATEWAY_URL'), { code })
   }
+
+  it.each(antigravityGatewayVariableNames.slice(1))('still notices %s after the old address was removed', async (remaining) => {
+    const run = async (argv: string[]) => {
+      if (argv.at(-1) !== remaining) throw regExit(1)
+    }
+    await expect(hasWindowsAntigravityEnvironment({ platform: 'win32', run })).resolves.toBe(true)
+  })
 
   it('asks reg.exe for the address value of the current user only, without PowerShell', async () => {
     expect(antigravityEnvironmentProbeArguments()).toEqual(['query', 'HKCU\\Environment', '/v', 'AGY_LLM_GATEWAY_URL'])

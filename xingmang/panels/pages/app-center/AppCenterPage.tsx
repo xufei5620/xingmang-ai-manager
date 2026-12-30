@@ -162,12 +162,18 @@ export function AppCenterPage(props: AppCenterPageProps) {
     if (works.status !== 'ready') {
       return <PageStatus loading="正在读取作品" failure={works.status === 'failed' ? works.message ?? '作品读取失败' : undefined} onRetry={props.onReloadWorks} />
     }
-    const { added, recent, recentUnavailable } = works.data
+    const { added, recent, recentUnavailable, metadataUnavailable } = works.data
     const canImport = props.onImportPage !== undefined
-    if (added.length === 0 && recent.length === 0 && !canImport) return null
+    if (added.length === 0 && recent.length === 0 && !canImport && !metadataUnavailable) return null
     const adding = actions.isBusy('add-work')
     return (
       <>
+        {metadataUnavailable && (
+          <p className="page-failure" role="alert">
+            部分作品的名字、标签和回收站记录读不到，已暂时隐藏这些作品。原文件还在。
+            {props.onReloadWorks && <Button variant="quiet" small onClick={props.onReloadWorks}>重新读取</Button>}
+          </p>
+        )}
         <ul className="app-center-grid">
           {added.map((work) => {
             const busy = actions.isBusy(`work:${work.id}`)
