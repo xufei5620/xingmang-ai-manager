@@ -132,7 +132,7 @@ describe('update actions', () => {
   it('offers the Windows installer and support without the Mac keychain instructions', () => {
     const state = { status: 'failed', version: '1.0.1', failedStep: 'install', manualInstallOnly: true,
       canOpenDownloadPage: true, message: '本机的安全设置不允许自动安装。' } as const
-    const html = renderToStaticMarkup(<UpdatePage state={state} currentVersion="1.0.0" dark={false} releases={[]}
+    const html = renderToStaticMarkup(<UpdatePage checkUpdatesOnStart state={state} currentVersion="1.0.0" dark={false} releases={[]}
       downloadAutomatically runningTaskCount={0} onCheck={doNothing} onDownload={doNothing} onRestart={doNothing}
       onOpenDownloadPage={doNothing} onSupport={doNothing} onPreferencesChange={doNothing} />)
     expect(html).toContain(state.message)

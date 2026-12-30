@@ -270,7 +270,7 @@ export default function register({ check, open, visit }) {
     const editor = page.getByRole('dialog', { name: '修改昵称' })
     await editor.getByText('暂时读不到账号资料').waitFor()
     const input = editor.getByRole('textbox', { name: '昵称' })
-    await input.press('Control+a')
+    await input.press('ControlOrMeta+a')
     assert.equal(await input.evaluate((node) => node.value.slice(node.selectionStart, node.selectionEnd)), '昵称草稿')
     await page.evaluate(() => { window.profileError = null })
     await editor.getByRole('button', { name: '重试' }).click()
