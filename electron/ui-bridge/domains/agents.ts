@@ -45,7 +45,17 @@ export const agentsDomain = defineUiDomain<AgentsDomainService>()({
     cancelInstall: toolAction,
     update: toolAction,
     reinstall: toolAction,
-    uninstall: toolAction,
+    uninstall: {
+      log: 'normal',
+      input(value) {
+        const input = requirePlainObject(value, ['toolId', 'targetId'], '卸载请求')
+        const toolId = requireToolId(input.toolId)
+        if (!('targetId' in input)) return { toolId }
+        const { targetId } = input
+        if (typeof targetId !== 'string' || !/^[0-9a-f]{64}$/.test(targetId)) fail('卸载目标无效，请重新检测')
+        return { toolId, targetId }
+      },
+    },
     launch: {
       log: 'normal',
       input(value) {

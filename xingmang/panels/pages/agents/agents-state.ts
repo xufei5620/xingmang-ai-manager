@@ -40,6 +40,13 @@ export function isBusy(status: AgentStatus): status is Extract<AgentStatus, { ki
   return status.kind === 'waiting' || status.kind === 'running'
 }
 
+/** 后台检测会刷新同一张卡片，不能把对上一份安装的确认沿用到新的一份。 */
+export function sameUninstallTarget(selected: AgentTool, current: AgentTool): boolean {
+  return current.status.kind === 'installed' && current.canUninstall === true && !current.desktopUnsupported
+    && selected.id === current.id && selected.uninstallTargetId === current.uninstallTargetId
+    && selected.uninstallExternal === current.uninstallExternal && selected.locationLabel === current.locationLabel
+}
+
 function withPercent(text: string, percent: number | null): string {
   return percent === null ? text : `${text} ${percent}%`
 }

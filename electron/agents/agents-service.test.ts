@@ -3296,6 +3296,29 @@ describe('agents service', () => {
     }
   })
 
+  it('reports which CLI was removed and which was left alone after rechecking', async () => {
+    const fixture = createFixture({ 'cli:uninstall': () => ({
+      outcome: 'uninstalled', previousVersion: '1', removedDirectory: '/opt/a', remainingDirectory: '/opt/b',
+    }) })
+    await fixture.ready()
+    await fixture.service.uninstall({ toolId: 'claude' })
+    await vi.waitFor(() => expect(fixture.notices().at(-1)).toMatch(/已卸载.*\/opt\/a.*保留.*\/opt\/b/))
+  })
+
+  it('rejects stale and missing confirmations before dispatch and forwards the confirmed id', async () => {
+    const fixture = createFixture()
+    const targetId = 'a'.repeat(64)
+    fixture.scan.mockResolvedValueOnce({
+      clis: { claude: cli(true, { uninstall: { available: true, targetId } }) }, desktopApps: { codex: cli(false) },
+    } as never)
+    await fixture.ready()
+    await expect(fixture.service.uninstall({ toolId: 'claude', targetId: 'b'.repeat(64) })).resolves.toMatchObject({ ok: false })
+    await expect(fixture.service.uninstall({ toolId: 'claude' })).resolves.toMatchObject({ ok: false })
+    expect(fixture.run.mock.calls.some(([name]) => name === 'cli:uninstall')).toBe(false)
+    await expect(fixture.service.uninstall({ toolId: 'claude', targetId })).resolves.toMatchObject({ ok: true })
+    expect(fixture.run).toHaveBeenCalledWith('cli:uninstall', ['claude', { targetId }], expect.anything())
+  })
+
   async function delegate() {
     vi.useFakeTimers()
     const fixture = createFixture({ 'cli:uninstall': () => ({ outcome: 'delegated', previousVersion: '1.0.0' }) })
@@ -3308,6 +3331,84 @@ describe('agents service', () => {
     fixture.scan.mockClear()
     return fixture
   }
+
+  it('checks the exact delegated folder even if a different copy is visible or the search misses the target', async () => {
+    vi.useFakeTimers()
+    const installDirectory = path.join(temporaryHome(), '选中的工具')
+    onTestFinished(removeTemporaryHomes)
+    fs.mkdirSync(installDirectory)
+    const targetId = 'c'.repeat(64)
+    const fixture = createFixture({ 'cli:uninstall': () => ({ outcome: 'delegated', previousVersion: '1.0.0' }) })
+    fixture.scan.mockResolvedValueOnce({
+      clis: { claude: cli(true, { installDirectory, uninstall: { available: true, delegated: true, targetId } }) },
+      desktopApps: { codex: cli(false) },
+    } as never)
+    await fixture.ready()
+    await fixture.service.uninstall({ toolId: 'claude', targetId })
+    await vi.advanceTimersByTimeAsync(0)
+    fixture.installed.delete('claude')
+    fixture.service.foreground()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await fixture.statusOf('claude')).toMatchObject({ kind: 'installed' })
+    fs.rmdirSync(installDirectory)
+    fixture.installed.add('claude')
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(fixture.notices().at(-1)).toMatch(/已卸载.*选中的工具.*保留.*\/opt\/tools/)
+    expect(await fixture.statusOf('claude')).toMatchObject({ kind: 'installed' })
+    expect(vi.getTimerCount()).toBe(0)
+    expect(fixture.retry).not.toHaveBeenCalled()
+  })
+
+  it('keeps the result of an interrupted post-uninstall scan distinct from a failed uninstall', async () => {
+    const fixture = createFixture({ 'cli:uninstall': () => ({
+      outcome: 'uninstalled', previousVersion: '1', removedDirectory: '/opt/a', remainingUnknown: true,
+    }) })
+    await fixture.ready()
+    await fixture.service.uninstall({ toolId: 'claude' })
+    await vi.waitFor(() => expect(fixture.notices().at(-1)).toMatch(/已卸载.*\/opt\/a.*未能确认.*重新检测/))
+    expect(fixture.events).toContainEqual(expect.objectContaining({ type: 'notice', tone: 'problem' }))
+  })
+
+  it('coalesces repeated focus while identifying a remaining copy and drops late results after sign-out', async () => {
+    vi.useFakeTimers()
+    const targetId = 'd'.repeat(64)
+    const directory = path.join(temporaryHome(), 'removed')
+    onTestFinished(removeTemporaryHomes)
+    const fixture = createFixture({ 'cli:uninstall': () => ({ outcome: 'delegated', previousVersion: '1.0.0' }) })
+    const pending = deferred<void>()
+    fixture.scan.mockResolvedValueOnce({
+      clis: { claude: cli(true, { installDirectory: directory, uninstall: { available: true, delegated: true, targetId } }) },
+      desktopApps: { codex: cli(false) },
+    } as never).mockImplementationOnce(async () => {
+      await pending.promise
+      return { clis: { claude: cli(true) }, desktopApps: { codex: cli(false) } } as never
+    })
+    await fixture.ready()
+    await fixture.service.uninstall({ toolId: 'claude', targetId })
+    await vi.advanceTimersByTimeAsync(0)
+    fixture.service.foreground()
+    await vi.advanceTimersByTimeAsync(0)
+    fixture.service.foreground()
+    await vi.advanceTimersByTimeAsync(0)
+    fixture.switchUser()
+    pending.resolve()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fixture.cliInstalled).toHaveBeenCalledTimes(1)
+    expect(fixture.notices()).toHaveLength(1)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('keeps a retained-file warning without saying the selected copy failed to uninstall', async () => {
+    const fixture = createFixture({ 'cli:uninstall': () => ({
+      outcome: 'manual-required', previousVersion: '1', removedDirectory: '/opt/a', remainingDirectory: '/opt/b',
+      manualHelp: { reason: '旧版本文件仍在使用。', manualCommand: null },
+    }) })
+    await fixture.ready()
+    await fixture.service.uninstall({ toolId: 'claude' })
+    await vi.waitFor(() => expect(fixture.notices()).toHaveLength(1))
+    expect(fixture.notices()[0]).toMatch(/已卸载.*\/opt\/a.*保留.*\/opt\/b.*旧版本/)
+    expect(fixture.notices()[0]).not.toContain('未能自动卸载')
+  })
 
   it('pushes a delegated uninstall on return without scanning all tools or retrying setup', async () => {
     const fixture = await delegate()
@@ -3415,6 +3516,8 @@ describe('agents service', () => {
     await vi.advanceTimersByTimeAsync(30_000)
     const count = fixture.cliInstalled.mock.calls.length
     expect(count).toBeGreaterThan(2)
+    expect(fixture.notices().at(-1)).toMatch(/未能确认.*卸载.*重新检测/)
+    expect(fixture.events.at(-1)).toMatchObject({ type: 'notice', tone: 'problem' })
     expect(vi.getTimerCount()).toBe(0)
     fixture.service.foreground()
     expect(fixture.cliInstalled).toHaveBeenCalledTimes(count)

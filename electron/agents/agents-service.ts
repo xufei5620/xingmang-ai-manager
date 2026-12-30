@@ -51,6 +51,7 @@ import {
   cliUpdateTarget,
   configProvider,
   currentSource,
+  describeLocation,
   detectedStatus,
   installDirectory,
   mayUseAnotherAccount,
@@ -310,7 +311,21 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     removedDuringScan.add(provider)
     if (facts.system) facts = { ...facts, system: withoutCli(facts.system, provider) }
     publishChange()
-  }, now)
+  }, now, (provider) => {
+    notify(provider, 'problem', `未能确认 ${agentTools[provider].name} 是否已卸载。请查看卸载窗口并重新检测，仍有问题请联系客服。`)
+  }, async (provider, directory, isCurrent) => {
+    // 选中的目录已经没有了，按名称仍能找到工具，不能把另一份也报成已卸载。
+    await refresh(['system'], true)
+    if (!isCurrent()) return
+    const remaining = facts.system?.clis[provider]?.installDirectory
+    const before = describeLocation(directory, deps.homeDirectory, deps.platform)
+    const after = remaining && describeLocation(remaining, deps.homeDirectory, deps.platform)
+    if (before && after && before !== after) {
+      notify(provider, 'success', `已卸载「${before}」中的 ${agentTools[provider].name}，已保留另一份「${after}」。`)
+    } else {
+      notify(provider, 'problem', '未能确认其他安装的状态，请重新检测。')
+    }
+  })
 
   /** 首页正在装的这一页也照样显示，两边说的是同一次安装。 */
   function operations(): AgentOperations {
@@ -419,7 +434,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       for (const id of AGENT_TOOL_IDS) {
         const { kind } = detectedStatus(id, facts)
         const { target } = agentTools[id]
-        if (part === 'system' && kind === 'not-installed' && target.kind === 'cli') delegated.stop(target.provider)
+        if (part === 'system' && kind === 'not-installed' && target.kind === 'cli') delegated.observedMissing(target.provider)
         if (kind !== 'installed') continue
         const failedAtHome = deps.installs?.failure(id, 'home')
         deps.installs?.forget(id)
@@ -650,7 +665,11 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         const update = task === 'update' && status ? cliUpdateTarget(target.provider, status) : null
         // 官方安装器装的那份先卸掉，不在它旁边另装一份。
         if (update && status && replacesNativeInstall(target.provider, status)) {
-          const removed = await deps.operations.run('cli:uninstall', [target.provider, { reinstall: true }], progress) as ToolUninstallResult
+          const targetId = status.uninstall.targetId
+          const removed = await deps.operations.run('cli:uninstall', [target.provider, { reinstall: true, targetId }], progress) as ToolUninstallResult
+          if (removed.remainingDirectory || removed.remainingUnknown) {
+            throw new Error('已卸载原来那一份，其他安装未改动。请重新检测后再更新。')
+          }
           if (removed.outcome === 'manual-required') throw new Error('现有的版本未能自动移除，本次未更新。请联系客服。')
         }
         await deps.operations.run('cli:install', update?.version ? [target.provider, update.version] : [target.provider], progress)
@@ -1457,31 +1476,44 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       startInstall(toolId, 'install')
       return accepted
     },
-    async uninstall({ toolId }) {
+    async uninstall({ toolId, targetId }) {
       if (isBusy(toolId)) return refused('TOOL_BUSY', `${spaced(toolId)}正在处理上一项操作，请稍后再试。`, true)
       const { target } = agentTools[toolId]
       if (target.kind === 'deepseek-desktop') return changeDeepSeekDesktop('uninstall')
-      if (!snapshot().tools.find(({ id }) => id === toolId)?.canUninstall || (target.kind !== 'cli' && target.kind !== 'codex-desktop')) {
+      const selected = snapshot().tools.find(({ id }) => id === toolId)
+      if (!selected?.canUninstall || (target.kind !== 'cli' && target.kind !== 'codex-desktop')) {
         return refused('NOT_SUPPORTED', '该工具不支持在此卸载，请使用系统的卸载功能。')
       }
+      if (targetId !== selected.uninstallTargetId) {
+        return refused('READ_FAILED', '工具的安装位置或版本已变化，请重新检测并重新确认要卸载的那一份。')
+      }
+      const account = deps.captureAccount()
+      if (!account) return refused('READ_FAILED', '请先登录账号。')
+      const isCurrent = () => !disposed && account.isCurrent()
+      const directory = targetId ? installDirectory(toolId, facts) : null
       begin(toolId, 'uninstall', async () => {
         updateTask(toolId, { kind: 'running', step: 'install' })
-        const account = deps.captureAccount()
-        const onDelegated = target.kind === 'cli' && account ? delegated.beforeLaunch(target.provider, () => account.isCurrent()) : undefined
+        const onDelegated = target.kind === 'cli' ? delegated.beforeLaunch(target.provider, isCurrent, directory ?? undefined) : undefined
         const result = await (target.kind === 'cli'
-          ? deps.operations.run('cli:uninstall', [target.provider], silent)
+          ? deps.operations.run('cli:uninstall', targetId ? [target.provider, { targetId }] : [target.provider], silent)
           : deps.operations.run('desktop:uninstall-codex', [], silent)) as ToolUninstallResult
         needsRestart.delete(toolId)
+        if (!isCurrent()) return
+        const removed = result.removedDirectory ? `已卸载「${result.removedDirectory}」中的 ${agentTools[toolId].name}` : '已卸载选中的这一份'
+        const partial = result.remainingDirectory
+          ? `${removed}，已保留另一份「${result.remainingDirectory}」。`
+          : result.remainingUnknown ? `${removed}，未能确认其他安装，请重新检测。` : ''
         if (result.outcome === 'manual-required') {
-          notify(toolId, 'problem', `${spaced(toolId)}未能自动卸载：${customerSentence(result.manualHelp.reason, '请联系客服协助处理。')}`)
+          const explanation = partial ? '还有文件需要处理。' : `${spaced(toolId)}未能自动卸载：`
+          notify(toolId, 'problem', partial + explanation + customerSentence(result.manualHelp.reason, '请联系客服协助处理。'))
         } else if (result.outcome === 'delegated') {
-          if (account?.isCurrent()) {
-            onDelegated?.()
-            notify(toolId, 'success', '请在打开的窗口中完成卸载。返回星芒后会自动检查是否已卸载。')
-          }
+          onDelegated?.()
+          notify(toolId, 'success', '请在打开的窗口中完成卸载。返回星芒后会自动检查是否已卸载。')
           return 'delegated' as const
+        } else if (partial) {
+          notify(toolId, result.remainingUnknown ? 'problem' : 'success', partial)
         } else notify(toolId, 'success', `${spaced(toolId)}已卸载`)
-      })
+      }, isCurrent)
       return accepted
     },
     async launch({ toolId, conversationId }) {

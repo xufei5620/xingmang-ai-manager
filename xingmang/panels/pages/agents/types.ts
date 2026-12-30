@@ -100,6 +100,8 @@ export interface AgentTool {
   canOpenInTerminal?: boolean
   canReinstall?: boolean
   canUninstall?: boolean
+  uninstallTargetId?: string
+  uninstallExternal?: boolean
 }
 
 export interface MoreTool {
@@ -130,7 +132,7 @@ export interface AgentsPageProps {
   onCancel(id: string): void
   onUpdate(id: string): void
   onReinstall(id: string): void
-  onUninstall(id: string): void
+  onUninstall(id: string, targetId?: string): void
   onLaunch(id: string, destination: 'home' | 'original'): void
   onOpenInTerminal(id: string): void
   onRestart(id: string): void

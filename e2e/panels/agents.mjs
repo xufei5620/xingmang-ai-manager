@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import { actionTimeoutMs } from '../harness.mjs'
 
+async function prepareAgentPage(page, origin) {
+  page.setDefaultTimeout(actionTimeoutMs)
+  await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+}
+
 function installModelsHost(scene = 'models') {
   const desktopUpdates = scene === 'desktop-updates'
   const setup = import('/xingmang/panels/host/fake-bridge.ts')
@@ -51,6 +56,24 @@ function installModelsHost(scene = 'models') {
     }
     agents.setSource = async input => {
       window.sourceRequests.push(input)
+      return ok({ accepted: true })
+    }
+  } else if (scene === 'uninstall') {
+    const snapshot = (targetId, uninstallExternal) => ({
+      accountLabel: '星芒账号',
+      tools: [{
+        id: 'codex', status: { kind: 'installed', version: '1.0', updateVersion: null }, sources: [], source: null, modelId: null,
+        canUninstall: true, uninstallTargetId: targetId, uninstallExternal, locationLabel: '用户文件夹\\' + 'long-folder'.repeat(12) + '\\npm',
+      }],
+    })
+    window.uninstalls = []
+    agents.getSnapshot = async () => ok(snapshot('a'.repeat(64), true))
+    agents.subscribe = (send) => {
+      window.showInstallation = (id, external) => send({ type: 'snapshot-changed', snapshot: snapshot(id, external) })
+      return () => undefined
+    }
+    agents.uninstall = async (input) => {
+      window.uninstalls.push(input)
       return ok({ accepted: true })
     }
   } else if (scene === 'workbuddy') {
@@ -116,8 +139,7 @@ export default function register({ check, open, visit }) {
     const origin = new URL(shared.url()).origin
     const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
     try {
-      page.setDefaultTimeout(actionTimeoutMs)
-      await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await prepareAgentPage(page, origin)
       await page.addInitScript(installModelsHost)
       await visit(page, '/xingmang/panels/host/index.html', '.composer')
       await page.getByRole('button', { name: 'AI 智能体' }).first().click()
@@ -137,8 +159,7 @@ export default function register({ check, open, visit }) {
     const origin = new URL(shared.url()).origin
     const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
     try {
-      page.setDefaultTimeout(actionTimeoutMs)
-      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await prepareAgentPage(page, origin)
       await page.addInitScript(installModelsHost, 'workbuddy')
       await visit(page, '/xingmang/panels/host/index.html', '.composer')
       await page.getByRole('button', { name: 'AI 智能体' }).first().click()
@@ -198,8 +219,7 @@ export default function register({ check, open, visit }) {
     const errors = []
     page.on('pageerror', (error) => errors.push(error.message))
     try {
-      page.setDefaultTimeout(actionTimeoutMs)
-      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await prepareAgentPage(page, origin)
       await page.addInitScript(installModelsHost)
       await visit(page, '/xingmang/panels/host/index.html', '.composer')
       await page.getByRole('button', { name: 'AI 智能体' }).first().click()
@@ -332,6 +352,70 @@ export default function register({ check, open, visit }) {
     assert.ok(box && box.y + box.height <= 560)
     assert.ok(await page.locator('.agents-uninstall').isVisible())
     assert.equal(await page.evaluate(() => document.activeElement?.textContent), '取消')
+  })
+
+  check('CLI uninstall confirms only the displayed copy and never transfers approval to another installation', async (shared) => {
+    await openAgents('AI智能体')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    const errors = []
+    page.on('pageerror', error => errors.push(error.message))
+    try {
+      await prepareAgentPage(page, origin)
+      await page.addInitScript(installModelsHost, 'uninstall')
+      await visit(page, '/xingmang/panels/host/index.html', '.composer')
+      await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+      await page.getByRole('button', { name: '管理 Codex', exact: true }).click()
+      const dialog = page.getByRole('dialog', { name: 'Codex', exact: true })
+      const openConfirm = dialog.getByRole('button', { name: '卸载', exact: true })
+      const confirm = dialog.getByRole('group', { name: '卸载 Codex' })
+      const remove = confirm.getByRole('button', { name: '只卸载这一份' })
+      const consent = confirm.getByRole('checkbox', { name: /外部安装/ })
+      await openConfirm.click()
+      await consent.waitFor()
+      assert.match(await confirm.innerText(), /其他安装.*配置.*历史对话/)
+      assert.equal(await confirm.locator('code').textContent(), '用户文件夹\\' + 'long-folder'.repeat(12) + '\\npm')
+      assert.ok(await confirm.evaluate((node) => node.scrollWidth <= node.clientWidth))
+      assert.equal(await page.evaluate(() => document.activeElement?.textContent), '取消')
+      assert.ok(!await consent.isChecked() && await remove.isDisabled())
+      await consent.check()
+      assert.ok(await remove.isEnabled())
+
+      // 两次检测的显示位置相同，目标编号已经变了。
+      await page.evaluate(() => window.showInstallation('b'.repeat(64), true))
+      await confirm.waitFor({ state: 'detached' })
+      await openConfirm.click()
+      assert.ok(!await consent.isChecked() && await remove.isDisabled())
+      await consent.check()
+      await confirm.getByRole('button', { name: '取消' }).click()
+      assert.deepEqual(await page.evaluate(() => window.uninstalls), [])
+      await openConfirm.click()
+      assert.ok(!await consent.isChecked())
+      await page.evaluate(() => window.showInstallation(undefined, true))
+      await confirm.waitFor({ state: 'detached' })
+      await openConfirm.click()
+      await confirm.getByRole('alert').waitFor()
+      assert.ok(await remove.isDisabled())
+      assert.deepEqual(await page.evaluate(() => window.uninstalls), [])
+      await page.evaluate(() => window.showInstallation('b'.repeat(64), true))
+      await confirm.waitFor({ state: 'detached' })
+      await openConfirm.click()
+      await consent.check()
+      await remove.click()
+      assert.deepEqual(await page.evaluate(() => window.uninstalls), [{ toolId: 'codex', targetId: 'b'.repeat(64) }])
+
+      await page.evaluate(() => window.showInstallation('c'.repeat(64), false))
+      await openConfirm.click()
+      await remove.waitFor()
+      assert.equal(await consent.count(), 0)
+      await remove.click()
+      assert.deepEqual(await page.evaluate(() => window.uninstalls), [
+        { toolId: 'codex', targetId: 'b'.repeat(64) }, { toolId: 'codex', targetId: 'c'.repeat(64) },
+      ])
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
   })
 
   check('DeepSeek desktop keeps the uninstall warning and candidate notice readable in a small window', async (page) => {

@@ -21,6 +21,24 @@ describe('agents domain input', () => {
     }
   })
 
+  it('accepts only one opaque installation id on uninstall, never a path or an extra flag', () => {
+    const { input } = methods.uninstall
+    const targetId = '0123456789abcdef'.repeat(4)
+    const request = { toolId: 'codex', targetId }
+    expect(input(request)).toEqual(request)
+    for (const name of toolMethods) {
+      if (name !== 'uninstall') expect(() => methods[name].input(request)).toThrow()
+    }
+    for (const invalid of [undefined, null, 42, [targetId], {}, '', targetId.toUpperCase(), targetId.slice(1), targetId + '0', targetId + '\n', 'g'.repeat(64)]) {
+      expect(() => input({ ...request, targetId: invalid })).toThrow()
+    }
+    expect(() => input({ ...request, external: true })).toThrow()
+    expect(() => input({ ...request, path: 'C:\\tools' })).toThrow()
+    fc.assert(fc.property(fc.string(), (path) => {
+      expect(() => input({ ...request, targetId: '../' + path })).toThrow()
+    }))
+  })
+
   it('only accepts a conversation id for opening a matching native tool', () => {
     for (const toolId of AGENT_TOOL_IDS) {
       const request = { toolId, conversationId: 'talk-123' }

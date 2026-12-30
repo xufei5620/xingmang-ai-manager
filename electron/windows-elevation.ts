@@ -11,11 +11,12 @@ import {
   type CommandSpec,
 } from './command-runner'
 import { raceAbort } from './bounded-response'
+import { activeProviderIds, cliCatalog } from './catalog'
 import { isChineseSentence } from './chinese-sentence'
 import { cliExitHintLines } from './cli-exit-hint'
 import { assertNoReparseComponents, findReparseComponent } from './safe-local-data'
 import { resolveWindowsMachinePaths, type WindowsMachinePaths } from './windows-machine-paths'
-import { buildPowerShellModuleImportStatement } from './powershell-module-imports'
+import { buildPowerShellModuleImportStatement, buildPowerShellPinnedModuleImportStatement } from './powershell-module-imports'
 
 const execFileAsync = promisify(execFile)
 
@@ -886,15 +887,20 @@ export interface UnelevatedCommandWindowText {
   title: string
   /** 命令开始前那一行。 */
   running: string
-  /** 命令退出码为 0 时那一行。 */
+  /** 卸载命令成功并且已确认原来的包目录消失。 */
   succeeded: string
   /** 命令失败时那一行，{code} 换成退出码。 */
   failed: string
 }
 
+export interface WindowsNpmUninstallTarget {
+  prefix: string
+  packageRoot: string
+  packageName: string
+}
+
 export interface UnelevatedCommandWindowRequest {
-  /** 固定拼装的命令行，禁止直接拼入渲染进程传来的字符串。 */
-  commandLine: string
+  npmTarget: WindowsNpmUninstallTarget
   text: UnelevatedCommandWindowText
   env?: NodeJS.ProcessEnv
   machinePaths?: WindowsMachinePaths
@@ -907,6 +913,76 @@ export interface UnelevatedCommandWindowDependencies {
   isExplorerFile?: (candidate: string) => boolean
   realPath?: (candidate: string) => string
   spawnProcess?: typeof spawn
+}
+
+// Accept only an unambiguous local Windows layout. Never normalize away a
+// component (in particular ".." across a junction) or let a shell or npm
+// reinterpret an environment reference in a copied manual command.
+export function isSafeWindowsNpmUninstallTarget(target: WindowsNpmUninstallTarget): boolean {
+  if (!target || !activeProviderIds.some((id) => cliCatalog[id].packageName === target.packageName)) return false
+  const { prefix, packageName, packageRoot } = target
+  if (typeof prefix !== 'string' || !/^[A-Za-z]:\\/.test(prefix) || prefix.length > 1024) return false
+  if (!prefix.slice(3).split('\\').every((part) =>
+    /^[\p{L}\p{N}\p{M} ._@+()[\]'\u2018-\u201b-]{1,255}$/u.test(part)
+    && !/[. ]$/.test(part)
+    && !/^(?:con|prn|aux|nul|(?:com|lpt)[0-9¹²³]) *(?:\.|$)/i.test(part))) return false
+  return packageRoot === path.win32.join(prefix, 'node_modules', packageName)
+}
+
+// The Explorer hand-off cannot carry our argv or environment into the user's
+// shell. Pass the prefix as data only and run node + npm-cli.js directly, like
+// command-runner, so neither CALL's second expansion nor npm.cmd parses it.
+// Explorer can supply its own PSModulePath. Pin imports to the system shell
+// before checking whoami's mandatory label, also in ConstrainedLanguage.
+// Walk the path again after npm. A missing child counts only below a readable
+// prefix and only if a fresh listing of its parent confirms it is gone.
+function buildUnelevatedNpmProgram(target: WindowsNpmUninstallTarget, system32: string): string {
+  if (!isSafeWindowsNpmUninstallTarget(target)) throw new Error('无法确认卸载目标，已拒绝执行')
+  return String.raw`
+${buildPowerShellPinnedModuleImportStatement(['Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Management'])}
+$ErrorActionPreference = 'Stop'
+try {
+  $groups = & ${powerShellLiteral(path.win32.join(system32, 'whoami.exe'))} /groups /fo csv /nh
+  if ($LASTEXITCODE -ne 0) { exit 1 }
+  $labels = @($groups | Select-String -Pattern '"S-1-16-[0-9]+"' -AllMatches | ForEach-Object { $_.Matches })
+  if ($labels.Count -ne 1 -or $labels[0].Value -cne '"S-1-16-8192"') { exit 1 }
+  $prefix = ${powerShellLiteral(target.prefix)}
+  $name = ${powerShellLiteral(target.packageName)}
+  $root = $prefix + '\node_modules\' + $name.Replace('/', '\')
+  function Test-PackageRoot {
+    $current = $root.Substring(0, 2)
+    foreach ($part in $root.Substring(3).Split('\')) {
+      $parent = $current
+      $current += '\' + $part
+      try { $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop }
+      catch {
+        if ($_.FullyQualifiedErrorId -ne 'PathNotFound,Microsoft.PowerShell.Commands.GetItemCommand') { throw }
+        $item = $null
+      }
+      if ($null -eq $item) {
+        if ($current.Length -le $prefix.Length) { throw 'Missing prefix' }
+        if (@(Get-ChildItem -LiteralPath $parent -Force -Name -ErrorAction Stop) -contains $part) { throw 'Unreadable directory' }
+        return $false
+      }
+      if (!$item.PSIsContainer -or ([int]$item.Attributes -band 1024)) { throw 'Invalid directory' }
+    }
+    return $true
+  }
+  if (!(Test-PackageRoot)) { exit 1 }
+  $shim = (Get-Command npm.cmd -CommandType Application).Source
+  $dir = Split-Path -LiteralPath $shim
+  $npm = $dir + '\node_modules\npm\bin\npm-cli.js'
+  try { $node = (Get-Item -LiteralPath ($dir + '\node.exe') -Force -ErrorAction Stop).FullName }
+  catch {
+    if ($_.FullyQualifiedErrorId -ne 'PathNotFound,Microsoft.PowerShell.Commands.GetItemCommand') { throw }
+    $node = (Get-Command node.exe -CommandType Application).Source
+  }
+  & $node $npm uninstall --global "--prefix=$prefix" --ignore-scripts --no-audit --no-fund $name
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  if (Test-PackageRoot) { exit 1 }
+  exit 0
+} catch { exit 1 }
+`
 }
 
 /**
@@ -922,12 +998,16 @@ export interface UnelevatedCommandWindowDependencies {
  * chcp 是 System32 里的外部程序，按固定解析出来的绝对路径叫它，不在窗口里查 PATH（I14 的
  * 口径；这个窗口虽然已经降权，也不多开这个口子）。
  */
-export function buildUnelevatedCommandScript(commandLine: string, text: UnelevatedCommandWindowText, chcpPath: string): string {
-  if (!/^[\x20-\x7E]+$/.test(commandLine)) {
-    throw new Error('降权命令包含非 ASCII 字符，已拒绝执行')
-  }
-  if (!/^[\x20-\x7E]+$/.test(chcpPath) || chcpPath.includes('"') || !path.win32.isAbsolute(chcpPath)) {
+export function buildUnelevatedCommandScript(npmTarget: WindowsNpmUninstallTarget, text: UnelevatedCommandWindowText, chcpPath: string): string {
+  if (!/^[A-Za-z]:\\[\x20-\x7E]+\\chcp\.com$/i.test(chcpPath) || /["%!&|<>^]/.test(chcpPath)) {
     throw new Error('系统 chcp 路径无效，已拒绝执行')
+  }
+  const system32 = path.win32.dirname(chcpPath)
+  const powershell = path.win32.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const encoded = encodeWindowsPowerShellCommand(buildUnelevatedNpmProgram(npmTarget, system32))
+  const commandLine = `"${powershell}" -NoLogo -NoProfile -NonInteractive -EncodedCommand ${encoded}`
+  if (!/^[\x20-\x7E]+$/.test(commandLine) || commandLine.length >= 8191) {
+    throw new Error('降权卸载命令过长或包含非 ASCII 字符，已拒绝执行')
   }
   for (const line of [text.title, text.running, text.succeeded, text.failed.replaceAll('{code}', '')]) {
     if (!line.trim() || /["%&|<>^()\r\n]/.test(line)) throw new Error('降权命令窗口的说明文字含有命令符号，已拒绝执行')
@@ -938,9 +1018,12 @@ export function buildUnelevatedCommandScript(commandLine: string, text: Unelevat
     `title ${text.title}`,
     `echo ${text.running}`,
     'echo.',
-    `call ${commandLine}`,
+    'setlocal DisableDelayedExpansion',
+    'set "errorlevel="',
+    commandLine,
+    'set "exitCode=%errorlevel%"',
     'echo.',
-    `if errorlevel 1 (echo ${text.failed.replaceAll('{code}', '%errorlevel%')}) else (echo ${text.succeeded})`,
+    `if not "%exitCode%"=="0" (echo ${text.failed.replaceAll('{code}', '%exitCode%')}) else (echo ${text.succeeded})`,
     'echo.',
     'pause',
     'del "%~f0"',
@@ -973,7 +1056,7 @@ export async function launchUnelevatedCommandWindow(
     throw new Error('降权命令窗口仅支持 Windows')
   }
   const machinePaths = request.machinePaths ?? resolveWindowsMachinePaths()
-  const script = buildUnelevatedCommandScript(request.commandLine, request.text, path.win32.join(machinePaths.system32, 'chcp.com'))
+  const script = buildUnelevatedCommandScript(request.npmTarget, request.text, path.win32.join(machinePaths.system32, 'chcp.com'))
   const explorer = path.win32.join(machinePaths.systemRoot, 'explorer.exe')
   const isExplorerFile = dependencies.isExplorerFile ?? regularFile
   if (!isExplorerFile(explorer)) throw new Error('未找到 Windows 资源管理器，无法降权执行')

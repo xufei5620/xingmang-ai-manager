@@ -22,6 +22,7 @@ import {
   probeRunningCliProcesses,
 } from './cli-process-probe'
 import { resolveCliRevertVersion } from './cli-update-history'
+import { cliUninstallTargetId, uninstallDirectoryLabel } from './cli-uninstall-target'
 import { resolveCliUserHomeDirectory } from './cli-user-home'
 import { buildCliVersionAdvice, type CliVersionAdvice } from './cli-verified-versions'
 import { isCodexDesktopCliInstallation } from './codex-desktop'
@@ -44,6 +45,7 @@ import {
   npmPackageLatestUrl,
 } from './npm-registry'
 import type { OfficialChatGptAccount } from './official-account-usage'
+import { sameLocalPathIdentity } from './path-identity'
 import { grokInstallStrategyFor } from './platform-capabilities'
 import { describeProbeFailure } from './probe-failure'
 import { isPython312RuntimeVersion } from './python-runtime'
@@ -1075,6 +1077,26 @@ export function createSystemScanService(context: ServiceContext, dependencies: S
           await ensureDarwinGrokAgentLinkQuietly(cliEnvironment.HOME?.trim() || os.homedir())
         }
       }
+      const homeDirectory = resolveCliUserHomeDirectory(cliEnvironment, platform)
+      const managedNativeDirectory = process.platform === 'win32' && provider === 'grok'
+        ? managedNativeProviderRoot('grok')
+        : null
+      let managedPrefix: string | null = null
+      try {
+        managedPrefix = managedNpmPrefix(cliEnvironment, platform)
+      } catch { /* 无法确认是托管安装时，照外部安装再问一次。 */ }
+      const uninstall = cliUninstallCapability(provider, installation, {
+        managedNpmPrefix: managedPrefix, managedNativeDirectory, homeDirectory, platform,
+        verifiedDarwinStandalone: safeNativeCommand?.verifiedDarwinStandalone ?? null,
+        windowsExecutionMode,
+      })
+      if (uninstall.available) {
+        uninstall.targetId = cliUninstallTargetId(provider, installation, version)
+        uninstall.displayDirectory = uninstallDirectoryLabel(installation.installDirectory, homeDirectory, platform)
+        uninstall.external = installation.source === 'npm'
+          ? !managedPrefix || !installation.npmPrefix || !sameLocalPathIdentity(installation.npmPrefix, managedPrefix)
+          : !managedNativeDirectory || !sameLocalPathIdentity(installation.installDirectory, managedNativeDirectory)
+      }
       return { status: {
         installed: true,
         // Reading an npm package manifest avoids unnecessary CLI execution and
@@ -1102,22 +1124,7 @@ export function createSystemScanService(context: ServiceContext, dependencies: S
           : installation.commandPath,
         installDirectory: installation.installDirectory,
         installTarget,
-        uninstall: cliUninstallCapability(provider, installation, {
-          managedNpmPrefix: (() => {
-            try {
-              return managedNpmPrefix()
-            } catch {
-              return null
-            }
-          })(),
-          managedNativeDirectory: process.platform === 'win32' && provider === 'grok'
-            ? managedNativeProviderRoot('grok')
-            : null,
-          homeDirectory: resolveCliUserHomeDirectory(cliEnvironment, platform),
-          platform,
-          verifiedDarwinStandalone: safeNativeCommand?.verifiedDarwinStandalone ?? null,
-          windowsExecutionMode,
-        }),
+        uninstall,
       }, installation }
     } finally {
       await safeNativeCommand?.release?.()

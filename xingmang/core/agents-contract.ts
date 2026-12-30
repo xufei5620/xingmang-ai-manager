@@ -97,6 +97,10 @@ export interface AgentToolSnapshot {
   readonly canOpenLocation: boolean
   readonly canReinstall: boolean
   readonly canUninstall: boolean
+  /** 这次检测到的命令行安装。确认卸载时原样交回，不收界面传来的路径。 */
+  readonly uninstallTargetId?: string
+  /** 外部安装须由客户单独确认。 */
+  readonly uninstallExternal?: boolean
 }
 
 export interface AgentsSnapshot {
@@ -116,6 +120,10 @@ export type AgentsErrorCode =
 
 export interface AgentToolInput {
   readonly toolId: AgentToolId
+}
+
+export interface AgentUninstallInput extends AgentToolInput {
+  readonly targetId?: string
 }
 
 export interface AgentLaunchInput extends AgentToolInput {
@@ -201,7 +209,7 @@ export interface AgentsDomainService {
   update(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   reinstall(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /** 只卸程序，工具的配置和历史对话留在本机。 */
-  uninstall(input: AgentToolInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
+  uninstall(input: AgentUninstallInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /** 从对话打开时跟随它的项目。没有指定项目时，桌面端交给系统打开，命令行版在选定的项目文件夹里打开。 */
   launch(input: AgentLaunchInput): Promise<UiResult<AgentsAccepted, AgentsErrorCode>>
   /** 换之前先备份，换不成退回原样。 */

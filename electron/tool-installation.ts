@@ -36,7 +36,7 @@ import { localPathPresentSync } from './safe-local-data'
 import { stageVerifiedNativeCli } from './trusted-native-cli'
 import { uiPageNames } from './ui-page-names'
 import { isNewerVersion } from './versions'
-import type { WindowsCliExecutionMode } from './windows-elevation'
+import { isSafeWindowsNpmUninstallTarget, powerShellLiteral, type WindowsCliExecutionMode } from './windows-elevation'
 
 export type CliInstallSource = 'npm' | 'native'
 
@@ -53,6 +53,9 @@ export interface CliUninstallCapability {
   available: boolean
   reason: string | null
   manualCommand: string | null
+  targetId?: string
+  external?: boolean
+  displayDirectory?: string
   /** 卸载需要交给以登录用户身份运行的命令窗口，不能在提权主进程里直接执行。 */
   delegated?: boolean
 }
@@ -232,16 +235,22 @@ export function cliUninstallCapability(
     if ((options.windowsExecutionMode ?? 'trusted-only') === 'same-user') {
       return { available: true, reason: null, manualCommand: null, delegated: false }
     }
-    // Elevated: still offered, but handed to a command window running under the
-    // logged-on user so the package's own scripts never see an admin token.
-    // npm.cmd rather than npm: the same line is shown to the user, and pasted into
-    // PowerShell a bare `npm` resolves to npm.ps1, which the default Restricted
-    // execution policy refuses to run. cmd.exe runs npm.cmd either way.
+    const { npmPrefix: prefix, packageRoot } = installation
+    const packageName = cliCatalog[provider].packageName
+    if (!prefix || !packageRoot || (platform === 'win32'
+      ? !isSafeWindowsNpmUninstallTarget({ prefix, packageRoot, packageName })
+      : !path.posix.isAbsolute(prefix) || /[\0\r\n]/.test(prefix)
+        || packageRoot !== path.posix.join(prefix, 'lib', 'node_modules', packageName))) {
+      return { available: false, reason: '无法确认工具的安装目录，请重新检测后再卸载。', manualCommand: null }
+    }
+    // Only for pasting into the user's shell. The window takes structured data,
+    // never this string. In PowerShell, bare npm can select a blocked npm.ps1.
+    const quote = platform === 'win32' ? powerShellLiteral : shellSingleQuote
     return {
       available: true,
       delegated: true,
       reason: '当前为用户级或非托管 npm 安装，将以普通用户权限打开窗口执行卸载',
-      manualCommand: `${platform === 'win32' ? 'npm.cmd' : 'npm'} uninstall -g ${cliCatalog[provider].packageName}`,
+      manualCommand: `${platform === 'win32' ? 'npm.cmd' : 'npm'} uninstall -g ${quote(`--prefix=${prefix}`)} --ignore-scripts --no-audit --no-fund ${packageName}`,
     }
   }
 
