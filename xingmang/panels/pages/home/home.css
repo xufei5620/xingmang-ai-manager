@@ -116,6 +116,7 @@
 .composer-add:is(:hover, [aria-expanded='true']) { background: var(--fill-2); }
 .composer-notice { display: flex; align-items: center; gap: 7px; padding: 0 8px; margin: 0 0 10px; font-size: 13px; color: var(--ink-3); }
 .composer-notice:is(.blocked, .missing) { color: var(--gold); }
+.conversation-composer .composer-notice.missing { flex-wrap: wrap; overflow-wrap: anywhere; }
 .composer-permission { height: 36px; padding: 0 10px; border-radius: 11px; display: inline-flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 500; white-space: nowrap; flex: none; color: var(--ink-2); transition: .14s; }
 .composer-permission:is(:hover, [aria-expanded='true']) { background: var(--fill); }
 .composer-permission.risky { color: var(--gold); background: var(--gold-fill); }

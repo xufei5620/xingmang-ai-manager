@@ -1689,6 +1689,78 @@ describe('words that were not sent', () => {
       expect(sent[0]).toMatchObject({ text: '原来的问题', attachments: [{ attachmentId: 'a1' }], skillIds: [skill.name] })
     })
 
+    it('keeps both positions of a partly restored same-name pair across restarts', async () => {
+      const id = 'talk-2'
+      const original = withAttachedQuestion(id, 'failed')
+      const first = original.messages[0]
+      const attachment = first.attachments![0]
+      const before = await openWithChoices()
+      before.stored.set(id, { ...original, messages: [{ ...first, skillIds: [], attachments: [attachment, { ...attachment, attachmentId: 'another' }] }] })
+      before.session.open(id)
+      await settle()
+      before.session.retry(id, 'turn-1')
+      await before.session.addAttachments(id, 'dialog')
+      expect(before.view(id)?.missing).toEqual([file])
+      const saved = before.handed.at(-1)!
+      expect(saved.extras).toEqual([file, file])
+      const after = await openWithChoices([saved])
+      after.stored.set(id, original)
+      after.session.open(id)
+      await settle()
+      await after.session.addAttachments(id, 'dialog')
+      after.session.send(id)
+      expect(after.sent).toEqual([])
+      expect(after.view(id)?.missing).toEqual([file])
+      after.session.removeAttachment(id, 'a1')
+      expect(after.view(id)?.missing).toEqual([file, file])
+    })
+
+    it('keeps the original image positions on disk when only the first one has been restored', async () => {
+      const id = 'talk-2'
+      const one = { attachmentId: 'new', kind: 'image', name: '图表.png', sizeBytes: 10 } as const
+      const { session, stored, handed } = await openWithDrafts([], {
+        selectAttachments: async () => uiOk({ canceled: false, added: [one], limits: createFakeCatalog([]).attachmentLimits }),
+      })
+      stored.set(id, createFakeConversation(id, { messages: [{
+        ...createFakeMessage('q', 'turn-1', 'user', '对比图片'),
+        attachments: [{ ...one, attachmentId: 'old' }, { ...one, attachmentId: 'history:q:2', name: '图片' }],
+      }] }))
+      session.open(id)
+      await settle()
+      session.retry(id, 'turn-1')
+      await session.addAttachments(id, 'dialog')
+      expect(handed.at(-1)?.extras).toEqual([{ kind: 'attachment', name: one.name }, { kind: 'attachment', name: '图片' }])
+    })
+
+    it('does not turn a picture awaiting confirmation into a second required file on restart', async () => {
+      const id = 'talk-2'
+      const chosen = { attachmentId: 'new', kind: 'image', name: '订单.png', sizeBytes: 10 } as const
+      const chat: Partial<ChatBridgeService> = {
+        selectAttachments: async () => uiOk({ canceled: false, added: [chosen], limits: createFakeCatalog([]).attachmentLimits }),
+      }
+      const original = createFakeConversation(id, { messages: [{
+        ...createFakeMessage('q', 'turn-1', 'user', '看图'),
+        attachments: [{ ...chosen, attachmentId: 'history:q:1', name: '图片' }],
+      }] })
+      const before = await openWithDrafts([], chat)
+      before.stored.set(id, original)
+      before.session.open(id)
+      await settle()
+      before.session.retry(id, 'turn-1')
+      await before.session.addAttachments(id, 'dialog')
+      const saved = before.handed.at(-1)!
+      expect(saved.extras).toEqual([{ kind: 'attachment', name: '图片' }])
+      const after = await openWithDrafts([saved], chat)
+      after.stored.set(id, original)
+      after.session.open(id)
+      await settle()
+      await after.session.addAttachments(id, 'dialog')
+      after.session.confirmRetryImage(id, chosen.attachmentId, 0)
+      expect(after.handed.at(-1)?.extras).toEqual([{ kind: 'attachment', name: chosen.name }])
+      after.session.send(id)
+      expect(after.sent[0].attachments).toEqual([chosen])
+    })
+
     it('keeps a stopped retry blocked through editing and restart until explicitly dismissed', async () => {
       const id = 'talk-2'
       const original = withAttachedQuestion(id, 'stopped')
@@ -4213,6 +4285,88 @@ describe('attachments', () => {
     await session.addAttachments(id, 'paste')
     session.send(id)
     expect(sent[0]).toMatchObject({ text: '对比两张截图', attachments: [picture, second] })
+  })
+
+  async function retryPictures(names: string[], picks: NonNullable<ChatSendMessageInput['attachments']>[], providerId: 'codex' | 'claude' = 'codex') {
+    const id = 'talk-2'
+    const opened = await openWithPicture({
+      selectAttachments: async () => uiOk({ canceled: false, added: picks.shift() ?? [], limits }),
+    })
+    opened.stored.set(id, createFakeConversation(id, { providerId, messages: [{
+      ...createFakeMessage('q', 'turn-1', 'user', '对比原图'),
+      attachments: names.map((name, index) => ({ ...picture, name, attachmentId: 'history:q:' + (index + 1) })),
+    }] }))
+    opened.session.open(id)
+    await settle()
+    opened.session.retry(id, 'turn-1')
+    return { ...opened, id }
+  }
+
+  it.each(['codex', 'claude'] as const)('checks the files still in the composer after removing a partial retry for %s', async provider => {
+    const first = { ...picture, name: '甲.png' }
+    const second = { ...picture, name: '乙.png', attachmentId: 'second' }
+    const { session, id, view, sent } = await retryPictures([first.name, second.name], [[first], [second], [first]], provider)
+    await session.addAttachments(id, 'dialog')
+    session.removeAttachment(id, first.attachmentId)
+    expect(view(id)?.missing?.map(item => item.name)).toEqual([first.name, second.name])
+    await session.addAttachments(id, 'dialog')
+    session.send(id)
+    expect(sent).toEqual([])
+    expect(view(id)?.missing).toEqual([{ kind: 'attachment', name: first.name }])
+    await session.addAttachments(id, 'dialog')
+    session.send(id)
+    expect(sent).toHaveLength(1)
+    expect(sent[0].attachments).toEqual([first, second])
+  })
+
+  it('blocks again after removing one of two matching screenshots until explicitly dismissed', async () => {
+    const second = { ...picture, attachmentId: 'second' }
+    const { session, id, view, sent } = await retryPictures([picture.name, picture.name], [[picture, second]])
+    await session.addAttachments(id, 'dialog')
+    expect(view(id)?.missing ?? []).toEqual([])
+    session.removeAttachment(id, picture.attachmentId)
+    session.send(id)
+    expect(sent).toEqual([])
+    expect(view(id)?.missing).toEqual([{ kind: 'attachment', name: picture.name }])
+    session.dismissMissing(id)
+    session.send(id)
+    expect(sent[0].attachments).toEqual([second])
+  })
+
+  it.each(['dialog', 'paste'] as const)('confirms a history image by its position using the existing %s selection once', async source => {
+    const { session, id, view, sent } = await retryPictures(['图片'], [[picture]])
+    await session.addAttachments(id, source)
+    session.send(id)
+    expect(sent).toEqual([])
+    expect(view(id)?.missing).toEqual([{ kind: 'attachment', name: '图片' }])
+    session.confirmRetryImage(id, picture.attachmentId, 0)
+    session.send(id)
+    expect(sent).toHaveLength(1)
+    expect(sent[0].attachments).toEqual([picture])
+  })
+
+  it('never reuses an image for two positions, a removed choice or a named file', async () => {
+    const named = { ...picture, name: '甲.png', attachmentId: 'named' }
+    const other = { ...picture, attachmentId: 'other' }
+    const text = { ...picture, kind: 'text' as const, attachmentId: 'text', name: '记录.txt' }
+    const { session, id, sent, view } = await retryPictures(['图片', named.name, '图片'], [[named, text, picture], [other]])
+    await session.addAttachments(id, 'dialog')
+    session.confirmRetryImage(id, named.attachmentId, 0)
+    session.confirmRetryImage(id, text.attachmentId, 0)
+    session.confirmRetryImage(id, picture.attachmentId, 1)
+    expect(view(id)?.missing).toHaveLength(2)
+    session.removeAttachment(id, text.attachmentId)
+    session.confirmRetryImage(id, picture.attachmentId, 2)
+    session.confirmRetryImage(id, picture.attachmentId, 0)
+    expect(view(id)?.missing).toHaveLength(1)
+    await session.addAttachments(id, 'paste')
+    session.confirmRetryImage(id, other.attachmentId, 0)
+    expect(view(id)?.attachments).toEqual([other, named, picture])
+    session.removeAttachment(id, other.attachmentId)
+    session.confirmRetryImage(id, other.attachmentId, 0)
+    session.send(id)
+    expect(sent).toEqual([])
+    expect(view(id)?.missing).toHaveLength(1)
   })
 
   it('does not adopt a pending file selection for the next draft when retrying', async () => {
