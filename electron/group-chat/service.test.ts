@@ -1307,6 +1307,97 @@ describe('versions', () => {
     expect(port.sends).toHaveLength(1)
   })
 
+  it('retries a missing result on quit even when the answer file was already saved', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    const save = GroupChatStore.prototype.save
+    const blocked = vi.spyOn(GroupChatStore.prototype, 'save').mockImplementation(async function (this: GroupChatStore, record) {
+      if (record.members[0].resultUnsaved) throw Object.assign(new Error('full'), { code: 'ENOSPC' })
+      await save.call(this, record)
+    })
+    const write = vi.spyOn(GroupChatStore.prototype, 'writeAnswer')
+    try {
+      port.finish('codex', { 'a.txt': '作品' }, '正文已经存好')
+      await untilStates(groupId, { codex: 'failed' })
+      expect(await answersOf(groupId, 1)).toEqual({ codex: '正文已经存好' })
+      blocked.mockRestore()
+      await Promise.all([service.prepareToQuit(), service.prepareToQuit()])
+      expect(write).toHaveBeenCalledTimes(1)
+    } finally {
+      blocked.mockRestore()
+      write.mockRestore()
+    }
+    service.dispose()
+    service = createService()
+    expect(data(await service.readAnswers({ groupId })).members[0]).toMatchObject({
+      state: 'ready', answer: '正文已经存好', currentVersion: 1, versions: [{ number: 1, added: 1 }],
+    })
+    expect(port.sends).toHaveLength(1)
+  })
+
+  it('does not publish a completed version until its group record is saved and only saves on continue', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    const updates: GroupChatView[] = []
+    const unsubscribe = service.subscribe((event) => { if (event.type === 'group-updated') updates.push(event.group) })
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let writing = false
+    const save = GroupChatStore.prototype.save
+    const blocked = vi.spyOn(GroupChatStore.prototype, 'save').mockImplementation(async function (this: GroupChatStore, record) {
+      if (record.members[0].state === 'ready') {
+        writing = true
+        await gate
+        throw Object.assign(new Error('full'), { code: 'ENOSPC' })
+      }
+      await save.call(this, record)
+    })
+    try {
+      port.finish('codex', { 'a.txt': '新文件' }, '上一轮已回答')
+      await until(() => expect(writing).toBe(true))
+      expect((await view(groupId)).members[0]).toMatchObject({ state: 'running', versions: [] })
+      release()
+      const failed = (await untilStates(groupId, { codex: 'failed' })).members[0]
+      expect(failed).toMatchObject({
+        answer: '上一轮已回答', hasProgress: true, versions: [], failure: { code: 'INSUFFICIENT_SPACE' },
+      })
+      expect(failed.failure?.customerMessage).toContain('继续')
+      expect(failed.failure?.customerMessage).toContain('不会再次发送')
+      expect(updates.some((group) => group.members[0].state === 'ready')).toBe(false)
+      expect(await service.followUp({ groupId, clientRequestId: nextRequest(), text: '下一句', providerIds: ['codex'] })).toMatchObject({ ok: false })
+    } finally {
+      release()
+      blocked.mockRestore()
+      unsubscribe()
+    }
+    data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    await untilStates(groupId, { codex: 'ready' })
+    await reopen(groupId)
+    expect(data(await service.readAnswers({ groupId })).members[0]).toMatchObject({
+      state: 'ready', answer: '上一轮已回答', currentVersion: 1, versions: [{ number: 1, added: 1 }],
+    })
+    expect(port.sends).toHaveLength(1)
+  })
+
+  it('shows how to keep the answer and retries a failed version copy on quit', async () => {
+    const { groupId } = await startRunning({ providerIds: ['codex'] })
+    const full = vi.spyOn(fs.promises, 'copyFile').mockRejectedValueOnce(Object.assign(new Error('full'), { code: 'ENOSPC' }))
+    try {
+      port.finish('codex', { 'a.txt': '作品' }, '没有丢')
+      const failed = (await untilStates(groupId, { codex: 'failed' })).members[0]
+      expect(failed.failure?.customerMessage).toContain('不要关闭')
+      expect(failed.failure?.customerMessage).toContain('继续')
+      expect(failed.failure?.customerMessage).toContain('不会再次发送')
+    } finally {
+      full.mockRestore()
+    }
+    await service.prepareToQuit()
+    service.dispose()
+    service = createService()
+    expect(data(await service.readAnswers({ groupId })).members[0]).toMatchObject({
+      state: 'ready', answer: '没有丢', versions: [{ number: 1, added: 1 }],
+    })
+    expect(port.sends).toHaveLength(1)
+  })
+
   it('shows the original request when returning to a known first-round version after more questions', async () => {
     const { groupId } = await startRunning({ providerIds: ['codex'] })
     port.finish('codex', { 'a.txt': '初稿' })
