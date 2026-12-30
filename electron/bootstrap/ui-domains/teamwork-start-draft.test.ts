@@ -111,7 +111,7 @@ describe('teamwork start draft', () => {
     expect([await slow, await last]).toMatchObject([{ ok: true }, { ok: true }])
   })
 
-  it('still knows a folder whose selection has expired, but only for the same sign-in', async () => {
+  it('still knows a folder whose selection has expired, but only for the same person', async () => {
     const drafts = fixture()
     drafts.folders.set('picked', folder)
     await drafts.saveStartDraft({ ...words, folderId: 'picked' })
@@ -120,9 +120,15 @@ describe('teamwork start draft', () => {
     expect(drafts.pickedFolder('picked')).toEqual({ folder, displayName: '销售数据' })
     expect(drafts.pickedFolder('unknown')).toBeNull()
     expect(await fixture().readStartDraft()).toMatchObject({ data: { text: '半小时以后又改', folder: { name: '销售数据' } } })
+    drafts.signIn(null)
+    expect(drafts.pickedFolder('picked')).toBeNull()
+    drafts.signIn({ ...first, sessionRevision: 2 })
+    await drafts.saveStartDraft({ ...words, text: '重新登录以后接着写', folderId: 'picked' })
+    expect(drafts.pickedFolder('picked')).toEqual({ folder, displayName: '销售数据' })
+    expect(await fixture().readStartDraft()).toMatchObject({ data: { text: '重新登录以后接着写', folder: { name: '销售数据' } } })
     drafts.signIn({ ...first, userId: 9 })
     expect(drafts.pickedFolder('picked')).toBeNull()
-    drafts.signIn(null)
+    drafts.signIn(first)
     expect(drafts.pickedFolder('picked')).toBeNull()
   })
 

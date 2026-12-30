@@ -39,6 +39,23 @@ function labels(state: TeamworkSnapshot): string[] {
 }
 
 describe('teamwork on screen', () => {
+  it('preserves approvals and completed text but holds task decisions until the save succeeds', () => {
+    const state = snapshot({
+      approvals: [command],
+      tasks: [
+        task({ status: 'awaiting-approval' }),
+        task({ taskId: 'b', status: 'interrupted', interruption: interruption() }),
+        task({ taskId: 'c', status: 'completed', artifact: null, resultText: '本周汇总' }),
+      ],
+    })
+    const unsaved = { ...state, savePending: true }
+    const shown = toTeamwork(unsaved, null)
+    expect(shown).toMatchObject({ savePending: true, phase: 'running' })
+    expect(shown.tasks[2].resultText).toBe('本周汇总')
+    expect(labels(unsaved)).toEqual(['允许一次', '拒绝'])
+    expect(labels(state)).toContain('由 DeepSeek 继续')
+  })
+
   it('keeps the original text separate from the summary of a fileless task', () => {
     const resultText = '  周报\n\n| 项目 | 金额 |\n| --- | --- |\n| 退款 | 15 |\n'
     const delivery = task({ status: 'completed', artifact: null, resultSummary: '汇总完成', resultText })

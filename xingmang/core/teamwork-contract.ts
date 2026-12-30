@@ -204,6 +204,8 @@ export interface TeamworkSnapshot {
   readonly request: string
   readonly folderName: string
   readonly status: TeamworkStatus
+  /** 结果还在本次分工里，存档失败后暂停新派发，已有的工作可以继续交回。 */
+  readonly savePending?: boolean
   /** 主 AI 正在处理或回话：先不能再发，能停。都做完以后又问一句时，status 还是 completed，只能看这里。 */
   readonly coordinatorBusy?: boolean
   readonly coordinatorProviderId: string
@@ -371,6 +373,7 @@ export interface TeamworkDomainService {
   showInFolder(input: { readonly teamworkId: string; readonly location: string | null }): Promise<UiResult<null, TeamworkErrorCode>>
   /** 沿用原通道，只看当前版本的网页截图或文档正文。不能预览时返回 null。 */
   getResultPicture(input: TeamworkTarget): Promise<UiResult<TeamworkResultPreview | null, TeamworkErrorCode>>
-  resume(input: TeamworkTarget): TeamworkReply
+  /** 重新保存只接着派原先没发出的工作，不重试已中断的任务。 */
+  resume(input: TeamworkTarget & { readonly retrySave?: true }): TeamworkReply
   subscribe(listener: (event: TeamworkEvent) => void): UiUnsubscribe
 }

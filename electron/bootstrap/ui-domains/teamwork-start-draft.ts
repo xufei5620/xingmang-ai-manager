@@ -32,15 +32,15 @@ export function createTeamworkStartDrafts(environment: UiDomainEnvironment, chat
   const store = createFollowUpDraftStore(environment, 'teamwork-start', parseStored)
   // 管理员身份下，盘上记着的位置可能被别的程序改过，不拿来用，只请客户再选一次。
   const remembersFolders = environment.platform !== 'win32' || environment.hostOptions.systemService?.windowsExecutionMode === 'same-user'
-  /** 这次登录里选过的。编号过了半小时就失效，记着位置才能接着用。 */
+  /** 这个人选过的。编号过了半小时、重新登录过就失效，记着位置才能接着用。换了人才清掉。 */
   const picked = new Map<string, PickedFolder>()
   let owner: string | null = null
   let resolving: Promise<unknown> = Promise.resolve()
 
   function currentLease() {
     const lease = environment.captureAccount()?.lease ?? null
-    const next = lease && JSON.stringify([lease.siteId, lease.userId, lease.sessionRevision])
-    if (next !== owner) {
+    const next = lease && JSON.stringify([lease.siteId, lease.userId])
+    if (next !== null && next !== owner) {
       owner = next
       picked.clear()
     }
@@ -60,8 +60,10 @@ export function createTeamworkStartDrafts(environment: UiDomainEnvironment, chat
     if (!lease) return null
     const known = picked.get(folderId)
     if (known) return known
+    const picker = owner
     const found = await chats.inspectFolder({ lease, folderId })
-    return found.ok ? remember(folderId, { path: found.data.projectPath, name: found.data.displayName }) : null
+    if (!found.ok || owner !== picker) return null
+    return remember(folderId, { path: found.data.projectPath, name: found.data.displayName })
   }
 
   return {

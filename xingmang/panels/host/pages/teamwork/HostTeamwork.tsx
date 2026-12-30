@@ -80,7 +80,7 @@ export function HostTeamwork({ accountScope, domains, signedIn, openedId, back, 
 
   const { teamworkId, revision } = snapshot
   // 确认只对眼前的补充有效。换了分工或又来一条，不能替客户确认新的那一份。
-  const pending = acceptance?.teamworkId === teamworkId && acceptance.revision === revision
+  const pending = !snapshot.savePending && acceptance?.teamworkId === teamworkId && acceptance.revision === revision
     ? snapshot.tasks.find((task) => task.taskId === acceptance.taskId && task.hasPendingNote)
     : undefined
   const { draft } = state
@@ -144,7 +144,7 @@ export function HostTeamwork({ accountScope, domains, signedIn, openedId, back, 
           ? <QuestionCard key={question.questionId} questions={question.questions} providerName={askerName} owner={{ name: askerName, logo: resolveProviderLogo(question.providerId), task: asking.title, position: 1, total: snapshot.questions.length }} onSubmit={(response) => answer(question.questionId, response)} onStop={stop} />
           : <TeamworkComposer
               {...composer}
-              blockedBy={state.planPending ? '正在重新生成任务清单，请稍后发送' : composer.blockedBy}
+              blockedBy={snapshot.savePending ? '请先保存分工进度再发送' : state.planPending ? '正在重新生成任务清单，请稍后发送' : composer.blockedBy}
               text={draft.text}
               loading={draft.loading}
               sending={draft.sending}
@@ -163,6 +163,8 @@ export function HostTeamwork({ accountScope, domains, signedIn, openedId, back, 
           if (file) void session.showInFolder(file.relativeLocation)
         }}
         onResume={() => void session.act('resume', ({ revision }, api) => api.resume({ teamworkId, revision }))}
+        onRetrySave={() => void session.retrySave(snapshot)}
+        retryingSave={state.retryingSave}
         planAttempt={`${teamworkId}:${snapshot.revision}`}
         planPending={state.planPending || draft.sending || snapshot.coordinatorBusy}
         onPlanAgain={(providerId) => void session.regeneratePlan(snapshot, providerId)}

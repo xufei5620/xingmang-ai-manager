@@ -187,6 +187,15 @@ export const teamworkDomain = defineUiDomain<TeamworkUiService>()({
         }
       },
     },
-    resume: { log: 'normal', input: parseTarget },
+    resume: {
+      log: 'normal',
+      input(value) {
+        const input = requirePlainObject(value, ['teamworkId', 'revision', 'retrySave'], label)
+        const target = readTarget(input)
+        if (input.retrySave === undefined) return target
+        if (input.retrySave !== true) fail('重新保存格式错误')
+        return { ...target, retrySave: true as const }
+      },
+    },
   },
 })

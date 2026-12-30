@@ -52,6 +52,16 @@ button.teamwork-trace:hover { background: var(--fill); color: var(--ink); }
 
 
 /* 要客户处理的事 */
+.teamwork-unsaved-plan { min-width: 0; padding: 0; margin: 0; border: 0; }
+.teamwork-save-notice { display: flex; flex: none; align-items: center; gap: 12px; padding: 12px; margin: 12px; border-radius: 14px; background: var(--gold-fill); box-shadow: inset 0 0 0 1px var(--gold-line); }
+.teamwork-save-notice p { color: var(--ink-2); font-size: 14px; line-height: 1.5; margin-top: 2px; }
+.teamwork-conversation > .teamwork-save-notice { margin-inline: 0; }
+/* 运行中把提示留在分工面板底部，给左边的提问、批准和停止留出原来的空间。 */
+.teamwork-panel:has(> .teamwork-save-notice) { display: flex; flex-direction: column; }
+.teamwork-panel:has(> .teamwork-save-notice) > header { flex: none; }
+.teamwork-panel:has(> .teamwork-save-notice) > .teamwork-panel-body { position: relative; inset: auto; flex: 1; min-height: 0; }
+.teamwork-panel:has(> .teamwork-save-notice) > .teamwork-panel-body:is(.result, .files) { margin-inline: 12px; }
+
 .teamwork-request { border-radius: 16px; padding: 14px 16px 15px; background: var(--gold-fill); box-shadow: inset 0 0 0 1px var(--gold-line), var(--shadow-card); }
 .teamwork-request.error { background: color-mix(in srgb, #cf5a4e 9%, var(--card)); box-shadow: inset 0 0 0 1px #cf5a4e40, var(--shadow-card); }
 .teamwork-request > header { display: flex; align-items: flex-start; gap: 10px; }

@@ -11,6 +11,7 @@ export type TeamworkDomains = Pick<UiDomainApis, 'teamwork' | 'taskRollback'>
 export interface TeamworkSessionState {
   readonly status: 'loading' | 'failed' | 'missing' | 'ready'
   readonly planPending: boolean
+  readonly retryingSave: boolean
   readonly readError?: string
   readonly draft: TeamworkDraft
   readonly snapshot: TeamworkSnapshot | null
@@ -32,7 +33,7 @@ export type TeamworkSession = ReturnType<typeof createTeamworkSession>
 export function createTeamworkSession({ accountScope, domains, conversationId, notify }: { readonly accountScope: object; readonly domains: TeamworkDomains; readonly conversationId: string; notify(text: string): void }) {
   const { teamwork, taskRollback } = domains
   const drafts = teamworkDraftsOf(accountScope)
-  const store = createObservable<TeamworkSessionState>({ status: 'loading', planPending: false, draft: drafts.read(conversationId), snapshot: null, rollback: null, preview: null })
+  const store = createObservable<TeamworkSessionState>({ status: 'loading', planPending: false, retryingSave: false, draft: drafts.read(conversationId), snapshot: null, rollback: null, preview: null })
   let open = false
   const busy = new Set<string>()
   const latestRead = createLatestRequest()
@@ -61,13 +62,13 @@ export function createTeamworkSession({ accountScope, domains, conversationId, n
       && snapshot.teamworkId === rollback?.taskId && findRestorable(rollback) === rollbackRecordId
   }
 
-  async function ask<TData>(send: () => Reply<TData>, planTeamId?: string): Promise<TData | undefined> {
+  async function ask<TData>(send: () => Reply<TData>, targetTeamId?: string): Promise<TData | undefined> {
     const reply = await send().catch(() => undefined)
-    if (!open || (planTeamId !== undefined && store.getState().snapshot?.teamworkId !== planTeamId)) return undefined
+    if (!open || (targetTeamId !== undefined && store.getState().snapshot?.teamworkId !== targetTeamId)) return undefined
     if (reply?.ok) return reply.data
     if (reply) {
       notify(reply.error.customerMessage)
-      if (planTeamId !== undefined) await read()
+      if (targetTeamId !== undefined) await read()
     } else {
       // 回复丢了，可能已经做了：先读一次最新的，免得拿着旧画面再点一次。
       await read()
@@ -195,14 +196,29 @@ export function createTeamworkSession({ accountScope, domains, conversationId, n
     sendFollowUp(teamworkId: string, requestId: string): Promise<boolean> {
       const { snapshot, draft } = store.getState()
       if (snapshot?.teamworkId !== teamworkId || draft.requestId !== requestId) return Promise.resolve(false)
-      if (snapshot.coordinatorBusy || snapshot.status === 'stopped' || snapshot.status === 'planning' || snapshot.status === 'summarizing') return Promise.resolve(false)
+      if (snapshot.savePending || snapshot.coordinatorBusy || snapshot.status === 'stopped' || snapshot.status === 'planning' || snapshot.status === 'summarizing') return Promise.resolve(false)
       return act('message', (_, api) => api.sendMessage({ teamworkId, clientRequestId: requestId, text: draft.text.trim() }))
+    },
+
+    /** 保存成功可能继续分派任务，只能重试客户刚刚看过的这一版。 */
+    async retrySave({ teamworkId, revision }: TeamworkSnapshot): Promise<void> {
+      const { snapshot } = store.getState()
+      if (!open || !snapshot?.savePending || snapshot.teamworkId !== teamworkId || snapshot.revision !== revision) return
+      await once('retry-save', async () => {
+        store.setState((current) => ({ ...current, retryingSave: true }))
+        try {
+          const next = await ask(() => teamwork.resume({ teamworkId, revision, retrySave: true }), teamworkId)
+          if (next?.teamworkId === teamworkId) showSnapshot(next)
+        } finally {
+          store.setState((current) => ({ ...current, retryingSave: false }))
+        }
+      })
     },
 
     /** 换主 AI 只对眼前这次失败生效。补发消息也会重新列清单，不能同时发两次。 */
     async regeneratePlan(shown: TeamworkSnapshot, coordinatorProviderId = shown.coordinatorProviderId): Promise<void> {
       const { snapshot } = store.getState()
-      if (!open || store.getState().draft.sending || snapshot?.status !== 'plan-failed' || snapshot.coordinatorBusy) return
+      if (!open || store.getState().draft.sending || snapshot?.status !== 'plan-failed' || snapshot.savePending || snapshot.coordinatorBusy) return
       const { teamworkId, revision } = shown
       if (shown.status !== 'plan-failed' || shown.conversationId !== conversationId || snapshot.teamworkId !== teamworkId || snapshot.revision !== revision) return
       if (!snapshot.providers.some((provider) => provider.providerId === coordinatorProviderId && provider.available)) return

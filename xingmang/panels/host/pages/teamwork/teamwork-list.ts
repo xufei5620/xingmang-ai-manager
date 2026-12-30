@@ -47,7 +47,8 @@ export function useTeamworkList(teamwork: UiDomainApis['teamwork'] | undefined):
         setItems(noItems)
         return
       }
-      const { teamworkId, conversationId, title, status, coordinatorProviderId, coordinatorRejected, rejectedCoordinatorIds, folderName, updatedAt } = event.snapshot
+      const { teamworkId, conversationId, title, coordinatorProviderId, coordinatorRejected, rejectedCoordinatorIds, folderName, updatedAt } = event.snapshot
+      const status = event.snapshot.savePending ? 'awaiting-customer' : event.snapshot.status
       setItems((known) => [{ teamworkId, conversationId, title, status, coordinatorProviderId, coordinatorRejected, rejectedCoordinatorIds, folderName, updatedAt }, ...known.filter((item) => item.teamworkId !== teamworkId)])
     })
     void teamwork.list()
