@@ -24,7 +24,7 @@ import { createNativeChatPrompts } from './service-interactive'
 import type { NativeChatIndexStore, NativeChatRuntime, NativeChatRuntimeFactory, ServicePreferences, ServiceProviderId } from './service-model'
 import type { NativeChatAccountModels } from './service-runtime-groups'
 import { DeepSeekGroupChoiceRequired } from './service-runtime-errors'
-import { isRetired } from './service-index-tidy'
+import { isRetired, requestFingerprint } from './service-index-tidy'
 import { journal, quotaFingerprint, replay, settleStaleTurn, submission, UnconfirmedSend, type Accepted, type SendJournal, type Submission } from './service-receipts'
 import { redactChatContentText } from './events'
 import { checkFields, describeUnsent, failure, reject, ServiceFault, take, validId, type ChatFailure, type ChatScope } from './service-scope'
@@ -604,8 +604,11 @@ function begin(
       if (origin !== 'home' || !acknowledged || terminal || stopping || !stream || !startedAt || !log) return
       const text = stream.messages().filter(message => message.role === 'assistant').map(message => message.content).join('')
       if (!text.trim()) return
+      const { turnId } = log.receipt
+      const receipt = room?.record.receipts.find(item => item.turnId === turnId)
       await store.quitAnswers?.save(lease, conversationId, {
-        turnId: log.receipt.turnId, startedAt, endedAt: scope.now(), text,
+        turnId, startedAt, endedAt: scope.now(), text,
+        requestFingerprint: requestFingerprint(requestId), nativeTurnDigest: receipt?.nativeTurnDigest,
         question: quotaFingerprint(conversationId, redactChatContentText(input.text, [])),
       })
     },

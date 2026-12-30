@@ -12,6 +12,9 @@ import { validId } from './service-scope'
 // final receipt from being committed. Keep only already displayed prose.
 export interface QuitAnswer {
   turnId: string
+  /** Only for an acknowledged send. The full receipt can age out before the answer does. */
+  requestFingerprint?: string
+  nativeTurnDigest?: string
   question: string
   startedAt: string
   endedAt: string
@@ -25,12 +28,14 @@ const maximumAnswers = 20
 
 function parseAnswer(value: unknown): QuitAnswer[] {
   if (!isRecord(value)) return []
-  const { turnId, question, startedAt, endedAt, text } = value
+  const { turnId, question, startedAt, endedAt, text, requestFingerprint, nativeTurnDigest } = value
   if (!validId(turnId) || typeof question !== 'string' || !/^[a-f0-9]{64}$/.test(question)
+    || (requestFingerprint !== undefined && (typeof requestFingerprint !== 'string' || !/^[a-f0-9]{12}$/.test(requestFingerprint)))
+    || (nativeTurnDigest !== undefined && (typeof nativeTurnDigest !== 'string' || !/^[a-f0-9]{64}$/.test(nativeTurnDigest)))
     || typeof startedAt !== 'string' || typeof endedAt !== 'string'
     || !Number.isFinite(Date.parse(startedAt)) || !Number.isFinite(Date.parse(endedAt))
     || typeof text !== 'string' || !text.trim()) return []
-  return [{ turnId, question, startedAt, endedAt, text: redactSecretPatterns(text) }]
+  return [{ turnId, question, startedAt, endedAt, text: redactSecretPatterns(text), requestFingerprint, nativeTurnDigest }]
 }
 
 export function createQuitAnswers(directory: (lease: UiAccountLease) => string) {

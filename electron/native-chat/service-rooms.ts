@@ -4,6 +4,7 @@ import type {
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatHistoryPage, NativeChatHistoryReadInput } from './history'
 import { readHistoryChangeAction } from './history/transcript'
+import { hasRetiredFingerprint } from './service-index-tidy'
 import type { ChatInheritedStop, ChatQuotaReceipt, ChatSkillTurn, IndexedConversation, NativeChatIndexStore } from './service-model'
 import type { NativeChatQuestionLog } from './service-question-log'
 import { restoreQuitText, type QuitAnswer } from './service-quit-answer'
@@ -17,6 +18,9 @@ import { restoreQuotaFailure, toChatUiError, type NativeChatResult } from './typ
 export type NativeChatHistory = (
   lease: UiAccountLease, input: NativeChatHistoryReadInput,
 ) => Promise<NativeChatResult<NativeChatHistoryPage>>
+
+// Keep automatic lookback within the same message budget as a full export.
+const maximumAnswerLookback = 20_000
 
 export interface ChatRoom {
   record: IndexedConversation
@@ -150,23 +154,33 @@ function withHistoricalStops(
   })
 }
 
+/** Returns true when a known Codex answer still needs the beginning of its turn. */
 function restoreQuitAnswers(
   messages: ChatMessageRecord[], record: IndexedConversation, saved: readonly QuitAnswer[], from?: string, until?: string,
-): void {
-  if (!saved.length) return
+): boolean {
+  if (!saved.length) return false
   const nativeIds = new Map<string, string>()
   const questions = []
-  for (const { role, content, createdAt, turnId } of messages) {
-    if (record.providerId === 'codex') nativeIds.set(quotaFingerprint(record.conversationId, turnId), turnId)
-    else if (role === 'user') questions.push({ turnId, at: createdAt.slice(0, 19), digest: quotaFingerprint(record.conversationId, content) })
+  if (record.providerId === 'codex') {
+    for (const id of new Set(messages.map(m => m.turnId))) nativeIds.set(quotaFingerprint(record.conversationId, id), id)
+  } else {
+    for (const { role, content, createdAt, turnId } of messages) {
+      if (role === 'user') questions.push({ turnId, at: createdAt.slice(0, 19), digest: quotaFingerprint(record.conversationId, content) })
+    }
   }
   const matches = new Map<string, QuitAnswer | null>()
   for (const answer of saved) {
     const receipt = record.receipts.find(item => item.turnId === answer.turnId)
-    if (!receipt || receipt.status !== 'accepted' || receipt.quota || record.activeTurnId === receipt.turnId) continue
+    if (record.activeTurnId === answer.turnId) continue
+    // A live receipt always wins. After compaction, require both the retired
+    // request in this conversation and the same tool-specific turn match.
+    if (receipt) {
+      if (receipt.status !== 'accepted' || receipt.quota) continue
+    } else if (!answer.requestFingerprint || !hasRetiredFingerprint(record, answer.requestFingerprint)) continue
     // Codex keeps its turn ID. The other two regenerate IDs, so require a
     // unique question inside the dispatch window, allowing whole-second clocks.
-    let id = receipt.nativeTurnDigest && nativeIds.get(receipt.nativeTurnDigest)
+    const nativeDigest = receipt ? receipt.nativeTurnDigest : answer.nativeTurnDigest
+    let id = nativeDigest && nativeIds.get(nativeDigest)
     if (record.providerId !== 'codex') {
       const start = answer.startedAt.slice(0, 19)
       const end = answer.endedAt.slice(0, 19)
@@ -174,11 +188,20 @@ function restoreQuitAnswers(
       const turns = questions.filter(q => q.digest === answer.question && q.at >= start && q.at <= end)
       if (turns.length === 1) id = turns[0].turnId
     }
-    // Do not put a missing prefix on this page if it may be on the previous one.
-    if (!id || (from && messages[0]?.turnId === id && messages[0].role !== 'user')) continue
+    if (!id) continue
     matches.set(id, matches.has(id) ? null : answer)
   }
-  for (const [id, answer] of matches) if (answer) restoreQuitText(messages, id, answer)
+  let split = false
+  for (const [id, answer] of matches) {
+    if (!answer) continue
+    // Do not put a missing prefix on this page if it may be on the previous one.
+    if (from && messages[0]?.turnId === id && messages[0].role !== 'user') {
+      split = record.providerId === 'codex'
+      continue
+    }
+    restoreQuitText(messages, id, answer)
+  }
+  return split
 }
 
 function insertNotes(messages: ChatMessageRecord[], notes: readonly ChatMessageRecord[], record?: IndexedConversation, complete = false): void {
@@ -322,12 +345,12 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     }
   }
 
-  async function read(lease: UiAccountLease, room: ChatRoom, limit: number, signal: AbortSignal): Promise<void> {
+  async function read(lease: UiAccountLease, room: ChatRoom, limit: number, signal: AbortSignal): Promise<boolean> {
     const { record } = room
     const newest = room.earlier === 'unread'
     if (!history || !record.nativeSessionId) {
       room.earlier = 'none'
-      return
+      return false
     }
     scope.check(lease)
     const [savedNotes, savedAnswers] = await Promise.all([
@@ -335,8 +358,7 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
       store.quitAnswers?.read(lease, record.conversationId) ?? [],
     ])
     scope.check(lease)
-    // Resolve ambiguous ends before slicing for display. Never read more than
-    // one bounded history page or change the page size the customer asked for.
+    // Read one bounded native page at a time, regardless of the display page size.
     const reconcile = newest && (record.receipts.length > 1 && savedNotes.length > 0
       || record.providerId === 'codex' && needsTurnMatch(record.lastStopReason)
       || record.providerId === 'claude' && record.lastStopReason === 'app-restarted')
@@ -371,7 +393,7 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     const joined = overlap ? [...older, ...room.messages.slice(0, overlap)] : older
     const untilTurn = room.messages[overlap]?.createdAt
     const combined = [...withHistoricalStops(joined, current, from, untilTurn)]
-    restoreQuitAnswers(combined, current, savedAnswers, from, untilTurn)
+    const splitAnswer = restoreQuitAnswers(combined, current, savedAnswers, from, untilTurn)
     const restoring = newest && !room.since
     const complete = !page.hasEarlier && !page.incomplete
     if (restoring && !restoreMissingTurn(combined, current, complete)) explain(combined, current)
@@ -380,6 +402,7 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     room.messages.splice(0, overlap, ...combined)
     room.anchor = page.nextBeforeMessageId
     room.earlier = page.hasEarlier && page.nextBeforeMessageId ? 'more' : 'none'
+    return splitAnswer
   }
 
   /** One reader at a time for each conversation, so that no page is put in twice. */
@@ -390,8 +413,16 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     const { signal } = stop
     async function readOn(): Promise<void> {
       const { length } = room.messages
-      do await read(lease, room, limit, signal)
-      while (room.earlier === 'more' && room.messages.length === length)
+      const seen = new Set<string | null>()
+      // A caller (including export) keeps the objects we hand out. Join a
+      // split saved turn before returning its tail, not on a later scroll.
+      do {
+        if (seen.has(room.anchor) || signal.aborted) break
+        seen.add(room.anchor)
+        const splitAnswer = await read(lease, room, limit, signal)
+        const added = room.messages.length - length
+        if (added && (!splitAnswer || added >= maximumAnswerLookback)) break
+      } while (room.earlier === 'more')
     }
     const work = readOn().finally(() => { if (reading.get(id) === work) reading.delete(id) })
     reading.set(id, work)
@@ -408,7 +439,8 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
       const index = all().findIndex(message => message.messageId === before)
       return index < 0 ? reject('INVALID_INPUT') : index
     }
-    if (room.earlier === 'unread' || (before !== undefined && room.earlier === 'more' && find() < limit)) {
+    if (reading.has(room.record.conversationId) || room.earlier === 'unread'
+      || (before !== undefined && room.earlier === 'more' && find() < limit)) {
       try {
         await readEarlier(lease, room, limit)
       } catch (error) {

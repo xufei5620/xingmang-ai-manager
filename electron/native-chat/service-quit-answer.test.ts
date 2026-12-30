@@ -86,7 +86,51 @@ async function quitWhileWriting(provider: ServiceProviderId, quit = true) {
   return { f, conversationId, file }
 }
 
+async function directExport(f: ReturnType<typeof fixture>, conversationId: string, messages: readonly HistoryMessageRecord[]) {
+  let result = ''
+  const app = f.build({
+    store: createNativeChatIndexStore(f.root), history: history(messages),
+    async saveExport(_, markdown) { result = markdown; return true },
+  })
+  take(await app.exportConversation({ conversationId }))
+  await app.dispose()
+  return result
+}
+
+async function appendReceipts(f: ReturnType<typeof fixture>, from: number, to: number) {
+  await f.store.update(account, draft => {
+    const record = draft.conversations[0]
+    for (let i = from; i <= to; i++) {
+      const id = 'later-' + i
+      record.receipts.push({ requestId: id, turnId: id, userMessageId: id, digest: 'a'.repeat(64), status: 'accepted' })
+    }
+    record.lastStopReason = null
+  })
+}
+
 describe.each(['codex', 'claude', 'dsh'] as const)('home answer on quit with %s', provider => {
+  it('still restores and exports the answer after 20 and 21 later accepted turns', async () => {
+    const { f, conversationId } = await quitWhileWriting(provider)
+    const messages = [...transcript(provider, first)]
+    for (let i = 1; i <= 21; i++) {
+      const id = 'later-' + i
+      messages.push(...transcript(provider, '后来的回答', '追问', '2026-12-29T05:12:30.000Z')
+        .map(m => ({ ...m, turnId: id, messageId: id + '-' + m.messageId })))
+      if (i < 19) continue
+      await appendReceipts(f, i === 19 ? 1 : i, i)
+      const store = createNativeChatIndexStore(f.root)
+      const [record] = (await store.read(account)).conversations
+      expect(record.receipts.some(r => r.requestId === 'first')).toBe(i < 20)
+      const app = f.build({ store, history: history(messages) })
+      const detail = take(await app.getConversation({ conversationId }))
+      const answers = detail.messages.filter(m => m.role === 'assistant').map(m => m.content)
+      expect.soft(answers).toEqual([visible, ...Array(i).fill('后来的回答')])
+      await app.dispose()
+      expect.soft((await directExport(f, conversationId, messages)).split(visible)).toHaveLength(2)
+    }
+    expect(f.beginTurn).toHaveBeenCalledOnce()
+  })
+
   it.each([['no text', ''], ['a prefix', first], ['the full answer', visible]])('restores the displayed paragraphs exactly once across two restarts with %s', async (_, text) => {
     const { f, conversationId } = await quitWhileWriting(provider)
     const messages = transcript(provider, text)
@@ -121,6 +165,76 @@ describe.each(['codex', 'claude', 'dsh'] as const)('home answer on quit with %s'
 })
 
 describe('local recovery of unfinished home answers', () => {
+  it('requires the right retired request and Codex turn, not merely a saved answer', async () => {
+    const { f, conversationId } = await quitWhileWriting('codex')
+    await appendReceipts(f, 1, 20)
+    const messages = transcript('codex', first)
+    const other = messages.map(m => ({ ...m, turnId: 'different' }))
+    expect(await directExport(f, conversationId, other)).not.toContain(visible)
+    await f.store.update(account, draft => {
+      draft.conversations[0].retiredRequests = '0'.repeat(12)
+    })
+    expect(await directExport(f, conversationId, messages)).not.toContain(visible)
+    expect(f.beginTurn).toHaveBeenCalledOnce()
+  })
+
+  it.each([['no text', ''], ['a prefix', first], ['all text', visible]])('restores a split Codex turn with %s before the first page and direct export', async (_, text) => {
+    const { f, conversationId } = await quitWhileWriting('codex')
+    const messages = readCodexTurn({
+      id: 'native-turn', status: 'interrupted', startedAt: Math.floor(Date.parse(at) / 1000),
+      items: [
+        { type: 'userMessage', id: 'u', content: [{ type: 'text', text: prompt }] },
+        ...Array.from({ length: 199 }, (_, i) => ({ type: 'commandExecution', id: 'step-' + i, status: 'completed' })),
+        ...(text ? [{ type: 'agentMessage', id: 'a', text }] : []),
+      ],
+    }, scope).messages
+    expect(messages).toHaveLength(201)
+    const exported = await directExport(f, conversationId, messages)
+    const app = f.build({ history: history(messages) })
+    const latest = take(await app.getConversation({ conversationId }))
+    expect(latest.messages).toHaveLength(100)
+    expect.soft(latest.messages.at(-1)?.content).toBe(visible)
+    const all = [...latest.messages]
+    let beforeMessageId = latest.historyPagination?.nextBeforeMessageId
+    while (beforeMessageId) {
+      const page = take(await app.getConversation({ conversationId, beforeMessageId }))
+      all.unshift(...page.messages)
+      beforeMessageId = page.historyPagination?.nextBeforeMessageId
+    }
+    expect(all.map(m => m.messageId)).toEqual(messages.map(m => m.messageId))
+    expect(all.filter(m => m.activity)).toEqual(messages.filter(m => m.activity))
+    expect.soft(all.filter(m => m.role === 'assistant').map(m => m.content)).toEqual([visible])
+    expect(exported.split(visible)).toHaveLength(2)
+    expect(f.beginTurn).toHaveBeenCalledOnce()
+  })
+
+  it('does not hand concurrent readers an incomplete tail while joining an earlier paragraph', async () => {
+    const { f, conversationId } = await quitWhileWriting('codex')
+    const messages = readCodexTurn({
+      id: 'native-turn', status: 'interrupted', startedAt: Math.floor(Date.parse(at) / 1000),
+      items: [
+        { type: 'userMessage', id: 'u', content: [{ type: 'text', text: prompt }] },
+        { type: 'agentMessage', id: 'first', text: first },
+        ...Array.from({ length: 400 }, (_, i) => ({ type: 'commandExecution', id: 'step-' + i, status: 'completed' })),
+        { type: 'agentMessage', id: 'last', text: '望远镜转向了东方。' },
+      ],
+    }, scope).messages
+    const readPage = history(messages)
+    const readers: ReturnType<typeof f.chat.getConversation>[] = []
+    const app = f.build({ history: async (lease, input) => {
+      if (input.beforeMessageId && !readers.length) {
+        readers.push(app.getConversation({ conversationId, limit: 1 }))
+        await new Promise(resolve => setImmediate(resolve))
+      }
+      return readPage(lease, input)
+    } })
+    const page = take(await app.getConversation({ conversationId, limit: 1 }))
+    expect(page.messages[0].content).toBe(visible.slice(first.length))
+    expect(readers).toHaveLength(1)
+    for (const reader of readers) expect(take(await reader).messages).toEqual(page.messages)
+    expect(f.beginTurn).toHaveBeenCalledOnce()
+  })
+
   it('fills only missing paragraphs when the tool split the answer around a step', async () => {
     const { f, conversationId } = await quitWhileWriting('codex')
     const messages = readCodexTurn({
