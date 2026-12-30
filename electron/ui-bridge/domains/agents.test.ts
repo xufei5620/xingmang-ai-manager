@@ -7,6 +7,10 @@ const { methods } = agentsDomain
 const toolMethods = ['cancelInstall', 'update', 'reinstall', 'uninstall', 'launch', 'listModels', 'openLocation'] as const
 
 describe('agents domain input', () => {
+  it('accepts no path, account or credential on the shared image skill switch', () => {
+    expect(methods.switchImageSkillAccount).toEqual({ log: 'normal', input: 'none' })
+  })
+
   it('takes exactly one known tool id for single-tool actions', () => {
     for (const name of toolMethods) {
       const { input } = methods[name]

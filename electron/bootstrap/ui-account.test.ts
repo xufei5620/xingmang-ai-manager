@@ -268,6 +268,16 @@ describe('1.0 account host', () => {
     expect(fixture.clearSkillSecrets).not.toHaveBeenCalled()
   })
 
+  it.each(['xm-account', 'api-account'] as const)('hands the previous %s identity to cleanup before the first sync settles', async realm => {
+    const f = createFixture(undefined, false, realm)
+    f.setNext(8)
+    await f.host.service.login({ identifier: 'b', loginPassword: 'password-b' })
+    expect(f.clearSkillSecrets).toHaveBeenCalledWith(accountRealms[realm].siteId + ':7')
+    await f.host.service.logout()
+    expect(f.clearSkillSecrets).toHaveBeenLastCalledWith(accountRealms[realm].siteId + ':8')
+    f.host.dispose()
+  })
+
   it('drops them after the second step finishes the switch, not when the code is requested', async () => {
     const fixture = createFixture()
     fixture.setNext(new NewApiTwoFactorRequiredError('flow-token', Date.now() + 60_000))

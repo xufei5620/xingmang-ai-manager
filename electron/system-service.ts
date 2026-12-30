@@ -1299,6 +1299,7 @@ export function createSystemService(
   })
   // Antigravity 那一簇：装和打开排同一个安装队列（I11），写设置和别的工具配置排同一队。
   const readCurrentManagedCliKeys = serviceOptions.readCurrentManagedCliKeys
+  const readOtherManagedCliKeyAccounts = serviceOptions.readOtherManagedCliKeyAccounts
   const antigravity = createAntigravityService({
     platform,
     architecture: process.arch,
@@ -1314,6 +1315,10 @@ export function createSystemService(
     gatewayRouteSettled: () => relayRouting.selection(context.activeRelaySite().id) !== undefined,
     accountOwner: () => serviceOptions.getExternalClientAccountId?.() ?? null,
     ...(readCurrentManagedCliKeys ? { cachedAccountKeys: async () => antigravityAccountKeys(await readCurrentManagedCliKeys()) } : {}),
+    preserveAccount: serviceOptions.preserveExternalClientAccount,
+    ...(readOtherManagedCliKeyAccounts ? {
+      cachedOtherAccountKeys: async () => (await readOtherManagedCliKeyAccounts()).flatMap(({ keys }) => antigravityAccountKeys(keys)),
+    } : {}),
     onFollowed: () => serviceOptions.onAntigravityFollowed?.(),
     // 首页卡上选的账号（切回官方账号 / 改用当前账号），同命令行工具的 officialProviders 落在设置文件里。
     accountSource: () => store.read().antigravityOfficial === true ? 'official' : 'account',

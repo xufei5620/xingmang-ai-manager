@@ -31,6 +31,7 @@ export const agentsDomain = defineUiDomain<AgentsDomainService>()({
   methods: {
     getSnapshot: { log: 'quiet-success', input: 'none' },
     recheck: { log: 'normal', input: 'none' },
+    switchImageSkillAccount: { log: 'normal', input: 'none' },
     install: {
       log: 'normal',
       input(value) {

@@ -17,6 +17,7 @@ import {
   antigravityDesktopMacCandidates,
   antigravityEnvironmentFingerprint,
   antigravityEnvironmentLine,
+  antigravityLaunchFingerprint,
   AntigravityElevatedSessionError,
   antigravityInstallQueueKey,
   buildAntigravityDesktopWindowsProcessScript,
@@ -2361,6 +2362,167 @@ describe('createAntigravityService follow', () => {
     return { ...h, onFollowed, resolver, readSettingsFile }
   }
 
+  describe('account confirmation in the agents UI', () => {
+    function protectedHarness(options: FollowHarnessOptions = {}) {
+      return followHarness({
+        stored: previousEnvironment,
+        ...options,
+        overrides: {
+          preserveAccount: true,
+          cachedOtherAccountKeys: async () => [previousKey],
+          saveAccountSource: async () => undefined,
+          ...options.overrides,
+        },
+      })
+    }
+
+    it('preserves the other account after sign-in and on a route change, even before the route settles', async () => {
+      for (const routeSettled of [true, false]) {
+        const h = protectedHarness({ routeSettled, stored: { ...previousEnvironment, AGY_LLM_GATEWAY_URL: 'https://xm.solov.cc' } })
+        await h.service.follow('account-changed')
+        await h.service.follow('route-changed')
+        expect(h.resolver).not.toHaveBeenCalled()
+        expect(h.writes).toEqual([])
+        expect(h.onFollowed).not.toHaveBeenCalled()
+        const status = await h.service.inspect()
+        expect(status).toEqual({ supported: true, cliInstalled: true, desktopInstalled: true, configured: false, usesAnotherAccount: true })
+        const fingerprint = antigravityLaunchFingerprint(status)
+        expect(fingerprint).toMatch(/^[0-9a-f]{64}$/)
+        expect(antigravityLaunchFingerprint({ ...status })).toBeUndefined()
+        expect(JSON.stringify([status, h.logs])).not.toContain(previousKey)
+        expect(JSON.stringify([status, h.logs])).not.toContain(fingerprint)
+      }
+    })
+
+    it('does not provision or rewrite either install, desktop or CLI on keeping the old account', async () => {
+      const h = protectedHarness()
+      for (const target of ['cli', 'desktop'] as const) {
+        const result = await h.service.install(target, h.resolver)
+        expect(result.configureError).toBeUndefined()
+        expect(result.status.usesAnotherAccount).toBe(true)
+      }
+      const fingerprint = antigravityEnvironmentFingerprint(previousEnvironment)
+      await h.service.openCli(windowsWorkspace, h.resolver, undefined, fingerprint)
+      await expect(h.service.openDesktop(h.resolver, undefined, fingerprint)).resolves.toEqual({ opened: true })
+      expect(h.windowsTerminals).toHaveLength(1)
+      expect(h.launches).toHaveLength(1)
+      expect(h.resolver).not.toHaveBeenCalled()
+      expect(h.writes).toEqual([])
+      expect(JSON.stringify([h.windowsTerminals, h.launches, h.logs])).not.toContain(managedKey.key)
+    })
+
+    it('keeps the old config for a Mac CLI and desktop launch without putting a key in terminal arguments', async () => {
+      const h = protectedHarness({ platform: 'darwin', files: [macCli, macExecutable], directories: [macBundle] })
+      const fingerprint = antigravityEnvironmentFingerprint(previousEnvironment)
+      await h.service.openCli(macWorkspace, h.resolver, undefined, fingerprint)
+      await expect(h.service.openDesktop(h.resolver, undefined, fingerprint)).resolves.toEqual({ opened: true })
+      expect(h.resolver).not.toHaveBeenCalled()
+      expect(h.writes).toEqual([])
+      expect(h.macTerminals).toHaveLength(1)
+      expect(JSON.stringify(h.macTerminals)).not.toContain(previousKey)
+    })
+
+    it('requires positive evidence of another account and never overwrites an unverified relay', async () => {
+      for (const overrides of [
+        { cachedOtherAccountKeys: async () => [] },
+        { accountOwner: () => null },
+        { cachedAccountKeys: undefined },
+        { cachedAccountKeys: async () => { throw new Error('缓存不可用') } },
+      ]) {
+        const h = protectedHarness({ overrides })
+        await h.service.follow('account-changed')
+        await h.service.install('cli', h.resolver)
+        expect((await h.service.inspect()).usesAnotherAccount).toBeUndefined()
+        expect(h.resolver).not.toHaveBeenCalled()
+        expect(h.writes).toEqual([])
+      }
+    })
+
+    it('still follows the current account across routes and waits for a settled route', async () => {
+      for (const routeSettled of [true, false]) {
+        const h = protectedHarness({ stored: { ...writtenEnvironment, AGY_LLM_GATEWAY_URL: 'https://xm.solov.cc' }, routeSettled })
+        await h.service.follow('account-changed')
+        expect(h.writes).toEqual(routeSettled ? [writtenEnvironment] : [])
+        expect(h.resolver).not.toHaveBeenCalled()
+        expect((await h.service.inspect()).usesAnotherAccount).toBeUndefined()
+      }
+    })
+
+    it('stops a queued launch if the accepted settings have changed, including to another known account', async () => {
+      const h = protectedHarness()
+      const fingerprint = antigravityEnvironmentFingerprint({ ...previousEnvironment, AGY_LLM_GATEWAY_URL: 'https://xm.solov.cc' })
+      await expect(h.service.openCli(windowsWorkspace, h.resolver, undefined, fingerprint)).rejects.toThrow('变化')
+      await expect(h.service.openDesktop(h.resolver, undefined, fingerprint)).rejects.toThrow('变化')
+      await expect(h.service.openDesktop(h.resolver)).rejects.toThrow('变化')
+      expect(h.resolver).not.toHaveBeenCalled()
+      expect(h.writes).toEqual([])
+      expect(h.windowsTerminals).toEqual([])
+      expect(h.launches).toEqual([])
+    })
+
+    it('keeps customer settings and the other package without claiming they belong to another account', async () => {
+      for (const url of ['https://api.solov.cc', 'https://gateway.example.org']) {
+        const h = protectedHarness({ stored: { ...previousEnvironment, AGY_LLM_GATEWAY_URL: url } })
+        await h.service.follow('route-changed')
+        await h.service.install('desktop', h.resolver)
+        await expect(h.service.openDesktop(h.resolver)).resolves.toEqual({ opened: true })
+        expect((await h.service.inspect()).usesAnotherAccount).toBeUndefined()
+        expect(h.resolver).not.toHaveBeenCalled()
+        expect(h.writes).toEqual([])
+      }
+    })
+
+    it('rechecks the kept account after the desktop process probe and immediately before launch', async () => {
+      let disk = buildAntigravityConfigBlocks(previousEnvironment)
+      const h = protectedHarness({ overrides: {
+        readSettingsBlocks: async () => disk,
+        runCommand: async (spec) => {
+          disk = buildAntigravityConfigBlocks(writtenEnvironment)
+          return commandResult(spec, '[]')
+        },
+      } })
+      const fingerprint = antigravityEnvironmentFingerprint(previousEnvironment)
+      await expect(h.service.openDesktop(h.resolver, undefined, fingerprint)).rejects.toThrow('变化')
+      expect(h.launches).toEqual([])
+      expect(h.resolver).not.toHaveBeenCalled()
+      expect(h.writes).toEqual([])
+    })
+
+    it('never auto-replaces a different key on either line with random inputs', async () => {
+      await fc.assert(fc.asyncProperty(fc.uuid(), fc.boolean(), fc.boolean(), async (key, primary, known) => {
+        const h = protectedHarness({
+          stored: { ...previousEnvironment, AGY_LLM_GATEWAY_API_KEY: key, AGY_LLM_GATEWAY_URL: primary ? 'https://xm.solov.cc' : gatewayBaseUrl },
+          overrides: { cachedOtherAccountKeys: async () => known ? [key] : [] },
+        })
+        await h.service.follow('account-changed')
+        await h.service.follow('route-changed')
+        await h.service.configure(h.resolver)
+        expect(h.resolver).not.toHaveBeenCalled()
+        expect(h.writes).toEqual([])
+      }), { numRuns: 24 })
+    })
+
+    it('can still configure a clean installation or reopen the current account', async () => {
+      for (const stored of [{}, writtenEnvironment]) {
+        const h = protectedHarness({ stored })
+        await h.service.openCli(windowsWorkspace, h.resolver)
+        expect(h.resolver).toHaveBeenCalledTimes(1)
+        expect(h.writes).toEqual([writtenEnvironment])
+      }
+    })
+
+    it('only permits a guarded switch while the previous account still owns the settings', async () => {
+      const h = protectedHarness()
+      await h.service.switchSource('account', h.resolver, true)
+      expect(h.resolver).toHaveBeenCalledTimes(1)
+      expect(h.writes).toEqual([writtenEnvironment])
+      const changed = protectedHarness({ stored: writtenEnvironment })
+      await expect(changed.service.switchSource('account', changed.resolver, true)).rejects.toThrow('变化')
+      expect(changed.resolver).not.toHaveBeenCalled()
+      expect(changed.writes).toEqual([])
+    })
+  })
+
   it('rewrites settings the previous account left with this account\'s key, then tells the window', async () => {
     const h = followHarness({ stored: previousEnvironment })
     await h.service.follow('account-changed')
@@ -2589,6 +2751,67 @@ describe.each([
     expect(h.legacyClears).toEqual([])
     expect(fs.existsSync(h.config)).toBe(false)
     expect(h.resolver).not.toHaveBeenCalled()
+  })
+
+  it('preserves the other account on disk until the agents UI explicitly switches it', async () => {
+    const h = setup()
+    const previous = { ...own, AGY_LLM_GATEWAY_API_KEY: 'another-account-key' }
+    const raw = h.save(buildAntigravityConfigBlocks(previous))
+    h.deps.preserveAccount = true
+    h.deps.cachedAccountKeys = async () => [managedKey.key]
+    h.deps.cachedOtherAccountKeys = async () => [previous.AGY_LLM_GATEWAY_API_KEY]
+    await h.service.follow('account-changed')
+    await h.service.follow('route-changed')
+    const fingerprint = antigravityLaunchFingerprint(await h.service.inspect())
+    expect(fingerprint).toBe(antigravityEnvironmentFingerprint(previous))
+    await h.service.openDesktop(h.resolver, undefined, fingerprint)
+    expect(h.resolver).not.toHaveBeenCalled()
+    expect(fs.readFileSync(h.config, 'utf8')).toBe(raw)
+    const switched = await h.service.switchSource('account', h.resolver, true)
+    expect(switched.status.configured).toBe(true)
+    expect(switched.status.usesAnotherAccount).toBeUndefined()
+    expect(JSON.parse(fs.readFileSync(h.config, 'utf8'))).toEqual({
+      userSettings: { theme: 'dark' }, ...buildAntigravityConfigBlocks(own),
+    })
+  })
+
+  it.each(['empty', 'current', 'other'])('refuses changes to a previously %s configuration while resolving an agents key', async (initial) => {
+    const h = setup()
+    h.deps.preserveAccount = true
+    h.deps.cachedAccountKeys = async () => [managedKey.key]
+    h.deps.cachedOtherAccountKeys = async () => ['another-account-key']
+    if (initial !== 'empty') h.save(buildAntigravityConfigBlocks(initial === 'current' ? own : { ...own, AGY_LLM_GATEWAY_API_KEY: 'another-account-key' }))
+    let raw = ''
+    h.resolver.mockImplementation(async () => {
+      raw = h.save(blocks)
+      return managedKey
+    })
+    const attempt = initial === 'other' ? h.service.switchSource('account', h.resolver, true) : h.service.openDesktop(h.resolver)
+    await expect(attempt).rejects.toThrow('变化')
+    expect(h.resolver).toHaveBeenCalledOnce()
+    expect(h.launches).toEqual([])
+    expect(fs.readFileSync(h.config, 'utf8')).toBe(raw)
+    expect(fs.existsSync(h.backup)).toBe(false)
+  })
+
+  it('leaves customer model details intact on reopening the current account in the agents UI', async () => {
+    const h = setup()
+    const original = buildAntigravityConfigBlocks(own)
+    const models = { ...original.models, labels: ['custom'] }
+    const raw = h.save({ ...original, models })
+    h.deps.preserveAccount = true
+    h.deps.cachedAccountKeys = async () => [managedKey.key]
+    await h.service.openDesktop(h.resolver)
+    expect(fs.readFileSync(h.config, 'utf8')).toBe(raw)
+  })
+
+  it('does not treat another package’s legacy gateway as a fresh install in the agents UI', async () => {
+    const h = setup(other)
+    h.deps.preserveAccount = true
+    await h.service.openDesktop(h.resolver)
+    expect(h.resolver).not.toHaveBeenCalled()
+    expect(h.legacyClears).toEqual([])
+    expect(fs.existsSync(h.config)).toBe(false)
   })
 
   it('treats the other package as custom on inspection, follow and removal', async () => {

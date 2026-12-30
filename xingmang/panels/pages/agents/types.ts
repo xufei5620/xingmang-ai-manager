@@ -1,3 +1,4 @@
+import type { AgentsSnapshot } from '../../../core/agents-contract'
 import type { DesktopPlatform } from '../../app/types'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
 
@@ -137,6 +138,8 @@ export interface AgentsPageProps {
   onRestartComputer?(): void
   onRecheck(id: string): void
   switchingAccountIds?: ReadonlySet<string>
+  imageSkillAccount?: AgentsSnapshot['imageSkillAccount']
+  onSwitchImageSkill?(): void
   onSourceChange(id: string, source: Exclude<AgentSourceId, 'own-key'>, options?: { onlyIfAnotherAccount: true }): void
   /** 去填自有 API Key，填过的是去换一把。在 `OwnKeyDialog` 里填，这一页不经手密钥。 */
   onEnterOwnKey(id: string): void

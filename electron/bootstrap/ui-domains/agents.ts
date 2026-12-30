@@ -22,7 +22,7 @@ const accountChoices: readonly ExpiredKeyChoice[] = ['replace', 'keep', 'cancel'
 export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainRuntime<AgentsDomainService> {
   const { systemService, hostOptions } = environment
   // 换线路要的备份、自动写密钥、Antigravity 跟账号都在这一步接上，所以打开软件就建，不等客户进这一页。
-  const operations = createHostOperations(hostOptions, environment.accountSessionReady, confirmDeepSeekSwitch)
+  const operations = createHostOperations(hostOptions, environment.accountSessionReady, confirmDeepSeekSwitch, environment.userDataDirectory)
   const setup = systemService.accountToolSetup
   const shell = hostOptions.externalShell ?? createExternalShellLauncher()
   async function ask(options: MessageBoxOptions): Promise<number> {

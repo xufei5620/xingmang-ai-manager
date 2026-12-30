@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { actionTimeoutMs } from '../harness.mjs'
 
-function installModelsHost(scene) {
+function installModelsHost(scene = 'models') {
   const desktopUpdates = scene === 'desktop-updates'
   const setup = import('/xingmang/panels/host/fake-bridge.ts')
   const ok = (data) => ({ ok: true, data })
@@ -28,7 +28,32 @@ function installModelsHost(scene) {
     },
     listModels: ({ toolId }) => new Promise((resolve, reject) => window.modelReads.push({ toolId, resolve, reject })),
   })
-  if (scene === 'workbuddy') {
+  if (scene === 'skill') {
+    window.skillRequests = []
+    window.sourceRequests = []
+    const snapshot = (imageSkillAccount) => ({
+      accountLabel: '当前账号',
+      imageSkillAccount,
+      tools: ['antigravity', 'antigravity-desktop'].map(id => ({
+        id, status: { kind: 'installed', version: '1.0', updateVersion: null },
+        sources: ['account', 'official'], source: null, usesAnotherAccount: true, modelId: null,
+      })),
+    })
+    agents.getSnapshot = async () => ok(snapshot('paused'))
+    agents.subscribe = (send) => {
+      window.skillStatus = state => send({ type: 'snapshot-changed', snapshot: snapshot(state) })
+      return () => undefined
+    }
+    agents.switchImageSkillAccount = async (...args) => {
+      window.skillRequests.push(args)
+      window.skillStatus('switching')
+      return ok({ accepted: true })
+    }
+    agents.setSource = async input => {
+      window.sourceRequests.push(input)
+      return ok({ accepted: true })
+    }
+  } else if (scene === 'workbuddy') {
     const snapshot = (source, usesAnotherAccount) => ({
       accountLabel: '星芒账号',
       tools: [{ id: 'workbuddy', status: { kind: 'installed', version: '1.0', updateVersion: null }, sources: ['account'], source, usesAnotherAccount, modelId: null }],
@@ -55,6 +80,36 @@ function installModelsHost(scene) {
 
 export default function register({ check, open, visit }) {
   const openAgents = (scenario) => open(scenario, '.agents-page')
+
+  check('shared image skill and both Antigravity cards require separate account choices', async (shared) => {
+    await openAgents('AI智能体')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      page.setDefaultTimeout(actionTimeoutMs)
+      await page.route(url => url.origin !== origin, route => route.abort())
+      await page.addInitScript(installModelsHost, 'skill')
+      await visit(page, '/xingmang/panels/host/index.html', '.composer')
+      await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+      const skill = page.getByRole('status', { name: '画图技能' })
+      await skill.getByText(/上一个账号/).waitFor()
+      assert.deepEqual(await page.evaluate(() => [window.skillRequests, window.sourceRequests]), [[], []])
+      await skill.getByRole('button', { name: '换成当前账号' }).click()
+      assert.equal(await skill.getByRole('button', { name: '正在切换' }).isDisabled(), true)
+      assert.deepEqual(await page.evaluate(() => [window.skillRequests, window.sourceRequests]), [[[]], []])
+      await page.evaluate(() => window.skillStatus(undefined))
+      await skill.waitFor({ state: 'hidden' })
+      for (const toolId of ['antigravity', 'antigravity-desktop']) {
+        const card = page.locator('[data-tool="' + toolId + '"]')
+        await card.getByText('正在使用另一个账号').waitFor()
+        await card.getByRole('button', { name: '换成当前账号' }).click()
+        assert.deepEqual(await page.evaluate(() => window.sourceRequests.at(-1)), { toolId, source: 'account', onlyIfAnotherAccount: true })
+      }
+      assert.deepEqual(await page.evaluate(() => window.skillRequests), [[]])
+    } finally {
+      await page.close()
+    }
+  })
 
   check('Claude Desktop explains how to quit and offers a single open action after switching accounts', async (shared) => {
     await openAgents('AI智能体')
