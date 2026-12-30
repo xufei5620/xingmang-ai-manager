@@ -5,7 +5,7 @@ import type { OutgoingMessage } from '../../pages/conversation/ConversationPage'
 import { createChatSession, type ChatSession } from '../chat/chat-session'
 import { createFakeBridge, createFakeConversation, createFakeMessage, createFakeProvider, settle } from '../fake-bridge'
 import { blankSnapshot } from '../pages/agents-view'
-import { createCodeSession, type CodingApi } from './code-session'
+import { createCodeSession, taskRestoreRetriesOf, type CodingApi } from './code-session'
 
 const time = '2026-12-26T00:00:00.000Z'
 
@@ -1112,6 +1112,89 @@ describe('coding page session', () => {
     expect(await session.removeTasks({ taskId: 'a' })).toBeUndefined()
     expect(notify).toHaveBeenCalledExactlyOnceWith('没能删除任务')
     expect(await session.removeTasks({ taskId: 'a' })).toBeDefined()
+  })
+
+  it.each(['PROJECT_NOT_FOUND', 'LIMIT_REACHED', 'SAVE_FAILED'])('retries the same removal after %s without restoring it twice', async (code) => {
+    const task = { taskId: 'a', projectId: 'shop', title: '改首页', state: 'done' as const, updatedAt: time }
+    const { session, api } = createFixture({ projects: [project('shop')], tasks: [task] })
+    session.connect(api)
+    await settle()
+    const removal = await session.removeTasks({ completed: true })
+    const hold = holdReply()
+    vi.mocked(api.restoreTasks).mockResolvedValueOnce(refused(code, '暂时无法恢复')).mockImplementationOnce(async () => {
+      await hold.waiting
+      return ok({ restored: 1 })
+    })
+    await removal?.undo()
+    const retry = removal?.undo()
+    const repeated = removal?.undo()
+    hold.release()
+    await Promise.all([retry, repeated])
+    await removal?.undo()
+    expect(vi.mocked(api.restoreTasks).mock.calls).toEqual([[{ undoId: 'undo-1' }], [{ undoId: 'undo-1' }]])
+    expect(api.removeTasks).toHaveBeenCalledOnce()
+  })
+
+  it('keeps retries separate across batches, page visits and sign-ins, and retires expired batches', async () => {
+    const task = { taskId: 'a', projectId: 'shop', title: '改首页', state: 'done' as const, updatedAt: time }
+    const { session, api, emit } = createFixture({ projects: [project('shop')], tasks: [task] })
+    const leave = session.connect(api)
+    await settle()
+    const first = await session.removeTasks({ taskId: 'a' })
+    emit({ projects: [project('shop')], tasks: [{ ...task, taskId: 'b', title: '改页脚' }] })
+    vi.mocked(api.removeTasks).mockResolvedValueOnce(ok({ removed: 1, undoId: 'undo-2' }))
+    const second = await session.removeTasks({ taskId: 'b' })
+    leave()
+    vi.mocked(api.restoreTasks)
+      .mockResolvedValueOnce(refused('LIMIT_REACHED', '没有空位'))
+      .mockResolvedValueOnce(refused('SAVE_FAILED', '没能保存'))
+    await first?.undo()
+    await second?.undo()
+    const retries = taskRestoreRetriesOf(api)
+    expect(retries.getState()).toMatchObject([
+      { undoId: 'undo-1', label: '“改首页”' },
+      { undoId: 'undo-2', label: '“改页脚”' },
+    ])
+    const other = createFixture()
+    other.session.connect(other.api)
+    await other.session.retryTaskRestore('undo-1')
+    expect(other.api.restoreTasks).not.toHaveBeenCalled()
+    expect(taskRestoreRetriesOf(other.api).getState()).toEqual([])
+
+    const reopened = createFixture()
+    reopened.session.connect(api)
+    const hold = holdReply()
+    vi.mocked(api.restoreTasks).mockImplementationOnce(async () => {
+      await hold.waiting
+      return ok({ restored: 1 })
+    })
+    const retry = reopened.session.retryTaskRestore('undo-1')
+    expect(retries.getState().map((entry) => entry.busy)).toEqual([true, false])
+    const again = reopened.session.retryTaskRestore('undo-1')
+    hold.release()
+    await Promise.all([retry, again])
+    expect(retries.getState().map((entry) => entry.undoId)).toEqual(['undo-2'])
+    vi.mocked(api.restoreTasks).mockResolvedValueOnce(refused('TASK_NOT_FOUND', '已失效'))
+    await reopened.session.retryTaskRestore('undo-2')
+    expect(retries.getState()).toEqual([])
+    await reopened.session.retryTaskRestore('undo-2')
+    expect(vi.mocked(api.restoreTasks).mock.calls.map(([input]) => input.undoId)).toEqual(['undo-1', 'undo-2', 'undo-1', 'undo-2'])
+  })
+
+  it('never reopens a failed retry after the login ends during the request', async () => {
+    const task = { taskId: 'a', projectId: 'shop', title: '改首页', state: 'done' as const, updatedAt: time }
+    const { session, api, notify } = createFixture({ projects: [project('shop')], tasks: [task] })
+    session.connect(api)
+    await settle()
+    const removal = await session.removeTasks({ taskId: 'a' })
+    vi.mocked(api.restoreTasks).mockResolvedValue(refused('SAVE_FAILED', '保存失败'))
+    await removal?.undo()
+    const login = new AbortController()
+    const retry = session.retryTaskRestore('undo-1', login.signal)
+    login.abort()
+    await retry
+    expect(taskRestoreRetriesOf(api).getState()).toEqual([])
+    expect(notify).toHaveBeenCalledOnce()
   })
 
   it('discards a late removal and never sends an old undo to a new sign-in', async () => {

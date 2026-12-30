@@ -13,10 +13,19 @@ import { ToolMark } from './ToolMark'
 import { FolderPicker } from './ToolsPage'
 import type { CodeTask, CodeTool, CodeToolId } from './types'
 
+export interface TaskRestoreRetry {
+  readonly undoId: string
+  readonly label: string
+  readonly hint: string
+  readonly busy: boolean
+}
+
 export interface TasksPageProps extends CodeFrameProps {
   tasks: ReadonlyArray<CodeTask>
   assigning?: ReadonlySet<string>
   removingTasks?: ReadonlySet<string>
+  restoreRetries?: readonly TaskRestoreRetry[]
+  onRetryRestore?(undoId: string): void
   onRemoveTasks?(input: { taskId: string } | { completed: true }): void
   projectId?: string
   onProjectChange(projectId: string): void
@@ -53,7 +62,7 @@ function AssignButton({ task, tools, disabled, onAssign }: { task: CodeTask; too
 
 /** 记下来，交给一个 AI 做，做完划掉。 */
 export function TasksPage(props: TasksPageProps) {
-  const { tasks, tools, removingTasks, onRemoveTasks } = props
+  const { tasks, tools, removingTasks, onRemoveTasks, onRetryRestore } = props
   const removing = Boolean(removingTasks?.size)
   // 删掉一项，下一项就到了鼠标底下。整页共用一次连点保护。
   const removeOnce = useSubmitOnce(removing)
@@ -96,6 +105,14 @@ export function TasksPage(props: TasksPageProps) {
           <FolderPicker projects={props.projects} projectId={props.projectId} iconSize={16} onChange={props.onProjectChange} onAddFolder={props.onAddFolder} />
           <Button type="submit" disabled={props.addingTask} aria-busy={props.addingTask || undefined}>{props.addingTask ? '添加中' : '添加'}</Button>
         </form>
+        {onRetryRestore && props.restoreRetries?.map(({ undoId, label, hint, busy }) => (
+          <div className="code-task-retry" key={undoId}>
+            <div role="status"><b>{label}未恢复</b><span>{hint}</span></div>
+            <Button small disabled={busy} aria-busy={busy || undefined} onClick={() => onRetryRestore(undoId)}>
+              {busy ? '正在恢复' : '重试恢复'}
+            </Button>
+          </div>
+        ))}
         {onRemoveTasks && tasks.length > 0 && (
           <div className="code-task-summary">
             <span>共 {tasks.length} 项任务</span>

@@ -657,6 +657,26 @@ describe('code workbench task cleanup', () => {
     expect((await fixture.workspace()).tasks).toHaveLength(1)
   })
 
+  it('keeps a whole cleanup available until the missing project returns and persists it exactly once', async () => {
+    const { service, workspace, addProject, disk } = createFixture()
+    const first = await addProject(shop)
+    const second = await addProject(site)
+    for (const project of [first, second]) {
+      const { taskId } = take(await service.addTask({ projectId: project.projectId, title: project.name }))
+      take(await service.setTaskDone({ taskId, done: true }))
+    }
+    const pending = take(await service.addTask({ projectId: second.projectId, title: '待办' }))
+    const before = await workspace()
+    const { undoId } = take(await service.removeTasks({ completed: true }))
+    take(await service.removeProject({ projectId: first.projectId }))
+    expect(await service.restoreTasks({ undoId })).toMatchObject({ ok: false, error: { code: 'PROJECT_NOT_FOUND' } })
+    expect((await workspace()).tasks).toEqual([pending])
+    take(await service.restoreProject({ projectId: first.projectId }))
+    expect(take(await service.restoreTasks({ undoId }))).toEqual({ restored: 2 })
+    expect(await service.restoreTasks({ undoId })).toMatchObject({ ok: false, error: { code: 'TASK_NOT_FOUND' } })
+    expect((await createFixture({ disk }).workspace()).tasks).toEqual(before.tasks)
+  })
+
   it('clears only visible completed tasks and restores their order without losing later additions', async () => {
     const fixture = fullWorkbench('tasks')
     const { service } = fixture
