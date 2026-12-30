@@ -25,8 +25,18 @@ export function OwnKeyDialog({ toolName, replacing, onSave, onClose }: OwnKeyDia
       return
     }
     setSaving(true)
-    setFailure(await onSave(ownApiKey))
-    setSaving(false)
+    setFailure(undefined)
+    const fallback = '未能确认密钥是否已保存，请重新检测。'
+    try {
+      const message = await onSave(ownApiKey)
+      // 主程序已过滤服务商的原文。弹窗也别把输入框里那串字原样或去掉粘贴空白后念出来。
+      const submitted = ownApiKey.replace(/[\s\u200b-\u200d\u2060]/g, '')
+      setFailure(message && (message.includes(ownApiKey) || (submitted && message.includes(submitted))) ? fallback : message)
+    } catch {
+      setFailure(fallback)
+    } finally {
+      setSaving(false)
+    }
   }
 
   return (

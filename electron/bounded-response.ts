@@ -143,5 +143,9 @@ export async function readBoundedResponseChunks(
     reader.releaseLock()
   }
   if (received === 0 && options.requireNonEmpty) throw new Error(options.requireNonEmpty.emptyMessage)
+  // Fetch may return decoded bytes with the original compressed Content-Length.
+  // A clean EOF is evidence of truncation only when both count the same bytes.
+  const encoding = response.headers.get('content-encoding')?.trim().toLowerCase()
+  if ((!encoding || encoding === 'identity') && received < declaredLength) throw new Error(`${label}响应不完整`)
   return received
 }

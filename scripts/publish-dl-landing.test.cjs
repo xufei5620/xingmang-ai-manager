@@ -11,6 +11,7 @@ const { createHash } = require('node:crypto')
 const { gzipSync } = require('node:zlib')
 const YAML = require('yaml')
 const { developerIdArtifactNames } = require('./macos-artifact-names.cjs')
+const { macosMinimumVersions } = require('./update-release-utils.cjs')
 
 function loadPublisherWithCapturedOutput() {
   const filePath = path.join(__dirname, 'publish-dl-landing.cjs')
@@ -303,7 +304,7 @@ test('the 1.0 landing page binds both Mac installers to the approved Developer I
     })))
   }
   const manifest = YAML.stringify({
-    version, files, path: files[0].url, sha512: files[0].sha512,
+    version, minimumSystemVersion: macosMinimumVersions(version).darwin, files, path: files[0].url, sha512: files[0].sha512,
     xingmangDeveloperIdSha1: 'AB'.repeat(20), xingmangDeveloperIdDmgs: dmgs,
   })
   fs.writeFileSync(path.join(macDir, 'latest-mac.yml'), manifest)

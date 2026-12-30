@@ -48,12 +48,14 @@ export function createAutomationsRuntime(environment: UiDomainEnvironment): UiDo
         return folder === null ? null : folders.add(ownerOfLease(lease), folder)
       },
       resolveFolder: (lease, folderId) => folders.resolve(ownerOfLease(lease), folderId),
+      readFolderIds: (lease) => folders.readFolderIds(ownerOfLease(lease)),
       readLaunchAtLogin: () => environment.readLaunchAtLogin(),
       writeLaunchAtLogin: (enabled) => environment.writeLaunchAtLogin(enabled),
     },
     limiter: resolveUnattendedParts(environment).limiter,
     currentVersion: environment.launch?.currentVersion,
     now: () => new Date(),
+    monotonicNow: () => performance.now(),
     setTimer: startTimer,
     // 只记出了什么类型的错：系统的报错里会带完整路径。
     onError: (error) => runtimeLog.log('error', 'main', 'automations.failed', '自动任务有一步没有完成', {

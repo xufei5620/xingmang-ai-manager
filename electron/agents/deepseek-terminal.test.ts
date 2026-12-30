@@ -123,8 +123,8 @@ describe('DeepSeek original terminal', () => {
     for (const bad of [{ nodeExecutable: 'node' }, { entrypoint: '--inspect' }, { entrypoint: 'C:\\bad\0file' }]) {
       await expect(launchDeepSeekTerminal({ ...runtime, ...bad }, options, deps)).rejects.toThrow()
     }
-    check.mockImplementation(() => { throw new Error('项目文件夹不存在') })
-    await expect(launchDeepSeekTerminal(runtime, options, deps)).rejects.toThrow('项目文件夹不存在')
+    check.mockImplementation(() => { throw new Error('工作文件夹不存在') })
+    await expect(launchDeepSeekTerminal(runtime, options, deps)).rejects.toThrow('工作文件夹不存在')
     expect(deps.launchWindowsTerminal).not.toHaveBeenCalled()
   })
 

@@ -5,6 +5,67 @@ const screens = ['设置_余额充值', '设置_余额充值_自定义金额', '
 export default function register({ check, open }) {
   const openSettings = (scenario) => open(scenario, '.xm-settings-header')
 
+  check('rechecking a lost billing preference reply keeps the snapshot and reports each read failure', async (page) => {
+    const client = page.waitForRequest(/\/deps\/react-dom_client\.js\?/)
+    await open('首页')
+    await page.evaluate(async (url) => {
+      const { default: ReactDom } = await import(url)
+      const { subscriptionSettings } = await import('/xingmang/panels/host/settings/billing/SubscriptionSettings.tsx')
+      const { createFakeBridge } = await import('/xingmang/panels/host/fake-bridge.ts')
+      const ok = (data) => ({ ok: true, data })
+      const fail = (customerMessage) => ({ ok: false, error: { code: 'NETWORK_ERROR', customerMessage, retryable: true } })
+      const records = [{ id: 1, planId: 3, planTitle: '进阶套餐', status: 'active', amountTotal: 500000, amountUsed: 0, endsAt: '2030-01-01T00:00:00Z' }]
+      const snapshot = (billingPreference) => ok({ state: 'subscribed', billingPreference, activeSubscriptions: records, allSubscriptions: records })
+      const work = window.preferenceTest = { reads: 0, writes: [] }
+      const { bridge } = createFakeBridge({ billing: {
+        getCapabilities: async () => ok({ siteId: 'xm', supportsSubscriptions: true, supportsSubscriptionPreference: true }),
+        topup: { getTopupInfo: async () => ok({ paymentMethods: [] }), listTopupOrders: async () => ok({ orders: [] }) },
+        subscription: {
+          listPlans: async () => ok([]),
+          updateBillingPreference: async ({ preference }) => {
+            work.writes.push(preference)
+            return fail('扣费顺序保存结果未知')
+          },
+          getSelf: async () => {
+            work.reads++
+            if (work.reads === 1) return snapshot('subscription_only')
+            if (work.reads === 2) return fail('暂时读不到订阅')
+            return new Promise((resolve) => { work.finish = (message) => resolve(message ? fail(message) : snapshot('wallet_only')) })
+          },
+        },
+      } })
+      const payments = { subscribe: () => () => {}, getCurrent: async () => ok(null) }
+      const place = document.createElement('div')
+      place.id = 'subscription-test'
+      place.style.cssText = 'position:fixed;inset:0;z-index:9999;overflow:auto'
+      document.body.append(place)
+      ReactDom.createRoot(place).render(subscriptionSettings.render({ billing: bridge.billing, domains: { payments }, showToast() {} }))
+    }, (await client).url())
+    const section = page.locator('#subscription-test .plan-preference')
+    const saved = section.getByRole('radio', { name: '仅使用订阅' })
+    const changed = section.getByRole('radio', { name: '仅使用余额' })
+    const retry = section.getByRole('button', { name: '重新核对' })
+    await changed.click()
+    await retry.waitFor()
+    assert.match(await section.innerText(), /暂时读不到订阅/)
+    await retry.evaluate((button) => { button.click(); button.click() })
+    await page.waitForFunction(() => window.preferenceTest.reads >= 3)
+    assert.equal(await section.getByRole('button', { name: '正在核对' }).isDisabled(), true)
+    assert.equal(await saved.isChecked(), true)
+    assert.doesNotMatch(await section.innerText(), /暂时读不到订阅/)
+    await page.evaluate(() => window.preferenceTest.finish('连接中断，请重试。'))
+    await retry.waitFor()
+    assert.match(await section.innerText(), /连接中断，请重试。/)
+    await retry.click()
+    await page.waitForFunction(() => window.preferenceTest.reads >= 4)
+    assert.doesNotMatch(await section.innerText(), /连接中断/)
+    await page.evaluate(() => window.preferenceTest.finish())
+    await section.getByText('不使用订阅额度').waitFor()
+    assert.equal(await changed.isChecked(), true)
+    assert.doesNotMatch(await section.innerText(), /暂时读不到订阅|连接中断|重新核对/)
+    assert.deepEqual(await page.evaluate(() => [window.preferenceTest.reads, window.preferenceTest.writes]), [4, ['wallet_only']])
+  })
+
   check('billing pages never scroll sideways, in the smallest and the largest window', async (page) => {
     for (const viewport of [{ width: 960, height: 560 }, { width: 1920, height: 1080 }]) {
       await page.setViewportSize(viewport)

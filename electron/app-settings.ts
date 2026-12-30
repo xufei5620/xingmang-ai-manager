@@ -1,17 +1,19 @@
+import { isUtf8 } from 'node:buffer'
 import fs from 'node:fs'
 import { promises as fsPromises } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
-import { copyBoundedFileExclusive } from './bounded-file'
+import { copyBoundedFileExclusive, readBoundedFile } from './bounded-file'
 import { relayRoutePreferenceAllowed, relayRouteSiteIds, relaySites, type RelayRouteLine, type RelayRouteLines, type RelayRoutePreferences } from './relay-sites'
 import { providerIds, type ProviderId } from './catalog'
 import type { CodexPayloadNotice, ToolRouteRestartHint } from './running-tools'
 import { parseWindowState, type AppCloseBehavior, type AppUiScale, type AppWindowState } from './window-preferences'
 import {
+  appendSafeUtf8File,
   assertSafeDataFile,
   ensureSafeDataDirectory,
-  readSafeUtf8FileSync,
+  readSafeFileBytesSync,
   removeSafeDataFile,
   renameWithTransientRetry,
 } from './safe-local-data'
@@ -625,22 +627,40 @@ function parseSettingsValue(value: unknown): AppSettings {
   }
 }
 
-type SettingsFileRead = AppSettings | 'missing' | 'malformed' | 'unavailable'
+type SettingsFileRead =
+  | { readonly state: 'missing' | 'unavailable'; readonly settings?: never }
+  | { readonly state: 'damaged'; readonly settings?: AppSettings }
+  | { readonly state: 'valid'; readonly settings: AppSettings }
 
-function tryReadSettings(filePath: string): SettingsFileRead {
+function readSettingsContent(filePath: string): { text: string; validUtf8: boolean } | null {
+  const bytes = readSafeFileBytesSync(filePath, '应用设置文件', MAX_SETTINGS_BYTES)
+  if (bytes === null) return null
+  // 先验原始字节。转成文字再查，坏字节和客户自己输入的 U+FFFD 就分不出来了。
+  return { validUtf8: isUtf8(bytes), text: bytes.toString('utf8').replace(/^\uFEFF/, '') }
+}
+
+function tryReadSettings(filePath: string, homeDirectory: string): SettingsFileRead {
   try {
-    const content = readSafeUtf8FileSync(filePath, '应用设置文件', MAX_SETTINGS_BYTES)
-    if (content === null) return 'missing'
+    const content = readSettingsContent(filePath)
+    if (content === null) return { state: 'missing' }
     let value: unknown
     try {
-      value = JSON.parse(content)
+      value = JSON.parse(content.text)
     } catch (error) {
-      // 只有完整读到、语法确实损坏的 JSON 才能恢复。读失败和不认识的格式不能降级重写。
-      return error instanceof SyntaxError ? 'malformed' : 'unavailable'
+      return { state: error instanceof SyntaxError ? 'damaged' : 'unavailable' }
     }
-    return parseSettingsValue(value)
+    if (isRecord(value) && (value.version === 1 || value.version === 2) && !Object.hasOwn(value, 'workspace')) {
+      // 缺项时只救回版本明确的偏好。重复的版本号不能靠最后一个决定，旧的选择时间也不属于默认目录。
+      parseStrictJson(Buffer.from(content.text), MAX_SETTINGS_BYTES)
+      const settings = parseSettingsValue({ ...value, workspace: homeDirectory, workspaceChosenAt: undefined })
+      return content.validUtf8 ? { state: 'damaged', settings } : { state: 'damaged' }
+    }
+    // 即使某个字符串里有坏字节，也不能把能辨认的新版当成旧版损坏来恢复。
+    // 不支持的格式仍由 parseSettingsValue 拒绝，解码有损的值绝不交给调用方。
+    const settings = parseSettingsValue(value)
+    return content.validUtf8 ? { state: 'valid', settings } : { state: 'damaged' }
   } catch {
-    return 'unavailable'
+    return { state: 'unavailable' }
   }
 }
 
@@ -667,14 +687,14 @@ function settingsFileIdentity(filePath: string): string | null {
   }
 }
 
-function readPrimarySettings(filePath: string, identity: string | null): SettingsFileRead {
+function readPrimarySettings(filePath: string, identity: string | null, homeDirectory: string): SettingsFileRead {
   const key = path.resolve(filePath)
   const cached = identity === null ? undefined : settingsReadCache.get(key)
-  if (cached && cached.identity === identity) return structuredClone(cached.settings)
-  const settings = tryReadSettings(filePath)
-  if (typeof settings === 'object' && identity !== null) settingsReadCache.set(key, { identity, settings: structuredClone(settings) })
+  if (cached && cached.identity === identity) return { state: 'valid', settings: structuredClone(cached.settings) }
+  const result = tryReadSettings(filePath, homeDirectory)
+  if (result.state === 'valid' && identity !== null) settingsReadCache.set(key, { identity, settings: structuredClone(result.settings) })
   else settingsReadCache.delete(key)
-  return settings
+  return result
 }
 
 interface SettingsRecovery {
@@ -693,17 +713,17 @@ type SettingsRead = {
 function readSettingsRecord(filePath: string, homeDirectory: string): SettingsRead {
   // 在读之前记身份，避免把刚换进去的文件当成缓存或恢复时用过的那一份。
   const primaryIdentity = settingsFileIdentity(filePath)
-  const primary = readPrimarySettings(filePath, primaryIdentity)
-  if (typeof primary === 'object') return { source: 'primary', settings: primary }
+  const primary = readPrimarySettings(filePath, primaryIdentity, homeDirectory)
+  if (primary.state === 'valid') return { source: 'primary', settings: primary.settings }
   const backupIdentity = settingsFileIdentity(`${filePath}.bak`)
-  const backup = tryReadSettings(`${filePath}.bak`)
-  const settings = typeof backup === 'object' ? backup : defaultAppSettings(homeDirectory)
-  if (primary === 'missing' && backup === 'missing' && primaryIdentity === null && backupIdentity === null) {
+  const backup = tryReadSettings(`${filePath}.bak`, homeDirectory)
+  const settings = primary.settings ?? backup.settings ?? defaultAppSettings(homeDirectory)
+  if (primary.state === 'missing' && backup.state === 'missing' && primaryIdentity === null && backupIdentity === null) {
     return { source: 'new', settings }
   }
-  if (primary === 'malformed' && primaryIdentity !== null && backup !== 'unavailable'
-    && (backup === 'missing') === (backupIdentity === null)) {
-    return { source: 'damaged', settings, recovery: { primaryIdentity, backupIdentity, damagedBackup: backup === 'malformed' } }
+  if (primary.state === 'damaged' && primaryIdentity !== null && backup.state !== 'unavailable'
+    && (backup.state === 'missing') === (backupIdentity === null)) {
+    return { source: 'damaged', settings, recovery: { primaryIdentity, backupIdentity, damagedBackup: backup.state === 'damaged' } }
   }
   return { source: 'unavailable', settings }
 }
@@ -717,10 +737,13 @@ function runtimeSettings({ source, settings }: SettingsRead): AppSettings {
   return source === 'new' || source === 'primary' ? settings : { ...recoveredSettings(settings), settingsUnavailable: true }
 }
 
-function recoveredSettings(settings: AppSettings): AppSettings {
-  // 备份可能早于客户最后一次关闭上报。恢复时先关，客户重新打开后还要再看到说明。
-  const { problemReportingNoticeShown: _shown, ...preferences } = settings
-  return { ...preferences, crashReporting: false }
+function recoveredSettings(settings: AppSettings, update?: AppSettingsUpdate): AppSettings {
+  // 两套界面点开关都单独保存这一项。整份设置和混合更新可能带着旧值，不能据此重新开启。
+  // 即使是刚点的开关，问题自查也必须等这次恢复后重新告知。
+  const enabled = update?.crashReporting === true && Object.hasOwn(update, 'crashReporting')
+    && Object.keys(update).every(key => key === 'version' || key === 'crashReporting')
+  const { problemReportingNoticeShown: _shown, crashReporting: _old, ...preferences } = settings
+  return enabled ? preferences : { ...preferences, crashReporting: false }
 }
 
 function settingsForWrite(record: SettingsRead, update: AppSettingsUpdate, requireCurrent = false): AppSettings {
@@ -728,7 +751,7 @@ function settingsForWrite(record: SettingsRead, update: AppSettingsUpdate, requi
     throw new Error('无法读取当前设置，原文件已保留。请检查后重试。')
   }
   const merged = mergeAppSettings(record.settings, update)
-  return record.recovery ? recoveredSettings(merged) : merged
+  return record.recovery ? recoveredSettings(merged, update) : merged
 }
 
 // Problem reporting requires a valid primary record. Never infer consent
@@ -744,14 +767,17 @@ function problemPreferences(content: string | null) {
 
 export function readProblemReportingBatch(filePath: string, usageBatch: string): string | null {
   if (!isRecoveryUuid(usageBatch)) return null
-  const prefs = problemPreferences(readSafeUtf8FileSync(filePath, '应用设置文件', MAX_SETTINGS_BYTES))
+  const content = readSettingsContent(filePath)
+  if (!content?.validUtf8) return null
+  const prefs = problemPreferences(content.text)
   if (!prefs?.enabled) return null
   return prefs.batch ? usageBatch + ':' + prefs.batch : usageBatch
 }
 
 function primaryText(filePath: string): string | null {
   try {
-    return readSafeUtf8FileSync(filePath, '应用设置文件', MAX_SETTINGS_BYTES)
+    const content = readSettingsContent(filePath)
+    return content?.validUtf8 ? content.text : null
   } catch {
     return null
   }
@@ -794,6 +820,8 @@ function assertSettingsIdentity(target: string, expected: string | null): void {
   }
 }
 
+class UnavailableSettingsBackup extends Error {}
+
 async function performAtomicSettingsWrite(
   filePath: string,
   settings: AppSettings,
@@ -811,11 +839,35 @@ async function performAtomicSettingsWrite(
   const kept: Array<{ path: string; identity: string }> = []
 
   async function preserveDamaged(original: string): Promise<void> {
-    const target = `${filePath}.corrupt-${randomUUID()}.bak`
-    await copyBoundedFileExclusive(original, target, MAX_SETTINGS_BYTES, '损坏的应用设置')
-    const copyIdentity = settingsFileIdentity(target)
-    if (!copyIdentity) throw new Error('无法确认损坏设置的副本，原文件已保留。')
-    kept.push({ path: target, identity: copyIdentity })
+    const label = '损坏的应用设置'
+    const bytes = await readBoundedFile(original, MAX_SETTINGS_BYTES, label)
+    // The name only locates a candidate across retries and restarts. Compare
+    // the actual bytes, including invalid UTF-8. Leave one fallback slot for
+    // an interrupted copy without ever overwriting a conflicting file.
+    const id = createHash('sha256').update(original === filePath ? 'primary' : 'backup').update(bytes).digest('hex').slice(0, 32)
+    const invalidCopy = new Error('无法确认损坏设置的副本，原文件已保留。')
+    let available: string | undefined
+    for (const suffix of ['', '-1']) {
+      const target = `${filePath}.corrupt-${id}${suffix}.bak`
+      if (!assertSafeDataFile(target, label)) {
+        available ??= target
+        continue
+      }
+      const copyIdentity = settingsFileIdentity(target)
+      if (!copyIdentity) throw invalidCopy
+      if (!(await readBoundedFile(target, MAX_SETTINGS_BYTES, label)).equals(bytes)) continue
+      // A prior process may have stopped before fsync. An empty durable
+      // append checks the opened handle and flushes it without writing bytes.
+      await appendSafeUtf8File(target, '', label, { durable: true })
+      assertSettingsIdentity(target, copyIdentity)
+      kept.push({ path: target, identity: copyIdentity })
+      return
+    }
+    if (!available) throw invalidCopy
+    await copyBoundedFileExclusive(original, available, MAX_SETTINGS_BYTES, label)
+    const copyIdentity = settingsFileIdentity(available)
+    if (!copyIdentity || !(await readBoundedFile(available, MAX_SETTINGS_BYTES, label)).equals(bytes)) throw invalidCopy
+    kept.push({ path: available, identity: copyIdentity })
   }
   function assertUnchanged(): void {
     assertSettingsIdentity(filePath, identity)
@@ -827,9 +879,9 @@ async function performAtomicSettingsWrite(
 
     // A damaged primary must never replace the last known-good backup.
     assertUnchanged()
-    const primary = tryReadSettings(filePath)
-    if (primary === 'unavailable' || (primary === 'missing' && identity !== null)
-      || (primary === 'malformed') !== Boolean(recovery)) {
+    const primary = tryReadSettings(filePath, settings.workspace)
+    if (primary.state === 'unavailable' || (primary.state === 'missing' && identity !== null)
+      || (primary.state === 'damaged') !== Boolean(recovery)) {
       throw new Error('无法核对当前设置，原文件已保留。请重试。')
     }
     if (recovery) {
@@ -837,12 +889,17 @@ async function performAtomicSettingsWrite(
       // replacement. Never rotate a damaged primary into the recovery source.
       await preserveDamaged(filePath)
       if (recovery.damagedBackup) await preserveDamaged(backupPath)
-    } else if (typeof primary === 'object') {
+    } else if (primary.state === 'valid') {
       assertSafeDataFile(backupPath, '应用设置备份')
+      // 主文件正常时，平时读设置不用打开备份。轮换前仍要保护新版写过的备份。
+      const backupIdentity = settingsFileIdentity(backupPath)
+      if (tryReadSettings(backupPath, os.homedir()).state === 'unavailable') {
+        throw new UnavailableSettingsBackup('无法核对设置备份，原文件已保留。请检查后重试。')
+      }
       await fsPromises.copyFile(filePath, backupTemporaryPath, fs.constants.COPYFILE_EXCL)
       await renameWithTransientRetry(backupTemporaryPath, backupPath, () => {
         assertUnchanged()
-        assertSafeDataFile(backupPath, '应用设置备份')
+        assertSettingsIdentity(backupPath, backupIdentity)
       })
     }
 
@@ -1035,7 +1092,12 @@ export function normalizeAppSettings(
     const record = readSettingsRecord(filePath, homeDirectory)
     if (record.source === 'unavailable') return { settings: runtimeSettings(record), written: false }
     const settings = settingsForWrite(record, { version: 2 })
-    return { settings, written: await writeSettingsIfChanged(filePath, settings, {}, record.recovery) }
+    try {
+      return { settings, written: await writeSettingsIfChanged(filePath, settings, {}, record.recovery) }
+    } catch (error) {
+      if (error instanceof UnavailableSettingsBackup) return { settings, written: false }
+      throw error
+    }
   })
 }
 

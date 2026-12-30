@@ -313,6 +313,17 @@ describe('legacy chat and video history vault', () => {
     expect(JSON.stringify(entries)).not.toMatch(/[<>]|sk-|leak|private|hello123|abcdefghij|hidden-field|file:/)
   })
 
+  it('keeps ordinary slashes and brackets in a title so an old chat can be found by its own name', async () => {
+    const titles = ['甲新年/春节安排', '图/文/视频三类资料', '3/4 进度 <重要>', '周报（1）/ 二月', 'A/B 测试']
+    const hidden = ['/Users/private/a', '看 ~/private/a', 'C:\\\\private\\\\a', '放在/Users/private/a', '\\\\\\\\server\\\\private', '../private/a']
+    for (const [i, title] of [...titles, ...hidden].entries()) write(chatDirectory(), 'c-c' + i + '.json', conversation('c' + i, scope, title))
+    index([...titles, ...hidden].map((_, i) => 'c' + i))
+    const listed = (await inspectVaultConversations(context())).map((entry) => entry.title)
+    expect(listed).toHaveLength(titles.length + hidden.length)
+    for (const title of titles) expect(listed).toContain(title)
+    expect(listed.filter((title) => title === '历史对话')).toHaveLength(hidden.length)
+  })
+
   it('rejects hard links, oversized files and non-files without changing originals', async () => {
     index(['link', 'large', 'dir'])
     const target = write(root, 'outside.json', conversation('link', scope, '外部数据'))

@@ -180,7 +180,7 @@ describe('DeepSeek desktop on Windows', () => {
   it('blocks a reparse point or hard link without handing any path to PowerShell', async () => {
     const f = fixture()
     f.checkFile.mockImplementation(() => { throw new Error('unsafe file ' + uninstaller) })
-    await expect(uninstallDeepSeekWindows(executable, f.options)).rejects.toThrow(/^DeepSeek 桌面版的程序不存在或已变化/)
+    await expect(uninstallDeepSeekWindows(executable, f.options)).rejects.toThrow(/^DeepSeek 桌面端的程序不存在或已变化/)
     expect(f.execute).not.toHaveBeenCalled()
     expect(f.beforeChange).not.toHaveBeenCalled()
   })
@@ -235,7 +235,7 @@ describe('DeepSeek desktop on Windows', () => {
       if (spec.executable === installer) throw new Error('spawn ' + installer)
       return run(spec, options)
     })
-    await expect(installDeepSeekWindows(installer, f.options)).rejects.toThrow(/^DeepSeek 桌面版安装未完成/)
+    await expect(installDeepSeekWindows(installer, f.options)).rejects.toThrow(/^DeepSeek 桌面端安装未完成/)
     expect(f.execute).toHaveBeenCalledTimes(2)
   })
 })

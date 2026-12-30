@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SafeStorageLike } from '../account-session-store'
 import { createAutomationStore, pruneRuns, type AutomationState, type StoredRun, type StoredTask } from './store'
 
@@ -42,7 +42,48 @@ function readFolder(): readonly (readonly [string, string])[] {
   return fs.readdirSync(folder).sort().map((name) => [name, fs.readFileSync(path.join(folder, name), 'utf8')])
 }
 
+async function failMainReplacement(store: ReturnType<typeof createAutomationStore>): Promise<void> {
+  const rename = fs.promises.rename
+  const spy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+    if (to === findFile()) throw new Error('out of space')
+    await rename(from, to)
+  })
+  try {
+    await expect(store.write(owner, { tasks: [], runs: [] })).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
+    expect(spy.mock.calls.some(([, target]) => target === findFile())).toBe(true)
+  } finally {
+    spy.mockRestore()
+  }
+}
+
 describe('automation store', () => {
+  it('round-trips quota failures while keeping the old failure enum readable', async () => {
+    const storage = createStorage()
+    const store = createAutomationStore({ userDataPath, storage })
+    const runs = (['chat-allowance-limit', 'subscription-limit', 'other', 'insufficient-balance'] as const)
+      .map((failureReason) => createRun({ runId: failureReason, status: 'failed', failureReason }))
+    await store.write(owner, { tasks: [task], runs })
+    const saved = JSON.parse(storage.decryptString(Buffer.from(fs.readFileSync(findFile(), 'utf8'), 'base64')))
+    expect(saved.runs).toMatchObject([
+      { failureReason: 'other' }, { failureReason: 'other' }, { failureReason: 'other' }, { failureReason: 'insufficient-balance' },
+    ])
+    expect((await createAutomationStore({ userDataPath, storage }).read(owner)).runs).toEqual(runs)
+  })
+
+  it('ignores unknown quota details and never overrides a different failure on disk', async () => {
+    const storage = createStorage()
+    const store = createAutomationStore({ userDataPath, storage })
+    const other = createRun({ status: 'failed', failureReason: 'other' })
+    const network = createRun({ runId: 'n', status: 'failed', failureReason: 'network' })
+    const runs = [{ ...other, quotaFailureReason: '上游返回的原文' }, { ...network, quotaFailureReason: 'subscription-limit' }]
+    fs.mkdirSync(path.dirname(findFile()), { recursive: true })
+    fs.writeFileSync(findFile(), storage.encryptString(JSON.stringify({ version: 1, ...owner, tasks: [task], runs })).toString('base64'))
+    const state = await store.read(owner)
+    expect(state.runs).toEqual([other, network])
+    await store.write(owner, state)
+    expect(storage.decryptString(Buffer.from(fs.readFileSync(findFile(), 'utf8'), 'base64'))).not.toContain('quotaFailureReason')
+  })
+
   it('reads back a run blocked by an open Codex conversation', async () => {
     const store = createAutomationStore({ userDataPath, storage: createStorage() })
     const run = createRun({ status: 'failed', failureReason: 'conversation-in-use', conversationId: 'c1', hasProgress: true })
@@ -180,6 +221,118 @@ describe('automation store', () => {
     const locked = { ...storage, decryptString: () => { throw new Error('locked') } }
     await expect(createAutomationStore({ userDataPath, storage: locked }).read(owner)).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
     expect(await createAutomationStore({ userDataPath, storage }).read(owner)).toEqual({ tasks: [task], runs: [] })
+  })
+
+  it('preserves both unreadable saves from a different system login and all earlier backups byte for byte', async () => {
+    const storage = createStorage()
+    const file = findFile()
+    const old = createAutomationStore({ userDataPath, storage })
+    await old.write(owner, { tasks: [task], runs: [] })
+    await old.write(owner, { tasks: [task], runs: [createRun()] })
+    const previous = fs.readFileSync(`${file}.previous`)
+    const current = fs.readFileSync(file)
+    const archived = Buffer.from([0xff, 0x00, 0xfe])
+    fs.writeFileSync(`${file}.damaged`, archived)
+    const before = readFolder()
+    // 这个系统账号能存取自己的内容，却打不开旧账号的文件。
+    const other = {
+      ...storage,
+      encryptString: (text: string) => Buffer.from(`other:${text}`),
+      decryptString: (bytes: Buffer) => {
+        if (!bytes.toString().startsWith('other:')) throw new Error('another system login')
+        return bytes.toString().slice('other:'.length)
+      },
+    }
+    const store = createAutomationStore({ userDataPath, storage: other })
+    await expect(store.read(owner)).rejects.toMatchObject({ code: 'STORAGE_DAMAGED' })
+    expect(readFolder()).toEqual(before)
+    await store.write(owner, { tasks: [], runs: [] })
+    await store.refreshPrevious(owner)
+    expect(fs.readFileSync(`${file}.damaged`)).toEqual(current)
+    const backups = fs.readdirSync(path.dirname(file))
+      .filter((name) => name.includes('.damaged')).map((name) => fs.readFileSync(path.join(path.dirname(file), name)))
+    expect(backups).toEqual(expect.arrayContaining([current, previous, archived]))
+    fs.writeFileSync(file, 'broken again')
+    expect(await store.read(owner)).toEqual({ tasks: [], runs: [], restored: true })
+    await store.write(owner, { tasks: [], runs: [] })
+    expect(fs.readFileSync(`${file}.damaged`, 'utf8')).toBe('broken again')
+    const after = fs.readdirSync(path.dirname(file)).map((name) => fs.readFileSync(path.join(path.dirname(file), name)))
+    expect(after).toEqual(expect.arrayContaining([current, previous, archived]))
+  })
+
+  it('keeps the original at its own location if the replacement fails after saving the backup', async () => {
+    const storage = createStorage()
+    const file = findFile()
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, 'broken')
+    const store = createAutomationStore({ userDataPath, storage })
+    await expect(store.read(owner)).rejects.toMatchObject({ code: 'STORAGE_DAMAGED' })
+    await failMainReplacement(store)
+    await expect(createAutomationStore({ userDataPath, storage }).read(owner)).rejects.toMatchObject({ code: 'STORAGE_DAMAGED' })
+    expect(fs.readFileSync(file, 'utf8')).toBe('broken')
+    await store.write(owner, { tasks: [], runs: [] })
+    expect(await store.read(owner)).toEqual({ tasks: [], runs: [] })
+  })
+
+  it('keeps each damaged copy just once if the disk fills up during a reset and the customer retries', async () => {
+    const file = findFile()
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, 'broken')
+    fs.writeFileSync(`${file}.previous`, 'broken previous')
+    fs.writeFileSync(`${file}.damaged`, 'older')
+    const store = createAutomationStore({ userDataPath, storage: createStorage() })
+    await expect(store.read(owner)).rejects.toMatchObject({ code: 'STORAGE_DAMAGED' })
+    // 历史备份不安全时，主、副档及历史备份都不能改。
+    fs.linkSync(`${file}.damaged`, `${file}.second`)
+    const linked = readFolder()
+    await expect(store.write(owner, { tasks: [], runs: [] })).rejects.toMatchObject({ code: 'STORAGE_FAILED' })
+    expect(readFolder()).toEqual(linked)
+    fs.rmSync(`${file}.second`)
+    await failMainReplacement(store)
+    expect(fs.readFileSync(file, 'utf8')).toBe('broken')
+    expect(fs.readFileSync(`${file}.previous`, 'utf8')).toBe('broken previous')
+    await expect(store.read(owner)).rejects.toMatchObject({ code: 'STORAGE_DAMAGED' })
+    await store.write(owner, { tasks: [], runs: [] })
+    expect(readFolder().filter(([name]) => name.includes('.damaged')).map(([, bytes]) => bytes).sort())
+      .toEqual(['broken', 'broken previous', 'older'])
+  })
+
+  it('does not restore previously cached tasks after the files were lost or both became unreadable', async () => {
+    for (const missing of [true, false]) {
+      const store = createAutomationStore({ userDataPath, storage: createStorage() })
+      await store.read(owner)
+      await store.write(owner, { tasks: [task], runs: [] })
+      for (const file of [findFile(), `${findFile()}.previous`]) {
+        if (missing) fs.rmSync(file, { force: true })
+        else fs.writeFileSync(file, 'broken')
+      }
+      if (missing) expect(await store.read(owner)).toEqual({ tasks: [], runs: [] })
+      else await expect(store.read(owner)).rejects.toMatchObject({ code: 'STORAGE_DAMAGED' })
+      await store.write(owner, { tasks: [], runs: [] })
+      fs.rmSync(findFile())
+      expect((await store.read(owner)).tasks).toEqual([])
+    }
+  })
+
+  it('leaves newer files untouched even if a damaged read or a successful read preceded their arrival', async () => {
+    const storage = createStorage()
+    const file = findFile()
+    const newer = storage.encryptString(JSON.stringify({ version: 2, ...owner })).toString('base64')
+    const store = createAutomationStore({ userDataPath, storage })
+    await store.write(owner, { tasks: [task], runs: [] })
+    fs.writeFileSync(`${file}.previous`, newer)
+    const before = readFolder()
+    await expect(store.read(owner)).rejects.toMatchObject({ code: 'STORAGE_NEWER' })
+    await expect(store.refreshPrevious(owner)).rejects.toThrow()
+    await expect(store.write(owner, { tasks: [], runs: [] })).rejects.toThrow()
+    expect(readFolder()).toEqual(before)
+    fs.writeFileSync(`${file}.previous`, 'broken')
+    fs.writeFileSync(file, 'broken again')
+    await expect(store.read(owner)).rejects.toMatchObject({ code: 'STORAGE_DAMAGED' })
+    fs.writeFileSync(file, newer)
+    const replaced = readFolder()
+    await expect(store.write(owner, { tasks: [], runs: [] })).rejects.toThrow()
+    expect(readFolder()).toEqual(replaced)
   })
 
   it('never falls back to plain text', async () => {

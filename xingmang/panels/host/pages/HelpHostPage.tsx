@@ -125,11 +125,39 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
 
   useEffect(() => {
     let current = true
-    setServices(loading)
-    void diagnostics.getServiceStatus().then((result) => {
-      if (current) setServices(result.ok ? { status: 'ready', data: presentServices(result.data, new Date()) } : { status: 'failed' })
-    }).catch(() => { if (current) setServices({ status: 'failed' }) })
-    return () => { current = false }
+    let reading = false
+    let recovered = false
+    let retryIfFailed = false
+    async function read() {
+      reading = true
+      setServices(loading)
+      const result = await readResult(() => diagnostics.getServiceStatus())
+      if (!current) return
+      reading = false
+      // 主进程会复用还没结束的查询。断网那次晚回来时，等它失败才补读。
+      const retry = retryIfFailed && !result.ok
+      retryIfFailed = false
+      if (retry) return void read()
+      setServices(result.ok ? { status: 'ready', data: presentServices(result.data, new Date()) } : { status: 'failed' })
+    }
+    function offline() {
+      recovered = false
+      retryIfFailed = false
+    }
+    function online() {
+      if (recovered) return
+      recovered = true
+      if (reading) retryIfFailed = true
+      else void read()
+    }
+    window.addEventListener('offline', offline)
+    window.addEventListener('online', online)
+    void read()
+    return () => {
+      current = false
+      window.removeEventListener('offline', offline)
+      window.removeEventListener('online', online)
+    }
   }, [diagnostics, servicesAttempt])
 
   // 从消息里点进来的直接看检测结果；这一页本来就开着时也要换过去。
@@ -185,6 +213,10 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
 
   function openLogs() {
     open({ id: 'logs' })
+  }
+
+  function openPolicy(link: 'terms' | 'privacy') {
+    void openWebsite(link, () => diagnostics.openLink({ link }), (text) => showToast({ text }), '网页未能打开，请重试')
   }
 
   const summary = summarizeCheck(check)
@@ -266,8 +298,8 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
         onContactSupport={openSupport}
         onOpenSupportInBrowser={() => runHostAction(diagnostics.openLink({ link: 'support' }))}
         onOpenLogs={openLogs}
-        onOpenTerms={() => void openWebsite('terms', () => diagnostics.openLink({ link: 'terms' }))}
-        onOpenPrivacy={() => void openWebsite('privacy', () => diagnostics.openLink({ link: 'privacy' }))}
+        onOpenTerms={() => openPolicy('terms')}
+        onOpenPrivacy={() => openPolicy('privacy')}
         onNotify={showToast}
       />
     )

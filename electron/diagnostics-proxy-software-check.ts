@@ -100,7 +100,7 @@ export const proxySoftwareSummaries = {
 } as const
 
 // 从星芒打开的命令行工具和 Codex 桌面端会直接连（relay-no-proxy.ts、codex-relay-dotenv.ts）；Claude 桌面端只认系统代理。
-const bypassed = '星芒以及从星芒打开的 Codex 和命令行工具将自动改为直接连接'
+const bypassed = '星芒以及从星芒打开的 Codex 桌面端和命令行工具将自动改为直接连接'
 
 /** 「打开系统代理设置」只有 Windows、Mac 有（proxy-bypass.ts 的 networkSettingsTarget），同首页断网横条那一颗。 */
 function proxySettingsButton(platform: NodeJS.Platform): boolean {

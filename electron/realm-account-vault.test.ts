@@ -82,6 +82,53 @@ describe('realm account contracts and encrypted vault', () => {
     assert.equal((await example.vault.get(account()))?.credential.kind, 'new-api')
     assert.ok(!Buffer.from(example.content()!, 'base64').includes(Buffer.from('private-7')))
   })
+  it('reads a pre-marker vault and commits each schedule skip only with its own login', async () => {
+    const example = storageFixture()
+    const current = account()
+    const other = account('api-account')
+    const old = { version: 2, activeId: realmOwnerKey(current), accounts: [other, current], legacyMigrated: true }
+    const backup = Buffer.from(example.storage.encryptString(JSON.stringify(old))).toString('base64')
+    example.corrupt(backup)
+    assert.deepEqual(await example.vault.active(), current)
+    assert.equal(await example.vault.activate(current), undefined)
+    await example.vault.expireSession(other, 'keep')
+    await example.vault.expireSession(other, 'keep')
+    assert.deepEqual(await example.vault.active(), current)
+    assert.deepEqual(await example.vault.get(other), other)
+    await example.vault.expireSession(current, 'remove')
+    assert.equal(await example.vault.active(), null)
+    assert.equal(await example.vault.get(current), null)
+    const reopened = createRealmAccountVault(example.storage)
+    assert.equal(await reopened.activate(account('xm-account', '8')), undefined)
+    const before = example.content()
+    example.setFail(true)
+    await assert.rejects(reopened.activate(other), hasCode('STORAGE'))
+    assert.equal(example.content(), before)
+    example.setFail(false)
+    assert.equal(await reopened.activate(other), 'skip-catch-up')
+    assert.equal(await reopened.activate(other), undefined)
+    assert.equal(await reopened.activate(current), 'skip-catch-up')
+    await reopened.signOut()
+    assert.equal(await reopened.activate(current), undefined)
+    example.corrupt(backup)
+    assert.deepEqual(await reopened.active(), current)
+    assert.equal(await reopened.activate(other), undefined)
+  })
+
+  it('never overwrites a vault containing malformed schedule scopes', async () => {
+    const scope = realmStorageScope(account())
+    for (const expiredScheduleScopes of [null, scope, [7], [scope, scope], [scope.slice(1)], ['z'.repeat(64)]]) {
+      const example = storageFixture()
+      const data = { version: 2, accounts: [account()], activeId: null, expiredScheduleScopes }
+      const original = Buffer.from(example.storage.encryptString(JSON.stringify(data))).toString('base64')
+      example.corrupt(original)
+      await assert.rejects(example.vault.activate(account()), hasCode('STORAGE'))
+      await assert.rejects(example.vault.recoverUnreadable(), hasCode('STORAGE'))
+      assert.equal(example.content(), original)
+      assert.equal(example.writes(), 0)
+    }
+  })
+
   it('captures credential input before enqueueing', async () => {
     const example = storageFixture()
     const cookies = ['session=original']

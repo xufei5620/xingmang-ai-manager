@@ -103,6 +103,60 @@ export default function register({ check, open, visit }) {
     }))
   }
 
+  for (const method of ['password', 'two-factor code', 'backup code']) {
+    check(`adding an account blocks both return paths during a pending ${method} login and restores them after failure`, (shared) => withLoginHost(shared, { accountKind: 'xingmang', signedOut: false }, async (page) => {
+      await page.evaluate((method) => {
+        const account = window.xingmangUi.account
+        window.cancelCount = 0
+        account.cancelTwoFactorLogin = async () => {
+          window.cancelCount++
+          return { ok: true, data: {} }
+        }
+        const pending = () => new Promise((resolve) => {
+          window.failLogin = () => resolve({ ok: false, error: { code: 'NETWORK_ERROR', customerMessage: '模拟登录超时', retryable: true } })
+        })
+        account.login = method === 'password' ? pending : async () => ({ ok: true, data: { status: 'two-factor-required' } })
+        account.submitTwoFactorCode = pending
+      }, method)
+      await page.getByRole('button', { name: /示例/ }).first().click()
+      await page.getByTitle('切换账号').click()
+      await page.getByRole('menuitem', { name: '添加账号' }).click()
+      const original = page.locator('.login-return')
+      const back = page.locator('.login-back')
+      assert.equal(await original.isEnabled(), true)
+      await page.locator('[data-login-field="u"]').fill('second@example.test')
+      await page.locator('[data-login-field="pwd"]').fill('fixture-password')
+      await page.locator('.login-submit').click()
+      if (method === 'two-factor code') await page.getByLabel('6 位验证码').fill('123456')
+      if (method === 'backup code') {
+        await page.getByRole('button', { name: '使用备用码' }).click()
+        await page.locator('[data-login-field="bk"]').fill('fixture-code')
+        await page.locator('.login-submit').click()
+      }
+      await page.waitForFunction(() => !!window.failLogin)
+      const returns = method === 'password' ? [original] : [back, original]
+      for (const button of returns) {
+        assert.equal(await button.isDisabled(), true)
+        await button.evaluate((element) => element.click())
+      }
+      assert.equal(await page.evaluate(() => window.cancelCount), 0)
+      await page.evaluate(() => window.failLogin())
+      await page.getByText('模拟登录超时', { exact: false }).first().waitFor()
+      for (const button of returns) assert.equal(await button.isEnabled(), true)
+      if (method === 'backup code') {
+        await back.click()
+        await page.getByLabel('6 位验证码').waitFor()
+      }
+      if (method !== 'password') {
+        await back.click()
+        await page.locator('[data-login-field="pwd"]').waitFor()
+        assert.equal(await page.evaluate(() => window.cancelCount), 1)
+      }
+      await original.click()
+      await page.locator('.xm-sidebar').waitFor()
+    }))
+  }
+
   check('login screens adapt cleanly across 960x560, 1100x700, 1920x1080 and dark theme without overflow or overlap', async (page) => {
     const viewports = [
       { width: 960, height: 560 },

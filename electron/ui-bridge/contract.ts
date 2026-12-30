@@ -5,6 +5,7 @@ import type { BillingDomainService } from './core/billing-contract'
 import type { ChatBridgeService } from './core/chat-contract'
 import type { UiPlatformId, UiResult, UiUnsubscribe } from './core/common'
 import type { UiDomainAccess } from './domains/types'
+import type { UiScaleShortcut } from '../ipc-contract'
 
 export type * from './core/common'
 export type * from './core/account-contract'
@@ -40,6 +41,7 @@ export type UiWindowEvent =
       /** 托盘和菜单沿用原来的请求。系统通知只投递一次，遇到确认框要等。 */
       readonly source?: 'notification'
     }
+  | { readonly type: 'scale-requested'; readonly shortcut: UiScaleShortcut }
   | { readonly type: 'notification-account-mismatch' }
 
 export interface UiWindowActivity {

@@ -73,6 +73,7 @@ function LiveGroupChat({ store, openFeatures, showToast, navigate }: Pick<HostPa
       onFollowUpDraftChange={store.changeFollowUp}
       onFollowUp={(groupId, input) => void store.followUp(groupId, input)}
       onResume={(groupId, providerId) => void store.resume(groupId, providerId)}
+      onRecharge={openFeatures.has('recharge') ? () => navigate('recharge') : undefined}
       onStop={(groupId, providerId) => void store.stop(groupId, providerId)}
       onRespond={(groupId, providerId, response) => void store.respond(groupId, providerId, response)}
       onSelectVersion={(groupId, version) => void store.selectVersion(groupId, version)}

@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import os from 'node:os'
 import path from 'node:path'
 import { app, dialog, session, type BrowserWindow, type OpenDialogOptions } from 'electron'
 import type { AiMediaLibraryEntry } from '../../ai-media-asset-service'
@@ -6,13 +7,15 @@ import { assetThumbnailUrl } from '../../asset-thumbnail'
 import type { ByteRange } from '../../byte-range'
 import type { UiResult } from '../../ui-bridge/core/common'
 import type { RecentWork, WorksDomainEvent, WorksDomainService, WorksErrorCode } from '../../ui-bridge/core/works-contract'
+import { recoveredFailureState } from '../../vault-recovered'
 import { cleanWorkTitle, collectWorkFile, collectWorkFolder, readPageTitle, usesOnlineContent, WorkPackageRejected } from '../../work-package'
 import { buildWorkStorageKey, clearWorkStorage, deleteWorkStorage } from '../../work-storage'
 import { openWorkView, type WorkContent, type WorkView, type WorkViewOptions } from '../../work-view'
 import type { UiAccountTicket, UiDomainEnvironment, UiDomainRuntime } from './types'
+import { createWorksHistory, type HistorySources } from './works-history'
 import { createWorksStore, listWorksAccounts, type SavedWork, type WorksAccount, type WorksStore } from './works-store'
 
-export interface WorksDependencies {
+export interface WorksDependencies extends HistorySources {
   listLibrary(userId: number, limit: number): Promise<readonly AiMediaLibraryEntry[]>
   readMedia(userId: number, kind: 'image' | 'video', assetId: string, select: (totalBytes: number) => ByteRange | null): Promise<{ readonly bytes: Buffer; readonly totalBytes: number; readonly mimeType: string }>
   store(account: WorksAccount): WorksStore
@@ -25,6 +28,12 @@ export interface WorksDependencies {
   openView(options: WorkViewOptions): WorkView
 }
 
+const historyFailures = {
+  offline: '素材文件夹的硬盘没有接上，接好后再打开',
+  missing: '找不到原文件，可能移走或删除了',
+  damaged: '这一件现在读不出来，请重新读取',
+}
+
 const maximumWorks = 60
 const recentLimit = 30
 
@@ -34,6 +43,9 @@ function failure(code: WorksErrorCode, customerMessage: string, retryable = fals
 
 function createDependencies(environment: UiDomainEnvironment): WorksDependencies {
   return {
+    legacyOutputRoot: () => environment.currentBusiness().aiOutputPlacement.root,
+    legacyHome: app.isPackaged ? os.homedir() : undefined,
+    captureRecovery: () => environment.currentBusiness().recovery.capture(),
     listLibrary: async (userId, limit) => (await environment.currentBusiness().mediaAssets.listOwnedLibrary(userId, { limit })).items,
     async readMedia(userId, kind, assetId, select) {
       const business = environment.currentBusiness()
@@ -86,6 +98,7 @@ interface OpenedWork {
   account: UiAccountTicket
   view: WorkView | null
   place: WorkViewOptions['place']
+  saveHistory?: () => Promise<boolean>
   /** 网页已经打开了，里面可能有客户填了一半的内容。 */
   page?: { state: 'open' | 'expired' | 'resuming'; readonly wantsInternet: boolean }
 }
@@ -99,6 +112,7 @@ export function createWorksRuntime(
   dependencies: WorksDependencies = createDependencies(environment),
 ): UiDomainRuntime<WorksDomainService> {
   const { runtimeLog } = environment
+  const history = createWorksHistory(environment, dependencies)
   const listeners = new Set<(event: WorksDomainEvent) => void>()
   let opened: OpenedWork | null = null
   let choosing = false
@@ -218,20 +232,28 @@ export function createWorksRuntime(
     }
   }
 
-  async function show(work: SavedWork, mine: OpenedWork): Promise<void> {
+  async function show(mine: OpenedWork, work?: SavedWork): Promise<void> {
     const isMine = () => opened === mine && attached(mine)
     const fail = (reason: unknown, message: string) => {
       runtimeLog.log('warn', 'main', 'works.open-failed', message, { reason: reason instanceof Error ? reason.message : String(reason) })
       if (opened !== mine) return
       opened = null
       // 正在换账号时说了界面也收不到，换完它会来问还在不在。
-      if (attached(mine)) emit({ type: 'view', workId: work.id, state: 'failed', message, sessionRevision: mine.account.lease.sessionRevision })
+      if (attached(mine)) emit({ type: 'view', workId: mine.workId, state: 'failed', message, sessionRevision: mine.account.lease.sessionRevision })
     }
     let content: WorkContent
+    let saveHistory: (() => Promise<boolean>) | undefined
     try {
-      content = await loadContent(mine.account, work)
+      if (work) {
+        content = await loadContent(mine.account, work)
+      } else {
+        const media = await history.open(mine.workId, isMine)
+        content = media.content
+        saveHistory = media.save
+      }
     } catch (error) {
-      fail(error, '这个作品的文件找不到了')
+      if (work) fail(error, '这个作品的文件找不到了')
+      else fail('history', historyFailures[recoveredFailureState(error)])
       return
     }
     if (!isMine()) return
@@ -245,12 +267,13 @@ export function createWorksRuntime(
         place: mine.place,
         onOpen: () => {
           if (!isMine()) return
-          if (work.kind === 'web') mine.page = { state: 'open', wantsInternet }
+          if (content.kind === 'web') mine.page = { state: 'open', wantsInternet }
+          if (saveHistory) mine.saveHistory = saveHistory
           reportOpen(mine)
         },
         onFailed: (reason) => fail(reason, '作品没有打开，请重新打开'),
         onStorageFull: () => fail('storage full', '这个作品存的内容太多，已关闭。填写的内容还在'),
-        onShortcut: (shortcut) => { if (isMine()) emit({ type: 'shortcut', workId: work.id, shortcut, sessionRevision: mine.account.lease.sessionRevision }) },
+        onShortcut: (shortcut) => { if (isMine()) emit({ type: 'shortcut', workId: mine.workId, shortcut, sessionRevision: mine.account.lease.sessionRevision }) },
       })
     } catch (error) {
       fail(error, '作品没有打开，请重新打开')
@@ -283,6 +306,32 @@ export function createWorksRuntime(
             recent: (library ?? []).map(toRecent).filter(({ id }) => !saved.some((work) => work.id === id)),
             recentUnavailable: library === null,
           },
+        }
+      },
+      async listHistory(input) {
+        try {
+          return { ok: true, data: await history.list(input) }
+        } catch {
+          return failure('FAILED', '以前的内容暂时读不到，请重新读取', true)
+        }
+      },
+      async readHistory({ id }) {
+        try {
+          return { ok: true, data: { text: await history.read(id) } }
+        } catch {
+          return failure('NOT_FOUND', '这一件现在读不出来，请重新读取', true)
+        }
+      },
+      async saveHistory({ id }) {
+        if (choosing) return failure('BUSY', '请先在打开的窗口里选好')
+        if (!opened?.saveHistory || opened.workId !== id || !attached(opened)) return failure('NOT_FOUND', '请重新打开图片或视频')
+        choosing = true
+        try {
+          return { ok: true, data: { saved: await opened.saveHistory() } }
+        } catch {
+          return failure('FAILED', '没有另存成功，请换一个新文件名或位置再试', true)
+        } finally {
+          choosing = false
         }
       },
       async addWork({ workId }) {
@@ -370,6 +419,10 @@ export function createWorksRuntime(
         closeView()
         const mine: OpenedWork = { workId, account, view: null, place: { bounds, visible } }
         opened = mine
+        if (workId.startsWith('history-')) {
+          void show(mine)
+          return { ok: true, data: { opening: true } }
+        }
         let work: SavedWork | undefined
         try {
           work = (await dependencies.store(account.lease).read()).works.find(({ id }) => id === workId)
@@ -380,7 +433,7 @@ export function createWorksRuntime(
           if (opened === mine) opened = null
           return failure('NOT_FOUND', '这个作品已经不在了')
         }
-        void show(work, mine)
+        void show(mine, work)
         return { ok: true, data: { opening: true } }
       },
       async placeWork(place) {
@@ -391,7 +444,8 @@ export function createWorksRuntime(
       },
       async captureWork() {
         const mine = opened
-        if (!mine?.view || !attached(mine)) return { ok: true, data: { picture: null } }
+        // 历史媒体只在隔离视图中显示，不把画面送回主窗口。
+        if (!mine?.view || mine.workId.startsWith('history-') || !attached(mine)) return { ok: true, data: { picture: null } }
         const account = mine.account
         const picture = await mine.view.capture()
         // 就算同一个人已经接回原网页，过期以前截的那一张也不要。
@@ -407,8 +461,12 @@ export function createWorksRuntime(
         return () => listeners.delete(listener)
       },
     },
-    quiesce: hideOrClose,
+    quiesce() {
+      history.reset()
+      hideOrClose()
+    },
     accountChanged({ userChanged, lease }) {
+      history.reset()
       if (!userChanged || !opened) return
       if (opened.page?.state === 'expired') {
         if (!lease) return
@@ -420,8 +478,12 @@ export function createWorksRuntime(
       closeView()
     },
     transitionSettled: applyPlace,
-    rendererReleased: closeView,
+    rendererReleased() {
+      history.reset()
+      closeView()
+    },
     dispose() {
+      history.reset()
       unsubscribeExpiry?.()
       closeView()
       listeners.clear()

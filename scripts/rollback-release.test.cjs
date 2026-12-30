@@ -12,6 +12,7 @@ const { RollbackInputError, checkMacArchive, inspectBackup, macMode, manifestVer
 const { SITE_SIGNATURE_FIELD, signManifestText, verifyManifestText } = require('./update-manifest-signature.cjs')
 const { developerIdArtifactNames, releaseArtifactNames } = require('./macos-artifact-names.cjs')
 const { SIGNATURE_FIELD } = require('./service-status-signature.cjs')
+const { macosMinimumVersions } = require('./update-release-utils.cjs')
 
 const root = path.resolve(__dirname, '..')
 
@@ -380,7 +381,7 @@ function manifestFixture(version, name, site, directory, identity) {
     return { url, sha512: createHash('sha512').update(bytes).digest('base64'), size: bytes.length }
   })
   return YAML.stringify({
-    version, ...(mac ? { minimumSystemVersion: '22.0.0' } : {}),
+    version, ...(mac ? { minimumSystemVersion: macosMinimumVersions(version).darwin } : {}),
     ...(identity ? { xingmangDeveloperIdSha1: identity } : {}), files,
     path: files[0].url, sha512: files[0].sha512, releaseDate: '2026-09-23T00:00:00.000Z',
   })

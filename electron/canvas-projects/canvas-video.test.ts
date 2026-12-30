@@ -216,6 +216,28 @@ describe('canvas video', () => {
     expect(f.sent).toHaveLength(1)
   })
 
+  it.each([
+    ['submission', { code: 'content_policy_violation' }],
+    ['submission', { message: 'prompt rejected by moderation' }],
+    ['polling', { code: 'moderation_blocked', message: 'untrusted diagnostic' }],
+    ['polling', { message: '内容审核未通过' }],
+  ] as const)('keeps a video moderation refusal during %s after reopening (%j)', async (when, error) => {
+    const f = await videoFixture()
+    if (when === 'submission') f.answers.submit = () => relayAnswer({ error }, 400)
+    else f.answers.poll = () => relayAnswer({ id: task, status: 'failed', error })
+    const opened = f.open()
+    dataOf(await opened.service.generateVideo(f.input()))
+    await f.idle(opened.host)
+    expect(statuses(opened.events).at(-1)).toBe('rejected')
+    for (const page of [opened, f.open()]) {
+      const [output] = await listed(page)
+      expect(output).toMatchObject({ status: 'rejected', charge: 'unknown' })
+      expect(output.customerMessage).not.toMatch(/untrusted|moderation|content_policy/)
+    }
+    expect(f.asked.downloads).toBe(0)
+    expect(f.sent).toHaveLength(1)
+  })
+
   it('takes the servers word that a clip failed, without calling it free', async () => {
     const f = await videoFixture()
     f.answers.poll = () => relayAnswer({ id: task, status: 'failed', error: { message: 'upstream exploded' } })

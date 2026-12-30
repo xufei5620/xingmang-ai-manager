@@ -61,8 +61,8 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-function failure(code: AccountErrorCode = 'NETWORK_ERROR', retryable = true) {
-  return { ok: false, error: { code, retryable, customerMessage: '读取失败' } } as const
+function failure(code: AccountErrorCode = 'NETWORK_ERROR', retryable = true, customerMessage = '读取失败') {
+  return { ok: false, error: { code, retryable, customerMessage } } as const
 }
 
 function fixture() {
@@ -130,6 +130,30 @@ describe('account settings on reconnect', () => {
     expect(page.getSession).toHaveBeenCalledOnce()
     expect(page.getRememberedLogin).toHaveBeenCalledOnce()
     expect(page.listLoginDevices).toHaveBeenCalledOnce()
+    expect(page.write).not.toHaveBeenCalled()
+  })
+
+  it('keeps the profile and replaces only the device error when a retry fails', async () => {
+    const page = fixture()
+    const first = '网络连接中断，请检查网络后重试。'
+    const second = '连接超时，请稍后重试。'
+    page.listLoginDevices.mockResolvedValueOnce(failure('NETWORK_ERROR', true, first)).mockResolvedValueOnce(failure('NETWORK_ERROR', true, second))
+    await page.settled()
+    const failed = await page.settled()
+    expect(failed).toContain('客户甲')
+    expect(failed).toContain(first)
+    page.online()
+    const retried = await page.settled()
+    expect(retried).toContain('客户甲')
+    expect(retried).toContain(second)
+    expect(retried).not.toContain(first)
+    expect(retried).not.toContain('本机')
+    page.online()
+    const recovered = await page.settled()
+    expect(recovered).toContain('本机')
+    expect(recovered).not.toContain(second)
+    expect(page.getProfile).toHaveBeenCalledOnce()
+    expect(page.listLoginDevices).toHaveBeenCalledTimes(3)
     expect(page.write).not.toHaveBeenCalled()
   })
 

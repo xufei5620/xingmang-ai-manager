@@ -131,17 +131,17 @@ export function createNativeChatAttachments(scope: ChatScope, host?: NativeChatA
     if (fileSize > limits.maxSingleFileBytes) {
       reject('ATTACHMENT_LIMIT_EXCEEDED', kind === 'usable'
         ? describePickedPicture('too-large', name, limits.maxSingleFileBytes)
-        : `“${name}”超过 ${limits.maxSingleFileBytes / megabyte} MB。请将文件放入项目文件夹，再让 AI 读取。`)
+        : `“${name}”超过 ${limits.maxSingleFileBytes / megabyte} MB。请将文件放入工作文件夹，再让 AI 读取。`)
     }
     const bytes = await readLocalFile(filePath, limits.maxSingleFileBytes).catch(unreadable)
     const picture = withoutTrailer(bytes)
     if (isImage(picture)) return readImage(picture, codec, name)
     if (claimsPicture) reject('UNSUPPORTED', `“${name}”不完整或已损坏，请重新保存或更换图片。`)
     const text = decodeAttachmentText(bytes)
-    if (text === null) reject('UNSUPPORTED', `暂不支持添加“${name}”。请将文件放入项目文件夹，再让 AI 读取。`)
+    if (text === null) reject('UNSUPPORTED', `暂不支持添加“${name}”。请将文件放入工作文件夹，再让 AI 读取。`)
     if (!text.trim()) reject('UNSUPPORTED', `“${name}”没有内容。`)
     if (bytes.byteLength > maximumText) {
-      reject('ATTACHMENT_LIMIT_EXCEEDED', `“${name}”超过 ${maximumText / 1024} KB。请将文件放入项目文件夹，再让 AI 读取。`)
+      reject('ATTACHMENT_LIMIT_EXCEEDED', `“${name}”超过 ${maximumText / 1024} KB。请将文件放入工作文件夹，再让 AI 读取。`)
     }
     return { kind: 'text', text }
   }

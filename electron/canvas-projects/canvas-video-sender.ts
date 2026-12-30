@@ -1,7 +1,7 @@
 import { inspectAiImage } from '../ai-asset-store'
 import type { MiniMaxVideoMode, MiniMaxVideoResolution } from '../ai-chat-protocol'
 import type { AiOperationStartedObserver } from '../ai-operation-lifecycle'
-import { AiVideoTaskFailed, createAiVideoService, type AiVideoAssetWriter, type RecoveryVideoFetch } from '../ai-video-service'
+import { AiVideoModerationRefusal, AiVideoTaskFailed, createAiVideoService, type AiVideoAssetWriter, type RecoveryVideoFetch } from '../ai-video-service'
 import { AI_VIDEO_TASK_VERSION } from '../ai-video-task-store'
 import type { ChatCredentialCoordinator } from '../chat-credential-coordinator'
 import { GenerationNotSubmitted, GenerationTaskFailed, type GenerationSendContext } from '../generation-desk'
@@ -10,6 +10,8 @@ import { CanvasFailure } from './canvas-failure'
 import { buildRefusedOutcome, sourceId, type CanvasPictureOutcome } from './canvas-picture-sender'
 import type { CanvasVideoModel, CanvasVideoRatio } from './canvas-video-models'
 import { describeUnsentVideo, describeVideoRefusal } from './canvas-video-wording'
+
+export class CanvasVideoRejected extends GenerationTaskFailed {}
 
 export interface CanvasVideoRequest {
   readonly userId: number
@@ -139,7 +141,8 @@ export function createCanvasVideoSender(options: CanvasVideoSenderOptions): Canv
       const message = error instanceof Error ? error.message : String(error)
       if (!dispatched) throw new GenerationNotSubmitted(describeUnsentVideo(message))
       if (unclear) throw error
-      const { reply, failure: { kind } } = buildRefusedOutcome(error)
+      const { reply, failure } = buildRefusedOutcome(error)
+      const kind = error instanceof AiVideoModerationRefusal ? 'rejected' : failure.kind
       return { reply, failure: { kind, message: describeVideoRefusal(message, kind === 'rejected' ? '请改一下描述或首尾帧再生成。' : undefined) } }
     } finally {
       context.signal.removeEventListener('abort', stop)
@@ -178,6 +181,7 @@ export function createCanvasVideoSender(options: CanvasVideoSenderOptions): Canv
       // 要写到哪里准备好了才开始下：等它做完的那几分钟，盘上不留半个文件，也不占查询的名额。
       await writer
     }).catch((error: unknown) => {
+      if (error instanceof AiVideoModerationRefusal) throw new CanvasVideoRejected('请改一下描述或首尾帧再生成。')
       throw error instanceof AiVideoTaskFailed ? new GenerationTaskFailed(error.message) : error
     })
     // 停下以后没有人再等它。

@@ -18,7 +18,7 @@ vi.mock('electron', () => ({
     on: (_event: string, listener: () => void) => { state.focus.add(listener) },
     removeListener: (_event: string, listener: () => void) => { state.focus.delete(listener) },
   },
-  shell: {},
+  shell: {}, dialog: { showMessageBox: state.confirm },
 }))
 vi.mock('../../agents/host-operations', () => ({
   createHostOperations: () => {
@@ -117,6 +117,29 @@ describe('agents runtime', () => {
       expect(state.terminal).toHaveBeenCalledTimes(last.endsWith('talk') ? 1 : 0)
       runtime.dispose?.()
     }
+  })
+
+  it('asks in the main window and treats closing the other-account prompt as cancellation', async () => {
+    const { runtime, main, setup } = createFixture(true)
+    setup.whenReady.mockResolvedValue({ status: 'ready' })
+    state.run.mockImplementation(async (channel: string) => {
+      if (channel === 'config:get') return { providers: { claude: { hasApiKey: true, matchesRelay: true, configurationOwnership: 'unknown', usesAnotherAccount: true } } }
+      if (channel === 'workspace:choose') return '/project'
+      return undefined
+    })
+    state.confirm.mockResolvedValue({ response: 2 })
+    const done = new Promise<void>(resolve => runtime.service.subscribe(event => {
+      if (event.type !== 'snapshot-changed') resolve()
+    }))
+    expect(await runtime.service.launch({ toolId: 'claude' })).toMatchObject({ ok: true })
+    await done
+    expect(state.confirm).toHaveBeenCalledExactlyOnceWith(main, expect.objectContaining({
+      message: 'Claude Code 正在使用另一个账号',
+      buttons: ['换成当前账号并打开', '照旧打开', '取消'],
+      defaultId: 2, cancelId: 2,
+    }))
+    expect(state.run.mock.calls.map(([name]) => name)).not.toContain('cli:launch')
+    runtime.dispose?.()
   })
 
   it('starts writing keys once, only after the saved session is back and the ports are bound', async () => {

@@ -394,12 +394,38 @@ export interface StaleProxyClearResult {
   machineRemaining: boolean
 }
 
+export interface StaleProxyClearOutcome extends StaleProxyClearResult {
+  canceled?: true
+}
+
+export type ConfirmStaleProxyClear = (entries: string) => Promise<boolean>
+
 export interface ClearStaleProxyOptions {
   platform?: NodeJS.Platform
   run?: PowerShellRunner
   probe?: LoopbackProbe
+  /** 经典界面在调用前已确认。1.0 的单项和全部修复都由主进程列出实际要清的项再问。 */
+  confirm?: ConfirmStaleProxyClear
   /** 清掉之后同步改本进程的环境，下次打开工具、跑检查就不再看到它；缺省 = process.env。 */
   processEnv?: NodeJS.ProcessEnv
+}
+
+// Rebuild the display address from the validated endpoint. Never copy userinfo,
+// a path, a query or an arbitrary scheme out of the original proxy URL.
+function proxyAddressForConfirmation(value: string, target: LoopbackProxyTarget): string {
+  const scheme = /^(?:https?|socks(?:4a?|5h?)?):\/\//i.exec(value.trim())?.[0] ?? ''
+  const host = target.host === '::1' ? '[::1]' : target.host
+  return `${scheme}${host}:${target.port}`
+}
+
+async function inspectProxyCleanup(run: PowerShellRunner, probe: LoopbackProbe) {
+  const { user, machine } = await readWindowsProxyScopes(run, windowsProxyClearPowerShellTimeoutMs)
+  const [userFindings, machineFindings] = await Promise.all([inspectProxyVariables(user, probe), inspectProxyVariables(machine, probe)])
+  const candidates = userFindings.flatMap(({ name, target, reach }) => {
+    const value = user[name]
+    return reach === 'closed' && target && value ? [{ name, target, value }] : []
+  })
+  return { candidates, machine, machineRemaining: machineFindings.some(({ reach }) => reach === 'closed') }
 }
 
 /**
@@ -407,16 +433,25 @@ export interface ClearStaleProxyOptions {
  * 确实指向没开的本机代理的；开着的、指向别的机器的、整台电脑那一份都不碰，不提权。
  * 渲染层不传任何名字或值进来。
  */
-export async function clearStaleUserProxyVariables(options: ClearStaleProxyOptions = {}): Promise<StaleProxyClearResult> {
+export async function clearStaleUserProxyVariables(options: ClearStaleProxyOptions = {}): Promise<StaleProxyClearOutcome> {
   if ((options.platform ?? process.platform) !== 'win32') throw new Error('只有 Windows 上能在这里清掉这条设置')
   const run = options.run ?? runPowerShell
   const probe = options.probe ?? probeLoopbackProxy
-  const scopes = await readWindowsProxyScopes(run, windowsProxyClearPowerShellTimeoutMs)
-  const userFindings = await inspectProxyVariables(scopes.user, probe)
-  const machineFindings = await inspectProxyVariables(scopes.machine, probe)
-  const targets = userFindings.filter((finding) => finding.reach === 'closed').map((finding) => finding.name)
-  const machineRemaining = machineFindings.some((finding) => finding.reach === 'closed')
-  if (!targets.length) return { cleared: [], machineRemaining }
+  let plan = await inspectProxyCleanup(run, probe)
+  const { candidates } = plan
+  if (!candidates.length) return { cleared: [], machineRemaining: plan.machineRemaining }
+  if (options.confirm) {
+    const entries = candidates.map(({ name, target, value }) => `${name} = ${proxyAddressForConfirmation(value, target)}`).join('\n')
+    if (!await options.confirm(entries)) return { canceled: true, cleared: [], machineRemaining: plan.machineRemaining }
+
+    // The dialog can stay open indefinitely. Compare the full values (including
+    // hidden credentials) and probe again, without adding newly closed proxies.
+    plan = await inspectProxyCleanup(run, probe)
+    if (!candidates.every(({ name, value }) => plan.candidates.some((item) => item.name === name && item.value === value))) {
+      return { cleared: [], machineRemaining: plan.machineRemaining }
+    }
+  }
+  const targets = candidates.map(({ name }) => name)
   let cleared: StaleProxyVariableName[]
   let failed = false
   let failure: unknown
@@ -442,9 +477,9 @@ export async function clearStaleUserProxyVariables(options: ClearStaleProxyOptio
       if (canonicalName(key) === name) delete processEnv[key]
     }
     // 用户那一份盖着整台电脑那一份；删掉之后新开的窗口看到的是整台电脑的值。
-    const machineValue = scopes.machine[name]
+    const machineValue = plan.machine[name]
     if (machineValue) processEnv[name] = machineValue
   }
   if (failed && cleared.length < targets.length) throw failure
-  return { cleared, machineRemaining }
+  return { cleared, machineRemaining: plan.machineRemaining }
 }

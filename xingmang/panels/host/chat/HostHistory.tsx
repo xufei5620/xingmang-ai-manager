@@ -23,12 +23,12 @@ export function toHistoryEntry(summary: ChatConversationSummary, { providers, co
 }
 
 export function HostHistory({ chat, state, others, onOpen, onNewConversation }: HostHistoryProps) {
-  const { status, items, nextCursor, loadingMore, loadMoreFailed, unreadable } = state.list
+  const { status, items, nextCursor, loadingMore, loadMoreFailed, unreadable, failedMessage } = state.list
   // 搜索会把一行暂时移出列表。导出跟着对话编号走，不跟着那一行的菜单走。
   const exports = useHostActions()
   return (
     <HistoryPage
-      state={status === 'ready' ? { status, entries: [...items.map((summary) => toHistoryEntry(summary, state)), ...others].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)), hasMore: nextCursor !== null, loadMoreFailed } : status === 'failed' ? { status, canStartOver: unreadable } : { status }}
+      state={status === 'ready' ? { status, entries: [...items.map((summary) => toHistoryEntry(summary, state)), ...others].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)), hasMore: nextCursor !== null, loadMoreFailed } : status === 'failed' ? { status, canStartOver: unreadable, customerMessage: failedMessage } : { status }}
       loadingMore={loadingMore}
       actions={{
         onRename: (id, title) => void chat.rename(id, title),

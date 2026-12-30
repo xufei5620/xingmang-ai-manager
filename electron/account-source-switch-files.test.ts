@@ -30,7 +30,7 @@ afterEach(() => {
 const original = '[preferences]\ncolor = "blue"\n'
 const edited = '[preferences]\ncolor = "green"\n'
 
-function fixture(provider: 'claude' | 'grok' | 'codex' = 'grok', site = 'solov') {
+function fixture(provider: 'claude' | 'grok' | 'codex' = 'grok', site = 'solov', guarded = false) {
   const root = temporaryHome()
   const roots = providerRoots(path.join(root, 'home'))
   const [file] = providerConfigPaths(provider, roots)
@@ -42,7 +42,7 @@ function fixture(provider: 'claude' | 'grok' | 'codex' = 'grok', site = 'solov')
     providerRoots: roots,
     managerDataDirectory: root,
     getRelaySiteId: () => site,
-    getExternalClientAccountId: () => 'fixture-owner',
+    getExternalClientAccountId: () => guarded ? JSON.stringify([site, 1]) : 'fixture-owner',
     relayFetch: async () => {
       duringSave()
       return Response.json({ data: [{ id: testModels[provider] }] })
@@ -55,6 +55,7 @@ function fixture(provider: 'claude' | 'grok' | 'codex' = 'grok', site = 'solov')
   const credentials = vi.spyOn(service, 'restoreOfficialCredentials')
   const checkConnection = vi.fn(async () => ({ ok: true, layer: 'network', summary: '通过' }))
   const handlers = new Map<string, TrustedIpcHandler>()
+  const beforeContext = vi.fn()
   registerConfigHandlers({
     options: {
       backupStore, providerRoots: roots, previewOnboarding: false,
@@ -64,9 +65,9 @@ function fixture(provider: 'claude' | 'grok' | 'codex' = 'grok', site = 'solov')
     registerTrustedHandler: (name: string, handler: TrustedIpcHandler) => { handlers.set(name, handler) },
     accountService: { getSessionState: () => ({ authenticated: true, account: { userId: 1 } }) },
     currentBackupAccountId: () => 'fixture-owner',
-    readBackupAccountContext: async () => null,
+    readBackupAccountContext: async () => { beforeContext(); return null },
     logManagedCliFailures: vi.fn(),
-  } as unknown as IpcHandlerContext)
+  } as unknown as IpcHandlerContext, guarded ? 'agents' : 'main')
   // Only issuance and its first model lookup are simulated. Run the real save, queue, backup and restore.
   const beforeSave = vi.fn()
   vi.mocked(configureManagedClis).mockImplementation(async (_account, writer, _providers, _models, preview, _store, mode = 'merge') => {
@@ -79,9 +80,51 @@ function fixture(provider: 'claude' | 'grok' | 'codex' = 'grok', site = 'solov')
       return { configured: [], failed: [{ provider, message: (error as Error).message }] }
     }
   })
-  const run = async (target: 'account' | 'official' = 'account') => handlers.get('config:switch-account-source')!({} as never, provider, target)
-  return { service, store, root, roots, file, beforeSave, duringSave, beforeBackupFile, checkConnection, restore, preference, credentials, run }
+  const run = async (target: 'account' | 'official' = 'account') =>
+    handlers.get('config:switch-account-source')!({} as never, provider, target, ...(guarded ? [true] : []))
+  return { service, store, root, roots, file, beforeSave, duringSave, beforeContext, beforeBackupFile, checkConnection, restore, preference, credentials, run }
 }
+
+describe('switching a tool from a previous account', () => {
+  async function formerConfig() {
+    const f = fixture('codex', 'solov', true)
+    saveProviderConfig('codex', 'former-fixture', testModels.codex, 'merge', f.roots, {}, providerBaseUrls)
+    const inspect = () => inspectProviderConfig('codex', f.roots, providerBaseUrls)
+    const owner = new ToolConfigOwnershipStore(path.join(f.root, 'tool-config-ownership'))
+    await owner.write('codex', inspect(), 'account', JSON.stringify(['solov', 2]))
+    expect(f.service.getConfig(false).providers.codex.usesAnotherAccount).toBe(true)
+    return { ...f, inspect }
+  }
+
+  it('stops before provisioning if the customer changes the credential while reading the backup context', async () => {
+    const f = await formerConfig()
+    f.beforeContext.mockImplementationOnce(() => {
+      saveProviderConfig('codex', 'customer-edited', testModels.codex, 'merge', f.roots, {}, providerBaseUrls)
+    })
+    await expect(f.run()).rejects.toThrow('重新检测')
+    expect(f.beforeSave).not.toHaveBeenCalled()
+    expect(f.inspect().apiKey).toBe('customer-edited')
+  })
+
+  it('keeps customer preferences through a confirmed switch and startup reconciliation', async () => {
+    const f = await formerConfig()
+    await expect(f.run()).resolves.toMatchObject({ target: 'account', verified: true })
+    expect(f.beforeBackupFile).toHaveBeenCalled()
+    expect(f.inspect().apiKey).toBe('fixture')
+    expect(f.service.getConfig(false).providers.codex).toMatchObject({ configurationOwnership: 'account' })
+    expect(f.service.getConfig(false).providers.codex).not.toHaveProperty('usesAnotherAccount')
+    fillRelayTemplateDefaults('codex', f.roots, providerBaseUrls)
+    expect(TOML.parse(fs.readFileSync(f.file, 'utf8'))).toMatchObject({ preferences: { color: 'blue' } })
+  })
+
+  it('still recognizes the previous account after a failed check restores its settings', async () => {
+    const f = await formerConfig()
+    f.checkConnection.mockResolvedValue({ ok: false, layer: 'model', summary: '测试失败' })
+    await expect(f.run()).rejects.toThrow('已恢复到切换前的配置')
+    expect(f.inspect().apiKey).toBe('former-fixture')
+    expect(f.service.getConfig(false).providers.codex).toMatchObject({ configurationOwnership: 'unknown', usesAnotherAccount: true })
+  })
+})
 
 describe.each(['solov', 'solov-api'])('source switch file versions on %s', (site) => {
   it.each(['imagegen', 'skill', 'both', 'migration'])('rolls back Codex after automatic edits (%s) and a failed connection check', async (change) => {

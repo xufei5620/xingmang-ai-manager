@@ -31,7 +31,7 @@ const keyPageLimit = 20
 /** 从没配置过的才自动连。开着的等它退出；只有 WorkBuddy 开着也能连，它自己会读到新加的那一条。 */
 export function connectsAutomatically(status: ExternalClientStatus): boolean {
   const workBuddy = status.tool === 'workbuddy'
-  return status.installed && status.pristine === true && (!status.running || workBuddy) && !status.cachedAt
+  return status.installed && status.pristine === true && !status.usesAnotherAccount && (!status.running || workBuddy) && !status.cachedAt
     && !status.detectionError && !status.configurationError
     && (status.configurationSource === 'missing' || (workBuddy && status.configurationSource === 'other'))
 }
@@ -92,6 +92,7 @@ export async function connectExternalClient(
   ports: ExternalConnectPorts,
   isCurrent: () => boolean,
   automatic: boolean,
+  existingModel?: string | null,
 ): Promise<ExternalConnectOutcome> {
   const [config, keys, groups, claudeKey] = await Promise.all([
     ports.readConfig(),
@@ -104,8 +105,11 @@ export async function connectExternalClient(
   const usableKeys = groups ? keys.filter(({ group }) => !group || groups.includes(group)) : keys
   const choice = pickExternalCredential(tool, config.providers, usableKeys, claudeKey)
   if (!choice) return 'no-key'
-  const model = pickExternalModel(tool, choice.model, await ports.listModels(choice.credential))
+  // 换号只换这份设置的来源。尤其 WorkBuddy，另选一个型号会留下客户正在用的那条。
+  const listed = await ports.listModels(choice.credential)
   if (!isCurrent()) return 'stale'
+  if (existingModel && !listed.includes(existingModel)) return 'no-model'
+  const model = existingModel || pickExternalModel(tool, choice.model, listed)
   if (!model) return 'no-model'
   await ports.configure(tool, { credential: choice.credential, model, ...(automatic ? { automatic: true as const } : {}) })
   return 'connected'

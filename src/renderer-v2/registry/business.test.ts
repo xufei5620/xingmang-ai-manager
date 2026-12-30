@@ -238,6 +238,10 @@ describe('renderer-v2 settings rows registry', () => {
     expect(ids('没有这种设置')).toEqual([]);
   });
 
+  it.each(['菜单', '菜单栏', '收到菜单栏'])('finds the close action by its Mac wording %s', (query) => {
+    expect(searchSettingsItems(query).map(item => item.id)).toEqual(['close-behavior']);
+  });
+
   it('carries one row per notification switch, titled like the switch', () => {
     for (const option of notificationOptions) expect(settingsItemLabel(notificationSettingsItemId(option.value))).toBe(option.label);
   });

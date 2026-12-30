@@ -17,17 +17,20 @@ test('the download page walks Windows users past the unsigned-installer warning'
 })
 
 test('the Mac download entries state the same minimum macOS the installer enforces', () => {
-  // 读源码而不是 require：加载构建配置要带签名相关的环境变量，这里只关心这一个字面量。
-  const builderConfig = fs.readFileSync(path.join(root, 'electron-builder.config.cjs'), 'utf8')
-  const minimum = builderConfig.match(/minimumSystemVersion: '(\d+)\.\d+'/)
-  assert.ok(minimum, 'electron-builder.config.cjs no longer declares minimumSystemVersion')
-  const major = minimum[1]
+  const { macosMinimumVersions } = require('./update-release-utils.cjs')
+  const minimum = macosMinimumVersions('1.0.0').product
+  assert.equal(minimum, '13.4')
+  const requirement = `1.0 起需要 macOS ${minimum} 或更新`
   const macEntries = app.match(/title: 'macOS [^']+', detail: '[^']+'/g)
   assert.equal(macEntries.length, 2)
   for (const entry of macEntries) {
-    assert.ok(entry.includes(`需要 macOS ${major} 或更新`), entry)
+    assert.ok(entry.includes(requirement), entry)
   }
-  assert.ok(html.includes(`需要 macOS ${major} 或更新`))
+  assert.ok(html.includes(requirement))
+  // 0.2.28 只存着不推给客户，不能叫客户去用一个拿不到的版本。
+  assert.match(html, /macOS 13\.0 至 13\.3，现在装着的版本可以继续使用/)
+  assert.doesNotMatch(html, /0\.2\.28/)
+  assert.doesNotMatch(html, /src="\/app\.js\?v=0\.2\.19-tutorial-page"/)
 })
 
 test('the Mac guide tells users how to find their chip type', () => {

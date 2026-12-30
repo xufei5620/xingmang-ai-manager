@@ -388,13 +388,14 @@ export function createClaudeDesktopConfigService(options: ClaudeDesktopConfigOpt
 
   /**
    * followRoute、followKey、removeModels 的那一笔写：正在用的是星芒那份、地址和 Key 还是 expected 时，只改 edits 给出的那几个
-   * 顶层字段，edits 拿的是核对完以后重读出来的那份。读、比、写都在 beforeCommit 之后同步做完。
+   * 顶层字段，edits 拿的是核对完以后重读出来的那份。要另查账号支持的型号时，等查完重核全部文件再同步提交。
    */
   function editOwnedGateway(
     expected: { baseUrl: string; apiKey: string },
     edits: (gateway: JsonObject) => ReadonlyArray<readonly [key: string, value: unknown]>,
     action: string,
     beforeCommit?: () => Promise<void>,
+    verifySnapshot?: (gateway: JsonObject) => Promise<void>,
   ): Promise<{ path: string; backups: string[] }> {
     return serial(async () => {
       assertContext()
@@ -413,6 +414,14 @@ export function createClaudeDesktopConfigService(options: ClaudeDesktopConfigOpt
         || typeof gateway.inferenceGatewayBaseUrl !== 'string' || !sameBaseUrl(gateway.inferenceGatewayBaseUrl, expected.baseUrl)
         || gateway.inferenceGatewayApiKey !== expected.apiKey) {
         throw new Error(`${label}在${action}前已变化，未执行修改`)
+      }
+      if (verifySnapshot) {
+        // 换账号要拿整份菜单核对新账号支持的型号。等清单回来时，配置、登录方式、选中的档案都不能变。
+        await verifySnapshot(gateway)
+        assertContext()
+        for (const [file, before] of snapshots) {
+          if (read(file) !== before) throw new Error(`${label}在${action}前已变化，未执行修改`)
+        }
       }
       const content = edits(gateway).reduce((text, [key, value]) => setTopLevelField(text, key, value), original)
       // 一个字都不用改（开机核型号重读时发现要拿掉的已经不在了）：不写，也不留备份。
@@ -548,6 +557,21 @@ export function createClaudeDesktopConfigService(options: ClaudeDesktopConfigOpt
       editOwnedGateway({ baseUrl: from, apiKey },
         () => [['inferenceGatewayBaseUrl', buildClaudeDesktopGatewayConfig({ baseUrl: to, apiKey }).inferenceGatewayBaseUrl]], '换线路', beforeCommit)
     ),
+    /** 1.0 客户确认换号，只换网关凭据和必要的地址。菜单、鉴权方式及其他设置均照原样保留。 */
+    switchAccount: (
+      change: { baseUrl: string; from: string; to: string; nextBaseUrl: string; model: string | null },
+      verify: (models: readonly string[]) => Promise<void>,
+    ): Promise<{ path: string; backups: string[] }> => {
+      const next = buildClaudeDesktopGatewayConfig({ baseUrl: change.nextBaseUrl, apiKey: change.to })
+      return editOwnedGateway({ baseUrl: change.baseUrl, apiKey: change.from }, () => {
+        const edits: [string, string][] = [['inferenceGatewayApiKey', next.inferenceGatewayApiKey]]
+        if (!sameBaseUrl(change.baseUrl, next.inferenceGatewayBaseUrl)) edits.push(['inferenceGatewayBaseUrl', next.inferenceGatewayBaseUrl])
+        return edits
+      }, '切换账号', undefined, async (gateway) => {
+        if (firstModel(gateway.inferenceModels) !== change.model) throw new Error(`${label}的型号已变化，请重新检测`)
+        await verify(modelNames(gateway.inferenceModels))
+      })
+    },
     /**
      * 跟着 Claude Code 换 Key（#1113）：把星芒那份的网关 Key 从 from 换成 to，地址、认证方式和文件里别的字都不动，
      * 规矩同 followRoute。型号菜单逐项拿 offered（新 Key 能用的型号）核一遍：都认就一个字不动；有不认的，同一笔写

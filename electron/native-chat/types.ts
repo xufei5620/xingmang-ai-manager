@@ -808,7 +808,7 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
   INVALID_INPUT: '操作未完成，请重试。',
   INSUFFICIENT_BALANCE: relayQuotaFailureMessages.balance,
   CHAT_ALLOWANCE_LIMIT: '对话密钥的额度上限已用完，请在「设置 › API Key」中选择「改额度」调高上限。',
-  SUBSCRIPTION_LIMIT: '订阅额度暂不可用，请检查订阅或调整扣费方式。',
+  SUBSCRIPTION_LIMIT: '订阅额度暂不可用，请检查订阅或调整扣费顺序。',
   MODEL_TEMPORARILY_UNAVAILABLE: '这个模型暂时用不了，换一个模型试试',
   BACKEND_GUARD_BLOCKED: '当前操作未通过安全校验或策略拦截，无法继续执行。',
   TOOL_NOT_INSTALLED: '当前对话工具尚未安装或缺少运行文件，请先完成安装。',
@@ -838,7 +838,7 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
   CONVERSATION_IN_USE: CHAT_CONVERSATION_IN_USE_MESSAGE,
   CONVERSATION_READ_FAILED: '对话内容读取失败，请重新读取。',
   CONVERSATION_RECORDS_UNREADABLE: '本机的对话列表无法打开，可以保留旧文件并重新开始。',
-  PROJECT_FOLDER_NOT_FOUND: '找不到这段对话的项目文件夹，可能已改名、移走或删除。请恢复原来的文件夹，或新建对话。',
+  PROJECT_FOLDER_NOT_FOUND: '找不到这段对话的工作文件夹，可能已改名、移走或删除。请恢复原来的文件夹，或新建对话。',
   SEND_UNCONFIRMED: '未能确认上一次发送的结果，请先核对对话内容。',
   FILE_CHANGE_NOT_FOUND: '未找到对应的文件改动记录。',
   FILE_CHANGE_NOT_TEXT: '该文件不是纯文本格式，请在系统中打开查看。',
@@ -863,6 +863,7 @@ export const NATIVE_CHAT_CUSTOMER_MESSAGES: Readonly<Record<NativeChatErrorCode,
  * either, so this must not ask the customer to try again.
  */
 export const conversationTooLargeMessage = '这个对话里的图片或内容太多，已经无法继续发送。请新建对话继续。'
+export const chatGroupUnavailableMessage = '当前账号不能使用这个分组，请换一个分组或模型后重试。'
 
 /**
  * The most our local gateways take in one request. The whole conversation,
@@ -968,7 +969,7 @@ function mapHttpStatusToChatErrorCode(statusCode: number): ChatErrorCode | null 
   if (statusCode === 403) return 'BACKEND_GUARD_BLOCKED'
   if (statusCode === 404) return 'MODEL_UNAVAILABLE'
   if (statusCode === 408 || statusCode === 502 || statusCode === 503 || statusCode === 504) return 'NETWORK_ERROR'
-  if (statusCode === 413) return 'CONTEXT_FULL'
+  if (statusCode === 413) return 'ATTACHMENT_LIMIT_EXCEEDED'
   if (statusCode === 429 || statusCode >= 500) return 'PROVIDER_RESPONSE_FAILED'
   if (statusCode >= 400) return 'INVALID_INPUT'
   return null
@@ -1035,8 +1036,8 @@ function quotaFailure(failure: StoredQuotaFailure): NativeChatNormalizedError {
       customerMessage = customerMessage.replace('对话密钥', key)
     }
   } else if (failure.code === 'SUBSCRIPTION_LIMIT') {
-    if (failure.reason === 'inactive') customerMessage = '没有生效的订阅，请检查订阅或调整扣费方式。'
-    if (failure.reason === 'exhausted') customerMessage = '订阅额度已用完，请查看订阅或调整扣费方式。'
+    if (failure.reason === 'inactive') customerMessage = '没有生效的订阅，请检查订阅或调整扣费顺序。'
+    if (failure.reason === 'exhausted') customerMessage = '订阅额度已用完，请检查订阅或调整扣费顺序。'
     if (isQuotaPeriod(failure.reason)) customerMessage = `订阅的${failure.reason}限额已用完，下一周期开始时自动恢复。`
   }
   return { code, chatErrorCode: code, customerMessage, retryable: RETRYABLE_ERROR_CODES.has(code), actionHint }
@@ -1208,21 +1209,36 @@ export function classifyChatQuotaError(
   return null
 }
 
+const contextOverflow = /context_length_exceeded|context length|context window|maximum context|too many tokens|prompt is too long|上下文(?:长度)?(?:过长|超出|已满)/i
+const groupDenied = /无权访问.{0,128}分组|分组.{0,128}已被弃用|(?:unauthorized|not authorized|no permission) to access (?:the )?group\b|group .{1,128} has been deprecated|token_group_(?:forbidden|deprecated)/i
+
+// A payload limit applies even when the tool tries to send the history for
+// compaction. A model's context limit, by contrast, may allow compaction.
+export function classifyChatRequestFailure(
+  status: number | undefined,
+  detail: string,
+): Pick<NativeChatNormalizedError, 'code' | 'customerMessage'> | undefined {
+  if (status === 413) return { code: 'ATTACHMENT_LIMIT_EXCEEDED', customerMessage: conversationTooLargeMessage }
+  // Claude's result frame only retains the safe sentence from the gateway.
+  if (status === 403 && (detail === chatGroupUnavailableMessage || groupDenied.test(detail))) {
+    return { code: 'MODEL_UNAVAILABLE', customerMessage: chatGroupUnavailableMessage }
+  }
+  if (status === 503 && /无可用(?:的)?渠道|no available channel/i.test(detail)) {
+    return { code: 'MODEL_TEMPORARILY_UNAVAILABLE', customerMessage: NATIVE_CHAT_CUSTOMER_MESSAGES.MODEL_TEMPORARILY_UNAVAILABLE }
+  }
+  if (status === 404) return { code: 'MODEL_UNAVAILABLE', customerMessage: NATIVE_CHAT_CUSTOMER_MESSAGES.MODEL_UNAVAILABLE }
+  if ((status === 400 || status === 200 || status === undefined) && contextOverflow.test(detail)) {
+    return { code: 'CONTEXT_FULL', customerMessage: NATIVE_CHAT_CUSTOMER_MESSAGES.CONTEXT_FULL }
+  }
+}
+
 function inferSpecificChatErrorCodeFromMessage(message: string): ChatErrorCode | null {
   const lower = message.toLowerCase()
   if (!lower.trim()) return null
   if (lower.includes('account switched') || lower.includes('session revision') || lower.includes('账号已切换')) {
     return 'ACCOUNT_SWITCHED'
   }
-  if (
-    lower.includes('context length')
-    || lower.includes('context window')
-    || lower.includes('maximum context')
-    || lower.includes('too many tokens')
-    || lower.includes('context_length_exceeded')
-  ) {
-    return 'CONTEXT_FULL'
-  }
+  if (contextOverflow.test(message)) return 'CONTEXT_FULL'
   const quota = classifyChatQuotaError(undefined, undefined, message)
   if (quota) return quota
   if (
@@ -1329,7 +1345,8 @@ export function mapErrorToNativeChatError(
     ) {
       explicitCustomerMessage = rec.customerMessage.trim()
     } else if (typeof rec.customerMessage === 'string' && rec.customerMessage.trim()
-      && (rec.code === 'PERMISSION_MODE_REQUIRED' || rec.customerMessage === conversationTooLargeMessage)) {
+      && (rec.code === 'PERMISSION_MODE_REQUIRED' || rec.customerMessage === conversationTooLargeMessage
+        || (rec.code === 'MODEL_UNAVAILABLE' && rec.customerMessage === chatGroupUnavailableMessage))) {
       explicitCustomerMessage = rec.customerMessage.trim()
     }
     if (typeof rec.message === 'string' && rec.message.trim()) {
@@ -1380,7 +1397,14 @@ export function mapErrorToNativeChatError(
     inferSpecificChatErrorCodeFromMessage(rawMessage)
     ?? (typeof rawCode === 'string' ? inferSpecificChatErrorCodeFromMessage(rawCode) : null)
 
-  if (isChatErrorCode(rawCode)) {
+  const rejection = statusCode !== undefined || options.inStream
+    ? classifyChatRequestFailure(statusCode, rawMessage)
+    : undefined
+  if (rejection && (!isChatErrorCode(rawCode) || rawCode === rejection.code)) {
+    code = rejection.code
+    chatErrorCode = code
+    explicitCustomerMessage = rejection.customerMessage
+  } else if (isChatErrorCode(rawCode)) {
     code = rawCode
     chatErrorCode = rawCode
   } else if (rawKind && Object.hasOwn(UPSTREAM_CODE_TO_CHAT_ERROR, rawKind)) {
@@ -1389,6 +1413,9 @@ export function mapErrorToNativeChatError(
   } else if (typeof rawCode === 'string' && Object.hasOwn(UPSTREAM_CODE_TO_CHAT_ERROR, rawCode)) {
     chatErrorCode = UPSTREAM_CODE_TO_CHAT_ERROR[rawCode]!
     code = chatErrorCode
+  } else if (options.inStream && (inferredFromMessage === 'CONTEXT_FULL' || inferredFromMessage === 'NETWORK_ERROR')) {
+    code = inferredFromMessage
+    chatErrorCode = code
   } else if (statusCode !== undefined) {
     chatErrorCode = mapHttpStatusToChatErrorCode(statusCode) ?? 'PROVIDER_RESPONSE_FAILED'
     code = chatErrorCode

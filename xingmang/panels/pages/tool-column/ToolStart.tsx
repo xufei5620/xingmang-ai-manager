@@ -46,7 +46,7 @@ function FolderChooser({ project, folders, folderId, onFolderChange, onBrowseFol
         <Popover compact anchor={anchor} width={288} label="工作文件夹" onClose={() => setOpen(false)}>
           <PopoverCard>
             {project && (relink
-              ? <MenuRow icon="folder-search" label="重新选择项目文件夹" onSelect={choose(relink)} />
+              ? <MenuRow icon="folder-search" label="重新选择工作文件夹" onSelect={choose(relink)} />
               : <MenuRow icon="folder" label={project.name} trailing={checked} onSelect={() => setOpen(false)} />)}
             <DefaultFolderOption selected={isDefault} onSelect={choose(() => onFolderChange(null))} />
             {folders.map(({ id, name }) => <MenuRow key={id} icon="folder" label={name} trailing={folderId === id && checked} onSelect={choose(() => onFolderChange(id))} />)}

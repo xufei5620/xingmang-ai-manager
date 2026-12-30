@@ -44,7 +44,7 @@ function AgentsPreview({ data, context, still }: { data: AgentsPreviewData; cont
       const reached = (percent ?? 0) + 4
       const deepSeekDesktop = next.id === 'deepseek-desktop'
       if (reached < 100) {
-        // 桌面版只装程序，不替客户配置账号。
+        // 桌面端只装程序，不替客户配置账号。
         const progress = progressAt(reached, updating)
         setStatus(next.id, deepSeekDesktop && (progress.step === 'install' || progress.step === 'configure') ? { ...progress, step: 'install', uncancellable: true } : progress)
       } else {

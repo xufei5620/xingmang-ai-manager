@@ -66,9 +66,12 @@ async function exportOriginal(
 export function createHistoryVault(context: VaultContext) {
   const selectable = new WeakSet<VaultEntry>()
   const pending = new WeakSet<VaultEntry>()
-  async function inspect() {
+  async function inspect(options: { readonly includeTasks?: boolean } = {}) {
     const entries: VaultEntry[] = []
-    for (const inspectSection of [inspectVaultProjects, inspectVaultAssets, inspectVaultConversations, inspectVaultStudio, inspectVaultTasks]) {
+    const sections = [inspectVaultProjects, inspectVaultAssets, inspectVaultConversations, inspectVaultStudio]
+    // 在途记录由恢复流程接管。「我的作品」既不展示它们，也不必逐条读取。
+    if (options.includeTasks !== false) sections.push(inspectVaultTasks)
+    for (const inspectSection of sections) {
       context.assertCurrent()
       const section = await inspectSection(context)
       context.assertCurrent()

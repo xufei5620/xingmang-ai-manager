@@ -35,17 +35,23 @@ function openable(onOpen: () => void) {
   } as const
 }
 
+/** 旧任务只保存了说明和进度。这几种提示只用来收起按钮，能否发送仍要重新读对话，按错误码核对。 */
+function reviewReason({ state, detail }: RunningWork): boolean {
+  return state === 'failed' && !!detail && /^(?:对话密钥[的（]|订阅的|订阅额度|没有生效的订阅|这个模型暂时用不了)/.test(detail)
+}
+
 function RunningCard({ work, tools, onOpen, guard, onStop, onContinue }: { work: RunningWork; tools: ReadonlyArray<CodeTool>; guard: SubmitOnceShown; onOpen(): void; onStop(): void; onContinue(): void }) {
   const { title, projectName, state, detail, progress, toolId, hasProgress } = work
   const running = state === 'running'
-  const action = hasProgress === undefined ? '查看对话' : resumeAction(hasProgress) === 'continue' ? '继续' : '重试'
+  const review = reviewReason(work)
+  const action = review ? '查看原因' : hasProgress === undefined ? '查看对话' : resumeAction(hasProgress) === 'continue' ? '继续' : '重试'
   return (
     <article className={classNames('code-running-card', state)} aria-label={title} {...openable(onOpen)}>
       <div className="title"><ToolMark logo={findTool(tools, toolId).logo} size={42} /><span className="text"><b>{title}</b>{projectName !== title && <small>{projectName}</small>}</span></div>
       <div className={classNames('track', running && progress === undefined && 'unknown')}><i style={progress === undefined ? undefined : { width: `${Math.max(4, progress * 100)}%` }} /></div>
       <div className="state">
         <span>{detail ?? (running ? '进行中' : '已停止')}</span>
-        {running ? <Button className="stop" onClick={onStop}>停止</Button> : <SettlingButton guard={guard} onSubmit={hasProgress === undefined ? onOpen : onContinue}>{action}</SettlingButton>}
+        {running ? <Button className="stop" onClick={onStop}>停止</Button> : <SettlingButton guard={guard} onSubmit={review || hasProgress === undefined ? onOpen : onContinue}>{action}</SettlingButton>}
       </div>
     </article>
   )
@@ -58,7 +64,7 @@ export function RunningPage(props: RunningPageProps) {
   const active = [...works.filter(({ state }) => state === 'running'), ...works.filter(({ state }) => state === 'failed' || state === 'stopped')]
   const done = works.filter(({ state }) => state === 'done')
   // 点「停止」时，同一个位置会换成「继续」；前面那张做完走了，后面那张也会挪过来。连点的第二下落在上面就又花一次钱。
-  const guard = useSubmitOnceSettled([...approvals, ...active].map(({ id, state, hasProgress }) => `${id}:${state}:${hasProgress}`).join(' '))
+  const guard = useSubmitOnceSettled([...approvals, ...active].map(work => `${work.id}:${work.state}:${reviewReason(work) ? 'review' : work.hasProgress}`).join(' '))
   return (
     <CodeLayout {...props} section="running">
       <PageHeader title="正在运行"><Button onClick={() => props.onOpenSection('tools')}><Icon name="plus" size={17} />新建窗口</Button></PageHeader>

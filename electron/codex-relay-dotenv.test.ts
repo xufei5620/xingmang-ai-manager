@@ -63,6 +63,20 @@ describe('buildCodexRelayDotenv', () => {
     expect(moved).not.toContain('relay.test')
   })
 
+  it('refreshes the Mac block without stale routes and respects customer overrides', () => {
+    const original = '\uFEFF# 客户的设置\r\nMINE=1'
+    const legacy = buildCodexRelayDotenv(original, host)
+    const mac = buildCodexRelayDotenv(legacy, 'next.test', ['app.test'], 'darwin')
+    expect(mac).not.toContain('relay.test')
+    expect(buildCodexRelayDotenv(mac, 'next.test', ['app.test'], 'darwin')).toBe(mac)
+    expect(stripCodexRelayDotenv(mac ?? '')).toBe(original)
+    expect(codexDotenvIsOnlyRelayBlock(buildCodexRelayDotenv(null, host, [], 'darwin') ?? '')).toBe(true)
+    expect(buildCodexRelayDotenv(mac, host, [], 'win32')).toBe(legacy)
+    expect(buildCodexRelayDotenv(mac, host, [], 'linux')).toBe(legacy)
+    const customer = 'export no_proxy="mine.test"\r\n'
+    expect(buildCodexRelayDotenv(mac + customer, host, [], 'darwin')).toBe(original + '\n' + customer)
+  })
+
   it('keeps what the customer added after its lines', () => {
     expect(buildCodexRelayDotenv(`${buildCodexRelayDotenv(null, host)}LATER=1\n`, null)).toBe('LATER=1\n')
     expect(buildCodexRelayDotenv(`${buildCodexRelayDotenv('A=1', host)}LATER=1`, null)).toBe('A=1\nLATER=1')
@@ -74,6 +88,9 @@ describe('buildCodexRelayDotenv', () => {
       const added = buildCodexRelayDotenv(own, host, [inherited])
       expect(buildCodexRelayDotenv(added, host, [inherited])).toBe(added)
       expect(buildCodexRelayDotenv(added, null)).toBe(own)
+      const mac = buildCodexRelayDotenv(own, host, [inherited], 'darwin')
+      expect(buildCodexRelayDotenv(mac, host, [inherited], 'darwin')).toBe(mac)
+      expect(buildCodexRelayDotenv(mac, null)).toBe(own)
     }))
   })
 })

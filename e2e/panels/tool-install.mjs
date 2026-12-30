@@ -43,8 +43,9 @@ async function installFakeHost({ platform, payments }) {
       sources: id === 'deepseek-desktop' ? [] : id === 'codex' || id === 'codex-desktop' ? ['account', 'official', 'customer-own-credential'] : ['account'],
       source: id === 'deepseek-desktop' ? null : ownKeySources.has(id) ? 'customer-own-credential' : 'account',
       ...(id === 'deepseek-desktop' && world.desktopUnsupported ? { desktopUnsupported: true } : {}),
-      needsRestart: false, modelId: null, locationLabel: null, canOpenLocation: false, canReinstall: false,
-      canUninstall: id === 'deepseek-desktop' && agentStatus[id]?.kind === 'installed' && world.canUninstallDesktop === true,
+      ...(world.otherAccounts?.has(id) ? { source: null, usesAnotherAccount: true } : {}),
+      needsRestart: false, modelId: id === 'codex' ? world.codexModel ?? null : null, locationLabel: null, canOpenLocation: false, canReinstall: false,
+      canUninstall: id === 'codex' || id === 'deepseek-desktop' && agentStatus[id]?.kind === 'installed' && world.canUninstallDesktop === true,
     })),
   })
   let reachable = true
@@ -88,10 +89,17 @@ async function installFakeHost({ platform, payments }) {
   world.replaceKey = () => { ownKeySources.add('codex-desktop') }
   world.agentListeners = agentEvents.size
   world.accountListeners = accountEvents.size
-  world.launchSucceeded = (toolId, message) => agentEvents.emit({ type: 'notice', action: 'launch', sessionRevision: 1, toolId, tone: 'success', message })
+  world.launchSucceeded = (toolId, message, warning) => agentEvents.emit({ type: 'notice', action: 'launch', sessionRevision: 1, toolId, tone: 'success', message, warning })
   world.launchFailed = (toolId, message) => agentEvents.emit({ type: 'notice', action: 'launch', sessionRevision: 1, toolId, tone: 'problem', message })
   world.cancelOpen = (toolId) => agentEvents.emit({ type: 'launch-cancelled', sessionRevision: 1, toolId })
   world.sourceChanged = (toolId, message = '账号已切换', extra = {}) => agentEvents.emit({ type: 'notice', action: 'change', sessionRevision: 1, toolId, tone: 'success', message, ...extra })
+  world.deferAgentTask = () => {
+    world.task = () => new Promise((resolve, reject) => {
+      world.refuseTask = () => resolve({ ok: false, error: { code: 'TOOL_BUSY', customerMessage: '工具正在忙，请稍后再试。', retryable: true } })
+      world.sessionMissing = () => resolve({ ok: false, error: { code: 'UNAUTHENTICATED', customerMessage: '请先登录。', retryable: false } })
+      world.rejectTask = () => reject(new Error('unavailable'))
+    })
+  }
   world.signOut = () => accountEvents.emit({ type: 'account-scope-reset', sessionRevision: 2, lease: null })
   world.expire = () => accountEvents.emit({ type: 'session-expired', sessionRevision: 2, notice: { expiredUserId: 7, identifierHint: 'member-7', reason: 'sessionExpired', customerMessage: '登录已过期' } })
   world.switchAccount = (userId = 8, sessionRevision = 2) => {
@@ -134,6 +142,7 @@ async function installFakeHost({ platform, payments }) {
     const { createFakeConversation } = await import('/xingmang/panels/host/fake-bridge.ts')
     return createFakeConversation('existing', { providerId: 'dsh', modelId: 'dsh-large' })
   }
+  const task = (name) => record(`agents.${name}`, () => world.task?.() ?? ok({ accepted: true }))
   const domains = {
     firstRun: service({
       subscribe: firstRunEvents.subscribe,
@@ -145,7 +154,10 @@ async function installFakeHost({ platform, payments }) {
       }),
     }),
     agents: service({
-      subscribe: agentEvents.subscribe, getSnapshot: async () => ok(agentsSnapshot()), install: record('agents.install'),
+      subscribe: agentEvents.subscribe, getSnapshot: async () => ok(agentsSnapshot()),
+      install: task('install'), update: task('update'), uninstall: task('uninstall'), recheck: task('recheck'),
+      listModels: record('listModels', async () => ok(['model-a', 'model-b'])),
+      setModel: record('setModel', async () => ok({ accepted: true })),
       launch: (input) => {
         if (world.cannotLaunch) throw new Error('unavailable')
         return record('launch')(input)
@@ -155,15 +167,14 @@ async function installFakeHost({ platform, payments }) {
         return world.changeSource?.() ?? Promise.resolve(ok({ accepted: true }))
       },
       saveOwnKey: ({ toolId }) => new Promise((resolve) => {
-        world.notSaved = () => resolve({ ok: false, error: { code: 'CREDENTIAL_NOT_SAVED', customerMessage: '未能保存，请重新填写。', retryable: true } })
+        world.notSaved = (customerMessage = '未能保存，请重新填写。') => resolve({ ok: false, error: { code: 'CREDENTIAL_NOT_SAVED', customerMessage, retryable: true } })
+        world.busySaving = () => resolve({ ok: false, error: { code: 'ACCOUNT_SWITCHED', customerMessage: '账号已更换。', retryable: true } })
         world.saved = (restartHint) => {
           ownKeySources.add(toolId)
           agentEvents.emit({ type: 'snapshot-changed', sessionRevision: 1, snapshot: agentsSnapshot() })
           resolve(ok({ accepted: true, restartHint }))
         }
       }),
-      recheck: record('agents.recheck'),
-      uninstall: record('agents.uninstall'),
       cancelInstall: record('agents.cancelInstall', async ({ toolId }) => {
         await world.showAgent(toolId, { kind: 'not-installed' })
         return ok({ accepted: true })
@@ -213,6 +224,8 @@ export default function register({ check, open, visit }) {
     await open('首页')
     const page = await shared.context().browser().newPage({ viewport: { width: 1200, height: 760 } })
     try {
+      const origin = new URL(shared.url()).origin
+      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
       await page.addInitScript(installFakeHost, { platform, payments })
       await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
       await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
@@ -230,6 +243,72 @@ export default function register({ check, open, visit }) {
   }
 
   const calls = (page) => page.evaluate(() => window.world.calls)
+  const nextPaint = (page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+
+  async function goHome(page) {
+    await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
+    await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
+  }
+
+  async function endLogin(page, change) {
+    await page.evaluate((fn) => window.world[fn](), change)
+    if (change === 'switchAccount') await page.getByRole('button', { name: '客户 8 的账号' }).waitFor({ timeout: 3000 })
+    else await page.getByText('登录已过期', { exact: true }).first().waitFor({ timeout: 3000 })
+  }
+
+  async function startTask(page, task) {
+    await page.evaluate((task) => {
+      window.world.deferAgentTask()
+      if (task === 'recheck') return window.world.showAgent('codex', { kind: 'unknown' })
+      if (task !== 'install') return window.world.showAgent('codex', { kind: 'installed', version: '1.0', updateVersion: '2.0' })
+    }, task)
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    const card = page.getByRole('article', { name: 'Codex', exact: true })
+    if (task === 'uninstall') {
+      await card.getByRole('button', { name: '管理 Codex' }).click()
+      const details = page.getByRole('dialog', { name: 'Codex', exact: true })
+      await details.getByRole('button', { name: '卸载', exact: true }).click()
+      await details.getByRole('group', { name: '卸载 Codex' }).getByRole('button', { name: '卸载', exact: true }).click()
+      await page.keyboard.press('Escape')
+    } else {
+      const labels = { install: '安装', update: '更新', recheck: '重新检测' }
+      await card.getByRole('button', { name: labels[task], exact: true }).click()
+    }
+    assert.equal((await calls(page)).at(-1)[0], `agents.${task}`)
+  }
+
+  for (const [task, change, late] of [
+    ['install', 'switchAccount', 'refuseTask'], ['update', 'expire', 'rejectTask'],
+    ['uninstall', 'switchAccount', 'rejectTask'], ['recheck', 'expire', 'refuseTask'],
+  ]) {
+    check(`a late ${task} failure stays with the original login upon ${change}`, (shared) => withHost(shared, async (page) => {
+      const before = await page.evaluate(() => window.world.accountListeners())
+      await startTask(page, task)
+      await goHome(page)
+      await endLogin(page, change)
+      assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
+      await page.evaluate((finish) => window.world[finish](), late)
+      await nextPaint(page)
+      assert.equal(await page.locator('.xm-toast').count(), 0)
+    }))
+  }
+
+  check('a missing login reply does not flash a stale agent error before the reset event', (shared) => withHost(shared, async (page) => {
+    await startTask(page, 'recheck')
+    await page.evaluate(() => window.world.sessionMissing())
+    await nextPaint(page)
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+    await endLogin(page, 'expire')
+  }))
+
+  check('an install refusal follows the customer home and expires with the login', (shared) => withHost(shared, async (page) => {
+    await startTask(page, 'install')
+    await goHome(page)
+    await page.evaluate(() => window.world.refuseTask())
+    await page.getByText('工具正在忙，请稍后再试。', { exact: true }).waitFor({ timeout: 3000 })
+    await endLogin(page, 'expire')
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+  }))
 
   /** 到了这个工具自己的一栏，正在新建对话。 */
   async function startsWith(page, provider) {
@@ -277,6 +356,26 @@ export default function register({ check, open, visit }) {
     await page.evaluate(() => window.world.showAgent('workbuddy', { kind: 'installed', version: '1.0.0', updateVersion: null }))
     await card.getByRole('button', { name: '打开', exact: true }).click()
     assert.deepEqual((await calls(page)).slice(-1), [['launch', { toolId: 'workbuddy' }]])
+  }))
+
+  check('desktop names fit the installed cards and agent searches distinguish the two editions', (shared) => withHost(shared, async (page) => {
+    await page.evaluate(() => {
+      const names = ['codex-desktop', 'claude-desktop', 'antigravity-desktop', 'workbuddy']
+      for (const name of names) window.world.addDesktop(name)
+      return Promise.all(names.map((id) => window.world.showAgent(id, { kind: 'installed', version: '1.0.0', updateVersion: null })))
+    })
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    const grid = page.locator('.agents-grid.desktop')
+    await grid.getByRole('article', { name: 'Claude 桌面端' }).waitFor()
+    for (const width of [1440, 1200, 960]) {
+      await resize(page, { width, height: 760 })
+      assert.equal(await grid.evaluate((node) => node.scrollWidth <= node.clientWidth + 1), true, `${width} 宽时桌面应用超出边界`)
+      assert.deepEqual(await findCut(grid), [])
+    }
+    for (const [query, id] of [['Codex CLI', 'codex'], ['Claude 桌面端', 'claude-desktop'], ['Claude Desktop', 'claude-desktop']]) {
+      await page.getByRole('textbox', { name: '搜索 AI 工具' }).fill(query)
+      assert.deepEqual(await page.locator('article[data-tool]').evaluateAll((cards) => cards.map((card) => card.dataset.tool)), [id])
+    }
   }))
 
   check('desktop and Antigravity cards cancel downloads but not the system installer', (shared) => withHost(shared, async (page) => {
@@ -458,18 +557,18 @@ export default function register({ check, open, visit }) {
     await page.mouse.move(4, 4)
     for (const size of [{ width: 1440, height: 900 }, { width: 1200, height: 760 }, { width: 960, height: 560 }]) {
       await resize(page, size)
-      for (const name of ['DeepSeek Harness', 'Codex 桌面端']) {
+      for (const name of ['DeepSeek', 'Codex 桌面端']) {
         const card = page.getByRole('article', { name, exact: true })
         await card.getByText('需要 Windows 授权').waitFor({ timeout: 3000 })
         await card.getByRole('button', { name: '继续安装' }).waitFor()
-        assert.equal((await card.innerText()).includes('至少 1 GB 可用空间'), name === 'DeepSeek Harness')
+        assert.equal((await card.innerText()).includes('至少 1 GB 可用空间'), name === 'DeepSeek')
         assert.deepEqual(await findCut(card), [], `${size.width} 宽时 ${name} 放不下`)
       }
       await shoot(page, `2-等授权-智能体-${size.width}`)
     }
-    const deepSeek = page.getByRole('article', { name: 'DeepSeek Harness', exact: true })
+    const deepSeek = page.getByRole('article', { name: 'DeepSeek', exact: true })
     await deepSeek.getByRole('button', { name: '需要 Windows 授权' }).click()
-    const dialog = page.getByRole('dialog', { name: 'DeepSeek Harness' })
+    const dialog = page.getByRole('dialog', { name: 'DeepSeek' })
     await dialog.getByRole('button', { name: '继续安装' }).waitFor()
     assert.match(await dialog.innerText(), /至少 1 GB 可用空间/)
     assert.deepEqual(await findCut(dialog.locator('.agents-dialog-body')), [])
@@ -477,7 +576,7 @@ export default function register({ check, open, visit }) {
     await page.keyboard.press('Escape')
     await dialog.waitFor({ state: 'detached' })
     await page.evaluate(() => window.world.showAgent('deepseek', { kind: 'checking' }))
-    await page.getByRole('article', { name: 'DeepSeek Harness', exact: true }).getByText('正在检测').waitFor()
+    await page.getByRole('article', { name: 'DeepSeek', exact: true }).getByText('正在检测').waitFor()
     await page.getByRole('button', { name: '首页' }).first().click()
     // 在「AI 智能体」装好以后，这一条跟着收掉。
     await page.evaluate(() => window.world.finish('dsh'))
@@ -487,17 +586,17 @@ export default function register({ check, open, visit }) {
   check('an installed tool says what to do next, and starting DeepSeek opens a new conversation with it', (shared) => withHost(shared, async (page) => {
     await page.evaluate(() => { window.world.missing('dsh') })
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
-    const card = page.getByRole('article', { name: 'DeepSeek Harness', exact: true })
+    const card = page.getByRole('article', { name: 'DeepSeek', exact: true })
     await card.getByRole('button', { name: '安装', exact: true }).waitFor()
     assert.match(await card.innerText(), /至少 1 GB 可用空间/)
     await page.evaluate(() => window.world.showAgent('deepseek', { kind: 'running', task: 'install', step: 'install', percent: null, cancellable: true }))
     await card.getByRole('progressbar').waitFor()
-    await page.evaluate(() => window.world.finish('dsh', 'DeepSeek Harness 已装好，可以开始对话'))
-    await page.getByText('DeepSeek Harness 已装好，可以在星芒里用，也可以打开原版', { exact: true }).waitFor({ timeout: 3000 })
+    await page.evaluate(() => window.world.finish('dsh', 'DeepSeek 已装好，可以开始对话'))
+    await page.getByText('DeepSeek 已装好，可以在星芒里用，也可以打开原版', { exact: true }).waitFor({ timeout: 3000 })
     await shoot(page, '6-装好以后')
-    await card.getByRole('button', { name: '管理 DeepSeek Harness' }).click()
-    const dialog = page.getByRole('dialog', { name: 'DeepSeek Harness' })
-    await dialog.getByText(/优先打开桌面版.*终端.*原版使用自己的账号设置/).waitFor()
+    await card.getByRole('button', { name: '管理 DeepSeek' }).click()
+    const dialog = page.getByRole('dialog', { name: 'DeepSeek' })
+    await dialog.getByText(/优先打开桌面端.*终端.*原版使用自己的账号设置/).waitFor()
     assert.doesNotMatch(await dialog.innerText(), /1 GB/)
     assert.equal(await dialog.getByRole('button', { name: '打开原版', exact: true }).count(), 1)
     assert.equal(await dialog.getByRole('button', { name: '在终端中打开', exact: true }).count(), 0)
@@ -509,8 +608,8 @@ export default function register({ check, open, visit }) {
 
   check('DeepSeek uses the terminal with an older snapshot and prefers the desktop app once detected', (shared) => withHost(shared, async (page) => {
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
-    const cli = page.getByRole('article', { name: 'DeepSeek Harness', exact: true })
-    const desktop = page.getByRole('article', { name: 'DeepSeek 桌面版', exact: true })
+    const cli = page.getByRole('article', { name: 'DeepSeek', exact: true })
+    const desktop = page.getByRole('article', { name: 'DeepSeek 桌面端', exact: true })
     const original = cli.getByRole('button', { name: '打开原版', exact: true })
     await cli.getByText('版本 1.0.0', { exact: true }).waitFor()
     assert.equal(await desktop.count(), 0)
@@ -538,8 +637,8 @@ export default function register({ check, open, visit }) {
       return window.world.showAgent('deepseek-desktop', { kind: 'unknown' })
     })
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
-    const card = page.getByRole('article', { name: 'DeepSeek 桌面版', exact: true })
-    const dialog = page.getByRole('dialog', { name: 'DeepSeek 桌面版', exact: true })
+    const card = page.getByRole('article', { name: 'DeepSeek 桌面端', exact: true })
+    const dialog = page.getByRole('dialog', { name: 'DeepSeek 桌面端', exact: true })
     const install = card.getByRole('button', { name: '安装', exact: true })
     const individual = ['agents.install', { toolIds: ['deepseek-desktop'] }]
     await card.getByRole('button', { name: '重新检测', exact: true }).click()
@@ -557,7 +656,7 @@ export default function register({ check, open, visit }) {
     await page.evaluate(() => window.world.showAgent('deepseek-desktop', { kind: 'running', task: 'install', step: 'download', percent: 37, cancellable: true }))
     await card.getByText('正在下载 37%', { exact: true }).waitFor()
     assert.equal(await card.getByRole('progressbar').getAttribute('aria-valuenow'), '37')
-    await card.getByRole('button', { name: '取消安装 DeepSeek 桌面版', exact: true }).click()
+    await card.getByRole('button', { name: '取消安装 DeepSeek 桌面端', exact: true }).click()
     await install.click()
     await page.evaluate(() => window.world.showAgent('deepseek-desktop', { kind: 'failed', task: 'install', reason: 'network', shortLabel: '安装未完成', title: '安装未完成', detail: '' }))
     await card.getByRole('button', { name: '重试', exact: true }).waitFor()
@@ -585,17 +684,17 @@ export default function register({ check, open, visit }) {
       return window.world.showAgent('deepseek-desktop', { kind: 'installed', version: '2.7.1', updateVersion: null })
     })
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
-    const card = page.getByRole('article', { name: 'DeepSeek 桌面版', exact: true })
-    const dialog = page.getByRole('dialog', { name: 'DeepSeek 桌面版', exact: true })
+    const card = page.getByRole('article', { name: 'DeepSeek 桌面端', exact: true })
+    const dialog = page.getByRole('dialog', { name: 'DeepSeek 桌面端', exact: true })
     const launch = ['launch', { toolId: 'deepseek-desktop' }]
     await card.getByRole('button', { name: '打开原版', exact: true }).click()
     assert.deepEqual(await calls(page), [launch])
     await page.evaluate(() => window.world.cancelOpen('deepseek-desktop'))
-    await card.getByRole('button', { name: '管理 DeepSeek 桌面版', exact: true }).click()
+    await card.getByRole('button', { name: '管理 DeepSeek 桌面端', exact: true }).click()
     await dialog.getByText(/原版使用自己的账号设置.*不会代填/).waitFor()
     assert.doesNotMatch(await dialog.innerText(), /API Key|账号来源|重新安装|更新|在星芒里用/)
     const uninstall = dialog.getByRole('button', { name: '卸载', exact: true })
-    const confirm = dialog.getByRole('group', { name: '卸载 DeepSeek 桌面版' })
+    const confirm = dialog.getByRole('group', { name: '卸载 DeepSeek 桌面端' })
     await uninstall.click()
     await confirm.getByText('只卸载程序，保留设置和历史对话。', { exact: true }).waitFor()
     await confirm.getByRole('button', { name: '取消' }).click()
@@ -626,12 +725,12 @@ export default function register({ check, open, visit }) {
       window.world.desktopUnsupported = true
     })
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
-    await page.getByLabel('搜索 AI 工具').fill('桌面版')
-    const card = page.getByRole('article', { name: 'DeepSeek 桌面版', exact: true })
-    await card.getByText('DeepSeek 还没有这种电脑的桌面版', { exact: true }).waitFor()
+    await page.getByLabel('搜索 AI 工具').fill('桌面端')
+    const card = page.getByRole('article', { name: 'DeepSeek 桌面端', exact: true })
+    await card.getByText('DeepSeek 还没有这种电脑的桌面端', { exact: true }).waitFor()
     assert.deepEqual(await findCut(card), [])
     await card.getByRole('button', { name: '查看命令行版', exact: true }).click()
-    const dialog = page.getByRole('dialog', { name: 'DeepSeek Harness', exact: true })
+    const dialog = page.getByRole('dialog', { name: 'DeepSeek', exact: true })
     await dialog.getByRole('button', { name: '安装', exact: true }).click()
     assert.deepEqual(await calls(page), [['agents.install', { toolIds: ['deepseek'] }]])
   }))
@@ -642,7 +741,7 @@ export default function register({ check, open, visit }) {
     await page.getByRole('menuitemradio', { name: /Codex/ }).click()
     await page.getByRole('button', { name: '切换 AI，当前：Codex' }).waitFor()
     await page.getByRole('button', { name: 'AI 智能体' }).first().click()
-    await page.getByRole('article', { name: 'DeepSeek Harness', exact: true }).getByRole('button', { name: '在星芒里用' }).click()
+    await page.getByRole('article', { name: 'DeepSeek', exact: true }).getByRole('button', { name: '在星芒里用' }).click()
     await startsWith(page, 'DeepSeek')
     await page.getByRole('button', { name: '返回 AI 智能体' }).waitFor()
     await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
@@ -925,15 +1024,15 @@ export default function register({ check, open, visit }) {
         await page.evaluate(([why, disk]) => {
           return Promise.all(['deepseek', 'codex-desktop'].map((id) => window.world.showAgent(id, { kind: 'failed', task: 'install', reason: why, ...(disk ? { diskSpace: disk } : {}), shortLabel: '安装未完成', title: '安装未完成', detail: '' })))
         }, [reason, diskSpace])
-        for (const name of ['DeepSeek Harness', 'Codex 桌面端']) {
+        for (const name of ['DeepSeek', 'Codex 桌面端']) {
           const card = page.getByRole('article', { name, exact: true })
           await card.getByText(title).waitFor({ timeout: 3000 })
           assert.deepEqual(await buttons(card), button ? [button] : [], `${name}：${title}`)
         }
         await shoot(page, `9-智能体-${reason}-${size.width}`)
-        assert.deepEqual(await findCut(page.getByRole('article', { name: 'DeepSeek Harness', exact: true })), [], `${size.width} 宽时“${title}”放不下`)
-        await page.getByRole('article', { name: 'DeepSeek Harness', exact: true }).getByText(title).click()
-        const details = page.getByRole('dialog', { name: 'DeepSeek Harness' })
+        assert.deepEqual(await findCut(page.getByRole('article', { name: 'DeepSeek', exact: true })), [], `${size.width} 宽时“${title}”放不下`)
+        await page.getByRole('article', { name: 'DeepSeek', exact: true }).getByText(title).click()
+        const details = page.getByRole('dialog', { name: 'DeepSeek' })
         await details.getByText(title).waitFor()
         assert.equal((await details.getByRole('alert').locator('p').innerText()).replace(/。$/, ''), home[reason], `${title} 两页说明不一样`)
         assert.deepEqual(await buttons(details), button ? [button] : [])
@@ -1014,7 +1113,7 @@ export default function register({ check, open, visit }) {
   ]) {
     check(`an agent launch shows the ${warning} warning once on home after a successful open`, (shared) => withHost(shared, async (page) => {
       const before = await launchOriginalAndGoHome(page)
-      await page.evaluate((text) => window.world.launchSucceeded('claude', text), message)
+      await page.evaluate((text) => window.world.launchSucceeded('claude', text, true), message)
       const notice = page.getByText(message, { exact: true })
       await notice.waitFor({ timeout: 3000 })
       assert.equal(await notice.count(), 1)
@@ -1032,7 +1131,7 @@ export default function register({ check, open, visit }) {
     await page.getByRole('button', { name: '客户 8 的账号', exact: true }).waitFor({ timeout: 3000 })
     assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
     assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
-    await page.evaluate((text) => window.world.launchSucceeded('claude', text), accountWarning)
+    await page.evaluate((text) => window.world.launchSucceeded('claude', text, true), accountWarning)
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     assert.equal(await page.getByText(accountWarning, { exact: true }).count(), 0)
   }))
@@ -1040,7 +1139,7 @@ export default function register({ check, open, visit }) {
   for (const change of ['switchAccount', 'expire']) {
     check(`an agent launch withdraws an already visible warning on home upon ${change}`, (shared) => withHost(shared, async (page) => {
       const before = await launchOriginalAndGoHome(page)
-      await page.evaluate((text) => window.world.launchSucceeded('claude', text), accountWarning)
+      await page.evaluate((text) => window.world.launchSucceeded('claude', text, true), accountWarning)
       const notice = page.getByText(accountWarning, { exact: true })
       await notice.waitFor({ timeout: 3000 })
       await page.evaluate((fn) => window.world[fn](), change)
@@ -1067,8 +1166,8 @@ export default function register({ check, open, visit }) {
     await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
     const readOnly = '已打开 Codex，所选文件夹为只读，AI 无法修改其中的文件'
     await page.evaluate(([account, folder]) => {
-      window.world.launchSucceeded('claude', account)
-      window.world.launchSucceeded('codex', folder)
+      window.world.launchSucceeded('claude', account, true)
+      window.world.launchSucceeded('codex', folder, true)
       window.world.launchSucceeded('codex-desktop', '已打开 Codex 桌面端')
     }, [accountWarning, readOnly])
     await page.getByText(accountWarning, { exact: true }).waitFor({ timeout: 3000 })
@@ -1100,12 +1199,122 @@ export default function register({ check, open, visit }) {
 
   const restartHint = '如果 Codex 桌面端还开着，请在 Codex 窗口中按 ⌘Q 完全退出，再点「打开原版」让新设置生效。'
 
+  async function openOtherAccountCards(page) {
+    await page.evaluate(async () => {
+      window.world.otherAccounts = new Set(['codex', 'codex-desktop'])
+      window.world.addDesktop()
+      await window.world.finish('codex')
+      await window.world.showAgent('codex-desktop', { kind: 'installed', version: '1.0', updateVersion: null })
+    })
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    const card = (name) => page.getByRole('article', { name, exact: true })
+    await card('Codex 桌面端').getByText('正在使用另一个账号', { exact: true }).waitFor()
+    return [card('Codex'), card('Codex 桌面端')]
+  }
+
+  check('account reminders fit large text and both Codex cards wait for the requested switch', (shared) => withHost(shared, async (page) => {
+    await resize(page, { width: 960, height: 560 })
+    const [cli, desktop] = await openOtherAccountCards(page)
+    await page.evaluate(async () => {
+      document.querySelector('.xm-app').dataset.largeText = 'true'
+      const sizes = [...document.querySelectorAll('.agents-card :is(b, button, .agents-account-reminder)')].map((node) => [node, parseFloat(getComputedStyle(node).fontSize)])
+      for (const [node, size] of sizes) if (size <= 20) node.style.fontSize = `${size + 2}px`
+      await document.fonts.ready
+    })
+    const useCurrent = (card) => card.getByRole('button', { name: '换成当前账号' })
+    const switching = (card) => card.getByRole('button', { name: '正在切换' })
+    for (const card of [cli, desktop]) {
+      assert.ok(await card.getByRole('button', { name: '打开原版' }).isEnabled())
+      assert.ok(await useCurrent(card).isEnabled())
+      assert.deepEqual(await findCut(card), [])
+    }
+    assert.ok(await page.locator('.agents-page .xm-scroll-view').evaluate((view) => view.scrollWidth <= view.clientWidth))
+    await useCurrent(desktop).evaluate((button) => { button.click(); button.click() })
+    await page.evaluate(() => window.world.sourceChanged('codex', '其他操作已完成'))
+    for (const card of [cli, desktop]) assert.ok(await switching(card).isDisabled())
+    assert.deepEqual((await calls(page)).filter(([name]) => name === 'setSource'), [['setSource', { toolId: 'codex-desktop', source: 'account', onlyIfAnotherAccount: true }]])
+    await page.evaluate(() => window.world.sourceChanged('codex-desktop', '未能切换，请重试', { tone: 'problem' }))
+    await useCurrent(cli).click()
+    assert.deepEqual((await calls(page)).at(-1), ['setSource', { toolId: 'codex', source: 'account', onlyIfAnotherAccount: true }])
+    await page.evaluate(async () => {
+      window.world.otherAccounts.clear()
+      await window.world.finish('codex')
+      window.world.sourceChanged('codex')
+    })
+    await page.getByText('正在使用另一个账号', { exact: true }).first().waitFor({ state: 'detached' })
+    assert.equal(await page.locator('.agents-account-reminder').count(), 0)
+    await desktop.getByRole('button', { name: '打开原版' }).click()
+    assert.deepEqual((await calls(page)).at(-1), ['launch', { toolId: 'codex-desktop' }])
+  }))
+
+  check('a refused account switch can be retried and a late rejection stays with the old login', (shared) => withHost(shared, async (page) => {
+    const [cli] = await openOtherAccountCards(page)
+    const switchButton = cli.getByRole('button', { name: '换成当前账号' })
+    await page.evaluate(() => {
+      window.world.changeSource = () => new Promise((resolve) => {
+        window.world.refuse = () => resolve({ ok: false, error: { code: 'TOOL_BUSY', customerMessage: '工具正在使用中，请稍后再试。', retryable: true } })
+      })
+    })
+    await switchButton.click()
+    await page.evaluate(() => window.world.refuse())
+    await page.getByText('工具正在使用中，请稍后再试。', { exact: true }).waitFor()
+    await switchButton.click()
+    await page.evaluate(() => {
+      window.world.switchAccount()
+      window.world.sourceChanged('codex', '旧账号的操作完成了')
+    })
+    await page.getByRole('button', { name: '客户 8 的账号' }).waitFor({ timeout: 3000 })
+    await page.evaluate(() => window.world.refuse())
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+  }))
+
+  check('choosing the account from management still sends an ordinary source change', (shared) => withHost(shared, async (page) => {
+    const [cli] = await openOtherAccountCards(page)
+    await cli.getByRole('button', { name: '管理 Codex', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'Codex', exact: true })
+    await dialog.getByRole('radio', { name: /星芒账号/ }).click()
+    assert.deepEqual((await calls(page)).at(-1), ['setSource', { toolId: 'codex', source: 'account' }])
+  }))
+
+  async function openModels(page) {
+    await page.evaluate(() => {
+      window.world.codexModel = 'model-a'
+      return window.world.finish('codex')
+    })
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    await page.getByRole('button', { name: '管理 Codex', exact: true }).click()
+    const model = page.getByRole('button', { name: '默认模型：model-a' })
+    await model.click()
+    await page.getByRole('menuitemradio', { name: 'model-b' }).waitFor({ timeout: 3000 })
+    return model
+  }
+
+  check('choosing the current agent model closes the menu without sending a change', (shared) => withHost(shared, async (page) => {
+    const model = await openModels(page)
+    await page.getByRole('menuitemradio', { name: 'model-a', checked: true }).click()
+    await page.getByRole('menu').waitFor({ state: 'detached' })
+    assert.deepEqual((await calls(page)).filter(([name]) => name === 'setModel'), [])
+    await model.click()
+    await page.getByRole('menuitemradio', { name: 'model-b' }).click()
+    assert.deepEqual((await calls(page)).filter(([name]) => name === 'setModel'), [['setModel', { toolId: 'codex', modelId: 'model-b' }]])
+  }))
+
+  check('expired agent details never request another model list behind the login dialog', (shared) => withHost(shared, async (page) => {
+    await openModels(page)
+    await page.keyboard.press('Escape')
+    await endLogin(page, 'expire')
+    await nextPaint(page)
+    assert.deepEqual((await calls(page)).filter(([name]) => name === 'listModels'), [['listModels', { toolId: 'codex' }]])
+  }))
+
   async function chooseOfficial(page, reply) {
     await page.evaluate(async (mode) => {
       await window.world.finish('codex')
       window.world.changeSource = () => {
-        const failure = { ok: false, error: { code: 'TOOL_BUSY', customerMessage: '正在处理上一次切换。', retryable: true } }
+        const failure = { ok: false, error: { code: 'TOOL_BUSY', customerMessage: 'Codex 正在处理上一项操作，请稍后再试。', retryable: true } }
         if (mode === 'busy') return Promise.resolve(failure)
+        if (mode === 'unchanged') return Promise.resolve({ ok: true, data: { accepted: true, noChange: true } })
         if (mode === 'throw') throw new Error('unavailable')
         if (mode === 'wait') return new Promise((resolve, reject) => {
           window.world.refuse = () => resolve(failure)
@@ -1119,6 +1328,74 @@ export default function register({ check, open, visit }) {
     await page.getByRole('dialog', { name: 'Codex', exact: true }).getByRole('radio', { name: /官方账号/ }).click()
     assert.deepEqual((await calls(page)).at(-1), ['setSource', { toolId: 'codex', source: 'official' }])
   }
+
+  for (const kind of ['source', 'model']) {
+    check(`an accepted ${kind} change follows the customer home exactly once and releases its listener`, (shared) => withHost(shared, async (page) => {
+      const before = await page.evaluate(() => window.world.accountListeners())
+      if (kind === 'source') await chooseOfficial(page, 'accepted')
+      else {
+        await openModels(page)
+        await page.getByRole('menuitemradio', { name: 'model-b' }).click()
+      }
+      await page.keyboard.press('Escape')
+      await goHome(page)
+      const message = kind === 'source' ? '账号未能切换，请重新检查账号来源。' : '默认模型已更改'
+      await page.evaluate(([text, hint, kind]) => {
+        window.world.sourceChanged('claude', '其他工具的结果')
+        window.world.sourceChanged('codex', text, kind === 'source' ? { tone: 'problem' } : { restartHint: hint })
+        window.world.sourceChanged('codex', '下一次调整的结果')
+      }, [message, restartHint, kind])
+      const notice = page.locator('.xm-toast > span')
+      await notice.waitFor({ timeout: 3000 })
+      assert.equal(await notice.innerText(), kind === 'source' ? message : `${message}\n${restartHint}`)
+      assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+      assert.equal(await page.evaluate(() => window.world.accountListeners()), before + 1)
+      await endLogin(page, 'switchAccount')
+      assert.equal(await page.locator('.xm-toast').count(), 0)
+      assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
+    }))
+  }
+
+  check('a source change already applied by the host does not wait for a notice', (shared) => withHost(shared, async (page) => {
+    const before = await page.evaluate(() => window.world.accountListeners())
+    await chooseOfficial(page, 'unchanged')
+    await page.keyboard.press('Escape')
+    await goHome(page)
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+    assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
+  }))
+
+  check('returning to agents before a source change finishes keeps a single subscription and toast', (shared) => withHost(shared, async (page) => {
+    const before = await page.evaluate(() => window.world.accountListeners())
+    await chooseOfficial(page, 'accepted')
+    await page.keyboard.press('Escape')
+    await goHome(page)
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    await page.getByRole('article', { name: 'Codex', exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 1)
+    await page.evaluate(() => window.world.sourceChanged('codex'))
+    await page.getByText('账号已切换', { exact: true }).waitFor({ timeout: 3000 })
+    await goHome(page)
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+    assert.equal(await page.evaluate(() => window.world.accountListeners()), before + 1)
+    await endLogin(page, 'switchAccount')
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+    assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
+  }))
+
+  check('an accepted source change is dropped when the login expires after leaving the page', (shared) => withHost(shared, async (page) => {
+    const before = await page.evaluate(() => window.world.accountListeners())
+    await chooseOfficial(page, 'accepted')
+    await page.keyboard.press('Escape')
+    await goHome(page)
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 1)
+    await endLogin(page, 'expire')
+    await page.evaluate(() => window.world.sourceChanged('codex'))
+    await nextPaint(page)
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+    assert.equal(await page.evaluate(() => window.world.agentListeners()), 0)
+    assert.equal(await page.evaluate(() => window.world.accountListeners()), before)
+  }))
 
   check('a source switch refused after leaving the page does not reach a new login', (shared) => withHost(shared, async (page) => {
     const before = await page.evaluate(() => window.world.accountListeners())
@@ -1137,7 +1414,7 @@ export default function register({ check, open, visit }) {
   for (const [change, reply, late] of [['switchAccount', 'busy', 'refuse'], ['expire', 'throw', 'rejectChange']]) {
     check(`a source switch refusal follows the customer home but clears with the queued result upon ${change}`, (shared) => withHost(shared, async (page) => {
       await chooseOfficial(page, reply)
-      const refusal = page.getByText(reply === 'busy' ? '正在处理上一次切换。' : '操作未完成，请重试', { exact: true })
+      const refusal = page.getByText(reply === 'busy' ? 'Codex 正在处理上一项操作，请稍后再试。' : '操作未完成，请重试', { exact: true })
       await refusal.waitFor({ timeout: 3000 })
       await page.evaluate(() => window.world.sourceChanged('codex', '上一次切换没有完成。', { tone: 'problem' }))
       await page.keyboard.press('Escape')
@@ -1230,6 +1507,30 @@ export default function register({ check, open, visit }) {
     await page.evaluate(() => window.world.saved())
     await form.waitFor({ state: 'detached' })
     assert.equal(await page.locator('.xm-toast > span').innerText(), 'API Key 已保存')
+  }))
+
+  check('a transient account refusal leaves a useful inline retry in the personal key dialog', (shared) => withHost(shared, async (page) => {
+    const form = await openKeyForm(page, 'Codex')
+    await page.evaluate(() => window.world.busySaving())
+    await form.getByRole('button', { name: '保存', exact: true }).waitFor({ timeout: 3000 })
+    assert.match(await form.getByRole('alert').innerText(), /请稍后重试/)
+    assert.equal(await form.getByLabel('API Key', { exact: true }).getAttribute('type'), 'password')
+    assert.doesNotMatch(await page.locator('body').innerText(), /preview-only/)
+    assert.equal(await page.locator('.xm-toast').count(), 0)
+    await form.getByRole('button', { name: '保存', exact: true }).click()
+    await form.getByRole('button', { name: '正在验证' }).waitFor()
+    await page.evaluate(() => window.world.saved())
+    await form.waitFor({ state: 'detached' })
+    assert.equal(await page.locator('.xm-toast > span').innerText(), 'API Key 已保存')
+  }))
+
+  check('the personal key field never echoes the submitted text in a failed validation message', (shared) => withHost(shared, async (page) => {
+    const form = await openKeyForm(page, 'Codex')
+    await page.evaluate(() => window.world.notSaved('验证失败：preview-only。'))
+    await form.getByRole('button', { name: '保存', exact: true }).waitFor({ timeout: 3000 })
+    assert.ok(!(await page.locator('body').innerText()).includes('preview-only'))
+    assert.match(await form.getByRole('alert').innerText(), /重新检测/)
+    assert.equal(await page.locator('.xm-toast').count(), 0)
   }))
 
   check('a delayed personal key confirmation never reaches another account', (shared) => withHost(shared, async (page) => {
@@ -1339,7 +1640,7 @@ export default function register({ check, open, visit }) {
       for (const step of steps) {
         await show(step)
         await shoot(page, `7-智能体-${step[0]}-${size.width}`)
-        for (const name of ['DeepSeek Harness', 'Codex 桌面端']) {
+        for (const name of ['DeepSeek', 'Codex 桌面端']) {
           const card = page.getByRole('article', { name, exact: true })
           await card.getByRole('progressbar').waitFor()
           assertProgress(await card.innerText(), step, name)

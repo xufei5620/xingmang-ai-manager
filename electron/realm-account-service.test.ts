@@ -1,4 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
+import { createFakeConversations } from './automations/fake-conversations.test-support'
+import { createAutomationService } from './automations/service'
+import type { AutomationState } from './automations/store'
+import { createMailBench, mailFrom } from './mail/mail-service.test-support'
 import { createRealmAccountService, type RealmAccountServiceOptions, type RealmAccountSiteId } from './realm-account-service'
 import { createRealmAccountVault, createSessionRealmAccountVault, realmVaultKeyStoreRefusedMessage, RealmVaultStorageError, type RealmVaultStorage } from './realm-account-vault'
 import { parseRealmSavedAccount, RealmAccountError, type RealmSavedAccount } from './realm-account'
@@ -41,7 +45,7 @@ function vaultFixture() {
       content = replacement
     },
   }
-  return { vault: createRealmAccountVault(storage), content: () => content, backup: () => backup,
+  return { vault: createRealmAccountVault(storage), reopen: () => createRealmAccountVault(storage), content: () => content, backup: () => backup,
     corrupt: (value = Buffer.from('test-unreadable-ciphertext').toString('base64')) => { content = value },
     fail: (value: boolean) => { fail = value }, available: (value: boolean) => { available = value } }
 }
@@ -129,6 +133,17 @@ function fixture(overrides: Partial<RealmAccountServiceOptions> = {}) {
     loginToken: (token: string) => { loginToken = token } }
 }
 const login = { username: 'same@example.test', password: 'test-password', siteId: 'solov' as const }
+
+function rejectRestore(f: ReturnType<typeof fixture>, failure: 'invalid' | 'unauthorized' | 'offline') {
+  const create = f.options.createClient
+  f.options.createClient = (site, callback) => {
+    const handle = create(site, callback)
+    const client = f.clients.at(-1)!
+    if (failure === 'invalid') client.restoreValid = false
+    else client.restoreError = new RealmAccountError(failure === 'offline' ? 'NETWORK' : 'UNAUTHORIZED')
+    return handle
+  }
+}
 
 describe('realm account service', () => {
   it('promotes the real login client without a second refresh or restore', async () => {
@@ -521,6 +536,56 @@ describe('realm account service', () => {
     expect(afterLogin.mock.calls).toEqual([[owner]])
   })
 
+  it.each(['solov', 'solov-api'] as const)('skips missed schedules after a rejected %s startup and a second restart', async (siteId) => {
+    const first = fixture()
+    const record = saved(siteId)
+    await first.vault.activate(record)
+    rejectRestore(first, 'invalid')
+    expect(await first.service.restoreActive()).toBe(false)
+    expect(await first.vault.active()).toBeNull()
+
+    // 没开过任务和邮箱就退出。新进程只收到上一份存档，没有上次的监听器和账号对象。
+    const events: string[] = []
+    const next = fixture({ vault: first.reopen(), onTransitionSettled: () => { events.push('settled') } })
+    expect(await next.service.restoreActive()).toBe(false)
+    next.service.onSessionExpired?.(owner => events.push(`${owner.realmId}/${owner.userId}`))
+    await next.service.login({ ...login, siteId: siteId === 'solov' ? 'solov-api' : 'solov' })
+    await expect(next.service.login({ ...login, siteId, password: 'bad' })).rejects.toMatchObject({ code: 'UNAUTHORIZED' })
+    expect(events).toEqual(['settled', 'settled', 'settled'])
+    events.length = 0
+    await next.service.login({ ...login, siteId })
+    expect(events).toEqual([`${record.realmId}/7`, 'settled'])
+    const normal = fixture({ vault: first.reopen() })
+    const expired = vi.fn()
+    normal.service.onSessionExpired?.(expired)
+    expect(await normal.service.restoreActive()).toBe(true)
+    expect(expired).not.toHaveBeenCalled()
+  })
+
+  it.each(['invalid', 'unauthorized'] as const)('remembers only the rejected saved login across restarts (%s)', async (failure) => {
+    const first = fixture()
+    await first.service.login(login)
+    await first.service.login({ ...login, siteId: 'solov-api' })
+    const [target] = await first.service.listSavedAccounts()
+    rejectRestore(first, failure)
+    const expired = vi.fn()
+    first.service.onSessionExpired?.(expired)
+    await expect(first.service.switchSavedAccount(target.id)).rejects.toMatchObject({ code: 'SAVED_EXPIRED' })
+    const owner = { realmId: 'xm-account', userId: '7' }
+    expect(expired.mock.calls).toEqual([[owner]])
+    expect(first.service.hasExpiredRestore()).toBe(false)
+    expect(await first.service.listSavedAccounts()).toHaveLength(2)
+
+    const next = fixture({ vault: first.reopen() })
+    const replay = vi.fn()
+    next.service.onSessionExpired?.(replay)
+    expect(await next.service.restoreActive()).toBe(true)
+    expect(next.service.getSiteId()).toBe('solov-api')
+    expect(replay).not.toHaveBeenCalled()
+    await next.service.login(login)
+    expect(replay.mock.calls).toEqual([[owner]])
+  })
+
   it('persists logout before clearing the active client and never restores it again', async () => {
     const f = fixture()
     await f.service.login(login)
@@ -590,6 +655,71 @@ describe('realm account service', () => {
       expect(restarted.client.getSessionState().authenticated).toBe(false)
     }
   })
+  describe('stalled startup during a two-factor login', () => {
+    async function stalledLogin() {
+      const f = fixture()
+      await f.vault.activate(saved('solov', '42'))
+      const active = vi.fn(f.vault.active)
+      const service = createRealmAccountService({ ...f.options, vault: { ...f.vault, active } })
+      f.restoredIdentity(() => { throw new RealmAccountError('UNAVAILABLE') })
+      await expect(service.restoreActive()).rejects.toMatchObject({ code: 'UNAVAILABLE' })
+      f.restoredIdentity((siteId, value) => saved(siteId, value.userId, 'test-rotated-once'))
+      return { ...f, active, service }
+    }
+
+    it('does not reconnect the previous account while entering or correcting the code', async () => {
+      const { service, active, vault, quiesce } = await stalledLogin()
+      await expect(service.login({ ...login, password: 'needs-2fa' })).rejects.toBeInstanceOf(NewApiTwoFactorRequiredError)
+      active.mockClear()
+      quiesce.mockClear()
+      await expect(service.restoreActive()).resolves.toBe(false)
+      expect(service.client.getSessionState().authenticated).toBe(false)
+      expect(quiesce).not.toHaveBeenCalled()
+      await expect(service.completeTwoFactorLogin('wrong')).rejects.toThrow('验证码错误')
+      await expect(service.restoreActive()).resolves.toBe(false)
+      expect(active).not.toHaveBeenCalled()
+      expect((await vault.active())?.userId).toBe('42')
+      await expect(service.completeTwoFactorLogin('123456')).resolves.toMatchObject({ account: { userId: 7 } })
+      expect(service.stalledAccount()).toBeNull()
+      expect((await vault.active())?.userId).toBe('7')
+    })
+
+    it('discards a retry still reading the previous account when verification begins', async () => {
+      const { service, active, vault, quiesce } = await stalledLogin()
+      const reading = deferred<void>()
+      const release = deferred<void>()
+      active.mockImplementationOnce(async () => {
+        reading.resolve()
+        await release.promise
+        return vault.active()
+      })
+      const retry = service.restoreActive()
+      await reading.promise
+      await expect(service.login({ ...login, password: 'needs-2fa' })).rejects.toBeInstanceOf(NewApiTwoFactorRequiredError)
+      quiesce.mockClear()
+      release.resolve()
+      await expect(retry).resolves.toBe(false)
+      expect(quiesce).not.toHaveBeenCalled()
+      expect(await vault.active()).toEqual(saved('solov', '42'))
+      await expect(service.completeTwoFactorLogin('123456')).resolves.toMatchObject({ account: { userId: 7 } })
+    })
+
+    for (const exit of ['cancel', 'expire'] as const) it(`resumes the saved login after the challenge ends (${exit})`, async () => {
+      vi.useFakeTimers()
+      try {
+        const { service } = await stalledLogin()
+        await expect(service.login({ ...login, password: 'needs-2fa' })).rejects.toBeInstanceOf(NewApiTwoFactorRequiredError)
+        await expect(service.restoreActive()).resolves.toBe(false)
+        expect(service.stalledAccount()).toEqual({ siteId: 'solov', userId: 42 })
+        if (exit === 'cancel') service.cancelTwoFactorLogin()
+        else vi.advanceTimersByTime(300_001)
+        await expect(service.restoreActive()).resolves.toBe(true)
+        expect(service.client.getSessionState().account?.userId).toBe(42)
+        await expect(service.completeTwoFactorLogin('123456')).rejects.toBeInstanceOf(NewApiTwoFactorExpiredError)
+      } finally { vi.useRealTimers() }
+    })
+  })
+
   it('keeps an unreachable login as retrying and settles it on the next restore', async () => {
     for (const outcome of ['restored', 'expired'] as const) {
       const f = fixture()
@@ -773,7 +903,7 @@ describe('realm account service', () => {
     expect(() => createRealmAccountService({ ...f.options, startupRetryDelayMs: 10001 })).toThrow(RealmAccountError)
   })
   // 全面检测 Q9：等重试的那段网络请求不占账号锁，工具页的读取、打开、保存照常。
-  for (const interrupt of ['none', 'login'] as const) {
+  for (const interrupt of ['none', 'login', 'two-factor'] as const) {
     it(`keeps tool work running while a stalled login retries (${interrupt})`, async () => {
       const f = fixture()
       await f.vault.activate(saved('solov-api', '42'))
@@ -799,6 +929,16 @@ describe('realm account service', () => {
       await vi.waitFor(() => expect(f.clients.at(-1)!.restore).toHaveBeenCalled())
       expect(() => restarted.assertReady()).not.toThrow()
       expect(restarted.client.getSessionRevision!()).toBe(revision)
+      if (interrupt === 'two-factor') {
+        await expect(restarted.login({ ...login, password: 'needs-2fa' })).rejects.toBeInstanceOf(NewApiTwoFactorRequiredError)
+        f.quiesce.mockClear()
+        release()
+        await expect(retry).resolves.toBe(false)
+        expect(f.quiesce).not.toHaveBeenCalled()
+        expect(await f.vault.active()).toEqual(saved('solov-api', '42', 'test-rotated-once'))
+        await expect(restarted.completeTwoFactorLogin('123456')).resolves.toMatchObject({ account: { userId: 7 } })
+        return
+      }
       if (interrupt === 'login') {
         // 用户在等的时候自己登录了：那一次说了算，重试不再改动当前身份。
         await restarted.login(login)
@@ -937,6 +1077,89 @@ describe('realm account service', () => {
     await expect(f.service.client.revokeLoginSession('test-current-session')).resolves.toEqual({ revoked: true, current: true })
     expect(f.service.client.getSessionState().authenticated).toBe(false)
     expect(await f.vault.active()).toBeNull()
+  })
+})
+
+describe.each(['solov', 'solov-api'] as const)('scheduled work after signing back in on %s', (siteId) => {
+  it.each([
+    ['startup', 'invalid'], ['switch', 'invalid'], ['startup', 'offline'], ['switch', 'offline'],
+  ] as const)('resumes both schedules once at the right slot after %s (%s)', async (path, failure) => {
+    const lease = { siteId: siteId === 'solov' ? 'xm' : 'api', userId: 7, sessionRevision: 1 } as const
+    const signIn = { ...login, siteId }
+    const first = fixture()
+    await first.service.login(signIn)
+    const morning = await createMailBench({ now: new Date(2026, 11, 26, 7) })
+    await morning.service.switchAccount(lease)
+    await morning.settle()
+    morning.servers.qq.options.mails.push(mailFrom(1, morning.clock))
+    await morning.connect()
+    await morning.accept()
+    await morning.service.dispose()
+
+    const chats = createFakeConversations()
+    let state: AutomationState = { tasks: [], runs: [] }
+    function tasksAt(bench: typeof morning) {
+      return createAutomationService({
+        store: { read: async () => state, write: async (_owner, next) => { state = next }, refreshPrevious: async () => {} },
+        conversations: chats.port, now: () => bench.clock, startDelay: () => 0,
+        setTimer(callback, delay) {
+          const timer = { callback, at: bench.clock.getTime() + delay }
+          bench.timers.add(timer)
+          return () => { bench.timers.delete(timer) }
+        },
+        host: { chooseFolder: async () => null, resolveFolder: async () => null, notify: () => {},
+          readLaunchAtLogin: async () => false, writeLaunchAtLogin: async () => {} },
+        limiter: { acquire: async () => {} }, onError: error => { bench.errors.push(error) },
+      })
+    }
+    const original = tasksAt(morning)
+    await original.switchAccount(lease)
+    expect(await original.createTask({ draft: {
+      templateId: null, title: '日报', content: '汇总', schedule: { frequency: 'daily', time: '09:00' },
+      providerId: 'codex', folderId: null, notifyOnCompletion: false,
+    } })).toMatchObject({ ok: true })
+    await original.dispose()
+
+    // 两个计划还没打开就退出。三个阶段只共用账号库、任务和邮件存档。
+    const failed = fixture({ vault: first.reopen() })
+    if (path === 'switch') await failed.service.login({ ...login, siteId: siteId === 'solov' ? 'solov-api' : 'solov' })
+    rejectRestore(failed, failure)
+    if (path === 'switch') {
+      const [target] = await failed.service.listSavedAccounts()
+      await expect(failed.service.switchSavedAccount(target.id)).rejects.toMatchObject({
+        code: failure === 'offline' ? 'NETWORK' : 'SAVED_EXPIRED',
+      })
+    } else if (failure === 'offline') await expect(failed.service.restoreActive()).rejects.toMatchObject({ code: 'NETWORK' })
+    else expect(await failed.service.restoreActive()).toBe(false)
+
+    const mail = await createMailBench({ now: new Date(2026, 11, 27, 10), disk: morning.disk })
+    const tasks = tasksAt(mail)
+    const next = fixture({ vault: first.reopen() })
+    next.service.onSessionExpired?.(owner => { void tasks.expireAccount(owner) })
+    next.service.onSessionExpired?.(owner => { void mail.service.pause('expired', owner) })
+    try {
+      mail.servers.qq.options.mails.push(mailFrom(2, new Date(2026, 11, 27, 7)))
+      await next.service.login(signIn)
+      await tasks.switchAccount(lease)
+      await mail.service.switchAccount(lease)
+      await mail.settle()
+      for (let i = 0; i < 12; i++) { tasks.wake(); mail.service.wake() }
+      await mail.advance(60_000)
+      const counts = () => [chats.sent.length, mail.servers.qq.hosts.length, mail.model.calls.length]
+      expect(counts()).toEqual(failure === 'offline' ? [1, 1, 1] : [0, 0, 0])
+      if (failure === 'offline') {
+        expect(state.runs[0].trigger).toBe('catch-up')
+      } else {
+        mail.servers.qq.options.mails.push(mailFrom(3, mail.clock))
+        await mail.advance(23 * 3_600_000)
+        expect(counts()).toEqual([1, 1, 1])
+        expect(state.runs[0].trigger).toBe('schedule')
+      }
+      expect(mail.errors).toEqual([])
+    } finally {
+      await tasks.dispose()
+      await mail.service.dispose()
+    }
   })
 })
 

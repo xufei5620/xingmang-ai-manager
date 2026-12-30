@@ -59,13 +59,14 @@ function createFixture(change: { readonly [TName in keyof MailApi]?: Handler } =
   const queue = createToastQueue((message) => { visible = message })
   const openRecharge = vi.fn()
   const leave = vi.fn((open: () => void) => open())
+  const service = { ...api, subscribe } as unknown as MailApi
   const controller = createMailController({
-    api: { ...api, subscribe } as unknown as MailApi, memory, leave, writeClipboard: async () => undefined,
+    api: service, memory, leave, writeClipboard: async () => undefined,
     notify: (message) => { toasts.push(message); queue.show(message) }, openRecharge,
   })
   const stop = controller.start()
   return {
-    controller, memory, toasts, stop, leave,
+    controller, memory, service, toasts, stop, leave,
     dismiss() {
       const message = visible
       if (message) queue.dismiss(message.key)
@@ -301,6 +302,80 @@ describe('mail controller', () => {
     expect(reopened.controller.getSnapshot()).toMatchObject({ connecting: 'gmail', connectionFailure: null })
     await retry
     expect(reopened.controller.getSnapshot().connectionFailure).toBeNull()
+  })
+
+  it('keeps the first form locked until the current session confirms the mailbox state', async () => {
+    const empty = { ...mailState, enabled: false, mailboxes: [], reports: [] }
+    const earlier = delayed()
+    const current = delayed()
+    const fixture = createFixture({ getState: vi.fn().mockResolvedValueOnce(ok(empty)).mockImplementation(earlier.read) })
+    const { controller } = fixture
+    await fixture.settle()
+    controller.show({ screen: 'setup', step: 'credential', providerId: 'gmail', from: 'setup' })
+    controller.reloadState()
+    fixture.stop()
+    const stop = controller.start({ ...fixture.service, getState: vi.fn().mockImplementation(current.read) })
+    earlier.finish(ok(mailState))
+    await fixture.settle()
+    expect(controller.getSnapshot()).toMatchObject({ state: null, unconfirmedSetup: empty })
+    expect((await controller.actions.connect({ providerId: 'gmail', address: 'test@example.invalid', credential: 'mock' })).error).toContain('重新读取')
+    expect(fixture.inputsOf('connectMailbox')).toHaveLength(0)
+    current.finish(ok(empty))
+    await fixture.settle()
+    expect(controller.getSnapshot()).toMatchObject({ state: empty, unconfirmedSetup: null })
+    stop()
+  })
+
+  it('does not apply a late settings reply or start a queued translation on the renewed session', async () => {
+    const pending = delayed()
+    const fixture = createFixture({ updateSettings: pending.read })
+    const { controller, service } = fixture
+    await fixture.settle()
+    controller.actions.setFiltered('bank', true)
+    const translating = controller.actions.translate({ reportId, mailId: 'mia' })
+    await fixture.settle()
+    fixture.stop()
+    const latest = { ...mailState, settings: { ...mailState.settings, revision: mailState.settings.revision + 2 } }
+    const stop = controller.start({ ...service, getState: async () => ok(latest) })
+    await fixture.settle()
+    pending.finish(ok({ ...mailState.settings, revision: mailState.settings.revision + 1 }))
+    expect((await translating).error).toContain('未发送')
+    expect(fixture.inputsOf('translateMail')).toHaveLength(0)
+    expect(controller.getSnapshot().state?.settings).toEqual(latest.settings)
+    stop()
+  })
+
+  it('does not replace a renewed session with an earlier disconnect snapshot', async () => {
+    const pending = delayed()
+    const fixture = createFixture({ disconnectMailbox: pending.read })
+    await fixture.settle()
+    const disconnecting = fixture.controller.actions.disconnect('box-qq')
+    fixture.stop()
+    const latest = { ...mailState, runningReportId: 'new' }
+    const stop = fixture.controller.start({ ...fixture.service, getState: async () => ok(latest) })
+    await fixture.settle()
+    pending.finish(ok(remaining))
+    await disconnecting
+    expect(fixture.controller.getSnapshot().state).toEqual(latest)
+    stop()
+  })
+
+  it('reports a submitted connection failure after renewal without keeping the submitted form', async () => {
+    const pending = delayed()
+    const fixture = createFixture({ connectMailbox: pending.read }, { ...mailState, enabled: false, mailboxes: [], reports: [] })
+    const { controller } = fixture
+    await fixture.settle()
+    controller.show({ screen: 'setup', step: 'credential', providerId: 'gmail', from: 'setup' })
+    const connecting = controller.actions.connect({ providerId: 'gmail', address: 'test@example.invalid', credential: 'mock' })
+    fixture.stop()
+    const stop = controller.start({ ...fixture.service })
+    expect(controller.getSnapshot()).toMatchObject({ state: null, unconfirmedSetup: null, connecting: 'gmail' })
+    await fixture.settle()
+    pending.finish(fail('CREDENTIAL_REJECTED', '授权码不正确'))
+    await connecting
+    expect(controller.getSnapshot()).toMatchObject({ connecting: null, connectionFailure: '授权码不正确' })
+    expect(fixture.inputsOf('connectMailbox')).toHaveLength(1)
+    stop()
   })
 
   it('ignores an older empty read when the first connection succeeds during a session renewal', async () => {

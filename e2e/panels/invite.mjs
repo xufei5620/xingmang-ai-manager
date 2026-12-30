@@ -69,6 +69,8 @@ export default function register({ check, open }) {
     assert.deepEqual(await page.evaluate(() => window.transfers), [{ kind: 'amount', amount: 5 }])
     await page.evaluate(() => window.finishTransfer())
     await dialog.waitFor({ state: 'detached' })
+    // 第一笔返回以后也不能再补交一次。
+    assert.equal(await page.evaluate(() => window.transfers.length), 1)
   })
 
   check('an account that can only move everything cannot edit the amount', async (page) => {

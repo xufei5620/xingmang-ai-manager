@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it } from 'vitest'
 import { ExternalClientOwnershipStore } from './external-client-ownership'
 import type { ExternalToolId } from './external-tool-config'
@@ -24,6 +25,46 @@ afterEach(() => {
 })
 
 describe('external client configuration ownership', () => {
+  it('only recognizes another account’s managed configuration with the original tool, route and credential', async () => {
+    const f = fixture()
+    const other = 'solov:100000008'
+    expect(await f.store.readOtherAccountMatcher(owner)).toBeNull()
+    expect(fs.existsSync(f.directory)).toBe(false)
+    await f.store.write('workbuddy', other, endpoint, apiKey, 'configured')
+    const matches = await f.store.readOtherAccountMatcher(owner)
+    expect(matches?.('workbuddy', endpoint, apiKey)).toBe(true)
+    expect(matches?.('workbuddy', endpoint + '/', apiKey)).toBe(true)
+    expect(matches?.('claudeDesktop', endpoint, apiKey)).toBe(false)
+    expect(matches?.('workbuddy', 'https://api.solov.cc/v1', apiKey)).toBe(false)
+    fc.assert(fc.property(fc.string().filter((key) => key !== apiKey), (key) => {
+      expect(matches?.('workbuddy', endpoint, key)).toBe(false)
+    }))
+    await f.store.write('workbuddy', owner, endpoint, apiKey, 'account')
+    expect((await f.store.readOtherAccountMatcher(owner))?.('workbuddy', endpoint, apiKey)).not.toBe(true)
+  })
+
+  it('excludes manual, unknown, ambiguous and retired sources even if a saved identity matches', async () => {
+    const f = fixture()
+    await f.store.write('workbuddy', 'old', endpoint, apiKey, 'manual')
+    await f.store.write('workbuddy', 'other', endpoint, apiKey, 'account')
+    await f.store.write('claudeDesktop', 'old', endpoint, apiKey)
+    await f.store.write('opencode', 'old', endpoint, apiKey, 'configured')
+    const matches = await f.store.readOtherAccountMatcher(owner)
+    for (const tool of ['workbuddy', 'claudeDesktop', 'opencode'] as const) {
+      expect(matches?.(tool, endpoint, apiKey)).not.toBe(true)
+    }
+  })
+
+  it('does not infer another account from invalid, renamed or unreadable records', async () => {
+    const f = fixture()
+    await f.store.write('workbuddy', owner, endpoint, apiKey, 'account')
+    const original = f.recordPath()
+    fs.copyFileSync(original, path.join(f.directory, 'copy.json'))
+    fs.writeFileSync(original, '{broken')
+    expect((await f.store.readOtherAccountMatcher('other'))?.('workbuddy', endpoint, apiKey)).not.toBe(true)
+    expect(fs.readFileSync(original, 'utf8')).toBe('{broken')
+  })
+
   // 自动连 WorkBuddy 只给从没写过的（yoyo 2026-11-18）：写过一次，不管现在那条还在不在、是哪把密钥，都算写过。
   it('remembers that this account was ever written for a client, whatever key or address, and per account', async () => {
     const f = fixture()

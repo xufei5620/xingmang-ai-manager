@@ -136,7 +136,7 @@ export default function register({ check, open }) {
     await view.getByRole('button', { name: '正在导入' }).click()
     const zip = page.getByRole('menuitem', { name: '从压缩包导入' })
     assert.equal(await zip.isDisabled(), true)
-    assert.equal(await page.getByRole('menuitem', { name: '连接 MCP 服务' }).isEnabled(), true)
+    assert.equal(await page.getByRole('menuitem', { name: '连接外部服务（MCP）' }).isEnabled(), true)
     await page.evaluate(() => window.repeatWork.changed(false))
     await zip.click()
     assert.deepEqual(await page.evaluate(() => window.repeatWork.calls), [{ from: 'folder' }, { from: 'archive' }])

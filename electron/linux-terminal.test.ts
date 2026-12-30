@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it } from 'vitest'
 import { cliCloseWindowPrompt, cliExitHintLines, linuxFolderAccessHintLines } from './cli-exit-hint'
 import {
@@ -176,6 +177,25 @@ describe('Linux launcher directory', () => {
 })
 
 describe('Linux terminal launcher script', () => {
+  it('replaces the notification scope of a reused terminal and ignores the parent environment for unrelated launches', () => {
+    const env = { HOME: '/home/a', PATH: '/usr/bin', XINGMANG_CLI_NOTIFICATION_SCOPE: 'a'.repeat(32) }
+    const scope = 'b'.repeat(32)
+    const script = buildLinuxTerminalScript(scriptPlan({ env, cliNotificationScope: scope }))
+    expect(script).toContain(`export XINGMANG_CLI_NOTIFICATION_SCOPE='${scope}'\n`)
+    expect(script).not.toContain('a'.repeat(32))
+    expect(buildLinuxTerminalScript(scriptPlan({ env, cliNotificationScope: null }))).toContain('\nunset XINGMANG_CLI_NOTIFICATION_SCOPE\n')
+    expect(buildLinuxTerminalScript(scriptPlan({ env }))).not.toContain('XINGMANG_CLI_NOTIFICATION_SCOPE')
+  })
+
+  it('clears malformed notification scopes without writing any of their random contents to the script', () => {
+    const cleared = buildLinuxTerminalScript(scriptPlan({ cliNotificationScope: null }))
+    const hex = fc.string({ unit: fc.constantFrom(...'0123456789abcdef'), minLength: 32, maxLength: 32 })
+    fc.assert(fc.property(hex, fc.string({ minLength: 1 }), (scope, suffix) => {
+      expect(buildLinuxTerminalScript(scriptPlan({ cliNotificationScope: scope }))).toContain(`export XINGMANG_CLI_NOTIFICATION_SCOPE='${scope}'`)
+      expect(buildLinuxTerminalScript(scriptPlan({ cliNotificationScope: scope + suffix }))).toBe(cleared)
+    }))
+  })
+
   it('removes itself first, then checks the folder, then starts the tool with every argument quoted', () => {
     const script = buildLinuxTerminalScript(scriptPlan({ argv: ['--resume', "a'b", '$(touch x)'] }))
     const lines = script.split('\n')

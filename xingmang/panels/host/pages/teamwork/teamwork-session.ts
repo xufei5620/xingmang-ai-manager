@@ -1,5 +1,5 @@
 import type { TaskRollbackPreviewResult, TaskRollbackSnapshot } from '../../../../core/task-rollback-contract'
-import type { TeamworkResultPicture, TeamworkSnapshot } from '../../../../core/teamwork-contract'
+import type { TEAMWORK_LIMITS, TeamworkResultPreview, TeamworkSnapshot } from '../../../../core/teamwork-contract'
 import type { UiDomainApis } from '../../bridge'
 import { createLatestRequest } from '../../latest-request'
 import { createObservable } from '../../observable'
@@ -23,6 +23,8 @@ type Reply<TData> = Promise<{ readonly ok: true; readonly data: TData } | { read
 
 const unfinishedText = '操作未完成，请重试'
 const unconfirmedText = '未能确认是否已完成，请以页面显示为准'
+// 界面只引入契约类型，借数字字面量核对两边的上限。
+const maxTextPreviewBytes: typeof TEAMWORK_LIMITS.maxTextPreviewBytes = 131_072
 
 export type TeamworkSession = ReturnType<typeof createTeamworkSession>
 
@@ -87,10 +89,13 @@ export function createTeamworkSession({ accountScope, domains, conversationId, n
     const { snapshot, rollback } = store.getState()
     const taskId = snapshot?.teamworkId
     if (taskId === undefined) return
-    // 还没动过文件时没有这一份，不用告诉客户。
+    const current = latestRead.capture()
     const reply = await taskRollback.getTaskSnapshot({ taskId }).catch(() => undefined)
     // 读取期间已收到停止、撤销或恢复事件，不能把画面退回到原来的文件清单。
-    if (reply?.ok && store.getState().rollback === rollback) showRollback(reply.data)
+    if (!open || !current() || store.getState().rollback !== rollback) return
+    if (reply?.ok) showRollback(reply.data)
+    // 没动过文件时也没有撤销记录，只在主程序认出有一份读不懂的记录时提示。
+    else if (reply?.error?.code === 'TASK_NOT_FOUND' && reply.error.actionHint === 'restart-app') notify(reply.error.customerMessage)
   }
 
   async function read(): Promise<void> {
@@ -164,7 +169,10 @@ export function createTeamworkSession({ accountScope, domains, conversationId, n
           // 事件带的是这轮开始时的名单。跟重新打开一样，只重读当前能选的 AI，不重新发消息。
           if (event.snapshot.status === 'plan-failed' && store.getState().snapshot === event.snapshot) void read()
         }),
-        taskRollback.subscribe((event) => { if (event.type === 'task-updated') showRollback(event.snapshot) }),
+        taskRollback.subscribe((event) => {
+          if (event.type === 'account-scope-reset') latestRead.invalidate()
+          if (event.type === 'task-updated') showRollback(event.snapshot)
+        }),
       ]
       void read()
       return () => {
@@ -218,15 +226,21 @@ export function createTeamworkSession({ accountScope, domains, conversationId, n
     },
 
     /** undefined 表示已经换了画面，null 表示这一版只能在文件夹里看。 */
-    async readResultPicture(): Promise<TeamworkResultPicture | null | undefined> {
+    async readResultPicture(): Promise<TeamworkResultPreview | null | undefined> {
       const { snapshot, rollback } = store.getState()
       if (!open || snapshot?.status !== 'completed') return undefined
       const { teamworkId, revision } = snapshot
       const reply = await teamwork.getResultPicture({ teamworkId, revision }).catch(() => undefined)
       const latest = store.getState()
       if (!open || latest.snapshot?.teamworkId !== teamworkId || latest.snapshot.revision !== revision || latest.rollback?.updatedAt !== rollback?.updatedAt) return undefined
-      const picture = reply?.ok ? reply.data : null
-      return picture?.url.startsWith('data:image/webp;base64,') ? picture : null
+      const preview = reply?.ok ? reply.data : null
+      if (!preview) return null
+      if ('format' in preview) {
+        if (preview.format !== 'markdown' && preview.format !== 'text') return null
+        return typeof preview.text === 'string' && preview.text.length <= maxTextPreviewBytes
+          && preview.text.trim() && new TextEncoder().encode(preview.text).length <= maxTextPreviewBytes ? preview : null
+      }
+      return preview.url.startsWith('data:image/webp;base64,') ? preview : null
     },
 
     async openUndo(): Promise<void> {

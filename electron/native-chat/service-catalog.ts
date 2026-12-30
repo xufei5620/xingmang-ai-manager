@@ -25,10 +25,13 @@ import type {
   ChatUpdateDefaultsInput,
 } from '../ui-bridge/core/chat-contract'
 import { networkFailureMessages } from '../network-failure'
+import { chatKeyDisabledMessage } from '../new-api-client'
+import { relayQuotaFailureMessages } from '../relay-quota-failure'
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import type { NativeChatAttachments } from './service-attachments'
 import type { DeepSeekResume, IndexedConversation, NativeChatIndexStore, ServicePreferences, ServiceProviderId } from './service-model'
 import {
+  chatGroupUnavailableMessage,
   isChatErrorCode,
   isInteractionMode,
   isPermissionMode,
@@ -60,7 +63,7 @@ export interface NativeChatCatalog extends Pick<ChatDomainService,
   'listProviders' | 'getDefaultProvider' | 'setDefaultProvider' | 'getProviderOptions' | 'getDefaults' | 'updateDefaults'> {
   resolve(
     lease: UiAccountLease, providerId: ServiceProviderId, base: ServicePreferences | null,
-    changes: ChatUpdateDefaultsInput, projectFolder?: string, resume?: DeepSeekResume,
+    changes: ChatUpdateDefaultsInput, projectFolder?: string, context?: DeepSeekResume | 'automation',
   ): CatalogResult<ChatProviderOptionsSnapshot>
   /** Drop what is known about one tool, or about all of them. */
   forget(providerId?: ServiceProviderId): void
@@ -279,7 +282,11 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
       // Also when the tool is missing: until the account answers, nobody knows whether
       // installing it would be of any use.
       if (error instanceof NativeChatAdapterError && isChatErrorCode(error.code)) {
-        throw new CatalogFault(error.code, error.message === networkFailureMessages.offline ? error.message : undefined)
+        const { code, message } = error
+        const known = (code === 'NETWORK_ERROR' && message === networkFailureMessages.offline)
+          || (code === 'MODEL_UNAVAILABLE' && message === chatGroupUnavailableMessage)
+          || (code === 'TOOL_NOT_CONFIGURED' && (message === chatKeyDisabledMessage || message === relayQuotaFailureMessages.keyInvalid))
+        throw new CatalogFault(code, known ? message : undefined)
       }
       throw new CatalogFault('NETWORK_ERROR', '暂时无法读取当前账号的可用模型，请稍后重试。')
     }
@@ -390,7 +397,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
         }
         const provider = await probe(lease, id, conversation?.projectPath, undefined, deepSeekResumeFor(conversation))
         const saved = conversation ?? index.defaults[id] ?? buildPreferences(null, query, deps.now())
-        const selected = resolvePreferences(provider, saved, query, false)
+        const selected = resolvePreferences(provider, saved, query, 'preview')
         const options = id === 'dsh' && conversation?.modelId === null
           ? { ...selected, modelId: null, reasoningEffort: null } : selected
         return withFiles(lease, buildOptions(provider, options), query.pendingAttachmentIds)
@@ -404,7 +411,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
         const index = await deps.store.read(lease)
         const changes = { providerId: id }
         const saved = index.defaults[id] ?? buildPreferences(null, changes, deps.now())
-        return resolvePreferences(provider, saved, changes, false)
+        return resolvePreferences(provider, saved, changes, 'preview')
       })
     },
     updateDefaults(input) {
@@ -417,7 +424,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
         const defaults = await deps.store.update(lease, (draft) => {
           check(lease)
           const saved = buildPreferences(draft.defaults[id] ?? null, changes, deps.now())
-          const result = resolvePreferences(provider, saved, changes, false)
+          const result = resolvePreferences(provider, saved, changes, 'preview')
           draft.defaults[id] = saved
           return result
         })
@@ -426,7 +433,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
         return defaults
       })
     },
-    resolve(lease, id, base, input, folder, resume) {
+    resolve(lease, id, base, input, folder, context) {
       return scoped(async (owner) => {
         const changes = parseChanges(input)
         if (providerId(changes.providerId) !== id) invalid()
@@ -434,8 +441,10 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
         if (changes.modelId !== undefined && !sameChatModel(id, base?.modelId ?? null, changes.modelId) && changes.reasoningEffort === undefined) {
           saved.reasoningEffort = null
         }
-        const provider = await probe(owner, id, folder, saved, resume)
-        return withFiles(owner, buildOptions(provider, resolvePreferences(provider, saved, changes, true)), changes.pendingAttachmentIds)
+        const automation = context === 'automation'
+        const provider = await probe(owner, id, folder, saved, automation ? undefined : context)
+        const selected = resolvePreferences(provider, saved, changes, automation ? 'automation' : 'execute')
+        return withFiles(owner, buildOptions(provider, selected), changes.pendingAttachmentIds)
       }, lease)
     },
   }

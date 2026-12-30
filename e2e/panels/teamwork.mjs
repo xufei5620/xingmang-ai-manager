@@ -195,9 +195,9 @@ export default function register({ check, open, visit }) {
     await page.keyboard.press('Escape')
     await field.fill('这句话怎么改？')
     await field.press('Enter')
-    // 这个夹具只接了分工，普通对话由假主程序明确回「尚未接入」。
-    await page.getByText('当前版本尚未接入', { exact: true }).waitFor()
-    assert.deepEqual(await page.evaluate(() => window.appsHost.calls), [['teamwork', original]])
+    // 夹具里新建普通对话一律回「不能发送」：走到这一步，说明没有再当成分工交出去。
+    await page.getByText('预览不能发送', { exact: true }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.appsHost.calls), [['teamwork', original], ['createConversation']])
   })
 
   check('teamwork creation survives leaving the page and opens the submitted task only once', async (page) => {
@@ -549,21 +549,30 @@ export default function register({ check, open, visit }) {
 
   const original = '陶艺课开放预约。\n\n  第二段保留缩进。'
   const draft = '仅供参考的初稿'
-  async function openSavedTeamwork(page, missing = false) {
+  async function openSavedTeamwork(page, missing = false, file = null) {
     // 借预览页的外壳和同一份 React，正式页面从假宿主重新读取记录。复制只写进这一页的内存。
-    const [client] = await Promise.all([
+    const [client, react] = await Promise.all([
       page.waitForRequest(/\/deps\/react-dom_client\.js(?:\?|$)/),
+      page.waitForRequest(/\/deps\/react\.js(?:\?|$)/),
       openTeamwork('多AI分工11_完成'),
     ])
-    await page.evaluate(async ({ client, original, draft, missing }) => {
+    await page.evaluate(async ({ client, react, original, draft, missing, file }) => {
+      const { default: React } = await import(react)
       const { default: ReactDom } = await import(client)
       const { teamworkPage } = await import('/xingmang/panels/host/pages/TeamworkPage.ts')
+      const { OverlayRootContext } = await import('/xingmang/panels/ui/Popover.tsx')
       const review = { reviewId: 'check-draft', reviewerProviderId: 'claude', verdict: 'passed' }
       const first = { taskId: 'draft', title: '起草', stage: 1, providerId: 'codex', status: 'completed', steps: [], reviews: [review], resultText: draft }
       const final = {
         ...first, taskId: 'final', title: '定稿', stage: 2, resultSummary: '已写好文案', resultText: missing ? undefined : original,
         executionNotice: missing ? undefined : '您未同意运行命令，已跳过这一步。',
         reviews: missing ? [] : [{ ...review, reviewId: 'check-final', verdict: 'failed', summary: '未能完整检查。' }],
+      }
+      if (file) {
+        final.artifact = { displayName: file.name, location: file.name, kind: 'document', exists: true }
+        final.executionNotice = undefined
+        final.resultText = undefined
+        final.reviews = []
       }
       const data = {
         teamworkId: 'team', conversationId: 'saved', revision: 1, title: '陶艺课预约', request: '写文案', status: 'completed',
@@ -572,10 +581,13 @@ export default function register({ check, open, visit }) {
         entries: [first, final].map(({ taskId }) => ({ entryId: taskId, kind: 'task-completed', taskId })),
       }
       const subscribe = () => () => undefined
+      window.teamworkFileCalls = []
       const domains = {
         teamwork: {
           subscribe, getByConversation: async () => ({ ok: true, data }),
           listFollowUpDrafts: async () => ({ ok: true, data: [] }), saveFollowUpDraft: async () => ({ ok: true, data: null }),
+          getResultPicture: async (input) => { window.teamworkFileCalls.push(['preview', input]); return { ok: true, data: file } },
+          showInFolder: async (input) => { window.teamworkFileCalls.push(['folder', input]); return { ok: true, data: null } },
         },
         taskRollback: { subscribe, getTaskSnapshot: async () => ({ ok: false }) },
       }
@@ -583,10 +595,56 @@ export default function register({ check, open, visit }) {
       Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => window.teamworkCopies.push(text) } })
       const place = document.createElement('div')
       document.querySelector('.teamwork').replaceWith(place)
-      ReactDom.createRoot(place).render(teamworkPage.render({ accountScope: {}, domains, openedId: data.conversationId, back: { label: '历史对话' }, showToast() {} }))
-    }, { client: client.url(), original, draft, missing })
+      ReactDom.createRoot(place).render(React.createElement(OverlayRootContext.Provider, { value: document.querySelector('.xm-overlay-root') },
+        teamworkPage.render({ accountScope: {}, domains, openedId: data.conversationId, back: { label: '历史对话' }, showToast() {} })))
+    }, { client: client.url(), react: react.url(), original, draft, missing, file })
+    if (file) {
+      const tab = page.getByRole('radio', { name: '结果', exact: true })
+      await tab.waitFor()
+      assert.deepEqual(await page.evaluate(() => window.teamworkFileCalls), [])
+      await tab.click()
+    }
     await page.locator('.teamwork-panel-body.result').waitFor()
   }
+
+  check('teamwork reads the primary Markdown on demand, asks before copying links and keeps the folder action', async (page) => {
+    await page.setViewportSize({ width: 960, height: 560 })
+    const url = 'https://example.invalid/course'
+    const text = '# 陶艺课\n\n[课程介绍](https://example.invalid/course)\n\n![封面](https://example.invalid/cover.png)\n\n- [x] 核对'
+    await openSavedTeamwork(page, false, { name: '课程.md', format: 'markdown', text })
+    const result = page.locator('.teamwork-panel-body.result')
+    await result.getByRole('heading', { name: '陶艺课' }).waitFor()
+    assert.equal(await result.getByRole('checkbox').isDisabled(), true)
+    assert.equal(await result.locator('img, textarea, [contenteditable=true]').count(), 0)
+    assert.equal(await result.getByText('请在文件夹中打开').count(), 0)
+    const link = result.getByRole('link', { name: '课程介绍' })
+    const dialog = page.getByRole('dialog', { name: '复制链接' })
+    await link.click()
+    await dialog.getByText(url, { exact: true }).waitFor()
+    await dialog.getByRole('button', { name: '取消' }).click()
+    await result.getByRole('button', { name: '查看', exact: true }).click()
+    await dialog.getByText('https://example.invalid/cover.png', { exact: true }).waitFor()
+    await page.keyboard.press('Escape')
+    assert.deepEqual(await page.evaluate(() => window.teamworkCopies), [])
+    await link.click()
+    await dialog.getByRole('button', { name: '复制链接' }).click()
+    await result.getByRole('button', { name: '复制原文' }).click()
+    assert.deepEqual(await page.evaluate(() => window.teamworkCopies), [url, text])
+    await page.locator('.teamwork-panel').getByRole('button', { name: '打开文件夹' }).click()
+    assert.deepEqual(await page.evaluate(() => window.teamworkFileCalls), [
+      ['preview', { teamworkId: 'team', revision: 1 }],
+      ['folder', { teamworkId: 'team', location: null }],
+    ])
+  })
+
+  check('teamwork shows literal text with whitespace intact and copies the whole file', async (page) => {
+    const text = '  **原样保留**\n\n\t第二段\n'
+    await openSavedTeamwork(page, false, { name: '说明.txt', format: 'text', text })
+    const result = page.locator('.teamwork-panel-body.result')
+    assert.equal(await result.locator('.teamwork-text').textContent(), text)
+    await result.getByRole('button', { name: '复制原文' }).click()
+    assert.deepEqual(await page.evaluate(() => window.teamworkCopies), [text])
+  })
 
   check('a denied check keeps the writer’s exact text available in results, task details and reopened history', async (page) => {
     const copy = page.getByRole('button', { name: '复制原文' })

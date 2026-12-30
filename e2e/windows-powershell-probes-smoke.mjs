@@ -208,7 +208,7 @@ const externalClientSubjects = {
 }
 
 // The script is private to the host. Let the compiled host build it for
-// these two processes and capture the exact invocation, without running the
+// the requested processes and capture the exact invocation, without running the
 // short production timeout or dispatching taskkill on the smoke runner.
 async function captureCodexhostProbe(records) {
   const { createCodexhostHost } = compiled('codexhost-host')
@@ -252,23 +252,25 @@ async function captureCodexhostProbe(records) {
   return { file, args, options }
 }
 
-async function checkCodexhostProbe() {
+async function checkCodexhostProbe(count) {
   const { matchesTrackedChildIdentity } = compiled('codexhost-host')
   const children = []
   try {
-    const records = []
+    const spawned = []
     for (let index = 0; index < 2; index++) {
       const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 300000)'], {
         stdio: 'ignore', windowsHide: true, env: trustedCommandEnvironment(),
       })
       children.push(child)
-      records.push({
+      spawned.push({
         type: 'childProcess', phase: 'spawned', sessionId: 'probe', engine: 'claude',
         pid: child.pid, command: process.execPath, startedAtMs: Date.now(),
       })
       await once(child, 'spawn')
     }
     const [other, target] = children
+    // Keep a live neighbour even when only the target was requested.
+    const records = spawned.slice(-count)
     const { file, args, options } = await captureCodexhostProbe(records)
     const blocked = "$PSModuleAutoLoadingPreference = 'None'\nfunction Import-Module { throw 'modules unavailable' }\n"
     const deadline = AbortSignal.timeout(probeBudgetMs)
@@ -286,6 +288,7 @@ async function checkCodexhostProbe() {
       createInterface({ input: probe.stdout }).once('line', line => {
         try {
           const snapshot = JSON.parse(line)
+          assert.ok(Array.isArray(snapshot))
           assert.equal(snapshot.length, records.length)
           for (const record of records) {
             const identity = snapshot.find(item => item.pid === record.pid)
@@ -318,7 +321,8 @@ async function checkCodexhostProbe() {
 }
 
 const checks = [
-  ['CodexHost inspects two Windows children without modules and stops only the approved one', checkCodexhostProbe],
+  ['CodexHost inspects two Windows children without modules and stops only the approved one', () => checkCodexhostProbe(2)],
+  ['CodexHost inspects and stops a single Windows child without including its neighbour', () => checkCodexhostProbe(1)],
   ['workbench installation distinguishes empty, running and failed process listings in both language modes', checkWorkbenchInstallProcessProbes],
   ['Codex process probe reads this session and emits bounded JSON', async () => {
     const output = await runScript(buildCodexDesktopProcessProbeScript())

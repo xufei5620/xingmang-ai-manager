@@ -1,10 +1,10 @@
 import { installMinimumFreeBytes, type DiskSpaceReading } from '../disk-space'
 import type { InstallAccountGateError } from '../install-account-gate'
-import type { InstallFailureReason } from '../install-failure-codes'
 import { classifyNetworkFailure, networkFailureMessages, officialRegistryUnreachableMarker } from '../network-failure'
-import { npmDownloadTimedOutReason, npmFailureReasonFor } from '../npm-failure-reasons'
+import { npmFailureReasonFor } from '../npm-failure-reasons'
 import type { FirstRunDiskSpace, FirstRunInstallFailureKind } from '../ui-bridge/core/first-run-contract'
 import type { AgentToolFailure } from '../ui-bridge/core/agents-contract'
+import { classifyLocalInstallCheckFailure } from '../usage-stats'
 
 export function describeInstallAccountFailure(error: InstallAccountGateError, task: AgentToolFailure['task']): AgentToolFailure {
   const login = error.gate === 'login'
@@ -91,9 +91,8 @@ function classifyFailureText(text: string): FirstRunInstallFailure {
   }
   if (/\bENOSPC\b|空间不足/.test(text)) return { restart: false, kind: 'disk-space' }
   if (text.trim() === '安装文件被安全软件拦截') return { restart: false, kind: 'antivirus-or-permission' }
-  if (/安装目录权限核对超时|无法确认受保护目录.*的所有者.*\bETIMEDOUT\b/.test(text)) return { restart: false, kind: 'permission-timeout' }
-  if (/运行环境版本检查超时/.test(text)) return { restart: false, kind: 'runtime-timeout' }
-  if (/安装(?:位置安全|目录权限)|受保护目录.*(?:ACL|所有者|管理权限|非管理员身份写入)/.test(text)) return { restart: false, kind: 'permission-check' }
+  const check = classifyLocalInstallCheckFailure(text)
+  if (check) return { restart: false, kind: check }
   if (/\b(?:EBUSY|ETXTBSY)\b|文件被占用/.test(text)) return { restart: false, kind: 'file-busy' }
   if (/\b(?:EPERM|EACCES)\b|拒绝访问/.test(text)) return { restart: false, kind: 'file-access' }
   if (/未找到可用的 Node\.js/.test(text)) return { restart: false, kind: 'unknown', message: '未检测到可用的运行环境，请重试。' }
@@ -115,38 +114,10 @@ function classifyFailureText(text: string): FirstRunInstallFailure {
   if (/请重启本程序/.test(text)) return { restart: false, kind: 'unknown', message: '请重启星芒 AI 后重试。' }
   const npm = npmFailureReasonFor(text)?.kind
   if (npm === 'network' || npm === 'source') return { restart: false, kind: 'network' }
-  if (connection || /网络不通|下载源出错|fetch failed|请求超时|下载长时间未完成/.test(text)) {
+  if (connection || /网络不通|下载源出错|fetch failed|请求超时|下载超时|下载长时间未完成|HTTP [45]\d\d\b/.test(text)) {
     return { restart: false, kind: 'network' }
   }
   return { restart: false, kind: 'unknown' }
-}
-
-/** 只在已确认的类别里细分。比如这一层说校验失败，前一个源即使超时也不能改判。 */
-export function resolveInstallFailureReason(kind: FirstRunInstallFailureKind, error: unknown): InstallFailureReason {
-  if (kind === 'disk-space') return 'disk-full'
-  if (kind === 'integrity-or-trust') return 'integrity'
-  if (kind === 'file-busy') return 'busy'
-  if (kind === 'file-access' || kind === 'permission-check') return 'permission'
-  if (kind === 'permission-timeout' || kind === 'runtime-timeout') return 'timeout'
-  if (kind !== 'network' && kind !== 'antivirus-or-permission') return 'unknown'
-  for (const text of failureTexts(error)) {
-    const npm = npmFailureReasonFor(text)
-    if (kind === 'antivirus-or-permission') {
-      if (npm?.code === 'EPERM' || npm?.code === 'EACCES' || text.includes('拒绝访问')) return 'permission'
-      if (npm?.code === 'EBUSY' || npm?.code === 'ETXTBSY' || text.includes('文件被占用')) return 'busy'
-      continue
-    }
-    const network = classifyNetworkFailure(text)
-    if (network === 'timeout' || npm?.reason === npmDownloadTimedOutReason || text.includes('请求超时')) return 'timeout'
-    if (network === 'dns' || network === 'offline' || /\b(?:ECONNREFUSED|ERR_CONNECTION_REFUSED)\b/.test(text)) return 'unreachable'
-    // refused 还包括握手失败，只有明确的中断才给 cut。
-    if (npm?.code === 'ECONNRESET' || /\b(?:ECONNABORTED|EPIPE|ERR_STREAM_PREMATURE_CLOSE|ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_CONNECTION_ABORTED)\b/.test(text)) {
-      return 'interrupted'
-    }
-    // 下载源已经回了错误、或已确认是另外一种网络故障，不能再拿前一次的超时凑编号。
-    if (network || npm?.kind === 'source' || text.includes('下载源出错')) return 'unknown'
-  }
-  return 'unknown'
 }
 
 /** 预检拦下时只保留那次的数字和盘符，不能把本机目录带到日志或界面。 */

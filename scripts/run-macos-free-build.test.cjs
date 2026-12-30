@@ -1092,8 +1092,7 @@ test('renames the artifacts to their chip names, then compresses the DMGs, befor
   }
 })
 
-function writeClassicBuilderOutput({ argv, env }, overrides = {}) {
-  const version = '0.2.28'
+function writeBuilderOutput({ argv, env }, version, overrides = {}) {
   const directory = env.XINGMANG_OUTPUT_DIR
   if (!fs.existsSync(directory)) fs.mkdirSync(directory)
   const files = ['arm64', 'x64'].filter((arch) => argv.includes(`--${arch}`)).map((arch) => {
@@ -1105,14 +1104,14 @@ function writeClassicBuilderOutput({ argv, env }, overrides = {}) {
   fs.writeFileSync(path.join(directory, 'latest-mac.yml'), YAML.stringify(document))
 }
 
-test('checks the unsigned classic candidate before compression for both build modes and both package sites', async (t) => {
+async function checkUnsignedCandidate(t, version, minimum) {
   for (const site of ['xm', 'api']) {
     for (const separate of [false, true]) {
       const options = validOptions(t, {
-        packageVersion: '0.2.28',
+        packageVersion: version,
         skipChecks: true,
         verifySigning: () => {},
-        commandRunner: writeClassicBuilderOutput,
+        commandRunner: (spec) => writeBuilderOutput(spec, version),
         accelerationBundles: separate ? {
           arm64: stageAccelerationBundle(t, 'arm64'),
           x64: stageAccelerationBundle(t, 'x64'),
@@ -1125,12 +1124,18 @@ test('checks the unsigned classic candidate before compression for both build mo
       options.env.XINGMANG_PACKAGE_SITE = site
       const result = await runFreeMacBuild(options)
       const candidate = YAML.parse(fs.readFileSync(path.join(result.outputDirectory, 'latest-mac.yml'), 'utf8'))
-      assert.equal(candidate.minimumSystemVersion, '22.0.0')
-      assert.deepEqual(candidate.files.map((file) => file.url), ['arm64', 'x64'].map((arch) => releaseArtifactNames('0.2.28', arch).zip))
+      assert.equal(candidate.minimumSystemVersion, minimum)
+      assert.deepEqual(candidate.files.map((file) => file.url), ['arm64', 'x64'].map((arch) => releaseArtifactNames(version, arch).zip))
       assert.ok(candidate.files.every((file) => !file.xingmangSignature && !file.xingmangSiteSignature))
     }
   }
-})
+}
+
+for (const [version, minimum] of [['0.2.27', undefined], ['0.2.28', '22.0.0'], ['1.0.0', '22.5.0']]) {
+  test(`checks the unsigned ${version} candidate before compression for both build modes and both package sites`, async (t) => {
+    await checkUnsignedCandidate(t, version, minimum)
+  })
+}
 
 test('never patches a conflicting classic floor or repairs one dropped by the renamer', async (t) => {
   for (const lostInRename of [false, true]) {
@@ -1139,7 +1144,7 @@ test('never patches a conflicting classic floor or repairs one dropped by the re
       packageVersion: '0.2.28',
       skipChecks: true,
       verifySigning: () => {},
-      commandRunner: (spec) => writeClassicBuilderOutput(spec, lostInRename ? {} : { minimumSystemVersion: '22.5.0' }),
+      commandRunner: (spec) => writeBuilderOutput(spec, '0.2.28', lostInRename ? {} : { minimumSystemVersion: '22.5.0' }),
       prepareDualCandidate: undefined,
       renameArtifacts: (input) => {
         renamed = true

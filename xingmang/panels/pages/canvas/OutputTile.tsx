@@ -65,13 +65,19 @@ function withMessage({ charge, message }: { charge: ChargeState; message?: strin
   return message ? `${message}（${charged}）` : charged
 }
 
+export const rejectedPromptTitle = '描述没通过审核，换个说法再试'
+
 export function describeProblem(output: GenerationOutput, recovery: OutputRecovery, video?: boolean): Problem | null {
   switch (output.status) {
     case 'failed': return { icon: 'circle-alert', title: '生成失败', detail: withMessage(output, video), action: '重试', spends: video ? '重做这一段' : '重做这一张', onAction: recovery.onRetry }
-    case 'rejected': return { icon: 'shield-alert', title: '内容未通过审核', detail: withMessage(output, video), action: recovery.editLabel ?? '修改描述', onAction: recovery.onEditPrompt }
+    case 'rejected': return {
+      icon: 'shield-alert', title: recovery.editLabel ? '内容未通过审核' : rejectedPromptTitle,
+      detail: recovery.editLabel ? withMessage(output, video) : chargeLabel(output.charge, video ? 'video' : undefined),
+      action: recovery.editLabel ?? '改描述', onAction: recovery.onEditPrompt,
+    }
     case 'insufficient-balance': return { icon: 'wallet', title: '余额不足', detail: video ? withMessage({ charge: output.charge ?? 'unknown', message: '已暂停生成' }, video) : '已暂停生成', action: '充值', onAction: recovery.onRecharge }
-    case 'unconfirmed': return { icon: 'hourglass', title: '结果待核对', detail: video ? '可能已扣费，请到用量明细核对；查询不会再扣' : '可能已扣费，查询不会再扣', action: '查询结果', onAction: recovery.onCheck }
-    case 'unsaved': return { icon: 'circle-alert', title: video ? '视频没有存下来' : '图片没有存下来', detail: video ? '已经做好，可能已扣费；重新保存不会再扣' : '已经生成并扣费，重新保存不会再扣', action: '重新保存', onAction: recovery.onCheck }
+    case 'unconfirmed': return { icon: 'hourglass', title: '结果待核对', detail: output.message ?? (video ? '可能已扣费，请到用量明细核对；查询不会再扣' : '可能已扣费，查询不会再扣'), action: '查询结果', onAction: recovery.onCheck }
+    case 'unsaved': return { icon: 'circle-alert', title: video ? '视频没有存下来' : output.message ? '部分图片还没有存下来' : '图片没有存下来', detail: output.message ?? (video ? '已经做好，可能已扣费；重新保存不会再扣' : '已经生成并扣费，重新保存不会再扣'), action: '重新保存', onAction: recovery.onCheck }
     default: return null
   }
 }

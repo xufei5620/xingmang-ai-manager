@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { externalClientNames, externalToolIds, type ExternalClientRuntimeStatus } from './external-client-contract'
+import { resolveManagedCliKeyProfiles } from './catalog'
+import { externalClientNames, externalToolIds, type ActiveExternalToolId, type ExternalClientRuntimeStatus } from './external-client-contract'
 import { ExternalClientOwnershipStore } from './external-client-ownership'
 import type { ExternalToolId } from './external-tool-config'
 import { fixture, removeTemporaryDirectories, selectedKey, selectedModel } from './external-client-service.test-support'
@@ -68,6 +69,288 @@ describe('external clients follow the connection route the user selected (batch 
     else config[0].apiKey = 'sk-hand-edited'
     fs.writeFileSync(file, JSON.stringify(config), 'utf8')
   }
+
+  describe('external clients keep their account in the new interface', () => {
+    const replacement = 'sk-confirmed-replacement'
+    const secondModel = 'claude-haiku-4-5'
+    const offered = () => Response.json({ data: [{ id: selectedModel }, { id: secondModel }] })
+
+    async function confirmedSwitch(tool: ActiveExternalToolId, crossSite = false) {
+      const f = fixture({ preserveExternalClientAccount: true })
+      const status = f.runtimeStatuses.find((entry) => entry.tool === tool)!
+      status.installed = true
+      if (tool === 'workbuddy') status.workBuddyEditions = ['domestic', 'overseas']
+      const { files: created, path: file } = await f.service.configureExternalTool(tool, { apiKey: selectedKey, model: selectedModel }, undefined, 'configured')
+      const files = tool === 'claudeDesktop' ? [file] : created
+      const original = JSON.parse(fs.readFileSync(file, 'utf8'))
+      const mine = { id: 'unrelated', url: 'https://own.example/v1/chat/completions', apiKey: 'sk-local' }
+      const before = JSON.stringify(tool === 'claudeDesktop'
+        ? { ...original, inferenceModels: [{ name: selectedModel, label: 'keep' }, secondModel], inferenceGatewayAuthScheme: 'x-api-key', theme: 'dark' }
+        : { keep: true, models: [mine, { ...original[0], name: 'keep' }, { ...original[0], id: secondModel }], availableModels: [selectedModel, secondModel] }, null, 3)
+      for (const target of files) fs.writeFileSync(target, before, 'utf8')
+      f.setUser(18)
+      if (crossSite) f.setSite('solov-api')
+      f.relayFetch.mockClear().mockImplementation(async () => offered())
+      const confirm = () => f.service.configureExternalTool(tool, { apiKey: replacement, model: selectedModel }, undefined,
+        tool === 'workbuddy' ? 'configured' : 'account', { onlyIfAnotherAccount: true })
+      return { f, file, files, before, confirm }
+    }
+
+    describe.each(externalToolIds)('explicitly switching %s', (tool) => {
+      it.each([false, true])('changes only the account fields in one backup transaction, cross-site=%s', async (crossSite) => {
+        const { f, files, before, confirm } = await confirmedSwitch(tool, crossSite)
+        const result = await confirm()
+        const origin = crossSite ? 'https://api.solov.cc' : primaryOrigin
+        expect(f.runtime.scanOne).toHaveBeenCalledWith(tool, { requireKnownInstallation: true })
+        expect(f.relayFetch.mock.calls.map(([url]) => String(url))).toEqual([`${origin}/v1/models`])
+        expect(result).toMatchObject({ outcome: 'configured', connectionVerified: false, connection: null, files })
+        expect(result.backups).toHaveLength(files.length)
+        expect(JSON.stringify(result)).not.toMatch(/sk-|identity|owner|apiKey/)
+        for (const file of files) {
+          expect(fs.readFileSync(file, 'utf8')).toBe(before.replaceAll(primaryOrigin, origin).replaceAll(selectedKey, replacement))
+          expect(backupsOf(file)).toEqual([before])
+        }
+        const status = await f.service.scanExternalClient(tool)
+        expect(status).toMatchObject({ configured: true, model: selectedModel })
+        expect(status).not.toHaveProperty('usesAnotherAccount')
+      })
+
+      it('refuses the whole switch when the new account lacks a secondary model', async () => {
+        const { f, files, before, confirm } = await confirmedSwitch(tool)
+        f.relayFetch.mockImplementation(async () => Response.json({ data: [{ id: selectedModel }] }))
+        await expect(confirm()).rejects.toThrow('不支持')
+        for (const file of files) {
+          expect(fs.readFileSync(file, 'utf8')).toBe(before)
+          expect(backupsOf(file)).toEqual([])
+        }
+      })
+
+      it('preserves edits made during model lookup, even in another edition or an unrelated field', async () => {
+        const { f, files, before, confirm } = await confirmedSwitch(tool)
+        const edited = files[files.length - 1]
+        const changed = before.replace('keep', 'changed')
+        f.relayFetch.mockImplementationOnce(async () => {
+          fs.writeFileSync(edited, changed, 'utf8')
+          return offered()
+        })
+        await expect(confirm()).rejects.toThrow(/已变化|修改|重新检测/)
+        for (const file of files) {
+          expect(fs.readFileSync(file, 'utf8')).toBe(file === edited ? changed : before)
+          expect(backupsOf(file)).toEqual([])
+        }
+      })
+
+      it('rechecks local ownership in the queue and rejects a stale switch without asking the relay', async () => {
+        const { f, file, files, before, confirm } = await confirmedSwitch(tool)
+        const changed = before.replaceAll(selectedKey, 'sk-mine')
+        fs.writeFileSync(file, changed, 'utf8')
+        await expect(confirm()).rejects.toThrow(/已变化|修改|重新检测/)
+        expect(f.relayFetch).not.toHaveBeenCalled()
+        for (const name of files) expect(fs.readFileSync(name, 'utf8')).toBe(name === file ? changed : before)
+      })
+
+      it('drops a switch if the account changes while loading models', async () => {
+        const { f, files, before, confirm } = await confirmedSwitch(tool)
+        f.relayFetch.mockImplementationOnce(async () => {
+          f.setUser(19)
+          return offered()
+        })
+        await expect(confirm()).rejects.toThrow('账号')
+        for (const file of files) expect(fs.readFileSync(file, 'utf8')).toBe(before)
+      })
+    })
+
+    it('rolls back the first WorkBuddy edition when the second write fails', async () => {
+      const { f, files, before, confirm } = await confirmedSwitch('workbuddy', true)
+      const rename = fs.renameSync.bind(fs)
+      let firstWasUpdated = false
+      const failure = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+        if (String(to) === files[1]) {
+          firstWasUpdated = fs.readFileSync(files[0], 'utf8').includes(replacement)
+          throw new Error('模拟第二份写入失败')
+        }
+        rename(from, to)
+      })
+      try {
+        await expect(confirm()).rejects.toThrow()
+      } finally {
+        failure.mockRestore()
+      }
+      expect(firstWasUpdated).toBe(true)
+      for (const file of files) expect(fs.readFileSync(file, 'utf8')).toBe(before)
+      expect((await f.service.scanExternalClient('workbuddy')).usesAnotherAccount).toBe(true)
+    })
+
+    // 让下一次扫描同时看见客户端的旧密钥和命令行的新密钥。先写命令行再更新缓存，避免后台那一轮抢先替换。
+    async function replaceCliKey(tool: ActiveExternalToolId, user: 17 | 18) {
+      const f = fixture({ managedKeys: true, preserveExternalClientAccount: true })
+      const status = f.runtimeStatuses.find((entry) => entry.tool === tool)!
+      status.installed = true
+      const provider = tool === 'claudeDesktop' ? 'claude' : 'codex'
+      const model = tool === 'claudeDesktop' ? selectedModel : 'gpt-5.4'
+      const managed = { provider, group: resolveManagedCliKeyProfiles('solov')[provider].group, name: `xingmang-desktop-${provider}` } as const
+      const next = 'sk-current-test-managed-123456'
+      const { path: file } = await f.service.configureExternalTool(tool, { apiKey: selectedKey, model }, undefined, 'configured')
+      const before = fs.readFileSync(file, 'utf8')
+      await f.keyStore!.save(17, [{ ...managed, id: 1, key: selectedKey }])
+      f.setUser(user)
+      await f.service.saveConfig({ provider, apiKey: next, model, mode: 'merge' }, false, undefined, { source: 'account', automatic: false })
+      await f.keyStore!.save(user, [{ ...managed, id: 2, key: next }])
+      f.relayFetch.mockClear()
+      return { f, file, before, next, status }
+    }
+
+    it.each(externalToolIds)('still follows a replacement key and a new line for the same account in %s', async (tool) => {
+      const { f, file, before, next } = await replaceCliKey(tool, 17)
+      await f.restart().scanExternalClients()
+      expect(fs.readFileSync(file, 'utf8')).toBe(before.replaceAll(selectedKey, next))
+      const clients = await (await restartOn(f, 'direct')).scanExternalClients()
+      const client = clients.find((entry) => entry.tool === tool)
+      expect(client).toMatchObject({ configured: true, configurationSource: 'xingmang' })
+      expect(client).not.toHaveProperty('usesAnotherAccount')
+      expect(fs.readFileSync(file, 'utf8')).toBe(before.replaceAll(selectedKey, next).replaceAll(primaryOrigin, directOrigin))
+    })
+
+    it('discards an earlier account check when login changes while reading the ownership directory', async () => {
+      const f = fixture({ preserveExternalClientAccount: true })
+      f.runtimeStatuses.find((entry) => entry.tool === 'workbuddy')!.installed = true
+      await f.service.configureExternalTool('workbuddy', { apiKey: selectedKey, model: selectedModel }, undefined, 'configured')
+      f.setUser(18)
+      const previous = ExternalClientOwnershipStore.prototype.readOtherAccountMatcher
+      const inspect = vi.spyOn(ExternalClientOwnershipStore.prototype, 'readOtherAccountMatcher')
+        .mockImplementationOnce(async function (this: ExternalClientOwnershipStore, owner) {
+          const match = await previous.call(this, owner)
+          f.setUser(17)
+          return match
+        })
+      try {
+        expect(await f.service.scanExternalClient('workbuddy')).not.toHaveProperty('usesAnotherAccount')
+        expect(inspect).toHaveBeenCalledTimes(1)
+      } finally {
+        inspect.mockRestore()
+      }
+    })
+
+    it.each(externalToolIds)('does not call manual or unattributed %s configurations another account', async (tool) => {
+      const f = fixture({ preserveExternalClientAccount: true })
+      f.runtimeStatuses.find((entry) => entry.tool === tool)!.installed = true
+      await f.service.configureExternalTool(tool, { apiKey: selectedKey, model: selectedModel }, undefined, 'manual')
+      f.setUser(18)
+      const read = async () => (await f.service.scanExternalClients()).find((entry) => entry.tool === tool)!
+      expect(await read()).not.toHaveProperty('usesAnotherAccount')
+      f.setUser(17)
+      await f.service.configureExternalTool(tool, { apiKey: selectedKey, model: selectedModel })
+      f.setUser(18)
+      expect(await read()).not.toHaveProperty('usesAnotherAccount')
+    })
+
+    it('never reports the inactive gateway behind Claude Desktop official login', async () => {
+      const f = fixture({ preserveExternalClientAccount: true })
+      await f.service.configureExternalTool('claudeDesktop', { apiKey: selectedKey, model: selectedModel }, undefined, 'account')
+      await f.service.switchExternalClientSource('claudeDesktop', 'official')
+      f.setUser(18)
+      const client = (await f.service.scanExternalClients()).find((entry) => entry.tool === 'claudeDesktop')
+      expect(client?.officialAccount).toBe(true)
+      expect(client).not.toHaveProperty('usesAnotherAccount')
+    })
+
+    it('prefers the enabled current WorkBuddy model and keeps the list intact when the customer switches back', async () => {
+      const f = fixture({ preserveExternalClientAccount: true })
+      f.runtimeStatuses.find((entry) => entry.tool === 'workbuddy')!.installed = true
+      const { path: file } = await f.service.configureExternalTool('workbuddy', { apiKey: selectedKey, model: selectedModel }, undefined, 'account')
+      f.setUser(18)
+      const read = () => f.service.scanExternalClient('workbuddy')
+      expect((await read()).usesAnotherAccount).toBe(true)
+      await f.service.configureExternalTool('workbuddy', { apiKey: 'sk-later-credential', model: 'gpt-5.4' }, undefined, 'configured')
+      const both = fs.readFileSync(file, 'utf8')
+      expect(JSON.parse(both)).toHaveLength(2)
+      for (const [user, model] of [[18, 'gpt-5.4'], [17, selectedModel]] as const) {
+        f.setUser(user)
+        const client = await read()
+        expect(client).toMatchObject({ configured: true, model })
+        expect(client).not.toHaveProperty('usesAnotherAccount')
+      }
+      expect(fs.readFileSync(file, 'utf8')).toBe(both)
+      fs.writeFileSync(file, JSON.stringify({ availableModels: ['third-party'], models: JSON.parse(both) }), 'utf8')
+      expect(await read()).not.toHaveProperty('usesAnotherAccount')
+    })
+
+    it('names the matching WorkBuddy model instead of the customer’s first model when reconnecting', async () => {
+      const f = fixture({ preserveExternalClientAccount: true })
+      f.runtimeStatuses.find((entry) => entry.tool === 'workbuddy')!.installed = true
+      const { path: file } = await f.service.configureExternalTool('workbuddy', { apiKey: selectedKey, model: selectedModel }, undefined, 'account')
+      const mine = { id: 'gpt-5.4', url: 'https://own.example/v1/chat/completions', apiKey: 'sk-test-own' }
+      const original = JSON.parse(fs.readFileSync(file, 'utf8'))
+      fs.writeFileSync(file, JSON.stringify([mine, ...original]), 'utf8')
+      f.setUser(18)
+      const client = await f.service.scanExternalClient('workbuddy')
+      expect(client).toMatchObject({ usesAnotherAccount: true, model: selectedModel })
+      await f.service.configureExternalTool('workbuddy', { apiKey: 'sk-next-managed', model: client.model! }, undefined, 'account')
+      const updated = JSON.parse(fs.readFileSync(file, 'utf8'))
+      expect(updated).toEqual([mine, { ...original[0], apiKey: 'sk-next-managed' }])
+      expect(await f.service.scanExternalClient('workbuddy')).not.toHaveProperty('usesAnotherAccount')
+    })
+
+    it('does not offer to reconnect both WorkBuddy editions if one has a manual edit to that model', async () => {
+      const f = fixture({ preserveExternalClientAccount: true })
+      const status = f.runtimeStatuses.find((entry) => entry.tool === 'workbuddy')!
+      status.installed = true
+      status.workBuddyEditions = ['domestic', 'overseas']
+      const { files } = await f.service.configureExternalTool('workbuddy', { apiKey: selectedKey, model: selectedModel }, undefined, 'configured')
+      expect(files).toHaveLength(2)
+      f.setUser(18)
+      expect((await f.service.scanExternalClient('workbuddy')).usesAnotherAccount).toBe(true)
+      replaceKeyByHand('workbuddy', files[1])
+      expect(await f.service.scanExternalClient('workbuddy')).not.toHaveProperty('usesAnotherAccount')
+    })
+
+    it.each(externalToolIds)('never replaces %s with the new account’s key, even if the CLI has switched', async (tool) => {
+      const { f, file, before, status } = await replaceCliKey(tool, 18)
+      const service = f.restart()
+      const clients = await service.scanExternalClients()
+      expect(fs.readFileSync(file, 'utf8') === before).toBe(true)
+      expect(clients.find((entry) => entry.tool === tool)).toMatchObject({ configurationSource: 'other', configured: false, usesAnotherAccount: true })
+      expect(f.relayFetch).not.toHaveBeenCalled()
+      expect(f.routeTimers).toEqual([])
+      expect(backupsOf(file)).toEqual([])
+      status.running = true
+      const running = (await service.scanExternalClients()).find((entry) => entry.tool === tool)
+      expect(running?.usesAnotherAccount).toBe(true)
+      expect(running?.keyPending).toBeUndefined()
+      expect(f.routeTimers).toEqual([])
+    })
+
+    it.each(externalToolIds)('recognizes %s across sites and lines without a key cache, never on a changed configuration', async (tool) => {
+      const f = fixture({ preserveExternalClientAccount: true })
+      f.runtimeStatuses.find((entry) => entry.tool === tool)!.installed = true
+      const { path: file } = await f.service.configureExternalTool(tool, { apiKey: selectedKey, model: selectedModel }, undefined, 'account')
+      const before = fs.readFileSync(file, 'utf8')
+      f.relayFetch.mockClear()
+      f.setUser(18)
+      const service = await restartOn(f, 'direct')
+      const read = async () => (await service.scanExternalClients()).find((entry) => entry.tool === tool)!
+      const sameSite = await read()
+      expect(sameSite.usesAnotherAccount).toBe(true)
+      expect(sameSite.routePending).toBeUndefined()
+      expect(JSON.stringify(sameSite)).not.toMatch(/sk-selected|solov|accountId|identity|owner|apiKey/)
+      expect((await service.scanExternalClient(tool)).usesAnotherAccount).toBe(true)
+      f.setUser(17)
+      f.setSite('solov-api')
+      expect((await read()).usesAnotherAccount).toBe(true)
+      f.setUser(null)
+      expect(await read()).not.toHaveProperty('usesAnotherAccount')
+      expect(fs.readFileSync(file, 'utf8') === before).toBe(true)
+      expect(f.relayFetch).not.toHaveBeenCalled()
+      f.setSite('solov')
+      f.setUser(18)
+      fs.writeFileSync(file, before.replaceAll(primaryOrigin, directOrigin), 'utf8')
+      expect(await read()).not.toHaveProperty('usesAnotherAccount')
+      fs.writeFileSync(file, before, 'utf8')
+      replaceKeyByHand(tool, file)
+      expect(await read()).not.toHaveProperty('usesAnotherAccount')
+      expect(f.relayFetch).not.toHaveBeenCalled()
+    })
+  })
 
   it('moves each client the current account configured to the selected route after a restart, keeping key, model and protocol', async () => {
     const f = fixture()

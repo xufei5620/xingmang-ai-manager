@@ -1,6 +1,9 @@
 import { useState } from 'react'
+import type { TeamworkTextPreview } from '../../../core/teamwork-contract'
 import { Button } from '../../ui/controls'
+import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
+import { Markdown } from '../conversation/Markdown'
 import { hasFileResult } from './task-state'
 import type { Teamwork, TeamworkTask } from './types'
 
@@ -28,6 +31,41 @@ function TextBody({ text }: { text: string }) {
     : block)}</div>
 }
 
+function ResultHeading({ title, text, onCopy }: { title: string; text: string; onCopy?(text: string): void }) {
+  return (
+    <header>
+      <b className="teamwork-fill" title={title}>{title}</b>
+      {onCopy && <Button small aria-label="复制原文" onClick={() => onCopy(text)}><Icon name="copy" size={15} />复制原文</Button>}
+    </header>
+  )
+}
+
+/** 和对话一样，网页地址只供客户复制，不让文档直接打开网页或加载远程图片。 */
+export function TextFileResult({ preview, onCopy }: { preview: TeamworkTextPreview; onCopy(text: string): void }) {
+  const [link, setLink] = useState<string>()
+  const close = () => setLink(undefined)
+  const { name, format, text } = preview
+  return (
+    <section className="teamwork-text-result" data-format={format} aria-label={name}>
+      <ResultHeading title={name} text={text} onCopy={onCopy} />
+      {format === 'markdown'
+        ? <Markdown text={text} onOpenLink={setLink} onCopy={onCopy} />
+        : <TextBody text={text} />}
+      {link && (
+        <Dialog label="复制链接" width={440} className="teamwork-link-dialog" onClose={close}>
+          <h2>复制这个链接？</h2>
+          <p>请核对网址，复制后可在浏览器中打开。</p>
+          <div className="teamwork-link-address" dir="ltr" tabIndex={0}>{link}</div>
+          <div className="xm-dialog-actions">
+            <Button data-autofocus onClick={close}>取消</Button>
+            <Button variant="primary" onClick={() => { close(); onCopy(link) }}>复制链接</Button>
+          </div>
+        </Dialog>
+      )}
+    </section>
+  )
+}
+
 export function TextResult({ task, title, onCopyResult }: { task: TeamworkTask; title: string; onCopyResult?(text: string): void }) {
   const [expanded, setExpanded] = useState(false)
   const { resultText, executionNotice } = task
@@ -45,10 +83,7 @@ export function TextResult({ task, title, onCopyResult }: { task: TeamworkTask; 
       )}
       {resultText?.trim() && (!executionNotice || expanded) && (
         <section className="teamwork-text-result">
-          <header>
-            <b className="teamwork-fill" title={heading}>{heading}</b>
-            {onCopyResult && <Button small aria-label="复制原文" onClick={() => onCopyResult(resultText)}><Icon name="copy" size={15} />复制原文</Button>}
-          </header>
+          <ResultHeading title={heading} text={resultText} onCopy={onCopyResult} />
           <TextBody text={resultText} />
         </section>
       )}

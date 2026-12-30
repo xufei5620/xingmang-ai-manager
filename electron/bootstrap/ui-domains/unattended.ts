@@ -29,14 +29,18 @@ export function resolveUnattendedParts(environment: UiDomainEnvironment): Unatte
     limiter: createUnattendedRateLimiter(),
     model: createUnattendedModelClient({
       chat: {
-        completeOnce: (input) => environment.currentBusiness().chatService.completeOnce({
-          ...input,
-          async beforeSend() {
-            await input.beforeSend?.()
-            // 正在换账号：还没发的就不发了。已经发出去的照收，同一个人重新登录时那次已经扣过费。
-            if (!environment.captureAccount()) throw new Error('账号正在切换')
-          },
-        }),
+        completeOnce(input) {
+          const sending = environment.captureAccount()
+          if (!sending) throw new Error('账号正在切换')
+          return environment.currentBusiness().chatService.completeOnce({
+            ...input,
+            async beforeSend() {
+              await input.beforeSend?.()
+              // 交接写盘后仍须是刚才的账号。旧账号换走再换回，原来的票也已经作废。
+              if (!sending.isCurrent()) throw new Error('账号正在切换')
+            },
+          })
+        },
       },
       listGroups: () => environment.currentBusiness().chatCredentials.listGroups(),
       async listModels(group) {
@@ -61,7 +65,8 @@ export function resolveUnattendedParts(environment: UiDomainEnvironment): Unatte
           person = next
           ticket = latest
         }
-        return { userId: lease.userId, epoch }
+        if (!latest && person !== next) return null
+        return { userId: lease.userId, epoch, transitioning: !latest }
       },
     }),
   }

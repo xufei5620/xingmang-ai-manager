@@ -21,7 +21,7 @@ import type { AiOperationProgressObserver, AiOperationProgressStage } from './ai
 import { readRelayRequestId, reportRelayAnswer, reportRelayDispatch } from './relay-request-id'
 import { observeAiOperation, type AiOperationStartedObserver } from './ai-operation-lifecycle'
 import { networkFailureMessages } from './network-failure'
-import { extractRelayErrorDetail } from './relay-quota-failure'
+import { isMediaModerationRefusal } from './ai-media-moderation'
 import { AiRequestQuotaError, resolveAiRequestQuota } from './ai-request-quota'
 import { unsentRequestFailure } from './relay-line-fetch'
 
@@ -60,6 +60,8 @@ export interface AiImageAssetWriter {
   assertWritable?(userId: number, projectId?: string): Promise<void>
   storeBase64(userId: number, value: string, metadata?: { revisedPrompt?: string; projectId?: string; prompt?: string }): Promise<GeneratedAiAsset>
   storeRemoteUrl(userId: number, url: string, metadata?: { revisedPrompt?: string; projectId?: string; prompt?: string }, downloadOptions?: AiRemoteDownloadOptions): Promise<GeneratedAiAsset>
+  /** 1.0 由原单保留下载地址。同包其余图片仍要逐一接收，不能把没下完的算进成功列表。 */
+  deferRemoteDownload?(url: string): void
   readOwned(userId: number, assetId: string, projectId?: string): Promise<{ asset: GeneratedAiAsset; bytes: Buffer }>
   /** 给刚存好的图追加一个标签，客户自己加的不动。只有画布那份实现。 */
   addTag?(userId: number, assetIds: readonly string[], tag: string, projectId?: string): Promise<void>
@@ -229,8 +231,6 @@ function safeUpstreamMessage(value: unknown): string {
   return redacted.slice(0, MAXIMUM_ERROR_MESSAGE)
 }
 
-// 生图被内容审核拦下：上游原话是英文（Your request was rejected as a result of our safety system），以前原样上屏（#1101 第4条）。
-const imageModerationPattern = /content_policy_violation|moderation_blocked|safety system|safety_violations?|content[_ ]policy|content[_ ]filter|sensitive[_ ]words?|敏感词|安全审核|内容[^。]{0,8}(?:违规|不合规)/i
 // 参考图的文件太大（file size must be less than 20 MB 这类）。原话里也有 size，以前被下面那条说成「尺寸不支持」，
 // 客户换了尺寸照样失败。只认带「文件」或字节单位的说法：尺寸不对的原话写的是 1024x1024 这类，不带 MB。
 const referenceTooLargePattern = /\bfile\b[^.]{0,40}\b(?:size|large|limit)|\d+(?:\.\d+)?\s*(?:mb|kb|mib|kib|bytes)\b|payload too large|entity too large|文件[^。]{0,10}(?:过大|太大|超过)|图片[^。]{0,6}(?:过大|太大)/i
@@ -242,9 +242,8 @@ function imageRequestFailure(status: number, payload?: unknown, backend?: 'new-a
     ? (payload as { error?: { message?: unknown }; message?: unknown })
     : {}
   const detail = safeUpstreamMessage(error.error?.message ?? error.message)
-  const evidence = extractRelayErrorDetail(payload)
   const normalized = detail.toLowerCase()
-  if (status >= 400 && status < 500 && imageModerationPattern.test(`${detail} ${evidence}`)) {
+  if (status >= 400 && status < 500 && isMediaModerationRefusal(payload, detail)) {
     return new Error('本次描述或参考图未通过安全审核，未生成图片。请调整描述或更换图片后重试。')
   }
   if (status === 400 && referenceTooLargePattern.test(detail)) {
@@ -528,6 +527,10 @@ export function createAiImageService(options: {
               : await options.assets.storeRemoteUrl(credential.userId, entry.url!, storedMetadata))
           } catch (error) {
             if (signal.aborted) throw signal.reason
+            if (entry.url && !entry.b64Json && options.assets.deferRemoteDownload) {
+              options.assets.deferRemoteDownload(entry.url)
+              continue
+            }
             if (!entry.b64Json && isAssetDownloadError(error)) {
               const logEntry = buildImageDownloadFailureLog(error, requestId, readRelayRequestId(response.headers))
               try { if (logEntry) options.onRemoteDownloadFailed?.(logEntry) } catch { /* logging is best effort */ }

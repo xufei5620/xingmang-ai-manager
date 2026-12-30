@@ -243,7 +243,9 @@ export function createToolRouteFollowService(context: ServiceContext, dependenci
       }
       pending.assertPending()
       // 备份、临时文件写好以后到替换之前还隔着几次读写：这期间同一家的登录文件或来源记录变了，也不能写。
+      const recordChange = provider === 'codex' ? context.captureMacCodexSettings() : undefined
       applyProviderRouteFollow(provider, plan, providerRoots, () => pending.assertPending())
+      recordChange?.()
     } catch (error) {
       if (untouchedSince(provider, before)) await putOwnershipBack()
       runtimeLog?.log('warn', 'config', 'route.follow-failed', '工具配置这次没换成线路，稍后再试', { ...detail, reason: credentialFailureReason(error) })

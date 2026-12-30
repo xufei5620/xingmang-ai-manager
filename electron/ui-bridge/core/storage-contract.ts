@@ -86,6 +86,8 @@ export interface StorageSnapshot {
   readonly lastMove: StorageMoveOutcome | null
   /** 还能取回的作品，选好文件夹后自动取。 */
   readonly waitingWorks: number
+  /** 只算本次登录新找回并且已经存好的旧作品。 */
+  readonly recoveredWorks?: number
   /** 结果不明的作品。只提示核对用量记录，不给「重试」。 */
   readonly needsReviewWorks: number
 }

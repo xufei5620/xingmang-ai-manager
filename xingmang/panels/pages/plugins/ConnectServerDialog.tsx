@@ -5,6 +5,8 @@ import { Field } from '../../ui/Field'
 import { readServerConnection } from './plugins-state'
 import type { ServerConnection } from './types'
 
+export const connectServerTitle = '连接外部服务（MCP）'
+
 interface ConnectServerDialogProps {
   /** 成功回 null，没加上回一句给客户看的话，弹窗留着让客户改。 */
   onConnect(connection: ServerConnection): Promise<string | null>
@@ -42,9 +44,9 @@ export function ConnectServerDialog({ onConnect, onClose }: ConnectServerDialogP
   }
 
   return (
-    <Dialog label="连接 MCP 服务" width={480} className="plugins-connect" onClose={submitting ? undefined : onClose}>
+    <Dialog label={connectServerTitle} width={480} className="plugins-connect" onClose={submitting ? undefined : onClose}>
       <form onSubmit={(event) => void submit(event)}>
-        <h2>连接 MCP 服务</h2>
+        <h2>{connectServerTitle}</h2>
         <Field icon="tag" label="名称" data-autofocus autoComplete="off" spellCheck={false} maxLength={64} placeholder="例如 my-docs" readOnly={submitting} value={name} error={error?.field === 'name' ? error.message : undefined} onValueChange={(value) => { setName(value); setError(null) }} />
         <Field icon="link" label="服务地址" autoComplete="off" spellCheck={false} inputMode="url" placeholder="https://" readOnly={submitting} value={url} error={error?.field === 'url' ? error.message : undefined} onValueChange={(value) => { setUrl(value); setError(null) }} />
         <p>地址由服务的提供方给出，请只连接您信任的服务。</p>

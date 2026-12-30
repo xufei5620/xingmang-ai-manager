@@ -202,6 +202,11 @@ function isProvenFree({ phase }: GenerationRequest): boolean {
   return phase === 'not_submitted' || phase === 'failed_confirmed_zero' || phase === 'failed_refunded_zero'
 }
 
+/** 一格只下一单，但服务端可能多给几张。暂存件还不能从素材库读取。 */
+export function publishedPictureIds(request: GenerationRequest | undefined): string[] {
+  return request?.assets.filter(({ relativePath }) => relativePath.startsWith('assets/')).map(({ objectId }) => objectId) ?? []
+}
+
 /** 一张图现在什么样：先看手上正在做的，再看 generation-desk 记的，最后才是自己记的那句话。 */
 export function describeOutput(
   stored: StoredOutput, live: LiveState | undefined, request: GenerationRequest | undefined, uncertain: boolean, place: CanvasTurnPlace,
@@ -216,6 +221,10 @@ export function describeOutput(
   }
   if (stored.ending === 'insufficient-balance') return { ...base, status: 'insufficient-balance', charge: request && isProvenFree(request) ? 'not-charged' : 'unknown' }
   if (!request) {
+    // 服务端明确拒绝过，不能因为账单没读到就改口说「没有发出去」。
+    if (stored.ending === 'rejected' || stored.ending === 'failed') {
+      return { ...base, status: stored.ending, charge: 'unknown', customerMessage: stored.message ?? outputMessages.recordMissing }
+    }
     // 记录里本来该有、却没读出来：不敢说没扣费。
     if (uncertain && !stored.settled) return { ...base, status: 'unconfirmed', customerMessage: unconfirmed }
     // 早就有过结果、现在记录不见了（文件夹被清过）：同样不敢说没扣费。
@@ -224,6 +233,15 @@ export function describeOutput(
       ...base, status: 'failed', charge: 'not-charged',
       ...(stored.ending === 'stopped' ? { cancelled: true } : {}),
       customerMessage: stored.message ?? (stored.ending === 'stopped' ? outputMessages.stopped : outputMessages.neverSent),
+    }
+  }
+  if (!video && (request.phase === 'save_failed_after_charge' || request.phase === 'pending_reconcile')) {
+    const saved = publishedPictureIds(request)
+    if (saved.length) {
+      const message = `已保存 ${saved.length} 张图片，可在「我的素材」查看。`
+      return request.recovery
+        ? { ...base, status: 'unsaved', assetId: saved[0], customerMessage: message + '请先别退出，点「重新保存」取回其余图片，不会再扣费。' }
+        : { ...base, status: 'unconfirmed', assetId: saved[0], customerMessage: message + '其余图片暂时无法取回，请先核对用量明细，不要急着重做。' }
     }
   }
   switch (request.phase) {

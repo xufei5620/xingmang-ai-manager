@@ -42,7 +42,10 @@ function ServiceCard({ services, onReloadServices }: Pick<HelpPageProps, 'servic
     return (
       <>
         <p className={maintenance ? 'warning' : 'good'}>{maintenance ? '正在维护' : '当前没有维护'}</p>
-        {updatedLabel !== undefined && <small>{`更新于 ${updatedLabel}`}</small>}
+        <div className="help-services-footer">
+          {updatedLabel !== undefined && <small>{`更新于 ${updatedLabel}`}</small>}
+          <Button small onClick={onReloadServices}>重新读取</Button>
+        </div>
       </>
     )
   }

@@ -685,6 +685,102 @@ describe('hooks and status line pointing at an old location', () => {
     expect(grok.compat).toEqual({ claude: { hooks: false } })
   })
 
+  it('removes only original Mac hooks inside a mixed group and leaves edited commands and status lines alone', () => {
+    const roots = providerRoots(temporaryHome())
+    writeAll(roots)
+    const [file] = providerConfigPaths('claude', roots)
+    const settings = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const original = settings.hooks.Stop[0].hooks[0]
+    const edited = [
+      { ...original, timeout: 30 },
+      { ...original, args: [...original.args, '--custom'] },
+      { ...original, args: [cliHook.scriptPath + '.old', 'claude', cliHook.eventsDirectory] },
+      { ...original, args: [cliHook.scriptPath, 'claude', '/other/cli-events'] },
+      { type: 'command', command: 'say done' },
+    ]
+    settings.hooks.Stop[0].hooks.push(...edited)
+    settings.statusLine.padding = 3
+    const before = JSON.stringify(settings)
+    fs.writeFileSync(file, before)
+    const options = { macEventsDirectory: cliHook.eventsDirectory }
+    const result = removeManagedCliHooks('claude', roots, options)
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'))
+    expect(saved).toEqual({ ...settings, hooks: { Stop: [{ hooks: edited }] } })
+    expect(fs.readFileSync(result.backups[0], 'utf8')).toBe(before)
+    expect(removeManagedCliHooks('claude', roots, options)).toEqual({ backups: [], files: [] })
+  })
+
+  it('keeps user settings, the Codex wrapper and comments while removing Mac integrations just once', () => {
+    const roots = providerRoots(temporaryHome())
+    writeAll(roots)
+    const [codex, auth] = providerConfigPaths('codex', roots)
+    const authBefore = fs.readFileSync(auth)
+    const config = TOML.parse(fs.readFileSync(codex, 'utf8'))
+    const wrapper = ['/Applications/Codex.app/codex-computer-use', 'turn-ended']
+    config.notify = [...wrapper, '--previous-notify', JSON.stringify(config.notify)]
+    fs.writeFileSync(codex, '# my preferences\n' + TOML.stringify(config))
+    const [grok] = providerConfigPaths('grok', roots)
+    const grokConfig = TOML.parse(fs.readFileSync(grok, 'utf8')) as unknown as GrokConfigShape
+    const command = grokConfig.hooks.Stop[0].hooks[0]
+    command.command += ' && say done'
+    fs.writeFileSync(grok, '# keep this comment\n' + TOML.stringify(grokConfig as unknown as TOML.JsonMap))
+    const options = { macEventsDirectory: cliHook.eventsDirectory }
+    for (const provider of ['claude', 'codex', 'grok'] as const) {
+      const original = inspectProviderConfig(provider, roots)
+      expect(removeManagedCliHooks(provider, roots, options).files).toEqual([providerConfigPaths(provider, roots)[0]])
+      expect(removeManagedCliHooks(provider, roots, options)).toEqual({ backups: [], files: [] })
+      expect(inspectProviderConfig(provider, roots)).toMatchObject({ apiKey: original.apiKey, actualBaseUrl: original.actualBaseUrl, model: original.model })
+    }
+    expect(inspectManagedCliHookTargets('claude', roots)).toEqual([])
+    expect(fs.readFileSync(auth)).toEqual(authBefore)
+    expect(fs.readFileSync(codex, 'utf8')).toContain('# my preferences')
+    expect(TOML.parse(fs.readFileSync(codex, 'utf8')).notify).toEqual(wrapper)
+    expect(fs.readFileSync(grok, 'utf8')).toContain('# keep this comment')
+    expect(TOML.parse(fs.readFileSync(grok, 'utf8')).hooks).toEqual({ Stop: [{ hooks: [command] }] })
+  })
+
+  it('keeps comments and custom formatting around an inline Codex notify on Mac', () => {
+    const roots = providerRoots(temporaryHome())
+    const [file] = providerConfigPaths('codex', roots)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const notify = JSON.stringify([cliHook.nodeExecutable, cliHook.scriptPath, 'codex', cliHook.eventsDirectory])
+    const settings = '# my preferences\r\nmodel  =  "my-model" # do not change\r\n'
+    fs.writeFileSync(file, 'notify=' + notify + '\r\n' + settings)
+    removeManagedCliHooks('codex', roots, { macEventsDirectory: cliHook.eventsDirectory })
+    expect(fs.readFileSync(file, 'utf8')).toContain(settings)
+  })
+
+  it('leaves a newer external edit in place if it arrives during the Mac cleanup backup', () => {
+    const roots = providerRoots(temporaryHome())
+    const [file] = providerConfigPaths('claude', roots)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, JSON.stringify({ statusLine: { type: 'command', command: statusLineCommand } }))
+    const copy = fs.copyFileSync
+    const newest = '{"language":"中文"}'
+    vi.spyOn(fs, 'copyFileSync').mockImplementationOnce((source, dest, mode) => {
+      copy(source, dest, mode)
+      fs.writeFileSync(file, newest)
+    })
+    expect(() => removeManagedCliHooks('claude', roots, { macEventsDirectory: cliHook.eventsDirectory })).toThrow(/配置刚刚发生变化/)
+    expect(fs.readFileSync(file, 'utf8')).toBe(newest)
+  })
+
+  it('does not treat a custom command mentioning a bundled script as a Mac integration', () => {
+    const roots = providerRoots(temporaryHome())
+    writeAll(roots)
+    const [file] = providerConfigPaths('codex', roots)
+    const [claude] = providerConfigPaths('claude', roots)
+    const settings = JSON.stringify({ statusLine: { type: 'command', command: statusLineCommand + ' | cat' } })
+    fs.writeFileSync(claude, settings)
+    const notify = TOML.stringify({ notify: ['echo', cliHook.scriptPath, 'codex', cliHook.eventsDirectory] })
+    fs.writeFileSync(file, notify)
+    for (const provider of ['claude', 'codex'] as const) {
+      expect(removeManagedCliHooks(provider, roots, { macEventsDirectory: cliHook.eventsDirectory })).toEqual({ backups: [], files: [] })
+    }
+    expect(fs.readFileSync(file, 'utf8')).toBe(notify)
+    expect(fs.readFileSync(claude, 'utf8')).toBe(settings)
+  })
+
   it('tells our hooks and our Claude Code status line apart', () => {
     const roots = providerRoots(temporaryHome())
     for (const provider of ['claude', 'gemini', 'codex', 'grok'] as const) expect(inspectManagedCliHookParts(provider, roots)).toEqual([])

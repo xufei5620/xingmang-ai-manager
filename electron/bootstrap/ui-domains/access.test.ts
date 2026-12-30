@@ -404,7 +404,9 @@ describe('access domain', () => {
     const f = createFixture({ backend: { changeKeyQuota } })
     await expect(f.service.changeQuota({ ...change, sessionRevision: 2 })).resolves.toMatchObject({ ok: false })
     f.client.getBalance.mockRejectedValueOnce(new Error('offline'))
-    await expect(f.service.changeQuota(change)).resolves.toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } })
+    await expect(f.service.changeQuota(change)).resolves.toMatchObject({
+      ok: false, error: { code: 'UNAVAILABLE', customerMessage: '暂时无法修改额度，请稍后重试', retryable: true },
+    })
     await expect(f.service.changeQuota({ ...change, remainingAmount: 1e-20 })).resolves.toMatchObject({ ok: false, error: { code: 'REFUSED' } })
     f.client.getBalance.mockImplementationOnce(async () => { f.switchAway(); return { quotaPerUnit: 10 } })
     await expect(f.service.changeQuota(change)).resolves.toMatchObject({ ok: false })

@@ -40,6 +40,8 @@ function reviewedUses() {
 
   // 协议里的后台标识、旧存储键与浏览器夹具参数。普通文案即使只有一个后台名也要报。
   const backend = 'sub2api'
+  allow('electron/chat-credential-coordinator.ts', "createChatCredentialCoordinator/resolveOperation/backend if accountService.getActiveSiteId?.() === 'solov-api'", backend)
+  allow('electron/native-chat/service-runtime-errors.ts', 'safeAccountError/refusal', backend)
   allow('electron/adapters/invoice-records.ts', 'orderKinds/sub2api:payment_order', backend)
   allow('electron/adapters/invoice-records.ts', 'orderKinds/sub2api:admin_balance', backend)
   allow('electron/realm-account-vault.ts', 'captureRealmCredential/kind', backend)

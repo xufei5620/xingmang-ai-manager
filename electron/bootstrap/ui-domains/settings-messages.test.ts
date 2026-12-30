@@ -18,7 +18,46 @@ function createFixture(initial: Partial<AppSettings> = {}, usage: boolean | null
 
 const told = { crashReportingNoticeShown: true, usageStatsNoticeShown: true } as const
 
+describe('the remote pause notice', () => {
+  it('shares an in-flight read and keeps other reminders when the disk is busy', async () => {
+    const pending = vi.fn(async () => true).mockRejectedValueOnce(new Error('busy'))
+    const markRead = vi.fn(async () => undefined).mockRejectedValueOnce(new Error('disk full'))
+    const messages = createSettingsMessages({
+      readStored: () => ({ version: 2, ...told, toolRouteRestartHint: restartHint } as AppSettings),
+      readUsageSharing: () => true, updateStored: vi.fn(), remoteNotice: { pending, markRead },
+    })
+    const updates = vi.fn()
+    messages.subscribe(updates)
+    const keys = async () => (await messages.read()).map(({ key }) => key)
+    const restart = 'restart:1798000000000'
+    expect(await keys()).toEqual([restart])
+    const retry = Promise.all([keys(), keys()])
+    messages.refresh()
+    expect(updates).toHaveBeenLastCalledWith(null)
+    const both = ['remote-paused', restart]
+    expect(await retry).toEqual([both, both])
+    expect(pending).toHaveBeenCalledTimes(2)
+    await expect(messages.markRead!(both)).rejects.toThrow('disk full')
+    expect(await keys()).toEqual(both)
+    await messages.markRead!(both)
+    messages.forget()
+    expect(await keys()).toEqual([])
+    messages.refresh()
+    expect(updates).toHaveBeenLastCalledWith([])
+    expect(markRead).toHaveBeenCalledTimes(2)
+  })
+})
+
 describe('telling the customer what is sent', () => {
+  it.each([
+    [true, true, '会自动发送错误报告和匿名使用统计'],
+    [true, false, '出错时会自动发送错误报告'],
+    [false, true, '会自动发送匿名使用统计'],
+  ] as const)('names enabled privacy choices and their exclusions when errors=%s and usage=%s', async (crashReporting, usage, title) => {
+    const f = createFixture({ crashReporting }, usage)
+    await expect(f.messages.read()).resolves.toMatchObject([{ title, detail: '不含对话、文件、账号和 API Key，可在设置中关闭' }])
+  })
+
   it('says it once, leads to the page with the switches, and stays readable until the app closes', async () => {
     const f = createFixture()
     const [message] = await f.messages.read()
@@ -94,7 +133,7 @@ describe('telling the customer to open tools again', () => {
 
   it('names what is open, and only interrupts the customer for that', () => {
     const { id } = restartHint
-    expect(describeRestart({ id, codex: { cli: true, desktop: 'darwin', canRestartDesktop: false }, grok: 'running' })).toMatchObject({ detail: '请退出并重新打开 Codex 命令行、Codex 桌面端（按 ⌘Q 退出）、Grok' })
+    expect(describeRestart({ id, codex: { cli: true, desktop: 'darwin', canRestartDesktop: false }, grok: 'running' })).toMatchObject({ detail: '请退出并重新打开 Codex（命令行）、Codex 桌面端（按 ⌘Q 退出）、Grok' })
     expect(describeRestart(restartHint)?.quiet).toBeUndefined()
     for (const hint of [
       { id, codex: { cli: false, desktop: null, canRestartDesktop: false } },

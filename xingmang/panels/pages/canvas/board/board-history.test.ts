@@ -1,7 +1,7 @@
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { addGenerated, applyResult, endGesture, record, redo, restoreRemoved, startHistory, undo } from './board-history'
-import { addNodes, connect, createNode, groupNodes, moveNodes, pasteNodes, pickNodes, placePictures, removeNodes, type BoardDocument } from './board-model'
+import { addNodes, connect, createNode, emptyBoard, groupNodes, moveNodes, pasteNodes, pickNodes, placePictures, removeNodes, savedDocument, type BoardDocument } from './board-model'
 
 const start: BoardDocument = {
   nodes: [{ id: 'a', kind: 'image', title: '图片', x: 0, y: 0, width: 100, height: 75 }, { id: 'b', kind: 'image', title: '海报', x: 200, y: 0, width: 100, height: 75, assetId: 'asset-b' }],
@@ -99,6 +99,47 @@ describe('board history', () => {
     const history = addGenerated(record(startHistory(start), nudge(start, 10)), { pictures: [{ id: 'unused', state: 'running', operationId: 'output-1' }], targetId: 'a', center: { x: 0, y: 0 } }, counter())
     expect(undo(history).present.nodes.find(({ id }) => id === 'a')).toMatchObject({ state: 'running', operationId: 'output-1', x: 0 })
     expect(history.present.nodes).toHaveLength(2)
+  })
+
+  it('keeps an in-place generation through undoing the new frame and editing away the redo step', () => {
+    const center = { x: 400, y: 300 }
+    const frame = createNode('image', 'frame', center)
+    const added = record(startHistory(emptyBoard), addNodes(emptyBoard, [frame], []))
+    const running = addGenerated(added, { pictures: [{ id: 'unused', state: 'running', operationId: 'output-1' }], targetId: frame.id, center }, counter())
+    const undone = undo(running)
+    expect(undone.present.nodes).toMatchObject([{ id: frame.id, state: 'running', operationId: 'output-1' }])
+    const unsaved = applyResult(undone, frame.id, { state: 'unconfirmed', unsaved: true })
+    expect(redo(unsaved).present.nodes).toMatchObject([{ id: frame.id, operationId: 'output-1', unsaved: true }])
+    const edited = record(unsaved, addNodes(unsaved.present, [createNode('text', 'note', center)], []))
+    expect(edited.future).toEqual([])
+    expect(savedDocument(edited.present).nodes[0]).toMatchObject({ id: frame.id, operationId: 'output-1', state: 'unconfirmed' })
+    const saved = applyResult(edited, frame.id, { state: undefined, unsaved: undefined, operationId: undefined, assetId: 'made' })
+    expect(undo(saved).present.nodes).toMatchObject([{ id: frame.id, assetId: 'made' }])
+  })
+
+  it('keeps the initial position but no dangling group before a grouped frame was pasted', () => {
+    const center = { x: 400, y: 300 }
+    const frame = createNode('image', 'frame', center)
+    const pasted = groupNodes(addNodes(start, [frame], []), 'group', new Set([frame.id]))
+    const moved = record(record(startHistory(start), pasted), moveNodes(pasted, new Set([frame.id]), { x: 20, y: 0 }))
+    const running = addGenerated(moved, { pictures: [{ id: 'unused', state: 'running', operationId: 'one' }, { id: 'second', state: 'running', operationId: 'two' }], targetId: frame.id, center }, counter())
+    expect(undo(running).present.nodes.find(({ id }) => id === frame.id)).toMatchObject({ x: frame.x, groupId: 'group' })
+    const before = savedDocument(undo(undo(running)).present)
+    expect(before.nodes.filter(({ operationId }) => operationId)).toMatchObject([{ id: frame.id, x: frame.x, operationId: 'one' }, { id: 'second', operationId: 'two' }])
+    expect(before.nodes.find(({ id }) => id === frame.id)?.groupId).toBeUndefined()
+  })
+
+  it('protects the paid frame from replaying an old deletion but respects a later deletion', () => {
+    const ids = new Set(['a'])
+    const restored = undo(record(startHistory(start), removeNodes(start, ids)))
+    const running = addGenerated(restored, { pictures: [{ id: 'unused', state: 'running', operationId: 'output-1' }], targetId: 'a', center: { x: 0, y: 0 } }, counter())
+    const saved = applyResult(running, 'a', { state: undefined, operationId: undefined, assetId: 'made' })
+    expect(redo(saved).present.nodes.filter(({ id }) => id === 'a')).toMatchObject([{ assetId: 'made' }])
+    const deleted = record(saved, removeNodes(saved.present, ids))
+    const resized = applyResult(deleted, 'a', { height: 180 })
+    expect(resized.present.nodes.some(({ id }) => id === 'a')).toBe(false)
+    expect(undo(resized).present.nodes.find(({ id }) => id === 'a')).toMatchObject({ assetId: 'made', height: 180 })
+    expect(redo(undo(resized)).present).toBe(resized.present)
   })
 
   it('brings back only the deleted nodes, keeping what was done afterwards', () => {

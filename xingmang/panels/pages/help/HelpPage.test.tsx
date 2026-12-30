@@ -65,6 +65,8 @@ describe('HelpPage', () => {
 
   it('keeps an unread service status apart from a healthy one', () => {
     expect(renderHome()).toContain('<p class="good">当前没有维护</p>')
+    expect(renderHome()).toContain('重新读取')
+    expect(renderHome({ services: { status: 'loading' } })).not.toContain('重新读取')
     const maintenance = renderHome({ services: { status: 'ready', data: helpServicesMaintenance } })
     expect(maintenance).toContain('<p class="warning">正在维护</p>')
     expect(maintenance).toContain('更新于 20:05')
@@ -115,10 +117,13 @@ describe('HelpArticlePage', () => {
       const html = renderArticle({ articleId, diagnosis: { status: 'done', issues: [issue], fixed: diagnosisFixed } })
       expect(html, id).toContain(issue.title)
       expect(html).toContain('查看处理方法')
-      expect(html).not.toContain('已清除失效的代理设置')
+      expect(html).not.toContain('已清除当前用户失效的代理设置')
       expect(html).not.toContain('企业网络证书')
     }
     const proxy = renderArticle({ articleId: 'proxy' })
+    expect(proxy).toContain('另行设置的本机代理无法连接')
+    expect(proxy).toContain('当前 Windows 用户')
+    expect(proxy).toContain('HTTP_PROXY、HTTPS_PROXY、ALL_PROXY')
     expect(proxy).toContain('系统设置')
     expect(proxy).toContain('当前用户')
     expect(proxy).toContain('不能撤销')

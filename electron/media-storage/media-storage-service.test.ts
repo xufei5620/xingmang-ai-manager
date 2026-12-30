@@ -98,6 +98,30 @@ function fixture(options: { defaultFolder?: boolean; base?: string } = {}) {
 }
 
 describe('media storage service', () => {
+  it('announces a committed delivery once and does not repeat it on reconnect or a later login', async () => {
+    const f = fixture({ defaultFolder: true })
+    const write = recoveryFiles.writeRecoveryJson
+    let noticesAtCommit: number | undefined
+    vi.spyOn(recoveryFiles, 'writeRecoveryJson').mockImplementation(async (...args) => {
+      await write(...args)
+      const [, , value] = args
+      if (value && typeof value === 'object' && 'phase' in value && value.phase === 'delivered') {
+        noticesAtCommit = f.events.filter((event) => event.type === 'storage-changed' && event.snapshot.recoveredWorks).length
+      }
+    })
+    await f.host.onAccountChanged()
+    expect(await f.recovery.images.flush(7)).toBe('complete')
+    expect(noticesAtCommit).toBe(0)
+    expect(await f.state()).toMatchObject({ recoveredWorks: 1, waitingWorks: 0 })
+    f.host.resumeWaiting()
+    await f.recovery.images.flush(7)
+    expect(f.events.filter((event) => event.type === 'storage-changed' && event.snapshot.recoveredWorks)).toHaveLength(1)
+    f.switchTo(7)
+    await f.host.onAccountChanged()
+    await f.recovery.images.flush(7)
+    expect((await f.state()).recoveredWorks ?? 0).toBe(0)
+  })
+
   it('makes the recommended folder by itself, so older works never wait for a choice', async () => {
     const f = fixture({ defaultFolder: true })
     await f.host.onAccountChanged()

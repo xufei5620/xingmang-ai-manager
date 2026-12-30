@@ -599,8 +599,8 @@ describe('system installer channel (Linux .deb)', () => {
     expect(linux.buttons).toEqual(['关闭并安装', '退出，下次再安装'])
     expect(quitInstallPrompt('0.2.12', undefined)).toEqual({
       message: '新版本 0.2.12 已下载，是否一并安装？',
-      detail: '安装耗时很短，完成后将自动打开。如暂不安装，更新将保留，下次退出时将再次询问。',
-      buttons: ['安装并退出', '退出，下次再安装'],
+      detail: '星芒将先关闭，安装完成后自动打开。如暂不安装，更新将保留，下次退出时将再次询问。',
+      buttons: ['重启并安装', '退出，下次再安装'],
     })
     expect(quitInstallPrompt(null, 'system-installer').message).toBe('新版本已下载，是否立即安装？')
   })
@@ -617,7 +617,7 @@ describe('system installer channel (Linux .deb)', () => {
 
   it('warns Mac users about the keychain prompt in the quit question, and nobody else', () => {
     expect(quitInstallPrompt('0.2.12', null, 'darwin').detail)
-      .toBe('安装耗时很短，完成后将自动打开。重启后 Mac 可能弹出钥匙串密码框，请输入本机开机密码并点击「始终允许」。如暂不安装，更新将保留，下次退出时将再次询问。')
+      .toBe('星芒将先关闭，安装完成后自动打开。重启后 Mac 可能弹出钥匙串密码框，请输入本机开机密码并点击「始终允许」。如暂不安装，更新将保留，下次退出时将再次询问。')
     expect(quitInstallPrompt('0.2.12', null, 'win32')).toEqual(quitInstallPrompt('0.2.12', null))
     expect(quitInstallPrompt('0.2.12', 'system-installer', 'linux').detail).not.toContain('钥匙串')
   })

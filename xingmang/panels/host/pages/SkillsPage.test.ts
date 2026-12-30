@@ -23,6 +23,25 @@ describe('skills host page', () => {
     expect(toExtensionsState(overview, null)).toMatchObject({ status: 'ready', problems: ['Codex 的插件没有读全'], bundles: [] })
   })
 
+  it('keeps the current list and problems visible during a reread', () => {
+    expect(toExtensionsState({ ...overview, refreshing: true }, null)).toMatchObject({
+      status: 'ready', refreshing: true, items: [{ name: 'GitHub' }], problems: overview.problems,
+    })
+    expect(toExtensionsState(overview, null, true)).toMatchObject({ status: 'ready', refreshing: true })
+    expect(toExtensionsState(overview, null)).not.toMatchObject({ refreshing: true })
+  })
+
+  it('names the skills page on an initial read failure', async () => {
+    const onError = vi.fn()
+    const stop = watchSkills({
+      getOverview: async () => { throw new Error('EPERM') },
+      subscribe: () => vi.fn(),
+    }, vi.fn(), onError, vi.fn())
+    await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce())
+    stop()
+    expect(onError).toHaveBeenCalledWith('技能插件暂时读不到，请重新读取')
+  })
+
   it('prefers what it heard over a slower first read, and stops after it is closed', async () => {
     let listener: (event: SkillsDomainEvent) => void = () => undefined
     const unsubscribe = vi.fn()

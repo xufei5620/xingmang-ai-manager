@@ -15,14 +15,14 @@ export interface DraftEditor {
 type Resume = (editor: DraftEditor | null) => void
 
 interface TrackedText {
-  readonly label: string
-  readonly saving: boolean
+  readonly unsaved: string
+  readonly saving: string
   readonly resume?: Resume
 }
 
 interface UnsavedTextTracker {
   /** 已经提交的保存不会随离开撤销，不能再让客户选「不保存」。 */
-  track(label: string, saving?: boolean, resume?: Resume): () => void
+  track(unsaved: string, saving?: string, resume?: Resume): () => void
   /** 没有待处理的内容就直接走，否则等客户确认离开。先问的那次没有返回值。 */
   guard<T>(leave: () => T): T | undefined
 }
@@ -40,10 +40,14 @@ export function useLeaveGuard(): UnsavedTextTracker['guard'] {
 }
 
 /** 只给字写得多的几处用。邮箱授权码、充值码这类不能留的不要用它。 */
-export function useUnsavedText(label: string, dirty: boolean, saving = false, resume?: Resume): void {
+export function useUnsavedText(label: string, dirty: boolean, saving = false): void {
+  useDraftWarnings(dirty && !saving ? label : '', saving ? label : '')
+}
+
+/** 一次离开只问一次。两组都只传项目名称，不传客户输入的内容。 */
+export function useDraftWarnings(unsaved: string, saving: string, resume?: Resume): void {
   const { track } = useContext(UnsavedTextContext)
-  const active = dirty || saving
-  useEffect(() => active ? track(label, saving, resume) : undefined, [active, label, saving, track, resume])
+  useEffect(() => unsaved || saving ? track(unsaved, saving, resume) : undefined, [unsaved, saving, track, resume])
 }
 
 function createTracker(ask: (asking: Asking | null) => void): UnsavedTextTracker {
@@ -51,8 +55,8 @@ function createTracker(ask: (asking: Asking | null) => void): UnsavedTextTracker
   /** 客户已经答应离开，接着走的这一下，路上再碰到别的关口不再问一遍。 */
   let answered = false
   return {
-    track(label, saving = false, resume) {
-      const entry = { label, saving, resume }
+    track(unsaved, saving = '', resume) {
+      const entry = { unsaved, saving, resume }
       entries.add(entry)
       return () => {
         entries.delete(entry)
@@ -100,7 +104,7 @@ export function UnsavedTextProvider({ tracker, children }: { tracker: UnsavedTex
 /** 双击离开的那个按钮时，第二下不能正好确认离开。 */
 function UnsavedTextDialog({ asking, onStay }: { asking: Asking; onStay(): void }) {
   const confirm = useDeliberateClick()
-  const { label, saving, leave, resume } = asking
+  const { unsaved, saving, leave, resume } = asking
   const updating = useContext(EditingBeforeUpdate)
   const root = useContext(OverlayRootContext)
   const [editing, setEditing] = useState(false)
@@ -118,7 +122,7 @@ function UnsavedTextDialog({ asking, onStay }: { asking: Asking; onStay(): void 
     if (updating && resume && !saving) setEditing(true)
     else onStay()
   }
-  const title = saving ? label : '有没保存的内容'
+  const title = saving || '有没保存的内容'
   const footer = (
     <>
       <Button onClick={(event) => confirm(event, leave)}>{saving ? '仍然离开' : '不保存'}</Button>
@@ -128,7 +132,8 @@ function UnsavedTextDialog({ asking, onStay }: { asking: Asking; onStay(): void 
   return (
     <SettingsSubdialog label={title} width={400} top={250} className="small centered" onClose={onStay} footer={footer}>
       <h2>{title}</h2>
-      <p>{saving ? '正在保存，离开后仍可能存上。' : `${label}还没保存，现在离开就没了。`}</p>
+      {saving && <p>正在保存，离开后仍可能存上。</p>}
+      {unsaved && <p>{unsaved}{saving && '的新修改'}还没保存，现在离开就没了。</p>}
     </SettingsSubdialog>
   )
 }

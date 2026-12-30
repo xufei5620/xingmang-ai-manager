@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Menu, MenuItemConstructorOptions, NativeImage } from 'electron'
+import { resolveRemoteControlMode, resolveRemoteTrayState } from './remote-control/offered'
 import {
   buildApplicationTrayMenu,
   createApplicationTray,
@@ -735,6 +736,18 @@ describe('application tray keep-awake line', () => {
 })
 
 describe('application tray remote-control switch', () => {
+  it('omits both phone actions from the installed 1.0 menu even with a previously paired device', () => {
+    const actions = { onOpen: vi.fn(), onNavigate: vi.fn(), onLaunchTool: vi.fn(), onQuit: vi.fn(), onRemoteControlOn: vi.fn(), onRemoteControlOff: vi.fn() }
+    const mode = resolveRemoteControlMode('1.0', true)
+    for (const on of [false, true]) {
+      const items = buildApplicationTrayMenu({ installedTools: [], ...resolveRemoteTrayState(mode, on, true) }, actions, vi.fn())
+      const labels = items.map(({ label }) => label)
+      expect(labels).toContain('设置')
+      expect(labels).not.toContain('开启遥控')
+      expect(labels).not.toContain('关闭遥控')
+    }
+  })
+
   it('offers a clickable way to switch phone remote control off right under the keep-awake line while a channel is on', () => {
     const off = vi.fn()
     const actions = { onOpen: vi.fn(), onNavigate: vi.fn(), onLaunchTool: vi.fn(), onQuit: vi.fn(), onRemoteControlOff: off }
