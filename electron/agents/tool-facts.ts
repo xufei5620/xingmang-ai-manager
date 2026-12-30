@@ -2,9 +2,10 @@
 import type { DeepSeekDesktopStatus } from './deepseek-desktop'
 import type { AntigravityStatus } from '../antigravity-service'
 import type { ActiveProviderId } from '../catalog'
-import { configRepairIssue } from '../account-tool-setup-plan'
+import { configRepairIssue, resolveToolKeySource } from '../account-tool-setup-plan'
 import type { ActiveExternalToolId, ExternalClientStatus } from '../external-client-contract'
 import type { HarnessRuntimeStatus } from '../harness-runtime-service'
+import { relaySiteEndpointIdForBaseUrl, relaySites } from '../relay-sites'
 import type { AppConfigSummary, CliStatus, DesktopAppStatus, SystemService, SystemSnapshot, ToolStatus } from '../system-service'
 import { redactHomeDirectory } from '../startup-log'
 import type { ToolInstallPreparation } from '../tool-install-board'
@@ -211,7 +212,16 @@ function providerSource(provider: ActiveProviderId, facts: AgentToolFacts): Agen
   if (!config || config.configReadFailed || facts.config?.ownershipPending) return null
   // 已选中的来源不能再点。Grok 主配置确实坏了时，允许重新选同一来源来修复。
   if (provider === 'grok' && config.configBroken) return null
-  if (facts.officialProviders.includes(provider) || (provider === 'codex' && config.codexAuthMode === 'chatgpt')) return 'official'
+  if (provider === 'codex') {
+    // 终端登录可能只换了 auth.json，外部改配置也不会更新上次选择。误选官方会挡住客户再次切回。
+    const source = resolveToolKeySource(config, provider)
+    if (source === 'official') {
+      // 自动配置只核对当前站。这里跟切回官方时一样，也要认出换站前留下的地址。
+      const stillOnRelay = config.actualBaseUrl && relaySites.some(site => relaySiteEndpointIdForBaseUrl(site.id, provider, config.actualBaseUrl) !== null)
+      return stillOnRelay ? null : source
+    }
+    if (source === 'changed' || source === 'deepseek' || configRepairIssue(config)) return null
+  } else if (facts.officialProviders.includes(provider)) return 'official'
   if (!config.hasApiKey || !config.matchesRelay) return null
   if (config.configurationOwnership === 'manual') return 'customer-own-credential'
   return config.configurationOwnership === 'account' || config.configurationAccountMatched === true ? 'account' : null

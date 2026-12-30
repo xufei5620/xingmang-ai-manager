@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { ExternalClientStatus } from '../external-client-contract'
+import { relayProviderBaseUrls } from '../relay-sites'
 import type { SystemService, SystemSnapshot } from '../system-service'
 import type { AgentToolId } from '../ui-bridge/core/agents-contract'
 import type { ChatProviderAvailability, ChatProviderCatalogSnapshot } from '../ui-bridge/core/chat-contract'
@@ -213,6 +214,37 @@ describe('agent tool facts', () => {
     expect(tool('claude', facts({ providers: { claude: provider({ configurationOwnership: 'unknown', configurationAccountMatched: true }) } }))?.source).toBe('account')
     expect(tool('claude', facts({ rest: { officialProviders: ['claude'] } }))?.source).toBe('official')
     expect(tool('codex', facts({ providers: { codex: provider({ codexAuthMode: 'chatgpt' }) } }))?.source).toBe('official')
+  })
+
+  it.each([
+    ['solov', 'solov'], ['solov-api', 'solov-api'], ['solov', 'solov-api'], ['solov-api', 'solov'],
+  ])('leaves both Codex tools unselected on %s when ChatGPT still points to %s', (site, previousSite) => {
+    const codex = provider({
+      exists: true, codexAuthMode: 'chatgpt', hasApiKey: false, matchesRelay: false,
+      baseUrl: relayProviderBaseUrls(site).codex, actualBaseUrl: relayProviderBaseUrls(previousSite, 'direct').codex,
+    })
+    for (const officialProviders of [[], ['codex']]) {
+      const state = facts({ providers: { codex }, codexDesktop: { installed: true }, rest: { officialProviders } })
+      for (const id of ['codex', 'codex-desktop'] as const) {
+        expect(tool(id, state)).toMatchObject({ source: null, modelId: null })
+      }
+    }
+  })
+
+  it.each([
+    ['account', {}, 'account'],
+    ['manual', { configurationAccountMatched: true }, 'customer-own-credential'],
+    ['unknown', { configurationAccountMatched: true }, 'account'],
+    ['unknown', { usesAnotherAccount: true }, null],
+    ['changed', {}, null],
+  ] as const)('prefers the current Codex relay configuration over a stale official flag (%s, %#)', (configurationOwnership, extra, source) => {
+    const state = facts({
+      codexDesktop: { installed: true }, rest: { officialProviders: ['codex'] },
+      providers: { codex: provider({ exists: true, configurationOwnership, ...extra }) },
+    })
+    for (const id of ['codex', 'codex-desktop'] as const) {
+      expect(tool(id, state)).toMatchObject({ source, modelId: source === 'account' ? 'model-a' : null })
+    }
   })
 
   it('lets the customer choose the same source again only when Grok needs a rebuild', () => {
