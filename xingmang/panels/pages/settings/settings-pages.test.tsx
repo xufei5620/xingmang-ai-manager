@@ -251,7 +251,7 @@ describe('settings pages', () => {
     for (const html of [drawData(), drawData({ reportsUnavailable: true, usageUnavailable: true }), signedOut]) {
       expect(html).toContain('登录后')
       expect(html).toContain('每天')
-      expect(html).toContain('账号所属站点、账号编号、星芒版本、操作系统和芯片架构')
+      expect(html).toContain('账号所属服务、账号编号、星芒版本、操作系统和芯片架构')
       expect(html).toContain('不受这两个开关影响')
       expect(html).toContain('切换账号或升级后')
     }
