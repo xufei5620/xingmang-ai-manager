@@ -2,6 +2,7 @@ import type { ChatDroppedFile } from '../../core/chat-contract'
 import type { DroppedFiles } from '../ui/use-file-drop'
 
 export const folderDropHint = '暂不支持拖入文件夹，请在新建时选择工作文件夹'
+export const dropAgainHint = '上一次选的还在添加，请稍后再拖一次'
 
 // 跟主进程那份 chatDropLimits 一样：超过的它也不收，不用读出来。
 const maximumFiles = 32

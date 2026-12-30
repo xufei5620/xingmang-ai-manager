@@ -18,7 +18,7 @@ import { listUnrestored, needsRoundRead, toUndoNotice, versionLabel } from '../.
 import type { ToastMessage } from '../../ui/Toast'
 import type { DroppedFiles } from '../../ui/use-file-drop'
 import type { UiDomainApi, UiDomainBaseErrorCode } from '../bridge'
-import { folderDropHint, readDroppedFiles } from '../dropped-files'
+import { dropAgainHint, folderDropHint, readDroppedFiles } from '../dropped-files'
 import { createObservable, type Observable } from '../observable'
 import { createStartDraftMemory, forgetStartDraft, restoreStartDraft, saveStartDraft, startRequestOf, toStartInput, type StartDraftMemory } from './start-draft'
 import { createFollowUpMemory, editFollowUp, emptyFollowUp, forgetFollowUp, imageChips, restoreFollowUps, retryFollowUpSaves, sendFollowUp, uniqueImages, type FollowUpMemory } from './follow-up-drafts'
@@ -544,7 +544,8 @@ export function createGroupChatStore(options: GroupChatStoreOptions): GroupChatS
       if (folderId) changeDraft({ folder: { kind: 'project', folderId } })
     }),
 
-    addImages: (groupId, source) => once('choose-images', async () => {
+    // 拖放没有按钮可以变灰，不说一声客户会以为加上了。
+    addImages: async (groupId, source) => typeof source === 'object' && !disposed && inFlight.has('choose-images') ? notify({ text: dropAgainHint }) : once('choose-images', async () => {
       const attachments = () => (groupId === null ? store.getState().draft?.attachments : store.getState().followUps[groupId]?.attachments) ?? []
       const dropped = typeof source === 'object' ? source : undefined
       if (dropped && dropped.folders > 0) notify({ text: folderDropHint })

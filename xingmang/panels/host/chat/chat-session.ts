@@ -31,7 +31,7 @@ import type { ComposerAttachment, ComposerFolder, ComposerProvider, ComposerSele
 import { findSendBlock, isFlashModel } from '../../pages/home/composer-state'
 import { createHostActionRunner } from '../../pages/shared/host-action'
 import type { DroppedFiles } from '../../ui/use-file-drop'
-import { folderDropHint, readDroppedFiles } from '../dropped-files'
+import { dropAgainHint, folderDropHint, readDroppedFiles } from '../dropped-files'
 import { createLatestRequest } from '../latest-request'
 import { createObservable } from '../observable'
 import { createOpenActions } from '../open-actions'
@@ -1784,7 +1784,9 @@ export function createChatSession(options: ChatSessionOptions) {
       const { homeAttachments, choices } = store.getState()
       const view = id === null ? undefined : conversation(id)
       const providerId = view?.detail?.providerId ?? homeProvider
-      if ((id !== null && !view?.detail) || picking.has(id)) return
+      if (id !== null && !view?.detail) return
+      // 拖放没有按钮可以变灰，不说一声客户会以为加上了。
+      if (picking.has(id)) return typeof from === 'object' ? notify(dropAgainHint) : undefined
       const { modelId } = id === null ? choices[providerId] ?? emptyChoice : choiceFor(id)
       const acceptsImages = providerOf(providerId).models.find((model) => model.id === modelId)?.acceptsImages ?? true
       const dropped = typeof from === 'object' ? from : undefined

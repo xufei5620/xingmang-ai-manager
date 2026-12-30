@@ -3463,6 +3463,8 @@ describe('attachments', () => {
 
     selectAttachments.mockClear()
     const reading = session.addAttachments(null, { files: [file], folders: 0 })
+    await session.addAttachments(null, { files: [file], folders: 0 })
+    expect(notes.at(-1)).toBe('上一次选的还在添加，请稍后再拖一次')
     session.signIn('xm:8')
     await reading
     expect(selectAttachments).not.toHaveBeenCalled()

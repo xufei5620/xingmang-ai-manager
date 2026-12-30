@@ -1045,6 +1045,8 @@ describe('the group chat page on real data', () => {
     expect(chooseImages).toHaveBeenCalledWith({ attached: 0, files: [{ name: '门头.png', sizeBytes: 3, bytes: new Uint8Array([1, 2, 3]) }] })
     expect(live.getState().draft?.attachments).toHaveLength(1)
     const reading = live.addImages(null, dropped)
+    await live.addImages(null, dropped)
+    expect(toasts.at(-1)).toEqual({ text: '上一次选的还在添加，请稍后再拖一次' })
     live.dispose()
     await reading
     expect(chooseImages).toHaveBeenCalledOnce()
