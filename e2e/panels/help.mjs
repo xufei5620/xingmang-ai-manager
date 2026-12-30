@@ -9,7 +9,7 @@ function installSupportHost({ restoring, accountKind, guides, statusRead }) {
   const siteId = accountKind === 'legacy' ? 'api' : 'xm'
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
-  const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED' } })) })
+  const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '未接入' } })) })
   let session = {
     authenticated: true, sessionRevision: 1, lease: { siteId, userId: 7, sessionRevision: 1 },
     account: { userId: 7, username: 'demo', displayName: '示例', group: 'default' },
@@ -68,6 +68,14 @@ function installSupportHost({ restoring, accountKind, guides, statusRead }) {
       if (window.slowCapture) await new Promise((resolve) => { window.finishCapture = resolve })
       window.shotAvailable = true
       return ok({ screenshotId: 'shot', dataUrl: document.createElement('canvas').toDataURL() })
+    },
+    attachSupportScreenshot: async ({ bytes }) => {
+      window.pasted ??= []
+      window.pasted.push([...bytes.slice(0, 8)])
+      if (window.slowPaste) await new Promise((resolve) => { window.finishPaste = resolve })
+      if (window.refusePaste) return { ok: false, error: { customerMessage: '图片打不开，请重新截图' } }
+      window.shotAvailable = true
+      return ok({ screenshotId: 'pasted', dataUrl: document.createElement('canvas').toDataURL() })
     },
     getSupportDraft: async () => ok(await window.readDraft(session.lease.userId)),
     saveSupportDraft: async (draft) => {
@@ -175,6 +183,8 @@ export default function register({ check, open, visit }) {
       const origin = new URL(shared.url()).origin
       const viewport = guides ? { width: 1200, height: 760 } : { width: 960, height: 560 }
       const page = await shared.context().browser().newPage({ viewport })
+      const pageErrors = []
+      page.on('pageerror', (error) => pageErrors.push(error.message))
       const writes = []
       const byAccount = new Map()
       try {
@@ -198,6 +208,7 @@ export default function register({ check, open, visit }) {
         }
         await start()
         await run({ page, dialog, text, shot, reopen, start, writes })
+        assert.deepEqual(pageErrors, [])
       } finally {
         await page.close()
       }
@@ -374,6 +385,98 @@ export default function register({ check, open, visit }) {
     await button(page, '联系客服').click()
     assert.equal(await description(page).inputValue(), '检测修复后仍有问题')
     assert.equal(await screenshot(page).count(), 0)
+  })
+
+  function pasteInto(text, kind = 'picture') {
+    return text.evaluate(async (box, kind) => {
+      const data = new DataTransfer()
+      if (kind === 'text' || kind === 'mixed') data.setData('text/plain', '文字')
+      if (kind === 'file') data.items.add(new File(['sample'], 'note.txt', { type: 'text/plain' }))
+      if (kind === 'large') data.items.add(new File([new Uint8Array(20 * 1024 * 1024 + 1)], 'large.png', { type: 'image/png' }))
+      if (['mixed', 'picture', 'two'].includes(kind)) {
+        const png = await new Promise((resolve) => document.createElement('canvas').toBlob(resolve))
+        data.items.add(new File([png], 'shot.png', { type: 'image/png' }))
+        if (kind === 'two') data.items.add(new File([png], 'second.png', { type: 'image/png' }))
+      }
+      return !box.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }))
+    }, kind)
+  }
+
+  checkDraft('support paste previews only one picture and never saves it with the text', async ({ page, dialog, text, shot, writes, reopen }) => {
+    await text.fill('原来的文字')
+    assert.equal(await pasteInto(text), true)
+    await shot.waitFor()
+    assert.equal(await text.inputValue(), '原来的文字')
+    assert.deepEqual(await page.evaluate(() => window.outgoing), [])
+    assert.equal(await pasteInto(text), true)
+    assert.match(await dialog.innerText(), /已有一张|已附上.*截图/)
+    assert.deepEqual(await page.evaluate(() => window.pasted), [[137, 80, 78, 71, 13, 10, 26, 10]])
+    await button(dialog, '移除截图').click()
+    assert.equal(await shot.count(), 0)
+    await pasteInto(text)
+    await shot.waitFor()
+    await page.keyboard.press('Escape')
+    await reopen()
+    assert.equal(await shot.count(), 1)
+    assert.deepEqual(writes, [{ topic: 'problem', text: '原来的文字', includeReport: true }])
+    await button(dialog, '复制并联系客服').click()
+    await page.getByText('问题描述已复制').waitFor()
+    assert.deepEqual(await page.evaluate(() => window.outgoing), [{ topic: 'problem', text: '原来的文字', reportId: 'current', screenshotId: 'pasted' }])
+  })
+
+  checkDraft('support paste keeps native text paste and explains rejected attachments', async ({ page, dialog, text, shot }) => {
+    await text.fill('保留')
+    for (const kind of ['text', 'mixed']) assert.equal(await pasteInto(text, kind), false)
+    for (const [kind, reason] of [['file', /图片/], ['two', /一张/], ['large', /20 MB/]]) {
+      assert.equal(await pasteInto(text, kind), true)
+      assert.match(await dialog.innerText(), reason)
+    }
+    assert.equal(await page.evaluate(() => window.pasted?.length ?? 0), 0)
+    await page.evaluate(() => { window.refusePaste = true })
+    await pasteInto(text)
+    await dialog.getByText('图片打不开，请重新截图').waitFor()
+    assert.equal(await text.inputValue(), '保留')
+    assert.equal(await shot.count(), 0)
+    await button(dialog, '截取当前页面').click()
+    await shot.waitFor()
+    await pasteInto(text)
+    assert.equal(await page.evaluate(() => window.pasted.length), 1)
+    assert.equal(await shot.count(), 1)
+  })
+
+  checkDraft('support paste preserves newer edits and shares the capture lock', async ({ page, dialog, text, shot }) => {
+    await page.evaluate(() => { window.slowPaste = true })
+    assert.equal(await pasteInto(text), true)
+    await page.waitForFunction(() => !!window.finishPaste)
+    assert.equal(await button(dialog, '复制并联系客服').isDisabled(), true)
+    assert.equal(await dialog.locator('.support-box button').isDisabled(), true)
+    await pasteInto(text)
+    await text.fill('刚刚补充的文字')
+    await page.evaluate(() => window.finishPaste())
+    await shot.waitFor()
+    assert.equal(await page.evaluate(() => window.pasted.length), 1)
+    assert.equal(await text.inputValue(), '刚刚补充的文字')
+  })
+
+  checkDraft('support paste drops a pending file read when the dialog closes', async ({ page, dialog, text, shot, reopen }) => {
+    await text.fill('关窗前的文字')
+    await page.evaluate(() => {
+      const read = File.prototype.arrayBuffer
+      File.prototype.arrayBuffer = function () {
+        return new Promise((resolve) => { window.releasePicture = async () => resolve(await read.call(this)) })
+      }
+    })
+    assert.equal(await pasteInto(text), true)
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+    await reopen()
+    await button(dialog, '截取当前页面').click()
+    await shot.waitFor()
+    await page.evaluate(() => window.releasePicture())
+    await button(dialog, '复制并联系客服').click()
+    await page.getByText('问题描述已复制').waitFor()
+    assert.deepEqual(await page.evaluate(() => window.pasted ?? []), [])
+    assert.equal(await page.evaluate(() => window.outgoing[0].screenshotId), 'shot')
   })
 
   checkHelp('retains a screenshot alone until explicitly removed', async (page) => {

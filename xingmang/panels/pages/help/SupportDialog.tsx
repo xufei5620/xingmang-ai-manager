@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ClipboardEvent } from 'react'
 import { classNames } from '../../ui/class-names'
 import { Button, IconButton, Segmented, Switch, type SegmentedOption } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
@@ -13,6 +13,9 @@ const topicOptions: ReadonlyArray<SegmentedOption<SupportTopic>> = [
   { value: 'billing', label: '充值与账单' },
   { value: 'suggestion', label: '功能建议' },
 ]
+
+// 和主进程的 SUPPORT_SCREENSHOT_MAX_BYTES 一致，在读入整张图之前先拦一次。
+const maximumScreenshotBytes = 20 * 1024 * 1024
 
 /** 联系客服：写清楚、带上报告、复制，再去微信里粘贴。这里不直接发送，客服看到的就是客户粘贴的那份。 */
 export function SupportDialog(props: SupportDialogProps) {
@@ -46,11 +49,36 @@ export function SupportDialog(props: SupportDialogProps) {
     props.onDraftChange(next)
   }
 
-  async function capture(take: NonNullable<SupportDialogProps['onCaptureScreenshot']>) {
-    const result = await actions.run('capture', take, '截取失败，请重试')
+  async function capture(take: NonNullable<SupportDialogProps['onCaptureScreenshot']>, file?: File) {
+    setError(undefined)
+    let pasted: Uint8Array | undefined
+    if (file) {
+      // 读完再看弹窗是否还在。已经关窗或换人时，旧图片不能去替换下一张。
+      const read = await actions.run('capture', async () => ({ ok: true, bytes: new Uint8Array(await file.arrayBuffer()) }), '图片无法读取，请重新截图')
+      if (!read) return
+      if (!read.ok) return setError(read.message)
+      pasted = read.bytes
+    }
+    const result = await actions.run('capture', () => take(pasted), file ? '粘贴失败，请重新截图' : '截取失败，请重试')
     if (!result) return
     if (result.ok) change({ screenshot: result.screenshot })
+    else if (file) setError(result.message)
     else onNotify({ text: result.message })
+  }
+
+  function paste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    const { files, types } = event.clipboardData
+    // 表格等应用会同时给出文字和图片，保留文本框原来的文字粘贴行为。
+    if (!onCaptureScreenshot || types.includes('text/plain') || !types.includes('Files')) return
+    event.preventDefault()
+    if (copying || capturing) return
+    if (draft.screenshot) return setError('已有一张截图，请先移除再粘贴')
+    if (files.length > 1) return setError('一次只能粘贴一张截图')
+    const file = files[0]
+    if (!file || !['image/png', 'image/jpeg'].includes(file.type)) return setError('请粘贴截图或 PNG、JPG 图片')
+    if (!file.size) return setError('图片没有内容，请重新截图')
+    if (file.size > maximumScreenshotBytes) return setError('图片超过 20 MB，请缩小截图范围后重试')
+    void capture(onCaptureScreenshot, file)
   }
 
   async function copy() {
@@ -118,7 +146,7 @@ export function SupportDialog(props: SupportDialogProps) {
         <div className="support-form">
           <Segmented label="反馈类型" options={topicOptions} value={draft.topic} onChange={(topic) => change({ topic })} />
           <div className={classNames('support-box', error !== undefined && 'invalid')}>
-            <textarea ref={textBox} data-autofocus aria-label="问题描述" aria-invalid={error !== undefined} placeholder={supportPlaceholders[draft.topic]} readOnly={copying} value={draft.text} onChange={(event) => change({ text: event.target.value })} />
+            <textarea ref={textBox} data-autofocus aria-label="问题描述" aria-invalid={error !== undefined} placeholder={supportPlaceholders[draft.topic]} readOnly={copying} value={draft.text} onPaste={paste} onChange={(event) => change({ text: event.target.value })} />
             {(draft.screenshot || onCaptureScreenshot) && (
               <div>
                 {draft.screenshot && (
