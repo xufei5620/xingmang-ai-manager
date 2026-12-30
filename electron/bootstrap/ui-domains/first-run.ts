@@ -16,12 +16,12 @@ import type { AgentToolId } from '../../ui-bridge/core/agents-contract'
 import type { ChatDraft } from '../../ui-bridge/core/chat-contract'
 import type { UiAccountLease, UiResult } from '../../ui-bridge/core/common'
 import type { NativeChatService } from '../../native-chat/service'
-import type { FirstRunDomainService } from '../../ui-bridge/core/first-run-contract'
+import type { FirstRunDomainEvent, FirstRunDomainService, FirstRunSnapshot } from '../../ui-bridge/core/first-run-contract'
 import { createInstallFailureObserver } from '../../usage-stats'
 import { resolveSharedElevatedInstallPrompt } from '../elevated-install-prompt'
 import { buildInstallNotice } from '../install-notice'
 import { closeToolInstalls, readInstallDiskSpace, resolveToolInstalls } from '../tool-installs'
-import type { UiAccountTicket, UiDomainEnvironment, UiDomainRuntime } from './types'
+import type { UiDomainEnvironment, UiDomainRuntime } from './types'
 
 /** 从对话服务和工具密钥那两边借的几样，由 createRegisteredFirstRunRuntime 接好。 */
 export interface FirstRunPorts {
@@ -120,15 +120,28 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
 
   const unsent = createFirstRunUnsentStore(environment.userDataDirectory)
 
+  type ToolState = Pick<FirstRunSnapshot, 'sessionRevision' | 'defaultTool' | 'installState'>
+  let recovering: { checking: ToolState; current(): boolean } | undefined
+
+  // 同一个人重新登录时引导会沿用原会话。旧复查等到的名单和偏好不能写回这次登录。
+  function readForRecovery<T>(read: Promise<T>): Promise<T> {
+    const check = recovering
+    if (!check) return read
+    return read.then(value => {
+      if (!check.current()) throw new Error('登录已变更，已略过上一次检测。')
+      return value
+    })
+  }
+
   const host = createFirstRunService({
     // 换账号期间的停和续由服务自己管（quiesce、transitionSettled），这里要的是当前登录本身。
     getLease: () => environment.readAccountLease(),
-    listProviders: (lease) => ports.chat.listProviders(lease),
+    listProviders: (lease) => readForRecovery(ports.chat.listProviders(lease)),
     readProfile: async (lease) => {
-      const { chosen, newest } = await ports.chat.getProviderHistory(lease)
+      const { chosen, newest } = await readForRecovery(ports.chat.getProviderHistory(lease))
       return { customerKind: launch.hadPriorRun ? 'returning' : 'new', explicitDefaultProviderId: chosen, lastUsedProviderId: newest }
     },
-    whenChatReady: () => ports.chat.whenReady(),
+    whenChatReady: () => readForRecovery(ports.chat.whenReady()),
     whenToolReady: ports.whenToolReady,
     async retryToolSetup(providerId) {
       if (providerId === 'codex' || providerId === 'claude') await systemService.accountToolSetup?.retry(providerId)
@@ -178,30 +191,102 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     void host.onToolsChanged().catch((error: unknown) => runtimeLog.exception('main', 'first_run.refresh_failed', error))
   }
 
-  // 余额读通只说明能再问一次。等对话服务真的读到了这一家，才让首次引导照原规则决定装不装。
-  let recovering: UiAccountTicket | undefined
+  // 名单和引导是两路通知。只记首页已读到的两项，在名单送到首页前同步撤下旧提示。
+  // “正在检测”只用于展示，不让核对名单触发安装或发送。
+  let last: ToolState | undefined
+  const listeners = new Set<(event: FirstRunDomainEvent) => void>()
+  host.service.subscribe(event => {
+    if (event.type === 'account-scope-reset') last = undefined
+    if (!last) return
+    const { sessionRevision } = event
+    if (event.type === 'default-tool-changed') last = { ...last, sessionRevision, defaultTool: event.defaultTool }
+    if (event.type === 'install-state-changed') last = { ...last, sessionRevision, installState: event.installState }
+  })
+
+  function show({ sessionRevision, defaultTool, installState }: ToolState): void {
+    for (const listener of listeners) {
+      try {
+        listener({ type: 'default-tool-changed', sessionRevision, defaultTool })
+        listener({ type: 'install-state-changed', sessionRevision, installState })
+      } catch (error) {
+        runtimeLog.exception('main', 'first_run.listener_failed', error)
+      }
+    }
+  }
+
+  function unreachableProvider({ installState }: ToolState): string | null {
+    return installState.phase === 'idle' && installState.actionHint === 'retry' ? installState.providerId : null
+  }
+
+  function checkingTool(): ToolState | undefined {
+    const view = recovering?.checking
+    if (last && view && last.sessionRevision === view.sessionRevision && unreachableProvider(last) === view.installState.providerId) return view
+  }
+
+  const service: FirstRunDomainService = {
+    ...host.service,
+    async getState() {
+      const result = await host.service.getState()
+      if (!result.ok || result.data.sessionRevision !== environment.readAccountLease()?.sessionRevision) return result
+      const { sessionRevision, defaultTool, installState } = result.data
+      last = { sessionRevision, defaultTool, installState }
+      const checking = checkingTool()
+      return checking ? { ok: true, data: { ...result.data, ...checking } } : result
+    },
+    async getDefaultToolResolution() {
+      const result = await host.service.getDefaultToolResolution()
+      const checking = checkingTool()
+      return result.ok && checking && result.data === last?.defaultTool ? { ok: true, data: checking.defaultTool } : result
+    },
+    subscribe(listener) {
+      listeners.add(listener)
+      const off = host.service.subscribe(listener)
+      return () => { listeners.delete(listener); off() }
+    },
+  }
+
   async function checkRecovery(reached: readonly string[]): Promise<void> {
     const account = environment.captureAccount()
     if (!account) return
     const { sessionRevision } = account.lease
-    const result = await host.service.getState()
-    if (!result.ok || !account.isCurrent() || account.lease.sessionRevision !== sessionRevision || recovering?.isCurrent()) return
-    const { phase, actionHint, providerId } = result.data.installState
-    if (phase !== 'idle' || actionHint !== 'retry' || !providerId || !reached.includes(providerId)) return
-    recovering = account
+    const current = () => account.isCurrent() && account.lease.sessionRevision === sessionRevision
+    if (last?.sessionRevision !== sessionRevision) await service.getState()
+    if (!last || last.sessionRevision !== sessionRevision || !current() || recovering?.current()) return
+    const id = unreachableProvider(last)
+    if (!id || !reached.includes(id)) return
+    const { defaultTool, installState } = last
+    const checking: ToolState = {
+      sessionRevision,
+      defaultTool: defaultTool.notice === installState.customerMessage ? { ...defaultTool, notice: null } : defaultTool,
+      installState: { ...installState, phase: 'checking', actionHint: 'none', retryable: false, customerMessage: '正在检测' },
+    }
+    const check = { current, checking }
+    recovering = check
     try {
+      show(checking)
       await host.onToolsChanged()
+    } catch (error) {
+      if (current()) throw error
     } finally {
-      if (recovering === account) recovering = undefined
+      if (recovering === check) {
+        recovering = undefined
+        // 仍然连不上时安装状态没变，服务可能不会再发一次，首页也要能重试。
+        if (current() && last && unreachableProvider(last) === id) show(last)
+      }
     }
   }
 
   const unsubscribe = ports.subscribeToolsChanged(refreshTools)
 
   return {
-    service: host.service,
-    quiesce: () => host.quiesce(),
+    service,
+    quiesce() {
+      recovering = undefined
+      return host.quiesce()
+    },
     accountChanged({ userChanged }) {
+      recovering = undefined
+      if (userChanged) last = undefined
       // 安装记录是整台电脑共用的，账号拦截只对原来的登录成立。不能依赖另一页先收到换人通知。
       for (const id of installToolIds.values()) {
         const hint = installs.failure(id)?.actionHint
@@ -225,6 +310,7 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     quitAborted: () => installs.reopen(),
     dispose() {
       installs.close()
+      listeners.clear()
       unsubscribe()
       host.dispose()
     },

@@ -112,6 +112,50 @@ function createFixture(platform: NodeJS.Platform = 'linux', windowsExecutionMode
   return { world, host, systemService, call, state, close, whenToolReady: vi.mocked(ports.whenToolReady), chat: ports.chat }
 }
 
+function recoveryFixture() {
+  const fixture = createFixture()
+  const { world, host, state, chat } = fixture
+  let resume!: () => void
+  const held = new Promise<void>(resolve => { resume = resolve })
+  async function start(block: 'history' | 'unavailable' | 'rejected') {
+    world.offline = true
+    const before = await state()
+    expect(before.installState.actionHint).toBe('retry')
+    const result = await createMockUiBackend().chat.listProviders()
+    if (!result.ok || !world.lease) throw new Error('expected a catalog')
+    const catalog = { ...result.data, lease: world.lease }
+    const list = chat.listProviders
+    const reads = vi.spyOn(chat, 'listProviders')
+    if (block === 'history') {
+      vi.spyOn(chat, 'getProviderHistory').mockImplementationOnce(async () => {
+        await held
+        return { chosen: 'codex', newest: null }
+      })
+    } else {
+      reads.mockImplementationOnce(async lease => {
+        const offline = await list(lease)
+        await held
+        if (block === 'rejected') throw new Error('offline')
+        return offline
+      })
+    }
+    host.onHomeProviders(catalog)
+    await until(() => expect(reads).toHaveBeenCalledOnce())
+    return { before, catalog, reads }
+  }
+  return {
+    ...fixture, start,
+    release() {
+      resume()
+      return new Promise<void>(resolve => setImmediate(resolve))
+    },
+    close() {
+      resume()
+      return fixture.close()
+    },
+  }
+}
+
 describe('first run runtime', () => {
   it('checks the unreachable default only once for concurrent catalogs from the current sign-in', async () => {
     const { world, host, state, chat, close } = createFixture()
@@ -140,6 +184,79 @@ describe('first run runtime', () => {
       expect(reads).toHaveBeenCalledTimes(1)
       expect(world.installs).toHaveLength(0)
       expect(world.sent).toHaveLength(0)
+    } finally {
+      await close()
+    }
+  })
+
+  it('checks again after the same person signs back in before the old check finishes', async () => {
+    const { world, host, state, close, start, release } = recoveryFixture()
+    try {
+      const { catalog, reads } = await start('unavailable')
+      host.beginQuiesce()
+      await host.quiesced()
+      world.lease = { ...catalog.lease, sessionRevision: 2 }
+      host.onAccountChanged()
+      host.onTransitionSettled()
+      world.offline = false
+      world.ready = true
+      const next = { ...catalog, lease: world.lease }
+      host.onHomeProviders(next)
+      host.onHomeProviders(next)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(reads).toHaveBeenCalledTimes(2)
+      expect((await state()).installState.phase).toBe('ready')
+      await release()
+      expect(await state()).toMatchObject({ sessionRevision: 2, defaultTool: { notice: null }, installState: { phase: 'ready' } })
+      expect(world.installs).toHaveLength(0)
+      expect(world.sent).toHaveLength(0)
+    } finally {
+      await close()
+    }
+  })
+
+  it.each([{ siteId: 'xm', userId: 8 }, { siteId: 'api', userId: 7 }] as const)('never blocks the first read for another account ($siteId / $userId) behind a recovery', async owner => {
+    const { world, host, state, close, start, release } = recoveryFixture()
+    try {
+      await start('history')
+      host.beginQuiesce()
+      await host.quiesced()
+      world.lease = { ...owner, sessionRevision: 2 }
+      world.offline = false
+      world.ready = true
+      host.onAccountChanged()
+      host.onTransitionSettled()
+      expect(await state()).toMatchObject({ sessionRevision: 2, installState: { phase: 'ready' } })
+      world.events.length = 0
+      await release()
+      expect(world.events).toEqual([])
+      expect(world.installs).toHaveLength(0)
+      expect(world.sent).toHaveLength(0)
+    } finally {
+      await close()
+    }
+  })
+
+  it.each(['unavailable', 'rejected'] as const)('restores retry if the new check is %s after the home catalog recovered', async outcome => {
+    const { world, host, state, call, close, start, release } = recoveryFixture()
+    try {
+      const { before, catalog, reads } = await start(outcome)
+      expect(await state()).toMatchObject({
+        defaultTool: { notice: null },
+        installState: { phase: 'checking', actionHint: 'none', retryable: false },
+      })
+      expect(await call('getDefaultToolResolution')).toMatchObject({ data: { notice: null } })
+      world.events.length = 0
+      await release()
+      expect(world.events).toContainEqual(expect.objectContaining({ type: 'install-state-changed', installState: before.installState }))
+      expect(world.events).toContainEqual(expect.objectContaining({ type: 'default-tool-changed', defaultTool: before.defaultTool }))
+      expect((await state()).installState.actionHint).toBe('retry')
+      world.offline = false
+      world.ready = true
+      host.onHomeProviders(catalog)
+      await until(async () => expect((await state()).installState.phase).toBe('ready'))
+      expect(reads).toHaveBeenCalledTimes(2)
+      expect(world.installs).toHaveLength(0)
     } finally {
       await close()
     }

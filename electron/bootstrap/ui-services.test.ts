@@ -1239,9 +1239,13 @@ describe('ui-services bootstrap host', () => {
     }
   })
 
-  it.each(['manual reload', 'balance refresh'])('clears the stale first-run warning when a %s recovers models without an online event', async source => {
+  it.each([
+    ['manual reload', 'xm'], ['balance refresh', 'xm'],
+    ['manual reload', 'api'], ['balance refresh', 'api'],
+  ] as const)('clears the stale first-run warning when a %s recovers models without an online event on %s', async (source, siteId) => {
+    const owner = { ...chatOwner, siteId }
     const missing: { readOptionsError?: NativeChatAdapterError } = { readOptionsError: new NativeChatAdapterError('TOOL_NOT_INSTALLED', '尚未安装') }
-    const tools = createChatFixture(missing)
+    const tools = createChatFixture(missing, { currentLease: () => owner })
     const offered = tools.listAccountModels.getMockImplementation()!
     tools.listAccountModels.mockRejectedValue(new NativeChatAdapterError('NETWORK_ERROR', '网络连接失败。'))
     const install = vi.fn(async () => { missing.readOptionsError = undefined })
@@ -1256,7 +1260,7 @@ describe('ui-services bootstrap host', () => {
       registerBridge(bridge) { home = bridge.chat; return () => {} },
       domains: {
         userDataDirectory: tools.root, platform: 'linux', runtimeLog: { log: vi.fn(), exception: vi.fn() },
-        readAccountLease: () => chatOwner, nativeChat: tools.chat, whenChatReady: async () => undefined,
+        readAccountLease: () => owner, nativeChat: tools.chat, whenChatReady: async () => undefined,
         mainWindow: () => null, notifyCustomer: vi.fn(),
         launch: { hadPriorRun: false, currentVersion: '1.0.0', installedRelease: { justUpdated: false } },
         hostOptions: {}, systemService: {
@@ -1275,16 +1279,36 @@ describe('ui-services bootstrap host', () => {
       }),
     })
     try {
-      expect(await firstRun.getState()).toMatchObject({ data: {
+      const initial = await firstRun.getState()
+      expect(initial).toMatchObject({ data: {
         defaultTool: { effectiveProviderId: 'dsh', notice: 'DeepSeek 暂时无法连接，请稍后重试。' },
         installState: { phase: 'idle', actionHint: 'retry' },
       } })
       expect(install).not.toHaveBeenCalled()
+      if (!initial.ok) throw new Error(initial.error.code)
+      // 首页分别收到名单、默认提示和安装状态。名单一到就检查，之后每次变化也检查，不能只看最后一帧。
+      let { defaultTool, installState } = initial.data
+      const initialMessage = defaultTool.notice
+      const phases: string[] = []
+      const stale: string[] = []
+      function observeHome() {
+        phases.push(installState.phase)
+        if (defaultTool.notice === initialMessage) stale.push('composer')
+        if (installState.actionHint === 'retry' || installState.retryable) stale.push('retry')
+      }
+      const offCatalog = home.subscribe(event => {
+        if (event.type === 'providers-changed' && event.snapshot.providers.some(tool => tool.id === 'dsh' && tool.availability === 'not-installed')) observeHome()
+      })
       // 等界面真正会收到的两条通知。安装进度要落盘，不能假定一秒钟内写得完。
       const notices: (string | null)[] = []
       const finished = new Promise<void>(resolve => {
         const off = firstRun.subscribe(event => {
-          if (event.type === 'default-tool-changed') notices.push(event.defaultTool.notice)
+          if (event.type === 'default-tool-changed') {
+            defaultTool = event.defaultTool
+            notices.push(defaultTool.notice)
+          }
+          if (event.type === 'install-state-changed') installState = event.installState
+          if (phases.length) observeHome()
           if (event.type === 'install-state-changed' && ['ready', 'failed'].includes(event.installState.phase)) {
             off()
             resolve()
@@ -1296,10 +1320,15 @@ describe('ui-services bootstrap host', () => {
         expect(await home.listProviders()).toMatchObject({ data: { providers: expect.arrayContaining([
           expect.objectContaining({ id: 'dsh', availability: 'not-installed' }),
         ]) } })
+        observeHome()
       } else {
-        getCapturedAdapterOptions()!.onBalanceRead?.(chatOwner, {} as never)
+        getCapturedAdapterOptions()!.onBalanceRead?.(owner, {} as never)
       }
       await finished
+      offCatalog()
+      expect(stale).toEqual([])
+      expect(phases[0]).toBe('checking')
+      expect(phases.at(-1)).toBe('ready')
       if (source === 'balance refresh') {
         expect(tools.events.some(event => event.type === 'providers-changed'
           && event.snapshot.providers.some(tool => tool.id === 'dsh' && tool.availability === 'not-installed'))).toBe(true)
