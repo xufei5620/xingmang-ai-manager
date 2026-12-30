@@ -70,6 +70,8 @@ export interface OpenConversation {
   choice?: ChatChoice
   /** 接续的问题还在输入框，不能按默认模型发出去。 */
   forkDraft?: boolean
+  /** 只认副本首句自己的回执，不能把继承来的余额提示当作这次发送的结果。 */
+  forkTurn?: { turnId: string; userMessageId: string; choice: ChatChoice }
   /** 占用挡下的原句或副本首句，独立于后来写的草稿和选择。 */
   retryChoice?: ChatChoice
   /** 已经让出发送位置的原句，保留每一次提问（即使字一样）。 */
@@ -461,7 +463,7 @@ export function createChatSession(options: ChatSessionOptions) {
     store.setState((current) => {
       const previous = current.conversations[id]
       if (!previous) return current
-      const next = change(previous)
+      const next = settleForkTurn(change(previous))
       return next === previous ? current : { ...current, conversations: { ...current.conversations, [id]: next } }
     })
   }
@@ -757,6 +759,28 @@ export function createChatSession(options: ChatSessionOptions) {
 
   function lastAsked(detail: ChatConversationDetail) {
     return findLast(detail.messages, ({ role }) => role === 'user')
+  }
+
+  function composerFree(view: OpenConversation) {
+    return !view.text && !view.attachments.length && !view.skills.length && !view.missing?.length
+  }
+
+  // 回执和结束事件谁都可能先到。已接收的附件不能再用原编号发送，只保留名字请客户补选。
+  function settleForkTurn(view: OpenConversation): OpenConversation {
+    const { detail, forkTurn } = view
+    if (!forkTurn || !detail || detail.activeTurnId === forkTurn.turnId) return view
+    const { turnId, userMessageId, choice } = forkTurn
+    const end = detail.messages.at(-1)
+    if (end?.turnId !== turnId || end.role === 'user') return view
+    const settled = { ...view, forkTurn: undefined }
+    if (end.failure?.code !== 'INSUFFICIENT_BALANCE' || end.hasProgress !== false ||
+        view.choice !== choice || view.outgoing || !composerFree(view)) return settled
+    const asked = lastAsked(detail)
+    if (asked?.turnId !== turnId || asked.messageId !== userMessageId) return settled
+    return {
+      ...settled, forkDraft: true, text: asked.content, missing: toExtras(asked.attachments ?? [], []),
+      skills: (asked.skillIds ?? []).map(toChosenSkill),
+    }
   }
 
   /** 只有没拿到明确回执时，才需要靠历史记录核对这句话。 */
@@ -1177,6 +1201,7 @@ export function createChatSession(options: ChatSessionOptions) {
     }
     if (typeof source === 'object') patch(id, (current) => ({ ...current, questionLog: settleQuestion(current.questionLog, source.answerId) }))
     const keepsNumber = source === 'draft' || source === 'resend'
+    const continuing = source === 'action' && forkChoice !== undefined && view.detail.providerId === 'codex'
     const skillIds = skills.map((skill) => skill.id)
     const previous = !forkChoice ? holdQuestion(id, view) : undefined
     const ledger = prepareSend(keepsNumber && !previous ? ledgers.get(id) ?? null : null, {
@@ -1208,7 +1233,7 @@ export function createChatSession(options: ChatSessionOptions) {
       ...current, ...composer, ...returned,
       outgoing: { text, attachments: toBubbles(attachments, skills), status: { kind: 'sending' } },
       outgoingAttachments: attachments, outgoingSkills: skills, outgoingMissing: undefined, outgoingRepeats,
-      retryChoice: forkChoice, selectingRetry: false,
+      retryChoice: forkChoice, selectingRetry: false, forkTurn: undefined,
     }))
     const result = await ask(() => chat.sendMessage({ conversationId: id, clientRequestId: ledger.clientRequestId, text, ...toExplicitOptions(choice), ...(attachments.length > 0 ? { attachments } : {}), ...(skillIds.length > 0 ? { skillIds } : {}) }))
     if (started !== generation) return
@@ -1221,6 +1246,10 @@ export function createChatSession(options: ChatSessionOptions) {
       const current = conversation(id)
       // 回执确认的是这一笔请求。长回答会把提问挤到上一页，补读失败也不能再给它一个新编号。
       if (current?.outgoing?.status.kind === 'sending') clearUnsent(id, true)
+      if (continuing) {
+        const { turnId } = result.data
+        patch(id, current => ({ ...current, forkTurn: { turnId, userMessageId, choice } }))
+      }
       if (!current?.detail?.messages.some(message => message.role === 'user' && message.messageId === userMessageId)) await readConversation(id)
       return
     }
@@ -1232,6 +1261,15 @@ export function createChatSession(options: ChatSessionOptions) {
       return notify(result.error.customerMessage)
     }
     const failure = !result.ok ? result.error : result.data.accepted ? { code: 'SEND_UNCONFIRMED' as const } : result.data.blocked
+    if (continuing && failure.code === 'INSUFFICIENT_BALANCE') {
+      const copy = conversation(id)
+      if (copy?.outgoing?.status.kind === 'sending' && composerFree(copy) && copy.choice === choice) {
+        patch(id, current => ({
+          ...withoutUnsent(current, true), forkDraft: true, text, attachments, skills, rechargedBalanceLabel: undefined,
+        }))
+        return notify('余额不足，接续的消息未发送，已放回输入框')
+      }
+    }
     // 主程序明确拒绝了这次型号，原句还没交给工具。只在原句上换，不能带走下一句草稿。
     if (view.detail.providerId === 'dsh' && choice.modelId && failure.code === 'MODEL_UNAVAILABLE') {
       const refusedModel = choice.modelId
@@ -2067,7 +2105,12 @@ export function createChatSession(options: ChatSessionOptions) {
 
     /** 把那一轮客户的原话重新发一次。只在那一轮什么都没做时才有这个按钮。 */
     retry(id: string, turnId: string) {
-      const messages = conversation(id)?.detail?.messages
+      const view = conversation(id)
+      // 首句在发送前就被挡下时，充值卡片指向的仍是原对话的上一句。
+      if (view?.forkDraft && view.text && view.detail?.providerId === 'codex' && view.detail.lastStopReason === 'insufficient-balance') {
+        return notify('接续的消息在输入框里，请核对后点「发送」')
+      }
+      const messages = view?.detail?.messages
       // 历史记录补齐后，旧按钮的回调也不能把已经做过的事从头再发。
       if (!messages || messages.some(message => message.turnId === turnId && message.hasProgress)) return
       const asked = messages.find((message) => message.turnId === turnId && message.role === 'user')

@@ -109,6 +109,7 @@ function installChat(mode) {
       const released = (['reopen-file', 'coding', 'two-images', 'same-prefix', 'identical-names'].includes(mode) && savedOriginal)
         || (['retry', 'retry-model', 'retry-image', 'retry-switch'].includes(mode) && state.sends.length > 1)
       if (input.conversationId === 'original' && !released) return fail('CONVERSATION_IN_USE', '占用')
+      if (mode === 'balance' && state.sends.length === 2) return fail('INSUFFICIENT_BALANCE', '余额不足')
       const { createFakeMessage } = await setup
       const detail = input.conversationId === 'original' ? await original : state.next
       const turnId = 'answer-' + state.sends.length
@@ -121,6 +122,14 @@ function installChat(mode) {
       if (mode === 'fork in progress') await new Promise(resolve => { window.finishCopy = resolve })
       if (mode === 'failed') return fail('CONVERSATION_READ_FAILED', '副本未打开')
       state.next = { ...await original, conversationId: 'copy', title: '新开的记录' }
+      if (mode === 'balance') {
+        const { createFakeMessage } = await setup
+        state.next.lastStopReason = 'insufficient-balance'
+        state.next.messages = [...state.next.messages, {
+          ...createFakeMessage('stop', 'previous', 'system', ''), status: 'failed', requestSent: true, hasProgress: false,
+          stopReason: 'insufficient-balance', failure: fail('INSUFFICIENT_BALANCE', '余额不足').error,
+        }]
+      }
       if (mode === 'reopen') sessionStorage.setItem('copy', JSON.stringify(state.next))
       for (const listener of listeners) listener({ type: 'conversation-created', sessionRevision: 1, conversation: state.next })
       return ok({ forked: true, originalConversationId: 'original', originalUnchanged: true, forkedSessionRef: 'copy' })
@@ -508,7 +517,7 @@ export default function register({ check, visit }) {
     })
   }
 
-  for (const mode of ['fork', 'failed', 'retry', 'search', 'model', 'retry-model', 'reopen']) {
+  for (const mode of ['fork', 'failed', 'retry', 'search', 'model', 'retry-model', 'reopen', 'balance']) {
     check(`Codex busy history: ${mode} preserves the question, attachment and selected options`, async (shared) => {
       const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
       try {
@@ -538,6 +547,21 @@ export default function register({ check, visit }) {
         await retry.waitFor()
         if (mode === 'retry' || mode === 'retry-model') await retry.click()
         else await copy.evaluate((target) => { target.click(); target.click() })
+        if (mode === 'balance') {
+          await page.getByText('余额不足', { exact: true }).waitFor()
+          assert.equal(await editor.inputValue(), '请接着整理')
+          assert.equal(await page.getByText('清单.txt', { exact: true }).count(), 1)
+          const { sends, copies } = await page.evaluate(() => window.busyChat)
+          assert.deepEqual(copies, [{ conversationId: 'original' }])
+          assert.equal(sends.length, 2)
+          assert.deepEqual(sends[1], { ...sends[0], conversationId: 'copy', clientRequestId: sends[1].clientRequestId })
+          await editor.press('Enter')
+          await page.getByText('已经收到').waitFor()
+          assert.deepEqual(await page.evaluate(() => window.busyChat.sends), [...sends, sends[1]])
+          await openSource()
+          assert.equal(await editor.inputValue(), '下一句还没写完')
+          return
+        }
         if (mode === 'reopen' || mode === 'retry-model') {
           await button('选择模型').waitFor()
           const [first] = await page.evaluate(() => window.busyChat.sends)
