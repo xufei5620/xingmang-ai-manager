@@ -30,7 +30,11 @@ export interface CommandOriginalShelf {
   refresh(task: StoredTask, folder: ProjectFolder, scan: FolderScan): Promise<CommandOriginals>
   /** 收走用不上的。`inUse` 是还没核对完的命令要用的；登记成改动的那几份归改动自己管。 */
   release(task: StoredTask, keepLatest: boolean, inUse: ReadonlySet<string>): Promise<void>
+  /** 登记过的改动又变回原样、不用再列了，它那一份还给这里，照旧等 `release` 收。 */
+  takeBack(task: StoredTask, copy: StoredCopy): void
 }
+
+export const noOriginals: CommandOriginals = { complete: false, copies: new Map(), missing: [] }
 
 const parallelCopies = 4
 
@@ -47,7 +51,7 @@ export function createCommandOriginalShelf(options: {
 
   return {
     async refresh(task, folder, scan) {
-      if (!scan.complete) return { complete: false, copies: new Map(), missing: [] }
+      if (!scan.complete) return noOriginals
       const taskId = keyOf(task)
       const previous = latest.get(taskId) ?? new Map<string, ShelvedOriginal>()
       const shelf = new Map<string, ShelvedOriginal>()
@@ -125,6 +129,12 @@ export function createCommandOriginalShelf(options: {
       if (owned.size === 0) created.delete(taskId)
       // 有一份删不掉也接着删其余的，剩下的随任务记录一起到期。
       for (const copy of unused) await store.dropCopies(task, [copy]).catch(() => undefined)
+    },
+
+    takeBack(task, copy) {
+      const taskId = keyOf(task)
+      const owned = created.get(taskId) ?? new Map<string, StoredCopy>()
+      created.set(taskId, owned.set(copy.copyId, copy))
     },
   }
 }

@@ -1473,6 +1473,102 @@ describe('commands', () => {
     expect(read('a.txt')).toBe('before')
   })
 
+  it.each([
+    ['rewrites', () => write('a.txt', 'halfway')],
+    ['deletes', () => fs.rmSync(at('a.txt'))],
+  ])('goes back to the customer\'s file when the earlier command %s it and the later one finishes first', async (_name, firstStep) => {
+    write('a.txt', 'before')
+    const service = create()
+    await begin(service)
+    const first = await service.recorder.beginCommand(taskId)
+    firstStep()
+    const second = await service.recorder.beginCommand(taskId)
+    write('a.txt', 'finished')
+    await service.recorder.finishCommand(second)
+    await service.recorder.finishCommand(first)
+    await service.recorder.finishTask(taskId, 'completed')
+    expect(await filesOf(service)).toMatchObject([{ relativeLocation: 'a.txt', operation: 'modified', canRollback: true, modifiedByCustomerAfterTask: false }])
+    const { record } = await rollBack(service)
+    expect(read('a.txt')).toBe('before')
+    unwrap(await service.domain.undoRollback({ taskId, rollbackRecordId: record.rollbackRecordId }))
+    expect(read('a.txt')).toBe('finished')
+  })
+
+  it('goes back to the customer\'s file when a later command repeats what an earlier one had undone', async () => {
+    write('a.txt', 'before')
+    const service = create()
+    await begin(service)
+    const first = await service.recorder.beginCommand(taskId)
+    write('a.txt', 'changed')
+    const second = await service.recorder.beginCommand(taskId)
+    write('a.txt', 'before')
+    await service.recorder.finishCommand(first)
+    write('a.txt', 'changed')
+    await service.recorder.finishCommand(second)
+    await service.recorder.finishTask(taskId, 'completed')
+    await rollBack(service)
+    expect(read('a.txt')).toBe('before')
+  })
+
+  it('leaves a file the customer already had alone when overlapping commands removed it and put it back', async () => {
+    write('a.txt', 'before')
+    const service = create()
+    await begin(service)
+    const first = await service.recorder.beginCommand(taskId)
+    fs.rmSync(at('a.txt'))
+    const second = await service.recorder.beginCommand(taskId)
+    write('a.txt', 'before')
+    write('b.txt', 'made by a command')
+    await service.recorder.finishCommand(first)
+    await service.recorder.finishCommand(second)
+    await service.recorder.finishTask(taskId, 'completed')
+    expect(await filesOf(service)).toMatchObject([{ relativeLocation: 'b.txt', operation: 'created' }])
+    await rollBack(service)
+    expect([read('a.txt'), read('b.txt')]).toEqual(['before', null])
+  })
+
+  it('does not list a file one command created and an overlapping one removed', async () => {
+    const service = create()
+    await begin(service)
+    const first = await service.recorder.beginCommand(taskId)
+    write('cache.tmp', 'x')
+    const second = await service.recorder.beginCommand(taskId)
+    fs.rmSync(at('cache.tmp'))
+    await service.recorder.finishCommand(second)
+    await service.recorder.finishCommand(first)
+    await service.recorder.finishTask(taskId, 'completed')
+    expect(await filesOf(service)).toEqual([])
+  })
+
+  it('still has the original after an overlapping command put the file back for a while', async () => {
+    write('a.txt', 'before')
+    const service = create()
+    await begin(service)
+    const first = await service.recorder.beginCommand(taskId)
+    for (const content of ['changed', 'before']) {
+      const inner = await service.recorder.beginCommand(taskId)
+      write('a.txt', content)
+      await service.recorder.finishCommand(inner)
+    }
+    expect(await filesOf(service)).toEqual([])
+    write('a.txt', 'finished')
+    await service.recorder.finishCommand(first)
+    await service.recorder.finishTask(taskId, 'completed')
+    await rollBack(service)
+    expect(read('a.txt')).toBe('before')
+    expect(fs.readdirSync(path.join(base, 'data/task-rollback/xm-7', taskId, 'files'))).toHaveLength(2)
+  })
+
+  it('keeps nothing for a task that ended while the folder was being read', async () => {
+    write('a.txt', 'x')
+    const service = create()
+    await begin(service)
+    const ending = service.recorder.finishTask(taskId, 'completed')
+    expect(await service.recorder.keepOriginals(taskId)).toMatchObject({ complete: false, kept: 0 })
+    await ending
+    expect(fs.existsSync(path.join(base, 'data/task-rollback/xm-7', taskId, 'files')) ? fs.readdirSync(path.join(base, 'data/task-rollback/xm-7', taskId, 'files')) : []).toEqual([])
+  })
+
   it('does not list a file whose content a command left as it was', async () => {
     write('a.txt', 'same')
     const service = create()
@@ -1584,6 +1680,44 @@ describe('commands', () => {
       if (preview.ok) await rollBack(service, { taskId: id })
       expect(names.map(read)).toEqual(start)
     }), { numRuns: 25 })
+  })
+
+  it('brings the folder back however two or more commands overlap, with random inputs', async () => {
+    const names = ['a.txt', 'b.txt', '目录/c.txt']
+    const contents = fc.array(fc.option(fc.constantFrom('', '一', '二二', 'x'.repeat(40)), { nil: null }), { minLength: names.length, maxLength: names.length })
+    const step = fc.oneof(
+      fc.record({ kind: fc.constant('start' as const) }),
+      fc.record({ kind: fc.constant('change' as const), state: contents }),
+      fc.record({ kind: fc.constant('finish' as const), which: fc.nat(3) }),
+    )
+    let round = 0
+    await fc.assert(fc.asyncProperty(contents, fc.array(step, { minLength: 4, maxLength: 12 }), async (start, steps) => {
+      const id = `overlap-${round += 1}`
+      // 上一轮没撤成的记录留着，会让这一轮的文件算在它头上。
+      fs.rmSync(path.join(base, 'data'), { recursive: true, force: true })
+      const apply = (state: ReadonlyArray<string | null>) => names.forEach((name, index) => {
+        const next = state[index]
+        if (next === null) fs.rmSync(at(name), { force: true })
+        else if (read(name) !== next) write(name, next)
+      })
+      apply(start)
+      const service = create()
+      await begin(service, id)
+      const open = [await service.recorder.beginCommand(id)]
+      for (const item of steps) {
+        if (item.kind === 'start') open.push(await service.recorder.beginCommand(id))
+        // 没有命令在跑的时候改的是客户自己，不在这条规矩里。
+        else if (item.kind === 'change') { if (open.length > 0) apply(item.state) }
+        else for (const run of open.splice(item.which % (open.length || 1), 1)) await service.recorder.finishCommand(run)
+      }
+      for (const run of open.reverse()) await service.recorder.finishCommand(run)
+      await service.recorder.finishTask(id, 'completed')
+      const changed = names.some((name, index) => start[index] !== read(name))
+      const preview = await service.domain.previewRollback({ taskId: id, scope: 'whole-task' })
+      expect(preview.ok).toBe(changed)
+      if (preview.ok) await rollBack(service, { taskId: id })
+      expect(names.map(read)).toEqual(start)
+    }), { numRuns: 40 })
   })
 
   it('still undoes a backed-up file after a command, but only by explicit choice', async () => {
