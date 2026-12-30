@@ -1,4 +1,5 @@
 import type { NativeChatAttachmentResolver } from './attachments'
+import type { QuitAnswers } from './service-quit-answer'
 import type { NativeChatProviderAdapter, StoredQuotaFailure } from './types'
 import type {
   ChatBillingSourceKind,
@@ -106,6 +107,8 @@ export interface NativeChatIndex {
 }
 
 export interface NativeChatIndexStore {
+  /** Only persistent stores have a directory for unfinished answers. */
+  readonly quitAnswers?: QuitAnswers
   read(lease: UiAccountLease): Promise<NativeChatIndex>
   update<T>(lease: UiAccountLease, change: (draft: NativeChatIndex) => T): Promise<T>
   /** Only for records that cannot be read: puts them aside under another name. False if they can be read after all. */

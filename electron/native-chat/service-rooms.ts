@@ -6,6 +6,7 @@ import type { NativeChatHistoryPage, NativeChatHistoryReadInput } from './histor
 import { readHistoryChangeAction } from './history/transcript'
 import type { ChatInheritedStop, ChatQuotaReceipt, ChatSkillTurn, IndexedConversation, NativeChatIndexStore } from './service-model'
 import type { NativeChatQuestionLog } from './service-question-log'
+import { restoreQuitText, type QuitAnswer } from './service-quit-answer'
 import { needsTurnMatch, quotaFingerprint, settleStaleTurn } from './service-receipts'
 import { failure, reject, ServiceFault, type ChatScope } from './service-scope'
 import type { NativeChatStream } from './service-stream'
@@ -147,6 +148,37 @@ function withHistoricalStops(
     if (!restored && !reason) return [{ ...message, hasProgress, requestSent }]
     return [{ ...message, ...end, ...(message.role === 'system' && { content: restored?.customerMessage ?? '' }) }]
   })
+}
+
+function restoreQuitAnswers(
+  messages: ChatMessageRecord[], record: IndexedConversation, saved: readonly QuitAnswer[], from?: string, until?: string,
+): void {
+  if (!saved.length) return
+  const nativeIds = new Map<string, string>()
+  const questions = []
+  for (const { role, content, createdAt, turnId } of messages) {
+    if (record.providerId === 'codex') nativeIds.set(quotaFingerprint(record.conversationId, turnId), turnId)
+    else if (role === 'user') questions.push({ turnId, at: createdAt.slice(0, 19), digest: quotaFingerprint(record.conversationId, content) })
+  }
+  const matches = new Map<string, QuitAnswer | null>()
+  for (const answer of saved) {
+    const receipt = record.receipts.find(item => item.turnId === answer.turnId)
+    if (!receipt || receipt.status !== 'accepted' || receipt.quota || record.activeTurnId === receipt.turnId) continue
+    // Codex keeps its turn ID. The other two regenerate IDs, so require a
+    // unique question inside the dispatch window, allowing whole-second clocks.
+    let id = receipt.nativeTurnDigest && nativeIds.get(receipt.nativeTurnDigest)
+    if (record.providerId !== 'codex') {
+      const start = answer.startedAt.slice(0, 19)
+      const end = answer.endedAt.slice(0, 19)
+      if ((from && from.slice(0, 19) >= start) || (until && until.slice(0, 19) <= end)) continue
+      const turns = questions.filter(q => q.digest === answer.question && q.at >= start && q.at <= end)
+      if (turns.length === 1) id = turns[0].turnId
+    }
+    // Do not put a missing prefix on this page if it may be on the previous one.
+    if (!id || (from && messages[0]?.turnId === id && messages[0].role !== 'user')) continue
+    matches.set(id, matches.has(id) ? null : answer)
+  }
+  for (const [id, answer] of matches) if (answer) restoreQuitText(messages, id, answer)
 }
 
 function insertNotes(messages: ChatMessageRecord[], notes: readonly ChatMessageRecord[], record?: IndexedConversation, complete = false): void {
@@ -298,7 +330,10 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
       return
     }
     scope.check(lease)
-    const savedNotes = await questions?.read(lease, record.conversationId) ?? []
+    const [savedNotes, savedAnswers] = await Promise.all([
+      questions?.read(lease, record.conversationId) ?? [],
+      store.quitAnswers?.read(lease, record.conversationId) ?? [],
+    ])
     scope.check(lease)
     // Resolve ambiguous ends before slicing for display. Never read more than
     // one bounded history page or change the page size the customer asked for.
@@ -309,7 +344,7 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
       providerId: record.providerId === 'dsh' ? 'deepseek' : record.providerId, nativeSessionId: record.nativeSessionId,
       projectFolder: record.projectPath, signal, ...(room.anchor ? { beforeMessageId: room.anchor } : {}),
       // The other tools' transcript must include the question to identify a failure.
-      limit: reconcile || (record.providerId !== 'codex' && record.receipts.some(receipt => receipt.quota)) ? 200 : limit,
+      limit: reconcile || savedAnswers.length || (record.providerId !== 'codex' && record.receipts.some(receipt => receipt.quota)) ? 200 : limit,
     })
     scope.check(lease)
     // It may have been removed, or lost its session, while we were reading.
@@ -334,7 +369,9 @@ export function createRooms({ scope, store, history, questions, busy }: RoomDepe
     const boundary = older.at(-1)?.turnId
     while (boundary && room.messages[overlap]?.turnId === boundary) overlap++
     const joined = overlap ? [...older, ...room.messages.slice(0, overlap)] : older
-    const combined = [...withHistoricalStops(joined, current, from, room.messages[overlap]?.createdAt)]
+    const untilTurn = room.messages[overlap]?.createdAt
+    const combined = [...withHistoricalStops(joined, current, from, untilTurn)]
+    restoreQuitAnswers(combined, current, savedAnswers, from, untilTurn)
     const restoring = newest && !room.since
     const complete = !page.hasEarlier && !page.incomplete
     if (restoring && !restoreMissingTurn(combined, current, complete)) explain(combined, current)

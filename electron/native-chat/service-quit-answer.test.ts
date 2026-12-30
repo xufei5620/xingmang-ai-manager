@@ -1,0 +1,201 @@
+import { existsSync, linkSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { createClaudeTranscriptParser } from './history/claude'
+import { readCodexTurn } from './history/codex'
+import { createDeepSeekTranscriptParser } from './history/deepseek'
+import { buildHistoryPathScope } from './history/transcript'
+import type { HistoryMessageRecord } from './history/types'
+import { createNativeChatIndexStore } from './service-index'
+import type { ServiceProviderId } from './service-model'
+import type { NativeChatHistory } from './service-rooms'
+import { take } from './service-scope'
+import { account, cleanUpServices, fixture } from './service.test-support'
+
+afterEach(cleanUpServices)
+
+const scope = buildHistoryPathScope(['/project'], '/home')
+const at = '2026-12-29T03:12:30.123Z'
+const prompt = '帮我写一篇介绍天文台的文章'
+const first = '天文台在山顶。'
+const visible = first + '\n\n' + '夜幕降临，圆顶缓缓打开。'.repeat(10) + '\n\n望远镜转向了东方。'
+
+function transcript(provider: ServiceProviderId, text: string, question = prompt, time = at) {
+  if (provider === 'codex') {
+    return readCodexTurn({
+      id: 'native-turn', status: 'interrupted', startedAt: Math.floor(Date.parse(time) / 1000),
+      items: [
+        { type: 'userMessage', id: 'u', content: [{ type: 'text', text: question }] },
+        ...(text ? [{ type: 'agentMessage', id: 'a', text }] : []),
+      ],
+    }, scope).messages
+  }
+  if (provider === 'claude') {
+    const parser = createClaudeTranscriptParser(() => scope)
+    parser.row({ type: 'user', uuid: 'uuid-1', message: { role: 'user', content: question }, timestamp: time })
+    if (text) parser.row({
+      type: 'assistant', uuid: 'uuid-2', message: { role: 'assistant', content: [{ type: 'text', text }] },
+      isAbortedMidStream: true, timestamp: time,
+    })
+    return parser.finish().messages
+  }
+  const parser = createDeepSeekTranscriptParser(scope)
+  parser.row({ type: 'turn/start', data: { turn: 8 }, time })
+  parser.row({ type: 'user/message', seq: 1, data: { source: { kind: 'user' }, content: [{ type: 'text', text: question }] }, time })
+  if (text) parser.row({ type: 'assistant/attempt', seq: 2, data: { stream: [{ type: 'text-chunks', texts: [text] }] }, time })
+  return parser.finish().messages
+}
+
+function history(messages: readonly HistoryMessageRecord[]): NativeChatHistory {
+  return async (_lease, { limit = 100, beforeMessageId }) => {
+    const end = beforeMessageId ? messages.findIndex(m => m.messageId === beforeMessageId) : messages.length
+    const start = Math.max(0, end - limit)
+    return { ok: true, data: {
+      messages: messages.slice(start, end), hasEarlier: start > 0, nextBeforeMessageId: start ? messages[start].messageId : null,
+      incomplete: false, title: null, modelId: null, updatedAt: null,
+    } }
+  }
+}
+
+async function quitWhileWriting(provider: ServiceProviderId, quit = true) {
+  const f = fixture({ defaultScript: {
+    turnId: 'native-turn', deltas: [first, visible.slice(first.length)],
+    requireApproval: { approvalId: 'ask', toolName: 'bash', summary: '查看状态', arguments: {}, allowedDecisions: ['deny'] },
+  } }, { now: () => at })
+  const conversationId = await f.create(provider)
+  const displayed = new Promise<string>(resolve => {
+    let text = ''
+    const unsubscribe = f.chat.subscribe(event => {
+      if (event.type !== 'message-delta') return
+      text += event.delta
+      if (text.length >= visible.length) {
+        unsubscribe()
+        resolve(text)
+      }
+    })
+  })
+  const sent = take(await f.chat.sendMessage({ ...f.input(conversationId), text: prompt }))
+  if (!sent.accepted) throw new Error('Expected acceptance')
+  expect(await displayed).toBe(visible)
+  expect(f.chat.getUnfinishedHomeTurn()).toEqual({ conversationId, turnId: sent.turnId })
+  if (quit) f.chat.holdNewTurns('released')
+  else take(await f.chat.stopTurn({ conversationId, turnId: sent.turnId }))
+  await f.chat.quiesce()
+  await f.chat.dispose()
+  const file = path.join(f.root, 'native-chat', 'v1', account.siteId, 'user-' + account.userId, 'quit-answers', conversationId + '.json')
+  return { f, conversationId, file }
+}
+
+describe.each(['codex', 'claude', 'dsh'] as const)('home answer on quit with %s', provider => {
+  it.each([['no text', ''], ['a prefix', first], ['the full answer', visible]])('restores the displayed paragraphs exactly once across two restarts with %s', async (_, text) => {
+    const { f, conversationId } = await quitWhileWriting(provider)
+    const messages = transcript(provider, text)
+    expect(messages.filter(m => m.role === 'assistant').map(m => m.content).join('')).toBe(text)
+    for (let i = 0; i < 2; i++) {
+      const store = createNativeChatIndexStore(f.root)
+      expect(JSON.stringify(await store.read(account))).not.toContain(visible)
+      const app = f.build({ store, history: history(messages) })
+      const detail = take(await app.getConversation({ conversationId }))
+      expect(detail.messages.filter(m => m.role === 'assistant').map(m => m.content).join('')).toBe(visible)
+      expect(detail.messages.filter(m => m.role === 'user').map(m => m.content)).toEqual([prompt])
+      expect(detail).toMatchObject({ activeTurnId: null, lastStopHasProgress: true, lastStopRequestSent: true })
+      expect(take(await app.getConversation({ conversationId })).messages).toEqual(detail.messages)
+      await app.dispose()
+    }
+    expect(f.beginTurn).toHaveBeenCalledOnce()
+  })
+
+  it('preserves a later native continuation and does not append to a different turn', async () => {
+    const { f, conversationId } = await quitWhileWriting(provider)
+    const later = transcript(provider, visible + '后来写完了。')
+    const different = transcript(provider, first, prompt, '2026-12-29T04:12:30.000Z')
+      .map(message => ({ ...message, turnId: 'other', messageId: 'other-' + message.messageId }))
+    for (const messages of [later, different]) {
+      const app = f.build({ history: history(messages) })
+      const detail = take(await app.getConversation({ conversationId }))
+      expect(detail.messages.map(m => m.content)).toEqual(messages.map(m => m.content))
+      await app.dispose()
+    }
+    expect(f.beginTurn).toHaveBeenCalledOnce()
+  })
+})
+
+describe('local recovery of unfinished home answers', () => {
+  it('fills only missing paragraphs when the tool split the answer around a step', async () => {
+    const { f, conversationId } = await quitWhileWriting('codex')
+    const messages = readCodexTurn({
+      id: 'native-turn', status: 'interrupted', startedAt: Math.floor(Date.parse(at) / 1000),
+      items: [
+        { type: 'userMessage', id: 'u', content: [{ type: 'text', text: prompt }] },
+        { type: 'agentMessage', id: 'first', text: first },
+        { type: 'commandExecution', id: 'step', status: 'completed' },
+        { type: 'agentMessage', id: 'last', text: '望远镜转向了东方。' },
+      ],
+    }, scope).messages
+    const app = f.build({ history: history(messages) })
+    const detail = take(await app.getConversation({ conversationId }))
+    expect(detail.messages.filter(m => m.role === 'assistant').map(m => m.content).join('')).toBe(visible)
+    expect(detail.messages.filter(m => m.activity)).toEqual(messages.filter(m => m.activity))
+  })
+
+  it('does not guess between two identical questions in the same second', async () => {
+    const { f, conversationId } = await quitWhileWriting('dsh')
+    const turn = transcript('dsh', first)
+    const earlier = turn.map(m => ({ ...m, messageId: 'previous-' + m.messageId, turnId: 'turn-7' }))
+    const app = f.build({ history: history([...earlier, ...turn]) })
+    const detail = take(await app.getConversation({ conversationId }))
+    expect(detail.messages.map(m => m.content)).toEqual([prompt, first, prompt, first])
+  })
+
+  it('keeps a partial answer on its own page without repeating it or changing older turns', async () => {
+    const { f, conversationId } = await quitWhileWriting('codex')
+    const previous = transcript('codex', '之前的回复').map(m => ({ ...m, messageId: 'old-' + m.messageId, turnId: 'old' }))
+    const messages = [...previous, ...transcript('codex', first)]
+    const app = f.build({ history: history(messages) })
+    const page = take(await app.getConversation({ conversationId, limit: 1 }))
+    expect(page.messages).toMatchObject([{ role: 'assistant', content: visible, status: 'stopped', hasProgress: true, requestSent: true }])
+    const earlier = take(await app.getConversation({ conversationId, beforeMessageId: page.messages[0].messageId }))
+    expect(earlier.messages).toEqual(messages.slice(0, -1))
+    expect(take(await app.getConversation({ conversationId })).messages).toEqual([...earlier.messages, ...page.messages])
+  })
+
+  it('keeps the record private to the original site and account, and removes it with the conversation', async () => {
+    const { f, conversationId, file } = await quitWhileWriting('claude')
+    const stored = readFileSync(file, 'utf8')
+    expect(stored).not.toContain(prompt)
+    expect(stored).not.toContain('查看状态')
+    expect(stored).not.toContain('native-turn')
+    for (const other of [{ ...account, userId: 315 }, { ...account, siteId: 'api' as const }]) {
+      const app = f.build({ currentLease: () => other, history: history(transcript('claude', '')) })
+      expect(await app.getConversation({ conversationId })).toMatchObject({ ok: false, error: { code: 'CONVERSATION_NOT_FOUND' } })
+      expect(await f.store.quitAnswers?.read(other, conversationId)).toEqual([])
+      await app.dispose()
+    }
+    const app = f.build({ history: history(transcript('claude', '')) })
+    expect(take(await app.getConversation({ conversationId })).messages.at(-1)?.content).toBe(visible)
+    take(await app.removeConversation({ conversationId }))
+    expect(existsSync(file)).toBe(false)
+  })
+
+  it('ignores unreadable copies without losing native history or resending', async () => {
+    const { f, conversationId, file } = await quitWhileWriting('codex')
+    const linked = path.join(f.root, 'other')
+    linkSync(file, linked)
+    const messages = transcript('codex', first)
+    for (const damage of ['linked', 'malformed']) {
+      if (damage === 'malformed') {
+        unlinkSync(linked)
+        writeFileSync(file, '{')
+      }
+      const app = f.build({ history: history(messages) })
+      expect(take(await app.getConversation({ conversationId })).messages.at(-1)?.content).toBe(first)
+      await app.dispose()
+    }
+    expect(f.beginTurn).toHaveBeenCalledOnce()
+  })
+
+  it('does not start retaining manually stopped conversations', async () => {
+    const { file } = await quitWhileWriting('dsh', false)
+    expect(existsSync(file)).toBe(false)
+  })
+})

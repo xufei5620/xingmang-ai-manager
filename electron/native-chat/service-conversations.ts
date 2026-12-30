@@ -215,6 +215,7 @@ export function createConversations({
     for (const id of ids) rooms.rooms.delete(id)
     if (!ids.length) return
     await questions?.remove(lease, ids).catch(() => undefined)
+    await store.quitAnswers?.remove(lease, ids).catch(() => undefined)
     await drafts?.forget(lease, ids)
   }
 

@@ -11,6 +11,7 @@ import {
 } from './service-index-codec'
 import { tidyNativeChatIndex } from './service-index-tidy'
 import type { NativeChatIndex, NativeChatIndexStore } from './service-model'
+import { createQuitAnswers } from './service-quit-answer'
 
 export { NativeChatIndexError, nativeChatIndexLimits }
 
@@ -188,6 +189,7 @@ export function createNativeChatIndexStore(dataDirectory: string): NativeChatInd
 
   return {
     reset,
+    quitAnswers: createQuitAnswers(lease => path.dirname(locate(lease).file)),
     read: lease => access(lease, draft => draft, false),
     update: (lease, change) => access(lease, change, true),
   }
