@@ -2000,6 +2000,112 @@ describe('reminders', () => {
     return { bench, ...await mailOf(bench, '续费') }
   }
 
+  async function schedulePair(earlier: string, later: string) {
+    const bench = await createConnected(0)
+    arrive(bench, 1, { subject: '旧订单', text: `请在${earlier}完成付款。` })
+    arrive(bench, 2, { subject: '新订单', text: `请在${later}完成付款。` })
+    bench.model.answer = ({ mails }) => digestAnswer(mails, ({ subject }) => {
+      const deadline = subject === '旧订单' ? earlier : later
+      return { category: 'due', deadline, quote: `请在${deadline}完成付款` }
+    })
+    await bench.accept()
+    const old = await mailOf(bench, '旧订单')
+    const current = await mailOf(bench, '新订单')
+    for (const { ref } of [old, current]) unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'reminder', on: true } }))
+    await bench.service.dispose()
+    return { disk: bench.disk, reminderId: current.ref.mailId }
+  }
+
+  it.each([
+    { earlier: '12 月 26 日前', later: '12 月 29 日前', dueDate: '2026-12-29', start: new Date(2026, 11, 29, 9) },
+    { earlier: '12 月 29 日前', later: '1 月 2 日前', dueDate: '2027-01-02', start: new Date(2027, 0, 1, 9) },
+  ])('does not let an expired reminder block short visits near $dueDate', async ({ earlier, later, dueDate, start }) => {
+    const { disk, reminderId } = await schedulePair(earlier, later)
+    for (const hours of [0, 6, 24, 30, 48]) {
+      const visit = await createMailBench({ disk, now: new Date(start.getTime() + hours * HOUR) })
+      expect(visit.notices).toEqual(hours === 0 ? [{ reminderId, dueDate }] : [])
+      visit.service.wake()
+      visit.service.resumed()
+      await visit.advance(2 * 60_000)
+      expect(visit.notices).toHaveLength(hours === 0 ? 1 : 0)
+      await visit.service.dispose()
+    }
+  })
+
+  it('catches up before midnight even while an older reminder awaits clock confirmation', async () => {
+    const { disk, reminderId } = await schedulePair('12 月 29 日前', '1 月 2 日前')
+    const visit = await createMailBench({ disk, now: new Date(2027, 0, 2, 23, 59) })
+    expect(visit.notices).toEqual([{ reminderId, dueDate: '2027-01-02' }])
+    await visit.advance(6 * 60_000)
+    await visit.service.dispose()
+    const next = await createMailBench({ disk, now: visit.clock })
+    expect(visit.notices).toHaveLength(1)
+    expect(next.notices).toEqual([])
+    await next.service.dispose()
+  })
+
+  it('preserves a reminder on restart one day past its deadline after a 33-day jump', async () => {
+    const { bench, ref } = await createWithDeadline('1 月 24 日前')
+    unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'reminder', on: true } }))
+    await bench.service.dispose()
+    const { disk } = bench
+    const wrong = await createMailBench({ disk, now: new Date(2027, 0, 25, 9) })
+    await wrong.advance(10_000)
+    wrong.clock = bench.clock
+    wrong.service.wake()
+    await wrong.settle()
+    expect(wrong.notices).toEqual([])
+    await wrong.service.dispose()
+    const right = await createMailBench({ disk, now: new Date(2027, 0, 23, 9) })
+    right.service.wake()
+    right.service.resumed()
+    await right.settle()
+    expect(right.notices).toEqual([{ reminderId: ref.mailId, dueDate: '2027-01-24' }])
+    await right.service.dispose()
+    const last = await createMailBench({ disk, now: new Date(2027, 0, 24, 9) })
+    expect(last.notices).toEqual([])
+    await last.service.dispose()
+  })
+
+  it('only advances the saved reminder date after checking the clock and clears a stable expiry', async () => {
+    const { bench, ref } = await createWithDeadline()
+    unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'reminder', on: true } }))
+    const { disk } = bench
+    const saved = () => [...disk.files].find(([name]) => name.endsWith('/reminders'))?.[1]
+    expect(saved()).toContain('"checkedOn":"2026-12-23"')
+    await bench.advance(DAY)
+    expect(saved()).toContain('"checkedOn":"2026-12-24"')
+    await bench.service.dispose()
+    const timer = vi.spyOn(performance, 'now').mockReturnValue(0)
+    try {
+      const visit = await createMailBench({ disk, now: new Date(2027, 0, 3, 7) })
+      timer.mockReturnValue(299_999)
+      visit.service.wake()
+      await visit.settle()
+      expect(saved()).toContain('"checkedOn":"2026-12-24"')
+      timer.mockReturnValue(300_000)
+      await visit.advance(5 * 60_000)
+      expect(saved()).toBeUndefined()
+      expect(visit.notices).toEqual([])
+      await visit.service.dispose()
+    } finally {
+      timer.mockRestore()
+    }
+  })
+
+  it('keeps undated legacy records until the clock settles without delaying a due notification', async () => {
+    const { disk, reminderId } = await schedulePair('12 月 29 日前', '1 月 2 日前')
+    const key = [...disk.files.keys()].find((name) => name.endsWith('/reminders'))!
+    const { reminders } = JSON.parse(disk.files.get(key)!) as { reminders: { checkedOn?: string; dueDate: string }[] }
+    for (const item of reminders) delete item.checkedOn
+    disk.files.set(key, JSON.stringify({ reminders }))
+    const visit = await createMailBench({ disk, now: new Date(2027, 0, 1, 10) })
+    expect(visit.notices).toEqual([{ reminderId, dueDate: '2027-01-02' }])
+    expect(disk.files.get(key)).toContain('2026-12-29')
+    expect(disk.files.get(key)).not.toContain('2027-01-02')
+    await visit.service.dispose()
+  })
+
   it('is not offered when the deadline is too close or unclear', async () => {
     for (const deadline of ['今天', '明天', '月中', '周二']) {
       const { bench, ref, mail } = await createWithDeadline(deadline)
@@ -2085,7 +2191,21 @@ describe('reminders', () => {
       const reopened = await createMailBench({ disk: bench.disk, now: new Date(2027, 0, day, 7, 0), servers: bench.servers })
       await reopened.settle()
       expect(reopened.notices).toHaveLength(count)
+      // 确认实际记录是否还在，不依赖摘要是不是最后一个字段。
+      const hasReminder = () => [...reopened.disk.files.keys()].some((name) => name.endsWith('/reminders'))
+      expect(hasReminder()).toBe(day === 3)
+      if (day === 3) {
+        const timer = vi.spyOn(performance, 'now').mockReturnValue(performance.now() + 300_000)
+        try {
+          await reopened.advance(5 * 60_000)
+          expect(reopened.notices).toEqual([])
+          expect(hasReminder()).toBe(false)
+        } finally {
+          timer.mockRestore()
+        }
+      }
       expect(diskText(reopened)).not.toContain('"summary":"域名续费"}')
+      await reopened.service.dispose()
     }
   })
 

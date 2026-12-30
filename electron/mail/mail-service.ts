@@ -101,7 +101,8 @@ interface Session {
   readonly cleanup: { reports: Set<string>; history: boolean; reminders: boolean }
   retentionDay: number
   clockJumpAt?: number
-  canClearReminders: (dateMs: number) => boolean
+  readonly canNotifyReminders: (dateMs: number) => boolean
+  readonly reminderClocks: WeakMap<StoredReminder, ReturnType<typeof createCleanupClock>>
   readonly reports: Map<string, StoredReport>
   reminders: readonly StoredReminder[]
   reminded: readonly MailReminder[]
@@ -515,9 +516,6 @@ export function createMailService(options: MailServiceOptions): MailService {
     if (session.cleanup.history) session.history = imported
     else await writeHistory(session, imported)
     session.reminders = reminders.filter((item) => connected.has(item.mailboxId) && belongsToConnection(item))
-    // 提醒比汇报留得久，重开时可能只剩截止日，不能依赖汇报上的日期。
-    const earliest = session.reminders.reduce((day, { dueDate }) => Math.min(day, parseDayText(dueDate) ?? day), localDay(now()))
-    session.canClearReminders = createCleanupClock(earliest * DAY_MS)
     session.cleanup.reminders = session.reminders.length !== reminders.length
     await retryCleanup(session)
     for (const [reportId, report] of session.reports) session.reports.set(reportId, restoreHistory(report, session.history))
@@ -548,7 +546,7 @@ export function createMailService(options: MailServiceOptions): MailService {
     const session: Session = {
       lease, ownerKey, taskId: `mail:${ownerKey}`, controller: new AbortController(), store: options.createStore(owner, () => current === session), kept: restored, isProfileLost: false,
       cleanup: { reports: new Set(), history: false, reminders: false },
-      canClearReminders: createCleanupClock(),
+      canNotifyReminders: createCleanupClock(localDay(now()) * DAY_MS), reminderClocks: new WeakMap(),
       profile: defaultMailProfile, history: emptyMailHistory, retentionDay: localDay(now()), reports: new Map(), reminders: [], reminded: [], loading: null, isLoaded: false, isClosing: false, queue: Promise.resolve(), rulesVersion: 0, run: null,
       resumeAfter: skipMissed || expiredOwners.has(ownerKey) ? localSlot(now()) : null,
       mailboxControllers: new Map(), connecting: new Set(), reconnected: new Map(), requests: new Map(), started: new Map(), aiOptions: [], aiOptionsReadAt: null, readingOptions: null, lastAttemptAt: Number.NEGATIVE_INFINITY, isSwitchedOff: false,
@@ -1169,25 +1167,47 @@ export function createMailService(options: MailServiceOptions): MailService {
     emitState(session)
   }
 
+  // 两次打开可能隔了好多天。过期的每封各自等日期复核，不能挡住另一封正在提醒期内的信。
+  function isReminderDayConfirmed(session: Session, reminder: StoredReminder, today: number): boolean {
+    let check = session.reminderClocks.get(reminder)
+    if (!check) {
+      const previous = reminder.checkedOn ? parseDayText(reminder.checkedOn) : null
+      check = createCleanupClock(previous === null ? undefined : previous * DAY_MS)
+      session.reminderClocks.set(reminder, check)
+    }
+    return check(today * DAY_MS)
+  }
+
   /** 期限前一天上午提醒一次。那天没开机，期限当天补；过了期限不补。先删再弹，宁可少弹一次也不重复弹。 */
   async function remind(session: Session): Promise<void> {
-    const moment = now()
-    const today = localDay(moment)
-    if (!session.canClearReminders(today * DAY_MS)) return
-    function isDue({ dueDate }: StoredReminder): boolean {
-      const days = (parseDayText(dueDate) ?? 0) - today
-      return days <= 0 || (days === 1 && moment.getHours() >= REMINDER_HOUR)
-    }
-    if (!session.reminders.some(isDue)) return
+    const today = localDay(now())
+    // 已经开着时看得到突然的跳变，连通知也等校准，避免提前发掉。
+    const canNotify = session.canNotifyReminders(today * DAY_MS)
+    if (!session.reminders.length) return
     const due = await change(session, async () => {
       // 排队时系统可能刚好把日期校准了。
-      if (session.isClosing || localDay(now()) !== today) return []
-      const found = session.reminders.filter(isDue)
-      await writeReminders(session, session.reminders.filter((reminder) => !isDue(reminder)))
+      const moment = now()
+      if (session.isClosing || localDay(moment) !== today) return []
+      const checkedOn = formatDay(today)
+      const found: StoredReminder[] = []
+      const keep: StoredReminder[] = []
+      for (const reminder of session.reminders) {
+        const days = (parseDayText(reminder.dueDate) ?? 0) - today
+        if (canNotify && (days === 0 || (days === 1 && moment.getHours() >= REMINDER_HOUR))) {
+          found.push(reminder)
+          continue
+        }
+        const confirmed = isReminderDayConfirmed(session, reminder, today) && canNotify
+        if (confirmed && days < 0) continue
+        keep.push(confirmed && reminder.checkedOn !== checkedOn ? { ...reminder, checkedOn } : reminder)
+      }
+      if (keep.length !== session.reminders.length || keep.some((item, i) => item !== session.reminders[i])) {
+        await writeReminders(session, keep)
+      }
       return found
     })
     for (const { mailId, dueDate, summary } of due) {
-      if ((parseDayText(dueDate) ?? 0) < today || session.isClosing) continue
+      if (session.isClosing) continue
       const report = sortReports(session.reports.values()).find(({ mails }) => mails.some((mail) => mail.mailId === mailId))
       const reminder: MailReminder = { reminderId: mailId, summary, dueDate, mail: report ? { reportId: report.reportId, mailId } : null }
       session.reminded = [...session.reminded, reminder].slice(-20)
@@ -1501,8 +1521,14 @@ export function createMailService(options: MailServiceOptions): MailService {
       case 'reminder': {
         const others = session.reminders.filter((reminder) => reminder.mailId !== mailId)
         const dueDate = mail.conclusion?.deadline?.date
-        if (input.on && (!dueDate || !canRemind(mail, now()))) throw new MailFailure('NOT_AVAILABLE_FOR_MAIL', '期限不足两天或日期不明确，无法提醒')
-        await writeReminders(session, input.on && dueDate ? [...others, { mailId, mailboxId, connectionId: connectionOf(session, mailboxId), dueDate, summary: mail.conclusion?.summary ?? mail.subject }] : others)
+        if (input.on) {
+          const moment = now()
+          if (!dueDate || !canRemind(mail, moment)) throw new MailFailure('NOT_AVAILABLE_FOR_MAIL', '期限不足两天或日期不明确，无法提醒')
+          const today = localDay(moment)
+          const checkedOn = session.canNotifyReminders(today * DAY_MS) ? formatDay(today) : undefined
+          others.push({ mailId, mailboxId, connectionId: connectionOf(session, mailboxId), dueDate, summary: mail.conclusion?.summary ?? mail.subject, checkedOn })
+        }
+        await writeReminders(session, others)
       }
     }
   }
