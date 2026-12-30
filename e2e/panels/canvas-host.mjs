@@ -16,7 +16,7 @@ function installFakeBridge() {
   const change = (next) => { Object.assign(disk, next); sessionStorage.setItem('canvas-host-disk', JSON.stringify(disk)) }
   change({})
   const calls = []
-  const listeners = { account: new Set(), window: new Set(), closeWindow: new Set(), storage: new Set(), canvas: new Set() }
+  const listeners = { account: new Set(), window: new Set(), closeWindow: new Set(), storage: new Set(), canvas: new Set(), updates: new Set() }
   const listen = (name) => (listener) => { listeners[name].add(listener); return () => listeners[name].delete(listener) }
   const emit = (name, event) => { for (const listener of [...listeners[name]]) listener(event) }
   const quiet = () => () => undefined
@@ -293,6 +293,27 @@ function installFakeBridge() {
   const requestHome = () => emit('window', { type: 'page-requested', page: 'home' })
   const turnChanged = (turn) => emit('canvas', { type: 'turn-changed', sessionRevision: 1, turn })
   window.fakeHost = { calls, change, setFolder, expire, signIn, requestHome, failDrafts, settleVideo, readModels, turnChanged, release }
+  if (disk.withUpdate) {
+    let snapshot = { currentVersion: '1.0.0', required: true, releases: [], needsSystemInstaller: false, installNote: null, state: { status: 'current' } }
+    window.fakeHost.requireUpdate = (version) => {
+      snapshot = { ...snapshot, state: { status: 'ready', version } }
+      emit('updates', { type: 'update-changed', snapshot })
+    }
+    const { list, forSession } = window.xingmangUi.domains
+    window.xingmangUi.domains.list = async () => ok({ ready: [...(await list()).data.ready, 'updates'], failed: [] })
+    window.xingmangUi.domains.forSession = () => {
+      const domains = forSession()
+      return {
+        ...domains,
+        canvas: { ...domains.canvas, saveProject: record('saveProject', domains.canvas.saveProject) },
+        updates: {
+          getState: async () => ok(snapshot),
+          subscribe: listen('updates'),
+          install: record('install', async () => ok({ started: true })),
+        },
+      }
+    }
+  }
 }
 
 export default function register({ check, open, visit }) {
@@ -1081,6 +1102,62 @@ export default function register({ check, open, visit }) {
     await saveFailed(page).waitFor({ state: 'detached' })
     assert.deepEqual(await savedWords(page), ['还没存'])
   })
+
+  async function requireUpdateWithBoard(page) {
+    await openHost(page, { full: true, withUpdate: true })
+    await openCanvas(page)
+    await draw(page, '更新前的画布')
+    await saveFailed(page).waitFor()
+    await page.evaluate(() => window.fakeHost.requireUpdate('1.0.1'))
+    const dialog = page.getByRole('dialog', { name: '需要更新' })
+    await dialog.waitFor()
+    return dialog
+  }
+
+  check('a required update retries a failed canvas save and waits for the board before installing once', async (page) => {
+    const dialog = await requireUpdateWithBoard(page)
+    await dialog.getByRole('button', { name: '重启更新' }).click()
+    assert.deepEqual(await called(page, 'install'), [])
+    await dialog.getByText(/1 个画布还没存上/).waitFor()
+    const retry = dialog.getByRole('button', { name: '重新保存并更新' })
+    await setDisk(page, { full: false, hold: 'saveProject' })
+    await retry.dblclick()
+    await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'saveProject'))
+    assert.equal(await retry.isDisabled(), true)
+    assert.deepEqual(await called(page, 'install'), [])
+    await page.evaluate(() => window.fakeHost.release())
+    await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'install'))
+    assert.deepEqual(await savedWords(page), ['更新前的画布'])
+    assert.deepEqual(await called(page, 'install'), [[{ version: '1.0.1' }]])
+    assert.equal((await called(page, 'saveProject')).length, 1)
+  })
+
+  for (const interruption of ['a replacement package', 'going offline']) {
+    check(`a required update discards consent after ${interruption} during a canvas save`, async (page) => {
+      const dialog = await requireUpdateWithBoard(page)
+      await setDisk(page, { full: false, hold: 'saveProject' })
+      const restart = dialog.getByRole('button', { name: '重启更新' })
+      await restart.click()
+      assert.deepEqual(await called(page, 'install'), [])
+      await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'saveProject'))
+      if (interruption === 'going offline') {
+        await page.context().setOffline(true)
+        try {
+          await dialog.waitFor({ state: 'detached' })
+        } finally {
+          await page.context().setOffline(false)
+        }
+        await dialog.waitFor()
+      } else {
+        await page.evaluate(() => window.fakeHost.requireUpdate('1.0.2'))
+      }
+      await page.evaluate(() => window.fakeHost.release())
+      await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('canvas-host-disk')).projects[0]?.document.nodes[0]?.text === '更新前的画布')
+      assert.deepEqual(await called(page, 'install'), [])
+      await restart.click()
+      assert.deepEqual(await called(page, 'install'), [[{ version: interruption === 'going offline' ? '1.0.1' : '1.0.2' }]])
+    })
+  }
 
   check('signing out and switching account say what would be lost and can be cancelled', async (page) => {
     await openHost(page, { full: true })

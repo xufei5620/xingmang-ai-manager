@@ -30,6 +30,7 @@ import { Popover } from '../ui/Popover'
 import { useToast, type ToastMessage } from '../ui/Toast'
 import { AnnouncementPopup } from './announcements/AnnouncementPopup'
 import { BarAnnouncement } from './announcements/BarAnnouncement'
+import { AnnouncementsPaused } from './announcements/use-announcement-reader'
 import { HostAccountSwitcher, type SignInRequest } from './account/HostAccountSwitcher'
 import { HostLogin } from './account/HostLogin'
 import { HostRelogin } from './account/HostRelogin'
@@ -61,7 +62,7 @@ import { failedHostPages, readyHostPages, sortHostPages, type HostPage } from '.
 import { resolveOpenFeatures } from './pages/open-features'
 import * as shippedPages from './pages/registry'
 import { useAutomationCount } from './pages/use-automation-count'
-import { RequiredUpdate } from './RequiredUpdate'
+import { RequiredUpdate, useRequiredUpdate } from './RequiredUpdate'
 import { KnownPricesContext, useAccountPrices } from './settings/billing/known-prices'
 import { availableSettingsPages, failedSettingsPages, findSettingsPage, firstSettingsPage, readySettingsPages, type HostSettingsPage, type SettingsIntent } from './settings/define'
 import { HostSettingsDialog, type OpenSettings } from './settings/HostSettings'
@@ -269,6 +270,7 @@ export function HostApp(props: HostAppProps) {
   const requestScale = useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null, notify)
   const appUpdate = useAppUpdate(domains && readyDomains.includes('updates') ? domains.updates : null, { notify, onInstallFailed: () => openSection('updates') })
   const readyUpdate = appUpdate.ready
+  const requiredUpdate = useRequiredUpdate(appUpdate.snapshot)
   /** 重启前还有一句要先告诉客户，正写在屏幕上的是哪一版的。 */
   const [restartNoteFor, setRestartNoteFor] = useState<string | null>(null)
   // 那一版撤回了、换成别的了，这一问就过时了，不能等下一版下好又自己冒出来。
@@ -777,7 +779,15 @@ export function HostApp(props: HostAppProps) {
     return (
       <>
         {domains && readyDomains.includes('updates') ? (
-          <RequiredUpdate appUpdate={appUpdate} updates={domains.updates} dark={hostState.theme === 'dark'} guard={leavingText.guard} onSupport={() => openLink('support')}>
+          <RequiredUpdate
+            offer={requiredUpdate}
+            appUpdate={appUpdate}
+            updates={domains.updates}
+            dark={hostState.theme === 'dark'}
+            guard={leavingText.guard}
+            saveBoards={() => saveBeforeLeaving(unsaved)}
+            onSupport={() => openLink('support')}
+          >
             {questions}
           </RequiredUpdate>
         ) : questions}
@@ -1015,7 +1025,7 @@ export function HostApp(props: HostAppProps) {
     ...teamworks.map(({ conversationId: id, title }) => ({ id: `${conversationSearchPrefix}${teamworkEntryPrefix}${id}`, label: title, icon: 'workflow' as const, page: 'history' as const })),
   ]
 
-  return (
+  const app = (
     <AppShell
       {...shell}
       verificationScreen={loginScreen}
@@ -1163,7 +1173,7 @@ export function HostApp(props: HostAppProps) {
               onClose={() => setRestartNoteFor(null)}
             />
           )}
-          {expired && !verifying && activeBridge && (
+          {expired && !verifying && !requiredUpdate && activeBridge && (
             <HostRelogin
               account={activeBridge.account}
               name={hostState.accountName}
@@ -1187,7 +1197,7 @@ export function HostApp(props: HostAppProps) {
               onClose={() => setLeaving(null)}
             />
           )}
-          {leaving?.by === 'relogin' && hostState.phase === 'expired' && (
+          {leaving?.by === 'relogin' && expired && !requiredUpdate && (
             <LeaveUnsavedDialog
               switching={leaving.to === 'switch-account'}
               unsavedBoardCount={leaving.unsavedBoardCount}
@@ -1264,6 +1274,7 @@ export function HostApp(props: HostAppProps) {
       </Fragment>
     </AppShell>
   )
+  return <AnnouncementsPaused value={!!requiredUpdate}>{app}</AnnouncementsPaused>
 }
 
 /** 在兜底那一层里面画，页面自己画不出来时才接得住。 */

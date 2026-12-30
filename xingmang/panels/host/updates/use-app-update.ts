@@ -80,7 +80,13 @@ export function useAppUpdate(updates: UiDomainApi<UpdatesDomainService> | null, 
       follow(event.snapshot)
     })
     // 读的时候变过的以听到的为准。读不到就不写版本号，设置里的“版本更新”会说清为什么。
-    void updates.getState().then((result) => { if (current && !heard && result.ok) follow(result.data) }).catch(() => undefined)
+    void updates.getState().then((result) => {
+      if (!current || heard) return
+      if (result.ok) follow(result.data)
+      else setReceived(null)
+    }).catch(() => {
+      if (current && !heard) setReceived(null)
+    })
     return () => {
       current = false
       heardLast.current = null
@@ -102,10 +108,11 @@ export function useAppUpdate(updates: UiDomainApi<UpdatesDomainService> | null, 
       .catch(() => refuse('暂时无法重启更新，请稍后再试'))
   }
 
-  // 登录切换后新接口可能读不到状态，不能让旧接口最后一次的「必须更新」把窗口一直挡住。
+  // 登录过期时更新服务也会换一份。回读期间保留原来的遮挡，不能短暂露出重新登录框，
+  // 也不能用上一个接口的状态安装。新接口明确读失败时才解除旧提示。
   const known = updates && received?.source === updates ? received.snapshot : null
   return {
-    snapshot: known,
+    snapshot: known ?? (updates && received?.snapshot.required ? received.snapshot : null),
     isCurrent: () => known !== null && heardLast.current === known,
     currentVersion: known?.currentVersion ?? null,
     ready: readReadyUpdate(known),

@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { AccountDomainService, AccountErrorCode, AccountSessionSnapshot } from '../../../../core/account-contract'
 import type { UiResult } from '../../../../core/common'
-import { AccountPage, type AccountPageProps } from '../../../pages/account/AccountPage'
+import { AccountPage, NameEditor, type AccountPageProps } from '../../../pages/account/AccountPage'
 import { AvatarDialog } from '../../../pages/account/AvatarDialog'
 import { PasswordDialog } from '../../../pages/account/PasswordDialog'
 import { ResetCodeDialog } from '../../../pages/account/ResetCodeDialog'
 import { SignOutDialog } from '../../../pages/account/SignOutDialog'
 import { useSupportWarning } from '../../../pages/account/SupportDraftWarning'
-import { useLeaveGuard } from '../../../pages/shared/unsaved-text'
+import { SettingsSubdialog } from '../../../pages/settings/SettingsSubdialog'
 import type { SettingsActionResult } from '../../../pages/settings/use-settings-action'
+import { useLeaveGuard } from '../../../pages/shared/unsaved-text'
+import { OverlayRootContext } from '../../../ui/Popover'
 import { useLatestRequest } from '../../latest-request'
 import { saveBeforeLeaving } from '../../unsaved-work'
 import { defineSettingsPage, type HostSettingsProps } from '../define'
@@ -84,7 +86,7 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, readLoc
     refreshProfile()
   }, [refreshLocal, refreshProfile])
   const { avatar, imageUrl } = useAvatar(domains.avatars)
-  const [nameDraft, setNameDraft, , trackRename] = useSettingsDraft('display-name')
+  const [nameDraft, setNameDraft, editor, trackRename] = useSettingsDraft('display-name')
   const nicknameInput = useNicknameInput()
   const [dialog, setDialog] = useState<'avatar' | 'password' | 'reset-code' | 'sign-out'>()
   // 同号续登后两份资料会重读。等待读取时别把正在编辑的弹窗换成加载页，换人时整页按账号重建。
@@ -121,17 +123,59 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, readLoc
     return () => { current = false }
   }, [clearing, refreshAfterWrite, showToast])
 
-  if (local.status !== 'ready' || data.status !== 'ready' || !capabilities) {
-    const failure = local.status === 'failed' ? local.message : data.status === 'failed' ? data.message : undefined
-    return <SettingsState section="profile" failure={failure} onRetry={() => {
+  async function rename(displayName: string) {
+    const finish = trackRename('昵称')
+    try {
+      const result = await toAction(() => account.updateDisplayName({ displayName }))
+      if (result.ok) {
+        refresh()
+        showToast({ text: '昵称已修改' })
+      }
+      return result
+    } finally {
+      finish()
+    }
+  }
+
+  const failure = local.status === 'failed' ? local.message : data.status === 'failed' ? data.message : undefined
+  const state = (
+    <SettingsState section="profile" failure={failure} onRetry={() => {
       if (local.status === 'failed') retryLocal()
       if (data.status === 'failed') retry()
     }} />
+  )
+  const name = data.status === 'ready' ? data.value.displayName?.trim() || data.value.username : undefined
+
+  function changeName(draft: string | undefined) {
+    setNameDraft(draft, draft !== undefined && draft !== name ? '昵称' : undefined)
   }
+
+  if (editor && nameDraft !== undefined) {
+    return (
+      <OverlayRootContext value={editor.root}>
+        <SettingsSubdialog label="修改昵称" width={540} top={250} onClose={editor.close}>
+          <h2>修改昵称</h2>
+          <p className="settings-lead">关闭后仍会保留草稿，重启前请保存或复制昵称。</p>
+          {capabilities?.supportsDisplayNameUpdate && name !== undefined ? (
+            <NameEditor name={name} draft={nameDraft} onDraftChange={changeName} onRename={rename} onCancel={editor.close} onDone={() => {
+              changeName(undefined)
+              editor.close()
+            }} />
+          ) : (
+            <>
+              {/* 从别页回来要重读资料，断网时也得能复制原稿。 */}
+              <input aria-label="昵称" data-autofocus readOnly value={nameDraft} />
+              {capabilities ? <p>当前账号暂不支持修改昵称。</p> : state}
+            </>
+          )}
+        </SettingsSubdialog>
+      </OverlayRootContext>
+    )
+  }
+  if (local.status !== 'ready' || data.status !== 'ready' || !capabilities || name === undefined) return state
   const { remembered, session } = local.value
   const profile = data.value
   const needsNewPassword = session.pendingNewPasswordSetup
-  const name = profile.displayName?.trim() || profile.username
   const email = profile.email ?? undefined
   const kind = capabilities.accountKind
   const closeDialog = () => setDialog(undefined)
@@ -175,22 +219,10 @@ function ProfileSettings({ account, domains, platform, runningTaskCount, readLoc
         devices={devices}
         rememberPassword={capabilities.supportsRememberLogin ? remembered : undefined}
         clearingPassword={Boolean(clearing)}
-        onRename={capabilities.supportsDisplayNameUpdate ? async (displayName) => {
-          const finish = trackRename('昵称')
-          try {
-            const result = await toAction(() => account.updateDisplayName({ displayName }))
-            if (result.ok) {
-              refresh()
-              showToast({ text: '昵称已修改' })
-            }
-            return result
-          } finally {
-            finish()
-          }
-        } : undefined}
+        onRename={capabilities.supportsDisplayNameUpdate ? rename : undefined}
         nameDraft={nameDraft}
         nicknameInput={nicknameInput}
-        onNameDraftChange={(draft) => setNameDraft(draft, draft !== undefined && draft !== name ? '昵称' : undefined)}
+        onNameDraftChange={changeName}
         onChangeAvatar={() => {
           setPhoto(undefined)
           setDialog('avatar')

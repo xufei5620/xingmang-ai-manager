@@ -10,10 +10,12 @@ import type { AppUpdate } from './updates/use-app-update'
 
 interface RequiredUpdateProps {
   children: ReactNode
+  offer: Offer | null
   appUpdate: AppUpdate
   updates: UiDomainApis['updates']
   dark: boolean
   guard(leave: () => void): void
+  saveBoards(): Promise<number>
   onSupport(): void
 }
 
@@ -60,33 +62,47 @@ function useBlockEarlierDialogs() {
   }, [root])
 }
 
-export function RequiredUpdate(props: RequiredUpdateProps) {
+export function useRequiredUpdate(snapshot: UiUpdateSnapshot | null): Offer | null {
   const online = useSyncExternalStore(watchNetwork, () => navigator.onLine, () => true)
+  return readRequiredUpdate(snapshot, online)
+}
+
+export function RequiredUpdate(props: RequiredUpdateProps) {
   const { snapshot } = props.appUpdate
-  const offer = readRequiredUpdate(snapshot, online)
+  const { offer } = props
   if (!offer || !snapshot) return props.children
   // 换包时保留原来的弹窗层级，不能重新挂载盖住客户正在回答的「有没保存的内容」。
   return <UpdatePrompt {...props} offer={offer} snapshot={snapshot} />
 }
 
-function UpdatePrompt({ appUpdate, updates, dark, guard, onSupport, offer, snapshot, children }: RequiredUpdateProps & { offer: Offer; snapshot: UiUpdateSnapshot }) {
+function UpdatePrompt({ appUpdate, updates, dark, guard, saveBoards, onSupport, offer, snapshot, children }: RequiredUpdateProps & { offer: Offer; snapshot: UiUpdateSnapshot }) {
   useBlockEarlierDialogs()
   const { pending, run } = useSettingsAction()
   const [failure, setFailure] = useState<{ snapshot: UiUpdateSnapshot; state: RequiredUpdateState }>()
   const [asking, setAsking] = useState<UiUpdateSnapshot>()
   const lifetime = useLatestRequest()
 
-  async function start(step: 'download' | 'install') {
+  async function start(step: 'download' | 'install', current = lifetime.capture()) {
     // “开始了”不等于已重启。系统询问里选择等待后没有新事件，按钮要能再点。
-    if (!appUpdate.isCurrent() || !navigator.onLine) return
+    const active = () => current() && appUpdate.isCurrent() && navigator.onLine
+    if (!active()) return
+    let failedStep: 'save' | 'install' | undefined
     const result = await run(async () => {
+      if (step === 'install') {
+        // 存盘时也要挡住连点。中途可能换了包，或者断网后又打开了同一版的更新提示。
+        failedStep = 'save'
+        const count = await saveBoards()
+        if (!active()) return { ok: true }
+        if (count > 0) return { ok: false, message: `有 ${count} 个画布还没存上，已暂停更新。请检查硬盘空间和素材文件夹后重试。` }
+        failedStep = 'install'
+      }
       const reply = step === 'install' ? await updates.install({ version: offer.version }) : await updates.download()
       return reply.ok ? { ok: true } : { ok: false, message: reply.error.customerMessage }
     })
-    if (!result || !appUpdate.isCurrent()) return
+    if (!result || !active()) return
     setFailure(result.ok ? undefined : {
       snapshot,
-      state: { status: 'failed', message: result.message, failedStep: step === 'install' ? step : undefined },
+      state: { status: 'failed', message: result.message, failedStep },
     })
   }
 
@@ -94,7 +110,7 @@ function UpdatePrompt({ appUpdate, updates, dark, guard, onSupport, offer, snaps
     setAsking(undefined)
     const current = lifetime.capture()
     // 先问设置和页面上没存的字。还在跑的任务由主进程在安装前统一问，不能另走 restartApp。
-    guard(() => { if (current()) void start('install') })
+    guard(() => void start('install', current))
   }
 
   return (
@@ -102,7 +118,7 @@ function UpdatePrompt({ appUpdate, updates, dark, guard, onSupport, offer, snaps
       version={offer.version}
       state={failure?.snapshot === snapshot ? failure.state : offer}
       dark={dark}
-      pending={pending}
+      pending={pending || !appUpdate.isCurrent()}
       needsSystemInstaller={snapshot.needsSystemInstaller}
       onDownload={() => void start('download')}
       onRestart={() => snapshot.installNote ? setAsking(snapshot) : restart()}

@@ -41,8 +41,40 @@ export function useLeaveGuard(): UnsavedTextTracker['guard'] {
 }
 
 /** 只给字写得多的几处用。邮箱授权码、充值码这类不能留的不要用它。 */
-export function useUnsavedText(label: string, dirty: boolean, saving: boolean | 'unconfirmed' = false): void {
-  useDraftWarnings(dirty && !saving ? label : '', saving ? label : '', undefined, saving === 'unconfirmed')
+export function useUnsavedText(label: string, dirty: boolean, saving: boolean | 'unconfirmed' = false, resume?: Resume): void {
+  useDraftWarnings(dirty && !saving ? label : '', saving ? label : '', resume, saving === 'unconfirmed')
+}
+
+/** 继续编辑后沿用原来的登记，避免打字途中暂时清空、自动保存或改了提示就把编辑框关掉。 */
+export function useUpdateEditor(label: string, dirty: boolean, saving: boolean | 'unconfirmed' = false): DraftEditor | null {
+  const [editing, setEditing] = useState<{ editor: DraftEditor; label: string } | null>(null)
+  const activeLabel = editing?.label ?? label
+  const resume = useCallback((editor: DraftEditor | null) => {
+    setEditing(editor && { editor, label: activeLabel })
+  }, [activeLabel])
+  useUnsavedText(activeLabel, dirty || !!editing, !editing && saving, resume)
+  return editing?.editor ?? null
+}
+
+/** 只在更新框里打开当前草稿，页面本身和其他操作仍然不可用。 */
+export function UpdateDraftDialog({ editor, label, children, footer }: {
+  editor: DraftEditor
+  label: string
+  children: ReactNode
+  footer?: ReactNode
+}) {
+  return (
+    <OverlayRootContext value={editor.root}>
+      <SettingsSubdialog label={label} width={520} top={190} onClose={editor.close} footer={<>
+        <Button onClick={editor.close}>返回更新</Button>
+        {footer}
+      </>}>
+        <h2>{label}</h2>
+        <p className="settings-lead">重启后未保存的内容会丢失。需要保留的文字可以选中复制。</p>
+        {children}
+      </SettingsSubdialog>
+    </OverlayRootContext>
+  )
 }
 
 /** 一次离开只问一次。两组都只传项目名称，不传客户输入的内容。 */

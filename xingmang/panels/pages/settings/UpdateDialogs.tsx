@@ -55,7 +55,7 @@ export type RequiredUpdateState =
   | { status: 'available' }
   | { status: 'downloading'; percent: number }
   | { status: 'ready' }
-  | { status: 'failed'; message: string; failedStep?: 'install' }
+  | { status: 'failed'; message: string; failedStep?: 'save' | 'install' }
 
 interface RequiredUpdateDialogProps {
   children?: ReactNode
@@ -71,8 +71,9 @@ interface RequiredUpdateDialogProps {
 
 /** 这一版已经停用，不更新什么都用不了，所以关不掉；出路是更新或联系客服。 */
 export function RequiredUpdateDialog({ version, state, dark, pending, needsSystemInstaller, onDownload, onRestart, onSupport, children }: RequiredUpdateDialogProps) {
+  const retrySave = state.status === 'failed' && state.failedStep === 'save'
   const install = state.status === 'ready' || (state.status === 'failed' && state.failedStep === 'install')
-  const action = install
+  const action = retrySave ? '重新保存并更新' : install
     ? needsSystemInstaller ? '打开安装窗口' : state.status === 'failed' ? '重新安装' : '重启更新'
     : state.status === 'failed' ? '重新下载' : '立即更新'
   return (
@@ -81,7 +82,7 @@ export function RequiredUpdateDialog({ version, state, dark, pending, needsSyste
       width={440}
       top={270}
       className="small centered settings-required"
-      footer={<><Button onClick={onSupport}>联系客服</Button><Button variant="primary" disabled={pending || state.status === 'downloading'} onClick={install ? onRestart : onDownload}>{action}</Button></>}
+      footer={<><Button onClick={onSupport}>联系客服</Button><Button variant="primary" disabled={pending || state.status === 'downloading'} onClick={retrySave || install ? onRestart : onDownload}>{action}</Button></>}
     >
       <img src={dark ? symbolDark : symbolStandard} height={66} alt="" />
       <h2>请更新后继续使用</h2>

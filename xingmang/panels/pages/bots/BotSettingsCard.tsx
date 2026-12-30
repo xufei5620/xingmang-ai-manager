@@ -4,7 +4,7 @@ import { Button, IconButton, Switch } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { isImeComposing } from '../../ui/ime'
 import { SettingsSubdialog } from '../settings/SettingsSubdialog'
-import { useLeaveGuard, useUnsavedText } from '../shared/unsaved-text'
+import { UpdateDraftDialog, useLeaveGuard, useUpdateEditor } from '../shared/unsaved-text'
 import { ActionButton, isRepeatedClick, usePending } from './ActionButton'
 import { AiMenu, Bird, FrequencyMenu, SettingRow, SiteRows, TimeStepper } from './BotParts'
 import { canChangeFolder, formatFileSize, limits, resolveHeaderActions, resolvePose, resolvePresetSchedule, resolveTone } from './bot-state'
@@ -21,22 +21,29 @@ interface MemoryEditorProps {
 function MemoryEditor({ initial, pending, unconfirmed, onSave, onCancel }: MemoryEditorProps) {
   const [text, setText] = useState(initial)
   const leave = useLeaveGuard()
-  useUnsavedText('Bot 的记忆', text.trim() !== '' && text.trim() !== initial, unconfirmed ? 'unconfirmed' : pending)
+  const editor = useUpdateEditor('Bot 的记忆', text.trim() !== '' && text.trim() !== initial, unconfirmed ? 'unconfirmed' : pending)
   function submit(event: FormEvent) {
     event.preventDefault()
     if (pending) return
     if (!unconfirmed && (text.trim() === '' || text.trim() === initial)) onCancel()
     else onSave(text.trim())
   }
-  return (
+  const form = (
     <form className="bots-memory-editor" onSubmit={submit} onKeyDown={(event) => {
-      if (event.key !== 'Escape' || isImeComposing(event.nativeEvent)) return
+      if (editor || event.key !== 'Escape' || isImeComposing(event.nativeEvent)) return
       event.stopPropagation()
       if (!pending) leave(onCancel)
     }}>
-      <input autoFocus readOnly={pending || unconfirmed} autoComplete="off" maxLength={limits.maxMemoryLength} aria-label={initial ? '编辑记忆' : '添加记忆'} placeholder="例如：标题保持简短" value={text} onChange={(event) => setText(event.target.value)} />
+      <input autoFocus data-autofocus={editor ? true : undefined} readOnly={pending || unconfirmed} autoComplete="off" maxLength={limits.maxMemoryLength} aria-label={initial ? '编辑记忆' : '添加记忆'} placeholder="例如：标题保持简短" value={text} onChange={(event) => setText(event.target.value)} />
       <Button type="submit" variant="quiet" disabled={pending}>{unconfirmed ? '重新核对' : '保存'}</Button>
     </form>
+  )
+  if (!editor) return form
+  return (
+    <UpdateDraftDialog editor={editor} label="Bot 的记忆">
+      <div className="bots-card bots-memories">{form}</div>
+      {unconfirmed && <p role="status">还不能确认是否已保存。请重新核对，不会重复添加。</p>}
+    </UpdateDraftDialog>
   )
 }
 
