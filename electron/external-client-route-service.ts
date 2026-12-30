@@ -18,6 +18,7 @@ import { inspectClaudeDesktopStoreVirtualization } from './claude-desktop-manife
 import { resolveClaudeDesktopPaths } from './claude-desktop-paths'
 import { assertClaudeDesktopUnmanaged } from './claude-desktop-policy'
 import { resolveClaudeDesktopModels } from './claude-desktop-models'
+import { isCliModelName, isNonInteractiveCliModel, resolveDefaultCliModel } from './cli-model-defaults'
 import { planClaudeDesktopModelCheck, readClaudeDesktopModelRecord, writeClaudeDesktopModelRecord } from './claude-desktop-model-check'
 import { trustedCommandEnvironment } from './command-runner'
 import { buildGatewayMessagesProbe, runConnectionProbe } from './connection-check'
@@ -651,7 +652,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     const described = status?.installed && (!status.running || tool === 'workbuddy') && !status.detectionError ? await describeExternalClient(status) : null
     if (!described?.pristine) throw new Error(`${externalClientNames[tool]} 已有配置或正在运行，本次未自动连接`)
   }
-  /** 1.0 明确选了换成当前账号。保留每个型号，只查新账号的型号清单，不发对话测试。 */
+  /** 1.0 明确选了换成当前账号。只查新账号的型号清单，不发对话测试。 */
   async function switchConfirmedExternalAccount(
     tool: ExternalToolId, model: string, apiKey: string, keySource: ExternalClientKeySource | undefined,
     attempt: ExternalRouteAttempt, assertCurrent: () => void,
@@ -670,12 +671,22 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     if (!found || found.apiKey === apiKey || (found.model !== null && found.model !== model)) throw changed()
     const nextBaseUrl = tool === 'claudeDesktop' ? site.providerBaseUrls.claude : site.providerBaseUrls.codex
     const change = { baseUrl: found.baseUrl, from: found.apiKey, to: apiKey, nextBaseUrl, model: found.model }
-    const verify = async (models: readonly string[]) => {
+    let savedModel = model
+    const verify = async (models: readonly string[], reserved?: ReadonlySet<string>) => {
       assertCurrent()
       const offered = await fetchAvailableModels(apiKey, { bypassCache: true, site })
       assertCurrent()
-      if (!offered.includes(model) || models.some((name) => !offered.includes(name))) {
-        throw new Error(`当前账号不支持 ${externalClientNames[tool]} 正在使用的部分型号，已保留原配置，请检查型号后重试。`)
+      const unavailable = new Set(models.filter(name => !offered.includes(name)))
+      // 只替换确认为旧账号写入、现在不能用的默认型号。不抢占客户自己添加的同名条目。
+      if (found.model && unavailable.has(found.model)) {
+        const claude = tool === 'claudeDesktop'
+        const choices = offered.filter(name => isCliModelName(name) && !isNonInteractiveCliModel(name)
+          && !reserved?.has(name) && (!claude || /claude/i.test(name)))
+        const replacement = resolveDefaultCliModel(claude ? 'claude' : 'codex', choices)
+        if (!replacement) throw new Error('当前账号没有适用于这个工具的可用型号，已保留原配置。')
+        savedModel = replacement
+      } else if (!offered.includes(model) || unavailable.size) {
+        throw new Error(`当前账号不支持 ${externalClientNames[tool]} 正在使用的部分型号，已保留原配置。`)
       }
       const latest = await externalClientRuntime.scanOne(tool, { requireKnownInstallation: true })
       if (!latest.installed || latest.detectionError || latest.tool !== tool || latest.path !== status.path
@@ -683,6 +694,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       const matches = await externalOwnership.readOtherAccountMatcher(owner)
       if (!matches?.(tool, change.baseUrl, change.from)) throw changed()
       assertCurrent()
+      return savedModel === model ? null : { model: savedModel, unavailable }
     }
     let saved: { path: string; files: string[]; backups: string[] }
     if (tool === 'claudeDesktop') {
@@ -700,7 +712,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       throw new Error(`${externalClientNames[tool]} 的配置已更改，但未能记录账号归属，请重新检测。`)
     }
     assertCurrent()
-    return { tool, model, path: saved.path, files: saved.files, backups: saved.backups, outcome: 'configured',
+    return { tool, model: savedModel, path: saved.path, files: saved.files, backups: saved.backups, outcome: 'configured',
       message: '已切换到当前账号，原配置已备份。', restartRequired: tool === 'claudeDesktop', connectionVerified: false, connection: null }
   }
 

@@ -7,11 +7,11 @@ import { configRepairAttention, configRepairIssue } from '../account-tool-setup-
 import type { QueuedAccountWork } from '../account-work-gate'
 import { raceAbort } from '../bounded-response'
 import type { ActiveProviderId } from '../catalog'
-import { isNonInteractiveCliModel, resolveDefaultCliModel } from '../cli-model-defaults'
+import { isCliModelName, isNonInteractiveCliModel, resolveDefaultCliModel } from '../cli-model-defaults'
 import { noteToolConfigWrite } from '../config-read-cache'
 import { configWriteBlockerIn } from '../config-write-blocker'
 import type { DiskSpaceReading } from '../disk-space'
-import type { ActiveExternalToolId, ExternalClientSourceSwitchResult, ExternalClientStatus } from '../external-client-contract'
+import { externalClientProcessIds, type ActiveExternalToolId, type ExternalClientConfigResult, type ExternalClientSourceSwitchResult, type ExternalClientStatus } from '../external-client-contract'
 import { resolveInstallDiskShortage } from '../first-run/install-failure'
 import type { HarnessRuntimeService } from '../harness-runtime-service'
 import { InstallCancelledError, isInstallCancelledError, onInstallReady, type InstallCancellationOutcome } from '../install-cancellation'
@@ -242,7 +242,12 @@ interface LaunchSuccess {
   warning?: true
 }
 
-type ChangeResult = Pick<AccountSourceSwitchResult, 'message' | 'runningTools'> & { target?: AccountSourceTarget; verified?: boolean }
+type ChangeResult = Pick<AccountSourceSwitchResult, 'message' | 'runningTools'> & {
+  target?: AccountSourceTarget
+  verified?: boolean
+  restartRequired?: boolean
+  modelNotice?: string
+}
 
 function sourceMessage(provider: ActiveProviderId, target: AccountSourceTarget, result: AccountSourceSwitchResult): ChangeResult {
   // 经典版把两段放在一起。只拆掉同一份检测结果生成的完整后缀，官方登录指引照留。
@@ -267,6 +272,16 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   /** 到期以后客户选了「直接打开」的，这次登录里不再问。 */
   const keptExpiredKeys = new Set<ActiveProviderId>()
   const needsRestart = new Set<AgentToolId>()
+  let pendingClaudeProcesses: readonly number[] | undefined
+
+  function checkClaudeRestart(status: ExternalClientStatus) {
+    if (!needsRestart.has('claude-desktop') || status.tool !== 'claudeDesktop' || status.cachedAt || status.detectionError || !status.installed) return
+    const current = status[externalClientProcessIds]
+    // 进程只换了一部分、没读全，或根本不知道写完时开着哪些，都不能认定已经完全退出过。
+    if (status.running && (!pendingClaudeProcesses?.length || !current?.length || current.some(id => pendingClaudeProcesses?.includes(id)))) return
+    needsRestart.delete('claude-desktop')
+    pendingClaudeProcesses = undefined
+  }
   const connectAfterLogin = new Set<ExternalClientStatus['tool']>()
   const connectAttempts = new Set<string>()
   let facts: AgentToolFacts = { officialProviders: [] }
@@ -388,12 +403,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       }
       facts = { ...facts, ...loaded, officialProviders: deps.system.officialProviders() }
       // 看到它已经退出了，下次打开用的就是新设置，不再提醒重开。平常那次盘点几分钟内是复用的，开没开着不算数。
-      for (const { tool } of (force && loaded.externals?.filter(({ running }) => !running)) || []) {
-        for (const id of needsRestart) {
-          const { target } = agentTools[id]
-          if (target.kind === 'external' && target.tool === tool) needsRestart.delete(id)
-        }
-      }
+      if (force && loaded.externals) loaded.externals.forEach(checkClaudeRestart)
       for (const id of AGENT_TOOL_IDS) {
         const { kind } = detectedStatus(id, facts)
         const { target } = agentTools[id]
@@ -697,6 +707,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   function connectPorts(onlyIfAnotherAccount = false) {
     const run = deps.operations.run
     return {
+      onlyIfAnotherAccount,
       readConfig: () => run('config:get', [], silent) as Promise<AppConfigSummary>,
       listKeys: (page: number) => run('account:list-keys', [{ page, pageSize: 100 }], silent) as Promise<AccountKeysPage>,
       usableGroups: async () => ((await run('account:list-groups', [], silent)) as { name: string }[]).map(({ name }) => name),
@@ -705,7 +716,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         ? run('models:list-configured', [credential.provider], silent)
         : run('account:list-key-models', [credential.keyId], silent)) as Promise<string[]>,
       configure: (tool: ExternalClientStatus['tool'], input: object) =>
-        run('config:configure-external-tool', onlyIfAnotherAccount ? [tool, input, true] : [tool, input], silent),
+        run('config:configure-external-tool', onlyIfAnotherAccount ? [tool, input, true] : [tool, input], silent) as Promise<ExternalClientConfigResult>,
     }
   }
 
@@ -822,7 +833,15 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       const account = guard ?? deps.captureAccount()
       if (!account?.isCurrent()) throw new Error('账号已变化，请重试。')
       const outcome = await connectExternalClient(target.tool, connectPorts(!!guard), account.isCurrent, false, guard ? previous?.model : undefined)
-      if (guard && outcome === 'no-model') throw new Error('当前账号不支持这个工具正在使用的型号，请检查型号后重试。')
+      if (typeof outcome === 'object') {
+        const model = outcome.model
+        const modelNotice = model && model !== previous?.model
+          ? isCliModelName(model) && redactSecretPatterns(model) === model
+            ? `原型号不可用，已换为 ${model}。`
+            : '原型号不可用，已换为当前账号可用的型号。'
+          : undefined
+        return { message: modelNotice ? '已换成当前账号。' + modelNotice : message, modelNotice, restartRequired: outcome.restartRequired }
+      }
       if (outcome !== 'connected') throw new Error(outcome === 'stale' ? '账号已变化，请重试。' : '当前账号没有适用于该工具的模型，请联系客服。')
     }
     return { message }
@@ -846,16 +865,19 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     if (!account.isCurrent()) return
     // 以写完以后现看的为准：选来源、核对型号的这段时间里，客户可能刚打开或刚关掉它。看不出来就当开着。
     const { target } = agentTools[id]
-    const running = target.kind === 'external' && await deps.inspectExternalClient(target.tool).then((status) => status.running, () => true)
-    if (!account.isCurrent()) return
-    if (running) {
-      needsRestart.add(id)
-      hint = quitToApply(id)
+    if (target.kind === 'external' && target.tool === 'claudeDesktop') {
+      const status = result.restartRequired === false ? undefined : await deps.inspectExternalClient(target.tool).catch(() => undefined)
+      if (!account.isCurrent()) return
+      pendingClaudeProcesses = status?.[externalClientProcessIds]
+      if (result.restartRequired !== false && (!status || status.detectionError || status.running)) {
+        needsRestart.add(id)
+        hint = quitToApply(id)
+      } else needsRestart.delete(id)
       publish()
-    } else if (target.kind === 'external') needsRestart.delete(id)
+    }
     if (verifyAccount && currentSource(id, facts) !== 'account') throw new Error(unverifiedSourceMessage)
     const unverified = result.verified === false ? customerSentence(result.message, '已换成当前账号，但未能确认可用') : undefined
-    return { message: customerSentence(result.message, '已切换'), hint, unverified }
+    return { message: customerSentence(result.message, '已切换'), hint, unverified, modelNotice: result.modelNotice }
   }
 
   /** 改配置的活一个工具一次只做一件；Codex 两端共用一份配置，算同一个。 */
@@ -1040,8 +1062,10 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       return '。未能确认账号来源，请在「…」（管理）中核对'
     }
     if (!usesAnotherAccount(id, current)) {
-      if (needsRestart.has(id) && current.externals?.[0]?.running) {
-        throw new Error(quitToApply(id))
+      if (needsRestart.has(id) && current.externals?.[0]) {
+        checkClaudeRestart(current.externals[0])
+        if (needsRestart.has(id)) throw new Error(quitToApply(id))
+        publishChange()
       }
       return mayUseAnotherAccount(id, current) ? '。该工具可能未使用当前账号，请在「…」（管理）中确认「账号来源」' : ''
     }
@@ -1062,17 +1086,18 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       }
       return ''
     }
-    let unverified: string | undefined
+    let notice: string | undefined
     try {
-      unverified = (await applyChange(id, account, active => changeSource(id, 'account', active), true))?.unverified
+      const changed = await applyChange(id, account, active => changeSource(id, 'account', active), true)
+      notice = changed?.modelNotice ?? changed?.unverified
       assertCurrent()
     } catch (error) {
       if (account.isCurrent()) await refresh(partsFor(id))
       throw new Error(describeChangeFailure(error, '未能换成当前账号，请重新检测。'))
     }
-    if (agentTools[id].target.kind === 'external' && needsRestart.has(id)) throw new Error(quitToApply(id))
+    if (agentTools[id].target.kind === 'external' && needsRestart.has(id)) throw new Error((notice ?? '') + quitToApply(id))
     // 换好了、也打开了，但自检说现在还用不了，跟单点「换成当前账号」说一样的话。
-    return unverified ? '。' + unverified.replace(/。$/, '') : ''
+    return notice ? '。' + notice.replace(/。$/, '') : ''
   }
 
   /** 只有核实过是默认工作区才沿用原来的打开方式。排队、弹框以后要重新核对，目录变了不能替客户换一个。 */
@@ -1498,6 +1523,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       deps.installs?.clearFailure('deepseek-desktop')
       facts = { ...facts, externals: undefined, antigravity: undefined, config: undefined }
       needsRestart.clear()
+      pendingClaudeProcesses = undefined
       keptExpiredKeys.clear()
       connectAfterLogin.add('claudeDesktop')
     },
