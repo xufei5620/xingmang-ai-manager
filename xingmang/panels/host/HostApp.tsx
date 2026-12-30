@@ -49,7 +49,7 @@ import { restartComputer, useFirstRunHome } from './first-run/use-first-run'
 import { useInstallAccount } from './first-run/use-install-account'
 import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState, type MountHostSessionOptions } from './host-state'
 import { countWaiting } from './messages/count-waiting'
-import { useLatestRequest } from './latest-request'
+import { createLatestRequest, useLatestRequest } from './latest-request'
 import { MessagesPopover } from './messages/MessagesPopover'
 import { openMessageTarget, useMessages, useRequestedMessages } from './messages/use-messages'
 import { diagnosisRequest, resolveMenuRequest, settingsRequest } from './page-request'
@@ -159,7 +159,14 @@ export function HostApp(props: HostAppProps) {
   const [hostState, setHostState] = useState<HostUiState>(() => (
     props.initialState ?? createInitialHostState(typeof window === 'undefined' ? '' : window.location.search)
   ))
-  const { toast, show: showToast, dismiss: dismissToast } = useToast()
+  const { toast, show, dismiss: dismissToast, clear: clearToasts } = useToast()
+  // 窗口和对话订阅贯穿整个运行期，对话自己跟着 signIn 换人。页面拿到的回调只管这一次登录的人。
+  const notifyWindow = useCallback((text: string) => show({ text }), [show])
+  const [ownerLifetime] = useState(createLatestRequest)
+  const [currentOwner, setCurrentOwner] = useState(ownerLifetime.capture)
+  const showToast = useCallback((message: ToastMessage) => {
+    if (currentOwner()) show(message)
+  }, [currentOwner, show])
   const notify = useCallback((text: string) => showToast({ text }), [showToast])
   const [hero, setHero] = useState<HeroPreferences>(defaultHostHeroPreferences)
   const [readyDomains, setReadyDomains] = useState<readonly string[]>(props.initialReadyDomains ?? [])
@@ -197,8 +204,8 @@ export function HostApp(props: HostAppProps) {
     chat: activeBridge.chat,
     createId: () => crypto.randomUUID(),
     now: () => new Date(),
-    notify,
-  }), [activeBridge, notify])
+    notify: notifyWindow,
+  }), [activeBridge, notifyWindow])
   const chatState = useSyncExternalStore(chat?.subscribe ?? noSubscription, chat?.getState ?? readEmptyChat, chat?.getState ?? readEmptyChat)
   const runningTaskCount = countRunningConversations(chatState)
 
@@ -293,6 +300,12 @@ export function HostApp(props: HostAppProps) {
     const mounted = mountHostSession(activeBridge, {
       updateState: setHostState,
       chat,
+      onOwnerChange: () => {
+        const current = ownerLifetime.begin()
+        setCurrentOwner(() => current)
+        setHero(defaultHostHeroPreferences)
+        clearToasts()
+      },
       // 找回密码时，登录可能已经恢复，设置新密码却没成功，表单不会回调 onSignedIn。
       onAuthenticated: () => {
         setLeftRelogin(null)
@@ -300,14 +313,14 @@ export function HostApp(props: HostAppProps) {
       },
       onPageRequested: (...args) => requestPage.current(...args),
       onScaleRequested: (shortcut) => requestScale.current(shortcut),
-      onNotificationAccountMismatch: () => notify('这是另一个账号的消息'),
+      onNotificationAccountMismatch: () => notifyWindow('这是另一个账号的消息'),
     })
     session.current = mounted
     return () => {
       session.current = null
       mounted.dispose()
     }
-  }, [activeBridge, chat, notify, requestScale])
+  }, [activeBridge, chat, clearToasts, notifyWindow, ownerLifetime, requestScale])
 
   useEffect(() => {
     if (!activeBridge) return undefined
@@ -315,13 +328,13 @@ export function HostApp(props: HostAppProps) {
     void activeBridge.domains.list()
       .then((result) => {
         if (!current) return
-        if (!result.ok) return notify(`部分功能暂时打不开，${unavailableAdvice}`)
+        if (!result.ok) return notifyWindow(`部分功能暂时打不开，${unavailableAdvice}`)
         setReadyDomains(result.data.ready)
         setFailedDomains(result.data.failed)
       })
-      .catch(() => { if (current) notify(`部分功能暂时打不开，${unavailableAdvice}`) })
+      .catch(() => { if (current) notifyWindow(`部分功能暂时打不开，${unavailableAdvice}`) })
     return () => { current = false }
-  }, [activeBridge, notify])
+  }, [activeBridge, notifyWindow])
 
   const onSignedIn = useCallback((snapshot: AccountSessionSnapshot) => {
     session.current?.applySession(snapshot)
@@ -997,7 +1010,9 @@ export function HostApp(props: HostAppProps) {
         teamworkStarter={starter ?? undefined}
         dark={hostState.theme === 'dark'}
         hero={hero}
-        onHeroChange={(change) => setHero((current) => ({ ...current, ...change }))}
+        onHeroChange={(change) => {
+          if (currentOwner()) setHero((current) => ({ ...current, ...change }))
+        }}
         onOpenConversation={openConversation}
         onOpenPending={() => openConversation(pendingMessageId)}
         onOpenTeamwork={openTeamwork}

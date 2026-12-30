@@ -111,6 +111,22 @@ describe('host session', () => {
     expect(chat.disconnect).toHaveBeenCalledOnce()
   })
 
+  it('resets personal UI on every owner change even before the next render, but not on renewal', async () => {
+    const fake = createFakeBridge()
+    const onOwnerChange = vi.fn()
+    const session = mountHostSession(fake.bridge, { updateState: () => undefined, onOwnerChange })
+    await settle()
+    expect(onOwnerChange).toHaveBeenCalledOnce()
+    fake.emit.account({ type: 'session-expired', sessionRevision: 2, notice: expiredNotice })
+    session.applySession(createFakeSession({ revision: 3 }))
+    expect(onOwnerChange).toHaveBeenCalledOnce()
+    session.applySession(createFakeSession({ revision: 4, lease: { userId: 7, siteId: 'api', sessionRevision: 4 } }))
+    fake.emit.account({ type: 'account-scope-reset', sessionRevision: 5, lease: null })
+    session.applySession(createFakeSession({ revision: 6 }))
+    expect(onOwnerChange).toHaveBeenCalledTimes(4)
+    session.dispose()
+  })
+
   it('renews work left by a page only for the same owner, including the site, and ends it on disposal', async () => {
     const fake = createFakeBridge()
     const forSession = vi.spyOn(fake.bridge.domains, 'forSession')

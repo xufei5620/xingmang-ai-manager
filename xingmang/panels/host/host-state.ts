@@ -208,6 +208,8 @@ export interface HostSessionFollower {
 export interface MountHostSessionOptions {
   readonly updateState: (updater: (current: HostUiState) => HostUiState) => void
   readonly chat?: HostSessionFollower
+  /** 退出、换人时立即收回上一人的界面回调。两次切换可能在同一帧里完成。 */
+  readonly onOwnerChange?: () => void
   /** 从未登录、恢复中或过期转为已登录。会话通知和表单回执可能先后报同一次登录。 */
   readonly onAuthenticated?: () => void
   /** 托盘、系统通知点了要打开某一页。需要确认离开的，等真的打开才调用第二个参数。 */
@@ -275,6 +277,7 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
     // 过期时人没变，内容留着；真退出、换了人才清。
     const owner = ownerOf(state)
     if (owner !== ownerOf(before)) {
+      options.onOwnerChange?.()
       endAccountWork()
       if (owner !== null && options.chat) {
         work = { owner: new AbortController(), renew: new Set() }

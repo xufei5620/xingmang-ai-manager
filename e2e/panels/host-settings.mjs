@@ -2438,6 +2438,39 @@ export default function register({ check, open, visit }) {
     assert.equal(await settings(page).getByText('素材文件夹').count(), 0)
   })
 
+  check('account changes clear the current toast and reject a late response from the old account', async (page) => {
+    await openHost(page)
+    await page.evaluate(() => {
+      const failed = (customerMessage) => ({ ok: false, error: { code: 'UNAVAILABLE', customerMessage } })
+      window.xingmangUi.window.setThemeChoice = async ({ choice }) => {
+        if (choice === 'dark') return failed('第一次外观未保存')
+        return new Promise((resolve) => { window.finishTheme = () => resolve(failed('第二次外观未保存')) })
+      }
+    })
+    await openAccountMenu(page)
+    await page.getByRole('radio', { name: '深色' }).click()
+    const toast = page.locator('.xm-toast')
+    await toast.getByText('第一次外观未保存').waitFor()
+    await page.getByRole('radio', { name: '浅色' }).click()
+    await page.evaluate(async () => {
+      const { data } = await window.xingmangUi.account.getSession()
+      window.fakeHost.emit('account', { type: 'session-changed', sessionRevision: 2, session: {
+        ...data, sessionRevision: 2, account: { userId: 8, username: 'lin', displayName: '小林', group: null },
+      } })
+    })
+    await page.getByRole('button', { name: /小林/ }).first().waitFor()
+    const afterSwitch = await toast.allTextContents()
+    await page.evaluate(() => window.finishTheme())
+    await settle(page)
+    assert.deepEqual([afterSwitch, await toast.allTextContents()], [[], []])
+    await page.evaluate(() => {
+      window.xingmangUi.window.setThemeChoice = async () => ({ ok: false, error: { code: 'UNAVAILABLE', customerMessage: '新账号的提示' } })
+    })
+    await page.locator('.xm-account-row .account').click()
+    await page.getByRole('radio', { name: '深色' }).click()
+    await toast.getByText('新账号的提示').waitFor()
+  })
+
   check('a works folder toast closes the account menu before opening settings by mouse or keyboard', async (page) => {
     for (const byKeyboard of [false, true]) {
       await openHost(page, { domains: ['deviceData', 'settings', 'storage'], folder: { state: 'missing', displayLocation: null } })
