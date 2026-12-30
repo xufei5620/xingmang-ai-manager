@@ -111,6 +111,86 @@ describe('canvas service: models', () => {
 })
 
 describe('canvas service: editing and kits', () => {
+  it.each(['solov', 'solov-api'] as const)('allows a different edit after switching accounts and replacing the drive on %s', async (siteId) => {
+    const f = await canvasServiceFixture({ siteId })
+    const { service, host, desk, events } = f.open()
+    const source = dataOf(await service.importPictureBytes({ name: '杯子', bytes: await solidPng(40, 20) }))
+    const originalProject = await desk.standaloneProject(f.state.userId)
+    const reply = hold<Response>()
+    f.relay.mockImplementationOnce(() => reply.promise)
+    const first = {
+      assetId: source.assetId, modelId: 'gpt-image-2', count: 1, clientRequestId: randomUUID(),
+      recipe: { tool: 'background' as const, prompt: '换成蓝色' },
+    }
+    const old = dataOf(await service.editImage(first))
+    await f.seen(() => expect(f.relay).toHaveBeenCalledOnce())
+    await f.seen(() => expect(lastTurn(events).outputs[0].status).toBe('running'))
+    await fs.promises.rename(f.mediaRoot, path.join(f.base, '离线'))
+    reply.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
+    await f.idle(host)
+    expect(desk.countUnsavedResults()).toBe(1)
+    await f.switchAccount(8)
+    dataOf(await service.importPictureBytes({ name: '茶壶', bytes: await solidPng(5, 5) }))
+    expect(dataOf(await service.listTurns({ place: 'edit' }))).toEqual([])
+    const restore = desk.restore
+    const busy = vi.spyOn(desk, 'restore').mockImplementation((userId, key, request) => {
+      if (key.requestId === old.outputs[0].outputId) return Promise.reject(new Error('busy'))
+      return restore(userId, key, request)
+    })
+    await f.switchAccount(7)
+    await f.inbox.mediaRoots.replaceLost(f.state.userId, path.join(f.base, '新盘'))
+    const { assetId } = dataOf(await service.importPictureBytes({ name: '瓶子', bytes: await solidPng(30, 10) }))
+    const next = { ...first, assetId, clientRequestId: randomUUID(), recipe: { tool: 'background' as const, prompt: '换成红色' } }
+    const sent = dataOf(await service.editImage(next))
+    await f.idle(host)
+    expect(dataOf(await service.editImage(next))).toMatchObject({ turnId: sent.turnId, outputs: [{ status: 'done' }] })
+    expect(await service.editImage({ ...next, clientRequestId: old.turnId })).toMatchObject({
+      ok: false, error: { code: 'PREVIOUS_UNRESOLVED' },
+    })
+    const original = { turnId: old.turnId, outputId: old.outputs[0].outputId }
+    const missing = { ok: false, error: { code: 'NOT_FOUND', customerMessage: expect.stringContaining('用量明细') } }
+    expect(await service.checkOutput(original)).toMatchObject(missing)
+    expect(await service.editImage({ ...next, clientRequestId: randomUUID(), retryOutputId: original.outputId, startNew: true })).toMatchObject(missing)
+    expect((await desk.list(f.state.userId, originalProject)).requests).toEqual([])
+    busy.mockRestore()
+    expect(dataOf(await service.checkOutput(original))).toMatchObject({ turnId: old.turnId, outputs: [{ status: 'done' }] })
+    expect(desk.countUnsavedResults()).toBe(0)
+    expect(f.relay).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['solov', 'solov-api'] as const)('recovers each edit separately when only its sibling was registered on the new drive on %s', async (siteId) => {
+    const f = await canvasServiceFixture({ siteId })
+    const { service, host, desk } = f.open()
+    const { assetId } = dataOf(await service.importPictureBytes({ name: '杯子', bytes: await solidPng(40, 20) }))
+    const failed = vi.spyOn(results, 'stashGenerationResult').mockRejectedValue(Object.assign(new Error('full'), { code: 'ENOSPC' }))
+    const { turnId, outputs } = dataOf(await service.editImage({
+      assetId, modelId: 'gpt-image-2', count: 2, clientRequestId: randomUUID(), recipe: { tool: 'background', prompt: '换成蓝色' },
+    }))
+    await f.idle(host)
+    failed.mockRestore()
+    expect(desk.countUnsavedResults()).toBe(2)
+    await fs.promises.rename(f.mediaRoot, path.join(f.base, '离线'))
+    await f.inbox.mediaRoots.replaceLost(f.state.userId, path.join(f.base, '新盘'))
+    const restore = desk.restore
+    const busy = vi.spyOn(desk, 'restore').mockImplementation((userId, key, request) => {
+      if (key.requestId === outputs[0].outputId) return Promise.reject(new Error('busy'))
+      return restore(userId, key, request)
+    })
+    const [listed] = dataOf(await service.listTurns({ place: 'edit' }))
+    expect(listed.outputs[1]).toMatchObject({ outputId: outputs[1].outputId, status: 'unsaved' })
+    busy.mockRestore()
+    if (siteId === 'solov-api') {
+      const [reopened] = dataOf(await service.listTurns({ place: 'edit' }))
+      expect(reopened.outputs.map(({ status }) => status)).toEqual(['unsaved', 'unsaved'])
+    }
+    for (const [index, { outputId }] of outputs.entries()) {
+      const checked = dataOf(await service.checkOutput({ turnId, outputId }))
+      expect(checked.outputs[index]).toMatchObject({ outputId, status: 'done', assetId: expect.any(String) })
+    }
+    expect(desk.countUnsavedResults()).toBe(0)
+    expect(f.relay).toHaveBeenCalledTimes(2)
+  })
+
   it('does not let one unavailable edit hide another pending download on the new drive', async () => {
     const f = await canvasServiceFixture()
     const { service, host, desk } = f.open()

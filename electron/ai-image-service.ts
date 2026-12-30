@@ -58,7 +58,8 @@ export interface AiImageAssetWriter {
   prepareProject?(userId: number, projectId?: string): Promise<void>
   /** 发请求前试写一次保存位置；写不进就在扣费之前停下（见 AiAssetStore.assertWritable）。 */
   assertWritable?(userId: number, projectId?: string): Promise<void>
-  storeBase64(userId: number, value: string, metadata?: { revisedPrompt?: string; projectId?: string; prompt?: string }): Promise<GeneratedAiAsset>
+  /** 1.0 画布只在内嵌图校验不通过时返回 null，继续收同包其余图片。写入失败仍须抛错。 */
+  storeBase64(userId: number, value: string, metadata?: { revisedPrompt?: string; projectId?: string; prompt?: string }): Promise<GeneratedAiAsset | null>
   storeRemoteUrl(userId: number, url: string, metadata?: { revisedPrompt?: string; projectId?: string; prompt?: string }, downloadOptions?: AiRemoteDownloadOptions): Promise<GeneratedAiAsset>
   /** 1.0 由原单保留下载地址。同包其余图片仍要逐一接收，不能把没下完的算进成功列表。 */
   deferRemoteDownload?(url: string): void
@@ -507,6 +508,7 @@ export function createAiImageService(options: {
         // 再让总超时打断只会报成「服务端可能仍在生成」，而用户照着重试就又扣一次。
         clearTimeout(timeout)
         const results: GeneratedAiAsset[] = []
+        let hasDeferredDownload = false
         await reportStage('saving')
         function metadataFor(entry: (typeof entries)[number]): AiImageStoreMetadata | undefined {
           const metadata = {
@@ -522,13 +524,15 @@ export function createAiImageService(options: {
           if (signal.aborted) throw signal.reason
           const storedMetadata = metadataFor(entry)
           try {
-            results.push(entry.b64Json
+            const asset = entry.b64Json
               ? await options.assets.storeBase64(credential.userId, entry.b64Json, storedMetadata)
-              : await options.assets.storeRemoteUrl(credential.userId, entry.url!, storedMetadata))
+              : await options.assets.storeRemoteUrl(credential.userId, entry.url!, storedMetadata)
+            if (asset !== null) results.push(asset)
           } catch (error) {
             if (signal.aborted) throw signal.reason
             if (entry.url && !entry.b64Json && options.assets.deferRemoteDownload) {
               options.assets.deferRemoteDownload(entry.url)
+              hasDeferredDownload = true
               continue
             }
             if (!entry.b64Json && isAssetDownloadError(error)) {
@@ -550,6 +554,7 @@ export function createAiImageService(options: {
             throw paidImageStoreFailure(error)
           }
         }
+        if (!results.length && !hasDeferredDownload) throw ambiguousImageSubmission()
         return results
       } finally {
         clearTimeout(timeout)

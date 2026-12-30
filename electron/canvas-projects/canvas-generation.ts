@@ -435,27 +435,53 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
   }
 
   /** 只补登记，不取图。新盘上的同名轮次和未核实的旧备份都不能覆盖。画布不在这里补：新盘上没有那张画布。 */
-  async function regainHeld(account: CanvasAccount, place: CanvasTurnPlace, turns: readonly StoredTurn[], wanted?: string, beforeStart = false): Promise<boolean> {
+  async function regainHeld(
+    account: CanvasAccount, place: CanvasTurnPlace, turns: readonly StoredTurn[], wanted?: { turnId: string; outputId?: string },
+  ): Promise<boolean> {
     const { folder, desk, userId } = account
+    const byProject = new Map<string, Known>()
     let added = false
+    let unavailable: CanvasFailure | undefined
     for (const held of heldPictures.values()) {
       const { turn, request } = held
       // 已经写进原来那块盘暂存区的，内容不在手上，等那块盘接回来。
       if (!request || request.recovery === 'disk' || turn.place !== place || !isOwner(account, held)) continue
-      if ((wanted && turn.turnId !== wanted) || turns.some((item) => item.turnId === turn.turnId)) continue
+      // 新点击只查自己的编号，不能等无关的旧单补存。
+      if (wanted && (wanted.turnId !== turn.turnId || (wanted.outputId && wanted.outputId !== request.requestId))) continue
+      const listed = turns.find((item) => item.turnId === turn.turnId)
       try {
+        if (listed) {
+          // 同轮另一张图可能已补回轮次，但每一张都有自己的请求和扣费凭据。
+          const output = listed.outputs.find((item) => item.outputId === request.requestId)
+          if (listed.deskProjectId !== turn.deskProjectId || !output || output.operationId !== request.operationId || output.settled) continue
+          let facts = byProject.get(turn.deskProjectId)
+          if (!facts) {
+            facts = await known(account, turn.deskProjectId)
+            byProject.set(turn.deskProjectId, facts)
+          }
+          if (facts.requests.has(request.requestId)) continue
+        }
         const restored = await desk.restore(userId, { projectId: turn.deskProjectId, requestId: request.requestId }, request)
         folder.assertCurrent()
-        if (restored.operationId !== request.operationId) throw new CanvasFailure('DAMAGED', '没有核对上原来的改图记录，请接回原来的素材盘再试。')
-        await keepTurn(account, turn)
-        added = true
+        if (restored.operationId !== request.operationId) throw new CanvasFailure('DAMAGED', '没有核对上原来的记录，请接回原来的素材盘再试。')
+        if (!listed) {
+          await keepTurn(account, turn)
+          added = true
+        }
       } catch (error) {
         folder.assertCurrent()
-        // 看记录时这一项读不到不能挡住其他图。主动查询、发新请求前则要明确报告，不能当成没有发过。
-        if (wanted || beforeStart) throw error
+        // 一张暂时写不进去，其他张仍能补。原点击查不清时不能作为新单再发。
+        if (wanted && !listed) {
+          // 指定了原图却找不到它时，弹「再做一次」也无法核对原图，只会反复询问。
+          unavailable = error instanceof CanvasFailure ? error : new CanvasFailure(
+            wanted.outputId ? 'NOT_FOUND' : 'PREVIOUS_UNRESOLVED',
+            '没有核对上原来的记录。请接回原来的素材盘或查看用量明细，不要重复提交。',
+          )
+        }
         options.log?.('canvas.picture.regain-failed', error)
       }
     }
+    if (unavailable && !added) throw unavailable
     return added
   }
 
@@ -494,7 +520,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     const turns = await account.folder.read((root) => readTurns(root, turn.place, turn.projectId))
     const listed = turns.some(({ turnId }) => turnId === turn.turnId)
     if (!listed && before?.recovery === 'disk') return false
-    if (!listed && turn.place !== 'board') await regainHeld(account, turn.place, turns, turn.turnId)
+    if (!listed && turn.place !== 'board') await regainHeld(account, turn.place, turns, { turnId: turn.turnId })
     const { request, message } = await recoverPicture(account, turn, outputId)
     const settled = !heldPictures.has(outputId)
     if (!settled && (!request || request.assets.length === (before?.assets.length ?? 0))) return false
@@ -1008,7 +1034,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       const read = () => account.folder.read((root) => readHistory(root, place, projectId, click ? { beforeStart: account, click } : 'read'))
       const history = await read()
       const restored = (place === 'video' && await regain(account, history.turns))
-        || (place !== 'video' && place !== 'board' && await regainHeld(account, place, history.turns, undefined, click !== undefined))
+        || (place !== 'video' && place !== 'board' && await regainHeld(account, place, history.turns, click))
         || (place === 'board' && projectId && !history.incomplete && await restoreCopiedRetries(account, projectId, history.turns))
       const { turns, incomplete, beforeStops } = restored ? await read() : history
       const byProject = new Map<string, Known>()
@@ -1043,7 +1069,11 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     async findEarlier(
       account: CanvasAccount, place: CanvasTurnPlace, projectId: string | null, outputId: string,
     ): Promise<{ readonly operationId: string; readonly deskProjectId: string } | null> {
-      return account.folder.read(async (root) => earlierOutput(await readTurns(root, place, projectId), outputId))
+      const read = () => account.folder.read((root) => readTurns(root, place, projectId))
+      const turns = await read()
+      const held = place !== 'video' && place !== 'board' && heldPictures.get(outputId)
+      if (held && await regainHeld(account, place, turns, { turnId: held.turn.turnId, outputId })) return earlierOutput(await read(), outputId)
+      return earlierOutput(turns, outputId)
     },
 
     /** 画布另存了一张：原来那张的记录抄一份过去。扣费的事实不抄，`deskProjectId` 仍指着原来那份。 */
@@ -1062,14 +1092,15 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       })
     },
 
-    /** 界面只报轮次编号；在画布里的另外带着画布编号。 */
-    async findPlace(account: CanvasAccount, turnId: string, projectId: string | null): Promise<CanvasTurnPlace> {
+    /** 界面只报轮次编号；在画布里的另外带着画布编号。查一张时只补那一张，不能让同轮另一张的失败挡住它。 */
+    async findPlace(account: CanvasAccount, turnId: string, projectId: string | null, outputId?: string): Promise<CanvasTurnPlace> {
       if (projectId) return 'board'
       for (const place of ['image', 'edit', 'kit', 'video'] as const) {
         const turns = await account.folder.read((root) => readTurns(root, place, null))
-        if (turns.some((turn) => turn.turnId === turnId)) return place
         // 换了新盘，页面上还是原来那一轮：先补记进来再认，不能说没有它。
-        if (place === 'video' ? await regainVideo(account, turns, turnId) : await regainHeld(account, place, turns, turnId)) return place
+        if (place !== 'video' && await regainHeld(account, place, turns, { turnId, outputId })) return place
+        if (turns.some((turn) => turn.turnId === turnId)) return place
+        if (place === 'video' && await regainVideo(account, turns, turnId)) return place
       }
       throw new CanvasFailure('NOT_FOUND', '没有找到这一次生成。')
     },
