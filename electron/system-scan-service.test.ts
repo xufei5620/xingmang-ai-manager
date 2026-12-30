@@ -54,6 +54,27 @@ function traceFetch(body: string) {
 }
 
 describe('system scan service', () => {
+  it('binds an uninstall confirmation to one package location and version without publishing a path as an id', async () => {
+    let prefix = '/opt/a'
+    let packageVersion = '2.1.0'
+    const { service } = createService({
+      resolveCliInstallation: async () => {
+        const packageRoot = prefix + '/lib/node_modules/@openai/codex'
+        return { source: 'npm', packageRoot, installDirectory: packageRoot, npmPrefix: prefix, packageVersion, commandPath: prefix + '/bin/codex' }
+      },
+    })
+    async function target() { return (await service.inspectCliTool('codex')).status.uninstall }
+    const first = await target()
+    expect(first?.targetId).toMatch(/^[0-9a-f]{64}$/)
+    expect(first?.external).toBe(true)
+    expect((await target())?.targetId).toBe(first?.targetId)
+    prefix = '/opt/b'
+    expect((await target())?.targetId).not.toBe(first?.targetId)
+    prefix = '/opt/a'
+    packageVersion = '2.1.1'
+    expect((await target())?.targetId).not.toBe(first?.targetId)
+  })
+
   it.runIf(process.platform === 'win32')('uses the bundled npm prefix for both Windows package probes and the install target', async () => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-npm-root-')))
     temporaryDirectories.push(root)

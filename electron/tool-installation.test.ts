@@ -191,7 +191,7 @@ describe('CLI installation resolution', () => {
       available: true,
       delegated: true,
       reason: '当前为用户级或非托管 npm 安装，将以普通用户权限打开窗口执行卸载',
-      manualCommand: 'npm.cmd uninstall -g @openai/codex',
+      manualCommand: "npm.cmd uninstall -g '--prefix=C:\\Users\\tester\\AppData\\Roaming\\npm' --ignore-scripts --no-audit --no-fund @openai/codex",
     })
 
     expect(cliUninstallCapability('codex', {
@@ -217,7 +217,28 @@ describe('CLI installation resolution', () => {
     expect(cliUninstallCapability('codex', installation, {
       managedNpmPrefix: '/Users/tester/Library/Application Support/XingMang/npm',
       platform: 'darwin',
-    }).manualCommand).toBe('npm uninstall -g @openai/codex')
+    }).manualCommand).toBe("npm uninstall -g '--prefix=/Users/tester/.npm-global' --ignore-scripts --no-audit --no-fund @openai/codex")
+  })
+
+  it('limits even the PowerShell fallback to the selected prefix and refuses ambiguous npm targets', () => {
+    const prefix = "D:\\用户\\O’Brien\\工具 目录"
+    const packageRoot = path.win32.join(prefix, 'node_modules', '@openai', 'codex')
+    const installation = {
+      commandPath: path.win32.join(prefix, 'codex.cmd'),
+      installDirectory: packageRoot, packageRoot, npmPrefix: prefix, source: 'npm' as const,
+    }
+    const options = { platform: 'win32' as const, windowsExecutionMode: 'trusted-only' as const }
+    expect(cliUninstallCapability('codex', installation, options)).toMatchObject({
+      available: true, delegated: true,
+      manualCommand: "npm.cmd uninstall -g '--prefix=D:\\用户\\O’’Brien\\工具 目录' --ignore-scripts --no-audit --no-fund @openai/codex",
+    })
+    for (const changed of [
+      { npmPrefix: 'C:\\other' }, { npmPrefix: null }, { packageRoot: null },
+      { packageRoot: path.win32.join(prefix, 'node_modules', '@anthropic-ai', 'claude-code') },
+    ]) {
+      expect(cliUninstallCapability('codex', { ...installation, ...changed }, options))
+        .toMatchObject({ available: false, manualCommand: null })
+    }
   })
 
   it('allows uninstalling a user-level npm install when the app is not elevated', () => {

@@ -319,7 +319,7 @@ function describeTool(
 }
 
 function toolSnapshot(id: AgentToolId, facts: AgentToolFacts, options: AgentToolViewOptions): AgentToolSnapshot {
-  const { sources } = agentTools[id]
+  const { sources, target } = agentTools[id]
   const detected = detectedStatus(id, facts)
   const operation = options.operations.get(id)
   const preparing = detected.kind === 'not-installed' ? options.preparing?.get(id) : undefined
@@ -327,6 +327,7 @@ function toolSnapshot(id: AgentToolId, facts: AgentToolFacts, options: AgentTool
   const installed = status.kind === 'installed'
   const directory = installed ? installDirectory(id, facts) : null
   const locationLabel = directory ? describeLocation(directory, options.homeDirectory, options.platform) : null
+  const uninstall = installed && target.kind === 'cli' ? facts.system?.clis[target.provider]?.uninstall : undefined
   const provider = configProvider(id)
   const source = installed ? currentSource(id, facts) : null
   const configIssue = installed && provider ? configRepairIssue(facts.config?.providers[provider]) : undefined
@@ -345,6 +346,8 @@ function toolSnapshot(id: AgentToolId, facts: AgentToolFacts, options: AgentTool
     canOpenLocation: locationLabel !== null,
     canReinstall: installed && canReinstall(id, facts),
     canUninstall: installed && canUninstall(id, facts),
+    ...(uninstall?.available && uninstall.targetId ? { uninstallTargetId: uninstall.targetId } : {}),
+    ...(uninstall?.available && uninstall.external !== undefined ? { uninstallExternal: uninstall.external } : {}),
   }
 }
 

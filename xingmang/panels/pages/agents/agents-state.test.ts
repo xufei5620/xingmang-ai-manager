@@ -1,8 +1,20 @@
 import { describe, expect, it } from 'vitest'
 import { agentMoreTools, agentTools, withStatus } from '../../fixtures/agents'
-import { announceProgress, describeProgress, describeStatus, filterMoreTools, filterTools, installStepsFor, missingToolIds, requiresManualInstall, spaceAfter } from './agents-state'
+import { announceProgress, describeProgress, describeStatus, filterMoreTools, filterTools, installStepsFor, missingToolIds, requiresManualInstall, sameUninstallTarget, spaceAfter } from './agents-state'
 
 describe('agents state', () => {
+  it('never transfers uninstall consent to another installation or a changed origin', () => {
+    const selected = { ...agentTools[1], uninstallTargetId: 'a'.repeat(64), uninstallExternal: true }
+    expect(sameUninstallTarget(selected, { ...selected, modelId: 'other' })).toBe(true)
+    expect(sameUninstallTarget(agentTools[1], { ...agentTools[1] })).toBe(true)
+    for (const change of [
+      { id: 'claude' }, { uninstallTargetId: 'b'.repeat(64) }, { uninstallTargetId: undefined }, { uninstallExternal: false },
+      { locationLabel: 'D:\\other' }, { canUninstall: false }, { status: { kind: 'checking' } as const },
+    ]) {
+      expect(sameUninstallTarget(selected, { ...selected, ...change })).toBe(false)
+    }
+  })
+
   it('names the pending cancellation and real Claude Desktop fallback progress', () => {
     expect(describeProgress({ kind: 'running', step: 'cancelling', percent: null })).toBe('已取消，正在等待系统安装结束')
     expect(describeProgress({ kind: 'running', step: 'official-download', percent: 42 })).toBe('正在从官网下载 42%')

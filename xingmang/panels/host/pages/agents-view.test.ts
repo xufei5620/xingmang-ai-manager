@@ -6,6 +6,15 @@ import { describeInstall, readInstallView } from '../../pages/first-run/install-
 import { agentLooks, blankSnapshot, findAgentToolId, isAgentToolId, toAgentStatus, toAgentTools } from './agents-view'
 
 describe('agents page view', () => {
+  it('keeps the selected CLI installation and its origin together on the agent card', () => {
+    const base = blankSnapshot('checking')
+    const selected = { uninstallTargetId: 'ab'.repeat(32), uninstallExternal: true, locationLabel: '用户文件夹\\npm', canUninstall: true }
+    const [tool] = toAgentTools({
+      ...base, tools: [{ ...base.tools[0], id: 'codex', status: { kind: 'installed', version: null, updateVersion: null }, ...selected }],
+    }, {}, 'windows')
+    expect(tool).toMatchObject(selected)
+  })
+
   it.each([
     ['topup', '余额不足', '去充值'], ['sign-in', '请先登录', '去登录'],
   ] as const)('uses the %s action for an account refusal on the tools page', (actionHint, title, retryLabel) => {

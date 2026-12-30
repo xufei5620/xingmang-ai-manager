@@ -301,6 +301,8 @@ export interface SystemScanOptions {
 
 /** 卸载命令行工具的附加要求；缺省 = 只卸载（旧行为）。 */
 export interface CliUninstallOptions {
+  /** 确认框打开时那一份的标识。只供比对，不接收界面提供的路径。 */
+  targetId?: string
   /**
    * 这次卸载是「改用星芒安装」的前一半，卸完渲染层马上用 npm 装回来（第三十一批 B）。
    * 先按安装那一道门槛看盘：装不下就一个文件都不动，免得客户卸完落得一份都没有。
@@ -349,7 +351,14 @@ export interface CliLaunchResult {
   rememberedWorkspaceChosenAt?: number
 }
 
-export type ToolUninstallResult =
+export interface CliUninstallDetails {
+  /** 只给界面显示，不能拿这些字去卸下一份。 */
+  removedDirectory?: string
+  remainingDirectory?: string
+  remainingUnknown?: boolean
+}
+
+export type ToolUninstallResult = CliUninstallDetails & (
   | {
       /** delegated：已交给以登录用户身份运行的窗口执行，结果需用户完成后刷新确认。 */
       outcome: 'uninstalled' | 'not-installed' | 'delegated'
@@ -379,6 +388,7 @@ export type ToolUninstallResult =
         cleanUpAvailable?: boolean
       }
     }
+)
 
 /** 「一键清理」之后还剩几个文件（已知48）；0 = 删干净了。 */
 export interface CliLeftoverCleanupResult {

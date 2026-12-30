@@ -825,8 +825,8 @@ function RuntimeApp({ native, accelerationPreview = false, workbenchHostMode }: 
     {/* 气泡、状态栏、侧栏的「重启并安装」在原地弹确认框，不先跳到版本更新页（11-10）。 */}
     {installConfirmOpen && <UpdateInstallConfirm api={native} update={update} open onClose={closeInstallConfirm} />}
     {/* 点「取消」或关掉框都是不换：install 收到 false，什么都不动。 */}
-    {managedSwitch && <Confirm {...managedSwitchConfirmation(managedSwitch.version)} testId="managed-switch-confirm" onOk={() => managedSwitch.answer(true)} onClose={() => managedSwitch.answer(false)} />}
-    {confirmation && <Confirm title={confirmation.title} body={confirmation.body} danger={confirmation.danger} okLabel={confirmation.label} cancelLabel={confirmation.cancelLabel} loading={confirmBusy} onClose={() => setConfirmation(null)} onOk={() => runConfirmed(confirmation)} />}
+    {managedSwitch && <Confirm key={managedSwitch.target?.targetId} {...managedSwitchConfirmation(managedSwitch.version, managedSwitch.target)} testId="managed-switch-confirm" onOk={() => managedSwitch.answer(true)} onClose={() => managedSwitch.answer(false)} />}
+    {confirmation && <Confirm key={confirmation.confirmationKey} title={confirmation.title} body={confirmation.body} danger={confirmation.danger} requireAck={confirmation.requireAck} ackLabel={confirmation.ackLabel} okLabel={confirmation.label} cancelLabel={confirmation.cancelLabel} loading={confirmBusy} onClose={() => setConfirmation(null)} onOk={() => runConfirmed(confirmation)} />}
   </AccountMoneyProvider></OnlineStatusContext.Provider></AccountBalanceContext.Provider>
 }
 

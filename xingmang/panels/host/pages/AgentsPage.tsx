@@ -276,7 +276,9 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
         onCancel={forTool((toolId) => void send(() => agents.cancelInstall({ toolId })))}
         onUpdate={forTool((toolId) => void send(() => agents.update({ toolId })))}
         onReinstall={forTool((toolId) => void send(() => agents.reinstall({ toolId })))}
-        onUninstall={forTool((toolId) => void send(() => agents.uninstall({ toolId })))}
+        onUninstall={(toolId, targetId) => {
+          if (isAgentToolId(toolId)) void send(() => agents.uninstall(targetId === undefined ? { toolId } : { toolId, targetId }))
+        }}
         onLaunch={launch}
         onOpenInTerminal={openOwnWindow}
         onRestart={openOwnWindow}

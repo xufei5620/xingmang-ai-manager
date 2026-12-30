@@ -4,7 +4,7 @@ import { Button, IconButton } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
 import { ChoiceButton, DeepSeekAlternative, ProgressBar } from './AgentParts'
-import { agentChatProvider, deepSeekDesktopNotice, describeProgress, describeStatus, installLabel, installSpaceHint, installStepsFor, isBusy, requiresManualInstall, spaceAfter } from './agents-state'
+import { agentChatProvider, deepSeekDesktopNotice, describeProgress, describeStatus, installLabel, installSpaceHint, installStepsFor, isBusy, requiresManualInstall, sameUninstallTarget, spaceAfter } from './agents-state'
 import type { AgentProgress, AgentsPageProps, AgentSourceId, AgentTool, MoreTool } from './types'
 
 interface AgentDialogProps extends AgentsPageProps {
@@ -139,17 +139,36 @@ function InstalledDetails({ tool, title, ...props }: AgentDialogProps & { tool: 
   )
 }
 
-function ConfirmUninstall({ title, note, onCancel, onConfirm }: { title: string; note: string; onCancel(): void; onConfirm(): void }) {
+function ConfirmUninstall({ title, tool, onCancel, onConfirm }: { title: string; tool: AgentTool; onCancel(): void; onConfirm(): void }) {
   const box = useRef<HTMLDivElement>(null)
+  const [accepted, setAccepted] = useState(false)
+  const cli = tool.group === 'command-line'
+  const external = cli && tool.uninstallExternal
+  const incomplete = cli && (!tool.locationLabel || !tool.uninstallTargetId)
+  const note = tool.id === 'deepseek-desktop' ? '只卸载程序，保留设置和历史对话。' : '配置与历史对话会保留在本机'
   useEffect(() => {
     box.current?.scrollIntoView({ block: 'nearest' })
     box.current?.querySelector('button')?.focus({ preventScroll: true })
   }, [])
   return (
     <div ref={box} className="agents-uninstall" role="group" aria-label={`卸载 ${title}`}>
-      <div><b>卸载 {title}？</b><span>{note}</span></div>
+      {cli ? (
+        <div>
+          <b>只卸载这一份 {title}？</b>
+          {incomplete ? <span role="alert">无法确认安装位置，请重新检测后再试。</span> : (
+            <>
+              <span>安装位置</span>
+              <code style={{ overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }}>{tool.locationLabel}</code>
+              <span>其他安装不受影响，配置和历史对话会保留在本机。</span>
+              {external && <label>
+                <input type="checkbox" style={{ outline: 'revert' }} checked={accepted} onChange={(event) => setAccepted(event.currentTarget.checked)} /> 这里可能有外部安装，我确认卸载这一份
+              </label>}
+            </>
+          )}
+        </div>
+      ) : <div><b>卸载 {title}？</b><span>{note}</span></div>}
       <Button variant="quiet" onClick={onCancel}>取消</Button>
-      <Button variant="danger" onClick={onConfirm}>卸载</Button>
+      <Button variant="danger" disabled={incomplete || (external && !accepted)} onClick={onConfirm}>{cli ? '只卸载这一份' : '卸载'}</Button>
     </div>
   )
 }
@@ -157,14 +176,17 @@ function ConfirmUninstall({ title, note, onCancel, onConfirm }: { title: string;
 /** 一个工具的详情。更多工具用各家自己的账号，没有来源、模型和卸载，只有装和打开。 */
 export function AgentDialog(props: AgentDialogProps) {
   const { tool, title, tile, coverUrl } = props
-  const [confirming, setConfirming] = useState(false)
+  const [selected, setSelected] = useState<AgentTool>()
   const { status } = tool
   const managed = 'sources' in tool ? tool : undefined
   const deepSeekDesktop = tool.id === 'deepseek-desktop'
   const close = () => props.onOpenTool(undefined)
   const install = () => props.onInstall(tool.id)
   const launchButtons = <LaunchButtons id={tool.id} onLaunch={props.onLaunch} onOpenInTerminal={managed?.canOpenInTerminal ? props.onOpenInTerminal : undefined} primary={status.kind === 'installed'} />
-  const showsUninstall = confirming && status.kind === 'installed' && managed?.canUninstall && !managed.desktopUnsupported
+  const confirming = selected && managed && sameUninstallTarget(selected, managed)
+  useEffect(() => {
+    if (selected && !confirming) setSelected(undefined)
+  }, [selected, confirming])
 
   const body = (() => {
     if (managed?.desktopUnsupported) return <DeepSeekAlternative {...props} />
@@ -219,7 +241,7 @@ export function AgentDialog(props: AgentDialogProps) {
         : <><span className="xm-spacer" /><Button variant="primary" onClick={install}><Icon name="download" size={16} />{installLabel(status)}</Button></>
       case 'installed': return (
         <>
-          {!confirming && managed?.canUninstall && <Button variant="quiet" className="agents-uninstall-button" onClick={() => setConfirming(true)}>卸载</Button>}
+          {!confirming && managed?.canUninstall && <Button variant="quiet" className="agents-uninstall-button" onClick={() => setSelected(managed)}>卸载</Button>}
           {!confirming && managed?.canReinstall && <Button variant="quiet" onClick={() => props.onReinstall(tool.id)}>重新安装</Button>}
           <span className="xm-spacer" />
           {status.updateVersion && <Button onClick={() => props.onUpdate(tool.id)}>更新</Button>}
@@ -237,11 +259,11 @@ export function AgentDialog(props: AgentDialogProps) {
       <button type="button" className="agents-dialog-close" title="关闭 Esc" aria-label="关闭" onClick={close}><Icon name="x" size={19} /></button>
       <div className="agents-dialog-body">
         {body}
-        {showsUninstall && <ConfirmUninstall
+        {confirming && <ConfirmUninstall
           title={title}
-          note={deepSeekDesktop ? '只卸载程序，保留设置和历史对话。' : '配置与历史对话会保留在本机'}
-          onCancel={() => setConfirming(false)}
-          onConfirm={() => { setConfirming(false); props.onUninstall(tool.id) }}
+          tool={selected}
+          onCancel={() => setSelected(undefined)}
+          onConfirm={() => { setSelected(undefined); props.onUninstall(selected.id, selected.uninstallTargetId) }}
         />}
       </div>
       {footer && <div className="agents-dialog-foot">{footer}</div>}

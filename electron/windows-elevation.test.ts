@@ -1269,10 +1269,15 @@ describe('unelevated uninstall command window', () => {
     failed: '卸载未完成（错误代码 {code}）。请关闭此窗口，返回星芒点击「重新检测」；如仍未卸载，请联系客服。',
   }
   const chcp = 'C:\\Windows\\System32\\chcp.com'
+  const npmTarget = {
+    prefix: 'C:\\用户\\工具 目录',
+    packageName: '@anthropic-ai/claude-code',
+    packageRoot: 'C:\\用户\\工具 目录\\node_modules\\@anthropic-ai\\claude-code',
+  }
 
   it('switches the window to UTF-8 before any Chinese line is read', () => {
     // 已知33：窗口里的字说中文。cmd 一行一行按当时的代码页读，头两行必须只有 ASCII。
-    const script = buildUnelevatedCommandScript('npm.cmd uninstall -g @anthropic-ai/claude-code', text, chcp)
+    const script = buildUnelevatedCommandScript(npmTarget, text, chcp)
     const lines = script.split('\r\n')
     expect(lines.slice(0, 2)).toEqual(['@echo off', '"C:\\Windows\\System32\\chcp.com" 65001 >nul'])
     expect(lines.slice(0, 2).every((line) => /^[\x20-\x7E]*$/.test(line))).toBe(true)
@@ -1282,24 +1287,69 @@ describe('unelevated uninstall command window', () => {
       'title 星芒：卸载 Claude Code',
       'echo 正在卸载 Claude Code，请稍候，请勿关闭此窗口。',
       'echo.',
-      'call npm.cmd uninstall -g @anthropic-ai/claude-code',
+      'setlocal DisableDelayedExpansion',
+      'set "errorlevel="',
+      expect.stringMatching(/^"C:\\Windows\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe" -NoLogo -NoProfile -NonInteractive -EncodedCommand [A-Za-z0-9+/=]+$/),
+      'set "exitCode=%errorlevel%"',
       'echo.',
-      'if errorlevel 1 (echo 卸载未完成（错误代码 %errorlevel%）。请关闭此窗口，返回星芒点击「重新检测」；如仍未卸载，请联系客服。) else (echo 卸载完成。现在可以关闭此窗口，返回星芒点击「重新检测」。)',
+      'if not "%exitCode%"=="0" (echo 卸载未完成（错误代码 %exitCode%）。请关闭此窗口，返回星芒点击「重新检测」；如仍未卸载，请联系客服。) else (echo 卸载完成。现在可以关闭此窗口，返回星芒点击「重新检测」。)',
       'echo.',
       'pause',
       'del "%~f0"',
       '',
     ])
     expect(script).not.toMatch(/Running:|Completed successfully|FAILED with code|refresh the app/)
+    expect(script).not.toContain(npmTarget.prefix)
+    expect(lines.every((line) => line.length < 8191)).toBe(true)
+  })
+
+  it('builds a constrained-language probe that requires a single medium RID and verifies the selected directory', () => {
+    const prefix = "D:\\中文 [1]\\O’Brien's tool"
+    const target = { ...npmTarget, prefix, packageRoot: path.win32.join(prefix, 'node_modules', npmTarget.packageName) }
+    const script = buildUnelevatedCommandScript(target, text, chcp)
+    expect(script).not.toContain(prefix)
+    const program = decodeWindowsPowerShellCommand(script.match(/-EncodedCommand ([A-Za-z0-9+/=]+)/)![1])
+    expect(program.trimStart()).toMatch(/^Import-Module -Name \(\$PSHOME \+ '\\Modules\\Microsoft\.PowerShell\.Utility\\/i)
+    expect(program).toContain("Import-Module -Name ($PSHOME + '\\Modules\\Microsoft.PowerShell.Management\\")
+    expect(program).not.toMatch(/Test-Path|::|\[pscustomobject\]|Add-Type|Invoke-Expression/i)
+    expect(program).toContain("& 'C:\\Windows\\System32\\whoami.exe' /groups /fo csv /nh")
+    expect(program).toContain('$labels.Count -ne 1')
+    expect(program).toContain('"S-1-16-8192"')
+    expect(program).toContain("$prefix = 'D:\\中文 [1]\\O’’Brien''s tool'")
+    expect(program).toContain("$name = '@anthropic-ai/claude-code'")
+    expect(program).toContain('Get-Item -LiteralPath $current -Force -ErrorAction Stop')
+    expect(program).toContain('PathNotFound,Microsoft.PowerShell.Commands.GetItemCommand')
+    expect(program).toContain('Get-ChildItem -LiteralPath $parent -Force -Name -ErrorAction Stop')
+    expect(program).toContain('-band 1024')
+    const run = '& $node $npm uninstall --global "--prefix=$prefix" --ignore-scripts --no-audit --no-fund $name'
+    expect(program).toContain(run)
+    const [before, after] = program.split(run)
+    expect(before).toContain('if (!(Test-PackageRoot)) { exit 1 }')
+    expect(after).toContain('if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }')
+    expect(after).toMatch(/if \(Test-PackageRoot\) \{ exit 1 \}\s+exit 0/)
   })
 
   it('refuses a command line or a sentence that could become another command', () => {
-    expect(() => buildUnelevatedCommandScript('npm.cmd uninstall -g 包', text, chcp)).toThrow('非 ASCII')
+    for (const packageName of ['包', '@openai/codex', '@else/unknown', 'npm & more', '--help']) {
+      expect(() => buildUnelevatedCommandScript({ ...npmTarget, packageName }, text, chcp)).toThrow('卸载目标')
+    }
     for (const unsafe of ['卸载 & calc', '卸载 | more', '卸载 > out', '卸载 ^', '卸载 %PATH%', '卸载 "x"', '卸载 (x)', '卸载\r\ncalc'])
-      expect(() => buildUnelevatedCommandScript('npm.cmd uninstall -g x', { ...text, running: unsafe }, chcp)).toThrow('命令符号')
-    expect(() => buildUnelevatedCommandScript('npm.cmd uninstall -g x', { ...text, title: ' ' }, chcp)).toThrow('命令符号')
-    expect(() => buildUnelevatedCommandScript('npm.cmd uninstall -g x', text, 'chcp.com')).toThrow('chcp 路径')
-    expect(() => buildUnelevatedCommandScript('npm.cmd uninstall -g x', text, 'C:\\系统\\chcp.com')).toThrow('chcp 路径')
+      expect(() => buildUnelevatedCommandScript(npmTarget, { ...text, running: unsafe }, chcp)).toThrow('命令符号')
+    expect(() => buildUnelevatedCommandScript(npmTarget, { ...text, title: ' ' }, chcp)).toThrow('命令符号')
+    expect(() => buildUnelevatedCommandScript(npmTarget, text, 'chcp.com')).toThrow('chcp 路径')
+    expect(() => buildUnelevatedCommandScript(npmTarget, text, 'C:\\系统\\chcp.com')).toThrow('chcp 路径')
+  })
+
+  it('rejects redirected, relative, ambiguous or inconsistent package paths before writing a script', () => {
+    for (const prefix of ['C:\\', 'D:relative', '..\\npm', '\\\\share\\npm', '\\\\?\\C:\\npm',
+      'C:\\user\\..\\npm', 'C:\\user.\\npm', 'C:\\npm:stream', 'C:\\nul\\npm', 'C:\\%APPDATA%\\npm', 'C:\\npm" & other']) {
+      const packageRoot = path.win32.join(prefix, 'node_modules', npmTarget.packageName)
+      expect(() => buildUnelevatedCommandScript({ ...npmTarget, prefix, packageRoot }, text, chcp)).toThrow('卸载目标')
+    }
+    fc.assert(fc.property(fc.string(), (extra) => {
+      const packageRoot = npmTarget.packageRoot + '\\' + extra
+      expect(() => buildUnelevatedCommandScript({ ...npmTarget, packageRoot }, text, chcp)).toThrow('卸载目标')
+    }))
   })
 
   // Why this is safe across the elevation boundary (AGENTS.md I1, I2/T4, I8, I14):
@@ -1373,7 +1423,7 @@ describe('unelevated uninstall command window', () => {
         const { calls, spawnProcess } = fakeSpawnRecorder()
         await launchUnelevatedCommandWindow(
           {
-            commandLine: 'npm.cmd uninstall -g @anthropic-ai/claude-code',
+            npmTarget,
             text,
             machinePaths: testMachinePaths,
             ...(mode === 'explicit' ? { env: poisonedEnv } : {}),
@@ -1432,7 +1482,7 @@ describe('unelevated uninstall command window', () => {
 
       await expect(launchUnelevatedCommandWindow(
         {
-          commandLine: 'npm.cmd uninstall -g @anthropic-ai/claude-code',
+          npmTarget,
           text,
           machinePaths: testMachinePaths,
         },
@@ -1458,7 +1508,7 @@ describe('unelevated uninstall command window', () => {
 
       await expect(launchUnelevatedCommandWindow(
         {
-          commandLine: 'npm.cmd uninstall -g @anthropic-ai/claude-code',
+          npmTarget,
           text,
           machinePaths: testMachinePaths,
         },
@@ -1484,7 +1534,7 @@ describe('unelevated uninstall command window', () => {
 
       await expect(launchUnelevatedCommandWindow(
         {
-          commandLine: 'npm.cmd uninstall -g @anthropic-ai/claude-code',
+          npmTarget,
           text,
           machinePaths: testMachinePaths,
         },
@@ -1500,7 +1550,7 @@ describe('unelevated uninstall command window', () => {
 
       await launchUnelevatedCommandWindow(
         {
-          commandLine: 'npm.cmd uninstall -g @anthropic-ai/claude-code',
+          npmTarget,
           text,
           machinePaths: testMachinePaths,
         },

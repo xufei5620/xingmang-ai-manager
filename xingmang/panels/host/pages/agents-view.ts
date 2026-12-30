@@ -110,6 +110,8 @@ export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<
       canOpenInTerminal: look.group === 'command-line' && agentChatProvider(tool.id) !== undefined && tool.id !== 'deepseek',
       canReinstall: tool.canReinstall,
       canUninstall: tool.canUninstall,
+      uninstallTargetId: tool.uninstallTargetId,
+      uninstallExternal: tool.uninstallExternal,
     }
   })
 }
