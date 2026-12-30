@@ -5,10 +5,11 @@ const path = require('node:path')
 const { randomBytes } = require('node:crypto')
 const { resolveMacosSecurityCommand } = require('./run-macos-free-build.cjs')
 const { parseKeychainSearchList } = require('./macos-release-keychain.cjs')
-const { resolvePackageSite } = require('./update-release-utils.cjs')
+const { resolvePackageSite, resolveUpdateUrlForVersion } = require('./update-release-utils.cjs')
 const { resolvePackageUi } = require('./package-ui-utils.cjs')
 const { ARCHITECTURES, assertArtifactVersion, releaseArtifactNames } = require('./macos-artifact-names.cjs')
 const { assertPackageSite, readPackagedSiteFiles } = require('./verify-package-site.cjs')
+const { verifyDmgApplication, verifyZipApplication } = require('./verify-macos-free-artifacts.cjs')
 const { KEYCHAIN, WORK_MARKER, assertRunnerTemp, deleteNotaryKeychain, removeNotaryDirectory } = require('./macos-notary-cleanup.cjs')
 const { prepareDualArchitectureCandidate, assertRenamedMacosCandidate } = require('./merge-macos-free-artifacts.cjs')
 const { renameMacosChipArtifacts } = require('./rename-macos-chip-artifacts.cjs')
@@ -76,7 +77,7 @@ function importIdentity(inputs, keychain, security, run) {
     '--issuer', inputs.issuer, '--keychain', keychain,
   ])
   fs.unlinkSync(key)
-  return { identity: identities[0][1], keychain }
+  return { identity: identities[0][1], keychain, team: inputs.team }
 }
 
 function packageApps(env, signing, outputDirectory, run) {
@@ -89,8 +90,10 @@ function packageApps(env, signing, outputDirectory, run) {
     XINGMANG_PACKAGE_SITE: resolvePackageSite(env),
     ...(resolvePackageUi(env) === '1.0' ? { XINGMANG_UI: '1.0' } : {}),
   }
+  // CI and GITHUB_WORKFLOW_REF tell the config this is the publishing workflow.
+  // Without them the package ships with problem reports off and nothing warns.
   for (const name of ['HOME', 'PATH', 'TMPDIR', 'USER', 'DEVELOPER_DIR', 'ELECTRON_CACHE', 'ELECTRON_BUILDER_CACHE',
-    'GITHUB_ACTIONS', 'GITHUB_EVENT_NAME', 'RUNNER_ENVIRONMENT', 'RUNNER_OS']) {
+    'CI', 'GITHUB_ACTIONS', 'GITHUB_EVENT_NAME', 'GITHUB_WORKFLOW_REF', 'RUNNER_ENVIRONMENT', 'RUNNER_OS']) {
     if (env[name]) builderEnv[name] = env[name]
   }
   // electron-builder logs the identity even with debug disabled. Never pipe
@@ -105,7 +108,42 @@ function packageApps(env, signing, outputDirectory, run) {
   }
 }
 
-async function finishPackages(directory, candidate, signing, run) {
+// Apple's ticket says who built the package and that it carries no known
+// malware. It says nothing about the entitlements, the Electron fuses, the
+// chip, or files missing from the bundle, so the finished ZIP and DMG get the
+// same inspection as the self-signed ones, measured against this certificate.
+async function inspectPackages({ zip, dmg, arch, version, site, signing, run }) {
+  const base = resolveUpdateUrlForVersion(version, site)
+  const options = {
+    expectedVersion: version,
+    expectedUpdateUrl: site === 'xm' ? new URL('developer-id/', base).href : base,
+    developerId: { identitySha1: signing.identity, teamIdentifier: signing.team },
+    // Both files sit in this build's own 0700 directory.
+    privateSource: true,
+    commandRunner: async (executable, args) => run('核对安装包里的应用', executable, args, {
+      capture: true, timeout: 20 * 60_000,
+    }),
+  }
+  for (const [name, file, verify] of [['更新 ZIP', zip, verifyZipApplication], ['DMG', dmg, verifyDmgApplication]]) {
+    try {
+      await verify(file, arch, options)
+    } catch (error) {
+      throw new BuildError(arch + ' ' + name + ' 里的应用未通过核对：' + inspectionReason(error, signing))
+    }
+  }
+}
+
+// The reasons are sentences from our own verifier, which name the check that
+// failed. A few of them quote a codesign line, so the team, the certificate
+// and local paths are taken out before one reaches the public log.
+function inspectionReason(error, signing) {
+  let reason = String(error?.message || '原因不明').replace(/\s+/g, ' ')
+  for (const value of [signing.team, signing.identity]) reason = reason.replace(new RegExp(value, 'gi'), '（已隐去）')
+  return reason.replace(/Developer ID (?:Application|Installer): [^（(]*/g, '（已隐去）')
+    .replace(/(?:\/[^\s：；，]+){2,}/g, '（路径）').slice(0, 300)
+}
+
+async function finishPackages(directory, candidate, signing, run, inspect) {
   const { outputDirectory, version, site } = candidate
   prepareDualArchitectureCandidate(candidate)
   renameMacosChipArtifacts(candidate)
@@ -137,13 +175,14 @@ async function finishPackages(directory, candidate, signing, run) {
     run('签署最终 DMG', '/usr/bin/codesign', ['--sign', signing.identity, '--timestamp', '--keychain', signing.keychain, dmg])
     verifySignature(dmg, signing.identity, run)
     notarize(dmg, dmg, signing, run)
+    await inspect({ zip: path.join(outputDirectory, names.zip), dmg, arch, version, site, signing, run })
     for (const name of Object.values(names)) fs.renameSync(path.join(outputDirectory, name), path.join(ready, name))
   }
   fs.renameSync(path.join(outputDirectory, 'latest-mac.yml'), path.join(ready, 'latest-mac.yml'))
   return ready
 }
 
-async function buildDeveloperId({ env = process.env, platform = process.platform, spawn } = {}) {
+async function buildDeveloperId({ env = process.env, platform = process.platform, spawn, inspect = inspectPackages } = {}) {
   const inputs = readInputs(env, platform)
   const version = assertArtifactVersion(require('../package.json').version)
   const site = resolvePackageSite(env)
@@ -173,7 +212,7 @@ async function buildDeveloperId({ env = process.env, platform = process.platform
       signing = importIdentity(inputs, keychain, security, run)
       security(['list-keychains', '-d', 'user', '-s', keychain, ...original])
       packageApps(env, signing, outputDirectory, run)
-      ready = await finishPackages(directory, { outputDirectory, version, site }, signing, run)
+      ready = await finishPackages(directory, { outputDirectory, version, site }, signing, run, inspect)
     } finally {
       try {
         security(['list-keychains', '-d', 'user', '-s', ...original])
@@ -205,4 +244,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { buildDeveloperId }
+module.exports = { buildDeveloperId, inspectionReason }

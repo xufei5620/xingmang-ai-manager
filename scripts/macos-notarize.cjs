@@ -100,6 +100,8 @@ function readBuilderStage(keychain) {
 
 // Child errors, tool output and builder identity logs can all contain private
 // material. Only fixed stage names may be propagated across this boundary.
+// `capture` is for the package inspection, which has to read what codesign and
+// hdiutil print on stderr. It stays on the error object and out of its message.
 function createRunner(env, spawn = spawnSync) {
   const safeEnv = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'en_US.UTF-8' }
   for (const key of ['HOME', 'TMPDIR', 'USER', 'DEVELOPER_DIR']) {
@@ -116,13 +118,17 @@ function createRunner(env, spawn = spawnSync) {
         encoding: 'utf8',
         shell: false,
         timeout: options.timeout || 120_000,
-        maxBuffer: 1024 * 1024,
+        maxBuffer: options.capture ? 16 * 1024 * 1024 : 1024 * 1024,
       })
     } catch {
       throw new BuildError(label + '启动失败')
     }
-    if (result.error || result.status !== 0) throw new BuildError(label + '失败')
-    return result.stdout || ''
+    if (result.error || result.status !== 0) {
+      const error = new BuildError(label + '失败')
+      if (options.capture) Object.defineProperty(error, 'stderr', { value: result.stderr || '' })
+      throw error
+    }
+    return options.capture ? { stdout: result.stdout || '', stderr: result.stderr || '' } : result.stdout || ''
   }
 }
 

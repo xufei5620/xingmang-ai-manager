@@ -207,6 +207,7 @@ function runPlanStep({
   live = {}, backups = {}, releaseAssets, signedBackups = false, sites = 'xm',
   historyLive = {}, historyBackups = {}, historySignedBackups = true, target = '0.2.10',
   macSha256 = {}, editMacBackup = (text) => text, developerId, freeBackupIdentity,
+  liveMacIsBackup = false, editLiveMac = (text) => text,
 }) {
   const workflow = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'rollback-release.yml'), 'utf8'))
   const step = workflow.jobs.rollback.steps.find((entry) => /Check the backups/.test(String(entry.name)))
@@ -261,8 +262,8 @@ global.fetch = async (url) => {
     for (const [name, version] of Object.entries(liveSet)) {
       const text = manifestFixture(version, name, site)
       // 保留旧版线上清单尚未签名的场景，只给新增的双线路预检提供已签名的当前版。
-      const paired = site === 'xm' && name === 'latest-mac.yml' && !version.startsWith('0.')
-      const stored = paired ? signManifestText(text, privateKey, [pinned], { name, site }) : text
+      const paired = site === 'xm' && name === 'latest-mac.yml' && (liveMacIsBackup || !version.startsWith('0.'))
+      const stored = paired ? editLiveMac(signManifestText(text, privateKey, [pinned], { name, site })) : text
       fs.writeFileSync(path.join(directory, name), stored)
     }
     for (const [name, version] of Object.entries(backupSet)) {
@@ -415,6 +416,14 @@ test('pairs xm Mac feeds from 1.0 only and compares the two independently record
   const target = write('target', '0.2.28', identity)
   assert.equal(macMode(old, ''), 'single')
   assert.equal(macMode(free, live[0]), 'paired')
+  assert.equal(macMode(free, live[0], '0.2.28'), 'paired')
+  // 上一次只退成了一条。
+  assert.equal(macMode(old, live[0], '0.2.28'), 'finish-developer-id')
+  assert.equal(macMode(free, target[0], '0.2.28'), 'finish-free')
+  for (const [left, right] of [[old, live[0]], [free, target[0]]]) assert.throws(() => macMode(left, right, '0.2.27'), RollbackInputError)
+  assert.throws(() => macMode(write('newer', '1.0.1')[0], live[0], '0.2.28'), RollbackInputError)
+  const [candidate] = write('candidate', '1.0.0-rc.1')
+  assert.throws(() => macMode(candidate, '', '0.2.28'), RollbackInputError, 'a prerelease is on both feeds too')
   assert.throws(() => macMode(free, ''), RollbackInputError)
   assert.throws(() => macMode('', live[0]), RollbackInputError)
   assert.throws(() => macMode(old, live[0]), RollbackInputError)
@@ -510,7 +519,7 @@ test('rejects incomplete or divergent xm Mac pairs before withdrawal, including 
     [{ live: {} }, /::error::.*Developer ID/],
     [{ backups: {} }, /::error::.*latest-mac\.yml 备份/],
     [{ developerId: { live: current } }, /::error::.*Developer ID.*备份/],
-    [{ developerId: { live: target, backup: target } }, /::error::.*Developer ID.*版本/],
+    [{ developerId: { live: '1.0.0', backup: target } }, /::error::.*Developer ID.*版本/],
     [{ developerId: { ...pair.developerId, identity: 'B'.repeat(40) } }, /::error::.*Developer ID.*证书/],
     [{ developerId: { ...pair.developerId, identity: null } }, /::error::.*Developer ID/],
     [{ developerId: { ...pair.developerId, liveIdentity: null } }, /::error::.*Developer ID/],
@@ -521,6 +530,38 @@ test('rejects incomplete or divergent xm Mac pairs before withdrawal, including 
     assert.match(run.log, reason)
     assert.equal(run.outputs, '')
     assert.deepEqual(run.ghCalls, [])
+  }
+})
+
+test('finishes an xm Mac rollback that stopped after one line, once the finished line is proven to be the target original', planOnly, () => {
+  for (const [current, target] of [['1.0.1', '1.0.0'], ['1.0.0', '0.2.28']]) {
+    const base = { target, backups: { 'latest-mac.yml': target } }
+    const states = [
+      ['自签那条已退成', { live: { 'latest-mac.yml': target }, developerId: { live: current, backup: target } }],
+      ['正式那条已退成', { live: { 'latest-mac.yml': current }, developerId: { live: target, backup: target } }],
+    ]
+    for (const [label, state] of states) {
+      const run = runPlanStep({ ...base, ...state, liveMacIsBackup: true })
+      assert.equal(run.status, 0, `${label} ${run.log}`)
+      assert.match(run.log, /上一次只退成了一条/)
+      assert.match(run.outputs, /^platforms= latest-mac\.yml developer-id\/latest-mac\.yml$/m)
+      assert.ok(run.outputs.includes(`withdrawn=${current} \n`), run.outputs)
+      assert.equal(run.restoredFiles['latest-mac.yml'], run.macArchives.xm)
+      assert.equal(run.restoredFiles['developer-id/latest-mac.yml'], run.macArchives.developer)
+    }
+    // 版本号对得上、内容不是目标版原件的，照旧什么也不改。
+    const altered = (text) => text.replace('2026-09-23T00:00:00.000Z', '2026-09-24T00:00:00.000Z')
+    for (const [options, reason] of [
+      [{ ...states[0][1], liveMacIsBackup: true, editLiveMac: altered }, /::error::.*自签线路上的.*来源不明/],
+      [{ ...states[1][1], liveMacIsBackup: true, developerId: { live: target, backup: target, editLive: altered } }, /SHA-256/],
+      [{ ...states[0][1], liveMacIsBackup: true, developerId: { live: current, backup: target, identity: 'B'.repeat(40) } }, /::error::.*Developer ID.*证书/],
+      [{ ...states[0][1], liveMacIsBackup: true, macSha256: { liveDeveloper: '' } }, /SHA-256/],
+    ]) {
+      const run = runPlanStep({ ...base, ...options })
+      assert.notEqual(run.status, 0, run.log)
+      assert.match(run.log, reason)
+      assert.equal(run.outputs, '')
+    }
   }
 })
 

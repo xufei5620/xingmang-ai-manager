@@ -31,7 +31,10 @@ test('the repository selects the Windows matrix before building and dispatch has
     assert.equal(plan.xm, true)
     assert.equal(plan.api, false)
   }
-  assert.equal(buildReleasePlan('1.0.0-rc.1', 'both').sites, 'xm')
+  for (const version of ['1.0.0-rc.1', '1.0.0+rebuild', '0.2.29-rc.1']) {
+    assert.throws(() => buildReleasePlan(version, 'both'), /预发布版/, version)
+  }
+  assert.throws(() => assertReleaseSite('api', '1.0.0-rc.1'), /未列入/)
   assert.equal(buildReleasePlan('0.2.28', 'both', true).sites, 'xm api')
   assert.throws(() => buildReleasePlan('1.0.0', 'both', true), /只存档/)
   assert.throws(() => buildReleasePlan('0.2.28', 'all', true), /只存档/)

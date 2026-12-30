@@ -978,7 +978,15 @@ function simulateBuilderOutput(outputDirectory) {
   }))
 }
 
-function simulateDeveloperIdBuild(t, { fail, name, overrides, duringBuilder, wrongSite, wrongVersion } = {}) {
+// The real inspection needs a whole Electron bundle; it is exercised on one in
+// verify-macos-free-artifacts.test.cjs. Here it only records what it was asked.
+function recordInspections(calls) {
+  return async ({ zip, dmg, arch, version, site, signing }) => {
+    calls.push({ operation: 'inspect', options: { shell: false }, args: [path.basename(zip), path.basename(dmg), arch, version, site, signing.team] })
+  }
+}
+
+function simulateDeveloperIdBuild(t, { fail, name, overrides, duringBuilder, wrongSite, wrongVersion, inspect } = {}) {
   const { buildDeveloperId } = require('./macos-notarize-build.cjs')
   const directory = temporaryNotaryDirectory(t)
   const original = path.join(directory, 'login.keychain-db')
@@ -1022,7 +1030,9 @@ function simulateDeveloperIdBuild(t, { fail, name, overrides, duringBuilder, wro
       ...(history ? { xingmangPackageSite: 'api' } : {}),
     }))
     await require('@electron/asar').createPackage(app, path.join(fixture, 'app.asar'))
-    return buildDeveloperId({ env, spawn, platform: 'darwin' })
+    return buildDeveloperId({
+      env, spawn, platform: 'darwin', ...(inspect === 'real' ? {} : { inspect: inspect || recordInspections(calls) }),
+    })
   }
   return { calls, directory, original, build }
 }
@@ -1075,6 +1085,7 @@ test('only the final compressed images get signed and stapled, without exposing 
   assert.ok(operations.indexOf('store-credentials') < operations.indexOf('builder'))
   for (const call of calls) {
     assert.equal(call.options.shell, false)
+    if (call.operation === 'inspect') continue
     const passed = JSON.stringify([call.options.env, call.args])
     for (const secret of Object.values(developerIdInputs)) {
       if (call.operation === 'store-credentials' && call.args.includes(secret)) {
@@ -1090,9 +1101,14 @@ test('only the final compressed images get signed and stapled, without exposing 
   assert.deepEqual(operations.slice(operations.indexOf('builder') + 1, -2), [
     'convert', 'imageinfo', 'convert', 'imageinfo',
     ...['arm64', 'x64'].flatMap(() => [
-      '-x', 'validate', '--verify', '--assess', '--sign', '--verify', 'submit', 'staple', 'validate', '--verify', '--assess',
+      '-x', 'validate', '--verify', '--assess', '--sign', '--verify', 'submit', 'staple', 'validate', '--verify', '--assess', 'inspect',
     ]),
   ])
+  const { releaseArtifactNames } = require('./macos-artifact-names.cjs')
+  assert.deepEqual(calls.filter(call => call.operation === 'inspect').map(call => call.args), ['arm64', 'x64'].map(arch => {
+    const names = releaseArtifactNames(packageJson.version, arch)
+    return [names.zip, names.dmg, arch, packageJson.version, 'api', 'TESTTEAM01']
+  }))
   for (const sign of calls.filter(call => call.operation === '--sign')) {
     assert.ok(sign.args.includes('--timestamp'))
     assert.equal(sign.args[1], developerIdFingerprint)
@@ -1118,6 +1134,46 @@ test('an import, builder, ZIP check, final DMG or cleanup failure leaves no rele
     if (fail === 'submit') assert.equal(calls.filter(call => call.operation === 'staple').length, 1)
     assert.deepEqual(fs.readdirSync(directory), [])
   }
+})
+
+test('a package that fails its inspection on either chip releases neither, and the log keeps the certificate out', async t => {
+  for (const failing of ['arm64', 'x64']) {
+    const { build, directory, calls } = simulateDeveloperIdBuild(t, {
+      async inspect({ arch }) {
+        if (arch === failing) throw new Error('没通过核对')
+      },
+    })
+    await assert.rejects(build)
+    assert.equal(calls.at(-1).operation, 'delete-keychain')
+    assert.deepEqual(fs.readdirSync(directory), [])
+  }
+  // The stand-in archives are not applications, so the real inspection has to
+  // refuse them. Every command it runs must go through the scrubbed runner.
+  const { build, directory, calls } = simulateDeveloperIdBuild(t, { inspect: 'real' })
+  await assert.rejects(build, error => {
+    assert.match(error.message, /^arm64 更新 ZIP 里的应用未通过核对：/)
+    return true
+  })
+  assert.equal(calls.at(-1).operation, 'delete-keychain')
+  assert.deepEqual(fs.readdirSync(directory), [])
+  const inspected = calls.filter(call => call.executable === '/usr/bin/unzip')
+  assert.equal(inspected.length, 1)
+  for (const secret of Object.values(developerIdInputs)) {
+    assert.ok(!JSON.stringify([inspected[0].options.env, inspected[0].args]).includes(secret))
+  }
+})
+
+test('the reason a package was refused is readable without naming the team, the certificate or a local path', () => {
+  const { inspectionReason } = require('./macos-notarize-build.cjs')
+  const signing = { team: 'TESTTEAM01', identity: developerIdFingerprint }
+  assert.equal(inspectionReason(new Error('主可执行文件 未启用强化运行时（hardened runtime）'), signing), '主可执行文件 未启用强化运行时（hardened runtime）')
+  const reason = inspectionReason(new Error([
+    'team identifier 为 TESTTEAM01 的签名', developerIdFingerprint.toLowerCase(),
+    'Authority=Developer ID Application: Example Person (TESTTEAM01)', '/private/var/folders/ab/T/xm-notary-x/build/a.zip',
+  ].join('\n')), signing)
+  assert.doesNotMatch(reason, /TESTTEAM01|Example Person|private\/var/)
+  assert.ok(!reason.toUpperCase().includes(developerIdFingerprint))
+  assert.equal(inspectionReason(undefined, signing), '原因不明')
 })
 
 test('a pre-existing identity file cannot be overwritten or reused by a new build', async t => {

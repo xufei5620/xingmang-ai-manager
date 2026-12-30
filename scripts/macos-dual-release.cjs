@@ -4,7 +4,9 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const { createHash } = require('node:crypto')
+const { createRequire } = require('node:module')
 const { isDeepStrictEqual } = require('node:util')
+const { gunzipSync } = require('node:zlib')
 const YAML = require('yaml')
 const { ARCHITECTURES, releaseArtifactNames, developerIdArtifactNames } = require('./macos-artifact-names.cjs')
 const { assertMacosReleaseManifest } = require('./merge-macos-free-artifacts.cjs')
@@ -40,6 +42,30 @@ async function dmgRecord(file) {
   const hash = createHash('sha256')
   for await (const chunk of fs.createReadStream(file)) hash.update(chunk)
   return { size, sha256: hash.digest('hex') }
+}
+
+// A differential update copies the ranges this map says are unchanged. Taken
+// from the other chip or the other line it still parses, and only customers
+// would find out. So hash every block the way electron-builder wrote it.
+function assertBlockmapDescribesZip(zip, map, name) {
+  const { blake2b } = createRequire(require.resolve('app-builder-lib'))('@noble/hashes/blake2.js')
+  const { files } = JSON.parse(gunzipSync(map, { maxOutputLength: 64 * 1024 * 1024 }).toString('utf8'))
+  const [{ offset, sizes, checksums }] = files
+  const total = sizes.reduce((sum, size) => sum + size, 0)
+  const largest = sizes.reduce((max, size) => Math.max(max, size), 0)
+  let matches = files.length === 1 && offset === 0 && largest <= 1024 * 1024 && total === fs.statSync(zip).size
+  const block = Buffer.alloc(matches ? largest : 0)
+  const file = fs.openSync(zip, 'r')
+  try {
+    for (let index = 0; matches && index < sizes.length; index += 1) {
+      const read = fs.readSync(file, block, 0, sizes[index], null)
+      const digest = blake2b(block.subarray(0, read), { dkLen: 18 })
+      matches = read === sizes[index] && Buffer.from(digest).toString('base64') === checksums[index]
+    }
+  } finally {
+    fs.closeSync(file)
+  }
+  if (!matches) throw new Error(name + ' 不是这份更新包的差分索引')
 }
 
 async function prepareDeveloperId(directory, version, fingerprint) {
@@ -91,7 +117,9 @@ async function checkPair(classic, official, version) {
       }
       const map = path.join(dir, files.blockmap)
       sizeOf(map, MAX_BLOCKMAP_BYTES)
-      assertBlockmap(fs.readFileSync(map), files.blockmap, 'MACOS_BLOCKMAP_INVALID')
+      const blockmap = fs.readFileSync(map)
+      assertBlockmap(blockmap, files.blockmap, 'MACOS_BLOCKMAP_INVALID')
+      assertBlockmapDescribesZip(zip, blockmap, files.blockmap)
       const image = await dmgRecord(path.join(dir, files.dmg))
       if (dir === classic) classicImages.add(image.sha256)
       else {

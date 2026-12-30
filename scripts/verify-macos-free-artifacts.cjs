@@ -751,6 +751,28 @@ function parseDesignatedRequirement(text) {
   }
 }
 
+// codesign writes this requirement itself for a Developer ID identity (we never
+// pass a custom one), and it is what macOS and Squirrel.Mac hold every later
+// version to. The clause order and the quotes around the team are codesign's
+// choice; which clauses are there is not.
+function parseDeveloperIdRequirement(text, teamIdentifier) {
+  const designatedRequirement = String(text || '').trim()
+  const clauses = designatedRequirement.replace(/^designated => /, '')
+    .split(' and ')
+    .map((clause) => clause.trim().replace(/ (?:\/\* exists \*\/|exists)$/, '').replace(/^(certificate leaf\[subject\.OU\] = )"?([A-Z\d]+)"?$/, '$1$2'))
+  const expected = [
+    `identifier "${APP_IDENTIFIER}"`,
+    'anchor apple generic',
+    'certificate 1[field.1.2.840.113635.100.6.2.6]',
+    'certificate leaf[field.1.2.840.113635.100.6.1.13]',
+    `certificate leaf[subject.OU] = ${teamIdentifier}`,
+  ]
+  if (clauses.length !== expected.length || expected.some((clause) => !clauses.includes(clause))) {
+    throw new Error('指定要求必须是本团队 Developer ID Application 证书的标准写法')
+  }
+  return { designatedRequirement }
+}
+
 function assertExactCodesignIdentifier(text) {
   const lines = String(text || '').split(/\r?\n/)
   const identifierLines = lines.filter((line) => line.startsWith('Identifier='))
@@ -831,7 +853,7 @@ async function inspectPackagedApplication(
   expectedUpdateUrl,
   expectedVersion,
   commandRunner,
-  { codexhostManifest } = {},
+  { codexhostManifest, developerId } = {},
 ) {
   const applicationIdentity = captureDirectoryIdentity(appPath, '应用目录')
   const updateConfig = verifyPackagedUpdateConfig(appPath, expectedUpdateUrl)
@@ -868,6 +890,11 @@ async function inspectPackagedApplication(
   // signatures and their own entitlements file, and are checked separately.
   assertHardenedRuntime(details, '主可执行文件')
   const teamIdentifier = parseCodesignTeamIdentifier(details, '主可执行文件')
+  // Decides which entitlements are allowed below, so a package that lost its
+  // team must stop here instead of being measured against the self-signed list.
+  if (developerId && teamIdentifier !== developerId.teamIdentifier) {
+    throw new Error('主可执行文件不是由预期的 Developer ID 团队签名')
+  }
   const mainEntitlements = await readEntitlementKeys(appPath, commandRunner, '主可执行文件')
   assertBundleIdentity()
   assertAllowedEntitlements(mainEntitlements, '主可执行文件', teamIdentifier)
@@ -907,13 +934,18 @@ async function inspectPackagedApplication(
     const certificate = fs.readFileSync(leafCertificate)
     const certificateSha256 = createHash('sha256').update(certificate).digest('hex')
     const certificateSha1 = createHash('sha1').update(certificate).digest('hex')
-    if (certificateSha256 !== expectedCertificateSha256) throw new Error('应用叶证书 SHA-256 与预期签名证书不匹配')
+    if (developerId) {
+      if (certificateSha1 !== normalizeSha1(developerId.identitySha1)) throw new Error('应用叶证书 SHA-1 与本次 Developer ID 证书不匹配')
+    } else if (certificateSha256 !== expectedCertificateSha256) {
+      throw new Error('应用叶证书 SHA-256 与预期签名证书不匹配')
+    }
 
-    const requirement = parseDesignatedRequirement(stdoutText(
-      await commandRunner('/usr/bin/codesign', ['-d', '-r-', appPath]),
-    ))
+    const requirementText = stdoutText(await commandRunner('/usr/bin/codesign', ['-d', '-r-', appPath]))
     assertBundleIdentity()
-    if (requirement.certificateRequirementHash !== certificateSha1) {
+    const requirement = developerId
+      ? parseDeveloperIdRequirement(requirementText, developerId.teamIdentifier)
+      : parseDesignatedRequirement(requirementText)
+    if (!developerId && requirement.certificateRequirementHash !== certificateSha1) {
       throw new Error('指定要求证书 slot 哈希与提取的叶证书 SHA-1 不一致')
     }
     let packagedPackage
@@ -988,7 +1020,7 @@ async function verifyZipApplication(zipPath, architecture, options) {
       options.expectedUpdateUrl || DEFAULT_UPDATE_URL,
       options.expectedVersion,
       commandRunner,
-      { codexhostManifest: options.codexhostManifest },
+      { codexhostManifest: options.codexhostManifest, developerId: options.developerId },
     )
   } finally {
     fs.rmSync(temporaryDirectory, { recursive: true, force: true })
@@ -1106,7 +1138,7 @@ async function verifyDmgApplication(dmgPath, architecture, options) {
       options.expectedUpdateUrl || DEFAULT_UPDATE_URL,
       options.expectedVersion,
       commandRunner,
-      { codexhostManifest: options.codexhostManifest },
+      { codexhostManifest: options.codexhostManifest, developerId: options.developerId },
     )
   } catch (error) {
     inspectionError = error
@@ -1322,6 +1354,7 @@ module.exports = {
   formatSha256Manifest,
   hashArtifactFiles,
   parseDesignatedRequirement,
+  parseDeveloperIdRequirement,
   parseHdiutilMountPoints,
   parseLatestMacMetadata,
   parseZipEntryListing,

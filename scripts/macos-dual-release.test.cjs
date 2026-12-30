@@ -4,7 +4,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { createHash } = require('node:crypto')
-const { gzipSync } = require('node:zlib')
+const { gunzipSync, gzipSync } = require('node:zlib')
 const YAML = require('yaml')
 const { ARCHITECTURES, releaseArtifactNames, developerIdArtifactNames } = require('./macos-artifact-names.cjs')
 const { buildReleasePlan } = require('./release-sites.cjs')
@@ -48,17 +48,21 @@ test('both the publishing and frozen archive paths require the verified Develope
   assert.ok(jobs.attest.steps.some(step => step.with?.['subject-path']?.includes('release-artifacts-developer-id/*.zip')))
 })
 
-function candidate(t, version, label) {
+async function candidate(t, version, label) {
+  const { buildBlockMap } = require('app-builder-lib/out/targets/blockmap/blockmap')
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xm-mac-pair-'))
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
-  const files = ARCHITECTURES.map(arch => {
-    const { zip, dmg, blockmap } = releaseArtifactNames(version, arch)
-    const contents = Buffer.from(label + arch)
+  for (const arch of ARCHITECTURES) {
+    // Long enough to be split into several blocks, and the same size on every line and chip.
+    const { zip, blockmap } = releaseArtifactNames(version, arch)
+    const contents = Buffer.concat(Array.from({ length: 4000 }, (_, index) => createHash('sha256').update(label + arch + index).digest()))
     fs.writeFileSync(path.join(directory, zip), contents)
+    await buildBlockMap(path.join(directory, zip), 'gzip', path.join(directory, blockmap))
+  }
+  const files = ARCHITECTURES.map(arch => {
+    const { zip, dmg } = releaseArtifactNames(version, arch)
+    const contents = fs.readFileSync(path.join(directory, zip))
     fs.writeFileSync(path.join(directory, dmg), label + ' image ' + arch)
-    fs.writeFileSync(path.join(directory, blockmap), gzipSync(JSON.stringify({
-      version: '2', files: [{ name: 'file', offset: 0, sizes: [contents.length], checksums: ['YWJjZA=='] }],
-    })))
     return { url: zip, size: contents.length, sha512: createHash('sha512').update(contents).digest('base64') }
   })
   const document = {
@@ -74,7 +78,7 @@ function read(directory) {
 }
 
 test('xm Mac releases require both identities starting with 1.0 and for the frozen rollback archive only', () => {
-  for (const version of ['1.0.0-rc.1', '1.0.0', '1.0.1', '2.0.0']) {
+  for (const version of ['1.0.0', '1.0.1', '2.0.0']) {
     for (const platform of ['macos', 'both', 'all']) assert.equal(buildReleasePlan(version, platform).developer_id, true)
     for (const platform of ['windows', 'linux']) assert.equal(buildReleasePlan(version, platform).developer_id, false)
   }
@@ -92,8 +96,8 @@ test('the official mirror verifier cannot fall back to the original directory or
   }
 })
 
-test('a line marker alone must never turn a self-signed manifest into a Developer ID update', t => {
-  const classic = candidate(t, '1.0.0', 'classic')
+test('a line marker alone must never turn a self-signed manifest into a Developer ID update', async t => {
+  const classic = await candidate(t, '1.0.0', 'classic')
   const doc = YAML.parse(read(classic))
   for (const marker of [null, '', 'abc', fingerprint]) {
     assert.throws(() => assertMacosReleaseManifest({ ...doc, xingmangDeveloperIdSha1: marker }, { requireSignatures: false }))
@@ -102,7 +106,7 @@ test('a line marker alone must never turn a self-signed manifest into a Develope
 
 test('a Mac release needs the frozen signed rollback with the identical Developer ID identity', async t => {
   const { checkRecovery, prepareDeveloperId } = require('./macos-dual-release.cjs')
-  const directory = candidate(t, '0.2.28', 'rollback')
+  const directory = await candidate(t, '0.2.28', 'rollback')
   await prepareDeveloperId(directory, '0.2.28', fingerprint)
   const current = { version: '1.0.0', xingmangDeveloperIdSha1: fingerprint }
   const rollback = read(directory)
@@ -122,8 +126,8 @@ test('a Mac release needs the frozen signed rollback with the identical Develope
 test('the two Mac feeds stay disjoint across two releases, including the manifests read back from storage', async t => {
   const { prepareDeveloperId, checkPair } = require('./macos-dual-release.cjs')
   for (const version of ['1.0.0', '1.0.1']) {
-    const classic = candidate(t, version, 'classic')
-    const official = candidate(t, version, 'official')
+    const classic = await candidate(t, version, 'classic')
+    const official = await candidate(t, version, 'official')
     const original = read(classic)
     await prepareDeveloperId(official, version, fingerprint)
     await checkPair(classic, official, version)
@@ -148,11 +152,39 @@ test('the two Mac feeds stay disjoint across two releases, including the manifes
   }
 })
 
+test('a valid index taken from the other chip, the other line or an older build of the same size is refused', async t => {
+  const { prepareDeveloperId, checkPair } = require('./macos-dual-release.cjs')
+  const version = '1.0.0'
+  const classic = await candidate(t, version, 'classic')
+  const official = await candidate(t, version, 'official')
+  await prepareDeveloperId(official, version, fingerprint)
+  const own = developerIdArtifactNames(version, 'arm64').blockmap
+  const file = path.join(official, own)
+  const original = fs.readFileSync(file)
+  const cut = JSON.parse(gunzipSync(original).toString('utf8'))
+  assert.ok(cut.files[0].sizes.length > 1)
+  cut.files[0].sizes.pop()
+  cut.files[0].checksums.pop()
+  const second = JSON.parse(gunzipSync(original).toString('utf8'))
+  second.files.push(second.files[0])
+  for (const wrong of [
+    fs.readFileSync(path.join(official, developerIdArtifactNames(version, 'x64').blockmap)),
+    fs.readFileSync(path.join(classic, releaseArtifactNames(version, 'arm64').blockmap)),
+    gzipSync(JSON.stringify(cut)),
+    gzipSync(JSON.stringify(second)),
+  ]) {
+    fs.writeFileSync(file, wrong)
+    await assert.rejects(checkPair(classic, official, version), error => error.message === own + ' 不是这份更新包的差分索引')
+  }
+  fs.writeFileSync(file, original)
+  await checkPair(classic, official, version)
+})
+
 test('each missing Mac asset stops both feeds before publishing, including non-ZIP downloads', async t => {
   const { prepareDeveloperId, checkPair } = require('./macos-dual-release.cjs')
   const version = '1.0.0'
-  const classic = candidate(t, version, 'classic')
-  const official = candidate(t, version, 'official')
+  const classic = await candidate(t, version, 'classic')
+  const official = await candidate(t, version, 'official')
   await prepareDeveloperId(official, version, fingerprint)
   for (const dir of [classic, official]) {
     for (const file of fs.readdirSync(dir)) {
@@ -164,7 +196,7 @@ test('each missing Mac asset stops both feeds before publishing, including non-Z
   }
   await assert.rejects(checkPair(official, classic, version))
   await assert.rejects(checkPair(classic, official, '1.0.1'))
-  const duplicate = candidate(t, version, 'classic')
+  const duplicate = await candidate(t, version, 'classic')
   await prepareDeveloperId(duplicate, version, fingerprint)
   await assert.rejects(checkPair(classic, duplicate, version), /相同/)
   const doc = YAML.parse(read(official))

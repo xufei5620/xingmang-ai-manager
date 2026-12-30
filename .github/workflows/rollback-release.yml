@@ -161,10 +161,13 @@ jobs:
                   404) developer='' ;;
                   *) echo "::error::读取星芒站线上 Developer ID 清单失败（HTTP $developer_code）"; exit 1 ;;
                 esac
-                mode=$(node scripts/rollback-release.cjs mac-mode --free "$free" --developer-id "$developer")
+                mode=$(node scripts/rollback-release.cjs mac-mode --free "$free" --developer-id "$developer" --expect "$target")
               fi
               if [ "$code" = 404 ]; then echo "${label}线上没有 $manifest，跳过这个平台"; continue; fi
-              live=$(node scripts/rollback-release.cjs version --manifest "$current/$manifest" --name "$manifest")
+              # 上一次只退成了自签那条：坏版本还在正式线路上，要撤回、要比新旧的都是那一份。
+              live_manifest="$current/$manifest"
+              if [ "$mode" = finish-developer-id ]; then live_manifest=$developer; fi
+              live=$(node scripts/rollback-release.cjs version --manifest "$live_manifest" --name "$manifest")
               # 各平台分开判断（#547）：只有一边升到了坏版本时，另一边线上本来就是要退回
               # 的那一版，跳过它，别让它连带挡住另一边的回退。线上比目标还旧照样报错停下。
               action=$(node scripts/rollback-release.cjs plan --live "$live" --expect "$target")
@@ -174,7 +177,7 @@ jobs:
               fi
               code=$(curl --silent --show-error --max-time 60 --max-filesize 1048576 --output "$restore/$manifest" --write-out '%{http_code}' "$base/manifests/$target/$manifest")
               if [ "$code" = 404 ]; then
-                if [[ "$mode" = paired || ( "$target" = 0.2.28 && ( "$manifest" = latest.yml || "$manifest" = latest-mac.yml ) ) ]]; then
+                if [[ "$mode" != single || ( "$target" = 0.2.28 && ( "$manifest" = latest.yml || "$manifest" = latest-mac.yml ) ) ]]; then
                   echo "::error::${label}没有 $target 的 $manifest 备份，无法完整回退，什么也没改"
                   exit 1
                 fi
@@ -192,7 +195,16 @@ jobs:
                   api) expected=$API_MAC_SHA256 ;;
                 esac
                 node scripts/rollback-release.cjs check-mac --manifest "$restore/$manifest" --sha256 "$expected"
-                if [ "$mode" = paired ]; then
+                if [ "$mode" != single ]; then
+                  # 已经退成的那一条必须就是目标版的原件，说不清来源的混搭不补。自签那条直接比字节，
+                  # 正式那条在下面改用目标版的发布摘要核线上那份。
+                  live_digest=$XM_LIVE_DEVELOPER_ID_SHA256
+                  if [ "$mode" != paired ]; then echo "星芒站两条 Mac 线路上一次只退成了一条，核对后补完另一条"; fi
+                  if [ "$mode" = finish-free ]; then live_digest=$XM_DEVELOPER_ID_SHA256; fi
+                  if [ "$mode" = finish-developer-id ] && ! cmp -s "$current/$manifest" "$restore/$manifest"; then
+                    echo "::error::星芒站自签线路上的 $target 跟发布时的原件不同，来源不明，什么也没改"
+                    exit 1
+                  fi
                   mkdir -p "$restore/developer-id"
                   archive="$restore/developer-id/$manifest"
                   code=$(curl --silent --show-error --max-time 60 --max-filesize 1048576 --output "$archive" --write-out '%{http_code}' "$base/developer-id/manifests/$target/$manifest")
@@ -201,7 +213,7 @@ jobs:
                   node scripts/update-manifest-signature.cjs verify --manifest "$developer" --site xm
                   node scripts/update-manifest-signature.cjs verify --manifest "$archive" --site xm
                   node scripts/rollback-release.cjs check-mac --manifest "$archive" --sha256 "$XM_DEVELOPER_ID_SHA256" \
-                    --developer-id-live "$developer" --live-sha256 "$XM_LIVE_DEVELOPER_ID_SHA256"
+                    --developer-id-live "$developer" --live-sha256 "$live_digest"
                   node scripts/rollback-release.cjs verify --manifest "$archive" --name "$manifest" \
                     --expect "$target" --live "$live" --base "$base/developer-id"
                 fi
@@ -237,7 +249,7 @@ jobs:
               echo "${label}$manifest：线上 $live → 退回 $target"
               withdrawn="$withdrawn $live"
               platforms="$platforms $manifest"
-              if [ "$mode" = paired ]; then platforms="$platforms developer-id/$manifest"; fi
+              if [ "$mode" != single ]; then platforms="$platforms developer-id/$manifest"; fi
             done
             if [ -n "$platforms" ]; then anything=1; fi
             # 两个站都核完才写出结论：哪个站停在上面，两边都不会动。
