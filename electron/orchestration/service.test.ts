@@ -418,6 +418,35 @@ describe('teamwork permissions', () => {
     expect([read('甲.txt'), read('新.txt')]).toEqual(['甲', null])
   })
 
+  it('does not run an allowed command once the customer stops while the originals are still being saved', async () => {
+    fs.writeFileSync(at('甲.txt'), '甲')
+    const answers: boolean[] = []
+    const world = create(behaveWell(plan({ title: '改甲', writes: ['甲.txt'] }), {
+      work: async (turn) => { answers.push((await turn.request({ kind: 'command', command: 'echo 1' })).allow) },
+    }))
+    await start(world)
+    const { teamworkId, approvals } = await until(world, (snapshot) => snapshot.approvals.length > 0)
+    const { recorder } = world.rollback
+    const begin = recorder.beginCommand
+    let saved = () => {}
+    const saving = new Promise<void>((resolve) => {
+      recorder.beginCommand = async (...input) => {
+        resolve()
+        await new Promise<void>((done) => { saved = done })
+        return begin(...input)
+      }
+    })
+    const allowing = world.domain.respondApproval({ teamworkId, approvalId: approvals[0].approvalId, choice: 'allow-once' })
+    await saving
+    const stopping = world.domain.stop({ teamworkId })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    saved()
+    unwrap(await allowing)
+    expect(unwrap(await stopping).status).toBe('stopped')
+    expect(answers).toEqual([false])
+    expect(read('甲.txt')).toBe('甲')
+  })
+
   it('asks again when what it promised to undo can no longer be kept', async () => {
     fs.writeFileSync(at('甲.txt'), '甲')
     const allowed: boolean[] = []

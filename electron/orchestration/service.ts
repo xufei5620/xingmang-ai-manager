@@ -135,6 +135,8 @@ interface LiveRound {
   deniedCheck?: string
   /** 对话那边最后说的：工具关掉了没有。还没说的没有这一项。 */
   toolClosed?: boolean
+  /** 客户点了停止。停止跟放行排在同一队里，放行正在留原样的那条命令时，不能等排到了才知道。 */
+  stopRequested?: boolean
 }
 
 /** 叫停了、却没能确认关掉的工具。 */
@@ -1712,7 +1714,8 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     const { providerId } = live.round
     const commandRunId = await recorder.beginCommand(team.teamworkId, { providerId, providerName: providerOf(team, providerId)?.displayName ?? providerId })
     live.granted.set(portApprovalId, { changes: [], commandRunId })
-    if (await answerPort(live, portApprovalId, true) === false) {
+    const allow = !live.stopRequested
+    if (await answerPort(live, portApprovalId, allow) === false || !allow) {
       live.granted.delete(portApprovalId)
       await settleAction(team, live, { changes: [], commandRunId })
     }
@@ -1976,6 +1979,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       await loadOwner(lease)
       const team = teams.get(teamworkId)
       if (!team || ownerKey(team.owner) !== ownerKey(lease)) return refuse('TEAMWORK_NOT_FOUND', '没有找到这组任务。')
+      if (whilePending === 'stop' && isCurrent(lease)) for (const live of liveRoundsOf(team)) live.stopRequested = true
       return await enqueue(teamworkId, async () => {
         if (!isCurrent(lease) || teams.get(teamworkId) !== team) return refuse('ACCOUNT_SWITCHED', '账号已切换，请重新打开。')
         if (suspended) return notNow()
