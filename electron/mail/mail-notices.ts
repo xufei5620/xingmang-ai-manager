@@ -53,7 +53,8 @@ export function buildMailMessages({ isOff, settingsLost, readIssue, failing, rep
       const [, month, day] = dueDate.split('-')
       // 只在邮件页展示摘要。到期的系统提醒由邮件服务发，消息中心不再发第二次。
       return {
-        ...shared, key: `reminder:${mailId}:${dueDate}`, title: '邮件提醒', category: 'waiting', at, quiet: true,
+        target: { kind: 'page', page: 'mail', reminderId: mailId },
+        key: `reminder:${mailId}:${dueDate}`, title: '邮件提醒', category: 'waiting', at, quiet: true,
         detail: `有一封邮件的截止日期是 ${Number(month)} 月 ${Number(day)} 日`,
       }
     }),

@@ -73,6 +73,9 @@ describe('messages of the daily mail report', () => {
     const reminders = async () => unwrapMessages(await center.service.getSnapshot()).items.filter(({ title }) => title === '邮件提醒')
     const first = await reminders()
     expect(new Set(first.map(({ id }) => id)).size).toBe(2)
+    for (const { mailId } of items) {
+      expect(first.find(({ id }) => id.startsWith(`mail:reminder:${mailId}:`))?.target).toMatchObject({ reminderId: mailId })
+    }
     for (const item of first) {
       expect(item).toMatchObject({ unread: true, target: { kind: 'page', page: 'mail' }, at: bench.clock.toISOString() })
       for (const secret of ['陈越', 'chen@example.test', '茶杯', '报价', addressOf.qq, credential]) expect(JSON.stringify(item)).not.toContain(secret)

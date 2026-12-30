@@ -7,6 +7,7 @@ import { useLeaveGuard } from '../../pages/shared/unsaved-text'
 import { Button } from '../../ui/controls'
 import type { UiDomainApi } from '../bridge'
 import { mailMemoryOf } from '../page-drafts'
+import { mailReminderRequest } from '../page-request'
 import { unsavedWorkOf } from '../unsaved-work'
 import { defineHostPage, type HostPageProps } from './define'
 import { untilLoginEnds } from './launch-tool'
@@ -34,7 +35,7 @@ function MailHostPage({ domains, accountScope, signedIn, back, showToast, naviga
   // 同一个人续期只换接口。下一次点击之前先收起旧会话的操作，读到新状态再开放。
   // 旧页离开前收回全局提示里的邮件摘要，登录失效时也不等下一次绘制。
   useLayoutEffect(() => {
-    const stop = controller.start(signedIn ? domains.mail : null)
+    const stop = controller.start(signedIn ? domains.mail : null, mailReminderRequest(domains))
     const unsubscribe = untilLoginEnds(stop)
     return () => { unsubscribe(); stop() }
   }, [controller, domains, signedIn])

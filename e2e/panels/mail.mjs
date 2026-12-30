@@ -19,6 +19,26 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
   window.mailSessions = []
   window.mailViews = []
   const reminders = dueMail ? [{ reminderId: 'old-mail', dueDate: '2027-01-02', summary: '续费确认', mail: null }] : []
+  const messageDomains = {}
+  if (dueMail === 'messages') {
+    reminders.push({ reminderId: 'other-mail', dueDate: '2027-01-03', summary: '确认参会', mail: null })
+    const items = reminders.map(({ reminderId, dueDate }) => ({
+      id: `mail:reminder:${reminderId}:${dueDate}`, source: 'mail', category: 'waiting', title: '邮件提醒',
+      detail: `有一封邮件的截止日期是 1 月 ${Number(dueDate.slice(-2))} 日`, at: new Date().toISOString(),
+      unread: true, target: { kind: 'page', page: 'mail', reminderId },
+    }))
+    const snapshot = () => ({ categories: ['waiting'], items, unreadCount: items.filter((item) => item.unread).length })
+    messageDomains.messages = service({
+      subscribe: quiet, getSnapshot: async () => ok(snapshot()), takeRequested: async () => ok({ target: null }),
+      markRead: async ({ id }) => {
+        items.find((item) => item.id === id).unread = false
+        return ok(snapshot())
+      },
+    })
+    messageDomains.announcements = service({
+      subscribe: quiet, getSnapshot: async () => ok({ items: [], unreadCount: 0, popupId: null, loaded: true }),
+    })
+  }
   /** 交给主程序去连的，不记授权码。 */
   const mailConnections = []
   window.mailConnections = mailConnections
@@ -140,7 +160,7 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
     // 续上登录会换成新的一份，跟真的一样。
-    domains: { list: async () => ok({ ready: ['mail', 'closeWindow', ...(refusal === null && !holdMailCard ? [] : ['appCenter']), ...(updateReady ? ['updates'] : [])], failed: [] }), forSession: (revision) => ({ mail: mailForSession(revision), appCenter, updates, closeWindow }) },
+    domains: { list: async () => ok({ ready: ['mail', 'closeWindow', ...Object.keys(messageDomains), ...(refusal === null && !holdMailCard ? [] : ['appCenter']), ...(updateReady ? ['updates'] : [])], failed: [] }), forSession: (revision) => ({ mail: mailForSession(revision), appCenter, updates, closeWindow, ...messageDomains }) },
   }
 }
 
@@ -327,7 +347,7 @@ export default function register({ check, open, visit }) {
         await page.addInitScript(installFakeHost, options)
         await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
         const button = (name) => page.getByRole('button', { name, exact: typeof name === 'string' })
-        const entry = button('邮件汇报')
+        const entry = button(options.dueMail === 'messages' ? /^邮件汇报/ : '邮件汇报')
         const calls = (method) => page.evaluate((key) => window.mailCalls.filter((name) => name === key).length, method)
         await entry.click()
         await run(page, button, calls)
@@ -381,6 +401,27 @@ export default function register({ check, open, visit }) {
     assert.equal(await toast.count(), 0)
     await expectView(true, seen)
   }, { dueMail: true })
+
+  checkReader('mail reopens the selected reminder from messages after its toast expires and only confirms that one', async (page, button) => {
+    const toast = page.locator('.xm-toast')
+    await toast.getByText(/续费确认/).waitFor()
+    await toast.getByText(/确认参会/).waitFor()
+    await button('首页').first().click()
+    await button('消息，2 条未读').click()
+    await button('查看全部消息').click()
+    const center = page.locator('.message-center')
+    assert.equal(await center.getByText(/续费确认|确认参会/).count(), 0)
+    await center.getByText('有一封邮件的截止日期是 1 月 2 日').click()
+    await page.locator('.mail-report').waitFor()
+    await toast.waitFor()
+    assert.match(await toast.textContent(), /续费确认.*原汇报已清理/)
+    await toast.getByRole('button', { name: '知道了' }).click()
+    await toast.getByText(/确认参会/).waitFor()
+    await button('首页').first().click()
+    await button(/^邮件汇报/).click()
+    await toast.getByText(/确认参会/).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.mailViews.filter((input) => input.seenReminderId)), [{ seenReminderId: 'old-mail' }])
+  }, { dueMail: 'messages' })
 
   checkReader('mail protects edited replies and filled blanks before leaving, but not untouched or restored drafts', async (page, button, calls) => {
     await button(/订购 40 只茶杯/).click()

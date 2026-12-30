@@ -10,6 +10,7 @@ import { isMailProviderId, normalizeMailAddress } from './providers'
 
 /** 只存本机的邮件编号，限制连续手动更新时在设置文件里占用的空间。 */
 export const MAX_RETRY_IDS = 5_000
+export const MAX_REMINDERS = 1_000
 
 export interface StoredMailbox {
   readonly mailboxId: string
@@ -193,10 +194,12 @@ export interface StoredReminder {
   readonly summary: string
   /** 上一次核准的本地日期，旧记录没有，不能拿截止日推算。 */
   readonly checkedOn?: string
+  /** 到点时待查看的记录已满。即使过了截止日也要补发，不能按普通过期项清掉。 */
+  readonly waitingForSpace?: true
 }
 
 /** 已到期、还没打开的提醒。触发时间也要保留，重启时不能当成刚收到的。 */
-export interface DeliveredReminder extends Omit<StoredReminder, 'checkedOn'> {
+export interface DeliveredReminder extends Omit<StoredReminder, 'checkedOn' | 'waitingForSpace'> {
   readonly at: string
 }
 
@@ -525,18 +528,19 @@ function readReminder(reminder: Record<string, unknown>): StoredReminder {
 }
 
 export function parseReminderInbox(value: unknown): readonly DeliveredReminder[] | null {
-  return parse(() => list(record(value).delivered, 1_000, (item) => {
+  return parse(() => list(record(value).delivered, MAX_REMINDERS, (item) => {
     const reminder = record(item)
     return { ...readReminder(reminder), at: moment(reminder.at) }
   }))
 }
 
 export function parseMailReminders(value: unknown): readonly StoredReminder[] | null {
-  return parse(() => list(record(value).reminders, 1_000, (item) => {
+  return parse(() => list(record(value).reminders, MAX_REMINDERS, (item) => {
     const reminder = record(item)
     const checkedOn = reminder.checkedOn
     return {
       ...readReminder(reminder),
+      ...(reminder.waitingForSpace === true && { waitingForSpace: true as const }),
       ...(typeof checkedOn === 'string' && parseDayText(checkedOn) !== null ? { checkedOn } : {}),
     }
   }))

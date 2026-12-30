@@ -14,7 +14,7 @@ import { buildDigestMessages, buildDraftMessages, buildTranslationMessages, read
 import { collectFrequentSenders, collectMailbox, countSenders, createMailboxId, createRunBudget, InterruptedCollection, openMailbox, readSenderCount, resolveMissedSince, resolveWindowStart, screenMail } from './mail-collect'
 import { formatDay, localDay, parseDayText } from './mail-dates'
 import { applyEdit, CLOCK_MARGIN_MS, disconnectHistory, emptyMailHistory, importHistory, mergeRecoveredHistory, recordHandover, rememberEdit, REPORT_DAYS, restoreHistory, trimHistory } from './mail-history'
-import { defaultMailProfile, isDailyTime, mailAiFamilies, MAX_DRAFTS, MAX_RETRY_IDS, type DeliveredReminder, type StoredFilteredMail, type StoredMail, type StoredMailHistory, type StoredMailbox, type StoredProfile, type StoredReminder, type StoredReport } from './mail-records'
+import { defaultMailProfile, isDailyTime, mailAiFamilies, MAX_DRAFTS, MAX_REMINDERS, MAX_RETRY_IDS, type DeliveredReminder, type StoredFilteredMail, type StoredMail, type StoredMailHistory, type StoredMailbox, type StoredProfile, type StoredReminder, type StoredReport } from './mail-records'
 import { buildMailBody, buildReportSummary, buildReportView, canRemind, isSuspicious, resolveRerun, sortReports } from './mail-report'
 import { describeCustomRules, normalizeKeyword, type MailRuleSettings } from './mail-rules'
 import {
@@ -1226,8 +1226,13 @@ export function createMailService(options: MailServiceOptions): MailService {
       for (const reminder of session.reminders) {
         if (delivered.has(reminder.mailId)) continue
         const days = (parseDayText(reminder.dueDate) ?? 0) - today
-        if (canNotify && (days === 0 || (days === 1 && moment.getHours() >= REMINDER_HOUR))) {
-          const { checkedOn: _checked, ...content } = reminder
+        if (canNotify && (days === 0 || (days === 1 && moment.getHours() >= REMINDER_HOUR) || (days < 0 && reminder.waitingForSpace))) {
+          // 旧版已接受的两份记录合起来可能超过上限。先交接放得下的，其余下次心跳再试。
+          if (session.delivered.length + found.length >= MAX_REMINDERS) {
+            keep.push(reminder.waitingForSpace ? reminder : { ...reminder, waitingForSpace: true })
+            continue
+          }
+          const { checkedOn: _checked, waitingForSpace: _waiting, ...content } = reminder
           found.push({ ...content, at: moment.toISOString() })
           delivered.add(reminder.mailId)
           continue
@@ -1564,6 +1569,11 @@ export function createMailService(options: MailServiceOptions): MailService {
         if (input.on) {
           const moment = now()
           if (!dueDate || !canRemind(mail, moment)) throw new MailFailure('NOT_AVAILABLE_FOR_MAIL', '期限不足两天或日期不明确，无法提醒')
+          // 设置成功就给到期那天留出位置。交接时断电留下的同一封信只算一次。
+          const reserved = new Set([...session.delivered, ...session.reminders].map((item) => item.mailId))
+          if (!reserved.has(mailId) && reserved.size >= MAX_REMINDERS) {
+            throw new MailFailure('NOT_AVAILABLE_FOR_MAIL', `邮件提醒已达 ${MAX_REMINDERS} 条上限，请先查看到期提醒或取消其他提醒`)
+          }
           const today = localDay(moment)
           const checkedOn = session.canNotifyReminders(today * DAY_MS) ? formatDay(today) : undefined
           others.push({ mailId, mailboxId, connectionId: connectionOf(session, mailboxId), dueDate, summary: mail.conclusion?.summary ?? mail.subject, checkedOn })
