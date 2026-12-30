@@ -127,6 +127,7 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
   const [voice, setVoice] = useState<VoiceInputState>(scenario.voice ?? { status: 'needs-download', sizeLabel: '241 MB' })
   const [desktopControl, setDesktopControl] = useState(scenario.desktopControl ?? 'off')
   const { toast, show: showToast, dismiss: dismissToast } = useToast()
+  const [firstNotice] = useState(() => Symbol())
   const notYet = () => showToast({ text: '这一步还没做' })
   function goTo(id: string, from: 'page' | 'sidebar' = 'page') {
     const place = findPreviewPage(id)?.place
@@ -158,7 +159,8 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
 
   useEffect(() => {
     const firstToast = start.toast ?? scenario.toast
-    if (firstToast) showToast(firstToast)
+    // 开发模式这里会跑两遍，同一条只占一个位置。
+    if (firstToast) showToast({ ...firstToast, actionGroup: firstNotice })
     const steps = scenario.open === undefined ? [] : [scenario.open].flat()
     let next = 0
     let frame = 0
@@ -175,7 +177,7 @@ function PreviewWindow({ start, onRestart }: { start: PreviewStart; onRestart(ne
     }
     frame = requestAnimationFrame(clickNext)
     return () => cancelAnimationFrame(frame)
-  }, [scenario, start, showToast])
+  }, [scenario, start, showToast, firstNotice])
 
   const closePanel = () => setPanel(undefined)
   const popoverSide = narrow ? 'collapsed' as const : 'expanded' as const

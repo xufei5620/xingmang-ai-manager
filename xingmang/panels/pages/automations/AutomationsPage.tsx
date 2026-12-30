@@ -194,6 +194,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
   useUnsavedText('自动任务', changed)
   /** 收下的那一次试运行，按上面同一件事记着。 */
   const trials = useRef(new Map<string, string>())
+  const trialNotices = useRef(new Map<string, symbol>())
   // 填写窗口开着时整页被换掉（登录过期去了登录页），跟点关闭一样留着。
   const leave = useRef(keepNewTask)
   useEffect(() => { leave.current = keepNewTask })
@@ -347,7 +348,10 @@ export function AutomationsPage(props: AutomationsPageProps) {
         return
       }
       trials.current.set(key, run.runId)
-      onNotify({ text: '正在试运行', actionLabel: '取消', onAction: () => stop(run.runId) })
+      // 还是那一次，提示也只占一个位置，不一条条排着。
+      const actionGroup = trialNotices.current.get(run.runId) ?? Symbol()
+      trialNotices.current.set(run.runId, actionGroup)
+      onNotify({ text: '正在试运行', actionLabel: '取消', actionGroup, onAction: () => stop(run.runId) })
     })
   }
 

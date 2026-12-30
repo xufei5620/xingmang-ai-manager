@@ -830,15 +830,14 @@ describe('canvas video', () => {
     await f.seen(() => expect(f.asked.polls).toBeGreaterThan(0))
     first.host.dispose()
     const away = path.join(f.base, '拔走的盘')
-    await fs.promises.rename(f.mediaRoot, away)
+    await f.moveDisk(f.mediaRoot, away)
     f.answers.poll = completed
     await f.switchAccount(7).catch(() => undefined)
     const opened = f.open()
     await opened.host.resumeVideos()
     expect(f.asked.downloads).toBe(0)
-    await fs.promises.rm(f.mediaRoot, { recursive: true, force: true })
-    await fs.promises.rename(away, f.mediaRoot)
-    await vi.waitFor(async () => expect(await listed(opened)).toMatchObject([{ status: 'done', assetId: expect.any(String) }]))
+    await f.moveDisk(away, f.mediaRoot)
+    await f.stored(async () => expect(await listed(opened)).toMatchObject([{ status: 'done', assetId: expect.any(String) }]))
     expect(f.sent).toHaveLength(1)
   })
 

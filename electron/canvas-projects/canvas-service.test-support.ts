@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
 import path from 'node:path'
 import { expect, vi } from 'vitest'
 import type { CanvasDomainEvent, CanvasGenerateImagesInput, CanvasTurn } from '../ui-bridge/core/canvas-contract'
@@ -136,6 +137,17 @@ export async function canvasServiceFixture(options: Partial<CanvasServiceOptions
       await vi.waitFor(() => {
         const { paid, local, videos } = host.activeWork()
         if (paid + local + videos) throw new Error('still working')
+      }, { timeout: 25_000, interval: 10 })
+    },
+    /** 写盘的结果要从盘上读回来才看得见的，用这个等：没有事件叫醒 `seen`，慢的机器上也要几秒。 */
+    async stored(check: () => Promise<unknown>) {
+      await vi.waitFor(check, { timeout: 25_000, interval: 10 })
+    },
+    /** 拔掉、接回素材盘。Windows 上里面有文件正开着时不让改名，等那一次写完再挪。 */
+    async moveDisk(from: string, to: string) {
+      await vi.waitFor(async () => {
+        await fs.promises.rm(to, { recursive: true, force: true })
+        await fs.promises.rename(from, to)
       }, { timeout: 25_000, interval: 10 })
     },
   }

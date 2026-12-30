@@ -1,6 +1,7 @@
 import type { AutomationDomainService, AutomationOverview, AutomationTaskDraft } from '../../../core/automation-contract'
 import type { UiResult } from '../../../core/index'
 import type { DesktopPlatform } from '../../app/types'
+import type { ToastMessage } from '../../ui/Toast'
 
 /** 推荐任务要靠它才做得成。传进来的名单里没有的，这条推荐就不显示。 */
 export type AutomationNeed = 'web' | 'image' | 'calendar' | 'shop' | 'payment'
@@ -65,5 +66,5 @@ export interface AutomationsPageProps {
   onOpenBotPreset?(templateId: string): void
   /** 不给就不显示「添加插件」。 */
   onAddPlugin?(): void
-  onNotify(message: { text: string; actionLabel?: string; onAction?(): void }): void
+  onNotify(message: Pick<ToastMessage, 'text' | 'actionLabel' | 'actionGroup' | 'onAction'>): void
 }

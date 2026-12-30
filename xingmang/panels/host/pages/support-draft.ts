@@ -13,6 +13,9 @@ interface DraftMemory {
   unsavedText: boolean
 }
 
+// 反复打开又关掉时，只有最后一次的结果是真的，前面的不排在它前头。
+const keepEditing = Symbol()
+
 // 只有这次登录能用截图。切换页面或续期仍用同一份，换人、退出后不再能取到。
 const memories = new WeakMap<object, DraftMemory>()
 
@@ -114,7 +117,7 @@ export function useSupportDraft({ accountScope, signedIn, domains: { diagnostics
     const text = !saved ? '草稿未能保存到本机，重新打开时可能不是最新内容'
       : !signedIn || !memory.loaded ? '内容仅在本次使用期间保留'
         : kept.screenshot ? '内容已保留，退出星芒后截图会清除' : '内容已保留'
-    showToast({ text, actionLabel: '继续编辑', onAction: () => { if (current()) display(kept) } })
+    showToast({ text, actionLabel: '继续编辑', actionGroup: keepEditing, onAction: () => { if (current()) display(kept) } })
   }
 
   function sent() {

@@ -9,6 +9,9 @@ import type { WorksApi } from './HostWork'
 /** 登录时提示里的「查看」，只交给发起这次查看的账号。 */
 export const recoveredWorksRequest = createPageRequest<object>()
 
+// 重新进这一页以后，上一次那个按钮就没用了，不能排在这一次前头。
+const readAgain = Symbol()
+
 interface HistoryView {
   readonly api: WorksApi
   readonly page: WorkHistoryPage
@@ -55,7 +58,7 @@ export function useWorkHistory(
       const error = revealMedia ? '找回的作品暂时读不到，请重新读取' : '以前的内容暂时读不到，请重新读取'
       if (!input.section) {
         setView(undefined)
-        showToast({ text: error, signal: recovery, actionLabel: '重新读取', onAction: () => { if (current()) void load(input, recovery) } })
+        showToast({ text: error, signal: recovery, actionLabel: '重新读取', actionGroup: readAgain, onAction: () => { if (current()) void load(input, recovery) } })
       } else {
         setView((old) => old?.api === api ? { ...old, busy: false, error } : undefined)
       }
