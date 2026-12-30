@@ -17,7 +17,7 @@ import { createInstallFailureObserver } from '../../usage-stats'
 import { toolInstallWorkLabel, type UiDomainEnvironment, type UiDomainRuntime } from './types'
 
 // 顺序就是按钮的顺序；Esc、关掉弹框都算取消。
-const expiredKeyChoices: readonly ExpiredKeyChoice[] = ['replace', 'keep', 'cancel']
+const accountChoices: readonly ExpiredKeyChoice[] = ['replace', 'keep', 'cancel']
 
 export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainRuntime<AgentsDomainService> {
   const { systemService, hostOptions } = environment
@@ -61,6 +61,8 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
     macCodexLaunchTime: probeMacosCodexLaunchTime,
     macCodexSettings: createMacCodexSettings(environment.userDataDirectory, hostOptions.providerRoots),
     homeDirectory: hostOptions.providerRoots?.userHome ?? os.homedir(),
+    launchChoiceDirectory: path.join(environment.userDataDirectory, 'tool-launch-choices'),
+    inspectExternalClient: tool => systemService.scanExternalClient(tool),
     operations,
     system: {
       scan: (force) => systemService.scanSystem(force),
@@ -77,6 +79,19 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
     beginAccountWork: () => environment.accountWork.queue(),
     windowTarget: () => environment.mainWindow()?.webContents ?? null,
     ...(confirmElevatedInstall ? { confirmElevatedInstall } : {}),
+    async confirmAnotherAccount(toolName) {
+      const response = await ask({
+        type: 'question',
+        title: '确认使用的账号',
+        message: `${toolName} 正在使用另一个账号`,
+        detail: '照旧打开会继续使用另一个账号的额度。选了「照旧打开」，当前账号下次打开这个工具时就不再询问。您也可以随时在「AI 智能体」里切换。',
+        buttons: ['换成当前账号并打开', '照旧打开', '取消'],
+        defaultId: 2,
+        cancelId: 2,
+        noLink: true,
+      })
+      return accountChoices[response] ?? 'cancel'
+    },
     async confirmExpiredKey(toolName) {
       const options: MessageBoxOptions = {
         type: 'question',
@@ -89,7 +104,7 @@ export function createAgentsRuntime(environment: UiDomainEnvironment): UiDomainR
         noLink: true,
       }
       const response = await ask(options)
-      return expiredKeyChoices[response] ?? 'cancel'
+      return accountChoices[response] ?? 'cancel'
     },
     async openDirectory(directory) {
       // 只打开文件夹。路径来自检测结果，这里再确认一次它不是能运行的文件。

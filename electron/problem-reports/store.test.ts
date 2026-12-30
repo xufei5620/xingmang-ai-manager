@@ -198,6 +198,53 @@ describe('problem report store', () => {
     expect(await store.record({ ...reports[100], day: '20270104' })).toBe(true)
   })
 
+  it.each(['detail', 'count'] as const)('remembers an ambiguous %s across opt-out but drops all pending bodies', async (channel) => {
+    const store = open()
+    await store.record(report)
+    const slot = channel === 'detail' ? await store.reserveDetail() : await store.reserveCounts('/stats')
+    await slot!.settle('unknown')
+    await store.record(second)
+    batch = null
+    await store.clear()
+    batch = randomUUID()
+    const resumed = open()
+    expect(await resumed.record(report)).toBe(false)
+    expect(JSON.parse(await readFile(file, 'utf8')).rows).toEqual([
+      { day: report.day, code: report.code, detail: null, count: null },
+    ])
+    expect(await resumed.reserveDetail()).toBeNull()
+    expect(await resumed.reserveCounts('/stats')).toBeNull()
+    expect(await resumed.record(second)).toBe(true)
+  })
+
+  it('keeps receipts even when the switch changes before either local acknowledgement', async () => {
+    const store = open()
+    await store.record(report)
+    const detail = await store.reserveDetail()
+    const counts = await store.reserveCounts('/stats')
+    batch = randomUUID()
+    const resumed = open()
+    expect(await resumed.record(report)).toBe(false)
+    await detail!.settle('sent')
+    await counts!.settle('sent')
+    expect(await resumed.reserveDetail()).toBeNull()
+    expect(await resumed.reserveCounts('/stats')).toBeNull()
+    expect(await resumed.record(report)).toBe(false)
+  })
+
+  it('clears definitely unsent reports and allows a fresh occurrence after re-enabling', async () => {
+    const store = open()
+    await store.record(report)
+    await (await store.reserveDetail())!.settle('unsent')
+    await (await store.reserveCounts('/stats'))!.settle('unsent')
+    batch = null
+    await store.clear()
+    await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' })
+    batch = randomUUID()
+    expect(await store.record(report)).toBe(true)
+    expect((await store.reserveDetail())?.report).toEqual(report)
+  })
+
   it('clears while disabled and fences previous receipts after re-enabling', async () => {
     const store = open()
     await store.record(report)
@@ -208,10 +255,14 @@ describe('problem report store', () => {
     await counts!.settle('unsent')
     expect(await store.record(report)).toBe(false)
     expect(await store.reserveCounts('/stats')).toBeNull()
-    await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(JSON.parse(await readFile(file, 'utf8')).rows).toEqual([
+      { day: report.day, code: report.code, detail: null, count: null },
+    ])
     batch = randomUUID()
-    expect(await store.record(report)).toBe(true)
+    expect(await store.record(report)).toBe(false)
+    expect(await store.record(second)).toBe(true)
     const newDetail = await store.reserveDetail()
+    expect(newDetail?.report).toEqual(second)
     await detail!.settle('unsent')
     expect(await store.reserveDetail()).toBeNull()
     await newDetail!.settle('unsent')
@@ -263,10 +314,14 @@ describe('problem report store', () => {
 
   it('stores only rebuilt fields even with random additional input', async () => {
     await fc.assert(fc.asyncProperty(fc.jsonValue(), async extra => {
-      await open().record({ ...report, ...{ extra } })
+      expect(await open().record({ ...report, ...{ extra } })).toBe(true)
       expect(await readFile(file, 'utf8')).not.toContain('"extra"')
-      expect((await open().reserveDetail())?.report).toEqual(report)
+      const detail = await open().reserveDetail()
+      expect(detail?.report).toEqual(report)
+      // No network request was made. Leave the next sample a fresh occurrence.
+      await detail!.settle('unsent')
       await open().clear()
+      await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' })
     }), { numRuns: 5 })
   })
 

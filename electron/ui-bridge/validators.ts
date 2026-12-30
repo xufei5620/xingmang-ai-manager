@@ -638,7 +638,7 @@ function parseFolderMove(value: unknown, id: string | null): ChatSaveDraftInput[
 
 /** 正文不修剪，客户怎么写的就怎么存回去。是谁的、哪一段对话，由对话服务对着当前账号再查一遍。 */
 function validateSaveDraft(args: readonly unknown[]): ChatSaveDraftInput {
-  const obj = requirePlainObject(requireSingleArg(args), ['owner', 'conversationId', 'text', 'homeOverflow', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'forkDraftChoice', 'heldQuestions', 'folderMove'], '未发送文字参数')
+  const obj = requirePlainObject(requireSingleArg(args), ['owner', 'conversationId', 'text', 'homeOverflow', 'homeFolderId', 'extras', 'unconfirmedText', 'unconfirmedExtras', 'unconfirmedRepeats', 'continuation', 'forkDraftChoice', 'heldQuestions', 'folderMove'], '未发送文字参数')
   const owner = requirePlainObject(obj.owner, ['siteId', 'userId'], '账号参数')
   const { siteId } = owner
   if (siteId !== 'xm' && siteId !== 'api') fail('账号参数格式错误')
@@ -653,6 +653,8 @@ function validateSaveDraft(args: readonly unknown[]): ChatSaveDraftInput {
   if (obj.forkDraftChoice !== undefined && (obj.conversationId === null || !text.trim())) fail('接续草稿选项格式错误')
   if (obj.heldQuestions !== undefined && obj.conversationId === null) fail('未发送的问题格式错误')
   const conversationId = obj.conversationId === null ? null : requireIdentifier(obj.conversationId, '对话标识')
+  const choices = extras === undefined ? undefined : parseDraftExtras(extras)
+  if (obj.homeFolderId !== undefined && (conversationId !== null || choices?.filter(item => item.kind === 'folder').length !== 1)) fail('草稿文件夹格式错误')
   if (obj.folderMove !== undefined && (!text.trim() || unconfirmedText !== undefined || continuation)) fail('草稿交接格式错误')
   return {
     owner: { siteId, userId: requireSafeIntInRange(owner.userId, '账号标识', 1, Number.MAX_SAFE_INTEGER) },
@@ -663,7 +665,8 @@ function validateSaveDraft(args: readonly unknown[]): ChatSaveDraftInput {
     ...(obj.folderMove !== undefined && { folderMove: parseFolderMove(obj.folderMove, conversationId) }),
     text,
     ...(homeOverflow !== undefined && { homeOverflow }),
-    ...(extras !== undefined ? { extras: parseDraftExtras(extras) } : {}),
+    ...(obj.homeFolderId !== undefined && { homeFolderId: requireIdentifier(obj.homeFolderId, '草稿文件夹标识') }),
+    ...(choices && { extras: choices }),
     ...(unconfirmedText !== undefined ? { unconfirmedText } : {}),
     ...(unconfirmedExtras !== undefined ? { unconfirmedExtras: parseDraftExtras(unconfirmedExtras) } : {}),
     ...(unconfirmedRepeats !== undefined ? { unconfirmedRepeats: requireSafeIntInRange(unconfirmedRepeats, '未发送文字重复次数', 0, 1_000_000) } : {}),

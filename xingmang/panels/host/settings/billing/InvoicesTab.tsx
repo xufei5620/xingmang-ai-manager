@@ -11,7 +11,6 @@ import type { Day } from '../../../pages/settings/records/calendar'
 import { useUnsavedText } from '../../../pages/shared/unsaved-text'
 import type { ToastMessage } from '../../../ui/Toast'
 import type { UiDomainApis } from '../../bridge'
-import { useLatestRequest } from '../../latest-request'
 import { settle, useLoaded, type Loaded } from '../use-loaded'
 import { copyText } from './copy'
 import type {} from './domains'
@@ -42,6 +41,7 @@ export interface InvoicesTabProps {
   readonly invoice: InvoiceApi
   /** 可开票的订单、抬头和默认设置。订单页也要用，所以由外面读。 */
   readonly overview: Loaded<InvoiceOverview>
+  readonly overviewFailure?: string
   readonly today: Day
   /** 从哪一笔订单点“开发票”过来的。 */
   readonly startOrderRef: string | null
@@ -86,22 +86,31 @@ interface RequestList {
   readonly nextCursor: string | null
 }
 
-export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrderRef, showOrderRef, refreshOverview, retryOverview, onShowOrders, showToast }: InvoicesTabProps) {
+export function InvoicesTab({ invoice, overview: loadedOverview, overviewFailure, today, startOrderRef, showOrderRef, refreshOverview, retryOverview, onShowOrders, showToast }: InvoicesTabProps) {
   const overview = loadedOverview.status === 'ready' ? loadedOverview.value : null
   const loadRequests = useCallback(async (): Promise<UiResult<RequestList, string>> => {
     const result = await invoice.listRequests()
     return result.ok ? uiOk({ requests: result.data.requests, nextCursor: result.data.nextCursor }) : result
   }, [invoice])
-  const { data: firstPage, refresh: refreshRequests, retry: retryRequests } = useLoaded(loadRequests)
+  const { data: firstPage, refresh: refreshRequests, refreshFailure, retry: retryRequests } = useLoaded(loadRequests, { retryOnReconnect: true })
   const [older, setOlder] = useState<RequestList | null>(null)
-  const [loadingMore, setLoadingMore] = useState(false)
-  // 第一页重读过，后面几页的次序就不作数了，从头再翻。
-  // 第一页重读以后，还在路上的下一页接的是旧的那份，回来了也不能要，不然中间会缺一段。
-  const list = useLatestRequest()
+  const [next, setNext] = useState<{ first: RequestList; cursor: string } | null>(null)
+  // 游标只对当时的第一页有效。换过第一页，不能把之前挂起的结果拼上去，也不能联网再追旧游标。
+  const active = !!next && firstPage.status === 'ready' && firstPage.value === next.first && !refreshFailure
+  const readMore = useCallback(async () => next ? invoice.listRequests({ cursor: next.cursor }) : uiOk(null), [invoice, next])
+  const { data: more, retry: retryMore } = useLoaded(readMore, { enabled: active, retryOnReconnect: true })
+  const loadingMore = active && more.status !== 'failed'
+  const moreFailure = active && more.status === 'failed' ? more.message : undefined
   useEffect(() => {
-    list.invalidate()
+    setNext(null)
     setOlder(null)
-  }, [firstPage, list])
+  }, [firstPage])
+  useEffect(() => {
+    if (!active || more.status !== 'ready' || !more.value) return
+    const page = more.value
+    setOlder((shown) => ({ requests: [...shown?.requests ?? [], ...page.requests], nextCursor: page.nextCursor }))
+    setNext(null)
+  }, [active, more])
 
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [busyRequestId, setBusyRequestId] = useState<string | null>(null)
@@ -143,13 +152,13 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
   /** 已经替客户找过的那一笔。找到、翻完、没读到都算找过，之后不再替客户展开。 */
   const shownOrder = useRef<string | null>(null)
   useEffect(() => {
-    if (showOrderRef === null || shownOrder.current === showOrderRef || firstPage.status !== 'ready' || loadingMore) return
+    if (showOrderRef === null || shownOrder.current === showOrderRef || firstPage.status !== 'ready' || loadingMore || moreFailure || refreshFailure) return
     const request = [...firstPage.value.requests, ...older?.requests ?? []].find(({ orderRefs }) => orderRefs.includes(showOrderRef))
     if (request) setExpandedId(request.id)
     if (request || (older ?? firstPage.value).nextCursor === null) shownOrder.current = showOrderRef
     // 开得早的不在第一页，接着往后翻。
-    else void loadMore()
-  }, [firstPage, older, loadingMore, showOrderRef])
+    else loadMore()
+  }, [firstPage, older, loadingMore, moreFailure, refreshFailure, showOrderRef])
 
   function report(message: string) {
     showToast({ text: message })
@@ -279,24 +288,17 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
     void refreshOverview()
   }
 
-  async function loadMore() {
-    const cursor = (older ?? (firstPage.status === 'ready' ? firstPage.value : null))?.nextCursor
-    if (!cursor || loadingMore) return
-    setLoadingMore(true)
-    const current = list.capture()
-    const result = await settle(() => invoice.listRequests({ cursor }))
-    setLoadingMore(false)
-    if (!current()) return
-    if (!result.ok) {
-      // 替客户往后翻时没读到就停下，剩下的由客户自己点。
-      shownOrder.current = showOrderRef
-      return report(result.error.customerMessage)
-    }
-    setOlder((shown) => ({ requests: [...shown?.requests ?? [], ...result.data.requests], nextCursor: result.data.nextCursor }))
+  function loadMore() {
+    if (firstPage.status !== 'ready' || loadingMore) return
+    if (moreFailure) return retryMore()
+    const cursor = (older ?? firstPage.value).nextCursor
+    if (cursor) setNext({ first: firstPage.value, cursor })
   }
 
   const defaultProfile = overview ? findProfile(overview.profiles, overview.defaults.profileId) : null
-  const data: InvoicesData = overview && firstPage.status === 'ready'
+  const failure = overviewFailure || refreshFailure
+  const data: InvoicesData = failure ? { status: 'failed', message: failure }
+    : overview && firstPage.status === 'ready'
     ? { status: 'ready', overview, requests: [...firstPage.value.requests, ...older?.requests ?? []], hasMore: (older ?? firstPage.value).nextCursor !== null }
     : loadedOverview.status === 'failed' ? loadedOverview : firstPage.status === 'failed' ? firstPage : { status: 'loading' }
 
@@ -308,6 +310,7 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
         expandedId={expandedId}
         busyRequestId={busyRequestId}
         loadingMore={loadingMore}
+        moreFailure={moreFailure}
         onExpand={setExpandedId}
         onShowOrders={onShowOrders}
         onCreate={() => overview && openDraft(createInvoiceDraft(overview))}
@@ -325,10 +328,11 @@ export function InvoicesTab({ invoice, overview: loadedOverview, today, startOrd
         onReissue={(request) => overview && openDraft(createReplacementDraft(overview, request, 'reissue'))}
         onRepeat={(request) => overview && openDraft(createRepeatDraft(overview, request))}
         onCopy={(text) => copyText(text, showToast)}
-        onLoadMore={() => void loadMore()}
+        onLoadMore={loadMore}
         onRetry={() => {
-          if (loadedOverview.status === 'failed') retryOverview()
+          retryOverview()
           if (firstPage.status === 'failed') retryRequests()
+          else if (refreshFailure) void refreshRequests()
         }}
       />
       {overview && draft && step?.kind === 'request' && (

@@ -102,12 +102,15 @@ function createTurnReporter(
         })
         return
       case 'turn-stopped':
-        last = toolClosed => ({ ...scope, type: 'stopped', toolClosed, reason: event.reason ?? null, hasProgress: event.hasProgress, requestSent: event.requestSent })
-        return
-      case 'turn-failed':
-        last = toolClosed => ({
-          ...scope, type: 'failed', toolClosed, error: event.error, reason: event.stopReason ?? null, hasProgress: event.hasProgress, requestSent: event.requestSent,
-        })
+      case 'turn-failed': {
+        const interrupted = {
+          ...scope, hasProgress: event.hasProgress, requestSent: event.requestSent,
+          ...(event.sendUnconfirmed ? { sendUnconfirmed: true as const } : {}),
+        }
+        last = toolClosed => event.type === 'turn-stopped'
+          ? { ...interrupted, type: 'stopped', toolClosed, reason: event.reason ?? null }
+          : { ...interrupted, type: 'failed', toolClosed, error: event.error, reason: event.stopReason ?? null }
+      }
     }
   }
 
@@ -168,7 +171,8 @@ export function connectHostedChats({ currentLease, home, hidden }: HostedChatDep
         const folder = projectPath === null ? null : await owned({ lease }, () => service.hosted.grantFolder(projectPath))
         if (folder && !folder.ok) return folder
         const { permissionMode } = turnPermission(permission)
-        const created = await owned({ lease }, () => service.createConversation({
+        const create = origin === 'automation' ? service.hosted.createAutomationConversation : service.createConversation
+        const created = await owned({ lease }, () => create({
           providerId, permissionMode, title, modelId, reasoningEffort, ...(folder ? { projectFolderId: folder.data.folderId } : {}),
         }))
         return created.ok ? { ok: true, data: { conversationId: created.data.conversationId } } : created

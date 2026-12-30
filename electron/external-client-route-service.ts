@@ -53,9 +53,10 @@ import {
   inspectExternalToolConnection,
   resolveExternalToolProbeCredential,
   saveExternalToolConfig,
+  switchWorkBuddyAccount,
 } from './external-tool-config'
 import { isReplacedManagedKey, type StoredManagedCliKey } from './managed-cli-key-store'
-import { type RelayEndpointId, type RelaySite, relaySiteProviderBaseUrlVariants } from './relay-sites'
+import { type RelayEndpointId, type RelaySite, relayRouteSiteIds, relaySiteProviderBaseUrlVariants } from './relay-sites'
 import { redactHomeDirectory } from './startup-log'
 import type { RendererMessageTarget } from './system-service'
 import type { ServiceContext } from './system-service-context'
@@ -478,7 +479,8 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     const attempt = captureExternalRouteAttempt()
     // 本机盘点几分钟内复用（见 external-client-runtime 的缓存），配置每次都重读：
     // 保存配置之后那次刷新要看到的正是刚写下去的那份。
-    const clients = await followExternalClientRoutes(await externalClientRuntime.scan({ force }), attempt)
+    const followed = await followExternalClientRoutes(await externalClientRuntime.scan({ force }), attempt)
+    const clients = await markOtherAccounts(followed, attempt)
     // 反馈报告要答「客户端装没装、什么版本、配置指没指向当前账号」，而生成报告
     // 时不该再发一轮探测（同 latestTraySystem 的取舍）。这份快照就是那一段的
     // 数据源：只在用户自己点检测时更新。
@@ -500,7 +502,53 @@ export function createExternalClientRouteService(context: ServiceContext, depend
    * 用不着跟线路、换 Key，整轮检测时再跟。不落盘、不改反馈报告那份快照，那两份都要每家各一条的整份。
    */
   async function scanExternalClient(tool: ExternalToolId): Promise<ExternalClientStatus> {
-    return describeExternalClient(await externalClientRuntime.scanOne(tool))
+    const attempt = captureExternalRouteAttempt()
+    const client = await describeExternalClient(await externalClientRuntime.scanOne(tool))
+    return (await markOtherAccounts([client], attempt))[0]
+  }
+
+  /**
+   * 1.0 只在给界面的本次检测结果上标记。先按原有规则认当前账号（WorkBuddy 里它的模型可能排在旧账号后面），
+   * 再看剩下的：只认本机确实给别的账号写过、现在还启用的同一份，两站、各条线路都算。不能凭 other 猜。
+   */
+  async function markOtherAccounts(clients: ExternalClientStatus[], attempt: ExternalRouteAttempt): Promise<ExternalClientStatus[]> {
+    const matches = await otherAccountCredentials(clients, attempt)
+    if (!matches.size || !attempt.current()) return clients
+    return clients.map((client) => {
+      const found = matches.get(client.tool)
+      return found ? { ...client, model: found.model, usesAnotherAccount: true } : client
+    })
+  }
+
+  // 仅在主进程内使用。确认换号时排进写队列后重新读取，不能把检测结果当成写入授权。
+  async function otherAccountCredentials(clients: ExternalClientStatus[], attempt: ExternalRouteAttempt) {
+    const result = new Map<ExternalToolId, ExternalClientKeyCredential>()
+    if (!serviceOptions.preserveExternalClientAccount || !attempt.owner || !attempt.current()) return result
+    const candidates = clients.filter((client) => isActiveExternalToolId(client.tool) && client.installed && !client.detectionError
+      && client.configurationSource === 'other' && !client.configurationError && !client.officialAccount && !client.ccSwitchProfile
+      && !client.pristine && !client.routePending && !client.keyPending && client.configurationReady !== false
+      && !(client.tool === 'workbuddy' && providerRoots.userHome === os.homedir() && workBuddyConfiguredByEnvironment(process.env)))
+    if (!candidates.length) return result
+    const matches = await externalOwnership.readOtherAccountMatcher(attempt.owner)
+    if (!matches || !attempt.current()) return result
+    await Promise.all(candidates.map(async (client) => {
+      const found = await externalClientKeyCredential(client, relayRouteSiteIds, (baseUrl, apiKey) => matches(client.tool, baseUrl, apiKey))
+      if (!found) return
+      if (client.tool === 'workbuddy') {
+        // 未连当前账号时 model 可能只是列表第一条（客户自己加的）。重连按型号名写每一版，必须都对上同一条。
+        const { model, baseUrl, apiKey } = found
+        if (!model || model !== model.trim() || model.length > 256 || /[\x00-\x1f\x7f]/.test(model)) return
+        if (client.workBuddyEditions && client.workBuddyEditions.length > 1) {
+          for (const edition of client.workBuddyEditions) {
+            const single = { ...client, workBuddyEditions: [edition] }
+            if (!await externalClientProbeCredential(single, baseUrl, (key) => key === apiKey, model)) return
+          }
+        }
+      }
+      result.set(client.tool, found)
+    }))
+    if (!attempt.current()) result.clear()
+    return result
   }
   async function cachedExternalClients(): Promise<ExternalClientStatus[]> {
     if (latestExternalClients || !externalClientCache) return []
@@ -545,7 +593,8 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       const clientPath = status.path
       void seedClaudeDesktopMacCode(clientPath).then(() => claudeDesktopWorkspaceSeeder.seed(clientPath)).catch(() => undefined)
     }
-    const described = await describeExternalClient(status)
+    const attempt = captureExternalRouteAttempt()
+    const [described] = await markOtherAccounts([await describeExternalClient(status)], attempt)
     // 就地替换而不是追加：这份快照的顺序就是反馈报告与界面读到的顺序。
     latestExternalClients = latestExternalClients?.some((entry) => entry.tool === tool)
       ? latestExternalClients.map((entry) => entry.tool === tool ? described : entry)
@@ -602,13 +651,67 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     const described = status?.installed && (!status.running || tool === 'workbuddy') && !status.detectionError ? await describeExternalClient(status) : null
     if (!described?.pristine) throw new Error(`${externalClientNames[tool]} 已有配置或正在运行，本次未自动连接`)
   }
+  /** 1.0 明确选了换成当前账号。保留每个型号，只查新账号的型号清单，不发对话测试。 */
+  async function switchConfirmedExternalAccount(
+    tool: ExternalToolId, model: string, apiKey: string, keySource: ExternalClientKeySource | undefined,
+    attempt: ExternalRouteAttempt, assertCurrent: () => void,
+  ): Promise<ExternalClientConfigResult> {
+    const { owner, site } = attempt
+    const changed = () => new Error('客户端配置已变化，本次未切换，请重新检测')
+    if (!serviceOptions.preserveExternalClientAccount || !owner || !isActiveExternalToolId(tool)
+      || (keySource !== 'configured' && keySource !== 'account') || !apiKey || apiKey.length > 16384 || /[\s\x00-\x1f\x7f]/.test(apiKey)) throw changed()
+    assertCurrent()
+    // 两次都只核对本机的安装位置，不顺带查更新或安装器。
+    const status = await externalClientRuntime.scanOne(tool, { requireKnownInstallation: true })
+    if (status.tool !== tool || !status.installed || status.detectionError) throw changed()
+    const client = await describeExternalClient(status)
+    const found = (await otherAccountCredentials([client], attempt)).get(tool)
+    assertCurrent()
+    if (!found || found.apiKey === apiKey || (found.model !== null && found.model !== model)) throw changed()
+    const nextBaseUrl = tool === 'claudeDesktop' ? site.providerBaseUrls.claude : site.providerBaseUrls.codex
+    const change = { baseUrl: found.baseUrl, from: found.apiKey, to: apiKey, nextBaseUrl, model: found.model }
+    const verify = async (models: readonly string[]) => {
+      assertCurrent()
+      const offered = await fetchAvailableModels(apiKey, { bypassCache: true, site })
+      assertCurrent()
+      if (!offered.includes(model) || models.some((name) => !offered.includes(name))) {
+        throw new Error(`当前账号不支持 ${externalClientNames[tool]} 正在使用的部分型号，已保留原配置，请检查型号后重试。`)
+      }
+      const latest = await externalClientRuntime.scanOne(tool, { requireKnownInstallation: true })
+      if (!latest.installed || latest.detectionError || latest.tool !== tool || latest.path !== status.path
+        || JSON.stringify(latest.workBuddyEditions) !== JSON.stringify(status.workBuddyEditions)) throw changed()
+      const matches = await externalOwnership.readOtherAccountMatcher(owner)
+      if (!matches?.(tool, change.baseUrl, change.from)) throw changed()
+      assertCurrent()
+    }
+    let saved: { path: string; files: string[]; backups: string[] }
+    if (tool === 'claudeDesktop') {
+      const gateway = await claudeDesktopConfig(status, assertCurrent)
+      const updated = await gateway.switchAccount(change, verify)
+      saved = { ...updated, files: [updated.path] }
+      claudeDesktopModelsOutdated = null
+    } else {
+      const externalPlatform = platform === 'win32' || platform === 'darwin' ? platform : 'linux'
+      saved = await switchWorkBuddyAccount(externalPlatform, externalToolRoots(status), change, verify, assertCurrent)
+    }
+    try {
+      await externalOwnership.write(tool, owner, nextBaseUrl, apiKey, keySource)
+    } catch {
+      throw new Error(`${externalClientNames[tool]} 的配置已更改，但未能记录账号归属，请重新检测。`)
+    }
+    assertCurrent()
+    return { tool, model, path: saved.path, files: saved.files, backups: saved.backups, outcome: 'configured',
+      message: '已切换到当前账号，原配置已备份。', restartRequired: tool === 'claudeDesktop', connectionVerified: false, connection: null }
+  }
+
   function configureExternalTool(
     tool: ExternalToolId,
     requested: ExternalToolConfigOptions,
     assertBeforeWrite?: () => void,
     keySource?: ExternalClientKeySource,
-    options: { automatic?: boolean } = {},
+    options: { automatic?: boolean; onlyIfAnotherAccount?: true } = {},
   ): Promise<ExternalClientConfigResult> {
+    const attempt = options.onlyIfAnotherAccount ? captureExternalRouteAttempt() : null
     const work = async (): Promise<ExternalClientConfigResult> => {
       assertBeforeWrite?.()
       const activeSite = activeRelaySite()
@@ -616,12 +719,17 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       const apiKey = requested.apiKey?.trim() ?? ''
       const model = requested.model?.trim() ?? ''
       if (!model || model.length > 256 || /[\x00-\x1f\x7f]/.test(model)) throw new Error('请选择有效模型')
-      const models = await fetchAvailableModels(apiKey, { bypassCache: true })
       const assertContext = () => {
         assertBeforeWrite?.()
+        if (attempt && !attempt.current()) throw new Error('账号或线路已变化，请重新检测')
         if (activeRelaySite().id !== activeSite.id) throw new Error('账号已变化，请重新配置')
         if ((serviceOptions.getExternalClientAccountId?.() ?? null) !== owner) throw new Error('账号已变化，请重新配置')
       }
+      if (attempt) {
+        if (options.automatic) throw new Error('请确认后再切换客户端账号')
+        return switchConfirmedExternalAccount(tool, model, apiKey, keySource, attempt, assertContext)
+      }
+      const models = await fetchAvailableModels(apiKey, { bypassCache: true })
       assertContext()
       if (!models.includes(model)) throw new Error('当前密钥不支持所选模型，请重新检测')
       if (tool === 'claudeDesktop') {
@@ -1092,7 +1200,8 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     const owner = serviceOptions.getExternalClientAccountId?.() ?? null
     if (owner === null || !serviceOptions.readCurrentManagedCliKeys) return null
     const cachedKeys = await serviceOptions.readCurrentManagedCliKeys().catch(() => [])
-    const otherAccounts = cachedKeys.length && serviceOptions.readOtherManagedCliKeyAccounts
+    // 1.0 换账号要由客户自己选，后台扫描、开机和退出后补查都不能替换前一个账号的配置。同账号换密钥照旧。
+    const otherAccounts = !serviceOptions.preserveExternalClientAccount && cachedKeys.length && serviceOptions.readOtherManagedCliKeyAccounts
       ? (await serviceOptions.readOtherManagedCliKeyAccounts().catch(() => [])).filter((account) => account.owner !== owner) : []
     // 别的账号给同一个工具缓存过另一把：换账号以后客户端手上可能还是那一把。
     const otherAccountKey = (entry: StoredManagedCliKey) => otherAccounts.some((account) => account.keys.some((key) => key.provider === entry.provider && key.key !== entry.key))
@@ -1237,7 +1346,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     const switchable = client.configurationSource === 'other' && target.previousAccounts.length > 0
     const previous = (baseUrl: string, apiKey: string) => switchable && unchanged() ? previousAccountKey(tool, target, baseUrl, apiKey) : null
     if (!target.keys.length && !switchable) return null
-    const found = await externalClientKeyCredential(status, activeSite, (baseUrl, apiKey) => sameAccount(baseUrl, apiKey) || previous(baseUrl, apiKey) !== null)
+    const found = await externalClientKeyCredential(status, [activeSite.id], (baseUrl, apiKey) => sameAccount(baseUrl, apiKey) || previous(baseUrl, apiKey) !== null)
     if (!found) return null
     if (sameAccount(found.route.baseUrl, found.apiKey)) {
       const next = target.keys.find((key) => key.apiKey !== found.apiKey && isReplacedManagedKey(key.provider, found.apiKey, target.cachedKeys))
@@ -1267,21 +1376,22 @@ export function createExternalClientRouteService(context: ServiceContext, depend
   /**
    * 星芒写进这个客户端、现在正用着的那一份（#1113）：route 是它在这个站登记的哪条线路，baseUrl 是配置里原样写着的
    * 地址（Claude Desktop 设置窗口存的可能带斜杠），Key 和型号原样交出（Claude Desktop 没写型号时 model 为 null）。
-   * 归属认不认由 owned 说（当前账号的，或者换账号以前那个账号的）；对不上、不在这个站的线路上回 null。主进程内部
+   * 归属认不认由 owned 说。要改配置时只查当前站，1.0 只读提示查两站。对不上、不在指定站的线路上回 null。主进程内部
    * 专用，密钥永不跨 IPC（I3）。
    */
   async function externalClientKeyCredential(
     status: ExternalClientRuntimeStatus,
-    activeSite: RelaySite,
+    siteIds: readonly string[],
     owned: (baseUrl: string, apiKey: string) => boolean,
   ): Promise<ExternalClientKeyCredential | null> {
+    const routes = siteIds.flatMap((id) => relaySiteProviderBaseUrlVariants(id, status.tool === 'claudeDesktop' ? 'claude' : 'codex'))
     if (status.tool === 'claudeDesktop') {
       // 一次读出地址再比：Windows 上每读一次都要起 PowerShell 查管理策略。
       const gateway = await claudeDesktopConfig(status).then((service) => service.inspectOwnedRoute()).catch(() => null)
-      const route = gateway ? relaySiteProviderBaseUrlVariants(activeSite.id, 'claude').find((variant) => sameRouteUrl(gateway.baseUrl, variant.baseUrl)) : undefined
+      const route = gateway ? routes.find((variant) => sameRouteUrl(gateway.baseUrl, variant.baseUrl)) : undefined
       return gateway && route && owned(route.baseUrl, gateway.apiKey) ? { route, ...gateway } : null
     }
-    for (const route of relaySiteProviderBaseUrlVariants(activeSite.id, 'codex')) {
+    for (const route of routes) {
       const credential = await externalClientProbeCredential(status, route.baseUrl, (apiKey) => owned(route.baseUrl, apiKey))
       if (credential) return { route, baseUrl: route.baseUrl, ...credential }
     }

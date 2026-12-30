@@ -88,6 +88,7 @@ import {
 import { classifyWorkspace, sensitiveWorkspaceLabel } from './workspace-guard'
 import { isRecord } from './input-guards'
 import { compareVersionNumbers } from './versions'
+import type { RemoteControlMode } from './remote-control/offered'
 
 // 手机遥控的底座：谁能指挥（配对、只认绑定的那一个人）、Codex 每次要动手前问谁（审批）、
 // 发出电脑的字遮掉什么（脱敏），都只在这里决定。渠道（飞书、微信）只管收发。
@@ -217,6 +218,12 @@ export const autoStartRetryMs = 3 * 60_000
 /** 电脑上要更新还是卸载 Codex：遥控里的 Codex 正在干活时，挡下来的那句按这个说。 */
 export type CodexRemoteReleaseAction = 'update' | 'uninstall'
 
+/** 消息中心只需要状态和时间，不带配对信息、工作目录或渠道详情。 */
+export interface RemoteAutoStartNotice {
+  readonly kind: 'opened' | 'unsaved'
+  readonly at: number
+}
+
 /** 触发重置常驻 Codex 会话的原因：切换/退出星芒账号，或 Codex 账号来源与配置改写。 */
 export type CodexRemoteResetReason = 'account-changed' | 'config-changed'
 
@@ -258,11 +265,8 @@ export interface CodexRemoteServiceOptions {
    * 一次运行里不会变。缺省 = 不是。
    */
   alwaysElevatedAccount?: boolean
-  /**
-   * 现在用的是不是新界面。是的话打开星芒时不自动连：新界面有自己的手机遥控，两套不能都连着。
-   * 一次运行里不会变。缺省 = 不是。
-   */
-  newInterface?: boolean
+  /** 只有经典遥控能用旧的自动打开设置。一次运行里不会变。 */
+  mode?: RemoteControlMode
   /** 打开渠道前看一眼 Codex 命令行工具在不在；不在就给上屏的原因。缺省 = 不看，等真用到时再报。 */
   checkCodexReady?(): Promise<string | null>
   /**
@@ -1386,6 +1390,10 @@ export class CodexRemoteService {
   private autoStartFailure: string | null = null
   /** 自动打开没成功以后那一次重试（autoStartRetryMs）；连上了、关掉了自动打开、星芒退出时撤掉。 */
   private autoStartRetryTimer: NodeJS.Timeout | null = null
+  /** 关闭时连还在核对安装、尚未建起连接的那次自动打开也一起作废。 */
+  private autoStartEpoch = 0
+  private autoStartNotice: RemoteAutoStartNotice | null = null
+  private readonly autoStartListeners = new Set<(notice: RemoteAutoStartNotice | null) => void>()
   /**
    * 手机上最近发来让 Codex 做的那一条（YF-13），电脑卡片上「最近一次」那行：几点发来的、做到哪儿了。
    * 只记在内存里，遥控全关了就清掉。turn 用来认是不是同一轮：这一轮收尾时，它要还是最近那一条才改结果。
@@ -1399,8 +1407,8 @@ export class CodexRemoteService {
   private idleCloseLoaded = false
   /**
    * 「打开星芒时自动打开遥控」（YF-9）开没开，留一份给同步的 idleInstallHold 用（YR-3）。跟 idleCloseHours 一样：
-   * 头一回连渠道前从盘上读，之后只有改盘上那份的两处跟着改：setAutoStart，和手机上「关闭遥控」顺手关掉它
-   * （clearAutoStartFromPhone，YR-1）。没读过时当没开：宁可这次不闲时装。
+   * 头一回连渠道前从盘上读，之后由 setAutoStart 和手机、托盘的关闭操作跟着改。
+   * 没读过时当没开：宁可这次不闲时装。
    */
   private autoStartOn = false
   private autoStartLoaded = false
@@ -1447,9 +1455,37 @@ export class CodexRemoteService {
     return (this.options.inspectElevation ?? this.options.inspectAvailability)()
   }
 
+  /** 给消息中心的只有是否要提醒和记已读，不需要解密渠道凭据或读配对人的资料。 */
+  get pausedNotice() {
+    if (this.options.mode !== 'paused') return undefined
+    return {
+      pending: () => this.options.store.hasPendingPauseNotice(),
+      markRead: () => this.options.store.markPauseNoticeRead(),
+    }
+  }
+
   /** 有渠道开着。托盘那一项「关掉手机遥控」跟着它；闲时装更新看的是 idleInstallHold。 */
   hasEnabledChannel(): boolean {
     return remoteChannelIds.some((id) => this.runtimes[id].enabled)
+  }
+
+  /** 遥控可能比消息中心、登录恢复更早就绪，所以晚来的也要拿到这一份。 */
+  watchAutoStartNotice(listener: (notice: RemoteAutoStartNotice | null) => void): () => void {
+    if (this.autoStartNotice) listener(this.autoStartNotice)
+    this.autoStartListeners.add(listener)
+    return () => { this.autoStartListeners.delete(listener) }
+  }
+
+  private publishAutoStartNotice(kind: RemoteAutoStartNotice['kind'] | null): void {
+    if (this.disposed || (this.autoStartNotice?.kind ?? null) === kind) return
+    this.autoStartNotice = kind ? { kind, at: this.now() } : null
+    for (const listener of this.autoStartListeners) {
+      try {
+        listener(this.autoStartNotice)
+      } catch {
+        this.options.log('warn', 'remote.state-listener-failed')
+      }
+    }
   }
 
   /**
@@ -1729,11 +1765,13 @@ export class CodexRemoteService {
   }
 
   async setChannelEnabled(channel: RemoteChannelId, enabled: boolean): Promise<CodexRemoteSnapshot> {
+    if (enabled) return this.enableChannel(channel)
+    await this.disableChannel(this.runtimes[channel], remoteMessages.closedOnComputer)
+    return this.emit()
+  }
+
+  private async enableChannel(channel: RemoteChannelId, launch?: number): Promise<CodexRemoteSnapshot> {
     const runtime = this.runtimes[channel]
-    if (!enabled) {
-      await this.disableChannel(runtime, remoteMessages.closedOnComputer)
-      return this.emit()
-    }
     if (runtime.enabled) return this.emit()
     if (this.disposed) throw new Error(quittingMessage)
     const reason = this.options.inspectAvailability()
@@ -1744,7 +1782,8 @@ export class CodexRemoteService {
     if ((await this.options.store.readCredential(channel)) === null) throw new Error('请先完成该渠道的登录。')
     const codexProblem = await this.options.checkCodexReady?.()
     if (codexProblem) throw new Error(codexProblem)
-    const blocked = await this.startChannel(runtime)
+    if (launch !== undefined && (launch !== this.autoStartEpoch || runtime.enabled)) return this.emit()
+    const blocked = await this.startChannel(runtime, launch)
     if (blocked) throw new Error(blocked)
     // 开上了一个（客户自己点的，或者是自动打开那次重试）：「上次没能自动打开」那句就过时了，也不用再替他试。
     this.clearAutoStartFailure()
@@ -1803,14 +1842,19 @@ export class CodexRemoteService {
    * 齐了的一个都没有（刚在设置里解了绑）时什么都不做，只推一份快照让托盘收起这一项。
    */
   async enableReadyChannels(): Promise<{ opened: RemoteChannelId[]; failure: string | null }> {
+    return this.openReadyChannels()
+  }
+
+  private async openReadyChannels(launch?: number): Promise<{ opened: RemoteChannelId[]; failure: string | null }> {
     if (this.disposed) return { opened: [], failure: null }
     const ready = remoteChannelsReadyToEnable(await this.snapshot())
     const opened: RemoteChannelId[] = []
     let failure: string | null = null
     for (const id of ready) {
+      if (launch !== undefined && launch !== this.autoStartEpoch) break
       try {
-        await this.setChannelEnabled(id, true)
-        opened.push(id)
+        const snapshot = await this.enableChannel(id, launch)
+        if (snapshot.channels[id].enabled) opened.push(id)
       } catch (error) {
         failure ??= errorMessage(error, '遥控未能开启。')
         this.options.log('warn', 'remote.tray-enable-failed', { channel: id })
@@ -1831,7 +1875,11 @@ export class CodexRemoteService {
     this.autoStartOn = enabled
     this.autoStartLoaded = true
     // 关掉了就不替他再试，那句原因也跟着收起；又打开时不当场试，跟「只记下来」一样等下次打开星芒。
-    if (!enabled) this.clearAutoStartFailure()
+    if (!enabled) {
+      this.autoStartEpoch += 1
+      this.clearAutoStartFailure()
+    }
+    if (this.autoStartNotice?.kind === 'unsaved') this.publishAutoStartNotice(null)
     this.options.log('info', 'remote.auto-start-set', { enabled })
     return this.emit()
   }
@@ -2068,16 +2116,18 @@ export class CodexRemoteService {
    * 那一行下面说；过 autoStartRetryMs 再试一次，开机那一会儿没准备好的，这时多半好了。
    */
   async startOnLaunch(): Promise<void> {
-    if (this.options.newInterface) return
     await this.autoStart('remote.auto-started')
   }
 
   private async autoStart(event: 'remote.auto-started' | 'remote.auto-start-retried'): Promise<void> {
+    if (this.options.mode && this.options.mode !== 'classic') return
+    const launch = this.autoStartEpoch
     if (this.disposed || !(await this.options.store.readSettings()).autoStart) return
-    const { opened, failure } = await this.enableReadyChannels()
+    const { opened, failure } = await this.openReadyChannels(launch)
+    if (launch !== this.autoStartEpoch) return
     this.options.log(failure ? 'warn' : 'info', event, { opened: opened.length, failed: failure !== null })
     // 这一会儿客户自己关掉了自动打开（setAutoStart），或者星芒开始退出：不记原因，也不再试。
-    if (!failure || this.disposed || !(await this.options.store.readSettings()).autoStart) return
+    if (!failure || !(await this.options.store.readSettings()).autoStart || this.disposed || launch !== this.autoStartEpoch) return
     this.autoStartFailure = failure
     if (event === 'remote.auto-started') this.scheduleAutoStartRetry()
     await this.emit()
@@ -2100,13 +2150,15 @@ export class CodexRemoteService {
     this.autoStartRetryTimer = null
   }
 
-  /** 托盘里点「关掉手机遥控」：开着的渠道全关，手机上收到的跟在设置里点关一样。 */
+  /** 托盘同时通知新旧两套。新遥控接管时旧版没有启动，不改它留给经典界面的开关。 */
   async disableAllChannels(): Promise<CodexRemoteSnapshot | null> {
     if (this.disposed) return null
+    const cleared = this.options.mode && this.options.mode !== 'classic' ? false : await this.clearAutoStart()
     for (const id of remoteChannelIds) {
       const runtime = this.runtimes[id]
       if (runtime.enabled) await this.disableChannel(runtime, remoteMessages.closedOnComputer)
     }
+    if (cleared === null) this.publishAutoStartNotice('unsaved')
     return this.emit()
   }
 
@@ -2320,6 +2372,8 @@ export class CodexRemoteService {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.autoStartListeners.clear()
+    this.autoStartNotice = null
     this.clearAutoStartFailure()
     for (const entry of this.pending.values()) entry.settle('decline')
     for (const id of remoteChannelIds) {
@@ -2402,7 +2456,7 @@ export class CodexRemoteService {
    * 这几秒里状态文件关掉了手机遥控（applyAvailability），那一刻渠道还不算开着、停不到它，不在这里再问一次
    * 就照常连上了，急刹车刹不住（R29-06）。星芒开始退出也是同一个窗口。
    */
-  private async startChannel(runtime: ChannelRuntime): Promise<string | null> {
+  private async startChannel(runtime: ChannelRuntime, launch?: number): Promise<string | null> {
     const blocked = this.disposed ? quittingMessage : this.options.inspectAvailability()
     if (blocked) {
       // 换凭据重启那条路上它还算开着：照远程关那样收干净。旧连接已经停了，手机上收不到道别。
@@ -2413,6 +2467,7 @@ export class CodexRemoteService {
       return blocked
     }
     runtime.enabled = true
+    if (this.autoStartNotice?.kind === 'unsaved') this.publishAutoStartNotice(null)
     runtime.startedAt = this.now()
     runtime.staleNoticeAt = 0
     runtime.lastPrompt = null
@@ -2421,6 +2476,7 @@ export class CodexRemoteService {
     runtime.folderChoices = null
     this.dropImages(runtime)
     await this.sweepImagesOnce()
+    if (!runtime.enabled || this.disposed || runtime.adapter) return null
     runtime.inboundSeen = 'none'
     runtime.status = { state: 'connecting' }
     const adapter = this.options.createChannel(runtime.id, this.channelDependencies(runtime.id))
@@ -2430,7 +2486,7 @@ export class CodexRemoteService {
     await this.loadRecentMessageIds(runtime)
     await this.refreshSecrets(true)
     // 读设置、读密钥这一下里渠道被关掉了（或者又开了一次、换上了新的一份）：这一份还没连，就别连了，连上就没人停它。
-    if (runtime.adapter !== adapter) return null
+    if (!runtime.enabled || runtime.adapter !== adapter) return null
     this.touch(runtime)
     this.options.log('info', 'remote.channel-started', { channel: runtime.id })
     // 这一份连接第一次连上时给手机说一声（YF-11）；断线重连还是这一份，不再说。
@@ -2439,11 +2495,13 @@ export class CodexRemoteService {
       await adapter.start({
         onInbound: (message) => this.onInbound(runtime, adapter, message),
         onStatus: (status) => {
-          if (runtime.adapter !== adapter) return
+          if (!runtime.enabled || runtime.adapter !== adapter) return
           const wasConnected = runtime.status.state === 'connected'
           runtime.status = status
           if (status.state === 'connected' && !announced) {
             announced = true
+            // 有些渠道的 start 只发起连接。等它真的连上，几个渠道、断线重连都只提示一次。
+            if (launch === this.autoStartEpoch) this.publishAutoStartNotice('opened')
             void this.announceOpened(runtime, adapter)
           }
           // 断了又连上（含卡片上点「重新连接」）：做完了没送到的回答这时补发（M03）。
@@ -2482,6 +2540,7 @@ export class CodexRemoteService {
   private async disableChannel(runtime: ChannelRuntime, farewell: string | Promise<string> | null): Promise<void> {
     const wasEnabled = runtime.enabled
     runtime.enabled = false
+    if (!this.hasEnabledChannel() && this.autoStartNotice?.kind === 'opened') this.publishAutoStartNotice(null)
     this.clearPairing(runtime)
     runtime.pairingLocked = false
     if (runtime.idleTimer) clearTimeout(runtime.idleTimer)
@@ -3207,7 +3266,7 @@ export class CodexRemoteService {
    * 开关没记下来（写设置失败）也照样断渠道，当场停住比什么都要紧。
    */
   private async closeFromPhone(from: ChannelRuntime): Promise<void> {
-    const autoStartCleared = await this.clearAutoStartFromPhone()
+    const autoStartCleared = await this.clearAutoStart() === true
     this.options.log('info', 'remote.closed-from-phone', { channel: from.id, autoStartCleared })
     for (const id of remoteChannelIds) {
       const runtime = this.runtimes[id]
@@ -3216,8 +3275,10 @@ export class CodexRemoteService {
     await this.emit()
   }
 
-  /** 关掉了返回 true；本来就没开、或者没记下来返回 false（没记下来另记一条日志）。 */
-  private async clearAutoStartFromPhone(): Promise<boolean> {
+  /** 先取消重试、保存关闭选择，再断开。没开返回 false，保存失败返回 null，仍然要断。 */
+  private async clearAutoStart(): Promise<boolean | null> {
+    this.autoStartEpoch += 1
+    this.clearAutoStartFailure()
     try {
       if (!(await this.options.store.readSettings()).autoStart) {
         this.forgetAutoStart()
@@ -3230,7 +3291,7 @@ export class CodexRemoteService {
       return true
     } catch {
       this.options.log('warn', 'remote.auto-start-unsaved')
-      return false
+      return null
     }
   }
 

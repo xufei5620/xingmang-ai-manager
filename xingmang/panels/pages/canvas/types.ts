@@ -74,11 +74,12 @@ export interface GenerationSelection {
 }
 
 /** 现在生成不了的原因。 */
-export type GenerationBlock = 'offline' | 'insufficient-balance' | 'folder-not-ready'
+export type GenerationBlock = 'offline' | 'insufficient-balance' | 'folder-not-ready' | 'models-not-read' | 'prepare-models'
 
 export interface GenerationOptions {
   /** 有它时，画布里所有会扣费的按钮都按不动，旁边写着为什么。 */
   block?: GenerationBlock
+  onPrepareGeneration?(): void
   onRecharge(): void
   /** 去设置里选素材文件夹。 */
   onChooseFolder(): void
@@ -101,9 +102,9 @@ export type GenerationOutput =
   /** `message` 是主程序写好的一句话：为什么没成。 */
   | { id: string; status: 'failed'; charge: ChargeState; message?: string }
   | { id: string; status: 'rejected'; charge: ChargeState; message?: string }
-  | { id: string; status: 'unconfirmed' }
+  | { id: string; status: 'unconfirmed'; message?: string }
   /** 图已经做好、扣过费，没存进素材文件夹。 */
-  | { id: string; status: 'unsaved' }
+  | { id: string; status: 'unsaved'; message?: string }
   | { id: string; status: 'insufficient-balance'; charge?: ChargeState }
 
 export interface GenerationTurn {

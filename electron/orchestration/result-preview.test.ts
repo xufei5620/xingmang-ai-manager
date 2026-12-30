@@ -4,7 +4,7 @@ import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { openProjectFolder, type ProjectFolder } from '../task-rollback/file-state'
-import { buildResultPreview } from './result-preview'
+import { buildResultPreview, buildTextResultPreview } from './result-preview'
 
 let base: string
 let folder: ProjectFolder
@@ -24,6 +24,45 @@ function write(name: string, content = name): void {
 }
 
 describe('teamwork result preview', () => {
+  it('reads a listed UTF-8 document within the byte limit, keeping line breaks and indentation', async () => {
+    const name = '网站/说明.TXT'
+    const text = '  说明\r\n' + 'x'.repeat(128 * 1024 - Buffer.byteLength('\ufeff  说明\r\n'))
+    write(name, '\ufeff' + text)
+    const prepare = () => buildTextResultPreview(folder, [name], stop.signal, name)
+    expect(await prepare()).toEqual({ name: '说明.TXT', format: 'text', text })
+    write(name, '\ufeff' + text + '字')
+    expect(await prepare()).toBeNull()
+    for (const content of [Buffer.from([0xff]), Buffer.from('abc\0def'), Buffer.from(' \t\n')]) {
+      fs.writeFileSync(path.join(folder.real, name), content)
+      expect(await prepare()).toBeNull()
+    }
+  })
+
+  it('only previews the listed primary text file, rejecting hidden, linked or untrusted paths', async () => {
+    const name = '网站/周报.md'
+    write(name, '# 定稿')
+    write('.hidden.md')
+    write('other.pdf')
+    fs.symlinkSync(path.join(folder.real, '网站'), path.join(folder.real, 'alias'), process.platform === 'win32' ? 'junction' : 'dir')
+    for (const other of ['.hidden.md', 'other.pdf', 'alias/周报.md', '网站/../网站/周报.md', './网站/周报.md', path.join(folder.real, name)]) {
+      expect(await buildTextResultPreview(folder, [name, other], stop.signal, other), other).toBeNull()
+    }
+    await fc.assert(fc.asyncProperty(fc.string(), async (other) => {
+      if (other !== name) expect(await buildTextResultPreview(folder, [other], stop.signal, name)).toBeNull()
+    }))
+    fs.linkSync(path.join(folder.real, name), path.join(base, 'other.md'))
+    expect(await buildTextResultPreview(folder, [name], stop.signal, name)).toBeNull()
+  })
+
+  it('discards document data if the request is cancelled while reading', async () => {
+    write('周报.md')
+    const prepare = () => buildTextResultPreview(folder, ['周报.md'], stop.signal, '周报.md')
+    const pending = prepare()
+    stop.abort()
+    expect(await pending).toBeNull()
+    expect(await prepare()).toBeNull()
+  })
+
   it('serves one snapshot of the changed page and only its listed sibling styles and scripts', async () => {
     const files = ['intro.html', '网站/index.html', '网站/样式.css', '网站/app.js', '网站/mod.mjs', '网站/other.htm', '网站/data.json', 'app.js', '网站/.env.js']
     for (const name of [...files, '网站/private.js']) write(name)

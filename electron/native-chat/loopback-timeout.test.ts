@@ -7,12 +7,47 @@ import {
 
 describe('createLoopbackRequestTimeout', () => {
   afterEach(() => {
+    vi.restoreAllMocks()
     vi.useRealTimers()
+  })
+
+  it.each(['connect', 'idle'] as const)('gives the %s phase its recovery window after sleep', (phase) => {
+    vi.useFakeTimers()
+    let sleep = 0
+    const now = performance.now.bind(performance)
+    vi.spyOn(performance, 'now').mockImplementation(() => now() + sleep)
+    const onTimeout = vi.fn()
+    const ctrl = createLoopbackRequestTimeout({ onTimeout })
+    if (phase === 'idle') ctrl.onHeadersReceived()
+    vi.advanceTimersByTime(165_000)
+    sleep += 3_600_000
+    vi.advanceTimersByTime(15_000)
+    expect(ctrl.signal.aborted).toBe(false)
+    vi.advanceTimersByTime(179_999)
+    expect(ctrl.isTimedOut()).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(onTimeout).toHaveBeenCalledExactlyOnceWith(phase)
+    expect(ctrl.signal.aborted).toBe(true)
+    ctrl.dispose()
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it('defaults both connect and idle timeouts to 180 seconds', () => {
     expect(DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS).toBe(180_000)
     expect(DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS).toBe(180_000)
+  })
+
+  it('measures the full idle window from the last chunk even between clock readings', () => {
+    vi.useFakeTimers()
+    const ctrl = createLoopbackRequestTimeout()
+    ctrl.onHeadersReceived()
+    vi.advanceTimersByTime(1_001)
+    ctrl.onChunk()
+    vi.advanceTimersByTime(179_999)
+    expect(ctrl.signal.aborted).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(ctrl.getTimedOutPhase()).toBe('idle')
+    ctrl.dispose()
   })
 
   it('aborts with connect phase when response headers never arrive', () => {

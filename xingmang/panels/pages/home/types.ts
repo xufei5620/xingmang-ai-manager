@@ -40,7 +40,7 @@ export interface ComposerProvider {
   /** 名字右边的状态，例如“未安装”“暂不可用”。 */
   stateLabel?: string
   unavailable?: boolean
-  /** 没能读到模型清单。和读完确认没有可用模型分开，前者可以原地重读。 */
+  /** 没能读到模型清单，或者读到了但这家当前没有可用模型。两种情况都可原地重读。 */
   modelReadFailure?: string
   /** 只是还没装：选得了，选了在输入框底边给“安装”。 */
   installable?: boolean

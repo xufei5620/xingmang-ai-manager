@@ -2,6 +2,8 @@ import { execFile } from 'node:child_process'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { trustedCommandEnvironment } from './command-runner'
+import { InstallCancelledError } from './install-cancellation'
+import { appxInstallReason, type AppxInstallOutcome, type AppxInstallTarget } from './install-failure-codes'
 import {
   encodeWindowsPowerShellCommand,
   inspectWindowsElevationCapability,
@@ -15,11 +17,35 @@ import {
 
 const execFileAsync = promisify(execFile)
 
-function errorDetail(error: unknown): string {
-  if (!error || typeof error !== 'object') return String(error ?? '')
-  const failure = error as { stderr?: unknown; message?: unknown }
-  return [failure.stderr, failure.message].map(value => Buffer.isBuffer(value) ? value.toString('utf8')
-    : typeof value === 'string' ? value : '').filter(Boolean).join('\n')
+// execFile puts the full command (including the package path) in message.
+// Never interpret that command as a deployment result or copy it into an error.
+function deploymentHresult(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return
+  const { stderr, message } = error as { stderr?: unknown; message?: unknown }
+  let generic: number | undefined
+  for (const field of [stderr, message]) {
+    const text = Buffer.isBuffer(field) ? field.toString('utf8') : field
+    if (typeof text !== 'string' || /^Command failed:/i.test(text)) continue
+    for (const match of text.matchAll(/(?<![\w\\/])0x[89a-f][\da-f]{7}\b(?![\\/]|\.\w)/gi)) {
+      const code = Number(match[0])
+      if (code !== 0x80073cf6 && code !== 0x80073cf9) return code
+      generic ??= code
+    }
+  }
+  return generic
+}
+
+function deploymentExitCode(error: unknown): number | undefined {
+  const value = error && typeof error === 'object' && 'code' in error ? error.code : undefined
+  const code = typeof value === 'string' && /^(?:-?\d{1,10}|0x[\da-f]{8})$/i.test(value) ? Number(value) : value
+  const exit = typeof code === 'number' && Number.isInteger(code) && code >= -0x80000000 && code <= 0xffffffff && code !== 0
+    ? code >>> 0 : undefined
+  // Only look through a generic failure. A specific broker result (e.g.
+  // the digest guard) takes precedence over anything printed to stderr.
+  if (exit === undefined || exit === 1 || exit === 1603 || exit === 0x80073cf6 || exit === 0x80073cf9) {
+    return deploymentHresult(error) ?? exit
+  }
+  return exit
 }
 
 /**
@@ -35,6 +61,36 @@ export interface WindowsAppxProduct {
 export const codexAppxProduct: WindowsAppxProduct = { name: 'Codex 桌面端', slug: 'Codex' }
 export const claudeAppxProduct: WindowsAppxProduct = { name: 'Claude Desktop', slug: 'Claude' }
 
+type DeploymentObserver = (target: AppxInstallTarget, outcome: AppxInstallOutcome) => void
+const deploymentObservers = new Set<DeploymentObserver>()
+
+export function observeAppxDeployments(observer: DeploymentObserver): () => void {
+  deploymentObservers.add(observer)
+  return () => { deploymentObservers.delete(observer) }
+}
+
+// 一次部署只记最终结果。普通安装要求授权是中间步骤，授权取消和安装前复核中止都不计。
+function noteDeployment(product: WindowsAppxProduct, outcome: AppxInstallOutcome): void {
+  const target = product.slug === 'Codex' ? 'codexDesktop' : product.slug === 'Claude' ? 'claudeDesktop' : null
+  if (!target) return
+  for (const observe of deploymentObservers) {
+    try { observe(target, outcome) } catch { /* 统计不可改变安装结果。 */ }
+  }
+}
+
+function deploymentFailure(product: WindowsAppxProduct, exitCode: number | undefined, elevated: boolean, advice?: string | null): Error {
+  const reason = appxInstallReason(exitCode)
+  const number = exitCode !== undefined && exitCode >= 0x80000000 ? `0x${exitCode.toString(16).toUpperCase()}` : exitCode
+  const code = number === undefined ? '' : `（退出码 ${number}）`
+  if (reason === 'cancelled') {
+    return Object.assign(new InstallCancelledError(advice ?? `${subjectBeforeChinese(product)}安装已取消${code}。`), { exitCode, reason })
+  }
+  noteDeployment(product, reason)
+  const message = elevated ? `${subjectBeforeChinese(product)}管理员安装失败` : 'Add-AppxPackage 安装失败'
+  const next = reason === 'disk-full' ? '磁盘空间不足，请清理空间后重试。' : '请检查 Windows 应用部署事件日志后重试。'
+  return Object.assign(new Error(advice ?? `${message}${code}，${next}`), { exitCode, reason })
+}
+
 // slug 会拼进提权脚本里的单引号字面量和文件名，只收字母，免得哪天传进来的值变成代码。
 function productSlug(product: WindowsAppxProduct): string {
   if (!/^[A-Za-z]{1,32}$/.test(product.slug)) throw new Error('MSIX 安装对象标识无效')
@@ -48,7 +104,7 @@ function subjectBeforeChinese(product: WindowsAppxProduct): string {
 
 /** 0x80073CF6 is generic; only the inner packaged-service elevation error qualifies. */
 export function requiresCodexAppxElevation(error: unknown): boolean {
-  return Boolean(error && typeof error === 'object') && /\b0x80073d28\b/i.test(errorDetail(error))
+  return deploymentHresult(error) === 0x80073d28
 }
 
 function validatePackagePath(packagePath: string, product: WindowsAppxProduct): void {
@@ -117,8 +173,28 @@ export function buildCodexAppxElevationScript(
     // Matching bytes bind every pre-UAC metadata check; Add-AppxPackage enforces the
     // Microsoft package signature. No AllowUnsigned, trust-store, or policy bypass.
     "    Import-Module -Name (Join-Path $PSHOME 'Modules\\Appx\\Appx.psd1') -ErrorAction Stop",
-    `    Add-AppxPackage -Path $payload${shutdownArgument(forbidShutdown)} -ErrorAction Stop`,
-    '    $result = 0',
+    '    try {',
+    `      Add-AppxPackage -Path $payload${shutdownArgument(forbidShutdown)} -ErrorAction Stop`,
+    '      $result = 0',
+    '    } catch {',
+    // The elevated process has no shared stderr. Only the numeric deployment
+    // result may cross the broker. Never turn a missing HRESULT into success.
+    '      $failure = $_.Exception',
+    '      while ($null -ne $failure) {',
+    '        if ($failure.HResult -lt 0) { $result = $failure.HResult }',
+    '        $failure = $failure.InnerException',
+    '      }',
+    "      foreach ($match in [regex]::Matches(($_.Exception.Message + ' ' + $_.ErrorDetails.Message), '(?i)(?<![\\w\\\\/])0x[89a-f][\\da-f]{7}\\b(?![\\\\/]|\\.\\w)')) {",
+    // Prefer a specific COM error over a generic message. PowerShell's
+    // own exception codes (FACILITY_URT) are less useful than either.
+    "        if ($match.Value -in @('0x80073cf6', '0x80073cf9')) {",
+    '          if ($result -eq 1603 -or ($result -band 0xffff0000) -eq 0x80130000) { $result = [int]$match.Value }',
+    '          continue',
+    '        }',
+    '        $result = [int]$match.Value',
+    '        break',
+    '      }',
+    '    }',
     '  }',
     '} catch { if ($result -ne 13) { $result = 1603 } } finally {',
     '  if ($null -ne $source) { $source.Dispose() }',
@@ -212,27 +288,27 @@ export async function addWindowsDesktopAppxPackage(
   ].join('; ')
   try {
     await dependencies.run(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script])
+    noteDeployment(product, 'ok')
     return
   } catch (error) {
-    if (!requiresCodexAppxElevation(error)) throw new Error(`Add-AppxPackage 安装失败：${errorDetail(error).trim().slice(0, 2000) || 'Windows 未返回错误详情'}`)
+    if (!requiresCodexAppxElevation(error)) throw deploymentFailure(product, deploymentExitCode(error), false)
   }
   // 保留调用方的中止类型，不能被当成安装器故障而换来源再试。
   if (options.beforeElevation) await options.beforeElevation()
   options.onElevationRequired?.()
   try {
     await dependencies.run(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encodeWindowsPowerShellCommand(broker)])
+    noteDeployment(product, 'ok')
   } catch (error) {
-    const code = error && typeof error === 'object' ? Number((error as { code?: unknown }).code) : NaN
-    const cancelled = code === 1223 || /\b0x800704c7\b/i.test(errorDetail(error))
+    const code = deploymentExitCode(error)
+    const cancelled = code === 1223 || code === 0x800704c7
     // 「取消了授权」和「这个账号没有权限」在普通账号上会是同一个退出码，先问一次
     // 当前账号在不在管理员组，再决定说哪一句。
     const capability = cancelled || code === 740 || code === 2225
       ? await (dependencies.inspectElevationCapability ?? inspectWindowsElevationCapability)()
       : 'unknown'
-    const message = codexDesktopElevationFailureMessage(cancelled ? 1223 : code, capability, product)
-    if (message) throw new Error(message)
-    const detail = errorDetail(error).trim().slice(0, 1200)
-    throw new Error(`${subjectBeforeChinese(product)}管理员安装失败${Number.isFinite(code) ? `（退出码 ${code}）` : ''}，请检查 Windows 应用部署事件日志后重试。${detail ? ` ${detail}` : ''}`)
+    const message = code === undefined ? null : codexDesktopElevationFailureMessage(cancelled ? 1223 : code, capability, product)
+    throw deploymentFailure(product, code, true, message)
   }
 }
 

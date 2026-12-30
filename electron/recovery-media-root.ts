@@ -59,6 +59,22 @@ function invalid(): never {
   throw new Error('素材位置或清单无法核实，请核对。')
 }
 
+/** The recorded folder is on a disk that is not connected now. */
+export class RecoveryDiskOfflineError extends Error {
+  constructor() {
+    super('素材位置或清单无法核实，请核对。')
+    this.name = 'RecoveryDiskOfflineError'
+  }
+}
+
+/** The record checks out, but no folder holds its file any more. */
+export class RecoveryFileMissingError extends Error {
+  constructor() {
+    super('素材位置或清单无法核实，请核对。')
+    this.name = 'RecoveryFileMissingError'
+  }
+}
+
 /** The disk itself was not recognised, as opposed to a record or a folder on it that does not check out. */
 export class UnrecognisedDiskError extends Error {
   constructor() {
@@ -322,6 +338,7 @@ async function openRoot(registry: Registry, rootId: string): Promise<RecoveryRoo
   registry.assertCurrent()
   const custom = registry.directories.get(rootId)
   const location = registry.locations.get(rootId)
+  if (location && !custom) throw new RecoveryDiskOfflineError()
   if (!custom || !location || !recoveryDirectoryExists(custom) || volumeId(custom) !== location.volumeId) invalid()
   const directory = path.join(custom, registry.scope)
   const index = objectIndex(directory)
@@ -499,7 +516,9 @@ export async function resolveRecoveryAsset(root: RecoveryRoot, deliveryId: strin
     checkCopy()
     if (published(copy.file, previous, asset)) return copy.file
   }
-  invalid()
+  // An earlier folder on a disconnected disk may still hold it.
+  if (active.registry.fallbackRootIds.some((id) => !active.registry.directories.has(id))) throw new RecoveryDiskOfflineError()
+  throw new RecoveryFileMissingError()
 }
 
 export interface EarlierRecoveryRoots {

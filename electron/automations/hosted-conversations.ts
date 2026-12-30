@@ -30,6 +30,10 @@ function toFailureReason({ code }: HostedChatError): AutomationFailureReason {
       return 'account-switched'
     case 'INSUFFICIENT_BALANCE':
       return 'insufficient-balance'
+    case 'CHAT_ALLOWANCE_LIMIT':
+      return 'chat-allowance-limit'
+    case 'SUBSCRIPTION_LIMIT':
+      return 'subscription-limit'
     case 'NETWORK_ERROR':
       return 'network'
     case 'MODEL_TEMPORARILY_UNAVAILABLE':
@@ -38,6 +42,9 @@ function toFailureReason({ code }: HostedChatError): AutomationFailureReason {
     case 'TOOL_NOT_INSTALLED':
     case 'TOOL_NOT_CONFIGURED':
     case 'PROVIDER_UNAVAILABLE':
+    case 'EFFORT_UNSUPPORTED':
+    case 'INTERACTION_MODE_UNSUPPORTED':
+    case 'FAST_MODE_UNSUPPORTED':
     case 'PERMISSION_MODE_UNSUPPORTED':
       return 'ai-unavailable'
     case 'TURN_ALREADY_RUNNING':

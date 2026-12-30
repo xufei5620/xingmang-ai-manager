@@ -11,11 +11,18 @@ function installGroupChatHost(withGroup = false) {
   const drafts = new Map()
   window.groupStarts = []
   window.groupFollowUps = []
+  window.groupRetries = []
   const calls = window.groupActions = []
   const groupChat = service({
     subscribe: quiet,
     async getSnapshot() {
       await ready
+      if (location.search === '?balance-failure' && !groups.length) {
+        const [group] = (await sample()).groupChatFixtures.failed.groups
+        const failure = { code: 'INSUFFICIENT_BALANCE', customerMessage: '余额不足', retryable: true }
+        // The sidebar and page can both request the initial snapshot before the import resolves.
+        groups[0] ??= { ...group, members: group.members.map((member) => member.state === 'failed' ? { ...member, failure } : member) }
+      }
       if (location.search === '?adopt-others' && !groups.length) {
         const { groupChatFixtures, groupChatUndrawnFixtures } = await sample()
         const [group] = groupChatUndrawnFixtures.awaiting.groups
@@ -54,6 +61,7 @@ function installGroupChatHost(withGroup = false) {
       groups[0] = { ...groups[0], members: [claude, { ...codex, state: 'stopped', pendingRequest: null, activity: null }] }
       return ok({ group: groups[0], stopped: ['codex'], unconfirmed: [] })
     },
+    resume: async (input) => { window.groupRetries.push(input); return ok(groups[0]) },
     listFollowUpDrafts: async () => ok(structuredClone([...drafts.values()])),
     async saveFollowUpDraft(input) {
       if (input.text || input.attachments.length) drafts.set(input.groupId, structuredClone(input))
@@ -88,9 +96,9 @@ function installGroupChatHost(withGroup = false) {
   window.xingmangUi = {
     window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
     account: service({ subscribe: quiet, getSession: async () => ok((await import('/xingmang/panels/host/fake-bridge.ts')).createFakeSession()) }),
-    billing: service({ subscribe: quiet }), recovery: service({}),
+    billing: service({ subscribe: quiet, topup: service({}) }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }) }),
-    domains: { list: async () => ok({ ready: ['groupChat'], failed: [] }), forSession: () => ({ groupChat }) },
+    domains: { list: async () => ok({ ready: location.search === '?balance-failure' ? ['groupChat', 'payments'] : ['groupChat'], failed: [] }), forSession: () => ({ groupChat, payments: service({ subscribe: quiet }) }) },
   }
 }
 
@@ -205,6 +213,29 @@ export default function register({ check, open, visit }) {
     }
   })
 
+  check('recharge from a failed member opens billing without resending the group request', async (shared) => {
+    await openGroupChat('1新建')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.addInitScript(installGroupChatHost)
+      await visit(page, '/xingmang/panels/host/index.html?balance-failure', '.xm-sidebar')
+      await page.locator('.xm-sidebar').getByRole('button', { name: /^AI 群聊/ }).click()
+      await page.locator('.group-chat-entry').click()
+      const member = page.locator('.group-chat-card').filter({ hasText: '余额不足' })
+      await member.getByRole('button', { name: '充值', exact: true }).click()
+      const settings = page.getByRole('dialog', { name: '设置' })
+      await settings.locator('[aria-current="page"]').filter({ hasText: '余额充值' }).waitFor()
+      await page.keyboard.press('Escape')
+      await settings.waitFor({ state: 'hidden' })
+      await member.getByRole('button', { name: '重试', exact: true }).waitFor()
+      assert.deepEqual(await page.evaluate(() => [...window.groupStarts, ...window.groupRetries, ...window.groupFollowUps]), [])
+    } finally {
+      await page.close()
+    }
+  })
+
   for (const away of [false, true]) {
     check(`a group start survives leaving the page when the answer comes ${away ? 'while away' : 'after returning'}`, async (shared) => {
       await openGroupChat('1新建')
@@ -267,6 +298,70 @@ export default function register({ check, open, visit }) {
     })
   }
 
+  check('cancelling a version change after a second stop keeps the draft and sends nothing', async (shared) => {
+    await openGroupChat('6已采用')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.addInitScript(installGroupChatHost)
+      await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
+      await page.evaluate(async () => {
+        const { groupChat } = window.xingmangUi.domains.forSession()
+        const [group] = (await import('/xingmang/panels/fixtures/group-chat.ts')).groupChatUndrawnFixtures.versionRounds.groups
+        const initial = await groupChat.getSnapshot()
+        const snapshot = (state, replacePreviewId) => ({
+          ...group, adoption: { providerId: 'codex', version: 2 },
+          members: group.members.map(member => member.providerId === 'codex'
+            ? { ...member, state, hasProgress: true, currentVersion: 1, unfinishedFromVersion: 2, replacePreviewId }
+            : member),
+        })
+        let current = snapshot('stopped', 'aaaabbbbcccc')
+        groupChat.getSnapshot = async () => ({ ok: true, data: { ...initial.data, groups: [current] } })
+        groupChat.readAnswers = async () => ({ ok: true, data: current })
+        groupChat.resume = async () => {
+          current = snapshot('running')
+          return { ok: true, data: current }
+        }
+        groupChat.stop = async () => {
+          current = snapshot('stopped', 'dddd11112222')
+          return { ok: true, data: { group: current, stopped: ['codex'], unconfirmed: [] } }
+        }
+        groupChat.followUp = async (input) => {
+          window.groupActions.push(input)
+          return { ok: true, data: current }
+        }
+      })
+      await page.locator('.xm-sidebar').getByRole('button', { name: /^AI 群聊/ }).click()
+      await page.locator('.group-chat-entry', { hasText: '花店官网' }).click()
+      const card = page.locator('.group-chat-card.featured')
+      const resume = card.getByRole('button', { name: '继续', exact: true })
+      await resume.click()
+      await card.getByRole('button', { name: '停止 Codex' }).click()
+      await resume.waitFor()
+      assert.match(await card.locator('.group-chat-strip').innerText(), /仅预览第 1 版.*在第 2 版上/)
+      const input = page.getByPlaceholder('继续让 Codex 修改')
+      const draft = '给这版润色一下'
+      await input.fill(draft)
+      await input.press('Enter')
+      const dialog = page.getByRole('dialog', { name: '换回旧版并发送' })
+      await dialog.getByText(/Codex 的第 1 版/).waitFor()
+      await dialog.getByRole('button', { name: '取消' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      assert.equal(await input.inputValue(), draft)
+      assert.deepEqual(await page.evaluate(() => window.groupActions), [])
+      await input.press('Enter')
+      await dialog.getByRole('button', { name: '换回旧版并发送' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      const sent = await page.evaluate(() => window.groupActions)
+      assert.equal(sent.length, 1)
+      assert.equal(sent[0].text, draft)
+      assert.deepEqual(sent[0].replacePreviewIds, ['dddd11112222'])
+    } finally {
+      await page.close()
+    }
+  })
+
   check('the host asks again after an undo expires and sends only the confirmed preview id', async (shared) => {
     await openGroupChat('6已采用')
     const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
@@ -281,12 +376,16 @@ export default function register({ check, open, visit }) {
         groupChat.previewUndo = async ({ groupId }) => {
           const first = window.undoRequests.length === 0
           const previewId = first ? 'aaaabbbbcccc' : 'dddd11112222'
-          return { ok: true, data: { groupId, previewId, folderName: '花店', restore: ['首页.html'], remove: first ? ['新图.png'] : [], kept: first ? [] : ['新图.png'], blocked: [] } }
+          return { ok: true, data: {
+            groupId, previewId, folderName: '花店', restore: first ? ['首页.html'] : [],
+            remove: first ? ['新图.png', '样式/主题.css'] : ['样式/主题.css'], removeDirectories: ['样式'],
+            kept: first ? [] : ['新图.png'], blocked: [],
+          } }
         }
         groupChat.undoAdoption = async (input) => {
           window.undoRequests.push(input)
           if (window.undoRequests.length === 1) return { ok: false, error: { code: 'PREVIEW_EXPIRED', customerMessage: '文件有变化，请重新确认' } }
-          return { ok: true, data: { group: { ...group, adoption: null }, restored: 1, kept: ['新图.png'], blocked: [] } }
+          return { ok: true, data: { group: { ...group, adoption: null }, restored: 1, removed: 1, removedDirectories: 1, kept: ['新图.png'], blocked: [] } }
         }
         return group.groupId
       })
@@ -298,12 +397,15 @@ export default function register({ check, open, visit }) {
       const confirm = dialog.getByRole('button', { name: '确认撤销', exact: true })
       const requests = () => page.evaluate(() => window.undoRequests)
       await dialog.getByRole('group', { name: '永久删除' }).getByText('新图.png').waitFor()
+      assert.match(await dialog.textContent(), /文件夹空了才会删除/)
+      assert.equal(await dialog.getByText('样式', { exact: true }).count(), 1)
       assert.deepEqual(await requests(), [])
       await confirm.click()
       await dialog.getByRole('group', { name: '保留当前版本' }).getByText('新图.png').waitFor()
       assert.deepEqual(await requests(), [{ groupId, previewId: 'aaaabbbbcccc' }])
       await confirm.click()
       await dialog.getByRole('heading', { name: '已撤销 1 个文件，1 个未撤销' }).waitFor()
+      assert.match(await dialog.textContent(), /删除 1 个文件，清理 1 个空文件夹/)
       assert.deepEqual(await requests(), [{ groupId, previewId: 'aaaabbbbcccc' }, { groupId, previewId: 'dddd11112222' }])
     } finally {
       await page.close()
@@ -377,6 +479,47 @@ export default function register({ check, open, visit }) {
       assert.deepEqual(result, { sideways: false, outside: [] }, scenario)
     }
   })
+
+  for (const platform of ['windows', 'macos']) {
+    check(`the new group chat scrolls to the bottom of all three samples at 125% with large text on ${platform}`, async (page) => {
+      // 960×560 的最小窗口，自动缩放 0.9 再乘界面大小 125%。
+      await page.setViewportSize({ width: 853, height: 498 })
+      await visit(page, `/xingmang/panels/preview/index.html?platform=${platform}&scenario=${encodeURIComponent('应用3_AI群聊_1新建')}`, '.group-chat-new')
+      await page.evaluate(async () => {
+        // 预览服务器没走打包时的大字处理，按相同的规则放大输入区和示例按钮的小字。
+        document.documentElement.dataset.largeText = 'true'
+        const controls = document.querySelectorAll('.group-chat-new :is(button, textarea, small, .group-chat-billing)')
+        const sizes = [...controls].map((node) => [node, parseFloat(getComputedStyle(node).fontSize)])
+        for (const [node, size] of sizes) if (size <= 20) node.style.fontSize = `${size + 2}px`
+        await document.fonts.ready
+        await Promise.all([...document.querySelectorAll('.group-chat-fan img')].map((image) => image.decode()))
+      })
+      // 字体加载完时按钮可能还在从原字号过渡到大字，等排版稳定再量。
+      await page.waitForFunction(() => [...document.querySelectorAll('.group-chat-new button')].every((button) =>
+        !button.style.fontSize || getComputedStyle(button).fontSize === button.style.fontSize))
+      const main = page.locator('.group-chat-main')
+      const area = await main.boundingBox()
+      const middle = await main.locator('.group-chat-fan img').nth(1).boundingBox()
+      assert.ok(middle.y < area.y + area.height, '第一屏要能看出下面还有示例')
+      // 直接写 scrollTop 连 overflow:hidden 都能滚，必须用滚轮。
+      await page.mouse.move(area.x + area.width / 2, area.y + area.height - 20)
+      await page.mouse.wheel(0, 1200)
+      await page.waitForFunction((bottom) => {
+        return document.querySelector('.group-chat-fan img:last-child').getBoundingClientRect().bottom <= bottom + 1
+      }, area.y + area.height, { timeout: 5000 })
+      const cards = await main.locator('.group-chat-fan img').evaluateAll((images) => images.map((image) => image.getBoundingClientRect().toJSON()))
+      assert.equal(cards.length, 3)
+      for (const card of cards) {
+        const fits = card.left >= area.x - 1 && card.right <= area.x + area.width + 1
+          && card.top >= area.y - 1 && card.bottom <= area.y + area.height + 1
+        assert.ok(card.width > 0 && card.height > 0 && fits, JSON.stringify({ area, card }))
+      }
+      await page.mouse.wheel(0, -1200)
+      await page.waitForFunction((top) => document.querySelector('.group-chat-new h1').getBoundingClientRect().top >= top, area.y)
+      await page.getByRole('button', { name: '为花店制作官网' }).click()
+      assert.equal(await page.getByPlaceholder('输入你的需求').inputValue(), '为花店制作官网')
+    })
+  }
 
   check('every question asked so far can be scrolled back to, in a plain chat and beside the versions', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
@@ -684,7 +827,7 @@ export default function register({ check, open, visit }) {
       const { sampleUndoFiles } = await import('/xingmang/panels/preview/pages/group-chat.tsx')
       const restore = Array.from({ length: 40 }, (_, index) => `页面/第 ${index + 1} 页.html`)
       restore[0] = `页面/${'花店 & 送花指南'.repeat(12)}\u202e.html`
-      Object.assign(sampleUndoFiles, { restore })
+      Object.assign(sampleUndoFiles, { restore, removeDirectories: ['页面', '页面/新建'] })
     })
     await page.getByRole('button', { name: '采用此版本', exact: true }).first().click()
     const dialog = page.getByRole('dialog')
@@ -695,6 +838,7 @@ export default function register({ check, open, visit }) {
     assert.ok((await files.textContent()).includes(`页面/${'花店 & 送花指南'.repeat(12)}\\u202e.html`))
     assert.equal(await files.evaluate((element) => element.scrollHeight > element.clientHeight && element.scrollWidth <= element.clientWidth), true)
     await files.getByText('页面/第 40 页.html', { exact: true }).scrollIntoViewIfNeeded()
+    await files.getByText('页面/新建', { exact: true }).scrollIntoViewIfNeeded()
     const confirm = await dialog.getByRole('button', { name: '确认撤销' }).boundingBox()
     assert.ok(confirm && confirm.y >= 0 && confirm.y + confirm.height <= 560)
     await dialog.getByRole('button', { name: '取消' }).click()

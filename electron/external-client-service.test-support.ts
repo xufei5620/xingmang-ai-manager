@@ -17,7 +17,7 @@ export const selectedKey = 'sk-selected-external-client-key'
 export const selectedModel = 'claude-sonnet-4-6'
 export const hostPlatform = process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux'
 
-export function fixture(options: { site?: 'solov' | 'solov-api'; platform?: NodeJS.Platform; nativeClaudePaths?: boolean; snapshotCache?: boolean; managedKeys?: boolean } = {}) {
+export function fixture(options: { site?: 'solov' | 'solov-api'; platform?: NodeJS.Platform; nativeClaudePaths?: boolean; snapshotCache?: boolean; managedKeys?: boolean; preserveExternalClientAccount?: boolean } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-client-service-'))
   temporaryDirectories.push(directory)
   const userHome = path.join(directory, 'user')
@@ -70,6 +70,7 @@ export function fixture(options: { site?: 'solov' | 'solov-api'; platform?: Node
     providerRoots: { userHome, codexHome: path.join(userHome, '.codex') },
     managerDataDirectory, relayFetch, getRelaySiteId: () => site, platform: options.platform ?? hostPlatform,
     getExternalClientAccountId: () => userId === null ? null : JSON.stringify([site, userId]),
+    preserveExternalClientAccount: options.preserveExternalClientAccount,
     claudeDesktopEnv: options.nativeClaudePaths ? {} : { CLAUDE_USER_DATA_DIR: claudeProfileDirectory },
     assertClaudeDesktopUnmanaged,
     inspectClaudeDesktopStoreVirtualization,

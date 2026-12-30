@@ -25,7 +25,7 @@ import { resolveCliRevertVersion } from './cli-update-history'
 import { resolveCliUserHomeDirectory } from './cli-user-home'
 import { buildCliVersionAdvice, type CliVersionAdvice } from './cli-verified-versions'
 import { isCodexDesktopCliInstallation } from './codex-desktop'
-import { desktopUpdateFields } from './codex-desktop-service'
+import { desktopUpdateFields, type CodexDesktopService } from './codex-desktop-service'
 import { cleanCommandOutput, commandEnvironment, runCommand, trustedCommandEnvironment } from './command-runner'
 import { readCodexAuthTokens } from './config-files'
 import { fetchGrokStableVersion } from './grok-update'
@@ -841,7 +841,7 @@ export interface SystemScanServiceDependencies {
   /** 起 CLI 子进程用的环境：Codex 带它自己的 CODEX_HOME，Gemini 去掉星芒管的那几个变量（providerCommandEnvironment）。 */
   providerEnvironment: (provider: ProviderId) => NodeJS.ProcessEnv
   /** Codex 桌面端的两样探测归 codex-desktop-service.ts 管。 */
-  inspectCodexDesktop: () => Promise<DesktopAppStatus>
+  inspectCodexDesktop: CodexDesktopService['inspectCodexDesktop']
   inspectCodexDesktopUpdate: (forceRefresh?: boolean) => Promise<DesktopAppStatus>
 }
 
@@ -1462,6 +1462,23 @@ export function createSystemScanService(context: ServiceContext, dependencies: S
     return probeQueue.enqueue(() => probe()).promise
   }
 
+  /** 技能只用安装状态，不能等网络位置、账号用量和各家的新版。只读检查也不修复工具。 */
+  async function inspectExtensionTools() {
+    const [npm, desktop] = await Promise.allSettled([
+      limitedProbe(() => findInstalledExecutable('npm')),
+      limitedProbe(() => inspectCodexDesktop({ localOnly: true })),
+    ])
+    const executable = npm.status === 'fulfilled' ? npm.value : null
+    const root = await resolveServiceNpmGlobalRoot(executable)
+    const probes = await Promise.allSettled(activeProviderIds.map((id) =>
+      limitedProbe(() => inspectCliTool(id, executable, root, undefined, { readOnly: true })),
+    ))
+    return {
+      commandLine: activeProviderIds.filter((_, index) => buildCliToolStatusFromSettled(probes[index]).installed),
+      codexDesktop: buildDesktopAppStatusFromSettled(desktop).installed,
+    }
+  }
+
   async function runScan(forceRefresh: boolean): Promise<SystemSnapshot> {
     if (forceRefresh) {
       npmLatestCacheGeneration += 1
@@ -1594,6 +1611,7 @@ export function createSystemScanService(context: ServiceContext, dependencies: S
     refreshOfficialChatGptUsage,
     coalescedScan,
     scanSystem,
+    inspectExtensionTools,
     cachedScan,
     inspectCodexSetupStatus,
   }

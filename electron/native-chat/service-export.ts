@@ -20,7 +20,7 @@ function question({ state, items }: ChatQuestionRecord): string[] {
 
 const stepNames: Readonly<Record<ChatActivityKind, string>> = {
   thinking: '思考', 'read-file': '读取文件', 'list-directory': '查看文件夹', search: '搜索', command: '运行命令',
-  'edit-file': '修改文件', web: '浏览网页', connector: '使用连接器', subagent: '子智能体', other: '其他操作',
+  'edit-file': '修改文件', web: '浏览网页', connector: '使用外部服务（MCP）', subagent: '子智能体', other: '其他操作',
 }
 
 function step(message: ChatMessageRecord): string | null {

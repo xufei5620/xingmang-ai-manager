@@ -82,7 +82,7 @@ export default function register({ check, visit }) {
     await card.waitFor()
     assert.equal(await card.locator('b').innerText(), '网络已断开，请检查网络连接。')
     assert.equal(await dialog.getByText('没有符合条件的订单').count(), 0)
-    await card.getByRole('button', { name: '重试' }).click()
+    await card.getByRole('button', { name: '重新读取' }).click()
     await dialog.getByText('¥66.00').first().waitFor()
     assert.equal(await search.inputValue(), 'USR-OLD')
     await search.fill('USR-SLOW')
@@ -100,7 +100,7 @@ export default function register({ check, visit }) {
       await search.fill(number)
       await page.waitForFunction((value) => window.orderQueries.includes(value), number)
       await card.getByText('暂时读不到，请稍后重试。').waitFor()
-      assert.equal(await card.getByRole('button', { name: '重试' }).isEnabled(), true)
+      assert.equal(await card.getByRole('button', { name: '重新读取' }).isEnabled(), true)
       assert.doesNotMatch(await dialog.innerText(), /private exception|没有符合条件的订单/)
     }
   })
@@ -111,14 +111,14 @@ export default function register({ check, visit }) {
       const card = dialog.locator('.rec-empty')
       await card.waitFor()
       assert.equal(await card.locator('b').innerText(), message)
-      assert.equal(await card.getByRole('button', { name: '重试' }).isEnabled(), true)
+      assert.equal(await card.getByRole('button', { name: '重新读取' }).isEnabled(), true)
     }
     async function retryPurchasePage(message) {
       const before = await page.evaluate((reason) => {
         window.retryReason = reason
         return { balance: window.balanceReads, orders: window.orderQueries.length }
       }, message)
-      await dialog.locator('.rec-empty').getByRole('button', { name: '重试' }).click()
+      await dialog.locator('.rec-empty').getByRole('button', { name: '重新读取' }).click()
       await dialog.getByText(message, { exact: true }).waitFor()
       await checkFailure(message)
       assert.deepEqual(await page.evaluate(() => {
@@ -136,7 +136,7 @@ export default function register({ check, visit }) {
     await dialog.getByRole('radio', { name: '使用记录' }).click()
     await checkFailure('暂时读不到用量。')
     await page.evaluate(() => { window.usageRestored = true })
-    await dialog.getByRole('button', { name: '重试' }).click()
+    await dialog.getByRole('button', { name: '重新读取' }).click()
     await dialog.getByText('暂时读不到使用记录。').waitFor()
     await checkFailure('暂时读不到使用记录。')
     await dialog.getByRole('button', { name: '订单发票' }).click()
@@ -144,7 +144,7 @@ export default function register({ check, visit }) {
     await dialog.getByRole('radio', { name: '发票' }).click()
     await checkFailure('暂时读不到开票资料。')
     await page.evaluate(() => { window.invoiceRestored = true })
-    await dialog.getByRole('button', { name: '重试' }).click()
+    await dialog.getByRole('button', { name: '重新读取' }).click()
     await dialog.getByText('暂时读不到开票记录。').waitFor()
     await checkFailure('暂时读不到开票记录。')
   })

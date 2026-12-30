@@ -119,7 +119,7 @@ export async function assertPlainDirectories(folder: string, relativePaths: Iter
     const stats = await fs.promises.lstat(directory)
     const resolved = await fs.promises.realpath(directory)
     if (!stats.isDirectory() || stats.isSymbolicLink() || !sameLocalPathIdentity(resolved, directory)) {
-      throw new Error('项目文件夹不能经过符号链接或目录联接')
+      throw new Error('工作文件夹不能经过符号链接或目录联接')
     }
   }
 }

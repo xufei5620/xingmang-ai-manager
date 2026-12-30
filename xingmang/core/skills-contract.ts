@@ -38,6 +38,8 @@ export interface SkillItem {
 export interface SkillsOverview {
   /** 第一次还没读完时是 false，那时 items 是空的，不等于没装。 */
   readonly ready: boolean
+  /** 已经有列表，正在重读。其他操作也会推送列表，不能把它们当作重读完成。 */
+  readonly refreshing?: boolean
   readonly items: readonly SkillItem[]
   /** 哪几样没读出来，一句一样。 */
   readonly problems: readonly string[]

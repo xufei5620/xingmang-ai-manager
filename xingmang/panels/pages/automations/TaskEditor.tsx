@@ -23,6 +23,7 @@ export interface TaskEditorProps {
   draft: AutomationTaskDraft
   /** 草稿里只有文件夹编号，名字另外带着。 */
   folder: AutomationFolder | null
+  folderUnavailable?: boolean
   restored: boolean
   /** 改过还没保存。编辑时点空白处、按 Esc 都不关，免得改的内容没了。 */
   changed: boolean
@@ -140,6 +141,10 @@ export function TaskEditor(props: TaskEditorProps) {
   }, [restored])
 
   function submit(run: () => void) {
+    if (props.folderUnavailable) {
+      props.onNotify({ text: '原文件夹记录已失效，请重新选择或移除文件夹' })
+      return
+    }
     if (!problem) {
       run()
       return
@@ -164,6 +169,9 @@ export function TaskEditor(props: TaskEditorProps) {
         <div className="automations-content">
           <textarea ref={content} aria-label="任务内容" placeholder="输入任务内容" maxLength={contentLimit} value={draft.content} onChange={(event) => onChange({ content: event.target.value })} />
           <div className="automations-content-tools">
+            {props.folders && props.folderUnavailable && (
+              <button type="button" className="automations-chip" disabled={busy} onClick={props.onChooseFolder}>重新选择文件夹</button>
+            )}
             {props.folders && (folder
               ? <span className="automations-folder"><Icon name="folder" size={16} /><span title={folder.displayName}>{folder.displayName}</span><button type="button" title="移除文件夹" aria-label="移除文件夹" onClick={props.onRemoveFolder}><Icon name="x" size={14} /></button></span>
               : <button type="button" className="automations-chip" onClick={props.onChooseFolder}><Icon name="folder" size={16} />选择文件夹</button>)}

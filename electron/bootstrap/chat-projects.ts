@@ -1,9 +1,9 @@
-import { createHash } from 'node:crypto'
 import { lstatSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { isRecord, isStringArray } from '../input-guards'
 import type { NativeChatService } from '../native-chat/service'
 import { provider } from '../native-chat/service-conversations'
+import { projectIds } from '../native-chat/service-folders'
 import { nativeChatIndexLimits } from '../native-chat/service-index'
 import type { IndexedConversation, NativeChatIndexStore } from '../native-chat/service-model'
 import { checkFields, createChatScope, reject, take, validId } from '../native-chat/service-scope'
@@ -129,27 +129,6 @@ function decodePreferences(value: unknown): Preferences {
   return result
 }
 
-// Every folder selection has a fresh grant. A grant cannot identify a project,
-// and a name alone would combine unrelated folders. Never walk these paths:
-// the list must also work with an unplugged drive and gives no file access.
-function projectIds(lease: UiAccountLease) {
-  const ids = new Map<string | null, string>()
-  return (record: Pick<IndexedConversation, 'projectPath' | 'folderIdentity'> & { projectFolder?: IndexedConversation['projectFolder'] }, pathOnly = false) => {
-    const location = record.projectPath
-    const directory = record.projectFolder?.isDefaultWorkspace ? null
-      : location.startsWith('/') ? path.posix.resolve(location) : path.win32.resolve(location).toLowerCase()
-    // Reusing a path after a move must not give the replacement the old
-    // project's settings. Older records have only the path to go by.
-    const key = directory && record.folderIdentity && !pathOnly ? directory + '\0' + record.folderIdentity : directory
-    let id = ids.get(key)
-    if (!id) {
-      id = createHash('sha256').update(JSON.stringify([lease.siteId, lease.userId, key])).digest('hex')
-      ids.set(key, id)
-    }
-    return id
-  }
-}
-
 // Earlier preferences used just the path, even for records with a disk identity.
 // Only bind a name or alias when the full index agrees on one owner. A read
 // changes only its local copy. The next explicit edit saves the resolved IDs.
@@ -258,8 +237,8 @@ export function createChatProjects(
   const locations = options && createChatProjectStore<Locations>(options.dataDirectory, decodeLocations, () => ({}), 'projectFolders')
   const chat = options?.nativeChat
 
-  async function lookupProject(lease: UiAccountLease, input: { projectId: string } | { conversationId: string }) {
-    if ('projectId' in input ? !isProjectId(input.projectId) : !validId(input.conversationId)) reject('INVALID_INPUT')
+  async function lookupProject(lease: UiAccountLease, input: { projectId: string } | { conversationId: string } | { directoryId: string }) {
+    if ('conversationId' in input ? !validId(input.conversationId) : !isProjectId('projectId' in input ? input.projectId : input.directoryId)) reject('INVALID_INPUT')
     if (!preferences || !locations) reject('UNSUPPORTED')
     const [settings, { conversations }] = await Promise.all([preferences.read(lease), store.read(lease)])
     scope.check(lease)
@@ -267,10 +246,14 @@ export function createChatProjects(
     resolveOldProjectIds(settings, conversations, identify)
     const groups = groupChatProjects(conversations, identify, settings)
     const projectId = 'projectId' in input ? input.projectId
+      : 'directoryId' in input ? [...groups.keys()].find(id => currentDirectoryId(settings, id) === input.directoryId)
       : [...groups].find(([, members]) => members.some(item => item.conversationId === input.conversationId))?.[0]
     if (!projectId) reject('PROJECT_FOLDER_NOT_FOUND')
     const members = groups.get(projectId)
     if (!members?.length) reject('PROJECT_FOLDER_NOT_FOUND')
+    // A draft is not an explicit request to open a hidden project. Use
+    // exactly the sidebar's removal/pinning rules, including linked folders.
+    if ('directoryId' in input && !buildChatProjectPage(members, {}, identify, settings)?.items.length) return { target: null }
     const source = 'conversationId' in input ? members.find(item => item.conversationId === input.conversationId) : undefined
     if (members[0].projectFolder.isDefaultWorkspace) {
       if (!source) reject('PROJECT_FOLDER_NOT_FOUND')
@@ -314,6 +297,10 @@ export function createChatProjects(
     pause: scope.pause,
     settle() { scope.settle(() => {}) },
     close: scope.close,
+    async resolveDraftFolder(directoryId: string) {
+      const result = await scope.scoped(async lease => (await lookupProject(lease, { directoryId })).target)
+      return result.ok ? result.data : null
+    },
     getToolColumnPreferences(input: { readonly providerId: string }) {
       return scope.scoped(async lease => {
         checkFields(input, ['providerId'])
@@ -350,7 +337,7 @@ export function createChatProjects(
         if (!chat || !target || !take(await chat.hosted.checkProjectFolder(target)).available) reject('PROJECT_FOLDER_NOT_FOUND')
         return target.projectPath
       })
-      if (!result.ok) throw new Error('找不到当前对话的项目文件夹，请重新选择。')
+      if (!result.ok) throw new Error('找不到当前对话的工作文件夹，请重新选择。')
       return result.data
     },
     forkProjectConversation(input: { readonly conversationId: string; readonly replacementId: string }) {
@@ -360,7 +347,7 @@ export function createChatProjects(
         if (!chat) reject('UNSUPPORTED')
         const selected = await replacement(lease, input.conversationId)
         scope.check(lease)
-        if (!selected || selected.replacementId !== input.replacementId) reject('PROJECT_FOLDER_NOT_FOUND', '项目文件夹已变化，请重新核对。')
+        if (!selected || selected.replacementId !== input.replacementId) reject('PROJECT_FOLDER_NOT_FOUND', '工作文件夹已变化，请重新核对。')
         return take(await chat.hosted.forkProjectConversation(selected.target, input.conversationId))
       })
     },
@@ -384,7 +371,7 @@ export function createChatProjects(
         if (!chat) reject('UNSUPPORTED')
         const target = await projectTarget(lease, input.projectId)
         scope.check(lease)
-        if (!target) reject('PROJECT_FOLDER_NOT_FOUND', '无法确认项目文件夹，请重新选择。')
+        if (!target) reject('PROJECT_FOLDER_NOT_FOUND', '无法确认工作文件夹，请重新选择。')
         return take(await chat.hosted.openProjectFolder(target))
       })
     },
@@ -397,7 +384,7 @@ export function createChatProjects(
         if (!chat) reject('UNSUPPORTED')
         const target = await projectTarget(lease, projectId)
         scope.check(lease)
-        if (!target) reject('PROJECT_FOLDER_NOT_FOUND', '无法确认项目文件夹，请重新选择。')
+        if (!target) reject('PROJECT_FOLDER_NOT_FOUND', '无法确认工作文件夹，请重新选择。')
         return take(await chat.hosted.createProjectConversation(target, options))
       })
     },
@@ -498,7 +485,7 @@ export function createChatProjects(
         await preferences.update(lease, settings => {
           resolveOldProjectIds(settings, initial.conversations, identify)
           const current = settings[projectId] ?? {}
-          if (JSON.stringify(current.linked) !== JSON.stringify(before[projectId]?.linked)) reject('INVALID_INPUT', '项目文件夹已变化，请重新选择。')
+          if (JSON.stringify(current.linked) !== JSON.stringify(before[projectId]?.linked)) reject('INVALID_INPUT', '工作文件夹已变化，请重新选择。')
           const ids = new Set(current.linked?.ids)
           if (target !== projectId && !ids.has(target)) {
             if (settings[target] || Object.values(settings).some(item => item.linked?.ids.includes(target))) {

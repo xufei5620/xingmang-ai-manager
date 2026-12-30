@@ -10,6 +10,7 @@ import {
   assertSafeDataFiles,
   findReparseComponent,
   localPathPresentSync,
+  readSafeFileBytesSync,
   readSafeUtf8File,
   readSafeUtf8FileSync,
   removeSafeDataFile,
@@ -261,6 +262,16 @@ describe('safe local data files', () => {
     expect(() => readSafeUtf8FileSync(filePath, '本地文件', 4)).toThrow('安全上限')
     await expect(readSafeUtf8File(filePath, '本地文件', 4)).rejects.toThrow('安全上限')
     expect(readSafeUtf8FileSync(filePath, '本地文件', 5)).toBe('12345')
+  })
+
+  it('returns the original bytes for strict decoding with the same synchronous read limit', () => {
+    const filePath = path.join(temporaryDirectory(), 'bytes')
+    const bytes = Buffer.from([0xef, 0xbb, 0xbf, 0xff])
+    expect(readSafeFileBytesSync(filePath, '本地文件', 4)).toBeNull()
+    fs.writeFileSync(filePath, bytes)
+    expect(() => readSafeFileBytesSync(filePath, '本地文件', 3)).toThrow('安全上限')
+    expect(readSafeFileBytesSync(filePath, '本地文件', 4)).toEqual(bytes)
+    expect(readSafeUtf8FileSync(filePath, '本地文件', 4)).toBe('\uFEFF\uFFFD')
   })
 
   it('rejects a synchronous read when the path is replaced after its handle opens', () => {

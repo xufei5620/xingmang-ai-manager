@@ -171,7 +171,7 @@ describe('recharge page', () => {
     const html = draw({ data: { ...ready, methods: [] } })
     expect(html).toContain('暂时无法充值')
     expect(html).not.toContain('立即支付')
-    expect(draw({ data: { status: 'failed' } })).toContain('重试')
+    expect(draw({ data: { status: 'failed' } })).toContain('重新读取')
   })
 })
 

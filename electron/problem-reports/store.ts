@@ -105,11 +105,13 @@ async function lockedOnce<T>(directory: string, run: (file: string, root: string
   throw new Error('问题报告正在保存。')
 }
 
-// A delivered channel is already counted. Retain only its day and code,
-// never the pending body or anything that could be dispatched after opt-in.
+// An attempt can already have reached the server, even before we persist
+// the acknowledgement. Only two untouched slots prove neither path sent.
+// On opt-out retain the day and code alone, never a dispatchable body.
 function receiptsOnly(queue: Queue): Row[] {
   return queue.rows
-    .filter(row => (row.day === queue.day || row.code === exitCode) && (!row.detail || !row.count))
+    .filter(row => (row.day === queue.day || row.code === exitCode)
+      && !(row.detail?.attempt === null && row.count?.attempt === null))
     .map(({ day, code }) => ({ day, code, detail: null, count: null }))
 }
 

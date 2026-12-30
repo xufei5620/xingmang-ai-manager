@@ -1353,6 +1353,26 @@ describe('words that were not sent', () => {
       expect(view('talk-3')).toBeUndefined()
     })
 
+    it.each([
+      ['talk-2', uiOk({ kept: false, problem: 'not-written', cause: 'disk-full' } as const), '磁盘'],
+      ['talk-3', uiOk({ kept: false, problem: 'not-written', cause: 'in-use' } as const), '占用'],
+      ['talk-3', uiOk({ kept: false, problem: 'no-room' } as const), '草稿空间'],
+      ['talk-2', uiErr('INVALID_INPUT' as const, '该草稿超过保存上限'), '该草稿超过保存上限'],
+    ] as const)('explains a failed move at %s and keeps the original question (%s)', async (id, failure, reason) => {
+      const { session, saveDraft, answerCreate, view, notes, sent } = await openMoving()
+      saveDraft.mockImplementation(async input => input.folderMove && input.conversationId === id ? failure : uiOk({ kept: true }))
+      const moving = session.chooseProjectFolder('p1', 'talk-2')
+      await settle()
+      answerCreate()
+      expect(await moving).toBeUndefined()
+      expect(view('talk-2')?.outgoing?.text).toBe('第一句')
+      expect(view('talk-3')?.text).toBe('')
+      expect(sent).toHaveLength(1)
+      expect(notes.at(-1)).toContain(reason)
+      expect(notes.at(-1)).toContain('仍在原对话')
+      expect(notes.at(-1)).toContain('新对话已保留')
+    })
+
     it('keeps the source available when the new draft does not fit', async () => {
       const { session, saveDraft, answerCreate, view } = await openMoving()
       saveDraft.mockImplementation(async input => uiOk(input.conversationId === 'talk-3'
@@ -1432,6 +1452,42 @@ describe('words that were not sent', () => {
       expect(handed).toEqual([])
       session.setHomeText('整理')
       expect(handed.at(-1)).toEqual({ conversationId: null, text: '整理', extras: [folder] })
+    })
+
+    it('restores only the confirmed folder, keeps other missing choices and hands over each new selection', async () => {
+      const homeFolder = { folderId: 'restored', displayName: '网店', isDefaultWorkspace: false }
+      const draft = { conversationId: null, text: '做周报', extras: [file, skill, folder] }
+      const { session, handed, createConversation } = await openWithChoices([], {
+        listDrafts: async () => uiOk({ owner, maxTextLength: 50, drafts: [draft], homeFolder }),
+      })
+      expect(session.getState()).toMatchObject({ homeText: '做周报', folderId: 'restored', homeMissing: [file, skill] })
+      expect(handed).toEqual([])
+      expect(await session.sendFromHome()).toBeUndefined()
+      expect(createConversation).not.toHaveBeenCalled()
+      await session.browseFolder()
+      expect(handed.at(-1)).toEqual({ ...draft, homeFolderId: 'f1' })
+      session.selectFolder('restored')
+      expect(handed.at(-1)).toEqual({ ...draft, homeFolderId: 'restored' })
+      session.selectFolder(null)
+      expect(handed.at(-1)).toEqual({ ...draft, extras: [file, skill] })
+    })
+
+    it('keeps the manual selection when a draft arrives after a new choice with the same name', async () => {
+      let finish!: () => void
+      const { session, handed } = await openWithChoices([], {
+        listDrafts: () => new Promise(resolve => {
+          finish = () => resolve(uiOk({
+            owner, maxTextLength: 50, drafts: [{ conversationId: null, text: '原话', extras: [folder] }],
+            homeFolder: { folderId: 'from-disk', displayName: '网店', isDefaultWorkspace: false },
+          }))
+        }),
+      })
+      await session.browseFolder()
+      session.setHomeText('新字')
+      finish()
+      await settle()
+      expect(session.getState()).toMatchObject({ homeText: '原话\n新字', folderId: 'f1', folders: [{ id: 'f1', name: '网店' }] })
+      expect(handed.at(-1)).toEqual({ conversationId: null, text: '原话\n新字', extras: [folder], homeFolderId: 'f1' })
     })
 
     it('never treats a restored folder label as permission to use a matching project', async () => {
@@ -2220,6 +2276,69 @@ describe('chat session on the home page', () => {
     expect(session.getState().choices.claude?.modelId).toBe('claude-large')
   })
 
+  it('reports the failure of this reload even with a previous detail on screen', async () => {
+    const { session, stored, view } = await open()
+    stored.set('talk-1', createFakeConversation('talk-1'))
+    session.open('talk-1')
+    await settle()
+    const before = view('talk-1').detail
+    stored.clear()
+    expect(await session.reload('talk-1')).toMatchObject({ ok: false, customerMessage: '对话不存在' })
+    expect(view('talk-1').detail).toBe(before)
+    expect(view('talk-1').detailStale).toBe(true)
+  })
+
+  it('preserves the reason until the initial conversation list can be read', async () => {
+    const listConversations = vi.fn<ChatBridgeService['listConversations']>().mockResolvedValueOnce(uiErr('UNAUTHENTICATED', '请重新登录后查看记录'))
+    const { session } = await open({ listConversations })
+    expect(session.getState().list).toMatchObject({ status: 'failed', unreadable: false, failedMessage: '请重新登录后查看记录' })
+    listConversations.mockResolvedValue(uiOk({ items: [], nextCursor: null, hasMore: false }))
+    await session.reloadList()
+    expect(session.getState().list.status).toBe('ready')
+    expect(session.getState().list.failedMessage).toBeUndefined()
+  })
+
+  it.each([true, false])('keeps the reason and retry policy of an earlier page (retryable: %s)', async retryable => {
+    const detail = createFakeConversation('talk-1', { historyPagination: { hasEarlier: true, nextBeforeMessageId: 'cut' } })
+    const getConversation = vi.fn<ChatBridgeService['getConversation']>().mockResolvedValueOnce(uiOk(detail))
+      .mockResolvedValueOnce(uiErr('CONVERSATION_NOT_FOUND', '找不到这一段记录', { retryable }))
+      .mockResolvedValue(uiOk(createFakeConversation('talk-1')))
+    const { session, view } = await open({ getConversation })
+    session.open('talk-1')
+    await settle()
+    await session.loadEarlier('talk-1')
+    expect(view('talk-1')).toMatchObject({ earlier: 'failed', earlierFailure: { customerMessage: '找不到这一段记录', retryable } })
+    await session.loadEarlier('talk-1')
+    expect(getConversation).toHaveBeenCalledTimes(retryable ? 3 : 2)
+    if (!retryable) await session.reload('talk-1')
+    expect(view('talk-1').earlier).toBe('idle')
+    expect(view('talk-1').earlierFailure).toBeUndefined()
+  })
+
+  it('ignores a late page failure when the same boundary is read again after a fresh detail', async () => {
+    const detail = createFakeConversation('talk-1', { historyPagination: { hasEarlier: true, nextBeforeMessageId: 'cut' } })
+    let fail!: () => void
+    let finish!: () => void
+    const getConversation = vi.fn<ChatBridgeService['getConversation']>()
+      .mockResolvedValueOnce(uiOk(detail))
+      .mockImplementationOnce(() => new Promise(resolve => { fail = () => resolve(uiErr('CONVERSATION_NOT_FOUND', '旧的提示')) }))
+      .mockResolvedValueOnce(uiOk(detail))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(uiOk(createFakeConversation('talk-1'))) }))
+    const { session, view } = await open({ getConversation })
+    session.open('talk-1')
+    await settle()
+    const old = session.loadEarlier('talk-1')
+    await session.reload('talk-1')
+    const latest = session.loadEarlier('talk-1')
+    fail()
+    await old
+    expect(view('talk-1').earlier).toBe('loading')
+    finish()
+    await latest
+    expect(view('talk-1').earlier).toBe('idle')
+    expect(view('talk-1').earlierFailure).toBeUndefined()
+  })
+
   it('reports an unreadable AI list and recovers when it is read again', async () => {
     const listProviders = vi.fn(async () => uiErr('NETWORK_ERROR' as const, '') as never)
     const { session } = await open({ listProviders })
@@ -2228,6 +2347,26 @@ describe('chat session on the home page', () => {
     listProviders.mockResolvedValue(uiOk(createFakeCatalog([createFakeProvider('codex')])) as never)
     await session.reloadCatalog()
     expect(session.getState()).toMatchObject({ catalog: 'ready', providerId: 'codex' })
+  })
+
+  it('keeps the reason for a failed model list only until recovery or account change', async () => {
+    const message = '当前账号未登录或登录已过期，请重新登录后再试。'
+    let expired = true
+    const { session, sent } = await open({
+      listProviders: async () => expired ? uiErr('UNAUTHENTICATED', message, { actionHint: 'sign-in' }) : uiOk(createFakeCatalog([createFakeProvider('codex')])),
+    })
+    expect(session.getState().catalogFailure).toBe(message)
+    expired = false
+    await session.reloadCatalog()
+    expect(session.getState().catalogFailure).toBeUndefined()
+    expect(session.getState().catalog).toBe('ready')
+    expired = true
+    session.signIn('xm:8')
+    await settle()
+    expect(session.getState().catalogFailure).toBe(message)
+    session.signIn(null)
+    expect(session.getState().catalogFailure).toBeUndefined()
+    expect(sent).toEqual([])
   })
 
   it('can send again, with the choices made before, once the list lost in an outage has been read again', async () => {
@@ -2255,6 +2394,27 @@ describe('chat session on the home page', () => {
     answer(uiOk(createFakeCatalog([createFakeProvider('codex')])) as never)
     await settle()
     expect(session.getState().providers.map(({ id }) => id)).toEqual(['claude'])
+  })
+
+  it('ignores a failed read that arrives after newer models or another account', async () => {
+    let fail!: () => void
+    const { session, emit } = await open({
+      listProviders: () => new Promise(resolve => { fail = () => resolve(uiErr('UNAUTHENTICATED', '上次登录已过期')) }),
+    })
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([createFakeProvider('codex')]) })
+    fail()
+    await settle()
+    expect(session.getState().catalog).toBe('ready')
+    expect(session.getState().catalogFailure).toBeUndefined()
+    const oldRead = session.reloadCatalog()
+    const failOld = fail
+    session.signIn('xm:8')
+    failOld()
+    await oldRead
+    expect(session.getState().catalog).toBe('loading')
+    expect(session.getState().catalogFailure).toBeUndefined()
+    fail()
+    await settle()
   })
 })
 
@@ -2864,6 +3024,59 @@ describe('chat session in a conversation', () => {
     expect(respondInteractiveRequest).toHaveBeenCalledWith({ kind: 'permission', conversationId: 'talk-1', requestId: 'ask-1', decision: 'allow-once' })
     expect(view('talk-1')?.answeringRequestId).toBeUndefined()
     expect(notes).toEqual(['网络连接失败'])
+  })
+
+  it('carries the install hint and explicit retry refusal to the unsent message', async () => {
+    const { session, sendMessage, view, emit } = await openTalk()
+    const customerMessage = '请在星芒里重新安装 Codex。'
+    sendMessage.mockResolvedValueOnce(uiErr('PROVIDER_UNAVAILABLE', customerMessage, { actionHint: 'install-tool', retryable: false }))
+    session.say('talk-1', '整理文件')
+    await settle()
+    expect(view('talk-1').outgoing?.status).toMatchObject({ kind: 'blocked', code: 'PROVIDER_UNAVAILABLE', customerMessage, actionHint: 'install-tool', retryable: false })
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([createFakeProvider('codex', { availability: 'not-installed', models: [] })]) })
+    expect(view('talk-1').outgoing?.status.kind).toBe('blocked')
+    emit({ type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([createFakeProvider('codex')]) })
+    expect(view('talk-1').outgoing).toMatchObject({ text: '整理文件', status: { kind: 'unsent' } })
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the next step from a declined send receipt too', async () => {
+    const { session, sendMessage, view } = await openTalk()
+    const blocked = { code: 'TOOL_NOT_CONFIGURED', customerMessage: '当前账号没有可供这个工具使用的模型。', actionHint: 'configure-tool' } as const
+    sendMessage.mockResolvedValueOnce(uiOk({ accepted: false, blocked }))
+    session.say('talk-1', '整理文件')
+    await settle()
+    expect(view('talk-1').outgoing?.status).toMatchObject({ kind: 'blocked', ...blocked })
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it('only restores manual sending when the same provider has usable models again', async () => {
+    const { session, sendMessage, emit, view } = await openTalk()
+    const conversationId = 'talk-1'
+    const message = '当前账号没有可供这个工具使用的模型。'
+    sendMessage.mockResolvedValueOnce(uiErr('TOOL_NOT_CONFIGURED', message, { actionHint: 'configure-tool' }))
+    session.say(conversationId, '原来的问题')
+    await settle()
+    session.setText(conversationId, '后面写的')
+    const reload = (provider: ReturnType<typeof createFakeProvider>) => emit({
+      type: 'providers-changed', sessionRevision: 1, snapshot: createFakeCatalog([provider, createFakeProvider('claude')]),
+    })
+    reload(createFakeProvider('codex', { models: [], availability: 'not-configured', unavailableReason: message }))
+    expect(view(conversationId).outgoing?.status.kind).toBe('blocked')
+    reload(createFakeProvider('codex'))
+    expect(view(conversationId)).toMatchObject({ text: '后面写的', outgoing: { text: '原来的问题', status: { kind: 'unsent' } } })
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not unblock a disabled key on a provider refresh', async () => {
+    const { session, sendMessage, view } = await openTalk()
+    const customerMessage = '对话用的 API Key 被你停用了'
+    sendMessage.mockResolvedValueOnce(uiErr('TOOL_NOT_CONFIGURED', customerMessage))
+    session.say('talk-1', '整理文件')
+    await settle()
+    await session.reloadCatalog()
+    expect(view('talk-1').outgoing?.status).toMatchObject({ kind: 'blocked', customerMessage })
+    expect(sendMessage).toHaveBeenCalledTimes(1)
   })
 
   it.each(['CHAT_ALLOWANCE_LIMIT', 'SUBSCRIPTION_LIMIT', 'MODEL_TEMPORARILY_UNAVAILABLE'] as const)('keeps a blocked %s distinct from a wallet failure', async (code) => {
@@ -3939,22 +4152,121 @@ describe('the conversation list', () => {
   })
 
   /** 跟主程序一样翻页：从 `cursor` 那一段往后数，找不到那一段就拒绝。 */
-  async function openPaged(count: number) {
-    const all = Array.from({ length: count }, (_, index) => createFakeConversation(`talk-${index + 1}`, { updatedAt: new Date(Date.UTC(2026, 0, 1) - index * 60_000).toISOString() }))
+  async function openPaged(count: number, pinned: number[] = []) {
+    const all = Array.from({ length: count }, (_, index) => createFakeConversation(`talk-${index + 1}`, {
+      updatedAt: new Date(Date.UTC(2026, 0, 1) - index * 60_000).toISOString(), pinned: pinned.includes(index + 1),
+    }))
     const listConversations = vi.fn(async ({ cursor, limit = 50 }: { cursor?: string; limit?: number } = {}) => {
+      all.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt) || b.conversationId.localeCompare(a.conversationId))
       const start = cursor === undefined ? 0 : all.findIndex(({ conversationId }) => conversationId === cursor) + 1
       if (cursor !== undefined && start === 0) return uiErr('INVALID_INPUT', '操作未完成，请重试。') as never
       const items = all.slice(start, start + limit)
       const hasMore = start + items.length < all.length
       return uiOk({ items, hasMore, nextCursor: hasMore ? items[items.length - 1].conversationId : null }) as never
     })
-    const opened = await open({ listConversations })
+    const opened = await open({
+      listConversations,
+      updateConversation: async ({ conversationId, pinned }) => {
+        const index = all.findIndex(item => item.conversationId === conversationId)
+        all[index] = { ...all[index], pinned }
+        return uiOk(all[index])
+      },
+    })
     const remove = (id: string) => {
       all.splice(all.findIndex(({ conversationId }) => conversationId === id), 1)
       opened.emit({ type: 'conversation-removed', sessionRevision: 1, conversationId: id })
     }
     return { ...opened, all, listConversations, remove, shown: () => opened.session.getState().list.items.map(({ conversationId }) => conversationId) }
   }
+
+  const pinnedEnds = [...Array.from({ length: 49 }, (_, i) => i + 1), 78]
+
+  it('finds the missing page on retry after the oldest pinned conversation moves past it', async () => {
+    const { session, listConversations, shown } = await openPaged(78, pinnedEnds)
+    expect(session.getState().list.nextCursor).toBe('talk-78')
+    listConversations.mockRejectedValueOnce(new Error('failed to read page'))
+    await session.loadMore()
+    await session.pin('talk-78', false)
+    await session.loadMore()
+    expect(listConversations).toHaveBeenCalledTimes(2)
+    expect(shown()).toHaveLength(50)
+    await session.loadMore('retry')
+    expect(shown()).toContain('talk-64')
+    expect(new Set(shown()).size).toBe(78)
+    expect(shown()).toHaveLength(78)
+    expect(session.getState().list.nextCursor).toBeNull()
+  })
+
+  it('keeps a pin change received during the first read when choosing the next page', async () => {
+    const { session, all, emit, shown } = await openPaged(78, pinnedEnds)
+    const refresh = session.reloadList()
+    const updated = { ...all[49], pinned: false }
+    all[49] = updated
+    emit({ type: 'conversation-updated', sessionRevision: 1, conversation: updated })
+    await refresh
+    await session.loadMore()
+    expect(shown()).toContain('talk-64')
+    expect(shown()).toHaveLength(78)
+  })
+
+  it('rejects a late end of history counted from a cursor that moved while paging', async () => {
+    const { session, listConversations, shown } = await openPaged(78, pinnedEnds)
+    const read = listConversations.getMockImplementation()!
+    let resume!: () => void
+    listConversations.mockImplementationOnce(async input => {
+      await new Promise<void>(resolve => { resume = resolve })
+      return read(input)
+    })
+    const pending = session.loadMore()
+    await session.pin('talk-78', false)
+    resume()
+    await pending
+    await session.loadMore()
+    expect(shown()).toContain('talk-64')
+    expect(shown()).toHaveLength(78)
+  })
+
+  it('rechecks from the beginning on click when no earlier pinned row remains', async () => {
+    const { session, listConversations, shown } = await openPaged(78, pinnedEnds)
+    listConversations.mockRejectedValueOnce(new Error('failed to read page'))
+    await session.loadMore()
+    for (const number of pinnedEnds) await session.pin(`talk-${number}`, false)
+    await session.loadMore()
+    expect(listConversations).toHaveBeenCalledTimes(2)
+    await session.loadMore('retry')
+    await session.loadMore()
+    expect(new Set(shown()).size).toBe(78)
+    expect(shown()).toHaveLength(78)
+  })
+
+  it.each(['refresh', 'retry'])('waits for another click when the same account refresh and retry both fail (%s fails first)', async first => {
+    const { session, listConversations, shown } = await openPaged(78)
+    listConversations.mockRejectedValueOnce(new Error('failed to read page'))
+    await session.loadMore()
+    let failRetry!: () => void
+    let failRefresh!: () => void
+    listConversations.mockImplementationOnce(() => new Promise((_, reject) => { failRetry = () => reject(new Error('retry')) }))
+    listConversations.mockImplementationOnce(() => new Promise((_, reject) => { failRefresh = () => reject(new Error('refresh')) }))
+    const retry = session.loadMore('retry')
+    session.signIn('xm:7')
+    if (first === 'refresh') {
+      failRefresh()
+      await settle()
+      failRetry()
+    } else {
+      failRetry()
+      await retry
+      failRefresh()
+    }
+    await retry
+    await settle()
+    await session.loadMore()
+    expect(listConversations.mock.calls.map(([input]) => input?.cursor)).toEqual([undefined, 'talk-50', 'talk-50', undefined])
+    expect(session.getState().list).toMatchObject({ loadingMore: false, loadMoreFailed: true, nextCursor: 'talk-50' })
+    expect(shown()).toHaveLength(50)
+    await session.loadMore('retry')
+    expect(shown()).toHaveLength(78)
+  })
 
   it('keeps the failed page for an explicit retry even if the end stays visible', async () => {
     const { session, all, listConversations, shown } = await openPaged(101)

@@ -280,8 +280,20 @@ export function createCanvasService(options: CanvasServiceOptions) {
     return `${lease.siteId}/${lease.userId}/${lease.sessionRevision}`
   }
 
+  function modelSourceFor(account: Account, prepareForGeneration = false): CanvasModelSource {
+    const source = account.business.models
+    return {
+      listGroups: () => source.listGroups(),
+      listModels(group) {
+        // 分组名单回来时可能已换人。再读下一组之前就停下，不能等整份结果回来才作废。
+        if (!account.isCurrent()) throw new Error('账号正在切换')
+        return prepareForGeneration && source.prepareModels ? source.prepareModels(group) : source.listModels(group)
+      },
+    }
+  }
+
   function requireModel(account: Account, modelId: string, task: CanvasGenerationTask): Promise<CanvasImageModel> {
-    return models.require(modelOwner(account), account.business.models, modelId, task)
+    return models.require(modelOwner(account), modelSourceFor(account, true), modelId, task)
   }
 
   function requireResolution<T extends ImageResolution | MiniMaxVideoResolution>(model: { readonly resolutions: readonly T[] }, value: string | undefined): T | undefined {
@@ -329,8 +341,8 @@ export function createCanvasService(options: CanvasServiceOptions) {
   }
 
   /** 同一个点击编号已经登记过：直接交回那一轮，不再读图、不再问型号。 */
-  async function startedBefore(account: Account, turnId: string, place: CanvasTurnPlace, projectId: string | null): Promise<CanvasTurn | null> {
-    return (await generation.list(account, place, projectId, true)).find((turn) => turn.turnId === turnId) ?? null
+  async function startedBefore(account: Account, turnId: string, place: CanvasTurnPlace, projectId: string | null, startNew = false): Promise<CanvasTurn | null> {
+    return (await generation.list(account, place, projectId, { turnId, startNew: startNew === true })).find((turn) => turn.turnId === turnId) ?? null
   }
 
   async function importClassic(account: Account, classicId: string): Promise<CanvasClassicImportResult> {
@@ -369,7 +381,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
     if (!features.video) return { video: [] }
     if (!account.collectVideo) return { video: [], videoUnavailable: videoMessages.accountUnsupported }
     try {
-      const video = buildVideoProviders(await videoModels.load(modelOwner(account), account.business.models))
+      const video = buildVideoProviders(await videoModels.load(modelOwner(account), modelSourceFor(account)))
       return video.length ? { video } : { video, videoUnavailable: videoMessages.noModel }
     } catch (error) {
       if (!account.isCurrent()) throw error
@@ -650,8 +662,9 @@ export function createCanvasService(options: CanvasServiceOptions) {
       return null
     }),
 
-    getGenerationOptions: () => read('models', async (account) => {
-      const [image, video] = await Promise.all([models.load(modelOwner(account), account.business.models), videoOptions(account)])
+    getGenerationOptions: (input) => read('models', async (account) => {
+      const catalog = modelSourceFor(account, input?.prepareForGeneration === true)
+      const [image, video] = await Promise.all([models.load(modelOwner(account), catalog), videoOptions(account)])
       return { ...buildGenerationOptions(image), ...video }
     }),
     listTurns: ({ place, projectId }) => read('turns', async (account) => {
@@ -664,7 +677,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
     generateImages: (input) => registerImages(input.projectId, async (account) => {
       const { clientRequestId, projectId, prompt, count, referenceAssetIds } = input
       const place = projectId ? 'board' : 'image'
-      const before = await startedBefore(account, clientRequestId, place, projectId ?? null)
+      const before = await startedBefore(account, clientRequestId, place, projectId ?? null, input.startNew)
       if (before) return before
       if (projectId) await boards.open(account.folder, projectId)
       const model = await requireModel(account, input.modelId, referenceAssetIds.length ? 'edit' : 'image')
@@ -684,7 +697,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
     }),
     editImage: (input) => write('edit', async (account) => {
       const { clientRequestId, assetId, recipe, count } = input
-      const before = await startedBefore(account, clientRequestId, 'edit', null)
+      const before = await startedBefore(account, clientRequestId, 'edit', null, input.startNew)
       if (before) return before
       const model = await requireModel(account, input.modelId, requiredTask(recipe))
       const resolution = requireResolution(model, input.resolution)
@@ -702,7 +715,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
     }),
     generateKit: (input) => write('kit', async (account) => {
       const { clientRequestId, productAssetId, styleAssetId, items } = input
-      const before = await startedBefore(account, clientRequestId, 'kit', null)
+      const before = await startedBefore(account, clientRequestId, 'kit', null, input.startNew)
       if (before) return before
       const model = await requireModel(account, input.modelId, 'edit')
       const resolution = requireResolution(model, input.resolution)
@@ -722,7 +735,7 @@ export function createCanvasService(options: CanvasServiceOptions) {
       if (!features.video || !videoSender) throw new CanvasFailure('MODEL_UNAVAILABLE', videoMessages.accountUnsupported)
       const before = await startedBefore(account, clientRequestId, 'video', null)
       if (before) return before
-      const model: CanvasVideoModel = await videoModels.require(modelOwner(account), account.business.models, input.modelId)
+      const model: CanvasVideoModel = await videoModels.require(modelOwner(account), modelSourceFor(account), input.modelId)
       const resolution = requireResolution(model, input.resolution)
       // 秒数决定扣多少钱。这几档每个列出来的型号都收，见 describeVideoModel；别的一律不发，也不换成相近的。
       if (!canvasVideoSeconds.includes(seconds)) throw new CanvasFailure('MODEL_UNAVAILABLE', '这个模型不支持这个时长，请换一档再试。')

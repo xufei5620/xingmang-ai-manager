@@ -4,6 +4,34 @@ import type { UiResult, UiUnsubscribe } from './common'
 /** web 是能点能填的网页小工具，另外两种是生成出来的图片和视频。 */
 export type WorkKind = 'web' | 'image' | 'video'
 
+export type WorkHistorySection = 'conversation' | 'media' | 'canvas' | 'studio'
+
+export interface WorkHistoryItem {
+  /** 只对这次登录、这次读到的名单有效。图片和视频可凭它走 openWork，不加入侧栏。 */
+  readonly id: string
+  readonly kind: 'conversation' | 'image' | 'video' | 'canvas' | 'studio'
+  readonly title: string
+  readonly preview: string
+  /** offline 是素材文件夹那块硬盘没有接上，原件在不在说不准。 */
+  readonly state: 'ready' | 'missing' | 'damaged' | 'offline'
+}
+
+export interface WorkHistoryQuery {
+  /** 初次进页不指定，打开第一类有内容的记录。 */
+  readonly section?: WorkHistorySection
+  readonly query: string
+  readonly offset: number
+}
+
+export interface WorkHistoryPage {
+  readonly section: WorkHistorySection
+  readonly counts: Readonly<Record<WorkHistorySection, number>>
+  readonly items: readonly WorkHistoryItem[]
+  readonly total: number
+  readonly offset: number
+  readonly limit: number
+}
+
 export interface AddedWork {
   /** 只在界面和主程序之间用的编号，不是本地路径。 */
   readonly id: string
@@ -51,6 +79,11 @@ export type WorksDomainEvent = { readonly sessionRevision: number } & (
 
 export interface WorksDomainService {
   getWorks(): Promise<UiResult<WorksOverview, WorksErrorCode>>
+  listHistory(input: WorkHistoryQuery): Promise<UiResult<WorkHistoryPage, WorksErrorCode>>
+  /** 对话、画布、剪辑只读正文。原记录、素材和本地位置留在主程序。 */
+  readHistory(input: { readonly id: string }): Promise<UiResult<{ readonly text: string }, WorksErrorCode>>
+  /** 仅当前正在预览的旧图片、视频。系统选择另存的位置，取消时 saved 为 false。 */
+  saveHistory(input: { readonly id: string }): Promise<UiResult<{ readonly saved: boolean }, WorksErrorCode>>
   addWork(input: { readonly workId: string }): Promise<UiResult<{ readonly workId: string }, WorksErrorCode>>
   /** 客户在系统的选择框里挑一个网页文件或网页文件夹，抄一份放进来。workId 为 null 表示没选。 */
   importPage(input: { readonly from: 'file' | 'folder' }): Promise<UiResult<{ readonly workId: string | null }, WorksErrorCode>>

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { ProviderId } from './catalog'
 import type { ConnectionCheckLayer, ConnectionCheckResult } from './connection-check'
 import { AccountSourceRollbackError, AccountSourceServiceUnavailableError, accountSourcePreferredModel, shouldRollBackAfterCheck, switchAccountSource, type AccountSourceSwitchDependencies } from './account-source-switch'
+import { networkFailureMessages } from './network-failure'
 import type { RunningToolsReport } from './running-tools'
 
 function check(
@@ -183,7 +184,9 @@ describe('switchAccountSource', () => {
   it('does not touch any config when the backup fails', async () => {
     const write = vi.fn(async () => undefined)
     const { deps } = dependencies({ createBackup: () => { throw new Error('磁盘已满') }, writeAccountConfig: write, writeOfficialConfig: write })
-    await expect(switchAccountSource(deps, 'claude', 'official')).rejects.toThrow('切换前的备份未完成，已取消切换，配置未改动：磁盘已满')
+    const attempt = switchAccountSource(deps, 'claude', 'official')
+    await expect(attempt).rejects.toThrow('切换前的备份未完成，已取消切换，配置未改动：磁盘已满')
+    await expect(attempt).rejects.not.toBeInstanceOf(AccountSourceRollbackError)
     expect(write).not.toHaveBeenCalled()
   })
 
@@ -255,6 +258,17 @@ describe('switchAccountSource restart hint', () => {
     const result = await switchAccountSource(deps, 'claude', 'account')
     expect(result.message).toBe('已改用当前账号，连接自检通过。')
     expect(result.runningTools).toEqual(running())
+  })
+
+  it('keeps a single full stop after a campus network sign-in warning', async () => {
+    const { deps, steps } = dependencies({
+      checkConnection: async () => check(false, 'network', networkFailureMessages.intercepted, { status: 200 }),
+      inspectRunning: async () => running(),
+    })
+    const result = await switchAccountSource(deps, 'claude', 'account')
+    expect(steps).toEqual(['backup:claude', 'write:account'])
+    expect(result.verified).toBe(false)
+    expect(result.message).toBe(`已改用当前账号，本次未能确认可用：${networkFailureMessages.intercepted}`)
   })
 
   it('names the tool and Codex desktop only when they are actually open', async () => {

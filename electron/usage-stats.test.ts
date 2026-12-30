@@ -3,9 +3,11 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
+import { InstallAccountGateError } from './install-account-gate'
 import { InstallCancelledError } from './install-cancellation'
 import { installReasonCodes, installStepCodes, installTargetCodes } from './install-failure-codes'
 import { createRelayEndpointRoutingSnapshot } from './relay-sites'
+import { RemoteFeatureOffError, toolInstallOffMessage } from './remote-features'
 import {
   addUsageEvent,
   buildUsageStatsPath,
@@ -33,7 +35,7 @@ import {
   withoutExpiredCounters,
   type UsageStatsCounters,
   type UsageOperation,
-  type UsageStatsEvent,
+  type UsageCounterEvent,
   type UsageStatsSnapshot,
 } from './usage-stats'
 
@@ -59,7 +61,7 @@ function snapshot(overrides: Partial<UsageStatsSnapshot> = {}): UsageStatsSnapsh
   }
 }
 
-function countersOf(...events: UsageStatsEvent[]): UsageStatsCounters {
+function countersOf(...events: UsageCounterEvent[]): UsageStatsCounters {
   return events.reduce<UsageStatsCounters>((counters, event) => addUsageEvent(counters, event), {})
 }
 
@@ -75,6 +77,30 @@ const sampleCounters = countersOf(
 )
 
 describe('usage stats path', () => {
+  it('counts completed Appx deployments separately from overall install failures', () => {
+    const results = countersOf(
+      { kind: 'appx', target: 'codexDesktop', outcome: 'ok' },
+      { kind: 'appx', target: 'codexDesktop', outcome: 'busy' },
+      { kind: 'appx', target: 'codexDesktop', outcome: 'ok' },
+      { kind: 'appx', target: 'claudeDesktop', outcome: 'disk-full' },
+    )
+    expect(results).toEqual({ 'a~cdx~ok': 2, 'a~cdx~busy': 1, 'a~cd~disk': 1 })
+    expect(buildUsageStatsPath('20261027', snapshot(), { ...sampleCounters, ...results }))
+      .toBe(sharedSample + '?a=cdx~busy~1_cdx~ok~2_cd~disk~1')
+    expect(buildUsageStatsPath('20261027', snapshot(), { ...sampleCounters, ...results, 'j~cx~dl~cut': 1 }))
+      .toBe(sharedSample + '?j=cx~dl~cut~1&a=cdx~busy~1_cdx~ok~2_cd~disk~1')
+  })
+
+  it('admits only Appx target and outcome codes, including when reading local counters', () => {
+    const counters = {
+      'a~cd~perm': 500, 'a~cd~ok': 0, 'a~cc~ok': 1, 'a~cdx~node': 2, 'a~cd~cancel': 3,
+      'a~cdx~busy': 2.5, 'a~cdx~0x80073D02': 1, 'a~cd~ok&other=value': 1,
+    }
+    expect(parseUsageCounters(counters)).toEqual({ 'a~cd~perm': 99 })
+    expect(buildUsageStatsPath('20261027', snapshot(), { ...sampleCounters, ...counters }))
+      .toBe(sharedSample + '?a=cd~perm~99')
+  })
+
   it('builds the shared sample the workflow decodes', () => {
     expect(buildUsageStatsPath('20261027', snapshot(), sampleCounters)).toBe(sharedSample)
   })
@@ -308,6 +334,22 @@ describe('anonymous install failure details', () => {
     expect(() => createInstallFailureObserver(() => { throw new Error('unavailable') })('codex', 'EPERM')).not.toThrow()
   })
 
+  it.each([
+    new InstallAccountGateError('login'),
+    new InstallAccountGateError('recharge'),
+    new RemoteFeatureOffError(toolInstallOffMessage('Codex CLI')),
+  ])('does not count a business refusal on classic or either 1.0 path (%#)', (error) => {
+    const operations: UsageOperation[] = []
+    const record = createInstallFailureObserver(event => operations.push(event))
+    for (const failure of [error, new Error('安装未开始', { cause: error })]) {
+      expect(failedInstall(failure)).toBeNull()
+      record('dsh', failure, 'runtime')
+      record('codex', failure, 'runtime', 'install')
+      record('codex', failure, 'runtime', 'update')
+    }
+    expect(operations).toEqual([])
+  })
+
   it('distinguishes tool updates for problem reports while preserving the daily install counters', () => {
     const operations: UsageOperation[] = []
     const record = createInstallFailureObserver((operation) => operations.push(operation))
@@ -341,14 +383,21 @@ describe('anonymous install failure details', () => {
     const suffix = 'a'.repeat(30)
     const appVersion = '123456.123456.123456-' + suffix
     const cli = '123456.123456.123456.123456-' + suffix
-    const result = buildUsageStatsPath('20261027', snapshot({
+    const longest = snapshot({
       appVersion, account: 'api', arch: 'arm64', update: { state: 'install-failed', version: appVersion },
       tools: { clis: { claude: cli, codex: cli, grok: cli }, gemini: null, desktops: {} },
-    }), parsed)!
+    })
+    const result = buildUsageStatsPath('20261027', longest, parsed)!
     expect(result).toContain('/h-e~99_pf~99_ps~99_s~99_w~99?j=')
     expect(result.split('?j=')[1].split('_')).toHaveLength(Object.keys(parsed).filter((key) => key.startsWith('j~')).length)
     expect(result).toContain('py~src~99')
     expect(result.length).toBeLessThanOrEqual(1500)
+    const full = { ...parsed, 'a~cd~ok': 1, 'a~cdx~ok': 1 }
+    const exact = buildUsageStatsPath('20261027', longest, full)
+    expect(exact).toBe(result + '&a=cdx~ok~1_cd~ok~1')
+    expect(exact).toHaveLength(1500)
+    // Dropping just one outcome would bias the reported rate.
+    expect(buildUsageStatsPath('20261027', longest, { ...full, 'a~cd~ok': 10 })).toBe(result)
   })
 
   it.each([
@@ -391,6 +440,17 @@ describe('anonymous install failure details', () => {
     ['unrecognised error in C:\\Users\\1618\\program', 'install', 'unknown'],
   ])('identifies the step and reason for %s', (message, step, reason) => {
     expect(failedInstall(new Error(message))).toMatchObject({ kind: 'install', detail: { step, reason } })
+  })
+
+  it.each([
+    { message: '命令执行失败', stderr: 'DeepSeek Harness 安装目录权限核对超时' },
+    { message: '安装未完成', cause: { stderr: 'DeepSeek Harness 运行环境版本检查超时' } },
+  ])('keeps a local check timeout in command output out of download counts (%#)', error => {
+    const detail = { step: 'install', reason: 'timeout' }
+    const operations: UsageOperation[] = []
+    createInstallFailureObserver(event => operations.push(event))('dsh', error, 'runtime')
+    expect(operations).toMatchObject([{ target: 'deepseek', detail }])
+    expect(failedInstall(error)).toMatchObject({ detail })
   })
 
   it('prefers the final failure over an earlier source and reads bounded nested installer diagnostics', () => {

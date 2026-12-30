@@ -32,6 +32,8 @@ export interface RestoreConfigBackupInput<T extends { provider: ProviderId }> {
   /** 真正把备份写回磁盘的那一步（ConfigBackupStore.restore）。 */
   restore: () => T | Promise<T>
   isAccountKey: (apiKey: string) => boolean
+  /** 换号失败才有。原来的归属能和恢复的配置核上，不能当成用户手动导入。 */
+  restorePreviousOwnership?: () => Promise<void>
   /** 客户在「备份迁移」里亲手点的恢复（不是切换失败的回滚）。 */
   fromBackupsPage?: boolean
   /** 恢复完按恢复出来的那份对齐「选了官方账号」的记号和 Claude 的官方 Key（#1080）；切换失败的回滚自己放回，不用。 */
@@ -331,7 +333,15 @@ export function createOfficialCredentialService(context: ServiceContext) {
     input: RestoreConfigBackupInput<T>,
   ): Promise<T> {
     return serializeConfigWrite(async () => {
+      // 自动回滚时不能把切换中途的值记成基线。手动还原要等前一个排队的写入完成再看。
+      const recordChange = input.fromBackupsPage ? context.captureMacCodexSettings() : undefined
       const result = await input.restore()
+      if (result.provider === 'codex') recordChange?.()
+      if (input.restorePreviousOwnership) {
+        await input.restorePreviousOwnership()
+        await notifyRemoteCodexConfigChanged(result.provider)
+        return result
+      }
       try {
         await adoptRestoredConfig(
           result.provider,

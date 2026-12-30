@@ -14,7 +14,7 @@ import type {
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 
 export interface MediaStorageServiceOptions {
-  readonly recovery: Pick<RecoveryInbox, 'takeOver' | 'chooseFirstRoot' | 'mediaRoots'>
+  readonly recovery: Pick<RecoveryInbox, 'takeOver' | 'chooseFirstRoot' | 'mediaRoots' | 'onDelivered'>
   readonly getLease: () => UiAccountLease | null
   readonly choice: MediaRootChoiceContext
   /** The system's own folder window. Null when the customer closed it. */
@@ -48,6 +48,9 @@ interface Session {
   progress: StorageMoveProgress | null
   lastMove: StorageMoveOutcome | null
   waiting: number
+  readonly recovered: Set<string>
+  stopDeliveryNotices?: () => void
+  noticeTimer?: ReturnType<typeof setTimeout>
   needsReview: number
   missingWorks: number
   createdByDefault: boolean
@@ -148,6 +151,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
       createdByDefault: session.createdByDefault, missingWorks: session.missingWorks, earlierFolder: session.state === 'missing' ? session.earlier : null,
       progress: session.progress, lastMove: session.lastMove,
       waitingWorks: session.waiting, needsReviewWorks: session.needsReview,
+      ...(session.recovered.size ? { recoveredWorks: session.recovered.size } : {}),
     }
   }
 
@@ -166,9 +170,24 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
   }
 
   function close(session: Session): void {
+    session.stopDeliveryNotices?.()
+    clearTimeout(session.noticeTimer)
     if (session.retry) clearTimeout(session.retry)
     session.retry = null
     session.move?.controller.abort()
+  }
+
+  function watchDeliveries(session: Session): void {
+    if (session.stopDeliveryNotices) return
+    session.stopDeliveryNotices = recovery.onDelivered(session.lease.userId, (id) => {
+      if (!alive(session) || session.recovered.has(id)) return
+      session.recovered.add(id)
+      session.waiting = Math.max(0, session.waiting - 1)
+      // 同一批图只说一次。还有视频在等时，也别让已经找回的图片一直等下去。
+      clearTimeout(session.noticeTimer)
+      if (!session.waiting) changed(session)
+      else session.noticeTimer = setTimeout(() => changed(session), 600)
+    })
   }
 
   /** Reads everything again from disk. The state shown is never guessed from what a call was meant to do. */
@@ -202,7 +221,10 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     session.displayLocation = place?.directory ? display(place.directory) : place?.name ?? null
     session.currentDirectory = session.state === 'ready' ? place?.directory ?? null : null
     changed(session)
-    if (session.state === 'ready') options.onFolderReady(userId)
+    if (session.state === 'ready' && alive(session)) {
+      try { watchDeliveries(session) } catch (error) { options.log?.('warn', 'storage.recovery-notice.failed', error) }
+      options.onFolderReady(userId)
+    }
     if (session.state === 'unavailable') searchAgain(session)
     else session.searches = 0
   }
@@ -272,7 +294,7 @@ export function createMediaStorageService(options: MediaStorageServiceOptions): 
     emit({ type: 'account-scope-reset', sessionRevision: lease?.sessionRevision ?? 0, lease })
     if (!lease) return
     const session: Session = {
-      lease, state: 'checking', displayLocation: null, currentDirectory: null, progress: null, lastMove: null, waiting: 0, needsReview: 0, missingWorks: 0,
+      lease, state: 'checking', displayLocation: null, currentDirectory: null, progress: null, lastMove: null, waiting: 0, recovered: new Set(), needsReview: 0, missingWorks: 0,
       createdByDefault: false, defaultTried: false, earlier: null, places: new Map(), found: new Map(), move: null, stale: false, busy: false, retry: null, searches: 0,
     }
     current = session

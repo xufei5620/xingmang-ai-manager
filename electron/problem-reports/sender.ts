@@ -1,6 +1,6 @@
 import { requestWithAbort } from '../bounded-response'
 import { buildProblemReportEnvelope, parseCrashReportDsn, type CrashReportEndpoint } from '../crash-report'
-import { createReportBudget, readReportResponse, type ReportBudget } from '../crash-reporter'
+import { createReportBudget, definitelyUnsent, readReportResponse, type ReportBudget } from '../crash-reporter'
 import { isProxyConnectionFailure } from '../network-failure'
 import type { DeliveryOutcome } from './store'
 import type { ProblemReport } from './types'
@@ -15,17 +15,7 @@ interface ProblemTransport {
   current?(): boolean
 }
 
-// Only failures known to precede transmission allow another route or a
-// retry. A timeout, reset, cancellation or generic fetch error may arrive
-// after the server has already counted this machine.
-export function definitelyUnsent(error: unknown): boolean {
-  if (!(error instanceof Error)) return false
-  const cause = error.cause ?? error
-  if (cause && typeof cause === 'object' && 'code' in cause && typeof cause.code === 'string') {
-    return /^(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ENETDOWN|UND_ERR_CONNECT_TIMEOUT)$/.test(cause.code)
-  }
-  return /^net::ERR_(NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|CONNECTION_REFUSED|ADDRESS_UNREACHABLE)$/.test(error.message)
-}
+export { definitelyUnsent }
 
 /** 普通崩溃报告只管发出去。这里需要真正的回执，不能把一个 5xx 当作送达。 */
 export async function postProblemReport(
@@ -45,7 +35,7 @@ export async function postProblemReport(
         return body ? canContinue => postDetail(endpoint, body, options, canContinue) : null
       },
     },
-  ).catch(error => definitelyUnsent(error) || isProxyConnectionFailure(error) ? 'unsent' : 'unknown')
+  ).catch(error => definitelyUnsent(error) ? 'unsent' : 'unknown')
 }
 
 async function postDetail(

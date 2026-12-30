@@ -39,6 +39,9 @@ describe('DiagnosisPage', () => {
 
   it('lets the customer fix one problem or all of them', () => {
     const html = render()
+    expect(html).toContain('修复：另行设置的本机代理无法连接')
+    expect(html).toContain('当前 Windows 用户')
+    expect(html).toContain('清除后不能撤销')
     expect(html).toContain('aria-label="修复：Codex 的 API Key 已失效"')
     expect(html).toContain('全部修复')
     expect(html).toContain('13 项正常')
@@ -63,9 +66,10 @@ describe('DiagnosisPage', () => {
   it('offers undo only while the backup still exists', () => {
     const [first, second] = diagnosisFixed
     if (!first || !second) throw new Error('missing fixture')
-    const html = render({ issues: [], fixed: [first, { ...second, undoable: false }] })
-    expect(html).toContain(`aria-label="撤销：${first.label}"`)
-    expect(html).not.toContain(`aria-label="撤销：${second.label}"`)
+    const html = render({ issues: [], fixed: [first, second] })
+    expect(first.id).toBe('proxy')
+    expect(html).not.toContain(`aria-label="撤销：${first.label}"`)
+    expect(html).toContain(`aria-label="撤销：${second.label}"`)
   })
 
   it('does not invent a percentage the host has not reported', () => {

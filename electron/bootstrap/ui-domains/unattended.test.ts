@@ -13,10 +13,12 @@ function setUp() {
     input.billing?.onRelayDispatch(true)
     return new Promise<string>((resolve) => { answer = resolve })
   })
+  const listGroups = vi.fn(async () => [{ name: 'default' }])
+  const prepareGroup = vi.fn(async () => ({ models: ['deepseek-v3', 'gpt-5.1', 'claude-sonnet-4-5'] }))
   const environment = {
     currentBusiness: () => ({
       chatService: { completeOnce },
-      chatCredentials: { listGroups: async () => [{ name: 'default' }], prepareGroup: async () => ({ models: ['deepseek-v3', 'gpt-5.1', 'claude-sonnet-4-5'] }) },
+      chatCredentials: { listGroups, prepareGroup },
     }),
     hostOptions: {},
     readAccountLease: () => lease,
@@ -27,11 +29,11 @@ function setUp() {
     },
   } as unknown as UiDomainEnvironment
   return {
-    environment, completeOnce,
+    environment, completeOnce, listGroups, prepareGroup,
     answer: (text: string) => answer(text),
-    signIn(userId: number, sessionRevision: number) {
-      if (lease?.userId !== userId) person += 1
-      lease = { siteId: 'xm', userId, sessionRevision }
+    signIn(userId: number, sessionRevision: number, siteId: UiAccountLease['siteId'] = 'xm') {
+      if (lease?.userId !== userId || lease.siteId !== siteId) person += 1
+      lease = { siteId, userId, sessionRevision }
     },
     switching(value: boolean) { switching = value },
   }
@@ -65,6 +67,44 @@ describe('resolveUnattendedParts', () => {
     fixture.switching(false)
     fixture.answer('好')
     expect(await reply).toBe('好')
+  })
+
+  it.each(['different user', 'same number on another site', 'round trip', 'transition'])('stops before preparing a group after a delayed list (%s)', async (change) => {
+    const fixture = setUp()
+    const { model } = resolveUnattendedParts(fixture.environment)
+    const pending = model.listOptions().catch((error: unknown) => error)
+    expect(fixture.listGroups).toHaveBeenCalledOnce()
+    if (change === 'transition') fixture.switching(true)
+    else if (change === 'different user') fixture.signIn(8, 2)
+    else {
+      fixture.signIn(7, 2, 'api')
+      if (change === 'round trip') fixture.signIn(7, 3)
+    }
+    const outcome = await pending
+    expect(fixture.prepareGroup).not.toHaveBeenCalled()
+    expect(outcome).toMatchObject({ kind: 'not-sent', reason: 'canceled' })
+    fixture.switching(false)
+    expect((await model.listOptions()).some(({ available }) => available)).toBe(true)
+    expect(fixture.prepareGroup).toHaveBeenCalledOnce()
+    expect(fixture.completeOnce).not.toHaveBeenCalled()
+  })
+
+  it('never begins a catalog lookup without an active account ticket', async () => {
+    const fixture = setUp()
+    fixture.switching(true)
+    const { model } = resolveUnattendedParts(fixture.environment)
+    await expect(model.listOptions()).rejects.toMatchObject({ kind: 'not-sent' })
+    expect(fixture.listGroups).not.toHaveBeenCalled()
+    expect(fixture.prepareGroup).not.toHaveBeenCalled()
+  })
+
+  it('allows a catalog lookup to finish after the same person signs in again', async () => {
+    const fixture = setUp()
+    const { model } = resolveUnattendedParts(fixture.environment)
+    const pending = model.listOptions()
+    fixture.signIn(7, 2)
+    expect((await pending).some(({ available }) => available)).toBe(true)
+    expect(fixture.prepareGroup).toHaveBeenCalledOnce()
   })
 
   it('sends nothing while an account change is still going on', async () => {

@@ -1,5 +1,10 @@
-import { describe, expect, it, vi } from 'vitest'
+import fs from 'node:fs'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { apiSiteAppReleaseDownloadUrl, appReleaseDownloadUrl } from '../../app-download-page'
+import { applyClaudeCliHooks, cliHookEventsDirectory } from '../../cli-hooks'
+import { providerConfigPaths } from '../../config-files'
+import { cliHook, providerRoots, removeTemporaryHomes, temporaryHome } from '../../config-files.test-support'
 import { macKeychainUpdateHint } from '../../mac-keychain-update-copy'
 import { updatesDomain } from '../../ui-bridge/domains/updates'
 import type { UpdateSnapshot } from '../../updater'
@@ -17,6 +22,7 @@ function createFixture(initial: Partial<UpdateSnapshot> = {}, confirmed = true, 
   platform?: NodeJS.Platform
   packageSite?: 'xm' | 'api'
   allowlist?: readonly string[]
+  cleanup?: ReturnType<typeof cleanupFixture>
 } = {}) {
   let current = updateSnapshot(initial)
   const listeners = new Set<(snapshot: UpdateSnapshot) => void>()
@@ -36,12 +42,15 @@ function createFixture(initial: Partial<UpdateSnapshot> = {}, confirmed = true, 
   const runtimeLog = { log: vi.fn(), exception: vi.fn() }
   const openExternal = vi.fn(async (_url: string) => undefined)
   const environment = {
-    platform: options.platform ?? 'win32',
+    platform: options.platform ?? options.cleanup?.platform ?? 'win32',
     externalShell: { openExternal },
     hostOptions: {
       updaterService: updater, broadcastUpdate, confirmUpdateInstall: confirm, packageSite: options.packageSite,
+      providerRoots: options.cleanup?.roots,
       externalUrlAllowlist: options.allowlist ?? [appReleaseDownloadUrl, apiSiteAppReleaseDownloadUrl],
     },
+    userDataDirectory: options.cleanup?.directory,
+    systemService: options.cleanup?.system,
     runtimeLog,
     accountSessionReady: Promise.resolve(),
   } as unknown as UiDomainEnvironment
@@ -61,6 +70,79 @@ const macRejection = {
   phase: 'downloaded', availableVersion: '1.0.1', failedStep: 'install',
   error: { code: 'UPDATE_SIGNATURE_REJECTED', message: '请联系客服获取新版本安装包。' },
 } as const
+
+function cleanupFixture(platform: NodeJS.Platform = 'darwin') {
+  const directory = temporaryHome()
+  const roots = providerRoots(directory)
+  const file = providerConfigPaths('claude', roots)[0]
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const settings = { language: '中文' }
+  applyClaudeCliHooks(settings, { ...cliHook, platform: 'darwin', eventsDirectory: cliHookEventsDirectory(directory) })
+  fs.writeFileSync(file, JSON.stringify(settings))
+  const system = {
+    inspectInstallationQueue: vi.fn(() => ({ activeKeys: [] as string[], pendingKeys: [] as string[] })),
+    serializeToolConfigWrite: vi.fn((write: () => Promise<unknown>) => Promise.resolve().then(write)),
+  }
+  return { platform, directory, roots, file, system }
+}
+
+describe('Mac settings cleanup before manual removal', () => {
+  afterEach(removeTemporaryHomes)
+
+  it('advertises the action on the Mac page and on later events, then removes only CLI integration settings', async () => {
+    const mac = cleanupFixture()
+    const f = createFixture({}, true, { cleanup: mac })
+    await expect(f.service.getState()).resolves.toMatchObject({ data: { canRemoveCliHooks: true } })
+    f.push({ phase: 'checking' })
+    expect(f.events).toHaveBeenCalledWith(expect.objectContaining({ snapshot: expect.objectContaining({ canRemoveCliHooks: true }) }))
+    expect(updatesDomain.methods.removeCliHooks.input).toBe('none')
+    const first = f.service.removeCliHooks()
+    expect(f.service.removeCliHooks()).toBe(first)
+    await expect(first).resolves.toEqual({ ok: true, data: { removed: true } })
+    expect(JSON.parse(fs.readFileSync(mac.file, 'utf8'))).toEqual({ language: '中文' })
+    expect(mac.system.serializeToolConfigWrite).toHaveBeenCalledOnce()
+    expect(f.updater.install).not.toHaveBeenCalled()
+    expect(fs.existsSync(path.join(mac.directory, 'cli-hooks-removed-by-uninstall.json'))).toBe(false)
+  })
+
+  it.each(['win32', 'linux'] as const)('rejects direct calls on %s without touching tool settings', async (platform) => {
+    const machine = cleanupFixture(platform)
+    const f = createFixture({}, true, { cleanup: machine })
+    const state = await f.service.getState()
+    expect(state.ok && state.data.canRemoveCliHooks).toBeFalsy()
+    await expect(f.service.removeCliHooks()).resolves.toMatchObject({ ok: false, error: { retryable: false } })
+    expect(machine.system.serializeToolConfigWrite).not.toHaveBeenCalled()
+  })
+
+  it('rechecks pending and running installs at write time, and rejects a disposed page', async () => {
+    const mac = cleanupFixture()
+    const f = createFixture({}, true, { cleanup: mac })
+    const before = fs.readFileSync(mac.file, 'utf8')
+    const clearing = f.service.removeCliHooks()
+    mac.system.inspectInstallationQueue.mockReturnValue({ pendingKeys: ['cli'], activeKeys: [] })
+    await expect(clearing).resolves.toMatchObject({ ok: false, error: { retryable: true } })
+    mac.system.inspectInstallationQueue.mockReturnValue({ pendingKeys: [], activeKeys: ['cli'] })
+    await expect(f.service.removeCliHooks()).resolves.toMatchObject({ ok: false, error: { retryable: true } })
+    mac.system.inspectInstallationQueue.mockReturnValue({ pendingKeys: [], activeKeys: [] })
+    const pending = f.service.removeCliHooks()
+    f.dispose?.()
+    await expect(pending).resolves.toMatchObject({ ok: false })
+    expect(fs.readFileSync(mac.file, 'utf8')).toBe(before)
+  })
+
+  it('reports an unreadable configuration without exposing its contents, then allows a retry', async () => {
+    const mac = cleanupFixture()
+    const f = createFixture({}, true, { cleanup: mac })
+    fs.writeFileSync(mac.file, '{"private-setting":')
+    const failed = await f.service.removeCliHooks()
+    expect(failed).toMatchObject({ ok: false, error: { code: 'FAILED', retryable: true, customerMessage: expect.stringContaining('Claude Code') } })
+    expect(JSON.stringify(failed)).not.toContain('private-setting')
+    expect(JSON.stringify(failed)).not.toContain(path.basename(mac.directory))
+    expect(fs.readFileSync(mac.file, 'utf8')).toBe('{"private-setting":')
+    fs.writeFileSync(mac.file, '{}')
+    await expect(f.service.removeCliHooks()).resolves.toMatchObject({ ok: true })
+  })
+})
 
 describe('updates domain', () => {
   it.each([

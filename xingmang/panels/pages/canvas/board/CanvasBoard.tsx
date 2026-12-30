@@ -58,6 +58,7 @@ export interface CanvasBoardProps {
   /** 侧栏刚点开另一张时，屏幕上可能还是旧的这一张。 */
   beforePaste?(): boolean
   history: BoardHistory
+  generationHistory?: ReactNode
   onHistoryChange(update: (history: BoardHistory) => BoardHistory): void
   prompt: string
   onPromptChange(text: string): void
@@ -84,6 +85,7 @@ export interface CanvasBoardProps {
   onCancelNode(nodeId: string): void
   /** 只重做这一格，会再扣一次费。 */
   onRetryNode(nodeId: string): void
+  onEditNodePrompt?(nodeId: string, linked: readonly string[]): void
   /** 只去查已经发出去的那一次，不再发。 */
   onCheckNode(nodeId: string): void
   /** 点加号选文件时没有 files。 */
@@ -196,6 +198,11 @@ export function CanvasBoard(props: CanvasBoardProps) {
   const [tool, setTool] = useState<BoardTool>('select')
   const [spaceHeld, setSpaceHeld] = useState(false)
   const [editingId, setEditingId] = useState<string>()
+  const [promptFor, setPromptFor] = useState<string>()
+  const editPrompt = useCallback((id: string) => {
+    setSelected(new Set([id]))
+    setPromptFor(id)
+  }, [])
   const [gesture, setGesture] = useState<Gesture | null>(null)
   const [menuAt, setMenuAt] = useState<Point | null>(null)
   const menuAnchor = useRef<HTMLSpanElement>(null)
@@ -376,8 +383,8 @@ export function CanvasBoard(props: CanvasBoardProps) {
     const controller = new AbortController()
     deletionNotice.current = { ids: removed, controller }
     const text = action === 'cut' && queued.length > 0
-      ? '剪切会取消排队，想移动图片请直接拖动。' + (paid ? '已提交的图片做好后会在“我的素材”里。' : '')
-      : paid ? '已删除，生成好的图片会在“我的素材”里' : removed.size > 1 ? `已删除 ${removed.size} 项` : '已删除'
+      ? '剪切会取消排队，想移动图片请直接拖动。' + (paid ? '已提交的图片可以在「生成记录」里查看。' : '')
+      : paid ? '已删除格子，已提交的图片可以在「生成记录」里查看' : removed.size > 1 ? `已删除 ${removed.size} 项` : '已删除'
     onNotify({
       text,
       actionLabel: '撤销',
@@ -623,6 +630,19 @@ export function CanvasBoard(props: CanvasBoardProps) {
   const savable = single?.kind === 'text' ? single.text?.trim() || undefined : undefined
   const prompting = features.image && roomForPrompt && !busy && existing.length < 2 && (!single || single.kind === 'image' || single.kind === 'text')
 
+  // 选中原格，保留它的连线。助手挡住输入框时先收起，等输入框真的出现才移过去。
+  useLayoutEffect(() => {
+    if (!promptFor) return
+    if (!roomForPrompt && assistantOpen) {
+      props.onAssistantToggle(false)
+      return
+    }
+    setPromptFor(undefined)
+    if (single?.id !== promptFor || single.state !== 'rejected') return
+    props.onEditNodePrompt?.(promptFor, words)
+    root.current?.querySelector<HTMLTextAreaElement>('.canvas-board-prompt textarea')?.focus({ preventScroll: true })
+  }, [promptFor, single, roomForPrompt, assistantOpen, props, words])
+
   function generate() {
     if (!hasRoom(options.selections[task].amount)) return
     props.onGenerate({
@@ -703,6 +723,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
         name={props.name}
         undoShortcut={shortcut('Z')}
         empty={empty}
+        generationHistory={props.generationHistory}
         canUndo={history.past.length > 0}
         saveProblem={props.saveProblem}
         duplicating={props.duplicating}
@@ -735,6 +756,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
           onText={setText}
           onEditEnd={endEditing}
           onRetry={onRetryNode}
+          onEditPrompt={editPrompt}
           onCancel={props.onCancelNode}
           onCheck={onCheckNode}
           blocked={options.block !== undefined}

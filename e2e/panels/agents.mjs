@@ -1,7 +1,103 @@
 import assert from 'node:assert/strict'
+import { actionTimeoutMs } from '../harness.mjs'
 
-export default function register({ check, open }) {
+function installModelsHost() {
+  const setup = import('/xingmang/panels/host/fake-bridge.ts')
+  const ok = (data) => ({ ok: true, data })
+  const service = (methods) => new Proxy({ subscribe: () => () => undefined, ...methods }, {
+    get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '未接入' } })),
+  })
+  window.modelReads = []
+  const agents = service({
+    getSnapshot: async () => ok({
+      accountLabel: '星芒账号',
+      tools: ['codex', 'claude'].map((id) => ({
+        id, status: { kind: 'installed', version: '1.0', updateVersion: null },
+        sources: ['account', 'official'], source: 'account', modelId: id + '-current',
+      })),
+    }),
+    listModels: ({ toolId }) => new Promise((resolve, reject) => window.modelReads.push({ toolId, resolve, reject })),
+  })
+  window.xingmangUi = {
+    window: service({ getState: async () => ok((await setup).fakeWindowState) }),
+    account: service({ getSession: async () => ok((await setup).createFakeSession()) }),
+    billing: service({}), recovery: service({}),
+    chat: service({ listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }) }),
+    domains: { list: async () => ok({ ready: ['agents'], failed: [] }), forSession: () => ({ agents }) },
+  }
+}
+
+export default function register({ check, open, visit }) {
   const openAgents = (scenario) => open(scenario, '.agents-page')
+
+  check('agent model list failures keep the selection, retry in place and ignore late replies', async (shared) => {
+    await openAgents('AI智能体')
+    const origin = new URL(shared.url()).origin
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    const errors = []
+    page.on('pageerror', (error) => errors.push(error.message))
+    try {
+      page.setDefaultTimeout(actionTimeoutMs)
+      await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+      await page.addInitScript(installModelsHost)
+      await visit(page, '/xingmang/panels/host/index.html', '.composer')
+      await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+      const dialog = page.getByRole('dialog')
+      const retry = dialog.getByRole('button', { name: '重试' })
+      const waitForRead = (count) => page.waitForFunction((n) => window.modelReads.length === n, count)
+      const openCodex = page.getByRole('button', { name: '管理 Codex', exact: true })
+      await openCodex.click()
+      await waitForRead(1)
+      await page.evaluate(() => window.modelReads[0].resolve({ ok: false, error: { code: 'READ_FAILED', customerMessage: '暂时连不上模型服务' } }))
+      await dialog.getByRole('alert').filter({ hasText: '暂时连不上模型服务' }).waitFor()
+      const selected = dialog.getByRole('button', { name: '默认模型：codex-current' })
+      assert.ok(await selected.isVisible())
+      await retry.click()
+      await waitForRead(2)
+      // 记下请求在前，换掉旧提示在后，中间隔一次重画。
+      await retry.waitFor({ state: 'detached' })
+      await page.evaluate(() => window.modelReads[1].reject(new Error('internal failure')))
+      await dialog.getByRole('alert').filter({ hasText: '暂时无法读取模型列表' }).waitFor()
+      assert.doesNotMatch(await dialog.innerText(), /internal failure/)
+      await retry.click()
+      await waitForRead(3)
+      await page.evaluate(() => window.modelReads[2].resolve({ ok: true, data: ['codex-new'] }))
+      await selected.click()
+      await page.getByRole('menuitemradio', { name: 'codex-new' }).waitFor()
+      assert.equal(await page.getByRole('menuitemradio', { name: 'codex-current' }).getAttribute('aria-checked'), 'true')
+      await page.keyboard.press('Escape')
+      assert.equal(await dialog.getByRole('alert').count(), 0)
+
+      // 再打开时，就算刷新失败也保留已读的列表。
+      await page.keyboard.press('Escape')
+      await openCodex.click()
+      await waitForRead(4)
+      await page.evaluate(() => window.modelReads[3].resolve({ ok: false, error: { code: 'READ_FAILED', customerMessage: '无法刷新模型列表' } }))
+      await dialog.getByRole('alert').filter({ hasText: '无法刷新模型列表' }).waitFor()
+      await selected.click()
+      await page.getByRole('menuitemradio', { name: 'codex-new' }).waitFor()
+      await page.keyboard.press('Escape')
+
+      // 离开后才回来的重试结果不能盖住另一家的结果。
+      await retry.click()
+      await waitForRead(5)
+      await page.keyboard.press('Escape')
+      await page.getByRole('button', { name: '管理 Claude Code', exact: true }).click()
+      await waitForRead(6)
+      await page.evaluate(() => {
+        window.modelReads[5].resolve({ ok: true, data: ['claude-new'] })
+        window.modelReads[4].resolve({ ok: false, error: { code: 'READ_FAILED', customerMessage: '上一家的错误' } })
+      })
+      await dialog.getByRole('button', { name: '默认模型：claude-current' }).click()
+      await page.getByRole('menuitemradio', { name: 'claude-new' }).waitFor()
+      await page.keyboard.press('Escape')
+      assert.equal(await dialog.getByRole('alert').count(), 0)
+      assert.deepEqual(await page.evaluate(() => window.modelReads.map(({ toolId }) => toolId)), ['codex', 'codex', 'codex', 'codex', 'codex', 'claude'])
+      assert.deepEqual(errors, [])
+    } finally {
+      await page.close()
+    }
+  })
 
   check('installed agent cards keep both destinations on one line with large text in a small window', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
@@ -80,11 +176,11 @@ export default function register({ check, open }) {
   check('DeepSeek desktop keeps the uninstall warning and candidate notice readable in a small window', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
     await openAgents('AI智能体')
-    const card = page.getByRole('article', { name: 'DeepSeek 桌面版', exact: true })
-    await card.getByRole('button', { name: '管理 DeepSeek 桌面版' }).click()
-    const dialog = page.getByRole('dialog', { name: 'DeepSeek 桌面版', exact: true })
+    const card = page.getByRole('article', { name: 'DeepSeek 桌面端', exact: true })
+    await card.getByRole('button', { name: '管理 DeepSeek 桌面端' }).click()
+    const dialog = page.getByRole('dialog', { name: 'DeepSeek 桌面端', exact: true })
     await dialog.getByRole('button', { name: '卸载', exact: true }).click()
-    const confirm = dialog.getByRole('group', { name: '卸载 DeepSeek 桌面版' })
+    const confirm = dialog.getByRole('group', { name: '卸载 DeepSeek 桌面端' })
     await confirm.getByText('只卸载程序，保留设置和历史对话。', { exact: true }).waitFor()
     assert.equal(await page.evaluate(() => document.activeElement?.textContent), '取消')
     await confirm.getByRole('button', { name: '卸载', exact: true }).click()
@@ -97,7 +193,7 @@ export default function register({ check, open }) {
     assert.ok(await notice.evaluate((node) => node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight))
     assert.ok(await card.evaluate((node) => node.scrollWidth <= node.clientWidth))
     await card.getByRole('button', { name: '安装', exact: true }).click()
-    await card.getByRole('button', { name: '取消安装 DeepSeek 桌面版' }).click()
+    await card.getByRole('button', { name: '取消安装 DeepSeek 桌面端' }).click()
     await notice.waitFor()
   })
 
@@ -109,7 +205,8 @@ export default function register({ check, open }) {
     const form = page.getByRole('dialog', { name: 'Codex 的 API Key' })
     await form.getByLabel('API Key', { exact: true }).fill('wrong')
     await form.getByRole('button', { name: '保存' }).click()
-    await form.getByText('API Key 无效').waitFor()
+    await form.getByText('API Key 无效或已停用，请核对后重新填写。', { exact: true }).waitFor()
+    assert.equal(await form.getByLabel('API Key', { exact: true }).getAttribute('type'), 'password')
     await form.getByRole('button', { name: '取消' }).click()
     await form.waitFor({ state: 'detached' })
     assert.equal(await account.getAttribute('aria-checked'), 'true')

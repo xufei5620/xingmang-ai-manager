@@ -141,6 +141,10 @@ export function LoginPage(props: LoginPageProps) {
   const resendingCode = busyAction === 'resend'
   const skippingSetPassword = busyAction === 'skip'
   const busy = Boolean(submittingForm || verifyingOtp || busyAction !== null)
+  // 登录一旦交给主程序，返回只能丢掉界面上的结果，拦不住账号切换。发邮件、重发等仍可返回。
+  const signingIn = busyAction === 'saved-account'
+    || (verifyingOtp && codePurpose === '2fa')
+    || (submittingForm && ((step === 'in' && mode === 'pwd') || step === 'bak' || step === 'new' || step === 'lnk' || step === 'npw'))
 
   useEffect(() => () => {
     requestGenerationRef.current += 1
@@ -1029,18 +1033,28 @@ export function LoginPage(props: LoginPageProps) {
     )
   }
 
+  function renderReturnButton(onReturn?: () => void, accountName?: string) {
+    return (
+      <Button variant="quiet" className={accountName ? 'login-return' : 'login-back'} disabled={signingIn || undefined} onClick={() => {
+        // 同一轮提交之后，按钮还来不及重画时也不能离开。
+        if (signingIn || (!busy && inFlightGenerationRef.current !== null)) return
+        onReturn?.()
+      }}>
+        <Icon name="chevron-left" size={17} />
+        {accountName ? `返回 ${accountName}` : '返回'}
+      </Button>
+    )
+  }
+
   function renderCodeStep() {
     const twoFactor = codePurpose === '2fa'
     const codeFieldError = errorForTarget('c6')
     return (
       <>
-        <Button variant="quiet" className="login-back" onClick={() => {
+        {renderReturnButton(() => {
           if (twoFactor) props.onLeaveTwoFactor?.()
           goToStep('in', mode === 'pwd' ? 'pwd' : 'u', { purpose: '', allowWhileBusy: true })
-        }}>
-          <Icon name="chevron-left" size={17} />
-          返回
-        </Button>
+        })}
         <h1>{twoFactor ? '两步验证' : '输入验证码'}</h1>
         <p className="login-subtitle">
           {twoFactor ? '请输入验证器应用中的 6 位验证码' : <>验证码已发送至 <b>{email}</b></>}
@@ -1074,10 +1088,7 @@ export function LoginPage(props: LoginPageProps) {
   function renderBackupCodeStep() {
     return (
       <>
-        <Button variant="quiet" className="login-back" onClick={() => goToStep('code', 'c6', { purpose: '2fa', allowWhileBusy: true })}>
-          <Icon name="chevron-left" size={17} />
-          返回
-        </Button>
+        {renderReturnButton(() => goToStep('code', 'c6', { purpose: '2fa' }))}
         <h1>使用备用码</h1>
         <div className="login-heading-spacer" />
         <Field
@@ -1102,10 +1113,7 @@ export function LoginPage(props: LoginPageProps) {
   function renderForgotPasswordStep() {
     return (
       <>
-        <Button variant="quiet" className="login-back" onClick={leaveForgotPasswordStep}>
-          <Icon name="chevron-left" size={17} />
-          返回
-        </Button>
+        {renderReturnButton(leaveForgotPasswordStep)}
         <h1>找回密码</h1>
         <p className="login-subtitle">{codeLoginEnabled ? '验证码将发送至注册邮箱' : '重置链接将发送至注册邮箱'}</p>
         <Field
@@ -1134,10 +1142,7 @@ export function LoginPage(props: LoginPageProps) {
     const lnkInvalid = Boolean(lnkError && lnkError.highlightBox !== false)
     return (
       <>
-        <Button variant="quiet" className="login-back" onClick={() => goToStep('fp', 'u', { allowWhileBusy: true })}>
-          <Icon name="chevron-left" size={17} />
-          返回
-        </Button>
+        {renderReturnButton(() => goToStep('fp', 'u', { allowWhileBusy: true }))}
         {resetToken ? (
           <>
             <h1>设置新密码</h1>
@@ -1249,10 +1254,7 @@ export function LoginPage(props: LoginPageProps) {
 
     return (
       <>
-        <Button variant="quiet" className="login-back" onClick={() => goToStep('in', mode === 'pwd' ? 'pwd' : 'u', { allowWhileBusy: true })}>
-          <Icon name="chevron-left" size={17} />
-          返回
-        </Button>
+        {renderReturnButton(() => goToStep('in', mode === 'pwd' ? 'pwd' : 'u', { allowWhileBusy: true }))}
         <h1>创建账号</h1>
         {codeLoginEnabled ? (
           <div className="login-heading-spacer" />
@@ -1400,12 +1402,7 @@ export function LoginPage(props: LoginPageProps) {
     <div className="login-root" data-site={site}>
       <LoginPals dark={dark} mood={mood} moodTrigger={moodTrigger} formRef={formRef} activeField={activeField} />
       <section className="login-panel" aria-label="账号登录">
-        {props.returningAccountName && (
-          <Button variant="quiet" className="login-return" onClick={props.onReturnToAccount}>
-            <Icon name="chevron-left" size={17} />
-            返回 {props.returningAccountName}
-          </Button>
-        )}
+        {props.returningAccountName && renderReturnButton(props.onReturnToAccount, props.returningAccountName)}
         <div className="login-panel-body">
           <ScrollArea flashOnOverflow flashKey={`${site}:${step}:${mode}:${showSavedAccounts}`}>
             <form ref={formRef} className="login-form" noValidate onSubmit={handleFormSubmit} onKeyDown={handleFormKeyDown}>

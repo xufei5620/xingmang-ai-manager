@@ -211,6 +211,7 @@ async function createInspectableZipFixture(t, {
     CFBundleIdentifier: 'com.xingmang.ai.manager',
     CFBundleShortVersionString: '1.2.3',
     CFBundleVersion: '1.2.3',
+    LSMinimumSystemVersion: '13.4',
     NSMicrophoneUsageDescription: MICROPHONE_USAGE_DESCRIPTION,
   },
   packageVersion = '1.2.3',
@@ -1112,6 +1113,19 @@ for (const [field, value] of [
   })
 }
 
+test('checks the Mac product minimum in the packaged app even when the online feed is correct', async (t) => {
+  const fixture = await createInspectableZipFixture(t, { linkFramework: false })
+  for (const minimum of [undefined, '13.0', '22.5.0', '13.5']) {
+    const plist = { ...fixture.infoPlist, LSMinimumSystemVersion: minimum }
+    await assert.rejects(() => verifyZipApplication(fixture.zipPath, 'arm64', {
+      expectedCertificateSha256: crypto.createHash('sha256').update(fixture.certificate).digest('hex'),
+      expectedVersion: '1.2.3',
+      codexhostManifest: fixture.codexhostManifest,
+      commandRunner: inspectableZipCommandRunner(fixture.sourceApp, fixture.certificate, plist),
+    }), /LSMinimumSystemVersion/)
+  }
+})
+
 // SP-2: Electron's own Info.plist carries these in English; the packaging config
 // deletes them, and the bundle is where that is proven rather than assumed.
 for (const key of UNUSED_ELECTRON_USAGE_DESCRIPTION_KEYS) {
@@ -1681,6 +1695,7 @@ test('macOS ZIP integration rejects an extracted unsigned application', {
     '<key>CFBundleIdentifier</key><string>com.xingmang.ai.manager</string>',
     '<key>CFBundleShortVersionString</key><string>1.2.3</string>',
     '<key>CFBundleVersion</key><string>1.2.3</string>',
+    '<key>LSMinimumSystemVersion</key><string>13.4</string>',
     `<key>NSMicrophoneUsageDescription</key><string>${MICROPHONE_USAGE_DESCRIPTION}</string>`,
     '</dict></plist>',
   ].join('\n'))

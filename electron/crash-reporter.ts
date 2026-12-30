@@ -9,7 +9,7 @@ import {
   type CrashReportEvent,
   type CrashReportInput,
 } from './crash-report'
-import { classifyNetworkFailure } from './network-failure'
+import { classifyNetworkFailure, isProxyConnectionFailure } from './network-failure'
 
 export interface CrashReporterOptions {
   dsn: string
@@ -53,13 +53,27 @@ export interface ReportBudget {
   send(current: () => boolean, report: ReportAttempt | QueuedReport, priority?: 'fatal'): Promise<ReportOutcome>
 }
 
+// Only failures known to precede transmission allow another route or a
+// refund. A reset, cancellation or generic timeout may follow delivery.
+export function definitelyUnsent(error: unknown): boolean {
+  if (isProxyConnectionFailure(error)) return true
+  if (!(error instanceof Error)) return false
+  const cause = error.cause ?? error
+  if (cause && typeof cause === 'object' && 'code' in cause && typeof cause.code === 'string') {
+    return /^(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ENETDOWN|UND_ERR_CONNECT_TIMEOUT)$/.test(cause.code)
+  }
+  return /^net::ERR_(NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|CONNECTION_REFUSED|ADDRESS_UNREACHABLE)$/.test(error.message)
+}
+
 // Both reporters use the same ingest project. Reserve a durable detail only
 // at the head of the queue and charge once, immediately before dispatch.
 export function createReportBudget(maxEvents = DEFAULT_MAX_EVENTS): ReportBudget {
   let remaining = maxEvents
+  // An earlier request may still return a slot after a fatal refusal.
+  let halted = false
   let queue: Promise<void> | undefined
   let fatal: Promise<void> | undefined
-  function available() { return remaining > 0 }
+  function available() { return !halted && remaining > 0 }
   return {
     available,
     send(current, report, priority) {
@@ -68,12 +82,13 @@ export function createReportBudget(maxEvents = DEFAULT_MAX_EVENTS): ReportBudget
       // an eight-second request. All ordinary work waits for this result too.
       const urgent = priority === 'fatal' && !fatal
       const ready = urgent && queue ? new Promise<void>(resolve => setImmediate(resolve)) : queue ?? Promise.resolve()
+      let charged = false
       const result = ready.then(async (): Promise<ReportOutcome> => {
         const previousFatal = fatal
         if (!urgent && previousFatal) await previousFatal
         // A fatal send that overtook disk I/O or a failed proxy may stop
         // reporting. Defer this detail instead of racing it on another route.
-        const canContinue = () => previousFatal === fatal && current()
+        const canContinue = () => !halted && previousFatal === fatal && current()
         let attempt: ReportAttempt | null
         if (typeof report === 'function') attempt = report
         else {
@@ -82,13 +97,16 @@ export function createReportBudget(maxEvents = DEFAULT_MAX_EVENTS): ReportBudget
         }
         if (!attempt || !available() || !canContinue()) return 'unsent'
         remaining -= 1
+        charged = true
         const outcome = await attempt(canContinue)
+        if (outcome === 'unsent') remaining += 1
         if (outcome !== 'stop') return outcome
-        remaining = 0
+        halted = true
         return 'unknown'
       }).catch(error => {
         // Electron can reject a manual redirect without exposing a Response.
-        if (classifyNetworkFailure(error) === 'intercepted') remaining = 0
+        if (classifyNetworkFailure(error) === 'intercepted') halted = true
+        if (charged && definitelyUnsent(error)) remaining += 1
         throw error
       })
       const settled = result.then(() => undefined, () => undefined)
@@ -175,14 +193,23 @@ export function createCrashReporter(options: CrashReporterOptions): CrashReporte
         return
       }
       seen.add(signature)
+      let dispatched = false
       const priority = input.source === 'main' && input.level === 'fatal' ? 'fatal' : undefined
       const sent = budget.send(options.isEnabled, {
         async prepare() {
           // Recheck queued data with the current privacy context before charging the shared budget.
           const body = buildCrashReportEnvelope(event, now())
-          return () => postEnvelope(endpoint, body, options)
+          return () => {
+            dispatched = true
+            return postEnvelope(endpoint, body, options)
+          }
         },
-      }, priority).then(() => undefined, error => options.onSendFailure?.(error))
+      }, priority).then(outcome => {
+        if (outcome === 'unsent') seen.delete(signature)
+      }, error => {
+        if (!dispatched || definitelyUnsent(error)) seen.delete(signature)
+        options.onSendFailure?.(error)
+      })
       lastCrash = Promise.all([lastCrash, sent]).then(() => undefined)
     },
     flush(): Promise<void> {

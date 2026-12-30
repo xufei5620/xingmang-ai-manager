@@ -398,13 +398,15 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
       beginHandoff()
       await drain()
     }
-    await options.vault.activate(saved, identifier)
+    const schedules = await options.vault.activate(saved, identifier)
     // No await between durable commit and the synchronous pointer swap.
     const previous = active
     handle.saved = saved
     active = handle
     stalled = null
     expiredRestore = false
+    // 重开后调度器没有上一次的通知。趁切换仍在进行，只给这个账号补一次，再让两边打开存档。
+    if (schedules === 'skip-catch-up' && (!expired || realmOwnerKey(expired) !== realmOwnerKey(saved))) noteExpiry(saved)
     expired = null
     if (fresh) {
       // The running client holds the freshest (possibly rotated) credential of
@@ -538,7 +540,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     stalled = null
     expiredRestore = true
     requestChanged()
-    await options.vault.signOut(saved)
+    await options.vault.expireSession(saved, 'remove')
   }
   async function restoreActive(): Promise<boolean> {
     if (stalled && !busy) return retryStalled()
@@ -604,15 +606,20 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
   let retrying = false
   async function retryStalled(): Promise<boolean> {
     if (retrying) return false
+    // 旧登录还在本机，但客户正在验证另一个账号。保留重试安排，等客户返回或验证码过期再恢复。
+    if (twoFactor && twoFactor.expiresAt > Date.now()) return false
+    twoFactor = null
+    // 读账号库时也可能开始手动登录，不能把旧重试当成这次登录之后发起的。
+    const epoch = revision
     retrying = true
     try {
       await migrateLegacy()
       const saved = await options.vault.active()
+      if (revision !== epoch || !stalled) return false
       if (!saved) { markStalled(null); return false }
       if (!accepts(savedSite(saved))) { markStalled(null); return false }
       const userId = Number(saved.userId)
       const owner = Number.isSafeInteger(userId) && userId > 0 ? { siteId: savedSite(saved), userId } : null
-      const epoch = revision
       const candidate = createHandle(savedSite(saved))
       restoring = owner
       let restored = false
@@ -625,6 +632,8 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
             throw error
           }
         }
+        // 迟到的续期只需在 finally 里保存轮换结果，不能进交接流程叫停当前任务。
+        if (revision !== epoch || !stalled) return false
         return await transition(async () => {
           // 等网络的这段时间里，用户可能已经自己登录、切换或退出：那一次说了算。
           const current = await options.vault.active()
@@ -665,13 +674,15 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     return transition(async () => {
       const saved = await findSaved(id)
       if (active.saved && realmOwnerKey(active.saved) === realmOwnerKey(saved)) return session()
-      let restored: boolean
+      let restored = false
       try { restored = await restore(saved) } catch (error) {
-        if (error instanceof RealmAccountError && error.code === 'UNAUTHORIZED') throw new RealmAccountError('SAVED_EXPIRED')
-        throw error
+        if (!(error instanceof RealmAccountError) || error.code !== 'UNAUTHORIZED') throw error
       }
-      if (!restored) throw new RealmAccountError('SAVED_EXPIRED')
-      return session()
+      if (restored) return session()
+      // 切换没成功，仍用原账号。保留目标在切换列表里的位置，等客户重新登录。
+      noteExpiry(saved)
+      await options.vault.expireSession(saved, 'keep')
+      throw new RealmAccountError('SAVED_EXPIRED')
     }, 'switch')
   }
   async function listSavedAccounts(): Promise<SavedAccountSummary[]> {

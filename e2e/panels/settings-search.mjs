@@ -61,6 +61,17 @@ export default function register({ check, open }) {
     }
   })
 
+  check('the old billing name opens the preference without changing it or opening usage', async (page) => {
+    await open('设置_订阅套餐_2使用中', '.plan-preference')
+    const choice = page.getByRole('radio', { name: '优先使用订阅' })
+    assert.equal(await choice.getAttribute('aria-checked'), 'true')
+    const input = page.getByPlaceholder('搜索设置')
+    await input.fill('扣费方式')
+    await input.press('Enter')
+    await page.locator('.plan-preference.xm-setting-hit').waitFor()
+    assert.equal(await choice.getAttribute('aria-checked'), 'true')
+  })
+
   check('a billing option conditional on a subscription never highlights a purchase button', async (page) => {
     await open('设置_订阅套餐_1未订阅', '.plan-list')
     const input = page.getByPlaceholder('搜索设置')

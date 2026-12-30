@@ -55,6 +55,7 @@ export type ExtensionsState =
   | { status: 'failed'; message: string }
   | {
     status: 'ready'
+    refreshing?: boolean
     items: ReadonlyArray<ExtensionItem>
     bundles: ReadonlyArray<ExtensionBundle>
     /** 有几样没读出来。照实说，不当成没有装。 */

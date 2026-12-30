@@ -1,28 +1,28 @@
 import { useEffect, useRef, useState, type ReactElement } from 'react'
-import type { AnnouncementDetail, AnnouncementsDomainService, AnnouncementsSnapshot } from '../../../core/announcements-contract'
+import type { AnnouncementDetail, AnnouncementsDomainService, AnnouncementsSnapshot, AnnouncementSummary } from '../../../core/announcements-contract'
 import { AnnouncementDialog } from '../../app/AnnouncementDialog'
 import defaultPicture from '../../assets/announcements/release-1.0.webp'
 import type { UiDomainApi } from '../bridge'
 import { useLatestRequest, type LatestRequest } from '../latest-request'
-import { buildAnnouncementView, type AnnouncementView } from './announcement-view'
+import { buildAnnouncementView, hasAnnouncementEnded } from './announcement-view'
+import { useAnnouncementTime } from './use-announcement-time'
 
 type AnnouncementsApi = UiDomainApi<AnnouncementsDomainService>
 
-export const withdrawnNotice = '这条公告已经撤下'
+const withdrawnNotice = '这条公告已经撤下'
+const updatedNotice = '这条公告已更新，请重新打开'
 
 /** 只有真读到了列表、里面没有这一条才算撤下。断网时列表照旧，读过了也还在列表里，都不算。 */
 export function isWithdrawn(snapshot: AnnouncementsSnapshot, id: string): boolean {
   return snapshot.loaded && !snapshot.items.some((item) => item.id === id)
 }
 
-/** 正在打开、正在看的这一条被站点撤下时说一声。没有在看的给 null，不去听。 */
-export function useWithdrawal(announcements: Pick<AnnouncementsApi, 'subscribe'>, id: string | null, onWithdrawn: () => void): void {
-  const latest = useRef(onWithdrawn)
-  useEffect(() => { latest.current = onWithdrawn })
-  useEffect(
-    () => id === null ? undefined : announcements.subscribe(({ snapshot }) => { if (isWithdrawn(snapshot, id)) latest.current() }),
-    [announcements, id],
-  )
+/** 已读和免打扰不改正文。自然到期后主进程把活动改回普通公告，原文还能看。 */
+function hasChanged(item: AnnouncementSummary, newest: AnnouncementSummary): boolean {
+  if (item.title !== newest.title || item.preview !== newest.preview || item.publishedAt !== newest.publishedAt) return true
+  const now = Date.now()
+  if (hasAnnouncementEnded(item, now) && hasAnnouncementEnded(newest, now)) return false
+  return item.kind !== newest.kind || item.ended !== newest.ended || item.endsAt !== newest.endsAt
 }
 
 /** 带图的公告读得慢，后点的先到时不能再被它盖掉。 */
@@ -57,47 +57,81 @@ export interface AnnouncementReader {
   close(): void
 }
 
-/** 窗口顶上那一行和消息里的公告，点开看全文都走这里。打开时主进程就记成看过。 */
-export function useAnnouncementReader({ announcements, canRecharge, onRecharge, onNotify }: AnnouncementReaderOptions): AnnouncementReader {
-  /** 点开了还没读到正文时 `view` 是 null。 */
-  const [reading, setReading] = useState<{ readonly id: string; readonly view: AnnouncementView | null } | null>(null)
+/** 顶部栏、消息和自动弹窗共用。先听列表再打开，配图在路上时也能收到撤下和更正。 */
+export function useAnnouncementDialog(
+  { announcements, canRecharge, onRecharge, onNotify }: AnnouncementReaderOptions,
+  id: string | null,
+  finish: () => void,
+  automatic = false,
+) {
+  const [detail, setDetail] = useState<AnnouncementDetail | null>(null)
   const latest = useLatestRequest()
 
   function close(): void {
     latest.invalidate()
-    setReading(null)
+    setDetail(null)
+    finish()
   }
 
-  useWithdrawal(announcements, reading?.id ?? null, () => {
-    close()
-    onNotify(withdrawnNotice)
-  })
+  // 回调随页面更新，不能因此反复打开公告、重复记已读。
+  const actions = useRef({ close, onNotify })
+  useEffect(() => { actions.current = { close, onNotify } })
+  useEffect(() => {
+    if (!id) return
+    let newest: AnnouncementSummary | undefined
+    let opened: AnnouncementSummary | undefined
+    function stop(message: string, notify: boolean) {
+      actions.current.close()
+      if (notify) actions.current.onNotify(message)
+    }
+    function discardOldContent() {
+      if (!opened || !newest || !hasChanged(opened, newest)) return false
+      stop(updatedNotice, true)
+      return true
+    }
+    const unsubscribe = announcements.subscribe(({ snapshot }) => {
+      if (!snapshot.loaded) return
+      if (isWithdrawn(snapshot, id)) {
+        stop(withdrawnNotice, !automatic || !!opened)
+        return
+      }
+      newest = snapshot.items.find((item) => item.id === id)
+      discardOldContent()
+    })
+    readAnnouncement(announcements, latest, id, (content) => {
+      opened = content.announcement
+      if (!discardOldContent()) setDetail(content)
+    }, (message) => stop(message, !automatic))
+    return () => {
+      latest.invalidate()
+      unsubscribe()
+    }
+  }, [announcements, id, latest, automatic])
 
-  const view = reading?.view
+  const current = detail?.announcement.id === id ? detail : null
+  const stillReading = latest.capture()
+  const now = useAnnouncementTime(current?.announcement.endsAt)
+  const view = current && buildAnnouncementView(current, defaultPicture, canRecharge, now)
   return {
     dialog: view ? (
       <AnnouncementDialog
         announcement={view.dialog}
         onClose={close}
         onAccept={() => {
+          // 更正事件已经作废了这一版，旧按钮可能还没从画面上撤掉。
+          if (!stillReading()) return
           close()
-          if (view.opensRecharge) onRecharge()
+          // 刚唤醒时，点击可能比截止计时器先到。
+          if (view.opensRecharge && !hasAnnouncementEnded(current.announcement, Date.now())) onRecharge()
         }}
       />
     ) : null,
-    read(id) {
-      setReading({ id, view: null })
-      readAnnouncement(
-        announcements,
-        latest,
-        id,
-        (content) => setReading({ id, view: buildAnnouncementView(content, defaultPicture, canRecharge) }),
-        (text) => {
-          setReading(null)
-          onNotify(text)
-        },
-      )
-    },
     close,
   }
+}
+
+export function useAnnouncementReader(options: AnnouncementReaderOptions): AnnouncementReader {
+  const [id, setId] = useState<string | null>(null)
+  const dialog = useAnnouncementDialog(options, id, () => setId(null))
+  return { ...dialog, read: setId }
 }

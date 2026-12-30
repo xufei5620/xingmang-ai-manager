@@ -1,7 +1,8 @@
 import type { ChatBlockedDecision, ChatErrorCode, ChatTurnStopReason } from '../../../core/chat-contract'
+import type { UiDomainError } from '../../../core/common'
 import type { IconName } from '../../ui/Icon'
 
-export type NoticeActionId = 'retry' | 'fork' | 'continue' | 'recharge' | 'install' | 'configure' | 'enable-key' | 'sign-in' | 'compact' | 'new-conversation' | 'choose-folder' | 'change-model'
+export type NoticeActionId = 'retry' | 'fork' | 'continue' | 'recharge' | 'install' | 'configure' | 'enable-key' | 'sign-in' | 'compact' | 'new-conversation' | 'choose-folder' | 'change-model' | 'reload-models'
 export type NoticeTone = 'danger' | 'warning' | 'success' | 'busy'
 
 export interface StopNotice {
@@ -12,10 +13,12 @@ export interface StopNotice {
   actions: ReadonlyArray<{ id: NoticeActionId; label: string; primary: boolean }>
 }
 
-export interface StopCause {
+export type SendFailure = Partial<Pick<UiDomainError, 'customerMessage' | 'actionHint' | 'retryable'>>
+
+export interface StopCause extends SendFailure {
   code?: ChatErrorCode | ChatBlockedDecision['code']
   reason?: ChatTurnStopReason
-  customerMessage?: string
+  reloadInComposer?: boolean
   /** 主程序退回来的那一句：没有交出去过。 */
   unsent?: boolean
   /** 占用时，独立对话页能新开，智能编程只能原地重试。未传时两者都不允许。 */
@@ -32,6 +35,10 @@ export interface StopCause {
   /** 只有对话里的卡片能让客户先换模型，其他入口不能直接替客户重试。 */
   inConversation?: boolean
   historyMissing?: boolean
+  /** 原句的候选列表可能为空，例如过滤掉了刚被拒绝的付款分组。 */
+  canChangeModel?: boolean
+  /** 必须真能执行压缩才给入口。 */
+  canCompact?: boolean
   hasProgress: boolean
   requestSent?: boolean
   providerName: string
@@ -49,6 +56,7 @@ const codesByReason: Readonly<Partial<Record<ChatTurnStopReason, StopCode>>> = {
 }
 
 const actionLabels: Readonly<Record<NoticeActionId, string>> = {
+  'reload-models': '重新读取模型',
   'enable-key': '去启用',
   fork: '新开一条接着聊',
   retry: '重试', continue: '继续', recharge: '充值', install: '安装', configure: '配置', 'sign-in': '重新登录', compact: '压缩并继续', 'new-conversation': '新建对话', 'choose-folder': '重新选择文件夹', 'change-model': '更换模型',
@@ -61,6 +69,53 @@ function actions(...ids: ReadonlyArray<NoticeActionId>): StopNotice['actions'] {
 /** 重试会把同一句话从头再来，命令再跑一遍、钱再扣一次，所以只在什么都没做时给。 */
 export function resumeAction(hasProgress: boolean): 'continue' | 'retry' {
   return hasProgress ? 'continue' : 'retry'
+}
+
+/** 只认主程序约定的完整提示。读模型和发消息都可能遇到它们，不能拿上游原文当操作指引。 */
+export function providerProblem(message?: string) {
+  switch (message) {
+    case '当前账号不能使用这个分组，请换一个分组或模型后重试。': return 'group'
+    case '当前账号没有可供这个工具使用的模型。':
+    case '当前账号与这个工具没有共同可用的模型。': return 'no-model'
+    case '对话用的 API Key 被你停用了': return 'disabled-key'
+    case '当前账号的密钥已失效，重新发送时会重新核对密钥':
+    case '当前账号的密钥已失效，重新发送后将自动更换新密钥': return 'invalid-key'
+    case '当前无法确认 DeepSeek 模型的付款分组，请重新选择可用模型。': return 'no-group'
+    case '请在星芒里重新安装 Codex。':
+    case '请在星芒里重新安装 Claude Code。':
+    case '请在星芒里重新安装 DeepSeek。':
+    case '请在星芒里重新安装 这个工具。': return 'reinstall'
+  }
+}
+
+/** 这个错误码也用于密钥停用和工具配置错误，不能一律叫客户去配置。 */
+export function needsModelReload(cause: Pick<StopCause, 'code' | 'customerMessage'>): boolean {
+  return cause.code === 'TOOL_NOT_CONFIGURED' && providerProblem(cause.customerMessage) === 'no-model'
+}
+
+export function needsReinstall(cause: Pick<StopCause, 'code' | 'customerMessage' | 'actionHint'>): boolean {
+  return cause.code === 'PROVIDER_UNAVAILABLE' && (cause.actionHint === 'install-tool' || providerProblem(cause.customerMessage) === 'reinstall')
+}
+
+function modelNotice(cause: StopCause, problem = providerProblem(cause.customerMessage)): StopNotice {
+  const resume = resumeAction(cause.hasProgress)
+  const group = problem === 'group'
+  if (problem === 'no-model' || cause.canChangeModel === false) {
+    return {
+      tone: 'warning', icon: 'box', title: group ? '当前账号不能使用这个分组' : `${cause.providerName} 暂无可用模型`,
+      detail: group ? '暂无其他可用模型，请改用其他 AI 或联系客服' : '请改用其他 AI 或联系客服', actions: [],
+    }
+  }
+  if (!group && cause.code === 'MODEL_TEMPORARILY_UNAVAILABLE') {
+    return cause.hasProgress
+      ? { tone: 'warning', icon: 'box', title: '回答已中断', detail: '这个模型暂时用不了，已保留本轮进度，模型恢复后可继续', actions: actions('continue') }
+      : { tone: 'warning', icon: 'box', title: '这个模型暂时用不了，换一个模型试试', actions: actions('change-model', resume) }
+  }
+  return {
+    tone: 'warning', icon: 'box', title: group ? '当前账号不能使用这个分组' : cause.modelName ? `${cause.modelName} 暂不可用` : '模型暂不可用',
+    detail: `更换${group ? '分组或' : ''}模型后可${actionLabels[resume]}`,
+    actions: cause.inConversation ? actions('change-model', resume) : actions('change-model'),
+  }
 }
 
 function describeCause(cause: StopCause): StopNotice {
@@ -76,21 +131,27 @@ function describeCause(cause: StopCause): StopNotice {
     }
     case 'PROVIDER_RESPONSE_FAILED':
     case 'PROVIDER_UNAVAILABLE':
+      if (needsReinstall(cause)) {
+        return {
+          tone: 'warning', icon: 'package', title: `${providerName} 需要重新安装`,
+          detail: `${cause.unsent ? '消息未发送，' : ''}请在星芒的「AI 智能体」页面重新安装后再试`,
+          actions: [{ id: 'install', label: '去重新安装', primary: true }],
+        }
+      }
+      if (cause.unsent && cause.retryable === false && cause.actionHint !== 'retry') {
+        return { tone: 'warning', icon: 'circle-alert', title: '消息未发送', detail: cause.customerMessage || `${providerName} 暂不可用`, actions: [] }
+      }
       return hasProgress
         ? { tone: 'danger', icon: 'circle-alert', title: '回答已中断', detail: `${providerName} 服务暂时无响应，已完成的步骤已保留`, actions: actions(resume) }
         : { tone: 'danger', icon: 'circle-alert', title: '回答失败', detail: `${providerName} 服务暂时无响应`, actions: actions(resume) }
     case 'NETWORK_ERROR':
-      return { tone: 'danger', icon: 'wifi-off', title: '网络连接已断开', detail: hasProgress ? '已生成的内容已保留' : cause.unsent ? cause.customerMessage : undefined, actions: actions(resume) }
+      return { tone: 'danger', icon: 'wifi-off', title: '网络连接已断开', detail: hasProgress ? '已生成的内容已保留' : cause.unsent ? '网络断了，没有发出去。连上网后再试。' : undefined, actions: actions(resume) }
     case 'APP_RESTARTED':
       return { tone: 'warning', icon: 'circle-pause', title: '回答已中断', detail: '星芒 AI 已退出，未完成的部分需要手动继续', actions: actions(resume) }
     case 'TOOL_EXITED':
       return { tone: 'warning', icon: 'circle-pause', title: '回答已中断', detail: `${providerName} 已退出${hasProgress ? '，未完成的部分需要手动继续' : ''}`, actions: actions(resume) }
     case 'INSUFFICIENT_BALANCE':
-    case 'MODEL_TEMPORARILY_UNAVAILABLE':
       if (hasProgress) return { tone: 'warning', icon: 'circle-pause', title: '回答已中断', detail: '已保留本轮进度', actions: actions('continue') }
-      if (cause.code === 'MODEL_TEMPORARILY_UNAVAILABLE') {
-        return { tone: 'warning', icon: 'box', title: '这个模型暂时用不了，换一个模型试试', actions: actions('change-model', resume) }
-      }
       return { tone: 'danger', icon: 'wallet', title: '余额不足', detail: '充值后可从当前进度继续', actions: actions('recharge') }
     case 'CHAT_ALLOWANCE_LIMIT': {
       const message = cause.customerMessage ?? ''
@@ -103,32 +164,49 @@ function describeCause(cause: StopCause): StopNotice {
     case 'SUBSCRIPTION_LIMIT': {
       const message = cause.customerMessage ?? ''
       const period = quotaPeriod(message)
-      if (period) return { tone: 'warning', icon: 'wallet', title: `订阅的${period}限额已用完`, detail: '下一周期开始时自动恢复，也可以调整扣费方式', actions: actions(resume) }
+      if (period) return { tone: 'warning', icon: 'wallet', title: `订阅的${period}限额已用完`, detail: '下一周期开始时自动恢复，也可以调整扣费顺序', actions: actions(resume) }
       const title = message.startsWith('没有生效的订阅') ? '没有生效的订阅'
         : message.startsWith('订阅额度已用完') ? '订阅额度已用完' : '订阅额度暂不可用'
-      return { tone: 'warning', icon: 'wallet', title, detail: '请检查订阅或调整扣费方式', actions: actions(resume) }
+      return { tone: 'warning', icon: 'wallet', title, detail: '请检查订阅或调整扣费顺序', actions: actions(resume) }
     }
     case 'TOOL_NOT_INSTALLED':
       return { tone: 'warning', icon: 'package', title: `未安装 ${providerName}`, detail: '安装后可继续此对话', actions: actions('install') }
-    case 'TOOL_NOT_CONFIGURED':
-      if (cause.customerMessage === '对话用的 API Key 被你停用了') {
-        return { tone: 'warning', icon: 'settings', title: cause.customerMessage, detail: '在设置中启用原来的 API Key 后，回到这里重试', actions: actions('enable-key', resume) }
+    case 'TOOL_NOT_CONFIGURED': {
+      const problem = providerProblem(cause.customerMessage)
+      if (cause.unsent && needsModelReload(cause)) {
+        return {
+          ...modelNotice(cause, problem), detail: '消息未发送，请重新读取模型，或改用其他 AI',
+          actions: cause.reloadInComposer ? [] : actions('reload-models'),
+        }
       }
-      if (cause.customerMessage === '当前账号的密钥已失效，重新发送时会重新核对密钥'
-        || cause.customerMessage === '当前账号的密钥已失效，重新发送后将自动更换新密钥') {
+      if (problem === 'group' || problem === 'no-model') return modelNotice(cause, problem)
+      if (problem === 'disabled-key') {
+        return { tone: 'warning', icon: 'settings', title: '对话用的 API Key 被你停用了', detail: '在设置中启用原来的 API Key 后，回到这里重试', actions: actions('enable-key', resume) }
+      }
+      if (problem === 'invalid-key') {
         return { tone: 'warning', icon: 'settings', title: '当前账号的密钥已失效', detail: '重新发送时会重新核对密钥', actions: actions(resume) }
       }
       return { tone: 'warning', icon: 'settings', title: `${providerName} 未完成配置`, detail: '配置后可继续此对话', actions: actions('configure') }
+    }
     case 'UNAUTHENTICATED':
       return { tone: 'warning', icon: 'log-in', title: '登录已失效', detail: '重新登录后可继续此对话', actions: actions('sign-in') }
     case 'CONTEXT_FULL':
-      return { tone: 'warning', icon: 'fold-vertical', title: '上下文已满', detail: '压缩后可继续，较早的内容将保留摘要', actions: actions('compact', 'new-conversation') }
+      return cause.canCompact
+        ? { tone: 'warning', icon: 'fold-vertical', title: '上下文已满', detail: '压缩后可继续，较早的内容将保留摘要', actions: actions('compact', 'new-conversation') }
+        : { tone: 'warning', icon: 'fold-vertical', title: '上下文已满', detail: '这段对话太长了，请新建对话继续', actions: actions('new-conversation') }
     case 'ATTACHMENT_LIMIT_EXCEEDED':
       // 压缩也要把整段对话发一遍，一样发不出去，所以只给新建。
       return { tone: 'warning', icon: 'image', title: '对话里的图片或内容太多', detail: '无法继续发送，请新建对话继续', actions: actions('new-conversation') }
     case 'PROJECT_FOLDER_NOT_FOUND':
       if (cause.movingFolder) return { tone: 'busy', icon: 'loader-circle', title: '正在换到新文件夹', actions: [] }
-      if (cause.checkingFolder) return { tone: 'busy', icon: 'loader-circle', title: '正在核对项目文件夹', actions: [] }
+      if (cause.checkingFolder) return { tone: 'busy', icon: 'loader-circle', title: '正在核对工作文件夹', actions: [] }
+      if (cause.unsent && !cause.hasReplacement && cause.customerMessage === '请重新选择这段对话的工作文件夹，再继续。') {
+        return {
+          tone: 'warning', icon: 'folder-search', title: '需要重新选择工作文件夹',
+          detail: cause.canChooseFolder ? cause.customerMessage : '请在对话页重新选择这段对话的工作文件夹，再继续。',
+          actions: cause.canChooseFolder ? actions('choose-folder') : [],
+        }
+      }
       if (cause.inDefaultWorkspace) {
         const notice = { tone: 'warning', icon: 'folder-search', title: '找不到默认工作文件夹' } as const
         return cause.canChooseFolder
@@ -143,17 +221,16 @@ function describeCause(cause: StopCause): StopNotice {
         }
       }
       return cause.canChooseFolder
-        ? { tone: 'warning', icon: 'folder-search', title: '找不到项目文件夹', detail: '可能已改名、移走或删除，重新选择后在新对话中继续', actions: actions('choose-folder', resume) }
-        : { tone: 'warning', icon: 'folder-search', title: '找不到项目文件夹', detail: '可能已改名、移走或删除，恢复原来的文件夹后可以重试', actions: actions(resume) }
+        ? { tone: 'warning', icon: 'folder-search', title: '找不到工作文件夹', detail: '可能已改名、移走或删除，重新选择后在新对话中继续', actions: actions('choose-folder', resume) }
+        : { tone: 'warning', icon: 'folder-search', title: '找不到工作文件夹', detail: '可能已改名、移走或删除，恢复原来的文件夹后可以重试', actions: actions(resume) }
     case 'MODEL_UNAVAILABLE':
-      return {
-        tone: 'warning', icon: 'box', title: cause.modelName ? `${cause.modelName} 暂不可用` : '模型暂不可用',
-        detail: hasProgress ? '更换模型后可继续' : '更换模型后可重试',
-        actions: cause.inConversation ? actions('change-model', resume) : actions('change-model'),
-      }
+    case 'MODEL_TEMPORARILY_UNAVAILABLE':
+      return modelNotice(cause)
+    case 'BACKEND_GUARD_BLOCKED':
+      return { tone: 'warning', icon: 'shield-alert', title: '这次操作被拦截了', detail: '请检查操作内容和权限，仍无法继续时请联系客服', actions: [] }
     case 'SEND_UNCONFIRMED':
       // 不知道上一次到底收没收到，给“重试”就可能发两遍，所以没有按钮。
-      return { tone: 'warning', icon: 'circle-alert', title: '发送结果未确认', detail: cause.customerMessage ?? '请先核对对话内容', actions: [] }
+      return { tone: 'warning', icon: 'circle-alert', title: '发送结果未确认', detail: '请先核对对话内容', actions: [] }
     default:
       return { tone: 'danger', icon: 'circle-alert', title: hasProgress ? '回答已中断' : '回答失败', detail: '未返回具体原因', actions: actions(resume) }
   }

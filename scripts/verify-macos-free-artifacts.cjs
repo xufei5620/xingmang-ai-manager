@@ -12,6 +12,7 @@ const {
   DEFAULT_UPDATE_URL,
   MAX_BLOCKMAP_BYTES,
   assertBlockmap,
+  macosMinimumVersions,
   normalizeUpdateBaseUrl,
   parseLatestMetadata,
 } = require('./update-release-utils.cjs')
@@ -779,6 +780,11 @@ function assertExactPackagedInfoPlist(infoPlist, expectedVersion) {
   }
   if (infoPlist.NSMicrophoneUsageDescription !== MICROPHONE_USAGE_DESCRIPTION) {
     throw new Error(`Info.plist 的麦克风说明（NSMicrophoneUsageDescription）不是打包配置里那句中文，实际为：${infoPlist.NSMicrophoneUsageDescription ?? '（没有）'}`)
+  }
+  // 离线安装不会经过更新清单，必须看实际装进 ZIP 和 DMG 的主应用。
+  const { product } = macosMinimumVersions(expectedVersion)
+  if (Number.parseInt(expectedVersion, 10) >= 1 && infoPlist.LSMinimumSystemVersion !== product) {
+    throw new Error(`Info.plist LSMinimumSystemVersion 必须为 macOS ${product}`)
   }
 }
 

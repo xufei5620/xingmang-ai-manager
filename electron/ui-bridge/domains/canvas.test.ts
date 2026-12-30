@@ -73,7 +73,16 @@ function parse(name: Method, value: unknown): unknown {
 describe('canvas domain input', () => {
   it('has a sample for every method that takes input', () => {
     const withInput = Object.entries(canvasDomain.methods).filter(([, { input }]) => input !== 'none').map(([name]) => name)
-    expect(Object.keys(samples).sort()).toEqual(withInput.sort())
+    expect([...Object.keys(samples), 'getGenerationOptions'].sort()).toEqual(withInput.sort())
+  })
+
+  it('only accepts a plain model read or the explicit generation preparation request', () => {
+    expect(parse('getGenerationOptions', undefined)).toBeUndefined()
+    expect(parse('getGenerationOptions', { prepareForGeneration: true })).toEqual({ prepareForGeneration: true })
+    for (const value of [null, [], {}, true, { prepareForGeneration: 1 }, { prepareForGeneration: false },
+      { prepareForGeneration: undefined }, { prepareForGeneration: true, group: 'extra' }]) {
+      expect(() => parse('getGenerationOptions', value)).toThrow()
+    }
   })
 
   it.each(Object.entries(samples) as [Method, NonNullable<(typeof samples)[Method]>][])('%s accepts the full input and refuses extra or missing fields', (name, { input, optional = [] }) => {

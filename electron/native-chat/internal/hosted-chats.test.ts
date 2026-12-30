@@ -122,7 +122,29 @@ describe('hosted chats', () => {
     const f = fixture({ defaultScript: { deltas: [], emitTurnFailed: mapErrorToNativeChatError({ statusCode: 402 }) } })
     const { port, input, until } = await f.start()
     expect(await port.send(input())).toMatchObject({ outcome: 'accepted' })
-    expect(await until('failed')).toMatchObject({ requestSent: true, error: { code: 'MODEL_TEMPORARILY_UNAVAILABLE' } })
+    const event = await until('failed')
+    expect(event).toMatchObject({ requestSent: true, error: { code: 'MODEL_TEMPORARILY_UNAVAILABLE' } })
+    expect(event).not.toHaveProperty('sendUnconfirmed')
+  })
+
+  it.each(['failed', 'stopped'] as const)('marks a %s group turn before returning an unknown send receipt', async type => {
+    const f = fixture({
+      onSendMessage: ({ signal }) => {
+        if (type === 'failed') throw new Error('gone')
+        return new Promise<void>((_, reject) => {
+          signal?.addEventListener('abort', () => reject(new Error('stopped')), { once: true })
+        })
+      },
+    })
+    const { port, input, ref, events } = await f.start('group')
+    const sending = port.send(input())
+    if (type === 'stopped') {
+      await vi.waitFor(() => expect(f.adapters[0]?.getCalls().sendMessage).toHaveLength(1), { timeout: 5000, interval: 10 })
+      take(await port.stop(ref))
+    }
+    expect(await sending).toMatchObject({ outcome: 'unknown' })
+    expect(events.at(-1)).toMatchObject({ type, sendUnconfirmed: true, requestSent: true, hasProgress: true, toolClosed: true })
+    expect(f.adapters[0].getCalls().sendMessage).toHaveLength(1)
   })
 
   it('sends once, keeps this permission out of the settings, and ends each turn with one event after the tool is gone', async () => {

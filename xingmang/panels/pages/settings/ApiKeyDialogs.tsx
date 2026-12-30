@@ -118,7 +118,7 @@ function inspectKeyQuota(mode: QuotaMode, text: string, rules?: KeyQuotaRules, u
   const used = rules?.historical ? historicalUnits(usedAmount) : null
   if (rules?.historical && used === null) return '未读到已用金额，请刷新列表后重试'
   const unit = rules?.unit ?? 0
-  if (rules && (!Number.isFinite(unit) || unit <= 0 || unit > Number.MAX_SAFE_INTEGER)) return '未读到换算比例，请刷新列表后重试'
+  if (rules && (!Number.isFinite(unit) || unit <= 0 || unit > Number.MAX_SAFE_INTEGER)) return '暂时无法读取额度设置，请刷新列表后重试'
   const amount = text.trim()
   if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(amount)) return amountRequired
   const remainingAmount = Number(amount)
@@ -143,8 +143,8 @@ function inspectKeyQuota(mode: QuotaMode, text: string, rules?: KeyQuotaRules, u
     const ratio = quotaDecimal(unit)
     const divisor = 10n ** BigInt(dollars.fraction.length + ratio.fraction.length)
     const quota = (dollars.digits * ratio.digits + divisor / 2n) / divisor
-    if (quota === 0n) return '金额过小，换算后为 0，请提高额度'
-    if (quota > BigInt(Number.MAX_SAFE_INTEGER)) return '换算后金额过大，请降低额度'
+    if (quota === 0n) return '金额过小，请调高金额'
+    if (quota > BigInt(Number.MAX_SAFE_INTEGER)) return '金额过大，请降低金额'
   }
   return { unlimited: false, remainingAmount }
 }
@@ -172,7 +172,7 @@ export function KeyQuotaDialog({ name, current, rules, usedAmount, onSave, onClo
   const { pending, run } = useSettingsAction()
   const quota = inspectKeyQuota(mode, amount, rules, usedAmount)
   const error = typeof quota === 'string' && (amount || submitted || quota !== amountRequired) ? quota : undefined
-  const hint = rules?.historical ? '最多 8 位小数，已用金额与剩余额度之和须小于 1 万亿美元' : '按当前比例换算后四舍五入到整数额度'
+  const hint = rules?.historical ? '最多 8 位小数，已用金额与剩余额度之和须小于 1 万亿美元' : '请输入这把 API Key 还能用多少美元'
 
   async function save() {
     setFailure(undefined)

@@ -144,6 +144,45 @@ describe('file change proofs in the private chat index', () => {
     }
   })
 
+  it('accepts only bounded, read-only Codex endings on a fork and keeps older formats strict', () => {
+    const item = conversation()
+    item.providerId = 'codex'
+    item.activeTurnId = null
+    item.receipts = []
+    const ending = {
+      sourceId: 'original', turnId: 'old-turn', nativeTurnDigest: proof(42), hasProgress: false, requestSent: true,
+      failure: { code: 'CHAT_ALLOWANCE_LIMIT' as const, keyTail: '9Ab2' },
+    }
+    const index = { ...empty, conversations: [{ ...item, inheritedStops: [ending] }] }
+    const content = encodeNativeChatIndex(xm, index)
+    expect(content).toBe(file(6, index))
+    expect(decodeNativeChatIndex(xm, content)).toStrictEqual(index)
+    expect(() => decodeNativeChatIndex(xm, file(4, index))).toThrow()
+    expect(() => decodeNativeChatIndex(xm, file(5, index))).toThrow()
+    expect(() => decodeNativeChatIndex(xm, file(7, index))).toThrow()
+    expect(() => decodeNativeChatIndex(xm, file(6, { ...empty, conversations: [item] }))).toThrow()
+    expect(() => decodeNativeChatIndex(api, content)).toThrow()
+    for (const replacement of [
+      { providerId: 'claude' }, { nativeSessionId: null }, { inheritedStops: [] },
+      { inheritedStops: [ending, ending] }, { inheritedStops: Array.from({ length: 21 }, (_, i) => ({
+        ...ending, turnId: 'old-' + i, nativeTurnDigest: proof(i),
+      })) },
+    ]) {
+      const bad = { ...empty, conversations: [Object.assign({ ...index.conversations[0] }, replacement)] }
+      expect(() => encodeNativeChatIndex(xm, bad)).toThrow()
+      expect(() => decodeNativeChatIndex(xm, file(6, bad))).toThrow()
+    }
+    for (const extra of [
+      { status: 'pending' }, { requestId: 'old-request' }, { reason: 'app-restarted' }, { requestSent: 1 },
+      { nativeTurnDigest: 'raw-turn' }, { sourceId: item.conversationId }, { failure: { code: 'UNKNOWN' } },
+      { failure: { ...ending.failure, customerMessage: 'private error' } },
+    ]) {
+      const bad = { ...item, inheritedStops: [Object.assign({ ...ending }, extra)] }
+      expect(() => encodeNativeChatIndex(xm, { ...empty, conversations: [bad] })).toThrow()
+      expect(() => decodeNativeChatIndex(xm, file(6, { ...empty, conversations: [bad] }))).toThrow()
+    }
+  })
+
   it('writes version four without proofs and accepts only canonical proofs in version five', () => {
     const item = conversation()
     const index = { ...empty, conversations: [item, { ...item, conversationId: 'other', nativeSessionId: null }] }
@@ -495,15 +534,88 @@ describe('native chat index', () => {
     expect(fs.readFileSync(current, 'utf8')).toBe('external')
   })
 
-  it('keeps the last good primary and a damaged backup intact until the conflict is resolved', async () => {
+  it('keeps damaged backup bytes aside and backs up the verified primary before saving a rename', async () => {
+    const { current, backup, store, open } = fixture()
+    const item = conversation()
+    await store.update(xm, draft => { draft.conversations.push(item) })
+    const original = fs.readFileSync(current)
+    const damaged = Buffer.from([0x7b, 0x22, 0xff, 0x00])
+    fs.writeFileSync(backup, damaged)
+    expect(await open().reset(xm)).toBe(false)
+    expect(fs.readFileSync(backup)).toEqual(damaged)
+
+    await open().update(xm, draft => { draft.conversations[0].title = '改名后' })
+    expect(fs.readFileSync(backup)).toEqual(original)
+    const folder = path.dirname(current)
+    const kept = fs.readdirSync(folder).filter(name => name.startsWith('index.json.bak.unreadable-'))
+    expect(kept).toHaveLength(1)
+    expect(fs.readFileSync(path.join(folder, kept[0]))).toEqual(damaged)
+    expect((await open().read(xm)).conversations).toStrictEqual([{ ...item, title: '改名后' }])
+  })
+
+  it.each([api, other])('does not treat a backup for $siteId user $userId as damage', async owner => {
+    const { current, backup, save, store } = fixture()
+    await save()
+    const original = fs.readFileSync(current)
+    const misplaced = encodeNativeChatIndex(owner, empty)
+    fs.writeFileSync(backup, misplaced)
+    await expect(store.update(xm, draft => { draft.defaultProviderId = 'dsh' })).rejects.toMatchObject({ code: 'invalid' })
+    expect(await store.reset(xm)).toBe(false)
+    expect(fs.readFileSync(current)).toEqual(original)
+    expect(fs.readFileSync(backup, 'utf8')).toBe(misplaced)
+    expect(fs.readdirSync(path.dirname(current)).sort()).toEqual(['index.json', 'index.json.bak'])
+  })
+
+  it('keeps the last good primary and a damaged backup intact if the move fails', async () => {
     const { current, backup, save, store } = fixture()
     await save()
     const original = fs.readFileSync(current)
     fs.writeFileSync(backup, '{broken')
-    await expect(store.update(xm, draft => { draft.defaultProviderId = 'dsh' })).rejects.toMatchObject({ code: 'invalid' })
+    vi.spyOn(fs.promises, 'rename').mockRejectedValueOnce(new Error('busy'))
+    await expect(store.update(xm, draft => { draft.defaultProviderId = 'dsh' })).rejects.toMatchObject({ code: 'storage' })
     expect(fs.readFileSync(current)).toEqual(original)
     expect(fs.readFileSync(backup, 'utf8')).toBe('{broken')
     expect((await store.read(xm)).defaultProviderId).toBe('codex')
+  })
+
+  it.each(['primary', 'backup'])('rechecks the %s before retrying a locked backup move', async changed => {
+    const { current, backup, save, store } = fixture()
+    await save()
+    const original = fs.readFileSync(current, 'utf8')
+    fs.writeFileSync(backup, '{broken')
+    const external = encodeNativeChatIndex(xm, { ...empty, defaultProviderId: 'claude' })
+    vi.spyOn(fs.promises, 'rename').mockImplementationOnce(async () => {
+      fs.writeFileSync(changed === 'primary' ? current : backup, external)
+      throw Object.assign(new Error('locked'), { code: 'EBUSY' })
+    })
+    await expect(store.update(xm, draft => { draft.defaultProviderId = 'dsh' })).rejects.toMatchObject({ code: 'changed' })
+    expect(fs.readFileSync(current, 'utf8')).toBe(changed === 'primary' ? external : original)
+    expect(fs.readFileSync(backup, 'utf8')).toBe(changed === 'backup' ? external : '{broken')
+    expect(fs.readdirSync(path.dirname(current)).sort()).toEqual(['index.json', 'index.json.bak'])
+  })
+
+  it.each(['backup', 'primary'])('can retry after a failed %s write following a damaged backup move', async step => {
+    const { current, backup, save, store, open } = fixture()
+    await save()
+    const original = fs.readFileSync(current, 'utf8')
+    const broken = original.replace('codex', 'claude')
+    fs.writeFileSync(backup, broken)
+    const rename = fs.promises.rename
+    const write = vi.spyOn(fs.promises, 'rename').mockImplementation(async (source, target) => {
+      if (target === (step === 'backup' ? backup : current)) throw new Error('write failed')
+      await rename(source, target)
+    })
+    await expect(store.update(xm, draft => { draft.defaultProviderId = 'dsh' })).rejects.toMatchObject({ code: 'storage' })
+    write.mockRestore()
+    expect(fs.readFileSync(current, 'utf8')).toBe(original)
+    if (step === 'primary') expect(fs.readFileSync(backup, 'utf8')).toBe(original)
+    await open().update(xm, draft => { draft.defaultProviderId = 'dsh' })
+    expect((await open().read(xm)).defaultProviderId).toBe('dsh')
+    expect(fs.readFileSync(backup, 'utf8')).toBe(original)
+    const folder = path.dirname(current)
+    const kept = fs.readdirSync(folder).filter(name => name.startsWith('index.json.bak.unreadable-'))
+    expect(kept).toHaveLength(1)
+    expect(fs.readFileSync(path.join(folder, kept[0]), 'utf8')).toBe(broken)
   })
 
   it.each(['backup', 'index', 'verification'])('rolls back a failed %s step and keeps the queue usable', async step => {

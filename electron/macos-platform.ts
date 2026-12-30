@@ -6,6 +6,7 @@ import { managedNodeRuntimeBinDirectory, managedNpmBinDirectory } from './manage
 import type { CommandSpec, RunCommandOptions } from './command-runner'
 import type { StaleProxyVariableName } from './stale-proxy-environment'
 import {
+  buildCliNotificationScopeLines,
   captureLauncherIdentity,
   cleanupStaleTerminalDirectoriesOnce,
   quotePosixArgument,
@@ -25,6 +26,8 @@ export interface MacosTerminalScriptPlan {
   workspace: string
   launcherPath: string
   env: NodeJS.ProcessEnv
+  /** 只供这次 CLI 的提醒脚本使用。null 清掉旧标记，缺省为其他用途的启动。 */
+  cliNotificationScope?: string | null
   /**
    * 客户的登录 shell 可能带进来、这次不能交给工具的变量（provider-launch-service.ts 的 macosShellOverrideVariables）。
    * 先 unset，再写 env 里星芒自己的值。缺省 = 不 unset（旧行为）。
@@ -32,6 +35,8 @@ export interface MacosTerminalScriptPlan {
   clearedEnvironmentKeys?: readonly string[]
   /** 让工具不经代理直接连的主机（relay-no-proxy.ts）。缺省 = 不加（旧行为）。 */
   noProxyHosts?: readonly string[]
+  /** Codex 还会读桌面端的 .env，给它留一份加线路之前的登录 shell 例外。 */
+  codexRelayDotenv?: boolean
 }
 
 export interface MacosTerminalLaunchPlan extends Omit<MacosTerminalScriptPlan, 'launcherPath'> {}
@@ -245,13 +250,17 @@ export function buildMacosClosedProxyGuard(probeExecutable = '/usr/bin/nc'): str
   ]
 }
 
+export const macosCodexShellNoProxy = 'XINGMANG_CODEX_SHELL_NO_PROXY'
+
 /**
  * macOS 上代理和 NO_PROXY 都写在客户的 ~/.zshrc 里，本软件看不到，由启动脚本接在后面（同 buildMacosClosedProxyGuard）。
  * 脚本开着 `set -u`，没设过的变量要写成 `${名字:+…}`。
  */
-export function buildMacosRelayNoProxyLines(hosts: readonly string[]): string[] {
+export function buildMacosRelayNoProxyLines(hosts: readonly string[], codexRelayDotenv = false): string[] {
   if (!hosts.length) return []
   return [
+    // 只把原来的例外交给 .env 展开；线路由文件自己给，换线时不会再带回上一次的地址。
+    ...(codexRelayDotenv ? [`export ${macosCodexShellNoProxy}="\${NO_PROXY:+,$NO_PROXY}\${no_proxy:+,$no_proxy}"`] : []),
     `export NO_PROXY="\${NO_PROXY:+$NO_PROXY,}\${no_proxy:+$no_proxy,}"${quotePosixArgument(hosts.join(','))}`,
     'export no_proxy="$NO_PROXY"',
   ]
@@ -353,7 +362,8 @@ export function buildMacosTerminalScript(plan: MacosTerminalScriptPlan): string 
     // ~/.zshrc 里留着、却已经没开的本机代理，这一次不带给工具（第三十四批 B）。
     ...buildMacosClosedProxyGuard(),
     // 代理开着却不转发星芒时，工具照样直接连得上星芒（relay-no-proxy.ts）。
-    ...buildMacosRelayNoProxyLines(plan.noProxyHosts ?? []),
+    ...buildMacosRelayNoProxyLines(plan.noProxyHosts ?? [], plan.codexRelayDotenv),
+    ...buildCliNotificationScopeLines(plan.cliNotificationScope),
     // 不再 exec：工具退出后还要留在这个脚本里补一句中文，告诉用户下一步。
     // set -e 下工具非零退出会直接结束脚本，所以用 || 接住退出码。trap 让 zsh
     // 在用户按 Ctrl+C 时不跟着工具一起被打断；它是 shell 函数处理器不是忽略，

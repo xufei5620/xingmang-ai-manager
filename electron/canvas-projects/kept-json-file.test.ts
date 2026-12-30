@@ -44,7 +44,8 @@ describe('kept JSON recovery', () => {
     expect(await readKeptJson(file, { ...format, read })).toEqual({ state: 'damaged' })
     expect(read).not.toHaveBeenCalled()
     await writeKeptJson(file, empty, { ...format, read }, () => {})
-    expect(read).not.toHaveBeenCalled()
+    // Only the new, bounded text is checked. Neither oversized copy is parsed.
+    expect(read.mock.calls).toEqual([[previous]])
     const aside = fs.readdirSync(directory).filter((name) => name.startsWith('prompts.damaged-'))
     expect(aside).toHaveLength(1)
     expect(fs.readFileSync(path.join(directory, aside[0]), 'utf8')).toBe(tooLarge)
@@ -52,6 +53,23 @@ describe('kept JSON recovery', () => {
     expect(backups).toHaveLength(1)
     expect(fs.readFileSync(path.join(directory, backups[0]), 'utf8')).toBe(tooLarge)
     expect(fs.readFileSync(file, 'utf8')).toBe(previous)
+  })
+
+  it.each(['previous', 'current'] as const)('rejects unreadable output before rotating either copy in %s mode', async (mode) => {
+    fs.writeFileSync(file, previous)
+    const backup = JSON.stringify(withFavorite)
+    fs.writeFileSync(file + '.bak', backup)
+    const invalid: StoredPrompts = { ...empty, favorites: ['invalid id'] }
+    await expect(writeKeptJson(file, invalid, format, () => {}, mode)).rejects.toMatchObject({ code: 'WRITE_FAILED' })
+    expect(fs.readFileSync(file, 'utf8')).toBe(previous)
+    expect(fs.readFileSync(file + '.bak', 'utf8')).toBe(backup)
+    expect(fs.readdirSync(directory).sort()).toEqual(['prompts.json', 'prompts.json.bak'])
+  })
+
+  it('rejects an unsupported output version before creating a file', async () => {
+    const next = { ...empty, version: 2 }
+    await expect(writeKeptJson<typeof next>(file, next, format, () => {})).rejects.toMatchObject({ code: 'WRITE_FAILED' })
+    expect(fs.readdirSync(directory)).toEqual([])
   })
 
   it('moves an oversized primary out of the way even on a direct write', async () => {

@@ -42,7 +42,11 @@ export function createCanvasRuntime(environment: UiDomainEnvironment, testing: P
       known = {
         openFolder: createCanvasFolders(realm.captureRecovery), desk: realm.generationDesk, sender: realm.canvasPictureSender,
         videoSender: realm.canvasVideoSender,
-        models: { listGroups: () => realm.listImageGroups(), listModels: async (group) => (await realm.chatCredentials.prepareGroup(group)).models },
+        models: {
+          listGroups: () => realm.listImageGroups(),
+          listModels: async (group) => (await realm.chatCredentials.prepareGroup(group, { readOnly: true })).models,
+          prepareModels: async (group) => (await realm.chatCredentials.prepareGroup(group)).models,
+        },
         classic: createCanvasClassicSource(realm.canvasProjects, realm.canvasProjectAssets),
       }
       businesses.set(realm, known)

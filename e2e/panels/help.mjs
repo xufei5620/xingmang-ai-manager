@@ -5,7 +5,7 @@ function focusIsInside(locator) {
 }
 
 // 正式入口配本地假主程序。只把文字交给页面外的临时存档，重开时没有原来的截图。
-function installSupportHost({ restoring, accountKind, guides }) {
+function installSupportHost({ restoring, accountKind, guides, statusRead }) {
   const siteId = accountKind === 'legacy' ? 'api' : 'xm'
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
@@ -45,10 +45,20 @@ function installSupportHost({ restoring, accountKind, guides }) {
   window.askClose = () => {
     for (const listener of closeListeners) listener({ type: 'close-asked', requestId: 'ask', runningTaskCount: 0, unsavedBoardCount: window.unsaved.boardCount, supportDraft: window.unsaved.supportDraft })
   }
+  const pendingStatus = new Promise((resolve) => { window.failStatus = resolve })
+  window.statusReads = 0
   const diagnostics = service({
     subscribe: quiet,
     getSupportContact: async () => ok({ accountLines: [] }),
-    getServiceStatus: async () => ok({ maintenance: false }),
+    getServiceStatus: async () => {
+      if (!statusRead) return ok({ maintenance: false })
+      window.statusReads += 1
+      if (!window.recovered && statusRead !== 'ready') {
+        if (statusRead === 'held') await pendingStatus
+        return { ok: false, error: { code: 'READ_FAILED', customerMessage: '服务状态读取失败', retryable: true } }
+      }
+      return ok({ maintenance: !!window.recovered, checkedAt: new Date().toISOString() })
+    },
     createSupportReport: async () => {
       const screenshotAvailable = !!window.shotAvailable
       if (window.slowReport) await new Promise((resolve) => { window.finishReport = resolve })
@@ -71,12 +81,34 @@ function installSupportHost({ restoring, accountKind, guides }) {
       if (message.screenshotId && !window.shotAvailable) return ok({ screenshotIncluded: false, screenshotMissing: true })
       return window.copyFails ? { ok: false, error: { customerMessage: '复制失败' } } : ok({ screenshotIncluded: !!message.screenshotId })
     },
-    openLink: async (link) => { window.outgoing.push(link); return ok({ opened: true }) },
+    openLink: async (link) => {
+      window.outgoing.push(link)
+      if (window.linkFailure === 'rejected') throw new Error('browser unavailable')
+      if (window.linkFailure) return { ok: false, error: { code: 'OPEN_FAILED', customerMessage: window.linkFailure } }
+      return ok({ opened: true })
+    },
   })
   const extra = guides ? { settings: service({ subscribe: quiet }), updates: service({ subscribe: quiet }) } : {}
   if (guides) {
     diagnostics.getCheckState = async () => ok({ revision: 1, run: { status: 'done', total: 1, finishedAt: new Date().toISOString() }, issues: [], fixed: [{ id: 'node', label: '已安装', undoable: false }], optional: [], healthy: [] })
     diagnostics.startCheck = async () => ok({})
+    const checks = new Set()
+    diagnostics.subscribe = (listener) => { checks.add(listener); return () => checks.delete(listener) }
+    window.showProxyIssue = () => {
+      const issues = ['proxy', 'node'].map((id) => ({
+        id, title: id === 'proxy' ? '另行设置的本机代理无法连接' : '未安装 Node.js', remedy: '需要确认', fixable: true, fixedLabel: '处理完成', keywords: [],
+      }))
+      const state = { revision: 2, run: { status: 'done', total: 2, finishedAt: new Date().toISOString() }, issues, fixed: [], optional: [], healthy: [] }
+      for (const listener of checks) listener({ type: 'check-changed', state })
+    }
+    window.repairs = []
+    diagnostics.fixIssue = async ({ issueId }) => {
+      const actionId = String(window.repairs.push(issueId))
+      window.cancelRepair = () => {
+        for (const listener of checks) listener({ type: 'action-settled', actionId, ok: false, canceled: true })
+      }
+      return ok({ actionId })
+    }
   }
   window.xingmangUi = {
     window: service({ subscribe: (listener) => { windowListeners.add(listener); return () => windowListeners.delete(listener) }, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
@@ -137,7 +169,7 @@ function installDiagnosisHost() {
 export default function register({ check, open, visit }) {
   const openPage = (scenario) => open(scenario, '.page-surface')
 
-  function checkHost(name, run, { restoring = false, accountKind = 'xingmang', guides = false } = {}) {
+  function checkHost(name, run, { restoring = false, accountKind = 'xingmang', guides = false, statusRead } = {}) {
     check(name, async (shared) => {
       await openPage('帮助与客服1_首页')
       const origin = new URL(shared.url()).origin
@@ -152,7 +184,7 @@ export default function register({ check, open, visit }) {
           byAccount.set(owner, value.text ? value : null)
           writes.push(value)
         })
-        await page.addInitScript(installSupportHost, { restoring, accountKind, guides })
+        await page.addInitScript(installSupportHost, { restoring, accountKind, guides, statusRead })
         const start = async () => {
           await visit(page, '/xingmang/panels/host/index.html', '.composer')
           await page.keyboard.press('F1')
@@ -189,6 +221,69 @@ export default function register({ check, open, visit }) {
   const button = (page, name) => page.getByRole('button', { name, exact: true })
   const description = (page) => page.getByRole('textbox', { name: '问题描述' })
   const screenshot = (page) => page.getByRole('img', { name: '已附上的截图' })
+
+  for (const statusRead of ['failed', 'held', 'ready']) {
+    checkHost('help reconnect refreshes the service card once after a ' + statusRead + ' read', async ({ page }) => {
+      const card = page.locator('.help-card').filter({ hasText: '服务状态' })
+      const status = (text) => card.getByText(text)
+      if (statusRead === 'held') await page.waitForFunction(() => window.statusReads > 0)
+      else await status(statusRead === 'ready' ? '当前没有维护' : '服务状态读取失败').waitFor()
+      // 开发模式会重挂一次。只统计断网以后新增的查询。
+      const before = await page.evaluate(() => {
+        const count = window.statusReads
+        window.recovered = true
+        window.dispatchEvent(new Event('offline'))
+        window.dispatchEvent(new Event('online'))
+        window.dispatchEvent(new Event('online'))
+        return count
+      })
+      if (statusRead === 'held') {
+        assert.equal(await page.evaluate(() => window.statusReads), before)
+        await page.evaluate(() => window.failStatus())
+      }
+      await status('正在维护').waitFor({ timeout: 3000 })
+      assert.equal(await page.evaluate(() => window.statusReads), before + 1)
+      await page.evaluate(() => { window.recovered = false })
+      await card.getByRole('button', { name: '重新读取' }).click()
+      await status(statusRead === 'ready' ? '当前没有维护' : '服务状态读取失败').waitFor()
+      assert.equal(await page.evaluate(() => window.statusReads), before + 2)
+      assert.deepEqual(await page.evaluate(() => window.outgoing), [])
+    }, { statusRead })
+  }
+
+  checkHelp('canceling proxy cleanup keeps the issue in help and stops fix all before the next repair', async (page) => {
+    await page.evaluate(() => window.showProxyIssue())
+    await button(page, '查看并修复').waitFor()
+    await button(page, '无法连接网络').click()
+    const repair = button(page, '立即修复')
+    await repair.click()
+    await page.getByText('正在修复').waitFor()
+    await page.evaluate(() => window.cancelRepair())
+    await repair.waitFor()
+    await button(page, '返回帮助与客服').click()
+    await button(page, '查看并修复').click()
+    const single = button(page, '修复：另行设置的本机代理无法连接')
+    for (const action of [single, button(page, '全部修复')]) {
+      await action.click()
+      await page.getByText('正在修复').waitFor()
+      await page.evaluate(() => window.cancelRepair())
+      await single.waitFor()
+      assert.equal(await button(page, '全部修复').isEnabled(), true)
+      assert.equal(await page.getByRole('alert').count(), 0)
+      assert.equal(await page.getByText(/已全部修复|处理完成/).count(), 0)
+    }
+    assert.deepEqual(await page.evaluate(() => window.repairs), ['proxy', 'proxy', 'proxy'])
+  })
+
+  checkHelp('reports browser failures for both legal links in the footer', async (page) => {
+    await page.evaluate(() => { window.linkFailure = '请先设置默认浏览器' })
+    await button(page, '用户协议').click()
+    await page.getByRole('status').filter({ hasText: '请先设置默认浏览器' }).waitFor()
+    await page.evaluate(() => { window.linkFailure = 'rejected' })
+    await button(page, '隐私政策').click()
+    await page.getByRole('status').filter({ hasText: '网页未能打开，请重试' }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.outgoing), [{ link: 'terms' }, { link: 'privacy' }])
+  })
 
   checkHelp('opens network and update settings at their own sections', async (page) => {
     for (const [title, target] of [
@@ -831,7 +926,7 @@ export default function register({ check, open, visit }) {
     await page.getByRole('button', { name: '返回帮助与客服' }).click()
     assert.equal(await search.inputValue(), '连不上网')
     await page.getByRole('button', { name: '立即修复' }).click()
-    await page.getByRole('status').filter({ hasText: '已清除失效的代理设置' }).waitFor()
+    await page.getByRole('status').filter({ hasText: '已清除当前用户失效的代理设置' }).waitFor()
     await page.getByRole('button', { name: '清空' }).click()
     assert.equal(await search.evaluate((element) => element === document.activeElement && element.value === ''), true)
   })

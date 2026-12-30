@@ -1,5 +1,6 @@
-import { useId, useMemo, useState, type ReactNode } from 'react'
+import { useContext, useId, useMemo, useState, type ReactNode } from 'react'
 import type { ChatApprovalDetails, ChatApprovalFileItem } from '../../../core/chat-contract'
+import { DesktopPlatformContext } from '../../app/ShellOverlayRoot'
 import { classNames } from '../../ui/class-names'
 import { Button } from '../../ui/controls'
 import { Icon, type IconName } from '../../ui/Icon'
@@ -103,7 +104,8 @@ function ApprovalFile({ file, deleting }: { file: ChatApprovalFileItem; deleting
 
 export function ApprovalCard({ approval, providerName, providerLogo, busy, stopping, onOpenFolder, onStop, onDeny, onAllow }: ApprovalCardProps) {
   const [commandOpen, setCommandOpen] = useState(false)
-  const view = useMemo(() => describeApproval(approval), [approval])
+  const platform = useContext(DesktopPlatformContext)
+  const view = useMemo(() => describeApproval(approval, platform), [approval, platform])
   const { command, statement } = view
   const showCommand = command !== undefined && (view.commandForced || commandOpen)
   const incomplete = statement?.from === 'incomplete'

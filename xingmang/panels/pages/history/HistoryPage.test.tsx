@@ -28,6 +28,9 @@ describe('empty history', () => {
     const temporary = renderToStaticMarkup(<HistoryPage state={{ status: 'failed' }} actions={actions} />)
     expect(temporary).not.toContain('重新开始')
     expect(temporary).toContain('重新读取')
+    const signIn = renderToStaticMarkup(<HistoryPage state={{ status: 'failed', customerMessage: '请重新登录后查看记录' }} actions={actions} />)
+    expect(signIn).toContain('请重新登录后查看记录')
+    expect(signIn).not.toContain('重新开始')
   })
 
   it('says how to start and offers the button right there', () => {

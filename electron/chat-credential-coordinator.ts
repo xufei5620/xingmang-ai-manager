@@ -2,6 +2,7 @@ import { buildCliKeyName, ChatKeyDisabledError, isChatKeyName } from './new-api-
 import { chatKeyQuotaExhaustedMessage, findAccountKeyById, isKeyQuotaExhaustedMessage } from './account-key-quota'
 import { isCappedKeyUsedUp } from './connection-check'
 import { selectAiChatModelsForGroup } from './ai-chat-protocol'
+import { carryModelProbeFailure, modelProbeFailure } from './ai-request-quota'
 import { loadAccountGroupHints, type AccountGroupHints } from './managed-cli-groups'
 import type { RelayBackendClient } from './relay-backend'
 import type { StoredChatKey } from './chat-key-store'
@@ -33,7 +34,7 @@ export interface ResolvedChatCredential extends PreparedChatGroup {
 
 export interface ChatCredentialCoordinator {
   listGroups(): ReturnType<RelayBackendClient['listUsableGroups']>
-  prepareGroup(group: string): Promise<PreparedChatGroup>
+  prepareGroup(group: string, options?: { readonly readOnly: true }): Promise<PreparedChatGroup>
   resolveCredential(group: string): Promise<ResolvedChatCredential>
 }
 
@@ -75,14 +76,6 @@ function assertSameSession(
   if (current.userId !== expectedUserId || current.revision !== expectedRevision) throw new ChatAccountChangedError()
 }
 
-function isCredentialFailure(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error)
-  if (/(?:服务返回|返回)\s*401\b/i.test(message)) return true
-  const credential = '(?:API\\s*Key|key|token|密钥|令牌)'
-  const invalid = '(?:无效|失效|过期|不存在|已撤销|invalid|expired|revoked)'
-  return new RegExp(`${credential}.{0,24}${invalid}|${invalid}.{0,24}${credential}`, 'i').test(message)
-}
-
 // Match the four visible characters in the settings list. Never use a short
 // or malformed credential itself as the label when its tail is unavailable.
 export function chatKeyDisplayTail(key: string): string | undefined {
@@ -97,6 +90,12 @@ export class ChatKeyQuotaExhaustedError extends Error {
 }
 
 export const chatKeyStatusUnknownMessage = '未能查询该聊天密钥的当前额度，暂未更换新密钥。请稍后重试。'
+
+export class ChatGroupPreparationRequiredError extends Error {
+  constructor() {
+    super('当前账号需要先准备绘图密钥。请点「生成」读取模型，不会直接出图。')
+  }
+}
 
 const inFlightByService = new WeakMap<object, Map<string, Promise<ResolvedChatCredential>>>()
 
@@ -122,12 +121,13 @@ export function createChatCredentialCoordinator(options: {
   }
 
   async function listGroups(): ReturnType<RelayBackendClient['listUsableGroups']> {
-    authenticatedSession(accountService)
+    const { userId, revision } = authenticatedSession(accountService)
     const groups = await accountService.listUsableGroups()
+    assertSameSession(accountService, userId, revision)
     return groups.filter((entry) => requiredGroup(entry.name) === entry.name)
   }
 
-  async function resolveOperation(userId: number, revision: number, group: string): Promise<ResolvedChatCredential> {
+  async function resolveOperation(userId: number, revision: number, group: string, readOnly = false): Promise<ResolvedChatCredential> {
     assertSameSession(accountService, userId, revision)
     const [usableGroups, imageGroups] = await Promise.all([
       accountService.listUsableGroups(),
@@ -162,19 +162,29 @@ export function createChatCredentialCoordinator(options: {
           keyName: cached.keyName,
         }
       } catch (error) {
-        // 这把聊天 Key 自己设的上限用完了：换一把新的会悄悄绕过它，所以停在这里。
-        if (isKeyQuotaExhaustedMessage(error instanceof Error ? error.message : String(error))) {
-          throw new ChatKeyQuotaExhaustedError(chatKeyDisplayTail(cached.key))
-        }
-        const invalid = isCredentialFailure(error)
+        assertSameSession(accountService, userId, revision)
+        const backend = accountService.getActiveSiteId?.() === 'solov-api' ? 'sub2api' : 'new-api'
+        const failure = modelProbeFailure(error, backend, 'model-service')
+        if (failure && failure.kind !== 'keyInvalid' && failure.kind !== 'keyLimit') throw error
         const message = error instanceof Error ? error.message : String(error)
+        // 这把聊天 Key 自己设的上限用完了：换一把新的会悄悄绕过它，所以停在这里。
+        if (failure?.kind === 'keyLimit' || isKeyQuotaExhaustedMessage(message)) {
+          const limit = new ChatKeyQuotaExhaustedError(chatKeyDisplayTail(cached.key))
+          throw failure?.kind === 'keyLimit' ? carryModelProbeFailure(error, limit) : limit
+        }
+        const invalid = failure?.kind === 'keyInvalid'
+        if (readOnly && invalid) throw new ChatGroupPreparationRequiredError()
         // 403 也可能只是权限不够。只认账号里同一把的状态，不能靠报错原文决定停用或补签。
         if (!invalid && !/(?:服务返回|返回)\s*403\b|停用|禁用|disabled/i.test(message)) throw error
         // new-api 用到 0 之后回的 401 和 Key 被删一样，只能去密钥列表里认一下。
         // 列表查不了就分不清是用完还是被删：不能当成「没用完」去换新的（#475），
         // 保留本机这把，让用户稍后再试。
-        const record = await findAccountKeyById((query) => accountService.listKeys(query), cached.keyId)
-          .catch(() => {
+        const record = await findAccountKeyById((query) => {
+          assertSameSession(accountService, userId, revision)
+          return accountService.listKeys(query)
+        }, cached.keyId)
+          .catch((cause) => {
+            if (cause instanceof ChatAccountChangedError) throw cause
             if (!invalid) throw error
             throw new Error(chatKeyStatusUnknownMessage)
           })
@@ -182,6 +192,8 @@ export function createChatCredentialCoordinator(options: {
         if (record?.status === 2) throw new ChatKeyDisabledError()
         if (!invalid) throw error
         if (record && isCappedKeyUsedUp(record)) throw new ChatKeyQuotaExhaustedError(chatKeyDisplayTail(cached.key))
+        // 停用提示和账号列表冲突时保留原密钥。只有确实已删或已到期才继续补签。
+        if (failure.stopped && record && record.status !== 3) throw error
         // A revoked/expired server key must not poison the local cache. The
         // normal provision flow below reuses another usable key or creates a
         // replacement, and the new secret is encrypted back into the store.
@@ -190,6 +202,7 @@ export function createChatCredentialCoordinator(options: {
       }
     }
 
+    if (readOnly) throw new ChatGroupPreparationRequiredError()
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const expectedRevision = keyStore.captureRevision()
       const provisioned = await accountService.provisionCliKey({
@@ -265,9 +278,15 @@ export function createChatCredentialCoordinator(options: {
   // 就可能把它用光，连登录和余额一起报错。这里用登录态读分组的模型，密钥等客户在这个分组真发第一句话、
   // 出第一张图时由 resolveCredential 签，跟 0.2.21 一样只签用到的那几把。历史账号（Sub2API）没有这个
   // 接口，照旧靠分组的密钥列模型。
-  async function prepareGroup(groupInput: string): Promise<PreparedChatGroup> {
+  async function prepareGroup(groupInput: string, request?: { readonly readOnly: true }): Promise<PreparedChatGroup> {
     const group = requiredGroup(groupInput)
     if (typeof accountService.listGroupModels !== 'function') {
+      // 画布开页和重连只读，不能加入正在补签的那一份，也不能删掉失效缓存。
+      if (request?.readOnly) {
+        const { userId, revision } = authenticatedSession(accountService)
+        const { models } = await resolveOperation(userId, revision, group, true)
+        return { group, models, keyCreated: false }
+      }
       const { userId: _userId, apiKey: _apiKey, keyId: _keyId, keyName: _keyName, ...safe } = (
         await resolveCredential(group)
       )
