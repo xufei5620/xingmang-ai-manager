@@ -388,11 +388,16 @@ function classifyOutcome(succeeded: number, failed: number): TaskRollbackExecuti
 
 function summarizeCommands(task: StoredTask): TaskCommandChangeSummary {
   const untrackedDiffCount = task.changes.filter(({ operation }) => operation !== null).length
+  const interrupted = task.interruptedCommands ?? 0
+  const interruptionNotice = interrupted === 0 ? undefined : interrupted === 1
+    ? '软件中途关闭，这条命令的改动无法撤销'
+    : `软件中途关闭，有 ${interrupted} 条命令的改动无法撤销`
   const notices = [
+    ...interruptionNotice ? [interruptionNotice] : [],
     ...untrackedDiffCount > 0 ? [TASK_ROLLBACK_COMMAND_UNTRACKED_NOTICE] : [],
-    ...task.uncheckedCommands > 0 ? [uncheckedCommandNotice] : [],
+    ...task.uncheckedCommands > interrupted + (task.runningCommands ?? 0) ? [uncheckedCommandNotice] : [],
   ]
-  return { ranCommands: task.commandCount > 0, commandCount: task.commandCount, untrackedDiffCount, notice: notices.join('；') || null }
+  return { ranCommands: task.commandCount > 0, commandCount: task.commandCount, untrackedDiffCount, interruptionNotice, notice: notices.join('；') || null }
 }
 
 function summarizeProgress(task: StoredTask): TaskInterruptionProgress {
@@ -647,6 +652,11 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     for (const rollback of task.rollbacks) rollback.rewritten ??= inferRewrite(task, rollback)
     if (task.status === 'running') {
       if (task.uncheckedCommands > 0) await invalidateUnchecked(task, tasks)
+      // 扫描超限也会留下未核对的记录。只有来不及收尾的命令会在重开时失去原件。
+      if (task.runningCommands) {
+        task.interruptedCommands = (task.interruptedCommands ?? 0) + task.runningCommands
+        task.runningCommands = 0
+      }
       await store.dropUnreferencedCopies(task).catch(() => undefined)
       task.status = 'interrupted'
       task.interruptionReason = 'app-crash-or-power-loss'
@@ -1280,6 +1290,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     const after = folder && before.complete ? await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS).catch(() => null) : null
     if (!folder || !after?.complete) {
       await invalidateUnchecked(task, await tasksOf(task.owner))
+      await save(task)
       await announce(task)
       return { complete: false, changed: [], contested: [] }
     }
@@ -1538,13 +1549,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     },
 
     beginCommand: async (taskId, by) => {
-      const task = await enqueue(async () => {
-        const found = await requireTask(taskId)
-        found.commandCount += 1
-        found.uncheckedCommands += 1
-        await save(found)
-        return found
-      })
+      const task = await enqueue(() => requireTask(taskId))
       const folder = reopenProjectFolder(task.folder)
       const fresh = justKept.get(keyOf(task))
       const startedAt = Date.now()
@@ -1555,6 +1560,10 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         // 等着的时候别的命令又留过一份，这一份可能已经收走了。
         const originals = recent && justKept.get(keyOf(task)) === recent ? recent.originals : await keepOriginals(task, folder, before, startedAt)
         justKept.delete(keyOf(task))
+        // 扫描、留原件期间还没有放行命令。临放行才记下，写不成就不交给工具。
+        const started = { ...task, commandCount: task.commandCount + 1, uncheckedCommands: task.uncheckedCommands + 1, runningCommands: (task.runningCommands ?? 0) + 1 }
+        await save(started)
+        Object.assign(task, started)
         const group = runningGroup(task) ?? { before, originals, at: commandClock += 1, earlierChanges: new Set(task.changes.map(({ changeId }) => changeId)), settled: new Map() }
         commands.set(commandRunId, { task, before, originals, group, by: by ?? { providerId: task.providerId, providerName: task.providerName } })
       })
@@ -1565,6 +1574,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       const command = commands.get(commandRunId)
       if (!command) throw new Error('没有找到这次命令')
       commands.delete(commandRunId)
+      command.task.runningCommands = (command.task.runningCommands ?? 1) - 1
       try {
         return await checkCommand(command)
       } finally {

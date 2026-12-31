@@ -130,6 +130,8 @@ export interface TaskCommandChangeSummary {
   readonly ranCommands: boolean
   readonly commandCount: number
   readonly untrackedDiffCount: number
+  /** 只提示软件中途关闭的命令，分工结果页不混入其他扫描提示。 */
+  readonly interruptionNotice?: string
   readonly notice: string | null
 }
 

@@ -1640,6 +1640,56 @@ describe('commands', () => {
     expect(await fileOf(service, 'a.txt')).toMatchObject({ canRollback: true })
   })
 
+  it('keeps the interrupted command warning after resuming and finishing other work', async () => {
+    write('a.txt', 'before')
+    const service = create()
+    await begin(service)
+    await service.recorder.beginCommand(taskId)
+    write('a.txt', 'partial')
+    const reopened = create()
+    const notice = '软件中途关闭，这条命令的改动无法撤销'
+    const stopped = unwrap(await reopened.domain.getTaskSnapshot({ taskId }))
+    expect(stopped.commandSummary).toMatchObject({ interruptionNotice: notice, notice })
+    expect(stopped.files).toHaveLength(0)
+    expect(await reopened.recorder.resumeTask(taskId)).toBe(true)
+    const run = await reopened.recorder.beginCommand(taskId)
+    write('b.txt', 'later')
+    await reopened.recorder.finishCommand(run)
+    await reopened.recorder.finishTask(taskId, 'completed')
+    const finished = create()
+    expect(unwrap(await finished.domain.getTaskSnapshot({ taskId })).commandSummary.interruptionNotice).toBe(notice)
+    await rollBack(finished)
+    expect(read('a.txt')).toBe('partial')
+    expect(read('b.txt')).toBeNull()
+  })
+
+  it('counts only interrupted commands when overlapping runs finish out of order', async () => {
+    const service = create()
+    await begin(service)
+    await service.recorder.beginCommand(taskId)
+    const second = await service.recorder.beginCommand(taskId)
+    await service.recorder.beginCommand(taskId)
+    await service.recorder.finishCommand(second)
+    const reopened = create()
+    const notice = '软件中途关闭，有 2 条命令的改动无法撤销'
+    expect(unwrap(await reopened.domain.getTaskSnapshot({ taskId })).commandSummary.interruptionNotice).toBe(notice)
+    expect(unwrap(await create().domain.getTaskSnapshot({ taskId })).commandSummary.interruptionNotice).toBe(notice)
+  })
+
+  it.each([true, false])('does not flag an interrupted command when the run ended before a restart (full scan: %s)', async (full) => {
+    write('a.txt', 'before')
+    write('b.txt', 'before')
+    const service = create({ scanLimits: { maxEntries: full ? 10 : 1, maxDurationMs: 60_000 } })
+    await begin(service)
+    const run = await service.recorder.beginCommand(taskId)
+    write('a.txt', 'after')
+    expect((await service.recorder.finishCommand(run)).complete).toBe(full)
+    const snapshot = unwrap(await create().domain.getTaskSnapshot({ taskId }))
+    expect(snapshot.interruptionProgress.interruptionReason).toBe('app-crash-or-power-loss')
+    expect(snapshot.commandSummary.interruptionNotice).toBeUndefined()
+    expect(snapshot.commandSummary.notice).toBe(full ? null : '文件太多，没有逐个核对')
+  })
+
   it('clears what an interrupted command left behind', async () => {
     write('a.txt', 'x')
     write('b.txt', 'x')

@@ -111,6 +111,9 @@ export interface StoredTask {
   commandCount: number
   /** 没看完或者没来得及看的命令有几条。 */
   uncheckedCommands: number
+  /** 未核对的命令中，仍在执行的和上次没来得及收尾的分开记。旧记录无法区分。 */
+  runningCommands?: number
+  interruptedCommands?: number
   changes: StoredChange[]
   external: TaskNonRollbackableExternalItem[]
   rollbacks: StoredRollback[]
@@ -224,6 +227,8 @@ export function isStoredTask(value: unknown): value is StoredTask {
     && isText(value.status) && ['running', 'completed', 'interrupted', 'failed'].includes(value.status) && isNullableText(value.interruptionReason)
     && isCount(value.completedSteps) && isNullOr(value.totalSteps, isCount) && isNullOr(value.plannedFileCount, isCount)
     && isCount(value.commandCount) && isCount(value.uncheckedCommands)
+    && (value.runningCommands === undefined || isCount(value.runningCommands))
+    && (value.interruptedCommands === undefined || isCount(value.interruptedCommands))
     && isEvery(value.changes, isChange) && isEvery(value.external, isRecord) && isEvery(value.rollbacks, isRollback) && isEvery(value.reviews, isRecord)
     && isText(value.updatedAt) && Number.isFinite(Date.parse(value.updatedAt))
 }
