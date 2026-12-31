@@ -142,7 +142,9 @@ function CustomBody({ bot, now, actions }: BotDetailProps) {
   const working = state === 'running' || state === 'queued'
   const skipped = state === 'running' && history[0]?.outcome === 'skipped-still-running'
   const stopped = state === 'stopped' && question !== null
-  const [draftId] = useQuestionDraftKeys('bot', companionId, question && !stopped ? [[question.conversationId, question.turnId, question.requestId]] : [])
+  // 排队和运行时主程序暂时隐藏问题，写入失败还会回到原题。提交成功由题卡自己清稿。
+  const questionOwner = working && !question ? undefined : companionId
+  const [draftId] = useQuestionDraftKeys('bot', questionOwner, question && !stopped ? [[question.conversationId, question.turnId, question.requestId]] : [])
   const older = describeOlderResult(bot, now)
   const stuck = bot.stopReason !== null && bot.stopReason !== 'customer'
   return (

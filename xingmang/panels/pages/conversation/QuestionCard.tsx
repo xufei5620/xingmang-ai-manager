@@ -83,9 +83,11 @@ export function QuestionCard({ draftId, questions, providerName, owner, mode = '
 
   function abandon() {
     window.clearTimeout(advance.current)
-    discard()
-    if (mode === 'late') onCancel?.()
-    else onStop()
+    // 停止可能失败，等待答清单确认原题消失再清稿。只有取消补答是本地直接放弃。
+    if (mode === 'late') {
+      discard()
+      onCancel?.()
+    } else onStop()
   }
 
   function choose(option: number) {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 
 // 两段对话故意给出相同的题号、请求号、轮次和题目，只有对话编号不同。
 function installQuestionHost() {
-  if (location.search !== '?question-drafts') return
+  if (location.search !== '?question-drafts' || window.questionWrites) return
   const ok = (data) => ({ ok: true, data })
   const sample = import('/xingmang/panels/host/fake-bridge.ts')
   const quiet = () => () => undefined
@@ -23,9 +23,14 @@ function installQuestionHost() {
     },
   })))
   window.questionWrites = []
+  window.questionActivity = []
+  window.questionStops = []
   window.xingmangUi = {
     account: service({ getSession: async () => ok((await sample).createFakeSession()) }),
-    window: service({ getState: async () => ok((await sample).fakeWindowState) }),
+    window: service({
+      getState: async () => ok((await sample).fakeWindowState),
+      reportReady: async ({ busy }) => { window.questionActivity.push(busy); return ok({ recorded: true }) },
+    }),
     billing: service({}), recovery: service({}),
     chat: service({
       async listProviders() {
@@ -35,6 +40,13 @@ function installQuestionHost() {
       listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [] }),
       listConversations: async () => ok({ items: await details, nextCursor: null }),
       getConversation: async ({ conversationId }) => ok(structuredClone((await details).find(item => item.conversationId === conversationId))),
+      async stopTurn({ conversationId }) {
+        window.questionStops.push(conversationId)
+        if (window.questionStops.length === 1) return { ok: false, error: { code: 'OPERATION_FAILED', customerMessage: '停止失败' } }
+        const detail = (await details).find(item => item.conversationId === conversationId)
+        Object.assign(detail, { runState: 'idle', activeTurnId: null, hasPendingRequest: false, pendingRequest: null })
+        return ok({ stopped: true })
+      },
       saveDraft: async (draft) => { window.questionWrites.push(draft); return ok({ kept: true }) },
       respondInteractiveRequest: async (answer) => { window.questionWrites.push(answer); return ok(null) },
     }),
@@ -46,14 +58,40 @@ export default function register({ check, open, visit }) {
   const openQuestion = (scenario) => open(scenario, '.question')
   const focused = (locator) => locator.evaluate((element) => element === document.activeElement)
 
-  check('question drafts follow the conversation and current step without retaining private answers', async (page) => {
+  async function openDrafts(page) {
     await page.addInitScript(installQuestionHost)
     await visit(page, '/xingmang/panels/host/index.html?question-drafts', '.composer-model-bar .model')
-    async function select(title) {
+    return async function select(title) {
       await page.locator('.xm-sidebar').getByRole('button', { name: '历史对话' }).click()
       await page.locator('.history-open').filter({ hasText: title }).click()
       await page.locator('.question').waitFor()
     }
+  }
+
+  check('question drafts remain busy across a failed stop and clear only after a confirmed stop', async (page) => {
+    const select = await openDrafts(page)
+    const input = page.locator('.question input')
+    const stop = page.locator('.question').getByRole('button', { name: '停止', exact: true })
+    await select('甲的通知')
+    await input.fill('另附一份清单')
+    await page.waitForFunction(() => window.questionActivity.at(-1) === true)
+    await stop.click()
+    await page.getByText('停止失败').waitFor()
+    await select('乙的通知')
+    assert.equal(await input.inputValue(), '')
+    await select('甲的通知')
+    assert.equal(await input.inputValue(), '另附一份清单')
+    assert.deepEqual(await page.evaluate(() => window.questionActivity), [false, true])
+    await stop.click()
+    await page.locator('.question').waitFor({ state: 'detached' })
+    await page.waitForFunction(() => window.questionActivity.at(-1) === false)
+    assert.deepEqual(await page.evaluate(() => window.questionActivity), [false, true, false])
+    assert.deepEqual(await page.evaluate(() => window.questionStops), ['甲', '甲'])
+    assert.deepEqual(await page.evaluate(() => window.questionWrites), [])
+  })
+
+  check('question drafts follow the conversation and current step without retaining private answers', async (page) => {
+    const select = await openDrafts(page)
     const step = (index) => page.locator('.question-steps button').nth(index)
     const option = page.getByRole('checkbox', { name: /图片/ })
     const input = page.locator('.question input')

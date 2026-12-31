@@ -127,6 +127,15 @@ function installSetupHost() {
     tryDraft: record('tryDraft', () => ok(null)),
     enableDraft: record('enableDraft', () => ok(null)),
     answerQuestion: record('answerQuestion', async () => {
+      if (window.failBotAnswerAfterRunning) {
+        window.failBotAnswerAfterRunning = false
+        bot = (await import('/xingmang/panels/fixtures/bots.ts')).salesRunningBot
+        for (const listener of listeners) listener({ type: 'companion-changed', sessionRevision: 1, detail: bot })
+        // 等界面真的卸下问题卡，再模拟写入失败回到原题，避免两次推送被一起渲染。
+        await new Promise((resolve) => { window.failBotAnswerSave = resolve })
+        window.repeatBotQuestion()
+        return { ok: false, error: { code: 'OPERATION_FAILED', customerMessage: '回答保存失败', retryable: true } }
+      }
       if (window.rejectBotAnswer) {
         window.rejectBotAnswer = false
         return { ok: false, error: { code: 'OPERATION_FAILED', customerMessage: '回答没有送达', retryable: true } }
@@ -1080,6 +1089,37 @@ export default function register({ check, open, visit }) {
     assert.equal(await answer.inputValue(), '')
     assert.deepEqual((await calls(page)).map(([method]) => method), ['answerQuestion', 'answerQuestion', 'stopRun'])
     assert.deepEqual(await page.evaluate(() => window.botActivity.map(({ busy }) => busy)), [false, true, false, true, false])
+  })
+
+  check('bot question drafts survive a failed save after the bot briefly starts running', async (page) => {
+    await enter(page, 'asking')
+    const sales = page.locator('.bots-entry').getByText('销售对账')
+    const answer = page.locator('.bots-question input')
+    const remember = page.getByRole('switch', { name: '以后按此处理' })
+    const note = page.locator('.bots-question-note textarea')
+    async function assertDraft() {
+      assert.equal(await answer.inputValue(), '月底核对后再计入')
+      assert.equal(await remember.getAttribute('aria-checked'), 'true')
+      assert.equal(await note.inputValue(), '按月末清单核对')
+    }
+    await sales.click()
+    await answer.fill('月底核对后再计入')
+    await remember.click()
+    await note.fill('按月末清单核对')
+    await page.evaluate(() => { window.failBotAnswerAfterRunning = true })
+    await button(page, '提交').click()
+    await page.locator('.bots-working').waitFor()
+    await answer.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.failBotAnswerSave())
+    await page.getByText('回答保存失败').waitFor()
+    await assertDraft()
+    await button(page, '返回首页').click()
+    await answer.waitFor({ state: 'detached' })
+    await page.locator('.xm-sidebar').getByRole('button', { name: /^Bot/ }).click()
+    await sales.click()
+    await assertDraft()
+    assert.deepEqual(await page.evaluate(() => window.botActivity.map(({ busy }) => busy)), [false, true])
+    assert.deepEqual((await calls(page)).map(([method]) => method), ['answerQuestion'])
   })
 
   check('the bot host receives the selected answer for the right question exactly once', async (page) => {
