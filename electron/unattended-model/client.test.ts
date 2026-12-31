@@ -38,6 +38,20 @@ describe('unattended model client', () => {
     for (const key of ['tools', 'functions', 'tool_choice', 'web_search_options']) expect(body).not.toHaveProperty(key)
   })
 
+  // The relay fills in 8,192 for Claude when nothing is written, thinking included: a paid answer then breaks off unread.
+  it.each([
+    ['claude', undefined, 16_000],
+    ['claude', 23_000, 23_000],
+    ['claude', 90_000, 32_000],
+    ['deepseek', 23_000, undefined],
+    ['gpt', 23_000, undefined],
+  ] as const)('gives %s room for an answer of %s tokens', async (family, answerTokens, expected) => {
+    const { client, fetch } = setup(async () => sse('好'))
+    await client.complete(request({ family, answerTokens }))
+    const body = JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))
+    expect(body.max_tokens).toBe(expected)
+  })
+
   it('lists families without asking a model anything', async () => {
     const { client, fetch, listGroups } = setup(async () => sse(''))
     const options = await client.listOptions()

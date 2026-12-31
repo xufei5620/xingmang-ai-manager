@@ -10,7 +10,7 @@ import {
   type MailProviderId, type MailRef, type MailReminder, type MailReplyDraft, type MailReport, type MailRunPhase, type MailSettings, type MailSettingsChange, type MailTranslation,
 } from '../ui-bridge/core/mail-contract'
 import { MailConnectionError, type OpenMailSocket } from './imap-session'
-import { buildDigestMessages, buildDraftMessages, buildTranslationMessages, readDigestAnswer, readDraftAnswer, readModelFailure, readTranslationAnswer, type MailModelClient, type MailModelFailure } from './mail-ai'
+import { buildDigestMessages, buildDraftMessages, buildTranslationMessages, estimateDigestAnswerTokens, readDigestAnswer, readDraftAnswer, readModelFailure, readTranslationAnswer, type MailModelClient, type MailModelFailure } from './mail-ai'
 import { collectFrequentSenders, collectMailbox, countSenders, createMailboxId, createRunBudget, InterruptedCollection, openMailbox, readSenderCount, resolveMissedSince, resolveWindowStart, screenMail } from './mail-collect'
 import { formatDay, localDay, parseDayText } from './mail-dates'
 import { applyEdit, CLOCK_MARGIN_MS, disconnectHistory, emptyMailHistory, importHistory, mergeRecoveredHistory, recordHandover, rememberEdit, REPORT_DAYS, restoreHistory, trimHistory } from './mail-history'
@@ -1106,7 +1106,7 @@ export function createMailService(options: MailServiceOptions): MailService {
         if (family === null) throw Object.assign(new Error(), { kind: 'not-sent', reason: 'unavailable' })
         const signal = combineSignals(session, mailboxIds, [run.controller.signal])
         const reply = await model.complete({
-          family, messages: buildDigestMessages(mails, randomUUID().replaceAll('-', '')), signal,
+          family, messages: buildDigestMessages(mails, randomUUID().replaceAll('-', '')), signal, answerTokens: estimateDigestAnswerTokens(mails.length),
           onHandedOver: () => change(session, async () => {
             requireActive(session)
             signal.throwIfAborted()

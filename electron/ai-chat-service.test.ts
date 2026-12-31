@@ -14,12 +14,12 @@ import { relayQuotaFailureMessages } from './relay-quota-failure'
 const encoder = new TextEncoder()
 type TestFetch = (input: string | URL, init?: RequestInit) => Promise<Response>
 
-function credentialCoordinator(apiKey = 'sk-super-secret-never-emit') {
+function credentialCoordinator(apiKey = 'sk-super-secret-never-emit', models = ['gpt-5.4']) {
   return {
     resolveCredential: vi.fn(async (group: string) => ({
       userId: 7,
       group,
-      models: ['gpt-5.4'],
+      models,
       keyCreated: false,
       apiKey,
       keyId: 3,
@@ -799,6 +799,24 @@ describe('AI chat streaming service', () => {
     expect(text).toContain('shots')
     expect(emit).not.toHaveBeenCalled()
     expect(fetchImpl.mock.calls[0][1]?.credentials).toBe('omit')
+    service.dispose()
+  })
+
+  // Claude (Opus 4.7, Sonnet 5 on) and GPT (5 on) answer HTTP 400 to a temperature nobody asked for, and the
+  // relay caps a Claude answer at 8,192 tokens, thinking included, unless the request names its own limit.
+  it.each([
+    ['claude-sonnet-5', undefined, undefined, 16_000],
+    ['claude-opus-5-5', undefined, undefined, 16_000],
+    ['claude-3-5-haiku', undefined, undefined, undefined],
+    ['gpt-6.1-sol', undefined, undefined, undefined],
+    ['deepseek-flash', undefined, 0, undefined],
+    ['claude-sonnet-5', 0.5, 0.5, 16_000],
+  ])('sends %s only the settings it takes (customer temperature %s)', async (model, chosen, temperature, maxTokens) => {
+    const fetchImpl = vi.fn<TestFetch>(async () => sseResponse([encoder.encode('data: {"choices":[{"delta":{"content":"好"}}]}\n\ndata: [DONE]\n\n')]))
+    const service = createAiChatService({ credentialCoordinator: credentialCoordinator(undefined, [model]), fetchImpl, emit: vi.fn() })
+    await service.completeOnce({ group: 'any', model, messages: [{ role: 'user', content: 'hi' }], ...(chosen === undefined ? {} : { parameters: { temperature: chosen } }) })
+    const body = JSON.parse(String(fetchImpl.mock.calls[0][1]?.body))
+    expect([body.temperature, body.max_tokens]).toEqual([temperature, maxTokens])
     service.dispose()
   })
 

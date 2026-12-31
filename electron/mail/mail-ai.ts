@@ -13,6 +13,8 @@ export interface MailModelClient {
     readonly family: MailAiFamily
     readonly messages: readonly AiChatMessage[]
     readonly signal: AbortSignal
+    /** 回答估计要写多长（含思考）。 */
+    readonly answerTokens?: number
     onHandedOver(): Promise<void>
   }): Promise<string>
 }
@@ -62,6 +64,11 @@ export function countMailsWithinLimit(mails: readonly MailForAi[]): number {
     if (characters > MAX_DIGEST_TEXT || written > MAX_DIGEST_LENGTH) return index
   }
   return mails.length
+}
+
+/** 一封信的结论连同格式大约 300 个 token，再给思考留一段。 */
+export function estimateDigestAnswerTokens(mailCount: number): number {
+  return 8_000 + mailCount * 300
 }
 
 /** 每次请求换一个随机编号，信里猜不到，没法假装自己已经结束、后面是新的要求。 */

@@ -1,6 +1,6 @@
 import type { AiChatMessage } from '../ai-chat-protocol'
 import { AiAnswerCutOffError } from '../ai-answer-cut-off'
-import { AiChatOnceError, type AiChatService } from '../ai-chat-service'
+import { AiChatOnceError, usualClaudeAnswerTokens, type AiChatService } from '../ai-chat-service'
 import { ChatKeyQuotaExhaustedError } from '../chat-credential-coordinator'
 import type { AccountGroupHints } from '../managed-cli-groups'
 import { relayQuotaFailureMessages } from '../relay-quota-failure'
@@ -41,6 +41,8 @@ export interface UnattendedModelRequest {
   readonly family: ModelFamily
   readonly messages: readonly AiChatMessage[]
   readonly signal: AbortSignal
+  /** 回答估计要写多长（含思考）。只有 Claude 平时的上限不够写时才用得上。 */
+  readonly answerTokens?: number
   /** 请求真正发出去之前等它做完，抛错就不发。在这里把「已交出」和用的型号、分组写进硬盘。 */
   onHandedOver(target: ModelTarget): Promise<void>
 }
@@ -75,6 +77,9 @@ export interface UnattendedModelClientOptions {
 
 /** 没人看着的请求自己的字数上限。不能比聊天那一层大，client.test.ts 钉住。 */
 export const unattendedModelLimits = { messages: 100, messageLength: 40_000, totalLength: 120_000 } as const
+
+/** 上限写得越高，账号站先占住的余额越多，不能一律往大了写。 */
+const maximumClaudeAnswerTokens = 32_000
 
 const unreadReason = '暂时没读到，请重试'
 const firstCharacterTimeoutMs = 180_000
@@ -174,7 +179,7 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
     })
   }
 
-  async function complete({ family, messages, signal, onHandedOver }: UnattendedModelRequest): Promise<string> {
+  async function complete({ family, messages, signal, answerTokens = 0, onHandedOver }: UnattendedModelRequest): Promise<string> {
     const account = requireAccount()
     assertActive(account, signal)
     if (messages.length > unattendedModelLimits.messages || messages.some(({ content }) => content.length > unattendedModelLimits.messageLength)
@@ -201,6 +206,7 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
         group: target.group,
         model: target.model,
         messages,
+        ...(family === 'claude' && answerTokens > usualClaudeAnswerTokens ? { parameters: { maxTokens: Math.min(answerTokens, maximumClaudeAnswerTokens) } } : {}),
         signal,
         connectionTimeoutMs: firstCharacterTimeoutMs,
         async beforeSend() {

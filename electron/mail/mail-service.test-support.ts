@@ -17,6 +17,7 @@ export interface FakeModelCall {
   readonly messages: readonly AiChatMessage[]
   /** 发出去的每一段邮件内容。 */
   readonly mails: readonly Record<string, unknown>[]
+  readonly answerTokens?: number
 }
 
 export type FakeAnswer = string | { readonly kind: 'not-sent' | 'rejected' | 'unknown'; readonly reason: string } | 'hang'
@@ -62,11 +63,11 @@ export function createFakeModel(): FakeModel {
       model.listCount += 1
       return Promise.resolve(model.options)
     },
-    async complete({ family, messages, signal, onHandedOver }) {
+    async complete({ family, messages, signal, answerTokens, onHandedOver }) {
       if (signal.aborted) throw Object.assign(new Error('canceled'), { kind: 'not-sent', reason: 'canceled' })
       await model.beforeHandOver?.()
       await onHandedOver()
-      const call: FakeModelCall = { kind: readKind(messages), family, messages, mails: readMails(messages) }
+      const call: FakeModelCall = { kind: readKind(messages), family, messages, mails: readMails(messages), answerTokens }
       model.calls.push(call)
       const answer = await model.answer(call)
       if (answer === 'hang') {

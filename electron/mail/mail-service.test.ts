@@ -366,6 +366,8 @@ describe('a normal day', () => {
     expect(bench.model.calls).toHaveLength(1)
     const [call] = bench.model.calls
     expect(call!.mails.map((mail) => Object.keys(mail))).toEqual([['mailId', 'subject', 'text', 'truncated'], ['mailId', 'subject', 'text', 'truncated']])
+    // 每封都要写一条结论，信多的一天要留够写完的长度。
+    expect(call!.answerTokens).toBe(8_600)
     const sent = JSON.stringify(call!.messages)
     for (const secret of ['chen@example.test', '陈越', 'lin@qq.com', credential, '2026-12-23', ...report.items.map(({ mailId }) => mailId)]) expect(sent).not.toContain(secret)
     expect(bench.servers.qq.forbidden).toEqual([])
