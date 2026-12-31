@@ -207,6 +207,20 @@ describe('recoverOffscreenWindow', () => {
     expect(preferredWindowBounds(main.window, main.bounds())).toEqual(bounds)
   })
 
+  it('preserves a spanning window on reveal and restores it after reconnecting the left display', () => {
+    const bounds = { x: -624, y: 30, width: 2000, height: 640 }
+    const main = fakeWindow({ bounds })
+    const left = { id: 2, workArea: { x: -1920, y: -312, width: 1920, height: 1040 } }
+    const both = fakeScreen([left, ...full.getAllDisplays()])
+    const layout = () => ({ ...controls, zoom: calculateUiZoom(main.bounds().width) })
+    expect(recoverOffscreenWindow(main.window, both, layout())).toBeNull()
+    expect(recoverOffscreenWindow(main.window, full, layout())).toEqual({ ...bounds, x: 0, width: 1366 })
+    expect(preferredWindowBounds(main.window, main.bounds())).toEqual(bounds)
+    expect(recoverOffscreenWindow(main.window, both, layout())).toEqual(bounds)
+    expect(recoverOffscreenWindow(main.window, both, layout())).toBeNull()
+    expect(main.window.setBounds).toHaveBeenCalledTimes(2)
+  })
+
   it('lowers the main window minimum before fitting the remaining small work area', () => {
     const display = { id: 5, workArea: { x: -800, y: 20, width: 800, height: 480 } }
     const main = fakeWindow({ bounds: { x: -600, y: 40, width: 1152, height: 640 } })

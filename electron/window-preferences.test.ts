@@ -232,6 +232,35 @@ describe('main window controls', () => {
     expect(resolveRecoveredWindowBounds(clipped, clipped, [rightScreen], 1, windows)).toEqual({ ...bounds, x: 86 })
   })
 
+  it.each(['90', 'auto', '110', '125'] as const)('keeps a spanning window with only its right padding clipped at %s on restart', (scale) => {
+    const bounds = { x: -624, y: 30, width: 2000, height: 640 }
+    const controls = { ...windows, zoom: calculateUiZoom(bounds.width, scale) }
+    const edge = { ...bounds, x: 1366 - bounds.width + Math.floor(10 * controls.zoom) }
+    const clipped = { ...edge, x: edge.x + 1 }
+    for (const displays of [[leftScreen, rightScreen], [rightScreen, leftScreen]]) {
+      for (const visible of [bounds, edge]) {
+        expect(resolveWindowPlacement(state({ bounds: visible }), displays, 1, controls).bounds).toEqual(visible)
+      }
+      expect(resolveWindowPlacement(state({ bounds: clipped }), displays, 1, controls).bounds).toEqual({
+        ...bounds, x: 0, width: 1366,
+      })
+    }
+  })
+
+  it('still fits an overwide window when a second display adds no usable width or leaves a gap', () => {
+    const above = { id: 3, workArea: { ...rightScreen.workArea, y: -728 } }
+    const separated = { ...leftScreen, workArea: { ...leftScreen.workArea, x: -1940 } }
+    const bounds = { x: -624, y: 30, width: 2000, height: 640 }
+    for (const [other, saved] of [
+      [separated, bounds],
+      [above, { ...bounds, x: 0, y: -10, width: 1376 }],
+    ] as const) {
+      expect(resolveWindowPlacement(state({ bounds: saved }), [other, rightScreen], 1, windows).bounds).toEqual({
+        x: 0, y: Math.max(0, saved.y), width: 1366, height: 640,
+      })
+    }
+  })
+
   it.each([
     { bounds: { x: -650, y: -28, width: 1280, height: 680 }, displays: [leftScreen, rightScreen], fittedX: -1280 },
     { bounds: { x: 108, y: 20, width: 1280, height: 680 }, displays: [rightScreen], fittedX: 86 },

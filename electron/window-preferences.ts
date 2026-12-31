@@ -243,6 +243,8 @@ function isCoveredByWorkAreas(bounds: WindowBounds, areas: readonly WindowBounds
   return true
 }
 
+const CLOSE_BUTTON_RIGHT_INSET = 10
+
 function windowControlsVisible(bounds: WindowBounds, displays: readonly WindowDisplay[], controls: WindowControlLayout): boolean {
   const { platform, customWindowButtons, zoom } = controls
   const right = bounds.x + bounds.width
@@ -275,7 +277,7 @@ function windowControlsVisible(bounds: WindowBounds, displays: readonly WindowDi
       // Windows 改系统缩放后，中心还在屏内也可能只剩半个关闭键。外沿不能借用屏间的换算容差。
       const x = right - (52 + inset) * zoom
       const top = bounds.y + (17 + inset) * zoom
-      return [x, right - (10 + inset) * zoom].every((edge) => reachable(edge, top) && reachable(edge, top + 34 * zoom))
+      return [x, right - (CLOSE_BUTTON_RIGHT_INSET + inset) * zoom].every((edge) => reachable(edge, top) && reachable(edge, top + 34 * zoom))
         && isCoveredByWorkAreas({ x, y: top, width: 42 * zoom, height: 34 * zoom }, areas)
     })
   }
@@ -301,9 +303,11 @@ export function fitMainWindowBounds(
   const areas = occupied.map((candidate) => candidate.workArea)
   if (occupied.length > 1 && isCoveredByWorkAreas(bounds, areas)) return bounds
   const area = display.workArea
-  // 多屏拼起来放得下的宽窗口仍只处理高度，不能因为某一屏较窄就把它整个挪回去。
+  // 关闭键已整块核过。只有相邻屏确实补了宽度，才允许它右边的空白越界。
+  const spans = areas.some(({ x, width }) => x < area.x || x + width > area.x + area.width)
+  const padding = controls.customWindowButtons ? CLOSE_BUTTON_RIGHT_INSET * controls.zoom : 0
   const tooWide = controls.platform === 'win32' && bounds.width > area.width
-    && (areas.length === 1 || !isCoveredByWorkAreas(bounds, areas.map(({ x, width }) => ({ ...bounds, x, width }))))
+    && (!spans || !isCoveredByWorkAreas({ ...bounds, width: bounds.width - padding }, areas.map(({ x, width }) => ({ ...bounds, x, width }))))
   if (tooWide || (closing && !closePromptVisible(bounds, areas, controls.zoom))) {
     return positionInWorkArea(area, Math.min(bounds.width, area.width), Math.min(bounds.height, area.height), bounds)
   }
