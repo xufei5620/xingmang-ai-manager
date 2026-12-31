@@ -885,7 +885,7 @@ jobs:
   # The vitest half of `npm test`, which macos-test used to run in front of
   # everything else it does. On the four green runs of 2026-12-26 it took 17 to
   # 18 of that job's ~31 minutes, and that job was the pipeline's wall clock.
-  # Dealt to eight runners by scripts/vitest-shards.mjs like the Windows eighths,
+  # Dealt to twelve runners by scripts/vitest-shards.mjs like the Windows shards,
   # it needs nothing that is built first, so it starts right after `changes`
   # while macos-test waits for the Orca bundle. The shards are a partition of
   # the very files the whole command runs; ci-workflow-config.test.cjs pins
@@ -894,42 +894,55 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: macos-15
-    # Twice this was cut off at 30 minutes with every step green: with two
+    # This was cut off at 30 minutes with every step green: with two
     # shards (#2740), and with three once a browser share had grown from 4
     # minutes to 6.5 (#2757: 10.5 to 12.5 for a third of vitest, 19.5 for its
     # three shares), and with five (#2758: 8 for a fifth, 21 for three of
-    # fourteen shares). An eighth and two of sixteen shares take about 18. Add
-    # a runner before it gets close again; GitHub starts five macOS jobs of
-    # ours at a time.
+    # fourteen shares), and with eight on a slow machine (#2779: 7 for an
+    # eighth, 22 for three of twenty-four shares; a second one took 29). A
+    # twelfth and two of the twenty-four take about 15. Add a runner before it
+    # gets close again; GitHub starts five macOS jobs of ours at a time.
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - shard: 1
-            command: npm run test:vitest -- --shard=1/8
-            browser: npm run test:browser:1 && npm run test:browser:2 && npm run test:browser:17
+            command: npm run test:vitest -- --shard=1/12
+            browser: npm run test:browser:1 && npm run test:browser:2
           - shard: 2
-            command: npm run test:vitest -- --shard=2/8
-            browser: npm run test:browser:3 && npm run test:browser:4 && npm run test:browser:18
+            command: npm run test:vitest -- --shard=2/12
+            browser: npm run test:browser:3 && npm run test:browser:4
           - shard: 3
-            command: npm run test:vitest -- --shard=3/8
-            browser: npm run test:browser:5 && npm run test:browser:6 && npm run test:browser:19
+            command: npm run test:vitest -- --shard=3/12
+            browser: npm run test:browser:5 && npm run test:browser:6
           - shard: 4
-            command: npm run test:vitest -- --shard=4/8
-            browser: npm run test:browser:7 && npm run test:browser:8 && npm run test:browser:20
+            command: npm run test:vitest -- --shard=4/12
+            browser: npm run test:browser:7 && npm run test:browser:8
           - shard: 5
-            command: npm run test:vitest -- --shard=5/8
-            browser: npm run test:browser:9 && npm run test:browser:10 && npm run test:browser:21
+            command: npm run test:vitest -- --shard=5/12
+            browser: npm run test:browser:9 && npm run test:browser:10
           - shard: 6
-            command: npm run test:vitest -- --shard=6/8
-            browser: npm run test:browser:11 && npm run test:browser:12 && npm run test:browser:22
+            command: npm run test:vitest -- --shard=6/12
+            browser: npm run test:browser:11 && npm run test:browser:12
           - shard: 7
-            command: npm run test:vitest -- --shard=7/8
-            browser: npm run test:browser:13 && npm run test:browser:14 && npm run test:browser:23
+            command: npm run test:vitest -- --shard=7/12
+            browser: npm run test:browser:13 && npm run test:browser:14
           - shard: 8
-            command: npm run test:vitest -- --shard=8/8
-            browser: npm run test:browser:15 && npm run test:browser:16 && npm run test:browser:24
+            command: npm run test:vitest -- --shard=8/12
+            browser: npm run test:browser:15 && npm run test:browser:16
+          - shard: 9
+            command: npm run test:vitest -- --shard=9/12
+            browser: npm run test:browser:17 && npm run test:browser:18
+          - shard: 10
+            command: npm run test:vitest -- --shard=10/12
+            browser: npm run test:browser:19 && npm run test:browser:20
+          - shard: 11
+            command: npm run test:vitest -- --shard=11/12
+            browser: npm run test:browser:21 && npm run test:browser:22
+          - shard: 12
+            command: npm run test:vitest -- --shard=12/12
+            browser: npm run test:browser:23 && npm run test:browser:24
     name: macos-vitest (${{ matrix.shard }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -956,7 +969,7 @@ jobs:
       - run: npx --no-install playwright install chromium
       - name: Run vitest shard ${{ matrix.shard }}
         run: ${{ matrix.command }}
-      # Two of the sixteen browser shares each; macos-test runs none.
+      # Two of the twenty-four browser shares each; macos-test runs none.
       - name: Run the browser shares beside vitest shard ${{ matrix.shard }}
         run: ${{ matrix.browser }}
       - name: Fail if the test run left files in the working tree

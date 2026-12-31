@@ -46,7 +46,7 @@ function windowsShardCommands() {
 }
 
 // Linux and macOS run `npm test` in two jobs that start together: the vitest
-// half in linux-vitest and the eight macos-vitest shards, the scripts inside
+// half in linux-vitest and the twelve macos-vitest shards, the scripts inside
 // linux-test and macos-test. The browser half is dealt into the same numbered
 // shares Windows runs: on Linux beside the renderer v2 shards, on macOS beside
 // the vitest shards.
