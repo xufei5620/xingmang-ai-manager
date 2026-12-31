@@ -95,11 +95,11 @@ interface Fetching {
   again: boolean
 }
 
-/** 做好了、还没存进素材文件夹的一张图：哪个账号的、哪一轮、记到哪一步。退出登录以后才回来的没有 `request`。 */
+/** 做好了、还没存进素材文件夹的一张图：哪个账号的、哪一轮、记到哪一步。 */
 interface HeldPicture {
   readonly owner: CanvasFolder['owner']
   readonly turn: StoredTurn
-  readonly request: GenerationRequest | null
+  readonly request: GenerationRequest
 }
 
 /** 盘满着的时候别老是重写几十兆，越等越久，最多隔这么久试一次。 */
@@ -452,7 +452,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     for (const held of heldPictures.values()) {
       const { turn, request } = held
       // 已经写进原来那块盘暂存区的，内容不在手上，等那块盘接回来。
-      if (!request || request.recovery === 'disk' || turn.place !== place || !isOwner(account, held)) continue
+      if (request.recovery === 'disk' || turn.place !== place || !isOwner(account, held)) continue
       // 新点击只查自己的编号，不能等无关的旧单补存。
       if (wanted && (wanted.turnId !== turn.turnId || (wanted.outputId && wanted.outputId !== request.requestId))) continue
       const listed = turns.find((item) => item.turnId === turn.turnId)
@@ -504,7 +504,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
             return { status: describeAiAssetDownloadFailure(error)?.httpStatus ?? 0, files: [] }
           }
         },
-      }, held?.request ?? undefined)
+      }, held?.request)
       noteHeld(account, turn, outputId, request)
       return { request, message: null }
     } catch (error) {
@@ -526,11 +526,11 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     if (live.has(outputId)) return false
     const turns = await account.folder.read((root) => readTurns(root, turn.place, turn.projectId))
     const listed = turns.some(({ turnId }) => turnId === turn.turnId)
-    if (!listed && before?.recovery === 'disk') return false
+    if (!listed && before.recovery === 'disk') return false
     if (!listed && turn.place !== 'board') await regainHeld(account, turn.place, turns, { turnId: turn.turnId })
     const { request, message } = await recoverPicture(account, turn, outputId)
     const settled = !heldPictures.has(outputId)
-    if (!settled && (!request || request.assets.length === (before?.assets.length ?? 0))) return false
+    if (!settled && (!request || request.assets.length === before.assets.length)) return false
     if (listed || turn.place !== 'board') await announce(account, turn, message === null ? undefined : { outputId, message })
     else {
       // 画布留在原来那块盘上，图先进「我的素材」，画布接回来以后照样认得它。
@@ -792,6 +792,16 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
     }
   }
 
+  /** 换盘补单要和账本核对登记时间。排队时建轮次比登记早，等图回来又可能已经换了人，只能在交单前留住原单。 */
+  async function registeredPicture(account: CanvasAccount, { projectId, requestId }: GenerationSendContext, operationId: string): Promise<GenerationRequest> {
+    const { requests } = await account.desk.list(account.userId, projectId)
+    const request = requests.find((item) => item.requestId === requestId)
+    if (!request || request.operationId !== operationId || request.phase !== 'unconfirmed') {
+      throw new CanvasFailure('DAMAGED', '没有核对上这张图的生成记录，请稍后再试。')
+    }
+    return request
+  }
+
   async function run(account: CanvasAccount, turn: StoredTurn, output: NewOutput, startNew: boolean): Promise<void> {
     const entry = live.get(output.outputId)!
     let ended: { readonly ending: OutputEnding; readonly message: string } | null = null
@@ -803,12 +813,15 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
       next()
     } else {
       void announce(account, turn)
+      let latePicture: GenerationRequest | undefined
       try {
         const { request } = await whileOrdering(turn, account.desk.generate(account.userId, {
           projectId: turn.deskProjectId, requestId: output.outputId, operationId: output.operationId, trigger: 'manual', unitCount: 1, startNew,
         }, async (context) => {
+          let registered: GenerationRequest | undefined
           // 排队后、真正交单前再核一次。只在还没有叫过发送器时才可以确定没有扣费。
           try {
+            if (!turn.video) registered = await registeredPicture(account, context, output.operationId)
             await options.library.checkBeforeSend(account.folder, output.outputId)
             account.folder.assertCurrent()
             context.signal.throwIfAborted()
@@ -816,6 +829,10 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
             throw new GenerationNotSubmitted(error instanceof CanvasFailure ? error.message : canvasMessages.folderNotReady)
           }
           const { reply, failure } = await output.send(turn.video ? keepingTaskId(account, turn, context) : context)
+          if (registered && (reply.kind === 'content' || reply.kind === 'link')) {
+            // 同一份回话既有图片又有链接时，先存下图片，再接着取链接。
+            latePicture = { ...registered, phase: 'save_failed_after_charge', recovery: reply.files?.length ? 'memory' : 'temp-url' }
+          }
           if (failure) ended = { ending: failure.kind === 'other' ? 'failed' : failure.kind, message: customerReason(failure.message) }
           return reply
         }, { signal: entry.controller.signal }))
@@ -832,9 +849,9 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
           const reason = matchRelayQuotaFailureMessage(message) === 'balance' ? outputMessages.neverSent : customerReason(message, outputMessages.neverSent)
           ended = { ending: 'not-sent', message: reason }
         } else if (account.isCurrent()) options.log?.('canvas.generate.unconfirmed', error)
-        // 图刚回来就退出登录、换了账号：图在 generation-desk 手上，这里记住它是哪一轮的，换回来好存。
-        if (!turn.video && account.desk.isHeld({ projectId: turn.deskProjectId, requestId: output.outputId })) {
-          heldPictures.set(output.outputId, { owner: account.folder.owner, turn, request: null })
+        // 退出登录后才到的图也由 generation-desk 保管，原账号回来后仍要核对原单和手上的内容。
+        if (latePicture && account.desk.isHeld(latePicture)) {
+          noteHeld(account, turn, output.outputId, latePicture)
           keepSaving(account)
         }
       } finally {

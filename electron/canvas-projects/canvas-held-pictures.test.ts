@@ -115,6 +115,56 @@ describe('pictures that are paid for and have no folder yet', () => {
     expect(f.relay).toHaveBeenCalledTimes(1)
   })
 
+  it.each(['bytes', 'link', 'board'] as const)('recovers a late picture on a replacement disk for its owner only (%s)', async (kind) => {
+    // The turn predates the actual registration, as it would after waiting in the queue.
+    const f = await canvasServiceFixture({ saveRetryMs: 60_000, now: () => Date.parse('2026-12-25T23:59:59Z') })
+    const opened = f.open()
+    const { service, host, desk } = opened
+    const projectId = kind === 'board' ? dataOf(await service.createProject({ name: '海报' })).projectId : undefined
+    const gate = hold<Response>()
+    f.relay.mockImplementationOnce(() => gate.promise)
+    const input = draw({ projectId })
+    const { turnId, outputs: [{ outputId }] } = dataOf(await service.generateImages(input))
+    await f.seen(() => expect(f.relay).toHaveBeenCalledOnce())
+    const deskId = projectId ?? await desk.standaloneProject(f.state.userId)
+    const [registered] = (await desk.list(f.state.userId, deskId)).requests
+
+    await signIn(f, opened, 8)
+    if (kind === 'link') f.download.mockRejectedValueOnce(new Error('offline'))
+    gate.release(kind === 'link' ? relayAnswer({ data: [{ url: 'https://files.example.test/picture' }] }) : await answer())
+    await f.idle(host)
+    expect(desk.countUnsavedResults()).toBe(1)
+    expect(desk.countUnsavedResults(8)).toBe(0)
+    expect(await outputs(opened)).toEqual([])
+    expect(dataOf(await service.listAssets({ limit: 10 })).assets).toEqual([])
+
+    host.stop()
+    await f.moveDisk(f.mediaRoot, path.join(f.base, '拔走的盘'))
+    await f.switchAccount(7)
+    await f.inbox.mediaRoots.replaceLost(f.state.userId, path.join(f.base, '新盘'))
+    await host.transitionSettled()
+    if (kind === 'link') {
+      // Listing the original click can restore the order before the background save starts.
+      expect(await outputs(opened)).toMatchObject([{ outputId, status: 'unsaved' }])
+      expect(f.download).toHaveBeenCalledTimes(1)
+    }
+    host.resumeSaving()
+    await f.stored(async () => expect(desk.countUnsavedResults()).toBe(0))
+    await f.stored(async () => expect(dataOf(await service.listAssets({ limit: 10 })).assets).toHaveLength(1))
+    const [asset] = dataOf(await service.listAssets({ limit: 10 })).assets
+    const picture = await createCanvasLibrary({ now: f.now }).read(f.folder(), asset.assetId)
+    const size = kind === 'link' ? 9 : 8
+    expect(picture.bytes).toEqual(await solidPng(size, size))
+    expect((await desk.list(f.state.userId, deskId)).requests).toMatchObject([{
+      requestId: outputId, operationId: registered.operationId, createdAt: registered.createdAt, phase: 'saved',
+    }])
+    if (projectId) expect(dataOf(await service.listProjects())).toEqual([])
+    else expect(dataOf(await service.generateImages(input))).toMatchObject({
+      turnId, outputs: [{ outputId, status: 'done', assetId: asset.assetId }],
+    })
+    expect(f.relay).toHaveBeenCalledTimes(1)
+  })
+
   it('puts them into the new folder when the old disk is gone for good', async () => {
     // No try of its own starts while the folder is being exchanged. The one after `resumeSaving` starts at once.
     const f = await canvasServiceFixture({ saveRetryMs: 60_000 })
