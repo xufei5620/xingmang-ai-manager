@@ -304,6 +304,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
       throw new CatalogFault('PROVIDER_RESPONSE_FAILED', '暂时无法读取当前账号的可用模型，请稍后重试。')
     }
     if (models.length === 0) {
+      noteUnread(id, new NativeChatAdapterError('MODEL_UNAVAILABLE', '账号答复里没有这个工具能用的型号'))
       if (id === 'dsh') throw new CatalogFault('MODEL_UNAVAILABLE', '当前无法确认 DeepSeek 模型的付款分组，请重新选择可用模型。')
       throw new CatalogFault('TOOL_NOT_CONFIGURED', '当前账号没有可供这个工具使用的模型。')
     }

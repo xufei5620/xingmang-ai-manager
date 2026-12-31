@@ -916,17 +916,21 @@ describe('M1-27 native chat service', () => {
   })
 
   it.each([
-    ['the tool could not answer', 'native-chat.read-options.failed', (f: ReturnType<typeof fixture>) => f, 'app-server exited'],
+    ['the tool could not answer', 'native-chat.read-options.failed', (f: ReturnType<typeof fixture>) => f, 'app-server exited', 'unavailable'],
     ['the account could not be asked', 'native-chat.account-models.failed', (f: ReturnType<typeof fixture>) => {
       f.listAccountModels.mockRejectedValue(runtimeError('NETWORK_ERROR'))
       return f
-    }, 'NETWORK_ERROR'],
-  ])('leaves a redacted reason in the log when the models are missing because %s', async (_, event, arrange, reason) => {
+    }, 'NETWORK_ERROR', 'unavailable'],
+    ['the account names none', 'native-chat.account-models.failed', (f: ReturnType<typeof fixture>) => {
+      f.listAccountModels.mockResolvedValue([])
+      return f
+    }, 'MODEL_UNAVAILABLE', 'not-configured'],
+  ])('leaves a redacted reason in the log when the models are missing because %s', async (_, event, arrange, reason, shown) => {
     const log = vi.fn()
     const readOptionsError = event === 'native-chat.read-options.failed' ? new Error('app-server exited sk-private123456789') : undefined
     const { chat } = arrange(fixture({ readOptionsError }, { log }))
     const { providers } = take(await chat.listProviders({ includeUnverified: true }))
-    expect(providers.map(({ id, availability }) => [id, availability])).toContainEqual(['codex', 'unavailable'])
+    expect(providers.map(({ id, availability }) => [id, availability])).toContainEqual(['codex', shown])
     expect(log).toHaveBeenCalledWith(event, { providerId: 'codex', reason: expect.stringContaining(reason) })
     expect(JSON.stringify(log.mock.calls)).not.toContain('private123456789')
   })
