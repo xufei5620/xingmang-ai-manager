@@ -298,8 +298,10 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
   let leaving = createRelease()
   // 每换一次就加一，之前读到一半的工具列表回来也不认。
   let loadEpoch = 0
-  // 取消和重装都会查名单。上一次查到的「没装」不能盖过重装后的核对。
-  let toolsRevision = 0
+  // 取消和重装都会查名单。安装器的复核只更新名单，不作废设置里刚选的默认工具。
+  let nextToolRead = 0
+  let latestRefresh = 0
+  let appliedList = 0
   // 每一家还没收尾的安装。叫停以后系统安装程序可能还在跑，同一家的下一次要等它做完，不能撞上去。
   const settling = new Map<string, Promise<void>>()
 
@@ -610,10 +612,13 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
   }
 
   async function reloadProviders(target: Session): Promise<void> {
-    toolsRevision += 1
+    const read = ++nextToolRead
+    const epoch = loadEpoch
     await options.whenChatReady()
     const providers = await options.listProviders(target.lease)
-    if (session === target) target.providers = providers
+    if (!isCurrent(target) || epoch !== loadEpoch || read < appliedList) return
+    appliedList = read
+    target.providers = providers
   }
 
   async function finishInstall(target: Session, run: InstallRun, mode: InstallMode): Promise<void> {
@@ -1084,15 +1089,18 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
 
   /** 重新读一遍工具和客户的选择。正在装的时候只认一件事：客户自己换了默认。 */
   async function refreshTools(target: Session): Promise<void> {
-    const revision = ++toolsRevision
+    const read = ++nextToolRead
+    latestRefresh = read
     const epoch = loadEpoch
     await options.whenChatReady()
-    const [providers, profile] = await Promise.all([options.listProviders(target.lease), options.readProfile(target.lease)])
-    if (!isCurrent(target) || epoch !== loadEpoch || revision !== toolsRevision) return
+    const [listed, profile] = await Promise.all([options.listProviders(target.lease), options.readProfile(target.lease)])
+    if (!isCurrent(target) || epoch !== loadEpoch || read !== latestRefresh) return
+    const providers = read < appliedList ? target.providers : listed
     const resolution = resolveTool(profile, providers)
     const chosen = profile.explicitDefaultProviderId !== null && profile.explicitDefaultProviderId === resolution.effectiveProviderId
     if ((target.run || target.paused) && (!chosen || resolution.effectiveProviderId === target.resolution.effectiveProviderId)) return
     const unreachable = effectiveProvider(target)?.availability === 'unavailable'
+    appliedList = Math.max(appliedList, read)
     target.providers = providers
     const unsent = target.pending !== null && target.pending.phase !== 'withdrawn' && target.pending.phase !== 'dispatched'
     // 第一次读的时候这一家没连上，这才算真正读到。平时别处有变化、或者改成了另一家，都不替客户装，给「安装」按钮。

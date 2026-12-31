@@ -3942,18 +3942,39 @@ if (!hasSingleInstanceLock) {
     }
     // 退出、重启安装更新都会把正在装的工具打断，两处问同一句（已知31）。true = 点了「仍然退出」。
     const closeTitle = uiShell.activeUi === '1.0' ? '关闭星芒 AI' : '关闭星芒AI管理工具'
+    // 只在显示安装提醒时观察。排队取消不一定发通知，智能体和检测修复也可能晚于队列收尾，
+    // 所以还要复查内存里的状态。撤回与「仍然退出」同时到时，旧框的回答不算数。
+    async function askDuringInstall<T>(ask: (signal: AbortSignal) => Promise<T>, reported?: () => boolean): Promise<T | undefined> {
+      const controller = new AbortController()
+      const check = () => {
+        if (!resolveInterruptibleInstallTask(systemService.inspectInstallationQueue()) && !reported?.()) controller.abort()
+      }
+      const unsubscribe = systemService.onInstallationQueueChange(check)
+      const timer = setInterval(check, 1_000)
+      try {
+        const answer = await ask(controller.signal)
+        check()
+        return controller.signal.aborted ? undefined : answer
+      } catch (error) {
+        if (!controller.signal.aborted) throw error
+        return undefined
+      } finally {
+        clearInterval(timer)
+        unsubscribe()
+      }
+    }
     const confirmInterruptingInstall = async (task: InterruptibleInstallTask): Promise<boolean> => {
       // 托盘「退出」「重启并安装」时主窗口通常是隐藏的，挂在隐藏窗口上的模态框用户看不见。
       if (!mainWindow.isVisible()) showMainWindow()
-      const result = await dialog.showMessageBox(mainWindow, {
+      const result = await askDuringInstall(signal => dialog.showMessageBox(mainWindow, {
         type: 'question', title: closeTitle, message: '安装仍在进行，现在退出将中断安装，确定退出？',
         detail: task.count > 1
           ? `${task.description}，另有 ${task.count - 1} 项安装正在排队。现在退出将中断这些任务，已下载的部分下次需重新下载。`
           : `${task.description}。现在退出将中断该任务，已下载的部分下次需重新下载。`,
         buttons: ['继续安装', '仍然退出'],
-        defaultId: 0, cancelId: 0,
-      })
-      return result.response === 1
+        defaultId: 0, cancelId: 0, signal,
+      }))
+      return result?.response === 1
     }
     // 重启装更新会把聊天的回复和出图、视频剪辑的拼片、画布出的图停下，重开以后也不会接着做（D10）。
     // 界面开着的对话框不算：从更新页点「重启并安装」时那个确认框自己就开着，所以不看 rendererBusy。
@@ -4134,31 +4155,41 @@ if (!hasSingleInstanceLock) {
       requestCloseDecision: async () => {
         const trayReady = applicationTray?.available ?? false
         // 1.0 自己画询问框。界面没答应（没接上、卡住）和没有托盘时，照旧用系统的框。
+        function reportedInstall(work = workLostOnQuit()) {
+          return work.some(({ label }) => label === toolInstallWorkLabel || label === '安装')
+        }
         function closeStatus() {
           const work = workLostOnQuit()
           // 还没存进素材文件夹的作品不是在跑的任务，另外说。
           const running = work.reduce((total, { count }) => total + count, 0) - countUnsavedWorks(work)
           // 智能体页和检测修复页自己报过的安装，不再从队列里算一次。
-          const reported = work.some(({ label }) => label === toolInstallWorkLabel || label === '安装')
+          const reported = reportedInstall(work)
           const installing = reported || resolveInterruptibleInstallTask(systemService.inspectInstallationQueue()) !== null
-          return { runningTaskCount: running + (installing && !reported ? 1 : 0), quitWarning: buildCloseWindowWarning(work, installing) }
+          return { installing, runningTaskCount: running + (installing && !reported ? 1 : 0), quitWarning: buildCloseWindowWarning(work, installing) }
         }
         if (trayReady) {
-          const status = closeStatus()
+          const { installing, ...status } = closeStatus()
           const lost = describeUnsavedWorks(workLostOnQuit(), '退出')
-          const choice = await askUiCloseChoice(lost ? { ...status, quitWarning: lost + (status.quitWarning ?? '') } : status)
-          if (choice) return choice
+          const request = lost ? { ...status, quitWarning: lost + (status.quitWarning ?? '') } : status
+          const choice = installing ? await askDuringInstall(signal => {
+            signal.addEventListener('abort', dismissUiCloseChoice, { once: true })
+            return askUiCloseChoice(request).finally(() => signal.removeEventListener('abort', dismissUiCloseChoice))
+          }, reportedInstall) : await askUiCloseChoice(request)
+          // 只有界面没接住（null）才改用系统框。安装结束撤回的询问不能当成同意退出。
+          if (choice !== null) return choice ?? 'cancel'
         }
         const { detail, buttons } = closeDecisionDialogText(process.platform, trayReady, describeNotKept(workLostOnQuit(), '退出'))
-        const { quitWarning } = closeStatus()
-        const result = await dialog.showMessageBox(mainWindow, {
+        const { installing, quitWarning } = closeStatus()
+        const ask = (signal?: AbortSignal) => dialog.showMessageBox(mainWindow, {
           type: 'question', title: closeTitle, message: '关闭窗口后如何处理？',
-          detail: quitWarning ? `${detail}\n${quitWarning}` : detail, buttons,
+          detail: quitWarning ? `${detail}\n${quitWarning}` : detail, buttons, signal,
           defaultId: trayReady ? 0 : 1, cancelId: trayReady ? 2 : 1,
           // 默认不勾：不勾就和以前一样每次都问。选「返回」时勾了也不记。
           checkboxLabel: `记住我的选择，以后不再询问（可在${uiPageNames().closeBehavior}中修改）`,
           checkboxChecked: false,
         })
+        const result = installing ? await askDuringInstall(ask, reportedInstall) : await ask()
+        if (!result) return 'cancel'
         const decision = trayReady ? result.response === 0 ? 'hide' : result.response === 1 ? 'quit' : 'cancel' : result.response === 0 ? 'quit' : 'cancel'
         return { decision, remember: result.checkboxChecked }
       },

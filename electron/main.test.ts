@@ -1,24 +1,31 @@
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import path from 'node:path'
 import vm from 'node:vm'
 import ts from 'typescript'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { BrowserWindow } from 'electron'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { createAccountWorkGate } from './account-work-gate'
 import { appReleaseDownloadUrl, appReleaseDownloadUrlFor } from './app-download-page'
 import { createBalanceAlerts } from './balance-alerts'
 import { LAUNCH_INSTALL_NOTICE_MS, buildAutoInstallNotice, decideLaunchInstall, resolvePreviousAutoInstallFailure, shouldStillInstallAtLaunch, undoLaunchInstallAttempt, type PendingUpdateRecord } from './auto-update-install'
 import { directCallPositions, enclosingFunction, innerFunction, mainWiringFiles, moduleFunction, parseWiringFile, readMainWiringSource, startupCallback } from './bootstrap/main-source.test-support'
+import { closePromptShownBudgetMs, createCloseWindowRuntime } from './bootstrap/ui-domains/close-window'
+import { toolInstallWorkLabel } from './bootstrap/ui-domains/types'
 import { claudeDesktopOfflinePackagesUrl, claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-failure'
 import { feishuDeveloperConsoleUrl } from './codex-remote-channel'
 import { deepSeekPlatformApiKeysUrl } from './deepseek-platform'
+import type { InstallationQueueSnapshot } from './installation-queue'
 import { ipcEventChannels, type AccountSubscriptionSelf } from './ipc-contract'
+import { askUiCloseChoice, dismissUiCloseChoice } from './platform/close-choice-bridge'
 import { captureNotificationAccount, currentCliNotificationScope, setNotificationAccount } from './platform/renderer-delivery-bridge'
-import { isRollbackInstall } from './quit-blocking-tasks'
+import { buildCloseWindowWarning, countUnsavedWorks, describeNotKept, describeUnsavedWorks, isRollbackInstall, resolveInterruptibleInstallTask, stoppedByQuit, type InterruptibleInstallTask, type UnfinishedDomainWork } from './quit-blocking-tasks'
 import { isAllowedExternalUrl } from './security'
 import { resolveUsableSubscription } from './subscription-summary'
 import { selectQuitUpdate } from './update-install-prompt'
 import type { LaunchInstallNotice, UpdateSnapshot } from './updater'
-import { createWindowLifecycle } from './window-lifecycle'
+import { createWindowLifecycle, type WindowCloseChoice, type WindowCloseDecision } from './window-lifecycle'
+import { closeDecisionDialogText } from './window-presentation'
 
 // main.ts boots the whole app on import, so these read its source instead.
 function mainSource() {
@@ -764,6 +771,117 @@ describe('main process launch install', () => {
     expect(undo).toBeGreaterThan(0)
     expect(undo).toBeLessThan(backOff.indexOf('updaterService.setLaunchInstallNotice(null)'))
     expect(backOff.indexOf('updaterService.setLaunchInstallNotice(null)')).toBeLessThan(backOff.indexOf('updaterService.install()'))
+  })
+})
+
+describe('closing during a tool installation', () => {
+  // 执行主程序给菜单退出、重启更新和关窗口的回调，不启动 Electron。
+  const { sourceText } = mainSource()
+  const prompt = sourceText.slice(sourceText.indexOf('const closeTitle ='), sourceText.indexOf('const runningRestartWork ='))
+  const close = sourceText.slice(sourceText.indexOf('requestCloseDecision: async'), sourceText.indexOf('dismissCloseDecision: dismissUiCloseChoice'))
+  const program = ts.transpileModule(`${prompt}\n({ confirmInterruptingInstall, ${close} })`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+
+  beforeEach(() => { vi.useFakeTimers() })
+  afterEach(() => { vi.useRealTimers() })
+
+  function fixture() {
+    const webContents = Object.assign(new EventEmitter(), { isDestroyed: () => false, isCrashed: () => false })
+    const mainWindow = { isVisible: () => true, isDestroyed: () => false, isMinimized: () => false, webContents }
+    const runtime = createCloseWindowRuntime({ mainWindow: () => mainWindow as unknown as BrowserWindow, nativeChat: null, showMainWindow: vi.fn() })
+    onTestFinished(() => runtime.dispose?.())
+    const events = vi.fn()
+    runtime.service.subscribe(events)
+    const work: UnfinishedDomainWork[] = []
+    const listeners = new Set<(snapshot: InstallationQueueSnapshot) => void>()
+    const snapshot = { activeKeys: ['cli:install:claude'], pendingKeys: ['runtime:git'] }
+    function changeQueue(...activeKeys: string[]) {
+      snapshot.activeKeys = activeKeys
+      snapshot.pendingKeys = []
+      for (const notify of listeners) notify(snapshot)
+    }
+    const systemService = {
+      inspectInstallationQueue: () => snapshot,
+      onInstallationQueueChange(listener: (snapshot: InstallationQueueSnapshot) => void) {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+    }
+    let answer!: (value: { response: number }) => void
+    const showMessageBox = vi.fn((_parent: unknown, _options: { signal?: AbortSignal }) => new Promise<{ response: number }>(resolve => { answer = resolve }))
+    const { confirmInterruptingInstall, requestCloseDecision } = vm.runInNewContext(program, {
+      uiShell: { activeUi: '1.0' }, mainWindow, dialog: { showMessageBox }, systemService,
+      process: { platform: 'darwin' }, applicationTray: { available: true }, uiPageNames: () => ({ closeBehavior: '设置' }),
+      workLostOnQuit: () => stoppedByQuit([...work, ...runtime.activeWork!()]), toolInstallWorkLabel,
+      askUiCloseChoice, dismissUiCloseChoice, buildCloseWindowWarning, countUnsavedWorks, describeNotKept, describeUnsavedWorks, closeDecisionDialogText,
+      resolveInterruptibleInstallTask, AbortController, setInterval, clearInterval,
+    }) as {
+      confirmInterruptingInstall(task: InterruptibleInstallTask): Promise<boolean>
+      requestCloseDecision(): Promise<WindowCloseChoice | WindowCloseDecision>
+    }
+    const ask = () => confirmInterruptingInstall(resolveInterruptibleInstallTask(snapshot)!)
+    return { ask, requestCloseDecision, mainWindow, showMessageBox, listeners, changeQueue, work, events, service: runtime.service, answer: () => answer({ response: 1 }) }
+  }
+
+  it('withdraws the native quit sheet after the last installation and ignores a late quit click', async () => {
+    const { ask, mainWindow, showMessageBox, changeQueue, answer, listeners } = fixture()
+    const pending = ask()
+    const [parent, options] = showMessageBox.mock.calls[0]
+    expect(parent).toBe(mainWindow)
+    expect(options).toMatchObject({ buttons: ['继续安装', '仍然退出'], cancelId: 0 })
+    changeQueue('runtime:git')
+    expect(options.signal?.aborted).toBe(false)
+    changeQueue('cli:launch:claude')
+    expect(options.signal?.aborted).toBe(true)
+    answer()
+    expect(await pending).toBe(false)
+    expect(listeners.size).toBe(0)
+
+    changeQueue('cli:install:codex')
+    const explicit = ask()
+    answer()
+    expect(await explicit).toBe(true)
+    expect(listeners.size).toBe(0)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('cancels the 1.0 prompt only after domain cleanup and keeps other warnings on the next close', async () => {
+    const { requestCloseDecision, work, service, events, changeQueue, listeners, showMessageBox } = fixture()
+    work.push({ label: '对话', count: 1, mayCost: true }, { label: toolInstallWorkLabel, count: 1, mayCost: false })
+    await service.reportUnsaved({ boardCount: 1, settingsDraft: 'nickname' })
+    const pending = requestCloseDecision()
+    const { requestId } = events.mock.calls[0][0]
+    await service.confirmShown({ requestId })
+    changeQueue()
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(events).toHaveBeenCalledOnce()
+    work.pop()
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(events).toHaveBeenLastCalledWith({ type: 'close-withdrawn', requestId })
+    expect(await pending).toBe('cancel')
+    expect(await service.answer({ requestId, choice: 'quit', remember: true })).toMatchObject({ ok: false, error: { code: 'EXPIRED' } })
+    expect(listeners.size).toBe(0)
+    expect(vi.getTimerCount()).toBe(0)
+    const again = requestCloseDecision()
+    const next = events.mock.calls.at(-1)![0]
+    expect(next).toMatchObject({ runningTaskCount: 1, unsavedBoardCount: 1, settingsDraftWarning: expect.stringContaining('昵称') })
+    expect(next.quitWarning).toContain('扣费')
+    expect(next.quitWarning).not.toContain('安装')
+    dismissUiCloseChoice()
+    expect(await again).toEqual({ decision: 'cancel' })
+    expect(showMessageBox).not.toHaveBeenCalled()
+  })
+
+  it('keeps the original UI timeout and withdraws the native fallback when the install ends', async () => {
+    const { requestCloseDecision, changeQueue, showMessageBox, answer, listeners } = fixture()
+    const pending = requestCloseDecision()
+    await vi.advanceTimersByTimeAsync(closePromptShownBudgetMs)
+    expect(showMessageBox).toHaveBeenCalledOnce()
+    changeQueue()
+    expect(showMessageBox.mock.calls[0][1].signal?.aborted).toBe(true)
+    answer()
+    expect(await pending).toBe('cancel')
+    expect(listeners.size).toBe(0)
+    expect(vi.getTimerCount()).toBe(0)
   })
 })
 

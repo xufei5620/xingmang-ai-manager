@@ -950,6 +950,25 @@ describe('first run journey', () => {
     expect(world.attempts).toEqual([])
   })
 
+  it.each(['dsh', 'claude'])('uses the latest install result with a delayed explicit choice of %s', async (providerId) => {
+    const choice = deferred<FirstRunCustomerProfile>()
+    const readProfile = vi.fn<FirstRunServiceOptions['readProfile']>()
+      .mockResolvedValueOnce({ customerKind: 'new', explicitDefaultProviderId: null, lastUsedProviderId: null })
+      .mockReturnValueOnce(choice.promise)
+    const { world, host, state, finishInstall } = createWorld({ readProfile })
+    await state()
+    world.availability.claude = 'ready'
+    const change = host.onToolsChanged()
+    await settle()
+    expect(readProfile).toHaveBeenCalledTimes(2)
+    await finishInstall()
+    expect((await state()).installState).toMatchObject({ providerId: 'dsh', phase: 'ready' })
+    choice.resolve({ customerKind: 'new', explicitDefaultProviderId: providerId, lastUsedProviderId: null })
+    await change
+    expect((await state()).installState).toMatchObject({ providerId, phase: 'ready' })
+    expect(world.installs).toHaveLength(1)
+  })
+
   it('keeps the last step of a background install without changing the selected tool', async () => {
     const onInstallFailure = vi.fn()
     const { world, service, state } = createWorld({ onInstallFailure })

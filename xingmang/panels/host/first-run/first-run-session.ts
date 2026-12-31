@@ -80,7 +80,22 @@ interface FirstRunView {
   readonly refusal: { id: string; amount: number | null } | null
 }
 
-export function useFirstRunSnapshot(firstRun: UiDomainApi<FirstRunDomainService> | undefined, owner: string | null, balance: string | null, chat: ChatSession | null) {
+function recheckOtherInstalls(chat: ChatSession, before: FirstRunSnapshot, current: FirstRunSnapshot): void {
+  if (before.sessionRevision !== current.sessionRevision || before.otherInstalls === current.otherInstalls) return
+  // 进度和名单分两路到。取消也会撤下进度，只重查仍显示未安装的工具，不猜装好了。
+  const missing = before.otherInstalls?.some(({ providerId }) => {
+    if (providerId === current.defaultTool.effectiveProviderId || current.otherInstalls?.some(next => next.providerId === providerId)) return false
+    return chat.getState().options.some(option => option.id === providerId && option.availability === 'not-installed')
+  })
+  if (missing) void chat.reloadCatalog()
+}
+
+export function useFirstRunSnapshot(
+  firstRun: UiDomainApi<FirstRunDomainService> | undefined,
+  owner: string | null,
+  balance: string | null,
+  chat: ChatSession | null,
+) {
   const amount = balance === null ? null : Number(balance)
   const latestAmount = useRef(amount)
   latestAmount.current = amount
@@ -90,15 +105,9 @@ export function useFirstRunSnapshot(firstRun: UiDomainApi<FirstRunDomainService>
     setView((previous) => owner && previous?.owner === owner ? { ...previous, snapshot: null } : null)
     let last: FirstRunSnapshot | null = null
     return firstRun && watchFirstRun(firstRun, (snapshot) => {
-      // 别家安装结束和名单更新分两路到，连点时开始、结束可能在同一帧。取消也会撤下进度，只重查，不猜装好了。
-      const before = last
+      // 连点时开始、结束可能在同一帧，按通知顺序看，不能等画面更新。
+      if (chat && last && snapshot) recheckOtherInstalls(chat, last, snapshot)
       last = snapshot
-      if (chat && snapshot && before?.sessionRevision === snapshot.sessionRevision && before.otherInstalls !== snapshot.otherInstalls
-        && before.otherInstalls?.some(({ providerId }) => providerId !== snapshot.defaultTool.effectiveProviderId
-          && !snapshot.otherInstalls?.some(next => next.providerId === providerId)
-          && chat.getState().options.some(option => option.id === providerId && option.availability === 'not-installed'))) {
-        void chat.reloadCatalog()
-      }
       const pending = snapshot?.pendingSend
       const id = pending && readSendFailure(pending) === 'balance' ? pending.pendingSendId : null
       const atEvent = latestAmount.current
