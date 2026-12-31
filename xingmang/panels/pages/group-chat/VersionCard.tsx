@@ -182,7 +182,7 @@ export function VersionCard(props: VersionCardProps) {
       )}
       {layout === 'aside' && adoptable && (
         <footer>
-          {!unfinished && <Button variant="quiet" onClick={props.onUseColors}>使用此配色</Button>}
+          {!unfinished && picture.status !== 'none' && <Button variant="quiet" onClick={props.onUseColors}>使用此配色</Button>}
           <Button variant="quiet" onClick={(event) => props.onAdopt(event.currentTarget)}>{unfinished ? `改用第 ${currentVersion} 版` : '改用此版本'}</Button>
         </footer>
       )}

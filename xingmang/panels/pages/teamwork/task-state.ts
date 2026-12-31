@@ -39,7 +39,7 @@ export function describeTask(task: TeamworkTask, stages: ReadonlyArray<ReadonlyA
   if (task.status === 'reworking') return { tone: 'reworking', label: '已退回，修改中', progress }
   if (task.status === 'completed' && task.executionNotice) return { tone: 'attention', label: '有操作未获同意' }
   if (task.status === 'completed') return { tone: 'done', label: reviewEnabled && hasPassedReview(task) ? '检查通过' : '已完成' }
-  if (task.status === 'interrupted') return { tone: 'error', label: '连接中断' }
+  if (task.status === 'interrupted') return { tone: 'error', label: task.phase === 'review' ? '检查未完成' : '连接中断' }
   if (task.status === 'stopped') return { tone: 'stopped', label: '已停止' }
   if (task.status === 'skipped') return { tone: 'waiting', label: '已跳过' }
   const attention = attentionLabels[task.status]

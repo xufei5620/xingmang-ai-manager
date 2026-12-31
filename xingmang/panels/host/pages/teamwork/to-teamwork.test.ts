@@ -160,7 +160,8 @@ describe('teamwork on screen', () => {
 
   it('swaps the one who checks, not the one who did the work, when a check breaks', () => {
     const [{ request, commands }] = listRequests(snapshot({ tasks: [task({ status: 'interrupted', phase: 'review', interruption: interruption() })] }))
-    expect(request).toMatchObject({ providerId: 'claude', title: 'Claude Code 已中断' })
+    expect(request).toMatchObject({ providerId: 'claude', title: 'Claude Code 没能完成检查' })
+    expect(request.detail).toMatch(/^「销售汇总」已做完，检查未完成：/)
     expect(commands['0']).toEqual({ kind: 'task', taskId: 'a', action: { kind: 'review-again', providerId: 'dsh' } })
   })
 

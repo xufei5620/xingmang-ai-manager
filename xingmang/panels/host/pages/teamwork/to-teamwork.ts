@@ -106,10 +106,13 @@ function describeTrouble(task: StoredTask, name: string): Pick<TeamworkRequest, 
   const warning = task.phase === 'review' && task.hasPendingNote ? '还有补充要求未落实。' : ''
   if (task.interruption) {
     const { kind, customerMessage } = task.interruption
+    // 活已经做完，只是另一家没检查成。不说清楚的话，看着像做活的那一家坏了、东西没做出来。
+    const checking = task.phase === 'review'
     const title = kind === 'insufficient-balance' ? '余额不足'
       : kind === 'local-network-offline' ? '网络已断开'
-        : kind === 'model-unavailable' ? `${name} 的模型暂不可用` : `${name} 已中断`
-    return { tone: 'error', title, detail: `「${task.title}」${customerMessage}${warning}` }
+        : checking ? `${name} 没能完成检查`
+          : kind === 'model-unavailable' ? `${name} 的模型暂不可用` : `${name} 已中断`
+    return { tone: 'error', title, detail: `「${task.title}」${checking ? '已做完，检查未完成：' : ''}${customerMessage}${warning}` }
   }
   if (!task.decision) return null
   return { tone: 'ask', title: `「${task.title}」待处理`, detail: task.decision.customerMessage + warning }
