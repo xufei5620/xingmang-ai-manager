@@ -39,12 +39,14 @@ interface EditorState extends NewTaskEntry {
   /** 新建为 null。 */
   task: AutomationTaskView | null
   folder: AutomationFolder | null
+  /** 同一份草稿关掉再开也能接住晚到的试运行回执。 */
+  trialOwner: object
   trial?: { key: string; run: AutomationRunView }
   trialError?: string
 }
 
-function startEditor(task: AutomationTaskView | null, { folder, ...draft }: UnfinishedTask, restored = false): EditorState {
-  return { task, draft, opened: draft, folder: task?.folder ?? folder ?? null, restored }
+function startEditor(task: AutomationTaskView | null, { folder, ...draft }: UnfinishedTask, restored = false, trialOwner: object = {}): EditorState {
+  return { task, draft, opened: draft, folder: task?.folder ?? folder ?? null, restored, trialOwner }
 }
 
 function trialKey({ task, draft }: EditorState): string {
@@ -213,8 +215,9 @@ export function AutomationsPage(props: AutomationsPageProps) {
   useUnsavedText('自动任务', changed)
   /** 收下的那一次试运行，按上面同一件事记着。 */
   const trials = useRef(new Map<string, AutomationRunView>())
-  // 试运行按提交时的内容去重。草稿还可以继续改，重开时按保留下来的那一份找原来的运行。
-  const draftTrials = useRef(new WeakMap<UnfinishedTask, string>())
+  // 正文可以继续改，去重仍按提交时的内容。只有真正保留的草稿才传递试运行的归属。
+  const draftOwners = useRef(new WeakMap<UnfinishedTask, object>())
+  const trialKeys = useRef(new WeakMap<object, { key: string; runId: string }>())
   const trialNotices = useRef(new Map<string, symbol>())
   // 填写窗口开着时整页被换掉（登录过期去了登录页），跟点关闭一样留着。
   const leave = useRef(keepNewTask)
@@ -225,7 +228,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
     if (editor?.task !== null) return
     const kept = keepUnfinished(unfinished, editor)
     // 只打开推荐任务时，留下的仍是另一份手写稿，不能把这次试运行交给它。
-    if (kept && kept !== unfinished && editor.trial) draftTrials.current.set(kept, editor.trial.key)
+    if (kept && kept !== unfinished) draftOwners.current.set(kept, editor.trialOwner)
     props.onUnfinishedChange(kept)
   }
 
@@ -288,14 +291,19 @@ export function AutomationsPage(props: AutomationsPageProps) {
     return runId ? runs.find((run) => run.runId === runId) : undefined
   }
 
-  function openEditor(next: EditorState, key = trialKey(next)) {
+  function openEditor(next: EditorState) {
+    const previous = trialKeys.current.get(next.trialOwner)
+    const key = previous?.key ?? trialKey(next)
     const run = trials.current.get(key)
-    setEditor({ ...next, trial: run && { key, run } })
+    // 同样的内容后来也可能又试了一次，不能让旧稿停掉另一份草稿的运行。
+    if (!run || (previous && previous.runId !== run.runId)) return setEditor(next)
+    trialKeys.current.set(next.trialOwner, { key, runId: run.runId })
+    setEditor({ ...next, trial: { key, run } })
   }
 
   function openNew() {
-    const key = unfinished ? draftTrials.current.get(unfinished) : undefined
-    openEditor(startEditor(null, unfinished ?? createBlankDraft(loaded), unfinished !== null), key)
+    const owner = unfinished ? draftOwners.current.get(unfinished) : undefined
+    openEditor(startEditor(null, unfinished ?? createBlankDraft(loaded), unfinished !== null, owner))
   }
 
   function openTask(task: AutomationTaskView) {
@@ -382,14 +390,14 @@ export function AutomationsPage(props: AutomationsPageProps) {
   }
 
   function tryNow(entry: EditorState) {
-    const { task, draft, opened } = entry
+    const { task, draft, opened, trialOwner } = entry
     const key = trialKey(entry)
     // 收下以后编号先留着：还没做完又点，主进程给回同一次，不多跑，也不报错。看见它结束了再点，才是新的一次。
     const trial = latestTrial(trials.current.get(key), runs)
     if (trial && !isUnderway(trial)) forgetTrial(key)
     void perform(() => actions.tryTask({ clientRequestId: requestIdFor(key), taskId: task?.taskId ?? null, draft }), (run) => {
-      // 输入框可以继续写，但关掉再开的另一个窗口不能接走这一次的回话。
-      setEditor((current) => current?.opened === opened ? { ...current, trial: { key, run }, trialError: undefined } : current)
+      trialKeys.current.set(trialOwner, { key, runId: run.runId })
+      setEditor((current) => current?.trialOwner === trialOwner ? { ...current, trial: { key, run }, trialError: undefined } : current)
       if (!isUnderway(run)) {
         forgetTrial(key)
         onNotify({ text: describeStop(run) })

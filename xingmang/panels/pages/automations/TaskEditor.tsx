@@ -132,7 +132,7 @@ function TrialStatus({ run, changed, busy, onStop }: { run: AutomationRunView; c
   return (
     <div className="automations-trial" aria-live="polite">
       <span className={`automations-tone-${tone}`}><Icon name={icon} size={16} /></span>
-      <span className="automations-trial-result">{changed && '修改前的内容：'}{label}</span>
+      <span className="automations-trial-result">{label}{changed && '（修改前的内容）'}</span>
       {run.costLabel && <span className="automations-trial-cost">{run.costLabel}</span>}
       {isUnderway(run) && <Button small disabled={busy} onClick={() => onStop(run.runId)}>停止</Button>}
     </div>
