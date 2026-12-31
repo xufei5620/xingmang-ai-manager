@@ -1,10 +1,14 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as bounded from './bounded-file'
-import { cutPower, fixture, removeMediaFolders, rows, tree } from './media-root-move.test-support'
+import { createCanvasBoardStore } from './canvas-projects/canvas-board-store'
+import { canvasFixture, removeCanvasFixtures } from './canvas-projects/canvas-fixture.test-support'
+import { cutPower, fixture, read, removeMediaFolders, rows, save, tree } from './media-root-move.test-support'
 
 afterEach(removeMediaFolders)
+afterEach(removeCanvasFixtures)
 
 function asides(account: string) {
   return fs.readdirSync(path.dirname(account)).filter((name) => name.endsWith('.previous'))
@@ -12,6 +16,79 @@ function asides(account: string) {
 }
 
 describe('older copies in the media folders', () => {
+  it.each(['solov', 'solov-api'] as const)('excludes the old canvas after a same-size rename and a move back on %s', async (siteId) => {
+    const f = await canvasFixture({ siteId })
+    const store = createCanvasBoardStore({ shelf: 'projects/v1', now: f.now })
+    const { projectId } = await store.create(f.folder(), '海浪', { nodes: [], edges: [] })
+    const roots = f.inbox.mediaRoots
+    await roots.move(7, path.join(f.base, '乙'))
+    await store.rename(f.folder(), projectId, '海风')
+    await roots.move(7, f.mediaRoot)
+
+    const project = path.join('projects', 'v1', projectId, 'project.json')
+    const older = path.join(asides(f.account())[0], project)
+    const live = path.join(f.account(), project)
+    expect(fs.statSync(older).size).toBe(fs.statSync(live).size)
+    expect(await roots.measureOlderCopies(7)).toBe(0)
+    expect(await roots.removeOlderCopies(7)).toEqual({ freedBytes: 0 })
+    expect(await roots.measureOlderCopies(7)).toBe(0)
+    expect(read(older).name).toBe('海浪')
+    expect((await store.open(f.folder(), projectId)).project.name).toBe('海风')
+  })
+
+  it('counts only matching bytes in a mix of exact copies and equally sized edits', async () => {
+    const f = fixture()
+    await f.manager.takeOver(7)
+    await f.manager.chooseFirstRoot(7, f.a)
+    const asset = 'assets/picture.png'
+    const live = path.join(f.account(f.a), asset)
+    save(live, Buffer.from('original'))
+    await f.move(f.b)
+    await f.move(f.a)
+    const older = path.join(asides(f.account(f.a))[0], asset)
+    await fc.assert(fc.asyncProperty(fc.uint8Array({ minLength: 1, maxLength: 1024 }), async (bytes) => {
+      const edited = Buffer.from(bytes)
+      edited[edited.length - 1] ^= 1
+      save(older, Buffer.from(bytes))
+      save(live, edited)
+      for (const file of [older, live]) save(file + '.copy', Buffer.from(bytes))
+      expect(await f.manager.mediaRoots.measureOlderCopies(7)).toBe(bytes.length)
+      expect(await f.manager.mediaRoots.removeOlderCopies(7)).toEqual({ freedBytes: bytes.length })
+      expect(fs.readFileSync(older)).toEqual(Buffer.from(bytes))
+      expect(fs.readFileSync(live)).toEqual(edited)
+    }), { numRuns: 8 })
+  })
+
+  it('counts a small exact copy, checks again on cleanup and retries after the file is released', async () => {
+    const f = fixture()
+    await f.manager.takeOver(7)
+    await f.manager.chooseFirstRoot(7, f.a)
+    const project = 'projects/p1/project.json'
+    const live = path.join(f.account(f.a), project)
+    save(live, { name: '海浪' })
+    await f.move(f.b)
+    await f.move(f.a)
+    const older = path.join(asides(f.account(f.a))[0], project)
+    const bytes = fs.statSync(older).size
+    expect(await f.manager.mediaRoots.measureOlderCopies(7)).toBe(bytes)
+    save(live, { name: '海风' })
+    expect(await f.manager.mediaRoots.removeOlderCopies(7)).toEqual({ freedBytes: 0 })
+    expect(read(older)).toEqual({ name: '海浪' })
+
+    save(live, { name: '海浪' })
+    const unlink = fs.promises.unlink
+    const lock = vi.spyOn(fs.promises, 'unlink').mockImplementation(async (file) => {
+      if (file === older) throw new Error('busy')
+      return unlink(file)
+    })
+    expect(await f.manager.mediaRoots.removeOlderCopies(7)).toEqual({ freedBytes: 0, remaining: { count: 1, bytes } })
+    lock.mockRestore()
+    expect(await f.manager.mediaRoots.measureOlderCopies(7)).toBe(bytes)
+    expect(await f.manager.mediaRoots.removeOlderCopies(7)).toEqual({ freedBytes: bytes })
+    expect(await f.manager.mediaRoots.measureOlderCopies(7)).toBe(0)
+    expect(read(live)).toEqual({ name: '海浪' })
+  })
+
   it('returns the bytes and count of copies it could not check or remove and allows a retry', async () => {
     const f = fixture()
     await f.deliver()

@@ -32,8 +32,8 @@ function plainFile(file: string): fs.BigIntStats | null {
 /**
  * Going back to a folder that was used before sets its older contents aside
  * whole. Nearly all of it is in the folder again afterwards, and every further
- * change adds one more copy. Lists the files that are there twice by name and
- * size; whether they really are the same is only decided before one is removed.
+ * change adds one more copy. Name and size only identify candidates. Both
+ * measurement and cleanup must check their contents independently.
  */
 async function listDuplicates(session: RecoverySession): Promise<{ files: Duplicate[]; folders: string[] }> {
   const files: Duplicate[] = []
@@ -82,9 +82,29 @@ async function listDuplicates(session: RecoverySession): Promise<{ files: Duplic
   return { files, folders }
 }
 
-/** How much older copies take up, judged by name and size. Writes nothing. */
+async function sameContents(session: RecoverySession, { older, current, bytes }: Duplicate): Promise<boolean> {
+  const read = (file: string) => readBoundedFileDigest(file, Math.max(bytes, 1), '素材文件', 0, {
+    originalPath: true, assertCurrent: session.assertCurrent,
+  })
+  const first = await read(older)
+  const second = await read(current)
+  return first.size === bytes && second.size === bytes && first.sha256 === second.sha256
+}
+
+/** 同名同大小的画布可能改过名字，不能让设置每次打开都把旧稿算成可清理的副本。 */
 export async function measureOlderCopies(session: RecoverySession): Promise<number> {
-  return (await listDuplicates(session)).files.reduce((total, file) => total + file.bytes, 0)
+  const { files } = await listDuplicates(session)
+  let total = 0
+  for (const file of files) {
+    try {
+      if (!await sameContents(session, file)) continue
+    } catch {
+      // 和清理结果里的 remaining 一致，暂时被占用、无法核对的仍要能重试。
+      session.assertCurrent()
+    }
+    total += file.bytes
+  }
+  return total
 }
 
 /**
@@ -97,15 +117,10 @@ export async function removeOlderCopies(session: RecoverySession) {
     const { files, folders } = await listDuplicates(session)
     let freedBytes = 0
     const remaining = { count: 0, bytes: 0 }
-    for (const { older, current, bytes } of files) {
-      const read = async (file: string) => {
-        const { size, sha256 } = await readBoundedFileDigest(file, Math.max(bytes, 1), '素材文件', 0, {
-          originalPath: true, assertCurrent: session.assertCurrent,
-        })
-        return size + ':' + sha256
-      }
+    for (const file of files) {
+      const { older, current, bytes } = file
       try {
-        if (await read(older) !== await read(current)) continue
+        if (!await sameContents(session, file)) continue
         // Nothing may have happened to the one that stays while both were being read.
         const [first, second] = [plainFile(older), plainFile(current)]
         if (!first || !second || Number(first.size) !== bytes || Number(second.size) !== bytes) continue
