@@ -66,7 +66,7 @@ import { createVideoStudioToCanvasOpener } from './video-studio-to-canvas-migrat
 import { createStorageUsageService } from './storage-usage-service'
 import { launchArgumentsRelaunchedWithout } from './launch-argument-relaunch'
 import { createLoginQuietPeriod, hasLoginLaunchArgument, loginQuietPeriodMs, resolveLoginLaunch, shouldRevealInitialWindow, windowsAppUserModelId } from './login-launch'
-import { buildChatReplyQuitPrompt, buildCloseWindowWarning, buildUnfinishedRestartWorkPrompt, confirmQuitInterruptions, confirmUpdateRestart, confirmWindowsRestartWork, countUnsavedWorks, describeNotKept, describeUnsavedWorks, isRollbackInstall, resolveInstallableUpdateOnQuit, resolveInterruptibleInstallTask, stoppedByQuit, waitForUpdateInstallFailure, waitForWindowsUpdateHandoff, type ChatReplyQuitPrompt, type InterruptibleInstallTask, type UnfinishedRestartWork, type UnfinishedRestartWorkPrompt } from './quit-blocking-tasks'
+import { buildChatReplyQuitPrompt, buildCloseWindowWarning, buildUnfinishedRestartWorkPrompt, confirmQuitInterruptions, confirmUpdateRestart, confirmWindowsRestartWork, countUnsavedWorks, describeNotKept, describeUnsavedWorks, isRollbackInstall, resolveInstallableUpdateOnQuit, resolveInterruptibleInstallTask, stoppedByQuit, supportDraftLabels, waitForUpdateInstallFailure, waitForWindowsUpdateHandoff, type ChatReplyQuitPrompt, type InterruptibleInstallTask, type UnfinishedDomainWork, type UnfinishedRestartWork, type UnfinishedRestartWorkPrompt } from './quit-blocking-tasks'
 import { createUpdateInstallPrompter, selectQuitUpdate } from './update-install-prompt'
 import { LAUNCH_INSTALL_NOTICE_MS, QUIT_INSTALL_NOTICE_MS, buildAutoInstallNotice, canInstallUnattended, createPendingUpdateStore, decideLaunchInstall, decideQuitInstall, isBackgroundInstallFailed, isRelaunchAfterBackgroundInstall, memoizeUnattendedInstall, quitInstallPrompt, resolveDownloadedVersionToRecord, resolveLaunchInstallMode, resolveRecordToWriteAtLaunch, shouldStillInstallAtLaunch, undoLaunchInstallAttempt, undoQuitInstallAttempt, type LaunchInstallAttempt, type LaunchInstallMode, type QuitInstallAttempt } from './auto-update-install'
 import { createWindowResponsivenessGuard } from './window-responsiveness'
@@ -4134,8 +4134,7 @@ if (!hasSingleInstanceLock) {
       requestCloseDecision: async () => {
         const trayReady = applicationTray?.available ?? false
         // 1.0 自己画询问框。界面没答应（没接上、卡住）和没有托盘时，照旧用系统的框。
-        function closeStatus() {
-          const work = workLostOnQuit()
+        function closeStatus(work: readonly UnfinishedDomainWork[]) {
           // 还没存进素材文件夹的作品不是在跑的任务，另外说。
           const running = work.reduce((total, { count }) => total + count, 0) - countUnsavedWorks(work)
           // 智能体页和检测修复页自己报过的安装，不再从队列里算一次。
@@ -4144,23 +4143,45 @@ if (!hasSingleInstanceLock) {
           return { runningTaskCount: running + (installing && !reported ? 1 : 0), quitWarning: buildCloseWindowWarning(work, installing) }
         }
         if (trayReady) {
-          const status = closeStatus()
-          const lost = describeUnsavedWorks(workLostOnQuit(), '退出')
+          const work = workLostOnQuit()
+          const status = closeStatus(work)
+          const lost = describeUnsavedWorks(work, '退出')
           const choice = await askUiCloseChoice(lost ? { ...status, quitWarning: lost + (status.quitWarning ?? '') } : status)
           if (choice) return choice
         }
-        const { detail, buttons } = closeDecisionDialogText(process.platform, trayReady, describeNotKept(workLostOnQuit(), '退出'))
-        const { quitWarning } = closeStatus()
-        const result = await dialog.showMessageBox(mainWindow, {
-          type: 'question', title: closeTitle, message: '关闭窗口后如何处理？',
-          detail: quitWarning ? `${detail}\n${quitWarning}` : detail, buttons,
-          defaultId: trayReady ? 0 : 1, cancelId: trayReady ? 2 : 1,
-          // 默认不勾：不勾就和以前一样每次都问。选「返回」时勾了也不记。
-          checkboxLabel: `记住我的选择，以后不再询问（可在${uiPageNames().closeBehavior}中修改）`,
-          checkboxChecked: false,
-        })
-        const decision = trayReady ? result.response === 0 ? 'hide' : result.response === 1 ? 'quit' : 'cancel' : result.response === 0 ? 'quit' : 'cancel'
-        return { decision, remember: result.checkboxChecked }
+        // 系统框打开后截图仍可能回来。图、文分别记，文字存好后只剩截图就不用再问。
+        function supportAtRisk(work: readonly UnfinishedDomainWork[]) {
+          return [supportDraftLabels.screenshot, supportDraftLabels.text].filter(part =>
+            work.some(({ label, unsaved }) => unsaved && (label === part || label === supportDraftLabels.both)))
+        }
+        const warned = new Set<string>()
+        let work = workLostOnQuit()
+        let support = supportAtRisk(work)
+        let message = '关闭窗口后如何处理？'
+        for (;;) {
+          const { detail, buttons } = closeDecisionDialogText(process.platform, trayReady, describeNotKept(work, '退出'))
+          const { quitWarning } = closeStatus(work)
+          const login = support.length ? '如果登录已过期，请先点「返回」，重新登录原账号后再复制。' : ''
+          for (const part of support) warned.add(part)
+          const result = await dialog.showMessageBox(mainWindow, {
+            type: 'question', title: closeTitle, message,
+            detail: [login, detail, quitWarning].filter(Boolean).join('\n'), buttons,
+            defaultId: trayReady ? 0 : 1, cancelId: trayReady ? 2 : 1,
+            // 每次重问都重新选，不能把上一问的「记住」带到这次。
+            checkboxLabel: `记住我的选择，以后不再询问（可在${uiPageNames().closeBehavior}中修改）`,
+            checkboxChecked: false,
+          })
+          const decision = trayReady ? result.response === 0 ? 'hide' : result.response === 1 ? 'quit' : 'cancel' : result.response === 0 ? 'quit' : 'cancel'
+          if (decision === 'quit') {
+            work = workLostOnQuit()
+            support = supportAtRisk(work)
+            if (support.some(part => !warned.has(part))) {
+              message = '客服草稿有新内容，仍要强制退出吗？'
+              continue
+            }
+          }
+          return { decision, remember: result.checkboxChecked }
+        }
       },
       dismissCloseDecision: dismissUiCloseChoice,
       rememberCloseBehavior: async (closeBehavior) => {

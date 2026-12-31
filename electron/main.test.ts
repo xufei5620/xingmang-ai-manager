@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import vm from 'node:vm'
+import type { MessageBoxOptions } from 'electron'
 import ts from 'typescript'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAccountWorkGate } from './account-work-gate'
@@ -8,17 +9,22 @@ import { appReleaseDownloadUrl, appReleaseDownloadUrlFor } from './app-download-
 import { createBalanceAlerts } from './balance-alerts'
 import { LAUNCH_INSTALL_NOTICE_MS, buildAutoInstallNotice, decideLaunchInstall, resolvePreviousAutoInstallFailure, shouldStillInstallAtLaunch, undoLaunchInstallAttempt, type PendingUpdateRecord } from './auto-update-install'
 import { directCallPositions, enclosingFunction, innerFunction, mainWiringFiles, moduleFunction, parseWiringFile, readMainWiringSource, startupCallback } from './bootstrap/main-source.test-support'
+import { createCloseWindowRuntime } from './bootstrap/ui-domains/close-window'
+import { toolInstallWorkLabel } from './bootstrap/ui-domains/types'
 import { claudeDesktopOfflinePackagesUrl, claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-failure'
 import { feishuDeveloperConsoleUrl } from './codex-remote-channel'
 import { deepSeekPlatformApiKeysUrl } from './deepseek-platform'
 import { ipcEventChannels, type AccountSubscriptionSelf } from './ipc-contract'
 import { captureNotificationAccount, currentCliNotificationScope, setNotificationAccount } from './platform/renderer-delivery-bridge'
-import { isRollbackInstall } from './quit-blocking-tasks'
+import { askUiCloseChoice } from './platform/close-choice-bridge'
+import { buildCloseWindowWarning, countUnsavedWorks, describeNotKept, describeUnsavedWorks, isRollbackInstall, resolveInterruptibleInstallTask, stoppedByQuit, supportDraftLabels } from './quit-blocking-tasks'
 import { isAllowedExternalUrl } from './security'
 import { resolveUsableSubscription } from './subscription-summary'
+import type { PendingSupportDraft } from './ui-bridge/core/close-window-contract'
 import { selectQuitUpdate } from './update-install-prompt'
 import type { LaunchInstallNotice, UpdateSnapshot } from './updater'
-import { createWindowLifecycle } from './window-lifecycle'
+import { createWindowLifecycle, type WindowCloseDecision, type WindowLifecycleOptions } from './window-lifecycle'
+import { closeDecisionDialogText } from './window-presentation'
 
 // main.ts boots the whole app on import, so these read its source instead.
 function mainSource() {
@@ -689,6 +695,100 @@ describe('main process quit cleanup', () => {
     expect(all.match(/(?<![\w.])acceleration\?\.dispose\(\)/g)).toHaveLength(1)
     expect(all.match(/accelerationHosts\.dispose\(\)/g)).toHaveLength(1)
     expect(all).not.toMatch(/developmentAcceleration\?\.dispose\(\)/)
+  })
+})
+
+describe('main process system close dialog', () => {
+  // 只取真正交给窗口的回调。界面没接上时也走实际的草稿上报和关闭流程，不启动 Electron。
+  const { sourceText } = mainSource()
+  const start = sourceText.indexOf('requestCloseDecision: async')
+  const end = sourceText.indexOf('dismissCloseDecision:', start)
+  const script = ts.transpileModule(`({${sourceText.slice(start, end)}}).requestCloseDecision`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } })
+
+  async function close(tray: boolean, before: PendingSupportDraft | undefined, during: PendingSupportDraft | undefined, ...answers: WindowCloseDecision[]) {
+    const runtime = createCloseWindowRuntime({ mainWindow: () => null, showMainWindow: vi.fn(), nativeChat: null })
+    const report = (supportDraft?: PendingSupportDraft) => runtime.service.reportUnsaved({ boardCount: 0, supportDraft })
+    const prompts: MessageBoxOptions[] = []
+    const quit = vi.fn()
+    const remember = vi.fn()
+    const ask = vi.fn(askUiCloseChoice)
+    const showMessageBox = async (_window: unknown, options: MessageBoxOptions) => {
+      const answer = answers[prompts.length]
+      prompts.push(options)
+      if (!answer) throw new Error('Unexpected extra close dialog')
+      if (prompts.length === 1) await report(during)
+      const response = answer === 'cancel' ? options.cancelId : answer === 'hide' ? 0 : tray ? 1 : 0
+      return { response, checkboxChecked: prompts.length === 1 }
+    }
+    const requestCloseDecision = vm.runInNewContext(script.outputText, {
+      applicationTray: { available: tray }, process: { platform: 'win32' }, mainWindow: { isDestroyed: () => false },
+      askUiCloseChoice: ask, dialog: { showMessageBox }, closeTitle: '星芒', uiPageNames: () => ({ closeBehavior: '设置' }),
+      systemService: { inspectInstallationQueue: () => ({ activeKeys: ['runtime:node'], pendingKeys: [] }) },
+      workLostOnQuit: () => stoppedByQuit(runtime.activeWork?.() ?? []),
+      buildCloseWindowWarning, countUnsavedWorks, describeNotKept, describeUnsavedWorks, resolveInterruptibleInstallTask,
+      closeDecisionDialogText, toolInstallWorkLabel, supportDraftLabels,
+    }) as WindowLifecycleOptions['requestCloseDecision']
+    const lifecycle = createWindowLifecycle({
+      readPreference: () => 'ask', trayAvailable: () => tray, requestCloseDecision, rememberCloseBehavior: remember,
+      prepareToQuit: async () => {}, flushWindowState: async () => {}, show: vi.fn(), hide: vi.fn(), quit, onError: vi.fn(),
+    })
+    try {
+      await report(before)
+      const result = await lifecycle.requestClose()
+      expect(ask).toHaveBeenCalledTimes(tray ? 1 : 0)
+      return { prompts, result, quit, remember, remaining: stoppedByQuit(runtime.activeWork?.() ?? []) }
+    } finally {
+      lifecycle.dispose()
+      runtime.dispose?.()
+    }
+  }
+
+  it.each([false, true])('keeps a late support screenshot, text and the original preference on return (tray %s)', async (tray) => {
+    const { prompts, result, quit, remember, remaining } = await close(tray, 'text', 'both', 'quit', 'cancel')
+    expect(prompts).toHaveLength(2)
+    expect(prompts[0].detail).not.toContain('客服截图')
+    expect(prompts[1].detail).toContain('客服截图和未保存的文字在退出后不会保留')
+    expect(prompts[1].detail).toMatch(/登录已?过期.*重新登录原账号/s)
+    expect(prompts[1].detail).toContain('安装会中断')
+    expect(prompts[1].checkboxChecked).toBe(false)
+    expect(result).toBe('cancelled')
+    expect(remaining).toContainEqual(expect.objectContaining({ label: supportDraftLabels.both }))
+    expect(quit).not.toHaveBeenCalled()
+    expect(remember).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])('quits once only after confirming a late support screenshot (tray %s)', async (tray) => {
+    const { prompts, result, quit, remember } = await close(tray, undefined, 'screenshot', 'quit', 'quit')
+    expect(prompts).toHaveLength(2)
+    expect(prompts[1].detail).toContain('客服截图在退出后不会保留')
+    expect(result).toBe('quit-requested')
+    expect(quit).toHaveBeenCalledOnce()
+    expect(remember).not.toHaveBeenCalled()
+  })
+
+  it('also checks for new unsaved support text after warning about the screenshot', async () => {
+    const { prompts, result } = await close(false, 'screenshot', 'both', 'quit', 'cancel')
+    expect(prompts).toHaveLength(2)
+    expect(prompts[1].detail).toContain('未保存的文字')
+    expect(result).toBe('cancelled')
+  })
+
+  it.each([[undefined, undefined], ['screenshot', 'screenshot'], ['both', 'screenshot']] as const)(
+    'does not repeat a warning for saved text or already covered content (%s to %s)', async (before, during) => {
+      const { prompts, result, quit, remember } = await close(false, before, during, 'quit')
+      expect(prompts).toHaveLength(1)
+      expect(result).toBe('quit-requested')
+      expect(quit).toHaveBeenCalledOnce()
+      expect(remember).toHaveBeenCalledExactlyOnceWith('quit')
+    },
+  )
+
+  it('hides without repeating the dialog for a late screenshot', async () => {
+    const { prompts, result, quit, remember } = await close(true, undefined, 'screenshot', 'hide')
+    expect(prompts).toHaveLength(1)
+    expect(result).toBe('hidden')
+    expect(quit).not.toHaveBeenCalled()
+    expect(remember).toHaveBeenCalledExactlyOnceWith('tray')
   })
 })
 
@@ -1577,8 +1677,11 @@ describe('main process 1.0 UI shell wiring', () => {
     expect(sourceText).toMatch(/onUpdateQuitAborted: \(\) => \{\s*resumeNativeChatProcesses\(\)/)
     expect(sourceText).toContain('buildChatReplyQuitPrompt(mainRendererRelease?.rendererWork ?? [], workLostOnQuit())')
     expect(sourceText).toContain('mainRendererRelease?.rendererBusy === true || (uiServices?.activeWork().length ?? 0) > 0')
-    // 关窗口时的系统框选了退出就不再问第二遍，会没的东西要在这个框里说。
-    expect(sourceText).toContain("closeDecisionDialogText(process.platform, trayReady, describeNotKept(workLostOnQuit(), '退出'))")
+    // 系统框说的和拿来核对的必须是同一份，选「退出」以后再取一份。
+    const close = sourceText.slice(sourceText.indexOf('requestCloseDecision: async'), sourceText.indexOf('dismissCloseDecision:'))
+    expect(close).toMatch(/let work = workLostOnQuit\(\)\s+let support = supportAtRisk\(work\)/)
+    expect(close).toContain("closeDecisionDialogText(process.platform, trayReady, describeNotKept(work, '退出'))")
+    expect(close).toMatch(/await dialog\.showMessageBox\([\s\S]+if \(decision === 'quit'\) \{\s+work = workLostOnQuit\(\)\s+support = supportAtRisk\(work\)/)
 
     const suspendHookAt = sourceText.indexOf('uiServices?.onQuiesceBeforePaymentSuspend()')
     const paymentSuspendAt = sourceText.indexOf('paymentWindow.suspend(')
