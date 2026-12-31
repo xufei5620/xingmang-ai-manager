@@ -2760,6 +2760,37 @@ describe('teamwork interruptions', () => {
 describe('teamwork stop, restart and account change', () => {
   const never: FakeBehavior = () => undefined
 
+  it.each(['xingmang-account', 'official-account', 'customer-own-credential'] as const)(
+    'warns before a fresh review after stopping a partial reply paid by %s', async (billingSource) => {
+      const world = create(behaveWell(plan({}), { review: never }))
+      world.control.providers = providers.map((provider) => provider.providerId === 'deepseek'
+        ? { ...provider, billingSource }
+        : { ...provider, billingSource: billingSource === 'xingmang-account' ? 'official-account' : 'xingmang-account' })
+      const { teamworkId } = await startWithChecks(world, true)
+      await until(world, () => rounds(world, 'review').length === 1)
+      const first = rounds(world, 'review')[0]
+      expect(first.providerId).toBe('deepseek')
+      first.say('正在核对最后一项')
+      const stopped = unwrap(await world.domain.stop({ teamworkId }))
+      expect(stopped.tasks[0]).toMatchObject({ status: 'stopped', phase: 'review', reviews: [{ verdict: 'failed' }] })
+      expect(rounds(world, 'review')).toHaveLength(1)
+      await world.service.dispose()
+
+      const reopened = create(behaveWell(null))
+      const restored = await current(reopened)
+      for (const snapshot of [stopped, restored]) {
+        expect(Boolean(snapshot.tasks[0].interruption?.mayHaveCharged)).toBe(billingSource === 'xingmang-account')
+        if (billingSource === 'xingmang-account') expect(snapshot.tasks[0].interruption?.hasProgress).toBe(true)
+      }
+      expect(reopened.turns).toHaveLength(0)
+      unwrap(await reopened.domain.resume({ teamworkId, revision: restored.revision }))
+      const done = await until(reopened, ({ status }) => status === 'completed')
+      expect(rounds(reopened, 'work')).toHaveLength(0)
+      expect(rounds(reopened, 'review')).toHaveLength(1)
+      expect(rounds(reopened, 'review')[0].roundId).not.toBe(first.roundId)
+      expect(done.tasks[0].interruption).toBeNull()
+    })
+
   it('does not resume a later stop from an earlier header even if both show stopped', async () => {
     const world = create(behaveWell(plan({}), { work: never }))
     const { teamworkId } = await start(world)

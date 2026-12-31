@@ -1934,11 +1934,14 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     }
     for (const task of activeTasks(team)) {
       if (finishedStatuses.has(task.status) || task.status === 'waiting' || task.status === 'needs-decision' || task.status === 'interrupted') continue
-      const sent = running.some(({ round }) => round.taskId === task.plan.taskId)
-      if (task.phase === 'work' && sent) task.next = 'continue'
+      const live = running.find(({ round }) => round.taskId === task.plan.taskId)
+      if (task.phase === 'work' && live) task.next = 'continue'
       endRunningReview(task)
       task.status = 'stopped'
-      task.interruption = null
+      // 执行可以接着写，检查却总要另开对话。检查者已经回过字时，不能因为有进展就省掉扣费提醒。
+      task.interruption = live?.round.purpose === 'review' && live.text.trim() && usesBalance(team, live.round)
+        ? { kind: 'unknown-error', hasProgress: true, unconfirmed: false, mayHaveCharged: true }
+        : null
     }
     releaseLocks(team)
     closeSessions(team)
