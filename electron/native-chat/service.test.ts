@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { providerFillGapMs } from './service'
 import { networkFailureMessages } from '../network-failure'
 import type { ServiceProviderId } from './service-model'
-import { safeAccountError } from './service-runtime-errors'
+import { runtimeError, safeAccountError } from './service-runtime-errors'
 import { account, cleanUpServices, fixture } from './service.test-support'
 import { take } from './service-scope'
 import { conversationTooLargeMessage, mapErrorToNativeChatError, nativeChatRequestLimitBytes, NativeChatAdapterError, type NativeChatTiming } from './types'
@@ -913,6 +913,22 @@ describe('M1-27 native chat service', () => {
     expect(await next).toMatchObject({ ok: true })
     await f.idle()
     expect((await f.read(id)).messages.filter(message => message.role === 'assistant')).toHaveLength(2)
+  })
+
+  it.each([
+    ['the tool could not answer', 'native-chat.read-options.failed', (f: ReturnType<typeof fixture>) => f, 'app-server exited'],
+    ['the account could not be asked', 'native-chat.account-models.failed', (f: ReturnType<typeof fixture>) => {
+      f.listAccountModels.mockRejectedValue(runtimeError('NETWORK_ERROR'))
+      return f
+    }, 'NETWORK_ERROR'],
+  ])('leaves a redacted reason in the log when the models are missing because %s', async (_, event, arrange, reason) => {
+    const log = vi.fn()
+    const readOptionsError = event === 'native-chat.read-options.failed' ? new Error('app-server exited sk-private123456789') : undefined
+    const { chat } = arrange(fixture({ readOptionsError }, { log }))
+    const { providers } = take(await chat.listProviders({ includeUnverified: true }))
+    expect(providers.map(({ id, availability }) => [id, availability])).toContainEqual(['codex', 'unavailable'])
+    expect(log).toHaveBeenCalledWith(event, { providerId: 'codex', reason: expect.stringContaining(reason) })
+    expect(JSON.stringify(log.mock.calls)).not.toContain('private123456789')
   })
 
   it('logs only the tool, the step and the time, and forgets the tool after a failed turn', async () => {
