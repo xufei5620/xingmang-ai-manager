@@ -51,6 +51,34 @@ describe('measureDirectoryBytes', () => {
     await expect(measureDirectoryBytes(path.join(root, 'missing'))).resolves.toBe(0)
   })
 
+  it.each(['missing', 'replaced'])('rejects a vanished file count when the root is %s after listing', async (state) => {
+    const folder = path.join(root, 'works')
+    writeFile('works/photo.png', 30)
+    const measurement = measureDirectoryBytes(folder, {
+      requireComplete: true,
+      includeRootEntry() {
+        fs.renameSync(folder, path.join(root, 'offline'))
+        if (state === 'replaced') fs.mkdirSync(folder)
+        return true
+      },
+    })
+    await expect(measurement).rejects.toThrow()
+    expect(fs.statSync(path.join(root, 'offline/photo.png')).size).toBe(30)
+  })
+
+  it('keeps the other files counted when only a listed subfolder moves away', async () => {
+    writeFile('works/kept.png', 100)
+    writeFile('works/temp/saving.png', 50)
+    const folder = path.join(root, 'works')
+    await expect(measureDirectoryBytes(folder, {
+      requireComplete: true,
+      includeRootEntry(entry) {
+        if (entry.name === 'temp') fs.renameSync(path.join(folder, 'temp'), path.join(root, 'moved'))
+        return true
+      },
+    })).resolves.toBe(100)
+  })
+
   it('stops counting after the entry budget instead of walking forever', async () => {
     for (let index = 0; index < 5; index += 1) writeFile(`many/file-${index}`, 100)
     const counted = await measureDirectoryBytes(path.join(root, 'many'), { maximumEntries: 3 })

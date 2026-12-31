@@ -86,6 +86,27 @@ describe('createStorageUsageService', () => {
     await expect(withDownloads.service.inspect('downloads')).resolves.toEqual({ bytes: null, installing: true })
   })
 
+  it('reports unknown instead of a partial works size when the drive disappears before a nested read', async () => {
+    writeFile('XingmangAI/index.json', 10)
+    writeFile('XingmangAI/assets/photo.png', 90)
+    const { service, log } = fixture()
+    const works = path.join(root, 'XingmangAI')
+    const offline = path.join(root, 'offline')
+    const readdir = fs.promises.readdir
+    const read = vi.spyOn(fs.promises, 'readdir').mockImplementation(async (target, options) => {
+      if (target === path.join(works, 'assets')) fs.renameSync(works, offline)
+      return readdir(target, options)
+    })
+    try {
+      await expect(service.inspect('works')).resolves.toEqual({ bytes: null })
+      expect(log).toHaveBeenCalledWith('warn', 'storage', 'storage.measure.failed', expect.any(String), { part: 'works', code: 'ENOENT' })
+    } finally {
+      read.mockRestore()
+    }
+    fs.renameSync(offline, works)
+    await expect(service.inspect('works')).resolves.toEqual({ bytes: 100 })
+  })
+
   it('counts canvas project folders as AI works, each file once, and the same whichever site is current', async () => {
     writeFile('XingmangAI/user-7/2026-11-11/a.png', 1000)
     writeFile('XingmangAI/realms/api-account/user-3/2026-11-11/b.png', 200)

@@ -80,7 +80,7 @@ const MEASURE_CONCURRENCY = 16
  */
 const MAXIMUM_MEASURED_ENTRIES = 500_000
 
-// A running task saves by renaming, so what readdir just listed may be gone. Gone uses nothing and is not unknown.
+// A running task saves by renaming, so a single entry may disappear after readdir.
 function isGone(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === 'ENOENT'
 }
@@ -108,16 +108,20 @@ export interface MeasureDirectoryOptions {
 export async function measureDirectoryBytes(directory: string, options: MeasureDirectoryOptions = {}): Promise<number> {
   const gate = options.gate ?? createConcurrencyGate(MEASURE_CONCURRENCY)
   const maximumEntries = options.maximumEntries ?? MAXIMUM_MEASURED_ENTRIES
-  let rootStats: fs.Stats
+  function statRoot() {
+    return gate.run(() => fs.promises.stat(directory, { bigint: true }))
+  }
+  let rootStats: fs.BigIntStats
   try {
-    rootStats = await gate.run(() => fs.promises.stat(directory))
+    rootStats = await statRoot()
   } catch (error) {
     if (isGone(error)) return 0
     throw error
   }
-  if (!rootStats.isDirectory()) return rootStats.isFile() ? rootStats.size : 0
+  if (!rootStats.isDirectory()) return rootStats.isFile() ? Number(rootStats.size) : 0
   let total = 0
   let visited = 0
+  let skippedEntry = false
   const pending = [directory]
   while (pending.length && visited < maximumEntries) {
     const current = pending.pop()
@@ -127,6 +131,7 @@ export async function measureDirectoryBytes(directory: string, options: MeasureD
       entries = await gate.run(() => fs.promises.readdir(current, { withFileTypes: true }))
     } catch (error) {
       if (current === directory || (options.requireComplete && !isGone(error))) throw error
+      skippedEntry = true
       continue
     }
     const files: string[] = []
@@ -144,13 +149,20 @@ export async function measureDirectoryBytes(directory: string, options: MeasureD
         return stats.isFile() ? stats.size : 0
       } catch (error) {
         if (options.requireComplete && !isGone(error)) throw error
-        // Gone or locked since readdir listed it: counts as nothing.
+        skippedEntry = true
         return 0
       }
     }))
     for (const size of sizes) total += size
   }
   if (options.requireComplete && (visited > maximumEntries || pending.length > 0)) throw new Error('文件太多，未能算完占用空间')
+  // 单个文件改名可以跳过，但拔盘或换了整个文件夹也会报找不到。只在有漏项时复核一次。
+  if (skippedEntry) {
+    const current = await statRoot()
+    if (!current.isDirectory() || current.dev !== rootStats.dev || current.ino !== rootStats.ino) {
+      throw new Error('统计期间文件夹已变化')
+    }
+  }
   return total
 }
 
