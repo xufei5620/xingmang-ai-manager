@@ -50,12 +50,13 @@ function installSetupHost() {
   window.botCalls = []
   const listeners = new Set()
   let bot = null
+  let recovered = []
   let removed = null
   const review = location.search === '?bots-host=review' || location.search === '?bots-host=review-with-bot'
   let discarded = false
   let request = null
   const overview = () => ({
-    sessionRevision: 1, companions: bot && (bot.kind === 'custom' || bot.state !== 'setup-required') ? [bot] : [],
+    sessionRevision: 1, companions: bot && (bot.kind === 'custom' || bot.state !== 'setup-required') ? [...recovered, bot] : recovered,
     ...(['?bots-host=archives', '?bots-host=asking-archives'].includes(location.search) && { unreadable: 2, newerVersion: 1 }),
     needsCustomerCount: 0, recentRuns: [], suggestedKinds: ['news', 'tidy'].filter((kind) => kind !== bot?.kind), runsWithoutOpening: false,
   })
@@ -108,6 +109,12 @@ function installSetupHost() {
       if (['?bots-host=asking', '?bots-host=asking-archives'].includes(location.search) && !bot && !removed) {
         const { salesAskingBot } = await import('/xingmang/panels/fixtures/bots.ts')
         bot = salesAskingBot
+        window.reopenBots = async () => {
+          // 退出中止后，先恢复的 Bot 会在下一份存档读出前发出总览。主动查询会等全部读完。
+          const { newsBot } = await import('/xingmang/panels/fixtures/bots.ts')
+          recovered = [newsBot]
+          for (const listener of listeners) listener({ type: 'overview-changed', sessionRevision: 1, overview: { ...overview(), companions: recovered } })
+        }
         window.repeatBotQuestion = () => {
           bot = structuredClone(salesAskingBot)
           for (const listener of listeners) listener({ type: 'companion-changed', sessionRevision: 1, detail: bot })
@@ -1015,6 +1022,25 @@ export default function register({ check, open, visit }) {
 
   check('removing a bot retires its unfinished question and lets the window idle', page => removeBotWithQuestion(page, 'asking'))
   check('removing a bot with a question still works alongside other unreadable archives', page => removeBotWithQuestion(page, 'asking-archives'))
+
+  check('a partial bot list after an aborted quit keeps the next answer busy until the bot is deleted', async (page) => {
+    await enter(page, 'asking')
+    const sales = page.locator('.bots-entry').getByText('销售对账')
+    const answer = page.locator('.bots-question input')
+    await sales.click()
+    await answer.fill('月底核对')
+    await button(page, '返回首页').click()
+    await answer.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.reopenBots())
+    await page.locator('.xm-sidebar').getByRole('button', { name: /^Bot/ }).click()
+    await sales.click()
+    assert.equal(await answer.inputValue(), '月底核对')
+    assert.deepEqual(await page.evaluate(() => window.botActivity.map(({ busy }) => busy)), [false, true])
+    await clickInSmallWindow(button(page, '删除 Bot'))
+    await clickInSmallWindow(button(page.getByRole('dialog', { name: '删除 Bot' }), '删除'))
+    await button(page, '撤销').waitFor()
+    assert.deepEqual(await page.evaluate(() => window.botActivity.map(({ busy }) => busy)), [false, true, false])
+  })
 
   check('bot question drafts keep the answer, remember switch and edited note across page visits', async (page) => {
     await enter(page, 'asking')

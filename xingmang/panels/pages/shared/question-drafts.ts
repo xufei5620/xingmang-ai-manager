@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useState } from 'react'
 import type { ChatConversationDetail, ChatDomainService, ChatQuestionItem } from '../../../core/chat-contract'
-import type { CompanionDomainService } from '../../../core/companion-contract'
+import type { CompanionDomainService, CompanionOverview } from '../../../core/companion-contract'
+import type { UiResult } from '../../../core/common'
 import type { GroupChatDomainService } from '../../../core/group-chat-contract'
 
 /** 只活到这次登录结束。预览和没有登录范围的窗口只用组件自己的状态。 */
@@ -55,10 +56,10 @@ function discard(scope: object, key: string) {
 interface QuestionOwners {
   chat: Pick<ChatDomainService, 'subscribe'>
   groupChat?: Pick<GroupChatDomainService, 'subscribe'>
-  bots?: Pick<CompanionDomainService, 'subscribe'>
+  bots?: Pick<CompanionDomainService, 'subscribe'> & { getOverview(): Promise<UiResult<CompanionOverview>> }
 }
 
-/** 切页时列表也可能是空的。只认本次登录的删除通知，Bot 则看主程序发来的总览。 */
+/** 切页时列表也可能是空的。只认本次登录的删除通知，Bot 则等主程序读完存档再核对。 */
 export function watchQuestionOwners(scope: object, revision: number, { chat, groupChat, bots }: QuestionOwners) {
   const { active } = statusOf(scope)
   // 续期后旧草稿对应的 Bot 可能正是读不出来的那份。这次已看到过的，不受其他坏存档影响。
@@ -79,17 +80,41 @@ export function watchQuestionOwners(scope: object, revision: number, { chat, gro
       if (event.type !== 'group-removed' || event.sessionRevision !== revision) return
       remove(({ source, owner }) => source === 'group' && owner === event.groupId)
     })
+    let checking: DraftStatus['active'] | undefined
     const stopBots = bots?.subscribe((event) => {
       if (event.sessionRevision !== revision) return
-      if (event.type === 'companion-changed') unconfirmedBots.delete(event.detail.companionId)
+      if (event.type === 'companion-changed') {
+        unconfirmedBots.delete(event.detail.companionId)
+        for (const [key, { id }] of checking ?? []) if (id.owner === event.detail.companionId) checking?.delete(key)
+      }
       if (event.type !== 'overview-changed' || event.overview.sessionRevision !== revision) return
-      const { overview } = event
-      if (!overview.unreadable && !overview.newerVersion) unconfirmedBots.clear()
-      const present = new Set(overview.companions.map(({ companionId }) => companionId))
+      const present = new Set(event.overview.companions.map(({ companionId }) => companionId))
       for (const owner of present) unconfirmedBots.delete(owner)
-      remove(({ source, owner }) => source === 'bot' && !present.has(owner) && !unconfirmedBots.has(owner))
+      // 重新登录和退出中止都会逐个恢复 Bot。前一份更新时发出的总览不含后面的存档，
+      // 即使没有坏档也不能据此清稿。只有主动读取的总览会等整轮恢复结束。
+      const missing = new Map([...active].filter(([, { id }]) => id.source === 'bot' && !present.has(id.owner)))
+      if (!missing.size) {
+        checking = undefined
+        return
+      }
+      if (checking?.size === missing.size && [...missing].every(([key, draft]) => checking?.get(key) === draft)) return
+      checking = missing
+      void bots.getOverview().then((result) => {
+        if (checking !== missing) return
+        checking = undefined
+        if (!result.ok || result.data.sessionRevision !== revision) return
+        const { companions, unreadable, newerVersion } = result.data
+        for (const { companionId } of companions) unconfirmedBots.delete(companionId)
+        for (const [key, draft] of missing) {
+          const { owner } = draft.id
+          if (active.get(key) !== draft || companions.some(bot => bot.companionId === owner)) continue
+          if ((unreadable || newerVersion) && unconfirmedBots.has(owner)) continue
+          discard(scope, key)
+        }
+      }, () => { if (checking === missing) checking = undefined })
     })
     return () => {
+      checking = undefined
       stopChat()
       stopGroups?.()
       stopBots?.()

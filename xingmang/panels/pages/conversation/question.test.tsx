@@ -3,6 +3,7 @@ import fc from 'fast-check'
 import { describe, expect, it, vi } from 'vitest'
 import type { ChatConversationDetail, ChatMessageRecord, ChatQuestionItem, ChatQuestionPromptRequest } from '../../../core/chat-contract'
 import type { CompanionDomainEvent } from '../../../core/companion-contract'
+import type { UiResult } from '../../../core/common'
 import { emptyOverview, overview } from '../../fixtures/bots'
 import { askQuestions, questionScenarios } from '../../fixtures/questions'
 import { buildConversationFixture } from '../../fixtures/conversation'
@@ -123,31 +124,97 @@ describe('question drafts within a login', () => {
     stop()
   })
 
-  it('keeps a carried bot draft until the renewed session can distinguish removal from a failed read', () => {
+  function watchBots(scope: object) {
+    const listeners = new Set<(event: CompanionDomainEvent) => void>()
+    const getOverview = vi.fn(async (): Promise<UiResult<typeof overview>> => ({ ok: true, data: { ...overview, sessionRevision: 2 } }))
+    const bots = {
+      getOverview,
+      subscribe(listener: (event: CompanionDomainEvent) => void) {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+    }
+    const stop = watchQuestionOwners(scope, 2, { chat: { subscribe: () => () => undefined }, bots })
+    function publish(snapshot: typeof overview, sessionRevision = 2) {
+      for (const listener of listeners) listener({ type: 'overview-changed', sessionRevision, overview: { ...snapshot, sessionRevision } })
+    }
+    return { getOverview, publish, stop, listeners }
+  }
+
+  it.each(['renewal', 'aborted quit'])('keeps the next bot answer during partial recovery after %s until removal is confirmed', async (reason) => {
+    const scope = {}
+    const store = createQuestionDraftStore(keepQuestionProgress)
+    const bot = questionDraftId('bot', 'sales', conversationId, turnId, requestId)
+    const busy: boolean[] = []
+    const unsubscribe = subscribeQuestionDrafts(scope, () => busy.push(hasQuestionDraft(scope)))
+    store.write(scope, bot, written, [single])
+    const { getOverview, publish, stop } = watchBots(scope)
+    const first = { ...overview, companions: overview.companions.filter(({ companionId }) => companionId === 'news') }
+    if (reason === 'aborted quit') publish(overview)
+    publish(first)
+    expect(store.read(scope, bot)).toEqual(written)
+    await Promise.resolve()
+    expect(store.read(scope, bot)).toEqual(written)
+    expect(busy).toEqual([true])
+    publish(overview)
+    getOverview.mockResolvedValueOnce({ ok: true, data: { ...first, sessionRevision: 2 } })
+    publish(first)
+    await Promise.resolve()
+    expect(store.read(scope, bot)).toBeUndefined()
+    expect(busy).toEqual([true, false])
+    stop()
+    unsubscribe()
+  })
+
+  it('ignores failed, outdated and superseded checks for missing bots', async () => {
+    const scope = {}
+    const store = createQuestionDraftStore(keepQuestionProgress)
+    const bot = questionDraftId('bot', 'sales', conversationId, turnId, requestId)
+    store.write(scope, bot, written, [single])
+    const { getOverview, publish, stop } = watchBots(scope)
+    const removed = { ok: true as const, data: { ...emptyOverview, sessionRevision: 2 } }
+    getOverview.mockRejectedValueOnce(new Error('unavailable'))
+    publish(emptyOverview)
+    await Promise.resolve()
+    expect(store.read(scope, bot)).toEqual(written)
+    getOverview.mockResolvedValueOnce({ ok: true, data: emptyOverview })
+    publish(emptyOverview)
+    await Promise.resolve()
+    expect(store.read(scope, bot)).toEqual(written)
+    getOverview.mockResolvedValueOnce(removed)
+    publish(emptyOverview)
+    publish(overview)
+    await Promise.resolve()
+    expect(store.read(scope, bot)).toEqual(written)
+    getOverview.mockResolvedValueOnce(removed)
+    publish(emptyOverview)
+    const edited = { answers: writeText({}, single, '后来又写了几句'), index: 0 }
+    store.write(scope, bot, edited, [single])
+    await Promise.resolve()
+    expect(store.read(scope, bot)).toEqual(edited)
+    getOverview.mockResolvedValueOnce(removed)
+    publish(emptyOverview)
+    stop()
+    await Promise.resolve()
+    expect(store.read(scope, bot)).toEqual(edited)
+  })
+
+  it('keeps a carried bot draft until the renewed session can distinguish removal from a failed read', async () => {
     const scope = {}
     const store = createQuestionDraftStore(keepQuestionProgress)
     const bot = questionDraftId('bot', 'sales', conversationId, turnId, requestId)
     const group = questionDraftId('group', 'sales', turnId, requestId)
     for (const key of [bot, group]) store.write(scope, key, written, [single])
-    const listeners = new Set<(event: CompanionDomainEvent) => void>()
-    const stop = watchQuestionOwners(scope, 2, {
-      chat: { subscribe: () => () => undefined },
-      bots: {
-        subscribe(listener) {
-          listeners.add(listener)
-          return () => { listeners.delete(listener) }
-        },
-      },
-    })
-    function publish(snapshot: typeof overview, sessionRevision = 2) {
-      for (const listener of listeners) listener({ type: 'overview-changed', sessionRevision, overview: { ...snapshot, sessionRevision } })
-    }
+    const { getOverview, publish, stop, listeners } = watchBots(scope)
+    getOverview.mockResolvedValue({ ok: true, data: { ...emptyOverview, sessionRevision: 2, unreadable: 1 } })
     publish(emptyOverview, 1)
     publish({ ...emptyOverview, unreadable: 1 })
+    await Promise.resolve()
     expect(store.read(scope, bot)).toEqual(written)
     publish({ ...overview, unreadable: 1 })
     expect(store.read(scope, bot)).toEqual(written)
     publish({ ...emptyOverview, unreadable: 1 })
+    await Promise.resolve()
     expect(store.read(scope, bot)).toBeUndefined()
     expect(store.read(scope, group)).toEqual(written)
     stop()
