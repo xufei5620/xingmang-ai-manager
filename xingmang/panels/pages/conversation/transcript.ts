@@ -96,6 +96,23 @@ export function sameMessages(left: ReadonlyArray<ChatMessageRecord>, right: Read
   return left.length === right.length && left.every((message, index) => message === right[index])
 }
 
+/** 只读步骤后可能没有新的回答记录。页面和已读观察器要认同一段正文，不能借用上一轮。 */
+export function replyForReading(messages: ReadonlyArray<ChatMessageRecord>): ChatMessageRecord | undefined {
+  const last = messages.at(-1)
+  if (last?.role === 'assistant') return last
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (message.turnId !== last?.turnId || message.status !== 'completed' || message.stopReason || message.failure || message.question) return
+    if (message.role === 'assistant') {
+      if (message.content.trim()) return message
+      continue
+    }
+    const { activity } = message
+    if (message.role !== 'tool' || activity?.status !== 'completed' || activity.awaitingApproval
+      || !['read-file', 'list-directory', 'search', 'web'].includes(activity.kind)) return
+  }
+}
+
 function sumDurations(activities: ReadonlyArray<ChatActivityRecord>): number | undefined {
   const known = activities.flatMap(({ durationMs }) => durationMs === undefined ? [] : [durationMs])
   return known.length > 0 ? known.reduce((total, value) => total + value, 0) : undefined

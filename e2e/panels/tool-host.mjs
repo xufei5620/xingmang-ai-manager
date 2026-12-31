@@ -846,11 +846,11 @@ export default function register({ check, open }) {
     await page.getByRole('button', { name: /处理过程/ }).waitFor()
   }
 
-  async function openProcessReply(page, kind, text, steps = 1) {
+  async function openProcessReply(page, kind, text, steps = 1, trailingNewline = true) {
     await page.setViewportSize({ width: 960, height: 560 })
     await enter(page, { from: null })
-    // 模拟关掉软件时已经存好的整轮记录，最后一条只有换行，未读状态由主程序另存。
-    await page.evaluate(({ id, kind, text, steps }) => {
+    // 已存的整轮记录可能在步骤后只有换行，也可能直接结束。未读状态由主程序另存。
+    await page.evaluate(({ id, kind, text, steps, trailingNewline }) => {
       window.homeHost.finish(id, '\n', true)
       const key = 'home-host:conversations:7'
       const saved = JSON.parse(sessionStorage.getItem(key))
@@ -862,9 +862,10 @@ export default function register({ check, open }) {
         activity: { activityId: `work-${i}`, sequence: i + 1, kind: i % 2 ? 'command' : kind, status: 'completed' },
       }))
       process.splice(Math.floor(steps / 2), 0, { ...end, messageId: 'body', content: text })
-      detail.messages = [{ ...end, messageId: 'ask', role: 'user', content: detail.title }, ...process, end]
+      detail.messages = [{ ...end, messageId: 'ask', role: 'user', content: detail.title }, ...process]
+      if (trailingNewline) detail.messages.push(end)
       sessionStorage.setItem(key, JSON.stringify(saved))
-    }, { id: answeringId, kind, text, steps })
+    }, { id: answeringId, kind, text, steps, trailingNewline })
     await reopenAnswer(page)
     await page.locator('.conversation-reply-footer time').waitFor()
     await markIs(row(page, answering), '有新回答')
@@ -896,6 +897,19 @@ export default function register({ check, open }) {
       assert.deepEqual(await marks(row(page, answering)), [])
     })
   }
+
+  check('a folded reply ending with a file read and no final text clears once after the body and end are seen', async (page) => {
+    await openProcessReply(page, 'read-file', '只读前的回答' + '\n\n核对明细。'.repeat(60), 1, false)
+    const body = page.locator('.conversation-process').getByText('只读前的回答', { exact: true })
+    await body.evaluate(node => node.scrollIntoView({ block: 'center' }))
+    await expectReads(page, 0)
+    await page.locator('.conversation-reply-footer time').scrollIntoViewIfNeeded()
+    await page.waitForFunction(() => window.homeHost.calls.some(([name]) => name === 'read'), undefined, { timeout: 5000 })
+    assert.deepEqual((await calls(page, 'read')).map(input => input.conversationId), [answeringId])
+    await reopenAnswer(page)
+    await expectReads(page, 0)
+    assert.deepEqual(await marks(row(page, answering)), [])
+  })
 
   check('a folded reply skipped on the way to the end stays unread until its body is seen', async (page) => {
     await openProcessReply(page, 'read-file', '夹在中间的正文', 50)

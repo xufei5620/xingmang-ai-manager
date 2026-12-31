@@ -14,7 +14,7 @@ import type { QuestionLogEntry } from './question-log'
 import { QuestionRecord, UnansweredQuestion } from './QuestionRecord'
 import { Step, StepRow, Subagents, Thinking } from './Steps'
 import { describeInstalling, describeRecharged, describeStop, resumeAction, retryChargeWarning, type NoticeActionId, type StopCause, type StopNotice } from './stop-notice'
-import { buildTurn, sameMessages, splitAtRecords, type TranscriptItem, type TurnStop } from './transcript'
+import { buildTurn, replyForReading, sameMessages, splitAtRecords, type TranscriptItem, type TurnStop } from './transcript'
 
 export interface TranscriptActions extends MarkdownActions, FileChangeActions {
   /** turnId 是停下来的那一轮；还没有轮次的（一句话没发成）就没有。 */
@@ -155,8 +155,8 @@ function TurnContent(props: TurnViewProps) {
   const { turnId, messages, active, latest, lastStop, waiting, planMarkdown, questions, actions, providerName } = props
   const turn = useMemo(() => buildTurn({ turnId, messages }, { active, lastStop, questions }), [active, lastStop, messages, questions, turnId])
   const { user, items, process, stop, fileChanges } = turn
-  const lastMessage = latest ? messages.at(-1) : undefined
-  const foldedReply = lastMessage?.role === 'assistant' && !turn.answerText && !fileChanges
+  const reply = latest ? replyForReading(messages) : undefined
+  const foldedReply = reply && !turn.answerText && !fileChanges
     ? findLast(process, (item) => item.type === 'text') : undefined
   const [seenBody, setSeenBody] = useState<string>()
   const waitingForBody = foldedReply !== undefined && seenBody !== foldedReply.key
@@ -211,9 +211,9 @@ function TurnContent(props: TurnViewProps) {
             <div className="conversation-reply-footer">
               {turn.answerText && <IconButton icon="copy" iconSize={16} label="复制" onClick={() => actions.onCopy(turn.answerText, 'text')} />}
               {/* 宿主在打开对话时就开始观察终点。保持同一个节点，正文没看到前只显示普通时间。 */}
-              <time dateTime={turn.finishedAt} data-reply-end={turn.answerText || fileChanges ? lastMessage?.messageId : undefined}>
+              <time dateTime={turn.finishedAt} data-reply-end={turn.answerText || fileChanges ? reply?.messageId : undefined}>
                 {(!foldedReply || waitingForBody) && clock}
-                {foldedReply && <span data-reply-end={lastMessage?.messageId} hidden={waitingForBody}>{!waitingForBody && clock}</span>}
+                {foldedReply && <span data-reply-end={reply?.messageId} hidden={waitingForBody}>{!waitingForBody && clock}</span>}
               </time>
             </div>
           )}

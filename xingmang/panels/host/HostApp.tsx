@@ -24,6 +24,7 @@ import { teamworkCard } from '../pages/app-center/app-presentation'
 import { FeatureUnavailable, unavailableAdvice } from '../pages/error/FeatureUnavailable'
 import { PageError } from '../pages/error/PageError'
 import type { ConversationHeader } from '../pages/conversation/ConversationFrame'
+import { replyForReading } from '../pages/conversation/transcript'
 import type { ComposerProvider, HeroPreferences } from '../pages/home/types'
 import { RestartNoteDialog } from '../pages/settings/UpdateDialogs'
 import type { SettingsActionResult } from '../pages/settings/use-settings-action'
@@ -687,7 +688,13 @@ export function HostApp(props: HostAppProps) {
   const opened = talkId === null ? undefined : chatState.conversations[talkId]
   const showingTalk = hostState.phase === 'signed-in' && signingInTo === null && !switchingAccount && openSettings === null && panel === null
   const visibleDetail = showingTalk && opened?.status === 'ready' && !opened.detailStale ? opened.detail : undefined
-  const shownDetail = opened?.outgoing ? undefined : visibleDetail
+  const shownDetail = useMemo(() => {
+    if (opened?.outgoing || !visibleDetail) return
+    if (visibleDetail.messages.at(-1)?.role !== 'tool') return visibleDetail
+    // 只给已读观察器指明回答，页面仍按原顺序显示正文和后面的步骤。
+    const reply = replyForReading(visibleDetail.messages)
+    return reply && { ...visibleDetail, messages: [reply] }
+  }, [opened?.outgoing, visibleDetail])
   const talkStatuses = useTalkStatuses(activeBridge?.chat, owner, shownDetail, chat?.refreshAnswer)
   const unfinished = useUnfinishedConversation(
     activeBridge?.chat, hostState.phase === 'signed-in' ? owner : null, hostState.sessionRevision, visibleDetail?.conversationId, notify,

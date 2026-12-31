@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import type { ChatMessageRecord } from '../../../core/chat-contract'
 import { allFeatures } from '../../fixtures/open-features'
 import { conversationScenarios } from '../../fixtures/conversation'
 import { ConversationPreview } from '../../fixtures/ConversationPreview'
@@ -45,6 +46,24 @@ describe('the conversation page', () => {
     expect(folded).toMatch(/<[^>]*data-reply-end="end"[^>]*hidden/)
     expect(draw(' ', '\n')).not.toContain('data-reply-end')
     expect(draw('检查完毕', '没有变动')).toMatch(/<time [^>]*data-reply-end="end">/)
+  })
+
+  it.each(['read-file', 'list-directory', 'search', 'web'] as const)('waits for the folded reply when %s ends the turn without another message', (kind) => {
+    const first = { turnId: 'one', messageId: 'first', role: 'assistant', content: '正在核对', status: 'completed', createdAt: '2026-12-26T06:32:00.000Z' } as const
+    const body = { ...first, messageId: 'body', content: '本轮的回答' }
+    const step = { ...first, messageId: 'work', role: 'tool', content: '核对明细', activity: { activityId: 'read', kind, sequence: 1, status: 'completed' } } as const
+    const draw = (messages: ChatMessageRecord[]) =>
+      renderToStaticMarkup(<ConversationPreview scenario={{ detail: { messages } }} openFeatures={allFeatures} onNotify={() => undefined} />)
+    const html = draw([first, body, step])
+    expect(html).toContain('处理过程')
+    expect(html).toMatch(/<span [^>]*data-reply-end="body"[^>]*hidden/)
+    expect(html).not.toContain('data-reply-end="work"')
+    expect(draw([step])).not.toContain('data-reply-end')
+    expect(draw([{ ...body, turnId: 'earlier' }, step])).not.toContain('data-reply-end')
+    expect(draw([{ ...body, content: ' \n' }, step])).not.toContain('data-reply-end')
+    expect(draw([{ ...body, status: 'streaming' }, step])).not.toContain('data-reply-end')
+    expect(draw([body, { ...step, activity: { ...step.activity, status: 'running' } }])).not.toContain('data-reply-end')
+    expect(draw([body, { ...step, activity: { ...step.activity, kind: 'edit-file' } }])).not.toContain('data-reply-end')
   })
 
   it.each([
