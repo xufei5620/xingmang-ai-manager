@@ -416,6 +416,23 @@ export default function register({ check, open, visit }) {
     await expectView(true, seen)
   }, { dueMail: true })
 
+  checkReader('mail acknowledges simultaneous clicks once and keeps the next reminder actionable', async (page) => {
+    const toast = page.locator('.xm-toast')
+    const confirm = toast.getByRole('button', { name: '知道了' })
+    const receipts = () => page.evaluate(() => window.mailViews.filter((input) => input.seenReminderId))
+    await toast.getByText(/续费确认/).waitFor()
+    // 在下一条提醒绘制前触发同一条的两次确认，普通双击可能点到下一条。
+    await confirm.evaluate((button) => {
+      button.click()
+      button.click()
+    })
+    await toast.getByText(/确认参会/).waitFor()
+    assert.deepEqual(await receipts(), [{ seenReminderId: 'old-mail' }])
+    await confirm.click()
+    await toast.waitFor({ state: 'detached' })
+    assert.deepEqual(await receipts(), [{ seenReminderId: 'old-mail' }, { seenReminderId: 'other-mail' }])
+  }, { dueMail: 'messages' })
+
   checkReader('mail reopens the selected reminder from messages after its toast expires and only confirms that one', async (page, button) => {
     const toast = page.locator('.xm-toast')
     await toast.getByText(/续费确认/).waitFor()

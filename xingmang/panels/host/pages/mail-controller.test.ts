@@ -15,16 +15,16 @@ function fail(customerMessage: string) {
   return { ok: false as const, error: { code: 'NOT_AVAILABLE_FOR_MAIL' as const, customerMessage, retryable: false } }
 }
 
-function delayed() {
-  let finish: (value: Awaited<ReturnType<MailApi['changeMail']>>) => void = () => undefined
-  const reply = new Promise<Awaited<ReturnType<MailApi['changeMail']>>>((resolve) => { finish = resolve })
+function delayed<T = Awaited<ReturnType<MailApi['changeMail']>>>() {
+  let finish: (value: T) => void = () => undefined
+  const reply = new Promise<T>((resolve) => { finish = resolve })
   return { read: () => reply, finish }
 }
 
-function createFixture({ changeMail }: Pick<MailApi, 'changeMail'>) {
-  const change = vi.fn(changeMail)
+function createFixture({ changeMail, getState = async () => ok(mailState) }: Partial<Pick<MailApi, 'changeMail' | 'getState'>>) {
+  const change = vi.fn<MailApi['changeMail']>(changeMail)
   const api = {
-    getState: async () => ok(mailState),
+    getState,
     getReport: async () => ok(report),
     readMail: async ({ mailId }) => ok(mailBodies[mailId]!),
     changeMail: change,
@@ -40,6 +40,47 @@ function createFixture({ changeMail }: Pick<MailApi, 'changeMail'>) {
     async settle() { await vi.waitFor(() => expect(controller.getSnapshot().report).toBe(report)) },
   }
 }
+
+describe('mail reminder receipts', () => {
+  const reminder = { reminderId: ref.mailId, summary: '报价', dueDate: '2027-01-02', mail: null }
+  const seen = { seenReminderId: ref.mailId }
+
+  it('sends one pending receipt per reminder even when two messages have the same summary', async () => {
+    const pending = delayed<Awaited<ReturnType<MailApi['getState']>>>()
+    const reminders = [reminder, { ...reminder, reminderId: 'mia' }]
+    const getState = vi.fn<MailApi['getState']>().mockResolvedValueOnce(ok({ ...mailState, reminders }))
+      .mockImplementationOnce(pending.read).mockResolvedValue(ok(mailState))
+    const fixture = createFixture({ getState })
+    await fixture.settle()
+    const [first, second] = fixture.toasts
+    first!.onAction!()
+    second!.onAction!()
+    await Promise.resolve()
+    first!.onAction!()
+    expect(getState.mock.calls).toEqual([[{ viewingMail: true }], [seen], [{ seenReminderId: 'mia' }]])
+    pending.finish(ok(mailState))
+    fixture.stop()
+  })
+
+  it('shares a cached mail receipt with the reminder action and allows a retry after a lost reply', async () => {
+    const state = { ...mailState, reminders: [{ ...reminder, mail: ref }] }
+    const getState = vi.fn<MailApi['getState']>().mockResolvedValueOnce(ok(state))
+      .mockRejectedValueOnce(new Error('lost')).mockResolvedValue(ok(mailState))
+    const fixture = createFixture({ getState })
+    await fixture.settle()
+    const view = { screen: 'report' as const, ...ref }
+    fixture.controller.show(view)
+    await vi.waitFor(() => expect(fixture.controller.getSnapshot().body?.mailId).toBe(ref.mailId))
+    fixture.controller.show({ screen: 'report', reportId, mailId: null })
+    fixture.toasts[0]!.onAction!()
+    fixture.controller.show(view)
+    await vi.waitFor(() => expect(fixture.toasts[1]?.text).toBe('没能保存查看记录，下次还会提醒'))
+    expect(getState.mock.calls).toEqual([[{ viewingMail: true }], [seen]])
+    fixture.controller.show(view)
+    expect(getState.mock.calls).toEqual([[{ viewingMail: true }], [seen], [seen]])
+    fixture.stop()
+  })
+})
 
 describe('mail mark confirmation', () => {
   it('waits before closing and offering undo, then reports an undo failure without reverting the saved mark', async () => {

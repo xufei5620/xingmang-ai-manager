@@ -101,6 +101,7 @@ export function createMailController(options: MailControllerOptions): MailContro
   let reminders = new AbortController()
   let reminderRequest: PageRequest<string> | undefined
   const queuedReminders = new Map<string, () => void>()
+  const confirmingReminders = new Map<string, AbortSignal>()
   let reading = new Set<string>()
   let isRunning = false
   let readingState: symbol | undefined
@@ -293,11 +294,17 @@ export function createMailController(options: MailControllerOptions): MailContro
 
   /** 原汇报已清理、或正文已有缓存时，不会再发 readMail，需要单独回执。 */
   async function confirmReminder(reminderId: string, signal: AbortSignal): Promise<void> {
-    if (signal.aborted) return
-    const result = await settle(api.getState({ seenReminderId: reminderId }))
-    if (!result.ok && !signal.aborted) {
-      memory.shownReminders.delete(reminderId)
-      notify({ text: '没能保存查看记录，下次还会提醒' })
+    // 浮条和正文可能同时确认同一封信。旧登录的回音不能放行新登录正在等的同名回执。
+    if (signal.aborted || confirmingReminders.get(reminderId) === signal) return
+    confirmingReminders.set(reminderId, signal)
+    try {
+      const result = await settle(api.getState({ seenReminderId: reminderId }))
+      if (!result.ok && !signal.aborted) {
+        memory.shownReminders.delete(reminderId)
+        notify({ text: '没能保存查看记录，下次还会提醒' })
+      }
+    } finally {
+      if (confirmingReminders.get(reminderId) === signal) confirmingReminders.delete(reminderId)
     }
   }
 
