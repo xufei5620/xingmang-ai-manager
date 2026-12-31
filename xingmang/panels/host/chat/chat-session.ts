@@ -1833,7 +1833,8 @@ export function createChatSession(options: ChatSessionOptions) {
       // 拖放没有按钮可以变灰，不说一声客户会以为加上了。
       if (picking.has(id)) return typeof from === 'object' ? notify(dropAgainHint) : undefined
       const { modelId } = id === null ? choices[providerId] ?? emptyChoice : choiceFor(id)
-      const acceptsImages = providerOf(providerId).models.find((model) => model.id === modelId)?.acceptsImages ?? true
+      const provider = retryProvider(providerOf(providerId), view)
+      const acceptsImages = provider.models.find((model) => model.id === modelId)?.acceptsImages ?? true
       const dropped = typeof from === 'object' ? from : undefined
       if (dropped && dropped.folders > 0) notify(folderDropHint)
       if (dropped && dropped.files.length === 0) return

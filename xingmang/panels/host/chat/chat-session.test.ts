@@ -204,6 +204,35 @@ describe('DeepSeek model selection', () => {
     expect(view('old')?.text).toBe('保留下一句')
   })
 
+  it.each(['paste', 'dialog', 'drop'] as const)('checks %s against the resumed conversation models instead of the home list', async source => {
+    const options = catalog(flash, pro)
+    const selectAttachments = vi.fn<ChatBridgeService['selectAttachments']>(async () =>
+      uiOk({ canceled: true, added: [], limits: options.attachmentLimits }))
+    const { session, stored } = await open({
+      listProviders: async () => uiOk(catalog(flash)),
+      getProviderOptions: async ({ providerId }) => uiOk({
+        ...options.providers[0], providerId, selectedModelId: pro, selectedPermissionMode: 'ask',
+        selectedInteractionMode: 'default', selectedReasoningEffort: null, selectedFastMode: null,
+        attachmentWarnings: [], attachmentLimits: options.attachmentLimits,
+      }),
+      selectAttachments,
+    })
+    stored.set('old', createFakeConversation('old', { providerId: 'dsh', modelId: pro }))
+    session.open('old')
+    await settle()
+    expect(session.choiceFor('old').modelId).toBe(pro)
+    const from = source === 'drop' ? { files: [new File(['image'], '截图.png')], folders: 0 } : source
+    await session.addAttachments('old', from)
+    expect(selectAttachments).toHaveBeenCalledWith(expect.objectContaining({
+      source, conversationId: 'old', modelId: pro, allowedKinds: ['text'],
+    }))
+    session.changeSelection('old', { modelId: flash })
+    await session.addAttachments('old', from)
+    expect(selectAttachments).toHaveBeenCalledTimes(2)
+    expect(selectAttachments.mock.calls[1][0]).toMatchObject({ source, modelId: flash })
+    expect(selectAttachments.mock.calls[1][0]?.allowedKinds).toBeUndefined()
+  })
+
   it('does not offer a replacement that cannot take the image on the original message', async () => {
     const picture = { attachmentId: 'image-1', name: '照片.png', kind: 'image', sizeBytes: 10 } as const
     const limits = { maxCount: 5, maxSingleFileBytes: 1024, maxTotalBytes: 4096, allowedKinds: ['image'] } as const
