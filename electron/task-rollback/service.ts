@@ -250,8 +250,6 @@ interface CommandGroup {
   readonly earlierChanges: ReadonlySet<string>
   /** 这一组还没跑完就已经变回原样、不再列着的文件。后面再改到，还从这里算起。 */
   readonly settled: Map<string, FileStart>
-  /** 改文件工具曾遇到来源不明的修改。等客户选择时命令可能已经结束。 */
-  readonly awaitingChoice: Set<string>
 }
 
 interface RunningCommand {
@@ -567,8 +565,8 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     return new Set([...held, ...current?.copies.values() ?? []].map(({ copyId }) => copyId))
   }
 
-  function runningGroup(task: StoredTask): CommandGroup | undefined {
-    return [...commands.values()].find((command) => command.task === task && command.group.before.complete)?.group
+  function runningCommand(task: StoredTask): RunningCommand | undefined {
+    return [...commands.values()].find((command) => command.task === task && command.group.before.complete)
   }
 
   /** 这个文件在这一组命令开始前是什么样。 */
@@ -577,17 +575,22 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   }
 
   /** 命令还没结束，扫描结果还没登记。写入前就要用这一组的起点，不能把中间稿当成原件。 */
-  function startBeforeTool(task: StoredTask, file: FolderFile, present: FileFingerprint | null): FileStart | undefined {
-    const group = runningGroup(task)
-    if (!group) return
+  function startBeforeTool(task: StoredTask, file: FolderFile, group: CommandGroup): FileStart | undefined {
     // 移走的原件归移动那一项，新建同名文件不能再把它领走。
     if (task.changes.some((item) => item.status !== 'rolled-back' && !item.supersededBy
       && item.originalPath && fileKey(item.originalPath) === file.key && item.currentPath && fileKey(item.currentPath) !== file.key)) return
     const start = startOf(group, file.key)
     // scanFolder 跳过的位置，清单里没有不代表原先不存在。
     if (!start.existed && (/(^|\/)(\.git|node_modules)\//.test(file.key) || /(^|\/)(\.ds_store|thumbs\.db)$/i.test(file.key))) return
-    if (present && !sameContent(start.copy?.fingerprint ?? null, present)) group.awaitingChoice.add(file.key)
     return start
+  }
+
+  /** 等客户选的时候命令可能先结束。即便最后没扫完，或文件大小和时间都没变，也不能忘掉已经看到的改动。 */
+  async function rememberBeforeChoice(task: StoredTask, command: RunningCommand, change: StoredChange): Promise<void> {
+    if (await currentTask(task.taskId) !== task || task.status !== 'running') throw new FileChangedError()
+    task.changes = [...task.changes, { ...change, ...command.by, source: 'command-diff-scan' }]
+    noteRewrite(task, [fileKey(shownPath(change))])
+    await save(task)
   }
 
   function timestamp(): string {
@@ -788,8 +791,6 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     }
     const relative = shownPath(change)
     await observe(folder, task, change)
-    // 真写成了才算处理过这一版。拒绝、批准后没写、只挪了位置，都还要保护原来的改动。
-    if (!change.uncertain) runningGroup(task)?.awaitingChoice.delete(fileKey(relative))
     await discardIfUnchanged(task, change, relative)
     return task.changes.includes(change)
   }
@@ -801,7 +802,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     if (referenced || !neverExisted && !unchanged) return
     task.changes = task.changes.filter((item) => item !== change)
     const { copy } = change
-    const group = runningGroup(task)
+    const group = runningCommand(task)?.group
     // 还没跑完的命令可能再改一次这个文件，那时还要靠这一份原件。
     if (group && (change.source === 'command-diff-scan' || group.earlierChanges.has(change.changeId)
       || copy && startOf(group, fileKey(relative)).copy?.copyId === copy.copyId)) {
@@ -1277,7 +1278,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     const originalPath = item.operation === 'created' ? null : group.before.files.get(key)?.relative ?? item.relative
     const base = {
       changeId: randomUUID(), originalPath, before: null, copy: null, after: null, pending: null, ...by, source: 'command-diff-scan',
-      oversized: false, uncertain: group.awaitingChoice.has(key), supersededBy: null, status: 'active', updatedAt: timestamp(),
+      oversized: false, uncertain: false, supersededBy: null, status: 'active', updatedAt: timestamp(),
     } satisfies Partial<StoredChange>
     let after: FileFingerprint | null | undefined
     try {
@@ -1340,6 +1341,8 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       if (elsewhere.has(key)) continue
       const change = tracked.get(key)
       if (change && await matches(folder, item.relative, expectedAt(change, item.relative)).catch(() => false)) {
+        // 工具等确认时先记下的，仍要让这次命令报告改动和检查文件占用。
+        if (change.source === 'command-diff-scan' && change.uncertain && !lastChecked.has(change) && !group.earlierChanges.has(change.changeId)) changed.push(item)
         lastChecked.set(change, checkedAt)
         continue
       }
@@ -1451,7 +1454,8 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         if (stats && !present) throw new SourceChangedError()
         let change = task.changes.find((item) => item.operation === null && item.status !== 'rolled-back' && item.supersededBy === null && fileKey(shownPath(item)) === file.key)
         const isNew = change === undefined
-        const start = isNew ? startBeforeTool(task, file, present) : undefined
+        const command = isNew ? runningCommand(task) : undefined
+        const start = command && startBeforeTool(task, file, command.group)
         const needsBaseline = isNew && !start
         change ??= {
           changeId: randomUUID(),
@@ -1480,6 +1484,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         if (needsNewBaseline) {
           const currentVersion = `restart:${version}`
           if (input.customerAcceptedEdit !== currentVersion) {
+            if (command) await rememberBeforeChoice(task, command, change)
             return {
               ok: false, reason: 'original-unavailable', currentVersion,
               customerMessage: '没有任务开始时的原文件备份，之前的改动无法撤销。继续后只能退回到现在的状态。',
@@ -1492,6 +1497,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
             change.uncertain = true
           } else if (!protectedOriginal || !sameContent(present, change.before)) {
             if (version !== input.customerAcceptedEdit) {
+              if (command) await rememberBeforeChoice(task, command, change)
               return { ok: false, reason: 'edited-since', customerMessage: 'AI 改过之后，此文件又有新的改动。直接修改会覆盖这些改动，撤销时也找不回来。', currentVersion: version, hasOriginalCopy: protectedOriginal }
             }
             attempt = { version, previous: structuredClone(change) }
@@ -1517,6 +1523,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         }
         if (isNew) task.changes = [...task.changes, change]
         change.pending = { destination: destination?.relative ?? null }
+        if (attempt && change.uncertain) change.source = input.source ?? 'ai-native-tool'
         change.providerId = input.providerId
         change.providerName = input.providerName
         // Copying can take a while. An account switch in between means this write no
@@ -1576,7 +1583,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         // 等着的时候别的命令又留过一份，这一份可能已经收走了。
         const originals = recent && justKept.get(keyOf(task)) === recent ? recent.originals : await keepOriginals(task, folder, before, startedAt)
         justKept.delete(keyOf(task))
-        const group = runningGroup(task) ?? { before, originals, at: commandClock += 1, earlierChanges: new Set(task.changes.map(({ changeId }) => changeId)), settled: new Map(), awaitingChoice: new Set<string>() }
+        const group = runningCommand(task)?.group ?? { before, originals, at: commandClock += 1, earlierChanges: new Set(task.changes.map(({ changeId }) => changeId)), settled: new Map() }
         commands.set(commandRunId, { task, before, originals, group, by: by ?? { providerId: task.providerId, providerName: task.providerName } })
       })
       return commandRunId
