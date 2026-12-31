@@ -124,18 +124,26 @@ interface GroupListing {
   readonly preparation?: ChatGroupPreparationRequiredError
 }
 
-export async function readModelGroup(source: CanvasModelSource, { name, ratio }: ModelGroup): Promise<GroupListing> {
+/**
+ * 服务端答了一个型号都没有，就是这个分组现在没开，重试多少次都一样，不算没读到，也不该挡住别的分组。
+ * 打开星芒以后它明明给出过这一类型号、这次却空了的，照没读到算，免得悄悄换去更贵的分组。
+ */
+export async function readModelGroup(
+  source: CanvasModelSource, { name, ratio }: ModelGroup, offered: Set<string>, offers: (model: string) => boolean,
+): Promise<GroupListing> {
   const cost = costOf(ratio)
   try {
-    return { name, cost, models: await source.listModels(name) }
+    const models = await source.listModels(name)
+    if (models.some(offers)) offered.add(name)
+    return { name, cost, models: models.length || !offered.has(name) ? models : null }
   } catch (error) {
     return { name, cost, models: null, preparation: error instanceof ChatGroupPreparationRequiredError ? error : undefined }
   }
 }
 
-/** 空响应也可能是这一组暂时读不到。只用不比任何缺组贵的报价，不能把未知倍率当成高价。 */
+/** 有分组没读到时，只用不比它贵的报价，不能把未知倍率当成高价。 */
 export function confirmedModelGroups(listed: readonly GroupListing[]) {
-  const missing = listed.filter(({ models }) => !models?.length)
+  const missing = listed.filter(({ models }) => !models)
   if (!missing.length) return { groups: listed, incomplete: false }
   if (missing.some(({ cost }) => !Number.isFinite(cost))) return { groups: [], incomplete: true }
   const limit = missing.reduce((lowest, { cost }) => Math.min(lowest, cost), Infinity)
@@ -153,11 +161,11 @@ const maximumOtherGroups = 4
 const keepListMs = 5 * 60_000
 
 /** 账号现在真能用的出图型号。先看专门出图的分组，一个都没有再看别的分组。 */
-async function readImageCatalog(source: CanvasModelSource): Promise<ModelCatalog<CanvasImageModel>> {
+async function readImageCatalog(source: CanvasModelSource, offered: Set<string>): Promise<ModelCatalog<CanvasImageModel>> {
   const groups = [...await source.listGroups()].sort((left, right) => costOf(left.ratio) - costOf(right.ratio))
   const dedicated = groups.filter(({ image }) => image)
   for (const candidates of [dedicated.slice(0, maximumImageGroups), groups.filter(({ image }) => !image).slice(0, maximumOtherGroups)]) {
-    const listed = await Promise.all(candidates.map((group) => readModelGroup(source, group)))
+    const listed = await Promise.all(candidates.map((group) => readModelGroup(source, group, offered, (model) => describeImageModel(model, group.name) !== null)))
     const { groups: confirmed, incomplete } = confirmedModelGroups(listed)
     const found = new Map<string, CanvasImageModel>()
     for (const { name, models } of confirmed) {
@@ -170,8 +178,8 @@ async function readImageCatalog(source: CanvasModelSource): Promise<ModelCatalog
       }
     }
     if (found.size) return { models: [...found.values()], incomplete }
-    // 专组没问全不能转去普通组。需要客户点「生成」才能准备的，仍走原有的确认入口。
-    if (incomplete) {
+    // 专组没问全、或者空着，都不能转去普通组。需要客户点「生成」才能准备的，仍走原有的确认入口。
+    if (listed.some(({ models }) => !models?.length)) {
       const preparation = listed.find((entry) => entry.preparation)?.preparation
       if (preparation) throw new CanvasFailure('MODEL_UNAVAILABLE', preparation.message)
       // 即使所有出图专组都没读到，失败也只属于图片，不能抹掉同时查到的视频型号。
@@ -182,7 +190,7 @@ async function readImageCatalog(source: CanvasModelSource): Promise<ModelCatalog
 }
 
 export async function loadImageModels(source: CanvasModelSource): Promise<readonly CanvasImageModel[]> {
-  return (await readImageCatalog(source)).models
+  return (await readImageCatalog(source, new Set())).models
 }
 
 export function buildGenerationOptions(models: readonly CanvasImageModel[]): CanvasGenerationOptions {
@@ -198,13 +206,15 @@ export function buildGenerationOptions(models: readonly CanvasImageModel[]): Can
 
 /** 型号清单五分钟内不重复问服务端；换了账号从头来。 */
 export function createKeptModels<T extends { readonly id: string }>(
-  now: () => number, read: (source: CanvasModelSource) => Promise<ModelCatalog<T>>, unread: 'IMAGE_GROUP_UNREAD' | 'VIDEO_GROUP_UNREAD',
+  now: () => number, read: (source: CanvasModelSource, offered: Set<string>) => Promise<ModelCatalog<T>>, unread: 'IMAGE_GROUP_UNREAD' | 'VIDEO_GROUP_UNREAD',
 ) {
   let known: { readonly owner: string; readonly at: number; readonly result: Promise<ModelCatalog<T>> } | null = null
+  let offered: { readonly owner: string; readonly groups: Set<string> } | null = null
 
   function catalog(owner: string, source: CanvasModelSource): Promise<ModelCatalog<T>> {
     if (known?.owner === owner && now() - known.at < keepListMs) return known.result
-    const result = read(source)
+    if (offered?.owner !== owner) offered = { owner, groups: new Set() }
+    const result = read(source, offered.groups)
     const entry = { owner, at: now(), result }
     known = entry
     // 同时在读的共用一次。缺组时即使有能用的型号，下一次查询或下单也要重新比价。

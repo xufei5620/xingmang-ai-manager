@@ -14,15 +14,31 @@ function source(groups: Readonly<Record<string, readonly [ratio: number, models:
 }
 
 describe('canvas video models', () => {
-  it('rechecks empty video groups and blocks a lower or unknown rate, not a tie', async () => {
-    const kept = createCanvasVideoModels(() => 0)
-    const tied = source({ 读到: [1, ['minimax-h3-base']], 空: [1, []] })
-    expect(await kept.require('7', tied, 'minimax-h3-base')).toMatchObject({ group: '读到' })
-    for (const ratio of [0.5, Number.NaN, -1]) {
+  it('blocks a lower or unknown rate, not a tie, when a group that had videos goes empty', async () => {
+    for (const ratio of [1, 0.5, Number.NaN, -1]) {
+      let time = 0
+      const kept = createCanvasVideoModels(() => time)
+      expect(await kept.load('7', source({ 读到: [1, ['minimax-h3-base']], 空: [ratio, ['minimax-h3-base']] }))).toHaveLength(1)
+      time += 6 * 60_000
       const partial = source({ 读到: [1, ['minimax-h3-base']], 空: [ratio, []] })
-      await expect(kept.require('7', partial, 'minimax-h3-base')).rejects.toMatchObject({ code: 'VIDEO_GROUP_UNREAD' })
+      if (ratio === 1) expect(await kept.require('7', partial, 'minimax-h3-base')).toMatchObject({ group: '读到' })
+      else await expect(kept.require('7', partial, 'minimax-h3-base')).rejects.toMatchObject({ code: 'VIDEO_GROUP_UNREAD' })
       expect(partial.listGroups).toHaveBeenCalledOnce()
     }
+  })
+
+  // Every group is asked for videos, chat ones too. One the site switched off must not take all videos away.
+  it('ignores a cheaper group that is empty and never had a video model, for each account on its own', async () => {
+    let time = 0
+    const kept = createCanvasVideoModels(() => time)
+    const chatOnly = source({ 视频: [1, ['minimax-h3-base']], 聊天: [0.1, ['claude-sonnet-5']] })
+    expect(await kept.require('7', chatOnly, 'minimax-h3-base')).toMatchObject({ group: '视频' })
+    time += 6 * 60_000
+    const switchedOff = source({ 视频: [1, ['minimax-h3-base']], 聊天: [0.1, []], 未知: [Number.NaN, []] })
+    expect(await kept.catalog('7', switchedOff)).toMatchObject({ models: [{ group: '视频' }], incomplete: false })
+    // What one account saw says nothing about another one.
+    await kept.load('8', source({ 视频: [1, ['minimax-h3-base']], 聊天: [0.1, ['minimax-h3-base']] }))
+    expect(await kept.catalog('7', switchedOff)).toMatchObject({ models: [{ group: '视频' }], incomplete: false })
   })
 
   it('refuses an incomplete video list and reads the cheapest group again before accepting an order', async () => {
@@ -47,9 +63,9 @@ describe('canvas video models', () => {
     for (const model of ['minimax-h3-pro', 'sora-2', 'veo-3', 'gpt-image-2', 'claude-sonnet-5', '']) expect(describeVideoModel(model, 'g'), model).toBeNull()
   })
 
-  it('does not use either video provider when the cheapest group returns an empty list', async () => {
+  it('does not use either video provider when the cheapest group cannot be read', async () => {
     const partial = source({
-      贵: [3, ['minimax-h3-base', 'grok-imagine-video']], 空: [0.1, []], 便宜: [0.5, ['minimax-h3-base']], 聊天: [1, ['claude-sonnet-5']],
+      贵: [3, ['minimax-h3-base', 'grok-imagine-video']], 坏: [0.1, new Error('offline')], 便宜: [0.5, ['minimax-h3-base']], 聊天: [1, ['claude-sonnet-5']],
     })
     await expect(loadVideoModels(partial)).rejects.toMatchObject({ code: 'VIDEO_GROUP_UNREAD' })
     expect(partial.listModels).toHaveBeenCalledTimes(4)
