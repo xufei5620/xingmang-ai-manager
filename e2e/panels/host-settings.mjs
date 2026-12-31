@@ -1438,9 +1438,11 @@ export default function register({ check, open, visit }) {
   })
 
   check('a setting that was not saved goes back and says so', async (page) => {
-    await openSettings(page, { saveFails: true }, '网络设置')
+    // 存的结果先扣着：不扣的话 60 毫秒就退回去，机器慢一点，下一句看到的已经是退回以后的样子。
+    await openSettings(page, { held: 'updateSettings', saveFails: true }, '网络设置')
     await settings(page).getByRole('radio', { name: '线路 2' }).click()
     assert.equal(await settings(page).getByRole('radio', { name: '线路 2' }).getAttribute('aria-checked'), 'true')
+    await page.evaluate(() => window.fakeHost.release())
     await page.getByText('设置未能保存，请稍后重试。').waitFor()
     assert.equal(await settings(page).getByRole('radio', { name: '自动' }).first().getAttribute('aria-checked'), 'true')
   })
