@@ -88,7 +88,14 @@ describe('what the customer set for Claude Code', () => {
     expect(JSON.stringify([first.argv, first.settings, later.argv, later.settings])).not.toContain(notice)
   })
 
-  it('says nothing extra to the conversations the app runs by itself', async () => {
+  it.each([true, false])('applies only the attribution setting to a hidden chat (hide: %s)', async hidesCommitAttribution => {
+    const { request, settings } = await sandbox().open(() => ({ hidesCommitAttribution }))
+    expect(request).toEqual({ subtype: 'initialize' })
+    if (hidesCommitAttribution) expect(settings.attribution).toEqual({ commit: '', pr: '' })
+    else expect(settings).not.toHaveProperty('attribution')
+  })
+
+  it('sends neither a prompt nor an attribution override without preferences', async () => {
     const { request, settings } = await sandbox().open()
     expect(request).toEqual({ subtype: 'initialize' })
     expect(settings).not.toHaveProperty('attribution')

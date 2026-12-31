@@ -231,10 +231,12 @@ describe.runIf(tools)('released tools against a model on this machine', () => {
         expect(f.requests).toHaveLength(3)
       })
 
-      it.each([false, true])('goes by what the customer wrote in the settings, except when hidden: %s', async (hidden) => {
+      const preferenceCases = (provider === 'claude' ? [true, false] : [true]).flatMap(hidesCommitAttribution =>
+        [false, true].map(hidden => ({ hidden, hidesCommitAttribution })))
+      it.each(preferenceCases)('isolates instructions independently of attribution (hidden: $hidden, hide attribution: $hidesCommitAttribution)', async ({ hidden, hidesCommitAttribution }) => {
         const wanted = '先说结论，再说原因'
         const f = await start(provider, [{ text: '好的' }], {
-          hidden, readClaudePreferences: () => ({ instructions: wanted, hidesCommitAttribution: true }),
+          hidden, readClaudePreferences: () => ({ instructions: wanted, hidesCommitAttribution }),
         })
         const home = path.dirname(f.project)
         // What saving it in the settings does: Codex reads this file by itself, and Claude Code is kept from it.
@@ -246,7 +248,8 @@ describe.runIf(tools)('released tools against a model on this machine', () => {
         expect(f.requests[0].includes(wanted)).toBe(!hidden)
         if (provider === 'claude') {
           expect(f.requests[0].includes(JSON.stringify(buildClaudeSystemPromptAddition(wanted)).slice(1, -1))).toBe(!hidden)
-          expect(f.requests[0].includes('Co-Authored-By')).toBe(hidden)
+          expect(f.requests[0].includes(JSON.stringify(buildClaudeSystemPromptAddition('')).slice(1, -1))).toBe(!hidden)
+          expect(f.requests[0].includes('Co-Authored-By')).toBe(!hidesCommitAttribution)
         }
       })
 

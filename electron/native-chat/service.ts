@@ -145,6 +145,12 @@ const claudeTools = createClaudeToolMemory<ClaudeToolKnowledge>()
 // Nobody can tidy up conversations they cannot see.
 const hiddenRecords = 1_000
 
+// Teamwork and group chats share the attribution choice, never the customer's prompt.
+function hiddenClaudePreferences(read: NativeChatServiceOptions['readClaudePreferences']) {
+  if (!read) return undefined
+  return () => ({ hidesCommitAttribution: read().hidesCommitAttribution })
+}
+
 /** The customer's own folder of the DeepSeek tool, where its conversations are kept. */
 function deepSeekHome(userDataPath: string, lease: UiAccountLease, isCurrent: () => boolean): string | undefined {
   try {
@@ -193,8 +199,7 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
     listAccountModels: models.listAccountModels, selectDeepSeekGroup: models.selectDeepSeekGroup,
     createRuntime: createNativeChatRuntimeFactory({
       ...options, ...models, claudeTools,
-      // What the customer wrote for their own conversations is not meant for the ones the app runs by itself.
-      ...(options.hidden ? { codexHome, readClaudePreferences: undefined } : {}),
+      ...(options.hidden ? { codexHome, readClaudePreferences: hiddenClaudePreferences(options.readClaudePreferences) } : {}),
     }),
     forgetTool: (id) => { if (!id || id === 'claude') claudeTools.forget() },
     onTiming: options.onTiming, log: options.log,

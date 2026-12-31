@@ -1,12 +1,13 @@
 /**
- * 客户在设置里给 Claude Code 定的两样，只给首页对话用。
+ * 内置 Claude Code 的署名开关也适用于多 AI 分工和群聊，自定义指令只给首页对话用。
  *
  * 首页开的 Claude Code 带着空的 `--setting-sources=`，客户目录和项目里的 `.claude/`、CLAUDE.md 一概不读：那里面能写
  * 钩子和命令。星芒把「自定义指令」「提交代码时不添加 AI 署名」写进那些文件，对命令行工具管用，对首页就等于没设。
  * 所以这两样由主进程从星芒自己的设置里读出来，直接交给它。Codex 照旧读自己目录里的 AGENTS.md，不走这里。
  */
 export interface ClaudeSessionPreferences {
-  readonly instructions: string
+  /** 缺省时不加提示。首页没有自定义指令时传空串，保留默认回复语言。 */
+  readonly instructions?: string
   readonly hidesCommitAttribution: boolean
 }
 

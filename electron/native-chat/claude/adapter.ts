@@ -2963,7 +2963,7 @@ export function createClaudeNativeChatAdapter(
       // Over stdin, not on the command line: it is free text, and Windows would show it to every program.
       const appendSystemPrompt = [
         deps.workspaceNotice,
-        preferences && buildClaudeSystemPromptAddition(preferences.instructions),
+        preferences?.instructions !== undefined && buildClaudeSystemPromptAddition(preferences.instructions),
       ].filter(Boolean).join('\n\n')
       const initResult = await client.initialize(initTimeout, appendSystemPrompt ? { appendSystemPrompt } : undefined)
       deps.onTiming?.('launch', Math.round(performance.now() - launchedAt))
