@@ -2081,6 +2081,8 @@ if (!hasSingleInstanceLock) {
     const dropBackgroundInstall = () => {
       if (!pendingUpdateRecord.backgroundInstall) return
       pendingUpdateRecord = { ...pendingUpdateRecord, backgroundInstall: null }
+      // 复核期间打开窗口只改变重开时的显示方式。现在写正式记录会把还没交接的安装也记成试过了。
+      if (stagedLaunch) return
       void pendingUpdateStore.write(pendingUpdateRecord).catch((cause: unknown) => {
         runtimeLog.exception('updater', 'pending.record-failed', cause)
       })
@@ -2206,7 +2208,7 @@ if (!hasSingleInstanceLock) {
         updaterService.install({
           interrupted: () => lifecycle.isSystemShuttingDown || stagedLaunch !== attempt,
           beforeHandoff() {
-            commit()
+            commit({ showWindow: mainWindowShown })
             stagedLaunch = null
           },
           cancelled() {

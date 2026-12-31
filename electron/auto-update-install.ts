@@ -482,7 +482,7 @@ export interface PendingUpdateStore {
   read(): PendingUpdateRecord
   write(record: PendingUpdateRecord): Promise<void>
   /** 先写稳内容，返回的函数在交给系统前同步替换正式记录。中途退出仍读到上一份。 */
-  stageAttempt(record: PendingUpdateRecord): Promise<() => void>
+  stageAttempt(record: PendingUpdateRecord): Promise<(options?: { showWindow: boolean }) => void>
 }
 
 export function createPendingUpdateStore(options: { filePath: string }): PendingUpdateStore {
@@ -499,13 +499,13 @@ export function createPendingUpdateStore(options: { filePath: string }): Pending
       backgroundInstall: parseBackgroundInstall(record.backgroundInstall),
     }
     const content = `${JSON.stringify(value)}\n`
-    const current = ++revision
+    revision++
     const saved = writes.then(() => {
       ensureSafeDataDirectory(path.dirname(file), storeLabel)
       return writeAtomicSafeUtf8File(file, content, storeLabel)
     })
     writes = saved.catch(() => undefined)
-    return { saved, current, content }
+    return { file, saved, content }
   }
   return {
     read() {
@@ -521,14 +521,17 @@ export function createPendingUpdateStore(options: { filePath: string }): Pending
     },
     async stageAttempt(record) {
       const target = resolveRelocatedPath(options.filePath)
-      // 固定一个备用位置，没来得及交接就退出的内容下次直接覆盖，绝不作为安装历史读取。
-      const staged = `${target}.staged`
-      const { saved, current, content } = save(staged, record)
-      await saved
-      return () => {
-        renameWithTransientRetrySync(staged, target, () => {
+      // 后台安装复核中可能随时打开窗口。提前写好两种重开方式，交接时只替换一次，
+      // 不在最后一次核对和系统调用之间再等写盘。没用到的备用文件下次覆盖，不作安装历史读取。
+      const staged = save(`${target}.staged`, record)
+      const visible = record.backgroundInstall ? save(`${target}.staged-visible`, { ...record, backgroundInstall: null }) : null
+      const current = revision
+      await Promise.all([staged.saved, visible?.saved])
+      return (choice) => {
+        const { file, content } = choice?.showWindow && visible ? visible : staged
+        renameWithTransientRetrySync(file, target, () => {
           if (revision !== current || resolveRelocatedPath(options.filePath) !== target
-            || readSafeUtf8FileSync(staged, storeLabel, MAX_STORE_BYTES) !== content) {
+            || readSafeUtf8FileSync(file, storeLabel, MAX_STORE_BYTES) !== content) {
             throw new Error('自动更新记录已变化，请重新检查更新。')
           }
           assertSafeDataFile(target, storeLabel)

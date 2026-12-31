@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import vm from 'node:vm'
 import ts from 'typescript'
@@ -6,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAccountWorkGate } from './account-work-gate'
 import { appReleaseDownloadUrl, appReleaseDownloadUrlFor } from './app-download-page'
 import { createBalanceAlerts } from './balance-alerts'
-import { LAUNCH_INSTALL_NOTICE_MS, buildAutoInstallNotice, decideLaunchInstall, resolvePreviousAutoInstallFailure, shouldStillInstallAtLaunch, undoLaunchInstallAttempt, type PendingUpdateRecord } from './auto-update-install'
+import { LAUNCH_INSTALL_NOTICE_MS, buildAutoInstallNotice, createPendingUpdateStore, decideLaunchInstall, isRelaunchAfterBackgroundInstall, resolvePreviousAutoInstallFailure, shouldStillInstallAtLaunch, undoLaunchInstallAttempt, type PendingUpdateRecord } from './auto-update-install'
 import { directCallPositions, enclosingFunction, innerFunction, mainWiringFiles, moduleFunction, parseWiringFile, readMainWiringSource, startupCallback } from './bootstrap/main-source.test-support'
 import { claudeDesktopOfflinePackagesUrl, claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-failure'
 import { feishuDeveloperConsoleUrl } from './codex-remote-channel'
@@ -764,6 +765,69 @@ describe('main process launch install', () => {
     expect(undo).toBeGreaterThan(0)
     expect(undo).toBeLessThan(backOff.indexOf('updaterService.setLaunchInstallNotice(null)'))
     expect(backOff.indexOf('updaterService.setLaunchInstallNotice(null)')).toBeLessThan(backOff.indexOf('updaterService.install({'))
+  })
+})
+
+describe('opening the main window during a background launch install', () => {
+  const { sourceText } = mainSource()
+  const source = [
+    sourceText.slice(sourceText.indexOf('const dropBackgroundInstall ='), sourceText.indexOf('const installUnattended =')),
+    sourceText.slice(sourceText.indexOf('let launchInstallAwaitingWindow:'), sourceText.indexOf('const considerLaunchInstall =')),
+  ].join('\n')
+  const program = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+
+  it.each(['show', 'show and cancel', 'stay hidden'])('persists the right restart state after verification: %s', async (action) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-launch-install-'))
+    const filePath = path.join(directory, 'pending-update.json')
+    const store = createPendingUpdateStore({ filePath })
+    const restart = () => createPendingUpdateStore({ filePath }).read()
+    const version = '0.2.28'
+    const original = { downloadedVersion: version, attemptedVersion: '0.2.25', quitAttemptedVersion: null, backgroundInstall: null }
+    const snapshot: UpdateSnapshot = {
+      phase: 'downloaded', currentVersion: '0.2.27', availableVersion: version, downloadId: 1,
+      releaseName: null, releaseNotesText: null, checkedAt: null, progress: null, error: null, development: false,
+    }
+    const install = vi.fn((attempt: { beforeHandoff(): void, cancelled(): void }) => attempt)
+    const error = vi.fn()
+    const writes: Promise<void>[] = []
+    const context = vm.createContext({
+      version, pendingUpdateRecord: { ...original }, process: { platform: 'darwin' },
+      pendingUpdateStore: { ...store, write(record: PendingUpdateRecord) {
+        const saved = store.write(record)
+        writes.push(saved)
+        return saved
+      } },
+      lifecycle: {}, shouldStillInstallAtLaunch, undoLaunchInstallAttempt, mainWindowShown: false,
+      launchInstallWork: () => [], acceleration: null, runtimeLog: { log: vi.fn(), exception: error },
+      systemService: { inspectInstallationQueue: () => null }, resolveInterruptibleInstallTask: () => null,
+      updaterService: { getState: () => snapshot, autoUpdateEnabled: () => true, install, setLaunchInstallNotice: vi.fn() },
+    })
+    try {
+      await store.write(original)
+      vm.runInContext(program, context)
+      await vm.runInContext("startLaunchInstall(version, 'background'); launchInstallWrite", context)
+      expect(install).toHaveBeenCalledOnce()
+      const [attempt] = install.mock.calls[0]
+      expect(restart()).toEqual(original)
+      if (action !== 'stay hidden') vm.runInContext('mainWindowShown = true; dropBackgroundInstall()', context)
+      if (action === 'show and cancel') {
+        attempt.cancelled()
+        await Promise.all(writes)
+        expect(restart()).toEqual(original)
+        expect(resolvePreviousAutoInstallFailure(version, snapshot.currentVersion, restart())).toBeNull()
+        expect(decideLaunchInstall({
+          snapshot, recordAtLaunch: restart(), elapsedSinceLaunchMs: 500, autoUpdate: true, busy: false, working: false,
+        })).toBe(version)
+      } else {
+        attempt.beforeHandoff()
+        expect(restart().attemptedVersion).toBe(version)
+        expect(isRelaunchAfterBackgroundInstall(restart(), Date.now())).toBe(action === 'stay hidden')
+      }
+      expect(error).not.toHaveBeenCalled()
+    } finally {
+      await Promise.allSettled(writes)
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
   })
 })
 

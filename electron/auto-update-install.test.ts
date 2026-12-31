@@ -396,6 +396,32 @@ describe('pending update store', () => {
     expect(store.read()).toMatchObject({ downloadedVersion: '1.0.0', attemptedVersion: null })
   })
 
+  it('can show the window on restart without publishing the background attempt early', async () => {
+    const filePath = storePath()
+    const store = createPendingUpdateStore({ filePath })
+    const version = '0.2.28'
+    const original = { ...emptyPendingUpdateRecord, downloadedVersion: version, quitAttemptedVersion: '0.2.24' }
+    await store.write(original)
+    const commit = await store.stageAttempt({ ...original, attemptedVersion: version, backgroundInstall: { version, startedAt: 100 } })
+    expect(store.read()).toEqual(original)
+    commit({ showWindow: true })
+    expect(store.read()).toEqual({ ...original, attemptedVersion: version })
+    expect(() => commit()).toThrow()
+  })
+
+  it('checks the selected restart record and rejects either choice after a newer download', async () => {
+    const filePath = storePath()
+    const store = createPendingUpdateStore({ filePath })
+    const version = '0.2.28'
+    const commit = await store.stageAttempt({ downloadedVersion: version, attemptedVersion: version, backgroundInstall: { version, startedAt: 100 } })
+    fs.writeFileSync(`${filePath}.staged-visible`, '{}')
+    expect(() => commit({ showWindow: true })).toThrow()
+    expect(store.read()).toEqual(emptyPendingUpdateRecord)
+    await store.write({ downloadedVersion: '1.0.0', attemptedVersion: null })
+    expect(() => commit()).toThrow()
+    expect(store.read()).toMatchObject({ downloadedVersion: '1.0.0', attemptedVersion: null })
+  })
+
   it('refuses a relative path', () => {
     expect(() => createPendingUpdateStore({ filePath: 'pending-update.json' })).toThrow()
   })
