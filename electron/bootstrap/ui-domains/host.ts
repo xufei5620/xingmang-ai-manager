@@ -305,7 +305,8 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
       const current = readAccountLease()
       if (!isSameUser(current, lease) || current?.sessionRevision !== lease.sessionRevision) return
       const reached = providers.filter(tool => tool.availability !== 'unavailable').map(tool => tool.id)
-      if (reached.length) forEachRuntime('home-providers', runtime => runtime.homeProviders?.(reached))
+      const notConfigured = providers.filter(tool => tool.availability === 'not-configured').map(tool => tool.id)
+      if (reached.length) forEachRuntime('home-providers', runtime => runtime.homeProviders?.(reached, notConfigured))
     },
     onToolNotice() {
       if (!disposed) forEachRuntime('tool-notice', (runtime) => runtime.toolNoticed?.())

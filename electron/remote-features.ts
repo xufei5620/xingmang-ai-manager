@@ -29,6 +29,8 @@ export type RemoteFeatureTool = typeof remoteFeatureTools[number]
  * - install:工具 / launch:工具：某个工具的安装和更新、从星芒打开它。Antigravity 的命令行和桌面端各算一个工具
  *   （antigravityCli、antigravityDesktop）：谷歌那边自动更新快，哪一样被它改坏了可以单独关。
  * - mail-digest：每日邮件汇报。关掉就不连邮箱、不整理、不起草不翻译，正在整理的停下；以前的汇报照看，邮箱照断。
+ * - deepseek-models：星芒自己发给 DeepSeek 的（首页、分工、群聊、自动任务、Bot、邮件）。关掉就当账号没有 DeepSeek：
+ *   默认换成别的 AI，新客户也不替他装 DeepSeek；以前的对话照看。站上 DeepSeek 还没配好、出了事时用，不用发版。
  * - orca-workbench / canvas-runtime / computer-use / speech-local / remote-control：1.0 融合能力远端停用开关。
  */
 export const remoteFeatureIds = [
@@ -46,6 +48,7 @@ export const remoteFeatureIds = [
   'speech-local',
   'remote-control',
   'mail-digest',
+  'deepseek-models',
   ...remoteFeatureTools.map((tool) => `install:${tool}` as const),
   ...remoteFeatureTools.map((tool) => `launch:${tool}` as const),
 ] as const
@@ -87,6 +90,7 @@ export const codexRemoteOffMessage = `遥控已暂时停用，${remoteFeatureOff
 export const accelerationOffMessage = `网络加速已暂时停用，${remoteFeatureOffMarker}。`
 export const codexDesktopChineseOffMessage = `Codex 已打开，中文界面已暂时停用，本次使用英文界面，${remoteFeatureOffMarker}。`
 
+export const deepSeekOffMessage = 'DeepSeek 已暂时停用，请先用别的 AI。'
 export const mailDigestOffMessage = `邮件汇报已暂时停用，${remoteFeatureOffMarker}。`
 
 export function toolInstallOffMessage(toolName: string): string {

@@ -51,6 +51,8 @@ interface AccountModelDependencies {
   accountService: ManagedCliGroupAccountService & Pick<RelayBackendClient, 'listGroupModels'>
   getAccountGroupHints?: () => Promise<AccountGroupHints | null>
   chooseDeepSeekGroup?: ChooseDeepSeekGroup
+  /** Switched off from the status file: treated as if the account had no DeepSeek at all. */
+  isDeepSeekOff?: () => Promise<boolean>
 }
 
 // Never call coordinator.prepareGroup here. Without a read-only endpoint it
@@ -74,6 +76,8 @@ export function createNativeChatAccountModels(deps: AccountModelDependencies): N
     }
     const result = new Map<string, readonly Offer[]>()
     try {
+      check()
+      if (providerId === 'dsh' && await deps.isDeepSeekOff?.()) return result
       check()
       const listModels = accountService.listGroupModels?.bind(accountService)
       if (!accountService.listUsableGroups || !listModels) return result

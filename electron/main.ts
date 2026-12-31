@@ -143,7 +143,7 @@ import { guardProcessOutputStreams } from './process-stream-errors'
 import { ensureCiUserAgentMarker } from './ci-user-agent'
 import { installThirdPartyUserAgentPolicy } from './third-party-user-agent'
 import { configureRelocatedFolderAccess } from './relocated-folders'
-import { createRemoteFeatureGate } from './remote-feature-gate'
+import { createRemoteFeatureGate, isOffOnceRead } from './remote-feature-gate'
 import { createInstallAccountCheck } from './install-account-gate'
 import { setDesktopBucketObjectAccess, setDesktopBucketObjectSigner } from './desktop-package-bucket'
 import { createDesktopBucketTicketSigner } from './desktop-bucket-ticket'
@@ -3617,6 +3617,7 @@ if (!hasSingleInstanceLock) {
         chatLogMessages[event] ?? '对话记录读取失败', detail),
       onTiming: (timing) => runtimeLog.log('info', 'main', 'native-chat.timing', '对话各步用时', timing),
       accountService,
+      isDeepSeekOff: () => isOffOnceRead(remoteFeatures, 'deepseek-models'),
       getAccountGroupHints: readAccountGroupHints,
       // 会扣费：直接连不出去才跟随系统代理，一句话只送到一次（direct-first-fetch.ts）。
       fetchImpl: networkRoutes.chatFetch,
@@ -3638,7 +3639,16 @@ if (!hasSingleInstanceLock) {
       service: nativeChat,
       hostedChats,
       onInstallationQueueChange: (listener) => systemService.onInstallationQueueChange(listener),
-      onRouteChange: (listener) => relayRouteController.subscribe(listener),
+      onRouteChange: (listener) => {
+        // 关掉、放开 DeepSeek 也要重看一遍有哪些 AI 能用，不用重开软件。
+        let deepSeekOff = remoteFeatures.isOff('deepseek-models')
+        const stops = [relayRouteController.subscribe(listener), remoteFeatures.subscribe((features) => {
+          if (features.includes('deepseek-models') === deepSeekOff) return
+          deepSeekOff = !deepSeekOff
+          listener()
+        })]
+        return () => { for (const stop of stops) stop() }
+      },
       onError: (error) => runtimeLog.exception('ipc', 'ui-chat.tools-changed.failed', error),
     }) : null
     uiServices = createUiServicesHost({

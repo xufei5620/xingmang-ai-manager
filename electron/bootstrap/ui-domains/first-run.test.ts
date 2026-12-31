@@ -189,6 +189,42 @@ describe('first run runtime', () => {
     }
   })
 
+  it.each([null, 'dsh'])('moves the default off DeepSeek as soon as the account loses it, and back again, downloading nothing (chosen: %s)', async (chosen) => {
+    const { world, host, systemService, state, chat, close } = createFixture()
+    const install = vi.spyOn(systemService, 'installCli')
+    let off = false
+    vi.spyOn(chat, 'getProviderHistory').mockImplementation(async () => ({ chosen, newest: null }))
+    const reads = vi.spyOn(chat, 'listProviders').mockImplementation(async () => (['dsh', 'codex'] as const).map((id) => ({
+      id, displayName: id === 'dsh' ? 'DeepSeek' : 'Codex', homepageFeatured: true,
+      availability: id === 'codex' ? 'ready' as const : off ? 'not-configured' as const : 'ready' as const,
+      permissionSupport: { supported: true, modes: ['ask'], defaultMode: 'ask' }, billingSource: { activeSource: 'xingmang-account' },
+    }) satisfies FirstRunProvider))
+    try {
+      expect((await state()).defaultTool.effectiveProviderId).toBe('dsh')
+      const result = await createMockUiBackend().chat.listProviders()
+      if (!result.ok || !world.lease) throw new Error('expected a catalog')
+      const { lease } = world
+      const announce = () => host.onHomeProviders({ ...result.data, lease, providers: result.data.providers.map(tool => ({
+        ...tool, availability: tool.id === 'dsh' && off ? 'not-configured' as const : 'ready' as const,
+      })) })
+      announce()
+      off = true
+      announce()
+      await until(async () => expect((await state()).defaultTool.effectiveProviderId).toBe('codex'))
+      expect((await state()).defaultTool.notice).toBe(chosen ? 'DeepSeek 暂时无法使用，已改用 Codex。' : null)
+      const { length } = reads.mock.calls
+      announce()
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(reads).toHaveBeenCalledTimes(length)
+      off = false
+      announce()
+      await until(async () => expect((await state()).defaultTool).toMatchObject({ effectiveProviderId: 'dsh', notice: null }))
+      expect(install).not.toHaveBeenCalled()
+    } finally {
+      await close()
+    }
+  })
+
   it('checks again after the same person signs back in before the old check finishes', async () => {
     const { world, host, state, close, start, release } = recoveryFixture()
     try {

@@ -104,6 +104,7 @@ function modelReadFailure({ availability, unavailableReason, displayName, models
   switch (providerProblem(unavailableReason)) {
     case 'reinstall': return `请在星芒里重新安装 ${displayName}。`
     case 'group': return '当前账号不能使用这个分组，请改用其他 AI 或联系客服。'
+    case 'switched-off': return `${displayName} 已暂时停用，请先用别的 AI。`
     case 'no-group': return '当前无法确认 DeepSeek 模型的付款分组，请重新读取模型，或改用其他 AI。'
     case 'no-model': return `${displayName} 暂无可用模型，请改用其他 AI 或联系客服。`
     case 'invalid-key': return '当前账号的密钥已失效，请重新读取模型。'

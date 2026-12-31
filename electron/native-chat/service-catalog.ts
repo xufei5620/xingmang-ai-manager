@@ -27,6 +27,7 @@ import type {
 import { networkFailureMessages } from '../network-failure'
 import { chatKeyDisabledMessage } from '../new-api-client'
 import { relayQuotaFailureMessages } from '../relay-quota-failure'
+import { deepSeekOffMessage } from '../remote-features'
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import type { NativeChatAttachments } from './service-attachments'
 import type { DeepSeekResume, IndexedConversation, NativeChatIndexStore, ServicePreferences, ServiceProviderId } from './service-model'
@@ -52,6 +53,8 @@ export interface NativeChatCatalogDeps {
   verifyProject(lease: UiAccountLease, conversation: IndexedConversation): Promise<boolean>
   readOptions(lease: UiAccountLease, provider: ServiceProviderId, folder?: string, resume?: DeepSeekResume): Promise<NativeChatResult<NativeChatProviderOptions>>
   listAccountModels(lease: UiAccountLease, provider: ServiceProviderId, resume?: DeepSeekResume): Promise<readonly string[]>
+  /** Switched off for everyone from the status file. The account then lists no DeepSeek model. */
+  isDeepSeekOff?(): Promise<boolean>
   attachments?: Pick<NativeChatAttachments, 'limits' | 'warnings'>
   /** Why the models of the account could not be read. Only safe text. */
   log?: (event: string, detail: { readonly providerId: string; readonly reason: string }) => void
@@ -258,8 +261,16 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     return entry.answer
   }
 
+  async function assertDeepSeekOn(lease: UiAccountLease, id: ServiceProviderId): Promise<void> {
+    if (id !== 'dsh' || !await deps.isDeepSeekOff?.()) return
+    check(lease)
+    throw new CatalogFault('MODEL_UNAVAILABLE', deepSeekOffMessage)
+  }
+
   async function ask(lease: UiAccountLease, id: ServiceProviderId, folder?: string, resume?: DeepSeekResume): Promise<ChatProviderOption> {
     check(lease)
+    // Before the tool is asked: a broken tool must not hide that DeepSeek is off for everyone.
+    await assertDeepSeekOn(lease, id)
     let native: NativeChatResult<NativeChatProviderOptions>
     try {
       native = await (resume ? deps.readOptions(lease, id, folder, resume) : deps.readOptions(lease, id, folder))
@@ -310,6 +321,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     }
     if (models.length === 0) {
       noteUnread(id, new NativeChatAdapterError('MODEL_UNAVAILABLE', '账号答复里没有这个工具能用的型号'))
+      await assertDeepSeekOn(lease, id)
       if (id === 'dsh') throw new CatalogFault('MODEL_UNAVAILABLE', '当前无法确认 DeepSeek 模型的付款分组，请重新选择可用模型。')
       throw new CatalogFault('TOOL_NOT_CONFIGURED', '当前账号没有可供这个工具使用的模型。')
     }

@@ -4,12 +4,13 @@ import { createAiChatService } from '../ai-chat-service'
 import { AI_CHAT_LIMITS } from '../ai-chat-protocol'
 import { ChatKeyQuotaExhaustedError } from '../chat-credential-coordinator'
 import { relayQuotaFailureMessages } from '../relay-quota-failure'
+import { deepSeekOffMessage } from '../remote-features'
 import { createUnattendedModelClient, unattendedModelLimits, type UnattendedModelRequest } from './client'
 
 const models: Record<string, string[]> = { 'claude-group': ['claude-sonnet-5'], 'codex-group': ['gpt-6.1-sol'], other: ['deepseek-flash'] }
 const sse = (text: string) => new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } })
 
-function setup(fetchImpl: (url: string | URL, init?: RequestInit) => Promise<Response>, backend?: 'sub2api') {
+function setup(fetchImpl: (url: string | URL, init?: RequestInit) => Promise<Response>, backend?: 'sub2api', isDeepSeekOff?: () => Promise<boolean>) {
   let account: { userId: number; epoch: number } | null = { userId: 7, epoch: 1 }
   const fetch = vi.fn(fetchImpl)
   const listGroups = vi.fn(async () => Object.keys(models).map((name) => ({ name })))
@@ -20,7 +21,7 @@ function setup(fetchImpl: (url: string | URL, init?: RequestInit) => Promise<Res
     ...(backend && { backend }),
     emit: () => undefined,
   })
-  const client = createUnattendedModelClient({ chat, listGroups, listModels, currentAccount: () => account })
+  const client = createUnattendedModelClient({ chat, listGroups, listModels, currentAccount: () => account, isDeepSeekOff })
   return { client, fetch, listGroups, listModels, setAccount: (next: typeof account) => { account = next } }
 }
 
@@ -59,6 +60,27 @@ describe('unattended model client', () => {
     expect(options.find(({ family }) => family === 'gemini')?.unavailableReason).toBe('暂未开放')
     await client.listOptions()
     expect(listGroups).toHaveBeenCalledTimes(1)
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('offers the other families and sends DeepSeek nothing while it is switched off', async () => {
+    let off = true
+    const { client, fetch } = setup(async () => sse('好'), undefined, async () => off)
+    const options = await client.listOptions()
+    expect(options.filter(({ available }) => available).map(({ family }) => family)).toEqual(['gpt', 'claude'])
+    expect(options.find(({ family }) => family === 'deepseek')?.unavailableReason).toBe('已暂时停用')
+    await expect(client.complete(request())).rejects.toMatchObject({ kind: 'not-sent', reason: 'unavailable', message: deepSeekOffMessage })
+    expect(fetch).not.toHaveBeenCalled()
+    off = false
+    await expect(client.complete(request())).resolves.toBe('好')
+  })
+
+  it('sends and records nothing when DeepSeek is switched off right before the request leaves', async () => {
+    let asked = 0
+    const { client, fetch } = setup(async () => sse('好'), undefined, async () => { asked += 1; return asked > 1 })
+    const onHandedOver = vi.fn(async () => undefined)
+    await expect(client.complete(request({ onHandedOver }))).rejects.toMatchObject({ kind: 'not-sent', reason: 'unavailable', message: deepSeekOffMessage })
+    expect(onHandedOver).not.toHaveBeenCalled()
     expect(fetch).not.toHaveBeenCalled()
   })
 

@@ -56,6 +56,18 @@ describe('native chat account model discovery', () => {
     expect(f.accountService.provisionCliKey).not.toHaveBeenCalled()
   })
 
+  it('offers no DeepSeek model and names no payer while DeepSeek is switched off, and leaves the others alone', async () => {
+    const f = fixture()
+    let off = true
+    const models = createNativeChatAccountModels({ ...f.deps, isDeepSeekOff: async () => off })
+    expect(await models.listAccountModels(xm, 'dsh')).toEqual([])
+    expect(await models.resolveGroup({ providerId: 'dsh', lease: xm, modelId: 'deepseek-flash' })).toBeNull()
+    expect(f.accountService.listUsableGroups).not.toHaveBeenCalled()
+    expect(await models.listAccountModels(xm, 'claude')).toEqual(['claude-test'])
+    off = false
+    expect(await models.listAccountModels(xm, 'dsh')).toContain('deepseek-flash')
+  })
+
   it('counts both Flash names once per group without guessing between two payers', async () => {
     const f = fixture()
     const oldId = 'deepseek-v4-flash'
