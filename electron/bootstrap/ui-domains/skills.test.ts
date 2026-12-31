@@ -110,7 +110,7 @@ describe('skills table', () => {
       codex: { snapshot: snapshot('codex', [extension('codex', 'mcp', 'github', { scope: 'project', operations: { install: true, uninstall: false, enable: false, disable: false, update: false } })]) },
     }, catalog, { providers: ['claude', 'codex'], pluginProviders: ['claude'] })
     const github = table.items.find(({ name }) => name === 'GitHub')!
-    expect(github.installs.map(({ toolName, canRemove, note }) => [toolName, canRemove, note])).toEqual([['Claude Code', true, undefined], ['Codex', false, '仅在当前项目中使用']])
+    expect(github.installs.map(({ toolName, canRemove, note }) => [toolName, canRemove, note])).toEqual([['Claude Code', true, '首页对话里用不到，打开原版时能用'], ['Codex', false, '仅在当前项目中使用']])
     expect(github).toMatchObject({ addsTo: [], catalogId: 'github', category: 'development', caution: '请留意' })
     expect(table.items.find(({ name }) => name === '本地文件')).toMatchObject({ needsFolder: true, addsTo: ['Claude Code', 'Codex'], installs: [] })
     expect(table.items.find(({ name }) => name === '代码审查')).toMatchObject({ addsTo: ['Claude Code'], abilities: ['在命令列表里能看到'] })
@@ -291,6 +291,19 @@ describe('skills domain', () => {
     fixture.codex.listMcpServers.mockRejectedValueOnce(new Error('EPERM'))
     await fixture.open()
     expect(fixture.latest().problems).toEqual(['Codex 的外部服务（MCP）没有读全'])
+  })
+
+  it('records why a list could not be read, once for the same reason', async () => {
+    const unread = snapshot('codex', [])
+    unread.capabilities.mcp = { list: false, reason: 'MCP 列表读取失败：EPERM' }
+    const fixture = createFixture({ lists: { codex: async () => unread } })
+    await fixture.open()
+    expect(fixture.latest().problems).toEqual(['Codex 的外部服务（MCP）没有读全'])
+    await fixture.call('refresh')
+    await vi.waitFor(() => expect(fixture.latest().refreshing).toBeFalsy())
+    expect(fixture.runtimeLog.log.mock.calls).toEqual([
+      ['warn', 'main', 'skills.list-incomplete', expect.any(String), { provider: 'codex', kind: 'mcp', reason: 'MCP 列表读取失败：EPERM' }],
+    ])
   })
 
   it('has no warning or extra items when neither Codex nor its configuration exists', async () => {

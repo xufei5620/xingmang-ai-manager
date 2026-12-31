@@ -10,6 +10,7 @@ import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
 import { nativeChatIndexLimits } from './service-index-codec'
 import type { IndexedConversation, NativeChatIndexStore } from './service-model'
 import { reject } from './service-scope'
+import { openDirectorySync } from '../open-directory'
 
 export interface NativeChatFolderDeps {
   store: NativeChatIndexStore
@@ -215,7 +216,7 @@ function folderIsGone(folder: string): boolean {
 
 function folderIsClosed(folder: string): boolean {
   try {
-    fs.opendirSync(folder).closeSync()
+    openDirectorySync(folder).closeSync()
     return false
   } catch (error) {
     return isRecord(error) && (error.code === 'EACCES' || error.code === 'EPERM')
@@ -411,7 +412,7 @@ export function createNativeChatFolders(deps: NativeChatFolderDeps): NativeChatF
     try {
       const fingerprint = directoryIdentity(projectPath)
       if (lastingIdentity(fingerprint) !== folderIdentity || (allowed.size && !allowed.has(fingerprint))) return null
-      fs.opendirSync(projectPath).closeSync()
+      openDirectorySync(projectPath).closeSync()
       return { scope, fingerprint }
     } catch {
       return null

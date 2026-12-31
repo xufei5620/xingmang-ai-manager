@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { assertRecoveryPath, readRecoveryFile, recoveryDirectoryExists, resumeAccountJson, resumeFirstReceipt } from './recovery-files'
 import { isRecoveryOwner, isRecoveryUuid, parseRecoveryRecord, type RecoveryOwner, type RecoveryRecord } from './recovery-inbox-v1'
+import { openDirectory } from './open-directory'
 
 const MAX_RECORD_BYTES = 64 * 1024
 const BATCH_SIZE = 32
@@ -44,7 +45,7 @@ export async function scanRecoveryDirectory(
 ): Promise<void> {
   assertCurrent()
   const before = inspectDirectory(dir)
-  const handle = await fs.promises.opendir(dir)
+  const handle = await openDirectory(dir)
   try {
     assertCurrent()
     inspectDirectory(dir, before)

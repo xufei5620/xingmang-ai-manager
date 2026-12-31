@@ -2428,11 +2428,24 @@ describe('billing and subscription requests', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1)
   })
 
+  it.each([
+    englishFailureResponse('Redemption failed, please try again later'),
+    jsonResponse({ success: false, message: '兑换失败，请稍后重试' }),
+  ])('says a mistyped code was not redeemed instead of leaving the result open', async (reply) => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    fetchImpl.mockResolvedValueOnce(reply)
+    const error = await client.redeemTopupCode('TEST').catch((reason: unknown) => reason)
+    expect(error).toBeInstanceOf(BillingRejection)
+    expect((error as BillingRejection).code).toBe('REDEMPTION_INVALID')
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
   it('does not infer a billing rejection from another operation, an ambiguous reply, or a lost response', async () => {
     const fetchImpl = vi.fn<NewApiFetch>()
     const client = await authenticatedClient(fetchImpl)
     fetchImpl
-      .mockResolvedValueOnce(englishFailureResponse('Redemption failed, please try again later'))
+      .mockResolvedValueOnce(jsonResponse({ success: false, message: 'Redemption failed, please try again later', message_key: 'Something else' }))
       .mockResolvedValueOnce(jsonResponse({ success: true, message: '兑换码无效或已使用', data: {} }))
       .mockResolvedValueOnce(jsonResponse({ success: false, message: '兑换码无效或已使用', data: 500_000 }))
       .mockResolvedValueOnce(jsonResponse({ message: '兑换码无效或已使用' }))

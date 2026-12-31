@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileKey, type ProjectFolder } from './file-state'
 import type { TaskFileOperation } from '../ui-bridge/core/task-rollback-contract'
+import { openDirectory } from '../open-directory'
 
 export const FOLDER_SCAN_LIMITS = { maxEntries: 20_000, maxDurationMs: 3_000 } as const
 
@@ -45,7 +46,7 @@ export async function scanFolder(folder: ProjectFolder, limits: FolderScanLimits
     const parent = pending.pop() ?? ''
     let directory: fs.Dir
     try {
-      directory = await fs.promises.opendir(path.join(folder.real, parent))
+      directory = await openDirectory(path.join(folder.real, parent))
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
       return { complete: false, files }

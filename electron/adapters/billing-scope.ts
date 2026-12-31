@@ -31,7 +31,7 @@ const messages = {
   INVOICE_PORTAL_UNAVAILABLE: '开票中心暂时打不开。',
   INSUFFICIENT_BALANCE: '余额不足，请先充值。',
   PLAN_NOT_FOUND: '找不到这个套餐，请刷新套餐列表。',
-  REDEMPTION_INVALID: '兑换码无效或已使用，请核对兑换记录。',
+  REDEMPTION_INVALID: '充值码没有生效，请核对是否输错、已使用或已过期。',
   AFFILIATE_TRANSFER_REJECTED: '返利未转入，请核对可转余额。',
   BACKEND_GUARD_BLOCKED: '上一笔操作还在处理，请稍后查看结果。',
   NETWORK_ERROR: '暂时连不上服务，请恢复连接后核对结果。',

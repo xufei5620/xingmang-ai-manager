@@ -47,9 +47,10 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     id: 'home-chat',
     categoryId: 'chat',
     title: '怎么在首页和 AI 对话？',
-    keywords: '首页对话 聊天 提问 发送 扣费 停止 中断 改文件 权限',
+    keywords: '首页对话 聊天 提问 发送 扣费 停止 中断 改文件 权限 技能 插件 MCP',
     steps: [
       { text: '在“首页”选好 AI，输入问题。如果能设置权限，输入框左下方会显示当前模式。把鼠标移上去会提示“权限”，点开就能看每种模式允许 AI 做什么。' },
+      { text: '你自己装的技能和外部服务（MCP），在首页只有 Codex 用得到。想在 Claude Code 里用，就在“AI 智能体”里点它的“打开原版”。', action: { label: 'AI 智能体', target: 'agents' } },
       { text: '例如，Codex 在“请求审批”模式下也能直接修改或删除项目文件。看到修改请求时，先核对文件名和改动，不同意就点“拒绝”。' },
       { text: '点输入框右下角的向上箭头（“开始”）发送问题。AI 按实际用量计费，中途停止也可能扣费。' },
       { text: '想中断回答就点输入框右下角的方块图标（“停止”）。断线后从“历史对话”回到原来的对话。如果提示“发送结果未确认”，先看有没有回复，别急着再发。', action: { label: '历史对话', target: 'history' } },

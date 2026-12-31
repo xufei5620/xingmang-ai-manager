@@ -5,6 +5,7 @@ import { CommandRunnerError, runCommand, trustedCommandEnvironment, type Command
 import { darwinDeepVerificationTimeoutMs, darwinDeveloperIdVerificationArgv } from './macos-code-signing'
 import { readMacosExecutableArchitectures } from './macos-executable-architectures'
 import { describeProbeFailure } from './probe-failure'
+import { openDirectory } from './open-directory'
 
 const bundleIdentifier = 'com.openai.codex'
 const openAiTeamIdentifier = '2DC432GLL2'
@@ -272,7 +273,7 @@ async function canonicalAppCandidate(candidate: string): Promise<string | null> 
 async function* applicationDirectoryCandidates(directory: string): AsyncGenerator<string> {
   if (!directory || directory.includes('\0') || !path.isAbsolute(directory)) return
   try {
-    const entries = await fs.promises.opendir(directory)
+    const entries = await openDirectory(directory)
     let count = 0
     for await (const entry of entries) {
       if (++count > maximumApplicationDirectoryEntries) {

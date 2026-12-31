@@ -1487,9 +1487,11 @@ function displayServerMessage(envelope: Record<string, unknown> | null, fallback
   return (envelope && resolveChineseServerMessage(envelope)) ?? fallback
 }
 
-// A generic "Redemption failed, please try again later" doesn't establish that
-// the code is invalid. Match only explicit refusals on their own write route,
-// never an exception message or a reply that also carries a possible receipt.
+// Match only explicit refusals on their own write route, never an exception
+// message or a reply that also carries a possible receipt. new-api answers every
+// refused code (wrong, used or expired) with the same generic "Redemption failed,
+// please try again later" after rolling its transaction back (RECON-new-api.md,
+// item 6), so that reply says the code was not redeemed, not why.
 function matchesBillingRejection(code: BillingRejectionCode, envelope: Record<string, unknown>): boolean {
   const message = envelope.message
   if (envelope.success !== false || envelope.data != null || typeof message !== 'string') return false
@@ -1505,7 +1507,8 @@ function matchesBillingRejection(code: BillingRejectionCode, envelope: Record<st
   if (envelope.message_key !== undefined && envelope.message_key !== message) return false
   switch (code) {
     case 'REDEMPTION_INVALID':
-      return message === '兑换码无效或已使用' || message === '充值码无效或已被使用' || message === '兑换码无效或已被使用。'
+      return message === 'Redemption failed, please try again later' || message === '兑换失败，请稍后重试'
+        || message === '兑换码无效或已使用' || message === '充值码无效或已被使用' || message === '兑换码无效或已被使用。'
     case 'AFFILIATE_TRANSFER_REJECTED':
       return message === 'Invitation quota is insufficient!' || message === '邀请额度不足！'
     case 'INSUFFICIENT_BALANCE':

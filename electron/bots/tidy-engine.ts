@@ -14,7 +14,7 @@ export function isEmptyTidyChoice(run: CompanionRunRecord | null): boolean {
 
 /** 文件明明在那儿，不能说没有。写清是因为刚改动过，过多久再来。 */
 function describeRecentFiles(recent: number): string {
-  return `有 ${recent} 个文件刚改动过，${tidyLimits.recentMs / 60_000} 分钟后再整理`
+  return `有 ${recent} 个文件刚改动过，请 ${tidyLimits.recentMs / 60_000} 分钟后再来整理`
 }
 
 interface TidyEngineOptions {

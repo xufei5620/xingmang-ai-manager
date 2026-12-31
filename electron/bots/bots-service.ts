@@ -713,6 +713,8 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     const before = current
     const after = sync()
     if (before === after) return
+    // 每个账号能用哪几家不一样，上一个人撞过的不算到下一个人头上。
+    refusedAt.clear()
     // 换了人，旧的那份马上作废，不等下一次有人来问。
     emit({ type: 'account-scope-reset', sessionRevision: after?.lease.sessionRevision ?? 0, lease: after?.lease ?? null })
   })
