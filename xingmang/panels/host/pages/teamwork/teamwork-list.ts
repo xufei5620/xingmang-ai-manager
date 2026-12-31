@@ -33,36 +33,43 @@ export function useTeamworkCoordinator(chat: ChatSession, state: Pick<ChatSessio
   return { providerId, choose, recent }
 }
 
+type ChangeList = (change: (known: ReadonlyArray<TeamworkListItem>) => ReadonlyArray<TeamworkListItem>) => void
+
+export function followTeamworks(teamwork: Pick<UiDomainApis['teamwork'], 'list' | 'subscribe'>, change: ChangeList): () => void {
+  let reading = 0
+
+  async function read(): Promise<void> {
+    const own = reading += 1
+    const reply = await teamwork.list().catch(() => null)
+    if (own !== reading || !reply?.ok) return
+    change((known) => [...known, ...reply.data.filter(({ teamworkId }) => !known.some((item) => item.teamworkId === teamworkId))])
+  }
+
+  // 事件里带着整份快照，拿它改那一条，不用每动一下就重读一遍。
+  const stop = teamwork.subscribe((event) => {
+    if (event.type !== 'teamwork-updated') {
+      // 电脑慢的时候，刚打开的这一声会晚到，说的就是眼前这个账号。只清不读，以前的分工要到下次打开才看得见。
+      // 换了账号的话，这一次登录的接口读不到别人的，照样是空的。
+      change(() => noItems)
+      void read()
+      return
+    }
+    const { teamworkId, conversationId, title, coordinatorProviderId, coordinatorRejected, rejectedCoordinatorIds, folderName, updatedAt } = event.snapshot
+    const status = event.snapshot.savePending ? 'awaiting-customer' : event.snapshot.status
+    change((known) => [{ teamworkId, conversationId, title, status, coordinatorProviderId, coordinatorRejected, rejectedCoordinatorIds, folderName, updatedAt }, ...known.filter((item) => item.teamworkId !== teamworkId)])
+  })
+  void read()
+
+  return () => {
+    reading = 0
+    stop()
+    change(() => noItems)
+  }
+}
+
 /** 历史对话、搜索里的那几条分工。没接上就是空的；读不到也不挡着别的对话。 */
 export function useTeamworkList(teamwork: UiDomainApis['teamwork'] | undefined): ReadonlyArray<TeamworkListItem> {
   const [items, setItems] = useState(noItems)
-
-  useEffect(() => {
-    if (!teamwork) return undefined
-    let current = true
-    // 事件里带着整份快照，拿它改那一条，不用每动一下就重读一遍。
-    const stop = teamwork.subscribe((event) => {
-      if (event.type !== 'teamwork-updated') {
-        current = false
-        setItems(noItems)
-        return
-      }
-      const { teamworkId, conversationId, title, coordinatorProviderId, coordinatorRejected, rejectedCoordinatorIds, folderName, updatedAt } = event.snapshot
-      const status = event.snapshot.savePending ? 'awaiting-customer' : event.snapshot.status
-      setItems((known) => [{ teamworkId, conversationId, title, status, coordinatorProviderId, coordinatorRejected, rejectedCoordinatorIds, folderName, updatedAt }, ...known.filter((item) => item.teamworkId !== teamworkId)])
-    })
-    void teamwork.list()
-      .then((reply) => {
-        if (!current || !reply.ok) return
-        setItems((known) => [...known, ...reply.data.filter(({ teamworkId }) => !known.some((item) => item.teamworkId === teamworkId))])
-      })
-      .catch(() => undefined)
-    return () => {
-      current = false
-      stop()
-      setItems(noItems)
-    }
-  }, [teamwork])
-
+  useEffect(() => teamwork ? followTeamworks(teamwork, setItems) : undefined, [teamwork])
   return items
 }
