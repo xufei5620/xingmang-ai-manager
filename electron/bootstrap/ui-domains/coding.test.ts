@@ -71,6 +71,52 @@ function createFixture(nativeChat: unknown = createFakeChat().chat, windowsExecu
 }
 
 describe('coding domain runtime', () => {
+  describe.each(['projects', 'tasks'] as const)('at capacity for %s', (full) => {
+    it.each(['春季', '秋季'])('identifies %s before reclaiming a project under equivalent parent names', async (older) => {
+      const store = createCodeWorkbenchStore(path.join(root, 'data'))
+      const owner = { siteId: 'xm', userId: 7 } as const
+      const lastUsedAt = '2026-12-02T00:00:00.000Z'
+      const base = { lastUsedAt, conversations: [], layout: null, viewedChangeIds: [] }
+      const archived = [
+        { projectId: 'spring', season: '春季', folder: 'Café' },
+        { projectId: 'autumn', season: '秋季', folder: 'Cafe\u0301' },
+      ].map(({ projectId, season, folder }) => ({
+        ...base, projectId, path: path.join(root, season, folder, '官网'), removed: true,
+        lastUsedAt: season === older ? '2026-12-01T00:00:00.000Z' : lastUsedAt,
+      }))
+      const [target, kept] = older === '春季' ? archived : [archived[1], archived[0]]
+      const label = path.join(older, older === '春季' ? 'Café' : 'Cafe\u0301', '官网')
+      const listed = Array.from({ length: full === 'projects' ? CODE_WORKBENCH_LIMITS.maxProjects - 2 : 1 }, (_, index) => ({
+        ...base, projectId: `p-${index}`, path: path.join(root, `p-${index}`),
+      }))
+      const projects = [...archived, ...listed]
+      const tasks = Array.from({ length: full === 'tasks' ? CODE_WORKBENCH_LIMITS.maxTasks : 2 }, (_, index) => ({
+        taskId: `t-${index}`, projectId: archived[index]?.projectId ?? 'p-0', title: `待办${index}`, done: false, updatedAt: lastUsedAt,
+      }))
+      await store.write(owner, { projects, tasks })
+      const { runtime } = createFixture()
+      const add = () => full === 'projects' ? runtime.service.addProject() : runtime.service.addTask({ projectId: 'p-0', title: '新任务' })
+      electron.showMessageBox.mockResolvedValueOnce({ response: 0 }).mockResolvedValueOnce({ response: 1 })
+      const canceled = await add()
+      if (full === 'projects') expect(canceled).toMatchObject({ ok: true, data: { canceled: true, project: null } })
+      else expect(canceled).toMatchObject({ ok: false, error: { code: 'LIMIT_REACHED' } })
+      expect(electron.showMessageBox).toHaveBeenCalledExactlyOnceWith({}, expect.objectContaining({
+        defaultId: 0, cancelId: 0, message: expect.stringContaining(`「${label}」`),
+        detail: expect.stringContaining('1 条任务，其中 1 条未完成'),
+      }))
+      expect(await store.read(owner)).toEqual({ projects, tasks })
+      expect(await add()).toMatchObject({ ok: true })
+      expect(electron.showMessageBox).toHaveBeenCalledTimes(2)
+      expect(electron.showMessageBox.mock.calls[1][1]).toEqual(electron.showMessageBox.mock.calls[0][1])
+      await runtime.quiesce?.()
+      runtime.dispose?.()
+      const saved = await store.read(owner)
+      expect(saved.projects.filter((item) => item.removed)).toEqual([kept])
+      expect(saved.tasks.filter((task) => task.projectId === kept.projectId)).toEqual(tasks.filter((task) => task.projectId === kept.projectId))
+      expect(saved.tasks.some((task) => task.projectId === target.projectId)).toBe(false)
+    })
+  })
+
   it('shows the short folder label for a namesake and leaves both projects intact on cancel', async () => {
     const store = createCodeWorkbenchStore(path.join(root, 'data'))
     const owner = { siteId: 'xm', userId: 7 } as const

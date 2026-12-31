@@ -160,13 +160,18 @@ function planCleanup(data: WorkbenchData, kind: 'projects' | 'tasks'): CleanupPl
 }
 
 function cleanupName(project: StoredProject, projects: readonly StoredProject[], homeDirectory: string): string {
+  // 同一个重音字母有不同写法。只在判断提示能否区分两个名字时统一，不改实际路径和显示原文。
+  function displayKey(text: string): string {
+    return projectPathKey(text.normalize('NFC'))
+  }
+
   const name = path.basename(project.path)
-  const key = projectPathKey(name)
-  const others = projects.filter((other) => other !== project && projectPathKey(path.basename(other.path)) === key)
+  const key = displayKey(name)
+  const others = projects.filter((other) => other !== project && displayKey(path.basename(other.path)) === key)
   if (!others.length) return name
   const label = labelFolder(project.path, homeDirectory)
-  const labelKey = projectPathKey(label)
-  if (!others.some((other) => projectPathKey(labelFolder(other.path, homeDirectory)) === labelKey)) return label
+  const labelKey = displayKey(label)
+  if (!others.some((other) => displayKey(labelFolder(other.path, homeDirectory)) === labelKey)) return label
 
   // 最后两级也重名时，再补有区别的上级目录。真有目录叫「个人文件夹」时不能把这一层省掉。
   const home = projectPathKey(homeDirectory)
@@ -181,7 +186,8 @@ function cleanupName(project: StoredProject, projects: readonly StoredProject[],
     if (folder === path.dirname(folder)) return folder + parts.join(path.sep)
     const parent = parentName(folder)
     if (projectPathKey(folder) === home) return [parent, ...parts].join(path.sep)
-    const same = peers.filter((peer) => projectPathKey(parentName(peer)) === projectPathKey(parent))
+    const parentKey = displayKey(parent)
+    const same = peers.filter((peer) => displayKey(parentName(peer)) === parentKey)
     if (parts.length === 1 || same.length < peers.length || parent === homeLabel) parts.unshift(parent)
     else if (parts[0] !== '…') parts.unshift('…')
     folder = path.dirname(folder)

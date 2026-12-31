@@ -105,6 +105,16 @@ function createFixture(shared: { disk?: ReturnType<typeof createMemoryStore>; fa
 }
 
 describe('code workbench projects', () => {
+  it('keeps canonically equivalent folder paths distinct in the project list and on disk', async () => {
+    const fixture = createFixture()
+    const paths = [path.join(home, 'Café'), path.join(home, 'Cafe\u0301')]
+    const first = await fixture.addProject(paths[0])
+    const second = await fixture.addProject(paths[1])
+    expect(second.projectId).not.toBe(first.projectId)
+    const data = await fixture.disk.store.read({ siteId: 'xm', userId: 7 })
+    expect(data.projects.map((project) => project.path)).toEqual(paths)
+  })
+
   it('adds the chosen folder once, without ever handing out its full path', async () => {
     const fixture = createFixture()
     const project = await fixture.addProject()
@@ -497,6 +507,26 @@ function fullWorkbench(full: 'projects' | 'tasks') {
 }
 
 describe.each(['tasks', 'projects'] as const)('code workbench at capacity: %s', (full) => {
+  it.each([
+    { level: 'project name', suffix: ['Cafe\u0301'], shown: ['Cafe\u0301'] },
+    { level: 'ancestor', suffix: ['Cafe\u0301', '客户', '官网'], shown: ['…', '客户', '官网'] },
+  ])('looks past a canonically equivalent $level when naming the cleanup target', async ({ suffix, shown }) => {
+    const fixture = fullWorkbench(full)
+    const data = await fixture.disk.store.read({ siteId: 'xm', userId: 7 })
+    data.projects[0] = { ...data.projects[0], path: path.join(home, '春季', ...suffix) }
+    data.projects[1] = { ...data.projects[1], path: path.join(home, '秋季', 'Café', ...suffix.slice(1)) }
+    fixture.disk.files.set('xm:7', JSON.stringify(data))
+    vi.mocked(fixture.options.confirmCleanup!).mockResolvedValueOnce(false)
+
+    await fixture.add()
+    expect(fixture.disk.state.writes).toBe(0)
+    expect(fixture.options.confirmCleanup).toHaveBeenCalledExactlyOnceWith({
+      name: path.join('春季', ...shown), tasks: 3, unfinished: 2,
+    })
+    expect(await fixture.add()).toMatchObject({ ok: true })
+    expect(fixture.disk.state.writes).toBe(1)
+  })
+
   it.each(['east', 'west'])('identifies the older %s folder even when both parent names match', async (older) => {
     const fixture = fullWorkbench(full)
     const owner = { siteId: 'xm', userId: 7 } as const
