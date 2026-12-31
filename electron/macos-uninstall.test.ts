@@ -6,6 +6,7 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { AppUninstallRequest } from './ipc-contract'
+import { clearLoginAndRemoteRecords } from './uninstall-cleanup'
 import {
   removeMacLoginItem,
   removeMacManagedTools,
@@ -62,6 +63,40 @@ describe('resolveMacAppBundlePath', () => {
 })
 
 describe('runMacUninstall', () => {
+  it('names only the remaining record categories once before quitting without exposing account data', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-mac-records-'))
+    try {
+      const home = path.join(root, 'home')
+      const sessionData = path.join(root, 'sessions')
+      const partition = `xingmang-invoice-${'7'.repeat(32)}`
+      fs.mkdirSync(path.join(sessionData, 'Partitions', partition), { recursive: true })
+      fs.mkdirSync(path.join(root, 'mail-digest/v1/xm-account/user-7/history.dat'), { recursive: true })
+      fs.mkdirSync(path.join(root, 'mail-digest/v1/api-account/user-8/profile.dat'), { recursive: true })
+      const skill = path.join(home, '.codex/skills/星芒AI')
+      fs.mkdirSync(skill, { recursive: true })
+      fs.writeFileSync(path.join(skill, 'config.json'), 'private settings')
+      const { calls, dependencies } = fixture({
+        clearLoginRecords: () => clearLoginAndRemoteRecords(root, undefined, {
+          home, sessionData, clearInvoiceSession: async () => { throw new Error('private session') },
+        }),
+      })
+      const warnings: string[] = []
+      const result = await runMacUninstall(dependencies, { ...keepEverything, clearLoginRecords: true }, async (message) => {
+        warnings.push(message)
+        calls.push('warning')
+      })
+      expect(result).toEqual({ trashed: true, leftovers: ['records'] })
+      expect(calls.slice(-2)).toEqual(['warning', 'quit'])
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0]).toContain('开票登录')
+      expect(warnings[0].match(/邮件汇报/g)).toHaveLength(1)
+      expect(warnings[0]).toContain('内置画图技能')
+      expect(warnings[0]).not.toMatch(/DeepSeek|手机遥控|private|user-7|xingmang-|\.dat/)
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('waits for a login cleanup warning before quitting only if the requested step failed', async () => {
     for (const clearLoginRecords of [true, false]) {
       for (const success of [true, false]) {

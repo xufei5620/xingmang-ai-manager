@@ -5,6 +5,7 @@ import type { AppUninstallLeftover, AppUninstallRequest, AppUninstallResult } fr
 import { inspectMacosInstallLocation } from './macos-install-location'
 import { managedProductRoot } from './managed-cli-paths'
 import { removeTree } from './remove-tree'
+import type { UninstallRecordFailure } from './uninstall-cleanup'
 
 // Mac 上删软件就是把 .app 拖进废纸篓，没有卸载程序替我们收尾。四家工具配置里的钩子、
 // 状态行还指着 .app 里的脚本，文件没了以后每一轮都在终端里报红；Windows 由卸载程序
@@ -33,7 +34,7 @@ export interface MacUninstallDependencies {
   abortQuit(): void
   /** 删掉自动更新下好的安装包（~/Library/Caches 下的更新缓存）。 */
   removeUpdaterCache(): Promise<boolean>
-  clearLoginRecords(): Promise<boolean>
+  clearLoginRecords(): Promise<boolean | UninstallRecordFailure>
   quit(): void
   report?(line: string): void
 }
@@ -72,11 +73,11 @@ function report(dependencies: MacUninstallDependencies, line: string): void {
   try { dependencies.report?.(line) } catch { /* Reporting must not change the result. */ }
 }
 
-async function attempt(
+async function attempt<T>(
   dependencies: MacUninstallDependencies,
   label: string,
-  step: () => boolean | Promise<boolean>,
-): Promise<boolean> {
+  step: () => T | Promise<T>,
+): Promise<T | false> {
   try {
     return await step()
   } catch (error) {
@@ -134,11 +135,13 @@ export async function runMacUninstall(
   // 程序确实挪走了才删：挪不动时人还要用它，下好的新版留着照样能装。没删掉只记日志，
   // 不算进 leftovers——那只占地方，不值得在提示里多说一句。
   await attempt(dependencies, 'update cache', () => dependencies.removeUpdaterCache())
-  if (request.clearLoginRecords && !await attempt(dependencies, 'login records', () => dependencies.clearLoginRecords())) {
+  const records = request.clearLoginRecords ? await attempt(dependencies, 'login records', () => dependencies.clearLoginRecords()) : true
+  if (records !== true) {
     leftovers.push('records')
     // 移到废纸篓后会直接退出，界面收不到这次清理的结果。
+    const detail = records === false ? '无法确认登录记录是否已清除' : `登录记录未全部清除，剩余项目包括${records.remaining.join('、')}`
     try {
-      await warn('星芒已移到废纸篓，但登录记录未全部清除。请先不要把电脑交给别人，重新安装星芒后再清除，或联系客服。')
+      await warn(`星芒已移到废纸篓。${detail}。请先不要把电脑交给别人，重新安装星芒后再清除，或联系客服。`)
     } catch { report(dependencies, 'login records: 未能显示清理提示') }
   }
   dependencies.quit()

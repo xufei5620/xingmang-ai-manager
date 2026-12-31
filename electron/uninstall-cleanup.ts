@@ -46,6 +46,25 @@ export const uninstallCleanupExitCodes = {
   cliHooksRemain: 64,
 } as const
 
+// 只有勾选清除的新卸载器要求分类回执。普通退出码（包括 0、1）也可能是程序提前退出，
+// 不能说明清理走到了最后。直接调用和旧卸载器仍用原来的退出码。
+const recordStatusArgument = 'xingmang-record-status-v1'
+const recordStatusComplete = 65536
+const recordStatusBits = {
+  '星芒账号和密码': 128,
+  '手机遥控记录': 256,
+  '开票登录记录': 512,
+  '邮件汇报': 1024,
+  '内置画图技能': 2048,
+  'DeepSeek 账号记录': 4096,
+  '未核实电脑账号': 8192,
+} as const
+type RecordCategory = keyof typeof recordStatusBits
+
+export interface UninstallRecordFailure {
+  remaining: readonly RecordCategory[]
+}
+
 // 单次 PowerShell 放宽到 90 秒：卸载时 PowerShell 往往是冷启动。以前每条命令还要
 // 先现编 WinInet 互操作代码，在 CI runner 上实测超过辅助进程用的 15 秒，45 秒也被
 // 撞穿过（同一份清理有一次整段 55 秒通过，另一次第一条命令就超过 45 秒）；现在只有
@@ -200,7 +219,7 @@ export async function clearCodexRemoteRecords(dataDirectory: string, report?: (l
 
 // Only these opaque per-account partitions belong to the invoice portal. Never
 // walk other partitions: they include user-created works with their own data.
-const invoiceTree: OwnedTree = { report: 'invoice portal', label: '开票登录记录', maxDepth: 12 }
+const invoiceTree = { report: 'invoice portal', label: '开票登录记录', maxDepth: 12 } as const
 
 interface UninstallProfile {
   home: string
@@ -235,14 +254,14 @@ async function isMailReportFile(file: string, label: string): Promise<boolean> {
 async function clearAccountArchives(
   dataDirectory: string,
   profile: UninstallProfile | undefined,
+  remaining: Set<RecordCategory>,
   report?: (line: string) => void,
-): Promise<boolean> {
-  let cleared = true
-  function failed(label: string): void {
-    cleared = false
+): Promise<void> {
+  function failed(label: RecordCategory): void {
+    remaining.add(label)
     try { report?.(`login records: ${label}未全部清除`) } catch { /* Do not disclose file names or account identifiers. */ }
   }
-  function entries(directory: string, label: string): string[] {
+  function entries(directory: string, label: RecordCategory): string[] {
     try {
       assertNoReparseComponents(directory, label)
       return readDirectoryEntriesSync(directory, 10_000, label).map((entry) => entry.name)
@@ -251,7 +270,7 @@ async function clearAccountArchives(
       return []
     }
   }
-  async function remove(file: string, label: string): Promise<void> {
+  async function remove(file: string, label: RecordCategory): Promise<void> {
     try { await removeSafeDataFile(file, label) } catch { failed(label) }
   }
 
@@ -298,19 +317,24 @@ async function clearAccountArchives(
   if (profile) {
     try { await removeInstalledXingmangAiSkillLogin(profile.home) } catch { failed('内置画图技能') }
   }
-  return cleared
 }
 
 // 各类凭据分别清理，一种失败仍尝试其余的。历史工程、聊天、剪辑和旧版 Local Storage 不动。
 export async function clearLoginAndRemoteRecords(
   dataDirectory: string,
   report?: (line: string) => void,
-  profile = runningMacProfile(dataDirectory),
-): Promise<boolean> {
-  const login = await clearLoginRecords(dataDirectory, report)
-  const remote = await clearCodexRemoteRecords(dataDirectory, report)
-  const archives = await clearAccountArchives(dataDirectory, profile, report)
-  return login && remote && archives
+  profile: UninstallProfile | 'unverified' | undefined = runningMacProfile(dataDirectory),
+): Promise<true | UninstallRecordFailure> {
+  const remaining = new Set<RecordCategory>()
+  if (!await clearLoginRecords(dataDirectory, report)) remaining.add('星芒账号和密码')
+  if (!await clearCodexRemoteRecords(dataDirectory, report)) remaining.add('手机遥控记录')
+  if (profile === 'unverified') {
+    remaining.add('未核实电脑账号')
+    try { report?.('login records: 无法确认电脑账号，已保留开票登录、邮件汇报、内置画图技能和 DeepSeek 账号记录') } catch { /* Reporting must not change the result. */ }
+  } else {
+    await clearAccountArchives(dataDirectory, profile, remaining, report)
+  }
+  return remaining.size === 0 ? true : { remaining: [...remaining] }
 }
 
 // 自动更新的缓存目录：Windows 上每次安装（自动更新也算）安装程序都把自己整份拷进来一份
@@ -371,7 +395,8 @@ export async function clearUpdaterCache(directory: string | null, report?: (line
 // 用户、userData 全是那个管理员的，而不是坐在电脑前的这个人的（#498）。
 //
 // 这种情况下什么都不清，别人的数据原样不动，跟 0.2.9 完全不清代理时一样。
-// 分不清的时候（问不出来、会话里没有桌面、有两个桌面主人）照旧清理：
+// 分不清的时候（问不出来、会话里没有桌面、有两个桌面主人）不碰新增的账号存档和画图技能。
+// 原有清理仍继续，特别是代理还原不能一起跳过：
 // 代理还原本来就只在代理仍是加速写进去的那一份时才动，别的账号从没开过加速
 // 就不会有恢复记录，清不到别人的东西；而把真正卸载的这个人的代理留在失效端口上，
 // 是整台电脑断网。
@@ -512,7 +537,7 @@ export interface UninstallCleanupDependencies {
   // 收回写进四家工具配置的提醒设置；缺省 = 不动（旧行为，测试里用）。
   removeCliHooks?: () => boolean | Promise<boolean>
   // 只有勾选「同时清除登录记录」才给，默认保留登录和手机遥控记录。
-  clearLoginRecords?: () => Promise<boolean>
+  clearLoginRecords?: (account: UninstallAccountMatch) => Promise<boolean>
   // 删掉自动更新留下的安装包；缺省 = 不动（旧行为，测试里用）。
   removeUpdaterCache?: () => Promise<boolean>
   proxyRecordsExist?: (journalPath: string) => boolean
@@ -536,8 +561,8 @@ export function describeCleanupFailure(error: unknown): string {
 export async function runUninstallCleanup(dependencies: UninstallCleanupDependencies): Promise<number> {
   const codes = uninstallCleanupExitCodes
   // 开机项、代理、登录记录全在当前用户名下，一样都不能碰别人的。
+  let match: UninstallAccountMatch = 'unknown'
   if (dependencies.inspectAccount) {
-    let match: UninstallAccountMatch = 'unknown'
     try {
       match = await dependencies.inspectAccount()
     } catch (error) {
@@ -568,7 +593,7 @@ export async function runUninstallCleanup(dependencies: UninstallCleanupDependen
   // 也排在代理还原前面：还原可能一直等到超时，删登录记录不该跟着被跳过。
   if (dependencies.clearLoginRecords) {
     try {
-      if (!await dependencies.clearLoginRecords()) code |= codes.loginRecordsRemain
+      if (!await dependencies.clearLoginRecords(match)) code |= codes.loginRecordsRemain
     } catch (error) {
       code |= codes.loginRecordsRemain
       try { dependencies.report?.(`login records: ${describeCleanupFailure(error)}`) } catch { /* Reporting must not change the result. */ }
@@ -631,16 +656,28 @@ export function startUninstallCleanup(
   // The same default the desktop process reads (main.ts managerDataDirectory);
   // neither process renames the app or passes a profile switch.
   const dataDirectory = app.getPath('userData')
+  const clear = argv.includes(uninstallClearLoginArgument)
+  const detailed = clear && argv.includes(recordStatusArgument)
+  let recordStatus = 0
   void runUninstallCleanup({
     dataDirectory,
     inspectAccount,
     recoverProxy: (journalPath) => createWindowsSystemProxy({ journalPath, commandTimeoutMs: proxyCommandTimeoutMs }).recover(),
     removeLoginItem: () => removeWindowsLoginItem({ app, executablePath: process.execPath }),
     removeCliHooks: () => removeCliHooks(dataDirectory),
-    clearLoginRecords: argv.includes(uninstallClearLoginArgument) ? () => clearLoginAndRemoteRecords(dataDirectory, report, {
-      home: app.getPath('home'), sessionData: app.getPath('sessionData'),
-    }) : undefined,
+    clearLoginRecords: clear ? async (account) => {
+      const result = await clearLoginAndRemoteRecords(dataDirectory, report, account === 'same' ? {
+        home: app.getPath('home'), sessionData: app.getPath('sessionData'),
+      } : 'unverified')
+      if (result !== true) {
+        for (const category of result.remaining) recordStatus |= recordStatusBits[category]
+      }
+      return result === true
+    } : undefined,
     removeUpdaterCache,
     report,
-  }).then(exit, () => exit(uninstallCleanupExitCodes.proxyNotRestored))
+  }).then((code) => {
+    if (detailed && code !== uninstallCleanupExitCodes.otherAccount) exit(recordStatusComplete | recordStatus | code)
+    else exit(code)
+  }, () => exit(uninstallCleanupExitCodes.proxyNotRestored))
 }

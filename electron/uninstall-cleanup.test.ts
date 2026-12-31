@@ -11,6 +11,7 @@ import { providerBaseUrls } from './catalog'
 import { inspectManagedCliHookTargets, inspectProviderConfig, providerConfigPaths, saveProviderConfig } from './config-files'
 import { readRemovedCliHooks, removedCliHooksRecordPath } from './removed-cli-hooks'
 import { activeRelocatedFolderPolicy, setRelocatedFolderPolicy } from './relocated-folders'
+import { resolvePackagedLaunchArguments } from './security'
 import { uninstallCleanupArgument, uninstallClearLoginArgument } from './uninstall-cleanup-entry'
 import {
   clearLoginAndRemoteRecords,
@@ -76,9 +77,13 @@ function cleanupFixture() {
     getLoginItemSettings: () => ({ openAtLogin: false }),
     setLoginItemSettings: vi.fn(),
   }
-  const run = (clear: boolean, account: 'same' | 'other' = 'same') => new Promise<number>((resolve) => {
-    const argv = ['app.exe', uninstallCleanupArgument, ...(clear ? [uninstallClearLoginArgument] : [])]
-    startUninstallCleanup(app as never, resolve, undefined, argv, async () => account, noConfigs, noUpdaterCache)
+  const run = (clear: boolean, account: 'same' | 'other' | 'unknown' | 'error' = 'same', details = false) => new Promise<number>((resolve) => {
+    const argv = ['app.exe', ...(details ? ['xingmang-record-status-v1'] : []), uninstallCleanupArgument, ...(clear ? [uninstallClearLoginArgument] : [])]
+    expect(resolvePackagedLaunchArguments(argv, 'win32').action).toBe('start')
+    startUninstallCleanup(app as never, resolve, undefined, argv, async () => {
+      if (account === 'error') throw new Error('probe failed')
+      return account
+    }, noConfigs, noUpdaterCache)
   })
   return { home, profile, run }
 }
@@ -379,7 +384,7 @@ describe('uninstall cleanup', () => {
     fs.linkSync(path.join(history, 'index.json'), path.join(dataDirectory, 'account-session.dat'))
     fs.writeFileSync(path.join(remote, 'credential-weixin.bin'), 'enc')
 
-    await expect(clearLoginAndRemoteRecords(dataDirectory)).resolves.toBe(false)
+    await expect(clearLoginAndRemoteRecords(dataDirectory)).resolves.toEqual({ remaining: ['星芒账号和密码'] })
     expect(fs.existsSync(remote)).toBe(false)
     expect(fs.readFileSync(path.join(history, 'index.json'), 'utf8')).toBe('keep')
   })
@@ -491,6 +496,56 @@ describe('uninstall cleanup', () => {
       expect(fs.existsSync(path.join(dataDirectory, 'codex-remote'))).toBe(remains)
       expect(removeUpdaterCache).toHaveBeenCalledTimes(1)
     }
+  })
+
+  it.each(['unknown', 'error'] as const)('preserves the extra archives when the account probe returns %s', async (account) => {
+    const { home, profile, run } = cleanupFixture()
+    const saved = writeRecord(profile, 'account-session.dat')
+    const remote = writeRecord(profile, 'remote-control/settings.json')
+    const archives = [
+      writeRecord(profile, `Partitions/xingmang-invoice-${'a'.repeat(32)}/Cookies`),
+      writeRecord(profile, 'mail-digest/v1/xm-account/user-7/history.dat'),
+      writeRecord(profile, 'harness-accounts/v1/api-account/user-7/account.dat'),
+      writeRecord(home, '.codex/skills/星芒AI/config.json', JSON.stringify({ baseUrl: 'https://xm.solov.cc', group: '图片模型', apiKey: 'fixture' })),
+    ]
+    const before = archives.map((file) => fs.readFileSync(file))
+    expect(await run(false, account)).toBe(0)
+    expect(await run(true, 'other', true)).toBe(codes.otherAccount)
+    expect(fs.existsSync(saved)).toBe(true)
+    const status = await run(true, account, true)
+    expect(archives.filter((file) => !fs.existsSync(file))).toEqual([])
+    expect(archives.map((file) => fs.readFileSync(file))).toEqual(before)
+    expect(status).toBe(65536 | 8192 | codes.loginRecordsRemain)
+    expect(fs.existsSync(saved)).toBe(false)
+    expect(fs.existsSync(remote)).toBe(false)
+    expect(await run(true, account)).toBe(codes.loginRecordsRemain)
+    expect(archives.map((file) => fs.readFileSync(file))).toEqual(before)
+    expect(await run(true, 'same', true)).toBe(65536)
+    expect(archives.slice(0, 3).some((file) => fs.existsSync(file))).toBe(false)
+    expect(JSON.parse(fs.readFileSync(archives[3], 'utf8'))).toEqual({ baseUrl: 'https://xm.solov.cc', group: '图片模型' })
+  })
+
+  it('reports each remaining category and confirms a successful retry only to the requesting installer', async () => {
+    const { home, profile, run } = cleanupFixture()
+    const blocked = [
+      [profile, 'account-session.dat', 128, 'directory'],
+      [profile, 'remote-control', 256, 'file'],
+      [profile, `Partitions/xingmang-invoice-${'a'.repeat(32)}`, 512, 'file'],
+      [profile, 'mail-digest/v1/api-account/user-7/profile.dat', 1024, 'directory'],
+      [home, '.codex/skills/星芒AI/config.json', 2048, 'file'],
+      [profile, 'harness-accounts/v1/xm-account/user-7/account.dat', 4096, 'directory'],
+    ] as const
+    let expected = 65536
+    for (const [root, name, flag, kind] of blocked) {
+      if (kind === 'file') writeRecord(root, name)
+      else fs.mkdirSync(path.join(root, name), { recursive: true })
+      expected |= codes.loginRecordsRemain | flag
+      expect(await run(true, 'same', true)).toBe(expected)
+    }
+    expect(await run(true)).toBe(codes.loginRecordsRemain)
+    for (const [root, name] of blocked) fs.rmSync(path.join(root, name), { recursive: true })
+    expect(await run(true, 'same', true)).toBe(65536)
+    expect(await run(true)).toBe(0)
   })
 
   it('clears only the selected account archives and invoice sessions across both sites', async () => {
@@ -664,7 +719,7 @@ describe('uninstall cleanup', () => {
     const files = names.map((name) => writeRecord(profile, `Partitions/${name}/Network/Cookies`))
     const report = vi.fn()
     const clearInvoiceSession = vi.fn(async () => undefined).mockRejectedValueOnce(new Error('private detail'))
-    expect(await clearLoginAndRemoteRecords(profile, report, { home, sessionData: profile, clearInvoiceSession })).toBe(false)
+    expect(await clearLoginAndRemoteRecords(profile, report, { home, sessionData: profile, clearInvoiceSession })).toEqual({ remaining: ['开票登录记录'] })
     expect(clearInvoiceSession).toHaveBeenCalledTimes(2)
     expect(report).toHaveBeenCalledWith('login records: 开票登录记录未全部清除')
     expect(JSON.stringify(report.mock.calls)).not.toContain('private detail')
