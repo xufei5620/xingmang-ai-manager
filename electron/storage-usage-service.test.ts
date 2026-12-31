@@ -125,6 +125,76 @@ describe('createStorageUsageService', () => {
     expect(JSON.stringify([...unreadableList.log.mock.calls, ...blockedFolder.log.mock.calls])).not.toContain('secret-user')
   })
 
+  it('counts only thumbnails that cleanup can target and leaves all other entries alone', async () => {
+    const folder = 'data/asset-thumbnails/user-7/v2'
+    const ignored = [
+      `${folder}/.${assetId}.png.saving.tmp`, `${folder}/${assetId}.huge.png`, `${folder}/extra/${assetId}.png`,
+      `data/asset-thumbnails/${assetId}.jpg`, `data/asset-thumbnails/user-0/v2/${assetId}.png`,
+      `data/asset-thumbnails/user-7/latest/${assetId}.jpg`,
+    ]
+    for (const name of ignored) writeFile(name, 10)
+    const { service } = fixture()
+    await expect(service.inspect('thumbnails')).resolves.toEqual({ bytes: 0 })
+    writeFile(`${folder}/${assetId}.png`, 512 * 1024)
+    writeFile(`data/realms/api-account/asset-thumbnails/user-9/v1/${assetId}.large.jpg`, 1024 ** 2)
+    await expect(service.inspect('thumbnails')).resolves.toEqual({ bytes: 1536 * 1024 })
+    await expect(service.clean('thumbnails')).resolves.toEqual({ freedBytes: 1536 * 1024, kept: 0 })
+    await expect(service.inspect('thumbnails')).resolves.toEqual({ bytes: 0 })
+    for (const name of ignored) expect(fs.statSync(path.join(root, name)).size).toBe(10)
+  })
+
+  it('can retry a locked small thumbnail without counting the unfinished file beside it', async () => {
+    const folder = 'data/asset-thumbnails/user-7/v2'
+    const kept = `${folder}/${assetId}.png`
+    const temporary = `${folder}/.${assetId}.png.saving.tmp`
+    writeFile(kept, 512 * 1024)
+    writeFile(temporary, 2 * 1024 ** 2)
+    writeFile(`${folder}/${assetId}.large.jpg`, 2 * 1024 ** 2)
+    const { service } = fixture()
+    const remove = fs.promises.rm
+    const busy = vi.spyOn(fs.promises, 'rm').mockImplementation(async (file, options) => {
+      if (file === path.join(root, kept)) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      return remove(file, options)
+    })
+    try {
+      await expect(service.clean('thumbnails')).resolves.toEqual({ freedBytes: 2 * 1024 ** 2, kept: 1 })
+      await expect(service.inspect('thumbnails')).resolves.toEqual({ bytes: 512 * 1024 })
+    } finally {
+      busy.mockRestore()
+    }
+    await expect(service.clean('thumbnails')).resolves.toEqual({ freedBytes: 512 * 1024, kept: 0 })
+    await expect(service.inspect('thumbnails')).resolves.toEqual({ bytes: 0 })
+    expect(fs.statSync(path.join(root, temporary)).size).toBe(2 * 1024 ** 2)
+  })
+
+  it('excludes a hard-linked thumbnail without deleting either name', async () => {
+    const original = path.join(root, 'photo.png')
+    writeFile('photo.png', 32)
+    const folder = path.join(root, 'data', 'asset-thumbnails', 'user-7', 'v2')
+    fs.mkdirSync(folder, { recursive: true })
+    const linked = path.join(folder, `${assetId}.png`)
+    fs.linkSync(original, linked)
+    const { service } = fixture()
+    await expect(service.inspect('thumbnails')).resolves.toEqual({ bytes: 0 })
+    await expect(service.clean('thumbnails')).resolves.toEqual({ freedBytes: 0, kept: 1 })
+    for (const file of [original, linked]) expect(fs.statSync(file).nlink).toBe(2)
+  })
+
+  it('reports unknown when a matching thumbnail cannot be measured', async () => {
+    const name = `data/asset-thumbnails/user-7/v2/${assetId}.png`
+    writeFile(name, 512)
+    const { service } = fixture()
+    const stat = vi.spyOn(fs.promises, 'lstat').mockImplementation(async (file) => {
+      if (file === path.join(root, name)) throw Object.assign(new Error('denied'), { code: 'EACCES' })
+      return fs.lstatSync(file)
+    })
+    try {
+      await expect(service.inspect('thumbnails')).resolves.toEqual({ bytes: null })
+    } finally {
+      stat.mockRestore()
+    }
+  })
+
   it('cleans the thumbnails of both account sites', async () => {
     writeFile(`data/asset-thumbnails/user-7/v2/${assetId}.png`, 300)
     writeFile(`data/realms/api-account/asset-thumbnails/user-3/v2/${assetId}.jpg`, 200)

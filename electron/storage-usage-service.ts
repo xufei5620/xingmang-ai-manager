@@ -7,6 +7,7 @@ import {
   clearThumbnailCache,
   createConcurrencyGate,
   measureDirectoryBytes,
+  measureThumbnailCache,
   type MeasureDirectoryOptions,
   type StorageCleanResult,
   type StorageCleanTarget,
@@ -108,11 +109,6 @@ export function createStorageUsageService(dependencies: StorageUsageServiceDepen
     return bytes
   }
 
-  async function measureAll(directories: readonly string[]): Promise<number> {
-    let total = 0
-    for (const directory of directories) total += await measureDirectoryBytes(directory, { gate })
-    return total
-  }
   /**
    * 作品文件夹量不出来就是这一行没算出来；画布项目的文件夹是客户自己选的，可能在拔掉的盘上、或者不让读，
    * 量不出来的当没有，只在日志里记几处没算上（不记路径，I13）。
@@ -152,7 +148,11 @@ export function createStorageUsageService(dependencies: StorageUsageServiceDepen
   }
   async function measure(part: StorageUsagePart, device?: DeviceStorageSources): Promise<StorageUsagePartReport> {
     if (part === 'works') return { bytes: await measureWorks(device) }
-    if (part === 'thumbnails') return { bytes: await measureAll(dependencies.thumbnailDirectories()) }
+    if (part === 'thumbnails') {
+      let bytes = 0
+      for (const directory of dependencies.thumbnailDirectories()) bytes += await measureThumbnailCache(directory, gate)
+      return { bytes }
+    }
     // 1.0 把对话、备份和日志加成同一个数，其中任何一项没读全都不能报合计。
     const conversationOptions = { gate, requireComplete: device !== undefined }
     if (part === 'chat-history') {

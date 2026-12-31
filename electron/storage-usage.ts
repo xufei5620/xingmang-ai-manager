@@ -162,6 +162,11 @@ const thumbnailVersionPattern = /^v\d{1,4}$/
 const thumbnailFilePattern = /^[A-Za-z0-9_-]{43}(?:\.large)?\.(?:png|jpg)$/
 const DELETE_CONCURRENCY = 8
 
+/** 只统计能清理的文件。写到一半的缩略图即使很大，也不能算成可释放的空间。 */
+export async function measureThumbnailCache(cacheRoot: string, gate: ConcurrencyGate): Promise<number> {
+  return walkThumbnailCache(cacheRoot, { kind: 'measure', gate })
+}
+
 /**
  * Empties the thumbnail cache laid out by asset-thumbnail-store.ts as
  * `<root>/user-<id>/<version>/<assetId>[.large].<ext>`. Every thumbnail is derived
@@ -176,63 +181,73 @@ const DELETE_CONCURRENCY = 8
  */
 export async function clearThumbnailCache(cacheRoot: string): Promise<StorageCleanResult> {
   const result: StorageCleanResult = { freedBytes: 0, kept: 0 }
-  const root = resolveRelocatedPath(cacheRoot)
-  const accounts = await readRealSubdirectories(root, thumbnailAccountPattern, result)
-  for (const account of accounts) {
-    const versions = await readRealSubdirectories(account, thumbnailVersionPattern, result)
-    for (const version of versions) {
-      await removeThumbnailFiles(version, result)
-      await removeIfEmpty(version)
-    }
-    await removeIfEmpty(account)
-  }
+  result.freedBytes = await walkThumbnailCache(cacheRoot, { kind: 'clear', result })
   return result
 }
 
-/** 这一层下名字对得上的普通文件夹；文件夹本身读不了算一份没删掉的，不报错。 */
-async function readRealSubdirectories(directory: string, pattern: RegExp, result: StorageCleanResult): Promise<string[]> {
-  let entries: fs.Dirent[]
-  try {
-    assertNoReparseComponents(directory, THUMBNAIL_LABEL)
-    const stats = await fs.promises.lstat(directory)
-    if (!stats.isDirectory() || stats.isSymbolicLink()) return []
-    entries = await fs.promises.readdir(directory, { withFileTypes: true })
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') result.kept += 1
-    return []
-  }
-  return entries
-    .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink() && pattern.test(entry.name))
-    .map((entry) => path.join(directory, entry.name))
-}
+type ThumbnailOperation = { kind: 'measure'; gate: ConcurrencyGate } | { kind: 'clear'; result: StorageCleanResult }
 
-async function removeThumbnailFiles(directory: string, result: StorageCleanResult): Promise<void> {
-  let names: string[]
-  try {
-    assertNoReparseComponents(directory, THUMBNAIL_LABEL)
-    names = (await fs.promises.readdir(directory, { withFileTypes: true }))
-      .filter((entry) => entry.isFile() && thumbnailFilePattern.test(entry.name))
-      .map((entry) => entry.name)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') result.kept += 1
-    return
+async function walkThumbnailCache(cacheRoot: string, operation: ThumbnailOperation): Promise<number> {
+  const limit = operation.kind === 'measure' ? MEASURE_CONCURRENCY : DELETE_CONCURRENCY
+  const gate = operation.kind === 'measure' ? operation.gate : createConcurrencyGate(limit)
+  let remaining = MAXIMUM_MEASURED_ENTRIES
+  let bytes = 0
+
+  function failed(error: unknown) {
+    if (isGone(error)) return
+    // 统计读不全就报未知。清理时仍要继续处理别的文件，最后一起报没删成的项数。
+    if (operation.kind === 'measure') throw error
+    operation.result.kept += 1
   }
-  await mapWithConcurrency(names, DELETE_CONCURRENCY, async (name) => {
-    const filePath = path.join(directory, name)
+
+  async function entriesIn(directory: string): Promise<fs.Dirent[]> {
+    try {
+      return await gate.run(async () => {
+        assertNoReparseComponents(directory, THUMBNAIL_LABEL)
+        const stats = await fs.promises.lstat(directory)
+        if (!stats.isDirectory() || stats.isSymbolicLink()) return []
+        const entries = await fs.promises.readdir(directory, { withFileTypes: true })
+        if (operation.kind === 'measure') {
+          remaining -= entries.length
+          if (remaining < 0) throw new Error('文件太多，未能算完占用空间')
+        }
+        return entries
+      })
+    } catch (error) {
+      failed(error)
+      return []
+    }
+  }
+
+  async function subdirectories(directory: string, pattern: RegExp): Promise<string[]> {
+    return (await entriesIn(directory))
+      .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink() && pattern.test(entry.name))
+      .map((entry) => path.join(directory, entry.name))
+  }
+
+  async function visit(filePath: string) {
     try {
       const stats = await fs.promises.lstat(filePath)
       if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1) {
-        result.kept += 1
+        if (operation.kind === 'clear') operation.result.kept += 1
         return
       }
-      await fs.promises.rm(filePath)
-      result.freedBytes += stats.size
+      if (operation.kind === 'clear') await fs.promises.rm(filePath)
+      bytes += stats.size
     } catch (error) {
-      // Already gone is what we wanted; locked (antivirus, the library reading
-      // it this very moment) stays for the next time.
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') result.kept += 1
+      failed(error)
     }
-  })
+  }
+
+  for (const account of await subdirectories(resolveRelocatedPath(cacheRoot), thumbnailAccountPattern)) {
+    for (const version of await subdirectories(account, thumbnailVersionPattern)) {
+      const files = (await entriesIn(version)).filter((entry) => entry.isFile() && thumbnailFilePattern.test(entry.name))
+      await mapWithConcurrency(files, limit, (entry) => gate.run(() => visit(path.join(version, entry.name))))
+      if (operation.kind === 'clear') await removeIfEmpty(version)
+    }
+    if (operation.kind === 'clear') await removeIfEmpty(account)
+  }
+  return bytes
 }
 
 async function removeIfEmpty(directory: string): Promise<void> {

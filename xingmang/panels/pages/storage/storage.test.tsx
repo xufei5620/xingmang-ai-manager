@@ -9,11 +9,11 @@ const ready: StorageSnapshot = {
   waitingWorks: 0, needsReviewWorks: 0,
 }
 
-function draw(change: Partial<StorageSnapshot>, failure?: string, cleanup?: StorageCopyCleanup) {
+function draw(change: Partial<StorageSnapshot>, failure?: string, cleanup?: StorageCopyCleanup, olderCopyBytes?: number) {
   const nothing = () => {}
   return renderToStaticMarkup(
     <StorageFolderCard
-      snapshot={{ ...ready, ...change }} pending={false} failure={failure} cleanup={cleanup} onChoose={nothing} onFind={nothing} onRecheck={nothing}
+      snapshot={{ ...ready, ...change }} pending={false} failure={failure} cleanup={cleanup} olderCopyBytes={olderCopyBytes} onChoose={nothing} onFind={nothing} onRecheck={nothing}
       onOpen={nothing} onContinue={nothing} onCancel={nothing} onViewUsage={nothing} onUseEarlier={nothing} onLost={nothing} onAcceptChanged={nothing}
     />,
   )
@@ -24,7 +24,14 @@ function buttons(html: string) {
 }
 
 describe('storage folder', () => {
-  it('keeps failed copies available for retry below the initial display threshold', () => {
+  it.each([[1024 ** 2, '1 MB'], [512 * 1024, '不到 1 MB']] as const)('still offers to clean %s bytes when reopening without the previous receipt', (bytes, size) => {
+    const reopened = draw({}, undefined, undefined, bytes)
+    expect(reopened).toContain('清理重复的旧副本')
+    expect(reopened).toContain(`更换文件夹时留下，约占 ${size}`)
+    expect(draw({}, undefined, undefined, 0)).not.toContain('清理重复的旧副本')
+  })
+
+  it('keeps failed copies available for retry until cleanup succeeds', () => {
     const remaining = { count: 2, bytes: 3 * 1024 ** 2 }
     const partial = draw({}, undefined, { freedBytes: 60 * 1024 ** 2, remaining })
     expect(partial).toContain('已释放 60 MB，剩余 2 个文件未能清理')

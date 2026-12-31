@@ -20,8 +20,6 @@ import { SettingsState } from './SettingsState'
 import { useSettings } from './use-settings'
 
 const megabyte = 1024 * 1024
-/** 比这还少就不给「清理」，点了也看不出变化。 */
-const minimumReclaimable = megabyte
 const partLabels: Readonly<Record<UiStorageUsage['parts'][number]['part'], string>> = { works: '作品', conversations: '对话、备份与日志', reclaimable: '可清理' }
 const reasonLabels: Readonly<Record<UiToolBackup['reason'], string>> = { manual: '手动备份', 'before-change': '更新配置前', 'before-restore': '还原前' }
 const toolNames: Readonly<Record<string, string>> = { claude: 'Claude Code', codex: 'Codex', grok: 'Grok' }
@@ -46,7 +44,7 @@ export function toStorageUsage({ parts }: UiStorageUsage): StorageUsage {
   return {
     totalLabel: known ? formatSize(parts.reduce((total, { bytes }) => total + (bytes ?? 0), 0)) : '部分未能计算',
     segments: parts.map(({ part, bytes }): StorageSegment => ({ id: part, label: partLabels[part], bytes: bytes ?? 0, sizeLabel: bytes === null ? '未知' : formatSize(bytes) })),
-    reclaimableLabel: reclaimable >= minimumReclaimable ? formatSize(reclaimable) : undefined,
+    reclaimableLabel: reclaimable > 0 ? formatSize(reclaimable) : undefined,
   }
 }
 

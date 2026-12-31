@@ -50,6 +50,8 @@ export interface StoredProfile {
   readonly blockedKeywords: readonly string[]
   readonly blockedSenders: readonly StoredContact[]
   readonly importantSenders: readonly string[]
+  /** 和名单一起落盘，表明这次标记已全部写完。 */
+  readonly importantChangeId?: string
   readonly consent: { readonly acceptedAt: string; readonly aiFamily: MailAiFamily } | null
   readonly enabled: boolean
   /** 定时用的两项，原样存、原样还给 electron/automations/scheduler.ts。 */
@@ -156,6 +158,8 @@ export interface StoredMailEdit extends Pick<StoredMail, 'mailId' | 'mailboxId' 
 
 export interface StoredMailHistory {
   readonly version: 1
+  /** 只记最后一次改名单的那封信。其他信的标记可能本来就跟现在的名单不同。 */
+  readonly importantChange?: { readonly id: string; readonly mailId: string; readonly before: boolean }
   /** 独立记录读不懂后开始重建的时刻。当天跳过自动整理，之前的信以后也不能自动重发。 */
   readonly recoveredAt?: string
   /** 重建以前最后一次收信。只记一次，不能被重建之后的新汇报推向未来。 */
@@ -332,6 +336,7 @@ export function parseMailProfile(value: unknown): StoredProfile | null {
         return { address: text(sender.address, 254), name: text(sender.name, 200) }
       }),
       importantSenders: list(profile.importantSenders, 1_000, (address) => text(address, 254)),
+      ...(profile.importantChangeId === undefined ? {} : { importantChangeId: identifier(profile.importantChangeId) }),
       consent: accepted && { acceptedAt: moment(accepted.acceptedAt), aiFamily: oneOf(accepted.aiFamily, mailAiFamilies) },
       enabled: flag(profile.enabled),
       after: optional(profile.after, slot),
@@ -422,8 +427,10 @@ export function parseMailHistory(value: unknown): StoredMailHistory | null {
       }
     })
     if (new Set(handovers.map(({ mailId }) => mailId)).size !== handovers.length || new Set(edits.map(({ mailId }) => mailId)).size !== edits.length) fail()
+    const change = optional(history.importantChange, record)
     return {
       version: 1, handovers, edits,
+      ...(change && { importantChange: { id: identifier(change.id), mailId: identifier(change.mailId), before: flag(change.before) } }),
       ...(history.recoveredAt === undefined ? {} : { recoveredAt: moment(history.recoveredAt) }),
       ...(history.collectedBeforeRecovery === undefined ? {} : { collectedBeforeRecovery: moment(history.collectedBeforeRecovery) }),
     }

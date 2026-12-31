@@ -8,7 +8,7 @@ import { FailureLine, ProgressBar } from '../settings/SettingsParts'
 import { SettingsSubdialog } from '../settings/SettingsSubdialog'
 import { useSettingsAction } from '../settings/use-settings-action'
 import { ChooseFolderDialog } from './ChooseFolderDialog'
-import { describeFoundTitle, describeProgress, formatSpace, movePercent, noticeableCopyBytes, summarizeFolder, type StorageFolderService } from './storage-copy'
+import { describeFoundTitle, describeProgress, formatSpace, movePercent, summarizeFolder, type StorageFolderService } from './storage-copy'
 import './storage.css'
 
 interface StorageFolderSectionProps {
@@ -37,7 +37,7 @@ interface StorageFolderCardProps {
   /** 改过的作品按现在的样子搬。 */
   onAcceptChanged(): void
   onViewUsage?(): void
-  /** 来回换文件夹留下的旧副本，太少就不提。 */
+  /** 重开设置后没有上次的清理结果，小副本也可能是要重试的那一份。 */
   olderCopyBytes?: number
   cleanup?: StorageCopyCleanup
   onCleanCopies?(): void
@@ -87,8 +87,8 @@ export function StorageFolderCard(props: StorageFolderCardProps) {
             {onViewUsage && <Button onClick={onViewUsage}>查看用量</Button>}
           </SettingsRow>
         )}
-        {(remaining || olderCopyBytes >= noticeableCopyBytes) && (
-          <SettingsRow title="重复的旧副本" description={remaining ? `尚未清理，约占 ${copySpace(remaining.bytes)}` : `更换文件夹时留下，约占 ${formatSpace(olderCopyBytes)}`}>
+        {(remaining || olderCopyBytes > 0) && (
+          <SettingsRow title="重复的旧副本" description={remaining ? `尚未清理，约占 ${copySpace(remaining.bytes)}` : `更换文件夹时留下，约占 ${copySpace(olderCopyBytes)}`}>
             <Button disabled={pending} aria-label="清理重复的旧副本" onClick={onCleanCopies}>清理</Button>
           </SettingsRow>
         )}

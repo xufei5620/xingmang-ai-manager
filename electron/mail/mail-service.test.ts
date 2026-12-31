@@ -1970,6 +1970,70 @@ describe('drafts and translations', () => {
 })
 
 describe('changing a mail', () => {
+  it('keeps separate marks on older mail from the same sender after a completed change and restart', async () => {
+    const bench = await createConnected(2)
+    await bench.accept()
+    const first = await mailOf(bench, '茶杯 1')
+    const second = await mailOf(bench, '茶杯 2')
+    unwrap(await bench.service.changeMail({ ...first.ref, change: { kind: 'important-sender', important: true } }))
+    unwrap(await bench.service.changeMail({ ...second.ref, change: { kind: 'important-sender', important: true } }))
+    const saved = unwrap(await bench.service.changeMail({ ...second.ref, change: { kind: 'important-sender', important: false } }))
+    await bench.service.dispose()
+    expect(diskText(bench)).not.toContain('"importantChange":')
+    const reopened = await createMailBench({ disk: bench.disk, servers: bench.servers, now: bench.clock })
+    expect(await reopened.latest()).toEqual(saved)
+    expect((await mailOf(reopened, '茶杯 1')).mail.importantSender).toBe(true)
+    arrive(reopened, 9)
+    expect((await reopened.runNow()).items[0]).toMatchObject({ subject: '茶杯 9', importantSender: false })
+  })
+
+  it.each([
+    { important: true, after: 'history' },
+    { important: false, after: 'history' },
+    { important: true, after: 'report' },
+    { important: false, after: 'report' },
+    { important: true, after: 'profile' },
+    { important: false, after: 'profile' },
+  ])('recovers a power loss after writing $after when setting important=$important', async ({ important, after }) => {
+    const bench = await createConnected(2)
+    await bench.accept()
+    const { ref } = await mailOf(bench, '茶杯 1')
+    if (!important) unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'important-sender', important: true } }))
+    unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'done', done: true } }))
+    unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'bucket', bucket: 'due' } }))
+    const before = await bench.latest()
+    // 留下断电那一刻的文件，不抛异常让正常的失败回滚替我们恢复。
+    const disk = createFakeDisk()
+    const { files } = bench.disk
+    const write = files.set.bind(files)
+    files.set = (name, data) => {
+      write(name, data)
+      if (after === 'report' ? name.includes('/reports/') : name.endsWith(`/${after}`)) {
+        for (const [path, value] of files) disk.files.set(path, value)
+        files.set = write
+      }
+      return files
+    }
+    const saved = unwrap(await bench.service.changeMail({ ...ref, change: { kind: 'important-sender', important } }))
+    await bench.service.dispose()
+    const expected = after === 'profile' ? saved : before
+    const expectedImportant = after === 'profile' ? important : !important
+    const reopened = await createMailBench({ disk, now: bench.clock, servers: bench.servers })
+    expect(await reopened.latest()).toEqual(expected)
+    for (const [name, value] of disk.files) {
+      if (name.endsWith('/history')) {
+        expect(JSON.parse(value)).not.toHaveProperty('importantChange')
+        expect(JSON.parse(value).edits).toContainEqual(expect.objectContaining({ mailId: ref.mailId, important: expectedImportant }))
+      }
+      if (name.includes('/reports/')) expect(JSON.parse(value).mails).toContainEqual(expect.objectContaining({ mailId: ref.mailId, important: expectedImportant }))
+    }
+    await reopened.service.dispose()
+    const again = await createMailBench({ disk, now: bench.clock, servers: bench.servers })
+    expect(await again.latest()).toEqual(expected)
+    arrive(again, 9)
+    expect((await again.runNow()).items[0]).toMatchObject({ subject: '茶杯 9', importantSender: expectedImportant })
+  })
+
   it.each([
     { target: 'history', important: true },
     { target: 'history', important: false },

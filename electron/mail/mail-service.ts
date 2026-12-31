@@ -554,6 +554,21 @@ export function createMailService(options: MailServiceOptions): MailService {
     return session.loading
   }
 
+  /** 名单最后写。编号对不上就先恢复各份汇报，再清掉历史里的操作标记，恢复期间断电也能重试。 */
+  async function recoverImportantChange(session: Session, history: StoredMailHistory): Promise<StoredMailHistory> {
+    const { importantChange, ...rest } = history
+    if (!importantChange || importantChange.id === session.profile.importantChangeId) return rest
+    const { mailId, before } = importantChange
+    const edit = history.edits.find((item) => item.mailId === mailId)
+    if (!edit) return rest
+    const matches = (mail: StoredMail) => mail.mailId === mailId && mail.mailboxId === edit.mailboxId && mail.important !== before
+    for (const report of session.reports.values()) {
+      if (!report.mails.some(matches)) continue
+      await writeReport(session, { ...report, mails: report.mails.map((mail) => matches(mail) ? { ...mail, important: before } : mail) })
+    }
+    return { ...rest, edits: history.edits.map((item) => item === edit ? { ...item, important: before } : item) }
+  }
+
   async function readStored(session: Session): Promise<void> {
     const { profile, isProfileLost, reports, reminders, delivered = [], history, historyIssue, recoveredHistory } = session.kept ?? await session.store.load()
     if (current !== session || session.isClosing) return
@@ -597,6 +612,7 @@ export function createMailService(options: MailServiceOptions): MailService {
       base = { ...base, edits }
       session.cleanup.history = true
     }
+    if (profile && !isProfileLost && base.importantChange) base = await recoverImportantChange(session, base)
     // 新生成的一份可能来自还没校准的时钟。任何一份会因这次重开过期的记录，都要先过心跳复核。
     for (const { date } of session.reports.values()) session.retentionDay = Math.min(session.retentionDay, parseDayText(date) ?? session.retentionDay)
     for (const { day } of edits) session.retentionDay = Math.min(session.retentionDay, day)
@@ -1626,10 +1642,17 @@ export function createMailService(options: MailServiceOptions): MailService {
       case 'important-sender': {
         if (!senderAddress.includes('@')) throw new MailFailure('NOT_AVAILABLE_FOR_MAIL', '这封邮件没有发件地址，无法标记')
         const others = session.profile.importantSenders.filter((address) => address !== senderAddress)
-        return commitMailChanges(session, {
-          ...buildMailEdit(session, mail, (latest) => ({ ...latest, important: input.important })),
-          profile: profileForWrite(session, { ...session.profile, importantSenders: input.important ? [...others, senderAddress].slice(-1_000) : others }),
+        const id = randomUUID()
+        const { history, reports } = buildMailEdit(session, mail, (latest) => ({ ...latest, important: input.important }))
+        await commitMailChanges(session, {
+          history: { ...history, importantChange: { id, mailId, before: mail.important } },
+          reports,
+          profile: profileForWrite(session, { ...session.profile, importantChangeId: id, importantSenders: input.important ? [...others, senderAddress].slice(-1_000) : others }),
         })
+        // 名单已提交。清标记失败也不撤销这次操作，重开时用名单上的编号认出它。
+        session.history = history
+        await session.store.saveHistory(history).catch(onError)
+        return
       }
       case 'reminder': {
         if (!input.on) return commitMailChanges(session, removeReminder(session, mailId))
