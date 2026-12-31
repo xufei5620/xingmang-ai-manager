@@ -32,7 +32,7 @@ function installFakeBridge() {
   let billingPreference = setup.billingPreference ?? 'subscription_first'
   let purchases = 0
   let orderNumber = 0
-  const snapshot = () => ({ siteId: 'xm', quota: balance * 500_000, usedQuota: 0, quotaPerUnit: 500_000, quotaDisplayType: 'USD', usdExchangeRate: 7, displayAmount: balance })
+  const snapshot = () => ({ siteId: session.lease.siteId, quota: balance * 500_000, usedQuota: 0, quotaPerUnit: 500_000, quotaDisplayType: 'USD', usdExchangeRate: 7, displayAmount: balance })
   const setPayment = (next) => {
     if (next && payment?.tradeNo === next.tradeNo && next.stage !== payment.stage && next.statusRevision === payment.statusRevision) {
       next = { ...next, statusRevision: payment.statusRevision + 1 }
@@ -78,6 +78,10 @@ function installFakeBridge() {
   // 首页和登录不归这里管，没写的方法一律说不支持。
   const partly = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => fail('UNSUPPORTED', '当前版本尚未接入')) })
   const session = { authenticated: true, sessionRevision: 1, lease: { siteId: 'xm', userId: 7, sessionRevision: 1 }, account: { userId: 7, username: '示例', displayName: '示例', group: 'default' }, restoring: null, expiredNotice: null, pendingTwoFactor: null, pendingNewPasswordSetup: false, sessionOnly: false, capabilities: { accountKind: 'xingmang' } }
+  if (setup.accountMenu && setup.siteId === 'api') {
+    session.lease.siteId = 'api'
+    session.capabilities.accountKind = 'legacy'
+  }
   const api = {
     account: partly({ getSession: async () => ok(session), subscribe: listen('account') }),
     chat: partly({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
@@ -193,6 +197,13 @@ function installFakeBridge() {
       list: async () => ok({ ready: setup.domains ?? ['payments', 'usage', 'invoice'], failed: setup.failedDomains ?? [] }),
       forSession: () => ({
         settings: partly({ subscribe: quiet }),
+        invites: {
+          subscribe: quiet,
+          getSummary: read('getInviteSummary', async () => ok({
+            accountName: '示例', balance, code: null, qr: null, rebatePercent: null, invitedCount: 2,
+            availableReward: 3.129, totalReward: 4, transferAllOnly: true, records: null, joinedSinceLastVisit: false,
+          })),
+        },
         storage: {
           subscribe: listen('storage'),
           getState: async () => {
@@ -317,6 +328,10 @@ function installFakeBridge() {
     emit('storage', { type: 'storage-changed', sessionRevision: 1, snapshot: folder })
   }
   window.fakeHost.requestUsage = () => emit('window', { type: 'page-requested', page: 'usage', source: 'notification' })
+  window.fakeHost.reportSubscription = () => emit('billing', {
+    type: 'subscription-changed', sessionRevision: 1,
+    subscription: { state: 'subscribed', activeSubscriptions: [{ status: 'active', endsAt: new Date(Date.now() + 86_400_000).toISOString() }] },
+  })
 }
 
 export default function register({ check, open, visit }) {
@@ -347,6 +362,52 @@ export default function register({ check, open, visit }) {
     await page.waitForFunction(() => window.fakeHost.quotes.length > 0)
     await page.evaluate((value) => window.fakeHost.quotes.shift()(value), price)
   }
+
+  for (const siteId of ['xm', 'api']) {
+    check(`the collapsed account menu opens recharge without paying on ${siteId}`, async (page) => {
+      await openHost(page, { siteId, accountMenu: true })
+      await page.locator('.xm-wallet').getByText('$12.50').waitFor()
+      await page.setViewportSize({ width: 960, height: 560 })
+      const avatar = page.locator('.xm-sidebar.collapsed .xm-nav-item.account')
+      await avatar.press('Enter')
+      const recharge = page.getByRole('menuitem', { name: /余额充值/ })
+      await recharge.waitFor()
+      assert.match(await recharge.innerText(), /\$12\.50/)
+      await recharge.press('Enter')
+      await settings(page).locator('#recharge-amount').waitFor()
+      assert.equal(await settings(page).count(), 1)
+      assert.deepEqual(await called(page, 'createTopup'), [])
+      assert.deepEqual(await called(page, 'getInviteSummary'), [])
+    })
+  }
+
+  check('the account menu reuses a known subscription without opening billing', async (page) => {
+    await openHost(page)
+    await page.locator('.xm-wallet').getByText('$12.50').waitFor()
+    await page.evaluate(() => window.fakeHost.reportSubscription())
+    await page.locator('.xm-nav-item.account').click()
+    const row = page.getByRole('menuitem', { name: /订阅套餐/ })
+    await row.waitFor()
+    assert.match(await row.innerText(), /已订阅/)
+    assert.deepEqual(await called(page, 'getSelf'), [])
+  })
+
+  check('the account menu only shows rewards after the customer has opened invitations', async (page) => {
+    await openHost(page, { domains: ['payments', 'invites'] })
+    const avatar = page.locator('.xm-nav-item.account')
+    const row = page.getByRole('menuitem', { name: /邀请好友/ })
+    await avatar.click()
+    await row.waitFor()
+    assert.doesNotMatch(await row.innerText(), /返利/)
+    assert.deepEqual(await called(page, 'getInviteSummary'), [])
+    await row.click()
+    await page.locator('.invite-available').getByText('$3.12').waitFor()
+    const reads = await called(page, 'getInviteSummary')
+    await avatar.click()
+    await row.waitFor()
+    assert.match(await row.innerText(), /可用返利 \$3\.12/)
+    assert.deepEqual(await called(page, 'getInviteSummary'), reads)
+  })
 
   check('settings searches locate the current recharge controls without changing the tier or paying', async (page) => {
     await openHost(page)

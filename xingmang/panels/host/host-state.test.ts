@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { uiErr, uiOk, type AccountProfileSnapshot, type AccountSessionSnapshot, type UiResult } from '../../core/index'
 import { createFakeBalance, createFakeBridge, createFakeSession, fakeWindowState, settle, type FakeBridge } from './fake-bridge'
-import { createInitialHostState, followHostAccount, mountHostSession, type HostUiState } from './host-state'
+import { createInitialHostState, followHostAccount, mountHostSession, observeInviteReward, type HostUiState } from './host-state'
 import { diagnosisRequest } from './page-request'
 import { createObservable } from './observable'
 
@@ -16,6 +16,71 @@ function mount({ bridge }: FakeBridge, scheduleReadyFrame = (draw: () => void) =
 }
 
 describe('host session', () => {
+  it('ignores old invitation reads and hides the reward while a transfer is unresolved', async () => {
+    const answers: Array<(amount: number) => void> = []
+    const transferReward = vi.fn(async () => uiErr('TRANSFER_UNCERTAIN' as const, '未收到结果'))
+    const { api, reward, clear } = observeInviteReward({
+      getSummary: () => new Promise(resolve => {
+        answers.push(availableReward => resolve(uiOk({
+          accountName: '示例', balance: 1, code: null, qr: null, rebatePercent: null, invitedCount: 2,
+          joinedSinceLastVisit: false, availableReward, totalReward: 8, records: null, transferAllOnly: true,
+        })))
+      }),
+      transferReward, subscribe: vi.fn(), copyCode: vi.fn(), copyLink: vi.fn(), copyImage: vi.fn(), saveImage: vi.fn(),
+    })
+    expect(answers).toHaveLength(0)
+    const first = api.getSummary()
+    const second = api.getSummary()
+    answers[1](3)
+    await second
+    answers[0](7)
+    await first
+    expect(reward.getState()).toBe(3)
+    const transfer = api.transferReward({ kind: 'all' })
+    expect(reward.getState()).toBeNull()
+    await expect(transfer).resolves.toMatchObject({ ok: false, error: { code: 'TRANSFER_UNCERTAIN' } })
+    expect(transferReward).toHaveBeenCalledExactlyOnceWith({ kind: 'all' })
+    const pending = api.getSummary()
+    clear()
+    answers[2](3)
+    await pending
+    expect(reward.getState()).toBeNull()
+  })
+
+  it('keeps the subscription hint scoped to the current account and login', async () => {
+    const fake = createFakeBridge()
+    const { session, view } = mount(fake)
+    await settle()
+    const item = {
+      id: 1, planId: 1, planTitle: '套餐', status: 'active', source: 'test',
+      remainingQuotaStatus: 'unknown', remainingAmount: null, amountTotal: null, amountUsed: null,
+      startedAt: '2026-01-01T00:00:00Z', endsAt: '2027-01-01T00:00:00Z', nextResetAt: null,
+    } as const
+    function report(sessionRevision: number, active = true) {
+      fake.emit.billing({
+        type: 'subscription-changed', sessionRevision,
+        subscription: {
+          state: active ? 'subscribed' : 'unsubscribed', billingPreference: null,
+          activeSubscriptions: active ? [item, { ...item, endsAt: 'unknown' }] : [], allSubscriptions: [item],
+        },
+      })
+    }
+    report(1)
+    expect(view.state.subscriptionEndsAt).toBe(Date.parse(item.endsAt))
+    report(1, false)
+    expect(view.state.subscriptionEndsAt).toBeUndefined()
+    report(1)
+    fake.emit.account({ type: 'session-changed', sessionRevision: 2, session: createFakeSession({ userId: 9, revision: 2 }) })
+    report(1)
+    expect(view.state.subscriptionEndsAt).toBeUndefined()
+    report(2)
+    expect(view.state.subscriptionEndsAt).toBe(Date.parse(item.endsAt))
+    fake.emit.account({ type: 'session-expired', sessionRevision: 3, notice: expiredNotice })
+    report(2)
+    expect(view.state.subscriptionEndsAt).toBeUndefined()
+    session.dispose()
+  })
+
   it('delivers scale shortcuts without replacing window state or navigating', async () => {
     const fake = createFakeBridge()
     const onScaleRequested = vi.fn()

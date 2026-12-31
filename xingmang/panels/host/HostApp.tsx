@@ -20,6 +20,7 @@ import { InstallMark } from '../pages/first-run/InstallMark'
 import { QuestionDraftScope, reconcileConversationQuestions } from '../pages/shared/question-drafts'
 import { joinLeaveGuards, UnsavedTextProvider, useUnsavedTextGuard } from '../pages/shared/unsaved-text'
 import { UpgradeNotice } from '../pages/upgrade/UpgradeNotice'
+import { formatReward } from '../pages/invite/reward'
 import { teamworkCard } from '../pages/app-center/app-presentation'
 import { FeatureUnavailable, unavailableAdvice } from '../pages/error/FeatureUnavailable'
 import { PageError } from '../pages/error/PageError'
@@ -49,7 +50,7 @@ import { HostPendingMessage } from './first-run/HostPendingMessage'
 import { hasWaitingMessage } from './first-run/pending-control'
 import { restartComputer, useFirstRunHome } from './first-run/use-first-run'
 import { useInstallAccount } from './first-run/use-install-account'
-import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, ownerOf, type HostSession, type HostUiState, type MountHostSessionOptions } from './host-state'
+import { createInitialHostState, defaultHostHeroPreferences, mountHostSession, observeInviteReward, ownerOf, type HostSession, type HostUiState, type MountHostSessionOptions } from './host-state'
 import { countWaiting } from './messages/count-waiting'
 import { createLatestRequest, useLatestRequest } from './latest-request'
 import { MessagesPopover } from './messages/MessagesPopover'
@@ -142,6 +143,10 @@ const conversationSearchPrefix = 'conversation:'
 
 function noSubscription() {
   return () => undefined
+}
+
+function noReward() {
+  return null
 }
 
 /** 搜索可以收起，发票和客服有自己的草稿保护。其他弹窗必须先由客户处理。 */
@@ -279,6 +284,10 @@ export function HostApp(props: HostAppProps) {
   useEffect(() => hostState.authenticated && teamwork ? teamworkDraft.connect(teamwork, notify) : undefined, [hostState.authenticated, teamwork, teamworkDraft, notify])
 
   const { imageUrl: avatarUrl } = useAvatar(domains && hostState.authenticated && readyDomains.includes('avatars') ? domains.avatars : null)
+  const invites = hostState.authenticated && readyDomains.includes('invites') ? domains?.invites : undefined
+  const invitation = useMemo(() => invites && observeInviteReward(invites), [invites, owner, hostState.sessionRevision])
+  useEffect(() => invitation?.api.subscribe(invitation.clear), [invitation])
+  const reward = useSyncExternalStore(invitation?.reward.subscribe ?? noSubscription, invitation?.reward.getState ?? noReward, noReward)
   const automationCount = useAutomationCount(domains && hostState.authenticated && readyDomains.includes('automations') ? domains.automations : null, owner)
   const messages = useMessages(domains && hostState.authenticated && workingFeatures.has('messages') ? domains.messages : null, owner)
   const messagesApi = domains && hostState.authenticated && readyDomains.includes('messages') ? domains.messages : null
@@ -922,7 +931,7 @@ export function HostApp(props: HostAppProps) {
     if (waitingForSignIn) return <WaitingForSignIn offline={notice && signInRetry} />
     if (activePage) {
       return domains && activePage.render({
-        domains,
+        domains: activePage.id === 'invite' && invitation ? { ...domains, invites: invitation.api } : domains,
         accountScope: place.scope,
         signedIn: hostState.authenticated,
         dark: hostState.theme === 'dark',
@@ -1159,6 +1168,8 @@ export function HostApp(props: HostAppProps) {
                 account={account}
                 restoring={hostState.phase === 'restoring'}
                 showBalance={narrow || insideApp}
+                subscriptionLabel={(hostState.subscriptionEndsAt ?? 0) > Date.now() ? '已订阅' : undefined}
+                rewardLabel={reward === null ? undefined : `可用返利 ${formatReward(reward)}`}
                 themeChoice={hostState.themeChoice}
                 onThemeChange={chooseTheme}
                 onOpen={(target) => {

@@ -13,7 +13,8 @@ import type {
 } from '../../core/index'
 import type { UiDomainApis, UiRequestedPage, UiScaleShortcut, UiThemeChoice, UiWindowState, XingmangUiBridgeApi } from './bridge'
 import { diagnosisRequest } from './page-request'
-import type { Observable } from './observable'
+import { createLatestRequest } from './latest-request'
+import { createObservable, type Observable } from './observable'
 
 /**
  * starting：还没问到。restoring：正在恢复上次的登录，先进首页，不让客户对着登录页等。
@@ -38,6 +39,7 @@ export interface HostUiState {
   readonly sessionRevision: number | null
   readonly balance: string | null
   readonly balanceLoading: boolean
+  readonly subscriptionEndsAt?: number
   /** 上次的登录一时连不上时要告诉客户的一句。 */
   readonly restoringMessage: string | null
   /** 过期的那个账号，填在登录页上。 */
@@ -114,6 +116,7 @@ export function signOut(current: HostUiState, phase: 'signed-out' | 'restoring' 
     sessionRevision: null,
     balance: null,
     balanceLoading: false,
+    subscriptionEndsAt: undefined,
     restoringMessage: null,
     loginHint: null,
     loginMessage: null,
@@ -122,7 +125,7 @@ export function signOut(current: HostUiState, phase: 'signed-out' | 'restoring' 
 
 /** 登录过期：名字和页面留着，等客户重新登录；这段时间什么请求都发不出去。 */
 export function expireSession(current: HostUiState, notice: AccountSessionExpiredNotice | null): HostUiState {
-  return { ...current, phase: 'expired', authenticated: false, sessionRevision: null, balanceLoading: false, loginHint: notice?.identifierHint ?? current.loginHint }
+  return { ...current, phase: 'expired', authenticated: false, sessionRevision: null, balanceLoading: false, subscriptionEndsAt: undefined, loginHint: notice?.identifierHint ?? current.loginHint }
 }
 
 function sessionSite(session: AccountSessionSnapshot): UiSiteId {
@@ -143,6 +146,7 @@ export function applySessionSnapshot(current: HostUiState, session: AccountSessi
       accountUserId: session.account.userId,
       siteId,
       sessionRevision: session.sessionRevision,
+      subscriptionEndsAt: samePerson && current.sessionRevision === session.sessionRevision ? current.subscriptionEndsAt : undefined,
       restoringMessage: null,
       loginHint: null,
       loginMessage: null,
@@ -158,6 +162,34 @@ export function applySessionSnapshot(current: HostUiState, session: AccountSessi
 
 export function applyBalanceSnapshot(current: HostUiState, balance: BillingBalanceSnapshot): HostUiState {
   return { ...current, balance: balance.displayAmount.toFixed(2), balanceLoading: false }
+}
+
+/** 读取邀请摘要会记下本次访问。菜单只沿用邀请页自己读到的返利，不提前消耗新好友提醒。 */
+export function observeInviteReward(invites: UiDomainApis['invites']) {
+  const reward = createObservable<number | null>(null)
+  const latest = createLatestRequest()
+  function clear() {
+    latest.invalidate()
+    reward.setState(() => null)
+  }
+  const api: UiDomainApis['invites'] = {
+    ...invites,
+    async getSummary() {
+      const current = latest.begin()
+      reward.setState(() => null)
+      const result = await invites.getSummary()
+      if (current() && result.ok) {
+        const amount = result.data.availableReward
+        if (Number.isFinite(amount) && amount >= 0) reward.setState(() => amount)
+      }
+      return result
+    },
+    transferReward(input) {
+      clear()
+      return invites.transferReward(input)
+    },
+  }
+  return { api, reward, clear }
 }
 
 export function scheduleNextPaint(callback: () => void): () => void {
@@ -414,6 +446,15 @@ export function mountHostSession(bridge: XingmangUiBridgeApi, options: MountHost
       if (event.type === 'balance-changed') {
         balanceRead += 1
         applyBalance(event.balance)
+      } else if (event.type === 'subscription-changed' && event.sessionRevision === state.sessionRevision) {
+        // 这里只标有没有在订阅，不推断套餐还能不能扣费。
+        const { state: kind, activeSubscriptions } = event.subscription
+        let subscriptionEndsAt: number | undefined
+        for (const record of activeSubscriptions) {
+          const end = Date.parse(record.endsAt)
+          if (kind === 'subscribed' && record.status === 'active' && end > (subscriptionEndsAt ?? 0)) subscriptionEndsAt = end
+        }
+        apply(current => current.sessionRevision === event.sessionRevision ? { ...current, subscriptionEndsAt } : current)
       } else if (event.type === 'account-scope-reset' && event.lease !== null) {
         void readBalance()
       }
