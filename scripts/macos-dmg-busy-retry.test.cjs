@@ -256,6 +256,72 @@ test('a same-name volume appearing or changing during either wait is never detac
   }
 })
 
+for (const delay of RETRY_DELAYS_MS) {
+  for (const phase of ['first lookup', 'automatic eject', 'forced eject', 'unchanged']) {
+    test(`cleanup after the ${delay} ms wait checks the original image (${phase})`, async t => {
+      const volumesRoot = temporaryDirectory(t)
+      const mountPoint = path.join(volumesRoot, VOLUME_NAME)
+      const failure = busyError()
+      let mounted = false
+      let temporary
+      const fail = ({ directory }) => {
+        temporary = path.join(directory, '.temp12345678' + IMAGE_NAME)
+        fs.writeFileSync(temporary, 'first image')
+        mounted = true
+        throw failure
+      }
+      function replace() {
+        fs.renameSync(temporary, temporary + '.old')
+        fs.writeFileSync(temporary, 'other image')
+      }
+      const attempts = delay === RETRY_DELAYS_MS[0] ? [fail] : [busy(), fail]
+      const run = harness(t, [...attempts, image('next')], {
+        volumesRoot, fileExists: file => file === mountPoint && mounted,
+        info: () => {
+          if (phase === 'first lookup' && !fs.existsSync(temporary + '.old')) replace()
+          return plist.build({ images: [attachment(temporary, mountPoint)] })
+        },
+        onWait: ms => {
+          if (ms !== delay || phase === 'forced eject') return
+          mounted = false
+          if (phase === 'automatic eject') replace()
+        },
+        detach: () => {
+          mounted = false
+          if (phase === 'forced eject') replace()
+        },
+      })
+
+      if (phase === 'unchanged') {
+        assert.equal(await run.exec(run.dmgbuild, run.args, {}), 'done')
+        assert.equal(fs.existsSync(temporary), false)
+        assert.equal(fs.readFileSync(run.imagePath, 'utf8'), 'next')
+      } else {
+        await assert.rejects(run.exec(run.dmgbuild, run.args, {}), error => error === failure || error.cause === failure)
+        assert.equal(fs.readFileSync(temporary, 'utf8'), 'other image')
+        assert.equal(fs.readFileSync(temporary + '.old', 'utf8'), 'first image')
+        assert.equal(fs.existsSync(run.imagePath), false)
+      }
+      assert.equal(run.calls.filter(call => call.file === run.dmgbuild).length, attempts.length + Number(phase === 'unchanged'))
+      assert.equal(run.calls.filter(call => call.file === '/usr/bin/hdiutil').length, Number(phase === 'forced eject'))
+    })
+  }
+}
+
+test('multiple new temporary images stop cleanup even when nothing is mounted', async t => {
+  const names = ['.temp12345678', '.temp87654321'].map(prefix => prefix + IMAGE_NAME)
+  const failure = busyError()
+  const run = harness(t, [({ directory }) => {
+    for (const name of names) fs.writeFileSync(path.join(directory, name), name)
+    throw failure
+  }, image('never')])
+
+  await assert.rejects(run.exec(run.dmgbuild, run.args, {}), error => error === failure || error.cause === failure)
+  for (const name of names) assert.equal(fs.readFileSync(path.join(run.directory, name), 'utf8'), name)
+  assert.equal(run.calls.length, 1)
+  assert.deepEqual(run.waits, [])
+})
+
 test('a matching disk from a previous build is neither removed nor detached', async t => {
   const directory = temporaryDirectory(t)
   const volumesRoot = temporaryDirectory(t)

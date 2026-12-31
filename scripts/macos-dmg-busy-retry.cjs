@@ -103,6 +103,22 @@ function unfinishedImages(imagePath) {
     .map(name => path.join(directory, name))
 }
 
+// Keep the same identity across both hdiutil calls and cleanup. The volume can
+// disappear by itself during the wait, or while detach is returning.
+function imageIdentity(file) {
+  try {
+    const stat = fs.lstatSync(file, { bigint: true })
+    if (!stat.isFile() || stat.nlink !== 1n) return null
+    return [stat.dev, stat.ino, stat.birthtimeNs].join('\0')
+  } catch {
+    return null
+  }
+}
+
+function isOriginalImage({ file, identity }) {
+  return identity !== null && imageIdentity(file) === identity
+}
+
 // A volume name can be reused while dmgbuild is waiting. Bind the disk in
 // the actual error to one new image in this attempt's output directory and
 // re-read the mapping immediately before detaching the device, never the name.
@@ -124,11 +140,9 @@ async function mountedImage(exec, mountPoint, device, candidates) {
     || !entries.some(entry => entry['dev-entry'] === device)) return null
   const slice = mounts[0]['dev-entry']
   if (slice !== device && !new RegExp('^' + device + '(?:s[0-9]+)+$').test(slice)) return null
-  const file = image['image-path']
-  if (file !== candidates[0]) return null
-  const stat = fs.lstatSync(file, { bigint: true })
-  if (!stat.isFile() || stat.nlink !== 1n) return null
-  return [file, slice, stat.dev, stat.ino, stat.birthtimeNs].join('\0')
+  const candidate = candidates[0]
+  if (image['image-path'] !== candidate.file || !isOriginalImage(candidate)) return null
+  return slice
 }
 
 function defaultWait(milliseconds) {
@@ -148,8 +162,8 @@ function createDmgbuildRetryExec(originalExec, dependencies = {}) {
   // A volume of the failed attempt that is still mounted would push the next one
   // to "<name> 1", and dmgbuild records where the volume was mounted in the
   // window background it writes. Get it out of the way or do not try again.
-  async function releaseMountedVolume(mountPoint, device, candidates, identity) {
-    if (!identity || await mountedImage(originalExec, mountPoint, device, candidates).catch(() => null) !== identity) return false
+  async function releaseMountedVolume(mountPoint, device, candidates, slice) {
+    if (!slice || await mountedImage(originalExec, mountPoint, device, candidates).catch(() => null) !== slice) return false
     try {
       await originalExec(HDIUTIL_PATH, ['detach', '-force', device])
     } catch {
@@ -176,18 +190,31 @@ function createDmgbuildRetryExec(originalExec, dependencies = {}) {
         const holders = programs.length > 0 ? `占着它的程序：${programs.join('、')}` : '没查到占着它的程序'
         writeLine(`${imageName} 第 ${failures} 次弹出映像时被占用，${holders}`)
         const candidates = unfinishedImages(call.imagePath).filter(file => !existing.has(file))
+          .map(file => ({ file, identity: imageIdentity(file) }))
         const device = '/dev/' + BUSY_DETACH_FAILURE.exec(errorText(error))[1]
         const mounted = !mountedBefore && fileExists(mountPoint)
-        const identity = mounted ? await mountedImage(originalExec, mountPoint, device, candidates).catch(() => null) : null
-        if (mounted && !identity) {
+        const slice = mounted ? await mountedImage(originalExec, mountPoint, device, candidates).catch(() => null) : null
+        if (mounted && !slice) {
           writeLine(`${imageName} 无法核对安装盘的归属，不再重打`)
           throw error
         }
         const discard = () => {
-          try {
-            for (const file of candidates) fs.rmSync(file, { force: true })
-          } catch {
+          // One invocation can leave the destination and one temporary image.
+          // Reject an ambiguous set before removing any of it.
+          if (candidates.filter(({ file }) => file !== call.imagePath).length > 1
+            || candidates.some(({ identity }) => identity === null)) {
             throw new Error(`${imageName} 打到一半的映像删不掉，不再重打`, { cause: error })
+          }
+          for (const candidate of candidates) {
+            if (!isOriginalImage(candidate)) {
+              writeLine(`${imageName} 无法核对临时映像的归属，不再重打`)
+              throw error
+            }
+            try {
+              fs.unlinkSync(candidate.file)
+            } catch {
+              throw new Error(`${imageName} 打到一半的映像删不掉，不再重打`, { cause: error })
+            }
           }
         }
         if (!mounted) discard()
@@ -199,7 +226,7 @@ function createDmgbuildRetryExec(originalExec, dependencies = {}) {
         writeLine(`${imageName} 等 ${delay / 1000} 秒后只重打这一个映像，应用不重新签名`)
         await wait(delay)
         if (!mountedBefore && fileExists(mountPoint)
-          && !(await releaseMountedVolume(mountPoint, device, candidates, identity))) {
+          && !(await releaseMountedVolume(mountPoint, device, candidates, slice))) {
           writeLine(`${imageName} 上一次的映像还挂着，不再重打`)
           throw error
         }
