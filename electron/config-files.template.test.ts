@@ -1235,6 +1235,23 @@ describe('Grok installer-only config with random inputs', () => {
     fc.assert(fc.property(installerTable, (cli) => isGrokInstallerOnlyConfig({ cli })))
   })
 
+  // Grok 1.0.122 records this itself the first time it starts, also when there was no config at all.
+  it('accepts the mark Grok leaves after its first start, with or without the installer lines', () => {
+    fc.assert(fc.property(installerTable, fc.boolean(), (cli, purged) => {
+      const marketplace = { default_skills_installs_purged: purged }
+      return isGrokInstallerOnlyConfig({ cli, marketplace }) && isGrokInstallerOnlyConfig({ marketplace })
+    }))
+  })
+
+  it('rejects a [marketplace] table holding anything else, and an empty config', () => {
+    expect(isGrokInstallerOnlyConfig({})).toBe(false)
+    expect(isGrokInstallerOnlyConfig({ marketplace: {} })).toBe(false)
+    fc.assert(fc.property(installerTable, key.filter((name) => name !== 'default_skills_installs_purged'), scalar, (cli, extra, value) => (
+      !isGrokInstallerOnlyConfig({ cli, marketplace: { default_skills_installs_purged: true, [extra]: value } })
+        && !isGrokInstallerOnlyConfig({ cli, marketplace: { [extra]: value } })
+    )))
+  })
+
   it('rejects a config with any other table or any other key in [cli]', () => {
     fc.assert(fc.property(installerTable, key.filter((name) => name !== 'cli'), scalar, (cli, table, value) => (
       !isGrokInstallerOnlyConfig({ cli, [table]: value }) && !isGrokInstallerOnlyConfig({ cli, [table]: { inner: value } })

@@ -640,9 +640,26 @@ describe('the config Grok\'s own installer leaves behind', () => {
     expect(f.makeService().getConfig(false).providers.grok.configurationOwnership).toBe('account')
   })
 
+  // 1.0 全量真测（Mac）：没配账号就先开过一次 Grok，它自己多写一张表，以后点「打开」都说来源未经确认。
+  it.each([
+    ['after the installer', '[cli]\ninstaller = "npm"\n\n'],
+    ['on its own', ''],
+  ])('connects a Grok that was opened once before the account was set up, %s', async (_label, installer) => {
+    const f = fixture()
+    const configPath = seedGrok(f, `${installer}[marketplace]\ndefault_skills_installs_purged = true\n`)
+    const service = f.makeService()
+    expect(service.getConfig(false).providers.grok.configurationOwnership).toBe('missing')
+
+    await service.saveConfig(grokPayload, false, undefined, { source: 'account', automatic: true })
+
+    expect(inspectProviderConfig('grok', f.roots)).toMatchObject({ apiKey: 'sk-managed-grok', matchesRelay: true })
+    expect(TOML.parse(fs.readFileSync(configPath, 'utf8')).marketplace).toEqual({ default_skills_installs_purged: true })
+  })
+
   it.each([
     ['a line the customer added', '[cli]\ninstaller = "npm"\nauto_update = true\n', false],
     ['a table the customer added', '[cli]\ninstaller = "npm"\n\n[features]\nvideo_gen = true\n', false],
+    ['a marketplace the customer added', '[marketplace]\ndefault_skills_installs_purged = true\n\n[marketplace.sources.mine]\nurl = "https://example.com"\n', false],
     ['a Grok account signed in next to it', '[cli]\ninstaller = "npm"\n', true],
   ] as const)('still leaves the installer config alone with %s', async (_label, content, signedIn) => {
     const f = fixture()
