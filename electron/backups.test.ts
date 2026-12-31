@@ -5,8 +5,8 @@ import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { apiKeyDigest, classifyBackupKey, ConfigBackupStore, resolveBackupIdTime, type ConfigBackupAccountContext } from './backups'
-import type { ProviderId } from './catalog'
-import { codexDeepSeekConfigSnapshotName, providerConfigPaths } from './config-files'
+import { providerBaseUrls, type ProviderId } from './catalog'
+import { codexDeepSeekConfigSnapshotName, providerConfigPaths, saveProviderConfig } from './config-files'
 import { renameWithTransientRetrySync } from './safe-local-data'
 import { canCreateSymbolicLink } from './symlink-capability.test-support'
 
@@ -37,17 +37,27 @@ function fixtureProviderRoots(userHome: string) {
   return { userHome, codexHome: path.join(userHome, '.codex') }
 }
 
-function deepSeekBackup(reason: 'pre-save' | 'pre-restore') {
+function deepSeekBackup(reason: 'pre-save' | 'pre-restore', withAuth = false) {
   const { root, home: userHome, userData } = fixture()
   const roots = { userHome, codexHome: path.join(root, 'custom-codex') }
   const store = new ConfigBackupStore({ userDataDirectory: userData, providerRoots: roots })
-  const [config] = providerConfigPaths('codex', roots)
+  const [config, auth] = providerConfigPaths('codex', roots)
   const snapshot = path.join(roots.codexHome, codexDeepSeekConfigSnapshotName)
-  const deepSeek = 'model_provider = "ds"\n[model_providers.ds]\nbase_url = "https://api.deepseek.com"\n'
+  const deepSeek = 'model_provider = "ds"\n[model_providers.ds]\nbase_url = "https://api.deepseek.com"\nenv_key = "DEEPSEEK_TEST_ENV"\n'
   writeConfig(config, reason === 'pre-save' ? deepSeek : 'model = "new"\n')
+  if (withAuth) writeConfig(auth, '{}')
   if (reason === 'pre-restore') writeConfig(snapshot, deepSeek)
   const { id } = store.create('codex', reason, undefined, undefined, true)
-  return { store, id, roots, snapshot, directory: path.join(userData, 'backups', id) }
+  return { store, id, roots, userData, config, auth, snapshot, directory: path.join(userData, 'backups', id) }
+}
+
+function switchFromDeepSeek(withAuth = false) {
+  const backup = deepSeekBackup('pre-save', withAuth)
+  const { config, auth, snapshot, roots } = backup
+  const read = () => [config, auth, snapshot].map(file => fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null)
+  const original = read()
+  saveProviderConfig('codex', 'fixture', 'fixture-model', 'merge', roots, {}, providerBaseUrls)
+  return { ...backup, read, original, switched: read() }
 }
 
 // What a rename reports on Windows while a scanner or the indexer holds the file.
@@ -90,6 +100,54 @@ function writeBackupManifestFixture(
 }
 
 describe('ConfigBackupStore', () => {
+  it('restores a DeepSeek env_key setup without auth.json and can undo the restore', () => {
+    const { store, id, auth, read, original, switched } = switchFromDeepSeek()
+    expect(store.inspect(id).files[1]).toMatchObject({ existed: false, backupRelativePath: null })
+    expect(switched[1]).not.toBeNull()
+
+    const restored = store.restoreDeepSeekSwitch(id)
+    expect(restored.removedFiles).toContain(auth)
+    expect(read()).toEqual(original)
+
+    const undone = store.restoreDeepSeekSwitch(restored.preRestoreBackupId)
+    expect(read()).toEqual(switched)
+    store.restoreDeepSeekSwitch(undone.preRestoreBackupId)
+    expect(read()).toEqual(original)
+  })
+
+  it('puts auth.json back if the DeepSeek restore fails after removing it', () => {
+    const { id, roots, userData, read, switched } = switchFromDeepSeek()
+    const failing = new ConfigBackupStore({
+      userDataDirectory: userData,
+      providerRoots: roots,
+      hooks: {
+        beforeRestoreCommit: (_target, index) => {
+          if (index === 2) throw new Error('injected snapshot failure')
+        },
+      },
+    })
+    expect(() => failing.restoreDeepSeekSwitch(id)).toThrow('injected snapshot failure')
+    expect(read()).toEqual(switched)
+  })
+
+  it('keeps the new auth.json when the DeepSeek switch snapshot changed', () => {
+    const { store, id, read, snapshot } = switchFromDeepSeek()
+    writeConfig(snapshot, '# changed')
+    const changed = read()
+    expect(() => store.restoreDeepSeekSwitch(id)).toThrow('后来又改过')
+    expect(read()).toEqual(changed)
+    expect(store.list()).toHaveLength(1)
+  })
+
+  it('does not treat a missing DeepSeek auth backup as an originally absent file', () => {
+    const { store, id, read, switched, directory } = switchFromDeepSeek(true)
+    const entry = store.inspect(id).files[1]
+    fs.unlinkSync(path.join(directory, entry.backupRelativePath!))
+    expect(() => store.restoreDeepSeekSwitch(id)).toThrow()
+    expect(read()).toEqual(switched)
+    expect(store.list()).toHaveLength(1)
+  })
+
   it.each(['pre-save', 'pre-restore'] as const)('lists and previews a bound %s DeepSeek snapshot without allowing ordinary restore', reason => {
     const { store, id, roots, snapshot } = deepSeekBackup(reason)
     writeConfig(snapshot, '# current snapshot')

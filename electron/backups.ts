@@ -1038,7 +1038,9 @@ export class ConfigBackupStore {
     // the complete ordered set. Never take an additional path from the caller.
     const { manifest, targets } = validateBackup(this.userDataDirectory, this.providerRoots, id, origin)
     const [config, auth, snapshot] = targets
-    if (!config.backupPath || !auth.backupPath) throw new DeepSeekRestoreChangedError()
+    // Custom DeepSeek providers can use env_key without auth.json. An explicit
+    // absence lets restore() remove the switch's auth file within its rollback plan.
+    if (!config.backupPath || (auth.existed && !auth.backupPath)) throw new DeepSeekRestoreChangedError()
     const saved = readCodexProfile(config.backupPath, config.sha256)
     const versions = new Map(targets.map(({ targetPath, rootDirectory }) => {
       const file = resolveRelocatedPath(targetPath)
