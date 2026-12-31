@@ -3,10 +3,11 @@ import os from 'node:os'
 import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { configureManagedClis } from './account-cli-provisioner'
 import { AppSettingsStore } from './app-settings'
 import { providerBaseUrls, type ProviderId } from './catalog'
 import { resolveGrokWindowsShell } from './cli-hooks'
-import { codexConfigSnapshotPaths, inspectProviderConfig, providerConfigPaths, saveCodexDeepSeekConfig, saveProviderConfig, type NativeConfigInspection } from './config-files'
+import { codexConfigSnapshotPaths, inspectProviderConfig, providerConfigPaths, saveCodexDeepSeekConfig, saveProviderConfig, switchProviderToOfficialAccount, type NativeConfigInspection } from './config-files'
 import { createConfigSaveService, grokShellEnvironment, recoverBrokenConfigOwnership, withLegacyPermissionWidening } from './config-save-service'
 import { resolveEditorSettingsLocations } from './editor-claude-login-prompt'
 import { createRelayEndpointRoutingSnapshot, relayProviderBaseUrls, type RelayEndpointId } from './relay-sites'
@@ -325,6 +326,80 @@ describe('merging a tool route inside the existing write queue', () => {
     expect(f.read().actualBaseUrl).toBe(primary.codex)
     expect(f.context.configOwnership.read('codex', f.read(), f.account.owner)).toBe('changed')
   })
+})
+
+describe('changing the Codex model after restoring an account configuration outside the app', () => {
+  async function restored(site: 'solov' | 'solov-api' = 'solov', customReview = false) {
+    const owner = { current: 'fixture-owner' }
+    const f = createService({ getExternalClientAccountId: () => owner.current, getRelaySiteId: () => site })
+    const { context, store, service } = f
+    const roots = context.providerRoots
+    const urls = relayProviderBaseUrls(site)
+    const [config, auth] = providerConfigPaths('codex', roots)
+    saveProviderConfig('codex', 'fixture-only', 'model-a', 'reset', roots, {}, urls)
+    if (customReview) {
+      fs.writeFileSync(config, fs.readFileSync(config, 'utf8').replace('review_model = "model-a"', 'review_model = "custom-review"'))
+    }
+    fs.appendFileSync(config, '\n[customer]\nkeep = "custom"\n')
+    const read = () => context.inspectNativeProviderConfig('codex')
+    await context.configOwnership.write('codex', read(), 'account', owner.current, 3)
+    const original = fs.readFileSync(config, 'utf8')
+    const login = fs.readFileSync(auth, 'utf8')
+    switchProviderToOfficialAccount('codex', roots, {}, urls)
+    await store.setOfficialProvider('codex', true)
+    expect(read().hasApiKey).toBe(false)
+    fs.writeFileSync(config, original)
+    fs.writeFileSync(auth, login)
+    f.relayFetch.mockImplementation(async () => Response.json({ data: [{ id: 'model-a' }, { id: 'model-b' }] }))
+    const account = {
+      getSessionState: vi.fn().mockReturnValue({ authenticated: true, account: { userId: 1 } }),
+      getActiveSiteId: () => site, provisionCliKey: vi.fn(), listUsableGroups: vi.fn(),
+    }
+    const change = (model = 'model-b') => configureManagedClis(
+      account, { saveConfig: service.saveConfig, fetchAvailableModels: context.fetchAvailableModels },
+      ['codex'], { codex: model }, false, undefined, 'merge', 'automatic', ['codex'],
+    )
+    return { ...f, owner, read, change, config, auth, original, login, account }
+  }
+
+  it.each([
+    ['solov', false], ['solov-api', false], ['solov', true], ['solov-api', true],
+  ] as const)('saves the selected model on %s with a stale official preference (custom review model: %s)', async (site, customReview) => {
+    const f = await restored(site, customReview)
+    expect(f.service.buildConfigSummary(false).providers.codex).toMatchObject({ configurationOwnership: 'account', model: 'model-a' })
+    expect(await f.change()).toEqual({ configured: ['codex'], failed: [] })
+    expect(f.service.buildConfigSummary(false).providers.codex).toMatchObject({ configurationOwnership: 'account', model: 'model-b' })
+    // 模板的审查型号跟随默认型号，客户单独指定的要原样留下。
+    const written = fs.readFileSync(f.config, 'utf8')
+    expect(readTomlString(written, ['review_model'])).toBe(customReview ? 'custom-review' : 'model-b')
+    expect(written).toBe(f.original.replaceAll('model-a', 'model-b'))
+    expect(fs.readFileSync(f.auth, 'utf8')).toBe(f.login)
+    expect(f.store.read().officialProviders).toContain('codex')
+    expect(f.account.provisionCliKey).not.toHaveBeenCalled()
+  })
+
+  it.each(['automatic', 'manual', 'another owner', 'same model', 'unsupported', 'changed during lookup'] as const)(
+    'keeps the restored files protected for %s', async reason => {
+      const f = await restored()
+      if (reason === 'manual') await f.context.configOwnership.write('codex', f.read(), 'manual')
+      if (reason === 'another owner') f.owner.current = 'different-owner'
+      if (reason === 'changed during lookup') f.relayFetch.mockImplementationOnce(async () => {
+        await f.context.configOwnership.write('codex', f.read(), 'manual')
+        return Response.json({ data: [{ id: 'model-b' }] })
+      })
+      if (reason === 'automatic') {
+        await expect(f.service.saveConfig({ provider: 'codex', apiKey: '', model: 'model-b', mode: 'merge' }, false, undefined,
+          { source: 'account', automatic: true })).rejects.toThrow('工具已选择官方账号')
+      } else {
+        const model = reason === 'same model' ? 'model-a' : reason === 'unsupported' ? 'missing' : 'model-b'
+        expect((await f.change(model)).configured).toEqual([])
+      }
+      expect(f.relayFetch).toHaveBeenCalledTimes(reason === 'unsupported' || reason === 'changed during lookup' ? 1 : 0)
+      expect(fs.readFileSync(f.config, 'utf8')).toBe(f.original)
+      expect(fs.readFileSync(f.auth, 'utf8')).toBe(f.login)
+      expect(f.store.read().officialProviders).toContain('codex')
+    },
+  )
 })
 
 describe('config save service', () => {

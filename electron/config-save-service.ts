@@ -135,6 +135,8 @@ import { applyStandingInstructions, type StandingInstructionsSaveResult } from '
 export interface AccountSave {
   source: 'account'
   automatic: boolean
+  /** 只指定 Codex 并沿用已存的密钥。是否在换型号，仍要进写队列核对原件。 */
+  keepCodexKey?: true
   switchWrite?: AccountSwitchWrite
 }
 
@@ -1389,10 +1391,16 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       if (ownership?.automatic && previousOwnership !== 'account' && previousOwnership !== 'missing' && !shadowRepair) {
         throw new Error('已有工具配置的来源未经确认，已保留原配置；请在工具配置中明确选择账号密钥')
       }
-      if (ownership?.automatic && store.read().officialProviders?.includes(payload.provider)) {
+      const model = payload.model.trim()
+      // 切过官方后，客户可能在外面放回了这个账号原来的配置。只准定点换型号，
+      // 不重写登录文件、不跟着换线路，也不撤销客户对后台自动写入的限制。
+      const official = ownership?.automatic && store.read().officialProviders?.includes(payload.provider)
+      const restoredModelChange = official && ownership.keepCodexKey && !lockedRoute && !switchWrite
+        && payload.provider === 'codex' && payload.mode === 'merge' && payload.apiKey === ''
+        && previousOwnership === 'account' && permitsToolRouteMerge(before) && model !== before.model
+      if (official && !restoredModelChange) {
         throw new Error('工具已选择官方账号，已保留原配置')
       }
-      const model = payload.model.trim()
       const activeSite = lockedRoute?.site ?? providerRelaySite(payload.provider, before)
       const previousRoute = relaySiteForProviderBaseUrl(activeSite.id, payload.provider, before.actualBaseUrl)
       // 旧的界面自动写入在这里记下换线，工具开着也照样改（#941）。主进程整轮换线的提示由 followToolRoutes 统一处理。
@@ -1436,8 +1444,15 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       // 同上：要问一遍 Codex 命令行是哪一版，也放在「校验没变」之前。
       const codexModelCatalog = !lockedRoute && payload.provider === 'codex' ? await resolveCodexModelCatalog(availableModels, model) : undefined
       assertUnchanged()
-      if (lockedRoute && configOwnership.read(payload.provider, before, owner) !== 'account') {
+      if ((lockedRoute || restoredModelChange) && configOwnership.read(payload.provider, before, owner) !== 'account') {
         throw new Error('工具配置的来源在模型检测期间发生变化，已保留原配置')
+      }
+      if (restoredModelChange) {
+        const recordChange = context.captureMacCodexSettings()
+        const result = replaceModelInConfig('codex', before.model, model, codexModelCatalog)
+        recordChange?.()
+        await notifyRemoteCodexConfigChanged('codex')
+        return result
       }
       // Invalidate previous consent before a write, including same-key manual
       // saves. A crash or persistence failure then leaves a protected source.
@@ -1581,6 +1596,12 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
     return saved
   }
 
+  function replaceModelInConfig(provider: ProviderId, from: string, to: string, codexModelCatalog?: string | null) {
+    const plan = planProviderModelReplace(provider, from, to, providerRoots, codexModelCatalog)
+    if (plan.status !== 'rewrite') throw new Error(plan.status === 'changed' ? '工具中的型号已被修改，本次不更换' : '工具配置中未找到型号设置位置，本次不更换')
+    return applyProviderModelReplace(provider, plan, providerRoots)
+  }
+
   /**
    * 开机换掉已下架的型号（tool-model-check.ts 的 replaceRetiredModel）：配置里只把 from 换成 to，Codex 客户
    * 自己定的 review_model、Grok 的出图地址、注释这些一个字不动（#1154 第 4 条）。以前走 saveConfig 的整份合并，
@@ -1608,9 +1629,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       assertOwner()
       if (activeRelaySite().id !== activeSite.id) throw new Error('账号已变化，本次不更换')
       if (!sameNativeConfigSnapshot(before, inspectNativeProviderConfig(provider))) throw new Error('工具配置在模型检测期间发生变化，已保留现有配置')
-      const plan = planProviderModelReplace(provider, from, to, providerRoots, codexModelCatalog)
-      if (plan.status !== 'rewrite') throw new Error(plan.status === 'changed' ? '工具中的型号已被修改，本次不更换' : '工具配置中未找到型号设置位置，本次不更换')
-      applyProviderModelReplace(provider, plan, providerRoots)
+      replaceModelInConfig(provider, from, to, codexModelCatalog)
       await notifyRemoteCodexConfigChanged(provider)
     })
   }

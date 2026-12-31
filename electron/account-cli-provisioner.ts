@@ -899,7 +899,10 @@ export async function configureManagedClis(
           { provider, apiKey: '', model, mode },
           previewOnboarding,
           () => assertSameAuthenticatedUser(accountService, capture),
-          { source: 'account', automatic: true },
+          {
+            source: 'account', automatic: true,
+            ...(provider === 'codex' && providers.length === 1 && mode === 'merge' ? { keepCodexKey: true } : {}),
+          },
         )
         assertSameAuthenticatedUser(accountService, capture)
         outcome.configured.push(provider)
