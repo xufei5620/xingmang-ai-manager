@@ -128,7 +128,8 @@ export function normalizeTitle(title: string, content: string): string {
   const start = line.slice(0, 16).join('')
   if (line.length <= 16) return start
   // 放不下时停在最后一个标点前，名字是说完了的半句。前面太短的照旧截满。
-  const clause = /^(.{4,})[，。；、！？：,;!?]/u.exec(start)?.[1]
+  // 夹在两个数字中间的（1,000、9：30）不算断句。
+  const clause = /^(.{4,15})(?:(?<!\d)[，。；、！？：,;!?]|[，。；、！？：,;!?](?!\d))/u.exec(line.join(''))?.[1]
   return clause ?? start
 }
 

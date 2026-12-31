@@ -79,7 +79,7 @@ Codex 还自带一个画图技能 `imagegen`（装在 `$CODEX_HOME/skills/.syste
 
 什么算「型号现在用不了」（两个脚本的 `isModelUnavailable`，测试钉住一致；0.2.25，D2）：HTTP 404，错误码 `model_not_found`（new-api 的「当前分组 … 下对于模型 … 无可用渠道」就带这个码，状态 503）或 `model_price_error`（站上新开的型号还没定价），以及原话里有「无可用渠道」「no available channel」「No available compatible accounts」「倍率或价格未配置」。以前是中转只要回了错误就换，内容审核不通过、没给参考图、尺寸超限也把备选型号挨个试一遍（一次「未找到目标图片」试了 5 个型号，一张 25MB 的参考图完整上传两遍）。
 
-换 Key 只在 401、429、503 和余额不足以外的 403。网关错误（502 这类）、连不上、超时既不换 Key 也不换型号，只发这一个请求。
+换 Key 只在 401、429、余额不足以外的 403，以及写明没有渠道接单或负载已满的 503（两个脚本的 `canTryAnotherKey`，测试钉住一致）。503、504 没说清原因的，请求可能已经送到上游：只发这一次，不换 Key 也不换型号，并提示可能已经扣费。别的网关错误（502 这类）、连不上、超时同样只发这一个请求。
 
 余额不足（两个脚本的 `isInsufficientBalance`，认法跟主程序 `relay-quota-failure.ts` 同一套；0.2.25，D1）：认出来就只发这一个请求，回「当前账号余额不足，无法生成这张图片（需要 $0.20，剩余 $0.14）。请在管理工具中充值后重试。」。两把 Key 是同一个账户，换 Key、换型号一样没钱；以前一次调用最多发 10 个请求，有用户 1 分钟发了 90 个。金额从服务端原话里取、保留两位，只认带美元符号的，取不到就不写金额。Key 自己设的上限用完（`pre_consume_token_quota_failed`）不算余额不足，照旧换另一把 Key。
 
@@ -152,7 +152,7 @@ Nano Banana（`nano-banana-2` / `gemini-3.1-flash-image`、`nano-banana-pro`）�
 
 ## 安全边界
 
-- Key 不写进任何工具的配置，只通过环境变量 `XINGMANG_IMAGE_CONFIG_PATH` 告诉脚本 `config.json` 在哪；脚本先用 Codex Key，401/403/429/503 时换生图分组 Key。上游报错里的 `sk-…`、`Bearer …` 打码。中转没说原因时（只有状态码，或者 new-api 拿 `openai_error` 这类错误类别名充当原因），两个脚本都换成「〈模型〉这次没能出图/改图，图片服务没说原因」加一句该怎么办；画图工具把原话写进 stderr（宿主记进日志，不进对话），命令行脚本的 stderr 就是 AI 读的，原话不打（0.2.25 总单第 51 项，Mac 验收 R9）。
+- Key 不写进任何工具的配置，只通过环境变量 `XINGMANG_IMAGE_CONFIG_PATH` 告诉脚本 `config.json` 在哪；脚本先用 Codex Key，被拒绝、限流或写明没有渠道接单时换生图分组 Key（哪些算见上面「换 Key 只在」那一段）。上游报错里的 `sk-…`、`Bearer …` 打码。中转没说原因时（只有状态码，或者 new-api 拿 `openai_error` 这类错误类别名充当原因），两个脚本都换成「〈模型〉这次没能出图/改图，图片服务没说原因」加一句该怎么办；画图工具把原话写进 stderr（宿主记进日志，不进对话），命令行脚本的 stderr 就是 AI 读的，原话不打（0.2.25 总单第 51 项，Mac 验收 R9）。
 - 发请求（带 Key）只连 `https://xm.solov.cc` / `https://api.solov.cc` / `https://xm-direct.solov.cc` / `https://api-direct.solov.cc` 的 `/v1/images/generations`、`/v1/images/edits` 与 Nano Banana 的 `/v1beta/models/{model}:generateContent`，拒绝重定向，300 秒超时（管到读完响应体），响应 32MB 上限，模型只收上面三套规则认得出的。回包里只有图片链接时另按链接取一次图（不带 Key，规矩见上一节）。
 - 改图读取的原图：必须是绝对路径、单个普通文件（拒符号链接，lstat 与 fstat 同一文件）、不超过 64MB、按文件头判定为 PNG/JPEG/WebP，最多 4 张。被提示词注入要求「改一下 ~/.ssh/id_rsa」时，内容校验会拒绝上传。读进来以后先缩小、再按上游的三道限制查一遍才上传（单张 20MB，见下面「参考图上传前先缩小」）。
 - 写文件只有一种：把画好的原图存成一个新文件，位置由脚本自己定（见「画好以后交回什么」），不收调用方给的路径，不覆盖、不删除任何已有文件。
