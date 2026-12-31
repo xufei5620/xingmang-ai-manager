@@ -209,6 +209,16 @@ test('requires the previous approved commit and both exact Mac originals before 
   first.prepare()
   await first.save()
   await first.publish()
+  function addingWindows() {
+    const f = fixture(t, [desktop[0]])
+    resumeFrom(f, first)
+    f.prepare()
+    return f
+  }
+  const control = await addingWindows().save()
+  assert.equal(control.roots['xm/mac'].carriedFrom, JSON.parse(first.record()).releaseBatchId)
+  assert.equal(control.roots['xm/mac'].developerId.carriedFrom, control.roots['xm/mac'].carriedFrom)
+  assert.ok(control.roots['xm/windows'].published)
   for (const change of [
     f => { delete f.env.ROLLBACK_RECORD },
     f => { f.env.GITHUB_SHA = 'c'.repeat(40) },
@@ -222,9 +232,7 @@ test('requires the previous approved commit and both exact Mac originals before 
     },
     f => { f.files.delete(dual); fs.unlinkSync(path.join(f.directory, 'rollout-live', 'developer-id', 'latest-mac.yml')) },
   ]) {
-    const f = fixture(t, [desktop[0]])
-    resumeFrom(f, first)
-    f.prepare()
+    const f = addingWindows()
     change(f)
     await assert.rejects(f.save)
     assert.deepEqual(f.writes, [])
@@ -544,6 +552,14 @@ test('rolls back the added platform first without editing the carried roots or t
 
 test('never infers a classic approval, accepts stale evidence or applies it to a recovery archive', async t => {
   const backup = archiveKey('xm/latest.yml', '0.2.27')
+  function preparedClassic() {
+    const f = classicFixture(t)
+    f.prepare()
+    return f
+  }
+  const control = await preparedClassic().save()
+  assert.match(control.roots['xm/windows'].classicBackup.id, /^classic:/)
+  assert.match(control.previousStatus.id, /^classic:/)
   for (const change of [
     f => { delete f.env.ROLLBACK_LEGACY },
     f => { f.files.get('api/latest.yml').etag = '"different"' },
@@ -560,13 +576,90 @@ test('never infers a classic approval, accepts stale evidence or applies it to a
       f.env.ROLLBACK_LEGACY = JSON.stringify(proofs)
     },
   ]) {
-    const f = classicFixture(t)
-    f.prepare()
+    const f = preparedClassic()
     change(f)
     await assert.rejects(f.save)
     assert.deepEqual(f.writes, [])
   }
 })
+
+for (const stage of ['freeze', 'publish']) {
+  async function prepared(t) {
+    const f = classicFixture(t)
+    f.prepare()
+    if (stage === 'publish') {
+      await f.save()
+      delete f.env.ROLLBACK_LEGACY
+    }
+    return f
+  }
+
+  for (const key of ['xm/service-status.json', ...linux]) {
+    test(stage + ' requires the approved original even when both copies are missing for ' + key, async t => {
+      const f = await prepared(t)
+      const live = key.endsWith('.json') ? 'rollout-current.json' : 'rollout-live/' + path.basename(key)
+      f.files.delete(key)
+      fs.unlinkSync(path.join(f.directory, live))
+      await assert.rejects(stage === 'freeze' ? f.save : f.publish, /核准记录|冻结记录/)
+      assert.deepEqual(f.writes, [])
+      if (stage === 'freeze') assert.ok(!fs.existsSync(path.join(f.directory, 'ROLLBACK_RECORD.json')))
+    })
+  }
+
+  test(stage + ' requires the original identity for all fourteen approvals even with identical bytes', async t => {
+    const f = await prepared(t)
+    const run = stage === 'freeze' ? f.save : f.publish
+    let checked = 0
+    for (const [key, object] of f.files) {
+      if (object.id !== undefined) continue
+      f.files.set(key, { ...object, id: 'another-object' })
+      await assert.rejects(run, /核准记录|冻结记录/, key)
+      assert.deepEqual(f.writes, [])
+      f.files.set(key, object)
+      checked++
+    }
+    assert.equal(checked, 14)
+    await run()
+  })
+
+  test(stage + ' rejects an unapproved batch status in place of the classic original', async t => {
+    const f = await prepared(t)
+    const key = 'xm/service-status.json'
+    const previous = f.files.get(key)
+    const body = Buffer.from(JSON.stringify({ ...JSON.parse(previous.body), releaseBatchId: 'desktop-981-1' }))
+    f.files.set(key, { ...previous, body })
+    f.local('rollout-current.json', body)
+    await assert.rejects(stage === 'freeze' ? f.save : f.publish, /核准记录|冻结记录/)
+    assert.deepEqual(f.writes, [])
+  })
+
+  test(stage + ' rechecks the first batch status and original backup on a supplement', async t => {
+    const first = classicFixture(t, [desktop[0]])
+    first.prepare()
+    await first.save()
+    await first.publish()
+    const f = classicFixture(t, desktop.slice(1, 3))
+    resumeFrom(f, first)
+    f.prepare()
+    if (stage === 'publish') {
+      await f.save()
+      delete f.env.ROLLBACK_LEGACY
+      delete f.env.ROLLBACK_RECORD
+    }
+    const run = stage === 'freeze' ? f.save : f.publish
+    const backup = archiveKey(desktop[0], '0.2.27')
+    const status = 'xm/service-status.json'
+    for (const [key, delta] of [[backup, { versionId: 'later' }], [status, { id: 'unrelated' }]]) {
+      const original = f.files.get(key)
+      f.files.set(key, { ...original, ...delta })
+      await assert.rejects(run, /核准记录|冻结记录/, key)
+      assert.deepEqual(f.writes, [])
+      f.files.set(key, original)
+    }
+    await run()
+    assert.ok(!f.writes.includes(backup) && !f.writes.includes(desktop[0]))
+  })
+}
 
 test('rechecks approved classic evidence before the first write, including an identical old backup', async t => {
   for (const key of ['api/latest-mac.yml', 'api/service-status.json', archiveKey('xm/latest-mac.yml', '0.2.27')]) {

@@ -145,6 +145,7 @@ function carryPlatform({ env, io }, approved, record, slot, relative, current, e
     key + ' 缺少同一提交、同一版本的获批发布记录')
   checkManifest(io, 'xm', relative, current.body, record.badVersion)
   entry.carriedFrom = batch
+  return prior
 }
 
 async function plan(args, approved) {
@@ -156,13 +157,20 @@ async function plan(args, approved) {
   const changes = []
   const backups = []
   const proofs = approved ? null : JSON.parse(env.ROLLBACK_ARCHIVES || '{}')
-  const legacy = approved ? null : JSON.parse(env.ROLLBACK_LEGACY || '{}')
+  // Freeze must account for every approved key, including objects that no
+  // longer look classic. Publish checks the resulting references in the plan.
+  const pendingLegacy = new Map(approved ? [] : Object.entries(JSON.parse(env.ROLLBACK_LEGACY || '{}')))
+  let carriedBatch
   function original(object, key) {
     if (object.id !== undefined) return identity(object, key)
     const { id, sha256, evidence } = classicReference(key, object)
     // The frozen bytes bind all three fields (and VersionId if present) to
     // this exact key. Publish re-derives the reference and compares the plan.
-    if (!approved) check(isDeepStrictEqual(legacy[bucketKey(key)], evidence), key + ' 与经典版核准记录不符')
+    if (!approved) {
+      const location = bucketKey(key)
+      check(isDeepStrictEqual(pendingLegacy.get(location), evidence), key + ' 与经典版核准记录不符')
+      pendingLegacy.delete(location)
+    }
     return { id, sha256 }
   }
   function capture(key) {
@@ -226,7 +234,15 @@ async function plan(args, approved) {
 
     if (!file) {
       if (site === 'xm' && old?.version === version) {
-        carryPlatform(args, approved, record, slot, relative, current, entry)
+        carriedBatch = carryPlatform(args, approved, record, slot, relative, current, entry)
+        // The approved first batch supersedes its live root, never the old backup.
+        pendingLegacy.delete(bucketKey(key))
+        const copy = backupKey(site, relative, '0.2.27')
+        if (!official && (pendingLegacy.has(bucketKey(copy)) || prior?.classicBackup)) {
+          const saved = capture(copy)
+          check(saved && saved.id === undefined, copy + ' 与经典版核准记录不符')
+          entry.classicBackup = original(saved, copy)
+        }
         continue
       }
       // 整批预检包括没有出包的站点。原件和归档照常冻结，不给未发布的根编造写入记录。
@@ -268,6 +284,10 @@ async function plan(args, approved) {
     record.previousStatus = statusRecord(previous, 'xm', io, original(previous, statusKey))
   } else {
     record.previousStatus = previous && { sha256: sha256(previous.body), id: previous.id ?? null }
+    const carried = carriedBatch?.statuses?.xm
+    if (previous?.id && previous.id === carried?.id && record.previousStatus.sha256 === carried.sha256) {
+      pendingLegacy.delete(bucketKey(statusKey))
+    }
   }
   const status = change(statusKey, local(path.join(env.RUNNER_TEMP, 'rollout-status.json'), 16384))
   check(JSON.parse(status.body).releaseBatchId === releaseBatchId, '状态文件不属于本批')
@@ -278,6 +298,7 @@ async function plan(args, approved) {
   check(other && (other.id !== undefined || !Object.hasOwn(JSON.parse(other.body), 'releaseBatchId')),
     '历史站缺少原状态核对依据')
   record.statuses.api = statusRecord(other, 'api', io, original(other, 'api/' + STATUS))
+  check(pendingLegacy.size === 0, '经典版核准记录中的原件缺失或身份不符，请重新核对')
   return { record, snapshot, changes, backups, status }
 }
 
