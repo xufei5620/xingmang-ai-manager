@@ -42,6 +42,7 @@ export interface TaskEditorProps {
   onRemove(): void
   onTry(): void
   trial?: AutomationRunView
+  trialChanged?: boolean
   trialError?: string
   onStop(runId: string): void
   onSave(): void
@@ -125,12 +126,13 @@ function AiPicker({ options, providerId, onSelect, busy, onOpenAgents }: AiPicke
   )
 }
 
-function TrialStatus({ run, busy, onStop }: { run: AutomationRunView; busy: boolean; onStop(runId: string): void }) {
+function TrialStatus({ run, changed, busy, onStop }: { run: AutomationRunView; changed?: boolean; busy: boolean; onStop(runId: string): void }) {
+  if (changed && run.status === 'completed') return null
   const { icon, tone, label } = describeTrial(run)
   return (
     <div className="automations-trial" aria-live="polite">
       <span className={`automations-tone-${tone}`}><Icon name={icon} size={16} /></span>
-      <span className="automations-trial-result">{label}</span>
+      <span className="automations-trial-result">{changed && '修改前的内容：'}{label}</span>
       {run.costLabel && <span className="automations-trial-cost">{run.costLabel}</span>}
       {isUnderway(run) && <Button small disabled={busy} onClick={() => onStop(run.runId)}>停止</Button>}
     </div>
@@ -238,7 +240,7 @@ export function TaskEditor(props: TaskEditorProps) {
         </div>
       </div>
       <div className="automations-editor-actions">
-        {props.trial && <TrialStatus run={props.trial} busy={busy} onStop={props.onStop} />}
+        {props.trial && <TrialStatus run={props.trial} changed={props.trialChanged} busy={busy} onStop={props.onStop} />}
         {props.trialError && <div className="automations-trial" role="alert"><span className="automations-trial-result">{props.trialError}</span></div>}
         {submitted && toolProblem && (
           <div className="automations-install" role="status">

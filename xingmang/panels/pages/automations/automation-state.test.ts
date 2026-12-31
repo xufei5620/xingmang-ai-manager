@@ -168,6 +168,24 @@ describe('automation run actions', () => {
     expect(latestTrial(resumed, [stopped])).toBe(resumed)
   })
 
+  it('accepts a confirmed unsent trial even after a duplicate click saw the provisional send', () => {
+    const sending = run('running', { trigger: 'trial', requestCount: 1 })
+    const failed = run('failed', { trigger: 'trial', failureReason: 'network', requestCount: 0, mayHaveCharged: false, resume: 'retry' })
+    expect(latestTrial(sending, [failed])).toBe(failed)
+    expect(isUnderway(failed)).toBe(false)
+  })
+
+  it('keeps a newer trial receipt when an older entry has fewer sends', () => {
+    const sending = run('running', { trigger: 'trial', requestCount: 1 })
+    const unsent = run('failed', { trigger: 'trial', requestCount: 0, mayHaveCharged: false })
+    const stopped = { ...sending, status: 'stopped' as const }
+    const resumed = { ...sending, requestCount: 2 }
+    expect(latestTrial(sending, [{ ...unsent, runId: 'other' }])).toBe(sending)
+    expect(latestTrial(sending, [{ ...unsent, status: 'queued' }])).toBe(sending)
+    expect(latestTrial(stopped, [unsent])).toBe(stopped)
+    expect(latestTrial(resumed, [{ ...unsent, requestCount: 1 }])).toBe(resumed)
+  })
+
   it('keeps a trial summary or reason in the editor without duplicating the outcome', () => {
     expect(describeTrial(run('completed', { summary: '订单已整理' })).label).toBe('试运行已完成，订单已整理')
     expect(describeTrial(run('completed', { summary: '' })).label).toBe('试运行已完成')

@@ -39,7 +39,7 @@ interface EditorState extends NewTaskEntry {
   /** 新建为 null。 */
   task: AutomationTaskView | null
   folder: AutomationFolder | null
-  trial?: AutomationRunView
+  trial?: { key: string; run: AutomationRunView }
   trialError?: string
 }
 
@@ -213,6 +213,8 @@ export function AutomationsPage(props: AutomationsPageProps) {
   useUnsavedText('自动任务', changed)
   /** 收下的那一次试运行，按上面同一件事记着。 */
   const trials = useRef(new Map<string, AutomationRunView>())
+  // 试运行按提交时的内容去重。草稿还可以继续改，重开时按保留下来的那一份找原来的运行。
+  const draftTrials = useRef(new WeakMap<UnfinishedTask, string>())
   const trialNotices = useRef(new Map<string, symbol>())
   // 填写窗口开着时整页被换掉（登录过期去了登录页），跟点关闭一样留着。
   const leave = useRef(keepNewTask)
@@ -220,7 +222,11 @@ export function AutomationsPage(props: AutomationsPageProps) {
   useEffect(() => () => leave.current(), [])
 
   function keepNewTask() {
-    if (editor?.task === null) props.onUnfinishedChange(keepUnfinished(unfinished, editor))
+    if (editor?.task !== null) return
+    const kept = keepUnfinished(unfinished, editor)
+    // 只打开推荐任务时，留下的仍是另一份手写稿，不能把这次试运行交给它。
+    if (kept && kept !== unfinished && editor.trial) draftTrials.current.set(kept, editor.trial.key)
+    props.onUnfinishedChange(kept)
   }
 
   /** 一次只做一件，连点第二下不算。没做成就把原因写给客户。 */
@@ -282,12 +288,14 @@ export function AutomationsPage(props: AutomationsPageProps) {
     return runId ? runs.find((run) => run.runId === runId) : undefined
   }
 
-  function openEditor(next: EditorState) {
-    setEditor({ ...next, trial: trials.current.get(trialKey(next)) })
+  function openEditor(next: EditorState, key = trialKey(next)) {
+    const run = trials.current.get(key)
+    setEditor({ ...next, trial: run && { key, run } })
   }
 
   function openNew() {
-    openEditor(startEditor(null, unfinished ?? createBlankDraft(loaded), unfinished !== null))
+    const key = unfinished ? draftTrials.current.get(unfinished) : undefined
+    openEditor(startEditor(null, unfinished ?? createBlankDraft(loaded), unfinished !== null), key)
   }
 
   function openTask(task: AutomationTaskView) {
@@ -368,7 +376,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
       for (const [key, trial] of trials.current) {
         if (trial.runId === runId) trials.current.set(key, run)
       }
-      setEditor((current) => current?.trial?.runId === runId ? { ...current, trial: run } : current)
+      setEditor((current) => current?.trial?.run.runId === runId ? { ...current, trial: { ...current.trial, run } } : current)
       onNotify({ text: describeStop(run) })
     })
   }
@@ -381,7 +389,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
     if (trial && !isUnderway(trial)) forgetTrial(key)
     void perform(() => actions.tryTask({ clientRequestId: requestIdFor(key), taskId: task?.taskId ?? null, draft }), (run) => {
       // 输入框可以继续写，但关掉再开的另一个窗口不能接走这一次的回话。
-      setEditor((current) => current?.opened === opened ? { ...current, trial: run, trialError: undefined } : current)
+      setEditor((current) => current?.opened === opened ? { ...current, trial: { key, run }, trialError: undefined } : current)
       if (!isUnderway(run)) {
         forgetTrial(key)
         onNotify({ text: describeStop(run) })
@@ -394,7 +402,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
       onNotify({ text: '正在试运行', actionLabel: '取消', actionGroup, onAction: () => stop(run.runId) })
     }, (trialError) => {
       // 改了内容再试被拒时，仍在跑的那一次还得能停。
-      const previous = latestTrial(entry.trial, runs)
+      const previous = latestTrial(entry.trial?.run, runs)
       if (previous && isUnderway(previous)) return
       setEditor((current) => current?.opened === opened ? { ...current, trial: undefined, trialError } : current)
     })
@@ -514,7 +522,8 @@ export function AutomationsPage(props: AutomationsPageProps) {
           onClear={() => { props.onUnfinishedChange(null); setEditor(startEditor(null, createBlankDraft(loaded))) }}
           onRemove={() => { if (editor.task) remove(editor.task) }}
           onTry={() => tryNow(editor)}
-          trial={latestTrial(editor.trial, runs)}
+          trial={latestTrial(editor.trial?.run, runs)}
+          trialChanged={editor.trial !== undefined && editor.trial.key !== trialKey(editor)}
           trialError={editor.trialError}
           onStop={stop}
           onSave={() => save(editor)}

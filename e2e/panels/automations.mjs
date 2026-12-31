@@ -324,6 +324,31 @@ export default function register({ check, open, visit }) {
     assert.match(await page.locator('.automations-run').first().innerText(), /核对发票.*已停止/s)
   })
 
+  check('reopening an edited draft can stop its original trial without sharing it with another draft', async (page) => {
+    await enterFromSidebar(page)
+    const open = page.getByRole('button', { name: '新建任务', exact: true })
+    const dialog = page.getByRole('dialog', { name: '新建任务' })
+    const content = dialog.getByRole('textbox', { name: '任务内容' })
+    const stop = dialog.getByRole('button', { name: '停止', exact: true })
+    await open.click()
+    await content.fill('核对发票')
+    await dialog.getByRole('button', { name: '试运行' }).click()
+    await stop.waitFor()
+    await content.fill('核对本周发票')
+    await page.keyboard.press('Escape')
+
+    await page.locator('.automations-template', { hasText: '每日单词' }).click()
+    await dialog.waitFor()
+    assert.equal(await stop.count(), 0)
+    await page.keyboard.press('Escape')
+    await open.click()
+    assert.equal(await content.inputValue(), '核对本周发票')
+    assert.equal(await stop.count(), 1)
+    await stop.click()
+    await dialog.getByText(/试运行已停止/).waitFor()
+    assert.match(await page.locator('.automations-run').first().innerText(), /核对发票.*已停止/s)
+  })
+
   check('clicking try out again and again runs it once and keeps saying it is running', async (page) => {
     await openPage()
     const runs = page.locator('.automations-run')
@@ -443,6 +468,76 @@ export default function register({ check, open, visit }) {
     assert.equal(await content.inputValue(), '每天检查未发货的订单')
     assert.equal(await dialog.getByText('订单目录').count(), 1)
     assert.equal(await dialog.getByText('下载目录').count(), 0)
+  }))
+
+  check('a repeated trial shows a confirmed send failure and retries on the first click', (shared) => withHost(shared, async (page, entry) => {
+    await page.evaluate(async () => {
+      const { sampleOverview } = await import('/xingmang/panels/fixtures/automations.ts')
+      const api = window.xingmangUi.domains.forSession(1).automations
+      const queued = { ...sampleOverview.runs[1], taskId: null, title: '核对订单', trigger: 'trial', status: 'queued', requestCount: 0, costLabel: null }
+      // 同一编号只返回原记录。发送中先记一次，确认没发出去再扣回去。
+      window.trials = new Map()
+      api.tryTask = async ({ clientRequestId }) => {
+        if (!window.trials.has(clientRequestId)) window.trials.set(clientRequestId, { ...queued, runId: clientRequestId })
+        return { ok: true, data: window.trials.get(clientRequestId) }
+      }
+      api.subscribe = (listener) => {
+        window.reportTrial = (change) => {
+          const [trial] = window.trials.values()
+          window.trials.set(trial.runId, { ...trial, ...change })
+          listener({ type: 'overview-changed', overview: { ...sampleOverview, runs: [...window.trials.values()] } })
+        }
+        return () => {}
+      }
+    })
+    await entry.click()
+    await page.getByRole('button', { name: '新建任务', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '新建任务' })
+    const tryOut = dialog.getByRole('button', { name: '试运行' })
+    const stop = dialog.getByRole('button', { name: '停止', exact: true })
+    await dialog.getByRole('textbox', { name: '任务内容' }).fill('核对订单')
+    await tryOut.click()
+    await stop.waitFor()
+    await page.evaluate(() => window.reportTrial({ status: 'running', requestCount: 1 }))
+    await dialog.getByText('试运行中').waitFor()
+    await tryOut.click()
+    await page.evaluate(() => window.reportTrial({ status: 'failed', failureReason: 'network', requestCount: 0, resume: 'retry' }))
+    await page.locator('.automations-run').getByText('网络中断').waitFor()
+    assert.equal(await page.evaluate(() => window.trials.size), 1)
+    assert.match(await dialog.innerText(), /试运行未完成，网络中断/)
+    assert.equal(await stop.count(), 0)
+    await tryOut.click()
+    await stop.waitFor()
+    assert.equal(await page.evaluate(() => window.trials.size), 2)
+  }))
+
+  check('an empty trial does not send or present the last success as the result of new text', (shared) => withHost(shared, async (page, entry) => {
+    await page.evaluate(async () => {
+      const { sampleOverview } = await import('/xingmang/panels/fixtures/automations.ts')
+      window.trialContents = []
+      window.xingmangUi.domains.forSession(1).automations.tryTask = async ({ draft }) => {
+        window.trialContents.push(draft.content)
+        return { ok: true, data: { ...sampleOverview.runs[1], taskId: null, runId: 'done', trigger: 'trial', summary: '已整理十份订单' } }
+      }
+    })
+    await entry.click()
+    await page.getByRole('button', { name: '新建任务', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '新建任务' })
+    const content = dialog.getByRole('textbox', { name: '任务内容' })
+    const tryOut = dialog.getByRole('button', { name: '试运行' })
+    await content.fill('整理订单')
+    await tryOut.click()
+    await dialog.getByText(/试运行已完成，已整理十份订单/).waitFor()
+    await content.fill('')
+    await tryOut.click()
+    assert.equal(await content.evaluate((field) => field === document.activeElement), true)
+    for (const text of ['', '核对发票']) {
+      if (text) await content.fill(text)
+      for (const result of await dialog.locator('.automations-trial').allInnerTexts()) {
+        if (/已完成|已整理十份订单/.test(result)) assert.match(result, /^上次试运行/)
+      }
+    }
+    assert.deepEqual(await page.evaluate(() => window.trialContents), ['整理订单'])
   }))
 
   check('a reopened new task uses its original folder and shows the result of just its own trial', (shared) => withHost(shared, async (page, entry) => {

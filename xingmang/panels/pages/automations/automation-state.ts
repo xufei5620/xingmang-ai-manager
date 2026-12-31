@@ -176,7 +176,10 @@ export function describeRun(run: AutomationRunView, attention?: AutomationRunVie
 export function latestTrial(accepted: AutomationRunView | undefined, runs: readonly AutomationRunView[]): AutomationRunView | undefined {
   if (!accepted) return undefined
   const listed = runs.find((run) => run.runId === accepted.runId)
-  if (!listed || listed.requestCount < accepted.requestCount) return accepted
+  if (!listed) return accepted
+  // 主进程在发送前先记一次。连点拿到的可能是这个暂记数，确认没发出去才退回零。
+  if (accepted.status === 'running' && accepted.requestCount === 1 && listed.status === 'failed' && listed.requestCount === 0) return listed
+  if (listed.requestCount < accepted.requestCount) return accepted
   if (listed.requestCount === accepted.requestCount && !isUnderway(accepted) && isUnderway(listed)) return accepted
   return listed
 }
