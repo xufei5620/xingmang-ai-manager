@@ -769,7 +769,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     })
   }
 
-  function connectPorts(onlyIfAnotherAccount = false) {
+  function connectPorts(account: ActiveAccount, onlyIfAnotherAccount = false) {
     const run = deps.operations.run
     return {
       onlyIfAnotherAccount,
@@ -781,8 +781,15 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         ? run('models:list-configured', [credential.provider], silent)
         : run('account:list-key-models', [credential.keyId], silent)) as Promise<string[]>,
       ownModels: deps.readWorkBuddyOwnModels,
-      configure: (tool: ExternalClientStatus['tool'], input: object) =>
-        run('config:configure-external-tool', onlyIfAnotherAccount ? [tool, input, true] : [tool, input], silent) as Promise<ExternalClientConfigResult>,
+      async configure(tool: ExternalClientStatus['tool'], input: object) {
+        // 重试只表示再连接一次。等型号清单时如果换了账号，必须回到原来的换号确认。
+        if (tool === 'workbuddy' && workBuddyUnverified && !onlyIfAnotherAccount) {
+          const latest = await deps.inspectExternalClient(tool)
+          if (!account.isCurrent() || !latest?.installed || latest.cachedAt || latest.detectionError || latest.configurationError
+            || latest.usesAnotherAccount) throw new Error(changedSourceMessage)
+        }
+        return run('config:configure-external-tool', onlyIfAnotherAccount ? [tool, input, true] : [tool, input], silent) as Promise<ExternalClientConfigResult>
+      },
     }
   }
 
@@ -808,7 +815,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         // 密钥多半借的是命令行工具那把，等它写好再挑。
         await deps.system.toolSetup?.whenReady(status.tool === 'claudeDesktop' ? 'claude' : 'codex')
         if (!account.isCurrent()) return
-        const outcome = await connectExternalClient(status.tool, connectPorts(), account.isCurrent, true)
+        const outcome = await connectExternalClient(status.tool, connectPorts(account), account.isCurrent, true)
         if (disposed || !account.isCurrent()) return
         deps.runtimeLog.log(outcome === 'unverified' ? 'warn' : 'info', 'config', 'agents.external-connect', '桌面应用自动连接账号', { tool: status.tool, outcome })
         if (outcome === 'connected' || outcome === 'unverified') {
@@ -938,7 +945,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     if (reconnect) {
       const account = guard ?? deps.captureAccount()
       if (!account?.isCurrent()) throw new Error('账号已变化，请重试。')
-      const outcome = await connectExternalClient(target.tool, connectPorts(!!guard), account.isCurrent, false, guard ? previous?.model : undefined)
+      const outcome = await connectExternalClient(target.tool, connectPorts(account, !!guard), account.isCurrent, false, guard ? previous?.model : undefined)
       if (outcome === 'unverified') return { message: workBuddyRetryMessage(), verified: false }
       if (typeof outcome === 'object' && 'kept' in outcome) {
         // 客户平时选的那个名字还是他自己的服务，不说清楚他会以为已经在用星芒账号。

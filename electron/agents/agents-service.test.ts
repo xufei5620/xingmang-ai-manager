@@ -1807,6 +1807,67 @@ describe('agents service', () => {
         : [expect.objectContaining({ id: 'gpt-5.4' })])
     })
 
+    it('stops a WorkBuddy retry if another account takes over during model selection', async () => {
+      let saved = false
+      let another = false
+      const write = vi.fn(() => {
+        saved = true
+        return { connectionVerified: false, connection: null }
+      })
+      const app = createFixture({
+        'external-clients:scan': () => [{
+          tool: 'workbuddy', installed: true, model: 'model-a', configured: saved && !another, usesAnotherAccount: another,
+          configurationSource: another ? 'other' : saved ? 'xingmang' : 'missing',
+        }],
+        'models:list-configured': () => {
+          if (saved) another = true
+          return ['model-a']
+        },
+        'config:configure-external-tool': write,
+      })
+      onTestFinished(() => app.service.dispose())
+      await app.ready()
+      const connect = () => app.service.setSource({ toolId: 'workbuddy', source: 'account' })
+      await connect()
+      await vi.waitFor(() => expect(app.notices()[0]).toContain('已保存'))
+      await connect()
+      await vi.waitFor(() => expect(app.notices()).toHaveLength(2))
+      expect(another).toBe(true)
+      expect(write).toHaveBeenCalledOnce()
+      expect(app.notices()[1]).toContain('账号来源已变化')
+      const state = await app.service.getSnapshot()
+      expect(state.ok && state.data.tools.find(({ id }) => id === 'workbuddy')).toMatchObject({ usesAnotherAccount: true })
+    })
+
+    it.each([false, true])('ignores a late WorkBuddy check after a user change (automatic: %s)', async automatic => {
+      const answer = deferred<{ connectionVerified: false }>()
+      const write = vi.fn(() => answer.promise)
+      let switched = false
+      const app = createFixture({
+        'external-clients:scan': () => [{
+          tool: 'workbuddy', installed: true, pristine: automatic && !switched, configured: switched,
+          configurationSource: switched ? 'xingmang' : 'missing',
+        }],
+        'models:list-configured': () => ['model-a'],
+        'config:configure-external-tool': write,
+      })
+      onTestFinished(() => app.service.dispose())
+      await app.ready()
+      if (!automatic) await app.service.setSource({ toolId: 'workbuddy', source: 'account' })
+      await vi.waitFor(() => expect(write).toHaveBeenCalledOnce())
+      switched = true
+      app.switchUser()
+      app.service.accountSettled()
+      answer.resolve({ connectionVerified: false })
+      await vi.waitFor(async () => {
+        const state = await app.service.getSnapshot()
+        expect(state.ok && state.data.tools.find(({ id }) => id === 'workbuddy')).toMatchObject({ source: 'account' })
+      })
+      expect(app.notices()).toEqual([])
+      expect(await app.service.setSource({ toolId: 'workbuddy', source: 'account' })).toMatchObject({ ok: true, data: { noChange: true } })
+      expect(write).toHaveBeenCalledOnce()
+    })
+
     it.each(['workbuddy', 'claude-desktop'] as const)('reconnects %s with the current account and its existing model before opening', async toolId => {
       const tool = toolId === 'workbuddy' ? 'workbuddy' : 'claudeDesktop'
       const model = tool === 'workbuddy' ? 'gpt-6' : 'claude-opus-5'
