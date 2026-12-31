@@ -370,23 +370,35 @@ describe('diagnostics domain', () => {
     expect(JSON.stringify(fixture.events)).not.toMatch(/sample|private|hidden|127\.0\.0\.1|localhost/)
   })
 
-  it('keeps proxy cleanup single-flight and discards a late confirmation after switching accounts', async () => {
+  it.each([
+    ['xm', true], ['xm', false], ['api', true], ['api', false],
+  ] as const)('keeps proxy cleanup single-flight and only silences a decline after expiry on %s (agreed: %s)', async (siteId, agreed) => {
     let resolve!: (agreed: boolean) => void
     const confirm = vi.fn(() => new Promise<boolean>((done) => { resolve = done }))
+    const clear = vi.fn(() => ({ cleared: ['HTTP_PROXY' as const], machineRemaining: false }))
+    const previous = { siteId, userId: 7, sessionRevision: 1 }
     const fixture = createFixture({
-      confirm, runCheck: async () => report([proxy]),
+      packageSite: siteId, confirm, runCheck: vi.fn(async () => report([proxy])),
       clearStaleProxy: async (ask) => await ask('HTTP_PROXY = localhost:7890')
-        ? { cleared: ['HTTP_PROXY'], machineRemaining: false }
+        ? clear()
         : { cleared: [], machineRemaining: false, canceled: true },
-    })
+    }, previous)
     await fixture.check()
-    await fixture.service.fixIssue({ issueId: 'proxy' })
+    const started = await fixture.service.fixIssue({ issueId: 'proxy' })
+    if (!started.ok) throw new Error('repair did not start')
     expect(await fixture.service.fixIssue({ issueId: 'proxy' })).toMatchObject({ ok: false, error: { code: 'BUSY' } })
     expect(confirm).toHaveBeenCalledOnce()
-    fixture.runtime.accountChanged?.({ lease: null, previous: null, userChanged: true })
-    resolve(true)
-    expect(await fixture.settled()).toMatchObject({ ok: false, canceled: true })
+    fixture.account.lease = null
+    fixture.runtime.accountChanged?.({ lease: null, previous, userChanged: true })
+    resolve(agreed)
+    expect(await fixture.settled()).toEqual({
+      type: 'action-settled', actionId: started.data.actionId, ok: false,
+      ...(agreed ? { customerMessage: '登录状态已变化，请重新检测确认' } : { canceled: true }),
+    })
+    expect(clear).not.toHaveBeenCalled()
+    expect(fixture.support.runCheck).toHaveBeenCalledOnce()
     expect(await fixture.state()).toMatchObject({ issues: [], fixed: [] })
+    expect(await fixture.service.startCheck()).toMatchObject({ ok: true })
   })
 
   it('does not claim to have cleared a setting that was already gone', async () => {

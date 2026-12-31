@@ -263,15 +263,19 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
     }
     const owner = person
     if (kind === 'clear-user-proxy') {
-      return support.clearStaleProxy(async (entries) => {
+      // 底层把所有未放行的清理都记作取消。只有客户自己取消才静默，登录变化由 fixIssue 提醒重新检测。
+      let declined = false
+      const { cleared, machineRemaining } = await support.clearStaleProxy(async (entries) => {
         if (disposed || person !== owner) return false
         const agreed = await support.confirm(
           '是否清除以下失效的代理设置？',
           `只清除当前 Windows 用户的以下设置，清除后不能撤销。若还要使用代理，请取消并打开代理软件。\n\n${entries}`,
           '清除',
         )
+        declined = !agreed
         return agreed && !disposed && person === owner
       })
+      return declined ? { canceled: true } : { cleared, machineRemaining }
     }
     // 删掉就找不回来，“全部修复”里也单独再问一次。
     if (kind === 'clear-user-overrides' && !await support.confirm(
