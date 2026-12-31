@@ -2127,6 +2127,8 @@ jobs:
                 404) echo "${label}线上还没有 $manifest，这次不用备份" ;;
                 *) echo "::error::读取${label}线上 $manifest 失败（HTTP $code），没能备份，已停在覆盖清单之前"; exit 1 ;;
               esac
+              # 0.2.28 的 Linux 常规备份不写存档编号。inspect-rollback-legacy 按两份旧版原件
+              # 一起核对，不得拿它们代替单独批准的回退归档。
               if [ "$PACKAGE_VERSION" = 0.2.28 ] && [[ "$manifest" != latest-linux* ]]; then
                 bash scripts/put-rollback-object.sh "$dir/$manifest" "$prefix/manifests/$PACKAGE_VERSION/$manifest" text/yaml
               else

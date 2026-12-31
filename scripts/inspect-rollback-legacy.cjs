@@ -112,12 +112,16 @@ async function inspectLegacy(io) {
     const backupKey = site + '/' + relative
     const backup = read(backupKey)
     if (!backup?.body.equals(root.body)) throw new InspectionError(backupKey + ' 缺失或与 ' + key + ' 内容不一致')
-    if (version === '0.2.27') record(site, relative, backup, platform, version)
-    // 0.2.28 的备份只由另行批准的 ROLLBACK_ARCHIVES 证明，不作为旧版原件登记。
+    // 常规作业给 0.2.28 Linux 留的是普通副本。只认确实没写编号的副本，
+    // 不能用旧版依据替代编号损坏的归档，也不能把桌面归档算进来。
+    const linuxCopy = site === 'xm' && version === '0.2.28' && backup.id === undefined
+      && LINUX.some(([file]) => file === name)
+    if (version === '0.2.27' || linuxCopy) record(site, relative, backup, platform, version)
     else if (typeof backup.id !== 'string' || !/^[\w-]{1,128}$/.test(backup.id)) {
       throw new InspectionError(backupKey + ' 缺少存档对象编号')
     }
     await checkFeed(backupKey, backup)
+    return { version, linuxCopy }
   }
 
   for (const site of ['xm', 'api']) {
@@ -135,9 +139,17 @@ async function inspectLegacy(io) {
   }
   const linux = LINUX.map(([name, platform]) => [name, platform, read('xm/' + name)])
   const hasLinux = linux.some(([, , root]) => root)
+  let linuxBackup
   for (const [name, platform, root] of linux) {
-    if (hasLinux) await checkRoot('xm', name, platform, root)
-    else await checkFeed('xm/' + name, null)
+    if (!hasLinux) {
+      await checkFeed('xm/' + name, null)
+      continue
+    }
+    const backup = await checkRoot('xm', name, platform, root)
+    if (linuxBackup && !isDeepStrictEqual(linuxBackup, backup)) {
+      throw new InspectionError('xm/latest-linux.yml 与 xm/latest-linux-arm64.yml 的版本或备份类型不一致')
+    }
+    linuxBackup = backup
   }
 
   // 不占用发布作业的并发组。读公开地址期间源站有任何变动，整份结果都作废。
@@ -158,6 +170,7 @@ async function inspectLegacy(io) {
     '```json', line, '```', '',
     '| 站点 | 平台 | 版本或状态更新时间 | 存储路径 | SHA-256 |',
     '| --- | --- | --- | --- | --- |', ...rows, '',
+    ...(linuxBackup?.linuxCopy ? ['Linux 0.2.28 两份常规备份请按原件逐份核准。它们不能替代 `ROLLBACK_ARCHIVES` 里的回退归档。', ''] : []),
     ...(hasLinux ? [] : ['星芒站两个 Linux 架构的源站和公开地址都没有清单。', '']),
   ].join('\n')
 }

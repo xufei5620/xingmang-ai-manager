@@ -1003,6 +1003,79 @@ const officialMac = 'xm/developer-id/latest-mac.yml'
 const officialBackup = 'xm/developer-id/manifests/0.2.28/latest-mac.yml'
 const macIdentity = 'A'.repeat(40)
 
+// 0.2.28 的常规作业只给桌面归档写入编号。Linux 备份有自己的一份对象信息。
+const linuxCopies = ['latest-linux.yml', 'latest-linux-arm64.yml']
+
+function linuxInspectionFixture() {
+  const objects = new Map()
+  const lastModified = '2026-12-21T00:00:00.000Z'
+  function put(key, body, extra) {
+    objects.set(key, { body, etag: '"' + digest(key) + '"', lastModified, ...extra })
+  }
+  for (const site of ['xm', 'api']) {
+    put(site + '/service-status.json', Buffer.from(JSON.stringify({ updatedAt: lastModified, badVersions: [] })))
+    const names = ['latest.yml', 'latest-mac.yml', ...(site === 'xm' ? linuxCopies : [])]
+    for (const name of names) {
+      const body = Buffer.from(manifestFixture('0.2.28', name, site))
+      put(site + '/' + name, body)
+      put(site + '/manifests/0.2.28/' + name, body, linuxCopies.includes(name)
+        ? { versionId: 'copy-' + name } : { id: 'archive-' + objects.size })
+    }
+  }
+  const { inspectLegacy } = require('./inspect-rollback-legacy.cjs')
+  const feeds = []
+  const inspect = () => inspectLegacy({
+    read: key => objects.get(key) ?? null,
+    verifyManifest() {},
+    verifyStatus() {},
+    verifyFeed(key, body) {
+      assert.deepEqual(body, objects.get(key).body)
+      feeds.push(key)
+    },
+  })
+  return { objects, feeds, inspect }
+}
+
+test('hands off both regular Linux 0.2.28 copies with their own evidence, separate from recovery archives', async () => {
+  const { objects, feeds, inspect } = linuxInspectionFixture()
+  const summary = await inspect()
+  const approvals = JSON.parse(summary.match(/^```json\n(.+)\n```$/m)[1])
+  for (const name of linuxCopies) {
+    const key = 'xm/manifests/0.2.28/' + name
+    const { body, etag, lastModified, versionId } = objects.get(key)
+    assert.deepEqual(approvals['xingmang-manager/manifests/0.2.28/' + name], { etag, lastModified, versionId, sha256: digest(body) })
+    assert.equal(approvals['xingmang-manager/' + name].etag, objects.get('xm/' + name).etag)
+    assert.ok(feeds.includes(key))
+  }
+  assert.equal(approvals['xingmang-manager/manifests/0.2.28/latest.yml'], undefined)
+  assert.match(summary, /Linux .*常规备份.*ROLLBACK_ARCHIVES/)
+})
+
+test('rejects the entire Linux 0.2.28 handoff if either regular copy lacks independent proof', async () => {
+  for (const name of linuxCopies) {
+    const key = 'xm/manifests/0.2.28/' + name
+    for (const change of [{ etag: '' }, { lastModified: '' }, { versionId: '' }, { id: '' }, { body: Buffer.from('different') }]) {
+      const { objects, inspect } = linuxInspectionFixture()
+      Object.assign(objects.get(key), change)
+      await assert.rejects(inspect, error => error.message.includes(key))
+    }
+    const { objects, inspect } = linuxInspectionFixture()
+    objects.delete(key)
+    await assert.rejects(inspect, error => error.message.includes(key))
+  }
+})
+
+test('keeps identified Linux 0.2.28 archives paired and never substitutes desktop evidence', async () => {
+  const { objects, inspect } = linuxInspectionFixture()
+  const [x64, arm64] = linuxCopies.map(name => objects.get('xm/manifests/0.2.28/' + name))
+  x64.id = 'archive-x64'
+  await assert.rejects(inspect, /latest-linux/)
+  arm64.id = 'archive-arm64'
+  assert.doesNotMatch(await inspect(), /manifests\/0\.2\.28\/latest-linux/)
+  delete objects.get('xm/manifests/0.2.28/latest.yml').id
+  await assert.rejects(inspect, /latest\.yml.*存档对象编号/)
+})
+
 function officialManifest(version, identity = macIdentity) {
   return manifestFixture(version, 'latest-mac.yml', 'xm', undefined, identity)
 }
