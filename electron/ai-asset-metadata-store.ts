@@ -270,6 +270,12 @@ function canSetAside(value: unknown, bytes: Buffer, userId: number, shard?: numb
     const text = bytes.toString('utf8')
     for (const entry of text.matchAll(/"(version|userId|shard)"\s*:\s*([^,}\s]*)/g)) {
       if (entry[1] in header) return false
+      // A write cut off just after the colon has no shard number. Number('')
+      // would invent shard zero and veto recovery for every other shard.
+      if (entry[2] === '') {
+        if (entry[1] !== 'shard' || shard === undefined || entry.index + entry[0].length !== text.length) return false
+        break
+      }
       header[entry[1]] = Number(entry[2])
     }
     value = header

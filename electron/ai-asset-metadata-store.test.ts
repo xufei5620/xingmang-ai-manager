@@ -99,6 +99,27 @@ describe('AiAssetMetadataStore', () => {
     expect(next.records[other].deletedAt).toBeDefined()
   })
 
+  it.each([
+    '{"version":5,"userId":7,"shard":',
+    '{"version":5,"userId":7,"shard": \r\n',
+  ])('offers recovery for a nonzero shard cut off before its number and waits for confirmation: %j', async (content) => {
+    const { root, store } = fixture()
+    expect(aiAssetMetadataShardOf(assetId)).not.toBe(0)
+    await store.rename(7, assetId, '原名')
+    const file = shardPathOf(root, 7, assetId)
+    fs.writeFileSync(file, content)
+    const listing = await store.getForLibrary(7, true)
+    expect(listing.unavailable?.(assetId)).toBe(true)
+    expect(listing.recoveryId).toBeDefined()
+    expect(fs.readFileSync(file, 'utf8')).toBe(content)
+    expect(fs.readdirSync(path.dirname(file))).toEqual([path.basename(file)])
+
+    await expect(store.recoverMetadata(7, listing.recoveryId!, () => true)).resolves.toBe(true)
+    const backup = fs.readdirSync(path.dirname(file)).find((name) => name.endsWith('.bak'))
+    expect(fs.readFileSync(path.join(path.dirname(file), backup!), 'utf8')).toBe(content)
+    expect((await store.getForLibrary(7, true)).unavailable).toBeUndefined()
+  })
+
   it('only offers to start over for confirmed damage, not a busy, future, oversized or foreign file', async () => {
     const { root } = fixture()
     const store = new AiAssetMetadataStore({ outputRoot: root, maximumShardBytes: 256 })
@@ -111,6 +132,10 @@ describe('AiAssetMetadataStore', () => {
     for (const content of [
       ' '.repeat(257),
       '{"version":6,"userId":7,"items":[',
+      '{"version":6,"userId":7,"shard":',
+      '{"version":5,"userId":8,"shard":',
+      '{"version":5,"userId":7,"shard":0',
+      `{"version":5,"userId":7,"shard":${shard},"shard":`,
       JSON.stringify({ version: 6, userId: 7, shard, items: [] }),
       JSON.stringify({ version: 5, userId: 8, shard, items: [] }),
       JSON.stringify({ version: 5, userId: 7, shard: (shard + 1) % 16, items: [] }),
