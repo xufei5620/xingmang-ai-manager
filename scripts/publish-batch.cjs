@@ -128,24 +128,39 @@ function bucketKey(key) {
   return key.replace(/^xm\//, 'xingmang-manager/').replace(/^api\//, 'xingmang-manager-api/')
 }
 
-// Only the protected prior record may authorize an already shipped platform.
-// On the second pass the immutable plan itself supplies that decision.
-function carryPlatform({ env, io }, approved, record, slot, relative, current, entry) {
-  const prior = approved ?? JSON.parse(env.ROLLBACK_RECORD || '{}')
-  const root = prior.roots?.[slot]
-  const previous = relative === OFFICIAL ? root?.developerId : root
-  const batch = previous?.carriedFrom ?? prior.releaseBatchId
-  const original = publishedRoot(previous)
-  const key = 'xm/' + relative
-  check(/^desktop-[1-9]\d{0,24}-[1-9]\d{0,9}$/.test(batch) && batch !== record.releaseBatchId
-    && prior.commit === record.commit && prior.badVersion === record.badVersion && prior.target === TARGET
-    && isDeepStrictEqual(previous?.archive, entry.archive) && original?.id === current.id
-    && original.sha256 === entry.before.sha256 && current.id === batch + '-' + sha256(key).slice(0, 32)
-    && YAML.parse(current.body.toString('utf8'), { maxAliasCount: 0 }).releaseBatchId === batch,
-    key + ' 缺少同一提交、同一版本的获批发布记录')
-  checkManifest(io, 'xm', relative, current.body, record.badVersion)
-  entry.carriedFrom = batch
+function objectId(batch, key) {
+  return batch + '-' + sha256(key).slice(0, 32)
+}
+
+// A newer version may change commits. A split release of the same version may not.
+function previousRelease(env, record) {
+  if (!env.ROLLBACK_RECORD) return null
+  const prior = JSON.parse(env.ROLLBACK_RECORD)
+  check(/^(desktop|linux)-[1-9]\d{0,24}-[1-9]\d{0,9}$/.test(prior?.releaseBatchId)
+    && prior.releaseBatchId !== record.releaseBatchId && prior.target === TARGET
+    && /^[a-f0-9]{40}$/.test(prior.commit)
+    && requirePlainVersion(prior.badVersion, '上一批版本') === prior.badVersion
+    && compareReleaseVersions(prior.badVersion, '1.0.0') >= 0
+    && (compareReleaseVersions(prior.badVersion, record.badVersion) < 0
+      || prior.badVersion === record.badVersion && prior.commit === record.commit),
+    '上一批核准记录的批号、版本或提交不符')
   return prior
+}
+
+// Desktop and Linux are frozen separately. An out-of-batch root is attested
+// by its exact "before" snapshot, never by a write attributed to that batch.
+function checkPreviousRoot(prior, previous, key, current, before) {
+  const linux = key.startsWith('xm/latest-linux')
+  const outside = prior?.releaseBatchId.startsWith('linux-') !== linux
+  const expected = outside ? previous?.before : publishedRoot(previous)
+  const batch = current && YAML.parse(current.body.toString('utf8'), { maxAliasCount: 0 }).releaseBatchId
+  check(prior && expected && current && expected.id === before.id && expected.sha256 === before.sha256
+    && before.id === objectId(batch, key) && /^(desktop|linux)-[1-9]\d{0,24}-[1-9]\d{0,9}$/.test(batch)
+    && batch.startsWith('linux-') === linux
+    && (outside ? expected.version === before.version
+      : batch === (previous.carriedFrom ?? prior.releaseBatchId) && prior.badVersion === before.version),
+    key + ' 与上一批核准记录不符')
+  return batch
 }
 
 async function plan(args, approved) {
@@ -160,7 +175,7 @@ async function plan(args, approved) {
   // Freeze must account for every approved key, including objects that no
   // longer look classic. Publish checks the resulting references in the plan.
   const pendingLegacy = new Map(approved ? [] : Object.entries(JSON.parse(env.ROLLBACK_LEGACY || '{}')))
-  let carriedBatch
+  const prior = approved ? null : previousRelease(env, record)
   function original(object, key) {
     if (object.id !== undefined) return identity(object, key)
     const { id, sha256, evidence } = classicReference(key, object)
@@ -185,7 +200,7 @@ async function plan(args, approved) {
   }
   function change(key, body) {
     // 两条 Mac 线路文件名相同，身份还须绑定完整相对路径。
-    return { key, body, id: releaseBatchId + '-' + sha256(key).slice(0, 32) }
+    return { key, body, id: objectId(releaseBatchId, key) }
   }
 
   for (const [slot, relative] of ROOTS) {
@@ -209,11 +224,27 @@ async function plan(args, approved) {
     }
     const before = current && { ...original(current, key), version: old.version }
     const entry = { before }
+    const root = (approved ?? prior)?.roots?.[slot]
+    const previous = official ? root?.developerId : root
+    let priorBatch
+    if (!approved && site === 'xm' && (publishedRoot(previous)
+      || old && compareReleaseVersions(old.version, '1.0.0') >= 0)) {
+      priorBatch = checkPreviousRoot(prior, previous, key, current, before)
+      checkManifest(io, site, relative, current.body, old.version)
+      pendingLegacy.delete(bucketKey(key))
+    }
+    const copy = backupKey(site, relative, '0.2.27')
     if (classic && old.version === '0.2.27') {
-      const copy = backupKey(site, relative, old.version)
       const saved = capture(copy)
       check(saved?.body.equals(current.body), copy + ' 与经典版原件不同')
       entry.classicBackup = original(saved, copy)
+    } else if (previous?.classicBackup || pendingLegacy.has(bucketKey(copy))) {
+      // Replacing a root never replaces its independently approved classic copy.
+      const saved = capture(copy)
+      check(saved, copy + ' 缺少核准记录中的经典版备份')
+      entry.classicBackup = original(saved, copy)
+      check(!previous?.classicBackup || isDeepStrictEqual(previous.classicBackup, entry.classicBackup),
+        copy + ' 与先发批次核准记录不符')
     }
     if (official) record.roots[slot].developerId = entry
     else record.roots[slot] = entry
@@ -224,9 +255,7 @@ async function plan(args, approved) {
     const archive = backupKey(site, relative, TARGET)
     const backup = capture(archive)
     entry.archive = identity(backup, archive)
-    const prior = approved?.roots[slot]
-    const expected = approved ? (official ? prior.developerId : prior).archive
-      : proofs[bucketKey(archive)]
+    const expected = approved ? previous.archive : proofs[bucketKey(archive)]
     check(isDeepStrictEqual(entry.archive, expected), key + ' 的回退归档未获核准或已改变')
     const target = checkManifest(io, site, relative, backup.body, TARGET)
     if (old?.version === TARGET) check(current.body.equals(backup.body), key + ' 与已冻结的回退档案不同')
@@ -234,17 +263,10 @@ async function plan(args, approved) {
 
     if (!file) {
       if (site === 'xm' && old?.version === version) {
-        carriedBatch = carryPlatform(args, approved, record, slot, relative, current, entry)
-        // The approved first batch supersedes its live root, never the old backup.
-        pendingLegacy.delete(bucketKey(key))
-        const copy = backupKey(site, relative, '0.2.27')
-        const previousCopy = carriedBatch.roots[slot].classicBackup
-        if (!official && (previousCopy || pendingLegacy.has(bucketKey(copy)))) {
-          const saved = capture(copy)
-          check(saved, copy + ' 缺少核准记录中的经典版备份')
-          entry.classicBackup = original(saved, copy)
-          check(!previousCopy || isDeepStrictEqual(previousCopy, entry.classicBackup), copy + ' 与先发批次核准记录不符')
-        }
+        entry.carriedFrom = approved ? previous.carriedFrom : priorBatch
+        check(entry.carriedFrom && isDeepStrictEqual(previous.archive, entry.archive)
+          && (approved || prior.badVersion === version && prior.commit === record.commit),
+          key + ' 缺少同一提交、同一版本的获批发布记录')
         continue
       }
       // 整批预检包括没有出包的站点。原件和归档照常冻结，不给未发布的根编造写入记录。
@@ -269,7 +291,7 @@ async function plan(args, approved) {
     // 回退端无法区分尚未创建和已发布后丢失，必须拒绝恢复其他已切的根。
     if (official && !current) changes.unshift(item)
     else changes.push(item)
-    if (entry.classicBackup) {
+    if (classic && old.version === '0.2.27') {
       await io.verifyFeed(backupKey(site, relative, old.version), current.body)
     } else if (old && old.version !== TARGET && old.version !== version) {
       backups.push(change(backupKey(site, relative, requirePlainVersion(old.version, '线上版本')), current.body))
@@ -286,10 +308,14 @@ async function plan(args, approved) {
     record.previousStatus = statusRecord(previous, 'xm', io, original(previous, statusKey))
   } else {
     record.previousStatus = previous && { sha256: sha256(previous.body), id: previous.id ?? null }
-    const carried = carriedBatch?.statuses?.xm
-    if (previous?.id && previous.id === carried?.id && record.previousStatus.sha256 === carried.sha256) {
-      pendingLegacy.delete(bucketKey(statusKey))
-    }
+  }
+  if (prior) {
+    const previousApproval = prior.statuses?.xm
+    check(previous?.id === objectId(prior.releaseBatchId, statusKey)
+      && JSON.parse(previous.body).releaseBatchId === prior.releaseBatchId
+      && isDeepStrictEqual(statusRecord(previous, 'xm', io), previousApproval),
+      '星芒站状态与上一批核准记录不符')
+    pendingLegacy.delete(bucketKey(statusKey))
   }
   const status = change(statusKey, local(path.join(env.RUNNER_TEMP, 'rollout-status.json'), 16384))
   check(JSON.parse(status.body).releaseBatchId === releaseBatchId, '状态文件不属于本批')
