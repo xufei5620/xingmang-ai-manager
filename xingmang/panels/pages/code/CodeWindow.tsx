@@ -4,7 +4,7 @@ import { IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import { ProviderLogo } from '../../ui/ProviderLogo'
 import { ConversationMark } from './CodeColumn'
-import { findTool } from './code-view'
+import { findTool, isActiveConversation } from './code-view'
 import { ViewSwitch } from './NewWindowMenu'
 import { ToolMark } from './ToolMark'
 import type { CodeCapabilities, CodeConversation, CodeTool, CodeWindowView } from './types'
@@ -86,7 +86,7 @@ export function CodeWindow(props: CodeWindowProps) {
           {props.onHandOff && <IconButton icon="forward" iconSize={17} label="转交其他 AI" onClick={props.onHandOff} />}
           {props.onMakeMain && <IconButton icon="arrow-left-right" iconSize={15} label="切换为主窗口" onClick={props.onMakeMain} />}
           {props.maximizable && <IconButton icon={maximized ? 'minimize-2' : 'maximize-2'} iconSize={15} label={maximized ? '还原' : '最大化'} onClick={props.onToggleMaximized} />}
-          <IconButton icon="x" iconSize={16} label="关闭窗口" onClick={props.onClose} />
+          <IconButton icon="x" iconSize={16} label={isActiveConversation(conversation) ? '关闭窗口，仅收起，不停止任务' : '关闭窗口'} onClick={props.onClose} />
         </span>
       </header>
       {tasks.length > 0 && <TaskStrip tasks={tasks} tools={tools} wide={Number(props.style.width) > 800} onOpen={props.onOpenConversation} />}

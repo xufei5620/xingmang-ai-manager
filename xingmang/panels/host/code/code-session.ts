@@ -10,11 +10,31 @@ import type { ChatSession } from '../chat/chat-session'
 import { createObservable, type Observable } from '../observable'
 import { createOpenActions } from '../open-actions'
 import { findAgentToolId } from '../pages/agents-view'
-import { toChangesState, toCodeProject, toLayout, toWorkspace } from './code-data'
+import { codeActivityOf, toChangesState, toCodeProject, toLayout, toWorkspace } from './code-data'
 import { canResendBlocked, decideTakeUp } from './take-up'
 
 export type CodingApi = UiDomainApi<CodeWorkbenchDomainService>
 type Installer = Pick<UiDomainApi<AgentsDomainService>, 'getSnapshot' | 'install' | 'subscribe'>
+
+/** 离开编程页后只跟着工作区事件更新入口数字，不保留页面、对话内容或项目路径。 */
+export function watchCodeActivity(api: CodingApi, change: (activity: ReturnType<typeof codeActivityOf>) => void): () => void {
+  let live = true
+  let received = false
+  function accept(snapshot: CodeWorkbenchSnapshot) {
+    if (!live) return
+    received = true
+    change(codeActivityOf(snapshot))
+  }
+  const unsubscribe = api.subscribe(({ snapshot }) => accept(snapshot))
+  // 先订阅再取一次。期间来的事件比首读新，首读失败也不影响后续更新。
+  void api.getWorkspace().then((result) => {
+    if (result.ok && !received) accept(result.data)
+  }, () => undefined)
+  return () => {
+    live = false
+    unsubscribe()
+  }
+}
 
 export type OpenedConversation =
   | { readonly status: 'opening' }

@@ -67,7 +67,10 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
   const balance = formatBalance(account.balance)
   const balanceLow = account.balance !== null && account.balanceLow
   const countOf = (id: SidebarAppId) => props.counts?.[id] ?? 0
-  const describeEntry = ({ id, label }: SidebarEntry | SidebarApp) => countOf(id) > 0 ? `${label}，${countOf(id)} 项待处理` : label
+  const describeEntry = ({ id, label }: SidebarEntry | SidebarApp) => {
+    if (id === 'coding' && props.codingActivity) return `${label}，${props.codingActivity.label}`
+    return countOf(id) > 0 ? `${label}，${countOf(id)} 项待处理` : label
+  }
   const needsRecharge = balanceLow || (account.balance !== null && account.neverRecharged)
   return (
     <aside className={classNames('xm-sidebar', collapsed && 'collapsed')} {...tooltip.handlers}>
@@ -106,10 +109,22 @@ export function Sidebar(props: SidebarProps & SidebarRefs) {
                   className="xm-nav-item app"
                   aria-current={app.id === activeId ? 'page' : undefined}
                   aria-label={describeEntry(app)}
-                  data-tip={app.label}
+                  data-tip={app.id === 'coding' ? describeEntry(app) : app.label}
+                  title={!collapsed && app.id === 'coding' ? props.codingActivity?.label : undefined}
                   onClick={() => props.onNavigate(app.id)}
                 >
-                  <AppTile icon={app.icon} background={app.background} color={app.color} size={30} /><span className="xm-nav-label">{app.label}</span>{countOf(app.id) > 0 && <CountBadge count={countOf(app.id)} />}
+                  <AppTile icon={app.icon} background={app.background} color={app.color} size={30} />
+                  <span className="xm-nav-label">
+                    {app.label}
+                    {app.id === 'coding' && !collapsed && props.codingActivity && <small className="xm-coding-activity">{props.codingActivity.label}</small>}
+                  </span>
+                  {app.id === 'coding' && collapsed && props.codingActivity && (
+                    <>
+                      {props.codingActivity.running > 0 && <span className="xm-coding-running">{props.codingActivity.running}</span>}
+                      {props.codingActivity.waiting > 0 && <span className="xm-coding-waiting">{props.codingActivity.waiting}</span>}
+                    </>
+                  )}
+                  {countOf(app.id) > 0 && <CountBadge count={countOf(app.id)} />}
                 </button>
               ))}
             </nav>

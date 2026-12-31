@@ -10,7 +10,7 @@ import { firstVisit, goToPage, markPageFailed, type PageVisit } from '../app/pag
 import { SearchDialog } from '../app/SearchDialog'
 import { SignedOutShell } from '../app/SignedOutShell'
 import { settingsSections, type SettingsSectionId } from '../app/settings'
-import type { SidebarEntry, SidebarNotice, ThemeChoice } from '../app/types'
+import type { SidebarEntry, SidebarNotice, SidebarProps, ThemeChoice } from '../app/types'
 import type { WindowActions } from '../app/WindowControls'
 import type { AccountSessionSnapshot, ChatProjectSummary } from '../../core/index'
 import type { PendingSupportDraft } from '../../core/close-window-contract'
@@ -44,6 +44,7 @@ import { HostHistory } from './chat/HostHistory'
 import { HostHome } from './chat/HostHome'
 import { describeMissingProvider } from './chat/provider-options'
 import { useUnfinishedConversation } from './chat/unfinished-conversation'
+import { watchCodeActivity, type CodingApi } from './code/code-session'
 import { fitToDraft } from './composer-draft'
 import { HostPendingMessage } from './first-run/HostPendingMessage'
 import { hasWaitingMessage } from './first-run/pending-control'
@@ -151,6 +152,18 @@ function pageNoticeBlocked(): boolean {
 
 function readEmptyChat() {
   return emptyChatState
+}
+
+function useCodeActivity(service: CodingApi | undefined, owner: string | null) {
+  const [known, setKnown] = useState<{ service: CodingApi; owner: string | null; activity: SidebarProps['codingActivity'] }>()
+  useEffect(() => {
+    if (!service) return
+    return watchCodeActivity(service, (activity) => {
+      setKnown((last) => last?.service === service && last.owner === owner && last.activity?.label === activity?.label
+        ? last : { service, owner, activity })
+    })
+  }, [service, owner])
+  return known && known.service === service && known.owner === owner ? known.activity : undefined
 }
 
 function readNarrow(): boolean {
@@ -280,6 +293,7 @@ export function HostApp(props: HostAppProps) {
 
   const { imageUrl: avatarUrl } = useAvatar(domains && hostState.authenticated && readyDomains.includes('avatars') ? domains.avatars : null)
   const automationCount = useAutomationCount(domains && hostState.authenticated && readyDomains.includes('automations') ? domains.automations : null, owner)
+  const codingActivity = useCodeActivity(hostState.authenticated && workingFeatures.has('coding') ? domains?.coding : undefined, owner)
   const messages = useMessages(domains && hostState.authenticated && workingFeatures.has('messages') ? domains.messages : null, owner)
   const messagesApi = domains && hostState.authenticated && readyDomains.includes('messages') ? domains.messages : null
   const requestScale = useDisplayPreferences(domains && readyDomains.includes('settings') ? domains.settings : null, notify)
@@ -1122,6 +1136,7 @@ export function HostApp(props: HostAppProps) {
         apps: (appCenterReady ? pinnedApps : sidebarApps).map(describeEntry),
         openFeatures,
         counts: { ...countWaiting(messages.snapshot), automations: automationCount },
+        codingActivity,
         account,
         activeId: trail.current === 'teamwork' && conversationId === null ? 'apps' : trail.current === 'conversation' || trail.current === 'teamwork' ? 'history' : trail.current,
         notice,

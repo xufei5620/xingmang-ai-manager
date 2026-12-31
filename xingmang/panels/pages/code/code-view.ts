@@ -20,6 +20,11 @@ export function isUnfinished({ state }: Pick<CodeConversation, 'state'>): boolea
   return state !== 'done' && state !== 'idle'
 }
 
+/** 中断过的也会在打开项目时摆出来，但它没有还在跑的任务。 */
+export function isActiveConversation({ state }: Pick<CodeConversation, 'state'>): boolean {
+  return state === 'running' || state === 'approval' || state === 'answer'
+}
+
 /** 里面还有事没完的项目不能从列表里拿掉。等客户处理的先说。 */
 export function describeProjectActivity({ conversations }: Pick<CodeProject, 'conversations'>): string | undefined {
   if (conversations.some((conversation) => markOf(conversation) === 'waiting')) return '待处理'

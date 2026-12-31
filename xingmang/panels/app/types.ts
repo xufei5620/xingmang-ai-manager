@@ -52,6 +52,8 @@ export interface SidebarProps {
   account: SidebarAccount
   /** 各入口右边的待处理件数，没有的不写。 */
   counts?: Readonly<Partial<Record<SidebarAppId, number>>>
+  /** 智能编程里继续工作的和等人处理的要分开显示。 */
+  codingActivity?: { readonly running: number; readonly waiting: number; readonly label: string }
   activeId: string
   collapsed: boolean
   theme: 'light' | 'dark'

@@ -2,8 +2,9 @@ import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type 
 import { BackButton } from '../../ui/BackButton'
 import { classNames } from '../../ui/class-names'
 import { IconButton } from '../../ui/controls'
+import { isRepeatedClick } from '../../ui/deliberate-click'
 import { Icon, type IconName } from '../../ui/Icon'
-import { childrenOf, findTool } from './code-view'
+import { childrenOf, findTool, isActiveConversation } from './code-view'
 import { CodeLayout, ConversationMark, type CodeFrameProps } from './CodeColumn'
 import { CodeWindow } from './CodeWindow'
 import { NewWindowButton } from './NewWindowMenu'
@@ -16,6 +17,8 @@ export interface WorkspacePageProps extends CodeFrameProps {
   project: CodeProject
   workspace: CodeWorkspaceState
   columnCollapsed: boolean
+  activityLabel?: string
+  onStop?(id: string): Promise<void>
   /** 右边能打开的几块，没有内容的不放进来。 */
   panels: ReadonlyArray<CodePanelId>
   renderWindow: RenderCodeWindow
@@ -65,6 +68,27 @@ function widthAfterExpansion(area: HTMLElement, columnCollapsed: boolean): numbe
   return Math.round(Number.parseFloat(getComputedStyle(area).width) + margin)
 }
 
+function BackgroundConversation({ conversation, onOpen, onStop }: {
+  conversation: CodeConversation
+  onOpen(id: string): void
+  onStop(id: string): Promise<void>
+}) {
+  const [stopping, setStopping] = useState(false)
+  const { id, state, title } = conversation
+  const status = state === 'approval' ? '待确认' : state === 'answer' ? '待回答' : '还在后台继续'
+  return (
+    <div role="group" aria-label={title}>
+      <button type="button" className="code-ellipsis" title={title} onClick={() => onOpen(id)}>{title}</button>
+      <span role="status">{status}</span>
+      <button type="button" disabled={stopping} onClick={(event) => {
+        if (stopping || isRepeatedClick(event)) return
+        setStopping(true)
+        void onStop(id).finally(() => setStopping(false))
+      }}>{stopping ? '正在停止' : '停止'}</button>
+    </div>
+  )
+}
+
 export function WorkspacePage(props: WorkspacePageProps) {
   const { project, workspace, columnCollapsed, panels, tools, capabilities, onWorkspaceChange } = props
   const { area, size, measured } = useAreaSize()
@@ -76,6 +100,9 @@ export function WorkspacePage(props: WorkspacePageProps) {
   })
 
   const byId = new Map(project.conversations.map((conversation) => [conversation.id, conversation]))
+  // 布局放不下而折叠的格子仍在 windowIds 里。只提醒已经从布局里收起的，答完就随状态消失。
+  const { onStop, activityLabel } = props
+  const background = project.conversations.filter((item) => isActiveConversation(item) && !workspace.windowIds.includes(item.id))
   const panel = workspace.panel && panels.includes(workspace.panel) ? workspace.panel : undefined
   const layoutInput = {
     ...size,
@@ -212,7 +239,13 @@ export function WorkspacePage(props: WorkspacePageProps) {
       onOpenConversation={(projectId, id) => projectId === project.id ? open(id) : props.onOpenConversation(projectId, id)}
     >
       <header className={classNames('code-bar', columnCollapsed && 'wide')}>
-        {columnCollapsed && <><BackButton {...props.back} /><IconButton icon="panel-left-open" iconSize={19} label="展开侧栏" className="code-expand" onClick={() => props.onColumnCollapsedChange(false)} /></>}
+        {columnCollapsed && (
+          <>
+            <BackButton {...props.back} />
+            <IconButton icon="panel-left-open" iconSize={19} label={activityLabel ? `展开侧栏，${activityLabel}` : '展开侧栏'} className="code-expand" onClick={() => props.onColumnCollapsedChange(false)} />
+            {activityLabel && <button type="button" className="code-activity" onClick={() => props.onOpenSection('running')}>{activityLabel}</button>}
+          </>
+        )}
         <h1 title={project.name}>{project.name}</h1>
         <IconButton icon="folder-open" iconSize={17} label="打开文件夹" title={`打开文件夹 ${project.folderLabel}`} className="code-folder" onClick={props.onOpenFolder} />
         <span className="xm-spacer" />
@@ -224,6 +257,11 @@ export function WorkspacePage(props: WorkspacePageProps) {
           })}
         </div>
       </header>
+      {onStop && background.length > 0 && (
+        <div className="code-background">
+          {background.map((conversation) => <BackgroundConversation key={conversation.id} conversation={conversation} onOpen={open} onStop={onStop} />)}
+        </div>
+      )}
       <div className={classNames('code-area', resizing && 'resizing')} ref={area}>
         {/* 换位置时窗口的元素不能挪：一挪，里面滚到哪、光标在哪都没了。所以先后固定，按 Tab 走的次序另外写在样式里。 */}
         {!layout.panelCovers && [...visibleIds].sort().map(windowFor)}

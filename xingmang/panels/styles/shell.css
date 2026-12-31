@@ -91,6 +91,11 @@
 .xm-sidebar .xm-nav-item { position: relative; }
 .xm-sidebar-scroll .xm-nav-item { scroll-margin-block: 28px; }
 .xm-sidebar .xm-nav-item > .xm-nav-label:has(+ .xm-count) { flex: 1; }
+.xm-nav-label:has(.xm-coding-activity) { min-width: 0; text-align: left; }
+.xm-coding-activity { display: block; font-size: 12px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; }
+.xm-coding-running, .xm-coding-waiting { position: absolute; min-width: 16px; padding: 0 3px; border-radius: 9px; font-size: 11px; font-weight: 600; line-height: 16px; background: var(--card); box-shadow: 0 0 0 1px var(--line); }
+.xm-coding-running { left: 1px; bottom: 1px; color: var(--blue); }
+.xm-coding-waiting { right: 1px; top: 1px; color: var(--gold); }
 
 /* 收成图标 */
 .collapsed .xm-count { position: absolute; left: 25px; top: 1px; min-width: 17px; height: 17px; line-height: 17px; padding: 0 4px; font-size: 11px; background: #f0bd55; color: #3d2a05; box-shadow: 0 0 0 2px #e7eef8; }

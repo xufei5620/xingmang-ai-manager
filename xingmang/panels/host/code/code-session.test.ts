@@ -5,7 +5,7 @@ import type { OutgoingMessage } from '../../pages/conversation/ConversationPage'
 import { createChatSession, type ChatSession } from '../chat/chat-session'
 import { createFakeBridge, createFakeConversation, createFakeMessage, createFakeProvider, settle } from '../fake-bridge'
 import { blankSnapshot } from '../pages/agents-view'
-import { createCodeSession, taskRestoreRetriesOf, type CodingApi } from './code-session'
+import { createCodeSession, taskRestoreRetriesOf, watchCodeActivity, type CodingApi } from './code-session'
 
 const time = '2026-12-26T00:00:00.000Z'
 
@@ -85,6 +85,42 @@ function createFixture(snapshot: CodeWorkbenchSnapshot = { projects: [project('s
     layout: (projectId = 'shop') => session.layoutOf(session.getState().snapshot.projects.find((candidate) => candidate.projectId === projectId)!),
   }
 }
+
+describe('coding activity outside the workspace', () => {
+  it('counts busy conversations across projects and keeps questions separate from approvals', async () => {
+    const { api, emit } = createFixture({
+      projects: [
+        project('shop', [conversation('a', { state: 'running' }), conversation('b', { state: 'awaiting-approval' })]),
+        project('docs', [conversation('c', { state: 'awaiting-answer' }), conversation('d', { state: 'running' })]),
+      ],
+      tasks: [],
+    })
+    const changed = vi.fn()
+    const stop = watchCodeActivity(api, changed)
+    await settle()
+    expect(changed).toHaveBeenCalledWith({ running: 2, waiting: 2, label: '2 条运行中，1 条待确认，1 条待回答' })
+    emit({ projects: [project('shop', [conversation('a', { state: 'stopped' }), conversation('b', { state: 'failed' }), conversation('c')])], tasks: [] })
+    expect(changed).toHaveBeenLastCalledWith(undefined)
+    stop()
+  })
+
+  it('ignores a stale first read and stops listening when the account changes', async () => {
+    const { waiting, release } = holdReply()
+    const { api, emit, unsubscribe } = createFixture(undefined, {
+      getWorkspace: async () => { await waiting; return ok({ projects: [], tasks: [] }) },
+    })
+    const changed = vi.fn()
+    const stop = watchCodeActivity(api, changed)
+    emit({ projects: [project('shop', [conversation('a', { state: 'running' })])], tasks: [] })
+    release()
+    await settle()
+    expect(changed).toHaveBeenLastCalledWith({ running: 1, waiting: 0, label: '1 条运行中' })
+    stop()
+    emit({ projects: [], tasks: [] })
+    expect(unsubscribe).toHaveBeenCalledOnce()
+    expect(changed).toHaveBeenCalledOnce()
+  })
+})
 
 const installing = { kind: 'running', task: 'install', step: 'install', percent: null, cancellable: true } as const
 const installed = { kind: 'installed', version: '1', updateVersion: null } as const

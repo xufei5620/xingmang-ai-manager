@@ -35,6 +35,20 @@ function readButtons(html: string): string[] {
 }
 
 describe('sidebar', () => {
+  it('distinguishes running and waiting coding sessions on the icon and the expanded entry', () => {
+    const codingActivity = { running: 2, waiting: 1, label: '2 条运行中，1 条待确认' }
+    for (const collapsed of [true, false]) {
+      const html = render({ collapsed, codingActivity })
+      expect(readButtons(html)).toContain('智能编程，2 条运行中，1 条待确认')
+      expect(html).toContain('data-tip="智能编程，2 条运行中，1 条待确认"')
+      if (collapsed) {
+        expect(html).toContain('class="xm-coding-running">2</span>')
+        expect(html).toContain('class="xm-coding-waiting">1</span>')
+      } else expect(html).toContain('>2 条运行中，1 条待确认<')
+    }
+    expect(render({ apps: sidebarApps.filter(({ id }) => id !== 'coding'), codingActivity })).not.toContain('2 条运行中')
+  })
+
   it('lists entries only, with no way to create anything from here', () => {
     const html = render()
     for (const { label } of [...sidebarEntries, ...sidebarApps]) expect(html).toContain(`aria-label="${label}"`)

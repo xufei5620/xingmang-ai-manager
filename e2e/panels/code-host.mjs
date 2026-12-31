@@ -23,6 +23,55 @@ export default function register({ check, open }) {
     await page.waitForFunction(([conversationId, expected]) => window.codeHost.sent.some((entry) => entry.conversationId === conversationId && entry.text === expected), [id, text])
   }
 
+  check('coding: closing a busy cell keeps its own stop action until the answer ends', async (page) => {
+    await enter(page)
+    await page.getByRole('button', { name: '打开 Codex' }).click()
+    await say(page, 'chat-1', '检查首页')
+    await page.locator('.code-bar').getByRole('button', { name: '新建窗口' }).click()
+    await page.getByRole('menuitem', { name: 'Claude Code' }).click()
+    await say(page, 'chat-2', '检查菜单')
+    async function hide(id) {
+      await cell(page, id).hover()
+      await cell(page, id).locator('.code-window-actions button').last().click()
+      await cell(page, id).waitFor({ state: 'detached' })
+    }
+    await hide('chat-1')
+    const background = page.locator('.code-background')
+    assert.match(await page.locator('.code-app').innerText(), /还在后台继续/)
+    await background.getByRole('button', { name: '停止', exact: true }).click()
+    await background.waitFor({ state: 'detached' })
+    await cell(page, 'chat-2').getByRole('button', { name: '停止', exact: true }).waitFor()
+    await hide('chat-2')
+    assert.match(await background.innerText(), /检查菜单/)
+    await page.evaluate(() => window.codeHost.finish('chat-2'))
+    await background.waitFor({ state: 'detached' })
+    assert.equal(await page.locator('.code-record').count(), 2)
+    assert.equal(await page.evaluate(() => window.codeHost.sent.length), 2)
+  })
+
+  check('coding: the collapsed column and the sidebar report live work separately even after leaving', async (page) => {
+    await enter(page)
+    await page.getByRole('button', { name: '打开 Codex' }).click()
+    await say(page, 'chat-1', '检查首页')
+    await page.locator('.code-bar').getByRole('button', { name: '新建窗口' }).click()
+    await page.getByRole('menuitem', { name: 'Claude Code' }).click()
+    await say(page, 'chat-2', '检查菜单')
+    await page.evaluate(() => window.codeHost.ask('chat-1'))
+    await cell(page, 'chat-1').getByText('待确认').waitFor()
+    await page.locator('.code-app').getByRole('button', { name: '收起侧栏' }).click()
+    const entry = page.locator('.xm-sidebar').getByRole('button', { name: /^智能编程/ })
+    const both = '1 条运行中，1 条待确认'
+    assert.ok((await page.locator('.code-bar').innerText()).includes(both))
+    assert.equal(await entry.getAttribute('data-tip'), '智能编程，' + both)
+    await page.getByRole('button', { name: '星芒 AI，返回首页' }).click()
+    await page.locator('.code-app').waitFor({ state: 'detached' })
+    assert.ok((await entry.innerText()).includes(both))
+    await page.evaluate(() => window.codeHost.finish('chat-2'))
+    await page.locator('.xm-sidebar').getByRole('button', { name: '智能编程，1 条待确认', exact: true }).waitFor()
+    await page.evaluate(() => window.codeHost.finish('chat-1'))
+    await page.locator('.xm-sidebar').getByRole('button', { name: '智能编程', exact: true }).waitFor()
+  })
+
   check('coding: pick a folder, open several AIs side by side, talk to each, and find it all again after a restart', async (page) => {
     await enter(page)
     // 还没有项目：点一个工具先选文件夹，选好就开第一格。

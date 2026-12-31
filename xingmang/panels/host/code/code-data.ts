@@ -62,6 +62,27 @@ function isRecent(time: string, now: Date): boolean {
   return now.getTime() - Date.parse(time) < recentMs
 }
 
+/** 按对话数，不按屏幕上的格子数。同一条对话关联的任务也不再加一次。 */
+export function codeActivityOf({ projects }: CodeWorkbenchSnapshot) {
+  let running = 0
+  let approval = 0
+  let answer = 0
+  for (const { conversations } of projects) {
+    for (const { state } of conversations) {
+      if (state === 'running') running += 1
+      if (state === 'awaiting-approval') approval += 1
+      if (state === 'awaiting-answer') answer += 1
+    }
+  }
+  if (!running && !approval && !answer) return undefined
+  const label = [
+    running && `${running} 条运行中`,
+    approval && `${approval} 条待确认`,
+    answer && `${answer} 条待回答`,
+  ].filter(Boolean).join('，')
+  return { running, waiting: approval + answer, label }
+}
+
 export function toCodeProject({ projectId, name, folderLabel, conversations, lastUsedAt }: CodeWorkbenchProject, now: Date): CodeProject {
   return {
     id: projectId, name, folderLabel, icon: 'folder', background: pickBackground(projectId),

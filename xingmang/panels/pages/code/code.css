@@ -35,6 +35,8 @@
 .code-bar.wide { left: 12px; }
 .code-bar > h1 { font-size: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .code-bar .code-expand { margin: 0 -4px 0 -6px; }
+.code-activity { flex: none; font-size: 13px; color: var(--blue); padding: 6px 8px; background: var(--selected); border-radius: 8px; }
+.code-activity:hover, .code-background button:hover { text-decoration: underline; }
 .code-bar .code-folder { width: 32px; height: 32px; margin-left: -4px; color: var(--ink-3); }
 .code-new-window.code-new-window { padding: 0 11px 0 9px; }
 .code-panel-switches { display: flex; align-items: center; gap: 2px; margin-left: 3px; flex: none; }
@@ -63,6 +65,14 @@
 
 /* 窗口 */
 .code-area { position: absolute; inset: 64px 14px 14px; reading-flow: source-order; }
+.code-background { position: absolute; inset: 60px 14px auto; display: grid; gap: 6px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); max-height: 78px; overflow: hidden auto; }
+.code-background > div { display: flex; align-items: center; gap: 10px; padding: 0 12px; height: 36px; font-size: 13px; border-radius: 10px; background: var(--card); }
+.code-background span { flex: none; color: var(--ink-2); }
+.code-background button { height: 100%; color: var(--blue); }
+.code-background button:first-child { text-align: left; flex: 1; }
+.code-background button:last-child { flex: none; padding: 0 6px; }
+.code-background + .code-area { top: 104px; }
+.code-background:has(> :nth-child(2)) + .code-area { top: 146px; }
 /* 按 Tab 跟眼睛看到的一样：窗口从左到右，然后是底下收起来的，最后是分隔条和右边那一块 */
 .code-window { reading-order: var(--code-order, 7); }
 .code-folded { reading-order: 5; }

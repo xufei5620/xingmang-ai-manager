@@ -13,7 +13,7 @@ import { Icon } from '../../ui/Icon'
 import type { UiDomainApi } from '../bridge'
 import type { ChatSession, ChatSessionState } from '../chat/chat-session'
 import { HostConversation, type HostConversationProps } from '../chat/HostConversation'
-import { findConversation, shouldReloadChanges, toCodeProject, toCodeTasks, toCodeTools, toProviderId, toRecentWorks, toRunningWorks } from '../code/code-data'
+import { codeActivityOf, findConversation, shouldReloadChanges, toCodeProject, toCodeTasks, toCodeTools, toProviderId, toRecentWorks, toRunningWorks } from '../code/code-data'
 import { createCodeSession, taskRestoreRetriesOf, type CodeSession, type CodeSessionState } from '../code/code-session'
 import { settingsRequest } from '../page-request'
 import { defineHostPage, type HostPageProps } from './define'
@@ -130,6 +130,7 @@ function ConnectedCodePage({ accountScope, chat, chatState, domains, signedIn, o
   const now = new Date()
   // AI 说话时这一页一秒重画很多次，清单没变就不重新算。
   const projects = useMemo(() => snapshot.projects.map((project) => toCodeProject(project, new Date())), [snapshot])
+  const activity = useMemo(() => codeActivityOf(snapshot), [snapshot])
   const tools = useMemo(() => toCodeTools(chatState.options, snapshot), [chatState.options, snapshot])
   // 一进来就是最近用的那个项目；一个项目都没有时先去挑工具、选文件夹。
   const view: View = chosenView && (!('projectId' in chosenView) || projects.some(({ id }) => id === chosenView.projectId))
@@ -250,6 +251,8 @@ function ConnectedCodePage({ accountScope, chat, chatState, domains, signedIn, o
         project={project}
         workspace={code.layoutOf(source)}
         columnCollapsed={collapsed}
+        activityLabel={activity?.label}
+        onStop={(id) => chat.stop(id)}
         panels={['changes']}
         renderWindow={(conversation) => (
           <ConversationCell
