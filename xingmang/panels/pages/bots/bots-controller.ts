@@ -424,7 +424,9 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
         }
         generation = null
         kept = draft
-        const editing = server.view.page === 'create' || (server.view.page === 'overview' && (visit === from || server.overview?.companions.length === 0))
+        // 客户已经回了列表就留在那里，列表上有「继续新建」。没写成的那份列表上看不到，带过去说清原因。
+        const hidden = server.overview?.companions.length === 0 && !unfinishedDraft()
+        const editing = server.view.page === 'create' || (server.view.page === 'overview' && (visit === from || hidden))
         commit({ describing: false, ...(editing && { view: { page: 'create', draft, request } }) })
       })
       if (!ok) {

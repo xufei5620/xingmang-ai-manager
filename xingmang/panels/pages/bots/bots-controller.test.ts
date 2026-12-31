@@ -822,6 +822,15 @@ describe('createBotsController', () => {
     expect(controller.getState().view).toMatchObject({ page: 'create', draft: { phase: 'failed', failureMessage } })
   })
 
+  it('leaves the customer on the list when the description arrives after they went back', async () => {
+    const { controller, actions } = setUp({ describeDraft: () => ok(allowedDraft) }, null, [])
+    await settle()
+    const first = actions.onDescribe(allowedDraft.request)
+    actions.onOpenOverview()
+    await first
+    expect(controller.getState().view).toMatchObject({ page: 'overview', draft: { draftId: allowedDraft.draftId } })
+  })
+
   it('goes back to the list from a failed description, and sends the other AI as a new request', async () => {
     const failed = { ...allowedDraft, phase: 'failed' as const, failedAt: 'writing' as const, stopReason: 'ai-unavailable' as const, failureMessage: '这个模型暂时用不了，换一个模型试试' }
     const asked: { clientRequestId: string; ai?: string }[] = []
