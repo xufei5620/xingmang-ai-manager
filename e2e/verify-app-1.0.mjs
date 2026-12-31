@@ -447,6 +447,12 @@ async function main() {
     const initialStateResult = await mainWindow.evaluate(() => window.xingmangUi.window.getState())
     assert.equal(initialStateResult.ok, true)
 
+    // 屏幕比 1440 窄时客户端第一次打开就最大化，打包机器的桌面只有 1024×768。最大化在窗口显示出来那一刻才做，
+    // 早一步还原、改好的大小会被它盖掉，后面就找不到「最大化」那颗按钮。所以等窗口显示出来再动手。
+    await waitForMainWindowCondition('window shown', ({ BrowserWindow }) => {
+      const win = BrowserWindow.getAllWindows().find((entry) => entry.webContents.getURL().startsWith('xingmang://app/'))
+      return Boolean(win?.isVisible())
+    }, fixtureReadyTimeoutMs)
     await evaluateInMain('set initial size', ({ BrowserWindow }) => {
       const win = BrowserWindow.getAllWindows().find((entry) => entry.webContents.getURL().startsWith('xingmang://app/'))
       if (!win) return false
@@ -454,6 +460,10 @@ async function main() {
       win.setSize(960, 640, false)
       win.center()
       return true
+    })
+    await waitForMainWindowCondition('window at its initial size', ({ BrowserWindow }) => {
+      const win = BrowserWindow.getAllWindows().find((entry) => entry.webContents.getURL().startsWith('xingmang://app/'))
+      return Boolean(win && !win.isMaximized())
     })
     await settle(mainWindow)
 
