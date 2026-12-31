@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { createFakeHostedChatPort } from '../native-chat/internal/fake.test-support'
 import { failure } from '../native-chat/service-scope'
 import { conversationTooLargeMessage } from '../native-chat/types'
+import { deepSeekOffMessage } from '../remote-features'
 import { createHostedGroupChatPort } from './hosted-port'
 import type { GroupChatTurnEvent } from './port'
 
@@ -45,6 +46,16 @@ describe('group chat on top of the hosted chats', () => {
     expect(await decision).toEqual({ decision: 'allow-once' })
     turn.complete('好了')
     expect(events.at(-1)).toEqual({ type: 'completed', conversationId, turnId: turn.turnId, answer: '好了' })
+  })
+
+  it('does not tell the customer to set up a member that is switched off for everyone', async () => {
+    const { chats, port } = await setUp()
+    const provider = { id: 'dsh', displayName: 'DeepSeek', availability: 'not-configured', billingSource: { activeSource: null } }
+    const list = vi.spyOn(chats.port, 'listProviders')
+    for (const [unavailableReason, shown] of [[deepSeekOffMessage, '已暂时停用'], [undefined, '未配置']] as const) {
+      list.mockResolvedValueOnce({ ok: true, data: { providers: [{ ...provider, unavailableReason }] } as never })
+      expect(await port.listMembers({ lease })).toMatchObject([{ providerId: 'dsh', available: false, unavailableReason: shown }])
+    }
   })
 
   it('never offers a command or an incomplete request as a plain write', async () => {

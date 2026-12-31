@@ -81,6 +81,7 @@ export function providerProblem(message?: string) {
     case '当前账号的密钥已失效，重新发送时会重新核对密钥':
     case '当前账号的密钥已失效，重新发送后将自动更换新密钥': return 'invalid-key'
     case '当前无法确认 DeepSeek 模型的付款分组，请重新选择可用模型。': return 'no-group'
+    case 'DeepSeek 已暂时停用，请先用别的 AI。': return 'switched-off'
     case '请在星芒里重新安装 Codex。':
     case '请在星芒里重新安装 Claude Code。':
     case '请在星芒里重新安装 DeepSeek。':
@@ -99,6 +100,8 @@ export function needsReinstall(cause: Pick<StopCause, 'code' | 'customerMessage'
 
 function modelNotice(cause: StopCause, problem = providerProblem(cause.customerMessage)): StopNotice {
   const resume = resumeAction(cause.hasProgress)
+  // 停用的是这一整家，换型号没用。
+  if (problem === 'switched-off') return { tone: 'warning', icon: 'box', title: `${cause.providerName} 已暂时停用`, detail: '请先用别的 AI', actions: [] }
   const group = problem === 'group'
   if (problem === 'no-model' || cause.canChangeModel === false) {
     return {

@@ -27,6 +27,11 @@ describe('why an answer stopped', () => {
     expect(notice.actions.map(action => action.id)).toEqual(['continue'])
   })
 
+  it('sends the customer to another AI, not to another model, while a whole AI is switched off', () => {
+    const notice = describeStop({ code: 'MODEL_UNAVAILABLE', providerName: 'DeepSeek', hasProgress: false, customerMessage: 'DeepSeek 已暂时停用，请先用别的 AI。' })
+    expect(notice).toMatchObject({ title: 'DeepSeek 已暂时停用', detail: '请先用别的 AI', actions: [] })
+  })
+
   it('explains an unavailable group without disclosing its name or asking for setup', () => {
     const customerMessage = '当前账号不能使用这个分组，请换一个分组或模型后重试。'
     const cause = { providerName: 'Codex', customerMessage, hasProgress: false, inConversation: true } as const

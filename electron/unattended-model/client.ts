@@ -190,7 +190,8 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
       || messages.reduce((total, { content }) => total + content.length, 0) > unattendedModelLimits.totalLength) {
       throw new UnattendedModelError('not-sent', 'other', '材料过长，请减少')
     }
-    if (family === 'deepseek' && await options.isDeepSeekOff?.()) {
+    const isFamilyOff = async () => family === 'deepseek' && await options.isDeepSeekOff?.() === true
+    if (await isFamilyOff()) {
       assertActive(account, signal)
       throw new UnattendedModelError('not-sent', 'unavailable', deepSeekOffMessage)
     }
@@ -208,6 +209,7 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
     if (!target) throw new UnattendedModelError('not-sent', 'unavailable', `当前账号暂时无法使用 ${modelFamilyName(family)}`)
     let handedOver = false
     let saveFailure: { readonly cause: unknown } | null = null
+    let switchedOff = false
     try {
       const answer = await options.chat.completeOnce({
         expectedUserId: account.userId,
@@ -218,6 +220,11 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
         signal,
         connectionTimeoutMs: firstCharacterTimeoutMs,
         async beforeSend() {
+          // 读型号、排队等号的时候可能刚好关掉。
+          if (await isFamilyOff()) {
+            switchedOff = true
+            throw new Error(deepSeekOffMessage)
+          }
           assertActive(account, signal)
           try {
             await onHandedOver(target)
@@ -238,6 +245,7 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
       const rejected = error instanceof AiChatOnceError && (error.answered || error.quota === 'balance')
       const kind = !handedOver ? 'not-sent' : rejected ? 'rejected' : 'unknown'
       if (signal.aborted || !isCurrent(account, handedOver)) throw new UnattendedModelError(kind, 'canceled', '已停止')
+      if (switchedOff) throw new UnattendedModelError('not-sent', 'unavailable', deepSeekOffMessage)
       if (saveFailure) throw new UnattendedModelError('not-sent', 'other', '无法保存运行记录，本次未发送', saveFailure)
       if (error instanceof AiAnswerCutOffError) throw new UnattendedModelError('unknown', 'other', 'AI 的回答不完整')
       if (!(error instanceof AiChatOnceError)) throw new UnattendedModelError(kind, 'other', '暂时无法完成，请稍后重试')

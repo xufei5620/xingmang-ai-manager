@@ -77,6 +77,7 @@ describe('provider options', () => {
     ['codex', '当前账号没有可供这个工具使用的模型。', 'Codex 暂无可用模型'],
     ['claude', '当前账号与这个工具没有共同可用的模型。', '暂无可用模型'],
     ['dsh', '当前无法确认 DeepSeek 模型的付款分组，请重新选择可用模型。', '付款分组'],
+    ['dsh', 'DeepSeek 已暂时停用，请先用别的 AI。', '已暂时停用，请先用别的 AI。'],
   ])('keeps the model restriction for %s available to the composer and its reload button', (id, unavailableReason, shown) => {
     const provider = toComposerProvider(createFakeProvider(id, { availability: 'not-configured', models: [], unavailableReason }))
     expect(provider.modelReadFailure).toContain(shown)

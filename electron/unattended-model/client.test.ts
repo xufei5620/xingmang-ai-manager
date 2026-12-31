@@ -75,6 +75,15 @@ describe('unattended model client', () => {
     await expect(client.complete(request())).resolves.toBe('好')
   })
 
+  it('sends and records nothing when DeepSeek is switched off right before the request leaves', async () => {
+    let asked = 0
+    const { client, fetch } = setup(async () => sse('好'), undefined, async () => { asked += 1; return asked > 1 })
+    const onHandedOver = vi.fn(async () => undefined)
+    await expect(client.complete(request({ onHandedOver }))).rejects.toMatchObject({ kind: 'not-sent', reason: 'unavailable', message: deepSeekOffMessage })
+    expect(onHandedOver).not.toHaveBeenCalled()
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
   it('never reads a second group after the account changes during a successful or failed lookup', async () => {
     await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 20 }), fc.boolean(), async (userId, failed) => {
       const { client, listModels, setAccount, fetch } = setup(async () => sse(''))

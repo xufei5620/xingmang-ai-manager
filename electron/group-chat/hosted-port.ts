@@ -1,5 +1,6 @@
 import type { HostedChatError, HostedChatEvent, HostedChatImage, HostedChatPort, HostedChatProviderId, HostedChatResult } from '../native-chat/internal/types'
 import { conversationTooLargeMessage } from '../native-chat/types'
+import { deepSeekOffMessage } from '../remote-features'
 import { CHAT_MODEL_UNAVAILABLE_MESSAGE } from '../ui-bridge/core/chat-contract'
 import type { ChatActivityKind, ChatInteractiveResponseInput, ChatMessageAttachmentInput, ChatProviderAvailability } from '../ui-bridge/core/chat-contract'
 import { assertImageBytes } from './inputs'
@@ -202,11 +203,11 @@ export function createHostedGroupChatPort({ port, readImage }: HostedGroupChatPo
   return {
     async listMembers({ lease }) {
       const { providers } = unwrap(await port.listProviders({ lease }), 'MEMBER_UNAVAILABLE')
-      return providers.filter(({ id }) => isProviderId(id)).map(({ id, displayName, availability, billingSource }) => ({
+      return providers.filter(({ id }) => isProviderId(id)).map(({ id, displayName, availability, unavailableReason, billingSource }) => ({
         providerId: id,
         displayName,
         available: availability === 'ready',
-        unavailableReason: availability === 'ready' ? null : unavailableLabels[availability],
+        unavailableReason: availability === 'ready' ? null : unavailableReason === deepSeekOffMessage ? '已暂时停用' : unavailableLabels[availability],
         billingSource: billingSource.activeSource ?? 'xingmang-account',
       }))
     },

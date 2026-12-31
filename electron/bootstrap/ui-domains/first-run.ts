@@ -276,6 +276,16 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     }
   }
 
+  // 开着软件时某一家被停用或放开（比如状态文件关掉 DeepSeek）：首页的名单已经是新的，默认用哪一家跟着重算。
+  // 只在变了的时候算一次；要不要下载仍由 refreshTools 管，平时不替客户装。
+  let notConfigured: string | undefined
+  function followAccountTools(ids: readonly string[]): void {
+    const before = notConfigured
+    notConfigured = [...ids].sort().join()
+    const id = last?.defaultTool.effectiveProviderId
+    if (before === undefined ? id && ids.includes(id) : before !== notConfigured) refreshTools()
+  }
+
   const unsubscribe = ports.subscribeToolsChanged(refreshTools)
 
   return {
@@ -287,6 +297,7 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     accountChanged({ userChanged }) {
       recovering = undefined
       if (userChanged) last = undefined
+      notConfigured = undefined
       // 安装记录是整台电脑共用的，账号拦截只对原来的登录成立。不能依赖另一页先收到换人通知。
       for (const id of installToolIds.values()) {
         const hint = installs.failure(id)?.actionHint
@@ -296,7 +307,8 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     },
     transitionSettled: () => host.transitionSettled(),
     online: refreshTools,
-    homeProviders(reached) {
+    homeProviders(reached, notConfiguredIds) {
+      followAccountTools(notConfiguredIds)
       void checkRecovery(reached).catch((error: unknown) => runtimeLog.exception('main', 'first_run.refresh_failed', error))
     },
     // 正在装的由安装队列那一问管，这里再报就要连问两次。
