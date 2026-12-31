@@ -60,7 +60,7 @@ export function parseNewsAnswer(answer: string, articles: readonly StoredArticle
     const article = articles[item.article - 1]
     if (!article || typeof item.title !== 'string' || typeof item.summary !== 'string' || typeof item.quote !== 'string') return []
     const topic = topics.find((name) => name === item.topic)
-    const title = cleanLine(item.title).slice(0, 60)
+    const title = cleanLine(item.title).slice(0, 60).trimEnd()
     const summary = cleanLine(item.summary).slice(0, 150)
     const quote = cleanLine(item.quote).slice(0, 200)
     const plainQuote = quote.replace(/\s/g, '')

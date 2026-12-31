@@ -784,6 +784,131 @@ function editStored(botId: string, edit: (bot: Record<string, unknown>) => void)
   fs.writeFileSync(file, kit.storage.encryptString(JSON.stringify(bot)).toString('base64'))
 }
 
+describe('news memory undo', () => {
+  const quote = '北方多地本周降温'
+  const web = {
+    async collect() {
+      return [1, 2].map((index) => ({ url: `https://example.com/${kit.clock.now().getDate()}/${index}`, title: '天气', text: quote }))
+    },
+    async readPage(): Promise<never> { throw new Error('unexpected read') },
+  }
+
+  async function reopenNews() {
+    await service.dispose()
+    service = kit.createService({ web })
+    await service.start()
+  }
+
+  async function news(title: string) {
+    await reopenNews()
+    const { companionId } = unwrap(await service.addPreset({ kind: 'news' }))
+    unwrap(await service.updateNewsSettings({ companionId, topics: ['天气'], addSite: 'example.com' }))
+    unwrap(await service.updateSettings({ companionId, scheduleEnabled: true }))
+    const items = [1, 2].map((article) => ({ article, topic: '天气', title, summary: '降温', quote }))
+    kit.answer = (request) => handOver(request, JSON.stringify({ items }))
+    await kit.clock.advance(day)
+    const { result } = await until(read(companionId), (detail) => detail.result !== null)
+    if (result?.kind !== 'news') throw new Error('expected news')
+    const reduce = async (reduced: boolean, index = 0) => unwrap(await service.setNewsItemReduced({ companionId, itemId: result.items[index]!.itemId, reduced }))
+    const remove = async ({ memoryId }: { memoryId: string }) => unwrap(await service.removeMemory({ companionId, memoryId }))
+    const undo = async ({ memoryId, text }: { memoryId: string; text: string }) => unwrap(await service.saveMemory({ companionId, restoreId: memoryId, text }))
+    return { companionId, reduce, remove, undo }
+  }
+
+  async function expectClearedTomorrow(companionId: string) {
+    expect(kit.requests).toHaveLength(1)
+    await reopenNews()
+    expect.soft(unwrap(await read(companionId)()).memories).toEqual([])
+    await kit.clock.advance(day)
+    await until(read(companionId), ({ state }) => state === 'idle')
+    expect(kit.requests).toHaveLength(2)
+    expect(kit.requests[1]!.messages.map(({ content }) => content).join('\n')).not.toContain('减少此类内容：')
+  }
+
+  it('ignores an old undo after re-marking and then cancelling a news preference', async () => {
+    const { companionId, reduce, remove, undo } = await news('降温')
+    const original = (await reduce(true)).memories[0]!
+    await remove(original)
+    expect((await reduce(true)).memories).toEqual([original])
+    await reduce(false)
+    expect.soft((await undo(original)).memories).toEqual([])
+    const marked = await reduce(true)
+    expect.soft(marked.memories).toHaveLength(1)
+    expect.soft(marked.memories[0]!.memoryId).not.toBe(original.memoryId)
+    expect.soft((await reduce(false)).memories).toEqual([])
+    await expectClearedTomorrow(companionId)
+  })
+
+  it('ignores an undo already queued behind a cancellation', async () => {
+    const { reduce, remove, undo } = await news('降温')
+    const original = (await reduce(true)).memories[0]!
+    await remove(original)
+    await reduce(true)
+    const [, restored] = await Promise.all([reduce(false), undo(original)])
+    expect(restored.memories).toEqual([])
+  })
+
+  it('keeps undo available when cancellation could not be saved', async () => {
+    const { reduce, remove, undo } = await news('降温')
+    const original = (await reduce(true)).memories[0]!
+    await remove(original)
+    await reduce(true)
+    kit.storage.available = false
+    await expect(reduce(false)).rejects.toThrow('SECURE_STORAGE_UNAVAILABLE')
+    kit.storage.available = true
+    await remove(original)
+    expect((await undo(original)).memories).toEqual([original])
+  })
+
+  it('invalidates only the cancelled id across another deletion, an identical article and a handwritten copy', async () => {
+    const { companionId, reduce, remove, undo } = await news('降温')
+    const original = (await reduce(true)).memories[0]!
+    const other = (await reduce(true, 1)).memories[1]!
+    const manual = unwrap(await service.saveMemory({ companionId, text: original.text })).memories[2]!
+    await remove(original)
+    await reduce(true)
+    await reduce(false)
+    const current = (await reduce(true)).memories[2]!
+    expect(current.memoryId).not.toBe(original.memoryId)
+    await remove(current)
+    kit.signOut()
+    kit.signIn('7')
+    expect.soft((await undo(original)).memories).toEqual([other, manual])
+    expect.soft((await undo(current)).memories).toEqual([other, manual, current])
+    expect(await reduce(false)).toMatchObject({ memories: [other, manual], result: { items: [{ reduced: false }, { reduced: true }] } })
+  })
+
+  it.each(['', ' '])('recognizes a stored default with a legacy trailing space before or after undo (%j)', async (suffix) => {
+    const { companionId, reduce, remove, undo } = await news('降温')
+    const original = (await reduce(true)).memories[0]!
+    await service.dispose()
+    editStored(companionId, (bot) => {
+      const result = bot.result as { items: { title: string }[] }
+      result.items[0]!.title += ' '
+      bot.memories = [{ ...original, text: original.text + suffix }]
+    })
+    service = kit.createService({ web })
+    await service.start()
+    await remove(original)
+    expect.soft((await reduce(true)).memories).toEqual([original])
+    expect((await undo(original)).memories).toEqual([original])
+  })
+
+  it('recognizes the default after undoing a deletion at a title whitespace boundary', async () => {
+    const prefix = '冷'.repeat(59)
+    const { companionId, reduce, remove, undo } = await news(`${prefix} 后续`)
+    const original = (await reduce(true)).memories[0]!
+    expect.soft(original.text).toBe(`减少此类内容：${prefix}`)
+    await remove(original)
+    const restored = (await undo(original)).memories[0]!
+    await remove(restored)
+    expect.soft((await reduce(true)).memories).toEqual([restored])
+    expect.soft((await undo(restored)).memories).toEqual([restored])
+    expect.soft((await reduce(false)).memories).toEqual([])
+    await expectClearedTomorrow(companionId)
+  })
+})
+
 describe('schedule', () => {
   async function readyAtNoon() {
     kit.write('a.pdf')

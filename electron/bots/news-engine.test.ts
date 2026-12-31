@@ -18,6 +18,11 @@ describe('news answers', () => {
     expect(parse(item(), item())).toHaveLength(1)
   })
 
+  it('drops a space left at the end of a truncated title', () => {
+    const prefix = '新'.repeat(59)
+    expect(parse(item({ title: `${prefix} 后续` }))[0]?.title).toBe(prefix)
+  })
+
   it('refuses anything that is not a list', () => {
     expect(() => parseNewsAnswer('好的', articles, ['手机'])).toThrow('AI 的回复无法识别')
   })

@@ -101,7 +101,7 @@ function describeError(error: unknown): string {
 }
 
 function newsPreferenceText(title: string): string {
-  return `减少此类内容：${title}`.slice(0, COMPANION_LIMITS.maxMemoryLength)
+  return `减少此类内容：${title}`.slice(0, COMPANION_LIMITS.maxMemoryLength).trimEnd()
 }
 
 export function createBotsService(options: BotsServiceOptions): BotsService {
@@ -111,7 +111,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   const listeners = new Set<(event: CompanionDomainEvent) => void>()
   const undoTokens = new Map<string, { key: string; botId: string; removedAt: string }>()
   // 登录失效再回来，存档读出的资讯是新对象。撤销仍在，只按 Bot、资讯和记忆的编号认，不留原文。
-  const removedDefaults = new Map<string, Map<string, string>>()
+  const newsRemovals = new Map<string, { defaults: Map<string, string>; cancelled: string[] }>()
   let defaultsOwner: string | null = null
   /** 当前账号另选的目录，换人或重开后不能替客户沿用。 */
   let otherOutputRoot: string | null = null
@@ -190,7 +190,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       return null
     }
     if (defaultsOwner !== key) {
-      removedDefaults.clear()
+      newsRemovals.clear()
       defaultsOwner = key
     }
     const { lease, owner } = account
@@ -302,6 +302,8 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     if (current?.session !== session) return
     const { sessionRevision } = current.lease
     const live = session.peek(botId)
+    // 这里已经落盘，下一笔排队的撤销还没开始。等 setNewsItemReduced 返回再作废就晚了。
+    if (live?.bot.result?.kind === 'news') rememberNewsCancellations(botId, live.bot.result)
     // 界面可能已离开，仍由主程序在配置写好后收掉原稿。接单、失败、停止都不算成功。
     if (live?.bot.draft?.phase === 'configuring') {
       void requests.configured(current.owner, botId, live.bot.draft.request).catch(onError)
@@ -400,15 +402,29 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
 
   function rememberNewsRemoval(session: BotSession, botId: string, result: StoredNewsResult, memoryId: string, text: string): void {
     // 重试可能一直留着。按现有 Bot 和每个 Bot 当前这批资讯限量，不用定时清掉还能重试的编号。
-    for (const id of removedDefaults.keys()) if (!session.peek(id)) removedDefaults.delete(id)
-    const previous = removedDefaults.get(botId)
+    for (const id of newsRemovals.keys()) if (!session.peek(id)) newsRemovals.delete(id)
+    const previous = newsRemovals.get(botId)
     const removed = new Map<string, string>()
     for (const { itemId, reducedBy, title } of result.items) {
       if (!reducedBy) continue
-      const wasDefault = reducedBy === memoryId ? text === newsPreferenceText(title) : previous?.get(itemId) === reducedBy
+      // 老存档的标题截在空格上时，记忆可能还带着尾空格，也可能已被撤销时的 readLine 去掉。
+      const wasDefault = reducedBy === memoryId ? text.trimEnd() === newsPreferenceText(title) : previous?.defaults.get(itemId) === reducedBy
       if (wasDefault) removed.set(itemId, reducedBy)
     }
-    removedDefaults.set(botId, removed)
+    newsRemovals.set(botId, { defaults: removed, cancelled: previous?.cancelled ?? [] })
+  }
+
+  function rememberNewsCancellations(botId: string, result: StoredNewsResult): void {
+    const history = newsRemovals.get(botId)
+    if (!history?.defaults.size) return
+    for (const { itemId, reducedBy } of result.items) {
+      // 删记忆时仍留着原编号，只有取消标记才会清空。下次标记用新编号，不受旧撤销影响。
+      const removed = history.defaults.get(itemId)
+      if (!removed || reducedBy !== null) continue
+      history.defaults.delete(itemId)
+      history.cancelled.push(removed)
+      if (history.cancelled.length > COMPANION_LIMITS.maxMemories) history.cancelled.shift()
+    }
   }
 
   function requireRoom(session: BotSession): void {
@@ -730,7 +746,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       disposed = true
       held = null
       undoTokens.clear()
-      removedDefaults.clear()
+      newsRemovals.clear()
       stopWatching()
       return close()
     },
@@ -1080,6 +1096,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       if (memoryId !== null && restoreId !== null) throw invalid()
       await session.update(botId, (bot) => {
         if (restoreId !== null) {
+          if (newsRemovals.get(botId)?.cancelled.includes(restoreId)) return bot
           // 资讯用原编号认“减少此类内容”。写成后回话丢了，再试也不能多一条或覆盖后来的编辑。
           return bot.memories.some((memory) => memory.memoryId === restoreId) ? bot : addMemory(bot, text, restoreId)
         }
@@ -1109,7 +1126,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         const known = bot.memories.some(({ memoryId }) => memoryId === item.reducedBy)
         if (known === reduced) return bot
         // 客户改写过的原编号留给撤销或重试，否则重新标记的默认文字会被误认成已恢复。
-        const wasDefault = removedDefaults.get(botId)?.get(itemId) === item.reducedBy
+        const wasDefault = newsRemovals.get(botId)?.defaults.get(itemId) === item.reducedBy
         const memoryId = item.reducedBy && (!reduced || wasDefault) ? item.reducedBy : randomUUID()
         const changed = reduced
           ? addMemory(bot, newsPreferenceText(item.title), memoryId)
