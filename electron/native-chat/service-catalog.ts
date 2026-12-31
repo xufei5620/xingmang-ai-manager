@@ -57,6 +57,8 @@ export interface NativeChatCatalogDeps {
   log?: (event: string, detail: { readonly providerId: string; readonly reason: string }) => void
   /** Also drops what is kept about the tools below this level. */
   forgetTool?(providerId?: ServiceProviderId): void
+  /** A tool that the list had given up waiting for can be used after all. */
+  answeredLate?(): void
 }
 
 type CatalogResult<T> = Promise<UiResult<T, ChatErrorCode>>
@@ -81,6 +83,9 @@ const providers: readonly ServiceProviderId[] = ['dsh', 'codex', 'claude']
 // Asking a tool means starting it, which takes a second or two on Windows. The
 // home page alone asks several times, and every message once more.
 const knownFor = 5 * 60_000
+
+// One slow tool must not hold back the list of the others. It is announced once it answers.
+const listWaitMs = 15_000
 /** Failures that are an answer: asking again changes nothing until the customer does something. */
 const accountAnswered: ReadonlySet<string> = new Set(['UNAUTHENTICATED', 'ACCOUNT_SWITCHED', 'INSUFFICIENT_BALANCE', 'TOOL_NOT_CONFIGURED'])
 const preferenceFields = [
@@ -311,10 +316,24 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     return models
   }
 
+  async function probeForList(lease: UiAccountLease, id: ServiceProviderId): Promise<ChatProviderOption> {
+    const answer = probe(lease, id)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const tooLong = new Promise<null>((resolve) => { timer = setTimeout(resolve, listWaitMs, null) })
+    try {
+      const first = await Promise.race([answer, tooLong])
+      if (first) return first
+    } finally {
+      clearTimeout(timer)
+    }
+    answer.then(() => { if (current(lease)) deps.answeredLate?.() }, () => undefined)
+    throw new CatalogFault('PROVIDER_UNAVAILABLE')
+  }
+
   async function entries(lease: UiAccountLease): Promise<ChatProviderOption[]> {
     return Promise.all(providers.map(async (id) => {
       try {
-        return await probe(lease, id)
+        return await probeForList(lease, id)
       } catch (error) {
         check(lease)
         const fault = error instanceof CatalogFault ? error : new CatalogFault('PROVIDER_UNAVAILABLE')

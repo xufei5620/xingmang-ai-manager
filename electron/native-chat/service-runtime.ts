@@ -107,7 +107,7 @@ async function resolveTool(...args: Parameters<typeof resolveCliCommand>): Retur
 
 export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependencies): NativeChatRuntimeFactory {
   let deepSeekModels: DeepSeekModelDefinition[] | undefined
-  return ({ providerId, lease: owner, conversationId, deepSeekResume, isCurrent, workspaceNotice, askBeforeEveryWrite, resolveAttachment: resolveOwn }) => {
+  return ({ providerId, lease: owner, conversationId, deepSeekResume, isCurrent, workspaceNotice, unfinishedAnswer, askBeforeEveryWrite, resolveAttachment: resolveOwn }) => {
     const lease = Object.freeze({ siteId: owner.siteId, userId: owner.userId, sessionRevision: owner.sessionRevision })
     const siteId = lease.siteId === 'xm' ? 'solov' : 'solov-api'
     let active: Turn | null = null
@@ -253,11 +253,12 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
       switch (providerId) {
         case 'codex':
           return createCodexNativeChatAdapter({
-            getQuotaContext, workspaceNotice,
+            getQuotaContext, workspaceNotice, unfinishedAnswer,
             resolveUpstream, getSensitiveValues, resolveAttachment, isPackaged: deps.isPackaged, askBeforeEveryWrite,
             ...(deps.codexHome ? { env: { ...process.env, CODEX_HOME: deps.codexHome(lease) } } : {}),
             windowsExecutionMode: deps.windowsExecutionMode,
             resolveCommand: () => resolveTool('codex', process.env, deps.windowsExecutionMode),
+            onTiming: (step, milliseconds) => deps.onTiming?.({ providerId, step, milliseconds }),
           })
         case 'claude':
           return createClaudeNativeChatAdapter({

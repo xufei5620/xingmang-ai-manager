@@ -214,6 +214,8 @@ export interface CompanionDetail extends CompanionSummary {
   readonly scheduleNeedsConfirmation?: boolean
   /** 选中目录最近一次清点的可整理文件数。读不到时不猜成零。 */
   readonly tidyFileCount?: number | null
+  /** 一个能整理的都没有，是因为这几个刚改动过、这一次先不碰。没有这种情况就不带。 */
+  readonly tidyRecentCount?: number
   readonly nextRunAt: string | null
   readonly ai: CompanionAiFamily
   readonly aiOptions: readonly CompanionAiOption[]
@@ -327,7 +329,8 @@ export interface CompanionDomainService {
   /** 预览或继续设置一个预设。设置完成才加入列表，不用 AI。邮件助手由邮件应用自己管。 */
   addPreset(input: { readonly kind: 'news' | 'tidy' }): Reply<CompanionDetail>
 
-  describeDraft(input: PaidAction & { readonly request: string }): Reply<CompanionDraft>
+  /** ai 是客户在生成配置没成以后亲自换的那一家。不带就用默认的。 */
+  describeDraft(input: PaidAction & { readonly request: string; readonly ai?: CompanionAiFamily }): Reply<CompanionDraft>
   updateDraft(input: {
     readonly draftId: string
     readonly revision: number

@@ -1154,6 +1154,42 @@ describe('building a bot', () => {
     expect(kit.requests).toHaveLength(1)
   })
 
+  it('writes the same request with another AI after the first one is unavailable, and stops offering that one first', async () => {
+    const request = '每天早上提醒我喝水'
+    answers(new UnattendedModelError('rejected', 'unavailable', '型号不可用'))
+    const { draftId } = unwrap(await service.describeDraft({ request, clientRequestId: requestId() }))
+    const failed = await untilDraft(draftId, ({ phase }) => phase === 'failed')
+    expect(failed).toMatchObject({ failedAt: 'writing', stopReason: 'ai-unavailable', ai: 'deepseek' })
+    answers(config)
+    const again = unwrap(await service.describeDraft({ request, clientRequestId: requestId(), ai: 'claude' }))
+    expect(await untilDraft(again.draftId, ({ phase }) => phase === 'configuring')).toMatchObject({ ai: 'claude' })
+    const next = unwrap(await service.describeDraft({ request, clientRequestId: requestId() }))
+    expect(await untilDraft(next.draftId, ({ phase }) => phase === 'configuring')).not.toMatchObject({ ai: 'deepseek' })
+    await kit.clock.advance(11 * 60_000)
+    const later = unwrap(await service.describeDraft({ request, clientRequestId: requestId() }))
+    expect(await untilDraft(later.draftId, ({ phase }) => phase === 'configuring')).toMatchObject({ ai: 'deepseek' })
+    expect(kit.requests.map(({ family }) => family)).toEqual(['deepseek', 'claude', next.ai, 'deepseek'])
+  })
+
+  it('refuses an AI name it does not know before anything is written or sent', async () => {
+    const reply = await service.describeDraft({ request: '写周报', clientRequestId: requestId(), ai: 'other' as never })
+    expect(reply).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    expect(unwrap(await service.getOverview()).draft).toBeNull()
+    expect(kit.requests).toHaveLength(0)
+  })
+
+  it('offers the other AIs again when a request that was not written is shown after a restart', async () => {
+    answers(new UnattendedModelError('rejected', 'unavailable', '型号不可用'))
+    const { draftId } = unwrap(await service.describeDraft({ request: '写周报', clientRequestId: requestId() }))
+    await untilDraft(draftId, ({ phase }) => phase === 'failed')
+    await service.dispose()
+    service = start()
+    const { draft } = unwrap(await service.getOverview())
+    expect(draft).toMatchObject({ draftId, failedAt: 'writing', stopReason: 'ai-unavailable' })
+    expect(draft?.aiOptions.every(({ available }) => available)).toBe(true)
+    expect(kit.requests).toHaveLength(1)
+  })
+
   it('refreshes available families for a restored configuration and waits for a manual trial', async () => {
     answers(JSON.stringify({ name: '周报', description: '写周报' }))
     const { draftId } = unwrap(await service.describeDraft({ request: '写周报', clientRequestId: requestId() }))

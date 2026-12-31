@@ -816,6 +816,24 @@ describe('createBotsController', () => {
     expect(controller.getState().view).toMatchObject({ page: 'create', draft: { phase: 'failed', failureMessage } })
   })
 
+  it('goes back to the list from a failed description, and sends the other AI as a new request', async () => {
+    const failed = { ...allowedDraft, phase: 'failed' as const, failedAt: 'writing' as const, stopReason: 'ai-unavailable' as const, failureMessage: '这个模型暂时用不了，换一个模型试试' }
+    const asked: { clientRequestId: string; ai?: string }[] = []
+    const { controller, actions } = setUp({ describeDraft: (input) => { asked.push(input); return ok(failed) } }, null, [])
+    await settle()
+    await actions.onDescribe(failed.request)
+    expect(controller.getState().view).toMatchObject({ page: 'create', draft: { phase: 'failed' } })
+    actions.onOpenOverview()
+    await settle()
+    expect(controller.getState().view).toEqual({ page: 'overview' })
+    actions.onOpenOverview()
+    expect(controller.getState().view).toEqual({ page: 'overview' })
+    await actions.onDescribe(failed.request, 'gpt')
+    expect(asked.map(({ ai }) => ai)).toEqual([undefined, 'gpt'])
+    expect(asked[1]!.clientRequestId).not.toBe(asked[0]!.clientRequestId)
+    expect(controller.getState().view).toMatchObject({ page: 'create', draft: { phase: 'failed' } })
+  })
+
   it('does not replace a later result with the initial writing reply', async () => {
     const writing = { ...allowedDraft, phase: 'writing' as const, revision: 1 }
     const { controller, actions, emit } = setUp({ describeDraft: () => ok(writing) })

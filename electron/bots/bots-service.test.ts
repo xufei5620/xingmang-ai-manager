@@ -577,6 +577,23 @@ describe('tidy', () => {
     expect(buildBotMessages(unwrap(await service.getOverview()))).toEqual([])
   })
 
+  it('says files were changed just now instead of calling the folder empty', async () => {
+    kit.write('合同.pdf')
+    kit.write('照片.jpg')
+    const justNow = new Date(kit.clock.now().getTime() - 60_000)
+    for (const name of ['合同.pdf', '照片.jpg']) fs.utimesSync(path.join(kit.downloads, name), justNow, justNow)
+    const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
+    const chosen = unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))
+    expect(chosen).toMatchObject({ tidyFileCount: 0, tidyRecentCount: 2 })
+    unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
+    const detail = await until(read(companionId), ({ state, currentRun }) => state === 'idle' && currentRun !== null)
+    expect(detail).toMatchObject({ tidyFileCount: 0, tidyRecentCount: 2, currentRun: { summary: '有 2 个文件刚改动过，10 分钟后再整理' } })
+    kit.write('旧账单.xlsx')
+    expect(unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))).toMatchObject({ tidyFileCount: 1 })
+    expect(unwrap(await read(companionId)())).not.toHaveProperty('tidyRecentCount')
+    expect(kit.requests).toHaveLength(0)
+  })
+
   it('keeps the empty result and both shortcuts when choosing another folder while paused', async () => {
     const { companionId } = unwrap(await service.addPreset({ kind: 'tidy' }))
     unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))

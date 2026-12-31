@@ -88,6 +88,7 @@ function toSources(tool: AgentToolSnapshot, accountLabel: string): AgentSource[]
 }
 
 export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<Record<AgentToolId, readonly string[]>>>, platform: DesktopPlatform, credited?: (toolId: string) => boolean): AgentTool[] {
+  const deepSeekDesktop = snapshot.tools.some(({ id, status }) => id === 'deepseek-desktop' && status.kind === 'installed')
   return snapshot.tools.map((tool) => {
     const { official: _official, ...look } = agentLooks[tool.id]
     // 型号还没读到时先只列现在用的这个；现在用的不在名单里也照样列出来。
@@ -109,6 +110,7 @@ export function toAgentTools(snapshot: AgentsSnapshot, models: Readonly<Partial<
       canOpenLocation: tool.canOpenLocation,
       // DeepSeek 的「打开原版」优先用桌面端，不能固定写成「在终端中打开」。
       canOpenInTerminal: look.group === 'command-line' && agentChatProvider(tool.id) !== undefined && tool.id !== 'deepseek',
+      opensDesktopApp: tool.id === 'deepseek' && deepSeekDesktop ? true : undefined,
       canReinstall: tool.canReinstall,
       canUninstall: tool.canUninstall,
       updateRequiresUninstall: tool.updateRequiresUninstall,

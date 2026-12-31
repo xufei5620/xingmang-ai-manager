@@ -158,6 +158,8 @@ describe('BotsPage', () => {
     expect(readSwitch(running, '自动运行')).toContain('aria-checked="true"')
     expect(running).toContain('下次运行 12 月 31 日 9:00')
     expect(renderBot({ ...bot, tidyFileCount: 0 })).toContain('这个文件夹里没有可整理的文件，请选择其他文件夹')
+    expect(renderBot({ ...bot, tidyFileCount: 0, tidyRecentCount: 6 })).toContain('有 6 个文件刚改动过，10 分钟后再整理')
+    expect(renderBot({ ...bot, tidyFileCount: 0, tidyRecentCount: 6 })).not.toContain('没有可整理的文件')
     expect(renderBot({ ...bot, tidyFileCount: null })).not.toContain('可整理 0 个文件')
     expect(renderBot({ ...bot, tidyFileCount: null })).toContain('文件数量待确认')
     expect(renderBot({ ...bot, state: 'running' })).not.toContain('立即运行')
@@ -330,6 +332,22 @@ describe('BotsPage', () => {
     expect(readButton(html, '充值')).not.toBe('')
     expect(readButton(draw('subscription-limit'), '充值')).toBe('')
     if (phase === 'reviewing') expect(html).toContain('确认并启用')
+  })
+
+  it('picks another AI beside the request when the first one is unavailable', () => {
+    const scenario = botsScenarios.应用7_Bot_新建3试运行
+    if (scenario?.view.page !== 'create' || !scenario.view.draft) throw new Error('expected a draft')
+    const option = (family: 'deepseek' | 'gpt' | 'claude', available: boolean) => ({ family, displayName: family, available, unavailableReason: available ? null : '暂未开放' })
+    const base = { ...scenario.view.draft, phase: 'failed' as const, failedAt: 'writing' as const, ai: 'deepseek' as const, failureMessage: '这个模型暂时用不了，换一个模型试试' }
+    function chosen(draft: typeof base & { stopReason: 'ai-unavailable' | 'insufficient-balance' }) {
+      const html = renderToStaticMarkup(<BotsPage view={{ page: 'create', draft }} overview={overview} mail={null} now={botsNow} back={back} actions={actions} />)
+      expect(html).toContain('role="radiogroup" aria-label="使用的 AI"')
+      return /aria-checked="true"[^>]*title="([^"]+)"/.exec(html)?.[1]
+    }
+    const aiOptions = [option('deepseek', true), option('gpt', false), option('claude', true)]
+    expect(chosen({ ...base, aiOptions, stopReason: 'ai-unavailable' })).toBe('claude')
+    expect(chosen({ ...base, aiOptions, stopReason: 'insufficient-balance' })).toBe('deepseek')
+    expect(chosen({ ...base, aiOptions: [option('deepseek', true)], stopReason: 'ai-unavailable' })).toBe('deepseek')
   })
 
   it('keeps the last good result usable when trying again failed', () => {

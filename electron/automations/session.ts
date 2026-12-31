@@ -123,7 +123,7 @@ const NEXT_REMINDER_MS = 30_000
 const REQUEST_ID_PATTERN = /^[a-zA-Z0-9-]{1,64}$/
 
 export function normalizeTitle(title: string, content: string): string {
-  return title.trim() || Array.from(content.trim().split(/\r?\n/)[0]).slice(0, 8).join('')
+  return title.trim() || Array.from(content.trim().split(/\r?\n/)[0]).slice(0, 16).join('')
 }
 
 function isShortId(value: unknown): value is string {

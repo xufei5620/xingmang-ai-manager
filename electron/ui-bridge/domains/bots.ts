@@ -121,8 +121,13 @@ export const botsDomain = defineUiDomain<CompanionDomainService>()({
     describeDraft: {
       log: 'secret',
       input(value): Input<'describeDraft'> {
-        const input = requirePlainObject(value, ['clientRequestId', 'request'])
-        return { clientRequestId: readId(input.clientRequestId), request: readText(input.request, '任务描述', COMPANION_LIMITS.maxRequestLength) }
+        const input = requirePlainObject(value, ['clientRequestId', 'request', 'ai'])
+        const ai = pick(input.ai, (family) => requireEnumValue(family, families, '使用的 AI'))
+        return {
+          clientRequestId: readId(input.clientRequestId),
+          request: readText(input.request, '任务描述', COMPANION_LIMITS.maxRequestLength),
+          ...(ai === undefined ? {} : { ai }),
+        }
       },
     },
     updateDraft: {

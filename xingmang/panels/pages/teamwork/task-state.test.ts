@@ -32,6 +32,8 @@ describe('teamwork task state', () => {
     expect(labels(teamworkSamples.returned.tasks)[2]).toBe('已退回，修改中')
     expect(labels(teamworkSamples.approving.tasks)[0]).toBe('待确认')
     expect(labels(teamworkSamples.questioned.tasks)[1]).toBe('待回答')
+    const [task] = teamworkSamples.running.tasks
+    expect(labels([{ ...task!, status: 'interrupted', phase: 'work' }, { ...task!, status: 'interrupted', phase: 'review' }])).toEqual(['连接中断', '检查未完成'])
   })
 
   it('never says a result passed the check when checking was turned off', () => {

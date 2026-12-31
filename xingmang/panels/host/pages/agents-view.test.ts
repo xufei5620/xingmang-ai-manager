@@ -84,6 +84,9 @@ describe('agents page view', () => {
     const tools = toAgentTools({ ...base, tools: [cli, desktop] }, {}, 'windows')
     expect(tools[0]).toMatchObject({ id: 'deepseek', group: 'command-line', status: { version: '0.8.2' } })
     expect(tools[1]).toMatchObject({ id: 'deepseek-desktop', name: 'DeepSeek 桌面端', group: 'desktop', sources: [], desktopUnsupported: true, canReinstall: false })
+    expect(tools[0].opensDesktopApp).toBeUndefined()
+    const installed = { ...desktop, status: { kind: 'installed', version: '0.4.0', updateVersion: null }, desktopUnsupported: undefined } as const
+    expect(toAgentTools({ ...base, tools: [cli, installed] }, {}, 'windows').map(({ opensDesktopApp }) => opensDesktopApp)).toEqual([true, undefined])
     expect(toAgentTools({ ...base, tools: [cli] }, {}, 'windows')).toEqual([tools[0]])
     expect(findAgentToolId('dsh')).toBe('deepseek')
   })

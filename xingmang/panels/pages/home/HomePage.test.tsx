@@ -147,6 +147,13 @@ describe('home page', () => {
     expect(menu(firstReleaseFeatures)).toEqual(['上传图片和文件', '工作文件夹'])
   })
 
+  it('lets the customer pick an AI whose models could not be read, to see why and read them again', () => {
+    const unread = { id: 'codex', name: 'Codex', logo: 'openai' as const, models: [], effortsByModel: {}, permissions: [], unavailable: true, stateLabel: '暂不可用' }
+    const menu = (failure?: string) => renderToStaticMarkup(<ProviderMenu providers={[{ ...unread, modelReadFailure: failure }]} selectedId="deepseek" onSelect={doNothing} />)
+    expect(menu()).toContain('disabled=""')
+    expect(menu('Codex 模型读取失败，请检查网络后重试。')).not.toContain('disabled=""')
+  })
+
   it('offers neither a team switch without teamwork nor weather without any city to read it for', () => {
     expect(renderToStaticMarkup(<ProviderMenu providers={composerProviders} selectedId="deepseek" onSelect={doNothing} />)).not.toContain('多 AI 分工')
     const background = (cities: typeof heroCities) => renderToStaticMarkup(<BackgroundMenu preferences={heroPreferences} cities={cities} dark={false} onChange={doNothing} onUpload={doNothing} />)

@@ -8,7 +8,7 @@ import { createNativeChatGuard } from '../guard'
 import { createAiAssetStoreAttachmentResolver, type NativeChatAttachmentResolver } from '../attachments'
 import { account, cleanUpServices, fixture as chatFixture } from '../service.test-support'
 import { take } from '../service-scope'
-import { DEFAULT_UNCONSTRAINED_READ_WARNING, type NativeChatAdapterEvent, type NativeChatGuardEvent, type NativeChatQuotaContext } from '../types'
+import { DEFAULT_UNCONSTRAINED_READ_WARNING, NATIVE_CHAT_CUSTOMER_MESSAGES, type NativeChatAdapterEvent, type NativeChatGuardEvent, type NativeChatQuotaContext } from '../types'
 import {
   CODEX_PERMISSION_BOUNDARIES,
   assessAppliedCodexPermission,
@@ -55,6 +55,7 @@ async function startMockResponsesUpstream(
 function makeAdapterForScenario(options: {
   scenario: FakeCodexScenario
   workspaceNotice?: string
+  unfinishedAnswer?: string
   platform?: NodeJS.Platform
   userHome?: string
   codexHome?: string
@@ -84,6 +85,7 @@ function makeAdapterForScenario(options: {
   const adapter = createCodexNativeChatAdapter({
     userHome,
     workspaceNotice: options.workspaceNotice,
+    unfinishedAnswer: options.unfinishedAnswer,
     isPackaged: true,
     ...(options.platform ? { platform: options.platform, detachedProcessGroup: false } : {}),
     askBeforeEveryWrite: options.askBeforeEveryWrite,
@@ -421,10 +423,11 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     }
   })
 
-  it.each(['win32', 'darwin', 'linux'] as const)('keeps the shared workspace notice in application context on %s', async platform => {
+  it.each(['win32', 'darwin', 'linux'] as const)('keeps the shared workspace notice and an unfinished answer in application context on %s', async platform => {
     const workspaceNotice = '测试用共用目录说明'
+    const unfinishedAnswer = '测试用没写完的回答'
     const projectFolder = fs.realpathSync.native(trackTempDir('xm-codex-shared-'))
-    const { adapter, logFile } = makeAdapterForScenario({ platform, workspaceNotice, windowsExecutionMode: 'same-user', scenario: {} })
+    const { adapter, logFile } = makeAdapterForScenario({ platform, workspaceNotice, unfinishedAnswer, windowsExecutionMode: 'same-user', scenario: {} })
     const text = '新建一份报告'
     try {
       const { nativeSessionId } = await adapter.openOrResumeSession({ projectFolder, modelId: 'gpt-5', permissionMode: 'ask' })
@@ -433,7 +436,10 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
       const turn = logs.find(line => line.type === 'turn/start')?.params
       expect(turn).toMatchObject({
         input: [{ type: 'text', text, text_elements: [] }],
-        additionalContext: { xingmang_shared_workspace: { kind: 'application', value: workspaceNotice } },
+        additionalContext: {
+          xingmang_shared_workspace: { kind: 'application', value: workspaceNotice },
+          xingmang_unfinished_answer: { kind: 'application', value: unfinishedAnswer },
+        },
       })
       expect(JSON.stringify(turn).includes('-Encoding UTF8')).toBe(platform === 'win32')
       expect(JSON.stringify(logs.filter(line => line.type !== 'turn/start'))).not.toContain(workspaceNotice)
@@ -764,6 +770,24 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
       expect(JSON.stringify(boots)).not.toContain('planted-')
       await adapter.forceTerminate({ nativeSessionId })
     }
+  })
+
+  it('leaves the real reason in the log when Codex cannot be read, and only our wording for the customer', async () => {
+    const log = vi.fn()
+    const silent = path.join(trackTempDir('xm-codex-silent-'), 'silent.cjs')
+    fs.writeFileSync(silent, 'setInterval(() => {}, 1000)')
+    const adapter = createCodexNativeChatAdapter({
+      userHome: trackTempDir('xm-codex-user-'), isPackaged: true, detachedProcessGroup: false,
+      resolveUpstream: async () => ({ baseUrl: 'https://api.example.com/v1', apiKey: 'sk-unread' }),
+      resolveCommand: async () => ({ executable: process.execPath, argv: [silent] }),
+      initTimeoutMs: 300, closeGraceMs: 200,
+    })
+    const guard = createNativeChatGuard(adapter, { log })
+    expect(await guard.readOptions()).toMatchObject({
+      ok: false, error: { customerMessage: NATIVE_CHAT_CUSTOMER_MESSAGES.PROVIDER_UNAVAILABLE },
+    })
+    expect(log).toHaveBeenCalledWith('error', 'native-chat.read-options.failed', 'Codex 未响应（initialize）')
+    await guard.close()
   })
 
   it('creates the Codex directory when it is missing, and leaves it empty', async () => {
