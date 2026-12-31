@@ -60,6 +60,37 @@ function fixture() {
 }
 
 describe('native chat catalog', () => {
+  it('lists the others when one tool is slow, and says so once that one can be used', async () => {
+    vi.useFakeTimers()
+    try {
+      const { deps, readOptions } = fixture()
+      const answeredLate = vi.fn()
+      const service = createNativeChatCatalog({ ...deps, answeredLate })
+      let answer: () => void = () => undefined
+      readOptions.mockImplementation((_lease, provider) => provider === 'codex'
+        ? new Promise((resolve) => { answer = () => resolve({ ok: true, data: capabilities(provider) }) })
+        : Promise.resolve({ ok: true, data: capabilities(provider) }))
+      const shown = async () => {
+        const result = await service.listProviders({ includeUnverified: true })
+        if (!result.ok) throw result.error
+        return result.data.providers.filter(({ availability }) => availability === 'ready').map(({ id }) => id)
+      }
+      const first = shown()
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(await first).toEqual(['dsh', 'claude'])
+      expect(answeredLate).not.toHaveBeenCalled()
+
+      answer()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(answeredLate).toHaveBeenCalledOnce()
+      expect(await shown()).toEqual(['dsh', 'codex', 'claude'])
+      expect(readOptions.mock.calls.filter(([, provider]) => provider === 'codex')).toHaveLength(1)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('exposes the intersection only, without transferring native defaults, secrets or unfinished features', async () => {
     const { service, readOptions } = fixture()
     readOptions.mockImplementation(async (_lease, provider) => {

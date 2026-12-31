@@ -94,7 +94,9 @@ import {
   type CodexLoopbackUpstreamTarget,
 } from './loopback-gateway'
 
-const DEFAULT_INIT_TIMEOUT_MS = 15_000
+// Loading the program alone took 8 seconds on a slow Mac (1.0 full machine test), so
+// 15 seconds left Codex unavailable there for good. Same limit as opening a conversation.
+const DEFAULT_INIT_TIMEOUT_MS = 60_000
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 const DEFAULT_STOP_TIMEOUT_MS = 5_000
 const DEFAULT_CLOSE_GRACE_MS = 1_000
@@ -176,6 +178,7 @@ export interface CodexNativeChatAdapterOptions {
   readonly allowLoopbackUpstream?: boolean
   readonly requestTimeoutMs?: number
   readonly initTimeoutMs?: number
+  onTiming?: (step: 'find' | 'launch' | 'models', milliseconds: number) => void
   readonly stopTimeoutMs?: number
   readonly closeGraceMs?: number
   readonly maxLineBytes?: number
@@ -1118,11 +1121,8 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       }
       throw new NativeChatAdapterError(
         'PROVIDER_UNAVAILABLE',
-        NATIVE_CHAT_CUSTOMER_MESSAGES.PROVIDER_UNAVAILABLE,
-        {
-          retryable: false,
-          cause: redactStringForContext(error instanceof Error ? error.message : String(error)),
-        },
+        redactStringForContext(error instanceof Error ? error.message : String(error)),
+        { customerMessage: NATIVE_CHAT_CUSTOMER_MESSAGES.PROVIDER_UNAVAILABLE, retryable: false },
       )
     }
   }
@@ -1158,7 +1158,14 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       env: options.env,
       userHome: options.userHome,
     })
+    let stepStartedAt = performance.now()
+    const measured = (step: 'find' | 'launch' | 'models'): void => {
+      const now = performance.now()
+      options.onTiming?.(step, Math.round(now - stepStartedAt))
+      stepStartedAt = now
+    }
     const command = await resolveCodexExecutableOrThrow()
+    measured('find')
     ensureCodexHome(homeCtx.codexHome)
     const modelProviderName = detectCodexModelProviderFromConfig(homeCtx.codexHome)
     const gateway = await startCodexLoopbackGateway({
@@ -1208,6 +1215,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         },
         onExit: () => undefined,
       })
+      measured('launch')
 
       const deadline = Date.now() + (input.timeoutMs ?? initTimeoutMs)
       const remainingTimeout = () => Math.max(100, deadline - Date.now())
@@ -1238,6 +1246,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         if (!next) break
         cursor = next
       }
+      measured('models')
 
       let configuredModel: string | null = null
       let configuredEffort: string | null = null
@@ -1302,10 +1311,11 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       logEvent('warn', 'codex.adapter.read-options.failed', {
         reason: error instanceof Error ? error.name : 'unknown',
       })
+      // The message is what the log keeps. The customer sees the other one.
       throw new NativeChatAdapterError(
         toSafeNormalizedError(error, undefined, 'PROVIDER_UNAVAILABLE').code,
-        NATIVE_CHAT_CUSTOMER_MESSAGES.PROVIDER_UNAVAILABLE,
-        { retryable: true },
+        redactStringForContext(error instanceof Error ? error.message : String(error)) || NATIVE_CHAT_CUSTOMER_MESSAGES.PROVIDER_UNAVAILABLE,
+        { customerMessage: NATIVE_CHAT_CUSTOMER_MESSAGES.PROVIDER_UNAVAILABLE, retryable: true },
       )
     } finally {
       if (client) {

@@ -8,7 +8,7 @@ import { createNativeChatGuard } from '../guard'
 import { createAiAssetStoreAttachmentResolver, type NativeChatAttachmentResolver } from '../attachments'
 import { account, cleanUpServices, fixture as chatFixture } from '../service.test-support'
 import { take } from '../service-scope'
-import { DEFAULT_UNCONSTRAINED_READ_WARNING, type NativeChatAdapterEvent, type NativeChatGuardEvent, type NativeChatQuotaContext } from '../types'
+import { DEFAULT_UNCONSTRAINED_READ_WARNING, NATIVE_CHAT_CUSTOMER_MESSAGES, type NativeChatAdapterEvent, type NativeChatGuardEvent, type NativeChatQuotaContext } from '../types'
 import {
   CODEX_PERMISSION_BOUNDARIES,
   assessAppliedCodexPermission,
@@ -770,6 +770,24 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
       expect(JSON.stringify(boots)).not.toContain('planted-')
       await adapter.forceTerminate({ nativeSessionId })
     }
+  })
+
+  it('leaves the real reason in the log when Codex cannot be read, and only our wording for the customer', async () => {
+    const log = vi.fn()
+    const silent = path.join(trackTempDir('xm-codex-silent-'), 'silent.cjs')
+    fs.writeFileSync(silent, 'setInterval(() => {}, 1000)')
+    const adapter = createCodexNativeChatAdapter({
+      userHome: trackTempDir('xm-codex-user-'), isPackaged: true, detachedProcessGroup: false,
+      resolveUpstream: async () => ({ baseUrl: 'https://api.example.com/v1', apiKey: 'sk-unread' }),
+      resolveCommand: async () => ({ executable: process.execPath, argv: [silent] }),
+      initTimeoutMs: 300, closeGraceMs: 200,
+    })
+    const guard = createNativeChatGuard(adapter, { log })
+    expect(await guard.readOptions()).toMatchObject({
+      ok: false, error: { customerMessage: NATIVE_CHAT_CUSTOMER_MESSAGES.PROVIDER_UNAVAILABLE },
+    })
+    expect(log).toHaveBeenCalledWith('error', 'native-chat.read-options.failed', 'Codex 未响应（initialize）')
+    await guard.close()
   })
 
   it('creates the Codex directory when it is missing, and leaves it empty', async () => {

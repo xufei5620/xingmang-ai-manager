@@ -246,6 +246,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
   const catalog = createNativeChatCatalog({
     store, now: scope.now, getLease: scope.getLease, isCurrent: scope.isCurrent, emit: scope.emit,
     attachments, forgetTool: deps.forgetTool, listAccountModels: deps.listAccountModels, defaultProjectFolder: folders.defaultProjectFolder, log: deps.log,
+    answeredLate: () => void announceProviders(),
     async verifyProject(lease, entry) {
       const room = await rooms.open(lease, entry.conversationId)
       if (!room) return false

@@ -258,6 +258,7 @@ export function createNativeChatRuntimeFactory(deps: NativeChatRuntimeDependenci
             ...(deps.codexHome ? { env: { ...process.env, CODEX_HOME: deps.codexHome(lease) } } : {}),
             windowsExecutionMode: deps.windowsExecutionMode,
             resolveCommand: () => resolveTool('codex', process.env, deps.windowsExecutionMode),
+            onTiming: (step, milliseconds) => deps.onTiming?.({ providerId, step, milliseconds }),
           })
         case 'claude':
           return createClaudeNativeChatAdapter({
