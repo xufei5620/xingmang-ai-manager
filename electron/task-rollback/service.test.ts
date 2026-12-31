@@ -1403,6 +1403,52 @@ describe('command scans and safe restoration', () => {
     expect(JSON.parse(checkpoints[1]).rollbacks[0].undoFailed).toMatchObject([{ fileChangeId: ids[0], reasonCode: 'file-in-use' }])
   })
 
+  it.each([false, true])('can retry the unreadable second file after an interrupted restore (edited before retry: %s)', async (edited) => {
+    const service = create()
+    await begin(service)
+    for (const name of ['first.txt', 'second.txt', 'third.txt']) write(name, 'original')
+    const first = await change(service, 'first.txt', null)
+    const second = await change(service, 'second.txt', 'result')
+    const third = await change(service, 'third.txt', 'result')
+    await service.recorder.finishTask(taskId, 'completed')
+    const { record } = await rollBack(service)
+    const undo = { taskId, rollbackRecordId: record.rollbackRecordId }
+    // 第一份在移走前中断，第二份重开时被别的软件独占，连读取也不允许。
+    const saved = JSON.parse(fs.readFileSync(historyPath(), 'utf8'))
+    expect(saved.rollbacks[0].files[0].changeId).toBe(first)
+    saved.rollbacks[0].files[0].state = 'undo-pending'
+    fs.writeFileSync(historyPath(), JSON.stringify(saved))
+    const open = fs.promises.open
+    const lock = vi.spyOn(fs.promises, 'open').mockImplementation(async (file, ...args) => {
+      if (file === at('second.txt')) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      return open(file, ...args)
+    })
+    const reopened = create()
+    const result = unwrap(await reopened.domain.undoRollback(undo))
+    expect(result).toMatchObject({
+      executed: true, outcome: 'partial-succeeded', restoredToPreRollbackFileChangeIds: [first, third],
+      customerModifiedFiles: [], skippedFileChangeIds: [], keptFileCount: 0,
+      failedFiles: [{ fileChangeId: second, reasonCode: 'file-in-use', retryable: true }],
+      undoneRecord: { undone: false, canUndoRollback: true, canRetryUndoFailedFiles: true },
+    })
+    expect(await fileOf(reopened, 'second.txt')).toMatchObject({ modifiedByCustomerAfterRollback: false, customerModifiedAfterRollbackNotice: null })
+    lock.mockRestore()
+    expect([read('first.txt'), read('second.txt'), read('third.txt')]).toEqual([null, 'original', 'result'])
+    if (edited) write('second.txt', 'customer')
+    const retry = { ...undo, retryFileChangeIds: [second] }
+    const next = create()
+    const retried = unwrap(await next.domain.undoRollback(retry))
+    if (edited) {
+      expect(retried).toMatchObject({ executed: false, customerModifiedFiles: [{ fileChangeId: second }] })
+      expect(unwrap(await next.domain.undoRollback({ ...retry, customerFileChoices: [{ fileChangeId: second, decision: 'skip' }] })))
+        .toMatchObject({ skippedFileChangeIds: [second], keptFileCount: 1, undoneRecord: { undone: true, undoFailedFiles: [] } })
+    } else {
+      expect(retried).toMatchObject({ executed: true, restoredToPreRollbackFileChangeIds: [second], undoneRecord: { undone: true, undoFailedFiles: [] } })
+    }
+    expect(read('second.txt')).toBe(edited ? 'customer' : 'result')
+    expect(fs.readdirSync(bin)).toEqual(['0-first.txt'])
+  })
+
   it('remembers a kept edit separately from unattempted restores when interrupted again', async () => {
     let checkpoint = ''
     const service = create({ trashItem: async () => {

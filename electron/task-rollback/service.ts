@@ -959,7 +959,16 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     const settled = folder !== null && change.operation === null && change.pending === null
     const edited = settled && change.status !== 'rolled-back' && change.supersededBy === null
       && (change.uncertain || await wasEdited(folder, task, change, later).catch(() => true))
-    const editCount = settled && typeof applied === 'object' ? await countEditsAfterRollback(folder, change, applied).catch(() => 1) : 0
+    let editCount = 0
+    let readFailure: TaskRollbackFailedFile | undefined
+    if (settled && typeof applied === 'object') {
+      try {
+        editCount = await countEditsAfterRollback(folder, change, applied)
+      } catch (error) {
+        // 读不到不能算客户修改过，否则分工会自动保留这一份，解锁后也无法重试。
+        readFailure = explainFailure(change, error, folder)
+      }
+    }
     const relativeLocation = shownPath(change)
     const operation = describeOperation(change)
     const subsequentAiEdits: TaskFileSubsequentEdit[] = later.map((item) => ({
@@ -991,7 +1000,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       rollbackStatus: change.status,
       updatedAt: change.updatedAt,
     }
-    return { item, editCount }
+    return { item, editCount, readFailure }
   }
 
   function openFolder(task: StoredTask): ProjectFolder | null {
@@ -1007,6 +1016,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     if (folder && await recoverWrites(task, folder)) await save(task)
     const items: TaskRollbackFileItem[] = []
     const editCounts = new Map<string, number>()
+    const readFailures = new Map<string, TaskRollbackFailedFile>()
     const applied = new Map<string, AppliedFile | string>()
     for (const [index, rollback] of task.rollbacks.entries()) {
       const blocked = recycleBinRestrictions(rollback)
@@ -1024,11 +1034,12 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       if (change.operation === null && change.pending === null && changePaths(change).length === 0) continue
       // 答应了还没写的不列：列出来就等于说已经改了。
       if (change.pending !== null && (change.originalPath === null || change.after === null)) continue
-      const { item, editCount } = await buildItem(task, change, folder, applied.get(change.changeId))
+      const { item, editCount, readFailure } = await buildItem(task, change, folder, applied.get(change.changeId))
       items.push(item)
       if (editCount) editCounts.set(change.changeId, editCount)
+      if (readFailure) readFailures.set(change.changeId, readFailure)
     }
-    return { items, editCounts }
+    return { items, editCounts, readFailures }
   }
 
   function summarize(task: StoredTask, files: ReadonlyArray<TaskRollbackFileItem>): TaskRollbackTaskSummary {
@@ -1881,7 +1892,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         if (change && await isUsedByRunningTask(task, change)) return refuse('TASK_STILL_RUNNING', '另一个任务正在修改其中的文件，请等待完成或停止后再恢复。')
       }
       const seen = await restoreVersions(folder, available)
-      const { items, editCounts } = await buildItems(task)
+      const { items, editCounts, readFailures } = await buildItems(task)
       const customerModifiedFiles = items.filter((item) => item.modifiedByCustomerAfterRollback && files.some(({ changeId }) => changeId === item.fileChangeId))
       const confirmation = restoreChoices.get(rollback)
       restoreChoices.delete(rollback)
@@ -1905,9 +1916,12 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         if (!change) continue
         const reason = blocked.get(file)
         const blocker = restoreBlocker(rollback, file)
+        const readFailure = readFailures.get(file.changeId)
         failures.delete(file.changeId)
         if (reason || blocker) {
           failures.set(file.changeId, describeFailure(change, 'other', reason ?? '同名文件还在原位，未能恢复。', !reason && blocker?.state !== 'kept'))
+        } else if (readFailure) {
+          failures.set(file.changeId, readFailure)
         } else if (choices.get(file.changeId) === 'skip') {
           file.state = 'kept'
           skipped.push(file.changeId)
