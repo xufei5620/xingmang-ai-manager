@@ -189,6 +189,61 @@ describe('outgoing diagnostic text', () => {
       }))
     })
 
+    it('keeps unrelated URL paths after masking private components without exempting nearby text', () => {
+      const alternate = site === 'xm' ? 'api' : 'xm'
+      const page = appReleaseDownloadUrlFor(alternate).split('#')[0].slice('https://'.length)
+      for (const prefix of ['third.example/FixtureHost', 'third.example/samplePrefix', 'third.example/fixture@example.org',
+        'third.example/home/FixtureHost', 'fixture:samplePrefix@third.example/tools', 'third.example/FixtureHost/工具',
+        'third.example:9443/版本;v=2/FixtureHost', 'third.example/FixtureHost/scope:details']) {
+        const raw = 'https://' + prefix + '/' + other.realm + '/' + page + '?mode=private'
+        const safe = redactor.text(raw)
+        expect(safe).not.toMatch(/FixtureHost|samplePrefix|fixture|private/i)
+        expect(safe).toContain('/' + other.realm + '/' + page)
+        expect(scrub.text(raw)).toBe(safe)
+        expect(scrub.isClean(raw)).toBe(false)
+        expect(scrub.isClean(safe)).toBe(true)
+        expect(scrub.value({ link: raw })).toEqual({ link: safe })
+        expect(scrub.text(raw + ' ' + other.realm)).toBe(safe + ' [REDACTED]')
+        expect(scrub.text(safe.split('?')[0] + '，' + other.label)).toBe(safe.split('?')[0] + '，[REDACTED]')
+      }
+    })
+
+    it('keeps unrelated paths after masking the host but still checks our update directories', () => {
+      for (const host of ['FixtureHost.example', 'samplePrefix.third.example', '192.168.10.18']) {
+        const url = 'https://' + host + ':9443/' + other.feed + '/latest.yml'
+        const safe = redactor.text(url)
+        expect(safe).not.toMatch(/FixtureHost|samplePrefix|192\.168/)
+        expect(scrub.text(url)).toBe(safe)
+        expect(scrub.isClean(safe)).toBe(true)
+        expect(scrub.isClean(url)).toBe(false)
+      }
+      for (const identityNames of [['updatesnew'], ['shenfengwl']]) {
+        const guarded = createBundleRedactor({ ...context, packageSite: site, identityNames })
+        const url = 'https://updatesnew.shenfengwl.fun/' + other.feed + '/latest.yml'
+        expect(guarded.text(url)).toContain('/[REDACTED]/latest.yml')
+      }
+    })
+
+    it('conceals the entire other download section when privacy rules mask parts of the fragment', () => {
+      const alternate = site === 'xm' ? 'api' : 'xm'
+      for (const link of [appReleaseDownloadUrlFor(alternate), claudeDesktopOfflinePackagesUrlFor(alternate)]) {
+        expect(scrub.text(link.slice('https://'.length) + '-more')).toBe('[REDACTED]')
+        const [first, last] = new URL(link).hash.slice(1).split('-')
+        for (const collision of [
+          { identityNames: ['guide', first] }, { identityNames: ['docs'], secrets: [last] },
+          { identityNames: ['solov'], secrets: ['manager#' + first.slice(0, 3)] },
+        ]) {
+          const guarded = createBundleRedactor({ ...context, packageSite: site, ...collision })
+          for (const address of [link.slice('https://'.length), link, encodeURIComponent(link)]) {
+            const error = '下载失败 ' + address + ' ENOTFOUND'
+            expect(guarded.text(error)).toBe('下载失败 [REDACTED] ENOTFOUND')
+            expect(guarded.value({ error })).toEqual({ error: '下载失败 [REDACTED] ENOTFOUND' })
+            expect(guarded.isClean(error)).toBe(false)
+          }
+        }
+      }
+    })
+
     it('conceals the whole alternate download link even when a privacy rule overlaps it', () => {
       const alternate = site === 'xm' ? 'api' : 'xm'
       for (const collision of [{ identityNames: ['docs'] }, { identityNames: ['guide'] }, { secrets: ['manager'] }, { secrets: ['solov'] }]) {

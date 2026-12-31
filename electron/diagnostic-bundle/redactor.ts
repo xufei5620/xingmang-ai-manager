@@ -1,5 +1,6 @@
 // @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
 import { appReleaseDownloadUrlFor } from '../app-download-page'
+import { claudeDesktopOfflinePackagesUrlFor } from '../claude-desktop-install-failure'
 import type { PackageSite } from '../package-site'
 import { credentialArgumentValues, isSecretFree, isSensitiveField, maskEmailAddresses, redactSecretPatterns } from '../redaction-patterns'
 import { sub2ApiSupportServiceUrl, supportServiceUrl } from '../relay-sites'
@@ -7,21 +8,22 @@ import { cutAtBreak, decodePercent, redactTruncatedSuffix, redactWrappedSecrets,
 
 // 崩溃报告也会在启动时用到这里。只依赖文本规则和静态站点表，不加载诊断服务和它依赖的各个工具。
 
-export const bundleRedactorVersion = 12
+export const bundleRedactorVersion = 13
 
-// 只在核对站点用词时跳过第三方网址中的同名路径。两站的更新目录和客服标识由路径区分，仍要查。
-const unrelatedUrl = /https?:\/\/(?!(?:[\w-]+\.)*(?:solov\.cc|shenfengwl\.fun|work\.weixin\.qq\.com)(?=[:/]))(?:[\w-]+\.)+[\w-]+(?::\d{1,5})?\/[\w./%~+-]*/i
+const hostLabel = /(?:[\w-]|\[(?:USER|REDACTED)\])+/
+// 脱敏后的占位符、半遮的邮箱都可能在目录中。只在后面还有斜杠时认中文目录，避免吞掉网址后面的说明。
+const unrelatedPath = /(?:(?:[\p{L}\p{M}\p{N}_.%~+*@;=()&-]|:(?!\/)|\[(?:USER|REDACTED|IP)\])*\/)*[\w.%~+*@-]*/iu
 
-function packageReferences(labels: RegExp, ids: RegExp, hosts: RegExp, supportUrl: string): RegExp {
+function packageReferences(labels: RegExp, ids: RegExp, hosts: RegExp, supportUrl: string): string {
   const boundary = String.raw`(?![\w-]|\.[\w-])`
   const address = String.raw`(?:https?://)?(?:${hosts.source})\.solov\.cc${boundary}(?::\d{1,5})?(?:/[\w./%~+-]*)?(?:\?\[REDACTED\])?`
   // 两站共用客服域名，路径末尾的标识也可能单独出现在旧日志里。
   const supportId = supportUrl.slice(supportUrl.lastIndexOf('/') + 1)
   const support = escapeRegExp(supportUrl) + '|' + escapeRegExp(supportId)
-  return new RegExp(String.raw`(${unrelatedUrl.source})|${labels.source}|(?<![\w.-])(?:(?:${ids.source}|${support})${boundary}|${address})`, 'gi')
+  return String.raw`${labels.source}|(?<![\w.-])(?:(?:${ids.source}|${support})${boundary}|${address})`
 }
 
-const otherPackageReferences: Readonly<Record<PackageSite, RegExp>> = {
+const otherPackageReferences: Readonly<Record<PackageSite, string>> = {
   xm: packageReferences(/历史账[号户]|历史站|老站|旧站/, /solov-api|sub2api|api-account|xingmang-manager-api/,
     /api(?:-direct)?|invoice-api|docs-sub/, sub2ApiSupportServiceUrl),
   api: packageReferences(/星芒账[号户]|星芒站/, /solov|new-api|xm-account|xingmang-manager/,
@@ -131,7 +133,7 @@ const otherPosixPath = new RegExp(`(?<=^|[\\s"'\`(\\[{=:：（“])\\/(?!v\\d+\\
 
 // 路径里紧跟在这几个目录后面的一段就是人名（或者写着人名的盘名），后面还有没有内容都不留。
 // 名字里可以有空格；停在这一层时后面可能还接着说话，宁可多去掉几个字，但不越过下一个路径的开头。
-const personalFolder = /([\\/]{1,4}(?:Users|Documents and Settings|home|Volumes|media)[\\/]{1,4})(?:(?!\s+(?:[A-Za-z]:[\\/]|[\\/]))[^\\/:*?"<>|\r\n,;，。；）)\]}]){1,255}/gi
+const personalFolder = /([\\/]{1,4}(?:Users|Documents and Settings|home|Volumes|media)[\\/]{1,4})(?:\[USER\](?=[\\/])|(?:(?!\s+(?:[A-Za-z]:[\\/]|[\\/]))[^\\/:*?"<>|\r\n,;，。；）)\]}]){1,255})/gi
 
 // 前面已经换成 ~ 这类记号的个人目录：下面的文件夹名、文件名还是客户自己起的。
 const labelledPath = /(~|%USERPROFILE%|\[CODEX_HOME\])((?:[\\/]{1,4}[^\\/:*?"<>|\r\n]{1,255}(?=[\\/])){0,64}[\\/]{1,4}[^\\/:*?"'<>|\r\n\s,;)\]}，。；）]{0,255})/gi
@@ -278,17 +280,33 @@ export function createBundleRedactor(context: BundleRedactionContext): BundleRed
   const secretForms = [...new Set(secrets.flatMap((entry) => [entry, encodeURIComponent(entry)]))]
     .sort((left, right) => right.length - left.length)
 
-  const otherPackage = context.packageSite && otherPackageReferences[context.packageSite]
+  const otherPackage = context.packageSite && otherPackagePattern(context.packageSite)
   const otherRoute = context.packageSite && (context.packageSite === 'xm' ? 'solov-api' : 'solov')
-  // 安装包和离线包共用同一页。用经过同样脱敏的地址认整条指引，不能先截断邮箱、凭据或已知值。
-  const download = context.packageSite && new URL(appReleaseDownloadUrlFor(context.packageSite === 'xm' ? 'api' : 'xm'))
-  const page = download && escapeRegExp(hideNames(hideKnownSecrets(download.host + download.pathname)))
-  const otherDownload = page && new RegExp(String.raw`(?<![\w./-])(?:https?://)?${page}(?![\w./-])(?:\?\[REDACTED\]|#[\w-]+)?`, 'gi')
+
+  function otherPackagePattern(site: PackageSite): RegExp {
+    function maskedAddress(raw: string): string {
+      return escapeRegExp(hideNames(hideKnownSecrets(raw)))
+    }
+
+    // 只跳过第三方网址。两站的更新目录和客服标识由路径区分，主机名被遮过也要查。
+    const hosts = ['solov.cc', 'shenfengwl.fun', 'work.weixin.qq.com']
+    const reserved = [...new Set(hosts.flatMap((host) => [escapeRegExp(host), maskedAddress(host)]))].join('|')
+    const subdomain = String.raw`(?:${hostLabel.source}\.)`
+    const unrelatedHost = String.raw`https?://(?:\[REDACTED\]@)?(?!${subdomain}*(?:${reserved})(?=[:/]))(?:${subdomain}+[\w-]+|\[IP\])(?::\d{1,5})?/`
+
+    const alternate = site === 'xm' ? 'api' : 'xm'
+    const download = new URL(appReleaseDownloadUrlFor(alternate))
+    const offline = new URL(claudeDesktopOfflinePackagesUrlFor(alternate))
+    // 裸地址保留章节名，已知值可能连同 # 一起被换掉。先认经过相同脱敏的完整指引，再认共用的页面。
+    const sections = [download, offline].map((url) => maskedAddress(url.host + url.pathname + url.hash)).join('|')
+    const page = maskedAddress(download.host + download.pathname)
+    const link = String.raw`(?<![\w./-])(?:https?://)?(?:(?:${sections})(?![\w-])|${page}(?![\w./-])(?:\?\[REDACTED\]|#[\w-]+)?)`
+    return new RegExp(String.raw`(${unrelatedHost}${unrelatedPath.source})|${link}|${otherPackageReferences[site]}`, 'giu')
+  }
 
   function hideOtherPackage(value: string): string {
-    if (!otherPackage || !otherDownload) return value
-    return value.replace(otherDownload, redacted)
-      .replace(otherPackage, (_match, unrelated: string | undefined) => unrelated ?? redacted)
+    if (!otherPackage) return value
+    return value.replace(otherPackage, (_match, unrelated: string | undefined) => unrelated ?? redacted)
   }
 
   function hideKnownSecrets(value: string): string {
