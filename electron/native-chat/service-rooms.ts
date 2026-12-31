@@ -5,10 +5,10 @@ import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatHistoryPage, NativeChatHistoryReadInput } from './history'
 import { readHistoryChangeAction } from './history/transcript'
 import { hasRetiredFingerprint } from './service-index-tidy'
-import type { ChatInheritedStop, ChatQuotaReceipt, ChatSkillTurn, IndexedConversation, NativeChatIndexStore } from './service-model'
+import type { ChatInheritedStop, ChatQuotaReceipt, ChatSendReceipt, ChatSkillTurn, IndexedConversation, NativeChatIndexStore } from './service-model'
 import type { NativeChatQuestionLog } from './service-question-log'
 import { restoreQuitText, type QuitAnswer } from './service-quit-answer'
-import { needsTurnMatch, quotaFingerprint, settleStaleTurn } from './service-receipts'
+import { needsTurnMatch, quotaFingerprint, settleStaleTurn, submission } from './service-receipts'
 import { failure, reject, ServiceFault, type ChatScope } from './service-scope'
 import type { NativeChatStream } from './service-stream'
 import { removeSkillLine } from './skill-names'
@@ -262,6 +262,31 @@ export function isOtherTurnAfterManualStop(record: IndexedConversation, turnId: 
     && quotaFingerprint(record.conversationId, turnId) !== receipt.nativeTurnDigest
 }
 
+// Before native turn IDs were recorded, an unrelated turn could fill a gap
+// without changing the count. Require a unique question and the original
+// send receipt. History attachment IDs cannot identify the original files.
+function matchesStoppedRequest(
+  messages: readonly ChatMessageRecord[], record: IndexedConversation, receipt: ChatSendReceipt,
+): boolean {
+  const questions = messages.filter(message => message.role === 'user')
+  const last = questions.at(-1)
+  if (receipt.status !== 'accepted' || !last || last.turnId !== messages.at(-1)?.turnId || last.attachments?.length) return false
+  if (questions.slice(0, -1).some(other => other.turnId === last.turnId || other.content === last.content)) return false
+  const input = { conversationId: record.conversationId, clientRequestId: receipt.requestId, text: last.content, skillIds: last.skillIds }
+  try {
+    // A caller can use defaults or send the panel's explicit choices. A
+    // changed selection or redacted question must not fall back to a preview.
+    return submission(input).digest === receipt.digest || submission({
+      ...input, modelId: record.modelId ?? undefined, reasoningEffort: record.reasoningEffort ?? undefined,
+      permissionMode: record.permissionMode ?? undefined, interactionMode: record.interactionMode ?? undefined,
+      fastMode: record.fastMode ?? undefined,
+    }).digest === receipt.digest
+  } catch (error) {
+    if (error instanceof ServiceFault && error.detail.code === 'INVALID_INPUT') return false
+    throw error
+  }
+}
+
 // Codex can acknowledge a question but stop before writing it to history.
 // A separate local ending keeps the previous answer intact. A manual stop
 // retains the actual progress flag. Missing history alone blocks taking it up.
@@ -269,8 +294,9 @@ function restoreMissingTurn(messages: ChatMessageRecord[], record: IndexedConver
   const last = messages.at(-1)
   const receipt = record.receipts.at(-1)
   const reason = record.lastStopReason
-  if (!receipt || record.activeTurnId || record.providerId !== 'codex' || last?.turnId === receipt.turnId
+  if (!receipt || record.activeTurnId || record.providerId !== 'codex'
     || !reason || !needsTurnMatch(record)) return false
+  if (last?.turnId === receipt.turnId && (receipt.nativeTurnDigest || reason !== 'user-stopped')) return false
   const recorded = last?.createdAt.slice(0, 19)
   const interrupted = record.updatedAt.slice(0, 19)
   const later = recorded && recorded > interrupted
@@ -280,10 +306,9 @@ function restoreMissingTurn(messages: ChatMessageRecord[], record: IndexedConver
     // A later answer in the tool supersedes the interruption, even in the same second.
     for (const id of turns) if (quotaFingerprint(record.conversationId, id) === receipt.nativeTurnDigest) return false
   } else if (reason === 'user-stopped') {
-    // A manual stop can offer to resend verbatim. With no native ID, only a
-    // complete one-to-one history can associate it with the last question.
     const accepted = record.receipts.filter(item => item.status === 'accepted').length
-    if (complete && !record.retiredRequests && !later && turns.size === accepted) return false
+    if (complete && !record.retiredRequests && !later && turns.size === accepted
+      && matchesStoppedRequest(messages, record, receipt)) return false
   } else {
     // Older indexes have no native ID. The timestamp of an answer may be
     // the start of its turn. Only a full history with fewer turns proves a gap.

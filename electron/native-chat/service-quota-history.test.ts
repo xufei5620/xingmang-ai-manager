@@ -280,12 +280,13 @@ describe('interrupted turns after restarting the service', () => {
     expect(f.beginTurn).toHaveBeenCalledTimes(2)
   })
 
-  async function stopSecondTurn(progress: boolean) {
+  async function stopSecondTurn(progress: boolean, panelSite?: 'xm' | 'api') {
     let time = start
     const f = fixture({ scriptsByRequestId: {
       first: { turnId: 'first-native', deltas: ['已经做完'] },
       second: { turnId: 'second-native', delayMs: 60_000 },
     } }, { now: () => new Date(time).toISOString() })
+    if (panelSite && panelSite !== account.siteId) await f.switchTo({ ...account, siteId: panelSite })
     const conversationId = await f.create()
     const firstText = '写甲的说明'
     const secondText = '核对乙的字数'
@@ -293,7 +294,10 @@ describe('interrupted turns after restarting the service', () => {
     await f.idle()
     time += 75_000
     f.hasForwarded.mockReturnValue(progress)
-    const sent = take(await f.chat.sendMessage({ ...f.input(conversationId, 'second'), text: secondText }))
+    const options = path.join(__dirname, '../../xingmang/panels/host/chat/provider-options.ts')
+    const { toExplicitOptions } = await import(/* @vite-ignore */ pathToFileURL(options).href)
+    const choices = panelSite ? toExplicitOptions(await f.read(conversationId)) : {}
+    const sent = take(await f.chat.sendMessage({ ...f.input(conversationId, 'second'), ...choices, text: secondText }))
     if (!sent.accepted) throw new Error('Expected the second question to be accepted')
     if (progress) {
       const tool = f.operations.at(-1)!
@@ -355,6 +359,33 @@ describe('interrupted turns after restarting the service', () => {
     expect(decideTakeUp({ detail: unverified }, progress)).toEqual({ kind: 'look' })
     const matched = f.build({ history: history([...first, ...second]) })
     expect(decideTakeUp({ detail: take(await matched.getConversation({ conversationId })) }, progress))
+      .toEqual(progress ? { kind: 'continue' } : { kind: 'retry', turnId: 'second-native' })
+    expect(f.beginTurn).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    ['xm', false], ['xm', true], ['api', false], ['api', true],
+  ] as const)('does not take up a different last question with the same turn count on %s (progress: %s)', async (siteId, progress) => {
+    const { f, conversationId, sent, first, second, secondText, decideTakeUp } = await stopSecondTurn(progress, siteId)
+    const lease = { ...account, siteId }
+    await f.store.update(lease, index => { delete index.conversations[0].receipts[1].nativeTurnDigest })
+    expect(JSON.parse(encodeNativeChatIndex(lease, await f.store.read(lease))).version).toBe(4)
+    const other = codex('other-native', 'interrupted', progress ? 'partial' : undefined, '核对丙的字数')
+    const again = f.build({ history: history([...first, ...other]) })
+    const opened = take(await again.getConversation({ conversationId }))
+    expect.soft(decideTakeUp({ detail: opened }, progress)).toEqual({ kind: 'look' })
+    expect.soft(opened.messages.slice(0, -1)).toEqual([...first, ...other])
+    expect.soft(opened.messages.at(-1)).toMatchObject({
+      turnId: sent.turnId, historyMissing: true, hasProgress: progress, requestSent: progress,
+    })
+    const last = take(await again.getConversation({ conversationId, limit: 1 }))
+    expect.soft(decideTakeUp({ detail: last }, progress)).toEqual({ kind: 'look' })
+    // Neither the number of turns nor a partial answer proves which question was stopped.
+    const duplicate = codex('other-native', 'completed', undefined, secondText)
+    const repeated = f.build({ history: history([...duplicate, ...second]) })
+    expect.soft(decideTakeUp({ detail: take(await repeated.getConversation({ conversationId })) }, progress)).toEqual({ kind: 'look' })
+    const original = f.build({ history: history([...first, ...second]) })
+    expect(decideTakeUp({ detail: take(await original.getConversation({ conversationId })) }, progress))
       .toEqual(progress ? { kind: 'continue' } : { kind: 'retry', turnId: 'second-native' })
     expect(f.beginTurn).toHaveBeenCalledTimes(2)
   })

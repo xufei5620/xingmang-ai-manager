@@ -1,9 +1,49 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { newsBot } from '../../fixtures/bots'
-import type { ToastMessage } from '../../ui/Toast'
+import { createToastQueue, type ToastMessage } from '../../ui/Toast'
 import { createMemoryUndo, type MemoryApi } from './memory-undo'
 
 describe('news memory undo across page visits', () => {
+  it.each([false, true])('retires a re-marked news undo even while the old notice stays open (grouped: %s)', async grouped => {
+    vi.useFakeTimers()
+    const scope = new AbortController()
+    const { companionId, name: companionName } = newsBot
+    const original = { memoryId: 'preference', text: '减少此类内容：手机' }
+    const manual = { ...original, memoryId: 'manual' }
+    const empty = { ...newsBot, memories: [] }
+    const saved: string[] = []
+    const api: MemoryApi = {
+      async getCompanion() { return { ok: true, data: empty } },
+      async removeMemory() { return { ok: true, data: empty } },
+      async saveMemory(input) {
+        saved.push(input.restoreId!)
+        return { ok: true, data: { ...newsBot, memories: [manual] } }
+      },
+    }
+    let shown: ToastMessage | undefined
+    const queue = createToastQueue(message => { shown = message })
+    const undo = createMemoryUndo(scope.signal, () => api, queue.show)
+    const remove = (item: typeof original) => undo.remove({ companionId, companionName, ...item }, (_, write) => write())
+    try {
+      await remove(original)
+      if (grouped) await remove(manual)
+      const old = shown
+      expect(old?.actionLabel).toBe('撤销')
+      await vi.advanceTimersByTimeAsync(5000)
+      undo.observe({ ...newsBot, memories: [original] })
+      undo.observe(empty)
+      expect.soft(shown?.actionLabel).toBe(grouped ? '撤销' : undefined)
+      old?.onAction?.()
+      expect.soft(saved).toEqual([])
+      shown?.onAction?.()
+      expect(saved).toEqual(grouped ? [manual.memoryId] : [])
+    } finally {
+      scope.abort()
+      queue.dispose()
+      vi.useRealTimers()
+    }
+  })
+
   it.each([false, true])('restores only the last deletion when the first reply arrives late (already undone: %s)', async (alreadyUndone) => {
     const scope = new AbortController()
     const toasts: ToastMessage[] = []

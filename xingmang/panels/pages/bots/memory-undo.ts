@@ -34,6 +34,7 @@ export function createMemoryUndo(scope: AbortSignal, service: () => MemoryApi, s
   const listeners = new Set<Listener>()
   const checks = new Set<Check>()
   const unobservedWrites = new Set<Check>()
+  const offers = new Set<(companionId: string, ids: ReadonlySet<string>) => void>()
   let retries: MemoryRetry[] = []
   let group: Group | undefined
 
@@ -51,8 +52,11 @@ export function createMemoryUndo(scope: AbortSignal, service: () => MemoryApi, s
 
   // 同一编号再次出现时，原来的重试就永久失效。之后客户可能又改了它，甚至又删了它。
   function observe(bot: CompanionDetail): void {
-    if (scope.aborted || (!retries.length && !checks.size && !unobservedWrites.size)) return
+    if (scope.aborted || (!retries.length && !checks.size && !unobservedWrites.size && !offers.size)) return
     const ids = new Set(bot.memories.map(({ memoryId }) => memoryId))
+    if (bot.result?.kind === 'news') {
+      for (const update of [...offers]) update(bot.companionId, ids)
+    }
     // 切页后可能已经读到写入结果，甚至又编辑过。旧回话只能结束那次操作，不能再发布整份旧详情。
     for (const check of unobservedWrites) {
       if (check.item.companionId !== bot.companionId) continue
@@ -147,6 +151,20 @@ export function createMemoryUndo(scope: AbortSignal, service: () => MemoryApi, s
       actionLabel: '撤销',
       actionGroup: batch.actionGroup,
       signal: scope,
+      // 鼠标停在提示上或提示还在排队时，合并期可能早已结束。重标后原编号已经回来，
+      // 此后即使再取消也不能用旧按钮恢复它。同批其他记忆的撤销照留。
+      until(dismiss) {
+        function update(companionId: string, ids: ReadonlySet<string>): void {
+          if (batch.items !== items) return
+          const remaining = items.filter(item => item.companionId !== companionId || !ids.has(item.memoryId))
+          if (remaining.length === items.length) return
+          batch.items = remaining
+          if (remaining.length) offer(batch, enqueue)
+          else dismiss()
+        }
+        offers.add(update)
+        return () => { offers.delete(update) }
+      },
       onAction() {
         if (batch.items !== items || scope.aborted) return
         batch.items = []
@@ -187,6 +205,7 @@ export function createMemoryUndo(scope: AbortSignal, service: () => MemoryApi, s
   scope.addEventListener('abort', () => {
     clearTimeout(group?.timer)
     group = undefined
+    offers.clear()
     checks.clear()
     unobservedWrites.clear()
     retries = []
