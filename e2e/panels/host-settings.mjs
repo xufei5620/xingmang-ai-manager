@@ -2584,11 +2584,16 @@ export default function register({ check, open, visit }) {
     await toast.getByText('新账号的提示').waitFor()
   })
 
+  async function openWorksFolderToast(page) {
+    await openHost(page, { domains: ['deviceData', 'settings', 'storage'], folder: { state: 'missing', displayLocation: null } })
+    const action = page.locator('.xm-toast', { hasText: '尚未设置素材文件夹' }).getByRole('button', { name: '设置' })
+    await action.waitFor()
+    return action
+  }
+
   check('a works folder toast closes the account menu before opening settings by mouse or keyboard', async (page) => {
     for (const byKeyboard of [false, true]) {
-      await openHost(page, { domains: ['deviceData', 'settings', 'storage'], folder: { state: 'missing', displayLocation: null } })
-      const action = page.locator('.xm-toast', { hasText: '尚未设置素材文件夹' }).getByRole('button', { name: '设置' })
-      await action.waitFor()
+      const action = await openWorksFolderToast(page)
       await openAccountMenu(page)
       const menu = page.getByRole('menu', { name: '账号', exact: true, includeHidden: true })
       await menu.waitFor()
@@ -2597,6 +2602,39 @@ export default function register({ check, open, visit }) {
       const dialog = settings(page)
       await dialog.getByRole('button', { name: '选择位置' }).waitFor()
       assert.equal(await menu.count(), 0)
+      assert.ok(await dialog.evaluate((element) => element.contains(document.activeElement)))
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'detached' })
+      assert.equal(await menu.count(), 0)
+    }
+  })
+
+  check('Tab reaches the works folder toast after Escape closes the account menu', async (page) => {
+    // locator.press 会先把焦点移到按钮上，测不出它被 Tab 跳过。
+    async function tabTo(button, name) {
+      const stops = await page.locator('button, input, textarea, select, a[href], [tabindex]').count()
+      for (let i = 0; i < stops; i++) {
+        await page.keyboard.press('Tab')
+        if (await button.evaluate((element) => element === document.activeElement)) return
+      }
+      assert.fail(`Tab did not reach ${name}`)
+    }
+
+    for (const width of [960, 1280]) {
+      await page.setViewportSize({ width, height: 560 })
+      const action = await openWorksFolderToast(page)
+      const account = page.getByRole('button', { name: '示例', exact: false }).first()
+      const menu = page.getByRole('menu', { name: '账号', exact: true, includeHidden: true })
+      await tabTo(account, 'the account button')
+      await page.keyboard.press('Enter')
+      await menu.waitFor()
+      await page.keyboard.press('Escape')
+      await menu.waitFor({ state: 'detached' })
+      assert.ok(await account.evaluate((button) => button === document.activeElement))
+      await tabTo(action, 'the works folder settings button')
+      await page.keyboard.press('Enter')
+      const dialog = settings(page)
+      await dialog.getByRole('button', { name: '选择位置' }).waitFor()
       assert.ok(await dialog.evaluate((element) => element.contains(document.activeElement)))
       await page.keyboard.press('Escape')
       await dialog.waitFor({ state: 'detached' })
