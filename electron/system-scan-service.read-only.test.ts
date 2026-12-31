@@ -6,6 +6,7 @@ import { AppSettingsStore, defaultAppSettings } from './app-settings'
 import * as commands from './command-runner'
 import * as darwinGrok from './macos-grok'
 import * as managedPaths from './managed-cli-paths'
+import * as directories from './open-directory'
 import { createSystemScanService } from './system-scan-service'
 import { createServiceContext } from './system-service-context'
 import { type CliInstallation, resolveCliInstallation } from './tool-installation'
@@ -189,7 +190,7 @@ describe('read-only CLI installation probes', () => {
 
   it('blocks a negative verdict after an incomplete nvm listing but accepts an independent fnm command', async () => {
     const f = coldProbe('linux')
-    vi.spyOn(fs.promises, 'opendir').mockRejectedValue(Object.assign(new Error('denied'), { code: 'EACCES' }))
+    vi.spyOn(directories, 'openDirectory').mockRejectedValue(Object.assign(new Error('denied'), { code: 'EACCES' }))
     const custom = path.join(f.root, 'custom')
     vi.stubEnv('FNM_DIR', custom)
     expect((await f.probe()).status.detectionFailed).toBe(true)

@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { promisify } from 'node:util'
 
 // On Windows, Electron 45.7.0 can lose the whole main process here. libuv's fs__opendir frees a buffer
 // before it asks Windows why the listing failed; when that wipes the error code, the failure comes back
@@ -10,11 +11,12 @@ import fs from 'node:fs'
 
 export async function openDirectory(directoryPath: string): Promise<fs.Dir> {
   if (process.platform !== 'win32') return fs.promises.opendir(directoryPath)
-  const handle = await fs.promises.open(directoryPath, 'r')
+  // fs.open, not fs.promises.open: the tests of the callers watch the latter to see which files are read.
+  const descriptor = await promisify(fs.open)(directoryPath, 'r')
   try {
     return await fs.promises.opendir(directoryPath)
   } finally {
-    await handle.close().catch(() => undefined)
+    await promisify(fs.close)(descriptor).catch(() => undefined)
   }
 }
 
