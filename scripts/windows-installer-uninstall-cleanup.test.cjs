@@ -1024,31 +1024,64 @@ test('the clear-login choice describes both the records erased and the work kept
   }
 })
 
-function cleanupNotice(code, clear, installed = true) {
+function cleanupNotice(code, clear, installed = true, silent = false) {
   const installDir = 'C:\\Program Files\\App'
   const rt = createNsisRuntime({
-    installDir, buildUninstaller: true, cleanupExitCode: code,
+    installDir, buildUninstaller: true, cleanupExitCode: code, silent,
     disk: new Map([[installDir, installed ? [HISTORICAL_EXECUTABLE] : []]]),
   })
   rt.vars.set('xingmangClearLogin', clear ? '1' : '0')
   rt.vars.set('R0', 'saved')
+  rt.vars.set('R1', 'first')
+  rt.vars.set('R2', 'second')
   assert.ok(['return', 'done'].includes(rt.runFunction('un.xingmangUninstallCleanup').outcome))
   assert.equal(rt.vars.get('R0'), 'saved')
+  assert.equal(rt.vars.get('R1'), 'first')
+  assert.equal(rt.vars.get('R2'), 'second')
   assert.equal(rt.execCalls.length, installed ? 1 : 0)
   if (installed) assert.equal(rt.execCalls[0].includes('--xingmang-clear-login'), clear)
+  if (installed) assert.equal(rt.execCalls[0].includes(' xingmang-record-status-v1 '), clear)
   assert.ok(rt.messageBoxes.length <= 1)
   return rt.messageBoxes[0]?.text ?? ''
 }
 
-test('an explicitly requested clear reports partial cleanup, another user and missing helpers without blocking', () => {
-  assert.equal(cleanupNotice(0, true), '')
-  for (const code of [16, 17, 80, 32, 8, 2, 4, null]) {
+test('a checked uninstall requires a completed cleanup before reporting only non-login failures', () => {
+  for (const code of [0, 1, 2, 5, 16, 64, 65536 + 8, -1073741819]) {
+    assert.match(cleanupNotice(code, true), /无法确认登录记录/)
+    assert.doesNotMatch(cleanupNotice(code, true), /未报错/)
+  }
+  for (const code of [1, 2, 5, 64, 71]) {
+    assert.match(cleanupNotice(65536 | code, true), /登录记录清理未报错/)
+  }
+  assert.equal(cleanupNotice(65536, true), '')
+})
+
+test('the uninstaller lists only the record categories left behind in one warning', () => {
+  const categories = ['星芒账号和密码', '手机遥控记录', '开票登录记录', '邮件汇报', '内置画图技能', 'DeepSeek 账号记录']
+  for (const [index, name] of categories.entries()) {
+    const code = 65536 | 16 | (128 << index)
+    const message = cleanupNotice(code, true)
+    assert.deepEqual(categories.filter((label) => message.includes(label)), [name])
     assert.equal(cleanupNotice(code, false), '')
+  }
+  const combined = cleanupNotice(65536 | 16 | 512 | 1024 | 2048 | 1, true)
+  assert.deepEqual(categories.filter((label) => combined.includes(label)), categories.slice(2, 5))
+  const unknown = cleanupNotice(65536 | 16 | 8192 | 256, true)
+  assert.match(unknown, /无法确认.*账号/)
+  assert.match(unknown, /保留/)
+  assert.deepEqual(categories.filter((label) => unknown.includes(label)), categories.slice(1))
+})
+
+test('an explicitly requested clear reports partial cleanup, another user and missing helpers without blocking', () => {
+  assert.equal(cleanupNotice(65536, true), '')
+  for (const code of [16, 17, 80, 32, 8, 2, 4, null, 65552, 65553, 65616, 73744]) {
+    assert.equal(cleanupNotice(code, false), '')
+    assert.equal(cleanupNotice(code, true, true, true), '')
     const message = cleanupNotice(code, true)
     assert.match(message, /登录记录/)
     assert.match(message, /重新安装|重装|联系.*客服/)
     if (code === 32) assert.match(message, /另一个管理员|原.*账号/)
-    if (code === 16 || code === 17 || code === 80) assert.match(message, /没能|未能|未全部|没清|未清/)
+    if ([16, 17, 80, 65552, 65553, 65616].includes(code)) assert.match(message, /没能|未能|未全部|没清|未清/)
     if (code === 2) assert.match(message, /开机/)
   }
   assert.equal(cleanupNotice(0, false, false), '')

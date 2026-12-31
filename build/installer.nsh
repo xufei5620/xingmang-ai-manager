@@ -49,6 +49,8 @@
 # 测试钉住。卸载页勾了「同时清除登录记录」时跟在上面那个参数后面传给程序；静默卸载
 # 没有页面可勾，在卸载程序自己的命令行上带同一个参数，效果等于勾上。
 !define XINGMANG_CLEAR_LOGIN_ARGUMENT "--xingmang-clear-login"
+# 固定的回执格式名，只决定退出码的格式，不改变清理范围。
+!define XINGMANG_RECORD_STATUS_ARGUMENT "xingmang-record-status-v1"
 
 # 装到 Program Files 以外时给安装目录设的权限。
 #
@@ -624,6 +626,14 @@ Var xingmangAppAction
   !endif
 !macroend
 
+# 与 uninstall-cleanup.ts 的 recordStatusBits 对齐。只列固定类别，不显示账号或文件名。
+!macro xingmangListRemainingRecord BIT CATEGORY
+  IntOp $R1 $R0 & ${BIT}
+  ${If} $R1 != 0
+    StrCpy $R2 "$R2$\r$\n· ${CATEGORY}"
+  ${EndIf}
+!macroend
+
 !macro customHeader
   !ifndef BUILD_UNINSTALLER
     !insertmacro xingmangAppFunctions ""
@@ -936,7 +946,7 @@ Var xingmangAppAction
       ClearErrors
       ${If} $xingmangClearLogin == "1"
         DetailPrint "正在清除登录记录。"
-        ExecWait '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" ${XINGMANG_UNINSTALL_CLEANUP_ARGUMENT} ${XINGMANG_CLEAR_LOGIN_ARGUMENT}' $R0
+        ExecWait '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" ${XINGMANG_RECORD_STATUS_ARGUMENT} ${XINGMANG_UNINSTALL_CLEANUP_ARGUMENT} ${XINGMANG_CLEAR_LOGIN_ARGUMENT}' $R0
       ${Else}
         ExecWait '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" ${XINGMANG_UNINSTALL_CLEANUP_ARGUMENT}' $R0
       ${EndIf}
@@ -950,27 +960,49 @@ Var xingmangAppAction
         ${If} $xingmangClearLogin == "1"
           MessageBox MB_OK|MB_ICONEXCLAMATION "这次使用了另一个管理员账号，原账号的登录记录没有清除。请先不要把电脑交给别人。请回到原账号重新安装星芒并清除记录，或联系客服。" /SD IDOK
         ${EndIf}
-      ${ElseIf} $R0 != 0
-        # 退出码只给排查的人看，单独一行，不混进给用户读的那句。
-        DetailPrint "卸载清理已完成，有几项没清掉，不影响卸载。"
-        DetailPrint "（排查用代码：$R0）"
-        ${If} $xingmangClearLogin == "1"
-          # 同时有几项没清掉时也只问一次。先看登录记录这一位，再区分其他清理和异常退出。
-          Push $R1
-          IntOp $R1 $R0 & 16
-          ${If} $R1 != 0
-            MessageBox MB_OK|MB_ICONEXCLAMATION "登录记录未全部清除。请先不要把电脑交给别人。请关闭其他程序，用原来的电脑账号重新安装星芒，再卸载并勾选清除。如仍未清除，请联系客服。" /SD IDOK
-          ${Else}
-            # 只含代理 (1)、开机项 (2)、代理超时 (4)、工具提醒 (64) 才能确定没有登录清理错误。
-            IntOp $R1 $R0 & 71
-            ${If} $R1 == $R0
-              MessageBox MB_OK|MB_ICONEXCLAMATION "登录记录清理未报错。开机启动、工具提醒或系统代理有未清理的项目，请查看卸载详情或联系客服。" /SD IDOK
-            ${Else}
-              MessageBox MB_OK|MB_ICONEXCLAMATION "无法确认登录记录是否已清除。请先不要把电脑交给别人，请用原来的电脑账号重新安装星芒并清除记录，或联系客服。" /SD IDOK
-            ${EndIf}
+      ${ElseIf} $xingmangClearLogin == "1"
+        Push $R1
+        Push $R2
+        StrCpy $R2 ""
+        # 65536 是清理结束标记。只有它和代理 (1)、开机项 (2)、超时 (4)、工具提醒 (64)
+        # 才能确定登录清理没有报错。普通的进程退出码可能恰好也是 0 或 1。
+        IntOp $R1 $R0 & 71
+        IntOp $R1 $R1 | 65536
+        ${If} $R0 == $R1
+          ${If} $R0 != 65536
+            StrCpy $R2 "登录记录清理未报错。开机启动、工具提醒或系统代理有未清理的项目，请查看卸载详情或联系客服。"
           ${EndIf}
-          Pop $R1
+        ${Else}
+          # 分类回执还必须带登录清理失败位 (16)，允许上面的 71 和分类位 (128 到 8192)。
+          IntOp $R1 $R0 & 16327
+          IntOp $R1 $R1 | 65552
+          ${If} $R0 == $R1
+            !insertmacro xingmangListRemainingRecord 128 "星芒账号和密码"
+            !insertmacro xingmangListRemainingRecord 256 "手机遥控记录"
+            !insertmacro xingmangListRemainingRecord 512 "开票登录记录"
+            !insertmacro xingmangListRemainingRecord 1024 "邮件汇报"
+            !insertmacro xingmangListRemainingRecord 2048 "内置画图技能的登录信息"
+            !insertmacro xingmangListRemainingRecord 4096 "DeepSeek 账号记录"
+            IntOp $R1 $R0 & 8192
+            ${If} $R1 != 0
+              StrCpy $R2 "$R2$\r$\n无法确认是否为原来的电脑账号，已保留开票登录记录、邮件汇报、内置画图技能的登录信息和 DeepSeek 账号记录。"
+            ${EndIf}
+            StrCpy $R2 "登录记录未全部清除。$R2"
+          ${Else}
+            StrCpy $R2 "清理程序可能提前退出，无法确认登录记录是否已清除。开机启动等项目也可能未清理。"
+          ${EndIf}
+          StrCpy $R2 "$R2$\r$\n请先不要把电脑交给别人。请关闭其他程序，用原来的电脑账号重新安装星芒，再卸载并勾选清除。如仍未清除，请联系客服。"
         ${EndIf}
+        ${If} $R2 != ""
+          DetailPrint "卸载提示　$R2"
+          DetailPrint "（排查用代码：$R0）"
+          MessageBox MB_OK|MB_ICONEXCLAMATION "$R2" /SD IDOK
+        ${EndIf}
+        Pop $R2
+        Pop $R1
+      ${ElseIf} $R0 != 0
+        DetailPrint "有几项没清掉，不影响卸载。"
+        DetailPrint "（排查用代码：$R0）"
       ${EndIf}
       Pop $R0
     FunctionEnd
