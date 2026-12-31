@@ -20,7 +20,7 @@
     "fs-native-extensions": "^1.5.3",
     "modern-tar": "^0.8.0",
     "winston": "^3.19.0",
-    "ws": "^8.18.3",
+    "ws": "^8.23.2",
     "zod": "^4.6.7"
   },
   "devDependencies": {

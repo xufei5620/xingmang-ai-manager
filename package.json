@@ -137,6 +137,7 @@
   "overrides": {
     "@electron/asar": "$@electron/asar",
     "@electron/get": "5.0.0",
+    "glob": "15.0.12",
     "katex": "$katex",
     "minimatch@^9.0.3": "11.0.25",
     "minimatch@^10.2.5": "11.0.25",
