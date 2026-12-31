@@ -60,8 +60,10 @@ function installSupportHost({ restoring, accountKind, guides, statusRead }) {
       return ok({ maintenance: !!window.recovered, checkedAt: new Date().toISOString() })
     },
     createSupportReport: async () => {
+      window.supportReports = (window.supportReports ?? 0) + 1
       const screenshotAvailable = !!window.shotAvailable
       if (window.slowReport) await new Promise((resolve) => { window.finishReport = resolve })
+      if (window.failSupportReport) return { ok: false, error: { code: 'READ_FAILED', customerMessage: '报告暂时不可用' } }
       return ok({ reportId: 'current', report: '本次诊断', screenshotAvailable })
     },
     captureWindow: async () => {
@@ -640,6 +642,124 @@ export default function register({ check, open, visit }) {
     await menu.click()
     await page.getByRole('menuitem', { name: '退出登录' }).click()
     await page.waitForFunction(() => window.accountCalls.includes('logout'))
+  })
+
+  checkDraft('support explains which edit survives on all three expired sign-in prompts', async ({ page, dialog, text }) => {
+    await text.fill('已经保存的原文')
+    await page.waitForFunction(async () => (await window.readDraft(7))?.text === '已经保存的原文')
+    await page.evaluate(() => { window.failSave = true })
+    await text.fill('还没存上的改写')
+    await page.waitForFunction(() => window.unsaved.supportDraft === 'text')
+    await page.evaluate(() => window.expireSupport())
+    const relogin = page.getByRole('dialog', { name: '重新登录' })
+    function checkWords(message) {
+      assert.match(message, /直接重新登录原账号.*保留正在编辑的文字/)
+      assert.match(message, /切换账号.*未保存的文字.*不会保留/)
+      assert.doesNotMatch(message, /找回已保存的文字|复制|截图/)
+    }
+    checkWords(await relogin.innerText())
+    for (const [button, title] of [['切换账号', '切换账号'], ['忘记密码？', '继续登录']]) {
+      await relogin.getByRole('button', { name: button }).click()
+      const leave = page.getByRole('dialog', { name: title })
+      checkWords(await leave.innerText())
+      await leave.getByRole('button', { name: '取消' }).click()
+      await relogin.waitFor()
+    }
+    await page.evaluate(() => { window.failSave = false; window.switchSupportAccount(7) })
+    await relogin.waitFor({ state: 'detached' })
+    assert.equal(await text.inputValue(), '还没存上的改写')
+    assert.equal(await page.evaluate(async () => (await window.readDraft(7)).text), '已经保存的原文')
+    await dialog.getByRole('button', { name: '关闭' }).click()
+    await page.waitForFunction(async () => (await window.readDraft(7))?.text === '还没存上的改写')
+  })
+
+  checkDraft('support tells a locked customer to sign back in before closing', async ({ page, dialog, shot }) => {
+    await dialog.getByText('截取当前页面').click()
+    await shot.waitFor()
+    await page.waitForFunction(() => window.unsaved.supportDraft === 'screenshot')
+    await page.evaluate(() => window.expireSupport())
+    const relogin = page.getByRole('dialog', { name: '重新登录' })
+    await relogin.waitFor()
+    await page.evaluate(() => window.askClose())
+    const close = page.getByRole('dialog', { name: '关闭窗口' })
+    const message = await close.innerText()
+    assert.match(message, /重新登录原账号/)
+    assert.doesNotMatch(message, /复制/)
+    assert.match(message, /客服截图.*退出星芒 AI 后不会保留/)
+    await close.getByRole('button', { name: '取消' }).click()
+    await relogin.waitFor()
+    assert.equal(await page.evaluate(() => window.unsaved.supportDraft), 'screenshot')
+  })
+
+  for (const unsaved of [false, true]) {
+    checkDraft('support removes a missing screenshot after renewal away from help with ' + (unsaved ? 'unsaved' : 'saved') + ' words', async ({ page, dialog, text, shot, reopen }) => {
+      await page.evaluate((fail) => { window.failSave = fail }, unsaved)
+      await text.fill('这句留着')
+      await dialog.getByText('截取当前页面').click()
+      await shot.waitFor()
+      await page.waitForFunction((expected) => window.unsaved.supportDraft === expected, unsaved ? 'both' : 'screenshot')
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'detached' })
+      await page.keyboard.press('Control+n')
+      await page.locator('.composer').waitFor()
+      await page.evaluate(() => window.expireSupport())
+      const relogin = page.getByRole('dialog', { name: '重新登录' })
+      await relogin.waitFor()
+      await page.evaluate(() => { window.shotAvailable = false; window.switchSupportAccount(7) })
+      await relogin.waitFor({ state: 'detached' })
+      await page.waitForFunction((dirty) => window.unsaved.supportDraft === (dirty ? 'text' : undefined), unsaved)
+      await page.evaluate(() => window.askClose())
+      const close = page.getByRole('dialog', { name: '关闭窗口' })
+      const message = await close.innerText()
+      assert.doesNotMatch(message, /客服截图/)
+      assert.equal(message.includes('未保存的文字'), unsaved)
+      assert.equal(await page.evaluate(() => window.unsaved.supportDraft), unsaved ? 'text' : undefined)
+      await close.getByRole('button', { name: '取消' }).click()
+      await page.keyboard.press('F1')
+      await reopen()
+      assert.equal(await text.inputValue(), '这句留着')
+      assert.equal(await shot.count(), 0)
+    })
+  }
+
+  checkDraft('support updates an open close prompt when the missing image check finishes late', async ({ page, dialog, text, shot }) => {
+    await page.evaluate(() => { window.failSave = true })
+    await text.fill('还没保存的内容')
+    await dialog.getByText('截取当前页面').click()
+    await shot.waitFor()
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.expireSupport())
+    await page.getByRole('dialog', { name: '重新登录' }).waitFor()
+    await page.evaluate(() => { window.shotAvailable = false; window.slowReport = true; window.switchSupportAccount(7) })
+    await page.waitForFunction(() => window.finishReport !== undefined)
+    await page.evaluate(() => window.askClose())
+    const close = page.getByRole('dialog', { name: '关闭窗口' })
+    await close.getByText(/客服截图和未保存的文字/).waitFor()
+    await page.evaluate(() => window.finishReport())
+    await page.waitForFunction(() => window.unsaved.supportDraft === 'text')
+    await close.getByText(/客服草稿里未保存的文字/).waitFor()
+    const message = await close.innerText()
+    assert.doesNotMatch(message, /客服截图/)
+    assert.match(message, /未保存的文字/)
+  })
+
+  checkDraft('support keeps the screenshot when renewal cannot verify it and shares the visible report', async ({ page, dialog, shot }) => {
+    await dialog.getByText('截取当前页面').click()
+    await shot.waitFor()
+    await page.evaluate(() => window.expireSupport())
+    const relogin = page.getByRole('dialog', { name: '重新登录' })
+    await relogin.waitFor()
+    await page.evaluate(() => {
+      window.supportReports = 0
+      window.failSupportReport = true
+      window.switchSupportAccount(7)
+    })
+    await relogin.waitFor({ state: 'detached' })
+    await dialog.getByText(/报告暂时不可用/).waitFor()
+    assert.equal(await page.evaluate(() => window.supportReports), 1)
+    assert.equal(await page.evaluate(() => window.unsaved.supportDraft), 'screenshot')
+    assert.equal(await shot.count(), 1)
   })
 
   checkDraft('support drops a missing screenshot on re-login without losing the edited text', async ({ page, dialog, text, shot }) => {

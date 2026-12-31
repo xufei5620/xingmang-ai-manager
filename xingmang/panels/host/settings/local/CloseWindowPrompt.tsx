@@ -1,19 +1,23 @@
 import { useEffect, useState } from 'react'
 import type { CloseWindowDomainService, UiCloseChoice, UiCloseWindowEvent } from '../../../../core/close-window-contract'
 import type { DesktopPlatform } from '../../../app/types'
+import { useSupportWarning } from '../../../pages/account/SupportDraftWarning'
 import { CloseWindowDialog } from '../../../pages/settings/CloseWindowDialog'
 import type { UiDomainApi } from '../../bridge'
 
 interface CloseWindowPromptProps {
   service: UiDomainApi<CloseWindowDomainService>
   platform: DesktopPlatform
+  loginExpired: boolean
 }
 
 type Asked = Extract<UiCloseWindowEvent, { readonly type: 'close-asked' }>
 
 /** 设置里选了“每次询问”，点关闭按钮时主进程请这里问一句。没答应的话它会改用系统询问框。 */
-export function CloseWindowPrompt({ service, platform }: CloseWindowPromptProps) {
+export function CloseWindowPrompt({ service, platform, loginExpired }: CloseWindowPromptProps) {
   const [asked, setAsked] = useState<Asked>()
+  // 截图核对可能在询问框打开后才完成。主进程仍用提问时的快照判断是否需要补问。
+  const { pending } = useSupportWarning()
 
   useEffect(() => service.subscribe((event) => {
     if (event.type === 'close-asked') setAsked(event)
@@ -45,7 +49,8 @@ export function CloseWindowPrompt({ service, platform }: CloseWindowPromptProps)
       runningTaskCount={asked.runningTaskCount}
       quitWarning={asked.quitWarning}
       unsavedBoardCount={asked.unsavedBoardCount}
-      supportDraft={asked.supportDraft}
+      supportDraft={pending}
+      loginExpired={loginExpired}
       settingsDraftWarning={asked.settingsDraftWarning}
       onConfirm={answer}
       onClose={() => answer('cancel', false)}

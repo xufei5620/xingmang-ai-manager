@@ -64,6 +64,7 @@ import { teamworkEntryPrefix, toTeamworkHistoryEntry } from './pages/teamwork/to
 import { useTeamworkList } from './pages/teamwork/teamwork-list'
 import { failedHostPages, readyHostPages, sortHostPages, type HostPage } from './pages/define'
 import { resolveOpenFeatures } from './pages/open-features'
+import { useSupportScreenshotCheck } from './pages/support-draft'
 import * as shippedPages from './pages/registry'
 import { useAutomationCount } from './pages/use-automation-count'
 import { RequiredUpdate, useRequiredUpdate } from './RequiredUpdate'
@@ -299,6 +300,7 @@ export function HostApp(props: HostAppProps) {
     onBackToCanvas: () => openPage('canvas', 'sidebar'),
   })
 
+  useSupportScreenshotCheck(place.scope, domains && hostState.phase === 'signed-in' && readyDomains.includes('diagnostics') ? domains.diagnostics : null, notify)
   const skills = domains && hostState.authenticated && readyDomains.includes('skills') ? domains.skills : null
   useEffect(() => chat?.connectSkills(skills), [chat, skills])
 
@@ -850,7 +852,7 @@ export function HostApp(props: HostAppProps) {
             {questions}
           </RequiredUpdate>
         ) : questions}
-        {domains && readyDomains.includes('closeWindow') && <CloseWindowPrompt service={domains.closeWindow} platform={hostState.platform} />}
+        {domains && readyDomains.includes('closeWindow') && <CloseWindowPrompt service={domains.closeWindow} platform={hostState.platform} loginExpired={expired} />}
       </>
     )
   }

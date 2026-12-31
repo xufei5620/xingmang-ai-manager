@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { PendingSupportDraft } from '../../../core/close-window-contract'
-import { describeSupportLoss } from '../account/SupportDraftWarning'
+import { describeLockedSupportLoss, describeSupportLoss } from '../account/SupportDraftWarning'
 import type { DesktopPlatform } from '../../app/types'
 import { Button } from '../../ui/controls'
 import type { IconName } from '../../ui/Icon'
@@ -17,13 +17,14 @@ interface CloseWindowDialogProps {
   /** 还没存上的画布，退出就没了，留在后台还在。 */
   unsavedBoardCount?: number
   supportDraft?: PendingSupportDraft
+  loginExpired?: boolean
   settingsDraftWarning?: string
   /** `remember` 是勾了“不再询问”，设置里“关闭窗口时”跟着改。 */
   onConfirm(choice: CloseChoice, remember: boolean): void
   onClose(): void
 }
 
-export function CloseWindowDialog({ platform, runningTaskCount, quitWarning, unsavedBoardCount = 0, supportDraft, settingsDraftWarning, onConfirm, onClose }: CloseWindowDialogProps) {
+export function CloseWindowDialog({ platform, runningTaskCount, quitWarning, unsavedBoardCount = 0, supportDraft, loginExpired, settingsDraftWarning, onConfirm, onClose }: CloseWindowDialogProps) {
   const [choice, setChoice] = useState<CloseChoice>('background')
   const [remember, setRemember] = useState(false)
   const busy = runningTaskCount > 0
@@ -36,7 +37,7 @@ export function CloseWindowDialog({ platform, runningTaskCount, quitWarning, uns
     <SettingsSubdialog label="关闭窗口" width={440} top={210} className="small" onClose={onClose} footer={<><Button onClick={onClose}>{cancelLabel}</Button><Button variant="primary" onClick={() => onConfirm(choice, remember)}>确定</Button></>}>
       <h2>关闭窗口</h2>
       {settingsDraftWarning && <p className="settings-lead">{settingsDraftWarning}</p>}
-      {supportDraft && <p className="settings-lead">{describeSupportLoss(supportDraft, '退出星芒 AI')}</p>}
+      {supportDraft && <p className="settings-lead">{loginExpired ? describeLockedSupportLoss(supportDraft) : describeSupportLoss(supportDraft, '退出星芒 AI')}</p>}
       {unsavedBoardCount > 0 && <p className="settings-lead">有 {unsavedBoardCount} 个画布还没存上，退出星芒 AI 后就没了。可以点“{cancelLabel}”回去存好。</p>}
       <div className="settings-close-choices" role="radiogroup" aria-label="关闭窗口">
         {options.map(({ value, icon, label, detail }) => (

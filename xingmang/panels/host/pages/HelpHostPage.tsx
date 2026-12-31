@@ -21,7 +21,7 @@ import {
   articlesForOpenFeatures, createActionWaiter, failureOf, logSources, pageOfTarget, presentLogs, presentRun, presentServices,
   runHostAction, summarizeCheck,
 } from './help-model'
-import { useSupportDraft } from './support-draft'
+import { readSupportReport, useSupportDraft } from './support-draft'
 
 declare module '../bridge' {
   interface UiDomainApis { readonly diagnostics: UiDomainApi<DiagnosticsDomainService> }
@@ -182,7 +182,7 @@ function HelpHostPage(props: HostPageProps<'diagnostics'>) {
     const checked = support.draft?.screenshot
     setReport(loading)
     reportId.current = null
-    void diagnostics.createSupportReport().then((result) => {
+    void readSupportReport(diagnostics, checked).then((result) => {
       if (!current) return
       if (result.ok) {
         reportId.current = result.data.reportId
