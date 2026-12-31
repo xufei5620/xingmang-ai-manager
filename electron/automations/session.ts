@@ -123,7 +123,13 @@ const NEXT_REMINDER_MS = 30_000
 const REQUEST_ID_PATTERN = /^[a-zA-Z0-9-]{1,64}$/
 
 export function normalizeTitle(title: string, content: string): string {
-  return title.trim() || Array.from(content.trim().split(/\r?\n/)[0]).slice(0, 16).join('')
+  if (title.trim()) return title.trim()
+  const line = Array.from(content.trim().split(/\r?\n/)[0])
+  const start = line.slice(0, 16).join('')
+  if (line.length <= 16) return start
+  // 放不下时停在最后一个标点前，名字是说完了的半句。前面太短的照旧截满。
+  const clause = /^(.{4,})[，。；、！？：,;!?]/u.exec(start)?.[1]
+  return clause ?? start
 }
 
 function isShortId(value: unknown): value is string {

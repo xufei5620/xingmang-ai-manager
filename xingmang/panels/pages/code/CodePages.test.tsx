@@ -8,8 +8,8 @@ import type { CodeFrameProps } from './CodeColumn'
 import { describeProjectActivity } from './code-view'
 import { RunningPage } from './RunningPage'
 import { TasksPage } from './TasksPage'
-import { ToolsPage } from './ToolsPage'
-import type { CodeCapabilities, CodeConversationState, RunningWork } from './types'
+import { ToolsPage, type ToolInstallLabel } from './ToolsPage'
+import type { CodeCapabilities, CodeConversationState, CodeToolId, RunningWork } from './types'
 import { WorkspacePage } from './WorkspacePage'
 
 const back = { label: '首页', onBack: () => undefined }
@@ -74,11 +74,11 @@ describe('the coding pages', () => {
     expect(html).toMatch(/<button[^>]*disabled[^>]*>暂不可用<\/button>/)
   })
 
-  it('marks only the requested tool as busy while it is being installed', () => {
+  it('marks only the tools being installed or waiting for their turn as busy', () => {
     const html = renderToStaticMarkup(
       <ToolsPage
         {...frame({})}
-        installing="antigravity"
+        installing={new Map<CodeToolId, ToolInstallLabel>([['antigravity', '安装中'], ['claude-code', '等待安装']])}
         devices={[]} deviceId="" view="chat" moreToolIcons={[]} recents={[]}
         onProjectChange={doNothing} onAddFolder={doNothing} onDeviceChange={doNothing} onViewChange={doNothing}
         onOpenTool={doNothing} onOpenDesktopApp={doNothing} onOpenRecent={doNothing}
@@ -87,6 +87,7 @@ describe('the coding pages', () => {
     const button = html.match(/<button[^>]*aria-label="正在安装 Antigravity"[^>]*>/)?.[0] ?? ''
     expect(button).toContain('disabled')
     expect(button).toContain('aria-busy="true"')
+    expect(html.match(/<button[^>]*aria-label="等待安装 [^"]+"[^>]*>等待安装/)?.[0]).toContain('disabled')
     expect(html.match(/<button[^>]*aria-label="打开 Codex"[^>]*>/)?.[0]).not.toContain('disabled')
   })
 

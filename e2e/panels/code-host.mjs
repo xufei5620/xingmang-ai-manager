@@ -762,6 +762,13 @@ export default function register({ check, open }) {
     await install.click()
     await page.getByRole('button', { name: '正在安装 DeepSeek' }).waitFor()
     await page.locator('.code-app').getByRole('button', { name: '任务清单' }).click()
+    // 走开再回来，还在装就还写着在装，不能又请客户点一次。
+    await page.locator('.code-app').getByRole('button', { name: '编程工具' }).click()
+    assert.equal(await page.getByRole('button', { name: '正在安装 DeepSeek' }).isDisabled(), true)
+    assert.equal(await install.count(), 0)
+    await page.evaluate(() => window.codeHost.reportInstall({ kind: 'waiting', task: 'install', step: 'install', cancellable: true, percent: null }))
+    await page.getByRole('button', { name: '等待安装 DeepSeek' }).waitFor()
+    await page.locator('.code-app').getByRole('button', { name: '任务清单' }).click()
     await page.evaluate(() => window.codeHost.finishInstall(true))
     await page.getByRole('textbox', { name: '输入任务' }).waitFor()
     assert.deepEqual(await page.evaluate(() => window.codeHost.installs), ['deepseek', 'deepseek'])

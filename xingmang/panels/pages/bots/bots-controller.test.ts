@@ -764,12 +764,18 @@ describe('createBotsController', () => {
     expect(calls).toEqual([])
   })
 
-  it('shows an unfinished draft right away only when there is no other way to reach it', async () => {
+  it('opens on an unfinished draft when there is no Bot yet, and still goes to the list when asked', async () => {
     const first = setUp({}, allowedDraft, [])
     await settle()
     expect(first.controller.getState().view).toMatchObject({ page: 'create', draft: { draftId: allowedDraft.draftId } })
     first.actions.onOpenOverview()
-    expect(first.controller.getState().view).toMatchObject({ page: 'create', draft: { draftId: allowedDraft.draftId } })
+    await settle()
+    expect(first.controller.getState().view).toMatchObject({ page: 'overview', draft: { draftId: allowedDraft.draftId } })
+    const revision = allowedDraft.revision + 1
+    first.emit({ type: 'draft-changed', sessionRevision: 1, draft: { ...allowedDraft, name: '喝水提醒', revision } })
+    expect(first.controller.getState().view).toMatchObject({ page: 'overview', draft: { name: '喝水提醒', revision } })
+    first.actions.onCreate()
+    expect(first.controller.getState().view).toMatchObject({ page: 'create', draft: { name: '喝水提醒', revision } })
     const later = setUp({}, allowedDraft)
     await settle()
     expect(later.controller.getState().view).toEqual({ page: 'overview' })

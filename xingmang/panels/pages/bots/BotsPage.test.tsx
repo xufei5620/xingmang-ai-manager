@@ -4,7 +4,7 @@ import type { CompanionDetail, CompanionTidyPlan } from '../../../core/companion
 import { botsNow, emptyOverview, newsBot, newsSetupBot, overview, salesAskingBot, salesDoneBot, salesNewFilesBot, salesRunningBot, tidyBot, tidyListingBot, tidyMovingBot, tidySetupBot } from '../../fixtures/bots'
 import { botsScenarios, extraBotsScenarios } from '../../fixtures/bots-scenarios'
 import { BotsPage } from './BotsPage'
-import type { BotsActions } from './types'
+import type { BotsActions, BotsPageProps } from './types'
 
 const back = { label: '应用中心', onBack: () => undefined }
 const actions = new Proxy({}, { get: () => () => undefined }) as BotsActions
@@ -346,8 +346,22 @@ describe('BotsPage', () => {
     }
     const aiOptions = [option('deepseek', true), option('gpt', false), option('claude', true)]
     expect(chosen({ ...base, aiOptions, stopReason: 'ai-unavailable' })).toBe('claude')
+    expect(chosen({ ...base, aiOptions: [option('deepseek', true), option('gpt', true), option('claude', true)], stopReason: 'ai-unavailable', nextAi: 'claude' })).toBe('claude')
     expect(chosen({ ...base, aiOptions, stopReason: 'insufficient-balance' })).toBe('deepseek')
     expect(chosen({ ...base, aiOptions: [option('deepseek', true)], stopReason: 'ai-unavailable' })).toBe('deepseek')
+  })
+
+  it('offers the way back to an unfinished Bot in place of the box that would replace it', () => {
+    const scenario = botsScenarios.应用7_Bot_新建3试运行
+    if (scenario?.view.page !== 'create' || !scenario.view.draft) throw new Error('expected a draft')
+    const { draft } = scenario.view
+    const none = { ...overview, companions: [], recentRuns: [] }
+    const show = (view: BotsPageProps['view']) => renderToStaticMarkup(<BotsPage view={view} overview={none} mail={null} now={botsNow} back={back} actions={actions} />)
+    const html = show({ page: 'overview', draft: { ...draft, phase: 'configuring' } })
+    for (const text of [draft.name, '配置已生成，尚未启用', '继续新建', '文件整理', '选择文件夹']) expect(html).toContain(text)
+    expect(html).not.toContain('aria-label="描述 Bot 的任务"')
+    expect(show({ page: 'overview', draft: { ...draft, phase: 'writing' } })).toContain('正在生成配置')
+    expect(show({ page: 'overview' })).toContain('aria-label="描述 Bot 的任务"')
   })
 
   it('keeps the last good result usable when trying again failed', () => {

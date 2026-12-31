@@ -355,6 +355,20 @@ export default function register({ check, open, visit }) {
     })
   }
 
+  check('an unfinished bot can be left for the list and picked up again without sending anything', async (page) => {
+    await enter(page, 'review')
+    await button(page, '确认并启用').waitFor()
+    await button(page, '全部 Bot').click()
+    const resume = button(page, '继续新建')
+    await resume.waitFor()
+    assert.equal(await button(page, '确认并启用').count(), 0)
+    assert.equal(await page.getByRole('textbox', { name: '描述 Bot 的任务' }).count(), 0)
+    assert.equal(await button(page, '选择文件夹').isEnabled(), true)
+    await clickInSmallWindow(resume)
+    await button(page, '确认并启用').waitFor()
+    assert.deepEqual(await calls(page), [])
+  })
+
   check('bot host picks and changes a folder without starting a run until asked', async (page) => {
     await enter(page)
     await button(page, '选择文件夹').click()

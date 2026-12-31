@@ -1684,6 +1684,25 @@ describe('commands', () => {
     }), { numRuns: 5 })
   })
 
+  it.each(['c.txt', 'made-by-ai.txt'])('puts back a file that looked untouched halfway through overlapping commands and was then deleted (%s)', async (name) => {
+    write(name, '原文')
+    const service = create()
+    await begin(service)
+    if (name === 'made-by-ai.txt') await change(service, name, 'AI 改的')
+    const first = await service.recorder.beginCommand(taskId)
+    fs.rmSync(at(name))
+    const second = await service.recorder.beginCommand(taskId)
+    const third = await service.recorder.beginCommand(taskId)
+    write(name, '原文')
+    await service.recorder.finishCommand(first)
+    await service.recorder.finishCommand(second)
+    fs.rmSync(at(name))
+    expect(await service.recorder.finishCommand(third)).toMatchObject({ complete: true, changed: [] })
+    await service.recorder.finishTask(taskId, 'completed')
+    await rollBack(service)
+    expect(read(name)).toBe('原文')
+  })
+
   it.each([1, 2, 3, 4, 5])('brings the folder back however two or more commands overlap, with random inputs (part %i of 5)', async () => {
     const names = ['a.txt', 'b.txt', '目录/c.txt']
     const contents = fc.array(fc.option(fc.constantFrom('', '一', '二二', 'x'.repeat(40)), { nil: null }), { minLength: names.length, maxLength: names.length })
@@ -1749,6 +1768,22 @@ describe('commands', () => {
     await service.recorder.finishTask(taskId, 'completed')
     await expectProtectedEdit(create(), 'new.txt')
     expect(read('new.txt')).toBe('customer')
+  })
+
+  it('can put back every file one command rewrote, however many there are', async () => {
+    const names = Array.from({ length: 230 }, (_, index) => `${index}.txt`)
+    for (const name of names) write(name, `原文 ${name}`)
+    const service = create()
+    await begin(service)
+    const first = await service.recorder.beginCommand(taskId)
+    for (let index = 0; index < 205; index += 1) write(`new-${index}.txt`, 'x')
+    expect(await service.recorder.finishCommand(first)).toMatchObject({ complete: true, truncated: true })
+    const run = await service.recorder.beginCommand(taskId)
+    for (const name of names) write(name, '改过')
+    expect(await service.recorder.finishCommand(run)).not.toHaveProperty('truncated')
+    await service.recorder.finishTask(taskId, 'completed')
+    await rollBack(service)
+    expect(names.filter((name) => read(name) !== `原文 ${name}`)).toEqual([])
   })
 
   it('says it did not check when there are too many files, instead of guessing', async () => {

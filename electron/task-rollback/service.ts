@@ -47,7 +47,7 @@ import {
   type FolderFile,
   type ProjectFolder,
 } from './file-state'
-import { createCommandOriginalShelf, noOriginals, type CommandOriginalLimits, type CommandOriginals } from './command-originals'
+import { COMMAND_ORIGINAL_LIMITS, createCommandOriginalShelf, noOriginals, type CommandOriginalLimits, type CommandOriginals } from './command-originals'
 import { compareScans, FOLDER_SCAN_LIMITS, scanFolder, type FolderScan, type FolderScanChange, type FolderScanLimits } from './folder-scan'
 import {
   CopySpaceError,
@@ -67,7 +67,10 @@ import {
 import type { UiAccountLease, UiDomainError, UiResult } from '../ui-bridge/core/common'
 
 const previewLifetimeMs = 5 * 60_000
-const maximumCommandItems = 200
+/** 命令新建的文件最多逐个列这么多。改掉、删掉的不占这个数，见 checkCommand。 */
+const maximumCreatedItems = 200
+/** 跑命令以前答应过能撤销的，一份都不能因为名单太长就丢掉：上限跟着能留下的原件走。 */
+const maximumRewrittenItems = COMMAND_ORIGINAL_LIMITS.maxFiles
 const justKeptMs = 1_000
 const commandOriginalMissingNotice = '命令改动前没能保存原文件，无法撤销。'
 const stillWritingMessage = '未能确认程序已关闭，文件可能仍在变化，请稍后再试。仍然不行时，请重启电脑。'
@@ -249,7 +252,7 @@ interface CommandGroup {
   /** 这一组开始前就登记过的改动，它们记着的原件比这一组留的更早。 */
   readonly earlierChanges: ReadonlySet<string>
   /** 这一组还没跑完就已经变回原样、不再列着的文件。后面再改到，还从这里算起。 */
-  readonly settled: Map<string, FileStart>
+  readonly settled: Map<string, FileStart & { readonly relative: string }>
 }
 
 interface RunningCommand {
@@ -786,7 +789,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     const group = runningGroup(task)
     // 还没跑完的命令可能再改一次这个文件，那时还要靠这一份原件。
     if (group && (change.source === 'command-diff-scan' || group.earlierChanges.has(change.changeId))) {
-      group.settled.set(fileKey(relative), { existed: change.originalPath !== null, copy })
+      group.settled.set(fileKey(relative), { relative, existed: change.originalPath !== null, copy })
       if (copy) originalShelf.takeBack(task, copy)
       return
     }
@@ -1307,15 +1310,30 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       const relative = shownPath(change)
       if ((lastChecked.get(change) ?? 0) <= group.at || listedItems.has(fileKey(relative)) || await matches(folder, relative, change.after).catch(() => true)) continue
       const present = after.files.get(fileKey(relative))
+      listedItems.add(fileKey(relative))
       items.push({ relative, operation: present ? 'modified' : 'deleted', sizeBytes: present?.size ?? null })
+    }
+    // 中途变回过原样的没有登记，后来又变了，剩下的每一条自己前后比也可能看不出来。
+    // 最后一条做完时，从这一组开始前再比一遍。
+    const earlier = new Set<FolderScanChange>()
+    if (before !== group.before && ![...commands.values()].some((other) => other.group === group)) {
+      const reverted = [...group.settled.values()].map(({ relative }): FolderScanChange => {
+        const present = after.files.get(fileKey(relative))
+        return { relative, operation: present ? 'modified' : 'deleted', sizeBytes: present?.size ?? null }
+      })
+      for (const item of [...compareScans(group.before, after), ...reverted]) {
+        if (listedItems.has(fileKey(item.relative))) continue
+        listedItems.add(fileKey(item.relative))
+        earlier.add(item)
+      }
     }
     const changed: FolderScanChange[] = []
     const contested: string[] = []
     const untracked: FolderScanChange[] = []
-    for (const item of items) {
+    for (const item of [...items, ...earlier]) {
       const key = locationKey(task.folder, item.relative)
       if (unsettled.has(key)) {
-        contested.push(item.relative)
+        if (!earlier.has(item)) contested.push(item.relative)
         continue
       }
       if (elsewhere.has(key)) continue
@@ -1330,7 +1348,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       if (!change && start.copy && await matches(folder, item.relative, start.copy.fingerprint).catch(() => false)) continue
       // 前面的命令改过、这一条没再改的，照样要能撤销，但不算这一条改的。
       const own = group.before === before ? undefined : originals.copies.get(fileId)
-      if (change || !own || !await matches(folder, item.relative, own.fingerprint).catch(() => false)) changed.push(item)
+      if (!earlier.has(item) && (change || !own || !await matches(folder, item.relative, own.fingerprint).catch(() => false))) changed.push(item)
       if (change) {
         // 扫描只知道命令期间内容变了，不能排除客户也按了保存。全是命令改出来的那种，
         // 上次核对以后一直有命令在跑，或者两条命令之间没人动过，就接着算命令的。
@@ -1348,17 +1366,22 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       if (!start.existed && item.operation === 'deleted') continue
       untracked.push({ ...item, operation: start.existed ? item.operation === 'deleted' ? 'deleted' : 'modified' : 'created' })
     }
-    // 新建的只要拿走，动过原件的才怕漏：名额不够时先记后一种。
-    let listed = task.changes.filter(({ source }) => source === 'command-diff-scan').length
+    // 新建的只要拿走，动过原件的才怕漏：两种各有各的名额，先记后一种。
+    const rows = new Map(task.changes.flatMap((entry) => entry.operation === null ? [] : [[fileKey(shownPath(entry)), entry] as const]))
+    const listed = { created: 0, rewritten: 0 }
+    for (const entry of task.changes) {
+      if (entry.source === 'command-diff-scan') listed[entry.originalPath === null ? 'created' : 'rewritten'] += 1
+    }
     let truncated = false
     for (const item of [...untracked.filter(({ operation }) => operation !== 'created'), ...untracked.filter(({ operation }) => operation === 'created')]) {
-      const known = task.changes.find((entry) => entry.operation !== null && fileKey(shownPath(entry)) === fileKey(item.relative))
+      const known = rows.get(fileKey(item.relative))
       if (known) {
         known.operation = item.operation
         known.updatedAt = timestamp()
         continue
       }
-      if (listed >= maximumCommandItems) {
+      const kind = item.operation === 'created' ? 'created' : 'rewritten'
+      if (listed[kind] >= (kind === 'created' ? maximumCreatedItems : maximumRewrittenItems)) {
         truncated = true
         continue
       }
@@ -1366,7 +1389,8 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       if (!change) continue
       lastChecked.set(change, checkedAt)
       task.changes.push(change)
-      listed += 1
+      if (change.operation !== null) rows.set(fileKey(shownPath(change)), change)
+      listed[kind] += 1
     }
     if (!truncated) task.uncheckedCommands -= 1
     await save(task)

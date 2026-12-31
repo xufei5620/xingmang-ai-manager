@@ -78,7 +78,8 @@ function messageBody(item: Record<string, unknown>): string {
   if ([item.files, item.images, item.assets, item.attachments].some(files => Array.isArray(files) && files.length && isRecord(files[0]))
     || (isRecord(item.video) && isRecord(item.video.clip))) return '（附件未迁移）'
   // 经典版生成失败、停止或尚未完成时，回复可以只有状态。不要把错误详情或思考内容当回复带走。
-  if (item.role === 'assistant' && (item.status === 'error' || item.status === 'canceled' || item.status === 'pending')) {
+  // 旧版在 AI 思考时退出，存下的是 streaming。1.0 自己正在回答的那种，读到这里以前就拦下了。
+  if (item.role === 'assistant' && ['error', 'canceled', 'pending', 'streaming'].includes(String(item.status))) {
     return '（没有可迁移的回复文字）'
   }
   throw new TransferTextError('invalid')

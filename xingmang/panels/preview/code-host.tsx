@@ -33,6 +33,8 @@ declare global {
       removed: string[]
       installs: AgentToolId[]
       finishInstall(success: boolean): void
+      /** 别处点的安装，或者轮到了。 */
+      reportInstall(status: AgentToolStatus): void
       /** 打开以后，存不进东西。 */
       failSaves: boolean
       failAssignment: boolean
@@ -331,6 +333,7 @@ window.codeHost = {
   answers: [],
   removed: [],
   installs: [],
+  reportInstall,
   finishInstall(success) {
     reportInstall(success
       ? { kind: 'installed', version: '1', updateVersion: null }

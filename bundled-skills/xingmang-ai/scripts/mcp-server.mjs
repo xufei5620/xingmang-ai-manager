@@ -66,8 +66,6 @@ const ALLOWED_RELAY_ORIGINS = new Set([
   'https://xm.solov.cc',
   'https://xm-direct.solov.cc',
 ])
-// 这几种状态换一把 Key 可能就过了（这把 Key 失效、所在分组没有这个型号、限流、上游忙），与生图技能一致。
-const SWITCH_KEY_STATUSES = new Set([401, 403, 429, 503])
 // 只有「这个型号现在用不了」才换下一个型号：没有这个型号、这个分组里没有它的渠道、站上还没给它定价。
 // 内容审核不通过、参数不对、参考图有问题，换型号结果一样，还要把参考图再传一遍。与生图技能脚本一致，测试钉住。
 const MODEL_UNAVAILABLE_CODES = new Set(['model_not_found', 'model_price_error'])
@@ -75,6 +73,19 @@ const MODEL_UNAVAILABLE_PATTERN = /model_not_found|无可用渠道|no available 
 
 function isModelUnavailable(status, code, message) {
   return status === 404 || MODEL_UNAVAILABLE_CODES.has(code) || MODEL_UNAVAILABLE_PATTERN.test(typeof message === 'string' ? message : '')
+}
+// 换一把 Key 等于再发一次，只有确定这一次没交出去才换：Key 不被接受（401、403）、限流（429），503 要写明没有渠道接单
+// 或负载已满。503、504 没写明的，那边可能已经在画，再发就是第二张。与生图技能脚本一致，测试钉住。
+const REFUSED_BUSY_PATTERN = /上游负载已饱和/
+const UNCONFIRMED_MESSAGE = '图片服务没有给出结果，本次可能已扣费。请先在管理工具的用量记录中确认，再决定是否重新生成。'
+
+function canTryAnotherKey(status, code, message) {
+  if (status !== 503) return status === 401 || status === 403 || status === 429
+  return isModelUnavailable(status, code, message) || REFUSED_BUSY_PATTERN.test(typeof message === 'string' ? message : '')
+}
+
+function isUnconfirmed(status, code, message) {
+  return (status === 503 || status === 504) && !canTryAnotherKey(status, code, message) && !isModerationRefusal(code, message)
 }
 // 当前账号不能在 AI 工具里出图：管理工具登录同步时没找到能出图的分组（config.json 里写 unsupported、不写 Key），
 // 或者图片服务说这个分组没开出图、这类分组不出图。换 Key、换型号、重新登录都一样，直接说暂不支持。与生图技能脚本一致，测试钉住。
@@ -791,8 +802,12 @@ async function requestImage(relay, apiKey, input, images, helper = null, cancell
       process.stderr.write(`画图失败，当前账号的分组不出图（HTTP ${response.status}）\n`)
       throw new ImageError(UNSUPPORTED_ACCOUNT_MESSAGE)
     }
-    const switchKey = SWITCH_KEY_STATUSES.has(response.status)
+    const switchKey = canTryAnotherKey(response.status, code, message)
     const modelUnavailable = isModelUnavailable(response.status, code, message)
+    if (isUnconfirmed(response.status, code, message)) {
+      process.stderr.write(`画图没有结果，图片服务回了 HTTP ${response.status}：${typeof message === 'string' && message.trim() ? redactUpstream(message) : '没有内容'}\n`)
+      throw new ImageError(UNCONFIRMED_MESSAGE)
+    }
     if (typeof message !== 'string' || isUnexplainedUpstreamMessage(message)) {
       // 原话只进日志（MCP 的 stderr 由宿主记进日志，不进对话），AI 和客户看到的是一句人话。
       const said = typeof message === 'string' && message.trim() ? redactUpstream(message) : '没有内容'

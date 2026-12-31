@@ -11,7 +11,7 @@
 
 /* 从左到右由蓝变浅的底，用卡片颜色调出来，深色跟着变 */
 .diagnosis-summary { position: relative; display: flex; align-items: center; gap: 20px; min-height: 128px; padding: 24px 26px; overflow: hidden; background: linear-gradient(100deg, color-mix(in srgb, #4a93e0 19%, var(--card)), color-mix(in srgb, #4a93e0 6%, var(--card)) 62%); }
-.diagnosis-summary.running { min-height: 148px; padding-bottom: 62px; }
+.diagnosis-summary.running { min-height: 170px; padding-bottom: 84px; }
 .diagnosis-crane { width: 104px; height: 84px; flex: none; display: grid; place-items: center; }
 .diagnosis-crane > img { height: 109px; }
 .diagnosis-track { position: absolute; inset: auto 0 0; height: 52px; }

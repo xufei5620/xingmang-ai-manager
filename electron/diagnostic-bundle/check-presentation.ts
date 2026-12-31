@@ -46,6 +46,13 @@ const optionalIds: Readonly<Record<string, OptionalInstallId>> = {
   CODEX_DESKTOP: 'codex-desktop',
 }
 
+/** 读这份连接设置的工具。Codex 命令行和桌面端读的是同一份。 */
+const configReaders: Readonly<Record<string, readonly string[]>> = {
+  PROVIDER_CLAUDE: ['CLI_CLAUDE'],
+  PROVIDER_CODEX: ['CLI_CODEX', 'CODEX_DESKTOP'],
+  PROVIDER_GROK: ['CLI_GROK'],
+}
+
 const issueKeywords: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
   [/^(?:PROXY|SYSTEM_PROXY|CLASH|CLAUDE_SETTINGS_PROXY)/, ['代理', '连不上', '断网', '网络', 'vpn', '连接', '慢']],
   [/^(?:XINGMANG_NETWORK|RELAY_DNS|CERTIFICATE_TRUST)$/, ['连不上', '断网', '网络', '连接', '慢', '超时', '证书']],
@@ -103,6 +110,12 @@ export function resolveOptionalInstall(item: DiagnosticItem, machine: CheckMachi
   return id && canInstall(id, machine) ? id : null
 }
 
+/** 工具没装，没有连接设置是正常的，「可选」里已经写了没装。 */
+function isUnusedConfig(item: DiagnosticItem, items: readonly DiagnosticItem[]): boolean {
+  const readers = item.details?.exists === false ? configReaders[item.code] : undefined
+  return readers !== undefined && !items.some((tool) => readers.includes(tool.code) && !notInstalled(tool))
+}
+
 function buildIssue(item: DiagnosticItem): DiagnosticsCheckIssue {
   const fix = resolveCheckFix(item)
   const copy = fix ? checkFixCopies[fix] : null
@@ -134,7 +147,7 @@ export function presentCheckItems(items: DiagnosticsReport['items'], machine: Ch
     // 可选的、又装不了的，不给一个点了一定失败的按钮，也不算毛病，照实写没装。
     else if (optionalId) healthy.push({ id: checkItemId(item.code), name: item.title, detail: '未安装，不影响使用' })
     // npm 跟着 Node.js 一起装，不让客户看见两件事。
-    else if (!(item.code === 'RUNTIME_NPM' && nodeMissing)) issues.push(buildIssue(item))
+    else if (!isUnusedConfig(item, items) && !(item.code === 'RUNTIME_NPM' && nodeMissing)) issues.push(buildIssue(item))
   }
   // 能点一下就修好的排前面，其余照检测的次序。
   return { issues: [...issues.filter(({ fixable }) => fixable), ...issues.filter(({ fixable }) => !fixable)], optional, healthy }

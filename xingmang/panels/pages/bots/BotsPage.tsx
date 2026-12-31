@@ -25,7 +25,7 @@ export function BotsPage({ view, overview, memoryRetryIds, mail, mailOpen = true
       <AppLayout appId="bots" back={back} column={column}>
         <div className="bots-body">
           {view.page === 'overview' && (empty
-            ? <BotWelcome kinds={mailOpen ? presetKinds : presetKinds.filter((kind) => kind !== 'mail')} voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} describing={describing} />
+            ? <BotWelcome kinds={mailOpen ? presetKinds : presetKinds.filter((kind) => kind !== 'mail')} voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} describing={describing} draft={view.draft} />
             : <BotOverview overview={overview} mail={mail} now={now} newCompanionId={newCompanionId} actions={actions} />)}
           {view.page === 'create' && <BotCreate draft={view.draft} request={view.request} suggestedKinds={overview.suggestedKinds} voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} describing={describing} />}
           {view.page === 'detail' && <BotDetail key={view.bot.companionId} bot={view.bot} joined={joined} startsAtLogin={overview.runsWithoutOpening} now={now} actions={actions} />}

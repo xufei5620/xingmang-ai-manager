@@ -278,6 +278,8 @@ export interface CompanionDraft {
   readonly schedule: CompanionSchedule
   readonly ai: CompanionAiFamily
   readonly aiOptions: readonly CompanionAiOption[]
+  /** 选中的那一家刚说用不了时，下一次先换成这一家。刚说过用不了的都不在里面。 */
+  readonly nextAi?: CompanionAiFamily
   readonly needsFolder: boolean
   readonly folder: CompanionFolder | null
   readonly files: readonly CompanionSourceFile[]

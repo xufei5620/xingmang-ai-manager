@@ -42,7 +42,7 @@ export const settingsEntry: SearchEntry = { id: 'settings', label: '设置', ico
 export const pageSearchEntries: ReadonlyArray<SearchEntry> = [
   ...sidebarEntries.filter(({ id }) => id !== 'history').map(toSearchEntry),
   ...sidebarApps.map(toSearchEntry),
-  { id: 'agents', label: 'AI 智能体', icon: 'bot', keywords: '安装 配置 工具', page: 'agents' },
+  { id: 'agents', label: 'AI 智能体', icon: 'bot', keywords: '安装 配置 工具 Codex Claude DeepSeek Grok Antigravity WorkBuddy', page: 'agents' },
   { id: 'help', label: '帮助与客服', icon: 'life-buoy', page: 'help' },
   { id: 'messages', label: '消息中心', icon: 'bell', page: 'messages' },
   { id: 'invite', label: '邀请好友', icon: 'gift', keywords: '返利', page: 'invite' },

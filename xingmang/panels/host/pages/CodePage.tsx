@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import type { AgentsSnapshot } from '../../../core/agents-contract'
 import type { CodeWorkbenchDomainService, CodeWorkbenchProject } from '../../../core/code-workbench-contract'
 import { ChangesPanel } from '../../pages/code/ChangesPanel'
 import { CodeLayout, type CodeFrameProps } from '../../pages/code/CodeColumn'
 import { RunningPage } from '../../pages/code/RunningPage'
 import { taskDraftOf } from '../../pages/code/task-draft'
 import { TasksPage } from '../../pages/code/TasksPage'
-import { ToolsPage } from '../../pages/code/ToolsPage'
+import { ToolsPage, type ToolInstallLabel } from '../../pages/code/ToolsPage'
 import type { CodeCapabilities, CodeSectionId, CodeToolId, RunningWork } from '../../pages/code/types'
 import { WorkspacePage } from '../../pages/code/WorkspacePage'
 import { Button } from '../../ui/controls'
@@ -17,6 +18,7 @@ import { findConversation, shouldReloadChanges, toCodeProject, toCodeTasks, toCo
 import { createCodeSession, taskRestoreRetriesOf, type CodeSession, type CodeSessionState } from '../code/code-session'
 import { settingsRequest } from '../page-request'
 import { defineHostPage, type HostPageProps } from './define'
+import { findAgentToolId } from './agents-view'
 import { untilLoginEnds } from './launch-tool'
 
 declare module '../bridge' {
@@ -107,6 +109,34 @@ function ProjectChanges({ code, project, state }: { readonly code: CodeSession; 
   )
 }
 
+/**
+ * 在别的页面点的，或者点完离开过这一页的，安装都还在进行。按钮照主程序说的写，不能又变回「安装并打开」。
+ */
+function useInstallingTools(agents: HostPageProps<'agents'>['domains']['agents'] | undefined): ReadonlyMap<string, ToolInstallLabel> {
+  const [snapshot, setSnapshot] = useState<AgentsSnapshot>()
+  useEffect(() => {
+    if (!agents) return
+    let latest = false
+    let current = true
+    const unsubscribe = agents.subscribe((event) => {
+      if (event.type !== 'snapshot-changed') return
+      latest = true
+      setSnapshot(event.snapshot)
+    })
+    void agents.getSnapshot().then((reply) => { if (current && !latest && reply.ok) setSnapshot(reply.data) }, () => undefined)
+    return () => {
+      current = false
+      unsubscribe()
+      setSnapshot(undefined)
+    }
+  }, [agents])
+  return useMemo(() => new Map(snapshot?.tools.flatMap(({ id, status }) => (
+    (status.kind === 'waiting' || status.kind === 'running') && status.task === 'install'
+      ? [[id, status.kind === 'waiting' ? '等待安装' : '安装中'] as const]
+      : []
+  ))), [snapshot])
+}
+
 function ConnectedCodePage({ accountScope, chat, chatState, domains, signedIn, openFeatures, showToast, navigate, back }: CodePageProps & { readonly chat: ChatSession; readonly chatState: ChatSessionState }) {
   const [code] = useState(() => createCodeSession({ chat, now: () => new Date(), notify: (text) => showToast({ text }), setTimer: startTimer }))
   const state = useSyncExternalStore(code.subscribe, code.getState, code.getState)
@@ -117,6 +147,7 @@ function ConnectedCodePage({ accountScope, chat, chatState, domains, signedIn, o
   const retries = taskRestoreRetriesOf(coding)
   const restoreRetries = useSyncExternalStore(retries.subscribe, retries.getState, retries.getState)
   const agents = signedIn && openFeatures.has('agents') ? domains.agents : undefined
+  const installingTools = useInstallingTools(agents)
   useEffect(() => code.connect(coding), [code, coding])
   useLayoutEffect(() => {
     const stop = untilLoginEnds(code.cancelInstallOpen)
@@ -336,7 +367,11 @@ function ConnectedCodePage({ accountScope, chat, chatState, domains, signedIn, o
       view="chat"
       moreToolIcons={[]}
       recents={toRecentWorks(snapshot, now)}
-      installing={tools.find(({ id }) => toProviderId(id) === state.installing)?.id}
+      installing={new Map(tools.flatMap(({ id }) => {
+        const providerId = toProviderId(id)
+        const label = installingTools.get((providerId && findAgentToolId(providerId)) ?? '') ?? (providerId !== undefined && providerId === state.installing ? '安装中' : undefined)
+        return label ? [[id, label] as const] : []
+      }))}
       onProjectChange={(id) => {
         code.cancelInstallOpen()
         setChosenProjectId(id)
