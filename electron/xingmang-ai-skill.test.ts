@@ -49,6 +49,7 @@ import {
   describeXingmangAiSkillStaleCopy,
   inspectXingmangAiSkillKeyIds,
   inspectXingmangAiSkillStaleCopies,
+  readInstalledXingmangAiSkillKeyIds,
   parseXingmangAiSkillConfig,
   publicXingmangAiSkillConfig,
   installXingmangAiSkillFiles,
@@ -2360,6 +2361,97 @@ describe('followXingmangAiSkillRoute', () => {
     await expect(inspect()).resolves.toEqual([])
     await writeFile(file, JSON.stringify({ ...historyConfig, baseUrl: undefined }))
     await expect(inspect()).resolves.toEqual([])
+  })
+
+  describe('readInstalledXingmangAiSkillKeyIds', () => {
+    it.each(['skill', 'manifest', 'optional home', 'old copy'] as const)('refuses to clear usage when the %s cannot be checked', async (part) => {
+      const home = await temporaryHome()
+      const file = await writeSkillConfig(home, JSON.stringify(config))
+      const directory = path.dirname(file)
+      await writeFile(path.join(directory, 'SKILL.md'), 'fixture')
+      const legacy = path.join(home, '.gemini', 'skills', XINGMANG_AI_LEGACY_SKILL_DIRECTORY)
+      await mkdir(legacy, { recursive: true })
+      await writeFile(path.join(legacy, 'SKILL.md'), 'older version')
+      await writeFile(path.join(legacy, XINGMANG_AI_CONFIG_FILE), JSON.stringify(historyConfig))
+      const blocked = {
+        skill: path.join(directory, 'SKILL.md'),
+        manifest: path.join(directory, XINGMANG_AI_MANAGED_MANIFEST_FILE),
+        'optional home': path.join(home, '.claude'),
+        'old copy': path.join(legacy, 'SKILL.md'),
+      }[part]
+      const lstat = fs.lstatSync
+      const check = vi.spyOn(fs, 'lstatSync').mockImplementation(((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+        if (String(target) === blocked) throw Object.assign(new Error('private detail'), { code: 'EACCES' })
+        return lstat(target, options)
+      }) as typeof fs.lstatSync)
+      try {
+        for (const site of ['solov', 'solov-api'] as const) {
+          await expect(readInstalledXingmangAiSkillKeyIds(home, site)).rejects.toThrow('无法核实画图技能')
+        }
+      } finally {
+        check.mockRestore()
+      }
+      await expect(readInstalledXingmangAiSkillKeyIds(home, 'solov')).resolves.toEqual([image.id])
+      await expect(readInstalledXingmangAiSkillKeyIds(home, 'solov-api')).resolves.toEqual([historyImage.id])
+    })
+
+    it('distinguishes an absent skill from an unverifiable entry and leaves customer skills alone', async () => {
+      const home = await temporaryHome()
+      const file = await writeSkillConfig(home, JSON.stringify(config))
+      const skill = path.join(path.dirname(file), 'SKILL.md')
+      await expect(readInstalledXingmangAiSkillKeyIds(home, 'solov')).resolves.toEqual([])
+      await mkdir(skill)
+      await expect(readInstalledXingmangAiSkillKeyIds(home, 'solov')).rejects.toThrow('无法核实画图技能')
+      await rm(skill, { recursive: true })
+      await rm(path.join(path.dirname(file), XINGMANG_AI_MANAGED_MANIFEST_FILE))
+      await writeFile(skill, 'customer skill')
+      await writeFile(file, 'customer settings')
+      await expect(readInstalledXingmangAiSkillKeyIds(home, 'solov')).resolves.toEqual([])
+      expect(await readFile(file, 'utf8')).toBe('customer settings')
+    })
+
+    it('includes a shipped copy without its manifest alongside an older installation', async () => {
+      const home = await temporaryHome()
+      const file = await writeSkillConfig(home, JSON.stringify(config))
+      const directory = path.dirname(file)
+      await rm(path.join(directory, XINGMANG_AI_MANAGED_MANIFEST_FILE))
+      await copyFile(path.join(__dirname, 'test-fixtures', 'xingmang-ai-skill-history', '2026-11-12', 'SKILL.md'), path.join(directory, 'SKILL.md'))
+      const legacy = path.join(path.dirname(directory), XINGMANG_AI_LEGACY_SKILL_DIRECTORY)
+      await mkdir(legacy)
+      await writeFile(path.join(legacy, 'SKILL.md'), 'old copy')
+      await writeFile(path.join(legacy, XINGMANG_AI_CONFIG_FILE), JSON.stringify({ ...imageConfig, ...codexConfig }))
+      await expect(readInstalledXingmangAiSkillKeyIds(home, 'solov')).resolves.toEqual([image.id, codex.id])
+      await writeFile(path.join(legacy, XINGMANG_AI_CONFIG_FILE), JSON.stringify(codexConfig))
+      await expect(readInstalledXingmangAiSkillKeyIds(home, 'solov')).resolves.toEqual([image.id, codex.id])
+    })
+
+    it('uses the same origin as the drawing tools for both slots without crossing sites', async () => {
+      const home = await temporaryHome()
+      const file = await writeSkillConfig(home, '')
+      await writeFile(path.join(path.dirname(file), 'SKILL.md'), 'fixture')
+      for (const [site, other, origin] of [['solov', 'solov-api', directOrigin], ['solov-api', 'solov', historyDirect]] as const) {
+        const raw = JSON.stringify({ ...config, ...codexConfig, baseUrl: origin + '/v1/' })
+        await writeFile(file, raw)
+        await expect(readInstalledXingmangAiSkillKeyIds(home, site)).resolves.toEqual([image.id, codex.id])
+        await expect(readInstalledXingmangAiSkillKeyIds(home, other)).resolves.toEqual([])
+        expect(await readFile(file, 'utf8')).toBe(raw)
+      }
+    })
+
+    it('requires a verifiable site and safe identifiers for every configured slot', async () => {
+      const home = await temporaryHome()
+      const file = await writeSkillConfig(home, '')
+      await writeFile(path.join(path.dirname(file), 'SKILL.md'), 'fixture')
+      for (const change of [{ baseUrl: 'unknown' }, { baseUrl: 1 }, { keyId: Number.MAX_SAFE_INTEGER + 1 }, { codexKeyId: null }]) {
+        await writeFile(file, JSON.stringify({ ...config, ...codexConfig, ...change }))
+        await expect(readInstalledXingmangAiSkillKeyIds(home, 'solov')).rejects.toThrow('无法核实画图技能')
+      }
+      await fc.assert(fc.asyncProperty(fc.string({ maxLength: 48 }), async (extra) => {
+        await writeFile(file, JSON.stringify({ ...imageConfig, extra }))
+        await expect(readInstalledXingmangAiSkillKeyIds(home, 'solov')).resolves.toEqual([image.id])
+        await expect(readInstalledXingmangAiSkillKeyIds(home, 'solov-api')).resolves.toEqual([])
+      }), { numRuns: 8 })
+    })
   })
 
   it('moves only the address when both bound keys belong to this account and role', async () => {

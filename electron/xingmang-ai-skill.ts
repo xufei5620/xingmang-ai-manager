@@ -8,7 +8,7 @@ import { managedKeyDigest, sameManagedSkillKey, type ManagedSkillKeys, type Mana
 import { NewApiSessionChangedError, type NewApiKnownCliKey } from './new-api-client'
 import { RealmAccountError } from './realm-account'
 import type { RelayBackendClient } from './relay-backend'
-import { relayProviderBaseUrlEquals, relaySiteEndpointChoices, relaySiteEndpointIdForBaseUrl } from './relay-sites'
+import { relayProviderBaseUrlEquals, relaySiteEndpointChoices, relaySiteEndpointIdForBaseUrl, relaySiteKnownOrigins } from './relay-sites'
 import { rewriteJsonStrings } from './tool-route-rewrite'
 import { editTomlArrayTableText, mutateCodexConfigToml } from './codex-config-toml'
 import { syncCodexImagegenForAccount } from './codex-builtin-imagegen'
@@ -17,6 +17,7 @@ import {
   assertNoReparseComponents,
   assertSafeDataFile,
   ensureSafeDataDirectory,
+  localPathPresentSync,
   readSafeUtf8File,
   readSafeUtf8FileSync,
   removeSafeDataFile,
@@ -673,6 +674,16 @@ function earlyXingmangAiSkillDirectories(userHome: string): string[] {
   const home = path.resolve(userHome)
   return ([['.codex', 'skills'], ['.gemini', 'skills']] as const)
     .map((segments) => path.join(home, ...segments, XINGMANG_AI_LEGACY_SKILL_DIRECTORY))
+}
+
+// 删除前的核对和卸载都要逐个看固定位置，不能用安装时挑出的一份代替其他副本。
+function allXingmangAiSkillDirectories(userHome: string): Set<string> {
+  const home = path.resolve(userHome)
+  return new Set([
+    ...XINGMANG_AI_USER_SKILL_ROOTS.flatMap((segments) => [XINGMANG_AI_SKILL_DIRECTORY, XINGMANG_AI_LEGACY_SKILL_DIRECTORY]
+      .map((name) => path.join(home, ...segments, name))),
+    ...earlyXingmangAiSkillDirectories(home),
+  ])
 }
 
 function discoverExistingXingmangAiSkillDirectories(userHome: string): string[] {
@@ -1839,35 +1850,53 @@ export async function inspectXingmangAiSkillKeyIds(
   return [...ids]
 }
 
-/**
- * 这台电脑上装着的画图技能现在填着哪几把密钥，只看配置文件本身。本机记录可能没存上、读坏了，
- * 只装技能、没配过命令行工具的客户也可能没有，都不能当成没在用。有一份读不出、认不准就抛错，由调用方决定。
- */
+function skillFilePresent(file: string): boolean {
+  if (assertSafeDataFile(file, '画图技能')) return true
+  // Windows 也会把无法穿过的上级路径报成文件不存在。
+  if (localPathPresentSync(file)) throw new Error('无法确认画图技能文件')
+  return false
+}
+
+async function installedSkillKeyIds(directory: string, siteId: 'solov' | 'solov-api'): Promise<number[]> {
+  if (!skillFilePresent(path.join(directory, 'SKILL.md'))) return []
+  // images 也可能是客户自己的技能。没有清单的旧版本仍可按随包文件认出。
+  if (path.basename(directory) === XINGMANG_AI_SKILL_DIRECTORY
+    && !skillFilePresent(path.join(directory, XINGMANG_AI_MANAGED_MANIFEST_FILE))
+    && !await isShippedSkillDirectory(directory)) return []
+
+  const file = path.join(directory, XINGMANG_AI_CONFIG_FILE)
+  const raw = await readSafeUtf8File(file, '星芒AI Skill 配置', MAX_SKILL_CONFIG_BYTES)
+  if (raw === null && !localPathPresentSync(file)) return []
+  if (raw === null) throw new Error('无法确认画图技能配置')
+  const record: unknown = JSON.parse(raw)
+  if (!isRecord(record)) throw new Error('星芒AI Skill 配置格式错误')
+  const slots = [[record.apiKey, record.keyId], [record.codexApiKey, record.codexKeyId]]
+    .filter(([key, id]) => key !== undefined || id !== undefined)
+  if (!slots.length) return []
+
+  // 两个画图脚本实际使用 origin。这里只核对归属，不改变线路选择或允许写入的地址。
+  if ('baseUrl' in record && typeof record.baseUrl !== 'string') throw new Error('画图技能地址格式错误')
+  const baseUrl = typeof record.baseUrl === 'string' && record.baseUrl.trim() ? record.baseUrl.trim() : XINGMANG_AI_DEFAULT_BASE_URL
+  assertSafeBaseUrl(baseUrl)
+  if (!relaySiteKnownOrigins(siteId).includes(new URL(baseUrl).origin)) return []
+  return slots.map(([key, id]) => {
+    if (typeof key !== 'string' || !key.trim() || typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) {
+      throw new Error('无法确认画图技能密钥编号')
+    }
+    return id
+  })
+}
+
+/** 本机记录可能没存上或已过期。删除前要认准每一份安装中的配置，不能只返回读到的部分。 */
 export async function readInstalledXingmangAiSkillKeyIds(userHome: string, siteId: 'solov' | 'solov-api'): Promise<number[]> {
   const ids = new Set<number>()
-  for (const directory of skillDirectoriesForConfig(userHome)) {
-    // 只剩配置、没有技能本身的目录，没有工具会去用它。
-    if (!bundledSkillFileExists(path.join(directory, 'SKILL.md'))) continue
-    const raw = await readSafeUtf8File(path.join(directory, XINGMANG_AI_CONFIG_FILE), '星芒AI Skill 配置', MAX_SKILL_CONFIG_BYTES)
-    if (raw === null) continue
-    let record: unknown
-    try {
-      record = JSON.parse(raw)
-    } catch {
-      // JSON.parse 的报错会带上文件片段，里面可能有密钥。
-      throw new Error('星芒AI Skill 配置格式错误')
+  try {
+    for (const directory of allXingmangAiSkillDirectories(userHome)) {
+      for (const id of await installedSkillKeyIds(directory, siteId)) ids.add(id)
     }
-    if (!isRecord(record)) throw new Error('星芒AI Skill 配置格式错误')
-    const slots = [[record.apiKey, record.keyId], [record.codexApiKey, record.codexKeyId]].filter(([key]) => key)
-    if (!slots.length) continue
-    const baseUrl = typeof record.baseUrl === 'string' && record.baseUrl.trim() ? record.baseUrl.trim() : XINGMANG_AI_DEFAULT_BASE_URL
-    // 填的是别的地址，就不会是这个站的密钥。
-    if (relaySiteEndpointIdForBaseUrl(siteId, 'claude', baseUrl) === null) continue
-    for (const [, id] of slots) {
-      const keyId = optionalPositiveId(id)
-      if (!keyId) throw new Error('星芒AI Skill 配置里的密钥没有编号')
-      ids.add(keyId)
-    }
+  } catch {
+    // 文件系统和 JSON 解析错误可能带有本机路径或配置片段。
+    throw new Error('无法核实画图技能的密钥使用情况')
   }
   return [...ids]
 }
@@ -2041,11 +2070,7 @@ const SKILL_LOGIN_FIELDS = ['apiKey', 'keyId', 'keyName', 'codexApiKey', 'codexK
 export async function removeInstalledXingmangAiSkillLogin(userHome: string): Promise<void> {
   await serializeSkillDirectoryWork(async () => {
     let complete = true
-    for (const directory of new Set([
-      ...XINGMANG_AI_USER_SKILL_ROOTS.flatMap((segments) => [XINGMANG_AI_SKILL_DIRECTORY, XINGMANG_AI_LEGACY_SKILL_DIRECTORY]
-        .map((name) => path.join(path.resolve(userHome), ...segments, name))),
-      ...earlyXingmangAiSkillDirectories(userHome),
-    ])) {
+    for (const directory of allXingmangAiSkillDirectories(userHome)) {
       try {
         if (!await removeSkillLoginInDirectory(directory)) complete = false
       } catch {
