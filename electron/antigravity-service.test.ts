@@ -3644,6 +3644,105 @@ describe('createAntigravityService on the official account', () => {
     expect((await h.service.inspectForWorkbench()).desktop.configuration).toBe('custom')
   })
 
+  it.each(['xm', 'api'] as const)('retries the exact verified Windows remainder after another interruption on %s', async (packageSite) => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-agy-retire-')))
+    try {
+      const stored = packageSite === 'xm' ? writtenEnvironment : otherSite
+      const { AGY_LLM_GATEWAY_URL: _address, ...left } = stored
+      let pending: AntigravityEnvironmentValues = left
+      const attempts: AntigravityEnvironmentValues[] = []
+      const h = officialHarness({
+        source: 'account', files: [windowsDesktop], stored,
+        overrides: {
+          packageSite, externalGatewayBackupPath: path.join(root, 'external.json'),
+          hasWindowsEnvironment: async () => Object.keys(pending).length > 0,
+          readWindowsEnvironment: async () => ({ ...pending }),
+          clearWindowsEnvironment: async (values, options) => {
+            expect(options?.verifiedRemainder).toBe(true)
+            attempts.push(values)
+            if (attempts.length < 3) throw new Error('interrupted')
+            pending = {}
+            return 'removed'
+          },
+        },
+      })
+      const switchBack = () => h.service.switchSource('official', resolveKey)
+      await expect(switchBack()).rejects.toThrow('interrupted')
+      expect(h.stored()).toEqual({})
+      expect(h.source()).toBe('account')
+      const [progress] = fs.readdirSync(root)
+      expect(fs.readFileSync(path.join(root, progress), 'utf8')).not.toContain(managedKey.key)
+      // A fresh instance cannot use a keyless progress file as proof for a credential.
+      const restarted = officialHarness({
+        legacy: left, source: 'account',
+        overrides: { packageSite, externalGatewayBackupPath: path.join(root, 'external.json'), hasWindowsEnvironment: async () => true },
+      })
+      await expect(restarted.service.switchSource('official', resolveKey)).rejects.toThrow('归属')
+      expect(restarted.legacyClears).toEqual([])
+      await expect(switchBack()).rejects.toThrow('interrupted')
+      await expect(switchBack()).resolves.toMatchObject({ status: { official: true } })
+      expect(attempts).toEqual([left, left, left])
+      expect(h.clears).toEqual([stored])
+      expect(h.writes).toEqual([])
+      expect(fs.readdirSync(root)).toEqual([])
+      expect(JSON.stringify(h.logs)).not.toContain(managedKey.key)
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it.each([1, 2, 3])('finishes a verified retry after %i more removals without passing the inherited values back', async (count) => {
+    const { AGY_LLM_GATEWAY_URL: _address, ...left } = writtenEnvironment
+    let pending: AntigravityEnvironmentValues = { ...left }
+    const expected: AntigravityEnvironmentValues = { ...left }
+    for (const name of (['AGY_LLM_GATEWAY_API_KEY', 'AGY_LLM_GATEWAY_MODELS', 'AGY_LLM_GATEWAY_WIRE_PROTOCOL'] as const).slice(0, count)) {
+      delete expected[name]
+    }
+    const attempts: AntigravityEnvironmentValues[] = []
+    const h = officialHarness({
+      source: 'account', stored: writtenEnvironment, files: [windowsDesktop],
+      overrides: {
+        env: { LOCALAPPDATA: windowsLocalAppData, ...left, AGY_LLM_GATEWAY_HEADERS: 'keep' },
+        hasWindowsEnvironment: async () => Object.keys(pending).length > 0,
+        readWindowsEnvironment: async () => pending,
+        clearWindowsEnvironment: async (values) => {
+          attempts.push(values)
+          if (attempts.length === 1) {
+            pending = expected
+            throw new Error('interrupted')
+          }
+          pending = {}
+          return 'removed'
+        },
+      },
+    })
+    await expect(h.service.switchSource('official', resolveKey)).rejects.toThrow('interrupted')
+    await expect(h.service.switchSource('official', resolveKey)).resolves.toMatchObject({ status: { official: true } })
+    expect(attempts).toEqual(count === 3 ? [left] : [left, expected])
+    await h.service.openDesktop(resolveKey)
+    expect(h.launches[0].env).toMatchObject({ AGY_LLM_GATEWAY_HEADERS: 'keep' })
+    for (const name of antigravityGatewayVariableNames) expect(h.launches[0].env).not.toHaveProperty(name)
+  })
+
+  it('does not reuse a verified Windows remainder after any of its values change', async () => {
+    const { AGY_LLM_GATEWAY_URL: _address, ...left } = writtenEnvironment
+    await fc.assert(fc.asyncProperty(fc.constantFrom(...Object.keys(left)), fc.uuid(), async (field, replacement) => {
+      let pending = left
+      const clearWindowsEnvironment = vi.fn(async () => { throw new Error('interrupted') })
+      const h = officialHarness({
+        source: 'account', stored: writtenEnvironment,
+        overrides: { hasWindowsEnvironment: async () => true, readWindowsEnvironment: async () => pending, clearWindowsEnvironment },
+      })
+      await expect(h.service.switchSource('official', resolveKey)).rejects.toThrow('interrupted')
+      pending = { ...left, [field]: replacement }
+      await expect(h.service.switchSource('official', resolveKey)).rejects.toThrow('归属')
+      pending = left
+      await expect(h.service.switchSource('official', resolveKey)).rejects.toThrow('归属')
+      expect(clearWindowsEnvironment).toHaveBeenCalledTimes(1)
+      expect(h.source()).toBe('account')
+    }))
+  })
+
   it('shares the removed gateway with an inspection already waiting for the Windows probe', async () => {
     const { AGY_LLM_GATEWAY_URL: _address, ...left } = writtenEnvironment
     let resume!: () => void
