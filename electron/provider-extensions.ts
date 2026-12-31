@@ -267,6 +267,8 @@ export interface ProviderExtensionMutation {
 
 export interface ProviderCliInvocationOptions {
   cwd?: string
+  /** 项目写入只能在选定的文件夹里执行，排队时目录消失也不能改到别处。 */
+  requireProject?: boolean
   timeoutMs?: number
   maxOutputBytes?: number
   sensitiveValues?: readonly string[]
@@ -704,6 +706,19 @@ function isExistingDirectory(target: string): boolean {
   } catch {
     return false
   }
+}
+
+class MissingProjectDirectoryError extends Error {
+  constructor() {
+    super('原工作文件夹已不存在，请重新选择文件夹。')
+  }
+}
+
+function resolveExtensionCwd(directory: string | null | undefined, requireProject = false): string | undefined {
+  if (directory && isExistingDirectory(directory)) return directory
+  if (!requireProject) return undefined
+  if (!directory) throw new Error('该项属于某个项目，请先选择该项目的文件夹后再操作。')
+  throw new MissingProjectDirectoryError()
 }
 
 function equivalentProjectPath(left: string, right: string): boolean {
@@ -1768,7 +1783,6 @@ function defaultProviderInvoker(
       assertTrustedElevatedCliCommand(command, `${cliCatalog[provider].name} 扩展管理`, { env: providerEnv })
     }
     const runOptions: RunCommandOptions = {
-      cwd: options.cwd,
       env: providerEnv,
       trustedOnly,
       timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
@@ -1776,6 +1790,8 @@ function defaultProviderInvoker(
       sensitiveValues: options.sensitiveValues,
     }
     try {
+      // 解析工具也可能等一段时间。最后一次检查放在释放临时程序的保护范围内。
+      runOptions.cwd = resolveExtensionCwd(options.cwd, options.requireProject)
       const result = await runCommandImplementation(command, runOptions)
       return selectProviderCommandOutput(result.stdout, result.stderr)
     } finally {
@@ -2194,13 +2210,19 @@ export class ProviderExtensionService {
     const env = options.env ?? process.env
     const codexEnv = options.codexEnv ?? env
     const windowsExecutionMode = options.windowsExecutionMode ?? 'trusted-only'
-    const invoke = options.invoke ?? defaultProviderInvoker(
+    const invokeCli = options.invoke ?? defaultProviderInvoker(
       env,
       codexEnv,
       windowsExecutionMode,
       options.resolveCommand,
       options.runCommand,
     )
+    const invoke: ProviderCliInvoker = async (provider, argv, invocation) => {
+      if (!invocation?.cwd) return invokeCli(provider, argv, invocation)
+      // 在出队后复查发起时记下的文件夹，不能用等待期间新选的另一个项目。
+      const cwd = resolveExtensionCwd(invocation.cwd, invocation.requireProject)
+      return invokeCli(provider, argv, { ...invocation, cwd })
+    }
     const queueCliCommand = options.queueCliCommand
     // 列表、添加、装插件、加市场、查连接状态都从这一处起命令，在这里排队就一条不漏。命令解析也在排到以后做，
     // 刚更新完的工具用的是新装好的那份。
@@ -2413,9 +2435,7 @@ export class ProviderExtensionService {
         // Grok 和 Codex 都是命令在哪个项目里跑就读哪个项目的配置，不在项目里跑就列不出来（#1092）。
         // Grok 没带 scope 的条目按它自己的缺省 user 算；Codex 不带层，对照配置文件补上。工作目录不在了
         // （删了、换了盘）就不进去跑：列不出项目那层，总比整张连接列表报错强。
-        const repositoryRoot = projectRoot && isExistingDirectory(projectRoot)
-          ? projectRoot
-          : null
+        const repositoryRoot = resolveExtensionCwd(projectRoot) ?? null
         const listed = parseMcpJson(await this.invoke(provider, argv, {
           cwd: repositoryRoot ?? undefined,
           maxOutputBytes: MAX_OUTPUT_BYTES,
@@ -2750,6 +2770,7 @@ export class ProviderExtensionService {
     const requested = safeIdentifier(input.id, '扩展 ID')
     const output = await this.invoke('gemini', ['skills', 'list', '--all'], {
       cwd: repositoryRoot ?? undefined,
+      requireProject: !!input.scope && input.scope !== 'user',
       maxOutputBytes: MAX_OUTPUT_BYTES,
     })
     const items = parseGeminiSkillList(output, this.homeDirectory, repositoryRoot)
@@ -2801,11 +2822,14 @@ export class ProviderExtensionService {
         throw new Error('当前 Provider 不支持该原生操作')
       }
       const source = resolveSkillImportSource(input.source ?? '')
+      // 复制过程会递归创建技能目录，不能把用户已经移走的项目一起建回来。
+      if (input.scope === 'project') resolveExtensionCwd(repositoryRoot, true)
       const root = ownSkillRoot(provider, this.homeDirectory, repositoryRoot, input.scope ?? 'user')
       if (!root) throw new Error('该项属于某个项目，请先选择该项目的文件夹后再操作。')
       await copySkillImport(source, root)
     } else if (input.action === 'uninstall') {
       if (!input.id || !path.isAbsolute(input.id)) throw new Error('Skill 路径必须是绝对路径')
+      if (input.scope === 'project') resolveExtensionCwd(repositoryRoot, true)
       const requested = pathKey(path.resolve(input.id))
       // 只认这一刻真的列得出来的那份：列表之后被换成链接、搬走的，scanSkills 已经不列。
       const skills = await scanSkills(provider, this.homeDirectory, this.codexHome, repositoryRoot)
@@ -2838,14 +2862,16 @@ export class ProviderExtensionService {
    * 跟添加那条命令在同一个目录里问 `grok mcp list --json`，要装进去的那一层已经有这个名字就不写。
    * 问不出来也不写：读不到当成没有，正是要防的那种覆盖。
    */
-  private async assertGrokMcpNameFree(name: string, scope: string, repositoryRoot: string | null): Promise<void> {
+  private async assertGrokMcpNameFree(name: string, scope: string, cwd: string | undefined): Promise<void> {
     let listed: RawMcpServer[]
     try {
       listed = parseMcpJson(await this.invoke('grok', ['mcp', 'list', '--json'], {
-        cwd: repositoryRoot ?? undefined,
+        cwd,
+        requireProject: scope !== 'user',
         maxOutputBytes: MAX_OUTPUT_BYTES,
       }))
-    } catch {
+    } catch (error) {
+      if (error instanceof MissingProjectDirectoryError) throw error
       throw new Error(`${cliCatalog.grok.name} 的连接列表未能完整读取，本次未添加。请重新加载后重试。`)
     }
     if (listed.some((server) => server.name === name && (server.scope ?? 'user') === scope)) {
@@ -2882,20 +2908,20 @@ export class ProviderExtensionService {
     // 这几家的 project / local / workspace 都是「命令在哪个项目里跑就改哪个项目」，
     // 不在项目目录里跑，CLI 会改错地方或者直接报找不到（#488）。Grok 的连接写的是
     // 命令所在目录的 .grok/config.toml，以前不带目录，就写进了星芒自己的启动目录（#1092）。
-    if (projectBound && scope && scope !== 'user' && !repositoryRoot) {
-      throw new Error('该项属于某个项目，请先选择该项目的文件夹后再操作。')
-    }
+    const requireProject = projectBound && !!scope && scope !== 'user'
+    const cwd = projectBound ? resolveExtensionCwd(repositoryRoot, requireProject) : undefined
     // Grok 加同名的连接会把那一层原来那条整条换掉，写之前再问它一遍（同 mcpNameTakenOnWrite）。Claude Code 遇到
     // 同名自己就拒绝（「MCP server … already exists in … config」）；Codex 的连接不走这里，在 codex-extensions.ts 里查。
     if (input.provider === 'grok' && input.kind === 'mcp' && input.action === 'install') {
-      await this.assertGrokMcpNameFree(safeIdentifier(input.id, 'MCP 名称'), normalizeScope('grok', scope, 'mcp'), repositoryRoot)
+      await this.assertGrokMcpNameFree(safeIdentifier(input.id, 'MCP 名称'), normalizeScope('grok', scope, 'mcp'), cwd)
     }
     try {
       if (input.provider === 'claude' && input.kind === 'plugin' && input.action === 'install') {
         await this.ensureClaudeOfficialMarketplace()
       }
       await this.invoke(input.provider, argv, {
-        cwd: projectBound ? repositoryRoot ?? undefined : undefined,
+        cwd,
+        requireProject,
         timeoutMs: MUTATION_TIMEOUT_MS,
         maxOutputBytes: MAX_OUTPUT_BYTES,
         sensitiveValues: [...secrets, ...sourceCredentials(input.source), ...sourceCredentials(input.id)],

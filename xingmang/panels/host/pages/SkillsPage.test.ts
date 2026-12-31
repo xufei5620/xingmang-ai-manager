@@ -9,6 +9,17 @@ const item: SkillItem = {
 const overview: SkillsOverview = { ready: true, items: [item], problems: ['Codex 的插件没有读全'], hasTools: true }
 
 describe('skills host page', () => {
+  it('explains home chat support only after a custom server was connected', async () => {
+    const notify = vi.fn()
+    const connection = { name: 'shop', url: 'https://mcp.example.test/' }
+    await connectServer({ connectServer: async () => { throw new Error('EPERM') } }, connection, notify)
+    expect(notify).not.toHaveBeenCalled()
+    await connectServer({ connectServer: async () => ({ ok: true, data: { connected: true } }) }, connection, notify)
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('已连接'))
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('Claude Code 不使用这里的外部服务'))
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('Codex 按自身设置连接'))
+  })
+
   it('recommends only catalog entries and gives the customer\'s own ones a plain icon', () => {
     expect(toExtensionItem(item)).toMatchObject({ listed: true, art: { kind: 'logo' }, examples: [] })
     expect(toExtensionItem({ ...item, catalogId: null })).toMatchObject({ listed: false, art: { kind: 'icon', icon: 'puzzle' } })

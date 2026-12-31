@@ -202,6 +202,10 @@ export function buildSkillsTable(
     const { curated } = draft
     if (curated) curatedById.set(id, curated)
     const ready = draft.kind === 'plugin' ? tools.pluginProviders : tools.providers
+    const unread = curated?.providers.filter((provider) => ready.includes(provider) && readings[provider] === 'failed') ?? []
+    const caution = unread.length
+      ? [curated?.riskNote, `${unread.map((provider) => skillToolNames[provider]).join('、')} 的配置暂时读不到，请重新读取后再添加。`].filter(Boolean).join(' ')
+      : curated?.riskNote
     return {
       id,
       kind: draft.kind === 'skill' ? 'skill' : 'plugin',
@@ -209,7 +213,7 @@ export function buildSkillsTable(
       summary: draft.summary || (draft.kind === 'skill' ? '没有写说明的技能' : '没有写说明的插件'),
       catalogId: curated?.id ?? null,
       ...(curated && curatedCategories[curated.id] ? { category: curatedCategories[curated.id] } : {}),
-      ...(curated ? { publisher: curated.publisher, caution: curated.riskNote } : {}),
+      ...(curated ? { publisher: curated.publisher, caution } : {}),
       abilities: curated?.plan.type === 'plugin' && curated.note ? [curated.note] : [],
       needsFolder: curated?.needsFolder ?? false,
       // 读不出来的工具先不往里加：可能已经有一份了。

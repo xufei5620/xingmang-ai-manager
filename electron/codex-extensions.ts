@@ -5,8 +5,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import * as TOML from '@iarna/toml'
 import { parse as parseYaml } from 'yaml'
 import { mapWithConcurrency } from './async-map'
-import { readBoundedUtf8File, readBoundedUtf8FileSync } from './bounded-file'
-import { DirectoryEntryLimitError, readDirectoryEntries, readDirectoryEntriesSync } from './bounded-directory'
+import { copyBoundedFileExclusive, readBoundedFileDigest, readBoundedUtf8File, readBoundedUtf8FileSync } from './bounded-file'
+import { DirectoryEntryLimitError, readDirectoryEntries } from './bounded-directory'
 import {
   commandEnvironment,
   findExecutable,
@@ -21,7 +21,7 @@ import {
 } from './tool-installation'
 import { sameLocalPathIdentity } from './path-identity'
 import { resolveRelocatedPath } from './relocated-folders'
-import { renameWithTransientRetrySync } from './safe-local-data'
+import { assertNoReparseComponents, renameWithTransientRetrySync, withTransientFileRetry } from './safe-local-data'
 import {
   assertSkillImportStaging,
   copySkillSnapshot,
@@ -982,37 +982,6 @@ async function collectSkillFiles(
   return result
 }
 
-function validateSkillTree(sourceDirectory: string): void {
-  let files = 0
-  let bytes = 0
-  let entries = 0
-  const pending = [{ filePath: sourceDirectory, depth: 0 }]
-  while (pending.length) {
-    const { filePath: current, depth } = pending.pop()!
-    const stats = fs.lstatSync(current)
-    if (stats.isSymbolicLink()) throw new Error('Skill 导入不允许包含符号链接')
-    if (stats.isFile()) {
-      // A hard link looks like an ordinary file but can carry content from
-      // outside the chosen directory into the managed skills tree (I8).
-      if (stats.nlink !== 1) throw new Error('Skill 导入不允许包含硬链接文件')
-      files += 1
-      bytes += stats.size
-      if (files > MAX_SKILL_FILES || bytes > MAX_SKILL_BYTES) throw new Error('Skill 导入内容超过安全限制')
-      continue
-    }
-    if (!stats.isDirectory()) throw new Error('Skill 导入只允许普通文件和目录')
-    if (depth >= MAX_SKILL_IMPORT_DEPTH) throw new Error('Skill 导入目录层级超过安全限制')
-    const remaining = MAX_SKILL_DISCOVERY_ENTRIES - entries
-    if (remaining < 1) throw new DirectoryEntryLimitError('Skill 导入目录', MAX_SKILL_DISCOVERY_ENTRIES)
-    const children = readDirectoryEntriesSync(current, remaining, 'Skill 导入目录')
-    entries += children.length
-    for (const child of children) pending.push({ filePath: path.join(current, child.name), depth: depth + 1 })
-  }
-  if (!fs.existsSync(path.join(sourceDirectory, 'SKILL.md'))) {
-    throw new Error('Skill 目录根部缺少 SKILL.md')
-  }
-}
-
 const skillImportLimits: SkillTreeLimits = {
   files: MAX_SKILL_FILES,
   bytes: MAX_SKILL_BYTES,
@@ -1128,6 +1097,10 @@ export interface StagedSkillImport {
  */
 export async function stageSkillImport(source: SkillImportSource, root: string): Promise<StagedSkillImport> {
   assertNoSymlinkComponents(root, 'Skill 受管目录')
+  // 三家的目标都是 <工作文件夹或用户主目录>/.<工具>/skills。允许补工具的两层，不替客户重建已搬走的项目。
+  if (!fs.statSync(path.dirname(path.dirname(root)), { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error('原工作文件夹已不存在，请重新选择文件夹。')
+  }
   const staging = createSkillImportStaging(root)
   try {
     copySkillSnapshot(source.snapshot, staging.directory, skillImportLimits)
@@ -1198,6 +1171,140 @@ export async function copySkillImport(source: SkillImportSource, root: string): 
   await commitSkillImport(await stageSkillImport(source, root))
 }
 
+export const skillRemovalMessages = {
+  restored: '技能没有移除，原文件已恢复。请关闭占用文件的程序后重试。',
+  incomplete: '技能没有完全恢复，完整副本已保留在星芒回收站。请先核对文件，暂时不要重试。',
+  backupFailed: '技能备份没有完成，原文件未删除。请检查磁盘空间和文件权限后重试。',
+  linked: '技能里有链接到别处的文件，为了安全没有移除。',
+} as const
+
+interface SkillRemovalEntry {
+  file: string
+  stats: fs.BigIntStats
+}
+
+function inspectRemovalEntry(file: string): SkillRemovalEntry {
+  assertNoReparseComponents(file, '技能文件')
+  const stats = fs.lstatSync(file, { bigint: true })
+  if (stats.isSymbolicLink() || (!stats.isDirectory() && (!stats.isFile() || stats.nlink !== 1n))) {
+    throw new Error(skillRemovalMessages.linked)
+  }
+  return { file, stats }
+}
+
+function assertRemovalEntry({ file, stats }: SkillRemovalEntry): void {
+  const current = inspectRemovalEntry(file).stats
+  // Directory timestamps change as our own children are removed or restored.
+  if (current.dev !== stats.dev || current.ino !== stats.ino || current.isDirectory() !== stats.isDirectory()
+    || (stats.isFile() && (current.size !== stats.size || current.mtimeNs !== stats.mtimeNs || current.ctimeNs !== stats.ctimeNs))) {
+    throw new Error('技能文件已更换')
+  }
+}
+
+async function copyRemovalEntry(
+  source: SkillRemovalEntry,
+  target: string,
+  directories: Map<string, SkillRemovalEntry>,
+): Promise<SkillRemovalEntry> {
+  const parent = directories.get(path.dirname(target))
+  if (parent) assertRemovalEntry(parent)
+  assertNoReparseComponents(target, '技能文件')
+  assertRemovalEntry(source)
+  if (source.stats.isDirectory()) {
+    fs.mkdirSync(target, { mode: 0o700 })
+    const created = inspectRemovalEntry(target)
+    directories.set(target, created)
+    return created
+  }
+  // Use the file's recorded size and bounded chunks. Neither a large resource nor a zero-byte file is a new import.
+  const maximum = Math.max(1, Number(source.stats.size))
+  await copyBoundedFileExclusive(source.file, target, maximum, '技能文件')
+  return inspectRemovalEntry(target)
+}
+
+// Record ownership before carrying over script permissions, so a failed chmod can still clean up its own copy.
+async function preserveSkillFileMode(copied: SkillRemovalEntry, mode: bigint): Promise<void> {
+  if (process.platform === 'win32' || !copied.stats.isFile() || (mode & 0o777n) === (copied.stats.mode & 0o777n)) return
+  const handle = await fs.promises.open(copied.file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
+  try {
+    const opened = await handle.stat({ bigint: true })
+    if (opened.dev !== copied.stats.dev || opened.ino !== copied.stats.ino || opened.nlink !== 1n) throw new Error('技能文件已更换')
+    await handle.chmod(Number(mode & 0o777n))
+    copied.stats = await handle.stat({ bigint: true })
+  } finally {
+    await handle.close()
+  }
+}
+
+async function removeSkillEntry(entry: SkillRemovalEntry, backup?: SkillRemovalEntry): Promise<void> {
+  // Never recursively remove a live tree: new files are not in the backup. A non-empty folder must stop the move.
+  await withTransientFileRetry(
+    () => entry.stats.isDirectory() ? fs.promises.rmdir(entry.file) : fs.promises.unlink(entry.file),
+    () => {
+      if (backup) assertRemovalEntry(backup)
+      assertRemovalEntry(entry)
+    },
+  )
+}
+
+async function moveSkillAcrossDevices(source: string, target: string): Promise<void> {
+  const copies: Array<{ original: SkillRemovalEntry; backup: SkillRemovalEntry }> = []
+  const directories = new Map<string, SkillRemovalEntry>()
+  try {
+    // 老技能可能带着使用后才生成的大文件。保留遍历预算、链接和文件身份检查，大小以实际文件为准。
+    const snapshot = snapshotSkillTree(source, {
+      ...skillImportLimits, files: MAX_SKILL_DISCOVERY_ENTRIES, bytes: Number.MAX_SAFE_INTEGER,
+    })
+    for (const item of snapshot.entries) {
+      const original = inspectRemovalEntry(path.join(source, ...item.segments))
+      const { stats } = original
+      if (stats.dev !== item.dev || stats.ino !== item.ino || stats.isDirectory() !== (item.kind === 'directory')
+        || (stats.isFile() && stats.size !== item.size)) throw new Error('技能文件已更换')
+      if (stats.isDirectory()) directories.set(original.file, original)
+      const backup = await copyRemovalEntry(original, path.join(target, ...item.segments), directories)
+      copies.push({ original, backup })
+      if (stats.isFile()) {
+        await preserveSkillFileMode(backup, stats.mode)
+        const maximum = Math.max(1, Number(stats.size))
+        const before = await readBoundedFileDigest(original.file, maximum, '技能文件')
+        const after = await readBoundedFileDigest(backup.file, maximum, '技能文件')
+        if (before.sha256 !== after.sha256 || after.size !== Number(stats.size)) throw new Error('技能备份校验失败')
+      }
+    }
+  } catch (error) {
+    // Only clean up files we created, never an existing or swapped directory at the destination.
+    for (const { backup } of copies.reverse()) await removeSkillEntry(backup).catch(() => undefined)
+    const linked = error instanceof Error && /符号链接|硬链接|目录联接|单链接普通文件|链接到别处/.test(error.message)
+    throw new Error(linked ? skillRemovalMessages.linked : skillRemovalMessages.backupFailed)
+  }
+
+  // Parents precede their children in the snapshot. Delete backwards, then put back just the deleted suffix in
+  // forward order. A new file at an old name wins: exclusive creation refuses it and the full backup stays put.
+  let remaining = copies.length
+  try {
+    while (remaining > 0) {
+      const { original, backup } = copies[remaining - 1]
+      await removeSkillEntry(original, backup)
+      remaining -= 1
+    }
+  } catch {
+    let restored = true
+    for (const [index, { original, backup }] of copies.entries()) {
+      try {
+        // An edit during a retry survives in place. Do not tell the customer that every original was restored.
+        if (index < remaining) assertRemovalEntry(original)
+        else {
+          const replacement = await copyRemovalEntry(backup, original.file, directories)
+          await preserveSkillFileMode(replacement, original.stats.mode)
+        }
+      } catch {
+        restored = false
+      }
+    }
+    throw new Error(restored ? skillRemovalMessages.restored : skillRemovalMessages.incomplete)
+  }
+}
+
 /** 移除技能是把它所在的文件夹挪进星芒自己的回收站，不直接删。source 是那份 SKILL.md。 */
 export async function moveSkillToTrash(source: string, trashDirectory: string): Promise<string> {
   assertNoSymlinkComponents(source, 'Skill 路径')
@@ -1214,17 +1321,11 @@ export async function moveSkillToTrash(source: string, trashDirectory: string): 
     renameWithTransientRetrySync(sourceDirectory, target, () => {
       assertNoSymlinkComponents(source, 'Skill 路径')
       assertNoSymlinkComponents(trashDirectory, '应用回收站路径')
+      if (pathEntryExists(target)) throw new Error(skillRemovalMessages.backupFailed)
     })
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error
-    validateSkillTree(sourceDirectory)
-    fs.cpSync(sourceDirectory, target, { recursive: true, errorOnExist: true, force: false })
-    if (!fs.existsSync(path.join(target, 'SKILL.md'))) {
-      await fs.promises.rm(target, { recursive: true, force: true })
-      throw new Error('Skill 移动到回收站时校验失败')
-    }
-    // 不用 rmSync：Electron 45 带的 Node 会顺着里面的目录联接进去，把联接指向的文件夹删空。
-    await fs.promises.rm(sourceDirectory, { recursive: true })
+    await moveSkillAcrossDevices(sourceDirectory, target)
   }
   return target
 }

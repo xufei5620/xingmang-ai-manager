@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import type { SkillItem, SkillsDomainService, SkillsOverview } from '../../../core/skills-contract'
 import githubLogo from '../../assets/plugins/github.svg'
 import { PluginsPage } from '../../pages/plugins/PluginsPage'
+import { homeServerUse } from '../../pages/plugins/plugins-state'
 import type { ExtensionArt, ExtensionItem, ExtensionsState, ServerConnection } from '../../pages/plugins/types'
 import { useHostActions } from '../../pages/shared/use-host-actions'
 import type { UiDomainApi } from '../bridge'
@@ -99,13 +100,15 @@ export async function sendSkillAction(send: () => Promise<ReplyBase>, notify: (t
   }
 }
 
-export async function connectServer(api: Pick<SkillsApi, 'connectServer'>, connection: ServerConnection): Promise<string | null> {
+export async function connectServer(api: Pick<SkillsApi, 'connectServer'>, connection: ServerConnection, notify?: (text: string) => void): Promise<string | null> {
   try {
     const result = await api.connectServer(connection)
-    return result.ok ? null : result.error.customerMessage
+    if (!result.ok) return result.error.customerMessage
   } catch {
     return '没有连接成功，请核对名称和地址'
   }
+  notify?.(`已连接。${homeServerUse}`)
+  return null
 }
 
 function SkillsHostPage({ domains, showToast, fillComposer, navigate, openFeatures }: HostPageProps<'skills'>) {
@@ -164,7 +167,7 @@ function SkillsHostPage({ domains, showToast, fillComposer, navigate, openFeatur
       importing={actions.isBusy('import') || overview?.importing}
       onImportFolder={canCustomize ? () => void importSkill('folder') : undefined}
       onImportArchive={canCustomize ? () => void importSkill('archive') : undefined}
-      onConnectServer={canCustomize ? (connection) => connectServer(api, connection) : undefined}
+      onConnectServer={canCustomize ? (connection) => connectServer(api, connection, (text) => showToast({ text })) : undefined}
       onOpenAgents={openFeatures.has('agents') ? () => navigate('agents') : undefined}
     />
   )

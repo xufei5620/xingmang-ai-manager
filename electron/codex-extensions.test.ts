@@ -936,7 +936,154 @@ describe('Codex Plugin and marketplace contracts', () => {
   })
 })
 
+describe('cross-device project Skill removal', () => {
+  function fixture() {
+    const home = temporaryDirectory()
+    const repositoryRoot = temporaryDirectory()
+    const directory = path.join(repositoryRoot, '.agents', 'skills', 'alpha')
+    const definition = path.join(directory, 'SKILL.md')
+    const resource = path.join(directory, 'scripts', 'run')
+    const trash = path.join(home, 'app-trash')
+    write(definition, '---\nname: Alpha\n---\n')
+    writeExecutable(resource, 'original')
+    const service = new CodexExtensionService({ homeDirectory: home, repositoryRoot, trashDirectory: trash })
+    const rename = fs.renameSync.bind(fs)
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (String(from) === directory && path.dirname(String(to)) === trash) {
+        throw Object.assign(new Error('EXDEV'), { code: 'EXDEV' })
+      }
+      rename(from, to)
+    })
+    return { directory, definition, resource, trash, service }
+  }
+
+  it('moves existing resources above the import size limit and retries a short file lock', async () => {
+    const { directory, definition, resource, service } = fixture()
+    const bytes = 50 * 1024 * 1024 + 1
+    fs.truncateSync(resource, bytes)
+    await expect(service.importSkill({ sourcePath: directory })).rejects.toThrow('超过安全限制')
+    const unlink = fs.promises.unlink.bind(fs.promises)
+    let attempts = 0
+    vi.spyOn(fs.promises, 'unlink').mockImplementation(async (file) => {
+      if (String(file) === resource && ++attempts === 1) throw heldError()
+      await unlink(file)
+    })
+    const { skills, trashPath } = await service.uninstallSkill(definition)
+    expect(attempts).toBe(2)
+    expect(skills).toEqual([])
+    expect(fs.existsSync(directory)).toBe(false)
+    const backup = path.join(trashPath, 'scripts', 'run')
+    expect(fs.statSync(backup).size).toBe(bytes)
+    if (process.platform !== 'win32') expect(fs.statSync(backup).mode & 0o100).toBe(0o100)
+  })
+
+  it('cleans up a partial backup after running out of space and leaves the original intact', async () => {
+    const { definition, resource, trash, service } = fixture()
+    const open = fs.promises.open.bind(fs.promises)
+    let writes = 0
+    vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      if (String(args[0]).startsWith(trash + path.sep) && args[1] === 'wx' && ++writes === 2) {
+        throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' })
+      }
+      return open(...args)
+    })
+    await expect(service.uninstallSkill(definition)).rejects.toThrow('技能备份没有完成')
+    expect(writes).toBe(2)
+    expect(fs.readFileSync(resource, 'utf8')).toBe('original')
+    expect(fs.readFileSync(definition, 'utf8')).toContain('Alpha')
+    expect(fs.readdirSync(trash)).toEqual([])
+  })
+
+  it.each(['junction', 'hard link'])('refuses a %s inside an existing Skill before deleting anything', async (kind) => {
+    const { directory, definition, resource, trash, service } = fixture()
+    const other = temporaryDirectory()
+    write(path.join(other, 'file'), 'outside')
+    if (kind === 'junction') fs.symlinkSync(other, path.join(directory, 'other'), 'junction')
+    else fs.linkSync(path.join(other, 'file'), path.join(directory, 'other'))
+    await expect(service.uninstallSkill(definition)).rejects.toThrow('为了安全没有移除')
+    expect(fs.readFileSync(resource, 'utf8')).toBe('original')
+    expect(fs.readFileSync(path.join(other, 'file'), 'utf8')).toBe('outside')
+    expect(fs.readdirSync(trash)).toEqual([])
+  })
+
+  it('restores deleted files and their disabled state when removal fails partway through', async () => {
+    const { directory, definition, resource, service } = fixture()
+    await service.setSkillEnabled(definition, false)
+    const rm = fs.promises.rm.bind(fs.promises)
+    vi.spyOn(fs.promises, 'rm').mockImplementation(async (file, options) => {
+      if (String(file) !== directory) return rm(file, options)
+      await rm(definition)
+      throw new Error('interrupted')
+    })
+    const rmdir = fs.promises.rmdir.bind(fs.promises)
+    vi.spyOn(fs.promises, 'rmdir').mockImplementation(async (file) => {
+      if (String(file) === directory) throw new Error('interrupted')
+      await rmdir(file)
+    })
+    await expect(service.uninstallSkill(definition)).rejects.toThrow('原文件已恢复')
+    expect(fs.readFileSync(resource, 'utf8')).toBe('original')
+    if (process.platform !== 'win32') expect(fs.statSync(resource).mode & 0o100).toBe(0o100)
+    expect(await service.listSkills()).toMatchObject([{ name: 'Alpha', enabled: false }])
+  })
+
+  it('refuses a replacement at the next deletion attempt and reports the saved original', async () => {
+    const { definition, resource, service, trash } = fixture()
+    const unlink = fs.promises.unlink.bind(fs.promises)
+    let replaced = false
+    vi.spyOn(fs.promises, 'unlink').mockImplementation(async (file) => {
+      if (String(file) === resource && !replaced) {
+        replaced = true
+        write(resource, 'edited during retry')
+        throw heldError()
+      }
+      await unlink(file)
+    })
+    await expect(service.uninstallSkill(definition)).rejects.toThrow('完整副本已保留在星芒回收站')
+    expect(fs.readFileSync(resource, 'utf8')).toBe('edited during retry')
+    expect(fs.readFileSync(definition, 'utf8')).toContain('Alpha')
+    expect(fs.readFileSync(path.join(trash, fs.readdirSync(trash)[0], 'scripts', 'run'), 'utf8')).toBe('original')
+  })
+
+  it('never restores deleted resources through a newly planted junction', async () => {
+    const { directory, definition, resource, service } = fixture()
+    const outside = temporaryDirectory()
+    const rmdir = fs.promises.rmdir.bind(fs.promises)
+    vi.spyOn(fs.promises, 'rmdir').mockImplementation(async (file) => {
+      if (String(file) === directory) fs.symlinkSync(outside, path.dirname(resource), 'junction')
+      await rmdir(file)
+    })
+    await expect(service.uninstallSkill(definition)).rejects.toThrow('完整副本已保留在星芒回收站')
+    expect(fs.readdirSync(outside)).toEqual([])
+    expect(fs.lstatSync(path.dirname(resource)).isSymbolicLink()).toBe(true)
+    expect(fs.readFileSync(definition, 'utf8')).toContain('Alpha')
+  })
+
+  it('never overwrites a concurrent edit when restoring other files after a failed removal', async () => {
+    const { directory, definition, resource, service, trash } = fixture()
+    const rmdir = fs.promises.rmdir.bind(fs.promises)
+    vi.spyOn(fs.promises, 'rmdir').mockImplementation(async (file) => {
+      if (String(file) === directory) write(definition, 'new content')
+      await rmdir(file)
+    })
+    await expect(service.uninstallSkill(definition)).rejects.toThrow('完整副本已保留在星芒回收站')
+    expect(fs.readFileSync(definition, 'utf8')).toBe('new content')
+    expect(fs.readFileSync(resource, 'utf8')).toBe('original')
+    expect(fs.readdirSync(trash)).toHaveLength(1)
+    expect(fs.readFileSync(path.join(trash, fs.readdirSync(trash)[0], 'SKILL.md'), 'utf8')).toContain('Alpha')
+  })
+})
+
 describe('Skill discovery and managed mutations', () => {
+  it('does not recreate a missing project directory when importing a Skill', async () => {
+    const home = temporaryDirectory()
+    const repositoryRoot = path.join(temporaryDirectory(), 'missing')
+    const source = path.join(temporaryDirectory(), 'alpha')
+    write(path.join(source, 'SKILL.md'), '---\nname: Alpha\n---\n')
+    const service = new CodexExtensionService({ homeDirectory: home, repositoryRoot })
+    await expect(service.importSkill({ sourcePath: source, scope: 'repo' })).rejects.toThrow('原工作文件夹已不存在')
+    expect(fs.existsSync(repositoryRoot)).toBe(false)
+  })
+
   it('uses custom Codex config and Skills while preserving user and repository roots', async () => {
     const userHome = temporaryDirectory()
     const codexHome = temporaryDirectory()

@@ -49,6 +49,13 @@ describe('plugins state', () => {
     expect(addLabel({ ...missing, installs: [], busy: true })).toBe('正在添加')
   })
 
+  it('does not tell customers to install tools when a bundle is blocked by an incomplete list', () => {
+    const blocked = { ...samplePlugins[1], addsTo: [] }
+    expect(reasonToLook(blocked, true)).toContain('重新读取')
+    expect(planBundle({ itemIds: [blocked.id] }, [blocked], true).toLook[0].reason).toContain('重新读取')
+    expect(reasonToLook(blocked)).toBe('请先安装能使用它的工具')
+  })
+
   it('leaves everything that needs a look out of adding a whole bundle', () => {
     const [plain, cautious, unusable, folder] = samplePlugins.filter(({ installs }) => installs.length === 0)
     const added = withInstalls(install('a'))

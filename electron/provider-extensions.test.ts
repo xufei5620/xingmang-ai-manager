@@ -943,6 +943,7 @@ describe('ProviderExtensionService list facade', () => {
   it('uses Gemini CLI as the authoritative Skill status source in the selected workspace', async () => {
     const home = temporaryDirectory()
     const repository = path.join(home, 'workspace')
+    fs.mkdirSync(repository)
     const skillPath = path.join(repository, '.gemini', 'skills', 'sample', 'SKILL.md')
     const calls: Array<{ argv: readonly string[]; cwd?: string }> = []
     const invoke: ProviderCliInvoker = vi.fn(async (_provider, argv, options) => {
@@ -1311,6 +1312,7 @@ describe('ProviderExtensionService native mutations', () => {
 
   it('uses native Gemini skill operations and rejects unsupported Codex updates', async () => {
     const repository = path.join(temporaryDirectory(), 'workspace')
+    fs.mkdirSync(repository)
     const workspaceSkill = path.join(repository, '.gemini', 'skills', 'workspace-skill', 'SKILL.md')
     const calls: Array<{ argv: string[]; cwd?: string }> = []
     const invoke: ProviderCliInvoker = vi.fn(async (_provider, argv, options) => {
@@ -1363,6 +1365,7 @@ describe('ProviderExtensionService native mutations', () => {
 
   it('uses the workspace scope when disabling a Gemini extension and reconciles the returned snapshot', async () => {
     const repository = path.join(temporaryDirectory(), 'workspace')
+    fs.mkdirSync(repository)
     const calls: Array<{ argv: string[]; cwd?: string }> = []
     const invoke: ProviderCliInvoker = vi.fn(async (_provider, argv, options) => {
       calls.push({ argv: [...argv], cwd: options?.cwd })
@@ -2104,6 +2107,7 @@ describe('ProviderExtensionService scope-preserving mutations', () => {
   it('maps listed Gemini skill paths back to the skill name and the scope it lives in', async () => {
     const home = temporaryDirectory()
     const repository = path.join(temporaryDirectory(), 'workspace')
+    fs.mkdirSync(repository)
     const userSkill = path.join(home, '.gemini', 'skills', 'demo', 'SKILL.md')
     const workspaceSkill = path.join(repository, '.gemini', 'skills', 'demo', 'SKILL.md')
     const listing = [
@@ -2154,6 +2158,7 @@ describe('ProviderExtensionService scope-preserving mutations', () => {
 
   it('refuses to change a project copy that was listed in another project', async () => {
     const [projectA, projectB] = ['project-a', 'project-b'].map((name) => path.join(temporaryDirectory(), name))
+    fs.mkdirSync(projectA)
     const { calls, invoke } = recordingInvoke(() => undefined)
     const service = new ProviderExtensionService({ homeDirectory: temporaryDirectory(), repositoryRoot: projectA, invoke })
     const removal = { provider: 'claude', kind: 'mcp', action: 'uninstall', id: 'orders', scope: 'project', expectedRepositoryRoot: projectA } as const
@@ -2189,6 +2194,7 @@ describe('ProviderExtensionService scope-preserving mutations', () => {
     const home = temporaryDirectory()
     const projectA = path.join(temporaryDirectory(), 'project-a')
     const projectB = path.join(temporaryDirectory(), 'project-b')
+    fs.mkdirSync(projectA)
     const workspaceSkill = path.join(projectA, '.gemini', 'skills', 'demo', 'SKILL.md')
     const listing = [
       'demo [Enabled]',
@@ -2385,6 +2391,136 @@ describe('ProviderExtensionService scope-preserving mutations', () => {
   const grokPluginList = JSON.stringify([
     { status: 'installed', name: 'demo', repo_key: 'demo-99a3b289', version: '0.1.0', path: '/home/u/.grok/installed-plugins/demo-99a3b289', source: 'owner/demo', marketplace: null },
   ])
+
+  it.each([
+    { provider: 'claude', kind: 'plugin', action: 'install', source: 'docs@claude-plugins-official' },
+    { provider: 'claude', kind: 'mcp', action: 'uninstall', id: 'docs', scope: 'user' },
+    { provider: 'grok', kind: 'mcp', action: 'install', id: 'docs', scope: 'user', mcp: { type: 'stdio', command: 'echo' } },
+    { provider: 'grok', kind: 'mcp', action: 'disable', id: 'docs', scope: 'user' },
+  ] as const)('keeps $provider $kind $action available for the user after a folder rename', async (mutation) => {
+    const repository = path.join(temporaryDirectory(), 'project')
+    fs.mkdirSync(repository)
+    const { calls, invoke } = recordingInvoke((argv) => argv[1] === 'marketplace' ? registeredMarketplaceList : '[]')
+    const service = new ProviderExtensionService({ homeDirectory: temporaryDirectory(), repositoryRoot: repository, invoke })
+    fs.renameSync(repository, repository + '-moved')
+
+    await service.mutate(mutation)
+
+    const command = mutation.kind === 'plugin' ? 'install' : { install: 'add', uninstall: 'remove', disable: 'disable' }[mutation.action]
+    expect(calls.some(({ argv }) => argv[0] === mutation.kind && argv[1] === command)).toBe(true)
+    if (mutation.provider === 'grok' && mutation.action === 'install') {
+      expect(calls.slice(0, 2).map(({ argv }) => argv[1])).toEqual(['list', 'add'])
+    }
+    expect(calls.every(({ cwd }) => cwd === undefined)).toBe(true)
+    expect(service.getRepositoryRoot()).toBe(repository)
+    expect(fs.existsSync(repository)).toBe(false)
+  })
+
+  it('keeps the Grok name check when the original folder has been replaced by a file', async () => {
+    const repository = path.join(temporaryDirectory(), 'project')
+    write(repository, 'unchanged')
+    const { calls, invoke } = recordingInvoke(() => grokMcpList)
+    const service = new ProviderExtensionService({ homeDirectory: temporaryDirectory(), repositoryRoot: repository, invoke })
+    await expect(service.applyMutation({
+      provider: 'grok', kind: 'mcp', action: 'install', id: 'mine', scope: 'user', mcp: { type: 'stdio', command: 'echo' },
+    })).rejects.toThrow('已有同名连接，未覆盖')
+    expect(calls).toEqual([{ provider: 'grok', argv: ['mcp', 'list', '--json'], cwd: undefined }])
+    expect(fs.readFileSync(repository, 'utf8')).toBe('unchanged')
+  })
+
+  it.each([
+    { provider: 'claude', kind: 'plugin', action: 'install', source: 'docs@claude-plugins-official', scope: 'project' },
+    { provider: 'claude', kind: 'mcp', action: 'uninstall', id: 'docs', scope: 'local' },
+    { provider: 'grok', kind: 'mcp', action: 'install', id: 'docs', scope: 'project', mcp: { type: 'stdio', command: 'echo' } },
+    { provider: 'grok', kind: 'mcp', action: 'disable', id: 'docs', scope: 'project' },
+  ] as const)('rejects $provider $kind $action before any command when its project is gone', async (mutation) => {
+    const repository = path.join(temporaryDirectory(), 'missing')
+    const { calls, invoke } = recordingInvoke((argv) => argv[1] === 'marketplace' ? registeredMarketplaceList : '[]')
+    const service = new ProviderExtensionService({ homeDirectory: temporaryDirectory(), repositoryRoot: repository, invoke })
+
+    await expect(service.applyMutation({ ...mutation, expectedRepositoryRoot: repository }))
+      .rejects.toThrow('原工作文件夹已不存在，请重新选择文件夹')
+    expect(calls).toEqual([])
+    expect(fs.existsSync(repository)).toBe(false)
+  })
+
+  it('does not change a different project when the folder disappears during the Grok name check', async () => {
+    const repository = path.join(temporaryDirectory(), 'project')
+    fs.mkdirSync(repository)
+    const { calls, invoke } = recordingInvoke((argv) => {
+      if (argv[1] === 'list') fs.renameSync(repository, repository + '-moved')
+      return '[]'
+    })
+    const service = new ProviderExtensionService({ homeDirectory: temporaryDirectory(), repositoryRoot: repository, invoke })
+    await expect(service.applyMutation({
+      provider: 'grok', kind: 'mcp', action: 'install', id: 'docs', scope: 'project', mcp: { type: 'stdio', command: 'echo' },
+    })).rejects.toThrow('原工作文件夹已不存在，请重新选择文件夹')
+    expect(calls).toEqual([{ provider: 'grok', argv: ['mcp', 'list', '--json'], cwd: repository }])
+  })
+
+  it('explains a project missing while the Grok name check is queued without blaming the connection list', async () => {
+    const repository = path.join(temporaryDirectory(), 'project')
+    fs.mkdirSync(repository)
+    const { calls, invoke } = recordingInvoke(() => '[]')
+    const service = new ProviderExtensionService({
+      homeDirectory: temporaryDirectory(), repositoryRoot: repository, invoke,
+      queueCliCommand: async (_provider, run) => {
+        if (calls.length === 0) fs.renameSync(repository, repository + '-moved')
+        return run()
+      },
+    })
+    await expect(service.applyMutation({
+      provider: 'grok', kind: 'mcp', action: 'install', id: 'docs', scope: 'project', mcp: { type: 'stdio', command: 'echo' },
+    })).rejects.toThrow('原工作文件夹已不存在，请重新选择文件夹')
+    expect(calls).toEqual([])
+  })
+
+  it.each(['claude', 'gemini'] as const)('uses only a live working folder for %s health checks', async (provider) => {
+    const repository = path.join(temporaryDirectory(), 'project')
+    fs.mkdirSync(repository)
+    const { calls, invoke } = recordingInvoke(() => '')
+    const service = new ProviderExtensionService({
+      homeDirectory: temporaryDirectory(), repositoryRoot: repository, invoke,
+      queueCliCommand: async (_provider, run) => {
+        if (calls.length === 1) fs.renameSync(repository, repository + '-moved')
+        return run()
+      },
+    })
+    for (let attempt = 0; attempt < 3; attempt++) {
+      expect(await service.checkMcpHealth(provider)).toMatchObject({ supported: true, reason: null })
+    }
+    expect(calls.map(({ cwd }) => cwd)).toEqual([repository, undefined, undefined])
+  })
+
+  it.each(['project', 'user'] as const)('rechecks the %s command directory after resolving the executable and releases it', async (scope) => {
+    const repository = path.join(temporaryDirectory(), 'project')
+    fs.mkdirSync(repository)
+    const release = vi.fn(async () => {})
+    const directories: Array<string | undefined> = []
+    const service = new ProviderExtensionService({
+      homeDirectory: temporaryDirectory(), repositoryRoot: repository, windowsExecutionMode: 'same-user',
+      resolveCommand: async () => {
+        fs.renameSync(repository, repository + '-moved')
+        return { executable: '/trusted/claude', argv: [], release }
+      },
+      runCommand: async (command, options) => {
+        directories.push(options?.cwd)
+        return {
+          executable: command.executable, argv: [...command.argv], exitCode: 0, signal: null,
+          stdout: '', stderr: '', outputBytes: 0, durationMs: 1,
+        }
+      },
+    })
+    const change = service.applyMutation({ provider: 'claude', kind: 'mcp', action: 'uninstall', id: 'docs', scope })
+    if (scope === 'project') {
+      await expect(change).rejects.toThrow('原工作文件夹已不存在，请重新选择文件夹')
+      expect(directories).toEqual([])
+    } else {
+      await change
+      expect(directories).toEqual([undefined])
+    }
+    expect(release).toHaveBeenCalledOnce()
+  })
 
   it('lists Grok MCP servers from inside the project and removes each one from the layer it lives in', async () => {
     const repository = temporaryDirectory()
@@ -2862,6 +2998,21 @@ describe('Claude Code and Grok CLI skills managed in the app', () => {
     await expect(managedService(home).service.mutate({
       provider: 'grok', kind: 'skill', action: 'install', source, scope: 'project',
     })).rejects.toThrow('请先选择该项目的文件夹')
+  })
+
+  it.each(['claude', 'grok'] as const)('never recreates a missing project for a %s skill operation', async (provider) => {
+    const home = temporaryDirectory()
+    const repository = path.join(temporaryDirectory(), 'project')
+    const { service } = managedService(home, repository)
+    const source = skillSource('review')
+    const id = path.join(repository, '.' + provider, 'skills', 'review', 'SKILL.md')
+    await expect(service.applyMutation({ provider, kind: 'skill', action: 'install', source, scope: 'project' }))
+      .rejects.toThrow('原工作文件夹已不存在，请重新选择文件夹')
+    await expect(service.applyMutation({ provider, kind: 'skill', action: 'uninstall', id, scope: 'project' }))
+      .rejects.toThrow('原工作文件夹已不存在，请重新选择文件夹')
+    expect(fs.existsSync(repository)).toBe(false)
+    await service.applyMutation({ provider, kind: 'skill', action: 'install', source, scope: 'user' })
+    expect(fs.existsSync(path.join(home, '.' + provider, 'skills', 'review', 'SKILL.md'))).toBe(true)
   })
 
   it('refuses a relative source, a name already taken and an unknown scope', async () => {

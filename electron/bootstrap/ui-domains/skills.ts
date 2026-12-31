@@ -3,7 +3,7 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import { app, dialog, type BrowserWindow, type OpenDialogOptions } from 'electron'
 import { activeProviderIds, type ActiveProviderId } from '../../catalog'
-import type { CodexExtensionService, SkillDto } from '../../codex-extensions'
+import { skillRemovalMessages, type CodexExtensionService, type SkillDto } from '../../codex-extensions'
 import { buildCuratedMcp, readBundledCuratedCatalog, type CuratedCatalogItem } from '../../curated-extension-catalog'
 import { isPlainSkillName } from '../../native-chat/skill-names'
 import type { ProviderExtensionMutation, ProviderExtensionService, ProviderMcpInstallConfiguration } from '../../provider-extensions'
@@ -116,6 +116,9 @@ export async function resolveGrantedFolder(chosen: string, home: string): Promis
 /** 只认几种客户自己能处理的原因，别的不照搬原话：里面常有英文报错和本机路径。 */
 export function describeSkillFailure(error: unknown, fallback: string): string {
   const message = error instanceof Error ? error.message : ''
+  if (message === '原工作文件夹已不存在，请重新选择文件夹。') return message
+  const recovery = Object.values(skillRemovalMessages).find((value) => message === value)
+  if (recovery) return recovery
   if (/工作文件夹已更换/.test(message)) return projectChanged
   if (/已存在|已有同名|already exists/i.test(message)) return '已经有同名的了，没有覆盖它'
   if (/缺少 SKILL\.md|未找到技能/.test(message)) return '这里面没有找到技能，需要有一个 SKILL.md 文件'
@@ -290,7 +293,7 @@ export function createSkillsRuntime(
         runtimeLog.exception('main', 'skills.action-failed', error)
         result = { ok: false, message: describeSkillFailure(error, '没有做成，请稍后再试') }
       }
-      if (!disposed) await Promise.all(providers.map(readTool))
+      if (!disposed) await Promise.all(providers.filter((provider) => tools.providers.includes(provider)).map(readTool))
       if (itemId) busy.delete(itemId)
       working -= 1
       rebuild()
@@ -304,18 +307,42 @@ export function createSkillsRuntime(
     void run.then((result) => emit({ type: 'finished', ...result }))
   }
 
+  // 选择文件、解压和等待上一个工具都可能很久。只核实原本选中的工具，不能顺手给后来装的也写一份。
+  async function checkBeforeWrite(provider: ActiveProviderId, needsCli: boolean): Promise<string | null> {
+    let installed: InstalledTools
+    try {
+      installed = await dependencies.readTools(true)
+    } catch (error) {
+      runtimeLog.exception('main', 'skills.tools-failed', error)
+      return '暂时无法确定工具是否还在，请重新读取后再试'
+    }
+    if (disposed) return '操作已取消'
+    if ((needsCli ? installed.pluginProviders : installed.providers).includes(provider)) return null
+    // 进行中的重读也可能是在卸载前开始的，不能只等它完成。
+    if (reading) readAgain = true
+    else startReading(true)
+    return `未检测到 ${skillToolNames[provider]}${needsCli ? ' 命令行工具' : ''}，请重新读取后再试`
+  }
+
   /** 一个工具没成不耽误另外几个，成了哪几个照实说。 */
   async function forEachTool(
     providers: readonly ActiveProviderId[],
     event: string,
-    words: { readonly done: string; readonly failed: string },
+    words: { readonly done: string; readonly failed: string; readonly needsCli?: boolean },
     run: (provider: ActiveProviderId) => Promise<unknown>,
     alreadyDone: (provider: ActiveProviderId) => boolean = () => false,
   ): Promise<{ readonly ok: boolean; readonly message: string }> {
     const done: ActiveProviderId[] = []
     const failed: ActiveProviderId[] = []
+    const recovery: string[] = []
     let reason = words.failed
     for (const provider of providers) {
+      const unavailable = await checkBeforeWrite(provider, words.needsCli === true)
+      if (unavailable) {
+        reason = unavailable
+        failed.push(provider)
+        continue
+      }
       if (alreadyDone(provider)) {
         done.push(provider)
         continue
@@ -326,8 +353,16 @@ export function createSkillsRuntime(
       } catch (error) {
         runtimeLog.exception('main', event, error, { provider })
         reason = describeSkillFailure(error, words.failed)
+        if (Object.values(skillRemovalMessages).some((message) => message === reason)) {
+          recovery.push(`${skillToolNames[provider]} 的${reason}`)
+        }
         failed.push(provider)
       }
+    }
+    // 一份没能完整还原时不能用通用的“请稍后再试”盖住恢复指引。
+    if (recovery.length) {
+      const completed = done.length ? `${done.map((provider) => skillToolNames[provider]).join('、')} 已完成。` : ''
+      return { ok: false, message: completed + recovery.join('') }
     }
     return summarizeToolResults(done, failed, { done: words.done, failed: reason })
   }
@@ -402,7 +437,7 @@ export function createSkillsRuntime(
     service: {
       async getOverview() {
         // 客户可能刚在别处装了工具，隔一会儿再打开这一页时在后台重读一遍，屏幕上先留着原来的。
-        if (!ready || now() - readAt > staleAfterMs || isAnotherProject()) startReading(false)
+        if (!ready || now() - readAt > staleAfterMs || isAnotherProject()) startReading(ready)
         return { ok: true, data: overview() }
       },
       async listForChat({ providerId }) {
@@ -425,6 +460,10 @@ export function createSkillsRuntime(
         const item = table.items.find(({ id }) => id === itemId)
         if (!curated || !item) return failure('NOT_FOUND', '列表已经变了，请重新读取')
         const providers = providersByName(item.addsTo).filter((provider) => tools.providers.includes(provider))
+        const compatible = curated.plan.type === 'plugin' ? tools.pluginProviders : tools.providers
+        if (!providers.length && curated.providers.some((provider) => compatible.includes(provider) && readings[provider] === 'failed')) {
+          return failure('FAILED', '暂时读不到工具配置，请重新读取后再试', true)
+        }
         if (providers.length === 0) return failure('NO_TOOL', '这台电脑上还没有能使用它的工具')
         let directory: string | null = null
         if (curated.needsFolder) {
@@ -441,9 +480,12 @@ export function createSkillsRuntime(
           if (busy.has(itemId)) return failure('BUSY', '这一项还在处理，请稍等')
         }
         const { plan } = curated
+        const usage = plan.type === 'plugin' ? '请单独打开工具使用，首页对话不加载此插件'
+          : providers.includes('claude') ? 'Claude Code 的首页对话不接入此服务，请单独打开工具使用' : ''
         report(schedule(itemId, providers, () => forEachTool(providers, 'skills.add-failed', {
-          done: curated.requiresAccount ? `已添加“${curated.name}”，第一次使用时要在工具里登录` : `已添加“${curated.name}”`,
+          done: [`已添加“${curated.name}”`, curated.requiresAccount && '第一次使用时要在工具里登录', usage].filter(Boolean).join('。'),
           failed: `“${curated.name}”没有添加成功，请检查网络后再试`,
+          needsCli: plan.type === 'plugin',
         }, (provider) => (plan.type === 'plugin'
           ? services.providers.applyMutation({ provider, kind: 'plugin', action: 'install', source: plan.source })
           : addConnection(provider, curated.id, buildCuratedMcp(plan.mcp, directory))))))
@@ -456,9 +498,17 @@ export function createSkillsRuntime(
         if (!copies) return failure('NOT_FOUND', '列表已经变了，请重新读取')
         const elsewhere = refuseOtherProject(copies)
         if (elsewhere) return elsewhere
-        const name = table.items.find(({ id }) => id === itemId)?.name ?? ''
-        report(schedule(itemId, [...new Set(copies.map(({ provider }) => provider))], () => eachCopy(copies, 'skills.toggle-failed', {
-          done: enabled ? `已启用“${name}”，重新打开工具后生效` : `已停用“${name}”，重新打开工具后生效`,
+        const item = table.items.find(({ id }) => id === itemId)
+        const name = item?.name ?? ''
+        const providers = [...new Set(copies.map(({ provider }) => provider))]
+        const remaining = new Set(item?.installs.filter((install) =>
+          install.enabled && !installIds.includes(install.id) && table.copies.has(install.id),
+        ).map((install) => install.toolName))
+        const stopped = remaining.size
+          ? `${providers.map((provider) => skillToolNames[provider]).join('、')} 已停用所选的“${name}”，${[...remaining].join('、')} 仍在启用`
+          : `已停用“${name}”`
+        report(schedule(itemId, providers, () => eachCopy(copies, 'skills.toggle-failed', {
+          done: `${enabled ? `已启用“${name}”` : stopped}，重新打开工具后生效`,
           failed: `“${name}”没有改成，请稍后再试`,
         }, (copy) => toggleCopy(copy, enabled))))
         return { ok: true, data: { started: true } }

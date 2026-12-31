@@ -193,6 +193,20 @@ describe('skills for a conversation', () => {
 })
 
 describe('skills safety helpers', () => {
+  it('only forwards recognized recovery guidance when a project or skill is unavailable', () => {
+    const guidance = [
+      '原工作文件夹已不存在，请重新选择文件夹。',
+      '技能没有移除，原文件已恢复。请关闭占用文件的程序后重试。',
+      '技能没有完全恢复，完整副本已保留在星芒回收站。请先核对文件，暂时不要重试。',
+      '技能备份没有完成，原文件未删除。请检查磁盘空间和文件权限后重试。',
+      '技能里有链接到别处的文件，为了安全没有移除。',
+    ]
+    for (const message of guidance) {
+      expect(describeSkillFailure(new Error(message), '未完成')).toBe(message)
+      expect(describeSkillFailure(new Error(message + 'private detail'), '未完成')).not.toContain('private detail')
+    }
+  })
+
   it('refuses a whole disk or the home folder', () => {
     const home = 'C:\\Users\\demo'
     for (const folder of ['C:\\', 'C:\\Users', 'C:\\Users\\demo', 'relative']) expect(isTooBroadFolder(folder, home, path.win32), folder).toBe(true)
@@ -212,6 +226,106 @@ describe('skills safety helpers', () => {
 })
 
 describe('skills domain', () => {
+  it('keeps manual recovery instructions even when removing a copy on another tool succeeds', async () => {
+    const fixture = createFixture({ lists: { claude: async () => snapshot('claude', [extension('claude', 'skill', 'report')]) } })
+    const warning = '技能没有完全恢复，完整副本已保留在星芒回收站。请先核对文件，暂时不要重试。'
+    fixture.codex.uninstallSkill.mockRejectedValue(new Error(warning))
+    await fixture.open()
+    const report = fixture.item('report')
+    await fixture.call('removeItem', { itemId: report.id, installIds: report.installs.map(({ id }) => id) })
+    await vi.waitFor(() => expect(fixture.finished()).toHaveLength(1))
+    expect(fixture.finished()[0]).toMatchObject({ ok: false, message: `Claude Code 已完成。Codex 的${warning}` })
+  })
+
+  it('distinguishes a failed read from a missing compatible tool without hiding the original caution', async () => {
+    const fixture = createFixture({ lists: { claude: async () => { throw new Error('private detail') } } })
+    await fixture.open()
+    const item = fixture.item('代码审查')
+    expect(item.addsTo).toEqual([])
+    expect(item.caution).toContain('请留意')
+    expect(item.caution).toContain('Claude Code')
+    expect(item.caution).not.toContain('private detail')
+    expect(await fixture.call('addItem', { itemId: item.id })).toMatchObject({
+      ok: false, error: { code: 'FAILED', customerMessage: expect.stringContaining('重新读取') },
+    })
+    expect(fixture.mutate).not.toHaveBeenCalled()
+  })
+
+  it.each(['addItem', 'connectServer', 'importSkill', 'setEnabled', 'removeItem'] as const)(
+    'checks the installation at write time for %s even with a fresh page',
+    async (method) => {
+      const readTools = vi.fn<SkillsDependencies['readTools']>().mockResolvedValue({ providers: ['codex'], pluginProviders: [] })
+      const fixture = createFixture({ dependencies: { readTools }, now: () => 1_000 })
+      await fixture.open()
+      const report = fixture.item('report')
+      const target = { itemId: report.id, installIds: [report.installs[0].id] }
+      readTools.mockResolvedValue({ providers: [], pluginProviders: [] })
+      const input = {
+        addItem: { itemId: fixture.item('GitHub').id },
+        connectServer: { name: 'shop', url: 'https://mcp.example.test/' },
+        importSkill: { from: 'folder' },
+        setEnabled: { ...target, enabled: false },
+        removeItem: target,
+      }
+      const result = await fixture.call(method, input[method])
+      if (method !== 'connectServer') await vi.waitFor(() => expect(fixture.finished()).toHaveLength(1))
+      expect(fixture.codex.addMcpServer).not.toHaveBeenCalled()
+      expect(fixture.codex.importSkill).not.toHaveBeenCalled()
+      expect(fixture.codex.setSkillEnabled).not.toHaveBeenCalled()
+      expect(fixture.codex.uninstallSkill).not.toHaveBeenCalled()
+      expect(fixture.mutate).not.toHaveBeenCalled()
+      expect(method === 'connectServer' ? result : fixture.finished()[0]).toMatchObject({ ok: false })
+      expect(readTools).toHaveBeenCalledWith(true)
+      await vi.waitFor(() => expect(fixture.latest().hasTools).toBe(false))
+    },
+  )
+
+  it('checks again after extracting an archive and does not silently add a newly detected tool', async () => {
+    const readTools = vi.fn<SkillsDependencies['readTools']>().mockResolvedValue({ providers: ['codex'], pluginProviders: [] })
+    const fixture = createFixture({ dependencies: { readTools, extractArchive: async () => {
+      readTools.mockResolvedValue({ providers: ['claude'], pluginProviders: ['claude'] })
+      return 'unpacked'
+    } } })
+    await fixture.open()
+    await fixture.call('importSkill', { from: 'archive' })
+    await vi.waitFor(() => expect(fixture.finished()).toHaveLength(1))
+    expect(fixture.codex.importSkill).not.toHaveBeenCalled()
+    expect(fixture.mutate).not.toHaveBeenCalled()
+    expect(fixture.discardArchives).toHaveBeenCalledOnce()
+    await vi.waitFor(() => expect(fixture.item('代码审查').addsTo).toEqual(['Claude Code']))
+  })
+
+  it('does not write on a failed installation check or repeat the underlying error', async () => {
+    const readTools = vi.fn<SkillsDependencies['readTools']>().mockResolvedValue(allTools)
+    const fixture = createFixture({ dependencies: { readTools } })
+    await fixture.open()
+    readTools.mockRejectedValue(new Error('private detail'))
+    await fixture.call('addItem', { itemId: fixture.item('代码审查').id })
+    await vi.waitFor(() => expect(fixture.finished()).toHaveLength(1))
+    expect(fixture.mutate).not.toHaveBeenCalled()
+    expect(fixture.finished()[0]).toMatchObject({ ok: false, message: expect.stringContaining('重新读取') })
+    expect(fixture.finished()[0].message).not.toContain('private detail')
+  })
+
+  it('names the tool that stays enabled after switching off the other copy', async () => {
+    const fixture = createFixture({ lists: { codex: async () => snapshot('codex', [extension('codex', 'mcp', 'github')]) } })
+    await fixture.open()
+    const item = fixture.item('GitHub')
+    await fixture.call('setEnabled', { itemId: item.id, installIds: item.installs.filter((copy) => copy.canToggle).map((copy) => copy.id), enabled: false })
+    await vi.waitFor(() => expect(fixture.finished()).toHaveLength(1))
+    expect(fixture.mutate).toHaveBeenCalledExactlyOnceWith({ provider: 'codex', kind: 'mcp', action: 'disable', id: 'github', scope: 'user' })
+    expect(fixture.finished()[0].message).toContain('Codex')
+    expect(fixture.finished()[0].message).toContain('Claude Code 仍在启用')
+  })
+
+  it('explains the limits of a new plugin in home conversations', async () => {
+    const fixture = createFixture()
+    await fixture.open()
+    await fixture.call('addItem', { itemId: fixture.item('代码审查').id })
+    await vi.waitFor(() => expect(fixture.finished()).toHaveLength(1))
+    expect(fixture.finished()[0].message).toContain('首页对话')
+  })
+
   it('does not wait for a full system scan on a cold skills list or a manual reload', async () => {
     const scanSystem = vi.fn(async () => { throw new Error('不应查更新') })
     const cachedScan = vi.fn(async () => null)
@@ -353,7 +467,8 @@ describe('skills domain', () => {
     pending.reject(new Error('private path'))
     await vi.waitFor(() => expect(fixture.latest().refreshing).toBeFalsy())
     expect(fixture.latest().problems).toEqual(['Grok 里装了什么暂时读不到'])
-    expect(readTools.mock.calls).toEqual([[false], [true]])
+    // 一次手动刷新，写入前还要单独核实安装状态，不重复读取扩展列表。
+    expect(readTools.mock.calls).toEqual([[false], [true], [true]])
     fixture.lists.grok = async () => snapshot('grok', [])
     await fixture.call('refresh')
     await vi.waitFor(() => expect(fixture.latest().problems).toEqual([]))
@@ -417,7 +532,7 @@ describe('skills domain', () => {
     expect(fixture.item('代码审查').busy).toBe(true)
     expect(fixture.host.activeWork()).toEqual([{ label: '技能插件', count: 1, mayCost: false, keepsRunning: 1 }])
     installing.resolve()
-    await vi.waitFor(() => expect(fixture.finished()).toEqual([{ type: 'finished', ok: true, message: '已添加“代码审查”' }]))
+    await vi.waitFor(() => expect(fixture.finished()).toEqual([{ type: 'finished', ok: true, message: '已添加“代码审查”。请单独打开工具使用，首页对话不加载此插件' }]))
     expect(fixture.mutate).toHaveBeenCalledExactlyOnceWith({ provider: 'claude', kind: 'plugin', action: 'install', source: 'code-review@claude-plugins-official' })
     expect(fixture.item('代码审查').busy).toBe(false)
     expect(fixture.host.activeWork()).toEqual([])

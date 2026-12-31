@@ -200,7 +200,7 @@
       "id": "frontend-design",
       "kind": "plugin",
       "name": "前端界面",
-      "summary": "让 Claude Code 编写网页界面时更具设计水准：排版、间距、配色和各类状态均按可直接上线的标准实现，而非随意搭建一个能运行的版本。",
+      "summary": "帮助 Claude Code 设计网页界面，调整排版、间距、配色和交互状态。",
       "publisher": "Anthropic 官方",
       "homepage": "https://github.com/anthropics/claude-plugins-official/tree/main/plugins/frontend-design",
       "providers": ["claude"],
@@ -214,7 +214,7 @@
       "pinnedVersion": null,
       "marketplaceCommit": "c447c3207a425bc4e2a0d068435f64b0477ae981",
       "verifiedAt": "2026-09-21",
-      "note": "安装后无需额外操作，下次让它编写界面时即会生效。"
+      "note": "请单独打开 Claude Code，确认已启用插件后再让它设计网页。星芒首页对话不加载这个插件。"
     },
     {
       "id": "claude-md-management",

@@ -1,4 +1,9 @@
-import type { ExtensionBundle, ExtensionItem, ExtensionsState, PluginCategoryId, PluginsTab, ServerConnection } from './types'
+import type { ExtensionBundle, ExtensionInstall, ExtensionItem, ExtensionsState, PluginCategoryId, PluginsTab, ServerConnection } from './types'
+
+// 首页会话和单独打开的工具读取的设置不同。这里只说明入口，不承诺某个服务已能连接。
+export const homeServerUse = '首页的 Claude Code 不使用这里的外部服务（MCP），Codex 按自身设置连接。'
+export const homePluginUse = '首页对话不加载这里的插件，请单独打开相应工具使用。' + homeServerUse
+export const homeSkillUse = '首页对话中，只有 Codex 支持通过“使用技能”选择已启用的个人技能。'
 
 export const pluginCategories: ReadonlyArray<{ id: PluginCategoryId; label: string; title: string }> = [
   { id: 'office', label: '办公', title: '办公协作' },
@@ -48,13 +53,31 @@ export function searchItems(items: ReadonlyArray<ExtensionItem>, query: string):
   })
 }
 
-/**
- * “我的”里那一个开关管这个插件在所有工具里的那几份：有一份开着就算开着，拨一下全部跟着变。
- * 一份都不能拨的（工具自带的）回 null，不画开关。
- */
+/** 只算这个开关能控制的那几份，其余的另外写明。 */
 export function combinedSwitch(item: ExtensionItem): boolean | null {
   if (!item.installs.some(({ canToggle }) => canToggle)) return null
   return item.installs.some(({ canToggle, enabled }) => canToggle && enabled)
+}
+
+/** 只剩连接记录时 enabled 是上次保存的设置，不表示工具还在运行。 */
+export function installStatus(install: ExtensionInstall): string {
+  if (install.note === '未安装') return '未安装'
+  if (!install.enabled) return '已停用'
+  if (install.canToggle) return '已启用'
+  return install.canRemove ? '已启用，停用需移除' : '已启用，无法在这里停用'
+}
+
+/** 同一项有的工具能停用、有的只能移除时，要说清楚开关管的是哪几家。 */
+export function switchScope({ installs }: ExtensionItem): string {
+  if (installs.every(({ canToggle }) => canToggle)) return ''
+  return [...new Set(installs.filter(({ canToggle }) => canToggle).map(({ toolName }) => toolName))].join('、')
+}
+
+export function fixedInstallNotice(item: ExtensionItem): string {
+  const fixed = item.installs.filter(({ canToggle, enabled, note }) => !canToggle && enabled && note !== '未安装')
+  if (!fixed.some(({ canRemove }) => canRemove) && combinedSwitch(item) === null) return ''
+  const notices = fixed.map(({ toolName, canRemove }) => `${toolName} 仍在启用，${canRemove ? '停用需移除' : '不受开关控制'}`)
+  return [...new Set(notices)].join('。')
 }
 
 export function installsToToggle(item: ExtensionItem, enabled: boolean): ReadonlyArray<string> {
@@ -73,8 +96,8 @@ export function addLabel({ installs, addsTo, busy, needsFolder }: Pick<Extension
 }
 
 /** 添加之前要客户先看一眼的是什么。回 null 才能直接添加，单个加和成套加都照这一条。 */
-export function reasonToLook({ addsTo, caution, needsFolder }: Pick<ExtensionItem, 'addsTo' | 'caution' | 'needsFolder'>): string | null {
-  if (addsTo.length === 0) return '请先安装能使用它的工具'
+export function reasonToLook({ addsTo, caution, needsFolder }: Pick<ExtensionItem, 'addsTo' | 'caution' | 'needsFolder'>, incomplete = false): string | null {
+  if (addsTo.length === 0) return incomplete ? '暂时没有可添加的工具，请重新读取或检查工具' : '请先安装能使用它的工具'
   if (caution) return caution
   return needsFolder ? '添加时需要选择文件夹' : null
 }
@@ -87,12 +110,12 @@ export interface BundlePlan {
 }
 
 /** 成套添加：已经有的不动，要先看的留给客户自己加。 */
-export function planBundle(bundle: Pick<ExtensionBundle, 'itemIds'>, items: ReadonlyArray<ExtensionItem>): BundlePlan {
+export function planBundle(bundle: Pick<ExtensionBundle, 'itemIds'>, items: ReadonlyArray<ExtensionItem>, incomplete = false): BundlePlan {
   const missing = items.filter(({ id, installs, busy }) => bundle.itemIds.includes(id) && installs.length === 0 && !busy)
   return {
-    ready: missing.filter((item) => reasonToLook(item) === null).map(({ id }) => id),
+    ready: missing.filter((item) => reasonToLook(item, incomplete) === null).map(({ id }) => id),
     toLook: missing.flatMap((item) => {
-      const reason = reasonToLook(item)
+      const reason = reasonToLook(item, incomplete)
       return reason === null ? [] : [{ item, reason }]
     }),
   }

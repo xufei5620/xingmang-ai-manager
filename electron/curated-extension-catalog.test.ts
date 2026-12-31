@@ -10,6 +10,15 @@ const entry = {
 const plugin = { ...entry, id: 'code-review', kind: 'plugin', inputs: [], install: { type: 'plugin', marketplace: 'claude-plugins-official', plugin: 'code-review' } }
 
 describe('curated catalog', () => {
+  it('directs frontend design users to standalone Claude Code without promising automatic activation', async () => {
+    const items = await readBundledCuratedCatalog(path.resolve(__dirname, '..'))
+    const design = items.find(({ id }) => id === 'frontend-design')
+    expect(design?.note).toContain('单独打开 Claude Code')
+    expect(design?.note).toContain('首页对话不加载')
+    expect(design?.note).not.toContain('即会生效')
+    expect(design?.summary).not.toContain('可直接上线')
+  })
+
   it('keeps every entry of the catalog shipped with the app', async () => {
     const items = await readBundledCuratedCatalog(path.resolve(__dirname, '..'))
     expect(items.map(({ id }) => id)).toEqual([
