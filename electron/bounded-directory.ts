@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { openDirectory, openDirectorySync } from './open-directory'
 
 export class DirectoryEntryLimitError extends Error {
   readonly maximum: number
@@ -22,7 +23,7 @@ export function readDirectoryEntriesSync(
   label: string,
 ): fs.Dirent[] {
   validateMaximum(maximum)
-  const directory = fs.opendirSync(directoryPath)
+  const directory = openDirectorySync(directoryPath)
   const entries: fs.Dirent[] = []
   try {
     while (true) {
@@ -43,7 +44,7 @@ export async function readDirectoryEntries(
   label: string,
 ): Promise<fs.Dirent[]> {
   validateMaximum(maximum)
-  const directory = await fs.promises.opendir(directoryPath)
+  const directory = await openDirectory(directoryPath)
   const entries: fs.Dirent[] = []
   try {
     while (true) {

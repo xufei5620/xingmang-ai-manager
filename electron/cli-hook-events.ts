@@ -4,6 +4,7 @@ import { readBoundedUtf8FileSync } from './bounded-file'
 import { ensureSafeDataDirectory } from './safe-local-data'
 import type { TerminalFailureReason, TerminalNotice } from './platform/notifications'
 import { isRecord } from './input-guards'
+import { openDirectorySync } from './open-directory'
 
 // 读 CLI 钩子脚本（bundled-catalog/cli-hooks/xingmang-hook.cjs）丢进数据目录的小文件，
 // 决定要不要弹「终端里没回上 / 做完了 / 在等你」那几条系统通知。
@@ -243,7 +244,7 @@ export function createCliHookEventMonitor(options: CliHookEventMonitorOptions) {
     if (disposed) return
     let directory: fs.Dir
     try {
-      directory = fs.opendirSync(options.directory)
+      directory = openDirectorySync(options.directory)
     } catch {
       return
     }

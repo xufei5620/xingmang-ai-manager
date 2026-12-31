@@ -46,6 +46,7 @@ import { assertPlainDirectory, ensureTrustedDirectory, protectedDirectoryAclTime
 import { isExactCliVersion } from './versions'
 import { resolveWindowsPowerShellExecutable, type WindowsCliExecutionMode } from './windows-elevation'
 import { resolveWindowsSystemRoot } from './windows-system-root'
+import { openDirectory } from './open-directory'
 
 export interface HarnessLocationOptions {
   userDataDirectory: string
@@ -528,7 +529,7 @@ async function assertManagedTarget(active: string, replacing = false): Promise<v
   if (managed && !replacing) return
   // On the first install, a rollback restores the empty placeholder required by the shared swap.
   // A matching manifest only authorizes replacing the package files this installer creates.
-  for await (const entry of await fs.promises.opendir(active)) {
+  for await (const entry of await openDirectory(active)) {
     if (managed && (entry.name === 'node_modules' ? entry.isDirectory()
       : (entry.name === 'package.json' || entry.name === 'package-lock.json') && entry.isFile())) continue
     throw new Error('DeepSeek Harness 安装位置已被占用，未改动原文件')

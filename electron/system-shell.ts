@@ -4,6 +4,7 @@ import path from 'node:path'
 import { shell } from 'electron'
 import { trustedCommandEnvironment } from './command-runner'
 import { resolveWindowsMachinePaths, type WindowsMachinePaths } from './windows-machine-paths'
+import { openDirectory } from './open-directory'
 
 export interface ExternalShellLauncher {
   openExternal(url: string): Promise<void>
@@ -136,7 +137,7 @@ function launchWindowsShell(plan: WindowsShellLaunchPlan): Promise<void> {
 
 async function readTarget(target: string): Promise<void> {
   const info = await fs.promises.stat(target)
-  if (info.isDirectory()) await (await fs.promises.opendir(target)).close()
+  if (info.isDirectory()) await (await openDirectory(target)).close()
 }
 
 /**

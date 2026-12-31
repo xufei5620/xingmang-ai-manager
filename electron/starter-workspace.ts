@@ -3,6 +3,7 @@ import path from 'node:path'
 import { GENERATED_PROJECT_INSTRUCTION_FILENAME } from './project-instructions'
 import { assertNoReparseComponents, ensureSafeDataDirectory } from './safe-local-data'
 import { classifyWorkspace, isOneDriveContainer, type WorkspaceGuardContext } from './workspace-guard'
+import { openDirectorySync } from './open-directory'
 
 /**
  * 新手没有「项目」这个概念，选到桌面或整个文档被 workspace-guard 拦下之后，
@@ -167,7 +168,7 @@ export function isUntouchedStarterWorkspace(directory: string, platform: NodeJS.
   try {
     const stats = fs.lstatSync(normalized)
     if (!stats.isDirectory() || stats.isSymbolicLink()) return false
-    handle = fs.opendirSync(normalized)
+    handle = openDirectorySync(normalized)
     for (let seen = 0; ; seen += 1) {
       const entry = handle.readSync()
       if (entry === null) return true
