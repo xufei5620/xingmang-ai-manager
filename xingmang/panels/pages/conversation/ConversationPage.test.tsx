@@ -66,6 +66,26 @@ describe('the conversation page', () => {
     expect(draw([body, { ...step, activity: { ...step.activity, kind: 'edit-file' } }])).not.toContain('data-reply-end')
   })
 
+  it.each(['file list', 'customer decision'] as const)('requires the body before a final read even with a visible %s', (extra) => {
+    const base = { turnId: 'one', status: 'completed', createdAt: '2026-12-26T06:32:00.000Z' } as const
+    const reply: ChatMessageRecord = {
+      ...base, messageId: 'reply', role: 'assistant', content: '核对结果',
+      fileChanges: extra === 'file list' ? { turnId: base.turnId, items: [], totalCount: 0, complete: false } : undefined,
+    }
+    const messages: ChatMessageRecord[] = []
+    if (extra === 'customer decision') messages.push({
+      ...base, messageId: 'decision', role: 'tool', content: '', status: 'stopped',
+      activity: { activityId: 'before', kind: 'command', sequence: 1, status: 'denied' },
+    })
+    messages.push(reply, {
+      ...base, messageId: 'last', role: 'tool', content: '核对明细',
+      activity: { activityId: 'read', kind: 'read-file', sequence: 2, status: 'completed' },
+    })
+    const html = renderToStaticMarkup(<ConversationPreview scenario={{ detail: { messages } }} openFeatures={allFeatures} onNotify={() => undefined} />)
+    expect(html).not.toMatch(/<time [^>]*data-reply-end=/)
+    expect(html).toMatch(/<span [^>]*data-reply-end="reply"[^>]*hidden/)
+  })
+
   it.each([
     { scenario: questionScenarios.AI提问01_单选, actions: ['跳过', '提交'] },
     { scenario: conversationScenarios.对话状态12_批准运行命令, actions: ['拒绝', '允许一次'] },

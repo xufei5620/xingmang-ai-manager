@@ -134,8 +134,8 @@ function StalledReplyHint({ text }: { text: string }) {
   return stalled ? <div className="conversation-step-row waiting" role="status"><Icon name="circle-alert" size={16} />还没收到新内容，网络可能断了</div> : null
 }
 
-/** 展开很长的处理过程时，正文可能还在屏幕外。只在这一段真的出现后才启用末尾的已读判断。 */
-function FoldedReply({ item, actions, onSeen }: ItemProps & { onSeen(key: string): void }) {
+/** 正文可能折在处理过程里，也可能在很长的步骤上面。看到它以后才能按末尾时间判已读。 */
+function ObservedReply({ item, actions, onSeen }: ItemProps & { onSeen(key: string): void }) {
   const body = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     const node = body.current
@@ -156,10 +156,11 @@ function TurnContent(props: TurnViewProps) {
   const turn = useMemo(() => buildTurn({ turnId, messages }, { active, lastStop, questions }), [active, lastStop, messages, questions, turnId])
   const { user, items, process, stop, fileChanges } = turn
   const reply = latest ? replyForReading(messages) : undefined
-  const foldedReply = reply && !turn.answerText && !fileChanges
-    ? findLast(process, (item) => item.type === 'text') : undefined
+  // 以只读步骤收尾时，即使文件列表已经露出，或客户的决定让过程保持展开，也得看到正文。
+  const bodyKey = reply && reply !== messages.at(-1) ? reply.messageId
+    : reply && !turn.answerText && !fileChanges ? findLast(process, (item) => item.type === 'text')?.key : undefined
   const [seenBody, setSeenBody] = useState<string>()
-  const waitingForBody = foldedReply !== undefined && seenBody !== foldedReply.key
+  const waitingForBody = bodyKey !== undefined && seenBody !== bodyKey
   const clock = turn.finishedAt && formatClock(turn.finishedAt)
   const showsPlan = planMarkdown !== undefined && !items.some((item) => item.type === 'text' && item.text.trim() === planMarkdown.trim())
   const waitingSubagent = items.some((item) => item.type === 'subagents' && item.agents.some(({ status }) => status === 'awaiting-approval'))
@@ -176,12 +177,19 @@ function TurnContent(props: TurnViewProps) {
   const rest = parts.at(-1)?.items ?? []
   const quiet = !idle && !stop && !fileChanges && !turn.finishedAt && !showsPlan && (!waiting || waiting === 'question')
   const empty = rest.length === 0 && process.length === 0 && quiet
+
+  function drawItem(item: TranscriptItem, canReopen = false) {
+    return item.type === 'text' && item.key === bodyKey
+      ? <ObservedReply key={item.key} item={item} actions={actions} onSeen={setSeenBody} />
+      : <Item key={item.key} item={item} actions={actions} canReopen={canReopen} />
+  }
+
   return (
     <div className="conversation-turn" data-turn={turnId}>
       {user && <UserBubble text={user.content} attachments={[...(user.attachments ?? []).map(({ attachmentId, name }) => ({ key: attachmentId, name, icon: iconForFile(name) })), ...(user.skillIds ?? []).map(toSkillBubble)]} />}
       {parts.slice(0, -1).map(({ items: before, record }) => (
         <Fragment key={record?.requestId}>
-          {before.length > 0 && <AssistantRow logo={props.providerLogo}>{before.map((item) => <Item key={item.key} item={item} actions={actions} />)}</AssistantRow>}
+          {before.length > 0 && <AssistantRow logo={props.providerLogo}>{before.map((item) => drawItem(item))}</AssistantRow>}
           {record && record.result.kind !== 'unanswered' && record.requestId !== props.reopenedQuestionId && <QuestionRecord entries={record.result.entries} onSupplement={canResume && record.result.kind === 'skipped' && isReopenable(record) ? () => actions.onReopenQuestion(record.requestId) : undefined} busy={active} />}
         </Fragment>
       ))}
@@ -189,12 +197,10 @@ function TurnContent(props: TurnViewProps) {
         <AssistantRow logo={props.providerLogo}>
           {process.length > 0 && (
             <StepRow icon="list-checks" label="处理过程" note={formatDuration(turn.processDurationMs)} detailsClassName="conversation-process">
-              {process.map((item) => item === foldedReply
-                ? <FoldedReply key={item.key} item={item} actions={actions} onSeen={setSeenBody} />
-                : <Item key={item.key} item={item} actions={actions} />)}
+              {process.map((item) => drawItem(item))}
             </StepRow>
           )}
-          {rest.filter(({ key }) => key !== props.reopenedQuestionId).map((item) => <Item key={item.key} item={item} actions={actions} canReopen={canResume && !active} />)}
+          {rest.filter(({ key }) => key !== props.reopenedQuestionId).map((item) => drawItem(item, canResume && !active))}
           {showsPlan && <Markdown text={planMarkdown} onOpenLink={actions.onOpenLink} onCopy={actions.onCopy} />}
           {waiting === 'approval' && !waitingSubagent && <div className="conversation-step-row waiting"><Icon name="hand" size={16} />等待批准</div>}
           {/* 这里的每一轮都已经交给工具了，等的是回答；还在打开工具时显示的是没发完的那一条。 */}
@@ -211,9 +217,9 @@ function TurnContent(props: TurnViewProps) {
             <div className="conversation-reply-footer">
               {turn.answerText && <IconButton icon="copy" iconSize={16} label="复制" onClick={() => actions.onCopy(turn.answerText, 'text')} />}
               {/* 宿主在打开对话时就开始观察终点。保持同一个节点，正文没看到前只显示普通时间。 */}
-              <time dateTime={turn.finishedAt} data-reply-end={turn.answerText || fileChanges ? reply?.messageId : undefined}>
-                {(!foldedReply || waitingForBody) && clock}
-                {foldedReply && <span data-reply-end={reply?.messageId} hidden={waitingForBody}>{!waitingForBody && clock}</span>}
+              <time dateTime={turn.finishedAt} data-reply-end={bodyKey === undefined && (turn.answerText || fileChanges) ? reply?.messageId : undefined}>
+                {(bodyKey === undefined || waitingForBody) && clock}
+                {bodyKey !== undefined && <span data-reply-end={reply?.messageId} hidden={waitingForBody}>{!waitingForBody && clock}</span>}
               </time>
             </div>
           )}
