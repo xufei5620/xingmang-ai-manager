@@ -1262,7 +1262,7 @@ describe('command scans and safe restoration', () => {
     }
   })
 
-  async function keepMoveWithBlockedReplacement() {
+  async function blockReplacement(decision: 'skip' | 'overwrite' = 'skip') {
     write('a.txt', 'original')
     const service = create()
     await begin(service)
@@ -1274,13 +1274,17 @@ describe('command scans and safe restoration', () => {
     write('b.txt', 'customer')
     const ask = unwrap(await service.domain.undoRollback(undo))
     expect(ask.customerModifiedFiles.map((item) => item.fileChangeId)).toEqual([moved])
-    const kept = unwrap(await service.domain.undoRollback({ ...undo, customerFileChoices: [{ fileChangeId: moved, decision: 'skip' }] }))
-    expect(kept).toMatchObject({ executed: true, skippedFileChangeIds: [moved], failedFiles: [{ fileChangeId: created }] })
-    return { service, undo, created, snapshot: kept.snapshot }
+    const blocked = unwrap(await service.domain.undoRollback({ ...undo, customerFileChoices: [{ fileChangeId: moved, decision }] }))
+    expect(blocked).toMatchObject({
+      executed: true, skippedFileChangeIds: decision === 'skip' ? [moved] : [],
+      failedFiles: (decision === 'skip' ? [created] : [moved, created]).map((fileChangeId) => ({ fileChangeId })),
+    })
+    expect([read('a.txt'), read('b.txt')]).toEqual(['original', 'customer'])
+    return { service, undo, moved, created, snapshot: blocked.snapshot }
   }
 
   it.each([false, true])('restores a blocked replacement once both names are free (reopen: %s)', async (reopen) => {
-    const { service, undo, created } = await keepMoveWithBlockedReplacement()
+    const { service, undo, created } = await blockReplacement()
     fs.renameSync(at('a.txt'), at('original.txt'))
     fs.renameSync(at('b.txt'), at('customer.txt'))
     const current = reopen ? create() : service
@@ -1295,7 +1299,7 @@ describe('command scans and safe restoration', () => {
   })
 
   it.each([false, true])('offers a targeted retry without moving the kept file back (reopen: %s)', async (reopen) => {
-    const { service, undo, created, snapshot } = await keepMoveWithBlockedReplacement()
+    const { service, undo, created, snapshot } = await blockReplacement()
     fs.renameSync(at('a.txt'), at('original.txt'))
     const current = reopen ? create() : service
     const history = reopen ? unwrap(await current.domain.getTaskSnapshot({ taskId })) : snapshot
@@ -1309,7 +1313,7 @@ describe('command scans and safe restoration', () => {
   })
 
   it('rechecks an occupied name on each targeted retry without recycling a new occupant', async () => {
-    const { service, undo, created } = await keepMoveWithBlockedReplacement()
+    const { service, undo, created } = await blockReplacement()
     const retry = { ...undo, retryFileChangeIds: [created] }
     fs.renameSync(at('a.txt'), at('original.txt'))
     await service.domain.getTaskSnapshot({ taskId })
@@ -1327,7 +1331,7 @@ describe('command scans and safe restoration', () => {
   })
 
   it('reports an unsafe destination instead of repeating a previous name conflict', async () => {
-    const { service, undo, created } = await keepMoveWithBlockedReplacement()
+    const { service, undo, created } = await blockReplacement()
     fs.renameSync(at('a.txt'), at('original.txt'))
     fs.mkdirSync(at('a.txt'))
     const failed = unwrap(await service.domain.undoRollback(undo))
@@ -1336,6 +1340,32 @@ describe('command scans and safe restoration', () => {
     })
     expect(fs.statSync(at('a.txt')).isDirectory()).toBe(true)
     expect([read('original.txt'), read('b.txt')]).toEqual(['original', 'customer'])
+  })
+
+  it('explains a missing backup on reopening instead of offering another name-conflict retry', async () => {
+    const { undo, created } = await blockReplacement()
+    fs.renameSync(at('a.txt'), at('original.txt'))
+    const saved = JSON.parse(fs.readFileSync(historyPath(), 'utf8')).rollbacks[0].files[0].steps[0].savedCopy
+    fs.unlinkSync(path.join(path.dirname(historyPath()), 'files', saved.copyId))
+    const reopened = create()
+    const [record] = unwrap(await reopened.domain.getTaskSnapshot({ taskId })).rollbackHistory
+    expect(record).toMatchObject({
+      canUndoRollback: false, canRetryUndoFailedFiles: false,
+      undoFailedFiles: [{ fileChangeId: created, reasonMessage: expect.stringContaining('副本'), retryable: false }],
+    })
+    expect(await reopened.domain.undoRollback(undo)).toMatchObject({ ok: false, error: { code: 'ROLLBACK_CANNOT_BE_UNDONE' } })
+    expect([read('a.txt'), read('original.txt'), read('b.txt')]).toEqual([null, 'original', 'customer'])
+  })
+
+  it('retries the move before its replacement after the destination is vacated', async () => {
+    const { undo, moved, created, snapshot } = await blockReplacement('overwrite')
+    const retryFileChangeIds = snapshot.rollbackHistory[0].undoFailedFiles.filter((item) => item.retryable).map((item) => item.fileChangeId)
+    expect(retryFileChangeIds).toEqual([moved, created])
+    fs.renameSync(at('b.txt'), at('customer.txt'))
+    const restored = unwrap(await create().domain.undoRollback({ ...undo, retryFileChangeIds }))
+    expect(restored).toMatchObject({ outcome: 'all-succeeded', restoredToPreRollbackFileChangeIds: [moved, created] })
+    expect([read('a.txt'), read('b.txt'), read('customer.txt')]).toEqual(['new', 'original', 'customer'])
+    expect(fs.readdirSync(bin)).toHaveLength(1)
   })
 
   it('keeps an unrelated sibling folder restorable when a command scan runs out of entries', async () => {

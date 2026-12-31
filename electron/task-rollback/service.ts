@@ -75,6 +75,7 @@ const uncheckedCommandNotice = '文件太多，没有逐个核对'
 const rewrittenMessage = '其中的文件已有变化，无法恢复这次撤销。'
 const recycleBinNotice = '文件太大，未另存副本，请从回收站找回。'
 const occupiedRestoreNotice = '同名文件还在原位，未能恢复。'
+const occupiedMoveNotice = '恢复的位置已有同名文件，无法恢复。'
 
 const failureMessages: Readonly<Record<TaskRollbackFailureReason, string>> = {
   'file-in-use': '文件正被其他软件使用，请关闭后重试。',
@@ -390,12 +391,20 @@ function restoreBlocker(rollback: StoredRollback, file: StoredRollbackFile, seen
   }
 }
 
-/** 回执记录当时不能覆盖。页面要能在客户移开文件后单独重试，旧存档也一样。 */
-function restoreFailuresForRetry(rollback: StoredRollback): TaskRollbackFailedFile[] {
+/** 旧记录把这两类占位都记成了不可重试。回执保留当时的结果，页面按剩下的步骤提供重试。 */
+function restoreFailuresForRetry(rollback: StoredRollback, unavailable: string | null): TaskRollbackFailedFile[] {
   return rollback.undoFailed.map((failure) => {
-    if (failure.retryable || failure.reasonMessage !== occupiedRestoreNotice) return failure
+    if (failure.reasonMessage !== occupiedRestoreNotice && failure.reasonMessage !== occupiedMoveNotice) return failure
+    if (unavailable) return { ...failure, retryable: false, reasonMessage: unavailable }
     const file = rollback.files.find((item) => item.changeId === failure.fileChangeId && item.state === 'done')
-    if (!file || restoreBlocker(rollback, file)?.state !== 'kept') return failure
+    if (!file) return failure
+    if (failure.reasonMessage === occupiedMoveNotice) {
+      if (!file.moved) return failure
+    } else {
+      const blocker = restoreBlocker(rollback, file)
+      if (!blocker) return failure
+      if (blocker.state !== 'kept') return { ...failure, reasonMessage: '请先处理占用这个位置的另一项修改，再重试恢复。' }
+    }
     return { ...failure, retryable: true, reasonMessage: '上次恢复时有同名文件，移开后可重试。' }
   })
 }
@@ -484,11 +493,12 @@ function inferRewrite(task: StoredTask, rollback: StoredRollback): boolean {
   return false
 }
 
-function toRecordSummary(task: StoredTask, rollback: StoredRollback, unavailable: string | null): TaskRollbackRecordSummary {
+function toRecordSummary(task: StoredTask, rollback: StoredRollback, unavailable: string | null, view: 'snapshot' | 'receipt' = 'snapshot'): TaskRollbackRecordSummary {
   const affected = rollback.files.filter(({ state }) => state !== 'failed' && state !== 'pending')
   const remaining = affected.filter(({ state }) => state === 'done' || state === 'undo-pending')
   const undone = affected.length > 0 && remaining.length === 0
   const undoStarted = affected.length > remaining.length || rollback.undoFailed.length > 0
+  const undoFailedFiles = view === 'receipt' ? rollback.undoFailed : restoreFailuresForRetry(rollback, unavailable)
   return {
     rollbackRecordId: rollback.rollbackId,
     taskId: task.taskId,
@@ -504,8 +514,8 @@ function toRecordSummary(task: StoredTask, rollback: StoredRollback, unavailable
     undone,
     // 中断时下一项还没开始，并不在失败清单里。
     undoOutcome: undoStarted ? classifyOutcome(affected.length - remaining.length, Math.max(remaining.length, rollback.undoFailed.length)) : null,
-    undoFailedFiles: rollback.undoFailed,
-    canRetryUndoFailedFiles: !unavailable && rollback.undoFailed.some(({ retryable }) => retryable),
+    undoFailedFiles,
+    canRetryUndoFailedFiles: !unavailable && undoFailedFiles.some(({ retryable }) => retryable),
     createdAt: rollback.createdAt,
   }
 }
@@ -968,8 +978,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       }
       available = true
     }
-    if (!available || !rollback.undoFailed.length) return toRecordSummary(task, rollback, !available && blocked.size ? recycleBinNotice : null)
-    return toRecordSummary(task, { ...rollback, undoFailed: restoreFailuresForRetry(rollback) }, null)
+    return toRecordSummary(task, rollback, !available && blocked.size ? recycleBinNotice : null)
   }
 
   async function buildItem(task: StoredTask, change: StoredChange, folder: ProjectFolder | null, applied: AppliedFile | string | undefined) {
@@ -1230,7 +1239,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         if (await matches(folder, file.moved.from, change.after)) return
         throw new UnrecoverableFileError('文件已不在原来的位置，无法恢复。')
       }
-      if (await statFolderFile(destination.absolute)) throw new UnrecoverableFileError('恢复的位置已有同名文件，无法恢复。')
+      if (await statFolderFile(destination.absolute)) throw new UnrecoverableFileError(occupiedMoveNotice)
       await moveFile(folder, back, destination, current)
       seen.set(back.key, versionOf(null))
       seen.set(destination.key, versionOf(current))
@@ -1922,12 +1931,16 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         const change = task.changes.find(({ changeId }) => changeId === file.changeId)
         if (!change) continue
         const reason = blocked.get(file)
+        if (reason) {
+          failed.push(describeFailure(change, 'other', reason, false))
+          continue
+        }
         const blocker = restoreBlocker(rollback, file, seen)
-        if (reason || blocker) {
-          const unreadable = blocker?.version === 'unreadable'
+        if (blocker) {
+          const unreadable = blocker.version === 'unreadable'
           const message = unreadable ? '无法核对恢复位置，请检查文件类型和访问权限后重试。'
-            : blocker?.version === versionOf(null) ? '同一位置的另一项修改尚未恢复，请先核对那一项。' : occupiedRestoreNotice
-          failed.push(describeFailure(change, 'other', reason ?? message, !reason && (unreadable || blocker?.state !== 'kept')))
+            : blocker.version === versionOf(null) ? '同一位置的另一项修改尚未恢复，请先核对那一项。' : occupiedRestoreNotice
+          failed.push(describeFailure(change, 'other', message, unreadable || blocker.state !== 'kept'))
           continue
         }
         if (choices.get(file.changeId) === 'skip') {
@@ -1958,11 +1971,12 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       rollback.undoFailed = [...rollback.undoFailed.filter(({ fileChangeId }) => !touched.has(fileChangeId)), ...failed]
       await save(task)
       const snapshot = await buildSnapshot(task)
+      const record = snapshot.rollbackHistory[task.rollbacks.indexOf(rollback)]
       const data: Extract<TaskUndoRollbackResult, { readonly executed: true }> = {
         executed: true,
         requiresCustomerChoice: false,
         outcome: classifyOutcome(restored.length + skipped.length, rollback.undoFailed.length),
-        undoneRecord: toRecordSummary(task, rollback, snapshot.rollbackHistory[task.rollbacks.indexOf(rollback)].undoUnavailableReason),
+        undoneRecord: toRecordSummary(task, rollback, record.undoUnavailableReason, 'receipt'),
         restoredToPreRollbackFileChangeIds: restored,
         skippedFileChangeIds: skipped,
         keptFileCount: skipped.reduce((total, id) => total + (editCounts.get(id) ?? 0), 0),
