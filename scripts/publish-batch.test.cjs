@@ -417,6 +417,61 @@ test('a Linux batch preserves the exact desktop snapshots required for the next 
   for (const key of linux) assert.deepEqual(f.files.get(key), second.files.get(key))
 })
 
+function withClassicLinuxCopies(t, selected) {
+  const { classicReference } = require('./rollback-release.cjs')
+  const f = classicFixture(t, selected, '0.2.28')
+  const approvals = JSON.parse(f.env.ROLLBACK_LEGACY)
+  for (const key of linux) {
+    const copy = archiveKey(key)
+    const object = { ...f.files.get(key), versionId: 'copy-' + path.basename(key) }
+    f.files.set(copy, object)
+    approvals[bucketKey(copy)] = classicReference(copy, object).evidence
+  }
+  f.env.ROLLBACK_LEGACY = JSON.stringify(approvals)
+  f.prepare()
+  return f
+}
+
+for (const stage of ['freeze', 'publish']) {
+  test(stage + ' verifies both approved 0.2.28 Linux copies without writing them in a desktop batch', async t => {
+    const f = withClassicLinuxCopies(t, desktop.slice(0, 3))
+    if (stage === 'publish') {
+      await f.save()
+      delete f.env.ROLLBACK_LEGACY
+    } else {
+      const raw = f.env.ROLLBACK_LEGACY
+      for (const missing of [[linux[0]], [linux[1]], linux]) {
+        const partial = JSON.parse(raw)
+        for (const key of missing) delete partial[bucketKey(archiveKey(key))]
+        f.env.ROLLBACK_LEGACY = JSON.stringify(partial)
+        await assert.rejects(f.save, /核准记录/)
+        assert.deepEqual(f.writes, [])
+      }
+      f.env.ROLLBACK_LEGACY = raw
+    }
+    const run = stage === 'publish' ? f.publish : f.save
+    for (const key of linux) {
+      const copy = archiveKey(key)
+      const saved = f.files.get(copy)
+      for (const change of [null, { versionId: 'changed' }, { id: 'other' }, { body: manifest(key, '0.2.27') }]) {
+        if (change) f.files.set(copy, { ...saved, ...change })
+        else f.files.delete(copy)
+        await assert.rejects(run, /核准记录|冻结记录|经典版备份/, copy)
+        assert.deepEqual(f.writes, [])
+        f.files.set(copy, saved)
+      }
+    }
+    await run()
+    assert.ok(!f.writes.some(key => key.includes('linux')))
+  })
+}
+
+test('ordinary Linux copies cannot replace the separately identified recovery archives', async t => {
+  const f = withClassicLinuxCopies(t, linux)
+  await assert.rejects(f.save, /对象身份/)
+  assert.deepEqual(f.writes, [])
+})
+
 function copiedLegacyLine(summary) {
   assert.match(summary, /ROLLBACK_LEGACY/)
   const blocks = [...summary.matchAll(/^```json\n([^\r\n]+)\n```$/gm)]

@@ -252,11 +252,23 @@ async function plan(args, approved) {
     }
     if (official) record.roots[slot].developerId = entry
     else record.roots[slot] = entry
-    if (linux !== platform.startsWith('linux-')) continue
+    const archive = backupKey(site, relative, TARGET)
+    if (linux !== platform.startsWith('linux-')) {
+      // Only an excluded Linux feed may use an unnumbered 0.2.28 copy.
+      // A Linux release still needs an independently identified archive below.
+      if (!linux && classic && old.version === TARGET) {
+        const saved = capture(archive)
+        check(saved?.body.equals(current.body), archive + ' 与经典版备份不符')
+        if (saved.id === undefined) entry.classicLinuxBackup = original(saved, archive)
+        if (previous?.classicLinuxBackup) {
+          check(isDeepStrictEqual(entry.classicLinuxBackup, previous.classicLinuxBackup), archive + ' 与核准记录不符')
+        }
+      }
+      continue
+    }
 
     const file = site === 'xm' && selected.get(relative)
     check(current || official, key + ' 缺少发布前的清单')
-    const archive = backupKey(site, relative, TARGET)
     const backup = capture(archive)
     entry.archive = identity(backup, archive)
     const expected = approved ? previous.archive : proofs[bucketKey(archive)]
@@ -305,6 +317,8 @@ async function plan(args, approved) {
 
   const mac = record.roots['xm/mac']
   check(mac.carriedFrom === mac.developerId.carriedFrom, '两条 Mac 线路须来自同一获批批次')
+  check(Boolean(record.roots['xm/linux-x64'].classicLinuxBackup) === Boolean(record.roots['xm/linux-arm64'].classicLinuxBackup),
+    '两份 Linux 经典版备份的核准记录须齐全')
   const statusKey = 'xm/' + STATUS
   const previous = capture(statusKey)
   compareLive(previous, 'rollout-current.json')
