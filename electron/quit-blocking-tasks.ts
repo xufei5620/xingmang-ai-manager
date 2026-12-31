@@ -132,6 +132,12 @@ export function mailDraftWork() {
   return { label: mailDraftLabel, count: 1, mayCost: false, unsaved: true as const }
 }
 
+const automationDraftLabel = '自动任务草稿'
+
+export function automationDraftWork() {
+  return { label: automationDraftLabel, count: 1, mayCost: false, unsaved: true as const }
+}
+
 const chatDraftLabels: Readonly<Record<PendingChatDraft, string>> = {
   text: '对话草稿中未保存的文字',
   attachment: '对话中的临时附件',
@@ -177,6 +183,7 @@ function describeUnsaved(work: readonly UnfinishedDomainWork[], action: '退出'
     if (!unsaved || count <= 0) return []
     if (label === unsavedWorksLabel) return [describeUnsavedWorks([{ label, count, mayCost: false, unsaved }], action)]
     if (label === mailDraftLabel) return [`${label}还没保存，${action}后会丢失。请先复制回复或添加关键词。`]
+    if (label === automationDraftLabel) return [`${label}还没保存，${action}后会丢失。请先复制任务内容。`]
     if (Object.values(settingsDraftLabels).includes(label)) return [describeSettingsDraftLoss(label, action)]
     // 客服截图只在内存里，没有“存好”按钮。
     if (Object.values(supportDraftLabels).includes(label)) return [`${label}在${action}后不会保留，请先回到帮助与客服复制。`]

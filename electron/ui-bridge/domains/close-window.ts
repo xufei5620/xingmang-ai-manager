@@ -40,11 +40,12 @@ export const closeWindowDomain = defineUiDomain<CloseWindowDomainService>()({
       log: 'quiet-success',
       login: 'optional',
       input(value) {
-        const input = requirePlainObject(value, ['boardCount', 'supportDraft', 'mailDraft', 'chatDraft', 'settingsDraft'], '未保存的内容')
+        const input = requirePlainObject(value, ['boardCount', 'supportDraft', 'mailDraft', 'automationDraft', 'chatDraft', 'settingsDraft'], '未保存的内容')
         return {
           boardCount: requireSafeIntInRange(input.boardCount, '没存上的画布', 0, 10_000),
           ...(input.supportDraft !== undefined && { supportDraft: requireEnumValue(input.supportDraft, pendingDrafts, '客服草稿') }),
           ...(input.mailDraft !== undefined && { mailDraft: requireBoolean(input.mailDraft, '邮件草稿') }),
+          ...(input.automationDraft !== undefined && { automationDraft: requireBoolean(input.automationDraft, '自动任务草稿') }),
           ...(input.chatDraft !== undefined && { chatDraft: requireEnumValue(input.chatDraft, chatDrafts, '对话草稿') }),
           ...(input.settingsDraft !== undefined && { settingsDraft: requireEnumValue(input.settingsDraft, settingsDrafts, '设置草稿') }),
         }

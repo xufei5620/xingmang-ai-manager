@@ -14,6 +14,7 @@ function installFakeHost(platform) {
     restoring: null, expiredNotice: null, pendingTwoFactor: null, pendingNewPasswordSetup: false, sessionOnly: false, capabilities: { accountKind: 'xingmang' },
   })
   const domainsOf = new Map()
+  window.automationDraftReports = []
   window.signInAs = (userId, sessionRevision) => emit({ type: 'session-changed', sessionRevision, session: sessionOf(userId, sessionRevision) })
   window.expireLogin = (sessionRevision) => emit({
     type: 'session-expired', sessionRevision, notice: { expiredUserId: 7, identifierHint: 'member-7', reason: 'expired', customerMessage: '登录已过期' },
@@ -24,10 +25,14 @@ function installFakeHost(platform) {
     billing: service({ subscribe: quiet }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }), saveDraft: async () => ok({ kept: true }) }),
     domains: {
-      list: async () => ok({ ready: ['automations', 'settings', 'updates', 'agents'], failed: [] }),
+      list: async () => ok({ ready: ['automations', 'settings', 'updates', 'agents', 'closeWindow'], failed: [] }),
       // 续上登录会换成新的一份，跟真的一样。
       forSession: (revision) => {
         if (!domainsOf.has(revision)) domainsOf.set(revision, {
+          closeWindow: service({
+            subscribe: quiet,
+            reportUnsaved: async (input) => { window.automationDraftReports.push(input); return ok({ noted: true }) },
+          }),
           automations: service({
             subscribe: quiet,
             getOverview: async () => {
@@ -403,6 +408,56 @@ export default function register({ check, open, visit }) {
     }
   }
 
+  async function expectAutomationDraft(page, dirty) {
+    const reports = await page.evaluate(() => window.automationDraftReports)
+    // 关窗通道只收标记，任何一次都不能带上任务名称、要求或文件夹。
+    for (const report of reports) assert.deepEqual(report, report.automationDraft ? { boardCount: 0, automationDraft: true } : { boardCount: 0 })
+    assert.equal(reports.at(-1)?.automationDraft ?? false, dirty)
+  }
+
+  check('a new automation draft warns on close and sign-out until cleared or created', (shared) => withHost(shared, async (page, entry) => {
+    await entry.click()
+    const open = page.getByRole('button', { name: '新建任务', exact: true })
+    const editor = page.getByRole('dialog', { name: '新建任务' })
+    const title = editor.getByRole('textbox', { name: '任务名称' })
+    const content = editor.getByRole('textbox', { name: '任务内容' })
+    await open.click()
+    await title.waitFor()
+    await expectAutomationDraft(page, false)
+    await title.fill('只写了任务名称')
+    await expectAutomationDraft(page, true)
+    await page.keyboard.press('Escape')
+    await editor.waitFor({ state: 'detached' })
+    await expectAutomationDraft(page, true)
+    await page.getByRole('button', { name: /的账号$/ }).click()
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    const leave = page.getByRole('dialog', { name: '退出登录' })
+    const warning = await leave.innerText()
+    assert.match(warning, /自动任务/)
+    assert.doesNotMatch(warning, /只写了任务名称/)
+    await leave.getByRole('button', { name: '取消' }).click()
+    await open.click()
+    assert.equal(await title.inputValue(), '只写了任务名称')
+    await expectAutomationDraft(page, true)
+    await editor.getByRole('button', { name: '清空' }).click()
+    await page.getByRole('dialog', { name: '清空草稿' }).getByRole('button', { name: '清空', exact: true }).click()
+    assert.equal(await title.inputValue(), '')
+    await expectAutomationDraft(page, false)
+    await content.fill('每天检查未发货的订单')
+    await expectAutomationDraft(page, true)
+    await page.keyboard.press('Escape')
+    await open.click()
+    assert.equal(await content.inputValue(), '每天检查未发货的订单')
+    await page.evaluate(() => {
+      window.xingmangUi.domains.forSession(1).automations.createTask = async ({ draft }) => ({
+        ok: true, data: { ...draft, taskId: 'created' },
+      })
+    })
+    await editor.getByRole('button', { name: '创建' }).click()
+    await page.getByText(/已创建，.*首次执行/).waitFor()
+    await expectAutomationDraft(page, false)
+  }))
+
   check('the Mac task editor warns about unattended work without Windows-only reads', (shared) => withHost(shared, async (page, entry) => {
     await page.setViewportSize({ width: 960, height: 560 })
     await entry.click()
@@ -576,6 +631,7 @@ export default function register({ check, open, visit }) {
     assert.equal(await install.count(), 1)
     await install.click()
     await page.locator('.agents-page').waitFor()
+    await expectAutomationDraft(page, true)
     await page.evaluate(() => { window.missingTools = false })
     await entry.click()
     await page.getByRole('button', { name: '新建任务', exact: true }).click()

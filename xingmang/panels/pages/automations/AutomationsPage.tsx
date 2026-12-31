@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { AutomationFolder, AutomationOverview, AutomationRunView, AutomationTaskDraft, AutomationTaskView } from '../../../core/automation-contract'
 import { PageHeader } from '../../app/PageHeader'
 import emptyImage from '../../assets/automations/empty.webp'
@@ -211,12 +211,16 @@ export function AutomationsPage(props: AutomationsPageProps) {
   const changed = editor !== null && editor.task !== null && JSON.stringify(editor.draft) !== JSON.stringify(editor.opened)
   const leaveEditor = useLeaveGuard()
   useUnsavedText('自动任务', changed)
+  // 新建稿在切页（包括去安装）后还能找回，只在离开账号或进程前提醒。
+  const { onDraftStatus } = props
+  const pendingDraft = (editor?.task === null ? keepUnfinished(unfinished, editor) : unfinished) !== null
+  useLayoutEffect(() => { onDraftStatus?.(pendingDraft) }, [onDraftStatus, pendingDraft])
   /** 收下的那一次试运行，按上面同一件事记着。 */
   const trials = useRef(new Map<string, AutomationRunView>())
   const trialNotices = useRef(new Map<string, symbol>())
   // 填写窗口开着时整页被换掉（登录过期去了登录页），跟点关闭一样留着。
   const leave = useRef(keepNewTask)
-  useEffect(() => { leave.current = keepNewTask })
+  useLayoutEffect(() => { leave.current = keepNewTask })
   useEffect(() => () => leave.current(), [])
 
   function keepNewTask() {

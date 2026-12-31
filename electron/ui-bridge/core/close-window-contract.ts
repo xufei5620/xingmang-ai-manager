@@ -17,7 +17,7 @@ export interface UiCloseAskedEvent {
   readonly type: 'close-asked'
   readonly requestId: string
   readonly runningTaskCount: number
-  /** 选退出时才显示的扣费、安装中断和对话草稿提醒。 */
+  /** 选退出时才显示的扣费、安装中断和未保存草稿提醒。 */
   readonly quitWarning?: string
   /** 还没存上的画布，不算在上面那个数里。退出以后就没了，要先跟客户说。 */
   readonly unsavedBoardCount: number
@@ -47,9 +47,16 @@ export interface CloseWindowDomainService {
   confirmShown(input: { readonly requestId: string }): Promise<UiResult<{ readonly shown: true }, UiCloseWindowErrorCode>>
   answer(input: UiCloseAnswer): Promise<UiResult<{ readonly accepted: true }, UiCloseWindowErrorCode>>
   /**
-   * 还没存上的画布有几个，客服、邮件、对话和设置里有没有写了一半的。只报种类，不传文字、邮箱或附件。
+   * 还没存上的画布有几个，客服、邮件、自动任务、对话和设置里有没有写了一半的。只报种类，不传文字、邮箱或附件。
    * 一变就报一次，存好了就清掉，退出、重启之前照这一份问客户。登录过期时也要能报，所以跟账号没关系。
    */
-  reportUnsaved(input: { readonly boardCount: number; readonly supportDraft?: PendingSupportDraft; readonly mailDraft?: boolean; readonly chatDraft?: PendingChatDraft; readonly settingsDraft?: PendingSettingsDraft }): Promise<UiResult<{ readonly noted: true }, UiCloseWindowErrorCode>>
+  reportUnsaved(input: {
+    readonly boardCount: number
+    readonly supportDraft?: PendingSupportDraft
+    readonly mailDraft?: boolean
+    readonly automationDraft?: boolean
+    readonly chatDraft?: PendingChatDraft
+    readonly settingsDraft?: PendingSettingsDraft
+  }): Promise<UiResult<{ readonly noted: true }, UiCloseWindowErrorCode>>
   subscribe(listener: (event: UiCloseWindowEvent) => void): UiUnsubscribe
 }

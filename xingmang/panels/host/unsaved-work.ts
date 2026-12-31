@@ -26,6 +26,8 @@ export interface UnsavedWork extends UnsavedSource {
   setSupportDraft(draft?: PendingSupportDraft): void
   readonly mailDraft: boolean
   trackMailDraft(): () => void
+  readonly automationDraft: boolean
+  setAutomationDraft(pending: boolean): void
   readonly settingsDraft?: PendingSettingsDraft
   trackSettingsDraft(draft: PendingSettingsDraft, resume: () => void): () => void
   resumeSettingsDraft(): void
@@ -33,6 +35,7 @@ export interface UnsavedWork extends UnsavedSource {
 
 function createUnsavedWork(): UnsavedWork {
   let supportDraft: PendingSupportDraft | undefined
+  let automationDraft = false
   let settings: { draft: PendingSettingsDraft; resume(): void } | undefined
   const mailDrafts = new Set<symbol>()
   const sources = new Map<UnsavedSource, () => void>()
@@ -55,6 +58,12 @@ function createUnsavedWork(): UnsavedWork {
       }
     },
     resumeSettingsDraft() { settings?.resume() },
+    get automationDraft() { return automationDraft },
+    setAutomationDraft(pending) {
+      if (automationDraft === pending) return
+      automationDraft = pending
+      changed()
+    },
     get mailDraft() { return mailDrafts.size > 0 },
     trackMailDraft() {
       const token = Symbol()

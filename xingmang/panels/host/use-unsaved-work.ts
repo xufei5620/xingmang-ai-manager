@@ -51,12 +51,14 @@ export function useUnsavedWork({ accountScope, closeWindow, chatDraft, atCanvas,
       if (!closeWindow) return
       const boardCount = work.count()
       const mailDraft = work.mailDraft
+      const automationDraft = work.automationDraft
       const settingsDraft = work.settingsDraft
       const previous = pending ?? confirmed.current
       if (boardCount === previous?.boardCount && supportDraft === previous.supportDraft && mailDraft === !!previous.mailDraft
-        && chatDraft === previous.chatDraft && settingsDraft === previous.settingsDraft) return
+        && automationDraft === !!previous.automationDraft && chatDraft === previous.chatDraft && settingsDraft === previous.settingsDraft) return
       const next = {
         boardCount, ...(supportDraft && { supportDraft }), ...(mailDraft && { mailDraft }),
+        ...(automationDraft && { automationDraft }),
         ...(chatDraft && { chatDraft }), ...(settingsDraft && { settingsDraft }),
       }
       // 登录恢复后会重新订阅。只有主进程确认过的状态才可以沿用，不能用在途的回执去重。
@@ -65,7 +67,8 @@ export function useUnsavedWork({ accountScope, closeWindow, chatDraft, atCanvas,
       const send = () => settle(() => closeWindow.reportUnsaved(next)).then(result => result.ok)
       let noted = await send()
       // 在首页写完就从托盘退出，可能一直没有焦点变化。草稿出现、清空或前一份没回执时补报一次。
-      if (!noted && pending === next && (chatDraft || previous?.chatDraft || !previous)) noted = await send()
+      if (!noted && pending === next && (chatDraft || previous?.chatDraft || automationDraft || previous?.automationDraft
+        || mailDraft || previous?.mailDraft || !previous)) noted = await send()
       if (pending !== next) return
       pending = undefined
       if (noted) confirmed.current = next

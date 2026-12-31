@@ -61,6 +61,8 @@ export interface AutomationsPageProps {
   /** 不给就不提醒这种电脑上 AI 什么时候会停下来问。 */
   platform?: DesktopPlatform
   onUnfinishedChange(draft: UnfinishedTask | null): void
+  /** 还在编辑时也要提醒退出。切页暂存仍由 onUnfinishedChange 负责。 */
+  onDraftStatus?(pending: boolean): void
   onReload(): void
   onOpenConversation(conversationId: string): void
   /** 去设置的「版本更新」。没开放就不给，页面上只写要更新。 */

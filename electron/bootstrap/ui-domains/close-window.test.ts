@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BrowserWindow } from 'electron'
 import { askUiCloseChoice, dismissUiCloseChoice } from '../../platform/close-choice-bridge'
-import { buildChatReplyQuitPrompt, buildUnfinishedRestartWorkPrompt } from '../../quit-blocking-tasks'
+import { buildChatReplyQuitPrompt, buildUnfinishedRestartWorkPrompt, describeNotKept } from '../../quit-blocking-tasks'
 import { createRendererRelease, rendererReleaseDelayMs, rendererReleaseRecheckMs } from '../../renderer-release'
 import { closeWindowDomain } from '../../ui-bridge/domains/close-window'
 import { createWindowLifecycle } from '../../window-lifecycle'
@@ -263,6 +263,67 @@ describe('close window domain', () => {
     expect(await pending).toMatchObject({ decision: 'cancel' })
     await runtime.service.reportUnsaved({ boardCount: 0 })
     expect(buildUnfinishedRestartWorkPrompt([], runtime.activeWork?.())).toBeNull()
+  })
+
+  it('accepts only a boolean for an automation draft, never the task contents', () => {
+    active = fixture()
+    const parse = closeWindowDomain.methods.reportUnsaved.input
+    if (typeof parse !== 'function') throw new Error('missing validator')
+    for (const automationDraft of [true, false]) {
+      const report = { boardCount: 0, automationDraft }
+      expect(parse(report)).toEqual(report)
+    }
+    for (const automationDraft of ['true', 1, null, { content: 'private' }, [true]]) {
+      expect(() => parse({ boardCount: 0, automationDraft })).toThrow()
+    }
+    expect(() => parse({ boardCount: 0, automationDraft: true, content: 'private' })).toThrow()
+  })
+
+  it('warns about losing an automation draft on close, tray exit and restart until it is cleared', async () => {
+    active = fixture()
+    const { runtime, lastAsked, contents } = active
+    const report = { boardCount: 0, automationDraft: true }
+    await runtime.service.reportUnsaved(report)
+    const work = runtime.activeWork?.()
+    expect(work?.filter(({ count }) => count > 0)).toEqual([{ label: '自动任务草稿', count: 1, mayCost: false, unsaved: true }])
+    const decision = askUiCloseChoice({ runningTaskCount: 1 })
+    const { runningTaskCount, requestId, quitWarning } = lastAsked()
+    expect(runningTaskCount).toBe(0)
+    expect(quitWarning).toMatch(/自动任务草稿还没保存，退出后会丢失/)
+    expect(describeNotKept(work ?? [], '退出')).toBe(quitWarning)
+    await runtime.service.answer({ requestId, choice: 'background', remember: false })
+    expect(await decision).toMatchObject({ decision: 'hide' })
+    expect(buildChatReplyQuitPrompt([], runtime.activeWork?.())).toEqual({ message: quitWarning, buttons: ['取消', '仍然退出'] })
+    expect(buildUnfinishedRestartWorkPrompt([], runtime.activeWork?.())).toMatchObject({
+      kinds: [], detail: expect.stringMatching(/自动任务草稿还没保存，重启后会丢失/), buttons: ['取消', '仍然重启'],
+    })
+    await runtime.service.reportUnsaved({ boardCount: 0, automationDraft: false })
+    expect(buildChatReplyQuitPrompt([], runtime.activeWork?.())).toBeNull()
+    expect(buildUnfinishedRestartWorkPrompt([], runtime.activeWork?.())).toBeNull()
+    await runtime.service.reportUnsaved(report)
+    contents.emit('did-navigate')
+    expect(buildChatReplyQuitPrompt([], runtime.activeWork?.())).toBeNull()
+    expect(contents.eventNames()).toEqual([])
+  })
+
+  it('asks again once for a late automation draft alongside mail without changing the running task count', async () => {
+    active = fixture()
+    const { runtime, lastAsked } = active
+    const existing = { boardCount: 1, mailDraft: true }
+    await runtime.service.reportUnsaved(existing)
+    const decision = askUiCloseChoice({ runningTaskCount: 3, quitWarning: '安装会中断。' })
+    const first = { requestId: lastAsked().requestId, choice: 'quit', remember: true } as const
+    await runtime.service.reportUnsaved({ ...existing, automationDraft: true })
+    await runtime.service.answer(first)
+    const next = lastAsked()
+    expect(next.requestId).not.toBe(first.requestId)
+    expect(next).toMatchObject({ runningTaskCount: 1, unsavedBoardCount: 1 })
+    for (const label of ['安装会中断', '邮件', '自动任务草稿']) expect(next.quitWarning?.split(label)).toHaveLength(2)
+    expect(await runtime.service.answer(first)).toMatchObject({ ok: false, error: { code: 'EXPIRED' } })
+    await runtime.service.answer({ ...first, requestId: next.requestId })
+    expect(await decision).toEqual({ decision: 'quit', remember: true })
+    await runtime.service.reportUnsaved(existing)
+    expect(buildChatReplyQuitPrompt([], runtime.activeWork?.())?.message).not.toContain('自动任务')
   })
 
   it('keeps a pending support screenshot in the tray and warns before quitting or restarting', async () => {

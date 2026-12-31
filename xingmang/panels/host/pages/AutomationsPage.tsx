@@ -3,6 +3,7 @@ import type { AutomationDomainService, AutomationOverview } from '../../../core/
 import { AutomationsPage as AutomationsView } from '../../pages/automations/AutomationsPage'
 import type { AutomationLoadError, AutomationNeed, UnfinishedTask } from '../../pages/automations/types'
 import type { UiDomainApi } from '../bridge'
+import { unsavedWorkOf } from '../unsaved-work'
 import { defineHostPage, type HostPageProps } from './define'
 
 declare module '../bridge' {
@@ -88,6 +89,7 @@ function AutomationsHostPage({ domains, accountScope, platform, openFeatures, sh
   const [attempt, setAttempt] = useState(0)
   const [now, setNow] = useState(() => new Date())
   const [unfinished, setUnfinished] = useState(() => drafts.get(accountScope) ?? null)
+  const work = unsavedWorkOf(accountScope)
 
   useEffect(() => watchAutomations(api, (next) => {
     setOverview(next)
@@ -103,6 +105,7 @@ function AutomationsHostPage({ domains, accountScope, platform, openFeatures, sh
   function keepDraft(draft: UnfinishedTask | null): void {
     if (draft) drafts.set(accountScope, draft)
     else drafts.delete(accountScope)
+    work.setAutomationDraft(draft !== null)
     setUnfinished(draft)
   }
 
@@ -128,6 +131,7 @@ function AutomationsHostPage({ domains, accountScope, platform, openFeatures, sh
       folders
       platform={platform}
       onUnfinishedChange={keepDraft}
+      onDraftStatus={work.setAutomationDraft}
       onReload={() => {
         setLoadError(undefined)
         setAttempt((count) => count + 1)

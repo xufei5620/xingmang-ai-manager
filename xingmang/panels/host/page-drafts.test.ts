@@ -9,6 +9,22 @@ import { unsavedWorkOf } from './unsaved-work'
 const image = { id: 'file', name: '照片', icon: 'image', image: true } as const
 
 describe('in-memory page drafts', () => {
+  it('keeps a new automation in the account warning until cleared, even after leaving its editor', () => {
+    const scope = {}
+    const work = unsavedWorkOf(scope)
+    const reports: boolean[] = []
+    const stop = watchPageDrafts(scope, busy => reports.push(busy))
+    work.setAutomationDraft(true)
+    work.setAutomationDraft(true)
+    expect(pageDraftLabels(scope, true)).toEqual(['自动任务'])
+    expect(pageDraftLabels({})).toEqual([])
+    expect(work.count()).toBe(0)
+    work.setAutomationDraft(false)
+    expect(pageDraftLabels(scope)).toEqual([])
+    expect(reports).toEqual([false, true, false])
+    stop()
+  })
+
   it('reports only changes in the combined flag and ignores the account left behind', () => {
     const scope = {}
     const reports: boolean[] = []

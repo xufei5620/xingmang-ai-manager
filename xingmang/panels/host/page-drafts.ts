@@ -67,6 +67,7 @@ function hasGroupDraft({ work, followUp, startDraft }: GroupChatKeeper): boolean
 export function pageDraftLabels(accountScope: object, askedOnPage = false): string[] {
   const labels: string[] = []
   if (mail.get(accountScope)?.replyWork.hasDraft() && !(askedOnPage && unsavedWorkOf(accountScope).mailDraft)) labels.push(describePage('mail'))
+  if (unsavedWorkOf(accountScope).automationDraft) labels.push(describePage('automations'))
   const group = groups.get(accountScope)
   if (group && hasGroupDraft(group)) labels.push(describePage('group-chat'))
   if (teamworks.get(accountScope)?.atRisk()) labels.push(teamworkCard.name)
