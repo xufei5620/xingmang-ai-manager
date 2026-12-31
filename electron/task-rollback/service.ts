@@ -250,6 +250,8 @@ interface CommandGroup {
   readonly earlierChanges: ReadonlySet<string>
   /** 这一组还没跑完就已经变回原样、不再列着的文件。后面再改到，还从这里算起。 */
   readonly settled: Map<string, FileStart>
+  /** 改文件工具曾遇到来源不明的修改。等客户选择时命令可能已经结束。 */
+  readonly awaitingChoice: Set<string>
 }
 
 interface RunningCommand {
@@ -574,6 +576,20 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     return settled.get(key) ?? { existed: before.files.has(key), copy: originals.copies.get(key) ?? null }
   }
 
+  /** 命令还没结束，扫描结果还没登记。写入前就要用这一组的起点，不能把中间稿当成原件。 */
+  function startBeforeTool(task: StoredTask, file: FolderFile, present: FileFingerprint | null): FileStart | undefined {
+    const group = runningGroup(task)
+    if (!group) return
+    // 移走的原件归移动那一项，新建同名文件不能再把它领走。
+    if (task.changes.some((item) => item.status !== 'rolled-back' && !item.supersededBy
+      && item.originalPath && fileKey(item.originalPath) === file.key && item.currentPath && fileKey(item.currentPath) !== file.key)) return
+    const start = startOf(group, file.key)
+    // scanFolder 跳过的位置，清单里没有不代表原先不存在。
+    if (!start.existed && (/(^|\/)(\.git|node_modules)\//.test(file.key) || /(^|\/)(\.ds_store|thumbs\.db)$/i.test(file.key))) return
+    if (present && !sameContent(start.copy?.fingerprint ?? null, present)) group.awaitingChoice.add(file.key)
+    return start
+  }
+
   function timestamp(): string {
     return now().toISOString()
   }
@@ -772,6 +788,8 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     }
     const relative = shownPath(change)
     await observe(folder, task, change)
+    // 真写成了才算处理过这一版。拒绝、批准后没写、只挪了位置，都还要保护原来的改动。
+    if (!change.uncertain) runningGroup(task)?.awaitingChoice.delete(fileKey(relative))
     await discardIfUnchanged(task, change, relative)
     return task.changes.includes(change)
   }
@@ -785,7 +803,8 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     const { copy } = change
     const group = runningGroup(task)
     // 还没跑完的命令可能再改一次这个文件，那时还要靠这一份原件。
-    if (group && (change.source === 'command-diff-scan' || group.earlierChanges.has(change.changeId))) {
+    if (group && (change.source === 'command-diff-scan' || group.earlierChanges.has(change.changeId)
+      || copy && startOf(group, fileKey(relative)).copy?.copyId === copy.copyId)) {
       group.settled.set(fileKey(relative), { existed: change.originalPath !== null, copy })
       if (copy) originalShelf.takeBack(task, copy)
       return
@@ -1258,7 +1277,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     const originalPath = item.operation === 'created' ? null : group.before.files.get(key)?.relative ?? item.relative
     const base = {
       changeId: randomUUID(), originalPath, before: null, copy: null, after: null, pending: null, ...by, source: 'command-diff-scan',
-      oversized: false, uncertain: false, supersededBy: null, status: 'active', updatedAt: timestamp(),
+      oversized: false, uncertain: group.awaitingChoice.has(key), supersededBy: null, status: 'active', updatedAt: timestamp(),
     } satisfies Partial<StoredChange>
     let after: FileFingerprint | null | undefined
     try {
@@ -1428,34 +1447,36 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         if (destination && destination.key !== file.key && await statFolderFile(destination.absolute)) {
           return { ok: false, reason: 'destination-exists', customerMessage: '目标位置已有同名文件。' }
         }
+        const present = stats ? await inspect(file) : null
+        if (stats && !present) throw new SourceChangedError()
         let change = task.changes.find((item) => item.operation === null && item.status !== 'rolled-back' && item.supersededBy === null && fileKey(shownPath(item)) === file.key)
         const isNew = change === undefined
+        const start = isNew ? startBeforeTool(task, file, present) : undefined
+        const needsBaseline = isNew && !start
         change ??= {
           changeId: randomUUID(),
-          originalPath: stats ? file.relative : null,
+          originalPath: (start?.existed ?? !!stats) ? file.relative : null,
           currentPath: file.relative,
-          before: null,
-          copy: null,
-          after: null,
+          before: start?.copy?.fingerprint ?? null,
+          copy: start?.copy ?? null,
+          after: present,
           pending: null,
           providerId: input.providerId,
           providerName: input.providerName,
           source: input.source ?? 'ai-native-tool',
           operation: null,
           oversized: false,
-          uncertain: false,
+          uncertain: !!start && !sameContent(start.copy?.fingerprint ?? null, present),
           supersededBy: null,
           status: 'active',
           updatedAt: timestamp(),
         }
-        const present = stats ? await inspect(file) : null
-        if (stats && !present) throw new SourceChangedError()
         const version = versionOf(present)
         const protectedOriginal = !destination && await hasOriginalCopy(task, change)
         const needsOriginal = !destination && change.originalPath !== null && !protectedOriginal
         const tooLarge = needsOriginal && (change.oversized || (present?.size ?? 0) > limits.maxSingleFileBytes)
         // 纯移动后内容变了，或原件已被清理。中途版本只能在客户明确同意后当作新的起点。
-        const needsNewBaseline = needsOriginal && !isNew && !tooLarge && !sameContent(present, change.before)
+        const needsNewBaseline = needsOriginal && !needsBaseline && !tooLarge && !sameContent(present, change.before)
         if (needsNewBaseline) {
           const currentVersion = `restart:${version}`
           if (input.customerAcceptedEdit !== currentVersion) {
@@ -1465,7 +1486,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
             }
           }
           attempt = { version, previous: structuredClone(change) }
-        } else if (!isNew && present && !change.pending && (change.uncertain || !sameContent(present, change.after))) {
+        } else if (!needsBaseline && present && !change.pending && (change.uncertain || !sameContent(present, change.after))) {
           if (destination) {
             // 移动本身不覆盖源文件内容。移动前发现的手改，核对新位置时也要认。
             change.uncertain = true
@@ -1487,14 +1508,14 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
           if (!sameContent(copy.fingerprint, present)) throw new SourceChangedError()
           change.copy = copy
         }
-        if (isNew || needsNewBaseline) {
+        if (needsBaseline || needsNewBaseline) {
           change.originalPath = present ? file.relative : null
           change.currentPath = file.relative
           change.before = copy?.fingerprint ?? present
           change.after = change.before
           change.copy = copy
-          if (isNew) task.changes = [...task.changes, change]
         }
+        if (isNew) task.changes = [...task.changes, change]
         change.pending = { destination: destination?.relative ?? null }
         change.providerId = input.providerId
         change.providerName = input.providerName
@@ -1555,7 +1576,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         // 等着的时候别的命令又留过一份，这一份可能已经收走了。
         const originals = recent && justKept.get(keyOf(task)) === recent ? recent.originals : await keepOriginals(task, folder, before, startedAt)
         justKept.delete(keyOf(task))
-        const group = runningGroup(task) ?? { before, originals, at: commandClock += 1, earlierChanges: new Set(task.changes.map(({ changeId }) => changeId)), settled: new Map() }
+        const group = runningGroup(task) ?? { before, originals, at: commandClock += 1, earlierChanges: new Set(task.changes.map(({ changeId }) => changeId)), settled: new Map(), awaitingChoice: new Set<string>() }
         commands.set(commandRunId, { task, before, originals, group, by: by ?? { providerId: task.providerId, providerName: task.providerName } })
       })
       return commandRunId
