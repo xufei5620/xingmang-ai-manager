@@ -6,7 +6,8 @@ const ts = require('typescript')
 const { readFragments } = require('./changelog-collect.cjs')
 
 const root = path.resolve(__dirname, '..')
-const siteWords = /历史账[号户]|历史站|老站|星芒账[号户]|(?<![\w.-])(?:sub2api|(?:invoice-api|api(?:-direct)?|docs-(?:sub|new))\.solov\.cc)(?![\w-]|\.[\w-])/gi
+const siteToken = /sub2api|(?:invoice-api|api(?:-direct)?|docs-(?:sub|new))\.solov\.cc/gi
+const siteWords = new RegExp(String.raw`历史账[号户]|历史站|老站|星芒账[号户]|(?<![\w.-])(?:${siteToken.source})(?![\w-]|\.[\w-])`, 'gi')
 const bundledWords = new RegExp(siteWords.source + '|旧站|api-account|solov-api|xingmang-manager-api|kfcffe6f62fdaa0ccf4', 'gi')
 const xm = '星芒账号'
 const history = '历史账号'
@@ -207,10 +208,21 @@ function sourceUses(file, text, words = siteWords) {
       for (const match of text.matchAll(words)) matches.set(offset + match.index, match[0])
     }
     scan(value, 0)
+    const boundaries = new Set([0])
     let offset = 0
     for (const part of parts) {
       scan(part, offset)
       offset += part.length
+      boundaries.add(offset)
+    }
+    // 域名本身也可能跨标签。只在片段边缘允许断词，片段内仍用原规则核对前一字和后两字。
+    for (const match of value.matchAll(siteToken)) {
+      const start = match.index
+      const end = start + match[0].length
+      if (matches.has(start) || (!boundaries.has(start) && !boundaries.has(end))) continue
+      const from = boundaries.has(start) ? start : start - 1
+      const to = boundaries.has(end) ? end : end + 2
+      if (value.slice(from, to).match(words)?.includes(match[0])) matches.set(start, match[0])
     }
     return matches.values()
   }
@@ -348,6 +360,22 @@ test('checks individual title segments as well as joined text without counting a
     }
     const twice = 'const title = <h1><span>' + host + '</span> 和 ' + host + '</h1>'
     assert.deepEqual(sourceUses('sample.tsx', twice).map((hit) => hit.key), [key, key])
+  }
+})
+
+test('checks split addresses on separate login title lines once per occurrence', () => {
+  const file = 'xingmang/panels/pages/login/LoginPage.tsx'
+  for (const word of ['api.solov.cc', 'docs-sub.solov.cc', 'docs-new.solov.cc', 'Sub2API']) {
+    const split = '<em>' + word.slice(0, 3) + '</em>' + word.slice(3)
+    const title = (gap) => '<h1><b>星芒 AI</b>\n' + gap + split + '</h1>'
+    const page = ['const body = <>', title('{null}'), title('<wbr />'), '</>'].join('\n')
+    const key = file + ' body ' + word.toLowerCase()
+    assert.deepEqual(sourceUses(file, page), [{ key, line: 2 }, { key, line: 4 }])
+    const repeated = 'const body = <h1><b>AI</b>' + split + '<b>AI</b>' + split + '</h1>'
+    assert.deepEqual(sourceUses(file, repeated).map((hit) => hit.key), [key, key])
+  }
+  for (const content of ['api.{label}solov.cc', '<em>my-api.</em>solov.cc', '<em>api.</em>solov.cc.example']) {
+    assert.deepEqual(sourceUses(file, 'const body = <h1>' + content + '</h1>'), [])
   }
 })
 
