@@ -59,6 +59,23 @@ export function editDraft(draft: ReadyDraft, pieces: ReadonlyArray<DraftPiece>):
   return restored ? { status: 'ready', pieces: original, chineseMeaning: draft.chineseMeaning } : { ...draft, pieces, editedFrom: original }
 }
 
+/** 剪贴板回话时可能已经换稿、改字或断开邮箱。只认当时交出去的那一版。 */
+export function confirmCopiedReply(work: ReplyWork, key: string, pieces: ReadonlyArray<DraftPiece>): ReplyWork {
+  const draft = work.drafts[key]
+  if (draft?.status !== 'ready' || !draft.editedFrom || draft.pieces !== pieces) return work
+  const copied: ReadyDraft = { status: 'ready', pieces, chineseMeaning: draft.chineseMeaning }
+  return { ...work, drafts: { ...work.drafts, [key]: copied } }
+}
+
+/** 提醒覆盖这封信的所有手改稿，尚在生成的另一份和下一句要求仍归原处。 */
+export function discardReplyEdits(work: ReplyWork): ReplyWork {
+  const drafts = { ...work.drafts }
+  for (const [key, draft] of Object.entries(drafts)) {
+    if (draft.status === 'ready' && draft.editedFrom) drafts[key] = editDraft(draft, draft.editedFrom)
+  }
+  return { ...work, drafts }
+}
+
 /** 只收这封信的存稿。要求里的重复空格和生成时一样只算一个。 */
 export function savedDraftsFor(mailId: string, drafts?: readonly MailReplyDraft[]): Readonly<Record<string, DraftState>> {
   const saved: Record<string, DraftState> = {}

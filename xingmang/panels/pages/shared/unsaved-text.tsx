@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useState, type ReactNode } from 'react'
+import { flushSync } from 'react-dom'
 import { Button } from '../../ui/controls'
 import { useDeliberateClick } from '../../ui/deliberate-click'
 import { OverlayRootContext } from '../../ui/Popover'
@@ -19,11 +20,12 @@ interface TrackedText {
   readonly saving: string
   readonly unconfirmed?: boolean
   readonly resume?: Resume
+  readonly discard?: () => void
 }
 
 interface UnsavedTextTracker {
   /** 已经提交的保存不会随离开撤销，不能再让客户选「不保存」。 */
-  track(unsaved: string, saving?: string, resume?: Resume, unconfirmed?: boolean): () => void
+  track(unsaved: string, options?: Partial<Omit<TrackedText, 'unsaved'>>): () => void
   /** 没有待处理的内容就直接走，否则等客户确认离开。先问的那次没有返回值。 */
   guard<T>(leave: () => T): T | undefined
 }
@@ -41,18 +43,18 @@ export function useLeaveGuard(): UnsavedTextTracker['guard'] {
 }
 
 /** 只给字写得多的几处用。邮箱授权码、充值码这类不能留的不要用它。 */
-export function useUnsavedText(label: string, dirty: boolean, saving: boolean | 'unconfirmed' = false, resume?: Resume): void {
-  useDraftWarnings(dirty && !saving ? label : '', saving ? label : '', resume, saving === 'unconfirmed')
+export function useUnsavedText(label: string, dirty: boolean, saving: boolean | 'unconfirmed' = false, resume?: Resume, discard?: () => void): void {
+  useDraftWarnings(dirty && !saving ? label : '', saving ? label : '', resume, saving === 'unconfirmed', discard)
 }
 
 /** 继续编辑后沿用原来的登记，避免打字途中暂时清空、自动保存或改了提示就把编辑框关掉。 */
-export function useUpdateEditor(label: string, dirty: boolean, saving: boolean | 'unconfirmed' = false): DraftEditor | null {
+export function useUpdateEditor(label: string, dirty: boolean, saving: boolean | 'unconfirmed' = false, discard?: () => void): DraftEditor | null {
   const [editing, setEditing] = useState<{ editor: DraftEditor; label: string } | null>(null)
   const activeLabel = editing?.label ?? label
   const resume = useCallback((editor: DraftEditor | null) => {
     setEditing(editor && { editor, label: activeLabel })
   }, [activeLabel])
-  useUnsavedText(activeLabel, dirty || !!editing, !editing && saving, resume)
+  useUnsavedText(activeLabel, dirty || !!editing, !editing && saving, resume, discard)
   return editing?.editor ?? null
 }
 
@@ -78,9 +80,9 @@ export function UpdateDraftDialog({ editor, label, children, footer }: {
 }
 
 /** 一次离开只问一次。两组都只传项目名称，不传客户输入的内容。 */
-export function useDraftWarnings(unsaved: string, saving: string, resume?: Resume, unconfirmed = false): void {
+export function useDraftWarnings(unsaved: string, saving: string, resume?: Resume, unconfirmed = false, discard?: () => void): void {
   const { track } = useContext(UnsavedTextContext)
-  useEffect(() => unsaved || saving ? track(unsaved, saving, resume, unconfirmed) : undefined, [unsaved, saving, track, resume, unconfirmed])
+  useEffect(() => unsaved || saving ? track(unsaved, { saving, resume, unconfirmed, discard }) : undefined, [unsaved, saving, track, resume, unconfirmed, discard])
 }
 
 function createTracker(ask: (asking: Asking | null) => void, setDirty: (dirty: boolean) => void): UnsavedTextTracker & { warning(asked?: string): string } {
@@ -99,8 +101,8 @@ function createTracker(ask: (asking: Asking | null) => void, setDirty: (dirty: b
       return (labels.size ? `${[...labels].join('、')}还没保存。` : '')
         + (saving.size ? `${[...saving].join('、')}还不能确认是否已保存。` : '')
     },
-    track(unsaved, saving = '', resume, unconfirmed) {
-      const entry = { unsaved, saving, resume, unconfirmed }
+    track(unsaved, options) {
+      const entry = { unsaved, saving: '', ...options }
       entries.add(entry)
       if (entries.size === 1) setDirty(true)
       return () => {
@@ -121,6 +123,8 @@ function createTracker(ask: (asking: Asking | null) => void, setDirty: (dirty: b
           ask(null)
           answered = true
           try {
+            // 重启请求会立即读取主进程的登记。先让页面撤回已放弃的草稿，避免再问一次。
+            if (entry.discard && !entry.saving && entries.has(entry)) flushSync(entry.discard)
             leave()
           } finally {
             answered = false

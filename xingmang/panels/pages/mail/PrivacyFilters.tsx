@@ -1,4 +1,4 @@
-import { useContext, useEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useRef, useState } from 'react'
 import type { MailFrequentSender, MailPrivacyCategory, MailSettings } from '../../../core/mail-contract'
 import { Button, IconButton, Switch } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
@@ -37,7 +37,8 @@ function KeywordFilter({ saved, onChange }: { saved: ReadonlyArray<string>; onCh
   const [submission, setSubmission] = useState<'saving' | 'settled' | 'failed'>()
   const word = text.trim()
   const saving = submission === 'saving' || submission === 'settled'
-  const editor = useUpdateEditor('邮件过滤关键词', !!word, saving)
+  const discard = useCallback(() => setText(''), [setText])
+  const editor = useUpdateEditor('邮件过滤关键词', !!word, saving, discard)
   const input = useRef<HTMLInputElement>(null)
 
   // 保存队列失败时也会正常返回。更新前只有确认已存的列表里有这个词，才能放下原稿。

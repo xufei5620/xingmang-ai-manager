@@ -152,13 +152,18 @@ function installFakeHost({ agreed = true, refusal = null, code = 'CREDENTIAL_REJ
   }
   const updateListeners = new Set()
   const snapshot = { currentVersion: '1.0.0', state: { status: 'ready', version: '1.0.1' }, installNote: null }
+  window.mailDraftAtInstall = []
   window.requireMailUpdate = (required) => {
     for (const listener of updateListeners) listener({ type: 'update-changed', snapshot: { ...snapshot, required } })
   }
   const updates = service({
     subscribe: (listener) => { updateListeners.add(listener); return () => updateListeners.delete(listener) },
     getState: async () => ok(snapshot),
-    install: async () => { window.updateInstalled = true; return ok(null) },
+    install: async () => {
+      window.mailDraftAtInstall.push(Boolean(window.mailDraftReports.at(-1)?.mailDraft))
+      window.updateInstalled = true
+      return ok(null)
+    },
   })
   window.mailDraftReports = []
   const closeWindow = service({
@@ -804,14 +809,17 @@ export default function register({ check, open, visit }) {
     assert.equal(await calls('draftReply'), 2)
   })
 
-  checkReader('mail reopens an edited custom draft while a different instruction is pending across pages', async (page, button, calls) => {
+  checkReader('mail discards edits to a custom draft while a different instruction is pending across pages', async (page, button, calls) => {
     await button(/订购 40 只茶杯/).click()
     const instruction = page.getByLabel('自定义回复要求')
     const editor = page.getByRole('textbox', { name: '回复草稿，可编辑' })
     await instruction.fill('周四联系')
     await button('生成草稿').click()
     await page.evaluate(() => window.finishDraft(true))
+    const original = await editor.textContent()
+    assert.match(original, /您好，来信收到/)
     await editor.fill('这是我改过的第一稿。')
+    assert.equal(await editor.textContent(), '这是我改过的第一稿。')
     await instruction.fill('周五联系')
     await button('生成草稿').click()
     await page.getByText('生成中', { exact: true }).waitFor()
@@ -823,17 +831,18 @@ export default function register({ check, open, visit }) {
     const first = button(/周四联系/)
     assert.equal(await first.count(), 1)
     await first.click()
-    assert.equal(await editor.textContent(), '这是我改过的第一稿。')
+    assert.equal(await editor.textContent(), original)
+    await expectMailDraftFlag(page, false)
     assert.equal(await instruction.inputValue(), '周五联系')
     assert.equal(await button('生成草稿').isDisabled(), true)
     await page.locator('.mail-instruction').evaluate((form) => form.requestSubmit())
     await page.evaluate(() => window.finishDraft(true))
     await page.locator('.mail-instruction input:enabled').waitFor()
-    assert.equal(await editor.textContent(), '这是我改过的第一稿。')
+    assert.equal(await editor.textContent(), original)
     await button('查看草稿').click()
     assert.match(await editor.textContent(), /来信收到/)
     await first.click()
-    assert.equal(await editor.textContent(), '这是我改过的第一稿。')
+    assert.equal(await editor.textContent(), original)
     assert.equal(await calls('draftReply'), 2)
   })
 
@@ -848,6 +857,7 @@ export default function register({ check, open, visit }) {
     assert.equal(await button('接受，延后交付').isDisabled(), true)
     await button('接受并报价').click()
     await page.getByLabel('填写价格').fill('58')
+    assert.equal(await page.getByLabel('填写价格').inputValue(), '58')
     await button(/周四联系/).click()
     await page.getByText(/您好，来信收到/).waitFor()
     await page.evaluate(() => window.finishDraft('lost'))
@@ -863,11 +873,129 @@ export default function register({ check, open, visit }) {
       return foot.scrollWidth <= foot.clientWidth && warning.getBoundingClientRect().bottom <= foot.getBoundingClientRect().bottom
     }), true)
     await button('接受并报价').click()
-    assert.equal(await page.getByLabel('填写价格').inputValue(), '58')
+    assert.equal(await page.getByLabel('填写价格').inputValue(), '')
+    await expectMailDraftFlag(page, false)
     const warning = await page.locator('.mail-reader-foot [role="alert"]').textContent()
     assert.match(warning, /婉拒.*可能已扣费/)
     assert.doesNotMatch(warning, /再次点击/)
     assert.equal(await calls('draftReply'), 1)
+  })
+
+  checkReader('mail clears discarded edits before restart and restores the still visible draft', async (page, button) => {
+    await button(/订购 40 只茶杯/).click()
+    await button('接受并报价').click()
+    await page.evaluate(() => window.finishDraft(true))
+    const editor = page.getByRole('textbox', { name: '回复草稿，可编辑' })
+    const original = await editor.textContent()
+    const price = page.getByLabel('填写价格')
+    await price.fill('58')
+    await editor.locator('span').last().click()
+    await page.keyboard.press('Control+End')
+    await page.keyboard.type('谢谢')
+    assert.match(await editor.textContent(), /谢谢$/)
+    assert.equal(await price.inputValue(), '58')
+    await expectMailDraftFlag(page, true)
+    await button('重启更新到 1.0.1').click()
+    await answerUnsaved(page, '邮件回复草稿', true)
+    await page.waitForFunction(() => window.updateInstalled)
+    assert.deepEqual(await page.evaluate(() => window.mailDraftAtInstall), [false])
+    assert.equal(await page.getByRole('dialog', { name: '有没保存的内容' }).count(), 0)
+    await expectMailDraftFlag(page, false)
+    assert.equal(await editor.textContent(), original)
+    assert.equal(await price.inputValue(), '')
+    await button(/申请将周六课程改到下午/).click()
+    await page.getByRole('region', { name: '周六亲子课时间调整' }).waitFor()
+  }, { updateReady: true })
+
+  checkReader('mail clears a discarded keyword before restarting without adding it', async (page, button, calls) => {
+    await button('汇报设置').click()
+    const keyword = page.getByLabel('添加关键词')
+    await keyword.fill('未添加的词')
+    await expectMailDraftFlag(page, true)
+    await button('重启更新到 1.0.1').click()
+    await answerUnsaved(page, '邮件过滤关键词', true)
+    await page.waitForFunction(() => window.updateInstalled)
+    assert.deepEqual(await page.evaluate(() => window.mailDraftAtInstall), [false])
+    assert.equal(await keyword.inputValue(), '')
+    assert.equal(await calls('updateSettings'), 0)
+  }, { updateReady: true })
+
+  checkReader('mail keeps edits after failed or late clipboard writes', async (page, button, calls) => {
+    await page.evaluate(() => {
+      window.savedReplies = { chen: [{ optionId: 'accept' }] }
+      Object.defineProperty(navigator, 'clipboard', { value: {
+        writeText: () => new Promise((resolve, reject) => { window.finishCopy = ok => ok ? resolve() : reject(new Error('busy')) }),
+      } })
+    })
+    await button(/订购 40 只茶杯/).click()
+    await button('接受并报价').click()
+    const price = page.getByLabel('填写价格')
+    await price.fill('58')
+    await page.getByLabel('填写日期').fill('周六')
+    await button('复制并打开邮箱').click()
+    await page.evaluate(() => window.finishCopy(false))
+    await page.getByText('复制失败，请手动选择文字复制').waitFor()
+    await expectMailDraftFlag(page, true)
+    assert.equal(await calls('openWebmail'), 0)
+    await button('复制并打开邮箱').click()
+    await price.fill('68')
+    await page.evaluate(() => window.finishCopy(true))
+    await page.getByText('已复制，并打开 QQ 邮箱').waitFor()
+    await expectMailDraftFlag(page, true)
+    await button('首页').first().click()
+    await answerUnsaved(page, '邮件回复草稿')
+    assert.equal(await price.inputValue(), '68')
+  })
+
+  async function copyMailQuote(page, button) {
+    await page.evaluate(() => {
+      window.savedReplies = { chen: [{ optionId: 'accept' }] }
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => { window.copiedReply = text } } })
+    })
+    await button(/订购 40 只茶杯/).click()
+    await button('接受并报价').click()
+    await page.getByLabel('填写价格').fill('58')
+    await page.getByLabel('填写日期').fill('周六')
+    const editor = page.getByRole('textbox', { name: '回复草稿，可编辑' })
+    await editor.locator('span').last().click()
+    await page.keyboard.press('Control+End')
+    await page.keyboard.type('谢谢')
+    await expectMailDraftFlag(page, true)
+    await button('复制并打开邮箱').click()
+    await page.getByText('已复制，并打开 QQ 邮箱').waitFor()
+    assert.match(await page.evaluate(() => window.copiedReply), /单价 58 元，预计 周六 前送达.*谢谢$/)
+    assert.deepEqual(await page.evaluate(() => window.mailPages), [{ providerId: 'qq', page: 'inbox' }])
+    return editor
+  }
+
+  checkReader('mail treats a copied reply with filled blanks as saved when marking it replied', async (page, button, calls) => {
+    await copyMailQuote(page, button)
+    await button('标为已回复').click()
+    assert.equal(await page.getByRole('dialog', { name: '有没保存的内容' }).count(), 0)
+    assert.equal(await calls('changeMail'), 1)
+    await expectMailDraftFlag(page, false)
+  })
+
+  checkReader('mail restores a copied reply when discarding later edits to its text and blanks', async (page, button, calls) => {
+    const editor = await copyMailQuote(page, button)
+    const copiedText = await editor.textContent()
+    await page.getByLabel('填写价格').fill('68')
+    await page.getByLabel('填写日期').fill('周日')
+    await editor.locator('span').last().click()
+    await page.keyboard.press('Control+End')
+    await page.keyboard.type('再联系')
+    assert.match(await editor.textContent(), /再联系$/)
+    await expectMailDraftFlag(page, true)
+    await button(/申请将周六课程改到下午/).click()
+    await answerUnsaved(page, '邮件回复草稿', true)
+    await page.getByRole('region', { name: '周六亲子课时间调整' }).waitFor()
+    await button(/订购 40 只茶杯/).click()
+    assert.equal(await editor.textContent(), copiedText)
+    assert.equal(await page.getByLabel('填写价格').inputValue(), '58')
+    assert.equal(await page.getByLabel('填写日期').inputValue(), '周六')
+    await expectMailDraftFlag(page, false)
+    assert.equal(await calls('draftReply'), 0)
+    assert.equal(await calls('openWebmail'), 1)
   })
 
   checkReader('mail shows a pending translation across pages and switches to the result without a second request', async (page, button, calls) => {

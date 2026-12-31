@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode, type RefObject } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode, type RefObject } from 'react'
 import type { MailBody, MailItem, MailRef, MailReplyDraft } from '../../../core/mail-contract'
 import { classNames } from '../../ui/class-names'
 import { Button, IconButton, Segmented } from '../../ui/controls'
@@ -8,7 +8,7 @@ import type { ToastMessage } from '../../ui/Toast'
 import { UpdateDraftDialog, useLeaveGuard, type DraftEditor } from '../shared/unsaved-text'
 import { useUnsavedMail } from './unsaved-mail'
 import { avatarColor, avatarLetter, describeDay, draftKey, formatReceivedAt } from './mail-view'
-import { editDraft, readDraft, readyDraft, requestedDraft, savedDraftsFor, type DraftPiece, type DraftState, type ReplyWorkStore } from './reply-work'
+import { confirmCopiedReply, discardReplyEdits, editDraft, readDraft, readyDraft, requestedDraft, savedDraftsFor, type DraftPiece, type DraftState, type ReplyWorkStore } from './reply-work'
 import type { MailActions, MailMarkReceipt } from './types'
 
 type DraftSource = MailReplyDraft['source']
@@ -156,7 +156,13 @@ function ReplyArea({ mail, mailboxLabel, mailRef, replyDrafts, actions, replyWor
     const draft = reply.drafts[key]
     return draft.status === 'ready' && draft.editedFrom !== undefined
   })
-  const editor = useUnsavedMail('邮件回复草稿', edited.length > 0)
+  const [revision, setRevision] = useState(0)
+  const discard = useCallback(() => {
+    replyWork.change(mailId, discardReplyEdits)
+    // 重启被取消时读信栏仍在。重新挂载编辑框，让浏览器里的字和填空也回到原稿。
+    setRevision(value => value + 1)
+  }, [mailId, replyWork])
+  const editor = useUnsavedMail('邮件回复草稿', edited.length > 0, discard)
   const saved = useMemo(() => savedDraftsFor(mailId, replyDrafts), [mailId, replyDrafts])
   const input = useRef<HTMLInputElement>(null)
   const text = useRef<HTMLDivElement>(null)
@@ -210,11 +216,14 @@ function ReplyArea({ mail, mailboxLabel, mailRef, replyDrafts, actions, replyWor
     }
   }
 
-  async function copy(pieces: ReadonlyArray<DraftPiece>) {
+  async function copy(key: string, pieces: ReadonlyArray<DraftPiece>) {
     const failure = await copyDraft(pieces, text.current, actions.copy)
     if (failure) {
       notify({ text: failure })
       return
+    }
+    if (replyWork.get(mailId).drafts[key] === current) {
+      replyWork.change(mailId, work => confirmCopiedReply(work, key, pieces))
     }
     actions.openWebmail(mail.providerId, 'inbox')
     notify({ text: `已复制，并打开${/^[A-Za-z0-9]/.test(mailboxLabel) ? ' ' : ''}${mailboxLabel}` })
@@ -253,8 +262,8 @@ function ReplyArea({ mail, mailboxLabel, mailRef, replyDrafts, actions, replyWor
       )}
       {current?.status === 'ready' && chosen !== null && (
         <>
-          <div className="mail-draft"><DraftText key={chosen} pieces={current.pieces} textRef={text} onEdit={(pieces) => keepDraft(chosen, editDraft(current, pieces))} />{current.chineseMeaning && <small>{current.chineseMeaning}</small>}</div>
-          <div className="mail-reader-buttons"><Button variant="primary" onClick={() => void copy(current.pieces)}><Icon name="copy" size={16} />复制并打开邮箱</Button></div>
+          <div className="mail-draft"><DraftText key={`${revision}:${chosen}`} pieces={current.pieces} textRef={text} onEdit={(pieces) => keepDraft(chosen, editDraft(current, pieces))} />{current.chineseMeaning && <small>{current.chineseMeaning}</small>}</div>
+          <div className="mail-reader-buttons"><Button variant="primary" onClick={() => void copy(chosen, current.pieces)}><Icon name="copy" size={16} />复制并打开邮箱</Button></div>
         </>
       )}
     </div>

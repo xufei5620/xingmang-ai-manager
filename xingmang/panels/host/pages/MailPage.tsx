@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { MailDomainService } from '../../../core/mail-contract'
 import { MailApp, settleMailView } from '../../pages/mail/MailApp'
 import { describeDisclosure } from '../../pages/mail/mail-view'
@@ -57,7 +57,8 @@ function MailHostPage({ domains, accountScope, signedIn, back, showToast, naviga
   const work = unsavedWorkOf(accountScope)
   useLayoutEffect(() => dirty ? work.trackMailDraft() : undefined, [dirty, work])
   // 过滤表单在续期时已卸载。这里仍能编辑原稿，但不能拿过期的邮箱设置提交。
-  const editor = useUpdateEditor('邮件过滤关键词', !state && dirty)
+  const discard = useCallback(() => setText(''), [])
+  const editor = useUpdateEditor('邮件过滤关键词', !state && dirty, false, discard)
   if (editor) return (
     <UpdateDraftDialog editor={editor} label="邮件过滤关键词">
       <div className="mail-keyword-input">

@@ -10,8 +10,8 @@ interface MailDrafts {
 
 export const MailDraftContext = createContext<MailDrafts | null>(null)
 
-export function useUnsavedMail(label: string, dirty: boolean, saving = false): DraftEditor | null {
-  const editor = useUpdateEditor(label, dirty, saving)
+export function useUnsavedMail(label: string, dirty: boolean, discard: () => void): DraftEditor | null {
+  const editor = useUpdateEditor(label, dirty, false, discard)
   const track = useContext(MailDraftContext)?.track
   useLayoutEffect(() => dirty ? track?.() : undefined, [dirty, track])
   return editor
