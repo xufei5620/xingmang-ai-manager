@@ -363,6 +363,49 @@ describe('main window reveal', () => {
     lifecycle.dispose()
   })
 
+  it.each(['cancel', 'hide'] as const)('keeps a pending question on screen across repeated reveals before %s', async (choice) => {
+    const { displays, main, events, browser } = spanningWindow('win32', -1300, 2100)
+    displays[0] = { id: 1, workArea: { x: 0, y: 0, width: 2560, height: 1400 } }
+    const original = { x: -1300, y: 155, width: 2100, height: 1200 }
+    main.window.setBounds(original)
+    let answer!: (value: 'cancel' | 'hide') => void
+    const question = new Promise<'cancel' | 'hide'>((resolve) => { answer = resolve })
+    const prompt = vi.fn(() => question)
+    const lifecycle = createWindowLifecycle({
+      readPreference: () => 'ask', trayAvailable: () => true,
+      requestCloseDecision: prompt, show: () => revealMainWindow(browser),
+      hide: () => { events.emit('hide') }, quit: vi.fn(), onError: vi.fn(),
+      prepareToQuit: async () => {}, flushWindowState: async () => {},
+    })
+    lifecycle.attach(events, new EventEmitter())
+    try {
+      events.emit('close', { preventDefault: vi.fn() })
+      const result = lifecycle.requestClose()
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(prompt).toHaveBeenCalledOnce()
+      const visible = { ...original, x: 0 }
+      expect(main.bounds()).toEqual(visible)
+      // 托盘和再次启动都能唤出已显示的窗口。这时左屏下沿太高，放不下询问框的两个按钮。
+      for (let i = 0; i < 3; i += 1) {
+        revealMainWindow(browser)
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        expect(main.bounds()).toEqual(visible)
+        expect(preferredWindowBounds(browser, main.bounds())).toEqual(original)
+      }
+      answer(choice)
+      expect(await result).toBe(choice === 'cancel' ? 'cancelled' : 'hidden')
+      if (choice === 'hide') {
+        expect(main.bounds()).toEqual(visible)
+        events.emit('show')
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(main.bounds()).toEqual(original)
+      expect(prompt).toHaveBeenCalledOnce()
+    } finally {
+      lifecycle.dispose()
+    }
+  })
+
   it.each(['move', 'unplug'])('rechecks the last placement after a %s while the close decision is pending', async (change) => {
     const { bounds, displays, main, events, browser } = spanningWindow('win32')
     events.emit('close')
