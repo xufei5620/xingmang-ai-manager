@@ -1,5 +1,22 @@
 import assert from 'node:assert/strict'
 
+async function assertPaintedArrowTip(page, left, y) {
+  // 滤镜能让箭头完全透明，命中区域和样式里的背景色却不变。沿中线取两端各 3 个像素。
+  // 箭头向卡片内也伸了约 10px，对照色取内侧 12–14px 的空白，避开箭头和文字。
+  const clip = { x: Math.round(left) - 7, y: Math.floor(y), width: 22, height: 1 }
+  const png = await page.screenshot({ clip, scale: 'css' })
+  const { tip, card } = await page.evaluate(async (bytes) => {
+    const image = await createImageBitmap(new Blob([new Uint8Array(bytes)], { type: 'image/png' }))
+    const canvas = Object.assign(document.createElement('canvas'), { width: image.width, height: image.height })
+    const context = canvas.getContext('2d')
+    context.drawImage(image, 0, 0)
+    image.close()
+    const sample = (x) => [...context.getImageData(x, 0, 3, 1).data]
+    return { tip: sample(0), card: sample(canvas.width - 3) }
+  }, [...png])
+  assert.deepEqual(tip, card, 'the painted arrow tip must match the notice background')
+}
+
 export default function register({ check, open }) {
   let tracking = false
   // 预览页只画状态。这里接上正式的待发控制器，记录交给主程序的每一步。
@@ -306,6 +323,7 @@ export default function register({ check, open }) {
       assert.ok(Math.abs(tip.y - (icon.y + icon.height / 2)) <= 1.5, 'the arrow must point at the middle of the icon')
       assert.ok(Math.abs(tip.y - (row.y + row.height / 2)) <= 1.5, 'the arrow must point at the middle of the row')
       assert.ok(box.y + box.height - tip.y - 7 >= 18, 'the arrow must stay on the straight part of the edge')
+      await assertPaintedArrowTip(page, box.x, tip.y)
       assert.equal(await notice.evaluate((element) => element.contains(document.activeElement)), false)
       await page.keyboard.press('Control+k')
       await page.getByRole('dialog').waitFor()
