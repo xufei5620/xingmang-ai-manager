@@ -109,6 +109,7 @@ export function presentServices({ maintenance, checkedAt }: DiagnosticsServiceSt
 // 检测和客服在帮助页内打开，其他按钮都要有一个可以导航的页面。
 const targetPages: Readonly<Record<Exclude<HelpTarget, 'diagnosis' | 'support'>, SidebarPageId>> = {
   canvas: 'canvas',
+  apps: 'apps',
   agents: 'agents',
   'network-settings': 'settings',
   updates: 'updates',

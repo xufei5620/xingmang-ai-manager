@@ -311,6 +311,8 @@ export function buildCodexLaunchPrefixArgs(options: CodexLaunchPrefixArgsOptions
     ['otel.metrics_exporter', '"none"'],
     ['features.daemon_auto_start', 'false'],
     ['features.goals', 'false'],
+    // A conversation here starts only from what the signed-in account puts in it.
+    ['features.memories', 'false'],
     ['sandbox_workspace_write.network_access', 'false'],
     ['sandbox_workspace_write.writable_roots', '[]'],
   ]

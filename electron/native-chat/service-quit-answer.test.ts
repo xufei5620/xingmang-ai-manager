@@ -1,6 +1,7 @@
-import { existsSync, linkSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, linkSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createClaudeTranscriptParser } from './history/claude'
 import { readCodexTurn } from './history/codex'
 import { createDeepSeekTranscriptParser } from './history/deepseek'
@@ -11,6 +12,7 @@ import type { ServiceProviderId } from './service-model'
 import type { NativeChatHistory } from './service-rooms'
 import { take } from './service-scope'
 import { account, cleanUpServices, fixture } from './service.test-support'
+import { mapErrorToNativeChatError } from './types'
 
 afterEach(cleanUpServices)
 
@@ -57,11 +59,11 @@ function history(messages: readonly HistoryMessageRecord[]): NativeChatHistory {
   }
 }
 
-async function quitWhileWriting(provider: ServiceProviderId, quit = true) {
+async function writeHalf(provider: ServiceProviderId, messages: readonly HistoryMessageRecord[] = []) {
   const f = fixture({ defaultScript: {
     turnId: 'native-turn', deltas: [first, visible.slice(first.length)],
     requireApproval: { approvalId: 'ask', toolName: 'bash', summary: '查看状态', arguments: {}, allowedDecisions: ['deny'] },
-  } }, { now: () => at })
+  } }, { now: () => at, history: history(messages) })
   const conversationId = await f.create(provider)
   const displayed = new Promise<string>(resolve => {
     let text = ''
@@ -78,12 +80,16 @@ async function quitWhileWriting(provider: ServiceProviderId, quit = true) {
   if (!sent.accepted) throw new Error('Expected acceptance')
   expect(await displayed).toBe(visible)
   expect(f.chat.getUnfinishedHomeTurn()).toEqual({ conversationId, turnId: sent.turnId })
-  if (quit) f.chat.holdNewTurns('released')
-  else take(await f.chat.stopTurn({ conversationId, turnId: sent.turnId }))
-  await f.chat.quiesce()
-  await f.chat.dispose()
   const file = path.join(f.root, 'native-chat', 'v1', account.siteId, 'user-' + account.userId, 'quit-answers', conversationId + '.json')
-  return { f, conversationId, file }
+  return { f, conversationId, turnId: sent.turnId, file }
+}
+
+async function quitWhileWriting(provider: ServiceProviderId) {
+  const half = await writeHalf(provider)
+  half.f.chat.holdNewTurns('released')
+  await half.f.chat.quiesce()
+  await half.f.chat.dispose()
+  return half
 }
 
 async function directExport(f: ReturnType<typeof fixture>, conversationId: string, messages: readonly HistoryMessageRecord[]) {
@@ -308,8 +314,87 @@ describe('local recovery of unfinished home answers', () => {
     expect(f.beginTurn).toHaveBeenCalledOnce()
   })
 
-  it('does not start retaining manually stopped conversations', async () => {
-    const { file } = await quitWhileWriting('dsh', false)
+  it('keeps a manually stopped answer for the next time the app opens', async () => {
+    const { f, conversationId, turnId } = await writeHalf('codex')
+    take(await f.chat.stopTurn({ conversationId, turnId }))
+    await f.idle()
+    await f.chat.dispose()
+    const app = f.build({ store: createNativeChatIndexStore(f.root), history: history(transcript('codex', '')) })
+    const detail = take(await app.getConversation({ conversationId }))
+    expect(detail.messages).toMatchObject([
+      { role: 'user', content: prompt }, { role: 'assistant', content: visible, status: 'stopped', stopReason: 'user-stopped', requestSent: true },
+    ])
+    expect(f.beginTurn).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['another account signs in', { ...account, userId: 315, sessionRevision: 7 }], ['the account signs out', null],
+  ])('shows the answer again to the same account only after %s', async (_, next) => {
+    const { f, conversationId } = await writeHalf('codex', transcript('codex', ''))
+    await f.switchTo(next)
+    expect((await f.chat.getConversation({ conversationId })).ok).toBe(false)
+    if (next) expect(await f.store.quitAnswers?.read(next, conversationId)).toEqual([])
+    await f.switchTo({ ...account, sessionRevision: 8 })
+    const { messages, activeTurnId } = await f.read(conversationId)
+    expect(messages.map(m => m.content)).toEqual([prompt, visible])
+    expect(messages[1]).toMatchObject({ status: 'stopped', stopReason: 'user-stopped' })
+    expect(activeTurnId).toBeNull()
+    expect(f.beginTurn).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['a lost connection', mapErrorToNativeChatError({ code: 'NETWORK_ERROR' }), { responseStreamDisconnected: { httpStatusCode: null } }],
+    ['a refusal by the site', mapErrorToNativeChatError({ statusCode: 402, code: 'insufficient_user_quota' }), 'usageLimitExceeded'],
+  ])('keeps what was already shown when the answer fails halfway because of %s', async (_, error, codexErrorInfo) => {
+    const f = fixture({ defaultScript: {
+      turnId: 'native-turn', deltas: [visible], emitTurnFailed: error,
+    } }, { now: () => at })
+    const conversationId = await f.create('codex')
+    take(await f.chat.sendMessage({ ...f.input(conversationId), text: prompt }))
+    await f.idle()
+    await f.chat.dispose()
+    const failed = readCodexTurn({
+      id: 'native-turn', status: 'failed', startedAt: Math.floor(Date.parse(at) / 1000), error: { message: 'failed', codexErrorInfo },
+      items: [{ type: 'userMessage', id: 'u', content: [{ type: 'text', text: prompt }] }],
+    }, scope).messages
+    const app = f.build({ store: createNativeChatIndexStore(f.root), history: history(failed) })
+    const { messages } = take(await app.getConversation({ conversationId }))
+    expect(messages.map(m => m.content)).toEqual([prompt, visible])
+    expect(messages[1]).toMatchObject({ role: 'assistant', status: 'failed', failure: { code: expect.any(String) }, requestSent: true, hasProgress: true })
+  })
+
+  it('has a recent copy when nothing could be said before the end, and drops it once the answer is complete', async () => {
+    const { f, conversationId, file } = await writeHalf('codex')
+    await vi.waitFor(() => expect(existsSync(file)).toBe(true), { timeout: 15_000, interval: 50 })
+    const disk = mkdtempSync(path.join(os.tmpdir(), 'xm-chat-cut-'))
+    try {
+      cpSync(f.root, disk, { recursive: true })
+      const app = f.build({ store: createNativeChatIndexStore(disk), history: history(transcript('codex', '')) })
+      const { messages, activeTurnId } = take(await app.getConversation({ conversationId }))
+      expect(messages.map(m => m.content)).toEqual([prompt, visible])
+      expect(messages[1]).toMatchObject({ status: 'stopped', stopReason: 'app-restarted', requestSent: true })
+      expect(activeTurnId).toBeNull()
+      await app.dispose()
+    } finally {
+      rmSync(disk, { recursive: true, force: true })
+    }
+    const { pendingRequest } = await f.read(conversationId)
+    take(await f.chat.respondInteractiveRequest({ kind: 'permission', conversationId, requestId: pendingRequest!.requestId, decision: 'deny' }))
+    await f.idle()
+    expect(existsSync(file)).toBe(false)
+    expect(f.beginTurn).toHaveBeenCalledOnce()
+  })
+
+  it('drops only the finished answer and keeps the earlier one', async () => {
+    const { f, conversationId, turnId, file } = await quitWhileWriting('claude')
+    const { quitAnswers } = f.store
+    const [kept] = await quitAnswers!.read(account, conversationId)
+    await quitAnswers!.save(account, conversationId, { ...kept, turnId: 'next-turn', stopReason: null })
+    await quitAnswers!.forget(account, conversationId, 'unknown')
+    expect(await quitAnswers!.read(account, conversationId)).toMatchObject([{ turnId, stopReason: 'user-stopped' }, { turnId: 'next-turn', stopReason: null }])
+    await quitAnswers!.forget(account, conversationId, 'next-turn')
+    expect((await quitAnswers!.read(account, conversationId)).map(answer => answer.turnId)).toEqual([turnId])
+    await quitAnswers!.forget(account, conversationId, turnId)
     expect(existsSync(file)).toBe(false)
   })
 })

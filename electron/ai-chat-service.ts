@@ -130,6 +130,21 @@ export interface AiChatServiceClock {
   clearTimeout(handle: unknown): void
 }
 
+/** 一次性请求里 Claude 平时写的长度上限，见 defaultOnceParameters。 */
+export const usualClaudeAnswerTokens = 16_000
+
+/**
+ * 客户自己设过的照旧带上，没设的：
+ * - Claude 从 Opus 4.7、Sonnet 5 起不收 temperature，GPT 从 5 起也只收默认值，写了整次请求会被拒（HTTP 400）。
+ * - 不写长度上限时，账号站替 Claude 填 8,192，思考也算在里面。写到一半被截断的回答不能用，钱却已经花了。
+ *   3 系列本身就只能写这么多。别家按自己的上限来，写了反而可能截短。
+ */
+function defaultOnceParameters(model: string): AiChatParameters {
+  const name = model.trim()
+  if (/^claude-(?!3)/i.test(name)) return { maxTokens: usualClaudeAnswerTokens }
+  return /^(?:claude|gpt|chatgpt|o\d)/i.test(name) ? {} : { temperature: 0 }
+}
+
 export interface CompleteAiChatOnceInput {
   expectedUserId?: number
   group: string
@@ -1062,7 +1077,7 @@ export function createAiChatService(options: AiChatServiceOptions): AiChatServic
       model: input.model,
       messages: input.messages,
       stream: true,
-      parameters: { temperature: 0, ...(input.parameters ?? {}) },
+      parameters: { ...defaultOnceParameters(input.model), ...(input.parameters ?? {}) },
     })
     // 停止和总超时从这一刻起算：准备 Key 可能要等账号服务好几秒，这段时间里点了
     // 停止，必须在付费请求发出去之前生效。

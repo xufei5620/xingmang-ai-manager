@@ -10,9 +10,11 @@ import {
   writeAtomicSafeUtf8File,
 } from './safe-local-data'
 
-const FILE_LABEL = '画布提示词预设'
+export const canvasPromptPresetLabel = '画布提示词预设'
+const FILE_LABEL = canvasPromptPresetLabel
 const STORE_VERSION = 1
-const MAXIMUM_BYTES = 2 * 1024 * 1024
+export const maximumCanvasPromptPresetBytes = 2 * 1024 * 1024
+const MAXIMUM_BYTES = maximumCanvasPromptPresetBytes
 const MAXIMUM_ITEMS = 500
 const CONTROL_CHARACTERS = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/
 
@@ -99,7 +101,12 @@ function parsePreset(value: unknown): CanvasPromptPreset {
   return { id: value.id, ...input, tags: input.tags ?? [], createdAt: value.createdAt, updatedAt: value.updatedAt, provenance: 'user-created' }
 }
 
-function parseState(content: string, userId: number): PresetState {
+/** 每个账号一份。只读的地方也从这里取位置，别另写一遍。 */
+export function canvasPromptPresetFile(rootDirectory: string, userId: number): string {
+  return path.join(rootDirectory, `user-${userId}`, 'prompt-presets.json')
+}
+
+export function parseCanvasPromptPresets(content: string, userId: number): PresetState {
   const value = JSON.parse(content) as unknown
   if (!isRecord(value) || !exactFields(value, ['version', 'userId', 'items']) || value.version !== STORE_VERSION || value.userId !== userId) {
     throw new Error('提示词预设版本或账号不匹配')
@@ -173,13 +180,13 @@ export class CanvasPromptPresetStore {
   }
 
   private userDirectory(userId: number): string { return path.join(this.rootDirectory, `user-${userId}`) }
-  private filePath(userId: number): string { return path.join(this.userDirectory(userId), 'prompt-presets.json') }
+  private filePath(userId: number): string { return canvasPromptPresetFile(this.rootDirectory, userId) }
 
   private async readState(userId: number): Promise<PresetState> {
     const filePath = this.filePath(userId)
     try {
       const content = await readSafeUtf8File(filePath, FILE_LABEL, MAXIMUM_BYTES)
-      return content === null ? { version: STORE_VERSION, userId, items: [] } : parseState(content, userId)
+      return content === null ? { version: STORE_VERSION, userId, items: [] } : parseCanvasPromptPresets(content, userId)
     } catch {
       await this.backupCorrupt(filePath)
       return { version: STORE_VERSION, userId, items: [] }

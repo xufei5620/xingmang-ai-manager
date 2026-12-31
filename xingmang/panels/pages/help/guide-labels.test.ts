@@ -2,7 +2,9 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { describeProblem } from '../canvas/OutputTile'
-import { helpArticles } from './help-content'
+import type { AccountKind } from '../../../core/account-contract'
+import { helpArticles, helpStepsForAccount } from './help-content'
+import type { HelpStep } from './types'
 
 // 引号里的字是客户需要在界面上找的。按步骤对照实际入口，避免拿另一个页面的同名按钮作证。
 const navigation = '../app/navigation.ts'
@@ -84,6 +86,17 @@ const guides: Record<string, Record<string, string[]>> = {
 
 // 查一件事怎么办的短文章。按钮名照样逐个核对，不要求每一篇都讲扣费和文件。
 const references: Record<string, Record<string, string[]>> = {
+  'after-upgrade': {
+    [navigation]: ['应用中心'],
+    [apps]: ['无限画布'],
+    'app-center/AppCenterPage.tsx': ['我的作品'],
+    'app-center/WorkHistory.tsx': ['以前的内容', '对话', '图片和视频', '画布', '剪辑', '常用的话', '画布提示词', '复制文字', '接着聊'],
+    'canvas/LibraryPages.tsx': ['全部画布', '旧版画布', '导入'],
+  },
+  'native-app': {
+    [navigation]: ['历史对话', 'AI 智能体'],
+    '../app/settings.ts': ['对话偏好'],
+  },
   attach: {
     'home/Composer.tsx': ['添加内容', '开始'],
     'conversation/ConversationComposer.tsx': ['发送'],
@@ -137,7 +150,9 @@ const references: Record<string, Record<string, string[]>> = {
   },
   'uninstall-app': {
     '../../../build/installer.nsh': ['同时清除登录记录'],
-    '../app/settings.ts': ['账号资料'],
+    '../app/settings.ts': ['账号资料', '版本更新'],
+    'settings/UpdatePage.tsx': ['移除星芒写入的设置'],
+    'mail/MailColumn.tsx': ['汇报设置'],
     'account/AccountPage.tsx': ['记住密码', '清除'],
   },
   'edit-image': {
@@ -158,15 +173,100 @@ const references: Record<string, Record<string, string[]>> = {
   },
 }
 
-function expectLabels(id: string, sources: Record<string, string[]>) {
-  const article = guide(id)
-  const labels = article.steps.flatMap(({ text }) => Array.from(text.matchAll(/“([^”]+)”/g), (match) => match[1]))
-  expect([...new Set(labels)].sort()).toEqual(Object.values(sources).flat().sort())
-  for (const { action } of article.steps) {
+// 出了问题照着做的短文章：每一步带去处按钮，按钮名不一定在正文里再写一遍。引号里的字一样要在界面上找得到。
+const fixes: Record<string, Record<string, string[]>> = {
+  'tool-install': {
+    [navigation]: ['AI 智能体'],
+    '../app/settings.ts': ['网络设置'],
+    'settings/NetworkPage.tsx': ['下载源', '自动', '国内'],
+    'diagnosis/DiagnosisPage.tsx': ['检测修复'],
+  },
+  antivirus: {
+    [navigation]: ['AI 智能体'],
+    'agents/AgentsPage.tsx': ['安装'],
+    '../host/pages/agents-view.ts': ['重试'],
+  },
+  'tool-crash': {
+    [navigation]: ['AI 智能体'],
+    'agents/AgentDialog.tsx': ['重新安装'],
+  },
+  update: {
+    '../app/settings.ts': ['版本更新'],
+    'settings/UpdatePage.tsx': ['检查更新', '重启更新'],
+    '../../../electron/quit-blocking-tasks.ts': ['等待完成'],
+    '../../../electron/main.ts': ['继续安装'],
+  },
+  payment: {
+    '../app/AccountMenu.tsx': ['订单发票'],
+    'settings/orders/orders-view.ts': ['待支付'],
+  },
+  usage: {
+    '../app/AccountMenu.tsx': ['用量明细'],
+    'settings/usage/UsagePage.tsx': ['使用记录'],
+  },
+  'api-key': {
+    [navigation]: ['AI 智能体'],
+    'diagnosis/DiagnosisPage.tsx': ['检测修复'],
+    'agents/AgentDialog.tsx': ['账号来源', '在终端中打开'],
+  },
+  slow: {
+    '../app/settings.ts': ['网络设置'],
+    'settings/NetworkPage.tsx': ['线路'],
+  },
+  'context-full': {
+    'conversation/stop-notice.ts': ['新建对话'],
+  },
+  'image-failed': {
+    'canvas/generation-options.ts': ['未扣费', '可能已扣费，以用量明细为准'],
+    'canvas/OutputTile.tsx': ['结果待核对', '查询结果', '图片没有存下来', '重新保存', '改描述', '重试'],
+    'canvas/GenerationPages.tsx': ['生成图片'],
+    'canvas/GenerationControls.tsx': ['生成'],
+    'canvas/UnresolvedDialog.tsx': ['先不生成'],
+  },
+  'image-location': {
+    [navigation]: ['应用中心'],
+    [apps]: ['无限画布'],
+    'canvas/CanvasColumn.tsx': ['我的素材'],
+    'canvas/LibraryPages.tsx': ['下载'],
+  },
+  offline: {
+    '../app/settings.ts': ['网络设置'],
+    'diagnosis/DiagnosisPage.tsx': ['检测修复', '开始检测', '重新检测'],
+    'settings/NetworkPage.tsx': ['线路', '自动'],
+  },
+  proxy: {
+    'diagnosis/DiagnosisPage.tsx': ['检测修复'],
+  },
+}
+
+/** 只有登录的是哪种账号才写的步骤。`text` 是那几步引号里的字。 */
+const accountSteps: ReadonlyArray<readonly [id: string, kind: AccountKind, sources: Record<string, string[]>]> = [
+  ['subscription', 'xingmang', {
+    '../app/settings.ts': ['订阅套餐'],
+    'settings/subscription/subscription-view.ts': ['优先使用订阅', '优先使用余额', '仅使用订阅', '仅使用余额'],
+    'settings/subscription/SubscriptionPage.tsx': ['扣费顺序'],
+  }],
+  ['sign-in-expired', 'xingmang', {
+    '../app/ReloginDialog.tsx': ['登录已过期', '登录'],
+    '../app/AccountMenu.tsx': ['退出登录'],
+    'login/LoginPage.tsx': ['使用备用码'],
+  }],
+  ['password', 'xingmang', { 'login/LoginPage.tsx': ['忘记密码？', '发送邮件', '保存并登录'] }],
+]
+
+function labelsIn(steps: readonly HelpStep[]) {
+  return [...new Set(steps.flatMap(({ text }) => Array.from(text.matchAll(/“([^”]+)”/g), (match) => match[1])))]
+}
+
+function expectLabels(id: string, sources: Record<string, string[]>, { steps = guide(id).steps, namesActions = true } = {}) {
+  const labels = labelsIn(steps)
+  expect([...labels].sort()).toEqual(Object.values(sources).flat().sort())
+  for (const { action } of namesActions ? steps : []) {
     if (action) expect(labels).toContain(action.label)
   }
   for (const [file, names] of Object.entries(sources)) {
-    const source = readFileSync(resolve(import.meta.dirname, '..', file), 'utf8')
+    // 按钮上的字有时单独占一行。
+    const source = readFileSync(resolve(import.meta.dirname, '..', file), 'utf8').replace(/>\s+/g, '>').replace(/\s+</g, '<')
     for (const name of names) {
       const literals = [`'${name}'`, `"${name}"`, `>${name}<`]
       expect(literals.some((literal) => source.includes(literal)), `${file}: ${name}`).toBe(true)
@@ -228,6 +328,11 @@ describe('short help articles', () => {
     expect(advice).toMatch(/“在星芒里用”.*首页对话.*当前登录.*余额或订阅/)
     expect(advice).toMatch(/“打开原版”.*“在终端中打开”.*“官方账号”.*工具里登录.*服务商.*不扣星芒余额/)
     expect(advice).toMatch(/Mac.*Codex.*⌘Q.*“打开原版”/)
+  })
+
+  it('tells an upgrading customer where old content is and that it belongs to one account', () => {
+    expect(text('after-upgrade')).toMatch(/仍在这台电脑上.*“以前的内容”.*不会自动发送.*另存一份.*不会改动.*每个账号只能看到自己的/)
+    expect(text('native-app')).toMatch(/不会出现在星芒里.*回到那个工具.*\/resume.*当前文件夹/)
   })
 
   it('limits the latest version preference to installation and updates', () => {
@@ -320,6 +425,30 @@ describe('help guides', () => {
   for (const [id, sources] of Object.entries(references)) {
     it(`matches the control names in ${id} to the corresponding UI`, () => expectLabels(id, sources))
   }
+
+  for (const [id, sources] of Object.entries(fixes)) {
+    it(`matches the control names in ${id} to the corresponding UI`, () => expectLabels(id, sources, { namesActions: false }))
+  }
+
+  for (const [id, kind, sources] of accountSteps) {
+    it(`matches the control names in ${id} for a ${kind} account to the corresponding UI`, () => {
+      expectLabels(id, sources, { steps: helpStepsForAccount(guide(id), kind), namesActions: false })
+    })
+  }
+
+  it('checks every article that names a control', () => {
+    const checked = new Set([...Object.keys(guides), ...Object.keys(references), ...Object.keys(fixes)])
+    expect(helpArticles.filter(({ id, steps }) => labelsIn(steps).length > 0 && !checked.has(id)).map(({ id }) => id)).toEqual([])
+  })
+
+  it('says a new route needs a restart, and leaves the classic interface out of the uninstall steps', () => {
+    const text = (id: string) => guide(id).steps.map((step) => step.text).join(' ')
+    expect(text('slow')).toMatch(/“线路”.*重启星芒才生效.*重新打开正在使用的工具/)
+    expect(text('offline')).toMatch(/“线路”.*重启星芒才生效/)
+    // 正式版没有经典界面，Mac 上也就没有能勾选的地方。
+    expect(text('uninstall-app')).not.toContain('经典界面')
+    expect(text('uninstall-app')).toMatch(/Mac 上先看“版本更新”.*Windows 卸载向导.*Mac 上没有这个选项.*退出登录以前.*“汇报设置”.*断开/)
+  })
 
   it('does not promise what the current pages cannot do', () => {
     const text = (id: string) => guide(id).steps.map((step) => step.text).join(' ')

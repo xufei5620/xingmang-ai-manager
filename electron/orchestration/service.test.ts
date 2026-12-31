@@ -1896,6 +1896,17 @@ describe('teamwork checks', () => {
     await until(world, ({ status }) => status === 'completed')
   })
 
+  it('lets the customer take finished work when the one who checks it cannot be reached', async () => {
+    const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), { review: (turn) => turn.fail('model-unavailable', false) }))
+    await start(world)
+    const stuck = await until(world, ({ tasks }) => tasks[0].status === 'interrupted')
+    expect(stuck.tasks[0]).toMatchObject({ phase: 'review', interruption: { kind: 'model-unavailable' } })
+    unwrap(await world.domain.actOnTask({ teamworkId: stuck.teamworkId, revision: stuck.revision, taskId: 't1', action: { kind: 'accept' } }))
+    const done = await until(world, ({ status }) => status === 'completed')
+    expect(done.tasks[0]).toMatchObject({ status: 'completed', interruption: null })
+    expect(rounds(world, 'review')).toHaveLength(1)
+  })
+
   it('does not check again by itself when the result cannot be read', async () => {
     const world = create(behaveWell(plan({ title: '甲', writes: ['甲.md'] }), { review: (turn) => turn.finishRaw('看起来不错') }))
     await start(world)

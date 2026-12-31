@@ -7,6 +7,7 @@ import { readVaultAsset } from '../../vault-assets'
 import type { VaultContext, VaultEntry } from '../../vault-context'
 import { createVaultContext } from '../../vault-files'
 import { inspectRecoveredWorks, type RecoveredWork } from '../../vault-recovered'
+import { inspectSavedText, type SavedText } from '../../vault-saved-text'
 import { readVaultText } from '../../vault-text'
 import type { MediaWorkContent } from '../../work-view'
 import type { UiDomainEnvironment } from './types'
@@ -24,7 +25,11 @@ export interface HistorySources {
 interface HistoryIndex {
   readonly context: VaultContext
   readonly items: Record<WorkHistorySection, WorkHistoryItem[]>
-  readonly originals: Map<string, VaultEntry | RecoveredWork>
+  readonly originals: Map<string, VaultEntry | RecoveredWork | SavedText>
+}
+
+const sectionOf: Record<WorkHistoryItem['kind'], WorkHistorySection> = {
+  conversation: 'conversation', phrases: 'conversation', image: 'media', video: 'media', canvas: 'canvas', prompts: 'canvas', studio: 'studio',
 }
 
 async function inspect(context: VaultContext, sources: HistorySources): Promise<HistoryIndex> {
@@ -34,15 +39,16 @@ async function inspect(context: VaultContext, sources: HistorySources): Promise<
   context.assertCurrent()
   const recovered = sources.captureRecovery ? await inspectRecoveredWorks(context, sources.captureRecovery) : []
   context.assertCurrent()
-  // 从找回提醒进来先看到这批结果，两个来源各自按日期倒排。
+  const saved = await inspectSavedText(context)
+  context.assertCurrent()
+  // 从找回提醒进来先看到这批结果，两个来源各自按日期倒排。存下的短文字各只有一条，放在最前面。
   const classic = [...entries].sort((a, b) => (b.recordedAt ?? 0) - (a.recordedAt ?? 0))
-  for (const entry of [...recovered, ...classic]) {
+  for (const entry of [...saved, ...recovered, ...classic]) {
     const { kind, title, preview, state } = entry
     if (kind === 'task') continue
-    const section = kind === 'image' || kind === 'video' ? 'media' : kind
     // 文件编号、目录和实际归属不交给界面。同号的不同种类也不会指到对方。
     const id = 'history-' + randomBytes(16).toString('hex')
-    items[section].push({ id, kind, title, preview, state })
+    items[sectionOf[kind]].push({ id, kind, title, preview, state })
     if (state === 'ready') originals.set(id, entry)
   }
   return { context, items, originals }
@@ -113,7 +119,7 @@ export function createWorksHistory(environment: UiDomainEnvironment, sources: Hi
 
   async function read(id: string): Promise<string> {
     const { context, entry } = await select(id)
-    const text = await readVaultText(context, entry)
+    const text = 'readSaved' in entry ? await entry.readSaved() : await readVaultText(context, entry)
     context.assertCurrent()
     return text
   }
@@ -121,7 +127,7 @@ export function createWorksHistory(environment: UiDomainEnvironment, sources: Hi
   async function open(id: string, active: () => boolean): Promise<HistoryMedia> {
     const { context, entry } = await select(id)
     const { kind, title } = entry
-    if (kind !== 'image' && kind !== 'video') throw new Error('请选择图片或视频')
+    if ('readSaved' in entry || (kind !== 'image' && kind !== 'video')) throw new Error('请选择图片或视频')
     const guard = {
       ...context,
       assertCurrent() {

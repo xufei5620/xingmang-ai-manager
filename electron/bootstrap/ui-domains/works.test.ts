@@ -189,6 +189,29 @@ describe('works domain', () => {
     expect(fs.readdirSync(folder)).toEqual([id + '.json'])
   })
 
+  it('puts saved phrases first among conversations and saved prompts first among boards, as text only', async () => {
+    const fixture = createFixture()
+    const owner = 'xm-account:7'
+    const chats = path.join(fixture.data, 'chat-history', chatHistoryDirectoryName(owner))
+    const presets = path.join(fixture.data, 'canvas-content', 'user-7')
+    for (const directory of [chats, presets]) fs.mkdirSync(directory, { recursive: true })
+    fs.writeFileSync(path.join(chats, 'index.json'), JSON.stringify({ version: 3, owner, conversations: [{ key: 'k', id: 'c' }], phrases: ['每次都用中文回答'] }))
+    fs.writeFileSync(path.join(chats, 'c-k.json'), JSON.stringify({ version: 3, owner, conversation: { id: 'c', title: '旅行', messages: [] } }))
+    const date = '2026-01-01T00:00:00.000Z'
+    fs.writeFileSync(path.join(presets, 'prompt-presets.json'), JSON.stringify({
+      version: 1, userId: 7,
+      items: [{ id: 'preset-0123456789abcdef', name: '商品图', prompt: '白底', tags: [], createdAt: date, updatedAt: date, provenance: 'user-created' }],
+    }))
+    const page = await historyPage(fixture)
+    expect(page.counts).toEqual({ conversation: 2, media: 0, canvas: 1, studio: 0 })
+    expect(page.items.map(({ kind, title }) => [kind, title])).toEqual([['phrases', '常用的话'], ['conversation', '旅行']])
+    const { items: [prompts] } = await historyPage(fixture, { section: 'canvas' })
+    expect(prompts).toMatchObject({ kind: 'prompts', title: '画布提示词', preview: '1 条' })
+    expect(await fixture.call('readHistory', { id: page.items[0].id })).toMatchObject({ ok: true, data: { text: '每次都用中文回答' } })
+    expect(await fixture.call('readHistory', { id: prompts.id })).toMatchObject({ ok: true, data: { text: '商品图\n白底' } })
+    expect(await fixture.call('saveHistory', { id: prompts.id })).toMatchObject({ ok: false })
+  })
+
   it('orders old boards, project media and conversations by date rather than by file name or directory', async () => {
     const fixture = createFixture()
     const projects = path.join(fixture.data, 'canvas-projects', 'user-7')

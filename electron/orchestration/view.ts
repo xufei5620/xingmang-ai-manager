@@ -145,7 +145,6 @@ function buildInterruption(team: StoredTeamwork, task: StoredTask): TeamworkInte
   return { kind, customerMessage, hasProgress, allowTopup, switchChoices, ...(warnOnRetry ? { mayHaveCharged: true } : {}) }
 }
 
-/** 只提取简单查看命令的文件名用于说明，不保存命令，也不据此决定权限。 */
 /** 命令会改到什么事先说不准。跑以前留得下原样的才说能撤销，留不下的照实写。 */
 export function describeCommandApproval(originals: CommandOriginalsKept, forReview: boolean): Pick<TeamworkApproval, 'detail' | 'canUndo'> {
   const purpose = forReview ? '用于查看文件内容。' : ''
@@ -165,6 +164,7 @@ export function losesOriginals(shown: CommandOriginalsKept, now: CommandOriginal
   return now.missing.some((name) => !known.has(name))
 }
 
+/** 只提取简单查看命令的文件名用于说明，不保存命令，也不据此决定权限。 */
 export function describeDenial(approval: TeamworkApproval): string {
   if (approval.command !== null) {
     const name = /^(?:type|cat|Get-Content)\s+(?:-(?:Literal)?Path\s+)?["']?(?:\.[\\/])?([\p{L}\p{N}_-][\p{L}\p{N}._-]{0,100}\.\w{1,10})["']?$/iu.exec(approval.command.trim())?.[1]

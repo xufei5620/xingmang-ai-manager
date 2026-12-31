@@ -57,9 +57,9 @@ async function twoDisks() {
       const [turns, assets] = [await page.service.listTurns({ place: 'image' }), await page.service.listAssets({ limit: 50 })]
       return { turns: dataOf(turns).map(({ prompt, outputs }) => `${prompt} ${outputs[0].status}`), assets: dataOf(assets).assets.map(({ title }) => title) }
     },
-    plug: (root: string) => fs.promises.rename(root + '-away', root),
+    plug: (root: string) => fixture.moveDisk(root + '-away', root),
     async lose(root: string, next: string) {
-      await fs.promises.rename(root, root + '-away')
+      await fixture.moveDisk(root, root + '-away')
       await inbox.mediaRoots.replaceLost(state.userId, next)
       await restart()
     },

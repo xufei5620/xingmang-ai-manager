@@ -92,6 +92,8 @@ export interface ConversationForkSource {
   forkedId?: string
 }
 
+/** How much of an answer a power cut may cost. */
+const answerCopyInterval = 4_000
 const unclosedMessage = 'AI 工具还没有完全关闭，请稍后再试。仍然不行时，请重启电脑。'
 
 /**
@@ -201,12 +203,17 @@ function begin(
   let draining = false
   let unconfirmed = false
   let progress = false
+  let cutShort = false
   let toolClosed = false
   let answer = ''
   let proofs: string[] | undefined
   let terminal: NativeChatStreamResult | undefined
   let closing: Promise<void> | undefined
   let stopWork: Promise<void> | undefined
+  let keepTimer: ReturnType<typeof setTimeout> | undefined
+  let kept = ''
+  let nextCopy: (() => Promise<void> | undefined) | undefined
+  let copying: Promise<void> | undefined
   let resolveDone!: () => void
   const done = new Promise<void>(resolve => { resolveDone = resolve })
 
@@ -286,13 +293,67 @@ function begin(
       return
     }
     stream.accept(event)
+    if (event.type === 'text-delta') keepSoon()
     if (event.type === 'turn-completed') {
+      cutShort = event.stopReason === 'interrupted'
       // Codex also emits turn/completed for an interrupted turn. Keep its partial
       // text, but never let group chat publish the unfinished files as a version.
       if (origin === 'group' && room?.record.providerId === 'codex' && event.stopReason === 'interrupted') {
         end(eventError(failure('PROVIDER_RESPONSE_FAILED', 'Codex 处理时中断，未生成新版本')))
       } else end({ status: 'completed' })
     }
+  }
+
+  // Losing the extra copy must never prevent stopping or settling the receipt.
+  // One write at a time, and only ever the newest: a slow disk cannot pile them up.
+  async function copy(): Promise<void> {
+    try {
+      while (nextCopy) {
+        const next = nextCopy
+        nextCopy = undefined
+        try { await next() } catch { /* The answer stays on screen. */ }
+      }
+    } finally {
+      copying = undefined
+    }
+  }
+
+  /**
+   * Codex records nothing of an answer it did not finish. Keep what is already
+   * on screen for this account, for the next time the conversation is read.
+   */
+  function keepAnswer(stopReason: ChatTurnStopReason | null): void {
+    if (origin !== 'home' || !acknowledged || !stream || !startedAt || !log) return
+    const text = stream.messages().filter(message => message.role === 'assistant').map(message => message.content).join('')
+    const mark = stopReason + '\n' + text
+    if (!text.trim() || mark === kept) return
+    kept = mark
+    const { turnId } = log.receipt
+    const saved = {
+      turnId, startedAt, endedAt: scope.now(), text, stopReason,
+      requestFingerprint: requestFingerprint(requestId),
+      nativeTurnDigest: room?.record.receipts.find(item => item.turnId === turnId)?.nativeTurnDigest,
+      question: quotaFingerprint(conversationId, redactChatContentText(input.text, [])),
+    }
+    nextCopy = () => store.quitAnswers?.save(lease, conversationId, saved)
+    copying ??= copy()
+  }
+
+  function forgetAnswer(): void {
+    if (!kept || !log) return
+    const { turnId } = log.receipt
+    nextCopy = () => store.quitAnswers?.forget(lease, conversationId, turnId)
+    copying ??= copy()
+  }
+
+  // A power cut or a killed process announces nothing. What it costs is the last few seconds.
+  function keepSoon(): void {
+    if (keepTimer || origin !== 'home') return
+    keepTimer = setTimeout(() => {
+      keepTimer = undefined
+      if (!terminal && !stopping) keepAnswer('app-restarted')
+    }, answerCopyInterval)
+    keepTimer.unref?.()
   }
 
   // A single closer owns terminal events, receipt settlement and native teardown.
@@ -303,7 +364,11 @@ function begin(
     runtime?.endTurn(requestId)
     const result = terminal
     prompts?.close(result?.status === 'completed' ? 'completed' : undefined)
+    clearTimeout(keepTimer)
+    // The last words are still in the stream's buffer until it is told to finish.
     if (acknowledged || observed) publish(result)
+    if (result?.status === 'completed' && !cutShort) forgetAnswer()
+    else if (result) keepAnswer(result.status === 'failed' ? result.reason ?? null : 'user-stopped')
     closing = Promise.resolve().then(async () => {
       try {
         await stopWork
@@ -340,8 +405,10 @@ function begin(
       // Keep the durable reservation intact on storage failure. Never retry
       // the model, nor attach an old answer to the next request.
       if (room && scope.isCurrent(lease)) room.failed = true
-    }).finally(() => {
+    }).finally(async () => {
       retire()
+      // Removing the conversation next must not leave a copy behind.
+      await copying
       release()
       try { extras.onSettled?.({ toolClosed, progress: progress || unconfirmed }) } catch { /* See observe(). */ }
       resolveDone()
@@ -391,6 +458,8 @@ function begin(
         draining = false
       }
     }
+    // Not after the tool has closed: quitting does not wait for a slow one.
+    keepAnswer('user-stopped')
     controller.abort()
     runtime?.endTurn(requestId)
     if (room?.live && room.live.turnId === log?.receipt.turnId) {
@@ -604,20 +673,6 @@ function begin(
 
   return {
     lease, requestId, origin, digest: request.digest, result: Promise.resolve().then(dispatch), stop,
-    // Quiesce has already paused the lease. Snapshot the redacted messages
-    // before stop disposes the stream, without waiting for native shutdown.
-    async saveOnQuit() {
-      if (origin !== 'home' || !acknowledged || terminal || stopping || !stream || !startedAt || !log) return
-      const text = stream.messages().filter(message => message.role === 'assistant').map(message => message.content).join('')
-      if (!text.trim()) return
-      const { turnId } = log.receipt
-      const receipt = room?.record.receipts.find(item => item.turnId === turnId)
-      await store.quitAnswers?.save(lease, conversationId, {
-        turnId, startedAt, endedAt: scope.now(), text,
-        requestFingerprint: requestFingerprint(requestId), nativeTurnDigest: receipt?.nativeTurnDigest,
-        question: quotaFingerprint(conversationId, redactChatContentText(input.text, [])),
-      })
-    },
     turnId: () => log?.receipt.turnId,
     // Whoever stopped it first owns the reason. Draining an already finished
     // tool or cancelling a pending send is not an interrupted answer.
@@ -826,12 +881,7 @@ export function createTurns(deps: TurnDeps) {
     busy: (id: string) => active.has(id), count: () => active.size,
     /** Quitting and changing the account must go on, even past a tool that will not close. */
     async drain() {
-      const quitting = [...holds.values()].includes('released')
-      await Promise.all([...active.values()].map(turn => {
-        // Losing the extra copy must never prevent stopping or settling the receipt.
-        const saved = quitting ? turn.saveOnQuit().catch(() => undefined) : undefined
-        return Promise.all([turn.stop(), saved])
-      }))
+      await Promise.all([...active.values()].map(turn => turn.stop()))
       await unclosed.closeAll()
     },
   }

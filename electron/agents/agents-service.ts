@@ -1528,7 +1528,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         return refused('NOT_SUPPORTED', '该工具不支持在此卸载，请使用系统的卸载功能。')
       }
       if (targetId !== selected.uninstallTargetId) {
-        return refused('READ_FAILED', '工具的安装位置或版本已变化，请重新检测并重新确认要卸载的那一份。')
+        return refused('READ_FAILED', '工具的安装位置或版本刚刚变过，没有卸载。请核对新的安装位置，重新确认后再卸载。')
       }
       const account = deps.captureAccount()
       if (!account) return refused('READ_FAILED', '请先登录账号。')

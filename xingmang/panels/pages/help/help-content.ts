@@ -27,7 +27,7 @@ export function helpStepsForAccount(article: HelpArticle, kind?: AccountKind): r
     return [...article.steps, { text }]
   }
   if (article.id === 'sign-in-expired' && kind === 'xingmang') {
-    return [...article.steps, { text: '开启了两步验证的账号，登录时还要填验证器应用里的 6 位验证码。手机不在身边时，点“使用备用码”。' }]
+    return [...article.steps, { text: '开启了两步验证的账号，登录时还要填验证器应用里的 6 位验证码。手机不在身边时可以用备用码：在“登录已过期”的弹窗里直接填，在登录页先点“使用备用码”。' }]
   }
   if (article.id === 'password' && kind) {
     return kind === 'legacy' ? [
@@ -194,6 +194,18 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     ],
   },
   {
+    id: 'after-upgrade',
+    categoryId: 'install',
+    title: '升级以后，以前的聊天和作品在哪里？',
+    keywords: '旧版 老版本 0.2 升级 不见了 丢失 找不到 聊天记录 图片 视频 剪辑 项目 会话 记录',
+    steps: [
+      { text: '旧版里的聊天、图片、视频、画布和剪辑仍在这台电脑上。打开“应用中心”，在“我的作品”下面找到“以前的内容”，按“对话”“图片和视频”“画布”“剪辑”查看。', action: { label: '应用中心', target: 'apps' } },
+      { text: '点开聊天可以“复制文字”，点“接着聊”会把内容放进首页的输入框，不会自动发送。以前存的“常用的话”和“画布提示词”，分别排在对话和画布的最前面，也能复制。' },
+      { text: '想继续改以前的画布，打开“无限画布”的“全部画布”，在“旧版画布”里点“导入”。星芒会另存一份，旧的不会改动。', action: { label: '无限画布', target: 'canvas' } },
+      { text: '列表是空的时候，先核对登录的是不是当时的账号。每个账号只能看到自己的内容。' },
+    ],
+  },
+  {
     id: 'update',
     categoryId: 'install',
     title: '更新失败或无法重启更新',
@@ -210,7 +222,7 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     title: '已付款但余额未到账',
     keywords: '充值 没到 支付宝 微信 订单',
     steps: [
-      { text: '付款完成后通常很快到账，可在订单发票中查看订单状态。', action: { label: '订单发票', target: 'orders' } },
+      { text: '付款完成后通常很快到账，可在“订单发票”中查看订单状态。', action: { label: '订单发票', target: 'orders' } },
       { text: '订单显示“待支付”但已扣款时，请联系客服，并说明订单号和付款时间。', action: { label: '联系客服', target: 'support' } },
     ],
   },
@@ -262,15 +274,19 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     keywords: '卡 慢 超时 服务繁忙',
     steps: [
       { text: '高峰期部分模型响应较慢，可更换模型，或降低思考强度。' },
-      { text: '切换线路后，重新打开正在使用的工具。', action: { label: '网络设置', target: 'network-settings' } },
+      { text: '在“网络设置”里换一条“线路”。新线路要重启星芒才生效，先保存工作再重启，然后重新打开正在使用的工具。', action: { label: '网络设置', target: 'network-settings' } },
     ],
   },
   {
     id: 'native-app',
     categoryId: 'chat',
     title: '怎样接着上次的对话？',
-    keywords: 'codex claude 原生应用 桌面端 命令行 历史 记录 继续',
-    steps: [{ text: '打开“历史对话”，找到原来的记录，点开后在星芒里继续。不同工具保存记录的方式不同，命令行或桌面应用里不一定能接着聊。', action: { label: '历史对话', target: 'history' } }],
+    keywords: 'codex claude grok 原生应用 桌面端 命令行 终端 历史 记录 会话 继续 resume',
+    steps: [
+      { text: '在星芒里聊的，打开“历史对话”，找到原来的记录，点开后继续。不同工具保存记录的方式不同，命令行或桌面应用里不一定能接着聊。', action: { label: '历史对话', target: 'history' } },
+      { text: '直接在 Codex、Claude Code、Grok 里聊的，不会出现在星芒里，要回到那个工具继续。桌面应用看它自己的对话列表。命令行在“AI 智能体”里打开，输入 /resume 再按回车，从列表里选。', action: { label: 'AI 智能体', target: 'agents' } },
+      { text: '命令行的列表先显示当前文件夹里的对话。没找到时，先在设置的“对话偏好”里把工作文件夹换成当时那一个，再打开工具。' },
+    ],
   },
   {
     id: 'context-full',
@@ -310,7 +326,7 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     issueIds: ['xingmang-network', 'relay-dns', 'certificate-trust', ...proxyIssues],
     steps: [
       { text: '先确认电脑能打开其他网页。进入“检测修复”，点“开始检测”或“重新检测”，查看网络、代理和证书的检查结果。', action: { label: '检测修复', target: 'diagnosis' } },
-      { text: '在“网络设置”里把“线路”设为“自动”，或换一条线路再试。若提示重启后完全生效，先保存工作再重启星芒。', action: { label: '网络设置', target: 'network-settings' } },
+      { text: '在“网络设置”里把“线路”设为“自动”，或换一条线路。新线路要重启星芒才生效，先保存工作再重启。', action: { label: '网络设置', target: 'network-settings' } },
     ],
   },
   {
@@ -443,8 +459,9 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
       { text: '正常卸载会保留本机的历史对话和作品，账号余额也不受影响。请先等任务做完，保存好作品。' },
       { text: '要把电脑交给别人，卸载前请先备份并移走个人资料，核对并停用这台电脑不再需要的密钥。若其他设备也用同一把密钥，请先为它们换好再停用。' },
       { text: '交接前还要检查“账号资料”。如果“记住密码”旁有“清除”，点它清除已记住的密码。移除本机保存的其他账号，再退出星芒和各工具的账号。' },
-      { text: '完全退出星芒后，Windows 在系统设置的应用列表里卸载星芒，Mac 在访达的应用程序文件夹里把星芒移到废纸篓。' },
-      { text: '在 Windows 卸载向导或 Mac 经典界面勾选“同时清除登录记录”，会清除本机的登录状态、保存的账号、记住的密码、手机遥控记录、开票登录、内置画图技能的密钥、邮件汇报和 DeepSeek 账号记录。对话和作品会保留，不会清除本机缓存或其他工具配置中的密钥。' },
+      { text: 'Windows 上先完全退出星芒，再到系统设置的应用列表里卸载。Mac 上先看“版本更新”里有没有“移除星芒写入的设置”，有就点它，再完全退出星芒，在访达的应用程序文件夹里把星芒移到废纸篓。' },
+      { text: '在 Windows 卸载向导里勾选“同时清除登录记录”，会清除本机的登录状态、保存的账号、记住的密码、手机遥控记录、开票登录、内置画图技能的密钥、邮件汇报和 DeepSeek 账号记录。对话和作品会保留，不会清除本机缓存或其他工具配置中的密钥。' },
+      { text: 'Mac 上没有这个选项，移到废纸篓只会删掉软件，请务必先照上面移除账号并退出登录。启用过邮件汇报的，退出登录以前还要在“汇报设置”里断开每个邮箱。' },
       { text: '如果提示登录记录未全部清除，请先不要把电脑交给别人。用原来的电脑账号重新安装星芒，再卸载并勾选清除。需要其他管理员协助时，请先联系客服。' },
     ],
   },

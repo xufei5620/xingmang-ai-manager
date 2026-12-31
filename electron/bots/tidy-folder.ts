@@ -185,7 +185,7 @@ export function createTidyFolderReadError(error: unknown, context: FolderGuardCo
   const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : null
   const denied = context.platform === 'darwin' && (code === 'EPERM' || code === 'EACCES')
   return new BotStepError('folder-unavailable', '读取文件夹', denied
-    ? '系统未允许星芒访问这个文件夹。请在“系统设置 → 隐私与安全性 → 文件与文件夹”中允许星芒访问这个文件夹，再试一次。'
+    ? '系统未允许星芒访问这个文件夹。请在“系统设置 → 隐私与安全性 → 文件和文件夹”中允许星芒访问这个文件夹，再试一次。'
     : fallback)
 }
 
