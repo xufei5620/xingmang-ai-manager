@@ -1,6 +1,7 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore, defaultAppSettings, readTransferIndex } from '../../app-settings'
 import { buildDataTransferFile, parseDataTransferFile } from '../../data-transfer'
@@ -216,6 +217,89 @@ describe('device data migration', () => {
     await expect(readFile(first)).rejects.toMatchObject({ code: 'ENOENT' })
     expect(Object.values(readTransferIndex(f.file + '.bak').archives)).toContain(path.basename(second, '.json'))
     expect(await readFile(second, 'utf8')).toContain('第二段')
+    expect(await readFile(third, 'utf8')).toContain('第三段')
+  })
+
+  it('keeps a different history after restoring settings and importing new conversations', async () => {
+    const f = await fixture()
+    const first = await f.importChat('第一段')
+    const fork = await f.importChat('回退前才有的对话')
+    const original = await readFile(fork)
+    await writeFile(f.file, await readFile(f.file + '.bak'))
+    await f.importChat('回退后的第二段')
+    await f.importChat('回退后的第三段')
+    expect(await readFile(fork)).toEqual(original)
+    await expect(readFile(first)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('leaves prior copies alone if the settings rename fails and prunes them on retry', async () => {
+    const f = await fixture()
+    const first = await f.importChat('第一段')
+    const second = await f.importChat('第二段')
+    const rename = localData.renameWithTransientRetry
+    const blocked = vi.spyOn(localData, 'renameWithTransientRetry').mockImplementation(async (source, target, guard) => {
+      if (target === f.file) throw new Error('interrupted')
+      await rename(source, target, guard)
+    })
+    await writeFile(f.source, JSON.stringify(oldFile))
+    await expect(f.service.importTransfer({ token: (await f.choose()).token, replaceSettings: false })).resolves.toMatchObject({ ok: false })
+    blocked.mockRestore()
+    expect(await readFile(first, 'utf8')).toContain('第一段')
+    expect(await readFile(second, 'utf8')).toContain('第二段')
+    await f.importChat('第三段')
+    await expect(readFile(first)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it.each(['backup', 'modified', 'unreadable backup'])('checks the actual files after publishing before cleanup: %s', async (change) => {
+    const f = await fixture()
+    const first = await f.importChat('第一段')
+    const saved = await readFile(f.file)
+    await f.importChat('第二段')
+    const rename = localData.renameWithTransientRetry
+    vi.spyOn(localData, 'renameWithTransientRetry').mockImplementation(async (source, target, guard) => {
+      await rename(source, target, guard)
+      if (target !== f.file) return
+      if (change === 'modified') await writeFile(first, 'modified')
+      else await writeFile(f.file + '.bak', change === 'backup' ? saved : '{')
+    })
+    await f.importChat('第三段')
+    expect(await readFile(first, 'utf8')).toContain(change === 'modified' ? 'modified' : '第一段')
+  })
+
+  it('leaves hard links alone without blocking removal of other obsolete copies', async () => {
+    const f = await fixture()
+    const first = await f.importChat('第一段')
+    const second = await f.importChat('第二段')
+    const saved = await readFile(first)
+    await link(first, path.join(f.root, 'copy.json'))
+    await f.importChat('第三段')
+    await f.importChat('第四段')
+    expect(await readFile(first)).toEqual(saved)
+    await expect(readFile(second)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('preserves unrelated bytes even at the exact name of an obsolete archive', async () => {
+    await fc.assert(fc.asyncProperty(fc.uint8Array({ maxLength: 64 }), async (bytes) => {
+      const f = await fixture()
+      const first = await f.importChat('第一段')
+      await f.importChat('第二段')
+      await writeFile(first, bytes)
+      await f.importChat('第三段')
+      expect(await readFile(first)).toEqual(Buffer.from(bytes))
+    }), { numRuns: 4 })
+  })
+
+  it('does not fail a committed import when cleanup fails and catches up on the next import', async () => {
+    const f = await fixture()
+    const first = await f.importChat('第一段')
+    const second = await f.importChat('第二段')
+    const busy = vi.spyOn(localData, 'removeSafeDataFileSync').mockImplementationOnce(() => { throw new Error('busy') })
+    const third = await f.importChat('第三段')
+    expect(busy).toHaveBeenCalledWith(first, expect.any(String))
+    expect(await readFile(first, 'utf8')).toContain('第一段')
+    await f.importChat('第四段')
+    await expect(readFile(first)).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(readFile(second)).rejects.toMatchObject({ code: 'ENOENT' })
     expect(await readFile(third, 'utf8')).toContain('第三段')
   })
 

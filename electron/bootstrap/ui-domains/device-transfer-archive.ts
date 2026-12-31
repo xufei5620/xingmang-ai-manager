@@ -6,7 +6,8 @@ import { readBoundedFile, readBoundedFileDigest } from '../../bounded-file'
 import { MAX_DATA_TRANSFER_BYTES } from '../../data-transfer'
 import { isRecord } from '../../input-guards'
 import {
-  createUnchangedFileCheck, ensureSafeDataDirectory, removeSafeDataFile, removeSafeDataFileSync, writeAtomicSafeUtf8File,
+  createUnchangedFileCheck, ensureSafeDataDirectory, localPathPresentSync, removeSafeDataFile, removeSafeDataFileSync,
+  writeAtomicSafeUtf8File,
 } from '../../safe-local-data'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import { parseTransferText, TransferTextError, type TransferText } from './device-transfer-text'
@@ -48,13 +49,14 @@ export async function readTransferredTexts(root: string, owner: string) {
 async function olderArchives(root: string, owner: string, texts: ReadonlyMap<string, TransferText>, check: () => void) {
   const copies: Array<{ archive: string; file: string; unchanged: () => boolean }> = []
   const prefix = createHash('sha256').update(`{"version":1,"owner":${JSON.stringify(owner)},"conversations":[`)
-  let count = 0
-  for (const text of texts.values()) {
-    if (++count === texts.size) break
-    if (count > 1) prefix.update(',')
+  for (const [index, text] of [...texts.values()].slice(0, -1).entries()) {
+    if (index > 0) prefix.update(',')
     prefix.update(JSON.stringify(text))
     const archive = prefix.copy().update(']}').digest('hex')
     const file = archivePath(root, owner, archive)
+    // Most prefixes never existed or were already retired. Avoid a full
+    // ancestor walk on Windows for each missing file; still verify every hit.
+    if (!localPathPresentSync(file)) continue
     const unchanged = createUnchangedFileCheck(file, '旧对话存档')
     try {
       if (!unchanged()) continue
@@ -93,18 +95,20 @@ export async function stageTransferredTexts(
     if (!unchanged()) throw new TransferTextError('unreadable')
     // verify runs inside the settings write queue, possibly again on a rename
     // retry. Only the successful replacement notifies, before the queue advances.
-    if (older.length && !unsubscribe) unsubscribe = onAppSettingsWritten(settings, () => {
-      unsubscribe?.()
-      if (readTransferIndex(settings).archives[owner] !== archive || !unchanged()) return
-      const backup = readTransferIndex(settings + '.bak').archives[owner]
-      for (const copy of older) {
-        try {
-          if (copy.archive !== backup && copy.unchanged()) removeSafeDataFileSync(copy.file, '旧对话存档')
-        } catch {
-          // A busy file can be retried on the next import. This one is committed.
-        }
+    if (older.length && !unsubscribe) unsubscribe = onAppSettingsWritten(settings, prune)
+  }
+  function prune() {
+    unsubscribe?.()
+    if (readTransferIndex(settings).archives[owner] !== archive || !unchanged()) return
+    const backup = readTransferIndex(settings + '.bak').archives[owner]
+    for (const copy of older) {
+      if (copy.archive === archive || copy.archive === backup) continue
+      try {
+        if (copy.unchanged()) removeSafeDataFileSync(copy.file, '旧对话存档')
+      } catch {
+        // A busy file can be retried on the next import. This one is committed.
       }
-    })
+    }
   }
   async function discard() {
     unsubscribe?.()
