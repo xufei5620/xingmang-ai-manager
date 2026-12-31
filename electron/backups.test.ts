@@ -156,6 +156,21 @@ describe('ConfigBackupStore', () => {
     }
   })
 
+  it('withholds unverified owner names from older DeepSeek backups with random inputs', () => {
+    const { store, directory } = deepSeekBackup('pre-save')
+    const file = path.join(directory, 'manifest.json')
+    const manifest = JSON.parse(fs.readFileSync(file, 'utf8'))
+    fc.assert(fc.property(fc.string({ minLength: 1, maxLength: 32 }), fc.uuid(), (accountName, value) => {
+      const digest = apiKeyDigest(value)
+      const key = { accountId: JSON.stringify(['solov', 1]), accountName, digest }
+      fs.writeFileSync(file, JSON.stringify({ ...manifest, key }))
+      const account = { accountId: 'fixture', accountName: 'fixture', keyDigests: new Set([digest]) }
+      const expected = [{ keyOwnership: 'unknown', keyAccountName: null }]
+      expect(store.list(account)).toMatchObject(expected)
+      expect(store.list(null)).toMatchObject(expected)
+    }), { numRuns: 12 })
+  })
+
   it('uses only the active provider for an undo with a known key', () => {
     const { store, id } = switchFromDeepSeek()
     const account = { accountId: 'fixture', accountName: 'fixture', keyDigests: new Set([apiKeyDigest('fixture')]) }

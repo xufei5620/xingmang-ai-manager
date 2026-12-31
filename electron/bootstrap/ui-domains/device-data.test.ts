@@ -41,7 +41,7 @@ function createFixture({ backups = [backup('b1')], sizes = {} as Record<string, 
   const runtime = createDeviceDataRuntime(environment, licensesPath)!
   const events = vi.fn()
   runtime.service.subscribe(events)
-  return { ...runtime, environment, storageUsage, backupStore, openPath, exception, events }
+  return { ...runtime, storageUsage, backupStore, openPath, exception, events }
 }
 
 async function deepSeekFixture(providerSettings: string, withAuth: boolean) {
@@ -64,28 +64,33 @@ async function deepSeekFixture(providerSettings: string, withAuth: boolean) {
   const original = await read()
   saveProviderConfig('codex', key, 'fixture-model', 'merge', roots, {}, providerBaseUrls)
   const switched = await read()
-  const { environment } = createFixture()
   const beforeWrite = vi.fn()
   let revision = 1
   const runtime = createDeviceDataRuntime({
-    ...environment,
+    userDataDirectory: userHome,
+    runtimeLog: { log: vi.fn(), exception: vi.fn() },
     hostOptions: {
-      ...environment.hostOptions, backupStore: store,
+      storageUsage: {}, backupStore: store, externalShell: {}, previewOnboarding: false,
       accountService: {
         getSessionState: () => ({ authenticated: true, account: { userId: 1, username: 'fixture' } }),
         getSessionRevision: () => revision,
       },
       managedCliKeys: { read: async () => [{ key }] },
     },
-    systemService: { restoreConfigBackup: async ({ restore }: { restore(): unknown }) => {
-      beforeWrite()
-      return restore()
-    } },
+    systemService: {
+      restoreConfigBackup: async ({ restore }: { restore(): unknown }) => {
+        await beforeWrite()
+        return restore()
+      },
+    },
   } as unknown as UiDomainEnvironment)!
   return {
     service: runtime.service, id, store, read, original, switched, key, beforeWrite,
     changeSession: () => { revision += 1 },
-    dispose: async () => { runtime.dispose?.(); await rm(userHome, { recursive: true, force: true }) },
+    async dispose() {
+      runtime.dispose?.()
+      await rm(userHome, { recursive: true, force: true })
+    },
   }
 }
 
@@ -178,11 +183,17 @@ describe('device data domain', () => {
     }
   })
 
-  it('rejects a changed login while a DeepSeek restore waits for the write queue', async () => {
+  it.each(['login', 'owner record'])('rejects a changed %s while a DeepSeek restore waits for the write queue', async change => {
     const f = await deepSeekFixture('requires_openai_auth = true', true)
     try {
       await expect(f.service.listBackups()).resolves.toMatchObject({ data: { backups: [{ owner: 'current' }] } })
-      f.beforeWrite.mockImplementationOnce(f.changeSession)
+      f.beforeWrite.mockImplementationOnce(async () => {
+        if (change === 'login') return f.changeSession()
+        const file = path.join(f.store.rootDirectory(), f.id, 'manifest.json')
+        const manifest = JSON.parse(await readFile(file, 'utf8'))
+        delete manifest.key
+        await writeFile(file, JSON.stringify(manifest))
+      })
       await expect(f.service.restoreBackup({ backupId: f.id, acceptOtherOwner: false }))
         .resolves.toMatchObject({ ok: false, error: { code: 'OTHER_OWNER' } })
       expect(await f.read()).toEqual(f.switched)
@@ -194,10 +205,13 @@ describe('device data domain', () => {
 
   it('opens the log folder without being told where it is', async () => {
     const ensure = vi.spyOn(localData, 'ensureSafeDataDirectory').mockImplementationOnce(() => {})
-    const f = createFixture()
-    await expect(f.service.openLogs()).resolves.toEqual({ ok: true, data: { opened: true } })
-    expect(f.openPath).toHaveBeenCalledExactlyOnceWith('/home/demo/logs')
-    ensure.mockRestore()
+    try {
+      const f = createFixture()
+      await expect(f.service.openLogs()).resolves.toEqual({ ok: true, data: { opened: true } })
+      expect(f.openPath).toHaveBeenCalledExactlyOnceWith('/home/demo/logs')
+    } finally {
+      ensure.mockRestore()
+    }
   })
 
   it('hands over the licences that came with the app, and never a local path when they are missing', async () => {
