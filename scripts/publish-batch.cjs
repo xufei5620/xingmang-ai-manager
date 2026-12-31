@@ -19,6 +19,7 @@ const TARGET = '0.2.28'
 const STATUS = 'service-status.json'
 const RECORD = 'ROLLBACK_RECORD.json'
 const OFFICIAL = 'developer-id/latest-mac.yml'
+const BATCH_ID = /^(desktop|linux)-[1-9]\d{0,24}-[1-9]\d{0,9}$/
 const ROOTS = [
   ['xm/windows', 'latest.yml'], ['xm/mac', 'latest-mac.yml'], ['xm/mac', OFFICIAL],
   ['api/windows', 'latest.yml'], ['api/mac', 'latest-mac.yml'],
@@ -62,7 +63,7 @@ function scope({ directory, env }) {
     && (env.PLATFORMS === 'linux') === linux
     && ['windows', 'both', 'all'].includes(env.PLATFORMS) === selected.has('latest.yml'), '本批文件与获准发布的平台不符')
   const releaseBatchId = (linux ? 'linux-' : 'desktop-') + env.GITHUB_RUN_ID + '-' + env.GITHUB_RUN_ATTEMPT
-  check(/^(desktop|linux)-[1-9]\d{0,24}-[1-9]\d{0,9}$/.test(releaseBatchId), '缺少本次发布的运行编号')
+  check(BATCH_ID.test(releaseBatchId), '缺少本次发布的运行编号')
   return { selected, linux, releaseBatchId, version }
 }
 
@@ -129,14 +130,19 @@ function bucketKey(key) {
 }
 
 function objectId(batch, key) {
+  // 两条 Mac 线路文件名相同，身份还须绑定完整相对路径。
   return batch + '-' + sha256(key).slice(0, 32)
+}
+
+function isBatchRoot(reference) {
+  return reference && compareReleaseVersions(reference.version, '1.0.0') >= 0
 }
 
 // A newer version may change commits. A split release of the same version may not.
 function previousRelease(env, record) {
   if (!env.ROLLBACK_RECORD) return null
   const prior = JSON.parse(env.ROLLBACK_RECORD)
-  check(/^(desktop|linux)-[1-9]\d{0,24}-[1-9]\d{0,9}$/.test(prior?.releaseBatchId)
+  check(BATCH_ID.test(prior?.releaseBatchId)
     && prior.releaseBatchId !== record.releaseBatchId && prior.target === TARGET
     && /^[a-f0-9]{40}$/.test(prior.commit)
     && requirePlainVersion(prior.badVersion, '上一批版本') === prior.badVersion
@@ -155,8 +161,8 @@ function checkPreviousRoot(prior, previous, key, current, before) {
   const expected = outside ? previous?.before : publishedRoot(previous)
   const batch = current && YAML.parse(current.body.toString('utf8'), { maxAliasCount: 0 }).releaseBatchId
   check(prior && expected && current && expected.id === before.id && expected.sha256 === before.sha256
-    && before.id === objectId(batch, key) && /^(desktop|linux)-[1-9]\d{0,24}-[1-9]\d{0,9}$/.test(batch)
-    && batch.startsWith('linux-') === linux
+    && typeof batch === 'string' && BATCH_ID.test(batch) && batch.startsWith('linux-') === linux
+    && before.id === objectId(batch, key)
     && (outside ? expected.version === before.version
       : batch === (previous.carriedFrom ?? prior.releaseBatchId) && prior.badVersion === before.version),
     key + ' 与上一批核准记录不符')
@@ -199,7 +205,6 @@ async function plan(args, approved) {
     check(object ? object.body.equals(local(location)) : !fs.existsSync(location), file + ' 与源站不符')
   }
   function change(key, body) {
-    // 两条 Mac 线路文件名相同，身份还须绑定完整相对路径。
     return { key, body, id: objectId(releaseBatchId, key) }
   }
 
@@ -227,12 +232,11 @@ async function plan(args, approved) {
     const root = (approved ?? prior)?.roots?.[slot]
     const previous = official ? root?.developerId : root
     let priorBatch
-    if (!approved && site === 'xm' && (publishedRoot(previous)
-      || old && compareReleaseVersions(old.version, '1.0.0') >= 0)) {
+    if (!approved && site === 'xm' && (publishedRoot(previous) || isBatchRoot(previous?.before) || isBatchRoot(before))) {
       priorBatch = checkPreviousRoot(prior, previous, key, current, before)
-      checkManifest(io, site, relative, current.body, old.version)
       pendingLegacy.delete(bucketKey(key))
     }
+    if (site === 'xm' && isBatchRoot(before)) checkManifest(io, site, relative, current.body, old.version)
     const copy = backupKey(site, relative, '0.2.27')
     if (classic && old.version === '0.2.27') {
       const saved = capture(copy)
@@ -264,7 +268,7 @@ async function plan(args, approved) {
     if (!file) {
       if (site === 'xm' && old?.version === version) {
         entry.carriedFrom = approved ? previous.carriedFrom : priorBatch
-        check(entry.carriedFrom && isDeepStrictEqual(previous.archive, entry.archive)
+        check(entry.carriedFrom && entry.carriedFrom !== releaseBatchId && isDeepStrictEqual(previous.archive, entry.archive)
           && (approved || prior.badVersion === version && prior.commit === record.commit),
           key + ' 缺少同一提交、同一版本的获批发布记录')
         continue

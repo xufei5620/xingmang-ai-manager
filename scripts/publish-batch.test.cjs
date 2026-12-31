@@ -148,11 +148,12 @@ function fixture(t, selected = desktop.slice(0, 3), version = '1.0.0') {
 }
 
 function resumeFrom(f, previous) {
-  f.env.GITHUB_RUN_ID = '983'
+  f.env.GITHUB_RUN_ID = String(Number(previous.env.GITHUB_RUN_ID) + 1)
   f.env.ROLLBACK_RECORD = previous.record()
   for (const [key, obj] of previous.files) {
     f.files.set(key, obj)
     if (key === 'xm/service-status.json') f.local('rollout-current.json', obj.body)
+    if (key.startsWith('api/') && !key.includes('/manifests/')) f.local('excluded-api-before-' + path.basename(key), obj.body)
     if (key.startsWith('xm/') && !key.includes('/manifests/') && key.endsWith('.yml')) {
       f.local('rollout-live/' + key.slice(3), obj.body)
     }
@@ -162,7 +163,7 @@ function resumeFrom(f, previous) {
 function rollbackFixture(f, platforms) {
   const env = {
     ROLLBACK_RECORD: f.record(), RECORD_SHA256: f.env.RECORD_SHA256,
-    BATCH_ID: JSON.parse(f.record()).releaseBatchId, BAD_VERSION: '1.0.0', TO_VERSION: '0.2.28',
+    BATCH_ID: JSON.parse(f.record()).releaseBatchId, BAD_VERSION: f.env.PACKAGE_VERSION, TO_VERSION: '0.2.28',
     SITES: 'xm', PLATFORMS: platforms,
   }
   const official = JSON.parse(f.record()).roots['xm/mac'].developerId
@@ -252,8 +253,8 @@ test('checks the served Developer ID feed against the origin on both freeze and 
 
 // v0.2.27 used s3 cp without object-id for both the root and its versioned copy.
 // Its Mac YAML was not signed by the manifest signer. The recovery archives are newer.
-function classicFixture(t, selected, version) {
-  const f = fixture(t, selected, version)
+function classicFixture(t, selected, baseline = '0.2.27') {
+  const f = fixture(t, selected)
   const approvals = {}
   function put(key, body) {
     const etag = '"' + sha(body).slice(0, 32) + '"'
@@ -263,9 +264,10 @@ function classicFixture(t, selected, version) {
   }
   for (const key of [...desktop, ...linux]) {
     if (key === dual) continue
-    const { body } = f.files.get(key)
+    const { body } = f.files.get(baseline === '0.2.27' ? key : archiveKey(key))
     put(key, body)
-    put(archiveKey(key, '0.2.27'), body)
+    if (baseline === '0.2.27') put(archiveKey(key, baseline), body)
+    else f.local(key.startsWith('api/') ? 'excluded-api-before-' + path.basename(key) : 'rollout-live/' + path.basename(key), body)
   }
   for (const site of ['xm', 'api']) {
     const status = JSON.parse(f.files.get(site + '/service-status.json').body)
@@ -276,8 +278,10 @@ function classicFixture(t, selected, version) {
   }
   f.env.ROLLBACK_LEGACY = JSON.stringify(approvals)
   const archives = JSON.parse(f.env.ROLLBACK_ARCHIVES)
-  for (const key of linux) delete archives[bucketKey(archiveKey(key))]
-  assert.equal(Object.keys(archives).length, 5)
+  if (!selected?.includes(linux[0])) {
+    for (const key of linux) delete archives[bucketKey(archiveKey(key))]
+  }
+  assert.equal(Object.keys(archives).length, selected?.includes(linux[0]) ? 7 : 5)
   f.env.ROLLBACK_ARCHIVES = JSON.stringify(archives)
   const verify = f.io.verifyManifest
   f.io.verifyManifest = (site, name, body) => {
@@ -288,35 +292,31 @@ function classicFixture(t, selected, version) {
 }
 
 async function firstRelease(t, selected, baseline = '0.2.27') {
-  const f = classicFixture(t, selected)
-  if (baseline === '0.2.28') {
-    for (const key of [...desktop, ...linux]) {
-      if (key === dual) continue
-      const { body } = f.files.get(archiveKey(key))
-      f.files.set(key, { ...f.files.get(key), body })
-      f.local(key.startsWith('api/') ? 'excluded-api-before-' + path.basename(key) : 'rollout-live/' + path.basename(key), body)
-    }
-  }
+  const f = classicFixture(t, selected, baseline)
   const { inspectLegacy } = require('./inspect-rollback-legacy.cjs')
   f.env.ROLLBACK_LEGACY = copiedLegacyLine(await inspectLegacy(f.io))
-  if (selected === linux) f.env.ROLLBACK_ARCHIVES = fixture(t, linux).env.ROLLBACK_ARCHIVES
   f.prepare()
   await f.save()
   await f.publish()
   return f
 }
 
-function followingRelease(t, first, selected, version = '1.0.1') {
+function followingRelease(t, previous, selected, version = '1.0.1') {
+  const { planReleaseRollout } = require('./release-rollout.cjs')
+  const { applyStatusChanges } = require('./service-status.cjs')
   const f = fixture(t, selected, version)
-  resumeFrom(f, first)
-  for (const key of [...desktop.slice(3), 'api/service-status.json']) {
-    f.local('excluded-api-before-' + path.basename(key), first.files.get(key).body)
-  }
-  f.env.ROLLBACK_LEGACY = first.env.ROLLBACK_LEGACY
-  if (version !== first.env.PACKAGE_VERSION) f.env.GITHUB_SHA = 'b'.repeat(40)
+  resumeFrom(f, previous)
+  f.env.ROLLBACK_LEGACY = previous.env.ROLLBACK_LEGACY
+  f.env.GITHUB_SHA = version === previous.env.PACKAGE_VERSION ? previous.env.GITHUB_SHA : 'b'.repeat(40)
   f.prepare()
-  const status = JSON.parse(fs.readFileSync(path.join(f.directory, 'rollout-status.json')))
-  f.local('rollout-status.json', JSON.stringify({ ...status, rollout: { version, percent: 20 } }))
+  const current = JSON.parse(fs.readFileSync(path.join(f.directory, 'rollout-status.json')))
+  const live = new Map()
+  for (const key of [...desktop.slice(0, 3), ...linux]) {
+    if (f.files.has(key)) live.set(key.slice(3), YAML.parse(f.files.get(key).body.toString()).version)
+  }
+  const publishing = selected.filter(key => key !== dual).map(key => key.slice(3))
+  const { input } = planReleaseRollout({ version, percent: 20, current, publishing, live })
+  if (input !== null) f.local('rollout-status.json', JSON.stringify(applyStatusChanges(current, { rollout: input })))
   return f
 }
 
@@ -334,6 +334,10 @@ for (const [name, selected] of [['windows', [desktop[0]]], ['mac', desktop.slice
       assert.equal(JSON.parse(f.files.get('xm/service-status.json').body).rollout.percent, 20)
       for (const key of selected) assert.equal(YAML.parse(f.files.get(key).body.toString()).version, '1.0.1')
       assert.deepEqual(f.writes.sort(), ['xm/service-status.json', ...selected, ...selected.map(key => archiveKey(key, '1.0.1'))].sort())
+      f.writes.length = 0
+      await rollbackFixture(f, 'windows,mac')
+      assert.deepEqual(f.writes, ['xm/service-status.json', ...selected])
+      for (const key of selected) assert.deepEqual(f.files.get(key).body, first.files.get(archiveKey(key)).body)
     })
   }
 }
@@ -349,11 +353,69 @@ for (const [initial, added] of [[desktop.slice(0, 3), linux], [linux, desktop.sl
     assert.deepEqual(f.writes.sort(), ['xm/service-status.json', ...added, ...added.map(key => archiveKey(key, '1.0.0'))].sort())
     for (const key of initial) assert.deepEqual(f.files.get(key), first.files.get(key))
     assert.equal(JSON.parse(f.files.get('xm/service-status.json').body).releaseBatchId, record.releaseBatchId)
+    assert.equal(JSON.parse(f.files.get('xm/service-status.json').body).rollout.percent, 0)
     f.writes.length = 0
     await rollbackFixture(f, added === linux ? 'linux' : 'windows,mac')
     assert.deepEqual(f.writes, ['xm/service-status.json', ...added])
   })
 }
+
+for (const stage of ['freeze', 'publish']) {
+  test(stage + ' checks the preceding approval, retained copies and both Mac feeds before any write', async t => {
+    const selected = desktop.slice(0, 3)
+    const first = await firstRelease(t, selected)
+    const f = followingRelease(t, first, selected)
+    if (stage === 'publish') {
+      await f.save()
+      delete f.env.ROLLBACK_LEGACY
+      delete f.env.ROLLBACK_RECORD
+    } else {
+      delete f.env.ROLLBACK_RECORD
+      await assert.rejects(f.save, /核准记录/)
+      f.env.ROLLBACK_RECORD = first.record()
+    }
+    const run = stage === 'publish' ? f.publish : f.save
+    for (const key of [...selected, 'xm/service-status.json', archiveKey(desktop[1], '0.2.27')]) {
+      const file = key.endsWith('.json') ? 'rollout-current.json' : 'rollout-live/' + key.slice(3)
+      const saved = f.files.get(key)
+      const backup = key.includes('/manifests/')
+      for (const replacement of [null, { ...saved, id: 'replaced' }, { ...saved, body: Buffer.concat([saved.body, Buffer.from('\n')]) }]) {
+        if (replacement) {
+          f.files.set(key, replacement)
+          if (!backup) f.local(file, replacement.body)
+        } else {
+          f.files.delete(key)
+          if (!backup) fs.unlinkSync(path.join(f.directory, file))
+        }
+        await assert.rejects(run, /核准记录|冻结记录|批次|缺少发布前/, key)
+        assert.deepEqual(f.writes, [])
+        f.files.set(key, saved)
+        if (!backup) f.local(file, saved.body)
+      }
+    }
+    await run()
+  })
+}
+
+test('a Linux batch preserves the exact desktop snapshots required for the next desktop release', async t => {
+  const selected = desktop.slice(0, 3)
+  const first = await firstRelease(t, selected)
+  const second = followingRelease(t, first, linux, '1.0.0')
+  await second.save()
+  await second.publish()
+  const f = followingRelease(t, second, selected)
+  const saved = f.files.get(dual)
+  f.files.delete(dual)
+  const file = 'rollout-live/developer-id/latest-mac.yml'
+  fs.unlinkSync(path.join(f.directory, file))
+  await assert.rejects(f.save, /核准记录/)
+  assert.deepEqual(f.writes, [])
+  f.files.set(dual, saved)
+  f.local(file, saved.body)
+  await f.save()
+  await f.publish()
+  for (const key of linux) assert.deepEqual(f.files.get(key), second.files.get(key))
+})
 
 function copiedLegacyLine(summary) {
   assert.match(summary, /ROLLBACK_LEGACY/)
