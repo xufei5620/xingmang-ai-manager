@@ -307,6 +307,12 @@ export interface UpdateClient {
   isUserWithinRollout?: (info: UpdateInfo) => boolean | Promise<boolean>
 }
 
+/** 自动安装的记录只在交给系统前生效。手动确认不受退回后的自动更新暂停限制。 */
+interface AutomaticInstall {
+  beforeHandoff(): void
+  cancelled(): void
+}
+
 export interface UpdaterService {
   getState(): UpdateSnapshot
   startup(): Promise<UpdateSnapshot>
@@ -321,7 +327,7 @@ export interface UpdaterService {
   /** 自动更新此刻是否生效（开关开着，且这个更新通道允许自动下载）。 */
   autoUpdateEnabled(): boolean
   download(options?: UpdateDownloadOptions): Promise<UpdateSnapshot>
-  install(): { accepted: true }
+  install(automatic?: AutomaticInstall): { accepted: true }
   /** 更新目录上的状态文件读到了新内容（null = 读不到，当没有）。 */
   setServiceStatus(status: ServiceStatus | null): void
   /**
@@ -1785,7 +1791,7 @@ export function createUpdaterService(
     return true
   }
 
-  const requestInstall = (): boolean => {
+  const requestInstall = (automatic?: AutomaticInstall): boolean => {
     if (development || disposed || installRequest) return false
     clearInstallWatchdog()
     const request: InstallRequest = { controller: new AbortController(), preparing: true }
@@ -1793,6 +1799,10 @@ export function createUpdaterService(
     const { signal } = request.controller
     const download = latestDownload
     const selected = verifiedPackage
+    let dispatched = false
+    if (automatic) signal.addEventListener('abort', () => {
+      if (!dispatched) automatic.cancelled()
+    }, { once: true })
     // Approval belongs to the download selected before quit preparation. Recheck after each
     // asynchronous step, without letting an obsolete callback cancel a newer install attempt.
     const stopIfSuperseded = () => {
@@ -1809,7 +1819,28 @@ export function createUpdaterService(
     }
     // Both platform helpers may still await local I/O. Recheck inside the helper immediately
     // before dispatch, while this attempt still owns the window and its abort signal.
-    const canLaunch = () => !stopIfSuperseded() && !abortBelowMinimumInstall()
+    const canLaunch = () => {
+      if (stopIfSuperseded()) return false
+      if (automatic && (!autoDownload() || downloadedBelowMinimum())) {
+        // 等退出清理、包复核或授权前写记录时，紧急更新可能解除，也可能换了最低版本。
+        abortInstallQuit()
+        emit({ launchInstallNotice: null, error: null })
+        return false
+      }
+      return !abortBelowMinimumInstall()
+    }
+    // 摘要复核会多次询问能否继续；只有平台最后一次询问紧挨着系统调用。
+    const dispatch = () => {
+      if (!canLaunch()) return false
+      if (!dispatched) {
+        try { automatic?.beforeHandoff() } catch (error) {
+          reportInstallFailure(error)
+          return false
+        }
+        dispatched = true
+      }
+      return true
+    }
     const launch = () => {
       request.preparing = false
       if (!canLaunch()) return false
@@ -1818,8 +1849,8 @@ export function createUpdaterService(
         return false
       }
       if (systemInstaller) return launchSystemInstaller(stopIfSuperseded, canLaunch)
-      if (windowsInstallHandoff || verifyMacInstall) return launchVerifiedHandoff(signal, stopIfSuperseded, canLaunch)
-      return launchNativeInstaller()
+      if (windowsInstallHandoff || verifyMacInstall) return launchVerifiedHandoff(signal, stopIfSuperseded, canLaunch, dispatch)
+      return dispatch() && launchNativeInstaller()
     }
     emit({ error: null })
     let preparation: Promise<void> | void
@@ -1907,7 +1938,7 @@ export function createUpdaterService(
 
   // 下载好到重启可能隔很久。交给 Squirrel.Mac 或 Windows 提权脚本之前，再核一次已验签的摘要。
   // Windows（S01）仍由脚本在只有管理员能改的位置复制、核对、执行。
-  const launchVerifiedHandoff = (signal: AbortSignal, stopIfSuperseded: () => boolean, canLaunch: () => boolean): boolean => {
+  const launchVerifiedHandoff = (signal: AbortSignal, stopIfSuperseded: () => boolean, canLaunch: () => boolean, dispatch: () => boolean): boolean => {
     const updatePackage = verifiedPackage
     if (!updatePackage || !verifyPackageDigest) {
       abortInstallQuit()
@@ -1941,14 +1972,14 @@ export function createUpdaterService(
         rejectDownloadedUpdate('UPDATE_PACKAGE_CHANGED', updatePackageChangedMessage, '安装前复核时安装包与下载时核对的 SHA-512 不一致')
         return
       }
-      if (abortBelowMinimumInstall()) return
       if (!windowsInstallHandoff) {
-        launchNativeInstaller()
+        if (dispatch()) launchNativeInstaller()
         return
       }
+      if (!canLaunch()) return
       let outcome: WindowsUpdateHandoffOutcome
       try {
-        outcome = await windowsInstallHandoff({ ...updatePackage, canLaunch }, signal)
+        outcome = await windowsInstallHandoff({ ...updatePackage, canLaunch: dispatch }, signal)
       } catch (error) {
         outcome = { kind: 'failed', reason: digestFailureDetail(error) }
       }
@@ -3190,7 +3221,7 @@ export function createUpdaterService(
     },
     autoUpdateEnabled: () => enabled && !development && autoDownload(),
     download: (options) => download('manual', options),
-    install() {
+    install(automatic) {
       requireEnabled()
       if (development) throw new Error('开发环境禁止执行安装更新')
       if (snapshot.phase !== 'downloaded') throw new Error('更新尚未下载并校验完成')
@@ -3199,7 +3230,7 @@ export function createUpdaterService(
       // A retry takes ownership of any cleanup still in flight. The previous
       // attempt's continuation must not launch or undo the new attempt.
       if (installRequest?.failure) abortInstallQuit()
-      if (!installRequest && !requestInstall()) {
+      if (!installRequest && !requestInstall(automatic)) {
         throw new Error(snapshot.error?.message || '更新程序未能启动')
       }
       return { accepted: true }

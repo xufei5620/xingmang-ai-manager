@@ -5872,7 +5872,7 @@ describe('update approval before system handoff', () => {
     return { pending, resume }
   }
 
-  async function setup(platform: typeof platforms[number], version = '1.1.0') {
+  async function setup(platform: typeof platforms[number], version = '1.1.0', rollbackFromVersion?: string) {
     const client = new FakeUpdater()
     const prepare = vi.fn<NonNullable<UpdaterRuntime['prepareInstallQuit']>>()
     const abort = vi.fn()
@@ -5881,7 +5881,7 @@ describe('update approval before system handoff', () => {
     const windows = vi.fn<NonNullable<UpdaterRuntime['windowsInstallHandoff']>>(async () => ({ kind: 'verified' }))
     const linux = vi.fn<NonNullable<UpdaterRuntime['openSystemInstaller']>>(async () => undefined)
     service = createUpdaterService(client, {
-      currentVersion: '1.0.0', isPackaged: true, platform,
+      currentVersion: '1.0.0', isPackaged: true, platform, rollbackFromVersion,
       verifyPackageSignature: () => ({ ok: true }),
       verifyPackageDigest: digest,
       prepareInstallQuit: prepare,
@@ -5895,6 +5895,7 @@ describe('update approval before system handoff', () => {
         ...updateInfo(target), downloadedFile: 'package.zip', files: [{ url: 'package.zip', sha512, size: 42 }],
       })
     }
+    if (rollbackFromVersion) service.setServiceStatus({ maintenance: null, minimumVersion: version })
     if (version === '0.2.28') service.setServiceStatus({ maintenance: null, badVersions: ['1.0.0'] })
     download(version)
     await flush()
@@ -5910,6 +5911,71 @@ describe('update approval before system handoff', () => {
     const handoff = platform === 'darwin' ? client.quitAndInstall : platform === 'win32' ? windows : linux
     return { client, prepare, digest, download, expectStopped, handoff, windows, linux, abort, quit }
   }
+
+  it.each(['win32', 'darwin'] as const)('abandons only automatic installs when rollback protection resumes during verification on %s', async (platform) => {
+    const { digest, expectStopped, handoff } = await setup(platform, '1.1.0', '1.1.0')
+    const ready = pause()
+    digest.mockReturnValueOnce(ready.pending.then(() => true))
+    const automatic = { beforeHandoff: vi.fn(), cancelled: vi.fn() }
+    expect(service.autoUpdateEnabled()).toBe(true)
+    service.install(automatic)
+    expect(digest).toHaveBeenCalledTimes(2)
+    service.setServiceStatus({ maintenance: null, minimumVersion: null })
+    ready.resume()
+    await flush()
+    expectStopped()
+    expect(automatic.beforeHandoff).not.toHaveBeenCalled()
+    expect(automatic.cancelled).toHaveBeenCalledOnce()
+    expect(service.getState()).toMatchObject({ pausedAfterRollback: true, phase: 'downloaded', error: null, failedStep: null })
+    service.install()
+    service.install()
+    await flush()
+    expect(handoff).toHaveBeenCalledOnce()
+  })
+
+  it.each(['win32', 'darwin'] as const)('keeps a raised minimum out of automatic failure history on %s', async (platform) => {
+    const { digest, expectStopped, handoff } = await setup(platform)
+    const ready = pause()
+    digest.mockReturnValueOnce(ready.pending.then(() => true))
+    const automatic = { beforeHandoff: vi.fn(), cancelled: vi.fn() }
+    service.install(automatic)
+    service.setServiceStatus({ maintenance: null, minimumVersion: '1.2.0' })
+    ready.resume()
+    await flush()
+    expectStopped()
+    expect(service.getState()).toMatchObject({ downloadedBelowMinimum: true, error: null, failedStep: null })
+    expect(automatic.beforeHandoff).not.toHaveBeenCalled()
+    expect(automatic.cancelled).toHaveBeenCalledOnce()
+    expect(() => service.install()).toThrow(/最低版本/)
+    service.setServiceStatus({ maintenance: null, minimumVersion: null })
+    service.install()
+    await flush()
+    expect(handoff).toHaveBeenCalledOnce()
+  })
+
+  it.each([null, '1.2.0', '1.1.0'])('records the automatic attempt only at Windows dispatch with final minimum %s', async (minimumVersion) => {
+    const { windows, quit } = await setup('win32', '1.1.0', '1.1.0')
+    const ready = pause()
+    const events: string[] = []
+    windows.mockImplementationOnce(async (update) => {
+      await ready.pending
+      if (!update.canLaunch?.()) return { kind: 'cancelled' }
+      events.push('sent')
+      return { kind: 'verified' }
+    })
+    const automatic = { beforeHandoff: () => { events.push('recorded') }, cancelled: () => { events.push('cancelled') } }
+    service.install(automatic)
+    await flush()
+    expect(windows).toHaveBeenCalledOnce()
+    expect(events).toEqual([])
+    service.setServiceStatus({ maintenance: null, minimumVersion })
+    ready.resume()
+    await flush()
+    const allowed = minimumVersion === '1.1.0'
+    expect(events).toEqual(allowed ? ['recorded', 'sent'] : ['cancelled'])
+    expect(quit).toHaveBeenCalledTimes(allowed ? 1 : 0)
+    expect(service.getState().error).toBeNull()
+  })
 
   it.each([
     ['ENOENT', 'UPDATE_PACKAGE_PATH_MISSING', '未找到'],
