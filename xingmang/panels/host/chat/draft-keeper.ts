@@ -55,6 +55,13 @@ const readsBeforeTelling = 2
 /** 写不进电脑的，主程序自己隔一会儿再写。界面也照这个间隔再交一遍，才知道写进去了没有。 */
 const handAgainDelay = 10_000
 
+// 首页只存文字和待补选的内容，没有上次的分工开关。只给这份稿子所在的界面快照做标记，不另存原文。
+const restoredHomeDrafts = new WeakSet<ChatSessionState>()
+
+export function hasRestoredHomeDraft(state: ChatSessionState): boolean {
+  return restoredHomeDrafts.has(state)
+}
+
 /** 没发出去的字放回输入框。里面已经有字的接在前面，两边都不丢。 */
 export function joinWords(returned: string, draft: string): string {
   if (returned.trim() === '') return draft
@@ -175,6 +182,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
   /** 读回来以前是 null。这之前一个字都不交，不然会盖掉上次存的。 */
   let kept: Pick<ChatDraftsSnapshot, 'owner' | 'maxTextLength' | 'supportsHomeOverflow'> & { supportsFolder: boolean } | null = null
   let round = 0
+  let hasRestoredHomeText = false
   /** 写不进电脑这件事说过了，写得进去以后再出事才再说。 */
   let toldNotWritten = false
   let handAgain: ReturnType<typeof setTimeout> | undefined
@@ -266,6 +274,10 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
 
   function follow() {
     const state = getState()
+    if (hasRestoredHomeText) {
+      if (state.homeText.trim()) restoredHomeDrafts.add(state)
+      else hasRestoredHomeText = false
+    }
     const boxes: ReadonlyArray<readonly [string | null, Words]> = [[null, homeWordsOf(state, !!kept?.supportsFolder)], ...Object.entries(state.conversations).map(([id, view]) => [id, wordsOf(view)] as const)]
     if (!kept) return onRiskChange({ atRisk: boxes.some(([, words]) => !isEmpty(words)), saving: false })
     for (const [id, words] of boxes) {
@@ -371,6 +383,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
       const saved = conversationId === null && homeFolder ? { ...words, homeFolderId: homeFolder.folderId } : words
       handed.set(conversationId, { words: saved, homeBase, tooLong: false, pending: false, lost: notWritten })
       if (conversationId !== null) waiting.set(conversationId, draft)
+      else if (words.text.trim()) hasRestoredHomeText = true
       return { conversationId, ...words }
     })
     onRestore(restored, homeFolder)
@@ -407,6 +420,7 @@ export function createDraftKeeper({ chat, getState, notify, onRestore, onRiskCha
     /** 换人、退出。要在清画面之前叫，清掉的那一下不能当成客户自己删空。 */
     stop() {
       round += 1
+      hasRestoredHomeText = false
       moving = undefined
       kept = null
       unread = new Set()

@@ -21,6 +21,7 @@ import { readHeroPicture } from '../picked-picture'
 import { toComposerAttachment, type ChatSession, type ChatSessionState } from './chat-session'
 import { modelReadStatus, unfinishedComposerProps } from './composer-props'
 import { describeMissing, missingChoiceHint } from './draft-extras'
+import { hasRestoredHomeDraft } from './draft-keeper'
 import { buildQuickStart, type QuickStartChange } from './quick-start-undo'
 import { buildSkillProps } from './skill-props'
 import { useFreshSkills } from './use-fresh-skills'
@@ -178,6 +179,11 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
         sendsWhenReady: queues && !teamworkEnabled,
         footer: (
           <>
+            {hasRestoredHomeDraft(state) && !teamworkEnabled && undoText === undefined && (
+              <div className="composer-notice" role="status">
+                这次将按普通对话发送。{startTeamwork && openFeatures.has('teamwork') && '如需分工，请在 AI 菜单打开「多 AI 分工」。'}
+              </div>
+            )}
             {undoText !== undefined && (
               <div className="composer-notice" role="status" ref={undoNotice}>
                 已替换输入框里的文字

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
 /** 给真分工页一份待处理的记录。所有发送都只记在本页。 */
-function installTeamworkHost({ refuseFirst = false, pendingNote = false, withApps = false }) {
+function installTeamworkHost({ refuseFirst = false, pendingNote = false, withApps = false, keepHome = false }) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   const service = (known) => new Proxy(known, { get: (target, name) => target[name] ?? (async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '当前版本尚未接入' } })) })
@@ -123,6 +123,26 @@ function installTeamworkHost({ refuseFirst = false, pendingNote = false, withApp
         appCenter: service({ subscribe: quiet, listApps: async () => ok([]) }),
       }),
     },
+  }
+  if (keepHome) {
+    const chat = window.xingmangUi.chat
+    chat.saveDraft = async ({ owner, ...draft }) => {
+      if (draft.conversationId === null) sessionStorage.setItem('home-draft', JSON.stringify(draft))
+      return ok({ kept: true })
+    }
+    chat.listDrafts = async () => {
+      const draft = sessionStorage.getItem('home-draft')
+      return ok({ owner: { siteId: 'xm', userId: customer }, maxTextLength: 200, drafts: draft ? [JSON.parse(draft)] : [] })
+    }
+    // 拒绝普通对话，保留同一份草稿，方便再切回分工核对。
+    chat.createConversation = async () => {
+      window.planCalls.push('chat')
+      return { ok: false, error: { code: 'PROVIDER_UNAVAILABLE', customerMessage: '预览不能发送' } }
+    }
+    teamwork.create = async ({ text, conversationId }) => {
+      window.planCalls.push(['teamwork', text])
+      return ok({ teamworkId: 'new', conversationId })
+    }
   }
 }
 
@@ -359,6 +379,41 @@ export default function register({ check, open, visit }) {
     await page.addInitScript(installTeamworkHost, options)
     await visit(page, '/xingmang/panels/host/index.html', '.composer-model-bar .model')
   }
+
+  check('a reopened home teamwork draft explains ordinary chat before sending and follows the switch', async (shared) => {
+    await openTeamwork('多AI分工01_拆分任务')
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await visitTeamwork(page, shared, { keepHome: true })
+      const field = page.locator('.home-page .composer textarea')
+      const hint = page.locator('.home-page .composer [role="status"]').filter({ hasText: '普通对话' })
+      const toggle = async () => {
+        await page.locator('.home-page .composer button.provider').click()
+        await page.getByRole('switch', { name: '多 AI 分工' }).click()
+        await page.keyboard.press('Escape')
+      }
+      const text = '整理上周的销售数据'
+      await toggle()
+      await field.fill(text)
+      await page.waitForFunction(value => JSON.parse(sessionStorage.getItem('home-draft'))?.text === value, text)
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [])
+      await page.reload()
+      await page.waitForFunction(value => document.querySelector('.home-page .composer textarea')?.value === value, text)
+      assert.equal(await hint.isVisible(), true)
+      assert.match(await hint.innerText(), /多 AI 分工/)
+      assert.deepEqual(await page.evaluate(() => window.planCalls), [])
+      await field.press('Enter')
+      await page.getByText('预览不能发送').waitFor()
+      assert.deepEqual(await page.evaluate(() => window.planCalls), ['chat'])
+      await toggle()
+      assert.equal(await hint.count(), 0)
+      await page.locator('.home-page .composer-send').click()
+      await page.waitForFunction(() => window.planCalls.length > 1)
+      assert.deepEqual(await page.evaluate(() => window.planCalls), ['chat', ['teamwork', text]])
+    } finally {
+      await page.close()
+    }
+  })
 
   check('teamwork question drafts survive a page change but not an account change', async (shared) => {
     await openTeamwork('多AI分工01_拆分任务')
