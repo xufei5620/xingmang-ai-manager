@@ -1384,6 +1384,42 @@ describe('commands', () => {
   describe('tool writes during a command', () => {
     const input = { taskId, path: 'a.txt', kind: 'write' as const, providerId: 'claude', providerName: 'Claude Code' }
 
+    it.each(['write', 'delete', 'create'] as const)('keeps distinct on-disk originals through a tool %s and two restarts', async (kind) => {
+      const first = 'café.txt'
+      const second = first.normalize('NFD')
+      write(first, 'first original')
+      // A volume that aliases both spellings has only one original to restore.
+      const distinct = read(second) === null
+      if (distinct && kind !== 'create') write(second, 'second original')
+      const original = [read(first), read(second)]
+      const service = create()
+      await begin(service)
+      const run = await service.recorder.beginCommand(taskId)
+      write(first, 'command result')
+      if (distinct && kind !== 'create') write(second, 'second draft')
+      const request = { ...input, path: second, kind: kind === 'delete' ? 'delete' as const : 'write' as const }
+      const result = await service.recorder.prepareWrite(request)
+      const granted = result.ok ? result : await service.recorder.prepareWrite({ ...request, customerAcceptedEdit: result.currentVersion })
+      if (!granted.ok) throw new Error(granted.reason)
+      if (kind === 'delete') fs.unlinkSync(at(second))
+      else write(second, 'tool result')
+      await service.recorder.settleWrite(taskId, granted.changeId)
+      await service.recorder.finishCommand(run)
+      await service.recorder.finishTask(taskId, 'completed')
+      const final = [read(first), read(second)]
+
+      const reopened = create()
+      const preview = unwrap(await reopened.domain.previewRollback({ taskId, scope: 'whole-task' }))
+      const { record } = await rollBack(reopened, {
+        customerFileChoices: preview.customerModifiedFiles.map(({ fileChangeId }) => ({ fileChangeId, decision: 'overwrite' })),
+      })
+      expect([read(first), read(second)]).toEqual(original)
+      expect(record.affectedFileChangeIds).toHaveLength(distinct ? 2 : 1)
+      const restored = unwrap(await create().domain.undoRollback({ taskId, rollbackRecordId: record.rollbackRecordId }))
+      expect(restored.undoneRecord.undoOutcome).toBe('all-succeeded')
+      expect([read(first), read(second)]).toEqual(final)
+    })
+
     it.each(['modified', 'deleted', 'created'])('undoes both steps after the command %s the file and the tool wrote it', async (operation) => {
       if (operation !== 'created') write('a.txt', 'before')
       const service = create()

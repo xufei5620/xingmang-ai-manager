@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { cleanupRecheckMs, createCleanupClock } from '../cleanup-clock'
@@ -48,7 +49,7 @@ import {
   type ProjectFolder,
 } from './file-state'
 import { createCommandOriginalShelf, noOriginals, type CommandOriginalLimits, type CommandOriginals } from './command-originals'
-import { compareScans, FOLDER_SCAN_LIMITS, scanFolder, type FolderScan, type FolderScanChange, type FolderScanLimits } from './folder-scan'
+import { compareScans, FOLDER_SCAN_LIMITS, scanFolder, type FolderScan, type FolderScanChange, type FolderScanLimits, type ScannedFile } from './folder-scan'
 import {
   CopySpaceError,
   createTaskStore,
@@ -278,11 +279,61 @@ function versionOf(fingerprint: FileFingerprint | null): string {
   return fingerprint ? `${fingerprint.size}:${fingerprint.sha256 ?? fingerprint.mtimeMs}` : 'missing'
 }
 
+/**
+ * fileKey 可以保守地拦住可能相同的位置，却不能证明两份原件相同。扫描表里一个键只留
+ * 最后一项，按磁盘实际名字补齐同键的其他文件。仍用原来的时间和条数上限，核不齐就停。
+ */
+async function scanCommandFiles(folder: ProjectFolder, limits: FolderScanLimits): Promise<FolderScan> {
+  const started = Date.now()
+  const scan = await scanFolder(folder, limits)
+  if (!scan.complete || process.platform === 'linux' || !scan.files.size) return scan
+  const files = new Map<string, ScannedFile>()
+  const incomplete = { complete: false, files }
+  const parents = new Set<string>()
+  for (const key of scan.files.keys()) {
+    for (let parent = path.posix.dirname(key); parent !== '.' && !parents.has(parent); parent = path.posix.dirname(parent)) parents.add(parent)
+  }
+  // 只读有记录的目录的名字。已有项沿用第一次扫描，额外发现的同名项不复用旧副本。
+  const pending = ['']
+  let entries = 0
+  let matched = 0
+  try {
+    while (pending.length) {
+      const parent = pending.pop() ?? ''
+      const directory = await fs.promises.opendir(path.join(folder.real, parent))
+      for await (const entry of directory) {
+        if (++entries > limits.maxEntries || Date.now() - started > limits.maxDurationMs) return incomplete
+        const relative = parent ? `${parent}/${entry.name}` : entry.name
+        const key = fileKey(relative)
+        if (entry.isDirectory()) {
+          if (parents.has(key)) pending.push(relative)
+          continue
+        }
+        const known = scan.files.get(key)
+        if (!known) continue
+        if (known.relative === relative) {
+          files.set(relative, known)
+          matched += 1
+          continue
+        }
+        const file = resolveFolderFile(folder, relative)
+        const stats = await statFolderFile(file.absolute)
+        if (!stats || file.relative !== relative) return incomplete
+        const stamp = `${stats.size}:${stats.mtimeMs}:${stats.ino}`
+        files.set(relative, { relative, stamp, size: stats.size, link: false, version: null })
+      }
+    }
+  } catch {
+    return incomplete
+  }
+  return { complete: matched === scan.files.size, files }
+}
+
 function describeOperation(change: StoredChange): TaskFileOperation {
   if (change.operation) return change.operation
   if (change.originalPath === null) return 'created'
   if (change.currentPath === null) return 'deleted'
-  return fileKey(change.originalPath) === fileKey(change.currentPath) ? 'modified' : 'moved'
+  return change.originalPath === change.currentPath ? 'modified' : 'moved'
 }
 
 function shownPath(change: StoredChange): string {
@@ -291,7 +342,7 @@ function shownPath(change: StoredChange): string {
 
 function changePaths(change: StoredChange): ReadonlyArray<string> {
   const paths = [change.originalPath, change.currentPath].filter((value) => value !== null)
-  return [...new Map(paths.map((value) => [fileKey(value), value])).values()]
+  return [...new Set(paths)]
 }
 
 /** 只挪了位置、内容没动，也没留副本：挪回去就行。 */
@@ -300,20 +351,19 @@ function isMoveOnly(change: StoredChange): boolean {
 }
 
 function expectedAt(change: StoredChange, relative: string): FileFingerprint | null {
-  return change.currentPath !== null && fileKey(change.currentPath) === fileKey(relative) ? change.after : null
+  return change.currentPath === relative ? change.after : null
 }
 
 function originalAt(change: StoredChange, relative: string): FileFingerprint | null {
-  return change.originalPath !== null && fileKey(change.originalPath) === fileKey(relative) ? change.before : null
+  return change.originalPath === relative ? change.before : null
 }
 
 /** 例如先把 A 移到 B，又新建 A。撤销前要先腾出 A，恢复时则先把原件移回 B。 */
 function occupyingChange(task: StoredTask, change: StoredChange): StoredChange | undefined {
   if (!change.originalPath) return undefined
-  const key = fileKey(change.originalPath)
-  if (change.currentPath && fileKey(change.currentPath) === key) return undefined
+  if (change.currentPath === change.originalPath) return undefined
   return task.changes.find((other) => other !== change && other.operation === null && other.status !== 'rolled-back'
-    && !other.supersededBy && other.currentPath && fileKey(other.currentPath) === key)
+    && !other.supersededBy && other.currentPath === change.originalPath)
 }
 
 function rollbackOrder(task: StoredTask, wanted: ReadonlySet<string>): StoredChange[] | null {
@@ -570,16 +620,16 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   }
 
   /** 这个文件在这一组命令开始前是什么样。 */
-  function startOf({ before, originals, settled }: CommandGroup, key: string): FileStart {
-    return settled.get(key) ?? { existed: before.files.has(key), copy: originals.copies.get(key) ?? null }
+  function startOf({ before, originals, settled }: CommandGroup, relative: string): FileStart {
+    return settled.get(relative) ?? { existed: before.files.has(relative), copy: originals.copies.get(relative) ?? null }
   }
 
   /** 命令还没结束，扫描结果还没登记。写入前就要用这一组的起点，不能把中间稿当成原件。 */
   function startBeforeTool(task: StoredTask, file: FolderFile, group: CommandGroup): FileStart | undefined {
     // 移走的原件归移动那一项，新建同名文件不能再把它领走。
     if (task.changes.some((item) => item.status !== 'rolled-back' && !item.supersededBy
-      && item.originalPath && fileKey(item.originalPath) === file.key && item.currentPath && fileKey(item.currentPath) !== file.key)) return
-    const start = startOf(group, file.key)
+      && item.originalPath === file.relative && item.currentPath && item.currentPath !== file.relative)) return
+    const start = startOf(group, file.relative)
     // scanFolder 跳过的位置，清单里没有不代表原先不存在。
     if (!start.existed && (/(^|\/)(\.git|node_modules)\//.test(file.key) || /(^|\/)(\.ds_store|thumbs\.db)$/i.test(file.key))) return
     return start
@@ -805,8 +855,8 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     const group = runningCommand(task)?.group
     // 还没跑完的命令可能再改一次这个文件，那时还要靠这一份原件。
     if (group && (change.source === 'command-diff-scan' || group.earlierChanges.has(change.changeId)
-      || copy && startOf(group, fileKey(relative)).copy?.copyId === copy.copyId)) {
-      group.settled.set(fileKey(relative), { existed: change.originalPath !== null, copy })
+      || copy && startOf(group, relative).copy?.copyId === copy.copyId)) {
+      group.settled.set(relative, { existed: change.originalPath !== null, copy })
       if (copy) originalShelf.takeBack(task, copy)
       return
     }
@@ -893,7 +943,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
 
   async function countEditsAfterRollback(folder: ProjectFolder, change: StoredChange, { file, owners }: AppliedFile): Promise<number> {
     // 一个位置只算在最后把文件放到这里的那一项上，不能再算成同名新文件的修改。
-    const owns = (relative: string) => owners.get(fileKey(relative)) === file
+    const owns = (relative: string) => owners.get(relative) === file
     let count = 0
     if (file.moved) {
       if (await isRestored(folder, change, file)) return 0
@@ -1034,7 +1084,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       for (const file of rollback.files) {
         if (file.state !== 'done' && file.state !== 'undo-pending' && file.state !== 'kept') continue
         // 选择保留后，原件仍占着这个位置，下一次点恢复时也一样。
-        for (const relative of rollbackPaths(file)) owners.set(fileKey(relative), file)
+        for (const relative of rollbackPaths(file)) owners.set(relative, file)
         if (file.state !== 'kept') applied.set(file.changeId, summary.undoUnavailableReason ?? blocked.get(file) ?? { file, owners })
       }
     }
@@ -1170,7 +1220,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         steps.push({ path: relative, saved: null, savedCopy: null, target })
         continue
       }
-      const earlier = previous?.steps.find((step) => fileKey(step.path) === fileKey(relative))
+      const earlier = previous?.steps.find((step) => step.path === relative)
       steps.push(earlier && await matches(folder, relative, target) ? earlier : await keepCurrent(task, folder, relative, target))
     }
     return { ...base, moved: null, steps, recycled: change.originalPath === null }
@@ -1204,12 +1254,11 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     const seen = new Map<string, string>()
     for (const file of files) {
       for (const relative of rollbackPaths(file)) {
-        const key = fileKey(relative)
-        if (seen.has(key)) continue
+        if (seen.has(relative)) continue
         try {
-          seen.set(key, versionOf(await inspect(resolveFolderFile(folder, relative))))
+          seen.set(relative, versionOf(await inspect(resolveFolderFile(folder, relative))))
         } catch {
-          seen.set(key, 'unreadable')
+          seen.set(relative, 'unreadable')
         }
       }
     }
@@ -1219,7 +1268,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   async function undoFile(task: StoredTask, folder: ProjectFolder, change: StoredChange, file: StoredRollbackFile, seen: Map<string, string>): Promise<void> {
     async function checked(target: FolderFile): Promise<FileFingerprint | null> {
       const current = await inspect(target)
-      if (versionOf(current) !== seen.get(target.key)) throw new FileChangedError()
+      if (versionOf(current) !== seen.get(target.relative)) throw new FileChangedError()
       return current
     }
     if (file.moved) {
@@ -1232,8 +1281,8 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       }
       if (await statFolderFile(destination.absolute)) throw new UnrecoverableFileError('恢复的位置已有同名文件，无法恢复。')
       await moveFile(folder, back, destination, current)
-      seen.set(back.key, versionOf(null))
-      seen.set(destination.key, versionOf(current))
+      seen.set(back.relative, versionOf(null))
+      seen.set(destination.relative, versionOf(current))
       return
     }
     for (const step of [...file.steps].reverse()) {
@@ -1257,7 +1306,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       if (step.saved && step.savedCopy) {
         await placeCopy({ folder, target, copyPath: store.copyPath(task, step.savedCopy), original: step.saved, current, maximumBytes: limits.maxSingleFileBytes })
       }
-      seen.set(target.key, versionOf(step.saved))
+      seen.set(target.relative, versionOf(step.saved))
     }
   }
 
@@ -1273,9 +1322,8 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
 
   /** 命令前留过原样的，登记成平常的一条改动，能撤销也能恢复；没留下的只列出来。 */
   async function describeCommandChange(folder: ProjectFolder, item: FolderScanChange, group: CommandGroup, by: CommandRunner): Promise<StoredChange | null> {
-    const key = fileKey(item.relative)
-    const { copy } = startOf(group, key)
-    const originalPath = item.operation === 'created' ? null : group.before.files.get(key)?.relative ?? item.relative
+    const { copy } = startOf(group, item.relative)
+    const originalPath = item.operation === 'created' ? null : item.relative
     const base = {
       changeId: randomUUID(), originalPath, before: null, copy: null, after: null, pending: null, ...by, source: 'command-diff-scan',
       oversized: false, uncertain: false, supersededBy: null, status: 'active', updatedAt: timestamp(),
@@ -1297,7 +1345,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   async function checkCommand(command: RunningCommand): Promise<CommandCheck> {
     const { task, before, originals, group } = command
     const folder = openFolder(task)
-    const after = folder && before.complete ? await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS).catch(() => null) : null
+    const after = folder && before.complete ? await scanCommandFiles(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS).catch(() => null) : null
     if (!folder || !after?.complete) {
       await invalidateUnchecked(task, await tasksOf(task.owner))
       await announce(task)
@@ -1315,18 +1363,18 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         for (const relative of [...changePaths(change), ...change.pending?.destination ? [change.pending.destination] : []]) {
           const key = locationKey(other.folder, relative)
           if (change.pending !== null) unsettled.add(key)
-          else if (other === task) tracked.set(key, change)
+          else if (other === task) tracked.set(relative, change)
           else if (await matches(home, relative, expectedAt(change, relative)).catch(() => false)) elsewhere.add(key)
         }
       }
     }
     const items = [...compareScans(before, after)]
-    const listedItems = new Set(items.map(({ relative }) => fileKey(relative)))
+    const listedItems = new Set(items.map(({ relative }) => relative))
     for (const change of new Set(tracked.values())) {
       // 同一组里别的命令刚登记的，后来又变了，这一条自己前后比却看不出来：开始前没有，现在也没有。
       const relative = shownPath(change)
-      if ((lastChecked.get(change) ?? 0) <= group.at || listedItems.has(fileKey(relative)) || await matches(folder, relative, change.after).catch(() => true)) continue
-      const present = after.files.get(fileKey(relative))
+      if ((lastChecked.get(change) ?? 0) <= group.at || listedItems.has(relative) || await matches(folder, relative, change.after).catch(() => true)) continue
+      const present = after.files.get(relative)
       items.push({ relative, operation: present ? 'modified' : 'deleted', sizeBytes: present?.size ?? null })
     }
     const changed: FolderScanChange[] = []
@@ -1339,19 +1387,18 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         continue
       }
       if (elsewhere.has(key)) continue
-      const change = tracked.get(key)
+      const change = tracked.get(item.relative)
       if (change && await matches(folder, item.relative, expectedAt(change, item.relative)).catch(() => false)) {
         // 工具等确认时先记下的，仍要让这次命令报告改动和检查文件占用。
         if (change.source === 'command-diff-scan' && change.uncertain && !lastChecked.has(change) && !group.earlierChanges.has(change.changeId)) changed.push(item)
         lastChecked.set(change, checkedAt)
         continue
       }
-      const fileId = fileKey(item.relative)
-      const start = startOf(group, fileId)
+      const start = startOf(group, item.relative)
       // 只碰了一下时间，内容还是原来的。
       if (!change && start.copy && await matches(folder, item.relative, start.copy.fingerprint).catch(() => false)) continue
       // 前面的命令改过、这一条没再改的，照样要能撤销，但不算这一条改的。
-      const own = group.before === before ? undefined : originals.copies.get(fileId)
+      const own = group.before === before ? undefined : originals.copies.get(item.relative)
       if (change || !own || !await matches(folder, item.relative, own.fingerprint).catch(() => false)) changed.push(item)
       if (change) {
         // 扫描只知道命令期间内容变了，不能排除客户也按了保存。全是命令改出来的那种，
@@ -1365,7 +1412,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         await discardIfUnchanged(task, change, item.relative)
         continue
       }
-      noteRewrite(task, [fileId])
+      noteRewrite(task, [fileKey(item.relative)])
       // 前面的命令刚建、这一条又删掉的，跟开始前一样，没有东西可列。
       if (!start.existed && item.operation === 'deleted') continue
       untracked.push({ ...item, operation: start.existed ? item.operation === 'deleted' ? 'deleted' : 'modified' : 'created' })
@@ -1374,7 +1421,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     let listed = task.changes.filter(({ source }) => source === 'command-diff-scan').length
     let truncated = false
     for (const item of [...untracked.filter(({ operation }) => operation !== 'created'), ...untracked.filter(({ operation }) => operation === 'created')]) {
-      const known = task.changes.find((entry) => entry.operation !== null && fileKey(shownPath(entry)) === fileKey(item.relative))
+      const known = task.changes.find((entry) => entry.operation !== null && shownPath(entry) === item.relative)
       if (known) {
         known.operation = item.operation
         known.updatedAt = timestamp()
@@ -1447,12 +1494,12 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         const destination = input.kind === 'move' ? resolveFolderFile(folder, input.destination ?? '') : null
         const stats = await statFolderFile(file.absolute)
         if (!stats && input.kind !== 'write') return { ok: false, reason: 'file-missing', customerMessage: '没有找到此文件。' }
-        if (destination && destination.key !== file.key && await statFolderFile(destination.absolute)) {
+        if (destination && destination.relative !== file.relative && await statFolderFile(destination.absolute)) {
           return { ok: false, reason: 'destination-exists', customerMessage: '目标位置已有同名文件。' }
         }
         const present = stats ? await inspect(file) : null
         if (stats && !present) throw new SourceChangedError()
-        let change = task.changes.find((item) => item.operation === null && item.status !== 'rolled-back' && item.supersededBy === null && fileKey(shownPath(item)) === file.key)
+        let change = task.changes.find((item) => item.operation === null && item.status !== 'rolled-back' && item.supersededBy === null && shownPath(item) === file.relative)
         const isNew = change === undefined
         const command = isNew ? runningCommand(task) : undefined
         const start = command && startBeforeTool(task, file, command.group)
@@ -1559,7 +1606,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       const task = await enqueue(() => requireTask(taskId))
       const folder = reopenProjectFolder(task.folder)
       const startedAt = Date.now()
-      const scan = await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS)
+      const scan = await scanCommandFiles(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS)
       // 看文件夹的工夫任务可能已经结束，再留就没人来收了。
       const { complete, copies, missing } = await enqueue(async () => running.has(keyOf(task)) ? keepOriginals(task, folder, scan, startedAt) : noOriginals)
       return { complete, kept: copies.size, missing }
@@ -1577,7 +1624,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       const fresh = justKept.get(keyOf(task))
       const startedAt = Date.now()
       const recent = fresh && startedAt - fresh.at < justKeptMs ? fresh : null
-      const before = recent?.before ?? await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS)
+      const before = recent?.before ?? await scanCommandFiles(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS)
       const commandRunId = randomUUID()
       await enqueue(async () => {
         // 等着的时候别的命令又留过一份，这一份可能已经收走了。
@@ -1914,7 +1961,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         if (choices.get(fileChangeId) === 'skip') return false
         if (!choices.has(fileChangeId) || !confirmation || confirmation.sessionRevision !== lease.sessionRevision || confirmation.expiresAt <= now().getTime()) return true
         const file = files.find(({ changeId }) => changeId === fileChangeId)
-        return !file || rollbackPaths(file).some((relative) => confirmation.versions.get(fileKey(relative)) !== seen.get(fileKey(relative)))
+        return !file || rollbackPaths(file).some((relative) => confirmation.versions.get(relative) !== seen.get(relative))
       })
       if (askAgain) {
         restoreChoices.set(rollback, { sessionRevision: lease.sessionRevision, expiresAt: now().getTime() + previewLifetimeMs, versions: seen })
