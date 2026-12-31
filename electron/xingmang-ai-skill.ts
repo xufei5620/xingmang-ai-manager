@@ -1859,15 +1859,23 @@ function skillFilePresent(file: string): boolean {
 
 async function installedSkillKeyIds(directory: string, siteId: 'solov' | 'solov-api'): Promise<number[]> {
   if (!skillFilePresent(path.join(directory, 'SKILL.md'))) return []
-  // images 也可能是客户自己的技能。没有清单的旧版本仍可按随包文件认出。
+  const file = path.join(directory, XINGMANG_AI_CONFIG_FILE)
+  // images 也可能是客户自己的技能。认不出归属但仍有画图入口时，保留密钥，不读客户的配置。
   if (path.basename(directory) === XINGMANG_AI_SKILL_DIRECTORY
     && !skillFilePresent(path.join(directory, XINGMANG_AI_MANAGED_MANIFEST_FILE))
-    && !await isShippedSkillDirectory(directory)) return []
+    && !await isShippedSkillDirectory(directory)) {
+    if (skillFilePresent(file) && (skillFilePresent(path.join(directory, 'scripts', 'generate.mjs'))
+      || skillFilePresent(path.join(directory, 'scripts', 'mcp-server.mjs')))) {
+      throw new Error('无法确认画图技能的归属')
+    }
+    return []
+  }
 
-  const file = path.join(directory, XINGMANG_AI_CONFIG_FILE)
   const raw = await readSafeUtf8File(file, '星芒AI Skill 配置', MAX_SKILL_CONFIG_BYTES)
-  if (raw === null && !localPathPresentSync(file)) return []
-  if (raw === null) throw new Error('无法确认画图技能配置')
+  if (raw === null) {
+    if (localPathPresentSync(file)) throw new Error('无法确认画图技能配置')
+    return []
+  }
   const record: unknown = JSON.parse(raw)
   if (!isRecord(record)) throw new Error('星芒AI Skill 配置格式错误')
   const slots = [[record.apiKey, record.keyId], [record.codexApiKey, record.codexKeyId]]
@@ -1875,8 +1883,8 @@ async function installedSkillKeyIds(directory: string, siteId: 'solov' | 'solov-
   if (!slots.length) return []
 
   // 两个画图脚本实际使用 origin。这里只核对归属，不改变线路选择或允许写入的地址。
-  if ('baseUrl' in record && typeof record.baseUrl !== 'string') throw new Error('画图技能地址格式错误')
-  const baseUrl = typeof record.baseUrl === 'string' && record.baseUrl.trim() ? record.baseUrl.trim() : XINGMANG_AI_DEFAULT_BASE_URL
+  if (record.baseUrl !== undefined && typeof record.baseUrl !== 'string') throw new Error('画图技能地址格式错误')
+  const baseUrl = record.baseUrl?.trim() || XINGMANG_AI_DEFAULT_BASE_URL
   assertSafeBaseUrl(baseUrl)
   if (!relaySiteKnownOrigins(siteId).includes(new URL(baseUrl).origin)) return []
   return slots.map(([key, id]) => {

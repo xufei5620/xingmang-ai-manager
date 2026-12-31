@@ -2425,6 +2425,20 @@ describe('followXingmangAiSkillRoute', () => {
       await expect(readInstalledXingmangAiSkillKeyIds(home, 'solov')).resolves.toEqual([image.id, codex.id])
     })
 
+    it('does not discard the current drawing tools when their ownership cannot be confirmed', async () => {
+      const home = await temporaryHome()
+      const directory = resolveXingmangAiSkillDirectories(home)[0]
+      await copyDirectory(bundledRoot, directory)
+      await fs.promises.appendFile(path.join(directory, 'SKILL.md'), '\nUser notes\n')
+      const file = path.join(directory, XINGMANG_AI_CONFIG_FILE)
+      const raw = JSON.stringify(config)
+      await writeFile(file, raw)
+      await expect(readInstalledXingmangAiSkillKeyIds(home, 'solov')).rejects.toThrow('无法核实画图技能')
+      expect(await readFile(file, 'utf8')).toBe(raw)
+      await rm(file)
+      await expect(readInstalledXingmangAiSkillKeyIds(home, 'solov')).resolves.toEqual([])
+    })
+
     it('uses the same origin as the drawing tools for both slots without crossing sites', async () => {
       const home = await temporaryHome()
       const file = await writeSkillConfig(home, '')
