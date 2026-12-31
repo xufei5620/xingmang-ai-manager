@@ -763,7 +763,7 @@ describe('main process launch install', () => {
     const undo = backOff.indexOf('undoLaunchInstallAttempt(pendingUpdateRecord, attempt)')
     expect(undo).toBeGreaterThan(0)
     expect(undo).toBeLessThan(backOff.indexOf('updaterService.setLaunchInstallNotice(null)'))
-    expect(backOff.indexOf('updaterService.setLaunchInstallNotice(null)')).toBeLessThan(backOff.indexOf('updaterService.install()'))
+    expect(backOff.indexOf('updaterService.setLaunchInstallNotice(null)')).toBeLessThan(backOff.indexOf('updaterService.install({'))
   })
 })
 
@@ -775,21 +775,40 @@ describe('quitting during the launch install notice', () => {
   const version = '0.2.28'
   const original = { downloadedVersion: version, attemptedVersion: '0.2.25', quitAttemptedVersion: null, backgroundInstall: null }
 
-  async function fixture(waitForWrite?: Promise<void>) {
+  async function fixture(waitForWrite?: Promise<void>, options: {
+    closeCanvas?: () => Promise<boolean>
+    remember?: () => Promise<void>
+    waitForUndo?: Promise<void>
+    cleanupFails?: boolean
+  } = {}) {
     const snapshot: UpdateSnapshot = {
       phase: 'downloaded', currentVersion: '0.2.27', availableVersion: version, downloadId: 1,
       releaseName: null, releaseNotesText: null, checkedAt: null, progress: null, error: null, development: false,
     }
     let saved: PendingUpdateRecord = { ...original }
-    const write = vi.fn(async (record: PendingUpdateRecord) => { await waitForWrite; saved = { ...record } })
-    const install = vi.fn(() => saved.attemptedVersion)
+    const write = vi.fn(async (record: PendingUpdateRecord, stage = false) => {
+      await (record.attemptedVersion === version ? waitForWrite : options.waitForUndo)
+      const commit = () => { saved = { ...record } }
+      if (!stage) commit()
+      return commit
+    })
+    const install = vi.fn((automatic?: { beforeHandoff(): void }) => {
+      automatic?.beforeHandoff()
+      return saved.attemptedVersion
+    })
     const quit = vi.fn()
     const error = vi.fn()
     const lifecycle = createWindowLifecycle({
-      readPreference: () => 'quit', trayAvailable: () => true, requestCloseDecision: async () => 'quit',
+      readPreference: () => options.remember ? 'ask' : 'quit', trayAvailable: () => true,
+      requestCloseDecision: async () => ({ decision: 'quit' as const, remember: true }),
+      closeCanvas: options.closeCanvas, rememberCloseBehavior: options.remember,
       confirmQuit: () => selectQuitUpdate(() => snapshot) ? 'install-update' : 'quit',
       installDownloadedUpdate: () => { install() },
-      prepareToQuit: async () => { await vm.runInContext('stopLaunchInstall()', context) },
+      prepareToQuit: async () => {
+        const pending = vm.runInContext('stopLaunchInstall()', context)
+        if (options.cleanupFails) throw new Error('workbench cleanup failed')
+        await pending
+      },
       flushWindowState: async () => {}, show: vi.fn(), hide: vi.fn(), quit, onError: error,
     })
     const context = vm.createContext({
@@ -797,7 +816,7 @@ describe('quitting during the launch install notice', () => {
       launchInstallWork: () => [], mainWindowShown: true, acceleration: null, dropBackgroundInstall: vi.fn(),
       process: { platform: 'win32' }, systemService: { inspectInstallationQueue: () => null }, resolveInterruptibleInstallTask: () => null,
       windowsCliExecution: {}, desktopNotifications: { announce: vi.fn() }, runtimeLog: { log: vi.fn(), exception: error },
-      pendingUpdateRecord: { ...saved }, pendingUpdateStore: { write }, version, setTimeout,
+      pendingUpdateRecord: { ...saved }, pendingUpdateStore: { write, stageAttempt: (record: PendingUpdateRecord) => write(record, true) }, version, setTimeout,
       updaterService: {
         getState: () => ({ ...snapshot }), autoUpdateEnabled: () => true, install,
         setLaunchInstallNotice(notice: LaunchInstallNotice | null) {
@@ -845,6 +864,59 @@ describe('quitting during the launch install notice', () => {
     expect(error).not.toHaveBeenCalled()
   })
 
+  it.each(['requestQuit', 'requestClose', 'remember'] as const)('lets %s finish across the end of the notice without racing the installer', async (action) => {
+    const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+    const { lifecycle, snapshot, install, quit, read, error } = await fixture(undefined, action === 'remember'
+      ? { remember: () => delay(280) }
+      : { closeCanvas: async () => { await delay(410); return true } })
+    await vi.advanceTimersByTimeAsync(LAUNCH_INSTALL_NOTICE_MS - 220)
+    const closing = lifecycle[action === 'remember' ? 'requestClose' : action]()
+    await vi.advanceTimersByTimeAsync(420)
+    expect(await closing).toBe('quit-requested')
+    expect(install).not.toHaveBeenCalled()
+    expect(quit).toHaveBeenCalledOnce()
+    expect(read()).toEqual(original)
+    expect(resolvePreviousAutoInstallFailure(version, snapshot.currentVersion, read())).toBeNull()
+    expect(error).not.toHaveBeenCalled()
+  })
+
+  it('resumes the same notice only after a close was cancelled', async () => {
+    let stay!: () => void
+    const { lifecycle, install, quit, read } = await fixture(undefined, {
+      closeCanvas: () => new Promise<boolean>((resolve) => { stay = () => resolve(false) }),
+    })
+    await vi.advanceTimersByTimeAsync(LAUNCH_INSTALL_NOTICE_MS - 220)
+    const closing = lifecycle.requestQuit()
+    await vi.advanceTimersByTimeAsync(420)
+    expect(install).not.toHaveBeenCalled()
+    expect(read()).toEqual(original)
+    stay()
+    expect(await closing).toBe('cancelled')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(install).toHaveBeenCalledOnce()
+    expect(install).toHaveReturnedWith(version)
+    expect(quit).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])('keeps a restart clean when undo is still blocked and cleanup failure is %s', async (cleanupFails) => {
+    let release!: () => void
+    const { lifecycle, snapshot, install, quit, read, write } = await fixture(
+      new Promise<void>((resolve) => { release = resolve }),
+      { waitForUndo: new Promise<void>(() => {}), cleanupFails },
+    )
+    await vi.advanceTimersByTimeAsync(LAUNCH_INSTALL_NOTICE_MS)
+    expect(write).toHaveBeenCalledOnce()
+    const closing = lifecycle.requestQuit()
+    await vi.advanceTimersByTimeAsync(0)
+    release()
+    await vi.advanceTimersByTimeAsync(2_001)
+    expect(await closing).toBe('quit-requested')
+    expect(quit).toHaveBeenCalledOnce()
+    expect(install).not.toHaveBeenCalled()
+    expect(resolvePreviousAutoInstallFailure(version, snapshot.currentVersion, read())).toBeNull()
+    expect(read()).toEqual(original)
+  })
+
   it('waits for the pending write and restores the previous attempt if quitting while saving', async () => {
     let release!: () => void
     const { lifecycle, write, install, quit, read, error } = await fixture(new Promise<void>((resolve) => { release = resolve }))
@@ -877,7 +949,10 @@ describe('main process update install handoff', () => {
     expect(quit.slice(notice, record)).toContain('if (!update.isCurrent())')
     expect(quit.slice(record, dialog)).toContain('confirmedQuitUpdate = update')
     expect(quit.slice(dialog, handoff)).toContain('confirmedQuitUpdate = update')
-    expect(quit.slice(handoff, quit.indexOf('updaterService.install()', handoff))).toContain('if (!confirmedQuitUpdate?.isCurrent()) return undoInterruptedQuitInstall()')
+    const dispatch = quit.indexOf('updaterService.install({', handoff)
+    expect(dispatch).toBeGreaterThan(handoff)
+    expect(quit.slice(handoff, dispatch)).toContain('if (!confirmedQuitUpdate?.isCurrent()) return undoInterruptedQuitInstall()')
+    expect(quit.indexOf('updaterService.install()', handoff)).toBeGreaterThan(dispatch)
   })
 
   it('routes both manual install actions through the same confirmation of the selected download', () => {

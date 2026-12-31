@@ -46,6 +46,25 @@ describe('window close coordination', () => {
     expect(options.prepareToQuit).toHaveBeenNthCalledWith(2, 'quit')
   })
 
+  it.each(['requestClose', 'requestQuit'] as const)('lets the installer own cleanup if %s comes after update preparation starts', async (action) => {
+    const ready = deferred<void>()
+    const { options, lifecycle } = fixture({
+      readPreference: () => 'quit',
+      prepareToQuit: vi.fn(() => ready.promise),
+    })
+    const preparing = lifecycle.prepareUpdateQuit()
+    const closing = lifecycle[action]()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(options.prepareToQuit).toHaveBeenCalledOnce()
+    ready.resolve()
+    await preparing
+    expect(await closing).toBe('quit-requested')
+    expect(options.quit).not.toHaveBeenCalled()
+    expect(lifecycle.abortUpdateQuit()).toBe(true)
+    expect(await lifecycle.requestQuit()).toBe('quit-requested')
+    expect(options.quit).toHaveBeenCalledOnce()
+  })
+
   it('keeps the window visible when the tray preference cannot be fulfilled', async () => {
     const { options, lifecycle } = fixture({ readPreference: () => 'tray', trayAvailable: () => false })
     expect(await lifecycle.requestClose()).toBe('kept-visible')

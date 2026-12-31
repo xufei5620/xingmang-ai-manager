@@ -309,6 +309,7 @@ export interface UpdateClient {
 
 /** 自动安装的记录只在交给系统前生效。手动确认不受退回后的自动更新暂停限制。 */
 interface AutomaticInstall {
+  interrupted?(): boolean
   beforeHandoff(): void
   cancelled(): void
 }
@@ -1821,7 +1822,7 @@ export function createUpdaterService(
     // before dispatch, while this attempt still owns the window and its abort signal.
     const canLaunch = () => {
       if (stopIfSuperseded()) return false
-      if (automatic && (!autoDownload() || downloadedBelowMinimum())) {
+      if (automatic && (automatic.interrupted?.() || !autoDownload() || downloadedBelowMinimum())) {
         // 等退出清理、包复核或授权前写记录时，紧急更新可能解除，也可能换了最低版本。
         abortInstallQuit()
         emit({ launchInstallNotice: null, error: null })

@@ -32,7 +32,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { macKeychainUpdateHint } from './mac-keychain-update-copy'
-import { ensureSafeDataDirectory, readSafeUtf8FileSync, writeAtomicSafeUtf8File } from './safe-local-data'
+import { assertSafeDataFile, ensureSafeDataDirectory, readSafeUtf8FileSync, renameWithTransientRetrySync, writeAtomicSafeUtf8File } from './safe-local-data'
+import { resolveRelocatedPath } from './relocated-folders'
 import { resolveInstallableUpdateOnQuit } from './quit-blocking-tasks'
 import { uiPageNames } from './ui-page-names'
 import { updateInstallLaunchTimeoutCode, type UpdateInstallMethod, type UpdateSnapshot } from './updater'
@@ -480,10 +481,32 @@ export function previousAutoInstallFailureMessage(platform: NodeJS.Platform, rol
 export interface PendingUpdateStore {
   read(): PendingUpdateRecord
   write(record: PendingUpdateRecord): Promise<void>
+  /** 先写稳内容，返回的函数在交给系统前同步替换正式记录。中途退出仍读到上一份。 */
+  stageAttempt(record: PendingUpdateRecord): Promise<() => void>
 }
 
 export function createPendingUpdateStore(options: { filePath: string }): PendingUpdateStore {
   if (!path.isAbsolute(options.filePath)) throw new Error('自动更新记录必须使用绝对路径。')
+  // 普通写入（刚下载完、清掉旧记录）也排在同一队，不能在交接后才写回旧内容。
+  let writes = Promise.resolve()
+  let revision = 0
+  function save(file: string, record: PendingUpdateRecord) {
+    const value = {
+      version: 1,
+      downloadedVersion: parseVersion(record.downloadedVersion),
+      attemptedVersion: parseVersion(record.attemptedVersion),
+      quitAttemptedVersion: parseVersion(record.quitAttemptedVersion),
+      backgroundInstall: parseBackgroundInstall(record.backgroundInstall),
+    }
+    const content = `${JSON.stringify(value)}\n`
+    const current = ++revision
+    const saved = writes.then(() => {
+      ensureSafeDataDirectory(path.dirname(file), storeLabel)
+      return writeAtomicSafeUtf8File(file, content, storeLabel)
+    })
+    writes = saved.catch(() => undefined)
+    return { saved, current, content }
+  }
   return {
     read() {
       try {
@@ -493,16 +516,25 @@ export function createPendingUpdateStore(options: { filePath: string }): Pending
         return { ...emptyPendingUpdateRecord }
       }
     },
-    async write(record) {
-      ensureSafeDataDirectory(path.dirname(options.filePath), storeLabel)
-      const value = {
-        version: 1,
-        downloadedVersion: parseVersion(record.downloadedVersion),
-        attemptedVersion: parseVersion(record.attemptedVersion),
-        quitAttemptedVersion: parseVersion(record.quitAttemptedVersion),
-        backgroundInstall: parseBackgroundInstall(record.backgroundInstall),
+    write(record) {
+      return save(options.filePath, record).saved
+    },
+    async stageAttempt(record) {
+      const target = resolveRelocatedPath(options.filePath)
+      // 固定一个备用位置，没来得及交接就退出的内容下次直接覆盖，绝不作为安装历史读取。
+      const staged = `${target}.staged`
+      const { saved, current, content } = save(staged, record)
+      await saved
+      return () => {
+        renameWithTransientRetrySync(staged, target, () => {
+          if (revision !== current || resolveRelocatedPath(options.filePath) !== target
+            || readSafeUtf8FileSync(staged, storeLabel, MAX_STORE_BYTES) !== content) {
+            throw new Error('自动更新记录已变化，请重新检查更新。')
+          }
+          assertSafeDataFile(target, storeLabel)
+        })
+        revision++
       }
-      await writeAtomicSafeUtf8File(options.filePath, `${JSON.stringify(value)}\n`, storeLabel)
     },
   }
 }

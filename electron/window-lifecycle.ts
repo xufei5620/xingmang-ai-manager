@@ -109,6 +109,8 @@ const powerOffQuitWindowMs = 60_000
 
 export interface WindowLifecycle {
   readonly isQuitting: boolean
+  /** 包括关窗选择、保留偏好和等画布回应的时间。取消或缩到托盘后仍能接着更新。 */
+  readonly pendingClose: Promise<WindowCloseResult> | null
   /**
    * 系统已经说过要关机 / 重启 / 注销（Windows 的 query-session-end / session-end，Mac 的
    * noteSystemPowerOff）。confirmQuit 等过东西之后再看一眼：这时不该再记「退出时装过了」。
@@ -147,6 +149,7 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
   let sessionEndQueryUntil = 0
   let sessionEnded = false
   let inFlight: Promise<WindowCloseResult> | null = null
+  let preparingUpdate: Promise<void> | undefined
   let shutdownQuit: Promise<WindowCloseResult> | null = null
   let extendQuitCleanup: Set<() => void> | null = null
   let updateQuit = false
@@ -346,6 +349,10 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
   const request = (quit: boolean): Promise<WindowCloseResult> => {
     if (disposed) return Promise.resolve('cancelled')
     if (quitting) return Promise.resolve('quit-requested')
+    // 安装先接手时，别再跑第二轮退出清理、提前 app.quit() 打断复核。系统关机仍走原来的限时收尾。
+    if (preparingUpdate && !systemShuttingDown()) {
+      return preparingUpdate.then(() => 'quit-requested', () => 'cancelled')
+    }
     if (quit) explicitQuit = true
     if (inFlight) {
       if (quit) options.dismissCloseDecision?.()
@@ -362,17 +369,19 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
 
   const lifecycle: WindowLifecycle = {
     get isQuitting() { return quitting },
+    get pendingClose() { return inFlight },
     get isSystemShuttingDown() { return systemShuttingDown() },
     requestClose: () => request(false),
     requestQuit: () => request(true),
     prepareUpdateQuit() {
       if (quitting) return undefined
       if (disposed) return Promise.reject(new Error('窗口已关闭，无法安装更新'))
-      return prepareQuit('install-update').then(() => {
+      preparingUpdate ??= prepareQuit('install-update').then(() => {
         if (disposed) throw new Error('窗口已关闭，无法安装更新')
         quitting = true
         updateQuit = true
-      })
+      }).finally(() => { preparingUpdate = undefined })
+      return preparingUpdate
     },
     abortUpdateQuit() {
       if (!updateQuit || disposed) return false

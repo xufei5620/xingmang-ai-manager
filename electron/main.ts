@@ -1866,22 +1866,33 @@ if (!hasSingleInstanceLock) {
       ? inspectWindowsElevationCapability({ timeoutMs: 3_000 })
       : Promise.resolve('unknown')
     let updateAccount: WindowsElevationCapability | null = null
-    // 关机可能打断退出时的自动安装，甚至抢在「试过了」写完之前。撤回要排在原写入之后。
+    // 先把记录写到备用位置。退出清理和安装包复核都可能被打断，只有交接才让重开看见这次尝试。
     let quitInstallAttempt: QuitInstallAttempt | null = null
+    let commitQuitInstall: (() => void) | undefined
     let quitInstallWrite = Promise.resolve()
-    const saveQuitInstallRecord = (record: typeof pendingUpdateRecord) => {
-      pendingUpdateRecord = record
-      quitInstallWrite = quitInstallWrite.then(() => pendingUpdateStore.write(record)).catch((cause: unknown) => {
+    const saveQuitInstallRecord = async (record: typeof pendingUpdateRecord) => {
+      const attempt = quitInstallAttempt
+      try {
+        const commit = await pendingUpdateStore.stageAttempt(record)
+        if (attempt && attempt === quitInstallAttempt) commitQuitInstall = () => {
+          commit()
+          pendingUpdateRecord = record
+        }
+      } catch (cause) {
         runtimeLog.exception('updater', 'pending.record-failed', cause)
-      })
-      return quitInstallWrite
+      }
     }
     const undoInterruptedQuitInstall = () => {
+      commitQuitInstall = undefined
       const undone = undoQuitInstallAttempt(pendingUpdateRecord, quitInstallAttempt)
       quitInstallAttempt = null
       if (!undone) return quitInstallWrite
       runtimeLog.log('info', 'updater', 'install.quit-interrupted', '退出时没有开始安装，已撤回本次安装记录')
-      return saveQuitInstallRecord(undone)
+      pendingUpdateRecord = undone
+      quitInstallWrite = pendingUpdateStore.write(undone).catch((cause: unknown) => {
+        runtimeLog.exception('updater', 'pending.record-failed', cause)
+      })
+      return quitInstallWrite
     }
     const { updaterService, serviceStatusMonitor, accelerationNodes, cliModelsAtLaunch, hiddenPaymentMethods } = updateFeed.createUpdater({
       managerDataDirectory,
@@ -2097,6 +2108,7 @@ if (!hasSingleInstanceLock) {
     let launchInstallAwaitingWindow: string | null = null
     let launchInstallStopped = false
     let launchInstallWrite: Promise<void> | undefined
+    let stagedLaunch: LaunchInstallAttempt | null = null
     const stopLaunchInstall = () => {
       // 关窗和托盘退出都走这里。预告不用等，已经开始写的要等它撤回，不能留下「试过了」。
       launchInstallStopped = true
@@ -2107,7 +2119,7 @@ if (!hasSingleInstanceLock) {
       const background = mode === 'background'
       const downloadId = updaterService.getState().downloadId
       const stillInstallable = () => {
-        if (launchInstallStopped || lifecycle.isSystemShuttingDown) return false
+        if (launchInstallStopped || lifecycle.isQuitting || lifecycle.isSystemShuttingDown) return false
         const snapshot = updaterService.getState()
         return snapshot.downloadId === downloadId && shouldStillInstallAtLaunch({
           version,
@@ -2144,6 +2156,8 @@ if (!hasSingleInstanceLock) {
         // 系统通知在专注助手、关了通知的电脑上会被静默吞掉，窗口里同时摆一张同样说法的卡。
         updaterService.setLaunchInstallNotice({ version, ...notice, installAt: Date.now() + LAUNCH_INSTALL_NOTICE_MS })
         await new Promise((resolve) => { setTimeout(resolve, LAUNCH_INSTALL_NOTICE_MS).unref() })
+        // 退出还在等画布或关窗选择时，先让它决定；取消退出不消耗这次自动安装。
+        while (lifecycle.pendingClose && !launchInstallStopped) await lifecycle.pendingClose
         if (launchInstallStopped) return
         if (updaterService.getState().launchInstallNotice?.version !== version || !stillInstallable()) {
           updaterService.setLaunchInstallNotice(null)
@@ -2158,18 +2172,25 @@ if (!hasSingleInstanceLock) {
         })
       }
       const recordAndInstall = async () => {
-        // 交给安装器前仍要先写稳，避免启动失败后反复自动安装。写盘期间也可能收到退出。
+        // 跳框仍要看见这次正在准备的版本，重开却只能看见真正交接过的版本。
         const attempt: LaunchInstallAttempt = { version, previous: pendingUpdateRecord.attemptedVersion }
+        stagedLaunch = attempt
         pendingUpdateRecord = {
           ...pendingUpdateRecord,
           attemptedVersion: version,
           ...(background ? { backgroundInstall: { version, startedAt: Date.now() } } : {}),
         }
-        await pendingUpdateStore.write(pendingUpdateRecord)
+        const commit = await pendingUpdateStore.stageAttempt(pendingUpdateRecord)
+        // 写盘中才点退出时，清理不能等一个反过来还在等退出结果的任务。
+        while (lifecycle.pendingClose && !launchInstallStopped) {
+          launchInstallWrite = undefined
+          await lifecycle.pendingClose
+        }
         if (!stillInstallable()) {
           // 没装就不算试过：先撤「试过了」再收预告卡，跳框看到卡收了时这一版已经不算打开时装接手的，
           // 等聊天、画布这些做完会接着问。
           const undone = undoLaunchInstallAttempt(pendingUpdateRecord, attempt)
+          stagedLaunch = null
           if (undone) {
             pendingUpdateRecord = undone
             await pendingUpdateStore.write(pendingUpdateRecord).catch((cause: unknown) => {
@@ -2182,9 +2203,22 @@ if (!hasSingleInstanceLock) {
           logSkipped()
           return
         }
-        updaterService.install()
+        updaterService.install({
+          interrupted: () => lifecycle.isSystemShuttingDown || stagedLaunch !== attempt,
+          beforeHandoff() {
+            commit()
+            stagedLaunch = null
+          },
+          cancelled() {
+            if (stagedLaunch !== attempt) return
+            pendingUpdateRecord = undoLaunchInstallAttempt(pendingUpdateRecord, attempt) ?? pendingUpdateRecord
+            stagedLaunch = null
+          },
+        })
       }
       const failed = (cause: unknown) => {
+        pendingUpdateRecord = undoLaunchInstallAttempt(pendingUpdateRecord, stagedLaunch) ?? pendingUpdateRecord
+        stagedLaunch = null
         updaterService.setLaunchInstallNotice(null)
         dropBackgroundInstall()
         runtimeLog.exception('updater', 'install.on-launch.failed', cause)
@@ -2234,6 +2268,8 @@ if (!hasSingleInstanceLock) {
     const unsubscribeAutoUpdateInstall = updaterService.subscribe((state) => {
       const downloaded = resolveDownloadedVersionToRecord(state, pendingUpdateRecord)
       if (downloaded) {
+        // 新下载不能顺带把前一份还在复核的安装写成已尝试。
+        pendingUpdateRecord = undoLaunchInstallAttempt(pendingUpdateRecord, stagedLaunch) ?? pendingUpdateRecord
         pendingUpdateRecord = { ...pendingUpdateRecord, downloadedVersion: downloaded }
         void pendingUpdateStore.write(pendingUpdateRecord).catch((cause: unknown) => {
           runtimeLog.exception('updater', 'pending.record-failed', cause)
@@ -4238,9 +4274,7 @@ if (!hasSingleInstanceLock) {
             runtimeLog.log('info', 'window', 'quit.update-later', `系统正在关机、重启或注销，这次不装 ${version}，下次打开再装`)
             return 'quit'
           }
-          // 退出时同一个版本只自动装一次：授权窗被点了「否」时软件已经退了，下次打开要从
-          // 这条记录认出「没装上」，不再每次退出都弹授权窗口。写不进去也照装，最多多问一次。
-          // 记在等完通知之后：等的那一下系统开始关机的话，这条记录会让下次打开不再自动装。
+          // 预先写好「试过了」，交接时才生效。这样授权被拒下次不会再自动问，没发起授权则仍能装。
           if (!update.isCurrent()) return 'quit'
           quitInstallAttempt = { version, previous: pendingUpdateRecord.quitAttemptedVersion ?? null }
           await saveQuitInstallRecord({ ...pendingUpdateRecord, quitAttemptedVersion: version })
@@ -4269,7 +4303,30 @@ if (!hasSingleInstanceLock) {
         confirmedQuitUpdate = null
         // 安装器装完会自己打开新版本，再拉起一次旧进程会和安装器抢同一个目录。
         relaunchRequested = false
-        updaterService.install()
+        // 自动安装被新规则拦下时没有安装错误可等。让正常退出立即接回，别等到二十秒超时。
+        let cancelled: Promise<void> | undefined
+        if (quitInstallAttempt) {
+          const attempt = quitInstallAttempt
+          let finish!: () => void
+          cancelled = new Promise<void>((resolve) => { finish = resolve })
+          updaterService.install({
+            interrupted: () => lifecycle.isSystemShuttingDown || quitInstallAttempt !== attempt,
+            beforeHandoff() {
+              try { commitQuitInstall?.() } catch (cause) {
+                // 退出时写不进记录也照装，沿用原来的退路。
+                runtimeLog.exception('updater', 'pending.record-failed', cause)
+              }
+              commitQuitInstall = undefined
+            },
+            cancelled() {
+              void undoInterruptedQuitInstall()
+              finish()
+            },
+          })
+        } else {
+          updaterService.install()
+        }
+        const untilSettled = (handoff: Promise<void>) => cancelled ? Promise.race([handoff, cancelled]) : handoff
         // Windows 正式版交给提权脚本（S01，bootstrap/updates.ts 同一个判断）：授权、核对都在退出之前，
         // 核对完由更新器自己发起退出，安装程序等星芒退出了才开始装。
         const windowsHandoff = process.platform === 'win32' && app.isPackaged
@@ -4288,7 +4345,7 @@ if (!hasSingleInstanceLock) {
         }
         if (windowsHandoff) {
           runtimeLog.log('info', 'updater', 'install.quit-wait', '退出前等安装程序授权和核对，最多 20 秒')
-          return waitForWindowsUpdateHandoff(updaterService)
+          return untilSettled(waitForWindowsUpdateHandoff(updaterService))
         }
         if (linuxHandoff) {
           runtimeLog.log('info', 'updater', 'install.quit-wait', '退出前等安装包交给安装窗口或命令窗口，最多 20 秒')
@@ -4297,7 +4354,7 @@ if (!hasSingleInstanceLock) {
         }
         app.hide()
         runtimeLog.log('info', 'updater', 'install.quit-wait', '退出前等 Mac 安装器准备好新版本，最多 20 秒')
-        return waitForUpdateInstallFailure(updaterService)
+        return untilSettled(waitForUpdateInstallFailure(updaterService))
       },
       onShutdownQuit: undoInterruptedQuitInstall,
       // Windows 确认关机以后不会再等退出清理。系统代理要还原，连刚启动、还没有会话的后台也要收。

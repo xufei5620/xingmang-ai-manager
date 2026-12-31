@@ -371,6 +371,31 @@ describe('pending update store', () => {
     }
   })
 
+  it.each(['attemptedVersion', 'quitAttemptedVersion'] as const)('keeps %s invisible to a restart until dispatch', async (field) => {
+    const filePath = storePath()
+    const store = createPendingUpdateStore({ filePath })
+    const version = '0.2.28'
+    const original = { ...emptyPendingUpdateRecord, downloadedVersion: version, [field]: '0.2.25' }
+    const next = { ...original, [field]: version }
+    await store.write(original)
+    const commit = await store.stageAttempt(next)
+    const restart = () => createPendingUpdateStore({ filePath }).read()
+    expect(restart()).toEqual(original)
+    expect(resolvePreviousAutoInstallFailure(version, '0.2.27', restart())).toBeNull()
+    commit()
+    expect(restart()).toEqual(next)
+    expect(resolvePreviousAutoInstallFailure(version, '0.2.27', restart())).toBe(version)
+  })
+
+  it('never publishes a stale attempt over a newer download', async () => {
+    const filePath = storePath()
+    const store = createPendingUpdateStore({ filePath })
+    const commit = await store.stageAttempt({ downloadedVersion: '0.2.28', attemptedVersion: '0.2.28' })
+    await store.write({ downloadedVersion: '1.0.0', attemptedVersion: null })
+    expect(commit).toThrow()
+    expect(store.read()).toMatchObject({ downloadedVersion: '1.0.0', attemptedVersion: null })
+  })
+
   it('refuses a relative path', () => {
     expect(() => createPendingUpdateStore({ filePath: 'pending-update.json' })).toThrow()
   })

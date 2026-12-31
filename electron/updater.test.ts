@@ -5977,6 +5977,22 @@ describe('update approval before system handoff', () => {
     expect(service.getState().error).toBeNull()
   })
 
+  it.each(['win32', 'darwin'] as const)('does not dispatch an automatic install after shutdown interrupts verification on %s', async (platform) => {
+    const { digest, expectStopped } = await setup(platform)
+    const ready = pause()
+    digest.mockReturnValueOnce(ready.pending.then(() => true))
+    let shuttingDown = false
+    const automatic = { interrupted: () => shuttingDown, beforeHandoff: vi.fn(), cancelled: vi.fn() }
+    service.install(automatic)
+    shuttingDown = true
+    ready.resume()
+    await flush()
+    expectStopped()
+    expect(automatic.beforeHandoff).not.toHaveBeenCalled()
+    expect(automatic.cancelled).toHaveBeenCalledOnce()
+    expect(service.getState().error).toBeNull()
+  })
+
   it.each([
     ['ENOENT', 'UPDATE_PACKAGE_PATH_MISSING', '未找到'],
     ['EACCES', 'UPDATE_PACKAGE_CHANGED', '读写权限'],
