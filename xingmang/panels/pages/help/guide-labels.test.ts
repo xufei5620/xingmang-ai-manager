@@ -84,6 +84,17 @@ const guides: Record<string, Record<string, string[]>> = {
 
 // 查一件事怎么办的短文章。按钮名照样逐个核对，不要求每一篇都讲扣费和文件。
 const references: Record<string, Record<string, string[]>> = {
+  'after-upgrade': {
+    [navigation]: ['应用中心'],
+    [apps]: ['无限画布'],
+    'app-center/AppCenterPage.tsx': ['我的作品'],
+    'app-center/WorkHistory.tsx': ['以前的内容', '对话', '图片和视频', '画布', '剪辑', '常用的话', '画布提示词', '复制文字', '接着聊'],
+    'canvas/LibraryPages.tsx': ['全部画布', '旧版画布', '导入'],
+  },
+  'native-app': {
+    [navigation]: ['历史对话', 'AI 智能体'],
+    '../app/settings.ts': ['对话偏好'],
+  },
   attach: {
     'home/Composer.tsx': ['添加内容', '开始'],
     'conversation/ConversationComposer.tsx': ['发送'],
@@ -228,6 +239,11 @@ describe('short help articles', () => {
     expect(advice).toMatch(/“在星芒里用”.*首页对话.*当前登录.*余额或订阅/)
     expect(advice).toMatch(/“打开原版”.*“在终端中打开”.*“官方账号”.*工具里登录.*服务商.*不扣星芒余额/)
     expect(advice).toMatch(/Mac.*Codex.*⌘Q.*“打开原版”/)
+  })
+
+  it('tells an upgrading customer where old content is and that it belongs to one account', () => {
+    expect(text('after-upgrade')).toMatch(/仍在这台电脑上.*“以前的内容”.*不会自动发送.*另存一份.*不会改动.*每个账号只能看到自己的/)
+    expect(text('native-app')).toMatch(/不会出现在星芒里.*回到那个工具.*\/resume.*当前文件夹/)
   })
 
   it('limits the latest version preference to installation and updates', () => {

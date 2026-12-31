@@ -18,6 +18,7 @@ export type HelpTarget =
   | 'history'
   | 'new-conversation'
   | 'canvas'
+  | 'apps'
   | 'support'
 
 export interface HelpCategory {

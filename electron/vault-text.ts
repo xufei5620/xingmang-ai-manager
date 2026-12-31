@@ -17,7 +17,7 @@ const storedReference = /\b(?:data:[a-z]+\/|blob:|xingmang-asset:)[^\s"'<>，。
 // The stored document can contain arbitrary extra fields. Only the prose
 // explicitly selected below may reach the window. Redact before clipping so
 // that a secret split by the display limit is still recognised in full.
-function prose(value: unknown): string {
+export function prose(value: unknown): string {
   if (typeof value !== 'string' || !value.trim()) return ''
   return redactSecretPatterns(value)
     .replaceAll('[REDACTED]', hidden)
@@ -76,7 +76,7 @@ function* canvasText(workflow: Record<string, unknown>, archived: boolean) {
   }
 }
 
-function boundedText(sections: Iterable<string>): string {
+export function boundedText(sections: Iterable<string>): string {
   const parts: string[] = []
   let length = 0
   for (const section of sections) {

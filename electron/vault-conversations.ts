@@ -5,7 +5,7 @@ import { MAXIMUM_INDEXED_ASSETS, type AiAssetMediaType } from './ai-asset-index'
 import {
   chatHistoryDirectoryName, MAX_CHAT_HISTORY_CONVERSATIONS, MAX_CHAT_HISTORY_FILE_BYTES, MAX_CHAT_HISTORY_TOTAL_BYTES,
 } from './ai-chat-history-store'
-import { AI_CHAT_LIMITS, AI_CHAT_TEXT_FILE_LIMITS } from './ai-chat-protocol'
+import { AI_CHAT_LIMITS, AI_CHAT_PHRASE_LIMITS, AI_CHAT_TEXT_FILE_LIMITS } from './ai-chat-protocol'
 import { readDirectoryEntries } from './bounded-directory'
 import { isRecord } from './input-guards'
 import { accountRealms, realmForExplicitSite, requireRealmUserId } from './realm-account'
@@ -299,6 +299,23 @@ async function inspect(context: VaultContext, kind: Kind, selection?: string): P
   if (kind === 'studio') rows.sort((a, b) => b.updatedAt - a.updatedAt)
   context.assertCurrent()
   return { entries: rows.map((row) => row.entry), source: null }
+}
+
+/** 0.2.27 聊天里存的「常用的话」，跟对话名单在同一份文件里。坏的那几条跳过，跟那一版自己读的时候一样。 */
+export async function readVaultPhrases(context: VaultContext): Promise<readonly string[]> {
+  const history = historyOf(context, 'conversation')
+  const text = await readFile(context, history, 'index.json')
+  if (typeof text !== 'string') return []
+  try {
+    const index: unknown = JSON.parse(text)
+    if (!isRecord(index) || index.version !== 3 || index.owner !== history.scope || !matchesScope(index, history.scope) || !Array.isArray(index.phrases)) return []
+    return index.phrases.filter((phrase): phrase is string => (
+      typeof phrase === 'string' && phrase.trim() !== '' && phrase.length <= AI_CHAT_PHRASE_LIMITS.length
+    )).slice(0, AI_CHAT_PHRASE_LIMITS.count)
+  } catch {
+    // 名单读不出来时，「对话」里已经有一条写明了，这里不再多说一遍。
+    return []
+  }
 }
 
 export async function inspectVaultConversations(context: VaultContext): Promise<readonly VaultEntry[]> {

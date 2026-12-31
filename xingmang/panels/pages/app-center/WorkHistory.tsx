@@ -16,9 +16,11 @@ const sections: readonly SegmentedOption<WorkHistorySection>[] = [
 
 const kinds: Record<WorkHistoryItem['kind'], { icon: IconName; label: string }> = {
   conversation: { icon: 'messages-square', label: '对话' },
+  phrases: { icon: 'notebook-pen', label: '常用的话' },
   image: { icon: 'image', label: '图片' },
   video: { icon: 'video', label: '视频' },
   canvas: { icon: 'brush', label: '画布' },
+  prompts: { icon: 'notebook-pen', label: '画布提示词' },
   studio: { icon: 'clapperboard', label: '剪辑' },
 }
 
@@ -93,6 +95,7 @@ function HistoryDetail({ detail, onClose, onOpen, onCopy, onContinue }: WorkHist
   if (!detail) return null
   const { item, text, failed } = detail
   const conversation = item.kind === 'conversation' && !failed ? text : undefined
+  const copyable = item.kind === 'phrases' || item.kind === 'prompts' ? failed ? undefined : text : conversation
   return (
     <Dialog label={item.title} width={640} className="app-history-detail" onClose={onClose} closeOnScrim>
       <h2 title={item.title}>{item.title}</h2>
@@ -105,12 +108,8 @@ function HistoryDetail({ detail, onClose, onOpen, onCopy, onContinue }: WorkHist
       <div className="xm-dialog-actions">
         <Button data-autofocus onClick={onClose}>关闭</Button>
         {failed && <Button onClick={() => onOpen(item)}><Icon name="refresh-cw" size={16} />重新读取</Button>}
-        {conversation && (
-          <>
-            <Button onClick={() => onCopy(conversation)}><Icon name="copy" size={16} />复制文字</Button>
-            <Button variant="primary" onClick={() => onContinue(conversation)}>接着聊<Icon name="arrow-right" size={16} /></Button>
-          </>
-        )}
+        {copyable && <Button onClick={() => onCopy(copyable)}><Icon name="copy" size={16} />复制文字</Button>}
+        {conversation && <Button variant="primary" onClick={() => onContinue(conversation)}>接着聊<Icon name="arrow-right" size={16} /></Button>}
       </div>
     </Dialog>
   )

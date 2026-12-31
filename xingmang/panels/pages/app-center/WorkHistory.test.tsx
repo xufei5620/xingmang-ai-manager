@@ -127,6 +127,15 @@ describe('work history in the app center', () => {
     expect(html).toContain('关闭')
   })
 
+  it.each([['phrases', '常用的话'], ['prompts', '画布提示词']] as const)('lets saved %s be copied but never continued as a conversation', (kind, title) => {
+    const item = { ...conversation, kind, title }
+    const html = render({ detail: { item, text: '每次都用中文回答' } })
+    expect(html).toContain('每次都用中文回答')
+    expect(html).toContain('复制文字')
+    expect(html).not.toContain('接着聊')
+    expect(render({ detail: { item, failed: true } })).not.toContain('复制文字')
+  })
+
   it.each(['canvas', 'studio'] as const)('keeps %s details read-only', (kind) => {
     const html = render({ detail: { item: { ...conversation, kind }, text: '保留的项目说明' } })
     expect(html).toContain('保留的项目说明')

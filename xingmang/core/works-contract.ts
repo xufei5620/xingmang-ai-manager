@@ -8,7 +8,8 @@ export type WorkHistorySection = 'conversation' | 'media' | 'canvas' | 'studio'
 export interface WorkHistoryItem {
   /** 只对这次登录、这次读到的名单有效。图片和视频可凭它走 openWork，不加入侧栏。 */
   readonly id: string
-  readonly kind: 'conversation' | 'image' | 'video' | 'canvas' | 'studio'
+  /** phrases、prompts 是 0.2.27 里自己存的「常用的话」和画布提示词，各只有一条，只能看和复制。 */
+  readonly kind: 'conversation' | 'phrases' | 'image' | 'video' | 'canvas' | 'prompts' | 'studio'
   readonly title: string
   readonly preview: string
   /** offline 是素材文件夹那块硬盘没有接上，原件在不在说不准。 */

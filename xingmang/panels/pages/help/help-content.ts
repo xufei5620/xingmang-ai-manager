@@ -194,6 +194,18 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     ],
   },
   {
+    id: 'after-upgrade',
+    categoryId: 'install',
+    title: '升级以后，以前的聊天和作品在哪里？',
+    keywords: '旧版 老版本 0.2 升级 不见了 丢失 找不到 聊天记录 图片 视频 剪辑 项目 会话 记录',
+    steps: [
+      { text: '旧版里的聊天、图片、视频、画布和剪辑仍在这台电脑上。打开“应用中心”，在“我的作品”下面找到“以前的内容”，按“对话”“图片和视频”“画布”“剪辑”查看。', action: { label: '应用中心', target: 'apps' } },
+      { text: '点开聊天可以“复制文字”，点“接着聊”会把内容放进首页的输入框，不会自动发送。以前存的“常用的话”和“画布提示词”，分别排在对话和画布的最前面，也能复制。' },
+      { text: '想继续改以前的画布，打开“无限画布”的“全部画布”，在“旧版画布”里点“导入”。星芒会另存一份，旧的不会改动。', action: { label: '无限画布', target: 'canvas' } },
+      { text: '列表是空的时候，先核对登录的是不是当时的账号。每个账号只能看到自己的内容。' },
+    ],
+  },
+  {
     id: 'update',
     categoryId: 'install',
     title: '更新失败或无法重启更新',
@@ -269,8 +281,12 @@ export const helpArticles: ReadonlyArray<HelpArticle> = [
     id: 'native-app',
     categoryId: 'chat',
     title: '怎样接着上次的对话？',
-    keywords: 'codex claude 原生应用 桌面端 命令行 历史 记录 继续',
-    steps: [{ text: '打开“历史对话”，找到原来的记录，点开后在星芒里继续。不同工具保存记录的方式不同，命令行或桌面应用里不一定能接着聊。', action: { label: '历史对话', target: 'history' } }],
+    keywords: 'codex claude grok 原生应用 桌面端 命令行 终端 历史 记录 会话 继续 resume',
+    steps: [
+      { text: '在星芒里聊的，打开“历史对话”，找到原来的记录，点开后继续。不同工具保存记录的方式不同，命令行或桌面应用里不一定能接着聊。', action: { label: '历史对话', target: 'history' } },
+      { text: '直接在 Codex、Claude Code、Grok 里聊的，不会出现在星芒里，要回到那个工具继续。桌面应用看它自己的对话列表。命令行在“AI 智能体”里打开，输入 /resume 再按回车，从列表里选。', action: { label: 'AI 智能体', target: 'agents' } },
+      { text: '命令行的列表先显示当前文件夹里的对话。没找到时，先在设置的“对话偏好”里把工作文件夹换成当时那一个，再打开工具。' },
+    ],
   },
   {
     id: 'context-full',
