@@ -3,6 +3,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as results from '../generation-results'
+import { accountScope } from '../media-root-setup'
 import type { CanvasOutput } from '../ui-bridge/core/canvas-contract'
 import { canvasMessages } from './canvas-failure'
 import { removeCanvasFixtures, solidPng } from './canvas-fixture.test-support'
@@ -124,10 +125,11 @@ describe('pictures that are paid for and have no folder yet', () => {
     const gate = hold<Response>()
     f.relay.mockImplementationOnce(() => gate.promise)
     const input = draw({ projectId })
-    const { turnId, outputs: [{ outputId }] } = dataOf(await service.generateImages(input))
+    const { turnId, createdAt, outputs: [{ outputId }] } = dataOf(await service.generateImages(input))
     await f.seen(() => expect(f.relay).toHaveBeenCalledOnce())
     const deskId = projectId ?? await desk.standaloneProject(f.state.userId)
     const [registered] = (await desk.list(f.state.userId, deskId)).requests
+    expect(registered.createdAt).not.toBe(createdAt)
 
     await signIn(f, opened, 8)
     if (kind === 'link') f.download.mockRejectedValueOnce(new Error('offline'))
@@ -139,11 +141,21 @@ describe('pictures that are paid for and have no folder yet', () => {
     expect(dataOf(await service.listAssets({ limit: 10 })).assets).toEqual([])
 
     host.stop()
+    host.forget()
     await f.moveDisk(f.mediaRoot, path.join(f.base, '拔走的盘'))
     await f.switchAccount(7)
     await f.inbox.mediaRoots.replaceLost(f.state.userId, path.join(f.base, '新盘'))
     await host.transitionSettled()
     if (kind === 'link') {
+      // The right ids with just the turn's time are not proof of payment for this request.
+      const ledger = path.join(f.userData, 'budget', 'v1', accountScope(f.folder()), 'entries', deskId, outputId.slice(0, 2), outputId + '.json')
+      const original = fs.readFileSync(ledger, 'utf8')
+      fs.writeFileSync(ledger, JSON.stringify({ ...JSON.parse(original), registeredAt: createdAt }))
+      expect(await outputs(opened)).toEqual([])
+      expect(await service.generateImages(input)).toMatchObject({ ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } })
+      expect(desk.countUnsavedResults()).toBe(1)
+      expect(f.relay).toHaveBeenCalledTimes(1)
+      fs.writeFileSync(ledger, original)
       // Listing the original click can restore the order before the background save starts.
       expect(await outputs(opened)).toMatchObject([{ outputId, status: 'unsaved' }])
       expect(f.download).toHaveBeenCalledTimes(1)
