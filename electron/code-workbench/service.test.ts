@@ -501,9 +501,9 @@ describe.each(['tasks', 'projects'] as const)('code workbench at capacity: %s', 
     const fixture = fullWorkbench(full)
     const owner = { siteId: 'xm', userId: 7 } as const
     const data = await fixture.disk.store.read(owner)
-    const archived = ['east', 'west'].map((projectId) => ({
-      ...data.projects[0], projectId, path: path.join(home, projectId, '客户', '官网'),
-      lastUsedAt: projectId === older ? '2026-12-01T00:00:00.000Z' : '2026-12-02T00:00:00.000Z',
+    const archived = ['east', 'west'].map((region) => ({
+      ...data.projects[0], projectId: `p-${region}`, path: path.join(home, region, '客户', '官网'),
+      lastUsedAt: region === older ? '2026-12-01T00:00:00.000Z' : '2026-12-02T00:00:00.000Z',
       conversations: [], layout: null,
     }))
     data.projects = [...archived, ...data.projects.slice(1, limits.maxProjects - 1)]
@@ -514,12 +514,27 @@ describe.each(['tasks', 'projects'] as const)('code workbench at capacity: %s', 
 
     expect(await fixture.add()).toMatchObject({ ok: true })
     expect(fixture.options.confirmCleanup).toHaveBeenCalledExactlyOnceWith({
-      name: expect.stringContaining(older), tasks: 1, unfinished: 1,
+      name: path.join(older, '客户', '官网'), tasks: 1, unfinished: 1,
     })
     const saved = await fixture.disk.store.read(owner)
-    const other = older === 'east' ? 'west' : 'east'
+    const other = older === 'east' ? 'p-west' : 'p-east'
     expect(saved.projects.filter((project) => project.removed).map((project) => project.projectId)).toEqual([other])
     expect(saved.tasks.filter((task) => task.projectId !== 'current').map((task) => task.projectId)).toEqual([other])
+  })
+
+  it.each([
+    { nested: [], shown: [] },
+    { nested: ['照片', '客户'], shown: ['…', '客户'] },
+  ])('distinguishes a folder named like the home label above $nested', async ({ nested, shown }) => {
+    const fixture = fullWorkbench(full)
+    const data = await fixture.disk.store.read({ siteId: 'xm', userId: 7 })
+    data.projects[0] = { ...data.projects[0], path: path.join(home, '个人文件夹', ...nested, '官网') }
+    data.projects[1] = { ...data.projects[1], path: path.join(home, ...nested, '官网') }
+    fixture.disk.files.set('xm:7', JSON.stringify(data))
+    expect(await fixture.add()).toMatchObject({ ok: true })
+    expect(fixture.options.confirmCleanup).toHaveBeenCalledExactlyOnceWith({
+      name: path.join('个人文件夹', '个人文件夹', ...shown, '官网'), tasks: 3, unfinished: 2,
+    })
   })
 
   it('keeps the whole removed project after a failed write and the next successful save', async () => {
@@ -585,6 +600,16 @@ describe.each(['tasks', 'projects'] as const)('code workbench at capacity: %s', 
     await fixture.add()
     expect(fixture.disk.state.writes).toBe(0)
     expect(await fixture.workspace()).toEqual({ projects: [], tasks: [] })
+  })
+})
+
+it('distinguishes the removed project from a namesake just selected in the folder picker', async () => {
+  const fixture = fullWorkbench('projects')
+  fixture.folders.push(path.join(home, '官网'))
+  const added = take(await fixture.service.addProject())
+  expect(added.project?.folderLabel).toBe(path.join('个人文件夹', '官网'))
+  expect(fixture.options.confirmCleanup).toHaveBeenCalledExactlyOnceWith({
+    name: path.join('work', '官网'), tasks: 3, unfinished: 2,
   })
 })
 

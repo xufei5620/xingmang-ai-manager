@@ -161,21 +161,28 @@ function planCleanup(data: WorkbenchData, kind: 'projects' | 'tasks'): CleanupPl
 
 function cleanupName(project: StoredProject, projects: readonly StoredProject[], homeDirectory: string): string {
   const name = path.basename(project.path)
-  const others = projects.filter((other) => other !== project && projectPathKey(path.basename(other.path)) === projectPathKey(name))
+  const key = projectPathKey(name)
+  const others = projects.filter((other) => other !== project && projectPathKey(path.basename(other.path)) === key)
   if (!others.length) return name
   const label = labelFolder(project.path, homeDirectory)
-  if (!others.some((other) => labelFolder(other.path, homeDirectory) === label)) return label
+  const labelKey = projectPathKey(label)
+  if (!others.some((other) => projectPathKey(labelFolder(other.path, homeDirectory)) === labelKey)) return label
 
-  // 最后两级也重名时，只补有区别的上级目录。停在个人文件夹，别把用户名带进提示。
+  // 最后两级也重名时，再补有区别的上级目录。真有目录叫「个人文件夹」时不能把这一层省掉。
+  const home = projectPathKey(homeDirectory)
+  const homeLabel = '个人文件夹'
+  function parentName(folder: string): string {
+    return projectPathKey(folder) === home ? homeLabel : path.basename(folder)
+  }
   let folder = path.dirname(project.path)
   let peers = others.map((other) => path.dirname(other.path))
   const parts = [name]
   while (peers.length) {
-    if (projectPathKey(folder) === projectPathKey(homeDirectory)) return ['个人文件夹', ...parts].join(path.sep)
     if (folder === path.dirname(folder)) return folder + parts.join(path.sep)
-    const parent = path.basename(folder)
-    const same = peers.filter((peer) => path.basename(peer) === parent)
-    if (same.length < peers.length) parts.unshift(parent)
+    const parent = parentName(folder)
+    if (projectPathKey(folder) === home) return [parent, ...parts].join(path.sep)
+    const same = peers.filter((peer) => projectPathKey(parentName(peer)) === projectPathKey(parent))
+    if (parts.length === 1 || same.length < peers.length || parent === homeLabel) parts.unshift(parent)
     else if (parts[0] !== '…') parts.unshift('…')
     folder = path.dirname(folder)
     peers = same.map((peer) => path.dirname(peer))
@@ -322,7 +329,7 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     return data.tasks.find((task) => task.taskId === taskId) ?? refuse('TASK_NOT_FOUND')
   }
 
-  async function askCleanup(data: WorkbenchData, target: Session, kind: 'projects' | 'tasks'): Promise<CleanupPlan | undefined | false> {
+  async function askCleanup(data: WorkbenchData, target: Session, kind: 'projects' | 'tasks', incoming?: StoredProject): Promise<CleanupPlan | undefined | false> {
     const snapshot = target.published ?? data
     const plan = planCleanup(snapshot, kind)
     if (!plan) return
@@ -330,7 +337,7 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
     target.confirming = true
     try {
       const { project, tasks, unfinished } = plan
-      const name = cleanupName(project, snapshot.projects, homeDirectory)
+      const name = cleanupName(project, incoming ? [...snapshot.projects, incoming] : snapshot.projects, homeDirectory)
       const accepted = await options.confirmCleanup({ name, tasks, unfinished })
       return accepted && isLive(target) ? plan : false
     } finally {
@@ -579,7 +586,7 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
         const project: StoredProject = {
           projectId: options.createId(), path: folder, lastUsedAt: now(), conversations: [], layout: null, viewedChangeIds: [],
         }
-        const approved = await askCleanup(data, target, 'projects')
+        const approved = await askCleanup(data, target, 'projects', project)
         if (approved === false) return { canceled: true, project: null }
         await changeLists(data, target, (draft) => {
           reclaim(draft, 'projects', approved)
