@@ -56,7 +56,7 @@ function installSetupHost() {
   let request = null
   const overview = () => ({
     sessionRevision: 1, companions: bot && (bot.kind === 'custom' || bot.state !== 'setup-required') ? [bot] : [],
-    ...(location.search === '?bots-host=archives' && { unreadable: 2, newerVersion: 1 }),
+    ...(['?bots-host=archives', '?bots-host=asking-archives'].includes(location.search) && { unreadable: 2, newerVersion: 1 }),
     needsCustomerCount: 0, recentRuns: [], suggestedKinds: ['news', 'tidy'].filter((kind) => kind !== bot?.kind), runsWithoutOpening: false,
   })
   function save(change) {
@@ -105,7 +105,7 @@ function installSetupHost() {
           needsCustomer: true, waiting: { id: 'save-1', since: null }, attentionText: '空间不够，回答还没存下，清出空间后点「重新保存」',
         }
       }
-      if (location.search === '?bots-host=asking' && !bot) {
+      if (['?bots-host=asking', '?bots-host=asking-archives'].includes(location.search) && !bot && !removed) {
         const { salesAskingBot } = await import('/xingmang/panels/fixtures/bots.ts')
         bot = salesAskingBot
         window.repeatBotQuestion = () => {
@@ -1000,8 +1000,8 @@ export default function register({ check, open, visit }) {
     })
   }
 
-  check('removing a bot retires its unfinished question and lets the window idle', async (page) => {
-    await enter(page, 'asking')
+  async function removeBotWithQuestion(page, scenario) {
+    await enter(page, scenario)
     await page.locator('.bots-entry').getByText('销售对账').click()
     await page.locator('.bots-question input').fill('月底核对')
     await clickInSmallWindow(button(page, '删除 Bot'))
@@ -1011,7 +1011,10 @@ export default function register({ check, open, visit }) {
     await clickInSmallWindow(button(dialog, '删除'))
     await button(page, '撤销').waitFor()
     assert.deepEqual(await page.evaluate(() => window.botActivity.map(({ busy }) => busy)), [false, true, false])
-  })
+  }
+
+  check('removing a bot retires its unfinished question and lets the window idle', page => removeBotWithQuestion(page, 'asking'))
+  check('removing a bot with a question still works alongside other unreadable archives', page => removeBotWithQuestion(page, 'asking-archives'))
 
   check('bot question drafts keep the answer, remember switch and edited note across page visits', async (page) => {
     await enter(page, 'asking')

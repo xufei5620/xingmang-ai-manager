@@ -2,9 +2,11 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import fc from 'fast-check'
 import { describe, expect, it, vi } from 'vitest'
 import type { ChatConversationDetail, ChatMessageRecord, ChatQuestionItem, ChatQuestionPromptRequest } from '../../../core/chat-contract'
+import type { CompanionDomainEvent } from '../../../core/companion-contract'
+import { emptyOverview, overview } from '../../fixtures/bots'
 import { askQuestions, questionScenarios } from '../../fixtures/questions'
 import { buildConversationFixture } from '../../fixtures/conversation'
-import { createQuestionDraftStore, hasQuestionDraft, questionDraftId, reconcileConversationQuestions, subscribeQuestionDrafts } from '../shared/question-drafts'
+import { createQuestionDraftStore, hasQuestionDraft, questionDraftId, reconcileConversationQuestions, subscribeQuestionDrafts, watchQuestionOwners } from '../shared/question-drafts'
 import { buildRecordEntries, buildQuestionResponse, canAnswerLater, chooseOption, findNextQuestion, keepQuestionProgress, skipQuestion, writeLateAnswer, writeText, type QuestionAnswers } from './question-draft'
 import { logQuestionEvent, logQuestionResponse, mergeQuestionRecords, settleQuestion } from './question-log'
 import { QuestionCard } from './QuestionCard'
@@ -119,6 +121,37 @@ describe('question drafts within a login', () => {
     expect(store.read(scope, late)).toBeUndefined()
     expect(reports).toEqual([true, false])
     stop()
+  })
+
+  it('keeps a carried bot draft until the renewed session can distinguish removal from a failed read', () => {
+    const scope = {}
+    const store = createQuestionDraftStore(keepQuestionProgress)
+    const bot = questionDraftId('bot', 'sales', conversationId, turnId, requestId)
+    const group = questionDraftId('group', 'sales', turnId, requestId)
+    for (const key of [bot, group]) store.write(scope, key, written, [single])
+    const listeners = new Set<(event: CompanionDomainEvent) => void>()
+    const stop = watchQuestionOwners(scope, 2, {
+      chat: { subscribe: () => () => undefined },
+      bots: {
+        subscribe(listener) {
+          listeners.add(listener)
+          return () => { listeners.delete(listener) }
+        },
+      },
+    })
+    function publish(snapshot: typeof overview, sessionRevision = 2) {
+      for (const listener of listeners) listener({ type: 'overview-changed', sessionRevision, overview: { ...snapshot, sessionRevision } })
+    }
+    publish(emptyOverview, 1)
+    publish({ ...emptyOverview, unreadable: 1 })
+    expect(store.read(scope, bot)).toEqual(written)
+    publish({ ...overview, unreadable: 1 })
+    expect(store.read(scope, bot)).toEqual(written)
+    publish({ ...emptyOverview, unreadable: 1 })
+    expect(store.read(scope, bot)).toBeUndefined()
+    expect(store.read(scope, group)).toEqual(written)
+    stop()
+    expect(listeners.size).toBe(0)
   })
 
   it('drops a resolved question while away without clearing a stale, loading or unrelated conversation', () => {

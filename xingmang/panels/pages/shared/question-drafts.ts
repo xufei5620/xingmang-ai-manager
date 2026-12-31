@@ -58,9 +58,13 @@ interface QuestionOwners {
   bots?: Pick<CompanionDomainService, 'subscribe'>
 }
 
-/** 切页时列表也可能是空的。只认本次登录的删除通知，Bot 则以完整总览为准。 */
+/** 切页时列表也可能是空的。只认本次登录的删除通知，Bot 则看主程序发来的总览。 */
 export function watchQuestionOwners(scope: object, revision: number, { chat, groupChat, bots }: QuestionOwners) {
   const { active } = statusOf(scope)
+  // 续期后旧草稿对应的 Bot 可能正是读不出来的那份。这次已看到过的，不受其他坏存档影响。
+  const unconfirmedBots = new Set<string>()
+  for (const { id } of active.values()) if (id.source === 'bot') unconfirmedBots.add(id.owner)
+
   function remove(matches: (id: QuestionDraftId) => boolean) {
     for (const { id } of active.values()) if (matches(id)) discard(scope, id.key)
   }
@@ -76,11 +80,14 @@ export function watchQuestionOwners(scope: object, revision: number, { chat, gro
       remove(({ source, owner }) => source === 'group' && owner === event.groupId)
     })
     const stopBots = bots?.subscribe((event) => {
-      if (event.type !== 'overview-changed' || event.sessionRevision !== revision) return
+      if (event.sessionRevision !== revision) return
+      if (event.type === 'companion-changed') unconfirmedBots.delete(event.detail.companionId)
+      if (event.type !== 'overview-changed' || event.overview.sessionRevision !== revision) return
       const { overview } = event
-      if (overview.sessionRevision !== revision || overview.unreadable || overview.newerVersion) return
+      if (!overview.unreadable && !overview.newerVersion) unconfirmedBots.clear()
       const present = new Set(overview.companions.map(({ companionId }) => companionId))
-      remove(({ source, owner }) => source === 'bot' && !present.has(owner))
+      for (const owner of present) unconfirmedBots.delete(owner)
+      remove(({ source, owner }) => source === 'bot' && !present.has(owner) && !unconfirmedBots.has(owner))
     })
     return () => {
       stopChat()

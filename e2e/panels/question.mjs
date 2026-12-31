@@ -70,20 +70,28 @@ export default function register({ check, open, visit }) {
   const openQuestion = (scenario) => open(scenario, '.question')
   const focused = (locator) => locator.evaluate((element) => element === document.activeElement)
 
-  async function openFirst(page) {
+  let installed = false
+  async function visitQuestions(page, scenario = 'question-drafts') {
+    if (!installed) {
+      await page.addInitScript(installQuestionHost)
+      installed = true
+    }
+    await visit(page, '/xingmang/panels/host/index.html?' + scenario, '.composer-model-bar .model')
+  }
+
+  async function openHistory(page, title) {
     await page.locator('.xm-sidebar').getByRole('button', { name: '历史对话' }).click()
-    await page.locator('.history-open').filter({ hasText: '甲的通知' }).click()
+    await page.locator('.history-open').filter({ hasText: title }).click()
   }
 
   check('a new message retires the abandoned late answer and lets the window idle', async (page) => {
-    await page.addInitScript(installQuestionHost)
-    await visit(page, '/xingmang/panels/host/index.html?question-late', '.composer-model-bar .model')
-    await openFirst(page)
+    await visitQuestions(page, 'question-late')
+    await openHistory(page, '甲的通知')
     const reopen = page.getByRole('button', { name: '补充回答' })
     await reopen.click()
     await page.locator('.question input').fill('草稿')
     await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
-    await openFirst(page)
+    await openHistory(page, '甲的通知')
     await reopen.waitFor()
     assert.deepEqual(await page.evaluate(() => window.questionActivity), [false, true])
     const composer = page.locator('.conversation textarea')
@@ -91,13 +99,13 @@ export default function register({ check, open, visit }) {
     await composer.press('Enter')
     await page.locator('.conversation-turn[data-turn="next-turn"]').waitFor()
     assert.equal(await reopen.count(), 0)
+    await page.waitForFunction(() => window.questionActivity.at(-1) === false)
     assert.equal(await page.evaluate(() => window.questionActivity.at(-1)), false)
   })
 
   check('removing the right conversation lets the window idle after switching pages', async (page) => {
-    await page.addInitScript(installQuestionHost)
-    await visit(page, '/xingmang/panels/host/index.html?question-drafts', '.composer-model-bar .model')
-    await openFirst(page)
+    await visitQuestions(page)
+    await openHistory(page, '甲的通知')
     await page.locator('.question input').fill('待答')
     await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
     await page.locator('.question').waitFor({ state: 'detached' })
@@ -111,11 +119,9 @@ export default function register({ check, open, visit }) {
   })
 
   check('question drafts follow the conversation and current step without retaining private answers', async (page) => {
-    await page.addInitScript(installQuestionHost)
-    await visit(page, '/xingmang/panels/host/index.html?question-drafts', '.composer-model-bar .model')
+    await visitQuestions(page)
     async function select(title) {
-      await page.locator('.xm-sidebar').getByRole('button', { name: '历史对话' }).click()
-      await page.locator('.history-open').filter({ hasText: title }).click()
+      await openHistory(page, title)
       await page.locator('.question').waitFor()
     }
     const step = (index) => page.locator('.question-steps button').nth(index)
