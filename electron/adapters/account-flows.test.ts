@@ -506,6 +506,41 @@ describe('account flows on the real client and account service', () => {
       })
     })
 
+    it.each([407, 401, 403])('does not resend the temporary password after a readable HTTP %i authentication reply', async status => {
+      const f = fixture()
+      f.server.setRule(path => path === '/api/user/login'
+        ? new Response(status === 407 ? 'proxy' : '<html>portal</html>', { status })
+        : undefined)
+      const result = await f.service.resetPassword(resetInput)
+      expect(f.server.count('POST /api/user/reset')).toBe(1)
+      expect(f.server.count('POST /api/user/login')).toBe(1)
+      expect(result).toMatchObject({ ok: true, data: {
+        status: 'newPasswordApplyFailed', activeCredentialKind: 'temporary', authenticated: false,
+      } })
+      expectNoSecrets(result)
+    })
+
+    it.each([407, 401, 403])('keeps the existing retry if the HTTP %i body breaks during a temporary login', async status => {
+      const f = fixture()
+      f.server.setRule(path => {
+        if (path !== '/api/user/login' || f.server.count('POST /api/user/login') > 1) return undefined
+        return new Response(new ReadableStream<Uint8Array>({
+          pull(controller) { controller.error(new Error('net::ERR_CONNECTION_RESET')) },
+        }), { status })
+      })
+      await expect(f.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: true, data: { status: 'signed-in' } })
+      expect(f.server.count('POST /api/user/reset')).toBe(1)
+      expect(f.server.count('POST /api/user/login')).toBe(2)
+    })
+
+    it('retries a temporary login after a network interruption without resetting twice', async () => {
+      const f = fixture()
+      f.server.setRule(path => path === '/api/user/login' && f.server.count('POST /api/user/login') === 1 ? 'never-sent' : undefined)
+      await expect(f.service.resetPassword(resetInput)).resolves.toMatchObject({ ok: true, data: { status: 'signed-in' } })
+      expect(f.server.count('POST /api/user/reset')).toBe(1)
+      expect(f.server.count('POST /api/user/login')).toBe(2)
+    })
+
     it('reuses the temporary password instead of burning the link twice when signing in failed', async () => {
       const f = fixture()
       f.server.setRule(path => path === '/api/user/login' ? 'never-sent' : undefined)

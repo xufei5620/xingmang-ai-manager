@@ -1,5 +1,5 @@
 import type { AccountCredentialStore } from '../account-credential-store'
-import { NewApiLoginRejectedError, NewApiTwoFactorExpiredError, NewApiTwoFactorRequiredError, validateLoginSessionId, type NewApiLoginInput, type NewApiPasswordChangeOutcome } from '../new-api-client'
+import { NewApiLoginAuthResponseError, NewApiLoginRejectedError, NewApiTwoFactorExpiredError, NewApiTwoFactorRequiredError, validateLoginSessionId, type NewApiLoginInput, type NewApiPasswordChangeOutcome } from '../new-api-client'
 import { accountRealms, RealmAccountError, realmForExplicitSite, type RealmAccountOwner } from '../realm-account'
 import type { RealmAccountLoginResult, RealmAccountService, RealmAccountSiteId } from '../realm-account-service'
 import { normalizeRealmLoginIdentifier, type RealmLoginHintSummary } from '../realm-account-vault'
@@ -1712,7 +1712,8 @@ export function createAccountAdapter(options: AccountAdapterOptions) {
         const applied = await withAuthTransitionGuard(async (): Promise<AppliedResetPassword> => {
           let attempt = await attemptPasswordLogin(siteId, parsed.email, credential.password)
           // 断了一下就再登一次：临时密码只有这一份，别因为一次网络抖动就叫客户重新收邮件。
-          if (attempt.kind === 'failed' && customerAuthActions === startedAt && failureCodeOf(attempt.cause) === 'NETWORK_ERROR') {
+          if (attempt.kind === 'failed' && customerAuthActions === startedAt
+            && !(attempt.cause instanceof NewApiLoginAuthResponseError) && failureCodeOf(attempt.cause) === 'NETWORK_ERROR') {
             attempt = await attemptPasswordLogin(siteId, parsed.email, credential.password)
           }
           if (attempt.kind === 'signed-in') return applyResetPassword(credential, parsed.newPassword, attempt.userId, parsed.rememberLogin)

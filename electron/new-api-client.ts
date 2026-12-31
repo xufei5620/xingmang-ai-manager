@@ -1197,6 +1197,14 @@ export class NewApiNetworkError extends Error {
   }
 }
 
+// 读完了 407 或 401/403 认证页，找回密码时不能因为改了提示就自动再发一次临时密码。
+// 只有状态码还不够，正文中途断开的重试规则不变。
+export class NewApiLoginAuthResponseError extends NewApiNetworkError {
+  constructor(reason: 'proxy' | 'intercepted') {
+    super(reason, undefined, networkAuthenticationMessage)
+  }
+}
+
 export class NewApiSessionChangedError extends Error {
   constructor() {
     super('账号已切换，本次请求结果已丢弃，请重试')
@@ -1437,6 +1445,7 @@ async function performRequestOnce(
       if (isServiceUnavailableResponse({ status: response.status, headers: response.headers, json: false, bodyText })) {
         throw new NewApiNetworkError('serviceUnavailable', `HTTP ${response.status}`)
       }
+      if (response.status === 401 || response.status === 403) throw new NewApiLoginAuthResponseError('intercepted')
       throw new NewApiNetworkError('intercepted')
     }
     return { status: response.status, ok: response.ok, payload, headers: response.headers, diagnostics }
@@ -1474,13 +1483,14 @@ async function performLoginRequest(ctx: RequestContext, pathName: string, body: 
   try {
     raw = await performRequest(ctx, pathName, { method: 'POST', body }, label)
   } catch (cause) {
+    if (cause instanceof NewApiLoginAuthResponseError) throw cause
     const proxy = requestDiagnosticsOf(cause)?.status === proxyAuthRequiredStatus || isProxyAuthFailure(cause)
     if (!proxy && !isNetworkAuthenticationFailure(cause)) throw cause
     throw carryRequestDiagnostics(cause, new NewApiNetworkError(proxy ? 'proxy' : 'intercepted', undefined,
       networkAuthenticationMessage, cause instanceof NewApiNetworkError ? cause.failureCode : null))
   }
   if (raw.status !== proxyAuthRequiredStatus) return raw
-  const error = new NewApiNetworkError('proxy', undefined, networkAuthenticationMessage)
+  const error = new NewApiLoginAuthResponseError('proxy')
   noteRequestDiagnostics(error, raw.diagnostics)
   throw error
 }
