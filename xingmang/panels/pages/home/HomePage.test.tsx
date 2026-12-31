@@ -148,7 +148,7 @@ describe('home page', () => {
   })
 
   it('lets the customer pick an AI whose models could not be read, to see why and read them again', () => {
-    const unread = { id: 'codex', name: 'Codex', logo: 'codex' as const, models: [], effortsByModel: {}, permissions: [], unavailable: true, stateLabel: '暂不可用' }
+    const unread = { id: 'codex', name: 'Codex', logo: 'openai' as const, models: [], effortsByModel: {}, permissions: [], unavailable: true, stateLabel: '暂不可用' }
     const menu = (failure?: string) => renderToStaticMarkup(<ProviderMenu providers={[{ ...unread, modelReadFailure: failure }]} selectedId="deepseek" onSelect={doNothing} />)
     expect(menu()).toContain('disabled=""')
     expect(menu('Codex 模型读取失败，请检查网络后重试。')).not.toContain('disabled=""')
