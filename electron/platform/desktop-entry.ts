@@ -4,7 +4,7 @@ import { app, ipcMain, nativeTheme } from 'electron'
 import { resolveActiveUiMode, type PackageUiMetadata } from '../package-ui'
 import { setPageNamesUi } from '../ui-page-names'
 import { readUiTrialPreferenceSync } from '../ui-trial-preference'
-import { installRendererV2Platform } from './renderer-v2'
+import { installPanelsFullscreen, installRendererV2Platform } from './renderer-v2'
 import { installPlatformSystemApi } from './install-system-api'
 import { platformAuditLogger } from './runtime-log-bridge'
 
@@ -40,6 +40,8 @@ if (rendererV2Enabled) {
     onError: (error) => console.error('[renderer-v2 platform]', error instanceof Error ? error.message : 'Platform service failed'),
   })
 } else if (uiMode.activeUi === '1.0') {
+  // Mac 的全屏快捷键由系统菜单处理。这里只补主窗口的 F11，不接管 1.0 的缩放和标题栏。
+  if (process.platform === 'win32' || process.platform === 'linux') installPanelsFullscreen(app)
   // 1.0 界面没有 platform/preload.js 那条桥，系统设置和系统通知照样要有。
   installPlatformSystemApi({
     app,
