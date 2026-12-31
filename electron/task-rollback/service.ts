@@ -71,6 +71,11 @@ const previewLifetimeMs = 5 * 60_000
 const maximumCreatedItems = 200
 /** 跑命令以前答应过能撤销的，一份都不能因为名单太长就丢掉：上限跟着能留下的原件走。 */
 const maximumRewrittenItems = COMMAND_ORIGINAL_LIMITS.maxFiles
+/**
+ * 整份记录跟文件数一样长，每还原一个就存一次，几千个文件要等几分钟。攒一批存一次；
+ * 中途断电，没来得及记的那些照文件内容认得出做到哪一步，见 recover。
+ */
+const filesPerSave = 50
 const justKeptMs = 1_000
 const commandOriginalMissingNotice = '命令改动前没能保存原文件，无法撤销。'
 const stillWritingMessage = '未能确认程序已关闭，文件可能仍在变化，请稍后再试。仍然不行时，请重启电脑。'
@@ -183,6 +188,7 @@ export interface TaskRollbackServiceOptions {
   readonly onRecordSkipped?: (message: string) => void
   readonly scanLimits?: FolderScanLimits
   readonly originalLimits?: CommandOriginalLimits
+  readonly createdItemLimit?: number
   readonly reviewRunner?: TaskReviewRunner
 }
 
@@ -341,6 +347,23 @@ function rollbackOrder(task: StoredTask, wanted: ReadonlySet<string>): StoredCha
 
 function rollbackPaths(file: StoredRollbackFile): readonly string[] {
   return file.moved ? [file.moved.from, file.moved.to] : file.steps.map(({ path }) => path)
+}
+
+/** 同一批里不许有两份动同一个位置：后一份动过以后，光看内容认不出前一份做没做。 */
+function splitForSaving(files: readonly StoredRollbackFile[]): StoredRollbackFile[][] {
+  const batches: StoredRollbackFile[][] = []
+  let used = new Set<string>()
+  for (const file of files) {
+    const keys = rollbackPaths(file).map(fileKey)
+    const batch = batches.at(-1)
+    if (batch && batch.length < filesPerSave && !keys.some((key) => used.has(key))) batch.push(file)
+    else {
+      batches.push([file])
+      used = new Set()
+    }
+    for (const key of keys) used.add(key)
+  }
+  return batches
 }
 
 /** 超限文件只进了回收站。与它共用位置的移动也不能只做一半，其余文件仍可恢复。 */
@@ -1381,7 +1404,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         continue
       }
       const kind = item.operation === 'created' ? 'created' : 'rewritten'
-      if (listed[kind] >= (kind === 'created' ? maximumCreatedItems : maximumRewrittenItems)) {
+      if (listed[kind] >= (kind === 'created' ? options.createdItemLimit ?? maximumCreatedItems : maximumRewrittenItems)) {
         truncated = true
         continue
       }
@@ -1835,18 +1858,20 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       // The plan is on disk before the first file moves, so a power cut halfway still
       // leaves a record of what each file looked like.
       await save(task)
-      for (const file of rollback.files) {
-        const change = changes.find(({ changeId }) => changeId === file.changeId)
-        if (!change) continue
-        try {
-          if (occupyingChange(task, change)) throw new FileChangedError()
-          await applyFile(task, folder, change, file)
-          file.state = 'done'
-          change.status = 'rolled-back'
-          await markSuperseded(file, rollback.rollbackId, await tasksOf(task.owner))
-        } catch (error) {
-          file.state = 'failed'
-          rollback.failed.push(explainFailure(change, error, folder))
+      for (const batch of splitForSaving(rollback.files)) {
+        for (const file of batch) {
+          const change = changes.find(({ changeId }) => changeId === file.changeId)
+          if (!change) continue
+          try {
+            if (occupyingChange(task, change)) throw new FileChangedError()
+            await applyFile(task, folder, change, file)
+            file.state = 'done'
+            change.status = 'rolled-back'
+            await markSuperseded(file, rollback.rollbackId, await tasksOf(task.owner))
+          } catch (error) {
+            file.state = 'failed'
+            rollback.failed.push(explainFailure(change, error, folder))
+          }
         }
         await save(task)
       }
@@ -1922,26 +1947,30 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       // 撤销时先收走了同名新文件，恢复时必须先把占位的原件移开。
       const paths = files.flatMap((file) => rollbackPaths(file).map(fileKey))
       if (new Set(paths).size < paths.length) files.reverse()
-      for (const file of files) {
-        const change = task.changes.find(({ changeId }) => changeId === file.changeId)
-        if (!change) continue
-        const reason = blocked.get(file)
-        const blocker = restoreBlocker(rollback, file)
-        if (reason || blocker) {
-          failed.push(describeFailure(change, 'other', reason ?? '同名文件还在原位，未能恢复。', !reason && blocker?.state !== 'kept'))
-          continue
-        }
-        if (choices.get(file.changeId) === 'skip') {
-          file.state = 'kept'
-          skipped.push(file.changeId)
-        } else {
-          file.state = 'undo-pending'
-          try {
-            await save(task)
-          } catch (error) {
-            file.state = 'done'
-            throw error
+      for (const batch of splitForSaving(files)) {
+        const starting: { readonly file: StoredRollbackFile; readonly change: StoredChange }[] = []
+        for (const file of batch) {
+          const change = task.changes.find(({ changeId }) => changeId === file.changeId)
+          if (!change) continue
+          const reason = blocked.get(file)
+          const blocker = restoreBlocker(rollback, file)
+          if (reason || blocker) {
+            failed.push(describeFailure(change, 'other', reason ?? '同名文件还在原位，未能恢复。', !reason && blocker?.state !== 'kept'))
+          } else if (choices.get(file.changeId) === 'skip') {
+            file.state = 'kept'
+            skipped.push(file.changeId)
+          } else {
+            file.state = 'undo-pending'
+            starting.push({ file, change })
           }
+        }
+        try {
+          await save(task)
+        } catch (error) {
+          for (const { file } of starting) file.state = 'done'
+          throw error
+        }
+        for (const { file, change } of starting) {
           try {
             await undoFile(task, folder, change, file, seen)
             file.state = 'undone'
