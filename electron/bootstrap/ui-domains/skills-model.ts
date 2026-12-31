@@ -91,6 +91,11 @@ interface Draft {
   savedCodexEnabled?: boolean
 }
 
+// 首页的 Claude Code 不读客户自己的设置，首页的 Codex 不带插件。装上了却在首页用不到，得在这里说清楚。
+function describeWhereUsed(provider: ActiveProviderId, kind: ProviderExtensionKind): string | undefined {
+  return provider === 'claude' || (provider === 'codex' && kind === 'plugin') ? '首页对话里用不到，打开原版时能用' : undefined
+}
+
 function toInstall(copy: InstalledCopy, nativeSkill: SkillDto | undefined): SkillItemInstall {
   const { provider, item } = copy
   const toolName = skillToolNames[provider]
@@ -112,7 +117,8 @@ function toInstall(copy: InstalledCopy, nativeSkill: SkillDto | undefined): Skil
     : isProjectCopy(item) ? '仅在当前项目中使用'
       : item.kind === 'mcp' && !canRemove ? '由其他插件带来'
         : item.kind === 'skill' && !canRemove ? '请在它所在的工具中移除' : undefined
-  return { ...base, enabled: item.enabled, canToggle, canRemove, ...(note ? { note } : {}) }
+  const notes = [note, describeWhereUsed(provider, item.kind)].filter((text) => text !== undefined)
+  return { ...base, enabled: item.enabled, canToggle, canRemove, ...(notes.length ? { note: notes.join('；') } : {}) }
 }
 
 export function describeIncompleteList(provider: ActiveProviderId, kind: ProviderExtensionKind): string {

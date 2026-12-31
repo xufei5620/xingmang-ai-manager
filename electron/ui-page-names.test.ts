@@ -531,6 +531,7 @@ describe('page names in what the main process says', () => {
       ['provider-launch-service.ts', '打开后在首页提醒', '只进日志'],
       ['windows-cli-shell-access.ts', '从星芒首页「打开」不受影响', '只进日志'],
       ['desktop-control/command-words.ts', "'首页', '末页'", '翻页按钮上的字'],
+      ['bootstrap/ui-domains/skills-model.ts', '首页对话里用不到，打开原版时能用', '只有 1.0 的技能插件页显示，说的就是 1.0 的首页对话'],
       ['bootstrap/ui-domains/access.ts', '首页对话（', '只有 1.0 的 API Key 页显示，1.0 的首页就是用来对话的'],
     ]
     const used = new Set<number>()

@@ -11,7 +11,8 @@ const navigation = '../app/navigation.ts'
 const apps = '../../core/app-center-contract.ts'
 const guides: Record<string, Record<string, string[]>> = {
   'home-chat': {
-    [navigation]: ['首页', '历史对话'],
+    [navigation]: ['首页', '历史对话', 'AI 智能体'],
+    'agents/AgentDialog.tsx': ['打开原版'],
     'home/Composer.tsx': ['权限', '开始'],
     '../host/chat/provider-options.ts': ['请求审批'],
     'conversation/ApprovalCard.tsx': ['拒绝'],
