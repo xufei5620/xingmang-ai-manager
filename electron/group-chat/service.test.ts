@@ -1894,6 +1894,8 @@ describe('versions', () => {
     await reopen(groupId)
     expect(await warned()).toBe(sent ? true : undefined)
     data(await service.resume({ groupId, providerId: 'codex', clientRequestId: nextRequest() }))
+    // 先写着「正在做」、存好盘才真的发。只等状态的话，磁盘慢时下面写完的还是上一句。
+    await until(() => expect(port.sends).toHaveLength(2))
     await untilStates(groupId, { codex: 'running' })
     expect(await warned()).toBeUndefined()
     port.finish('codex', {}, '好了')
