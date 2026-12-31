@@ -8,6 +8,7 @@ import { PlatformSettingsStore } from '../../platform/settings-store'
 import * as localData from '../../safe-local-data'
 import { deviceDataDomain } from '../../ui-bridge/domains/device-data'
 import { createDeviceDataRuntime } from './device-data'
+import { transferOwner } from './device-transfer-archive'
 import type { UiDomainEnvironment } from './types'
 
 const dialogs = vi.hoisted(() => ({ showOpenDialog: vi.fn(), showSaveDialog: vi.fn() }))
@@ -63,7 +64,14 @@ async function fixture() {
     if (!result.ok || !result.data) throw new Error(JSON.stringify(result))
     return result.data
   }
-  return { root, data, file, store, source, target, open, runtime, service: runtime.service, choose, environment,
+  async function importChat(title: string) {
+    await writeFile(source, JSON.stringify({ ...oldFile, conversations: [{ ...oldFile.conversations[0], title }] }))
+    const result = await runtime.service.importTransfer({ token: (await choose()).token, replaceSettings: false })
+    expect(result).toMatchObject({ ok: true, data: { added: 1 } })
+    const owner = transferOwner(lease)
+    return path.join(data, 'transferred-chats', owner, readTransferIndex(file).archives[owner] + '.json')
+  }
+  return { root, data, file, store, source, target, open, runtime, service: runtime.service, choose, importChat, environment,
     switchAccount(siteId: 'xm' | 'api') { lease = { ...lease, siteId, sessionRevision: lease.sessionRevision + 1 } },
   }
 }
@@ -177,6 +185,38 @@ describe('device data migration', () => {
     await expect(f.service.importTransfer({ token: (await f.choose()).token, replaceSettings: false })).resolves.toMatchObject({ ok: true, data: { added: 1 } })
     f.switchAccount('xm')
     await expect(f.open().service.listTransferred()).resolves.toEqual(listing)
+  })
+
+  it('keeps only the live and recoverable generations after incremental imports', async () => {
+    const f = await fixture()
+    const first = await f.importChat('第一段')
+    await f.importChat('第二段')
+    await f.importChat('第三段')
+    await expect(readFile(first)).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(f.open().service.listTransferred()).resolves.toMatchObject({
+      ok: true, data: { items: [{ title: '第一段' }, { title: '第二段' }, { title: '第三段' }] },
+    })
+    await writeFile(f.file, await readFile(f.file + '.bak'))
+    await expect(f.open().service.listTransferred()).resolves.toMatchObject({
+      ok: true, data: { items: [{ title: '第一段' }, { title: '第二段' }] },
+    })
+  })
+
+  it('retires old copies even after a settings write rotates the backup, without touching another site', async () => {
+    const f = await fixture()
+    const first = await f.importChat('第一段')
+    const second = await f.importChat('第二段')
+    f.switchAccount('api')
+    const other = await f.importChat('另一个站')
+    const otherBytes = await readFile(other)
+    f.switchAccount('xm')
+    await f.store.update({ version: 2, uiScale: '125' })
+    const third = await f.importChat('第三段')
+    expect(await readFile(other)).toEqual(otherBytes)
+    await expect(readFile(first)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(Object.values(readTransferIndex(f.file + '.bak').archives)).toContain(path.basename(second, '.json'))
+    expect(await readFile(second, 'utf8')).toContain('第二段')
+    expect(await readFile(third, 'utf8')).toContain('第三段')
   })
 
   it.each(['switch', 'interrupt'])('keeps both sides of a migration unpublished at the last rename on %s', async (failure) => {
