@@ -119,7 +119,9 @@ import {
   applyXingmangImageMcpToToml,
   applyXingmangImagePermissionToClaudeSettings,
   inspectXingmangImageMcpEntry,
+  isManagedXingmangImageMcpEntry,
   repointXingmangImageMcpInToml,
+  XINGMANG_IMAGE_MCP_NAME,
   type XingmangImageMcpEntryState,
   type XingmangImageMcpInvocation,
 } from './xingmang-ai-mcp'
@@ -199,7 +201,7 @@ export interface NativeConfigInspection {
    */
   grokLoginMode?: string | null
   /**
-   * Grok 的 config.toml 里只有它自己装完、开过一次写下的那几行（isGrokInstallerOnlyConfig），旁边也没有
+   * Grok 的 config.toml 里只有它自己和星芒写下的那几行，客户一个字没填（isGrokInstallerOnlyConfig），旁边也没有
    * auth.json：客户一个字没填过、也没登录过 Grok 账号。来源记录据此当成「还没配置」，自动写入照样放行
    * （总单 17）。只给 Grok；缺省 = 不是这种文件。
    */
@@ -1264,9 +1266,9 @@ interface GrokLogin {
 // 「来源不明」挡住自动写入，Mac、Linux 新装的 Grok 不会自动连上，只能点「确认连接」（全面检查 I-1）。
 // 只认这一种样子：[cli] 里面只有这两个键、都是字符串，installer 一定在。多一张表、多一个键（包括星芒
 // 自己写的 auto_update）都不算，照旧当来源不明保护起来。合并写入只往里加，这一两行原样留着。
-// 另外只认 Grok 自己开过一次记下的那个标记（1.0.122：[marketplace] default_skills_installs_purged；本来没有
-// 文件的电脑上它会单独建一份），也不是客户填的。不认它的话，没配账号就先开过一次 Grok 的人，以后点「打开」
-// 一直说「来源未经确认」，打不开。
+// 另外认两样同样不是客户填的，不认的话点「打开」一直说「来源未经确认」：
+// - 星芒自己登记的画图工具。Mac 上装 Grok 先留下配置文件，画图工具跟着别家的安装登记，常常赶在写账号之前；
+// - Grok 自己开过一次记下的标记（1.0.122：[marketplace] default_skills_installs_purged，本来没有文件也会单独建一份）。
 const grokInstallerKeys = new Set(['installer', 'npm_registry'])
 
 function isGrokInstallerTable(cli: unknown): boolean {
@@ -1279,11 +1281,20 @@ function isGrokStartupMark(marketplace: unknown): boolean {
     && typeof marketplace.default_skills_installs_purged === 'boolean'
 }
 
+function isOnlyOwnImageTool(servers: unknown): boolean {
+  return isJsonRecord(servers) && Object.keys(servers).length === 1 && isManagedXingmangImageMcpEntry(servers[XINGMANG_IMAGE_MCP_NAME])
+}
+
 export function isGrokInstallerOnlyConfig(parsed: Record<string, unknown> | null): boolean {
   const tables = Object.entries(parsed ?? {})
-  return tables.length > 0 && tables.every(([name, table]) => (
-    name === 'cli' ? isGrokInstallerTable(table) : name === 'marketplace' && isGrokStartupMark(table)
-  ))
+  return tables.length > 0 && tables.every(([name, table]) => {
+    switch (name) {
+      case 'cli': return isGrokInstallerTable(table)
+      case 'marketplace': return isGrokStartupMark(table)
+      case 'mcp_servers': return isOnlyOwnImageTool(table)
+      default: return false
+    }
+  })
 }
 
 // 旁边有 auth.json（登录过 Grok 账号，或读不出是什么）就不算：那份文件加上安装那几行，可能正是客户在用的官方登录。

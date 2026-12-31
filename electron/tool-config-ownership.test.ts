@@ -12,7 +12,10 @@ import {
   providerConfigPaths,
   relayTemplateRevision,
   saveProviderConfig,
+  syncXingmangImageMcpConfigs,
 } from './config-files'
+import { XINGMANG_AI_SKILL_DIRECTORY } from './xingmang-ai-skill'
+import { buildXingmangImageMcpInvocation } from './xingmang-ai-mcp'
 import { createSystemService, permitsShadowedCodexRepair, planRestoredConfigOwnership, restoredAccountSide, sameNativeConfigSnapshot } from './system-service'
 import { managedKeyDigest } from './managed-cli-key-store'
 import { relayProviderBaseUrls } from './relay-sites'
@@ -640,6 +643,21 @@ describe('the config Grok\'s own installer leaves behind', () => {
     expect(f.makeService().getConfig(false).providers.grok.configurationOwnership).toBe('account')
   })
 
+  // 1.0 全量真测（Mac）：Codex 和 Grok 一起装，Codex 写好账号时画图工具也登记进了 Grok 刚留下的配置，Grok 从此连不上账号。
+  it('connects a new Grok whose config got our image tool before its account', async () => {
+    const f = fixture()
+    const configPath = seedGrok(f, '[cli]\ninstaller = "npm"\n')
+    const invocation = buildXingmangImageMcpInvocation(path.join(f.root, 'node'), path.join(f.root, 'skills', XINGMANG_AI_SKILL_DIRECTORY))
+    expect(syncXingmangImageMcpConfigs(f.roots, invocation, { codex: false })).toMatchObject({ registered: ['grok'], warnings: [] })
+    const service = f.makeService()
+    expect(service.getConfig(false).providers.grok.configurationOwnership).toBe('missing')
+
+    await service.saveConfig(grokPayload, false, undefined, { source: 'account', automatic: true })
+
+    expect(inspectProviderConfig('grok', f.roots)).toMatchObject({ apiKey: 'sk-managed-grok', matchesRelay: true })
+    expect(TOML.parse(fs.readFileSync(configPath, 'utf8')).mcp_servers).toMatchObject({ 'xingmang-image': { args: [invocation.scriptPath] } })
+  })
+
   // 1.0 全量真测（Mac）：没配账号就先开过一次 Grok，它自己多写一张表，以后点「打开」都说来源未经确认。
   it.each([
     ['after the installer', '[cli]\ninstaller = "npm"\n\n'],
@@ -659,6 +677,8 @@ describe('the config Grok\'s own installer leaves behind', () => {
   it.each([
     ['a line the customer added', '[cli]\ninstaller = "npm"\nauto_update = true\n', false],
     ['a table the customer added', '[cli]\ninstaller = "npm"\n\n[features]\nvideo_gen = true\n', false],
+    ['a tool the customer connected', '[mcp_servers.mine]\ncommand = "npx"\nargs = ["mine"]\n', false],
+    ['another tool under the name of ours', '[mcp_servers.xingmang-image]\ncommand = "npx"\nargs = ["mine"]\n', false],
     ['a marketplace the customer added', '[marketplace]\ndefault_skills_installs_purged = true\n\n[marketplace.sources.mine]\nurl = "https://example.com"\n', false],
     ['a Grok account signed in next to it', '[cli]\ninstaller = "npm"\n', true],
   ] as const)('still leaves the installer config alone with %s', async (_label, content, signedIn) => {
