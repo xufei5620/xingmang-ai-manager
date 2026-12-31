@@ -27,9 +27,10 @@ export type ExternalConnectCredential =
 export interface ExternalModelAdded {
   readonly added: string
   readonly kept: string
+  readonly unverified?: true
 }
 
-export type ExternalConnectOutcome = 'connected' | 'no-key' | 'no-model' | 'name-taken' | 'stale' | ExternalModelAdded | Pick<ExternalClientConfigResult, 'model' | 'restartRequired'>
+export type ExternalConnectOutcome = 'connected' | 'unverified' | 'no-key' | 'no-model' | 'name-taken' | 'stale' | ExternalModelAdded | Pick<ExternalClientConfigResult, 'model' | 'restartRequired'>
 
 type ClientKey = Pick<AccountKey, 'id' | 'group' | 'name'>
 type Providers = AppConfigSummary['providers']
@@ -135,10 +136,11 @@ export async function connectExternalClient(
     if (own.has(model)) {
       const other = resolveDefaultCliModel('codex', listed.filter(id => isCliModelName(id) && !own.has(id)))
       if (!other) return 'name-taken'
-      await ports.configure(tool, { credential: choice.credential, model: other })
-      return { added: other, kept: model }
+      const saved = await ports.configure(tool, { credential: choice.credential, model: other })
+      return { added: other, kept: model, ...(saved?.connectionVerified === false && { unverified: true }) }
     }
   }
-  await ports.configure(tool, { credential: choice.credential, model, ...(automatic ? { automatic: true as const } : {}) })
-  return 'connected'
+  const saved = await ports.configure(tool, { credential: choice.credential, model, ...(automatic ? { automatic: true as const } : {}) })
+  // WorkBuddy 即使复查没通过也会保留设置。只传结论，复查详情和文件位置不进通知或自动连接日志。
+  return tool === 'workbuddy' && saved?.connectionVerified === false ? 'unverified' : 'connected'
 }

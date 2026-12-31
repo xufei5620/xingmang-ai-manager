@@ -303,6 +303,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
   }
   const connectAfterLogin = new Set<ExternalClientStatus['tool']>()
   const connectAttempts = new Set<string>()
+  let workBuddyUnverified = false
   let facts: AgentToolFacts = { officialProviders: [] }
   let switchingImageSkill = false
   let desktopScan: ReturnType<DeepSeekDesktop['inspect']> | undefined
@@ -364,7 +365,10 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       return state ? [[id, state] as const] : []
     }))
     const shown = switchingImageSkill ? { ...facts, imageSkillAccount: 'switching' as const } : facts
-    return buildAgentsSnapshot(shown, { operations: operations(), interrupted, preparing, needsRestart, homeDirectory: deps.homeDirectory, platform: deps.platform, accountLabel })
+    const result = buildAgentsSnapshot(shown, { operations: operations(), interrupted, preparing, needsRestart, homeDirectory: deps.homeDirectory, platform: deps.platform, accountLabel })
+    // 盘点只能确认文件归属。保留管理窗口里的「连接」入口，不改变打开工具和换号时的归属判断。
+    if (!workBuddyUnverified) return result
+    return { ...result, tools: result.tools.map(tool => tool.id === 'workbuddy' && tool.source === 'account' ? { ...tool, source: null } : tool) }
   }
 
   function emit(build: (sessionRevision: number) => AgentsDomainEvent): void {
@@ -782,6 +786,14 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     }
   }
 
+  function workBuddyRetryMessage(kept?: string): string {
+    const label = deps.captureAccount()?.lease.siteId === 'xm' ? '星芒账号' : '当前账号'
+    const retry = `WorkBuddy 设置已保存，但未能确认连接。请在管理窗口点「连接${label}」重试。`
+    if (!kept) return retry
+    const name = isCliModelName(kept) && redactSecretPatterns(kept) === kept ? kept : '同名模型'
+    return customerSentence(`${retry}原有的 ${name} 未改动。`, retry)
+  }
+
   /** 装好、登录以后替客户连一次。同一个账号、同一份安装只试一次，没连成就等他自己点。 */
   async function connectExternals(): Promise<void> {
     const account = deps.captureAccount()
@@ -797,8 +809,13 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         await deps.system.toolSetup?.whenReady(status.tool === 'claudeDesktop' ? 'claude' : 'codex')
         if (!account.isCurrent()) return
         const outcome = await connectExternalClient(status.tool, connectPorts(), account.isCurrent, true)
-        deps.runtimeLog.log('info', 'config', 'agents.external-connect', '桌面应用自动连接账号', { tool: status.tool, outcome })
-        if (outcome === 'connected') await refresh(['externals'])
+        if (disposed || !account.isCurrent()) return
+        deps.runtimeLog.log(outcome === 'unverified' ? 'warn' : 'info', 'config', 'agents.external-connect', '桌面应用自动连接账号', { tool: status.tool, outcome })
+        if (outcome === 'connected' || outcome === 'unverified') {
+          if (status.tool === 'workbuddy') workBuddyUnverified = outcome === 'unverified'
+          await refresh(['externals'])
+          if (outcome === 'unverified' && account.isCurrent() && workBuddyUnverified) notify('workbuddy', 'problem', workBuddyRetryMessage())
+        }
       } catch (error) {
         deps.runtimeLog.exception('config', 'agents.external-connect-failed', error, { tool: status.tool })
       }
@@ -922,8 +939,10 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       const account = guard ?? deps.captureAccount()
       if (!account?.isCurrent()) throw new Error('账号已变化，请重试。')
       const outcome = await connectExternalClient(target.tool, connectPorts(!!guard), account.isCurrent, false, guard ? previous?.model : undefined)
+      if (outcome === 'unverified') return { message: workBuddyRetryMessage(), verified: false }
       if (typeof outcome === 'object' && 'kept' in outcome) {
         // 客户平时选的那个名字还是他自己的服务，不说清楚他会以为已经在用星芒账号。
+        if (outcome.unverified) return { message: workBuddyRetryMessage(outcome.kept), verified: false }
         return { message: `已加入模型 ${outcome.added}，原有的 ${outcome.kept} 未改动。请在 WorkBuddy 中选择新加入的模型。` }
       }
       if (typeof outcome === 'object') {
@@ -962,6 +981,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     }
     let hint = provider ? await afterConfigChange(provider, before, account.isCurrent, result) : undefined
     if (!account.isCurrent()) return
+    if (id === 'workbuddy') workBuddyUnverified = result.verified === false
     await refresh(partsFor(id))
     if (!account.isCurrent()) return
     // 以写完以后现看的为准：选来源、核对型号的这段时间里，客户可能刚打开或刚关掉它。看不出来就当开着。
@@ -995,6 +1015,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
         const result = await applyChange(id, account, work, verifyAccount)
         if (!account.isCurrent()) return
         if (!result) return emit((sessionRevision) => ({ type: 'change-cancelled', sessionRevision, toolId: id }))
+        if (id === 'workbuddy' && result.unverified) return notify(id, 'problem', result.unverified, origin)
         notify(id, 'success', result.message, result.hint ? { ...origin, restartHint: result.hint } : origin)
       } catch (error) {
         deps.runtimeLog.exception('config', 'agents.change-failed', error, { tool: id })
@@ -1625,7 +1646,8 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       if (!agentTools[toolId].sources.includes(source)) return refused('NOT_SUPPORTED', '该工具不支持这种账号。')
       const provider = configProvider(toolId)
       return withReadableConfig(provider, () => {
-        if (!onlyIfAnotherAccount && currentSource(toolId, facts) === source && !(provider && configRepairIssue(facts.config?.providers[provider]))) return unchanged
+        const retry = toolId === 'workbuddy' && workBuddyUnverified
+        if (!onlyIfAnotherAccount && !retry && currentSource(toolId, facts) === source && !(provider && configRepairIssue(facts.config?.providers[provider]))) return unchanged
         return change(toolId, '账号未能切换，请重新检查账号来源。',
           account => changeSource(toolId, source, onlyIfAnotherAccount ? account : undefined), onlyIfAnotherAccount)
       })
@@ -1696,6 +1718,7 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
       facts = { ...facts, externals: undefined, antigravity: undefined, config: undefined, imageSkillAccount: undefined }
       switchingImageSkill = false
       needsRestart.clear()
+      workBuddyUnverified = false
       awaitingMacCodexExit = false
       pendingClaudeProcesses = undefined
       keptExpiredKeys.clear()

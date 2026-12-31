@@ -1740,6 +1740,73 @@ describe('agents service', () => {
       }
     })
 
+    it.each(['manual', 'automatic', 'same name'])('keeps a saved WorkBuddy setup retryable after a failed check: %s', async mode => {
+      const external = externalFixture()
+      onTestFinished(removeTemporaryDirectories)
+      const client = external.runtimeStatuses.find(({ tool }) => tool === 'workbuddy')!
+      Object.assign(client, { installed: true, workBuddyEditions: ['domestic'] })
+      const file = path.join(external.userHome, '.workbuddy', 'models.json')
+      const own = { id: 'gpt-5.4', name: '自选模型', vendor: 'Custom', url: 'https://own.example/v1/chat/completions' }
+      if (mode === 'same name') {
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        fs.writeFileSync(file, JSON.stringify([own]))
+      }
+      const saves: boolean[] = []
+      // 先让写入前的型号核对通过，只有写完以后的复查被拒。
+      external.relayFetch
+        .mockResolvedValueOnce(Response.json({ data: [{ id: selectedModel }, { id: 'gpt-5.4' }] }))
+        .mockResolvedValueOnce(Response.json({ error: { message: 'private probe detail' } }, { status: 403 }))
+      const scan = vi.fn(async () => (await external.service.scanExternalClients(true))
+        .map(entry => mode === 'automatic' ? entry : { ...entry, pristine: false }))
+      const app = createFixture({
+        'external-clients:scan': scan,
+        'models:list-configured': () => ['gpt-5.4', selectedModel],
+        'config:configure-external-tool': async ([, input]) => {
+          const { model, automatic } = input as { model: string; automatic?: true }
+          const result = await external.service.configureExternalTool('workbuddy', { apiKey: selectedKey, model }, undefined, 'configured', { automatic })
+          saves.push(result.connectionVerified)
+          return result
+        },
+      }, undefined, { readWorkBuddyOwnModels: external.service.readWorkBuddyOwnModels })
+      onTestFinished(() => app.service.dispose())
+      app.config.providers.codex.model = 'gpt-5.4'
+      const connect = () => app.service.setSource({ toolId: 'workbuddy', source: 'account' })
+      async function card() {
+        const state = await app.service.getSnapshot()
+        return state.ok && state.data.tools.find(({ id }) => id === 'workbuddy')
+      }
+      await app.ready()
+      await vi.waitFor(async () => expect(await app.statusOf('workbuddy')).toMatchObject({ kind: 'installed' }))
+      if (mode !== 'automatic') await connect()
+      await vi.waitFor(() => expect(saves).toEqual([false]))
+      expect((await scan()).find(entry => entry.tool === 'workbuddy')).toMatchObject({ configured: true })
+      await vi.waitFor(() => expect(app.notices()).toHaveLength(1))
+      expect(app.notices()[0]).toMatch(/已保存.*连接.*重试/)
+      expect(app.notices()[0]).not.toMatch(/已切换|private probe detail/)
+      expect(app.events).toContainEqual(expect.objectContaining({ type: 'notice', toolId: 'workbuddy', tone: 'problem' }))
+      if (mode === 'automatic') {
+        expect(app.runtimeLog.log).toHaveBeenCalledWith('warn', 'config', 'agents.external-connect', expect.any(String),
+          { tool: 'workbuddy', outcome: 'unverified' })
+      }
+      if (mode === 'same name') expect(app.notices()[0]).toContain('原有的 gpt-5.4 未改动')
+      const calls = scan.mock.calls.length
+      await app.service.recheck({ toolId: 'workbuddy' })
+      await vi.waitFor(() => expect(scan.mock.calls.length).toBeGreaterThan(calls))
+      await scan.mock.results.at(-1)?.value
+      expect(await card()).toMatchObject({ source: null, sources: ['account'] })
+      expect(saves).toEqual([false])
+      const retry = await connect()
+      expect(retry).toEqual({ ok: true, data: { accepted: true } })
+      expect(await connect()).toMatchObject({ ok: false, error: { code: 'TOOL_BUSY' } })
+      await vi.waitFor(() => expect(app.notices()).toHaveLength(2))
+      expect(saves).toEqual([false, true])
+      expect(await card()).toMatchObject({ source: 'account' })
+      expect(await connect()).toMatchObject({ ok: true, data: { noChange: true } })
+      expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(mode === 'same name'
+        ? [own, expect.objectContaining({ id: selectedModel })]
+        : [expect.objectContaining({ id: 'gpt-5.4' })])
+    })
+
     it.each(['workbuddy', 'claude-desktop'] as const)('reconnects %s with the current account and its existing model before opening', async toolId => {
       const tool = toolId === 'workbuddy' ? 'workbuddy' : 'claudeDesktop'
       const model = tool === 'workbuddy' ? 'gpt-6' : 'claude-opus-5'
