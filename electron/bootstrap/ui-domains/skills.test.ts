@@ -293,6 +293,19 @@ describe('skills domain', () => {
     expect(fixture.latest().problems).toEqual(['Codex 的外部服务（MCP）没有读全'])
   })
 
+  it('records why a list could not be read, once for the same reason', async () => {
+    const unread = snapshot('codex', [])
+    unread.capabilities.mcp = { list: false, reason: 'MCP 列表读取失败：EPERM' }
+    const fixture = createFixture({ lists: { codex: async () => unread } })
+    await fixture.open()
+    expect(fixture.latest().problems).toEqual(['Codex 的外部服务（MCP）没有读全'])
+    await fixture.call('refresh')
+    await vi.waitFor(() => expect(fixture.latest().refreshing).toBeFalsy())
+    expect(fixture.runtimeLog.log.mock.calls).toEqual([
+      ['warn', 'main', 'skills.list-incomplete', expect.any(String), { provider: 'codex', kind: 'mcp', reason: 'MCP 列表读取失败：EPERM' }],
+    ])
+  })
+
   it('has no warning or extra items when neither Codex nor its configuration exists', async () => {
     const fixture = createFixture({ dependencies: { readTools: async () => ({ providers: [], pluginProviders: [] }) } })
     await fixture.open()

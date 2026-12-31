@@ -6,7 +6,7 @@ import { activeProviderIds, type ActiveProviderId } from '../../catalog'
 import type { CodexExtensionService, SkillDto } from '../../codex-extensions'
 import { buildCuratedMcp, readBundledCuratedCatalog, type CuratedCatalogItem } from '../../curated-extension-catalog'
 import { isPlainSkillName } from '../../native-chat/skill-names'
-import type { ProviderExtensionMutation, ProviderExtensionService, ProviderMcpInstallConfiguration } from '../../provider-extensions'
+import type { ProviderExtensionMutation, ProviderExtensionService, ProviderExtensionsSnapshot, ProviderMcpInstallConfiguration } from '../../provider-extensions'
 import { discardSkillArchiveExtractions, extractSkillArchive } from '../../skill-archive'
 import type { UiResult } from '../../ui-bridge/core/common'
 import type { SkillForChat, SkillsDomainEvent, SkillsDomainService, SkillsErrorCode, SkillsOverview } from '../../ui-bridge/core/skills-contract'
@@ -191,6 +191,18 @@ export function createSkillsRuntime(
     emit({ type: 'changed', overview: overview() })
   }
 
+  // 页面上只写「没有读全」，为什么没读全只有这里知道，不记下来就再也查不到。同一个原因只记一次。
+  const reportedReasons = new Set<string>()
+  function reportUnreadKinds(provider: ActiveProviderId, { capabilities }: ProviderExtensionsSnapshot): void {
+    for (const kind of ['plugin', 'mcp', 'skill'] as const) {
+      const { list, reason } = capabilities[kind]
+      const key = `${provider}:${kind}:${reason ?? ''}`
+      if (list || reportedReasons.has(key)) continue
+      reportedReasons.add(key)
+      runtimeLog.log('warn', 'main', 'skills.list-incomplete', '工具里装了什么没有读全', { provider, kind, reason })
+    }
+  }
+
   async function readTool(provider: ActiveProviderId): Promise<void> {
     // 装完之后读的那次可能比装之前就在读的先回来，旧的不能盖住新的。
     const epoch = (readEpochs.get(provider) ?? 0) + 1
@@ -204,6 +216,7 @@ export function createSkillsRuntime(
         provider === 'codex' ? services.codex.listSkills().catch(() => undefined) : undefined,
       ])
       if (readEpochs.get(provider) !== epoch) return
+      reportUnreadKinds(provider, snapshot)
       readings = { ...readings, [provider]: { snapshot, projectRoot, ...(nativeSkills ? { nativeSkills } : {}) } }
     } catch (error) {
       runtimeLog.exception('main', 'skills.read-failed', error, { provider })
