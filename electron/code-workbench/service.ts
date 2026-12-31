@@ -9,7 +9,7 @@ import type { UiAccountLease, UiDomainError, UiResult } from '../ui-bridge/core/
 import type { CodeWorkbenchChat } from './chat-host'
 import type { ProjectChangesReader } from './git-changes'
 import {
-  defaultTitle, deriveTitle, isActive, maxTitleLength, maxViewedChanges, projectPathKey, settleLayout, toProject, toSnapshot, toTask,
+  defaultTitle, deriveTitle, isActive, labelFolder, maxTitleLength, maxViewedChanges, projectPathKey, settleLayout, toProject, toSnapshot, toTask,
   type StoredConversation, type StoredProject, type StoredTask, type WorkbenchData, type WorkbenchOwner,
 } from './model'
 import type { CodeWorkbenchStore } from './store'
@@ -159,6 +159,30 @@ function planCleanup(data: WorkbenchData, kind: 'projects' | 'tasks'): CleanupPl
   return { project, tasks: tasks.length, unfinished: tasks.filter((task) => !task.done).length }
 }
 
+function cleanupName(project: StoredProject, projects: readonly StoredProject[], homeDirectory: string): string {
+  const name = path.basename(project.path)
+  const others = projects.filter((other) => other !== project && projectPathKey(path.basename(other.path)) === projectPathKey(name))
+  if (!others.length) return name
+  const label = labelFolder(project.path, homeDirectory)
+  if (!others.some((other) => labelFolder(other.path, homeDirectory) === label)) return label
+
+  // 最后两级也重名时，只补有区别的上级目录。停在个人文件夹，别把用户名带进提示。
+  let folder = path.dirname(project.path)
+  let peers = others.map((other) => path.dirname(other.path))
+  const parts = [name]
+  while (peers.length) {
+    if (projectPathKey(folder) === projectPathKey(homeDirectory)) return ['个人文件夹', ...parts].join(path.sep)
+    if (folder === path.dirname(folder)) return folder + parts.join(path.sep)
+    const parent = path.basename(folder)
+    const same = peers.filter((peer) => path.basename(peer) === parent)
+    if (same.length < peers.length) parts.unshift(parent)
+    else if (parts[0] !== '…') parts.unshift('…')
+    folder = path.dirname(folder)
+    peers = same.map((peer) => path.dirname(peer))
+  }
+  return parts.join(path.sep)
+}
+
 function reclaim(data: WorkbenchData, kind: 'projects' | 'tasks', approved: CleanupPlan | undefined): void {
   // 等确认、排队写盘时项目可能已经恢复。之前的同意不能套用到另一个项目或另一批任务上。
   const plan = planCleanup(data, kind)
@@ -299,13 +323,15 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
   }
 
   async function askCleanup(data: WorkbenchData, target: Session, kind: 'projects' | 'tasks'): Promise<CleanupPlan | undefined | false> {
-    const plan = planCleanup(target.published ?? data, kind)
+    const snapshot = target.published ?? data
+    const plan = planCleanup(snapshot, kind)
     if (!plan) return
     if (target.confirming || !options.confirmCleanup || !isLive(target)) return false
     target.confirming = true
     try {
       const { project, tasks, unfinished } = plan
-      const accepted = await options.confirmCleanup({ name: path.basename(project.path), tasks, unfinished })
+      const name = cleanupName(project, snapshot.projects, homeDirectory)
+      const accepted = await options.confirmCleanup({ name, tasks, unfinished })
       return accepted && isLive(target) ? plan : false
     } finally {
       target.confirming = false

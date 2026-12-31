@@ -497,6 +497,31 @@ function fullWorkbench(full: 'projects' | 'tasks') {
 }
 
 describe.each(['tasks', 'projects'] as const)('code workbench at capacity: %s', (full) => {
+  it.each(['east', 'west'])('identifies the older %s folder even when both parent names match', async (older) => {
+    const fixture = fullWorkbench(full)
+    const owner = { siteId: 'xm', userId: 7 } as const
+    const data = await fixture.disk.store.read(owner)
+    const archived = ['east', 'west'].map((projectId) => ({
+      ...data.projects[0], projectId, path: path.join(home, projectId, '客户', '官网'),
+      lastUsedAt: projectId === older ? '2026-12-01T00:00:00.000Z' : '2026-12-02T00:00:00.000Z',
+      conversations: [], layout: null,
+    }))
+    data.projects = [...archived, ...data.projects.slice(1, limits.maxProjects - 1)]
+    data.tasks = data.tasks.map((task, index) => ({
+      ...task, projectId: archived[index]?.projectId ?? 'current', conversationId: undefined,
+    }))
+    fixture.disk.files.set('xm:7', JSON.stringify(data))
+
+    expect(await fixture.add()).toMatchObject({ ok: true })
+    expect(fixture.options.confirmCleanup).toHaveBeenCalledExactlyOnceWith({
+      name: expect.stringContaining(older), tasks: 1, unfinished: 1,
+    })
+    const saved = await fixture.disk.store.read(owner)
+    const other = older === 'east' ? 'west' : 'east'
+    expect(saved.projects.filter((project) => project.removed).map((project) => project.projectId)).toEqual([other])
+    expect(saved.tasks.filter((task) => task.projectId !== 'current').map((task) => task.projectId)).toEqual([other])
+  })
+
   it('keeps the whole removed project after a failed write and the next successful save', async () => {
     const fixture = fullWorkbench(full)
     fixture.disk.state.failing = true

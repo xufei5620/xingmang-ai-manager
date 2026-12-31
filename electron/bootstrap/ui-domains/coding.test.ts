@@ -71,6 +71,32 @@ function createFixture(nativeChat: unknown = createFakeChat().chat, windowsExecu
 }
 
 describe('coding domain runtime', () => {
+  it('shows the short folder label for a namesake and leaves both projects intact on cancel', async () => {
+    const store = createCodeWorkbenchStore(path.join(root, 'data'))
+    const owner = { siteId: 'xm', userId: 7 } as const
+    const lastUsedAt = '2026-12-02T00:00:00.000Z'
+    const listed = { projectId: 'new', path: project, lastUsedAt, conversations: [], layout: null, viewedChangeIds: [] }
+    const projects = [
+      listed,
+      { ...listed, projectId: 'a', path: path.join(os.homedir(), '官网'), removed: true, lastUsedAt: '2026-12-01T00:00:00.000Z' },
+      { ...listed, projectId: 'b', path: path.join(root, 'work', '官网'), removed: true },
+    ]
+    const tasks = Array.from({ length: CODE_WORKBENCH_LIMITS.maxTasks }, (_, index) => ({
+      taskId: `t-${index}`, projectId: index === 0 ? 'a' : index === 1 ? 'b' : 'new', title: '内部任务', done: false, updatedAt: lastUsedAt,
+    }))
+    await store.write(owner, { projects, tasks })
+    const { runtime } = createFixture()
+    electron.showMessageBox.mockResolvedValueOnce({ response: 0 })
+    expect(await runtime.service.addTask({ projectId: 'new', title: '新任务' })).toMatchObject({ ok: false })
+    await runtime.quiesce?.()
+    runtime.dispose?.()
+    expect(electron.showMessageBox).toHaveBeenCalledExactlyOnceWith({}, expect.objectContaining({
+      defaultId: 0, cancelId: 0, message: expect.stringContaining(`「个人文件夹${path.sep}官网」`),
+      detail: expect.stringContaining('1 条任务，其中 1 条未完成'),
+    }))
+    expect(await store.read(owner)).toEqual({ projects, tasks })
+  })
+
   it('defaults to cancel and identifies the removed project and unfinished count before reclaiming it', async () => {
     const store = createCodeWorkbenchStore(path.join(root, 'data'))
     const lastUsedAt = new Date().toISOString()

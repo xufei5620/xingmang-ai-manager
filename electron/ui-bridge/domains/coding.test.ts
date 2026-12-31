@@ -58,8 +58,10 @@ describe('coding domain input', () => {
   })
 
   it('rejects arbitrary extra fields on task removal and undo', () => {
+    const valid = [['removeTasks', { completed: true }], ['removeTasks', inputs.removeTasks], ['restoreTasks', inputs.restoreTasks]] as const
+    for (const [method, input] of valid) expect(check(method, input)).toEqual(input)
     fc.assert(fc.property(fc.string(), fc.jsonValue(), (key, value) => {
-      for (const [method, input] of [['removeTasks', { completed: true }], ['removeTasks', inputs.removeTasks], ['restoreTasks', inputs.restoreTasks]] as const) {
+      for (const [method, input] of valid) {
         if (!Object.hasOwn(input, key)) expect(() => check(method, { ...input, [key]: value })).toThrow()
       }
     }))
