@@ -13,7 +13,7 @@ import type { PromptListProps } from '../prompt-list'
 import type { CanvasFeatures, EditTool, GenerationOptions, GenerationTask, PromptSample } from '../types'
 import { endGesture, record, redo, restoreRemoved, undo, type BoardHistory } from './board-history'
 import {
-  addNodes, boardFullText, bringNodes, clampScale, connect, connectionProblem, connectionTarget, createNode, edgePath, fitView, groupNodes, inputPort, limitText, linkedTexts, maximumNodes, moveNodes, nearestNode, nodeRect, nodesInRect, outputPort, overlaps, placeText,
+  addNodes, boardFullText, bringNodes, canFill, clampScale, connect, connectionProblem, connectionTarget, createNode, edgePath, fitView, groupNodes, inputPort, limitText, linkedTexts, maximumNodes, moveNodes, nearestNode, nodeRect, nodesInRect, outputPort, overlaps, placeText,
   pasteNodes, pickNodes, positionNewNode, rectBetween, referencesOf, regroup, removeNodes, resizeNode, textHeight, titleHeight, toBoard, zoomAt, zoomLabel,
   type BoardDocument, type BoardNode, type BoardNodeKind, type BoardView, type Insets, type Point,
 } from './board-model'
@@ -91,8 +91,8 @@ export interface CanvasBoardProps {
   onEditNodePrompt?(nodeId: string, linked: readonly string[]): void
   /** 只去查已经发出去的那一次，不再发。 */
   onCheckNode(nodeId: string, checkCharge?: true): void
-  /** 点加号选文件时没有 files。 */
-  onImport(files: ReadonlyArray<File> | undefined, center: Point): void
+  /** 点加号、双击空格子选文件时没有 files。`targetId` 是要放进去的那个空图片格子。 */
+  onImport(files: ReadonlyArray<File> | undefined, center: Point, targetId?: string): void
   onVoice?(): void
   onEditImage(assetId: string, tool: EditTool): void
   onUpscaleImage(assetId: string): void
@@ -352,6 +352,15 @@ export function CanvasBoard(props: CanvasBoardProps) {
     setTool('select')
   }
 
+  /** 只拿掉分组的框，里面的格子留在原处、一起选中。 */
+  function ungroup() {
+    const frames = new Set(existing.filter(({ kind }) => kind === 'group').map(({ id }) => id))
+    if (frames.size === 0) return
+    const members = nodes.filter(({ groupId }) => groupId !== undefined && frames.has(groupId)).map(({ id }) => id)
+    edit((current) => removeNodes(current, frames))
+    select(new Set([...[...selected].filter((id) => !frames.has(id)), ...members]))
+  }
+
   /** 创作助手里点的提示词：放一格文字、选中它，描述框就跟过来，生成要客户自己再点。 */
   function addPrompt({ text }: PromptSample) {
     if (!hasRoom(1)) return
@@ -508,7 +517,10 @@ export function CanvasBoard(props: CanvasBoardProps) {
     else if (command && key === 'y') replay(redo)
     else if (command && key === 'a') select(new Set(nodes.map(({ id }) => id)))
     else if (command && key === 'd') paste(pickNodes(board, selected), 28)
-    else if (command && key === 'g') addNode('group')
+    else if (command && key === 'g') {
+      if (event.shiftKey) ungroup()
+      else addNode('group')
+    }
     else if (command && (key === '=' || key === '+')) zoom(1.25)
     else if (command && key === '-') zoom(.8)
     else if (command && key === '0') fit()
@@ -701,6 +713,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
         if (!onSurface(event)) return
         const node = nodes.find(({ id }) => id === idAt(event.target, 'node'))
         if (node?.kind === 'text') setEditingId(node.id)
+        else if (node && canFill(node) && node.state === undefined) props.onImport(undefined, toBoard(view, localPoint(event)), node.id)
       }}
       onContextMenu={(event) => {
         if (!onSurface(event)) return
@@ -714,7 +727,9 @@ export function CanvasBoard(props: CanvasBoardProps) {
       onDrop={(event: DragEvent) => {
         event.preventDefault()
         const files = [...event.dataTransfer.files]
-        if (files.length > 0) props.onImport(files, toBoard(view, localPoint(event)))
+        // 空格子上写着「拖入图片」，拖到它上面就放进这一格。别的地方照旧放在松手的位置。
+        const target = nodes.find(({ id }) => id === idAt(event.target, 'node'))
+        if (files.length > 0) props.onImport(files, toBoard(view, localPoint(event)), canFill(target) ? target?.id : undefined)
       }}
     >
       <i className={motion === 'moving' ? 'canvas-grid moving' : 'canvas-grid'} style={{ transform: `translate(${grid.x % 22}px, ${grid.y % 22}px)` }} />
@@ -805,6 +820,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
                 <>
                   <MenuRow icon="copy" label="创建副本" hint={shortcut('D')} onSelect={() => { setMenuAt(null); paste(pickNodes(board, selected), 28) }} />
                   <MenuRow icon="frame" label="编为一组" hint={shortcut('G')} disabled={!existing.some(({ kind }) => kind !== 'group')} onSelect={() => { setMenuAt(null); addNode('group') }} />
+                  {existing.some(({ kind }) => kind === 'group') && <MenuRow icon="split" label="拆开分组" hint={macos ? '⇧⌘G' : 'Ctrl Shift G'} onSelect={() => { setMenuAt(null); ungroup() }} />}
                   <div className="xm-menu-rule" />
                 </>
               )}

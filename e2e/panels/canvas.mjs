@@ -521,6 +521,45 @@ export default function register({ check, open, visit }) {
     assert.ok(Math.abs((larger.height - 25) / larger.width - (poster.height - 25) / poster.width) < .01)
   })
 
+  check('a canvas group comes apart from its menu or the keyboard and leaves everything inside in place', async (page) => {
+    await openBoard()
+    await page.keyboard.press('Escape')
+    const board = await page.locator('.canvas-board').boundingBox()
+    await drag(page, { x: board.x + 160, y: board.y + 60 }, { x: board.x + 330, y: board.y + 380 })
+    const group = page.locator('.canvas-node.group')
+    const start = await placeOf(page, 'product')
+    const count = await nodeCount(page)
+    const corner = async () => {
+      const box = await group.boundingBox()
+      return { x: box.x + 8, y: box.y + box.height - 6 }
+    }
+    for (const takeApart of [
+      async () => {
+        const at = await corner()
+        await page.mouse.click(at.x, at.y, { button: 'right' })
+        await page.getByRole('menu').getByRole('menuitem', { name: '拆开分组' }).click()
+      },
+      async () => {
+        const at = await corner()
+        await page.mouse.click(at.x, at.y)
+        await page.keyboard.press('Control+Shift+g')
+      },
+    ]) {
+      await page.keyboard.press('Control+g')
+      assert.equal(await group.count(), 1)
+      await takeApart()
+      assert.equal(await group.count(), 0)
+      assert.equal(await nodeCount(page), count)
+      assert.deepEqual(await placeOf(page, 'product'), start)
+      assert.deepEqual((await selectedIds(page)).sort(), ['product', 'reference'])
+    }
+    await page.keyboard.press('Control+z')
+    assert.equal(await group.count(), 1)
+    await page.keyboard.press('Control+Shift+z')
+    await node(page, 'product').click({ button: 'right' })
+    assert.equal(await page.getByRole('menuitem', { name: '拆开分组' }).count(), 0)
+  })
+
   check('clicking one of several selected canvas nodes keeps only that one', async (page) => {
     await openBoard()
     await node(page, 'product').click()

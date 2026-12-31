@@ -4,7 +4,7 @@ import type {
 import type { UiResult } from '../../../../core/common'
 import type { BoardClipboard, BoardGenerateRequest } from '../../../pages/canvas/board/CanvasBoard'
 import { record, redo, undo } from '../../../pages/canvas/board/board-history'
-import { boardFullText, maximumNodes, placeText, type NewPicture, type Point } from '../../../pages/canvas/board/board-model'
+import { boardFullText, canFill, maximumNodes, placeText, type NewPicture, type Point } from '../../../pages/canvas/board/board-model'
 import { findProvider, maximumPrompt, settleGeneration } from '../../../pages/canvas/generation-options'
 import type { CanvasSection, CropBox, EditRequest, EditTool, GenerationSelection, GenerationTask, KitItemId } from '../../../pages/canvas/types'
 import type { ToastMessage } from '../../../ui/Toast'
@@ -1055,13 +1055,15 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
       if (!current || !found || !projectId) return notify({ text: '没有找到这一次的记录，请到用量明细里看有没有扣费。' })
       if (current === session) await board.checkRecord(found.turn.turnId, found.outputId, checkCharge)
     },
-    async importPictures(files: readonly File[] | undefined, center: Point) {
+    async importPictures(files: readonly File[] | undefined, center: Point, targetId?: string) {
       // 拖放时文件已经到手，等这次点击的画布接住它。读失败或中途改选都不能落到别的画布。
       const current = readingBoard ? await readingBoard.ready : session
       if (!current) return
       // 先看还有没有地方，不叫客户白挑一遍文件。
-      if (isFull(current)) return notify({ text: boardFullText })
-      const accept: AcceptPictures = (assets) => describeLeft(current.place({ pictures: assets.map(({ assetId, title, width, height }) => ({ id: crypto.randomUUID(), title, assetId, ratio: `${width}:${height}` })), center }))
+      // 放进空格子不多占地方。读图这会儿那一格可能拿去生成了，放的时候再看一次，占着了就放在旁边。
+      const fillable = () => current.read().history.present.nodes.find((node) => node.id === targetId && canFill(node))?.id
+      if (isFull(current) && !fillable()) return notify({ text: boardFullText })
+      const accept: AcceptPictures = (assets) => describeLeft(current.place({ pictures: assets.map(({ assetId, title, width, height }) => ({ id: crypto.randomUUID(), title, assetId, ratio: `${width}:${height}` })), center, targetId: fillable() }))
       const images = files?.filter(({ type }) => type.startsWith('image/'))
       if (images?.length !== files?.length) notify({ text: '画布里现在只能放图片。' })
       if (images?.length === 0) return
