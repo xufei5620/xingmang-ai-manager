@@ -1003,8 +1003,11 @@ export function createMailService(options: MailServiceOptions): MailService {
       const analyzable = isPending ? outcomes.filter(({ mailboxId }) => run.reconnected.has(mailboxId)) : outcomes
       if (previous && isPending && analyzable.every(({ received }) => received.length === 0)) {
         // 没有新信要交，原来的分析也没重试。沿用原汇报和时间，避免把已读的提醒当成新故障。
-        const { reportId, createdAt, rerunAt, status, aiFamily } = previous
-        await writeReport(session, { ...setAsideNew(restored, previous), reportId, createdAt, rerunAt, status, aiFamily })
+        const { reportId, createdAt, rerunAt, aiFamily } = previous
+        const kept = setAsideNew(restored, previous)
+        // 新规则可能已经挡掉原来整批信。补收后另放的信不参加重试，不能靠它们保留旧提醒。
+        const status = listRerunMails(kept).length > 0 ? previous.status : 'ready'
+        await writeReport(session, { ...kept, reportId, createdAt, rerunAt, status, aiFamily })
         session.reports.delete(run.reportId)
         emitReport(session, reportId)
       } else {

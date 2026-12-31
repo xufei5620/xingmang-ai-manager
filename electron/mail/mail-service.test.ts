@@ -1518,6 +1518,70 @@ describe('every day at the same time', () => {
     expect(bench.model.calls).toHaveLength(1)
   })
 
+  it.each([
+    ['insufficient-balance', { kind: 'rejected', reason: 'insufficient-balance' }],
+    ['model-busy', { kind: 'rejected', reason: 'other' }],
+    ['result-unknown', { kind: 'unknown', reason: 'other' }],
+  ] as const)('clears the %s retry when filtering removes the last pending mail before an empty reconnect', async (status, answer) => {
+    const bench = await createConnected(1)
+    const mailboxId = await bench.connect('netease')
+    bench.servers.netease.options.credential = credential + 'x'
+    bench.model.answer = () => answer
+    expect(await bench.accept()).toMatchObject({ status, failedMailboxIds: [mailboxId] })
+    await allow(bench, { blockedKeywords: ['茶杯'] })
+    bench.servers.netease.options.credential = credential
+    unwrap(await bench.service.connectMailbox({ providerId: 'netease', address: addressOf.netease, credential, mailboxId }))
+    await bench.settle()
+
+    const finished = { status: 'ready', items: [], filtered: { custom: 1 }, failedMailboxIds: [], rerun: { kind: 'none' } }
+    expect(await bench.latest()).toMatchObject(finished)
+    expect(buildMailMessages(await bench.service.readNotices())).toMatchObject([{ category: 'task' }])
+    expect(bench.model.calls).toHaveLength(1)
+    await bench.service.dispose()
+    const reopened = await createMailBench({ disk: bench.disk, now: bench.clock, servers: bench.servers })
+    expect(await reopened.latest()).toMatchObject(finished)
+    expect(reopened.model.calls).toHaveLength(0)
+  })
+
+  it('does not count mail set aside during catch-up as a retry after the original batch is filtered out', async () => {
+    const bench = await createConnected(1)
+    await bench.connect('netease')
+    bench.servers.netease.options.greeting = '* BYE'
+    bench.servers.netease.options.mails = [mailFrom(2, bench.clock)]
+    bench.model.answer = () => ({ kind: 'rejected', reason: 'insufficient-balance' })
+    expect(await bench.accept()).toMatchObject({ status: 'insufficient-balance' })
+    await allow(bench, { blockedKeywords: ['茶杯 1'] })
+    bench.servers.netease.options.greeting = '* OK'
+    bench.service.wake()
+    await bench.settle()
+    expect(await bench.latest()).toMatchObject({
+      status: 'ready', rerun: { kind: 'none' }, filtered: { custom: 1 }, items: [{ subject: '茶杯 2', needsLook: true }],
+    })
+    expect(bench.model.calls).toHaveLength(1)
+  })
+
+  it('keeps the same warning and retries only the mail left after filtering on an empty reconnect', async () => {
+    const bench = await createConnected(2)
+    const mailboxId = await bench.connect('netease')
+    bench.servers.netease.options.credential = credential + 'x'
+    bench.model.answer = () => ({ kind: 'rejected', reason: 'insufficient-balance' })
+    const { reportId, rerun } = await bench.accept()
+    const warning = buildMailMessages(await bench.service.readNotices()).find(({ key }) => key.startsWith('stopped:'))
+    await bench.advance(60_000)
+    await allow(bench, { blockedKeywords: ['茶杯 1'] })
+    bench.servers.netease.options.credential = credential
+    unwrap(await bench.service.connectMailbox({ providerId: 'netease', address: addressOf.netease, credential, mailboxId }))
+    await bench.settle()
+    expect(await bench.latest()).toMatchObject({ reportId, status: 'insufficient-balance', rerun, items: [{ subject: '茶杯 2' }] })
+    expect(buildMailMessages(await bench.service.readNotices())).toEqual([warning])
+    expect(bench.model.calls).toHaveLength(1)
+    bench.model.answer = answerNormally
+    unwrap(await bench.service.rerun({ reportId, aiFamily: 'deepseek', clientRequestId: nextRequestId() }))
+    await bench.settle()
+    expect(bench.model.calls.slice(1)).toMatchObject([{ mails: [{ subject: '茶杯 2' }] }])
+    expect((await bench.latest()).status).toBe('ready')
+  })
+
   it('preserves a pending retry from another mailbox without handing it over on reconnection', async () => {
     const bench = await createConnected(0)
     await bench.connect('netease')
