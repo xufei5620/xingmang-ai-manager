@@ -1466,8 +1466,8 @@ export default function register({ check, open, visit }) {
   const retryOf = (page, title) => page.locator('[data-node]', { hasText: title }).getByRole('button', { name: '重试' })
   /** 真发出去、会扣费的那几次。 */
   const paidFor = async (page) => [...await called(page, 'generateImages'), ...await called(page, 'generateKit')].filter(([input]) => input.startNew).length
-  async function centerOf(target) {
-    const { x, y, width, height } = await target.boundingBox()
+  async function centerOf(target, timeout) {
+    const { x, y, width, height } = await target.boundingBox({ timeout })
     return [Math.round(x + width / 2), Math.round(y + height / 2)]
   }
   /** 跟客户的手一样，两下隔 0.16 秒，鼠标不动。第二下要等弹窗在了再点，不然测不到它。 */
@@ -1478,7 +1478,7 @@ export default function register({ check, open, visit }) {
     await page.mouse.click(x, y)
   }
   /** 按钮还灰着就点：`click()` 会等到它能点为止，客户的手不会等。 */
-  const clickNow = async (page) => page.mouse.click(...await centerOf(startNew(page)))
+  const clickNow = async (page) => page.mouse.click(...await centerOf(startNew(page), 1_000))
   const focused = (page) => page.evaluate(() => document.activeElement.textContent)
   /** 让页面卡一秒半。这期间点的、按的都排在后面，等它缓过来才轮到。 */
   async function getStuck(page) {
@@ -1493,15 +1493,24 @@ export default function register({ check, open, visit }) {
     await cards(page).first().click()
     await retryOf(page, '左').waitFor()
   }
-  /** `act` 里弹窗出来，又马上点了它。机器卡住、前后真的过了一秒的那次不算，重来。 */
+  /**
+   * `act` 里弹窗出来，又马上点了它。机器卡住、前后真的过了一秒的那次不算，重来。
+   * 过了一秒按钮就亮了，点下去弹窗会关，后面的几下找不到它而报错：那也是没赶上，不是软件不对。
+   */
   async function withinOneSecond(prepare, act) {
+    let late
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const ready = await prepare()
       const began = performance.now()
-      await act(ready)
-      if (performance.now() - began < 1000) return
+      try {
+        await act(ready)
+        if (performance.now() - began < 1000) return
+      } catch (error) {
+        if (performance.now() - began < 1000) throw error
+        late = error
+      }
     }
-    throw new Error('the machine was never quick enough to click within a second')
+    throw new Error('the machine was never quick enough to click within a second', { cause: late })
   }
 
   function queuedWork() {
