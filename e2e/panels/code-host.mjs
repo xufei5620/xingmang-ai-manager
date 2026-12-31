@@ -23,25 +23,32 @@ export default function register({ check, open }) {
     await page.waitForFunction(([conversationId, expected]) => window.codeHost.sent.some((entry) => entry.conversationId === conversationId && entry.text === expected), [id, text])
   }
 
-  check('coding: closing a busy cell keeps its own stop action until the answer ends', async (page) => {
+  async function startTwoCells(page) {
     await enter(page)
     await page.getByRole('button', { name: '打开 Codex' }).click()
     await say(page, 'chat-1', '检查首页')
     await page.locator('.code-bar').getByRole('button', { name: '新建窗口' }).click()
     await page.getByRole('menuitem', { name: 'Claude Code' }).click()
     await say(page, 'chat-2', '检查菜单')
-    async function hide(id) {
-      await cell(page, id).hover()
-      await cell(page, id).locator('.code-window-actions button').last().click()
-      await cell(page, id).waitFor({ state: 'detached' })
-    }
-    await hide('chat-1')
+  }
+
+  async function hideCell(page, id) {
+    await cell(page, id).hover()
+    await cell(page, id).getByRole('button', { name: /关闭窗口/ }).click()
+    await cell(page, id).waitFor({ state: 'detached' })
+  }
+
+  check('coding: closing a busy cell keeps its own stop action until the answer ends', async (page) => {
+    await startTwoCells(page)
+    await hideCell(page, 'chat-1')
     const background = page.locator('.code-background')
     assert.match(await page.locator('.code-app').innerText(), /还在后台继续/)
     await background.getByRole('button', { name: '停止', exact: true }).click()
     await background.waitFor({ state: 'detached' })
     await cell(page, 'chat-2').getByRole('button', { name: '停止', exact: true }).waitFor()
-    await hide('chat-2')
+    assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem('code-host-preview')).projects[0].conversations
+      .map(({ conversationId, state }) => [conversationId, state]).sort()), [['chat-1', 'stopped'], ['chat-2', 'running']])
+    await hideCell(page, 'chat-2')
     assert.match(await background.innerText(), /检查菜单/)
     await page.evaluate(() => window.codeHost.finish('chat-2'))
     await background.waitFor({ state: 'detached' })
@@ -49,13 +56,34 @@ export default function register({ check, open }) {
     assert.equal(await page.evaluate(() => window.codeHost.sent.length), 2)
   })
 
+  check('coding: two hidden cells share a single row when they fit and reopen without confirming work', async (page) => {
+    await startTwoCells(page)
+    await page.evaluate(() => window.codeHost.ask('chat-2'))
+    await cell(page, 'chat-2').getByText('待确认').waitFor()
+    await page.locator('.code-app').getByRole('button', { name: '收起侧栏' }).click()
+    for (const id of ['chat-1', 'chat-2']) {
+      assert.equal(await cell(page, id).getByRole('button', { name: /仅收起，不停止任务/ }).count(), 1)
+      await hideCell(page, id)
+    }
+    await page.setViewportSize({ width: 960, height: 560 })
+    const reminders = page.locator('.code-background')
+    const row = await reminders.boundingBox()
+    const area = await page.locator('.code-area').boundingBox()
+    const gap = area.y - (row.y + row.height)
+    assert.ok(gap >= 0 && gap < row.height, `space after one row: ${gap}`)
+    assert.equal(await reminders.getByRole('button', { name: '停止', exact: true }).count(), 2)
+    await reminders.getByRole('button', { name: '检查菜单', exact: true }).click()
+    await cell(page, 'chat-2').getByText('待确认').waitFor()
+    assert.deepEqual(await page.evaluate(() => window.codeHost.answers), [])
+    assert.deepEqual(await cells(page), ['chat-2'])
+    assert.match(await reminders.innerText(), /检查首页/)
+    await page.locator('.code-bar').getByRole('button', { name: '1 条运行中，1 条待确认', exact: true }).click()
+    await page.locator('.code-running').waitFor()
+    assert.equal(await page.evaluate(() => window.codeHost.sent.length), 2)
+  })
+
   check('coding: the collapsed column and the sidebar report live work separately even after leaving', async (page) => {
-    await enter(page)
-    await page.getByRole('button', { name: '打开 Codex' }).click()
-    await say(page, 'chat-1', '检查首页')
-    await page.locator('.code-bar').getByRole('button', { name: '新建窗口' }).click()
-    await page.getByRole('menuitem', { name: 'Claude Code' }).click()
-    await say(page, 'chat-2', '检查菜单')
+    await startTwoCells(page)
     await page.evaluate(() => window.codeHost.ask('chat-1'))
     await cell(page, 'chat-1').getByText('待确认').waitFor()
     await page.locator('.code-app').getByRole('button', { name: '收起侧栏' }).click()
