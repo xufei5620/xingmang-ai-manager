@@ -938,6 +938,44 @@ describe('rolling back', () => {
     expect([read('a.txt'), read('b.txt')]).toEqual(['new A', 'original B'])
   })
 
+  async function reconnectAfterPendingWrite(relative: string, content: string) {
+    write('a.txt', 'original')
+    const service = create()
+    await begin(service)
+    await change(service, 'a.txt', 'AI')
+    await service.recorder.finishTask(taskId, 'interrupted')
+    const { record } = await rollBack(service)
+    expect(record.canUndoRollback).toBe(true)
+    expect(await service.recorder.resumeTask(taskId)).toBe(true)
+    const prepared = await service.recorder.prepareWrite({ taskId, path: relative, kind: 'write', providerId: 'claude', providerName: 'Claude' })
+    expect(prepared.ok).toBe(true)
+    const offline = path.join(base, 'offline')
+    fs.renameSync(folder, offline)
+    await service.recorder.finishTask(taskId, 'interrupted')
+    fs.writeFileSync(path.join(offline, relative), content)
+    fs.renameSync(offline, folder)
+    return { service, undo: { taskId, rollbackRecordId: record.rollbackRecordId } }
+  }
+
+  it.each([false, true])('rejects a restore invalidated by a reconnected write (refresh: %s)', async (refresh) => {
+    const { service, undo } = await reconnectAfterPendingWrite('a.txt', 'customer')
+    const snapshot = refresh ? unwrap(await service.domain.getTaskSnapshot({ taskId })) : null
+    const result = await service.domain.undoRollback(undo)
+    expect(read('a.txt')).toBe('customer')
+    expect(fs.readdirSync(bin)).toEqual([])
+    expect(result).toMatchObject({ ok: false, error: { code: 'ROLLBACK_CANNOT_BE_UNDONE' } })
+    const reopened = unwrap(await create().domain.getTaskSnapshot({ taskId }))
+    expect(reopened.rollbackHistory).toMatchObject([{ canUndoRollback: false, undone: false }])
+    if (snapshot) expect(snapshot.rollbackHistory).toEqual(reopened.rollbackHistory)
+  })
+
+  it('keeps the restore available when the reconnected write is unrelated', async () => {
+    const { service, undo } = await reconnectAfterPendingWrite('b.txt', 'customer')
+    expect(unwrap(await service.domain.undoRollback(undo))).toMatchObject({ executed: true, outcome: 'all-succeeded' })
+    expect([read('a.txt'), read('b.txt')]).toEqual(['AI', 'customer'])
+    expect(fs.readdirSync(bin)).toEqual([])
+  })
+
   it.each(['restore', 'keep'])('blocks retrying an old batch after a rewrite of its settled file (%s)', async (decision) => {
     write('a.txt', 'original A')
     write('b.txt', 'original B')

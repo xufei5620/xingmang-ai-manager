@@ -1001,15 +1001,17 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     }
   }
 
-  async function buildItems(task: StoredTask, history?: ReadonlyArray<TaskRollbackRecordSummary>) {
+  async function buildItems(task: StoredTask) {
     const folder = openFolder(task)
     if (folder && await recoverWrites(task, folder)) await save(task)
     const items: TaskRollbackFileItem[] = []
     const editCounts = new Map<string, number>()
+    const rollbackHistory: TaskRollbackRecordSummary[] = []
     const applied = new Map<string, AppliedFile | string>()
-    for (const [index, rollback] of task.rollbacks.entries()) {
+    for (const rollback of task.rollbacks) {
       const blocked = recycleBinRestrictions(rollback)
-      const summary = history?.[index] ?? await recordSummary(task, rollback, blocked)
+      const summary = await recordSummary(task, rollback, blocked)
+      rollbackHistory.push(summary)
       const owners = new Map<string, StoredRollbackFile>()
       for (const file of rollback.files) {
         if (file.state !== 'done' && file.state !== 'undo-pending' && file.state !== 'kept') continue
@@ -1027,7 +1029,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       items.push(item)
       if (editCount) editCounts.set(change.changeId, editCount)
     }
-    return { items, editCounts }
+    return { items, editCounts, rollbackHistory }
   }
 
   function summarize(task: StoredTask, files: ReadonlyArray<TaskRollbackFileItem>): TaskRollbackTaskSummary {
@@ -1056,9 +1058,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   }
 
   async function buildSnapshot(task: StoredTask): Promise<TaskRollbackSnapshot> {
-    const rollbackHistory: TaskRollbackRecordSummary[] = []
-    for (const rollback of task.rollbacks) rollbackHistory.push(await recordSummary(task, rollback))
-    const { items: files } = await buildItems(task, rollbackHistory)
+    const { items: files, rollbackHistory } = await buildItems(task)
     const summary = summarize(task, files)
     return structuredClone({
       ...summary,
@@ -1865,10 +1865,10 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       const rollback = task.rollbacks.find(({ rollbackId }) => rollbackId === input.rollbackRecordId)
       if (!rollback) return refuse('ROLLBACK_RECORD_NOT_FOUND', '没有找到这次撤销的记录。')
       const blocked = recycleBinRestrictions(rollback)
-      const before = await recordSummary(task, rollback, blocked)
-      if (before.undone) return refuse('ROLLBACK_ALREADY_UNDONE', '这次撤销已经恢复。')
+      const initial = await recordSummary(task, rollback, blocked)
+      if (initial.undone) return refuse('ROLLBACK_ALREADY_UNDONE', '这次撤销已经恢复。')
       const folder = openFolder(task)
-      if (!before.canUndoRollback || !folder) return refuse('ROLLBACK_CANNOT_BE_UNDONE', before.undoUnavailableReason ?? '找不到原来的文件夹，无法恢复。')
+      if (!initial.canUndoRollback || !folder) return refuse('ROLLBACK_CANNOT_BE_UNDONE', initial.undoUnavailableReason ?? '找不到原来的文件夹，无法恢复。')
       const retryable = new Set(rollback.undoFailed.filter((file) => file.retryable).map(({ fileChangeId }) => fileChangeId))
       if (retryIds?.some((id) => !retryable.has(id))) return refuse('INVALID_INPUT', '操作未完成，请重试。')
       const files = rollback.files.filter(({ state, changeId }) => state === 'done' && (!retryIds || retryIds.includes(changeId)))
@@ -1878,7 +1878,10 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         if (change && await isUsedByRunningTask(task, change)) return refuse('TASK_STILL_RUNNING', '另一个任务正在修改其中的文件，请等待完成或停止后再恢复。')
       }
       const seen = await restoreVersions(folder, available)
-      const { items, editCounts } = await buildItems(task)
+      const { items, editCounts, rollbackHistory } = await buildItems(task)
+      // 补认中断的写入可能让整次撤销失效，此时文件列表也不会再要求客户选择。
+      const before = rollbackHistory[task.rollbacks.indexOf(rollback)]
+      if (!before.canUndoRollback) return refuse('ROLLBACK_CANNOT_BE_UNDONE', before.undoUnavailableReason ?? rewrittenMessage)
       const customerModifiedFiles = items.filter((item) => item.modifiedByCustomerAfterRollback && files.some(({ changeId }) => changeId === item.fileChangeId))
       const confirmation = restoreChoices.get(rollback)
       restoreChoices.delete(rollback)
