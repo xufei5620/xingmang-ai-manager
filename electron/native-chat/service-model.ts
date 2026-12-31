@@ -140,6 +140,8 @@ export type NativeChatRuntimeFactory = (input: {
   isCurrent: () => boolean
   /** Application context only. Never prepend to the customer's message or put in receipts. */
   workspaceNotice?: string
+  /** Application context only, like the notice above. Codex alone forgets an answer that was cut short. */
+  unfinishedAnswer?: string
   /** Ask before every single write, also where `ask` would let the tool write inside the project. */
   askBeforeEveryWrite?: boolean
   /** For images that the main process hands over together with this turn. */

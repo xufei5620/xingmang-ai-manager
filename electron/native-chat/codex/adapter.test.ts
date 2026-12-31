@@ -55,6 +55,7 @@ async function startMockResponsesUpstream(
 function makeAdapterForScenario(options: {
   scenario: FakeCodexScenario
   workspaceNotice?: string
+  unfinishedAnswer?: string
   platform?: NodeJS.Platform
   userHome?: string
   codexHome?: string
@@ -84,6 +85,7 @@ function makeAdapterForScenario(options: {
   const adapter = createCodexNativeChatAdapter({
     userHome,
     workspaceNotice: options.workspaceNotice,
+    unfinishedAnswer: options.unfinishedAnswer,
     isPackaged: true,
     ...(options.platform ? { platform: options.platform, detachedProcessGroup: false } : {}),
     askBeforeEveryWrite: options.askBeforeEveryWrite,
@@ -421,10 +423,11 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     }
   })
 
-  it.each(['win32', 'darwin', 'linux'] as const)('keeps the shared workspace notice in application context on %s', async platform => {
+  it.each(['win32', 'darwin', 'linux'] as const)('keeps the shared workspace notice and an unfinished answer in application context on %s', async platform => {
     const workspaceNotice = '测试用共用目录说明'
+    const unfinishedAnswer = '测试用没写完的回答'
     const projectFolder = fs.realpathSync.native(trackTempDir('xm-codex-shared-'))
-    const { adapter, logFile } = makeAdapterForScenario({ platform, workspaceNotice, windowsExecutionMode: 'same-user', scenario: {} })
+    const { adapter, logFile } = makeAdapterForScenario({ platform, workspaceNotice, unfinishedAnswer, windowsExecutionMode: 'same-user', scenario: {} })
     const text = '新建一份报告'
     try {
       const { nativeSessionId } = await adapter.openOrResumeSession({ projectFolder, modelId: 'gpt-5', permissionMode: 'ask' })
@@ -433,7 +436,10 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
       const turn = logs.find(line => line.type === 'turn/start')?.params
       expect(turn).toMatchObject({
         input: [{ type: 'text', text, text_elements: [] }],
-        additionalContext: { xingmang_shared_workspace: { kind: 'application', value: workspaceNotice } },
+        additionalContext: {
+          xingmang_shared_workspace: { kind: 'application', value: workspaceNotice },
+          xingmang_unfinished_answer: { kind: 'application', value: unfinishedAnswer },
+        },
       })
       expect(JSON.stringify(turn).includes('-Encoding UTF8')).toBe(platform === 'win32')
       expect(JSON.stringify(logs.filter(line => line.type !== 'turn/start'))).not.toContain(workspaceNotice)

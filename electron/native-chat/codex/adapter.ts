@@ -190,6 +190,8 @@ export interface CodexNativeChatAdapterOptions {
    */
   readonly askBeforeEveryWrite?: boolean
   readonly workspaceNotice?: string
+  /** What the customer already has of the last answer. Codex itself records only finished ones. */
+  readonly unfinishedAnswer?: string
   readonly log?: (level: 'info' | 'warn' | 'error', event: string, detail?: Record<string, string | number | boolean | null>) => void
 }
 
@@ -2625,6 +2627,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     const additionalContext = {
       ...(platform === 'win32' ? windowsTextFileContext : {}),
       ...(options.workspaceNotice ? { xingmang_shared_workspace: { kind: 'application', value: options.workspaceNotice } } : {}),
+      ...(options.unfinishedAnswer ? { xingmang_unfinished_answer: { kind: 'application', value: options.unfinishedAnswer } } : {}),
     }
 
     try {

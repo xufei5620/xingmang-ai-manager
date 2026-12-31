@@ -34,7 +34,10 @@ export function fixture(config: FakeNativeChatAdapterConfig = {}, extra: Partial
   const readOptions = vi.fn()
   const resumedIds: (string | null)[] = []
   let lease: UiAccountLease | null = account
-  const createRuntime: NativeChatRuntimeFactory = ({ providerId, conversationId }) => {
+  /** What every turn was told about the answer before it, oldest first. */
+  const unfinishedAnswers: (string | undefined)[] = []
+  const createRuntime: NativeChatRuntimeFactory = ({ providerId, conversationId, unfinishedAnswer }) => {
+    if (conversationId) unfinishedAnswers.push(unfinishedAnswer)
     const adapter = createFakeNativeChatAdapter({ ...config, providerId: providerId === 'dsh' ? 'deepseek' : providerId })
     // Separate fake processes otherwise all start their counter at session-1.
     const open = adapter.openOrResumeSession
@@ -84,7 +87,7 @@ export function fixture(config: FakeNativeChatAdapterConfig = {}, extra: Partial
   }
   function send(id: string, request?: string) { return chat.sendMessage(input(id, request)) }
   return {
-    root, chat, store, operations, resumedIds, events, create, input, read, send, idle, build, beginTurn, endTurn, hasForwarded, lastRequestBytes, readOptions, unsubscribe, listAccountModels,
+    root, chat, store, operations, resumedIds, events, unfinishedAnswers, create, input, read, send, idle, build, beginTurn, endTurn, hasForwarded, lastRequestBytes, readOptions, unsubscribe, listAccountModels,
     renew() { lease = lease && { ...lease } },
     switchTo(next: UiAccountLease | null) { lease = next; return chat.accountSwitched() },
   }

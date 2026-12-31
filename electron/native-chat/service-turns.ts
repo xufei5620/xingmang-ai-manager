@@ -25,6 +25,7 @@ import type { NativeChatIndexStore, NativeChatRuntime, NativeChatRuntimeFactory,
 import type { NativeChatAccountModels } from './service-runtime-groups'
 import { DeepSeekGroupChoiceRequired } from './service-runtime-errors'
 import { isRetired, requestFingerprint } from './service-index-tidy'
+import { unfinishedAnswerNotice } from './service-quit-answer'
 import { journal, quotaFingerprint, replay, settleStaleTurn, submission, UnconfirmedSend, type Accepted, type SendJournal, type Submission } from './service-receipts'
 import { redactChatContentText } from './events'
 import { checkFields, describeUnsent, failure, reject, ServiceFault, take, validId, type ChatFailure, type ChatScope } from './service-scope'
@@ -543,6 +544,7 @@ function begin(
       lease, providerId, conversationId, deepSeekResume: resume, isCurrent: () => current() && !stopping && !terminal,
       workspaceNotice: origin === 'home' || origin === 'remote' || origin === 'automation'
         ? sharedWorkspaceNotice(record.projectFolder) : undefined,
+      unfinishedAnswer: origin === 'home' && providerId === 'codex' ? unfinishedAnswerNotice(room.messages) : undefined,
       askBeforeEveryWrite: extras.askBeforeEveryWrite,
       ...(files.size ? { resolveAttachment: ({ attachmentId }) => files.get(attachmentId) ?? null } : {}),
     })
