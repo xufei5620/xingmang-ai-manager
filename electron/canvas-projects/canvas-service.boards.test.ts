@@ -237,7 +237,7 @@ describe('canvas service: editing and kits', () => {
     const old = dataOf(await service.editImage(first))
     await f.seen(() => expect(f.relay).toHaveBeenCalledOnce())
     await f.seen(() => expect(lastTurn(events).outputs[0].status).toBe('running'))
-    await fs.promises.rename(f.mediaRoot, path.join(f.base, '离线'))
+    await f.moveDisk(f.mediaRoot, path.join(f.base, '离线'))
     reply.release(relayAnswer({ data: [{ b64_json: (await solidPng(8, 8)).toString('base64') }] }))
     await f.idle(host)
     expect(desk.countUnsavedResults()).toBe(1)
@@ -281,7 +281,7 @@ describe('canvas service: editing and kits', () => {
     await f.idle(host)
     failed.mockRestore()
     expect(desk.countUnsavedResults()).toBe(2)
-    await fs.promises.rename(f.mediaRoot, path.join(f.base, '离线'))
+    await f.moveDisk(f.mediaRoot, path.join(f.base, '离线'))
     await f.inbox.mediaRoots.replaceLost(f.state.userId, path.join(f.base, '新盘'))
     const restore = desk.restore
     const busy = vi.spyOn(desk, 'restore').mockImplementation((userId, key, request) => {
@@ -316,7 +316,7 @@ describe('canvas service: editing and kits', () => {
       })))
       await f.idle(host)
     }
-    await fs.promises.rename(f.mediaRoot, path.join(f.base, '离线'))
+    await f.moveDisk(f.mediaRoot, path.join(f.base, '离线'))
     await f.inbox.mediaRoots.replaceLost(f.state.userId, path.join(f.base, '替换盘'))
     vi.spyOn(desk, 'restore').mockRejectedValueOnce(new Error('busy'))
     const listed = dataOf(await service.listTurns({ place: 'edit' }))
@@ -341,7 +341,7 @@ describe('canvas service: editing and kits', () => {
     failed.mockRestore()
     expect(lastTurn(events).outputs[0].status).toBe('unsaved')
     expect(desk.countUnsavedResults()).toBe(1)
-    await fs.promises.rename(fixture.mediaRoot, path.join(fixture.base, '不在原处的盘'))
+    await fixture.moveDisk(fixture.mediaRoot, path.join(fixture.base, '不在原处的盘'))
     await fixture.inbox.mediaRoots.replaceLost(fixture.state.userId, path.join(fixture.base, '新盘'))
     expect(dataOf(await service.listTurns({ place: 'edit' }))).toMatchObject([{ turnId, outputs: [{ outputId, status: 'unsaved' }] }])
     const checked = dataOf(await service.checkOutput({ turnId, outputId }))

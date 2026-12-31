@@ -37,11 +37,11 @@ describe('canvas service: generating pictures', () => {
       return turn
     }
     const old = await generate(f.mediaRoot, side === 'returning')
-    await fs.promises.rename(f.mediaRoot, unplugged)
+    await f.moveDisk(f.mediaRoot, unplugged)
     await f.inbox.mediaRoots.replaceLost(f.state.userId, another)
     await f.switchAccount()
     const recent = await generate(another, side === 'current')
-    await fs.promises.rename(unplugged, f.mediaRoot)
+    await f.moveDisk(unplugged, f.mediaRoot)
     await f.switchAccount()
     await f.inbox.mediaRoots.move(f.state.userId, f.mediaRoot)
 
