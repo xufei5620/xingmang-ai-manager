@@ -116,7 +116,7 @@ describe('pictures that are paid for and have no folder yet', () => {
     expect(f.relay).toHaveBeenCalledTimes(1)
   })
 
-  it.each(['bytes', 'link', 'board'] as const)('recovers a late picture on a replacement disk for its owner only (%s)', async (kind) => {
+  it.each(['bytes', 'link', 'board', 'replay'] as const)('recovers a late picture on a replacement disk for its owner only (%s)', async (kind) => {
     // The turn predates the actual registration, as it would after waiting in the queue.
     const f = await canvasServiceFixture({ saveRetryMs: 60_000, now: () => Date.parse('2026-12-25T23:59:59Z') })
     const opened = f.open()
@@ -146,6 +146,13 @@ describe('pictures that are paid for and have no folder yet', () => {
     await f.switchAccount(7)
     await f.inbox.mediaRoots.replaceLost(f.state.userId, path.join(f.base, '新盘'))
     await host.transitionSettled()
+    if (kind === 'replay') {
+      // A replay may be the very first operation on the empty drive, before listing or automatic saving.
+      const replay = dataOf(await service.generateImages(input))
+      await f.idle(host)
+      expect(f.relay).toHaveBeenCalledTimes(1)
+      expect(replay).toMatchObject({ turnId, outputs: [{ outputId, status: 'unsaved' }] })
+    }
     if (kind === 'link') {
       // The right ids with just the turn's time are not proof of payment for this request.
       const ledger = path.join(f.userData, 'budget', 'v1', accountScope(f.folder()), 'entries', deskId, outputId.slice(0, 2), outputId + '.json')
