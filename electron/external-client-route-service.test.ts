@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore } from './app-settings'
 import type { ClaudeDesktopLaunchContext } from './claude-desktop-acceleration'
 import type { ExternalClientRuntimeStatus } from './external-client-contract'
+import { fixture, removeTemporaryDirectories, selectedKey, selectedModel } from './external-client-service.test-support'
 import { buildExternalClientRejectionLogDetail, claudeDesktopStartupCheckAnswered, createExternalClientRouteService, openCodeConfiguredByEnvironment, workBuddyConfiguredByEnvironment } from './external-client-route-service'
 import type { SystemServiceOptions } from './system-service'
 import { createServiceContext } from './system-service-context'
@@ -94,6 +95,148 @@ describe('workbench Claude Desktop installation', () => {
       vi.mocked(runtime.install).mockResolvedValueOnce({ ...installed, ...partial })
       await expect(service.installWorkbenchClaudeDesktop({ isDestroyed: () => true, send: vi.fn() }, vi.fn())).rejects.toThrow('无法确认')
     })
+})
+
+describe('Claude Desktop account switch with a toolbox menu', () => {
+  afterEach(removeTemporaryDirectories)
+  const opus = 'claude-opus-5-5'
+  const haiku = 'claude-haiku-4-5'
+  const fallback = 'claude-sonnet-5'
+
+  async function savedMenu(legacy = false) {
+    const f = fixture({ preserveExternalClientAccount: true })
+    const offered = (models: string[]) => Response.json({ data: models.map(id => ({ id })) })
+    f.relayFetch.mockResolvedValueOnce(offered([selectedModel, opus, haiku]))
+    const { path: file } = await f.service.configureExternalTool('claudeDesktop', { apiKey: selectedKey, model: selectedModel }, undefined, 'account')
+    const before = fs.readFileSync(file, 'utf8')
+    expect(JSON.parse(before).inferenceModels).toEqual([selectedModel, opus, haiku].map(name => ({ name })))
+    const folder = path.join(f.managerDataDirectory, 'external-clients', 'claude-desktop')
+    const marker = path.join(folder, fs.readdirSync(folder).find(name => name.endsWith('.json'))!)
+    if (legacy) {
+      const { version, profileDirectory, id } = JSON.parse(fs.readFileSync(marker, 'utf8'))
+      fs.writeFileSync(marker, JSON.stringify({ version, profileDirectory, id }))
+    }
+    f.setUser(18)
+    f.setSite('solov-api')
+    f.relayFetch.mockClear()
+    const confirm = (models: string[]) => {
+      f.relayFetch.mockResolvedValueOnce(offered(models))
+      return f.service.configureExternalTool('claudeDesktop', { apiKey: 'next-fixture', model: selectedModel }, undefined, 'account', { onlyIfAnotherAccount: true })
+    }
+    return { f, file, before, marker, confirm }
+  }
+
+  it.each([
+    { offered: [selectedModel, haiku], expected: [selectedModel, haiku] },
+    { offered: [selectedModel], expected: [selectedModel] },
+    { offered: [opus], expected: [opus] },
+    { offered: [fallback], expected: [fallback] },
+  ])('switches a saved menu to $expected with one lookup and backs up both changed files', async ({ offered, expected }) => {
+    const { f, file, before, marker, confirm } = await savedMenu()
+    const originalMarker = fs.readFileSync(marker, 'utf8')
+    const result = await confirm(offered)
+    expect(result).toMatchObject({ model: expected[0], files: [file, marker], connection: null })
+    expect(f.relayFetch.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(['/v1/models'])
+    expect(result.backups.map(backup => fs.readFileSync(backup, 'utf8'))).toEqual([before, originalMarker])
+    expect(JSON.parse(fs.readFileSync(marker, 'utf8'))).toEqual({ ...JSON.parse(originalMarker), savedAlternatives: expected.slice(1) })
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).inferenceModels).toEqual(expected.map(name => ({ name })))
+    expect(await f.service.scanExternalClient('claudeDesktop')).toMatchObject({ configured: true, model: expected[0] })
+  })
+
+  it.each([
+    { name: 'claude-fable-5' },
+    { name: haiku, displayName: '自选' },
+    { name: haiku, options: { enabled: false } },
+    haiku,
+  ])('does not remove a personal or unrecognized menu entry (%#)', async entry => {
+    const { file, before, confirm } = await savedMenu()
+    const edited = JSON.parse(before)
+    edited.inferenceModels[2] = entry
+    const original = JSON.stringify(edited)
+    fs.writeFileSync(file, original)
+    await expect(confirm([selectedModel, opus])).rejects.toThrow('已保留原配置')
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+    expect(fs.readdirSync(path.dirname(file)).filter(name => name.includes('.bak.'))).toEqual([])
+  })
+
+  it('recognizes an older saved menu with the matching profile and model record', async () => {
+    const { file, before, marker, confirm } = await savedMenu(true)
+    const originalMarker = fs.readFileSync(marker, 'utf8')
+    const result = await confirm([selectedModel, opus])
+    expect(result).toMatchObject({ model: selectedModel, files: [file, marker] })
+    expect(result.backups.map(backup => fs.readFileSync(backup, 'utf8'))).toEqual([before, originalMarker])
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).inferenceModels).toEqual([{ name: selectedModel }, { name: opus }])
+  })
+
+  it('rolls the profile back if recording the older menu fails', async () => {
+    const { file, before, marker, confirm } = await savedMenu(true)
+    const originalMarker = fs.readFileSync(marker, 'utf8')
+    const rename = fs.renameSync.bind(fs)
+    let profileChanged = false
+    const failure = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (String(to) === marker) {
+        profileChanged = fs.readFileSync(file, 'utf8') !== before
+        throw new Error('模拟归属记录写入失败')
+      }
+      rename(from, to)
+    })
+    try {
+      await expect(confirm([selectedModel, opus])).rejects.toThrow('原配置已保留或恢复')
+    } finally {
+      failure.mockRestore()
+    }
+    expect(profileChanged).toBe(true)
+    expect(fs.readFileSync(file, 'utf8')).toBe(before)
+    expect(fs.readFileSync(marker, 'utf8')).toBe(originalMarker)
+  })
+
+  it.each([true, false])('still recognizes its remaining entries after switching and restarting (legacy=%s)', async legacy => {
+    const { f, file, confirm } = await savedMenu(legacy)
+    await confirm([selectedModel, opus])
+    f.setUser(19)
+    f.relayFetch.mockResolvedValueOnce(Response.json({ data: [{ id: selectedModel }] }))
+    const switched = await f.restart().configureExternalTool('claudeDesktop', { apiKey: 'third-fixture', model: selectedModel },
+      undefined, 'account', { onlyIfAnotherAccount: true })
+    expect(switched.model).toBe(selectedModel)
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).inferenceModels).toEqual([{ name: selectedModel }])
+  })
+
+  it('leaves an older menu alone if its record belongs to a different key', async () => {
+    const { f, file, before, confirm } = await savedMenu(true)
+    const record = path.join(f.managerDataDirectory, 'external-clients', 'claude-desktop-models', path.basename(file))
+    const saved = JSON.parse(fs.readFileSync(record, 'utf8'))
+    fs.writeFileSync(record, JSON.stringify({ ...saved, key: 'different' }))
+    await expect(confirm([selectedModel])).rejects.toThrow('已保留原配置')
+    expect(fs.readFileSync(file, 'utf8')).toBe(before)
+  })
+
+  it('does not claim a model the customer added back after the previous switch', async () => {
+    const { f, file, confirm } = await savedMenu()
+    await confirm([selectedModel, opus])
+    const edited = JSON.parse(fs.readFileSync(file, 'utf8'))
+    edited.inferenceModels.push({ name: haiku })
+    const content = JSON.stringify(edited)
+    fs.writeFileSync(file, content)
+    f.setUser(19)
+    f.relayFetch.mockResolvedValueOnce(Response.json({ data: [{ id: selectedModel }, { id: opus }] }))
+    await expect(f.restart().configureExternalTool('claudeDesktop', { apiKey: 'third-fixture', model: selectedModel },
+      undefined, 'account', { onlyIfAnotherAccount: true })).rejects.toThrow('已保留原配置')
+    expect(fs.readFileSync(file, 'utf8')).toBe(content)
+  })
+
+  it('preserves a personal edit made while looking up a narrower offer', async () => {
+    const { f, file, before, confirm } = await savedMenu()
+    const edited = JSON.parse(before)
+    edited.inferenceModels[2].displayName = '保留这项'
+    const content = JSON.stringify(edited)
+    f.relayFetch.mockImplementationOnce(async () => {
+      fs.writeFileSync(file, content)
+      return Response.json({ data: [{ id: selectedModel }] })
+    })
+    await expect(confirm([selectedModel])).rejects.toThrow(/已变化|修改|重新检测/)
+    expect(fs.readFileSync(file, 'utf8')).toBe(content)
+    expect(fs.readdirSync(path.dirname(file)).filter(name => name.includes('.bak.'))).toEqual([])
+  })
 })
 
 describe('external clients follow the route in the main process', () => {

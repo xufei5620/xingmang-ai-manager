@@ -834,7 +834,7 @@ describe('Claude Desktop account switch with an existing replacement', () => {
     const other = { name: 'claude-haiku-5', displayName: '轻量' }
     write(file, { ...read(file), inferenceModels: [{ name: model, ...first }, other, second] })
     const before = fs.readFileSync(file, 'utf8')
-    const confirm = () => f.service.switchAccount(change, async () => replacement)
+    const confirm = () => f.service.switchAccount(change, async () => ({ replacement, offered: [replacement, other.name] }))
     return { file, other, before, confirm }
   }
 
@@ -844,6 +844,12 @@ describe('Claude Desktop account switch with an existing replacement', () => {
     const result = await confirm()
     expect(read(file).inferenceModels).toEqual([{ name: replacement, ...custom }, other])
     expect(result.backups.map(backup => fs.readFileSync(backup, 'utf8'))).toEqual([before])
+  })
+
+  it('keeps the listed string as written when the original default has no options', async () => {
+    const { file, other, confirm } = await prepare({}, replacement)
+    await confirm()
+    expect(read(file).inferenceModels).toEqual([replacement, other])
   })
 
   it('keeps both sets of compatible fields with random display names and options', async () => {

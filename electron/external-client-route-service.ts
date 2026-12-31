@@ -691,8 +691,8 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       const offered = await fetchAvailableModels(apiKey, { bypassCache: true, site })
       assertCurrent()
       const name = externalClientNames[tool]
-      // 除了默认那条，别的可能是客户沿用同一份连接自己加的，分不出是谁加的就不删也不改写，请客户自己先移除。
-      if (models.some(entry => entry !== found.model && !offered.includes(entry))) {
+      // WorkBuddy 的同连接条目分不出是谁加的。Claude Desktop 有自己的菜单归属记录，交给配置事务逐项核对。
+      if (tool === 'workbuddy' && models.some(entry => entry !== found.model && !offered.includes(entry))) {
         throw new Error(`当前账号不支持 ${name} 正在使用的部分型号，已保留原配置。请先在 ${name} 中移除用不了的型号，再重新切换。`)
       }
       // 只替换确认为旧账号写入、现在不能用的默认型号。不抢占客户自己添加的同名条目。
@@ -716,17 +716,18 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       const matches = await externalOwnership.readOtherAccountMatcher(owner)
       if (!matches?.(tool, change.baseUrl, change.from)) throw changed()
       assertCurrent()
-      return savedModel === model ? null : savedModel
+      return { replacement: savedModel === model ? null : savedModel, offered }
     }
     let saved: { path: string; files: string[]; backups: string[] }
     if (tool === 'claudeDesktop') {
       const gateway = await claudeDesktopConfig(status, assertCurrent)
       const updated = await gateway.switchAccount(change, verify)
-      saved = { ...updated, files: [updated.path] }
+      saved = { ...updated, files: updated.files ?? [updated.path] }
       claudeDesktopModelsOutdated = null
     } else {
       const externalPlatform = platform === 'win32' || platform === 'darwin' ? platform : 'linux'
-      saved = await switchWorkBuddyAccount(externalPlatform, externalToolRoots(status), change, verify, assertCurrent)
+      saved = await switchWorkBuddyAccount(externalPlatform, externalToolRoots(status), change,
+        async (models, reserved) => (await verify(models, reserved)).replacement, assertCurrent)
     }
     try {
       await externalOwnership.write(tool, owner, nextBaseUrl, apiKey, keySource)
