@@ -20,6 +20,7 @@ type Code = keyof typeof messages
 type Result<T> = { ok: true; data: T } | { ok: false; error: { code: Code; customerMessage: string; retryable: boolean } }
 
 interface Span { from: string; to: string }
+interface LocalRange extends Span { timezone: string; startTimestamp: number; endTimestamp: number }
 interface Filter {
   span: Span
   sourceId?: UsageSource
@@ -70,6 +71,19 @@ const outcomes: ReadonlySet<string> = new Set<UsageOutcome>(['completed', 'faile
 function localMidnight(day: string): Date {
   const [year = 0, month = 1, date = 1] = day.split('-').map(Number)
   return new Date(year, month - 1, date)
+}
+// 同一个日历日期在两个时区是不同的查询。缓存和请求共用这一次算出的边界。
+function localRange({ from, to }: Span): LocalRange {
+  const end = localMidnight(to)
+  end.setDate(end.getDate() + 1)
+  return {
+    from, to, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    startTimestamp: Math.floor(localMidnight(from).getTime() / 1000),
+    endTimestamp: Math.floor(end.getTime() / 1000) - 1,
+  }
+}
+function checkRange(range: LocalRange) {
+  if (!isDeepStrictEqual(range, localRange(range))) throw new Error('本地时间范围已变化，请重新查询。')
 }
 function readDay(value: unknown): string {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || toLocalDay(localMidnight(value)) !== value) throw new TypeError('day')
@@ -214,7 +228,7 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
   const scans = new Map<string, { at: number; result: Promise<Scan> }>()
   let scanSequence = 0
   const quotaUnits = new Map<string, Promise<number>>()
-  const earliestDays = new Map<string, Promise<string | null>>()
+  const oldestTimes = new Map<string, Promise<number | null>>()
 
   function accountKey({ siteId, userId, sessionRevision }: BillingLease): string {
     return JSON.stringify([siteId, userId, sessionRevision])
@@ -245,15 +259,10 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
       return unit
     })
   }
-  function spanSeconds({ from, to }: Span) {
-    const end = localMidnight(to)
-    end.setDate(end.getDate() + 1)
-    return { startTimestamp: Math.floor(localMidnight(from).getTime() / 1000), endTimestamp: Math.floor(end.getTime() / 1000) - 1 }
-  }
-  function spanQuery(lease: BillingLease, span: Span): NewApiAccountUsageQuery {
+  function spanQuery(lease: BillingLease, { from, to, timezone, startTimestamp, endTimestamp }: LocalRange): NewApiAccountUsageQuery {
     return lease.siteId === 'xm'
-      ? { ...spanSeconds(span), recordsOnly: true }
-      : { startDate: span.from, endDate: span.to, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone }
+      ? { startTimestamp, endTimestamp, recordsOnly: true }
+      : { startDate: from, endDate: to, timezone }
   }
 
   function readPage(lease: BillingLease, query: NewApiAccountUsageQuery, page = 1) {
@@ -376,11 +385,12 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
     throw new Error('读用量的时候记录一直在变')
   }
 
-  async function scan(lease: BillingLease, span: Span): Promise<Scan> {
+  async function scan(lease: BillingLease, span: LocalRange): Promise<Scan> {
     const unit = await quotaPerUnit(lease)
     const query = spanQuery(lease, span)
     const kinds = lease.siteId === 'xm' ? Object.values(usageLogTypes).map((type) => ({ ...query, type })) : [query]
     const parts = await Promise.all(kinds.map((kind) => readNewest(lease, kind)))
+    checkRange(span)
     const who = owner(lease)
     // 哪一类没读完，就从它读到的最早那一刻算起；更早的别的几类也不列，免得只剩出错和退款。
     const oldestRead = parts.filter(({ truncated }) => truncated).map(({ records }) => records.at(-1)?.createdAt ?? '')
@@ -415,8 +425,8 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
     }
   }
   /** 概览、翻页、换筛选用的是同一段时间的同一份，半分钟内不重新读。 */
-  function getScan(lease: BillingLease, span: Span): Promise<Scan> {
-    const key = `${accountKey(lease)}${span.from}${span.to}`
+  function getScan(lease: BillingLease, span: LocalRange): Promise<Scan> {
+    const key = JSON.stringify([accountKey(lease), span])
     const known = scans.get(key)
     if (known && now() - known.at < scanLifetimeMs) return known.result
     const entry = { at: now(), result: scan(lease, span) }
@@ -430,14 +440,16 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
     return entry.result
   }
 
-  function getEarliestDay(lease: BillingLease): Promise<string | null> {
-    return remember(earliestDays, accountKey(lease), async () => {
+  function getOldestTime(lease: BillingLease, timezone: string): Promise<number | null> {
+    // 只缓存时间戳，避免读取途中切换时区，把另一个时区的日期写进缓存。
+    const key = lease.siteId === 'xm' ? accountKey(lease) : JSON.stringify([accountKey(lease), timezone])
+    return remember(oldestTimes, key, async () => {
       // 只有失败或退款的账号也算用过，三种都要问；不带种类去问会把充值那些记录也算进来。
       const queries: NewApiAccountUsageQuery[] = lease.siteId === 'xm'
         ? Object.values(usageLogTypes).map((type) => ({ type, recordsOnly: true }))
-        : [spanQuery(lease, { from: '2020-01-01', to: toLocalDay(new Date(now())) })]
+        : [{ startDate: '2020-01-01', endDate: toLocalDay(new Date(now())), timezone }]
       const times = (await Promise.all(queries.map((query) => readOldestTime(lease, query)))).filter((at) => at !== null)
-      return times.length ? toLocalDay(new Date(Math.min(...times))) : null
+      return times.length ? Math.min(...times) : null
     })
   }
   async function readOldestTime(lease: BillingLease, query: NewApiAccountUsageQuery): Promise<number | null> {
@@ -474,10 +486,10 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
   }
 
   /** 记录多到列不全时，总数改问站点自己的统计，不拿列出来的那部分当全部。 */
-  async function summarizeFromServer(lease: BillingLease, span: Span, observedQuota: ReadonlyMap<string, number>) {
+  async function summarizeFromServer(lease: BillingLease, span: LocalRange, observedQuota: ReadonlyMap<string, number>) {
     const unit = await quotaPerUnit(lease)
     // 与明细用同一段完整的本地日期。电脑时钟慢时，截到当前秒会漏掉站点已记入的整点用量。
-    const { startTimestamp, endTimestamp } = spanSeconds(span)
+    const { startTimestamp, endTimestamp } = span
     const days = new Map<string, number>()
     const models = new Map<string, number>()
     const hourly = span.from === span.to ? Array.from({ length: 24 }, () => 0) : null
@@ -575,8 +587,13 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
   }
 
   async function saveRecords(lease: BillingLease, filter: Filter) {
-    const { rows: all } = await getScan(lease, filter.span)
-    scope.check(lease)
+    const range = localRange(filter.span)
+    function canSave() {
+      scope.check(lease)
+      checkRange(range)
+    }
+    const { rows: all } = await getScan(lease, range)
+    canSave()
     const rows = all.filter((row) => matches(row, filter))
     const { from, to } = filter.span
     const fileName = await save({
@@ -584,7 +601,7 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
       extension: 'csv',
       typeLabel: '用量明细',
       content: Buffer.from(buildUsageCsv(rows), 'utf8'),
-    }, () => scope.check(lease))
+    }, canSave)
     return fileName === null
       ? { saved: false as const, reason: 'canceled' as const }
       : { saved: true as const, fileName, rowCount: rows.length }
@@ -592,21 +609,25 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
 
   const service = {
     getOverview: (query: unknown) => run(async (lease) => {
-      const span = parseBilling(() => readSpan(readObject(query, ['span']).span))
+      const span = localRange(parseBilling(() => readSpan(readObject(query, ['span']).span)))
       // 日历只能选到今天。主进程也要守住上限，避免向未来逐月请求站点统计。
       if (lease.siteId === 'xm' && span.to > toLocalDay(new Date(now()))) rejectBilling('INVALID_INPUT')
-      const [earliestDay, { rows, coveredFrom, observedQuota }] = await Promise.all([getEarliestDay(lease), getScan(lease, span)])
+      const [oldest, { rows, coveredFrom, observedQuota }] = await Promise.all([getOldestTime(lease, span.timezone), getScan(lease, span)])
       const fromServer = coveredFrom !== null && lease.siteId === 'xm'
+      const totals = fromServer ? await summarizeFromServer(lease, span, observedQuota) : summarizeRows(rows, span)
+      checkRange(span)
       return {
         capabilities: { siteId: lease.siteId, currency: 'USD' as const, supportsConversations: false },
-        earliestDay: earliestDay ?? (rows.length ? dayOf(rows[rows.length - 1]!) : null),
-        ...(fromServer ? await summarizeFromServer(lease, span, observedQuota) : summarizeRows(rows, span)),
+        earliestDay: oldest !== null ? toLocalDay(new Date(oldest)) : (rows.length ? dayOf(rows[rows.length - 1]!) : null),
+        ...totals,
         coveredFrom: fromServer ? null : coveredFrom,
       }
     }),
     listRequests: (query: unknown) => run(async (lease) => {
       const filter = parseBilling(() => readRecordsQuery(query))
-      const { rows: all, coveredFrom } = await getScan(lease, filter.span)
+      const range = localRange(filter.span)
+      const { rows: all, coveredFrom } = await getScan(lease, range)
+      checkRange(range)
       const rows = all.filter((row) => matches(row, filter))
       const start = (filter.page - 1) * filter.pageSize
       const requests = rows.slice(start, start + filter.pageSize)
@@ -645,7 +666,7 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
   function forget() {
     scans.clear()
     quotaUnits.clear()
-    earliestDays.clear()
+    oldestTimes.clear()
   }
   return {
     service,

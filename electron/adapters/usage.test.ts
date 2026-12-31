@@ -84,6 +84,19 @@ function valueOf<T>(result: { ok: true; data: T } | { ok: false; error: unknown 
   return result.data
 }
 
+async function inTimezone(zone: string, run: () => Promise<void>) {
+  const original = process.env.TZ
+  const initial = original ?? Intl.DateTimeFormat().resolvedOptions().timeZone
+  try {
+    process.env.TZ = zone
+    await run()
+  } finally {
+    // Windows 上只删除 TZ 时，Date 仍可能留在上一次设置的时区。
+    process.env.TZ = initial
+    if (original === undefined) delete process.env.TZ
+  }
+}
+
 describe('usage source', () => {
   const owner = { username: 'demo' }
   it.each([
@@ -578,6 +591,66 @@ describe('usage adapter', () => {
     expect(getUsage.mock.calls.length).toBeGreaterThan(calls)
   })
 
+  it.each(['solov', 'solov-api'])('refreshes the overview and CSV within the scan lifetime after a timezone change on %s', async (site) => {
+    await inTimezone('Asia/Shanghai', async () => {
+      const span = { from: '2026-12-22', to: '2026-12-22' }
+      const { service, saved, state, getUsage } = setup({ site, records: [
+        record(1, new Date('2026-12-21T17:00:00Z')),
+        record(2, new Date('2026-12-22T04:00:00Z')),
+        record(3, new Date('2026-12-22T17:00:00Z'), { quota: 1_000_000 }),
+      ] })
+      state.now = Date.parse('2026-12-23T04:00:00Z')
+      expect(valueOf(await service.getOverview({ span }))).toMatchObject({ earliestDay: span.from, totalAmount: 2 })
+      state.now += 5_000
+      process.env.TZ = 'Asia/Kolkata'
+      expect(valueOf(await service.exportRecords({ span }))).toMatchObject({ saved: true, rowCount: 2 })
+      const csv = saved[0]!.content.toString('utf8')
+      expect(csv).not.toContain('req-1')
+      expect(csv).toContain('req-3')
+      expect(csv).toContain('2026-12-22 22:30:00')
+      const overview = valueOf(await service.getOverview({ span }))
+      expect(overview).toMatchObject({ earliestDay: '2026-12-21', totalAmount: 3, daily: [{ day: span.from, amount: 3 }] })
+      const calls = getUsage.mock.calls.length
+      const page = valueOf(await service.listRequests({ ...firstPage, span }))
+      expect(page.requests.map(({ requestId }) => requestId)).toEqual(['req-3', 'req-2'])
+      expect(getUsage).toHaveBeenCalledTimes(calls)
+    })
+  })
+
+  it('reinterprets the oldest call in the new timezone even after the scan expires', async () => {
+    await inTimezone('Asia/Shanghai', async () => {
+      const { service, state } = setup({ records: [record(1, new Date('2026-12-19T17:00:00Z'))] })
+      expect(valueOf(await service.getOverview({ span: week })).earliestDay).toBe('2026-12-20')
+      state.now += 31_000
+      process.env.TZ = 'Asia/Kolkata'
+      expect(valueOf(await service.getOverview({ span: week })).earliestDay).toBe('2026-12-19')
+    })
+  })
+
+  it('discards an in-flight overview and guards the save dialog across timezone changes', async () => {
+    await inTimezone('Asia/Shanghai', async () => {
+      const { service, getUsage, save, saved } = setup({ records: [record(1, new Date('2026-12-19T17:00:00Z'))] })
+      const read = getUsage.getMockImplementation()!
+      getUsage.mockImplementationOnce(async (query) => {
+        const page = await read(query)
+        process.env.TZ = 'Asia/Kolkata'
+        return page
+      })
+      const retry = { ok: false, error: { code: 'SERVER_ERROR', retryable: true } }
+      expect(await service.getOverview({ span: week })).toMatchObject(retry)
+      expect(valueOf(await service.getOverview({ span: week })).earliestDay).toBe('2026-12-19')
+      const write = save.getMockImplementation()!
+      save.mockImplementationOnce(async (document, check) => {
+        process.env.TZ = 'Asia/Shanghai'
+        return write(document, check)
+      })
+      expect(await service.exportRecords({ span: week })).toMatchObject(retry)
+      expect(saved).toHaveLength(0)
+      expect(valueOf(await service.getOverview({ span: week })).earliestDay).toBe('2026-12-20')
+      expect(valueOf(await service.exportRecords({ span: week }))).toMatchObject({ saved: true, rowCount: 1 })
+    })
+  })
+
   it('builds the overview by local day, hour, source and model', async () => {
     const { service } = setup({ records: [
       record(1, new Date(2026, 10, 2, 9)),
@@ -737,19 +810,18 @@ describe('usage adapter', () => {
     { hour: 0, count: 100, reported: 99 },
     { hour: 23, count: 101, reported: 100 },
   ])('retries when matching model and range totals miss observed calls at hour $hour', async ({ hour, count, reported }) => {
-    const original = process.env.TZ
-    try {
-      process.env.TZ = 'Asia/Kolkata'
+    await inTimezone('Asia/Kolkata', async () => {
       const at = new Date(2026, 11, 22, hour, hour ? 45 : 15)
       const midday = new Date(2026, 11, 22, 12)
-      const records = Array.from({ length: 5_001 + count }, (_, index) =>
-        record(index + 1, (hour ? index >= 5_001 : index < count) ? at : midday))
+      const times = [...Array<Date>(5_001).fill(midday), ...Array<Date>(count).fill(at)]
+      if (hour === 0) times.reverse()
+      const records = times.map((time, index) => record(index + 1, time))
       const { service, getUsage } = setup({ records })
       const span = { from: '2026-12-22', to: '2026-12-22' }
       const answer = getUsage.getMockImplementation()!
       getUsage.mockImplementation(async (query) => {
         const page = await answer(query)
-        if (query?.statsOnly && !query.tokenName && query.startTimestamp! <= at.getTime() / 1000 && query.endTimestamp! >= at.getTime() / 1000) {
+        if (query?.statsOnly && !query.tokenName && page.stats.quota === count * 500_000) {
           page.stats.quota = reported * 500_000
         }
         return page
@@ -757,10 +829,7 @@ describe('usage adapter', () => {
       expect(await service.getOverview({ span })).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: true } })
       getUsage.mockImplementation(answer)
       expect(valueOf(await service.getOverview({ span })).totalAmount).toBe(5_001 + count)
-    } finally {
-      if (original === undefined) delete process.env.TZ
-      else process.env.TZ = original
-    }
+    })
   })
 
   it('rejects a future end date before requesting chunks of site totals', async () => {
