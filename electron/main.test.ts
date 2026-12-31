@@ -444,6 +444,8 @@ describe('main process quit cleanup', () => {
     const cleanup: Promise<void> = vm.runInNewContext(settle + '\nsettle', {
       crashReporter: { flush }, usageStats: { idle: () => writing },
       stopChatForQuit, acceleration: null, chatHistoryStore: { idle }, videoStudioProjectStore: { idle },
+      orcaWorkbenchHost: { dispose: idle }, codexhostHost: { dispose: idle },
+      uiServices: { dispose: vi.fn() }, codexRemote: { dispose: vi.fn() },
       mainWindow: { isDestroyed: () => true }, runtimeLog: { idle },
     })
     const exit = cleanup.then(exited)
@@ -454,6 +456,47 @@ describe('main process quit cleanup', () => {
     saved()
     await exit
     expect(exited).toHaveBeenCalledOnce()
+  })
+
+  it('waits for both worker hosts before a crash relaunch, even if a different teardown throws', async () => {
+    const { sourceText } = mainSource()
+    const handler = sourceText.slice(sourceText.indexOf('const onUnexpectedException ='), sourceText.indexOf("process.on('uncaughtException', onUnexpectedException)"))
+    const settle = handler.slice(handler.indexOf('const settle ='), handler.indexOf('void Promise.race('))
+    let drained!: () => void
+    let closed!: () => void
+    let stopped!: () => void
+    const chat = new Promise<void>(resolve => { drained = resolve })
+    const workbench = new Promise<void>(resolve => { closed = resolve })
+    const host = new Promise<void>(resolve => { stopped = resolve })
+    const orcaWorkbenchHost = { dispose: vi.fn(() => workbench) }
+    const codexhostHost = { dispose: vi.fn(() => host) }
+    const uiServices = { dispose: vi.fn(() => { throw new Error('already closed') }) }
+    const codexRemote = { dispose: vi.fn() }
+    const idle = () => Promise.resolve()
+    const finished = vi.fn()
+    const cleanup: Promise<void> = vm.runInNewContext(settle + '\nsettle', {
+      crashReporter: { flush: idle }, usageStats: { idle }, acceleration: null,
+      stopChatForQuit: () => chat, orcaWorkbenchHost, codexhostHost, uiServices, codexRemote,
+      chatHistoryStore: { idle }, videoStudioProjectStore: { idle },
+      mainWindow: { isDestroyed: () => true }, runtimeLog: { idle },
+    })
+    const ready = cleanup.then(finished)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(orcaWorkbenchHost.dispose).toHaveBeenCalledOnce()
+    expect(codexRemote.dispose).toHaveBeenCalledOnce()
+    expect(codexhostHost.dispose).not.toHaveBeenCalled()
+    expect(uiServices.dispose).not.toHaveBeenCalled()
+    drained()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(uiServices.dispose).toHaveBeenCalledOnce()
+    expect(codexhostHost.dispose).toHaveBeenCalledOnce()
+    expect(finished).not.toHaveBeenCalled()
+    closed()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(finished).not.toHaveBeenCalled()
+    stopped()
+    await ready
+    expect(finished).toHaveBeenCalledOnce()
   })
 
   it('hangs the whole quit cleanup on a single will-quit listener', () => {

@@ -4501,7 +4501,13 @@ if (!hasSingleInstanceLock) {
       // 限时 3 秒：坏掉的状态可能让这些永远等不完。
       // 每一步都包进 then：坏掉的状态下哪一步同步抛错，也不能拦住后面的退出。
       const settle = Promise.allSettled([
-        Promise.resolve().then(() => stopChatForQuit('crash')),
+        // app.exit 不走正常的退出清理。先停独立工作台和遥控，对话要等最后一轮回执收完或超时再拆。
+        Promise.resolve().then(() => orcaWorkbenchHost.dispose()),
+        Promise.resolve().then(() => codexRemote.dispose()),
+        Promise.resolve().then(() => stopChatForQuit('crash')).finally(() => Promise.allSettled([
+          Promise.resolve().then(() => uiServices?.dispose()),
+          Promise.resolve().then(() => codexhostHost.dispose()),
+        ])),
         Promise.resolve().then(() => crashReporter.flush()),
         // 致命报告可先发完。普通明细若确定没发出，退出前还要把它记回可补发状态。
         Promise.resolve().then(() => usageStats.idle()),
