@@ -99,7 +99,7 @@ function CommandLineActions({ tool, ...actions }: { tool: AgentTool } & CardActi
     )
     case 'failed': return (
       <>
-        {status.installed && <div className="agents-launch"><LaunchButtons id={tool.id} onLaunch={actions.onLaunch} /></div>}
+        {status.installed && <div className="agents-launch"><LaunchButtons id={tool.id} opensDesktopApp={tool.opensDesktopApp} onLaunch={actions.onLaunch} /></div>}
         {status.retryLabel && <UpdateOrRetryButton tool={tool} actions={actions} variant={status.installed ? 'quiet' : 'primary'} className="agents-retry">{status.retryLabel}</UpdateOrRetryButton>}
         {restarts && <Button variant={status.installed ? 'quiet' : 'primary'} className="agents-retry" onClick={actions.onRestartComputer}>{status.restartLabel}</Button>}
         {(status.retryLabel || restarts) && <span className="xm-spacer" />}
@@ -116,7 +116,7 @@ function CommandLineActions({ tool, ...actions }: { tool: AgentTool } & CardActi
           : <ManageButton tool={tool} onOpenTool={actions.onOpenTool} />}
       </>
     )
-    case 'installed': return <div className="agents-launch"><LaunchButtons id={tool.id} onLaunch={actions.onLaunch} /></div>
+    case 'installed': return <div className="agents-launch"><LaunchButtons id={tool.id} opensDesktopApp={tool.opensDesktopApp} onLaunch={actions.onLaunch} /></div>
   }
 }
 

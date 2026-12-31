@@ -26,8 +26,9 @@ function Plain({ children }: { children: ReactNode }) {
 const deepSeekOriginal = '原版使用自己的账号设置，星芒不会代填账号。'
 
 /** 卡片和管理弹窗给出同样的去处，命令行的管理弹窗保留「在终端中打开」。 */
-export function LaunchButtons({ id, onLaunch, onOpenInTerminal, primary }: {
+export function LaunchButtons({ id, opensDesktopApp, onLaunch, onOpenInTerminal, primary }: {
   id: string
+  opensDesktopApp?: boolean
   onLaunch: AgentsPageProps['onLaunch']
   onOpenInTerminal?: AgentsPageProps['onOpenInTerminal']
   primary?: boolean
@@ -37,11 +38,11 @@ export function LaunchButtons({ id, onLaunch, onOpenInTerminal, primary }: {
   if (!agentChatProvider(id)) return <Button variant={variant} onClick={() => onLaunch(id, 'original')}>打开</Button>
   const home = <Button variant={variant} onClick={() => onLaunch(id, 'home')}>在星芒里用</Button>
   if (onOpenInTerminal) return <><Button onClick={() => onOpenInTerminal(id)}>在终端中打开</Button>{home}</>
-  return <>{home}<Button title={id === 'deepseek' ? deepSeekOriginal : undefined} onClick={() => onLaunch(id, 'original')}>打开原版</Button></>
+  return <>{home}<Button title={id === 'deepseek' ? deepSeekOriginal : undefined} onClick={() => onLaunch(id, 'original')}>{opensDesktopApp ? '打开桌面端' : '打开原版'}</Button></>
 }
 
 function OpeningHint({ tool }: { tool: AgentTool }) {
-  if (tool.id === 'deepseek') return <p className="agents-opening-hint">「在星芒里用」会开始新对话。「打开原版」优先打开桌面端，没装桌面端就打开终端。{deepSeekOriginal}</p>
+  if (tool.id === 'deepseek') return <p className="agents-opening-hint">「在星芒里用」会开始新对话。{'opensDesktopApp' in tool && tool.opensDesktopApp ? '「打开桌面端」会打开 DeepSeek 桌面端。' : '「打开原版」会打开终端。'}{deepSeekOriginal}</p>
   if (tool.id === 'deepseek-desktop') return <p className="agents-opening-hint">{deepSeekOriginal}</p>
   const inChat = agentChatProvider(tool.id)
   if (tool.group === 'desktop' && !inChat) return null
@@ -245,7 +246,7 @@ export function AgentDialog(props: AgentDialogProps) {
   const deepSeekDesktop = tool.id === 'deepseek-desktop'
   const close = () => props.onOpenTool(undefined)
   const install = () => props.onInstall(tool.id)
-  const launchButtons = <LaunchButtons id={tool.id} onLaunch={props.onLaunch} onOpenInTerminal={managed?.canOpenInTerminal ? props.onOpenInTerminal : undefined} primary={status.kind === 'installed'} />
+  const launchButtons = <LaunchButtons id={tool.id} opensDesktopApp={managed?.opensDesktopApp} onLaunch={props.onLaunch} onOpenInTerminal={managed?.canOpenInTerminal ? props.onOpenInTerminal : undefined} primary={status.kind === 'installed'} />
   const confirming = selected && managed && sameUninstallTarget(selected, managed)
   useEffect(() => {
     if (selected && !confirming) setSelected(undefined)

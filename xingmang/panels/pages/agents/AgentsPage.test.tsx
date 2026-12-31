@@ -123,6 +123,17 @@ describe('AgentsPage', () => {
     }
   })
 
+  // 1.0 全量真测：两台电脑都把「点命令行的卡片，出来一个桌面软件」报成开错了。
+  it('says that the DeepSeek command line card opens the desktop app once that is installed', () => {
+    const tools = agentTools.map((tool) => ({ ...tool, status: { kind: 'installed' } as const }))
+    const both = tools.map((tool) => ({ ...tool, opensDesktopApp: tool.id === 'deepseek' || undefined }))
+    const shown = card(renderToStaticMarkup(<AgentsPage {...base} tools={both} />), 'DeepSeek Harness')
+    expect(shown).toContain('>打开桌面端</button>')
+    expect(shown).not.toContain('打开原版')
+    expect(renderToStaticMarkup(<AgentsPage {...base} tools={both} openToolId="deepseek" />)).toContain('「打开桌面端」会打开 DeepSeek 桌面端。')
+    expect(renderToStaticMarkup(<AgentsPage {...base} tools={tools} openToolId="deepseek" />)).toContain('「打开原版」会打开终端。')
+  })
+
   it('shows each DeepSeek version on its own card and never invents an unread version', () => {
     const tools = withStatus(agentTools, 'deepseek-desktop', { status: { kind: 'installed', version: '2.7.1' } })
     const html = renderToStaticMarkup(<AgentsPage {...base} tools={tools} />)

@@ -100,6 +100,8 @@ export interface AgentTool {
   backupLabel?: string
   /** 支持首页对话，也有独立终端的工具，详情里保留「在终端中打开」。 */
   canOpenInTerminal?: boolean
+  /** 「打开原版」会打开它的桌面端。按钮照实写，不然点命令行的卡片出来一个桌面软件，像是开错了。 */
+  opensDesktopApp?: boolean
   canReinstall?: boolean
   canUninstall?: boolean
   /** 本次更新（包括失败后的重试）要先卸掉检测到的这一份。 */
