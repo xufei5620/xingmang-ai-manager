@@ -1,5 +1,7 @@
 import { createContext, useContext, useEffect, useState } from 'react'
-import type { ChatConversationDetail, ChatQuestionItem } from '../../../core/chat-contract'
+import type { ChatConversationDetail, ChatDomainService, ChatQuestionItem } from '../../../core/chat-contract'
+import type { CompanionDomainService } from '../../../core/companion-contract'
+import type { GroupChatDomainService } from '../../../core/group-chat-contract'
 
 /** 只活到这次登录结束。预览和没有登录范围的窗口只用组件自己的状态。 */
 export const QuestionDraftScope = createContext<object | null>(null)
@@ -10,10 +12,11 @@ export interface QuestionDraftId {
   source: Source
   owner: string
   key: string
+  lateTurnId?: string
 }
 
 export function questionDraftId(source: Source, owner: string, ...request: string[]): QuestionDraftId {
-  return { source, owner, key: JSON.stringify([source, owner, ...request]) }
+  return { source, owner, key: JSON.stringify([source, owner, ...request]), lateTurnId: source === 'late' ? request[0] : undefined }
 }
 
 interface DraftStatus {
@@ -49,8 +52,56 @@ function discard(scope: object, key: string) {
   if (status.active.delete(key) && !status.active.size) for (const listener of status.listeners) listener()
 }
 
+interface QuestionOwners {
+  chat: Pick<ChatDomainService, 'subscribe'>
+  groupChat?: Pick<GroupChatDomainService, 'subscribe'>
+  bots?: Pick<CompanionDomainService, 'subscribe'>
+}
+
+/** 切页时列表也可能是空的。只认本次登录的删除通知，Bot 则以完整总览为准。 */
+export function watchQuestionOwners(scope: object, revision: number, { chat, groupChat, bots }: QuestionOwners) {
+  const { active } = statusOf(scope)
+  function remove(matches: (id: QuestionDraftId) => boolean) {
+    for (const { id } of active.values()) if (matches(id)) discard(scope, id.key)
+  }
+
+  // 没有待答草稿时不必监听每一条对话消息。
+  function listen() {
+    const stopChat = chat.subscribe((event) => {
+      if (event.type !== 'conversation-removed' || event.sessionRevision !== revision) return
+      remove(({ source, owner }) => (source === 'conversation' || source === 'late') && owner === event.conversationId)
+    })
+    const stopGroups = groupChat?.subscribe((event) => {
+      if (event.type !== 'group-removed' || event.sessionRevision !== revision) return
+      remove(({ source, owner }) => source === 'group' && owner === event.groupId)
+    })
+    const stopBots = bots?.subscribe((event) => {
+      if (event.type !== 'overview-changed' || event.sessionRevision !== revision) return
+      const { overview } = event
+      if (overview.sessionRevision !== revision || overview.unreadable || overview.newerVersion) return
+      const present = new Set(overview.companions.map(({ companionId }) => companionId))
+      remove(({ source, owner }) => source === 'bot' && !present.has(owner))
+    })
+    return () => {
+      stopChat()
+      stopGroups?.()
+      stopBots?.()
+    }
+  }
+
+  let stop = active.size ? listen() : undefined
+  const unsubscribe = subscribeQuestionDrafts(scope, () => {
+    stop?.()
+    stop = active.size ? listen() : undefined
+  })
+  return () => {
+    unsubscribe()
+    stop?.()
+  }
+}
+
 interface ConversationView {
-  detail?: Pick<ChatConversationDetail, 'conversationId' | 'pendingRequest'>
+  detail?: Pick<ChatConversationDetail, 'conversationId' | 'pendingRequest'> & Partial<Pick<ChatConversationDetail, 'messages'>>
   detailStale?: boolean
 }
 
@@ -59,9 +110,15 @@ export function reconcileConversationQuestions(scope: object, conversations: Rea
   const status = statuses.get(scope)
   if (!status) return
   for (const { id } of status.active.values()) {
-    if (id.source !== 'conversation') continue
+    if (id.source !== 'conversation' && id.source !== 'late') continue
     const view = conversations[id.owner]
     if (view?.detailStale || view?.detail?.conversationId !== id.owner) continue
+    if (id.source === 'late') {
+      // 补答不在 pendingRequest 里。发送失败、只在输入框里写了新消息时，旧题仍可补答。
+      const latest = view.detail.messages?.at(-1)?.turnId
+      if (latest && latest !== id.lateTurnId) discard(scope, id.key)
+      continue
+    }
     const request = view.detail.pendingRequest
     if (request?.kind !== 'question' || questionDraftId('conversation', id.owner, request.turnId, request.requestId).key !== id.key) discard(scope, id.key)
   }

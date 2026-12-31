@@ -13,8 +13,13 @@ function installGroupChatHost(withGroup = false) {
   window.groupFollowUps = []
   window.groupRetries = []
   const calls = window.groupActions = []
+  const listeners = new Set()
+  window.groupActivity = []
+  window.removeQuestionGroup = (groupId) => {
+    for (const listener of listeners) listener({ type: 'group-removed', sessionRevision: 1, groupId })
+  }
   const groupChat = service({
-    subscribe: quiet,
+    subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) },
     async getSnapshot() {
       await ready
       if (location.search === '?balance-failure' && !groups.length) {
@@ -112,7 +117,11 @@ function installGroupChatHost(withGroup = false) {
     },
   })
   window.xingmangUi = {
-    window: service({ subscribe: quiet, getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }) }),
+    window: service({
+      subscribe: quiet,
+      getState: async () => ok({ platform: 'windows', maximized: false, theme: 'light', themeChoice: 'auto' }),
+      reportReady: async ({ busy }) => { window.groupActivity.push(busy); return ok({ recorded: true }) },
+    }),
     account: service({ subscribe: quiet, getSession: async () => ok((await import('/xingmang/panels/host/fake-bridge.ts')).createFakeSession()) }),
     billing: service({ subscribe: quiet, topup: service({}) }), recovery: service({}),
     chat: service({ subscribe: quiet, listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: [] }) }),
@@ -149,6 +158,7 @@ export default function register({ check, open, visit }) {
           },
         }))
         const group = { ...base, presentation: 'answers', members }
+        window.questionGroupId = group.groupId
         groupChat.getSnapshot = async () => ({ ok: true, data: { ...initial.data, groups: [group] } })
         groupChat.readAnswers = async () => ({ ok: true, data: group })
       })
@@ -173,6 +183,12 @@ export default function register({ check, open, visit }) {
       await enter()
       assert.equal(await (await answerOf('乙')).inputValue(), '用风景')
       assert.deepEqual(await page.evaluate(() => window.groupActions), [])
+      await sidebar.getByRole('button', { name: '首页', exact: true }).click()
+      await page.locator('.group-chat-main').waitFor({ state: 'detached' })
+      await page.evaluate(() => window.removeQuestionGroup('other'))
+      assert.deepEqual(await page.evaluate(() => window.groupActivity), [false, true])
+      await page.evaluate(() => window.removeQuestionGroup(window.questionGroupId))
+      assert.deepEqual(await page.evaluate(() => window.groupActivity), [false, true, false])
       assert.deepEqual(errors, [])
     } finally {
       await page.close()

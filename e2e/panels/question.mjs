@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 
 // 两段对话故意给出相同的题号、请求号、轮次和题目，只有对话编号不同。
 function installQuestionHost() {
-  if (location.search !== '?question-drafts') return
+  if (location.search !== '?question-drafts' && location.search !== '?question-late') return
   const ok = (data) => ({ ok: true, data })
   const sample = import('/xingmang/panels/host/fake-bridge.ts')
   const quiet = () => () => undefined
@@ -22,12 +22,31 @@ function installQuestionHost() {
       ],
     },
   })))
+  if (location.search === '?question-late') void details.then(([first]) => {
+    first.runState = 'idle'
+    first.activeTurnId = null
+    first.hasPendingRequest = false
+    first.pendingRequest = null
+    first.messages.push({
+      ...first.messages[0], messageId: 'record', role: 'system', content: '',
+      question: { state: 'skipped', requestId: 'ask', items: [{ question: '落款', selected: [] }] },
+    })
+  })
+  const listeners = new Set()
+  window.removeQuestionConversation = (conversationId, sessionRevision = 1) => {
+    for (const listener of listeners) listener({ type: 'conversation-removed', sessionRevision, conversationId })
+  }
   window.questionWrites = []
+  window.questionActivity = []
   window.xingmangUi = {
     account: service({ getSession: async () => ok((await sample).createFakeSession()) }),
-    window: service({ getState: async () => ok((await sample).fakeWindowState) }),
+    window: service({
+      getState: async () => ok((await sample).fakeWindowState),
+      reportReady: async ({ busy }) => { window.questionActivity.push(busy); return ok({ recorded: true }) },
+    }),
     billing: service({}), recovery: service({}),
     chat: service({
+      subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) },
       async listProviders() {
         const { createFakeProvider, createFakeCatalog } = await sample
         return ok(createFakeCatalog([createFakeProvider('codex')]))
@@ -35,6 +54,11 @@ function installQuestionHost() {
       listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 200, drafts: [] }),
       listConversations: async () => ok({ items: await details, nextCursor: null }),
       getConversation: async ({ conversationId }) => ok(structuredClone((await details).find(item => item.conversationId === conversationId))),
+      async sendMessage({ conversationId, text }) {
+        const item = (await details).find(item => item.conversationId === conversationId)
+        item.messages.push((await sample).createFakeMessage('next', 'next-turn', 'user', text))
+        return ok({ accepted: true, conversationId, turnId: 'next-turn', userMessageId: 'next' })
+      },
       saveDraft: async (draft) => { window.questionWrites.push(draft); return ok({ kept: true }) },
       respondInteractiveRequest: async (answer) => { window.questionWrites.push(answer); return ok(null) },
     }),
@@ -45,6 +69,46 @@ function installQuestionHost() {
 export default function register({ check, open, visit }) {
   const openQuestion = (scenario) => open(scenario, '.question')
   const focused = (locator) => locator.evaluate((element) => element === document.activeElement)
+
+  async function openFirst(page) {
+    await page.locator('.xm-sidebar').getByRole('button', { name: '历史对话' }).click()
+    await page.locator('.history-open').filter({ hasText: '甲的通知' }).click()
+  }
+
+  check('a new message retires the abandoned late answer and lets the window idle', async (page) => {
+    await page.addInitScript(installQuestionHost)
+    await visit(page, '/xingmang/panels/host/index.html?question-late', '.composer-model-bar .model')
+    await openFirst(page)
+    const reopen = page.getByRole('button', { name: '补充回答' })
+    await reopen.click()
+    await page.locator('.question input').fill('草稿')
+    await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
+    await openFirst(page)
+    await reopen.waitFor()
+    assert.deepEqual(await page.evaluate(() => window.questionActivity), [false, true])
+    const composer = page.locator('.conversation textarea')
+    await composer.fill('另发一条')
+    await composer.press('Enter')
+    await page.locator('.conversation-turn[data-turn="next-turn"]').waitFor()
+    assert.equal(await reopen.count(), 0)
+    assert.equal(await page.evaluate(() => window.questionActivity.at(-1)), false)
+  })
+
+  check('removing the right conversation lets the window idle after switching pages', async (page) => {
+    await page.addInitScript(installQuestionHost)
+    await visit(page, '/xingmang/panels/host/index.html?question-drafts', '.composer-model-bar .model')
+    await openFirst(page)
+    await page.locator('.question input').fill('待答')
+    await page.locator('.xm-sidebar').getByRole('button', { name: '首页', exact: true }).click()
+    await page.locator('.question').waitFor({ state: 'detached' })
+    await page.evaluate(() => {
+      window.removeQuestionConversation('乙')
+      window.removeQuestionConversation('甲', 0)
+    })
+    assert.deepEqual(await page.evaluate(() => window.questionActivity), [false, true])
+    await page.evaluate(() => window.removeQuestionConversation('甲'))
+    assert.deepEqual(await page.evaluate(() => window.questionActivity), [false, true, false])
+  })
 
   check('question drafts follow the conversation and current step without retaining private answers', async (page) => {
     await page.addInitScript(installQuestionHost)

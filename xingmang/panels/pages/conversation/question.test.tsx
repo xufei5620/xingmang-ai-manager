@@ -100,6 +100,27 @@ describe('question drafts within a login', () => {
   const id = questionDraftId('conversation', conversationId, turnId, requestId)
   const written = { answers: writeText({}, single, '通知'), index: 0 }
 
+  it('keeps a late answer until a fresh conversation confirms that the turn changed', () => {
+    const scope = {}
+    const store = createQuestionDraftStore(keepQuestionProgress)
+    const late = questionDraftId('late', conversationId, turnId, requestId)
+    const reports: boolean[] = []
+    const stop = subscribeQuestionDrafts(scope, () => reports.push(hasQuestionDraft(scope)))
+    store.write(scope, late, written, [single])
+    const current = { conversationId, pendingRequest: null, messages: [user, reply] }
+    const next = { ...current, messages: [...current.messages, { ...user, messageId: 'next', turnId: 'turn-2' }] }
+    reconcileConversationQuestions(scope, {})
+    reconcileConversationQuestions(scope, { [conversationId]: { detail: current } })
+    reconcileConversationQuestions(scope, { [conversationId]: { detail: next, detailStale: true } })
+    reconcileConversationQuestions(scope, { [conversationId]: { detail: { ...next, conversationId: 'other' } } })
+    expect(store.read(scope, late)).toEqual(written)
+    expect(reports).toEqual([true])
+    reconcileConversationQuestions(scope, { [conversationId]: { detail: next } })
+    expect(store.read(scope, late)).toBeUndefined()
+    expect(reports).toEqual([true, false])
+    stop()
+  })
+
   it('drops a resolved question while away without clearing a stale, loading or unrelated conversation', () => {
     const scope = {}
     const store = createQuestionDraftStore(keepQuestionProgress)

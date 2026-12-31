@@ -17,7 +17,7 @@ import type { PendingSupportDraft } from '../../core/close-window-contract'
 import { LeaveUnsavedDialog } from '../pages/account/LeaveUnsavedDialog'
 import { SignOutDialog } from '../pages/account/SignOutDialog'
 import { InstallMark } from '../pages/first-run/InstallMark'
-import { QuestionDraftScope, reconcileConversationQuestions } from '../pages/shared/question-drafts'
+import { QuestionDraftScope, reconcileConversationQuestions, watchQuestionOwners } from '../pages/shared/question-drafts'
 import { joinLeaveGuards, UnsavedTextProvider, useUnsavedTextGuard } from '../pages/shared/unsaved-text'
 import { UpgradeNotice } from '../pages/upgrade/UpgradeNotice'
 import { teamworkCard } from '../pages/app-center/app-presentation'
@@ -266,6 +266,14 @@ export function HostApp(props: HostAppProps) {
     () => activeBridge?.domains.forSession(hostState.sessionRevision),
     [activeBridge, hostState.sessionRevision],
   )
+  useEffect(() => {
+    if (!activeBridge || !hostState.authenticated || hostState.sessionRevision === null) return
+    return watchQuestionOwners(place.scope, hostState.sessionRevision, {
+      chat: activeBridge.chat,
+      groupChat: readyDomains.includes('groupChat') ? domains?.groupChat : undefined,
+      bots: readyDomains.includes('bots') ? domains?.bots : undefined,
+    })
+  }, [activeBridge, domains, readyDomains, hostState.authenticated, hostState.sessionRevision, place.scope])
   const appCenterReady = readyDomains.includes('appCenter')
   const works = useWorks(domains && appCenterReady && hostState.authenticated && readyDomains.includes('works') ? domains.works : null, owner, place.trail.current === 'apps')
   const pinnedApps = useSidebarApps({

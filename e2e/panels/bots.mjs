@@ -168,7 +168,12 @@ function installSetupHost() {
       if (window.botCalls.length === 1) return { ok: false, error: { code: 'OPERATION_FAILED', customerMessage: '空间仍然不够', retryable: true } }
       return save({ ...(await import('/xingmang/panels/fixtures/bots.ts')).newsBot, waiting: null })
     }),
-    remove: record('remove', () => { removed = bot; bot = null; return ok({ undoToken: 'undo' }) }),
+    remove: record('remove', () => {
+      removed = bot
+      bot = null
+      for (const listener of listeners) listener({ type: 'overview-changed', sessionRevision: 1, overview: overview() })
+      return ok({ undoToken: 'undo' })
+    }),
     undoRemove: record('undoRemove', () => save(removed)),
   })
   window.botActivity = []
@@ -994,6 +999,19 @@ export default function register({ check, open, visit }) {
       }
     })
   }
+
+  check('removing a bot retires its unfinished question and lets the window idle', async (page) => {
+    await enter(page, 'asking')
+    await page.locator('.bots-entry').getByText('销售对账').click()
+    await page.locator('.bots-question input').fill('月底核对')
+    await clickInSmallWindow(button(page, '删除 Bot'))
+    const dialog = page.getByRole('dialog', { name: '删除 Bot' })
+    await dialog.waitFor()
+    assert.deepEqual(await page.evaluate(() => window.botActivity.map(({ busy }) => busy)), [false, true])
+    await clickInSmallWindow(button(dialog, '删除'))
+    await button(page, '撤销').waitFor()
+    assert.deepEqual(await page.evaluate(() => window.botActivity.map(({ busy }) => busy)), [false, true, false])
+  })
 
   check('bot question drafts keep the answer, remember switch and edited note across page visits', async (page) => {
     await enter(page, 'asking')
