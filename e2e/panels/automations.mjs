@@ -506,6 +506,60 @@ export default function register({ check, open, visit }) {
     assert.equal(await page.evaluate(() => window.stoppedTrial), 'delayed')
   }, 'macos'))
 
+  check('reopening a draft stops the version retried from history without sending again', (shared) => withHost(shared, async (page, entry) => {
+    await page.evaluate(async () => {
+      const { sampleOverview } = await import('/xingmang/panels/fixtures/automations.ts')
+      const api = window.xingmangUi.domains.forSession(1).automations
+      const trials = new Map()
+      let report
+      api.subscribe = (listener) => {
+        report = () => listener({ type: 'overview-changed', overview: { ...sampleOverview, runs: [...trials.values()] } })
+        return () => {}
+      }
+      window.trialActions = []
+      function update(runId, status, title) {
+        const prior = trials.get(runId)
+        const run = {
+          ...sampleOverview.runs[1], taskId: null, trigger: 'trial', runId, status, costLabel: null,
+          title: title ?? prior.title, resume: status === 'stopped' ? 'retry' : null,
+          requestCount: (prior?.requestCount ?? 0) + (status === 'running' ? 1 : 0),
+        }
+        trials.set(runId, run)
+        window.trialActions.push([status, runId])
+        report()
+        return { ok: true, data: run }
+      }
+      api.tryTask = async ({ draft }) => update('trial-' + (trials.size + 1), 'running', draft.content)
+      api.stopRun = async ({ runId }) => update(runId, 'stopped')
+      api.continueRun = async ({ runId }) => update(runId, 'running')
+    })
+    await entry.click()
+    const open = page.getByRole('button', { name: '新建任务', exact: true })
+    const dialog = page.getByRole('dialog', { name: '新建任务' })
+    const content = dialog.getByRole('textbox', { name: '任务内容' })
+    const stop = dialog.getByRole('button', { name: '停止', exact: true })
+    await open.click()
+    for (const text of ['核对发票', '整理订单']) {
+      await content.fill(text)
+      await dialog.getByRole('button', { name: '试运行' }).click()
+      await stop.click()
+      await dialog.getByText('试运行已停止', { exact: true }).waitFor()
+    }
+    await content.fill('核对发票')
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: '重试 核对发票' }).click()
+    await page.locator('.automations-run', { hasText: '核对发票' }).getByText('进行中').waitFor()
+    await open.click()
+    assert.equal(await content.inputValue(), '核对发票')
+    assert.equal(await dialog.locator('.automations-trial-result').innerText(), '试运行中')
+    await stop.click()
+    await dialog.getByText('试运行已停止', { exact: true }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.trialActions), [
+      ['running', 'trial-1'], ['stopped', 'trial-1'], ['running', 'trial-2'], ['stopped', 'trial-2'],
+      ['running', 'trial-1'], ['stopped', 'trial-1'],
+    ])
+  }))
+
   check('a repeated trial shows a confirmed send failure and retries on the first click', (shared) => withHost(shared, async (page, entry) => {
     await page.evaluate(async () => {
       const { sampleOverview } = await import('/xingmang/panels/fixtures/automations.ts')

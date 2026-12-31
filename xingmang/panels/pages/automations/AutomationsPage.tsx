@@ -214,7 +214,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
   const leaveEditor = useLeaveGuard()
   useUnsavedText('自动任务', changed)
   /** 收下的那一次试运行，按上面同一件事记着。 */
-  const trials = useRef(new Map<string, AutomationRunView>())
+  const trials = useRef(new Map<string, { run: AutomationRunView; owner: object }>())
   // 正文可以继续改，去重仍按提交时的内容。只有真正保留的草稿才传递试运行的归属。
   const draftOwners = useRef(new WeakMap<UnfinishedTask, object>())
   const trialKeys = useRef(new WeakMap<object, { key: string; runId: string }>())
@@ -294,7 +294,7 @@ export function AutomationsPage(props: AutomationsPageProps) {
   function openEditor(next: EditorState) {
     const previous = trialKeys.current.get(next.trialOwner)
     const key = previous?.key ?? trialKey(next)
-    const run = trials.current.get(key)
+    const run = trials.current.get(key)?.run
     // 同样的内容后来也可能又试了一次，不能让旧稿停掉另一份草稿的运行。
     if (!run || (previous && previous.runId !== run.runId)) return setEditor(next)
     trialKeys.current.set(next.trialOwner, { key, runId: run.runId })
@@ -382,28 +382,32 @@ export function AutomationsPage(props: AutomationsPageProps) {
   function stop(runId: string) {
     void perform(() => actions.stopRun({ runId }), (run) => {
       for (const [key, trial] of trials.current) {
-        if (trial.runId === runId) trials.current.set(key, run)
+        if (trial.run.runId === runId) trials.current.set(key, { ...trial, run })
       }
       setEditor((current) => current?.trial?.run.runId === runId ? { ...current, trial: { ...current.trial, run } } : current)
       onNotify({ text: describeStop(run) })
     })
   }
 
+  function acceptTrial(owner: object, key: string, run: AutomationRunView) {
+    trialKeys.current.set(owner, { key, runId: run.runId })
+    setEditor((current) => current?.trialOwner === owner ? { ...current, trial: { key, run }, trialError: undefined } : current)
+    if (isUnderway(run)) trials.current.set(key, { run, owner })
+    else forgetTrial(key)
+  }
+
   function tryNow(entry: EditorState) {
     const { task, draft, opened, trialOwner } = entry
     const key = trialKey(entry)
     // 收下以后编号先留着：还没做完又点，主进程给回同一次，不多跑，也不报错。看见它结束了再点，才是新的一次。
-    const trial = latestTrial(trials.current.get(key), runs)
+    const trial = latestTrial(trials.current.get(key)?.run, runs)
     if (trial && !isUnderway(trial)) forgetTrial(key)
     void perform(() => actions.tryTask({ clientRequestId: requestIdFor(key), taskId: task?.taskId ?? null, draft }), (run) => {
-      trialKeys.current.set(trialOwner, { key, runId: run.runId })
-      setEditor((current) => current?.trialOwner === trialOwner ? { ...current, trial: { key, run }, trialError: undefined } : current)
+      acceptTrial(trialOwner, key, run)
       if (!isUnderway(run)) {
-        forgetTrial(key)
         onNotify({ text: describeStop(run) })
         return
       }
-      trials.current.set(key, run)
       // 还是那一次，提示也只占一个位置，不一条条排着。
       const actionGroup = trialNotices.current.get(run.runId) ?? Symbol()
       trialNotices.current.set(run.runId, actionGroup)
@@ -439,7 +443,17 @@ export function AutomationsPage(props: AutomationsPageProps) {
       case 'continue':
       case 'retry': {
         const key = `run:${run.runId}:${run.requestCount}`
-        void perform(() => actions.continueRun({ clientRequestId: requestIdFor(key), runId: run.runId }), () => { requestIds.current.delete(key) })
+        void perform(() => actions.continueRun({ clientRequestId: requestIdFor(key), runId: run.runId }), (resumed) => {
+          requestIds.current.delete(key)
+          if (resumed.trigger !== 'trial' || !isUnderway(resumed)) return
+          // 从记录重试的可能是同一份草稿更早的版本，只把这次运行交还给它原来的草稿。
+          for (const [draftKey, trial] of trials.current) {
+            if (trial.run.runId === resumed.runId) {
+              acceptTrial(trial.owner, draftKey, resumed)
+              break
+            }
+          }
+        })
       }
     }
   }
