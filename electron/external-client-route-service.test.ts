@@ -103,21 +103,41 @@ describe('Claude Desktop account switch with a toolbox menu', () => {
   const haiku = 'claude-haiku-4-5'
   const fallback = 'claude-sonnet-5'
 
-  async function savedMenu(legacy = false) {
-    const f = fixture({ preserveExternalClientAccount: true })
+  async function savedMenu(legacy = false, options: {
+    site?: 'solov' | 'solov-api'
+    rejectHaiku?: boolean
+    startup?: string[]
+  } = {}) {
+    const f = fixture({ preserveExternalClientAccount: true, site: options.site, nativeClaudePaths: !!options.startup })
     const offered = (models: string[]) => Response.json({ data: models.map(id => ({ id })) })
+    if (options.rejectHaiku) {
+      const respond = f.relayFetch.getMockImplementation()!
+      f.relayFetch.mockImplementation(async (url, init) => {
+        if (String(url).endsWith('/v1/messages') && JSON.parse(String(init?.body)).model === haiku) {
+          return Response.json({ error: { message: '型号不可用' } }, { status: 400 })
+        }
+        return respond(url, init)
+      })
+    }
     f.relayFetch.mockResolvedValueOnce(offered([selectedModel, opus, haiku]))
     const { path: file } = await f.service.configureExternalTool('claudeDesktop', { apiKey: selectedKey, model: selectedModel }, undefined, 'account')
     const before = fs.readFileSync(file, 'utf8')
-    expect(JSON.parse(before).inferenceModels).toEqual([selectedModel, opus, haiku].map(name => ({ name })))
+    const written = options.rejectHaiku ? [selectedModel, opus] : [selectedModel, opus, haiku]
+    expect(JSON.parse(before).inferenceModels).toEqual(written.map(name => ({ name })))
     const folder = path.join(f.managerDataDirectory, 'external-clients', 'claude-desktop')
     const marker = path.join(folder, fs.readdirSync(folder).find(name => name.endsWith('.json'))!)
     if (legacy) {
       const { version, profileDirectory, id } = JSON.parse(fs.readFileSync(marker, 'utf8'))
       fs.writeFileSync(marker, JSON.stringify({ version, profileDirectory, id }))
     }
+    if (options.startup) {
+      f.relayFetch.mockClear().mockResolvedValueOnce(offered(options.startup))
+      await f.restart().checkClaudeDesktopModels?.()
+      expect(f.relayFetch.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(['/v1/models'])
+      expect(JSON.parse(fs.readFileSync(file, 'utf8')).inferenceModels).toEqual(options.startup.map(name => ({ name })))
+    }
     f.setUser(18)
-    f.setSite('solov-api')
+    f.setSite(options.site === 'solov-api' ? 'solov' : 'solov-api')
     f.relayFetch.mockClear()
     const confirm = (models: string[]) => {
       f.relayFetch.mockResolvedValueOnce(offered(models))
@@ -125,6 +145,47 @@ describe('Claude Desktop account switch with a toolbox menu', () => {
     }
     return { f, file, before, marker, confirm }
   }
+
+  it.each(['solov', 'solov-api'] as const)('protects a plain model added back after startup pruning on %s', async site => {
+    const startup = [selectedModel, opus]
+    const { file, before, marker, confirm } = await savedMenu(false, { site, startup })
+    fs.writeFileSync(file, before)
+    const originalMarker = fs.readFileSync(marker, 'utf8')
+    await expect(confirm(startup)).rejects.toThrow('已保留原配置')
+    expect(fs.readFileSync(file, 'utf8')).toBe(before)
+    expect(fs.readFileSync(marker, 'utf8')).toBe(originalMarker)
+    expect(JSON.parse(originalMarker).savedAlternatives).toEqual([opus])
+  })
+
+  it.each(['solov', 'solov-api'] as const)('does not claim a failed probe added by hand to a legacy menu on %s', async site => {
+    const { f, file, before, marker, confirm } = await savedMenu(true, { site, rejectHaiku: true })
+    const record = path.join(f.managerDataDirectory, 'external-clients', 'claude-desktop-models', path.basename(file))
+    expect(JSON.parse(fs.readFileSync(record, 'utf8')).models).toContain(haiku)
+    const edited = JSON.parse(before)
+    edited.inferenceModels.push({ name: haiku })
+    const original = JSON.stringify(edited)
+    fs.writeFileSync(file, original)
+    const originalMarker = fs.readFileSync(marker, 'utf8')
+    await expect(confirm([selectedModel, opus])).rejects.toThrow('已保留原配置')
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+    expect(fs.readFileSync(marker, 'utf8')).toBe(originalMarker)
+    expect(f.relayFetch.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(['/v1/models'])
+  })
+
+  it.each(['solov', 'solov-api'] as const)('keeps an edited default while pruning saved alternatives on %s', async site => {
+    const { file, before, marker, confirm } = await savedMenu(false, { site })
+    const edited = JSON.parse(before)
+    const first = { name: selectedModel, displayName: '常用' }
+    edited.inferenceModels[0] = first
+    const original = JSON.stringify(edited)
+    fs.writeFileSync(file, original)
+    const originalMarker = fs.readFileSync(marker, 'utf8')
+    const result = await confirm([selectedModel, opus])
+    expect(result).toMatchObject({ model: selectedModel, files: [file, marker] })
+    expect(result.backups.map(backup => fs.readFileSync(backup, 'utf8'))).toEqual([original, originalMarker])
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).inferenceModels).toEqual([first, { name: opus }])
+    expect(JSON.parse(fs.readFileSync(marker, 'utf8')).savedAlternatives).toEqual([opus])
+  })
 
   it.each([
     { offered: [selectedModel, haiku], expected: [selectedModel, haiku] },
@@ -159,8 +220,18 @@ describe('Claude Desktop account switch with a toolbox menu', () => {
     expect(fs.readdirSync(path.dirname(file)).filter(name => name.includes('.bak.'))).toEqual([])
   })
 
-  it('recognizes an older saved menu with the matching profile and model record', async () => {
+  it('keeps an older menu even with a matching profile and candidate record', async () => {
     const { file, before, marker, confirm } = await savedMenu(true)
+    const originalMarker = fs.readFileSync(marker, 'utf8')
+    await expect(confirm([selectedModel, opus])).rejects.toThrow('已保留原配置')
+    expect(fs.readFileSync(file, 'utf8')).toBe(before)
+    expect(fs.readFileSync(marker, 'utf8')).toBe(originalMarker)
+    expect(fs.readdirSync(path.dirname(file)).filter(name => name.includes('.bak.'))).toEqual([])
+  })
+
+  it('recognizes a saved menu without relying on a candidate record', async () => {
+    const { f, file, before, marker, confirm } = await savedMenu()
+    fs.unlinkSync(path.join(f.managerDataDirectory, 'external-clients', 'claude-desktop-models', path.basename(file)))
     const originalMarker = fs.readFileSync(marker, 'utf8')
     const result = await confirm([selectedModel, opus])
     expect(result).toMatchObject({ model: selectedModel, files: [file, marker] })
@@ -168,8 +239,8 @@ describe('Claude Desktop account switch with a toolbox menu', () => {
     expect(JSON.parse(fs.readFileSync(file, 'utf8')).inferenceModels).toEqual([{ name: selectedModel }, { name: opus }])
   })
 
-  it('rolls the profile back if recording the older menu fails', async () => {
-    const { file, before, marker, confirm } = await savedMenu(true)
+  it('rolls the profile back if updating the saved alternatives fails', async () => {
+    const { file, before, marker, confirm } = await savedMenu()
     const originalMarker = fs.readFileSync(marker, 'utf8')
     const rename = fs.renameSync.bind(fs)
     let profileChanged = false
@@ -190,8 +261,8 @@ describe('Claude Desktop account switch with a toolbox menu', () => {
     expect(fs.readFileSync(marker, 'utf8')).toBe(originalMarker)
   })
 
-  it.each([true, false])('still recognizes its remaining entries after switching and restarting (legacy=%s)', async legacy => {
-    const { f, file, confirm } = await savedMenu(legacy)
+  it.each([true, false])('still recognizes its remaining entries after switching and restarting (pruned at startup=%s)', async pruned => {
+    const { f, file, confirm } = await savedMenu(false, pruned ? { startup: [selectedModel, opus] } : {})
     await confirm([selectedModel, opus])
     f.setUser(19)
     f.relayFetch.mockResolvedValueOnce(Response.json({ data: [{ id: selectedModel }] }))
@@ -199,6 +270,21 @@ describe('Claude Desktop account switch with a toolbox menu', () => {
       undefined, 'account', { onlyIfAnotherAccount: true })
     expect(switched.model).toBe(selectedModel)
     expect(JSON.parse(fs.readFileSync(file, 'utf8')).inferenceModels).toEqual([{ name: selectedModel }])
+  })
+
+  it('switches a fully supported legacy menu without claiming its entries after a restart', async () => {
+    const { f, file, marker, confirm } = await savedMenu(true)
+    const originalMarker = fs.readFileSync(marker, 'utf8')
+    const result = await confirm([selectedModel, opus, haiku])
+    expect(result.files).toEqual([file])
+    const before = fs.readFileSync(file, 'utf8')
+    expect(JSON.parse(before).inferenceModels).toEqual([selectedModel, opus, haiku].map(name => ({ name })))
+    f.setUser(19)
+    f.relayFetch.mockResolvedValueOnce(Response.json({ data: [{ id: selectedModel }] }))
+    await expect(f.restart().configureExternalTool('claudeDesktop', { apiKey: 'third-fixture', model: selectedModel },
+      undefined, 'account', { onlyIfAnotherAccount: true })).rejects.toThrow('已保留原配置')
+    expect(fs.readFileSync(file, 'utf8')).toBe(before)
+    expect(fs.readFileSync(marker, 'utf8')).toBe(originalMarker)
   })
 
   it('leaves an older menu alone if its record belongs to a different key', async () => {

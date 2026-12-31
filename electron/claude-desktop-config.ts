@@ -4,8 +4,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { applyEdits, getNodeValue, modify, parseTree, type Node, type ParseError } from 'jsonc-parser'
 import { localPathPresentSync, readSafeUtf8FileSync } from './safe-local-data'
 import { commitClaudeDesktopFiles } from './claude-desktop-local-transaction'
-import { claudeDesktopModelCandidates, claudeDesktopStartupCheckModel } from './claude-desktop-models'
-import { readClaudeDesktopModelRecord } from './claude-desktop-model-check'
+import { claudeDesktopStartupCheckModel } from './claude-desktop-models'
 import type { ExternalClientConnectionStatus } from './external-client-contract'
 import { isCcSwitchClaudeDesktopProfile } from './cc-switch-leftover'
 
@@ -237,27 +236,17 @@ function modelNames(models: unknown): string[] {
   return Array.isArray(models) ? models.map(modelName).filter((name): name is string => name !== null) : []
 }
 
-// 星芒只会写一串不重复的 { name }。开机核对和换号可能已拿掉停用项，但不会调换剩余备选项的顺序。
-// 旧版只有按档案和原密钥记的清单，须能按当时的候选规则和试通顺序还原。不能只凭 claude- 前缀认领。
-async function isSavedClaudeDesktopMenu(
-  directory: string, owner: OwnedProfile, apiKey: string, entries: readonly unknown[], names: readonly string[],
-): Promise<boolean> {
-  if (names.length < 2 || names.length !== entries.length || new Set(names).size !== names.length
-    || !entries.every(entry => typeof entry === 'object' && entry !== null && Object.keys(entry).length === 1)) return false
-  let alternatives = owner.savedAlternatives
-  if (alternatives === undefined) {
-    const known = await readClaudeDesktopModelRecord(directory, { id: owner.id, apiKey }).catch(() => null)
-    if (!known?.includes(names[0])) return false
-    alternatives = claudeDesktopModelCandidates(known, names[0])
-  }
-  if (!Array.isArray(alternatives) || !alternatives.every(name => typeof name === 'string')) return false
-  let position = 0
-  for (const name of names.slice(1)) {
-    const index = alternatives.indexOf(name, position)
-    if (index < 0) return false
-    position = index + 1
-  }
-  return true
+// 旧版的候选清单包含试用失败、从未写入的型号，不能据此认领。只从实际写过的备选里扣除已消失或
+// 已被客户定制的项，保留原顺序供换号时核对。默认项的显示名和选项不影响备选归属。
+function savedClaudeDesktopAlternatives(owner: OwnedProfile, menu: unknown): string[] {
+  const saved = owner.savedAlternatives
+  if (!Array.isArray(menu) || !Array.isArray(saved) || !saved.every(name => typeof name === 'string')) return []
+  const names = modelNames(menu)
+  if (names.length !== menu.length || new Set(names).size !== names.length) return []
+  const plain = new Set(menu.slice(1)
+    .filter(entry => typeof entry === 'object' && entry !== null && Object.keys(entry).length === 1)
+    .map(modelName))
+  return saved.filter(name => plain.has(name))
 }
 
 // 两项会合成一个默认型号。显示名或选项撞了不能替客户决定留哪份，整笔换号都要在落盘前停下。
@@ -434,15 +423,15 @@ export function createClaudeDesktopConfigService(options: ClaudeDesktopConfigOpt
 
   /**
    * followRoute、followKey、removeModels 的那一笔写：正在用的是星芒那份、地址和 Key 还是 expected 时，只改 edits 给出的那几个
-   * 顶层字段，edits 拿的是核对完以后重读出来的那份。换账号时 verifySnapshot 可以交回确认过的备选项，
-   * 等查完重核全部文件，连同归属记录一起同步提交。
+   * 顶层字段，edits 拿的是核对完以后重读出来的那份。换账号时 verifySnapshot 还要核对备选项，
+   * 等查完重核全部文件。每次菜单收窄都连同归属记录一起同步提交。
    */
   function editOwnedGateway(
     expected: { baseUrl: string; apiKey: string },
     edits: (gateway: JsonObject) => ReadonlyArray<readonly [key: string, value: unknown]>,
     action: string,
     beforeCommit?: () => Promise<void>,
-    verifySnapshot?: (gateway: JsonObject, owner: OwnedProfile) => Promise<string[] | undefined>,
+    verifySnapshot?: (gateway: JsonObject, savedAlternatives: readonly string[]) => Promise<void>,
   ): Promise<{ path: string; backups: string[]; files?: string[] }> {
     return serial(async () => {
       assertContext()
@@ -463,25 +452,31 @@ export function createClaudeDesktopConfigService(options: ClaudeDesktopConfigOpt
         || gateway.inferenceGatewayApiKey !== expected.apiKey) {
         throw new Error(`${label}在${action}前已变化，未执行修改`)
       }
-      let savedAlternatives: string[] | undefined
+      const savedAlternatives = savedClaudeDesktopAlternatives(owner, gateway.inferenceModels)
       if (verifySnapshot) {
         // 换账号要拿整份菜单核对新账号支持的型号。等清单回来时，配置、登录方式、选中的档案都不能变。
-        savedAlternatives = await verifySnapshot(gateway, owner)
+        await verifySnapshot(gateway, savedAlternatives)
         assertContext()
         for (const [file, before] of snapshots) {
           if (read(file) !== before) throw new Error(`${label}在${action}前已变化，未执行修改`)
         }
       }
-      const content = edits(gateway).reduce((text, [key, value]) => setTopLevelField(text, key, value), original)
+      const changes = edits(gateway)
+      const content = changes.reduce((text, [key, value]) => setTopLevelField(text, key, value), original)
       // 一个字都不用改（开机核型号重读时发现要拿掉的已经不在了）：不写，也不留备份。
       if (content === original) return { path: gatewayPath, backups: [] }
       assertWithinSizeLimit(content)
       const plans = [{ path: gatewayPath, content }]
-      // 旧记录只认原密钥，换号时要接过来。拿掉的型号也得从记录里去掉，以免把后来客户加回的当成自己写的。
-      if (savedAlternatives && marker && !isDeepStrictEqual(savedAlternatives, owner.savedAlternatives)) {
-        const updated = setTopLevelField(marker, 'savedAlternatives', savedAlternatives)
-        assertWithinSizeLimit(updated)
-        plans.push({ path: markerPath, content: updated })
+      // 拿掉或升为默认的型号不能再当作备选。只保留写前就认得的项，不能把同一菜单里的手工项补进记录。
+      const menuChange = changes.find(([key]) => key === 'inferenceModels')
+      if (marker && owner.savedAlternatives !== undefined && (menuChange || verifySnapshot)) {
+        const remaining = menuChange ? new Set(modelNames(menuChange[1]).slice(1)) : null
+        const retained = remaining ? savedAlternatives.filter(name => remaining.has(name)) : savedAlternatives
+        if (!isDeepStrictEqual(retained, owner.savedAlternatives)) {
+          const updated = setTopLevelField(marker, 'savedAlternatives', retained)
+          assertWithinSizeLimit(updated)
+          plans.push({ path: markerPath, content: updated })
+        }
       }
       const saved = commitClaudeDesktopFiles(plans, snapshots, assertContext)
       return { path: gatewayPath, backups: saved.backups, ...(plans.length > 1 ? { files: saved.files } : {}) }
@@ -628,11 +623,10 @@ export function createClaudeDesktopConfigService(options: ClaudeDesktopConfigOpt
         if (!sameBaseUrl(change.baseUrl, next.inferenceGatewayBaseUrl)) edits.push(['inferenceGatewayBaseUrl', next.inferenceGatewayBaseUrl])
         if (updatedMenu) edits.push(['inferenceModels', updatedMenu])
         return edits
-      }, '切换账号', undefined, async (gateway, owner) => {
+      }, '切换账号', undefined, async (gateway, savedAlternatives) => {
         const menu = gateway.inferenceModels
         if (firstModel(menu) !== change.model) throw new Error(`${label}的型号已变化，请重新检测`)
         const names = modelNames(menu)
-        const managed = Array.isArray(menu) && await isSavedClaudeDesktopMenu(options.dataDirectory, owner, change.from, menu, names)
         const { replacement, offered } = await verify(names)
         if (!Array.isArray(menu) || !menu.length) return
         const [first, ...rest] = menu
@@ -641,7 +635,7 @@ export function createClaudeDesktopConfigService(options: ClaudeDesktopConfigOpt
           return name !== null && offered.includes(name)
         })
         if (kept.length !== rest.length) {
-          if (!managed) {
+          if (names.length !== menu.length || !isDeepStrictEqual(savedAlternatives, names.slice(1))) {
             throw new Error('当前账号不支持 Claude Desktop 正在使用的部分型号，已保留原配置。请先在 Claude Desktop 中移除用不了的型号，再重新切换。')
           }
           updatedMenu = [first, ...kept]
@@ -651,7 +645,6 @@ export function createClaudeDesktopConfigService(options: ClaudeDesktopConfigOpt
           const preferred = replaceClaudeDesktopDefault(first, replacement, kept[listed])
           updatedMenu = [preferred, ...kept.filter((_item, index) => index !== listed)]
         }
-        if (managed) return modelNames(updatedMenu ?? menu).slice(1)
       })
     },
     /**

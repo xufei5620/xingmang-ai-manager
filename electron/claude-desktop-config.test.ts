@@ -900,12 +900,14 @@ describe('Claude Desktop key follow (#1113)', () => {
     const saved = await f.service.saveGateway({ ...input, models: ['claude-opus-5', 'claude-sonnet-5', 'claude-haiku-5'] })
     write(saved.path, { ...read(saved.path), custom: { preserved: true } })
     const original = read(saved.path) as Record<string, unknown>
+    const before = snapshot([saved.path, markerPath(f)])
     // 原来那把能用 Haiku，Claude Desktop 开机检查挑的就是它；新那把没有 Haiku。
     expect(claudeDesktopStartupCheckModel(['claude-opus-5', 'claude-sonnet-5', 'claude-haiku-5'])).toBe('claude-haiku-5')
 
     const result = await f.service.followKey(change({ offered: ['claude-opus-5', 'claude-sonnet-5'] }))
     expect(result.removedModels).toEqual(['claude-haiku-5'])
-    expect(result.backups).toHaveLength(1)
+    expect(result.backups.map(file => fs.readFileSync(file, 'utf8'))).toEqual([...before.values()])
+    expect(read(markerPath(f)).savedAlternatives).toEqual(['claude-sonnet-5'])
     expect(read(saved.path)).toEqual({ ...original, inferenceGatewayApiKey: nextKey, inferenceModels: [{ name: 'claude-opus-5' }, { name: 'claude-sonnet-5' }] })
     expect(await f.service.inspectGatewayCredential(baseUrl)).toEqual({ apiKey: nextKey, model: 'claude-opus-5', startupCheckModel: 'claude-sonnet-5' })
   })
@@ -993,6 +995,63 @@ describe('Claude Desktop key follow (#1113)', () => {
 describe('Claude Desktop model menu check', () => {
   const baseUrl = 'https://xm.solov.cc'
   const expected = { baseUrl, apiKey: input.apiKey }
+
+  it.each([
+    { removed: ['claude-haiku-5'], remaining: ['claude-sonnet-5'] },
+    { removed: ['claude-opus-5'], remaining: ['claude-haiku-5'] },
+    { removed: ['claude-sonnet-5', 'claude-haiku-5'], remaining: [] },
+    { removed: ['claude-opus-5', 'claude-sonnet-5'], remaining: [] },
+  ])('backs up the profile and retires ownership with $removed during startup', async ({ removed, remaining }) => {
+    const f = fixture()
+    const models = ['claude-opus-5', 'claude-sonnet-5', 'claude-haiku-5']
+    const saved = await f.service.saveGateway({ ...input, models })
+    const marker = markerPath(f)
+    const before = snapshot([saved.path, marker])
+    const result = await f.service.removeModels(expected, removed)
+    expect(result.removed).toEqual(removed)
+    expect(result.backups.map(file => fs.readFileSync(file, 'utf8'))).toEqual([...before.values()])
+    expect(read(saved.path).inferenceModels).toEqual(models.filter(name => !removed.includes(name)).map(name => ({ name })))
+    expect(read(marker).savedAlternatives).toEqual(remaining)
+  })
+
+  it('rolls back startup pruning if the matching ownership update fails', async () => {
+    const f = fixture()
+    const saved = await f.service.saveGateway({ ...input, models: ['claude-opus-5', 'claude-sonnet-5'] })
+    const marker = markerPath(f)
+    const before = snapshot([saved.path, marker])
+    const rename = fs.renameSync.bind(fs)
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (String(to) === marker) throw new Error('模拟归属记录写入失败')
+      rename(from, to)
+    })
+    await expect(f.service.removeModels(expected, ['claude-sonnet-5'])).rejects.toThrow('原配置已保留或恢复')
+    expectSnapshot(before)
+    expectNoStagedFiles(f)
+  })
+
+  it('clears stale ownership when only the default is left before a switch', async () => {
+    const f = fixture()
+    const model = 'claude-opus-5'
+    const saved = await f.service.saveGateway({ ...input, models: [model, 'claude-sonnet-5'] })
+    write(saved.path, { ...read(saved.path), inferenceModels: [{ name: model }] })
+    await f.service.switchAccount({ baseUrl, nextBaseUrl: baseUrl, from: input.apiKey, to: 'next-fixture', model },
+      async () => ({ replacement: null, offered: [model] }))
+    expect(read(markerPath(f)).savedAlternatives).toEqual([])
+  })
+
+  it('never adopts a personal entry while pruning another model', async () => {
+    const f = fixture()
+    const model = 'claude-opus-5'
+    const personal = 'claude-haiku-5'
+    const saved = await f.service.saveGateway({ ...input, models: [model, 'claude-sonnet-5'] })
+    write(saved.path, { ...read(saved.path), inferenceModels: [model, 'claude-sonnet-5', personal].map(name => ({ name })) })
+    await f.service.removeModels(expected, ['claude-sonnet-5'])
+    const before = snapshot([saved.path, markerPath(f)])
+    await expect(f.service.switchAccount({ baseUrl, nextBaseUrl: baseUrl, from: input.apiKey, to: 'next-fixture', model },
+      async () => ({ replacement: null, offered: [model] }))).rejects.toThrow('已保留原配置')
+    expectSnapshot(before)
+    expect(read(markerPath(f)).savedAlternatives).toEqual([])
+  })
 
   it('hands the toolbox profile id, key and menu over without checking the management policy', async () => {
     const assertUnmanaged = vi.fn(async () => undefined)
