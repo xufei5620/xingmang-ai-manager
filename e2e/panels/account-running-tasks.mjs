@@ -9,6 +9,29 @@ function installAccountFixture() {
   const quiet = () => () => undefined
   const unsupported = async () => ({ ok: false, error: { code: 'UNSUPPORTED', customerMessage: '尚未接入', retryable: false } })
   const state = window.accountTasks = { changed: 0, work: [], unconfirmed: 0, changes: [] }
+  const domains = {}
+  if (params.has('queued')) {
+    const pendingSend = {
+      pendingSendId: 'first', phase: 'queued-for-install', savedForReturn: true,
+      draft: { providerId: 'codex', text: '安装好再发', attachmentIds: [], skillIds: [], folderId: null },
+    }
+    const listeners = new Set()
+    domains.firstRun = {
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+      getState: async () => ok({
+        sessionRevision: 1, homeInputReady: true, pendingSend,
+        defaultTool: { effectiveProviderId: 'codex', showInstallAction: true, notice: null },
+        installState: { providerId: 'codex', phase: 'installing-runtime', step: 'runtime' },
+        upgradeNotice: { visible: false },
+      }),
+    }
+    state.setPhase = phase => {
+      for (const listener of listeners) listener({ type: 'pending-send-changed', sessionRevision: 1, pendingSend: { ...pendingSend, phase } })
+    }
+  }
   const change = async target => {
     state.changed++
     state.changes.push(target?.savedAccountId ?? 'logout')
@@ -34,13 +57,13 @@ function installAccountFixture() {
       getConversationStatus: async () => ok({ items: [], tools: [] }),
     },
     billing: { subscribe: quiet, getBalance: unsupported, getCapabilities: unsupported },
-    domains: { list: async () => ok({ ready: [], failed: [] }), forSession: () => ({}) },
+    domains: { list: async () => ok({ ready: Object.keys(domains), failed: [] }), forSession: () => domains },
   }
 }
 
-async function openInstallWarning(page, visit, site, switching) {
+async function openInstallWarning(page, visit, site, switching, queued = false) {
   await page.addInitScript(installAccountFixture)
-  await visit(page, `/xingmang/panels/host/index.html?account-running-tasks&site=${site}`, '.composer')
+  await visit(page, `/xingmang/panels/host/index.html?account-running-tasks&site=${site}${queued ? '&queued' : ''}`, '.composer')
   await page.evaluate(() => { window.accountTasks.work = [{ label: '首页工具安装', count: 1, mayCost: false, mayStop: true }] })
   await page.getByRole('button', { name: /客户甲/ }).first().click()
   if (switching) {
@@ -51,6 +74,7 @@ async function openInstallWarning(page, visit, site, switching) {
   }
   const ask = switching ? page.getByRole('alertdialog', { name: '切换账号' }) : page.getByRole('dialog', { name: '退出登录' })
   assert.match(await ask.innerText(), /首页工具安装.*可能会中断安装/)
+  if (queued) assert.match(await ask.innerText(), /待发送消息未发出.*需要自己点发送/)
   const confirm = async () => {
     // 就地换出的确认按钮要留够半秒读提示，和其他账号菜单用例一致。
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 600)))))
@@ -64,18 +88,35 @@ export default function register({ check, visit }) {
     const action = switching ? 'switch' : 'logout'
     for (const site of ['xm', 'api']) {
       check(`${site} ${action} asks again in the open dialog when the first message starts a paid chat`, async page => {
-        const { ask, confirm } = await openInstallWarning(page, visit, site, switching)
-        await page.evaluate(() => { window.accountTasks.work = [{ label: '对话', count: 1, mayCost: true }] })
+        const { ask, confirm } = await openInstallWarning(page, visit, site, switching, true)
+        await page.evaluate(() => {
+          window.accountTasks.setPhase('dispatched')
+          window.accountTasks.work = [{ label: '对话', count: 1, mayCost: true }]
+        })
         await confirm()
         await page.waitForFunction(() => window.accountTasks.changed || document.body.innerText.includes('可能已扣费'))
         assert.deepEqual(await page.evaluate(() => window.accountTasks.changes), [])
         assert.match(await ask.innerText(), /对话 1 项.*将停止.*可能已扣费/)
         assert.doesNotMatch(await ask.innerText(), /中断安装/)
+        assert.doesNotMatch(await ask.innerText(), /待发送消息未发出|需要自己点发送/)
         await ask.getByRole('button', { name: '取消' }).click()
         await ask.waitFor({ state: 'detached' })
         assert.equal(await page.evaluate(() => window.accountTasks.changed), 0)
       })
     }
+
+    check(`${action} rechecks the queued draft even when the task list has not changed`, async page => {
+      const { ask, confirm } = await openInstallWarning(page, visit, 'xm', switching, true)
+      await page.evaluate(() => window.accountTasks.setPhase('auto-dispatching'))
+      await confirm()
+      await page.waitForFunction(() => window.accountTasks.changed || document.body.innerText.includes('还没确认送达'))
+      assert.deepEqual(await page.evaluate(() => window.accountTasks.changes), [])
+      assert.match(await ask.innerText(), /还没确认送达.*请先核对发送结果/)
+      assert.doesNotMatch(await ask.innerText(), /待发送消息未发出/)
+      await confirm()
+      await page.waitForFunction(() => window.accountTasks.changed === 1)
+      assert.deepEqual(await page.evaluate(() => window.accountTasks.changes), [switching ? 'other' : 'logout'])
+    })
 
     check(`${action} stays put on a failed recheck and ignores a reply after cancellation`, async page => {
       const { ask, confirm } = await openInstallWarning(page, visit, 'api', switching)

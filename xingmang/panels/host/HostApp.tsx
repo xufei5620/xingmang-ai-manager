@@ -626,10 +626,17 @@ export function HostApp(props: HostAppProps) {
     onLeavePending: () => { if (showingPending) openPage('home', 'sidebar') },
   })
   const pendingSend = firstRun?.snapshot.pendingSend
+  // 确认框留着打开时的回调。安装结束后只读同一次登录最新的首句，不能再叫客户发送已发出的消息。
+  const latestFirstMessage = useRef({ scope: place.scope, revision: hostState.sessionRevision, pendingSend })
+  useLayoutEffect(() => {
+    latestFirstMessage.current = { scope: place.scope, revision: hostState.sessionRevision, pendingSend }
+  }, [place.scope, hostState.sessionRevision, pendingSend])
 
   /** 退出、换号都先过了页面那一问。登录过期后去登录页的没问过，那时传 false。 */
   function readLocalWork(askedOnPage = true) {
-    return readLocalAccountWork(place.scope, chat?.getState() ?? chatState, chat, pendingSend, askedOnPage)
+    const latest = latestFirstMessage.current
+    const sameLogin = latest.scope === place.scope && latest.revision === hostState.sessionRevision
+    return readLocalAccountWork(place.scope, chat?.getState() ?? chatState, chat, sameLogin ? latest.pendingSend : undefined, askedOnPage)
   }
 
   async function needsCombinedWarning() {
