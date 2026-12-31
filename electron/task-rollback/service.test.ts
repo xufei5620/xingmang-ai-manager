@@ -1540,6 +1540,48 @@ describe('commands', () => {
     expect(read('a.txt')).toBe('final')
   })
 
+  it('rescans when the other task finished between approval and launch', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(clock)
+    write('a.txt', 'original')
+    const service = create()
+    await begin(service)
+    await begin(service, 'team-2')
+    const first = await service.recorder.beginCommand(taskId)
+    fs.rmSync(at('a.txt'))
+    await service.recorder.keepOriginals('team-2')
+    write('a.txt', 'first result')
+    await service.recorder.finishCommand(first)
+    await service.recorder.finishTask(taskId, 'completed')
+    const second = await service.recorder.beginCommand('team-2')
+    write('a.txt', 'second result')
+    await service.recorder.finishCommand(second)
+    await service.recorder.finishTask('team-2', 'completed')
+    await rollBack(service, { taskId: 'team-2' })
+    expect(read('a.txt')).toBe('first result')
+  })
+
+  it.each([
+    { siteId: 'api', userId: 7 },
+    { siteId: 'xm', userId: 8 },
+  ] as const)('never takes a command original from a different account ($siteId, $userId)', async (owner) => {
+    write('a.txt', 'private original')
+    const service = create()
+    await begin(service)
+    const first = await service.recorder.beginCommand(taskId)
+    write('a.txt', 'visible at login')
+    lease = { ...owner, sessionRevision: 2 }
+    service.recorder.handleAccountChange()
+    await begin(service, 'team-2')
+    const second = await service.recorder.beginCommand('team-2')
+    write('a.txt', 'second result')
+    await service.recorder.finishCommand(second)
+    await service.recorder.finishTask('team-2', 'completed')
+    await service.recorder.finishCommand(first)
+    await service.recorder.finishTask(taskId, 'completed')
+    await rollBack(create(), { taskId: 'team-2' })
+    expect(read('a.txt')).toBe('visible at login')
+  })
+
   it.each([
     ['rewrites', () => write('a.txt', 'halfway')],
     ['deletes', () => fs.rmSync(at('a.txt'))],

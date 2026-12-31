@@ -1585,16 +1585,22 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       const fresh = justKept.get(keyOf(task))
       const startedAt = Date.now()
       const recent = fresh && startedAt - fresh.at < justKeptMs ? fresh : null
-      const before = recent?.before ?? await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS)
+      const peerStart = recent ? recent.peerStart : earlierPeer(task)?.group.at
+      const scan = recent?.before ?? await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS)
       const commandRunId = randomUUID()
       await enqueue(async () => {
-        // 等着的时候别的命令又留过一份，这一份可能已经收走了。
         const peer = earlierPeer(task)
-        const originals = recent && justKept.get(keyOf(task)) === recent && recent.peerStart === peer?.group.at
+        // 等待时另一分工可能已经结束。原件和文件清单必须一起重取，否则会把它刚写回的文件当成新建。
+        const sameStart = peerStart === peer?.group.at
+        const before = sameStart ? scan : await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS)
+        const originals = recent && sameStart && justKept.get(keyOf(task)) === recent
           ? recent.originals : await keepOriginals(task, folder, before, startedAt)
         justKept.delete(keyOf(task))
         // 哪些文件在本条命令期间变过仍对照自己的扫描，撤销起点才用最早的那次扫描。
-        const group = runningGroup(task) ?? { before: peer?.group.before ?? before, originals, at: commandClock += 1, earlierChanges: new Set(task.changes.map(({ changeId }) => changeId)), settled: new Map() }
+        const group = runningGroup(task) ?? {
+          before: peer?.group.before ?? before, originals, at: commandClock += 1,
+          earlierChanges: new Set(task.changes.map(({ changeId }) => changeId)), settled: new Map(),
+        }
         commands.set(commandRunId, { task, before, originals, group, by: by ?? { providerId: task.providerId, providerName: task.providerName } })
       })
       return commandRunId
