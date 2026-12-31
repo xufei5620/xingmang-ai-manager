@@ -656,10 +656,44 @@ for (const stage of ['freeze', 'publish']) {
       assert.deepEqual(f.writes, [])
       f.files.set(key, original)
     }
+    if (stage === 'freeze') {
+      const approvals = JSON.parse(f.env.ROLLBACK_LEGACY)
+      const original = f.files.get(backup)
+      delete approvals[bucketKey(backup)]
+      f.env.ROLLBACK_LEGACY = JSON.stringify(approvals)
+      f.files.delete(backup)
+      await assert.rejects(run, /核准记录/)
+      assert.deepEqual(f.writes, [])
+      f.files.set(backup, original)
+      f.env.ROLLBACK_LEGACY = first.env.ROLLBACK_LEGACY
+    }
     await run()
     assert.ok(!f.writes.includes(backup) && !f.writes.includes(desktop[0]))
   })
 }
+
+test('a supplement checks the approved status bytes even with the same object id and random whitespace', async t => {
+  const fc = require('fast-check')
+  const first = classicFixture(t, desktop.slice(1, 3))
+  first.prepare()
+  await first.save()
+  await first.publish()
+  const f = classicFixture(t, [desktop[0]])
+  resumeFrom(f, first)
+  f.prepare()
+  const key = 'xm/service-status.json'
+  const original = f.files.get(key)
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 128 }), async count => {
+    const body = Buffer.concat([original.body, Buffer.alloc(count, 32)])
+    f.files.set(key, { ...original, body })
+    f.local('rollout-current.json', body)
+    await assert.rejects(f.save, /核准记录/)
+    assert.deepEqual(f.writes, [])
+  }), { numRuns: 16 })
+  f.files.set(key, original)
+  f.local('rollout-current.json', original.body)
+  await f.save()
+})
 
 test('rechecks approved classic evidence before the first write, including an identical old backup', async t => {
   for (const key of ['api/latest-mac.yml', 'api/service-status.json', archiveKey('xm/latest-mac.yml', '0.2.27')]) {

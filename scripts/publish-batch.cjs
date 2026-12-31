@@ -238,10 +238,12 @@ async function plan(args, approved) {
         // The approved first batch supersedes its live root, never the old backup.
         pendingLegacy.delete(bucketKey(key))
         const copy = backupKey(site, relative, '0.2.27')
-        if (!official && (pendingLegacy.has(bucketKey(copy)) || prior?.classicBackup)) {
+        const previousCopy = carriedBatch.roots[slot].classicBackup
+        if (!official && (previousCopy || pendingLegacy.has(bucketKey(copy)))) {
           const saved = capture(copy)
-          check(saved && saved.id === undefined, copy + ' 与经典版核准记录不符')
+          check(saved, copy + ' 缺少核准记录中的经典版备份')
           entry.classicBackup = original(saved, copy)
+          check(!previousCopy || isDeepStrictEqual(previousCopy, entry.classicBackup), copy + ' 与先发批次核准记录不符')
         }
         continue
       }
