@@ -16,6 +16,7 @@ const topicOptions: ReadonlyArray<SegmentedOption<SupportTopic>> = [
 
 // 和主进程的 SUPPORT_SCREENSHOT_MAX_BYTES 一致，在读入整张图之前先拦一次。
 const maximumScreenshotBytes = 20 * 1024 * 1024
+const clipboardReadFailure = '暂时读不到剪贴板，可能被其他软件占用，请稍后再粘贴一次'
 
 /** 联系客服：写清楚、带上报告、复制，再去微信里粘贴。这里不直接发送，客服看到的就是客户粘贴的那份。 */
 export function SupportDialog(props: SupportDialogProps) {
@@ -54,7 +55,7 @@ export function SupportDialog(props: SupportDialogProps) {
     let pasted: Uint8Array | undefined
     if (file) {
       // 读完再看弹窗是否还在。已经关窗或换人时，旧图片不能去替换下一张。
-      const read = await actions.run('capture', async () => ({ ok: true, bytes: new Uint8Array(await file.arrayBuffer()) }), '图片无法读取，请重新截图')
+      const read = await actions.run('capture', async () => ({ ok: true, bytes: new Uint8Array(await file.arrayBuffer()) }), clipboardReadFailure)
       if (!read) return
       if (!read.ok) return setError(read.message)
       pasted = read.bytes
@@ -67,12 +68,22 @@ export function SupportDialog(props: SupportDialogProps) {
   }
 
   function paste(event: ClipboardEvent<HTMLTextAreaElement>) {
-    const { files, types } = event.clipboardData
-    // 表格等应用会同时给出文字和图片，保留文本框原来的文字粘贴行为。
-    if (!onCaptureScreenshot || types.includes('text/plain') || !types.includes('Files')) return
+    if (!onCaptureScreenshot) return
+    let files: FileList | undefined
+    try {
+      const data = event.clipboardData
+      // 表格里的文字照常粘贴。截图工具有时也声明了纯文本，但内容是空的。
+      if (data?.types.length && !data.types.includes('Files')) return
+      if (data?.types.includes('text/plain') && data.getData('text/plain')) return
+      files = data?.files
+    } catch {
+      event.preventDefault()
+      return setError(clipboardReadFailure)
+    }
     event.preventDefault()
     if (copying || capturing) return
     if (draft.screenshot) return setError('已有一张截图，请先移除再粘贴')
+    if (!files?.length) return setError(clipboardReadFailure)
     if (files.length > 1) return setError('一次只能粘贴一张截图')
     const file = files[0]
     if (!file || !['image/png', 'image/jpeg'].includes(file.type)) return setError('请粘贴截图或 PNG、JPG 图片')

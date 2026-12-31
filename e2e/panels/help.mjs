@@ -77,6 +77,12 @@ function installSupportHost({ restoring, accountKind, guides, statusRead }) {
       window.shotAvailable = true
       return ok({ screenshotId: 'pasted', dataUrl: document.createElement('canvas').toDataURL() })
     },
+    releaseSupportScreenshot: async ({ screenshotId }) => {
+      window.released ??= []
+      window.released.push(screenshotId)
+      window.shotAvailable = false
+      return ok({ released: true })
+    },
     getSupportDraft: async () => ok(await window.readDraft(session.lease.userId)),
     saveSupportDraft: async (draft) => {
       if (window.failSave) return { ok: false, error: { code: 'WRITE_FAILED' } }
@@ -410,9 +416,11 @@ export default function register({ check, open, visit }) {
     return text.evaluate(async (box, kind) => {
       const data = new DataTransfer()
       if (kind === 'text' || kind === 'mixed') data.setData('text/plain', '文字')
+      if (kind === 'empty-text' || kind === 'busy') data.setData('text/plain', '')
+      if (kind === 'busy') data.getData = () => { throw new DOMException('busy', 'NotReadableError') }
       if (kind === 'file') data.items.add(new File(['sample'], 'note.txt', { type: 'text/plain' }))
       if (kind === 'large') data.items.add(new File([new Uint8Array(20 * 1024 * 1024 + 1)], 'large.png', { type: 'image/png' }))
-      if (['mixed', 'picture', 'two'].includes(kind)) {
+      if (['mixed', 'picture', 'two', 'empty-text', 'busy'].includes(kind)) {
         const png = await new Promise((resolve) => document.createElement('canvas').toBlob(resolve))
         data.items.add(new File([png], 'shot.png', { type: 'image/png' }))
         if (kind === 'two') data.items.add(new File([png], 'second.png', { type: 'image/png' }))
@@ -420,6 +428,67 @@ export default function register({ check, open, visit }) {
       return !box.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }))
     }, kind)
   }
+
+  checkDraft('support paste accepts an image alongside empty plain text', async ({ page, text, shot }) => {
+    await text.fill('已写的字')
+    assert.equal(await pasteInto(text, 'empty-text'), true)
+    await shot.waitFor()
+    assert.equal(await text.inputValue(), '已写的字')
+    assert.equal(await page.evaluate(() => window.pasted.length), 1)
+  })
+
+  checkDraft('support paste explains an unreadable clipboard and accepts a retry', async ({ page, dialog, text, shot }) => {
+    await text.fill('保留')
+    for (const kind of ['busy', 'empty']) {
+      assert.equal(await pasteInto(text, kind), true)
+      assert.match(await dialog.innerText(), /剪贴板.*占用.*粘贴/)
+      assert.equal(await page.evaluate(() => window.pasted?.length ?? 0), 0)
+      assert.equal(await shot.count(), 0)
+    }
+    await pasteInto(text)
+    await shot.waitFor()
+    assert.equal(await dialog.getByRole('alert').count(), 0)
+    assert.equal(await text.inputValue(), '保留')
+    assert.equal(await page.evaluate(() => window.pasted.length), 1)
+  })
+
+  checkDraft('support paste unlocks after a clipboard image read fails and lets the user paste again', async ({ page, dialog, text, shot }) => {
+    await page.evaluate(() => {
+      const read = File.prototype.arrayBuffer
+      File.prototype.arrayBuffer = async function () {
+        File.prototype.arrayBuffer = read
+        throw new DOMException('busy', 'NotReadableError')
+      }
+    })
+    await pasteInto(text)
+    const error = dialog.getByRole('alert')
+    assert.match(await error.innerText(), /剪贴板.*占用.*粘贴/)
+    assert.equal(await page.evaluate(() => window.pasted?.length ?? 0), 0)
+    await pasteInto(text)
+    await shot.waitFor()
+    assert.equal(await error.count(), 0)
+    assert.equal(await page.evaluate(() => window.pasted.length), 1)
+  })
+
+  checkDraft('support releases only removed or sent pictures and keeps them across closing and copying', async ({ page, dialog, text, shot, reopen }) => {
+    await pasteInto(text)
+    await shot.waitFor()
+    await page.keyboard.press('Escape')
+    await reopen()
+    assert.equal(await shot.count(), 1)
+    assert.deepEqual(await page.evaluate(() => window.released ?? []), [])
+    await button(dialog, '移除截图').click()
+    assert.deepEqual(await page.evaluate(() => window.released), ['pasted'])
+    await text.fill('重新截图')
+    await button(dialog, '截取当前页面').click()
+    await shot.waitFor()
+    await button(dialog, '复制并联系客服').click()
+    await page.getByText('问题描述已复制').waitFor()
+    assert.deepEqual(await page.evaluate(() => window.released), ['pasted'])
+    await button(dialog, '已发送，清空草稿').click()
+    assert.deepEqual(await page.evaluate(() => window.released), ['pasted', 'shot'])
+    assert.equal(await page.evaluate(() => window.shotAvailable), false)
+  }, { accountKind: 'legacy' })
 
   checkDraft('support paste previews only one picture and never saves it with the text', async ({ page, dialog, text, shot, writes, reopen }) => {
     await text.fill('原来的文字')
