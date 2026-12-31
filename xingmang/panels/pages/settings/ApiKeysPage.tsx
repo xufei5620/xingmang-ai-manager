@@ -380,7 +380,18 @@ function SessionKeysPage(props: ApiKeysPageProps) {
           onClose={() => setDialog(undefined)}
         />
       )}
-      {dialog?.kind === 'new' && <NewKeyDialog takenNames={(keys ?? []).map(({ name }) => name)} modelScopes={props.modelScopes} scopeFailure={props.scopeFailure} onReloadScopes={props.onOpenNew} onCreate={props.onCreate} {...pickHandlers(props)} onClose={() => { props.onCloseNew?.(); setDialog(undefined) }} />}
+      {dialog?.kind === 'new' && (
+        <NewKeyDialog
+          takenNames={(keys ?? []).map(({ name }) => name)}
+          historical={quota?.rules?.historical}
+          modelScopes={props.modelScopes}
+          scopeFailure={props.scopeFailure}
+          onReloadScopes={props.onOpenNew}
+          onCreate={props.onCreate}
+          {...pickHandlers(props)}
+          onClose={() => { props.onCloseNew?.(); setDialog(undefined) }}
+        />
+      )}
     </SettingsPage>
   )
 }

@@ -53,6 +53,15 @@ describe('desktop notices from the message centre', () => {
     expect(build('settings', [message({ category: 'waiting', title: '已切换到另一条', detail: '请退出 Codex' })])).toMatchObject([{ title: '已切换到另一条', body: '请退出 Codex' }])
   })
 
+  it('keeps route reminders independent of task notifications and respects quiet settings', () => {
+    const restart = message({ key: 'restart:123', category: 'waiting', title: '已换线', detail: '请重开工具' })
+    const notices = build('settings', [restart])
+    expect(notices).toMatchObject([{ key: 'settings:restart:123', title: '已换线', body: '请重开工具' }])
+    expect(notices[0].kind).toBeUndefined()
+    expect(build('settings', [{ ...restart, quiet: true }])).toEqual([])
+    expect(build('teamwork', [message({ category: 'waiting' })])[0].kind).toBe('task')
+  })
+
   it('goes by the switch for interrupted work only when nothing was finished', () => {
     expect(build('bots', [message()])[0]?.kind).toBe('task')
     expect(build('bots', [message({ category: 'waiting' })])[0]?.kind).toBe('task')
@@ -67,7 +76,7 @@ describe('desktop notices from the message centre', () => {
       const report = message({ key: 'report:2026-12-27', target })
       const quiet = message({ key: 'silent', category: 'waiting', quiet: true, target })
       expect(build('mail', [...failures, report, quiet])).toEqual([{
-        kind: 'task', title: '邮件汇报', body: '待处理，请返回星芒查看。', target,
+        title: '邮件汇报', body: '待处理，请返回星芒查看。', target,
         topic: 'mail:waiting', key: 'mail:settings-lost', keys,
       }])
     }))

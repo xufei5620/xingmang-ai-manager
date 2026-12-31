@@ -1,12 +1,42 @@
 import type { ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import { KeyQuotaDialog, readKeyQuota } from './ApiKeyDialogs'
+import { findKeyNameProblem, KeyQuotaDialog, readKeyQuota } from './ApiKeyDialogs'
 
 vi.mock('../../ui/Dialog', () => ({ Dialog: ({ children }: { children: ReactNode }) => children }))
 
 const current = { unit: 500_000, historical: false }
 const historical = { unit: 1, historical: true }
+
+describe('new API key names', () => {
+  it('counts the trimmed name in UTF-8 bytes on the current site', () => {
+    for (const name of ['a'.repeat(50), '星'.repeat(16) + 'ab', '🌟'.repeat(12) + 'é']) {
+      expect(findKeyNameProblem(` ${name} `, [], false)).toBeUndefined()
+      expect(findKeyNameProblem(name + '1', [], false)).toContain('中文最多 16 个字，英文和数字最多 50 个')
+    }
+    expect(findKeyNameProblem('星'.repeat(17), [], false)).toContain('名称过长')
+  })
+
+  it('keeps the historical limit of 100 UTF-16 units instead of counting bytes', () => {
+    for (const name of ['星'.repeat(100), '🌟'.repeat(50)]) {
+      expect(findKeyNameProblem(` ${name} `, [], true)).toBeUndefined()
+      expect(findKeyNameProblem(name + '1', [], true)).toContain('100')
+    }
+  })
+
+  it('still rejects blank and duplicate names on both sites', () => {
+    for (const historical of [true, false]) {
+      expect(findKeyNameProblem('  ', [], historical)).toBe('请输入名称')
+      expect(findKeyNameProblem(' 编辑器 ', ['编辑器'], historical)).toBe('名称已存在')
+    }
+  })
+
+  it('allows names shared by both sites while the account rules load', () => {
+    expect(findKeyNameProblem('星'.repeat(16) + 'ab', [])).toBeUndefined()
+    expect(findKeyNameProblem('星'.repeat(17), [])).toContain('暂未读到')
+    expect(findKeyNameProblem('a'.repeat(101), [])).toContain('名称过长')
+  })
+})
 
 describe('API key quota entry', () => {
   it('uses the current ratio and checks the rounded quota before submitting', () => {

@@ -164,7 +164,7 @@ describe('mail runtime', () => {
     }
   })
 
-  it('respects task preferences for reminders and opens mail only for the original account', async () => {
+  it('keeps requested reminders independent of tasks and opens mail only for the original account', async () => {
     const factory = vi.spyOn(mail, 'createMailService')
     const open = vi.fn()
     const sendNow = (_key: string, send: () => void) => send()
@@ -173,7 +173,8 @@ describe('mail runtime', () => {
     try {
       factory.mock.calls[0][0].notifyReminder({ reminderId: 'm1', dueDate: '2027-01-02' })
       const [notice] = fixture.notifyCustomer.mock.calls[0]
-      expect(notice).toMatchObject({ kind: 'task', title: '邮件提醒', body: '有一封邮件将于 1 月 2 日到期' })
+      expect(notice).toMatchObject({ key: 'mail:m1', title: '邮件提醒', body: '有一封邮件将于 1 月 2 日到期' })
+      expect(notice.kind).toBeUndefined()
       notice.onClick?.()
       await fixture.switchTo(bob)
       notice.onClick?.()

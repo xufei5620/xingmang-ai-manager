@@ -4,7 +4,7 @@ import { definePreviewPage, type PreviewContext } from '../preview-page'
 import { monday } from '../sample-scenes'
 
 function GeneralPreview({ context }: { context: PreviewContext }) {
-  const [general, setGeneral] = useState({ launchAtLogin: true, closeBehavior: 'background' as CloseBehavior, checkEnvironmentOnStart: true, desktopNotifications: true, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true })
+  const [general, setGeneral] = useState({ launchAtLogin: true, closeBehavior: 'background' as CloseBehavior, checkEnvironmentOnStart: true, desktopNotifications: true, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyHighSpend: true, notifyInstallResults: true, notifyAnnouncements: true })
   return <GeneralPage platform={context.platform} preferences={general} onChange={(change) => setGeneral({ ...general, ...change })} />
 }
 

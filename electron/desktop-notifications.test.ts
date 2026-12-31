@@ -75,7 +75,7 @@ describe('desktop update notification content', () => {
 })
 
 describe('notifications a feature writes itself', () => {
-  it('closes account reminders on sign-out and rechecks a queued click after focus without disturbing installs or updates', async () => {
+  it.each(['task', 'mail'])('closes %s reminders on sign-out and rechecks a queued click without disturbing installs or updates', async (source) => {
     const calls: string[] = []
     const open = vi.fn()
     const mismatch = vi.fn()
@@ -84,7 +84,10 @@ describe('notifications a feature writes itself', () => {
     const { controller, notifications } = fixture({ focusMainWindow: () => { calls.push('focus') } })
     try {
       setNotificationAccount('xm:1', () => true)
-      const notice = { key: 'mail:1', kind: 'task', title: '邮件提醒', body: '明日到期', onClick: () => { calls.push('mail') } } as const
+      const notice = {
+        ...(source === 'task' ? { key: 'task:1', kind: 'task' as const, title: '任务完成' } : { key: 'mail:1', title: '邮件提醒' }),
+        body: '提醒', onClick: () => { calls.push(source) },
+      }
       expect(controller.notifyCustomer(notice)).toBe('requested')
       expect(controller.notifyCustomer({ key: 'install:1', kind: 'install', title: '安装完成', body: '已安装' })).toBe('requested')
       expect(controller.handleUpdate(update())).toBe('requested')

@@ -83,7 +83,8 @@ export function createMailRuntime(environment: MailRuntimeEnvironment, parts: Ma
       // 只有前台邮件页会显示页内提醒，正看其他页面或已最小化时仍需系统提醒。
       const notify = viewingMail ? environment.notifyWhenAway : environment.notifyCustomer
       notify({
-        key: `mail:${reminderId}`, kind: 'task', title: '邮件提醒', body: describeReminder(dueDate),
+        // 这封信是客户自己点了「提前一天提醒」的，仍受桌面通知总开关控制。
+        key: `mail:${reminderId}`, title: '邮件提醒', body: describeReminder(dueDate),
         onClick: () => { requestUiPage('mail', account.isCurrent) },
       })
     },

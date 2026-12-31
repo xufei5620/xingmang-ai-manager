@@ -88,7 +88,8 @@ describe('messages domain', () => {
       visible = false
       push([report, failure])
       push([report, failure])
-      expect(notices).toMatchObject([{ kind: 'task', title: '邮件汇报', body: '待处理，请返回星芒查看。' }])
+      expect(notices).toMatchObject([{ key: 'mail:stopped:today', topic: 'mail:waiting', title: '邮件汇报', body: '待处理，请返回星芒查看。' }])
+      expect(notices[0].kind).toBeUndefined()
       expect(JSON.stringify(notices)).not.toMatch(/私密标题|private@example.test/)
       notices[0].onClick?.()
       expect(await fixture.call('takeRequested')).toEqual({ ok: true, data: { target } })

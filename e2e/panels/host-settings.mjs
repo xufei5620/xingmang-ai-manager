@@ -66,7 +66,7 @@ function installFakeBridge() {
     problemReportingNoticeShown: setup.problemReportingNoticeShown,
     settings: {
       theme: 'system', highContrast: false, scale: '100', largeText: false, reduceMotion: false, hardwareAcceleration: true,
-      launchAtLogin: false, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: true, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true,
+      launchAtLogin: false, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: true, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyHighSpend: true, notifyInstallResults: true, notifyAnnouncements: true,
       route: 'auto', remindRestart: true, downloadSource: 'auto', claudeWritesInsideProject: false, omitAiSignature: false, autoUpdateTools: false, sendErrorReports: true, shareUsageStatistics: true, checkUpdatesOnStart: true, downloadUpdatesAutomatically: true,
       ...setup.deviceSettings,
       ...setup.privacy,
@@ -276,7 +276,15 @@ function installFakeBridge() {
             }
             return ok(setup.scopes ?? [{ scopeId: 'default', label: '全部模型' }, { scopeId: 'media', label: '图片' }])
           }),
-          create: record('createAccess', async ({ name }) => { const created = entry('9', name); setEntries([created, ...entries]); return ok({ entry: created }) }),
+          create: record('createAccess', async ({ name }) => {
+            if (setup.createFailsOnce) {
+              setup.createFailsOnce = false
+              return fail('REFUSED', '请换个名称再试')
+            }
+            const created = entry('9', name)
+            setEntries([created, ...entries])
+            return ok({ entry: created })
+          }),
           enable: record('enableAccess', async ({ entryId }) => { setEntries(entries.map((item) => item.entryId === entryId ? { ...item, status: 'enabled' } : item)); return ok({ enabled: true }) }),
           remove: record('removeAccess', async ({ entryId }) => {
             if (setup.removeFails) return fail('REFUSED', '未能保存该密钥的额度设置，暂未删除。请稍后重试。')
@@ -316,10 +324,21 @@ function installFakeBridge() {
           getSettings: async () => {
             if (setup.transfer) calls.push(['getSettings'])
             if (heldSettings) await heldSettings
+            if (setup.holdNextRouteRead) {
+              setup.holdNextRouteRead = false
+              const before = snapshot
+              calls.push(['heldRouteRead'])
+              await new Promise((resolve) => { release = resolve })
+              return ok(before)
+            }
             return read('settings', ok(snapshot))
           },
           updateSettings: record('updateSettings', async (input) => {
             await new Promise((resolve) => setTimeout(resolve, 60))
+            if (setup.failFirstRoute && input.route === 'route-1') {
+              setup.holdNextRouteRead = true
+              return fail('SAVE_FAILED', '线路没有保存成功，请重试')
+            }
             if (setup.saveFails) return fail('SAVE_FAILED', setup.saveFailureMessage ?? '设置未能保存，请稍后重试。')
             if (input.problemReportingNoticeShown === true) {
               setSnapshot({ ...snapshot, problemReportingNoticeShown: true })
@@ -335,7 +354,7 @@ function installFakeBridge() {
               partialNotifications: snapshot.partialNotifications.filter((key) => !(key in input)),
               pendingRestart: settings.hardwareAcceleration ? [] : ['hardwareAcceleration'],
             })
-            if (setup.delayReportReply && 'sendErrorReports' in input) {
+            if ((setup.delayReportReply && 'sendErrorReports' in input) || (setup.delayRouteReply && input.route === 'route-1')) {
               const saved = snapshot
               await new Promise((resolve) => { release = resolve })
               return ok(saved)
@@ -588,8 +607,10 @@ export default function register({ check, open, visit }) {
     const dialog = settings(page)
     await dialog.getByRole('switch', { name: '桌面通知' }).click()
     await dialog.getByRole('switch', { name: '任务中断' }).waitFor({ state: 'detached' })
-    await dialog.getByPlaceholder('搜索设置').fill('任务中断')
-    await dialog.getByText('没有相关设置').waitFor()
+    for (const label of ['任务中断', '花费突然变多']) {
+      await dialog.getByPlaceholder('搜索设置').fill(label)
+      await dialog.getByText('没有相关设置').waitFor()
+    }
   })
 
   check('the profile shows the account and renames it', async (page) => {
@@ -1362,8 +1383,26 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await called(page, 'updateSettings'), [[{ theme: 'system', resetTextSize: true, reduceMotion: false, highContrast: false }]])
   })
 
+  check('balance and spending alerts are independent across a master switch cycle', async (page) => {
+    await openSettings(page, {}, '通用设置')
+    const panel = settings(page)
+    const toggle = (name) => panel.getByRole('switch', { name, exact: true })
+    await toggle('余额不足').click()
+    assert.equal(await toggle('花费突然变多').getAttribute('aria-checked'), 'true')
+    await toggle('桌面通知').click()
+    assert.equal(await toggle('花费突然变多').count(), 0)
+    await toggle('桌面通知').click()
+    assert.equal(await toggle('余额不足').getAttribute('aria-checked'), 'false')
+    await toggle('花费突然变多').click()
+    await toggle('余额不足').click()
+    assert.equal(await toggle('花费突然变多').getAttribute('aria-checked'), 'false')
+    assert.deepEqual(await called(page, 'updateSettings'), [
+      [{ notifyLowBalance: false }], [{ desktopNotifications: false }], [{ desktopNotifications: true }], [{ notifyHighSpend: false }], [{ notifyLowBalance: true }],
+    ])
+  })
+
   check('mixed notification choices survive the master switch until explicitly changed', async (page) => {
-    await openSettings(page, { partialNotifications: ['notifyLowBalance', 'notifyInstallResults'] }, '通用设置')
+    await openSettings(page, { partialNotifications: ['notifyTaskAttention', 'notifyInstallResults'] }, '通用设置')
     const panel = settings(page)
     const master = panel.getByRole('switch', { name: '桌面通知' })
     const partial = panel.getByText('部分开启', { exact: true })
@@ -1374,13 +1413,13 @@ export default function register({ check, open, visit }) {
     await master.click()
     await partial.first().waitFor()
     assert.equal(await partial.count(), 2)
-    await panel.getByRole('button', { name: '余额不足全部开启' }).click()
-    await panel.getByRole('switch', { name: '余额不足', checked: true }).waitFor()
+    await panel.getByRole('button', { name: '任务完成或需要确认全部开启' }).click()
+    await panel.getByRole('switch', { name: '任务完成或需要确认', checked: true }).waitFor()
     assert.equal(await partial.count(), 1)
     await panel.getByRole('button', { name: '安装与更新结果全部关闭' }).click()
     await panel.getByRole('switch', { name: '安装与更新结果', checked: false }).waitFor()
     assert.deepEqual(await called(page, 'updateSettings'), [
-      [{ desktopNotifications: false }], [{ desktopNotifications: true }], [{ notifyLowBalance: true }], [{ notifyInstallResults: false }],
+      [{ desktopNotifications: false }], [{ desktopNotifications: true }], [{ notifyTaskAttention: true }], [{ notifyInstallResults: false }],
     ])
   })
 
@@ -1446,6 +1485,72 @@ export default function register({ check, open, visit }) {
     await page.getByText('设置未能保存，请稍后重试。').waitFor()
     assert.equal(await settings(page).getByRole('radio', { name: '自动' }).first().getAttribute('aria-checked'), 'true')
   })
+
+  for (const leave of ['closing the dialog', 'switching sections']) {
+    check(`a regular setting still reports a failed save after ${leave}`, async (page) => {
+      const message = '线路没有保存成功，请重试'
+      await openSettings(page, { held: 'updateSettings', saveFails: true, saveFailureMessage: message }, '网络设置')
+      const panel = settings(page)
+      await panel.getByRole('radio', { name: '线路 2' }).click()
+      if (leave === 'closing the dialog') {
+        await panel.getByRole('button', { name: '关闭', exact: true }).click()
+        await panel.waitFor({ state: 'detached' })
+      } else {
+        await panel.getByRole('button', { name: '外观设置', exact: true }).click()
+        await panel.getByRole('switch', { name: '大字模式' }).waitFor()
+      }
+      await page.evaluate(() => window.fakeHost.release())
+      await page.getByRole('status').getByText(message, { exact: true }).waitFor()
+      assert.deepEqual(await called(page, 'updateSettings'), [[{ route: 'route-2' }]])
+      if (leave === 'closing the dialog') assert.equal(await panel.count(), 0)
+      else assert.equal(await panel.getByRole('switch', { name: '大字模式' }).count(), 1)
+    })
+  }
+
+  check('a regular setting drops a failed choice after the same account renews its session', async (page) => {
+    await openSettings(page, { held: 'updateSettings', saveFails: true }, '网络设置')
+    const panel = settings(page)
+    await panel.getByRole('radio', { name: '线路 2' }).click()
+    await page.evaluate(async () => {
+      const { data } = await window.xingmangUi.account.getSession()
+      window.fakeHost.emit('account', { type: 'session-changed', sessionRevision: 2, session: { ...data, sessionRevision: 2 } })
+    })
+    await settle(page)
+    await page.evaluate(() => window.fakeHost.release())
+    await page.getByRole('status').getByText('设置未能保存，请稍后重试。').waitFor()
+    assert.equal(await panel.getByRole('radio', { name: '自动' }).first().getAttribute('aria-checked'), 'true')
+  })
+
+  check('a regular setting warns and rolls back before the failed save can be rechecked', async (page) => {
+    await openSettings(page, { failFirstRoute: true }, '网络设置')
+    const panel = settings(page)
+    await panel.getByRole('radio', { name: '线路 1' }).click()
+    await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'heldRouteRead'))
+    await settle(page)
+    assert.deepEqual(await page.locator('.xm-toast').allTextContents(), ['线路没有保存成功，请重试'])
+    assert.equal(await panel.getByRole('radio', { name: '自动' }).first().getAttribute('aria-checked'), 'true')
+    await page.evaluate(() => window.fakeHost.release())
+  })
+
+  for (const late of ['failure recheck', 'successful reply']) {
+    check(`a regular setting keeps a newer choice after a late ${late}`, async (page) => {
+      const failed = late === 'failure recheck'
+      await openSettings(page, failed ? { failFirstRoute: true } : { delayRouteReply: true }, '网络设置')
+      const panel = settings(page)
+      await panel.getByRole('radio', { name: '线路 1' }).click()
+      if (failed) await page.waitForFunction(() => window.fakeHost.calls.some(([name]) => name === 'heldRouteRead'))
+      else await page.waitForFunction(() => window.fakeHost.settings().route === 'route-1')
+      const second = panel.getByRole('radio', { name: '线路 2' })
+      await second.click()
+      await page.waitForFunction(() => window.fakeHost.settings().route === 'route-2')
+      await settle(page)
+      const before = await second.getAttribute('aria-checked')
+      await page.evaluate(() => window.fakeHost.release())
+      await settle(page)
+      assert.deepEqual([before, await second.getAttribute('aria-checked')], ['true', 'true'])
+      assert.deepEqual(await called(page, 'updateSettings'), [[{ route: 'route-1' }], [{ route: 'route-2' }]])
+    })
+  }
 
   check('settings this computer cannot change are not shown', async (page) => {
     await openSettings(page, { unavailable: ['launchAtLogin'] }, '通用设置')
@@ -1625,6 +1730,87 @@ export default function register({ check, open, visit }) {
     await dialog.getByText('暂无可用模型').waitFor()
     assert.equal(await dialog.getByRole('button', { name: '重新读取' }).count(), 0)
     assert.equal(await dialog.getByRole('button', { name: '创建' }).isDisabled(), true)
+  })
+
+  for (const historical of [false, true]) {
+    check(`a new API key name is checked without truncation on the ${historical ? 'historical' : 'current'} site`, async (page) => {
+      await openSettings(page, { quotaRules: { historical, unit: historical ? 1 : 500000 } }, 'API Key')
+      await settings(page).getByText('尾号 7f21，已使用 $3.20').waitFor()
+      await settings(page).getByRole('button', { name: '新建' }).click()
+      const dialog = page.getByRole('dialog', { name: '新建 API Key' })
+      const input = dialog.getByRole('textbox', { name: '名称' })
+      const limit = historical ? 'W'.repeat(98) + '🌟' : 'W'.repeat(43) + '星🌟'
+      await dialog.getByRole('radio', { name: '全部模型' }).waitFor()
+      await input.fill(limit + '1')
+      assert.equal(await input.inputValue(), limit + '1')
+      assert.equal(await dialog.getByRole('button', { name: '创建' }).isDisabled(), true)
+      await input.press('Enter')
+      assert.deepEqual(await called(page, 'createAccess'), [])
+      assert.match(await dialog.getByRole('alert').innerText(), historical ? /100/ : /中文最多 16 个字/)
+      await input.fill(` ${limit} `)
+      await dialog.getByRole('button', { name: '创建' }).click()
+      await dialog.getByText(`${limit} 已创建`).waitFor()
+      assert.equal(await dialog.locator('.settings-sub-body').evaluate((body) => body.scrollWidth <= body.clientWidth), true)
+      assert.deepEqual(await called(page, 'createAccess'), [[{ name: limit, scopeId: 'default', validDays: null }]])
+    })
+  }
+
+  check('a new API key name is rechecked in place when historical limits arrive late', async (page) => {
+    await openSettings(page, { held: 'listAccess', quotaRules: { historical: true, unit: 1 } }, 'API Key')
+    await settings(page).getByRole('button', { name: '新建' }).click()
+    const dialog = page.getByRole('dialog', { name: '新建 API Key' })
+    const input = dialog.getByRole('textbox', { name: '名称' })
+    const name = '星'.repeat(20)
+    await dialog.getByRole('radio', { name: '图片' }).click()
+    await input.fill(name)
+    await input.press('Enter')
+    assert.deepEqual(await called(page, 'createAccess'), [])
+    assert.doesNotMatch(await dialog.getByRole('alert').innerText(), /名称过长/)
+    assert.match(await dialog.getByRole('alert').innerText(), /暂未读到名称长度限制/)
+    assert.equal(await dialog.getByRole('button', { name: '创建' }).isDisabled(), true)
+    await page.evaluate(() => window.fakeHost.release())
+    await page.locator('.settings-key-group').first().waitFor({ state: 'attached' })
+    assert.equal(await input.inputValue(), name)
+    assert.equal(await dialog.getByRole('alert').innerText(), '')
+    await input.press('Enter')
+    await dialog.getByText(`${name} 已创建`).waitFor()
+    assert.deepEqual(await called(page, 'createAccess'), [[{ name, scopeId: 'media', validDays: null }]])
+  })
+
+  check('a pending API key creation cannot be dismissed or changed and a refusal allows correction', async (page) => {
+    await openSettings(page, { held: 'createAccess', createFailsOnce: true }, 'API Key')
+    await settings(page).getByRole('button', { name: '新建' }).click()
+    const dialog = page.getByRole('dialog', { name: '新建 API Key' })
+    const input = dialog.getByRole('textbox', { name: '名称' })
+    const cancel = dialog.getByRole('button', { name: '取消' })
+    await input.fill('翻译')
+    await dialog.getByRole('radio', { name: '图片' }).click()
+    await dialog.getByRole('button', { name: '创建' }).click()
+    assert.equal(await cancel.isDisabled(), true)
+    assert.equal(await dialog.getByRole('button', { name: '关闭' }).count(), 0)
+    assert.equal(await dialog.getByRole('button', { name: '正在创建' }).isDisabled(), true)
+    assert.equal(await input.isEditable(), false)
+    assert.equal(await dialog.getByRole('radio', { name: '全部模型' }).isDisabled(), true)
+    assert.equal(await dialog.getByRole('radio', { name: '90 天' }).isDisabled(), true)
+    await page.keyboard.press('Escape')
+    await page.mouse.click(40, 120)
+    await page.keyboard.press('Enter')
+    assert.equal(await dialog.isVisible(), true)
+    assert.deepEqual(await called(page, 'createAccess'), [[{ name: '翻译', scopeId: 'media', validDays: null }]])
+    await page.evaluate(() => window.fakeHost.release())
+    await dialog.getByText('请换个名称再试').waitFor()
+    assert.equal(await cancel.isEnabled(), true)
+    assert.equal(await input.inputValue(), '翻译')
+    assert.equal(await dialog.getByRole('radio', { name: '图片' }).isChecked(), true)
+    await input.fill('翻译软件')
+    await dialog.getByRole('radio', { name: '90 天' }).click()
+    await dialog.getByRole('button', { name: '创建' }).click()
+    await page.evaluate(() => window.fakeHost.release())
+    await dialog.getByText('翻译软件 已创建').waitFor()
+    assert.deepEqual(await called(page, 'createAccess'), [
+      [{ name: '翻译', scopeId: 'media', validDays: null }],
+      [{ name: '翻译软件', scopeId: 'media', validDays: 90 }],
+    ])
   })
 
   check('an API key is created, copied and tested without ever being shown', async (page) => {

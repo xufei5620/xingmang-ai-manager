@@ -26,7 +26,8 @@ type NotificationSetting = Extract<UiSettingKey, `notify${string}`>
 const notificationKinds: Readonly<Record<NotificationSetting, readonly PlatformNotificationKind[]>> = {
   notifyTaskAttention: ['task', 'cliTurn'],
   notifyTaskInterrupted: ['cliTrouble'],
-  notifyLowBalance: ['balance', 'spend'],
+  notifyLowBalance: ['balance'],
+  notifyHighSpend: ['spend'],
   notifyInstallResults: ['install', 'cliUpdate'],
   notifyAnnouncements: ['announcement'],
 }
@@ -43,6 +44,7 @@ const settingNames: Readonly<Record<UiSettingKey, string>> = {
   notifyTaskAttention: '任务完成或需要确认',
   notifyTaskInterrupted: '任务中断',
   notifyLowBalance: '余额不足',
+  notifyHighSpend: '花费突然变多',
   notifyInstallResults: '安装与更新结果',
   notifyAnnouncements: '公告与活动',
   theme: '主题',
@@ -113,6 +115,7 @@ export function buildUiSettings(stored: AppSettings, platform: PlatformSystemSta
     notifyTaskAttention: readNotification(notifications, 'notifyTaskAttention'),
     notifyTaskInterrupted: readNotification(notifications, 'notifyTaskInterrupted'),
     notifyLowBalance: readNotification(notifications, 'notifyLowBalance'),
+    notifyHighSpend: readNotification(notifications, 'notifyHighSpend'),
     notifyInstallResults: readNotification(notifications, 'notifyInstallResults'),
     notifyAnnouncements: readNotification(notifications, 'notifyAnnouncements'),
     route: routeByEndpoint[stored.relayEndpointIds?.[site] ?? 'auto'],
@@ -170,6 +173,14 @@ export function createSettingsRuntime(
   const hardwareAccelerationAtStart = systemService.readStoredConfig().hardwareAcceleration !== false
   const listeners = new Set<(event: UiSettingsChangedEvent) => void>()
   let unsubscribePlatform: (() => void) | null = null
+
+  // 恢复默认会先后写两份设置。后点的主题不能抢在第一份写完之前改第二份。
+  let pendingUpdates = Promise.resolve()
+  function inOrder<T>(operation: () => Promise<T>): Promise<T> {
+    const result = pendingUpdates.then(operation)
+    pendingUpdates = result.then(() => undefined, () => undefined)
+    return result
+  }
 
   // 系统设置那一份等主窗口建出来才有，所以第一次用到时再订阅。
   function readPlatform(): PlatformBackedService | null {
@@ -283,8 +294,9 @@ export function createSettingsRuntime(
 
   /** 一次改好几项时，前几项可能已经存下了，只说没存上的那几项。 */
   function describeUnsaved(input: UiUpdateSettingsInput): string {
-    const { settings } = buildSnapshot()
-    const missed = settingKeys.filter((key) => input[key] !== undefined && settings[key] !== input[key])
+    const { settings, partialNotifications } = buildSnapshot()
+    const missed = settingKeys.filter((key) => input[key] !== undefined
+      && (settings[key] !== input[key] || partialNotifications?.some((partial) => partial === key)))
     return missed.length > 0 ? `${nameSettings(missed)}没有保存成功，请重试` : '设置保存失败，请重试'
   }
 
@@ -304,7 +316,7 @@ export function createSettingsRuntime(
   return {
     service: {
       getSettings: async () => ({ ok: true, data: buildSnapshot() }),
-      updateSettings: (input) => settle(async () => {
+      updateSettings: (input) => inOrder(() => settle(async () => {
         if (input.problemReportingNoticeShown === true) {
           // 和旧告知一样，只记这台电脑说过了，不触发改主题、检查更新等设置联动。
           await systemService.updateStoredConfig({ version: 2, problemReportingNoticeShown: true })
@@ -324,7 +336,7 @@ export function createSettingsRuntime(
           }
         }
         return snapshot
-      }, () => describeUnsaved(input)),
+      }, () => describeUnsaved(input))),
       saveInstructions: ({ text }) => settle(async () => {
         if (!systemService.saveStandingInstructions) throw new SettingsError('SAVE_FAILED', '自定义指令暂不可用')
         const { tools } = await systemService.saveStandingInstructions(text)

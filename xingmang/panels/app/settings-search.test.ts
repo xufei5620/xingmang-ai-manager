@@ -8,6 +8,7 @@ describe('shortcut searches in settings and global search', () => {
   it.each([
     ['只在项目文件夹内写入', 'conversation', 'claudeWritesInsideProject'],
     ['启动时检查新版本', 'updates', 'checkUpdatesOnStart'],
+    ['花费突然变多', 'general', 'notifyHighSpend'],
   ])('finds %s in both searches and respects unavailable preferences', (label, section, key) => {
     expect(matchSettingTargets(allFeatures, label, new Set())[0]).toMatchObject({ label, section })
     expect(matchSearchEntries(pageSearchEntries, allFeatures, label)[0]?.setting).toMatchObject({ label, section })

@@ -5,7 +5,8 @@ import type { MessageSource, MessageTarget } from '../ui-bridge/core/messages-co
 import type { SourceMessage } from './types'
 
 export interface DesktopNotice extends Pick<CustomerNotification, 'key' | 'topic' | 'title' | 'body'> {
-  readonly kind: 'task' | 'cliTrouble'
+  /** 邮件和换线有自己的提醒条件，仍受桌面通知总开关控制。 */
+  readonly kind?: 'task' | 'cliTrouble'
   readonly target: MessageTarget
 }
 
@@ -38,7 +39,9 @@ function topicOf(source: MessageSource, { key, target }: SourceMessage): string 
   }
 }
 
-function describeArrivals(messages: readonly SourceMessage[]): Pick<DesktopNotice, 'kind' | 'body'> {
+function describeArrivals(source: MessageSource, messages: readonly SourceMessage[]): Pick<DesktopNotice, 'kind' | 'body'> {
+  if (source === 'settings') return { body: messages.at(-1)!.detail }
+  if (source === 'mail') return { body: '待处理，请返回星芒查看。' }
   if (messages.some(({ category }) => category === 'waiting')) return { kind: 'task', body: '待处理，请返回星芒查看。' }
   if (messages.some(({ partial }) => partial)) return { kind: 'task', body: '部分未完成，请返回星芒查看原因。' }
   if (messages.some(({ interrupted }) => interrupted)) return { kind: 'cliTrouble', body: '未完成，请返回星芒查看原因。' }
@@ -78,8 +81,7 @@ export function buildArrivalNotices(source: MessageSource, messages: readonly So
       key: `${source}:${last.key}`,
       topic,
       title,
-      ...describeArrivals(together),
-      ...(source === 'settings' ? { body: last.detail } : {}),
+      ...describeArrivals(source, together),
       target: last.target,
       keys: together.map(({ key }) => key),
     }]

@@ -95,7 +95,8 @@ const items: Record<SettingsSectionId, readonly Setting[]> = {
     row('关闭窗口时', '每次询问 最小化到托盘 收到菜单栏 退出程序 关窗口 关闭行为'),
     row('启动时检查运行环境'), row('通知'), row('桌面通知'),
     row('任务完成或需要确认', undefined, 'notifyTaskAttention'), row('任务中断', undefined, 'notifyTaskInterrupted'),
-    row('余额不足', undefined, 'notifyLowBalance'), row('安装与更新结果', undefined, 'notifyInstallResults'),
+    row('余额不足', undefined, 'notifyLowBalance'), row('花费突然变多', '消费异常 用量异常', 'notifyHighSpend'),
+    row('安装与更新结果', undefined, 'notifyInstallResults'),
     row('公告与活动', undefined, 'notifyAnnouncements'),
   ],
   appearance: [

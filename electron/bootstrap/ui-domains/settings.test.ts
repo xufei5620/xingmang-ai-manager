@@ -105,6 +105,44 @@ function createFixture(options: {
 }
 
 describe('settings domain', () => {
+  it('keeps theme and contrast choices made immediately after a two-store reset', async () => {
+    const f = createFixture({ stored: { uiScale: '125', reducedMotion: true } })
+    const reset = f.service.updateSettings({ theme: 'system', resetTextSize: true, reduceMotion: false, highContrast: false })
+    const dark = f.service.updateSettings({ theme: 'dark' })
+    const contrast = f.service.updateSettings({ highContrast: true })
+    const finished = await Promise.all([reset, dark, contrast])
+    expect(finished.map((result) => result.ok)).toEqual([true, true, true])
+    expect(f.platform.setThemePreference.mock.calls).toEqual([['system'], ['dark']])
+    expect(f.platform.setHighContrast.mock.calls).toEqual([[false], [true]])
+    const settings = expect.objectContaining({ theme: 'dark', highContrast: true, reduceMotion: false })
+    await expect(f.service.getSettings()).resolves.toMatchObject({ data: { settings } })
+    expect(f.events).toHaveBeenLastCalledWith({ type: 'settings-changed', snapshot: expect.objectContaining({ settings }) })
+  })
+
+  it('allows the next choice through even after an earlier write fails', async () => {
+    const f = createFixture()
+    f.updateStoredConfig.mockRejectedValueOnce(new Error('disk'))
+    const failed = f.service.updateSettings({ resetTextSize: true, theme: 'system' })
+    const next = f.service.updateSettings({ theme: 'light' })
+    await expect(failed).resolves.toMatchObject({ ok: false, error: { code: 'SAVE_FAILED' } })
+    await expect(next).resolves.toMatchObject({ ok: true, data: { settings: { theme: 'light' } } })
+    expect(f.platform.setThemePreference).toHaveBeenCalledExactlyOnceWith('light')
+  })
+
+  it('never changes spending alerts when silencing low balance, or the reverse', async () => {
+    const f = createFixture()
+    await f.platform.setNotificationPreference('spend', true)
+    f.platform.setNotificationPreference.mockClear()
+    const quiet = await f.service.updateSettings({ notifyLowBalance: false })
+    expect(f.platform.getState().preferences.notifications).toMatchObject({ balance: false, spend: true })
+    expect(quiet).toMatchObject({ ok: true, data: { settings: { notifyLowBalance: false, notifyHighSpend: true }, partialNotifications: [] } })
+    await f.service.updateSettings(settingsDomain.methods.updateSettings.input({ notifyHighSpend: false }))
+    await f.service.updateSettings({ notifyLowBalance: true })
+    expect(f.platform.getState().preferences.notifications).toMatchObject({ balance: true, spend: false })
+    expect(f.platform.setNotificationPreference.mock.calls).toEqual([['balance', false], ['spend', false], ['balance', true]])
+    expect(() => settingsDomain.methods.updateSettings.input({ notifyHighSpend: 'false' })).toThrow()
+  })
+
   it.each([true, false])('resets the text size to the system default (%s) without touching acceleration', async (largeTextByDefault) => {
     const f = createFixture({ largeTextByDefault, stored: { hardwareAcceleration: false, uiScale: '125', largeText: !largeTextByDefault } })
     const input = { resetTextSize: true, reduceMotion: false } as const
@@ -120,8 +158,8 @@ describe('settings domain', () => {
     const f = createFixture()
     for (const kind of ['cliTurn', 'balance', 'cliUpdate', 'cliTrouble']) await f.platform.setNotificationPreference(kind, false)
     f.platform.setNotificationPreference.mockClear()
-    const partialNotifications = ['notifyTaskAttention', 'notifyLowBalance', 'notifyInstallResults']
-    await expect(f.service.getSettings()).resolves.toMatchObject({ data: { partialNotifications } })
+    const partialNotifications = ['notifyTaskAttention', 'notifyInstallResults']
+    await expect(f.service.getSettings()).resolves.toMatchObject({ data: { partialNotifications, settings: { notifyLowBalance: false, notifyHighSpend: true } } })
     for (const input of [{ desktopNotifications: false }, { desktopNotifications: true }, { reduceMotion: true }]) {
       await expect(f.service.updateSettings(input)).resolves.toMatchObject({ ok: true, data: { partialNotifications } })
     }
@@ -129,7 +167,7 @@ describe('settings domain', () => {
     await expect(f.service.updateSettings({ notifyLowBalance: true })).resolves.toMatchObject({
       data: { settings: { notifyLowBalance: true }, partialNotifications: ['notifyTaskAttention', 'notifyInstallResults'] },
     })
-    expect(f.platform.setNotificationPreference.mock.calls).toEqual([['balance', true], ['spend', true]])
+    expect(f.platform.setNotificationPreference.mock.calls).toEqual([['balance', true]])
     await expect(f.service.updateSettings({ notifyTaskAttention: false })).resolves.toMatchObject({
       data: { settings: { notifyTaskAttention: false }, partialNotifications: ['notifyInstallResults'] },
     })
@@ -377,6 +415,17 @@ describe('settings domain', () => {
     await expect(f.service.updateSettings({ notifyTaskAttention: false })).resolves.toMatchObject({ ok: true, data: { settings: { notifyTaskAttention: false, notifyTaskInterrupted: true } } })
     expect(f.platform.setNotificationPreference.mock.calls).toEqual([['task', false], ['cliTurn', false]])
     expect(f.updateStoredConfig).not.toHaveBeenCalled()
+  })
+
+  it('names the group if turning off the second notification fails', async () => {
+    const f = createFixture()
+    const save = f.platform.setNotificationPreference.getMockImplementation()!
+    f.platform.setNotificationPreference.mockImplementation((kind, enabled) =>
+      kind === 'cliTurn' ? Promise.reject(new Error('disk')) : save(kind, enabled))
+    await expect(f.service.updateSettings({ notifyTaskAttention: false })).resolves.toMatchObject({
+      ok: false, error: { customerMessage: '“任务完成或需要确认”没有保存成功，请重试' },
+    })
+    await expect(f.service.getSettings()).resolves.toMatchObject({ data: { partialNotifications: ['notifyTaskAttention'] } })
   })
 
   it('reports what was really saved when one part fails, without the raw reason', async () => {

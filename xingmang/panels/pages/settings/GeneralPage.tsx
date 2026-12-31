@@ -12,6 +12,7 @@ export interface GeneralPreferences {
   notifyTaskAttention: boolean
   notifyTaskInterrupted: boolean
   notifyLowBalance: boolean
+  notifyHighSpend: boolean
   notifyInstallResults: boolean
   notifyAnnouncements: boolean
 }
@@ -33,6 +34,7 @@ const notificationRows: ReadonlyArray<{ key: NotificationKey; label: string }> =
   { key: 'notifyTaskAttention', label: '任务完成或需要确认' },
   { key: 'notifyTaskInterrupted', label: '任务中断' },
   { key: 'notifyLowBalance', label: '余额不足' },
+  { key: 'notifyHighSpend', label: '花费突然变多' },
   { key: 'notifyInstallResults', label: '安装与更新结果' },
   { key: 'notifyAnnouncements', label: '公告与活动' },
 ]
@@ -60,7 +62,7 @@ export function GeneralPage({ platform, preferences, unavailable = [], partialNo
       </SettingsCard>
       <SettingsHeading>通知</SettingsHeading>
       <SettingsCard>
-        <SettingsRow title="桌面通知" description="星芒的新版本提醒跟随此开关"><Switch label="桌面通知" checked={preferences.desktopNotifications} onChange={(desktopNotifications) => onChange({ desktopNotifications })} /></SettingsRow>
+        <SettingsRow title="桌面通知" description="新版本、邮件和换线重启提醒也受此开关控制"><Switch label="桌面通知" checked={preferences.desktopNotifications} onChange={(desktopNotifications) => onChange({ desktopNotifications })} /></SettingsRow>
         {preferences.desktopNotifications && notificationRows.filter(({ key }) => !unavailable.includes(key)).map(({ key, label }) => {
           const partial = partialNotifications.includes(key)
           return (

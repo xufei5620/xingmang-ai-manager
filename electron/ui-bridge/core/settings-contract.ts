@@ -24,6 +24,7 @@ export interface UiSettings {
   readonly notifyTaskAttention: boolean
   readonly notifyTaskInterrupted: boolean
   readonly notifyLowBalance: boolean
+  readonly notifyHighSpend: boolean
   readonly notifyInstallResults: boolean
   readonly notifyAnnouncements: boolean
 

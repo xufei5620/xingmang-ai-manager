@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { UiResult } from '../../../../core/common'
 import type { UiSettings, UiSettingsSnapshot, UiUpdateSettingsInput } from '../../../../core/settings-contract'
 import { readResult } from '../../../pages/shared/read-result'
 import type { ToastMessage } from '../../../ui/Toast'
 import type { UiDomainApis } from '../../bridge'
-import { createLatestRequest } from '../../latest-request'
+import { useLatestRequest } from '../../latest-request'
 import { createObservable, type Observable } from '../../observable'
 import { settle, type Loaded } from '../use-loaded'
 import type {} from './domains'
@@ -51,28 +50,31 @@ export function useSettings(service: UiDomainApis['settings'] | null, showToast:
   const [savingPrivacy, setSavingPrivacy] = useState<readonly PrivacyKey[]>(() => writes?.getState() ?? [])
   const [pending, setPending] = useState<ReadonlyArray<PendingChange>>([])
   const [attempt, setAttempt] = useState(0)
-  const generation = useRef(0)
+  const lifetime = useLatestRequest()
+  const latest = useLatestRequest()
   const lastChange = useRef(0)
 
+  const adopt = useCallback((snapshot: UiSettingsSnapshot) => {
+    latest.invalidate()
+    setStored({ status: 'ready', value: snapshot })
+    if (writes) setSavingPrivacy(writes.getState())
+  }, [latest, writes])
+
   useEffect(() => {
-    const mine = generation.current += 1
     if (!service || !writes) return undefined
-    const latest = createLatestRequest()
-    const apply = (data: Loaded<UiSettingsSnapshot>) => {
-      setStored(data)
-      setSavingPrivacy(writes.getState())
-    }
+    const active = lifetime.begin()
+    // 同一账号续期时设置页仍在，旧接口的回执不会再改这页。别让临时选择一直盖住新接口读到的值。
+    setPending((entries) => entries.length ? [] : entries)
     const read = () => {
       const current = latest.begin()
       void readResult<UiSettingsSnapshot>(() => service.getSettings()).then((result) => {
         if (!current()) return
-        apply(result.ok ? { status: 'ready', value: result.data } : { status: 'failed', message: result.error.customerMessage })
+        if (result.ok) adopt(result.data)
+        else setStored({ status: 'failed', message: result.error.customerMessage })
       })
     }
     const unsubscribe = service.subscribe(({ snapshot }) => {
-      if (mine !== generation.current) return
-      latest.invalidate()
-      apply({ status: 'ready', value: snapshot })
+      if (active()) adopt(snapshot)
     })
     let previous = writes.getState()
     const unsubscribeWrites = writes.subscribe(() => {
@@ -84,18 +86,17 @@ export function useSettings(service: UiDomainApis['settings'] | null, showToast:
     })
     read()
     return () => {
-      generation.current += 1
+      lifetime.invalidate()
       latest.invalidate()
       unsubscribeWrites()
       unsubscribe()
     }
-  }, [service, writes, attempt])
+  }, [service, writes, attempt, lifetime, latest, adopt])
 
   const retry = useCallback(() => {
     setStored({ status: 'loading' })
     setAttempt((current) => current + 1)
   }, [])
-  const adopt = useCallback((snapshot: UiSettingsSnapshot) => setStored({ status: 'ready', value: snapshot }), [])
   const change = useCallback((input: UiUpdateSettingsInput) => {
     if (!service || !writes) return
     const privacy = input.sendErrorReports !== undefined ? 'sendErrorReports' : input.shareUsageStatistics !== undefined ? 'shareUsageStatistics' : null
@@ -107,24 +108,33 @@ export function useSettings(service: UiDomainApis['settings'] | null, showToast:
         if (!result.ok) {
           const { customerMessage } = result.error
           const label = privacyLabels[privacy]
-          showToast({ text: customerMessage.includes(label) ? customerMessage : `“${label}”未能保存，请在「设置 › 数据隐私」中重试。` })
+          showToast({ text: customerMessage.includes(label) ? customerMessage : `“${label}”未能保存，请在「设置 › 数据隐私」中重试。`, important: true })
         }
         writes.setState((current) => current.filter((key) => key !== privacy))
       })
       return
     }
-    const mine = generation.current
+    const active = lifetime.capture()
+    const current = latest.begin()
     const id = lastChange.current += 1
     setPending((current) => [...current, { id, input }])
     void settle<UiSettingsSnapshot, string>(() => service.updateSettings(input)).then(async (result) => {
-      // 有一项没存成时，别的几项可能已经存下了，重新读一遍才知道现在是什么样。
-      const fresh: UiResult<UiSettingsSnapshot, string> = result.ok ? result : await readResult<UiSettingsSnapshot>(() => service.getSettings())
-      setPending((current) => current.filter((entry) => entry.id !== id))
-      if (mine !== generation.current) return
-      if (fresh.ok) setStored({ status: 'ready', value: fresh.data })
-      if (!result.ok) showToast({ text: result.error.customerMessage })
+      // 外壳会核对登录归属。关窗、切页或重读卡住都不能吞掉本次失败。
+      if (!result.ok) showToast({ text: result.error.customerMessage, important: true })
+      if (!active()) return
+      // 主进程按提交顺序保存，较新的结果已经包含前几次的实际值。旧回执晚到时不能再套上旧选择。
+      setPending((entries) => entries.filter((entry) => entry.id > id))
+      if (result.ok) {
+        if (current()) adopt(result.data)
+        return
+      }
+      // 一次写几项可能只存成一部分。只核对最后一次，后来的改动、通知或离开页面会让这次重读作废。
+      if (id !== lastChange.current) return
+      const stillLatest = latest.begin()
+      const fresh = await readResult<UiSettingsSnapshot>(() => service.getSettings())
+      if (stillLatest() && fresh.ok) adopt(fresh.data)
     })
-  }, [service, writes, showToast])
+  }, [service, writes, showToast, lifetime, latest, adopt])
 
   const data: Loaded<UiSettingsSnapshot> = stored.status === 'ready' && pending.length > 0
     ? { status: 'ready', value: { ...stored.value, settings: applyPendingChanges(stored.value.settings, pending) } }

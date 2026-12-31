@@ -54,7 +54,7 @@ export function useDisplayPreferences(service: UiDomainApis['settings'] | null, 
       if (!current) return
       applyDisplayPreferences(document.documentElement, snapshot.settings)
       const hidden = [...snapshot.unavailable]
-      if (!snapshot.settings.desktopNotifications) hidden.push('notifyTaskAttention', 'notifyTaskInterrupted', 'notifyLowBalance', 'notifyInstallResults', 'notifyAnnouncements')
+      if (!snapshot.settings.desktopNotifications) hidden.push('notifyTaskAttention', 'notifyTaskInterrupted', 'notifyLowBalance', 'notifyHighSpend', 'notifyInstallResults', 'notifyAnnouncements')
       setHiddenPreferences(hidden)
       const enabled = snapshot.settings.sendErrorReports && snapshot.settings.shareUsageStatistics
         && !snapshot.unavailable.includes('shareUsageStatistics') && !snapshot.unavailable.includes('sendErrorReports')

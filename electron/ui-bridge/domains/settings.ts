@@ -28,6 +28,7 @@ const settingReaders: SettingReaders = {
   notifyTaskAttention: readSwitch,
   notifyTaskInterrupted: readSwitch,
   notifyLowBalance: readSwitch,
+  notifyHighSpend: readSwitch,
   notifyInstallResults: readSwitch,
   notifyAnnouncements: readSwitch,
   route: readOneOf('auto', 'route-1', 'route-2'),

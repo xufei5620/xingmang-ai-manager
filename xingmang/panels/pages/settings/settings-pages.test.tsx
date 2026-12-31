@@ -188,15 +188,24 @@ function drawControl(state: DesktopControlState): string {
   return renderToStaticMarkup(<DesktopControlPage state={state} dark={false} provider="deepseek" allowedApps={[]} addableApps={[]} pauseOnInput onEnable={doNothing} onDisable={doNothing} onCancelDownload={doNothing} onRestartNormally={doNothing} onOpenPermission={doNothing} onAppPermissionChange={doNothing} onAddApp={doNothing} onRemoveApp={doNothing} onPauseOnInputChange={doNothing} />)
 }
 
-const preferences = { launchAtLogin: true, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: false, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyInstallResults: true, notifyAnnouncements: true } as const
+const preferences = { launchAtLogin: true, closeBehavior: 'ask', checkEnvironmentOnStart: true, desktopNotifications: false, notifyTaskAttention: true, notifyTaskInterrupted: true, notifyLowBalance: true, notifyHighSpend: true, notifyInstallResults: true, notifyAnnouncements: true } as const
+
+it('offers separate balance and spending switches only while desktop notifications are on', () => {
+  const draw = (desktopNotifications: boolean) => renderToStaticMarkup(<GeneralPage platform="windows" preferences={{ ...preferences, desktopNotifications, notifyLowBalance: false }} onChange={doNothing} />)
+  expect(draw(false)).not.toContain('花费突然变多')
+  const shown = draw(true)
+  expect(shown).toContain('aria-label="余额不足"')
+  expect(shown).toContain('aria-label="花费突然变多"')
+})
 
 it('distinguishes partially enabled notification groups from disabled switches', () => {
-  const html = renderToStaticMarkup(<GeneralPage platform="windows" preferences={{ ...preferences, desktopNotifications: true, notifyLowBalance: false }}
-    partialNotifications={['notifyLowBalance']} onChange={doNothing} />)
+  const html = renderToStaticMarkup(<GeneralPage platform="windows" preferences={{ ...preferences, desktopNotifications: true, notifyTaskAttention: false }}
+    partialNotifications={['notifyTaskAttention']} onChange={doNothing} />)
   expect(html).toContain('部分开启')
   expect(html).toContain('全部开启')
   expect(html).toContain('全部关闭')
-  expect(html).not.toContain('aria-label="余额不足"')
+  expect(html).not.toContain('aria-label="任务完成或需要确认"')
+  expect(html).toContain('aria-label="余额不足"')
   expect(html).toContain('aria-label="任务中断"')
 })
 

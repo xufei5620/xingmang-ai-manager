@@ -70,8 +70,8 @@ export function AccessKeyDialog({ accessKey, justCreated, onReveal, onCopySecret
       footer={<><Button onClick={() => void submit(test)}>测试连接</Button><span className="xm-spacer settings-key-tested" role="status">{tested}</span><Button variant="primary" onClick={onClose}>完成</Button></>}
     >
       {justCreated
-        ? <div className="settings-key-created"><Icon name="circle-check" size={26} /><h2>{accessKey.name} 已创建</h2></div>
-        : <h2 className="settings-key-name">{accessKey.name}</h2>}
+        ? <div className="settings-key-created"><Icon name="circle-check" size={26} /><h2 style={{ overflowWrap: 'anywhere' }}>{accessKey.name} 已创建</h2></div>
+        : <h2 className="settings-key-name" style={{ overflowWrap: 'anywhere' }}>{accessKey.name}</h2>}
       <SettingsHeading>接入信息</SettingsHeading>
       <div className="settings-card">
         <SettingsRow title="API Key">
@@ -264,6 +264,7 @@ function ModelScopes({ scopes, value, onChange }: { scopes: ReadonlyArray<KeyMod
 
 interface NewKeyDialogProps extends AccessKeyHandlers {
   takenNames: ReadonlyArray<string>
+  historical?: boolean
   /** 还在读是 null。 */
   modelScopes: ReadonlyArray<KeyModelScope> | null
   scopeFailure?: string
@@ -273,13 +274,20 @@ interface NewKeyDialogProps extends AccessKeyHandlers {
   onClose(): void
 }
 
-export function findKeyNameProblem(name: string, takenNames: ReadonlyArray<string>): string | undefined {
+export function findKeyNameProblem(name: string, takenNames: ReadonlyArray<string>, historical?: boolean): string | undefined {
   const wanted = name.trim()
   if (!wanted) return '请输入名称'
+  // 主站按 UTF-8 字节计，历史站和接入桥按字符串长度计。不能用 maxLength，粘贴时会截成另一个名字。
+  if (historical !== false && wanted.length > 100) return '名称过长，最多 100 个字符，部分表情占 2 个字符。'
+  if (!historical && (wanted.length > 50 || new TextEncoder().encode(wanted).length > 50)) {
+    // 新建可以先于列表打开。两站都能接受的短名照常用，较长的等读到账号规则后再判断。
+    if (historical === undefined) return '暂未读到名称长度限制，请等列表加载后再试。'
+    return '名称过长，中文最多 16 个字，英文和数字最多 50 个。'
+  }
   return takenNames.includes(wanted) ? '名称已存在' : undefined
 }
 
-export function NewKeyDialog({ takenNames, modelScopes, scopeFailure, onReloadScopes, onCreate, onClose, ...handlers }: NewKeyDialogProps) {
+export function NewKeyDialog({ takenNames, historical, modelScopes, scopeFailure, onReloadScopes, onCreate, onClose, ...handlers }: NewKeyDialogProps) {
   const [name, setName] = useState('')
   const [chosenModels, setModels] = useState<string>()
   const [lifetime, setLifetime] = useState<KeyLifetime>('forever')
@@ -287,9 +295,11 @@ export function NewKeyDialog({ takenNames, modelScopes, scopeFailure, onReloadSc
   const [created, setCreated] = useState<AccessKeySummary>()
   const { pending, run } = useSettingsAction()
   const models = scopeFailure || !modelScopes?.length ? undefined : chosenModels ?? modelScopes[0].value
+  const problem = findKeyNameProblem(name, takenNames, historical)
+  const nameError = name.trim() ? problem : undefined
 
   async function create() {
-    const problem = findKeyNameProblem(name, takenNames)
+    if (pending || nameError) return
     setError(problem)
     if (problem || models === undefined) return
     const result = await run(async () => {
@@ -309,32 +319,38 @@ export function NewKeyDialog({ takenNames, modelScopes, scopeFailure, onReloadSc
       width={560}
       top={186}
       className="settings-key-dialog"
-      onClose={onClose}
+      onClose={pending ? undefined : onClose}
       onSubmit={() => void create()}
-      footer={<><Button variant="quiet" onClick={onClose}>取消</Button><span className="xm-spacer" /><Button variant="primary" type="submit" disabled={pending || models === undefined}>创建</Button></>}
+      footer={<>
+        <Button variant="quiet" disabled={pending} onClick={onClose}>取消</Button>
+        <span className="xm-spacer" />
+        <Button variant="primary" type="submit" disabled={pending || models === undefined || !!nameError}>{pending ? '正在创建' : '创建'}</Button>
+      </>}
     >
       <h2 className="settings-key-name">新建 API Key</h2>
       <Field
         data-autofocus
         icon="tag"
         label="名称"
-        maxLength={24}
+        disabled={pending}
         autoComplete="off"
         placeholder="例如 翻译软件"
         value={name}
-        error={error}
+        error={error ?? (pending ? undefined : nameError)}
         onValueChange={(value) => {
           setName(value)
           setError(undefined)
         }}
       />
-      <div className="settings-key-choice">
-        <b>可用模型</b>
-        {scopeFailure
-          ? <div><span role="alert">{scopeFailure}</span>{onReloadScopes && <Button type="button" variant="quiet" small onClick={onReloadScopes}>重新读取</Button>}</div>
-          : <ModelScopes scopes={modelScopes} value={models} onChange={setModels} />}
-      </div>
-      <div className="settings-key-choice"><b>有效期</b><Segmented<KeyLifetime> label="有效期" options={[{ value: 'forever', label: '永久有效' }, { value: '30', label: '30 天' }, { value: '90', label: '90 天' }, { value: '365', label: '1 年' }]} value={lifetime} onChange={setLifetime} /></div>
+      <fieldset disabled={pending} style={{ display: 'contents' }}>
+        <div className="settings-key-choice">
+          <b>可用模型</b>
+          {scopeFailure
+            ? <div><span role="alert">{scopeFailure}</span>{onReloadScopes && <Button type="button" variant="quiet" small onClick={onReloadScopes}>重新读取</Button>}</div>
+            : <ModelScopes scopes={modelScopes} value={models} onChange={setModels} />}
+        </div>
+        <div className="settings-key-choice"><b>有效期</b><Segmented<KeyLifetime> label="有效期" options={[{ value: 'forever', label: '永久有效' }, { value: '30', label: '30 天' }, { value: '90', label: '90 天' }, { value: '365', label: '1 年' }]} value={lifetime} onChange={setLifetime} /></div>
+      </fieldset>
     </SettingsSubdialog>
   )
 }
