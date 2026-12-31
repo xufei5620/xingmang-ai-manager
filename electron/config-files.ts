@@ -394,9 +394,9 @@ function readConfigBytes(filePath: string): Buffer | null {
   let content: Buffer | null = null
   let stamp: string | null = null
   try {
-    const info = fs.lstatSync(filePath)
+    const info = fs.lstatSync(filePath, { bigint: true })
     if (reads) stamp = statStamp(info)
-    if (info.isFile() && info.nlink <= 1 && !info.isSymbolicLink()) {
+    if (info.isFile() && info.nlink <= 1n && !info.isSymbolicLink()) {
       content = readBoundedFileSync(filePath, MAX_NATIVE_CONFIG_BYTES, '配置文件')
     }
   } catch (error) {
@@ -1153,16 +1153,16 @@ export function codexOwnModelCatalogUnusable(config: Record<string, unknown> | n
     stamps?.set(target, null)
     return false
   }
-  let info: fs.Stats
+  let info: fs.BigIntStats
   try {
-    info = fs.lstatSync(checkedTarget)
+    info = fs.lstatSync(checkedTarget, { bigint: true })
     stamps?.set(target, statStamp(info))
   } catch (error) {
     const missing = (error as NodeJS.ErrnoException).code === 'ENOENT'
     stamps?.set(target, missing ? 'missing' : null)
     return missing
   }
-  if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1) return false
+  if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n) return false
   let content: Buffer
   try {
     content = readBoundedFileSync(checkedTarget, MAX_NATIVE_CONFIG_BYTES, '配置文件')

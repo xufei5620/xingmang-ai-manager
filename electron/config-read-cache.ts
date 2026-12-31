@@ -29,15 +29,18 @@ export async function trackToolConfigWrite<T>(write: () => Promise<T>): Promise<
   }
 }
 
-/** 一份文件此刻的样子：换了文件（原子替换）、改了内容、改了大小或权限，这一串就不一样。 */
-export function statStamp(info: fs.Stats): string {
-  return [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs, info.mode, info.nlink].join(':')
+/**
+ * 一份文件此刻的样子：换了文件（原子替换）、改了内容、改了大小或权限，这一串就不一样。
+ * 只收 bigint 那种：Windows 上的文件编号超过 2 的 53 次方，普通数字存不下，紧挨着建的两个文件会变成同一个编号。
+ */
+export function statStamp(info: fs.BigIntStats): string {
+  return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs, info.mode, info.nlink].join(':')
 }
 
 /** 不在 = 'missing'；查不了（没权限之类）= null，看不出来动没动，这一次读下的就不留。 */
 export function configPathStamp(filePath: string): string | null {
   try {
-    return statStamp(fs.lstatSync(filePath))
+    return statStamp(fs.lstatSync(filePath, { bigint: true }))
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : null
   }
