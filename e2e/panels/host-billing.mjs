@@ -147,7 +147,7 @@ function installFakeBridge() {
           return ok({ page, pageSize, total: setup.manyOrders ? 2001 : orders.length, orders: orders.map(order => ({ ...order })) })
         }),
         redeemTopupCode: record('redeem', async ({ code }) => {
-          if (code !== 'GOOD') return fail('REDEMPTION_INVALID', '兑换码无效或已使用，请核对兑换记录。')
+          if (code !== 'GOOD') return fail('REDEMPTION_INVALID', '充值码没有生效，请核对是否输错、已使用或已过期。')
           balance += 5
           return ok({ quotaAdded: 2_500_000 })
         }),
@@ -2044,7 +2044,7 @@ export default function register({ check, open, visit }) {
     await dialog.getByText('请输入充值码').waitFor()
     await dialog.getByRole('textbox', { name: '充值码' }).fill('BAD')
     await dialog.getByRole('button', { name: '使用', exact: true }).click()
-    await dialog.getByText('兑换码无效或已使用，请核对兑换记录。').waitFor()
+    await dialog.getByText('充值码没有生效，请核对是否输错、已使用或已过期。').waitFor()
     await dialog.getByRole('textbox', { name: '充值码' }).fill('GOOD')
     await dialog.getByRole('button', { name: '使用', exact: true }).click()
     await dialog.getByText('$5.00 已到账，当前余额 $17.50').waitFor()
