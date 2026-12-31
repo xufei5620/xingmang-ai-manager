@@ -175,11 +175,13 @@ function restoreQuitAnswers(
     // A live receipt always wins. After compaction, require both the retired
     // request in this conversation and the same tool-specific turn match.
     if (receipt) {
-      if (receipt.status !== 'accepted' || receipt.quota) continue
+      if (receipt.status !== 'accepted') continue
     } else if (!answer.requestFingerprint || !hasRetiredFingerprint(record, answer.requestFingerprint)) continue
     // Codex keeps its turn ID. The other two regenerate IDs, so require a
     // unique question inside the dispatch window, allowing whole-second clocks.
-    const nativeDigest = receipt ? receipt.nativeTurnDigest : answer.nativeTurnDigest
+    // A failure takes over the identity of its turn.
+    const failed = receipt?.quota?.match
+    const nativeDigest = receipt ? receipt.nativeTurnDigest ?? (failed && 'turn' in failed ? failed.turn : undefined) : answer.nativeTurnDigest
     let id = nativeDigest && nativeIds.get(nativeDigest)
     if (record.providerId !== 'codex') {
       const start = answer.startedAt.slice(0, 19)

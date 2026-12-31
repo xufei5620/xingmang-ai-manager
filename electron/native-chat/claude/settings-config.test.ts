@@ -173,6 +173,7 @@ describe('claude settings-config', () => {
     expect(winEnv.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK).toBe('1')
     expect(winEnv.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS).toBe('1')
     expect(winEnv.CLAUDE_CODE_DISABLE_CRON).toBe('1')
+    expect(winEnv.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1')
     expect(winEnv.CLAUDE_CODE_MAX_RETRIES).toBe('0')
     expect(winEnv.DISABLE_TELEMETRY).toBe('1')
     expect(winEnv.DISABLE_ERROR_REPORTING).toBe('1')
@@ -190,6 +191,7 @@ describe('claude settings-config', () => {
         CLAUDE_CODE_MAX_RETRIES: '9',
         CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '0',
         CLAUDE_CODE_DISABLE_CRON: '0',
+        CLAUDE_CODE_DISABLE_AUTO_MEMORY: '0',
       },
     })
     expect(sameUserEnv.PATH).toContain('C:\\custom-user-node')
@@ -197,6 +199,7 @@ describe('claude settings-config', () => {
     expect(sameUserEnv.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK).toBe('1')
     expect(sameUserEnv.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS).toBe('1')
     expect(sameUserEnv.CLAUDE_CODE_DISABLE_CRON).toBe('1')
+    expect(sameUserEnv.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1')
     expect(sameUserEnv.CLAUDE_CODE_MAX_RETRIES).toBe('0')
 
     const posixEnv = buildClaudeChildEnvironment({
@@ -208,6 +211,7 @@ describe('claude settings-config', () => {
         CLAUDE_CODE_MAX_RETRIES: '5',
         CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '0',
         CLAUDE_CODE_DISABLE_CRON: '0',
+        CLAUDE_CODE_DISABLE_AUTO_MEMORY: '0',
         LD_PRELOAD: '/tmp/evil.so',
         DYLD_LIBRARY_PATH: '/tmp/evil',
         IS_SANDBOX: '1',
@@ -217,6 +221,7 @@ describe('claude settings-config', () => {
     expect(posixEnv.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK).toBe('1')
     expect(posixEnv.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS).toBe('1')
     expect(posixEnv.CLAUDE_CODE_DISABLE_CRON).toBe('1')
+    expect(posixEnv.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1')
     expect(posixEnv.CLAUDE_CODE_MAX_RETRIES).toBe('0')
     expect(posixEnv.LD_PRELOAD).toBeUndefined()
     expect(posixEnv.DYLD_LIBRARY_PATH).toBeUndefined()
@@ -227,7 +232,7 @@ describe('claude settings-config', () => {
     expect(posixEnv.PYTHONIOENCODING).toBeUndefined()
   })
 
-  it('writes CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 and CLAUDE_CODE_DISABLE_CRON=1 into temp settings file', async () => {
+  it('turns off background tasks, scheduled work and automatic memory in the temporary settings file', async () => {
     const tempRootDir = makeIsolatedTempDir()
     const handle = await writeClaudeSettingsFile({
       loopbackBaseUrl: 'http://127.0.0.1:43210',
@@ -243,6 +248,7 @@ describe('claude settings-config', () => {
       expect(parsed.permissions).toEqual({ defaultMode: 'default', deny: ['Artifact', 'DesignSync'] })
       expect(parsed.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS).toBe('1')
       expect(parsed.env.CLAUDE_CODE_DISABLE_CRON).toBe('1')
+      expect(parsed.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1')
       expect(parsed.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK).toBe('1')
       expect(parsed.env.CLAUDE_CODE_MAX_RETRIES).toBe('0')
     } finally {
@@ -345,6 +351,7 @@ describe('claude settings-config', () => {
         CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: '1',
         CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1',
         CLAUDE_CODE_DISABLE_CRON: '1',
+        CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
         CLAUDE_CODE_MAX_RETRIES: '0',
       },
       permissions: {

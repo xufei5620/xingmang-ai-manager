@@ -1998,10 +1998,12 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
       const logs = readJsonLines(logFile)
       const boot = logs.find((l) => l.type === 'boot') as { argv?: string[] } | undefined
       expect(boot?.argv).toContain('features.goals=false')
+      expect(boot?.argv).toContain('features.memories=false')
       const threadStart = logs.find((l) => l.type === 'thread/start') as
         | { params?: { config?: Record<string, unknown> } }
         | undefined
       expect(threadStart?.params?.config?.['features.goals']).toBe(false)
+      expect(threadStart?.params?.config?.['features.memories']).toBe(false)
 
       const ping = logs.find((l) => l.type === 'post-turn-gateway-ping') as
         | { status?: number; body?: string }

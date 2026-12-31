@@ -133,6 +133,7 @@ describe('codex launch-config', () => {
     expect((parsed.otel as Record<string, unknown>).metrics_exporter).toBe('none')
     expect((parsed.features as Record<string, unknown>).daemon_auto_start).toBe(false)
     expect((parsed.features as Record<string, unknown>).goals).toBe(false)
+    expect((parsed.features as Record<string, unknown>).memories).toBe(false)
     expect(parsed.sandbox_workspace_write).toEqual({
       network_access: false,
       writable_roots: [],

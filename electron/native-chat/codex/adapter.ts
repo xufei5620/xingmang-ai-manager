@@ -365,6 +365,7 @@ function buildThreadConfigOverrides(): Record<string, unknown> {
     'features.apps': false,
     'features.plugins': false,
     'features.goals': false,
+    'features.memories': false,
     'sandbox_workspace_write.network_access': false,
     'sandbox_workspace_write.writable_roots': [],
   }

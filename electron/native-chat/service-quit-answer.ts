@@ -4,7 +4,7 @@ import { redactSecretPatterns } from '../redaction-patterns'
 import {
   assertSafeDataFile, ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, removeSafeDataFile, writeAtomicSafeUtf8File,
 } from '../safe-local-data'
-import type { ChatMessageRecord } from '../ui-bridge/core/chat-contract'
+import { CHAT_TURN_STOP_REASONS, type ChatMessageRecord, type ChatTurnStopReason } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { validId } from './service-scope'
 
@@ -19,6 +19,8 @@ export interface QuitAnswer {
   startedAt: string
   endedAt: string
   text: string
+  /** Why it ends there, or null for a failure without one. Copies that do not say were made on quitting. */
+  stopReason?: ChatTurnStopReason | null
 }
 
 const label = '未写完的回答'
@@ -29,13 +31,14 @@ const maximumAnswers = 20
 function parseAnswer(value: unknown): QuitAnswer[] {
   if (!isRecord(value)) return []
   const { turnId, question, startedAt, endedAt, text, requestFingerprint, nativeTurnDigest } = value
+  const stopReason = value.stopReason === null ? null : CHAT_TURN_STOP_REASONS.find(reason => reason === value.stopReason)
   if (!validId(turnId) || typeof question !== 'string' || !/^[a-f0-9]{64}$/.test(question)
     || (requestFingerprint !== undefined && (typeof requestFingerprint !== 'string' || !/^[a-f0-9]{12}$/.test(requestFingerprint)))
     || (nativeTurnDigest !== undefined && (typeof nativeTurnDigest !== 'string' || !/^[a-f0-9]{64}$/.test(nativeTurnDigest)))
     || typeof startedAt !== 'string' || typeof endedAt !== 'string'
     || !Number.isFinite(Date.parse(startedAt)) || !Number.isFinite(Date.parse(endedAt))
     || typeof text !== 'string' || !text.trim()) return []
-  return [{ turnId, question, startedAt, endedAt, text: redactSecretPatterns(text), requestFingerprint, nativeTurnDigest }]
+  return [{ turnId, question, startedAt, endedAt, text: redactSecretPatterns(text), requestFingerprint, nativeTurnDigest, ...(stopReason !== undefined && { stopReason }) }]
 }
 
 export function createQuitAnswers(directory: (lease: UiAccountLease) => string) {
@@ -55,6 +58,19 @@ export function createQuitAnswers(directory: (lease: UiAccountLease) => string) 
     return data.answers.slice(-maximumAnswers).flatMap(parseAnswer)
   }
 
+  async function write(lease: UiAccountLease, id: string, answers: readonly QuitAnswer[]): Promise<void> {
+    const file = locate(lease, id)
+    ensureSafeDataDirectory(path.dirname(file), label)
+    await writeAtomicSafeUtf8File(file, JSON.stringify({ version: 1, answers }), label)
+  }
+
+  async function remove(lease: UiAccountLease, ids: readonly string[]): Promise<void> {
+    for (const id of ids) {
+      const file = locate(lease, id)
+      if (assertSafeDataFile(file, label)) await removeSafeDataFile(file, label)
+    }
+  }
+
   return {
     read: (lease: UiAccountLease, id: string) => read(lease, id).catch(() => []),
     async save(lease: UiAccountLease, id: string, answer: QuitAnswer) {
@@ -69,16 +85,16 @@ export function createQuitAnswers(directory: (lease: UiAccountLease) => string) 
         answers.push(entry)
       }
       if (!answers.length) throw new Error('未写完的回答过长')
-      const file = locate(lease, id)
-      ensureSafeDataDirectory(path.dirname(file), label)
-      await writeAtomicSafeUtf8File(file, JSON.stringify({ version: 1, answers: answers.reverse() }), label)
+      await write(lease, id, answers.reverse())
     },
-    async remove(lease: UiAccountLease, ids: readonly string[]) {
-      for (const id of ids) {
-        const file = locate(lease, id)
-        if (assertSafeDataFile(file, label)) await removeSafeDataFile(file, label)
-      }
+    /** The tool has the whole answer after all, so the copy made along the way is of no more use. */
+    async forget(lease: UiAccountLease, id: string, turnId: string) {
+      const answers = await read(lease, id)
+      const others = answers.filter(entry => entry.turnId !== turnId)
+      if (others.length === answers.length) return
+      await (others.length ? write(lease, id, others) : remove(lease, [id]))
     },
+    remove,
   }
 }
 
@@ -103,7 +119,10 @@ export function restoreQuitText(messages: ChatMessageRecord[], turnId: string, a
     cursor = next
   }
   if (end === -1) return
-  const stopped = { status: 'stopped', stopReason: 'user-stopped', hasProgress: true, requestSent: true } as const
+  const { stopReason = 'user-stopped' } = answer
+  const stopped = {
+    ...(stopReason ? { status: 'stopped' as const, stopReason } : { status: 'failed' as const }), hasProgress: true, requestSent: true,
+  }
   const last = parts.at(-1)
   if (!last) {
     const tail = messages[end]
