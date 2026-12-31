@@ -1384,6 +1384,36 @@ describe('commands', () => {
   describe('tool writes during a command', () => {
     const input = { taskId, path: 'a.txt', kind: 'write' as const, providerId: 'claude', providerName: 'Claude Code' }
 
+    it.runIf(process.platform === 'win32')('keeps a single original when the tool uses another case for the same file', async () => {
+      write('a.txt', 'original')
+      const service = create()
+      await begin(service)
+      const run = await service.recorder.beginCommand(taskId)
+      write('a.txt', 'command output')
+      const asked = await service.recorder.prepareWrite({ ...input, path: 'A.txt' })
+      if (asked.ok || !asked.currentVersion) throw new Error('missing confirmation')
+      await change(service, 'A.txt', 'tool output', { customerAcceptedEdit: asked.currentVersion })
+      await service.recorder.finishCommand(run)
+      await service.recorder.finishTask(taskId, 'completed')
+      const { record } = await rollBack(create())
+      expect(record.affectedFileChangeIds).toHaveLength(1)
+      expect(read('a.txt')).toBe('original')
+    })
+
+    it.runIf(process.platform === 'win32')('does not promise a new file when an old name now resolves to it', async () => {
+      write('a.txt', 'original')
+      const service = create()
+      await begin(service)
+      const run = await service.recorder.beginCommand(taskId)
+      fs.renameSync(at('a.txt'), at('A.txt'))
+      write('A.txt', 'renamed')
+      expect(await service.recorder.prepareWrite({ ...input, path: 'A.txt' })).toMatchObject({ ok: false, reason: 'unsafe-path' })
+      await service.recorder.finishCommand(run)
+      await service.recorder.finishTask(taskId, 'completed')
+      expect((await filesOf(create())).some((file) => file.canRollback)).toBe(false)
+      expect(read('A.txt')).toBe('renamed')
+    })
+
     it.each(['write', 'delete', 'create'] as const)('keeps distinct on-disk originals through a tool %s and two restarts', async (kind) => {
       const first = 'café.txt'
       const second = first.normalize('NFD')
@@ -1418,6 +1448,71 @@ describe('commands', () => {
       const restored = unwrap(await create().domain.undoRollback({ taskId, rollbackRecordId: record.rollbackRecordId }))
       expect(restored.undoneRecord.undoOutcome).toBe('all-succeeded')
       expect([read(first), read(second)]).toEqual(final)
+    })
+
+    it.runIf(process.platform === 'win32')('stops rollback if the recorded name resolves to a different disk name after reopening', async () => {
+      write('a.txt', 'before')
+      const service = create()
+      await begin(service)
+      const run = await service.recorder.beginCommand(taskId)
+      await change(service, 'a.txt', 'final')
+      await service.recorder.finishCommand(run)
+      await service.recorder.finishTask(taskId, 'completed')
+      fs.renameSync(at('a.txt'), at('A.txt'))
+      const reopened = create()
+      expect((await fileOf(reopened, 'a.txt')).canRollback).toBe(false)
+      expect(await reopened.domain.previewRollback({ taskId, scope: 'whole-task' })).toMatchObject({ ok: false })
+      expect(read('A.txt')).toBe('final')
+    })
+
+    it.runIf(process.platform === 'win32')('does not attach another file to a later task with a similar path', async () => {
+      const first = 'résumé/item.txt'
+      const second = first.normalize('NFD')
+      write(first, 'first')
+      write(second, 'second')
+      const service = create()
+      await begin(service)
+      const run = await service.recorder.beginCommand(taskId)
+      await change(service, first, 'first edit')
+      await service.recorder.finishCommand(run)
+      await service.recorder.finishTask(taskId, 'completed')
+      await begin(service, 'team-2')
+      await change(service, second, 'second edit', { taskId: 'team-2' })
+      await service.recorder.finishTask('team-2', 'completed')
+      const reopened = create()
+      expect((await fileOf(reopened, first)).subsequentAiEdits).toEqual([])
+      await rollBack(reopened)
+      expect([read(first), read(second)]).toEqual(['first', 'second edit'])
+      await rollBack(reopened, { taskId: 'team-2' })
+      expect([read(first), read(second)]).toEqual(['first', 'second'])
+    })
+
+    it.runIf(process.platform === 'win32')('restores the other original independently of a customer choice for a similar name', async () => {
+      let round = 0
+      await fc.assert(fc.asyncProperty(fc.constantFrom('é', 'ü', 'ñ'), fc.string({ maxLength: 16 }), async (letter, contents) => {
+        const id = 'similar-' + (round += 1)
+        const first = id + '/' + letter + '.txt'
+        const second = first.normalize('NFD')
+        write(first, contents)
+        write(second, contents)
+        const service = create()
+        await begin(service, id)
+        const run = await service.recorder.beginCommand(id)
+        await change(service, first, 'first:' + contents, { taskId: id })
+        await change(service, second, 'second:' + contents, { taskId: id })
+        await service.recorder.finishCommand(run)
+        await service.recorder.finishTask(id, 'completed')
+        const { record } = await rollBack(create(), { taskId: id })
+        expect([read(first), read(second)]).toEqual([contents, contents])
+        write(second, 'customer:' + contents)
+        const reopened = create()
+        const undo = { taskId: id, rollbackRecordId: record.rollbackRecordId }
+        const asked = unwrap(await reopened.domain.undoRollback(undo))
+        expect(asked.customerModifiedFiles).toMatchObject([{ relativeLocation: second }])
+        const fileChangeId = asked.customerModifiedFiles[0].fileChangeId
+        unwrap(await reopened.domain.undoRollback({ ...undo, customerFileChoices: [{ fileChangeId, decision: 'skip' }] }))
+        expect([read(first), read(second)]).toEqual(['first:' + contents, 'customer:' + contents])
+      }), { numRuns: 3 })
     })
 
     it.each(['modified', 'deleted', 'created'])('undoes both steps after the command %s the file and the tool wrote it', async (operation) => {
