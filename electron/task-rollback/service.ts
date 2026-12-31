@@ -476,7 +476,8 @@ function toRecordSummary(task: StoredTask, rollback: StoredRollback, unavailable
     scope: rollback.scope,
     outcome: classifyOutcome(affected.length, rollback.failed.length),
     affectedFileChangeIds: affected.map(({ changeId }) => changeId),
-    skippedFileChangeIds: rollback.skippedIds,
+    // 恢复时选了保留的文件仍是「已撤销」，重开后也要能和还没轮到的文件分开。
+    skippedFileChangeIds: [...rollback.skippedIds, ...affected.filter(({ state }) => state === 'kept').map(({ changeId }) => changeId)],
     recycleBinFileChangeIds: affected.filter(({ recycled }) => recycled).map(({ changeId }) => changeId),
     failedFiles: rollback.failed,
     canRetryFailedFiles: rollback.failed.some(({ retryable }) => retryable),
@@ -1869,9 +1870,11 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       if (before.undone) return refuse('ROLLBACK_ALREADY_UNDONE', '这次撤销已经恢复。')
       const folder = openFolder(task)
       if (!before.canUndoRollback || !folder) return refuse('ROLLBACK_CANNOT_BE_UNDONE', before.undoUnavailableReason ?? '找不到原来的文件夹，无法恢复。')
-      const retryable = new Set(rollback.undoFailed.filter((file) => file.retryable).map(({ fileChangeId }) => fileChangeId))
-      if (retryIds?.some((id) => !retryable.has(id))) return refuse('INVALID_INPUT', '操作未完成，请重试。')
-      const files = rollback.files.filter(({ state, changeId }) => state === 'done' && (!retryIds || retryIds.includes(changeId)))
+      const failures = new Map(rollback.undoFailed.map((file) => [file.fileChangeId, file]))
+      if (retryIds?.some((id) => !failures.get(id)?.retryable)) return refuse('INVALID_INPUT', '操作未完成，请重试。')
+      // 中断后继续整批时，还没轮到的也要做，不能因此重试已明确无法恢复的文件。
+      const files = rollback.files.filter(({ state, changeId }) => state === 'done'
+        && (retryIds ? retryIds.includes(changeId) : failures.get(changeId)?.retryable !== false))
       const available = files.filter((file) => !blocked.has(file))
       for (const { changeId } of available) {
         const change = task.changes.find((item) => item.changeId === changeId)
@@ -1894,7 +1897,6 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       }
       const restored: string[] = []
       const skipped: string[] = []
-      const failed: TaskRollbackFailedFile[] = []
       // 撤销时先收走了同名新文件，恢复时必须先把占位的原件移开。
       const paths = files.flatMap((file) => rollbackPaths(file).map(fileKey))
       if (new Set(paths).size < paths.length) files.reverse()
@@ -1903,11 +1905,10 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         if (!change) continue
         const reason = blocked.get(file)
         const blocker = restoreBlocker(rollback, file)
+        failures.delete(file.changeId)
         if (reason || blocker) {
-          failed.push(describeFailure(change, 'other', reason ?? '同名文件还在原位，未能恢复。', !reason && blocker?.state !== 'kept'))
-          continue
-        }
-        if (choices.get(file.changeId) === 'skip') {
+          failures.set(file.changeId, describeFailure(change, 'other', reason ?? '同名文件还在原位，未能恢复。', !reason && blocker?.state !== 'kept'))
+        } else if (choices.get(file.changeId) === 'skip') {
           file.state = 'kept'
           skipped.push(file.changeId)
         } else {
@@ -1926,14 +1927,13 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
             await markSuperseded(file, null, await tasksOf(task.owner))
           } catch (error) {
             if (file.state === 'undo-pending') file.state = 'done'
-            failed.push(explainFailure(change, error, folder))
+            failures.set(file.changeId, explainFailure(change, error, folder))
           }
         }
+        // 与单个文件的进度一起存，下一项再中断也不会丢掉本项的原因或留下已解决的旧失败。
+        rollback.undoFailed = [...failures.values()]
         await save(task)
       }
-      const touched = new Set(files.map(({ changeId }) => changeId))
-      rollback.undoFailed = [...rollback.undoFailed.filter(({ fileChangeId }) => !touched.has(fileChangeId)), ...failed]
-      await save(task)
       const snapshot = await buildSnapshot(task)
       const data: Extract<TaskUndoRollbackResult, { readonly executed: true }> = {
         executed: true,

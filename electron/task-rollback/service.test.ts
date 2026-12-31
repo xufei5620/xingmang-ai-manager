@@ -1368,6 +1368,91 @@ describe('command scans and safe restoration', () => {
     expect(fs.readdirSync(bin).sort()).toEqual(['0-first.txt', '1-second.txt'])
   })
 
+  it('keeps each failed restore on disk before starting the next file and continues past a busy one', async () => {
+    const checkpoints: string[] = []
+    const service = create({ trashItem: async () => {
+      checkpoints.push(fs.readFileSync(historyPath(), 'utf8'))
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+    } })
+    await begin(service)
+    const ids: string[] = []
+    for (const name of ['first.txt', 'second.txt', 'third.txt']) {
+      write(name, 'original')
+      ids.push(await change(service, name, null))
+    }
+    await service.recorder.finishTask(taskId, 'completed')
+    const { record } = await rollBack(service)
+    const undo = { taskId, rollbackRecordId: record.rollbackRecordId }
+    unwrap(await service.domain.undoRollback(undo))
+
+    // 真正移动文件前关掉。重开时第一份仍被占用，另两份都还没轮到。
+    fs.writeFileSync(historyPath(), checkpoints[0])
+    const reopened = create({ trashItem: async (file) => {
+      if (file === at('first.txt')) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      await trashItem(file)
+    } })
+    const current = unwrap(await reopened.domain.getTaskSnapshot({ taskId })).rollbackHistory[0]
+    expect(current.undoFailedFiles).toMatchObject([{ fileChangeId: ids[0], retryable: true }])
+    expect(unwrap(await reopened.domain.undoRollback(undo))).toMatchObject({
+      restoredToPreRollbackFileChangeIds: ids.slice(1), failedFiles: [{ fileChangeId: ids[0], reasonCode: 'file-in-use' }],
+    })
+    expect([read('first.txt'), read('second.txt'), read('third.txt')]).toEqual(['original', null, null])
+    expect(unwrap(await create().domain.undoRollback({ ...undo, retryFileChangeIds: [ids[0]] }))).toMatchObject({
+      restoredToPreRollbackFileChangeIds: [ids[0]], undoneRecord: { undone: true, undoFailedFiles: [] },
+    })
+    expect(JSON.parse(checkpoints[1]).rollbacks[0].undoFailed).toMatchObject([{ fileChangeId: ids[0], reasonCode: 'file-in-use' }])
+  })
+
+  it('remembers a kept edit separately from unattempted restores when interrupted again', async () => {
+    let checkpoint = ''
+    const service = create({ trashItem: async () => {
+      if (!checkpoint) checkpoint = fs.readFileSync(historyPath(), 'utf8')
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+    } })
+    await begin(service)
+    for (const name of ['edited.txt', 'busy.txt', 'last.txt']) {
+      write(name, 'original')
+      await change(service, name, null)
+    }
+    await service.recorder.finishTask(taskId, 'completed')
+    const { record } = await rollBack(service)
+    const [edited, busy, last] = record.affectedFileChangeIds
+    const undo = { taskId, rollbackRecordId: record.rollbackRecordId }
+    write('edited.txt', 'customer')
+    expect(unwrap(await service.domain.undoRollback(undo))).toMatchObject({ executed: false, customerModifiedFiles: [{ fileChangeId: edited }] })
+    unwrap(await service.domain.undoRollback({ ...undo, customerFileChoices: [{ fileChangeId: edited, decision: 'skip' }] }))
+    fs.writeFileSync(historyPath(), checkpoint)
+    const reopened = create()
+    const current = unwrap(await reopened.domain.getTaskSnapshot({ taskId })).rollbackHistory[0]
+    expect(current).toMatchObject({ skippedFileChangeIds: [edited], undoFailedFiles: [{ fileChangeId: busy }] })
+    expect(unwrap(await reopened.domain.undoRollback(undo))).toMatchObject({ restoredToPreRollbackFileChangeIds: [busy, last] })
+    expect(read('edited.txt')).toBe('customer')
+  })
+
+  it('continues past a non-retryable failure without retrying it or accepting an unattempted retry id', async () => {
+    const service = create()
+    await begin(service)
+    write('blocked.txt', 'original')
+    write('next.txt', 'another')
+    const blocked = await change(service, 'blocked.txt', null)
+    const next = await change(service, 'next.txt', null)
+    await service.recorder.finishTask(taskId, 'completed')
+    const { record } = await rollBack(service)
+    const undo = { taskId, rollbackRecordId: record.rollbackRecordId }
+    const failure = { fileChangeId: blocked, displayName: 'blocked.txt', relativeLocation: 'blocked.txt', reasonCode: 'other', reasonMessage: '无法恢复。', retryable: false }
+    const saved = JSON.parse(fs.readFileSync(historyPath(), 'utf8'))
+    saved.rollbacks[0].undoFailed = [failure]
+    fs.writeFileSync(historyPath(), JSON.stringify(saved))
+    const reopened = create()
+    for (const id of [blocked, next]) {
+      expect(await reopened.domain.undoRollback({ ...undo, retryFileChangeIds: [id] })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+    }
+    expect(unwrap(await reopened.domain.undoRollback(undo))).toMatchObject({
+      outcome: 'partial-succeeded', restoredToPreRollbackFileChangeIds: [next], failedFiles: [failure],
+    })
+    expect([read('blocked.txt'), read('next.txt')]).toEqual(['original', null])
+  })
+
   it('does not offer to overwrite a file that has grown beyond the backup limit', async () => {
     const service = create({ limits: { maxSingleFileBytes: 4, maxTotalBackupBytes: 20, retentionDays: 30 } })
     write('a.txt', 'old')
