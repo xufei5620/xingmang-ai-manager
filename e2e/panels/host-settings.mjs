@@ -57,7 +57,7 @@ function installFakeBridge() {
     requested = { kind: 'conversation', conversationId }
     emit('messages', { type: 'open-requested', sessionRevision: 1 })
   }
-  const session = () => signedOut ? { ...restoring(), restoring: null } : offline ? restoring() : ({ authenticated: true, sessionRevision: 1, pendingNewPasswordSetup, account: { userId: 7, username: 'demo', displayName, group: null }, capabilities })
+  const session = () => signedOut ? { ...restoring(), restoring: null } : offline ? restoring() : ({ authenticated: true, sessionRevision: 1, pendingTwoFactor: null, pendingNewPasswordSetup, account: { userId: 7, username: 'demo', displayName, group: null }, capabilities })
   const profile = () => ({ userId: 7, username: 'demo', displayName, email: 'demo@example.com', group: null, updatedAt: new Date().toISOString() })
   let avatar = { kind: 'initial' }
   let snapshot = {
@@ -1234,8 +1234,7 @@ export default function register({ check, open, visit }) {
     assert.equal((await called(page, 'logout')).length, 1)
   })
 
-  // 窗口按钮浮在登录面板上。先叠好两层可能半透明的底色，再量图标笔画的对比度。
-  function loginButtonContrast(button) {
+  async function loginButtonContrast(button, screenshot) {
     const pixel = new OffscreenCanvas(1, 1).getContext('2d')
     function paint(color) {
       pixel.fillStyle = color
@@ -1248,9 +1247,16 @@ export default function register({ check, open, visit }) {
       })
       return 0.2126 * r + 0.7152 * g + 0.0722 * b
     }
-    paint(getComputedStyle(document.querySelector('.login-panel')).backgroundColor)
-    paint(getComputedStyle(button.parentElement).backgroundColor)
-    paint(getComputedStyle(button).backgroundColor)
+    if (screenshot) {
+      // 询问框上的按钮背后还有模糊和遮罩。从笔画左边取已合成的底色，避开圆角和图标抗锯齿。
+      const image = await createImageBitmap(new Blob([new Uint8Array(screenshot)], { type: 'image/png' }))
+      pixel.drawImage(image, Math.floor(image.width / 6), Math.floor(image.height / 2), 1, 1, 0, 0, 1, 1)
+      image.close()
+    } else {
+      paint(getComputedStyle(document.querySelector('.login-panel')).backgroundColor)
+      paint(getComputedStyle(button.parentElement).backgroundColor)
+      paint(getComputedStyle(button).backgroundColor)
+    }
     const background = luminance()
     paint(getComputedStyle(button.querySelector('svg')).stroke)
     const icon = luminance()
@@ -1265,19 +1271,51 @@ export default function register({ check, open, visit }) {
         if (entry === 'adding an account') await page.getByTitle('切换账号').click()
         await page.getByRole('menuitem', { name: entry === 'signing out' ? '退出登录' : '添加账号' }).click()
         await page.locator('.login-form').waitFor()
+        await page.getByRole('heading', { name: '登录星芒 AI', exact: true }).waitFor()
         assert.equal(await page.locator('.xm-app').getAttribute('data-theme'), theme)
         const controls = page.locator('.xm-signed-out .xm-window-controls')
         const faint = []
-        for (const width of [960, 1280, 1440]) {
-          await page.setViewportSize({ width, height: 800 })
-          for (const name of ['最小化', '最大化', '关闭']) {
+        async function checkPanel(middle, stage) {
+          for (const name of ['最小化', middle, '关闭']) {
             const button = controls.getByRole('button', { name, exact: true })
             await page.mouse.move(0, 0)
             const normal = await button.evaluate(loginButtonContrast)
             await button.hover()
             const hover = await button.evaluate(loginButtonContrast)
-            if (normal < 3 || hover < 3) faint.push({ width, name, normal, hover })
+            if (normal < 3 || hover < 3) faint.push({ width: page.viewportSize().width, stage, name, normal, hover })
           }
+        }
+        for (const width of [960, 1280, 1440]) {
+          await page.setViewportSize({ width, height: 800 })
+          await checkPanel('最大化', 'before')
+        }
+
+        await page.evaluate(() => {
+          window.xingmangUi.window.toggleMaximize = async () => ({ ok: true, data: { maximized: true } })
+          window.xingmangUi.window.close = async () => {
+            window.fakeHost.emit('closeWindow', { type: 'close-asked', requestId: 'login', runningTaskCount: 0 })
+            return { ok: true, data: { closed: true } }
+          }
+        })
+        const dialog = page.getByRole('dialog', { name: '关闭窗口' })
+        const overlay = page.locator('.xm-dialog-window .xm-window-controls')
+        for (const middle of ['最大化', '还原']) {
+          if (middle === '还原') {
+            await controls.getByRole('button', { name: '最大化' }).click()
+            await checkPanel(middle, 'before')
+          }
+          await controls.getByRole('button', { name: '关闭', exact: true }).click()
+          await dialog.waitFor()
+          for (const name of ['最小化', middle, '关闭']) {
+            const button = overlay.getByRole('button', { name, exact: true })
+            await button.hover()
+            const screenshot = await button.screenshot({ animations: 'disabled' })
+            const hover = await button.evaluate(loginButtonContrast, [...screenshot])
+            if (hover < 3) faint.push({ stage: 'dialog', middle, name, hover })
+          }
+          await dialog.getByRole('button', { name: '取消' }).click()
+          await dialog.waitFor({ state: 'detached' })
+          await checkPanel(middle, 'after cancel')
         }
         assert.deepEqual(faint, [])
       })
