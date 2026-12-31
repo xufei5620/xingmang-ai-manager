@@ -278,6 +278,27 @@ async function withTimeout<T>(work: Promise<T>, milliseconds: number): Promise<T
   }
 }
 
+/** 检查重开时会另起一轮。按上次实际检查的来源提示，刷新工具名单不能改掉它，也不能沿用更早一轮的提醒。 */
+function withStoppedReviewWarning(team: StoredTeamwork, snapshot: TeamworkSnapshot): TeamworkSnapshot {
+  if (snapshot.status !== 'stopped') return snapshot
+  const latest = new Map(team.rounds.map((round) => [round.taskId, round]))
+  return {
+    ...snapshot,
+    tasks: snapshot.tasks.map((task) => {
+      if (task.status !== 'stopped' || task.phase !== 'review' || task.interruption) return task
+      const round = latest.get(task.taskId)
+      if (round?.purpose !== 'review' || round.state !== 'stopped' || !round.requestSent || !usesBalance(team, round)) return task
+      return {
+        ...task,
+        interruption: {
+          kind: 'unknown-error', hasProgress: true, mayHaveCharged: true, allowTopup: false, switchChoices: [],
+          customerMessage: '检查已停止，继续后会重新检查，可能再次扣费。',
+        },
+      }
+    }),
+  }
+}
+
 export function createTeamworkService(options: TeamworkServiceOptions): TeamworkService {
   const { agents, recorder } = options
   const store: TeamworkStore = createTeamworkStore(options.rootDirectory)
@@ -365,7 +386,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
 
   function snapshotOf(team: StoredTeamwork): TeamworkSnapshot {
     const open = openRequestsOf(team)
-    if (!pendingSaves.has(team.teamworkId)) return buildSnapshot(team, open)
+    if (!pendingSaves.has(team.teamworkId)) return withStoppedReviewWarning(team, buildSnapshot(team, open))
     // 尚未发出的检查不能算「检查中」。保留原来的阶段，客户仍能打开刚收到的正文。
     const prepared = new Set(team.rounds.filter(({ state }) => state === 'prepared').map(({ taskId }) => taskId))
     const tasks = team.tasks.map((task) => prepared.has(task.plan.taskId)
@@ -1755,8 +1776,13 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     if (event.type === 'text') {
       live.resultStream?.append(event.messageId ?? event.roundId, event.delta, event.afterTool)
       live.text = (live.text + event.delta).slice(-maximumLiveText)
+      // 检查不像执行那样能接着写。收到过回复就能确认已经发出，只留这个事实，不保存半截检查内容。
+      if (live.round.purpose === 'review') {
+        if (event.delta) live.round.requestSent = true
+        return
+      }
       const task = taskOf(team, live.round.taskId)
-      if (!task || live.round.purpose === 'review') return
+      if (!task) return
       const step = Math.max(0, ...[...live.text.matchAll(stepMarkPattern)].map((match) => Number(match[1]) - 1))
       if (step <= task.stepsDone || step >= task.plan.steps.length) return
       task.stepsDone = step
@@ -1934,14 +1960,11 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     }
     for (const task of activeTasks(team)) {
       if (finishedStatuses.has(task.status) || task.status === 'waiting' || task.status === 'needs-decision' || task.status === 'interrupted') continue
-      const live = running.find(({ round }) => round.taskId === task.plan.taskId)
-      if (task.phase === 'work' && live) task.next = 'continue'
+      const sent = running.some(({ round }) => round.taskId === task.plan.taskId)
+      if (task.phase === 'work' && sent) task.next = 'continue'
       endRunningReview(task)
       task.status = 'stopped'
-      // 执行可以接着写，检查却总要另开对话。检查者已经回过字时，不能因为有进展就省掉扣费提醒。
-      task.interruption = live?.round.purpose === 'review' && live.text.trim() && usesBalance(team, live.round)
-        ? { kind: 'unknown-error', hasProgress: true, unconfirmed: false, mayHaveCharged: true }
-        : null
+      task.interruption = null
     }
     releaseLocks(team)
     closeSessions(team)

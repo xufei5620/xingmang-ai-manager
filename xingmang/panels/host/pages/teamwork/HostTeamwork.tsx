@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
-import type { TeamworkResultPreview } from '../../../../core/teamwork-contract'
+import type { TeamworkResultPreview, TeamworkSnapshot } from '../../../../core/teamwork-contract'
 import { PageHeader } from '../../../app/PageHeader'
 import { QuestionCard } from '../../../pages/conversation/QuestionCard'
 import type { QuestionResponse } from '../../../pages/conversation/question-draft'
@@ -51,6 +51,20 @@ function AcceptWithoutNoteDialog({ title, onClose, onAccept }: { title: string; 
   )
 }
 
+function ResumeReviewDialog({ onClose, onConfirm }: { onClose(): void; onConfirm(): void }) {
+  const guard = useSubmitOnceShown()
+  return (
+    <Dialog label="确认重新检查" width={420} className="teamwork-switch" onClose={onClose}>
+      <h2>继续这组任务？</h2>
+      <p>上次没查完的任务会重新检查，可能再次扣费。</p>
+      <div className="xm-dialog-actions">
+        <Button data-autofocus onClick={onClose}>取消</Button>
+        <SettlingButton guard={guard} variant="primary" onSubmit={onConfirm}>继续并重新检查</SettlingButton>
+      </div>
+    </Dialog>
+  )
+}
+
 export function HostTeamwork({ accountScope, domains, signedIn, openedId, back, platform, showToast, navigate }: HostPageProps<'teamwork' | 'taskRollback'>) {
   // 过期时停订，登录框底下留着原来的任务。空登录的接口读不到任务，等续上以后再用新的接口读。
   const [active, setActive] = useState({ accountScope, domains })
@@ -68,6 +82,9 @@ export function HostTeamwork({ accountScope, domains, signedIn, openedId, back, 
 
   const startOver = () => navigate('home')
   const snapshot = state?.snapshot
+  const [reviewConfirmation, setReviewConfirmation] = useState<TeamworkSnapshot>()
+  // 只能确认刚才读到的那一版。退出登录或分工进度变了，都要从顶栏重新点。
+  if (reviewConfirmation && (!signedIn || reviewConfirmation !== snapshot)) setReviewConfirmation(undefined)
   const [draftId] = useQuestionDraftKeys('teamwork', snapshot?.teamworkId, snapshot?.questions.map(({ taskId, providerId, questionId }) => [taskId, providerId, questionId]) ?? [])
   if (openedId === null || !session || !state || !snapshot) {
     const failed = state?.status === 'failed'
@@ -133,6 +150,7 @@ export function HostTeamwork({ accountScope, domains, signedIn, openedId, back, 
   const { preview, rollback } = state
   const restoreId = findRestorable(rollback)
   const teamwork = toTeamwork(snapshot, rollback)
+  const paidRetries = snapshot.tasks.filter((task) => (task.status === 'stopped' || task.status === 'interrupted') && task.interruption?.mayHaveCharged)
   return (
     <>
       <TeamworkPage
@@ -164,8 +182,11 @@ export function HostTeamwork({ accountScope, domains, signedIn, openedId, back, 
           const file = rollback?.files.find(({ fileChangeId }) => fileChangeId === changeId)
           if (file) void session.showInFolder(file.relativeLocation)
         }}
-        onResume={() => void session.resume(snapshot)}
-        resumeMayCharge={snapshot.tasks.some((task) => (task.status === 'stopped' || task.status === 'interrupted') && task.interruption?.mayHaveCharged)}
+        onResume={() => {
+          if (paidRetries.some((task) => task.phase === 'review')) setReviewConfirmation(snapshot)
+          else void session.resume(snapshot)
+        }}
+        resumeMayCharge={paidRetries.length > 0}
         onRetrySave={() => void session.retrySave(snapshot)}
         retryingSave={state.retryingSave}
         planAttempt={`${teamworkId}:${snapshot.revision}`}
@@ -186,6 +207,15 @@ export function HostTeamwork({ accountScope, domains, signedIn, openedId, back, 
         onUndo={() => void session.openUndo()}
         onRestore={restoreId === undefined ? undefined : () => void session.restore(restoreId)}
       />
+      {reviewConfirmation && (
+        <ResumeReviewDialog
+          onClose={() => setReviewConfirmation(undefined)}
+          onConfirm={() => {
+            setReviewConfirmation(undefined)
+            void session.resume(reviewConfirmation)
+          }}
+        />
+      )}
       {pending && (
         <AcceptWithoutNoteDialog
           title={pending.title}

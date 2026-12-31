@@ -2778,7 +2778,12 @@ describe('teamwork stop, restart and account change', () => {
 
       const reopened = create(behaveWell(null))
       const restored = await current(reopened)
-      for (const snapshot of [stopped, restored]) {
+      // 另选检查者会刷新工具名单，不能拿现在的来源改写刚才那次检查。
+      reopened.control.providers = providers.map((provider) => ({
+        ...provider, billingSource: billingSource === 'xingmang-account' ? 'official-account' : 'xingmang-account',
+      }))
+      await reopened.service.reviewRunner.listReviewers(teamworkId)
+      for (const snapshot of [stopped, restored, await current(reopened)]) {
         expect(Boolean(snapshot.tasks[0].interruption?.mayHaveCharged)).toBe(billingSource === 'xingmang-account')
         if (billingSource === 'xingmang-account') expect(snapshot.tasks[0].interruption?.hasProgress).toBe(true)
       }
@@ -2790,6 +2795,28 @@ describe('teamwork stop, restart and account change', () => {
       expect(rounds(reopened, 'review')[0].roundId).not.toBe(first.roundId)
       expect(done.tasks[0].interruption).toBeNull()
     })
+
+  it('does not carry a stopped review charge into a later check that has not opened', async () => {
+    lease = { siteId: 'api', userId: 7, sessionRevision: 1 }
+    const world = create(behaveWell(plan({}), { review: never }))
+    const { teamworkId } = await startWithChecks(world, true)
+    await until(world, () => rounds(world, 'review').length === 1)
+    rounds(world, 'review')[0].say('检查到第二项')
+    const stopped = unwrap(await world.domain.stop({ teamworkId }))
+    expect(stopped.tasks[0].interruption?.mayHaveCharged).toBe(true)
+    const opening = gate()
+    const open = world.port.openSession
+    world.port.openSession = async (input) => {
+      await opening.pass()
+      return open(input)
+    }
+    unwrap(await world.domain.resume({ teamworkId, revision: stopped.revision }))
+    await opening.reached
+    const again = unwrap(await world.domain.stop({ teamworkId }))
+    opening.open()
+    expect(again.tasks[0]).toMatchObject({ status: 'stopped', phase: 'review', interruption: null })
+    expect(rounds(world, 'review')).toHaveLength(1)
+  })
 
   it('does not resume a later stop from an earlier header even if both show stopped', async () => {
     const world = create(behaveWell(plan({}), { work: never }))
