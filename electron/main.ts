@@ -714,6 +714,12 @@ const rendererReleaseLogMessages: Record<RendererReleaseLogEvent, string> = {
   'restore.ready': '关掉的界面重新加载好了',
 }
 
+const chatLogMessages: Readonly<Record<string, string>> = {
+  'native-chat.approval.unrecognized': '未能识别对话工具的确认请求',
+  'native-chat.read-options.failed': '没能从对话工具读到模型和设置',
+  'native-chat.account-models.failed': '没能读到当前账号的可用模型',
+}
+
 const uiCrashPageFile = 'crash.html'
 
 function isUiCrashPageUrl(address: string): boolean {
@@ -3608,7 +3614,7 @@ if (!hasSingleInstanceLock) {
       }),
       deepSeekStateDirectory: path.join(managerDataDirectory, 'codexhost'),
       log: (event, detail) => runtimeLog.log('warn', 'main', event,
-        event === 'native-chat.approval.unrecognized' ? '未能识别对话工具的确认请求' : '对话记录读取失败', detail),
+        chatLogMessages[event] ?? '对话记录读取失败', detail),
       onTiming: (timing) => runtimeLog.log('info', 'main', 'native-chat.timing', '对话各步用时', timing),
       accountService,
       getAccountGroupHints: readAccountGroupHints,

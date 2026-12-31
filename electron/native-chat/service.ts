@@ -245,7 +245,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
   })
   const catalog = createNativeChatCatalog({
     store, now: scope.now, getLease: scope.getLease, isCurrent: scope.isCurrent, emit: scope.emit,
-    attachments, forgetTool: deps.forgetTool, listAccountModels: deps.listAccountModels, defaultProjectFolder: folders.defaultProjectFolder,
+    attachments, forgetTool: deps.forgetTool, listAccountModels: deps.listAccountModels, defaultProjectFolder: folders.defaultProjectFolder, log: deps.log,
     async verifyProject(lease, entry) {
       const room = await rooms.open(lease, entry.conversationId)
       if (!room) return false
@@ -255,7 +255,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
     async readOptions(lease, providerId, projectFolder, deepSeekResume) {
       scope.check(lease)
       const runtime = createRuntime({ lease, providerId, conversationId: null, deepSeekResume, isCurrent: () => scope.isCurrent(lease) })
-      const guard = createNativeChatGuard(runtime.adapter, { initialSessionRevision: lease.sessionRevision })
+      const guard = createNativeChatGuard(runtime.adapter, { initialSessionRevision: lease.sessionRevision, log: openLog(providerId) })
       checks.add(guard)
       try {
         return await guard.readOptions({ projectFolder })

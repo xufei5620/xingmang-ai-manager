@@ -53,9 +53,11 @@ export function describeVideoModel(model: string, group: string): CanvasVideoMod
 }
 
 /** 账号现在真能用的视频型号。视频型号不在专门出图的分组里，每个分组都要问；同一个型号用倍率最低的那个分组。 */
-async function readVideoCatalog(source: CanvasModelSource) {
+async function readVideoCatalog(source: CanvasModelSource, offered: Set<string>) {
   const groups = [...await source.listGroups()].sort((left, right) => costOf(left.ratio) - costOf(right.ratio))
-  const listed = await mapWithConcurrency(groups, 3, (group) => readModelGroup(source, group))
+  const listed = await mapWithConcurrency(groups, 3, (group) => (
+    readModelGroup(source, group, offered, (model) => describeVideoModel(model, group.name) !== null)
+  ))
   const { groups: confirmed, incomplete } = confirmedModelGroups(listed)
   const found = new Map<string, CanvasVideoModel>()
   for (const { name, models } of confirmed) {
@@ -74,7 +76,7 @@ async function readVideoCatalog(source: CanvasModelSource) {
 }
 
 export async function loadVideoModels(source: CanvasModelSource): Promise<readonly CanvasVideoModel[]> {
-  return (await readVideoCatalog(source)).models
+  return (await readVideoCatalog(source, new Set())).models
 }
 
 export function buildVideoProviders(models: readonly CanvasVideoModel[]): readonly CanvasGenerationProvider[] {

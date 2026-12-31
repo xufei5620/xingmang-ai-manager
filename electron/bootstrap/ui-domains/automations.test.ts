@@ -157,6 +157,28 @@ async function createFixture(extras: Partial<UiDomainEnvironment> = {}, userData
   }
 }
 
+/**
+ * 假时钟上还挂着哪些定时器，各是哪里定的。`vi.getTimerCount()` 只说多了几个，
+ * 同一个文件里前面的用例收尾晚了、定到这一条的钟上来，也认不出来。
+ */
+function traceTimers(): () => string[] {
+  const pending = new Map<unknown, string>()
+  const { setTimeout: start, clearTimeout: stop } = globalThis
+  vi.stubGlobal('setTimeout', (callback: (...values: unknown[]) => void, delayMs?: number, ...values: unknown[]) => {
+    const timer = start(() => {
+      pending.delete(timer)
+      callback(...values)
+    }, delayMs)
+    pending.set(timer, `${delayMs} ms ${new Error().stack?.split('\n').slice(2, 8).map((line) => line.trim()).join(' < ')}`)
+    return timer
+  })
+  vi.stubGlobal('clearTimeout', (timer?: Parameters<typeof stop>[0]) => {
+    pending.delete(timer)
+    stop(timer)
+  })
+  return () => [...pending.values()]
+}
+
 /** 对话那边还有几份在听。 */
 function countListeners({ port }: ReturnType<typeof createFakeHostedChatPort>): () => number {
   const subscribe = port.subscribe.bind(port)
@@ -730,7 +752,10 @@ describe('automations runtime', () => {
 
 /** 点了「重启并安装」，新版本没装上，星芒还开着。 */
 describe('automations after a quit that was called off', () => {
-  afterEach(() => { vi.useRealTimers() })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
 
   function updateHost(currentVersion = '1.0.0', step: 'installing' | 'ready' | 'countdown' = 'installing'): Partial<UiDomainEnvironment> {
     return {
@@ -896,11 +921,11 @@ describe('automations after a quit that was called off', () => {
   async function openAt(hour: number, minute = 0, extras: Partial<UiDomainEnvironment> = {}) {
     const fixture = await createFixture(extras)
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: new Date(2026, 11, 26, hour, minute) })
-    return fixture
+    return { ...fixture, timers: traceTimers() }
   }
 
   it('runs on time again, sent nothing in between, and makes up once what came due in between', async () => {
-    const { runtime, chats, knock } = await openAt(8)
+    const { runtime, chats, knock, timers } = await openAt(8)
     const { service } = runtime
     const events: AutomationDomainEvent[] = []
     service.subscribe((event) => events.push(event))
@@ -908,7 +933,7 @@ describe('automations after a quit that was called off', () => {
     await runtime.prepareToQuit?.()
     await knock()
     expect(chats.turns).toHaveLength(0)
-    expect(vi.getTimerCount()).toBe(0)
+    expect(timers()).toEqual([])
     events.length = 0
     await runtime.quitAborted?.()
     await until(async () => expect(await service.getOverview()).toMatchObject({ ok: true, data: { tasks: [{ title: '日报' }], runs: [] } }))
@@ -976,7 +1001,7 @@ describe('automations after a quit that was called off', () => {
   })
 
   it('goes on only for whoever is signed in by then', async () => {
-    const { runtime, chats, switchTo } = await openAt(8)
+    const { runtime, chats, switchTo, timers } = await openAt(8)
     const { service } = runtime
     await service.createTask({ draft })
     await runtime.prepareToQuit?.()
@@ -985,7 +1010,7 @@ describe('automations after a quit that was called off', () => {
     await vi.advanceTimersByTimeAsync(2 * 3_600_000)
     expect(await service.getOverview()).toMatchObject({ ok: false, error: { code: 'UNAUTHENTICATED' } })
     expect(chats.turns).toHaveLength(0)
-    expect(vi.getTimerCount()).toBe(0)
+    expect(timers()).toEqual([])
 
     await runtime.prepareToQuit?.()
     await switchTo(bob)
@@ -996,7 +1021,7 @@ describe('automations after a quit that was called off', () => {
   })
 
   it('stops for good when the customer really quits afterwards', async () => {
-    const { runtime, chats, knock } = await openAt(8)
+    const { runtime, chats, knock, timers } = await openAt(8)
     const listening = countListeners(chats)
     const onEvent = vi.fn()
     runtime.service.subscribe(onEvent)
@@ -1004,7 +1029,7 @@ describe('automations after a quit that was called off', () => {
     await runtime.prepareToQuit?.()
     await runtime.quitAborted?.()
     await until(async () => expect((await runtime.service.getOverview()).ok).toBe(true))
-    expect(vi.getTimerCount()).toBeGreaterThan(0)
+    expect(timers()).not.toEqual([])
     expect(listening()).toBe(1)
 
     await runtime.prepareToQuit?.()
@@ -1014,7 +1039,7 @@ describe('automations after a quit that was called off', () => {
     await runtime.quitAborted?.()
     await vi.advanceTimersByTimeAsync(2 * 3_600_000)
     expect((await runtime.service.getOverview()).ok).toBe(false)
-    expect(vi.getTimerCount()).toBe(0)
+    expect(timers()).toEqual([])
     expect(listening()).toBe(0)
     expect(onEvent).not.toHaveBeenCalled()
     expect(chats.turns).toHaveLength(0)

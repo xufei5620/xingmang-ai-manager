@@ -1654,7 +1654,9 @@ describe('commands', () => {
     expect(fs.readdirSync(copies)).toHaveLength(1)
   })
 
-  it('brings the folder back whatever a command did to it, with random inputs', async () => {
+  // 这两条跟文件末尾那组一样分开跑：Windows 检查机上每轮要半秒，挤在一条里平时就要 13 到 20 秒，机器一慢就到 30 秒，
+  // 而且到了时限还在写盘，会把后面一条的文件夹也改乱。轮数没有少：25 轮和 40 轮。
+  it.each([1, 2, 3, 4, 5])('brings the folder back whatever a command did to it, with random inputs (part %i of 5)', async () => {
     const names = ['a.txt', 'b.txt', '目录/c.txt', '目录/深/d.txt']
     const contents = fc.array(fc.option(fc.constantFrom('', '一', '二二', 'x'.repeat(40)), { nil: null }), { minLength: names.length, maxLength: names.length })
     let round = 0
@@ -1679,10 +1681,10 @@ describe('commands', () => {
       expect(preview.ok).toBe(changed)
       if (preview.ok) await rollBack(service, { taskId: id })
       expect(names.map(read)).toEqual(start)
-    }), { numRuns: 25 })
+    }), { numRuns: 5 })
   })
 
-  it('brings the folder back however two or more commands overlap, with random inputs', async () => {
+  it.each([1, 2, 3, 4, 5])('brings the folder back however two or more commands overlap, with random inputs (part %i of 5)', async () => {
     const names = ['a.txt', 'b.txt', '目录/c.txt']
     const contents = fc.array(fc.option(fc.constantFrom('', '一', '二二', 'x'.repeat(40)), { nil: null }), { minLength: names.length, maxLength: names.length })
     const step = fc.oneof(
@@ -1717,7 +1719,7 @@ describe('commands', () => {
       expect(preview.ok).toBe(changed)
       if (preview.ok) await rollBack(service, { taskId: id })
       expect(names.map(read)).toEqual(start)
-    }), { numRuns: 40 })
+    }), { numRuns: 8 })
   })
 
   it('still undoes a backed-up file after a command, but only by explicit choice', async () => {

@@ -136,6 +136,8 @@ export function restoreQuitText(messages: ChatMessageRecord[], turnId: string, a
   for (const { index, content } of parts) {
     const message = messages[index]
     if (message.content === content) continue
-    messages[index] = { ...message, content, ...(index === end && message.status === 'completed' && stopped) }
+    // The tool may only say that it stopped. That words were shown is known here.
+    const unexplained = message.status === 'completed' || (message.status === 'stopped' && !message.stopReason)
+    messages[index] = { ...message, content, ...(index === end && unexplained && stopped) }
   }
 }

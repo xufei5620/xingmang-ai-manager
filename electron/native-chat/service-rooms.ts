@@ -179,9 +179,10 @@ function restoreQuitAnswers(
     } else if (!answer.requestFingerprint || !hasRetiredFingerprint(record, answer.requestFingerprint)) continue
     // Codex keeps its turn ID. The other two regenerate IDs, so require a
     // unique question inside the dispatch window, allowing whole-second clocks.
-    // A failure takes over the identity of its turn.
+    // A failure takes over the identity of its turn, and one that Codex cut short
+    // by itself counts as finished, which keeps none. The copy still knows it.
     const failed = receipt?.quota?.match
-    const nativeDigest = receipt ? receipt.nativeTurnDigest ?? (failed && 'turn' in failed ? failed.turn : undefined) : answer.nativeTurnDigest
+    const nativeDigest = receipt?.nativeTurnDigest ?? (failed && 'turn' in failed ? failed.turn : undefined) ?? answer.nativeTurnDigest
     let id = nativeDigest && nativeIds.get(nativeDigest)
     if (record.providerId !== 'codex') {
       const start = answer.startedAt.slice(0, 19)

@@ -115,16 +115,42 @@ describe('canvas service: models', () => {
 
   it.each([
     [1, '2', true], [0, 0, true], [1, 0.25, false], [1, 'unknown', false], [' ', 1, false], ['unknown', 4, false],
-  ] as const)('compares a listed image group (%s) with an empty group (%s)', async (ratio, missingRatio, usable) => {
-    const f = await canvasServiceFixture()
+  ] as const)('compares a listed image group (%s) with one that went empty (%s)', async (ratio, missingRatio, usable) => {
+    let time = Date.now()
+    const f = await canvasServiceFixture({ now: () => time })
+    let stopped = false
     vi.mocked(f.modelSource.listGroups).mockResolvedValue([{ name: '有', ratio }, { name: '缺', ratio: missingRatio }])
-    vi.mocked(f.modelSource.listModels).mockImplementation(async (group) => group === '有' ? ['gpt-image-2'] : [])
+    vi.mocked(f.modelSource.listModels).mockImplementation(async (group) => group === '缺' && stopped ? [] : ['gpt-image-2'])
     const { service } = f.open()
+    expect(dataOf(await service.getGenerationOptions()).imageGroupsIncomplete).toBeUndefined()
+    stopped = true
+    time += 6 * 60_000
     const options = dataOf(await service.getGenerationOptions())
     expect(options.imageGroupsIncomplete).toBe(true)
     expect(options.image.map(({ id }) => id)).toEqual(usable ? ['openai'] : [])
     if (!usable) expect(await service.generateImages(draw())).toMatchObject({ ok: false, error: { code: 'IMAGE_GROUP_UNREAD' } })
     expect(f.relay).not.toHaveBeenCalled()
+  })
+
+  it.each([0.25, 1, 4, 'unknown'])('does not keep asking to read again for a group (%s) that never had an image model', async (ratio) => {
+    const f = await canvasServiceFixture()
+    vi.mocked(f.modelSource.listGroups).mockResolvedValue([{ name: '有', ratio: 1 }, { name: '停用', ratio }])
+    vi.mocked(f.modelSource.listModels).mockImplementation(async (group) => group === '有' ? ['gpt-image-2'] : [])
+    const options = dataOf(await f.open().service.getGenerationOptions())
+    expect(options.imageGroupsIncomplete).toBeUndefined()
+    expect(options.image.map(({ id }) => id)).toEqual(['openai'])
+  })
+
+  it('still asks to read again when a dearer image group could not be read at all', async () => {
+    const f = await canvasServiceFixture()
+    vi.mocked(f.modelSource.listGroups).mockResolvedValue([{ name: '有', ratio: 1 }, { name: '坏', ratio: 2 }])
+    vi.mocked(f.modelSource.listModels).mockImplementation(async (group) => {
+      if (group === '坏') throw new Error('offline')
+      return ['gpt-image-2']
+    })
+    const options = dataOf(await f.open().service.getGenerationOptions())
+    expect(options.imageGroupsIncomplete).toBe(true)
+    expect(options.image.map(({ id }) => id)).toEqual(['openai'])
   })
 
   it('does not prepare a missing legacy group just to list a cheaper model', async () => {

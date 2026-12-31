@@ -53,6 +53,8 @@ export interface NativeChatCatalogDeps {
   readOptions(lease: UiAccountLease, provider: ServiceProviderId, folder?: string, resume?: DeepSeekResume): Promise<NativeChatResult<NativeChatProviderOptions>>
   listAccountModels(lease: UiAccountLease, provider: ServiceProviderId, resume?: DeepSeekResume): Promise<readonly string[]>
   attachments?: Pick<NativeChatAttachments, 'limits' | 'warnings'>
+  /** Why the models of the account could not be read. Only safe text. */
+  log?: (event: string, detail: { readonly providerId: string; readonly reason: string }) => void
   /** Also drops what is kept about the tools below this level. */
   forgetTool?(providerId?: ServiceProviderId): void
 }
@@ -271,6 +273,12 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     return availableProvider(id, native.data, models)
   }
 
+  // The page can only say that it failed. Whoever helps the customer has to see why.
+  function noteUnread(providerId: ServiceProviderId, error: unknown): void {
+    const reason = error instanceof NativeChatAdapterError ? `${error.code} ${error.message}` : 'UNKNOWN'
+    try { deps.log?.('native-chat.account-models.failed', { providerId, reason }) } catch { /* Keep the original error. */ }
+  }
+
   async function accountModels(lease: UiAccountLease, id: ServiceProviderId, resume?: DeepSeekResume): Promise<readonly string[]> {
     let models: readonly string[]
     try {
@@ -279,6 +287,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     } catch (error) {
       if (current(lease) && !(error instanceof NativeChatAdapterError && accountAnswered.has(error.code))) unread.add(id)
       else unread.delete(id)
+      if (current(lease)) noteUnread(id, error)
       // Also when the tool is missing: until the account answers, nobody knows whether
       // installing it would be of any use.
       if (error instanceof NativeChatAdapterError && isChatErrorCode(error.code)) {
@@ -295,6 +304,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
       throw new CatalogFault('PROVIDER_RESPONSE_FAILED', '暂时无法读取当前账号的可用模型，请稍后重试。')
     }
     if (models.length === 0) {
+      noteUnread(id, new NativeChatAdapterError('MODEL_UNAVAILABLE', '账号答复里没有这个工具能用的型号'))
       if (id === 'dsh') throw new CatalogFault('MODEL_UNAVAILABLE', '当前无法确认 DeepSeek 模型的付款分组，请重新选择可用模型。')
       throw new CatalogFault('TOOL_NOT_CONFIGURED', '当前账号没有可供这个工具使用的模型。')
     }

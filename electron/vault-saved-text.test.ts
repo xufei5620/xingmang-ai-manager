@@ -65,6 +65,16 @@ describe('text the customer saved in 0.2.27', () => {
     expect(read()).toEqual(before)
   })
 
+  it('does not repeat the line a prompt was named after', async () => {
+    const long = '一只橘猫坐在窗台上'.repeat(12) + '\n暖光'
+    await savePrompt(7, '一只橘猫坐在窗台上', '一只橘猫坐在窗台上')
+    await savePrompt(7, long.slice(0, 60), long)
+    // A name the customer typed stays, even when the prompt happens to begin with it.
+    await savePrompt(7, '橘猫', '橘猫坐在窗台上')
+    const [saved] = await inspectSavedText(context())
+    expect(await saved.readSaved()).toBe(['橘猫\n橘猫坐在窗台上', long, '一只橘猫坐在窗台上'].join('\n\n'))
+  })
+
   it('never shows what another account or the other site saved', async () => {
     writeIndex({ phrases: ['另一个人的'] }, 'xm-account:8')
     writeIndex({ phrases: ['另一站的'] }, 'api-account:7')
