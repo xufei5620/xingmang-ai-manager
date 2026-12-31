@@ -29,6 +29,7 @@ export default function register({ check, open }) {
       const { dataSettings } = await import('/xingmang/panels/host/settings/local/DataSettings.tsx')
       const ok = (data) => ({ ok: true, data })
       const calls = window.privacyCalls = []
+      const session = new Promise((resolve) => { window.finishPrivacyLogin = () => resolve(ok({ authenticated: true })) })
       const domains = {
         settings: {
           subscribe: () => () => {},
@@ -43,15 +44,19 @@ export default function register({ check, open }) {
       document.body.append(place)
       ReactDom.createRoot(place).render(dataSettings.render({
         domains, readyDomains: Object.keys(domains), openFeatures: new Set(['settings', 'help']),
-        account: { getSession: async () => ok({ authenticated: true }) },
+        account: { getSession: () => session },
         openPrivacyPolicy: () => calls.push('fallback'),
       }))
     }, client.url())
     const privacy = page.locator('#privacy-test')
     await privacy.getByText('两项均已关闭').waitFor()
     assert.doesNotMatch(await privacy.innerText(), /占用空间|查看备份|运行日志/)
+    assert.equal(await privacy.getByRole('switch').count(), 2)
+    assert.equal(await privacy.getByRole('button', { name: '查看隐私政策' }).count(), 1)
     assert.deepEqual(await page.evaluate(() => window.privacyCalls), [])
+    await page.evaluate(() => window.finishPrivacyLogin())
     const terms = privacy.getByRole('button', { name: '查看用户协议', exact: true })
+    await terms.waitFor()
     assert.equal(await terms.count(), 1)
     await terms.click()
     await privacy.getByRole('button', { name: '查看隐私政策', exact: true }).click()

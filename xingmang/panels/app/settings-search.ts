@@ -155,9 +155,12 @@ export function matchSettingTargets(features: OpenFeatures, query: string, unava
     const page = block(label, '.xm-settings-header h1', privacyOnly ? undefined : pageAliases[section])
     const targets = privacyOnly ? [page, ...privacyControls] : [page, ...items[section]]
     if (section === 'privacy') {
-      // 登录前的设置只开放本机几页。登录后两份文件共用一行，定位要用完整行名。
-      const terms = features.has('help') && available('diagnostics') && !(privacyOnly && only)
-      targets.push(terms ? row('用户协议和隐私政策', '查看用户协议 查看隐私政策') : row('隐私政策', '查看隐私政策'))
+      // 登录前只开放本机设置。登录状态稍后读到时，同一行会补上用户协议，定位不能依赖当时的标题。
+      const localOnly = privacyOnly && only !== undefined
+      const terms = !localOnly && features.has('help') && available('diagnostics')
+      targets.push(terms
+        ? block('用户协议和隐私政策', '.settings-policy', '查看用户协议 查看隐私政策')
+        : block('隐私政策', '.settings-policy', '查看隐私政策'))
     }
     if (section === 'usage') targets.push(...usageSearchOptions(available('supportsConversations')))
     for (const item of targets) {

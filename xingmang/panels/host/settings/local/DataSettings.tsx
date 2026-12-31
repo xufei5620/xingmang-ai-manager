@@ -91,7 +91,8 @@ function DataSettings(props: DataSettingsProps) {
   const readSession = useCallback(() => props.account.getSession(), [props.account])
   const checkSession = !hasDeviceData && !!(diagnostics || windowLinks)
   const { data: session } = useLoaded(readSession, { enabled: checkSession })
-  const snapshot = data.status === 'ready' && !(checkSession && session.status === 'loading') ? data.value : null
+  // 登录状态只影响协议入口，不能让本机的隐私开关和政策等它。
+  const snapshot = data.status === 'ready' ? data.value : null
   const reportsUnavailable = snapshot?.unavailable.includes('sendErrorReports')
   const usageUnavailable = snapshot?.unavailable.includes('shareUsageStatistics')
   useConfirmProblemNotice(props.intent?.kind === 'reporting-notice' && !!snapshot && !reportsUnavailable && !usageUnavailable && savingPrivacy.length === 0)

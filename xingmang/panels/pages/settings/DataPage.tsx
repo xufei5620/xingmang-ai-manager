@@ -148,11 +148,10 @@ function PrivacyRows(props: PrivacyProps) {
 
 function PolicyRow({ onOpenTerms, onOpenPolicy }: Pick<PrivacyProps, 'onOpenTerms' | 'onOpenPolicy'>) {
   if (!onOpenPolicy) return null
-  if (!onOpenTerms) return <SettingsRow title="隐私政策"><Button aria-label="查看隐私政策" onClick={onOpenPolicy}>查看</Button></SettingsRow>
   return (
-    <SettingsRow title="用户协议和隐私政策" className="wraps">
-      <Button onClick={onOpenTerms}>查看用户协议</Button>
-      <Button onClick={onOpenPolicy}>查看隐私政策</Button>
+    <SettingsRow title={onOpenTerms ? '用户协议和隐私政策' : '隐私政策'} className="settings-policy wraps">
+      {onOpenTerms && <Button onClick={onOpenTerms}>查看用户协议</Button>}
+      <Button aria-label="查看隐私政策" onClick={onOpenPolicy}>{onOpenTerms ? '查看隐私政策' : '查看'}</Button>
     </SettingsRow>
   )
 }
@@ -202,7 +201,7 @@ export function DataPage(props: DataPageProps) {
         <PrivacyRows {...props} />
         <SettingsRow title="运行日志"><Button aria-label="查看运行日志" onClick={props.onOpenLogs}>查看</Button></SettingsRow>
         {legalDocuments?.length ? (
-          <SettingsRow title="用户协议和隐私政策"><Button aria-label="查看用户协议和隐私政策" onClick={() => setDialog('legal')}>查看</Button></SettingsRow>
+          <SettingsRow title="用户协议和隐私政策" className="settings-policy"><Button aria-label="查看用户协议和隐私政策" onClick={() => setDialog('legal')}>查看</Button></SettingsRow>
         ) : <PolicyRow {...props} />}
       </SettingsCard>
       {dialog === 'backups' && <BackupDialog backups={props.backups} limit={props.backupLimit} {...props.backupHandlers} onClose={closeDialog} />}

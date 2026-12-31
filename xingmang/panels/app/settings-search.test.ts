@@ -35,6 +35,14 @@ describe('privacy documents and version reports', () => {
     expect(matchSearchEntries(pageSearchEntries, features, '用户协议')).toEqual([])
     expect(matchSearchEntries(pageSearchEntries, features, '隐私政策')[0]?.setting).toMatchObject({ label: '隐私政策' })
   })
+
+  it('finds only the policy in the local settings available before login even when help is ready', () => {
+    const local = new Set(['privacy', 'general'] as const)
+    const unavailable = new Set(['deviceData', 'storage'])
+    expect(matchSettingTargets(allFeatures, '用户协议', unavailable, local)).toEqual([])
+    expect(matchSettingTargets(allFeatures, '隐私政策', unavailable, local)).toMatchObject([{ label: '隐私政策' }])
+    expect(matchSettingTargets(allFeatures, '版本报告', unavailable, local)).toMatchObject([{ label: '登录后的版本报告' }])
+  })
 })
 
 describe('shortcut searches in settings and global search', () => {
