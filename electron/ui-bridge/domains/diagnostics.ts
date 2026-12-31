@@ -79,6 +79,11 @@ export const diagnosticsDomain = defineUiDomain<DiagnosticsDomainService>()({
         return { bytes }
       },
     },
+    releaseSupportScreenshot: {
+      log: 'secret',
+      login: 'optional',
+      input: (value) => ({ screenshotId: requireSingleLineId(requirePlainObject(value, ['screenshotId'], '截图').screenshotId, '截图') }),
+    },
     copySupportMessage: {
       log: 'secret',
       login: 'optional',

@@ -259,7 +259,7 @@ const uiDomainMethods = {
     'getCheckState', 'startCheck', 'stopCheck', 'fixIssue', 'undoFix', 'installOptional',
     'listLogs', 'openLogFolder', 'exportLogs', 'copyLog', 'exportBundle', 'revealExport',
     'getServiceStatus', 'getSupportContact', 'getSupportDraft', 'saveSupportDraft',
-    'createSupportReport', 'captureWindow', 'attachSupportScreenshot', 'copySupportMessage', 'copyText', 'openLink',
+    'createSupportReport', 'captureWindow', 'attachSupportScreenshot', 'releaseSupportScreenshot', 'copySupportMessage', 'copyText', 'openLink',
   ],
 
   // 这台电脑上的提示（deviceNotices）

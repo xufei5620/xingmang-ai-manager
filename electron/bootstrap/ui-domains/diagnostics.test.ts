@@ -653,6 +653,34 @@ describe('diagnostics domain', () => {
     expect(support.copy).toHaveBeenLastCalledWith(expect.any(String), undefined)
   })
 
+  it.each(['paste', 'capture'])('releases a removed %s without dropping the text or the report', async (source) => {
+    const { service, support } = createFixture()
+    const image = source === 'paste' ? await service.attachSupportScreenshot({ bytes: screenshotPng }) : await service.captureWindow()
+    const info = await service.createSupportReport()
+    if (!image.ok || !info.ok) throw new Error('missing setup')
+    const { screenshotId } = image.data
+    expect(info.data.screenshotAvailable).toBe(true)
+    expect(await service.releaseSupportScreenshot({ screenshotId })).toEqual({ ok: true, data: { released: true } })
+    expect(await service.copySupportMessage({ topic: 'problem', text: '保留文字', reportId: info.data.reportId, screenshotId }))
+      .toEqual({ ok: true, data: { screenshotIncluded: false, screenshotMissing: true } })
+    expect(support.copy).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(info.data.report), undefined)
+    expect(await service.createSupportReport()).toMatchObject({ ok: true, data: { screenshotAvailable: false } })
+  })
+
+  it('ignores a repeated release of an older screenshot after attaching another one while signed out', async () => {
+    const { service, support } = createFixture({}, null)
+    const before = await service.captureWindow()
+    if (!before.ok) throw new Error('no capture')
+    const old = { screenshotId: before.data.screenshotId }
+    await service.releaseSupportScreenshot(old)
+    const after = await service.attachSupportScreenshot({ bytes: screenshotPng })
+    if (!after.ok) throw new Error('no paste')
+    expect(await service.releaseSupportScreenshot(old)).toEqual({ ok: true, data: { released: false } })
+    expect(await service.copySupportMessage({ topic: 'problem', text: '新图', reportId: null, screenshotId: after.data.screenshotId }))
+      .toEqual({ ok: true, data: { screenshotIncluded: true } })
+    expect(support.copy).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('新图'), Buffer.from('normalized'))
+  })
+
   it('refuses invalid or oversized pasted pictures without replacing a good capture', async () => {
     const { service, support } = createFixture()
     const shot = await service.captureWindow()
@@ -1137,6 +1165,15 @@ describe('diagnostic and support output privacy', () => {
 })
 
 describe('diagnostics input', () => {
+  it('requires a bounded screenshot id for release even without a login and keeps it out of logs', () => {
+    const method = diagnosticsDomain.methods.releaseSupportScreenshot
+    expect(method.log).toBe('secret')
+    expect(method.login).toBe('optional')
+    for (const screenshotId of [null, '', ' ', 'a\nb', 'a'.repeat(129)]) {
+      expect(() => method.input({ screenshotId })).toThrow()
+    }
+  })
+
   it('only accepts bounded pasted screenshot bytes and keeps them out of logs', () => {
     const method = diagnosticsDomain.methods.attachSupportScreenshot
     expect(method.log).toBe('secret')
@@ -1158,6 +1195,7 @@ describe('diagnostics input', () => {
       revealExport: { exportId: 'a' },
       saveSupportDraft: { topic: 'suggestion', text: 'x', includeReport: false },
       attachSupportScreenshot: { bytes: new Uint8Array(screenshotPng) },
+      releaseSupportScreenshot: { screenshotId: 'shot' },
       copySupportMessage: { topic: 'problem', text: 'x', reportId: null, screenshotId: null },
       copyText: { text: 'x' },
       openLink: { link: 'support' },

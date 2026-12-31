@@ -83,6 +83,9 @@ export function useSupportDraft({ accountScope, signedIn, domains: { diagnostics
     display(next)
     const previous = memory.draft
     memory.draft = next.text || next.screenshot ? next : null
+    // 移除截图和确认发送都走这里。仅关闭弹窗时仍要能接着编辑。
+    const screenshotId = previous?.screenshot?.id
+    if (screenshotId && !next.screenshot) void settle(() => diagnostics.releaseSupportScreenshot({ screenshotId }))
     const { topic, text, includeReport } = next
     const changed = !previous || previous.text !== text || previous.topic !== topic || previous.includeReport !== includeReport
     if (memory.loaded && (text || previous?.text) && changed) void save(next)

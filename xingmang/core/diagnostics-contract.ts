@@ -162,6 +162,8 @@ export interface DiagnosticsDomainService {
   createSupportReport(): Promise<UiResult<DiagnosticsSupportInfo, DiagnosticsErrorCode>>
   captureWindow(): Promise<UiResult<DiagnosticsScreenshot, DiagnosticsErrorCode>>
   attachSupportScreenshot(input: { readonly bytes: Uint8Array }): Promise<UiResult<DiagnosticsScreenshot, DiagnosticsErrorCode>>
+  /** 只释放指定的原图。已清除或已换图时返回 released: false。 */
+  releaseSupportScreenshot(input: { readonly screenshotId: string }): Promise<UiResult<{ readonly released: boolean }, DiagnosticsErrorCode>>
   copySupportMessage(input: DiagnosticsCopySupportInput): Promise<UiResult<{ readonly screenshotIncluded: boolean; readonly screenshotMissing?: true }, DiagnosticsErrorCode>>
   /** 复制一条日志。内容由主进程写，跟导出的一样不带聊天内容。 */
   copyLog(input: { readonly entryId: string }): Promise<UiResult<{ readonly copied: true }, DiagnosticsErrorCode>>

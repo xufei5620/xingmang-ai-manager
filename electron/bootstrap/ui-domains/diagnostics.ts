@@ -574,6 +574,12 @@ export function createDiagnosticsRuntime(environment: UiDomainEnvironment): UiDo
         return failed('READ_FAILED', unreadable)
       }
     },
+    async releaseSupportScreenshot({ screenshotId }) {
+      // 移除通知可能晚于下一张截图，只放掉客户当时看到的那一张。
+      const released = screenshot?.id === screenshotId
+      if (released) screenshot = null
+      return ok({ released })
+    },
     copySupportMessage: ({ topic, text, reportId, screenshotId }) => guarded('support.copy-failed', 'WRITE_FAILED', '复制失败，请重试', async () => {
       if (reportId !== null && report?.id !== reportId) return failed('NOT_FOUND', '诊断报告已过期，请重新生成')
       // 重新登录后，界面仍有缩略图也不代表原图还在。只复制对得上编号的那张，不让旧编号挡住文字。
