@@ -304,6 +304,13 @@ describe('main window controls', () => {
     expect(resolveRecoveredWindowBounds(result.bounds, result.bounds, [left, right], 1, windows)).toBeNull()
   })
 
+  it('keeps the full height when the main part of a spanning window fits and the Mac buttons are on the shorter screen', () => {
+    const left = { id: 2, workArea: { x: -1366, y: 0, width: 1366, height: 728 } }
+    const bounds = { x: -1060, y: 40, width: 2320, height: 900 }
+    const controls = { ...mac, zoom: calculateUiZoom(bounds.width) }
+    expect(resolveWindowPlacement(state({ bounds }), [left, primary], 1, controls).bounds).toEqual(bounds)
+  })
+
   it.each([
     { bounds: { x: 8, y: 10, width: 1080, height: 710 }, width: 1093, height: 582 },
     { bounds: { x: 0, y: 0, width: 1280, height: 900 }, width: 1280, height: 672 },

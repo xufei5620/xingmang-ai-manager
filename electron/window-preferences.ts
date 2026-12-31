@@ -27,6 +27,8 @@ export interface WindowControlLayout {
   zoom: number
 }
 
+export type ClosePromptCheck = 'prompt' | 'reveal'
+
 export interface WindowPlacement {
   bounds: WindowBounds
   minimumSize: { width: number; height: number }
@@ -295,7 +297,7 @@ function closePromptVisible(bounds: WindowBounds, areas: readonly WindowBounds[]
 }
 
 export function fitMainWindowBounds(
-  bounds: WindowBounds, displays: readonly WindowDisplay[], controls: WindowControlLayout, closing = false,
+  bounds: WindowBounds, displays: readonly WindowDisplay[], controls: WindowControlLayout, closeCheck?: ClosePromptCheck,
 ): WindowBounds | null {
   const occupied = displays.filter(({ workArea }) => parseBounds(workArea) && intersectionArea(bounds, workArea) > 0)
   const display = mostVisibleDisplay(bounds, occupied)
@@ -305,10 +307,17 @@ export function fitMainWindowBounds(
   const area = display.workArea
   // 关闭键已整块核过。只有相邻屏确实补了宽度，才允许它右边的空白越界。
   const spans = areas.some(({ x, width }) => x < area.x || x + width > area.x + area.width)
-  const padding = controls.customWindowButtons ? CLOSE_BUTTON_RIGHT_INSET * controls.zoom : 0
+  const content = controls.platform === 'win32' && controls.customWindowButtons
+    ? { ...bounds, width: bounds.width - CLOSE_BUTTON_RIGHT_INSET * controls.zoom }
+    : bounds
   const tooWide = controls.platform === 'win32' && bounds.width > area.width
-    && (!spans || !isCoveredByWorkAreas({ ...bounds, width: bounds.width - padding }, areas.map(({ x, width }) => ({ ...bounds, x, width }))))
-  if (tooWide || (closing && !closePromptVisible(bounds, areas, controls.zoom))) {
+    && (!spans || !isCoveredByWorkAreas(content, areas.map(({ x, width }) => ({ ...bounds, x, width }))))
+  // 左右屏高度不一时，矮屏可能只托着窗口的一侧（包括 Mac 的红黄绿按钮）。
+  // 询问期间要容得下最长的提示。取消或从托盘唤出后，只要主体在高屏里、两屏
+  // 连起来放得下最小可用高度，就保留跨屏摆法。只露出标题栏的窗口仍须收回。
+  if (spans && !tooWide && closeCheck !== 'prompt' && bounds.y >= area.y && bounds.y + bounds.height <= area.y + area.height
+    && isCoveredByWorkAreas({ ...content, height: mainWindowMinimumSize(bounds).height }, areas)) return bounds
+  if (tooWide || (closeCheck && !closePromptVisible(bounds, areas, controls.zoom))) {
     return positionInWorkArea(area, Math.min(bounds.width, area.width), Math.min(bounds.height, area.height), bounds)
   }
   // 三键横跨接缝时，逐块排除不影响按钮的屏，避免把下方的第三块屏算进共同高度。

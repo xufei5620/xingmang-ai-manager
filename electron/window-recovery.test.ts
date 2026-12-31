@@ -312,6 +312,84 @@ describe('macOS menu bar recovery', () => {
 })
 
 describe('main window reveal', () => {
+  function spanningWindow(platform: string, x = -1060, width = 2320, leftWidth = 1366) {
+    const bounds = { x, y: 40, width, height: 900 }
+    const displays = [laptop, { id: 2, workArea: { x: -leftWidth, y: 0, width: leftWidth, height: 728 } }]
+    const screen = fakeScreen(displays)
+    const main = fakeWindow({ bounds })
+    const events = Object.assign(new EventEmitter(), main.window, { isVisible: () => true, show: vi.fn(), focus: vi.fn() })
+    const browser = events as unknown as BrowserWindow
+    const controls = { platform, customWindowButtons: true, zoom: calculateUiZoom(bounds.width) }
+    watchMainWindowRecovery(browser, () => recoverOffscreenWindow(browser, screen, controls))
+    return { bounds, displays, screen, main, events, browser, controls }
+  }
+
+  it.each(['win32', 'darwin', 'linux'])('restores the spanning layout after cancelling or hiding on %s', async (platform) => {
+    const { bounds, screen, main, events, browser, controls } = spanningWindow(platform)
+    const prompt = vi.fn(async () => {
+      // 长提示可能把按钮推到最底下，询问期间仍要让它落在工作区里。
+      const current = main.bounds()
+      const promptLeft = current.x + (current.width - 440 * controls.zoom) / 2
+      expect(current.y + current.height).toBeLessThanOrEqual(promptLeft < 0 ? 728 : 1040)
+      return 'cancel' as const
+    })
+    const hide = vi.fn()
+    const readPreference = vi.fn<() => 'ask' | 'tray'>()
+    const lifecycle = createWindowLifecycle({
+      readPreference, trayAvailable: () => true,
+      requestCloseDecision: prompt, show: () => revealMainWindow(browser), hide, quit: vi.fn(), onError: vi.fn(),
+      prepareToQuit: async () => {}, flushWindowState: async () => {},
+    })
+    lifecycle.attach(events, new EventEmitter())
+    for (const choice of ['ask', 'tray'] as const) {
+      readPreference.mockReturnValue(choice)
+      events.emit('close', { preventDefault: vi.fn() })
+      const duringClose = main.bounds()
+      expect(recoverOffscreenWindow(browser, screen, controls)).toBeNull()
+      expect(main.bounds()).toEqual(duringClose)
+      expect(preferredWindowBounds(browser, main.bounds())).toEqual(bounds)
+      expect(await lifecycle.requestClose()).toBe(choice === 'ask' ? 'cancelled' : 'hidden')
+      if (choice === 'tray') revealMainWindow(browser)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(main.bounds()).toEqual(bounds)
+      for (let i = 0; i < 3; i += 1) {
+        revealMainWindow(browser)
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        expect(main.bounds()).toEqual(bounds)
+      }
+    }
+    expect(prompt).toHaveBeenCalledOnce()
+    expect(hide).toHaveBeenCalledOnce()
+    lifecycle.dispose()
+  })
+
+  it.each(['move', 'unplug'])('rechecks the last placement after a %s while the close decision is pending', async (change) => {
+    const { bounds, displays, main, events, browser } = spanningWindow('win32')
+    events.emit('close')
+    const moved = { x: 100, y: 15, width: 1280, height: 720 }
+    if (change === 'move') main.window.setBounds(moved)
+    else displays.pop()
+    revealMainWindow(browser)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(main.bounds()).toEqual(change === 'move' ? moved : { ...bounds, x: 0, width: 1920 })
+    expect(preferredWindowBounds(browser, main.bounds())).toEqual(change === 'move' ? moved : bounds)
+  })
+
+  it.each([
+    { x: -1060, width: 2320 },
+    { x: -1510, width: 3440 },
+  ])('protects a second close before the queued reveal runs and restores width $width on show', async ({ x, width }) => {
+    const { bounds, main, events, browser } = spanningWindow('win32', x, width, 1600)
+    events.emit('close')
+    revealMainWindow(browser)
+    events.emit('close')
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(main.bounds()).toEqual({ ...bounds, x: 0, width: 1920 })
+    events.emit('show')
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(main.bounds()).toEqual(bounds)
+  })
+
   it.each([
     { platform: 'win32', x: -1040, expected: 0 },
     { platform: 'darwin', x: 1820, expected: 720 },
