@@ -100,6 +100,70 @@ function writeBackupManifestFixture(
 }
 
 describe('ConfigBackupStore', () => {
+  it.each([
+    'env_key = "FIXTURE_ENV"',
+    'experimental_bearer_token = "fixture-bearer"',
+    'http_headers = { Authorization = "fixture-header" }',
+    'env_http_headers = { Authorization = "FIXTURE_HEADER" }',
+    'auth = { command = "fixture" }',
+    'query_params = { token = "fixture-query" }',
+  ])('does not attribute a DeepSeek provider with its own credentials to the auth file: %s', source => {
+    const { home, userData } = fixture()
+    const [config, auth] = providerConfigPaths('codex', fixtureProviderRoots(home))
+    writeConfig(config, `model_provider = "ds"\n[model_providers.ds]\nbase_url = "https://api.deepseek.com"\n${source}\n`)
+    writeConfig(auth, JSON.stringify({ OPENAI_API_KEY: 'fixture-managed' }))
+    const account = { accountId: 'fixture', accountName: 'fixture', keyDigests: new Set([apiKeyDigest('fixture-managed')]) }
+    const store = new ConfigBackupStore({ userDataDirectory: userData, homeDirectory: home })
+    const created = store.create('codex', 'pre-save', undefined, account, true)
+    const expected = { keyOwnership: 'unknown', keyAccountName: null, valid: true }
+    expect(created).toMatchObject(expected)
+    expect(store.list(account)).toMatchObject([expected])
+    expect(store.inspect(created.id, account)).toMatchObject(expected)
+    const manifest = fs.readFileSync(path.join(userData, 'backups', created.id, 'manifest.json'), 'utf8')
+    expect(JSON.parse(manifest)).not.toHaveProperty('key')
+    expect(manifest).not.toContain('fixture-managed')
+  })
+
+  it('rechecks older DeepSeek owner records against the saved files without rewriting them', () => {
+    const { store, id, directory } = switchFromDeepSeek()
+    const file = path.join(directory, 'manifest.json')
+    const manifest = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const digest = apiKeyDigest('fixture-managed')
+    const account = { accountId: 'fixture', accountName: 'fixture', keyDigests: new Set([digest]) }
+    for (const key of [{ digest: null }, { digest }, undefined]) {
+      const legacy = JSON.stringify({ ...manifest, key })
+      fs.writeFileSync(file, legacy)
+      const expected = { id, keyOwnership: 'unknown', keyAccountName: null, valid: true }
+      expect(store.list(account)).toMatchObject([expected])
+      expect(store.inspect(id, account)).toMatchObject(expected)
+      expect(fs.readFileSync(file, 'utf8')).toBe(legacy)
+    }
+  })
+
+  it('does not mistake a login or a conflicting saved key for absent credentials', () => {
+    const { home, userData } = fixture()
+    const [config, auth] = providerConfigPaths('codex', fixtureProviderRoots(home))
+    writeConfig(config, 'model_provider = "ds"\n[model_providers.ds]\nbase_url = "https://api.deepseek.com"\nrequires_openai_auth = true\n')
+    const store = new ConfigBackupStore({ userDataDirectory: userData, homeDirectory: home })
+    for (const data of [{ tokens: { access_token: 'fixture-access', id_token: 'fixture-id' } }, { OPENAI_API_KEY: 'fixture-key' }]) {
+      writeConfig(auth, JSON.stringify(data))
+      const { id } = store.create('codex', 'pre-save', undefined, null, true)
+      const file = path.join(userData, 'backups', id, 'manifest.json')
+      const manifest = JSON.parse(fs.readFileSync(file, 'utf8'))
+      fs.writeFileSync(file, JSON.stringify({ ...manifest, key: { digest: null } }))
+      expect(store.list().find(entry => entry.id === id)?.keyOwnership).toBe('unknown')
+      expect(store.inspect(id).keyOwnership).toBe('unknown')
+    }
+  })
+
+  it('uses only the active provider for an undo with a known key', () => {
+    const { store, id } = switchFromDeepSeek()
+    const account = { accountId: 'fixture', accountName: 'fixture', keyDigests: new Set([apiKeyDigest('fixture')]) }
+    const { preRestoreBackupId } = store.restoreDeepSeekSwitch(id, account)
+    expect(store.inspect(preRestoreBackupId, account).keyOwnership).toBe('current')
+    expect(store.list(account).find(entry => entry.id === preRestoreBackupId)?.keyOwnership).toBe('current')
+  })
+
   it('restores a DeepSeek env_key setup without auth.json and can undo the restore', () => {
     const { store, id, auth, read, original, switched } = switchFromDeepSeek()
     expect(store.inspect(id).files[1]).toMatchObject({ existed: false, backupRelativePath: null })

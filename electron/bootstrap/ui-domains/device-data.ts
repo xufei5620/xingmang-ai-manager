@@ -1,7 +1,7 @@
 import path from 'node:path'
 import { restoreAccountBackup } from '../../account-backup-restore'
-import { readCurrentBackupAccountContext } from '../../backup-account-context'
-import { DeepSeekRestoreChangedError, MAX_RETAINED_BACKUPS, type ConfigBackupReason } from '../../backups'
+import { currentBackupAccount, readCurrentBackupAccountContext } from '../../backup-account-context'
+import { DeepSeekRestoreChangedError, MAX_RETAINED_BACKUPS, type ConfigBackupKeyOwnership, type ConfigBackupReason } from '../../backups'
 import { readBoundedUtf8File } from '../../bounded-file'
 import { activeProviderIds, isActiveProviderId } from '../../catalog'
 import { ensureSafeDataDirectory } from '../../safe-local-data'
@@ -117,17 +117,23 @@ export function createDeviceDataRuntime(
         return { created }
       }),
       restoreBackup: ({ backupId, acceptOtherOwner }) => settle('restore', new DeviceDataError('RESTORE_FAILED', '还原未完成，请关闭正在使用的工具后重试'), async () => {
+        const identity = currentBackupAccount(hostOptions, client)
+        function checkOwner(owner: ConfigBackupKeyOwnership) {
+          if (currentBackupAccount(hostOptions, client) !== identity || (!acceptOtherOwner && owner !== 'current' && owner !== 'none')) {
+            throw new DeviceDataError('OTHER_OWNER', '此备份中的 API Key 可能不属于当前账号，请重新打开备份列表确认', false)
+          }
+        }
         const context = await readCurrentBackupAccountContext(hostOptions, client)
         const entry = backupStore.list(context).find(({ id }) => id === backupId)
-        const owner = entry?.keyOwnership ?? 'unknown'
-        if (!acceptOtherOwner && owner !== 'current' && owner !== 'none') {
-          throw new DeviceDataError('OTHER_OWNER', '此备份中的 API Key 可能不属于当前账号，请重新打开备份列表确认', false)
-        }
+        checkOwner(entry?.keyOwnership ?? 'unknown')
         try {
           // 换 DeepSeek 来源时存的是三个文件，还原它、再撤销那次还原都要在原有写入队列内重新核对。别的备份走原路径。
-          const store = entry?.valid && entry.provider === 'codex' && (entry.reason === 'pre-save' || entry.reason === 'pre-restore') && entry.fileCount === 3
-            ? { restore: backupStore.restoreDeepSeekSwitch.bind(backupStore) }
-            : backupStore
+          const deepSeek = entry?.valid && entry.provider === 'codex' && (entry.reason === 'pre-save' || entry.reason === 'pre-restore') && entry.fileCount === 3
+          const store: Pick<typeof backupStore, 'restore'> = {
+            restore: (id, current) => deepSeek
+              ? backupStore.restoreDeepSeekSwitch(id, current, checkOwner)
+              : backupStore.restore(id, current, undefined, checkOwner),
+          }
           const { provider } = await restoreAccountBackup({ options: hostOptions, accountService: client, backupStore: store, service: systemService, runtimeLog }, backupId)
           return { providerId: provider }
         } catch (error) {

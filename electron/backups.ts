@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer'
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -6,9 +7,10 @@ import * as TOML from '@iarna/toml'
 import { readBoundedFileSync, readBoundedUtf8FileSync } from './bounded-file'
 import { readDirectoryEntriesSync } from './bounded-directory'
 import { isProviderId, isRetiredProviderId, type ProviderId } from './catalog'
+import { isCodexAuthBroken } from './cli-config-health'
 import { providerConfigRoot, type ProviderConfigRoots } from './codex-home'
-import { classifyCodexConfigProfile, codexDeepSeekConfigSnapshotName, inspectProviderConfig, providerConfigPaths } from './config-files'
-import { assertSafeConfigPath, withoutByteOrderMark } from './config-files-context'
+import { classifyCodexConfigProfile, codexDeepSeekConfigSnapshotName, codexLegacyProfileSelected, inspectProviderConfig, providerConfigPaths } from './config-files'
+import { assertSafeConfigPath, isJsonRecord, withoutByteOrderMark } from './config-files-context'
 import { noteToolConfigWrite } from './config-read-cache'
 import { installedPackageSite } from './installed-package-site'
 import { accountSiteFor, type PackageSite } from './package-site'
@@ -44,8 +46,8 @@ export interface ConfigBackupFileV2 extends ConfigBackupFile {
 
 /**
  * 备份那一刻配置里那把 Key 的归属。`digest` 是 Key 的 SHA-256：同目录的备份文件
- * 本来就存着 Key 明文，多存一份摘要不增加暴露面，却让列表不必逐个解析四家 CLI
- * 的配置格式。`accountId` / `accountName` 只在那把 Key 正是当时登录账号由本软件
+ * 本来就存着 Key 明文，多存一份摘要不增加暴露面。Codex 还要核对生效的来源。
+ * `accountId` / `accountName` 只在那把 Key 正是当时登录账号由本软件
  * 签发的那把时才记，缺省 = 不知道是谁的。旧版本读到这个字段会直接忽略。
  */
 export interface ConfigBackupKeyRecord {
@@ -74,6 +76,8 @@ export type ConfigBackupManifest = ConfigBackupManifestV1 | ConfigBackupManifest
  * 没登录又说不出是谁的。
  */
 export type ConfigBackupKeyOwnership = 'current' | 'other' | 'none' | 'unknown'
+
+type CheckBackupOwner = (owner: ConfigBackupKeyOwnership) => void
 
 export interface ConfigBackupPruneResult {
   removed: number
@@ -710,15 +714,67 @@ export class DeepSeekRestoreChangedError extends Error {
   }
 }
 
-function readCodexProfile(file: string, sha256?: string | null) {
+function readCodexBytes(file: string, sha256?: string | null): Buffer {
   const bytes = readBoundedFileSync(file, MAX_BACKUP_FILE_BYTES, '备份文件')
   if (sha256 !== undefined && createHash('sha256').update(bytes).digest('hex') !== sha256) throw new DeepSeekRestoreChangedError()
+  return bytes
+}
+
+function readCodexProfile(file: string, sha256?: string | null) {
+  const bytes = readCodexBytes(file, sha256)
+  if (!isUtf8(bytes)) throw new DeepSeekRestoreChangedError()
   const text = withoutByteOrderMark(bytes.toString('utf8'))
   try {
-    return { text, profile: classifyCodexConfigProfile(TOML.parse(text), '') }
+    const parsed = TOML.parse(text)
+    return { text, parsed, profile: classifyCodexConfigProfile(parsed, '') }
   } catch {
     // TOML errors can quote the customer's configuration.
     throw new DeepSeekRestoreChangedError()
+  }
+}
+
+// Keep in step with carriesCodexProviderCredentials in config-files.ts. Never resolve
+// an environment variable or execute a provider's auth command to infer ownership.
+function usesCodexAuthFile(config: Record<string, unknown>): boolean {
+  if (codexLegacyProfileSelected(config)
+    || (config.cli_auth_credentials_store !== undefined && config.cli_auth_credentials_store !== 'file')
+    || (config.forced_login_method !== undefined && config.forced_login_method !== 'api')) return false
+  const name = config.model_provider ?? 'openai'
+  const providers = config.model_providers ?? {}
+  if (typeof name !== 'string' || !name || name.trim() !== name || !isJsonRecord(providers)) return false
+  if (!Object.hasOwn(providers, name)) return name === 'openai'
+  const active = providers[name]
+  return isJsonRecord(active) && ![
+    'env_key', 'env_key_instructions', 'experimental_bearer_token', 'auth', 'gateway_oauth', 'aws',
+    'http_headers', 'env_http_headers', 'query_params', 'api_key',
+  ].some(field => Object.hasOwn(active, field))
+}
+
+// Old manifests only recorded OPENAI_API_KEY. Check the saved pair, not the live
+// settings or the inactive switch snapshot. An omitted record means "ask first".
+function verifiedBackupKey(directory: string, manifest: ConfigBackupManifest): ConfigBackupKeyRecord | undefined {
+  if (manifest.version !== 2 || !manifest.key) return
+  if (manifest.provider !== 'codex') return manifest.key
+  const config = manifest.files.find(file => file.targetRelativePath === 'config.toml')
+  const auth = manifest.files.find(file => file.targetRelativePath === 'auth.json')
+  if (!config || !auth) return
+  try {
+    if (config.backupRelativePath) {
+      const { parsed } = readCodexProfile(path.join(directory, config.backupRelativePath), config.sha256)
+      if (!usesCodexAuthFile(parsed)) return
+    }
+    let digest: string | null = null
+    if (auth.backupRelativePath) {
+      const bytes = readCodexBytes(path.join(directory, auth.backupRelativePath), auth.sha256)
+      if (isCodexAuthBroken(bytes)) return
+      const data: unknown = JSON.parse(bytes.toString('utf8'))
+      if (!isJsonRecord(data) || data.tokens != null || (data.auth_mode != null && data.auth_mode !== 'apikey')) return
+      if (typeof data.OPENAI_API_KEY === 'string' && data.OPENAI_API_KEY) digest = apiKeyDigest(data.OPENAI_API_KEY)
+    }
+    return manifest.key.digest === digest ? manifest.key : undefined
+  } catch {
+    // Parsing failures may include credentials. They must never reach the preview or logs.
+    return undefined
   }
 }
 
@@ -728,10 +784,11 @@ function manifestFingerprint(manifest: ConfigBackupManifest): string {
 
 function summaryFromManifest(
   manifest: ConfigBackupManifest,
+  key: ConfigBackupKeyRecord | undefined,
   context?: ConfigBackupAccountContext | null,
 ): ConfigBackupSummary {
   return {
-    ...classifyBackupKey(manifest.version === 2 ? manifest.key : undefined, context),
+    ...classifyBackupKey(key, context),
     id: manifest.id,
     provider: manifest.provider,
     reason: manifest.reason,
@@ -819,7 +876,7 @@ export class ConfigBackupStore {
       .map((entry): ConfigBackupSummary => {
         try {
           const validated = validateBackupManifest(this.userDataDirectory, this.providerRoots, entry.name, 'read-only')
-          return summaryFromManifest(validated.manifest, context)
+          return summaryFromManifest(validated.manifest, verifiedBackupKey(validated.directory, validated.manifest), context)
         } catch (error) {
           return brokenSummary(entry.name, error, readableManifest(this.userDataDirectory, entry.name))
         }
@@ -836,7 +893,7 @@ export class ConfigBackupStore {
       size: file.size,
       sha256: file.sha256,
     }))
-    return { ...summaryFromManifest(validated.manifest, context), files }
+    return { ...summaryFromManifest(validated.manifest, verifiedBackupKey(validated.directory, validated.manifest), context), files }
   }
 
   preSaveFingerprint(id: string, provider: ProviderId, sourceRoot: string, includeDeepSeekSnapshot = false): string {
@@ -934,6 +991,7 @@ export class ConfigBackupStore {
         ...(sourceDigest ? { sourceRootDigest: sourceDigest } : {}),
         ...(copiedKey === inspection.apiKey ? { key: buildBackupKeyRecord(inspection.apiKey, context) } : {}),
       }
+      if (!verifiedBackupKey(temporaryDirectory, manifest)) delete manifest.key
       writeDurableJson(path.join(temporaryDirectory, 'manifest.json'), manifest)
       fs.mkdirSync(root, { recursive: true, mode: 0o700 })
       // Windows 上安全软件正扫着刚写进去的文件时，这个文件夹改不了名（EPERM），过一会儿就好
@@ -956,7 +1014,7 @@ export class ConfigBackupStore {
         }
       })
       this.prune(root, protectId)
-      return summaryFromManifest(manifest, context)
+      return summaryFromManifest(manifest, manifest.key, context)
     } catch (error) {
       removeIfPresent(temporaryDirectory, true)
       throw error
@@ -1030,7 +1088,7 @@ export class ConfigBackupStore {
    * 1.0「查看备份」里撤销从 DeepSeek 到星芒的切换，或者再撤销那次还原（「还原前」）。
    * 两份都是三个文件，换过去、换回来都能走。普通还原仍不能写入第三个文件。
    */
-  restoreDeepSeekSwitch(id: string, context?: ConfigBackupAccountContext | null): ConfigRestoreResult {
+  restoreDeepSeekSwitch(id: string, context?: ConfigBackupAccountContext | null, checkOwner?: CheckBackupOwner): ConfigRestoreResult {
     const sourceRoot = this.providerRoots.codexHome
     const reason = readManifest(validateBackupDirectory(this.userDataDirectory, id)).reason === 'pre-restore' ? 'pre-restore' : undefined
     const origin = { provider: 'codex', sourceRoot, includeDeepSeekSnapshot: true, reason } as const
@@ -1078,16 +1136,24 @@ export class ConfigBackupStore {
         else assertPathAbsent(file, '配置目标')
         if (expected && file === snapshotPath && (!original || sha256File(file) !== expected)) throw new DeepSeekRestoreChangedError()
       },
-    })
+    }, checkOwner)
   }
 
-  restore(id: string, context?: ConfigBackupAccountContext | null, guard?: ConfigRestoreGuard): ConfigRestoreResult {
+  restore(
+    id: string,
+    context?: ConfigBackupAccountContext | null,
+    guard?: ConfigRestoreGuard,
+    checkOwner?: CheckBackupOwner,
+  ): ConfigRestoreResult {
     const checkedBackup = () => {
       guard?.assertCurrent()
       const backup = validateBackup(this.userDataDirectory, this.providerRoots, id, guard ?? 'restore')
       if (guard && manifestFingerprint(backup.manifest) !== guard.preSaveFingerprint) {
         throw new Error('原配置备份已变化，已停止恢复。')
       }
+      // Bind consent to the same validated bytes that will be staged, including
+      // the second read after creating the pre-restore backup.
+      checkOwner?.(classifyBackupKey(verifiedBackupKey(backup.directory, backup.manifest), context).keyOwnership)
       return backup
     }
     let validated = checkedBackup()

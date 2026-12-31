@@ -1,13 +1,16 @@
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { apiKeyDigest, ConfigBackupStore } from '../../backups'
+import { providerBaseUrls } from '../../catalog'
+import { codexDeepSeekConfigSnapshotName, providerConfigPaths, saveProviderConfig } from '../../config-files'
+import * as localData from '../../safe-local-data'
 import { deviceDataDomain } from '../../ui-bridge/domains/device-data'
 import { createDeviceDataRuntime } from './device-data'
 import type { UiDomainEnvironment } from './types'
 
 vi.mock('electron', () => ({ shell: {} }))
-vi.mock('../../safe-local-data', () => ({ ensureSafeDataDirectory: vi.fn() }))
 
 function backup(id: string, change: Record<string, unknown> = {}) {
   return { id, provider: 'codex', reason: 'pre-save', createdAt: '2026-12-26T10:00:00.000Z', valid: true, existingFileCount: 2, ...change }
@@ -38,7 +41,52 @@ function createFixture({ backups = [backup('b1')], sizes = {} as Record<string, 
   const runtime = createDeviceDataRuntime(environment, licensesPath)!
   const events = vi.fn()
   runtime.service.subscribe(events)
-  return { ...runtime, storageUsage, backupStore, openPath, exception, events }
+  return { ...runtime, environment, storageUsage, backupStore, openPath, exception, events }
+}
+
+async function deepSeekFixture(providerSettings: string, withAuth: boolean) {
+  const userHome = await mkdtemp(path.join(await realpath(tmpdir()), 'xingmang-device-backup-'))
+  const roots = { userHome, codexHome: path.join(userHome, '.codex') }
+  const [config, auth] = providerConfigPaths('codex', roots)
+  const snapshot = path.join(roots.codexHome, codexDeepSeekConfigSnapshotName)
+  await mkdir(roots.codexHome)
+  await writeFile(config, `model_provider = "ds"\n[model_providers.ds]\nbase_url = "https://api.deepseek.com"\n${providerSettings}\n`)
+  const key = 'fixture-managed'
+  if (withAuth) await writeFile(auth, JSON.stringify({ OPENAI_API_KEY: key }))
+  const store = new ConfigBackupStore({ userDataDirectory: userHome, providerRoots: roots })
+  const { id } = store.create('codex', 'pre-save', undefined, null, true)
+  const read = () => Promise.all([config, auth, snapshot].map(async file => {
+    try { return await readFile(file) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw error
+    }
+  }))
+  const original = await read()
+  saveProviderConfig('codex', key, 'fixture-model', 'merge', roots, {}, providerBaseUrls)
+  const switched = await read()
+  const { environment } = createFixture()
+  const beforeWrite = vi.fn()
+  let revision = 1
+  const runtime = createDeviceDataRuntime({
+    ...environment,
+    hostOptions: {
+      ...environment.hostOptions, backupStore: store,
+      accountService: {
+        getSessionState: () => ({ authenticated: true, account: { userId: 1, username: 'fixture' } }),
+        getSessionRevision: () => revision,
+      },
+      managedCliKeys: { read: async () => [{ key }] },
+    },
+    systemService: { restoreConfigBackup: async ({ restore }: { restore(): unknown }) => {
+      beforeWrite()
+      return restore()
+    } },
+  } as unknown as UiDomainEnvironment)!
+  return {
+    service: runtime.service, id, store, read, original, switched, key, beforeWrite,
+    changeSession: () => { revision += 1 },
+    dispose: async () => { runtime.dispose?.(); await rm(userHome, { recursive: true, force: true }) },
+  }
 }
 
 describe('device data domain', () => {
@@ -103,10 +151,53 @@ describe('device data domain', () => {
     await expect(named.service.listBackups()).resolves.toMatchObject({ data: { backups: [{ owner: 'other', ownerName: 'lin' }] } })
   })
 
+  it.each([
+    ['env_key = "FIXTURE_ENV"', false],
+    ['experimental_bearer_token = "fixture-inline"', true],
+  ] as const)('requires consent for a real DeepSeek backup with %s and preserves undo', async (settings, withAuth) => {
+    const f = await deepSeekFixture(settings, withAuth)
+    try {
+      const listed = await f.service.listBackups()
+      const blocked = await f.service.restoreBackup({ backupId: f.id, acceptOtherOwner: false })
+      expect(blocked).toMatchObject({ ok: false, error: { code: 'OTHER_OWNER' } })
+      expect(listed).toMatchObject({ data: { backups: [{ backupId: f.id, owner: 'unknown', ownerName: null }] } })
+      expect(await f.read()).toEqual(f.switched)
+      expect(f.store.list()).toHaveLength(1)
+      const restored = await f.service.restoreBackup({ backupId: f.id, acceptOtherOwner: true })
+      expect(restored).toEqual({ ok: true, data: { providerId: 'codex' } })
+      expect(await f.read()).toEqual(f.original)
+      const undo = f.store.list().find(entry => entry.reason === 'pre-restore')!
+      const undone = await f.service.restoreBackup({ backupId: undo.id, acceptOtherOwner: false })
+      expect(undone).toEqual({ ok: true, data: { providerId: 'codex' } })
+      expect(await f.read()).toEqual(f.switched)
+      for (const value of [f.key, apiKeyDigest(f.key), 'fixture-inline', 'FIXTURE_ENV']) {
+        expect(JSON.stringify([listed, blocked, restored, undone])).not.toContain(value)
+      }
+    } finally {
+      await f.dispose()
+    }
+  })
+
+  it('rejects a changed login while a DeepSeek restore waits for the write queue', async () => {
+    const f = await deepSeekFixture('requires_openai_auth = true', true)
+    try {
+      await expect(f.service.listBackups()).resolves.toMatchObject({ data: { backups: [{ owner: 'current' }] } })
+      f.beforeWrite.mockImplementationOnce(f.changeSession)
+      await expect(f.service.restoreBackup({ backupId: f.id, acceptOtherOwner: false }))
+        .resolves.toMatchObject({ ok: false, error: { code: 'OTHER_OWNER' } })
+      expect(await f.read()).toEqual(f.switched)
+      expect(f.store.list()).toHaveLength(1)
+    } finally {
+      await f.dispose()
+    }
+  })
+
   it('opens the log folder without being told where it is', async () => {
+    const ensure = vi.spyOn(localData, 'ensureSafeDataDirectory').mockImplementationOnce(() => {})
     const f = createFixture()
     await expect(f.service.openLogs()).resolves.toEqual({ ok: true, data: { opened: true } })
     expect(f.openPath).toHaveBeenCalledExactlyOnceWith('/home/demo/logs')
+    ensure.mockRestore()
   })
 
   it('hands over the licences that came with the app, and never a local path when they are missing', async () => {
