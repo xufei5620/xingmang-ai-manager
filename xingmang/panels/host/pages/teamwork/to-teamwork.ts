@@ -200,7 +200,7 @@ function toTask(task: StoredTask, latestByLocation: ReadonlyMap<string, TaskRoll
   }
 }
 
-type RollbackView = Pick<TaskRollbackSnapshot, 'files'> & Partial<Pick<TaskRollbackSnapshot, 'rollbackHistory' | 'taskStatus'>>
+type RollbackView = Pick<TaskRollbackSnapshot, 'files'> & Partial<Pick<TaskRollbackSnapshot, 'rollbackHistory' | 'taskStatus' | 'commandSummary'>>
 
 /** 历史按写入顺序追加。只跳过已经恢复的记录，遇到全失败或已失效的一次，不能替客户往前找。 */
 export function teamworkRestore(rollback: RollbackView | null) {
@@ -256,6 +256,7 @@ export function toTeamwork(snapshot: TeamworkSnapshot, rollback: RollbackView | 
     summary: snapshot.summary,
     primaryTaskId: snapshot.primaryTaskId ?? undefined,
     changes: files.map(toFileChange),
+    interruptedCommandNotice: rollback?.commandSummary?.interruptionNotice,
     restoreCount: restore && (restore.undoFailedFiles.length || restore.affectedFileChangeIds.length),
     undoFailures: failures?.map((file) => ({ id: file.fileChangeId, name: failureName(file), reason: file.reasonMessage })),
     restoreFailures: restoreFailures.map((file) => ({ id: file.fileChangeId, name: failureName(file), reason: file.reasonMessage, retryable: retryable.has(file.fileChangeId) })),

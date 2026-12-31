@@ -39,6 +39,16 @@ function labels(state: TeamworkSnapshot): string[] {
 }
 
 describe('teamwork on screen', () => {
+  it('passes only the interrupted command warning to the result, even without listed files', () => {
+    const state = snapshot({ status: 'stopped' })
+    const summary = { ranCommands: true, commandCount: 2, untrackedDiffCount: 0, notice: '文件太多，没有逐个核对' }
+    const interruptionNotice = '软件中途关闭，这条命令的改动无法撤销'
+    const result = toTeamwork(state, { files: [], commandSummary: { ...summary, interruptionNotice } })
+    expect(result.interruptedCommandNotice).toBe(interruptionNotice)
+    expect(toTeamwork(state, { files: [], commandSummary: summary }).interruptedCommandNotice).toBeUndefined()
+    expect(toTeamwork(state, null).interruptedCommandNotice).toBeUndefined()
+  })
+
   it('preserves approvals and completed text but holds task decisions until the save succeeds', () => {
     const state = snapshot({
       approvals: [command],

@@ -49,6 +49,28 @@ function render(teamwork: Teamwork, props: Partial<TeamworkPageProps> = {}): str
 }
 
 describe('teamwork page', () => {
+  it('shows an interrupted command warning on reopening before the result tab is available', () => {
+    const interruptedCommandNotice = '软件中途关闭，这条命令的改动无法撤销'
+    const html = render({ ...teamworkSamples.stopped, changes: [], interruptedCommandNotice })
+    expect(html).toContain('已停止')
+    expect(html).toContain(interruptedCommandNotice)
+    expect(html).not.toContain('撤销本次修改')
+    expect(render(teamworkSamples.stopped)).not.toContain(interruptedCommandNotice)
+  })
+
+  it('keeps the interrupted command warning in the result tab without hiding text or other undoable files', () => {
+    const interruptedCommandNotice = '软件中途关闭，这条命令的改动无法撤销'
+    const teamwork = { ...textDelivery(), changes: teamworkSamples.finished.changes, interruptedCommandNotice }
+    const html = render(teamwork, { tab: 'result' })
+    const panel = html.slice(html.indexOf('teamwork-panel-body result'))
+    expect(panel).toContain(interruptedCommandNotice)
+    expect(panel).toContain('最终文案')
+    expect(html).toContain('撤销本次修改')
+    expect(html.split(interruptedCommandNotice)).toHaveLength(2)
+    expect(render(teamwork, { tab: 'graph' })).toContain(interruptedCommandNotice)
+    expect(render(textDelivery(), { tab: 'result' })).not.toContain(interruptedCommandNotice)
+  })
+
   it('formats a read-only Markdown file like a chat message without loading images or running HTML', () => {
     const text = '# 周报\n\n| 进度 | 计划 |\n| --- | --- |\n| **完成** | 核对 |\n\n- [x] 整理\n\n[网址](https://example.invalid/)\n\n[本地](file:///report.md)\n\n![图片](https://example.invalid/photo.png)\n\n<script>hello()</script>'
     const onCopy = vi.fn()

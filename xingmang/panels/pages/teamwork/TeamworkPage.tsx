@@ -130,6 +130,10 @@ export function TeamworkPage(props: TeamworkPageProps) {
   const primary = findPrimaryTask(teamwork)
   const delivery = findTextResult(teamwork, primary, Boolean(props.result))
   const tab = props.tab === 'result' && !finished ? 'graph' : props.tab ?? (delivery && !selected ? 'result' : 'graph')
+  // 重开时任务是停止的，结果页还打不开，先在撤销入口旁提醒。
+  const commandNotice = teamwork.interruptedCommandNotice && (
+    <div className="teamwork-execution-notice teamwork-text" role="status">{teamwork.interruptedCommandNotice}。</div>
+  )
 
   // 点「开始」以后，清单里的每一行飞到分工图上自己的位置。清单还在时每次都记下各行在哪。
   useLayoutEffect(() => {
@@ -211,6 +215,7 @@ export function TeamworkPage(props: TeamworkPageProps) {
               <TeamworkEntries teamwork={teamwork} onOpenTask={openTask} />
               {status && (
                 <CoordinatorRow provider={coordinator}>
+                  {tab !== 'result' && (finished || teamwork.phase === 'stopped') && commandNotice}
                   {showSummary && <CompletedSummary {...props} onOpenTask={openTask} textResult={delivery && { text: delivery.task.resultText, missing: delivery.missing, onOpen: () => onTabChange('result') }} />}
                   {teamwork.requests.map((request) => <RequestCard key={request.id} request={request} provider={findProvider(teamwork.providers, request.providerId)} onRespond={props.onRespond} />)}
                   {progress !== null && <span className="teamwork-thinking" role="status">{progress}</span>}
@@ -242,6 +247,7 @@ export function TeamworkPage(props: TeamworkPageProps) {
           {tab === 'files' && <FileChangeList changes={teamwork.changes} providers={teamwork.providers} onOpen={props.onOpenChange} />}
           {tab === 'result' && (
             <ScrollArea>
+              {commandNotice}
               {primary?.artifact?.undone ? <EmptyResult label="已撤销本次修改" />
                 : delivery?.missing ? <EmptyResult label={delivery.missing} />
                   : delivery ? <TextResult key={delivery.task.id} task={delivery.task} title={delivery.task.title} onCopyResult={props.onCopyResult} />
