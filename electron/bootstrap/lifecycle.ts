@@ -1,9 +1,57 @@
-import type { QuitReason } from '../window-lifecycle'
+import { resolveCanvasProjectFileArgument, withoutCanvasProjectFileArguments } from '../canvas-project-file-launch'
+import { hasLoginLaunchArgument, loginLaunchArgument } from '../login-launch'
+import type { QuitReason, WindowLifecycle } from '../window-lifecycle'
+
+interface QuitReopenOptions {
+  lifecycle: Pick<WindowLifecycle, 'quitReason' | 'isSystemShuttingDown'>
+  crashing(): boolean
+  platform: NodeJS.Platform
+  args: readonly string[]
+  relaunch(args: string[]): void
+}
+
+/** 第二次启动还会交给占着单实例锁的旧进程。等它清理完再约一次重开，安装和异常恢复各自接管。 */
+export function createQuitReopen(options: QuitReopenOptions) {
+  const { lifecycle, platform } = options
+  const projects = new Set<string>()
+  let requested = false
+  let finishing = false
+  let scheduled = false
+
+  function finish(restart: boolean): void {
+    finishing = true
+    if (scheduled || (!requested && !restart) || lifecycle.quitReason !== 'quit'
+      || lifecycle.isSystemShuttingDown || options.crashing()) return
+    const args = withoutCanvasProjectFileArguments(options.args, platform)
+    // 点图标要在前台打开，不能重复执行上一次的链接。第二次启动只接收原有入口认可的项目路径。
+    const next = requested ? args.filter(arg => arg !== loginLaunchArgument && !/^xingmang:/i.test(arg)) : args
+    scheduled = true
+    options.relaunch([...next, ...projects])
+  }
+
+  function defer(args: readonly string[] = []): boolean {
+    if (options.crashing()) return true
+    if (!lifecycle.quitReason) return false
+    if (scheduled || lifecycle.isSystemShuttingDown || lifecycle.quitReason === 'install-update' || hasLoginLaunchArgument(args)) return true
+    requested = true
+    for (const arg of args) {
+      if (projects.size >= 32) break
+      const file = resolveCanvasProjectFileArgument(arg, platform)
+      if (file) projects.add(file)
+    }
+    // app.quit 发出以后、单实例锁释放以前也可能再来一次。
+    if (finishing) finish(false)
+    return true
+  }
+  return { defer, finish }
+}
 
 interface ChatQuitOptions {
   prepare(reason: QuitReason | 'crash'): Promise<void> | undefined
   stopProcesses(): Promise<void>
   suspendHost(): Promise<void>
+  /** 异常退出没有安装撤回，也不会再走正常的释放流程。 */
+  disposeAfterCrash?(): Promise<void>
   onError(error: unknown): void
 }
 
@@ -29,9 +77,10 @@ export function createChatQuit(options: ChatQuitOptions) {
     }
     // Each branch may fail synchronously. The caller bounds the whole wait,
     // including the time for Windows to finish terminating the process tree.
+    const closeHost = reason === 'crash' && options.disposeAfterCrash ? options.disposeAfterCrash : options.suspendHost
     await Promise.all([
       Promise.resolve().then(options.stopProcesses).catch(report),
-      Promise.resolve().then(options.suspendHost).catch(report),
+      Promise.resolve().then(closeHost).catch(report),
     ])
   }
 }

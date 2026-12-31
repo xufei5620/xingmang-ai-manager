@@ -6,12 +6,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAccountWorkGate } from './account-work-gate'
 import { appReleaseDownloadUrl, appReleaseDownloadUrlFor } from './app-download-page'
 import { createBalanceAlerts } from './balance-alerts'
+import { createChatQuit } from './bootstrap/lifecycle'
 import { LAUNCH_INSTALL_NOTICE_MS, buildAutoInstallNotice, decideLaunchInstall, resolvePreviousAutoInstallFailure, shouldStillInstallAtLaunch, undoLaunchInstallAttempt, type PendingUpdateRecord } from './auto-update-install'
 import { directCallPositions, enclosingFunction, innerFunction, mainWiringFiles, moduleFunction, parseWiringFile, readMainWiringSource, startupCallback } from './bootstrap/main-source.test-support'
 import { claudeDesktopOfflinePackagesUrl, claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-failure'
 import { feishuDeveloperConsoleUrl } from './codex-remote-channel'
 import { deepSeekPlatformApiKeysUrl } from './deepseek-platform'
 import { ipcEventChannels, type AccountSubscriptionSelf } from './ipc-contract'
+import { hasLoginLaunchArgument } from './login-launch'
 import { captureNotificationAccount, currentCliNotificationScope, setNotificationAccount } from './platform/renderer-delivery-bridge'
 import { isRollbackInstall } from './quit-blocking-tasks'
 import { isAllowedExternalUrl } from './security'
@@ -199,6 +201,35 @@ describe('main process window events', () => {
     expect(focus).toContain('rendererReleases.has(')
     expect(focus).not.toContain('getAllWindows()[0]')
     expect(source.getFullText().match(/rendererReleases\.set\((.*?),/g)).toEqual(['rendererReleases.set(mainWindow.webContents,'])
+  })
+
+  it.each(['second-instance', 'activate', 'open-file'])('intercepts %s before it can reveal a closing window or use its inboxes', event => {
+    const { source } = mainSource()
+    let handler = ''
+    function visit(node: ts.Node): void {
+      if (ts.isCallExpression(node) && node.expression.getText(source) === 'app.on') {
+        const [name, callback] = node.arguments
+        if (ts.isStringLiteral(name) && name.text === event) handler = callback.getText(source)
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(source)
+    const show = vi.fn(() => true)
+    const receive = vi.fn(() => false)
+    const deferReopen = vi.fn(() => true)
+    const run = vm.runInNewContext('(' + handler + ')', {
+      deferReopen, hasLoginLaunchArgument, focusExistingWindow: show, showMainWindow: show,
+      receiveCanvasProjectFile: receive, receiveDeepLink: receive,
+    })
+    const input = event === 'second-instance' ? ['app', '/new.xingcanvas'] : '/new.xingcanvas'
+    run({ preventDefault: vi.fn() }, input)
+    expect(show).not.toHaveBeenCalled()
+    expect(receive).not.toHaveBeenCalled()
+    expect(deferReopen.mock.calls).toEqual(event === 'activate' ? [[]] : [[['/new.xingcanvas']]])
+    deferReopen.mockReturnValue(false)
+    run({ preventDefault: vi.fn() }, input)
+    if (event === 'open-file') expect(receive).toHaveBeenCalledWith(input)
+    else expect(show).toHaveBeenCalledOnce()
   })
 
   it('wires macOS app switching to an explicit move to the menu bar', () => {
@@ -460,25 +491,30 @@ describe('main process quit cleanup', () => {
 
   it('waits for both worker hosts before a crash relaunch, even if a different teardown throws', async () => {
     const { sourceText } = mainSource()
+    const wiring = sourceText.slice(sourceText.indexOf('const stopChatForQuit = createChatQuit('), sourceText.indexOf('const lifecycle = createWindowLifecycle('))
     const handler = sourceText.slice(sourceText.indexOf('const onUnexpectedException ='), sourceText.indexOf("process.on('uncaughtException', onUnexpectedException)"))
     const settle = handler.slice(handler.indexOf('const settle ='), handler.indexOf('void Promise.race('))
     let drained!: () => void
+    let childExited!: () => void
     let closed!: () => void
     let stopped!: () => void
     const chat = new Promise<void>(resolve => { drained = resolve })
+    const child = new Promise<void>(resolve => { childExited = resolve })
     const workbench = new Promise<void>(resolve => { closed = resolve })
     const host = new Promise<void>(resolve => { stopped = resolve })
     const orcaWorkbenchHost = { dispose: vi.fn(() => workbench) }
-    const codexhostHost = { dispose: vi.fn(() => host) }
+    const codexhostHost = { suspendForQuit: vi.fn(async () => {}), dispose: vi.fn(() => host) }
+    const forceStopNativeChatProcesses = vi.fn(() => child)
     const uiServices = { dispose: vi.fn(() => { throw new Error('already closed') }) }
     const codexRemote = { dispose: vi.fn() }
     const idle = () => Promise.resolve()
     const finished = vi.fn()
-    const cleanup: Promise<void> = vm.runInNewContext(settle + '\nsettle', {
+    const cleanup: Promise<void> = vm.runInNewContext(wiring + settle + '\nsettle', {
       crashReporter: { flush: idle }, usageStats: { idle }, acceleration: null,
-      stopChatForQuit: () => chat, orcaWorkbenchHost, codexhostHost, uiServices, codexRemote,
+      createChatQuit, uiChat: { quiesce: () => chat }, forceStopNativeChatProcesses,
+      orcaWorkbenchHost, codexhostHost, uiServices, codexRemote,
       chatHistoryStore: { idle }, videoStudioProjectStore: { idle },
-      mainWindow: { isDestroyed: () => true }, runtimeLog: { idle },
+      mainWindow: { isDestroyed: () => true }, runtimeLog: { idle, exception: vi.fn() },
     })
     const ready = cleanup.then(finished)
     await new Promise<void>(resolve => setImmediate(resolve))
@@ -488,9 +524,12 @@ describe('main process quit cleanup', () => {
     expect(uiServices.dispose).not.toHaveBeenCalled()
     drained()
     await new Promise<void>(resolve => setImmediate(resolve))
+    // 一个命令行进程还没退出，不能让它挡住其他进程的清理。
+    expect(forceStopNativeChatProcesses).toHaveBeenCalledOnce()
     expect(uiServices.dispose).toHaveBeenCalledOnce()
     expect(codexhostHost.dispose).toHaveBeenCalledOnce()
     expect(finished).not.toHaveBeenCalled()
+    childExited()
     closed()
     await new Promise<void>(resolve => setImmediate(resolve))
     expect(finished).not.toHaveBeenCalled()

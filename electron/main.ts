@@ -51,7 +51,7 @@ import { createAccelerationHostLoader, createAccelerationRouting, createAccelera
 import { createAccountClientFactory, createAccountStorage } from './bootstrap/accounts'
 import { createRealmBusinesses } from './bootstrap/ai-services'
 import { createDiagnostics } from './bootstrap/diagnostics'
-import { createChatQuit, createQuitCleanup } from './bootstrap/lifecycle'
+import { createChatQuit, createQuitCleanup, createQuitReopen } from './bootstrap/lifecycle'
 import { createNetworkRoutes, startToolRouteFollowing } from './bootstrap/network-routes'
 import { startCodexPayloadWatch } from './bootstrap/codex-payload-watch'
 import { createCodexPayloadNoticeBoard } from './codex-payload-limit'
@@ -1063,6 +1063,7 @@ if (!hasSingleInstanceLock) {
   app.quit()
 } else {
   let focusWhenWindowIsReady = false
+  let deferReopen: (args?: readonly string[]) => boolean = () => false
   const deepLinkInbox = createExternalDeepLinkInbox()
   let receiveDeepLink = (raw: string) => { deepLinkInbox.accept(raw) }
   for (const argument of process.argv) receiveDeepLink(argument)
@@ -1075,10 +1076,12 @@ if (!hasSingleInstanceLock) {
   for (const argument of process.argv.slice(1)) receiveCanvasProjectFile(argument)
   app.on('open-file', (event, filePath) => {
     event.preventDefault()
+    if (deferReopen([filePath])) return
     receiveCanvasProjectFile(filePath)
   })
   if (!singleInstanceDisabledForDevelopment) {
     app.on('second-instance', (_event, argv) => {
+      if (deferReopen(argv.slice(1))) return
       for (const argument of argv) receiveDeepLink(argument)
       let openedCanvasProjectFile = false
       for (const argument of argv.slice(1)) openedCanvasProjectFile = receiveCanvasProjectFile(argument) || openedCanvasProjectFile
@@ -4118,14 +4121,18 @@ if (!hasSingleInstanceLock) {
     // 顺序处理冷启动、再次启动和 macOS open-file 留下的事件。
     openPendingCanvasProjectFile()
     let trayHintShown = false
+    let unexpectedExitStarted = false
     const menuBarRecovery = process.platform === 'darwin' ? createMenuBarRecovery(
-      mainWindow, () => BrowserWindow.getAllWindows(), () => lifecycle.isQuitting || lifecycle.isSystemShuttingDown, showMainWindow,
+      mainWindow, () => BrowserWindow.getAllWindows(), () => lifecycle.quitReason !== null || lifecycle.isSystemShuttingDown || unexpectedExitStarted, showMainWindow,
     ) : null
     let confirmedQuitUpdate: ReturnType<typeof selectQuitUpdate> = null
     const stopChatForQuit = createChatQuit({
       prepare: reason => reason === 'crash' ? uiChat?.quiesce() : uiServices?.prepareToQuit(reason),
       stopProcesses: forceStopNativeChatProcesses,
       suspendHost: () => codexhostHost.suspendForQuit(),
+      disposeAfterCrash: async () => {
+        try { uiServices?.dispose() } finally { await codexhostHost.dispose() }
+      },
       onError: error => runtimeLog.exception('main', 'native-chat.quit.failed', error),
     })
     const lifecycle = createWindowLifecycle({
@@ -4354,14 +4361,19 @@ if (!hasSingleInstanceLock) {
         for (const window of BrowserWindow.getAllWindows()) {
           if (!window.isDestroyed()) window.webContents.on('will-prevent-unload', (event) => event.preventDefault())
         }
-        // 双击画布项目文件拉起来的那次，参数里带着文件；重启时不带，不然又导入一遍。
-        if (relaunchRequested) app.relaunch({ args: withoutCanvasProjectFileArguments(process.argv.slice(1), process.platform) })
+        quitReopen.finish(relaunchRequested)
         app.quit()
       },
       onError: (cause) => {
         runtimeLog.exception('window', 'close.failed', cause)
       },
     })
+    const quitReopen = createQuitReopen({
+      lifecycle, platform: process.platform, args: process.argv.slice(1),
+      crashing: () => unexpectedExitStarted,
+      relaunch: args => app.relaunch({ args }),
+    })
+    deferReopen = quitReopen.defer
     lifecycle.attach(mainWindow, app)
     if (menuBarRecovery) {
       mainWindow.on('show', menuBarRecovery.reset)
@@ -4475,7 +4487,6 @@ if (!hasSingleInstanceLock) {
     // 注册了自己的 uncaughtException 监听，Electron 自带的那个弹框就不再出现。
     // 模拟开关只在开发态认：它走的是真的未捕获异常那条路，打包版认了会混进崩溃上报的统计（D101）。
     const simulateUnexpectedExit = !app.isPackaged && process.env.XINGMANG_SIMULATE_MAIN_CRASH === '1'
-    let unexpectedExitStarted = false
     let appWillQuit = false
     quitCleanup.add('unexpected-exit-flag', () => { appWillQuit = true })
     const onUnexpectedException = (error: Error) => {
@@ -4504,10 +4515,7 @@ if (!hasSingleInstanceLock) {
         // app.exit 不走正常的退出清理。先停独立工作台和遥控，对话要等最后一轮回执收完或超时再拆。
         Promise.resolve().then(() => orcaWorkbenchHost.dispose()),
         Promise.resolve().then(() => codexRemote.dispose()),
-        Promise.resolve().then(() => stopChatForQuit('crash')).finally(() => Promise.allSettled([
-          Promise.resolve().then(() => uiServices?.dispose()),
-          Promise.resolve().then(() => codexhostHost.dispose()),
-        ])),
+        Promise.resolve().then(() => stopChatForQuit('crash')),
         Promise.resolve().then(() => crashReporter.flush()),
         // 致命报告可先发完。普通明细若确定没发出，退出前还要把它记回可补发状态。
         Promise.resolve().then(() => usageStats.idle()),
@@ -4743,6 +4751,7 @@ if (!hasSingleInstanceLock) {
       periodicUpdateTimer.unref()
     }
     app.on('activate', () => {
+      if (deferReopen()) return
       showMainWindow()
     })
   }).catch((error) => {

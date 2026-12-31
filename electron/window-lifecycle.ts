@@ -108,6 +108,8 @@ const updateHandoffBudgetMs = 20_000
 const powerOffQuitWindowMs = 60_000
 
 export interface WindowLifecycle {
+  /** 确认退出后、开始收尾时就有值。isQuitting 要等收尾完成才能放行关窗。 */
+  readonly quitReason: QuitReason | null
   readonly isQuitting: boolean
   /**
    * 系统已经说过要关机 / 重启 / 注销（Windows 的 query-session-end / session-end，Mac 的
@@ -141,6 +143,7 @@ export interface WindowLifecycle {
 }
 
 export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLifecycle {
+  let quitReason: QuitReason | null = null
   let quitting = false
   let disposed = false
   let explicitQuit = false
@@ -228,6 +231,7 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
     }
   }
   const prepareQuit = (reason: QuitReason, budgetMs = quitCleanupBudgetMs, extensions?: Set<() => void>) => {
+    quitReason = reason
     const stopChat = options.stopChatForQuit
     return Promise.all([
       stopChat && cleanup(() => stopChat(reason), chatQuitBudgetMs),
@@ -352,6 +356,7 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
       return inFlight
     }
     const result = Promise.resolve().then(performClose).catch((error): WindowCloseResult => {
+      quitReason = null
       quitting = false
       if (!disposed) { show(); reportError(error) }
       return 'failed'
@@ -361,6 +366,7 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
   }
 
   const lifecycle: WindowLifecycle = {
+    get quitReason() { return quitReason },
     get isQuitting() { return quitting },
     get isSystemShuttingDown() { return systemShuttingDown() },
     requestClose: () => request(false),
@@ -377,6 +383,7 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
     abortUpdateQuit() {
       if (!updateQuit || disposed) return false
       updateQuit = false
+      quitReason = null
       quitting = false
       try { options.onUpdateQuitAborted?.() } catch (error) { reportError(error) }
       return true

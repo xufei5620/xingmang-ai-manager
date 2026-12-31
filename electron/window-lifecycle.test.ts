@@ -26,6 +26,44 @@ describe('window close coordination', () => {
   beforeEach(() => { vi.useFakeTimers() })
   afterEach(() => { vi.useRealTimers() })
 
+  it('distinguishes confirmed quit cleanup from an unanswered prompt and from permission to close', async () => {
+    const decision = deferred<QuitConfirmation>()
+    const saving = deferred<void>()
+    const { lifecycle } = fixture({ confirmQuit: () => decision.promise, prepareToQuit: () => saving.promise })
+    const quit = lifecycle.requestQuit()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(lifecycle.quitReason).toBeNull()
+    decision.resolve('quit')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(lifecycle.quitReason).toBe('quit')
+    expect(lifecycle.isQuitting).toBe(false)
+    saving.resolve()
+    expect(await quit).toBe('quit-requested')
+    expect(lifecycle.quitReason).toBe('quit')
+  })
+
+  it('keeps a cancelled quit and a failed installer from swallowing the next launch', async () => {
+    const { lifecycle } = fixture({ confirmQuit: () => 'cancel' })
+    expect(await lifecycle.requestQuit()).toBe('cancelled')
+    expect(lifecycle.quitReason).toBeNull()
+    const prepare = lifecycle.prepareUpdateQuit()
+    expect(lifecycle.quitReason).toBe('install-update')
+    await prepare
+    expect(lifecycle.quitReason).toBe('install-update')
+    expect(lifecycle.abortUpdateQuit()).toBe(true)
+    expect(lifecycle.quitReason).toBeNull()
+  })
+
+  it('identifies a quit for installation while waiting for the installer', async () => {
+    const handoff = deferred<void>()
+    const { lifecycle } = fixture({ confirmQuit: () => 'install-update', installDownloadedUpdate: () => handoff.promise })
+    const quit = lifecycle.requestQuit()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(lifecycle.quitReason).toBe('install-update')
+    handoff.resolve()
+    expect(await quit).toBe('quit-requested')
+  })
+
   it('passes the choice to cleanup before handing the update to the installer', async () => {
     const calls: string[] = []
     const { lifecycle } = fixture({

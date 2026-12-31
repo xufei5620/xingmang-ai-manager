@@ -1,5 +1,74 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createChatQuit, createQuitCleanup } from './lifecycle'
+import { loginLaunchArgument } from '../login-launch'
+import type { QuitReason } from '../window-lifecycle'
+import { createChatQuit, createQuitCleanup, createQuitReopen } from './lifecycle'
+
+describe('opening the app during exit', () => {
+  function fixture(quitReason: QuitReason | null = 'quit', platform: NodeJS.Platform = 'win32') {
+    const lifecycle = { quitReason, isSystemShuttingDown: false }
+    const crashing = vi.fn(() => false)
+    const relaunch = vi.fn()
+    const reopen = createQuitReopen({
+      lifecycle, crashing, relaunch, platform,
+      args: ['.', loginLaunchArgument, 'xingmang://pay', platform === 'win32' ? 'C:\\old.xingcanvas' : '/old.xingcanvas'],
+    })
+    return { lifecycle, crashing, relaunch, reopen }
+  }
+
+  it('coalesces clicks with a pending restart and carries only newly selected project files', () => {
+    const { reopen, relaunch } = fixture()
+    const selected = 'C:\\new folder\\new.xingcanvas'
+    expect(reopen.defer([selected, '--other', 'relative.xingcanvas', 'xingmang://pay'])).toBe(true)
+    expect(reopen.defer([selected])).toBe(true)
+    expect(reopen.defer()).toBe(true)
+    expect(relaunch).not.toHaveBeenCalled()
+    reopen.finish(true)
+    expect(reopen.defer()).toBe(true)
+    expect(relaunch).toHaveBeenCalledExactlyOnceWith(['.', selected])
+  })
+
+  it('opens the foreground window once for a Dock click, including a click after quit was dispatched', () => {
+    for (const late of [false, true]) {
+      const { reopen, relaunch } = fixture('quit', 'darwin')
+      if (late) reopen.finish(false)
+      expect(relaunch).not.toHaveBeenCalled()
+      expect(reopen.defer()).toBe(true)
+      if (!late) reopen.finish(false)
+      reopen.defer()
+      expect(relaunch).toHaveBeenCalledExactlyOnceWith(['.'])
+    }
+  })
+
+  it('leaves a live window alone and never turns startup at login into a manual launch', () => {
+    const { lifecycle, reopen, relaunch } = fixture(null)
+    expect(reopen.defer()).toBe(false)
+    lifecycle.quitReason = 'quit'
+    expect(reopen.defer([loginLaunchArgument])).toBe(true)
+    reopen.finish(false)
+    expect(relaunch).not.toHaveBeenCalled()
+  })
+
+  it('does not start the old version during an install or remember its click after cancellation', () => {
+    const { lifecycle, reopen, relaunch } = fixture('install-update')
+    expect(reopen.defer()).toBe(true)
+    lifecycle.quitReason = null
+    expect(reopen.defer()).toBe(false)
+    lifecycle.quitReason = 'quit'
+    reopen.finish(false)
+    expect(relaunch).not.toHaveBeenCalled()
+  })
+
+  it.each(['power-off', 'crash', 'install'])('checks %s again after cleanup before scheduling a restart', reason => {
+    const { lifecycle, crashing, reopen, relaunch } = fixture()
+    reopen.defer()
+    if (reason === 'power-off') lifecycle.isSystemShuttingDown = true
+    if (reason === 'crash') crashing.mockReturnValue(true)
+    if (reason === 'install') lifecycle.quitReason = 'install-update'
+    reopen.finish(true)
+    expect(reopen.defer()).toBe(true)
+    expect(relaunch).not.toHaveBeenCalled()
+  })
+})
 
 describe('chat shutdown before exiting', () => {
   beforeEach(() => { vi.useFakeTimers() })
