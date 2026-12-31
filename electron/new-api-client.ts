@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
+import { AI_CHAT_LIMITS } from './ai-chat-protocol'
 import { readBoundedResponseText } from './bounded-response'
 import { BillingRejection, type BillingRejectionCode } from './billing-rejection'
 import { withPaymentSubmitCheck } from './payment-submit-check'
@@ -2663,11 +2664,16 @@ export function parseAccountKey(payload: unknown): NewApiAccountKey | null {
 // []string of model names (rc.44 controller/user.go GetUserModels).
 export function parseGroupModels(payload: unknown): string[] {
   if (!Array.isArray(payload)) throw new Error('分组模型响应格式异常')
-  return [...new Set(payload.flatMap((entry) => {
-    if (typeof entry !== 'string') return []
+  const models = new Set<string>()
+  for (const entry of payload) {
+    if (typeof entry !== 'string') continue
     const model = entry.trim()
-    return model && model.length <= 200 ? [model] : []
-  }))]
+    if (!model || model.length > AI_CHAT_LIMITS.modelLength || /[\x00-\x1F\x7F]/.test(model)) continue
+    models.add(model)
+  }
+  // 只有原本的空数组才表示分组没开。整组型号都读不懂时，画布不能据此选中并缓存更贵的分组。
+  if (payload.length && !models.size) throw new Error('分组模型响应格式异常')
+  return [...models]
 }
 
 export interface NewApiModelPrice {

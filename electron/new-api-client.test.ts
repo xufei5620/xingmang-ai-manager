@@ -3274,6 +3274,21 @@ describe('listGroupModels', () => {
     expect(init?.headers).toMatchObject({ Authorization: 'Bearer test-access-token-abc', 'New-Api-User': '42' })
   })
 
+  it('distinguishes a failed model listing from a disabled group and allows a fresh read', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    fetchImpl
+      .mockResolvedValueOnce(jsonResponse({ success: true, data: [null, { id: 'gpt-image-2' }, ' '] }))
+      .mockResolvedValueOnce(jsonResponse({ success: true, data: [] }))
+      .mockResolvedValueOnce(jsonResponse({ success: true, data: ['gpt-image-2'] }))
+
+    await expect(client.listGroupModels('low')).rejects.toThrow('分组模型响应格式异常')
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    await expect(client.listGroupModels('disabled')).resolves.toEqual([])
+    await expect(client.listGroupModels('low')).resolves.toEqual(['gpt-image-2'])
+    expect(fetchImpl).toHaveBeenCalledTimes(3)
+  })
+
   it('rejects a malformed group without touching the network', async () => {
     const fetchImpl = vi.fn<NewApiFetch>()
     const client = await authenticatedClient(fetchImpl)
@@ -3370,6 +3385,18 @@ describe('parseGroupModels', () => {
   it('keeps unique non-empty model names', () => {
     expect(parseGroupModels(['a', ' a ', 'b', '', null, 'x'.repeat(201)])).toEqual(['a', 'b'])
   })
+
+  it('accepts an explicitly empty group and names up to the chat model limit', () => {
+    const name = 'x'.repeat(128)
+    expect(parseGroupModels([])).toEqual([])
+    expect(parseGroupModels([' ' + name + ' ', name, 'bad\u0000name', 'x'.repeat(129)])).toEqual([name])
+  })
+
+  it.each([null, 42, '', ' \t ', 'x'.repeat(129), 'x'.repeat(201), 'a\nb', '\u007f'])(
+    'rejects a non-empty list with no usable model name (case %#)', (entry) => {
+      expect(() => parseGroupModels([entry])).toThrow('分组模型响应格式异常')
+    },
+  )
 
   it('rejects anything but a list', () => {
     expect(() => parseGroupModels({ data: [] })).toThrow('分组模型响应格式异常')
