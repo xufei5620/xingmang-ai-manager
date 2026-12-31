@@ -733,6 +733,36 @@ describe('usage adapter', () => {
     }
   })
 
+  it.each([
+    { hour: 0, count: 100, reported: 99 },
+    { hour: 23, count: 101, reported: 100 },
+  ])('retries when matching model and range totals miss observed calls at hour $hour', async ({ hour, count, reported }) => {
+    const original = process.env.TZ
+    try {
+      process.env.TZ = 'Asia/Kolkata'
+      const at = new Date(2026, 11, 22, hour, hour ? 45 : 15)
+      const midday = new Date(2026, 11, 22, 12)
+      const records = Array.from({ length: 5_001 + count }, (_, index) =>
+        record(index + 1, (hour ? index >= 5_001 : index < count) ? at : midday))
+      const { service, getUsage } = setup({ records })
+      const span = { from: '2026-12-22', to: '2026-12-22' }
+      const answer = getUsage.getMockImplementation()!
+      getUsage.mockImplementation(async (query) => {
+        const page = await answer(query)
+        if (query?.statsOnly && !query.tokenName && query.startTimestamp! <= at.getTime() / 1000 && query.endTimestamp! >= at.getTime() / 1000) {
+          page.stats.quota = reported * 500_000
+        }
+        return page
+      })
+      expect(await service.getOverview({ span })).toMatchObject({ ok: false, error: { code: 'SERVER_ERROR', retryable: true } })
+      getUsage.mockImplementation(answer)
+      expect(valueOf(await service.getOverview({ span })).totalAmount).toBe(5_001 + count)
+    } finally {
+      if (original === undefined) delete process.env.TZ
+      else process.env.TZ = original
+    }
+  })
+
   it('rejects a future end date before requesting chunks of site totals', async () => {
     const { service, getUsage, getDashboard } = setup()
     const span = { from: week.from, to: '9999-12-31' }

@@ -2412,10 +2412,16 @@ function assertCompleteRequestUsage(data: unknown, page: NewApiAccountUsagePage,
   }
 }
 
+function requiredUsageQuota(value: unknown): number {
+  const quota = safeIntegerFromWire(value)
+  if (quota === null || quota < 0) throw new Error('用量统计缺少有效金额，请稍后重试。')
+  return quota
+}
+
 export function parseAccountUsageStats(payload: unknown): NewApiAccountUsageStats {
   const data = isRecord(payload) ? payload : {}
   return {
-    quota: nonNegativeUsageNumber(data.quota),
+    quota: requiredUsageQuota(data.quota),
     rpm: nonNegativeUsageNumber(data.rpm),
     tpm: nonNegativeUsageNumber(data.tpm),
   }
@@ -2446,7 +2452,7 @@ export function parseAccountUsagePage(
   }
 }
 
-export function parseAccountDashboardRecord(payload: unknown): NewApiAccountDashboardRecord | null {
+export function parseAccountDashboardRecord(payload: unknown, requireQuota = false): NewApiAccountDashboardRecord | null {
   if (!isRecord(payload)) return null
   const createdAt = safeIntegerFromWire(payload.created_at)
   if (createdAt === null || createdAt <= 0) return null
@@ -2456,7 +2462,7 @@ export function parseAccountDashboardRecord(payload: unknown): NewApiAccountDash
     modelName,
     tokenUsed: nonNegativeUsageNumber(payload.token_used),
     count: nonNegativeUsageNumber(payload.count),
-    quota: nonNegativeUsageNumber(payload.quota),
+    quota: requireQuota ? requiredUsageQuota(payload.quota) : nonNegativeUsageNumber(payload.quota),
   }
 }
 
@@ -2483,7 +2489,8 @@ export function parseAccountDashboardData(
   // already been bounded by performRequest's byte limit, but this guard keeps
   // a permissive upstream from expanding renderer-facing state without limit.
   for (const entry of entries.slice(0, maxRows)) {
-    const record = parseAccountDashboardRecord(entry)
+    // 按小时补算用量时，这些金额会直接计入合计，不能像普通图表那样把缺项补成零。
+    const record = parseAccountDashboardRecord(entry, hourly)
     if (!record) continue
     const timestamp = Math.floor(record.createdAt / bucketSeconds) * bucketSeconds
     const bucket = buckets.get(timestamp) ?? {

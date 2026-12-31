@@ -36,6 +36,7 @@ interface UsagePart { records: NewApiAccountUsageRecord[]; truncated: boolean }
 interface Scan {
   rows: readonly UsageRow[]
   coveredFrom: string | null
+  observedQuota: ReadonlyMap<string, number>
 }
 
 type UsageClient = Pick<RelayBackendClient, 'getActiveSiteId' | 'getSessionState' | 'getSessionRevision' | 'getBalance' | 'getUsage' | 'getDashboard' | 'listKeys'>
@@ -163,6 +164,10 @@ function addTo<Key>(totals: Map<Key, number>, key: Key, amount: number) {
 }
 function dayOf({ occurredAt }: UsageRow): string {
   return toLocalDay(new Date(occurredAt))
+}
+// 看板按 UTC 整点分段，概览还会按本地整点（多日时只按午夜）切开同一段。
+function quotaSegment(at: Date, hourly: boolean): string {
+  return `${Math.floor(at.getTime() / (hourSeconds * 1000))}:${hourly ? at.getHours() : at.getDate()}`
 }
 function sumByDay(rows: readonly UsageRow[]) {
   const totals = new Map<string, number>()
@@ -381,6 +386,7 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
     const oldestRead = parts.filter(({ truncated }) => truncated).map(({ records }) => records.at(-1)?.createdAt ?? '')
     const coveredFrom = oldestRead.length ? oldestRead.reduce((latest, at) => at > latest ? at : latest) : null
     const rows = new Map<string, { row: UsageRow; position: number }>()
+    const observedQuota = new Map<string, number>()
     const scanId = ++scanSequence
     for (const { records, truncated } of parts) {
       const occurrences = new Map<string, number>()
@@ -388,6 +394,10 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
       const boundary = truncated ? records.at(-1)?.createdAt : undefined
       const ordered = lease.siteId === 'xm' ? records.slice().reverse() : records
       for (const [index, record] of ordered.entries()) {
+        // 截断前读到的成功明细也要对账。用站点原始单位比较，避免换算后的浮点误差。
+        if (coveredFrom !== null && lease.siteId === 'xm' && record.type === usageLogTypes.completed) {
+          addTo(observedQuota, quotaSegment(new Date(record.createdAt), span.from === span.to), record.quota)
+        }
         const row = toUsageRow(record, who, unit)
         if (!row || (coveredFrom !== null && row.occurredAt < coveredFrom)) continue
         const uncertain = !record.requestId && record.createdAt === boundary
@@ -401,6 +411,7 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
     return {
       rows: dropRetries(sorted),
       coveredFrom,
+      observedQuota,
     }
   }
   /** 概览、翻页、换筛选用的是同一段时间的同一份，半分钟内不重新读。 */
@@ -463,15 +474,18 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
   }
 
   /** 记录多到列不全时，总数改问站点自己的统计，不拿列出来的那部分当全部。 */
-  async function summarizeFromServer(lease: BillingLease, span: Span) {
+  async function summarizeFromServer(lease: BillingLease, span: Span, observedQuota: ReadonlyMap<string, number>) {
     const unit = await quotaPerUnit(lease)
     // 与明细用同一段完整的本地日期。电脑时钟慢时，截到当前秒会漏掉站点已记入的整点用量。
     const { startTimestamp, endTimestamp } = spanSeconds(span)
     const days = new Map<string, number>()
     const models = new Map<string, number>()
     const hourly = span.from === span.to ? Array.from({ length: 24 }, () => 0) : null
+    const outstanding = new Map(observedQuota)
 
     function addUsage(at: Date, quota: number) {
+      const segment = quotaSegment(at, hourly !== null)
+      if (outstanding.has(segment)) addTo(outstanding, segment, -quota)
       addTo(days, toLocalDay(at), quota / unit)
       if (hourly) hourly[at.getHours()] = (hourly[at.getHours()] ?? 0) + quota / unit
     }
@@ -492,6 +506,8 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
       const [hour] = await readWholeDashboard(lease, Math.floor(start / hourSeconds) * hourSeconds, end)
       if (!hour || hour.models.length > maxBoundaryModels) throw new Error('无法核对跨日用量')
       const total = await rangeQuota(lease, start, end)
+      // 最早一段可能已在最近五千条以外，补读的这一页也是合计的下限。
+      if (total < first.records.reduce((sum, record) => sum + record.quota, 0)) throw new Error('用量统计与明细不一致')
       let checked = 0
       for (const { model } of hour.models) {
         const quota = await rangeQuota(lease, start, end, model)
@@ -525,6 +541,7 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
       }
     }
     if (afterHours <= endTimestamp) await addPartialHour(afterHours, endTimestamp)
+    if ([...outstanding.values()].some((quota) => quota > 0)) throw new Error('用量统计与明细不一致')
     const totalAmount = [...days.values()].reduce((total, amount) => total + amount, 0)
     const sources = new Map<UsageSource, number>()
     const { keys } = await read(lease, () => client.listKeys({ page: 1, pageSize: 100 }))
@@ -578,12 +595,12 @@ export function createUsageAdapter({ client, assertReady, save, now = Date.now }
       const span = parseBilling(() => readSpan(readObject(query, ['span']).span))
       // 日历只能选到今天。主进程也要守住上限，避免向未来逐月请求站点统计。
       if (lease.siteId === 'xm' && span.to > toLocalDay(new Date(now()))) rejectBilling('INVALID_INPUT')
-      const [earliestDay, { rows, coveredFrom }] = await Promise.all([getEarliestDay(lease), getScan(lease, span)])
+      const [earliestDay, { rows, coveredFrom, observedQuota }] = await Promise.all([getEarliestDay(lease), getScan(lease, span)])
       const fromServer = coveredFrom !== null && lease.siteId === 'xm'
       return {
         capabilities: { siteId: lease.siteId, currency: 'USD' as const, supportsConversations: false },
         earliestDay: earliestDay ?? (rows.length ? dayOf(rows[rows.length - 1]!) : null),
-        ...(fromServer ? await summarizeFromServer(lease, span) : summarizeRows(rows, span)),
+        ...(fromServer ? await summarizeFromServer(lease, span, observedQuota) : summarizeRows(rows, span)),
         coveredFrom: fromServer ? null : coveredFrom,
       }
     }),

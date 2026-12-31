@@ -2799,6 +2799,25 @@ describe('getUsage', () => {
     expect(Object.fromEntries(statUrl.searchParams)).toEqual({ type: '2', start_timestamp: '1700000000', end_timestamp: '1700086400' })
   })
 
+  it.each([true, false])('rejects absent or invalid usage totals with statsOnly=%s', async (statsOnly) => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    for (const quota of [undefined, null, '', '  ', 'invalid', -1, false]) {
+      if (!statsOnly) fetchImpl.mockResolvedValueOnce(jsonResponse({ success: true, data: { items: [], total: 0 } }))
+      fetchImpl.mockResolvedValueOnce(jsonResponse({ success: true, data: { quota, rpm: 1, tpm: 2 } }))
+      await expect(client.getUsage({ statsOnly })).rejects.toThrow(/用量统计/)
+    }
+  })
+
+  it('keeps explicit zero and numeric wire quotas even without rate metrics', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    for (const quota of [0, '0', '4200']) {
+      fetchImpl.mockResolvedValueOnce(jsonResponse({ success: true, data: { quota } }))
+      expect((await client.getUsage({ statsOnly: true })).stats).toEqual({ quota: Number(quota), rpm: 0, tpm: 0 })
+    }
+  })
+
   it('asks only the records endpoint when the caller wants the records alone', async () => {
     const fetchImpl = vi.fn<NewApiFetch>()
     const client = await authenticatedClient(fetchImpl)
@@ -2924,6 +2943,13 @@ describe('getDashboard', () => {
     expect(dashboard).toMatchObject({ quota: 5_000, count: 4, tokens: 3_200, discardedCount: 0 })
     expect(JSON.stringify(dashboard)).not.toContain('user_id')
     expect(JSON.stringify(dashboard)).not.toContain('username')
+  })
+
+  it('rejects hourly usage buckets without a quota and keeps free calls', () => {
+    const range = { startTimestamp: 0, endTimestamp: 86_400, hourly: true }
+    const row = { created_at: 3_600, count: 1, model_name: 'sample' }
+    expect(() => parseAccountDashboardData([row], range)).toThrow(/用量统计/)
+    expect(parseAccountDashboardData([{ ...row, quota: 0 }], range).buckets).toMatchObject([{ quota: 0, count: 1 }])
   })
 
   it('drops malformed rows, clamps negative metrics and caps response rows', () => {
