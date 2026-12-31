@@ -1171,6 +1171,17 @@ describe('building a bot', () => {
     expect(kit.requests.map(({ family }) => family)).toEqual(['deepseek', 'claude', next.ai, 'deepseek'])
   })
 
+  it('starts over with the usual AI for the next account, whatever the previous one was refused', async () => {
+    const request = '每天早上提醒我喝水'
+    answers(new UnattendedModelError('rejected', 'unavailable', '型号不可用'))
+    const refused = unwrap(await service.describeDraft({ request, clientRequestId: requestId() }))
+    await untilDraft(refused.draftId, ({ phase }) => phase === 'failed')
+    kit.signIn('8')
+    answers(config)
+    const { draftId } = unwrap(await service.describeDraft({ request, clientRequestId: requestId() }))
+    expect(await untilDraft(draftId, ({ phase }) => phase === 'configuring')).toMatchObject({ ai: 'deepseek' })
+  })
+
   it('refuses an AI name it does not know before anything is written or sent', async () => {
     const reply = await service.describeDraft({ request: '写周报', clientRequestId: requestId(), ai: 'other' as never })
     expect(reply).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })

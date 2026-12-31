@@ -1149,6 +1149,13 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     ensureSafeDataDirectory(codexHome, 'Codex 配置目录')
   }
 
+  // Reads on their way. Nobody waits for them any more once the account changes or 星芒 quits,
+  // and each keeps a whole Codex running for up to a minute.
+  const optionReads = new Set<() => void>()
+  function endOptionReads(): void {
+    for (const end of [...optionReads]) end()
+  }
+
   async function readOptions(input: NativeChatReadOptionsInput = {}): Promise<NativeChatProviderOptions> {
     if (input.signal?.aborted) {
       throw new NativeChatAdapterError('NETWORK_ERROR', NATIVE_CHAT_CUSTOMER_MESSAGES.NETWORK_ERROR, { retryable: true })
@@ -1175,6 +1182,15 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     })
 
     let client: CodexAppServerClient | null = null
+    let ended = false
+    const end = (): void => {
+      ended = true
+      void client?.stop().catch(() => undefined)
+    }
+    const assertStillWanted = (): void => {
+      if (ended) throw new Error('Codex 已停止')
+    }
+    optionReads.add(end)
     try {
       const prefixArgs = buildCodexLaunchPrefixArgs({
         baseUrl: gateway.baseUrl,
@@ -1187,9 +1203,12 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         platform,
         trustedOnly,
       })
+      const deadline = Date.now() + (input.timeoutMs ?? initTimeoutMs)
+      const remainingTimeout = () => Math.max(100, deadline - Date.now())
       client = new CodexAppServerClient({
-        spawn: () =>
-          spawnCodexAppServer({
+        spawn: async () => {
+          assertStillWanted()
+          const child = await spawnCodexAppServer({
             env: childEnv,
             resolveCommand: async () => command,
             platform,
@@ -1198,7 +1217,11 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
             prefixArgs,
             ...(input.projectFolder ? { cwd: input.projectFolder } : {}),
             detachedProcessGroup,
-          }),
+          })
+          if (ended) child.kill('SIGKILL')
+          assertStillWanted()
+          return child
+        },
         clientVersion,
         requestTimeoutMs: input.timeoutMs ?? initTimeoutMs,
         maxLineBytes: options.maxLineBytes,
@@ -1216,9 +1239,6 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         onExit: () => undefined,
       })
       measured('launch')
-
-      const deadline = Date.now() + (input.timeoutMs ?? initTimeoutMs)
-      const remainingTimeout = () => Math.max(100, deadline - Date.now())
 
       const models: NativeChatModelOption[] = []
       const seenModelIds = new Set<string>()
@@ -1318,6 +1338,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         { customerMessage: NATIVE_CHAT_CUSTOMER_MESSAGES.PROVIDER_UNAVAILABLE, retryable: true },
       )
     } finally {
+      optionReads.delete(end)
       if (client) {
         await stopClientWithGrace(client, 300).catch(() => undefined)
       }
@@ -3074,6 +3095,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       return await closeSingleSession(target, graceMs, isAccountSwitch, forceKillTimeoutMs)
     }
 
+    endOptionReads()
     const targets = [...sessions.values()]
     if (targets.length === 0) {
       return { closed: true, forced: false, timedOut: false }
@@ -3097,6 +3119,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       }
       return
     }
+    endOptionReads()
     const targets = [...sessions.values()]
     await Promise.all(targets.map((session) => forceTerminateSingleSession(session, timeoutMs)))
   }

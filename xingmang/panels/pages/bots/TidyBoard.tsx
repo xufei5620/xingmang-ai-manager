@@ -177,7 +177,7 @@ export function TidyStart({ bot, actions }: { bot: CompanionDetail; actions: Bot
     ? bot.currentRun.summary
     : null
   const choiceHint = tidyFileCount === 0
-    ? tidyRecentCount ? `有 ${tidyRecentCount} 个文件刚改动过，10 分钟后再整理` : '这个文件夹里没有可整理的文件，请选择其他文件夹'
+    ? tidyRecentCount ? `有 ${tidyRecentCount} 个文件刚改动过，请 10 分钟后再来整理` : '这个文件夹里没有可整理的文件，请选择其他文件夹'
     : tidyFileCount != null ? `可整理 ${tidyFileCount} 个文件` : previousHint
   return (
     <div className="bots-tidy-start">

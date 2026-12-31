@@ -587,7 +587,7 @@ describe('tidy', () => {
     expect(chosen).toMatchObject({ tidyFileCount: 0, tidyRecentCount: 2 })
     unwrap(await service.runNow({ companionId, clientRequestId: requestId() }))
     const detail = await until(read(companionId), ({ state, currentRun }) => state === 'idle' && currentRun !== null)
-    expect(detail).toMatchObject({ tidyFileCount: 0, tidyRecentCount: 2, currentRun: { summary: '有 2 个文件刚改动过，10 分钟后再整理' } })
+    expect(detail).toMatchObject({ tidyFileCount: 0, tidyRecentCount: 2, currentRun: { summary: '有 2 个文件刚改动过，请 10 分钟后再来整理' } })
     kit.write('旧账单.xlsx')
     expect(unwrap(await service.chooseTidyFolder({ companionId, place: 'downloads', clientRequestId: requestId() }))).toMatchObject({ tidyFileCount: 1 })
     expect(unwrap(await read(companionId)())).not.toHaveProperty('tidyRecentCount')

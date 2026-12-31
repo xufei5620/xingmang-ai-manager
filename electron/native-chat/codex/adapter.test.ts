@@ -790,6 +790,49 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     await guard.close()
   })
 
+  it('gives starting Codex and reading its models one shared time limit', async () => {
+    const slow = path.join(trackTempDir('xm-codex-slow-'), 'slow.cjs')
+    // Answers the start late, then never answers the model list.
+    fs.writeFileSync(slow, `
+      require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+        const { id, method } = JSON.parse(line)
+        if (method === 'initialize') setTimeout(() => console.log(JSON.stringify({ id, result: {} })), 900)
+      })
+    `)
+    const steps: string[] = []
+    const adapter = createCodexNativeChatAdapter({
+      userHome: trackTempDir('xm-codex-user-'), isPackaged: true, detachedProcessGroup: false,
+      resolveUpstream: async () => ({ baseUrl: 'https://api.example.com/v1', apiKey: 'sk-unread' }),
+      resolveCommand: async () => ({ executable: process.execPath, argv: [slow] }),
+      initTimeoutMs: 3_000, closeGraceMs: 200,
+      onTiming: (step, ms) => { if (step === 'launch') steps.push(`${step}:${ms >= 900}`) },
+    })
+    const startedAt = performance.now()
+    await expect(adapter.readOptions({})).rejects.toThrow('model/list')
+    expect(steps).toEqual(['launch:true'])
+    // Two limits in a row would take at least 3,900 ms.
+    expect(performance.now() - startedAt).toBeLessThan(3_800)
+  })
+
+  it.each(['accountSwitched', 'close', 'forceTerminate'] as const)('ends a model read that is still on its way (%s)', async (how) => {
+    const silentDirectory = trackTempDir('xm-codex-silent-')
+    const silent = path.join(silentDirectory, 'silent.cjs')
+    const started = path.join(silentDirectory, 'started')
+    fs.writeFileSync(silent, `require('node:fs').writeFileSync(${JSON.stringify(started)}, String(process.pid)); setInterval(() => {}, 1000)`)
+    const adapter = createCodexNativeChatAdapter({
+      userHome: trackTempDir('xm-codex-user-'), isPackaged: true, detachedProcessGroup: false,
+      resolveUpstream: async () => ({ baseUrl: 'https://api.example.com/v1', apiKey: 'sk-unread' }),
+      resolveCommand: async () => ({ executable: process.execPath, argv: [silent] }),
+      initTimeoutMs: 25_000, closeGraceMs: 200,
+    })
+    const reading = expect(adapter.readOptions({})).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' })
+    await vi.waitFor(() => expect(fs.readFileSync(started, 'utf8')).toMatch(/^\d+$/), { timeout: 10_000 })
+    const pid = Number(fs.readFileSync(started, 'utf8'))
+    await adapter[how]!()
+    await reading
+    expect(() => process.kill(pid, 0)).toThrow()
+  })
+
   it('creates the Codex directory when it is missing, and leaves it empty', async () => {
     const codexHome = path.join(trackTempDir('xm-codex-first-'), '.codex')
     const { adapter } = makeAdapterForScenario({ codexHome, scenario: {} })

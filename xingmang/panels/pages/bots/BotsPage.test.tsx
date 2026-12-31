@@ -158,7 +158,7 @@ describe('BotsPage', () => {
     expect(readSwitch(running, '自动运行')).toContain('aria-checked="true"')
     expect(running).toContain('下次运行 12 月 31 日 9:00')
     expect(renderBot({ ...bot, tidyFileCount: 0 })).toContain('这个文件夹里没有可整理的文件，请选择其他文件夹')
-    expect(renderBot({ ...bot, tidyFileCount: 0, tidyRecentCount: 6 })).toContain('有 6 个文件刚改动过，10 分钟后再整理')
+    expect(renderBot({ ...bot, tidyFileCount: 0, tidyRecentCount: 6 })).toContain('有 6 个文件刚改动过，请 10 分钟后再来整理')
     expect(renderBot({ ...bot, tidyFileCount: 0, tidyRecentCount: 6 })).not.toContain('没有可整理的文件')
     expect(renderBot({ ...bot, tidyFileCount: null })).not.toContain('可整理 0 个文件')
     expect(renderBot({ ...bot, tidyFileCount: null })).toContain('文件数量待确认')
