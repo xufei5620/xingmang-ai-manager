@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { applyEdits, getNodeValue, modify, parseTree, type Node, type ParseError } from 'jsonc-parser'
 import { localPathPresentSync, readSafeUtf8FileSync } from './safe-local-data'
 import { commitClaudeDesktopFiles } from './claude-desktop-local-transaction'
@@ -227,6 +228,20 @@ function firstModel(models: unknown): string | null {
 /** 清单里每个型号的名字，字符串、对象两种写法都认；读不出名字的那项跳过。 */
 function modelNames(models: unknown): string[] {
   return Array.isArray(models) ? models.map(modelName).filter((name): name is string => name !== null) : []
+}
+
+// 两项会合成一个默认型号。显示名或选项撞了不能替客户决定留哪份，整笔换号都要在落盘前停下。
+function replaceClaudeDesktopDefault(first: unknown, replacement: string, listed: unknown): unknown {
+  if (typeof first === 'string') return listed ?? replacement
+  const current = object(first)
+  if (listed === undefined || typeof listed === 'string') return { ...current, name: replacement }
+  const next = object(listed)
+  for (const [key, value] of Object.entries(current)) {
+    if (key !== 'name' && Object.hasOwn(next, key) && !isDeepStrictEqual(next[key], value)) {
+      throw new Error('Claude Desktop 的原默认型号和接替型号有不同的显示名或选项，已保留原配置。请先在 Claude Desktop 中调整后再切换。')
+    }
+  }
+  return { ...current, ...next }
 }
 
 /**
@@ -573,7 +588,7 @@ export function createClaudeDesktopConfigService(options: ClaudeDesktopConfigOpt
         if (replacement && Array.isArray(gateway.inferenceModels)) {
           const [first, ...rest] = gateway.inferenceModels
           const listed = rest.findIndex(item => modelName(item) === replacement)
-          const preferred = listed >= 0 ? rest[listed] : typeof first === 'string' ? replacement : { ...first, name: replacement }
+          const preferred = replaceClaudeDesktopDefault(first, replacement, rest[listed])
           edits.push(['inferenceModels', [preferred, ...rest.filter((_item, index) => index !== listed)]])
         }
         return edits

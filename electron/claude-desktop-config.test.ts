@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   buildClaudeDesktopGatewayConfig, createClaudeDesktopConfigService, legacyClaudeDesktopSelectedModel,
@@ -819,6 +820,46 @@ describe('Claude Desktop connection route follow (batch 43 A)', () => {
     switched = true
     await expect(f.service.followRoute(from, to, input.apiKey)).rejects.toThrow('账号已切换')
     expectSnapshot(previous)
+  })
+})
+
+describe('Claude Desktop account switch with an existing replacement', () => {
+  const model = 'claude-opus-5'
+  const replacement = 'claude-sonnet-5'
+  const change = { baseUrl: input.baseUrl, nextBaseUrl: input.baseUrl, from: input.apiKey, to: 'next-fixture', model }
+
+  async function prepare(first: object, second: string | object) {
+    const f = fixture()
+    const { path: file } = await f.service.saveGateway(input)
+    const other = { name: 'claude-haiku-5', displayName: '轻量' }
+    write(file, { ...read(file), inferenceModels: [{ name: model, ...first }, other, second] })
+    const before = fs.readFileSync(file, 'utf8')
+    const confirm = () => f.service.switchAccount(change, async () => replacement)
+    return { file, other, before, confirm }
+  }
+
+  it('carries the default display name and options to a listed string without duplicating it', async () => {
+    const custom = { displayName: '常用', options: { thinking: false } }
+    const { file, other, before, confirm } = await prepare(custom, replacement)
+    const result = await confirm()
+    expect(read(file).inferenceModels).toEqual([{ name: replacement, ...custom }, other])
+    expect(result.backups.map(backup => fs.readFileSync(backup, 'utf8'))).toEqual([before])
+  })
+
+  it('keeps both sets of compatible fields with random display names and options', async () => {
+    await fc.assert(fc.asyncProperty(fc.string(), fc.boolean(), async (displayName, enabled) => {
+      const listed = { name: replacement, options: { enabled }, label: '备选' }
+      const { file, other, confirm } = await prepare({ displayName, options: { enabled } }, listed)
+      await confirm()
+      expect(read(file).inferenceModels).toEqual([{ ...listed, displayName }, other])
+    }), { numRuns: 8 })
+  })
+
+  it.each(['displayName', 'options'])('leaves the entire profile alone when %s would be overwritten', async key => {
+    const { file, before, confirm } = await prepare({ [key]: '原默认' }, { name: replacement, [key]: '已在菜单里' })
+    await expect(confirm()).rejects.toThrow(/显示名或选项.*已保留原配置/)
+    expect(fs.readFileSync(file, 'utf8')).toBe(before)
+    expect(fs.readdirSync(path.dirname(file)).filter(name => name.includes('.bak.'))).toEqual([])
   })
 })
 
