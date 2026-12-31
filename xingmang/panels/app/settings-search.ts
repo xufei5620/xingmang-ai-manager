@@ -157,7 +157,7 @@ export function matchSettingTargets(features: OpenFeatures, query: string, unava
     if (section === 'privacy') {
       // 登录前只开放本机设置。登录状态稍后读到时，同一行会补上用户协议，定位不能依赖当时的标题。
       const localOnly = privacyOnly && only !== undefined
-      const terms = !localOnly && features.has('help') && available('diagnostics')
+      const terms = !localOnly && available('terms') && features.has('help') && available('diagnostics')
       targets.push(terms
         ? block('用户协议和隐私政策', '.settings-policy', '查看用户协议 查看隐私政策')
         : block('隐私政策', '.settings-policy', '查看隐私政策'))

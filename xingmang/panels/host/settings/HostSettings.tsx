@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useState, type ReactNode } from 'react'
-import type { AccountCapabilities, AccountDomainService } from '../../../core/account-contract'
+import type { AccountCapabilities, AccountDomainService, AccountSessionSnapshot } from '../../../core/account-contract'
 import { SettingsDialog } from '../../app/SettingsDialog'
 import type { SettingMatch } from '../../app/settings-search'
 import { settingsSearch } from '../../app/settings-search-context'
@@ -20,19 +20,24 @@ export function HostSettingsSearch({ account, children }: { account?: AccountDom
   const [hidden, setHiddenPreferences] = useState<readonly string[]>([])
   const [usageConversations, setUsageConversations] = useState(false)
   const [capabilities, setCapabilities] = useState<AccountCapabilities | null>(null)
+  const [authenticated, setAuthenticated] = useState(false)
   useEffect(() => {
     if (!account) return
     let current = true
+    function applySession(session: AccountSessionSnapshot | null) {
+      setCapabilities(session?.capabilities ?? null)
+      setAuthenticated(session?.authenticated ?? false)
+    }
     const unsubscribe = account.subscribe((event) => {
       if (event.type !== 'session-changed' && event.type !== 'session-expired' && event.type !== 'account-scope-reset') return
       setUsageConversations(false)
       if (event.type === 'account-scope-reset' && event.lease !== null) return
       current = false
-      setCapabilities(event.type === 'session-changed' ? event.session.capabilities : null)
+      applySession(event.type === 'session-changed' ? event.session : null)
       setRequested(null)
     })
     void settle(() => account.getSession()).then((result) => {
-      if (current && result.ok) setCapabilities(result.data.capabilities)
+      if (current && result.ok) applySession(result.data)
     })
     return () => {
       current = false
@@ -40,6 +45,8 @@ export function HostSettingsSearch({ account, children }: { account?: AccountDom
     }
   }, [account])
   const unavailable = new Set([...hidden, ...profileOptions.filter((key) => !capabilities?.[key])])
+  // 断网恢复登录时账号能力仍在，全局搜索也没有设置页的范围限制。
+  if (!authenticated) unavailable.add('terms')
   // 只有打开过用量页、确认这次登录能按对话查看，才列出切换项。搜索本身不请求用量。
   if (!usageConversations) unavailable.add('supportsConversations')
   if (!capabilities?.supportsChangePassword && !capabilities?.supportsRememberLogin) unavailable.add('security')
