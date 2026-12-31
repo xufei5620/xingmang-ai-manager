@@ -756,10 +756,12 @@ function parseDesignatedRequirement(text) {
 // version to. The clause order and the quotes around the team are codesign's
 // choice; which clauses are there is not.
 function parseDeveloperIdRequirement(text, teamIdentifier) {
-  const designatedRequirement = String(text || '').trim()
+  const designatedRequirement = typeof text === 'string' ? text.trim() : ''
   const clauses = designatedRequirement.replace(/^designated => /, '')
     .split(' and ')
-    .map((clause) => clause.trim().replace(/ (?:\/\* exists \*\/|exists)$/, '').replace(/^(certificate leaf\[subject\.OU\] = )"?([A-Z\d]+)"?$/, '$1$2'))
+    .map((clause) => clause.trim()
+      .replace(/^(certificate (?:1|leaf)\[field\.[\d.]+\]) (?:\/\* exists \*\/|exists)$/, '$1')
+      .replace(/^(certificate leaf\[subject\.OU\] = )"([A-Z\d]{10})"$/, '$1$2'))
   const expected = [
     `identifier "${APP_IDENTIFIER}"`,
     'anchor apple generic',
@@ -767,7 +769,9 @@ function parseDeveloperIdRequirement(text, teamIdentifier) {
     'certificate leaf[field.1.2.840.113635.100.6.1.13]',
     `certificate leaf[subject.OU] = ${teamIdentifier}`,
   ]
-  if (clauses.length !== expected.length || expected.some((clause) => !clauses.includes(clause))) {
+  if (!/^[A-Z\d]{10}$/.test(teamIdentifier)
+    || clauses.length !== expected.length
+    || expected.some((clause) => !clauses.includes(clause))) {
     throw new Error('指定要求必须是本团队 Developer ID Application 证书的标准写法')
   }
   return { designatedRequirement }

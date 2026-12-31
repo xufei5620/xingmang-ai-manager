@@ -1688,7 +1688,22 @@ test('accepts the standard Developer ID requirement in any clause order and noth
     standard.trim() + ' and cdhash H"0123456789012345678901234567890123456789"',
     standard.trim() + ' or anchor apple generic',
     standard.replace('6.1.13', '6.1.14'),
+    standard.replace(developerIdTeam, '"TESTTEAM01'),
+    standard.replace(developerIdTeam, 'TESTTEAM01"'),
+    standard.replace('anchor apple generic', 'anchor apple generic exists'),
   ]) assert.throws(() => parseDeveloperIdRequirement(text, developerIdTeam), /指定要求/, text)
+})
+
+test('requires a text Developer ID requirement and a valid team even when the identifiers match', () => {
+  const fc = require('fast-check')
+  fc.assert(fc.property(fc.stringMatching(/^[A-Z0-9]{10}$/), team => {
+    const text = developerIdRequirement(team)
+    assert.equal(parseDeveloperIdRequirement(text, team).designatedRequirement, text.trim())
+    assert.throws(() => parseDeveloperIdRequirement([text], team), /指定要求/)
+    for (const invalid of [team.slice(1), team + '0', 'a' + team.slice(1)]) {
+      assert.throws(() => parseDeveloperIdRequirement(developerIdRequirement(invalid), invalid), /指定要求/)
+    }
+  }))
 })
 
 test('mounts a DMG read-only, runs the packaged inspection, and detaches it', async (t) => {
