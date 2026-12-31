@@ -52,7 +52,7 @@ describe('normalizeFolderName', () => {
 describe('folder access on macOS', () => {
   const denied = {
     name: 'BotStepError', reason: 'folder-unavailable', step: '读取文件夹',
-    message: '系统未允许星芒访问这个文件夹。请在“系统设置 → 隐私与安全性 → 文件与文件夹”中允许星芒访问这个文件夹，再试一次。',
+    message: '系统未允许星芒访问这个文件夹。请在“系统设置 → 隐私与安全性 → 文件和文件夹”中允许星芒访问这个文件夹，再试一次。',
   }
 
   function failed(code: string): Error {

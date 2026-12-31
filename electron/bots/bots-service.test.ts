@@ -196,7 +196,7 @@ describe('preset setup and explicit scheduling', () => {
     const stat = vi.spyOn(fs, 'statSync').mockImplementationOnce(() => { throw Object.assign(new Error(kit.downloads), { code: 'EPERM' }) })
     try {
       const result = await service.chooseTidyFolder({ companionId, place, clientRequestId: requestId() })
-      expect(result).toMatchObject({ ok: false, error: { code: 'FOLDER_UNAVAILABLE', customerMessage: expect.stringContaining('系统设置 → 隐私与安全性 → 文件与文件夹') } })
+      expect(result).toMatchObject({ ok: false, error: { code: 'FOLDER_UNAVAILABLE', customerMessage: expect.stringContaining('系统设置 → 隐私与安全性 → 文件和文件夹') } })
       expect(JSON.stringify(result)).not.toContain(JSON.stringify(kit.downloads).slice(1, -1))
     } finally {
       stat.mockRestore()
