@@ -297,6 +297,28 @@ describe('teamwork on screen', () => {
     expect(reopen([current, { ...current, rollbackRecordId: 'new', undoFailedFiles: [] }]).restoreFailures ?? []).toEqual([])
   })
 
+  it('distinguishes pending restores from failed, kept, completed and unrelated files on reopen', () => {
+    const files = ['busy', 'next', 'kept', 'done', 'older'].map((fileChangeId) => file({
+      fileChangeId, relativeLocation: fileChangeId + '/材料.txt', rollbackStatus: fileChangeId === 'done' ? 'restored-after-undo' : 'rolled-back',
+    }))
+    const current = {
+      rollbackRecordId: 'r', canUndoRollback: true, canRetryUndoFailedFiles: true, undoOutcome: 'partial-succeeded',
+      affectedFileChangeIds: ['busy', 'next', 'kept', 'done'], skippedFileChangeIds: ['kept'],
+      undoFailedFiles: [{ fileChangeId: 'busy', relativeLocation: 'busy/材料.txt', reasonMessage: '文件正在使用中', retryable: true }],
+    }
+    const open = (change: Partial<TaskRollbackRecordSummary>) => toTeamwork(snapshot(), {
+      files, rollbackHistory: [{ ...current, ...change }],
+    } as unknown as TaskRollbackSnapshot)
+    expect(open({})).toMatchObject({
+      restoreCount: 2, pendingRestores: [{ id: 'next', name: 'next/材料.txt' }], restoreFailures: [{ id: 'busy', retryable: true }],
+    })
+    expect(open({ undoFailedFiles: [], skippedFileChangeIds: ['busy', 'kept'] })).toMatchObject({
+      restoreCount: 1, pendingRestores: [{ id: 'next', name: 'next/材料.txt' }], restoreFailures: [],
+    })
+    expect(open({ undoOutcome: null, undoFailedFiles: [] }).pendingRestores ?? []).toEqual([])
+    expect(open({ canUndoRollback: false }).pendingRestores ?? []).toEqual([])
+  })
+
   it('finds its place in the history', () => {
     const item = { teamworkId: 't', conversationId: 'c', title: '周报', status: 'awaiting-customer', coordinatorProviderId: 'claude', folderName: '经营数据', updatedAt: '' } as const
     expect(toTeamworkHistoryEntry(item)).toMatchObject({ id: 'teamwork:c', status: { kind: 'waiting', label: '待处理' }, provider: { name: 'Claude Code' }, menu: false })

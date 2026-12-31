@@ -209,10 +209,15 @@ export function teamworkRestore(rollback: RollbackView | null) {
   // 即使这批副本已经不可用，重开详情仍要能看到没恢复的文件和原因。
   const failures = current?.undoFailedFiles ?? []
   const retryFileChangeIds = record?.canRetryUndoFailedFiles ? failures.filter((file) => file.retryable).map((file) => file.fileChangeId) : []
-  return { record, failures, retryFileChangeIds }
+  // 只有开始过恢复的那一批才有「还没轮到」。已保留的改动依旧是 rolled-back。
+  const unattempted = new Set(record?.undoOutcome ? record.affectedFileChangeIds : [])
+  for (const id of record?.skippedFileChangeIds ?? []) unattempted.delete(id)
+  for (const file of failures) unattempted.delete(file.fileChangeId)
+  const pending = unattempted.size ? rollback?.files.filter((file) => file.rollbackStatus === 'rolled-back' && unattempted.has(file.fileChangeId)) ?? [] : []
+  return { record, failures, retryFileChangeIds, pending }
 }
 
-export function failureName({ relativeLocation, displayName }: TaskRollbackFailedFile): string {
+export function failureName({ relativeLocation, displayName }: Pick<TaskRollbackFailedFile, 'relativeLocation' | 'displayName'>): string {
   const location = relativeLocation || displayName
   return /^(?:[a-z]:|[\\/])/i.test(location) ? location.split(/[\\/]/).at(-1) || '文件' : location || '文件'
 }
@@ -220,7 +225,7 @@ export function failureName({ relativeLocation, displayName }: TaskRollbackFaile
 /** 主程序给的快照换成画面要的样子。只换样子，不替客户定任何事。 */
 export function toTeamwork(snapshot: TeamworkSnapshot, rollback: RollbackView | null): Teamwork {
   const files = rollback?.files ?? []
-  const { record: restore, failures: restoreFailures, retryFileChangeIds } = teamworkRestore(rollback)
+  const { record: restore, failures: restoreFailures, retryFileChangeIds, pending } = teamworkRestore(rollback)
   const retryable = new Set(retryFileChangeIds)
   const failures = rollback?.rollbackHistory?.at(-1)?.failedFiles
   const failed = snapshot.status === 'plan-failed'
@@ -256,7 +261,8 @@ export function toTeamwork(snapshot: TeamworkSnapshot, rollback: RollbackView | 
     summary: snapshot.summary,
     primaryTaskId: snapshot.primaryTaskId ?? undefined,
     changes: files.map(toFileChange),
-    restoreCount: restore && (restore.undoFailedFiles.length || restore.affectedFileChangeIds.length),
+    restoreCount: restore && (restore.undoOutcome ? pending.length + retryFileChangeIds.length : restore.affectedFileChangeIds.length),
+    pendingRestores: pending.map((file) => ({ id: file.fileChangeId, name: failureName(file) })),
     undoFailures: failures?.map((file) => ({ id: file.fileChangeId, name: failureName(file), reason: file.reasonMessage })),
     restoreFailures: restoreFailures.map((file) => ({ id: file.fileChangeId, name: failureName(file), reason: file.reasonMessage, retryable: retryable.has(file.fileChangeId) })),
   }

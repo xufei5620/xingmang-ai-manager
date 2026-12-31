@@ -13,6 +13,19 @@ const team = {
 }
 
 describe('teamwork restore details', () => {
+  it('lists unattempted files separately and counts only the work that can continue', () => {
+    const pendingRestores = [{ id: 'd', name: '丙/材料.txt' }, { id: 'e', name: '丁/材料.txt' }]
+    const current = { ...team, pendingRestores }
+    const html = renderToStaticMarkup(<ChangeActions teamwork={current} onRestore={() => {}} />)
+    expect(html).toMatch(/以下文件未能恢复.*甲\/材料.txt.*乙\/材料.txt.*以下文件尚未尝试恢复.*丙\/材料.txt.*丁\/材料.txt/)
+    expect(html).toContain('继续恢复 3 项')
+    expect(html).not.toContain('重试恢复')
+    for (const restoreFailures of [team.restoreFailures.slice(1), []]) {
+      expect(renderToStaticMarkup(<ChangeActions teamwork={{ ...current, restoreFailures }} onRestore={() => {}} />)).toContain('继续恢复 2 项')
+    }
+    expect(renderToStaticMarkup(<ChangeActions teamwork={current} />)).not.toMatch(/继续恢复|重试恢复/)
+  })
+
   it('lists both kinds of failure and replaces the general restore button with a targeted retry', () => {
     const html = renderToStaticMarkup(<ChangeActions teamwork={team} onRestore={() => {}} />)
     expect(html).toMatch(/以下文件未能撤销.*旧版.txt.*没有权限.*以下文件未能恢复.*甲\/材料.txt.*文件正在使用中.*乙\/材料.txt.*请从回收站找回/)

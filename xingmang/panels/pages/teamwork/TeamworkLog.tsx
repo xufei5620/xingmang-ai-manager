@@ -103,6 +103,7 @@ export function RequestCard({ request, provider, onRespond }: { request: Teamwor
 export function ChangeActions({ teamwork, onUndo, onRestore, onSaveAsBot }: Pick<LogActions, 'onUndo' | 'onRestore' | 'onSaveAsBot'> & { teamwork: Teamwork }) {
   const undone = onRestore ? describeUndone(teamwork.changes, teamwork.restoreCount) : null
   const restoreFailures = teamwork.restoreFailures ?? []
+  const pending = teamwork.pendingRestores ?? []
   const retryCount = restoreFailures.filter((file) => file.retryable).length
   const save = undone === null ? onSaveAsBot : undefined
   const remaining = teamwork.changes.filter((change) => !change.undone)
@@ -117,11 +118,17 @@ export function ChangeActions({ teamwork, onUndo, onRestore, onSaveAsBot }: Pick
           <ul>{teamwork.undoFailures.map(({ id, name, reason }) => <li key={id}><bdi>{name}</bdi>　{reason}</li>)}</ul>
         </section>
       )}
-      {restoreFailures.length > 0 ? (
-        <section className="teamwork-request error teamwork-undo-failures" role="status">
-          <b>以下文件未能恢复</b>
-          <ul>{restoreFailures.map(({ id, name, reason, retryable }) => <li key={id}><bdi>{name}</bdi>　{reason}{retryable && onRestore && '（可重试）'}</li>)}</ul>
-          {onRestore && retryCount > 0 && <footer><Button onClick={onRestore}>重试恢复 {retryCount} 项</Button></footer>}
+      {restoreFailures.length > 0 || pending.length > 0 ? (
+        <section className={`teamwork-request teamwork-undo-failures${restoreFailures.length ? ' error' : ''}`} role="status">
+          {restoreFailures.length > 0 && <>
+            <b>以下文件未能恢复</b>
+            <ul>{restoreFailures.map(({ id, name, reason, retryable }) => <li key={id}><bdi>{name}</bdi>　{reason}{retryable && onRestore && '（可重试）'}</li>)}</ul>
+          </>}
+          {pending.length > 0 && <>
+            <b>以下文件尚未尝试恢复</b>
+            <ul>{pending.map(({ id, name }) => <li key={id}><bdi>{name}</bdi></li>)}</ul>
+          </>}
+          {onRestore && pending.length + retryCount > 0 && <footer><Button onClick={onRestore}>{pending.length ? '继续恢复' : '重试恢复'} {pending.length + retryCount} 项</Button></footer>}
         </section>
       ) : undone !== null && <div className="teamwork-undone"><Icon name="undo-2" size={17} /><span className="teamwork-fill">{undone}</span><Button onClick={onRestore}>恢复</Button></div>}
       {irreversible && onUndo && <div className="teamwork-text loose">{remaining.length} 个文件由命令改动，未能先保存原文件，无法撤销。</div>}

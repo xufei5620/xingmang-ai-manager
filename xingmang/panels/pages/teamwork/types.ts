@@ -166,6 +166,7 @@ export interface Teamwork {
   changes: ReadonlyArray<TeamworkFileChange>
   /** 恢复只对应一次撤销，文件清单还包括其他批次的历史。 */
   restoreCount?: number
+  pendingRestores?: ReadonlyArray<{ id: string; name: string }>
   undoFailures?: ReadonlyArray<{ id: string; name: string; reason: string }>
   restoreFailures?: ReadonlyArray<{ id: string; name: string; reason: string; retryable: boolean }>
 }

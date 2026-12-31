@@ -655,6 +655,37 @@ describe('teamwork page session', () => {
     f.stop()
   })
 
+  it.each([true, false])('continues an interrupted restore past the first failure and protects later edits (retryable: %s)', async (retryable) => {
+    const failedFiles = [{ fileChangeId: 'first', relativeLocation: 'first.txt', displayName: 'first.txt', reasonCode: 'other' as const, reasonMessage: '未能恢复', retryable }]
+    const record = batch('r', {
+      affectedFileChangeIds: ['first', 'next', 'edited'], undoOutcome: 'all-failed', undoFailedFiles: failedFiles, canRetryUndoFailedFiles: retryable,
+    })
+    const current: TaskRollbackSnapshot = {
+      ...rollbackState(record),
+      files: record.affectedFileChangeIds.map((fileChangeId) => ({
+        fileChangeId, displayName: fileChangeId, relativeLocation: fileChangeId, previousRelativeLocation: null,
+        operation: 'deleted', executedByProviderId: 'codex', executedByDisplayName: 'Codex', changeSource: 'managed-file-tool',
+        canRollback: false, cannotRollbackCode: 'already-rolled-back', cannotRollbackReason: '已撤销',
+        modifiedByCustomerAfterTask: false, customerModifiedNotice: null, modifiedByCustomerAfterRollback: fileChangeId === 'edited',
+        customerModifiedAfterRollbackNotice: null, subsequentAiEdits: [], oversizedBackupSkipped: false, sizeBytes: 1, rollbackStatus: 'rolled-back', updatedAt: '1',
+      })),
+    }
+    const after = rollbackState({ ...record, undoOutcome: 'partial-succeeded', skippedFileChangeIds: ['edited'] })
+    const undoRollback = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: { executed: false, customerModifiedFiles: [{ fileChangeId: 'edited' }] } })
+      .mockResolvedValueOnce({ ok: true, data: {
+        executed: true, snapshot: after, keptFileCount: 1, restoredToPreRollbackFileChangeIds: ['next'], failedFiles,
+      } })
+    const f = await fixture({}, { getTaskSnapshot: async () => ({ ok: true, data: current }), undoRollback })
+    f.emit(snapshot(3, { status: 'completed' }))
+    await f.session.restore('r')
+    const target = { taskId: 't', rollbackRecordId: 'r' }
+    expect(undoRollback).toHaveBeenNthCalledWith(1, target)
+    expect(undoRollback).toHaveBeenNthCalledWith(2, { ...target, customerFileChoices: [{ fileChangeId: 'edited', decision: 'skip' }] })
+    expect(f.notify).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/已保留.*已恢复 1 项.*1 项未能恢复.*first.txt/))
+    f.stop()
+  })
+
   it('counts kept and failed files together and limits both retry calls to retryable changes', async () => {
     const record = batch('r', { affectedFileChangeIds: ['move', 'locked', 'blocked'] })
     const failedFiles = [

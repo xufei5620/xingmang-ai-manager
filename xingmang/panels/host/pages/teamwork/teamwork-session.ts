@@ -345,13 +345,15 @@ export function createTeamworkSession({ accountScope, domains, conversationId, n
       await once('undo', async () => {
         const { rollback } = store.getState()
         if (!rollback || !canRestore(rollbackRecordId)) return
-        const { failures, retryFileChangeIds } = teamworkRestore(rollback)
+        const { failures, retryFileChangeIds, pending } = teamworkRestore(rollback)
         // 旧的「恢复」提示也可能还在，不能把不可重试的失败重新当作整批恢复。
-        if (failures.length && !retryFileChangeIds.length) {
+        if (failures.length && !retryFileChangeIds.length && !pending.length) {
           notify(restoreFailureNotice(failures))
           return
         }
-        const target = { taskId: rollback.taskId, rollbackRecordId, ...(retryFileChangeIds.length ? { retryFileChangeIds } : {}) }
+        // 指定重试只能选失败过的文件。还有没轮到的就由主进程继续这次撤销的剩余项。
+        const retryOnly = !pending.length && retryFileChangeIds.length > 0
+        const target = { taskId: rollback.taskId, rollbackRecordId, ...(retryOnly ? { retryFileChangeIds } : {}) }
         let result = await ask(() => taskRollback.undoRollback(target))
         let kept = 0
         if (result && !result.executed) {
