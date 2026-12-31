@@ -74,6 +74,7 @@ const stillWritingMessage = '未能确认程序已关闭，文件可能仍在变
 const uncheckedCommandNotice = '文件太多，没有逐个核对'
 const rewrittenMessage = '其中的文件已有变化，无法恢复这次撤销。'
 const recycleBinNotice = '文件太大，未另存副本，请从回收站找回。'
+const occupiedRestoreNotice = '同名文件还在原位，未能恢复。'
 
 const failureMessages: Readonly<Record<TaskRollbackFailureReason, string>> = {
   'file-in-use': '文件正被其他软件使用，请关闭后重试。',
@@ -372,12 +373,30 @@ function recycleBinRestrictions(rollback: StoredRollback): Map<StoredRollbackFil
 }
 
 /** 后做的那一步还占着这里，就算只重试前一步，也不能把原件当成后来修改的文件送进回收站。 */
-function restoreBlocker(rollback: StoredRollback, file: StoredRollbackFile): StoredRollbackFile | undefined {
+function restoreBlocker(rollback: StoredRollback, file: StoredRollbackFile, seen?: ReadonlyMap<string, string>) {
   const destinations = file.moved ? [file.moved.from] : file.steps.filter(({ saved }) => saved).map(({ path }) => path)
   const keys = new Set(destinations.map(fileKey))
-  return rollback.files.slice(rollback.files.indexOf(file) + 1).find((other) => {
-    if (other.state === 'undone' || other.state === 'failed') return false
-    return other.moved ? keys.has(fileKey(other.moved.to)) : other.steps.some((step) => step.target && keys.has(fileKey(step.path)))
+  for (const other of rollback.files.slice(rollback.files.indexOf(file) + 1)) {
+    if (other.state === 'undone' || other.state === 'failed') continue
+    const targets = other.moved ? [other.moved.to] : other.steps.filter(({ target }) => target).map(({ path }) => path)
+    for (const target of targets) {
+      const key = fileKey(target)
+      if (!keys.has(key)) continue
+      // 保留的那一项不会再移回去。只认本次核实过的空位，写入前 undoFile 还会复查。
+      const version = seen?.get(key)
+      if (other.state === 'kept' && version === versionOf(null)) continue
+      return { state: other.state, version }
+    }
+  }
+}
+
+/** 回执记录当时不能覆盖。页面要能在客户移开文件后单独重试，旧存档也一样。 */
+function restoreFailuresForRetry(rollback: StoredRollback): TaskRollbackFailedFile[] {
+  return rollback.undoFailed.map((failure) => {
+    if (failure.retryable || failure.reasonMessage !== occupiedRestoreNotice) return failure
+    const file = rollback.files.find((item) => item.changeId === failure.fileChangeId && item.state === 'done')
+    if (!file || restoreBlocker(rollback, file)?.state !== 'kept') return failure
+    return { ...failure, retryable: true, reasonMessage: '上次恢复时有同名文件，移开后可重试。' }
   })
 }
 
@@ -949,7 +968,8 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       }
       available = true
     }
-    return toRecordSummary(task, rollback, !available && blocked.size ? recycleBinNotice : null)
+    if (!available || !rollback.undoFailed.length) return toRecordSummary(task, rollback, !available && blocked.size ? recycleBinNotice : null)
+    return toRecordSummary(task, { ...rollback, undoFailed: restoreFailuresForRetry(rollback) }, null)
   }
 
   async function buildItem(task: StoredTask, change: StoredChange, folder: ProjectFolder | null, applied: AppliedFile | string | undefined) {
@@ -1869,7 +1889,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       if (before.undone) return refuse('ROLLBACK_ALREADY_UNDONE', '这次撤销已经恢复。')
       const folder = openFolder(task)
       if (!before.canUndoRollback || !folder) return refuse('ROLLBACK_CANNOT_BE_UNDONE', before.undoUnavailableReason ?? '找不到原来的文件夹，无法恢复。')
-      const retryable = new Set(rollback.undoFailed.filter((file) => file.retryable).map(({ fileChangeId }) => fileChangeId))
+      const retryable = new Set(before.undoFailedFiles.filter((file) => file.retryable).map(({ fileChangeId }) => fileChangeId))
       if (retryIds?.some((id) => !retryable.has(id))) return refuse('INVALID_INPUT', '操作未完成，请重试。')
       const files = rollback.files.filter(({ state, changeId }) => state === 'done' && (!retryIds || retryIds.includes(changeId)))
       const available = files.filter((file) => !blocked.has(file))
@@ -1902,9 +1922,12 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         const change = task.changes.find(({ changeId }) => changeId === file.changeId)
         if (!change) continue
         const reason = blocked.get(file)
-        const blocker = restoreBlocker(rollback, file)
+        const blocker = restoreBlocker(rollback, file, seen)
         if (reason || blocker) {
-          failed.push(describeFailure(change, 'other', reason ?? '同名文件还在原位，未能恢复。', !reason && blocker?.state !== 'kept'))
+          const unreadable = blocker?.version === 'unreadable'
+          const message = unreadable ? '无法核对恢复位置，请检查文件类型和访问权限后重试。'
+            : blocker?.version === versionOf(null) ? '同一位置的另一项修改尚未恢复，请先核对那一项。' : occupiedRestoreNotice
+          failed.push(describeFailure(change, 'other', reason ?? message, !reason && (unreadable || blocker?.state !== 'kept')))
           continue
         }
         if (choices.get(file.changeId) === 'skip') {
@@ -1939,7 +1962,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
         executed: true,
         requiresCustomerChoice: false,
         outcome: classifyOutcome(restored.length + skipped.length, rollback.undoFailed.length),
-        undoneRecord: snapshot.rollbackHistory[task.rollbacks.indexOf(rollback)],
+        undoneRecord: toRecordSummary(task, rollback, snapshot.rollbackHistory[task.rollbacks.indexOf(rollback)].undoUnavailableReason),
         restoredToPreRollbackFileChangeIds: restored,
         skippedFileChangeIds: skipped,
         keptFileCount: skipped.reduce((total, id) => total + (editCounts.get(id) ?? 0), 0),
