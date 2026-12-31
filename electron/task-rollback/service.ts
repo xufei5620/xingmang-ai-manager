@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { cleanupRecheckMs, createCleanupClock } from '../cleanup-clock'
@@ -242,6 +243,7 @@ interface FileStart {
  * 所以搭在一起的算一组，都从头一条开始前算起，那时留的才是客户原来的。
  */
 interface CommandGroup {
+  readonly folderId: string | null
   readonly before: FolderScan
   readonly originals: CommandOriginals
   /** 跟 `lastChecked` 用同一个计数，比得出先后。 */
@@ -258,6 +260,23 @@ interface RunningCommand {
   readonly before: FolderScan
   readonly originals: CommandOriginals
   readonly group: CommandGroup
+}
+
+/** 路径拼写一样也可能已经换过目录。读不到可靠编号时，不借用其他分工的原件。 */
+function commandFolderId(folder: ProjectFolder): string | null {
+  try {
+    const info = fs.lstatSync(folder.real, { bigint: true })
+    return info.isDirectory() && info.dev && info.ino ? `${info.dev}:${info.ino}` : null
+  } catch {
+    return null
+  }
+}
+
+/** 有些卷允许同时存在两个归一化后同名的目录。它们的改动也不能相互抵消或联动撤销。 */
+function distinctRoots(left: ProjectFolder, right: ProjectFolder): boolean {
+  if (left.real === right.real || fileKey(left.real) !== fileKey(right.real)) return false
+  const id = commandFolderId(left)
+  return id === null || id !== commandFolderId(right)
 }
 
 interface WriteAttempt {
@@ -541,7 +560,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   }
 
   /** 客户点「允许」那一刻刚看过一遍，紧接着开始运行时不用再看一遍，免得多等。 */
-  const justKept = new Map<string, { readonly at: number; readonly before: FolderScan; readonly originals: CommandOriginals; readonly peerStart?: number }>()
+  const justKept = new Map<string, { readonly at: number; readonly before: FolderScan; readonly originals: CommandOriginals; readonly peerStart?: number; readonly folderId: string | null }>()
   const originalShelf = createCommandOriginalShelf({
     store: { ...store, keepCopy: keepCommandCopy }, keyOf, isProtected,
     maxSingleFileBytes: limits.maxSingleFileBytes, limits: options.originalLimits,
@@ -550,12 +569,13 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   /** 同一账号在同一个实际目录里搭着跑的命令，从最早那组开始前算。各分工的写入记录仍分开。 */
   function sharesCommandFolder(task: StoredTask, other: StoredTask): boolean {
     return task.owner.siteId === other.owner.siteId && task.owner.userId === other.owner.userId
-      && fileKey(task.folder.real) === fileKey(other.folder.real)
+      && task.folder.real === other.folder.real
   }
 
-  function earlierPeer(task: StoredTask): RunningCommand | undefined {
+  function earlierPeer(task: StoredTask, folderId = commandFolderId(task.folder)): RunningCommand | undefined {
+    if (folderId === null) return undefined
     for (const command of commands.values()) {
-      if (sharesCommandFolder(task, command.task)) return command.task === task ? undefined : command
+      if (command.group.folderId === folderId && sharesCommandFolder(task, command.task)) return command.task === task ? undefined : command
     }
     return undefined
   }
@@ -576,12 +596,12 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     return { copyId: copy.copyId, fingerprint: original.fingerprint }
   }
 
-  async function keepOriginals(task: StoredTask, folder: ProjectFolder, before: FolderScan, at: number): Promise<CommandOriginals> {
+  async function keepOriginals(task: StoredTask, folder: ProjectFolder, before: FolderScan, at: number, folderId: string | null): Promise<CommandOriginals> {
     justKept.delete(keyOf(task))
-    const peer = earlierPeer(task)
+    const peer = earlierPeer(task, folderId)
     const originals = await originalShelf.refresh(task, folder, before.complete && peer ? peer.group.before : before)
     await releaseOriginals(task, true, originals)
-    justKept.set(keyOf(task), { at, before, originals, peerStart: peer?.group.at })
+    justKept.set(keyOf(task), { at, before, originals, peerStart: peer?.group.at, folderId })
     return originals
   }
 
@@ -849,6 +869,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   async function invalidateUnchecked(task: StoredTask, tasks: ReadonlyMap<string, StoredTask>): Promise<void> {
     const root = fileKey(path.join(task.folder.real, path.sep))
     for (const other of tasks.values()) {
+      if (distinctRoots(task.folder, other.folder)) continue
       let invalidated = false
       for (const rollback of other.rollbacks) {
         if (rollback.unchecked || rollback.rewritten || !rollback.files.some(({ state }) => state === 'done')) continue
@@ -872,7 +893,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     const keys = new Set(changePaths(change).map((value) => locationKey(task.folder, value)))
     const later: { task: StoredTask; change: StoredChange }[] = []
     for (const other of (await tasksOf(task.owner)).values()) {
-      if (other === task) continue
+      if (other === task || distinctRoots(task.folder, other.folder)) continue
       for (const item of other.changes) {
         if (item.operation !== null || item.status === 'rolled-back' || item.supersededBy !== null || item.updatedAt <= change.updatedAt) continue
         if (changePaths(item).some((value) => keys.has(locationKey(other.folder, value)))) later.push({ task: other, change: item })
@@ -928,6 +949,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     const keys = new Set(changePaths(change).map((value) => locationKey(task.folder, value)))
     for (const other of (await tasksOf(task.owner)).values()) {
       if (other === task || other.status !== 'running' && !stillWriting.has(other.taskId)) continue
+      if (distinctRoots(task.folder, other.folder)) continue
       if (other.changes.some((item) => item.operation === null && item.status !== 'rolled-back' && item.supersededBy === null && changePaths(item).some((value) => keys.has(locationKey(other.folder, value))))) return true
     }
     return false
@@ -1313,7 +1335,8 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   async function checkCommand(command: RunningCommand): Promise<CommandCheck> {
     const { task, before, originals, group } = command
     const folder = openFolder(task)
-    const after = folder && before.complete && group.before.complete ? await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS).catch(() => null) : null
+    const sameFolder = folder && (group.folderId === null || group.folderId === commandFolderId(folder))
+    const after = sameFolder && before.complete && group.before.complete ? await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS).catch(() => null) : null
     if (!folder || !after?.complete) {
       await invalidateUnchecked(task, await tasksOf(task.owner))
       await announce(task)
@@ -1324,6 +1347,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     const elsewhere = new Set<string>()
     const unsettled = new Set<string>()
     for (const other of (await tasksOf(task.owner)).values()) {
+      if (distinctRoots(task.folder, other.folder)) continue
       const home = other === task ? folder : openFolder(other)
       if (!home) continue
       for (const change of other.changes) {
@@ -1566,10 +1590,12 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
     keepOriginals: async (taskId) => {
       const task = await enqueue(() => requireTask(taskId))
       const folder = reopenProjectFolder(task.folder)
+      const folderId = commandFolderId(folder)
       const startedAt = Date.now()
       const scan = await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS)
       // 看文件夹的工夫任务可能已经结束，再留就没人来收了。
-      const { complete, copies, missing } = await enqueue(async () => running.has(keyOf(task)) ? keepOriginals(task, folder, scan, startedAt) : noOriginals)
+      const { complete, copies, missing } = await enqueue(async () => running.has(keyOf(task)) && folderId === commandFolderId(folder)
+        ? keepOriginals(task, folder, scan, startedAt, folderId) : noOriginals)
       return { complete, kept: copies.size, missing }
     },
 
@@ -1585,20 +1611,22 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       const fresh = justKept.get(keyOf(task))
       const startedAt = Date.now()
       const recent = fresh && startedAt - fresh.at < justKeptMs ? fresh : null
-      const peerStart = recent ? recent.peerStart : earlierPeer(task)?.group.at
+      const scanFolderId = recent ? recent.folderId : commandFolderId(folder)
+      const peerStart = recent ? recent.peerStart : earlierPeer(task, scanFolderId)?.group.at
       const scan = recent?.before ?? await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS)
       const commandRunId = randomUUID()
       await enqueue(async () => {
-        const peer = earlierPeer(task)
+        const folderId = commandFolderId(folder)
+        const peer = earlierPeer(task, folderId)
         // 等待时另一分工可能已经结束。原件和文件清单必须一起重取，否则会把它刚写回的文件当成新建。
-        const sameStart = peerStart === peer?.group.at
+        const sameStart = scanFolderId === folderId && peerStart === peer?.group.at
         const before = sameStart ? scan : await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS)
         const originals = recent && sameStart && justKept.get(keyOf(task)) === recent
-          ? recent.originals : await keepOriginals(task, folder, before, startedAt)
+          ? recent.originals : await keepOriginals(task, folder, before, startedAt, folderId)
         justKept.delete(keyOf(task))
         // 哪些文件在本条命令期间变过仍对照自己的扫描，撤销起点才用最早的那次扫描。
         const group = runningGroup(task) ?? {
-          before: peer?.group.before ?? before, originals, at: commandClock += 1,
+          folderId, before: peer?.group.before ?? before, originals, at: commandClock += 1,
           earlierChanges: new Set(task.changes.map(({ changeId }) => changeId)), settled: new Map(),
         }
         commands.set(commandRunId, { task, before, originals, group, by: by ?? { providerId: task.providerId, providerName: task.providerName } })
