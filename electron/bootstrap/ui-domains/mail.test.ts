@@ -13,6 +13,7 @@ import type { CustomerNotification } from '../../desktop-notifications'
 import { attachRendererDelivery, detachRendererDelivery } from '../../platform/renderer-delivery-bridge'
 import { createFakeModel, createMailBench, credential, digestAnswer, mailFrom, unwrap } from '../../mail/mail-service.test-support'
 import type { RealmAccountOwner } from '../../realm-account'
+import { createRemoteFeatureGate } from '../../remote-feature-gate'
 import { RemoteFeatureOffError } from '../../remote-features'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { MailEvent } from '../../ui-bridge/core/mail-contract'
@@ -252,7 +253,7 @@ describe('mail runtime', () => {
     const userDataDirectory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xm-mail-')))
     directories.push(userDataDirectory)
     const environment = {
-      userDataDirectory, runtimeLog: { log: vi.fn(), exception: vi.fn() }, accountSessionReady: Promise.resolve(), notifyCustomer, hostOptions: {},
+      userDataDirectory, runtimeLog: { log: vi.fn(), exception: vi.fn() }, accountSessionReady: Promise.resolve(), notifyCustomer, hostOptions: {}, remoteFeatures: createRemoteFeatureGate(),
       readAccountLease: () => alice,
       captureAccount: (): UiAccountTicket => ({ lease: alice, isCurrent: () => true }),
       currentBusiness: () => ({

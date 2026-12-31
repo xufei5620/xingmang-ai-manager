@@ -1,6 +1,7 @@
 import fc from 'fast-check'
 import { describe, expect, it, vi } from 'vitest'
 import { createNativeChatCatalog, type NativeChatCatalogDeps } from './service-catalog'
+import { deepSeekOffMessage } from '../remote-features'
 import type { ChatUpdateDefaultsInput } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import type { NativeChatIndex, ServicePreferences, ServiceProviderId } from './service-model'
@@ -243,6 +244,29 @@ describe('native chat catalog', () => {
       expect(await service.resolve(firstLease, 'dsh', saved, { providerId: 'dsh' }))
         .toMatchObject({ error: { code: 'MODEL_UNAVAILABLE', customerMessage: expect.stringContaining('重新选择') } })
     }
+  })
+
+  it.each(['ready', 'TOOL_NOT_INSTALLED', 'PROVIDER_UNAVAILABLE'])('treats DeepSeek as missing from the account while it is switched off (tool: %s)', async (tool) => {
+    const { deps, readOptions, listAccountModels } = fixture()
+    let off = true
+    const service = createNativeChatCatalog({ ...deps, isDeepSeekOff: async () => off })
+    listAccountModels.mockImplementation(async (_lease, provider) => provider === 'dsh' && off ? [] : ['shared'])
+    if (tool !== 'ready') readOptions.mockImplementation(async (_lease, provider) => provider === 'dsh'
+      ? { ok: false, error: mapErrorToNativeChatError({ code: tool }) }
+      : { ok: true, data: capabilities(provider) })
+    const list = await service.listProviders()
+    if (!list.ok) throw list.error
+    // Not "not-installed": a new customer would otherwise get DeepSeek installed and be refused at the first message.
+    expect(list.data.providers.map((entry) => entry.availability)).toEqual(['not-configured', 'ready', 'ready'])
+    expect(list.data.defaultProviderId).toBe('codex')
+    const saved = { ...preferences, modelId: 'shared', interactionMode: null }
+    expect(await service.resolve(firstLease, 'dsh', saved, { providerId: 'dsh' }))
+      .toMatchObject({ error: { code: 'MODEL_UNAVAILABLE', customerMessage: deepSeekOffMessage } })
+    off = false
+    service.forget()
+    const back = await service.listProviders()
+    if (!back.ok) throw back.error
+    expect(back.data.providers[0]?.availability).toBe({ ready: 'ready', TOOL_NOT_INSTALLED: 'not-installed' }[tool] ?? 'unavailable')
   })
 
   it('never grants an implicit permission, even when a native tool advertises full access', async () => {

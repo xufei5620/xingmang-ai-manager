@@ -1,5 +1,6 @@
 import { createUnattendedRateLimiter, type UnattendedRateLimiter } from '../../automations/unattended-rate-limiter'
 import type { RealmAccountSiteId } from '../../realm-account-service'
+import { isOffOnceRead } from '../../remote-feature-gate'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import { createUnattendedModelClient, type UnattendedModelClient } from '../../unattended-model/client'
 import type { UiAccountTicket, UiDomainEnvironment } from './types'
@@ -46,6 +47,7 @@ export function resolveUnattendedParts(environment: UiDomainEnvironment): Unatte
       async listModels(group) {
         return (await environment.currentBusiness().chatCredentials.prepareGroup(group)).models
       },
+      isDeepSeekOff: () => isOffOnceRead(environment.remoteFeatures, 'deepseek-models'),
       loadGroupHints: async () => await environment.hostOptions.accountGroupHints?.() ?? null,
       siteId() {
         const lease = environment.readAccountLease()

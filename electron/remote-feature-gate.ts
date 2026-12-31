@@ -81,6 +81,17 @@ export function createRemoteFeatureGate(options: RemoteFeatureGateOptions = {}):
   }
 }
 
+/** 关着没有。状态文件第一次还没读完时等它读完，免得刚打开的那一会儿按没关算。 */
+export async function isOffOnceRead(gate: Pick<RemoteFeatureGate, 'assertOn'>, feature: RemoteFeatureId): Promise<boolean> {
+  try {
+    await gate.assertOn(feature, feature)
+    return false
+  } catch (error) {
+    if (error instanceof RemoteFeatureOffError) return true
+    throw error
+  }
+}
+
 /**
  * 同步的 IPC 处理器过这一道：开着、状态文件也读过了，就照原来同步往下走（入参格式错的照旧当场抛），跟没有
  * 这道一样；还在等状态文件第一次读完才变成 Promise。没接开关（测试、旧的组装）当作开着。

@@ -4,6 +4,7 @@ import { AiChatOnceError, usualClaudeAnswerTokens, type AiChatService } from '..
 import { ChatKeyQuotaExhaustedError } from '../chat-credential-coordinator'
 import type { AccountGroupHints } from '../managed-cli-groups'
 import { relayQuotaFailureMessages } from '../relay-quota-failure'
+import { deepSeekOffMessage } from '../remote-features'
 import { modelFamilies, modelFamilyName, orderFamilyGroups, pickFamilyModel, type ModelFamily } from './families'
 
 export interface ModelFamilyOption {
@@ -67,6 +68,8 @@ export interface UnattendedModelClientOptions {
   readonly listModels: (group: string) => Promise<readonly string[]>
   readonly loadGroupHints?: () => Promise<AccountGroupHints | null>
   readonly siteId?: () => string | undefined
+  /** 状态文件把 DeepSeek 关了：它不列在能选的里，也不发给它。 */
+  readonly isDeepSeekOff?: () => Promise<boolean>
   /**
    * 当前登录的账号，没登录是 null。epoch 换了人才加一（换到别人再换回来也加），旧请求的结果随之作废；
    * 同一个人重新登录、续期、输错一次密码都不加，正在等的回答还要用。不要直接传登录代次。
@@ -171,11 +174,12 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
 
   async function listOptions(): Promise<readonly ModelFamilyOption[]> {
     const account = requireAccount()
-    const { targets, unread } = await loadTargets(account)
+    const [{ targets, unread }, deepSeekOff] = await Promise.all([loadTargets(account), options.isDeepSeekOff?.()])
     assertActive(account)
     return modelFamilies.map((family) => {
-      const available = targets.has(family)
-      return { family, displayName: modelFamilyName(family), available, unavailableReason: available ? null : unread.get(family) ?? '暂未开放' }
+      const off = family === 'deepseek' && deepSeekOff
+      const available = !off && targets.has(family)
+      return { family, displayName: modelFamilyName(family), available, unavailableReason: available ? null : off ? '已暂时停用' : unread.get(family) ?? '暂未开放' }
     })
   }
 
@@ -185,6 +189,10 @@ export function createUnattendedModelClient(options: UnattendedModelClientOption
     if (messages.length > unattendedModelLimits.messages || messages.some(({ content }) => content.length > unattendedModelLimits.messageLength)
       || messages.reduce((total, { content }) => total + content.length, 0) > unattendedModelLimits.totalLength) {
       throw new UnattendedModelError('not-sent', 'other', '材料过长，请减少')
+    }
+    if (family === 'deepseek' && await options.isDeepSeekOff?.()) {
+      assertActive(account, signal)
+      throw new UnattendedModelError('not-sent', 'unavailable', deepSeekOffMessage)
     }
     let found: Awaited<ReturnType<typeof loadTargets>>
     try {

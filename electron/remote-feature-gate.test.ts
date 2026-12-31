@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createRemoteFeatureGate, runWhenOn } from './remote-feature-gate'
+import { createRemoteFeatureGate, isOffOnceRead, runWhenOn } from './remote-feature-gate'
 import { RemoteFeatureOffError } from './remote-features'
 
 afterEach(() => {
@@ -60,6 +60,18 @@ describe('createRemoteFeatureGate', () => {
     const failing = createRemoteFeatureGate({ settled: () => Promise.reject(new Error('status file unreadable')) })
     await expect(failing.assertOn('install:codex', '停用了')).resolves.toBeUndefined()
     expect(failing.assertOn('install:codex', '停用了')).toBeUndefined()
+  })
+})
+
+describe('isOffOnceRead', () => {
+  it('waits for the first read instead of calling a feature on too early', async () => {
+    let finishRead: () => void = () => undefined
+    const gate = createRemoteFeatureGate({ settled: () => new Promise<void>((resolve) => { finishRead = resolve }) })
+    const early = isOffOnceRead(gate, 'deepseek-models')
+    gate.update(['deepseek-models'])
+    finishRead()
+    await expect(early).resolves.toBe(true)
+    await expect(isOffOnceRead(gate, 'mail-digest')).resolves.toBe(false)
   })
 })
 

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { createRemoteFeatureGate } from '../../remote-feature-gate'
 import type { UiAccountLease } from '../../ui-bridge/core/common'
 import type { UiAccountTicket, UiDomainEnvironment } from './types'
 import { resolveUnattendedParts } from './unattended'
@@ -15,12 +16,14 @@ function setUp() {
   })
   const listGroups = vi.fn(async () => [{ name: 'default' }])
   const prepareGroup = vi.fn(async () => ({ models: ['deepseek-v3', 'gpt-5.1', 'claude-sonnet-4-5'] }))
+  const remoteFeatures = createRemoteFeatureGate()
   const environment = {
     currentBusiness: () => ({
       chatService: { completeOnce },
       chatCredentials: { listGroups, prepareGroup },
     }),
     hostOptions: {},
+    remoteFeatures,
     readAccountLease: () => lease,
     captureAccount(): UiAccountTicket | null {
       if (!lease || switching) return null
@@ -29,7 +32,7 @@ function setUp() {
     },
   } as unknown as UiDomainEnvironment
   return {
-    environment, completeOnce, listGroups, prepareGroup,
+    environment, completeOnce, listGroups, prepareGroup, remoteFeatures,
     answer: (text: string) => answer(text),
     signIn(userId: number, sessionRevision: number, siteId: UiAccountLease['siteId'] = 'xm') {
       if (lease?.userId !== userId || lease.siteId !== siteId) person += 1
@@ -55,6 +58,17 @@ describe('resolveUnattendedParts', () => {
     const { environment } = setUp()
     expect(resolveUnattendedParts(environment)).toBe(resolveUnattendedParts(environment))
     expect(resolveUnattendedParts(setUp().environment)).not.toBe(resolveUnattendedParts(environment))
+  })
+
+  it('stops listing DeepSeek as soon as it is switched off, and lists it again afterwards', async () => {
+    const { environment, remoteFeatures } = setUp()
+    const { model } = resolveUnattendedParts(environment)
+    const usable = async () => (await model.listOptions()).filter(({ available }) => available).map(({ family }) => family)
+    expect(await usable()).toEqual(['deepseek', 'gpt', 'claude'])
+    remoteFeatures.update(['deepseek-models'])
+    expect(await usable()).toEqual(['gpt', 'claude'])
+    remoteFeatures.update([])
+    expect(await usable()).toEqual(['deepseek', 'gpt', 'claude'])
   })
 
   it('keeps an answer when the same person signs in again meanwhile', async () => {

@@ -190,7 +190,7 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
     rememberFolders: options.windowsExecutionMode === 'same-user' || process.platform !== 'win32',
     store: createNativeChatIndexStore(options.hidden ? hiddenRoot : root),
     keepRecords: options.hidden ? hiddenRecords : undefined,
-    listAccountModels: models.listAccountModels, selectDeepSeekGroup: models.selectDeepSeekGroup,
+    listAccountModels: models.listAccountModels, selectDeepSeekGroup: models.selectDeepSeekGroup, isDeepSeekOff: options.isDeepSeekOff,
     createRuntime: createNativeChatRuntimeFactory({
       ...options, ...models, claudeTools,
       // What the customer wrote for their own conversations is not meant for the ones the app runs by itself.
@@ -205,6 +205,7 @@ export function createNativeChatService(options: NativeChatServiceOptions): Nati
 interface ChatDependencies extends Host {
   store: NativeChatIndexStore
   listAccountModels: NativeChatCatalogDeps['listAccountModels']
+  isDeepSeekOff?: NativeChatCatalogDeps['isDeepSeekOff']
   selectDeepSeekGroup?: NativeChatRuntimeDependencies['selectDeepSeekGroup']
   defaultProjectPath(lease: UiAccountLease): string
   createRuntime: NativeChatRuntimeFactory
@@ -245,7 +246,7 @@ export function createChatDomain(deps: ChatDependencies): NativeChatService {
   })
   const catalog = createNativeChatCatalog({
     store, now: scope.now, getLease: scope.getLease, isCurrent: scope.isCurrent, emit: scope.emit,
-    attachments, forgetTool: deps.forgetTool, listAccountModels: deps.listAccountModels, defaultProjectFolder: folders.defaultProjectFolder, log: deps.log,
+    attachments, forgetTool: deps.forgetTool, listAccountModels: deps.listAccountModels, isDeepSeekOff: deps.isDeepSeekOff, defaultProjectFolder: folders.defaultProjectFolder, log: deps.log,
     answeredLate: () => void announceProviders(),
     async verifyProject(lease, entry) {
       const room = await rooms.open(lease, entry.conversationId)
