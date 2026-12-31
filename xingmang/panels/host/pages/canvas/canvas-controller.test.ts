@@ -445,6 +445,72 @@ describe('canvas controller, recovering the model list', () => {
     expect(fake.turns).toEqual([])
   })
 
+  it.each(['all', 'recent', 'new'] as const)('recovers missing image models when entering a board again via %s', async (entry) => {
+    const { controller, fake } = await open(({ service, addProject }) => {
+      addProject('海报')
+      addProject('封面')
+      service.getGenerationOptions.mockResolvedValueOnce(missed)
+    })
+    const [first, second] = controller.getState().projects
+    controller.board.open(first.projectId)
+    await settleWork()
+    expect(shown(controller)).toEqual(['board', first.projectId])
+    expect(controller.getState().optionsFailure).toBe('all')
+    controller.board.setPrompt('保留这段草稿')
+
+    if (entry !== 'recent') controller.open('all')
+    expect(fake.service.getGenerationOptions).toHaveBeenCalledOnce()
+    const target = entry === 'recent' ? second : first
+    if (entry === 'new') controller.board.create()
+    else controller.board.open(target.projectId)
+    await settleWork()
+    expect(shown(controller)).toEqual(['board', entry === 'new' ? undefined : target.projectId])
+    expect(fake.service.getGenerationOptions.mock.calls).toEqual([[], []])
+    expect(controller.getState().optionsFailure).toBeUndefined()
+    expect(controller.getState().options).toEqual(sampleOptions)
+
+    controller.board.open(first.projectId)
+    await settleWork()
+    expect(controller.getState().board?.prompt).toBe('保留这段草稿')
+    expect(fake.service.getGenerationOptions).toHaveBeenCalledTimes(2)
+    expect(fake.turns).toEqual([])
+  })
+
+  it('shares the initial model read with a new board and coalesces retries across board entries', async () => {
+    const { controller, fake } = await open(({ service }) => {
+      service.getGenerationOptions.mockResolvedValueOnce(missed)
+    })
+    controller.board.create()
+    await settleWork()
+    expect(fake.service.getGenerationOptions).toHaveBeenCalledOnce()
+    controller.setOnline(false)
+    controller.board.open(fake.addProject('离线打开'))
+    await settleWork()
+    expect(fake.service.getGenerationOptions).toHaveBeenCalledOnce()
+    fake.service.getGenerationOptions.mockResolvedValueOnce(missed)
+    controller.setOnline(true)
+    await settleWork()
+    expect(fake.service.getGenerationOptions).toHaveBeenCalledTimes(2)
+    controller.open('all')
+    controller.board.create()
+    controller.open('board')
+    await settleWork()
+    expect(fake.service.getGenerationOptions.mock.calls).toEqual([[], [], []])
+    expect(controller.getState().optionsFailure).toBeUndefined()
+    expect(fake.turns).toEqual([])
+  })
+
+  it('keeps a successful initial model read across saved and new boards', async () => {
+    const { controller, fake } = await open()
+    controller.board.open(fake.addProject('封面'))
+    await settleWork()
+    controller.open('all')
+    controller.board.create()
+    await settleWork()
+    expect(fake.service.getGenerationOptions.mock.calls).toEqual([[]])
+    expect(controller.getState().options).toEqual(sampleOptions)
+  })
+
   it('reads the models once on returning to painting after a failed reconnect and keeps the draft', async () => {
     const { fake, controller } = await open(({ service }) => {
       service.getGenerationOptions.mockResolvedValueOnce(missed).mockResolvedValueOnce(missed)
@@ -486,6 +552,9 @@ describe('canvas controller, recovering the model list', () => {
     controller.setOnline(true)
     controller.open('image')
     controller.open('video')
+    controller.board.open(fake.addProject('旧画布'))
+    await settleWork()
+    controller.board.create()
     await settleWork()
     expect(fake.service.getGenerationOptions.mock.calls).toEqual([[]])
     controller.retryOptions()

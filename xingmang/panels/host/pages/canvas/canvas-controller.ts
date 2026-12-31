@@ -307,6 +307,12 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
     return state.online && (state.optionsFailure === 'all' || (section !== 'image' && state.optionsFailure === 'video'))
   }
 
+  /** 切栏、打开已有画布和新建共用首次读取。再进来时才补读上次没拿到的出图型号。 */
+  function enterPictureTool(): void {
+    if (openedPictureTools && !state.options.image.length && shouldRecoverOptions('image')) void loadOptions()
+    openedPictureTools = true
+  }
+
   function retryOptions(): void {
     if (state.optionsFailure) void loadOptions()
   }
@@ -845,8 +851,14 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   }
 
   const board = {
-    create: newBoard,
-    open: (id: string) => void openBoard(id),
+    create() {
+      enterPictureTool()
+      newBoard()
+    },
+    open(id: string) {
+      enterPictureTool()
+      void openBoard(id)
+    },
     importClassic,
     // 等待读盘时旧画板仍显示着，读完后也要等新画板接手键盘。
     canPaste: (key: string) => !readingBoard && state.section === 'board' && session?.read().key === key,
@@ -1615,11 +1627,8 @@ export function createCanvasController({ notify, capture = captureFrame }: Canva
   }
 
   function open(section: CanvasSection): void {
-    // 首次进入绘图页沿用打开画布时的读取，避免一次点击问两遍。视频页的错误提示明确让客户点左栏重读。
-    if (section === 'image' || section === 'edit' || section === 'kit' || section === 'board') {
-      if (openedPictureTools && !state.options.image.length && shouldRecoverOptions('image')) void loadOptions()
-      openedPictureTools = true
-    }
+    if (section === 'image' || section === 'edit' || section === 'kit' || section === 'board') enterPictureTool()
+    // 视频页的错误提示明确让客户点左栏重读。
     if (section === 'video' && shouldRecoverOptions('video')) void loadOptions()
     // 点左栏的「新画布」会回到没存过的那一张。
     if (section === 'board' && !session) return newBoard()
