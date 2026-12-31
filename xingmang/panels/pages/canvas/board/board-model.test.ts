@@ -246,6 +246,13 @@ describe('placing generated pictures', () => {
     expect(failed.nodes.some(({ id }) => id === '1')).toBe(false)
   })
 
+  it('gives the empty box the shape and name of a picture the customer put in, but keeps a name they typed', () => {
+    const named = (title: string): BoardDocument => ({ ...chain, nodes: chain.nodes.map((item) => item.id === 'b' ? { ...item, title, width: 200, height: 150, state: 'failed' as const, failureMessage: '没有画成' } : item) })
+    const put = (title: string) => placePictures(named(title), { pictures: [{ id: '1', title: '水杯', assetId: 'cup', ratio: '1000:2000' }], targetId: 'b', center: { x: 0, y: 0 } }, counter()).nodes.find(({ id }) => id === 'b')
+    expect(put('图片')).toMatchObject({ title: '水杯', assetId: 'cup', width: 200, height: 400, state: undefined, failureMessage: undefined })
+    expect(put('主图')).toMatchObject({ title: '主图', assetId: 'cup' })
+  })
+
   it('puts pictures in the middle when nothing is selected', () => {
     const placed = placePictures({ nodes: [], edges: [] }, { pictures: [{ id: '1', ratio: '16:9' }], center: { x: 500, y: 300 } }, counter())
     expect(placed.nodes[0]).toMatchObject({ x: 380, width: 240, height: 135 })

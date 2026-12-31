@@ -1171,6 +1171,22 @@ describe('building a bot', () => {
     expect(kit.requests.map(({ family }) => family)).toEqual(['deepseek', 'claude', next.ai, 'deepseek'])
   })
 
+  it('suggests an AI that has not just refused, instead of sending the customer back and forth between two', async () => {
+    const request = '每天早上提醒我喝水'
+    answers(new UnattendedModelError('rejected', 'unavailable', '型号不可用'))
+    async function fail(ai?: 'gpt' | 'claude' | 'grok' | 'gemini') {
+      const { draftId } = unwrap(await service.describeDraft({ request, clientRequestId: requestId(), ...(ai && { ai }) }))
+      return untilDraft(draftId, ({ phase }) => phase === 'failed')
+    }
+    const first = await fail()
+    expect(first).toMatchObject({ ai: 'deepseek', nextAi: 'gpt' })
+    expect(await fail('gpt')).toMatchObject({ ai: 'gpt', nextAi: 'claude' })
+    expect(await fail('claude')).toMatchObject({ nextAi: 'grok' })
+    expect(await fail('grok')).toMatchObject({ nextAi: 'gemini' })
+    expect(await fail('gemini')).not.toHaveProperty('nextAi')
+    expect(kit.requests.map(({ family }) => family)).toEqual(['deepseek', 'gpt', 'claude', 'grok', 'gemini'])
+  })
+
   it('starts over with the usual AI for the next account, whatever the previous one was refused', async () => {
     const request = '每天早上提醒我喝水'
     answers(new UnattendedModelError('rejected', 'unavailable', '型号不可用'))

@@ -252,7 +252,10 @@ export function TaskEditor(props: TaskEditorProps) {
         )}
         {mode === 'edit' && <Button variant="quiet" className="automations-remove" disabled={busy} onClick={() => setAsking(true)}>删除</Button>}
         <span className="xm-spacer" />
-        <Button className="automations-try" disabled={busy} onClick={() => submit(props.onTry)}><Icon name="play" size={16} />试运行</Button>
+        <Button className="automations-try" disabled={busy} onClick={(event) => {
+          // 试运行很快就有结果时，双击的第二下还落在它上面，会再花一次钱。
+          if (!isRepeatedClick(event)) submit(props.onTry)
+        }}><Icon name="play" size={16} />试运行</Button>
         <Button variant="primary" className="automations-save" disabled={busy} onClick={() => submit(props.onSave)}>{mode === 'create' ? '创建' : '保存'}</Button>
       </div>
       {asking && (

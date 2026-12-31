@@ -122,7 +122,7 @@ function CanvasScreen({ controller, state, platform, navigate, notify }: CanvasS
           onRetryPicture={controller.retryPicture}
           onEditNodePrompt={controller.board.editNodePrompt}
           onCheckNode={controller.board.checkNode}
-          onImport={(files, center) => void controller.board.importPictures(files, center)}
+          onImport={(files, center, targetId) => void controller.board.importPictures(files, center, targetId)}
           onEditImage={controller.edit.open}
           onUpscaleImage={controller.upscale.choose}
           onExport={(ids) => void controller.board.exportPictures(ids)}

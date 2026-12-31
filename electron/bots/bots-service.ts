@@ -274,7 +274,10 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   }
 
   function draftOf(live: LiveBot): CompanionDraft {
-    return buildDraft(live.bot, live.activity, contextOf(live))
+    const draft = buildDraft(live.bot, live.activity, contextOf(live))
+    // 只避开刚失败的这一家，两家都用不了时客户会在它们之间来回换。
+    const next = draft.stopReason === 'ai-unavailable' ? answeringFamilies().find((family) => family !== draft.ai) : undefined
+    return next ? { ...draft, nextAi: next } : draft
   }
 
   function currentScan({ botId, folder }: StoredBot) {
@@ -662,15 +665,19 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   async function pickFamily(session: BotSession): Promise<StoredBot['ai']> {
     await refreshOptions(session)
     if (!ownsLookup(session)) throw new BotRequestError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试')
-    const usable = aiOptions.filter(({ available }) => available)
-    const time = now().getTime()
-    const answered = usable.filter(({ family }) => {
-      const age = time - (refusedAt.get(family) ?? -Infinity)
-      return age < 0 || age >= refusedForMs
-    })
     // 都刚说过用不了时照旧从头选，不能一家都不剩。
-    const choices = answered.length > 0 ? answered : usable
-    return (choices.find(({ family }) => family === defaultFamily) ?? choices[0])?.family ?? defaultFamily
+    const answered = answeringFamilies()
+    const choices = answered.length > 0 ? answered : aiOptions.filter(({ available }) => available).map(({ family }) => family)
+    return choices.includes(defaultFamily) ? defaultFamily : choices[0] ?? defaultFamily
+  }
+
+  /** 能选、刚才也没说用不了的几家。 */
+  function answeringFamilies(): StoredBot['ai'][] {
+    const time = now().getTime()
+    return aiOptions.filter(({ family, available }) => {
+      const age = time - (refusedAt.get(family) ?? -Infinity)
+      return available && (age < 0 || age >= refusedForMs)
+    }).map(({ family }) => family)
   }
 
   function requireTidy({ bot }: Pick<LiveBot, 'bot'>, planId: string): StoredTidy {

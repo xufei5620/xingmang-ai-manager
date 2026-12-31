@@ -20,6 +20,7 @@ describe('search matching', () => {
     expect(first('关闭窗口时')).toContain('关闭窗口时')
     expect(first('字体大小')).toContain('字号')
     expect(first('开机启动')).toContain('开机自动启动')
+    for (const tool of ['Codex', 'claude', 'DeepSeek', 'grok', 'Antigravity', 'WorkBuddy']) expect(first(tool), tool).toBe('AI 智能体')
   })
 
   it('routes proxy searches to network settings without exposing unavailable pages', () => {

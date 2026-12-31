@@ -98,11 +98,19 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   let generation: { edited: boolean; early?: CompanionDraft; draftId?: string } | null = null
   /** 只在刚打开这一页时向主进程要一次，之后以这里的为准，晚到的总览不会把放弃的那份带回来。 */
   let draftKnown = false
-  /** 没生成成、客户已经点「全部 Bot」离开的那一份。原话还在输入框里，不再拦着看列表。 */
-  let leftFailure: string | null = null
+
+  /** 一个 Bot 都没有时，列表上没有「新建」可点，新建到一半的那份要摆在上面。没生成成的只剩一句话，原话还在输入框里。 */
+  function unfinishedDraft(): CompanionDraft | null {
+    if (server.overview?.companions.length !== 0 || !kept) return null
+    return kept.phase === 'failed' && kept.failedAt === 'writing' ? null : kept
+  }
 
   function applyEdits(): BotsState {
     const { view } = server
+    if (view.page === 'overview') {
+      const draft = unfinishedDraft()
+      return draft ? { ...server, view: { page: 'overview', draft } } : server
+    }
     if (view.page === 'create' && view.draft) {
       const { draft } = view
       const edits = draftEdits.filter(({ draftId }) => draftId === draft.draftId)
@@ -205,6 +213,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     kept = draft
     // 新打开的输入框可能已写了下一句，上一份的进度只更新它自己的配置页。
     if (server.view.page === 'create' && server.view.draft?.draftId === draft.draftId) commit({ view: { ...server.view, draft } })
+    else if (server.view.page === 'overview') commit()
   }
 
   function openDetail(bot: CompanionDetail, isNew = false): void {
@@ -229,9 +238,9 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     if (server.view.page === 'detail') void openBot(server.view.bot.companionId)
   }
 
-  /** 一个 Bot 都没有时，首页没有「新建」可点，新建到一半的那份就直接放在眼前。 */
-  function homeView(overview: CompanionOverview | null): BotsState['view'] {
-    return kept && kept.draftId !== leftFailure && overview?.companions.length === 0 ? { page: 'create', draft: kept } : { page: 'overview' }
+  /** 刚打开这一页时，一个 Bot 都没有就直接接着新建到一半的那份。客户自己点「全部 Bot」的，照他说的看列表。 */
+  function homeView(overview: CompanionOverview): BotsState['view'] {
+    return kept && overview.companions.length === 0 ? { page: 'create', draft: kept } : { page: 'overview' }
   }
 
   function showOverview(overview: CompanionOverview): void {
@@ -380,9 +389,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   const actions: BotsActions = {
     onOpenOverview() {
       visit += 1
-      const shown = currentDraft()
-      if (shown?.phase === 'failed' && shown.failedAt === 'writing') leftFailure = shown.draftId
-      commit({ view: homeView(server.overview) })
+      commit({ view: { page: 'overview' } })
       void loadOverview()
     },
     onOpenBot: openBot,
@@ -402,6 +409,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     onDescribe: (request, ai) => once('describe', async () => {
       if (generation) return false
       const from = visit
+      const begunOnList = server.view.page === 'overview'
       generation = { edited: false }
       commit({ describing: true })
       const ok = await pay(`describe:${ai ?? ''}:${request}`, (clientRequestId) => options.service().describeDraft({ request, clientRequestId, ...(ai && { ai }) }), (reply) => {
@@ -417,7 +425,10 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
         }
         generation = null
         kept = draft
-        const editing = server.view.page === 'create' || (server.view.page === 'overview' && (visit === from || server.overview?.companions.length === 0))
+        // 从新建页回了列表的就留在那里，列表上有「继续新建」。没写成的那份列表上看不到，带过去说清原因。
+        // 一个 Bot 都没有时就是在列表这页写的，再点一次「全部 Bot」哪也没去，写好了照样接着往下走。
+        const waiting = server.overview?.companions.length === 0 && (begunOnList || !unfinishedDraft())
+        const editing = server.view.page === 'create' || (server.view.page === 'overview' && (visit === from || waiting))
         commit({ describing: false, ...(editing && { view: { page: 'create', draft, request } }) })
       })
       if (!ok) {

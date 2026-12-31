@@ -53,9 +53,9 @@ function AiChoices({ ai, options, onChange }: { ai: CompanionAiFamily; options: 
 }
 
 /** 说用不了的那一家先换成别家，客户再点一次就能成。不替客户重发。 */
-function resolveNextAi({ ai, aiOptions, stopReason }: CompanionDraft): CompanionAiFamily {
+function resolveNextAi({ ai, aiOptions, nextAi, stopReason }: CompanionDraft): CompanionAiFamily {
   if (stopReason !== 'ai-unavailable') return ai
-  return aiOptions.find(({ family, available }) => available && family !== ai)?.family ?? ai
+  return nextAi ?? aiOptions.find(({ family, available }) => available && family !== ai)?.family ?? ai
 }
 
 /** 没生成成：说清楚为什么，能换一家 AI，再把原来那句话发一次。 */

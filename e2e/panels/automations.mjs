@@ -56,7 +56,7 @@ function installFakeHost(platform) {
               return ok({ taskId: input.taskId, revision: input.revision + 1 })
             },
             createTask: async () => { window.triedToCreate = true; return refuse('UNSUPPORTED', '无法创建') },
-            tryTask: async () => { window.triedToRun = true; return refuse('UNSUPPORTED', '无法试运行') },
+            tryTask: async () => { window.triedToRun = (window.triedToRun ?? 0) + 1; return refuse('UNSUPPORTED', '无法试运行') },
           }),
           agents: service({ subscribe: quiet }),
           settings: service({ subscribe: quiet }), updates: service({ subscribe: quiet }),
@@ -543,6 +543,19 @@ export default function register({ check, open, visit }) {
     await page.keyboard.press('Escape')
     await open.click()
     assert.equal(await content.inputValue(), sentence.repeat(2))
+  }))
+
+  check('double-clicking a trial starts it once, even when it ends at once', (shared) => withHost(shared, async (page, entry) => {
+    await entry.click()
+    await page.getByRole('button', { name: '新建任务', exact: true }).click()
+    const editor = page.getByRole('dialog', { name: '新建任务' })
+    await editor.getByRole('textbox', { name: '任务内容' }).fill('核对发票')
+    const trial = editor.getByRole('button', { name: '试运行' })
+    await trial.dblclick()
+    await page.getByText('无法试运行').first().waitFor()
+    assert.equal(await page.evaluate(() => window.triedToRun), 1)
+    await trial.click()
+    await page.waitForFunction(() => window.triedToRun === 2)
   }))
 
   check('an open task card rereads the next month-end time without running the task', (shared) => withHost(shared, async (page, entry) => {

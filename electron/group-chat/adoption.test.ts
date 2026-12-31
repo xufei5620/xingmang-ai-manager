@@ -476,14 +476,20 @@ describe('adopting a version', () => {
     const base = put(target, { a: 'old', b: 'old' })
     const { adoptionRoot } = await adopt(base, put(versionFiles, { a: 'new', b: 'new' }))
     const rename = fs.promises.rename
-    const cut = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
-      if (String(to) === path.join(target, 'a')) return new Promise(() => undefined)
-      return rename(from, to)
+    let cut!: ReturnType<typeof vi.spyOn>
+    // b is put back first and a second. The power goes only once a is really being replaced: restoring rename any
+    // earlier would let this undo run on beside the recovery below, both on the same file.
+    await new Promise<void>((lostPower) => {
+      cut = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+        if (String(to) !== path.join(target, 'a')) return rename(from, to)
+        lostPower()
+        return new Promise(() => undefined)
+      })
+      void undoAdoption(adoptionRoot)
     })
-    void undoAdoption(adoptionRoot)
-    await vi.waitFor(() => expect(fs.readdirSync(target).some((name) => name.endsWith('.tmp'))).toBe(true))
-    await vi.waitFor(() => expect(read('b')).toBe('old'))
     cut.mockRestore()
+    expect(read('b')).toBe('old')
+    expect(listTarget().some((name) => name.endsWith('.tmp'))).toBe(true)
     expect(read('a')).toBe('new')
     expect((await readJournal(adoptionRoot))?.phase).toBe('undoing')
     expect(await recoverAdoption(adoptionRoot)).toMatchObject({ journal: { phase: 'undone' }, blocked: [] })

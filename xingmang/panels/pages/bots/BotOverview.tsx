@@ -1,5 +1,5 @@
 import type { ChatQuestionItem, ChatQuestionPromptRequest } from '../../../core/chat-contract'
-import type { CompanionAiFamily, CompanionOverview, CompanionSummary } from '../../../core/companion-contract'
+import type { CompanionAiFamily, CompanionDraft, CompanionOverview, CompanionSummary } from '../../../core/companion-contract'
 import type { UiDomainError } from '../../../core/common'
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Button, SettlingButton } from '../../ui/controls'
@@ -245,8 +245,32 @@ export function SuggestedBots({ kinds, onAdd }: { kinds: ReadonlyArray<Suggested
 
 export const presetKinds: ReadonlyArray<SuggestedKind> = ['mail', 'news', 'tidy']
 
+const draftLabels: Readonly<Record<CompanionDraft['phase'], string>> = {
+  writing: '正在生成配置', configuring: '配置已生成，尚未启用', trying: '正在试运行', reviewing: '试运行已完成，等待确认', failed: '试运行没有完成',
+}
+
+/** 建到一半的那份。这时不再给输入框，再写一句会把它替换掉。 */
+function UnfinishedBot({ draft, onOpen }: { draft: CompanionDraft; onOpen: () => void }) {
+  return (
+    <div className="bots-card bots-attention">
+      <BirdTile avatar={draft.avatar} pose="rest" size={48} />
+      <div className="bots-grow"><b title={draft.request}>{draft.phase === 'writing' ? draft.request : draft.name}</b><span>{draftLabels[draft.phase]}</span></div>
+      <Button variant="primary" onClick={onOpen}>继续新建</Button>
+    </div>
+  )
+}
+
+interface BotWelcomeProps {
+  kinds: ReadonlyArray<SuggestedKind>
+  voiceButton?: ReactNode
+  actions: BotsActions
+  requestDraft?: RequestDraft
+  describing?: boolean
+  draft?: CompanionDraft
+}
+
 /** 一个 Bot 都没有时看到的：现成的几只已经站好了。 */
-export function BotWelcome({ kinds, voiceButton, actions, requestDraft, describing }: { kinds: ReadonlyArray<SuggestedKind>; voiceButton?: ReactNode; actions: BotsActions; requestDraft?: RequestDraft; describing?: boolean }) {
+export function BotWelcome({ kinds, voiceButton, actions, requestDraft, describing, draft }: BotWelcomeProps) {
   const birds = kinds.map((kind): PerchedBird => ({ id: kind, avatar: kind, pose: 'rest', name: suggestedBots[kind].name, tone: 'quiet', statusLabel: suggestedBots[kind].action, onOpen: () => actions.onAddSuggested(kind) }))
   return (
     <ScrollArea>
@@ -266,7 +290,9 @@ export function BotWelcome({ kinds, voiceButton, actions, requestDraft, describi
         </div>
         <div className="bots-own">
           <p>自定义 Bot</p>
-          <DescribeBox voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} describing={describing} />
+          {draft
+            ? <UnfinishedBot draft={draft} onOpen={actions.onCreate} />
+            : <DescribeBox voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} describing={describing} />}
         </div>
       </div>
     </ScrollArea>

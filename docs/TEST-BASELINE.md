@@ -260,6 +260,13 @@ Windows 文件被暂时占用时，`safe-local-data.ts` 的原子替换会从 20
 - 上限只数名字的，占位别整份复制（11-22）：`backups.test.ts`「restores the oldest backup even when pruning runs at the retention limit」要先占满 200 份备份的配额。以前绕开了 store，但每份都 `cpSync` 整个备份文件夹再改清单，连同收尾删掉要多一万多次文件系统调用（容器里 strace 数的，是现在的五倍）。11-20 晚到 11-22 的 202 次 Windows 运行里它中位 1.6 秒，11 次 3~16 秒，一次 34 秒撞了 30 秒（main 运行 44965062250，#2084）；同一次运行里同一文件另外三条恢复用例都没超过 3.4 秒，慢的只是这一段复制。prune 只按文件夹名数配额、不读里面，所以只整份复制要恢复的那一份，其余 199 份建空文件夹，再断言第二旧的那份被清掉：证明占位确实算进了配额，不然清理没跑到上限它也照样过。
 - 复现这一类（别提交）：`strace -f -qq -o /dev/null -e trace=<文件类系统调用> -e inject=<同一串>:delay_enter=3000 npx vitest run <文件> -t <用例名> --testTimeout=30000`，把每次文件系统调用拖慢 3 毫秒。11-22 验：备份那条旧写法 35 秒红（收尾删 200 份还撞了 10 秒的钩子时限），新写法 9 秒过。文件类系统调用用的是 `openat,mkdir,newfstatat,statx,rename,unlink,unlinkat,rmdir,sendfile,copy_file_range,getdents64,fsync,fdatasync,readlink`。
 
+## Windows 上整个文件没有结果、只写「Worker exited unexpectedly」：先查 `fs.cpSync`（2026-12-31）
+
+Node 22 在 Windows 上用 `fs.cpSync` 递归拷路径里带中文的文件夹，会把整个进程带走，没有报错、没有哪条用例红，只在最后写一句 `Worker exited unexpectedly`，那个文件从结果里消失。Linux、macOS 上不会。
+
+- 找是哪个文件：跟上一次的日志比，少了哪个 `✓ … .test.ts`；再用「总数减通过减跳过」从那个文件末尾往回数，就是停在的那条。12-31 这样找到 `task-rollback/service.test.ts` 两条新用例在拷「经营数据」。
+- 改法：用 `readdirSync` 加 `copyFileSync` 自己拷。现成的有 `media-root-move.test-support.ts` 的 `copyTree`。
+
 ## 一键检测的用例报「检查超时」：时限管的是同一个主线程（2026-11-21）
 
 `diagnostics.test.ts` 的夹具给每一项 `timeoutMs: 100`，从这一项开始跑算起。可所有检查挤在同一个主线程上，一项的时间里也算着别的项的同步读盘：Windows runner 上单跑一次整份检查就要 70~90 毫秒（日志里只跑一次 `runDiagnostics` 的用例都是这个数，Mac 上 6~20、云端容器 4 左右），哪一项最后跑完，哪一项就贴着线。「电脑里另外设过的工具地址或密钥」（`PROVIDER_ENVIRONMENT_OVERRIDE`）以前把八到十一个终端设置文件一个接一个交给 `readSafeUtf8File`，不在的也要先在主线程上把主目录整条逐级同步核一遍（每一级 `lstatSync` 加 `realpathSync`，后者又逐级 lstat），runner 的临时目录有六七级深。它于是总是最后一个，「passes %s because the written configuration still wins」那几条一次跑三个平台，11-11 在 macos-test、11-20 在 windows-test (vitest-2) 各红一次（指纹：`summary: 检查超时`、`reason: 单项检查超过 100ms`，红在哪个平台不固定）。

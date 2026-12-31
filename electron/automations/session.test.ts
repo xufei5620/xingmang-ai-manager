@@ -4,6 +4,7 @@ import { failure } from '../native-chat/service-scope'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { createHostedConversations } from './hosted-conversations'
 import { createAutomationService } from './service'
+import { normalizeTitle } from './session'
 import type { AutomationState } from './store'
 import { createUnattendedRateLimiter } from './unattended-rate-limiter'
 
@@ -58,6 +59,24 @@ async function startTrial() {
 }
 
 afterEach(() => { vi.useRealTimers() })
+
+describe('normalizeTitle', () => {
+  it.each([
+    ['用一句话告诉我今天是星期几，再说说适合做什么', '用一句话告诉我今天是星期几'],
+    ['整理日报', '整理日报'],
+    ['早上，把昨天的销售表汇总成一张发给我看', '早上，把昨天的销售表汇总成一张发'],
+    ['把昨天的销售表汇总成一张发给店里每个人看看', '把昨天的销售表汇总成一张发给店里'],
+    ['先查天气，再查路况，最后告诉我几点出门', '先查天气，再查路况'],
+    ['统计销售额超过1,000元的订单并按地区汇总', '统计销售额超过1,000元的订单'],
+    ['提醒我在9：30以前，把昨天的报表发出去', '提醒我在9：30以前'],
+  ])('names a task without a title after what it says (%s)', (content, title) => {
+    expect(normalizeTitle('', content)).toBe(title)
+  })
+
+  it('keeps the title the customer wrote', () => {
+    expect(normalizeTitle(' 晨报，每天 ', '用一句话告诉我今天是星期几，再说说适合做什么')).toBe('晨报，每天')
+  })
+})
 
 describe('automation quota failures', () => {
   it.each([

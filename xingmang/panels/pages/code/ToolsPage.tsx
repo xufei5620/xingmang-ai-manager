@@ -19,9 +19,12 @@ export interface CodeDevice {
   remote?: boolean
 }
 
+/** 前面还有别的在装时先等着，轮到了自己接着装。 */
+export type ToolInstallLabel = '等待安装' | '安装中'
+
 export interface ToolsPageProps extends CodeFrameProps {
   projectId?: string
-  installing?: CodeToolId
+  installing?: ReadonlyMap<CodeToolId, ToolInstallLabel>
   devices: ReadonlyArray<CodeDevice>
   deviceId: string
   view: CodeWindowView
@@ -90,21 +93,22 @@ export function ToolsPage(props: ToolsPageProps) {
           {capabilities.terminal && <ViewSwitch large value={remote ? 'terminal' : view} terminalOnly={remote} onChange={props.onViewChange} />}
         </div>
         <div className="code-tool-cards">
-          {tools.map(({ id, name, fullName, logo, installed, unavailable, unavailableReason, desktopAppName }) => (
-            <article key={id} className={classNames('code-tool-card', id)}>
+          {tools.map(({ id, name, fullName, logo, installed, unavailable, unavailableReason, desktopAppName }) => {
+            const installing = props.installing?.get(id)
+            return <article key={id} className={classNames('code-tool-card', id)}>
               <div className="logo"><ProviderLogo name={logo} size={54} /></div>
               <b>{fullName}</b>
               <div className="actions">
-                {props.installing === id
-                  ? <Button disabled aria-busy="true" aria-label={`正在安装 ${name}`}>安装中</Button>
+                {installing
+                  ? <Button disabled aria-busy="true" aria-label={`${installing === '等待安装' ? installing : '正在安装'} ${name}`}>{installing}</Button>
                   : unavailable
                     ? <Button disabled aria-label={`${name} 暂不可用`}>暂不可用</Button>
                     : <Button aria-label={`${installed ? '打开' : '安装并打开'} ${name}`} onClick={() => props.onOpenTool(id)}>{installed ? '打开' : '安装并打开'}</Button>}
                 {installed && desktopAppName && capabilities.desktopApps && !remote && <Button title={desktopAppName} aria-label={`打开 ${desktopAppName}`} onClick={() => props.onOpenDesktopApp(id)}>桌面端</Button>}
               </div>
-              {props.installing !== id && unavailable && unavailableReason && <small>{unavailableReason}</small>}
+              {!installing && unavailable && unavailableReason && <small>{unavailableReason}</small>}
             </article>
-          ))}
+          })}
         </div>
         {capabilities.moreTools && onMoreTools && (
           <button type="button" className="code-more-tools" onClick={onMoreTools}>

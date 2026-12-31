@@ -887,6 +887,19 @@ export default function register({ check, open, visit }) {
     assert.equal(await calls('translateMail'), 1)
   })
 
+  checkReader('double-clicking translate asks once, even when the first answer fails at once', async (page, button, calls) => {
+    await button(/杂志申请刊登茶碗照片/).click()
+    await page.evaluate(() => {
+      Object.defineProperty(window, 'finishTranslation', { configurable: true, set: (finish) => finish('lost') })
+    })
+    await button('翻译为中文').dblclick()
+    await page.getByText(/未收到结果，可能已扣费/).waitFor()
+    assert.equal(await calls('translateMail'), 1)
+    await button('翻译为中文').focus()
+    await page.keyboard.press('Enter')
+    await page.waitForFunction(() => window.mailCalls.filter((name) => name === 'translateMail').length === 2)
+  })
+
   checkReader('mail unlocks translation after a lost reply and isolates late results across accounts', async (page, button, calls) => {
     const open = () => button(/杂志申请刊登茶碗照片/).click()
     await open()

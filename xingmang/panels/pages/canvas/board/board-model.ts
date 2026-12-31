@@ -419,6 +419,11 @@ function isEmptyPicture(node: BoardNode | undefined): boolean {
   return node?.kind === 'image' && node.assetId === undefined && node.previewUrl === undefined
 }
 
+/** 还写着「拖入图片」、什么都没发生过的那一格。没画成的不算：上面是「重试」，可能刚点下还没登记上。 */
+export function isBlankPicture(node: BoardNode | undefined): node is BoardNode {
+  return isEmptyPicture(node) && node?.state === undefined
+}
+
 /** 没查清的那一格可能已经扣过费，还等着客户点「查询结果」。盖掉就再也查不到了，新的放旁边。 */
 function canFill(node: BoardNode | undefined): boolean {
   return isEmptyPicture(node) && node?.state !== 'queued' && node?.state !== 'running' && node?.state !== 'unconfirmed'
@@ -442,7 +447,13 @@ export function placePictures(document: BoardDocument, placement: PicturePlaceme
   let { nodes } = document
   if (blank) {
     const { state, operationId, assetId, previewUrl } = first
-    nodes = nodes.map((node) => node === target ? { ...node, state, operationId, assetId, previewUrl, charge: undefined, failureMessage: undefined } : node)
+    // 客户自己放进来的图已经知道多大，格子跟着它的比例，也用它的名字。
+    const [across, down] = assetId === undefined ? [] : (first.ratio ?? '').split(':').map(Number)
+    const own = {
+      ...(across && down ? { height: scaledHeight(target?.width ?? pictureWidth, across, down) } : {}),
+      ...(assetId !== undefined && first.title && target?.title === defaultSizes.image.title ? { title: first.title } : {}),
+    }
+    nodes = nodes.map((node) => node === target ? { ...node, ...own, state, operationId, assetId, previewUrl, charge: undefined, failureMessage: undefined } : node)
   }
   const added = blank ? others : pictures
   // 空格子里没有图可以参考，新的几格跟它连着同样的来源。

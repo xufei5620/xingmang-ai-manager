@@ -25,6 +25,15 @@ describe('parseTransferText', () => {
     expect(JSON.stringify(result)).not.toMatch(/private|ignored|owner|reasoning|files|settings|systemPrompt/i)
   })
 
+  it.each(['', '  \n'])('takes a reply the old version left unfinished while the AI was thinking (%j)', (content) => {
+    const result = parseTransferText({ title: '旧对话', messages: [
+      { role: 'user', content: '春天种什么花？' },
+      { role: 'assistant', status: 'streaming', content, reasoning: '只想到一半' },
+    ] })
+    expect(result.messages).toEqual([{ role: 'user', content: '春天种什么花？' }, { role: 'assistant', content: '（没有可迁移的回复文字）' }])
+    expect(() => parseTransferText({ title: '旧对话', messages: [{ role: 'assistant', status: 'complete', content }] })).toThrow(TransferTextError)
+  })
+
   it('masks local paths and runtime payloads without losing ordinary links or code indentation', () => {
     const messages = [
       '见 C:\\Users\\private\\report.txt 或 https://example.org/docs/report.txt',

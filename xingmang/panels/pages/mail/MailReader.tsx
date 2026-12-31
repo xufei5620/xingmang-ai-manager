@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEv
 import type { MailBody, MailItem, MailRef, MailReplyDraft } from '../../../core/mail-contract'
 import { classNames } from '../../ui/class-names'
 import { Button, IconButton, Segmented } from '../../ui/controls'
+import { isRepeatedClick } from '../../ui/deliberate-click'
 import { Icon } from '../../ui/Icon'
 import { ScrollArea } from '../../ui/ScrollArea'
 import type { ToastMessage } from '../../ui/Toast'
@@ -320,7 +321,7 @@ export function MailReader({ mail, mailboxLabel, reportId, body, bodyFailure, ma
           <div className="mail-reader-body">
             {mail.foreignLanguage && body && !translation && (
               <>
-                <div className="mail-translate"><span>{mail.foreignLanguage}邮件</span><Button disabled={translating} onClick={() => void translate()}><Icon name="languages" size={16} />{translating ? '翻译中' : '翻译为中文'}</Button></div>
+                <div className="mail-translate"><span>{mail.foreignLanguage}邮件</span><Button disabled={translating} onClick={(event) => { if (!isRepeatedClick(event)) void translate() }}><Icon name="languages" size={16} />{translating ? '翻译中' : '翻译为中文'}</Button></div>
                 {job?.status === 'failed' && <p className="mail-note strong" role="alert">{job.error}</p>}
               </>
             )}

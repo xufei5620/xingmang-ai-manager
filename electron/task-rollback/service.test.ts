@@ -24,6 +24,12 @@ function write(relative: string, content: string): void {
   fs.writeFileSync(at(relative), content)
 }
 
+/** Not fs.cpSync: with a Chinese path it takes the whole Node 22 process down on Windows. */
+function copyFlatFolder(from: string, to: string): void {
+  fs.mkdirSync(to)
+  for (const name of fs.readdirSync(from)) fs.copyFileSync(path.join(from, name), path.join(to, name))
+}
+
 function read(relative: string): string | null {
   return fs.existsSync(at(relative)) ? fs.readFileSync(at(relative), 'utf8') : null
 }
@@ -1368,6 +1374,84 @@ describe('command scans and safe restoration', () => {
     expect(fs.readdirSync(bin).sort()).toEqual(['0-first.txt', '1-second.txt'])
   })
 
+  it('does not write the whole record again for every file it puts back', async () => {
+    const records = new Set<string>()
+    const service = create({ trashItem: async (file) => {
+      records.add(fs.readFileSync(historyPath(), 'utf8'))
+      await trashItem(file)
+    } })
+    await begin(service)
+    for (let index = 0; index < 60; index += 1) await change(service, `${index}.txt`, 'x')
+    await service.recorder.finishTask(taskId, 'completed')
+    expect((await rollBack(service)).restoredFileChangeIds).toHaveLength(60)
+    expect(records.size).toBe(2)
+  })
+
+  it('knows which files it had put back when the power went out before the record was written', async () => {
+    write('a.txt', '原文 a')
+    write('b.txt', '原文 b')
+    write('moved.txt', '原文 moved')
+    let record = ''
+    const atCut = path.join(base, 'at-cut')
+    const service = create({ trashItem: async (file) => {
+      if (path.basename(file) === 'last.txt') {
+        record = fs.readFileSync(historyPath(), 'utf8')
+        copyFlatFolder(folder, atCut)
+      }
+      await trashItem(file)
+    } })
+    await begin(service)
+    await change(service, 'a.txt', '改过 a')
+    await change(service, 'b.txt', null)
+    await change(service, 'moved.txt', null, { kind: 'move', destination: 'elsewhere.txt' })
+    await change(service, 'moved.txt', '占了原来的位置')
+    await change(service, 'last.txt', '新建的')
+    await service.recorder.finishTask(taskId, 'completed')
+    await rollBack(service)
+    // 占位的那份要先记下来：它的位置随后放回了原件，光看内容认不出它收走没有。
+    expect(JSON.parse(record).rollbacks[0].files.filter((file: { state: string }) => file.state === 'done')).toHaveLength(3)
+
+    fs.rmSync(folder, { recursive: true })
+    fs.renameSync(atCut, folder)
+    fs.writeFileSync(historyPath(), record)
+    const reopened = create()
+    const { rollbackHistory: [history] } = unwrap(await reopened.domain.getTaskSnapshot({ taskId }))
+    expect(history.affectedFileChangeIds).toHaveLength(4)
+    expect(history.failedFiles).toMatchObject([{ relativeLocation: 'last.txt', retryable: true }])
+    unwrap(await reopened.domain.undoRollback({ taskId, rollbackRecordId: history.rollbackRecordId }))
+    expect(['a.txt', 'b.txt', 'moved.txt', 'elsewhere.txt', 'last.txt'].map(read)).toEqual(['改过 a', null, '占了原来的位置', '原文 moved', '新建的'])
+  })
+
+  it('knows which files it had brought back when the power went out before the record was written', async () => {
+    for (const name of ['a.txt', 'b.txt', 'c.txt']) write(name, `原文 ${name}`)
+    let record = ''
+    const atCut = path.join(base, 'at-cut')
+    const service = create({ trashItem: async (file) => {
+      if (path.basename(file) === 'b.txt') {
+        record = fs.readFileSync(historyPath(), 'utf8')
+        copyFlatFolder(folder, atCut)
+      }
+      await trashItem(file)
+    } })
+    await begin(service)
+    await change(service, 'a.txt', '改过')
+    await change(service, 'b.txt', null)
+    await change(service, 'c.txt', '改过')
+    await service.recorder.finishTask(taskId, 'completed')
+    const undo = { taskId, rollbackRecordId: (await rollBack(service)).record.rollbackRecordId }
+    unwrap(await service.domain.undoRollback(undo))
+    expect(['a.txt', 'b.txt', 'c.txt'].map(read)).toEqual(['改过', null, '改过'])
+
+    fs.rmSync(folder, { recursive: true })
+    fs.renameSync(atCut, folder)
+    fs.writeFileSync(historyPath(), record)
+    const reopened = create()
+    const { rollbackHistory: [history] } = unwrap(await reopened.domain.getTaskSnapshot({ taskId }))
+    expect(history).toMatchObject({ undone: false, canUndoRollback: true, undoOutcome: 'partial-succeeded' })
+    unwrap(await reopened.domain.undoRollback(undo))
+    expect(['a.txt', 'b.txt', 'c.txt'].map(read)).toEqual(['改过', null, '改过'])
+  })
+
   it('does not offer to overwrite a file that has grown beyond the backup limit', async () => {
     const service = create({ limits: { maxSingleFileBytes: 4, maxTotalBackupBytes: 20, retentionDays: 30 } })
     write('a.txt', 'old')
@@ -1684,6 +1768,25 @@ describe('commands', () => {
     }), { numRuns: 5 })
   })
 
+  it.each(['c.txt', 'made-by-ai.txt'])('puts back a file that looked untouched halfway through overlapping commands and was then deleted (%s)', async (name) => {
+    write(name, '原文')
+    const service = create()
+    await begin(service)
+    if (name === 'made-by-ai.txt') await change(service, name, 'AI 改的')
+    const first = await service.recorder.beginCommand(taskId)
+    fs.rmSync(at(name))
+    const second = await service.recorder.beginCommand(taskId)
+    const third = await service.recorder.beginCommand(taskId)
+    write(name, '原文')
+    await service.recorder.finishCommand(first)
+    await service.recorder.finishCommand(second)
+    fs.rmSync(at(name))
+    expect(await service.recorder.finishCommand(third)).toMatchObject({ complete: true, changed: [] })
+    await service.recorder.finishTask(taskId, 'completed')
+    await rollBack(service)
+    expect(read(name)).toBe('原文')
+  })
+
   it.each([1, 2, 3, 4, 5])('brings the folder back however two or more commands overlap, with random inputs (part %i of 5)', async () => {
     const names = ['a.txt', 'b.txt', '目录/c.txt']
     const contents = fc.array(fc.option(fc.constantFrom('', '一', '二二', 'x'.repeat(40)), { nil: null }), { minLength: names.length, maxLength: names.length })
@@ -1749,6 +1852,22 @@ describe('commands', () => {
     await service.recorder.finishTask(taskId, 'completed')
     await expectProtectedEdit(create(), 'new.txt')
     expect(read('new.txt')).toBe('customer')
+  })
+
+  it('can put back every file one command rewrote, however many there are', async () => {
+    const names = Array.from({ length: 12 }, (_, index) => `${index}.txt`)
+    for (const name of names) write(name, `原文 ${name}`)
+    const service = create({ createdItemLimit: 5 })
+    await begin(service)
+    const first = await service.recorder.beginCommand(taskId)
+    for (let index = 0; index < 8; index += 1) write(`new-${index}.txt`, 'x')
+    expect(await service.recorder.finishCommand(first)).toMatchObject({ complete: true, truncated: true })
+    const run = await service.recorder.beginCommand(taskId)
+    for (const name of names) write(name, '改过')
+    expect(await service.recorder.finishCommand(run)).not.toHaveProperty('truncated')
+    await service.recorder.finishTask(taskId, 'completed')
+    await rollBack(service)
+    expect(names.filter((name) => read(name) !== `原文 ${name}`)).toEqual([])
   })
 
   it('says it did not check when there are too many files, instead of guessing', async () => {

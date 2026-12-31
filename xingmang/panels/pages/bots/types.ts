@@ -24,7 +24,8 @@ export interface MailBot {
 }
 
 export type BotsView =
-  | { readonly page: 'overview' }
+  /** 一个 Bot 都没有时带上新建到一半的那份，列表上才回得去。 */
+  | { readonly page: 'overview'; readonly draft?: CompanionDraft }
   /** 只在刚提交或主动点「重新描述」「停止」时带上原话。 */
   | { readonly page: 'create'; readonly draft: CompanionDraft | null; readonly request?: string }
   | { readonly page: 'detail'; readonly bot: BotDetailView }

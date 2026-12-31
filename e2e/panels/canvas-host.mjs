@@ -562,6 +562,34 @@ export default function register({ check, open, visit }) {
     assert.equal((await called(page, 'importPictureBytes')).length, 1)
   })
 
+  check('canvas puts a dropped or chosen picture into the empty box it was meant for', async (page) => {
+    await openHost(page)
+    await openCanvas(page)
+    await newBoard(page).click()
+    const boxes = page.locator('[data-node]')
+    const drop = (target) => target.evaluate((element) => {
+      const { x, y, width, height } = element.getBoundingClientRect()
+      const dataTransfer = new DataTransfer()
+      dataTransfer.items.add(new File(['picture'], '拖入.png', { type: 'image/png' }))
+      element.dispatchEvent(new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true, clientX: x + width / 2, clientY: y + height / 2 }))
+    })
+    await page.getByRole('toolbar', { name: '画布工具' }).getByRole('button', { name: '图片' }).click()
+    assert.equal(await boxes.count(), 1)
+    await drop(boxes.first().getByText('拖入图片，或在下方描述'))
+    await boxes.locator('img').first().waitFor()
+    assert.equal(await boxes.count(), 1)
+    // 有图的格子不换掉，再拖一张放在旁边。
+    await drop(boxes.first())
+    await boxes.nth(1).locator('img').waitFor()
+    assert.equal(await boxes.count(), 2)
+    await page.getByRole('toolbar', { name: '画布工具' }).getByRole('button', { name: '图片' }).click()
+    assert.equal(await boxes.count(), 3)
+    await boxes.filter({ hasText: '拖入图片，或在下方描述' }).getByText('拖入图片，或在下方描述').dblclick()
+    await boxes.nth(2).locator('img').waitFor()
+    assert.equal(await boxes.count(), 3)
+    assert.equal((await called(page, 'importPictures')).length, 1)
+  })
+
   check('canvas paste waits for the chosen board instead of writing to the previous one', async (page) => {
     await openHost(page, { hold: 'openProject', projects: [other] })
     await openCanvas(page)
