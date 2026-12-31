@@ -1474,6 +1474,73 @@ describe('commands', () => {
   })
 
   it.each([
+    ['rewrite', 'first', taskId],
+    ['rewrite', 'second', 'team-2'],
+    ['delete', 'second', 'team-2'],
+    ['create', 'second', 'team-2'],
+  ])('restores the start of overlapping tasks after a %s when the %s command finishes first', async (operation, _order, recordedBy) => {
+    const original = operation === 'create' ? null : 'original text'
+    if (original !== null) write('a.txt', original)
+    const service = create()
+    await begin(service)
+    await begin(service, 'team-2', 'codex')
+    const first = await service.recorder.beginCommand(taskId)
+    if (operation === 'delete') fs.rmSync(at('a.txt'))
+    else write('a.txt', 'halfway')
+    await service.recorder.keepOriginals('team-2')
+    const second = await service.recorder.beginCommand('team-2')
+    write('a.txt', 'finished by both')
+    const other = recordedBy === taskId ? 'team-2' : taskId
+    await service.recorder.finishCommand(recordedBy === taskId ? first : second)
+    await service.recorder.finishTask(recordedBy, 'completed')
+    await service.recorder.finishCommand(recordedBy === taskId ? second : first)
+    await service.recorder.finishTask(other, 'completed')
+
+    const reopened = create()
+    expect(await filesOf(reopened, other)).toEqual([])
+    const { record } = await rollBack(reopened, { taskId: recordedBy })
+    expect(read('a.txt')).toBe(original)
+    unwrap(await reopened.domain.undoRollback({ taskId: recordedBy, rollbackRecordId: record.rollbackRecordId }))
+    expect(read('a.txt')).toBe('finished by both')
+  })
+
+  it('protects the first result while the other task can still write, then restores from its own copy', async () => {
+    write('a.txt', 'original text')
+    const service = create()
+    await begin(service)
+    await begin(service, 'team-2')
+    const first = await service.recorder.beginCommand(taskId)
+    write('a.txt', 'halfway')
+    const second = await service.recorder.beginCommand('team-2')
+    await service.recorder.finishCommand(first)
+    await service.recorder.finishTask(taskId, 'completed')
+    expect(await fileOf(service, 'a.txt')).toMatchObject({ canRollback: false, cannotRollbackCode: 'task-still-running' })
+    write('a.txt', 'finished later')
+    await service.recorder.finishCommand(second)
+    await service.recorder.finishTask('team-2', 'completed')
+    await rollBack(create(), { taskId: 'team-2' })
+    expect(read('a.txt')).toBe('original text')
+  })
+
+  it('warns before a second task runs if only the intermediate version fits', async () => {
+    write('a.txt', 'too large for a backup')
+    const service = create({ limits: { maxSingleFileBytes: 10, maxTotalBackupBytes: 1_000, retentionDays: 30 } })
+    await begin(service)
+    await begin(service, 'team-2')
+    const first = await service.recorder.beginCommand(taskId)
+    write('a.txt', 'halfway')
+    expect(await service.recorder.keepOriginals('team-2')).toEqual({ complete: true, kept: 0, missing: ['a.txt'] })
+    const second = await service.recorder.beginCommand('team-2')
+    write('a.txt', 'final')
+    await service.recorder.finishCommand(second)
+    await service.recorder.finishCommand(first)
+    await service.recorder.finishTask('team-2', 'completed')
+    await service.recorder.finishTask(taskId, 'completed')
+    expect(await fileOf(service, 'a.txt', 'team-2')).toMatchObject({ canRollback: false, cannotRollbackCode: 'ran-by-command' })
+    expect(read('a.txt')).toBe('final')
+  })
+
+  it.each([
     ['rewrites', () => write('a.txt', 'halfway')],
     ['deletes', () => fs.rmSync(at('a.txt'))],
   ])('goes back to the customer\'s file when the earlier command %s it and the later one finishes first', async (_name, firstStep) => {

@@ -541,14 +541,47 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   }
 
   /** 客户点「允许」那一刻刚看过一遍，紧接着开始运行时不用再看一遍，免得多等。 */
-  const justKept = new Map<string, { readonly at: number; readonly before: FolderScan; readonly originals: CommandOriginals }>()
-  const originalShelf = createCommandOriginalShelf({ store, keyOf, isProtected, maxSingleFileBytes: limits.maxSingleFileBytes, limits: options.originalLimits })
+  const justKept = new Map<string, { readonly at: number; readonly before: FolderScan; readonly originals: CommandOriginals; readonly peerStart?: number }>()
+  const originalShelf = createCommandOriginalShelf({
+    store: { ...store, keepCopy: keepCommandCopy }, keyOf, isProtected,
+    maxSingleFileBytes: limits.maxSingleFileBytes, limits: options.originalLimits,
+  })
+
+  /** 同一账号在同一个实际目录里搭着跑的命令，从最早那组开始前算。各分工的写入记录仍分开。 */
+  function sharesCommandFolder(task: StoredTask, other: StoredTask): boolean {
+    return task.owner.siteId === other.owner.siteId && task.owner.userId === other.owner.userId
+      && fileKey(task.folder.real) === fileKey(other.folder.real)
+  }
+
+  function earlierPeer(task: StoredTask): RunningCommand | undefined {
+    for (const command of commands.values()) {
+      if (sharesCommandFolder(task, command.task)) return command.task === task ? undefined : command
+    }
+    return undefined
+  }
+
+  /** refresh 在队列里跑，期间命令不会进出。不能只借另一个分工的副本编号，它一收尾就可能清掉那份。 */
+  async function keepCommandCopy(task: StoredTask, sourcePath: string, protect: (key: string) => boolean): Promise<StoredCopy> {
+    const peer = earlierPeer(task)
+    if (!peer) return store.keepCopy(task, sourcePath, protect)
+    const key = fileKey(path.relative(task.folder.real, sourcePath).split(path.sep).join('/'))
+    const original = peer.group.originals.copies.get(key)
+    if (!original || !await store.hasCopy(peer.task, original)) throw new SourceChangedError()
+    const copy = await store.keepCopy(task, store.copyPath(peer.task, original), protect)
+    if (!sameContent(copy.fingerprint, original.fingerprint)) {
+      await store.dropCopies(task, [copy])
+      throw new SourceChangedError()
+    }
+    // 还原时要用项目文件的权限和修改时间，不是备份文件的。
+    return { copyId: copy.copyId, fingerprint: original.fingerprint }
+  }
 
   async function keepOriginals(task: StoredTask, folder: ProjectFolder, before: FolderScan, at: number): Promise<CommandOriginals> {
     justKept.delete(keyOf(task))
-    const originals = await originalShelf.refresh(task, folder, before)
+    const peer = earlierPeer(task)
+    const originals = await originalShelf.refresh(task, folder, before.complete && peer ? peer.group.before : before)
     await releaseOriginals(task, true, originals)
-    justKept.set(keyOf(task), { at, before, originals })
+    justKept.set(keyOf(task), { at, before, originals, peerStart: peer?.group.at })
     return originals
   }
 
@@ -889,6 +922,9 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
 
   /** 正在做的别的任务也在改这个文件：这时动它，那边的 AI 会拿着变了的内容接着写。 */
   async function isUsedByRunningTask(task: StoredTask, change: StoredChange): Promise<boolean> {
+    // 命令结束才知道改了哪些文件，此前另一份分工的 changes 还可能是空的。
+    if (change.source === 'command-diff-scan' && [...commands.values()].some((command) =>
+      command.task !== task && sharesCommandFolder(task, command.task))) return true
     const keys = new Set(changePaths(change).map((value) => locationKey(task.folder, value)))
     for (const other of (await tasksOf(task.owner)).values()) {
       if (other === task || other.status !== 'running' && !stillWriting.has(other.taskId)) continue
@@ -1277,7 +1313,7 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
   async function checkCommand(command: RunningCommand): Promise<CommandCheck> {
     const { task, before, originals, group } = command
     const folder = openFolder(task)
-    const after = folder && before.complete ? await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS).catch(() => null) : null
+    const after = folder && before.complete && group.before.complete ? await scanFolder(folder, options.scanLimits ?? FOLDER_SCAN_LIMITS).catch(() => null) : null
     if (!folder || !after?.complete) {
       await invalidateUnchecked(task, await tasksOf(task.owner))
       await announce(task)
@@ -1553,9 +1589,12 @@ export function createTaskRollbackService(options: TaskRollbackServiceOptions): 
       const commandRunId = randomUUID()
       await enqueue(async () => {
         // 等着的时候别的命令又留过一份，这一份可能已经收走了。
-        const originals = recent && justKept.get(keyOf(task)) === recent ? recent.originals : await keepOriginals(task, folder, before, startedAt)
+        const peer = earlierPeer(task)
+        const originals = recent && justKept.get(keyOf(task)) === recent && recent.peerStart === peer?.group.at
+          ? recent.originals : await keepOriginals(task, folder, before, startedAt)
         justKept.delete(keyOf(task))
-        const group = runningGroup(task) ?? { before, originals, at: commandClock += 1, earlierChanges: new Set(task.changes.map(({ changeId }) => changeId)), settled: new Map() }
+        // 哪些文件在本条命令期间变过仍对照自己的扫描，撤销起点才用最早的那次扫描。
+        const group = runningGroup(task) ?? { before: peer?.group.before ?? before, originals, at: commandClock += 1, earlierChanges: new Set(task.changes.map(({ changeId }) => changeId)), settled: new Map() }
         commands.set(commandRunId, { task, before, originals, group, by: by ?? { providerId: task.providerId, providerName: task.providerName } })
       })
       return commandRunId
