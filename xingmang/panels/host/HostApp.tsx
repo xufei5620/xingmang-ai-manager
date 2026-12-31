@@ -862,7 +862,7 @@ export function HostApp(props: HostAppProps) {
   // 还没问到登没登录时先空着，免得登录页一闪就没了。
   if (hostState.phase === 'starting') return <SignedOutShell {...shell} overlays={windowPrompts()}>{null}</SignedOutShell>
   const loginScreen = (hostState.phase === 'signed-out' || (expired && leftRelogin !== null)) && (
-    <SignedOutShell {...shell} overHero overlays={<>{hostState.phase === 'signed-out' && settingsDialog}{windowPrompts(loginQuestions)}</>}>
+    <SignedOutShell {...shell} overlays={<>{hostState.phase === 'signed-out' && settingsDialog}{windowPrompts(loginQuestions)}</>}>
       {activeBridge && (
         <HostLogin
           bridge={activeBridge}
@@ -880,7 +880,7 @@ export function HostApp(props: HostAppProps) {
 
   if (signingInTo !== null && activeBridge) {
     return (
-      <SignedOutShell {...shell} overHero overlays={windowPrompts()}>
+      <SignedOutShell {...shell} overlays={windowPrompts()}>
         <HostLogin
           bridge={activeBridge}
           host={hostState}

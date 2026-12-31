@@ -1234,6 +1234,56 @@ export default function register({ check, open, visit }) {
     assert.equal((await called(page, 'logout')).length, 1)
   })
 
+  // 窗口按钮浮在登录面板上。先叠好两层可能半透明的底色，再量图标笔画的对比度。
+  function loginButtonContrast(button) {
+    const pixel = new OffscreenCanvas(1, 1).getContext('2d')
+    function paint(color) {
+      pixel.fillStyle = color
+      pixel.fillRect(0, 0, 1, 1)
+    }
+    function luminance() {
+      const [r, g, b] = Array.from(pixel.getImageData(0, 0, 1, 1).data, channel => {
+        const value = channel / 255
+        return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4
+      })
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+    paint(getComputedStyle(document.querySelector('.login-panel')).backgroundColor)
+    paint(getComputedStyle(button.parentElement).backgroundColor)
+    paint(getComputedStyle(button).backgroundColor)
+    const background = luminance()
+    paint(getComputedStyle(button.querySelector('svg')).stroke)
+    const icon = luminance()
+    return (Math.max(icon, background) + 0.05) / (Math.min(icon, background) + 0.05)
+  }
+
+  for (const theme of ['light', 'dark']) {
+    for (const entry of ['signing out', 'adding an account']) {
+      check(`Windows login controls stay legible after ${entry} in the ${theme} theme`, async (page) => {
+        await openHost(page, { answered: true, platform: 'windows', theme })
+        await openAccountMenu(page)
+        if (entry === 'adding an account') await page.getByTitle('切换账号').click()
+        await page.getByRole('menuitem', { name: entry === 'signing out' ? '退出登录' : '添加账号' }).click()
+        await page.locator('.login-form').waitFor()
+        assert.equal(await page.locator('.xm-app').getAttribute('data-theme'), theme)
+        const controls = page.locator('.xm-signed-out .xm-window-controls')
+        const faint = []
+        for (const width of [960, 1280, 1440]) {
+          await page.setViewportSize({ width, height: 800 })
+          for (const name of ['最小化', '最大化', '关闭']) {
+            const button = controls.getByRole('button', { name, exact: true })
+            await page.mouse.move(0, 0)
+            const normal = await button.evaluate(loginButtonContrast)
+            await button.hover()
+            const hover = await button.evaluate(loginButtonContrast)
+            if (normal < 3 || hover < 3) faint.push({ width, name, normal, hover })
+          }
+        }
+        assert.deepEqual(faint, [])
+      })
+    }
+  }
+
   check('signing out closes the settings', async (page) => {
     await openSettings(page)
     await settings(page).getByRole('button', { name: '退出登录' }).click()
