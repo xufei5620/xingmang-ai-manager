@@ -56,6 +56,9 @@ export function UndoDialog({ changes, providers, trashName = '回收站', onUndo
     <Dialog label="撤销本次修改" width={640} topPercent={15.5556} className="teamwork-undo" onClose={onClose}>
       <IconButton icon="x" iconSize={19} label="关闭" className="teamwork-dialog-close" onClick={onClose} />
       <h2>撤销本次修改</h2>
+      {available.some(({ byCommand }) => byCommand) && (
+        <p className="teamwork-undo-warning">撤销所选文件的改动时，您在命令运行期间自己保存的修改也会一起退回。</p>
+      )}
       {available.length > 0 && (
         <div className="teamwork-card teamwork-undo-list">
           {available.map(({ id, name, icon, kind, providerId, editedByCustomer, editedLater, byCommand }) => {
