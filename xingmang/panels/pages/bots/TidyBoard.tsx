@@ -172,12 +172,12 @@ const placeNames = { downloads: '下载', desktop: '桌面' } as const
 export function TidyStart({ bot, actions }: { bot: CompanionDetail; actions: BotsActions }) {
   const [pending, run] = usePending()
   const listing = bot.state === 'running' || bot.state === 'queued'
-  const { folder, tidyFileCount } = bot
+  const { folder, tidyFileCount, tidyRecentCount } = bot
   const previousHint = tidyFileCount === undefined && (bot.state === 'idle' || bot.state === 'paused') && bot.currentRun?.outcome === 'completed' && bot.currentRun.scheduledFor === null && bot.tidyPlaces.length > 0
     ? bot.currentRun.summary
     : null
   const choiceHint = tidyFileCount === 0
-    ? '这个文件夹里没有可整理的文件，请选择其他文件夹'
+    ? tidyRecentCount ? `有 ${tidyRecentCount} 个文件刚改动过，10 分钟后再整理` : '这个文件夹里没有可整理的文件，请选择其他文件夹'
     : tidyFileCount != null ? `可整理 ${tidyFileCount} 个文件` : previousHint
   return (
     <div className="bots-tidy-start">

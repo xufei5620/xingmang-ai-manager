@@ -98,6 +98,8 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   let generation: { edited: boolean; early?: CompanionDraft; draftId?: string } | null = null
   /** 只在刚打开这一页时向主进程要一次，之后以这里的为准，晚到的总览不会把放弃的那份带回来。 */
   let draftKnown = false
+  /** 没生成成、客户已经点「全部 Bot」离开的那一份。原话还在输入框里，不再拦着看列表。 */
+  let leftFailure: string | null = null
 
   function applyEdits(): BotsState {
     const { view } = server
@@ -229,7 +231,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
 
   /** 一个 Bot 都没有时，首页没有「新建」可点，新建到一半的那份就直接放在眼前。 */
   function homeView(overview: CompanionOverview | null): BotsState['view'] {
-    return kept && overview?.companions.length === 0 ? { page: 'create', draft: kept } : { page: 'overview' }
+    return kept && kept.draftId !== leftFailure && overview?.companions.length === 0 ? { page: 'create', draft: kept } : { page: 'overview' }
   }
 
   function showOverview(overview: CompanionOverview): void {
@@ -378,6 +380,8 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
   const actions: BotsActions = {
     onOpenOverview() {
       visit += 1
+      const shown = currentDraft()
+      if (shown?.phase === 'failed' && shown.failedAt === 'writing') leftFailure = shown.draftId
       commit({ view: homeView(server.overview) })
       void loadOverview()
     },
@@ -395,12 +399,12 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     onEditRequest() {
       if (generation) generation.edited = true
     },
-    onDescribe: (request) => once('describe', async () => {
+    onDescribe: (request, ai) => once('describe', async () => {
       if (generation) return false
       const from = visit
       generation = { edited: false }
       commit({ describing: true })
-      const ok = await pay(`describe:${request}`, (clientRequestId) => options.service().describeDraft({ request, clientRequestId }), (reply) => {
+      const ok = await pay(`describe:${ai ?? ''}:${request}`, (clientRequestId) => options.service().describeDraft({ request, clientRequestId, ...(ai && { ai }) }), (reply) => {
         if (!generation) return
         const { early, edited } = generation
         const draft = early?.draftId === reply.draftId && early.revision > reply.revision ? early : reply

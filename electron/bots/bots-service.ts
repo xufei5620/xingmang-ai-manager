@@ -5,7 +5,7 @@ import { localSlot } from '../automations/schedule'
 import type { TaskSchedulerOptions } from '../automations/scheduler'
 import type { RealmAccountOwner } from '../realm-account'
 import { resolveRelocatedPath } from '../relocated-folders'
-import type { ModelFamilyOption, UnattendedModelClient } from '../unattended-model/client'
+import { UnattendedModelError, type ModelFamilyOption, type UnattendedModelClient } from '../unattended-model/client'
 import { modelFamilies, modelFamilyName } from '../unattended-model/families'
 import { BotRequestError, BotStepError } from './bot-errors'
 import { cleanLine, invalid, readFamily, readFields, readId, readIds, readLine, readRevision, readSchedule, readSwitch } from './bot-input'
@@ -20,7 +20,7 @@ import { buildPrintPage, describeOutputFailure, ensureOutputFolder, hasUnsavedOu
 import { createRequestDrafts } from './request-draft'
 import { listSourceFiles } from './source-files'
 import { createTidyEngine, isEmptyTidyChoice } from './tidy-engine'
-import { countTidyFiles, inspectTidyFolderIdentity, isRealFolder, listTidyFiles, normalizeFolderName, requireTidyShortcut, resolveTidyFolder, tidyLimits, type FolderGuardContext } from './tidy-folder'
+import { countTidyFiles, inspectTidyFolderIdentity, isRealFolder, listTidyFiles, normalizeFolderName, requireTidyShortcut, resolveTidyFolder, tidyLimits, type FolderGuardContext, type TidyFileCount } from './tidy-folder'
 import { isSameSite, maximumLinkLength, parseSiteAddress, type WebReader } from './web-reader'
 
 export interface BotAccount {
@@ -82,6 +82,7 @@ const placeNames = { downloads: '下载', desktop: '桌面' } as const
 const shortcuts = ['downloads', 'desktop'] as const
 
 const defaultFamily = 'deepseek'
+const refusedForMs = 10 * 60_000
 const draftAvatars = ['owl', 'crane', 'pink'] as const
 const avatars: readonly CompanionAvatar[] = ['owl', 'crane', 'pink', 'mail', 'news', 'tidy']
 
@@ -117,7 +118,21 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   let otherOutputRoot: string | null = null
   const openingOutputs = new WeakMap<StoredCustomResult['outputs'][number], Promise<void>>()
   const requests = createRequestDrafts(store)
-  const generation = requests.guardGeneration(createDescribeEngine(), model)
+  // 服务商刚说过用不了的那一家。它还列在能选的里面，新建时先避开，不让客户再撞一次。
+  const refusedAt = new Map<ModelFamilyOption['family'], number>()
+  const answering: Pick<UnattendedModelClient, 'complete'> = {
+    async complete(input) {
+      try {
+        const answer = await model.complete(input)
+        refusedAt.delete(input.family)
+        return answer
+      } catch (error) {
+        if (error instanceof UnattendedModelError && error.reason === 'unavailable') refusedAt.set(input.family, now().getTime())
+        throw error
+      }
+    },
+  }
+  const generation = requests.guardGeneration(createDescribeEngine(), answering)
   const engines = {
     tidy: createTidyEngine({ folders, isElevated: options.isElevated, now: () => now().getTime(), onCount }),
     news: createNewsEngine({ web: options.web, now }),
@@ -134,7 +149,9 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   let readingOptions: { readonly readers: Set<string>; readonly done: Promise<void> } | null = null
   let tidyPlaces: CompanionDetail['tidyPlaces'] = shortcuts.map((place) => ({ place, fileCount: null }))
   let placesRevision = 0
-  let lastCount: { folderId: string; count: number | null } | null = null
+  let lastCount: { folderId: string; count: TidyFileCount | null } | null = null
+  /** 刚选好的那个目录，编号要等存下来才有，先按位置记着。 */
+  let chosenCount: { path: string; count: TidyFileCount } | null = null
   let disposed = false
   let suspended = false
   let held: { key: string; answers: Map<string, PendingBotSave> } | null = null
@@ -181,6 +198,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     otherOutputRoot = null
     placesRevision += 1
     lastCount = null
+    chosenCount = null
     tidyPlaces = shortcuts.map((place) => ({ place, fileCount: null }))
     pruneUndoTokens()
     scans.clear()
@@ -247,9 +265,12 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       return { ...detail, fileScan: !listing ? 'pending' : listing.files === null ? 'failed' : 'ready' }
     }
     if (detail.kind !== 'tidy') return detail
-    const count = lastCount && lastCount.folderId === detail.folder?.folderId ? lastCount.count : live.bot.preset?.tidyFileCount ?? null
+    const measured = lastCount && lastCount.folderId === detail.folder?.folderId ? lastCount : null
+    const chosen = chosenCount && chosenCount.path === live.bot.folder?.path ? chosenCount : null
+    const count = measured ? measured.count?.count ?? null : live.bot.preset?.tidyFileCount ?? null
+    const recent = (measured ?? chosen)?.count?.recent ?? 0
     // 旧版本把选空目录记作完成一次任务，现在只在当前目录旁显示最近核实的数量。
-    return { ...detail, tidyFileCount: count, currentRun: isEmptyTidyChoice(detail.currentRun) ? null : detail.currentRun }
+    return { ...detail, tidyFileCount: count, ...(count === 0 && recent > 0 && { tidyRecentCount: recent }), currentRun: isEmptyTidyChoice(detail.currentRun) ? null : detail.currentRun }
   }
 
   function draftOf(live: LiveBot): CompanionDraft {
@@ -597,10 +618,10 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     return readingOptions.done
   }
 
-  function onCount(bot: StoredBot, count: number): void {
+  function onCount(bot: StoredBot, count: TidyFileCount): void {
     if (!bot.folder || current?.session.peek(bot.botId)?.bot.folder?.folderId !== bot.folder.folderId) return
     lastCount = { folderId: bot.folder.folderId, count }
-    updateShortcut(bot.folder.path, count)
+    updateShortcut(bot.folder.path, count.count)
   }
 
   function updateShortcut(folder: string, count: number, chosen?: 'downloads' | 'desktop' | 'other'): void {
@@ -619,7 +640,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
     const time = now().getTime()
     const selected = bot?.folder
     // 从快捷入口选过的目录只数一次，卡片和提示必须看到同一份结果。读不出来也不能说是空的。
-    const counts = new Map<string, Promise<number | null>>()
+    const counts = new Map<string, Promise<TidyFileCount | null>>()
     function count(folder: string | null) {
       if (folder === null) return null
       // 实际路径只用来认出同一个目录，读取时原路径仍要过整理目录的全部检查。
@@ -629,7 +650,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       return result
     }
     const [places, selectedCount] = await Promise.all([
-      Promise.all(shortcuts.map(async (place) => ({ place, fileCount: await count(options.findPlace(place)) }))),
+      Promise.all(shortcuts.map(async (place) => ({ place, fileCount: (await count(options.findPlace(place)))?.count ?? null }))),
       selected?.allowed && !options.isElevated() ? count(selected.path) : null,
     ])
     if (revision !== placesRevision) return
@@ -641,7 +662,15 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
   async function pickFamily(session: BotSession): Promise<StoredBot['ai']> {
     await refreshOptions(session)
     if (!ownsLookup(session)) throw new BotRequestError('ACCOUNT_SWITCHED', '账号刚刚切换，请重试')
-    return (aiOptions.find(({ family, available }) => family === defaultFamily && available) ?? aiOptions.find(({ available }) => available))?.family ?? defaultFamily
+    const usable = aiOptions.filter(({ available }) => available)
+    const time = now().getTime()
+    const answered = usable.filter(({ family }) => {
+      const age = time - (refusedAt.get(family) ?? -Infinity)
+      return age < 0 || age >= refusedForMs
+    })
+    // 都刚说过用不了时照旧从头选，不能一家都不剩。
+    const choices = answered.length > 0 ? answered : usable
+    return (choices.find(({ family }) => family === defaultFamily) ?? choices[0])?.family ?? defaultFamily
   }
 
   function requireTidy({ bot }: Pick<LiveBot, 'bot'>, planId: string): StoredTidy {
@@ -670,7 +699,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       const drafts = session.drafts()
       const draft = drafts.at(-1)?.bot.draft
       // 恢复草稿不会经过生成配置时的选型。只在能选 AI 的页面补读列表，不替客户试运行。
-      const choosing = draft?.phase === 'configuring' || (draft?.phase === 'failed' && draft.failedAt === 'trying')
+      const choosing = draft?.phase === 'configuring' || draft?.phase === 'failed'
       await Promise.all([
         ...[...session.list(), ...drafts].map(({ bot }) => scan(bot)),
         choosing ? refreshOptions(session) : null,
@@ -776,6 +805,7 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       const fields = readFields(input)
       const requestId = readId(fields, 'clientRequestId')
       const request = readLine(fields, 'request', COMPANION_LIMITS.maxRequestLength, '要做的事')
+      const chosen = fields.ai === undefined ? null : readFamily(fields.ai)
       const atClick = requests.revision()
       const { session, owner } = await open()
       const known = describing.get(requestId)
@@ -785,7 +815,8 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
       requireRoom(session)
       const creating = (async () => {
         const original = await requests.prepare(owner, request, atClick)
-        const ai = await pickFamily(session)
+        const picked = await pickFamily(session)
+        const ai = chosen ?? picked
         // 读可用型号时可以回到新建页改写，连清空也算一次新输入。
         requests.assertCurrent(atClick)
         const drafts = session.drafts()
@@ -986,12 +1017,13 @@ export function createBotsService(options: BotsServiceOptions): BotsService {
         session.find(botId)
         const target = resolveTidyFolder(chosen, folders)
         const identity = inspectTidyFolderIdentity(target)
-        const { files, remaining } = await listTidyFiles(target, folders, now().getTime())
+        const { files, remaining, recent } = await listTidyFiles(target, folders, now().getTime())
         if (!session.find(botId).bot.preset) requireRoom(session)
         if (identity !== null && identity !== inspectTidyFolderIdentity(target)) throw invalid('文件夹有变化，请重新选择')
         const count = files.length + remaining
         // 重选原目录时编号不变，不能再用上次打开详情时的数量。
         lastCount = null
+        chosenCount = { path: target, count: { count, recent } }
         updateShortcut(target, count, place)
         return { path: target, count, identity }
       })

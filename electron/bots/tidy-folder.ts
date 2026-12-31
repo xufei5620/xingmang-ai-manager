@@ -33,6 +33,13 @@ export interface FolderListing {
   readonly files: readonly ListedFile[]
   /** 超过一次能整理的数量时，还剩多少个没列进来。 */
   readonly remaining: number
+  /** 刚改动过、这一次先不碰的有几个。 */
+  readonly recent: number
+}
+
+export interface TidyFileCount {
+  readonly count: number
+  readonly recent: number
 }
 
 const projectMarkers = new Set(['.git', '.svn', '.hg', 'package.json', 'pom.xml', 'build.gradle', 'cargo.toml', 'go.mod', 'pyproject.toml', 'cmakelists.txt', 'makefile', 'composer.json', 'gemfile'])
@@ -237,26 +244,30 @@ export async function listTidyFiles(folder: string, context: FolderGuardContext,
   if (looksLikeProject(entries.map(({ name }) => name))) throw new BotStepError('folder-not-allowed', '选择文件夹', '这是一个软件项目的文件夹，移动文件会让它无法使用')
   const hidden = await readHiddenNames(resolved, context)
   const files: ListedFile[] = []
+  let recent = 0
   for (const entry of entries) {
     if (!entry.isFile() || shouldSkip(entry.name) || hidden.has(entry.name)) continue
     try {
       const stats = await fs.promises.lstat(path.join(resolved, entry.name), { bigint: true })
       if (!stats.isFile() || stats.nlink !== 1n) continue
       // 日期在以后的是当时电脑时间不准，不算刚改过。
-      if ([stats.mtimeMs, stats.ctimeMs].some((time) => Number(time) <= now && now - Number(time) < tidyLimits.recentMs)) continue
+      if ([stats.mtimeMs, stats.ctimeMs].some((time) => Number(time) <= now && now - Number(time) < tidyLimits.recentMs)) {
+        recent += 1
+        continue
+      }
       files.push({ name: entry.name, identity: readIdentity(stats) })
     } catch {
       // 列的时候刚好被删掉或占用，这一次不管它。
     }
   }
   files.sort((first, second) => second.identity.mtimeMs - first.identity.mtimeMs || first.name.localeCompare(second.name))
-  return { files: files.slice(0, tidyLimits.files), remaining: Math.max(0, files.length - tidyLimits.files) }
+  return { files: files.slice(0, tidyLimits.files), remaining: Math.max(0, files.length - tidyLimits.files), recent }
 }
 
-export async function countTidyFiles(folder: string, context: FolderGuardContext, now: number): Promise<number | null> {
+export async function countTidyFiles(folder: string, context: FolderGuardContext, now: number): Promise<TidyFileCount | null> {
   try {
-    const { files, remaining } = await listTidyFiles(folder, context, now)
-    return files.length + remaining
+    const { files, remaining, recent } = await listTidyFiles(folder, context, now)
+    return { count: files.length + remaining, recent }
   } catch {
     return null
   }

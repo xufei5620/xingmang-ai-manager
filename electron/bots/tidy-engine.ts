@@ -3,7 +3,7 @@ import { BotStepError } from './bot-errors'
 import type { StoredBot } from './bot-schema'
 import type { CompanionRunRecord } from './contract'
 import { buildTidyMessages, parseTidyAnswer } from './tidy-classify'
-import { folderDisplayName, listTidyFiles, type FolderGuardContext } from './tidy-folder'
+import { folderDisplayName, listTidyFiles, tidyLimits, type FolderGuardContext, type TidyFileCount } from './tidy-folder'
 
 const emptyChoiceSummary = '这个文件夹里没有可整理的文件，请选择其他文件夹'
 
@@ -12,11 +12,16 @@ export function isEmptyTidyChoice(run: CompanionRunRecord | null): boolean {
   return run?.outcome === 'completed' && run.scheduledFor === null && run.summary === emptyChoiceSummary
 }
 
+/** 文件明明在那儿，不能说没有。写清是因为刚改动过，过多久再来。 */
+function describeRecentFiles(recent: number): string {
+  return `有 ${recent} 个文件刚改动过，${tidyLimits.recentMs / 60_000} 分钟后再整理`
+}
+
 interface TidyEngineOptions {
   folders: FolderGuardContext
   now(): number
   isElevated(): boolean
-  onCount(bot: StoredBot, count: number): void
+  onCount(bot: StoredBot, count: TidyFileCount): void
 }
 
 export function createTidyEngine({ folders, now, isElevated, onCount }: TidyEngineOptions): BotEngine {
@@ -24,10 +29,10 @@ export function createTidyEngine({ folders, now, isElevated, onCount }: TidyEngi
     async prepare(bot, { signal }) {
       if (!bot.folder?.allowed) throw new BotStepError('folder-unavailable', '读取文件夹', '请先选择文件夹')
       if (isElevated()) throw new BotStepError('folder-not-allowed', '读取文件夹', '请不要用管理员身份打开星芒，再使用文件整理')
-      const { files, remaining } = await listTidyFiles(bot.folder.path, folders, now())
+      const { files, remaining, recent } = await listTidyFiles(bot.folder.path, folders, now())
       signal.throwIfAborted()
-      onCount(bot, files.length + remaining)
-      if (files.length === 0) return { outcome: 'completed', summary: '没有需要整理的文件', changes: { tidy: null } }
+      onCount(bot, { count: files.length + remaining, recent })
+      if (files.length === 0) return { outcome: 'completed', summary: recent > 0 ? describeRecentFiles(recent) : '没有需要整理的文件', changes: { tidy: null } }
       const stored = files.map((file, index) => ({ fileId: `file-${index + 1}`, ...file }))
       return {
         messages: buildTidyMessages(stored, bot.memories),

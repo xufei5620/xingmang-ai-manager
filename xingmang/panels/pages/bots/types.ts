@@ -87,7 +87,8 @@ export interface BotsActions {
   onChangeStartAtLogin(enabled: boolean): void
   onRecharge(): void
 
-  onDescribe(request: string): ActionResult
+  /** ai 是上一次没生成成以后，客户亲自换的那一家。 */
+  onDescribe(request: string, ai?: CompanionAiFamily): ActionResult
   /** 只在客户改了描述时通知，读回原文不算。 */
   onEditRequest?(): void
   onChangeDraft(change: DraftChange): ActionResult

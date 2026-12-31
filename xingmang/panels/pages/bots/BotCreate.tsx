@@ -1,4 +1,4 @@
-import type { CompanionAvatar, CompanionDraft } from '../../../core/companion-contract'
+import type { CompanionAiFamily, CompanionAiOption, CompanionAvatar, CompanionDraft } from '../../../core/companion-contract'
 import { useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { classNames } from '../../ui/class-names'
 import { Button, IconButton, Switch } from '../../ui/controls'
@@ -38,6 +38,40 @@ function DraftFailure({ draft, title, onRecharge }: { draft: CompanionDraft; tit
   )
 }
 
+function AiChoices({ ai, options, onChange }: { ai: CompanionAiFamily; options: readonly CompanionAiOption[]; onChange: (ai: CompanionAiFamily) => void }) {
+  return (
+    <div className="bots-ai-choices" role="radiogroup" aria-label="使用的 AI">
+      {options.map(({ family, displayName, available, unavailableReason }) => (
+        <button key={family} type="button" role="radio" aria-checked={family === ai} disabled={!available} title={unavailableReason ? `${displayName}，${unavailableReason}` : displayName} onClick={() => onChange(family)}>
+          <AiLogo family={family} size={20} />
+          <span>{displayName}</span>
+          <i><Icon name="check" size={11} /></i>
+        </button>
+      ))}
+    </div>
+  )
+}
+
+/** 说用不了的那一家先换成别家，客户再点一次就能成。不替客户重发。 */
+function resolveNextAi({ ai, aiOptions, stopReason }: CompanionDraft): CompanionAiFamily {
+  if (stopReason !== 'ai-unavailable') return ai
+  return aiOptions.find(({ family, available }) => available && family !== ai)?.family ?? ai
+}
+
+/** 没生成成：说清楚为什么，能换一家 AI，再把原来那句话发一次。 */
+function DescribeAgain({ failed, request, voiceButton, actions, requestDraft, describing }: Omit<DescribePageProps, 'failed' | 'suggestedKinds'> & { failed: CompanionDraft }) {
+  const [chosen, setChosen] = useState<CompanionAiFamily | null>(null)
+  const ai = chosen ?? resolveNextAi(failed)
+  return (
+    <>
+      <DraftFailure draft={failed} title="没有生成配置" onRecharge={actions.onRecharge} />
+      <DescribeBox initialRequest={request} failedRequest={failed.request} voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} describing={describing} ai={ai} />
+      <h2 className="bots-heading">使用的 AI</h2>
+      <AiChoices ai={ai} options={failed.aiOptions} onChange={setChosen} />
+    </>
+  )
+}
+
 function DescribePage({ failed, request, suggestedKinds, voiceButton, actions, requestDraft, describing }: DescribePageProps) {
   return (
     <ScrollArea>
@@ -45,8 +79,9 @@ function DescribePage({ failed, request, suggestedKinds, voiceButton, actions, r
         <div className="bots-scene"><BotScene birds={describeBirds} height={336} branchTop={248} birdScale={resolveDescribeScale} /></div>
         <div className="bots-own">
           <h1>新建 Bot</h1>
-          {failed && <DraftFailure draft={failed} title="没有生成配置" onRecharge={actions.onRecharge} />}
-          <DescribeBox key={failed?.draftId} initialRequest={request} failedRequest={failed?.request} voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} describing={describing} />
+          {failed
+            ? <DescribeAgain key={failed.draftId} failed={failed} request={request} voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} describing={describing} />
+            : <DescribeBox initialRequest={request} voiceButton={voiceButton} actions={actions} requestDraft={requestDraft} describing={describing} />}
           {suggestedKinds.length > 0 && <><h2 className="bots-heading spacious">推荐模板</h2><SuggestedBots kinds={suggestedKinds} onAdd={actions.onAddSuggested} /></>}
         </div>
       </div>
@@ -166,15 +201,7 @@ function Configure({ draft, actions, requestDraft, describing }: { draft: Compan
         <SettingRow icon="folder-open" title="输出文件夹"><Icon name="check" size={18} className="bots-ready" /></SettingRow>
       </div>
       <h2 className="bots-heading">使用的 AI</h2>
-      <div className="bots-ai-choices" role="radiogroup" aria-label="使用的 AI">
-        {draft.aiOptions.map(({ family, displayName, available, unavailableReason }) => (
-          <button key={family} type="button" role="radio" aria-checked={family === draft.ai} disabled={!available} title={unavailableReason ? `${displayName}，${unavailableReason}` : displayName} onClick={() => actions.onChangeDraft({ ai: family })}>
-            <AiLogo family={family} size={20} />
-            <span>{displayName}</span>
-            <i><Icon name="check" size={11} /></i>
-          </button>
-        ))}
-      </div>
+      <AiChoices ai={draft.ai} options={draft.aiOptions} onChange={(ai) => actions.onChangeDraft({ ai })} />
       <div className="bots-trial">
         <ActionButton variant="primary" disabled={!ready} onAction={() => actions.onTryDraft()}>试运行</ActionButton>
         <span className="bots-grow">{hint}</span>

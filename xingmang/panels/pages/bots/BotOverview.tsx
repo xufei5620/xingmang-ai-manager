@@ -1,5 +1,5 @@
 import type { ChatQuestionItem, ChatQuestionPromptRequest } from '../../../core/chat-contract'
-import type { CompanionOverview, CompanionSummary } from '../../../core/companion-contract'
+import type { CompanionAiFamily, CompanionOverview, CompanionSummary } from '../../../core/companion-contract'
 import type { UiDomainError } from '../../../core/common'
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Button, SettlingButton } from '../../ui/controls'
@@ -30,6 +30,8 @@ interface DescribeBoxProps {
   replacing?: { original: string; onBack(): void }
   voiceButton?: ReactNode
   describing?: boolean
+  /** 上一次没生成成时，客户换的那一家。 */
+  ai?: CompanionAiFamily
   actions: BotsActions
 }
 
@@ -54,7 +56,7 @@ function sameRequest(text: string, returned: string): boolean {
 }
 
 /** 用一句话说清让 Bot 做什么。 */
-export function DescribeBox({ initialRequest, failedRequest, voiceButton, actions, requestDraft, describing, replacing }: DescribeBoxProps) {
+export function DescribeBox({ initialRequest, failedRequest, voiceButton, actions, requestDraft, describing, replacing, ai }: DescribeBoxProps) {
   // 旧失败回执里的字可能已被清空。只有没接主程序的预览用它代替实际保存的描述。
   const [returned] = useState(initialRequest ?? (requestDraft ? undefined : failedRequest))
   // 重新描述时保留整张工牌。原话只用来填空，不覆盖上次改到一半的描述。
@@ -151,7 +153,7 @@ export function DescribeBox({ initialRequest, failedRequest, voiceButton, action
         cancelSubmit.current = null
         if (!saved) return
       }
-      await actions.onDescribe(request.trim())
+      await actions.onDescribe(request.trim(), ai)
     })
   }
 
