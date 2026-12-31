@@ -123,6 +123,13 @@ describe('bots domain input', () => {
     }
   })
 
+  it('lets the customer pick another AI when describing again, and only a known one', () => {
+    const request = { clientRequestId: 'r', request: '汇总销售表' }
+    expect(read('describeDraft', { ...request, ai: 'claude' })).toEqual({ ...request, ai: 'claude' })
+    expect(read('describeDraft', request)).toEqual(request)
+    for (const ai of ['someone', '', null, 1, ['gpt']]) expect(() => read('describeDraft', { ...request, ai })).toThrow()
+  })
+
   it('refuses times, avatars and revisions that do not exist', () => {
     for (const schedule of [{ frequency: 'weekly', weekday: 8, time: '09:00' }, { frequency: 'monthly', day: 0, time: '09:00' }, { frequency: 'hourly', time: '09:00' }]) {
       expect(() => read('updateSettings', { companionId: 'a', schedule })).toThrow()
