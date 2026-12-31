@@ -409,6 +409,7 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
     onDescribe: (request, ai) => once('describe', async () => {
       if (generation) return false
       const from = visit
+      const begunOnList = server.view.page === 'overview'
       generation = { edited: false }
       commit({ describing: true })
       const ok = await pay(`describe:${ai ?? ''}:${request}`, (clientRequestId) => options.service().describeDraft({ request, clientRequestId, ...(ai && { ai }) }), (reply) => {
@@ -424,9 +425,10 @@ export function createBotsController(options: BotsControllerOptions): BotsContro
         }
         generation = null
         kept = draft
-        // 客户已经回了列表就留在那里，列表上有「继续新建」。没写成的那份列表上看不到，带过去说清原因。
-        const hidden = server.overview?.companions.length === 0 && !unfinishedDraft()
-        const editing = server.view.page === 'create' || (server.view.page === 'overview' && (visit === from || hidden))
+        // 从新建页回了列表的就留在那里，列表上有「继续新建」。没写成的那份列表上看不到，带过去说清原因。
+        // 一个 Bot 都没有时就是在列表这页写的，再点一次「全部 Bot」哪也没去，写好了照样接着往下走。
+        const waiting = server.overview?.companions.length === 0 && (begunOnList || !unfinishedDraft())
+        const editing = server.view.page === 'create' || (server.view.page === 'overview' && (visit === from || waiting))
         commit({ describing: false, ...(editing && { view: { page: 'create', draft, request } }) })
       })
       if (!ok) {

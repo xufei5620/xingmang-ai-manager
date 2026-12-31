@@ -24,6 +24,12 @@ function write(relative: string, content: string): void {
   fs.writeFileSync(at(relative), content)
 }
 
+/** Not fs.cpSync: with a Chinese path it takes the whole Node 22 process down on Windows. */
+function copyFlatFolder(from: string, to: string): void {
+  fs.mkdirSync(to)
+  for (const name of fs.readdirSync(from)) fs.copyFileSync(path.join(from, name), path.join(to, name))
+}
+
 function read(relative: string): string | null {
   return fs.existsSync(at(relative)) ? fs.readFileSync(at(relative), 'utf8') : null
 }
@@ -1390,7 +1396,7 @@ describe('command scans and safe restoration', () => {
     const service = create({ trashItem: async (file) => {
       if (path.basename(file) === 'last.txt') {
         record = fs.readFileSync(historyPath(), 'utf8')
-        fs.cpSync(folder, atCut, { recursive: true })
+        copyFlatFolder(folder, atCut)
       }
       await trashItem(file)
     } })
@@ -1423,7 +1429,7 @@ describe('command scans and safe restoration', () => {
     const service = create({ trashItem: async (file) => {
       if (path.basename(file) === 'b.txt') {
         record = fs.readFileSync(historyPath(), 'utf8')
-        fs.cpSync(folder, atCut, { recursive: true })
+        copyFlatFolder(folder, atCut)
       }
       await trashItem(file)
     } })

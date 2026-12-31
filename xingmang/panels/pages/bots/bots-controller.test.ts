@@ -822,9 +822,19 @@ describe('createBotsController', () => {
     expect(controller.getState().view).toMatchObject({ page: 'create', draft: { phase: 'failed', failureMessage } })
   })
 
+  it('goes on from the box on the empty list, also when the list was clicked again meanwhile', async () => {
+    const { controller, actions } = setUp({ describeDraft: () => ok(allowedDraft) }, null, [])
+    await settle()
+    const first = actions.onDescribe(allowedDraft.request)
+    actions.onOpenOverview()
+    await first
+    expect(controller.getState().view).toMatchObject({ page: 'create', draft: { draftId: allowedDraft.draftId } })
+  })
+
   it('leaves the customer on the list when the description arrives after they went back', async () => {
     const { controller, actions } = setUp({ describeDraft: () => ok(allowedDraft) }, null, [])
     await settle()
+    actions.onCreate()
     const first = actions.onDescribe(allowedDraft.request)
     actions.onOpenOverview()
     await first

@@ -3355,10 +3355,13 @@ describe('canvas controller, single pages', () => {
       expect(nodes().at(-1)).toMatchObject({ id: 'box', assetId: expect.any(String) })
       expect(stored()).toBe(maximum)
       expect(texts()).toEqual([])
-      // 已经有图的格子不换，照旧要有空位才放得下。
+      // 已经有图的、没画成等着重试的格子不换，照旧要有空位才放得下。
+      await controller.board.importPictures(files(1), { x: 0, y: 0 }, 'box')
+      controller.board.update((history) => ({ ...history, present: { ...history.present, nodes: [...history.present.nodes.slice(0, -1), { ...put, state: 'failed' }] } }))
       await controller.board.importPictures(files(1), { x: 0, y: 0 }, 'box')
       expect(fake.service.importPictureBytes).toHaveBeenCalledTimes(1)
-      expect(texts()).toEqual(['一张画布最多放 500 项，可以新建一张画布继续'])
+      expect(nodes().at(-1)).toEqual({ ...put, state: 'failed' })
+      expect(texts()).toEqual(Array.from({ length: 2 }, () => '一张画布最多放 500 项，可以新建一张画布继续'))
     })
 
     it('puts down what still fits and says where the rest is', async () => {

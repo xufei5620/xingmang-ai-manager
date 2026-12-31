@@ -13,7 +13,7 @@ import type { PromptListProps } from '../prompt-list'
 import type { CanvasFeatures, EditTool, GenerationOptions, GenerationTask, PromptSample } from '../types'
 import { endGesture, record, redo, restoreRemoved, undo, type BoardHistory } from './board-history'
 import {
-  addNodes, boardFullText, bringNodes, canFill, clampScale, connect, connectionProblem, connectionTarget, createNode, edgePath, fitView, groupNodes, inputPort, limitText, linkedTexts, maximumNodes, moveNodes, nearestNode, nodeRect, nodesInRect, outputPort, overlaps, placeText,
+  addNodes, boardFullText, bringNodes, clampScale, connect, connectionProblem, connectionTarget, createNode, edgePath, fitView, groupNodes, inputPort, isBlankPicture, limitText, linkedTexts, maximumNodes, moveNodes, nearestNode, nodeRect, nodesInRect, outputPort, overlaps, placeText,
   pasteNodes, pickNodes, positionNewNode, rectBetween, referencesOf, regroup, removeNodes, resizeNode, textHeight, titleHeight, toBoard, zoomAt, zoomLabel,
   type BoardDocument, type BoardNode, type BoardNodeKind, type BoardView, type Insets, type Point,
 } from './board-model'
@@ -713,7 +713,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
         if (!onSurface(event)) return
         const node = nodes.find(({ id }) => id === idAt(event.target, 'node'))
         if (node?.kind === 'text') setEditingId(node.id)
-        else if (node && canFill(node) && node.state === undefined) props.onImport(undefined, toBoard(view, localPoint(event)), node.id)
+        else if (isBlankPicture(node)) props.onImport(undefined, toBoard(view, localPoint(event)), node.id)
       }}
       onContextMenu={(event) => {
         if (!onSurface(event)) return
@@ -729,7 +729,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
         const files = [...event.dataTransfer.files]
         // 空格子上写着「拖入图片」，拖到它上面就放进这一格。别的地方照旧放在松手的位置。
         const target = nodes.find(({ id }) => id === idAt(event.target, 'node'))
-        if (files.length > 0) props.onImport(files, toBoard(view, localPoint(event)), canFill(target) ? target?.id : undefined)
+        if (files.length > 0) props.onImport(files, toBoard(view, localPoint(event)), isBlankPicture(target) ? target.id : undefined)
       }}
     >
       <i className={motion === 'moving' ? 'canvas-grid moving' : 'canvas-grid'} style={{ transform: `translate(${grid.x % 22}px, ${grid.y % 22}px)` }} />
