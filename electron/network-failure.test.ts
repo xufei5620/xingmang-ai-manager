@@ -2,11 +2,14 @@ import { describe, expect, it } from 'vitest'
 import {
   classifyNetworkFailure,
   isHtmlContentType,
+  isNetworkAuthenticationFailure,
+  isNetworkAuthenticationResponse,
   isProxyAuthFailure,
   isTlsHandshakeFailure,
   isJsonContentType,
   isServiceUnavailableResponse,
   matchNetworkFailureMessage,
+  networkAuthenticationMessage,
   networkFailureCode,
   networkFailureMessages,
   networkFailureReasonForMessage,
@@ -45,6 +48,44 @@ const nodeFailures: [string, NetworkFailureReason][] = [
   ['CERT_HAS_EXPIRED', 'certDate'],
   ['ENETUNREACH', 'offline'],
 ]
+
+describe('network authentication notices', () => {
+  it('keeps the trusted notice intact without treating it as proof the request was never sent', () => {
+    const notice = '当前网络需要先登录认证，或请求被网络拦截。请先在浏览器中完成上网认证，或检查「网络设置」。'
+    expect(matchNetworkFailureMessage(notice)).toBe(notice)
+    expect(networkAuthenticationMessage).toBe(notice)
+    expect(matchNetworkFailureMessage(notice + '提交结果不明确，请勿立即重复提交。')).toBeNull()
+    expect(isProxyAuthFailure(notice)).toBe(false)
+    expect(classifyNetworkFailure(notice)).toBeNull()
+  })
+
+  it('recognizes proxy challenges and login pages on endpoints expecting data', () => {
+    expect(isNetworkAuthenticationResponse(407)).toBe(true)
+    for (const status of [301, 302, 303, 307, 308]) expect(isNetworkAuthenticationResponse(status)).toBe(true)
+    expect(isNetworkAuthenticationResponse(200, 'text/html; charset=UTF-8')).toBe(true)
+    expect(isNetworkAuthenticationResponse(401, 'APPLICATION/XHTML+XML')).toBe(true)
+    expect(isNetworkAuthenticationResponse(403, null, '\uFEFF  <!doctype html><html>')).toBe(true)
+    expect(isNetworkAuthenticationResponse(200, 'text/plain', '\n<HTML lang="zh">')).toBe(true)
+  })
+
+  it('distinguishes a refused redirect or proxy challenge from a generic network failure', () => {
+    expect(isNetworkAuthenticationFailure(new Error('net::ERR_PROXY_AUTH_UNSUPPORTED'))).toBe(true)
+    expect(isNetworkAuthenticationFailure({ cause: new Error('Redirect was cancelled') })).toBe(true)
+    expect(isNetworkAuthenticationFailure(new Error('net::ERR_TUNNEL_CONNECTION_FAILED'))).toBe(false)
+    expect(isNetworkAuthenticationFailure(new Error('net::ERR_CONNECTION_RESET'))).toBe(false)
+  })
+
+  it('does not mistake application errors, maintenance or text mentioning HTML for a login page', () => {
+    for (const status of [200, 401, 403]) {
+      expect(isNetworkAuthenticationResponse(status, 'application/json', '{"message":"<html>"}')).toBe(false)
+    }
+    for (const status of [304, 404, 429, 502, 503]) {
+      expect(isNetworkAuthenticationResponse(status, 'text/html', '<html>')).toBe(false)
+    }
+    expect(isNetworkAuthenticationResponse(200, 'text/event-stream', 'data: <html>')).toBe(false)
+    expect(isNetworkAuthenticationResponse(200, null, '<htmlish>')).toBe(false)
+  })
+})
 
 describe('restricted network failure classification', () => {
   it.each(chromiumFailures)('reads the Chromium net error %s as %s', (message, reason) => {

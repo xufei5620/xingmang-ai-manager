@@ -88,6 +88,18 @@ export const proxyAuthRequiredMessage = '电脑设置的代理需要账号密码
  */
 export const proxyAuthRequiredStatus = 407
 
+export const networkAuthenticationMessage = '当前网络需要先登录认证，或请求被网络拦截。请先在浏览器中完成上网认证，或检查「网络设置」。'
+
+/**
+ * 只给本应返回数据、且不接受跳转的接口选提示。网页和跳转可能发生在提交之后，
+ * 不能据此判定尚未送达，更不能让换线逻辑替客户再发一次。
+ */
+export function isNetworkAuthenticationResponse(status: number, contentType?: string | null, body?: string): boolean {
+  if (status === proxyAuthRequiredStatus || [301, 302, 303, 307, 308].includes(status)) return true
+  if (!(status >= 200 && status < 300) && status !== 401 && status !== 403) return false
+  return isHtmlContentType(contentType) || (typeof body === 'string' && /^\s*<(?:!doctype\s+html|html|head|body|form)(?=[\s>])/i.test(body.slice(0, maxTextLength)))
+}
+
 // Chromium's own spellings of "the proxy wanted credentials": a challenge with
 // a scheme it cannot answer, or no Proxy-Authenticate header at all, rejects
 // with ERR_PROXY_AUTH_UNSUPPORTED (seen in Electron 45.1.0);
@@ -287,6 +299,11 @@ export function isProxyAuthFailure(error: unknown): boolean {
   return !networkFailureReasonForMessage(text) && proxyAuthCodePattern.test(text)
 }
 
+/** 与上面的 HTTP 提示对应，有些请求在收到状态码前就因代理认证或拒绝跳转而抛错。 */
+export function isNetworkAuthenticationFailure(error: unknown): boolean {
+  return isProxyAuthFailure(error) || classifyNetworkFailure(error) === 'intercepted'
+}
+
 /**
  * 这次失败该给客户看的那句：代理要账号密码时是 proxyAuthRequiredMessage，别的照 networkFailureMessages。
  * 认不出是网络问题返回 null。
@@ -338,6 +355,8 @@ export function isProxyConnectionFailure(error: unknown): boolean {
 /** 渲染层用：认出主进程那句话就原样上屏，认不出来交还给调用方兜底。 */
 export function matchNetworkFailureMessage(text: unknown): string | null {
   const message = typeof text === 'string' ? text : text instanceof Error ? text.message : ''
+  // 只认整句，不能吞掉生图、视频另加的「提交结果不明确」等提示。
+  if (message === networkAuthenticationMessage) return message
   if (message.includes(proxyAuthRequiredMessage)) return proxyAuthRequiredMessage
   const reason = networkFailureReasonForMessage(message)
   return reason ? networkFailureMessages[reason] : null
