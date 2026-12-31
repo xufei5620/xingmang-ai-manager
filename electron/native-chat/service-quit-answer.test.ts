@@ -363,6 +363,18 @@ describe('local recovery of unfinished home answers', () => {
     expect(messages[1]).toMatchObject({ role: 'assistant', status: 'failed', failure: { code: expect.any(String) }, requestSent: true, hasProgress: true })
   })
 
+  it('keeps what was already shown when Codex cuts the answer short by itself', async () => {
+    const f = fixture({ defaultScript: { turnId: 'native-turn', deltas: [visible], stopReason: 'interrupted' } }, { now: () => at })
+    const conversationId = await f.create('codex')
+    take(await f.chat.sendMessage({ ...f.input(conversationId), text: prompt }))
+    await f.idle()
+    await f.chat.dispose()
+    const app = f.build({ store: createNativeChatIndexStore(f.root), history: history(transcript('codex', '')) })
+    const { messages } = take(await app.getConversation({ conversationId }))
+    expect(messages.map(m => m.content)).toEqual([prompt, visible])
+    expect(messages[1]).toMatchObject({ role: 'assistant', status: 'stopped', requestSent: true, hasProgress: true })
+  })
+
   it('has a recent copy when nothing could be said before the end, and drops it once the answer is complete', async () => {
     const { f, conversationId, file } = await writeHalf('codex')
     await vi.waitFor(() => expect(existsSync(file)).toBe(true), { timeout: 15_000, interval: 50 })
