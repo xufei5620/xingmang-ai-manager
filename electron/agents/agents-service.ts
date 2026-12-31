@@ -1645,6 +1645,13 @@ export function createAgentsService(deps: AgentsServiceDependencies): AgentsServ
     },
     async listModels({ toolId }) {
       const provider = configProvider(toolId)
+      // 打开任一张 Codex 管理卡时，外部工具可能刚换过配置。只重读配置，不触发整页重扫和补配。
+      if (provider === 'codex') {
+        const account = deps.captureAccount()
+        await retryConfigRead()
+        if (!account?.isCurrent()) return refused('READ_FAILED', '账号已更换，请重试。', true)
+        if (!configReadable(provider)) return refused('READ_FAILED', unreadableConfigMessage, true)
+      }
       if (!provider || currentSource(toolId, facts) !== 'account') return { ok: true, data: [] }
       try {
         return { ok: true, data: modelsFor(provider, await deps.operations.run('models:list-configured', [provider], silent) as string[]) }

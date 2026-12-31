@@ -2122,6 +2122,54 @@ describe('agents service', () => {
     })
   }
 
+  it.each(['codex', 'codex-desktop'] as const)('refreshes both Codex sources when opening %s management inside the cache lifetime', async toolId => {
+    const cache = createConfigReadCache<unknown>({ now: () => 1 })
+    const official = { exists: true, hasApiKey: false, matchesRelay: false, codexAuthMode: 'chatgpt' }
+    const read = vi.fn<() => unknown>(() => ({ providers: { codex: official } }))
+    const list = vi.fn(() => ['model-a', 'model-b'])
+    const app = createFixture({
+      'config:get': () => cache.read('same-account', [], () => ({ value: read(), stamps: new Map() })),
+      'models:list-configured': list,
+    })
+    app.installed.add('codex')
+    app.installed.add('codex-desktop')
+    app.officialProviders.push('codex')
+    await app.ready()
+    const expectBoth = async (source: string, modelId: string | null) => {
+      const snapshot = await app.service.getSnapshot()
+      for (const id of ['codex', 'codex-desktop']) {
+        expect(snapshot.ok && snapshot.data.tools.find(tool => tool.id === id)).toMatchObject({ source, modelId })
+      }
+    }
+    await expectBoth('official', null)
+    read.mockReturnValueOnce(app.config)
+    expect(await app.service.listModels({ toolId })).toEqual({ ok: true, data: ['model-a', 'model-b'] })
+    await expectBoth('account', 'model-a')
+    expect(await app.service.listModels({ toolId })).toEqual({ ok: true, data: [] })
+    await expectBoth('official', null)
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(list).toHaveBeenCalledOnce()
+    expect(app.scan).toHaveBeenCalledOnce()
+    expect(app.retry).not.toHaveBeenCalled()
+  })
+
+  it('does not list models for a later login while rechecking a Codex dialog', async () => {
+    const pending = deferred<unknown>()
+    const read = vi.fn<() => unknown>()
+    const list = vi.fn(() => ['model-a'])
+    const app = createFixture({ 'config:get': read, 'models:list-configured': list })
+    app.installed.add('codex')
+    read.mockReturnValue(app.config)
+    await app.ready()
+    read.mockReturnValueOnce(pending.promise)
+    const result = app.service.listModels({ toolId: 'codex' })
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2))
+    app.switchUser()
+    pending.resolve(app.config)
+    expect(await result).toMatchObject({ ok: false })
+    expect(list).not.toHaveBeenCalled()
+  })
+
   it.each([
     ['codex', 'chatgpt'],
     ['codex-desktop', 'apikey'],

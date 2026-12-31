@@ -103,6 +103,7 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
   const [snapshot, setSnapshot] = useState(() => blankSnapshot('checking'))
   const latestSnapshot = useRef(snapshot)
   const [openToolId, setOpenToolId] = useState<string>()
+  const [checkingCodex, setCheckingCodex] = useState(false)
   const [models, setModels] = useState<Partial<Record<AgentToolId, readonly string[]>>>({})
   const [modelsAttempt, setModelsAttempt] = useState(0)
   const [modelsError, setModelsError] = useState<{ toolId: AgentToolId; message: string }>()
@@ -159,7 +160,18 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
   }, [agents, signedIn, showToast])
 
   const opened = snapshot.tools.find(({ id }) => id === openToolId)
-  const modelsToolId = signedIn && opened?.modelId ? opened.id : undefined
+  // 旧快照里勾着官方账号时没有 modelId，也要让主进程重新确认这两张卡共用的配置。
+  const codexOpen = signedIn && opened?.status.kind === 'installed' && (opened.id === 'codex' || opened.id === 'codex-desktop')
+  const modelsToolId = signedIn && opened && (opened.modelId || (codexOpen && checkingCodex)) ? opened.id : undefined
+  useEffect(() => {
+    if (!codexOpen) return undefined
+    function checkAgain() {
+      setCheckingCodex(true)
+      setModelsAttempt(attempt => attempt + 1)
+    }
+    window.addEventListener('focus', checkAgain)
+    return () => window.removeEventListener('focus', checkAgain)
+  }, [codexOpen])
   useEffect(() => {
     setModelsError(undefined)
     if (!modelsToolId) return undefined
@@ -170,8 +182,10 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
       try {
         const result = await agents.listModels({ toolId })
         if (!current) return
-        if (result.ok) setModels((known) => ({ ...known, [toolId]: result.data }))
-        else if (result.error.code !== 'ACCOUNT_SWITCHED') setModelsError({ toolId, message: result.error.customerMessage || fallback })
+        if (result.ok) {
+          setModels((known) => ({ ...known, [toolId]: result.data }))
+          setCheckingCodex(false)
+        } else if (result.error.code !== 'ACCOUNT_SWITCHED') setModelsError({ toolId, message: result.error.customerMessage || fallback })
       } catch {
         if (current) setModelsError({ toolId, message: fallback })
       }
@@ -270,7 +284,10 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
           retry: () => setModelsAttempt((attempt) => attempt + 1),
         } : undefined}
         arrivedToolId={openedId !== null && isAgentToolId(openedId) ? openedId : undefined}
-        onOpenTool={setOpenToolId}
+        onOpenTool={(id) => {
+          setCheckingCodex(id === 'codex' || id === 'codex-desktop')
+          setOpenToolId(id)
+        }}
         onInstall={install}
         onInstallAll={(ids) => {
           const toolIds = ids.filter(isAgentToolId)

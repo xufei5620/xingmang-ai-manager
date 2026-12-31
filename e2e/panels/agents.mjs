@@ -33,7 +33,28 @@ function installModelsHost(scene = 'models') {
     },
     listModels: ({ toolId }) => new Promise((resolve, reject) => window.modelReads.push({ toolId, resolve, reject })),
   })
-  if (scene === 'skill') {
+  if (scene === 'restored-codex') {
+    const snapshot = source => ({
+      accountLabel: '星芒账号',
+      tools: ['codex', 'codex-desktop'].map(id => ({
+        id, status: { kind: 'installed', version: '1.0', updateVersion: null },
+        sources: ['account', 'official'], source, modelId: source === 'account' ? 'model-a' : null,
+      })),
+    })
+    agents.getSnapshot = async () => ok(snapshot('official'))
+    agents.subscribe = send => {
+      agents.listModels = async ({ toolId }) => {
+        window.modelReads.push(toolId)
+        send({ type: 'snapshot-changed', snapshot: snapshot(window.restored ? 'account' : 'official') })
+        return ok(window.restored ? ['model-a', 'model-b'] : [])
+      }
+      return () => undefined
+    }
+    agents.setModel = async input => {
+      window.chosenModel = input
+      return ok({ accepted: true })
+    }
+  } else if (scene === 'skill') {
     window.skillRequests = []
     window.sourceRequests = []
     const snapshot = (imageSkillAccount) => ({
@@ -228,6 +249,40 @@ export default function register({ check, open, visit }) {
         await page.setViewportSize({ width, height: 560 })
         assert.equal(await page.locator('.agents-page .xm-scroll-view').evaluate((view) => view.scrollWidth - view.clientWidth), 0)
       }
+    } finally {
+      await page.close()
+    }
+  })
+
+  check('opening either Codex dialog checks a cached official source again before choosing a model', async (shared) => {
+    await openAgents('AI智能体')
+    const page = await shared.context().browser().newPage({ viewport: { width: 960, height: 560 } })
+    try {
+      await prepareAgentPage(page, new URL(shared.url()).origin)
+      await page.addInitScript(installModelsHost, 'restored-codex')
+      await visit(page, '/xingmang/panels/host/index.html', '.composer')
+      await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+      const dialog = page.getByRole('dialog')
+      for (const id of ['codex', 'codex-desktop']) {
+        const manage = page.locator('[data-tool="' + id + '"]').getByRole('button', { name: /^管理/ })
+        await manage.click()
+        await dialog.getByRole('radio', { name: /官方账号/, checked: true }).waitFor()
+        await page.keyboard.press('Escape')
+        await page.evaluate(() => { window.restored = true })
+        await manage.click()
+        await dialog.getByRole('radio', { name: /星芒账号/, checked: true }).waitFor()
+        await dialog.getByRole('button', { name: '默认模型：model-a' }).click()
+        await page.getByRole('menuitemradio', { name: 'model-b' }).click()
+        assert.deepEqual(await page.evaluate(() => window.chosenModel), { toolId: id, modelId: 'model-b' })
+        await page.evaluate(() => {
+          window.restored = false
+          window.dispatchEvent(new Event('focus'))
+        })
+        await dialog.getByRole('radio', { name: /官方账号/, checked: true }).waitFor()
+        assert.equal(await dialog.getByRole('button', { name: /^默认模型/ }).count(), 0)
+        await page.keyboard.press('Escape')
+      }
+      assert.deepEqual(await page.evaluate(() => window.modelReads), ['codex', 'codex', 'codex', 'codex-desktop', 'codex-desktop', 'codex-desktop'])
     } finally {
       await page.close()
     }
