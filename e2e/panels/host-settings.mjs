@@ -2899,6 +2899,41 @@ export default function register({ check, open, visit }) {
     assert.ok(left >= right, `switcher starts at ${left}, sidebar ends at ${right}`)
   })
 
+  for (const [menuName, label] of [['account menu', '账号'], ['account switcher', '切换账号']]) {
+    for (const [from, to] of [[1180, 1179], [1179, 1180]]) {
+      check(`the open ${menuName} follows the sidebar from ${from} to ${to}`, async (page) => {
+        await page.setViewportSize({ width: from, height: 800 })
+        await openHost(page, { balance: 42.5 })
+        await openAccountMenu(page)
+        const recharge = page.getByRole('menuitem', { name: /余额充值.*\$42\.50/ })
+        const wallet = page.locator('.xm-wallet').getByText('$42.50')
+        await (from === 1179 ? recharge : wallet).waitFor()
+        if (label === '切换账号') await page.getByTitle('切换账号').click()
+        const menu = page.getByRole('menu', { name: label, exact: true })
+        await menu.waitFor()
+
+        await page.setViewportSize({ width: to, height: 800 })
+        const collapsed = to === 1179
+        const sidebar = page.locator(collapsed ? '.xm-sidebar.collapsed' : '.xm-sidebar:not(.collapsed)')
+        await sidebar.waitFor()
+        await sidebar.evaluate(element => Promise.all(element.getAnimations().map(animation => animation.finished)))
+        if (label === '账号') {
+          assert.equal(await recharge.count(), collapsed ? 1 : 0)
+          assert.equal(await wallet.count(), collapsed ? 0 : 1)
+        }
+        const box = await menu.boundingBox()
+        assert.ok(box)
+        if (collapsed) {
+          const right = await sidebar.evaluate(element => element.getBoundingClientRect().right)
+          assert.ok(box.x >= right, `menu starts at ${box.x}, sidebar ends at ${right}`)
+        } else {
+          const top = await sidebar.locator('.xm-nav-item.account').evaluate(element => element.getBoundingClientRect().top)
+          assert.ok(box.y + box.height <= top, `menu ends at ${box.y + box.height}, account starts at ${top}`)
+        }
+      })
+    }
+  }
+
   check('switching accounts, or going to sign in to another one, can always be backed out of', async (page) => {
     await openSettings(page)
     await page.keyboard.press('Escape')

@@ -1,7 +1,7 @@
 import { Activity, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { AccountMenu } from '../app/AccountMenu'
 import { useAccountLeave } from '../app/account-leave'
-import { AppShell, narrowWindowQuery } from '../app/AppShell'
+import { AppShell } from '../app/AppShell'
 import { isWorkPage, type SidebarAppId, type SidebarPageId } from '../app/features'
 import { pageSearchEntries, sidebarApps, sidebarEntries } from '../app/navigation'
 import { PageBoundary } from '../app/PageBoundary'
@@ -151,10 +151,6 @@ function pageNoticeBlocked(): boolean {
 
 function readEmptyChat() {
   return emptyChatState
-}
-
-function readNarrow(): boolean {
-  return typeof window !== 'undefined' && window.matchMedia(narrowWindowQuery).matches
 }
 
 export function HostApp(props: HostAppProps) {
@@ -916,7 +912,6 @@ export function HostApp(props: HostAppProps) {
     ? undefined
     : { tone: 'offline', icon: 'wifi-off', title: signInRetry.title, detail: '连上后自动登录', actionLabel: signInRetry.retrying ? '正在重试' : '重试' }
   const upgradeNotice = atHome && panel === null && openSettings === null && firstRun?.snapshot.upgradeNotice.visible === true && workingFeatures.has('agents')
-  const narrow = panel === 'account' && readNarrow()
 
   function drawPage(header: Pick<ConversationHeader, 'back' | 'media'>): ReactNode {
     if (waitingForSignIn) return <WaitingForSignIn offline={notice && signInRetry} />
@@ -1140,7 +1135,7 @@ export function HostApp(props: HostAppProps) {
         onReloadBalance: notice ? signInRetry.retry : reloadBalance,
         onOpenAccount: () => setPanel('account'),
       }}
-      overlays={(
+      overlays={(sidebarCollapsed) => (
         <>
           {upgradeNotice && (
             <UpgradeNotice
@@ -1153,12 +1148,12 @@ export function HostApp(props: HostAppProps) {
             />
           )}
           {panel === 'account' && (
-            <Popover anchor={accountRef} width={288} label="账号" fromSidebar={narrow || insideApp ? 'collapsed' : 'expanded'} onClose={() => setPanel(null)}>
+            <Popover anchor={accountRef} width={288} label="账号" fromSidebar={sidebarCollapsed ? 'collapsed' : 'expanded'} onClose={() => setPanel(null)}>
               <AccountMenu
                 openFeatures={openFeatures}
                 account={account}
                 restoring={hostState.phase === 'restoring'}
-                showBalance={narrow || insideApp}
+                showBalance={sidebarCollapsed}
                 themeChoice={hostState.themeChoice}
                 onThemeChange={chooseTheme}
                 onOpen={(target) => {
@@ -1179,7 +1174,7 @@ export function HostApp(props: HostAppProps) {
             </Popover>
           )}
           {panel === 'switch-account' && activeBridge && (
-            <Popover anchor={accountRef} width={328} label="切换账号" fromSidebar={readNarrow() || insideApp ? 'collapsed' : 'expanded'} onClose={() => setPanel(null)}>
+            <Popover anchor={accountRef} width={328} label="切换账号" fromSidebar={sidebarCollapsed ? 'collapsed' : 'expanded'} onClose={() => setPanel(null)}>
               <HostAccountSwitcher
                 account={activeBridge.account}
                 avatars={domains && readyDomains.includes('avatars') ? domains.avatars : null}

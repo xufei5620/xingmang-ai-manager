@@ -30,7 +30,8 @@ interface AppShellProps {
   children: ReactNode
   /** 续登还要输验证码时，原页面留在下面，键盘和焦点只交给登录页。 */
   verificationScreen?: ReactNode
-  overlays?: ReactNode
+  /** 侧栏收放时，已经打开的账号菜单也要跟着换位置和内容。 */
+  overlays?: ReactNode | ((sidebarCollapsed: boolean) => ReactNode)
   toast?: ToastMessage & { key: number }
   onToastDismiss?(): void
   /** 打开「设置 › 数据隐私」。 */
@@ -59,6 +60,7 @@ export function AppShell(props: AppShellProps) {
   const main = useRef<HTMLElement>(null)
   const narrow = useSyncExternalStore(subscribeToWidth, readNarrow, readNarrowOnServer)
   const collapsed = Boolean(props.insideApp) || narrow
+  const overlays = typeof props.overlays === 'function' ? props.overlays(collapsed) : props.overlays
   const macos = props.platform === 'macos'
   const verifying = Boolean(props.verificationScreen)
   const { onBack } = props
@@ -104,7 +106,7 @@ export function AppShell(props: AppShellProps) {
       maximized={props.maximized}
       fullScreen={props.fullScreen}
       overlayRef={overlayRoot}
-      overlays={<>{props.overlays}<KeyboardHint main={main} /></>}
+      overlays={<>{overlays}<KeyboardHint main={main} /></>}
       toast={props.toast}
       onToastDismiss={props.onToastDismiss}
       onOpenPrivacy={props.onOpenPrivacy}
